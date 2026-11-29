@@ -69,6 +69,23 @@ int main(void) {
       CHECK(!MtkFbPresent(d,16,8,80,640,(void*)(UINTPTR_MAX-3),16,8,80,640,0,NULL,0,many,1));
       CHECK(!memcmp(before,d,sizeof(d)));
     }
+    // Device-memory-safe clear: exact range, 4-byte head, 8-byte body, 4-byte tail.
+    { uint32_t fb[40]; unsigned i;
+      for(i=0;i<40;i++) fb[i]=0xa5a5a5a5u;
+      CHECK(MtkFbClear(&fb[1],37*4));
+      CHECK(fb[0]==0xa5a5a5a5u && fb[38]==0xa5a5a5a5u && fb[39]==0xa5a5a5a5u);
+      for(i=1;i<38;i++) CHECK(!fb[i]);
+      for(i=0;i<40;i++) fb[i]=0xa5a5a5a5u;
+      CHECK(!MtkFbClear((uint8_t*)fb+2,8) && !MtkFbClear(fb,6) && !MtkFbClear(NULL,4));
+      CHECK(!MtkFbClear(fb,(size_t)MTK_FB_MAX_BYTES+4));
+      for(i=0;i<40;i++) CHECK(fb[i]==0xa5a5a5a5u);
+      // A misaligned scanout pointer is refused before any store.
+      MTK_FB_RECT r={0,0,2,2};
+      CHECK(!MtkFbPresent((uint8_t*)fb+2,2,2,8,16,s,2,2,8,16,0,NULL,0,&r,1));
+      CHECK(!MtkFbPresent((uint8_t*)fb+2,2,2,8,16,s,2,2,8,16,2,NULL,0,&r,1));
+      CHECK(!MtkFbWrite((uint8_t*)fb+1,2,2,8,16,s,1,1,4,4,0,0));
+      for(i=0;i<40;i++) CHECK(fb[i]==0xa5a5a5a5u);
+    }
     memset(d,0xa5,sizeof(d));memset(s,0x34,sizeof(s));
     CHECK(MtkFbWrite(d,10,8,48,384,s,3,2,20,40,7,6));
     CHECK(!memcmp(d+6*48+7*4,s,12) && !memcmp(d+7*48+7*4,s+20,12));

@@ -6,6 +6,11 @@
 
 #define BUTTONS_KPD_PHYSICAL 0x10010000ULL
 #define BUTTONS_KPD_LENGTH   0x1000U
+#define BUTTONS_KPD_DEBOUNCE 0x18U
+#define BUTTONS_KPD_ENABLE   0x24U
+/* Stock DT key-debounce-ms; mtk-kpd probe writes it masked to 14 bits. */
+#define BUTTONS_KPD_DEBOUNCE_VALUE 1024U
+#define BUTTONS_KPD_DEBOUNCE_MASK  0x3fffU
 #define BUTTONS_POLL_MS      20U
 #define BUTTONS_WRITE_TIMEOUT_MS 1000U
 
@@ -329,7 +334,8 @@ static BOOLEAN ButtonsSample(BUTTONS_DEVICE *D) {
     if (Index == 0) Kpd.StatusWord0 = StatusWord;
   }
 
-  if ((Kpd.Enable & 1U) == 0 || (Kpd.Debounce & 0x3fffU) != 1024U) {
+  if ((Kpd.Enable & 1U) == 0 ||
+      (Kpd.Debounce & BUTTONS_KPD_DEBOUNCE_MASK) != BUTTONS_KPD_DEBOUNCE_VALUE) {
     return FALSE;
   }
 
@@ -454,6 +460,14 @@ VOID ButtonsWork(WDFWORKITEM Work) {
   }
 }
 
+/* The ACPI window has been declared ReadOnly; the driver now also programs
+   KP_DEBOUNCE/KP_EN, so ReadWrite is equally valid. WriteOnly is not. */
+static BOOLEAN ButtonsKpdWritabilityValid(USHORT Flags) {
+  USHORT Access = (USHORT)(Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK);
+  return (BOOLEAN)(Access == CM_RESOURCE_MEMORY_READ_ONLY ||
+                   Access == CM_RESOURCE_MEMORY_READ_WRITE);
+}
+
 NTSTATUS ButtonsPrepareHardware(
   WDFDEVICE Device,
   WDFCMRESLIST Raw,
@@ -494,7 +508,7 @@ NTSTATUS ButtonsPrepareHardware(
       if (RawMemory != NULL ||
           Descriptor->u.Memory.Start.QuadPart != BUTTONS_KPD_PHYSICAL ||
           Descriptor->u.Memory.Length != BUTTONS_KPD_LENGTH ||
-          (Descriptor->Flags & CM_RESOURCE_MEMORY_READ_ONLY) == 0) {
+          !ButtonsKpdWritabilityValid(Descriptor->Flags)) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
       }
       RawMemory = Descriptor;
@@ -519,7 +533,7 @@ NTSTATUS ButtonsPrepareHardware(
       if (TranslatedMemory != NULL ||
           Descriptor->u.Memory.Start.QuadPart != BUTTONS_KPD_PHYSICAL ||
           Descriptor->u.Memory.Length != BUTTONS_KPD_LENGTH ||
-          (Descriptor->Flags & CM_RESOURCE_MEMORY_READ_ONLY) == 0) {
+          !ButtonsKpdWritabilityValid(Descriptor->Flags)) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
       }
       TranslatedMemory = Descriptor;
@@ -544,7 +558,7 @@ NTSTATUS ButtonsPrepareHardware(
 
   Address = TranslatedMemory->u.Memory.Start;
   D->Registers = (PUCHAR)MmMapIoSpaceEx(
-    Address, BUTTONS_KPD_LENGTH, PAGE_READONLY | PAGE_NOCACHE);
+    Address, BUTTONS_KPD_LENGTH, PAGE_READWRITE | PAGE_NOCACHE);
   if (D->Registers == NULL) return STATUS_INSUFFICIENT_RESOURCES;
 
   if (RawInterrupt != NULL && D->Interrupt == NULL) {
@@ -604,12 +618,21 @@ NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     if (D->Interrupt == NULL) return STATUS_DEVICE_CONFIGURATION_ERROR;
     WDF_INTERRUPT_INFO_INIT(&Info);
     WdfInterruptGetInfo(D->Interrupt, &Info);
+    /* KMDF never fills Polarity for line interrupts (KINTERRUPT_POLARITY is
+       not exposed), so it stays WdfInterruptPolarityUnknown on hardware.
+       Reject only an explicit active-low report. */
     if (Info.Vector != D->TranslatedInterruptVector ||
-        Info.Mode != Latched || Info.Polarity != WdfInterruptActiveHigh ||
+        Info.Mode != Latched || Info.Polarity == WdfInterruptActiveLow ||
         Info.ShareDisposition != CmResourceShareDeviceExclusive) {
       return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
   }
+  /* Same programming as the stock mtk-kpd probe (debounce, then KP_EN=1), in
+     case LK/UEFI left the keypad unprogrammed. Done before WDF connects the
+     edge interrupt; sampling still validates both registers every time. */
+  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers + BUTTONS_KPD_DEBOUNCE),
+                        (USHORT)(BUTTONS_KPD_DEBOUNCE_VALUE & BUTTONS_KPD_DEBOUNCE_MASK));
+  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers + BUTTONS_KPD_ENABLE), 1U);
   InterlockedExchange(&D->SamplePending, 0);
   InterlockedExchange(&D->Active, 1);
   WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(BUTTONS_POLL_MS));

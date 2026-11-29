@@ -46,7 +46,9 @@ static MG_STATUS FakeWrite(void *Context,unsigned Space,unsigned Offset,uint32_t
     Index=Offset&~0x1FU;
     if (Index==0x40U) Registers[1][(Offset-0x40U)/4U]&=~Value;
     else if (Index==0xC0U || Index==0x180U || Index==0x340U) Registers[1][(Offset-0x40U)/4U]|=Value;
-    else if (Index==0x100U || Index==0x1C0U || Index==0x380U) Registers[1][(Offset-0x80U)/4U]&=~Value;
+    else if (Index==0x100U || Index==0x1C0U || Index==0x280U || Index==0x380U)
+      Registers[1][(Offset-0x80U)/4U]&=~Value;
+    else if (Index==0x400U && Offset<0x414U) Registers[1][Offset/4U]=Value; /* DOM_EN */
     else CHECK(0);
   }
   return MgOk;

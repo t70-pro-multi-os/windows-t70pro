@@ -822,7 +822,9 @@ MALI_RESULT MaliMfgControllerSet(MALI_MFG_CONTROLLER *D,uint32_t On) {
         return ControllerFinish(D,R);
     }
     if(!On && !D->Power.References)return ControllerFinish(D,D->State==MaliMfgControllerOff?MaliOk:MaliBusy);
-    MALI_RESULT R;
+    MALI_RESULT R=MaliOk;
+    if(On && D->Io.Prepare)R=D->Io.Prepare(D->Io.Registers.Context);
+    if(R)return ControllerFinish(D,R);
     if(On)R=ControllerPoint(D);
     else R=MaliMfgRailsReleaseReady(D->Io.Rails);
     if(R)return ControllerFinish(D,R);

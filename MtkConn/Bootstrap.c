@@ -12,8 +12,14 @@
 #define CONN_RESET_PRESERVE 0x00ffefffU
 #define CONN_DRAM_BASE 0x40000000ULL
 /* Stock mtk-btcvsd-snd mediatek,offset: INFRACFG_AO +0xf00, bit 11. */
-#define CONN_SCO_IRQ_MASK_OFFSET 0x0f00U
-#define CONN_SCO_IRQ_MASK 0x00000800U
+#define CONN_SCO_IRQ_MASK_OFFSET T70_CONN_SCO_IRQ_MASK_OFFSET
+#define CONN_SCO_IRQ_MASK T70_CONN_SCO_IRQ_MASK
+/* Whole A-die probe budget (3 rounds x 2 candidates). A healthy probe ends
+ * after one or two candidates in well under this; a CONN island that never
+ * acknowledges would otherwise spend the stock 1 s scpsys/bus-protection
+ * poll timeout in every attempt. Expiry fails the remaining waits; the stop
+ * that follows runs without a deadline. */
+#define CONN_ADIE_PROBE_BUDGET_100NS 5000000ULL
 
 static NTSTATUS ExactSuccess(NTSTATUS Status);
 
@@ -80,27 +86,69 @@ NTSTATUS T70ConnPrepareHardware(T70_CONN_BOOTSTRAP *Owner,
     return STATUS_SUCCESS;
 }
 
+_Static_assert(T70_CONN_EMI_HANDOFF_EMI_BYTES == MTK_CONN_EMI_SIZE &&
+               T70_CONN_EMI_HANDOFF_ALIGNMENT == MTK_CONN_EMI_ALIGN &&
+               T70_CONN_EMI_HANDOFF_LIMIT == MTK_CONN_EMI_LIMIT,
+               "firmware CONN EMI record must match the CONN power contract");
+
+NTSTATUS T70ConnReadEmiHandoff(T70_CONN_BOOTSTRAP *Owner,
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawRecord,
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *TranslatedRecord)
+{
+    if (!Owner || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Owner->EmiHandoffValid = FALSE;
+    Owner->EmiHandoffBase = 0;
+    if (!RawRecord || !TranslatedRecord ||
+        RawRecord->Type != CmResourceTypeMemory || TranslatedRecord->Type != CmResourceTypeMemory ||
+        RawRecord->u.Memory.Start.QuadPart != (LONGLONG)T70_CONN_EMI_HANDOFF_ADDRESS ||
+        RawRecord->u.Memory.Length != T70_CONN_EMI_HANDOFF_BYTES ||
+        TranslatedRecord->u.Memory.Length != T70_CONN_EMI_HANDOFF_BYTES ||
+        TranslatedRecord->u.Memory.Start.QuadPart <= 0 ||
+        (TranslatedRecord->u.Memory.Start.QuadPart & (sizeof(ULONGLONG) - 1)) != 0) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    const volatile UCHAR *Record = MmMapIoSpaceEx(TranslatedRecord->u.Memory.Start,
+                                                  T70_CONN_EMI_HANDOFF_BYTES,
+                                                  PAGE_READONLY | PAGE_NOCACHE);
+    if (!Record) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    T70_CONN_EMI_HANDOFF Handoff;
+    PUCHAR Copy = (PUCHAR)&Handoff;
+    for (ULONG Index = 0; Index < sizeof(Handoff); ++Index) {
+        Copy[Index] = Record[Index];
+    }
+    MmUnmapIoSpace((PVOID)Record, T70_CONN_EMI_HANDOFF_BYTES);
+    if (!T70ConnEmiHandoffIsValid(&Handoff) || Handoff.EmiBase < CONN_DRAM_BASE) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Owner->EmiHandoffBase = Handoff.EmiBase;
+    Owner->EmiHandoffValid = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/* Map the LK-reserved, firmware-validated consys EMI. Never allocate a
+ * substitute: stock connsys DMA is confined to the LK region. Normal
+ * non-cacheable (write-combined) memory permits the ROM copy and zeroing. */
 static NTSTATUS ReserveEmi(T70_CONN_BOOTSTRAP *Owner)
 {
-    PHYSICAL_ADDRESS Low = { .QuadPart = CONN_DRAM_BASE };
-    PHYSICAL_ADDRESS High = { .QuadPart = MTK_CONN_EMI_LIMIT - 1 };
-    PHYSICAL_ADDRESS Boundary = { .QuadPart = MTK_CONN_EMI_ALIGN };
-    /* Request the full remap granule so Windows cannot place pages in its padding. */
-    PUCHAR Emi = MmAllocateContiguousMemorySpecifyCache(
-        MTK_CONN_EMI_ALIGN, Low, High, Boundary, MmNonCached);
+    if (!Owner->EmiHandoffValid || !Owner->EmiHandoffBase ||
+        (Owner->EmiHandoffBase & (MTK_CONN_EMI_ALIGN - 1)) != 0 ||
+        Owner->EmiHandoffBase < CONN_DRAM_BASE ||
+        Owner->EmiHandoffBase > MTK_CONN_EMI_LIMIT - MTK_CONN_EMI_SIZE) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    PHYSICAL_ADDRESS Base = { .QuadPart = (LONGLONG)Owner->EmiHandoffBase };
+    PUCHAR Emi = MmMapIoSpaceEx(Base, MTK_CONN_EMI_SIZE, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (!Emi) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    LONGLONG Base = MmGetPhysicalAddress(Emi).QuadPart;
-    if (Base < Low.QuadPart || Base > High.QuadPart + 1 - MTK_CONN_EMI_ALIGN ||
-        (Base & (MTK_CONN_EMI_ALIGN - 1)) != 0) {
-        MmFreeContiguousMemory(Emi);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    RtlZeroMemory(Emi, MTK_CONN_EMI_ALIGN);
+    RtlZeroMemory(Emi, MTK_CONN_EMI_SIZE);
     KeMemoryBarrier();
     Owner->Emi = Emi;
-    Owner->EmiBase = (ULONGLONG)Base;
+    Owner->EmiBase = Owner->EmiHandoffBase;
     return STATUS_SUCCESS;
 }
 
@@ -109,9 +157,15 @@ static PULONG Register(T70_CONN_BOOTSTRAP *Owner, MTK_CONN_ROM_REGION Region, un
     if (Region == MtkConnRomRgu) {
         return Offset == CONN_RESET_OFFSET ? Owner->Reset : NULL;
     }
+    /* MtkConnSysram carries the stock conn_reg.mcu_top_misc_on_base registers
+     * (consys reg[8] = 0x180c1000: CONN_ON_RSV 0x130, MCU_EMI_SLPPROT_EN 0x168,
+     * OSC_CTL 0x200/0x204, RC_OSC_CTL_0 0x240, CONN_ON_ADIE_CTL 0x500 in
+     * wmt_drv mt6789.h/mt6789_pos_gen.h). 0x18004000 is reg[9], the WLAN
+     * CONN_HIF PDMA block (WPDMA_INT_STA/MSK at +0x200/+0x204), which CONN
+     * start must never program while WLAN is off. */
     static const ULONG Base[] = {
         [MtkConnRomTop] = 0xb1000, [MtkConnRomMcuCfg] = 0x02000,
-        [MtkConnHostCsr] = 0x07000, [MtkConnSysram] = 0x04000,
+        [MtkConnHostCsr] = 0x07000, [MtkConnSysram] = 0xc1000,
         [MtkConnMcuMem] = 0xc0000, [MtkConnRfSpi] = 0xc6000
     };
     if ((unsigned)Region >= RTL_NUMBER_OF(Base) || !Base[Region] ||
@@ -230,7 +284,13 @@ static NTSTATUS RestoreScoIrqMask(T70_CONN_BOOTSTRAP *Owner)
 
 static int WaitUs(void *Context, unsigned Microseconds)
 {
-    UNREFERENCED_PARAMETER(Context);
+    T70_CONN_BOOTSTRAP *Owner = Context;
+    if (Owner && Owner->WaitDeadline) {
+        ULONGLONG Counter;
+        if (KeQueryInterruptTimePrecise(&Counter) >= Owner->WaitDeadline) {
+            return STATUS_IO_TIMEOUT;
+        }
+    }
     if (Microseconds <= 50U) {
         KeStallExecutionProcessor(Microseconds);
         return STATUS_SUCCESS;
@@ -385,7 +445,10 @@ NTSTATUS T70ConnStart(T70_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         Result = MtkConnBootInit(&Owner->Boot, &PowerIo, &BootIo);
     }
     if (Result == MtkConnPowerOk) {
+        ULONGLONG Counter;
+        Owner->WaitDeadline = KeQueryInterruptTimePrecise(&Counter) + CONN_ADIE_PROBE_BUDGET_100NS;
         Result = MtkConnBootProbeAdie(&Owner->Boot, Owner->EmiBase, MTK_CONN_EMI_SIZE, &ProbeIo, &Adie);
+        Owner->WaitDeadline = 0;
     }
     if (Result == MtkConnPowerOk) {
         Result = MtkConnBootStartPowered(&Owner->Boot, Owner->EmiBase, MTK_CONN_EMI_SIZE, Adie,
@@ -518,7 +581,7 @@ NTSTATUS T70ConnStop(T70_CONN_BOOTSTRAP *Owner)
     RtlZeroMemory(&Owner->Pins, sizeof(Owner->Pins));
     RtlZeroMemory(&Owner->Power, sizeof(Owner->Power));
     RtlZeroMemory(&Owner->Pmic, sizeof(Owner->Pmic));
-    MmFreeContiguousMemory(Owner->Emi);
+    MmUnmapIoSpace(Owner->Emi, MTK_CONN_EMI_SIZE);
     Owner->Emi = NULL;
     Owner->EmiBase = 0;
     return STATUS_SUCCESS;
@@ -531,6 +594,8 @@ NTSTATUS T70ConnReleaseHardware(T70_CONN_BOOTSTRAP *Owner)
     }
     Owner->Adie = 0;
     Owner->Boot.Ready = 0;
+    Owner->EmiHandoffValid = FALSE;
+    Owner->EmiHandoffBase = 0;
     if (Owner->Reset) {
         MmUnmapIoSpace(Owner->Reset, sizeof(ULONG));
         Owner->Reset = NULL;

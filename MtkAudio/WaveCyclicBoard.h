@@ -15,6 +15,12 @@ struct T70_WAVECYCLIC_BOARD_CONTRACT {
  // If supplied, ClaimDomain establishes software ownership only. This separate
  // callback must prove physical access/firmware exclusion BEFORE any mapping.
  NTSTATUS (*AccessReady)(void *)=nullptr;
+ // Optional AFE-internal power/clock sequence on the leased mapping. PowerOn
+ // runs after the mapping lease and before PortCls/IRQ setup (which read AFE
+ // registers); PowerOff runs after IRQ disconnect and stream detach, before
+ // the lease ends. PowerOff is attempted whenever PowerOn was attempted.
+ NTSTATUS (*PowerOn)(void *,T70_AFE_MAPPED_IO *)=nullptr;
+ NTSTATUS (*PowerOff)(void *,T70_AFE_MAPPED_IO *)=nullptr;
 };
 struct T70_WAVECYCLIC_BOARD {
  T70_WAVECYCLIC_PORT_OWNER Port;
@@ -24,7 +30,7 @@ struct T70_WAVECYCLIC_BOARD {
  PUNKNOWN Parent;
  PRESOURCELIST Resources;
  NTSTATUS StartStatus,CleanupStatus;
- bool Attempted,DomainHeld,Lease,Started;
+ bool Attempted,DomainHeld,Lease,Started,Powered;
  NTSTATUS (*BeforeIrqClose)(void *);void *StreamOwner;
 };
 /* Actual StartDevice inputs and explicit actual PDO; no automatic discovery.

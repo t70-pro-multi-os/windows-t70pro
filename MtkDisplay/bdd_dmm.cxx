@@ -502,7 +502,18 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetVidPnSourceVisibility(_In_ CONST DXGKARG_SETVI
 
     if (!pSetVidPnSourceVisibility || (pSetVidPnSourceVisibility->VidPnSourceId != 0 &&
         pSetVidPnSourceVisibility->VidPnSourceId != D3DDDI_ID_ALL)) return STATUS_INVALID_PARAMETER;
-    if (pSetVidPnSourceVisibility->Visible && !IsScanoutReady()) return STATUS_DEVICE_NOT_READY;
+    // Record visibility even while scanout is gated (monitor off, D0 pending):
+    // every write checks IsScanoutReady() and scanout return forces a full repaint.
+    if (pSetVidPnSourceVisibility->Visible && IsDriverActive() &&
+        m_AdapterPowerState == PowerDeviceD0 && m_MonitorPowerState != PowerDeviceD0)
+    {
+        // Windows may turn a path back on without a child D0 notification (WDK
+        // DXGKARG_COMMITVIDPN_FLAGS remarks); visibility requests scanout.
+        m_MonitorPowerState = PowerDeviceD0;
+        CleanUp(TRUE);
+        m_LastResumeStatus = ReacquireFrameBuffer(TRUE);
+        if (NT_SUCCESS(m_LastResumeStatus)) InterlockedExchange(&m_PowerTransition,0);
+    }
     BDD_ASSERT((pSetVidPnSourceVisibility->VidPnSourceId < MAX_VIEWS) ||
                (pSetVidPnSourceVisibility->VidPnSourceId == D3DDDI_ID_ALL));
 
@@ -536,7 +547,6 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
     if (!guard.Acquired) return STATUS_DEVICE_BUSY;
 
     if (!pCommitVidPn || pCommitVidPn->AffectedVidPnSourceId != 0) return STATUS_INVALID_PARAMETER;
-    if (pCommitVidPn->hFunctionalVidPn && !IsScanoutAllowed()) return STATUS_DEVICE_NOT_READY;
     DXGKARG_ISSUPPORTEDVIDPN supported = {};
     supported.hDesiredVidPn = pCommitVidPn->hFunctionalVidPn;
     NTSTATUS supportStatus = IsSupportedVidPn(&supported);
@@ -555,13 +565,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
     CONST D3DKMDT_VIDPN_PRESENT_PATH*        pVidPnPresentPath = NULL;
     CONST D3DKMDT_VIDPN_SOURCE_MODE*         pPinnedVidPnSourceModeInfo = NULL;
 
-    // Check this CommitVidPn is for the mode change notification when monitor is in power off state.
-    if (pCommitVidPn->Flags.PathPoweredOff)
-    {
-        // Ignore the commitVidPn call for the mode change notification when monitor is in power off state.
-        Status = STATUS_SUCCESS;
-        goto CommitVidPnExit;
-    }
+    // A PathPoweredOff commit (mode change while the monitor is off) and a commit
+    // during a power transition still define the topology for later presents.
+    // SetSourceModeAndPath records it without mapping or writing the scanout.
 
     // Get the VidPn Interface so we can get the 'Source Mode Set' and 'VidPn Topology' interfaces
     Status = m_DxgkInterface.DxgkCbQueryVidPnInterface(pCommitVidPn->hFunctionalVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &pVidPnInterface);
@@ -665,7 +671,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN* CONST
             goto CommitVidPnExit;
         }
 
-        Status = SetSourceModeAndPath(pPinnedVidPnSourceModeInfo, pVidPnPresentPath);
+        Status = SetSourceModeAndPath(pPinnedVidPnSourceModeInfo, pVidPnPresentPath,
+                                      !pCommitVidPn->Flags.PathPoweredOff);
         if (!NT_SUCCESS(Status))
         {
             goto CommitVidPnExit;
@@ -746,11 +753,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::UpdateActiveVidPnPresentPath(_In_ CONST DXGKARG_U
 //
 
 NTSTATUS BASIC_DISPLAY_DRIVER::SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_MODE* pSourceMode,
-                                                    CONST D3DKMDT_VIDPN_PRESENT_PATH* pPath)
+                                                    CONST D3DKMDT_VIDPN_PRESENT_PATH* pPath,
+                                                    BOOLEAN PathPoweredOn)
 {
     PAGED_CODE();
 
-    if (!IsScanoutAllowed()) return STATUS_DEVICE_NOT_READY;
     NTSTATUS valid = IsVidPnPathFieldsValid(pPath);
     if (!NT_SUCCESS(valid)) return valid;
     valid = IsVidPnSourceModeFieldsValid(pSourceMode);
@@ -769,7 +776,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_M
     pCurrentBddMode->SrcModeWidth = pSourceMode->Format.Graphics.PrimSurfSize.cx;
     pCurrentBddMode->SrcModeHeight = pSourceMode->Format.Graphics.PrimSurfSize.cy;
     pCurrentBddMode->Rotation = rotation;
-
+    pCurrentBddMode->Flags.FullscreenPresent = TRUE;
+    // Monitor off, power transition or failed D0 revalidation: keep the mode for
+    // later presents. D0 reacquisition maps the scanout again and repaints.
+    if (!PathPoweredOn || !IsScanoutAllowed()) return STATUS_SUCCESS;
 
     if (!pCurrentBddMode->Flags.DoNotMapOrUnmap && !pCurrentBddMode->FrameBuffer.Ptr)
     {

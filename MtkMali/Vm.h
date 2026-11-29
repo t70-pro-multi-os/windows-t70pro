@@ -38,4 +38,8 @@ NTSTATUS MtkMaliVmHold(MALI_VM *,MALI_VM_HOLD *,uint64_t Owner,uint64_t Root);
 NTSTATUS MtkMaliVmDrop(MALI_VM *,MALI_VM_HOLD *);
 NTSTATUS MtkMaliVmLookup(MALI_VM *,const MALI_VM_HOLD *,uint64_t GpuVa,MALI_VM_PAGE *);
 int MtkMaliVmIsTablePage(const MALI_VM *,uint64_t Physical);
+/* PASSIVE, DDI gate held. Table walk of Owner's mirrored tables from Root,
+   without the allocation binding Lookup requires: for kernel-owned pages such
+   as the paging monitored fence that only the paging process maps. */
+NTSTATUS MtkMaliVmTranslate(MALI_VM *,uint64_t Owner,uint64_t Root,uint64_t GpuVa,uint64_t *Physical);
 #endif

@@ -3,6 +3,7 @@
 #include "WaveCyclicFactory.h"
 #include "AudioExportOwner.h"
 #include <ksmedia.h>
+#include "KsGuid.h"
 #include <cstdlib>
 #include <cassert>
 #include <initializer_list>
@@ -48,6 +49,8 @@ static NTSTATUS PrepareStatus,StoppedStatus;static unsigned Prepared,Stopped;
 static NTSTATUS PrepareState(void *){++Prepared;if(PrepareStatus)return PrepareStatus;Registers[0x5c/4]=0x123400;Registers[0x58/4]=0;return 0;}
 static NTSTATUS StoppedState(void *){++Stopped;return StoppedStatus;}
 static NTSTATUS Confirm(void *){return ConfirmStatus;}
+static T70WaveCyclicStream *RestoreTarget;static unsigned RestoreCalls;static NTSTATUS RestoreResult;
+static NTSTATUS ReadyRestore(void *){++RestoreCalls;RestoreResult=RestoreTarget->RestoreDl1();return RestoreResult;}
 static NTSTATUS Remove(void *){return RemoveStatus;}
 // Factory tests replace MMIO and IRQ locking only; real stream/buffer/miniport
 // functions execute below. Full owner concurrency is covered separately.
@@ -86,9 +89,9 @@ static void FactoryTests(){
   auto U16=[&](unsigned A,unsigned X){V[A]=(unsigned char)X;V[A+1]=(unsigned char)(X>>8);};
   auto U32=[&](unsigned A,unsigned X){for(unsigned J=0;J<4;J++)V[A+J]=(unsigned char)(X>>(J*8));};
   K.FormatSize=104;K.SampleSize=Frame;
-  K.MajorFormat=GUID{STATIC_KSDATAFORMAT_TYPE_AUDIO};K.SubFormat=GUID{STATIC_KSDATAFORMAT_SUBTYPE_PCM};K.Specifier=GUID{STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX};
+  K.MajorFormat=GUID T70_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO);K.SubFormat=GUID T70_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM);K.Specifier=GUID T70_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
   U16(0,0xfffe);U16(2,Channels);U32(4,Rate);U32(8,Rate*Frame);U16(12,Frame);U16(14,16);U16(16,22);U16(18,16);U32(20,Channels==2?3:4);
-  GUID PCM={STATIC_KSDATAFORMAT_SUBTYPE_PCM};memcpy(V+24,&PCM,16);
+  GUID PCM=T70_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM);memcpy(V+24,&PCM,16);
   // Model PortCls negotiation before the actual NewStream/factory/stream flow.
   PPCFILTER_DESCRIPTOR Desc=nullptr;assert(Mini->GetDescription(&Desc)==0);
   PKSDATARANGE Matching=nullptr;
@@ -282,7 +285,7 @@ static void ServiceFactoryTests(){
   assert(T70WaveCyclicMiniport::Create(&P,Provider,&M)==0&&M->Init(nullptr,B.Resources,&P)==0);
   alignas(8) unsigned char W[104]={};auto Put16=[&](unsigned A,unsigned V){W[A]=(unsigned char)V;W[A+1]=(unsigned char)(V>>8);};
   auto Put32=[&](unsigned A,uint32_t V){for(unsigned I=0;I<4;I++)W[A+I]=(unsigned char)(V>>(I*8));};
-  GUID Audio={STATIC_KSDATAFORMAT_TYPE_AUDIO},Pcm={STATIC_KSDATAFORMAT_SUBTYPE_PCM},Wave={STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX};
+  GUID Audio=T70_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO),Pcm=T70_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM),Wave=T70_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
   Put32(0,82);memcpy(W+16,&Audio,16);memcpy(W+32,&Pcm,16);memcpy(W+48,&Wave,16);
   Put16(64,1);Put16(66,2);Put32(68,48000);Put32(72,192000);Put16(76,4);Put16(78,16);
   PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP GroupOut=nullptr;
@@ -366,7 +369,7 @@ static void ResizeTests(){
   assert(T70WaveCyclicMiniport::Create(&P,Provider,&M)==0&&M->Init(nullptr,B.Resources,&P)==0);
   unsigned char W[104]={};auto Put16=[&](unsigned A,unsigned V){W[A]=(unsigned char)V;W[A+1]=(unsigned char)(V>>8);};
   auto Put32=[&](unsigned A,uint32_t V){for(unsigned I=0;I<4;I++)W[A+I]=(unsigned char)(V>>(I*8));};
-  GUID Audio={STATIC_KSDATAFORMAT_TYPE_AUDIO},Pcm={STATIC_KSDATAFORMAT_SUBTYPE_PCM},Wave={STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX};
+  GUID Audio=T70_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO),Pcm=T70_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM),Wave=T70_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
   Put32(0,82);memcpy(W+16,&Audio,16);memcpy(W+32,&Pcm,16);memcpy(W+48,&Wave,16);
   Put16(64,1);Put16(66,2);Put32(68,48000);Put32(72,192000);Put16(76,4);Put16(78,16);
   PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP GroupOut=nullptr;
@@ -612,6 +615,36 @@ int main(){
   assert(Status!=0&&Stream->SetState(KSSTATE_RUN)==STATUS_DEVICE_NOT_READY);
   RemoveStatus=STATUS_DEVICE_NOT_READY;assert(Stream->Close()!=0&&V.Uses==1);RemoveStatus=0;Fail=0;
   assert(Stream->Close()==0&&Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);
+ }
+ // Adapter D0 after a power loss: RestoreDl1 re-executes the stopped DL1
+ // register subset from the current plan; refused while running/faulted.
+ {
+  Port Q;T70_WAVECYCLIC_BUFFER V={};T70WaveCyclicStream *Stream=nullptr;
+  assert(T70WaveCyclicBufferAcquire(&V,&Q,192,4)==0&&T70WaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
+  Calls=Fail=Prepared=Stopped=0;ConfirmStatus=ExecuteStatus=RemoveStatus=PrepareStatus=StoppedStatus=0;SkipExecute=false;memset(Registers,0,sizeof Registers);
+  T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_CONFIG_RESULT Config={};
+  assert(Stream->RestoreDl1()==0&&!Calls);                       // nothing programmed
+  assert(Stream->ConfigureDl1(Io,Confirm,Remove,nullptr,Execute,&Q,&Config)==0&&Stream->BindPositionExecutor(PositionExecute,&Q)==0);
+  Calls=0;assert(Stream->RestoreDl1()==0&&!Calls);               // not state-bound
+  RestoreTarget=Stream;
+  assert(Stream->BindStateControl(&Q,PrepareState,ReadyRestore,StoppedState)==0);
+  Calls=0;assert(Stream->RestoreDl1()==0&&!Calls);               // STOP: ACQUIRE reprograms
+  assert(Stream->SetState(KSSTATE_ACQUIRE)==0&&Stream->SetState(KSSTATE_PAUSE)==0);
+  static uint32_t Saved[0x800];memcpy(Saved,Registers,sizeof Saved);
+  memset(Registers,0,sizeof Registers);                            // registers reset
+  Calls=0;assert(Stream->RestoreDl1()==0&&Calls>0);
+  for(unsigned I=0;I<0x800;I++)if(I!=0x58/4&&I!=0x5c/4)assert(Registers[I]==Saved[I]);
+  Irql=DISPATCH_LEVEL;assert(Stream->RestoreDl1()==STATUS_INVALID_PARAMETER);Irql=0;
+  ExecuteStatus=STATUS_DEVICE_NOT_READY;assert(Stream->RestoreDl1()==STATUS_DEVICE_NOT_READY);ExecuteStatus=0;
+  Fail=1;Calls=0;assert(Stream->RestoreDl1()==STATUS_DEVICE_DATA_ERROR);Fail=0;
+  // From the bound Ready provider during PAUSE->RUN, before the start.
+  memset(Registers,0,sizeof Registers);Registers[0x5c/4]=0x123400;Calls=0;RestoreCalls=0;
+  assert(Stream->SetState(KSSTATE_RUN)==0&&RestoreCalls==1&&RestoreResult==0);
+  for(unsigned I=0;I<0x800;I++)if(I!=0x58/4&&I!=0x5c/4&&I!=0x1b04/4&&I!=0x300/4&&I!=0x2e4/4&&I!=0x3a0/4)assert(Registers[I]==Saved[I]);
+  Calls=0;assert(Stream->RestoreDl1()==STATUS_DEVICE_NOT_READY&&!Calls); // RUN
+  assert(Stream->SetState(KSSTATE_PAUSE)==0&&Stream->RestoreDl1()==0);
+  assert(Stream->Close()==0&&Stream->RestoreDl1()==STATUS_INVALID_DEVICE_STATE);
+  assert(Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);RestoreTarget=nullptr;
  }
  ResizeTests();
  NormalizeTests();

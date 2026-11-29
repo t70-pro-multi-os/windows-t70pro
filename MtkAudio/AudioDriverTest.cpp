@@ -14,8 +14,10 @@
 #include <atomic>
 #include <unistd.h>
 #include <sys/wait.h>
+#include "AudioHardware.h"
+#include <cstring>
 extern "C" {
-#include "AwSpbResources.h"
+#include "AfeBringup.h"
 }
 static thread_local unsigned Irql;
 static std::atomic<unsigned> Checks;
@@ -30,36 +32,63 @@ static unsigned FrameworkCreates,FrameworkDeletes,FrameworkLive;
 static bool FailFramework;
 static unsigned AmplifierOpens,AmplifierCloses,AmplifierReads,BadAmplifier;
 static NTSTATUS AmplifierStartStatus=STATUS_DEVICE_NOT_READY;
-extern "C" NTSTATUS T70AwSpbResourcesAcquire(T70_AW_SPB_RESOURCES *O,const T70_AW_SPB_RESOURCE R[2]){
- C(!O->Open&&FrameworkLive==1);
- for(unsigned Channel=0;Channel<2;Channel++){
-  C(R[Channel].Device==(void *)(uintptr_t)0x5678&&R[Channel].Connection);
-  C(R[Channel].Connection->u.Connection.IdLowPart==Channel+2&&
-    R[Channel].Connection->u.Connection.IdHighPart==1);
-  C(R[Channel].ControllerBase==0x11e01000&&R[Channel].Address==0x34+Channel&&R[Channel].Channel==Channel);
-  O->Target[Channel].Target=(void *)(uintptr_t)(0xa0+Channel);
- }
- O->Open=1;AmplifierOpens++;return STATUS_SUCCESS;
+// Platform/amplifier/AFE services have their own real-code host tests
+// (AudioPlatformTest, AudioHardwareTest, AfeBringupTest, AwStartTest).
+static NTSTATUS PlatformStatus=STATUS_DEVICE_NOT_READY;static unsigned PlatformCalls;
+static bool ResumeVerify;static T70_AUDIO_PLATFORM_CODE PlatformFailCode=T70AudioPlatformDomainOff;
+extern "C" NTSTATUS T70AudioPlatformVerify(T70_AUDIO_PLATFORM_RESULT *R){
+ C(R&&(!FrameworkLive||ResumeVerify));PlatformCalls++;std::memset(R,0,sizeof *R);
+ R->Code=PlatformStatus?PlatformFailCode:T70AudioPlatformReady;R->Offset=0x16c;return PlatformStatus;
 }
-extern "C" NTSTATUS T70AwSpbIdentify88261(WDFIOTARGET T,USHORT *Id){
- auto Channel=(uintptr_t)T-0xa0;
- C(Channel<2&&Id&&FrameworkLive==1);
- AmplifierReads++;
- if(BadAmplifier==Channel+1)return STATUS_NO_SUCH_DEVICE;
- *Id=0x2113;return STATUS_SUCCESS;
+struct _T70_AUDIO_AMPLIFIERS {unsigned Magic;};static _T70_AUDIO_AMPLIFIERS AmpObject;
+static NTSTATUS AmpUpStatus,AmpDownStatus;static unsigned AmpUps,AmpDowns;
+extern "C" NTSTATUS T70AudioAmplifiersOpen(PDEVICE_OBJECT F,PDEVICE_OBJECT P,const CM_PARTIAL_RESOURCE_DESCRIPTOR *C0,
+ const CM_PARTIAL_RESOURCE_DESCRIPTOR *C1,T70_AUDIO_AMPLIFIERS **Out,T70_AUDIO_AMP_RESULT *R){
+ C(F==ExpectedDevice&&P==AssociatedPdo&&!FrameworkLive&&Out&&R&&C0&&C1&&PlatformCalls);
+ C(C0->u.Connection.IdLowPart==2&&C1->u.Connection.IdLowPart==3&&C0->u.Connection.IdHighPart==1&&C1->u.Connection.IdHighPart==1);
+ if(FailFramework){R->Status=STATUS_INSUFFICIENT_RESOURCES;R->Stage=T70AudioStageAmpOpen;return R->Status;}
+ AmplifierReads+=BadAmplifier?BadAmplifier:2;   // identity reads stop at the bad channel
+ if(BadAmplifier){R->Status=STATUS_NO_SUCH_DEVICE;R->Stage=T70AudioStageAmpIdentify;R->Channel=BadAmplifier-1;return R->Status;}
+ FrameworkCreates++;FrameworkLive++;AmplifierOpens++;*Out=&AmpObject;R->Status=0;return STATUS_SUCCESS;
 }
-extern "C" NTSTATUS T70AwSpbResourcesRelease(T70_AW_SPB_RESOURCES *O){
- C(O->Open&&FrameworkLive==1&&O->Target[0].Target&&O->Target[1].Target);
- O->Open=0;AmplifierCloses++;return STATUS_SUCCESS;
+extern "C" void T70AudioAmplifiersClose(T70_AUDIO_AMPLIFIERS *A){C(A==&AmpObject&&FrameworkLive==1);FrameworkLive--;FrameworkDeletes++;AmplifierCloses++;}
+extern "C" NTSTATUS T70AudioAmplifiersPowerUp(T70_AUDIO_AMPLIFIERS *A,T70_AUDIO_AMP_RESULT *R){
+ C(A==&AmpObject&&R);AmpUps++;R->Status=AmpUpStatus;R->Stage=T70AudioStageAmpPower;return AmpUpStatus;
 }
-WDFDRIVER WdfGetDriver(){return (WDFDRIVER)(uintptr_t)0x1234;}
-NTSTATUS WdfDeviceMiniportCreate(WDFDRIVER Driver,WDF_OBJECT_ATTRIBUTES *,PDEVICE_OBJECT Fdo,
- PDEVICE_OBJECT Lower,PDEVICE_OBJECT Pdo,WDFDEVICE *Out){
- C(Driver==WdfGetDriver()&&Fdo==ExpectedDevice&&Pdo==AssociatedPdo&&!Lower);
- if(FailFramework)return STATUS_INSUFFICIENT_RESOURCES;
- C(!FrameworkLive);FrameworkCreates++;FrameworkLive++;*Out=(WDFDEVICE)(uintptr_t)0x5678;return STATUS_SUCCESS;
+extern "C" NTSTATUS T70AudioAmplifiersPowerDown(T70_AUDIO_AMPLIFIERS *A){C(A==&AmpObject);AmpDowns++;return AmpDownStatus;}
+static bool AmpProfiled=true;
+static NTSTATUS AmpRestoreStatus;static unsigned AmpRestores;
+extern "C" NTSTATUS T70AudioAmplifiersRestore(T70_AUDIO_AMPLIFIERS *A,T70_AUDIO_AMP_RESULT *R){
+ C(A==&AmpObject&&R&&FrameworkLive==1&&Irql==PASSIVE_LEVEL);AmpRestores++;
+ R->Status=AmpRestoreStatus;R->Stage=T70AudioStageAmpProfile;R->Channel=1;return AmpRestoreStatus;
 }
-void WdfObjectDelete(void *Object){C(Object==(void *)(uintptr_t)0x5678&&FrameworkLive==1);FrameworkLive--;FrameworkDeletes++;}
+// PortCls adapter power registration edge.
+static PUNKNOWN PowerObject;static unsigned PowerRegisters,PowerUnregisters;static NTSTATUS PowerRegisterStatus;
+NTSTATUS PcRegisterAdapterPowerManagement(PUNKNOWN U,void *D){
+ C(U&&D==ExpectedDevice);PowerRegisters++;if(PowerRegisterStatus)return PowerRegisterStatus;
+ void *Interface=nullptr;static const GUID Id={0x793417d0,0x35fe,0x11d1,{0xad,0x08,0x00,0xa0,0xc9,0x0a,0xb1,0xb0}};
+ C(U->QueryInterface(Id,&Interface)==0&&Interface);PowerObject=(PUNKNOWN)Interface;return 0;
+}
+NTSTATUS PcUnregisterAdapterPowerManagement(PDEVICE_OBJECT D){
+ C(D==ExpectedDevice&&PowerObject);PowerUnregisters++;PowerObject->Release();PowerObject=nullptr;return 0;
+}
+LONG InterlockedExchange(volatile LONG *P,LONG V){return __atomic_exchange_n(P,V,__ATOMIC_SEQ_CST);}
+extern "C" BOOLEAN T70AudioAmplifiersProfiled(const T70_AUDIO_AMPLIFIERS *A){C(A==&AmpObject&&FrameworkLive==1);return AmpProfiled;}
+static unsigned Records;static ULONG LastStage,LastValue;static NTSTATUS LastRecord;
+extern "C" void T70AudioRecordStart(PDEVICE_OBJECT P,ULONG Stage,NTSTATUS S,ULONG,ULONG V){C(P==AssociatedPdo);Records++;LastStage=Stage;LastRecord=S;LastValue=V;}
+static unsigned AfeOns,AfeOffs,SpeakerEnables,SpeakerDisables;static bool AfeOnFail,SpeakerFail;
+static T70_AFE_BRINGUP_RESULT Bringup(bool Ok){T70_AFE_BRINGUP_RESULT R={};R.Completed=Ok;R.Status=Ok?0:STATUS_DEVICE_DATA_ERROR;return R;}
+extern "C" int32_t T70AfeMappedRead32(void *,uint32_t,uint32_t *){assert(false);return STATUS_DEVICE_NOT_READY;}
+extern "C" int32_t T70AfeMappedWrite32(void *,uint32_t,uint32_t){assert(false);return STATUS_DEVICE_NOT_READY;}
+extern "C" T70_AFE_BRINGUP_RESULT T70AfePowerOn(const T70_AFE_FORMAT_IO *Io){C(Io&&Io->Read32==T70AfeMappedRead32&&Io->Write32==T70AfeMappedWrite32);AfeOns++;return Bringup(!AfeOnFail);}
+extern "C" T70_AFE_BRINGUP_RESULT T70AfePowerOff(const T70_AFE_FORMAT_IO *Io,void (*Stall)(void *,uint32_t),void *){C(Io&&Stall);AfeOffs++;return Bringup(true);}
+extern "C" T70_AFE_BRINGUP_RESULT T70AfeSpeakerEnable(const T70_AFE_FORMAT_IO *Io,uint32_t Rate){C(Io&&Rate==48000);SpeakerEnables++;return Bringup(!SpeakerFail);}
+extern "C" T70_AFE_BRINGUP_RESULT T70AfeSpeakerDisable(const T70_AFE_FORMAT_IO *Io){C(Io);SpeakerDisables++;return Bringup(true);}
+void KeStallExecutionProcessor(ULONG){}
+static NTSTATUS ExecuteStatus;static unsigned Executes;
+NTSTATUS T70AfeIrqRecoveryExecute(void *R,NTSTATUS (*F)(void *),void *A){
+ C(R==&LastBoard->Irq&&F&&A);Executes++;return ExecuteStatus?ExecuteStatus:F(A);
+}
 unsigned char KeGetCurrentIrql(){return (unsigned char)Irql;}
 void *ExAllocatePool2(uint64_t,size_t N,ULONG){++Allocations;if(Fail==Allocations)return nullptr;return calloc(1,N);}
 void ExFreePoolWithTag(void *P,ULONG){++Frees;free(P);}
@@ -135,6 +164,9 @@ public:ULONG Refs=1,Count=1,IrqCount=1,ConnectionCount=2;
 // runtime owner, PDO/domain ownership and export gate are actual production code.
 #include "WaveCyclicFactory.h"
 #include "AudioEndpoint.h"
+// The fixture never owns a concrete stream (Factory.Stream stays null); the
+// stream-side DL1 restore has its own real-code test in WaveCyclicStreamTest.
+NTSTATUS T70WaveCyclicStream::RestoreDl1(){assert(false);return STATUS_DEVICE_NOT_READY;}
 static bool PublishFixture;
 static T70_WAVECYCLIC_FACTORY *LastFactory;
 #define TESTREFS ULONG Refs=1;ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
@@ -166,6 +198,49 @@ NTSTATUS T70WaveCyclicBoardClose(T70_WAVECYCLIC_BOARD *O){
  if(O->Resources){O->Resources->Release();O->Resources=nullptr;}
  if(O->Parent){O->Parent->Release();O->Parent=nullptr;}return 0;
 }
+// Real runtime power hooks and stream platform contract after a successful
+// admission (amplifiers configured). Board state is faked, never real MMIO.
+static bool ExerciseRuntime;
+static void ExerciseContracts(T70_WAVECYCLIC_BOARD *O,const T70_WAVECYCLIC_BOARD_CONTRACT &K){
+ C(K.PowerOn&&K.PowerOff&&FrameworkLive==1);
+ T70_AFE_MAPPED_IO M={};
+ C(K.PowerOn(K.Context,&M)==0&&AfeOns==1);
+ auto F=LastFactory;auto &S=F->Contract;
+ C(S.Access&&S.Remove&&S.Prepare&&S.Ready&&S.Stopped);
+ F->Rate=48000;F->Channels=2;C(S.Access(S.Context)==STATUS_DEVICE_NOT_READY); // AFE not yet powered/leased
+ O->Powered=true;O->Lease=true;
+ for(ULONG Rate: {8000u,44100u,96000u,192000u}){F->Rate=Rate;C(S.Access(S.Context)==STATUS_NOT_SUPPORTED&&S.Ready(S.Context)==STATUS_NOT_SUPPORTED);}
+ F->Rate=48000;F->Channels=3;C(S.Access(S.Context)==STATUS_NOT_SUPPORTED);
+ for(ULONG Ch: {1u,2u}){F->Channels=Ch;C(S.Access(S.Context)==0&&S.Prepare(S.Context)==0);}
+ C(!SpeakerEnables&&!AmpUps);
+ // RUN: I2S3 clocks under the IRQ executor first, then amplifiers.
+ C(S.Ready(S.Context)==0&&SpeakerEnables==1&&AmpUps==1&&Executes==1);
+ C(S.Ready(S.Context)==0&&SpeakerEnables==1&&AmpUps==1);          // already running
+ C(S.Prepare(S.Context)==STATUS_DEVICE_NOT_READY);
+ // PAUSE after stock DL1 STOP: amplifiers down, then clocks off.
+ C(S.Stopped(S.Context)==0&&AmpDowns==1&&SpeakerDisables==1&&S.Stopped(S.Context)==0&&AmpDowns==1);
+ // Amplifier power-up failure stops the clocks again; nothing left on.
+ AmpUpStatus=STATUS_DEVICE_NOT_READY;
+ C(S.Ready(S.Context)==STATUS_DEVICE_NOT_READY&&SpeakerEnables==2&&SpeakerDisables==2&&LastStage==T70AudioStageAmpPower);
+ AmpUpStatus=0;C(S.Prepare(S.Context)==0);
+ // AFE path failure: disabled again, amplifiers never powered.
+ SpeakerFail=true;C(S.Ready(S.Context)==STATUS_DEVICE_DATA_ERROR&&SpeakerDisables==3&&AmpUps==2&&LastStage==T70AudioStageSpeaker);SpeakerFail=false;
+ // Faulted/removed IRQ executor refuses all AFE access.
+ ExecuteStatus=STATUS_DEVICE_NOT_READY;C(S.Ready(S.Context)==STATUS_DEVICE_NOT_READY&&AmpUps==2);ExecuteStatus=0;
+ // Pause reports an amplifier I2C failure; stream close ignores it once clocks stop.
+ C(S.Ready(S.Context)==0);AmpDownStatus=STATUS_IO_TIMEOUT;
+ C(S.Stopped(S.Context)==STATUS_IO_TIMEOUT&&S.Prepare(S.Context)==0);
+ C(S.Ready(S.Context)==0&&S.Remove(S.Context)==0&&S.Prepare(S.Context)==0);AmpDownStatus=0;
+ C(S.Remove(S.Context)==0);
+ // A clock-stop failure keeps the stream path marked on.
+ C(S.Ready(S.Context)==0);ExecuteStatus=STATUS_DEVICE_NOT_READY;
+ C(S.Stopped(S.Context)==STATUS_DEVICE_NOT_READY&&S.Prepare(S.Context)==STATUS_DEVICE_NOT_READY);ExecuteStatus=0;
+ C(S.Remove(S.Context)==0&&S.Prepare(S.Context)==0);
+ C(K.PowerOff(K.Context,&M)==0&&AfeOffs==1);
+ O->Powered=false;O->Lease=false;F->Rate=F->Channels=0;
+ // An AFE power-on failure is recorded as the start stage.
+ AfeOnFail=true;C(K.PowerOn(K.Context,&M)==STATUS_DEVICE_DATA_ERROR&&LastStage==T70AudioStageAfePower);AfeOnFail=false;
+}
 NTSTATUS T70WaveCyclicBoardOpen(T70_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT D,PDEVICE_OBJECT P,
  PIRP,PUNKNOWN Parent,PUNKNOWN,PRESOURCELIST R,const T70_WAVECYCLIC_MINIPORT_PROVIDER &,
  const T70_WAVECYCLIC_BOARD_CONTRACT &K){
@@ -175,6 +250,7 @@ NTSTATUS T70WaveCyclicBoardOpen(T70_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT D,PDEVICE
  O->Contract=K;Parent->AddRef();O->Parent=Parent;R->AddRef();O->Resources=R;
  NTSTATUS S=K.ClaimDomain(K.Context);if(S==0){O->DomainHeld=true;C(PdoRefs==2);S=K.AccessReady(K.Context);}
  C(S==AmplifierStartStatus);
+ if(S==0&&ExerciseRuntime)ExerciseContracts(O,K);
  if(PublishFixture){
   C(LastFactory->Contract.Publish(LastFactory->Contract.Context,&FixtureS,&FixtureD,&FixtureG,&PublicS,&PublicD,&PublicG)==0);
   LastFactory->Published=true;LastFactory->Closing=true;
@@ -184,10 +260,13 @@ NTSTATUS T70WaveCyclicBoardOpen(T70_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT D,PDEVICE
  }
  C(K.DetachStreams(K.Context)==0);
  C(K.DrainService(K.Context)==STATUS_SUCCESS); // idempotent after export reclaim
- T70WaveCyclicBoardClose(O);return S;
+ T70WaveCyclicBoardClose(O);
+ // A later board stage (IRQ/port) failing after full admission.
+ return S==0&&ExerciseRuntime?STATUS_DEVICE_NOT_READY:S;
 }
 
-NTSTATUS T70AudioEndpointOpen(T70_AUDIO_ENDPOINT *,PDEVICE_OBJECT,PIRP,PUNKNOWN,PRESOURCELIST,T70_WAVECYCLIC_PORT_OWNER *){assert(false);return STATUS_DEVICE_NOT_READY;}
+static bool EndpointOpens;
+NTSTATUS T70AudioEndpointOpen(T70_AUDIO_ENDPOINT *,PDEVICE_OBJECT,PIRP,PUNKNOWN,PRESOURCELIST,T70_WAVECYCLIC_PORT_OWNER *){assert(EndpointOpens);return STATUS_SUCCESS;}
 NTSTATUS T70AudioEndpointWithdraw(T70_AUDIO_ENDPOINT *O){Withdraws++;C(!O->Port&&!O->Connected&&!O->Registered);O->Closing=true;return 0;}
 NTSTATUS T70AudioEndpointClose(T70_AUDIO_ENDPOINT *O){C(!O->Port&&!O->Connected&&!O->Registered);return 0;}
 NTSTATUS T70AfeIrqRecoverySurpriseRemove(T70_AFE_IRQ_RECOVERY *,NTSTATUS (*)(void *),void *){assert(false);return STATUS_DEVICE_NOT_READY;}
@@ -230,16 +309,99 @@ int main(){
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==AmplifierStartStatus);
  RunThreads();C(AmplifierReads==Reads&&AmplifierOpens==Opens&&!FrameworkLive);
  R.RawConnections[1].u.Connection.IdHighPart--;
+ // Platform not ready: amplifiers are never touched.
+ AmplifierStartStatus=STATUS_DEVICE_NOT_READY;auto Platforms=PlatformCalls;
+ C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY);
+ RunThreads();C(PlatformCalls==Platforms+1&&AmplifierReads==Reads&&LastStage==T70AudioStagePlatform);
+ PlatformStatus=0;
  BadAmplifier=2;AmplifierStartStatus=STATUS_NO_SUCH_DEVICE;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==AmplifierStartStatus);
- RunThreads();C(AmplifierReads==Reads+2&&AmplifierOpens==Opens+1&&AmplifierOpens==AmplifierCloses&&!FrameworkLive);
- BadAmplifier=0;AmplifierStartStatus=STATUS_DEVICE_NOT_READY;
+ RunThreads();C(AmplifierReads==Reads+2&&AmplifierOpens==Opens&&!FrameworkLive&&LastStage==T70AudioStageAmpIdentify);
+ BadAmplifier=0;AmplifierStartStatus=STATUS_DEVICE_NOT_READY;PlatformStatus=STATUS_DEVICE_NOT_READY;
  FailThread=true;auto BeforeBoard=BoardCalls;auto BeforeThread=ThreadCreates;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_INSUFFICIENT_RESOURCES);
  C(BoardCalls==BeforeBoard&&ThreadCreates==BeforeThread+1&&!ThreadPins);FailThread=false;
- FailFramework=true;BeforeBoard=BoardCalls;
+ FailFramework=true;BeforeBoard=BoardCalls;PlatformStatus=0;AmplifierStartStatus=STATUS_INSUFFICIENT_RESOURCES;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_INSUFFICIENT_RESOURCES);
- RunThreads();C(BoardCalls==BeforeBoard&&!FrameworkLive&&!ThreadPins&&!PdoRefs);FailFramework=false;
+ RunThreads();C(BoardCalls==BeforeBoard+1&&!FrameworkLive&&!ThreadPins&&!PdoRefs&&LastStage==T70AudioStageAmpOpen);FailFramework=false;
+ // Full admission: amplifiers configured, AFE power hooks and stream contract
+ // exercised, then a later board stage fails and everything is released.
+ AmplifierStartStatus=0;ExerciseRuntime=true;Opens=AmplifierOpens;
+ C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY);
+ RunThreads();C(AmplifierOpens==Opens+1&&AmplifierCloses==AmplifierOpens&&!FrameworkLive&&!PdoRefs&&LastStage==T70AudioStageAfePower);
+ // Completed Start records whether the optional ACF profile was applied
+ // (value 0) or absent, leaving the amplifiers held down (value 1).
+ ExerciseRuntime=false;EndpointOpens=true;
+ for(bool Profiled: {true,false}){
+  AmpProfiled=Profiled;LastValue=0xffffffffu;Opens=AmplifierOpens;
+  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_SUCCESS&&LastStage==T70AudioStageStarted&&LastRecord==0);
+  C(LastValue==(Profiled?T70_AUDIO_AMP_PROFILE_APPLIED:T70_AUDIO_AMP_PROFILE_ABSENT)&&FrameworkLive==1&&AmplifierOpens==Opens+1);
+  C(T70AudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS&&!DeviceState(ExpectedDevice)->Runtime);
+  RunThreads();C(AmplifierCloses==AmplifierOpens&&!FrameworkLive&&!PdoRefs);
+ }
+ // Adapter power: Start registers the runtime's IAdapterPowerManagement; a D0
+ // after Dx re-verifies the platform read-only, gates AFE access and re-runs
+ // the AFE power-on; the next PAUSE->RUN restores the amplifiers first.
+ {
+  Opens=AmplifierOpens;auto Registers=PowerRegisters;auto Unregisters=PowerUnregisters;
+  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_SUCCESS&&PowerRegisters==Registers+1&&PowerObject);
+  C(LastStage==T70AudioStageStarted&&!(LastValue&T70_AUDIO_START_NO_POWER_RESTORE));
+  auto Power=static_cast<IAdapterPowerManagement *>(PowerObject);
+  auto B=LastBoard;auto F=LastFactory;auto &K=F->Contract;
+  B->Started=B->Powered=B->Lease=true;B->Mapping.Mapping.VirtualBase=(void *)(uintptr_t)0x1000;
+  F->Rate=48000;F->Channels=2;ResumeVerify=true;
+  POWER_STATE D0={},D3={};D0.DeviceState=PowerDeviceD0;D3.DeviceState=PowerDeviceD3;
+  C(Power->QueryPowerChangeState(D3)==0&&Power->QueryDeviceCapabilities(nullptr)==0);
+  // D0 while already D0 and lower states: no platform or AFE access.
+  auto Platforms=PlatformCalls;auto Ons=AfeOns;auto Execs=Executes;
+  Power->PowerChangeState(D0);C(PlatformCalls==Platforms&&AfeOns==Ons);
+  Power->PowerChangeState(D3);C(PlatformCalls==Platforms&&AfeOns==Ons&&Executes==Execs);
+  Irql=DISPATCH_LEVEL;Power->PowerChangeState(D0);Irql=0;C(PlatformCalls==Platforms);
+  // Domain lost (AudioPowerDxe failed on this boot): gate closed, no AFE
+  // power-on, streams refused; the failure is recorded by the stream path.
+  PlatformStatus=STATUS_DEVICE_NOT_READY;PlatformFailCode=T70AudioPlatformDomainOff;Records=0;
+  Power->PowerChangeState(D0);
+  C(PlatformCalls==Platforms+1&&AfeOns==Ons&&Executes==Execs&&B->Mapping.Mapping.AccessClosed==1&&!Records);
+  C(K.Access(K.Context)==STATUS_DEVICE_NOT_READY&&Records==1&&LastStage==T70AudioStageResumePlatform);
+  C(LastRecord==STATUS_DEVICE_NOT_READY&&LastValue==0);
+  C(K.Ready(K.Context)==STATUS_DEVICE_NOT_READY&&Records==1&&!AmpRestores&&Executes==Execs);
+  // Only a playback prerequisite missing (pinmux): registers stay reachable,
+  // streams are still refused, nothing is written.
+  Power->PowerChangeState(D3);B->Mapping.Mapping.AccessClosed=0;PlatformFailCode=T70AudioPlatformPinmux;
+  Power->PowerChangeState(D0);C(!B->Mapping.Mapping.AccessClosed&&AfeOns==Ons&&K.Access(K.Context)==STATUS_DEVICE_NOT_READY);
+  // Verified again: gate reopened, AFE power-on under the IRQ executor.
+  Power->PowerChangeState(D3);B->Mapping.Mapping.AccessClosed=1;PlatformStatus=0;
+  Power->PowerChangeState(D0);
+  C(!B->Mapping.Mapping.AccessClosed&&AfeOns==Ons+1&&Executes==Execs+1&&K.Access(K.Context)==0);
+  // Next PAUSE->RUN: amplifier restore before the I2S3 clocks and power-up.
+  auto Enables=SpeakerEnables;auto Ups=AmpUps;
+  AmpRestoreStatus=STATUS_IO_TIMEOUT;
+  C(K.Ready(K.Context)==STATUS_IO_TIMEOUT&&AmpRestores==1&&SpeakerEnables==Enables&&AmpUps==Ups&&LastStage==T70AudioStageAmpProfile);
+  AmpRestoreStatus=0;
+  C(K.Ready(K.Context)==0&&AmpRestores==2&&SpeakerEnables==Enables+1&&AmpUps==Ups+1);
+  C(K.Stopped(K.Context)==0&&K.Ready(K.Context)==0&&AmpRestores==2); // restored once
+  C(K.Stopped(K.Context)==0);
+  // AFE power-on failure after a passing check: streams refused, recorded.
+  Power->PowerChangeState(D3);AfeOnFail=true;Records=0;
+  Power->PowerChangeState(D0);AfeOnFail=false;
+  C(!B->Mapping.Mapping.AccessClosed&&K.Access(K.Context)==STATUS_DEVICE_NOT_READY&&Records==1&&LastStage==T70AudioStageResumeAfePower);
+  Power->PowerChangeState(D3);ExecuteStatus=STATUS_DEVICE_NOT_READY;
+  Power->PowerChangeState(D0);ExecuteStatus=0;C(K.Access(K.Context)==STATUS_DEVICE_NOT_READY);
+  Power->PowerChangeState(D3);Power->PowerChangeState(D0);C(K.Access(K.Context)==0);
+  // A stopped board (Started cleared) is never touched by a late callback.
+  B->Started=false;Platforms=PlatformCalls;Power->PowerChangeState(D3);Power->PowerChangeState(D0);C(PlatformCalls==Platforms);
+  B->Powered=B->Lease=false;B->Mapping.Mapping.VirtualBase=nullptr;F->Rate=F->Channels=0;ResumeVerify=false;
+  C(T70AudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS&&PowerUnregisters==Unregisters+1&&!PowerObject);
+  RunThreads();C(AmplifierCloses==AmplifierOpens&&!FrameworkLive&&!PdoRefs);
+  // PortCls refusing the power interface does not fail a working Start.
+  PowerRegisterStatus=STATUS_INSUFFICIENT_RESOURCES;
+  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_SUCCESS&&LastStage==T70AudioStageStarted);
+  C((LastValue&T70_AUDIO_START_NO_POWER_RESTORE)&&!PowerObject);PowerRegisterStatus=0;
+  C(T70AudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS&&PowerUnregisters==Unregisters+1);
+  RunThreads();C(!FrameworkLive&&!PdoRefs&&AmplifierOpens==Opens+2);
+ }
+ EndpointOpens=false;AmpProfiled=true;
+ ExerciseRuntime=false;AmplifierStartStatus=STATUS_DEVICE_NOT_READY;PlatformStatus=STATUS_DEVICE_NOT_READY;
  EarlyThread=true;
  for(unsigned I=0;I<25;I++){C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY);RunThreads();C(!ThreadPins&&!PdoRefs);}
  EarlyThread=false;
@@ -391,5 +553,5 @@ int main(){
  for(auto E:HostEvents)delete E;for(auto L:HostLocks)delete L;
  C(FrameworkCreates>0&&FrameworkCreates==FrameworkDeletes&&!FrameworkLive);
  InstalledUnload(&Driver);C(Unloaded==1&&!DriverOwner.Driver);
- printf("Audio DriverEntry/start: %u checks; real cyclic/domain/export owner, fake board edge; physical access unavailable\n",Checks.load());
+ printf("Audio DriverEntry/start: %u checks; real cyclic/domain/export owner, platform/amplifier/AFE contract, fake board edge\n",Checks.load());
 }

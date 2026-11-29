@@ -5,6 +5,7 @@
 #include <ks.h>
 #include <ksmedia.h>
 #include <string.h>
+#include "KsGuid.h"
 _Static_assert(sizeof(KSDATAFORMAT)==64,"KS format header");
 _Static_assert(offsetof(KSDATAFORMAT,MajorFormat)==16,"KS major offset");
 _Static_assert(offsetof(KSDATAFORMAT,SubFormat)==32,"KS subtype offset");
@@ -17,9 +18,9 @@ _Static_assert(sizeof(WAVEFORMATEXTENSIBLE)==40,"wave descriptor size");
 static uint32_t U32(const uint8_t *B){return (uint32_t)B[0]|((uint32_t)B[1]<<8)|((uint32_t)B[2]<<16)|((uint32_t)B[3]<<24);}
 T70_WAVE_PREPARE_RESULT T70WaveRtPrepareBufferFormat(const void *Data,size_t N,
  uint64_t Base,uint64_t Bytes,uint64_t Period,T70_AFE_PREPARED *Out){
- static const GUID Audio={STATIC_KSDATAFORMAT_TYPE_AUDIO};
- static const GUID Pcm={STATIC_KSDATAFORMAT_SUBTYPE_PCM};
- static const GUID Wave={STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX};
+ static const GUID Audio=T70_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO);
+ static const GUID Pcm=T70_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM);
+ static const GUID Wave=T70_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
  uintptr_t A=(uintptr_t)Data,O=(uintptr_t)Out;
  if(!Data||!Out||(N!=82&&N!=104)||N>UINTPTR_MAX-A||sizeof(*Out)>UINTPTR_MAX-O||
     O%_Alignof(T70_AFE_PREPARED)||(A<O+sizeof(*Out)&&O<A+N))return T70WaveInvalid;

@@ -212,7 +212,12 @@ static NTSTATUS BhSocPower(MALI_BOARD_HOST *H,PIRP Irp) {
 }
 
 static NTSTATUS BhQueryParent(MALI_BOARD_HOST *H) {
-    PDEVICE_OBJECT Target=IoGetAttachedDeviceReference(H->Pdo);
+    /* A same-stack parent is below this filter. Once attached, never send the
+       query up to the function driver: it is still inside its own START and
+       may hold its PnP lock. Before attach the stack top is below us. */
+    PDEVICE_OBJECT Target;
+    if(H->Lower){Target=H->Lower;ObReferenceObject(Target);}
+    else Target=IoGetAttachedDeviceReference(H->Pdo);
     if(!Target)return STATUS_NO_SUCH_DEVICE;
     KEVENT Event;IO_STATUS_BLOCK Result={0};KeInitializeEvent(&Event,NotificationEvent,FALSE);
     PIRP Irp=IoBuildSynchronousFsdRequest(IRP_MJ_PNP,Target,0,0,0,&Event,&Result);

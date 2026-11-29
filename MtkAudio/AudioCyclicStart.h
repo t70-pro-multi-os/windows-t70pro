@@ -2,9 +2,13 @@
 #ifndef T70_AUDIO_CYCLIC_START_H
 #define T70_AUDIO_CYCLIC_START_H
 #include <portcls.h>
-/* Called from the actual PortCls StartDevice. Current physical-access admission
- * remains unavailable, so software ownership is acquired/released without MMIO.
- * No endpoint registration or successful hardware start is claimed. */
+/* Called from the actual PortCls StartDevice. Start succeeds only after the
+ * stock audio MTCMOS/clock/APLL2/pinmux state is verified read-only (owned by
+ * other devices), both AW88261 amplifiers are identified (and configured from
+ * aw882xx_acf.bin when it is staged; without it they stay powered down and
+ * playback is silent), the AFE is clocked/enabled and GSIV 266 is connected.
+ * Any failure fails Start (Code 10) after releasing what was acquired, and
+ * records the failing stage under the device's Device Parameters key. */
 struct T70_AUDIO_CYCLIC_DEVICE {
  void *Runtime=nullptr; // owns the initial Runtime reference until Release
  NTSTATUS CleanupStatus=STATUS_SUCCESS;
@@ -13,7 +17,7 @@ struct T70_AUDIO_CYCLIC_DEVICE {
 };
 // Slot belongs to the real PortCls FDO extension. PnP/Start lifecycle calls are
 // serialized by the adapter dispatch path; no copying, external writes or use
-// after forwarding REMOVE. Current scope is failed/unpublished pre-MMIO starts.
+// after forwarding REMOVE.
 NTSTATUS T70AudioCyclicStart(T70_AUDIO_CYCLIC_DEVICE *,PDEVICE_OBJECT,PIRP,PRESOURCELIST);
 NTSTATUS T70AudioCyclicRelease(T70_AUDIO_CYCLIC_DEVICE *);
 // Queries preserve active state on veto so CANCEL can resume unchanged.

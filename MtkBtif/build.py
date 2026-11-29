@@ -124,6 +124,7 @@ def main():
     cores = [silicon/'Library/MtkStpCoreLib'/f'{name}.c'
              for name in ('MtkBtifCore', 'MtkStpCore', 'MtkStpFull', 'MtkWmtMode')]
     inputs = [here/'Driver.c', here/'HciTransport.c', here/'HciTransport.h',
+              here/'BtifDma.c', here/'BtifDma.h',
               here/'MtkBtif.inf', here/'check-wdk.py', here.parent/'MtkConn/BtifInterface.h',
               Path(__file__).resolve(), *libraries, *cores]
     inputs += [silicon/'Include/Library'/f'{source.stem}.h' for source in cores]
@@ -132,11 +133,13 @@ def main():
         stage = Path(tmp)
         obj, image, link_map = stage/'Driver.obj', stage/'MtkBtif.sys', stage/'MtkBtif.map'
         hci_obj = stage/'HciTransport.obj'
+        dma_obj = stage/'BtifDma.obj'
         commands = [
             [sys.executable, str(here/'check-wdk.py'), '--object', str(obj)],
             [sys.executable, str(here/'check-wdk.py'), '--hci-object', str(hci_obj)],
+            [sys.executable, str(here/'check-wdk.py'), '--dma-object', str(dma_obj)],
         ]
-        objects = [obj, hci_obj]
+        objects = [obj, hci_obj, dma_obj]
         for source in cores:
             core_object = stage/f'{source.stem}.obj'
             commands.append(['clang', '--target=arm64-pc-windows-msvc', '-O2', '-ffreestanding',
@@ -154,7 +157,7 @@ def main():
             raise ValueError('KMDF loader imports missing')
         if hashes != {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}:
             raise ValueError('build inputs changed during link')
-        report = {'state': 'BTIF WMT radio-enable path linked, unsigned',
+        report = {'state': 'BTIF APDMA TX/RX WMT radio-enable path linked, unsigned',
                   't70_kernel_wmt_function': kernel_function,
                   'functional_Bluetooth': False, 'INF_generated': False, 'INF_included': True,
                   'source_and_library_sha256': hashes, 'PE': proof, 'commands': commands,

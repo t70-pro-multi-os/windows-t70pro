@@ -250,31 +250,45 @@ NTSTATUS T70BtBthxRequest(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
     }
 }
 
-NTSTATUS T70BtBthxService(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
-                         UCHAR *Rx, ULONG Capacity, MTK_BTIF_SERVICE *Service, PULONG Written) {
+static NTSTATUS BtHciTransmitState(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, PULONG Written) {
     NTSTATUS Status;
-    MTK_BTIF_STATUS Result;
-    MTK_BTIF_CORE *Btif;
-
     if (!Written) return STATUS_INVALID_PARAMETER;
     *Written = 0;
     Status = BtHciState(Hci, Epoch);
     if (Status == STATUS_DEVICE_DATA_ERROR) Hci->TxRemaining = Hci->PendingTxBytes = 0;
     if (Status != STATUS_SUCCESS) return Status;
-    Btif = BtHciBtif(Hci);
-    if (!Btif) return STATUS_DEVICE_NOT_READY;
-    Result = MtkBtifService(Btif, Rx, Capacity, Service);
+    return BtHciBtif(Hci) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+}
+
+static VOID BtHciTransmitted(T70_BT_HCI_TRANSPORT *Hci, ULONG Transmitted, PULONG Written) {
+    if (Hci->TxRemaining && Transmitted >= Hci->TxRemaining) {
+        *Written = Hci->PendingTxBytes;
+        Hci->TxRemaining = Hci->PendingTxBytes = 0;
+    } else if (Hci->TxRemaining) {
+        Hci->TxRemaining -= Transmitted;
+    }
+}
+
+NTSTATUS T70BtBthxService(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
+                         UCHAR *Rx, ULONG Capacity, MTK_BTIF_SERVICE *Service, PULONG Written) {
+    MTK_BTIF_STATUS Result;
+    NTSTATUS Status = BtHciTransmitState(Hci, Epoch, Written);
+    if (Status != STATUS_SUCCESS) return Status;
+    Result = MtkBtifService(Hci->Btif, Rx, Capacity, Service);
     if (Result == MtkBtifInvalid) return STATUS_INVALID_PARAMETER;
     if (Result != MtkBtifOk && Result != MtkBtifMore && Result != MtkBtifNotOurs) {
         Hci->TxRemaining = Hci->PendingTxBytes = 0;
         return BtHciFault(Hci, STATUS_IO_DEVICE_ERROR);
     }
-    if (Hci->TxRemaining && Service->Transmitted >= Hci->TxRemaining) {
-        *Written = Hci->PendingTxBytes;
-        Hci->TxRemaining = Hci->PendingTxBytes = 0;
-    } else if (Hci->TxRemaining) {
-        Hci->TxRemaining -= Service->Transmitted;
-    }
+    BtHciTransmitted(Hci, Service->Transmitted, Written);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS T70BtBthxAccount(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Transmitted,
+                         PULONG Written) {
+    NTSTATUS Status = BtHciTransmitState(Hci, Epoch, Written);
+    if (Status != STATUS_SUCCESS) return Status;
+    BtHciTransmitted(Hci, Transmitted, Written);
     return STATUS_SUCCESS;
 }
 

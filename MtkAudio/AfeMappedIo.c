@@ -19,11 +19,13 @@ int32_t T70AfeMappedRead32(void *Context,uint32_t Offset,uint32_t *Value) {
  uintptr_t B=(uintptr_t)M->VirtualBase;
  if((V<B+M->Length && B<V+sizeof(*Value)) ||
     (V<C+sizeof(*M) && C<V+sizeof(*Value)))return STATUS_INVALID_PARAMETER;
+ if(M->AccessClosed)return STATUS_DEVICE_NOT_READY;
  uint32_t Result=(uint32_t)READ_REGISTER_ULONG(Register);
  *Value=Result;return 0;
 }
 int32_t T70AfeMappedWrite32(void *Context,uint32_t Offset,uint32_t Value) {
  volatile ULONG *Register=Address(Context,Offset);
  if(!Register)return STATUS_INVALID_PARAMETER;
+ if(((const T70_AFE_MAPPED_IO *)Context)->AccessClosed)return STATUS_DEVICE_NOT_READY;
  WRITE_REGISTER_ULONG(Register,(ULONG)Value);return 0;
 }

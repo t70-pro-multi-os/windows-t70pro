@@ -15,7 +15,7 @@ int32_t T70AfeMappedRead32(void *Ctx,uint32_t Offset,uint32_t *V){
  Calls++;*V=Raw;if(Raise)Irql=3;return Error;
 }
 int main(void){
- T70_AFE_MAPPING_OWNER O={{0x11210000,Ram,sizeof Ram},0};Current=&O;
+ T70_AFE_MAPPING_OWNER O={{0x11210000,Ram,sizeof Ram,0},0};Current=&O;
  T70_AFE_PREPARED P;T70_AFE_FORMAT_OBSERVATION Out,Old;T70_FORMAT_OBSERVE_RESULT R;
  const uint32_t Rates[]={8000,11025,16000,22050,32000,44100,48000,88200,96000,176400,192000};
  for(unsigned K=0;K<11;K++)for(unsigned F=1;F<=2;F++)for(unsigned Ch=1;Ch<=2;Ch++){

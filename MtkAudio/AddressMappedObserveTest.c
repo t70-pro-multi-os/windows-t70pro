@@ -16,7 +16,7 @@ int32_t T70AfeMappedRead32(void *Ctx,uint32_t Offset,uint32_t *V){
  *V=Values[Calls++];if(Raise)Irql=3;return Calls==Fail?Error:0;
 }
 int main(void){
- T70_AFE_MAPPING_OWNER O={{0x11210000,Ram,sizeof Ram},0};Current=&O;
+ T70_AFE_MAPPING_OWNER O={{0x11210000,Ram,sizeof Ram,0},0};Current=&O;
  T70_AFE_PREPARED P;T70_AFE_ADDRESS_OBSERVATION Out,Old;T70_ADDRESS_OBSERVE_RESULT R;
  const uint64_t Bases[]={0,0xffffff80,0x100000000,0x3ffffff40};
  const unsigned Off[]={0x54,0x64,0x50,0x60};

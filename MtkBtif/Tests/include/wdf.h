@@ -50,6 +50,19 @@ typedef struct {
 #define WDF_DEVICE_PNP_CAPABILITIES_INIT(Capabilities) memset((Capabilities), 0, sizeof(*(Capabilities)))
 #define WDF_REQUEST_FORWARD_OPTIONS_INIT(Options) memset((Options), 0, sizeof(*(Options)))
 
+typedef void *WDFDMAENABLER, *WDFCOMMONBUFFER;
+typedef enum { WdfDmaProfileInvalid, WdfDmaProfilePacket } WDF_DMA_PROFILE;
+typedef struct { WDF_DMA_PROFILE Profile; size_t MaximumLength; } WDF_DMA_ENABLER_CONFIG;
+#define WDF_DMA_ENABLER_CONFIG_INIT(Config, DmaProfile, Maximum) \
+    (*(Config) = (WDF_DMA_ENABLER_CONFIG){.Profile = (DmaProfile), .MaximumLength = (Maximum)})
+#define FILE_OCTA_ALIGNMENT 7U
+VOID WdfDeviceSetAlignmentRequirement(WDFDEVICE, ULONG);
+NTSTATUS WdfDmaEnablerCreate(WDFDEVICE, WDF_DMA_ENABLER_CONFIG *, WDF_OBJECT_ATTRIBUTES *, WDFDMAENABLER *);
+NTSTATUS WdfCommonBufferCreate(WDFDMAENABLER, size_t, WDF_OBJECT_ATTRIBUTES *, WDFCOMMONBUFFER *);
+PVOID WdfCommonBufferGetAlignedVirtualAddress(WDFCOMMONBUFFER);
+PHYSICAL_ADDRESS WdfCommonBufferGetAlignedLogicalAddress(WDFCOMMONBUFFER);
+size_t WdfCommonBufferGetLength(WDFCOMMONBUFFER);
+
 PWDFDEVICE_INIT WdfPdoInitAllocate(WDFDEVICE);
 NTSTATUS WdfPdoInitAssignDeviceID(PWDFDEVICE_INIT, PUNICODE_STRING);
 NTSTATUS WdfPdoInitAddHardwareID(PWDFDEVICE_INIT, PUNICODE_STRING);

@@ -77,4 +77,6 @@ DXGKDDI_STOP_DEVICE MtkMaliMiniportStopDevice;
 DXGKDDI_REMOVE_DEVICE MtkMaliMiniportRemoveDevice;
 DXGKDDI_INTERRUPT_ROUTINE MtkMaliMiniportInterrupt;
 DXGKDDI_DPC_ROUTINE MtkMaliMiniportDpc;
+DXGKDDI_QUERYADAPTERINFO MtkMaliMiniportQueryAdapterInfo;
+DXGKDDI_QUERY_INTERFACE MtkMaliMiniportQueryInterface;
 #endif

@@ -10,6 +10,11 @@
 #define CONN_SCO_CONTROL_OFFSET 0x50148U
 #define CONN_SCO_CONTROL_INTERRUPT 0x80000000U
 #define CONN_SCO_CONTROL_CLEAR_MASK 0x81e00000U
+/* Stock gen4m soc2_1x1 AXI HIF: CONN_HIF PDMA at bus 0x4000 (PCIE_HIF_BASE);
+ * WPDMA_INT_STA is write-1-to-clear (kalDevReadIntStatus). A dead CONN bus
+ * reads HIF_DEADFEED_VALUE (kalIsChipDead). */
+#define CONN_WLAN_INT_STATUS_OFFSET 0x4200U
+#define CONN_WLAN_DEAD_SAMPLE 0xdeadfeedU
 
 typedef enum { ConnSoc, ConnGpio, ConnProviderCount } CONN_PROVIDER;
 
@@ -33,6 +38,15 @@ typedef struct {
     BOOLEAN SurpriseRemoved;
     WDFINTERRUPT ScoInterrupt;
     volatile LONG ScoInterruptReady;
+    // Read by the DIRQL ISR: cached at PrepareHardware, never looked up there.
+    T70_CONN_BOOTSTRAP *Hardware;
+    // Always-on INFRACFG_AO+0xF00 (BTCVSD IRQ mask), mapped for the ISR only.
+    PULONG ScoIrqMask;
+    WDFINTERRUPT WlanInterrupt;
+    // Published under the WLAN interrupt lock only while a WLAN function holds
+    // driver own (stock wlanIST precondition for WPDMA_INT_STA). This build has
+    // no WLAN function-on, so it stays clear and the line stays inactive.
+    volatile LONG WlanInterruptReady;
 } CONN_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONN_DEVICE, ConnDevice)
 
@@ -44,22 +58,34 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE ConnReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY ConnD0Entry;
 EVT_WDF_DEVICE_D0_EXIT ConnD0Exit;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL ConnSurpriseRemoval;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED ConnD0EntryPostInterruptsEnabled;
 EVT_WDF_INTERRUPT_ISR ConnScoInterrupt;
+EVT_WDF_INTERRUPT_ISR ConnWlanInterrupt;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS ConnQueryRelations;
 EVT_WDF_IO_TARGET_QUERY_REMOVE ConnProviderQueryRemove;
 EVT_WDF_IO_TARGET_REMOVE_COMPLETE ConnProviderRemoved;
 
+static VOID ConnPublishInterruptReady(WDFINTERRUPT Interrupt, volatile LONG *Ready, BOOLEAN Value)
+{
+    if (Interrupt) {
+        WdfInterruptAcquireLock(Interrupt);
+    }
+    KeMemoryBarrier();
+    InterlockedExchange(Ready, Value ? 1 : 0);
+    KeMemoryBarrier();
+    if (Interrupt) {
+        WdfInterruptReleaseLock(Interrupt);
+    }
+}
+
 static VOID ConnSetScoInterruptReady(CONN_DEVICE *Context,BOOLEAN Ready)
 {
-    if (Context->ScoInterrupt) {
-        WdfInterruptAcquireLock(Context->ScoInterrupt);
-    }
-    KeMemoryBarrier();
-    InterlockedExchange(&Context->ScoInterruptReady, Ready ? 1 : 0);
-    KeMemoryBarrier();
-    if (Context->ScoInterrupt) {
-        WdfInterruptReleaseLock(Context->ScoInterrupt);
-    }
+    ConnPublishInterruptReady(Context->ScoInterrupt, &Context->ScoInterruptReady, Ready);
+}
+
+static VOID ConnSetWlanInterruptReady(CONN_DEVICE *Context, BOOLEAN Ready)
+{
+    ConnPublishInterruptReady(Context->WlanInterrupt, &Context->WlanInterruptReady, Ready);
 }
 
 static NTSTATUS ExactStatus(NTSTATUS Status)
@@ -214,6 +240,7 @@ VOID ConnProviderRemoved(WDFIOTARGET Target)
     if (Active) {
         Context->Ready = FALSE;
         ConnSetScoInterruptReady(Context, FALSE);
+        ConnSetWlanInterruptReady(Context, FALSE);
         Context->ProviderLost = TRUE;
     }
     WdfWaitLockRelease(Driver->Lock);
@@ -292,15 +319,20 @@ static BOOLEAN ConnLevelInterrupt(const CM_PARTIAL_RESOURCE_DESCRIPTOR *Resource
 
 static NTSTATUS MapHardware(T70_CONN_BOOTSTRAP *Hardware, WDFCMRESLIST Raw, WDFCMRESLIST Translated,
                             const CM_PARTIAL_RESOURCE_DESCRIPTOR **ScoRaw,
-                            const CM_PARTIAL_RESOURCE_DESCRIPTOR **ScoTranslated)
+                            const CM_PARTIAL_RESOURCE_DESCRIPTOR **ScoTranslated,
+                            const CM_PARTIAL_RESOURCE_DESCRIPTOR **WlanRaw,
+                            const CM_PARTIAL_RESOURCE_DESCRIPTOR **WlanTranslated)
 {
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawWindow = NULL, *RawReset = NULL;
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *Window = NULL, *Reset = NULL;
-    const CM_PARTIAL_RESOURCE_DESCRIPTOR *WlanRaw = NULL, *WlanTranslated = NULL;
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawRecord = NULL, *Record = NULL;
     ULONG Count = WdfCmResourceListGetCount(Raw);
     if (ScoRaw) *ScoRaw = NULL;
     if (ScoTranslated) *ScoTranslated = NULL;
-    if (!ScoRaw || !ScoTranslated || Count != 4 || Count != WdfCmResourceListGetCount(Translated)) {
+    if (WlanRaw) *WlanRaw = NULL;
+    if (WlanTranslated) *WlanTranslated = NULL;
+    if (!ScoRaw || !ScoTranslated || !WlanRaw || !WlanTranslated ||
+        Count != 5 || Count != WdfCmResourceListGetCount(Translated)) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     for (ULONG Index = 0; Index < Count; ++Index) {
@@ -313,6 +345,9 @@ static NTSTATUS MapHardware(T70_CONN_BOOTSTRAP *Hardware, WDFCMRESLIST Raw, WDFC
             if (R->u.Memory.Length == sizeof(ULONG) && !RawReset) {
                 RawReset = R;
                 Reset = T;
+            } else if (R->u.Memory.Length == T70_CONN_EMI_HANDOFF_BYTES && !RawRecord) {
+                RawRecord = R;
+                Record = T;
             } else if (R->u.Memory.Length == 0x100000U && !RawWindow) {
                 RawWindow = R;
                 Window = T;
@@ -327,34 +362,78 @@ static NTSTATUS MapHardware(T70_CONN_BOOTSTRAP *Hardware, WDFCMRESLIST Raw, WDFC
         if (R->u.Interrupt.Vector == 439 && !*ScoRaw) {
             *ScoRaw = R;
             *ScoTranslated = T;
-        } else if (R->u.Interrupt.Vector == 441 && !WlanRaw) {
-            WlanRaw = R;
-            WlanTranslated = T;
+        } else if (R->u.Interrupt.Vector == 441 && !*WlanRaw) {
+            *WlanRaw = R;
+            *WlanTranslated = T;
         } else {
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
     }
-    if (!WlanRaw || !WlanTranslated) return STATUS_DEVICE_CONFIGURATION_ERROR;
-    return T70ConnPrepareHardware(Hardware, RawWindow, Window, RawReset, Reset);
+    if (!*ScoRaw || !*WlanRaw) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    NTSTATUS Status = T70ConnPrepareHardware(Hardware, RawWindow, Window, RawReset, Reset);
+    // Without the firmware-validated LK consys EMI there is nothing CONN may
+    // DMA into: fail start here rather than power the island at all.
+    return Status == STATUS_SUCCESS ? T70ConnReadEmiHandoff(Hardware, RawRecord, Record) : Status;
 }
 
 BOOLEAN ConnScoInterrupt(WDFINTERRUPT Interrupt, ULONG MessageId)
 {
     UNREFERENCED_PARAMETER(MessageId);
-    WDFDEVICE Device = WdfInterruptGetDevice(Interrupt);
-    CONN_DEVICE *Context = ConnDevice(Device);
-    T70_CONN_BOOTSTRAP *Hardware = &DriverFor(Device)->Hardware;
-    if (InterlockedCompareExchange(&Context->ScoInterruptReady, 0, 0) == 0 || !Hardware->Window) return FALSE;
+    CONN_DEVICE *Context = ConnDevice(WdfInterruptGetDevice(Interrupt));
+    T70_CONN_BOOTSTRAP *Hardware = Context->Hardware;
+    // Ready is published under this interrupt's lock only while CONN start
+    // succeeded and its window is mapped, so the packet indicator is safe.
+    if (InterlockedCompareExchange(&Context->ScoInterruptReady, 0, 0) != 0 && Hardware && Hardware->Window) {
+        volatile ULONG *Control = (volatile ULONG *)(Hardware->Window + CONN_SCO_CONTROL_OFFSET);
+        ULONG Sample = READ_REGISTER_ULONG(Control);
+        if (Sample != MAXULONG) {
+            // Stock mtk_btcvsd clears these bits on every entry, including its
+            // idle and bit31-clear exits, and always returns IRQ_HANDLED.
+            WRITE_REGISTER_ULONG(Control, Sample & ~CONN_SCO_CONTROL_CLEAR_MASK);
+            KeMemoryBarrier();
+            return TRUE;
+        }
+    }
+    // CONN is not proven powered, or the window reads as absent: do not touch
+    // it. Mask the source at always-on INFRACFG_AO, as stock irq_disable does.
+    // The SoC provider writes this register only before connect and after
+    // disconnect (capture/restore around CONN start/stop), never concurrently.
+    if (!Context->ScoIrqMask) return FALSE;
+    ULONG Mask = READ_REGISTER_ULONG(Context->ScoIrqMask);
+    if (Mask == MAXULONG) return FALSE;
+    if (!(Mask & T70_CONN_SCO_IRQ_MASK)) {
+        WRITE_REGISTER_ULONG(Context->ScoIrqMask, Mask | T70_CONN_SCO_IRQ_MASK);
+        KeMemoryBarrier();
+        Mask = READ_REGISTER_ULONG(Context->ScoIrqMask);
+    }
+    return (Mask & T70_CONN_SCO_IRQ_MASK) != 0;
+}
 
-    volatile ULONG *Control = (volatile ULONG *)(Hardware->Window + CONN_SCO_CONTROL_OFFSET);
-    ULONG Sample = READ_REGISTER_ULONG(Control);
-    if (Sample == MAXULONG || !(Sample & CONN_SCO_CONTROL_INTERRUPT)) return FALSE;
-
-    // Until the audio endpoint owns the stream, ACK only status bits from the
-    // referenced mtk-btcvsd handler; exact T70 mask parity is still unverified.
-    WRITE_REGISTER_ULONG(Control, Sample & ~CONN_SCO_CONTROL_CLEAR_MASK);
-    KeMemoryBarrier();
-    return TRUE;
+BOOLEAN ConnWlanInterrupt(WDFINTERRUPT Interrupt, ULONG MessageId)
+{
+    UNREFERENCED_PARAMETER(MessageId);
+    CONN_DEVICE *Context = ConnDevice(WdfInterruptGetDevice(Interrupt));
+    T70_CONN_BOOTSTRAP *Hardware = Context->Hardware;
+    // Ready is published under this interrupt's lock only while a WLAN function
+    // holds driver own over a mapped, powered CONN window: the stock wlanIST
+    // precondition for touching the CONN_HIF PDMA status register.
+    if (InterlockedCompareExchange(&Context->WlanInterruptReady, 0, 0) != 0 && Hardware && Hardware->Window) {
+        volatile ULONG *Status = (volatile ULONG *)(Hardware->Window + CONN_WLAN_INT_STATUS_OFFSET);
+        ULONG Sample = READ_REGISTER_ULONG(Status);
+        if (Sample != MAXULONG && Sample != CONN_WLAN_DEAD_SAMPLE) {
+            // Stock kalDevReadIntStatus: write the sampled bits back to clear
+            // them. Like mtk_axi_interrupt, claim every entry while live.
+            WRITE_REGISTER_ULONG(Status, Sample);
+            KeMemoryBarrier();
+            return TRUE;
+        }
+    }
+    // WLAN is off or its bus is gone. Stock enables this line only after WMT
+    // WIFI function-on (hifAxiProbe -> glBusSetIrq), and its hard IRQ never
+    // touches WLAN registers: it masks at the interrupt controller. The line
+    // is reported inactive at D0 entry for the same reason; WPDMA_INT_STA/MSK
+    // need driver own, so leave WLAN untouched and do not claim.
+    return FALSE;
 }
 
 NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
@@ -372,10 +451,25 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     Context->ProviderLost = Context->Closing = Context->SurpriseRemoved = FALSE;
     Context->ScoInterrupt = NULL;
     Context->ScoInterruptReady = 0;
+    Context->Hardware = &Driver->Hardware;
+    Context->ScoIrqMask = NULL;
+    Context->WlanInterrupt = NULL;
+    Context->WlanInterruptReady = 0;
     WdfWaitLockRelease(Driver->Lock);
 
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *ScoRaw = NULL, *ScoTranslated = NULL;
-    NTSTATUS Status = MapHardware(&Driver->Hardware, Raw, Translated, &ScoRaw, &ScoTranslated);
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *WlanRaw = NULL, *WlanTranslated = NULL;
+    NTSTATUS Status = MapHardware(&Driver->Hardware, Raw, Translated, &ScoRaw, &ScoTranslated,
+                                  &WlanRaw, &WlanTranslated);
+    if (Status == STATUS_SUCCESS) {
+        // The ISR needs a quiet path that never touches an unpowered CONN.
+        PHYSICAL_ADDRESS Mask;
+        Mask.QuadPart = (LONGLONG)(T70_CONN_INFRACFG_AO_BASE + T70_CONN_SCO_IRQ_MASK_OFFSET);
+        Context->ScoIrqMask = MmMapIoSpaceEx(Mask, sizeof(ULONG), PAGE_READWRITE | PAGE_NOCACHE);
+        if (!Context->ScoIrqMask) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
     if (Status == STATUS_SUCCESS) {
         WDF_INTERRUPT_CONFIG Interrupt;
         WDF_INTERRUPT_CONFIG_INIT(&Interrupt, ConnScoInterrupt, NULL);
@@ -384,6 +478,17 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
         WDFINTERRUPT Handle = NULL;
         Status = WdfInterruptCreate(Device, &Interrupt, WDF_NO_OBJECT_ATTRIBUTES, &Handle);
         if (Status == STATUS_SUCCESS) Context->ScoInterrupt = Handle;
+    }
+    if (Status == STATUS_SUCCESS) {
+        // GSIV 441: the WLAN AXI HIF line. Connected with CONN in D0 but kept
+        // inactive (masked at the controller) until a WLAN function is on.
+        WDF_INTERRUPT_CONFIG Interrupt;
+        WDF_INTERRUPT_CONFIG_INIT(&Interrupt, ConnWlanInterrupt, NULL);
+        Interrupt.InterruptRaw = (PCM_PARTIAL_RESOURCE_DESCRIPTOR)WlanRaw;
+        Interrupt.InterruptTranslated = (PCM_PARTIAL_RESOURCE_DESCRIPTOR)WlanTranslated;
+        WDFINTERRUPT Handle = NULL;
+        Status = WdfInterruptCreate(Device, &Interrupt, WDF_NO_OBJECT_ATTRIBUTES, &Handle);
+        if (Status == STATUS_SUCCESS) Context->WlanInterrupt = Handle;
     }
     if (Status == STATUS_SUCCESS) {
         Status = OpenProvider(Device, &GUID_DEVINTERFACE_MTK_CONN_POWER, ConnSoc);
@@ -413,19 +518,26 @@ NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
     UNREFERENCED_PARAMETER(Prior);
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
-    T70_CONN_BOOTSTRAP *Hardware = &Driver->Hardware;
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->Ready = FALSE;
-    // A prior teardown could have left an unresolved hardware journal.
+    // A prior teardown could have left an unresolved hardware journal. CONN
+    // stays off here: KMDF connects GSIV 441 next, and only with CONN off is
+    // that level line surely low until it is reported inactive. CONN starts
+    // in ConnD0EntryPostInterruptsEnabled, after that report.
     NTSTATUS Status = STATUS_DEVICE_NOT_READY;
     if (ProvidersAvailable(Context)) {
-        Status = Driver->BtifToken ? STATUS_DEVICE_BUSY : T70ConnStop(Hardware);
+        Status = Driver->BtifToken ? STATUS_DEVICE_BUSY : T70ConnStop(&Driver->Hardware);
     }
     WdfWaitLockRelease(Driver->Lock);
-    if (Status != STATUS_SUCCESS) {
-        return Status;
-    }
+    return Status;
+}
 
+static NTSTATUS ConnStart(WDFDEVICE Device)
+{
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    T70_CONN_BOOTSTRAP *Hardware = &Driver->Hardware;
+    NTSTATUS Status;
     MTK_CONN_POWER_INTERFACE Power = {0};
     MTK_CONN_PINS_INTERFACE Pins = {0};
     Status = WdfIoTargetQueryForInterface(Context->Targets[ConnSoc], &GUID_MTK_CONN_POWER_INTERFACE_V1,
@@ -442,11 +554,14 @@ NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
             Status = T70ConnStart(Hardware, &Power, &Pins, Context->Firmware.Images);
             Context->Ready = Status == STATUS_SUCCESS;
             ConnSetScoInterruptReady(Context, Context->Ready);
+            // CONN start powers the island and MCU only; WLAN stays off.
+            ConnSetWlanInterruptReady(Context, FALSE);
             if (Context->Ready) {
                 Context->BtifSession = 0;
             }
             if (!Context->Ready && Hardware->Emi) {
-                // Failed D0Entry is not followed by D0Exit.
+                // Undo the partial start here; the D0Exit KMDF calls next
+                // finds CONN already stopped.
                 Cleanup = T70ConnStop(Hardware);
             }
         } else {
@@ -463,11 +578,30 @@ NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
     return ExactStatus(Status);
 }
 
+NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
+{
+    UNREFERENCED_PARAMETER(Prior);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    // KMDF connects GSIV 441 after D0Entry. Stock requests it only in the WMT
+    // WIFI function-on probe and masks it at the GIC from its hard IRQ, never
+    // touching WLAN registers. With no WLAN function holding driver own, keep
+    // the line inactive at the interrupt controller (the KMDF soft-disconnect)
+    // so the ISR is not invoked while WPDMA_INT_STA/MSK must stay untouched.
+    if (Context->WlanInterrupt && InterlockedCompareExchange(&Context->WlanInterruptReady, 0, 0) == 0) {
+        WdfInterruptReportInactive(Context->WlanInterrupt);
+    }
+    // Power CONN only now, with 441 masked at the controller. A failure here
+    // is undone like a failed D0Entry: ConnStart stops what it started, and
+    // KMDF then disconnects the interrupts and calls D0Exit.
+    return Context->Ready ? STATUS_SUCCESS : ConnStart(Device);
+}
+
 NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
     ConnSetScoInterruptReady(Context, FALSE);
+    ConnSetWlanInterruptReady(Context, FALSE);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->Ready = FALSE;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -486,6 +620,7 @@ VOID ConnSurpriseRemoval(WDFDEVICE Device)
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
     ConnSetScoInterruptReady(Context, FALSE);
+    ConnSetWlanInterruptReady(Context, FALSE);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->Ready = FALSE;
     Context->SurpriseRemoved = TRUE;
@@ -502,6 +637,7 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 
     CONN_DRIVER *Driver = DriverFor(Device);
     ConnSetScoInterruptReady(Context, FALSE);
+    ConnSetWlanInterruptReady(Context, FALSE);
     WDFIOTARGET Targets[ConnProviderCount];
     PDEVICE_OBJECT Providers[ConnProviderCount];
     WdfWaitLockAcquire(Driver->Lock, NULL);
@@ -512,8 +648,14 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     RtlCopyMemory(Providers, Context->Providers, sizeof(Providers));
     RtlZeroMemory(Context->Targets, sizeof(Context->Targets));
     RtlZeroMemory(Context->Providers, sizeof(Context->Providers));
+    // The SCO and WLAN interrupts are already disconnected when ReleaseHardware runs.
+    PULONG ScoIrqMask = Context->ScoIrqMask;
+    Context->ScoIrqMask = NULL;
     NTSTATUS Status = T70ConnReleaseHardware(&Driver->Hardware);
     WdfWaitLockRelease(Driver->Lock);
+    if (ScoIrqMask) {
+        MmUnmapIoSpace(ScoIrqMask, sizeof(ULONG));
+    }
 
     IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(Device), PowerRelations);
     for (unsigned Index = 0; Index < ConnProviderCount; ++Index) {
@@ -530,6 +672,8 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->OwnsHardware = FALSE;
     Context->ScoInterrupt = NULL;
+    Context->WlanInterrupt = NULL;
+    Context->Hardware = NULL;
     Driver->Owner = NULL;
     WdfWaitLockRelease(Driver->Lock);
     return Status;
@@ -616,6 +760,7 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Callbacks.EvtDevicePrepareHardware = ConnPrepareHardware;
     Callbacks.EvtDeviceReleaseHardware = ConnReleaseHardware;
     Callbacks.EvtDeviceD0Entry = ConnD0Entry;
+    Callbacks.EvtDeviceD0EntryPostInterruptsEnabled = ConnD0EntryPostInterruptsEnabled;
     Callbacks.EvtDeviceD0Exit = ConnD0Exit;
     Callbacks.EvtDeviceSurpriseRemoval = ConnSurpriseRemoval;
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Callbacks);

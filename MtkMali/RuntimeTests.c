@@ -43,7 +43,16 @@ static void InitRuntime(void) {
     RtlZeroMemory(&Config,sizeof(Config));
     Config.AddressModel=MaliVmDirectSystemPhysical;Config.InterruptMessage=0;Config.TimeoutTicks=100;Config.ApertureCommitLimit=64u*1024u*1024u;
 }
-static NTSTATUS StartRuntime(void) {return MtkMaliRuntimeStart(&Runtime,&Core,&Kernel,&RuntimeCache,&Config);}
+static NTSTATUS RawStartRuntime(void) {return MtkMaliRuntimeStart(&Runtime,&Core,&Kernel,&RuntimeCache,&Config);}
+/* START only requests managed IRQs; Dxgkrnl's first post-start work wakes the
+   worker, whose pump performs the connect. Model that first pump here. */
+static NTSTATUS StartRuntime(void) {
+    NTSTATUS S=RawStartRuntime();
+    if(S==STATUS_SUCCESS && Core.ManagedInterrupts)
+        CHECK(MtkMaliDdiPump(&Runtime.Adapter,0)==STATUS_SUCCESS && IrqConnected(&Runtime.Adapter) &&
+              !Runtime.Adapter.InterruptConnectPending);
+    return S;
+}
 static void BasicAndFailureCleanup(void) {
     InitRuntime();CHECK(StartRuntime()==STATUS_SUCCESS && Runtime.Stages && Runtime.Worker.Thread && Runtime.Adapter.Vm==&Runtime.Vm);
     CHECK(Runtime.Adapter.Hooks.Context==&Runtime.Prepare && Runtime.Prepare.Ops.Context==&Runtime.Residency);
@@ -170,31 +179,43 @@ static void InitManagedRuntime(void) {
 }
 static void ManagedInterruptLifetime(void) {
     InitManagedRuntime();Config.InterruptCount=2;
-    CHECK(StartRuntime()==STATUS_INVALID_PARAMETER && !Runtime.Stages && !Runtime.Worker.Thread);
+    CHECK(RawStartRuntime()==STATUS_INVALID_PARAMETER && !Runtime.Stages && !Runtime.Worker.Thread);
     CHECK(!PrivateLive && !SharedLive && !TestPoolLive && !VmPoolLive);
     InitManagedRuntime();RuntimeIrqs[2].u.Interrupt.Level=PROFILE_LEVEL;
-    CHECK(StartRuntime()==STATUS_DEVICE_CONFIGURATION_ERROR && !Runtime.Stages && !Runtime.Worker.Thread);
-    InitManagedRuntime();CHECK(StartRuntime()==STATUS_SUCCESS && Runtime.Adapter.InterruptSyncIrql==7);
-    CHECK((Runtime.Stages&RUNTIME_INTERRUPTS) && IrqConnected(&Runtime.Adapter) && Runtime.Worker.Thread);
+    CHECK(RawStartRuntime()==STATUS_DEVICE_CONFIGURATION_ERROR && !Runtime.Stages && !Runtime.Worker.Thread);
+    /* START never enters DxgkCbSynchronizeExecution or touches the IRQ masks:
+       even a port that cannot synchronize yet still starts. */
+    InitManagedRuntime();InterruptSyncFailure=1;UINT Writes=G.Writes;
+    CHECK(RawStartRuntime()==STATUS_SUCCESS && Runtime.Adapter.InterruptSyncIrql==7 && G.Writes==Writes);
+    CHECK((Runtime.Stages&RUNTIME_INTERRUPTS) && !IrqConnected(&Runtime.Adapter) && Runtime.Adapter.InterruptConnectPending);
+    CHECK(Runtime.Worker.Thread && !G.Reg[0x28/4] && !G.Reg[0x1008/4] && !G.Reg[0x2008/4]);
+    CHECK(MtkMaliRuntimeResume(&Runtime)==STATUS_SUCCESS);
+    /* The first pump retries until the port synchronizes, then arms. */
+    CHECK(MtkMaliDdiPump(&Runtime.Adapter,1)==STATUS_SUCCESS && !IrqConnected(&Runtime.Adapter));
+    CHECK(Runtime.Adapter.InterruptConnectPending && !G.Reg[0x28/4]);
+    InterruptSyncFailure=0;CHECK(MtkMaliDdiPump(&Runtime.Adapter,2)==STATUS_SUCCESS && IrqConnected(&Runtime.Adapter));
+    CHECK(!Runtime.Adapter.InterruptConnectPending);
     CHECK(G.Reg[0x28/4]==0x81 && G.Reg[0x1008/4]==0x70007 && G.Reg[0x2008/4]==0xff00ff);
     G.Reg[0x20/4]=1;Irql=5;CHECK(MtkMaliDdiInterruptRoutine(&Runtime.Adapter,0));
     Irql=DISPATCH_LEVEL;unsigned Before=Signals;MtkMaliDdiDpcRoutine(&Runtime.Adapter);Irql=PASSIVE_LEVEL;
     CHECK(Signals==Before+1 && Runtime.Adapter.InterruptPending==1);
-    CHECK(MtkMaliDdiPump(&Runtime.Adapter,1)==STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE && !Runtime.Adapter.InterruptPending);
+    CHECK(MtkMaliDdiPump(&Runtime.Adapter,3)==STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE && !Runtime.Adapter.InterruptPending);
     InterruptSyncFailure=1;CHECK(MtkMaliRuntimeStop(&Runtime)==STATUS_UNSUCCESSFUL);
     CHECK(Runtime.Stages && Runtime.Worker.Thread && IrqConnected(&Runtime.Adapter) && !Closed);
     InterruptSyncFailure=0;CHECK(MtkMaliRuntimeStop(&Runtime)==STATUS_SUCCESS && !Runtime.Stages);
     CHECK(!IrqConnected(&Runtime.Adapter) && !G.Reg[0x28/4] && !G.Reg[0x1008/4] && !G.Reg[0x2008/4]);
     Before=Signals;Irql=5;CHECK(!MtkMaliDdiInterruptRoutine(&Runtime.Adapter,0));
     Irql=DISPATCH_LEVEL;MtkMaliDdiDpcRoutine(&Runtime.Adapter);Irql=PASSIVE_LEVEL;CHECK(Signals==Before);
-    InitManagedRuntime();InterruptSyncFailure=1;
-    CHECK(StartRuntime()==STATUS_UNSUCCESSFUL && Runtime.StartStatus==STATUS_UNSUCCESSFUL);
-    CHECK(!Runtime.Stages && !Runtime.Worker.Thread && !IrqConnected(&Runtime.Adapter));
-    InitManagedRuntime();InterruptSyncFailure=2;
-    CHECK(StartRuntime()==STATUS_UNSUCCESSFUL && Runtime.StartStatus==STATUS_UNSUCCESSFUL);
-    CHECK(Runtime.Stages && Runtime.Worker.Thread && IrqConnected(&Runtime.Adapter));
-    CHECK(Runtime.CleanupStatus==STATUS_UNSUCCESSFUL && !Closed);
-    InterruptSyncFailure=0;CHECK(MtkMaliRuntimeStop(&Runtime)==STATUS_SUCCESS && !Runtime.Stages && Closed==1);
+    /* Stopping before any post-start work never synchronizes either. */
+    InitManagedRuntime();CHECK(RawStartRuntime()==STATUS_SUCCESS);InterruptSyncFailure=1;
+    CHECK(MtkMaliRuntimeStop(&Runtime)==STATUS_SUCCESS && !Runtime.Stages && !Runtime.Worker.Thread);
+    CHECK(!IrqConnected(&Runtime.Adapter) && !Runtime.Adapter.InterruptConnectPending);InterruptSyncFailure=0;
+    /* A synchronized but failed first connect stays owned and is retried by rearm. */
+    InitManagedRuntime();CHECK(RawStartRuntime()==STATUS_SUCCESS);InterruptSyncFailure=2;
+    CHECK(MtkMaliDdiPump(&Runtime.Adapter,1)==STATUS_UNSUCCESSFUL && IrqConnected(&Runtime.Adapter));
+    CHECK(!Runtime.Adapter.InterruptConnectPending && Runtime.Adapter.InterruptRetry);
+    InterruptSyncFailure=0;CHECK(MtkMaliDdiPump(&Runtime.Adapter,2)==STATUS_SUCCESS && !Runtime.Adapter.InterruptRetry);
+    CHECK(MtkMaliRuntimeStop(&Runtime)==STATUS_SUCCESS && !Runtime.Stages);
 }
 static unsigned InjectPowerPreempt;
 static uint32_t PowerRaceRead(void *X,uint32_t Offset) {

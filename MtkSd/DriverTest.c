@@ -58,6 +58,16 @@ static NTSTATUS WaitForIo(PVOID, KWAIT_REASON, KPROCESSOR_MODE, BOOLEAN, PLARGE_
 #define IoFreeIrp FreeIrp
 #define IoCallDriver CallLower
 #define KeWaitForSingleObject WaitForIo
+static PIO_WORKITEM AllocateWork(PDEVICE_OBJECT);
+static void QueueWork(PIO_WORKITEM, PIO_WORKITEM_ROUTINE, WORK_QUEUE_TYPE, PVOID);
+static void FreeWork(PIO_WORKITEM);
+static NTSTATUS WriteRegistry(ULONG, PCWSTR, PCWSTR, ULONG, PVOID, ULONG);
+#define IoAllocateWorkItem AllocateWork
+#define IoQueueWorkItem QueueWork
+#define IoFreeWorkItem FreeWork
+#define RtlWriteRegistryValue WriteRegistry
+static KIRQL CurrentIrql(void);
+#define KeGetCurrentIrql CurrentIrql
 #include "Driver.c"
 
 #define TEST_COMMAND 0x034U
@@ -104,6 +114,67 @@ __declspec(dllexport) volatile ULONG MtkSdAssertionCount;
     ++MtkSdAssertionCount; \
     if (!(Condition) && Failure == 0) { Failure = __LINE__; } \
 } while (0)
+
+/* T70Slot: the worker runs at once, as a PASSIVE system thread would. */
+static UCHAR WorkToken;
+static ULONG WorkAllocs, WorkFrees, WorkQueues, RecordWrites;
+static SD_RECORD LastSlotRecord;
+
+static PIO_WORKITEM
+AllocateWork(PDEVICE_OBJECT Device)
+{
+    CHECK(Device == &Fdo && Irql == PASSIVE_LEVEL);
+    ++WorkAllocs;
+    return (PIO_WORKITEM)&WorkToken;
+}
+
+static void
+QueueWork(PIO_WORKITEM Item, PIO_WORKITEM_ROUTINE Routine, WORK_QUEUE_TYPE Queue, PVOID Context)
+{
+    KIRQL Saved = Irql;
+    CHECK(Item == (PIO_WORKITEM)&WorkToken && Routine == RecordWorker && Queue == DelayedWorkQueue &&
+          Context == Slot && Irql <= DISPATCH_LEVEL && !Locked && Slot->RecordState == 1);
+    ++WorkQueues;
+    Irql = PASSIVE_LEVEL;
+    Routine(&Fdo, Context);
+    Irql = Saved;
+}
+
+static void
+FreeWork(PIO_WORKITEM Item)
+{
+    CHECK(Item == (PIO_WORKITEM)&WorkToken && Irql == PASSIVE_LEVEL && Slot->RecordState == 2);
+    ++WorkFrees;
+}
+
+static KIRQL
+CurrentIrql(void)
+{
+    return Irql;
+}
+
+static ULONG Marks, LastSlotInit;
+
+static NTSTATUS
+WriteRegistry(ULONG Relative, PCWSTR Path, PCWSTR Name, ULONG Type, PVOID Data, ULONG Length)
+{
+    /* SdMark: synchronous progress values beside the slot record. */
+    if (Type == REG_DWORD) {
+        CHECK(Relative == RTL_REGISTRY_SERVICES && Length == sizeof(ULONG) && Irql == PASSIVE_LEVEL &&
+              !Locked && Path[0] == L'M' && Path[5] == 0 && Name[0] == L'T' && Name[1] == L'7');
+        if (Name[2] == L'0' && Name[3] == L'S' && Name[4] == L'l') {
+            LastSlotInit = *(const ULONG *)Data;
+        }
+        ++Marks;
+        return STATUS_SUCCESS;
+    }
+    CHECK(Relative == RTL_REGISTRY_SERVICES && Type == REG_BINARY && Length == sizeof(SD_RECORD) &&
+          Irql == PASSIVE_LEVEL && !Locked);
+    CHECK(Path[0] == L'M' && Path[4] == L'd' && Path[5] == 0 && Name[0] == L'T' && Name[6] == L't' && Name[7] == 0);
+    RtlCopyMemory(&LastSlotRecord, Data, sizeof(LastSlotRecord));
+    ++RecordWrites;
+    return STATUS_SUCCESS;
+}
 
 static void
 LockAtDpc(PKSPIN_LOCK Address)
@@ -576,13 +647,17 @@ CardDetectInterrupt(void)
     BOOLEAN Tuning = TRUE;
     NTSTATUS State;
 
-    /* ACPI GpioInt GPIO7 reached the shared SDPORT notification callback. */
-    Irql = (KIRQL)4; // Model the GPIO and host DIRQL callback.
-    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
-    CHECK(Events == 0 && Errors == 0 && Changed && !Sdio && !Tuning);
+    /*
+     * sdport.sys connects the ACPI GpioInt for GPIO7 to its own ISR, which only
+     * queues SDPORT's card-detect work. The miniport callback runs only for the
+     * MSDC1 line; before SCOP(0) opens HCLK it must decline without MMIO.
+     */
+    Irql = (KIRQL)4; // Model the host DIRQL callback.
+    CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
+    CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning);
     CHECK(MmioReads == Reads && MmioWrites == WritesBefore && Completions == Before);
 
-    /* SDPORT calls the passive card-state method after the notification. */
+    /* SDPORT's card-detect work item then calls the passive card-state method. */
     Irql = PASSIVE_LEVEL;
     State = Api.GetCardDetectState(Slot) ? STATUS_SUCCESS : STATUS_NO_MEDIA_IN_DEVICE;
     CHECK(State == STATUS_SUCCESS && Waits == WaitsBefore + 1);
@@ -598,7 +673,7 @@ CardDetectInterrupt(void)
     WritesAfterDetect = MmioWrites;
     WaitsAfterDetect = Waits;
 
-    /* The GPIO event still asks SDPORT to rescan, and removal suppresses it. */
+    /* Removal also declines the controller callback without touching MSDC1. */
     Events = Errors = 0xdeadbeefU;
     Changed = Sdio = Tuning = TRUE;
     Slot->Removing = TRUE;
@@ -623,6 +698,36 @@ PowerAndReset(void)
     CHECK(Bus(SdSetPower, TRUE) == STATUS_SUCCESS && Slot->Power.Settled && RailCalls == 1);
     CHECK(Slot->CardClockHz == 382352 && Hclk && Source && PadWrites == 1);
     CHECK((Registers[MSDC_CFG / 4] & MSDC_CARD_CLOCK) != 0);
+}
+
+static void
+ControllerInterrupt(void)
+{
+    ULONG Events, Errors, WritesBefore = MmioWrites;
+    BOOLEAN Changed, Sdio, Tuning;
+
+    /* The host polls with MSDC_INTEN zero; an MSDC1 interrupt is not ours. */
+    CHECK(Slot->HostClockOpen && Hclk && Registers[MSDC_INTEN / 4] == 0);
+    Irql = (KIRQL)4;
+    CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
+    CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning && MmioWrites == WritesBefore);
+
+    /* A stale firmware source is masked and cleared, so the level line drops. */
+    Registers[MSDC_INTEN / 4] = 0x5U;
+    Registers[MSDC_INT / 4] = 0x7U;
+    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
+    CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning);
+    CHECK(Registers[MSDC_INTEN / 4] == 0 && Registers[MSDC_INT / 4] == 0x2U);
+    CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
+    Registers[MSDC_INT / 4] = 0;
+
+    Registers[MSDC_INTEN / 4] = 0x5U;
+    WritesBefore = MmioWrites;
+    Slot->Removing = TRUE;
+    CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning) && MmioWrites == WritesBefore);
+    Slot->Removing = FALSE;
+    Registers[MSDC_INTEN / 4] = 0;
+    Irql = PASSIVE_LEVEL;
 }
 
 static void
@@ -732,12 +837,14 @@ BeginRead(USHORT Bytes, USHORT Blocks, BOOLEAN AutoStop)
 static void
 ReadAndStop(void)
 {
+    /* Host resets also stop DMA (msdc_reset_hw); count this transfer's stop only. */
+    const ULONG StopsBefore = Stops;
     BeginRead(512, 128, TRUE);
     const ULONG Before = Completions;
     Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_COMPLETE;
     Registers[MSDC_PS / 4] = 0;
     Tick(1);
-    CHECK(Completions == Before && ReadBuffer[1] == 0xCC && Stops == 1);
+    CHECK(Completions == Before && ReadBuffer[1] == 0xCC && Stops == StopsBefore + 1);
     Registers[MSDC_INT / 4] = MSDC_AUTO_STOP_OK;
     Tick(1);
     CHECK(Completions == Before && ReadBuffer[1] == 0xCC);
@@ -805,6 +912,27 @@ ReadErrors(void)
     Tick(0);
     CheckCompletion(Before, STATUS_NO_MEDIA_IN_DEVICE);
     CHECK(ReadBuffer[1] == 0xCC && Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+
+    /* SDPORT marks single-block CMD6/ACMD51 with UseAutoCmd12 (11-29 device
+     * run: CMD6 refused, card init abandoned). Single block, no auto-stop. */
+    BeginRead(8, 1, TRUE);
+    CHECK((Registers[TEST_COMMAND / 4] & (1U << 28)) == 0 && !Slot->AutoStop && !Slot->WaitDat0);
+    Before = Completions;
+    Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_COMPLETE;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(ReadBuffer[1] == 0 && ReadBuffer[8] == 7 && ReadBuffer[9] == 0xCC);
+    PrepareRead(512, 1, FALSE);
+    Request.Command.TransferType = SdTransferTypeMultiBlock;
+    Request.Command.UseAutoCmd12 = TRUE;
+    CHECK(Issue() == STATUS_INVALID_PARAMETER && Completions == Before + 1);
+
+    /* SdhostSetBusWidthSd before the SCR is read: width 0 means 1-bit. */
+    CHECK(Bus(SdSetBusWidth, SdBusWidth4Bit) == STATUS_SUCCESS && Slot->BusWidth == 4 &&
+          (Registers[TEST_SDC_CFG / 4] & (3U << 16)) == (1U << 16));
+    CHECK(Bus(SdSetBusWidth, SdBusWidthUndefined) == STATUS_SUCCESS && Slot->BusWidth == 1 &&
+          (Registers[TEST_SDC_CFG / 4] & (3U << 16)) == 0);
+    CHECK(Bus(SdSetBusWidth, SdBusWidth8Bit) == STATUS_NOT_SUPPORTED && Slot->BusWidth == 1);
 }
 
 static void
@@ -990,13 +1118,14 @@ PowerTransitions(void)
 
     /* Model lost host registers with the board clocks, pads and rail retained. */
     Registers[MSDC_CFG / 4] = 0;
-    Registers[TEST_SDC_CFG / 4] = 8U;
+    /* Bit 21 is outside the saved SDC_CFG fields (width, SDIO, DTOC, WRDTOC). */
+    Registers[TEST_SDC_CFG / 4] = 1U << 21;
     Registers[TEST_PATCH0 / 4] = 0;
     Registers[TEST_DMA_ADDRESS / 4] = 0;
     Transition(Api.RestoreContext);
     CHECK(!Slot->Suspended && !Slot->ResumeFailed && !Slot->ContextValid);
     CHECK(Slot->BusWidth == 4 && Slot->CardClockHz == 13000000);
-    CHECK(Registers[MSDC_CFG / 4] == Config && Registers[TEST_SDC_CFG / 4] == (Sdc | 8U));
+    CHECK(Registers[MSDC_CFG / 4] == Config && Registers[TEST_SDC_CFG / 4] == (Sdc | (1U << 21)));
     CHECK(Registers[TEST_PATCH0 / 4] == Patch && Registers[TEST_DMA_ADDRESS / 4] == 0);
     CHECK(RailCalls == RailsBefore && PadWrites == PadsBefore && Starts == StartsBefore);
     CHECK(Writes[0] + Writes[1] + Writes[2] + Writes[3] == ClockCalls);
@@ -1114,6 +1243,24 @@ TimeoutAndRemoval(void)
     CheckCompletion(Before, STATUS_IO_TIMEOUT);
     CHECK(Issue() == STATUS_DEVICE_NOT_READY && Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 
+    /*
+     * Removal while the host is in D0: SDPORT keeps GPIO7 disarmed, so the
+     * request times out. The host reset that follows samples SDCD, and later
+     * requests fail at once with no media until a reset sees the card again.
+     */
+    Before = Completions;
+    Command(13, SdResponseTypeR1);
+    CHECK(Issue() == STATUS_PENDING);
+    Card = FALSE;
+    Tick(1000);
+    CheckCompletion(Before, STATUS_IO_TIMEOUT);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    CHECK(!Slot->CardPresent && Slot->CardRemoved && Api.GetWriteProtectState(Slot));
+    CHECK(Issue() == STATUS_NO_MEDIA_IN_DEVICE && Completions == Before + 1);
+    Card = TRUE;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    CHECK(Slot->CardPresent && !Slot->CardRemoved && !Api.GetWriteProtectState(Slot));
+
     BeginRead(512, 1, FALSE);
     Before = Completions;
     StopStuck = TRUE;
@@ -1172,6 +1319,7 @@ TestMain(void)
     CheckResources();
     if (Failure) { return (int)Failure; }
     PowerAndReset();
+    ControllerInterrupt();
     CheckCommands();
     ReadAndStop();
     ReadErrors();
@@ -1179,5 +1327,10 @@ TestMain(void)
     WriteErrors();
     PowerTransitions();
     TimeoutAndRemoval();
+    /* Every initialize allocated one record worker and every cleanup freed it;
+     * the newest record names the last event and its line. */
+    CHECK(WorkAllocs > 0 && WorkQueues > 0 && RecordWrites > 0 && LastSlotRecord.Version == 1);
+    CHECK(LastSlotRecord.Count > 0 && LastSlotRecord.Writes > 0 && LastSlotRecord.Writes <= SD_RECORD_WRITES);
+    CHECK(LastSlotRecord.Notes[(ULONG)(LastSlotRecord.Count - 1) % SD_NOTE_SLOTS].Line != 0);
     return (int)Failure;
 }

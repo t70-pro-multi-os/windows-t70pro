@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=Net
 ClassGuid={4D36E972-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=11/23/2026,0.1.0.0
+DriverVer=11/26/2026,0.1.3.0
 CatalogFile=MtkWwan.cat
 PnpLockdown=1
 
@@ -13,6 +13,7 @@ PnpLockdown=1
 
 [Models.NTarm64.10.0...26100]
 %Description%=Install,ACPI\HANA6797
+%CcifDescription%=InstallCcif,ACPI\HANA6798
 
 [DestinationDirs]
 DriverCopy=12
@@ -38,6 +39,20 @@ EnableDhcp=0
 [Install.NT.Services]
 AddService=MtkWwan,2,ServiceInstall
 
+; HANA6798 (CCF0, ccifdriver@10209000): the same miniport services the two
+; CCIF interrupt lines. Hidden (NCF_PHYSICAL | NCF_HIDDEN) with no upper or
+; lower bindings, so it never becomes a network interface.
+[InstallCcif.NT]
+Characteristics=0xC
+CopyFiles=DriverCopy
+AddReg=CcifReg
+*IfType=243
+*MediaType=9
+*PhysicalMediaType=8
+
+[InstallCcif.NT.Services]
+AddService=MtkWwan,2,ServiceInstall
+
 [ServiceInstall]
 DisplayName=%Description%
 ServiceType=1
@@ -51,7 +66,13 @@ HKR,Ndi,Service,0,"MtkWwan"
 HKR,Ndi\Interfaces,UpperRange,0,"flpp4, flpp6"
 HKR,Ndi\Interfaces,LowerRange,0,"ppip"
 
+[CcifReg]
+HKR,Ndi,Service,0,"MtkWwan"
+HKR,Ndi\Interfaces,UpperRange,0,"noupper"
+HKR,Ndi\Interfaces,LowerRange,0,"nolower"
+
 [Strings]
 Provider="T70Pro Port Project"
 Description="T70Pro MediaTek WWAN adapter"
+CcifDescription="T70Pro MediaTek CCIF modem doorbell"
 Disk="T70Pro ARM64 WWAN driver"

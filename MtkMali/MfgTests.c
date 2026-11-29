@@ -1070,6 +1070,22 @@ static void ControllerPartialFailureRetention(void) {
         if(Failure)return;
     }
 }
+static unsigned PrepareCalls;static MALI_RESULT PrepareResult;
+static MALI_RESULT ControllerPrepare(void *X) {CHECK(X==&ControllerAnchor);++PrepareCalls;return PrepareResult;}
+/* The board's cold-start Prepare runs once per ON from the unpowered state,
+   before the operating point is read; a failure returns before any write. */
+static void ControllerColdPrepare(void) {
+    InitController(0,0);Controller.Io.Prepare=ControllerPrepare;PrepareCalls=0;PrepareResult=MaliBusy;
+    uint32_t W=ControllerWrites();
+    CHECK(MaliMfgControllerSet(&Controller,1)==MaliBusy && PrepareCalls==1 && ControllerWrites()==W);
+    CHECK(!Controller.Poisoned && !ControllerOppCalls && !Controller.Power.References && Controller.State==MaliMfgControllerUnknown);
+    PrepareResult=MaliOk;
+    CHECK(MaliMfgControllerSet(&Controller,1)==MaliOk && PrepareCalls==2 && Controller.State==MaliMfgControllerOn);
+    CHECK(MaliMfgControllerSet(&Controller,1)==MaliOk && PrepareCalls==2);
+    CHECK(MaliMfgControllerSet(&Controller,0)==MaliOk && PrepareCalls==2 && Controller.State==MaliMfgControllerOff);
+    CHECK(MaliMfgControllerSet(&Controller,1)==MaliOk && PrepareCalls==3);
+    CHECK(MaliMfgControllerSet(&Controller,0)==MaliOk);
+}
 static void ControllerInvalidInput(void) {
     InitController(0,0);
     CHECK(MaliMfgControllerSet(0,1)==MaliInvalid && MaliMfgControllerReady(0)==MaliInvalid && MaliMfgControllerSet(&Controller,2)==MaliInvalid);
@@ -1190,7 +1206,7 @@ static void CalibrationPolicies(void) {
         CHECK(!Changed);
     }
 }
-int TestMain(void){CalibrationPolicies();BorrowedRailHandoff();Transitions();InvalidAndTimeout();Clocks();Power();Pmic();PmicBroker();HardwareClocks();VoltagePairs();ProgramRates();CombinedPower();OppPolicies();DvfsTransitions();ControllerInvalidInput();ProductionControllerCycles();ControllerPreflightAndBorrowedRestore();ControllerPartialFailureRetention();return (int)Failure;}
+int TestMain(void){CalibrationPolicies();BorrowedRailHandoff();Transitions();InvalidAndTimeout();Clocks();Power();Pmic();PmicBroker();HardwareClocks();VoltagePairs();ProgramRates();CombinedPower();OppPolicies();DvfsTransitions();ControllerInvalidInput();ControllerColdPrepare();ProductionControllerCycles();ControllerPreflightAndBorrowedRestore();ControllerPartialFailureRetention();return (int)Failure;}
 #ifdef MALI_MFG_TEST_NATIVE
 int main(void){int R=TestMain();printf("MFG domains/clocks/power/PMIC/PLL/voltage/OPP/DVFS: %u assertions, first failure line %d (ASan/UBSan)\n",MtkMaliMfgAssertionCount,R);return R?1:0;}
 #endif

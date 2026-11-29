@@ -237,8 +237,54 @@ static void ResetFenceProgress(void) {
     Begin(); Q.ResetEpoch=UINT64_MAX; Aborted=99;
     CHECK(MaliExecReset(&Q,&Aborted)==MaliUnsupported && Aborted==99 && Q.LastCompletedFence==0);
 }
+/* CPU-only (paging) packets keep FIFO order behind hardware packets, complete
+   with a real event without GPU writes, and follow preemption/reset rules. */
+static void CpuOnlyPackets(void) {
+    Begin(); uint64_t A=Context(1,0x40001000); uint64_t S=0;
+    CHECK(MaliExecCreateContext(&Q,9,&S)==MaliOk);          /* no root: paging context */
+    CHECK(MaliExecSubmitNull(&Q,S,40)==MaliOk && MaliExecContextBusy(&Q,S)==1);
+    CHECK(MaliExecSubmitNull(&Q,S,40)==MaliInvalid && MaliExecSubmitNull(&Q,0,41)==MaliInvalid);
+    unsigned W=G.Writes;
+    CHECK(MaliExecPump(&Q,1)==MaliOk && Q.EventPending && G.Writes==W && !D.BoundSpaces);
+    CHECK(Q.LastCompletedFence==40 && !Q.HardwareActive);
+    CHECK(MaliExecPump(&Q,2)==MaliBusy);Ack(MaliExecCompleted,40);
+    CHECK(MaliExecContextBusy(&Q,S)==0 && !Q.ActiveValid);
+    /* Behind a hardware packet: the CPU packet waits for that completion. */
+    CHECK(Submit(A,41,1)==MaliOk && MaliExecSubmitNull(&Q,S,42)==MaliOk && Submit(A,43,1)==MaliOk);
+    CHECK(MaliExecPump(&Q,3)==MaliOk && D.Jobs[0].Active && !Q.EventPending);
+    CHECK(MaliExecPump(&Q,4)==MaliOk && !Q.EventPending && Q.LastCompletedFence==40);
+    Completion(&G,0,1,0);CHECK(MaliExecPump(&Q,5)==MaliOk);Ack(MaliExecCompleted,41);
+    W=G.Writes;CHECK(MaliExecPump(&Q,6)==MaliOk && G.Writes==W && Q.LastCompletedFence==42);
+    Ack(MaliExecCompleted,42);
+    CHECK(MaliExecPump(&Q,7)==MaliOk && D.Jobs[0].Active);
+    Completion(&G,0,1,0);CHECK(MaliExecPump(&Q,8)==MaliOk);Ack(MaliExecCompleted,43);
+    /* Preemption drops a queued CPU packet like any other unstarted packet. */
+    CHECK(Submit(A,44,1)==MaliOk && MaliExecPump(&Q,9)==MaliOk && MaliExecSubmitNull(&Q,S,45)==MaliOk);
+    CHECK(MaliExecRequestPreempt(&Q,200)==MaliOk && MaliExecSubmitNull(&Q,S,46)==MaliBusy);
+    Completion(&G,0,1,0);CHECK(MaliExecPump(&Q,10)==MaliOk);Ack(MaliExecCompleted,44);
+    CHECK(MaliExecPump(&Q,11)==MaliOk);Ack(MaliExecPreempted,200);
+    CHECK(!Q.Count && MaliExecContextBusy(&Q,S)==0);
+    /* A faulted node rejects new work; a reset reopens it and drops the packet. */
+    CHECK(MaliExecSubmitNull(&Q,S,47)==MaliOk);Q.Faulted=1;
+    CHECK(MaliExecSubmitNull(&Q,S,48)==MaliFault);
+    unsigned Aborted=0;CHECK(MaliExecReset(&Q,&Aborted)==MaliOk && Aborted==44 && !Q.Count);
+    CHECK(MaliExecContextBusy(&Q,S)==0);
+    CHECK(MaliExecDestroyContext(&Q,S)==MaliOk && MaliExecDestroyContext(&Q,A)==MaliOk);
+    for(unsigned I=0;I<MALI_EXEC_QUEUE_DEPTH;I++)CHECK(MaliExecSubmitNull(&Q,0,I)==MaliInvalid);
+    /* Owner-busy: only hardware packets count, per owner or (0) for any. */
+    Begin(); uint64_t X=Context(5,0x40005000),Y=Context(6,0x40006000),Z=0;
+    CHECK(MaliExecCreateContext(&Q,7,&Z)==MaliOk);
+    CHECK(!MaliExecOwnerBusy(&Q,0) && !MaliExecOwnerBusy(&Q,5) && MaliExecOwnerBusy(0,5));
+    CHECK(MaliExecSubmitNull(&Q,Z,1)==MaliOk && !MaliExecOwnerBusy(&Q,0) && !MaliExecOwnerBusy(&Q,7));
+    CHECK(Submit(X,2,1)==MaliOk && MaliExecOwnerBusy(&Q,5) && MaliExecOwnerBusy(&Q,0) && !MaliExecOwnerBusy(&Q,6));
+    CHECK(MaliExecPump(&Q,1)==MaliOk);Ack(MaliExecCompleted,1);
+    CHECK(MaliExecPump(&Q,2)==MaliOk && Q.HardwareActive && MaliExecOwnerBusy(&Q,5) && !MaliExecOwnerBusy(&Q,6));
+    Completion(&G,0,1,0);CHECK(MaliExecPump(&Q,3)==MaliOk && MaliExecOwnerBusy(&Q,5));
+    Ack(MaliExecCompleted,2);CHECK(!MaliExecOwnerBusy(&Q,5) && !MaliExecOwnerBusy(&Q,0));
+    CHECK(MaliExecDestroyContext(&Q,X)==MaliOk && MaliExecDestroyContext(&Q,Y)==MaliOk && MaliExecDestroyContext(&Q,Z)==MaliOk);
+}
 int TestMain(void) {
-    LifetimeAndOrder();Validation();LimitsAndRoots();Preemption();FailureAndReset();ImmutableAndOwnership();PrivateExecutionRoots();IdleFaults();ResetFenceProgress();
+    LifetimeAndOrder();Validation();LimitsAndRoots();Preemption();FailureAndReset();ImmutableAndOwnership();PrivateExecutionRoots();IdleFaults();ResetFenceProgress();CpuOnlyPackets();
     return (int)FirstFailure;
 }
 #ifndef _WIN32

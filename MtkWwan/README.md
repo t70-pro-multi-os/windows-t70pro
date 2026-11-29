@@ -12,7 +12,8 @@ level/high exclusive interrupt, and the fixed 64-byte CCCI handoff resource
 from the HANA6797 ACPI _CRS. UEFI reads only LK's CCCI header-count and
 header-table tags, reserves the parsed MD_SYS1 range, and publishes its
 validated address and length in the handoff record. The Windows miniport maps
-and validates that record; modem initialization does not consume it yet. DpmaifWdmDma.c requests a WDM DMA adapter using
+and validates that record and uses its MD1 boot flags to decide whether it may
+touch DPMAIF or CCIF at all. DpmaifWdmDma.c requests a WDM DMA adapter using
 DEVICE_DESCRIPTION_VERSION3 and the kernel-derived 36-bit address width. It
 provides common-buffer allocation/free, alignment and address-range checks,
 WDM scatter/gather map/put lifetime, and conversion of the returned list to
@@ -22,29 +23,52 @@ mapping reference stays held until PutScatterGatherList, and adapter release
 returns busy while any mapping or common buffer remains outstanding. The raw
 descriptor codec continues to represent the full 40-bit wire field.
 
-MtkWwan is now linked as an NDIS miniport INF/SYS for ACPI HANA6797. Its
-MiniportInitializeEx validates raw and translated resources, maps the four
-MMIO windows and the CCCI handoff record, reads and validates its bounds,
-and initializes the WDM DMA adapter. It allocates and zeroes separate
-64-byte-aligned common buffers for the 32,768-entry PIT, two 16,384-entry BAT
-tables and four 2,048-entry TX DRBs (851,968 bytes total), matching the stock
-separate DMA allocations. When the CCCI handoff reports that LK found no MD1 image-load error, it validates and stores the
-source-ordered common/interrupt/queue/init-done plan without applying it. This flag is not a runtime modem-boot or clock/power readiness proof.
-It also requests separate WDM common-buffer vectors for 16,383 request
-buffers (3,584 bytes each) and 16,383 fragment buffers (128 bytes each),
-checks each returned address against the 128-byte alignment and 36-bit DMA
-aperture, initializes the BAT ownership slots, and encodes the initial
-count-minus-one BAT entries. The final table slot remains empty. The buffers
-are prepared in memory only; DPMAIF registers and interrupts remain untouched.
-DriverCaps and DeviceCaps return NOT_SUPPORTED until the WWAN model is
-implemented end-to-end, so the MB Service will ignore the adapter. Send
-requests complete as disconnected.
-Portable source-locked common/IRQ/queue register plans and a bounded fake-MMIO
-runner exist. The miniport stores the combined source-ordered startup plan only when LK reports no MD1 image-load error. It does not apply the plan, program DPMAIF registers, register the IRQ,
-refill or reclaim BAT buffers, submit rings, boot the modem, or implement
-CCCI/MBIM data control. The ARM64 link is unsigned; the package check passed,
-but no Windows load or PnP execution was performed. Build record:
-Windows/Build/wwan-rx-bat-vectors-20261123/mtkwwan-verification.json.
+MtkWwan is an NDIS miniport INF/SYS bound to ACPI HANA6797 (DPM0) and
+HANA6798 (CCF0). The T70 stock DT (`mt6789-modem.dtsi`) sets
+`mediatek,dpmaif_ver = <1>`, so `ccci_hif_dpmaif_comm.c` runs
+`ccci_hif_dpmaif_v1.c`, `dpmaif_drv_v1.c` and `dpmaif_reg_v1.h` (MT6297
+undefined, HW_FRG_FEATURE_ENABLE, HW_CHECK_SUM_ENABLE, BAT_CNT_BURST_UPDATE).
+The earlier v3-derived plans in DpmaifHwCore.c do not describe this block and
+are not used by the miniport.
+
+DPM0 (DPMAIF, GSIV 273): MiniportInitializeEx maps the four DPMAIF pages
+(ao_ul with ao_dl at +0x400, pd_ul with pd_dl at +0x100 and pd_misc at +0x400,
+pd_md_misc, pd_sram) and the CCCI handoff record. Only when the record is a v2
+record with MD1_IMAGE_LOAD_OK and MD1_BOOT_STATUS_MATCHED does it touch the
+hardware; otherwise the adapter stays down with no register, DMA or interrupt
+use. With a booted modem it reads (never writes) INFRACFG_AO
+MODULE_SW_CG_3_STA bit 26 (CLK_IFRAO_DPMAIF_MAIN) and TOPCKGEN CLK_CFG_13 bit
+31 (dpmaif_main_sel PDN); a gated clock fails the device (Code 10). It then
+allocates the v1 tables (2048-entry PIT, 1024-entry request and fragment BATs,
+four 2048-entry DRBs), posts 1023 request buffers of 1664 bytes and 1023
+fragment buffers of 1920 bytes, and applies the dpmaif_start sequence:
+drv1_dpmaif_intr_hw_init, dpmaif_rx_hw_init, the burst BAT add/enable and
+dpmaif_tx_hw_init. Every poll is bounded (1 us steps, 20 ms per plan phase,
+PASSIVE_LEVEL). The line interrupt is then registered with
+NdisMRegisterInterruptEx, as stock enables its IRQ after dpmaif_start. The ISR
+performs the dpmaif_irq_cb reads, IP-busy clear, UL/DL status acknowledge and
+queue-done masks; 32 consecutive empty interrupts mask every source and remove
+the adapter instead of storming. Halt deregisters the interrupt, masks all
+sources, disables UL arbitration and both DL BAT queues and waits for UL/DL
+idle before any DMA memory is freed; if idle is not reached the memory is kept.
+The stock INFRA reset and the INFRA_DPMAIF_CTRL wakeup routing write are not
+performed because INFRACFG_AO belongs to MtkMali.
+
+CCF0 (CCIF, GSIV 258 and 259): the same SYS binds it as a hidden adapter with
+no bindings. With a booted modem and CLK_IFRAO_CCIF_AP/CCIF_MD on (INFRACFG_AO
+MODULE_SW_CG_1_STA bits 23/26, read only), it maps the AP CCIF page and
+connects both lines with IoConnectInterruptEx under one spin lock. Line 0 is
+md_ccif_isr (acks RCHNUM bits 0..15), line 1 md_cd_ccif_isr (bits 15..30).
+RCHNUM bits 24..30 lie outside the 24 decoded channels but are acked like
+stock md_cd_ccif_isr does, so they cannot trip the empty-interrupt guard.
+The CCIF cores are compiled into Driver.c because build.py has a fixed source
+list.
+
+Not implemented: the v1 PIT consumer (RX done stays masked after the first
+event), DRB submission, CCIF SRAM/ring-buffer start, the CCCI handshake and
+MBIM/WWAN OIDs. DriverCaps and DeviceCaps return NOT_SUPPORTED, so the MB
+Service ignores the adapter. Note that DpmaifDescriptor.c decodes the v3
+16-byte PIT; v1 uses the 12-byte `dpmaifq_normal_pit`/`dpmaifq_msg_pit`.
 
 Microsoft recommends WDF/WDM DMA for ARM64 rather than NDIS scatter/gather
 DMA; the implementation follows that recommendation
@@ -98,10 +122,10 @@ bytes, CCMNI map 2,339 bytes, DPMAIF descriptor 6,236 bytes, ring lifecycle
 when LK reports no MD1 image-load error. This flag does not prove live modem power or boot. The production WDM common-buffer-vector callbacks are exercised by the host
 harness: allocation/free lifetime, indexed-element address/alignment checks,
 out-of-range addresses, null allocation, unsupported callbacks and failure
-cleanup pass 86 checks. Scatter/gather mapping is not yet used by the miniport. DPMAIF register programming, interrupt handling, BAT refill/reclaim, packet completion, modem boot and Windows NDIS/MBIM behavior remain unimplemented.
+cleanup pass 86 checks. Scatter/gather mapping is not yet used by the miniport. BAT refill/reclaim, packet completion and Windows MBIM behavior remain unimplemented.
 
 ## DPMAIF v3 descriptor decoder
 
-DpmaifDescriptor.c decodes normal and message PIT entries, BAT entries, and uplink data/message descriptors as explicit little-endian words. It encodes BAT addresses plus the stock uplink message/data descriptors emitted by set_drb_msg/set_drb_payload. Field layouts come from T70 kernel-reference commit a71515dbaf0d539ffb36416f14186dad17eef743, header mindone/modules/include/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif_v3.h (SHA-256 b3d8edac78acc50b77b3c7d5a212e05d378c5f76dab649317a90b99868f889b4). The decoder preserves reserved fields and combines buffer-ID extension bits. T70DpmaifRxWalkStep carries message-PIT channel/checksum metadata across data PIT entries and marks c_bit=0 as packet completion. DpmaifRing ports stock RX PIT observation/consumption/credit release and TX DRB reserve/commit/completion/release index arithmetic, including the one-empty-slot producer rule. The WDM adapter wrapper requests the source-derived 36-bit DMA width, allocates and frees common buffers, maps MDLs to WDM scatter/gather lists, and retains its lifetime reference until PutScatterGatherList. DpmaifWdmNormalizeScatterGatherList converts and validates mapped ranges before the existing TX packet planner. CcciCcifCore ports the stock 24-channel AP CCIF send busy check/write order and normal/exception receive acknowledgement masks. Its 17 host checks cover busy/no-space/invalid channels, write order, and both IRQ masks; the core is not yet called by the NDIS miniport. The HANA6798 resource mapper validates the two stock CCIF MMIO windows and both level/high IRQs, but no FDO consumes it. DpmaifHwCore now plans the stock common SRAM clear and MD_SYS1 remap, interrupt masking, RX PIT/request+fragment BAT, four TX DRB queues, and final init-done writes. Its bounded callback executor is tested with fake MMIO for register updates, masked polls, timeout, cancellation, malformed plans, and I/O errors. The miniport now initializes the WDM DMA adapter, allocates/zeros the source-sized separate ring-table buffers, and stores the combined source-ordered startup plan when LK reports no MD1 image-load error, but does not apply it to MMIO, register interrupts, refill or reclaim BAT buffers, complete packets, or implement MBIM/WWAN OIDs. Host ASan/UBSan tests cover 73 descriptor/PIT/TX/BAT encode checks, 84 ring lifecycle checks, 71 BAT slot/ownership checks, 66 TX packet-plan checks and 15 WDM SG-list normalization checks, all including 36-bit DMA boundary cases where applicable, plus 22 HANA6797 ACPI resource-map checks, 13 CCCI memory-handoff checks, 32 separate-table layout checks, and 139 DPMAIF startup-plan/fake-MMIO executor checks, 17 CCCI CCIF send/ack checks, and 16 HANA6798 CCIF resource-map checks.
+DpmaifDescriptor.c decodes normal and message PIT entries, BAT entries, and uplink data/message descriptors as explicit little-endian words. It encodes BAT addresses plus the stock uplink message/data descriptors emitted by set_drb_msg/set_drb_payload. Field layouts come from T70 kernel-reference commit a71515dbaf0d539ffb36416f14186dad17eef743, header mindone/modules/include/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif_v3.h (SHA-256 b3d8edac78acc50b77b3c7d5a212e05d378c5f76dab649317a90b99868f889b4). The decoder preserves reserved fields and combines buffer-ID extension bits. T70DpmaifRxWalkStep carries message-PIT channel/checksum metadata across data PIT entries and marks c_bit=0 as packet completion. DpmaifRing ports stock RX PIT observation/consumption/credit release and TX DRB reserve/commit/completion/release index arithmetic, including the one-empty-slot producer rule. The WDM adapter wrapper requests the source-derived 36-bit DMA width, allocates and frees common buffers, maps MDLs to WDM scatter/gather lists, and retains its lifetime reference until PutScatterGatherList. DpmaifWdmNormalizeScatterGatherList converts and validates mapped ranges before the existing TX packet planner. CcciCcifCore ports the stock 24-channel AP CCIF send busy check/write order and normal/exception receive acknowledgement masks. Its host checks cover busy/no-space/invalid channels, write order, both IRQ masks, the per-line ISR service with its empty-interrupt guard, and the CCIF clock-gate check; the miniport's CCF0 adapter calls it from both ISRs. The HANA6798 resource mapper validates the two stock CCIF MMIO windows and both level/high IRQs for that adapter. DpmaifHwCore now plans the stock common SRAM clear and MD_SYS1 remap, interrupt masking, RX PIT/request+fragment BAT, four TX DRB queues, and final init-done writes. Its bounded callback executor is tested with fake MMIO for register updates, masked polls, timeout, cancellation, malformed plans, and I/O errors. The miniport applies the v1 plans described above instead; the v3 builders remain only as tested reference code. Host ASan/UBSan tests cover 73 descriptor/PIT/TX/BAT encode checks, 84 ring lifecycle checks, 71 BAT slot/ownership checks, 66 TX packet-plan checks and 15 WDM SG-list normalization checks, all including 36-bit DMA boundary cases where applicable, plus 22 HANA6797 ACPI resource-map checks, 13 CCCI memory-handoff checks, 32 separate-table layout checks, and 446 DPMAIF v3/v1 plan, ISR, stop and fake-MMIO executor checks, 113 CCCI CCIF send/ack/line-service checks, and 16 HANA6798 CCIF resource-map checks.
 
-python3 Windows/MtkWwan/test-ring.py runs the portable CCCI/CCIF send/ack, CCMNI, DPMAIF descriptor, ring, BAT, TX, DMA, HANA6797/HANA6798 resource-map, startup-plan, and fake-MMIO suites under ASan/UBSan. Windows/build.py --wwan-ring-test compiles those portable cores and the queue-layout helper as ARM64 objects and does not link NDIS. Windows/build.py --wwan-driver builds and links the unsigned NDIS miniport and runs source/INF package checks. Neither target loads the driver or applies the startup plans to mapped hardware.
+python3 Windows/MtkWwan/test-ring.py runs the portable CCCI/CCIF send/ack, CCMNI, DPMAIF descriptor, ring, BAT, TX, DMA, HANA6797/HANA6798 resource-map, startup-plan, and fake-MMIO suites under ASan/UBSan. Windows/build.py --wwan-ring-test compiles those portable cores and the queue-layout helper as ARM64 objects and does not link NDIS. Windows/build.py --wwan-driver builds and links the unsigned NDIS miniport and runs source/INF package checks. The v1 interrupt-init, RX-init, BAT-start, TX-init, stop, ISR and mask helpers are checked against fake MMIO by DpmaifHwCoreTest.c, and the CCIF line service and clock helpers by CcciCcifCoreTest.c. Neither target loads the driver.

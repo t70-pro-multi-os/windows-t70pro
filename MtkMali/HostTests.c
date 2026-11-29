@@ -106,6 +106,12 @@ static MALI_BOARD_HOST HostStore;
 #define KeStallExecutionProcessor SocTestStall
 #define MmBuildMdlForNonPagedPool SocTestBuildMdl
 #define KeFlushIoBuffers SocTestFlush
+static ULONG SocCounterCalls;
+static LARGE_INTEGER SocTestCounter(PLARGE_INTEGER Frequency) {
+    LARGE_INTEGER Now;Now.QuadPart=1;++SocCounterCalls;
+    if(Frequency)Frequency->QuadPart=13000000;return Now;
+}
+#define KeQueryPerformanceCounter SocTestCounter
 #include "Soc.c"
 static ULONG SocPmicReads,SocPmicWrites;
 static ULONG SocPmicMask(uint32_t Address) {

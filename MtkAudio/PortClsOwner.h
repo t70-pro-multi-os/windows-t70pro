@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #ifndef T70_PORTCLS_OWNER_H
 #define T70_PORTCLS_OWNER_H
-#include <ntddk.h>
-#include <wdf.h>
+#include "WdfHandles.h"
 #ifdef __cplusplus
 extern "C" {
 #endif

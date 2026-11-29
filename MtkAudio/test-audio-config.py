@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Test only the portable audio config code; no firmware build or hardware I/O."""
+"""Test only the portable audio config code; no firmware build or hardware I/O.
+The stock aw882xx_acf.bin fixture is optional: without it the suites that
+decode the real ACF are skipped and every other suite still runs."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -9,7 +11,8 @@ import sys
 import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('stock_acf', type=Path)
+parser.add_argument('stock_acf', type=Path, nargs='?',
+                    help='optional hash-checked stock aw882xx_acf.bin for the ACF decoder suites')
 parser.add_argument('--linux-system-sanitizers', action='store_true',
                     help='link existing system libasan/libubsan with Clang instrumentation')
 args = parser.parse_args()
@@ -25,19 +28,40 @@ def compile_test(command, **kwargs):
 
 
 
-fixture = args.stock_acf.resolve()
+fixture = args.stock_acf.resolve() if args.stock_acf else None
 expected = '4bb530416e53d20bdb4e42fd63a77e04c7d1aa26ced0c24404752bf967385bd5'
-if hashlib.sha256(fixture.read_bytes()).hexdigest() != expected:
+if fixture and hashlib.sha256(fixture.read_bytes()).hexdigest() != expected:
     parser.error('fixture is not the independently identified T70 stock ACF')
+skipped = []
+
+
+def run_fixture(exe, name):
+    # Suites that decode the real stock ACF need the external fixture.
+    if fixture is None:
+        skipped.append(name)
+    else:
+        subprocess.run([str(exe), str(fixture)], check=True)
+
+
 root = Path(__file__).resolve().parent
 # Static reference-name check, not Microsoft's INFVerif or installation.
 inf = (root/'MtkAudio.inf').read_text()
 assert inf.count('AddInterface=') == 4
-# Target ABI remains 1.35; the official range-build macro supplies runtime floor.
-assert 'KmdfLibraryVersion=1.35' in inf
-checker = (root/'check-wdk-components.py').read_text()
-assert '/DKMDF_VERSION_MINOR=35' in checker
-assert '/DKMDF_MINIMUM_VERSION_REQUIRED=33' in checker
+# The INF declares exactly the KMDF that build.py compiles and links.
+assert inf.count('KmdfLibraryVersion=') == 1 and 'KmdfLibraryVersion=1.33' in inf
+builder = (root/'build.py').read_text()
+assert "KMDF_MINOR = 33" in builder
+assert "f'/DKMDF_VERSION_MINOR={KMDF_MINOR}'" in builder
+assert "f'/DKMDF_MINIMUM_VERSION_REQUIRED={KMDF_MINOR}'" in builder
+assert "'/W4', '/WX'" in builder
+# aw882xx_acf.bin is optional: never an active SourceDisksFiles/CopyFiles entry
+# in the source INF, only the two lines stage-audio-package.py --stock-acf enables.
+active = [line.split(';', 1)[0].strip().lower() for line in inf.splitlines()]
+assert not any('aw882xx_acf.bin' in line for line in active)
+assert [line.strip() for line in inf.splitlines() if line.startswith(';optional-acf ')] == [
+    ';optional-acf aw882xx_acf.bin=1', ';optional-acf aw882xx_acf.bin']
+driver_ver = [line.split('=', 1)[1].strip() for line in inf.splitlines() if line.startswith('DriverVer=')]
+assert driver_ver == ['11/26/2026,0.3.0.1']
 # Core PortCls/KS registration belongs to the model's actual DDInstall.
 install = inf.split('[Install.NT]', 1)[1].split('[', 1)[0]
 entries = dict(line.lower().replace(' ', '').split('=', 1) for line in install.splitlines()
@@ -347,7 +371,7 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                         str(root/'AwAcf.c'), str(root/'AwRegisters.c'), str(root/'AwBoard.c'), str(root/'AwPreflight.c'), str(root/'AwProfile.c'), str(root/'AwPairProfile.c'),
                         str(root/(test+'.c')), '-o', str(exe)], check=True)
-        subprocess.run([str(exe), str(fixture)], check=True)
+        run_fixture(exe, test)
 
     exe = Path(tmp) / 'SpbTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -478,7 +502,7 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                       'AwPreflight','AwProfile','AwPairProfile','AwIdentity','AwStatus',
                       'AwProbe','AwPairProbe','AwPairInspect','PairInspectTest')],
                     '-o', str(exe)], check=True)
-    subprocess.run([str(exe), str(fixture)], check=True)
+    run_fixture(exe, 'PairInspectTest')
 
     exe = Path(tmp) / 'IrqFieldsTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -495,7 +519,7 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                       'AwAcf','AwRegisters','AwBoard','AwPreflight','AwProfile','AwPairProfile',
                       'AwIdentity','AwStatus','AwProbe','AwPairProbe','AwPairInspect',
                       'AudioInspect','AudioInspectTest')], '-o', str(exe)], check=True)
-    subprocess.run([str(exe), str(fixture)], check=True)
+    run_fixture(exe, 'AudioInspectTest')
 
     exe = Path(tmp) / 'AudioRouteInspectTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -505,7 +529,7 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                       'AwIdentity','AwStatus','AwProbe','AwPairProbe','AwPairInspect',
                       'AudioInspect','AfeRouteObserve','AudioRouteInspect',
                       'AudioRouteInspectTest')], '-o', str(exe)], check=True)
-    subprocess.run([str(exe), str(fixture)], check=True)
+    run_fixture(exe, 'AudioRouteInspectTest')
 
     exe = Path(tmp) / 'PcmRingCopyTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -611,7 +635,7 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                     *[str(root/(name+'.c')) for name in
                       ('AwAcf','AwRegisters','AwSerialDecode','SerialDecodeTest')],
                     '-o', str(exe)], check=True)
-    subprocess.run([str(exe), str(fixture)], check=True)
+    run_fixture(exe, 'SerialDecodeTest')
 
     exe = Path(tmp) / 'PairSerialTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -620,7 +644,7 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                       'AwBoard','AwPreflight','AwProfile','AwPairProfile',
                       'AwSerialDecode','AwPairSerial','PairSerialTest')],
                     '-o', str(exe)], check=True)
-    subprocess.run([str(exe), str(fixture)], check=True)
+    run_fixture(exe, 'PairSerialTest')
 
     exe = Path(tmp) / 'SpbProfileVolumeTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -631,7 +655,7 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                       'AwVolume','AwVolumeUpdate','AwTxField','AwTxUpdate','AwStatus',
                       'AwSpbProfileVolume','AwPairProfile','AwSerialDecode','AwPairSerial',
                       'AwSpbProfileSerial','SpbProfileVolumeTest')], '-o', str(exe)], check=True)
-    subprocess.run([str(exe), str(fixture)], check=True)
+    run_fixture(exe, 'SpbProfileVolumeTest')
 
     exe = Path(tmp) / 'SpbPairTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -710,3 +734,21 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                       'CommonBufferFill','CommonBufferFillTest')],
                     '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+    # Hardware bring-up: read-only platform prerequisites, AFE sequences,
+    # AW88261 profile/power, and the C kernel services on fake OS edges.
+    for name, sources, extra in (
+        ('AudioPlatformTest', ('AudioPlatform', 'AudioPlatformTest'), []),
+        ('AfeBringupTest', ('AfeBringup', 'AfeBringupTest'), []),
+        ('AwStartTest', ('AwStart', 'AwRegisters', 'AwAcf', 'AwStartTest'), []),
+        ('AudioHardwareTest', ('AudioAmplifiers', 'AudioPlatformMap', 'AudioDiagnostic',
+                               'AudioPlatform', 'AwStart', 'AwRegisters', 'AwAcf',
+                               'AudioHardwareTest'),
+         ['-fshort-wchar', '-I'+str(root/'Tests/audio-hardware'),
+          '-I'+str(root/'Tests/spb-resources'), '-I'+str(root/'Tests/include')])):
+        exe = Path(tmp) / name
+        compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all', *extra,
+                        *[str(root/(x+'.c')) for x in sources], '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+print('Audio host suites passed' + ('; skipped without the stock ACF fixture: ' + ', '.join(skipped) if skipped else ''))

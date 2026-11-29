@@ -26,7 +26,7 @@ static void ConfigurationAndCaps(void) {
     DXGK_DRIVERCAPS C;Fill(&C,sizeof(C),0xa5);
     CHECK(Query(DXGKQAITYPE_DRIVERCAPS,0,0,&C,sizeof(C))==STATUS_SUCCESS);
     CHECK(C.HighestAcceptableAddress.QuadPart==0xffffffffffLL && C.ApertureSegmentCommitLimit==64u*1024u*1024u);
-    CHECK(!C.WDDMVersion && C.GpuEngineTopology.NbAsymetricProcessingNodes==1);
+    CHECK(C.WDDMVersion==DXGKDDI_WDDMv3_1 && C.GpuEngineTopology.NbAsymetricProcessingNodes==1);
     CHECK(C.SchedulingCaps.MultiEngineAware && C.SchedulingCaps.PreemptionAware && C.SchedulingCaps.NoDmaPatching && C.SchedulingCaps.No64BitAtomics);
     CHECK(C.MemoryManagementCaps.VirtualAddressingSupported && C.MemoryManagementCaps.GpuMmuSupported);
     CHECK(!C.MemoryManagementCaps.IoMmuSupported && C.PresentationCaps.NoCacheCoherentApertureMemory);
@@ -85,7 +85,9 @@ static void MmuAndSegments(void) {
     CHECK(Query(DXGKQAITYPE_QUERYSEGMENT4,&S,sizeof(S),&O,sizeof(O))==STATUS_INVALID_PARAMETER);
     O.pSegmentDescriptor=(void*)(UINTPTR_MAX-16);CHECK(Query(DXGKQAITYPE_QUERYSEGMENT4,&S,sizeof(S),&O,sizeof(O))==STATUS_INVALID_PARAMETER);
     O.pSegmentDescriptor=(void*)(Output+1);CHECK(Query(DXGKQAITYPE_QUERYSEGMENT4,&S,sizeof(S),&O,sizeof(O))==STATUS_INVALID_PARAMETER);
-    O.pSegmentDescriptor=0;CHECK(Query(DXGKQAITYPE_QUERYSEGMENT4,&S,sizeof(S),&O,sizeof(O))==STATUS_INVALID_PARAMETER);
+    /* A NULL descriptor array is the documented count query, even with a stale count. */
+    O.pSegmentDescriptor=0;O.NbSegment=7;O.PagingBufferSize=123;
+    CHECK(Query(DXGKQAITYPE_QUERYSEGMENT4,&S,sizeof(S),&O,sizeof(O))==STATUS_SUCCESS && O.NbSegment==1 && O.PagingBufferSize==123);
     S.PhysicalAdapterIndex=1;CHECK(Query(DXGKQAITYPE_QUERYSEGMENT4,&S,sizeof(S),&O,sizeof(O))==STATUS_NOT_SUPPORTED);
     End();
 }

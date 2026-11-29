@@ -17,8 +17,20 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# Driver load order in WinPE: buses and pins first, the stick's USB last.
-ORDER = ['MtkGpio', 'MtkI2c', 'MtkUfsPower', 'MtkUfs', 'MtkSd', 'MtkUsb']
+# Drivers WinPE loads for Setup, in order. USB first: the install stick
+# sits behind it, so from the next driver on the step log and the UFS state
+# after each step go to the stick (T70-progress.txt), and the stick is
+# already a disk when the UFS disk appears. WinPE's disk class driver
+# (classpnp.sys 26100) leaves when disk.sys loses its last disk and can
+# stop the system with 0xCE as it goes; with UFS loaded first that happened
+# twice, before anything reached the stick. Then UFS, buses and pins, SD.
+# An extension package (Class=Extension, such as the MtkUfsPower filter) is
+# staged in the driver store (order.txt line "+Package\Package.inf",
+# pnputil /add-driver) just before the package whose device it extends, so
+# that package's drvload installs both and starts the device once; loaded
+# afterwards it would restart the running device. Every package in the
+# kit, loaded in WinPE or not, goes to the new Windows.
+ORDER = ['MtkUsb', 'MtkUfs', 'MtkGpio', 'MtkI2c', 'MtkSd']
 KIT_FILES = ['make-usb.py', 'reghive.py', 'make-usb.cmd', 'make-usb.ps1', 'README.md']
 
 
@@ -75,6 +87,64 @@ def reg_file(root, certs):
     return ('\r\n'.join(lines) + '\r\n').encode('utf-16')     # with BOM, as regedit writes
 
 
+def inf_sections(inf):
+    """{lower-case section name: [lines without comments]} of an INF."""
+    raw = inf.read_bytes()
+    text = raw.decode('utf-16') if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else raw.decode('latin-1')
+    sections, current = {}, None
+    for line in text.splitlines():
+        line = line.split(';', 1)[0].strip()
+        if line.startswith('[') and line.endswith(']'):
+            current = sections.setdefault(line[1:-1].strip().lower(), [])
+        elif line and current is not None:
+            current.append(line)
+    return sections
+
+
+def is_extension(inf):
+    """True for an extension INF ([Version] Class=Extension)."""
+    for line in inf_sections(inf).get('version', []):
+        key, _, value = line.partition('=')
+        if key.strip().lower() == 'class':
+            return value.strip().strip('"').lower() == 'extension'
+    return False
+
+
+def hardware_ids(inf):
+    """Device IDs an INF's models sections install on, upper case."""
+    sections = inf_sections(inf)
+    models = []
+    for line in sections.get('manufacturer', []):
+        _, _, value = line.partition('=')
+        parts = [v.strip() for v in value.split(',')]
+        models += [parts[0]] + [f'{parts[0]}.{d}' for d in parts[1:] if d]
+    ids = set()
+    for name in models:
+        for line in sections.get(name.lower(), []):
+            _, _, value = line.partition('=')
+            ids.update(v.strip().upper() for v in value.split(',')[1:] if v.strip())
+    return ids
+
+
+def load_order(src, packages):
+    """WinPE order.txt entries: the ORDER packages, each preceded by the
+    extension packages for its devices, marked '+' (staged, not loaded), so
+    the base package's drvload installs them together. Other packages only go
+    to the new Windows."""
+    extensions = {n for n in packages if is_extension(src / n / packages[n])}
+    bases = [n for n in packages if n not in extensions]
+    order = [n for n in ORDER if n in bases]
+    for ext in sorted(extensions):
+        ids = hardware_ids(src / ext / packages[ext])
+        if not any(ids & hardware_ids(src / n / packages[n]) for n in bases):
+            die(f'{ext}: extension package without its base package in the kit')
+        loaded = [i for i, n in enumerate(order)
+                  if n in bases and ids & hardware_ids(src / n / packages[n])]
+        if loaded:
+            order.insert(loaded[0], '+' + ext)
+    return order
+
+
 def crlf(path):
     return path.read_text().replace('\r\n', '\n').replace('\n', '\r\n').encode('ascii')
 
@@ -91,12 +161,12 @@ def main():
     packages = {}
     for d in sorted(p for p in src.iterdir() if p.is_dir()):
         infs = list(d.glob('*.inf'))
-        if len(infs) != 1 or not list(d.glob('*.cat')) or not list(d.glob('*.sys')):
-            die(f'{d.name}: expected one .inf with its .cat and .sys')
+        if len(infs) != 1 or not list(d.glob('*.cat')) or not (list(d.glob('*.sys')) or list(d.glob('*.dll'))):
+            die(f'{d.name}: expected one .inf with its .cat and its .sys or .dll')
         packages[d.name] = infs[0].name
     if 'MtkUsb' not in packages:
         die('no MtkUsb package; the stick cannot be read without it')
-    order = [n for n in ORDER if n in packages] + sorted(n for n in packages if n not in ORDER)
+    order = load_order(src, packages)
 
     certs = []
     for c in sorted(src.glob('*.cer')):
@@ -112,7 +182,8 @@ def main():
     for name in packages:
         shutil.copytree(src / name, payload / 'Drivers' / name)
     (payload / 'Drivers' / 'order.txt').write_bytes(
-        ('; drvload order\r\n' + ''.join(f'{n}\\{packages[n]}\r\n' for n in order)).encode('ascii'))
+        ('; drvload order; + = staged for the next package\r\n' +
+         ''.join(f'{n}\\{packages[n.lstrip("+")]}\r\n' for n in order)).encode('ascii'))
     (payload / 'certs').mkdir()
     for c in sorted(src.glob('*.cer')):
         shutil.copyfile(c, payload / 'certs' / c.name)
@@ -131,7 +202,7 @@ def main():
         if p.is_file():
             sums.append(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out).as_posix()}')
     (out / 'SHA256SUMS.txt').write_text('\n'.join(sums) + '\n')
-    print(f'kit: {out} ({len(packages)} driver packages: {", ".join(order)}; '
+    print(f'kit: {out} ({len(packages)} driver packages, WinPE loads {", ".join(order)}; '
           f'{len(certs)} certificates)')
 
 

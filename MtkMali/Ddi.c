@@ -5,6 +5,7 @@
 #define SIGNATURE 0x4d4a3730u
 #define READY_BIT ((LONG64)(UINT64_C(1)<<62))
 #define REQUEST_BIT ((LONG64)(UINT64_C(1)<<32))
+#define APERTURE_TAG 0x41503754u /* 'T7PA' */
 static LONG64 State(MALI_DDI_ADAPTER *D) { return InterlockedCompareExchange64(&D->SchedulerState,0,0); }
 static int CanSchedule(MALI_DDI_ADAPTER *D) { return (State(D)&READY_BIT)!=0; }
 static NTSTATUS Status(MALI_RESULT R) {
@@ -61,7 +62,8 @@ static BOOLEAN IrqAtInterrupt(PVOID Context) {
     IRQ_CHANGE *C=Context;MALI_DDI_ADAPTER *D=C->D;C->Called=1;KIRQL Previous;
     if(!IrqLock(D,&Previous)){C->Status=STATUS_DEVICE_CONFIGURATION_ERROR;return FALSE;}
     uint32_t Action=C->Action,Pending=(uint32_t)InterlockedCompareExchange(&D->InterruptPending,0,0);
-    int Arm=Action<=IrqRearm;
+    /* After an ISR found the wrong DIRQL the sources stay masked (polled). */
+    int Arm=Action<=IrqRearm && !InterlockedCompareExchange(&D->InterruptIrqlFault,0,0);
     if(Action==IrqConnect)InterlockedExchange(&D->InterruptConnected,1);
     int All=Action!=IrqRearm || InterlockedCompareExchange(&D->InterruptPaused,0,0) ||
         InterlockedCompareExchange(&D->InterruptRetry,0,0);
@@ -94,9 +96,8 @@ static NTSTATUS IrqChange(MALI_DDI_ADAPTER *D,uint32_t Action) {
     if(S!=STATUS_SUCCESS && IrqConnected(D))InterlockedExchange(&D->InterruptRetry,1);
     D->LastInterruptStatus=S;return S;
 }
-NTSTATUS MtkMaliDdiConnectInterrupts(MALI_DDI_ADAPTER *D) {
-    NTSTATUS S=Enter(D);if(S!=STATUS_SUCCESS)return S;
-    MALI_JM *Core=D->Queue.Core;
+static NTSTATUS ConnectLocked(MALI_DDI_ADAPTER *D) {
+    NTSTATUS S;MALI_JM *Core=D->Queue.Core;
     if(IrqConnected(D))S=STATUS_DEVICE_BUSY;
     else if((!CanSchedule(D) && !D->PowerPaused) || D->Queue.Faulted || !Core->Started || Core->Poisoned)S=STATUS_DEVICE_NOT_READY;
     else if(!Core->ManagedInterrupts || D->InterruptMessage)S=STATUS_NOT_SUPPORTED;
@@ -108,16 +109,49 @@ NTSTATUS MtkMaliDdiConnectInterrupts(MALI_DDI_ADAPTER *D) {
         D->InterruptMasks[2]=Core->Caps.AddressSpaces|(Core->Caps.AddressSpaces<<16);
         S=IrqChange(D,IrqConnect);
     }
+    /* A synchronized but unconfirmed connect stays owned; rearm retries it. */
+    if(IrqConnected(D))InterlockedExchange(&D->InterruptConnectPending,0);
+    return S;
+}
+NTSTATUS MtkMaliDdiConnectInterrupts(MALI_DDI_ADAPTER *D) {
+    NTSTATUS S=Enter(D);if(S!=STATUS_SUCCESS)return S;
+    S=ConnectLocked(D);Leave(D);return S;
+}
+NTSTATUS MtkMaliDdiRequestInterrupts(MALI_DDI_ADAPTER *D) {
+    NTSTATUS S=Enter(D);if(S!=STATUS_SUCCESS)return S;
+    MALI_JM *Core=D->Queue.Core;
+    if(IrqConnected(D) || InterlockedCompareExchange(&D->InterruptConnectPending,0,0))S=STATUS_DEVICE_BUSY;
+    else if(!Core->ManagedInterrupts || D->InterruptMessage)S=STATUS_NOT_SUPPORTED;
+    else if(!D->InterruptLevelMask)S=STATUS_DEVICE_CONFIGURATION_ERROR;
+    else {InterlockedExchange(&D->InterruptConnectPending,1);S=STATUS_SUCCESS;}
     Leave(D);return S;
 }
 NTSTATUS MtkMaliDdiDisconnectInterrupts(MALI_DDI_ADAPTER *D) {
     NTSTATUS S=Enter(D);if(S!=STATUS_SUCCESS)return S;
+    InterlockedExchange(&D->InterruptConnectPending,0);
     S=IrqChange(D,IrqDisconnect);Leave(D);return S;
+}
+/* The OS ran the ISR at a DIRQL the shared lock cannot use (not one of the
+   validated translated levels). Never return with an asserted level source
+   of ours still enabled: mask every source lock-free (a zero mask only
+   removes enables; RAW status and fences stay for the serialized Poll), set
+   the sticky fault first so a concurrent rearm cannot keep them enabled, and
+   complete by polling from then on. */
+static BOOLEAN IrqUnlockedMask(MALI_DDI_ADAPTER *D) {
+    uint32_t Pending=0;
+    for(uint32_t I=0;I<3;I++)if(D->InterruptIo.Read32(D->InterruptIo.Context,IrqStatusOffsets[I])&D->InterruptMasks[I])
+        Pending|=1u<<I;
+    if(!Pending)return FALSE;
+    InterlockedExchange(&D->InterruptIrqlFault,1);
+    for(uint32_t I=0;I<3;I++)D->InterruptIo.Write32(D->InterruptIo.Context,IrqMaskOffsets[I],0);
+    D->InterruptIo.Barrier(D->InterruptIo.Context);
+    InterlockedOr(&D->InterruptPending,(LONG)Pending);
+    D->QueueDpc(D->DxgkHandle);return TRUE;
 }
 BOOLEAN MtkMaliDdiInterruptRoutine(PVOID Adapter,ULONG Message) {
     MALI_DDI_ADAPTER *D=Adapter;
     if(!Valid(D) || KeGetCurrentIrql()<=DISPATCH_LEVEL || Message!=D->InterruptMessage || !IrqConnected(D))return FALSE;
-    KIRQL Previous;if(!IrqLock(D,&Previous))return FALSE;
+    KIRQL Previous;if(!IrqLock(D,&Previous))return IrqUnlockedMask(D);
     /* Disconnect may have won after the first lock-free ownership check. */
     if(!IrqConnected(D)){IrqUnlock(D,Previous);return FALSE;}
     uint32_t Pending=0;
@@ -200,7 +234,7 @@ NTSTATUS MtkMaliDdiPowerResume(MALI_DDI_ADAPTER *D) {
     else if(D->Queue.Faulted || !D->Queue.Core->Started || D->Queue.Core->Poisoned ||
             !D->Queue.Core->Io.PowerReady(D->Queue.Core->Io.Context) ||
             (D->Queue.Core->ManagedInterrupts && (!IrqConnected(D) ||
-             InterlockedCompareExchange(&D->InterruptPaused,0,0) ||
+             (InterlockedCompareExchange(&D->InterruptPaused,0,0) && !InterlockedCompareExchange(&D->InterruptIrqlFault,0,0)) ||
              InterlockedCompareExchange(&D->InterruptRetry,0,0))))S=STATUS_DEVICE_NOT_READY;
     else {
         S=STATUS_SUCCESS;
@@ -238,7 +272,14 @@ NTSTATUS MtkMaliDdiQuiesce(MALI_DDI_ADAPTER *D) {
 }
 NTSTATUS MtkMaliDdiShutdown(MALI_DDI_ADAPTER *D) {
     NTSTATUS S=Enter(D);if(S!=STATUS_SUCCESS)return S;
-    S=Quiesce(D);if(S==STATUS_SUCCESS)S=IrqChange(D,IrqDisconnect);if(S==STATUS_SUCCESS){D->Vm=0;D->PowerPaused=0;}
+    S=Quiesce(D);if(S==STATUS_SUCCESS){InterlockedExchange(&D->InterruptConnectPending,0);S=IrqChange(D,IrqDisconnect);}
+    if(S==STATUS_SUCCESS){D->Vm=0;D->PowerPaused=0;}
+    if(S==STATUS_SUCCESS && D->Aperture){ExFreePoolWithTag(D->Aperture,APERTURE_TAG);D->Aperture=0;D->AperturePages=0;}
+    Leave(D);return S;
+}
+NTSTATUS MtkMaliDdiSetPageIo(MALI_DDI_ADAPTER *D,const MALI_DDI_PAGE_IO *Io) {
+    NTSTATUS S=Enter(D);if(S!=STATUS_SUCCESS)return S;
+    if(!Io || !Io->Map || !Io->Unmap)S=STATUS_INVALID_PARAMETER;else D->PageIo=*Io;
     Leave(D);return S;
 }
 NTSTATUS MtkMaliDdiAttachVm(MALI_DDI_ADAPTER *D,MALI_VM *Vm) {
@@ -355,6 +396,18 @@ NTSTATUS APIENTRY MtkMaliDdiSubmitCommandVirtual(HANDLE Adapter,const DXGKARG_SU
     MALI_DDI_ADAPTER *D=Adapter;NTSTATUS S=Enter(D);if(!NT_SUCCESS(S))return S;
     MALI_DDI_CONTEXT *C=A ? Context(D,A->hContext) : 0;
     if(!C)S=STATUS_INVALID_PARAMETER;
+    else if(A->Flags.Paging) {
+        /* A VidMm paging buffer. Every operation in it was performed on the
+           CPU when DxgkDdiBuildPagingBuffer built it, and nothing was written
+           into the buffer, so no GPU stage runs: its fence completes in node
+           order behind every earlier packet. Only Dxgkrnl sets this flag. */
+        if(A->NodeOrdinal || A->EngineOrdinal || (A->Flags.Value&~((1u<<0)|(1u<<7))))S=STATUS_NOT_SUPPORTED;
+        else if(!CanSchedule(D))S=STATUS_DEVICE_NOT_READY;
+        else if(D->Queue.Faulted)S=STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE;
+        else if((State(D)&REQUEST_BIT) || D->Queue.PreemptionPending ||
+                D->Queue.Count==MALI_EXEC_QUEUE_DEPTH)S=STATUS_DEVICE_BUSY;
+        else S=Status(MaliExecSubmitNull(&D->Queue,C->Id,A->SubmissionFenceId));
+    }
     else if(A->NodeOrdinal || A->EngineOrdinal || (A->Flags.Value&~(1u<<7)))S=STATUS_NOT_SUPPORTED;
     else if(!A->DmaBufferVirtualAddress || (A->DmaBufferVirtualAddress&63u) ||
             A->DmaBufferVirtualAddress>=MALI_JM_VA_LIMIT || A->DmaBufferSize<64 ||
@@ -444,6 +497,10 @@ static NTSTATUS Notify(MALI_DDI_ADAPTER *D,const MALI_EXEC_EVENT *E) {
 NTSTATUS MtkMaliDdiPump(MALI_DDI_ADAPTER *D,uint64_t Now) {
     NTSTATUS S=Enter(D);if(!NT_SUCCESS(S))return S;
     if(!CanSchedule(D)){Leave(D);return STATUS_DEVICE_NOT_READY;}
+    /* Deferred from StartDevice: this pump only runs after post-start DDI work,
+       when Dxgkrnl has connected the OS interrupt. A failed attempt keeps the
+       request; sources stay masked and completion is still polled. */
+    if(InterlockedCompareExchange(&D->InterruptConnectPending,0,0) && !IrqConnected(D))(void)ConnectLocked(D);
     for(unsigned I=0;I<2;I++) {
         /* NotifyInterrupt can allow a new dispatch-level preemption before
            the next iteration. Recheck before starting another DMA packet. */
@@ -467,7 +524,10 @@ NTSTATUS MtkMaliDdiPump(MALI_DDI_ADAPTER *D,uint64_t Now) {
     }
     NTSTATUS IrqStatus=IrqChange(D,D->Queue.Faulted || D->Queue.Core->Poisoned || !D->Queue.Core->Started?IrqPause:IrqRearm);
     if(S==STATUS_SUCCESS && IrqStatus!=STATUS_SUCCESS)S=IrqStatus;
-    Leave(D);return S;
+    /* CPU-only (paging) packets complete one per iteration and raise no IRQ:
+       with more queued and nothing on the GPU, run the pump again now. */
+    int Again=S==STATUS_SUCCESS && D->Queue.Count && !D->Queue.ActiveValid && !D->Queue.EventPending && CanSchedule(D);
+    Leave(D);if(Again)D->Hooks.Wake(D->Hooks.Context);return S;
 }
 NTSTATUS MtkMaliDdiCheckRunning(MALI_DDI_ADAPTER *D) {
     NTSTATUS S=Enter(D);if(S!=STATUS_SUCCESS)return S;
@@ -506,19 +566,201 @@ NTSTATUS APIENTRY MtkMaliDdiResetEngine(HANDLE Adapter,DXGKARG_RESETENGINE *A) {
     }
     Leave(D);return S;
 }
+/* ---- Paging operations ------------------------------------------------
+   This GPU has no copy engine usable by VidMm and no aperture (GART)
+   hardware, and its page tables are CPU_VIRTUAL. Every paging operation is
+   therefore performed on the CPU, synchronously, while the paging buffer is
+   built; nothing is written into the buffer, which VidMm still submits and
+   which completes in node order (see the Paging branch of
+   SubmitCommandVirtual). No operation VidMm can issue is refused. */
+static NTSTATUS PageMap(MALI_DDI_ADAPTER *D,uint64_t Pa,uint32_t Flags,uint8_t **Cpu) {
+    if(!D->PageIo.Map || !D->PageIo.Unmap)return STATUS_DEVICE_NOT_READY;
+    void *V=0;NTSTATUS S=D->PageIo.Map(D->PageIo.Context,Pa&~UINT64_C(4095),Flags,&V);
+    if(S==STATUS_SUCCESS && !V)S=STATUS_INSUFFICIENT_RESOURCES;
+    if(S==STATUS_SUCCESS)*Cpu=V;
+    return S==STATUS_SUCCESS || !NT_SUCCESS(S)?S:STATUS_UNSUCCESSFUL;
+}
+static void PageUnmap(MALI_DDI_ADAPTER *D,void *Cpu,BOOLEAN Written) {D->PageIo.Unmap(D->PageIo.Context,Cpu,Written);}
+/* A byte range either in the aperture segment (byte offset from its base) or
+   described by an MDL (byte offset from PFN index 0). */
+typedef struct {UINT SegmentId;uint64_t Address;MDL *Mdl;} PAGING_SPAN;
+static NTSTATUS SpanPhysical(MALI_DDI_ADAPTER *D,const PAGING_SPAN *Span,uint64_t Offset,uint64_t *Pa) {
+    if(Offset>UINT64_MAX-Span->Address)return STATUS_INVALID_PARAMETER;
+    uint64_t Byte=Span->Address+Offset,Page=Byte>>12,Pfn;
+    if(!Span->SegmentId) {
+        MDL *M=Span->Mdl;
+        if(!M || MmGetMdlByteOffset(M))return STATUS_INVALID_PARAMETER;
+        if(Page>=ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(M),MmGetMdlByteCount(M)))return STATUS_INVALID_PARAMETER;
+        Pfn=(uint64_t)MmGetMdlPfnArray(M)[Page];
+    } else if(Span->SegmentId==MALI_DDI_APERTURE_SEGMENT) {
+        if(!D->Aperture || Page>=D->AperturePages || !D->Aperture[Page])return STATUS_INVALID_PARAMETER;
+        Pfn=D->Aperture[Page];
+    } else return STATUS_INVALID_PARAMETER;
+    if(!Pfn || Pfn>=(MALI_JM_PA_LIMIT>>12))return STATUS_INVALID_PARAMETER;
+    *Pa=(Pfn<<12)|(Byte&4095u);return STATUS_SUCCESS;
+}
+/* Walk the whole range first: a reject never leaves a partial operation. */
+static NTSTATUS SpanCheck(MALI_DDI_ADAPTER *D,const PAGING_SPAN *Span,uint64_t Bytes) {
+    for(uint64_t Done=0;Done<Bytes;) {
+        uint64_t Pa;NTSTATUS S=SpanPhysical(D,Span,Done,&Pa);if(S!=STATUS_SUCCESS)return S;
+        uint64_t Chunk=4096u-(Pa&4095u);Done+=Chunk<Bytes-Done?Chunk:Bytes-Done;
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS PagingFill(MALI_DDI_ADAPTER *D,const DXGKARG_BUILDPAGINGBUFFER *A) {
+    PAGING_SPAN Span={A->Fill.Destination.SegmentId,(uint64_t)A->Fill.Destination.SegmentAddress.QuadPart,0};
+    uint64_t Bytes=A->Fill.FillSize;uint32_t Pattern=A->Fill.FillPattern;
+    if(Span.SegmentId!=MALI_DDI_APERTURE_SEGMENT || A->Fill.Destination.SegmentAddress.QuadPart<0)return STATUS_INVALID_PARAMETER;
+    NTSTATUS S=SpanCheck(D,&Span,Bytes);if(S!=STATUS_SUCCESS)return S;
+    for(uint64_t Done=0;Done<Bytes;) {
+        uint64_t Pa;uint8_t *Cpu;(void)SpanPhysical(D,&Span,Done,&Pa);
+        uint32_t In=(uint32_t)(Pa&4095u);uint64_t Chunk=4096u-In;if(Chunk>Bytes-Done)Chunk=Bytes-Done;
+        /* Partial pages keep their other bytes: read them as the GPU left them. */
+        S=PageMap(D,Pa,In || Chunk<4096u?MALI_DDI_PAGE_DEVICE_WROTE:0,&Cpu);if(S!=STATUS_SUCCESS)return S;
+        /* The 32-bit pattern repeats from the first destination byte. */
+        for(uint64_t K=0;K<Chunk;K++)Cpu[In+K]=(uint8_t)(Pattern>>(8u*(uint32_t)((Done+K)&3u)));
+        PageUnmap(D,Cpu,TRUE);Done+=Chunk;
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS PagingTransfer(MALI_DDI_ADAPTER *D,const DXGKARG_BUILDPAGINGBUFFER *A) {
+    /* TransferOffset applies to a segment side, MdlOffset (pages) to an MDL side. */
+    PAGING_SPAN From={A->Transfer.Source.SegmentId,0,0},To={A->Transfer.Destination.SegmentId,0,0};
+    uint64_t Bytes=A->Transfer.TransferSize;
+    if(From.SegmentId){if(A->Transfer.Source.SegmentAddress.QuadPart<0)return STATUS_INVALID_PARAMETER;
+        From.Address=(uint64_t)A->Transfer.Source.SegmentAddress.QuadPart+A->Transfer.TransferOffset;}
+    else {From.Mdl=A->Transfer.Source.pMdl;From.Address=(uint64_t)A->Transfer.MdlOffset<<12;}
+    if(To.SegmentId){if(A->Transfer.Destination.SegmentAddress.QuadPart<0)return STATUS_INVALID_PARAMETER;
+        To.Address=(uint64_t)A->Transfer.Destination.SegmentAddress.QuadPart+A->Transfer.TransferOffset;}
+    else {To.Mdl=A->Transfer.Destination.pMdl;To.Address=(uint64_t)A->Transfer.MdlOffset<<12;}
+    NTSTATUS S=SpanCheck(D,&From,Bytes);if(S==STATUS_SUCCESS)S=SpanCheck(D,&To,Bytes);
+    if(S!=STATUS_SUCCESS)return S;
+    for(uint64_t Done=0;Done<Bytes;) {
+        uint64_t Src,Dst;uint8_t *In,*Out;
+        (void)SpanPhysical(D,&From,Done,&Src);(void)SpanPhysical(D,&To,Done,&Dst);
+        uint64_t Chunk=4096u-(Src&4095u),Room=4096u-(Dst&4095u);
+        if(Chunk>Room)Chunk=Room;if(Chunk>Bytes-Done)Chunk=Bytes-Done;
+        S=PageMap(D,Src,MALI_DDI_PAGE_DEVICE_WROTE,&In);if(S!=STATUS_SUCCESS)return S;
+        S=PageMap(D,Dst,(Dst&4095u) || Chunk<4096u?MALI_DDI_PAGE_DEVICE_WROTE:0,&Out);
+        if(S!=STATUS_SUCCESS){PageUnmap(D,In,FALSE);return S;}
+        RtlCopyMemory(Out+(Dst&4095u),In+(Src&4095u),(SIZE_T)Chunk);
+        PageUnmap(D,Out,TRUE);PageUnmap(D,In,FALSE);Done+=Chunk;
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS ApertureReady(MALI_DDI_ADAPTER *D) {
+    if(D->Aperture)return STATUS_SUCCESS;
+    if(!D->ApertureCommitLimit || (D->ApertureCommitLimit&4095u) || (D->ApertureCommitLimit>>12)>UINT32_MAX/4u)
+        return STATUS_DEVICE_NOT_READY;
+    uint32_t Pages=(uint32_t)(D->ApertureCommitLimit>>12);
+    uint32_t *Table=ExAllocatePool2(POOL_FLAG_NON_PAGED,(SIZE_T)Pages*sizeof(*Table),APERTURE_TAG);
+    if(!Table)return STATUS_NO_MEMORY;
+    RtlZeroMemory(Table,(SIZE_T)Pages*sizeof(*Table));D->Aperture=Table;D->AperturePages=Pages;return STATUS_SUCCESS;
+}
+static int ApertureRange(const MALI_DDI_ADAPTER *D,SIZE_T Offset,SIZE_T Pages) {
+    return Offset<=D->AperturePages && Pages<=D->AperturePages-Offset;
+}
+/* No engine of this GPU addresses the aperture physically, so mapping is the
+   software record FILL/TRANSFER use to resolve aperture segment addresses. */
+static NTSTATUS PagingMapAperture(MALI_DDI_ADAPTER *D,UINT Segment,SIZE_T Offset,SIZE_T Pages,
+    MDL *Mdl,ULONG MdlOffset,const DXGK_PAGE_NUMBER *List,DXGK_PAGE_NUMBER Base,UINT32 ListCount,ULONG ListOffset) {
+    if(Segment!=MALI_DDI_APERTURE_SEGMENT)return STATUS_INVALID_PARAMETER;
+    if(!Pages)return STATUS_SUCCESS;
+    NTSTATUS S=ApertureReady(D);if(S!=STATUS_SUCCESS)return S;
+    if(!ApertureRange(D,Offset,Pages))return STATUS_INVALID_PARAMETER;
+    if(Mdl) {
+        if(MmGetMdlByteOffset(Mdl) || MdlOffset>ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(Mdl),MmGetMdlByteCount(Mdl)) ||
+           Pages>ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(Mdl),MmGetMdlByteCount(Mdl))-MdlOffset)
+            return STATUS_INVALID_PARAMETER;
+    } else if(ListOffset>ListCount || Pages>ListCount-ListOffset)return STATUS_INVALID_PARAMETER;
+    for(SIZE_T I=0;I<Pages;I++) {
+        uint64_t Pfn=Mdl?(uint64_t)MmGetMdlPfnArray(Mdl)[MdlOffset+I]:List?(uint64_t)List[ListOffset+I]:(uint64_t)Base+ListOffset+I;
+        if(!Pfn || Pfn>=(MALI_JM_PA_LIMIT>>12))return STATUS_INVALID_PARAMETER;
+    }
+    for(SIZE_T I=0;I<Pages;I++)
+        D->Aperture[Offset+I]=(uint32_t)(Mdl?MmGetMdlPfnArray(Mdl)[MdlOffset+I]:List?List[ListOffset+I]:Base+ListOffset+I);
+    return STATUS_SUCCESS;
+}
+static NTSTATUS PagingUnmapAperture(MALI_DDI_ADAPTER *D,const DXGKARG_BUILDPAGINGBUFFER *A) {
+    SIZE_T Offset=A->UnmapApertureSegment.OffsetInPages,Pages=A->UnmapApertureSegment.NumberOfPages;
+    if(A->UnmapApertureSegment.SegmentId!=MALI_DDI_APERTURE_SEGMENT)return STATUS_INVALID_PARAMETER;
+    if(!D->Aperture || !Pages)return STATUS_SUCCESS; /* nothing was ever mapped */
+    if(!ApertureRange(D,Offset,Pages))return STATUS_INVALID_PARAMETER;
+    uint64_t Dummy=(uint64_t)A->UnmapApertureSegment.DummyPage.QuadPart>>12;
+    if(Dummy>=(MALI_JM_PA_LIMIT>>12))Dummy=0;
+    for(SIZE_T I=0;I<Pages;I++)D->Aperture[Offset+I]=(uint32_t)Dummy;
+    return STATUS_SUCCESS;
+}
+typedef struct {MALI_DDI_ADAPTER *D;int Sent;} FENCE_NOTIFICATION;
+static BOOLEAN FenceAtInterrupt(PVOID Context) {
+    FENCE_NOTIFICATION *N=Context;DXGKARGCB_NOTIFY_INTERRUPT_DATA Data;RtlZeroMemory(&Data,sizeof(Data));
+    Data.InterruptType=DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
+    N->D->NotifyInterrupt(N->D->DxgkHandle,&Data);N->Sent=1;N->D->QueueDpc(N->D->DxgkHandle);return TRUE;
+}
+/* The paging monitored fence lives in a page the paging process maps (it
+   has no KMD allocation): walk that process's mirrored tables for its
+   physical page and store the value uncached, after every earlier operation
+   of this buffer (all already complete on the CPU), then tell Dxgkrnl. */
+static NTSTATUS PagingSignalFence(MALI_DDI_ADAPTER *D,const DXGKARG_BUILDPAGINGBUFFER *A) {
+    uint64_t Va=A->SignalMonitoredFence.MonitoredFenceGpuVa,Pa;uint8_t *Cpu;
+    MALI_DDI_CONTEXT *C=Context(D,A->hSystemContext);
+    if(!C || !D->Vm || !C->Root || (Va&7u) || Va>=MALI_JM_VA_LIMIT)return STATUS_INVALID_PARAMETER;
+    NTSTATUS S=MtkMaliVmTranslate(D->Vm,C->Device->Process->Owner,C->Root,Va,&Pa);
+    if(S!=STATUS_SUCCESS)return S;
+    S=PageMap(D,Pa,MALI_DDI_PAGE_UNCACHED,&Cpu);if(S!=STATUS_SUCCESS)return S;
+    __dsb(15);
+    *(volatile uint64_t *)(Cpu+(Pa&4095u))=A->SignalMonitoredFence.MonitoredFenceValue;
+    __dsb(15);PageUnmap(D,Cpu,FALSE);
+    FENCE_NOTIFICATION N={D,0};BOOLEAN Return=FALSE;
+    NTSTATUS Notify=D->Synchronize(D->DxgkHandle,FenceAtInterrupt,&N,D->InterruptMessage,&Return);
+    /* The value is written; a lost hint is retried by the next completion DPC. */
+    D->LastNotifyStatus=N.Sent?STATUS_SUCCESS:NT_SUCCESS(Notify)?STATUS_UNSUCCESSFUL:Notify;
+    return STATUS_SUCCESS;
+}
+NTSTATUS MtkMaliDdiResetFromTimeout(MALI_DDI_ADAPTER *D) {
+    NTSTATUS S=Enter(D);if(S!=STATUS_SUCCESS)return S;
+    if(D->PowerPaused)S=STATUS_SUCCESS; /* D3: the node is idle and stopped */
+    else {
+        NTSTATUS Irq=IrqChange(D,IrqPause);
+        InterlockedAnd64(&D->SchedulerState,~READY_BIT);D->ProgressSeen=0;
+        uint64_t Epoch=D->Queue.ResetEpoch;uint32_t Aborted=0;
+        S=Status(MaliExecReset(&D->Queue,&Aborted));
+        /* RESET_DONE proves DMA stopped: every packet owned so far is dropped. */
+        if(D->Queue.ResetEpoch!=Epoch)ReleaseResident(D,0,1,MaliDdiReset);
+        if(S==STATUS_SUCCESS && Irq!=STATUS_SUCCESS)S=Irq;
+    }
+    D->LastResetStatus=S;Leave(D);return STATUS_SUCCESS;
+}
+NTSTATUS MtkMaliDdiRestartFromTimeout(MALI_DDI_ADAPTER *D) {
+    NTSTATUS S=Enter(D);if(S!=STATUS_SUCCESS)return S;
+    if(D->PowerPaused)S=STATUS_SUCCESS;
+    else if(D->Queue.Faulted || !D->Queue.Core->Started || D->Queue.Core->Poisoned)S=STATUS_DEVICE_NOT_READY;
+    else {
+        InterlockedExchange64(&D->SchedulerState,READY_BIT);
+        S=IrqChange(D,IrqRearm);
+    }
+    /* A failed reset keeps the node not-ready: new work is refused cleanly. */
+    D->LastResetStatus=S;Leave(D);return STATUS_SUCCESS;
+}
 NTSTATUS APIENTRY MtkMaliDdiBuildPagingBuffer(HANDLE Adapter,DXGKARG_BUILDPAGINGBUFFER *A) {
     MALI_DDI_ADAPTER *D=Adapter;NTSTATUS S=Enter(D);if(!NT_SUCCESS(S))return S;
     if(!A)S=STATUS_INVALID_PARAMETER;
-    else if(A->Operation==DXGK_OPERATION_UPDATE_PAGE_TABLE) {
-        if(D->Queue.ActiveValid || D->Queue.Count)S=STATUS_DEVICE_BUSY;
-        else if(D->Vm) {
+    else switch(A->Operation) {
+    case DXGK_OPERATION_UPDATE_PAGE_TABLE:
+        if(D->Vm) {
+            /* Only a JM packet of the same process can walk these tables. */
             MALI_DDI_PROCESS *P=Process(D,A->UpdatePageTable.hProcess);
-            S=P?MtkMaliVmUpdate(D->Vm,&D->Paging,P->Owner,A):STATUS_INVALID_PARAMETER;
-        } else S=Status(MtkMaliWddmUpdatePageTable(&D->Paging,A));
-    } else if(A->Operation==DXGK_OPERATION_FLUSH_TLB) {
+            S=!P?STATUS_INVALID_PARAMETER:MaliExecOwnerBusy(&D->Queue,P->Owner)?STATUS_DEVICE_BUSY:
+                MtkMaliVmUpdate(D->Vm,&D->Paging,P->Owner,A);
+        } else if(MaliExecOwnerBusy(&D->Queue,0))S=STATUS_DEVICE_BUSY;
+        else S=Status(MtkMaliWddmUpdatePageTable(&D->Paging,A));
+        break;
+    case DXGK_OPERATION_FLUSH_TLB: {
+        /* A paging buffer may be present (non-NULL pDmaBuffer); the flush is
+           done now on the CPU-visible MMU, nothing is put in the buffer. */
         const DXGK_BUILDPAGINGBUFFER_FLUSHTLB *F=&A->FlushTlb;
         if(!Process(D,F->hProcess) || F->RootPageTableAddress.SegmentId || F->RootPageTableAddress.Padding ||
-           A->pDmaBuffer || F->StartVirtualAddress>=MALI_JM_VA_LIMIT ||
+           F->StartVirtualAddress>=MALI_JM_VA_LIMIT ||
            F->EndVirtualAddress>=MALI_JM_VA_LIMIT || F->StartVirtualAddress>F->EndVirtualAddress)
             S=STATUS_INVALID_PARAMETER;
         else {
@@ -526,8 +768,44 @@ NTSTATUS APIENTRY MtkMaliDdiBuildPagingBuffer(HANDLE Adapter,DXGKARG_BUILDPAGING
                treating the API's end address as an invented length/alignment. */
             S=Status(MaliExecFlush(&D->Queue,F->RootPageTableAddress.SegmentOffset,0,MALI_JM_VA_LIMIT));
         }
-    } else S=STATUS_NOT_SUPPORTED;
-    Leave(D);return S;
+        break;
+    }
+    case DXGK_OPERATION_FILL:S=PagingFill(D,A);break;
+    case DXGK_OPERATION_TRANSFER:S=PagingTransfer(D,A);break;
+    case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
+        S=!A->MapApertureSegment.pMdl && A->MapApertureSegment.NumberOfPages?STATUS_INVALID_PARAMETER:
+            PagingMapAperture(D,A->MapApertureSegment.SegmentId,A->MapApertureSegment.OffsetInPages,
+                A->MapApertureSegment.NumberOfPages,A->MapApertureSegment.pMdl,A->MapApertureSegment.MdlOffset,0,0,0,0);
+        break;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_9)
+    case DXGK_OPERATION_MAP_APERTURE_SEGMENT2: {
+        /* Only with MapAperture2Supported (not reported); handled the same way. */
+        const DXGK_ADL *L=&A->MapApertureSegment2.Adl;
+        S=!L->Flags.Contiguous && !L->Pages && A->MapApertureSegment2.NumberOfPages?STATUS_INVALID_PARAMETER:
+            PagingMapAperture(D,A->MapApertureSegment2.SegmentId,A->MapApertureSegment2.OffsetInPages,
+                A->MapApertureSegment2.NumberOfPages,0,0,L->Flags.Contiguous?0:L->Pages,
+                L->Flags.Contiguous?L->BasePageNumber:0,L->PageCount,A->MapApertureSegment2.AdlOffset);
+        break;
+    }
+#endif
+    case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:S=PagingUnmapAperture(D,A);break;
+    case DXGK_OPERATION_SIGNAL_MONITORED_FENCE:S=PagingSignalFence(D,A);break;
+    /* Notifications: residency is tracked by VidMm/Residency, discarded
+       content needs no KMD copy here (no memory segment exists). */
+    case DXGK_OPERATION_DISCARD_CONTENT:case DXGK_OPERATION_NOTIFY_RESIDENCY:S=STATUS_SUCCESS;break;
+    /* Documented successful no-ops; none of these can be issued to this
+       adapter. Context/device allocations: the KMD never creates any
+       (DxgkCbCreateContextAllocation), so there is nothing to initialize or
+       update. Physical read/write, special-lock and virtual transfer/fill:
+       "WDDMv1 only" (DXGK_BUILDPAGINGBUFFER_OPERATION) and memory-segment
+       paging, and no memory segment is reported. Page table copies: the root
+       is fixed at 512 entries (GetRootPageTableSize), so VidMm never resizes
+       or moves a table this way; CPU_VIRTUAL tables are written directly.
+       Fence residency: native GPU fences are not reported. MMU/alloc
+       notifications: WDDM 3.2 operations, not sent to a WDDM 3.1 driver. */
+    default:S=STATUS_SUCCESS;break;
+    }
+    D->LastPagingStatus=S;Leave(D);return S;
 }
 VOID MtkMaliDdiDpcRoutine(PVOID Adapter) {
     MALI_DDI_ADAPTER *D=Adapter;
@@ -627,8 +905,10 @@ static NTSTATUS AdapterQuery(MALI_DDI_ADAPTER *D,const DXGKARG_QUERYADAPTERINFO 
         C.PreemptionCaps.ComputePreemptionGranularity=D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
         C.InternalGpuVirtualAddressRangeStart=MALI_JM_VA_LIMIT-MALI_COMMAND_SHADOW_BYTES;
         C.InternalGpuVirtualAddressRangeEnd=MALI_JM_VA_LIMIT-1;
-        /* WDDMVersion is reserved for modern DDIs. No display, native fences,
-           hardware queues, IoMmu, protected memory or runtime-power claims. */
+        /* Same version as DXGKQAITYPE_WDDMDEVICECAPS. Still no display, native
+           fences, hardware queues, IoMmu, protected memory or runtime-power
+           claims: each of those is its own explicit cap, left clear here. */
+        C.WDDMVersion=MALI_DDI_WDDM_VERSION;
         RtlCopyMemory(A->pOutputData,&C,sizeof(C));return STATUS_SUCCESS;
     }
     if(A->Type==DXGKQAITYPE_GPUMMUCAPS || A->Type==DXGKQAITYPE_PAGETABLELEVELDESC) {
@@ -649,8 +929,10 @@ static NTSTATUS AdapterQuery(MALI_DDI_ADAPTER *D,const DXGKARG_QUERYADAPTERINFO 
         DXGK_QUERYSEGMENTIN4 I;NTSTATUS S=AdapterInput(A,&I,sizeof(I));if(S!=STATUS_SUCCESS)return S;
         if(I.PhysicalAdapterIndex)return STATUS_NOT_SUPPORTED;
         DXGK_QUERYSEGMENTOUT4 *O=A->pOutputData;
-        /* The count-only call must touch no other field. */
-        if(!O->NbSegment){O->NbSegment=1;return STATUS_SUCCESS;}
+        /* The count-only call (no descriptor array yet, per the
+           DXGK_QUERYSEGMENTOUT4 contract, or a zero count) must touch no
+           other field. */
+        if(!O->pSegmentDescriptor || !O->NbSegment){O->NbSegment=1;return STATUS_SUCCESS;}
         if(O->NbSegment!=1 || O->SegmentDescriptorStride<sizeof(DXGK_SEGMENTDESCRIPTOR4) ||
            !AdapterBuffer(O->pSegmentDescriptor,sizeof(DXGK_SEGMENTDESCRIPTOR4)) ||
            ((uintptr_t)O->pSegmentDescriptor&(__alignof(DXGK_SEGMENTDESCRIPTOR4)-1u)))return STATUS_INVALID_PARAMETER;

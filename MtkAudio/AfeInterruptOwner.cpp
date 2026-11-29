@@ -33,6 +33,9 @@ NTSTATUS T70AfeInterruptConnect(T70_AFE_INTERRUPT_OWNER *O,PUNKNOWN Parent,IPort
 static BOOLEAN MarkRemoved(void *Context){
  auto O=(T70_AFE_INTERRUPT_OWNER *)Context;
  InterlockedCompareExchange(&O->Removed,1,0);
+ // Publish handler removal before Faulted: a faulted ISR may otherwise quiet
+ // the source through MMIO that removal has just forbidden.
+ InterlockedCompareExchange(&O->Handler.Removed,1,0);
  // Existing ISR checks this before any I/O. Do not invoke OnFault or invent an
  // OriginalError: physical removal is distinct from a register access failure.
  InterlockedCompareExchange(&O->Handler.Faulted,1,0);

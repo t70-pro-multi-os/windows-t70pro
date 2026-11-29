@@ -146,9 +146,10 @@ MALI_RESULT MtkMaliWddmUpdatePageTable(
     if (Build->Operation != DXGK_OPERATION_UPDATE_PAGE_TABLE) {
         return MaliUnsupported;
     }
-    if (Build->pDmaBuffer != 0) {
-        return MaliUnsupported;
-    }
+    /* CPU_VIRTUAL: VidMm passes a NULL buffer while it initializes the
+       paging process and a real paging buffer afterwards. Either way the
+       CPU writes the table now and no command is put in the buffer, which
+       VidMm still submits and fences in order behind earlier work. */
 
     Update = &Build->UpdatePageTable;
     if (Update->UpdateMode != DXGK_PAGETABLEUPDATE_CPU_VIRTUAL) {

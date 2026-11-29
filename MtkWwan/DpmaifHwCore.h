@@ -21,7 +21,9 @@ typedef enum {
   T70DpmaifHwWrite = 1,
   T70DpmaifHwUpdate = 2,
   T70DpmaifHwPollClear = 3,
-  T70DpmaifHwPollMaskedNotEqual = 4
+  T70DpmaifHwPollMaskedNotEqual = 4,
+  /* Wait until (register & Mask) == Value (v1 UL/DL idle checks). */
+  T70DpmaifHwPollMaskedEqual = 5
 } T70_DPMAIF_HW_OP_KIND;
 
 typedef struct {
@@ -130,5 +132,100 @@ T70_DPMAIF_RING_STATUS T70DpmaifBuildStartupPlan(
   size_t OperationCapacity,
   size_t *OperationCount
   );
+
+/*
+ * DPMAIF v1. The T70 stock DT (mt6789-modem.dtsi) sets
+ * mediatek,dpmaif_ver = <1>, so ccci_hif_dpmaif_comm.c binds
+ * ccci_hif_dpmaif_v1.c, dpmaif_drv_v1.c and dpmaif_reg_v1.h (MT6297 is
+ * undefined there). The v3 plans above do not describe this hardware.
+ * v1 operations address the four HANA6797 pages: region 0 is ao_ul
+ * (0x10014000; ao_dl is +0x400), region 1 is pd_ul (0x1022d000; pd_dl is
+ * +0x100, pd_misc is +0x400), region 2 is pd_md_misc and region 3 pd_sram.
+ */
+#define T70_DPMAIF_V1_PIT_ENTRY_BYTES 12U
+#define T70_DPMAIF_V1_BAT_ENTRY_BYTES 8U
+#define T70_DPMAIF_V1_DRB_ENTRY_BYTES 8U
+#define T70_DPMAIF_V1_PIT_ENTRIES 2048U   /* DPMAIF_DL_PIT_ENTRY_SIZE */
+#define T70_DPMAIF_V1_BAT_ENTRIES 1024U   /* DPMAIF_DL_BAT_ENTRY_SIZE */
+#define T70_DPMAIF_V1_DRB_ENTRIES 2048U   /* DPMAIF_UL_DRB_ENTRY_SIZE */
+/* ccci_common_config.h with HW_FRG_FEATURE_ENABLE: 128*13 and 128*15. */
+#define T70_DPMAIF_V1_PKT_BUFFER_BYTES 1664U
+#define T70_DPMAIF_V1_FRG_BUFFER_BYTES 1920U
+#define T70_DPMAIF_V1_UL_INTR_ENABLE 0x000fff0fU /* AP_UL_L2INTR_En_Msk */
+#define T70_DPMAIF_V1_DL_INTR_ENABLE 0x00000043U /* AP_DL_L2INTR_En_Msk */
+#define T70_DPMAIF_V1_UL_QDONE_MASK 0x0000000fU
+#define T70_DPMAIF_V1_DL_QDONE_MASK 0x00000001U
+/* An exclusive level line with nothing pending this many times in a row is
+ * masked at the device instead of being allowed to storm. */
+#define T70_DPMAIF_V1_EMPTY_IRQ_LIMIT 32U
+
+/* Clock evidence, read only: INFRACFG_AO (0x10001000) MODULE_SW_CG_3_STA
+ * bit 26 is CLK_IFRAO_DPMAIF_MAIN (setclr gate, set = gated) and
+ * TOPCKGEN (0x10000000) CLK_CFG_13 bit 31 is the dpmaif_main_sel PDN bit. */
+#define T70_DPMAIF_V1_INFRA_CG3_STA 0x0c8U
+#define T70_DPMAIF_V1_INFRA_DPMAIF_CG (1U << 26)
+#define T70_DPMAIF_V1_TOP_CLK_CFG_13 0x0e0U
+#define T70_DPMAIF_V1_TOP_DPMAIF_PDN (1U << 31)
+/* dpmaif_late_init wakeup routing: INFRA_DPMAIF_CTRL_REG, IP busy bit 12
+ * set and MD-to-AP wakeup bit 13 clear. */
+#define T70_DPMAIF_V1_INFRA_DPMAIF_CTRL 0xc00U
+
+typedef struct {
+  uint32_t UlStatus;     /* unmasked UL L2 status written back (acked) */
+  uint32_t DlStatus;     /* unmasked DL L2 status written back (acked) */
+  uint32_t IpBusy;       /* AP IP-busy value written back */
+  uint8_t TxDoneQueues;  /* UL queue-done sources masked by the stock ISR */
+  uint8_t RxDone;        /* DL queue-done source masked by the stock ISR */
+  uint8_t Claimed;       /* some unmasked source or IP busy was pending */
+  uint8_t Masked;        /* empty-interrupt guard masked every source */
+} T70_DPMAIF_V1_ISR_RESULT;
+
+typedef struct {
+  uint32_t EmptyRun;
+  uint8_t Faulted;
+} T70_DPMAIF_V1_IRQ_STATE;
+
+/* drv1_dpmaif_intr_hw_init (non-MT6297). */
+T70_DPMAIF_RING_STATUS T70DpmaifV1BuildInterruptInitPlan(
+  T70_DPMAIF_HW_OP *Operations, size_t OperationCapacity,
+  size_t *OperationCount);
+/* dpmaif_rx_hw_init for rxq 0 with HW_FRG_FEATURE_ENABLE and
+ * HW_CHECK_SUM_ENABLE; BAT queues stay disabled. */
+T70_DPMAIF_RING_STATUS T70DpmaifV1BuildRxInitPlan(
+  const T70_DPMAIF_QUEUE_CONFIG *Config, T70_DPMAIF_HW_OP *Operations,
+  size_t OperationCapacity, size_t *OperationCount);
+/* dpmaif_start BAT_CNT_BURST_UPDATE path: add frag then request BAT
+ * counts, then enable the frag and request BAT queues. */
+T70_DPMAIF_RING_STATUS T70DpmaifV1BuildBatStartPlan(
+  const T70_DPMAIF_QUEUE_CONFIG *Config, T70_DPMAIF_HW_OP *Operations,
+  size_t OperationCapacity, size_t *OperationCount);
+/* dpmaif_tx_hw_init for the four DPMAIF_TXQ_NUM queues. */
+T70_DPMAIF_RING_STATUS T70DpmaifV1BuildTxInitPlan(
+  const T70_DPMAIF_QUEUE_CONFIG *Config, T70_DPMAIF_HW_OP *Operations,
+  size_t OperationCapacity, size_t *OperationCount);
+/* dpmaif_start order: interrupt init, RX init, BAT start, TX init. The
+ * caller posts the BAT tables first and enables the IRQ line afterwards. */
+T70_DPMAIF_RING_STATUS T70DpmaifV1BuildStartupPlan(
+  const T70_DPMAIF_QUEUE_CONFIG *Config, T70_DPMAIF_HW_OP *Operations,
+  size_t OperationCapacity, size_t *OperationCount);
+/* Mask every L2 source and IP busy, then dpmaif_stop_hw: UL arbitration
+ * off and UL idle, DL request/frag BAT off and DL idle. The stock INFRA
+ * reset that follows is not part of this plan (INFRACFG_AO is not ours). */
+T70_DPMAIF_RING_STATUS T70DpmaifV1BuildStopPlan(
+  T70_DPMAIF_HW_OP *Operations, size_t OperationCapacity,
+  size_t *OperationCount);
+
+/* dpmaif_isr -> dpmaif_irq_cb register sequence (no polling, DIRQL safe).
+ * With State, an unclaimed interrupt counts toward the empty guard. */
+T70_DPMAIF_HW_EXEC_STATUS T70DpmaifV1ServiceInterrupt(
+  const T70_DPMAIF_HW_IO *Io, T70_DPMAIF_V1_IRQ_STATE *State,
+  T70_DPMAIF_V1_ISR_RESULT *Result);
+/* Mask==nonzero: drv1 mask writes (UL_L2TISR0, DL_L2TIMSR0, AO DL mask).
+ * Mask==0: drv1 unmask writes (UL_L2TICR0, DL_L2TIMCR0, AO DL mask). */
+T70_DPMAIF_HW_EXEC_STATUS T70DpmaifV1SetInterruptMask(
+  const T70_DPMAIF_HW_IO *Io, uint32_t UlBits, uint32_t DlBits, int Mask);
+T70_DPMAIF_HW_EXEC_STATUS T70DpmaifV1MaskAll(const T70_DPMAIF_HW_IO *Io);
+int T70DpmaifV1ClockReady(uint32_t InfraCg3Status, uint32_t TopClkCfg13);
+int T70DpmaifV1WakeupRoutingIsStock(uint32_t InfraDpmaifCtrl);
 
 #endif

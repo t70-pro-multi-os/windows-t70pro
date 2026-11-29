@@ -264,7 +264,7 @@ static void InvalidProviderConfiguration(void) {
 
 /* Real WDM IRP/CM_RESOURCE_LIST layouts, real routing and controller. Only the
    PnP manager's lists/stack and hardware/resource services are virtual fixtures. */
-typedef struct {CM_RESOURCE_LIST List;CM_PARTIAL_RESOURCE_DESCRIPTOR Extra[3];} PNP_RESOURCES;
+typedef struct {CM_RESOURCE_LIST List;CM_PARTIAL_RESOURCE_DESCRIPTOR Extra[6];} PNP_RESOURCES;
 C_ASSERT(FIELD_OFFSET(PNP_RESOURCES,Extra)==FIELD_OFFSET(CM_RESOURCE_LIST,List)+
     FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR,PartialResourceList)+
     FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST,PartialDescriptors)+sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR));
@@ -313,9 +313,10 @@ static void PnpBindingFailures(void) {
         InitPnp();const CM_RESOURCE_LIST *Raw=&PnpRaw.List,*Translated=&PnpTranslated.List;PDEVICE_OBJECT Pdo=&PnpPdo;
         switch(F) {
         case 0:Raw=0;break;case 1:Translated=0;break;case 2:Pdo=0;break;
-        case 3:PnpRaw.List.Count=0;break;case 4:PnpRaw.List.Count=2;break;case 5:PnpTranslated.List.Count=0;break;
-        case 6:PnpRaw.List.List[0].PartialResourceList.Version=0;break;
-        case 7:PnpTranslated.List.List[0].PartialResourceList.Revision=2;break;
+        case 3:PnpRaw.List.Count=0;break;case 4:PnpRaw.List.Count=MALI_RESOURCE_MAX_FULL+1;break;
+        case 5:PnpTranslated.List.Count=0;break;
+        case 6:PnpRaw.List.List[0].PartialResourceList.Count=MALI_RESOURCE_MAX_PARTIAL+1;break;
+        case 7:PnpRawEntry(1)->Type=PnpEntry(1)->Type=CmResourceTypeDeviceSpecific;break;
         case 8:PnpRaw.List.List[0].PartialResourceList.Count=3;break;
         case 9:PnpTranslated.List.List[0].PartialResourceList.Count=5;break;
         case 10:PnpRawEntry(0)->u.Memory.Start.QuadPart++;break;
@@ -342,8 +343,10 @@ static void PnpBindingFailures(void) {
         case 35:{CM_PARTIAL_RESOURCE_DESCRIPTOR R=*PnpRawEntry(1);*PnpRawEntry(1)=*PnpRawEntry(3);*PnpRawEntry(3)=R;break;}
         case 36:{CM_PARTIAL_RESOURCE_DESCRIPTOR R=*PnpEntry(0);*PnpEntry(0)=*PnpEntry(1);*PnpEntry(1)=R;break;}
         case 37:PnpRawEntry(3)->Type=PnpEntry(3)->Type=CmResourceTypeNull;break;
-        case 38:PnpRaw.List.List[0].PartialResourceList.Revision=0;break;
-        case 39:PnpTranslated.List.List[0].PartialResourceList.Version=0;break;
+        case 38:PnpRaw.List.List[0].PartialResourceList.Count=PnpTranslated.List.List[0].PartialResourceList.Count=5;
+            *PnpRawEntry(4)=*PnpRawEntry(0);*PnpEntry(4)=*PnpEntry(0);break; /* duplicate GPU window */
+        case 39:PnpRaw.List.List[0].PartialResourceList.Count=PnpTranslated.List.List[0].PartialResourceList.Count=5;
+            *PnpRawEntry(4)=*PnpRawEntry(3);*PnpEntry(4)=*PnpEntry(3);PnpRawEntry(4)->u.Interrupt.Vector=431;break;
         case 40:PnpRawEntry(3)->u.Interrupt.Vector=432;break;
         case 41:PnpRawEntry(2)->ShareDisposition=CmResourceShareUndetermined;break;
         case 42:PnpEntry(0)->ShareDisposition=CmResourceShareShared;break;
@@ -355,9 +358,28 @@ static void PnpBindingFailures(void) {
 #endif
         }
         unsigned R=ControllerReads(),W=ControllerWrites();
-        CHECK(MtkMaliBoardBindResources(&Provider,Pdo,Raw,Translated)==(F<10 || F==38 || F==39?STATUS_INVALID_PARAMETER:STATUS_DEVICE_CONFIGURATION_ERROR));
+        CHECK(MtkMaliBoardBindResources(&Provider,Pdo,Raw,Translated)==(F<3?STATUS_INVALID_PARAMETER:STATUS_DEVICE_CONFIGURATION_ERROR));
         CHECK(!Provider.Pdo && !Provider.Gate && !Provider.References[0] && !Provider.References[1]);
         CHECK(ControllerReads()==R && ControllerWrites()==W);
+        CHECK(MtkMaliBoardProviderClose(&Provider)==STATUS_SUCCESS);
+    }
+    /* Layout, not content: Version/Revision, other descriptor types, unrelated
+       memory and a trailing empty full descriptor still bind the same IRQs. */
+    for(UINT Kind=0;Kind<6;Kind++) {
+        InitPnp();
+        CM_PARTIAL_RESOURCE_LIST *A=&PnpRaw.List.List[0].PartialResourceList,*B=&PnpTranslated.List.List[0].PartialResourceList;
+        switch(Kind) {
+        case 0:A->Version=B->Version=0;break;
+        case 1:A->Revision=B->Revision=3;break;
+        case 2:A->Count=B->Count=5;PnpRawEntry(4)->Type=PnpEntry(4)->Type=CmResourceTypeDevicePrivate;break;
+        case 3:A->Count=B->Count=5;*PnpRawEntry(4)=*PnpRawEntry(0);PnpRawEntry(4)->u.Memory.Start.QuadPart=0x13100000u;
+            *PnpEntry(4)=*PnpRawEntry(4);break;
+        case 4:PnpRaw.List.Count=PnpTranslated.List.Count=2;break;
+        case 5:A->Count=B->Count=5;PnpRawEntry(4)->Type=PnpEntry(4)->Type=CmResourceTypeDeviceSpecific;break;
+        }
+        CHECK(MtkMaliBoardBindResources(&Provider,&PnpPdo,&PnpRaw.List,&PnpTranslated.List)==STATUS_SUCCESS);
+        for(UINT I=0;I<3;I++)CHECK(Provider.Interrupts[I].u.Interrupt.Vector==0x70u+I);
+        CHECK(MtkMaliBoardUnbindResources(&Provider,&PnpPdo)==STATUS_SUCCESS);
         CHECK(MtkMaliBoardProviderClose(&Provider)==STATUS_SUCCESS);
     }
     /* Memory may occupy any matching list position; IRQ order is semantic. */

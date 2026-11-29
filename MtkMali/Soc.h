@@ -28,6 +28,7 @@ typedef struct {
 } MALI_SOC_QUALIFICATION;
 typedef struct {
     ULONG Signature,Started,Stopping,Quarantined,Qualified,ReferenceFault,Suspended;
+    ULONG BuiltinQualified; /* Qualified by the in-driver stock policy below */
     volatile LONG Closing,Removed;
     KMUTEX Mutex;
     PKTHREAD AccessThread;
@@ -52,6 +53,10 @@ typedef struct {
    any order. Map all or unwind all; initialization/START/Open do no MMIO. */
 NTSTATUS MtkMaliSocInitialize(MALI_SOC_PROVIDER *,const MALI_BOARD_LIFETIME *);
 NTSTATUS MtkMaliSocStart(MALI_SOC_PROVIDER *,const CM_RESOURCE_LIST *,const CM_RESOURCE_LIST *);
+/* START installs the built-in stock qualification (T70 mtk_gpufreq_mt6789.ko
+   g_default_gpu table, direct physical DMA, 64 MiB aperture, 2 s timeout), so
+   GPU0 bring-up is attempted on real hardware. A platform qualification may
+   replace it while no client holds the owner. */
 NTSTATUS MtkMaliSocSetQualification(MALI_SOC_PROVIDER *,const MALI_SOC_QUALIFICATION *);
 /* Caller has verified the GPU hardware ID; GetFactory independently checks it.
    Success owns one device-pinned reference and retains that GPU PDO. */

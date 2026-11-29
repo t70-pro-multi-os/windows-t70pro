@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Soc.h"
 #include "PmicPrm.h"
+#include "ResourceList.h"
 #define SOC_SIGNATURE 0x534f4330u
 static const uint64_t SocBases[MALI_SOC_REGIONS]={0x10006000,0x10001000,0x13fbf000,0x10000000,0x1000c000};
 static NTSTATUS SocExact(NTSTATUS S) {return S!=STATUS_SUCCESS && NT_SUCCESS(S)?STATUS_UNSUCCESSFUL:S;}
+static void SocQualifyBuiltin(MALI_SOC_PROVIDER *S);
 static int SocRange(const void *P,size_t N) {return P && N && (uintptr_t)P<=UINTPTR_MAX-N;}
 static int SocOverlap(const void *A,size_t An,const void *B,size_t Bn) {
     return (uintptr_t)A<(uintptr_t)B+Bn && (uintptr_t)B<(uintptr_t)A+An;
@@ -270,6 +272,42 @@ static int SocAccess(MALI_SOC_PROVIDER *S) {
     return S && S->Signature==SOC_SIGNATURE && S->Started && !S->Removed && !S->Suspended && !S->Quarantined &&
         S->OpenCookie && S->ResourceCookie && S->AccessThread==KeGetCurrentThread();
 }
+/* Uncalibrated T70 stock g_default_gpu (mtk_gpufreq_mt6789.ko V1.08, also the
+   T70 DT gpu_mali_opp): Hz, VGPU, VSRAM_GPU. Only exact live points match;
+   the driver itself only ever programs opp44 (390 MHz, 675/750 mV). */
+static const MALI_MFG_OPP SocStockOpp[MALI_MFG_STOCK_OPP_COUNT]={
+    {UINT64_C(1100000000),900000u,900000u},{UINT64_C(1086000000),893750u,893750u},
+    {UINT64_C(1072000000),887500u,887500u},{UINT64_C(1058000000),881250u,881250u},
+    {UINT64_C(1045000000),875000u,875000u},{UINT64_C(1031000000),868750u,868750u},
+    {UINT64_C(1017000000),862500u,862500u},{UINT64_C(1003000000),856250u,856250u},
+    {UINT64_C(990000000),850000u,850000u},{UINT64_C(976000000),843750u,843750u},
+    {UINT64_C(962000000),831250u,831250u},{UINT64_C(948000000),825000u,825000u},
+    {UINT64_C(935000000),818750u,818750u},{UINT64_C(921000000),812500u,812500u},
+    {UINT64_C(907000000),806250u,806250u},{UINT64_C(893000000),800000u,800000u},
+    {UINT64_C(880000000),793750u,793750u},{UINT64_C(868000000),787500u,787500u},
+    {UINT64_C(857000000),781250u,781250u},{UINT64_C(846000000),775000u,775000u},
+    {UINT64_C(835000000),768750u,768750u},{UINT64_C(823000000),762500u,762500u},
+    {UINT64_C(812000000),756250u,756250u},{UINT64_C(801000000),756250u,756250u},
+    {UINT64_C(790000000),750000u,750000u},{UINT64_C(778000000),743750u,750000u},
+    {UINT64_C(767000000),737500u,750000u},{UINT64_C(756000000),731250u,750000u},
+    {UINT64_C(745000000),725000u,750000u},{UINT64_C(733000000),718750u,750000u},
+    {UINT64_C(722000000),712500u,750000u},{UINT64_C(711000000),706250u,750000u},
+    {UINT64_C(700000000),700000u,750000u},{UINT64_C(674000000),700000u,750000u},
+    {UINT64_C(648000000),700000u,750000u},{UINT64_C(622000000),693750u,750000u},
+    {UINT64_C(596000000),693750u,750000u},{UINT64_C(570000000),693750u,750000u},
+    {UINT64_C(545000000),687500u,750000u},{UINT64_C(519000000),687500u,750000u},
+    {UINT64_C(493000000),687500u,750000u},{UINT64_C(467000000),681250u,750000u},
+    {UINT64_C(441000000),681250u,750000u},{UINT64_C(415000000),681250u,750000u},
+    {UINT64_C(390000000),675000u,750000u}
+};
+#define SOC_BUILTIN_APERTURE (64u*1024u*1024u)
+static void SocBuiltinReference(void *X) {(void)X;}
+static void SocBuiltinDereference(void *X) {(void)X;}
+static NTSTATUS SocBuiltinValidate(void *X,PDEVICE_OBJECT Pdo,ULONG Proofs,uint64_t Hz,uint32_t Gpu,uint32_t Sram) {
+    MALI_SOC_PROVIDER *S=X;(void)Hz;(void)Gpu;(void)Sram;
+    /* OPP proofs are already restricted to exact stock points by SocOperatingPoint. */
+    return S && Pdo && Pdo==S->GpuPdo && Proofs && !(Proofs&~15u)?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+}
 static NTSTATUS SocProof(MALI_SOC_PROVIDER *S,ULONG Proofs,uint64_t Hz,uint32_t Gpu,uint32_t Sram) {
     if(!S->Qualified || !S->GpuPdo || !S->Qualification.Validate)return STATUS_DEVICE_NOT_READY;
     return SocExact(S->Qualification.Validate(S->Qualification.Context,S->GpuPdo,Proofs,Hz,Gpu,Sram));
@@ -327,6 +365,67 @@ static int SocOperatingPoint(void *X,uint64_t Hz,uint32_t Gpu,uint32_t Sram) {
         if(S->Policy.ActualHz[I]==Hz && S->Policy.Entries[I].VgpuUv==Gpu && S->Policy.Entries[I].VsramUv==Sram)
             return SocProof(S,MaliSocProofOwner|MaliSocProofDirectDma|MaliSocProofOpp,Hz,Gpu,Sram)==STATUS_SUCCESS;
     return 0;
+}
+/* Stock gpufreq programs its working OPP before __gpufreq_power_control(ON).
+   The T70 module and GpuPowerDxe bring up at opp44: MFGPLL 390 MHz (posdiv 4,
+   1560 MHz VCO, CON1 0x020F0000), VGPU 675 mV, VSRAM_GPU 750 mV. Only a fully
+   unpowered GPU is programmed: no MFG domain on, mfg_pll_sel moved to the
+   reference and MFGPLL stopped first (MFGPLL feeds only the GPU). A GPU that
+   firmware or the preloader left powered is adopted unchanged; the controller
+   then accepts it only at an exact stock point. Failures leave the GPU off. */
+#define SOC_BRINGUP_PLL 0x020f0000u
+#define SOC_BRINGUP_VGPU 28u   /* (675000-500000)/6250 */
+#define SOC_BRINGUP_VSRAM 40u  /* (750000-500000)/6250 */
+/* The live MFGPLL setting and both rail selectors already form an approved
+   stock point (programmed by the preloader, firmware or an earlier D0). */
+static int SocLivePointApproved(MALI_SOC_PROVIDER *S) {
+    uint32_t Setting=SocRead(S,4,0x26c)&0x073fffffu;uint64_t Vco,Hz;uint16_t G,V;
+    MaliMfgPllDecodeRate(Setting&~0x07000000u,&Vco);MaliMfgPllDecodeRate(Setting,&Hz);
+    if(((Setting>>24)&7u)>4 || Vco<UINT64_C(1500000000) || Vco>UINT64_C(3800000000))return 0;
+    if(SocPmicRead16(S,0x1526,&G)!=MaliOk || SocPmicRead16(S,0x1bf4,&V)!=MaliOk)return 0;
+    return SocOperatingPoint(S,Hz,500000u+6250u*(G&0x7fu),500000u+6250u*(V&0x7fu));
+}
+static MALI_RESULT SocPrepareOn(void *X) {
+    MALI_SOC_PROVIDER *S=X;
+    if(!SocAccess(S) || !SocPowerAuthorized(S,1))return MaliOffline;
+    if((SocRead(S,0,0x16c)|SocRead(S,0,0x170))&0x3cu)return MaliOk;
+    if(SocLivePointApproved(S))return MaliOk;
+    if(SocRead(S,3,0x50)&0x40000u) {
+        SocWrite(S,3,0x58,0x40000u);SocBarrier(S);
+        if(SocRead(S,3,0x50)&0x40000u)return MaliFault;
+    }
+    if(SocRead(S,4,0x268)&1u) {
+        SocWrite(S,4,0x268,SocRead(S,4,0x268)&~1u);SocBarrier(S);
+        SocWrite(S,4,0x274,SocRead(S,4,0x274)|2u);SocBarrier(S);
+        SocWrite(S,4,0x274,SocRead(S,4,0x274)&~1u);SocBarrier(S);
+        if((SocRead(S,4,0x268)&1u) || (SocRead(S,4,0x274)&3u)!=2u)return MaliFault;
+    }
+    uint32_t Pll=SocRead(S,4,0x26c);
+    if((Pll&0x073fffffu)!=SOC_BRINGUP_PLL) {
+        SocWrite(S,4,0x26c,(Pll&~0x073fffffu)|SOC_BRINGUP_PLL);SocBarrier(S);
+        SocWrite(S,4,0x26c,SocRead(S,4,0x26c)|0x80000000u);SocBarrier(S);
+        SocDelay(S,20);
+        if((SocRead(S,4,0x26c)&0x073fffffu)!=SOC_BRINGUP_PLL)return MaliFault;
+    }
+    static const uint16_t Select[2]={0x1526,0x1bf4};
+    static const uint16_t Want[2]={SOC_BRINGUP_VGPU,SOC_BRINGUP_VSRAM};
+    uint16_t Value[2];MALI_RESULT R;
+    for(uint32_t N=0;N<2;N++){R=SocPmicRead16(S,Select[N],&Value[N]);if(R)return R;}
+    /* Keep VSRAM_GPU >= VGPU throughout: lowering writes VGPU first,
+       raising writes VSRAM_GPU first (stock __gpufreq_volt_scale_gpu). */
+    uint32_t First=(Value[0]&0x7fu)>Want[0]?0u:1u,Changed=0;
+    for(uint32_t I=0;I<2;I++) {
+        uint32_t N=I?First^1u:First;
+        if((Value[N]&0x7fu)==Want[N])continue;
+        R=SocPmicWrite16(S,Select[N],(uint16_t)((Value[N]&~0x7fu)|Want[N]));if(R)return R;
+        Changed=1;
+    }
+    if(Changed)SocDelay(S,240);
+    for(uint32_t N=0;N<2;N++) {
+        R=SocPmicRead16(S,Select[N],&Value[N]);if(R)return R;
+        if((Value[N]&0x7fu)!=Want[N])return MaliFault;
+    }
+    return MaliOk;
 }
 void MtkMaliSocCleanForGpu(void *Context,const void *Address,size_t Length) {
     (void)Context;
@@ -433,7 +532,7 @@ static NTSTATUS SocOpen(void *X,PDEVICE_OBJECT Pdo,MALI_BOARD_CONFIG *Out,void *
     MALI_MFG_RAIL_IO Rails={&S->Pmic,S,SocRailAuthorized};
     MALI_MFG_HW_CLOCK_IO Clock={S,SocRead,SocWrite,SocBarrier,SocDelay,SocClockAuthorized};
     MALI_MFG_CONTROLLER_IO Controller={{S,SocRead,SocWrite,SocBarrier,SocDelay,SocDomainAuthorized},
-        &S->Rails,&S->Clock,SocPowerAuthorized,SocOperatingPoint};
+        &S->Rails,&S->Clock,SocPowerAuthorized,SocOperatingPoint,SocPrepareOn};
     if(MaliMfgPmicInitialize(&S->Pmic,&Pmic)!=MaliOk || MaliMfgRailsInitialize(&S->Rails,&Rails)!=MaliOk ||
        MaliMfgHwClockInitialize(&S->Clock,&Clock)!=MaliOk ||
        MaliMfgControllerInitialize(&S->Controller,&Controller)!=MaliOk) {
@@ -482,25 +581,29 @@ NTSTATUS MtkMaliSocStart(MALI_SOC_PROVIDER *S,const CM_RESOURCE_LIST *Raw,const 
     if(S->Started || S->References || S->ConnReferences || S->ConnToken || S->GpuPdo ||
        S->OpenCookie || S->ResourceCookie || S->AccessThread || !SocClean(S))
         return SocUnlock(S,STATUS_DEVICE_BUSY);
-    if(!Raw || !Translated || Raw->Count!=1 || Translated->Count!=1 ||
-       Raw->List[0].PartialResourceList.Version!=1 || Raw->List[0].PartialResourceList.Revision!=1 ||
-       Translated->List[0].PartialResourceList.Version!=1 || Translated->List[0].PartialResourceList.Revision!=1 ||
-       Raw->List[0].PartialResourceList.Count!=MALI_SOC_REGIONS ||
-       Translated->List[0].PartialResourceList.Count!=MALI_SOC_REGIONS)return SocUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
+    /* Content, not layout: Version/Revision and descriptors of other types or
+       unrelated addresses do not decide START. Raw and translated lists stay
+       parallel; each of the five DT regions must appear exactly once. */
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawItems[MALI_RESOURCE_MAX_PARTIAL],*TranslatedItems[MALI_RESOURCE_MAX_PARTIAL];
+    ULONG Count=MaliResourceFlatten(Raw,RawItems,MALI_RESOURCE_MAX_PARTIAL);
+    if(!Count || MaliResourceFlatten(Translated,TranslatedItems,MALI_RESOURCE_MAX_PARTIAL)!=Count)
+        return SocUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
     ULONG Seen=0;
-    for(ULONG I=0;I<MALI_SOC_REGIONS;I++) {
-        const CM_PARTIAL_RESOURCE_DESCRIPTOR *A=&Raw->List[0].PartialResourceList.PartialDescriptors[I];
-        const CM_PARTIAL_RESOURCE_DESCRIPTOR *B=&Translated->List[0].PartialResourceList.PartialDescriptors[I];
-        if(A->Type!=CmResourceTypeMemory || B->Type!=CmResourceTypeMemory ||
+    for(ULONG I=0;I<Count;I++) {
+        const CM_PARTIAL_RESOURCE_DESCRIPTOR *A=RawItems[I],*B=TranslatedItems[I];
+        if(A->Type!=B->Type)return SocUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
+        if(A->Type!=CmResourceTypeMemory)continue;
+        ULONG Index=0;while(Index<MALI_SOC_REGIONS && (uint64_t)A->u.Memory.Start.QuadPart!=SocBases[Index])++Index;
+        if(Index==MALI_SOC_REGIONS)continue;
+        if((Seen&(1u<<Index)) ||
            A->ShareDisposition!=CmResourceShareDeviceExclusive || B->ShareDisposition!=CmResourceShareDeviceExclusive ||
            (A->Flags&CM_RESOURCE_MEMORY_WRITEABILITY_MASK)!=CM_RESOURCE_MEMORY_READ_WRITE ||
            (B->Flags&CM_RESOURCE_MEMORY_WRITEABILITY_MASK)!=CM_RESOURCE_MEMORY_READ_WRITE ||
            A->u.Memory.Length!=4096 || B->u.Memory.Length!=4096 || A->u.Memory.Start.QuadPart!=B->u.Memory.Start.QuadPart)
             return SocUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
-        ULONG Index=0;while(Index<MALI_SOC_REGIONS && (uint64_t)A->u.Memory.Start.QuadPart!=SocBases[Index])++Index;
-        if(Index==MALI_SOC_REGIONS || (Seen&(1u<<Index)))return SocUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
         Seen|=1u<<Index;S->Raw[Index]=*A;S->Translated[Index]=*B;
     }
+    if(Seen!=(1u<<MALI_SOC_REGIONS)-1u)return SocUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
     for(ULONG I=0;I<MALI_SOC_REGIONS;I++) {
         S->Mappings[I]=MmMapIoSpaceEx(S->Translated[I].u.Memory.Start,4096,PAGE_READWRITE|PAGE_NOCACHE);
         if(!S->Mappings[I]) {
@@ -508,7 +611,36 @@ NTSTATUS MtkMaliSocStart(MALI_SOC_PROVIDER *S,const CM_RESOURCE_LIST *Raw,const 
             return SocUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
         }
     }
-    S->Started=1;S->Stopping=0;S->Suspended=0;return SocUnlock(S,STATUS_SUCCESS);
+    S->Started=1;S->Stopping=0;S->Suspended=0;
+    /* No external qualification gate: real GPU0 bring-up is attempted. */
+    if(!S->Qualified)SocQualifyBuiltin(S);
+    return SocUnlock(S,STATUS_SUCCESS);
+}
+static void SocDropQualification(MALI_SOC_PROVIDER *S) {
+    if(S->Qualified) {
+        MALI_SOC_QUALIFICATION Q=S->Qualification;S->Qualified=0;S->BuiltinQualified=0;
+        RtlZeroMemory(&S->Qualification,sizeof(S->Qualification));Q.Dereference(Q.Context);
+    }
+    RtlZeroMemory(&S->Policy,sizeof(S->Policy));
+}
+/* Caller holds the owner mutex and has validated Q. */
+static NTSTATUS SocQualifyLocked(MALI_SOC_PROVIDER *S,const MALI_SOC_QUALIFICATION *Q) {
+    MALI_RESULT Built=Q->Calibration?MaliMfgOppCalibrate(&S->Policy,Q->Entries,Q->EntryCount,Q->Calibration):
+        MaliMfgOppBuild(&S->Policy,Q->Entries,Q->EntryCount);
+    if(Built!=MaliOk){RtlZeroMemory(&S->Policy,sizeof(S->Policy));return STATUS_INVALID_PARAMETER;}
+    Q->Reference(Q->Context);S->Qualification=*Q;S->Qualification.Entries=S->Policy.Entries;
+    S->Qualification.EntryCount=S->Policy.Count;S->Qualification.Calibration=0;S->Qualified=1;
+    return STATUS_SUCCESS;
+}
+static void SocQualifyBuiltin(MALI_SOC_PROVIDER *S) {
+    LARGE_INTEGER Frequency;Frequency.QuadPart=0;KeQueryPerformanceCounter(&Frequency);
+    MALI_SOC_QUALIFICATION Q;RtlZeroMemory(&Q,sizeof(Q));
+    Q.Size=sizeof(Q);Q.Version=2;Q.Context=S;Q.Reference=SocBuiltinReference;Q.Dereference=SocBuiltinDereference;
+    Q.Validate=SocBuiltinValidate;Q.Entries=SocStockOpp;Q.EntryCount=MALI_MFG_STOCK_OPP_COUNT;
+    Q.AddressModel=MaliVmDirectSystemPhysical;Q.ApertureCommitLimit=SOC_BUILTIN_APERTURE;
+    /* Worker time is KeQueryPerformanceCounter ticks: two seconds per job. */
+    Q.TimeoutTicks=Frequency.QuadPart>0?(uint64_t)Frequency.QuadPart*2u:UINT64_C(26000000);
+    if(SocQualifyLocked(S,&Q)==STATUS_SUCCESS)S->BuiltinQualified=1;
 }
 NTSTATUS MtkMaliSocSetQualification(MALI_SOC_PROVIDER *S,const MALI_SOC_QUALIFICATION *Q) {
     NTSTATUS Result=SocLock(S);if(Result!=STATUS_SUCCESS)return Result;
@@ -521,17 +653,17 @@ NTSTATUS MtkMaliSocSetQualification(MALI_SOC_PROVIDER *S,const MALI_SOC_QUALIFIC
         return SocUnlock(S,STATUS_INVALID_PARAMETER);
     if(!S->Started || S->Closing || S->Removed || S->Stopping || S->Suspended || S->Quarantined || S->ReferenceFault)
         return SocUnlock(S,STATUS_DEVICE_NOT_READY);
-    if(S->Qualified || S->References || S->OpenCookie || S->ResourceCookie || S->AccessThread || !SocClean(S))
+    if((S->Qualified && !S->BuiltinQualified) || S->References || S->OpenCookie || S->ResourceCookie || S->AccessThread || !SocClean(S))
         return SocUnlock(S,STATUS_DEVICE_BUSY);
     if(Q->Calibration && (!SocRange(Q->Calibration,sizeof(*Q->Calibration)) ||
        SocOverlap(S,sizeof(*S),Q->Calibration,sizeof(*Q->Calibration)) ||
        SocOverlap(Q,sizeof(*Q),Q->Calibration,sizeof(*Q->Calibration))))return SocUnlock(S,STATUS_INVALID_PARAMETER);
-    MALI_RESULT Built=Q->Calibration?MaliMfgOppCalibrate(&S->Policy,Q->Entries,Q->EntryCount,Q->Calibration):
-        MaliMfgOppBuild(&S->Policy,Q->Entries,Q->EntryCount);
-    if(Built!=MaliOk)return SocUnlock(S,STATUS_INVALID_PARAMETER);
-    Q->Reference(Q->Context);S->Qualification=*Q;S->Qualification.Entries=S->Policy.Entries;
-    S->Qualification.EntryCount=S->Policy.Count;S->Qualification.Calibration=0;S->Qualified=1;
-    return SocUnlock(S,STATUS_SUCCESS);
+    /* A platform qualification replaces the built-in stock one; a rejected
+       table restores the built-in policy rather than leaving the GPU sealed. */
+    SocDropQualification(S);
+    Result=SocQualifyLocked(S,Q);
+    if(Result!=STATUS_SUCCESS)SocQualifyBuiltin(S);
+    return SocUnlock(S,Result);
 }
 NTSTATUS MtkMaliSocGetFactory(MALI_SOC_PROVIDER *S,PDEVICE_OBJECT Pdo,MALI_BOARD_PARENT_INTERFACE *Out) {
     if(!Pdo || !SocRange(Out,sizeof(*Out)))return STATUS_INVALID_PARAMETER;
@@ -571,12 +703,7 @@ NTSTATUS MtkMaliSocCancelStopping(MALI_SOC_PROVIDER *S,ULONG Minor) {
 }
 static void SocUnmap(MALI_SOC_PROVIDER *S) {
     for(ULONG I=MALI_SOC_REGIONS;I-->0;)if(S->Mappings[I]){MmUnmapIoSpace(S->Mappings[I],4096);S->Mappings[I]=0;}
-    S->Started=0;
-    if(S->Qualified) {
-        MALI_SOC_QUALIFICATION Q=S->Qualification;S->Qualified=0;RtlZeroMemory(&S->Qualification,sizeof(S->Qualification));
-        Q.Dereference(Q.Context);
-    }
-    RtlZeroMemory(&S->Policy,sizeof(S->Policy));
+    S->Started=0;SocDropQualification(S);
 }
 NTSTATUS MtkMaliSocStop(MALI_SOC_PROVIDER *S) {
     NTSTATUS Result=SocLock(S);if(Result!=STATUS_SUCCESS)return Result;

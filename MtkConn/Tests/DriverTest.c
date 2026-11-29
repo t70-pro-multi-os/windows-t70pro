@@ -7,7 +7,7 @@
 
 typedef struct {
     ULONG Count;
-    CM_PARTIAL_RESOURCE_DESCRIPTOR Descriptors[4];
+    CM_PARTIAL_RESOURCE_DESCRIPTOR Descriptors[5];
 } RESOURCE_LIST;
 
 typedef struct {
@@ -38,15 +38,28 @@ static UCHAR Emi, Rom;
 static WDF_INTERRUPT_CONFIG ScoInterruptConfig;
 static WDFINTERRUPT ScoInterruptHandle;
 static unsigned ScoInterruptCreates,ScoMmioReads,ScoMmioWrites;
+static ULONG InfraScoMask;
+static unsigned InfraMaps,InfraUnmaps,InfraReads,InfraWrites;
+static BOOLEAN FailInfraMap;
+static WDF_INTERRUPT_CONFIG WlanInterruptConfig;
+static WDFINTERRUPT WlanInterruptHandle;
+static unsigned WlanInterruptCreates, WlanInterruptLockDepth, WlanMmioReads, WlanMmioWrites;
+static unsigned WlanInactiveReports;
+static BOOLEAN FailWlanInterruptCreate, WlanConnected, WlanActive;
+#define WLAN_STATUS ((volatile ULONG *)(Aperture + CONN_WLAN_INT_STATUS_OFFSET / sizeof(ULONG)))
 
-static RESOURCE_LIST Raw = {4, {
+static RESOURCE_LIST Raw = {5, {
     {.Type = CmResourceTypeMemory, .u.Memory = {{0x18000000}, 0x100000}},
     {.Type = CmResourceTypeMemory, .u.Memory = {{0x10007018}, 4}},
     {.Type = CmResourceTypeInterrupt, .ShareDisposition = CmResourceShareDeviceExclusive,
      .u.Interrupt = {439, 439, 1}},
     {.Type = CmResourceTypeInterrupt, .ShareDisposition = CmResourceShareDeviceExclusive,
-     .u.Interrupt = {441, 441, 1}}
+     .u.Interrupt = {441, 441, 1}},
+    {.Type = CmResourceTypeMemory, .Flags = CM_RESOURCE_MEMORY_READ_ONLY,
+     .u.Memory = {{0x43f7f1c0}, 0x40}}
 }};
+static BOOLEAN FailEmiHandoff;
+static unsigned EmiHandoffReads;
 
 PVOID TestWdfContext(WDFOBJECT Object) { return Object; }
 UCHAR KeGetCurrentIrql(VOID) { return RaisedIrql; }
@@ -60,8 +73,34 @@ LONG InterlockedCompareExchange(volatile LONG *Target,LONG Exchange,LONG Compara
     LONG Previous=*Target;if(Previous==Comparand)*Target=Exchange;return Previous;
 }
 
+PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Start, SIZE_T Bytes, ULONG Protect)
+{
+    assert(Start.QuadPart == 0x10001f00LL && Bytes == sizeof(ULONG) &&
+           Protect == (PAGE_READWRITE | PAGE_NOCACHE) && !Lock && InfraMaps == InfraUnmaps);
+    if (FailInfraMap) return NULL;
+    ++InfraMaps;
+    return &InfraScoMask;
+}
+
+VOID MmUnmapIoSpace(PVOID Address, SIZE_T Bytes)
+{
+    assert(Address == &InfraScoMask && Bytes == sizeof(ULONG) && !Lock && InfraUnmaps < InfraMaps);
+    ++InfraUnmaps;
+}
+
 ULONG READ_REGISTER_ULONG(volatile ULONG *Address)
 {
+    if (Address == WLAN_STATUS) {
+        // WPDMA_INT_STA needs a WLAN function holding driver own.
+        assert(DeviceState[0].WlanInterruptReady && WlanConnected && WlanActive);
+        WlanMmioReads++;
+        return *Address;
+    }
+    if (Address == &InfraScoMask) {
+        assert(InfraMaps == InfraUnmaps + 1);
+        InfraReads++;
+        return *Address;
+    }
     assert(Address == (volatile ULONG *)(Aperture + CONN_SCO_CONTROL_OFFSET / sizeof(ULONG)));
     ScoMmioReads++;
     return *Address;
@@ -69,6 +108,18 @@ ULONG READ_REGISTER_ULONG(volatile ULONG *Address)
 
 VOID WRITE_REGISTER_ULONG(volatile ULONG *Address, ULONG Value)
 {
+    if (Address == WLAN_STATUS) {
+        assert(DeviceState[0].WlanInterruptReady && WlanConnected && WlanActive);
+        WlanMmioWrites++;
+        *Address &= ~Value; // write-1-to-clear
+        return;
+    }
+    if (Address == &InfraScoMask) {
+        assert(InfraMaps == InfraUnmaps + 1);
+        InfraWrites++;
+        *Address = Value;
+        return;
+    }
     assert(Address == (volatile ULONG *)(Aperture + CONN_SCO_CONTROL_OFFSET / sizeof(ULONG)));
     ScoMmioWrites++;
     *Address = Value;
@@ -76,16 +127,33 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *Address, ULONG Value)
 
 VOID KeMemoryBarrier(VOID) { }
 
+static unsigned *InterruptLockDepth(WDFINTERRUPT Interrupt)
+{
+    assert(Interrupt && (Interrupt == ScoInterruptHandle || Interrupt == WlanInterruptHandle));
+    return Interrupt == ScoInterruptHandle ? &ScoInterruptLockDepth : &WlanInterruptLockDepth;
+}
+
 VOID WdfInterruptAcquireLock(WDFINTERRUPT Interrupt)
 {
-    assert(Interrupt == ScoInterruptHandle && Interrupt && !ScoInterruptLockDepth);
-    ++ScoInterruptLockDepth;
+    unsigned *Depth = InterruptLockDepth(Interrupt);
+    assert(!ScoInterruptLockDepth && !WlanInterruptLockDepth);
+    ++*Depth;
 }
 
 VOID WdfInterruptReleaseLock(WDFINTERRUPT Interrupt)
 {
-    assert(Interrupt == ScoInterruptHandle && Interrupt && ScoInterruptLockDepth == 1);
-    --ScoInterruptLockDepth;
+    unsigned *Depth = InterruptLockDepth(Interrupt);
+    assert(*Depth == 1);
+    --*Depth;
+}
+
+VOID WdfInterruptReportInactive(WDFINTERRUPT Interrupt)
+{
+    // Only a connected, active WLAN line with no WLAN function is reported.
+    assert(Interrupt == WlanInterruptHandle && Interrupt && WlanConnected && WlanActive && !Lock &&
+           !WlanInterruptLockDepth && !DeviceState[0].WlanInterruptReady);
+    ++WlanInactiveReports;
+    WlanActive = FALSE;
 }
 
 VOID IoCompleteRequest(PIRP Irp, KPRIORITY PriorityBoost)
@@ -97,16 +165,29 @@ VOID IoCompleteRequest(PIRP Irp, KPRIORITY PriorityBoost)
 
 WDFDEVICE WdfInterruptGetDevice(WDFINTERRUPT Interrupt)
 {
-    assert(Interrupt == ScoInterruptHandle && Interrupt);
+    assert(Interrupt && (Interrupt == ScoInterruptHandle || Interrupt == WlanInterruptHandle));
     return &DeviceState[0];
 }
 
 NTSTATUS WdfInterruptCreate(WDFDEVICE Device, WDF_INTERRUPT_CONFIG *Config,
                             WDF_OBJECT_ATTRIBUTES *Attributes, WDFINTERRUPT *Result)
 {
-    assert(Device == &DeviceState[0] && !Attributes && Config && Result);
-    assert(Config->EvtInterruptIsr == ConnScoInterrupt && Config->InterruptRaw &&
-           Config->InterruptTranslated);
+    assert(Device == &DeviceState[0] && !Attributes && Config && Result && !Lock);
+    assert(Config->InterruptRaw && Config->InterruptTranslated && !Config->PassiveHandling);
+    if (Config->EvtInterruptIsr == ConnWlanInterrupt) {
+        // GSIV 441 follows the SCO line and the INFRACFG quiet-path mapping.
+        assert(ScoInterruptHandle && !WlanInterruptHandle && DeviceState[0].ScoIrqMask);
+        assert(Config->InterruptRaw->u.Interrupt.Vector == 441 &&
+               Config->InterruptTranslated->u.Interrupt.Vector == 441 &&
+               Config->InterruptRaw->ShareDisposition == CmResourceShareDeviceExclusive);
+        ++WlanInterruptCreates;
+        if (FailWlanInterruptCreate) return STATUS_INSUFFICIENT_RESOURCES;
+        WlanInterruptConfig = *Config;
+        WlanInterruptHandle = &WlanInterruptConfig;
+        *Result = WlanInterruptHandle;
+        return STATUS_SUCCESS;
+    }
+    assert(Config->EvtInterruptIsr == ConnScoInterrupt);
     assert(Config->InterruptRaw->u.Interrupt.Vector == 439 &&
            Config->InterruptTranslated->u.Interrupt.Vector == 439);
     ++ScoInterruptCreates;
@@ -392,6 +473,16 @@ NTSTATUS T70ConnPrepareHardware(T70_CONN_BOOTSTRAP *Hardware, const CM_PARTIAL_R
     return STATUS_SUCCESS;
 }
 
+NTSTATUS T70ConnReadEmiHandoff(T70_CONN_BOOTSTRAP *Hardware, const CM_PARTIAL_RESOURCE_DESCRIPTOR *Record,
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *Translated)
+{
+    assert(Hardware == &DriverState.Hardware && Hardware->Window == (PUCHAR)Aperture && Record && Translated);
+    assert(Record->u.Memory.Start.QuadPart == 0x43f7f1c0 && Record->u.Memory.Length == 0x40);
+    ++EmiHandoffReads;
+    Hardware->EmiHandoffValid = !FailEmiHandoff;
+    return FailEmiHandoff ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+}
+
 NTSTATUS T70ConnStart(T70_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFACE *Power,
     const MTK_CONN_PINS_INTERFACE *Pins, const MTK_CONN_ROM_SET Images[2])
 {
@@ -488,10 +579,19 @@ static VOID CheckScoInterrupt(VOID)
     assert(DeviceState[0].ScoInterruptReady);
     assert(ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle, 0));
     assert(*Control == (Initial & ~CONN_SCO_CONTROL_CLEAR_MASK));
-    Initial = 0x00154321U;
+    // Stock clears the same bits on every entry, even with bit 31 clear.
+    Initial = 0x00f54321U;
     *Control = Initial;
-    assert(!ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle, 0));
-    assert(*Control == Initial);
+    unsigned InfraBefore = InfraWrites;
+    assert(ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle, 0));
+    assert(*Control == (Initial & ~CONN_SCO_CONTROL_CLEAR_MASK) && InfraWrites == InfraBefore);
+    // An all-ones window is not trusted: quiet the line at INFRACFG_AO instead.
+    *Control = MAXULONG;
+    InfraScoMask = 0x00000400U;
+    unsigned WindowWrites = ScoMmioWrites;
+    assert(ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle, 0));
+    assert(ScoMmioWrites == WindowWrites && InfraScoMask == 0x00000c00U);
+    InfraScoMask = 0;
 }
 
 static NTSTATUS Prepare(VOID)
@@ -501,11 +601,32 @@ static NTSTATUS Prepare(VOID)
 
 static NTSTATUS Enter(VOID)
 {
-    return PowerCallbacks.EvtDeviceD0Entry(&DeviceState[0], WdfPowerDeviceD3);
+    NTSTATUS Status = PowerCallbacks.EvtDeviceD0Entry(&DeviceState[0], WdfPowerDeviceD3);
+    if (Status == STATUS_SUCCESS) {
+        // D0Entry leaves CONN off, so the WLAN line KMDF connects next is low.
+        assert(!DeviceState[0].Ready && !DriverState.Hardware.Emi);
+        // KMDF connects (and so activates) the interrupts after D0Entry.
+        assert(WlanInterruptHandle && !WlanConnected);
+        WlanConnected = WlanActive = TRUE;
+        unsigned Reports = WlanInactiveReports;
+        Status = PowerCallbacks.EvtDeviceD0EntryPostInterruptsEnabled(&DeviceState[0], WdfPowerDeviceD3);
+        // CONN starts only after the line is masked at the controller, and
+        // start never turns WLAN on.
+        assert(WlanInactiveReports == Reports + 1 && !WlanActive && !DeviceState[0].WlanInterruptReady);
+        if (Status != STATUS_SUCCESS) {
+            // KMDF undoes a failed post-interrupt step: disconnect, then D0Exit.
+            assert(!DeviceState[0].Ready);
+            WlanConnected = WlanActive = FALSE;
+            (VOID)PowerCallbacks.EvtDeviceD0Exit(&DeviceState[0], WdfPowerDeviceD3);
+        }
+    }
+    return Status;
 }
 
 static NTSTATUS Exit(VOID)
 {
+    // KMDF disconnects the interrupts before D0Exit.
+    WlanConnected = WlanActive = FALSE;
     return PowerCallbacks.EvtDeviceD0Exit(&DeviceState[0], WdfPowerDeviceD3);
 }
 
@@ -515,11 +636,16 @@ static VOID Release(NTSTATUS Expected)
     assert(!Targets[ConnSoc].Created && !Targets[ConnGpio].Created);
     assert(!DriverState.Owner && !DriverState.Hardware.Window && !DriverState.Hardware.Reset);
     assert(!DeviceState[0].OwnsHardware && !DeviceState[0].ScoInterrupt &&
+           !DeviceState[0].WlanInterrupt && !DeviceState[0].WlanInterruptReady &&
            !DeviceState[0].Firmware.Images[0].Image[0].Data);
     assert(!PdoRefs[1] && !PdoRefs[2]);
     assert(InterfaceRefs[ConnSoc] == (Expected == STATUS_DEVICE_BUSY));
     assert(InterfaceRefs[ConnGpio] == InterfaceRefs[ConnSoc]);
+    assert(!ScoInterruptLockDepth && !WlanInterruptLockDepth);
+    // KMDF deletes PrepareHardware's interrupt objects after ReleaseHardware.
     ScoInterruptHandle = NULL;
+    WlanInterruptHandle = NULL;
+    WlanConnected = WlanActive = FALSE;
 }
 
 static VOID Relations(BOOLEAN Ready)
@@ -645,6 +771,117 @@ static void TestBtifLifetime(void)
     Release(STATUS_SUCCESS);
 }
 
+static BOOLEAN WlanIsr(VOID)
+{
+    return WlanInterruptConfig.EvtInterruptIsr(WlanInterruptHandle, 0);
+}
+
+/* The WLAN line while WLAN is off: never a WLAN, SCO window or INFRACFG access. */
+static VOID CheckWlanQuiet(VOID)
+{
+    unsigned Reads = WlanMmioReads, Writes = WlanMmioWrites, ScoReads = ScoMmioReads;
+    unsigned ScoWrites = ScoMmioWrites, MaskReads = InfraReads, MaskWrites = InfraWrites;
+    *WLAN_STATUS = 0x80000001U;
+    assert(!WlanIsr());
+    assert(WlanMmioReads == Reads && WlanMmioWrites == Writes && ScoMmioReads == ScoReads &&
+           ScoMmioWrites == ScoWrites && InfraReads == MaskReads && InfraWrites == MaskWrites);
+    assert(*WLAN_STATUS == 0x80000001U);
+    *WLAN_STATUS = 0;
+}
+
+static VOID TestWlanInterrupt(VOID)
+{
+    // A latched or shared GSIV 441 is not the stock level/exclusive line.
+    USHORT SavedFlags = Raw.Descriptors[3].Flags;
+    Raw.Descriptors[3].Flags |= CM_RESOURCE_INTERRUPT_LATCHED;
+    unsigned Creates = WlanInterruptCreates;
+    assert(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR && WlanInterruptCreates == Creates);
+    Release(STATUS_SUCCESS);
+    Raw.Descriptors[3].Flags = SavedFlags;
+    UCHAR SavedShare = Raw.Descriptors[3].ShareDisposition;
+    Raw.Descriptors[3].ShareDisposition = CmResourceShareShared;
+    assert(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR && WlanInterruptCreates == Creates);
+    Release(STATUS_SUCCESS);
+    Raw.Descriptors[3].ShareDisposition = SavedShare;
+
+    // Failing to create the WLAN interrupt fails start before any provider opens.
+    FailWlanInterruptCreate = TRUE;
+    assert(Prepare() == STATUS_INSUFFICIENT_RESOURCES && WlanInterruptCreates == Creates + 1);
+    assert(!Targets[ConnSoc].Created && !Targets[ConnGpio].Created && !DeviceState[0].WlanInterrupt);
+    Release(STATUS_SUCCESS);
+    FailWlanInterruptCreate = FALSE;
+
+    assert(Prepare() == STATUS_SUCCESS && WlanInterruptCreates == Creates + 2);
+    assert(DeviceState[0].WlanInterrupt == WlanInterruptHandle &&
+           WlanInterruptConfig.EvtInterruptIsr == ConnWlanInterrupt);
+    // Before CONN start: no hardware is touched and nothing is claimed.
+    CheckWlanQuiet();
+
+    unsigned Reports = WlanInactiveReports;
+    assert(Enter() == STATUS_SUCCESS && WlanInactiveReports == Reports + 1);
+    // CONN powered, WLAN off. An entry racing the inactive report, or an OS
+    // that ignores it, must still leave WPDMA_INT_STA untouched.
+    WlanActive = TRUE;
+    CheckWlanQuiet();
+    // The SCO line is unaffected by the WLAN line.
+    CheckScoInterrupt();
+
+    // Stock ack once a WLAN function holds driver own (not implemented yet).
+    ConnSetWlanInterruptReady(&DeviceState[0], TRUE);
+    assert(DeviceState[0].WlanInterruptReady && !WlanInterruptLockDepth);
+    unsigned Reads = WlanMmioReads, Writes = WlanMmioWrites;
+    *WLAN_STATUS = 0xa0080013U;
+    assert(WlanIsr() && *WLAN_STATUS == 0 && WlanMmioReads == Reads + 1 && WlanMmioWrites == Writes + 1);
+    // Like mtk_axi_interrupt, an empty status is still claimed.
+    assert(WlanIsr() && *WLAN_STATUS == 0 && WlanMmioReads == Reads + 2 && WlanMmioWrites == Writes + 2);
+    // A dead or absent bus is never written back.
+    *WLAN_STATUS = MAXULONG;
+    assert(!WlanIsr() && *WLAN_STATUS == MAXULONG && WlanMmioWrites == Writes + 2);
+    *WLAN_STATUS = CONN_WLAN_DEAD_SAMPLE;
+    assert(!WlanIsr() && *WLAN_STATUS == CONN_WLAN_DEAD_SAMPLE && WlanMmioWrites == Writes + 2);
+    *WLAN_STATUS = 0x1U;
+    // An unmapped window is never read.
+    DriverState.Hardware.Window = NULL;
+    Reads = WlanMmioReads;
+    assert(!WlanIsr() && WlanMmioReads == Reads && *WLAN_STATUS == 0x1U);
+    DriverState.Hardware.Window = (PUCHAR)Aperture;
+    *WLAN_STATUS = 0;
+    // A live WLAN function keeps its line active across a reconnect.
+    Reports = WlanInactiveReports;
+    assert(PowerCallbacks.EvtDeviceD0EntryPostInterruptsEnabled(&DeviceState[0], WdfPowerDeviceD3) ==
+           STATUS_SUCCESS && WlanInactiveReports == Reports && WlanActive);
+
+    // Leaving D0 clears ready before CONN stops.
+    assert(Exit() == STATUS_SUCCESS && !DeviceState[0].WlanInterruptReady && !DriverState.Hardware.Emi);
+    CheckWlanQuiet();
+    assert(Enter() == STATUS_SUCCESS);
+
+    // Provider loss revokes WLAN access with CONN.
+    unsigned PriorFailures = Failures;
+    WlanActive = TRUE;
+    ConnSetWlanInterruptReady(&DeviceState[0], TRUE);
+    Targets[ConnSoc].Callbacks.EvtIoTargetRemoveComplete(&Targets[ConnSoc]);
+    assert(Failures == PriorFailures + 1 && !DeviceState[0].WlanInterruptReady);
+    CheckWlanQuiet();
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_DEVICE_BUSY);
+
+    // Surprise removal revokes it too, and release drops the handle.
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
+    WlanActive = TRUE;
+    ConnSetWlanInterruptReady(&DeviceState[0], TRUE);
+    PowerCallbacks.EvtDeviceSurpriseRemoval(&DeviceState[0]);
+    assert(!DeviceState[0].WlanInterruptReady);
+    CheckWlanQuiet();
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_DEVICE_BUSY);
+
+    // Orderly stop and release.
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+    assert(InfraMaps == InfraUnmaps);
+}
+
 int main(void)
 {
     UNICODE_STRING Path;
@@ -695,7 +932,13 @@ int main(void)
     unsigned InterruptsBeforeReadyPrepare = ScoInterruptCreates;
     assert(Prepare() == STATUS_SUCCESS);
     assert(ScoInterruptCreates == InterruptsBeforeReadyPrepare + 1 && ScoInterruptHandle);
-    assert(!ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle, 0));
+    // Before CONN start the window is never touched; the infra mask quiets it.
+    unsigned ReadsBeforeStart = ScoMmioReads, WritesBeforeStart = ScoMmioWrites;
+    InfraScoMask = 0;
+    assert(ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle, 0));
+    assert(InfraScoMask == T70_CONN_SCO_IRQ_MASK && ScoMmioReads == ReadsBeforeStart &&
+           ScoMmioWrites == WritesBeforeStart);
+    InfraScoMask = 0;
     assert(PowerCallbacks.EvtDevicePrepareHardware(&DeviceState[1], &Raw, &Raw) == STATUS_DEVICE_BUSY);
     unsigned PriorReleases = Releases;
     assert(PowerCallbacks.EvtDeviceReleaseHardware(&DeviceState[1], &Raw) == STATUS_SUCCESS);
@@ -734,8 +977,14 @@ int main(void)
     Targets[ConnGpio].Callbacks.EvtIoTargetRemoveComplete(&Targets[ConnGpio]);
     assert(Failures == 1 && !Targets[ConnGpio].Open && !DeviceState[0].ScoInterruptReady);
     unsigned ReadsAfterProviderLoss = ScoMmioReads, WritesAfterProviderLoss = ScoMmioWrites;
-    assert(!ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle,0));
+    InfraScoMask = 0;
+    assert(ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle,0));
     assert(ScoMmioReads==ReadsAfterProviderLoss && ScoMmioWrites==WritesAfterProviderLoss);
+    assert(InfraScoMask == T70_CONN_SCO_IRQ_MASK);
+    // Already masked: claimed by readback without another write.
+    unsigned MaskWrites = InfraWrites;
+    assert(ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle,0) && InfraWrites == MaskWrites);
+    InfraScoMask = 0;
     Relations(FALSE);
     assert(Exit() == STATUS_SUCCESS && Stops == PriorStops);
     assert(Enter() == STATUS_DEVICE_NOT_READY);
@@ -753,7 +1002,24 @@ int main(void)
 
     assert(Failures == 1 && Loads == 5 && Frees == 4 && Invalidations == 18);
     TestBtifLifetime();
+    assert(InfraMaps && InfraMaps == InfraUnmaps);
+    // A failed INFRACFG mapping fails PrepareHardware before the ISR exists.
+    unsigned CreatesBeforeMapFailure = ScoInterruptCreates;
+    FailInfraMap = TRUE;
+    assert(Prepare() == STATUS_INSUFFICIENT_RESOURCES && ScoInterruptCreates == CreatesBeforeMapFailure);
+    Release(STATUS_SUCCESS);
+    FailInfraMap = FALSE;
+    assert(InfraMaps == InfraUnmaps && !DeviceState[0].ScoIrqMask && !DeviceState[0].Hardware);
+    // Without the firmware LK consys EMI record CONN never prepares or starts.
+    unsigned ReadsBeforeMissingRecord = EmiHandoffReads, CreatesBeforeMissingRecord = ScoInterruptCreates;
+    FailEmiHandoff = TRUE;
+    assert(Prepare() == STATUS_DEVICE_NOT_READY && EmiHandoffReads == ReadsBeforeMissingRecord + 1 &&
+           ScoInterruptCreates == CreatesBeforeMissingRecord && !DriverState.Hardware.EmiHandoffValid);
+    Release(STATUS_SUCCESS);
+    FailEmiHandoff = FALSE;
+    TestWlanInterrupt();
     DriverCallbacks.EvtDriverUnload(&DriverState);
-    puts("Windows WCN0 KMDF: PnP, power, BTIF rundown and SCO GSIV 439 resource/ISR ACK checks passed");
+    puts("Windows WCN0 KMDF: PnP, power, BTIF rundown, SCO GSIV 439 and WLAN GSIV 441 "
+         "resource/ISR checks passed");
     return 0;
 }

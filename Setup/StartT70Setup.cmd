@@ -40,6 +40,7 @@ for /l %%R in (1,1,60) do (
     if errorlevel 3 goto :Found
     if errorlevel 2 exit /b 2
     if errorlevel 1 exit /b 1
+    call :MountMedia
     ping.exe -n 2 127.0.0.1 >nul 2>&1
 )
 call :Fail "No Windows installation media was found (USB driver not started?)."
@@ -47,6 +48,17 @@ exit /b 1
 
 :Found
 call :Log "Installation media %installMedia%"
+rem Record what the drivers made of the tablet on the stick (T70-devices.txt),
+rem so a missing disk can be read from any PC without typing commands here.
+ping.exe -n 6 127.0.0.1 >nul 2>&1
+call :DumpDevices T70-devices.txt
+rem The internal storage holds Android's partitions (over 100 on the T70, all
+rem GPT basic data), and Windows gives each one a drive letter until none is
+rem left for the EFI partition or for the partitions Setup creates (11-29:
+rem "No free drive letter"). Release the letters of volumes without a file
+rem system Windows can read. This only changes WinPE's in-memory mount table;
+rem nothing is written to any disk, and Setup still lists every partition.
+call :ReleaseLetters
 rem Keep the boot store an existing Windows may already have, to tell later
 rem whether Setup installed anything.
 call :MountEsp
@@ -56,6 +68,8 @@ if defined espMounted mountvol.exe %ESP% /D >nul 2>&1
 rem The media root setup.exe is the in-OS upgrade path (0x80070103-0x40031 in WinPE).
 start "" /wait "%installMedia%\sources\setup.exe" /noreboot
 call :Log "setup.exe returned %errorlevel%"
+rem The disk drivers keep recording after Setup started; save their state again.
+call :DumpDevices T70-devices-after.txt
 
 call :MountEsp
 if errorlevel 2 exit /b 1
@@ -73,11 +87,13 @@ if errorlevel 1 (
     call :Fail "Could not switch on test signing for the new Windows."
     exit /b 1
 )
+rem Every T70 driver in one pass. DISM keeps going past a package it cannot
+rem add, so one such package must not stop the install: the new Windows only
+rem has to have the Setup drivers (storage, USB) to reach its own disk. Those
+rem are added again one by one, and only they can stop the install.
 dism.exe /Image:%target%\ /Add-Driver /Driver:"%T70%\Drivers" /Recurse /English /LogPath:"%T70%\dism-add-driver.log" >>"%LOG%" 2>&1
-if errorlevel 1 (
-    call :Fail "Could not add the T70 drivers to the new Windows."
-    exit /b 1
-)
+if errorlevel 1 call :AddSetupDrivers
+if errorlevel 1 exit /b 1
 reg.exe load HKLM\T70OS "%target%\Windows\System32\config\SOFTWARE" >>"%LOG%" 2>&1
 if errorlevel 1 (
     call :Fail "Could not open the new Windows registry."
@@ -102,8 +118,106 @@ call :SaveLog
 exit /b 0
 
 :Load
-drvload.exe "%T70%\Drivers\%~1" >>"%LOG%" 2>&1
-if errorlevel 1 (call :Log "drvload failed: %~1") else call :Log "loaded %~1"
+rem Once the stick is visible, note each driver on it before loading it and
+rem give the note time to reach the stick, so a stop error names the driver.
+rem A "+" entry is an extension package: it only goes to the driver store, and
+rem the next drvload installs it with its base driver, so the device starts
+rem once with both. Added later, it would restart the running device.
+set "item=%~1"
+set "stage="
+if "%item:~0,1%"=="+" (set "stage=1" & set "item=%item:~1%")
+if not defined progress if defined usbLoaded call :FindProgress 1
+if defined progress (
+    >>"%progress%" echo [%date% %time%] loading %~1
+    ping.exe -n 4 127.0.0.1 >nul 2>&1
+)
+if defined stage goto :Stage
+drvload.exe "%T70%\Drivers\%item%" >>"%LOG%" 2>&1
+if errorlevel 1 (call :Log "drvload failed: %item%") else call :Log "loaded %item%"
+if defined progress >>"%progress%" echo [%date% %time%] done %~1
+if defined progress call :Snapshot
+if /i "%item%"=="MtkUsb\MtkUsb.inf" set "usbLoaded=1"
+if not defined progress if /i "%item%"=="MtkUsb\MtkUsb.inf" call :FindProgress 15
+exit /b 0
+
+:Stage
+pnputil.exe /add-driver "%T70%\Drivers\%item%" >>"%LOG%" 2>&1
+if errorlevel 1 (call :Log "pnputil could not stage %item%") else call :Log "staged %item%"
+if defined progress >>"%progress%" echo [%date% %time%] done %~1
+exit /b 0
+
+:FindProgress
+rem The stick appears a few seconds after the USB driver; from then on keep
+rem the step log on it (T70-progress.txt). Right after the USB driver this
+rem waits up to the given number of rounds; before each later step it looks once.
+set "progressDrive="
+for /l %%R in (1,1,%~1) do if not defined progressDrive (
+    for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if not defined progressDrive if exist "%%D:\sources\setup.exe" if exist "%%D:\bootmgr.efi" set "progressDrive=%%D:"
+    if not defined progressDrive ping.exe -n 2 127.0.0.1 >nul 2>&1
+)
+if not defined progressDrive exit /b 0
+set "progress=%progressDrive%\T70-progress.txt"
+copy /y "%LOG%" "%progress%" >nul 2>&1
+call :Snapshot
+exit /b 0
+
+:Snapshot
+rem The UFS adapter, its records and the disks after each step, so the step
+rem that brings the UFS disk or takes it away again is on the stick.
+rem Collected on X: and appended to the stick in one write: every small write
+rem to the stick is a slow USB round trip.
+ping.exe -n 3 127.0.0.1 >nul 2>&1
+set "SNAP=%T70%\snapshot.txt"
+>"%SNAP%" echo ---- UFS device
+pnputil.exe /enum-devices /deviceid "ACPI\HANA678B" /stack >>"%SNAP%" 2>&1
+reg.exe query HKLM\SYSTEM\CurrentControlSet\Services\MtkUfs\Parameters\Device >>"%SNAP%" 2>&1
+>>"%SNAP%" echo ---- Disks
+pnputil.exe /enum-devices /class DiskDrive /connected >>"%SNAP%" 2>&1
+>>"%SNAP%" echo ----
+type "%SNAP%" >>"%progress%"
+exit /b 0
+
+:DumpDevices
+rem Written on X: first and copied to the stick once (see :Snapshot).
+set "DIAG=%T70%\%~1"
+>"%DIAG%" echo T70 device state %date% %time%
+>>"%DIAG%" echo ==== Connected devices
+pnputil.exe /enum-devices /connected /drivers /resources >>"%DIAG%" 2>&1
+>>"%DIAG%" echo ==== Devices with a problem
+pnputil.exe /enum-devices /problem >>"%DIAG%" 2>&1
+>>"%DIAG%" echo ==== UFS device stack (MtkUfs with the MtkUfsPower filter)
+pnputil.exe /enum-devices /deviceid "ACPI\HANA678B" /stack /drivers >>"%DIAG%" 2>&1
+>>"%DIAG%" echo ==== MtkUfs adapter record
+reg.exe query HKLM\SYSTEM\CurrentControlSet\Services\MtkUfs /s >>"%DIAG%" 2>&1
+>>"%DIAG%" echo ==== MtkSd slot record
+reg.exe query HKLM\SYSTEM\CurrentControlSet\Services\MtkSd /s >>"%DIAG%" 2>&1
+>>"%DIAG%" echo ==== Disks
+>"%T70%\listdisk.txt" echo list disk
+diskpart.exe /s "%T70%\listdisk.txt" >>"%DIAG%" 2>&1
+copy /y "%DIAG%" "%installMedia%\%~1" >nul 2>&1
+call :Log "Device state saved to %installMedia%\%~1"
+copy /y "%LOG%" "%installMedia%\T70-setup.log" >nul 2>&1
+exit /b 0
+
+:AddSetupDrivers
+call :Log "DISM could not add every T70 driver (see T70-dism.log); adding the Setup drivers one by one."
+set "addFailed="
+for /f "usebackq eol=; delims=" %%I in ("%T70%\Drivers\order.txt") do call :AddOne "%%I"
+if defined addFailed (
+    call :Fail "Could not add the T70 storage and USB drivers to the new Windows."
+    exit /b 1
+)
+call :Log "The Setup drivers are in the new Windows; the drivers DISM refused are named in T70-dism.log."
+exit /b 0
+
+:AddOne
+set "item=%~1"
+if "%item:~0,1%"=="+" set "item=%item:~1%"
+dism.exe /Image:%target%\ /Add-Driver /Driver:"%T70%\Drivers\%item%" /English /LogPath:"%T70%\dism-add-driver.log" >>"%LOG%" 2>&1
+if errorlevel 1 (
+    set "addFailed=1"
+    call :Log "DISM could not add %item%"
+) else call :Log "added %item%"
 exit /b 0
 
 :Probe
@@ -141,6 +255,54 @@ exit /b 0
 :NoteLetter
 set "entry=%~1"
 if "%entry:~1,2%"==":\" if "%entry:~3%"=="" set "used_%entry:~0,1%=1"
+exit /b 0
+
+:ReleaseLetters
+for %%L in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do set "used_%%L="
+for /f "tokens=1" %%V in ('mountvol.exe') do call :NoteLetter "%%V"
+set "released=0"
+set "kept="
+for %%L in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if defined used_%%L call :ReleaseLetter %%L:
+if not "%released%"=="0" call :Log "Released %released% drive letters of volumes without a readable file system; kept:%kept%"
+exit /b 0
+
+:MountMedia
+rem A stick that appears after the internal storage finds every letter taken
+rem by Android's partitions and gets none (the virtual-PC test with a disk of
+rem 61 partitions: "No Windows installation media"). Free the letters of
+rem volumes without a readable file system, then give a letter to a volume
+rem that has none and holds sources\setup.exe.
+call :ReleaseLetters
+set "vol="
+for /f "tokens=1" %%V in ('mountvol.exe') do call :MediaVolume "%%V"
+exit /b 0
+
+:MediaVolume
+rem mountvol lists each \\?\Volume{...}\ followed by its mount points, or by
+rem "*** ... ***" (localized text) when it has none.
+set "entry=%~1"
+if "%entry:~0,10%"=="\\?\Volume" (set "vol=%entry%" & exit /b 0)
+if not defined vol exit /b 0
+set "candidate=%vol%"
+set "vol="
+if not "%entry%"=="***" exit /b 0
+dir /b /a-d "%candidate%sources\setup.exe" >nul 2>&1 || exit /b 0
+for %%L in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do set "used_%%L="
+for /f "tokens=1" %%W in ('mountvol.exe') do call :NoteLetter "%%W"
+set "free="
+for %%L in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if not defined free if not defined used_%%L set "free=%%L:"
+if not defined free exit /b 0
+mountvol.exe %free% %candidate% >>"%LOG%" 2>&1
+if errorlevel 1 (call :Log "Could not mount %candidate% on %free%") else call :Log "Installation files on %candidate%, mounted on %free%"
+exit /b 0
+
+:ReleaseLetter
+if /i "%~1"=="%SystemDrive%" exit /b 0
+if /i "%~1"=="%installMedia%" (set "kept=%kept% %~1" & exit /b 0)
+if exist "%~1\" (set "kept=%kept% %~1" & exit /b 0)
+mountvol.exe %~1 /D >>"%LOG%" 2>&1
+if errorlevel 1 (set "kept=%kept% %~1" & exit /b 0)
+set /a released+=1
 exit /b 0
 
 :MountEsp

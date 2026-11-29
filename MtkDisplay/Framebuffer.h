@@ -26,6 +26,9 @@ int MtkFbPresent(void *dst, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
     const void *src, uint32_t sw, uint32_t sh, uint32_t sp, size_t sn,
     unsigned rotation, const MTK_FB_MOVE *moves, uint32_t nm,
     const MTK_FB_RECT *rects, uint32_t nr);
+/* Device-memory-safe zero fill: aligned 32/64-bit volatile stores only.
+   dst must be 4-byte aligned and n a multiple of 4; returns 0 otherwise. */
+int MtkFbClear(void *dst, size_t n);
 int MtkFbWrite(void *dst, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
     const void *src, uint32_t sw, uint32_t sh, uint32_t sp, size_t sn,
     int32_t x, int32_t y);

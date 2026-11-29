@@ -135,3 +135,33 @@ MALI_RESULT MtkMaliMemoryUpdateTable(MALI_WDK_MEMORY *M, MALI_WDDM_BRIDGE *Bridg
     if(R) return R;
     return MtkMaliWddmUpdatePageTable(Bridge, Build);
 }
+C_ASSERT(FIELD_OFFSET(MALI_WDK_PAGE_WINDOW, Pfn)==sizeof(MDL));
+NTSTATUS MtkMaliMemoryMapPage(void *Context, uint64_t Physical, uint32_t Flags, void **Cpu) {
+    MALI_WDK_PAGE_IO *Io=Context;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Io || !Cpu ||
+       (Flags & ~(MALI_WDK_PAGE_DEVICE_WROTE|MALI_WDK_PAGE_UNCACHED)) ||
+       !Physical || (Physical & 4095u) || Physical>=MALI_JM_PA_LIMIT) return STATUS_INVALID_PARAMETER;
+    MALI_WDK_PAGE_WINDOW *W=!Io->Window[0].Cpu ? &Io->Window[0] : !Io->Window[1].Cpu ? &Io->Window[1] : 0;
+    if(!W) return STATUS_DEVICE_BUSY;
+    /* One resident OS page: the MDL describes it only for this mapping. */
+    MmInitializeMdl(&W->Mdl, 0, PAGE_SIZE);
+    W->Mdl.MdlFlags|=MDL_PAGES_LOCKED;
+    MmGetMdlPfnArray(&W->Mdl)[0]=(PFN_NUMBER)(Physical>>PAGE_SHIFT);
+    W->Cached=!(Flags & MALI_WDK_PAGE_UNCACHED);
+    void *Va=MmMapLockedPagesSpecifyCache(&W->Mdl, KernelMode, W->Cached ? MmCached : MmNonCached, 0, FALSE,
+                                          NormalPagePriority|MdlMappingNoExecute);
+    if(!Va) return STATUS_INSUFFICIENT_RESOURCES;
+    /* The non-coherent GPU may have written the page: drop stale CPU lines. */
+    if(W->Cached && (Flags & MALI_WDK_PAGE_DEVICE_WROTE)) KeFlushIoBuffers(&W->Mdl, TRUE, TRUE);
+    W->Cpu=Va; *Cpu=Va; return STATUS_SUCCESS;
+}
+void MtkMaliMemoryUnmapPage(void *Context, void *Cpu, BOOLEAN CpuWrote) {
+    MALI_WDK_PAGE_IO *Io=Context;
+    if(!Io || !Cpu) return;
+    for(uint32_t I=0; I<2; I++) if(Io->Window[I].Cpu==Cpu) {
+        MALI_WDK_PAGE_WINDOW *W=&Io->Window[I];
+        /* The GPU reads memory, not the CPU cache: clean before releasing. */
+        if(W->Cached && CpuWrote) KeFlushIoBuffers(&W->Mdl, FALSE, TRUE);
+        CompleteStores(); MmUnmapLockedPages(Cpu, &W->Mdl); W->Cpu=0; return;
+    }
+}

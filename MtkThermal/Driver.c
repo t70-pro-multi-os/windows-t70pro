@@ -28,9 +28,12 @@
 #define THERMAL_POLL_100NS 1000000ULL
 C_ASSERT(T70_SOC_SENSOR_COUNT == MTK_LVTS_SENSOR_COUNT);
 
+/* The INFRACFG_AO gate words belong to the MFG0 page. NTC0 does not claim
+ * them; \_SB.NTC0.CKST returns them instead (DWORD 0 = +0x94 bank 1 with the
+ * AUXADC gate, DWORD 1 = +0x90 bank 0 with the LVTS gate, both bit 10). */
 typedef enum {
-    AdcRegisters, ClockStatus, Calibration, LvtsRegisters, LvtsClockStatus,
-    LvtsCalibration, LvtsRcCalibration, ResourceCount
+    AdcRegisters, Calibration, LvtsRegisters, LvtsCalibration, LvtsRcCalibration,
+    ResourceCount
 } NTC_RESOURCE;
 #define NTC_RESOURCE_COUNT (Calibration + 1)
 static const struct {
@@ -39,15 +42,17 @@ static const struct {
     USHORT Access;
 } NtcResources[ResourceCount] = {
     {0x11001000, 0x1000, CM_RESOURCE_MEMORY_READ_WRITE},
-    {0x10001094, 4, CM_RESOURCE_MEMORY_READ_ONLY},
     {0x11c10198, 4, CM_RESOURCE_MEMORY_READ_ONLY},
     {0x1100b000, 0x1000, CM_RESOURCE_MEMORY_READ_ONLY},
-    {0x10001090, 4, CM_RESOURCE_MEMORY_READ_ONLY},
     {0x11c101b4, 0x2c, CM_RESOURCE_MEMORY_READ_ONLY},
     {0x11c102f8, 8, CM_RESOURCE_MEMORY_READ_ONLY},
 };
+#define NTC_GATE_BYTES 8u
+C_ASSERT(FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + NTC_GATE_BYTES >=
+         sizeof(ACPI_EVAL_OUTPUT_BUFFER));
 
 typedef struct {
+    WDFDEVICE Handle;
     PULONG Region[ResourceCount];
     LONG Gain;
     LONG Offset;
@@ -78,9 +83,47 @@ EVT_WDF_DEVICE_D0_EXIT NtcD0Exit;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL NtcIoControl;
 EVT_WDF_TIMER NtcThermalPoll;
 
+/* Evaluate CKST on this device's ACPI stack. Only callable at PASSIVE_LEVEL;
+ * any IRQL, transport or format failure is reported as an error, which every
+ * caller treats as "clock gated / not ready". */
+static NTSTATUS NtcReadGates(const NTC_DEVICE *Device, PULONG AuxadcStatus, PULONG LvtsStatus) {
+    ACPI_EVAL_INPUT_BUFFER Input = {0};
+    union {
+        ACPI_EVAL_OUTPUT_BUFFER Header;
+        UCHAR Bytes[FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + NTC_GATE_BYTES];
+    } Output = {0};
+    WDF_MEMORY_DESCRIPTOR InputMemory, OutputMemory;
+    WDF_REQUEST_SEND_OPTIONS Options;
+    ULONG_PTR Returned = 0;
+    const UCHAR *Data;
+    NTSTATUS Status;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Device->Handle) return STATUS_INVALID_DEVICE_STATE;
+    Input.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    Input.MethodName[0] = 'C'; Input.MethodName[1] = 'K';
+    Input.MethodName[2] = 'S'; Input.MethodName[3] = 'T';
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&InputMemory, &Input, sizeof(Input));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&OutputMemory, &Output, sizeof(Output));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options, WDF_REL_TIMEOUT_IN_SEC(1));
+    Status = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device->Handle), NULL,
+        IOCTL_ACPI_EVAL_METHOD, &InputMemory, &OutputMemory, &Options, &Returned);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Returned != sizeof(Output) || Output.Header.Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
+        Output.Header.Length != sizeof(Output) || Output.Header.Count != 1 ||
+        Output.Header.Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
+        Output.Header.Argument[0].DataLength != NTC_GATE_BYTES)
+        return STATUS_DEVICE_DATA_ERROR;
+    Data = Output.Header.Argument[0].Data;
+    *AuxadcStatus = (ULONG)Data[0] | ((ULONG)Data[1] << 8) | ((ULONG)Data[2] << 16) | ((ULONG)Data[3] << 24);
+    *LvtsStatus = (ULONG)Data[4] | ((ULONG)Data[5] << 8) | ((ULONG)Data[6] << 16) | ((ULONG)Data[7] << 24);
+    return STATUS_SUCCESS;
+}
+
 static BOOLEAN NtcClockReady(const NTC_DEVICE *Device) {
-    return Device->Region[ClockStatus] &&
-        !(READ_REGISTER_ULONG(Device->Region[ClockStatus]) & AUXADC_GATE);
+    ULONG Auxadc, Lvts;
+    return NT_SUCCESS(NtcReadGates(Device, &Auxadc, &Lvts)) &&
+        Auxadc != MAXULONG && !(Auxadc & AUXADC_GATE);
 }
 
 static VOID NtcDelayMs(VOID) {
@@ -104,10 +147,11 @@ static VOID NtcUnmap(NTC_DEVICE *Device) {
 }
 
 static BOOLEAN NtcResourceMatches(PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor, ULONG Index, ULONG Length) {
+    // Only the writability bits are contractual; ACPI may add other memory flags.
     return Descriptor && Descriptor->Type == CmResourceTypeMemory &&
         Descriptor->u.Memory.Start.QuadPart == NtcResources[Index].Address &&
         Descriptor->u.Memory.Length == Length &&
-        Descriptor->Flags == NtcResources[Index].Access;
+        (Descriptor->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == NtcResources[Index].Access;
 }
 
 NTSTATUS NtcPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated) {
@@ -128,6 +172,7 @@ NTSTATUS NtcPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
             return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
+    Device->Handle = Handle;
     Device->LegacyLvts = LegacyLvts;
     for (ULONG Index = 0; Index < Count; Index++) {
         PHYSICAL_ADDRESS Address;
@@ -162,10 +207,12 @@ NTSTATUS NtcRelease(WDFDEVICE Handle, WDFCMRESLIST Translated) {
 }
 
 static VOID LvtsRestoreClock(WDFDEVICE Handle, const NTC_DEVICE *Device) {
+    ULONG Auxadc, Clock;
     if (!Device->Region[LvtsRcCalibration]) return;
 
-    ULONG Clock = READ_REGISTER_ULONG(Device->Region[LvtsClockStatus]);
-    if (Clock == MAXULONG || !(Clock & LVTS_GATE)) return;
+    // An unreadable gate is left alone; LvtsRead then reports not ready.
+    if (!NT_SUCCESS(NtcReadGates(Device, &Auxadc, &Clock)) ||
+        Clock == MAXULONG || !(Clock & LVTS_GATE)) return;
 
     ACPI_EVAL_INPUT_BUFFER Input = {0};
     WDF_MEMORY_DESCRIPTOR Buffer;
@@ -188,7 +235,7 @@ NTSTATUS NtcD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Previous) {
     ULONG Fuse, Value;
     UNREFERENCED_PARAMETER(Previous);
 
-    /* ACPI owns the clock. Confirm it before touching the ADC. */
+    /* ACPI owns the clock. Confirm it (CKST) before touching the ADC. */
     if (!Device->Region[AdcRegisters] || !Device->Region[Calibration] || !NtcClockReady(Device))
         return STATUS_DEVICE_NOT_READY;
     Fuse = READ_REGISTER_ULONG(Device->Region[Calibration]);
@@ -296,10 +343,13 @@ static NTSTATUS NtcRead(NTC_DEVICE *Device, ULONG Channel, T70_NTC_READING *Read
 }
 
 static BOOLEAN LvtsClockReady(const NTC_DEVICE *Device) {
-    return Device->Region[LvtsClockStatus] &&
-        !(READ_REGISTER_ULONG(Device->Region[LvtsClockStatus]) & LVTS_GATE);
+    ULONG Auxadc, Lvts;
+    return Device->Region[LvtsRegisters] && NT_SUCCESS(NtcReadGates(Device, &Auxadc, &Lvts)) &&
+        Lvts != MAXULONG && !(Lvts & LVTS_GATE);
 }
 
+/* The caller confirmed the LVTS gate open; this re-checks it after the sample
+ * and before any further bank read, so a closing gate stops MMIO. */
 static NTSTATUS LvtsSample(NTC_DEVICE *Device, ULONG Index, const MTK_LVTS_CALIBRATION *Trim,
                            T70_NTC_READING *Reading) {
     PULONG Bank = Device->Region[LvtsRegisters] +
@@ -310,7 +360,6 @@ static NTSTATUS LvtsSample(NTC_DEVICE *Device, ULONG Index, const MTK_LVTS_CALIB
     int MilliCelsius;
     unsigned int DeciKelvin;
 
-    if (!LvtsClockReady(Device)) return STATUS_DEVICE_NOT_READY;
     Monitor = READ_REGISTER_ULONG(Bank);
     if (Monitor == MAXULONG || (Monitor & (LVTS_MON_ENABLE | (1u << Slot))) !=
             (LVTS_MON_ENABLE | (1u << Slot)) ||

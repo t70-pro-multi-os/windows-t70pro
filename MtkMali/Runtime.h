@@ -20,6 +20,7 @@ typedef struct {
     MALI_PREPARE_SERVICE Prepare;
     MALI_RESIDENCY Residency;
     MALI_DDI_WORKER Worker;
+    MALI_WDK_PAGE_IO PageWindows; /* CPU paging operations (Ddi PageIo) */
     uint32_t Stages,Suspended;
     NTSTATUS StartStatus,CleanupStatus,PowerStatus,PowerCleanupStatus;
 } MALI_RUNTIME;

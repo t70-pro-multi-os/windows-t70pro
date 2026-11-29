@@ -11,7 +11,7 @@ static ULONG Ram[2048];
 ULONG READ_REGISTER_ULONG(volatile ULONG *P){C(P>=Ram && P<Ram+2048);++Reads;return *P;}
 void WRITE_REGISTER_ULONG(volatile ULONG *P,ULONG V){C(P>=Ram && P<Ram+2048);++Writes;*P=V;}
 int main(void){
- T70_AFE_MAPPED_IO M={0x11210000,Ram,sizeof Ram};uint32_t V;
+ T70_AFE_MAPPED_IO M={0x11210000,Ram,sizeof Ram,0};uint32_t V;
  for(uint32_t O=0;O<0x2000;O+=4){
  C(!T70AfeMappedWrite32(&M,O,~O));V=0;C(!T70AfeMappedRead32(&M,O,&V));C(V==~O);
  }
@@ -30,6 +30,14 @@ int main(void){
  C(T70AfeMappedRead32(&M,0,&Ram[0])!=0);
  C(T70AfeMappedRead32(&M,0,(uint32_t *)(void *)&M)!=0);
  C(R==Reads && W==Writes && V==0x1234);
+ /* Closed access gate (power domain not verified): no register access at all,
+  * DEVICE_NOT_READY for every valid offset; reopening restores normal access. */
+ M.AccessClosed=1;
+ for(uint32_t O=0;O<0x2000;O+=4){
+  V=0x1234;C(T70AfeMappedRead32(&M,O,&V)==STATUS_DEVICE_NOT_READY);C(T70AfeMappedWrite32(&M,O,7)==STATUS_DEVICE_NOT_READY);
+ }
+ C(R==Reads && W==Writes && V==0x1234);
+ M.AccessClosed=0;Ram[1]=0x55;C(!T70AfeMappedRead32(&M,4,&V) && V==0x55 && Reads==R+1);
  /* Actual configure calls linked to the adapter, using mock primitives only. */
  T70_AFE_PREPARED P;C(T70AfeDl1Prepare(48000,T70AfeS16Le,2,0x100000000ULL,512,256,&P));
  T70_AFE_FORMAT_IO Io={&M,T70AfeMappedRead32,T70AfeMappedWrite32};

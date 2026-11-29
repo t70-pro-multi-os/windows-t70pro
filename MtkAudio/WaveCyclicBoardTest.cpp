@@ -90,6 +90,39 @@ int main(){
   assert(T70WaveCyclicBoardOpen(&B,Pdo,Pdo,(PIRP)(uintptr_t)1,&Parent,nullptr,&R,Provider,K)==STATUS_DEVICE_NOT_READY);
   assert(Claims==1&&Releases==1&&!Maps&&!Unmaps&&!B.DomainHeld&&Parent.Refs==1&&R.Refs==1);
  }
+ // AFE power hooks: on after the lease, before PortCls/IRQ; off after IRQ
+ // disconnect and stream detach, before the unmap. Off follows a failed on.
+ {
+  static unsigned Ons,Offs;static NTSTATUS OnStatus,OffStatus;static T70_WAVECYCLIC_BOARD *Current;
+  auto K=C;
+  K.PowerOn=[](void *,T70_AFE_MAPPED_IO *M)->NTSTATUS{
+   assert(M==&Current->Mapping.Mapping&&M->VirtualBase==Registers&&Current->Lease&&!Current->Port.Attempted&&!Current->Irq.Initialized);
+   ++Ons;return OnStatus;};
+  K.PowerOff=[](void *,T70_AFE_MAPPED_IO *M)->NTSTATUS{
+   assert(M==&Current->Mapping.Mapping&&Current->Lease&&!Current->Port.Port&&!Current->Irq.Owner.Interrupt&&Unmaps==0);
+   ++Offs;return OffStatus;};
+  for(unsigned Case=0;Case<4;Case++){
+   T70_WAVECYCLIC_BOARD B={};Current=&B;Maps=Unmaps=Claims=Releases=Detaches=Ons=Offs=0;
+   ClaimStatus=DetachStatus=DomainReleaseStatus=PortStatus=DrainStatus=ConnectStatus=0;MapFail=QiFail=Fire=Partial=false;
+   OnStatus=OffStatus=0;std::memset(Registers,0,sizeof Registers);Registers[0x3b4/4]=1;
+   if(Case==1)OnStatus=STATUS_DEVICE_NOT_READY;
+   if(Case==2)PortStatus=STATUS_NOT_SUPPORTED;
+   if(Case==3)OffStatus=STATUS_DEVICE_NOT_READY;
+   auto S=T70WaveCyclicBoardOpen(&B,Pdo,Pdo,(PIRP)(uintptr_t)1,&Parent,nullptr,&R,Provider,K);
+   if(Case==0||Case==3){
+    assert(S==0&&B.Started&&B.Powered&&Ons==1&&!Offs);
+    if(Case==3){assert(T70WaveCyclicBoardClose(&B)==STATUS_DEVICE_NOT_READY&&B.Powered&&B.Lease&&!Unmaps&&Offs==1);OffStatus=0;}
+    assert(T70WaveCyclicBoardClose(&B)==0&&!B.Powered&&Unmaps==1&&Offs==(Case==3?2u:1u));
+   }else{
+    assert(S!=0&&Ons==1&&Offs==1&&!B.Powered&&Unmaps==1&&!B.DomainHeld);
+    if(Case==1)assert(S==STATUS_DEVICE_NOT_READY&&!B.Port.Attempted);
+   }
+   assert(!B.Parent&&Parent.Refs==1&&R.Refs==1&&Maps==Unmaps);
+  }
+  T70_WAVECYCLIC_BOARD B={};K.PowerOff=nullptr;Maps=Claims=0;
+  assert(T70WaveCyclicBoardOpen(&B,Pdo,Pdo,(PIRP)(uintptr_t)1,&Parent,nullptr,&R,Provider,K)==STATUS_INVALID_PARAMETER);
+  assert(!Maps&&!Claims&&!B.Attempted);
+ }
  for(auto W:Waits)delete W;
  puts("WaveCyclic board: real resource validation, mapped IRQ/recovery initialization and staged failure cleanup passed");
 }

@@ -99,25 +99,24 @@ static unsigned OffsetOf(const void *P,const void *Base,unsigned Length) {
   return (unsigned)((ULONG_PTR)P-(ULONG_PTR)Base);
 }
 UCHAR TestRead8(PUCHAR P) { CHECK(P==Registers); return *P; }
-/* The shipped mt6983_compat uses 32-bit controller MMIO, 8-bit FIFO. */
-USHORT TestRead16(PUSHORT P) { CHECK(0); return 0; }
-ULONG TestRead32(PULONG P) {
-  if ((ULONG_PTR)P>=(ULONG_PTR)Registers && (ULONG_PTR)P<(ULONG_PTR)Registers+sizeof(Registers)) {
-    unsigned Off=OffsetOf(P,Registers,sizeof(Registers));
-    if (Off==8 || Off==12) CHECK(IrqDepth==1);
-  } else OffsetOf(P,DmaRegisters,sizeof(DmaRegisters));
+/* The shipped i2c-mt65xx.c uses 16-bit controller MMIO, an 8-bit FIFO and
+ * 32-bit APDMA registers. */
+USHORT TestRead16(PUSHORT P) {
+  unsigned Off=OffsetOf(P,Registers,sizeof(Registers));
+  CHECK(!(Off&1));
+  if (Off==8 || Off==12) CHECK(IrqDepth==1);
   return *P;
 }
+ULONG TestRead32(PULONG P) { OffsetOf(P,DmaRegisters,sizeof(DmaRegisters)); return *P; }
 VOID TestWrite8(PUCHAR P,UCHAR V) { CHECK(P==Registers); *P=V; }
-VOID TestWrite16(PUSHORT P,USHORT V) { CHECK(0); }
-VOID TestWrite32(PULONG P,ULONG V) {
-  if ((ULONG_PTR)P>=(ULONG_PTR)Registers && (ULONG_PTR)P<(ULONG_PTR)Registers+sizeof(Registers)) {
-    unsigned Off=OffsetOf(P,Registers,sizeof(Registers));
-    if (Off==8 || Off==12) CHECK(IrqDepth==1);
-    if (Off==12) { *P&=~V; return; }
-  } else OffsetOf(P,DmaRegisters,sizeof(DmaRegisters));
+VOID TestWrite16(PUSHORT P,USHORT V) {
+  unsigned Off=OffsetOf(P,Registers,sizeof(Registers));
+  CHECK(!(Off&1));
+  if (Off==8 || Off==12) CHECK(IrqDepth==1);
+  if (Off==12) { *P&=~V; return; }
   *P=V;
 }
+VOID TestWrite32(PULONG P,ULONG V) { OffsetOf(P,DmaRegisters,sizeof(DmaRegisters)); *P=V; }
 PVOID TestMap(PHYSICAL_ADDRESS Address,SIZE_T Length,ULONG Flags) {
   Maps++; CHECK(Maps<=2 && Length==(Maps==1?0x1000:0x80));
   CHECK(Address.QuadPart==TranslatedResources[Maps-1].u.Memory.Start.QuadPart && Flags==(PAGE_READWRITE|PAGE_NOCACHE));
@@ -165,7 +164,7 @@ MI_STATUS MiTransfer(MI_CONTROLLER *C,unsigned Address,const MI_U8 *TxData,MI_U3
     CHECK(R.Wake==&D.TransferEvent && !D.TransferEvent.Header.SignalState);
     if (UseWait==2) {
       /* IRQ between the owner's status check and its wait must stay signalled. */
-      WriteRegister(&D,0,8,4,15); *(ULONG *)(Registers+12)=1;
+      WriteRegister(&D,0,8,2,15); *(ULONG *)(Registers+12)=1;
       CHECK(Fire() && D.TransferEvent.Header.SignalState==1);
     }
     WaitForEvent(&D,9000); /* The production hook caps this to 5 ms. */
@@ -511,12 +510,12 @@ int TestMain(void) {
   CHECK(D.TransferEvent.Header.SignalState==1 && !Fire());
   WaitForEvent(&D,0); CHECK(!Waits);
   WaitForEvent(&D,100); CHECK(Waits==1 && !D.TransferEvent.Header.SignalState);
-  WriteRegister(&D,0,12,4,3); CHECK(!ReadRegister(&D,0,12,4));
+  WriteRegister(&D,0,12,2,3); CHECK(!ReadRegister(&D,0,12,2));
   CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_INVALID_DEVICE_STATE && InitializeCalls==1);
   CHECK(LiveClockCalls==1);
   CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !D.Active && StopCalls==1);
   IrqDepth++; CHECK(InterruptDisable((WDFINTERRUPT)7,(WDFDEVICE)1)==STATUS_SUCCESS); IrqDepth--;
-  CHECK(!D.IrqOnline && !Fire()); WriteRegister(&D,0,8,4,15); CHECK(!*(ULONG *)(Registers+8));
+  CHECK(!D.IrqOnline && !Fire()); WriteRegister(&D,0,8,2,15); CHECK(!*(ULONG *)(Registers+8));
   CHECK(RELEASE()==STATUS_SUCCESS && Deleted==3 && Unmaps==2 && !D.Core.Io.Read && !References);
   Maps=Deleted=0;
   CHECK(PREPARE()==STATUS_SUCCESS && Maps==2 && IrqCreates==2);

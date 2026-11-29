@@ -25,6 +25,7 @@ NTSTATUS T70WaveCyclicBoardClose(T70_WAVECYCLIC_BOARD *O){
  if(O->BeforeIrqClose){S=Exact(O->BeforeIrqClose(O->StreamOwner));if(S)goto Done;O->BeforeIrqClose=nullptr;O->StreamOwner=nullptr;}
  if(O->Irq.Initialized){S=T70AfeIrqRecoveryClose(&O->Irq,C.DrainService,C.Context);if(S)goto Done;}
  S=T70WaveCyclicPortClose(&O->Port,C.DetachStreams,C.Context);if(S)goto Done;
+ if(O->Powered){S=C.PowerOff?Exact(C.PowerOff(C.Context,&O->Mapping.Mapping)):STATUS_SUCCESS;if(S)goto Done;O->Powered=false;}
  if(O->Lease){S=T70AfeMappingEnd(&O->Mapping);if(S)goto Done;O->Lease=false;}
  S=T70AfeMappingRelease(&O->Mapping);if(S)goto Done;
  if(O->DomainHeld){S=Exact(C.ReleaseDomain(C.Context));if(S)goto Done;O->DomainHeld=false;}
@@ -37,7 +38,7 @@ NTSTATUS T70WaveCyclicBoardOpen(T70_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT Device,PD
  PIRP Irp,PUNKNOWN Parent,PUNKNOWN Adapter,PRESOURCELIST Resources,
  const T70_WAVECYCLIC_MINIPORT_PROVIDER &Provider,const T70_WAVECYCLIC_BOARD_CONTRACT &C){
  if(!O||!Device||!Pdo||!Irp||!Parent||!Resources||!C.ClaimDomain||!C.ReleaseDomain||
-    !C.DrainService||!C.DetachStreams||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    !C.DrainService||!C.DetachStreams||(C.PowerOn&&!C.PowerOff)||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->Attempted||O->Parent)return STATUS_INVALID_DEVICE_STATE;
  if(Resources->NumberOfEntriesOfType(CmResourceTypeMemory)!=1||
     Resources->NumberOfEntriesOfType(CmResourceTypeInterrupt)!=1)return STATUS_DEVICE_DATA_ERROR;
@@ -61,6 +62,7 @@ NTSTATUS T70WaveCyclicBoardOpen(T70_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT Device,PD
  if(C.AccessReady){S=Exact(C.AccessReady(C.Context));if(S)goto Failed;}
  S=T70AfeMappingAcquire(&O->Mapping,(uint64_t)M->u.Memory.Start.QuadPart,M->u.Memory.Length);if(S)goto Failed;
  S=T70AfeMappingBegin(&O->Mapping);if(S)goto Failed;O->Lease=true;
+ if(C.PowerOn){O->Powered=true;S=Exact(C.PowerOn(C.Context,&O->Mapping.Mapping));if(S)goto Failed;}
  S=T70WaveCyclicPortOpen(&O->Port,Device,Irp,Parent,Adapter,Resources,Provider,C.DetachStreams,C.Context);
  if(S&&O->Port.Miniport&&O->Port.CleanupStatus!=0){
   O->StartStatus=S;O->CleanupStatus=O->Port.CleanupStatus;return S;

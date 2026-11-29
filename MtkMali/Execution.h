@@ -49,6 +49,11 @@ MALI_RESULT MaliExecInitialize(MALI_EXECUTION *Queue, MALI_JM *Core, uint64_t Ti
 MALI_RESULT MaliExecCreateContext(MALI_EXECUTION *Queue, uint64_t Owner, uint64_t *Context);
 MALI_RESULT MaliExecDestroyContext(MALI_EXECUTION *Queue, uint64_t Context);
 MALI_RESULT MaliExecSetRoot(MALI_EXECUTION *Queue, uint64_t Context, uint64_t Root);
+/* A CPU-only packet (a WDDM paging buffer whose operations the KMD already
+   performed when it was built). It has no JM stage, root or DMA range, keeps
+   the node's FIFO order and completes, with a real notification, as soon as
+   it reaches the head of the queue behind every earlier hardware packet. */
+MALI_RESULT MaliExecSubmitNull(MALI_EXECUTION *Queue, uint64_t Context, uint32_t Fence);
 MALI_RESULT MaliExecSubmit(MALI_EXECUTION *Queue, uint64_t Context, uint32_t Fence,
                           uint64_t DmaVa, uint32_t DmaBytes, const MALI_EXEC_PACKET *Packet,
                           uint32_t PrivateBytes);
@@ -69,4 +74,7 @@ MALI_RESULT MaliExecAcknowledge(MALI_EXECUTION *Queue, const MALI_EXEC_EVENT *Ev
 MALI_RESULT MaliExecReset(MALI_EXECUTION *Queue, uint32_t *LastAbortedFence);
 MALI_RESULT MaliExecFlush(MALI_EXECUTION *Queue, uint64_t Root, uint64_t Start, uint64_t Size);
 int MaliExecContextBusy(const MALI_EXECUTION *Queue, uint64_t Context);
+/* 1 while a hardware (JM) packet of a context with this owner (any owner for
+   0) is queued or not yet acknowledged; CPU-only packets never walk tables. */
+int MaliExecOwnerBusy(const MALI_EXECUTION *Queue, uint64_t Owner);
 #endif

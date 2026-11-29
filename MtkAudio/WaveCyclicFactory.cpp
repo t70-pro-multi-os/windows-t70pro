@@ -10,6 +10,7 @@ static NTSTATUS ReleaseStream(T70_WAVECYCLIC_FACTORY *F){
  if(F->Published){S=Exact(F->Contract.DrainExports(F->Contract.Context));if(S)goto Done;F->Published=false;}
  if(F->Stream){auto P=F->Stream;F->Stream=nullptr;P->Release();}
  S=T70WaveCyclicBufferRelease(&F->Buffer);
+ if(S==0){F->Rate=0;F->Channels=0;}
 Done:F->CleanupStatus=S;return S;
 }
 NTSTATUS T70WaveCyclicFactoryQuiesce(T70_WAVECYCLIC_FACTORY *F){
@@ -86,9 +87,10 @@ static NTSTATUS Create(void *C,IPortWaveCyclic *P,PKSDATAFORMAT Format,
  // channel for two rounded 10 ms periods. No CPU/device address identity guess.
  T70_AFE_PREPARED Plan;
  if((Format->FormatSize!=82&&Format->FormatSize!=104)||T70WaveRtPrepareBufferFormat(Format,Format->FormatSize,0,192,96,&Plan)!=T70WavePrepared||Plan.SampleFormat!=T70AfeS16Le)return STATUS_NOT_SUPPORTED;
+ F->Rate=Plan.Rate;F->Channels=Plan.Channels;
  ULONG Frame=Plan.Channels*2;
  ULONG Period=(ULONG)((((uint64_t)Plan.Rate*10+999)/1000*Frame+15)&~15ull);
- NTSTATUS S=T70WaveCyclicBufferAcquire(&F->Buffer,P,Period*2,Frame);if(S)return S;
+ NTSTATUS S=T70WaveCyclicBufferAcquire(&F->Buffer,P,Period*2,Frame);if(S){F->Rate=F->Channels=0;return S;}
  S=T70WaveCyclicStream::Create(B->Parent,&F->Buffer,Plan.Rate,&F->Stream);if(S)goto Failed;
  {
   T70_AFE_FORMAT_IO Io={&B->Mapping.Mapping,T70AfeMappedRead32,T70AfeMappedWrite32};

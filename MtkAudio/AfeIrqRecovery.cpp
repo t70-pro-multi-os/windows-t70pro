@@ -64,6 +64,7 @@ NTSTATUS T70AfeIrqRecoverySurpriseRemove(T70_AFE_IRQ_RECOVERY *R,NTSTATUS (*Drai
  // An already admitted transaction can finish; MarkRemoved below joins it.
  InterlockedCompareExchange(&R->RemovalRequested,1,0);
  InterlockedCompareExchange(&R->Owner.Removed,1,0);
+ InterlockedCompareExchange(&R->Owner.Handler.Removed,1,0);
  InterlockedCompareExchange(&R->Owner.Handler.Faulted,1,0);
  KeWaitForSingleObject(&R->Mutex,Executive,KernelMode,FALSE,nullptr);
  R->Closing=true;

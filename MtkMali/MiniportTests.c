@@ -12,8 +12,11 @@ static MALI_DDI_WORKER *TestWorker=&Parent.Runtime.Worker;
 static DXGKRNL_INTERFACE Kernel;
 static DXGK_START_INFO Start;
 static DRIVER_INITIALIZATION_DATA Registered;
-static __declspec(align(8)) uint8_t ResourceStorage[sizeof(CM_RESOURCE_LIST)+3u*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR)];
-static PDEVICE_OBJECT Pdo=(PDEVICE_OBJECT)0x12345000,Target=(PDEVICE_OBJECT)0x12346000;
+static __declspec(align(8)) uint8_t ResourceStorage[sizeof(CM_RESOURCE_LIST)+6u*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR)];
+/* Stack: Dxgkrnl FDO (this miniport's DRIVER_OBJECT) -> board filter -> PDO. */
+static DEVICE_OBJECT FdoObject,TargetObject;
+static PDEVICE_OBJECT Pdo=(PDEVICE_OBJECT)0x12345000,Target=&TargetObject;
+static unsigned FdoRefs,ForeignFdo;
 static PIRP QueryIrp;
 static IRP IrpStorage;
 static IO_STACK_LOCATION QueryStack;
@@ -111,10 +114,19 @@ static NTSTATUS BoardSetPower(void *X,void *Cookie,DEVICE_POWER_STATE State,POWE
 }
 static VOID APIENTRY PowerNotifyDpc(HANDLE H) {VmNotifyDpc(H);++PowerDpcs;}
 static PDEVICE_OBJECT Attached(PDEVICE_OBJECT P) {
-    CHECK(Irql==PASSIVE_LEVEL && P==Pdo && !TargetRefs);
-    if(MissingTarget)return 0;++TargetRefs;return Target;
+    CHECK(Irql==PASSIVE_LEVEL && P==Pdo && !TargetRefs && !FdoRefs);
+    if(MissingTarget)return 0;
+    FdoObject.DriverObject=(PDRIVER_OBJECT)(uintptr_t)(ForeignFdo?0x9000u:0x8000u);++FdoRefs;return &FdoObject;
 }
-static void Dereference(PVOID P) {CHECK(P==Target && TargetRefs==1);--TargetRefs;}
+static PDEVICE_OBJECT LowerDevice(PDEVICE_OBJECT P) {
+    CHECK(Irql==PASSIVE_LEVEL);
+    if(P==&FdoObject){CHECK(FdoRefs==1 && !TargetRefs);++TargetRefs;return Target;}
+    CHECK(P==Target && TargetRefs==1 && ForeignFdo);return 0; /* the filter sits on the PDO */
+}
+static void Dereference(PVOID P) {
+    if(P==&FdoObject){CHECK(FdoRefs==1);--FdoRefs;return;}
+    CHECK(P==Target && TargetRefs==1);--TargetRefs;
+}
 static PIRP BuildQuery(ULONG Major,PDEVICE_OBJECT P,PVOID Buffer,ULONG Bytes,PLARGE_INTEGER Offset,PKEVENT Event,PIO_STATUS_BLOCK Result) {
     CHECK(Irql==PASSIVE_LEVEL && Major==IRP_MJ_PNP && P==Target && !Buffer && !Bytes && !Offset && Event && Result && TargetRefs==1);
     if(BuildIrpFail)return 0;
@@ -202,7 +214,8 @@ static NTSTATUS APIENTRY Feature(DXGKARGCB_QUERYFEATURESUPPORT *A) {
     CHECK(!GateHeld && Irql==PASSIVE_LEVEL && A && A->DeviceHandle==(HANDLE)0x777 && A->FeatureId==DXGK_FEATURE_SHARE_BACKING_STORE_WITH_KMD);
     QUERY_INTERFACE Q={0};Q.InterfaceType=&MaliFeatureGuid;Q.Version=1;Q.Size=sizeof(Borrowed);
     Q.Interface=(PINTERFACE)&Borrowed;Q.DeviceUid=DISPLAY_ADAPTER_HW_ID;
-    CHECK(MtkMaliDdiQueryInterface(&Parent,&Q)==STATUS_SUCCESS);
+    /* The registered DDI, reentered from inside START: the runtime adapter's counted interface. */
+    CHECK(Parent.Runtime.Stages && Registered.DxgkDdiQueryInterface(&Parent,&Q)==STATUS_SUCCESS && Borrowed.Context==&Parent.Runtime.Adapter);
     DXGKARG_QUERYFEATURESUPPORT F={0};F.FeatureId=A->FeatureId;
     CHECK(Borrowed.QueryFeatureSupport(Borrowed.Context,&F)==STATUS_SUCCESS && F.SupportedOnCurrentConfig);
     if(!KeepFeature)Borrowed.InterfaceDereference(Borrowed.Context);
@@ -228,6 +241,7 @@ static NTSTATUS Initialize(PDRIVER_OBJECT D,PUNICODE_STRING Path,PDRIVER_INITIAL
 #define KeInitializeEvent QueryInitEvent
 #define KeWaitForSingleObject QueryWait
 #define IoGetAttachedDeviceReference Attached
+#define IoGetLowerDeviceObject LowerDevice
 #define IoBuildSynchronousFsdRequest BuildQuery
 #define IoGetNextIrpStackLocation NextStack
 #define IoCallDriver CallQuery
@@ -245,6 +259,7 @@ static void ResetAttempt(void) {
     Irql=PASSIVE_LEVEL;Init(&G,&Core);G.Powered=0;G.Reg[0xc4/4]=12;
     ThreadCreateFailure=ThreadWaitFailure=ThreadCloseFailure=Terminated=Closed=Signals=0;CounterTicks=0;CounterFrequency=1000;
     TestVmSyncFailure=TestVmSyncCalls=TestVmFailSyncAt=0;
+    CHECK(!FdoRefs);ForeignFdo=0;
     MissingTarget=BuildIrpFail=MalformedInterface=MapNull=AcquireNoCookie=BadLease=ReenterAcquire=0;
     FeatureDisabled=KeepFeature=DrainAfter=0;
     PowerRefs=PowerQueryCalls=PowerOnCalls=PowerOffCalls=MalformedPower=PowerPartialChange=PowerReenter=PowerDpcs=0;
@@ -257,7 +272,17 @@ static void ResetAttempt(void) {
     Kernel.DxgkCbNotifyDpc=VmNotifyDpc;Kernel.DxgkCbGetHandleData=VmHandleData;Kernel.DxgkCbQueryFeatureSupport=Feature;
     ResetResources();Views=42;Children=43;
 }
-static NTSTATUS StartParent(void) {return Registered.DxgkDdiStartDevice(&Parent,&Start,&Kernel,&Views,&Children);}
+static NTSTATUS PowerRequest(DEVICE_POWER_STATE State,POWER_ACTION Action);
+/* START only requests the managed IRQs; Dxgkrnl's first post-start work wakes
+   the worker, whose pump performs the connect. Model that first pump here. */
+static NTSTATUS StartParent(void) {
+    NTSTATUS S=Registered.DxgkDdiStartDevice(&Parent,&Start,&Kernel,&Views,&Children);
+    if(S==STATUS_SUCCESS) {
+        CHECK(!IrqConnected(&Parent.Runtime.Adapter) && Parent.Runtime.Adapter.InterruptConnectPending);
+        CHECK(MtkMaliDdiPump(&Parent.Runtime.Adapter,0)==STATUS_SUCCESS && IrqConnected(&Parent.Runtime.Adapter));
+    }
+    return S;
+}
 static void Empty(void) {
     CHECK(!BoardRefs && !PowerRefs && !BoardLive && !MapLive && !TargetRefs && !Parent.Stages && !Parent.Runtime.Stages && Parent.Closing && !Parent.Started);
     CHECK(!Parent.Core.Started && !Parent.ActiveCallbacks && !Parent.PnpActive && !G.Powered);
@@ -272,22 +297,66 @@ static void EntryAndInput(void) {
     CHECK(Registered.DxgkDdiAddDevice==MtkMaliMiniportAddDevice && Registered.DxgkDdiStartDevice==MtkMaliMiniportStartDevice);
     CHECK(Registered.DxgkDdiStopDevice==MtkMaliMiniportStopDevice && Registered.DxgkDdiRemoveDevice==MtkMaliMiniportRemoveDevice);
     CHECK(Registered.DxgkDdiInterruptRoutine==MtkMaliMiniportInterrupt && Registered.DxgkDdiDpcRoutine==MtkMaliMiniportDpc);
-    CHECK(Registered.DxgkDdiQueryAdapterInfo==MtkMaliDdiQueryAdapterInfo && Registered.DxgkDdiQueryInterface==MtkMaliDdiQueryInterface);
+    CHECK(Registered.DxgkDdiQueryAdapterInfo==MtkMaliMiniportQueryAdapterInfo && Registered.DxgkDdiQueryInterface==MtkMaliMiniportQueryInterface);
     CHECK(Registered.DxgkDdiCreateProcess==MtkMaliDdiCreateProcess && Registered.DxgkDdiCreateContext==MtkMaliDdiCreateContext);
     CHECK(Registered.DxgkDdiBuildPagingBuffer==MtkMaliDdiBuildPagingBuffer && Registered.DxgkDdiSubmitCommandVirtual==MtkMaliDdiSubmitCommandVirtual);
     CHECK(Registered.DxgkDdiCreateAllocation==MtkMaliDdiCreateAllocation && Registered.DxgkDdiSetAllocationBackingStore==MtkMaliDdiSetAllocationBackingStore);
+    CHECK(Registered.DxgkDdiResetFromTimeout && Registered.DxgkDdiRestartFromTimeout && Registered.DxgkDdiCollectDbgInfo);
+    CHECK(Registered.DxgkDdiControlInterrupt && Registered.DxgkDdiEscape && Registered.DxgkDdiCalibrateGpuClock);
+    CHECK(Registered.DxgkDdiNotifyAcpiEvent && Registered.DxgkDdiResetDevice && Registered.DxgkDdiControlEtwLogging);
     CHECK(DriverEntry(0,&Path)==STATUS_INVALID_PARAMETER && DriverEntry((PDRIVER_OBJECT)0x8000,0)==STATUS_INVALID_PARAMETER);
     Irql=DISPATCH_LEVEL;CHECK(DriverEntry((PDRIVER_OBJECT)0x8000,&Path)==STATUS_INVALID_PARAMETER && InitializeCalls==2);
     PVOID Context=(void*)0xbeef;CHECK(Registered.DxgkDdiAddDevice(Pdo,&Context)==STATUS_INVALID_PARAMETER && Context==(void*)0xbeef);
     Irql=PASSIVE_LEVEL;CHECK(Registered.DxgkDdiAddDevice(0,&Context)==STATUS_INVALID_PARAMETER && Registered.DxgkDdiAddDevice(Pdo,0)==STATUS_INVALID_PARAMETER);
     PoolFail=1;CHECK(Registered.DxgkDdiAddDevice(Pdo,&Context)==STATUS_INSUFFICIENT_RESOURCES && Context==(void*)0xbeef);PoolFail=0;
     Add();ResetAttempt();
+    {
+        /* Dxgkrnl asks for the WDDM version after AddDevice, before StartDevice. */
+        DXGK_WDDMDEVICECAPSIN In={DXGKDDI_INTERFACE_VERSION_WDDM3_1};DXGK_WDDMDEVICECAPS Out;DXGKARG_QUERYADAPTERINFO Q={0};
+        Q.Type=DXGKQAITYPE_WDDMDEVICECAPS;Q.pInputData=&In;Q.InputDataSize=sizeof(In);
+        Q.pOutputData=&Out;Q.OutputDataSize=sizeof(Out);RtlFillMemory(&Out,sizeof(Out),0xa5);
+        CHECK(!Parent.Runtime.Stages && Registered.DxgkDdiQueryAdapterInfo(&Parent,&Q)==STATUS_SUCCESS);
+        CHECK(Out.WDDMVersion==DXGKDDI_WDDMv3_1 && !G.Reads && !G.Writes && !MapLive && !BoardLive);
+        Q.OutputDataSize=sizeof(Out)-1;CHECK(Registered.DxgkDdiQueryAdapterInfo(&Parent,&Q)==STATUS_BUFFER_TOO_SMALL);
+        Q.OutputDataSize=sizeof(Out);Q.pOutputData=0;CHECK(Registered.DxgkDdiQueryAdapterInfo(&Parent,&Q)==STATUS_INVALID_PARAMETER);
+        Q.pOutputData=&Out;Q.Flags.Value=1;CHECK(Registered.DxgkDdiQueryAdapterInfo(&Parent,&Q)==STATUS_INVALID_PARAMETER);
+        Q.Flags.Value=0;Irql=DISPATCH_LEVEL;CHECK(Registered.DxgkDdiQueryAdapterInfo(&Parent,&Q)==STATUS_INVALID_PARAMETER);
+        Irql=PASSIVE_LEVEL;CHECK(Registered.DxgkDdiQueryAdapterInfo(0,&Q)==STATUS_INVALID_PARAMETER);
+        CHECK(Registered.DxgkDdiQueryAdapterInfo(&Parent,0)==STATUS_INVALID_PARAMETER);
+        /* Before START no runtime adapter exists: other types are unsupported, not touched. */
+        DXGK_DRIVERCAPS Caps;Q.Type=DXGKQAITYPE_DRIVERCAPS;Q.pInputData=0;Q.InputDataSize=0;
+        Q.pOutputData=&Caps;Q.OutputDataSize=sizeof(Caps);
+        CHECK(Registered.DxgkDdiQueryAdapterInfo(&Parent,&Q)==STATUS_NOT_SUPPORTED && !GateHeld);
+        /* Feature negotiation before START is answered from static driver knowledge. */
+        DXGKDDI_FEATURE_INTERFACE Pre;QUERY_INTERFACE I={0};I.InterfaceType=&MaliFeatureGuid;I.Version=1;I.Size=sizeof(Pre);
+        I.Interface=(PINTERFACE)&Pre;I.DeviceUid=DISPLAY_ADAPTER_HW_ID;RtlFillMemory(&Pre,sizeof(Pre),0xa5);
+        CHECK(Registered.DxgkDdiQueryInterface(&Parent,&I)==STATUS_SUCCESS && Pre.Size==sizeof(Pre) && Pre.Version==1);
+        CHECK(Pre.Context && Pre.InterfaceReference && Pre.InterfaceDereference && Pre.QueryFeatureSupport && !Pre.QueryFeatureInterface);
+        Pre.InterfaceReference(Pre.Context);
+        DXGKARG_QUERYFEATURESUPPORT F;RtlFillMemory(&F,sizeof(F),0xa5);F.FeatureId=DXGK_FEATURE_SHARE_BACKING_STORE_WITH_KMD;
+        CHECK(Pre.QueryFeatureSupport(&Parent,&F)==STATUS_SUCCESS && F.SupportedByDriver==TRUE && F.SupportedOnCurrentConfig==TRUE);
+        CHECK(F.MinSupportedVersion==1 && F.MaxSupportedVersion==1);
+        F.FeatureId=DXGK_FEATURE_HWSCH;CHECK(Pre.QueryFeatureSupport(&Parent,&F)==STATUS_SUCCESS && !F.SupportedByDriver && !F.SupportedOnCurrentConfig);
+        CHECK(!F.MinSupportedVersion && !F.MaxSupportedVersion && Pre.QueryFeatureSupport(&Parent,0)==STATUS_INVALID_PARAMETER);
+        Pre.InterfaceDereference(Pre.Context);Pre.InterfaceDereference(Pre.Context);
+        I.Size=sizeof(Pre)-1;CHECK(Registered.DxgkDdiQueryInterface(&Parent,&I)==STATUS_BUFFER_TOO_SMALL);I.Size=sizeof(Pre);
+        I.Version=2;CHECK(Registered.DxgkDdiQueryInterface(&Parent,&I)==STATUS_NOT_SUPPORTED);I.Version=1;
+        I.DeviceUid=1;CHECK(Registered.DxgkDdiQueryInterface(&Parent,&I)==STATUS_NOT_SUPPORTED);I.DeviceUid=DISPLAY_ADAPTER_HW_ID;
+        GUID Other={0};I.InterfaceType=&Other;CHECK(Registered.DxgkDdiQueryInterface(&Parent,&I)==STATUS_NOT_SUPPORTED);
+        I.InterfaceType=&MaliFeatureGuid;I.Interface=0;CHECK(Registered.DxgkDdiQueryInterface(&Parent,&I)==STATUS_INVALID_PARAMETER);
+        CHECK(Registered.DxgkDdiQueryInterface(&Parent,0)==STATUS_INVALID_PARAMETER);
+        CHECK(!Parent.Runtime.Stages && !GateHeld && !G.Reads && !G.Writes && !MapLive && !BoardLive);
+        /* Before START a timeout reset/restart has nothing to touch. */
+        CHECK(Registered.DxgkDdiResetFromTimeout(&Parent)==STATUS_SUCCESS && Registered.DxgkDdiRestartFromTimeout(&Parent)==STATUS_SUCCESS);
+        CHECK(Registered.DxgkDdiResetFromTimeout(0)==STATUS_INVALID_PARAMETER && !G.Reads && !G.Writes && !GateHeld);
+    }
     for(UINT F=0;F<27;F++) {
         ResetAttempt();NTSTATUS Expected=STATUS_DEVICE_CONFIGURATION_ERROR;
         CM_PARTIAL_RESOURCE_DESCRIPTOR *R=Part()->PartialDescriptors;
         switch(F) {
-        case 0:((PCM_RESOURCE_LIST)ResourceStorage)->Count=2;break;case 1:Part()->Count=3;break;
-        case 2:Part()->Version=0;break;case 3:Part()->Revision=0;break;
+        case 0:((PCM_RESOURCE_LIST)ResourceStorage)->Count=MALI_RESOURCE_MAX_FULL+1;break;case 1:Part()->Count=3;break;
+        case 2:Part()->Count=MALI_RESOURCE_MAX_PARTIAL+1;break;
+        case 3:Part()->Count=5;R[4]=R[3];R[4].u.Interrupt.Vector=300;break; /* a fourth interrupt */
         case 4:R[0].u.Memory.Start.QuadPart+=4096;break;case 5:R[0].u.Memory.Length-=4096;break;
         case 6:R[0].ShareDisposition=CmResourceShareShared;break;case 7:R[0].Flags=CM_RESOURCE_MEMORY_READ_ONLY;break;
         case 8:R[1].Flags=CM_RESOURCE_INTERRUPT_LATCHED;break;case 9:R[1].Flags=CM_RESOURCE_INTERRUPT_MESSAGE;break;
@@ -322,7 +391,7 @@ static void EntryAndInput(void) {
 }
 static void AcquisitionFailures(void) {
     Add();ResetAttempt();
-    for(UINT F=0;F<27;F++) {
+    for(UINT F=0;F<28;F++) {
         ResetAttempt();NTSTATUS Expected=STATUS_DRIVER_INTERNAL_ERROR;
         switch(F) {
         case 0:MissingTarget=1;Expected=STATUS_NO_SUCH_DEVICE;break;
@@ -341,28 +410,63 @@ static void AcquisitionFailures(void) {
         case 24:FeatureDisabled=1;Expected=STATUS_NOT_SUPPORTED;break;
         case 25:CounterFrequency=0;Expected=STATUS_INVALID_PARAMETER;break;
         case 26:G.PowerStuck=1;Expected=STATUS_IO_TIMEOUT;break;
+        /* No device of this driver in the stack: never query Dxgkrnl's FDO. */
+        case 27:ForeignFdo=1;Expected=STATUS_NO_SUCH_DEVICE;break;
         }
         CHECK(StartParent()==Expected && Parent.StartStatus==Expected && Parent.CleanupStatus==STATUS_SUCCESS && Views==42 && Children==43);
-        if(F<23)CHECK(!G.Reads && !G.Writes);
+        if(F<23 || F==27)CHECK(!G.Reads && !G.Writes);
+        if(F==27)CHECK(!QueryCalls && !MapCalls && !TargetRefs && !FdoRefs);
         if(F==3)CHECK(WaitCalls==1);Empty();if(FirstFailure)return;
     }
     CHECK(Registered.DxgkDdiRemoveDevice(&Parent)==STATUS_SUCCESS && !PoolLive);
 }
 static void LifecycleAndInterrupts(void) {
     Add();ResetAttempt();QueryStatus=STATUS_PENDING;ReenterAcquire=1;
+    /* Layout, not content: CM Version/Revision and an extra private descriptor. */
+    Part()->Version=0;Part()->Revision=3;Part()->Count=5;Part()->PartialDescriptors[4].Type=CmResourceTypeDevicePrivate;
     CHECK(StartParent()==STATUS_SUCCESS && !Views && !Children && Parent.Started && WaitCalls==1);
     CHECK(Parent.Runtime.Stages && Parent.Core.Started && BoardLive && MapLive && BoardRefs==1 && !Parent.Closing);
     CHECK(Parent.Runtime.Adapter.InterruptSyncIrql==7 && Parent.Runtime.Adapter.InterruptLevelMask==0xe0);
     unsigned Writes=G.Writes,Reads=G.Reads;
     CHECK(StartParent()==STATUS_DEVICE_BUSY && G.Writes==Writes && G.Reads==Reads);
-    CHECK(Registered.DxgkDdiSetPowerState(&Parent,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
-    CHECK(Registered.DxgkDdiSetPowerState(&Parent,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,PowerActionSleep)==STATUS_NOT_SUPPORTED && Parent.Started && BoardLive && G.Writes==Writes);
+    CHECK(PowerRequest(PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(PowerRequest(PowerDeviceD3,PowerActionSleep)==STATUS_NOT_SUPPORTED && Parent.Started && BoardLive && G.Writes==Writes);
     CHECK(Registered.DxgkDdiSetPowerState(&Parent,0,PowerDeviceD0,PowerActionNone)==STATUS_INVALID_PARAMETER);
     ReadyStatus=STATUS_DEVICE_NOT_READY;
-    CHECK(Registered.DxgkDdiSetPowerState(&Parent,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_DEVICE_NOT_READY && G.Writes==Writes);
+    CHECK(PowerRequest(PowerDeviceD0,PowerActionNone)==STATUS_DEVICE_NOT_READY && G.Writes==Writes);
     ReadyStatus=STATUS_SUCCESS;
     DXGKARG_QUERYADAPTERINFO Q={0};DXGK_DRIVERCAPS Caps;Q.Type=DXGKQAITYPE_DRIVERCAPS;Q.pOutputData=&Caps;Q.OutputDataSize=sizeof(Caps);
     CHECK(Registered.DxgkDdiQueryAdapterInfo(&Parent,&Q)==STATUS_SUCCESS && Caps.GpuEngineTopology.NbAsymetricProcessingNodes==1 && Caps.SupportPerEngineTDR);
+    CHECK(Caps.WDDMVersion==DXGKDDI_WDDMv3_1);
+    {
+        /* TDR recovery on a started adapter: reset masks and drops, restart rearms. */
+        MALI_DDI_ADAPTER *A=&Parent.Runtime.Adapter;
+        CHECK(Registered.DxgkDdiResetFromTimeout(&Parent)==STATUS_SUCCESS && A->LastResetStatus==STATUS_SUCCESS);
+        CHECK(MtkMaliDdiCheckRunning(A)==STATUS_DEVICE_NOT_READY && !GateHeld);
+        CHECK(Registered.DxgkDdiRestartFromTimeout(&Parent)==STATUS_SUCCESS && A->LastResetStatus==STATUS_SUCCESS);
+        CHECK(MtkMaliDdiCheckRunning(A)==STATUS_SUCCESS && IrqConnected(A) && !A->InterruptPaused);
+        Irql=DISPATCH_LEVEL;CHECK(Registered.DxgkDdiRestartFromTimeout(&Parent)==STATUS_INVALID_PARAMETER);Irql=PASSIVE_LEVEL;
+        /* Debug report: snapshot only, truncated to the caller's buffer. */
+        __declspec(align(8)) uint8_t Dbg[24];RtlFillMemory(Dbg,sizeof(Dbg),0xa5);
+        DXGKARG_COLLECTDBGINFO Info={0};Info.pBuffer=Dbg;Info.BufferSize=12;
+        CHECK(Registered.DxgkDdiCollectDbgInfo(&Parent,&Info)==STATUS_SUCCESS && Dbg[0]=='M' && Dbg[6]=='i' && !Dbg[7]);
+        CHECK(*(uint32_t *)(Dbg+8)==Parent.Core.Caps.GpuId && Dbg[12]==0xa5 && !GateHeld);
+        Info.BufferSize=0;CHECK(Registered.DxgkDdiCollectDbgInfo(&Parent,&Info)==STATUS_SUCCESS);
+        CHECK(Registered.DxgkDdiCollectDbgInfo(&Parent,0)==STATUS_INVALID_PARAMETER && Registered.DxgkDdiCollectDbgInfo(0,&Info)==STATUS_INVALID_PARAMETER);
+        /* Render-only: no interrupt to control, no escapes. */
+        CHECK(Registered.DxgkDdiControlInterrupt(&Parent,DXGK_INTERRUPT_CRTC_VSYNC,TRUE)==STATUS_NOT_IMPLEMENTED);
+        DXGKARG_ESCAPE Escape={0};CHECK(Registered.DxgkDdiEscape(&Parent,&Escape)==STATUS_NOT_SUPPORTED);
+        CHECK(Registered.DxgkDdiEscape(&Parent,0)==STATUS_INVALID_PARAMETER);
+        /* Clock calibration from the shared system counter, also at DISPATCH. */
+        DXGKARG_CALIBRATEGPUCLOCK Clock;RtlFillMemory(&Clock,sizeof(Clock),0xa5);unsigned R=G.Reads;
+        Irql=DISPATCH_LEVEL;CHECK(Registered.DxgkDdiCalibrateGpuClock(&Parent,0,0,&Clock)==STATUS_SUCCESS);Irql=PASSIVE_LEVEL;
+        CHECK(Clock.GpuFrequency==(ULONGLONG)CounterFrequency && Clock.GpuClockCounter==Clock.CpuClockCounter && !Clock.Flags.Value && G.Reads==R);
+        CHECK(Registered.DxgkDdiCalibrateGpuClock(&Parent,1,0,&Clock)==STATUS_INVALID_PARAMETER);
+        CHECK(Registered.DxgkDdiCalibrateGpuClock(&Parent,0,0,0)==STATUS_INVALID_PARAMETER);
+        ULONG AcpiFlags=7;CHECK(Registered.DxgkDdiNotifyAcpiEvent(&Parent,DxgkAcpiEvent,0x80,0,&AcpiFlags)==STATUS_SUCCESS && !AcpiFlags);
+        Registered.DxgkDdiResetDevice(&Parent);Registered.DxgkDdiControlEtwLogging(TRUE,0,0);
+        CHECK(MtkMaliDdiCheckRunning(A)==STATUS_SUCCESS && BoardLive && MapLive);
+    }
     DXGK_CHILD_DESCRIPTOR Child;RtlFillMemory(&Child,sizeof(Child),0xa5);
     CHECK(Registered.DxgkDdiQueryChildRelations(&Parent,&Child,sizeof(Child))==STATUS_SUCCESS && Child.ChildDeviceType==0 && !Child.ChildUid);
     DXGK_CHILD_STATUS ChildStatus={0};DXGK_DEVICE_DESCRIPTOR Descriptor={0};VIDEO_REQUEST_PACKET Request={0};
@@ -385,9 +489,9 @@ static void LifecycleAndInterrupts(void) {
     }
     CHECK(QueuedDpcs==3);
     CHECK(MtkMaliDdiPump(&Parent.Runtime.Adapter,1)==STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE);
-    CHECK(Registered.DxgkDdiSetPowerState(&Parent,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_DEVICE_NOT_READY);
+    CHECK(PowerRequest(PowerDeviceD0,PowerActionNone)==STATUS_DEVICE_NOT_READY);
     DXGKARG_RESETENGINE Reset={0};CHECK(Registered.DxgkDdiResetEngine(&Parent,&Reset)==STATUS_SUCCESS);
-    CHECK(Registered.DxgkDdiSetPowerState(&Parent,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(PowerRequest(PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
     CHECK(Registered.DxgkDdiStopDevice(&Parent)==STATUS_SUCCESS);Empty();
     Reads=G.Reads;Irql=5;CHECK(!Registered.DxgkDdiInterruptRoutine(&Parent,0));
     Irql=DISPATCH_LEVEL;Registered.DxgkDdiDpcRoutine(&Parent);Irql=PASSIVE_LEVEL;CHECK(G.Reads==Reads);
@@ -418,7 +522,7 @@ static void FailureOwnershipAndRetry(void) {
     Borrowed.InterfaceDereference(Borrowed.Context);CHECK(Registered.DxgkDdiStopDevice(&Parent)==STATUS_SUCCESS);Empty();
     ResetAttempt();CHECK(StartParent()==STATUS_SUCCESS);ThreadWaitFailure=1;
     CHECK(Registered.DxgkDdiStopDevice(&Parent)==STATUS_UNSUCCESSFUL && Parent.Runtime.Stages && BoardLive && MapLive && Parent.Runtime.Worker.Thread);
-    CHECK(Registered.DxgkDdiSetPowerState(&Parent,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_DEVICE_NOT_READY);
+    CHECK(PowerRequest(PowerDeviceD0,PowerActionNone)==STATUS_DEVICE_NOT_READY);
     CHECK(Registered.DxgkDdiRemoveDevice(&Parent)==STATUS_DEVICE_BUSY);
     ThreadWaitFailure=0;ThreadCloseFailure=1;
     CHECK(Registered.DxgkDdiStopDevice(&Parent)==STATUS_UNSUCCESSFUL && Parent.Runtime.Stages && BoardLive && MapLive && Terminated==1);
@@ -449,8 +553,11 @@ static void FailureOwnershipAndRetry(void) {
     CHECK(Registered.DxgkDdiStopDevice(&Parent)==STATUS_SUCCESS);Empty();
     CHECK(Registered.DxgkDdiRemoveDevice(&Parent)==STATUS_SUCCESS && !PoolLive && PoolFrees==4);
 }
+/* Valid transitions always succeed to Dxgkrnl; the hardware outcome is PowerStatus. */
 static NTSTATUS PowerRequest(DEVICE_POWER_STATE State,POWER_ACTION Action) {
-    return Registered.DxgkDdiSetPowerState(&Parent,DISPLAY_ADAPTER_HW_ID,State,Action);
+    NTSTATUS S=Registered.DxgkDdiSetPowerState(&Parent,DISPLAY_ADAPTER_HW_ID,State,Action);
+    if(S==STATUS_DEVICE_BUSY || S==STATUS_INVALID_PARAMETER)return S;
+    CHECK(S==STATUS_SUCCESS);return Parent.PowerStatus;
 }
 static void PowerRoundTrip(void) {
     Add();ResetAttempt();PowerQueryStatus=STATUS_PENDING;Kernel.DxgkCbNotifyDpc=PowerNotifyDpc;PowerReenter=1;

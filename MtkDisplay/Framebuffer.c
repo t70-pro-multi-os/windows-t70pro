@@ -40,21 +40,48 @@ static int Separate(const void *d, size_t dn, const void *s, size_t sn) {
     return a && b && dn <= UINTPTR_MAX-a && sn <= UINTPTR_MAX-b &&
         (a+dn <= b || b+sn <= a);
 }
+/* The scanout is an ARM64 Device (PAGE_NOCACHE) mapping. Unaligned, merged,
+   vectorized or cache-zeroing (DC ZVA) accesses take alignment faults there, so
+   every framebuffer store is an explicit, naturally aligned 32- or 64-bit
+   volatile store. Nothing depends on the compiler, linker or CRT memcpy/memset.
+   Callers guarantee a 4-byte aligned destination and a multiple of 4 bytes. */
+static void StoreRow(uint8_t *d, const uint8_t *s, size_t n) {
+    uint32_t w; uint64_t q;
+    if (n >= 4 && ((uintptr_t)d & 4)) {
+        memcpy(&w,s,4); *(volatile uint32_t *)d=w; d+=4; s+=4; n-=4;
+    }
+    for (; n >= 8; d+=8, s+=8, n-=8) { memcpy(&q,s,8); *(volatile uint64_t *)d=q; }
+    if (n >= 4) { memcpy(&w,s,4); *(volatile uint32_t *)d=w; }
+}
+static void ZeroRow(uint8_t *d, size_t n) {
+    if (n >= 4 && ((uintptr_t)d & 4)) { *(volatile uint32_t *)d=0; d+=4; n-=4; }
+    for (; n >= 8; d+=8, n-=8) *(volatile uint64_t *)d=0;
+    if (n >= 4) *(volatile uint32_t *)d=0;
+}
+int MtkFbClear(void *dst, size_t n) {
+    if (!dst || ((uintptr_t)dst & 3) || (n & 3) || n > MTK_FB_MAX_BYTES ||
+        n > UINTPTR_MAX-(uintptr_t)dst) return 0;
+    ZeroRow((uint8_t *)dst,n);
+    return 1;
+}
 static void Copy(uint8_t *d, uint32_t dw, uint32_t dh, uint32_t dp,
     const uint8_t *s, uint32_t sp, unsigned rot, const MTK_FB_RECT *r) {
     int32_t x,y;
     for (y=r->Top;y<r->Bottom;y++) {
         if (!rot) {
-            memcpy(d+(size_t)y*dp+(size_t)r->Left*4,
-                   s+(size_t)y*sp+(size_t)r->Left*4,(size_t)(r->Right-r->Left)*4);
+            StoreRow(d+(size_t)y*dp+(size_t)r->Left*4,
+                     s+(size_t)y*sp+(size_t)r->Left*4,(size_t)(r->Right-r->Left)*4);
             continue;
         }
         for (x=r->Left;x<r->Right;x++) {
-            uint32_t dx,dy;
+            uint32_t dx,dy,px;
             if (rot==1) { dx=(uint32_t)y; dy=dh-1-(uint32_t)x; }
             else if (rot==2) { dx=dw-1-(uint32_t)x; dy=dh-1-(uint32_t)y; }
             else { dx=dw-1-(uint32_t)y; dy=(uint32_t)x; }
-            memcpy(d+(size_t)dy*dp+(size_t)dx*4,s+(size_t)y*sp+(size_t)x*4,4);
+            /* One aligned 32-bit store per pixel; a plain memcpy here was
+               vectorized into 16-byte STUR at 4-byte alignment (180 degrees). */
+            memcpy(&px,s+(size_t)y*sp+(size_t)x*4,4);
+            *(volatile uint32_t *)(d+(size_t)dy*dp+(size_t)dx*4)=px;
         }
     }
 }
@@ -65,7 +92,7 @@ int MtkFbPresent(void *dst, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
     uint32_t i;
     uint64_t work = 0;
     if (!MtkFbValidatePresent(dw,dh,dp,dn,sw,sh,sp,sn,rotation,moves,nm,rects,nr) ||
-        !Separate(dst,dn,src,sn)) return 0;
+        ((uintptr_t)dst & 3) || !Separate(dst,dn,src,sn)) return 0;
     // Bound overlapping updates to one full surface worth of work.
     for (i=0;i<nm;i++) work += (uint64_t)(moves[i].Dest.Right-moves[i].Dest.Left)*(moves[i].Dest.Bottom-moves[i].Dest.Top);
     for (i=0;i<nr;i++) work += (uint64_t)(rects[i].Right-rects[i].Left)*(rects[i].Bottom-rects[i].Top);
@@ -82,9 +109,9 @@ int MtkFbWrite(void *dst, uint32_t dw, uint32_t dh, uint32_t dp, size_t dn,
     const void *src, uint32_t sw, uint32_t sh, uint32_t sp, size_t sn,
     int32_t x, int32_t y) {
     uint32_t i;
-    if (!Layout(dw,dh,dp,dn) || !Layout(sw,sh,sp,sn) || !Separate(dst,dn,src,sn) ||
+    if (!Layout(dw,dh,dp,dn) || !Layout(sw,sh,sp,sn) || ((uintptr_t)dst & 3) || !Separate(dst,dn,src,sn) ||
         x<0 || y<0 || (uint64_t)(uint32_t)x+sw>dw || (uint64_t)(uint32_t)y+sh>dh) return 0;
-    for (i=0;i<sh;i++) memcpy((uint8_t*)dst+(size_t)(y+i)*dp+(size_t)x*4,
+    for (i=0;i<sh;i++) StoreRow((uint8_t*)dst+(size_t)(y+i)*dp+(size_t)x*4,
         (const uint8_t*)src+(size_t)i*sp,(size_t)sw*4);
     return 1;
 }

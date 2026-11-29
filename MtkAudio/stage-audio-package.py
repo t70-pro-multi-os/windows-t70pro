@@ -1,15 +1,34 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Stage a verified diagnostic ARM64 link and its source INF, without signing.
+"""Stage a verified ARM64 MtkAudio link and its INF, unsigned.
+
+The report is the one Windows/MtkAudio/build.py writes next to MtkAudio.sys.
+aw882xx_acf.bin is optional: it is a stock vendor blob that is not in the
+repository. Without --stock-acf the package is MtkAudio.inf + MtkAudio.sys and
+the driver starts with both amplifiers held powered down (silent). With
+--stock-acf (accepted only with the stock SHA256) the file is placed next to
+MtkAudio.sys and the staged INF uncomments its two ";optional-acf " lines, so
+the driver store receives it and the driver applies its register profile 0.
+The source INF itself is never modified.
 This is not InfVerif/Inf2Cat validation, installation, or a working-driver claim.
 """
 import argparse
+import codecs
 import hashlib
 import json
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
+
+
+STOCK_ACF_NAME = 'aw882xx_acf.bin'
+STOCK_ACF_SHA256 = '4bb530416e53d20bdb4e42fd63a77e04c7d1aa26ced0c24404752bf967385bd5'
+# Stock location on the Android vendor partition (vendor_a EROFS /firmware).
+STOCK_ACF_DEVICE_PATH = '/vendor/firmware/aw882xx_acf.bin'
+OPTIONAL_PREFIX = ';optional-acf '
+ACF_LINES = {'sourcedisksfiles': STOCK_ACF_NAME + '=1', 'drivercopy': STOCK_ACF_NAME}
 
 
 def sha(data):
@@ -42,7 +61,7 @@ def verify_pe(data):
         need(not length or (offset > 0 and offset + length <= len(data)), 'section outside image')
 
 
-def verify_inf(data):
+def inf_sections(data):
     # Deliberately bounded to this project's source INF, not a general INF parser.
     sections = {}
     current = None
@@ -57,6 +76,12 @@ def verify_inf(data):
         else:
             need(current is not None, 'INF entry outside section')
             sections[current].append(line.lower())
+    return sections
+
+
+def verify_inf(data, acf):
+    """Checks the package INF; returns its KmdfLibraryVersion. acf: lists the ACF."""
+    sections = inf_sections(data)
     def entry(section, key):
         pairs = [line.split('=', 1)[1].strip() for line in sections.get(section, [])
                  if '=' in line and line.split('=', 1)[0].strip() == key]
@@ -64,28 +89,65 @@ def verify_inf(data):
         return pairs[0]
     need(entry('version', 'catalogfile') == 'mtkaudio.cat', 'unexpected catalog name')
     need(not any(x.split('=', 1)[0].strip().startswith('catalogfile.') for x in sections['version']), 'decorated catalog unsupported')
-    need(entry('sourcedisksfiles', 'mtkaudio.sys') == '1' and len(sections['sourcedisksfiles']) == 1, 'unexpected source files')
-    need(sections.get('drivercopy') == ['mtkaudio.sys'], 'unexpected driver copy list')
+    files = ['mtkaudio.sys'] + ([STOCK_ACF_NAME] if acf else [])
+    need(len(sections.get('sourcedisksfiles', [])) == len(files) and
+         all(entry('sourcedisksfiles', name) == '1' for name in files), 'unexpected source files')
+    need(sections.get('drivercopy') == files, 'unexpected driver copy list')
     need(entry('install.nt', 'copyfiles') == 'drivercopy', 'copy section mismatch')
     need(entry('service', 'servicebinary') == '%13%\\mtkaudio.sys', 'service binary mismatch')
     need(entry('manufacturer', '%provider%') == 'models,ntarm64.10.0...26100', 'unexpected architecture/OS target')
+    return entry('wdf', 'kmdflibraryversion')
 
 
-def stage(report_path, inf_path, output):
+def enable_acf(data):
+    """Uncomment exactly the two ';optional-acf ' lines, keeping everything else."""
+    bom = data.startswith(codecs.BOM_UTF8)
+    lines = data.decode('utf-8-sig').splitlines(keepends=True)
+    section, hits = None, {}
+    for index, raw in enumerate(lines):
+        line = raw.split(';', 1)[0].strip()
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1].lower()
+            continue
+        body = raw.strip()
+        if body.lower().startswith(OPTIONAL_PREFIX):
+            need(section in ACF_LINES and section not in hits and
+                 body[len(OPTIONAL_PREFIX):].strip().lower() == ACF_LINES[section], 'unexpected optional-acf line')
+            hits[section] = index
+    need(set(hits) == set(ACF_LINES), 'INF lacks the optional-acf lines')
+    for index in hits.values():
+        raw = lines[index]
+        lines[index] = raw.strip()[len(OPTIONAL_PREFIX):].strip() + raw[len(raw.rstrip('\r\n')):]
+    return (codecs.BOM_UTF8 if bom else b'') + ''.join(lines).encode('utf-8')
+
+
+def output_allowed(repo, resolved):
+    """Outside the repository, or at a path its .gitignore excludes (e.g. Build/)."""
+    if resolved != repo and repo not in resolved.parents:
+        return True
+    if resolved == repo or not (repo / '.git').exists():
+        return False
+    result = subprocess.run(['git', '-C', str(repo), 'check-ignore', '-q', '--no-index',
+                             str(resolved.relative_to(repo))], capture_output=True)
+    return result.returncode == 0
+
+
+def stage(report_path, inf_path, output, acf_path=None):
     root = Path(__file__).resolve().parent
     repo = next((p for p in root.parents if (p / '.git').exists()), root)
     output = output.absolute()
     resolved = output.resolve()
-    need(resolved != repo and repo not in resolved.parents, 'output must be outside the repository')
+    need(output_allowed(repo, resolved), 'output must be outside the repository or in a git-ignored path')
     need(not output.exists() and not output.is_symlink(), 'output already exists')
     need(output.parent.is_dir(), 'output parent must already exist')
     report_bytes = report_path.read_bytes()
     report = json.loads(report_bytes)
     need(report.get('audit_completed') is True and report.get('driver_link_succeeded') is True, 'incomplete/failed build report')
-    need(report.get('diagnostic_link', {}).get('exit') == 0, 'failed link')
+    need(report.get('link', {}).get('exit') == 0, 'failed link')
     need(report.get('unresolved_project_symbols') == [], 'unresolved project symbols')
     components = report.get('components')
-    need(isinstance(components, list) and components and all(x.get('exit') == 0 for x in components), 'failed/missing components')
+    need(isinstance(components, list) and components and
+         all(x.get('exit') == 0 and x.get('warnings') == 0 for x in components), 'failed/missing components')
     current_sources = {p.name: sha(p.read_bytes()) for p in root.iterdir()
                        if p.suffix in ('.c', '.cpp') and not p.stem.endswith('Test')}
     recorded_sources = {x.get('source'): x.get('source_sha256') for x in components}
@@ -93,31 +155,49 @@ def stage(report_path, inf_path, output):
          'stale/incomplete production source hashes')
     current_headers = {p.name: sha(p.read_bytes()) for p in root.glob('*.h')}
     need(report.get('project_headers_sha256') == current_headers, 'stale/incomplete header hashes')
-    need(report.get('kmdf_api_compatibility', {}).get('result') == 'pass', 'KMDF compatibility audit missing')
-    need(report.get('kmdf_binary_minimum', {}).get('linked_minimum', {}).get('value') == 33, 'KMDF linked minimum not verified')
+    kmdf = report.get('kmdf', {})
+    need(kmdf.get('headers') == kmdf.get('libraries') and kmdf.get('libraries') in ('1.33',), 'KMDF build version not recorded')
+    minimum = int(kmdf['libraries'].split('.')[1])
+    need(kmdf.get('KMDF_MINIMUM_VERSION_REQUIRED') == minimum, 'KMDF minimum macro mismatch')
+    need(report.get('kmdf_binary_minimum', {}).get('linked_minimum', {}).get('value') == minimum, 'KMDF linked minimum not verified')
     need(Path(report.get('driver_image', '')).name == 'MtkAudio.sys', 'unexpected reported driver name')
     # Use the sibling artifact so a copied report cannot select an unrelated path.
     driver = (report_path.parent / 'MtkAudio.sys').read_bytes()
     need(sha(driver) == report.get('driver_sha256'), 'driver hash mismatch')
     verify_pe(driver)
-    inf = inf_path.read_bytes()
-    verify_inf(inf)
+    source_inf = inf_path.read_bytes()
+    need(verify_inf(source_inf, False) == kmdf['libraries'], 'INF KmdfLibraryVersion differs from the linked KMDF')
+    files = {'MtkAudio.sys': driver}
+    if acf_path is None:
+        inf = source_inf
+    else:
+        acf = acf_path.read_bytes()
+        need(sha(acf) == STOCK_ACF_SHA256, 'not the identified stock T70 aw882xx_acf.bin')
+        inf = enable_acf(source_inf)
+        need(verify_inf(inf, True) == kmdf['libraries'], 'staged INF KMDF version changed')
+        files[STOCK_ACF_NAME] = acf
+    files['MtkAudio.inf'] = inf
     manifest = {
         'status': 'unsigned_unvalidated_staging_only',
-        'files': {'MtkAudio.sys': sha(driver), 'MtkAudio.inf': sha(inf)},
+        'files': {name: sha(data) for name, data in sorted(files.items())},
         'build_report_sha256': sha(report_bytes),
-        'source_inf': str(inf_path.resolve()),
+        'source_inf': str(inf_path.resolve()), 'source_inf_sha256': sha(source_inf),
+        'kmdf_library_version': kmdf['libraries'],
+        'amplifier_profile': ('stock ' + STOCK_ACF_NAME + ' staged: register profile 0 applied at start'
+                              if acf_path else 'no ' + STOCK_ACF_NAME + ': amplifiers held powered down, silent'),
+        'stock_acf_device_path': STOCK_ACF_DEVICE_PATH,
         'catalog_expected_but_not_generated': 'MtkAudio.cat',
         'inf2cat_command_template': 'Inf2Cat /driver:"<package-directory-on-Windows>" /os:10_GE_ARM64',
         'limitations': ['No CAT/signature generated; no InfVerif or Inf2Cat run.',
                         'No installation, OS load, endpoint or playback validation.',
-                        'StartDevice physical readiness remains unavailable.'],
+                        'Start requires the audio power/clock/pinmux state that the T70 UEFI '
+                        'AudioPowerDxe leaves (verified read-only by the driver).'],
     }
     # All input validation precedes creation. Exclusive mkdir refuses collisions.
     output.mkdir()
     try:
-        (output / 'MtkAudio.sys').write_bytes(driver)
-        (output / 'MtkAudio.inf').write_bytes(inf)
+        for name, data in files.items():
+            (output / name).write_bytes(data)
         (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     except BaseException:
         shutil.rmtree(output)
@@ -126,14 +206,17 @@ def stage(report_path, inf_path, output):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--report', type=Path, required=True)
     p.add_argument('--inf', type=Path, default=Path(__file__).with_name('MtkAudio.inf'))
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--stock-acf', type=Path,
+                   help='optional extracted stock vendor aw882xx_acf.bin (' + STOCK_ACF_DEVICE_PATH +
+                        ', SHA256 checked)')
     a = p.parse_args()
     try:
-        result = stage(a.report, a.inf, a.output)
-    except (OSError, ValueError, TypeError, AttributeError, struct.error) as error:
+        result = stage(a.report, a.inf, a.output, a.stock_acf)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, struct.error) as error:
         print(json.dumps({'result': 'fail', 'error': str(error)}))
         return 1
     print(json.dumps(result, indent=2))

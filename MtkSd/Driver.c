@@ -33,6 +33,31 @@
 
 C_ASSERT(T70_SD_DMA_TABLE_BYTES <= SD_BUFFER_OFFSET);
 
+/* Card-detect, bus-operation and command events, kept under Services\MtkSd
+ * as REG_BINARY T70Slot, so a started host without a card disk can be
+ * explained from WinPE with reg query. Line is the Driver.c source line of
+ * the event; Flags holds HostReady, Power.Settled, Faulted, HostClockOpen,
+ * CardRemoved and Removing as bits 0 to 5. */
+#define SD_NOTE_SLOTS 32U
+#define SD_RECORD_WRITES 128U
+typedef struct {
+    USHORT Line;
+    UCHAR Present;
+    UCHAR Flags;
+    ULONG Status;
+    ULONG Value;
+    ULONG Ms;
+} SD_NOTE;
+typedef struct {
+    ULONG Version;
+    volatile LONG Count;
+    ULONG Writes;
+    ULONG Reserved;
+    SD_NOTE Notes[SD_NOTE_SLOTS];
+} SD_RECORD;
+C_ASSERT(sizeof(SD_NOTE) == 16);
+C_ASSERT(sizeof(SD_RECORD) == 16 + 16 * SD_NOTE_SLOTS);
+
 typedef struct {
     PVOID Registers;
     PDEVICE_OBJECT AcpiDevice;
@@ -74,7 +99,97 @@ typedef struct {
     BOOLEAN Suspended;
     BOOLEAN ContextValid;
     BOOLEAN ResumeFailed;
+    PIO_WORKITEM RecordWork;
+    volatile LONG RecordState;
+    volatile LONG RecordDirty;
+    SD_RECORD Record;
 } MTK_SD_SLOT;
+
+static IO_WORKITEM_ROUTINE RecordWorker;
+
+/* Written synchronously beside T70Slot, so a host that never reaches the
+ * asynchronous slot record still says how far it got (PASSIVE_LEVEL only):
+ * T70SdEntry and T70SdSlots hold milliseconds since boot when DriverEntry
+ * and GetSlotCount ran; T70SlotInit the last SlotInitialize step:
+ * 0x80 entered, 1..6 the check that refused, 0x81 before card detect,
+ * 0x100 | present when it returned success, 0x200 | step on a failure. */
+static void
+SdMark(PCWSTR Name, ULONG Value)
+{
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        (void)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"MtkSd", Name, REG_DWORD,
+                                    &Value, sizeof(Value));
+    }
+}
+
+static ULONG
+SdBootMs(void)
+{
+    return (ULONG)(KeQueryInterruptTime() / 10000ULL);
+}
+
+/* DISPATCH_LEVEL or lower. The registry write runs later in one PASSIVE
+ * system worker; the queued item holds the FDO, so the driver cannot unload
+ * under it. RecordState: 0 idle, 1 queued, 2 closed by FreeRecordWork. */
+static void
+SdNoteAt(MTK_SD_SLOT *Slot, ULONG Line, ULONG Status, ULONG Value)
+{
+    ULONG Index = (ULONG)InterlockedIncrement(&Slot->Record.Count) - 1U;
+    SD_NOTE *Note = &Slot->Record.Notes[Index % SD_NOTE_SLOTS];
+
+    Note->Line = (USHORT)Line;
+    Note->Present = Slot->CardPresent;
+    Note->Flags = (UCHAR)((Slot->HostReady ? 1U : 0U) | (Slot->Power.Settled ? 2U : 0U) |
+                          (Slot->Faulted ? 4U : 0U) | (Slot->HostClockOpen ? 8U : 0U) |
+                          (Slot->CardRemoved ? 16U : 0U) | (Slot->Removing ? 32U : 0U));
+    Note->Status = Status;
+    Note->Value = Value;
+    Note->Ms = (ULONG)(KeQueryInterruptTime() / 10000ULL);
+    InterlockedExchange(&Slot->RecordDirty, 1);
+    if (Slot->RecordWork != NULL && Slot->Record.Writes < SD_RECORD_WRITES &&
+        InterlockedCompareExchange(&Slot->RecordState, 1, 0) == 0) {
+        IoQueueWorkItem(Slot->RecordWork, RecordWorker, DelayedWorkQueue, Slot);
+    }
+}
+#define SdNote(Slot, Status, Value) SdNoteAt((Slot), __LINE__, (ULONG)(Status), (ULONG)(Value))
+
+static VOID
+RecordWorker(PDEVICE_OBJECT Device, PVOID Context)
+{
+    MTK_SD_SLOT *Slot = Context;
+    SD_RECORD Copy;
+    ULONG Round;
+
+    UNREFERENCED_PARAMETER(Device);
+    for (Round = 0; Round < 4U && Slot->Record.Writes < SD_RECORD_WRITES &&
+         InterlockedExchange(&Slot->RecordDirty, 0) != 0; Round++) {
+        Slot->Record.Writes++;
+        RtlCopyMemory(&Copy, &Slot->Record, sizeof(Copy));
+        (void)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"MtkSd", L"T70Slot", REG_BINARY,
+                                    &Copy, sizeof(Copy));
+    }
+    InterlockedExchange(&Slot->RecordState, 0);
+}
+
+/* PASSIVE_LEVEL. Waits for a queued worker; one that never runs keeps its
+ * item, since freeing a queued item is worse than leaking it. */
+static void
+FreeRecordWork(MTK_SD_SLOT *Slot)
+{
+    ULONG Waited;
+
+    if (Slot->RecordWork == NULL) {
+        return;
+    }
+    for (Waited = 0; Waited < 1000000U; Waited += 1000U) {
+        if (InterlockedCompareExchange(&Slot->RecordState, 2, 0) == 0) {
+            IoFreeWorkItem(Slot->RecordWork);
+            Slot->RecordWork = NULL;
+            return;
+        }
+        SdPortWait(1000U);
+    }
+}
 
 static uint32_t
 ReadRegister(void *Context, uint32_t Offset)
@@ -193,32 +308,74 @@ ConfigurePadSampling(void *Context)
     return AcpiResult(Context, "SDTC", false, 0, 1);
 }
 
+/* SCOP's raw result for the T70Slot record: 1 is success, 0 a refusal and
+ * MAXULONG a failed evaluation. */
+static ULONG
+ClockOperation(MTK_SD_SLOT *Slot, ULONG Operation)
+{
+    ULONGLONG Value = 0;
+
+    if (!AcpiInteger(Slot, "SCOP", true, Operation, &Value) || Value > MAXULONG) {
+        return MAXULONG;
+    }
+    return (ULONG)Value;
+}
+
+/* Each refusal is recorded with the step (Status) and what it saw (Value). */
 static bool
 ResetController(MTK_SD_SLOT *Slot)
 {
-    ULONG Config;
+    ULONG Config, Dma, Result;
+    uint32_t Step;
 
     Slot->HostReady = FALSE;
-    if (!AcpiResult(Slot, "SCOP", true, 0, 1)) {
+    Result = ClockOperation(Slot, 0);
+    if (Result != 1) {
+        SdNote(Slot, 0x10, Result);
         return false;
     }
     Slot->HostClockOpen = TRUE;
     Config = ReadRegister(Slot, MSDC_CFG);
-    if (Config == MAXULONG || (ReadRegister(Slot, MSDC_DMA_CFG) & 1U) != 0) {
+    Dma = ReadRegister(Slot, MSDC_DMA_CFG);
+    if (Config == MAXULONG) {
+        SdNote(Slot, 0x11, Config);
+        SdNote(Slot, 0x12, Dma);
         return false;
+    }
+    /* A DMA still active (MSDC_DMA_CFG_STS) is stopped by the reset below,
+     * as msdc_reset_hw does; it is recorded, not refused. */
+    if ((Dma & 1U) != 0) {
+        SdNote(Slot, 0x12, Dma);
     }
     WriteRegister(Slot, MSDC_INTEN, 0);
     WriteRegister(Slot, MSDC_CFG, Config & ~MSDC_CARD_CLOCK);
     Fence(Slot);
-    if ((ReadRegister(Slot, MSDC_CFG) & MSDC_CARD_CLOCK) != 0 ||
-        !SetSourceClock(Slot, false) || !SetSourceClock(Slot, true) ||
-        !T70SdResetHost(&Slot->Host)) {
+    Config = ReadRegister(Slot, MSDC_CFG);
+    if ((Config & MSDC_CARD_CLOCK) != 0) {
+        SdNote(Slot, 0x13, Config);
+        return false;
+    }
+    Result = ClockOperation(Slot, 1);
+    if (Result != 1) {
+        SdNote(Slot, 0x14, Result);
+        return false;
+    }
+    Result = ClockOperation(Slot, 2);
+    if (Result != 1) {
+        SdNote(Slot, 0x15, Result);
+        return false;
+    }
+    if (!T70SdResetHostStep(&Slot->Host, &Step)) {
+        SdNote(Slot, 0x18, Step);
+        SdNote(Slot, 0x16, ReadRegister(Slot, MSDC_CFG));
+        SdNote(Slot, 0x17, ReadRegister(Slot, MSDC_PS));
         return false;
     }
     Slot->Command = (T70_SD_COMMAND){0};
     Slot->CardClockHz = 0;
     Slot->BusWidth = 1;
-    Slot->CardRemoved = FALSE;
+    // A full reset clears a removal only once SDCD has reported the card again.
+    Slot->CardRemoved = !Slot->CardPresent;
     Slot->HostReady = TRUE;
     return true;
 }
@@ -544,6 +701,8 @@ ServiceRequest(KDPC *Dpc, void *Context, void *Argument1, void *Argument2)
 Exit:
     KeReleaseSpinLockFromDpcLevel(&Slot->Lock);
     if (Completion != NULL) {
+        SdNote(Slot, Status, ((ULONG)Completion->Command.Index << 24) |
+                             (Slot->Command.ResponseWords[0] & 0xffffffU));
         CompleteRequest(Completion, Status);
     }
 }
@@ -597,9 +756,14 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
     Command.Index = Input->Index;
     Command.Argument = Input->Argument;
     if (Request->Type == SdRequestTypeCommandWithTransfer) {
+        /* SDPORT (SdhostBuildTransfer) sets UseAutoCmd12 on every data command
+         * once the host reports AutoCmd12, including single-block CMD6 and
+         * ACMD51. As in the Microsoft sdhc sample, it only means auto-stop
+         * for a multi-block transfer. */
+        const BOOLEAN AutoStop = Input->UseAutoCmd12 && Input->TransferType == SdTransferTypeMultiBlock;
         if (Input->TransferDirection != (BlockWrite ? SdTransferDirectionWrite : SdTransferDirectionRead) ||
             Input->TransferMethod != SdTransferMethodPio || Input->UseAutoCmd23 ||
-            (Input->UseAutoCmd12 && (Input->BlockCount < 2 || Input->TransferType == SdTransferTypeMultiBlockNoStop)) ||
+            (AutoStop && Input->BlockCount < 2) ||
             Input->BlockSize == 0 || Input->BlockSize > 512 || Input->BlockCount == 0 ||
             (Input->TransferType == SdTransferTypeSingleBlock && Input->BlockCount != 1) ||
             (Input->TransferType != SdTransferTypeSingleBlock && Input->TransferType != SdTransferTypeMultiBlock &&
@@ -617,9 +781,9 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
         }
         Command.BlockBytes = Input->BlockSize;
         Command.Blocks = Input->BlockCount;
-        Command.AutoStop = Input->UseAutoCmd12 != FALSE;
+        Command.AutoStop = AutoStop != FALSE;
         Command.Write = BlockWrite;
-        if (ArmData(Slot, Length, Input->UseAutoCmd12) != T70SdDmaReady) {
+        if (ArmData(Slot, Length, AutoStop) != T70SdDmaReady) {
             return STATUS_IO_DEVICE_ERROR;
         }
         Slot->DataBlockSize = Input->BlockSize;
@@ -692,6 +856,9 @@ SlotIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST Request)
         }
     }
     KeReleaseSpinLockFromDpcLevel(&Slot->Lock);
+    if (Status != STATUS_PENDING) {
+        SdNote(Slot, Status, ((ULONG)Request->Command.Index << 24) | (ULONG)Request->Type);
+    }
     return Status;
 }
 
@@ -721,6 +888,41 @@ Quiesce(MTK_SD_SLOT *Slot, PSDPORT_REQUEST *Aborted)
         SdPortWait(SD_DMA_QUIESCE_POLL_US);
     }
     return false;
+}
+
+/*
+ * Samples GPIO7 through SDCD. The caller holds Slot->Control at PASSIVE or
+ * APC level. SDPORT has no card-detect interrupt for this slot while the host
+ * is in D0: without a GpioIo it arms the ACPI GpioInt only while the host is
+ * powered down, and an MSDC1 interrupt cannot see GPIO7. A host reset, which
+ * SDPORT issues after a failed request, therefore samples the pin again so a
+ * card removed during I/O fails later requests at once with no media.
+ */
+static BOOLEAN
+SampleCardDetect(MTK_SD_SLOT *Slot)
+{
+    ULONGLONG State = 0;
+    BOOLEAN Present, Known;
+    KIRQL Irql;
+
+    Known = Slot->Removing || (AcpiInteger(Slot, "SDCD", false, 0, &State) && State <= 1);
+    KeAcquireSpinLock(&Slot->Lock, &Irql);
+    // SDPORT takes a Boolean. Keep the last observation until SDCD can prove a change.
+    Present = Known ? State == 1 : Slot->CardPresent;
+    if (!Present && Slot->CardPresent) {
+        Slot->CardRemoved = TRUE;
+        if (Slot->ContextValid) {
+            Slot->ContextValid = FALSE;
+            Slot->ResumeFailed = TRUE;
+        }
+        if (Slot->ActiveRequest != NULL || Slot->DataBytes != 0) {
+            KeInsertQueueDpc(&Slot->Dpc, NULL, NULL);
+        }
+    }
+    Slot->CardPresent = Present;
+    KeReleaseSpinLock(&Slot->Lock, Irql);
+    SdNote(Slot, Known ? (ULONG)State : 0xffffffffU, Present);
+    return Present;
 }
 
 static NTSTATUS
@@ -804,6 +1006,8 @@ SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
         ULONG Clock = Slot->PendingClockHz;
         ULONG Width = Slot->BusWidth;
         const BOOLEAN Full = Operation->Type == SdResetHw || Operation->Parameters.ResetType == SdResetTypeAll;
+        // SDPORT resets the host after a failed request; recheck a card removed in D0.
+        (void)SampleCardDetect(Slot);
         if (!ResetController(Slot)) {
             Status = STATUS_IO_DEVICE_ERROR;
             break;
@@ -842,12 +1046,18 @@ SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
     case SdSetPower:
         Status = SetCardPower(Slot, !PoweredOff);
         break;
-    case SdSetBusWidth:
-        if (Slot->HostClockOpen && T70SdSetBusWidth(&Slot->Host, Operation->Parameters.BusWidth)) {
-            Slot->BusWidth = Operation->Parameters.BusWidth;
+    case SdSetBusWidth: {
+        /* SDPORT SdhostSetBusWidthSd passes its stored width, still
+         * SdBusWidthUndefined (0) before the SCR is read; the card was told
+         * 1-bit (ACMD6 argument 0). The sdhc sample programs 1-bit then. */
+        ULONG Width = Operation->Parameters.BusWidth == SdBusWidthUndefined ?
+                      1U : (ULONG)Operation->Parameters.BusWidth;
+        if (Slot->HostClockOpen && T70SdSetBusWidth(&Slot->Host, Width)) {
+            Slot->BusWidth = Width;
             Status = STATUS_SUCCESS;
         }
         break;
+    }
     case SdSetBusSpeed:
         if (Operation->Parameters.BusSpeed == SdBusSpeedNormal) {
             Status = STATUS_SUCCESS;
@@ -879,6 +1089,8 @@ Exit:
     Slot->Busy = FALSE;
     KeReleaseSpinLock(&Slot->Lock, Irql);
     KeReleaseMutex(&Slot->Control, FALSE);
+    SdNote(Slot, Status, ((ULONG)Operation->Type << 24) |
+                         (*(const ULONG *)&Operation->Parameters & 0xffffffU));
     if (Aborted != NULL) {
         CompleteRequest(Aborted, STATUS_CANCELLED);
     }
@@ -933,31 +1145,16 @@ SlotRestoreContext(PVOID PrivateExtension)
     KeReleaseSpinLock(&Slot->Lock, Irql);
 }
 
+/* SDPORT calls this from its card-detect work item when the GPIO7 GpioInt
+ * fires, and at start, because the ACPI _CRS has no GpioIo for SDPORT. */
 static BOOLEAN
 SlotCardPresent(PVOID PrivateExtension)
 {
     MTK_SD_SLOT *Slot = PrivateExtension;
-    ULONGLONG State = 0;
-    BOOLEAN Present, Known;
-    KIRQL Irql;
+    BOOLEAN Present;
 
     KeWaitForSingleObject(&Slot->Control, Executive, KernelMode, FALSE, NULL);
-    Known = Slot->Removing || (AcpiInteger(Slot, "SDCD", false, 0, &State) && State <= 1);
-    KeAcquireSpinLock(&Slot->Lock, &Irql);
-    // SDPORT takes a Boolean. Keep the last observation until SDCD can prove a change.
-    Present = Known ? State == 1 : Slot->CardPresent;
-    if (!Present && Slot->CardPresent) {
-        Slot->CardRemoved = TRUE;
-        if (Slot->ContextValid) {
-            Slot->ContextValid = FALSE;
-            Slot->ResumeFailed = TRUE;
-        }
-        if (Slot->ActiveRequest != NULL || Slot->DataBytes != 0) {
-            KeInsertQueueDpc(&Slot->Dpc, NULL, NULL);
-        }
-    }
-    Slot->CardPresent = Present;
-    KeReleaseSpinLock(&Slot->Lock, Irql);
+    Present = SampleCardDetect(Slot);
     KeReleaseMutex(&Slot->Control, FALSE);
     return Present;
 }
@@ -996,7 +1193,9 @@ SlotGetResponse(PVOID PrivateExtension, PSDPORT_COMMAND Command, PVOID Buffer)
 static NTSTATUS
 GetSlotCount(PSD_MINIPORT Miniport, PUCHAR Count)
 {
+    SdMark(L"T70SdSlots", SdBootMs());
     if (Miniport->ConfigurationInfo.BusType != SdBusTypeAcpi) {
+        SdMark(L"T70SlotInit", 7U);
         return STATUS_NOT_SUPPORTED;
     }
     *Count = 1;
@@ -1029,9 +1228,14 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     PSDPORT_SLOT_EXTENSION Extension = CONTAINING_RECORD(PrivateExtension, SDPORT_SLOT_EXTENSION, PrivateExtension);
     PDEVICE_OBJECT Fdo = Extension->Miniport->ConfigurationInfo.DeviceObject;
     NTSTATUS Status;
+    ULONG Refused;
 
-    if (CrashdumpMode || PhysicalBase.QuadPart != MSDC1_BASE || VirtualBase == NULL ||
-        Length != MSDC1_REGISTER_BYTES || Fdo == NULL) {
+    SdMark(L"T70SlotInit", 0x80U);
+    Refused = CrashdumpMode ? 1U : PhysicalBase.QuadPart != MSDC1_BASE ? 2U :
+              VirtualBase == NULL ? 3U : Length != MSDC1_REGISTER_BYTES ? 4U :
+              Fdo == NULL ? 5U : 0U;
+    if (Refused != 0) {
+        SdMark(L"T70SlotInit", Refused);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     RtlZeroMemory(Slot, sizeof(*Slot));
@@ -1040,8 +1244,11 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     Slot->Host = (T70_SD_HOST_IO){&Slot->Io, Slot, SetSourceClock, ConfigurePadSampling, Delay};
     Slot->AcpiDevice = IoGetLowerDeviceObject(Fdo);
     if (Slot->AcpiDevice == NULL) {
+        SdMark(L"T70SlotInit", 6U);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    Slot->Record.Version = 1;
+    Slot->RecordWork = IoAllocateWorkItem(Fdo);
     KeInitializeSpinLock(&Slot->Lock);
     KeInitializeMutex(&Slot->Control, 0);
     KeInitializeTimer(&Slot->Timer);
@@ -1053,12 +1260,18 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
         Status = AllocateDma(Slot, Fdo);
     }
     if (Status != STATUS_SUCCESS) {
+        SdMark(L"T70SlotInit", 0x200U | (ULONG)(Status & 0xFFFF));
+        SdNote(Slot, Status, 0);
+        FreeRecordWork(Slot);
         ReleaseDma(Slot);
         ObDereferenceObject(Slot->AcpiDevice);
         Slot->AcpiDevice = NULL;
         return Status;
     }
+    SdMark(L"T70SlotInit", 0x81U);
     Slot->CardPresent = AcpiResult(Slot, "SDCD", false, 0, 1);
+    SdNote(Slot, STATUS_SUCCESS, Slot->CardPresent);
+    SdMark(L"T70SlotInit", 0x100U | (Slot->CardPresent ? 1U : 0U));
     return STATUS_SUCCESS;
 }
 
@@ -1084,8 +1297,9 @@ Cleanup(PSD_MINIPORT Miniport)
     Slot->Removing = TRUE;
     KeReleaseSpinLock(&Slot->Lock, Irql);
     Idle = Quiesce(Slot, &Aborted);
-    if (Idle && SetCardPower(Slot, FALSE) == STATUS_SUCCESS && Slot->HostClockOpen) {
-        AcpiResult(Slot, "SCOP", true, 3, 1);
+    if (Idle && SetCardPower(Slot, FALSE) == STATUS_SUCCESS && Slot->HostClockOpen &&
+        AcpiResult(Slot, "SCOP", true, 3, 1)) {
+        Slot->HostClockOpen = FALSE;
     }
     KeReleaseMutex(&Slot->Control, FALSE);
     KeRemoveQueueDpc(&Slot->Dpc);
@@ -1097,6 +1311,8 @@ Cleanup(PSD_MINIPORT Miniport)
     if (Idle) {
         ReleaseDma(Slot);
     }
+    SdNote(Slot, Idle, 0);
+    FreeRecordWork(Slot);
     ObDereferenceObject(Slot->AcpiDevice);
     Slot->AcpiDevice = NULL;
 }
@@ -1106,21 +1322,36 @@ SlotInterrupt(PVOID PrivateExtension, PULONG Events, PULONG Errors,
               PBOOLEAN CardChange, PBOOLEAN SdioInterrupt, PBOOLEAN Tuning)
 {
     MTK_SD_SLOT *Slot = PrivateExtension;
+    ULONG Enabled;
+    ULONG Pending;
+
     *Events = *Errors = 0;
     *CardChange = *SdioInterrupt = *Tuning = FALSE;
 
     /*
-     * The controller interrupt source mask remains zero. The only armed
-     * interrupt is GPIO7's ACPI both-edge card-detect line. SDPORT calls this
-     * callback for that GPIO event and queries SDCD later at PASSIVE_LEVEL.
-     * Do not touch the clock-gated MSDC registers or call ACPI/GPIO services
-     * from this high-IRQL callback.
+     * SDPORT calls this only from its ISR for the MSDC1 line (GSIV 167,
+     * level). The ACPI GpioInt for GPIO7 has SDPORT's own ISR, which queues
+     * SDPORT's card-detect work and then GetCardDetectState; it never reaches
+     * this callback. The host keeps MSDC_INTEN zero and polls, so an asserted
+     * line can only be a source firmware left enabled: mask and clear it as
+     * stock msdc_irq does, or the level line storms. Touch MSDC1 only while
+     * SCOP(0) holds its bus clock open, and never call ACPI/GPIO from here.
      */
-    if (!Slot->Removing) {
-        *CardChange = TRUE;
-        return TRUE;
+    if (Slot->Removing || !Slot->HostClockOpen) {
+        return FALSE;
     }
-    return FALSE;
+    Enabled = ReadRegister(Slot, MSDC_INTEN);
+    if (Enabled == 0 || Enabled == MAXULONG) {
+        return FALSE;
+    }
+    Pending = ReadRegister(Slot, MSDC_INT);
+    WriteRegister(Slot, MSDC_INTEN, 0);
+    if (Pending != MAXULONG) {
+        WriteRegister(Slot, MSDC_INT, Pending & Enabled);
+    }
+    // Read back so the mask reaches MSDC1 before SDPORT ends the interrupt.
+    (void)ReadRegister(Slot, MSDC_INTEN);
+    return TRUE;
 }
 
 static VOID
@@ -1152,6 +1383,7 @@ DriverEntry(PVOID DriverObject, PVOID RegistryPath)
 {
     SDPORT_INITIALIZATION_DATA Initialization = {0};
 
+    SdMark(L"T70SdEntry", SdBootMs());
     Initialization.StructureSize = sizeof(Initialization);
     Initialization.GetSlotCount = GetSlotCount;
     Initialization.GetSlotCapabilities = SlotCapabilities;

@@ -215,6 +215,11 @@ typedef struct {
     MALI_MFG_HW_CLOCK *Clock;
     int (*Authorized)(void *,uint32_t On);
     int (*OperatingPoint)(void *,uint64_t Hz,uint32_t VgpuUv,uint32_t VsramUv);
+    /* Optional. Called once at the start of every ON from the unpowered state,
+       before the operating point is read: the board may program the stock
+       bring-up OPP (PLL rate while MFGPLL is off, rail selectors while every
+       MFG domain is off) exactly as stock gpufreq does before power-on. */
+    MALI_RESULT (*Prepare)(void *);
 } MALI_MFG_CONTROLLER_IO;
 enum {MaliMfgControllerUnknown=0,MaliMfgControllerOn=1,MaliMfgControllerOff=2};
 typedef struct {

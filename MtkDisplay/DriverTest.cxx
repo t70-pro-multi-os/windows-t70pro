@@ -84,18 +84,23 @@ static NTSTATUS APIENTRY Acpi(HANDLE handle,ULONG uid,PACPI_EVAL_INPUT_BUFFER_CO
         output->Argument[0].Type=ACPI_METHOD_ARGUMENT_STRING;output->Argument[0].DataLength=9;
         memcpy(output->Argument[0].Data,"HANA678C",9);
         if (AcpiBad==2) output->Argument[0].Data[7]='B';
+        if (AcpiBad==11) output->Argument[0].DataLength=8;
+        if (AcpiBad==12) { output->Argument[0].DataLength=10; output->Argument[0].Data[9]='X'; }
     } else {
         CHECK(input->MethodNameAsUlong=='IBFD');
         output->Argument[0].Type=ACPI_METHOD_ARGUMENT_BUFFER;output->Argument[0].DataLength=sizeof(H);
         memcpy(output->Argument[0].Data,&H,sizeof(H));
         if(AcpiBad==3) output->Signature=0;
-        if(AcpiBad==4) output->Count=2;
+        if(AcpiBad==4) output->Count=0;
+        if(AcpiBad==10) output->Count=2;
         if(AcpiBad==5) output->Argument[0].Type=ACPI_METHOD_ARGUMENT_INTEGER;
         if(AcpiBad==6) output->Argument[0].DataLength=47;
         if(AcpiBad==8 && AcpiCalls>2) output->Argument[0].Data[24]++;
     }
     output->Length=FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+output->Argument[0].DataLength;
-    if(AcpiBad==7) output->Length++;
+    if(AcpiBad==7) output->Length--;
+    if(AcpiBad==9) output->Length+=8;
+    if(AcpiBad==13) output->Length=(ULONG)outSize+1;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY Acquire(HANDLE handle,PDXGK_DISPLAY_INFORMATION d) {
@@ -108,6 +113,8 @@ static NTSTATUS APIENTRY Acquire(HANDLE handle,PDXGK_DISPLAY_INFORMATION d) {
     if (AcquireMismatch==4)d->TargetId=1;
     if (AcquireMismatch==5)d->ColorFormat=D3DDDIFMT_A8R8G8B8;
     if (AcquireMismatch==6)d->Width=0;
+    if (AcquireMismatch==7)d->TargetId=D3DDDI_ID_UNINITIALIZED; // normal after a system boot
+    if (AcquireMismatch==8)d->ColorFormat=D3DDDIFMT_R8G8B8;     // WDK: KMD ignores it
     return AcquireFail?STATUS_UNSUCCESSFUL:STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY QueryVidpn(D3DKMDT_HVIDPN,DXGK_VIDPN_INTERFACE_VERSION,const DXGK_VIDPN_INTERFACE**);
@@ -273,10 +280,12 @@ static void TestPowerLifecycle() {
         CHECK(AcquireCalls==1 && Maps==1 && Unmaps==1 && !d->IsScanoutReady());
         CHECK(Fb[0]==0 && Fb[639]==0 && Fb[640]==0xa5);
         memcpy(Before,Fb,sizeof(Fb));
-        CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_DEVICE_NOT_READY);
+        // Presents are honored (dropped) while gated; visibility and commits are recorded.
+        CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS);
         DXGKARG_SETVIDPNSOURCEVISIBILITY visibility={};visibility.Visible=TRUE;
-        CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(ctx,&visibility)==STATUS_DEVICE_NOT_READY);
-        CHECK(Commit(ctx)==STATUS_DEVICE_NOT_READY);
+        CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(ctx,&visibility)==STATUS_SUCCESS);
+        CHECK(Commit(ctx)==STATUS_SUCCESS);
+        CHECK(AcquireCalls==1 && Maps==1 && !d->IsScanoutReady() && !memcmp(Before,Fb,sizeof(Fb)));
         UINT w,h;D3DDDIFORMAT format;DXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS flags={};
         CHECK(Registered.DxgkDdiSystemDisplayEnable(ctx,0,&flags,&w,&h,&format)==STATUS_DEVICE_NOT_READY);
         Registered.DxgkDdiSystemDisplayWrite(ctx,Source,3,2,16,0,0);
@@ -293,7 +302,10 @@ static void TestPowerLifecycle() {
         CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS && Fb[0]==0);
         Registered.DxgkDdiRemoveDevice(ctx);CHECK(Unmaps==3 && Allocations==Frees && ResumeDiagnostics==0);
     }
-    for(unsigned bad=0;bad<11;bad++) {
+    for(unsigned bad=0;bad<13;bad++) {
+        // No current POST mode (Width 0 or failure) is normal outside hibernate:
+        // the stable DFBI then describes the scanout, including a moved base.
+        const bool good=bad==5 || bad==9 || bad==12;
         Reset();auto ctx=Add();CHECK(Start(ctx)==STATUS_SUCCESS);Enable(ctx);
         auto d=(BASIC_DISPLAY_DRIVER*)ctx;
         CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,PowerActionHibernate)==STATUS_SUCCESS);
@@ -305,8 +317,17 @@ static void TestPowerLifecycle() {
         else if(bad==7)H.Ready=0;
         else if(bad==8)H.Width++;
         else if(bad==9)AcquireFail=1;
-        else AcpiBad=8;
+        else if(bad==10)AcpiBad=8;
+        else if(bad==11){AcquireMismatch=6;H.Width++;}
+        else {AcquireFail=1;H.Base+=8192;}
         CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+        if (good) {
+            CHECK(NT_SUCCESS(d->GetLastResumeStatus()) && d->IsScanoutReady() && !ResumeDiagnostics);
+            CHECK(Maps==2 && d->GetCurrentMode(0)->DispInfo.PhysicAddress.QuadPart==(LONGLONG)H.Base);
+            CHECK(d->GetCurrentMode(0)->DispInfo.TargetId==0 && d->GetCurrentMode(0)->Flags.FullscreenPresent);
+            Registered.DxgkDdiRemoveDevice(ctx);CHECK(Unmaps==2 && Allocations==Frees);
+            continue;
+        }
         CHECK(!NT_SUCCESS(d->GetLastResumeStatus()) && !d->IsScanoutReady() && ResumeDiagnostics==1);
         CHECK(!d->GetCurrentMode(0)->FrameBuffer.Ptr && !d->GetCurrentMode(0)->Flags.FrameBufferIsActive);
         CHECK(!memcmp(Before,Fb,sizeof(Fb)) && Unmaps==1);
@@ -320,6 +341,31 @@ static void TestPowerLifecycle() {
         CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
         CHECK(d->IsScanoutReady());Registered.DxgkDdiRemoveDevice(ctx);
         CHECK(Unmaps==2 && Allocations==Frees);
+    }
+    {   // D0 to D0 (boot monitor notification) keeps the painted desktop and mapping.
+        Reset();auto ctx=Add();CHECK(Start(ctx)==STATUS_SUCCESS);Enable(ctx);
+        DXGKARG_PRESENT_DISPLAYONLY p={};p.pSource=Source;p.BytesPerPixel=4;p.Pitch=80;
+        RECT rect={0,0,16,8};p.NumDirtyRects=1;p.pDirtyRect=&rect;
+        CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS && Fb[0]==0x37);
+        memcpy(Before,Fb,sizeof(Fb));
+        CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+        CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+        CHECK(AcquireCalls==1 && Maps==1 && !Unmaps && !memcmp(Before,Fb,sizeof(Fb)));
+        CHECK(((BASIC_DISPLAY_DRIVER*)ctx)->IsScanoutReady());
+        // A mode change while the monitor is off is recorded for later presents.
+        CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD3,PowerActionNone)==STATUS_SUCCESS);
+        SetupVidpn(1);DXGKARG_COMMITVIDPN commit={};commit.hFunctionalVidPn=(D3DKMDT_HVIDPN)0x1111;
+        commit.Flags.PathPoweredOff=1;memcpy(Before,Fb,sizeof(Fb));
+        CHECK(Registered.DxgkDdiCommitVidPn(ctx,&commit)==STATUS_SUCCESS && Maps==1 && Unmaps==1);
+        CHECK(!SourceRefs && !ModeRefs && !PathRefs && !memcmp(Before,Fb,sizeof(Fb)));
+        CHECK(((BASIC_DISPLAY_DRIVER*)ctx)->GetCurrentMode(0)->Rotation==D3DKMDT_VPPR_ROTATE90);
+        // Windows may request scanout without a child D0 notification.
+        DXGKARG_SETVIDPNSOURCEVISIBILITY visibility={};visibility.Visible=TRUE;
+        CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(ctx,&visibility)==STATUS_SUCCESS);
+        CHECK(AcquireCalls==2 && Maps==2 && ((BASIC_DISPLAY_DRIVER*)ctx)->IsScanoutReady());
+        p.Pitch=48;p.Flags.Rotate=TRUE;rect.right=8;rect.bottom=16;
+        CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS && Fb[0]==0x37);
+        Registered.DxgkDdiRemoveDevice(ctx);CHECK(Unmaps==2 && Allocations==Frees && !ResumeDiagnostics);
     }
     Reset();auto ctx=Add();CHECK(Start(ctx)==STATUS_SUCCESS);
     CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD3,PowerActionNone)==STATUS_SUCCESS);
@@ -344,15 +390,31 @@ extern "C" ULONG TestMain() {
     CHECK(Registered.DxgkDdiPresentDisplayOnly && Registered.DxgkDdiCommitVidPn &&
         !Registered.DxgkDdiControlInterrupt && !Registered.DxgkDdiGetScanLine &&
         !Registered.DxgkDdiInterruptRoutine && !Registered.DxgkDdiDpcRoutine);
-    for(unsigned bad=0;bad<=8;bad++) {
-        Reset();auto ctx=Add();AcpiBad=bad;CHECK(NT_SUCCESS(Start(ctx))==(bad==0));
-        Registered.DxgkDdiRemoveDevice(ctx);CHECK(Allocations==Frees && Maps==(bad?0:1) && Maps==Unmaps);
+    // Content, not exact size: padded Length, extra objects and an unterminated
+    // _HID string start; truncated, empty, oversized or wrong content fails.
+    for(unsigned bad=0;bad<=13;bad++) {
+        bool good=bad==0 || bad==9 || bad==10 || bad==11;
+        Reset();auto ctx=Add();AcpiBad=bad;CHECK(NT_SUCCESS(Start(ctx))==good);
+        Registered.DxgkDdiRemoveDevice(ctx);CHECK(Allocations==Frees && Maps==(good?1:0) && Maps==Unmaps);
     }
     for(unsigned bad=1;bad<=4;bad++) {
         Reset();auto ctx=Add();AcquireMismatch=bad;CHECK(!NT_SUCCESS(Start(ctx)));
         Registered.DxgkDdiRemoveDevice(ctx);CHECK(Allocations==Frees && !Maps);
     }
     Reset();auto ctx=Add();AcquireFail=1;CHECK(!NT_SUCCESS(Start(ctx)));Registered.DxgkDdiRemoveDevice(ctx);
+    // Not the POST device: never adopt a framebuffer another driver may own.
+    Reset();ctx=Add();AcquireMismatch=6;CHECK(!NT_SUCCESS(Start(ctx)) && !Maps);Registered.DxgkDdiRemoveDevice(ctx);
+    // Boot-time POST data: uninitialized TargetId and an ignorable R8G8B8 report.
+    for(unsigned quirk=7;quirk<=8;quirk++) {
+        Reset();ctx=Add();AcquireMismatch=quirk;CHECK(Start(ctx)==STATUS_SUCCESS && Maps==1);
+        auto d=(BASIC_DISPLAY_DRIVER*)ctx;
+        CHECK(d->GetCurrentMode(0)->DispInfo.TargetId==0 && d->GetCurrentMode(0)->DispInfo.ColorFormat==D3DDDIFMT_X8R8G8B8);
+        Enable(ctx);
+        DXGK_DISPLAY_INFORMATION returned={};
+        CHECK(Registered.DxgkDdiStopDeviceAndReleasePostDisplayOwnership(ctx,0,&returned)==STATUS_SUCCESS);
+        CHECK(returned.TargetId==0 && returned.Width==16 && returned.ColorFormat==D3DDDIFMT_X8R8G8B8);
+        Registered.DxgkDdiRemoveDevice(ctx);CHECK(Allocations==Frees && Maps==Unmaps);
+    }
     Reset();ctx=Add();AcquireMismatch=5;CHECK(Start(ctx)==STATUS_SUCCESS);Registered.DxgkDdiRemoveDevice(ctx);
     Reset();ctx=Add();MapFail=TRUE;
     CHECK(Start(ctx)==STATUS_NO_MEMORY && Maps==1 && !Unmaps && Fb[0]==0xa5);

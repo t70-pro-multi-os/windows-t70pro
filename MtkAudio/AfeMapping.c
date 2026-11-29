@@ -20,7 +20,7 @@ NTSTATUS T70AfeMappingAcquire(T70_AFE_MAPPING_OWNER *O,uint64_t Base,size_t Leng
  PHYSICAL_ADDRESS P;P.QuadPart=(LONGLONG)Base;
  void *V=MmMapIoSpaceEx(P,Length,PAGE_READWRITE|PAGE_NOCACHE);
  if(!V)return STATUS_INSUFFICIENT_RESOURCES;
- T70_AFE_MAPPING_OWNER Next={{Base,V,Length},0};
+ T70_AFE_MAPPING_OWNER Next={{Base,V,Length,0},0};
  uintptr_t A=(uintptr_t)O,B=(uintptr_t)V;
  if(!Valid(&Next) || A>UINTPTR_MAX-sizeof(*O) ||
     (A<B+Length && B<A+sizeof(*O))){

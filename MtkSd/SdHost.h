@@ -23,11 +23,13 @@ typedef struct {
 
 /*
  * The caller serializes commands, IRQs and clock changes and owns the card
- * power. HCLK and the source must be available for reset, and DMA must
- * have stopped. Reset starts the controller in one-bit mode with no card clock
+ * power. HCLK and the source must be available for reset; reset stops DMA
+ * as Linux does. Reset starts the controller in one-bit mode with no card clock
  * or interrupts. Clock changes use the board's isolated 26 MHz source.
  */
 bool T70SdResetHost(const T70_SD_HOST_IO *Io);
+/* As T70SdResetHost; *Step names the failed step (0 on success). */
+bool T70SdResetHostStep(const T70_SD_HOST_IO *Io, uint32_t *Step);
 bool T70SdSetCardClock(const T70_SD_HOST_IO *Io, uint32_t RequestedHz, uint32_t *ActualHz);
 bool T70SdSetBusWidth(const T70_SD_HOST_IO *Io, uint32_t Width);
 

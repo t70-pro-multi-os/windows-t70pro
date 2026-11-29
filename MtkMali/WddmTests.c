@@ -179,6 +179,37 @@ static void TestLeafMappingAndInvalidation(void) {
     TestCheck(TestExpectedCleanLength == 24u);
 }
 
+/* After paging-process initialization VidMm passes a real paging buffer with
+   CPU_VIRTUAL updates: the table is still written now, the buffer untouched. */
+static void TestPagingBufferCpuUpdate(void) {
+    static uint64_t Dma[8];
+    MALI_PTE Expected;
+    uint64_t Encoded = 0;
+
+    TestResetBridge();
+    TestFillTable(UINT64_C(0x1111111111111111));
+    for (UINT Index = 0; Index < 8u; ++Index) {
+        Dma[Index] = UINT64_C(0xd0d0d0d0d0d0d0d0);
+    }
+    TestSetPte(&TestSource[0], 1, UINT64_C(0x56789000));
+    Expected.Address = UINT64_C(0x56789000);
+    Expected.Flags = MaliPteValid | MaliPteRead | MaliPteWrite |
+                     MaliPteExecute | MaliPteCached;
+    TestCheck(MaliJmEncodePte(3u, &Expected, &Encoded) == MaliOk);
+    TestSetBuild(0u, 3u, 1u, TestSource);
+    TestBuild.pDmaBuffer = Dma;
+    TestBuild.DmaSize = sizeof(Dma);
+    TestExpectedCleanAddress = &TestTable[3];
+    TestExpectedCleanLength = sizeof(uint64_t);
+    TestExpectedFirstValue = Encoded;
+    TestCheck(MtkMaliWddmUpdatePageTable(&TestBridge, &TestBuild) == MaliOk);
+    TestCheck(TestTable[3] == Encoded && TestCleanCalls == 1u && TestBarrierCalls == 1u);
+    TestCheck(TestBuild.pDmaBuffer == Dma && TestBuild.DmaSize == sizeof(Dma));
+    for (UINT Index = 0; Index < 8u; ++Index) {
+        TestCheck(Dma[Index] == UINT64_C(0xd0d0d0d0d0d0d0d0));
+    }
+}
+
 static void TestRepeatMapping(void) {
     TestResetBridge();
     TestFillTable(UINT64_C(0xaaaaaaaaaaaaaaaa));
@@ -296,10 +327,6 @@ static void TestRejectInvalidUpdateShape(void) {
     TestCheck(MtkMaliWddmUpdatePageTable(&TestBridge, &TestBuild) == MaliUnsupported);
 
     TestBuild.UpdatePageTable.UpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
-    TestBuild.pDmaBuffer = TestTable;
-    TestCheck(MtkMaliWddmUpdatePageTable(&TestBridge, &TestBuild) == MaliUnsupported);
-
-    TestBuild.pDmaBuffer = 0;
     TestBuild.UpdatePageTable.PageTableLevel = 4u;
     TestCheck(MtkMaliWddmUpdatePageTable(&TestBridge, &TestBuild) == MaliInvalid);
 
@@ -367,6 +394,7 @@ int TestMain(void) {
     MtkMaliWddmFailureCount = 0;
     TestCapsContract();
     TestLeafMappingAndInvalidation();
+    TestPagingBufferCpuUpdate();
     TestRepeatMapping();
     TestLevelOrderAndTableDescriptor();
     TestNoPartialWriteOnBadLaterEntry();

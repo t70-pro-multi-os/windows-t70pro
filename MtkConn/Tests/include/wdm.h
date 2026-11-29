@@ -24,6 +24,12 @@ typedef enum { MmNonCached } MEMORY_CACHING_TYPE;
 #define MAXLONGLONG INT64_MAX
 #define MAXULONG UINT32_MAX
 #define RTL_NUMBER_OF(Elements) (sizeof(Elements) / sizeof((Elements)[0]))
+#ifndef PAGE_READONLY
+#define PAGE_READONLY 2
+#endif
+#ifndef PAGE_WRITECOMBINE
+#define PAGE_WRITECOMBINE 0x400
+#endif
 #define CM_RESOURCE_MEMORY_READ_ONLY 1
 #define CM_RESOURCE_MEMORY_WRITE_ONLY 2
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)

@@ -71,6 +71,23 @@ typedef struct { ULONG Values[ARRAYSIZE(UsbPhyTuningFields)]; } USB_PHY_TUNING;
  * endpoint by bInterval (NextPoll); the controller polls every (micro)frame
  * while armed, so a NAKing device costs at most this slice of the worker. */
 #define USB_INTERRUPT_POLL_SLICE_MS 3U
+/* Bulk and interrupt OUT URBs have no timeout of their own: class drivers
+ * cancel them. The worker serves them in slices of at most this many packets
+ * and carries the rest to its next pass, so one slow endpoint cannot starve
+ * HID or hub polling. An OUT slice that runs out of time only discards an
+ * unacknowledged packet, which the data toggle makes safe to send again. */
+#define USB_DATA_SLICE_PACKETS 32U
+#define USB_DATA_OUT_SLICE_MS 20U
+/* Bulk IN slices end at the hardware NAK limit (about 4 ms), which leaves no
+ * IN transaction in flight. The software deadline is only a fault bound. */
+#define USB_BULK_IN_FAULT_MS 100U
+#define USB_BULK_IDLE_US 1000U
+/* Stock musb_stage0_irq answers VBUSERROR in A_HOST with musb_session_restart
+ * up to VBUSERR_RETRY_COUNT (3) times until a root port reset succeeds, and
+ * then reports over-current. */
+#define USB_SESSION_RETRIES 3U
+#define USB_SESSION_SETTLE_US 200000U
+#define USB_SESSION_SLOW_US 1000000U
 #define USB_TAG 'U07T'
 #define USB_EP_BUDGET 32U
 #define USB_STOP_PURGE 1L
@@ -140,6 +157,8 @@ struct USB_CONTROLLER {
   KSPIN_LOCK CompletionLock;
   LIST_ENTRY Completions;
   KDPC CompletionDpc;
+  KTIMER CompletionTimer;
+  BOOLEAN CompletionDpcRunning;
   volatile LONG CompletionCount,Online,Stopping,CoreLock,QueueStartsActive;
   USB_REQUEST *Active;
   USB_ENDPOINT *ActiveEndpoint;
@@ -157,7 +176,9 @@ struct USB_CONTROLLER {
   ULONGLONG NextVbusProbe,TcpcConnection,ColdOwnerToken,ColdRoleToken,ColdIdLowToken;
   USB_PHY_TUNING ResumeTuning;
   UCHAR ResumePowerMode,TypecCc,ColdPhyMode,ColdTypecCc;
-  UCHAR SavedInterruptGroups;
+  UCHAR SavedInterruptGroups,SessionRetries;
+  BOOLEAN SessionRestart,SessionOvercurrent;
+  ULONGLONG SessionDeadline;
   WDF_POWER_DEVICE_STATE ResumeState;
   PETHREAD WorkerThread,ResetThread;
   BOOLEAN WorkerScheduled,SeenD0,Prepared,WaitingForVbus,TypecProbe,RouteProbe;
@@ -288,16 +309,25 @@ static void UsbCompleteNow(WDFREQUEST R,NTSTATUS Status) {
   WdfRequestComplete(R,Status);
   if(Old<DISPATCH_LEVEL) KeLowerIrql(Old);
 }
+/* Complete only the requests queued when this DPC started. A client that
+ * resubmits from its completion routine and is refused at admission queues
+ * another completion; that round waits for a timer tick, so the processor
+ * leaves DISPATCH_LEVEL between rounds instead of looping here. */
 static void UsbCompletionDpc(PKDPC Dpc,PVOID Context,PVOID A,PVOID B) {
-  USB_CONTROLLER *D=Context; PLIST_ENTRY Link; USB_REQUEST *R;
+  USB_CONTROLLER *D=Context; PLIST_ENTRY Link; USB_REQUEST *R; LIST_ENTRY Batch;
+  LARGE_INTEGER Due; BOOLEAN More;
   UNREFERENCED_PARAMETER(Dpc); UNREFERENCED_PARAMETER(A); UNREFERENCED_PARAMETER(B);
-  for(;;) {
-    KeAcquireSpinLockAtDpcLevel(&D->CompletionLock);
-    if(IsListEmpty(&D->Completions)) {
-      KeReleaseSpinLockFromDpcLevel(&D->CompletionLock); break;
-    }
-    Link=RemoveHeadList(&D->Completions);
-    KeReleaseSpinLockFromDpcLevel(&D->CompletionLock);
+  InitializeListHead(&Batch);
+  KeAcquireSpinLockAtDpcLevel(&D->CompletionLock);
+  if(!IsListEmpty(&D->Completions)) {
+    Batch.Flink=D->Completions.Flink;Batch.Blink=D->Completions.Blink;
+    Batch.Flink->Blink=&Batch;Batch.Blink->Flink=&Batch;
+    InitializeListHead(&D->Completions);
+  }
+  D->CompletionDpcRunning=TRUE;
+  KeReleaseSpinLockFromDpcLevel(&D->CompletionLock);
+  while(!IsListEmpty(&Batch)) {
+    Link=RemoveHeadList(&Batch);
     R=CONTAINING_RECORD(Link,USB_REQUEST,CompletionLink);
     {
       WDFREQUEST Request=R->Request; USB_ENDPOINT *E=R->Endpoint; NTSTATUS S=R->Status;
@@ -308,9 +338,17 @@ static void UsbCompletionDpc(PKDPC Dpc,PVOID Context,PVOID A,PVOID B) {
       InterlockedDecrement(&D->CompletionCount);
     }
   }
+  KeAcquireSpinLockAtDpcLevel(&D->CompletionLock);
+  D->CompletionDpcRunning=FALSE;
+  More=!IsListEmpty(&D->Completions);
+  KeReleaseSpinLockFromDpcLevel(&D->CompletionLock);
+  if(More) {
+    Due.QuadPart=-10000LL; // 1 ms, relative
+    (void)KeSetTimer(&D->CompletionTimer,Due,&D->CompletionDpc);
+  }
 }
 static void UsbFinish(USB_REQUEST *R,NTSTATUS S,USBD_STATUS U,ULONG Bytes) {
-  USB_CONTROLLER *D=R->Controller; KIRQL Old;
+  USB_CONTROLLER *D=R->Controller; KIRQL Old; BOOLEAN Queue;
   if(R->Marked) {
     D->Active=NULL;D->ActiveEndpoint=NULL;
     if(!UsbUnmark(R)) {S=STATUS_CANCELLED;U=USBD_STATUS_CANCELED;}
@@ -329,8 +367,10 @@ static void UsbFinish(USB_REQUEST *R,NTSTATUS S,USBD_STATUS U,ULONG Bytes) {
   InterlockedIncrement(&D->CompletionCount);
   KeAcquireSpinLock(&D->CompletionLock,&Old);
   InsertTailList(&D->Completions,&R->CompletionLink);
+  Queue=!D->CompletionDpcRunning;
   KeReleaseSpinLock(&D->CompletionLock,Old);
-  KeInsertQueueDpc(&D->CompletionDpc,NULL,NULL);
+  // A running DPC rearms itself through the timer for what arrives meanwhile.
+  if(Queue) KeInsertQueueDpc(&D->CompletionDpc,NULL,NULL);
 }
 static NTSTATUS UsbNewRequest(USB_CONTROLLER *D,USB_ENDPOINT *E,WDFREQUEST Request,USB_JOB Job,PURB Urb,USB_REQUEST **Out) {
   WDF_OBJECT_ATTRIBUTES A; USB_REQUEST *R=NULL; NTSTATUS S;
@@ -362,11 +402,14 @@ static BOOLEAN UsbMaskPortInterrupt(USB_CONTROLLER *D) {
   return FALSE;
 }
 
+/* Level-1 groups above TX/RX/USB common/DMA (QMU, PSR, DPDM, VBUSVALID,
+ * IDDIG, DRVVBUS, ...) have no owner in this driver. Boot firmware can leave
+ * them enabled (stock LK: L1INTM=0x2f), so every owned write drops them. */
 static void UsbReleasePortInterrupt(USB_CONTROLLER *D) {
   if(!D->InterruptOwned) return;
   if(UsbMaskPortInterrupt(D)) {
     PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
-    WRITE_REGISTER_ULONG(Mask,(READ_REGISTER_ULONG(Mask)&~USB_L1_IRQ_GROUPS)|D->SavedInterruptGroups);
+    WRITE_REGISTER_ULONG(Mask,D->SavedInterruptGroups);
     D->InterruptOwned=FALSE;
   }
 }
@@ -382,7 +425,7 @@ static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
       D->SavedInterruptGroups=(UCHAR)(Groups&USB_L1_IRQ_GROUPS);
       D->InterruptOwned=TRUE;
     }
-    WRITE_REGISTER_ULONG(Mask,Groups&~USB_L1_IRQ_GROUPS);
+    WRITE_REGISTER_ULONG(Mask,0);
     return UsbMaskPortInterrupt(D) &&
         !(READ_REGISTER_ULONG(Mask)&USB_L1_IRQ_GROUPS);
   }
@@ -398,7 +441,7 @@ static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
     D->SavedInterruptGroups=(UCHAR)(Groups&USB_L1_IRQ_GROUPS);
     D->InterruptOwned=TRUE;
   }
-  WRITE_REGISTER_ULONG(Mask,(Groups&~USB_L1_IRQ_GROUPS)|USB_L1_COMMON);
+  WRITE_REGISTER_ULONG(Mask,USB_L1_COMMON);
   if((READ_REGISTER_ULONG(Mask)&USB_L1_IRQ_GROUPS)==USB_L1_COMMON) {
     WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,USB_PORT_IRQ_MASK);
     if(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)==USB_PORT_IRQ_MASK) {
@@ -427,7 +470,7 @@ static BOOLEAN UsbMaskResetInterrupt(WDFINTERRUPT Interrupt,WDFCONTEXT Context) 
     D->InterruptOwned=TRUE;
   }
   /* SWRST can re-enable the controller sources before they are remasked. */
-  WRITE_REGISTER_ULONG(Mask,Groups&~USB_L1_IRQ_GROUPS);
+  WRITE_REGISTER_ULONG(Mask,0);
   return UsbMaskPortInterrupt(D) && !(READ_REGISTER_ULONG(Mask)&USB_L1_IRQ_GROUPS);
 }
 
@@ -445,16 +488,39 @@ static BOOLEAN UsbMaskColdStartInterrupts(USB_CONTROLLER *D) {
   return Masked;
 }
 
+/* The line is level-triggered and exclusive. Boot firmware can leave other
+ * level-1 sources enabled that nothing here acknowledges: the stock LK USB
+ * init writes L1INTM=0x2f, adding the QMU group. Mask any such source that is
+ * asserting and claim it; returning FALSE would leave the line asserted.
+ * The USB common group asserts for INTRUSB & INTRUSBE (stock generic_interrupt
+ * services exactly that). An enabled common event other than an armed port
+ * event (enables left by firmware, or restored by a controller reset before
+ * they are masked again) is masked the same way; the worker re-arms. */
 static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   USB_CONTROLLER *D=UsbControllerContext(WdfInterruptGetDevice(Interrupt));
+  PULONG Mask;ULONG Status,Foreign;UCHAR Pending;
   UNREFERENCED_PARAMETER(MessageId);
-  if(!D->InterruptUnmasked ||
-      !(READ_REGISTER_ULONG((PULONG)(D->Registers+USB_REG_L1INTS))&USB_L1_COMMON) ||
-      !(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSB)&USB_PORT_IRQ_MASK))
-    return FALSE;
-  UsbMaskPortInterrupt(D);
-  WdfInterruptQueueDpcForIsr(Interrupt);
-  return TRUE;
+  if(!D->Registers) return FALSE;
+  Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
+  Status=READ_REGISTER_ULONG((PULONG)(D->Registers+USB_REG_L1INTS));
+  Foreign=Status&READ_REGISTER_ULONG(Mask)&~USB_L1_COMMON;
+  if(Foreign) {
+    WRITE_REGISTER_ULONG(Mask,READ_REGISTER_ULONG(Mask)&~Foreign);
+    if(D->InterruptOwned) D->SavedInterruptGroups&=(UCHAR)~Foreign;
+  }
+  if(!(Status&USB_L1_COMMON)) return Foreign!=0;
+  Pending=(UCHAR)(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSB)&
+                  READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE));
+  if(D->InterruptUnmasked && (Pending&USB_PORT_IRQ_MASK)) {
+    UsbMaskPortInterrupt(D);
+    WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
+  }
+  if(Pending) {
+    UsbMaskPortInterrupt(D);
+    return TRUE;
+  }
+  return Foreign!=0;
 }
 
 static void UsbPortDpc(WDFINTERRUPT Interrupt,WDFOBJECT Device) {
@@ -495,16 +561,22 @@ void UsbCancel(WDFREQUEST Request) {
 void UsbQueuedCancel(WDFQUEUE Q,WDFREQUEST Request) {
   UNREFERENCED_PARAMETER(Q); UsbFinish(UsbRequest(Request),STATUS_CANCELLED,USBD_STATUS_CANCELED,0);
 }
-static NTSTATUS UsbMdlCopy(PMDL M,PUCHAR B,ULONG N,BOOLEAN Input) {
+// Copy N bytes between B and the MDL chain starting Offset bytes into it.
+static NTSTATUS UsbMdlCopyAt(PMDL M,ULONG Offset,PUCHAR B,ULONG N,BOOLEAN Input) {
   ULONG Done=0;
   while(M && Done<N) {
-    ULONG K=MmGetMdlByteCount(M); PUCHAR V=MmGetSystemAddressForMdlSafe(M,NormalPagePriority|MdlMappingNoExecute);
-    if(K>N-Done) K=N-Done;
+    ULONG K=MmGetMdlByteCount(M); PUCHAR V;
+    if(Offset>=K) { Offset-=K; M=M->Next; continue; }
+    V=MmGetSystemAddressForMdlSafe(M,NormalPagePriority|MdlMappingNoExecute);
     if(!V) return STATUS_INSUFFICIENT_RESOURCES;
-    if(Input) RtlCopyMemory(V,B+Done,K); else RtlCopyMemory(B+Done,V,K);
-    Done+=K; M=M->Next;
+    K-=Offset; if(K>N-Done) K=N-Done;
+    if(Input) RtlCopyMemory(V+Offset,B+Done,K); else RtlCopyMemory(B+Done,V+Offset,K);
+    Done+=K; Offset=0; M=M->Next;
   }
   return Done==N?STATUS_SUCCESS:STATUS_INVALID_BUFFER_SIZE;
+}
+static NTSTATUS UsbMdlCopy(PMDL M,PUCHAR B,ULONG N,BOOLEAN Input) {
+  return UsbMdlCopyAt(M,0,B,N,Input);
 }
 static NTSTATUS UsbMdlProbe(PMDL M,ULONG N) {
   ULONG Done=0,Count=0;
@@ -518,6 +590,10 @@ static NTSTATUS UsbMdlProbe(PMDL M,ULONG N) {
 }
 static unsigned UsbSpeed(USB_DEVICE *U) {
   return U->Speed==UsbLowSpeed?MUSB_SPEED_LOW:U->Speed==UsbHighSpeed?MUSB_SPEED_HIGH:MUSB_SPEED_FULL;
+}
+// RXINTERVAL NAK limit 2^(m-1): 32 microframes at high speed, 4 frames otherwise.
+static UCHAR UsbBulkNakLimit(USB_DEVICE *U) {
+  return U->Speed==UsbHighSpeed?6U:3U;
 }
 static NTSTATUS UsbRoute(USB_DEVICE *U,MUSB_HOST_ROUTE *R) {
   RtlZeroMemory(R,sizeof(*R));
@@ -554,7 +630,8 @@ static void UsbRunTransfer(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R) {
   PMDL Mdl=NULL; UCHAR *Setup=NULL; MUSB_HOST_ROUTE Route; MUSB_STATUS Engine=MusbInvalid;
   uint32_t Done=0,TransferOffset=0,TransferLength=0,BytesDone=0;
   NTSTATUS S=STATUS_INVALID_PARAMETER; USBD_STATUS Us=USBD_STATUS_INVALID_PARAMETER;
-  BOOLEAN Input=FALSE,Marked=FALSE,Retry=FALSE,Control=E->Type==USB_ENDPOINT_TYPE_CONTROL;
+  BOOLEAN Input=FALSE,Marked=FALSE,Retry=FALSE,Control=E->Type==USB_ENDPOINT_TYPE_CONTROL,Sliced=FALSE;
+  uint8_t TransferType=0,TransferInterval=0;
   if(!U || U->UrbHeader.Length<sizeof(struct _URB_HEADER)) goto Finish;
   if(Control && U->UrbHeader.Function==URB_FUNCTION_CONTROL_TRANSFER &&
       U->UrbHeader.Length>=sizeof(struct _URB_CONTROL_TRANSFER)) {
@@ -593,23 +670,39 @@ static void UsbRunTransfer(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R) {
     Timeout=UsbInterruptTimeoutMs(E,E->MaximumPacket);
     if(!Timeout) { S=STATUS_NOT_SUPPORTED;Us=USBD_STATUS_INVALID_PARAMETER;goto Finish; }
     if(Timeout>USB_INTERRUPT_POLL_SLICE_MS) Timeout=USB_INTERRUPT_POLL_SLICE_MS;
+    TransferType=MUSB_TRANSFER_INTERRUPT_POLL; TransferInterval=1;
+  } else if(!Control) {
+    ULONG Slice=(ULONG)E->MaximumPacket*USB_DATA_SLICE_PACKETS;
+    if(R->Bytes>Length) {S=STATUS_DATA_ERROR;Us=USBD_STATUS_INTERNAL_HC_ERROR;goto Finish;}
+    Sliced=TRUE;
+    TransferOffset=R->Bytes;
+    BytesDone=TransferOffset;
+    if(E->Type==USB_ENDPOINT_TYPE_BULK && Input) {
+      TransferType=MUSB_TRANSFER_BULK_NAK_YIELD;
+      TransferInterval=UsbBulkNakLimit(E->Device);
+      Timeout=USB_BULK_IN_FAULT_MS;
+    } else {
+      TransferType=E->Type;
+      TransferInterval=E->Interval;
+      Timeout=USB_DATA_OUT_SLICE_MS;
+    }
+    TransferLength=Length-TransferOffset;
+    if(TransferLength>Slice) TransferLength=Slice;
   }
-  TransferLength=Length-TransferOffset;
+  if(!Sliced) TransferLength=Length-TransferOffset;
   if(!E->Device->Enabled || !D->Online || D->WaitingForVbus ||
       D->Core.PortPowerLost || E->Stopped || E->Dead) {
     S=STATUS_DEVICE_NOT_CONNECTED; Us=USBD_STATUS_DEVICE_GONE; goto Finish;
   }
   S=UsbRoute(E->Device,&Route); if(!NT_SUCCESS(S)) goto Finish;
   if(Mdl && Length) {S=UsbMdlProbe(Mdl,Length);if(!NT_SUCCESS(S)) goto Finish;}
-  if(Length) {
-    Data=ExAllocatePool2(POOL_FLAG_NON_PAGED,Length,USB_TAG);
+  // The bounce buffer covers this pass only, at TransferOffset in the URB.
+  if(TransferLength) {
+    Data=ExAllocatePool2(POOL_FLAG_NON_PAGED,TransferLength,USB_TAG);
     if(!Data) { S=STATUS_INSUFFICIENT_RESOURCES;Us=USBD_STATUS_INSUFFICIENT_RESOURCES;goto Finish; }
     if(!Input) {
-      if(Mdl) S=UsbMdlCopy(Mdl,Data,Length,FALSE); else { RtlCopyMemory(Data,Direct,Length); S=STATUS_SUCCESS; }
-      if(!NT_SUCCESS(S)) goto Finish;
-    } else if(TransferOffset!=0U) {
-      if(Mdl) S=UsbMdlCopy(Mdl,Data,TransferOffset,FALSE);
-      else { RtlCopyMemory(Data,Direct,TransferOffset); S=STATUS_SUCCESS; }
+      if(Mdl) S=UsbMdlCopyAt(Mdl,TransferOffset,Data,TransferLength,FALSE);
+      else { RtlCopyMemory(Data,Direct+TransferOffset,TransferLength); S=STATUS_SUCCESS; }
       if(!NT_SUCCESS(S)) goto Finish;
     }
   }
@@ -618,27 +711,34 @@ static void UsbRunTransfer(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R) {
   Marked=TRUE; D->Active=R; D->ActiveEndpoint=E;
   if(Control) Engine=MusbHostControlTransferRouted(&D->Core,E->Device->Address,UsbSpeed(E->Device),
       (uint8_t)E->MaximumPacket,Setup,Data,Length,Timeout,&Route,&Done);
-  else {
-    uint8_t TransferType=(E->Type==USB_ENDPOINT_TYPE_INTERRUPT && Input) ?
-        MUSB_TRANSFER_INTERRUPT_POLL : (uint8_t)E->Type;
-    PUCHAR TransferData=Data?Data+TransferOffset:NULL;
-    Engine=MusbHostDataTransferRouted(&D->Core,TransferType,E->Device->Address,E->Address,
-        UsbSpeed(E->Device),E->MaximumPacket,
-        TransferType==MUSB_TRANSFER_INTERRUPT_POLL?(UCHAR)1:E->Interval,TransferData,TransferLength,
+  else Engine=MusbHostDataTransferRouted(&D->Core,TransferType,E->Device->Address,E->Address,
+        UsbSpeed(E->Device),E->MaximumPacket,TransferInterval,Data,TransferLength,
         &E->Toggle,Timeout,&Route,&Done);
-  }
   D->Active=NULL; D->ActiveEndpoint=NULL;
   S=UsbStatus(Engine,&Us);
   if(Done>TransferLength) { Done=0; S=STATUS_DATA_ERROR;Us=USBD_STATUS_DATA_OVERRUN; }
   BytesDone=TransferOffset+Done;
-  if(Input && BytesDone) {
+  if(Input && Done) {
     NTSTATUS Copy;
-    if(Mdl) Copy=UsbMdlCopy(Mdl,Data,BytesDone,TRUE); else {RtlCopyMemory(Direct,Data,BytesDone);Copy=STATUS_SUCCESS;}
-    if(!NT_SUCCESS(Copy)) {S=Copy;Us=USBD_STATUS_INSUFFICIENT_RESOURCES;BytesDone=0;}
+    if(Mdl) Copy=UsbMdlCopyAt(Mdl,TransferOffset,Data,Done,TRUE);
+    else {RtlCopyMemory(Direct+TransferOffset,Data,Done);Copy=STATUS_SUCCESS;}
+    if(!NT_SUCCESS(Copy)) {S=Copy;Us=USBD_STATUS_INSUFFICIENT_RESOURCES;BytesDone=0;Done=0;Engine=MusbIoError;}
   }
-  Retry=E->Type==USB_ENDPOINT_TYPE_INTERRUPT && Input && !E->Stopped && !D->Stopping &&
-      ((Engine==MusbTimeout && Done==0U) ||
-       (Engine==MusbOk && Done==E->MaximumPacket && BytesDone<Length));
+  if(Sliced) {
+    /* Continue after a slice that ran out of time or of its packet budget.
+     * A short IN packet, or the whole length, completes the URB. A
+     * zero-length URB waits for its one packet like any other bulk URB. */
+    BOOLEAN More=(Engine==MusbTimeout && (BytesDone<Length || !Length)) ||
+        (Engine==MusbOk && BytesDone<Length && Done==TransferLength && TransferLength);
+    Retry=More && !E->Stopped && !D->Stopping;
+    if(Retry && Engine==MusbTimeout && !Done) E->NextPoll=UsbNow(NULL)+USB_BULK_IDLE_US;
+    // An endpoint stop ends an unfinished URB; it never completes as success.
+    if(More && !Retry) { S=STATUS_CANCELLED; Us=USBD_STATUS_CANCELED; }
+  } else {
+    Retry=E->Type==USB_ENDPOINT_TYPE_INTERRUPT && Input && !E->Stopped && !D->Stopping &&
+        ((Engine==MusbTimeout && Done==0U) ||
+         (Engine==MusbOk && Done==E->MaximumPacket && BytesDone<Length));
+  }
   if(Retry) R->Bytes=BytesDone;
   if(!UsbUnmark(R)) { S=STATUS_CANCELLED; Us=USBD_STATUS_CANCELED; Retry=FALSE; }
   Marked=FALSE;
@@ -700,6 +800,9 @@ static MUSB_STATUS UsbRootPortFeature(USB_CONTROLLER *D,BOOLEAN Set,UCHAR Featur
   }
   // A new edge can set the same change bit before the worker next polls.
   if(Status==MusbOk) D->LastPortChange&=~(ULONG)Change;
+  // Like stock virthub after a reset, a working port earns new session retries.
+  if(Status==MusbOk && Set && Feature==MUSB_PORT_FEATURE_RESET && !D->WaitingForVbus)
+    D->SessionRetries=USB_SESSION_RETRIES;
   return Status;
 }
 static void UsbRunRoot(USB_CONTROLLER *D,USB_REQUEST *R) {
@@ -870,7 +973,7 @@ void UsbWork(WDFWORKITEM Work) {
     E=CONTAINING_RECORD(RemoveHeadList(&D->Endpoints),USB_ENDPOINT,Link);
     InsertTailList(&D->Endpoints,&E->Link); WdfObjectReference(E->Handle);
     WdfSpinLockRelease(D->EndpointLock);
-    if(!E->Dead && !E->Stopped && (E->Type!=USB_ENDPOINT_TYPE_INTERRUPT || UsbNow(NULL)>=E->NextPoll) &&
+    if(!E->Dead && !E->Stopped && UsbNow(NULL)>=E->NextPoll &&
         NT_SUCCESS(WdfIoQueueRetrieveNextRequest(E->Pending,&Request)))
       UsbRunTransfer(D,E,UsbRequest(Request));
     WdfObjectDereference(E->Handle);
@@ -1880,8 +1983,11 @@ UsbColdSetPhyMode(void *Context,uint32_t Mode)
   if(!D||!D->ColdPhyBound||!MtkUsbPhyCoreIsPowered(&D->ColdPhy))
     return 0;
   if(Mode==MTK_MUSB_PLATFORM_PHY_USB_MODE_HOST) {
-    if(D->ColdPhySession.Owned!=0U) return 0;
-    Ps=MtkUsbPhyCoreSetMusbSession(&D->ColdPhy,&D->ColdPhySession,
+    /* After the stock INVALID hold the session is already owned (it keeps
+     * the original DTM1 for the restore); otherwise acquire it now. */
+    if(D->ColdPhySession.Owned>1U) return 0;
+    Ps=D->ColdPhySession.Owned?MtkUsbPhySuccess:
+       MtkUsbPhyCoreSetMusbSession(&D->ColdPhy,&D->ColdPhySession,
         MtkUsbPhyMusbAcquire);
     if(Ps==MtkUsbPhySuccess)
       Ps=MtkUsbPhyCoreSetUsbMode(&D->ColdPhy,MtkUsbPhyModeHost,
@@ -1957,7 +2063,7 @@ NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
       } else if(Access!=(Mem?CM_RESOURCE_MEMORY_READ_ONLY:CM_RESOURCE_MEMORY_READ_WRITE)) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
       }
-      if(R->u.Memory.Start.QuadPart!=Address || T->u.Memory.Start.QuadPart!=Address ||
+      if((ULONGLONG)R->u.Memory.Start.QuadPart!=Address || (ULONGLONG)T->u.Memory.Start.QuadPart!=Address ||
           R->u.Memory.Length!=Bytes || T->u.Memory.Length!=Bytes) return STATUS_DEVICE_CONFIGURATION_ERROR;
       if(Mem==2) PhyBytes=Bytes;
       Mem++;
@@ -2003,7 +2109,7 @@ Failed:
 }
 static NTSTATUS UsbD0Failed(USB_CONTROLLER *D,NTSTATUS Status) {
   WdfSpinLockAcquire(D->EndpointLock);
-  D->Stopping=1;D->Online=0;
+  D->Stopping=1;D->Online=0;D->SessionRestart=FALSE;
   if(!D->ColdStartPending&&!D->ColdStartOwned&&!D->ColdPhyBound&&!D->ColdHost.Signature)
     D->ResumeClock=0;
   D->WaitingForVbus=FALSE;D->ColdResumeRequested=FALSE;
@@ -2048,8 +2154,12 @@ static NTSTATUS UsbFirstD0(USB_CONTROLLER *D) {
   if(Taken!=MtkMusbPlatformSuccess) {UsbDiag(L"Step",2);return STATUS_DEVICE_NOT_READY;}
   if(!UsbHostDevctlReady(D)) {
     // Keep the root hub and retry: the session can come up after D0 entry.
-    if(!(Devctl&USB_DEVCTL_SESSION))
-      WRITE_REGISTER_UCHAR(D->Registers+USB_DEVCTL_REGISTER,Devctl|USB_DEVCTL_SESSION);
+    if(!(Devctl&USB_DEVCTL_SESSION) && UsbLock(D)) {
+      Devctl=READ_REGISTER_UCHAR(D->Registers+USB_DEVCTL_REGISTER);
+      if(!(Devctl&(USB_DEVCTL_SESSION|USB_DEVCTL_BDEVICE)))
+        WRITE_REGISTER_UCHAR(D->Registers+USB_DEVCTL_REGISTER,Devctl|USB_DEVCTL_SESSION);
+      UsbUnlock(D);
+    }
     UsbDiag(L"Step",3);
     return STATUS_RETRY;
   }
@@ -2074,6 +2184,7 @@ static NTSTATUS UsbFirstD0(USB_CONTROLLER *D) {
     UsbDiag(L"Step",4);
     return Core==MusbNotReady?STATUS_RETRY:STATUS_DEVICE_NOT_READY;
   }
+  D->SessionRetries=USB_SESSION_RETRIES;
   UsbDiag(L"Step",0x100);
   return STATUS_SUCCESS;
 }
@@ -2287,14 +2398,30 @@ static BOOLEAN UsbResetMayProceed(USB_CONTROLLER *D) {
   return Ready;
 }
 
+static void UsbToggleSession(USB_CONTROLLER *D);
+/* A controller reset may find the A-device session ended (VBUS error) and is
+ * then the place to re-arm it, as stock musb_session_restart does. */
+static BOOLEAN UsbResetRestoresSession(USB_CONTROLLER *D) {
+  ULONG Waited;
+  if(UsbHostDevctlReady(D)) return TRUE;
+  if(READ_REGISTER_UCHAR(D->Registers+USB_DEVCTL_REGISTER)&USB_DEVCTL_BDEVICE) return FALSE;
+  UsbToggleSession(D);
+  for(Waited=0;Waited<USB_SESSION_SETTLE_US && UsbResetMayProceed(D);Waited+=1000U) {
+    if(UsbHostDevctlReady(D)) return TRUE;
+    UsbDelay(D,1000);
+  }
+  return UsbHostDevctlReady(D);
+}
+
 static BOOLEAN UsbResetRetainedHost(USB_CONTROLLER *D) {
   MTK_MUSB_PLATFORM_IO Platform=UsbPlatformIo(D);
   USHORT Status,Change;
   BOOLEAN Masked;
 
   if(!D->Prepared || !D->Registers || !D->InterruptReady ||
-      D->WaitingForVbus || !D->Core.Initialized ||
-      D->Core.State!=MUSB_HOST_STATE_OPERATIONAL || !UsbResetMayProceed(D))
+      (D->WaitingForVbus && !D->SessionRestart) || !D->Core.Initialized ||
+      (D->Core.State!=MUSB_HOST_STATE_OPERATIONAL && !D->SessionRestart) ||
+      !UsbResetMayProceed(D))
     return FALSE;
 
   WdfSpinLockAcquire(D->EndpointLock);
@@ -2304,6 +2431,7 @@ static BOOLEAN UsbResetRetainedHost(USB_CONTROLLER *D) {
    * reset, then install the host FIFO layout again. Session, VBUS and PHY are
    * kept; the hub driver sees a new connection and enumerates it. */
   if(!Masked || MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk ||
+      !UsbResetRestoresSession(D) ||
       MtkMusbPlatformTakeOverHost(&Platform)!=MtkMusbPlatformSuccess ||
       !UsbResetMayProceed(D) ||
       MtkMusbPlatformResetRetainedHost(&Platform)!=MtkMusbPlatformSuccess)
@@ -2359,6 +2487,8 @@ void UsbControllerReset(UCXCONTROLLER C) {
   if(Recovered) {
     D->Online=1;
     D->Stopping=0;
+    D->WaitingForVbus=FALSE;D->SessionRestart=FALSE;D->SessionOvercurrent=FALSE;
+    D->SessionRetries=USB_SESSION_RETRIES;
   } else {
     D->WaitingForVbus=FALSE;
   }
@@ -2487,13 +2617,89 @@ static NTSTATUS UsbResumeLostSession(USB_CONTROLLER *D,UCHAR Cc) {
   return STATUS_DEVICE_NOT_READY;
 }
 
+/* Re-arm SESSION as stock musb_session_restart does: drop it if it is set,
+ * then set it. The core is halted and the port interrupt released. */
+static void UsbToggleSession(USB_CONTROLLER *D) {
+  PUCHAR Address=D->Registers+USB_DEVCTL_REGISTER;
+  UCHAR Devctl;
+  if(!UsbLock(D)) return;
+  Devctl=READ_REGISTER_UCHAR(Address);
+  if(!(Devctl&USB_DEVCTL_BDEVICE)) {
+    if(Devctl&USB_DEVCTL_SESSION) {
+      Devctl&=(UCHAR)~USB_DEVCTL_SESSION;
+      WRITE_REGISTER_UCHAR(Address,Devctl);
+    }
+    WRITE_REGISTER_UCHAR(Address,(UCHAR)(Devctl|USB_DEVCTL_SESSION));
+  }
+  UsbUnlock(D);
+}
+
+static void UsbAdvanceSessionRestart(USB_CONTROLLER *D) {
+  ULONGLONG Now=UsbNow(NULL);
+  if(UsbHostDevctlReady(D)) {
+    // A new session. The hub has seen the detach and enumerates again.
+    if(MusbHostSetState(&D->Core,MUSB_HOST_STATE_OPERATIONAL)!=MusbOk) return;
+    D->Core.PortStatus&=(USHORT)~MUSB_PORT_OVERCURRENT;
+    D->SessionOvercurrent=FALSE;
+    WdfSpinLockAcquire(D->EndpointLock);
+    D->SessionRestart=FALSE;D->WaitingForVbus=FALSE;
+    WdfSpinLockRelease(D->EndpointLock);
+    return;
+  }
+  if(Now<D->SessionDeadline) return;
+  if(D->SessionRetries) {
+    --D->SessionRetries;
+  } else if(!D->SessionOvercurrent) {
+    // Retries spent: report over-current once, then keep retrying slowly so
+    // the port returns when the fault on the shared 5 V is gone.
+    D->Core.PortStatus|=MUSB_PORT_OVERCURRENT;
+    D->Core.PortChangeStatus|=MUSB_PORT_CHANGE_OVERCURRENT;
+    D->SessionOvercurrent=TRUE;
+  }
+  UsbToggleSession(D);
+  D->SessionDeadline=Now+(D->SessionOvercurrent?USB_SESSION_SLOW_US:USB_SESSION_SETTLE_US);
+}
+
+/* A VBUS dip on the shared 5 V when a device is plugged in behind the hub, or
+ * a VBUS error, ends the A-device session. Without a sideband route monitor
+ * nothing else brings it back, so restart it the stock way. */
+static BOOLEAN UsbStartSessionRestart(USB_CONTROLLER *D) {
+  UCHAR Devctl;
+  if(!D->Core.Initialized || D->Core.State!=MUSB_HOST_STATE_OPERATIONAL || D->ColdStartPending)
+    return FALSE;
+  Devctl=READ_REGISTER_UCHAR(D->Registers+USB_DEVCTL_REGISTER);
+  if((Devctl&(USB_DEVCTL_SESSION|USB_DEVCTL_BDEVICE)) ||
+      (READ_REGISTER_UCHAR(D->Registers+USB_REG_POWER)&(USB_POWER_TRANSIENT_MASK|USB_POWER_SOFTCONN)))
+    return FALSE;
+  WdfSpinLockAcquire(D->EndpointLock);
+  UsbUpdatePortInterruptLocked(D,FALSE);
+  D->WaitingForVbus=TRUE;D->SessionRestart=TRUE;
+  WdfSpinLockRelease(D->EndpointLock);
+  if(MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk ||
+      MusbHostMarkVbusLost(&D->Core)!=MusbOk) {
+    UsbD0Failed(D,STATUS_DEVICE_NOT_READY);
+    return TRUE;
+  }
+  D->SessionDeadline=0;
+  UsbAdvanceSessionRestart(D);
+  return TRUE;
+}
+
 static void UsbPollVbus(USB_CONTROLLER *D) {
   ULONGLONG Now;
   ULONG Clock;
   UCHAR Cc=0,Devctl;
   BOOLEAN Probe=D->TypecProbe || D->RouteProbe,SessionLost=FALSE;
   NTSTATUS Status;
-  if(D->Stopping || (!Probe && !D->WaitingForVbus)) return;
+  if(D->Stopping) return;
+  if(D->SessionRestart) {
+    UsbAdvanceSessionRestart(D);
+    return;
+  }
+  if(!Probe && !D->WaitingForVbus) {
+    (void)UsbStartSessionRestart(D);
+    return;
+  }
   Now=UsbNow(NULL);
   if(D->ColdStartPending) {
     if(Now<D->NextVbusProbe) return;
@@ -2695,12 +2901,24 @@ static NTSTATUS UsbQuiesce(USB_CONTROLLER *D) {
 }
 NTSTATUS UsbD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   USB_CONTROLLER *D=UsbControllerContext(Device);NTSTATUS S;ULONG Clock=0;
+  BOOLEAN Restarting;
   UCHAR Power=0;
   USB_PHY_TUNING Tuning={0};
   BOOLEAN PowerLost=FALSE;
   BOOLEAN CanResume=Target==WdfPowerDeviceD1 || Target==WdfPowerDeviceD2 || Target==WdfPowerDeviceD3;
   S=UsbStopBeforePowerDown(D);if(S!=STATUS_SUCCESS)return S;
   S=UsbQuiesce(D);if(S!=STATUS_SUCCESS)return S;
+  // A session restart has no retained state to resume from.
+  Restarting=D->SessionRestart;
+  D->SessionRestart=FALSE;
+  if(Restarting) {
+    WdfSpinLockAcquire(D->EndpointLock);
+    D->Online=0;D->WaitingForVbus=FALSE;D->ResumeClock=0;D->ResumeTuningValid=FALSE;
+    D->ResumeState=Target;
+    WdfSpinLockRelease(D->EndpointLock);
+    UsbCloseTcpc(D);
+    return STATUS_SUCCESS;
+  }
   if(D->ColdStartPending||D->ColdStartOwned) {
     if(D->Core.Initialized&&D->Core.State==MUSB_HOST_STATE_OPERATIONAL&&
         MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk) {
@@ -2770,6 +2988,7 @@ void UsbCleanup(WDFOBJECT Object) {
   if(D->EndpointLock) {
     WdfSpinLockAcquire(D->EndpointLock);D->Stopping=1;D->Online=0;WdfSpinLockRelease(D->EndpointLock);
   } else {D->Stopping=1;D->Online=0;}
+  (void)KeCancelTimer(&D->CompletionTimer);
   KeFlushQueuedDpcs();
 }
 NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
@@ -2793,6 +3012,7 @@ NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   KeInitializeEvent(&D->QueueStartsDrained,NotificationEvent,TRUE);
   KeInitializeEvent(&D->ResetDrained,NotificationEvent,TRUE);
   KeInitializeDpc(&D->CompletionDpc,UsbCompletionDpc,D);
+  KeInitializeTimer(&D->CompletionTimer);
   WDF_OBJECT_ATTRIBUTES_INIT(&A);A.ParentObject=Device;
   S=WdfSpinLockCreate(&A,&D->EndpointLock);if(!NT_SUCCESS(S)) return S;
   WDF_WORKITEM_CONFIG_INIT(&W,UsbWork);W.AutomaticSerialization=FALSE;

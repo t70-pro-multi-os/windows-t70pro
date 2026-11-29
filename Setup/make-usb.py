@@ -130,10 +130,21 @@ def mac_disk(dev):
     return dict(size=int(info['TotalSize']), name=f"{info.get('MediaName', '')} {dev} ({proto})", mounts=[])
 
 
+def mac_unmount(target, verb='unmount'):
+    """diskutil unmount (or unmountDisk), retried: Spotlight (mdsync) can hold a
+    volume that was just created or mounted for a few seconds and dissent."""
+    for _ in range(10):
+        if run('diskutil', verb, target, check=False, quiet=True).returncode == 0:
+            print('  $ diskutil', verb, target, flush=True)
+            return
+        time.sleep(1)
+    run('diskutil', verb, 'force', target)
+
+
 def format_disk(dev, mnt):
     """Erase dev to one MBR FAT32 partition labelled T70WIN, mounted at mnt."""
     if sys.platform == 'darwin':
-        run('diskutil', 'unmountDisk', dev)
+        mac_unmount(dev, 'unmountDisk')
         run('diskutil', 'eraseDisk', 'FAT32', LABEL, 'MBRFormat', dev)
         part = plistlib.loads(run('diskutil', 'list', '-plist', dev, capture=True, quiet=True).stdout.encode())
         parts = part['AllDisksAndPartitions'][0].get('Partitions', [])
@@ -142,7 +153,7 @@ def format_disk(dev, mnt):
         pdev = '/dev/' + parts[0]['DeviceIdentifier']
         # eraseDisk mounts the new volume under /Volumes, where Spotlight
         # starts indexing it; work on a nobrowse mount it leaves alone.
-        run('diskutil', 'unmount', pdev)
+        mac_unmount(pdev)
         run('diskutil', 'mount', 'nobrowse', '-mountPoint', mnt, pdev)
         remove_mac_housekeeping(mnt)
         return pdev
@@ -173,7 +184,7 @@ def format_disk(dev, mnt):
 
 def unmount(mnt, dev):
     if sys.platform == 'darwin':
-        run('diskutil', 'unmount', mnt)
+        mac_unmount(mnt)
     else:
         run('sync')
         run('umount', mnt)
@@ -184,7 +195,14 @@ def remount(pdev, mnt):
     if sys.platform == 'darwin':
         run('diskutil', 'mount', 'readOnly', 'nobrowse', '-mountPoint', mnt, pdev)
     else:
-        run('mount', '-t', 'vfat', '-o', 'ro,utf8', pdev, mnt)
+        # The unmount just before sends udev a change event; its probe can
+        # hold the partition for a moment ("already mounted or busy").
+        if shutil.which('udevadm'):
+            run('udevadm', 'settle', check=False)
+        for attempt in range(10):
+            if run('mount', '-t', 'vfat', '-o', 'ro,utf8', pdev, mnt, check=attempt == 9).returncode == 0:
+                break
+            time.sleep(0.5)
 
 
 # ---- the ISO --------------------------------------------------------------

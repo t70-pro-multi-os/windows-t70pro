@@ -3,6 +3,7 @@
 """Check the T70 ACPI WWAN miniport package and its not-ready behavior."""
 from pathlib import Path
 import re
+import subprocess
 
 here=Path(__file__).resolve().parent
 root=here.parents[1]
@@ -42,15 +43,9 @@ for source_path in sorted(acpi_dir.glob('*.asl')):
 memory_ranges.sort()
 
 def acpi_overlap_allowed(left,right):
-    if left[2]==right[2]: return True
-    # NTC0's two read-only clock-status words are subranges of MFG0's
-    # read/write INFRACFG window. Keep this existing provider/observer pair
-    # explicit; any other cross-device overlap fails the package check.
-    return (left[2]==('DSDT.asl',('MFG0',)) and
-            left[0]==0x10001000 and left[1]==0x10002000 and
-            right[2]==('DSDT.asl',('NTC0',)) and
-            right[0] in (0x10001090,0x10001094) and
-            right[1]==right[0]+4 and right[3]=='ReadOnly')
+    # Windows reports overlapping ranges of two devices as a resource
+    # conflict (Code 12); only one device's own ranges may overlap.
+    return left[2]==right[2]
 
 memory_ranges_disjoint=all(
     left[1] <= right[0] or acpi_overlap_allowed(left,right)
@@ -82,7 +77,7 @@ checks={
      'WwInitializeQueueMemory','PitMemory','RequestBatMemory',
      'FragmentBatMemory','TxDrbMemory','RequestBatBuffers',
      'FragmentBatBuffers','RequestBatSlots','FragmentBatSlots',
-     'WwInitializeRxBatPools','T70DpmaifBuildStartupPlan',
+     'WwInitializeRxBatPools','T70DpmaifV1BuildStartupPlan',
      'StartupPlanCount','StartupPlanBuilt',
      'T70CcciMemoryHandoffIsValid','CcciHandoffLength',
      'NdisMSendNetBufferListsComplete(Adapter->NdisHandle',
@@ -118,6 +113,40 @@ checks={
      re.search(r'case '+oid+r':.*?return NDIS_STATUS_NOT_SUPPORTED;',driver,re.S)
      is not None for oid in ('OID_WWAN_DRIVER_CAPS','OID_WWAN_DEVICE_CAPS')),
 }
+try:
+    stock_modem_dt=subprocess.check_output(['git','-C',str(root.parent/'kernel-reference'),
+        'show','HEAD:mindone/dts/mt6789-modem.dtsi'],text=True,stderr=subprocess.DEVNULL)
+except (OSError,subprocess.CalledProcessError):
+    stock_modem_dt=''
+ccif_inf=inf.partition('[InstallCcif.NT]')[2].partition('[InstallCcif.NT.Services]')[0]
+checks.update({
+ # dpmaif_ver selects ccci_hif_dpmaif_v1.c in ccci_hif_dpmaif_comm.c.
+ 'stock_dt_selects_dpmaif_v1':'mediatek,dpmaif_ver = <0x01>;' in stock_modem_dt and
+     'interrupts = <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH 0>;' in stock_modem_dt and
+     'interrupts = <GIC_SPI 226 IRQ_TYPE_LEVEL_HIGH 0 GIC_SPI 227 IRQ_TYPE_LEVEL_HIGH 0>;' in stock_modem_dt,
+ 'acpi_hana6798_binding':'ACPI\\HANA6798' in inf and
+     re.search(r'Device\s*\(CCF0\).*?Name\s*\(_HID,\s*\"HANA6798\"\)',asl,re.S) is not None and
+     'Characteristics=0xC' in ccif_inf and 'AddReg=CcifReg' in ccif_inf and
+     'HKR,Ndi\\Interfaces,UpperRange,0,"noupper"' in inf and
+     'HKR,Ndi\\Interfaces,LowerRange,0,"nolower"' in inf,
+ 'driver_version_bumped':'DriverVer=11/26/2026,0.1.3.0' in inf,
+ 'dpmaif_v1_start_interrupt_and_stop':all(v in driver for v in (
+     'WwModemBooted','WwCheckDpmaifClock','T70DpmaifV1ClockReady',
+     'Status = WwPrepareQueueStart(Adapter);','WwStartDpmaif','StartupArmIndex',
+     'NdisMRegisterInterruptEx','NdisMDeregisterInterruptEx',
+     'NDIS_CONNECT_LINE_BASED','T70DpmaifV1ServiceInterrupt',
+     'T70DpmaifV1BuildStopPlan','WwStopDpmaif','DmaQuiesced',
+     'NdisMRemoveMiniport','KeStallExecutionProcessor','T70_WWAN_PLAN_BUDGET')),
+ 'ccif_interrupts_connected':all(v in driver for v in (
+     '#include "CcciCcifCore.c"','#include "CcciCcifResources.c"',
+     'T70CcciCcifMapResources','T70CcciCcifClocksReady',
+     'T70CcciCcifServiceLine','IoConnectInterruptEx','CONNECT_FULLY_SPECIFIED',
+     'IoDisconnectInterruptEx','KeFlushQueuedDpcs','CcifInterruptLock')),
+ # INFRACFG_AO/TOPCKGEN belong to MtkMali: MtkWwan maps them read-only.
+ 'soc_clock_pages_read_only':'PAGE_READWRITE' not in driver and
+     'PAGE_READONLY | PAGE_NOCACHE' in driver and
+     re.search(r'WwReadSocRegisters\s*\(\s*T70_WWAN_INFRACFG_AO_BASE',driver) is not None,
+})
 failed=[name for name,passed in checks.items() if not passed]
 if failed: raise SystemExit('MtkWwan package checks failed: '+', '.join(failed))
 print('MtkWwan package checks passed: '+', '.join(checks))

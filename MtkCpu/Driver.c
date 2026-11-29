@@ -81,8 +81,9 @@ static VOID CpuUnmap(CPU_DEVICE *Device) {
 }
 
 static BOOLEAN CpuResourceMatches(PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource, ULONG Index) {
+    // Only the writability bits are contractual; ACPI may add other memory flags.
     return Resource && Resource->Type == CmResourceTypeMemory &&
-        Resource->Flags == CpuResources[Index].Access &&
+        (Resource->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == CpuResources[Index].Access &&
         Resource->u.Memory.Start.QuadPart == CpuResources[Index].Address &&
         Resource->u.Memory.Length == CpuResources[Index].Length;
 }
@@ -458,12 +459,27 @@ static BOOLEAN CpuDpmNotify(ULONG Notification, PVOID Data) {
         if (Refresh) CpuPpmRequestNextRefresh();
         return Processor != NULL;
     }
+    case PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE: {
+        /* Microsoft: "The PEP must handle this notification." A component left
+         * uncompleted waits for PepWorkCompleteIdleState forever. This PEP
+         * owns no clock or rail behind a processor component, so every F-state
+         * change of an accepted processor completes synchronously. */
+        PPEP_NOTIFY_COMPONENT_IDLE_STATE Idle = (PPEP_NOTIFY_COMPONENT_IDLE_STATE)Data;
+        KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
+        CPU_PPM_PROCESSOR *Processor = CpuPpmProcessorFromHandle(Idle->DeviceHandle);
+        KeReleaseSpinLock(&CpuPpmLock, OldIrql);
+        if (Processor == NULL) return FALSE;
+        Idle->Completed = TRUE;
+        return TRUE;
+    }
     case PEP_DPM_WORK:
         return CpuPpmQueueRefreshWork((PEP_WORK *)Data);
     case PEP_DPM_POWER_CONTROL_COMPLETE: {
         PEP_POWER_CONTROL_COMPLETE *Complete = (PEP_POWER_CONTROL_COMPLETE *)Data;
         ULONG EncodedUid = (ULONG)(ULONG_PTR)Complete->RequestContext;
-        if (Complete->PowerControlCode != &CpuPpmPerfConstraintChange ||
+        // PoFx may hand back its own copy of the control code: compare by value.
+        if (Complete->PowerControlCode == NULL ||
+            !RtlEqualMemory(Complete->PowerControlCode, &CpuPpmPerfConstraintChange, sizeof(GUID)) ||
             EncodedUid == 0 || EncodedUid > CPU_PPM_PROCESSOR_COUNT) return FALSE;
         KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
         CPU_PPM_PROCESSOR *Processor = &CpuPpmProcessors[EncodedUid - 1U];
@@ -485,10 +501,48 @@ static BOOLEAN CpuDpmNotify(ULONG Notification, PVOID Data) {
     }
 }
 
+/* Idle, halt, wake and residency notifications may arrive at any IRQL up to
+ * HIGH_LEVEL or with interrupts disabled (Microsoft PPM notification
+ * reference). They never take CpuPpmLock or touch shared state. This PEP
+ * reports no processor or platform idle states, so it refuses each transition
+ * with the documented error/veto/wake answers. Returns TRUE if consumed. */
+#define CPU_PPM_IDLE_VETO 1u
+static BOOLEAN CpuPpmNotifyAnyIrql(ULONG Notification, PVOID Data, BOOLEAN *Accepted) {
+    switch (Notification) {
+    case PEP_NOTIFY_PPM_IDLE_EXECUTE:
+    case PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE:
+        // V1 and V2 both start with Status; an error status means "not entered".
+        ((PPEP_PPM_IDLE_EXECUTE)Data)->Status = STATUS_NOT_SUPPORTED;
+        *Accepted = TRUE;
+        return TRUE;
+    case PEP_NOTIFY_PPM_TEST_IDLE_STATE:
+        ((PPEP_PPM_TEST_IDLE_STATE)Data)->VetoReason = CPU_PPM_IDLE_VETO;
+        *Accepted = TRUE;
+        return TRUE;
+    case PEP_NOTIFY_PPM_IS_PROCESSOR_HALTED:
+        ((PPEP_PPM_IS_PROCESSOR_HALTED)Data)->Halted = FALSE;
+        *Accepted = TRUE;
+        return TRUE;
+    case PEP_NOTIFY_PPM_INITIATE_WAKE:
+        ((PPEP_PPM_INITIATE_WAKE)Data)->NeedInterruptForCompletion = TRUE;
+        *Accepted = TRUE;
+        return TRUE;
+    case PEP_NOTIFY_PPM_IDLE_COMPLETE:
+        *Accepted = TRUE;
+        return TRUE;
+    case PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE_RESIDENCIES:
+        *Accepted = FALSE;
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
     KIRQL OldIrql;
     BOOLEAN Accepted = FALSE;
     if (Data == NULL) return FALSE;
+    if (CpuPpmNotifyAnyIrql(Notification, Data, &Accepted)) return Accepted;
     KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
     CPU_PPM_PROCESSOR *Processor = CpuPpmProcessorFromHandle(Handle);
     T70_CPU_PPM_DOMAIN Domains[T70_CPU_PPM_DOMAINS];
@@ -515,31 +569,28 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
         goto Done;
     }
     ULONG Domain = Processor->Uid < 6U ? 0U : 1U;
-    if (Notification == PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES &&
-        CpuPpmDevice == NULL) {
-        PPEP_PPM_QUERY_PERF_CAPABILITIES Capabilities =
-            (PPEP_PPM_QUERY_PERF_CAPABILITIES)Data;
-        Capabilities->HighestPerformance = Domain == 0U ?
-            CPU_PPM_EARLY_HIGH_LITTLE : CPU_PPM_EARLY_HIGH_BIG;
-        Capabilities->NominalPerformance = Capabilities->HighestPerformance;
-        Capabilities->LowestNonlinearPerformance = Domain == 0U ?
-            CPU_PPM_EARLY_LOW_LITTLE : CPU_PPM_EARLY_LOW_BIG;
-        Capabilities->LowestPerformance = Capabilities->LowestNonlinearPerformance;
-        Capabilities->DomainId = Domain;
-        Capabilities->DomainMembers = Domain == 0U ? 6U : 2U;
-        Accepted = TRUE;
-        goto Done;
-    }
-    if (!CpuPpmBuildDomainsLocked(CpuPpmDevice, Domains)) goto Done;
 
+    /* Microsoft documents no FALSE semantics for the perf notifications this
+     * PEP advertised, so each one always gets a valid answer: early or live
+     * capabilities, unconstrained limits, and best-effort PERF_SET that is a
+     * no-op until the CPFM tables are usable (the firmware keeps its OPP). */
     switch (Notification) {
     case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES: {
         PPEP_PPM_QUERY_PERF_CAPABILITIES Capabilities =
             (PPEP_PPM_QUERY_PERF_CAPABILITIES)Data;
-        Capabilities->HighestPerformance = Domains[Domain].HighestPerformance;
-        Capabilities->NominalPerformance = Domains[Domain].NominalPerformance;
-        Capabilities->LowestNonlinearPerformance = Domains[Domain].LowestNonlinearPerformance;
-        Capabilities->LowestPerformance = Domains[Domain].LowestPerformance;
+        if (CpuPpmBuildDomainsLocked(CpuPpmDevice, Domains)) {
+            Capabilities->HighestPerformance = Domains[Domain].HighestPerformance;
+            Capabilities->NominalPerformance = Domains[Domain].NominalPerformance;
+            Capabilities->LowestNonlinearPerformance = Domains[Domain].LowestNonlinearPerformance;
+            Capabilities->LowestPerformance = Domains[Domain].LowestPerformance;
+        } else {
+            Capabilities->HighestPerformance = Domain == 0U ?
+                CPU_PPM_EARLY_HIGH_LITTLE : CPU_PPM_EARLY_HIGH_BIG;
+            Capabilities->NominalPerformance = Capabilities->HighestPerformance;
+            Capabilities->LowestNonlinearPerformance = Domain == 0U ?
+                CPU_PPM_EARLY_LOW_LITTLE : CPU_PPM_EARLY_LOW_BIG;
+            Capabilities->LowestPerformance = Capabilities->LowestNonlinearPerformance;
+        }
         Capabilities->DomainId = Domain;
         Capabilities->DomainMembers = Domain == 0U ? 6U : 2U;
         Accepted = TRUE;
@@ -558,11 +609,13 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
         uint32_t FrequencyKhz;
         uint32_t Minimum = Request->MinimumPerformance > Request->PerformanceTolerance ?
             Request->MinimumPerformance : Request->PerformanceTolerance;
-        if (T70CpuPpmSelect(&Domains[Domain], Minimum,
+        if (CpuPpmBuildDomainsLocked(CpuPpmDevice, Domains) &&
+            T70CpuPpmSelect(&Domains[Domain], Minimum,
             Request->DesiredPerformance, Request->MaximumPerformance, &FrequencyKhz)) {
             T70_CPU_TARGET Target = {Domain, (ULONG)FrequencyKhz};
-            Accepted = NT_SUCCESS(CpuSetOppLocked(CpuPpmDevice, &Target));
+            (VOID)CpuSetOppLocked(CpuPpmDevice, &Target);
         }
+        Accepted = TRUE;
         break;
     }
     default:
@@ -635,12 +688,40 @@ NTSTATUS CpuAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     return WdfDeviceCreateDeviceInterface(Device, &GUID_DEVINTERFACE_T70_CPU, NULL);
 }
 
+/* PoFx has no PEP-unregister API, so once the PEP is registered this image
+ * must stay loaded for the life of the system. Clearing DriverUnload is not
+ * enough: the KMDF stub installs its own unload routine after DriverEntry,
+ * and the I/O manager unloads a PnP driver as soon as its last device object
+ * is gone (a failed start, a disabled device or a driver update). PoFx then
+ * calls into the unloaded image: PAGE_FAULT_IN_NONPAGED_AREA in MtkCpu.sys on
+ * every boot. An unnamed, never-deleted control device keeps a device object
+ * for the life of the system, which is KMDF's way to stay resident. */
+static const WCHAR CpuResidentSddlText[] = L"D:P";
+static const UNICODE_STRING CpuResidentSddl = {
+    sizeof(CpuResidentSddlText) - sizeof(WCHAR), sizeof(CpuResidentSddlText), (PWCH)CpuResidentSddlText};
+static NTSTATUS CpuKeepResident(WDFDRIVER Driver) {
+    PWDFDEVICE_INIT Init = WdfControlDeviceInitAllocate(Driver, &CpuResidentSddl);
+    if (Init == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    WDFDEVICE Control;
+    NTSTATUS Status = WdfDeviceCreate(&Init, WDF_NO_OBJECT_ATTRIBUTES, &Control);
+    if (!NT_SUCCESS(Status)) {
+        if (Init != NULL) WdfDeviceInitFree(Init);
+        return Status;
+    }
+    WdfControlFinishInitializing(Control);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Path) {
     WDF_DRIVER_CONFIG Config;
     WDF_DRIVER_CONFIG_INIT(&Config, CpuAdd);
     KeInitializeSpinLock(&CpuPpmLock);
     CpuInitializePpm();
-    NTSTATUS Status = WdfDriverCreate(Driver, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
+    WDFDRIVER WdfDriver;
+    NTSTATUS Status = WdfDriverCreate(Driver, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, &WdfDriver);
+    if (!NT_SUCCESS(Status)) return Status;
+    // Before the PEP exists: if this fails, nothing is registered yet.
+    Status = CpuKeepResident(WdfDriver);
     if (!NT_SUCCESS(Status)) return Status;
 
     PEP_INFORMATION PepInformation = {0};
@@ -652,10 +733,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Path) {
     KernelInformation.Version = PEP_KERNEL_INFORMATION_VERSION;
     KernelInformation.Size = sizeof(KernelInformation);
     Status = PoFxRegisterPluginEx(&PepInformation, 0, &KernelInformation);
-    if (NT_SUCCESS(Status)) {
-        CpuPpmKernelInformation = KernelInformation;
-        /* PoFx has no PEP-unregister API; keep its callback image resident. */
-        Driver->DriverUnload = NULL;
-    }
+    if (NT_SUCCESS(Status)) CpuPpmKernelInformation = KernelInformation;
     return Status;
 }

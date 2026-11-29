@@ -9,8 +9,12 @@ static VOID TestUnmap(PVOID Address, SIZE_T Bytes);
 static ULONGLONG TestTime(PULONGLONG Counter);
 static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
 static VOID TestStall(ULONG Microseconds);
+static KIRQL CurrentIrql;
+static KIRQL TestCurrentIrql(VOID) { return CurrentIrql; }
 
 #undef READ_REGISTER_ULONG
+#undef KeGetCurrentIrql
+#define KeGetCurrentIrql TestCurrentIrql
 #undef WRITE_REGISTER_ULONG
 #define READ_REGISTER_ULONG TestRead
 #define WRITE_REGISTER_ULONG TestWrite
@@ -47,8 +51,9 @@ static ULONG Registers[0x1000 / sizeof(ULONG)], Clock, Fuse, RawCode, TriggerMas
 static ULONG SocRegisters[0x1000 / sizeof(ULONG)], SocClock, SocReads, DescriptorCount;
 static ULONG SocFuse[MTK_LVTS_EFUSE_DATA1_WORDS], SocRcFuse[2];
 static BOOLEAN LoseSocClockOnSample, ChangeCalibrationOnSample, RestoreSocClock;
-static NTSTATUS RestoreClockStatus;
-static ULONG RestoreClockCalls;
+static NTSTATUS RestoreClockStatus, CkstStatus;
+static ULONG RestoreClockCalls, CkstCalls, CkstDataLength;
+static UCHAR CkstType;
 static ULONG Maps, Unmaps, MapFailure, Writes, ChannelReads, LastTrigger;
 static BOOLEAN StaleReady, MissingReady, LoseClockOnWait, RejectPower;
 static ULONGLONG Now;
@@ -63,9 +68,8 @@ static ULONG WaitQueueStarts, WaitQueuePurges, QueueRefs;
 static BOOLEAN Locked, CancelOnRetrieve;
 
 static ULONG TestRead(PULONG Address) {
-    if (Address == &Clock) return Clock;
+    /* Clock and SocClock are the INFRACFG_AO gate words; only CKST reports them. */
     if (Address == &Fuse) return Fuse;
-    if (Address == &SocClock) return SocClock;
     if ((ULONG_PTR)Address >= (ULONG_PTR)SocFuse &&
         (ULONG_PTR)Address < (ULONG_PTR)(SocFuse + ARRAYSIZE(SocFuse)))
         return *Address;
@@ -115,12 +119,12 @@ static PVOID TestMap(PHYSICAL_ADDRESS Address, SIZE_T Bytes, ULONG Protection) {
     CHECK(Address.QuadPart == NtcResources[Index].Address && Bytes == NtcResourceLength(Index, DescriptorCount == LvtsRcCalibration));
     CHECK(Protection == (PAGE_NOCACHE | (Index == AdcRegisters ? PAGE_READWRITE : PAGE_READONLY)));
     if (Maps == MapFailure) return NULL;
-    PVOID Regions[] = {Registers, &Clock, &Fuse, SocRegisters, &SocClock, SocFuse, SocRcFuse};
+    PVOID Regions[ResourceCount] = {Registers, &Fuse, SocRegisters, SocFuse, SocRcFuse};
     return Regions[Index];
 }
 static VOID TestUnmap(PVOID Address, SIZE_T Bytes) {
     CHECK(((Address == Registers || Address == SocRegisters) && Bytes == 0x1000) ||
-          ((Address == &Clock || Address == &Fuse || Address == &SocClock) && Bytes == 4) ||
+          (Address == &Fuse && Bytes == 4) ||
           (Address == SocFuse && Bytes == NtcResourceLength(LvtsCalibration, DescriptorCount == LvtsRcCalibration)) ||
           (Address == SocRcFuse && Bytes == sizeof(SocRcFuse)));
     Unmaps++;
@@ -173,13 +177,36 @@ static NTSTATUS TestAcpi(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target, WDFREQ
     ULONG Code, PWDF_MEMORY_DESCRIPTOR Input, PWDF_MEMORY_DESCRIPTOR Output,
     PWDF_REQUEST_SEND_OPTIONS Options, PULONG_PTR Bytes) {
     UNREFERENCED_PARAMETER(Globals);
-    CHECK(Target == TEST_LOWER && !Request && Code == IOCTL_ACPI_EVAL_METHOD && !Output && !Bytes);
+    CHECK(CurrentIrql == PASSIVE_LEVEL);
+    CHECK(Target == TEST_LOWER && !Request && Code == IOCTL_ACPI_EVAL_METHOD);
     CHECK(Input->Type == WdfMemoryDescriptorTypeBuffer && Input->u.BufferType.Length == sizeof(ACPI_EVAL_INPUT_BUFFER));
     PACPI_EVAL_INPUT_BUFFER Acpi = Input->u.BufferType.Buffer;
     CHECK(Acpi->Signature == ACPI_EVAL_INPUT_BUFFER_SIGNATURE);
+    CHECK(Options->Flags == WDF_REQUEST_SEND_OPTION_TIMEOUT && Options->Timeout == WDF_REL_TIMEOUT_IN_SEC(1));
+    if (Acpi->MethodName[0] == 'C' && Acpi->MethodName[1] == 'K' &&
+        Acpi->MethodName[2] == 'S' && Acpi->MethodName[3] == 'T') {
+        /* \_SB.NTC0.CKST: Buffer(8) {INFRACFG_AO+0x94, INFRACFG_AO+0x90}. */
+        CHECK(!Locked);  // Never evaluated under the thermal timer spinlock.
+        CHECK(Output && Bytes && Output->Type == WdfMemoryDescriptorTypeBuffer);
+        CHECK(Output->u.BufferType.Length == FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + 8);
+        CkstCalls++;
+        if (!NT_SUCCESS(CkstStatus)) return CkstStatus;
+        PACPI_EVAL_OUTPUT_BUFFER Eval = Output->u.BufferType.Buffer;
+        Eval->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+        Eval->Length = (ULONG)Output->u.BufferType.Length;
+        Eval->Count = 1;
+        Eval->Argument[0].Type = CkstType;
+        Eval->Argument[0].DataLength = (USHORT)CkstDataLength;
+        for (ULONG Index = 0; Index < 4; Index++) {
+            Eval->Argument[0].Data[Index] = (UCHAR)(Clock >> (8 * Index));
+            Eval->Argument[0].Data[4 + Index] = (UCHAR)(SocClock >> (8 * Index));
+        }
+        *Bytes = Eval->Length;
+        return STATUS_SUCCESS;
+    }
+    CHECK(!Output && !Bytes);
     CHECK(Acpi->MethodName[0] == 'L' && Acpi->MethodName[1] == 'V' &&
         Acpi->MethodName[2] == 'O' && Acpi->MethodName[3] == 'N');
-    CHECK(Options->Flags == WDF_REQUEST_SEND_OPTION_TIMEOUT && Options->Timeout == WDF_REL_TIMEOUT_IN_SEC(1));
     CHECK(Device.Region[LvtsRcCalibration] && SocClock != MAXULONG && (SocClock & LVTS_GATE));
     RestoreClockCalls++;
     if (RestoreSocClock) SocClock &= ~LVTS_GATE;
@@ -307,6 +334,11 @@ static VOID ResetFixture(VOID) {
     RestoreSocClock = FALSE;
     RestoreClockStatus = STATUS_OBJECT_NAME_NOT_FOUND;
     RestoreClockCalls = 0;
+    CkstStatus = STATUS_SUCCESS;
+    CkstCalls = 0;
+    CkstDataLength = 8;
+    CkstType = ACPI_METHOD_ARGUMENT_BUFFER;
+    CurrentIrql = PASSIVE_LEVEL;
     DescriptorCount = ResourceCount;
     MapFailure = Maps = Unmaps = Writes = ChannelReads = LastTrigger = 0;
     StaleReady = MissingReady = LoseClockOnWait = RejectPower = FALSE;
@@ -596,6 +628,48 @@ int TestMain(VOID) {
         CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_INSUFFICIENT_RESOURCES);
         CHECK(Unmaps == Index && !Writes);
     }
+
+    /* Extra non-writability flag bits from ACPI are tolerated. */
+    ResetFixture();
+    Descriptors[1][AdcRegisters].Flags |= CM_RESOURCE_MEMORY_PREFETCHABLE;
+    Descriptors[0][LvtsRegisters].Flags |= CM_RESOURCE_MEMORY_PREFETCHABLE;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS && Unmaps == ResourceCount);
+    ResetFixture();
+    Descriptors[1][Calibration].Flags = CM_RESOURCE_MEMORY_READ_WRITE;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR && !Maps);
+
+    /* A CKST failure of any kind is "clock gated": no AUXADC/LVTS MMIO. */
+    ResetFixture();
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CkstStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_DEVICE_NOT_READY && !Writes && CkstCalls == 1);
+    CkstStatus = STATUS_SUCCESS;
+    CkstDataLength = 4;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_DEVICE_NOT_READY && !Writes && CkstCalls == 2);
+    CkstDataLength = 8;
+    CkstType = ACPI_METHOD_ARGUMENT_INTEGER;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_DEVICE_NOT_READY && !Writes && CkstCalls == 3);
+    CkstType = ACPI_METHOD_ARGUMENT_BUFFER;
+    Clock = MAXULONG;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_DEVICE_NOT_READY && !Writes);
+    Clock = 0;
+    CurrentIrql = DISPATCH_LEVEL;  // Never sends the ACPI IOCTL above PASSIVE_LEVEL.
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_DEVICE_NOT_READY && !Writes && CkstCalls == 4);
+    CurrentIrql = PASSIVE_LEVEL;
+    SocFuse[0] = 62u << 24;
+    PrimeLvts(FALSE);
+    SocClock = 0;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    ReadSoc(1, STATUS_SUCCESS);
+    ULONG CkstBaseline = SocReads;
+    CkstStatus = STATUS_IO_TIMEOUT;
+    ReadSoc(1, STATUS_DEVICE_NOT_READY);
+    Read(0, STATUS_DEVICE_NOT_READY);
+    CHECK(SocReads == CkstBaseline);
+    CkstStatus = STATUS_SUCCESS;
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS && Unmaps == ResourceCount);
 
     ResetFixture();
     CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);

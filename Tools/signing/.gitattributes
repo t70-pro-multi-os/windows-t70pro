@@ -1,0 +1,4 @@
+# Copied as-is into the signing WinPE: keep their CRLF line endings.
+*.cmd -text
+*.ini -text
+*.TAG -text

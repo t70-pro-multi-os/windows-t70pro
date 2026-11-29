@@ -4,9 +4,17 @@
 
 #include <ntddk.h>
 #include <Library/MtkConnBoot.h>
+#include <Library/MtkConnEmiHandoff.h>
 #include "../MtkBtif/ConnPmic.h"
 #include "../MtkGpio/ConnPinsInterface.h"
 #include "../MtkMali/ConnPowerInterface.h"
+
+/* Stock mtk-btcvsd-snd: mediatek,infracfg = INFRACFG_AO (0x10001000) and
+ * mediatek,offset[0..1] = <0xf00 0x800>. Setting the bit disables the BTCVSD
+ * interrupt (mtk_btcvsd_snd_irq_disable); clearing it enables it. */
+#define T70_CONN_INFRACFG_AO_BASE 0x10001000ULL
+#define T70_CONN_SCO_IRQ_MASK_OFFSET 0x0f00U
+#define T70_CONN_SCO_IRQ_MASK 0x00000800U
 
 typedef struct {
     PUCHAR Window;
@@ -24,6 +32,12 @@ typedef struct {
     BOOLEAN BtifRestore;
     ULONG ScoIrqMaskBaseline;
     BOOLEAN ScoIrqMaskCaptured;
+    /* Interrupt-time (100 ns) deadline for every WaitUs during A-die probing;
+     * zero outside the probe. Each library poll keeps its own stock bound. */
+    ULONGLONG WaitDeadline;
+    /* LK-reserved consys EMI from the validated firmware handoff record. */
+    ULONGLONG EmiHandoffBase;
+    BOOLEAN EmiHandoffValid;
 } T70_CONN_BOOTSTRAP;
 
 /*
@@ -36,6 +50,18 @@ NTSTATUS T70ConnPrepareHardware(T70_CONN_BOOTSTRAP *Owner,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *TranslatedWindow,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawReset,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *TranslatedReset);
+
+/*
+ * Read the firmware CONN EMI handoff record (WCN0's read-only 0x40-byte
+ * resource at T70_CONN_EMI_HANDOFF_ADDRESS) and keep its LK-reserved region.
+ * An absent or invalid record fails with STATUS_DEVICE_NOT_READY: CONN must
+ * never substitute an OS allocation, because stock connsys DMA is confined to
+ * the LK region.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS T70ConnReadEmiHandoff(T70_CONN_BOOTSTRAP *Owner,
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawRecord,
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *TranslatedRecord);
 
 /*
  * Supply referenced provider interfaces and stable stock ROM image sets for

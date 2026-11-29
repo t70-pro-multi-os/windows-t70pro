@@ -12,6 +12,19 @@
 
 #pragma code_seg("PAGE")
 
+// DxgkCbAcquirePostDisplayOwnership leaves TargetId as D3DDDI_ID_UNINITIALIZED
+// after a system boot, and a reported D3DDDIFMT_R8G8B8 must be ignored (WDK).
+// The firmware DFBI fixes BGRX8 with a 32-bit pitch, so only base, geometry and
+// pitch have to agree with it.
+static BOOLEAN MtkPostMatchesHandoff(DXGK_DISPLAY_INFORMATION *d, const MTK_FB_HANDOFF *h)
+{
+    PAGED_CODE();
+    if (d->TargetId == D3DDDI_ID_UNINITIALIZED) d->TargetId = 0;
+    if (d->ColorFormat == D3DDDIFMT_R8G8B8) d->ColorFormat = D3DDDIFMT_X8R8G8B8;
+    return (ULONGLONG)d->PhysicAddress.QuadPart == h->Base && d->Width == h->Width &&
+        d->Height == h->Height && d->Pitch == h->Pitch && d->TargetId == 0 &&
+        (d->ColorFormat == D3DDDIFMT_X8R8G8B8 || d->ColorFormat == D3DDDIFMT_A8R8G8B8);
+}
 
 BASIC_DISPLAY_DRIVER::BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceObject) : m_pPhysicalDevice(pPhysicalDeviceObject),
                                                                                         m_MonitorPowerState(PowerDeviceD0),
@@ -72,16 +85,19 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     if (!NT_SUCCESS(status)) return status;
     status = CheckHardware();
     if (!NT_SUCCESS(status) || memcmp(&first,&m_Handoff,sizeof(first)) ||
-        d->PhysicAddress.QuadPart != m_Handoff.Base || d->Width != m_Handoff.Width ||
-        d->Height != m_Handoff.Height || d->Pitch != m_Handoff.Pitch ||
-        (d->ColorFormat != D3DDDIFMT_X8R8G8B8 && d->ColorFormat != D3DDDIFMT_A8R8G8B8) || d->TargetId != 0)
+        !MtkPostMatchesHandoff(d,&m_Handoff))
         return STATUS_GRAPHICS_DRIVER_MISMATCH;
     status = MapFrameBuffer(d->PhysicAddress,(ULONG)((SIZE_T)d->Pitch*d->Height),&m_CurrentModes[0].FrameBuffer.Ptr);
     if (!NT_SUCCESS(status)) return status;
+    // Device-memory-safe clear (aligned volatile stores, never CRT memset).
+    if (!MtkFbClear(m_CurrentModes[0].FrameBuffer.Ptr,(SIZE_T)d->Pitch*d->Height)) {
+        UnmapFrameBuffer(m_CurrentModes[0].FrameBuffer.Ptr,(ULONG)((SIZE_T)d->Pitch*d->Height));
+        m_CurrentModes[0].FrameBuffer.Ptr = NULL;
+        return STATUS_DATATYPE_MISALIGNMENT;
+    }
+    KeMemoryBarrier();
     m_CurrentModes[0].Flags.FrameBufferIsActive = TRUE;
     m_CurrentModes[0].Flags.SourceNotVisible = TRUE;
-    RtlZeroMemory(m_CurrentModes[0].FrameBuffer.Ptr,(SIZE_T)d->Pitch*d->Height);
-    KeMemoryBarrier();
     m_CurrentModes[0].Flags.IsInternal = TRUE;
     m_CurrentModes[0].Rotation = D3DKMDT_VPPR_IDENTITY;
     m_CurrentModes[0].Scaling = D3DKMDT_VPPS_IDENTITY;
@@ -151,23 +167,31 @@ NTSTATUS BASIC_DISPLAY_DRIVER::ReacquireFrameBuffer(BOOLEAN MapBuffer)
     if (!NT_SUCCESS(status)) return status;
     MTK_FB_HANDOFF first=m_Handoff;
     DXGK_DISPLAY_INFORMATION d={};
-    status=m_DxgkInterface.DxgkCbAcquirePostDisplayOwnership(m_DxgkInterface.DeviceHandle,&d);
-    if (!NT_SUCCESS(status)) return status;
+    NTSTATUS post=m_DxgkInterface.DxgkCbAcquirePostDisplayOwnership(m_DxgkInterface.DeviceHandle,&d);
     status=CheckHardware();
+    if (!NT_SUCCESS(status)) return status;
     auto m=&m_CurrentModes[0];
-    if (!NT_SUCCESS(status) || memcmp(&first,&m_Handoff,sizeof(first)) ||
-        d.PhysicAddress.QuadPart!=m_Handoff.Base || d.Width!=m_Handoff.Width ||
-        d.Height!=m_Handoff.Height || d.Pitch!=m_Handoff.Pitch || d.TargetId!=0 ||
-        (d.ColorFormat!=D3DDDIFMT_X8R8G8B8 && d.ColorFormat!=D3DDDIFMT_A8R8G8B8) ||
+    if (!NT_SUCCESS(post) || !d.Width) {
+        // Outside a hibernate resume Dxgk usually has no current POST mode
+        // (failure or Width 0). The inherited scanout is then described only by
+        // the firmware DFBI, read identically on both sides of the callback.
+        d=m->DispInfo;
+        d.PhysicAddress.QuadPart=(LONGLONG)m_Handoff.Base;
+        d.Pitch=m_Handoff.Pitch;
+    }
+    if (memcmp(&first,&m_Handoff,sizeof(first)) || !MtkPostMatchesHandoff(&d,&m_Handoff) ||
         d.Width!=m->DispInfo.Width || d.Height!=m->DispInfo.Height)
         return STATUS_GRAPHICS_DRIVER_MISMATCH;
     if (!MapBuffer) return STATUS_SUCCESS;
     PVOID mapped=NULL;
     status=MapFrameBuffer(d.PhysicAddress,(ULONG)((SIZE_T)d.Pitch*d.Height),&mapped);
     if (!NT_SUCCESS(status)) return status;
+    if (!MtkFbClear(mapped,(SIZE_T)d.Pitch*d.Height)) {
+        UnmapFrameBuffer(mapped,(ULONG)((SIZE_T)d.Pitch*d.Height));
+        return STATUS_DATATYPE_MISALIGNMENT;
+    }
     m->DispInfo=d; m->FrameBuffer.Ptr=mapped;
     m->Flags.FullscreenPresent=TRUE;
-    RtlZeroMemory(mapped,(SIZE_T)d.Pitch*d.Height);
     KeMemoryBarrier(); m->Flags.FrameBufferIsActive=TRUE;
     return STATUS_SUCCESS;
 }
@@ -186,6 +210,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_ ULONG HardwareUid,
         m_LastResumeStatus=STATUS_DEVICE_BUSY;
         return STATUS_SUCCESS;
     }
+    // D0 to D0 (for example the monitor notification at boot) changes nothing;
+    // do not unmap and blank a desktop that may not be presented again soon.
+    if (DevicePowerState==PowerDeviceD0 && IsScanoutReady() &&
+        (HardwareUid==DISPLAY_ADAPTER_HW_ID ? m_AdapterPowerState : m_MonitorPowerState)==PowerDeviceD0)
+        return STATUS_SUCCESS;
     // This DOD owns inherited scanout only. Logical low power blanks and gates
     // CPU access; panel/clock rail management remains the platform's job.
     if (DevicePowerState!=PowerDeviceD0 && IsScanoutReady()) BlackOutScreen(0);
@@ -369,19 +398,28 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CheckHardware()
         DISPLAY_ADAPTER_HW_ID,&in,sizeof(in),out,sizeof(storage));
     const ULONG head = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data);
     if (!NT_SUCCESS(status)) return status;
-    if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out->Count != 1 ||
-        out->Length != head+9 || out->Argument[0].Type != ACPI_METHOD_ARGUMENT_STRING ||
-        out->Argument[0].DataLength != 9 || memcmp(out->Argument[0].Data,"HANA678C",9))
+    // Validate by content: the first argument must lie inside both the reported
+    // Length and our buffer; Length may include ACPI padding.
+    ULONG used = head + out->Argument[0].DataLength;
+    if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || !out->Count ||
+        out->Length > sizeof(storage) || used > out->Length ||
+        out->Argument[0].Type != ACPI_METHOD_ARGUMENT_STRING ||
+        out->Argument[0].DataLength < 8 || memcmp(out->Argument[0].Data,"HANA678C",8))
         return STATUS_GRAPHICS_DRIVER_MISMATCH;
+    for (ULONG i = 8; i < out->Argument[0].DataLength; i++)
+        if (out->Argument[0].Data[i]) return STATUS_GRAPHICS_DRIVER_MISMATCH;
     RtlZeroMemory(storage.Bytes,sizeof(storage));
     in.MethodNameAsUlong = 'IBFD';
     status = m_DxgkInterface.DxgkCbEvalAcpiMethod(m_DxgkInterface.DeviceHandle,
         DISPLAY_ADAPTER_HW_ID,&in,sizeof(in),out,sizeof(storage));
     if (!NT_SUCCESS(status)) return status;
     MTK_FB_HANDOFF h = {};
-    if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || out->Count != 1 ||
-        out->Length != head+sizeof(h) || out->Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
-        out->Argument[0].DataLength != sizeof(h)) return STATUS_ACPI_INVALID_DATA;
+    used = head + out->Argument[0].DataLength;
+    // A longer buffer is accepted; its first 48 bytes are validated by content.
+    if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || !out->Count ||
+        out->Length > sizeof(storage) || used > out->Length ||
+        out->Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
+        out->Argument[0].DataLength < sizeof(h)) return STATUS_ACPI_INVALID_DATA;
     RtlCopyMemory(&h,out->Argument[0].Data,sizeof(h));
     if (!MtkFbValidateHandoff(&h)) return STATUS_DEVICE_NOT_READY;
     m_Handoff = h;
@@ -428,8 +466,9 @@ NTSTATUS BASIC_DISPLAY_DRIVER::PresentDisplayOnly(_In_ CONST DXGKARG_PRESENT_DIS
         !IsDriverActive() || pPresentDisplayOnly->BytesPerPixel != 4 ||
         pPresentDisplayOnly->Flags.Value & ~1U) return STATUS_INVALID_PARAMETER;
     CURRENT_BDD_MODE *m = &m_CurrentModes[0];
-    if (!IsScanoutReady()) return STATUS_DEVICE_NOT_READY;
-    if (m->Flags.SourceNotVisible) return STATUS_SUCCESS;
+    // Presents must still be honored while the monitor is off (WDK CommitVidPn
+    // flags). Drop the frame; scanout return always forces a full repaint.
+    if (!IsScanoutReady() || m->Flags.SourceNotVisible) return STATUS_SUCCESS;
     auto rotation = pPresentDisplayOnly->Flags.Rotate ? m->Rotation : D3DKMDT_VPPR_IDENTITY;
     NTSTATUS status = m_HardwareBlt[0].ExecutePresentDisplayOnly((BYTE*)m->FrameBuffer.Ptr,32,
         (BYTE*)pPresentDisplayOnly->pSource,4,pPresentDisplayOnly->Pitch,
@@ -492,7 +531,7 @@ VOID BASIC_DISPLAY_DRIVER::BlackOutScreen(D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceI
     if (SourceId >= MAX_VIEWS) return;
     auto m = &m_CurrentModes[SourceId];
     if (IsScanoutReady() && m->Flags.FrameBufferIsActive && m->FrameBuffer.Ptr) {
-        RtlZeroMemory(m->FrameBuffer.Ptr,(SIZE_T)m->DispInfo.Pitch*m->DispInfo.Height);
+        (void)MtkFbClear(m->FrameBuffer.Ptr,(SIZE_T)m->DispInfo.Pitch*m->DispInfo.Height);
         KeMemoryBarrier();
     }
 }

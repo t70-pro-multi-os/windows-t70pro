@@ -66,6 +66,7 @@ typedef NTSTATUS (*PCREATE_COMMON_BUFFER_FROM_MDL)(PDMA_ADAPTER,struct _MDL *,DM
 typedef struct {ULONG Size;PFREE_COMMON_BUFFER FreeCommonBuffer;PALLOCATE_COMMON_BUFFER_EX AllocateCommonBufferEx;PCREATE_COMMON_BUFFER_FROM_MDL CreateCommonBufferFromMdl;void (*PutDmaAdapter)(PDMA_ADAPTER);} DMA_OPERATIONS,*PDMA_OPERATIONS;
 struct _DMA_ADAPTER {USHORT Version,Size;PDMA_OPERATIONS DmaOperations;};
 volatile void *RtlCopyDeviceMemory(volatile void *,volatile const void *,size_t);
+void KeStallExecutionProcessor(ULONG Microseconds);
 struct _DRIVER_OBJECT; struct _DEVICE_OBJECT; struct _IRP;
 typedef struct _DRIVER_OBJECT DRIVER_OBJECT,*PDRIVER_OBJECT;
 typedef struct _DEVICE_OBJECT *PDEVICE_OBJECT;

@@ -51,7 +51,8 @@ electrical = [
     (0x11EA00E4, 0x3E), (0x11EA00F8, 0x3E), (0x11EA00F4, 1),
 ]
 pad_mux = [(0x1000538c, 0x90000000), (0x1000539c, 0x99999)]
-tune = [(0x11EF0000, 0xB000), (0x11EF0004, 0xC00)]
+# mtk-mmc.c msdc_init_hw for mt6789: SDC_RX_ENH_EN | PAD_DAT_RD_RXDLY_SEL, PAD_CMD_RD_RXDLY_SEL.
+tune = [(0x11EF0000, 0xA000), (0x11EF0004, 0x800)]
 
 cases = [
     ("card present", "SDCD", {}, 1, []),

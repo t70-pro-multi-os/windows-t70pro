@@ -9,7 +9,7 @@
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD MgDeviceAdd;
 EVT_WDF_DRIVER_UNLOAD MgDriverUnload;
-EVT_WDFDEVICE_WDM_IRP_PREPROCESS MgPnpPreprocess;
+EVT_WDF_DEVICE_PNP_STATE_CHANGE_NOTIFICATION MgPnpStateChange;
 GPIO_CLIENT_PREPARE_CONTROLLER MgPrepare;
 GPIO_CLIENT_RELEASE_CONTROLLER MgRelease;
 GPIO_CLIENT_START_CONTROLLER MgControllerStart;
@@ -277,25 +277,35 @@ static VOID BeginTransition(MG_DEVICE *D) {
     KeStallExecutionProcessor(1);
 }
 static VOID EndTransition(MG_DEVICE *D) { InterlockedExchange(&D->PowerTransition,0); }
-/* GpioClx owns the WDF PnP callbacks. Preprocess only surprise removal and
- * return the IRP to WDF; never replace the class extension's power callbacks. */
-NTSTATUS MgPnpPreprocess(WDFDEVICE Device,PIRP Irp) {
-  MG_INTERFACE_CONTEXT *Q=MgGetInterfaceContext(Device); MG_DEVICE *D; unsigned Drop=0,I;
-  if (IoGetCurrentIrpStackLocation(Irp)->MinorFunction==IRP_MN_SURPRISE_REMOVAL) {
-    ExAcquireFastMutex(&Q->Gate); Q->SurpriseRemoved=TRUE; D=Q->Controller;
-    if (D) {
-      MgAcquireConfigurationLock(D); BeginTransition(D);
-      D->Core.Active=0; D->SeenStart=FALSE;
-      for (I=0;I<2;I++) if (D->LnaToken[I]) { D->LnaToken[I]=0; Drop++; }
-      if (D->ConnPinsToken) { D->ConnPinsToken=0; Drop++; }
-      MgReleaseConfigurationLock(D);
-    }
-    ExReleaseFastMutex(&Q->Gate);
-    /* The hardware no longer exists. Do not attempt a pin restore or any MMIO. */
-    while (Drop) { Drop--; MgInterfaceDereference(Q); }
+/* GpioClx owns the WDF PnP/power callbacks, and its
+ * GPIO_CLX_ProcessAddDevicePreDeviceCreate already fills this DeviceInit's
+ * IRP_MJ_PNP preprocess slot (IRP_MN_QUERY_DEVICE_RELATIONS) and IRP_MJ_POWER.
+ * KMDF keeps one preprocess slot per major function and rejects a second
+ * minor list with STATUS_INVALID_DEVICE_REQUEST, which failed AddDevice.
+ * Observe surprise removal through PnP state-entry notifications instead.
+ * KMDF delivers EnterState before the state's entry function, so this runs
+ * before EvtDeviceSurpriseRemoval and before the D0 exit that calls
+ * CLIENT_StopController. Every surprise-removal state of an FDO is listed. */
+static const WDF_DEVICE_PNP_STATE MgSurpriseRemovalStates[]={
+  WdfDevStatePnpInitSurpriseRemoved,WdfDevStatePnpSurpriseRemove,
+  WdfDevStatePnpQueriedSurpriseRemove,WdfDevStatePnpSurpriseRemoveIoStarted,
+  WdfDevStatePnpFailedSurpriseRemoved};
+VOID MgPnpStateChange(WDFDEVICE Device,PCWDF_DEVICE_PNP_NOTIFICATION_DATA Data) {
+  MG_INTERFACE_CONTEXT *Q; MG_DEVICE *D; unsigned Drop=0,I;
+  if (!Data || Data->Type!=StateNotificationEnterState) return;
+  Q=MgGetInterfaceContext(Device);
+  if (!Q) return;
+  ExAcquireFastMutex(&Q->Gate); Q->SurpriseRemoved=TRUE; D=Q->Controller;
+  if (D) {
+    MgAcquireConfigurationLock(D); BeginTransition(D);
+    D->Core.Active=0; D->SeenStart=FALSE;
+    for (I=0;I<2;I++) if (D->LnaToken[I]) { D->LnaToken[I]=0; Drop++; }
+    if (D->ConnPinsToken) { D->ConnPinsToken=0; Drop++; }
+    MgReleaseConfigurationLock(D);
   }
-  IoSkipCurrentIrpStackLocation(Irp);
-  return WdfDeviceWdmDispatchPreprocessedIrp(Device,Irp);
+  ExReleaseFastMutex(&Q->Gate);
+  /* The hardware no longer exists. Do not attempt a pin restore or any MMIO. */
+  while (Drop) { Drop--; MgInterfaceDereference(Q); }
 }
 NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
   MG_DEVICE *D=Context; ULONG I,Mem=0,Irqs=0,Count; PHYSICAL_ADDRESS Bases[MG_SPACES]; MG_IO Io;
@@ -313,8 +323,8 @@ NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST 
     PCM_PARTIAL_RESOURCE_DESCRIPTOR Q=WdfCmResourceListGetDescriptor(Raw,I);
     if (!R || !Q || R->Type!=Q->Type) return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (R->Type==CmResourceTypeMemory) {
-      if (Mem>=MG_SPACES || Irqs || Q->u.Memory.Start.QuadPart!=Expected[Mem] ||
-          R->u.Memory.Start.QuadPart!=Expected[Mem] || Q->u.Memory.Length!=MG_MMIO_LENGTH ||
+      if (Mem>=MG_SPACES || Irqs || (ULONGLONG)Q->u.Memory.Start.QuadPart!=Expected[Mem] ||
+          (ULONGLONG)R->u.Memory.Start.QuadPart!=Expected[Mem] || Q->u.Memory.Length!=MG_MMIO_LENGTH ||
           R->u.Memory.Length!=MG_MMIO_LENGTH) return STATUS_DEVICE_CONFIGURATION_ERROR;
       Bases[Mem++]=R->u.Memory.Start;
     } else if (R->Type==CmResourceTypeInterrupt) {
@@ -620,11 +630,13 @@ NTSTATUS MgWritePins(PVOID Context,PGPIO_WRITE_PINS_MASK_PARAMETERS P) {
 NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_OBJECT_ATTRIBUTES A; WDFDEVICE Device; NTSTATUS S;
   MG_INTERFACE_CONTEXT *Q; MTK_GPS_LNA_INTERFACE Interface={0}; WDF_QUERY_INTERFACE_CONFIG Query;
-  MTK_CONN_PINS_INTERFACE ConnPins={0};
-  UCHAR Minor=IRP_MN_SURPRISE_REMOVAL;
+  MTK_CONN_PINS_INTERFACE ConnPins={0}; ULONG I;
   S=GPIO_CLX_ProcessAddDevicePreDeviceCreate(Driver,Init,&A); if (!NT_SUCCESS(S)) return S;
-  S=WdfDeviceInitAssignWdmIrpPreprocessCallback(Init,MgPnpPreprocess,IRP_MJ_PNP,&Minor,1);
-  if (!NT_SUCCESS(S)) return S;
+  for (I=0;I<RTL_NUMBER_OF(MgSurpriseRemovalStates);I++) {
+    S=WdfDeviceInitRegisterPnpStateChangeCallback(Init,MgSurpriseRemovalStates[I],
+        MgPnpStateChange,StateNotificationEnterState);
+    if (!NT_SUCCESS(S)) return S;
+  }
   S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return S;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,MG_INTERFACE_CONTEXT);
   S=WdfObjectAllocateContext(Device,&A,(PVOID *)&Q); if (!NT_SUCCESS(S)) return S;

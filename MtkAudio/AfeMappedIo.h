@@ -9,6 +9,10 @@ typedef struct {
  uint64_t PhysicalBase;
  volatile void *VirtualBase;
  size_t Length;
+ /* Nonzero: the owner found the audio power domain/bus clocks unverified
+  * (adapter D0 after a power loss) and no register may be touched. Both
+  * callbacks then fail with STATUS_DEVICE_NOT_READY before any access. */
+ volatile LONG AccessClosed;
 } T70_AFE_MAPPED_IO;
 /* Caller supplies an already valid resident Windows device mapping for exactly
  * AFE 0x11210000/0x2000. The numeric tuple cannot prove the mapping or ownership.

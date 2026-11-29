@@ -43,10 +43,14 @@ NTSTATUS MtkMaliVmShutdown(MALI_VM *V) {
 }
 NTSTATUS MtkMaliVmUpdate(MALI_VM *V,MALI_WDDM_BRIDGE *Bridge,uint64_t Owner,DXGKARG_BUILDPAGINGBUFFER *A) {
     if(!VmValid(V) || !Bridge || !Owner || !A || A->Operation!=DXGK_OPERATION_UPDATE_PAGE_TABLE)return STATUS_INVALID_PARAMETER;
-    if(V->HoldCount)return STATUS_DEVICE_BUSY;
+    /* An in-flight submission freezes its own process's tables only; another
+       process's GPU VA space is never walked by that job. */
+    for(MALI_VM_HOLD *H=V->Holds;H;H=H->Next)if(H->Owner==Owner)return STATUS_DEVICE_BUSY;
     DXGKARG_BUILDPAGINGBUFFER Snapshot=*A;
     DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *U=&Snapshot.UpdatePageTable;
-    if(A->pDmaBuffer || U->UpdateMode!=DXGK_PAGETABLEUPDATE_CPU_VIRTUAL || U->PageTableLevel>=4 ||
+    /* A non-NULL pDmaBuffer is the normal paging buffer: the CPU update is
+       still done now and nothing is written into the buffer. */
+    if(U->UpdateMode!=DXGK_PAGETABLEUPDATE_CPU_VIRTUAL || U->PageTableLevel>=4 ||
        U->DriverProtection || U->Reserved0 || U->Flags.Reserved || U->Flags.Use64KBPages || U->Flags.NativeFence ||
        U->pPageTableEntries64KB)return STATUS_NOT_SUPPORTED;
     uintptr_t Cpu=(uintptr_t)U->PageTableAddress.CpuVirtual;
@@ -151,6 +155,22 @@ NTSTATUS MtkMaliVmLookup(MALI_VM *V,const MALI_VM_HOLD *H,uint64_t Va,MALI_VM_PA
         P.Flags=MaliPteValid|MaliPteRead|((E&128u)?MaliPteWrite:0)|((E&(UINT64_C(1)<<54))?0:MaliPteExecute)|
             ((E&8u)?MaliPteCached:0);
         *Out=P;return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_ADDRESS;
+}
+NTSTATUS MtkMaliVmTranslate(MALI_VM *V,uint64_t Owner,uint64_t Root,uint64_t Va,uint64_t *Out) {
+    if(!VmValid(V) || !Owner || !Out || !VmPhysical(Root) || Va>=MALI_JM_VA_LIMIT)return STATUS_INVALID_PARAMETER;
+    uint64_t Pa=Root,Seen[4];
+    for(UINT Level=0;Level<4;Level++) {
+        for(UINT J=0;J<Level;J++)if(Seen[J]==Pa)return STATUS_INVALID_ADDRESS;
+        Seen[Level]=Pa;VM_TABLE *T=VmFind(V,Pa);
+        if(!T || T->Owner!=Owner || T->Level!=3-Level)return STATUS_INVALID_ADDRESS;
+        UINT Index=(UINT)((Va>>(39-Level*9))&511u);
+        if(!(T->Known[Index>>6]&(UINT64_C(1)<<(Index&63u))))return STATUS_INVALID_ADDRESS;
+        uint64_t E=T->Entries[Index];if(!E)return STATUS_GRAPHICS_ALLOCATION_INVALID;
+        Pa=E&VM_PA_MASK;if(!VmPhysical(Pa))return STATUS_INVALID_ADDRESS;
+        if(Level<3){if((E&~VM_PA_MASK)!=0x403)return STATUS_INVALID_ADDRESS;continue;}
+        *Out=Pa|(Va&4095u);return STATUS_SUCCESS;
     }
     return STATUS_INVALID_ADDRESS;
 }

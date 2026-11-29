@@ -66,6 +66,16 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&TestPerformanceCounter),
 #define StorPortIssueDpc TestIssueDpc
 #define StorPortAcquireSpinLock TestAcquireSpinLock
 #define StorPortReleaseSpinLock TestReleaseSpinLock
+PUCHAR TestRegistryBuffer(PVOID,PULONG);
+BOOLEAN TestRegistryWrite(PVOID,PUCHAR,ULONG,ULONG,PUCHAR,ULONG);
+VOID TestRegistryFree(PVOID,PUCHAR);
+#define StorPortAllocateRegistryBuffer TestRegistryBuffer
+#define StorPortRegistryWrite TestRegistryWrite
+#define StorPortFreeRegistryBuffer TestRegistryFree
+ULONG TestInitializeWorker(PVOID,PVOID *);
+ULONG TestQueueWorkItem(PVOID,PHW_WORKITEM,PVOID,PVOID);
+#define StorPortInitializeWorker TestInitializeWorker
+#define StorPortQueueWorkItem TestQueueWorkItem
 #include "Driver.c"
 #pragma function(memcpy,memset)
 static void MaybeInjectFatalDuringCopy(void *,size_t);
@@ -118,7 +128,7 @@ static ULONG Maps,Unmaps,MapFail,DmaFail,PhysicalCalls,PhysicalBad,WriteCount,Co
 static ULONG TimerArmCount,TimerCancelCount;
 static ULONG CompletedStatus,CompletedBytes,LockDepth,SyncCalls;
 static ULONG DpcDepth, DpcIssueCount, DpcDispatchCount, DpcInitCount, PassiveInitCount;
-static ULONG AcquireCount, InjectFatalAcquireAt, LinkDownCount;
+static ULONG AcquireCount, InjectFatalAcquireAt, LinkDownCount, BusChangeCount;
 static BOOLEAN HceStuck, IeStuck, DpcQueued, PassiveInitAllowed, InjectFatalDuringCopy, TimerScheduled;
 static BOOLEAN InjectStopDuringCopy, ReenterOnComplete, ReentrantStartResult;
 static SCSI_ADAPTER_CONTROL_STATUS StopDuringCopyStatus;
@@ -144,7 +154,48 @@ static void MaybeInjectFatalDuringCopy(void *Destination,size_t Offset) {
     LockDepth++; (void)UfsInterrupt(&D); LockDepth--;
   }
 }
+static UCHAR RegistryBuffer[512];
+static UFS_FIND_RECORD LastRecord;
+static UFS_INIT_RECORD LastInit;
+static ULONG RegistryAllocs,RegistryWrites,RegistryFrees,InitAllocs,InitWrites;
+static ULONG WorkerInits,WorkQueued;
+static PHW_WORKITEM SavedWork;
+static UCHAR WorkerToken;
+ULONG TestInitializeWorker(PVOID Extension,PVOID *Worker) {
+  CHECK(Extension==&D && Worker && !LockDepth && !DpcDepth);
+  WorkerInits++; *Worker=&WorkerToken; return STOR_STATUS_SUCCESS;
+}
+ULONG TestQueueWorkItem(PVOID Extension,PHW_WORKITEM Callback,PVOID Worker,PVOID Context) {
+  CHECK(Extension==&D && Callback==UfsRecordWork && Worker==&WorkerToken && !Context && !LockDepth && !SavedWork);
+  WorkQueued++; SavedWork=Callback; return STOR_STATUS_SUCCESS;
+}
+static void RunWork(void) {
+  PHW_WORKITEM Work=SavedWork;
+  CHECK(!LockDepth && !DpcDepth);
+  SavedWork=NULL; if(Work) Work(&D,NULL,&WorkerToken);
+}
+PUCHAR TestRegistryBuffer(PVOID Extension,PULONG Length) {
+  CHECK(Extension==&D && Length && (*Length==sizeof(UFS_FIND_RECORD) || *Length==sizeof(UFS_INIT_RECORD)));
+  if(*Length==sizeof(UFS_INIT_RECORD)) { CHECK(!LockDepth && !DpcDepth); InitAllocs++; return RegistryBuffer; }
+  RegistryAllocs++; return RegistryBuffer;
+}
+BOOLEAN TestRegistryWrite(PVOID Extension,PUCHAR Name,ULONG Global,ULONG Type,PUCHAR Buffer,ULONG Length) {
+  static const char Expected[]="T70FindAdapter",ExpectedInit[]="T70Init"; ULONG I;
+  if(Length==sizeof(UFS_INIT_RECORD)) {
+    CHECK(Extension==&D && Global==1 && Type==REG_BINARY && Buffer==RegistryBuffer && !LockDepth && !DpcDepth);
+    for(I=0;I<sizeof(ExpectedInit);I++) CHECK(Name[I]==(UCHAR)ExpectedInit[I]);
+    RtlCopyMemory(&LastInit,Buffer,sizeof(LastInit)); InitWrites++; return TRUE;
+  }
+  CHECK(Extension==&D && Global==1 && Type==REG_BINARY && Buffer==RegistryBuffer && Length==sizeof(LastRecord));
+  for(I=0;I<sizeof(Expected);I++) CHECK(Name[I]==(UCHAR)Expected[I]);
+  RtlCopyMemory(&LastRecord,Buffer,sizeof(LastRecord)); RegistryWrites++; return TRUE;
+}
+VOID TestRegistryFree(PVOID Extension,PUCHAR Buffer) {
+  CHECK(Extension==&D && Buffer==RegistryBuffer); RegistryFrees++;
+}
 static void Reset(void) {
+  RegistryAllocs=RegistryWrites=RegistryFrees=0; RtlZeroMemory(&LastRecord,sizeof(LastRecord));
+  InitAllocs=InitWrites=WorkerInits=WorkQueued=0; SavedWork=NULL; RtlZeroMemory(&LastInit,sizeof(LastInit));
   RtlZeroMemory(&D,sizeof(D)); RtlZeroMemory(Reg,sizeof(Reg)); RtlZeroMemory(&Config,sizeof(Config));
   RtlZeroMemory(Ranges,sizeof(Ranges)); RtlZeroMemory(&S,sizeof(S)); RtlZeroMemory(&Second,sizeof(Second));
   RtlFillMemory(Dma,sizeof(Dma),0xa5); RtlFillMemory(Data,sizeof(Data),0x7a); RtlFillMemory(Sense,sizeof(Sense),0x7b);
@@ -158,7 +209,7 @@ static void Reset(void) {
   Maps=Unmaps=MapFail=DmaFail=PhysicalCalls=PhysicalBad=WriteCount=Completes=Timers=Stalls=0;
   TimerArmCount=TimerCancelCount=0; TimerScheduled=FALSE;
   LockDepth=SyncCalls=DpcDepth=DpcIssueCount=DpcDispatchCount=DpcInitCount=PassiveInitCount=0;
-  AcquireCount=InjectFatalAcquireAt=LinkDownCount=0;
+  AcquireCount=InjectFatalAcquireAt=LinkDownCount=BusChangeCount=0;
   DpcQueued=FALSE; PassiveInitAllowed=TRUE;
   HceStuck=IeStuck=InjectFatalDuringCopy=InjectStopDuringCopy=FALSE;
   StopDuringCopyStatus=ScsiAdapterControlUnsuccessful;
@@ -228,6 +279,9 @@ VOID TestNotify(SCSI_NOTIFICATION_TYPE Type,PVOID E,...) {
     Timers++;
   } else if(Type==LinkDown) {
     CHECK(!LockDepth && DpcDepth==1); LinkDownCount++;
+  } else if(Type==BusChangeDetected) {
+    UCHAR PathId=(UCHAR)va_arg(A,int);
+    CHECK(!PathId && !LockDepth && DpcDepth==1 && D.Stage==UfsReady); BusChangeCount++;
   } else CHECK(FALSE);
   va_end(A);
 }
@@ -346,6 +400,8 @@ static void Ready(void) {
   Finish(TRUE); CHECK(Interrupt() && D.Stage==UfsCapacity && D.Transport.Active);
   CHECK(Dma[MTK_UFS_COMMAND_OFFSET+16]==0x9e && Dma[MTK_UFS_COMMAND_OFFSET+2]==2);
   Capacity(); Finish(FALSE); CHECK(Interrupt() && D.Stage==UfsReady && !D.Transport.Active);
+  /* Ready is reached after HwInitialize: Storport is asked to rescan BTL 0:0:0. */
+  CHECK(BusChangeCount==1);
   UfsTimer(&D); CHECK(!D.TimerArmed && !TimerScheduled);
 }
 static void ReadRequest(void);
@@ -607,18 +663,49 @@ ULONG TestMain(void) {
   CHECK(Registered.AdapterInterfaceType==ACPIBus && Registered.SrbExtensionSize==16 && Registered.NumberOfAccessRanges==2);
   CHECK(Registered.SrbTypeFlags==1 && !Registered.HwBuildIo && !Registered.HwFreeAdapterResources);
   for(I=0;I<13;I++) {
+    static const ULONG Reason[13]={UfsFindConfig,UfsFindNoHandoff,UfsFindRanges,UfsFindRanges,UfsFindNoHandoff,
+      UfsFindNotMemory,UfsFindUnknownRange,UfsFindUnknownRange,UfsFindUnknownRange,UfsFindUnknownRange,
+      UfsFindUnknownRange,UfsFindNotMemory,UfsFindNoRegisters};
     Reset();
     switch(I) {
-    case 0: Config.Length--; break; case 1: Config.NumberOfAccessRanges=1; break;
-    case 2: Config.AccessRanges=NULL; break; case 3: Config.InterruptMode=Latched; break;
-    case 4: Config.BusInterruptVector=0; break; case 5: Ranges[0].RangeInMemory=FALSE; break;
-    case 6: Ranges[0].RangeLength=0x3000; break; case 7: Ranges[1]=Ranges[0]; break;
+    case 0: Config.Length=UFS_CONFIG_USED_BYTES-1; break; case 1: Config.NumberOfAccessRanges=1; break;
+    case 2: Config.AccessRanges=NULL; break; case 3: Config.NumberOfAccessRanges=0; break;
+    case 4: Ranges[1].RangeLength=0; break; case 5: Ranges[0].RangeInMemory=FALSE; break;
+    case 6: Ranges[0].RangeLength=0x2000; break; case 7: Ranges[1]=Ranges[0]; break;
     case 8: Ranges[1].RangeStart.QuadPart++; break;
-    case 9: Ranges[1].RangeLength++; break; case 10: Ranges[0].RangeStart.QuadPart++; break;
-    case 11: Ranges[1].RangeInMemory=FALSE; break; case 12: Config.NumberOfAccessRanges=3; break;
+    case 9: Ranges[1].RangeLength=15; break; case 10: Ranges[0].RangeStart.QuadPart++; break;
+    case 11: Ranges[1].RangeInMemory=FALSE; break; case 12: Ranges[0].RangeLength=0; break;
     }
     CHECK(Find()==SP_RETURN_BAD_CONFIG && !Maps && !WriteCount);
+    CHECK(RegistryAllocs==1 && RegistryWrites==1 && RegistryFrees==1 && LastRecord.Version==2 && LastRecord.Reason==Reason[I]);
+    /* Refused before the handoff and the registers were read. */
+    CHECK(!LastRecord.Handoff[0] && !LastRecord.Hce && LastRecord.BootMs==10000U);
   }
+  /* Storport owns the interrupt: the legacy interrupt fields, a longer
+   * structure, page-rounded or reordered ranges and extra slots are accepted. */
+  for(I=0;I<6;I++) {
+    Reset();
+    switch(I) {
+    case 0: Config.InterruptMode=Latched; break;
+    case 1: Config.BusInterruptVector=0; Config.BusInterruptLevel=0; break;
+    case 2: Config.Length=UFS_CONFIG_USED_BYTES; break;
+    case 3: Ranges[0].RangeLength=0x3000; Ranges[1].RangeLength=0x1000; break;
+    case 4: { ACCESS_RANGE T=Ranges[0]; Ranges[0]=Ranges[1]; Ranges[1]=T; } break;
+    case 5: Config.NumberOfAccessRanges=3; break;
+    }
+    CHECK(Find()==SP_RETURN_FOUND);
+    /* What storport.sys checks after FOUND before it accepts the adapter. */
+    CHECK(Config.NeedPhysicalAddresses && Config.TaggedQueuing && Config.ScatterGather && Config.Master);
+    CHECK(Config.MaxNumberOfIO==1 && Config.MaxIOsPerLun==1 && Config.InitialLunQueueDepth==1);
+    CHECK(RegistryWrites==1 && LastRecord.Reason==UfsFindOk && LastRecord.Vector==Config.BusInterruptVector &&
+          LastRecord.Mode==(ULONG)Config.InterruptMode && LastRecord.Length==Config.Length);
+    /* The handoff words and the host as first seen: enabled, all ready bits. */
+    CHECK(LastRecord.Handoff[0]==1 && LastRecord.Handoff[1]==(ULONG)UFS_MMIO && LastRecord.Handoff[2]==2 &&
+          LastRecord.Handoff[3]==1 && LastRecord.Hce==1 && LastRecord.Hcs==15 && !LastRecord.Is &&
+          !LastRecord.UtrlBase && LastRecord.BootMs==10000U);
+  }
+  /* A host the firmware left disabled is still FOUND; the record shows it. */
+  Reset(); Reg[0x34/4]=0; Reg[0x30/4]=0; CHECK(Find()==SP_RETURN_FOUND && !LastRecord.Hce && !LastRecord.Hcs);
   Reset(); { BOOLEAN Again=TRUE; CHECK(UfsFind(&D,NULL,NULL,"dump=1",&Config,&Again)==SP_RETURN_BAD_CONFIG && !Maps && !WriteCount); }
   for(I=0;I<4;I++) { Reset(); Handoff[I]^=3; CHECK(Find()==SP_RETURN_NOT_FOUND && Unmaps==1 && Maps==1 && !WriteCount); }
   for(I=1;I<3;I++) { Reset(); MapFail=I; CHECK(Find()==SP_RETURN_ERROR && Unmaps==I-1 && !WriteCount); }
@@ -637,8 +724,8 @@ ULONG TestMain(void) {
   CHECK(CompletedBytes==MTK_UFS_BLOCK_BYTES && S.DataTransferLength==MTK_UFS_BLOCK_BYTES);
   CHECK(SavedPassiveInitialize(&D) && D.Stage==UfsStarting && DpcQueued);
   RunDpcs(); CHECK(D.Stage==UfsNop && D.Transport.Attached && D.Transport.Active);
-  Finish(TRUE); CHECK(Interrupt() && D.Stage==UfsCapacity);
-  Capacity(); Finish(FALSE); CHECK(Interrupt() && D.Stage==UfsReady);
+  Finish(TRUE); CHECK(Interrupt() && D.Stage==UfsCapacity && !BusChangeCount);
+  Capacity(); Finish(FALSE); CHECK(Interrupt() && D.Stage==UfsReady && BusChangeCount==1);
   CHECK(UfsStartIo(&D,&S) && D.Pending==&S && D.Transport.Active && Completes==1);
   CHECK(Dma[MTK_UFS_COMMAND_OFFSET+16]==0x28 && Dma[MTK_UFS_COMMAND_OFFSET+21]==1);
   RtlFillMemory(Dma+MTK_UFS_DATA_OFFSET,MTK_UFS_BLOCK_BYTES,0x31);
@@ -754,14 +841,62 @@ ULONG TestMain(void) {
   ReadRequest(); CHECK(UfsStartIo(&D,&S)); RtlFillMemory(Dma+MTK_UFS_DATA_OFFSET,4096,0x45);
   Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+1]=0x20; Dma[MTK_UFS_RESPONSE_OFFSET+14]=8;
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_DATA_OVERRUN && CompletedBytes==2048 && Data[2048]!=(UCHAR)0x45);
+  /* Linux ufshcd_transfer_rsp_status: a residual without UNDERFLOW (devices
+   * that set neither flag) is a short transfer, as classpnp's VPD INQUIRYs
+   * with 0xFF allocation get right after the bus rescan. */
+  ReadRequest(); S.CdbLength=6; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x12; S.Cdb[1]=1; S.Cdb[2]=0xb0;
+  S.Cdb[4]=0xff; S.DataTransferLength=0xff;
+  CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+15]=0xff-0x40;
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_DATA_OVERRUN && CompletedBytes==0x40 &&
+        D.Stage==UfsReady && Reg[0x34/4]==1 && !D.Pending);
+  /* A failed OCS completes only that request (DID_ERROR, or DID_REQUEUE for
+   * aborted/invalid); the host stays up for the next one. */
+  ReadRequest(); CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[8]=5;
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_ERROR && !CompletedBytes &&
+        D.Stage==UfsReady && Reg[0x34/4]==1 && !D.Transport.Faulted && !D.Pending);
+  ReadRequest(); CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[8]=6;
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_BUSY && D.Stage==UfsReady && !D.Pending);
+  ReadRequest(); CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+3]++;
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_ERROR && D.Stage==UfsReady && !D.Pending);
+  /* A UIC lane error is logged and the request completes; a DL PA_INIT
+   * error needs a host reset and stops the host. */
+  ReadRequest(); CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Reg[0x20/4]|=4; Reg[0x38/4]=0x80000001;
+  Before=D.Transport.UicErrors;
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==4096 &&
+        D.Stage==UfsReady && D.Transport.UicErrors==Before+1 && D.Transport.Uec[0]==0x80000001);
   /* DEVICE CHECK CONDITION returns sense, zero bytes, no stale bounce copy. */
   ReadRequest(); CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+7]=2;
   Dma[MTK_UFS_RESPONSE_OFFSET+11]=20; Dma[MTK_UFS_RESPONSE_OFFSET+33]=18;
   Dma[MTK_UFS_RESPONSE_OFFSET+34]=0x70; Dma[MTK_UFS_RESPONSE_OFFSET+36]=3;
   CHECK(Interrupt() && !CompletedBytes && Sense[2]==3 && S.ScsiStatus==2 && (S.SrbStatus&SRB_STATUS_AUTOSENSE_VALID));
-  /* MODE SENSE preserves the actual device write-protect flag. */
+  /* MODE SENSE(6) goes to the device as MODE SENSE(10) with DBD (UFS has no
+   * 6-byte form; Linux use_10_for_ms); the 6-byte header keeps the device's
+   * write-protect flag and the pages follow it. */
+  ReadRequest(); S.CdbLength=6; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x1a; S.Cdb[2]=0x08; S.Cdb[4]=8; S.DataTransferLength=8;
+  CHECK(UfsStartIo(&D,&S) && D.PendingModeSense6 && D.PendingBytes==12);
+  CHECK(Dma[MTK_UFS_COMMAND_OFFSET+16]==0x5a && Dma[MTK_UFS_COMMAND_OFFSET+17]==0x08 &&
+        Dma[MTK_UFS_COMMAND_OFFSET+18]==0x08 && Dma[MTK_UFS_COMMAND_OFFSET+23]==0 &&
+        Dma[MTK_UFS_COMMAND_OFFSET+24]==12 && Dma[MTK_UFS_COMMAND_OFFSET+15]==12);
+  Dma[MTK_UFS_DATA_OFFSET+1]=10; Dma[MTK_UFS_DATA_OFFSET+3]=0x80; Dma[MTK_UFS_DATA_OFFSET+7]=0;
+  Dma[MTK_UFS_DATA_OFFSET+8]=0x08; Dma[MTK_UFS_DATA_OFFSET+9]=0x12; Dma[MTK_UFS_DATA_OFFSET+10]=0x04;
+  Finish(FALSE);
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==8 &&
+        Data[0]==7 && Data[1]==0 && Data[2]==0x80 && Data[3]==0 &&
+        Data[4]==0x08 && Data[5]==0x12 && Data[6]==0x04 && !D.Pending);
+  /* A reply without a full 8-byte header fails the command, not the host. */
   ReadRequest(); S.CdbLength=6; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x1a; S.Cdb[4]=8; S.DataTransferLength=8;
-  CHECK(UfsStartIo(&D,&S)); Dma[MTK_UFS_DATA_OFFSET+2]=0x80; Finish(FALSE); CHECK(Interrupt() && Data[2]==0x80 && CompletedBytes==8);
+  CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+1]=0x20; Dma[MTK_UFS_RESPONSE_OFFSET+15]=6;
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_ERROR && !CompletedBytes && D.Stage==UfsReady);
+  /* MODE SENSE(10) from the class driver: DBD set and LLBAA cleared as
+   * scsi_mode_sense does for UFS (set_dbd_for_ms); the rest is unchanged. */
+  ReadRequest(); S.CdbLength=10; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x5a; S.Cdb[1]=0x10; S.Cdb[2]=0x3f;
+  S.Cdb[3]=0x00; S.Cdb[8]=0xc0; S.DataTransferLength=0xc0;
+  CHECK(UfsStartIo(&D,&S) && !D.PendingModeSense6 && D.PendingBytes==0xc0 && D.PendingCdb[1]==0x08 &&
+        S.Cdb[1]==0x10);
+  CHECK(Dma[MTK_UFS_COMMAND_OFFSET+16]==0x5a && Dma[MTK_UFS_COMMAND_OFFSET+17]==0x08 &&
+        Dma[MTK_UFS_COMMAND_OFFSET+18]==0x3f && Dma[MTK_UFS_COMMAND_OFFSET+24]==0xc0);
+  Dma[MTK_UFS_DATA_OFFSET+1]=6; Finish(FALSE);
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==0xc0 && !D.Pending);
   ReadRequest(); S.CdbLength=12; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0xa0; S.Cdb[9]=16; S.DataTransferLength=16;
   Before=WriteCount; CHECK(UfsStartIo(&D,&S) && CompletedBytes==16 && Data[3]==8 && Data[9]==0 && WriteCount==Before);
   /* FLUSH becomes a real non-IMMED SYNCHRONIZE CACHE; completion waits for reply. */
@@ -959,5 +1094,32 @@ ULONG TestMain(void) {
   CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+7]=2;
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_ERROR && !CompletedBytes && Data[0]==0x7a);
   CheckPowerEndpoint(); CheckPowerPrepareFlush();
+  /* T70Init: initialization events reach the registry from one PASSIVE
+   * worker, outside the interrupt lock and the DPC. */
+  Reset(); Ready();
+  CHECK(WorkerInits==1 && WorkQueued==1 && SavedWork==UfsRecordWork && D.RecordQueued==1 && !InitWrites);
+  RunWork();
+  CHECK(InitAllocs==1 && InitWrites==1 && !D.RecordQueued && !D.RecordDirty && RegistryFrees==2);
+  CHECK(LastInit.Version==1 && LastInit.Writes==1 && LastInit.Count>=5 && !LastInit.Busy && !LastInit.NoDevice);
+  CHECK(LastInit.Notes[(LastInit.Count-1)%UFS_NOTE_SLOTS].Stage==UfsReady &&
+        LastInit.Notes[(LastInit.Count-1)%UFS_NOTE_SLOTS].Value==MTK_UFS_USER_BYTES/MTK_UFS_BLOCK_BYTES-1);
+  CHECK(LastInit.Regs[0]==Reg[0] && LastInit.Regs[1]==0x210 && LastInit.Regs[6]==1);
+  /* Later events queue the worker again; nothing is written while it is queued. */
+  UfsReset(&D,0); RunDpcs();
+  CHECK(D.StopRequested || D.Stage==UfsStopped);
+  CHECK(WorkQueued==2 && SavedWork==UfsRecordWork); RunWork();
+  CHECK(InitWrites==2 && LastInit.Writes==2 && LastInit.Count>=7);
+  /* An attach refused for a stale list base is recorded with the registers it saw. */
+  Reset(); CHECK(Find()==SP_RETURN_FOUND); Reg[0x50/4]=0x1000;
+  CHECK(!Initialize() && D.Stage==UfsStopped && !D.Transport.Attached && LinkDownCount==1);
+  CHECK(WorkQueued==1); RunWork();
+  CHECK(InitWrites==1 && LastInit.Regs[12]==0x1000 && LastInit.Regs[6]==1);
+  { ULONG N,Found=0;
+    for(N=0;N<LastInit.Count && N<UFS_NOTE_SLOTS;N++)
+      if(LastInit.Notes[N].Status==MtkUfsIoNotReady && LastInit.Notes[N].Stage==UfsStarting) Found++;
+    CHECK(Found==1); }
+  /* Requests refused before Ready are counted, not noted one by one. */
+  Reset(); CHECK(Find()==SP_RETURN_FOUND && UfsInitialize(&D)); ReadRequest();
+  CHECK(UfsStartIo(&D,&S) && CompletedStatus==SRB_STATUS_BUSY && D.Record.Busy==1 && !D.Record.NoDevice);
   return Failure;
 }

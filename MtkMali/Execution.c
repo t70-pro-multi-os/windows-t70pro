@@ -76,6 +76,20 @@ int MaliExecContextBusy(const MALI_EXECUTION *Q, uint64_t Id) {
     MALI_EXEC_CONTEXT *C=Find((MALI_EXECUTION*)Q,Id);
     return C ? C->References!=0 : -1;
 }
+int MaliExecOwnerBusy(const MALI_EXECUTION *Q, uint64_t Owner) {
+    if(!Q || !Q->Initialized) return 1;
+    if(Q->ActiveValid && Q->Active.Packet.StepCount) {
+        const MALI_EXEC_CONTEXT *C=Find((MALI_EXECUTION*)Q,Q->Active.Context);
+        if(!Owner || !C || C->Owner==Owner) return 1;
+    }
+    for(uint32_t I=0; I<Q->Count; I++) {
+        const MALI_EXEC_SUBMISSION *S=&Q->Pending[(Q->First+I)%MALI_EXEC_QUEUE_DEPTH];
+        if(!S->Packet.StepCount) continue;
+        const MALI_EXEC_CONTEXT *C=Find((MALI_EXECUTION*)Q,S->Context);
+        if(!Owner || !C || C->Owner==Owner) return 1;
+    }
+    return 0;
+}
 MALI_RESULT MaliExecDestroyContext(MALI_EXECUTION *Q, uint64_t Id) {
     MALI_EXEC_CONTEXT *C=Find(Q,Id); if(!C) return MaliInvalid;
     if(C->References) return MaliBusy;
@@ -123,6 +137,21 @@ MALI_RESULT MaliExecSubmitRoot(MALI_EXECUTION *Q, uint64_t Id, uint64_t Root, ui
     for(uint32_t I=0; I<Q->Count; I++)
         if(Q->Pending[(Q->First+I)%MALI_EXEC_QUEUE_DEPTH].Fence==Fence) return MaliInvalid;
     MALI_EXEC_SUBMISSION S={Id,Root,Va,Fence,Bytes,Packet,Root!=C->Root};
+    Q->Pending[(Q->First+Q->Count)%MALI_EXEC_QUEUE_DEPTH]=S;
+    ++Q->Count; ++C->References; Q->LastSubmittedFence=Fence;
+    return MaliOk;
+}
+MALI_RESULT MaliExecSubmitNull(MALI_EXECUTION *Q, uint64_t Id, uint32_t Fence) {
+    MALI_EXEC_CONTEXT *C=Find(Q,Id);
+    if(!C) return MaliInvalid;
+    if(Q->Faulted || Q->Core->Poisoned) return MaliFault;
+    if(!Q->Core->Started) return MaliOffline;
+    if(Q->PreemptionPending || Q->Count==MALI_EXEC_QUEUE_DEPTH) return MaliBusy;
+    if(Q->ActiveValid && Q->Active.Fence==Fence) return MaliInvalid;
+    for(uint32_t I=0; I<Q->Count; I++)
+        if(Q->Pending[(Q->First+I)%MALI_EXEC_QUEUE_DEPTH].Fence==Fence) return MaliInvalid;
+    /* StepCount 0 marks the CPU-only packet: no root, DMA range or JM stage. */
+    MALI_EXEC_SUBMISSION S={0}; S.Context=Id; S.Fence=Fence;
     Q->Pending[(Q->First+Q->Count)%MALI_EXEC_QUEUE_DEPTH]=S;
     ++Q->Count; ++C->References; Q->LastSubmittedFence=Fence;
     return MaliOk;
@@ -198,6 +227,13 @@ MALI_RESULT MaliExecPump(MALI_EXECUTION *Q, uint64_t Now) {
     }
     Q->Active=Q->Pending[Q->First]; Q->First=(Q->First+1u)%MALI_EXEC_QUEUE_DEPTH;
     --Q->Count; Q->ActiveValid=1; Q->Step=0; Q->StartTime=Now; Q->EventAcknowledged=0;
+    if(!Q->Active.Packet.StepCount) {
+        /* CPU-only packet: every earlier packet has completed, so its fence
+           completes now, in order, without touching the GPU or its MMU. */
+        Q->LastCompletedFence=Q->Active.Fence;
+        MALI_EXEC_EVENT E={MaliExecCompleted,Q->Active.Fence,Q->LastCompletedFence,0,Q->Active.Context,0};
+        Q->Event=E; Q->EventPending=1; return MaliOk;
+    }
     R=MaliJmBind(Q->Core,Q->AddressSpace,Q->Active.Root);
     if(!R) R=StartStep(Q);
     if(R) Fault(Q,0,0);

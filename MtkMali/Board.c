@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Board.h"
 #include "InterruptResources.h"
+#include "ResourceList.h"
 #define BP_SIGNATURE 0x42503730u
 static int BpRange(const void *P,size_t N) {return P && N && (uintptr_t)P<=UINTPTR_MAX-N;}
 static int BpOverlap(const void *A,size_t N,const void *B,size_t M) {
@@ -232,40 +233,45 @@ static int BpSameIrq(const CM_PARTIAL_RESOURCE_DESCRIPTOR *A,const CM_PARTIAL_RE
 #endif
         A->u.Interrupt.Affinity==B->u.Interrupt.Affinity;
 }
-static int BpList(const CM_RESOURCE_LIST *L) {
-    size_t N=FIELD_OFFSET(CM_RESOURCE_LIST,List)+FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR,PartialResourceList)+
-        FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST,PartialDescriptors)+4u*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR);
-    return BpRange(L,N) && !((uintptr_t)L&3u) && L->Count==1 &&
-        L->List[0].PartialResourceList.Version==1 && L->List[0].PartialResourceList.Revision==1 &&
-        L->List[0].PartialResourceList.Count==4;
-}
+/* START resources are validated by content: CM Version/Revision and extra
+   descriptors of other types do not decide binding. The GPU window must
+   appear exactly once and the interrupts must be exactly GSIV 428/429/430 in
+   GPU/MMU/JOB order, kept in OS list order as the miniport also sees them. */
 static NTSTATUS BpBindLocked(MALI_BOARD_PROVIDER *D,PDEVICE_OBJECT Pdo,
     const CM_RESOURCE_LIST *Raw,const CM_RESOURCE_LIST *Translated) {
     NTSTATUS S;
-    if(!Pdo || !BpList(Raw) || !BpList(Translated))return STATUS_INVALID_PARAMETER;
+    if(!Pdo || !Raw || !Translated)return STATUS_INVALID_PARAMETER;
     if(D->Closing)return STATUS_DELETE_PENDING;
     if(D->Pdo || D->References[0] || D->References[1] || D->ClientCookie || D->ResourceLease.Cookie ||
        D->AccessHeld || !BpClean(D->Config.Controller))return STATUS_DEVICE_BUSY;
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawItems[MALI_RESOURCE_MAX_PARTIAL],*TranslatedItems[MALI_RESOURCE_MAX_PARTIAL];
+    ULONG Total=MaliResourceFlatten(Raw,RawItems,MALI_RESOURCE_MAX_PARTIAL);
+    if(!Total || MaliResourceFlatten(Translated,TranslatedItems,MALI_RESOURCE_MAX_PARTIAL)!=Total)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     CM_PARTIAL_RESOURCE_DESCRIPTOR Irqs[3];UINT Memory=0,Count=0;
-    for(UINT I=0;I<4;I++) {
-        const CM_PARTIAL_RESOURCE_DESCRIPTOR *A=&Raw->List[0].PartialResourceList.PartialDescriptors[I];
-        const CM_PARTIAL_RESOURCE_DESCRIPTOR *B=&Translated->List[0].PartialResourceList.PartialDescriptors[I];
-        if(A->Type!=B->Type || A->ShareDisposition!=CmResourceShareDeviceExclusive ||
-           B->ShareDisposition!=CmResourceShareDeviceExclusive)return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for(ULONG I=0;I<Total;I++) {
+        const CM_PARTIAL_RESOURCE_DESCRIPTOR *A=RawItems[I],*B=TranslatedItems[I];
+        if(A->Type!=B->Type)return STATUS_DEVICE_CONFIGURATION_ERROR;
         if(A->Type==CmResourceTypeMemory) {
-            if(Memory++ || A->Flags!=CM_RESOURCE_MEMORY_READ_WRITE || B->Flags!=CM_RESOURCE_MEMORY_READ_WRITE ||
+            if(A->u.Memory.Start.QuadPart!=0x13000000u && B->u.Memory.Start.QuadPart!=0x13000000u)continue;
+            if(Memory++ || A->ShareDisposition!=CmResourceShareDeviceExclusive ||
+               B->ShareDisposition!=CmResourceShareDeviceExclusive ||
+               (A->Flags&CM_RESOURCE_MEMORY_WRITEABILITY_MASK)!=CM_RESOURCE_MEMORY_READ_WRITE ||
+               (B->Flags&CM_RESOURCE_MEMORY_WRITEABILITY_MASK)!=CM_RESOURCE_MEMORY_READ_WRITE ||
                A->u.Memory.Start.QuadPart!=0x13000000u || B->u.Memory.Start.QuadPart!=0x13000000u ||
                A->u.Memory.Length!=0x4000u || B->u.Memory.Length!=0x4000u)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
         } else if(A->Type==CmResourceTypeInterrupt) {
-            if(Count==3 || (A->Flags&~(CM_RESOURCE_INTERRUPT_POLICY_INCLUDED|CM_RESOURCE_INTERRUPT_WAKE_HINT)) ||
+            if(Count==3 || A->ShareDisposition!=CmResourceShareDeviceExclusive ||
+               B->ShareDisposition!=CmResourceShareDeviceExclusive ||
+               (A->Flags&~(CM_RESOURCE_INTERRUPT_POLICY_INCLUDED|CM_RESOURCE_INTERRUPT_WAKE_HINT)) ||
                A->u.Interrupt.Vector!=428u+Count)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
 #if defined(NT_PROCESSOR_GROUPS)
             if(A->u.Interrupt.Group)return STATUS_DEVICE_CONFIGURATION_ERROR;
 #endif
             Irqs[Count++]=*B;
-        } else return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
     }
     if(Memory!=1 || Count!=3)return STATUS_DEVICE_CONFIGURATION_ERROR;
     ULONG Levels;KIRQL Maximum;S=MaliValidateInterruptResources(Irqs,3,&Levels,&Maximum);

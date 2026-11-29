@@ -9,9 +9,44 @@ The KMDF driver owns the T70 Pro BTIF resources declared by `Btif.asl`.
 | reg 2 | 0x10217b80 / 0x80 |
 | IRQ 0/1/2 | GSIV 222 / 216 / 217, level, exclusive |
 
-`HANA6795` is the board's development hardware ID. The driver uses GSIV 222
-for PIO and reads the two DMA enable registers to verify the FIFO is idle
-before starting. All three ranges and IRQs are checked before mapping.
+`HANA6795` is the board's development hardware ID. All three ranges and IRQs
+are checked before mapping.
+
+## DMA mode
+
+The stock `mtk_btif.h` sets `ENABLE_BTIF_TX_DMA` and `ENABLE_BTIF_RX_DMA`, and
+`hal_dma_set_default_setting` in `btif_dma_plat.c` maps reg/IRQ index 1
+(0x10217b00, GSIV 216) to the APDMA TX channel and index 2 (0x10217b80,
+GSIV 217) to RX. `BtifDma.c` follows `btif_dma_plat.c`: after `MtkBtifCore`
+starts the controller it runs `_btif_tx_dma_setup` then `_btif_rx_dma_setup`
+(warm reset with ten 100 us polls and the stock hard reset, VFF address,
+length, WPT/RPT and thresholds `8192 - 7` and `1`, TX IER off and RX IER on,
+channel enable, BTIF `DMA_EN`). Each direction has an 8 KiB KMDF common buffer
+from a packet-profile (32-bit) DMA enabler, matching the stock `GFP_DMA32`
+allocation; `VFF_ADDR_H` is written as zero. BTI0 has no `_CCA`, so the
+buffers are treated as non-coherent and every VFF access is ordered by DSB.
+
+Stock disables the BTIF IRQ at the GIC in DMA mode. Here the BTIF IER stays
+masked in hardware, `MtkBtifCore`'s IER writes go to a shadow, and byte FIFO
+access is refused, so GSIV 222 stays quiet. GSIV 217 runs the head of
+`hal_rx_dma_irq_handler` (mask IER, write-one-clear both flags), then bounded
+passes of at most 256 bytes advance RPT and the IER is re-enabled. GSIV 216
+runs `hal_tx_dma_irq_handler`: a tail of fewer than eight bytes is flushed and
+waited for at most 1 ms instead of refiring, an empty VFF clears the flag and
+masks the IER, and a stale flag is acknowledged. Either line that returns 512
+times without progress (stock `MAX_CONTINUOUS_TIMES`) fails the device. TX
+moves the `MtkBtifCore` queue into the VFF as `hal_dma_send_data` does
+(including the one retry while a flush runs); a BTHX write completes once its
+frame has entered the VFF. RX backpressure masks both channel IERs and skips
+TX until a completed read resumes and drains the VFF.
+
+D0 exit stops cleanly only after `btif_is_tx_complete`/`btif_is_rx_complete`
+(TX drain waited at most 5 ms), then `DMA_CTRL_DISABLE` for both channels
+(STOP polled at most 10 ms each) and BTIF PIO mode before `MtkBtifCore`
+restores its controls. Faults and removal use the same steps without the idle
+requirement, through the still-mapped windows while the lease is held. The
+common buffers are freed only after both channels report EN clear; a channel
+that will not stop keeps them (BTIF no longer requests DMA) and blocks reuse.
 
 The driver acquires BTIF access from WCN0 at D0 entry. WCN0 holds its power
 lock around bounded register operations. BTIF's passive interrupt lock
@@ -52,8 +87,10 @@ mode negotiation and timeout, split frames, the interrupt budget, idle
 register restoration, same-session resume, surprise removal, BTHX PDO creation,
 compatible ID, non-power-managed queues, IOCTL forwarding, cancellation,
 power-exit queue draining and HCI epoch rebinding. The simulated registers
-require an active WCN0 lease on every read and write. Current result: 40,967
-assertions under ASan/UBSan.
+require an active WCN0 lease on every read and write; outside an Access
+callback only the lease-held quiet and halt registers may be touched. An APDMA
+model moves VFF bytes, raises the threshold flags and simulates stuck reset,
+stop and flush. Current result: 205,942 assertions under ASan/UBSan.
 
 ## HCI packet adapter
 

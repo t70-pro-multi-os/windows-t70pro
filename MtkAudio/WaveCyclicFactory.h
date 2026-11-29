@@ -25,6 +25,10 @@ struct T70_WAVECYCLIC_FACTORY {
  IPortWaveCyclic *Port;
  bool Initialized,Closing,Published;
  NTSTATUS CleanupStatus;
+ // Decoded format of the stream being created/owned (zero when none). Set
+ // before the contract's Access runs so the platform can refuse a rate its
+ // backend cannot clock; cleared when the stream is released.
+ ULONG Rate,Channels;
 };
 /* Stable zeroed nonpaged storage owned by Board.Parent. Set Board and Contract
  * before BoardOpen; pass Provider to BoardOpen. Remove is platform CPU/queued

@@ -34,10 +34,18 @@ Implemented paths:
   timings. No async completion is advertised.
 
 Valid D1/D2/D3 notifications succeed while blanking and unmapping the inherited
-buffer; all present/crash/visibility writes are gated. D0 reacquires POST ownership
-and validates fresh ACPI/layout data before mapping again, including adapter and
-monitor ordering. A failed reacquisition stays unmapped and reports the actual
-status. Native geometry changes are rejected until mode rebuilding is supported.
+buffer; all present/crash/visibility writes are gated. Gated presents succeed and
+drop the frame, and visibility and VidPN commits (including `PathPoweredOff`) are
+recorded, as the WDK requires while a monitor is off; the next scanout is a full
+repaint. A D0 transition calls `DxgkCbAcquirePostDisplayOwnership` and validates
+fresh ACPI/layout data before mapping again, including adapter and monitor
+ordering. When Dxgk has no current POST mode (failure or `Width` 0, normal outside
+hibernate resume) the DFBI read identically on both sides of the call describes
+the scanout. Start and D0 accept the boot-time `D3DDDI_ID_UNINITIALIZED` target
+and ignore an `R8G8B8` report. D0 to D0 changes nothing, and visibility requested
+without a child D0 notification brings the scanout back. A failed reacquisition
+stays unmapped and reports the actual status. Native geometry changes are
+rejected until mode rebuilding is supported.
 These callbacks do not switch panel/DSI power or prove recovery from power loss.
 Panel/DSI cold start, backlight control and Mali WDDM rendering remain absent.
 

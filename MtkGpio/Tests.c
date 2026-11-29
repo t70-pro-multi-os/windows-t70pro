@@ -144,12 +144,22 @@ static void PmicInterrupts(void) {
 static void PmicFailures(void) {
   const unsigned H=MG_PMIC_EINT_BANK; const uint32_t Bit=MG_PMIC_EINT_BIT;
   unsigned N,Count; uint32_t A=0x1234,E=0x5678,Before,Domain;
+  /* Stock mtk_eint_hw_init assigns the AP domain; start programs a missing bit. */
   ResetRegisters(); Registers[1][0x410/4]&=~Bit;
   CHECK(MgInitialize(&Core,&Io)==MgOk);
-  CHECK(MgStart(&Core)==MgNotReady && !Core.Active && Writes==0);
+  CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==1 && Registers[1][0x410/4]==UINT32_MAX);
+  CHECK(MgStop(&Core)==MgOk);
+  ResetRegisters(); Registers[1][0x410/4]&=~Bit; DropEintWrite=1;
+  CHECK(MgInitialize(&Core,&Io)==MgOk);
+  CHECK(MgStart(&Core)==MgNotReady && !Core.Active && !(Registers[1][0x410/4]&Bit));
+  /* Stock init masks the PMIC route at start; a dropped mask write is refused. */
   ResetRegisters(); Registers[1][0x80/4+H]&=~Bit;
   CHECK(MgInitialize(&Core,&Io)==MgOk);
-  CHECK(MgStart(&Core)==MgNotReady && !Core.Active && Writes==0);
+  CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==1 && (Registers[1][0x80/4+H]&Bit));
+  CHECK(MgStop(&Core)==MgOk);
+  ResetRegisters(); Registers[1][0x80/4+H]&=~Bit; DropEintWrite=1;
+  CHECK(MgInitialize(&Core,&Io)==MgOk);
+  CHECK(MgStart(&Core)==MgNotReady && !Core.Active && !(Registers[1][0x80/4+H]&Bit));
 
   Start(); Domain=Registers[1][0x400/4+H];
   Registers[1][0x140/4+H]&=~Bit; Registers[1][0x300/4+H]&=~Bit;
@@ -179,6 +189,7 @@ static void PmicFailures(void) {
   }
 
   Start(); Registers[1][0x140/4+H]&=~Bit; Registers[1][0x300/4+H]&=~Bit;
+  Registers[1][0x200/4+H]|=Bit; /* a firmware soft trigger: its dropped clear is caught */
   DropEintWrite=1;
   CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgIoError &&
         !Core.Active && Core.PmicInterrupt.Saved);
@@ -243,13 +254,26 @@ static void PmicFailures(void) {
 }
 static void Failures(void) {
   unsigned N,Count,P; uint32_t V=0x1234,A=0x1234,E=0x5678;
+  /* An unmasked AP line (EINT0..125) is masked at start, as stock does; a
+   * line of another owner (EINT128 here) is neither required nor touched. */
   for (N=0;N<5;N++) {
     ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
     Registers[1][0x80/4+N]&=~1U;
-    CHECK(MgStart(&Core)==MgNotReady && !Core.Active && Writes==0);
+    CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==(N<4?1U:0U));
+    CHECK((Registers[1][0x80/4+N]&1U)==(N<4?1U:0U));
+    CHECK(MgStop(&Core)==MgOk);
+    if (N<4) {
+      ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
+      Registers[1][0x80/4+N]&=~1U; DropEintWrite=1;
+      CHECK(MgStart(&Core)==MgNotReady && !Core.Active);
+    }
   }
   ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
-  Registers[1][0x400/4]=0; CHECK(MgStart(&Core)==MgNotReady && Writes==0);
+  Registers[1][0x400/4]=0; CHECK(MgStart(&Core)==MgOk && Writes==1 && Registers[1][0x400/4]==UINT32_MAX);
+  CHECK(MgStop(&Core)==MgOk);
+  ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
+  Registers[1][0x40C/4]=0; CHECK(MgStart(&Core)==MgOk && Registers[1][0x40C/4]==0x3FFFFFFFU);
+  CHECK(MgStop(&Core)==MgOk);
   Start(); Operations=0; CHECK(MgEnable(&Core,9,1,0)==MgOk); Count=Operations;
   for (N=1;N<=Count;N++) {
     Start(); Operations=0; FailOperation=N;
@@ -382,17 +406,27 @@ static void SharedFields(void) {
   CHECK(Field(&MgPads[A].Schmitt)==Baseline);
   CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
 
-  Start(); SafeSchmittGroup(A); SetField(&MgPads[A].Schmitt,1);
-  CHECK(MgConnectEx(&Core,A,2,MgPullDefault)==MgOk);
+  /* Stock never changes SMT for a GPIO output, so an output and an input
+   * can share one Schmitt group; the output leaves the shared bit alone. */
+  Start(); SafeSchmittGroup(A); SetField(&MgPads[A].Schmitt,0);
   Before=Writes;
-  CHECK(MgConnectEx(&Core,B,1,MgPullDefault)==MgBusy && Writes==Before);
-  CHECK(!Core.Pin[B].Saved && Core.Active);
+  CHECK(MgConnectEx(&Core,A,2,MgPullDefault)==MgOk && !Core.Pin[A].SharedIndex);
+  CHECK(Field(&MgPads[A].Schmitt)==0 && Core.SharedCount==0);
+  CHECK(MgConnectEx(&Core,B,1,MgPullDefault)==MgOk && Field(&MgPads[B].Schmitt)==1);
+  CHECK(Core.Pin[B].Saved && Core.Active && Writes>Before);
+  CHECK(MgDisconnect(&Core,B,0)==MgOk && Field(&MgPads[A].Schmitt)==0);
   CHECK(MgDisconnect(&Core,A,0)==MgOk && MgStop(&Core)==MgOk);
 
+  /* As stock EINT setup, enable SMT although a group sibling is on another
+   * function; on release keep it enabled rather than clear it under that pin. */
   Start(); SafeSchmittGroup(A); SetField(&MgPads[A].Schmitt,0);
   SetMode(B,1); memcpy(PadOriginal,Registers,sizeof(Registers));
-  CHECK(MgConnectEx(&Core,A,1,MgPullDefault)==MgBusy && Core.Active && !Core.Pin[A].Saved);
-  CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
+  CHECK(MgConnectEx(&Core,A,1,MgPullDefault)==MgOk && Core.Active && Core.Pin[A].Saved);
+  CHECK(Field(&MgPads[A].Schmitt)==1);
+  CHECK(((Registers[0][0x300/4+(B/8)*4]>>((B%8)*4))&7U)==1);
+  CHECK(MgDisconnect(&Core,A,0)==MgOk && Core.Active && Core.SharedCount==0);
+  CHECK(Field(&MgPads[A].Schmitt)==1 && !Core.Pin[A].Saved);
+  CHECK(MgStop(&Core)==MgOk);
 
   Start(); SafeSchmittGroup(A); SetField(&MgPads[A].Schmitt,0);
   CHECK(MgConnectEx(&Core,A,1,MgPullDefault)==MgOk);
@@ -682,7 +716,40 @@ static void GpsLna(void) {
   }
 }
 
+/* A fault on one pin must not leave other owned EINTs live on the level
+ * parent: they are masked at once, and a line that still reaches a bank ISR
+ * is reported, masked and acknowledged rather than refused as not ready. */
+static void FaultQuietsLines(void) {
+  const unsigned H=MG_PMIC_EINT_BANK; const uint32_t Bit=MG_PMIC_EINT_BIT;
+  const uint32_t Logical=1U<<MG_PMIC_IRQ_NUMBER,Lid=1U,Charger=1U<<12;
+  uint32_t A,E,V;
+  Start(); Registers[1][0x140/4+H]&=~Bit; Registers[1][0x300/4+H]&=~Bit;
+  Registers[1][0x200/4]=Lid|Charger; /* stale firmware soft triggers */
+  CHECK(MgEnable(&Core,0,1,0)==MgOk && MgEnable(&Core,12,0,0)==MgOk);
+  CHECK(!(Registers[1][0x200/4]&(Lid|Charger)));
+  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
+  CHECK(!(Registers[1][0x80/4]&(Lid|Charger)) && !(Registers[1][0x80/4+H]&Bit));
+  FailOperation=Operations+1;
+  CHECK(MgRead(&Core,0,0,&V)==MgIoError && !Core.Active); FailOperation=0;
+  CHECK((Registers[1][0x80/4]&(Lid|Charger))==(Lid|Charger) && (Registers[1][0x80/4+H]&Bit));
+  /* A line reopened behind the faulted core is still serviced at DIRQL. */
+  Registers[1][0x80/4]&=~Lid; Registers[1][0]|=Lid;
+  CHECK(MgQuery(&Core,0,Lid|Charger,&A,&E)==MgOk && A==Lid && E==0);
+  CHECK(Registers[1][0x80/4]&Lid);
+  CHECK(MgMask(&Core,0,Lid)==MgOk && MgAck(&Core,0,Lid)==MgOk && !(Registers[1][0]&Lid));
+  CHECK(MgMask(&Core,0,1U<<5)==MgInvalid && MgAck(&Core,0,1U<<5)==MgInvalid);
+  CHECK(MgQuery(&Core,0,Lid,&A,&E)==MgOk && A==0 && E==0);
+  Registers[1][0x80/4+H]&=~Bit; Registers[1][H]|=Bit;
+  CHECK(MgQuery(&Core,5,Logical,&A,&E)==MgOk && A==Logical && (Registers[1][0x80/4+H]&Bit));
+  CHECK(MgMask(&Core,5,Logical)==MgOk && MgAck(&Core,5,Logical)==MgOk && !(Registers[1][H]&Bit));
+  CHECK(MgUnmask(&Core,0)==MgNotReady && MgUnmask(&Core,MG_PMIC_IRQ_PIN)==MgNotReady);
+  CHECK(MgConfigureInterrupt(&Core,0,1,1)==MgNotReady && (Registers[1][0x80/4]&Lid));
+  CHECK(MgStop(&Core)==MgOk && !Core.PmicInterrupt.Saved && !Core.Owned[0]);
+  CHECK(MgQuery(&Core,0,0,&A,&E)==MgOk && A==0 && E==0);
+  Core.Suspended=1; CHECK(MgQuery(&Core,0,0,&A,&E)==MgNotReady && MgMask(&Core,0,0)==MgNotReady);
+  Core.Suspended=0;
+}
 int main(void) {
-  Pins(); Interrupts(); PmicInterrupts(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); InputInterruptSharing(); GpsLna();
+  Pins(); Interrupts(); PmicInterrupts(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); InputInterruptSharing(); GpsLna(); FaultQuietsLines();
   printf("GPIO/EINT hardware: %u checks passed (188 physical GPIOs, 126 pad interrupt routes, logical PMIC EINT137 route, inherited EINT restoration, suspend/resume, pad isolation, aliases, ownership failures)\n",Checks); return 0;
 }

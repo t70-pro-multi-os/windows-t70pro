@@ -27,6 +27,19 @@ static bool SelectPeriod(ULONG Rate,ULONG Frame,uint64_t Base,ULONG Ring,uint64_
  }
  return Best&&T70AfeDl1Prepare(Rate,T70AfeS16Le,Frame/2,Base,Ring,Best,Out);
 }
+// Stock STOP->ACQUIRE register subset: address/format, then prefetch timing.
+static NTSTATUS ConfigureAndPrefetch(NTSTATUS (*Execute)(void *,NTSTATUS (*)(void *),void *),void *Context,
+ T70_AFE_PREPARED *Plan,T70_AFE_FORMAT_IO *Io){
+ struct Work {T70_AFE_PREPARED *Plan;T70_AFE_FORMAT_IO *Io;bool Done;};Work W={Plan,Io,false};
+ NTSTATUS S=Execute(Context,[](void *C)->NTSTATUS{auto W=(Work *)C;auto R=T70AfeDl1Configure(W->Plan,W->Io);
+  W->Done=R.Code==T70AfeConfigCallbacksCompleted;
+  if(W->Done){NTSTATUS S=T70AfeDl1PreparePrefetch(W->Plan,W->Io);W->Done=S==0;return S;}
+  int32_t Error=R.Code==T70AfeConfigAddressFailed?R.Address.TransportStatus:R.Format.TransportStatus;
+  return Error<0?(NTSTATUS)Error:STATUS_DEVICE_NOT_READY;
+ },&W);
+ if(S==STATUS_SUCCESS&&!W.Done)S=STATUS_DEVICE_NOT_READY;
+ return S;
+}
 T70WaveCyclicStream::T70WaveCyclicStream(PUNKNOWN P,T70_WAVECYCLIC_BUFFER *B,ULONG R)
  :Refs(2),Owner(P),Buffer(B),Rate(R),Frame(B->FrameBytes),Closed(false),NotificationBudget(0),HardwarePlan{},HardwareIo{},RemoveReferences(nullptr),HardwareContext(nullptr),ExecuteIo(nullptr),ExecuteContext(nullptr),PositionIo(nullptr),PositionContext(nullptr),HardwareTouched(false),Configured(false),StartAttempted(false),StartCompleted(false),StateContext(nullptr),PrepareFromStop(nullptr),ReadyToRun(nullptr),ConfirmStopped(nullptr),AbortRun(nullptr),State(KSSTATE_STOP),FrozenPosition(0),StateBound(false),StateFault(false),PausePending(false),PauseDrained(false){P->AddRef();}
 NTSTATUS T70WaveCyclicStream::Create(PUNKNOWN P,T70_WAVECYCLIC_BUFFER *B,ULONG R,T70WaveCyclicStream **Out){
@@ -198,6 +211,15 @@ NTSTATUS T70WaveCyclicStream::BindPositionExecutor(NTSTATUS (*Function)(void *,N
 NTSTATUS T70WaveCyclicStream::RequestStartDl1(NTSTATUS (*Ready)(void *),void *Context,T70_AFE_START_RESULT *Out){
  if(StateBound)return STATUS_INVALID_DEVICE_STATE;return RequestStartCore(Ready,Context,Out);
 }
+NTSTATUS T70WaveCyclicStream::RestoreDl1(){
+ if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+ if(Closed)return STATUS_INVALID_DEVICE_STATE;
+ if(!Configured||!StateBound||State==KSSTATE_STOP)return STATUS_SUCCESS;
+ if(StateFault||PausePending||StartAttempted||State==KSSTATE_RUN)return STATUS_DEVICE_NOT_READY;
+ ULONG Ring;if(!RingSize(Buffer,HardwarePlan.DmaBase,Frame,&Ring)||Ring!=HardwarePlan.BufferBytes)return STATUS_DEVICE_DATA_ERROR;
+ NTSTATUS S=ConfigureAndPrefetch(ExecuteIo,ExecuteContext,&HardwarePlan,&HardwareIo);
+ return S==STATUS_SUCCESS?S:(NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S);
+}
 NTSTATUS T70WaveCyclicStream::BindStateControl(void *Context,NTSTATUS (*Prepare)(void *),NTSTATUS (*Ready)(void *),NTSTATUS (*Stopped)(void *),NTSTATUS (*Abort)(void *)){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!Context||!Prepare||!Ready||!Stopped)return STATUS_INVALID_PARAMETER;
  if(Closed||!Configured||!PositionIo||StartAttempted||StateBound)return STATUS_INVALID_DEVICE_STATE;
@@ -243,16 +265,7 @@ NTSTATUS T70WaveCyclicStream::Transition(KSSTATE Next){
   if(!Valid||!SelectPeriod(Rate,Frame,HardwarePlan.DmaBase,Ring,NotificationBudget,&P,true))return STATUS_DEVICE_DATA_ERROR;
   HardwarePlan=P;
   S=PrepareFromStop(StateContext);
-  if(S==STATUS_SUCCESS){
-   struct Work {T70_AFE_PREPARED *Plan;T70_AFE_FORMAT_IO *Io;bool Done;};Work W={&HardwarePlan,&HardwareIo,false};
-   S=ExecuteIo(ExecuteContext,[](void *C)->NTSTATUS{auto W=(Work *)C;auto R=T70AfeDl1Configure(W->Plan,W->Io);
-    W->Done=R.Code==T70AfeConfigCallbacksCompleted;
-    if(W->Done){NTSTATUS S=T70AfeDl1PreparePrefetch(W->Plan,W->Io);W->Done=S==0;return S;}
-    int32_t Error=R.Code==T70AfeConfigAddressFailed?R.Address.TransportStatus:R.Format.TransportStatus;
-    return Error<0?(NTSTATUS)Error:STATUS_DEVICE_NOT_READY;
-   },&W);
-   if(S==STATUS_SUCCESS&&!W.Done)S=STATUS_DEVICE_NOT_READY;
-  }
+  if(S==STATUS_SUCCESS)S=ConfigureAndPrefetch(ExecuteIo,ExecuteContext,&HardwarePlan,&HardwareIo);
  }else if(Next==KSSTATE_RUN){
   T70_AFE_START_RESULT R={};S=RequestStartCore(ReadyToRun,StateContext,&R);
   if(S!=STATUS_SUCCESS&&AbortRun)(void)AbortRun(StateContext);

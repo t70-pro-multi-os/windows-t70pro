@@ -78,6 +78,12 @@ NTSTATUS T70BtBthxRequest(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
 NTSTATUS T70BtBthxService(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
                          UCHAR *Rx, ULONG Capacity, MTK_BTIF_SERVICE *Service, PULONG Written);
 
+// The same accounting when the owner moved Transmitted bytes out of the BTIF
+// TX queue itself (DMA mode moves them into the APDMA TX VFF). Call it for
+// every such move while the epoch is open.
+NTSTATUS T70BtBthxAccount(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Transmitted,
+                         PULONG Written);
+
 // Cancel an accepted write once. The queued frame still drains in order and
 // holds the write slot until then. Close revokes the entire session instead.
 BOOLEAN T70BtBthxCancelWrite(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch);

@@ -98,6 +98,9 @@ static void HoldsEvictionAndLimits(void) {
     CHECK(MtkMaliVmHold(&Vm,&H[0],Owner[0],OsPhysical[0])==STATUS_INVALID_PARAMETER);Leave(&Adapter);
     Entry(0,0x55000000,1,0);Update(3,0,0,0,1,0,AllocationHandle,Va);unsigned C=Cleans;
     CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&Build)==STATUS_DEVICE_BUSY && Cleans==C);
+    /* Holds freeze only their own process: another process's tables update. */
+    Entry(0,OsPhysical[41],0,0);Update(40,3,1,0,1,1,0,0);
+    CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&Build)==STATUS_SUCCESS && Vm.TableCount==5 && Cleans==C+1);C=Cleans;
     CHECK(Enter(&Adapter)==STATUS_SUCCESS);
     CHECK(MtkMaliVmForgetProcess(&Vm,Owner[1])==STATUS_SUCCESS && Vm.TableCount==4);
     for(unsigned I=0;I<33;I++)CHECK(MtkMaliVmDrop(&Vm,&H[I])==STATUS_SUCCESS);Leave(&Adapter);
@@ -155,7 +158,48 @@ static void DdiQueuedWorkAndProcessCleanup(void) {
     CHECK(MtkMaliDdiShutdown(&Adapter)==STATUS_SUCCESS && MtkMaliVmShutdown(&Vm)==STATUS_SUCCESS);
     CHECK(!TestPoolLive && !VmPoolLive && !GateHeld);
 }
+/* The paging monitored fence: translated through the paging process's own
+   tables (no allocation binding), written uncached, Dxgkrnl told. */
+static __declspec(align(4096)) uint8_t FencePage[4096];
+static unsigned FenceMaps;
+static int FenceIo;
+static NTSTATUS FenceMap(void *X,uint64_t Pa,uint32_t Flags,void **Cpu) {
+    CHECK(X==&FenceIo && GateHeld && Pa==0x50000000 && Flags==MALI_DDI_PAGE_UNCACHED && Cpu);++FenceMaps;*Cpu=FencePage;return STATUS_SUCCESS;
+}
+static void FenceUnmap(void *X,void *Cpu,BOOLEAN Written) {CHECK(X==&FenceIo && Cpu==FencePage && !Written && GateHeld);}
+static void PagingFenceAndTranslate(void) {
+    Begin();uint64_t Va=0x80000000,Pa=0;Tree(0,0,Va,0x50000000);FenceMaps=0;
+    CHECK(Enter(&Adapter)==STATUS_SUCCESS);
+    CHECK(MtkMaliVmTranslate(&Vm,Owner[0],OsPhysical[0],Va+24,&Pa)==STATUS_SUCCESS && Pa==0x50000018);
+    CHECK(MtkMaliVmTranslate(&Vm,Owner[1],OsPhysical[0],Va,&Pa)==STATUS_INVALID_ADDRESS);
+    CHECK(MtkMaliVmTranslate(&Vm,Owner[0],OsPhysical[0],Va+0x200000,&Pa)==STATUS_INVALID_ADDRESS);
+    CHECK(MtkMaliVmTranslate(&Vm,Owner[0],OsPhysical[0],MALI_JM_VA_LIMIT,&Pa)==STATUS_INVALID_PARAMETER);
+    CHECK(MtkMaliVmTranslate(&Vm,Owner[0],OsPhysical[0],Va,0)==STATUS_INVALID_PARAMETER);Leave(&Adapter);
+    DXGKARG_CREATECONTEXT C={0};C.EngineAffinity=1;C.Flags.VirtualAddressing=1;C.Flags.SystemContext=1;
+    CHECK(MtkMaliDdiCreateContext(Dev[0],&C)==STATUS_SUCCESS);Ctx=C.hContext;
+    DXGKARG_SETROOTPAGETABLE Root={0};Root.hContext=Ctx;Root.Address.SegmentOffset=OsPhysical[0];Root.NumEntries=512;
+    MtkMaliDdiSetRootPageTable(&Adapter,&Root);CHECK(Adapter.LastRootStatus==STATUS_SUCCESS);
+    MALI_DDI_PAGE_IO Io={&FenceIo,FenceMap,FenceUnmap};CHECK(MtkMaliDdiSetPageIo(&Adapter,&Io)==STATUS_SUCCESS);
+    RtlFillMemory(FencePage,sizeof(FencePage),0xcc);
+    RtlZeroMemory(&Build,sizeof(Build));Build.Operation=DXGK_OPERATION_SIGNAL_MONITORED_FENCE;Build.hSystemContext=Ctx;
+    Build.SignalMonitoredFence.MonitoredFenceGpuVa=Va+24;Build.SignalMonitoredFence.MonitoredFenceValue=UINT64_C(0x123456789);
+    unsigned S=TestVmSyncCalls;
+    CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&Build)==STATUS_SUCCESS && FenceMaps==1 && TestVmSyncCalls==S+1);
+    CHECK(*(uint64_t *)(FencePage+24)==UINT64_C(0x123456789) && FencePage[23]==0xcc && FencePage[32]==0xcc);
+    CHECK(Adapter.LastNotifyStatus==STATUS_SUCCESS && Adapter.LastPagingStatus==STATUS_SUCCESS);
+    Build.SignalMonitoredFence.MonitoredFenceGpuVa=Va+4;
+    CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&Build)==STATUS_INVALID_PARAMETER && FenceMaps==1);
+    Build.SignalMonitoredFence.MonitoredFenceGpuVa=0x90000000;
+    CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&Build)==STATUS_INVALID_ADDRESS && FenceMaps==1);
+    /* A lost interrupt hint does not fail the operation: the value is written. */
+    Build.SignalMonitoredFence.MonitoredFenceGpuVa=Va+24;Build.SignalMonitoredFence.MonitoredFenceValue=7;TestVmSyncFailure=1;
+    CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&Build)==STATUS_SUCCESS && *(uint64_t *)(FencePage+24)==7);
+    CHECK(Adapter.LastNotifyStatus==STATUS_UNSUCCESSFUL);TestVmSyncFailure=0;
+    Build.hSystemContext=(HANDLE)((char*)Ctx+1);CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&Build)==STATUS_INVALID_PARAMETER);
+    CHECK(MtkMaliDdiDestroyContext(Ctx)==STATUS_SUCCESS);
+    End();
+}
 int TestMain(void) {
-    MappingAndAccess();FailureAtomicity();UnknownStaleAndReusedTables();HoldsEvictionAndLimits();SnapshotAndObjectGeneration();DdiQueuedWorkAndProcessCleanup();
+    MappingAndAccess();FailureAtomicity();UnknownStaleAndReusedTables();HoldsEvictionAndLimits();SnapshotAndObjectGeneration();DdiQueuedWorkAndProcessCleanup();PagingFenceAndTranslate();
     return (int)FirstFailure;
 }

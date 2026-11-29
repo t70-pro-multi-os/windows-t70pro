@@ -4,6 +4,7 @@
 #include <Library/MtkBtifCore.h>
 #include <Library/MtkWmtMode.h>
 #include "HciTransport.h"
+#include "BtifDma.h"
 #include "../MtkConn/BtifInterface.h"
 
 DRIVER_INITIALIZE DriverEntry;
@@ -41,8 +42,11 @@ typedef struct {
     MTK_STP_FRAME PendingHciFrame;
     ULONG PendingHciFrameOffset, PendingHciFrameLength;
     UCHAR PendingHciRaw[MTK_BTIF_RX_BUDGET];
-    ULONG PendingHciRawLength, InterruptEnableBase;
+    ULONG PendingHciRawLength;
     BOOLEAN PendingHciFrameActive, RxPaused;
+    WDFINTERRUPT Interrupts[3];
+    WDFDMAENABLER DmaEnabler;
+    T70_BTIF_DMA Dma;
     BOOLEAN Prepared;
     BOOLEAN Removed;
     BOOLEAN Faulted;
@@ -52,10 +56,17 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BTIF_OWNER, BtifContext)
 static VOID BtifCompleteReadQueue(BTIF_OWNER *Owner, UCHAR Type);
 static VOID BtifCompleteWrite(BTIF_OWNER *Owner, ULONG Written, NTSTATUS TransferStatus);
 static VOID BtifFailQueuedRequests(BTIF_OWNER *Owner, NTSTATUS Status);
+static ULONG BtifQuietLocked(BTIF_OWNER *Owner, ULONGLONG Token);
 
 static const ULONGLONG BtifBase[3] = {0x1100c000, 0x10217b00, 0x10217b80};
 static const ULONG BtifLength[3] = {0x1000, 0x80, 0x80};
+// Stock IRQ indices 0/1/2: BTIF, APDMA TX, APDMA RX (hal_dma_set_default_setting).
 static const ULONG BtifGsi[3] = {222, 216, 217};
+#define BTIF_LINE_BIT(Line) (1UL << (Line))
+// An RX VFF holds 8192 bytes and one pass consumes MTK_BTIF_RX_BUDGET. Twice
+// that many passes without draining means bytes arrived after the RX flag was
+// cleared, so the threshold flag is set again and the line refires.
+#define BTIF_SERVICE_PASSES (2U * T70_BTIF_DMA_VFF_BYTES / MTK_BTIF_RX_BUDGET)
 /* MediaTek WMT source enum assigns WMTDRV_TYPE_BT = 0. */
 #define T70_WMT_FUNCTION_BT 0U
 
@@ -70,7 +81,10 @@ static NTSTATUS BtifValidate(WDFCMRESLIST Raw, WDFCMRESLIST Translated) {
             if (Index < 3) {
                 if (R->Type != CmResourceTypeMemory ||
                     R->u.Memory.Start.QuadPart != (LONGLONG)BtifBase[Index] ||
-                    R->u.Memory.Length != BtifLength[Index] || R->Flags != CM_RESOURCE_MEMORY_READ_WRITE)
+                    R->u.Memory.Length != BtifLength[Index] ||
+                    // Access bits only, as MtkUsb checks: Windows may add other memory flags.
+                    (R->Flags & (CM_RESOURCE_MEMORY_READ_ONLY | CM_RESOURCE_MEMORY_WRITE_ONLY)) !=
+                        CM_RESOURCE_MEMORY_READ_WRITE)
                     return STATUS_DEVICE_CONFIGURATION_ERROR;
             } else {
                 if (R->Type != CmResourceTypeInterrupt ||
@@ -135,6 +149,54 @@ static void BtifBarrier(void *Context)
     __dsb(15);
 }
 
+// MtkBtifCore's view of the controller. While DMA owns the data path the BTIF
+// IER bits 0/1 stay masked in hardware (stock keeps the BTIF IRQ disabled in
+// DMA mode); the core's IER writes land in a shadow, and byte FIFO access is
+// refused so PIO can never take bytes from the DMA stream.
+static int BtifCoreRead(void *Context, unsigned Region, unsigned Offset, unsigned Width, unsigned *Value)
+{
+    BTIF_OWNER *Owner = Context;
+    if (Width == 1 && Owner->Dma.Live) return -1;
+    int Failed = BtifRead(Owner, Region, Offset, Width, Value);
+    if (!Failed && Owner->Dma.Shadow && Region == 0 && Offset == 4 && Width == 4 && *Value != MAXULONG)
+        *Value = (*Value & ~3U) | Owner->Dma.CoreIer;
+    return Failed;
+}
+
+static int BtifCoreWrite(void *Context, unsigned Region, unsigned Offset, unsigned Width, unsigned Value)
+{
+    BTIF_OWNER *Owner = Context;
+    if (Width == 1 && Owner->Dma.Live) return -1;
+    if (Owner->Dma.Shadow && Region == 0 && Offset == 4 && Width == 4) {
+        Owner->Dma.CoreIer = Value & 3U;
+        Value &= ~3U;
+    }
+    return BtifWrite(Owner, Region, Offset, Width, Value);
+}
+
+static int BtifDmaRead(void *Context, unsigned Region, unsigned Offset, unsigned *Value)
+{
+    return BtifRead(Context, Region, Offset, 4, Value);
+}
+
+// APDMA channel registers, plus the two BTIF controls DMA mode owns: IER and DMA_EN.
+static int BtifDmaWrite(void *Context, unsigned Region, unsigned Offset, unsigned Value)
+{
+    BTIF_OWNER *Owner = Context;
+    if (Region >= RTL_NUMBER_OF(BtifLength) || !Owner->Mapping[Region] || (Offset & 3) ||
+        Offset > BtifLength[Region] - 4 || (Region == 0 && Offset != 4 && Offset != 0x4c)) {
+        return -1;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Owner->Mapping[Region] + Offset), Value);
+    return 0;
+}
+
+static void BtifStall(void *Context, unsigned Microseconds)
+{
+    UNREFERENCED_PARAMETER(Context);
+    KeStallExecutionProcessor(Microseconds);
+}
+
 static NTSTATUS ExactStatus(NTSTATUS Status)
 {
     return Status == STATUS_SUCCESS || !NT_SUCCESS(Status) ? Status : STATUS_DEVICE_NOT_READY;
@@ -154,6 +216,8 @@ VOID BtifProviderRemoved(WDFIOTARGET Target)
     BOOLEAN Active = Owner->Target == Target && !Owner->Removed;
     if (Active) {
         Owner->Removed = TRUE;
+        // CONN access is withdrawn, but the held lease keeps the clock on.
+        (void)BtifQuietLocked(Owner, Owner->Token);
         if (Owner->HciEpoch != 0) {
             (void)T70BtHciClose(&Owner->Hci, Owner->HciEpoch);
             Owner->HciEpoch = 0;
@@ -236,10 +300,51 @@ static NTSTATUS BtifOpenProvider(WDFDEVICE Device)
     return Status;
 }
 
+// Stock _btif_vfifo_init: one 8 KiB VFF per direction from dma_alloc_coherent
+// with GFP_DMA | GFP_DMA32, VFF_ADDR masked by 0xfffffff8. The packet profile
+// is a 32-bit bus master, so the common buffers sit below 4 GiB; BTI0 declares
+// no _CCA, so the HAL treats the device as non-coherent and maps them uncached.
+static NTSTATUS BtifCreateDma(WDFDEVICE Device, BTIF_OWNER *Owner)
+{
+    WDF_DMA_ENABLER_CONFIG Config;
+    WDFDMAENABLER Enabler = NULL;
+    WDFCOMMONBUFFER Buffers[2] = {NULL, NULL};
+    WdfDeviceSetAlignmentRequirement(Device, FILE_OCTA_ALIGNMENT);
+    WDF_DMA_ENABLER_CONFIG_INIT(&Config, WdfDmaProfilePacket, T70_BTIF_DMA_VFF_BYTES);
+    NTSTATUS Status = WdfDmaEnablerCreate(Device, &Config, WDF_NO_OBJECT_ATTRIBUTES, &Enabler);
+    for (ULONG Index = 0; Status == STATUS_SUCCESS && Index < RTL_NUMBER_OF(Buffers); ++Index) {
+        Status = WdfCommonBufferCreate(Enabler, T70_BTIF_DMA_VFF_BYTES, WDF_NO_OBJECT_ATTRIBUTES,
+                                       &Buffers[Index]);
+        if (Status == STATUS_SUCCESS &&
+            WdfCommonBufferGetLength(Buffers[Index]) < T70_BTIF_DMA_VFF_BYTES) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    if (Status == STATUS_SUCCESS) {
+        const T70_BTIF_DMA_IO Io = {Owner, BtifDmaRead, BtifDmaWrite, BtifBarrier, BtifStall};
+        WdfWaitLockAcquire(Owner->Lock, NULL);
+        Status = T70BtifDmaAttach(&Owner->Dma, &Io,
+            WdfCommonBufferGetAlignedVirtualAddress(Buffers[0]),
+            (ULONGLONG)WdfCommonBufferGetAlignedLogicalAddress(Buffers[0]).QuadPart,
+            WdfCommonBufferGetAlignedVirtualAddress(Buffers[1]),
+            (ULONGLONG)WdfCommonBufferGetAlignedLogicalAddress(Buffers[1]).QuadPart);
+        if (Status == STATUS_SUCCESS) {
+            Owner->DmaEnabler = Enabler;
+        }
+        WdfWaitLockRelease(Owner->Lock);
+    }
+    if (Status != STATUS_SUCCESS && Enabler) {
+        // No channel has been programmed; the buffers were never visible to hardware.
+        WdfObjectDelete(Enabler);
+    }
+    return ExactStatus(Status);
+}
+
 NTSTATUS BtifPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
     BTIF_OWNER *Owner = BtifContext(Device);
-    if (Owner->Prepared || Owner->Mapping[0] || Owner->Target) {
+    // A DMA channel that could not be stopped keeps its VFF memory and blocks reuse.
+    if (Owner->Prepared || Owner->Mapping[0] || Owner->Target || Owner->DmaEnabler || Owner->Dma.Live) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     NTSTATUS Status = BtifValidate(Raw, Translated);
@@ -256,16 +361,27 @@ NTSTATUS BtifPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated
     }
 
     Status = BtifOpenProvider(Device);
-    if (Status == STATUS_SUCCESS) {
+    // Resources 3/4/5: BTIF (GSIV222), APDMA TX (GSIV216), APDMA RX (GSIV217).
+    for (ULONG Index = 0; Status == STATUS_SUCCESS && Index < RTL_NUMBER_OF(Owner->Interrupts); ++Index) {
         WDF_INTERRUPT_CONFIG Config;
-        WDFINTERRUPT Interrupt;
+        WDFINTERRUPT Interrupt = NULL;
         WDF_INTERRUPT_CONFIG_INIT(&Config, BtifInterrupt, NULL);
+        // If the OS refuses a passive connection for any of these GIC lines,
+        // KMDF's PowerConnectInterruptFailed force-disconnects and calls
+        // BtifD0Exit(WdfPowerDeviceD3Final), which stops or halts the FIFO and
+        // both DMA channels and releases the lease: D0 fails with no live source.
         Config.PassiveHandling = TRUE;
         Config.WaitLock = NULL;
         Config.EvtInterruptWorkItem = BtifInterruptFailure;
-        Config.InterruptRaw = WdfCmResourceListGetDescriptor(Raw, 3);
-        Config.InterruptTranslated = WdfCmResourceListGetDescriptor(Translated, 3);
+        Config.InterruptRaw = WdfCmResourceListGetDescriptor(Raw, 3 + Index);
+        Config.InterruptTranslated = WdfCmResourceListGetDescriptor(Translated, 3 + Index);
         Status = WdfInterruptCreate(Device, &Config, WDF_NO_OBJECT_ATTRIBUTES, &Interrupt);
+        if (Status == STATUS_SUCCESS) {
+            Owner->Interrupts[Index] = Interrupt;
+        }
+    }
+    if (Status == STATUS_SUCCESS) {
+        Status = BtifCreateDma(Device, Owner);
     }
     // KMDF calls ReleaseHardware even when PrepareHardware fails.
     WdfWaitLockAcquire(Owner->Lock, NULL);
@@ -292,26 +408,33 @@ static NTSTATUS BtifCoreStatus(MTK_BTIF_STATUS Status)
     }
 }
 
+// Stock _btif_init: hal_btif_hw_init (MtkBtifCore), then the TX and RX DMA
+// channels (ENABLE_BTIF_TX_DMA/ENABLE_BTIF_RX_DMA select DMA for both).
 static NTSTATUS NTAPI BtifStartFifo(PVOID Context)
 {
     BTIF_OWNER *Owner = Context;
     NTSTATUS Status = BtifCoreStatus(MtkBtifStart(&Owner->Fifo, MTK_BTIF_TX_TRIGGER,
                                                   MTK_BTIF_RX_TRIGGER));
-    unsigned Value;
+    return Status == STATUS_SUCCESS ? ExactStatus(T70BtifDmaStart(&Owner->Dma)) : Status;
+}
+
+// Both channels must be idle and disabled, and BTIF back in PIO mode, before
+// MtkBtifCore restores the controls it saved at Start.
+static NTSTATUS NTAPI BtifStopFifo(PVOID Context)
+{
+    BTIF_OWNER *Owner = Context;
+    NTSTATUS Status = ExactStatus(T70BtifDmaStop(&Owner->Dma, &Owner->Fifo));
     if (Status == STATUS_SUCCESS) {
-        if (BtifRead(Owner, 0, 4, 4, &Value)) return STATUS_IO_DEVICE_ERROR;
-        Owner->InterruptEnableBase = Value & ~2U;
+        Status = BtifCoreStatus(MtkBtifStop(&Owner->Fifo));
+    }
+    if (Status == STATUS_SUCCESS) {
+        Owner->Dma.Shadow = FALSE;
+        Owner->Dma.CoreIer = 0;
     }
     return Status;
 }
 
-static NTSTATUS NTAPI BtifStopFifo(PVOID Context)
-{
-    BTIF_OWNER *Owner = Context;
-    return BtifCoreStatus(MtkBtifStop(&Owner->Fifo));
-}
-
-static NTSTATUS NTAPI BtifMaskFifoInterrupts(PVOID Context)
+static NTSTATUS BtifMaskControllerIer(PVOID Context)
 {
     unsigned Value;
     if (BtifRead(Context, 0, 4, 4, &Value) || Value == MAXULONG ||
@@ -324,15 +447,99 @@ static NTSTATUS NTAPI BtifMaskFifoInterrupts(PVOID Context)
            STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
 }
 
-static NTSTATUS NTAPI BtifRestoreFifoInterrupts(PVOID Context)
+// RX backpressure skips service passes, so no source may stay live: the
+// controller IER (already masked in DMA mode) and both channel IERs.
+static NTSTATUS BtifMaskFifoInterrupts(BTIF_OWNER *Owner)
 {
-    BTIF_OWNER *Owner = Context;
-    unsigned Value = Owner->InterruptEnableBase | (Owner->Fifo.Count ? 2U : 0U);
-    if (BtifWrite(Owner, 0, 4, 4, Value) != 0) return STATUS_IO_DEVICE_ERROR;
-    BtifBarrier(Owner);
-    unsigned Actual;
-    return !BtifRead(Owner, 0, 4, 4, &Actual) && Actual == Value ?
-           STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+    NTSTATUS Status = BtifMaskControllerIer(Owner);
+    return Status == STATUS_SUCCESS ? ExactStatus(T70BtifDmaMask(&Owner->Dma)) : Status;
+}
+
+static NTSTATUS BtifRestoreFifoInterrupts(BTIF_OWNER *Owner)
+{
+    return ExactStatus(T70BtifDmaUnmask(&Owner->Dma));
+}
+
+typedef struct {
+    BTIF_OWNER *Owner;
+    ULONG Live;
+} BTIF_QUIET;
+
+static NTSTATUS NTAPI BtifQuietFifo(PVOID Context)
+{
+    BTIF_QUIET *Quiet = Context;
+    BOOLEAN TxLive = FALSE, RxLive = FALSE;
+    unsigned Value;
+    NTSTATUS Status = STATUS_SUCCESS;
+    Quiet->Live = 0;
+    if (BtifRead(Quiet->Owner, 0, 4, 4, &Value) || Value == MAXULONG) {
+        Status = STATUS_IO_DEVICE_ERROR;
+    } else if (Value & 3U) {
+        Quiet->Live |= BTIF_LINE_BIT(T70_BTIF_LINE_BTIF);
+        Status = BtifMaskControllerIer(Quiet->Owner);
+    }
+    // Mask both APDMA lines even if the controller could not be reached.
+    NTSTATUS Dma = ExactStatus(T70BtifDmaQuiet(&Quiet->Owner->Dma, &TxLive, &RxLive));
+    if (TxLive) Quiet->Live |= BTIF_LINE_BIT(T70_BTIF_LINE_TX_DMA);
+    if (RxLive) Quiet->Live |= BTIF_LINE_BIT(T70_BTIF_LINE_RX_DMA);
+    return Status == STATUS_SUCCESS ? Dma : Status;
+}
+
+// The caller holds Lock. Token must be the BTIF lease still held from WCN0:
+// until it is released, CONN keeps the BTIF clock gate open (it restores the
+// gate only after the lease is gone), and WCN0 verified the AP_DMA clock when
+// it granted the lease. Prefer the CONN-serialized path; once removal has
+// withdrawn that path, mask through the still-mapped windows.
+// The result has BTIF_LINE_BIT set for each line whose enabled source is now
+// masked; zero means already masked or the hardware cannot be reached safely.
+static ULONG BtifQuietLocked(BTIF_OWNER *Owner, ULONGLONG Token)
+{
+    BTIF_QUIET Quiet = { Owner, 0 };
+    if (!Token || !Owner->Mapping[0]) {
+        return 0;
+    }
+    if (!Owner->Removed && Owner->Conn.Access &&
+        Owner->Conn.Access(Owner->Conn.Header.Context, Token, BtifQuietFifo, &Quiet) ==
+            STATUS_SUCCESS) {
+        return Quiet.Live;
+    }
+    Quiet.Live = 0;
+    return BtifQuietFifo(&Quiet) == STATUS_SUCCESS ? Quiet.Live : 0;
+}
+
+typedef struct {
+    BTIF_OWNER *Owner;
+    BOOLEAN Ran;
+    NTSTATUS Status;
+} BTIF_HALT;
+
+static NTSTATUS NTAPI BtifHaltFifo(PVOID Context)
+{
+    BTIF_HALT *Halt = Context;
+    Halt->Ran = TRUE;
+    Halt->Status = ExactStatus(T70BtifDmaHalt(&Halt->Owner->Dma));
+    return Halt->Status;
+}
+
+// The caller holds Lock and the lease Token, as for BtifQuietLocked. Stop both
+// channels and BTIF's DMA requests before the VFF memory can be released, even
+// when the clean stop was refused. A halt that ran is not repeated.
+static NTSTATUS BtifHaltDmaLocked(BTIF_OWNER *Owner, ULONGLONG Token)
+{
+    BTIF_HALT Halt = { Owner, FALSE, STATUS_SUCCESS };
+    if (!Owner->Dma.Live) {
+        return STATUS_SUCCESS;
+    }
+    if (!Token || !Owner->Mapping[0] || !Owner->Mapping[1] || !Owner->Mapping[2]) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (!Owner->Removed && Owner->Conn.Access) {
+        (void)Owner->Conn.Access(Owner->Conn.Header.Context, Token, BtifHaltFifo, &Halt);
+        if (Halt.Ran) {
+            return Halt.Status;
+        }
+    }
+    return BtifHaltFifo(&Halt);
 }
 
 static ULONGLONG BtifNowMs(void)
@@ -360,10 +567,12 @@ static NTSTATUS BtifEndLease(BTIF_OWNER *Owner, BOOLEAN TryStop)
             !Link->AckPending && !Link->TxLength) {
             Status = ExactStatus(Conn->Access(Conn->Header.Context, Token, BtifStopFifo, Owner));
         }
-        if (Status != STATUS_SUCCESS && Owner->Fifo.Owned) {
-            // Stop may have failed before disabling the controller source.
-            Conn->Access(Conn->Header.Context, Token, BtifMaskFifoInterrupts, Owner);
-        }
+    }
+    if (Status != STATUS_SUCCESS && (Owner->Fifo.Owned || Owner->Dma.Live)) {
+        // Stop failed or was skipped before disabling the controller source.
+        // The lease is still held here, so the BTIF clock gate is open.
+        (void)BtifQuietLocked(Owner, Token);
+        (void)BtifHaltDmaLocked(Owner, Token);
     }
     NTSTATUS Release = ExactStatus(Conn->Release(Conn->Header.Context, Token, Status == STATUS_SUCCESS));
     if (Status == STATUS_SUCCESS) {
@@ -479,6 +688,7 @@ VOID BtifSurpriseRemoval(WDFDEVICE Device)
     BTIF_OWNER *Owner = BtifContext(Device);
     WdfWaitLockAcquire(Owner->Lock, NULL);
     Owner->Removed = TRUE;
+    (void)BtifQuietLocked(Owner, Owner->Token);
     if (Owner->HciEpoch != 0) {
         (void)T70BtHciClose(&Owner->Hci, Owner->HciEpoch);
         Owner->HciEpoch = 0;
@@ -506,9 +716,22 @@ NTSTATUS BtifRelease(WDFDEVICE Device, WDFCMRESLIST Translated)
         Owner->HciEpoch = 0;
     }
     RtlZeroMemory(&Owner->Conn, sizeof(Owner->Conn));
+    // Interrupt objects created in PrepareHardware are deleted by KMDF.
+    RtlZeroMemory(Owner->Interrupts, sizeof(Owner->Interrupts));
+    // VFF memory is released only after both channels stopped; a channel that
+    // could not be stopped keeps it (BTIF no longer feeds it) until removal.
+    WDFDMAENABLER Enabler = Owner->Dma.Live ? NULL : Owner->DmaEnabler;
+    if (Enabler) {
+        (void)T70BtifDmaDetach(&Owner->Dma);
+        Owner->DmaEnabler = NULL;
+    }
     BtifDropMappings(Owner);
     Owner->Removed = FALSE;
     WdfWaitLockRelease(Owner->Lock);
+
+    if (Enabler) {
+        WdfObjectDelete(Enabler);
+    }
 
     if (Provider) {
         IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(Device), PowerRelations);
@@ -527,6 +750,8 @@ NTSTATUS BtifRelease(WDFDEVICE Device, WDFCMRESLIST Translated)
 typedef struct {
     BTIF_OWNER *Owner;
     BOOLEAN Negotiating;
+    ULONG Line;            // T70_BTIF_LINE_*, acknowledged on the First pass
+    BOOLEAN First, Claimed;
     UCHAR Bytes[MTK_BTIF_RX_BUDGET];
     MTK_BTIF_SERVICE Service;
     ULONG HciWritten;
@@ -643,38 +868,57 @@ static NTSTATUS BtifResumeRx(BTIF_OWNER *Owner)
         Status = ExactStatus(Owner->Conn.Access(Owner->Conn.Header.Context,
                                                 Owner->Token,
                                                 BtifResumePendingRx, Owner));
-    if (!NT_SUCCESS(Status)) Owner->Faulted = TRUE;
+    if (!NT_SUCCESS(Status)) {
+        // A partial restore can leave RX enabled; never leave it live once
+        // the ISR treats the owner as faulted. The caller fails the device.
+        Owner->Faulted = TRUE;
+        (void)BtifQuietLocked(Owner, Owner->Token);
+    }
     WdfWaitLockRelease(Owner->Lock);
     return Status;
+}
+
+// Move the core's queued STP bytes into the TX VFF and account HCI progress.
+// Every move is accounted, so a BTHX write completes exactly when its whole
+// frame has left the BTIF TX queue, as it did when PIO drained it.
+static NTSTATUS BtifSendDma(BTIF_OWNER *Owner, BTIF_INTERRUPT_IO *Io)
+{
+    ULONG Moved = 0, Written = 0;
+    NTSTATUS Status = ExactStatus(T70BtifDmaSend(&Owner->Dma, &Owner->Fifo, &Moved));
+    if (Status != STATUS_SUCCESS) return Status;
+    Io->Service.Transmitted += Moved;
+    if (Io->Negotiating || !Owner->HciEpoch) return STATUS_SUCCESS;
+    Status = T70BtBthxAccount(&Owner->Hci, Owner->HciEpoch, Moved, &Written);
+    if (Status != STATUS_SUCCESS) return Status;
+    Io->HciWritten += Written;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI BtifServiceFifo(PVOID Context)
 {
     BTIF_INTERRUPT_IO *Io = Context;
     BTIF_OWNER *Owner = Io->Owner;
+    T70_BTIF_DMA_SERVICE Dma;
+    RtlZeroMemory(&Io->Service, sizeof(Io->Service));
     if (!Io->Negotiating && Owner->RxPaused) {
-        RtlZeroMemory(&Io->Service, sizeof(Io->Service));
+        // Backpressure masked every source; the resume path runs the next pass.
         return STATUS_SUCCESS;
     }
 
-    MTK_BTIF_STATUS BtifStatus;
-    if (!Io->Negotiating && Owner->HciEpoch != 0) {
-        Owner->Hci.NowMs = BtifNowMs();
-        NTSTATUS Status = T70BtBthxService(&Owner->Hci, Owner->HciEpoch,
-                                           Io->Bytes, sizeof(Io->Bytes),
-                                           &Io->Service, &Io->HciWritten);
-        if (!NT_SUCCESS(Status)) return Status;
-        BtifStatus = MtkBtifOk;
-    } else {
-        BtifStatus = MtkBtifService(&Owner->Fifo, Io->Bytes, sizeof(Io->Bytes), &Io->Service);
-    }
-    if (BtifStatus != MtkBtifOk && BtifStatus != MtkBtifMore && BtifStatus != MtkBtifNotOurs)
-        return BtifCoreStatus(BtifStatus);
+    NTSTATUS Status = ExactStatus(T70BtifDmaService(&Owner->Dma, Io->Line, Io->First,
+                                                    Io->Bytes, sizeof(Io->Bytes), &Dma));
+    Io->Claimed = Dma.Claimed;
+    if (Status != STATUS_SUCCESS) return Status;
+    Io->Service.Received = Dma.Received;
+    Io->Service.More = Dma.More;
+    Io->Service.Handled = Dma.Claimed || Dma.Received;
 
     if (Io->Negotiating) {
         ULONGLONG Now = BtifNowMs();
         MTK_WMT_STATUS Wmt = MtkWmtModeReceive(&Owner->Mode, Io->Bytes, Io->Service.Received, Now);
         if (Wmt == MtkWmtPending) Wmt = MtkWmtModeService(&Owner->Mode, Now);
+        Status = BtifSendDma(Owner, Io);
+        if (Status != STATUS_SUCCESS) return Status;
         switch (Wmt) {
         case MtkWmtOk:
             if (!Owner->Fifo.Count) return STATUS_SUCCESS;
@@ -691,11 +935,18 @@ static NTSTATUS NTAPI BtifServiceFifo(PVOID Context)
         }
     }
 
-    NTSTATUS Status = BtifProcessFullBytes(Owner, Io->Bytes, Io->Service.Received, Io);
+    Status = BtifProcessFullBytes(Owner, Io->Bytes, Io->Service.Received, Io);
     if (!NT_SUCCESS(Status)) return Status;
     Owner->Hci.NowMs = BtifNowMs();
     MTK_STP_STATUS Tx = MtkStpFullService(&Owner->Mode.Link, Owner->Hci.NowMs);
-    return Tx == MtkStpOk || Tx == MtkStpFull ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+    if (Tx != MtkStpOk && Tx != MtkStpFull) return STATUS_IO_DEVICE_ERROR;
+    // A send re-enables the TX IER, which must stay masked while paused.
+    if (Owner->RxPaused) return STATUS_SUCCESS;
+    Status = BtifSendDma(Owner, Io);
+    if (Status == STATUS_SUCCESS && Io->First && Io->Line == T70_BTIF_LINE_RX_DMA) {
+        Status = ExactStatus(T70BtifDmaRearmRx(&Owner->Dma));
+    }
+    return Status;
 }
 
 static NTSTATUS NTAPI BtifBeginRadio(PVOID Context)
@@ -756,6 +1007,11 @@ static NTSTATUS BtifStartRadio(BTIF_OWNER *Owner, ULONGLONG Token)
             }
         }
         WdfWaitLockRelease(Owner->Lock);
+        // BTHX requests can arrive while the radio starts; deliver what this
+        // pass completed instead of dropping it.
+        if (Io.HciWritten) BtifCompleteWrite(Owner, Io.HciWritten, STATUS_SUCCESS);
+        if (Io.EventsAvailable) BtifCompleteReadQueue(Owner, HciPacketEvent);
+        if (Io.AclAvailable) BtifCompleteReadQueue(Owner, HciPacketAclData);
         if (Status != STATUS_PENDING) return ExactStatus(Status);
         if (Now >= Started && Now - Started >= MTK_WMT_FULL_CONTROL_TIMEOUT_MS)
             return STATUS_IO_TIMEOUT;
@@ -802,35 +1058,81 @@ static NTSTATUS BtifStartMode(BTIF_OWNER *Owner, ULONGLONG Token, ULONGLONG Sess
     return ExactStatus(Status);
 }
 
+static ULONG BtifLineOf(const BTIF_OWNER *Owner, WDFINTERRUPT Interrupt)
+{
+    for (ULONG Index = 0; Index < RTL_NUMBER_OF(Owner->Interrupts); ++Index) {
+        if (Owner->Interrupts[Index] == Interrupt) return T70_BTIF_LINE_BTIF + Index;
+    }
+    return T70_BTIF_LINE_NONE;
+}
+
+// Bounded service passes for one interrupt line, or for a request path when
+// Interrupt is NULL. Only the first pass acknowledges the line; later passes
+// drain RX VFF bytes beyond one MTK_BTIF_RX_BUDGET. A failure latches Faulted
+// and masks every source; the ISR queues device failure, a request path
+// receives the status and fails the device itself.
+static NTSTATUS BtifServiceLoop(BTIF_OWNER *Owner, WDFINTERRUPT Interrupt, ULONG Line,
+                                BOOLEAN *Claimed)
+{
+    const ULONG Bit = Line != T70_BTIF_LINE_NONE ? BTIF_LINE_BIT(Line) : 0;
+    *Claimed = FALSE;
+    for (ULONG Pass = 0; Pass < BTIF_SERVICE_PASSES; ++Pass) {
+        BTIF_INTERRUPT_IO Io = { .Owner = Owner, .Line = Line, .First = Pass == 0 };
+        WdfWaitLockAcquire(Owner->Lock, NULL);
+        if (!Owner->Prepared || Owner->Removed || Owner->Faulted || !Owner->Token || !Owner->ModeSession) {
+            // No service is admitted, but a live level line must not be left
+            // unclaimed: mask the controller sources while the lease is held.
+            BOOLEAN Quieted = (BtifQuietLocked(Owner, Owner->Token) & Bit) != 0;
+            if (Quieted && Interrupt && Owner->Faulted && !Owner->Removed) {
+                WdfInterruptQueueWorkItemForIsr(Interrupt);
+            }
+            WdfWaitLockRelease(Owner->Lock);
+            *Claimed = *Claimed || Quieted;
+            return STATUS_SUCCESS;
+        }
+        T70_CONN_BTIF_INTERFACE *Conn = &Owner->Conn;
+        NTSTATUS Status = ExactStatus(Conn->Access(Conn->Header.Context, Owner->Token,
+                                                   BtifServiceFifo, &Io));
+        if (Io.Claimed) *Claimed = TRUE;
+        if (Status != STATUS_SUCCESS) {
+            Owner->Faulted = TRUE;
+            if (BtifQuietLocked(Owner, Owner->Token) & Bit) *Claimed = TRUE;
+            if (Interrupt) WdfInterruptQueueWorkItemForIsr(Interrupt);
+        }
+        WdfWaitLockRelease(Owner->Lock);
+        if (Status != STATUS_SUCCESS) {
+            BtifCompleteWrite(Owner, 0, Status);
+            return Status;
+        }
+        if (Io.EventsAvailable) BtifCompleteReadQueue(Owner, HciPacketEvent);
+        if (Io.AclAvailable) BtifCompleteReadQueue(Owner, HciPacketAclData);
+        if (Io.HciWritten) BtifCompleteWrite(Owner, Io.HciWritten, STATUS_SUCCESS);
+        if (Owner->RxPaused) {
+            Status = BtifResumeRx(Owner);
+            if (Status != STATUS_SUCCESS) {
+                if (Interrupt) {
+                    WdfWaitLockAcquire(Owner->Lock, NULL);
+                    WdfInterruptQueueWorkItemForIsr(Interrupt);
+                    WdfWaitLockRelease(Owner->Lock);
+                }
+                return Status;
+            }
+            // Still paused: the next completed BTHX read resumes and drains.
+            if (Owner->RxPaused) return STATUS_SUCCESS;
+            continue;
+        }
+        if (!Io.Service.More) return STATUS_SUCCESS;
+    }
+    return STATUS_SUCCESS;
+}
+
 BOOLEAN BtifInterrupt(WDFINTERRUPT Interrupt, ULONG MessageId)
 {
     UNREFERENCED_PARAMETER(MessageId);
     BTIF_OWNER *Owner = BtifContext(WdfInterruptGetDevice(Interrupt));
-    WdfWaitLockAcquire(Owner->Lock, NULL);
-    if (!Owner->Prepared || Owner->Removed || Owner->Faulted || !Owner->Token || !Owner->ModeSession) {
-        WdfWaitLockRelease(Owner->Lock);
-        return FALSE;
-    }
-    BTIF_INTERRUPT_IO Io = { .Owner = Owner };
-    T70_CONN_BTIF_INTERFACE *Conn = &Owner->Conn;
-    NTSTATUS Status = Conn->Access(Conn->Header.Context, Owner->Token, BtifServiceFifo, &Io);
-    if (!NT_SUCCESS(Status)) {
-        Owner->Faulted = TRUE;
-        (void)Conn->Access(Conn->Header.Context, Owner->Token, BtifMaskFifoInterrupts, Owner);
-        WdfInterruptQueueWorkItemForIsr(Interrupt);
-    }
-    WdfWaitLockRelease(Owner->Lock);
-
-    if (Status == STATUS_SUCCESS) {
-        if (Io.EventsAvailable) BtifCompleteReadQueue(Owner, HciPacketEvent);
-        if (Io.AclAvailable) BtifCompleteReadQueue(Owner, HciPacketAclData);
-        if (Io.HciWritten) BtifCompleteWrite(Owner, Io.HciWritten, STATUS_SUCCESS);
-        if (Owner->RxPaused) (void)BtifResumeRx(Owner);
-    } else {
-        BtifCompleteWrite(Owner, 0, Status);
-    }
-    // At the budget boundary a level-triggered source interrupts again.
-    return Io.Service.Handled != 0;
+    BOOLEAN Claimed;
+    (void)BtifServiceLoop(Owner, Interrupt, BtifLineOf(Owner, Interrupt), &Claimed);
+    return Claimed;
 }
 
 VOID BtifInterruptFailure(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
@@ -1070,10 +1372,21 @@ VOID BtifParentIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
         }
     }
     WdfWaitLockRelease(Owner->Lock);
-    if (Forwarded) return;
+    BOOLEAN Ignored;
+    if (Forwarded) {
+        // DMA mode has no controller TX doorbell: move the accepted frame now.
+        // Its completion is delivered from the write queue by the pass.
+        if (Code == IOCTL_BTHX_WRITE_HCI &&
+            BtifServiceLoop(Owner, NULL, T70_BTIF_LINE_NONE, &Ignored) != STATUS_SUCCESS)
+            WdfDeviceSetFailed(Device, WdfDeviceFailedNoRestart);
+        return;
+    }
     WdfRequestCompleteWithInformation(Request, Status, NT_SUCCESS(Status) ? Returned : 0);
-    if (Code == IOCTL_BTHX_READ_HCI && NT_SUCCESS(Status) && Owner->RxPaused)
-        (void)BtifResumeRx(Owner);
+    // Unread RX VFF bytes do not raise another threshold interrupt: drain them.
+    if (Code == IOCTL_BTHX_READ_HCI && NT_SUCCESS(Status) && Owner->RxPaused &&
+        (BtifResumeRx(Owner) != STATUS_SUCCESS ||
+         BtifServiceLoop(Owner, NULL, T70_BTIF_LINE_NONE, &Ignored) != STATUS_SUCCESS))
+        WdfDeviceSetFailed(Device, WdfDeviceFailedNoRestart);
 }
 
 
@@ -1165,7 +1478,7 @@ NTSTATUS BtifDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     if (Status != STATUS_SUCCESS) {
         return ExactStatus(Status);
     }
-    const MTK_BTIF_IO Io = {Owner, BtifRead, BtifWrite, BtifBarrier};
+    const MTK_BTIF_IO Io = {Owner, BtifCoreRead, BtifCoreWrite, BtifBarrier};
     Status = BtifCoreStatus(MtkBtifInit(&Owner->Fifo, &Io));
     if (!NT_SUCCESS(Status)) return Status;
     WDF_IO_QUEUE_CONFIG Queue;

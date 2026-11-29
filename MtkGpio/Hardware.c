@@ -12,6 +12,7 @@
 #define MASK_CLR 0x100U
 #define SENS_SET 0x180U
 #define SENS_CLR 0x1C0U
+#define SOFT_CLR 0x280U
 #define POL_SET 0x340U
 #define POL_CLR 0x380U
 #define DOMAIN 0x400U
@@ -27,9 +28,27 @@ static MG_STATUS Write(MG_CORE *C,unsigned Space,unsigned Offset,uint32_t Value)
   if (Space>=MG_SPACES || (Offset&3U) || Offset>MG_MMIO_LENGTH-4) return MgInvalid;
   return C->Io.Write(C->Io.Context,Space,Offset,Value);
 }
-static MG_STATUS Fault(MG_CORE *C,MG_STATUS S) { if (S!=MgOk) C->Active=0; return S; }
 static MG_STATUS BankWrite(MG_CORE *C,unsigned Register,unsigned Bank,uint32_t Bits) {
   return Write(C,EINT,Register+Bank*4,Bits);
+}
+/* A faulted core stops normal servicing. Leave no owned EINT, including the
+ * PMIC route, able to hold the shared level parent GSIV 276 asserted. */
+static void MaskOwned(MG_CORE *C) {
+  unsigned B;
+  for (B=0;B<MG_BANKS;B++) if (C->Owned[B]) (void)BankWrite(C,MASK_SET,B,C->Owned[B]);
+  if (C->PmicInterrupt.Saved) (void)BankWrite(C,MASK_SET,MG_PMIC_EINT_BANK,MG_PMIC_EINT_BIT);
+}
+static MG_STATUS Fault(MG_CORE *C,MG_STATUS S) {
+  if (S!=MgOk && C->Active) { C->Active=0; MaskOwned(C); }
+  return S;
+}
+/* Started, then faulted: still allowed to quiet owned lines at DIRQL. */
+static int Faulted(const MG_CORE *C) { return Valid(C) && !C->Active && !C->Suspended; }
+/* Stock clears a soft trigger through SOFT_CLR; ACK does not clear it. */
+static MG_STATUS SoftClear(MG_CORE *C,unsigned Bank,uint32_t Bit) {
+  uint32_t V; MG_STATUS S=BankWrite(C,SOFT_CLR,Bank,Bit);
+  if (S==MgOk) S=Read(C,EINT,0x200U+Bank*4U,&V);
+  return S!=MgOk?S:(V&Bit)?MgIoError:MgOk;
 }
 static MG_STATUS PmicDomain(MG_CORE *C) {
   uint32_t Value; MG_STATUS S=Read(C,EINT,DOMAIN+MG_PMIC_EINT_BANK*4U,&Value);
@@ -119,6 +138,8 @@ static MG_STATUS PmicEnable(MG_CORE *C,MG_PULL Pull) {
   P->ContextValid=P->ContextSensitivity=P->ContextPolarity=P->ContextUnmasked=0;
   P->Saved=1;
   S=PmicSetMasked(C,1);
+  /* Drop a firmware soft trigger: ACK does not clear it and it would refire. */
+  if (S==MgOk) S=SoftClear(C,MG_PMIC_EINT_BANK,MG_PMIC_EINT_BIT);
   if (S==MgOk) S=PmicSetPolarity(C,1);
   if (S==MgOk) S=PmicSetSensitivity(C,1);
   if (S==MgOk) S=PmicAcknowledge(C);
@@ -272,6 +293,13 @@ static MG_STATUS FieldWriteGuarded(MG_CORE *C,unsigned Pin,const MG_FIELD *F,uns
   S=FieldConsumersSafe(C,Pin,F,Value,0);
   return S==MgOk?FieldWrite(C,F,Value):S;
 }
+/* Stock mtk_xt_set_gpio_as_eint enables SMT unconditionally, although
+ * GPIO0-7 and other groups share one bit with pins on other functions.
+ * Enabling Schmitt input never drives a pad, so do the same; only clearing
+ * a shared SMT bit still requires every other consumer to be a GPIO. */
+static MG_STATUS SharedWrite(MG_CORE *C,unsigned Pin,const MG_FIELD *F,unsigned Value) {
+  return Value==1U?FieldWrite(C,F,Value):FieldWriteGuarded(C,Pin,F,Value);
+}
 static MG_STATUS SharedCanAcquire(const MG_CORE *C,unsigned Pin,unsigned Target) {
   const MG_FIELD *F=&MgPads[Pin].Schmitt; int I=SharedFind(C,F);
   if (!FieldMask(F)) return MgInvalid;
@@ -283,7 +311,7 @@ static MG_STATUS SharedAcquire(MG_CORE *C,unsigned Pin,unsigned Target) {
   if (Found>=0) {
     MG_SHARED_FIELD *Shared=&C->Shared[Found];
     if (Shared->Target!=Target || Shared->Users==UINT8_MAX) return MgBusy;
-    if (Shared->Baseline!=Target) {
+    if (Shared->Baseline!=Target && Target!=1U) {
       S=FieldConsumersSafe(C,Pin,F,Target,1); if (S!=MgOk) return S;
     }
     Shared->Users++; P->SharedIndex=(uint8_t)(Found+1); P->SharedTarget=(uint8_t)Target;
@@ -292,13 +320,13 @@ static MG_STATUS SharedAcquire(MG_CORE *C,unsigned Pin,unsigned Target) {
   for (I=0;I<MG_PINS;I++) if (!C->Shared[I].Valid) break;
   if (I==MG_PINS) return MgBusy;
   S=FieldRead(C,F,&Baseline); if (S!=MgOk) return S;
-  if (Baseline!=Target) {
+  if (Baseline!=Target && Target!=1U) {
     S=FieldConsumersSafe(C,Pin,F,Target,1); if (S!=MgOk) return S;
   }
   C->Shared[I].Field=*F; C->Shared[I].Baseline=Baseline;
   C->Shared[I].Target=(uint8_t)Target; C->Shared[I].Users=1; C->Shared[I].Valid=1;
   C->SharedCount++; P->SharedIndex=(uint8_t)(I+1); P->SharedTarget=(uint8_t)Target;
-  return Baseline==Target?MgOk:FieldWriteGuarded(C,Pin,F,Target);
+  return Baseline==Target?MgOk:SharedWrite(C,Pin,F,Target);
 }
 static MG_STATUS SharedRelease(MG_CORE *C,unsigned Pin,int Preserve) {
   MG_PIN *P=&C->Pin[Pin]; unsigned I; MG_SHARED_FIELD *Shared; MG_STATUS S;
@@ -311,6 +339,8 @@ static MG_STATUS SharedRelease(MG_CORE *C,unsigned Pin,int Preserve) {
   }
   if (!Preserve) {
     S=FieldWriteGuarded(C,Pin,&Shared->Field,Shared->Baseline);
+    /* A sibling now uses another function: leave SMT enabled, as stock does. */
+    if (S==MgBusy && Shared->Target==1U) S=MgOk;
     if (S!=MgOk) return S;
   }
   Shared->Valid=0; Shared->Users=0; P->SharedIndex=0; P->SharedTarget=0;
@@ -457,18 +487,29 @@ MG_STATUS MgStart(MG_CORE *C) {
     return MgBusy;
   for (I=0;I<MG_PINS;I++) if (C->Pin[I].Saved) return MgBusy;
   for (B=0;B<MG_BANKS;B++) if (C->Owned[B]) return MgBusy;
-  /* All 160 EINT lines, including non-GPIO lines, must already be masked.
-   * Do not take over an interrupt that firmware or a secure owner still uses. */
+  /* Stock mtk_eint_hw_init masks every AP line before use: GPIO EINT0..125 and
+   * the EINT137 PMIC route. Lines past the AP range belong to other owners
+   * (modem, secure world) and are neither touched nor required masked. */
   for (B=0;B<5;B++) {
+    uint32_t Lines=B==MG_PMIC_EINT_BANK?IrqMask(B)|MG_PMIC_EINT_BIT:IrqMask(B);
+    if (!Lines) continue;
     S=Read(C,EINT,MASK+B*4,&M); if (S!=MgOk) return S;
-    if (M!=UINT32_MAX) return MgNotReady;
-    S=Read(C,EINT,DOMAIN+B*4,&D); if (S!=MgOk) return S;
-    if ((D&IrqMask(B))!=IrqMask(B)) return MgNotReady;
+    if ((M&Lines)==Lines) continue;
+    S=BankWrite(C,MASK_SET,B,Lines); if (S!=MgOk) return S;
+    S=Read(C,EINT,MASK+B*4,&M); if (S!=MgOk) return S;
+    if ((M&Lines)!=Lines) return MgNotReady;
   }
-  /* EINT137 is a PMIC parent route, not a pad interrupt. Require its EINT
-   * domain before publishing the GPIO controller as started. */
-  S=Read(C,EINT,DOMAIN+MG_PMIC_EINT_BANK*4U,&D); if (S!=MgOk) return S;
-  if (!(D&MG_PMIC_EINT_BIT)) return MgNotReady;
+  /* Stock mtk_eint_hw_init assigns the AP domain itself (DOM_EN is plain
+   * read/write). Every line is masked above, so set the missing AP-domain
+   * bits for the GPIO EINTs and the EINT137 PMIC route, and read them back. */
+  for (B=0;B<5;B++) {
+    uint32_t Required=B==MG_PMIC_EINT_BANK?IrqMask(B)|MG_PMIC_EINT_BIT:IrqMask(B);
+    S=Read(C,EINT,DOMAIN+B*4,&D); if (S!=MgOk) return S;
+    if ((D&Required)==Required) continue;
+    S=Write(C,EINT,DOMAIN+B*4,D|Required); if (S!=MgOk) return S;
+    S=Read(C,EINT,DOMAIN+B*4,&D); if (S!=MgOk) return S;
+    if ((D&Required)!=Required) return MgNotReady;
+  }
   C->Active=1; return MgOk;
 }
 MG_STATUS MgGpsLnaAcquire(MG_CORE *C,unsigned Pin) {
@@ -615,12 +656,13 @@ MG_STATUS MgConnectEx(MG_CORE *C,unsigned Pin,int Kind,MG_PULL Pull) {
     }
     return MgBusy;
   }
-  S=SharedCanAcquire(C,Pin,Kind==2?0U:1U); if (S!=MgOk) return S;
+  /* Stock changes SMT only for EINT inputs; an output leaves it untouched. */
+  if (Kind!=2) { S=SharedCanAcquire(C,Pin,1U); if (S!=MgOk) return S; }
   S=Save(C,Pin); if (S!=MgOk) return S;
   /* Put the pad in GPIO input mode before changing a shared Schmitt field. */
   S=Direction(C,Pin,0);
   if (S==MgOk) S=Mode(C,Pin,0);
-  if (S==MgOk) S=SharedAcquire(C,Pin,Kind==2?0U:1U);
+  if (S==MgOk && Kind!=2) S=SharedAcquire(C,Pin,1U);
   if (S==MgBusy) {
     T=Restore(C,Pin);
     return T==MgOk?MgBusy:Fault(C,T);
@@ -689,6 +731,8 @@ MG_STATUS MgConfigureInterrupt(MG_CORE *C,unsigned Pin,int Level,int High) {
   if (C->Pin[Pin].Kind!=3 || !(C->Owned[B]&Bit)) return MgInvalid;
   S=Read(C,EINT,MASK+B*4,&M); if (S!=MgOk) return Fault(C,S);
   S=BankWrite(C,MASK_SET,B,Bit);
+  /* As stock: drop any soft trigger before the line can be unmasked. */
+  if (S==MgOk) S=SoftClear(C,B,Bit);
   if (S==MgOk) S=BankWrite(C,High?POL_SET:POL_CLR,B,Bit);
   if (S==MgOk) S=BankWrite(C,Level?SENS_SET:SENS_CLR,B,Bit);
   if (S==MgOk) S=BankWrite(C,ACK,B,Bit);
@@ -721,9 +765,22 @@ MG_STATUS MgEnableEx(MG_CORE *C,unsigned Pin,int Level,int High,MG_PULL Pull) {
   if (S!=MgOk) (void)BankWrite(C,MASK_SET,B,Bit);
   return Fault(C,S);
 }
+/* After a fault the bank ISR may still mask or ACK an owned line, so a line
+ * that was live when the core faulted cannot leave GSIV 276 asserted. */
+static MG_STATUS FaultedBankWrite(MG_CORE *C,unsigned Register,unsigned Bank,uint32_t Bits) {
+  if (!Faulted(C)) return MgNotReady;
+  if (Bank==MG_PMIC_IRQ_BANK) {
+    if (Bits&~(1U<<MG_PMIC_IRQ_NUMBER)) return MgInvalid;
+    if (!Bits) return MgOk;
+    if (!C->PmicInterrupt.Saved) return MgInvalid;
+    return BankWrite(C,Register,MG_PMIC_EINT_BANK,MG_PMIC_EINT_BIT);
+  }
+  if (Bank>=MG_BANKS || (Bits&~C->Owned[Bank])) return MgInvalid;
+  return Bits?BankWrite(C,Register,Bank,Bits):MgOk;
+}
 MG_STATUS MgMask(MG_CORE *C,unsigned Bank,uint32_t Bits) {
   MG_STATUS S;
-  if (!Ready(C)) return MgNotReady;
+  if (!Ready(C)) return FaultedBankWrite(C,MASK_SET,Bank,Bits);
   if (Bank==MG_PMIC_IRQ_BANK) {
     if (Bits&~(1U<<MG_PMIC_IRQ_NUMBER)) return MgInvalid;
     if (!Bits) return MgOk;
@@ -736,7 +793,7 @@ MG_STATUS MgMask(MG_CORE *C,unsigned Bank,uint32_t Bits) {
 }
 MG_STATUS MgAck(MG_CORE *C,unsigned Bank,uint32_t Bits) {
   MG_STATUS S;
-  if (!Ready(C)) return MgNotReady;
+  if (!Ready(C)) return FaultedBankWrite(C,ACK,Bank,Bits);
   if (Bank==MG_PMIC_IRQ_BANK) {
     if (Bits&~(1U<<MG_PMIC_IRQ_NUMBER)) return MgInvalid;
     if (!Bits) return MgOk;
@@ -761,10 +818,28 @@ MG_STATUS MgUnmask(MG_CORE *C,unsigned Pin) {
   if (!(C->Owned[B]&Bit) || C->Pin[Pin].Kind!=3) return MgInvalid;
   return Fault(C,BankWrite(C,MASK_CLR,B,Bit));
 }
+/* Faulted: mask every owned line still live and report the pending ones, so
+ * the GpioClx bank ISR claims the level parent rather than leaving it high. */
+static MG_STATUS QueryFaulted(MG_CORE *C,unsigned Bank,uint32_t Enabled,uint32_t *Active,uint32_t *Unmasked) {
+  uint32_t M=0,S=0,Live; unsigned Hw=Bank; MG_STATUS R;
+  Live=Bank==MG_PMIC_IRQ_BANK?(C->PmicInterrupt.Saved?MG_PMIC_EINT_BIT:0):C->Owned[Bank];
+  if (Bank==MG_PMIC_IRQ_BANK) Hw=MG_PMIC_EINT_BANK;
+  if (Live) {
+    R=Read(C,EINT,MASK+Hw*4U,&M); if (R!=MgOk) return R;
+    R=Read(C,EINT,Hw*4U,&S); if (R!=MgOk) return R;
+    Live&=~M;
+    if (Live) { R=BankWrite(C,MASK_SET,Hw,Live); if (R!=MgOk) return R; }
+  }
+  if (Bank==MG_PMIC_IRQ_BANK)
+    *Active=Live && (S&Live) && (Enabled&(1U<<MG_PMIC_IRQ_NUMBER))?1U<<MG_PMIC_IRQ_NUMBER:0;
+  else *Active=Live?S&Live&Enabled:0;
+  *Unmasked=0; return MgOk;
+}
 MG_STATUS MgQuery(MG_CORE *C,unsigned Bank,uint32_t Enabled,uint32_t *Active,uint32_t *Unmasked) {
   uint32_t M,S; MG_STATUS R;
-  if (!Ready(C)) return MgNotReady;
+  if (!Ready(C) && !Faulted(C)) return MgNotReady;
   if (Bank>=MG_BANKS || !Active || !Unmasked || (Enabled&~MgValidMask(Bank))) return MgInvalid;
+  if (!Ready(C)) return QueryFaulted(C,Bank,Enabled,Active,Unmasked);
   if (Bank==MG_PMIC_IRQ_BANK) {
     uint32_t LogicalBit=1U<<MG_PMIC_IRQ_NUMBER;
     if (!C->PmicInterrupt.Saved) {
@@ -831,6 +906,9 @@ static MG_STATUS RestoreContextPad(MG_CORE *C,unsigned Pin) {
   MG_PIN *P=&C->Pin[Pin]; const MG_PAD *Pad=&MgPads[Pin]; MG_STATUS S;
   S=PadPull(C,Pin,P->ContextPad&1U,(P->ContextPad>>1)&1U,(P->ContextPad>>2)&1U);
   if (S==MgOk) S=FieldWrite(C,&Pad->Input,(P->ContextPad>>3)&1U);
+  /* Shared users are restored below; an untracked output keeps its snapshot. */
+  if (S==MgOk && !P->SharedIndex && Pad->Schmitt.Width)
+    S=FieldWriteGuarded(C,Pin,&Pad->Schmitt,P->ContextSchmitt);
   if (S==MgOk && Pad->Drive.Width) S=FieldWriteGuarded(C,Pin,&Pad->Drive,P->ContextDrive);
   if (S==MgOk && Pad->Rsel.Width) S=FieldWriteGuarded(C,Pin,&Pad->Rsel,P->ContextRsel);
   if (S==MgOk && Pad->Eh.Width) S=FieldWriteGuarded(C,Pin,&Pad->Eh,P->ContextEh);
@@ -970,7 +1048,7 @@ MG_STATUS MgResume(MG_CORE *C) {
     for (Owner=0;Owner<MG_PINS;Owner++)
       if (C->Pin[Owner].SharedIndex==I+1U) break;
     if (Owner==MG_PINS) { (void)KeepOwnedMasked(C); return MgInvalid; }
-    S=FieldWriteGuarded(C,Owner,&C->Shared[I].Field,C->Shared[I].Target);
+    S=SharedWrite(C,Owner,&C->Shared[I].Field,C->Shared[I].Target);
     if (S!=MgOk) { (void)KeepOwnedMasked(C); return S; }
   }
   for (P=0;P<MG_PINS;P++) if (C->Pin[P].Saved) {

@@ -10,6 +10,7 @@ if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
         "usage: Windows/build.py [TARGET] [--test] [--output-dir PATH]\n"
         "Targets: --sd, --sd-power-test, --pmic-prm-test, --cpu, --thermal, --buttons, --battery,\n"
         "         --usb, --gpio, --himax, --ufs, --ufs-power, --display, --wwan-driver, --wwan-ring-test (CCCI/CCIF and DPMAIF cores)\n"
+        "         --mali (MtkMali, MtkMaliBoard and MtkMaliSoc packages via Windows/MtkMali/package.py)\n"
         "Default target: I2C. --output-dir selects an artifact directory."
     )
     raise SystemExit(0)
@@ -19,9 +20,13 @@ except ValueError as error:
     raise SystemExit(str(error))
 if '--locked' not in sys.argv:
     os.execv(root/'Resources/Scripts/with-build-lock',[
-        str(root/'Resources/Scripts/with-build-lock'),'T70Pro','Compile Windows ARM64 '+('T70 NDIS WWAN miniport' if '--wwan-driver' in sys.argv else 'CCCI/CCIF, DPMAIF and WDM DMA cores with host checks' if '--wwan-ring-test' in sys.argv else 'PMIC PRM host client test' if '--pmic-prm-test' in sys.argv else 'SD power client' if '--sd-power-test' in sys.argv else 'MSDC SD host' if '--sd' in sys.argv else 'MediaTek CPU performance domains' if '--cpu' in sys.argv else 'MediaTek thermal sensors' if '--thermal' in sys.argv else 'Windows battery and gauge miniport' if '--battery' in sys.argv else 'physical power/volume button provider' if '--buttons' in sys.argv else 'MUSB UCX USB2 host controller' if '--usb' in sys.argv else 'GpioClx controller' if '--gpio' in sys.argv else 'Himax VHF touch driver' if '--himax' in sys.argv else 'UFS PRM power filter' if '--ufs-power' in sys.argv else 'UFS Storport miniport' if '--ufs' in sys.argv else 'display-only driver' if '--display' in sys.argv else 'SpbCx driver'),'--',
+        str(root/'Resources/Scripts/with-build-lock'),'T70Pro','Compile Windows ARM64 '+('Mali GPU packages' if '--mali' in sys.argv else 'T70 NDIS WWAN miniport' if '--wwan-driver' in sys.argv else 'CCCI/CCIF, DPMAIF and WDM DMA cores with host checks' if '--wwan-ring-test' in sys.argv else 'PMIC PRM host client test' if '--pmic-prm-test' in sys.argv else 'SD power client' if '--sd-power-test' in sys.argv else 'MSDC SD host' if '--sd' in sys.argv else 'MediaTek CPU performance domains' if '--cpu' in sys.argv else 'MediaTek thermal sensors' if '--thermal' in sys.argv else 'Windows battery and gauge miniport' if '--battery' in sys.argv else 'physical power/volume button provider' if '--buttons' in sys.argv else 'MUSB UCX USB2 host controller' if '--usb' in sys.argv else 'GpioClx controller' if '--gpio' in sys.argv else 'Himax VHF touch driver' if '--himax' in sys.argv else 'UFS PRM power filter' if '--ufs-power' in sys.argv else 'UFS Storport miniport' if '--ufs' in sys.argv else 'display-only driver' if '--display' in sys.argv else 'SpbCx driver'),'--',
         sys.executable,__file__,'--locked',*sys.argv[1:]])
 os.chdir(root)
+if '--mali' in sys.argv:
+    # The Mali sources use their own clang kernel flags and three packages.
+    raise SystemExit(subprocess.run([sys.executable,str(root/'Windows/MtkMali/package.py'),str(output),
+        *(['--test'] if '--test' in sys.argv else [])]).returncode)
 w=root/'Windows'; t=w/'Toolchain'; b=output; b.mkdir(parents=True, exist_ok=True)
 Darwin=sys.platform=='darwin'
 Python=Path(sys.executable) if Darwin else root.parent/'.venv/bin/python'

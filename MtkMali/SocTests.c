@@ -13,7 +13,7 @@ static MALI_MFG_OPP QualifiedEntry;
 static void *OpenToken;
 static ULONG LifeRefs,QualificationRefs,ProofCalls,DeniedProofs;
 static NTSTATUS ProofStatus;
-#define SOC_LIST_BYTES (FIELD_OFFSET(CM_RESOURCE_LIST,List)+FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR,PartialResourceList)+FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST,PartialDescriptors)+MALI_SOC_REGIONS*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR))
+#define SOC_LIST_BYTES (FIELD_OFFSET(CM_RESOURCE_LIST,List)+FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR,PartialResourceList)+FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST,PartialDescriptors)+(MALI_SOC_REGIONS+2)*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR))
 #define SOC_MAP_ALL ((1u<<MALI_SOC_REGIONS)-1u)
 static union {CM_RESOURCE_LIST List;UCHAR Bytes[SOC_LIST_BYTES];} OwnerRaw,OwnerTranslated;
 static CM_PARTIAL_RESOURCE_DESCRIPTOR *OwnerEntry(BOOLEAN Raw,ULONG I) {
@@ -95,9 +95,10 @@ static void ResourceMapping(void) {
     for(ULONG Kind=0;Kind<20;Kind++) {
         InitOwner(0,0);const CM_RESOURCE_LIST *Raw=&OwnerRaw.List,*Translated=&OwnerTranslated.List;
         switch(Kind) {
-        case 0:Raw=0;break;case 1:Translated=0;break;case 2:OwnerRaw.List.Count=2;break;
-        case 3:OwnerTranslated.List.Count=0;break;case 4:OwnerRaw.List.List[0].PartialResourceList.Version=0;break;
-        case 5:OwnerTranslated.List.List[0].PartialResourceList.Revision=2;break;
+        case 0:Raw=0;break;case 1:Translated=0;break;case 2:OwnerRaw.List.Count=MALI_RESOURCE_MAX_FULL+1;break;
+        case 3:OwnerTranslated.List.Count=0;break;
+        case 4:OwnerRaw.List.List[0].PartialResourceList.Count=MALI_RESOURCE_MAX_PARTIAL+1;break;
+        case 5:OwnerEntry(TRUE,0)->Type=OwnerEntry(FALSE,0)->Type=CmResourceTypeDeviceSpecific;break;
         case 6:OwnerRaw.List.List[0].PartialResourceList.Count=MALI_SOC_REGIONS-1;break;
         case 7:OwnerTranslated.List.List[0].PartialResourceList.Count=MALI_SOC_REGIONS+1;break;
         case 8:OwnerEntry(TRUE,0)->Type=CmResourceTypePort;break;case 9:OwnerEntry(FALSE,0)->Type=CmResourceTypeInterrupt;break;
@@ -115,10 +116,39 @@ static void ResourceMapping(void) {
         CHECK(MtkMaliSocClose(&Owner)==STATUS_SUCCESS);
     }
 }
+/* Version/Revision, extra descriptors and a trailing empty full descriptor are
+   layout, not content: START still owns exactly the five DT regions. */
+static void ResourceLayoutTolerance(void) {
+    for(ULONG Kind=0;Kind<6;Kind++) {
+        InitOwner(0,0);
+        CM_PARTIAL_RESOURCE_LIST *A=&OwnerRaw.List.List[0].PartialResourceList,*B=&OwnerTranslated.List.List[0].PartialResourceList;
+        switch(Kind) {
+        case 0:A->Version=B->Version=0;break;
+        case 1:A->Revision=B->Revision=3;break;
+        case 2:A->Count=B->Count=MALI_SOC_REGIONS+1;
+            OwnerEntry(TRUE,MALI_SOC_REGIONS)->Type=OwnerEntry(FALSE,MALI_SOC_REGIONS)->Type=CmResourceTypeDevicePrivate;break;
+        case 3:A->Count=B->Count=MALI_SOC_REGIONS+1;*OwnerEntry(TRUE,MALI_SOC_REGIONS)=*OwnerEntry(TRUE,0);
+            OwnerEntry(TRUE,MALI_SOC_REGIONS)->u.Memory.Start.QuadPart=0x10002000;
+            *OwnerEntry(FALSE,MALI_SOC_REGIONS)=*OwnerEntry(TRUE,MALI_SOC_REGIONS);break;
+        case 4:OwnerRaw.List.Count=OwnerTranslated.List.Count=2;break; /* zeroed second list: no descriptors */
+        case 5:A->Count=B->Count=MALI_SOC_REGIONS+1;
+            OwnerEntry(TRUE,MALI_SOC_REGIONS)->Type=OwnerEntry(FALSE,MALI_SOC_REGIONS)->Type=CmResourceTypeDeviceSpecific;break;
+        }
+        StartOwner(FALSE);CHECK(SocMapCalls==MALI_SOC_REGIONS);
+        CHECK(MtkMaliSocClose(&Owner)==STATUS_SUCCESS && !SocMapMask);
+    }
+}
 static void MandatoryQualification(void) {
-    InitOwner(0,0);StartOwner(FALSE);OpenOwner();MALI_BOARD_LEASE L={0};L.TimeoutTicks=42;
-    CHECK(OwnerConfig.Resources.Acquire(&Owner,&L)==STATUS_DEVICE_NOT_READY && !L.Cookie && L.TimeoutTicks==42);
-    CHECK(!SocHardwareReads && !SocHardwareWrites && !Owner.ResourceCookie);CloseOwner();
+    /* START installs the built-in stock qualification: no external gate. */
+    InitOwner(0,0);StartOwner(FALSE);
+    CHECK(Owner.Qualified && Owner.BuiltinQualified && Owner.Policy.Count==MALI_MFG_STOCK_OPP_COUNT);
+    CHECK(Owner.Policy.Entries[MALI_MFG_STOCK_OPP_COUNT-1].Hz==UINT64_C(390000000) &&
+          Owner.Policy.Entries[MALI_MFG_STOCK_OPP_COUNT-1].VgpuUv==675000u && Owner.Policy.Entries[MALI_MFG_STOCK_OPP_COUNT-1].VsramUv==750000u);
+    OpenOwner();MALI_BOARD_LEASE L={0};
+    CHECK(OwnerConfig.Resources.Acquire(&Owner,&L)==STATUS_SUCCESS && L.Cookie && Owner.ResourceCookie);
+    CHECK(L.TimeoutTicks==26000000u && L.ApertureCommitLimit==64u*1024u*1024u && L.AddressModel==MaliVmDirectSystemPhysical);
+    CHECK(!SocHardwareReads && !SocHardwareWrites && !QualificationRefs);
+    CHECK(OwnerConfig.Resources.Release(&Owner,L.Cookie)==STATUS_SUCCESS);CloseOwner();
     for(ULONG Kind=0;Kind<16;Kind++) {
         InitOwner(0,0);StartOwner(FALSE);MALI_SOC_QUALIFICATION Q=Qualification;
         switch(Kind) {
@@ -128,7 +158,9 @@ static void MandatoryQualification(void) {
         case 11:Q.ApertureCommitLimit=4097;break;case 12:Q.ApertureCommitLimit=MALI_ALLOCATION_MAX_BYTES+4096;break;
         case 13:QualifiedEntry.Hz=0;break;case 14:QualifiedEntry.VgpuUv=1;break;case 15:Q.Entries=(const MALI_MFG_OPP *)&Owner;break;
         }
-        CHECK(MtkMaliSocSetQualification(&Owner,&Q)==STATUS_INVALID_PARAMETER && !Owner.Qualified && !QualificationRefs);
+        /* A rejected platform table leaves the built-in stock policy in place. */
+        CHECK(MtkMaliSocSetQualification(&Owner,&Q)==STATUS_INVALID_PARAMETER && Owner.BuiltinQualified && !QualificationRefs);
+        CHECK(Owner.Qualified && Owner.Policy.Count==MALI_MFG_STOCK_OPP_COUNT);
         CHECK(!SocHardwareReads && !SocHardwareWrites);CHECK(MtkMaliSocClose(&Owner)==STATUS_SUCCESS);
     }
     InitOwner(0,0);StartOwner(TRUE);MALI_MFG_OPP Saved=Owner.Policy.Entries[0];QualifiedEntry.Hz=0;
@@ -148,8 +180,8 @@ static void CalibratedQualification(void) {
     InitOwner(0,0);StartOwner(FALSE);CalibrationFixture(E,&C);C.Segment=1;
     Qualification.Entries=E;Qualification.EntryCount=MALI_MFG_STOCK_OPP_COUNT;Qualification.Calibration=&C;
     C.PresentMask=3;
-    CHECK(MtkMaliSocSetQualification(&Owner,&Qualification)==STATUS_INVALID_PARAMETER && !Owner.Qualified && !QualificationRefs);
-    CHECK(!Owner.Policy.Signature && !Owner.Policy.Count && !SocHardwareReads && !SocHardwareWrites);
+    CHECK(MtkMaliSocSetQualification(&Owner,&Qualification)==STATUS_INVALID_PARAMETER && Owner.BuiltinQualified && !QualificationRefs);
+    CHECK(Owner.Policy.Count==MALI_MFG_STOCK_OPP_COUNT && !SocHardwareReads && !SocHardwareWrites);
     C.PresentMask=7;
     CHECK(MtkMaliSocSetQualification(&Owner,&Qualification)==STATUS_SUCCESS && QualificationRefs==1);
     CHECK(Owner.Policy.Count==38 && Owner.Policy.Entries[0].Hz==E[7].Hz);
@@ -163,7 +195,7 @@ static void CalibratedQualification(void) {
         if(Bad==0)Qualification.Calibration=(const MALI_MFG_CALIBRATION *)&Owner;
         if(Bad==1)Qualification.Calibration=(const MALI_MFG_CALIBRATION *)&Qualification;
         if(Bad==2)Qualification.Version=1;
-        CHECK(MtkMaliSocSetQualification(&Owner,&Qualification)==STATUS_INVALID_PARAMETER && !Owner.Qualified && !QualificationRefs);
+        CHECK(MtkMaliSocSetQualification(&Owner,&Qualification)==STATUS_INVALID_PARAMETER && Owner.BuiltinQualified && !QualificationRefs);
         CHECK(!SocHardwareReads && !SocHardwareWrites && MtkMaliSocClose(&Owner)==STATUS_SUCCESS);
     }
 }
@@ -202,6 +234,34 @@ static void ControllerThroughOwner(void) {
         CHECK(ProofCalls && SocHardwareReads && SocHardwareWrites && SocStallUs && !Owner.Quarantined);CloseOwner();
         if(Failure)return;
     }
+}
+/* Built-in stock policy from a cold, unprogrammed GPU: the owner programs
+   opp44 (MFGPLL 0x020F0000 after moving mfg_pll_sel to the reference and
+   stopping MFGPLL; VGPU 675 mV, VSRAM_GPU 750 mV) and the controller powers on. */
+static void ColdStockBringUp(void) {
+    for(ULONG Kind=0;Kind<3;Kind++) {
+        InitOwner(0,0);
+        if(Kind==1) {
+            BRegs[0x1526/2]=(uint16_t)((BRegs[0x1526/2]&~0x7fu)|60u);
+            BRegs[0x1bf4/2]=(uint16_t)((BRegs[0x1bf4/2]&~0x7fu)|70u);
+        }
+        if(Kind==2){HRegs[1][0x50/4]|=0x40000u;HRegs[2][0x268/4]|=1u;HRegs[2][0x274/4]=(HRegs[2][0x274/4]&~3u)|1u;}
+        StartOwner(FALSE);OpenOwner();RtlZeroMemory(&Provider,sizeof(Provider));
+        CHECK(MtkMaliBoardProviderInitialize(&Provider,&OwnerConfig)==STATUS_SUCCESS);GetBoth();MALI_BOARD_LEASE L={0};
+        CHECK(BoardBase.Acquire(BoardBase.Header.Context,&L)==STATUS_SUCCESS && L.Cookie && Owner.BuiltinQualified);
+        CHECK(Owner.Controller.State==MaliMfgControllerOn && Owner.Rails.Acquired==3 && Owner.Clock.Held==7);
+        CHECK((HRegs[2][0x26c/4]&0x073fffffu)==0x020f0000u && (BRegs[0x1526/2]&0x7fu)==28u && (BRegs[0x1bf4/2]&0x7fu)==40u);
+        CHECK(BoardBase.Ready(BoardBase.Header.Context,L.Cookie)==STATUS_SUCCESS && !Owner.Quarantined);
+        CHECK(BoardBase.Release(BoardBase.Header.Context,L.Cookie)==STATUS_SUCCESS && SocClean(&Owner));DropBoth();
+        CloseOwner();if(Failure)return;
+    }
+    /* A live unapproved PLL with a powered MFG domain is adopted, not reprogrammed:
+       the controller then refuses it cleanly and nothing is poisoned. */
+    InitOwner(0,0);StartOwner(FALSE);OpenOwner();RtlZeroMemory(&Provider,sizeof(Provider));
+    CHECK(MtkMaliBoardProviderInitialize(&Provider,&OwnerConfig)==STATUS_SUCCESS);GetBoth();
+    Regs[0][0x16c/4]|=4u;Regs[0][0x170/4]|=4u;ULONG Pll=HRegs[2][0x26c/4];MALI_BOARD_LEASE L={0};
+    CHECK(BoardBase.Acquire(BoardBase.Header.Context,&L)!=STATUS_SUCCESS && HRegs[2][0x26c/4]==Pll);
+    CHECK(Owner.Controller.State!=MaliMfgControllerOn && !Owner.Rails.Acquired && !Owner.Controller.Poisoned);
 }
 static void CacheAndFaultLifetime(void) {
     InitOwner(0,0);StartOwner(TRUE);OpenOwner();
@@ -518,9 +578,11 @@ static void RootHostLifecycle(void) {
 }
 int TestMain(void) {
     ResourceMapping();if(Failure)return (int)Failure;
+    ResourceLayoutTolerance();if(Failure)return (int)Failure;
     MandatoryQualification();if(Failure)return (int)Failure;
     CalibratedQualification();if(Failure)return (int)Failure;
     ControllerThroughOwner();if(Failure)return (int)Failure;
+    ColdStockBringUp();if(Failure)return (int)Failure;
     CacheAndFaultLifetime();if(Failure)return (int)Failure;
     OwnerAdmissionAndFailure();if(Failure)return (int)Failure;
     RootHostLifecycle();if(Failure)return (int)Failure;

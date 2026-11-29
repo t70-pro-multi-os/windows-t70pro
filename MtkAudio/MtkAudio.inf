@@ -1,13 +1,25 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
-; Development binding: StartDevice intentionally returns DEVICE_NOT_READY.
-; Topology/physical-link code exists, but physical admission still blocks startup.
-; No installation/signing, working endpoint or live-device validation claimed.
+; T70 speaker path: MT6789 AFE DL1 -> I2S3 -> two AW88261 amplifiers (I2C1 0x34/0x35).
+; StartDevice verifies read-only that the audio MTCMOS, infra/topckgen audio
+; clocks, APLL2 and the I2S3 pinmux are in the stock state (those blocks belong
+; to MtkMali/MtkGpio; no write provider exists), identifies both amplifiers,
+; powers the AFE and connects GSIV 266. Any unmet step fails Start (Code 10)
+; and is recorded under Device Parameters (T70Start*).
+; aw882xx_acf.bin (stock /vendor/firmware/aw882xx_acf.bin, SHA256 4bb53041...bd5)
+; is optional and not in this repository. With it, both amplifiers get its
+; register profile 0 and play. Without it Start still succeeds, both amplifiers
+; stay powered down and muted, and playback is silent (T70StartValue=1).
+; After Fast Startup or hibernate (adapter D0 from D3) the same read-only check
+; runs again before any AFE register access, then AFE power-on; the next
+; playback re-applies the amplifier profile (T70StartStage 12/13 on failure).
+; The ";optional-acf " lines below are uncommented only in a package staged
+; by stage-audio-package.py --stock-acf. Unsigned development package.
 [Version]
 Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/18/2026,0.1.0.0
+DriverVer=11/26/2026,0.3.0.1
 CatalogFile=MtkAudio.cat
 PnpLockdown=1
 [Manufacturer]
@@ -20,12 +32,14 @@ DriverCopy=13
 1=%Disk%,,,
 [SourceDisksFiles]
 MtkAudio.sys=1
+;optional-acf aw882xx_acf.bin=1
 [Install.NT]
 Include=ks.inf,wdmaudio.inf
 Needs=KS.Registration,WDMAUDIO.Registration
 CopyFiles=DriverCopy
 [DriverCopy]
 MtkAudio.sys
+;optional-acf aw882xx_acf.bin
 [Install.NT.Interfaces]
 AddInterface=%AudioCategory%,T70Wave,WaveInterface
 AddInterface=%RenderCategory%,T70Wave,WaveInterface
@@ -35,13 +49,16 @@ AddInterface=%TopologyCategory%,T70Topology,TopologyInterface
 AddReg=WaveInterface.Reg
 [WaveInterface.Reg]
 HKR,,CLSID,,%KsProxy%
-HKR,,FriendlyName,,"T70 Wave (development)"
+HKR,,FriendlyName,,"T70 Wave"
 [TopologyInterface]
 AddReg=TopologyInterface.Reg
 [TopologyInterface.Reg]
 HKR,,CLSID,,%KsProxy%
-HKR,,FriendlyName,,"T70 Speakers (development)"
+HKR,,FriendlyName,,"T70 Speakers"
 HKR,EP\0,%EndpointAssociation%,,%SpeakerCategory%
+; Both AW88261 profiles and the APLL2-clocked I2S3 path run at 48 kHz; other
+; rates are refused at stream creation, so default the engine to 48 kHz/16/2.
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
 ; No event-driven/pull-mode, jack presence or hardware-volume claim.
 [Install.NT.Services]
 AddService=MtkAudio,0x00000002,Service
@@ -54,11 +71,11 @@ ServiceBinary=%13%\MtkAudio.sys
 [Install.NT.Wdf]
 KmdfService=MtkAudio,Wdf
 [Wdf]
-; Target ABI; the official range build embeds minimum runtime 1.33.
-KmdfLibraryVersion=1.35
+; Built and linked against KMDF 1.33 (Windows/MtkAudio/build.py), minimum 1.33.
+KmdfLibraryVersion=1.33
 [Strings]
 Provider="T70Pro Port Project"
-Description="T70 AFE development binding (playback unavailable)"
+Description="T70 Speakers (MT6789 AFE, AW88261)"
 Disk="T70Pro ARM64 audio development driver"
 
 AudioCategory="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
@@ -67,3 +84,5 @@ TopologyCategory="{DDA54A40-1E4C-11D1-A050-405705C10000}"
 KsProxy="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 EndpointAssociation="{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
 SpeakerCategory="{DFF21CE1-F70F-11D0-B917-00A0C9223196}"
+PKEY_AudioEngine_OEMFormat="{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04},3"
+REG_BINARY=0x00000001

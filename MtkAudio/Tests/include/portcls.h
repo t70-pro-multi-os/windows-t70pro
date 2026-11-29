@@ -252,3 +252,19 @@ void KeInitializeSpinLock(KSPIN_LOCK *);
 void KeAcquireSpinLock(KSPIN_LOCK *,KIRQL *);
 void KeReleaseSpinLock(KSPIN_LOCK *,KIRQL);
 #endif
+
+#if defined(__cplusplus) && !defined(T70_TEST_ADAPTER_POWER_OS)
+#define T70_TEST_ADAPTER_POWER_OS
+/* Reduced host shapes of the PortCls adapter power interface. */
+typedef enum {PowerDeviceUnspecified,PowerDeviceD0,PowerDeviceD1,PowerDeviceD2,PowerDeviceD3,PowerDeviceMaximum} DEVICE_POWER_STATE;
+typedef union {int SystemState;DEVICE_POWER_STATE DeviceState;} POWER_STATE;
+typedef struct {USHORT Size,Version;} DEVICE_CAPABILITIES,*PDEVICE_CAPABILITIES;
+class IAdapterPowerManagement:public IUnknown {public:
+ virtual void PowerChangeState(POWER_STATE)=0;
+ virtual NTSTATUS QueryPowerChangeState(POWER_STATE)=0;
+ virtual NTSTATUS QueryDeviceCapabilities(PDEVICE_CAPABILITIES)=0;
+};
+NTSTATUS PcRegisterAdapterPowerManagement(PUNKNOWN,void *);
+NTSTATUS PcUnregisterAdapterPowerManagement(PDEVICE_OBJECT);
+LONG InterlockedExchange(volatile LONG *,LONG);
+#endif

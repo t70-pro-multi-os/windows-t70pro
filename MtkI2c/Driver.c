@@ -103,22 +103,23 @@ BOOLEAN InterruptIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   /* WDF holds the passive interrupt lock. Leave W1C status for the owner to
    * decode; masking prevents a level-triggered storm before that thread runs. */
   if (!D->IrqOnline || !D->Registers) return FALSE;
-  Mask=READ_REGISTER_ULONG((PULONG)(D->Registers+8));
-  Flags=READ_REGISTER_ULONG((PULONG)(D->Registers+12));
+  /* Controller registers are 16-bit, as in the shipped i2c-mt65xx.c. */
+  Mask=READ_REGISTER_USHORT((PUSHORT)(D->Registers+8));
+  Flags=READ_REGISTER_USHORT((PUSHORT)(D->Registers+12));
   if (!(Flags&Mask&IRQ_RESULT)) return FALSE;
-  WRITE_REGISTER_ULONG((PULONG)(D->Registers+8),0);
+  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers+8),0);
   KeSetEvent(&D->TransferEvent,IO_NO_INCREMENT,FALSE); return TRUE;
 }
 NTSTATUS InterruptEnable(WDFINTERRUPT Interrupt,WDFDEVICE Device) {
   DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Interrupt);
   if (!D->Active || !D->Registers) return STATUS_DEVICE_NOT_READY;
-  WRITE_REGISTER_ULONG((PULONG)(D->Registers+8),0);
+  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers+8),0);
   InterlockedExchange(&D->IrqOnline,1); return STATUS_SUCCESS;
 }
 NTSTATUS InterruptDisable(WDFINTERRUPT Interrupt,WDFDEVICE Device) {
   DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Interrupt);
   InterlockedExchange(&D->IrqOnline,0);
-  if (D->Registers && D->Core.Io.Read) WRITE_REGISTER_ULONG((PULONG)(D->Registers+8),0);
+  if (D->Registers && D->Core.Io.Read) WRITE_REGISTER_USHORT((PUSHORT)(D->Registers+8),0);
   KeSetEvent(&D->TransferEvent,IO_NO_INCREMENT,FALSE); return STATUS_SUCCESS;
 }
 static void PinDma(DEVICE_CONTEXT *D) {

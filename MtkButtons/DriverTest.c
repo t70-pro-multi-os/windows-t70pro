@@ -25,11 +25,13 @@ static MALI_RESULT TestPmicReadKeyIrqSnapshot(
 static MALI_RESULT TestPmicAckKeyIrqSnapshot(
   const MTK_PMIC_KEY_IRQ_SNAPSHOT *Snapshot);
 static VOID TestZeroMemory(PVOID Buffer, SIZE_T Length);
+static VOID TestWriteRegisterUshort(volatile USHORT *Address, USHORT Value);
 static VOID TestCopyMemory(PVOID Destination, const VOID *Source, SIZE_T Length);
 
 #undef MmMapIoSpaceEx
 #undef MmUnmapIoSpace
 #undef READ_REGISTER_USHORT
+#undef WRITE_REGISTER_USHORT
 #undef IoGetDeviceInterfaces
 #undef ExFreePool
 #undef InterlockedCompareExchange
@@ -39,6 +41,7 @@ static VOID TestCopyMemory(PVOID Destination, const VOID *Source, SIZE_T Length)
 #define MmMapIoSpaceEx TestMapIoSpace
 #define MmUnmapIoSpace TestUnmapIoSpace
 #define READ_REGISTER_USHORT TestReadRegisterUshort
+#define WRITE_REGISTER_USHORT TestWriteRegisterUshort
 #define IoGetDeviceInterfaces TestGetDeviceInterfaces
 #define ExFreePool TestFreePool
 #define InterlockedCompareExchange TestInterlockedCompareExchange
@@ -92,6 +95,7 @@ static WCHAR mNotifyList[128];
 static ULONG mNotifyChars;
 static ULONG mReadOffsets[256], mReadCount;
 static ULONG mReadCalls, mPmicCalls, mMapCalls, mUnmapCalls;
+static ULONG mKpdWriteOffsets[64], mKpdWriteValues[64], mKpdWriteCount;
 static ULONG mInterfaceQueries, mInterfaceFrees, mTargetCreates, mTargetOpens;
 static ULONG mTargetCloses, mWriteCalls, mWorkEnqueues, mTimerStarts;
 static ULONG mTimerStops, mTimerWaitStops, mTimerNoWaitStops, mWorkFlushes;
@@ -271,7 +275,8 @@ static NTSTATUS TestInterruptCreate(
       WDF_INTERRUPT_INFO_INIT(&mInterruptInfo);
       mInterruptInfo.Vector = Config->InterruptTranslated->u.Interrupt.Vector;
       mInterruptInfo.Mode = Latched;
-      mInterruptInfo.Polarity = WdfInterruptActiveHigh;
+      /* Real KMDF leaves Polarity unset for line-based interrupts. */
+      mInterruptInfo.Polarity = WdfInterruptPolarityUnknown;
       mInterruptInfo.ShareDisposition = CmResourceShareDeviceExclusive;
       mInterruptConfig = *Config;
     }
@@ -450,7 +455,7 @@ static PVOID TestMapIoSpace(PHYSICAL_ADDRESS Address, SIZE_T Length, ULONG Prote
   ++mMapCalls;
   CHECK(Address.QuadPart == BUTTONS_KPD_PHYSICAL &&
         Length == BUTTONS_KPD_LENGTH &&
-        Protect == (PAGE_READONLY | PAGE_NOCACHE));
+        Protect == (PAGE_READWRITE | PAGE_NOCACHE));
   return mMapFailure ? NULL : mRegisterBytes;
 }
 
@@ -470,6 +475,24 @@ static USHORT TestReadRegisterUshort(volatile USHORT *Address) {
   if (mReadCount < RTL_NUMBER_OF(mReadOffsets)) mReadOffsets[mReadCount++] = Offset;
   ++mReadCalls;
   return *Address;
+}
+
+/* Only KP_DEBOUNCE and KP_EN are ever written, as by the stock mtk-kpd probe. */
+static VOID TestWriteRegisterUshort(volatile USHORT *Address, USHORT Value) {
+  ULONG_PTR Base = (ULONG_PTR)mRegisterBytes;
+  ULONG_PTR Current = (ULONG_PTR)Address;
+  ULONG Offset;
+  CHECK(Current >= Base && Current + sizeof(USHORT) <= Base + sizeof(mRegisterBytes));
+  if (Current < Base || Current + sizeof(USHORT) > Base + sizeof(mRegisterBytes)) return;
+  Offset = (ULONG)(Current - Base);
+  CHECK((Offset == 0x18U && Value == 1024U) || (Offset == 0x24U && Value == 1U));
+  CHECK(!mDevice.Active);
+  if (mKpdWriteCount < RTL_NUMBER_OF(mKpdWriteOffsets)) {
+    mKpdWriteOffsets[mKpdWriteCount] = Offset;
+    mKpdWriteValues[mKpdWriteCount] = Value;
+  }
+  ++mKpdWriteCount;
+  *Address = Value;
 }
 
 static NTSTATUS TestGetDeviceInterfaces(LPGUID Guid, PDEVICE_OBJECT Physical,
@@ -667,6 +690,7 @@ static void TestReset(void) {
   mDeviceAdd = NULL;
   mRawCount = mTranslatedCount = 1;
   mReadCount = mReadCalls = mPmicCalls = mMapCalls = mUnmapCalls = 0;
+  mKpdWriteCount = 0;
   mInterfaceQueries = mInterfaceFrees = mTargetCreates = mTargetOpens = 0;
   mTargetCloses = mWriteCalls = mWorkEnqueues = mTimerStarts = 0;
   mTimerStops = mTimerWaitStops = mTimerNoWaitStops = mWorkFlushes = 0;
@@ -789,7 +813,7 @@ static void TestResourcesAndPolling(void) {
   mRawDescriptors[0].u.Memory.Start.QuadPart++;
   CHECK(TestPrepare() == STATUS_DEVICE_CONFIGURATION_ERROR && mMapCalls == 0);
   mRawDescriptors[0].u.Memory.Start.QuadPart = BUTTONS_KPD_PHYSICAL;
-  mTranslatedDescriptors[0].Flags = 0;
+  mTranslatedDescriptors[0].Flags = CM_RESOURCE_MEMORY_WRITE_ONLY;
   CHECK(TestPrepare() == STATUS_DEVICE_CONFIGURATION_ERROR && mMapCalls == 0);
   mTranslatedDescriptors[0] = mRawDescriptors[0];
   mRawDescriptors[0].u.Memory.Length--;
@@ -801,8 +825,19 @@ static void TestResourcesAndPolling(void) {
   mMapFailure = FALSE;
   CHECK(TestPrepare() == STATUS_SUCCESS && mDevice.Prepared && mMapCalls == 2);
 
-  SetKpd(0xffffU, 1024U);
-  Status = ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3);
+  /* LK/UEFI may leave the keypad unprogrammed: D0 programs it like the stock
+     probe (debounce, then enable) with writes only, before admission opens. */
+  SetKpd(0xffffU, 0U);
+  ((PUSHORT)mRegisterBytes)[0x24U / sizeof(USHORT)] = 0U;
+  {
+    ULONG ReadsBeforeD0 = mReadCalls;
+    Status = ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3);
+    CHECK(mReadCalls == ReadsBeforeD0 && mKpdWriteCount == 2 &&
+          mKpdWriteOffsets[0] == 0x18U && mKpdWriteValues[0] == 1024U &&
+          mKpdWriteOffsets[1] == 0x24U && mKpdWriteValues[1] == 1U);
+    CHECK(((PUSHORT)mRegisterBytes)[0x18U / sizeof(USHORT)] == 1024U &&
+          ((PUSHORT)mRegisterBytes)[0x24U / sizeof(USHORT)] == 1U);
+  }
   CHECK(Status == STATUS_SUCCESS && mDevice.Active == 1 &&
         mWorkEnqueues == 1 && mTimerStarts == 1);
   RunWorker();
@@ -1085,7 +1120,7 @@ static void TestInterruptResourceAndD0Rundown(void) {
           mPmicCalls == PmicBefore && mWriteCalls == WriteBefore &&
           mWorkEnqueues == Enqueues && mTimerStarts == TimerBefore &&
           !mDevice.Active && !mDevice.WorkQueued);
-    mInterruptInfo.Polarity = WdfInterruptActiveHigh;
+    mInterruptInfo.Polarity = WdfInterruptPolarityUnknown;
     mInterruptInfo.ShareDisposition = CmResourceShareShared;
     CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) ==
           STATUS_DEVICE_CONFIGURATION_ERROR &&

@@ -28,9 +28,41 @@ static ULONG BtifGate;
 static unsigned BtifEnableCalls, BtifRestoreCalls;
 static BOOLEAN FailBtifEnable, FailBtifRestore, RestoreAfterPowerOff;
 static BOOLEAN FailScoMaskWriteOnce, FailScoRestoreOnce;
+static BOOLEAN DeadIsland;
+static ULONGLONG Now100ns;
+
+ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *Counter)
+{
+    CHECK(Counter != NULL);
+    *Counter = 0;
+    return Now100ns;
+}
+
+#define RECORD_PA 0x23f7f1c0LL
+static T70_CONN_EMI_HANDOFF RecordImage;
+static unsigned RecordMaps, RecordUnmaps;
 
 PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Start, SIZE_T Bytes, ULONG Protect)
 {
+    if (Start.QuadPart == RECORD_PA) {
+        CHECK(Bytes == sizeof(RecordImage) && Protect == (PAGE_READONLY | PAGE_NOCACHE) &&
+              RecordMaps == RecordUnmaps);
+        ++RecordMaps;
+        return &RecordImage;
+    }
+    if (Bytes == MTK_CONN_EMI_SIZE) {
+        // The LK-reserved consys EMI named by the firmware record, never an allocation.
+        CHECK(!Grant && Start.QuadPart == PhysicalBase &&
+              Protect == (PAGE_READWRITE | PAGE_WRITECOMBINE));
+        if (FailAllocation) {
+            return NULL;
+        }
+        Grant = malloc(Bytes);
+        CHECK(Grant);
+        memset(Grant, GUARD, Bytes);
+        ++Allocs;
+        return Grant;
+    }
     CHECK(Protect == (PAGE_READWRITE | PAGE_NOCACHE));
     CHECK((Start.QuadPart == WINDOW_PA && Bytes == sizeof(Window)) ||
           (Start.QuadPart == RESET_PA && Bytes == sizeof(ResetWord)));
@@ -42,6 +74,19 @@ PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Start, SIZE_T Bytes, ULONG Protect)
 
 VOID MmUnmapIoSpace(PVOID Address, SIZE_T Bytes)
 {
+    if (Address == &RecordImage) {
+        CHECK(Bytes == sizeof(RecordImage) && RecordUnmaps < RecordMaps);
+        ++RecordUnmaps;
+        return;
+    }
+    if (Grant && Address == Grant) {
+        CHECK(Bytes == MTK_CONN_EMI_SIZE && !PowerLease && !PinLease && !PmicActive &&
+              PowerRefs == 1 && PinRefs == 1 && !BootOn(&Board));
+        free(Grant);
+        Grant = NULL;
+        ++Frees;
+        return;
+    }
     if (ResourcesRevoked) {
         CHECK(Grant && PowerLease && PinLease && PmicActive && BootOn(&Board));
     } else {
@@ -50,37 +95,6 @@ VOID MmUnmapIoSpace(PVOID Address, SIZE_T Bytes)
     CHECK((Address == Window && Bytes == sizeof(Window)) ||
           (Address == &ResetWord && Bytes == sizeof(ResetWord)));
     ++Unmaps;
-}
-
-PVOID MmAllocateContiguousMemorySpecifyCache(SIZE_T Bytes, PHYSICAL_ADDRESS Low,
-    PHYSICAL_ADDRESS High, PHYSICAL_ADDRESS Boundary, MEMORY_CACHING_TYPE Cache)
-{
-    CHECK(!Grant && Bytes == MTK_CONN_EMI_ALIGN && Low.QuadPart == 0x40000000 &&
-          High.QuadPart == 0x7fffffff && Boundary.QuadPart == MTK_CONN_EMI_ALIGN &&
-          Cache == MmNonCached);
-    if (FailAllocation) {
-        return NULL;
-    }
-    Grant = malloc(Bytes);
-    CHECK(Grant);
-    memset(Grant, GUARD, Bytes);
-    ++Allocs;
-    return Grant;
-}
-
-PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID Address)
-{
-    CHECK(Address == Grant);
-    return (PHYSICAL_ADDRESS){.QuadPart = PhysicalBase};
-}
-
-VOID MmFreeContiguousMemory(PVOID Address)
-{
-    CHECK(Address == Grant && !PowerLease && !PinLease && !PmicActive &&
-          PowerRefs == 1 && PinRefs == 1 && !BootOn(&Board));
-    free(Grant);
-    Grant = NULL;
-    ++Frees;
 }
 
 static MTK_CONN_ROM_REGION Decode(volatile ULONG *Address, unsigned *Offset)
@@ -97,7 +111,7 @@ static MTK_CONN_ROM_REGION Decode(volatile ULONG *Address, unsigned *Offset)
     case 0xb1000U: return MtkConnRomTop;
     case 0x02000U: return MtkConnRomMcuCfg;
     case 0x07000U: return MtkConnHostCsr;
-    case 0x04000U: return MtkConnSysram;
+    case 0xc1000U: return MtkConnSysram; // stock mcu_top_misc_on_base, not PDMA 0x04000
     case 0xc0000U: return MtkConnMcuMem;
     case 0xc6000U: return MtkConnRfSpi;
     default: CHECK(0); return MtkConnRomRgu;
@@ -131,9 +145,9 @@ VOID KeMemoryBarrier(VOID)
 VOID RtlCopyMemory(PVOID To, const void *From, SIZE_T Bytes)
 {
     uintptr_t Destination = (uintptr_t)To, Source = (uintptr_t)From;
-    if (Grant && Destination >= (uintptr_t)Grant && Destination < (uintptr_t)Grant + MTK_CONN_EMI_ALIGN) {
+    if (Grant && Destination >= (uintptr_t)Grant && Destination < (uintptr_t)Grant + MTK_CONN_EMI_SIZE) {
         CHECK(!BootWriteEmi(&Board, EMI_BASE + Destination - (uintptr_t)Grant, From, (unsigned)Bytes));
-    } else if (Grant && Source >= (uintptr_t)Grant && Source < (uintptr_t)Grant + MTK_CONN_EMI_ALIGN) {
+    } else if (Grant && Source >= (uintptr_t)Grant && Source < (uintptr_t)Grant + MTK_CONN_EMI_SIZE) {
         CHECK(BootOn(&Board) && BootReset(&Board) && Board.Writes == Board.Fences &&
               Source - (uintptr_t)Grant + Bytes <= MTK_CONN_EMI_SIZE);
     }
@@ -160,12 +174,14 @@ static NTSTATUS WaitBoard(ULONG Microseconds)
 
 VOID KeStallExecutionProcessor(ULONG Microseconds)
 {
+    Now100ns += (ULONGLONG)Microseconds * 10U;
     CHECK(Microseconds <= 50 && WaitBoard(Microseconds) == STATUS_SUCCESS);
 }
 
 NTSTATUS KeDelayExecutionThread(int Mode, BOOLEAN Alertable, const LARGE_INTEGER *Delay)
 {
     CHECK(Mode == KernelMode && !Alertable && Delay->QuadPart < -500 && Delay->QuadPart % 10 == 0);
+    Now100ns += (ULONGLONG)(-Delay->QuadPart);
     return WaitBoard((ULONG)(-Delay->QuadPart / 10));
 }
 
@@ -191,7 +207,7 @@ static void DropReference(PVOID Context)
 static NTSTATUS AcquirePower(PVOID Context, ULONGLONG Base, PULONGLONG Token)
 {
     CHECK(Context == &PowerRefs && PowerRefs == 2 && !PowerLease && Grant && Base == EMI_BASE);
-    for (SIZE_T Index = 0; Index < MTK_CONN_EMI_ALIGN; ++Index) {
+    for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index) {
         assert(Grant[Index] == 0);
     }
     PowerLease = POWER_TOKEN;
@@ -241,6 +257,9 @@ static NTSTATUS PowerRead(PVOID Context, ULONGLONG Token, MTK_CONN_REGION Region
     }
     ULONG Mask = PowerField(Region, Address);
     CHECK(Mask && !BootReadPower(&Board, Region, Address, Value));
+    if (DeadIsland && Region == MtkConnSpm && (Address == 0x16c || Address == 0x170)) {
+        *Value = 0;  // the CONN island never acknowledges power-on
+    }
     *Value &= Mask;
     return STATUS_SUCCESS;
 }
@@ -432,6 +451,40 @@ static void Fresh(unsigned Chip)
     PMIC(&Board, 0x1720) = 1;
 }
 
+static void Record(uint64_t Base)
+{
+    RecordImage = (T70_CONN_EMI_HANDOFF){
+        T70_CONN_EMI_HANDOFF_SIGNATURE, T70_CONN_EMI_HANDOFF_VERSION, sizeof(RecordImage),
+        Base, T70_CONN_EMI_HANDOFF_EMI_BYTES, Base, T70_CONN_EMI_HANDOFF_EMI_BYTES, {0, 0}};
+}
+
+// Only a firmware record naming a valid LK consys window is accepted; the
+// driver must otherwise fail start instead of allocating a substitute.
+static void ReadEmiRecord(void)
+{
+    CM_PARTIAL_RESOURCE_DESCRIPTOR Raw = Resource((LONGLONG)T70_CONN_EMI_HANDOFF_ADDRESS, 0x40);
+    CM_PARTIAL_RESOURCE_DESCRIPTOR Translated = Resource(RECORD_PA, 0x40);
+    Raw.Flags = Translated.Flags = CM_RESOURCE_MEMORY_READ_ONLY;
+    unsigned Before = RecordMaps;
+    CHECK(T70ConnReadEmiHandoff(&Device, NULL, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    Raw.u.Memory.Start.QuadPart += 0x40;
+    CHECK(T70ConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    Raw.u.Memory.Start.QuadPart -= 0x40;
+    CHECK(RecordMaps == Before);
+    static const uint64_t Bad[] = {0, EMI_BASE + 0x100000ULL, 0x7f800000ULL, 0x80000000ULL};
+    for (unsigned Index = 0; Index <= RTL_NUMBER_OF(Bad) + 1; ++Index) {
+        Record(Index < RTL_NUMBER_OF(Bad) ? Bad[Index] : (uint64_t)EMI_BASE);
+        if (Index == RTL_NUMBER_OF(Bad)) RecordImage.Signature ^= 1;
+        if (Index == RTL_NUMBER_OF(Bad) + 1) RecordImage.EmiBytes = MTK_CONN_EMI_ALIGN;
+        CHECK(T70ConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_DEVICE_NOT_READY &&
+              !Device.EmiHandoffValid && !Device.EmiHandoffBase);
+    }
+    Record(EMI_BASE);
+    CHECK(T70ConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_SUCCESS &&
+          Device.EmiHandoffValid && Device.EmiHandoffBase == EMI_BASE);
+    CHECK(RecordMaps == Before + RTL_NUMBER_OF(Bad) + 3 && RecordMaps == RecordUnmaps);
+}
+
 static void Prepare(void)
 {
     CM_PARTIAL_RESOURCE_DESCRIPTOR W = Resource(0x18000000, sizeof(Window));
@@ -452,6 +505,7 @@ static void Prepare(void)
     CHECK(T70ConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_SUCCESS);
     CHECK(T70ConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_INVALID_DEVICE_STATE);
     CHECK(Maps == 2 && !Unmaps && T70ConnCheck(&Device) == STATUS_DEVICE_NOT_READY);
+    ReadEmiRecord();
 }
 
 static void Closed(void)
@@ -612,6 +666,24 @@ static void CheckFirmwareFailures(const char *Directory)
     CHECK(!MtkConnRomImageBytes(0x6631U, MtkConnRomPartCount));
 }
 
+// A dead island must not spend the stock 1 s per-poll timeout in each of the
+// six A-die probe attempts: the whole probe shares one 500 ms deadline, and
+// the cleanup Stop that follows runs without it.
+static void TestDeadIslandProbeBounded(const MTK_CONN_ROM_SET Images[2])
+{
+    Fresh(0x6631U);
+    Prepare();
+    DeadIsland = TRUE;
+    ULONGLONG Start = Now100ns;
+    NTSTATUS Status = T70ConnStart(&Device, &Power, &Pins, Images);
+    ULONGLONG Elapsed = Now100ns - Start;
+    DeadIsland = FALSE;
+    CHECK(Status == STATUS_IO_DEVICE_ERROR || Status == STATUS_IO_TIMEOUT);
+    CHECK(Elapsed >= 5000000ULL && Elapsed < 6000000ULL);
+    CHECK(!Device.WaitDeadline && !Device.Emi && !Device.Adie && !Grant && !BootOn(&Board));
+    Closed();
+}
+
 static void TestScoIrqMask(const MTK_CONN_ROM_SET Images[2])
 {
     Fresh(0x6631U);
@@ -721,9 +793,6 @@ int main(int Argc, char **Argv)
             const MTK_CONN_ROM_IMAGE *Image = &Set[Variant].Image[Part];
             CHECK(!memcmp(Grant + Offset[Part], Image->Data + HEADER, Image->Bytes - HEADER));
         }
-        for (SIZE_T Index = MTK_CONN_EMI_SIZE; Index < MTK_CONN_EMI_ALIGN; ++Index) {
-            assert(Grant[Index] == 0);
-        }
         Board.FailVcn18Off = 1;
         CHECK(T70ConnStop(&Device) == STATUS_IO_DEVICE_ERROR);
         CHECK(!Unmaps && !Frees && Grant && PinLease && PowerLease && PmicActive &&
@@ -747,16 +816,17 @@ int main(int Argc, char **Argv)
     FailAllocation = 1;
     CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_INSUFFICIENT_RESOURCES);
     FailAllocation = 0;
-    PhysicalBase += 0x1000;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_CONFIGURATION_ERROR);
-    PhysicalBase = EMI_BASE;
+    // No validated LK record: fail cleanly, never map or allocate a substitute.
+    Device.EmiHandoffValid = FALSE;
+    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_NOT_READY && !Grant && !Allocs);
+    Device.EmiHandoffValid = TRUE;
     FailPins = 1;
     CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
     FailPins = 0;
     FailPmic = 1;
     CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_NOT_READY);
     FailPmic = 0;
-    CHECK(!Grant && !Board.Writes && Allocs == 3 && Frees == 3);
+    CHECK(!Grant && !Board.Writes && Allocs == 2 && Frees == 2);
     Closed();
 
     Fresh(0x6635U);
@@ -797,6 +867,7 @@ int main(int Argc, char **Argv)
     CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_INVALID_DEVICE_STATE);
     Closed();
 
+    TestDeadIslandProbeBounded(Set);
     TestScoIrqMask(Set);
     TestBtifClock(Set);
     T70ConnFreeFirmware(&Firmware);

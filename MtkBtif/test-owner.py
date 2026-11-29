@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix="t70-btif-owner-") as tmp:
         "-fno-sanitize-recover=all", "-I" + str(here / "Tests/include"),
         "-I" + str(here.parent / "MtkConn/Tests/include"), "-I" + str(silicon / "Include"),
         "-include", str(here / "Tests/include/wdf.h"),
-        str(here / "Tests/OwnerTest.c"), str(here / "HciTransport.c"),
+        str(here / "Tests/OwnerTest.c"), str(here / "HciTransport.c"), str(here / "BtifDma.c"),
         str(core / "MtkBtifCore.c"),
         str(core / "MtkStpCore.c"), str(core / "MtkStpFull.c"),
         str(core / "MtkWmtMode.c"), "-o", str(out)], check=True)

@@ -25,6 +25,24 @@ static void TestInitMutex(PKMUTEX Mutex,ULONG Level) {CHECK(Mutex && !Level);}
 #define KeReleaseMutex TestRelease
 #define KeInitializeMutex TestInitMutex
 #include "TestPool.h"
+/* The software aperture table is the only other pool user of Ddi.c. */
+static __declspec(align(16)) uint32_t ApertureBytes[64];
+static unsigned ApertureLive,ApertureFail;
+static void *DdiPoolAllocate(POOL_FLAGS F,SIZE_T N,ULONG Tag) {
+    if(Tag!=0x41503754u)return TestPoolAllocate(F,N,Tag);
+    CHECK(GateHeld && Irql==PASSIVE_LEVEL && F==POOL_FLAG_NON_PAGED && N<=sizeof(ApertureBytes) && !ApertureLive);
+    if(ApertureFail)return 0;
+    for(unsigned I=0;I<64;I++)ApertureBytes[I]=0xeeeeeeeeu;
+    ++ApertureLive;return ApertureBytes;
+}
+static void DdiPoolFree(void *P,ULONG Tag) {
+    if(Tag!=0x41503754u){TestPoolFree(P,Tag);return;}
+    CHECK(GateHeld && P==ApertureBytes && ApertureLive);ApertureLive=0;
+}
+#undef ExAllocatePool2
+#undef ExFreePoolWithTag
+#define ExAllocatePool2 DdiPoolAllocate
+#define ExFreePoolWithTag DdiPoolFree
 #include "Allocation.c"
 #include "Vm.c"
 #include "Ddi.c"
@@ -39,8 +57,16 @@ static MALI_EXEC_PACKET Private;
 static unsigned ManagedMode,SyncIrqFailure,SyncInjectBank,SyncInjectBits,SyncInjectFire;
 static KIRQL SyncLevel=5;
 static uint32_t DropMaskOffset=UINT32_MAX,DropMaskValue;
+/* A DIRQL the shared lock can use (one of the validated translated levels). */
+static int Lockable(KIRQL L) {
+    return L>DISPATCH_LEVEL && L<=Adapter.InterruptSyncIrql && (Adapter.InterruptLevelMask&(1u<<L));
+}
+static unsigned LockFreeReads,LockFreeWrites;
 static uint32_t InterruptRead(void *X,uint32_t O) {
-    if(Irql>=DISPATCH_LEVEL) {
+    if(Irql>DISPATCH_LEVEL && !Lockable(Irql)) {
+        /* The ISR's lock-free path reads only the three status registers. */
+        CHECK((O==0x2c || O==0x100c || O==0x200c) && !TestIrqLockHeld);++LockFreeReads;
+    } else if(Irql>=DISPATCH_LEVEL) {
         CHECK(O==0x28 || O==0x1008 || O==0x2008 || O==0x2c || O==0x100c || O==0x200c);
         CHECK(Irql==Adapter.InterruptSyncIrql && TestIrqLockHeld && TestIrqOwnedLock==&Adapter.InterruptGate);
     }
@@ -48,7 +74,10 @@ static uint32_t InterruptRead(void *X,uint32_t O) {
 }
 static void InterruptWrite(void *X,uint32_t O,uint32_t Value) {
     if(Value && (O==0x28 || O==0x1008 || O==0x2008))CHECK(Irql>DISPATCH_LEVEL);
-    if(Irql>=DISPATCH_LEVEL) {
+    if(Irql>DISPATCH_LEVEL && !Lockable(Irql)) {
+        /* ...and may only remove enables, never arm a source. */
+        CHECK((O==0x28 || O==0x1008 || O==0x2008) && !Value && !TestIrqLockHeld);++LockFreeWrites;
+    } else if(Irql>=DISPATCH_LEVEL) {
         CHECK(O==0x28 || O==0x1008 || O==0x2008);
         CHECK(Irql==Adapter.InterruptSyncIrql && TestIrqLockHeld && TestIrqOwnedLock==&Adapter.InterruptGate);
     }
@@ -260,8 +289,11 @@ static void PagingAndArguments(void) {
     CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&B)==STATUS_INVALID_PARAMETER);
     B.FlushTlb.StartVirtualAddress=0;B.FlushTlb.EndVirtualAddress=4096;B.FlushTlb.hProcess=(HANDLE)((char*)P+1);
     CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&B)==STATUS_INVALID_PARAMETER);
+    /* A real paging buffer (non-NULL pDmaBuffer) is accepted; nothing is written. */
+    uint64_t Dma[2]={1,2};B.FlushTlb.hProcess=P;B.pDmaBuffer=Dma;B.DmaSize=sizeof(Dma);
+    CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&B)==STATUS_SUCCESS && B.pDmaBuffer==Dma && Dma[0]==1 && Dma[1]==2);
     B.Operation=DXGK_OPERATION_DISCARD_CONTENT;
-    CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&B)==STATUS_NOT_SUPPORTED);
+    CHECK(MtkMaliDdiBuildPagingBuffer(&Adapter,&B)==STATUS_SUCCESS && B.pDmaBuffer==Dma);
     DXGKARG_GETROOTPAGETABLESIZE Size={0};
     CHECK(MtkMaliDdiGetRootPageTableSize(&Adapter,&Size)==4096 && Size.NumberOfPte==512);
     Size.NumberOfPte=513;CHECK(MtkMaliDdiGetRootPageTableSize(&Adapter,&Size)==0);
@@ -272,8 +304,10 @@ static void PagingAndArguments(void) {
     DXGKARG_SUBMITCOMMANDVIRTUAL A={0};A.hContext=C;A.DmaBufferVirtualAddress=0x80000000;A.DmaBufferSize=4096;
     A.pDmaBufferPrivateData=&Private;A.DmaBufferPrivateDataSize=MALI_COMMAND_MAX_PRIVATE+1;
     unsigned N=Prepared;CHECK(MtkMaliDdiSubmitCommandVirtual(&Adapter,&A)==STATUS_INVALID_PARAMETER && Prepared==N);
-    A.DmaBufferPrivateDataSize=32;A.Flags.Paging=1;
+    A.DmaBufferPrivateDataSize=32;A.Flags.Paging=1;A.Flags.Present=1;
     CHECK(MtkMaliDdiSubmitCommandVirtual(&Adapter,&A)==STATUS_NOT_SUPPORTED && Prepared==N);
+    A.Flags.Present=0;A.NodeOrdinal=1;
+    CHECK(MtkMaliDdiSubmitCommandVirtual(&Adapter,&A)==STATUS_NOT_SUPPORTED && Prepared==N);A.NodeOrdinal=0;
     DXGKARG_PREEMPTCOMMAND Preempt={0};
     CHECK(MtkMaliDdiPreemptCommand(&Adapter,&Preempt)==STATUS_INVALID_PARAMETER);
     Irql=DISPATCH_LEVEL;unsigned WaitCount=Waits;
@@ -555,9 +589,12 @@ static void InterruptDistinctLevels(void) {
     unsigned R=G.Reads,W=G.Writes,A=TestIrqAcquires;
     const KIRQL Bad[]={DISPATCH_LEVEL,3,4,8,PROFILE_LEVEL,HIGH_LEVEL};
     for(UINT I=0;I<sizeof(Bad)/sizeof(Bad[0]);I++) {
+        /* Not a DIRQL: untouched. Above the lock: status only, nothing asserted. */
         Irql=Bad[I];CHECK(!MtkMaliDdiInterruptRoutine(&Adapter,0));
-        CHECK(G.Reads==R && G.Writes==W && TestIrqAcquires==A && Irql==Bad[I]);
+        CHECK(G.Reads==R+(Bad[I]>DISPATCH_LEVEL?3u:0u) && G.Writes==W && TestIrqAcquires==A && Irql==Bad[I]);
+        R=G.Reads;
     }
+    CHECK(!Adapter.InterruptIrqlFault && !Adapter.InterruptPending);
     static const uint32_t Raw[3]={0x20,0x1000,0x2000};
     for(UINT I=0;I<3;I++) {
         G.Reg[Raw[I]/4]=1;Irql=(KIRQL)(5+I);CHECK(MtkMaliDdiInterruptRoutine(&Adapter,0));
@@ -581,7 +618,168 @@ static void InterruptDistinctLevels(void) {
     CHECK(G.Reads==R+3 && G.Writes==W+3 && !Adapter.InterruptPending);
     Irql=PASSIVE_LEVEL;End();
 }
+/* ---- CPU paging operations ------------------------------------------- */
+static __declspec(align(4096)) uint8_t FakePages[4][4096];
+static const uint64_t FakePa[4]={0x50010000,0x50011000,0x50012000,0x50013000};
+static unsigned PageMaps,PageUnmaps,PageCleans,PageInvalidates,PageUncached,PageLive,PageMapFail;
+static int PageIoContext;
+static NTSTATUS FakeMap(void *X,uint64_t Pa,uint32_t Flags,void **Cpu) {
+    CHECK(X==&PageIoContext && Cpu && GateHeld && Irql==PASSIVE_LEVEL && !(Pa&4095u) && PageLive<2 && !(Flags&~3u));
+    if(PageMapFail && ++PageMaps==PageMapFail)return STATUS_INSUFFICIENT_RESOURCES;
+    for(unsigned I=0;I<4;I++)if(FakePa[I]==Pa) {
+        if(!PageMapFail)++PageMaps;++PageLive;
+        if(Flags&MALI_DDI_PAGE_DEVICE_WROTE)++PageInvalidates;
+        if(Flags&MALI_DDI_PAGE_UNCACHED)++PageUncached;
+        *Cpu=FakePages[I];return STATUS_SUCCESS;
+    }
+    CHECK(0);return STATUS_INVALID_PARAMETER;
+}
+static void FakeUnmap(void *X,void *Cpu,BOOLEAN Written) {
+    CHECK(X==&PageIoContext && Cpu && PageLive && GateHeld);--PageLive;++PageUnmaps;if(Written)++PageCleans;
+}
+static struct {MDL Mdl;PFN_NUMBER Pfn[2];} TestMdl;
+static void PagingReset(void) {
+    for(unsigned I=0;I<4;I++)for(unsigned J=0;J<4096;J++)FakePages[I][J]=(uint8_t)(0x10*I+(J&15));
+    PageMaps=PageUnmaps=PageCleans=PageInvalidates=PageUncached=PageLive=PageMapFail=0;
+    RtlZeroMemory(&TestMdl,sizeof(TestMdl));TestMdl.Mdl.ByteCount=8192;TestMdl.Pfn[0]=0x50012;TestMdl.Pfn[1]=0x50013;
+}
+static NTSTATUS Paging(DXGKARG_BUILDPAGINGBUFFER *B) {return MtkMaliDdiBuildPagingBuffer(&Adapter,B);}
+static void PagingOperations(void) {
+    Begin();PagingReset();DXGKARG_BUILDPAGINGBUFFER B;
+    /* Every operation value VidMm can send: never refused as unsupported. */
+    for(UINT Op=0;Op<=DXGK_OPERATION_NOTIFY_ALLOC;Op++) {
+        RtlZeroMemory(&B,sizeof(B));B.Operation=(DXGK_BUILDPAGINGBUFFER_OPERATION)Op;
+        if(Op==DXGK_OPERATION_UPDATE_PAGE_TABLE || Op==DXGK_OPERATION_FLUSH_TLB)continue;
+        CHECK(Paging(&B)!=STATUS_NOT_SUPPORTED && !PageMaps && !ApertureLive);
+    }
+    RtlZeroMemory(&B,sizeof(B));B.Operation=DXGK_OPERATION_NOTIFY_RESIDENCY;B.NotifyResidency.Resident=1;
+    CHECK(Paging(&B)==STATUS_SUCCESS && Adapter.LastPagingStatus==STATUS_SUCCESS);
+    MALI_DDI_PAGE_IO Io={&PageIoContext,FakeMap,FakeUnmap},Bad={&PageIoContext,FakeMap,0};
+    CHECK(MtkMaliDdiSetPageIo(&Adapter,&Bad)==STATUS_INVALID_PARAMETER && MtkMaliDdiSetPageIo(&Adapter,0)==STATUS_INVALID_PARAMETER);
+    /* No aperture limit yet: the table cannot be created. */
+    CHECK(MtkMaliDdiSetPageIo(&Adapter,&Io)==STATUS_SUCCESS);
+    struct {MDL Mdl;PFN_NUMBER Pfn[2];} Map={0};Map.Mdl.ByteCount=8192;Map.Pfn[0]=0x50010;Map.Pfn[1]=0x50011;
+    RtlZeroMemory(&B,sizeof(B));B.Operation=DXGK_OPERATION_MAP_APERTURE_SEGMENT;B.MapApertureSegment.SegmentId=1;
+    B.MapApertureSegment.OffsetInPages=2;B.MapApertureSegment.NumberOfPages=2;B.MapApertureSegment.pMdl=&Map.Mdl;
+    CHECK(Paging(&B)==STATUS_DEVICE_NOT_READY && !ApertureLive);
+    Adapter.ApertureCommitLimit=16u*4096u;ApertureFail=1;CHECK(Paging(&B)==STATUS_NO_MEMORY && !ApertureLive);ApertureFail=0;
+    B.MapApertureSegment.SegmentId=2;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER && !ApertureLive);
+    B.MapApertureSegment.SegmentId=1;B.MapApertureSegment.OffsetInPages=15;
+    CHECK(Paging(&B)==STATUS_INVALID_PARAMETER && ApertureLive && Adapter.AperturePages==16);
+    for(unsigned I=0;I<16;I++)CHECK(!Adapter.Aperture[I]);
+    B.MapApertureSegment.OffsetInPages=2;B.MapApertureSegment.MdlOffset=1;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER);
+    Map.Pfn[1]=0;B.MapApertureSegment.MdlOffset=0;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER && !Adapter.Aperture[2]);
+    Map.Pfn[1]=0x50011;B.MapApertureSegment.pMdl=0;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER);
+    B.MapApertureSegment.pMdl=&Map.Mdl;CHECK(Paging(&B)==STATUS_SUCCESS);
+    CHECK(Adapter.Aperture[2]==0x50010 && Adapter.Aperture[3]==0x50011 && !Adapter.Aperture[1] && !Adapter.Aperture[4]);
+    B.MapApertureSegment.NumberOfPages=0;B.MapApertureSegment.OffsetInPages=99;CHECK(Paging(&B)==STATUS_SUCCESS);
+    /* FILL: a 32-bit pattern from the first destination byte across two aperture pages. */
+    RtlZeroMemory(&B,sizeof(B));B.Operation=DXGK_OPERATION_FILL;B.Fill.Destination.SegmentId=1;
+    B.Fill.Destination.SegmentAddress.QuadPart=2*4096+4;B.Fill.FillSize=4096;B.Fill.FillPattern=0x11223344;
+    uint8_t Saved[4];RtlCopyMemory(Saved,FakePages[0],4);
+    CHECK(Paging(&B)==STATUS_SUCCESS && PageMaps==2 && PageUnmaps==2 && PageCleans==2 && PageInvalidates==2 && !PageLive);
+    CHECK(!memcmp(FakePages[0],Saved,4) && FakePages[0][4]==0x44 && FakePages[0][5]==0x33 && FakePages[0][7]==0x11);
+    CHECK(FakePages[0][4095]==0x11 && FakePages[1][0]==0x44 && FakePages[1][3]==0x11 && FakePages[1][4]==0x10+4);
+    /* Unmapped aperture page or no aperture segment: refused before any write. */
+    B.Fill.Destination.SegmentAddress.QuadPart=3*4096;B.Fill.FillSize=8192;unsigned M=PageMaps;
+    CHECK(Paging(&B)==STATUS_INVALID_PARAMETER && PageMaps==M);
+    B.Fill.Destination.SegmentId=0;B.Fill.FillSize=4;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER && PageMaps==M);
+    B.Fill.Destination.SegmentId=1;B.Fill.Destination.SegmentAddress.QuadPart=-4096;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER);
+    /* TRANSFER aperture -> MDL, two whole pages: source invalidated, destination cleaned. */
+    RtlZeroMemory(&B,sizeof(B));B.Operation=DXGK_OPERATION_TRANSFER;B.Transfer.TransferSize=8192;
+    B.Transfer.Source.SegmentId=1;B.Transfer.Source.SegmentAddress.QuadPart=2*4096;B.Transfer.Destination.pMdl=&TestMdl.Mdl;
+    PageMaps=PageCleans=PageInvalidates=0;
+    CHECK(Paging(&B)==STATUS_SUCCESS && PageMaps==4 && PageCleans==2 && PageInvalidates==2 && !PageLive);
+    CHECK(!memcmp(FakePages[2],FakePages[0],4096) && !memcmp(FakePages[3],FakePages[1],4096));
+    /* MDL -> aperture with MdlOffset and TransferOffset on the segment side. */
+    for(unsigned J=0;J<4096;J++)FakePages[3][J]=(uint8_t)(0xa0+(J&7));
+    RtlZeroMemory(&B,sizeof(B));B.Operation=DXGK_OPERATION_TRANSFER;B.Transfer.TransferSize=16;B.Transfer.MdlOffset=1;
+    B.Transfer.Source.pMdl=&TestMdl.Mdl;B.Transfer.Destination.SegmentId=1;
+    B.Transfer.Destination.SegmentAddress.QuadPart=2*4096;B.Transfer.TransferOffset=32;
+    CHECK(Paging(&B)==STATUS_SUCCESS && !memcmp(FakePages[0]+32,FakePages[3],16) && FakePages[0][48]!=0xa0);
+    B.Transfer.MdlOffset=2;M=PageMaps;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER && PageMaps==M);
+    TestMdl.Mdl.ByteOffset=8;B.Transfer.MdlOffset=0;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER);TestMdl.Mdl.ByteOffset=0;
+    /* A mapping failure stops at the first page, every mapped window released. */
+    B.Transfer.TransferSize=8192;B.Transfer.MdlOffset=0;B.Transfer.TransferOffset=0;PageMaps=0;PageMapFail=2;
+    CHECK(Paging(&B)==STATUS_INSUFFICIENT_RESOURCES && !PageLive);PageMapFail=0;
+    /* UNMAP points the range at the dummy page; MAP2 takes an ADL. */
+    RtlZeroMemory(&B,sizeof(B));B.Operation=DXGK_OPERATION_UNMAP_APERTURE_SEGMENT;B.UnmapApertureSegment.SegmentId=1;
+    B.UnmapApertureSegment.OffsetInPages=2;B.UnmapApertureSegment.NumberOfPages=2;B.UnmapApertureSegment.DummyPage.QuadPart=0x5001f000;
+    CHECK(Paging(&B)==STATUS_SUCCESS && Adapter.Aperture[2]==0x5001f && Adapter.Aperture[3]==0x5001f);
+    B.UnmapApertureSegment.OffsetInPages=15;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER);
+    B.UnmapApertureSegment.SegmentId=2;B.UnmapApertureSegment.OffsetInPages=2;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER);
+    RtlZeroMemory(&B,sizeof(B));B.Operation=DXGK_OPERATION_MAP_APERTURE_SEGMENT2;B.MapApertureSegment2.SegmentId=1;
+    B.MapApertureSegment2.OffsetInPages=5;B.MapApertureSegment2.NumberOfPages=2;B.MapApertureSegment2.AdlOffset=1;
+    B.MapApertureSegment2.Adl.PageCount=3;B.MapApertureSegment2.Adl.Flags.Contiguous=1;B.MapApertureSegment2.Adl.BasePageNumber=0x50010;
+    CHECK(Paging(&B)==STATUS_SUCCESS && Adapter.Aperture[5]==0x50011 && Adapter.Aperture[6]==0x50012);
+    DXGK_PAGE_NUMBER List[2]={0x50013,0x50010};B.MapApertureSegment2.Adl.Flags.Contiguous=0;B.MapApertureSegment2.Adl.Pages=List;
+    B.MapApertureSegment2.Adl.PageCount=2;B.MapApertureSegment2.AdlOffset=0;
+    CHECK(Paging(&B)==STATUS_SUCCESS && Adapter.Aperture[5]==0x50013 && Adapter.Aperture[6]==0x50010);
+    B.MapApertureSegment2.AdlOffset=1;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER);
+    /* The paging fence needs the paging process's tables (Vm): none here. */
+    RtlZeroMemory(&B,sizeof(B));B.Operation=DXGK_OPERATION_SIGNAL_MONITORED_FENCE;B.hSystemContext=C;
+    B.SignalMonitoredFence.MonitoredFenceGpuVa=0x80000000;CHECK(Paging(&B)==STATUS_INVALID_PARAMETER && !PageLive);
+    End();CHECK(!ApertureLive && !Adapter.Aperture);
+}
+/* Paging buffers complete in node order without a GPU stage. */
+static void PagingSubmissions(void) {
+    Begin();DXGKARG_SUBMITCOMMANDVIRTUAL A={0};A.hContext=C;A.Flags.Paging=1;
+    unsigned N=Prepared,W=G.Writes;A.SubmissionFenceId=5;
+    CHECK(MtkMaliDdiSubmitCommandVirtual(&Adapter,&A)==STATUS_SUCCESS && Prepared==N && WakeCount==1);
+    CHECK(MtkMaliDdiPump(&Adapter,1)==STATUS_SUCCESS && Notified==1 && G.Writes==W && !D.BoundSpaces);
+    CHECK(LastNotify.InterruptType==DXGK_INTERRUPT_DMA_COMPLETED && LastNotify.DmaCompleted.SubmissionFenceId==5);
+    /* Behind a hardware packet: completed only after it, in one pump. */
+    CHECK(Submit(6)==STATUS_SUCCESS);A.SubmissionFenceId=7;A.Flags.Resubmission=1;
+    CHECK(MtkMaliDdiSubmitCommandVirtual(&Adapter,&A)==STATUS_SUCCESS);A.Flags.Resubmission=0;
+    CHECK(MtkMaliDdiPump(&Adapter,2)==STATUS_SUCCESS && D.Jobs[0].Active && Notified==1);
+    Completion(&G,0,1,0);CHECK(MtkMaliDdiPump(&Adapter,3)==STATUS_SUCCESS && Notified==3 && Released==1);
+    CHECK(LastNotify.DmaCompleted.SubmissionFenceId==7);
+    /* Three queued: two complete per pump, then the worker is woken again. */
+    for(unsigned F=8;F<11;F++){A.SubmissionFenceId=F;CHECK(MtkMaliDdiSubmitCommandVirtual(&Adapter,&A)==STATUS_SUCCESS);}
+    unsigned K=WakeCount;CHECK(MtkMaliDdiPump(&Adapter,4)==STATUS_SUCCESS && Notified==5 && WakeCount==K+1);
+    CHECK(MtkMaliDdiPump(&Adapter,5)==STATUS_SUCCESS && Notified==6 && WakeCount==K+1 && !Adapter.Queue.Count);
+    /* A faulted node refuses new paging work cleanly. */
+    Adapter.Queue.Faulted=1;A.SubmissionFenceId=11;
+    CHECK(MtkMaliDdiSubmitCommandVirtual(&Adapter,&A)==STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE);Adapter.Queue.Faulted=0;
+    A.hContext=(HANDLE)((char*)C+1);CHECK(MtkMaliDdiSubmitCommandVirtual(&Adapter,&A)==STATUS_INVALID_PARAMETER);
+    End();
+}
+/* Adapter-wide TDR recovery never fails the DDI; a failed reset keeps the node not-ready. */
+static void TimeoutResetRestart(void) {
+    Begin();CHECK(Submit(60)==STATUS_SUCCESS && Submit(61)==STATUS_SUCCESS && MtkMaliDdiPump(&Adapter,1)==STATUS_SUCCESS);
+    CHECK(MtkMaliDdiResetFromTimeout(&Adapter)==STATUS_SUCCESS && Adapter.LastResetStatus==STATUS_SUCCESS);
+    CHECK(!CanSchedule(&Adapter) && !Adapter.Queue.ActiveValid && !Adapter.Queue.Count && Released==2 && Reasons[MaliDdiReset]==2);
+    CHECK(Submit(62)==STATUS_DEVICE_NOT_READY);
+    CHECK(MtkMaliDdiRestartFromTimeout(&Adapter)==STATUS_SUCCESS && Adapter.LastResetStatus==STATUS_SUCCESS && CanSchedule(&Adapter));
+    CHECK(Submit(62)==STATUS_SUCCESS && MtkMaliDdiPump(&Adapter,2)==STATUS_SUCCESS);
+    G.ResetStuck=1;
+    CHECK(MtkMaliDdiResetFromTimeout(&Adapter)==STATUS_SUCCESS && Adapter.LastResetStatus==STATUS_IO_TIMEOUT);
+    CHECK(MtkMaliDdiRestartFromTimeout(&Adapter)==STATUS_SUCCESS && Adapter.LastResetStatus==STATUS_DEVICE_NOT_READY);
+    CHECK(!CanSchedule(&Adapter) && Submit(63)==STATUS_DEVICE_NOT_READY);
+    G.ResetStuck=0;CHECK(MtkMaliDdiResetFromTimeout(&Adapter)==STATUS_SUCCESS && Adapter.LastResetStatus==STATUS_SUCCESS);
+    CHECK(MtkMaliDdiRestartFromTimeout(&Adapter)==STATUS_SUCCESS && CanSchedule(&Adapter) && Released==3);
+    Irql=DISPATCH_LEVEL;CHECK(MtkMaliDdiResetFromTimeout(&Adapter)==STATUS_INVALID_PARAMETER);Irql=PASSIVE_LEVEL;
+    End();
+}
+/* An ISR at a DIRQL the shared lock cannot use masks every asserted source
+   lock-free and switches to polled completion instead of leaving a level
+   interrupt storming. Rearm then keeps the sources masked. */
+static void InterruptWrongIrqlMask(void) {
+    BeginManaged();CHECK(MtkMaliDdiConnectInterrupts(&Adapter)==STATUS_SUCCESS);
+    CHECK(G.Reg[0x28/4] && G.Reg[0x1008/4] && G.Reg[0x2008/4]);
+    unsigned Q=DpcsQueued,A=TestIrqAcquires,LR=LockFreeReads,LW=LockFreeWrites;
+    G.Reg[0x1000/4]=1;Irql=8;
+    CHECK(MtkMaliDdiInterruptRoutine(&Adapter,0) && Irql==8 && !TestIrqLockHeld && TestIrqAcquires==A);
+    CHECK(!G.Reg[0x28/4] && !G.Reg[0x1008/4] && !G.Reg[0x2008/4] && G.Reg[0x1000/4]==1);
+    CHECK(Adapter.InterruptIrqlFault && Adapter.InterruptPending==2 && DpcsQueued==Q+1);
+    CHECK(LockFreeReads==LR+3 && LockFreeWrites==LW+3);
+    CHECK(!MtkMaliDdiInterruptRoutine(&Adapter,0) && DpcsQueued==Q+1);
+    G.Reg[0x1000/4]=0;Irql=PASSIVE_LEVEL;
+    CHECK(MtkMaliDdiPump(&Adapter,1)==STATUS_SUCCESS);
+    CHECK(!G.Reg[0x28/4] && !G.Reg[0x1008/4] && !G.Reg[0x2008/4] && IrqConnected(&Adapter) && !Adapter.InterruptPending);
+    CHECK(MtkMaliDdiDisconnectInterrupts(&Adapter)==STATUS_SUCCESS);End();
+}
 int TestMain(void) {
-    InterruptDomainValidation();InterruptDistinctLevels();InterruptPriorityBoundaries();if(FirstFailure)return (int)FirstFailure;
-    LifecycleAndCompletion();PreemptionAndReset();RejectedAndRoot();PagingAndArguments();ResetThenRestartFailure();WorkerLifecycle();WorkerFailures();PreemptArrivesDuringCompletion();InterruptLifecycle();InterruptFailures();InterruptFaultAndReset();InterruptArrivalDuringRearm();return (int)FirstFailure;
+    InterruptDomainValidation();InterruptDistinctLevels();InterruptWrongIrqlMask();InterruptPriorityBoundaries();if(FirstFailure)return (int)FirstFailure;
+    LifecycleAndCompletion();PreemptionAndReset();RejectedAndRoot();PagingAndArguments();ResetThenRestartFailure();WorkerLifecycle();WorkerFailures();PreemptArrivesDuringCompletion();InterruptLifecycle();InterruptFailures();InterruptFaultAndReset();InterruptArrivalDuringRearm();PagingOperations();PagingSubmissions();TimeoutResetRestart();return (int)FirstFailure;
 }

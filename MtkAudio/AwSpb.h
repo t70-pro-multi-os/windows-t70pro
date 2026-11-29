@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #ifndef T70_AW_SPB_H
 #define T70_AW_SPB_H
-#include <ntddk.h>
-#include <wdf.h>
+#include "WdfHandles.h"
 #include <stdint.h>
 #include "AwStatus.h"
 /* Transport only. Caller owns an already opened, verified AW88261 SPB target,

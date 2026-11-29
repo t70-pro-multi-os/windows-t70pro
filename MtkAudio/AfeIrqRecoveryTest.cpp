@@ -25,13 +25,15 @@ struct Port:IPortWaveCyclic {
 
 static unsigned ExpectedGroup=2;
 static unsigned Connects,Disconnects,Drains,Faults;static NTSTATUS ConnectStatus,ReadyStatus,DrainStatus;
-static unsigned Malformed;static bool Fire;static PKINTERRUPT Object=(PKINTERRUPT)(uintptr_t)0x1234;
+static unsigned Malformed;static bool Fire,Stuck;static PKINTERRUPT Object=(PKINTERRUPT)(uintptr_t)0x1234;
 static PDEVICE_OBJECT Pdo=(PDEVICE_OBJECT)(uintptr_t)0x2345;
 NTSTATUS IoConnectInterruptEx(IO_CONNECT_INTERRUPT_PARAMETERS *P){
  ++Connects;assert(P->Version==CONNECT_FULLY_SPECIFIED_GROUP);
  auto &F=P->FullySpecified;assert(F.PhysicalDeviceObject==Pdo&&F.Vector==0x456&&F.Irql==7&&F.SynchronizeIrql==7&&F.Group==ExpectedGroup&&F.ProcessorEnableMask==4&&!F.ShareVector&&!F.FloatingSave&&!F.SpinLock&&F.InterruptMode==LevelSensitive);
  assert(F.ServiceRoutine==T70AfeDl1Interrupt);
- if(Fire){Irql=7;assert(!F.ServiceRoutine(Object,F.ServiceContext));Irql=0;KeFlushQueuedDpcs();}
+ // The pre-return ISR faults on its first read. OnFault masks IRQ0; the ISR
+ // then claims only what it still had to quiet (a stuck IRQ0 enable).
+ if(Fire){Irql=7;assert(F.ServiceRoutine(Object,F.ServiceContext)==(Stuck?TRUE:FALSE));Irql=0;KeFlushQueuedDpcs();}
  if(ConnectStatus)return ConnectStatus;
  *F.InterruptObject=Malformed==1?nullptr:Object;if(Malformed==2)P->Version=99;return 0;
 }
@@ -42,7 +44,7 @@ static std::atomic<unsigned> SyncAttempts{0};
 static volatile LONG *FaultBeforeSync;
 BOOLEAN KeSynchronizeExecution(PKINTERRUPT I,BOOLEAN (*F)(void *),void *C){assert(I==Object);++SyncAttempts;std::lock_guard<std::mutex> Lock(InterruptLock);if(SyncFail)return FALSE;auto Previous=Irql;Irql=7;if(FaultBeforeSync){InterlockedCompareExchange(FaultBeforeSync,1,0);FaultBeforeSync=nullptr;}auto R=F(C);Irql=Previous;return R;}
 static unsigned Reads,Writes;static bool ForbidIo;
-static ULONG On=1,Pending=1;static bool ReadFailOnce,Stuck;
+static ULONG On=1,Pending=1;static bool ReadFailOnce;
 static NTSTATUS SourceRead(void *,ULONG A,ULONG *V){assert(Irql==7&&!ForbidIo);++Reads;if(ReadFailOnce){ReadFailOnce=false;return STATUS_DEVICE_DATA_ERROR;}*V=A==0x3a0?On:A==0x3b4?1:Pending;return 0;}
 static NTSTATUS SourceWrite(void *,ULONG A,ULONG V){assert(Irql==7&&!ForbidIo);++Writes;if(A==0x3a0){if(!Stuck)On=V;}else {assert(A==0x3a8&&V==1);Pending=0;}return 0;}
 

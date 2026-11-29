@@ -63,10 +63,11 @@ static unsigned Failure,Checks,LockDepth,LockMask,LockCalls,FastMutexDepth,Maps,
 static unsigned MutexInitialized,ConfigurationMutexDepth,ConfigurationMutexAcquires;
 static unsigned SpinDepth,FrameworkReferences,StopRemoveCalls,AddFailure,QueryCalls,DeviceInterfaceCalls;
 static BOOLEAN Stoppable,HardwareAccessible;
-static PFN_WDFDEVICE_WDM_IRP_PREPROCESS Preprocess;
-static unsigned PreprocessCalls,DispatchCalls,DrainDirqlOnStall,Stalls;
-static IRP RemovalIrp;
-static IO_STACK_LOCATION RemovalStack[2];
+static PFN_WDFDEVICE_WDM_IRP_PREPROCESS Preprocess,PreprocessSlot[IRP_MJ_MAXIMUM_FUNCTION+1];
+static ULONG PreprocessMinorCount[IRP_MJ_MAXIMUM_FUNCTION+1];
+static UCHAR PreprocessMinor[IRP_MJ_MAXIMUM_FUNCTION+1];
+static unsigned PreprocessCalls,DispatchCalls,DrainDirqlOnStall,Stalls,PnpStateMask,PnpStateCalls;
+static PFN_WDF_DEVICE_PNP_STATE_CHANGE_NOTIFICATION PnpStateCallback;
 static KIRQL CurrentIrql,MutexIrql[4],ConfigurationMutexIrql,BankIrql[MG_BANKS];
 static FAST_MUTEX *MutexStack[4];
 static MG_INTERFACE_CONTEXT Lna;
@@ -230,29 +231,62 @@ static NTSTATUS Ioctl(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target,WDFREQUEST Reques
   }
   return STATUS_SUCCESS;
 }
-static NTSTATUS AddPre(WDFDRIVER Driver,PWDFDEVICE_INIT Init,PWDF_OBJECT_ATTRIBUTES Attributes) {
-  CHECK(Driver==(WDFDRIVER)9 && Init==(PWDFDEVICE_INIT)10);
-  WDF_OBJECT_ATTRIBUTES_INIT(Attributes);
-  return AddFailure==1?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
-}
+/* KMDF WdfDeviceInitAssignWdmIrpPreprocessCallback (fxdeviceinitapi.cpp):
+ * one slot per major function; a second minor list for the same major
+ * fails with STATUS_INVALID_DEVICE_REQUEST and keeps the first callback. */
 static NTSTATUS AssignPreprocess(PWDF_DRIVER_GLOBALS G,PWDFDEVICE_INIT Init,
     PFN_WDFDEVICE_WDM_IRP_PREPROCESS Callback,UCHAR Major,PUCHAR Minor,ULONG Count) {
   UNREFERENCED_PARAMETER(G); PreprocessCalls++;
-  CHECK(Init==(PWDFDEVICE_INIT)10 && Major==IRP_MJ_PNP && Count==1 && Minor[0]==IRP_MN_SURPRISE_REMOVAL);
-  if (AddFailure==6) return STATUS_INVALID_DEVICE_REQUEST;
-  Preprocess=Callback; return STATUS_SUCCESS;
+  CHECK(Init==(PWDFDEVICE_INIT)10 && Callback && Major<=IRP_MJ_MAXIMUM_FUNCTION && Count<=1);
+  if (Count) {
+    if (PreprocessMinorCount[Major]) return STATUS_INVALID_DEVICE_REQUEST;
+    PreprocessMinorCount[Major]=Count; PreprocessMinor[Major]=Minor[0];
+  }
+  PreprocessSlot[Major]=Callback; return STATUS_SUCCESS;
 }
-static NTSTATUS DispatchPreprocessed(PWDF_DRIVER_GLOBALS G,WDFDEVICE D,PIRP Irp) {
-  UNREFERENCED_PARAMETER(G); DispatchCalls++;
-  CHECK(D==(WDFDEVICE)7 && Irp==&RemovalIrp && Irp->CurrentLocation==2 &&
-        Irp->Tail.Overlay.CurrentStackLocation==&RemovalStack[1]);
-  return STATUS_PENDING;
+static NTSTATUS ClxPreprocess(WDFDEVICE Device,PIRP Irp) {
+  UNREFERENCED_PARAMETER(Device); UNREFERENCED_PARAMETER(Irp); return STATUS_SUCCESS;
+}
+/* The 24H2 msgpioclx.sys pre-create registers IRP_MJ_POWER (all minors) and
+ * IRP_MJ_PNP {IRP_MN_QUERY_DEVICE_RELATIONS} on the client's DeviceInit. */
+static NTSTATUS AddPre(WDFDRIVER Driver,PWDFDEVICE_INIT Init,PWDF_OBJECT_ATTRIBUTES Attributes) {
+  UCHAR QueryRelations=IRP_MN_QUERY_DEVICE_RELATIONS;
+  CHECK(Driver==(WDFDRIVER)9 && Init==(PWDFDEVICE_INIT)10);
+  /* Each AddDevice receives a fresh WDFDEVICE_INIT. */
+  memset(PreprocessSlot,0,sizeof(PreprocessSlot)); memset(PreprocessMinorCount,0,sizeof(PreprocessMinorCount));
+  PreprocessCalls=PnpStateMask=PnpStateCalls=0; PnpStateCallback=NULL;
+  WDF_OBJECT_ATTRIBUTES_INIT(Attributes);
+  CHECK(AssignPreprocess(NULL,Init,ClxPreprocess,IRP_MJ_POWER,NULL,0)==STATUS_SUCCESS);
+  CHECK(AssignPreprocess(NULL,Init,ClxPreprocess,IRP_MJ_PNP,&QueryRelations,1)==STATUS_SUCCESS);
+  return AddFailure==1?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
+}
+static NTSTATUS RegisterPnpState(PWDF_DRIVER_GLOBALS G,PWDFDEVICE_INIT Init,WDF_DEVICE_PNP_STATE State,
+    PFN_WDF_DEVICE_PNP_STATE_CHANGE_NOTIFICATION Callback,ULONG Types) {
+  ULONG Bit=1;
+  UNREFERENCED_PARAMETER(G); PnpStateCalls++;
+  switch (State) {
+    case WdfDevStatePnpInitSurpriseRemoved: Bit=1; break;
+    case WdfDevStatePnpSurpriseRemove: Bit=2; break;
+    case WdfDevStatePnpQueriedSurpriseRemove: Bit=4; break;
+    case WdfDevStatePnpSurpriseRemoveIoStarted: Bit=8; break;
+    case WdfDevStatePnpFailedSurpriseRemoved: Bit=16; break;
+    default: CHECK(FALSE); break;
+  }
+  CHECK(Init==(PWDFDEVICE_INIT)10 && Callback && Types==StateNotificationEnterState && !(PnpStateMask&Bit));
+  if (AddFailure==6) return STATUS_INVALID_DEVICE_REQUEST;
+  PnpStateMask|=Bit; PnpStateCallback=Callback; return STATUS_SUCCESS;
+}
+static void Notify(WDF_STATE_NOTIFICATION_TYPE Type,WDF_DEVICE_PNP_STATE State) {
+  WDF_DEVICE_PNP_NOTIFICATION_DATA Data; memset(&Data,0,sizeof(Data));
+  Data.Type=Type; Data.Data.EnterState.CurrentState=WdfDevStatePnpStarted; Data.Data.EnterState.NewState=State;
+  CHECK(PnpStateCallback!=NULL); if (PnpStateCallback) PnpStateCallback((WDFDEVICE)7,&Data);
 }
 static void RemoveUnexpectedly(void) {
-  memset(&RemovalIrp,0,sizeof(RemovalIrp)); memset(RemovalStack,0,sizeof(RemovalStack));
-  RemovalIrp.CurrentLocation=1; RemovalIrp.Tail.Overlay.CurrentStackLocation=RemovalStack;
-  RemovalStack[0].MajorFunction=IRP_MJ_PNP; RemovalStack[0].MinorFunction=IRP_MN_SURPRISE_REMOVAL;
-  CHECK(Preprocess && Preprocess((WDFDEVICE)7,&RemovalIrp)==STATUS_PENDING);
+  /* Leave/post-process notifications are ignored; the entry notification
+   * for the surprise-removal state marks removal before any power-down. */
+  Notify(StateNotificationLeaveState,WdfDevStatePnpStarted);
+  Notify(StateNotificationEnterState,WdfDevStatePnpSurpriseRemoveIoStarted);
+  DispatchCalls++;
 }
 static NTSTATUS DeviceCreate(PWDF_DRIVER_GLOBALS G,PWDFDEVICE_INIT *Init,PWDF_OBJECT_ATTRIBUTES Attributes,WDFDEVICE *Out) {
   UNREFERENCED_PARAMETER(G);
@@ -321,7 +355,9 @@ static void Init(void) {
   unsigned I;
   CurrentIrql=PASSIVE_LEVEL; MutexInitialized=ConfigurationMutexDepth=SpinDepth=FrameworkReferences=StopRemoveCalls=AddFailure=QueryCalls=0;
   DeviceInterfaceCalls=0;
-  HardwareAccessible=TRUE; Stoppable=TRUE; Preprocess=NULL; PreprocessCalls=DispatchCalls=DrainDirqlOnStall=Stalls=0; memset(&Lna,0,sizeof(Lna)); memset(&LnaInterface,0,sizeof(LnaInterface));
+  HardwareAccessible=TRUE; Stoppable=TRUE; Preprocess=NULL; PreprocessCalls=DispatchCalls=DrainDirqlOnStall=Stalls=0;
+  PnpStateMask=PnpStateCalls=0; PnpStateCallback=NULL; memset(PreprocessSlot,0,sizeof(PreprocessSlot));
+  memset(PreprocessMinorCount,0,sizeof(PreprocessMinorCount)); memset(PreprocessMinor,0,sizeof(PreprocessMinor)); memset(&Lna,0,sizeof(Lna)); memset(&LnaInterface,0,sizeof(LnaInterface));
   memset(&Device,0,sizeof(Device)); memset(RawResources,0,sizeof(RawResources));
   memset(TranslatedResources,0,sizeof(TranslatedResources)); ResetRegisters();
   for (I=0;I<24;I++) Registers[0][0x300/4+I*4]=0;
@@ -337,6 +373,12 @@ static void Init(void) {
   }
   CHECK(MgDeviceAdd((WDFDRIVER)9,(PWDFDEVICE_INIT)10)==STATUS_SUCCESS &&
         QueryCalls==2 && DeviceInterfaceCalls==1);
+  /* GpioClx keeps its PnP/power preprocess slots; the driver adds only the
+   * five surprise-removal state-entry notifications. */
+  CHECK(PreprocessCalls==2 && PreprocessSlot[IRP_MJ_PNP]==ClxPreprocess &&
+        PreprocessSlot[IRP_MJ_POWER]==ClxPreprocess && PreprocessMinorCount[IRP_MJ_PNP]==1 &&
+        PreprocessMinor[IRP_MJ_PNP]==IRP_MN_QUERY_DEVICE_RELATIONS &&
+        PnpStateMask==31 && PnpStateCalls==5 && PnpStateCallback==MgPnpStateChange);
   memcpy(TranslatedResources,RawResources,sizeof(RawResources));
   for (I=MG_SPACES;I<MG_SPACES+MG_BANKS;I++) TranslatedResources[I].u.Interrupt.Vector=0x1234;
 }
@@ -880,7 +922,7 @@ int TestMain(void) {
     A->Type=ACPI_METHOD_ARGUMENT_BUFFER;A->DataLength=sizeof(Small);CHECK(!MgFirmwareInteger32(A,&Parsed));
   }
   Table[WdfDeviceInitAssignWdmIrpPreprocessCallbackTableIndex]=(WDFFUNC)AssignPreprocess;
-  Table[WdfDeviceWdmDispatchPreprocessedIrpTableIndex]=(WDFFUNC)DispatchPreprocessed;
+  Table[WdfDeviceInitRegisterPnpStateChangeCallbackTableIndex]=(WDFFUNC)RegisterPnpState;
   Table[WdfDeviceCreateTableIndex]=(WDFFUNC)DeviceCreate;
   Table[WdfObjectAllocateContextTableIndex]=(WDFFUNC)AllocateContext;
   Table[WdfObjectGetTypedContextWorkerTableIndex]=(WDFFUNC)GetContext;

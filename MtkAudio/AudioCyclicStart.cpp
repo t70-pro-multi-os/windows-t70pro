@@ -4,14 +4,15 @@
 #include "AudioExportOwner.h"
 #include "AudioEndpoint.h"
 #include "WaveCyclicFactory.h"
+#include "AudioHardware.h"
 #include <string.h>
-#include <wdf.h>
-#include <wdfminiport.h>
 extern "C" {
-#include "AwSpbResources.h"
+#include "AfeBringup.h"
 }
 static constexpr ULONG Tag=0x53433741;
-class Runtime final:public IUnknown {
+// The runtime is also the adapter's PortCls IAdapterPowerManagement object.
+static const GUID AdapterPowerId={0x793417d0,0x35fe,0x11d1,{0xad,0x08,0x00,0xa0,0xc9,0x0a,0xb1,0xb0}};
+class Runtime final:public IAdapterPowerManagement {
  LONG Refs=2; // slot/retirement token + pre-created system thread
  KSPIN_LOCK RefLock;
  KEVENT Changed;
@@ -32,18 +33,32 @@ public:
  T70_WAVECYCLIC_FACTORY Factory={};
  T70_AUDIO_ENDPOINT Endpoint={};
  PDEVICE_OBJECT Device=nullptr,Pdo=nullptr;
- // Framework parent for synchronous amplifier requests during Start.
- WDFDEVICE FrameworkDevice=nullptr;
- void ReleaseFramework(){
-  if(FrameworkDevice){auto F=FrameworkDevice;FrameworkDevice=nullptr;WdfObjectDelete(F);}
+ // Both AW88261 targets and their framework parent: configured (powered down,
+ // muted) during Start, powered only between RUN and PAUSE/STOP, and only when
+ // the optional aw882xx_acf.bin profile was applied (otherwise silent).
+ T70_AUDIO_AMPLIFIERS *Amplifiers=nullptr;
+ bool SpeakerOn=false,Recorded=false;
+ // Adapter power. PortCls serializes its PASSIVE power callbacks; flags shared
+ // with the stream path are interlocked. A D0 after Dx may follow a power loss
+ // (Fast Startup and hibernate resume reset the SoC; UEFI AudioPowerDxe runs
+ // again): the AFE registers and both amplifiers are back at reset values.
+ DEVICE_POWER_STATE PowerState=PowerDeviceD0;
+ bool PowerRegistered=false;
+ volatile LONG RestorePending=0;  // next PAUSE->RUN re-applies amplifiers/DL1
+ volatile LONG PlatformLost=0;    // last D0 check or AFE power-on failed
+ volatile LONG ResumeNotePending=0;
+ ULONG ResumeStage=0,ResumeLocation=0,ResumeValue=0;NTSTATUS ResumeStatus=STATUS_SUCCESS;
+ void ReleaseAmplifiers(){
+  // Closes the WDF children before PortCls can delete the FDO. Powers both
+  // amplifiers down first if a stream left them up.
+  if(Amplifiers){auto A=Amplifiers;Amplifiers=nullptr;T70AudioAmplifiersClose(A);}
  }
- NTSTATUS PrepareFramework(){
-  if(FrameworkDevice)return STATUS_INVALID_DEVICE_STATE;
-  // This wrapper sends no requests down the PortCls device stack, so the
-  // optional next-lower object is deliberately absent, not guessed from PDO.
-  return WdfDeviceMiniportCreate(WdfGetDriver(),WDF_NO_OBJECT_ATTRIBUTES,
-    Device,nullptr,Pdo,&FrameworkDevice);
+ // Start-time failure record; a later generic board failure does not overwrite it.
+ void Record(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){
+  Recorded=true;T70AudioRecordStart(Pdo,Stage,S,Location,Value);
  }
+ // Run-time (stream) failure record.
+ void Note(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){T70AudioRecordStart(Pdo,Stage,S,Location,Value);}
  static NTSTATUS Create(PDEVICE_OBJECT Device,Runtime **Out){
   void *P=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(Runtime),Tag);if(!P)return STATUS_INSUFFICIENT_RESOURCES;
   auto O=new(P) Runtime;O->Device=Device;
@@ -68,8 +83,65 @@ public:
  STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID I,void **Out)override{
   static const GUID Unknown={0,0,0,{0xc0,0,0,0,0,0,0,0x46}};
   if(!Out)return STATUS_INVALID_PARAMETER;*Out=nullptr;
-  if(memcmp(&I,&Unknown,sizeof I))return STATUS_NOINTERFACE;
-  *Out=static_cast<IUnknown *>(this);AddRef();return STATUS_SUCCESS;
+  if(!memcmp(&I,&Unknown,sizeof I))*Out=static_cast<IUnknown *>(this);
+  else if(!memcmp(&I,&AdapterPowerId,sizeof I))*Out=static_cast<IAdapterPowerManagement *>(this);
+  else return STATUS_NOINTERFACE;
+  AddRef();return STATUS_SUCCESS;
+ }
+ // PortCls adapter power callbacks (PASSIVE). Only a D0 entered from D1-D3
+ // does anything: see Resume. Lower states leave the hardware alone (PortCls
+ // has paused the streams; the amplifiers are already down after PAUSE).
+ STDMETHODIMP_(void) PowerChangeState(POWER_STATE New)override{
+  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+  DEVICE_POWER_STATE Next=New.DeviceState,Previous=PowerState;
+  if(Next<PowerDeviceD0||Next>PowerDeviceD3)return;
+  PowerState=Next;
+  if(Next==PowerDeviceD0&&Previous!=PowerDeviceD0)Resume();
+ }
+ STDMETHODIMP_(NTSTATUS) QueryPowerChangeState(POWER_STATE)override{return STATUS_SUCCESS;}
+ STDMETHODIMP_(NTSTATUS) QueryDeviceCapabilities(PDEVICE_CAPABILITIES)override{return STATUS_SUCCESS;}
+ void ResumeFailed(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){
+  ResumeStage=Stage;ResumeStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;ResumeLocation=Location;ResumeValue=Value;
+  InterlockedExchange(&PlatformLost,1);InterlockedExchange(&ResumeNotePending,1);
+ }
+ // Power path: read-only platform check, then the AFE register gate and the
+ // AFE-internal power-on (StartDevice's PowerOn) under the IRQ lock. Domain,
+ // bus or bus-clock failures close the gate: no AFE register is touched until
+ // a later D0 passes the check. Any failure refuses streams. I2C (amplifier
+ // profile) and the stopped DL1 registers are restored by the next PAUSE->RUN,
+ // outside the power IRP: no file, registry or bus-driver request here.
+ void Resume(){
+  auto &B=Board;
+  InterlockedExchange(&RestorePending,1);
+  if(!B.Started||!B.Powered||!B.Lease||!B.Mapping.Mapping.VirtualBase)return;
+  T70_AUDIO_PLATFORM_RESULT P={};
+  NTSTATUS S=T70AudioPlatformVerify(&P);
+  if(S!=STATUS_SUCCESS){
+   if(P.Code<T70AudioPlatformApll2Off)InterlockedExchange(&B.Mapping.Mapping.AccessClosed,1);
+   ResumeFailed(T70AudioStageResumePlatform,S,((ULONG)P.Code<<24)|(P.Region<<16)|P.Offset,P.Value);return;
+  }
+  InterlockedExchange(&B.Mapping.Mapping.AccessClosed,0);
+  struct Work {T70_AFE_FORMAT_IO Io;T70_AFE_BRINGUP_RESULT Result;};
+  Work W={{&B.Mapping.Mapping,T70AfeMappedRead32,T70AfeMappedWrite32},{}};
+  S=T70AfeIrqRecoveryExecute(&B.Irq,[](void *V)->NTSTATUS{
+   auto W=static_cast<Work *>(V);W->Result=T70AfePowerOn(&W->Io);return BringupStatus(W->Result);
+  },&W);
+  if(S!=STATUS_SUCCESS){ResumeFailed(T70AudioStageResumeAfePower,S,W.Result.Offset,W.Result.Value);return;}
+  InterlockedExchange(&PlatformLost,0);
+ }
+ // Stream path half of the restore (PASSIVE, PAUSE->RUN before the I2S3
+ // clocks): amplifier profile/stop state, then the current stream's stopped
+ // DL1 registers. Pending is re-armed on failure so the next RUN retries.
+ NTSTATUS Restore(){
+  InterlockedExchange(&RestorePending,0);
+  T70_AUDIO_AMP_RESULT Amp={};
+  NTSTATUS S=T70AudioAmplifiersRestore(Amplifiers,&Amp);
+  if(S!=STATUS_SUCCESS){InterlockedExchange(&RestorePending,1);Note(Amp.Stage,S,Amp.Channel,Amp.Detail);return S;}
+  if(Factory.Stream){
+   S=Factory.Stream->RestoreDl1();
+   if(S!=STATUS_SUCCESS){InterlockedExchange(&RestorePending,1);Note(T70AudioStageSpeaker,S,1,0);return S;}
+  }
+  return STATUS_SUCCESS;
  }
  static NTSTATUS Claim(void *C){auto O=(Runtime *)C;return T70AudioDomainAcquire(&O->Domain,O->Device,O->Pdo);}
  static NTSTATUS Unclaim(void *C){return T70AudioDomainRelease(&((Runtime *)C)->Domain);}
@@ -86,12 +158,17 @@ public:
    PMINIPORTWAVECYCLICSTREAM *OS,PDMACHANNEL *OD,PSERVICEGROUP *OG){
   auto O=(Runtime *)C;return T70AudioExportWrap(&O->Exports,O,S,D,G,OS,OD,OG);
  }
+ // Board AccessReady: runs after the software domain claim, before ANY AFE
+ // mapping. Validates the two I2C connections (no I/O), proves the stock
+ // power/clock/pinmux state read-only, then opens both amplifiers (profile 0
+ // applied when aw882xx_acf.bin is staged, otherwise held powered down).
  static NTSTATUS StartAccessReady(void *C){
   auto O=static_cast<Runtime *>(C);
   auto R=O->Board.Resources;
-  if(!R||R->NumberOfEntriesOfType(CmResourceTypeConnection)!=2)
-   return STATUS_DEVICE_NOT_READY;
-  T70_AW_SPB_RESOURCE Resources[2]={};
+  if(!R||R->NumberOfEntriesOfType(CmResourceTypeConnection)!=2){
+   O->Record(T70AudioStageResources,STATUS_DEVICE_NOT_READY,0,0);return STATUS_DEVICE_NOT_READY;
+  }
+  const CM_PARTIAL_RESOURCE_DESCRIPTOR *Connections[2]={};
   for(unsigned Channel=0;Channel<2;Channel++){
    auto Raw=R->FindUntranslatedEntry(CmResourceTypeConnection,Channel);
    auto Translated=R->FindTranslatedEntry(CmResourceTypeConnection,Channel);
@@ -100,35 +177,117 @@ public:
       Raw->u.Connection.Class!=CM_RESOURCE_CONNECTION_CLASS_SERIAL||
       Raw->u.Connection.Type!=CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C||
       Raw->u.Connection.IdLowPart!=Translated->u.Connection.IdLowPart||
-      Raw->u.Connection.IdHighPart!=Translated->u.Connection.IdHighPart)
-    return STATUS_DEVICE_DATA_ERROR;
-   // AFE0.AMPS declares 0x34, then 0x35. Acquire also checks each ID's address.
-   Resources[Channel]={O->FrameworkDevice,Translated,0x11e01000,
-                       (uint16_t)(0x34+Channel),(uint16_t)Channel};
+      Raw->u.Connection.IdHighPart!=Translated->u.Connection.IdHighPart){
+    O->Record(T70AudioStageResources,STATUS_DEVICE_DATA_ERROR,Channel,0);return STATUS_DEVICE_DATA_ERROR;
+   }
+   // AFE0.AMPS declares 0x34, then 0x35; the target open checks each address.
+   Connections[Channel]=Translated;
   }
-
-  T70_AW_SPB_RESOURCES Amplifiers={};
-  NTSTATUS Status=T70AwSpbResourcesAcquire(&Amplifiers,Resources);
-  if(Status!=STATUS_SUCCESS)return Status;
-  for(unsigned Channel=0;Channel<2;Channel++){
-   USHORT Identity;
-   Status=T70AwSpbIdentify88261(Amplifiers.Target[Channel].Target,&Identity);
-   if(Status!=STATUS_SUCCESS)break;
+  T70_AUDIO_PLATFORM_RESULT Platform={};
+  NTSTATUS S=T70AudioPlatformVerify(&Platform);
+  if(S!=STATUS_SUCCESS){
+   S=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
+   O->Record(T70AudioStagePlatform,S,((ULONG)Platform.Code<<24)|(Platform.Region<<16)|Platform.Offset,Platform.Value);
+   return S;
   }
-  NTSTATUS Close=T70AwSpbResourcesRelease(&Amplifiers);
-  if(Close!=STATUS_SUCCESS)return Close;
-  return Status==STATUS_SUCCESS?AccessReady(C):Status;
+  if(O->Amplifiers)return STATUS_INVALID_DEVICE_STATE;
+  T70_AUDIO_AMP_RESULT Amp={};
+  S=T70AudioAmplifiersOpen(O->Device,O->Pdo,Connections[0],Connections[1],&O->Amplifiers,&Amp);
+  if(S!=STATUS_SUCCESS){
+   O->Amplifiers=nullptr;S=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
+   O->Record(Amp.Stage,S,Amp.Channel,Amp.Detail);return S;
+  }
+  return STATUS_SUCCESS;
  }
- static NTSTATUS AccessReady(void *){
-  // CPU CAS is NOT power/clock/firmware exclusion. No such real board provider
-  // is installed. Fail BEFORE mapping or IRQ setup, not after fake playback.
-  return STATUS_DEVICE_NOT_READY;
+ static void Stall(void *,uint32_t Microseconds){KeStallExecutionProcessor(Microseconds);}
+ static NTSTATUS BringupStatus(const T70_AFE_BRINGUP_RESULT &R){
+  return R.Completed?STATUS_SUCCESS:(R.Status<0?(NTSTATUS)R.Status:STATUS_DEVICE_NOT_READY);
  }
- static NTSTATUS PhysicalTransition(void *){return STATUS_DEVICE_NOT_READY;}
+ // Board PowerOn/PowerOff: AFE-internal clocks and AFE_ON on our own mapping,
+ // only reachable after StartAccessReady proved the external prerequisites.
+ static NTSTATUS PowerOn(void *C,T70_AFE_MAPPED_IO *M){
+  auto O=static_cast<Runtime *>(C);
+  T70_AFE_FORMAT_IO Io={M,T70AfeMappedRead32,T70AfeMappedWrite32};
+  auto R=T70AfePowerOn(&Io);NTSTATUS S=BringupStatus(R);
+  if(S!=STATUS_SUCCESS)O->Record(T70AudioStageAfePower,S,R.Offset,R.Value);
+  return S;
+ }
+ static NTSTATUS PowerOff(void *C,T70_AFE_MAPPED_IO *M){
+  auto O=static_cast<Runtime *>(C);
+  O->SpeakerOn=false; // streams are detached; AFE_ON off also stops I2S3
+  T70_AFE_FORMAT_IO Io={M,T70AfeMappedRead32,T70AfeMappedWrite32};
+  return BringupStatus(T70AfePowerOff(&Io,Stall,nullptr));
+ }
+ // Stream platform contract (WaveCyclicFactory/Stream). All at PASSIVE.
+ static NTSTATUS StreamAccess(void *C){
+  auto O=static_cast<Runtime *>(C);
+  if(!O->Amplifiers||!O->Board.Powered||!O->Board.Lease)return STATUS_DEVICE_NOT_READY;
+  if(InterlockedCompareExchange(&O->PlatformLost,0,0)){
+   // Record the resume failure here, outside the power path.
+   if(InterlockedExchange(&O->ResumeNotePending,0))
+    O->Note(O->ResumeStage,O->ResumeStatus,O->ResumeLocation,O->ResumeValue);
+   return STATUS_DEVICE_NOT_READY;
+  }
+  // Both AW88261 register profiles encode 48 kHz I2S; I2S3 runs from APLL2.
+  if(O->Factory.Rate!=48000||(O->Factory.Channels!=1&&O->Factory.Channels!=2))return STATUS_NOT_SUPPORTED;
+  return STATUS_SUCCESS;
+ }
+ struct SpeakerWork {T70_AFE_FORMAT_IO Io;ULONG Rate;bool Enable;T70_AFE_BRINGUP_RESULT Result;};
+ static NTSTATUS SpeakerAfe(Runtime *O,bool Enable){
+  SpeakerWork W={{&O->Board.Mapping.Mapping,T70AfeMappedRead32,T70AfeMappedWrite32},O->Factory.Rate,Enable,{}};
+  // Serialized with the ISR and refused after an IRQ fault or removal.
+  return T70AfeIrqRecoveryExecute(&O->Board.Irq,[](void *V)->NTSTATUS{
+   auto W=static_cast<SpeakerWork *>(V);
+   W->Result=W->Enable?T70AfeSpeakerEnable(&W->Io,W->Rate):T70AfeSpeakerDisable(&W->Io);
+   return BringupStatus(W->Result);
+  },&W);
+ }
+ static NTSTATUS SpeakerOff(Runtime *O,bool IgnoreAmplifier){
+  if(!O->SpeakerOn)return STATUS_SUCCESS;
+  NTSTATUS A=O->Amplifiers?T70AudioAmplifiersPowerDown(O->Amplifiers):STATUS_SUCCESS;
+  NTSTATUS S=SpeakerAfe(O,false);
+  if(S!=STATUS_SUCCESS)return S;
+  O->SpeakerOn=false;
+  return IgnoreAmplifier?STATUS_SUCCESS:A;
+ }
+ // PAUSE->RUN, before the DL1 memif/IRQ0 start: I2S3 clocks first, because
+ // the amplifiers lock their PLL to BCLK, then amplifier power-up/unmute.
+ static NTSTATUS StreamReady(void *C){
+  auto O=static_cast<Runtime *>(C);
+  NTSTATUS S=StreamAccess(C);if(S!=STATUS_SUCCESS)return S;
+  if(O->SpeakerOn)return STATUS_SUCCESS;
+  if(InterlockedCompareExchange(&O->RestorePending,0,0)){S=O->Restore();if(S!=STATUS_SUCCESS)return S;}
+  S=SpeakerAfe(O,true);
+  if(S!=STATUS_SUCCESS){
+   (void)SpeakerAfe(O,false);
+   O->Note(T70AudioStageSpeaker,S,0,0);return S;
+  }
+  O->SpeakerOn=true;
+  T70_AUDIO_AMP_RESULT Amp={};
+  S=T70AudioAmplifiersPowerUp(O->Amplifiers,&Amp);
+  if(S!=STATUS_SUCCESS){
+   // PowerUp already left both amplifiers down; stop the clocks again.
+   if(SpeakerAfe(O,false)==STATUS_SUCCESS)O->SpeakerOn=false;
+   O->Note(Amp.Stage,S,Amp.Channel,Amp.Detail);return S;
+  }
+  return STATUS_SUCCESS;
+ }
+ static NTSTATUS StreamPrepare(void *C){
+  auto O=static_cast<Runtime *>(C);
+  return O->SpeakerOn?STATUS_DEVICE_NOT_READY:StreamAccess(C);
+ }
+ // After stock DL1 STOP (RUN->PAUSE): mute/power down, then stop I2S3.
+ static NTSTATUS StreamStopped(void *C){return SpeakerOff(static_cast<Runtime *>(C),false);}
+ // Stream close after stock STOP: an amplifier I2C error must not keep the
+ // stream (and the device) from being released once the clocks are off.
+ static NTSTATUS StreamRemove(void *C){return SpeakerOff(static_cast<Runtime *>(C),true);}
 };
 NTSTATUS T70AudioCyclicRelease(T70_AUDIO_CYCLIC_DEVICE *Slot){
  if(!Slot||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  auto O=(Runtime *)Slot->Runtime;if(!O){Slot->CleanupStatus=STATUS_SUCCESS;return STATUS_SUCCESS;}
+ // No PortCls power callback may reach a board that is being closed. Even if
+ // PortCls kept a reference, Resume does nothing once Started is cleared.
+ if(O->PowerRegistered){(void)PcUnregisterAdapterPowerManagement(O->Device);O->PowerRegistered=false;}
  // NewStream may still be preparing a provider object before it publishes
  // any export proxy. Drain that admission before touching Factory/board state.
  NTSTATUS Admission=O->Board.Port.Miniport?O->Board.Port.Miniport->QuiesceCalls():STATUS_SUCCESS;
@@ -144,12 +303,12 @@ NTSTATUS T70AudioCyclicRelease(T70_AUDIO_CYCLIC_DEVICE *Slot){
  if(S!=STATUS_SUCCESS&&NT_SUCCESS(S))S=STATUS_DEVICE_NOT_READY;
  Slot->CleanupStatus=S;
  if(S!=STATUS_SUCCESS)return S; // initial ref and retry handle stay in FDO
- O->ReleaseFramework();
+ O->ReleaseAmplifiers();
  Slot->Runtime=nullptr;O->ReleaseSlot();return STATUS_SUCCESS;
 }
 static bool ActiveRuntime(Runtime *O){
  auto &B=O->Board;
- return B.Started||B.Mapping.Mapping.VirtualBase||B.Lease||B.Irq.Initialized||
+ return B.Started||B.Powered||O->SpeakerOn||B.Mapping.Mapping.VirtualBase||B.Lease||B.Irq.Initialized||
   O->Factory.Stream||O->Factory.Buffer.Channel||O->Factory.Published||
   O->Endpoint.Registered||O->Endpoint.Connected||B.Port.Registered;
 }
@@ -209,7 +368,7 @@ NTSTATUS T70AudioCyclicRemoveUnpublished(T70_AUDIO_CYCLIC_DEVICE *Slot){
  B.DomainHeld=false;
  if(B.Resources){auto R=B.Resources;B.Resources=nullptr;R->Release();}
  if(B.Parent){auto P=B.Parent;B.Parent=nullptr;P->Release();}
- O->ReleaseFramework();
+ O->ReleaseAmplifiers();
  Slot->Runtime=nullptr;Slot->CleanupStatus=STATUS_SUCCESS;O->ReleaseSlot();return STATUS_SUCCESS;
 }
 NTSTATUS T70AudioCyclicStart(T70_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
@@ -222,19 +381,29 @@ NTSTATUS T70AudioCyclicStart(T70_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP
  Runtime *O=nullptr;S=Runtime::Create(D,&O);if(S!=STATUS_SUCCESS)return S;
  Slot->Runtime=O; // transfer the initial ref BEFORE any fallible board step
  O->Device=D;O->Pdo=P;O->Factory.Board=&O->Board;
- O->Factory.Contract={O,Runtime::AccessReady,Runtime::DrainService,
-   Runtime::PhysicalTransition,Runtime::PhysicalTransition,Runtime::PhysicalTransition,
+ O->Factory.Contract={O,Runtime::StreamAccess,Runtime::StreamRemove,
+   Runtime::StreamPrepare,Runtime::StreamReady,Runtime::StreamStopped,
    Runtime::Drain,Runtime::Publish,Runtime::PauseService,Runtime::ResumeService};
  T70_WAVECYCLIC_BOARD_CONTRACT C={O,Runtime::Claim,Runtime::Unclaim,
-   Runtime::DrainService,Runtime::Detach,Runtime::StartAccessReady};
- S=O->PrepareFramework();
- if(S==STATUS_SUCCESS)S=T70WaveCyclicBoardOpen(&O->Board,D,P,I,O,O,R,T70WaveCyclicFactoryProvider(&O->Factory),C);
+   Runtime::DrainService,Runtime::Detach,Runtime::StartAccessReady,
+   Runtime::PowerOn,Runtime::PowerOff};
+ S=T70WaveCyclicBoardOpen(&O->Board,D,P,I,O,O,R,T70WaveCyclicFactoryProvider(&O->Factory),C);
+ if(S!=STATUS_SUCCESS&&!O->Recorded)O->Record(T70AudioStageBoard,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
  if(S==STATUS_SUCCESS){
   S=T70AudioEndpointOpen(&O->Endpoint,D,I,O,R,&O->Board.Port);
-  if(S==STATUS_SUCCESS)return STATUS_SUCCESS; // persistent slot owns runtime
+  if(S==STATUS_SUCCESS){ // slot owns runtime
+   ULONG Value=T70AudioAmplifiersProfiled(O->Amplifiers)?T70_AUDIO_AMP_PROFILE_APPLIED:T70_AUDIO_AMP_PROFILE_ABSENT;
+   // Adapter power callbacks restore the hardware after Fast Startup or
+   // hibernate. A refusal is recorded but does not fail a working Start.
+   NTSTATUS Power=PcRegisterAdapterPowerManagement(static_cast<IAdapterPowerManagement *>(O),D);
+   if(Power==STATUS_SUCCESS)O->PowerRegistered=true;else Value|=T70_AUDIO_START_NO_POWER_RESTORE;
+   O->Record(T70AudioStageStarted,STATUS_SUCCESS,Power==STATUS_SUCCESS?0:(ULONG)Power,Value);
+   return STATUS_SUCCESS;
+  }
+  O->Record(T70AudioStageEndpoint,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
  }
- // Current physical admission cannot succeed. Failed cleanup remains reachable
- // from this FDO slot and can be retried by Start/query-remove/remove.
+ // Failed admission. Cleanup failure remains reachable from this FDO slot and
+ // can be retried by Start/query-remove/remove.
  NTSTATUS Cleanup=T70AudioCyclicRelease(Slot);
  return Cleanup==STATUS_SUCCESS?S:Cleanup;
 }
@@ -292,9 +461,10 @@ NTSTATUS Runtime::Retire(T70_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  if(!Slot||!Token||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  *Token=nullptr;auto O=static_cast<Runtime *>(Slot->Runtime);if(!O)return STATUS_SUCCESS;
  Slot->Removing=true;
- // No SPB target/request is currently owned by this wrapper. Delete it before
- // PortCls can delete the underlying FDO; never defer this to the CPU worker.
- O->ReleaseFramework();
+ if(O->PowerRegistered){(void)PcUnregisterAdapterPowerManagement(O->Device);O->PowerRegistered=false;}
+ // Amplifier targets are children of a framework parent on this FDO. Delete
+ // them before PortCls can delete the FDO; never defer this to the CPU worker.
+ O->ReleaseAmplifiers();
  auto &B=O->Board;
  NTSTATUS Calls=B.Port.Miniport?B.Port.Miniport->QuiesceCalls():STATUS_SUCCESS;
  if(Calls!=STATUS_SUCCESS)Slot->CleanupStatus=Calls;
@@ -308,7 +478,8 @@ NTSTATUS Runtime::Retire(T70_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  // pre-created thread's OS reference remains; no new device reference is taken.
  if(Eligible){
   NTSTATUS S=STATUS_SUCCESS;
-  if(B.Lease){S=T70AfeMappingEnd(&B.Mapping);if(S==STATUS_SUCCESS)B.Lease=false;}
+  if(B.Powered){S=PowerOff(O,&B.Mapping.Mapping);if(S==STATUS_SUCCESS)B.Powered=false;}
+  if(S==STATUS_SUCCESS&&B.Lease){S=T70AfeMappingEnd(&B.Mapping);if(S==STATUS_SUCCESS)B.Lease=false;}
   if(S==STATUS_SUCCESS)S=T70AfeMappingRelease(&B.Mapping);
   if(S==STATUS_SUCCESS&&B.DomainHeld){S=T70AudioDomainRelease(&O->Domain);if(S==STATUS_SUCCESS)B.DomainHeld=false;}
   if(S!=STATUS_SUCCESS){Eligible=false;Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;}

@@ -7,6 +7,7 @@
 #define RUNTIME_WORKER 16u
 #define RUNTIME_INTERRUPTS 32u
 C_ASSERT(FIELD_OFFSET(MALI_RUNTIME,Adapter)==0);
+C_ASSERT(MALI_WDK_PAGE_DEVICE_WROTE==MALI_DDI_PAGE_DEVICE_WROTE && MALI_WDK_PAGE_UNCACHED==MALI_DDI_PAGE_UNCACHED);
 static void RuntimeWake(void *X) {MtkMaliWorkerWake(X);}
 static NTSTATUS RuntimeGate(MALI_RUNTIME *R) {
     return KeWaitForSingleObject(&R->Adapter.Gate,Executive,KernelMode,FALSE,0);
@@ -67,6 +68,11 @@ NTSTATUS MtkMaliRuntimeStart(MALI_RUNTIME *R,MALI_JM *Core,const DXGKRNL_INTERFA
     if(S!=STATUS_SUCCESS)goto Failed;R->Stages|=RUNTIME_PREPARE;
     MALI_RESULT Result=MtkMaliDdiInitialize(&R->Adapter,Core,Config->TimeoutTicks,K,Config->InterruptMessage,&Hooks,Cache);
     if(Result!=MaliOk){S=STATUS_INVALID_PARAMETER;goto Failed;}R->Stages|=RUNTIME_DDI;
+    {
+        MALI_DDI_PAGE_IO PageIo={&R->PageWindows,MtkMaliMemoryMapPage,MtkMaliMemoryUnmapPage};
+        RtlZeroMemory(&R->PageWindows,sizeof(R->PageWindows));
+        S=MtkMaliDdiSetPageIo(&R->Adapter,&PageIo);if(S!=STATUS_SUCCESS)goto Failed;
+    }
     if(Core->ManagedInterrupts) {
         S=MtkMaliDdiConfigureInterruptDomain(&R->Adapter,Config->Interrupts,Config->InterruptCount);
         if(S!=STATUS_SUCCESS)goto Failed;
@@ -84,8 +90,11 @@ NTSTATUS MtkMaliRuntimeStart(MALI_RUNTIME *R,MALI_JM *Core,const DXGKRNL_INTERFA
     S=MtkMaliWorkerStart(&R->Worker,&R->Adapter);if(S!=STATUS_SUCCESS)goto Failed;
     R->Stages|=RUNTIME_WORKER;
     if(Core->ManagedInterrupts) {
-        /* Mark before the call: a failed connect can still own live IRQ state. */
-        R->Stages|=RUNTIME_INTERRUPTS;S=MtkMaliDdiConnectInterrupts(&R->Adapter);if(S!=STATUS_SUCCESS)goto Failed;
+        /* StartDevice must not depend on Dxgkrnl having connected the interrupt
+           yet: only request it here (no DxgkCbSynchronizeExecution, no MMIO).
+           The first post-start worker pump arms the GPU sources. Stop/suspend
+           disconnect is a no-op until then. */
+        R->Stages|=RUNTIME_INTERRUPTS;S=MtkMaliDdiRequestInterrupts(&R->Adapter);if(S!=STATUS_SUCCESS)goto Failed;
     }
     R->StartStatus=STATUS_SUCCESS;return STATUS_SUCCESS;
 Failed:

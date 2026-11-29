@@ -114,14 +114,27 @@ blocked. The slot has no physical write-protect switch. An R1 write-protect
 violation returns STATUS_MEDIA_WRITE_PROTECTED.
 
 `GetCardDetectState` reads card presence from the board's GPIO7 through
-`SDCD` at PASSIVE_LEVEL. The GPIO7 both-edge interrupt in ACPI `_CRS` is separate from the MSDC1
-controller interrupt. The host keeps controller interrupt sources masked, so
-its SDPORT interrupt callback reports the ACPI GPIO event as a card change.
-SDPORT then queries `SDCD` at PASSIVE_LEVEL. Removal marks active requests
-as removed, stops further commands, and advertises write protection until a
-full host reset confirms the card returned. An ACPI-backed both-edge event in
-the SDPORT callback and reinsert-after-reset flow pass the ARM64 mock. OS
-interrupt routing and re-enumeration still need runtime observation.
+`SDCD` at PASSIVE_LEVEL. The `SDC1` `_CRS` has the GPIO7 both-edge `GpioInt`
+but no `GpioIo`: inbox `sdport.sys` reads a `GpioIo` card-detect pin itself
+and treats a low level as present, while T70 GPIO7 is active high. Without
+the `GpioIo`, SDPORT asks the miniport through `GetCardDetectState` at start
+and from its card-detect work item. SDPORT connects the `GpioInt` to its own
+ISR, which never calls the miniport, and arms it only while the host is
+powered down (D3); in D0 it keeps the line inactive. The miniport interrupt
+callback runs only for the MSDC1 line (GSIV 167). The host polls with
+`MSDC_INTEN` zero, so the callback returns FALSE unless a source left enabled
+by firmware is asserted; it then masks and clears that source as stock
+`msdc_irq` does. It touches MSDC1 only while `SCOP(0)` holds the bus clock open.
+
+A card removed while the host is in D0 is not signalled. Its requests fail by
+the hardware or software timeout, and the host reset that SDPORT issues after
+a failure samples `SDCD` again. Removal marks active requests as removed,
+stops further commands, and advertises write protection; later requests fail
+at once with no media until a host reset finds the card again. When SDPORT
+next powers the idle host down, the armed `GpioInt` lets it query the slot.
+All of these paths are bounded; none waits at DISPATCH_LEVEL. The ARM64 mock
+covers the controller callback, removal during I/O and reinsertion after a
+reset. OS interrupt routing and re-enumeration still need runtime observation.
 
 It currently reports up to four-bit, 3.3 V operation using the 26 MHz
 oscillator. SDPORT's save and restore callbacks pause the card clock and

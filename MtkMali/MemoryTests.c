@@ -20,17 +20,33 @@ static PMDL TestAllocate(PHYSICAL_ADDRESS Low, PHYSICAL_ADDRESS High, PHYSICAL_A
     Backing.Pages[1]=0x67890;
     return &Backing.Mdl;
 }
+static MALI_WDK_PAGE_IO Windows;
+__declspec(align(4096)) static unsigned char WindowData[2][4096];
+static unsigned WindowMaps, WindowUnmaps, WindowCached, WindowFail, WindowCleans, WindowInvalidates;
+static int IsWindow(PMDL Mdl) { return Mdl==&Windows.Window[0].Mdl || Mdl==&Windows.Window[1].Mdl; }
 static void *TestMap(PMDL Mdl, KPROCESSOR_MODE Mode, MEMORY_CACHING_TYPE Cache,
                      PVOID Address, ULONG Bugcheck, ULONG Priority) {
+    if(IsWindow(Mdl)) {
+        /* One OS page described for the mapping only: locked flag, one PFN. */
+        CHECK(Mode==KernelMode && !Address && !Bugcheck && Priority==(NormalPagePriority|MdlMappingNoExecute));
+        CHECK((Mdl->MdlFlags&MDL_PAGES_LOCKED) && Mdl->ByteCount==4096 && !Mdl->ByteOffset && MmGetMdlPfnArray(Mdl)[0]);
+        CHECK(Cache==MmCached || Cache==MmNonCached);
+        ++WindowMaps;WindowCached+=Cache==MmCached?1u:0u;
+        if(WindowFail) return 0;
+        return WindowData[Mdl==&Windows.Window[1].Mdl];
+    }
     ++Maps;
     CHECK(Mdl==&Backing.Mdl && Mode==KernelMode && Cache==MmNonCached && !Address && !Bugcheck);
     CHECK(Priority==(NormalPagePriority|MdlMappingNoExecute));
     return FailureMode==6 ? 0 : FailureMode==7 ? Data+1 : Data;
 }
-static void TestUnmap(void *Cpu, PMDL Mdl) { ++Unmaps; CHECK((Cpu==Data || Cpu==Data+1) && Mdl==&Backing.Mdl); }
+static void TestUnmap(void *Cpu, PMDL Mdl) {
+    if(IsWindow(Mdl)) { CHECK(Cpu==WindowData[Mdl==&Windows.Window[1].Mdl]); ++WindowUnmaps; return; }
+    ++Unmaps; CHECK((Cpu==Data || Cpu==Data+1) && Mdl==&Backing.Mdl); }
 static void TestFreePages(PMDL Mdl) { ++PageFrees; CHECK(Mdl==&Backing.Mdl); }
 static void TestFreePool(void *Mdl) { ++PoolFrees; CHECK(Mdl==&Backing.Mdl); }
 static void TestFlush(PMDL Mdl, BOOLEAN Read, BOOLEAN Dma) {
+    if(IsWindow(Mdl)) { CHECK(Dma); if(Read) ++WindowInvalidates; else ++WindowCleans; return; }
     ++Flushes; Reads+=Read ? 1u : 0u; CHECK(Mdl!=0 && Dma);
 }
 #define KeGetCurrentIrql() Irql
@@ -192,8 +208,34 @@ static void SubmitUnwind(void) {
     CHECK(MtkMaliMemoryRetire(&B,&Events[0])==MaliOk && !A.Pins && !B.Pins);
     CHECK(MtkMaliMemoryRelease(&A)==MaliOk);
 }
+/* Paging windows: two at once, cache maintenance by direction and mode. */
+static void PageWindows(void) {
+    void *A=0, *B=0, *C=0; unsigned F=Flushes;
+    CHECK(MtkMaliMemoryMapPage(&Windows, 0x50001000, 0, &A)==STATUS_SUCCESS && A==WindowData[0]);
+    CHECK(MmGetMdlPfnArray(&Windows.Window[0].Mdl)[0]==0x50001 && Windows.Window[0].Cached && !WindowInvalidates);
+    CHECK(MtkMaliMemoryMapPage(&Windows, 0x50002000, MALI_WDK_PAGE_DEVICE_WROTE, &B)==STATUS_SUCCESS && B==WindowData[1]);
+    CHECK(WindowInvalidates==1 && WindowCached==2);
+    CHECK(MtkMaliMemoryMapPage(&Windows, 0x50003000, 0, &C)==STATUS_DEVICE_BUSY && !C);
+    MtkMaliMemoryUnmapPage(&Windows, B, FALSE); CHECK(WindowUnmaps==1 && !WindowCleans && !Windows.Window[1].Cpu);
+    MtkMaliMemoryUnmapPage(&Windows, A, TRUE); CHECK(WindowUnmaps==2 && WindowCleans==1 && !Windows.Window[0].Cpu);
+    MtkMaliMemoryUnmapPage(&Windows, A, TRUE); CHECK(WindowUnmaps==2 && WindowCleans==1);
+    /* Uncached: no cache maintenance at either end. */
+    CHECK(MtkMaliMemoryMapPage(&Windows, 0x50004000, MALI_WDK_PAGE_UNCACHED|MALI_WDK_PAGE_DEVICE_WROTE, &A)==STATUS_SUCCESS);
+    CHECK(!Windows.Window[0].Cached && WindowCached==2 && WindowInvalidates==1);
+    MtkMaliMemoryUnmapPage(&Windows, A, TRUE); CHECK(WindowCleans==1 && WindowUnmaps==3);
+    CHECK(MtkMaliMemoryMapPage(&Windows, 0, 0, &A)==STATUS_INVALID_PARAMETER);
+    CHECK(MtkMaliMemoryMapPage(&Windows, 0x50001001, 0, &A)==STATUS_INVALID_PARAMETER);
+    CHECK(MtkMaliMemoryMapPage(&Windows, MALI_JM_PA_LIMIT, 0, &A)==STATUS_INVALID_PARAMETER);
+    CHECK(MtkMaliMemoryMapPage(&Windows, 0x50001000, 4, &A)==STATUS_INVALID_PARAMETER);
+    CHECK(MtkMaliMemoryMapPage(0, 0x50001000, 0, &A)==STATUS_INVALID_PARAMETER);
+    CHECK(MtkMaliMemoryMapPage(&Windows, 0x50001000, 0, 0)==STATUS_INVALID_PARAMETER);
+    Irql=DISPATCH_LEVEL; CHECK(MtkMaliMemoryMapPage(&Windows, 0x50001000, 0, &A)==STATUS_INVALID_PARAMETER); Irql=PASSIVE_LEVEL;
+    WindowFail=1; C=0; CHECK(MtkMaliMemoryMapPage(&Windows, 0x50001000, 0, &C)==STATUS_INSUFFICIENT_RESOURCES && !C);
+    CHECK(!Windows.Window[0].Cpu && !Windows.Window[1].Cpu); WindowFail=0;
+    CHECK(Flushes==F);
+}
 int TestMain(void) {
     for(size_t I=0; I<sizeof(Data); I++) Data[I]=0xaa;
-    IrqlAndArguments(); AllocationFailures(); Lifetime(); TableUpdate(); SubmitUnwind();
+    IrqlAndArguments(); AllocationFailures(); Lifetime(); TableUpdate(); SubmitUnwind(); PageWindows();
     return (int)FirstFailure;
 }

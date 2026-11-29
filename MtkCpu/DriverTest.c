@@ -310,6 +310,53 @@ static VOID TestPpm(VOID) {
           Perf.NominalPerformance == CPU_PPM_EARLY_HIGH_BIG &&
           Perf.LowestNonlinearPerformance == CPU_PPM_EARLY_LOW_BIG &&
           Perf.LowestPerformance == CPU_PPM_EARLY_LOW_BIG);
+    {
+        /* Before CPFM starts, perf notifications still get valid answers. */
+        PEP_PPM_PERF_CONSTRAINTS Constraints = {0x55, 0x55};
+        PEP_PPM_PERF_SET EarlySet = {CPU_PPM_EARLY_LOW_BIG, CPU_PPM_EARLY_HIGH_BIG,
+            CPU_PPM_EARLY_HIGH_BIG, 0, 0};
+        ULONG BeforeReads = Reads, BeforeWritesEarly = Writes;
+        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_CONSTRAINTS, &Constraints));
+        CHECK(Constraints.GuaranteedPerformanceLimit == 0 && Constraints.LimitReasons == 0);
+        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &EarlySet));
+        CHECK(Reads == BeforeReads && Writes == BeforeWritesEarly);
+    }
+    {
+        /* Any-IRQL/interrupts-disabled notifications never take CpuPpmLock. */
+        PEP_PPM_IDLE_EXECUTE Execute = {STATUS_SUCCESS, 0, 0};
+        PEP_PPM_TEST_IDLE_STATE TestIdle = {0, 0, 0};
+        PEP_PPM_IS_PROCESSOR_HALTED Halted = {TRUE};
+        PEP_PPM_INITIATE_WAKE Wake = {FALSE};
+        PEP_PPM_IDLE_COMPLETE IdleComplete = {0};
+        ULONG Residency[4] = {0x11, 0x22, 0x33, 0x44};
+        ULONG BeforeLocks = SpinLockCalls, BeforeReads = Reads;
+        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_IDLE_EXECUTE, &Execute) &&
+              Execute.Status == STATUS_NOT_SUPPORTED);
+        Execute.Status = STATUS_SUCCESS;
+        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE, &Execute) &&
+              Execute.Status == STATUS_NOT_SUPPORTED);
+        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_TEST_IDLE_STATE, &TestIdle) &&
+              TestIdle.VetoReason == CPU_PPM_IDLE_VETO);
+        CHECK(CpuPpmNotify(NULL, PEP_NOTIFY_PPM_IS_PROCESSOR_HALTED, &Halted) && !Halted.Halted);
+        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_INITIATE_WAKE, &Wake) &&
+              Wake.NeedInterruptForCompletion);
+        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_IDLE_COMPLETE, &IdleComplete));
+        CHECK(!CpuPpmNotify(NULL, PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE_RESIDENCIES, Residency));
+        CHECK(Residency[0] == 0x11 && Residency[3] == 0x44);
+        CHECK(SpinLockCalls == BeforeLocks && Reads == BeforeReads);
+    }
+    {
+        /* A required component idle-state notification completes in place for
+         * an accepted processor and is refused for any other handle. */
+        PEP_NOTIFY_COMPONENT_IDLE_STATE Idle = {Register.DeviceHandle, 0, 1, FALSE, FALSE};
+        PEP_NOTIFY_COMPONENT_IDLE_STATE Foreign = {(PEPHANDLE)&Idle, 0, 1, FALSE, FALSE};
+        ULONG BeforeReads = Reads, BeforeWritesIdle = Writes;
+        CHECK(CpuDpmNotify(PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE, &Idle) && Idle.Completed);
+        Idle.DriverNotified = TRUE; Idle.IdleState = 0; Idle.Completed = FALSE;
+        CHECK(CpuDpmNotify(PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE, &Idle) && Idle.Completed);
+        CHECK(!CpuDpmNotify(PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE, &Foreign) && !Foreign.Completed);
+        CHECK(Reads == BeforeReads && Writes == BeforeWritesIdle && WorkerRequests == 0);
+    }
     CpuPpmKernelInformation.RequestWorker = TestRequestWorker;
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
     CHECK(WorkerRequests == 0);
@@ -328,10 +375,22 @@ static VOID TestPpm(VOID) {
           Work.WorkInformation->PowerControl.InBuffer == NULL &&
           Work.WorkInformation->PowerControl.OutBuffer == NULL);
     WorkComplete.DeviceHandle = Register.DeviceHandle;
-    WorkComplete.PowerControlCode = &CpuPpmPerfConstraintChange;
     WorkComplete.RequestContext = Work.WorkInformation->PowerControl.RequestContext;
     WorkComplete.Status = STATUS_SUCCESS;
-    CHECK(CpuDpmNotify(PEP_DPM_POWER_CONTROL_COMPLETE, &WorkComplete));
+    {
+        GUID Other = CpuPpmPerfConstraintChange;
+        Other.Data1 ^= 1;
+        WorkComplete.PowerControlCode = &Other;
+        CHECK(!CpuDpmNotify(PEP_DPM_POWER_CONTROL_COMPLETE, &WorkComplete));
+        WorkComplete.PowerControlCode = NULL;
+        CHECK(!CpuDpmNotify(PEP_DPM_POWER_CONTROL_COMPLETE, &WorkComplete));
+    }
+    {
+        /* PoFx may return a copy of the GUID rather than the PEP's pointer. */
+        GUID Copy = CpuPpmPerfConstraintChange;
+        WorkComplete.PowerControlCode = &Copy;
+        CHECK(CpuDpmNotify(PEP_DPM_POWER_CONTROL_COMPLETE, &WorkComplete));
+    }
     CHECK(WorkerRequests == 1);
     CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps));
     CHECK(Caps.PerformanceStatesSupported && !Caps.DiscretePerformanceStateCount);
@@ -350,18 +409,18 @@ static VOID TestPpm(VOID) {
     CHECK(Writes == BeforeWrites + 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
     Set.MinimumPerformance = Perf.HighestPerformance + 1;
     BeforeWrites = Writes;
-    CHECK(!CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
+    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
     CHECK(Writes == BeforeWrites);
     Set.MinimumPerformance = Perf.LowestPerformance;
     Set.PerformanceTolerance = Perf.HighestPerformance + 1;
     BeforeWrites = Writes;
-    CHECK(!CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
+    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
     CHECK(Writes == BeforeWrites &&
         Registers[1][CPU_PERFORMANCE / 4] == 0);
     Set.PerformanceTolerance = 0;
     Set.MinimumPerformance = Perf.LowestPerformance + 1;
     Set.MaximumPerformance = Perf.HighestPerformance - 1;
-    CHECK(!CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
+    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
     CHECK(Writes == BeforeWrites);
     Set.MinimumPerformance = 0;
     CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
@@ -377,6 +436,56 @@ static VOID TestPpm(VOID) {
     CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
 }
 
+static ULONG ControlAllocs, ControlCreates, ControlFrees, ControlFinishes;
+static BOOLEAN ControlAllocFails;
+static NTSTATUS ControlCreateStatus;
+#define TEST_DRIVER ((WDFDRIVER)(ULONG_PTR)0x105)
+#define TEST_INIT ((PWDFDEVICE_INIT)(ULONG_PTR)0x106)
+#define TEST_CONTROL ((WDFDEVICE)(ULONG_PTR)0x107)
+static PWDFDEVICE_INIT TestControlInit(PWDF_DRIVER_GLOBALS Globals, WDFDRIVER Driver, CONST UNICODE_STRING *Sddl) {
+    UNREFERENCED_PARAMETER(Globals);
+    ++ControlAllocs;
+    CHECK(Driver == TEST_DRIVER && Sddl == &CpuResidentSddl && Sddl->Length == 3 * sizeof(WCHAR));
+    return ControlAllocFails ? NULL : TEST_INIT;
+}
+static NTSTATUS TestDeviceCreate(PWDF_DRIVER_GLOBALS Globals, PWDFDEVICE_INIT *Init, PWDF_OBJECT_ATTRIBUTES Attributes, WDFDEVICE *Created) {
+    UNREFERENCED_PARAMETER(Globals);
+    ++ControlCreates;
+    CHECK(Init && *Init == TEST_INIT && Attributes == WDF_NO_OBJECT_ATTRIBUTES && Created);
+    if (!NT_SUCCESS(ControlCreateStatus)) return ControlCreateStatus;
+    *Init = NULL;
+    *Created = TEST_CONTROL;
+    return STATUS_SUCCESS;
+}
+static VOID TestInitFree(PWDF_DRIVER_GLOBALS Globals, PWDFDEVICE_INIT Init) {
+    UNREFERENCED_PARAMETER(Globals);
+    ++ControlFrees;
+    CHECK(Init == TEST_INIT);
+}
+static VOID TestControlFinish(PWDF_DRIVER_GLOBALS Globals, WDFDEVICE Control) {
+    UNREFERENCED_PARAMETER(Globals);
+    ++ControlFinishes;
+    CHECK(Control == TEST_CONTROL);
+}
+/* The PEP image must never unload: a control device keeps it resident, and a
+ * failure to create one is reported before any PEP is registered. */
+static VOID TestResident(VOID) {
+    TestWdf[WdfControlDeviceInitAllocateTableIndex] = (WDFFUNC)TestControlInit;
+    TestWdf[WdfDeviceCreateTableIndex] = (WDFFUNC)TestDeviceCreate;
+    TestWdf[WdfDeviceInitFreeTableIndex] = (WDFFUNC)TestInitFree;
+    TestWdf[WdfControlFinishInitializingTableIndex] = (WDFFUNC)TestControlFinish;
+    CHECK(CpuKeepResident(TEST_DRIVER) == STATUS_SUCCESS);
+    CHECK(ControlAllocs == 1 && ControlCreates == 1 && !ControlFrees && ControlFinishes == 1);
+    ControlAllocFails = TRUE;
+    CHECK(CpuKeepResident(TEST_DRIVER) == STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(ControlAllocs == 2 && ControlCreates == 1 && !ControlFrees && ControlFinishes == 1);
+    ControlAllocFails = FALSE;
+    ControlCreateStatus = STATUS_INSUFFICIENT_RESOURCES;
+    CHECK(CpuKeepResident(TEST_DRIVER) == STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(ControlAllocs == 3 && ControlCreates == 2 && ControlFrees == 1 && ControlFinishes == 1);
+    ControlCreateStatus = STATUS_SUCCESS;
+}
+
 int TestMain(VOID) {
     TestInitializeSpinLock(&CpuPpmLock);
     CpuInitializePpm();
@@ -387,6 +496,7 @@ int TestMain(VOID) {
     TestWdf[WdfRequestRetrieveInputBufferTableIndex] = (WDFFUNC)TestInput;
     TestWdf[WdfRequestRetrieveOutputBufferTableIndex] = (WDFFUNC)TestOutput;
     TestWdf[WdfRequestCompleteWithInformationTableIndex] = (WDFFUNC)TestComplete;
+    TestResident();
 
     for (ULONG Index = 0; Index < ARRAYSIZE(CpuResources); ++Index) {
         ResetFixture();
@@ -397,6 +507,10 @@ int TestMain(VOID) {
         Descriptors[0][Index].Flags ^= CM_RESOURCE_MEMORY_READ_ONLY;
         CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR);
         CHECK(!Maps && !Reads);
+        ResetFixture();
+        Descriptors[1][Index].Flags |= CM_RESOURCE_MEMORY_PREFETCHABLE;
+        CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS && !Reads);
+        CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
         ResetFixture();
         MapFailure = Index + 1;
         CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_INSUFFICIENT_RESOURCES);

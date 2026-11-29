@@ -838,15 +838,17 @@ not an existing catalog. Keep one explicitly selected package output directory;
 do not mix old catalogs or binaries with a newly linked image. Staging must not
 modify this source INF or overwrite an existing package.
 
-Stage one package from a successful, current official-header build report:
+Build and stage in one step (see "Build with Windows/Toolchain" below), or
+stage again from an existing, current `build.py` report:
 
 ```sh
 python3 Windows/MtkAudio/stage-audio-package.py \
-  --report /path/to/audio-wdk-output/report.json \
-  --output /path/to/new-audio-package
+  --report Windows/Build/mtkaudio-20261126/report.json \
+  --output Windows/Build/mtkaudio-20261126-acf [--stock-acf /path/to/aw882xx_acf.bin]
 ```
 
-The destination must not already exist. Staging checks the current production
+The destination must not already exist and must be outside the repository or
+in a git-ignored path (`Build/`). Staging checks the current production
 source/header set and hashes against the report, plus the linked image hash and
 bounded ARM64 PE/INF structure. Its standalone synthetic regression is
 `python3 Windows/MtkAudio/stage-audio-package-test.py`. This is not an official
@@ -1055,3 +1057,146 @@ injection, repeated starts, query/remove and retirement paths, and balanced
 framework create/delete counts. This uses host mocks, not the official WDK,
 Windows loading, SPB target acquisition or playback validation. The Linux command
 route was unavailable; no new official WDK build is claimed.
+
+## Hardware bring-up (2026-11-26): Start, DL1 playback path
+
+`AccessReady` is no longer sealed. StartDevice now runs, in order (any failure
+fails Start with Code 10, releases what was acquired, and records the stage):
+
+1. I2C resources: both `AFE0.AMPS` connections validated (no I/O).
+2. `T70AudioPlatformVerify` (`AudioPlatform.c`, `AudioPlatformMap.c`): maps the
+   SPM, INFRACFG_AO, TOPCKGEN, APMIXEDSYS and GPIO pages `PAGE_READONLY` and
+   checks the state the stock drivers would have produced: audio MTCMOS on
+   (`mtk-scpsys-mt6789.c`: PWR_STATUS/2ND bit 22, AUDIO_PWR_CON 0x358, SRAM
+   pdn/ack, INFRA bus-protect 0x710 bit 4), `ifrao_audio`/`ifrao_audio26m`
+   ungated (`clk_mt6789_bus.c`), `audio_sel`=26M and `aud_intbus_sel` ungated,
+   APLL2 enabled at 196.608 MHz, `aud_2_sel`=apll2 and `aud_engen2_sel`=apll2_d8
+   (`clk-mt6789.c`, `mt6789-afe-clk.c` enable_clock/apll2_mux_setting), and
+   GPIO50/51/52 in I2S3 function 2 (`mt6789-pinctrl.dtsi` aud_gpio_i2s3_on).
+   These blocks belong to MtkMali (SoC provider) and MtkGpio, and neither exposes
+   audio writes, so nothing is written there. No AFE register is touched first.
+3. `T70AudioAmplifiersOpen` (`AudioAmplifiers.c`): framework parent, both
+   Resource Hub targets, AW88261 ID check, optional `aw882xx_acf.bin` read
+   from the driver package directory (as MtkConn reads its ROMs), register
+   profile 0 applied to both amplifiers by `AwStart.c` (stock record loop and
+   SYSCTRL/TX policies; VSNTM1 0x50 left at its factory value). They stay
+   powered down. Without the file see "Optional ACF" below.
+4. Board `PowerOn` (`AfeBringup.c`): CLK_AFE, runtime-resume registers, AFE_ON
+   with readback, IRQ0 routed to AP (`set_afe_dl_irq_target(0)`), then the
+   existing PortCls/IRQ path connects GSIV 266.
+
+Per stream (48 kHz S16, mono/stereo; other rates are refused): RUN enables the
+PLAYBACK1_TO_I2S3 mixer bits, I2S3 (32-bit, I2S, rate code 10, low-jitter on
+APLL2 as the stock DAPM supplies) under the IRQ executor, then powers the
+amplifiers up (pwd off, PLL lock on SYSST 0x11, amppd off, SYSST 0x0211, unmute)
+before the existing DL1 memif/IRQ0 start. PAUSE/close reverse it. Board close
+runs the stock runtime-suspend sequence (bounded 20 ms DAC_MON poll) before the
+mapping is released.
+
+Power restore (Fast Startup/hibernate, 0.3.0.1): Start registers the runtime
+as the PortCls `IAdapterPowerManagement` (refusal sets bit 0x100 in the Started
+record value; Start still succeeds). Fast Startup and hibernate resume reset
+the SoC, so a D0 entered from D1-D3 re-runs, in the power path, only
+register-level work: the read-only `T70AudioPlatformVerify`, then the AFE
+`PowerOn` under the IRQ executor. If the domain/bus/bus-clock rules fail, the
+mapping's access gate (`T70_AFE_MAPPED_IO.AccessClosed`) makes every AFE
+register callback fail with DEVICE_NOT_READY before any access, until a later
+D0 passes; any failure refuses streams and the next stream attempt records
+stage 12 (platform) or 13 (AFE power-on). The amplifier profile (re-applied
+from the copy of `aw882xx_acf.bin` kept since Start, no file I/O) and the
+current stream's stopped DL1 registers (`T70WaveCyclicStream::RestoreDl1`) are
+restored by the next PAUSE->RUN, before the I2S3 clocks; no I2C, file or
+registry access happens inside the power IRP. Not hardware-tested.
+
+Not reproduced: the ATF audio SMCs (INIT and DRAM request), the MCLK divider
+(no MCK pin in the I2S3 pin group; topckgen is not ours), INFRA DCM, and the
+amplifier TX feedback/monitor. If firmware leaves the audio domain or clocks
+off, Start fails at stage 2; a provider owning SPM/INFRACFG/TOPCKGEN/APMIXEDSYS
+(and GPIO pinmux) must then power them as stock scpsys/clock code does.
+
+Staging: `aw882xx_acf.bin` (SHA256 `4bb53041...967385bd5`) is a stock vendor
+blob and is not committed. It is optional (next section). With
+`--stock-acf <file>` staging checks the hash, places it next to `MtkAudio.sys`
+and uncomments the INF's two `;optional-acf` lines in the staged copy so the
+driver store receives it; without it the package is INF + SYS only.
+
+## Optional ACF (2026-11-26)
+
+Decision: register profile 0 is required for sound, so the file stays
+optional rather than being replaced by defaults.
+
+- Awinic's own AW88261 driver (kernel-reference `sound/soc/codecs/aw88261.c`,
+  the mainline driver Awinic wrote) cannot play without its ACF: codec probe
+  fails when `request_firmware` fails (`aw88261_codec_probe` ->
+  `aw88261_request_firmware_file`), and `aw88261_start` returns without
+  powering the amplifier unless `fw_status == AW88261_DEV_FW_OK`.
+- Its DAI has no `hw_params`/`set_fmt` ops and the regmap has no defaults: after
+  the 0x55aa soft reset, I2S mode, data width, rate and the input channel come
+  only from the profile's register bin. On T70 those differ per amplifier
+  (0x06 = 0x04e8 left / 0x08e8 right, 32-bit I2S; BOARD-AUDIO-ROUTE-EVIDENCE.md),
+  as do the gain/boost records. No power-on register reference is in the repo.
+- The stock T70 `snd-soc-aw882xx.ko` is Awinic's vendor variant of the same
+  design (ACF parse/CRC at 0x5f88/0x781c, record loop at 0xf9a4); its
+  no-firmware branch was not re-read for this change.
+
+Behaviour: without `aw882xx_acf.bin` in the driver directory,
+`T70AudioAmplifiersOpen` still identifies both amplifiers, applies only the
+stock stop sequence (mute, amppd, pwd; the end state of `aw88261_dev_init`)
+and returns success; `T70AudioAmplifiersPowerUp` then succeeds without I/O,
+so streams run (DL1, I2S3, IRQ0, positions) with silent speakers. Start
+records `T70StartStage=0`, `T70StartValue=1`. With the file, profile 0 is
+applied as before (`T70StartValue=0`). A present but invalid file, or any
+other open error, still fails Start at stage 5.
+
+Stock location: `vendor_a_firmware/` holds the vendor_a EROFS `/firmware`
+files (`Platforms/Teclast/t70proPkg/Linux/prepare-stock-firmware.py`,
+`source_path` `/firmware/<name>`), so on Android the file is
+`/vendor/firmware/aw882xx_acf.bin`. The kernel finds it there by name through
+`firmware_class.path=/vendor/firmware` (MT6789 reference bootargs,
+kernel-reference `mindone/dts/mindone.dts`; multi-path `fw_path_para` in
+`drivers/base/firmware_loader/main.c`) or the ueventd user-helper fallback
+(`CONFIG_FW_LOADER_USER_HELPER=y`). Mainline requests `aw88261_acf.bin`
+instead, which is why the Linux DKMS path uses that name.
+
+## Build with Windows/Toolchain (2026-11-26)
+
+`build.py` compiles all production units with clang-cl `/W4 /WX` against the
+pinned WDK/SDK 10.0.26100 and KMDF 1.33 (`Windows/prepare-toolchain.py`),
+links with lld-link (`/driver:wdm /subsystem:native,10.00`, entry
+`FxDriverEntry`, `/tsaware:no`) and stages `OUTPUT/package`. It takes the
+shared build lock (`Resources/Scripts/with-build-lock`):
+
+```sh
+python3 Windows/MtkAudio/build.py --output-dir Windows/Build/mtkaudio-20261126 \
+  [--stock-acf /path/to/aw882xx_acf.bin]
+```
+
+- KMDF: headers, `wdfdriverentry.lib`/`wdfldr.lib` and
+  `KMDF_VERSION_MINOR`/`KMDF_MINIMUM_VERSION_REQUIRED` are all 1.33, the INF
+  says `KmdfLibraryVersion=1.33` (build and staging both check this) and the
+  linked `WdfMinimumVersionRequired` is 33.
+- C++ units no longer include `wdf.h` (`WdfHandles.h`): in WDK 10.0.26100
+  `wdfdevice.h` forward-declares `enum _WDF_REQUEST_TYPE : int` for C++ but
+  `wdfrequest.h` defines it without the fixed type, which clang rejects even
+  with `-fms-compatibility` (WDK 10.0.28000 fixed `wdfrequest.h`). They only
+  need the handle types, declared with the same `DECLARE_HANDLE`.
+- `WaveRtFormat.c` builds its GUIDs with `T70_KS_GUID` (`KsGuid.h`), which
+  braces the WDK's flat `STATIC_KSDATAFORMAT_*` lists for `-Wmissing-braces`.
+- Libraries used (each supplies symbols): portcls, ntoskrnl, hal,
+  volatileaccessk, bufferoverflowfastfailk, wdfdriverentry, wdfldr. No `ks.lib`,
+  `ksguid.lib` or `stdunk.lib` symbol is referenced. PE imports: portcls.sys,
+  ntoskrnl.exe, HAL.dll, WDFLDR.SYS only (checked with `llvm-readobj --coff-imports`).
+
+`check-wdk-components.py`/`check-kmdf-compat.py` are the earlier audit against
+the private WDK 10.0.28000 cache (KMDF 1.35 headers, 1.33 floor) and are not
+part of this build.
+
+Diagnosis without a debugger: `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\
+ACPI\HANA6793\0\Device Parameters"` shows `T70StartStage/Status/Location/Value`
+(encoding in `AudioDiagnostic.c`; stage 0 with status 0 means started).
+
+Host tests: `AudioPlatformTest` (every single-bit flip of every checked
+register, APLL rate bounds, read failures), `AfeBringupTest`, `AwStartTest`
+(exhaustive record transforms, power sequences, every failure point),
+`AudioHardwareTest` (real amplifier/platform/diagnostic code on fake OS edges),
+plus the updated `WaveCyclicBoardTest` and `AudioDriverTest`.

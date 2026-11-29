@@ -70,6 +70,15 @@ public:
  // unknown FIFO/codec delay is NOT asserted to be zero or calibrated.
  NTSTATUS BindPositionExecutor(NTSTATUS (*)(void *,NTSTATUS (*)(void *),void *),void *);
  NTSTATUS RequestStartDl1(NTSTATUS (*Ready)(void *),void *,T70_AFE_START_RESULT *);
+ // Adapter D0 after a possible power loss (registers back at reset values).
+ // Re-executes the STOP->ACQUIRE register subset (address/format, prefetch)
+ // of the current plan through the bound executor, for a stopped DL1 only:
+ // ACQUIRE/PAUSE before the next start. No state, position or start change.
+ // STOP and unconfigured/unbound streams have nothing programmed (success, no
+ // I/O); RUN, a pending pause or a faulted stream are refused (NOT_READY).
+ // PASSIVE; may be called from the bound Ready provider during PAUSE->RUN
+ // (before the start transaction), the only supported reentry.
+ NTSTATUS RestoreDl1();
  STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID,void **) override;
  STDMETHODIMP_(ULONG) AddRef() override;
  STDMETHODIMP_(ULONG) Release() override;

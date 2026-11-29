@@ -386,7 +386,8 @@ private:
 
     // Set the given source mode on the given path
     NTSTATUS SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_MODE* pSourceMode,
-                                  CONST D3DKMDT_VIDPN_PRESENT_PATH* pPath);
+                                  CONST D3DKMDT_VIDPN_PRESENT_PATH* pPath,
+                                  BOOLEAN PathPoweredOn);
 
 
     // Add the current mode to the given monitor source mode set

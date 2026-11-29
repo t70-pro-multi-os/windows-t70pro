@@ -39,4 +39,16 @@ MALI_RESULT MtkMaliMemoryRelease(MALI_WDK_MEMORY *Memory);
    required before reuse; this call performs real MDL CPU cache maintenance. */
 MALI_RESULT MtkMaliMemoryUpdateTable(MALI_WDK_MEMORY *Memory, MALI_WDDM_BRIDGE *Bridge,
                                    const DXGKARG_BUILDPAGINGBUFFER *Build);
+/* Two one-page CPU windows onto OS-owned, resident system pages, for the
+   paging operations the KMD performs on the CPU (Ddi.h MALI_DDI_PAGE_IO).
+   PASSIVE, caller-serialized; parent-owned nonpaged storage, zero to start.
+   The MDL only describes the page for the mapping; the OS keeps owning and
+   locking it. DEVICE_WROTE invalidates CPU caches before reads; UNCACHED maps
+   noncached; Unmap with CpuWrote cleans a cached window to the PoC. */
+#define MALI_WDK_PAGE_DEVICE_WROTE 1u
+#define MALI_WDK_PAGE_UNCACHED 2u
+typedef struct { MDL Mdl; PFN_NUMBER Pfn; void *Cpu; uint32_t Cached; } MALI_WDK_PAGE_WINDOW;
+typedef struct { MALI_WDK_PAGE_WINDOW Window[2]; } MALI_WDK_PAGE_IO;
+NTSTATUS MtkMaliMemoryMapPage(void *Context, uint64_t Physical, uint32_t Flags, void **Cpu);
+void MtkMaliMemoryUnmapPage(void *Context, void *Cpu, BOOLEAN CpuWrote);
 #endif

@@ -68,7 +68,8 @@ def verify_driver(image, link_map):
         link_map.read_text(), re.M)}
     if (symbols["FxDriverEntry"] != hex_field("ImageBase") + hex_field("AddressOfEntryPoint")
             or symbols["DriverEntry"] == symbols["FxDriverEntry"]
-            or "ConnScoInterrupt" not in symbols):
+            or "ConnScoInterrupt" not in symbols or "ConnWlanInterrupt" not in symbols
+            or "ConnD0EntryPostInterruptsEnabled" not in symbols):
         raise ValueError("Invalid KMDF framework entry")
     return info
 
@@ -155,6 +156,14 @@ def main():
                     "acknowledges_status_only": True,
                     "packet_transfer_linked": False,
                     "hfp_audio_endpoint": False,
+                },
+                "wlan_irq": {
+                    "gsiv": 441,
+                    "wdf_isr_linked": True,
+                    "handler": "ConnWlanInterrupt",
+                    "reported_inactive_while_wlan_off": True,
+                    "stock_ack": "WPDMA_INT_STA write-1-to-clear, only while a WLAN function holds driver own",
+                    "wlan_function_on_linked": False,
                 },
                 "imports": imports,
             }
