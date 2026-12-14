@@ -33,6 +33,7 @@
 #include <stddef.h>
 
 #define REG_INPUT     0x00U
+#define REG00_EN_HIZ  0x80U
 #define REG_CONTROL2  0x02U
 #define REG_CONTROL3  0x03U
 #define REG_CHARGE    0x04U
@@ -471,6 +472,35 @@ Verify (
 }
 
 MTK_CHARGER_CORE_RESULT
+MtkChargerCoreSuspendInput (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io
+  )
+{
+  uint8_t Before, After;
+
+  if (Core == NULL || Io == NULL || Io->Read == NULL || Io->Write == NULL)
+    return MtkChargerCoreInvalid;
+  if (Io->Read(Io->Context, REG_INPUT, &Before) != 0) {
+    Core->ReadFailures++;
+    return MtkChargerCoreIoError;
+  }
+  After = Before;
+  if (!(Before & REG00_EN_HIZ)) {
+    if (Io->Write(Io->Context, REG_INPUT, (uint8_t)(Before | REG00_EN_HIZ)) != 0) {
+      Core->WriteFailures++;
+      return MtkChargerCoreIoError;
+    }
+    if (Io->Read(Io->Context, REG_INPUT, &After) != 0 || After != (Before | REG00_EN_HIZ)) {
+      Core->VerifyFailures++;
+      return MtkChargerCoreVerifyError;
+    }
+  }
+  Core->Regs[REG_INPUT] = After;
+  return MtkChargerCoreOk;
+}
+
+MTK_CHARGER_CORE_RESULT
 MtkChargerCorePoll (
   MTK_CHARGER_CORE *Core,
   const MTK_CHARGER_CORE_IO *Io,
@@ -497,6 +527,15 @@ MtkChargerCorePoll (
   }
   if (Inputs->OtgActive) {
     Core->State = MtkChargerCoreBoosting;
+    return Kick(Core, Io) ? MtkChargerCoreIoError : MtkChargerCoreOk;
+  }
+  if (Inputs->InputValid && (Inputs->Input.Flags & MTK_CHARGER_INPUT_SUSPEND_SINK)) {
+    Result = MtkChargerCoreSuspendInput(Core, Io);
+    if (Result != MtkChargerCoreOk) {
+      Core->State = MtkChargerCoreFault;
+      return Result;
+    }
+    Core->State = Core->VbusPresent ? MtkChargerCoreNotCharging : MtkChargerCoreOffline;
     return Kick(Core, Io) ? MtkChargerCoreIoError : MtkChargerCoreOk;
   }
 

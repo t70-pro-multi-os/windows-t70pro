@@ -51,9 +51,12 @@ typedef struct {
   /* Port */
   uint8_t RxDetect, PowerRole, DataRole, Presented;
   int Boost, Vconn, VconnCalls, PartnerVbus, ErrorRecoveries, SinkTxOk;
+  int WaitForRd;
   int SetSinkTxCalls, SinkTxShown;
   uint32_t InputMv, InputMa, Inputs;
-  uint32_t VbusOffAt;
+  uint32_t VbusOffAt, VconnOnAt, LastPsRdyAt;
+  unsigned Events, PresentOrder, LastPsRdyOrder, PresentCalls;
+  uint32_t PresentedAt;
   /* Partner */
   int Kind;
   uint8_t Rev;            /* header revision of the partner */
@@ -198,6 +201,8 @@ PartnerReceives(const MSG *M)
       case 4: S.Rejects++; return;
       case 6:
         S.PsRdys++;
+        S.LastPsRdyAt = M->At;
+        S.LastPsRdyOrder = ++S.Events;
         if (S.Kind == PartnerSink && S.VconnSwapOn == 2) {
           S.VconnSwapOn = 0;
         }
@@ -340,6 +345,7 @@ WriteTcpc(void *Context, uint8_t Register, uint8_t Length, const uint8_t *Bytes)
   }
   CHECK(((Bytes[0] >> 4) & 3U) == (((S.Tx[1] >> 6) & 3U) >= 2U ? 2U : 3U));
   memset(&M, 0, sizeof(M));
+  M.At = S.Now;
   M.Frame = Type;
   M.Header = (uint16_t)(S.Tx[1] | (S.Tx[2] << 8));
   M.Count = (uint8_t)((S.Tx[0] - 2U) / 4U);
@@ -368,14 +374,34 @@ static int
 SourceVbus(void *C, int On)
 {
   (void)C;
+  if (On && S.WaitForRd) return USB_PD_PORT_PENDING;
   if (S.Boost && !On) {
     S.VbusOffAt = S.Now;
   }
   S.Boost = On;
   return 0;
 }
-static int Vconn(void *C, int On) { (void)C; S.Vconn = On; S.VconnCalls++; return 0; }
-static int Present(void *C, uint8_t Role) { (void)C; S.Presented = Role; return 0; }
+static int
+Vconn(void *C, int On)
+{
+  (void)C;
+  S.Vconn = On;
+  S.VconnCalls++;
+  if (On) {
+    S.VconnOnAt = S.Now;
+  }
+  return 0;
+}
+static int
+Present(void *C, uint8_t Role)
+{
+  (void)C;
+  S.Presented = Role;
+  S.PresentCalls++;
+  S.PresentedAt = S.Now;
+  S.PresentOrder = ++S.Events;
+  return 0;
+}
 static int VbusLevel(void *C) { (void)C; return Vbus(); }
 static int SetSinkTx(void *C, int Ok) { (void)C; S.SetSinkTxCalls++; S.SinkTxShown = Ok; return 0; }
 static int SinkTxOk(void *C) { (void)C; return S.SinkTxOk; }
@@ -461,6 +487,20 @@ Logged(uint16_t Header)
 
   for (I = 0U; I < 64U && I < S.Logged; ++I) {
     if (S.Log[I].Header == Header) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int
+LoggedSourcePdo(uint32_t Pdo)
+{
+  unsigned I, Count = S.Logged < 64U ? S.Logged : 64U;
+
+  for (I = 0U; I < Count; ++I) {
+    if (((S.Log[I].Header & 0x1FU) == 1U) && (S.Log[I].Count == 1U) &&
+        (S.Log[I].Objects[0] == Pdo)) {
       return 1;
     }
   }
@@ -806,6 +846,8 @@ static void
 TestSwapsAndResets(void)
 {
   unsigned Rejects;
+  unsigned PsRdys;
+  uint32_t VconnOnAt;
 
   Reset(PartnerSink, 2U, 0);
   StartSource(1, USB_PD_CAN_VCONN_OFF | USB_PD_CAN_VCONN_ON);
@@ -818,9 +860,14 @@ TestSwapsAndResets(void)
   Run(25U);
   CHECK(S.Vconn == 0 && Pd.VconnOn == 0U && S.RxDetect == USB_PD_RX_SOP && Pd.State == UsbPdSrcReady);
   /* And back: VCONN on, then PS_RDY. */
+  PsRdys = S.PsRdys;
   Queue(1U, 11U, 0U, 0);
-  Run(20U);
-  CHECK(S.Vconn == 1 && Pd.VconnOn == 1U && S.PsRdys == 2U && S.RxDetect == USB_PD_RX_SOP_CABLE);
+  Run(USB_PD_T_VCONN_STABLE - 10U);
+  CHECK(S.Vconn == 1 && Pd.VconnOn == 1U && S.PsRdys == PsRdys && Pd.State == UsbPdVconnSwap);
+  VconnOnAt = S.VconnOnAt;
+  Run(25U);
+  CHECK(S.Vconn == 1 && Pd.VconnOn == 1U && S.PsRdys == PsRdys + 1U && Pd.State == UsbPdSrcReady);
+  CHECK((uint32_t)(S.LastPsRdyAt - VconnOnAt) >= USB_PD_T_VCONN_STABLE);
   CHECK(Pd.Swaps == 2U);
   /* DR_Swap and PR_Swap: this port cannot, so Reject. */
   Rejects = S.Rejects;
@@ -862,12 +909,22 @@ TestSwapsAndResets(void)
   Reset(PartnerSink, 2U, 0);
   StartSource(0, USB_PD_CAN_PR_SWAP);
   RunUntil(SrcReady, 500U);
+  /* DRP, fixed 5 V / 500 mA, and no dual-role data claim on the host-only path. */
+  CHECK(LoggedSourcePdo(0x24019032U));
   Queue(1U, 10U, 0U, 0);
   Run(25U);
   CHECK(Pd.State == UsbPdPrsSrcOff && UsbPdHoldsVbus(&Pd));
-  Run(USB_PD_T_SRC_TRANSITION + 30U);
+  PsRdys = S.PsRdys;
+  Run(USB_PD_T_SRC_TRANSITION + 5U);
+  CHECK(S.Boost == 0 && S.PresentCalls == 0 && S.PsRdys == PsRdys);
+  Run(25U);
   CHECK(S.Boost == 0 && S.Presented == USB_PD_ROLE_SINK && S.PowerRole == USB_PD_ROLE_SINK);
-  CHECK(S.DataRole == USB_PD_ROLE_DFP && S.PsRdys == 2U);
+  CHECK(S.DataRole == USB_PD_ROLE_DFP && S.PresentCalls == 1 && S.PsRdys == PsRdys + 1U);
+  CHECK(S.PresentedAt - S.VbusOffAt >= 20U && S.LastPsRdyOrder > S.PresentOrder);
+  CHECK(((S.Last.Header >> 8) & 1U) == USB_PD_ROLE_SINK &&
+        ((S.Last.Header >> 5) & 1U) == USB_PD_ROLE_DFP);
+  Run(10U);
+  CHECK(Pd.State == UsbPdPrsSrcOff && !Pd.Contract.Valid);
   S.Kind = PartnerCharger;
   S.PartnerVbus = 1;
   Queue(5U, 6U, 0U, 0);
@@ -890,20 +947,33 @@ TestSwapsAndResets(void)
   Pd.Caps = USB_PD_CAN_PR_SWAP;
   ChargerCaps(20U);
   RunUntil(SnkReady, 600U);
+  PsRdys = S.PsRdys;
   Queue(1U, 10U, 0U, 0);
   Run(25U);
   CHECK(Pd.State == UsbPdPrsSnkWaitOff && S.InputMv == 5000U && S.InputMa == 0U);
+  CHECK(S.PsRdys == PsRdys);
+  Queue(1U, 6U, 0U, 0);
+  Run(10U);
+  CHECK(S.Boost == 0 && S.PresentCalls == 0U && S.PsRdys == PsRdys);
   S.PartnerVbus = 0;
   S.VbusOffAt = S.Now;
-  Queue(100U, 6U, 0U, 0);
-  Run(110U);
+  S.WaitForRd = 1;
+  Run(30U);
+  CHECK(S.Boost == 0 && S.PresentCalls == 1U && S.PsRdys == PsRdys);
+  S.WaitForRd = 0;
+  Run(10U);
   CHECK(S.Boost == 1 && S.Presented == USB_PD_ROLE_SOURCE);
+  CHECK(S.PresentCalls == 1 && S.PresentedAt - S.VbusOffAt >= 20U &&
+        S.PsRdys == PsRdys + 1U && S.LastPsRdyOrder > S.PresentOrder);
+  CHECK(((S.Last.Header >> 8) & 1U) == USB_PD_ROLE_SOURCE &&
+        ((S.Last.Header >> 5) & 1U) == USB_PD_ROLE_UFP);
   S.Kind = PartnerSink;
   S.NextId = 0U;
   S.LastOurId = -1;
   S.Rdo = 0x1300C832U;
   RunUntil(SrcReady, 600U);
   CHECK(S.PowerRole == USB_PD_ROLE_SOURCE && S.DataRole == USB_PD_ROLE_UFP && S.InputMv == 0U);
+  CHECK(LoggedSourcePdo(0x24019032U));
   /* A PD 3.0 source shows SinkTxOk in Ready. */
   CHECK(S.SinkTxShown == 1);
 

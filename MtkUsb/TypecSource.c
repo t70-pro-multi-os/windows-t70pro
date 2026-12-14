@@ -435,6 +435,12 @@ UsbTcConfirm(void *Context, uint8_t Cc, uint8_t Role)
   return 0;
 }
 
+static int
+TcCanSuspendSink(const USB_TC *Tc)
+{
+  return Tc->Supply && (Tc->Supply->Sink.Features & MTK_CHARGER_SINK_POLICY_SUSPEND);
+}
+
 /* An unreadable or changing TCPC cannot authorize a high current. The
  * charger still measures VBUS. The hub owns D+/D- even while CC is idle. */
 void
@@ -442,13 +448,22 @@ UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input)
 {
   TC_PORT P, Q;
   uint8_t Id[4], Cc1, Cc2;
+  int PdSink = Tc->PdOn && Tc->Husb.Sink;
   *Input = (MTK_CHARGER_INPUT){0};
   Input->Size = sizeof(*Input);
   Input->Flags = MTK_CHARGER_INPUT_DATA_ACTIVE;
-  if (Tc->PdOn && UsbPdHoldsVbus(&Tc->Pd)) {
-    /* The source still owns the connection while its VBUS cycles. */
-    Input->Flags |= MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_HARD_RESET;
+  if (TcCanSuspendSink(Tc) && Tc->Supply->Sample.State == MtkChargerVbusOff &&
+      ((Tc->PdOn && (Tc->Pd.State == UsbPdPrsSnkWaitOff || Tc->Pd.State == UsbPdPrsSnkOn)) ||
+       (Tc->State == UsbTcReleasing && Tc->Phase == 3U))) {
+    Input->Flags |= MTK_CHARGER_INPUT_SUSPEND_SINK;
     return;
+  }
+  if (Tc->PdOn && UsbPdHoldsVbus(&Tc->Pd)) {
+    Input->Flags |= MTK_CHARGER_INPUT_HARD_RESET;
+    if (!PdSink) {
+      Input->Flags |= MTK_CHARGER_INPUT_SOURCING;
+      return;
+    }
   }
   if (Tc->Supply->Sample.State != MtkChargerVbusOff) {
     Input->Flags |= MTK_CHARGER_INPUT_SOURCING;
@@ -460,7 +475,7 @@ UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input)
       Id[0] != 0x99 || Id[1] != 0x2e || Id[2] != 0x11 || Id[3] != 0x03 ||
       TcReadPort(Tc, &P) || TcReadPort(Tc, &Q) || !TcPortReady(&P) ||
       P.Power != Q.Power || P.Vendor != Q.Vendor || P.Cc != Q.Cc ||
-      P.Role != Q.Role || P.PowerControl != Q.PowerControl) return;
+      P.Role != Q.Role || P.TcpcControl != Q.TcpcControl || P.PowerControl != Q.PowerControl) return;
   if (!TcVbus(&P)) {
     if (TcSafe0V(&P)) {
       Input->Kind = MtkChargerInputNone;
@@ -469,18 +484,34 @@ UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input)
     return;
   }
   if ((P.Vendor & MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) ||
-      (P.PowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) ||
       (P.Cc & (MTK_MUSB_PLATFORM_HUSB311_CC_RESERVED_MASK |
                MTK_MUSB_PLATFORM_HUSB311_CC_LOOKING_FOR_CONNECTION)) ||
-      !(P.Cc & MTK_MUSB_PLATFORM_HUSB311_CC_CONNECT_RESULT) ||
-      (P.Role & (MTK_MUSB_PLATFORM_HUSB311_ROLE_RESERVED_MASK | 0x0fU)) != TC_SINK_ROLE) return;
+      !(P.Cc & MTK_MUSB_PLATFORM_HUSB311_CC_CONNECT_RESULT)) return;
   Cc1 = P.Cc & 3U;
   Cc2 = (P.Cc >> 2) & 3U;
   if ((!Cc1) == (!Cc2)) return;
+  if (PdSink) {
+    if (P.Role != Tc->Husb.ExpectedRoleControl ||
+        ((P.TcpcControl ^ Tc->Husb.ExpectedTcpcControl) & MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK) ||
+        ((P.PowerControl ^ Tc->Husb.ExpectedPowerControl) & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) ||
+        Tc->Husb.AttachedCcPin != (Cc1 ? MTK_HUSB311_TYPEC_CC_PIN_1 : MTK_HUSB311_TYPEC_CC_PIN_2)) return;
+  } else if ((P.PowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) ||
+             (P.Role & (MTK_MUSB_PLATFORM_HUSB311_ROLE_RESERVED_MASK | 0x0fU)) != TC_SINK_ROLE) {
+    return;
+  }
   Input->Kind = MtkChargerInputTypec;
   Input->Rp = Cc1 ? Cc1 : Cc2;
   Input->CurrentMa = Input->Rp == MtkChargerRp3000 ? 3000 :
                      Input->Rp == MtkChargerRp1500 ? 1500 : 500;
+  if (PdSink && Tc->Pd.Contract.Valid && Tc->Pd.Contract.PowerRole == USB_PD_ROLE_SINK &&
+      !(Input->Flags & MTK_CHARGER_INPUT_HARD_RESET)) {
+    Input->Kind = MtkChargerInputPdFixed;
+    Input->VoltageMv = Tc->SinkMv;
+    Input->CurrentMa = Tc->SinkMa;
+    if (Tc->Pd.Contract.Pdo & (1U << 27)) Input->Flags |= MTK_CHARGER_INPUT_UNCONSTRAINED;
+    if (Tc->Pd.State == UsbPdSnkSelectCap || Tc->Pd.State == UsbPdSnkTransition)
+      Input->Flags |= MTK_CHARGER_INPUT_REQUESTING;
+  }
 }
 
 /* SC8989x OTG core callbacks, as the firmware adapter provides them. */
@@ -636,20 +667,42 @@ TcPdSetRx(void *Context, uint8_t Rx)
   return MtkHusb311TypecSetPdRx(&Tc->Husb, Tc->Token, Rx) != MtkHusb311TypecSuccess;
 }
 
-/* The core owns MESSAGE_HEADER as a DFP source. */
+static int
+TcPdSinkReady(const USB_TC *Tc)
+{
+  return Tc->Supply && Tc->Supply->Sink.Size == sizeof(Tc->Supply->Sink);
+}
+
+static uint32_t
+TcPdCaps(USB_TC *Tc, uint8_t PowerRole, uint8_t DataRole)
+{
+  if (PowerRole == USB_PD_ROLE_SOURCE) {
+    uint32_t Caps = TcPdSinkReady(Tc) ? USB_PD_CAN_PR_SWAP : 0U;
+    if (Tc->Husb.Partner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK)
+      Caps |= USB_PD_CAN_VCONN_ON | USB_PD_CAN_VCONN_OFF;
+    return Caps;
+  }
+  return USB_PD_CAN_DR_TO_DFP | USB_PD_CAN_VCONN_ON | USB_PD_CAN_VCONN_OFF |
+         ((TcCanSuspendSink(Tc) && DataRole == USB_PD_ROLE_DFP) ? USB_PD_CAN_PR_SWAP : 0U);
+}
+
 static int
 TcPdSetRoles(void *Context, uint8_t PowerRole, uint8_t DataRole)
 {
-  (void)Context;
-  return (PowerRole != USB_PD_ROLE_SOURCE) || (DataRole != USB_PD_ROLE_DFP);
+  USB_TC *Tc = (USB_TC *)Context;
+
+  if (MtkHusb311TypecSetPdRoles(&Tc->Husb, Tc->Token, PowerRole, DataRole) != MtkHusb311TypecSuccess)
+    return 1;
+  Tc->Pd.Caps = TcPdCaps(Tc, PowerRole, DataRole);
+  return 0;
 }
 
 static MTK_SC8989X_OTG_STATUS
 TcVbusOn(USB_TC *Tc);
 static MTK_SC8989X_OTG_STATUS
 TcVbusOff(USB_TC *Tc);
-static void
-TcVconnOff(USB_TC *Tc);
+static int
+TcVconnOff(USB_TC *Tc, int KeepOrientation);
 
 static int
 TcPdSourceVbus(void *Context, int On)
@@ -658,8 +711,11 @@ TcPdSourceVbus(void *Context, int On)
   MTK_SC8989X_OTG_STATUS Status;
 
   if (!Tc->Supply) return 1;
+  /* The role transition must complete before a request for source power. */
+  if (Tc->Husb.Sink != 0U) return On ? 1 : 0;
+  if (On && Tc->Pd.State == UsbPdPrsSnkOn && !TcSourceValid(Tc))
+    return USB_PD_PORT_PENDING;
   Status = On ? TcVbusOn(Tc) : TcVbusOff(Tc);
-
   if (Status != MtkSc8989xOtgSuccess) {
     TcNote(Tc, On ? UsbTcAtEnable : UsbTcAtDisable, (uint32_t)Status,
            ((uint32_t)Tc->Otg.OwnedMask << 8) | Tc->Otg.RestoredMask);
@@ -676,11 +732,8 @@ TcPdVconn(void *Context, int On)
   USB_TC *Tc = (USB_TC *)Context;
   MTK_HUSB311_TYPEC_STATUS Status;
 
-  if (!On) {
-    TcVconnOff(Tc);
-    return (Tc->Husb.OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) != 0U;
-  }
-  Status = MtkHusb311TypecResumeVconn(&Tc->Husb, Tc->Token);
+  if (!On) return TcVconnOff(Tc, 1);
+  Status = MtkHusb311TypecSetPdVconn(&Tc->Husb, Tc->Token, 1);
   if (Status != MtkHusb311TypecSuccess) {
     TcNoteHusb(Tc, UsbTcAtVconn, Status);
     return 1;
@@ -692,13 +745,26 @@ TcPdVconn(void *Context, int On)
   return 0;
 }
 
-/* PR_Swap needs a sink presentation under the token: not offered. */
+/* Change CC only after the old power source is off. A sink getting ready
+ * to source must have isolated the old charge input through BAT0. */
 static int
 TcPdPresent(void *Context, uint8_t PowerRole)
 {
-  (void)Context;
-  (void)PowerRole;
-  return 1;
+  USB_TC *Tc = (USB_TC *)Context;
+  MTK_HUSB311_TYPEC_STATUS Status;
+
+  if (PowerRole == USB_PD_ROLE_SOURCE) {
+    if (!TcCanSuspendSink(Tc) || !Tc->Supply->SinkSuspended || Tc->Pd.DataRole != USB_PD_ROLE_DFP)
+      return 1;
+    Status = MtkHusb311TypecPresentSource(&Tc->Husb, Tc->Token);
+  } else {
+    Status = MtkHusb311TypecPresentSink(&Tc->Husb, Tc->Token);
+  }
+  if (Status != MtkHusb311TypecSuccess) {
+    TcNoteHusb(Tc, UsbTcAtSink, Status);
+    return 1;
+  }
+  return 0;
 }
 
 static int
@@ -726,31 +792,65 @@ TcPdSetSinkTx(void *Context, int Ok)
          MtkHusb311TypecSuccess;
 }
 
+/* As a PD 3.0 sink: the source shows Rp 3.0 A (SinkTxOk) on the CC pin. */
+static int
+TcPdSinkTxOk(void *Context)
+{
+  USB_TC *Tc = (USB_TC *)Context;
+  uint8_t Cc;
+
+  if ((Tc->Husb.Sink == 0U) || TcRead8(Tc, MTK_HUSB311_TYPEC_REG_CC_STATUS, &Cc)) return 0;
+  return ((Tc->Husb.AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_2 ? (Cc >> 2) : Cc) & 3U) == 3U;
+}
+
+/* What PD lets the sink draw; recorded for the charger owner. */
+static void
+TcPdSinkInput(void *Context, uint32_t MilliVolts, uint32_t MilliAmps)
+{
+  USB_TC *Tc = (USB_TC *)Context;
+
+  Tc->SinkMv = MilliVolts;
+  Tc->SinkMa = MilliAmps;
+  Tc->SinkInputs++;
+}
+
 static void
 TcPdErrorRecovery(void *Context)
 {
   ((USB_TC *)Context)->PdRecover = 1U;
 }
 
-/* Start the engine for the source just switched on: a sink, or an Rd+Ra
- * partner with VCONN on its Ra pin (VCONN_Swap possible). */
+/* Start the engine for the source just switched on (a sink, or an Rd+Ra
+ * partner with VCONN on its Ra pin: VCONN_Swap possible), or for the sink
+ * lease just taken (DR_Swap to DFP, the role Windows has anyway). */
 static void
-TcPdStart(USB_TC *Tc)
+TcPdStart(USB_TC *Tc, uint8_t PowerRole)
 {
-  uint8_t Vconn;
+  uint8_t Vconn = 0U;
 
-  if (!Tc->PdCapable || !Tc->Supply || Tc->Adopted ||
-      (Tc->Supply->Sample.State != MtkChargerVbusOn) ||
-      ((Tc->Husb.Partner != MTK_HUSB311_TYPEC_PARTNER_SINK) &&
-       (Tc->Husb.Partner != MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK))) {
-    return;
+  if (!Tc->PdCapable || !Tc->Supply || Tc->Adopted) return;
+  if (TcPdSinkReady(Tc)) {
+    const MTK_CHARGER_SINK_POLICY *Policy = &Tc->Supply->Sink;
+    USB_PD_SINK_LIMITS Limits = { Policy->MinVoltageMv, Policy->MaxVoltageMv,
+                                 Policy->MaxCurrentMa, Policy->MaxPowerMw };
+    UsbPdSetSinkLimits(&Tc->Pd, &Limits);
   }
-  Vconn = (uint8_t)(Tc->Husb.Partner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK);
+  if (PowerRole == USB_PD_ROLE_SINK) {
+    if (Tc->Husb.Sink == 0U || !TcPdSinkReady(Tc)) return;
+  } else {
+    if (Tc->Supply->Sample.State != MtkChargerVbusOn ||
+        ((Tc->Husb.Partner != MTK_HUSB311_TYPEC_PARTNER_SINK) &&
+         (Tc->Husb.Partner != MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK))) {
+      return;
+    }
+    Vconn = (uint8_t)(Tc->Husb.Partner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK);
+  }
   Tc->PdOn = 1U;
   Tc->PdRecover = 0U;
   Tc->CheckAt = TcNow(Tc) + USB_TC_SOURCE_CHECK_MS;
-  UsbPdStart(&Tc->Pd, USB_PD_ROLE_SOURCE, Vconn,
-             Vconn ? (USB_PD_CAN_VCONN_OFF | USB_PD_CAN_VCONN_ON) : 0U, TcNow(Tc));
+  UsbPdStart(&Tc->Pd, PowerRole, Vconn,
+             TcPdCaps(Tc, PowerRole, PowerRole == USB_PD_ROLE_SOURCE ? USB_PD_ROLE_DFP : USB_PD_ROLE_UFP),
+             TcNow(Tc));
 }
 
 /* Stop the engine before the release: its alert bits cleared, then
@@ -807,17 +907,18 @@ TcVbusOff(USB_TC *Tc)
 
 /* VCONN off right after VBUS (mainline tcpm_reset_port order). A failure
  * leaves it to the release, which turns VCONN off before anything else. */
-static void
-TcVconnOff(USB_TC *Tc)
+static int
+TcVconnOff(USB_TC *Tc, int KeepOrientation)
 {
   MTK_HUSB311_TYPEC_STATUS Status;
   uint8_t Faults = Tc->Husb.VconnFaults;
 
   if ((Tc->Husb.State != MtkHusb311TypecStateOwned) ||
       ((Tc->Husb.OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) == 0U)) {
-    return;
+    return 0;
   }
-  Status = MtkHusb311TypecStopVconn(&Tc->Husb, Tc->Token);
+  Status = KeepOrientation ? MtkHusb311TypecSetPdVconn(&Tc->Husb, Tc->Token, 0) :
+                             MtkHusb311TypecStopVconn(&Tc->Husb, Tc->Token);
   if (Tc->VconnLive && ((Tc->Husb.OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) == 0U)) {
     Tc->VconnLive = 0U;
     Tc->VconnOffs++;
@@ -831,6 +932,7 @@ TcVconnOff(USB_TC *Tc)
     Tc->LastValue = MTK_HUSB311_TYPEC_FAULT_VCONN_OC_MASK;
     Tc->SourceFailed = 1U;
   }
+  return Status != MtkHusb311TypecSuccess;
 }
 
 /* Start the TCPC the stock way (MtkHusb311TypecPowerUp): front end and VBUS
@@ -1044,6 +1146,44 @@ TcInit(USB_TC *Tc)
   return 0U;
 }
 
+/* VBUS with a source's Rp on one pin of the sink presentation: stock
+ * typec_sink_attach_entry, then the PD sink policy. Without the PD path the
+ * sink presentation simply stays, as before. */
+static int
+TcSourceRp(const USB_TC *Tc, const TC_PORT *Port)
+{
+  uint8_t Cc1 = (uint8_t)(Port->Cc & 3U), Cc2 = (uint8_t)((Port->Cc >> 2) & 3U);
+
+  return Tc->PdCapable && TcPdSinkReady(Tc) && TcVbus(Port) &&
+         ((Port->Role & (uint8_t)~MTK_HUSB311_TYPEC_ROLE_RP_LEVEL_MASK) == TC_SINK_ROLE) &&
+         ((Port->Cc & 0xE0U) == 0U) && ((Cc1 != 0U) != (Cc2 != 0U));
+}
+
+static void
+TcPdStart(USB_TC *Tc, uint8_t PowerRole);
+
+static uint32_t
+TcSinkStart(USB_TC *Tc)
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+
+  (void)TcClearEvents(Tc);
+  Status = MtkHusb311TypecAcquireSink(&Tc->Husb, &Tc->Token);
+  if (Status != MtkHusb311TypecSuccess) {
+    TcNoteHusb(Tc, UsbTcAtSink, Status);
+    return (Tc->Husb.State != MtkHusb311TypecStateIdle) ? TcFault(Tc) : TcBackoff(Tc);
+  }
+  Tc->Sinks++;
+  TcMark(Tc, UsbTcMarkSink);
+  Tc->State = UsbTcSinking;
+  Tc->LostMs = 0U;
+  Tc->StableMs = 0U;
+  Tc->SinkRp = 0U;
+  Tc->SinkMv = Tc->SinkMa = 0U;
+  TcPdStart(Tc, USB_PD_ROLE_SINK);
+  return 0U;
+}
+
 static uint32_t
 TcIdle(USB_TC *Tc)
 {
@@ -1092,6 +1232,7 @@ TcIdle(USB_TC *Tc)
   /* A charger or a TCPC that is not ready keeps the sink presentation; VBUS
    * without any Rp gets the probe that only finds an audio accessory. */
   if (!TcPortReady(&Port)) return USB_TC_IDLE_PROBE_MS;
+  if (TcSourceRp(Tc, &Port)) return TcSinkStart(Tc);
   External = TcExternalVbusWithoutRp(&Port);
   if (!External && (TcVbus(&Port) || !TcSafe0V(&Port))) return USB_TC_IDLE_PROBE_MS;
   Tc->Probes++;
@@ -1164,7 +1305,7 @@ TcProbing(USB_TC *Tc)
   if (Tc->RaWaited) Tc->RaAttaches++;
   Tc->State = UsbTcSourcing;
   TcMark(Tc, UsbTcMarkSourcing);
-  TcPdStart(Tc);
+  TcPdStart(Tc, USB_PD_ROLE_SOURCE);
   return Tc->PdOn ? 0U : USB_TC_SOURCE_CHECK_MS;
 }
 
@@ -1196,6 +1337,15 @@ TcSourcing(USB_TC *Tc)
              ((Tc->Pd.LastError >> 24) << 8) | (Tc->Pd.LastError & 0xFFU));
       Tc->SourceFailed = 1U;
       return TcEnterReleasing(Tc, 0U);
+    }
+    if (Tc->Husb.Sink != 0U) {
+      /* PR_Swap: the partner is the source now and the lease a sink's. */
+      Tc->State = UsbTcSinking;
+      Tc->Sinks++;
+      Tc->LostMs = 0U;
+      Tc->StableMs = 0U;
+      TcMark(Tc, UsbTcMarkSink);
+      return PdDelay;
     }
     if ((int32_t)(Now - Tc->CheckAt) < 0) {
       return (Tc->CheckAt - Now) < PdDelay ? (Tc->CheckAt - Now) : PdDelay;
@@ -1254,6 +1404,85 @@ TcSourcing(USB_TC *Tc)
   }
   Tc->Detaches++;
   return TcEnterReleasing(Tc, 0U);
+}
+
+/* A sink stays while the source's Rp and VBUS do, or while PD moves VBUS
+ * (a Hard Reset); it detaches once both have been gone for the detach time.
+ * The release gives back what the lease took and never opens the role. */
+static uint32_t
+TcSinking(USB_TC *Tc)
+{
+  MTK_HUSB311_TYPEC_STATUS Status;
+  TC_PORT Port;
+  uint32_t Now, PdDelay = USB_TC_SOURCE_CHECK_MS;
+  uint8_t Level = 0U;
+  int Holds;
+
+  if (Tc->Stopping) return TcEnterReleasing(Tc, Tc->Husb.Sink ? 2U : 0U);
+  if (Tc->PdOn) {
+    Now = TcNow(Tc);
+    PdDelay = UsbPdStep(&Tc->Pd, Now);
+    if (PdDelay > USB_TC_SOURCE_CHECK_MS) PdDelay = USB_TC_SOURCE_CHECK_MS;
+    if (Tc->PdRecover) {
+      Tc->PdRecoveries++;
+      TcNote(Tc, UsbTcAtPd, (Tc->Pd.LastError >> 16) & 0xFFU,
+             ((Tc->Pd.LastError >> 24) << 8) | (Tc->Pd.LastError & 0xFFU));
+      Tc->SourceFailed = 1U;
+      if (!Tc->Husb.Sink) return TcEnterReleasing(Tc, 0U);
+      UsbTcStopPd(Tc);
+      (void)TcVconnOff(Tc, 1);
+      Status = MtkHusb311TypecOpenSink(&Tc->Husb, Tc->Token);
+      if (Status != MtkHusb311TypecSuccess) {
+        TcNoteHusb(Tc, UsbTcAtSink, Status);
+        return TcEnterReleasing(Tc, 2U);
+      }
+      Tc->CheckAt = TcNow(Tc) + 25U; /* tErrorRecovery */
+      (void)TcEnterReleasing(Tc, 3U);
+      return 25U;
+    }
+    if (!Tc->Husb.Sink && Tc->Supply->Sample.State == MtkChargerVbusOn) {
+      Tc->State = UsbTcSourcing;
+      Tc->StableMs = 0U;
+      Tc->LostMs = 0U;
+      Tc->Attaches++;
+      TcMark(Tc, UsbTcMarkSourcing);
+      return PdDelay;
+    }
+    if (!Tc->Husb.Sink) return PdDelay; /* still waiting for the new Rd/boost */
+    if ((int32_t)(Now - Tc->CheckAt) < 0) {
+      return (Tc->CheckAt - Now) < PdDelay ? (Tc->CheckAt - Now) : PdDelay;
+    }
+    Tc->CheckAt = Now + USB_TC_SOURCE_CHECK_MS;
+  }
+  Holds = Tc->PdOn && UsbPdHoldsVbus(&Tc->Pd);
+  (void)TcClearEvents(Tc);
+  Status = MtkHusb311TypecValidateSink(&Tc->Husb, Tc->Token, &Level);
+  if (Status != MtkHusb311TypecSuccess) {
+    TcNoteHusb(Tc, UsbTcAtSink, Status);
+    Tc->SourceFailed = 1U;
+    return TcEnterReleasing(Tc, 2U);
+  }
+  Tc->SinkRp = Level;
+  if (TcReadPort(Tc, &Port)) {
+    TcNote(Tc, UsbTcAtPort, MtkHusb311TypecIoError, 0U);
+    return PdDelay;
+  }
+  if (Holds || (TcVbus(&Port) && (Level != 0U))) {
+    Tc->LostMs = 0U;
+    if (Tc->StableMs < USB_TC_STABLE_SOURCE_MS) {
+      Tc->StableMs += USB_TC_SOURCE_CHECK_MS;
+      if (Tc->StableMs >= USB_TC_STABLE_SOURCE_MS) {
+        Tc->SourceFailed = 0U;
+        Tc->BackoffMs = 0U;
+      }
+    }
+    return PdDelay;
+  }
+  Tc->LostMs += USB_TC_SOURCE_CHECK_MS;
+  if (Tc->LostMs < USB_TC_DETACH_MS) return PdDelay;
+  Tc->SourceFailed = 0U;
+  Tc->Detaches++;
+  return TcEnterReleasing(Tc, 2U);
 }
 
 /* An audio accessory stays while both CC pins show Ra (stock
@@ -1365,6 +1594,11 @@ TcReleasing(USB_TC *Tc)
   MTK_HUSB311_TYPEC_STATUS Status;
   TC_PORT Port;
 
+  if (Tc->Phase == 3U) {
+    int32_t Remaining = (int32_t)(Tc->CheckAt - TcNow(Tc));
+    if (Remaining > 0) return (uint32_t)Remaining;
+    Tc->Phase = 2U;
+  }
   if (Tc->Phase == 0U) {
     Otg = TcVbusOff(Tc);
     if (Otg != MtkSc8989xOtgSuccess) {
@@ -1372,7 +1606,7 @@ TcReleasing(USB_TC *Tc)
              ((uint32_t)Tc->Otg.OwnedMask << 8) | Tc->Otg.RestoredMask);
       return TcFault(Tc);
     }
-    TcVconnOff(Tc);
+    (void)TcVconnOff(Tc, 0);
     Tc->Phase = 1U;
     Tc->WaitMs = 0U;
   }
@@ -1399,6 +1633,7 @@ TcReleasing(USB_TC *Tc)
     return TcReleased(Tc);
   }
   if (Tc->Husb.State == MtkHusb311TypecStateIdle) return TcReleased(Tc);
+  (void)TcVconnOff(Tc, 0);
   (void)TcClearEvents(Tc);
   Status = MtkHusb311TypecStepCleanup(&Tc->Husb, Tc->Token);
   if (Status == MtkHusb311TypecPending) return TC_STEP_MS;
@@ -1453,7 +1688,8 @@ UsbTcInitialize(USB_TC *Tc, const USB_TC_IO *Io)
   Tc->PdCapable = (uint8_t)((Io->WriteTcpcBlock != 0) && (Io->NowMs != 0));
   {
     USB_PD_IO Pd = {Tc, TcPdRead, TcPdWrite, TcPdSetRx, TcPdSetRoles, TcPdSourceVbus,
-                    TcPdVconn, TcPdPresent, TcPdVbus, TcPdSetSinkTx, 0, 0, TcPdErrorRecovery};
+                    TcPdVconn, TcPdPresent, TcPdVbus, TcPdSetSinkTx, TcPdSinkTxOk,
+                    TcPdSinkInput, TcPdErrorRecovery};
 
     UsbPdInitialize(&Tc->Pd, &Pd);
   }
@@ -1497,6 +1733,7 @@ UsbTcStep(USB_TC *Tc)
     case UsbTcReleasing: return TcReleasing(Tc);
     case UsbTcFaulted: return TcFaulted(Tc);
     case UsbTcAccessory: return TcAccessoryStep(Tc);
+    case UsbTcSinking: return TcSinking(Tc);
     default: return USB_TC_IDLE_PROBE_MS;
   }
 }

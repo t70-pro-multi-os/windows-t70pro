@@ -66,6 +66,16 @@ typedef struct {
   unsigned PdQueued, PdTransmits, PdCaps, PdAccepts, PdPsRdys, PdHardResets, PdCableTries;
   unsigned PdVdms, PdSoftResets;
   uint32_t PdRdo;
+  /* Charger: its Rp level as a sink reads it (0 means default), on CC2
+   * instead of CC1; as a PD source it sends its capabilities once reception
+   * is on, and answers a Request with Accept and PS_RDY. */
+  uint8_t ChargerRp, ChargerCc2, PdCapsQueued;
+  unsigned PdRequests, CcRoleWrites;
+  /* PR_Swap: the partner asked for it, our Accept went out, and after our
+   * PS_RDY the partner sources VBUS and shows Rp on its CC pin. */
+  uint8_t PdSwapAsked, PdSwapAccepted, PartnerSourcing;
+  uint8_t PdSwapReverse, PdDrAsked, PdDrAccepted, PdVconnTakeback;
+  uint32_t PeerOffAt, SinkIsolatedAt, ErrorOpenAt, ErrorOpenMs;
 } BOARD;
 
 static BOARD Board;
@@ -111,7 +121,8 @@ Vbus(void)
 {
   /* The boost needs OTG_CONFIG and the OTG pin; a charger needs our Rd. */
   int On = ((Board.Sc[3] & 0x20U) && Board.Pin86 && !Board.BoostFault) ||
-           (Board.Partner == PartnerCharger1 && Field(1) == 2U) || Board.ExternalVbus;
+           (Board.Partner == PartnerCharger1 && Field(Board.ChargerCc2 ? 2U : 1U) == 2U) ||
+           Board.ExternalVbus || Board.PartnerSourcing;
   if (On) {
     Board.VbusOn = 1U;
   } else if (Board.VbusOn) {
@@ -128,9 +139,19 @@ TcpcRead(uint8_t Register)
 
   if (Register == 0x1dU) {
     unsigned Cc1 = Field(1), Cc2 = Field(2), Pin, State[3] = {0U, 0U, 0U};
+    /* A partner that swapped to source: its Rp on its CC pin where we
+     * present Rd. */
+    if (Board.PartnerSourcing) {
+      for (Pin = 1U; Pin <= 2U; ++Pin) {
+        if (Field(Pin) == 2U && Termination(Pin) == 2U) State[Pin] = 1U;
+      }
+      return (uint8_t)((Cc1 == 2U || Cc2 == 2U ? 0x10U : 0U) | State[1] | (State[2] << 2));
+    }
     /* Rd/Rd sets ConnectResult and reports what a charger presents. */
-    if (Cc1 == 2U && Cc2 == 2U) {
-      return (uint8_t)(0x10U | (Board.Partner == PartnerCharger1 ? 1U : 0U));
+    if ((Cc1 == 2U && Cc2 == 2U) ||
+        (Board.Partner == PartnerCharger1 && Field(Board.ChargerCc2 ? 2U : 1U) == 2U)) {
+      return (uint8_t)(0x10U | (Board.Partner == PartnerCharger1 ?
+        (unsigned)(Board.ChargerRp ? Board.ChargerRp : 1U) << (Board.ChargerCc2 ? 2U : 0U) : 0U));
     }
     /* A pin with Rp reports the partner's termination; the VCONN pin
      * (role open) reads open, or Ra on a chip that still senses it. */
@@ -197,6 +218,11 @@ IoWriteTcpc(void *Context, uint8_t Register, uint8_t Value)
     case 0x2eU:
     case 0x2fU:
       /* The role, header and RX detection. */
+      if (Register == 0x1aU) Board.CcRoleWrites++;
+      if (Register == 0x1aU && (Value & 0x0fU) == 0x0fU && Tc.State == UsbTcSinking)
+        Board.ErrorOpenAt = Board.NowMs;
+      if (Register == 0x1aU && (Value & 0x0fU) == 0x0aU && Board.ErrorOpenAt)
+        Board.ErrorOpenMs = Board.NowMs - Board.ErrorOpenAt;
       if (Register == 0x1aU && (Board.Tcpc[0x1a] == 0x05U) != (Value == 0x05U)) {
         Board.PendingVendor |= Value == 0x05U ? Board.LatchOnRp : Board.LatchOnRd;
         Board.PendingAt = Board.NowMs + 10U;
@@ -226,8 +252,13 @@ IoWriteTcpc(void *Context, uint8_t Register, uint8_t Value)
       if ((Value & 0x01U) && !(Board.Tcpc[0x1c] & 0x01U)) {
         /* VCONN goes to the open pin the orientation names, before VBUS. */
         Board.VconnPin = (Board.Tcpc[0x19] & 0x01U) ? 1U : 2U;
-        CHECK(Field(Board.VconnPin) == 3U && Field(3U - Board.VconnPin) == 1U);
-        CHECK(IsAma() && Termination(Board.VconnPin) == 1U);
+        CHECK(Field(Board.VconnPin) == 3U);
+        if (Board.Partner == PartnerCharger1) {
+          CHECK(Field(3U - Board.VconnPin) == 2U && Vbus());
+          CHECK(Board.VconnPin == (Board.ChargerCc2 ? 1U : 2U));
+        } else {
+          CHECK(Field(3U - Board.VconnPin) == 1U && IsAma() && Termination(Board.VconnPin) == 1U);
+        }
         if (Vbus()) Board.VconnWithVbus++;
         Board.VconnOns++;
         Board.VconnOnAt = ++Board.Seq;
@@ -333,7 +364,7 @@ IoDelay(void *Context, uint32_t Milliseconds)
 static void
 IoMark(void *Context, uint32_t Mark)
 {
-  CHECK(Context == &Board && Mark > UsbTcMarkNone && Mark <= UsbTcMarkAccessory);
+  CHECK(Context == &Board && Mark > UsbTcMarkNone && Mark <= UsbTcMarkSink);
   /* Only changes are reported. */
   CHECK(!Board.MarkCount || Board.Marks[(Board.MarkCount - 1U) % 64U] != Mark);
   Board.Marks[Board.MarkCount++ % 64U] = Mark;
@@ -344,7 +375,8 @@ static int
 PdAttached(void)
 {
   return Board.PdRev && !Board.PdMute &&
-         (Board.Partner == PartnerSink1 || Board.Partner == PartnerSink2 || IsAma());
+         (Board.Partner == PartnerSink1 || Board.Partner == PartnerSink2 || IsAma() ||
+          Board.Partner == PartnerCharger1);
 }
 
 static void
@@ -358,8 +390,11 @@ PdQueue(uint32_t Delay, uint8_t Frame, uint8_t Type, uint8_t Count, const uint32
   Board.PdQueue[I].At = Board.NowMs + Delay;
   Board.PdQueue[I].Frame = Frame;
   Board.PdQueue[I].Count = Count;
-  /* A sink and UFP, its own revision, its next MessageID. */
+  /* A sink and UFP (a charger: source and DFP), its own revision, its next
+   * MessageID. */
   Board.PdQueue[I].Header = (uint16_t)(Type | ((uint16_t)Board.PdRev << 6) |
+                                       (Board.Partner == PartnerCharger1 ? (Board.PdDrAccepted ? 0x0100U : 0x0120U) :
+                                        Board.PartnerSourcing ? 0x0100U : 0U) |
                                        ((uint16_t)(Board.PdNextId++ & 7U) << 9) |
                                        ((uint16_t)Count << 12));
   if (Count) memcpy(Board.PdQueue[I].Objects, Objects, 4U * Count);
@@ -369,7 +404,20 @@ PdQueue(uint32_t Delay, uint8_t Frame, uint8_t Type, uint8_t Count, const uint32
 static void
 PdDeliver(void)
 {
+  static const uint32_t ChargerPdos[2] = {0x0001912CU, 0x0002D0C8U};  /* 5 V 3 A, 9 V 2 A */
   unsigned I, J;
+
+  if (Board.PeerOffAt && (int32_t)(Board.NowMs - Board.PeerOffAt) >= 0) {
+    Board.PeerOffAt = 0U;
+    Board.Partner = Board.ChargerCc2 ? PartnerSink2 : PartnerSink1;
+    (void)Vbus();
+    PdQueue(Board.DischargeMs + 5U, 0U, 6U, 0U, 0);
+  }
+  if (PdAttached() && (Board.Partner == PartnerCharger1 || Board.PartnerSourcing) &&
+      Board.Tcpc[0x2f] && !Board.PdCapsQueued) {
+    Board.PdCapsQueued = 1U;
+    PdQueue(20U, 0U, 1U, 2U, ChargerPdos);
+  }
 
   for (I = 0U; I < Board.PdQueued; ++I) {
     if ((int32_t)(Board.NowMs - Board.PdQueue[I].At) < 0) continue;
@@ -407,6 +455,7 @@ PdTransmit(uint8_t Value)
     Board.PdHardResets++;
     Board.PdQueued = 0U;
     Board.PdNextId = 0U;
+    Board.PdCapsQueued = 0U;
     Board.Tcpc[0x2f] = 0U;
     Board.Tcpc[0x10] |= 0x40U;
     return;
@@ -418,8 +467,11 @@ PdTransmit(uint8_t Value)
     Board.Tcpc[0x10] |= 0x10U;
     return;
   }
-  /* The port is a DFP source. */
-  CHECK((Header & 0x0120U) == 0x0120U);
+  /* The port is a DFP source, a sink to a charger, or a DFP sink after
+   * PR_Swap. */
+  CHECK((Header & 0x0120U) ==
+        (Board.Partner == PartnerCharger1 ? (Board.PdDrAccepted ? 0x0020U : 0U) :
+         (Board.PdSwapAccepted && !Board.PdSwapReverse) ? 0x0020U : 0x0120U));
   if (!PdAttached()) {
     Board.Tcpc[0x10] |= 0x10U;
     return;
@@ -431,6 +483,25 @@ PdTransmit(uint8_t Value)
   if (!Count) {
     if (Message == 3U) Board.PdAccepts++;
     if (Message == 6U) Board.PdPsRdys++;
+    if (Message == 3U && Board.PdSwapAsked && !Board.PdSwapAccepted) {
+      Board.PdSwapAccepted = 1U;
+      if (Board.PdSwapReverse) Board.PeerOffAt = Board.NowMs + 25U;
+    }
+    if (Message == 3U && Board.PdDrAsked) {
+      Board.PdDrAccepted = 1U;
+      Board.PdDrAsked = 0U;
+    }
+    if (Message == 3U && Board.PdVconnTakeback) {
+      Board.PdVconnTakeback = 0U;
+      PdQueue(15U, 0U, 6U, 0U, 0);
+    }
+    if (Message == 6U && Board.PdSwapAccepted && !Board.PdSwapReverse && !Board.PartnerSourcing) {
+      /* Our PS_RDY after the swap: VBUS from the partner, its PS_RDY, then
+       * its capabilities as the new source. */
+      Board.PartnerSourcing = 1U;
+      Board.PdCapsQueued = 0U;
+      PdQueue(20U, 0U, 6U, 0U, 0);
+    }
     if (Message == 13U) {
       Board.PdSoftResets++;
       Board.PdNextId = 0U;
@@ -442,7 +513,12 @@ PdTransmit(uint8_t Value)
     Board.PdCaps++;
     PdQueue(5U, 0U, 2U, 1U, &Rdo);
   } else if (Message == 2U) {
-    CHECK(!"the port requests as a source");
+    CHECK(Board.Partner == PartnerCharger1 || Board.PartnerSourcing);
+    Board.PdRequests++;
+    Board.PdRdo = (uint32_t)Board.PdTx[3] | ((uint32_t)Board.PdTx[4] << 8) |
+                  ((uint32_t)Board.PdTx[5] << 16) | ((uint32_t)Board.PdTx[6] << 24);
+    PdQueue(3U, 0U, 3U, 0U, 0);
+    PdQueue(30U, 0U, 6U, 0U, 0);
   } else if (Message == 15U) {
     Board.PdVdms++;
   }
@@ -491,6 +567,8 @@ OwnerSet(void *Context, int Enable)
     if (UsbTcEvidence(Port, &Evidence) ||
         UsbTcConfirm(Port, Evidence.CcStatus, Evidence.RoleControl)) return 1;
     Board.BoostOnAt = ++Board.Seq;
+    if (Board.PdSwapReverse && Board.PdSwapAccepted)
+      CHECK(Owner.SinkSuspended && Board.SinkIsolatedAt && Board.SinkIsolatedAt < Board.BoostOnAt);
     if (IsAma() && !(Board.Tcpc[0x1c] & 1U)) Board.VbusWithoutVconn++;
     Board.Sc[3] = (uint8_t)((Board.Sc[3] & ~0x10U) | 0x20U);
     Board.Sc[0xa] = 0xc3U;
@@ -537,6 +615,7 @@ Setup(void)
     Owner.Sample.ScReg03 = Board.Sc[3];
     Owner.Sample.ScReg0A = Board.Sc[0xa];
     Owner.Sample.Gpio48 = Owner.Sample.Gpio86 = (uint8_t)PinByte(0U, 0U);
+    Owner.Sink = (MTK_CHARGER_SINK_POLICY){ sizeof(Owner.Sink), 5000U, 5000U, 500U, 2500U, 0U, 0U, {0} };
     Tc.Supply = &Owner;
   }
   CHECK(Tc.State == UsbTcStopped && Tc.Attaches == 0U && Tc.LastError == 0U);
@@ -561,7 +640,15 @@ static uint32_t LastDelay;
 static void
 Tick(void)
 {
+  MTK_CHARGER_INPUT Input;
+
   LastDelay = UsbTcStep(&Tc);
+  if (Tc.Supply && (Owner.Sink.Features & MTK_CHARGER_SINK_POLICY_SUSPEND)) {
+    UsbTcInput(&Tc, &Input);
+    if ((Input.Flags & MTK_CHARGER_INPUT_SUSPEND_SINK) && !Owner.SinkSuspended)
+      Board.SinkIsolatedAt = ++Board.Seq;
+    Owner.SinkSuspended = (uint8_t)((Input.Flags & MTK_CHARGER_INPUT_SUSPEND_SINK) != 0U);
+  }
   CHECK(LastDelay <= USB_TC_BACKOFF_MAX_MS);
   Board.NowMs += LastDelay ? LastDelay : 1U;
 }
@@ -1513,6 +1600,32 @@ TestPd(void)
   CHECK((Board.Tcpc[0x10] & 0x7cU) == 0U && !(Board.Tcpc[0x11] & 0x04U));
   CHECK(Tc.VconnOns == Tc.VconnOffs);
 
+  /* The adapter gets its own supply and asks PR_Swap: our boost off, Rd on
+   * the Rd pin while VCONN stays on the Ra pin, its PS_RDY and VBUS, then a
+   * contract with us as the sink. */
+  Setup();
+  Board.Partner = PartnerAma1;
+  Board.PdRev = 2U;
+  CHECK(RunUntil(UsbTcSourcing, 5000));
+  Run(1500);
+  CHECK(Tc.Pd.Contract.Valid && Tc.Pd.PowerRole == USB_PD_ROLE_SOURCE);
+  Board.PdSwapAsked = 1U;
+  PdQueue(1U, 0U, 10U, 0U, 0);
+  Run(2000);
+  CHECK(Board.PdSwapAccepted && Board.PartnerSourcing && Tc.Pd.Swaps >= 1U);
+  CHECK(Tc.State == UsbTcSinking && Tc.Husb.Sink && Tc.Sinks == 1U && Tc.Pd.PowerRole == USB_PD_ROLE_SINK);
+  CHECK(Tc.Pd.DataRole == USB_PD_ROLE_DFP && Tc.Pd.Contract.Valid && Board.PdRequests == 1U);
+  CHECK(Charging() && (Board.Tcpc[0x1a] & 0x0fU) == 0x0eU && Board.VconnPin == 2U);
+  CHECK(Tc.SinkMv == 5000U && Tc.SinkRp == 1U && !Tc.Detaches && !Tc.Faults);
+  /* It leaves: released, VCONN off, the sink presentation back. */
+  Board.Partner = PartnerNone;
+  Board.PartnerSourcing = 0U;
+  CHECK(RunUntil(UsbTcIdle, 3000));
+  CHECK(!Tc.PdOn && Tc.Pd.State == UsbPdOff && Tc.Detaches == 1U);
+  CHECK(SinkPresentation() && Board.Tcpc[0x2f] == 0x07U && !Vbus() && VconnOff());
+  CHECK((Board.Tcpc[0x10] & 0x7cU) == 0U && !(Board.Tcpc[0x11] & 0x04U));
+  CHECK(Tc.VconnOns == Tc.VconnOffs);
+
   /* A PD 2.0 sink: Rp 3.0 A as well, revision 2.0 kept. */
   Setup();
   Board.Partner = PartnerSink2;
@@ -1588,6 +1701,161 @@ TestOwnedAccessories(void)
   PdIo = 0;
 }
 
+/* As a sink: a charger's Rp and VBUS take the sink lease and run PD. */
+static void
+TestPdSink(void)
+{
+  unsigned RoleWrites, Pin;
+  MTK_CHARGER_INPUT Input;
+
+  PdIo = 1;
+  for (Pin = 1U; Pin <= 2U; ++Pin) {
+    /* A PD 3.0 charger showing Rp 3.0 A. */
+    Setup();
+    if (Pin == 2U) {
+      Owner.Sink.MaxVoltageMv = 9000U;
+      Owner.Sink.MaxCurrentMa = 2000U;
+      Owner.Sink.MaxPowerMw = 18000U;
+    }
+    Board.Partner = PartnerCharger1;
+    Board.ChargerCc2 = (uint8_t)(Pin == 2U);
+    Board.ChargerRp = 3U;
+    Board.PdRev = 2U;
+    CHECK(RunUntil(UsbTcSinking, 5000));
+    CHECK(Tc.PdOn && Tc.Pd.PowerRole == USB_PD_ROLE_SINK && Tc.Husb.Sink && Tc.Sinks == 1U);
+    CHECK(FindMark(0U, UsbTcMarkSink) < Board.MarkCount);
+    RoleWrites = Board.CcRoleWrites;
+    Run(1500);
+    CHECK(Tc.State == UsbTcSinking && Tc.Pd.State == UsbPdSnkReady);
+    CHECK(Tc.Pd.Contract.Valid && Board.PdRequests == 1U);
+    UsbTcInput(&Tc, &Input);
+    CHECK(Input.Kind == MtkChargerInputPdFixed && Input.Flags == MTK_CHARGER_INPUT_DATA_ACTIVE);
+    CHECK(Input.VoltageMv == (Pin == 1U ? 5000U : 9000U));
+    CHECK(Input.CurrentMa == (Pin == 1U ? 500U : 2000U) && Tc.SinkInputs >= 1U);
+    CHECK(((Board.PdRdo >> 28) & 7U) == Pin && (Board.PdRdo & 0x3ffU) == Input.CurrentMa / 10U);
+    CHECK(Tc.SinkRp == 3U);
+    /* The sink presentation is never written; reception and the plug
+     * orientation are the lease's; no boost and no VCONN. */
+    CHECK(Board.CcRoleWrites == RoleWrites && SinkPresentation());
+    CHECK(Board.Tcpc[0x2f] == 0x21U && (Board.Tcpc[0x19] & 1U) == (Pin == 2U ? 1U : 0U));
+    CHECK(Charging() && !Board.VconnPin && Board.VconnOns == 0U);
+    CHECK(UsbTcPartner(&Tc) >> 16 == ((uint32_t)MTK_HUSB311_TYPEC_PARTNER_SOURCE << 8 |
+                                      MTK_HUSB311_TYPEC_PARTNER_SOURCE));
+    /* Unplugged: released after the detach time, then probing for sinks. */
+    Board.Partner = PartnerNone;
+    Run(1000);
+    CHECK(Tc.State != UsbTcSinking && !Tc.PdOn && !Tc.Husb.Sink && Tc.Detaches == 1U);
+    CHECK((Board.Tcpc[0x19] & 1U) == 0U && Charging() && Tc.LastError == 0U);
+  }
+
+  /* A charger without PD: no contract, Type-C current, the lease stays. */
+  Setup();
+  Board.Partner = PartnerCharger1;
+  CHECK(RunUntil(UsbTcSinking, 5000));
+  Run(8000);
+  CHECK(Tc.State == UsbTcSinking && Tc.Detaches == 0U && !Tc.Pd.Contract.Valid);
+  CHECK(Tc.Pd.State == UsbPdSnkDisabled && Tc.SinkMv == 0U && Tc.SinkRp == 1U);
+  /* D0 exit gives back what the lease took and leaves the role. */
+  CHECK(UsbTcStop(&Tc, 3000) == 0 && Tc.State == UsbTcStopped);
+  CHECK(Tc.Husb.State == MtkHusb311TypecStateIdle && SinkPresentation());
+  CHECK(Board.Tcpc[0x2f] == 0x07U && Vbus() && Charging());
+  /* D0 entry with the charger still there takes the lease again. */
+  UsbTcStart(&Tc);
+  CHECK(RunUntil(UsbTcSinking, 5000) && Tc.Sinks == 2U);
+  CHECK(UsbTcStop(&Tc, 3000) == 0 && SinkPresentation());
+
+  /* A charger whose Rp goes away while VBUS stays (a broken cable): the
+   * sink detaches all the same. */
+  Setup();
+  Board.Partner = PartnerCharger1;
+  Board.PdRev = 1U;
+  CHECK(RunUntil(UsbTcSinking, 5000));
+  Run(1500);
+  CHECK(Tc.Pd.Contract.Valid && Tc.Pd.Revision == 1U);
+  Board.Partner = PartnerNone;
+  Board.ExternalVbus = 1U;
+  Run(1000);
+  CHECK(Tc.State != UsbTcSinking && Tc.Detaches == 1U && !Tc.Husb.Sink);
+  Board.ExternalVbus = 0U;
+  CHECK(UsbTcStop(&Tc, 3000) == 0 && SinkPresentation());
+
+  /* Without the PD path the charger keeps the plain sink presentation. */
+  PdIo = 0;
+  Setup();
+  Board.Partner = PartnerCharger1;
+  Run(5000);
+  CHECK(Tc.State == UsbTcIdle && Tc.Sinks == 0U && Tc.Husb.State == MtkHusb311TypecStateIdle);
+  CHECK(UsbTcStop(&Tc, 3000) == 0);
+}
+
+static void
+TestPdSinkSwaps(void)
+{
+  PdIo = 1;
+  Setup();
+  Owner.Sink.Features = MTK_CHARGER_SINK_POLICY_SUSPEND;
+  Board.Partner = PartnerCharger1;
+  Board.ChargerCc2 = 1U;
+  Board.PdRev = 2U;
+  CHECK(RunUntil(UsbTcSinking, 5000U));
+  Run(1200U);
+  CHECK(Tc.Pd.Contract.Valid && Tc.Pd.DataRole == USB_PD_ROLE_UFP);
+
+  /* VCONN on CC1 while the source still supplies VBUS and BMC stays on CC2. */
+  PdQueue(1U, 0U, 11U, 0U, 0);
+  Run(150U);
+  CHECK(Tc.Pd.VconnOn && Board.VconnPin == 1U && (Board.Tcpc[0x19] & 1U));
+  CHECK(Field(1U) == 3U && Field(2U) == 2U && !Board.Pin86);
+  Board.PdVconnTakeback = 1U;
+  PdQueue(1U, 0U, 11U, 0U, 0);
+  Run(150U);
+  CHECK(!Tc.Pd.VconnOn && !Board.VconnPin && (Board.Tcpc[0x19] & 1U));
+
+  /* A sink becomes data host before a swap that makes it the power source. */
+  CHECK(!(Tc.Pd.Caps & USB_PD_CAN_PR_SWAP));
+  Board.PdDrAsked = 1U;
+  PdQueue(1U, 0U, 9U, 0U, 0);
+  Run(150U);
+  CHECK(Board.PdDrAccepted && Tc.Pd.DataRole == USB_PD_ROLE_DFP && (Tc.Pd.Caps & USB_PD_CAN_PR_SWAP));
+  Board.PdSwapAsked = Board.PdSwapReverse = 1U;
+  PdQueue(1U, 0U, 10U, 0U, 0);
+  Run(1800U);
+  CHECK(Board.PdSwapAccepted && Tc.State == UsbTcSourcing && Vbus() && Board.Pin86);
+  CHECK(Tc.Pd.Contract.Valid && Tc.Pd.PowerRole == USB_PD_ROLE_SOURCE && !Tc.Husb.Sink);
+  CHECK(Board.SinkIsolatedAt && Board.SinkIsolatedAt < Board.BoostOnAt && !Owner.SinkSuspended);
+  CHECK(UsbTcStop(&Tc, 3000U) == 0 && !Vbus() && SinkPresentation());
+
+  /* A source can give VCONN away and take it back on a live CC2 link. */
+  Setup();
+  Board.Partner = PartnerAma2;
+  Board.PdRev = 2U;
+  CHECK(RunUntil(UsbTcSourcing, 5000U));
+  Run(1200U);
+  CHECK(Tc.Pd.Contract.Valid && Board.VconnPin == 1U && Vbus());
+  Board.PdVconnTakeback = 1U;
+  PdQueue(1U, 0U, 11U, 0U, 0);
+  Run(150U);
+  CHECK(!Tc.Pd.VconnOn && !Board.VconnPin && Vbus() && (Board.Tcpc[0x19] & 1U));
+  PdQueue(1U, 0U, 11U, 0U, 0);
+  Run(150U);
+  CHECK(Tc.Pd.VconnOn && Board.VconnPin == 1U && Vbus() && Board.VconnWithVbus == 1U);
+  CHECK(UsbTcStop(&Tc, 3000U) == 0 && !Vbus() && VconnOff());
+
+  Setup();
+  Owner.Sink.Features = MTK_CHARGER_SINK_POLICY_SUSPEND;
+  Board.Partner = PartnerCharger1;
+  Board.PdRev = 2U;
+  CHECK(RunUntil(UsbTcSinking, 5000U));
+  Run(1200U);
+  CHECK(Tc.Pd.Contract.Valid);
+  Tc.PdRecover = 1U; /* Policy engine requests Type-C recovery. */
+  Tick();
+  CHECK(Tc.State == UsbTcReleasing && Field(1U) == 3U && Field(2U) == 3U && Owner.SinkSuspended);
+  CHECK(RunUntil(UsbTcIdle, 1500U) && Board.ErrorOpenMs >= 25U && SinkPresentation());
+  CHECK(!Owner.SinkSuspended && !Board.Pin86);
+  PdIo = 0;
+}
+
 int
 main(void)
 {
@@ -1601,8 +1869,10 @@ main(void)
   TestAccessories();
   TestOwnedAccessories();
   TestPd();
+  TestPdSink();
+  TestPdSinkSwaps();
   printf("USB-C source host test: %u checks passed (hot-plug, inherited source, "
          "charger, boost overload, bus faults, TCPC start-up, VCONN partners, "
-         "late Rd, RX retry, audio and debug accessories, USB PD)\n", Checks);
+         "late Rd, RX retry, audio and debug accessories, USB PD as source and sink)\n", Checks);
   return 0;
 }

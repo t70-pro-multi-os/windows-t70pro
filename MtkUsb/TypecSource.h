@@ -75,7 +75,8 @@ typedef enum {
   UsbTcMarkRelease,   /* boost off, discharge, sink presentation back */
   UsbTcMarkFault,     /* a step failed: back off and start over */
   UsbTcMarkStop,      /* UsbTcStop: D0 exit begins, and again once it is done */
-  UsbTcMarkAccessory  /* an audio accessory attached: Rp stays, no VBUS */
+  UsbTcMarkAccessory, /* an audio accessory attached: Rp stays, no VBUS */
+  UsbTcMarkSink       /* a source's Rp and VBUS: PD as a sink */
 } USB_TC_MARK;
 
 typedef enum {
@@ -86,7 +87,8 @@ typedef enum {
   UsbTcSourcing,
   UsbTcReleasing,
   UsbTcFaulted,
-  UsbTcAccessory        /* an audio accessory is attached */
+  UsbTcAccessory,       /* an audio accessory is attached */
+  UsbTcSinking          /* a source (a charger) is attached: PD as a sink */
 } USB_TC_STATE;
 
 /* Where the last recorded failure happened (bits 31:24 of LastError). */
@@ -104,14 +106,17 @@ typedef enum {
   UsbTcAtBoostLost,
   UsbTcAtPowerUp,       /* detail: power-up step << 8 | register */
   UsbTcAtVconn,         /* turning VCONN off; detail: step << 8 | register */
-  UsbTcAtPd             /* PD error recovery; status: the engine's reason
+  UsbTcAtPd,            /* PD error recovery; status: the engine's reason
                            (UsbPdErr*), detail: its state << 8 | detail */
+  UsbTcAtSink           /* the sink lease; detail: step << 8 | register */
 } USB_TC_WHERE;
 
 /* BAT0 owns the boost when USB0 has only the TCPC. The passive worker
  * supplies a fresh sample before the port step. Set updates it synchronously. */
 typedef struct {
   MTK_CHARGER_VBUS_RESULT Sample;
+  MTK_CHARGER_SINK_POLICY Sink;
+  uint8_t SinkSuspended;
   int (*Set)(void *Context, int Enable);
 } USB_TC_SUPPLY;
 
@@ -145,6 +150,11 @@ typedef struct {
   uint32_t RaAttaches;  /* VBUS came up after seeing Ra alone in this probe */
   uint32_t CheckAt;     /* NowMs of the next Type-C check while PD runs */
   uint32_t PdRecoveries; /* error recoveries the engine asked for */
+  uint8_t SinkRp;       /* as a sink: the source's Rp (0 open, 1 default,
+                           2 1.5 A, 3 3.0 A) at the last check */
+  uint32_t Sinks;       /* sink attaches */
+  uint32_t SinkInputs;  /* inputs PD set as a sink */
+  uint32_t SinkMv, SinkMa; /* the last: 0 mV leaves the Type-C current */
   USB_PD Pd;
   uint32_t LostMs;
   uint32_t WaitMs;

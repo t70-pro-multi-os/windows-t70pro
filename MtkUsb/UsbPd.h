@@ -40,7 +40,7 @@
 #define USB_PD_T_PS_SOURCE_ON      435U
 #define USB_PD_T_SRC_TRANSITION    30U
 #define USB_PD_T_SRC_RECOVER       830U
-#define USB_PD_T_VCONN_ON          100U
+#define USB_PD_T_VCONN_ON          100U /* old VCONN source waits for PS_RDY */
 #define USB_PD_T_VCONN_STABLE      50U
 #define USB_PD_T_VDM_RESPONSE      27U
 #define USB_PD_T_DISCOVER_ID       45U
@@ -117,6 +117,9 @@ typedef enum {
 #define USB_PD_CAN_VCONN_ON   0x08U
 #define USB_PD_CAN_VCONN_OFF  0x10U
 
+/* The new source is waiting for its partner's Rd after changing Rp. */
+#define USB_PD_PORT_PENDING 2
+
 /* Port actions. Every callback returns 0 on success. */
 typedef struct {
   void *Context;
@@ -126,7 +129,8 @@ typedef struct {
   int (*SetRx)(void *Context, uint8_t Rx);
   /* MESSAGE_HEADER_INFO roles for the GoodCRC the TCPC sends. */
   int (*SetRoles)(void *Context, uint8_t PowerRole, uint8_t DataRole);
-  /* Our VBUS source (the boost), and VCONN on the pin the plug leaves. */
+  /* Our VBUS source (the boost), and VCONN on the pin the plug leaves.
+   * During PR_Swap, SourceVbus can return USB_PD_PORT_PENDING before boost. */
   int (*SourceVbus)(void *Context, int On);
   int (*Vconn)(void *Context, int On);
   /* Rp (source) or Rd (sink) on the attached CC pin, for PR_Swap. */

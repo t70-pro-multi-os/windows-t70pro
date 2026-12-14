@@ -671,19 +671,34 @@ ChgReportInput (PVOID Context, ULONGLONG Token, const MTK_CHARGER_INPUT *Input)
   MTK_BATTERY_CHARGER *C = Context;
   NTSTATUS Status = STATUS_SUCCESS;
 
-  if (C == NULL || Input == NULL || Input->Size != sizeof(*Input) ||
+  if (C == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL || Input == NULL || Input->Size != sizeof(*Input) ||
       Input->Kind > MtkChargerInputPdPps || Input->Rp > MtkChargerRp3000 ||
       Input->Bc12 > MtkChargerBc12NonStandard) {
     return STATUS_INVALID_PARAMETER;
   }
-  WdfSpinLockAcquire(C->InputLock);
+  WdfWaitLockAcquire(C->Lock, NULL);
   if (!C->ClientBound || Token != C->Token) {
     Status = STATUS_INVALID_PARAMETER;
-  } else {
+  } else if (Input->Flags & MTK_CHARGER_INPUT_SUSPEND_SINK) {
+    MTK_CHARGER_CORE_IO Io = { C, ChgRead, ChgWrite, NULL, NULL, NULL };
+    UCHAR Reg14;
+    if (Input->Kind != MtkChargerInputNone || (Input->Flags & MTK_CHARGER_INPUT_SOURCING)) {
+      Status = STATUS_INVALID_PARAMETER;
+    } else if (!C->Resources || !C->OtgReady || C->Otg.State != MtkSc8989xOtgStateIdle ||
+               InterlockedCompareExchange(&C->Active, 0, 0) == 0 ||
+               ChgRead(C, 0x14, &Reg14) || !MtkChargerCorePartSupported(Reg14)) {
+      Status = STATUS_DEVICE_NOT_READY;
+    } else if (MtkChargerCoreSuspendInput(&C->Core, &Io) != MtkChargerCoreOk) {
+      Status = STATUS_DEVICE_HARDWARE_ERROR;
+    }
+  }
+  if (NT_SUCCESS(Status)) {
+    WdfSpinLockAcquire(C->InputLock);
     C->Input = *Input;
     C->InputValid = TRUE;
+    WdfSpinLockRelease(C->InputLock);
   }
-  WdfSpinLockRelease(C->InputLock);
+  WdfWaitLockRelease(C->Lock);
   if (NT_SUCCESS(Status)) {
     InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
     if (C->RequestPoll != NULL) {
@@ -875,6 +890,7 @@ ChgQuerySinkPolicy (PVOID Context, MTK_CHARGER_SINK_POLICY *Policy)
   Policy->MaxCurrentMa = 2000;
   Policy->MaxPowerMw = 18000;
   Policy->AllowPps = 0;
+  Policy->Features = MTK_CHARGER_SINK_POLICY_SUSPEND;
   return STATUS_SUCCESS;
 }
 

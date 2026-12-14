@@ -114,6 +114,9 @@ MTK_CHARGER_CORE_RESULT MtkChargerCorePoll(MTK_CHARGER_CORE *Core, const MTK_CHA
                                            const MTK_CHARGER_CORE_INPUTS *Inputs);
 /* Read REG00-REG14 into Core->Regs (no writes). */
 MTK_CHARGER_CORE_RESULT MtkChargerCoreSample(MTK_CHARGER_CORE *Core, const MTK_CHARGER_CORE_IO *Io);
+/* Assert and verify SC89890H input Hi-Z while BAT0 owns a non-sourcing port. */
+MTK_CHARGER_CORE_RESULT MtkChargerCoreSuspendInput(MTK_CHARGER_CORE *Core,
+                                                 const MTK_CHARGER_CORE_IO *Io);
 uint8_t MtkChargerCorePartSupported(uint8_t Reg14);
 
 #endif

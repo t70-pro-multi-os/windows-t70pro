@@ -248,13 +248,15 @@ UpdateRx(USB_PD *Pd, int Force)
   Pd->RxNow = Rx;
 }
 
-static void
+static int
 SetRoles(USB_PD *Pd)
 {
   if (Pd->Io.SetRoles(Pd->Io.Context, Pd->PowerRole, Pd->DataRole)) {
     Pd->IoErrors++;
     Note(Pd, UsbPdErrPort, 1U);
+    return 1;
   }
+  return 0;
 }
 
 static void
@@ -887,9 +889,13 @@ FinishReply(USB_PD *Pd)
   }
   switch (Reply) {
     case UsbPdReplyDrSwap:
-      Pd->Swaps++;
       Pd->DataRole ^= 1U;
-      SetRoles(Pd);
+      if (SetRoles(Pd)) {
+        Pd->DataRole ^= 1U;
+        ErrorRecovery(Pd);
+        return;
+      }
+      Pd->Swaps++;
       UpdateRx(Pd, 0);
       /* Stock DFP_FLOW_DELAY_DRSWAP, then discovery as the new DFP. */
       Pd->IdentityDone = Pd->SvidsDone = 0U;
@@ -1330,7 +1336,11 @@ SourceStep(USB_PD *Pd)
         Pd->Deadline = Pd->Now + USB_PD_T_SAFE0V;
       }
       if (Pd->Step == 0U) {
-        if (!VbusIs(Pd, USB_PD_VBUS_SAFE0V) && !Due(Pd, Pd->Deadline)) {
+        if (!VbusIs(Pd, USB_PD_VBUS_SAFE0V)) {
+          if (Due(Pd, Pd->Deadline)) {
+            Note(Pd, UsbPdErrTimeout, 0x50U);
+            ErrorRecovery(Pd);
+          }
           return;
         }
         Pd->Step = 1U;
@@ -1581,7 +1591,10 @@ SwapStep(USB_PD *Pd)
         }
         Pd->PowerRole = USB_PD_ROLE_SINK;
         Pd->SinkTx = 0U;
-        SetRoles(Pd);
+        if (SetRoles(Pd)) {
+          ErrorRecovery(Pd);
+          return;
+        }
         (void)SendControl(Pd, CtrlPsRdy);
         Pd->Step = 2U;
         return;
@@ -1628,31 +1641,47 @@ SwapStep(USB_PD *Pd)
         ErrorRecovery(Pd);
       }
       return;
-    case UsbPdPrsSnkOn:
+    case UsbPdPrsSnkOn: {
+      int Status;
       Pd->RxValid = 0U;
       if (!Pd->Entered) {
         Pd->Entered = 1U;
-        if (Pd->Io.Present(Pd->Io.Context, USB_PD_ROLE_SOURCE) ||
-            Pd->Io.SourceVbus(Pd->Io.Context, 1)) {
+        Pd->Deadline = Pd->Now + USB_PD_T_PS_SOURCE_ON;
+      }
+      if (Pd->Step < 3U && Due(Pd, Pd->Deadline)) {
+        Note(Pd, UsbPdErrPort, 6U);
+        ErrorRecovery(Pd);
+        return;
+      }
+      if (Pd->Step == 0U) {
+        if (!VbusIs(Pd, USB_PD_VBUS_SAFE0V)) return;
+        if (Pd->Io.Present(Pd->Io.Context, USB_PD_ROLE_SOURCE)) {
           Pd->IoErrors++;
           ErrorRecovery(Pd);
           return;
         }
-        Pd->Deadline = Pd->Now + USB_PD_T_PS_SOURCE_ON;
+        Pd->Step = 1U;
       }
-      if (Pd->Step == 0U) {
-        if (!VbusIs(Pd, USB_PD_VBUS_PRESENT)) {
-          if (Due(Pd, Pd->Deadline)) {
-            Note(Pd, UsbPdErrPort, 6U);
-            ErrorRecovery(Pd);
-          }
+      if (Pd->Step == 1U) {
+        Status = Pd->Io.SourceVbus(Pd->Io.Context, 1);
+        if (Status == USB_PD_PORT_PENDING) return;
+        if (Status != 0) {
+          Pd->IoErrors++;
+          ErrorRecovery(Pd);
           return;
         }
+        Pd->Step = 2U;
+      }
+      if (Pd->Step == 2U) {
+        if (!VbusIs(Pd, USB_PD_VBUS_PRESENT)) return;
         Pd->PowerRole = USB_PD_ROLE_SOURCE;
-        SetRoles(Pd);
+        if (SetRoles(Pd)) {
+          ErrorRecovery(Pd);
+          return;
+        }
         SinkInput(Pd, 0U, 0U);
         (void)SendControl(Pd, CtrlPsRdy);
-        Pd->Step = 1U;
+        Pd->Step = 3U;
         return;
       }
       if (Pd->TxPending) {
@@ -1667,6 +1696,7 @@ SwapStep(USB_PD *Pd)
       Pd->Connected = 1U;
       Enter(Pd, UsbPdSrcStartup);
       return;
+    }
     case UsbPdVconnSwap:
       /* Stock pe_vcs_*: the VCONN source waits for the partner's PS_RDY and
        * turns VCONN off; the other side turns VCONN on and sends PS_RDY. */
@@ -1682,7 +1712,8 @@ SwapStep(USB_PD *Pd)
           }
           Pd->VconnOn = 1U;
           UpdateRx(Pd, 0);
-          (void)SendControl(Pd, CtrlPsRdy);
+          /* Settle before PS_RDY, within the partner's tVCONNSourceOn window. */
+          Pd->Deadline = Pd->Now + USB_PD_T_VCONN_STABLE;
           Pd->Step = 1U;
           return;
         }
@@ -1693,6 +1724,8 @@ SwapStep(USB_PD *Pd)
           Pd->RxValid = 0U;
           if (Pd->Io.Vconn(Pd->Io.Context, 0)) {
             Pd->IoErrors++;
+            ErrorRecovery(Pd);
+            return;
           }
           Pd->VconnOn = 0U;
           UpdateRx(Pd, 0);
@@ -1704,6 +1737,14 @@ SwapStep(USB_PD *Pd)
           Note(Pd, UsbPdErrTimeout, 0x52U);
           StartHardReset(Pd);
         }
+        return;
+      }
+      if (Pd->Step == 1U) {
+        if (!Due(Pd, Pd->Deadline)) {
+          return;
+        }
+        (void)SendControl(Pd, CtrlPsRdy);
+        Pd->Step = 2U;
         return;
       }
       if (Pd->TxPending) {

@@ -332,6 +332,7 @@ static struct {
   /* PD: transmissions (no partner answers them) and the last transmit buffer. */
   ULONG PdTransmits,PdHardResets;
   UCHAR PdTx[32];
+  BOOLEAN PdAck;
   struct { UCHAR Device,Register,Value; } Log[128];
   ULONG LogCount;
   struct { BOOLEAN Created,Opened; ULONG Device; } Targets[TEST_BOARD_TARGETS];
@@ -1681,11 +1682,11 @@ static NTSTATUS UsbTestBoardI2c(ULONG Device,PWDF_MEMORY_DESCRIPTOR Input,ULONG_
         CHECK(!(UsbTestBoard.Tcpc[0x19]&1) && !UsbTestBoardVbus());
       }
       UsbTestBoard.Tcpc[Register]=Value;break;
-    // TRANSMIT: nothing answers with a GoodCRC; a Hard Reset always goes out.
+    // TRANSMIT completes when the paired test has a PD partner.
     case 0x50:
       UsbTestBoard.PdTransmits++;
       if((Value&7)==5) {UsbTestBoard.PdHardResets++;UsbTestBoard.Tcpc[0x10]|=0x40;UsbTestBoard.Tcpc[0x2f]=0;}
-      else UsbTestBoard.Tcpc[0x10]|=0x10;
+      else UsbTestBoard.Tcpc[0x10]|=UsbTestBoard.PdAck?0x40:0x10;
       break;
     case 0x23: CHECK(Value==0x33);break;
     case 0x90: CHECK(Value==0x07);UsbTestBoard.Tcpc[Register]=Value;break;
@@ -1802,6 +1803,7 @@ static NTSTATUS NTAPI UsbTestQueryCharger(PWDF_DRIVER_GLOBALS Globals,WDFIOTARGE
     I->Header.Context=&UsbTestBat;
     I->Bind=ChgBind;I->Unbind=ChgUnbind;I->ReportInput=ChgReportInput;
     I->SetVbusSource=ChgSetVbusSource;I->QueryVbusSource=ChgQueryVbusSource;
+    I->QuerySinkPolicy=ChgQuerySinkPolicy;
   }
   UsbTestSupplyRef(I->Header.Context);
   return STATUS_SUCCESS;
@@ -5475,6 +5477,18 @@ static VOID UsbTestTcRun(USB_CONTROLLER *D,ULONG Ms) {
   while((LONG)(End-UsbTestBoard.NowMs)>0 && Ticks++<20000) UsbTestTcTick(D);
   CHECK(Ticks<20000);
 }
+static VOID UsbTestBoardPdReceive(UCHAR Id,UCHAR Type,UCHAR Count,const ULONG *Objects) {
+  USHORT Header=(USHORT)((Count<<12)|(Id<<9)|0x1a0U|Type);
+  CHECK(!(UsbTestBoard.Tcpc[0x10]&0x04) && Count<=7);
+  UsbTestBoard.Tcpc[0x10]|=0x04;
+  UsbTestBoard.Tcpc[0x30]=(UCHAR)(3+4*Count);
+  UsbTestBoard.Tcpc[0x31]=0;
+  UsbTestBoard.Tcpc[0x32]=(UCHAR)Header;
+  UsbTestBoard.Tcpc[0x33]=(UCHAR)(Header>>8);
+  for(UCHAR I=0;I<Count;I++) {
+    for(UCHAR J=0;J<4;J++) UsbTestBoard.Tcpc[0x34+4*I+J]=(UCHAR)(Objects[I]>>(8*J));
+  }
+}
 /* Run until the machine reaches State, for at most Ms of board time. */
 static BOOLEAN UsbTestTcRunUntil(USB_CONTROLLER *D,USB_TC_STATE State,ULONG Ms) {
   ULONG End=UsbTestBoard.NowMs+Ms,Ticks=0;
@@ -5613,11 +5627,15 @@ static VOID UsbTestBatteryAndUsb(VOID) {
   UsbTestGpioMode=GpioOne;
   CHECK(UsbTestTcRunUntil(D,UsbTcSourcing,4000));
   CHECK(UsbTestBoardSourcing() && B->ClientAskedBoost && B->VbusState==MtkChargerVbusOn);
+  MTK_CHARGER_INPUT Suspend={0};
+  Suspend.Size=sizeof(Suspend);
+  Suspend.Flags=MTK_CHARGER_INPUT_DATA_ACTIVE|MTK_CHARGER_INPUT_SUSPEND_SINK;
+  CHECK(ChgReportInput(B,B->Token,&Suspend)==STATUS_DEVICE_NOT_READY);
   UsbTestTcRun(D, 220);
   CHECK(D->Tc.PdOn && UsbTestBoard.PdTransmits && !UsbTestBoard.PdHardResets);
   CHECK(UsbTestBoard.PdTx[0]==6 && (UsbTestBoard.PdTx[1]&0x1f)==1);
   CHECK(((ULONG)UsbTestBoard.PdTx[3] | ((ULONG)UsbTestBoard.PdTx[4]<<8) |
-         ((ULONG)UsbTestBoard.PdTx[5]<<16) | ((ULONG)UsbTestBoard.PdTx[6]<<24))==0x04019032U);
+         ((ULONG)UsbTestBoard.PdTx[5]<<16) | ((ULONG)UsbTestBoard.PdTx[6]<<24))==0x24019032U);
   CHECK((B->Input.Flags&MTK_CHARGER_INPUT_SOURCING) && UsbTestBoard.PinWrites && UsbTestBoard.ChargerWrites);
   CHECK(D->TcTargets[USB_TC_TCPC] && !D->TcTargets[USB_TC_CHARGER] &&
         !D->TcTargets[USB_TC_PIN48] && !D->TcTargets[USB_TC_PIN86]);
@@ -5640,6 +5658,44 @@ static VOID UsbTestBatteryAndUsb(VOID) {
   UsbTestBoard.Sc[0x0b]=0x14;
   (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
   CHECK(State==MtkBatteryChargerCharging);
+  // 9 V fixed PD goes through the actual BAT0 policy and input API.
+  UsbTestBoard.PdAck=TRUE;
+  UsbTestTcRun(D,45);
+  CHECK(D->Tc.Pd.State==UsbPdSnkWaitCaps);
+  const ULONG SourceCaps[]={0x0001912cU,0x0802d0c8U};
+  UsbTestBoardPdReceive(0,1,2,SourceCaps);
+  UsbTestTcRun(D,10);
+  CHECK(D->Tc.Pd.State==UsbPdSnkSelectCap && D->Tc.Pd.RequestMv==9000 && D->Tc.Pd.RequestMa==2000);
+  CHECK(B->Input.Kind==MtkChargerInputTypec);
+  UsbTestBoardPdReceive(1,3,0,NULL);
+  UsbTestTcRun(D,5);
+  CHECK(D->Tc.Pd.State==UsbPdSnkTransition && B->Input.Kind==MtkChargerInputTypec);
+  UsbTestBoard.Sc[0x11]=0xc0; // 9 V in the charger VBUS ADC.
+  UsbTestBoardPdReceive(2,6,0,NULL);
+  UsbTestTcRun(D,10);
+  CHECK(D->Tc.Pd.Contract.Valid && B->Input.Kind==MtkChargerInputPdFixed);
+  CHECK(B->Input.VoltageMv==9000 && B->Input.CurrentMa==2000);
+  CHECK((B->Input.Flags&(MTK_CHARGER_INPUT_DATA_ACTIVE|MTK_CHARGER_INPUT_UNCONSTRAINED))==
+        (MTK_CHARGER_INPUT_DATA_ACTIVE|MTK_CHARGER_INPUT_UNCONSTRAINED));
+  (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
+  CHECK(B->Core.Target.InputMa==500); // An unknown battery temperature still limits input.
+  MTK_BATTERY_STATE Battery={0};
+  Battery.Flags=MTK_BATTERY_STATE_TEMPERATURE_VALID;
+  Battery.TemperatureDeciC=250;
+  Battery.VoltageMv=3900;
+  Battery.UiPercent=42;
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.InputMa==2000 && !B->Core.Bc12Runs && !B->ClientAskedBoost);
+  MTK_CHARGER_INPUT Contract=B->Input;
+  CHECK(ChgReportInput(B,B->Token+1,&Suspend)==STATUS_INVALID_PARAMETER);
+  ULONG Pins=UsbTestBoard.PinWrites;
+  CHECK(ChgReportInput(B,B->Token,&Suspend)==STATUS_SUCCESS && (UsbTestBoard.Sc[0]&0x80));
+  UsbTestBoard.Sc[0]&=0x7f; // Even after the chip drops Hi-Z, a poll holds the isolation.
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK((UsbTestBoard.Sc[0]&0x80) && UsbTestBoard.PinWrites==Pins && !B->Core.Bc12Runs);
+  CHECK(ChgReportInput(B,B->Token,&Contract)==STATUS_SUCCESS);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(!(UsbTestBoard.Sc[0]&0x80) && B->Core.Target.InputMa==2000);
   UsbTestBoard.Partner=BoardNone;
   UsbTestBoard.Sc[0x0b]=0;UsbTestBoard.Sc[0x11]=0;
   (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);

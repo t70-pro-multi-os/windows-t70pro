@@ -2219,7 +2219,8 @@ static void UsbTcDiag(USB_CONTROLLER *D) {
   ULONG Events=T->Attaches+T->Detaches+T->Faults+T->VconnOns+T->VconnOffs+T->Accessories+
                D->AccState.Sequence+D->AccOverruns+T->RxRetries+(T->RaTimeouts!=0U)+P->Starts+P->Contracts+P->HardResetsSent+
                P->HardResetsReceived+P->SoftResets+P->Swaps+T->PdRecoveries+P->Svids+
-               (ULONG)P->IdentityDone+(ULONG)P->CableDone+((ULONG)P->State<<20);
+               (ULONG)P->IdentityDone+(ULONG)P->CableDone+((ULONG)P->State<<20)+
+               T->Sinks+T->SinkInputs+((ULONG)T->SinkRp<<28);
   ULONG Index,Count;
   ULONGLONG Now=UsbNow(NULL);
   if(State==D->TcDiagState && T->LastError==D->TcDiagError && Events==D->TcDiagEvents &&
@@ -2241,6 +2242,8 @@ static void UsbTcDiag(USB_CONTROLLER *D) {
                          ((ULONG)D->AccState.Flags<<8)|D->AccState.CcStatus);
   UsbDiag(L"TcAccessories",(T->Accessories<<16)|(D->AccState.Sequence&0xffffU));
   UsbDiag(L"TcAccessoryCalls",(D->AccCalls<<16)|(D->AccOverruns&0xffffU));
+  UsbDiag(L"TcSink",((ULONG)T->SinkRp<<24)|((T->Sinks&0xfffU)<<12)|(T->SinkInputs&0xfffU));
+  UsbDiag(L"TcSinkInput",((T->SinkMv&0xffffU)<<16)|(T->SinkMa&0xffffU));
   /* USB Power Delivery: the engine state and roles, the contract, what
    * discovery found, the reset and error counters and the last messages. */
   UsbDiag(L"TcPd",((ULONG)P->State<<24)|((ULONG)P->Revision<<16)|((ULONG)P->Contract.Valid<<15)|
@@ -2388,6 +2391,8 @@ static void UsbChargerDropLocked(USB_CHARGER *C) {
   RtlZeroMemory(&C->Api,sizeof(C->Api));
   C->Target=NULL;
   C->Reported=FALSE;
+  RtlZeroMemory(&C->Supply.Sink,sizeof(C->Supply.Sink));
+  C->Supply.SinkSuspended=0;
 }
 
 static void UsbChargerRemoving(WDFIOTARGET Target) {
@@ -2468,7 +2473,14 @@ static BOOLEAN UsbChargerConnect(USB_CONTROLLER *D) {
        Api.Bind && Api.Unbind && Api.ReportInput && Api.SetVbusSource && Api.QueryVbusSource) {
       ULONGLONG Token=0;
       if(Api.Bind(Api.Header.Context,&Client,&Token)==STATUS_SUCCESS && Token) {
+        MTK_CHARGER_SINK_POLICY Policy={sizeof(Policy)};
         C->Target=Target;C->Api=Api;C->Token=Token;C->Reported=FALSE;C->UnboundOff=FALSE;
+        if(Api.QuerySinkPolicy && Api.QuerySinkPolicy(Api.Header.Context,&Policy)==STATUS_SUCCESS &&
+           Policy.Size==sizeof(Policy) && Policy.MinVoltageMv>=5000 &&
+           Policy.MaxVoltageMv>=Policy.MinVoltageMv && Policy.MaxVoltageMv<=9000 &&
+           Policy.MaxCurrentMa && Policy.MaxCurrentMa<=2000 && Policy.MaxPowerMw && Policy.MaxPowerMw<=18000) {
+          C->Supply.Sink=Policy;
+        }
         Connected=TRUE;
       }
     }
@@ -2508,6 +2520,7 @@ static BOOLEAN UsbChargerReport(USB_CONTROLLER *D) {
   Input.Sequence++;
   if(C->Api.ReportInput(C->Api.Header.Context,C->Token,&Input)!=STATUS_SUCCESS) return FALSE;
   C->Last=Input;C->Reported=TRUE;
+  C->Supply.SinkSuspended=(uint8_t)((Input.Flags&MTK_CHARGER_INPUT_SUSPEND_SINK)!=0);
   return TRUE;
 }
 static ULONG UsbTcPortStep(USB_CONTROLLER *D) {
@@ -2547,8 +2560,15 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
       }
       C->Supply.Sample=R;
       if(UsbChargerReport(D)) {
+        USB_PD_STATE Previous=D->Tc.Pd.State;
+        BOOLEAN WasSink=(BOOLEAN)D->Tc.Husb.Sink;
+        ULONG Inputs=D->Tc.SinkInputs;
         Delay=UsbTcPortStep(D);
-        if(C->Supply.Sample.State!=R.State) (void)UsbChargerReport(D);
+        if((C->Supply.Sample.State!=R.State || WasSink!=D->Tc.Husb.Sink ||
+            Inputs!=D->Tc.SinkInputs || Previous!=D->Tc.Pd.State) && !UsbChargerReport(D)) {
+          D->Tc.Stopping=1;
+          Delay=0;
+        }
         UsbChargerUnlock(C);
         return Delay;
       }
@@ -2557,7 +2577,7 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
   // Keep the controller alive. Only the independent Type-C state machine
   // may need to unwind if the owner went away during a probe or a boost.
   if((C->Token || C->UnboundOff) &&
-     (D->Tc.State==UsbTcSourcing || D->Tc.State==UsbTcProbing ||
+     (D->Tc.State==UsbTcSourcing || D->Tc.State==UsbTcSinking || D->Tc.State==UsbTcProbing ||
       D->Tc.State==UsbTcAccessory || D->Tc.State==UsbTcReleasing ||
       D->Tc.State==UsbTcFaulted)) {
     D->Tc.Stopping=1;
