@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../Bootstrap.h"
+#include "../RadioChannels.h"
 #include "../Firmware.h"
 #include <ntifs.h>
 #include <bcrypt.h>
@@ -32,6 +33,9 @@ static unsigned BtifEnableCalls, BtifRestoreCalls;
 static BOOLEAN FailBtifEnable, FailBtifRestore, RestoreAfterPowerOff;
 static BOOLEAN FailScoMaskWriteOnce, FailScoRestoreOnce;
 static BOOLEAN DeadIsland;
+static BOOLEAN Vcn28Available, FailLnaSet;
+static ULONG LnaRefs, ActiveLna;
+static unsigned Vcn28Writes;
 static ULONGLONG Now100ns;
 
 /* Start progress reports, with the board state each one was reported in. */
@@ -177,6 +181,10 @@ UCHAR KeGetCurrentIrql(VOID)
 
 static NTSTATUS WaitBoard(ULONG Microseconds)
 {
+    if (Vcn28Available && BootOn(&Board) && Microseconds == MTK_VCN28_ENABLE_DELAY_US) {
+        Board.RailTime += Microseconds;
+        return STATUS_SUCCESS;
+    }
     if (Microseconds == 270 || (Microseconds == 10 && !BootReset(&Board)) ||
         (Microseconds == 300 && Board.RuntimeAdie)) {
         CHECK(!WaitRail(&Board, Microseconds));
@@ -423,6 +431,11 @@ NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
 int MtkConnPmicRead(void *Context, unsigned Address, unsigned *Value)
 {
     CHECK(Context == &Device.Pmic && Device.Pmic.Lease == PmicActive && PmicActive);
+    if (Address == MTK_VCN28_STATUS) {
+        if (!Vcn28Available) return STATUS_INVALID_PARAMETER;
+        *Value = PMIC(&Board, MTK_VCN28_ENABLE) & 1U ? 0x8000U : 0;
+        return STATUS_SUCCESS;
+    }
     return ReadRailPmic(&Board, Address, Value);
 }
 
@@ -431,6 +444,13 @@ int MtkConnPmicWrite(void *Context, unsigned Address, unsigned Value)
     CHECK(Context == &Device.Pmic && Device.Pmic.Lease == PmicActive && PmicActive);
     if (Device.Rails.RuntimeOwner) {
         Board.RuntimeAdie = Device.Rails.RuntimeAdie;
+    }
+    if (Address == MTK_VCN28_ENABLE || Address == MTK_VCN28_OP_ENABLE ||
+        Address == MTK_VCN28_OP_CONFIG) {
+        CHECK(Vcn28Available && Board.Chip == 0x6631U && Value <= 0xFFFFU);
+        ++Vcn28Writes;
+        PMIC(&Board, Address) = (unsigned short)Value;
+        return STATUS_SUCCESS;
     }
     return WriteRailPmic(&Board, Address, Value);
 }
@@ -474,8 +494,8 @@ static void Fresh(unsigned Chip)
 static void Record(uint64_t Base)
 {
     RecordImage = (MTK_CONN_EMI_HANDOFF){
-        MTK_CONN_EMI_HANDOFF_SIGNATURE, MTK_CONN_EMI_HANDOFF_VERSION, sizeof(RecordImage),
-        Base, MTK_CONN_EMI_HANDOFF_EMI_BYTES, Base, MTK_CONN_EMI_HANDOFF_EMI_BYTES, {0, 0}};
+        MTK_CONN_EMI_HANDOFF_SIGNATURE, MTK_CONN_EMI_HANDOFF_LEGACY, sizeof(RecordImage),
+        Base, MTK_CONN_EMI_HANDOFF_EMI_BYTES, Base, MTK_CONN_EMI_HANDOFF_EMI_BYTES, 0, 0};
 }
 
 // Only a firmware record naming a valid LK consys window is accepted; the
@@ -503,6 +523,15 @@ static void ReadEmiRecord(void)
     CHECK(MtkConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_SUCCESS &&
           Device.EmiHandoffValid && Device.EmiHandoffBase == EMI_BASE);
     CHECK(RecordMaps == Before + RTL_NUMBER_OF(Bad) + 3 && RecordMaps == RecordUnmaps);
+    CHECK(!Device.GpsEmiProtected);
+    RecordImage.Version = MTK_CONN_EMI_HANDOFF_VERSION;
+    RecordImage.Features = MTK_CONN_EMI_GPS_PROTECTED;
+    CHECK(MtkConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_SUCCESS && Device.GpsEmiProtected);
+    RecordImage.Features |= 2U;
+    CHECK(MtkConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_DEVICE_NOT_READY &&
+          !Device.GpsEmiProtected);
+    Record(EMI_BASE);
+    CHECK(MtkConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_SUCCESS && !Device.GpsEmiProtected);
 }
 
 static void Prepare(void)
@@ -857,6 +886,85 @@ static void TestScoIrqMask(const MTK_CONN_ROM_SET Images[2])
     Closed();
 }
 
+static VOID NTAPI LnaReference(PVOID Context)
+{
+    CHECK(Context == &LnaRefs && !LnaRefs);
+    ++LnaRefs;
+}
+
+static VOID NTAPI LnaDereference(PVOID Context)
+{
+    CHECK(Context == &LnaRefs && LnaRefs == 1 && !ActiveLna);
+    --LnaRefs;
+}
+
+static NTSTATUS NTAPI LnaAcquire(PVOID Context, ULONG Pin, PULONGLONG Token)
+{
+    CHECK(Context == &LnaRefs && LnaRefs == 1 && (Pin == 25 || Pin == 26) &&
+          !(ActiveLna & (1U << Pin)));
+    ActiveLna |= 1U << Pin;
+    *Token = Pin;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI LnaSet(PVOID Context, ULONGLONG Token, MTK_GPS_LNA_STATE State)
+{
+    CHECK(Context == &LnaRefs && LnaRefs == 1 && (Token == 25 || Token == 26) &&
+          (ActiveLna & (1U << Token)) && (State == MtkGpsLnaOn || State == MtkGpsLnaOff));
+    return FailLnaSet ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI LnaRelease(PVOID Context, ULONGLONG Token)
+{
+    CHECK(Context == &LnaRefs && LnaRefs == 1 && (Token == 25 || Token == 26) &&
+          (ActiveLna & (1U << Token)));
+    ActiveLna &= ~(1U << Token);
+    return STATUS_SUCCESS;
+}
+
+static void TestRadioHardware(const MTK_CONN_ROM_SET Images[2])
+{
+    const MTK_GPS_LNA_INTERFACE Lna = {
+        {sizeof(Lna), MTK_GPS_LNA_INTERFACE_VERSION, &LnaRefs, LnaReference, LnaDereference},
+        LnaAcquire, LnaSet, LnaRelease
+    };
+    const ULONG Gps = 1U << MTK_CONN_RADIO_GPS, L5 = 1U << MTK_CONN_RADIO_GPS_L5;
+    const ULONG Fm = 1U << MTK_CONN_RADIO_FM;
+    for (unsigned Variant = 0; Variant < 2; ++Variant) {
+        Fresh(Variant ? 0x6635U : 0x6631U);
+        Prepare();
+        Vcn28Available = !Variant;
+        Vcn28Writes = 0;
+        PMIC(&Board, MTK_VCN28_ENABLE) = 0x102;
+        PMIC(&Board, MTK_VCN28_OP_ENABLE) = 0x100;
+        PMIC(&Board, MTK_VCN28_OP_CONFIG) = 0x203;
+        CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
+        Device.GpsEmiProtected = TRUE;
+        MtkConnInitRadioHardware(&Device, &Lna);
+        CHECK(Device.RadioAvailable == (Gps | L5 | Fm) && LnaRefs == 1);
+        CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_FM) == STATUS_SUCCESS);
+        CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_GPS) == STATUS_SUCCESS &&
+              ActiveLna == 1U << 25);
+        CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_GPS_L5) == STATUS_SUCCESS &&
+              ActiveLna == ((1U << 25) | (1U << 26)));
+        CHECK(Device.Vcn28.Users == (MTK_VCN28_FM | MTK_VCN28_GPS));
+        CHECK(MtkConnReleaseRadioFunction(&Device, MTK_CONN_RADIO_GPS) == STATUS_SUCCESS &&
+              ActiveLna == 1U << 26 && Device.Vcn28.Users == (MTK_VCN28_FM | MTK_VCN28_GPS));
+        CHECK(MtkConnSetGpsLna(&Device, MTK_CONN_RADIO_GPS_L5, FALSE) == STATUS_SUCCESS);
+        FailLnaSet = TRUE;
+        CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_GPS) == STATUS_IO_DEVICE_ERROR &&
+              Device.RadioUsers == (Fm | L5) && ActiveLna == 1U << 26);
+        FailLnaSet = FALSE;
+        CHECK(MtkConnReleaseRadioFunction(&Device, MTK_CONN_RADIO_FM) == STATUS_SUCCESS &&
+              Device.Vcn28.Users == MTK_VCN28_GPS);
+        CHECK(MtkConnStop(&Device) == STATUS_SUCCESS && !LnaRefs && !ActiveLna && !Device.RadioUsers);
+        CHECK(PMIC(&Board, MTK_VCN28_OP_ENABLE) == 0x100 && PMIC(&Board, MTK_VCN28_OP_CONFIG) == 0x203);
+        CHECK(PMIC(&Board, MTK_VCN28_ENABLE) == (Variant ? 0x102 : 0x103));
+        CHECK(Variant ? Vcn28Writes == 0 : Vcn28Writes >= 5);
+        Closed();
+    }
+}
+
 static void TestBtifClock(const MTK_CONN_ROM_SET Images[2])
 {
     Fresh(0x6631U);
@@ -916,6 +1024,7 @@ int main(int Argc, char **Argv)
     CHECK(RomIo.OpenFiles == 6 && RomIo.ClosedFiles == 6 && RomIo.ClosedDirectories == 1 && RomIo.Pools == 6);
     CHECK(MtkConnLoadFirmware(&TestDriver, &Firmware) == STATUS_INVALID_DEVICE_STATE);
     MTK_CONN_ROM_SET *Set = Firmware.Images;
+    TestRadioHardware(Set);
     for (unsigned Variant = 0; Variant < 2; ++Variant) {
         unsigned Chip = Variant == 0 ? 0x6631U : 0x6635U;
         Fresh(Chip);

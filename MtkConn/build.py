@@ -34,6 +34,7 @@ RADIO_CHANNELS = PORT / "RadioChannels.c"
 RADIO_PDO = PORT / "RadioPdo.c"
 PMIC = WINDOWS / "MtkBtif/ConnPmic.c"
 CONN_CORE = [CORE / f"MtkConn{name}.c" for name in ("Boot", "Power", "Rails", "Rom")]
+CONN_CORE.append(CORE / "MtkVcn28Core.c")
 
 
 def run(*command):

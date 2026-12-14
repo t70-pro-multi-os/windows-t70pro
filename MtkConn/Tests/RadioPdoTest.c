@@ -52,7 +52,33 @@ static RADIO_CHILD Child;
 static RADIO_WORK Work;
 static MOCK_QUEUE Default, Read, Events;
 static MOCK_FILE Owner, Other;
-static ULONG Lock, Adie = 0x6635U;
+static ULONG Lock;
+static MTK_CONN_BOOTSTRAP Hardware = {.Adie = 0x6635U};
+static UCHAR GpsMemory[MTK_CONN_EMI_SIZE];
+static BOOLEAN FailPrep;
+static ULONG LnaCalls;
+
+NTSTATUS MtkConnPrepareRadioFunction(MTK_CONN_BOOTSTRAP *Given, ULONG Function)
+{
+    assert(Lock && Given == &Hardware && !(Given->RadioUsers & (1U << Function)));
+    if (FailPrep) return STATUS_IO_DEVICE_ERROR;
+    Given->RadioUsers |= 1U << Function;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Given, ULONG Function)
+{
+    assert(Lock && Given == &Hardware && (Given->RadioUsers & (1U << Function)));
+    Given->RadioUsers &= ~(1U << Function);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MtkConnSetGpsLna(MTK_CONN_BOOTSTRAP *Given, ULONG Function, BOOLEAN On)
+{
+    assert(Lock && Given == &Hardware && Function == MTK_CONN_RADIO_GPS_L5 && On);
+    ++LnaCalls;
+    return STATUS_SUCCESS;
+}
 static ULONGLONG Now;
 static BOOLEAN Delayed, NoAck;
 
@@ -129,7 +155,12 @@ static VOID Wake(PVOID Context)
     MTK_RADIO_TX_VIEW View;
     if (!MtkRadioNextTx(&Channels, &View)) return;
     assert(MtkRadioTxPosted(&Channels, View.Ticket));
-    if (View.Operation != MtkRadioData) assert(MtkRadioControlReply(&Channels, View.Ticket, true));
+    if (View.Operation != MtkRadioData) {
+        assert(Hardware.RadioUsers & (1U << View.Function));
+        assert(MtkRadioControlReply(&Channels, View.Ticket, true));
+        if (View.Operation == MtkRadioFunctionOff)
+            assert(MtkConnReleaseRadioFunction(&Hardware, View.Function) == STATUS_SUCCESS);
+    }
 }
 static MTK_CONN_BTIF_RADIO_WAKE *Notify = Wake;
 static PVOID WakeContext = &Channels;
@@ -147,7 +178,7 @@ static void Complete(const MOCK_REQUEST *Request, NTSTATUS Status, size_t Return
 
 int main(void)
 {
-    Pdos = (MTK_CONN_RADIO_PDOS){.Channels = &Channels, .Lock = &Lock, .Adie = &Adie,
+    Pdos = (MTK_CONN_RADIO_PDOS){.Channels = &Channels, .Lock = &Lock, .Hardware = &Hardware,
                                 .Wake = &Notify, .WakeContext = &WakeContext, .Worker = &Work,
                                 .Children = {&Child, NULL}};
     Work.Pdos = &Pdos;
@@ -180,7 +211,7 @@ int main(void)
     Io(&Req, &Other, IOCTL_MTK_RADIO_QUERY_INFO, NULL, 0, sizeof(MTK_RADIO_INFO));
     Complete(&Req, STATUS_SUCCESS, sizeof(MTK_RADIO_INFO));
     assert(Req.Buffer.Info.State == MTK_RADIO_STATE_READY && Req.Buffer.Info.Generation == 1 &&
-           Req.Buffer.Info.Functions == 0 && Req.Buffer.Info.AdieId == Adie);
+           Req.Buffer.Info.Functions == 0 && Req.Buffer.Info.AdieId == Hardware.Adie);
     Io(&Event, &Other, IOCTL_MTK_RADIO_WAIT_EVENT, &EventSize, sizeof(EventSize), EventSize);
     assert(Events.Pending == &Event && !Event.Completed);
     Events.Pending = NULL;
@@ -252,6 +283,55 @@ int main(void)
     Complete(&Pending, STATUS_CONNECTION_RESET, 0);
     Io(&Req, &Owner, IOCTL_MTK_RADIO_CLOSE, &Session.Handle, sizeof(Session.Handle), 0);
     Complete(&Req, STATUS_SUCCESS, 0);
+    Hardware.RadioUsers = 0; // parent stopped the hardware after reset
+    const ULONG GpsFunctions = (1U << MTK_RADIO_FUNCTION_GPS) | (1U << MTK_RADIO_FUNCTION_GPS_L5);
+    Child.Functions = GpsFunctions;
+    assert(MtkRadioStart(&Channels, GpsFunctions) == MtkRadioOk);
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_EMI_INIT, NULL, 0, sizeof(MTK_RADIO_EMI_INFO));
+    Complete(&Req, STATUS_DEVICE_NOT_READY, 0);
+    Hardware.GpsEmiProtected = TRUE;
+    Hardware.EmiBase = 0x7f000000U;
+    Hardware.Emi = GpsMemory;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_EMI_INIT, NULL, 0, sizeof(MTK_RADIO_EMI_INFO));
+    Complete(&Req, STATUS_SUCCESS, sizeof(MTK_RADIO_EMI_INFO));
+    MTK_RADIO_EMI_INFO EmiInfo;
+    memcpy(&EmiInfo, Req.Buffer.Bytes, sizeof(EmiInfo));
+    assert(EmiInfo.AdcCaptureAddress == 0x7f400000U && EmiInfo.WindowBytes == MTK_CONN_GPS_EMI_BYTES);
+    FailPrep = TRUE;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_OPEN, &Wrong, sizeof(Wrong), sizeof(MTK_RADIO_SESSION));
+    Complete(&Req, STATUS_IO_DEVICE_ERROR, 0);
+    assert(!Hardware.RadioUsers && Channels.Lanes[1].Phase == MtkRadioFree);
+    FailPrep = FALSE;
+    NoAck = TRUE;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_OPEN, &Wrong, sizeof(Wrong), sizeof(MTK_RADIO_SESSION));
+    Complete(&Req, STATUS_IO_TIMEOUT, 0);
+    assert(!Hardware.RadioUsers && Channels.Lanes[1].Phase == MtkRadioFree);
+    NoAck = FALSE;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_OPEN, &Wrong, sizeof(Wrong), sizeof(MTK_RADIO_SESSION));
+    Complete(&Req, STATUS_SUCCESS, sizeof(MTK_RADIO_SESSION));
+    memcpy(&Session, Req.Buffer.Bytes, sizeof(Session));
+    MTK_RADIO_EMI_READ_PARAM EmiRead = {Session.Handle, MTK_RADIO_EMI_READ_MAX - 1, 1};
+    GpsMemory[MTK_CONN_GPS_EMI_OFFSET + EmiRead.Offset] = 0xa5;
+    Io(&Req, &Other, IOCTL_MTK_RADIO_EMI_READ, &EmiRead, sizeof(EmiRead), 1);
+    Complete(&Req, STATUS_INVALID_HANDLE, 0);
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_EMI_READ, &EmiRead, sizeof(EmiRead), 1);
+    Complete(&Req, STATUS_SUCCESS, 1);
+    assert(Req.Buffer.Bytes[0] == 0xa5);
+    ++EmiRead.Length;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_EMI_READ, &EmiRead, sizeof(EmiRead), 2);
+    Complete(&Req, STATUS_INVALID_PARAMETER, 0);
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_CLOSE, &Session.Handle, sizeof(Session.Handle), 0);
+    Complete(&Req, STATUS_SUCCESS, 0);
+    Wrong.Function = MTK_RADIO_FUNCTION_GPS_L5;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_OPEN, &Wrong, sizeof(Wrong), sizeof(MTK_RADIO_SESSION));
+    Complete(&Req, STATUS_SUCCESS, sizeof(MTK_RADIO_SESSION));
+    memcpy(&Session, Req.Buffer.Bytes, sizeof(Session));
+    MTK_RADIO_LNA_PARAM Lna = {Session.Handle, 1, 0};
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_SET_LNA, &Lna, sizeof(Lna), 0);
+    Complete(&Req, STATUS_SUCCESS, 0);
+    assert(LnaCalls == 1);
+    RadioFileCleanup(&Owner);
+    assert(!Hardware.RadioUsers);
     RadioPdoCleanup(&Child);
     assert(!Pdos.Children[0]);
     RadioServiceIo(&Work);

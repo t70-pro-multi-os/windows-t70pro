@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "MdmControl.h"
+#include "MdRpc.h"
 #include <Library/MtkMdPrm.h>
 #include <bcrypt.h>
 #include "AtEngine.h"
@@ -13,19 +14,6 @@
 #define MDM_CCCI_RPC_RX 32U
 
 static GUID PrmHandler = MTK_MD_PRM_HANDLER_GUID;
-
-static void Put32(uint8_t *At, uint32_t Value)
-{
-    At[0] = (uint8_t)Value;
-    At[1] = (uint8_t)(Value >> 8);
-    At[2] = (uint8_t)(Value >> 16);
-    At[3] = (uint8_t)(Value >> 24);
-}
-
-static uint32_t Get32(const uint8_t *At)
-{
-    return (uint32_t)At[0] | (uint32_t)At[1] << 8 | (uint32_t)At[2] << 16 | (uint32_t)At[3] << 24;
-}
 
 static void *Map(uint64_t Address, uint32_t Bytes, ULONG Access)
 {
@@ -363,54 +351,19 @@ BOOLEAN MdmControlInterrupt(MDM_CONTROL *C, unsigned Line)
     return TRUE;
 }
 
+static bool RpcRandom(uint32_t *Value)
+{
+    return NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)Value, sizeof(*Value),
+                                     BCRYPT_USE_SYSTEM_PREFERRED_RNG));
+}
+
 static void ReplyRpc(MDM_CONTROL *C, const MTK_CCIF_PACKET *Pkt)
 {
-    if (Pkt->Bytes < 24 || Pkt->Bytes > 2048 || Pkt->Bytes != Pkt->Data1 || Pkt->Reserved >= 2)
-        return;
-    const uint32_t Code = Get32(C->CcifPacket + 16);
-    const uint32_t Count = Get32(C->CcifPacket + 20);
-    uint32_t Offset = 24;
-    bool Valid = Count <= 6;
-    for (uint32_t I = 0; Valid && I < Count; ++I) {
-        Valid = Offset <= Pkt->Bytes - 4;
-        if (Valid) {
-            const uint32_t Length = Get32(C->CcifPacket + Offset);
-            Offset += 4;
-            const uint32_t Padded = (Length + 3U) & ~3U;
-            Valid = Length <= Pkt->Bytes - Offset && Padded <= Pkt->Bytes - Offset;
-            if (Valid)
-                Offset += Padded;
-        }
-    }
-    Valid &= Offset == Pkt->Bytes;
-    uint8_t Reply[128] = {0};
-    MDM_FS_RESULT Out = {Reply, 24, sizeof(Reply), 0};
-    if (Valid && Count == 1 && Code == 0x4012U) { /* IPC_RPC_TRNG */
-        uint32_t Random = 0;
-        NTSTATUS Nt = BCryptGenRandom(NULL, (PUCHAR)&Random, sizeof(Random), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-        uint32_t Status = NT_SUCCESS(Nt) ? 0 : UINT32_C(0xfffffffb);
-        (void)MdmFsAppendWord(&Out, Status);
-        (void)MdmFsAppendWord(&Out, Status ? Status : Random);
-    } else if (Valid && Count == 1 && Code == 0x400eU &&
-               Get32(C->CcifPacket + 24) == 66) { /* IPC_RPC_DTSI_QUERY_OP */
-        // The stock tablet DT has no mediatek,md_attr_node.
-        uint8_t Missing[68];
-        RtlFillMemory(Missing, sizeof(Missing), 0x0f);
-        (void)MdmFsAppendWord(&Out, 0);
-        (void)MdmFsAppend(&Out, Missing, sizeof(Missing));
-    } else {
-        const uint32_t Error = Valid ? UINT32_MAX : UINT32_C(0xfffffffe);
-        (void)MdmFsAppendWord(&Out, Error);
-        if (Code == 0x400eU || Code == 0x400dU || Code == 0x4012U)
-            (void)MdmFsAppendWord(&Out, Error);
-    }
-    Put32(Reply + 4, Out.Bytes);
-    Put32(Reply + 8, MTK_CCCI_RPC_TX);
-    Put32(Reply + 12, Pkt->Reserved);
-    Put32(Reply + 16, Code | 0xffff0000U);
-    Put32(Reply + 20, Out.Count);
-    (void)MtkCcifHifSend(&C->Hif, &C->Ap, 1, Reply, Out.Bytes,
-                         C->Boot.State == MtkMdBootWaitHs2);
+    uint8_t Reply[MDM_RPC_REPLY_BYTES];
+    uint32_t Bytes = MdmRpcReply(C->CcifPacket, Pkt->Bytes, Reply, RpcRandom);
+    if (Bytes)
+        (void)MtkCcifHifSend(&C->Hif, &C->Ap, 1, Reply, Bytes,
+                            C->Boot.State == MtkMdBootWaitHs2);
 }
 
 static int NextEvent(void *Context, MTK_MD_EVENT *Event)
@@ -585,8 +538,8 @@ bool MdmControlSendAt(MDM_CONTROL *C, const uint8_t *Data, size_t Length)
     if (!Data || !Length || Length > sizeof(Packet) - 16 || C->Boot.State != MtkMdBootReady)
         return false;
     RtlZeroMemory(Packet, 16);
-    Put32(Packet + 4, (uint32_t)Length + 16U);
-    Put32(Packet + 8, MDM_CCCI_AT_TX);
+    MdmFsPut32(Packet + 4, (uint32_t)Length + 16U);
+    MdmFsPut32(Packet + 8, MDM_CCCI_AT_TX);
     RtlCopyMemory(Packet + 16, Data, Length);
     bool Sent = MtkCcifHifSend(&C->Hif, &C->Ap, MDM_AT_QUEUE, Packet,
                                (uint32_t)Length + 16, 0) == MtkCcifHifOk;

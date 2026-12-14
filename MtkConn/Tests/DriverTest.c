@@ -438,6 +438,10 @@ NTSTATUS WdfIoTargetQueryForInterface(WDFIOTARGET Handle, const GUID *Id, INTERF
     TARGET *Target = Handle;
     assert(Target->Created && Target->Open && Lock == 0 && !Specific);
     assert(Version == 1);
+    if (memcmp(Id, &GUID_MTK_GPS_LNA_INTERFACE_V1, sizeof(*Id)) == 0) {
+        assert(Target->Index == ConnGpio && Size == sizeof(MTK_GPS_LNA_INTERFACE));
+        return STATUS_NOT_SUPPORTED;
+    }
     Observe();
     if (Target->Index == ConnSoc) {
         assert(Size == sizeof(MTK_CONN_POWER_INTERFACE));
@@ -790,6 +794,19 @@ NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Hardware)
     return STATUS_SUCCESS;
 }
 
+VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Hardware, const MTK_GPS_LNA_INTERFACE *Lna)
+{
+    assert(Lock && Hardware == &DriverState.Hardware && !Lna);
+    Hardware->RadioAvailable = 1U << MTK_CONN_RADIO_FM;
+}
+
+NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Hardware, ULONG Function)
+{
+    assert(Lock && Hardware == &DriverState.Hardware);
+    Hardware->RadioUsers &= ~(1U << Function);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS MtkConnReleaseHardware(MTK_CONN_BOOTSTRAP *Hardware)
 {
     assert(Hardware == &DriverState.Hardware && Lock == 1 && !DriverState.BtifToken);
@@ -830,7 +847,7 @@ VOID MtkConnFreeFirmware(MTK_CONN_FIRMWARE *Firmware)
 NTSTATUS MtkConnCreateRadioPdos(WDFDEVICE Device, MTK_CONN_RADIO_PDOS *Pdos)
 {
     assert(Device == &DeviceState[0] && Pdos == &DeviceState[0].RadioPdos && Pdos->Lock == &Lock);
-    assert(Pdos->Channels == &DeviceState[0].RadioChannels && Pdos->Adie == &DriverState.Hardware.Adie);
+    assert(Pdos->Channels == &DeviceState[0].RadioChannels && Pdos->Hardware == &DriverState.Hardware);
     return STATUS_SUCCESS;
 }
 
@@ -1012,7 +1029,6 @@ static void TestBtifLifetime(void)
     assert(BindRadio(Context, Token, RadioWake, &DeviceState[0], &Radio) == STATUS_SUCCESS);
     assert(Radio.Context->Online && Radio.Context->Supported == (1UL << MTK_RADIO_FUNCTION_FM) &&
            !Radio.Context->NeedsReset);
-    assert(ConnRadioFunctions(0x6631U) == 0 && ConnRadioFunctions(0U) == 0);
     assert(BindRadio(Context, Token, NULL, NULL, NULL) == STATUS_SUCCESS);
     assert(!Radio.Context->Online && !DeviceState[0].RadioWake);
     FailBtifRestore = TRUE;

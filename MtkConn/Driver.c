@@ -380,12 +380,23 @@ static VOID ConnRadioDetach(CONN_DEVICE *Context)
     }
 }
 
-/* MT6789 consys_hw_vcn28_ctrl returns immediately on MT6635.
- * The stock DT has no fm_lna_state_* pin configuration, so its host
- * FM pre-control does not program GPIO. MT6631 needs a VCN28 owner. */
-static ULONG ConnRadioFunctions(ULONG Adie)
+static bool ConnRadioReply(MTK_CONN_RADIO_CHANNELS *Channels, uint64_t Ticket, bool Accepted)
 {
-    return Adie == 0x6635U ? 1UL << MTK_RADIO_FUNCTION_FM : 0;
+    if (!MtkRadioControlReply(Channels, Ticket, Accepted)) return false;
+    for (unsigned Index = 0; Index < MTK_CONN_RADIO_COUNT; ++Index) {
+        const MTK_RADIO_CHANNEL *Lane = &Channels->Lanes[Index];
+        if (Lane->Ticket != Ticket || Lane->Job != MtkRadioDone) continue;
+        if ((Accepted && Lane->Operation == MtkRadioFunctionOff) ||
+            (!Accepted && Lane->Operation == MtkRadioFunctionOn)) {
+            if (MtkConnReleaseRadioFunction(RadioDevice(Channels)->Hardware,
+                                            Lane->Handle.Function) != STATUS_SUCCESS) {
+                ConnRadioFault(Channels);
+                return false;
+            }
+        }
+        break;
+    }
+    return true;
 }
 
 static NTSTATUS NTAPI BtifBindRadio(PVOID InterfaceContext, ULONGLONG Token,
@@ -410,14 +421,15 @@ static NTSTATUS NTAPI BtifBindRadio(PVOID InterfaceContext, ULONGLONG Token,
                 Status = STATUS_DEVICE_NOT_READY;
             } else if (Channels->Online) {
                 Status = STATUS_DEVICE_BUSY;
-            } else if (MtkRadioStart(Channels, ConnRadioFunctions(Driver->Hardware.Adie)) != MtkRadioOk) {
+            } else if (MtkRadioStart(Channels, Driver->Hardware.RadioAvailable &
+                                                  ~Driver->Hardware.RadioUsers) != MtkRadioOk) {
                 Status = STATUS_INSUFFICIENT_RESOURCES;
             } else {
                 Context->RadioMcuSession = Context->BtifSession;
                 Context->RadioWake = Wake;
                 Context->RadioWakeContext = WakeContext;
                 *Radio = (MTK_CONN_BTIF_RADIO){Channels, MtkRadioNextTx, MtkRadioTxPosted,
-                                               MtkRadioControlReply, ConnRadioReceive, ConnRadioFault};
+                                               ConnRadioReply, ConnRadioReceive, ConnRadioFault};
                 MtkConnSignalRadioPdos(&Context->RadioPdos, MTK_RADIO_EVENT_RESET_END);
             }
         }
@@ -1056,6 +1068,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
     NTSTATUS Status;
     MTK_CONN_POWER_INTERFACE Power = {0};
     MTK_CONN_PINS_INTERFACE Pins = {0};
+    MTK_GPS_LNA_INTERFACE Lna = {0};
     ConnMark(Device, MtkConnStageInterfaces);
     *Detail = ConnSoc;
     Status = WdfIoTargetQueryForInterface(Context->Targets[ConnSoc], &GUID_MTK_CONN_POWER_INTERFACE_V1,
@@ -1068,6 +1081,8 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
                                          &Pins.Header, sizeof(Pins), MTK_CONN_PINS_INTERFACE_VERSION, NULL);
     NTSTATUS Cleanup = STATUS_SUCCESS;
     if (Status == STATUS_SUCCESS) {
+        NTSTATUS LnaStatus = WdfIoTargetQueryForInterface(Context->Targets[ConnGpio],
+            &GUID_MTK_GPS_LNA_INTERFACE_V1, &Lna.Header, sizeof(Lna), MTK_GPS_LNA_INTERFACE_VERSION, NULL);
         WdfWaitLockAcquire(Driver->Lock, NULL);
         if (ProvidersAvailable(Context)) {
             // Each MtkConnStart stage moves the attempt marker. Detail: the
@@ -1079,6 +1094,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
             Hardware->ProgressContext = NULL;
             *Detail = Hardware->StartAdie;
             if (Status == STATUS_SUCCESS) {
+                MtkConnInitRadioHardware(Hardware, LnaStatus == STATUS_SUCCESS ? &Lna : NULL);
                 NTSTATUS WlanStatus = MtkConnStageWlanEmi(
                     WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)),
                     Hardware->Adie, Hardware->Emi, MTK_CONN_EMI_SIZE);
@@ -1110,6 +1126,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
             *Detail = 0;
         }
         WdfWaitLockRelease(Driver->Lock);
+        if (LnaStatus == STATUS_SUCCESS) ReleaseInterface(&Lna.Header);
         ReleaseInterface(&Pins.Header);
     }
     ReleaseInterface(&Power.Header);
@@ -1386,7 +1403,7 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         CONN_DEVICE *Context = ConnDevice(Device);
         CONN_DRIVER *Owner = DriverFor(Device);
         Context->RadioPdos = (MTK_CONN_RADIO_PDOS){
-            .Lock = Owner->Lock, .Channels = &Context->RadioChannels, .Adie = &Owner->Hardware.Adie,
+            .Lock = Owner->Lock, .Channels = &Context->RadioChannels, .Hardware = &Owner->Hardware,
             .Wake = &Context->RadioWake, .WakeContext = &Context->RadioWakeContext};
         Status = MtkConnCreateRadioPdos(Device, &Context->RadioPdos);
     }
@@ -1399,6 +1416,7 @@ VOID ConnUnload(WDFDRIVER Driver)
     if (Hardware->Emi) {
         // Resources are gone. Providers keep any outstanding lease alive.
         // The CONN remap may still reference EMI, so keep those pages pinned.
+        ReleaseInterface(&Hardware->GpsLna.Header);
         ReleaseInterface(&Hardware->Pins.Header);
         ReleaseInterface(&Hardware->Power.Header);
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "MtkConn: DMA reservation still in use on unload\n");

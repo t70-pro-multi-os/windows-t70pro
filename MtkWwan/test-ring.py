@@ -100,6 +100,7 @@ with tempfile.TemporaryDirectory(prefix='woa-ccci-ring-') as directory:
     subprocess.run([sys.executable,str(here/"test-oid.py")],check=True)
     for name, sources in (
             ("FsTransportTest", ["FsTransport.c"]),
+            ("MdRpcTest", ["MdRpc.c", "FsTransport.c"]),
             ("LkCcciTagsTest", ["LkCcciTags.c"]),
             ("MdPowerTest", ["MdPower.c"]),
             ("CcifHifTest", ["CcifHif.c", "CcciRing.c", "CcciCcifCore.c"]),

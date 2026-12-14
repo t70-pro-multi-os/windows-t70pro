@@ -5,6 +5,7 @@
 #include <wdf.h>
 #include <MtkConnRadioIo.h>
 #include "BtifInterface.h"
+#include "Bootstrap.h"
 
 #define MTK_CONN_RADIO_PDO_COUNT 2U
 #define MTK_CONN_RADIO_EVENTS 16U
@@ -12,7 +13,7 @@
 typedef struct {
     WDFWAITLOCK Lock;
     MTK_CONN_RADIO_CHANNELS *Channels;
-    const ULONG *Adie;
+    MTK_CONN_BOOTSTRAP *Hardware;
     MTK_CONN_BTIF_RADIO_WAKE **Wake;
     PVOID *WakeContext;
     WDFDEVICE Children[MTK_CONN_RADIO_PDO_COUNT];

@@ -25,7 +25,7 @@ MBBCX = "1.0"
 PLATFORM = ROOT / "Silicon/MediaTek/MediaTekPkg/Include"
 SOURCES = (
     "MdmDevice", "MdmControl", "MdmData", "MdmFs", "FsTransport", "CcciCcifCore", "CcifHif", "CcciRing",
-    "LkCcciTags", "MdSmem", "MdRuntime", "MdPower", "MdBoot", "MbimCore", "AtEngine",
+    "LkCcciTags", "MdSmem", "MdRuntime", "MdPower", "MdBoot", "MdRpc", "MbimCore", "AtEngine",
     "DpmaifDescriptor", "DpmaifRing", "DpmaifHwCore", "DpmaifTxPacket", "DpmaifSgCore",
     "DpmaifWdmDma",
 )

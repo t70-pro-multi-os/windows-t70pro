@@ -98,7 +98,6 @@ typedef LONG KPRIORITY;
 #define WdfSynchronizationScopeNone 1
 #define WdfDeviceFailedNoRestart 1
 #define FILE_SHARE_WRITE 2U
-#define STATUS_DEVICE_REMOVED ((NTSTATUS)0xc00002b6)
 #define IRP_MJ_PNP 0x1b
 #define IRP_MN_QUERY_DEVICE_RELATIONS 7
 #define DPFLTR_IHVDRIVER_ID 77

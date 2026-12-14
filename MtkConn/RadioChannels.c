@@ -255,6 +255,12 @@ void MtkRadioReceive(MTK_CONN_RADIO_CHANNELS *Bus, unsigned Function,
     Lane->RxCount += Bytes;
 }
 
+MTK_RADIO_RESULT MtkRadioSessionStatus(MTK_CONN_RADIO_CHANNELS *Bus, const void *File,
+                                      const MTK_CONN_RADIO_HANDLE *Handle)
+{
+    return Bus ? CheckOpen(Bus, Owned(Bus, File, Handle), Handle) : MtkRadioInvalid;
+}
+
 MTK_RADIO_RESULT MtkRadioReadReady(MTK_CONN_RADIO_CHANNELS *Bus, const void *File,
                                   const MTK_CONN_RADIO_HANDLE *Handle)
 {

@@ -97,6 +97,8 @@ bool MtkRadioTxPosted(MTK_CONN_RADIO_CHANNELS *Bus, uint64_t Ticket);
 bool MtkRadioControlReply(MTK_CONN_RADIO_CHANNELS *Bus, uint64_t Ticket, bool Accepted);
 void MtkRadioReceive(MTK_CONN_RADIO_CHANNELS *Bus, unsigned Function,
                      const uint8_t *Data, size_t Bytes);
+MTK_RADIO_RESULT MtkRadioSessionStatus(MTK_CONN_RADIO_CHANNELS *Bus, const void *File,
+                                      const MTK_CONN_RADIO_HANDLE *Handle);
 MTK_RADIO_RESULT MtkRadioReadReady(MTK_CONN_RADIO_CHANNELS *Bus, const void *File,
                                   const MTK_CONN_RADIO_HANDLE *Handle);
 MTK_RADIO_RESULT MtkRadioRead(MTK_CONN_RADIO_CHANNELS *Bus, const void *File,

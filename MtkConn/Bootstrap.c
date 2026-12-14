@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Bootstrap.h"
+#include "RadioChannels.h"
 #include <bcrypt.h>
 
 #define CONN_WINDOW_BASE 0x18000000ULL
@@ -136,6 +137,7 @@ NTSTATUS MtkConnReadEmiHandoff(MTK_CONN_BOOTSTRAP *Owner,
     }
     Owner->EmiHandoffValid = FALSE;
     Owner->EmiHandoffBase = 0;
+    Owner->GpsEmiProtected = FALSE;
     if (!RawRecord || !TranslatedRecord ||
         RawRecord->Type != CmResourceTypeMemory || TranslatedRecord->Type != CmResourceTypeMemory ||
         RawRecord->u.Memory.Start.QuadPart != (LONGLONG)MTK_CONN_EMI_HANDOFF_ADDRESS ||
@@ -160,6 +162,7 @@ NTSTATUS MtkConnReadEmiHandoff(MTK_CONN_BOOTSTRAP *Owner,
     if (!MtkConnEmiHandoffIsValid(&Handoff) || Handoff.EmiBase < CONN_DRAM_BASE) {
         return STATUS_DEVICE_NOT_READY;
     }
+    Owner->GpsEmiProtected = (Handoff.Features & MTK_CONN_EMI_GPS_PROTECTED) != 0;
     Owner->EmiHandoffBase = Handoff.EmiBase;
     Owner->EmiHandoffValid = TRUE;
     return STATUS_SUCCESS;
@@ -416,6 +419,123 @@ static BOOLEAN ValidInterface(const INTERFACE *Header, USHORT Size, USHORT Versi
            Header->InterfaceReference && Header->InterfaceDereference;
 }
 
+static MTK_VCN28_STATUS_CODE Vcn28Read(void *Context, unsigned Address, unsigned *Value)
+{
+    return ReadRail(Context, Address, Value) == STATUS_SUCCESS ? MtkVcn28Ok : MtkVcn28IoError;
+}
+
+static MTK_VCN28_STATUS_CODE Vcn28Write(void *Context, unsigned Address, unsigned Value)
+{
+    return WriteRail(Context, Address, Value) == STATUS_SUCCESS ? MtkVcn28Ok : MtkVcn28IoError;
+}
+
+static MTK_VCN28_STATUS_CODE Vcn28Delay(void *Context, unsigned Microseconds)
+{
+    return WaitUs(Context, Microseconds) == STATUS_SUCCESS ? MtkVcn28Ok : MtkVcn28IoError;
+}
+
+static unsigned Vcn28Authorized(void *Context)
+{
+    MTK_CONN_BOOTSTRAP *Owner = Context;
+    return Owner->Pmic.Lease && Owner->Pmic.ModuleLocked && !Owner->Pmic.Uncertain;
+}
+
+VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTERFACE *Lna)
+{
+    if (Owner->Adie != 0x6631U && Owner->Adie != 0x6635U) return;
+    /* The MT6635 bypasses VCN28. MT6631 must have a PRM broker that owns
+       the stock mode/enable fields and exposes the status register. */
+    unsigned Status;
+    if (Owner->Adie == 0x6631U && Vcn28Read(Owner, MTK_VCN28_STATUS, &Status) != MtkVcn28Ok)
+        return;
+    const MTK_VCN28_IO Io = {Owner, Vcn28Read, Vcn28Write, Vcn28Delay, Vcn28Authorized};
+    if (MtkVcn28Initialize(&Owner->Vcn28, &Io, Owner->Adie) != MtkVcn28Ok) return;
+    Owner->RadioAvailable = 1UL << MTK_CONN_RADIO_FM;
+    if (Owner->GpsEmiProtected && Lna &&
+        ValidInterface(&Lna->Header, sizeof(*Lna), MTK_GPS_LNA_INTERFACE_VERSION) &&
+        Lna->Acquire && Lna->Set && Lna->Release) {
+        Owner->GpsLna = *Lna;
+        Owner->GpsLna.Header.InterfaceReference(Owner->GpsLna.Header.Context);
+        Owner->RadioAvailable |= (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
+    }
+}
+
+static const ULONG GpsFunctions = (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
+
+NTSTATUS MtkConnSetGpsLna(MTK_CONN_BOOTSTRAP *Owner, ULONG Function, BOOLEAN On)
+{
+    if (Function != MTK_CONN_RADIO_GPS && Function != MTK_CONN_RADIO_GPS_L5)
+        return STATUS_INVALID_PARAMETER;
+    const ULONGLONG Token = Owner->GpsLnaTokens[Function == MTK_CONN_RADIO_GPS_L5];
+    if (!Token) return STATUS_DEVICE_NOT_READY;
+    return ExactSuccess(Owner->GpsLna.Set(Owner->GpsLna.Header.Context, Token,
+                                         On ? MtkGpsLnaOn : MtkGpsLnaOff));
+}
+
+NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function)
+{
+    if (Function != MTK_CONN_RADIO_FM && Function != MTK_CONN_RADIO_GPS &&
+        Function != MTK_CONN_RADIO_GPS_L5) return STATUS_INVALID_PARAMETER;
+    const ULONG Bit = 1UL << Function;
+    if (!(Owner->RadioUsers & Bit)) return STATUS_SUCCESS;
+    if (Bit & GpsFunctions) {
+        ULONGLONG *Token = &Owner->GpsLnaTokens[Function == MTK_CONN_RADIO_GPS_L5];
+        if (*Token) {
+            NTSTATUS Status = Owner->GpsLna.Release(Owner->GpsLna.Header.Context, *Token);
+            if (Status != STATUS_SUCCESS && Status != STATUS_DEVICE_REMOVED) return ExactSuccess(Status);
+            *Token = 0;
+        }
+    }
+    const ULONG Rail = (Bit & GpsFunctions) ? MTK_VCN28_GPS : MTK_VCN28_FM;
+    const BOOLEAN Last = Rail == MTK_VCN28_FM || !(Owner->RadioUsers & GpsFunctions & ~Bit);
+    if (Last && (Owner->Vcn28.Users & Rail) &&
+        MtkVcn28Set(&Owner->Vcn28, Rail, 0) != MtkVcn28Ok)
+        return STATUS_IO_DEVICE_ERROR;
+    Owner->RadioUsers &= ~Bit;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MtkConnPrepareRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function)
+{
+    if (Function >= 32 || !(Owner->RadioAvailable & (1UL << Function)))
+        return STATUS_NOT_SUPPORTED;
+    const ULONG Bit = 1UL << Function;
+    if (Owner->RadioUsers & Bit) return STATUS_DEVICE_BUSY;
+    Owner->RadioUsers |= Bit;
+
+    const BOOLEAN Gps = (Bit & GpsFunctions) != 0;
+    NTSTATUS Status = STATUS_IO_DEVICE_ERROR;
+    if (MtkVcn28Set(&Owner->Vcn28, Gps ? MTK_VCN28_GPS : MTK_VCN28_FM, 1) == MtkVcn28Ok) {
+        Status = STATUS_SUCCESS;
+        if (Gps) {
+            unsigned Link = Function == MTK_CONN_RADIO_GPS_L5;
+            Status = ExactSuccess(Owner->GpsLna.Acquire(Owner->GpsLna.Header.Context,
+                Link ? MTK_GPS_LNA_L5_PIN : MTK_GPS_LNA_L1_PIN, &Owner->GpsLnaTokens[Link]));
+            if (Status == STATUS_SUCCESS) Status = MtkConnSetGpsLna(Owner, Function, TRUE);
+        }
+    }
+    if (Status != STATUS_SUCCESS) {
+        NTSTATUS Cleanup = MtkConnReleaseRadioFunction(Owner, Function);
+        if (Cleanup != STATUS_SUCCESS) return Cleanup;
+    }
+    return Status;
+}
+
+static NTSTATUS StopRadioHardware(MTK_CONN_BOOTSTRAP *Owner)
+{
+    const ULONG Functions[] = {MTK_CONN_RADIO_GPS_L5, MTK_CONN_RADIO_GPS, MTK_CONN_RADIO_FM};
+    Owner->RadioAvailable = 0;
+    for (ULONG Index = 0; Index < RTL_NUMBER_OF(Functions); ++Index) {
+        NTSTATUS Status = MtkConnReleaseRadioFunction(Owner, Functions[Index]);
+        if (Status != STATUS_SUCCESS) return Status;
+    }
+    if (Owner->GpsLna.Header.InterfaceDereference)
+        Owner->GpsLna.Header.InterfaceDereference(Owner->GpsLna.Header.Context);
+    RtlZeroMemory(&Owner->GpsLna, sizeof(Owner->GpsLna));
+    RtlZeroMemory(&Owner->Vcn28, sizeof(Owner->Vcn28));
+    return STATUS_SUCCESS;
+}
+
 static BOOLEAN ValidImages(const MTK_CONN_ROM_SET Images[2])
 {
     for (unsigned Variant = 0; Variant < 2; ++Variant) {
@@ -617,6 +737,8 @@ NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Owner)
     if (Status != STATUS_SUCCESS) {
         return Status;
     }
+    Status = StopRadioHardware(Owner);
+    if (Status != STATUS_SUCCESS) return Status;
     Status = MtkConnPmicRelease(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
         return ExactSuccess(Status);
@@ -655,6 +777,7 @@ NTSTATUS MtkConnReleaseHardware(MTK_CONN_BOOTSTRAP *Owner)
     Owner->Boot.Ready = 0;
     Owner->EmiHandoffValid = FALSE;
     Owner->EmiHandoffBase = 0;
+    Owner->GpsEmiProtected = FALSE;
     if (Owner->Reset) {
         MmUnmapIoSpace(Owner->Reset, sizeof(ULONG));
         Owner->Reset = NULL;

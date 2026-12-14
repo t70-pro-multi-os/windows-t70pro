@@ -91,10 +91,23 @@ static ULONGLONG RadioNow(VOID)
     return KeQueryInterruptTimePrecise(&Counter);
 }
 
+static void CancelJob(MTK_CONN_RADIO_PDOS *Pdos, WDFFILEOBJECT File,
+                      const MTK_CONN_RADIO_HANDLE *Handle, uint64_t Ticket, BOOLEAN Opening)
+{
+    MTK_CONN_RADIO_CHANNELS *Channels = Pdos->Channels;
+    BOOLEAN WasOnline = Channels->Online;
+    MTK_RADIO_RESULT Result = MtkRadioCancel(Channels, File, Handle, Ticket);
+    /* Busy here means a queued job was withdrawn before it reached firmware. */
+    if (Opening && Result == MtkRadioBusy &&
+        MtkConnReleaseRadioFunction(Pdos->Hardware, Handle->Function) != STATUS_SUCCESS)
+        MtkRadioStop(Channels);
+    if (WasOnline && !Channels->Online) MtkConnSignalRadioPdos(Pdos, MTK_RADIO_EVENT_RESET_FAIL);
+}
+
 /* Only OPEN/CLOSE/WRITE wait here. No radio or provider lock is held while
  * waiting, so BTIF can complete the shared transmit operation. */
 static NTSTATUS WaitJob(MTK_CONN_RADIO_PDOS *Pdos, WDFFILEOBJECT File, WDFREQUEST Request,
-    const MTK_CONN_RADIO_HANDLE *Handle, uint64_t Ticket, ULONG Timeout)
+    const MTK_CONN_RADIO_HANDLE *Handle, uint64_t Ticket, ULONG Timeout, BOOLEAN Opening)
 {
     ULONGLONG Start = RadioNow();
     for (;;) {
@@ -103,10 +116,7 @@ static NTSTATUS WaitJob(MTK_CONN_RADIO_PDOS *Pdos, WDFFILEOBJECT File, WDFREQUES
         BOOLEAN Done = Result != MtkRadioPending;
         BOOLEAN Cancel = Request && WdfRequestIsCanceled(Request);
         BOOLEAN Expired = RadioNow() - Start >= (ULONGLONG)Timeout * 10000U;
-        if (!Done && (Cancel || Expired)) {
-            Result = MtkRadioCancel(Pdos->Channels, File, Handle, Ticket);
-            if (!Pdos->Channels->Online) MtkConnSignalRadioPdos(Pdos, MTK_RADIO_EVENT_RESET_FAIL);
-        }
+        if (!Done && (Cancel || Expired)) CancelJob(Pdos, File, Handle, Ticket, Opening);
         WdfWaitLockRelease(Pdos->Lock);
         if (Done) return RadioStatus(Result);
         if (Cancel) return STATUS_CANCELLED;
@@ -152,14 +162,15 @@ VOID RadioFileCleanup(WDFFILEOBJECT File)
         MTK_RADIO_CHANNEL *Lane = &Channels->Lanes[I];
         if (Lane->File != File) continue;
         const MTK_CONN_RADIO_HANDLE Handle = Lane->Handle;
-        if (Lane->Job != MtkRadioIdle) (void)MtkRadioCancel(Channels, File, &Handle, Lane->Ticket);
+        if (Lane->Job != MtkRadioIdle)
+            CancelJob(Pdos, File, &Handle, Lane->Ticket, Lane->Operation == MtkRadioFunctionOn);
         uint64_t Ticket;
         MTK_RADIO_RESULT Result = MtkRadioBeginClose(Channels, File, &Handle, &Ticket);
         if (Result == MtkRadioInvalidHandle || Result == MtkRadioOk) continue;
         if (Result == MtkRadioPending) {
             Kick(Pdos);
             WdfWaitLockRelease(Pdos->Lock);
-            NTSTATUS Status = WaitJob(Pdos, File, NULL, &Handle, Ticket, MTK_RADIO_CLOSE_TIMEOUT_MS);
+            NTSTATUS Status = WaitJob(Pdos, File, NULL, &Handle, Ticket, MTK_RADIO_CLOSE_TIMEOUT_MS, FALSE);
             WdfWaitLockAcquire(Pdos->Lock, NULL);
             if (Status == STATUS_SUCCESS) continue;
         }
@@ -180,9 +191,14 @@ static NTSTATUS RadioQuery(RADIO_CHILD *Child, MTK_RADIO_INFO *Out)
         .State = Channels->Online ? MTK_RADIO_STATE_READY :
                  Channels->NeedsReset ? MTK_RADIO_STATE_FAILED : MTK_RADIO_STATE_RESETTING,
         .Functions = Channels->Online ? (Child->Functions & Channels->Supported) : 0,
-        .ChipId = 0x6789U, .AdieId = *Pdos->Adie,
+        .ChipId = 0x6789U, .AdieId = Pdos->Hardware->Adie,
         .GpsLnaPin = MAXULONG, .MaxWrite = MTK_RADIO_V1_MAX_WRITE, .MaxRead = MTK_RADIO_MAX_READ,
         .Generation = Channels->Generation};
+    if (Out->Functions & (1UL << MTK_RADIO_FUNCTION_GPS)) {
+        Out->GpsLnaPin = MTK_GPS_LNA_L1_PIN;
+        Out->Flags = MTK_RADIO_INFO_CO_CLOCK;
+        Out->CoClockFlag = 1; // stock WMT_SOC.cfg
+    }
     return STATUS_SUCCESS;
 }
 
@@ -204,6 +220,29 @@ VOID RadioIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutBytes, size_t InBy
         Status = RadioFile(File)->Closing ? STATUS_FILE_CLOSED : RadioQuery(Child, Info);
         WdfWaitLockRelease(Pdos->Lock);
         if (Status == STATUS_SUCCESS) Returned = sizeof(*Info);
+        goto Complete;
+    }
+
+    if (Code == IOCTL_MTK_RADIO_EMI_INIT) {
+        MTK_RADIO_EMI_INFO *Info;
+        if (InBytes || OutBytes != sizeof(*Info) ||
+            !(Child->Functions & (1UL << MTK_RADIO_FUNCTION_GPS))) goto Complete;
+        Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*Info), (PVOID *)&Info, NULL);
+        if (Status != STATUS_SUCCESS) goto Complete;
+        WdfWaitLockAcquire(Pdos->Lock, NULL);
+        if (RadioFile(File)->Closing) {
+            Status = STATUS_FILE_CLOSED;
+        } else if (!Pdos->Channels->Online ||
+                   !(Pdos->Channels->Supported & (1UL << MTK_RADIO_FUNCTION_GPS)) ||
+                   !Pdos->Hardware->GpsEmiProtected || !Pdos->Hardware->Emi) {
+            Status = STATUS_DEVICE_NOT_READY;
+        } else {
+            *Info = (MTK_RADIO_EMI_INFO){sizeof(*Info), 1,
+                (ULONG)(Pdos->Hardware->EmiBase + MTK_CONN_GPS_EMI_OFFSET),
+                (ULONG)MTK_CONN_GPS_EMI_BYTES};
+            Returned = sizeof(*Info);
+        }
+        WdfWaitLockRelease(Pdos->Lock);
         goto Complete;
     }
 
@@ -235,8 +274,10 @@ VOID RadioIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutBytes, size_t InBy
     MTK_CONN_RADIO_HANDLE Handle = {0};
     MTK_RADIO_OPEN_PARAM Open = {0};
     MTK_RADIO_WRITE_HEADER Write = {0};
+    MTK_RADIO_LNA_PARAM Lna = {0};
+    MTK_RADIO_EMI_READ_PARAM Emi = {0};
     PVOID In, Out = NULL;
-    ULONG Timeout;
+    ULONG Timeout = 0;
     if (Code == IOCTL_MTK_RADIO_OPEN) {
         if (InBytes != sizeof(Open) || OutBytes != sizeof(MTK_RADIO_SESSION)) goto Complete;
         if (WdfRequestRetrieveInputBuffer(Request, sizeof(Open), &In, NULL) != STATUS_SUCCESS)
@@ -259,6 +300,22 @@ VOID RadioIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutBytes, size_t InBy
         if (WdfRequestRetrieveInputBuffer(Request, sizeof(Handle), &In, NULL) != STATUS_SUCCESS) goto Complete;
         RtlCopyMemory(&Handle, In, sizeof(Handle));
         Timeout = MTK_RADIO_CLOSE_TIMEOUT_MS;
+    } else if (Code == IOCTL_MTK_RADIO_SET_LNA) {
+        if (InBytes != sizeof(Lna) || OutBytes ||
+            WdfRequestRetrieveInputBuffer(Request, sizeof(Lna), &In, NULL) != STATUS_SUCCESS)
+            goto Complete;
+        RtlCopyMemory(&Lna, In, sizeof(Lna));
+        if (Lna.Reserved || Lna.On > 1 || Lna.Handle.Function != MTK_RADIO_FUNCTION_GPS_L5) goto Complete;
+        RtlCopyMemory(&Handle, &Lna.Handle, sizeof(Handle));
+    } else if (Code == IOCTL_MTK_RADIO_EMI_READ) {
+        if (InBytes != sizeof(Emi) ||
+            WdfRequestRetrieveInputBuffer(Request, sizeof(Emi), &In, NULL) != STATUS_SUCCESS)
+            goto Complete;
+        RtlCopyMemory(&Emi, In, sizeof(Emi));
+        if (Emi.Handle.Function != MTK_RADIO_FUNCTION_GPS || !Emi.Length || OutBytes != Emi.Length ||
+            Emi.Offset >= MTK_RADIO_EMI_READ_MAX || Emi.Length > MTK_RADIO_EMI_READ_MAX - Emi.Offset)
+            goto Complete;
+        RtlCopyMemory(&Handle, &Emi.Handle, sizeof(Handle));
     } else {
         Status = STATUS_NOT_SUPPORTED;
         goto Complete;
@@ -293,6 +350,18 @@ VOID RadioIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutBytes, size_t InBy
                 return;
             }
         }
+    } else if (Code == IOCTL_MTK_RADIO_SET_LNA || Code == IOCTL_MTK_RADIO_EMI_READ) {
+        Status = RadioStatus(MtkRadioSessionStatus(Pdos->Channels, File, &Handle));
+        if (Status == STATUS_SUCCESS && Code == IOCTL_MTK_RADIO_SET_LNA) {
+            Status = MtkConnSetGpsLna(Pdos->Hardware, Handle.Function, Lna.On != 0);
+        } else if (Status == STATUS_SUCCESS) {
+            if (!Pdos->Hardware->GpsEmiProtected || !Pdos->Hardware->Emi) {
+                Status = STATUS_DEVICE_NOT_READY;
+            } else {
+                RtlCopyMemory(Out, Pdos->Hardware->Emi + MTK_CONN_GPS_EMI_OFFSET + Emi.Offset, Emi.Length);
+                Returned = Emi.Length;
+            }
+        }
     } else {
         MTK_RADIO_RESULT Result;
         if (Code == IOCTL_MTK_RADIO_OPEN)
@@ -303,11 +372,22 @@ VOID RadioIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutBytes, size_t InBy
             Result = MtkRadioBeginWrite(Pdos->Channels, File, &Handle, (const UCHAR *)In + sizeof(Write),
                                         Write.Length, &Ticket);
         Status = RadioStatus(Result);
-        if (Result == MtkRadioPending) Kick(Pdos);
+        if (Result == MtkRadioPending) {
+            if (Code == IOCTL_MTK_RADIO_OPEN)
+                Status = MtkConnPrepareRadioFunction(Pdos->Hardware, Handle.Function);
+            if (Status == STATUS_SUCCESS || Status == STATUS_PENDING) {
+                Kick(Pdos);
+            } else {
+                // The OPEN never left this lock; board prepare already unwound it.
+                (void)MtkRadioCancel(Pdos->Channels, File, &Handle, Ticket);
+                Ticket = 0;
+            }
+        }
         if (Code == IOCTL_MTK_RADIO_CLOSE) MtkConnSignalRadioPdos(Pdos, 0);
     }
     WdfWaitLockRelease(Pdos->Lock);
-    if (Ticket) Status = WaitJob(Pdos, File, Request, &Handle, Ticket, Timeout);
+    if (Ticket) Status = WaitJob(Pdos, File, Request, &Handle, Ticket, Timeout,
+                                 Code == IOCTL_MTK_RADIO_OPEN);
     if (Status == STATUS_SUCCESS && Code == IOCTL_MTK_RADIO_OPEN) {
         MTK_RADIO_SESSION Reply = {0};
         RtlCopyMemory(&Reply.Handle, &Handle, sizeof(Handle));

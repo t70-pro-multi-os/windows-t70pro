@@ -5,6 +5,8 @@
 #include <ntddk.h>
 #include <Library/MtkConnBoot.h>
 #include <Library/MtkConnEmiHandoff.h>
+#include <Library/MtkVcn28Core.h>
+#include "../MtkGpio/GpsLnaInterface.h"
 #include "../MtkBtif/ConnPmic.h"
 #include "../MtkGpio/ConnPinsInterface.h"
 #include "../MtkSpm/ConnPowerInterface.h"
@@ -61,6 +63,11 @@ typedef struct {
     MTK_CONN_POWER_INTERFACE Power;
     MTK_CONN_PINS_INTERFACE Pins;
     MTK_CONN_PMIC Pmic;
+    MTK_GPS_LNA_INTERFACE GpsLna;
+    ULONGLONG GpsLnaTokens[2];
+    MTK_VCN28 Vcn28;
+    ULONG RadioAvailable, RadioUsers;
+    BOOLEAN GpsEmiProtected;
     ULONGLONG PowerToken;
     ULONGLONG PinsToken;
     MTK_CONN_BOOT Boot;
@@ -123,6 +130,14 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnCheck(const MTK_CONN_BOOTSTRAP *Owner);
+
+/* Radio calls run under the bootstrap owner's PASSIVE_LEVEL lock.
+ * A prepared function keeps its resources through an uncertain WMT reply.
+ * Complete release only after confirmed function-off or CONN shutdown. */
+VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTERFACE *Lna);
+NTSTATUS MtkConnPrepareRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function);
+NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function);
+NTSTATUS MtkConnSetGpsLna(MTK_CONN_BOOTSTRAP *Owner, ULONG Function, BOOLEAN On);
 
 /* Clock operations are serialized with the sole client's access and Stop. */
 _IRQL_requires_(PASSIVE_LEVEL)
