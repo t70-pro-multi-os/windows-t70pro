@@ -75,9 +75,11 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius);
    after verified restoration and gauge-lease release. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryVoltageMv(uint16_t *Millivolts);
 /* Collects calibrated voltage, signed deci-Celsius and stock current units
-   under one gauge lease. Current units are not ACPI mA; output commits after
-   all samples and lease release succeed. */
-MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(MTK_PMIC_BATTERY_SNAPSHOT *Snapshot);
+   under one gauge lease. Current units are not ACPI mA. Snapshot commits only
+   on success. The optional TemperatureInvalid output identifies MaliInvalid
+   caused solely by temperature conversion with a successful lease release. */
+MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid);
 /* One stock FG_CURRENT latch transaction; the result remains a raw sample. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryCurrentRaw(uint16_t *Raw);
 /* Returns the stock gauge integer unit using MT6789 parser-scaled current calibration; not mA. */

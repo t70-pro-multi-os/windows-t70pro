@@ -53,6 +53,7 @@ static PRM_INTERFACE MockInterface;
 static uint16_t PmicRegisters[32768];
 static ULONG Fsm,WriteData,Response,OtherOwned,CurrentIrql,ReadAddressCount,WriteCommandCount;
 static ULONG AdcAutoReady,AdcRequestWrites,LastAdcRequest;
+static uint16_t ThermistorAdcRaw;
 static ULONG OtpStuckBusy,OtpTriggerCount,OtpRowCount,FailWriteCommandValue;
 static uint16_t OtpFuseWords[4],OtpRows[4];
 static uint32_t ReadAddresses[64],WriteCommandAddresses[64],WriteCommandValues[64];
@@ -122,7 +123,7 @@ static MTK_PMIC_BROKER_IO_STATUS TestPmicWrite32(void *Context,uint32_t Offset,u
         else if(Address==0x1108U) {
             LastAdcRequest=WriteData;++AdcRequestWrites;
             uint32_t Output=WriteData==1U?0x1088U:(WriteData==8U?0x108EU:(WriteData==16U?0x1090U:0x109EU));
-            uint16_t Raw=WriteData==1U?0x1234U:(WriteData==8U?0x05ABU:(WriteData==16U?0x09CDU:0x0B00U));
+            uint16_t Raw=WriteData==1U?0x1234U:(WriteData==8U?ThermistorAdcRaw:(WriteData==16U?0x09CDU:0x0B00U));
             PmicRegisters[Output/2]=(uint16_t)(Raw|(AdcAutoReady?0x8000U:0U));
             PmicRegisters[Address/2]=(uint16_t)WriteData;
         }
@@ -356,6 +357,7 @@ static void Reset(void) {
     Time100ns=0;TimeUs=0;GetCalls=LockCalls=UnlockCalls=QueryCalls=InvokeCalls=Stalls=0;
     ReadAddressCount=WriteCommandCount=RejectLegacyKeyOpcode=RejectV2QueryOnce=0;
     AdcAutoReady=1;AdcRequestWrites=LastAdcRequest=0;PmicBatteryBifRestoreFault=0;
+    ThermistorAdcRaw=0x05ABU;
     PmicBatteryTrimRestoreFault=0;PmicBatteryVoltageTrimValid=FALSE;
     RtlZeroMemory(&PmicBatteryVoltageTrim,sizeof(PmicBatteryVoltageTrim));
     OtpStuckBusy=OtpTriggerCount=OtpRowCount=FailWriteCommandValue=0;
@@ -1004,7 +1006,7 @@ static void BatterySnapshotTransaction(void) {
           &Expected.BatteryTemperatureDeciC)==MtkGaugeOk);
     CHECK(MtkGaugeConvertCurrent(0x3456U,MTK_GAUGE_CURRENT_SENSE_INTERNAL,
           MTK_GAUGE_CURRENT_TUNE_INTERNAL,&Expected.BatteryCurrentStockUnits)==MtkGaugeOk);
-    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot)==MaliOk &&
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,NULL)==MaliOk &&
           Snapshot.BatteryVoltageMv==Expected.BatteryVoltageMv &&
           Snapshot.BatteryTemperatureDeciC==Expected.BatteryTemperatureDeciC &&
           Snapshot.BatteryCurrentStockUnits==Expected.BatteryCurrentStockUnits &&
@@ -1019,13 +1021,33 @@ static void BatterySnapshotTransaction(void) {
           !Core.GaugeLeaseToken && !MtkPmicBrokerBlocksUfs(&Core) &&
           !PmicBatteryCurrentContext.LeaseToken && !PmicBatteryGaugeCore.Owned);
     OtpStuckBusy=1U;
-    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot)==MaliOk &&
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,NULL)==MaliOk &&
           OtpTriggerCount==4U && OtpRowCount==4U &&
           OperationCalls[MtkPmicBrokerAcquireGaugeLease]==2U &&
           OperationCalls[MtkPmicBrokerReleaseGaugeLease]==2U);
+
+    /* Only temperature conversion fails. The lease is returned and a fresh
+       independent voltage read still works. */
+    ThermistorAdcRaw=0;
+    uint8_t TemperatureInvalid=0;
+    MTK_PMIC_BATTERY_SNAPSHOT BeforeTemperatureFailure=Snapshot;
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,&TemperatureInvalid)==MaliInvalid &&
+          TemperatureInvalid==1 && memcmp(&Snapshot,&BeforeTemperatureFailure,sizeof(Snapshot))==0 &&
+          !Core.GaugeLeaseToken && !MtkPmicBrokerBlocksUfs(&Core) &&
+          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==3U);
+    uint16_t FallbackVoltage=0;
+    CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&FallbackVoltage)==MaliOk &&
+          FallbackVoltage==Expected.BatteryVoltageMv &&
+          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==4U);
+
+    /* Failed release cannot authorize the voltage-only fallback. */
+    InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,&TemperatureInvalid)==MaliFault &&
+          TemperatureInvalid==0 && memcmp(&Snapshot,&BeforeTemperatureFailure,sizeof(Snapshot))==0 &&
+          PmicBatteryGaugeCore.Quarantined);
     Reset();AdcAutoReady=0;Snapshot.BatteryVoltageMv=0xA55AU;
     Snapshot.BatteryCurrentStockUnits=0x12345678;
-    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot)==MaliTimeout &&
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,NULL)==MaliTimeout &&
           Snapshot.BatteryVoltageMv==0xA55AU &&
           Snapshot.BatteryCurrentStockUnits==0x12345678 &&
           !Core.GaugeLeaseToken && !MtkPmicBrokerBlocksUfs(&Core) &&
@@ -1036,16 +1058,18 @@ static void BatterySnapshotTransaction(void) {
     PmicRegisters[0x0D0AU/2U]=0U;PmicRegisters[0x0D8AU/2U]=0x3456U;
     PmicRegisters[0x0FA8U/2U]=0x0002U;
     FailWriteCommandAddress=PMIC_AUXADC_BIF_CONTROL_ADDRESS;
-    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot)==MaliFault &&
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,NULL)==MaliFault &&
           memcmp(&Snapshot,&BeforeFailure,sizeof(Snapshot))==0 &&
           PmicBatteryBifRestoreFault && PmicBatteryGaugeCore.Quarantined &&
           Core.GaugeLeaseToken!=0U && MtkPmicBrokerBlocksUfs(&Core) &&
           OperationCalls[MtkPmicBrokerReleaseGaugeLease]==0U);
     Reset();CurrentIrql=DISPATCH_LEVEL;Snapshot.BatteryVoltageMv=0xA55AU;
     ULONG Gets=GetCalls;
-    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot)==MaliInvalid &&
-          Snapshot.BatteryVoltageMv==0xA55AU && GetCalls==Gets);
-    CHECK(MtkSpmPmicPrmReadBatterySnapshot(NULL)==MaliInvalid);
+    TemperatureInvalid=1;
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,&TemperatureInvalid)==MaliInvalid &&
+          TemperatureInvalid==0 && Snapshot.BatteryVoltageMv==0xA55AU && GetCalls==Gets);
+    TemperatureInvalid=1;
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(NULL,&TemperatureInvalid)==MaliInvalid && TemperatureInvalid==0);
 }
 
 static void BatteryTemperatureTransaction(void) {

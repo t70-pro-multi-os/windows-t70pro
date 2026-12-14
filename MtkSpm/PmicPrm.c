@@ -1348,7 +1348,7 @@ Exit:
 }
 
 MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
-    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot) {
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid) {
     static const MTK_GAUGE_IO Io={
         &PmicBatteryCurrentContext,NULL,NULL,PmicBatteryCurrentRead16,PmicBatteryCurrentWrite16
     };
@@ -1356,8 +1356,10 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     MTK_GAUGE_VOLTAGE_TRIM Trim;
     uint64_t Lease=0;
     BOOLEAN Retain=FALSE,TrimLoaded=FALSE;
+    BOOLEAN TemperatureConversionFailed=FALSE;
     MTK_GAUGE_RESULT GaugeStatus;
     MALI_RESULT Status,ReleaseStatus;
+    if(TemperatureInvalid)*TemperatureInvalid=0;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Snapshot)return MaliInvalid;
     if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
@@ -1411,14 +1413,17 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     if(MtkGaugeCalibrateVoltage(
         Sample.BatteryAdcRaw,Sample.ChipTemperatureAdcRaw,&Trim,
         &Sample.BatteryVoltageMv)!=MtkGaugeOk ||
-       MtkGaugeBatteryTemperature(
-        Sample.ThermistorAdcRaw,Sample.BifAdcRaw,Sample.CurrentRaw,
-        &Sample.BatteryTemperatureDeciC)!=MtkGaugeOk ||
        MtkGaugeConvertCurrent(
         Sample.CurrentRaw,MTK_GAUGE_CURRENT_SENSE_INTERNAL,
         MTK_GAUGE_CURRENT_TUNE_INTERNAL,&Sample.BatteryCurrentStockUnits)!=MtkGaugeOk) {
         Status=MaliInvalid;
         goto Release;
+    }
+    if(MtkGaugeBatteryTemperature(
+        Sample.ThermistorAdcRaw,Sample.BifAdcRaw,Sample.CurrentRaw,
+        &Sample.BatteryTemperatureDeciC)!=MtkGaugeOk) {
+        TemperatureConversionFailed=TRUE;
+        Status=MaliInvalid;
     }
 Release:
     if(Retain) {
@@ -1437,6 +1442,7 @@ Release:
         PmicBatteryVoltageTrimValid=TRUE;
     }
     if(Status==MaliOk)*Snapshot=Sample;
+    else if(TemperatureConversionFailed && TemperatureInvalid)*TemperatureInvalid=1;
 Exit:
     InterlockedExchange(&PmicBatteryCurrentBusy,0);
     return Status;

@@ -350,10 +350,10 @@ BatteryProbe (
     MtkSpmPmicPrmReleaseGaugeLease(Lease) : 0xFF;
 }
 
-/* One battery sample. A failed snapshot falls back to the separate voltage,
- * temperature and current reads: the voltage alone keeps the battery valid
- * (degraded). Caller holds SampleLock. Returns the snapshot result, or MaliOk
- * for a usable degraded sample. */
+/* One battery sample. A failed temperature conversion permits a fresh
+ * voltage-only sample after the snapshot released its gauge lease. Other
+ * eligible failures retry the individual measurements. Caller holds
+ * SampleLock. */
 static MALI_RESULT
 BatterySample (
   MTK_BATTERY_DEVICE *Device,
@@ -364,13 +364,14 @@ BatterySample (
 {
   MTK_PMIC_BATTERY_SNAPSHOT Pmic;
   MALI_RESULT Snapshot;
+  uint8_t TemperatureInvalid = 0;
   uint16_t VoltageMv = 0;
   int32_t Value = 0;
 
   RtlZeroMemory(Sample, sizeof(*Sample));
   Sample->Time100ns = Now;
   RtlZeroMemory(&Pmic, sizeof(Pmic));
-  Snapshot = MtkSpmPmicPrmReadBatterySnapshot(&Pmic);
+  Snapshot = MtkSpmPmicPrmReadBatterySnapshot(&Pmic, &TemperatureInvalid);
   if (Diagnose) {
     Device->Diag.SnapshotResult = Snapshot;
   }
@@ -381,11 +382,12 @@ BatterySample (
     Sample->Flags = MTK_BATTERY_SAMPLE_CURRENT_VALID | MTK_BATTERY_SAMPLE_TEMPERATURE_VALID;
     return MaliOk;
   }
-  /* Not there yet, or another client inside the gauge: nothing to learn. */
-  if (Snapshot == MaliOffline || Snapshot == MaliInvalid || Snapshot == MaliBusy) {
+  if (Snapshot == MaliOffline || Snapshot == MaliBusy ||
+      (Snapshot == MaliInvalid && !TemperatureInvalid)) {
     return Snapshot;
   }
-  if (Diagnose) {
+  /* For a known conversion failure, skip the probe and read only voltage. */
+  if (Diagnose && !TemperatureInvalid) {
     if (!Device->FailureSeen) {
       Device->FailureSeen = TRUE;
       Device->Diag.FirstFailureMs = (uint32_t)(Now / 10000U);
@@ -401,14 +403,16 @@ BatterySample (
     return Snapshot;
   }
   Sample->VoltageMv = VoltageMv;
-  if (MtkSpmPmicPrmReadBatteryTemperatureDeciC(&Value) == MaliOk) {
-    Sample->TemperatureDeciC = Value;
-    Sample->Flags |= MTK_BATTERY_SAMPLE_TEMPERATURE_VALID;
-  }
-  Value = 0;
-  if (MtkSpmPmicPrmReadBatteryCurrentStockUnits(&Value) == MaliOk) {
-    Sample->CurrentStockUnits = Value;
-    Sample->Flags |= MTK_BATTERY_SAMPLE_CURRENT_VALID;
+  if (!TemperatureInvalid) {
+    if (MtkSpmPmicPrmReadBatteryTemperatureDeciC(&Value) == MaliOk) {
+      Sample->TemperatureDeciC = Value;
+      Sample->Flags |= MTK_BATTERY_SAMPLE_TEMPERATURE_VALID;
+    }
+    Value = 0;
+    if (MtkSpmPmicPrmReadBatteryCurrentStockUnits(&Value) == MaliOk) {
+      Sample->CurrentStockUnits = Value;
+      Sample->Flags |= MTK_BATTERY_SAMPLE_CURRENT_VALID;
+    }
   }
   if (Diagnose) {
     Device->Diag.DegradedSamples++;

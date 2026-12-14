@@ -7,7 +7,7 @@
 #include "BatteryCore.h"
 #include "../MtkSpm/PmicPrm.h"
 
-static MALI_RESULT TestSnapshot(MTK_PMIC_BATTERY_SNAPSHOT *Snapshot);
+static MALI_RESULT TestSnapshot(MTK_PMIC_BATTERY_SNAPSHOT *Snapshot, uint8_t *TemperatureInvalid);
 static MALI_RESULT TestVoltage(uint16_t *Millivolts);
 static MALI_RESULT TestTemperature(int32_t *DeciC);
 static MALI_RESULT TestCurrentRaw(uint16_t *Raw);
@@ -65,7 +65,8 @@ __declspec(dllexport) unsigned MtkBatteryAssertionCount;
 __declspec(dllexport) MTK_BATTERY_DIAG MtkBatteryDiagCapture;
 static unsigned Failure, TimerStops, WorkFlushes, Suspends, ClassNotifications;
 static unsigned HeldState, HeldSample, HeldClass;
-static unsigned SnapshotCalls, VoltageCalls, LeaseCalls, ReadCalls, ReleaseCalls, AcpiCalls;
+static unsigned SnapshotCalls, VoltageCalls, TemperatureCalls, CurrentCalls;
+static unsigned LeaseCalls, ReadCalls, ReleaseCalls, AcpiCalls;
 static unsigned DiagWrites, DischargedWrites, Flushes, OpenKeys, ChargerPolls, ChargerStops;
 static unsigned ChargerReasonWrites;
 static ULONGLONG DischargedValue;
@@ -75,6 +76,7 @@ static NTSTATUS AcStatus;
 static NTSTATUS DiagWriteStatus;
 static MALI_RESULT SnapshotResult = MaliOk, VoltageResult = MaliOk, TemperatureResult = MaliOk;
 static MALI_RESULT CurrentResult = MaliOk;
+static uint8_t SnapshotTemperatureInvalid;
 static MTK_PMIC_BATTERY_SNAPSHOT Pmic;
 static uint16_t VoltageMv = 3900;
 static BOOLEAN ChargerChanged;
@@ -165,9 +167,13 @@ static NTSTATUS TestEvalAcpi(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target,
   *Bytes = Out->Length;
   return STATUS_SUCCESS;
 }
-static MALI_RESULT TestSnapshot(MTK_PMIC_BATTERY_SNAPSHOT *Snapshot) {
+static MALI_RESULT TestSnapshot(MTK_PMIC_BATTERY_SNAPSHOT *Snapshot, uint8_t *TemperatureInvalid) {
   IO_LOCKS(); SnapshotCalls++;
+  if (TemperatureInvalid) *TemperatureInvalid = 0;
   if (!Snapshot) return MaliInvalid;
+  if (SnapshotResult == MaliInvalid && TemperatureInvalid) {
+    *TemperatureInvalid = SnapshotTemperatureInvalid;
+  }
   if (SnapshotResult != MaliOk) return SnapshotResult;
   *Snapshot = Pmic; return MaliOk;
 }
@@ -177,13 +183,17 @@ static MALI_RESULT TestVoltage(uint16_t *Millivolts) {
   return VoltageResult;
 }
 static MALI_RESULT TestTemperature(int32_t *DeciC) {
-  IO_LOCKS(); if (TemperatureResult == MaliOk) *DeciC = 300; return TemperatureResult;
+  IO_LOCKS(); TemperatureCalls++;
+  if (TemperatureResult == MaliOk) *DeciC = 300;
+  return TemperatureResult;
 }
 static MALI_RESULT TestCurrentRaw(uint16_t *Raw) {
   IO_LOCKS(); if (CurrentResult == MaliOk) *Raw = 0x1234; return CurrentResult;
 }
 static MALI_RESULT TestCurrent(int32_t *Units) {
-  IO_LOCKS(); if (CurrentResult == MaliOk) *Units = -5000; return CurrentResult;
+  IO_LOCKS(); CurrentCalls++;
+  if (CurrentResult == MaliOk) *Units = -5000;
+  return CurrentResult;
 }
 static MALI_RESULT TestAdc(MTK_PMIC_BATTERY_ADC_CHANNEL Channel, uint16_t *Sample) {
   IO_LOCKS(); *Sample = (uint16_t)(0x100 + Channel); return Channel == MtkPmicBatteryAdcBifVoltage ? MaliTimeout : MaliOk;
@@ -513,5 +523,40 @@ int TestMain(void) {
         ClassNotifications == 3 && DiagWrites == 4 &&
         MtkBatteryDiagCapture.WriteStatus == (uint32_t)STATUS_UNSUCCESSFUL &&
         MtkBatteryDiagCapture.AcState == MtkBatteryAcOffline);
+  /* A released snapshot with invalid temperature can report verified voltage. */
+  ResetDevice();
+  SnapshotResult = MaliInvalid;
+  SnapshotTemperatureInvalid = 1;
+  VoltageResult = MaliOk;
+  VoltageMv = 3900;
+  VoltageCalls = TemperatureCalls = CurrentCalls = LeaseCalls = 0;
+  ClassNotifications = 0;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS && Device.StateValid);
+  CHECK(After.VoltageMv == 3900 && (After.Flags & MTK_BATTERY_STATE_DEGRADED) &&
+        !(After.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID));
+  CHECK(VoltageCalls == 1 && TemperatureCalls == 0 && CurrentCalls == 0 && LeaseCalls == 0);
+  CHECK(MtkBatteryDiagCapture.SnapshotResult == MaliInvalid && MtkBatteryDiagCapture.DegradedSamples == 1);
+  CHECK(BatteryQueryTag(&Device, &Tag) == STATUS_SUCCESS && Tag == MTK_BATTERY_TAG &&
+        ClassNotifications == 1);
+  CHECK(BatteryQueryInformation(&Device, Tag, BatteryTemperature, 0,
+       &Value, sizeof(Value), &Returned) == STATUS_INVALID_DEVICE_REQUEST);
+
+  /* A failed independent voltage read cannot create a battery tag. */
+  ResetDevice();
+  VoltageResult = MaliFault;
+  ClassNotifications = 0;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_HARDWARE_ERROR);
+  CHECK(BatteryQueryTag(&Device, &Tag) == STATUS_NO_SUCH_DEVICE && Tag == BATTERY_TAG_INVALID &&
+        !Device.StateValid && ClassNotifications == 0);
+  CHECK(VoltageCalls == 2 && TemperatureCalls == 0 && CurrentCalls == 0 && LeaseCalls == 0);
+
+  /* An unclassified invalid result or a busy lease must skip voltage entirely. */
+  SnapshotTemperatureInvalid = 0;
+  VoltageResult = MaliOk;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_HARDWARE_ERROR &&
+        !Device.StateValid && VoltageCalls == 2);
+  SnapshotResult = MaliBusy;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY &&
+        !Device.StateValid && VoltageCalls == 2 && ClassNotifications == 0);
   return (int)Failure;
 }
