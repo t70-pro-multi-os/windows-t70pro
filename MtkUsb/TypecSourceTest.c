@@ -55,10 +55,27 @@ typedef struct {
   uint32_t VconnOnAt, VconnOffAt, BoostOnAt, BoostOffAt;
   uint8_t VconnOverload, VconnPinReadsRa, ReservedCc;
   uint32_t Seq;
+  /* VBUS a charge-through accessory supplies itself. */
+  uint8_t ExternalVbus;
+  /* PD partner: a sink speaking revision PdRev (1 = 2.0, 2 = 3.0; 0 none)
+   * that requests 5 V 500 mA. Muted, it stops answering. Its messages wait
+   * in PdQueue until their time; frame 5 is a Hard Reset. */
+  uint8_t PdRev, PdMute, PdNextId;
+  uint8_t PdTx[32];
+  struct { uint32_t At; uint8_t Frame, Count; uint16_t Header; uint32_t Objects[7]; } PdQueue[8];
+  unsigned PdQueued, PdTransmits, PdCaps, PdAccepts, PdPsRdys, PdHardResets, PdCableTries;
+  unsigned PdVdms, PdSoftResets;
+  uint32_t PdRdo;
 } BOARD;
 
 static BOARD Board;
 static USB_TC Tc;
+static USB_TC_SUPPLY Owner;
+/* Setup gives the machine the PD transmit path and clock. */
+static int PdIo;
+
+static void PdDeliver(void);
+static void PdTransmit(uint8_t Value);
 
 static unsigned
 Field(unsigned Pin)
@@ -94,7 +111,7 @@ Vbus(void)
 {
   /* The boost needs OTG_CONFIG and the OTG pin; a charger needs our Rd. */
   int On = ((Board.Sc[3] & 0x20U) && Board.Pin86 && !Board.BoostFault) ||
-           (Board.Partner == PartnerCharger1 && Field(1) == 2U);
+           (Board.Partner == PartnerCharger1 && Field(1) == 2U) || Board.ExternalVbus;
   if (On) {
     Board.VbusOn = 1U;
   } else if (Board.VbusOn) {
@@ -131,6 +148,7 @@ TcpcRead(uint8_t Register)
     return Board.Parked ? 0x40U : (uint8_t)(0x08U | (On ? 0x04U : 0U));
   }
   if (Register == 0x1fU) return (uint8_t)(Board.Tcpc[0x1f] | Board.StickyFault);
+  if (Register == 0x10U) PdDeliver();
   if (Register == 0x98U) {
     if (Board.PendingVendor && (int32_t)(Board.NowMs - Board.PendingAt) >= 0) {
       Board.Tcpc[0x98] |= Board.PendingVendor;
@@ -157,7 +175,9 @@ IoReadTcpc(void *Context, uint8_t Register, uint8_t Length, uint8_t *Bytes)
 {
   unsigned Index;
 
-  CHECK(Context == &Board && Length >= 1U && Length <= 6U && Register + Length <= 256U);
+  CHECK(Context == &Board && Length >= 1U && Register + Length <= 256U);
+  /* Only the PD receive buffer is read in longer blocks. */
+  CHECK(Length <= 6U || (PdIo && (Register == 0x30U || Register == 0x34U) && Length <= 28U));
   if (Board.FailTcpc) { Board.FailTcpc--; return 1; }
   if (Register == 0x2fU && Length == 1U) {
     if (Board.FailRx) { Board.FailRx--; return 1; }
@@ -235,6 +255,7 @@ IoWriteTcpc(void *Context, uint8_t Register, uint8_t Value)
       Board.Tcpc[Register] = Value;
       break;
     case 0xa1U: CHECK(Value == 0x0fU); Board.Tcpc[Register] = Value; Board.PowerUpWrites++; break;
+    case 0x50U: CHECK(PdIo); PdTransmit(Value); break;
     default:
       CHECK(!"TCPC register outside the source and start-up sets");
   }
@@ -312,18 +333,191 @@ IoDelay(void *Context, uint32_t Milliseconds)
 static void
 IoMark(void *Context, uint32_t Mark)
 {
-  CHECK(Context == &Board && Mark > UsbTcMarkNone && Mark <= UsbTcMarkStop);
+  CHECK(Context == &Board && Mark > UsbTcMarkNone && Mark <= UsbTcMarkAccessory);
   /* Only changes are reported. */
   CHECK(!Board.MarkCount || Board.Marks[(Board.MarkCount - 1U) % 64U] != Mark);
   Board.Marks[Board.MarkCount++ % 64U] = Mark;
+}
+
+/* The PD partner model. */
+static int
+PdAttached(void)
+{
+  return Board.PdRev && !Board.PdMute &&
+         (Board.Partner == PartnerSink1 || Board.Partner == PartnerSink2 || IsAma());
+}
+
+static void
+PdQueue(uint32_t Delay, uint8_t Frame, uint8_t Type, uint8_t Count, const uint32_t *Objects)
+{
+  unsigned I;
+
+  CHECK(Board.PdQueued < 8U);
+  I = Board.PdQueued++;
+  memset(&Board.PdQueue[I], 0, sizeof(Board.PdQueue[I]));
+  Board.PdQueue[I].At = Board.NowMs + Delay;
+  Board.PdQueue[I].Frame = Frame;
+  Board.PdQueue[I].Count = Count;
+  /* A sink and UFP, its own revision, its next MessageID. */
+  Board.PdQueue[I].Header = (uint16_t)(Type | ((uint16_t)Board.PdRev << 6) |
+                                       ((uint16_t)(Board.PdNextId++ & 7U) << 9) |
+                                       ((uint16_t)Count << 12));
+  if (Count) memcpy(Board.PdQueue[I].Objects, Objects, 4U * Count);
+}
+
+/* A due message lands in the receive buffer once the last one is taken. */
+static void
+PdDeliver(void)
+{
+  unsigned I, J;
+
+  for (I = 0U; I < Board.PdQueued; ++I) {
+    if ((int32_t)(Board.NowMs - Board.PdQueue[I].At) < 0) continue;
+    if (Board.PdQueue[I].Frame == 5U) {
+      Board.Tcpc[0x10] |= 0x08U;
+      Board.Tcpc[0x2f] = 0U;  /* the TCPC clears RECEIVE_DETECT */
+    } else if (!(Board.Tcpc[0x10] & 0x04U) && Board.Tcpc[0x2f]) {
+      Board.Tcpc[0x30] = (uint8_t)(3U + 4U * Board.PdQueue[I].Count);
+      Board.Tcpc[0x31] = 0U;
+      Board.Tcpc[0x32] = (uint8_t)Board.PdQueue[I].Header;
+      Board.Tcpc[0x33] = (uint8_t)(Board.PdQueue[I].Header >> 8);
+      for (J = 0U; J < 4U * Board.PdQueue[I].Count; ++J) {
+        Board.Tcpc[0x34 + J] = (uint8_t)(Board.PdQueue[I].Objects[J / 4U] >> (8U * (J % 4U)));
+      }
+      Board.Tcpc[0x10] |= 0x04U;
+    } else {
+      continue;
+    }
+    memmove(&Board.PdQueue[I], &Board.PdQueue[I + 1U], (Board.PdQueued - I - 1U) * sizeof(Board.PdQueue[0]));
+    Board.PdQueued--;
+    return;
+  }
+}
+
+static void
+PdTransmit(uint8_t Value)
+{
+  uint8_t Type = (uint8_t)(Value & 7U), Message, Count;
+  uint16_t Header = (uint16_t)(Board.PdTx[1] | (Board.PdTx[2] << 8));
+  uint32_t Rdo = 0x1300C832U;
+
+  Board.PdTransmits++;
+  if (Type == 5U) {
+    /* Both sides start over; the TCPC clears RECEIVE_DETECT. */
+    Board.PdHardResets++;
+    Board.PdQueued = 0U;
+    Board.PdNextId = 0U;
+    Board.Tcpc[0x2f] = 0U;
+    Board.Tcpc[0x10] |= 0x40U;
+    return;
+  }
+  CHECK(Type <= 2U && Board.PdTx[0] >= 2U);
+  if (Type != 0U) {
+    /* No cable plug answers SOP'. */
+    Board.PdCableTries++;
+    Board.Tcpc[0x10] |= 0x10U;
+    return;
+  }
+  /* The port is a DFP source. */
+  CHECK((Header & 0x0120U) == 0x0120U);
+  if (!PdAttached()) {
+    Board.Tcpc[0x10] |= 0x10U;
+    return;
+  }
+  Board.Tcpc[0x10] |= 0x40U;
+  Message = (uint8_t)(Header & 0x1fU);
+  Count = (uint8_t)((Header >> 12) & 7U);
+  if (Header & 0x8000U) return;
+  if (!Count) {
+    if (Message == 3U) Board.PdAccepts++;
+    if (Message == 6U) Board.PdPsRdys++;
+    if (Message == 13U) {
+      Board.PdSoftResets++;
+      Board.PdNextId = 0U;
+      PdQueue(3U, 0U, 3U, 0U, 0);
+    }
+    return;
+  }
+  if (Message == 1U) {
+    Board.PdCaps++;
+    PdQueue(5U, 0U, 2U, 1U, &Rdo);
+  } else if (Message == 2U) {
+    CHECK(!"the port requests as a source");
+  } else if (Message == 15U) {
+    Board.PdVdms++;
+  }
+}
+
+static int
+IoWriteTcpcBlock(void *Context, uint8_t Register, uint8_t Length, const uint8_t *Bytes)
+{
+  unsigned I;
+
+  CHECK(Context == &Board && PdIo);
+  if (Board.FailTcpc) { Board.FailTcpc--; return 1; }
+  if (Register == 0x51U) {
+    CHECK(Length == Bytes[0] + 1U && Length <= 31U);
+    memcpy(Board.PdTx, Bytes, Length);
+  } else {
+    /* The PD alert bits, write one to clear. */
+    CHECK(Register == 0x10U && Length == 2U);
+    CHECK((((uint16_t)Bytes[0] | ((uint16_t)Bytes[1] << 8)) & (uint16_t)~0x047CU) == 0U);
+    for (I = 0U; I < 2U; ++I) {
+      CHECK((Bytes[I] & (uint8_t)~Board.Tcpc[0x10 + I]) == 0U);
+      Board.Tcpc[0x10 + I] &= (uint8_t)~Bytes[I];
+    }
+  }
+  Board.TcpcWrites++;
+  return 0;
+}
+
+static uint32_t
+IoNowMs(void *Context)
+{
+  CHECK(Context == &Board);
+  return Board.NowMs;
+}
+
+/* Mock the charger owner separately from the legacy register and GPIO
+ * callbacks. Type-C can ask for VBUS but cannot touch those callbacks. */
+static int
+OwnerSet(void *Context, int Enable)
+{
+  USB_TC *Port = &Tc;
+  MTK_CHARGER_TCPC_EVIDENCE Evidence;
+
+  CHECK(Context == &Board && Port->Supply == &Owner);
+  if (Enable) {
+    if (UsbTcEvidence(Port, &Evidence) ||
+        UsbTcConfirm(Port, Evidence.CcStatus, Evidence.RoleControl)) return 1;
+    Board.BoostOnAt = ++Board.Seq;
+    if (IsAma() && !(Board.Tcpc[0x1c] & 1U)) Board.VbusWithoutVconn++;
+    Board.Sc[3] = (uint8_t)((Board.Sc[3] & ~0x10U) | 0x20U);
+    Board.Sc[0xa] = 0xc3U;
+  } else if (Owner.Sample.State != MtkChargerVbusOff) {
+    Board.BoostOffAt = ++Board.Seq;
+    Board.Sc[3] = (uint8_t)((Board.Sc[3] & ~0x20U) | 0x10U);
+    Board.Sc[0xa] = 0x73U;
+  }
+  Board.Pin48 = Board.Pin86 = (uint8_t)Enable;
+  Owner.Sample.State = Enable ? MtkChargerVbusOn : MtkChargerVbusOff;
+  Owner.Sample.ScReg03 = Board.Sc[3];
+  Owner.Sample.ScReg0A = Board.Sc[0xa];
+  Owner.Sample.Gpio48 = Owner.Sample.Gpio86 = (uint8_t)PinByte(Board.Pin86, 0U);
+  (void)Vbus();
+  return 0;
 }
 
 static void
 Setup(void)
 {
   USB_TC_IO Io = {&Board, IoReadTcpc, IoWriteTcpc, IoReadCharger, IoWriteCharger,
-                  IoReadPins, IoWritePin, IoDelay, IoMark};
+                  IoReadPins, IoWritePin, IoDelay, IoMark, 0, 0};
 
+  if (PdIo) {
+    Io.WriteTcpcBlock = IoWriteTcpcBlock;
+    Io.NowMs = IoNowMs;
+  }
   memset(&Board, 0, sizeof(Board));
   Board.Tcpc[0] = 0x99U; Board.Tcpc[1] = 0x2eU; Board.Tcpc[2] = 0x11U; Board.Tcpc[3] = 0x03U;
   Board.Tcpc[0x1a] = 0x0aU;  /* Rd on both CC pins, as the firmware leaves it */
@@ -336,6 +530,15 @@ Setup(void)
   Board.DischargeMs = 40U;
   memset(&Tc, 0x5a, sizeof(Tc));
   CHECK(UsbTcInitialize(&Tc, &Io) == 0);
+  if (PdIo) {
+    Owner = (USB_TC_SUPPLY){0};
+    Owner.Set = OwnerSet;
+    Owner.Sample.Size = sizeof(Owner.Sample);
+    Owner.Sample.ScReg03 = Board.Sc[3];
+    Owner.Sample.ScReg0A = Board.Sc[0xa];
+    Owner.Sample.Gpio48 = Owner.Sample.Gpio86 = (uint8_t)PinByte(0U, 0U);
+    Tc.Supply = &Owner;
+  }
   CHECK(Tc.State == UsbTcStopped && Tc.Attaches == 0U && Tc.LastError == 0U);
   CHECK(!Tc.PowerUps && !Tc.PoweringUp && Tc.LastMark == UsbTcMarkNone);
   UsbTcStart(&Tc);
@@ -692,7 +895,7 @@ TestFaults(void)
   /* Bad wiring is refused up front. */
   {
     USB_TC_IO Io = {&Board, IoReadTcpc, IoWriteTcpc, IoReadCharger, IoWriteCharger,
-                    IoReadPins, 0, IoDelay, 0};
+                    IoReadPins, 0, IoDelay, 0, 0, 0};
     CHECK(UsbTcInitialize(&Tc, &Io) != 0);
     CHECK(UsbTcInitialize(&Tc, 0) != 0);
   }
@@ -950,11 +1153,177 @@ TestVconn(void)
   Board.Tcpc[0x1f] = 0U;
   CHECK(RunUntil(UsbTcSourcing, USB_TC_BACKOFF_MAX_MS + 5000U) && SourcingVconn(1U));
 
-  /* Ra only (an unpowered cable), Ra on both pins (an audio accessory) and
-   * Rd on both pins (a debug accessory): no attach. */
+  /* Ra only: an unpowered cable, no attach. */
   NotAttached(PartnerCable1);
-  NotAttached(PartnerAudio);
-  NotAttached(PartnerDebug);
+}
+
+/* Accessories as stock tcpci_typec attaches them: an audio accessory keeps
+ * Rp on both pins with neither VBUS nor VCONN, a debug accessory gets VBUS
+ * like a sink, and both stay until a CC pin opens for the CC debounce. */
+static void
+TestAccessories(void)
+{
+  USB_TC_ACCESSORY Accessory;
+  unsigned Writes, Mark;
+  uint32_t Start;
+
+  Setup();
+  UsbTcGetAccessory(&Tc, &Accessory);
+  CHECK(Accessory.Kind == MtkTypecAccessoryNone && Accessory.Flags == 0U);
+  CHECK(RunUntil(UsbTcIdle, 3000));
+  Mark = Board.MarkCount;
+  Board.Partner = PartnerAudio;
+  CHECK(RunUntil(UsbTcAccessory, USB_TC_IDLE_PROBE_MS + 1000U));
+  CHECK(Tc.Accessories == 1U && !Tc.Attaches && !Board.ChargerWrites && !Board.PinWrites);
+  CHECK(!Board.VconnOns && !Vbus() && Charging() && Board.Tcpc[0x1a] == 0x05U &&
+        !(Board.Tcpc[0x19] & 0x01U) && !(Board.Tcpc[0x1c] & 0x01U) && !Board.Tcpc[0x2f]);
+  CHECK(FindMark(Mark, UsbTcMarkAccessory) < Board.MarkCount &&
+        FindMark(Mark, UsbTcMarkEnable) == Board.MarkCount);
+  UsbTcGetAccessory(&Tc, &Accessory);
+  CHECK(Accessory.Kind == MtkTypecAccessoryAudio && Accessory.Flags == 0U &&
+        Accessory.Orientation == MtkTypecOrientationUnknown && Accessory.CcStatus == 0x05U);
+  CHECK(UsbTcPartner(&Tc) == (((uint32_t)MTK_HUSB311_TYPEC_PARTNER_AUDIO << 24) |
+                              ((uint32_t)MTK_HUSB311_TYPEC_PARTNER_AUDIO << 16) | (3U << 8) | 0x05U));
+  Writes = Board.ChargerWrites + Board.PinWrites + Board.TcpcWrites;
+  Run(30000);
+  CHECK(Tc.State == UsbTcAccessory && LastDelay == USB_TC_ACCESSORY_POLL_MS);
+  CHECK(Board.ChargerWrites + Board.PinWrites + Board.TcpcWrites == Writes);
+  /* A pin open for less than the debounce changes nothing. */
+  Board.Partner = PartnerCable1;
+  Tick();
+  Tick();
+  Board.Partner = PartnerAudio;
+  Run(1000);
+  CHECK(Tc.State == UsbTcAccessory && !Tc.Detaches);
+  /* A charge-through accessory's own VBUS is reported, never sourced. */
+  Board.ExternalVbus = 1U;
+  Tick();
+  UsbTcGetAccessory(&Tc, &Accessory);
+  CHECK(Tc.State == UsbTcAccessory && Accessory.Flags == MTK_TYPEC_ACCESSORY_VBUS);
+  CHECK(Charging() && !Board.Pin86 && !(Board.Sc[3] & 0x20U));
+  /* Unplugged: released after the CC debounce, the sink presentation back. */
+  Board.Partner = PartnerNone;
+  Board.ExternalVbus = 0U;
+  Start = Board.NowMs;
+  CHECK(RunUntil(UsbTcReleasing, 1000));
+  CHECK(Board.NowMs - Start >= USB_TC_ACCESSORY_DEBOUNCE_MS &&
+        Board.NowMs - Start <= USB_TC_ACCESSORY_DEBOUNCE_MS + 2U * USB_TC_ACCESSORY_POLL_MS);
+  UsbTcGetAccessory(&Tc, &Accessory);
+  CHECK(Accessory.Kind == MtkTypecAccessoryNone && Accessory.Flags == 0U);
+  CHECK(RunUntil(UsbTcIdle, 1500) && Tc.Detaches == 1U && SinkPresentation() && Charging());
+  CHECK(Board.Tcpc[0x2e] == 0x06U && Board.Tcpc[0x2f] == 0x07U && !Tc.Faults && !Tc.LastError);
+
+  /* A debug accessory: VBUS on as for a sink, Rp on both pins, no VCONN. */
+  Board.Partner = PartnerDebug;
+  CHECK(RunUntil(UsbTcSourcing, USB_TC_IDLE_PROBE_MS + 1000U));
+  CHECK(Sourcing() && Tc.Accessories == 2U && Tc.Attaches == 1U && !Board.VconnOns);
+  UsbTcGetAccessory(&Tc, &Accessory);
+  CHECK(Accessory.Kind == MtkTypecAccessoryDebug && Accessory.Flags == 0U && Accessory.CcStatus == 0x0aU);
+  Writes = Board.ChargerWrites + Board.PinWrites + Board.TcpcWrites;
+  Run(30000);
+  CHECK(Tc.State == UsbTcSourcing && Sourcing());
+  CHECK(Board.ChargerWrites + Board.PinWrites + Board.TcpcWrites == Writes);
+  Board.Partner = PartnerNone;
+  CHECK(RunUntil(UsbTcIdle, 1500) && !Vbus() && Charging() && SinkPresentation());
+  CHECK(Tc.Detaches == 2U && !Tc.SourceFailed && !Tc.Faults);
+
+  /* The debug accessory leaves its Rd/Rd for less than the CC debounce:
+   * nothing changes. Then it goes for good: released after the CC debounce
+   * (stock typec_detach_wait_entry). */
+  Board.Partner = PartnerDebug;
+  CHECK(RunUntil(UsbTcSourcing, USB_TC_IDLE_PROBE_MS + 1000U) && Tc.Accessories == 3U);
+  Run(1000);
+  CHECK(LastDelay == USB_TC_ACCESSORY_POLL_MS);
+  Board.Partner = PartnerNone;
+  Tick();
+  Tick();
+  Board.Partner = PartnerDebug;
+  Run(1000);
+  CHECK(Tc.State == UsbTcSourcing && Tc.Detaches == 2U && Sourcing());
+  Board.Partner = PartnerNone;
+  Start = Board.NowMs;
+  CHECK(RunUntil(UsbTcReleasing, 1000));
+  CHECK(Board.NowMs - Start >= USB_TC_ACCESSORY_DEBOUNCE_MS &&
+        Board.NowMs - Start <= USB_TC_ACCESSORY_DEBOUNCE_MS + 2U * USB_TC_ACCESSORY_POLL_MS);
+  CHECK(RunUntil(UsbTcIdle, 1500) && !Vbus() && Charging() && !Tc.SourceFailed && Tc.Detaches == 3U);
+  /* Rd/Rd turning into Rd/Ra is a detach too, then an attach of the adapter
+   * with VCONN. */
+  Board.Partner = PartnerDebug;
+  CHECK(RunUntil(UsbTcSourcing, USB_TC_IDLE_PROBE_MS + 1000U));
+  Board.Partner = PartnerAma1;
+  CHECK(RunUntil(UsbTcIdle, 1500) && Tc.Detaches == 4U && !Vbus());
+  CHECK(RunUntil(UsbTcSourcing, USB_TC_IDLE_PROBE_MS + 1000U) && SourcingVconn(1U));
+  Board.Partner = PartnerNone;
+  CHECK(RunUntil(UsbTcIdle, 1500) && VconnOff() && !Vbus());
+  /* The same for an audio accessory: Ra/Ra turning into Rd/Ra. */
+  Board.Partner = PartnerAudio;
+  CHECK(RunUntil(UsbTcAccessory, USB_TC_IDLE_PROBE_MS + 1000U));
+  Board.Partner = PartnerAma2;
+  CHECK(RunUntil(UsbTcIdle, 1500) && Tc.Detaches == 6U);
+  CHECK(RunUntil(UsbTcSourcing, USB_TC_IDLE_PROBE_MS + 1000U) && SourcingVconn(2U));
+  Board.Partner = PartnerNone;
+  CHECK(RunUntil(UsbTcIdle, 1500) && VconnOff() && !Vbus() && !Tc.Faults);
+
+  /* D0 exit with an audio accessory attached, and D0 entry with it still
+   * plugged in. */
+  Board.Partner = PartnerAudio;
+  CHECK(RunUntil(UsbTcAccessory, USB_TC_IDLE_PROBE_MS + 1000U));
+  CHECK(UsbTcStop(&Tc, 3000) == 0 && Tc.State == UsbTcStopped);
+  UsbTcGetAccessory(&Tc, &Accessory);
+  CHECK(Accessory.Kind == MtkTypecAccessoryNone && Accessory.Flags == MTK_TYPEC_ACCESSORY_STOPPED);
+  CHECK(SinkPresentation() && Charging() && !Vbus());
+  UsbTcStart(&Tc);
+  CHECK(RunUntil(UsbTcAccessory, 3000));
+  CHECK(UsbTcStop(&Tc, 3000) == 0 && SinkPresentation() && !Tc.Faults);
+
+  /* An audio accessory that supplies VBUS as it is plugged in: found by the
+   * probe that runs with VBUS and no Rp, the VBUS flag set from the start,
+   * nothing of ours switched on. */
+  Setup();
+  CHECK(RunUntil(UsbTcIdle, 3000));
+  Board.ExternalVbus = 1U;
+  Board.Partner = PartnerAudio;
+  CHECK(RunUntil(UsbTcAccessory, USB_TC_IDLE_PROBE_MS + 1000U));
+  UsbTcGetAccessory(&Tc, &Accessory);
+  CHECK(Accessory.Kind == MtkTypecAccessoryAudio && Accessory.Flags == MTK_TYPEC_ACCESSORY_VBUS);
+  CHECK(!Board.ChargerWrites && !Board.PinWrites && !Board.VconnOns && Charging());
+  CHECK(Board.Tcpc[0x1a] == 0x05U && Tc.Husb.VbusExternal);
+  Run(5000);
+  CHECK(Tc.State == UsbTcAccessory && !Board.ChargerWrites && !Board.PinWrites);
+  /* The accessory goes while VBUS stays: the release does not wait for 0 V. */
+  Board.Partner = PartnerNone;
+  CHECK(RunUntil(UsbTcIdle, 1500) && SinkPresentation() && Tc.Detaches == 1U && !Tc.Faults);
+  CHECK(Tc.Husb.State == MtkHusb311TypecStateIdle && !Tc.Husb.VbusExternal);
+  /* VBUS with nothing on CC: the accessory probe keeps looking, nothing
+   * attaches and nothing is switched on. */
+  Mark = Tc.Probes;
+  Run(20000);
+  CHECK(Tc.Probes > Mark && Tc.State != UsbTcFaulted && !Tc.Faults && !Tc.Attaches);
+  CHECK(!Board.ChargerWrites && !Board.PinWrites && !Board.VconnOns && Charging());
+  /* A sink or an alternate mode adapter while VBUS is there is not powered. */
+  Board.Partner = PartnerSink1;
+  Run(20000);
+  CHECK(!Tc.Attaches && !Board.ChargerWrites && !Board.PinWrites && !Board.VconnOns && !Tc.Faults);
+  Board.Partner = PartnerAma2;
+  Run(20000);
+  CHECK(!Tc.Attaches && !Board.ChargerWrites && !Board.PinWrites && !Board.VconnOns && !Tc.Faults);
+  CHECK(Tc.Accessories == 1U);
+  /* Plugged back in, then VBUS goes: still the accessory, flag cleared. */
+  Board.Partner = PartnerAudio;
+  CHECK(RunUntil(UsbTcAccessory, USB_TC_IDLE_PROBE_MS + 1000U) && Tc.AccessoryVbus);
+  Board.ExternalVbus = 0U;
+  Run(500);
+  UsbTcGetAccessory(&Tc, &Accessory);
+  CHECK(Tc.State == UsbTcAccessory && Accessory.Flags == 0U);
+  CHECK(UsbTcStop(&Tc, 3000) == 0 && SinkPresentation() && !Tc.Faults);
+
+  /* A charger shows Rp: the sink presentation stays and nothing probes. */
+  Setup();
+  CHECK(RunUntil(UsbTcIdle, 3000));
+  Board.Partner = PartnerCharger1;
+  Mark = Tc.Probes;
+  Run(20000);
+  CHECK(Tc.Probes == Mark && SinkPresentation() && Vbus() && !Board.ChargerWrites && !Board.PinWrites);
 }
 
 /* Return the time Rp was presented, before the first attach sample. */
@@ -1100,6 +1469,125 @@ TestRxRetry(void)
   CHECK(Board.Tcpc[0x2f] == 7U && !Tc.Token && !Tc.Attaches);
 }
 
+/* USB Power Delivery on the source: contract, Rp 3.0 A, a Hard Reset from
+ * the partner with VBUS and VCONN cycled, detach, a sink without PD, a
+ * partner that goes quiet (error recovery) and D0 exit while PD runs. */
+static void
+TestPd(void)
+{
+  uint32_t BoostOff, Attaches;
+
+  PdIo = 1;
+
+  /* An alternate mode adapter speaking PD 3.0. */
+  Setup();
+  Board.Partner = PartnerAma1;
+  Board.PdRev = 2U;
+  CHECK(RunUntil(UsbTcSourcing, 5000));
+  CHECK(Tc.PdOn && Tc.Pd.Starts == 1U);
+  Run(1500);
+  CHECK(Tc.Pd.Contract.Valid && Tc.Pd.Revision == 2U && Board.PdCaps >= 1U &&
+        Board.PdAccepts == 1U && Board.PdPsRdys == 1U);
+  /* Rp 3.0 A on the Rd pin with the contract, VCONN on the Ra pin, SOP and
+   * SOP' reception, one cable probe that no plug answered. */
+  CHECK(Board.Tcpc[0x1a] == 0x2dU && Board.VconnPin == 2U && (Board.Tcpc[0x1c] & 0x01U));
+  CHECK(Board.Tcpc[0x2f] == 0x23U && Board.PdCableTries >= 1U && Board.PdVdms >= 1U);
+  CHECK(Tc.State == UsbTcSourcing && !Tc.Detaches && !Tc.Faults && Vbus());
+  /* The partner's Hard Reset: VBUS and VCONN off, vSafe0V, back on, a new
+   * contract; the Type-C side keeps the attach. */
+  BoostOff = Board.BoostOffAt;
+  PdQueue(1U, 5U, 0U, 0U, 0);
+  Board.PdNextId = 0U;
+  Run(3000);
+  CHECK(Tc.Pd.HardResetsReceived == 1U && Board.BoostOffAt != BoostOff && Vbus());
+  CHECK(Board.VconnOffs == 1U && Board.VconnOns == 2U && Board.VconnPin == 2U);
+  CHECK(Tc.Pd.Contract.Valid && Board.PdAccepts == 2U && Board.PdPsRdys == 2U);
+  CHECK(Tc.State == UsbTcSourcing && !Tc.Detaches && Tc.Attaches == 1U && !Tc.Faults);
+  CHECK(Tc.VconnOns == 2U && Tc.VconnOffs == 1U);
+  /* Detach: PD stops, its alerts are cleared, reception and every field go
+   * back, VBUS and VCONN are off. */
+  Board.Partner = PartnerNone;
+  CHECK(RunUntil(UsbTcIdle, 3000));
+  CHECK(!Tc.PdOn && Tc.Pd.State == UsbPdOff && Tc.Detaches == 1U);
+  CHECK(SinkPresentation() && Board.Tcpc[0x2f] == 0x07U && !Vbus() && VconnOff());
+  CHECK((Board.Tcpc[0x10] & 0x7cU) == 0U && !(Board.Tcpc[0x11] & 0x04U));
+  CHECK(Tc.VconnOns == Tc.VconnOffs);
+
+  /* A PD 2.0 sink: Rp 3.0 A as well, revision 2.0 kept. */
+  Setup();
+  Board.Partner = PartnerSink2;
+  Board.PdRev = 1U;
+  CHECK(RunUntil(UsbTcSourcing, 5000));
+  Run(1500);
+  CHECK(Tc.Pd.Contract.Valid && Tc.Pd.Revision == 1U && Board.Tcpc[0x1a] == 0x25U);
+  CHECK(Board.Tcpc[0x2f] == 0x21U && (Board.Tcpc[0x19] & 0x01U) == 0x01U);
+  /* D0 exit while PD runs: everything back within the budget. */
+  CHECK(UsbTcStop(&Tc, 3000) == 0 && SinkPresentation() && !Vbus() && !Tc.PdOn);
+  CHECK(Board.Tcpc[0x2f] == 0x07U && !(Board.Tcpc[0x19] & 0x01U));
+
+  /* A sink without PD: the stock number of Source_Capabilities, then
+   * Type-C only, with VBUS and the default Rp kept. */
+  Setup();
+  Board.Partner = PartnerSink1;
+  CHECK(RunUntil(UsbTcSourcing, 5000));
+  Run(10000);
+  CHECK(Tc.Pd.State == UsbPdSrcDisabled && Tc.Pd.CapsSent >= 50U && !Tc.Pd.HardResetsSent);
+  CHECK(Tc.State == UsbTcSourcing && Vbus() && Board.Tcpc[0x1a] == 0x05U && !Tc.Detaches);
+
+  /* A partner that goes quiet after its contract: Hard Resets, then the
+   * stock error recovery, which lets the port go and attaches again. */
+  Setup();
+  Board.Partner = PartnerSink1;
+  Board.PdRev = 2U;
+  CHECK(RunUntil(UsbTcSourcing, 5000));
+  Run(1500);
+  CHECK(Tc.Pd.Contract.Valid);
+  Attaches = Tc.Attaches;
+  /* Its Get_Source_Cap is the last thing it sends; the answer fails. */
+  Board.PdMute = 1U;
+  PdQueue(1U, 0U, 7U, 0U, 0);
+  Run(40000);
+  CHECK(Tc.PdRecoveries >= 1U && (Tc.LastError >> 24) == UsbTcAtPd);
+  CHECK(Tc.Pd.HardResetsSent >= 3U && Tc.Attaches > Attaches && Tc.Detaches == 0U);
+  CHECK(UsbTcStop(&Tc, 3000) == 0 && SinkPresentation() && !Vbus());
+
+  CHECK(!Board.ChargerWrites && !Board.PinWrites);
+  PdIo = 0;
+}
+
+static void
+TestOwnedAccessories(void)
+{
+  MTK_CHARGER_INPUT Input;
+
+  PdIo = 1;
+  Setup();
+  Board.Partner = PartnerAudio;
+  Board.ExternalVbus = 1U;
+  CHECK(RunUntil(UsbTcAccessory, USB_TC_IDLE_PROBE_MS + 1000U));
+  UsbTcInput(&Tc, &Input);
+  CHECK(Input.Kind == MtkChargerInputVbusOnly && Input.VoltageMv == 5000U);
+  CHECK(Input.Flags == MTK_CHARGER_INPUT_DATA_ACTIVE);
+  CHECK(Owner.Sample.State == MtkChargerVbusOff && Vbus() && !Tc.PdOn);
+  CHECK(!Board.ChargerWrites && !Board.PinWrites && !Board.PdTransmits);
+  CHECK(UsbTcStop(&Tc, 3000U) == 0 && SinkPresentation());
+
+  Setup();
+  Board.Partner = PartnerDebug;
+  CHECK(RunUntil(UsbTcSourcing, USB_TC_IDLE_PROBE_MS + 1000U));
+  CHECK(Owner.Sample.State == MtkChargerVbusOn && Vbus() && !Tc.PdOn);
+  CHECK(!Board.ChargerWrites && !Board.PinWrites && !Board.PdTransmits);
+  CHECK(UsbTcStop(&Tc, 3000U) == 0 && SinkPresentation() && !Vbus());
+  CHECK(Owner.Sample.State == MtkChargerVbusOff);
+
+  /* Clear a non-default Rp left by a prior PD source without adopting it. */
+  Setup();
+  Board.Tcpc[0x1a] = 0x25U;
+  CHECK(RunUntil(UsbTcIdle, 1000U) && SinkPresentation());
+  CHECK(!Vbus() && !Board.ChargerWrites && !Board.PinWrites);
+  PdIo = 0;
+}
+
 int
 main(void)
 {
@@ -1110,7 +1598,11 @@ main(void)
   TestVconn();
   TestLateRd();
   TestRxRetry();
+  TestAccessories();
+  TestOwnedAccessories();
+  TestPd();
   printf("USB-C source host test: %u checks passed (hot-plug, inherited source, "
-         "charger, boost overload, bus faults, TCPC start-up, VCONN partners, late Rd, RX retry)\n", Checks);
+         "charger, boost overload, bus faults, TCPC start-up, VCONN partners, "
+         "late Rd, RX retry, audio and debug accessories, USB PD)\n", Checks);
   return 0;
 }

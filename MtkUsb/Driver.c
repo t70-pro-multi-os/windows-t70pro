@@ -326,6 +326,15 @@ struct USB_CONTROLLER {
   ULONG TcDiagState,TcDiagError,TcDiagEvents,TcDiagPowerUps,TcDiagProbes;
   NTSTATUS TcRxStatus; /* last failed RECEIVE_DETECT transfer */
   ULONGLONG TcDiagAt;
+  /* MtkTypecAccessoryInterface.h: the published state and the one client.
+   * AccLock guards all of it; AccIdle is set while no callback runs. */
+  KSPIN_LOCK AccLock;
+  KEVENT AccIdle;
+  MTK_TYPEC_ACCESSORY_STATE AccState;
+  MTK_TYPEC_ACCESSORY_CLIENT AccClient;
+  ULONGLONG AccToken,AccTokens;
+  BOOLEAN AccLive,AccBusy;
+  ULONG AccCalls,AccOverruns;
   /* Parameters\Diag stage marker and records (UsbStage, UsbRecord). */
   ULONG StageValue,DiagFlushes;
   ULONGLONG DiagFlushed,IsrDiagAt;
@@ -2081,6 +2090,23 @@ static BOOLEAN UsbTcOutputReady(void) {
   ExFreePool(Paths);
   return Ready;
 }
+
+/* One write of Register and Length bytes (the TCPCI transmit buffer). */
+static NTSTATUS UsbWriteSpbBlock(WDFIOTARGET Target,UCHAR Register,UCHAR Length,const UCHAR *Bytes) {
+  SPB_TRANSFER_LIST Sequence;
+  UCHAR Buffer[1+32];
+  WDF_MEMORY_DESCRIPTOR Input;
+  ULONG_PTR Bytes2=0;
+  NTSTATUS Status;
+  if(Length==0||Length>32) return STATUS_INVALID_PARAMETER;
+  Buffer[0]=Register;RtlCopyMemory(Buffer+1,Bytes,Length);
+  SPB_TRANSFER_LIST_INIT(&Sequence,1);
+  Sequence.Transfers[0]=SPB_TRANSFER_LIST_ENTRY_INIT_SIMPLE(SpbTransferDirectionToDevice,0,Buffer,(ULONG)Length+1);
+  WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input,&Sequence,sizeof(Sequence));
+  Status=UsbTcpcIoctl(Target,IOCTL_SPB_EXECUTE_SEQUENCE,&Input,&Bytes2);
+  if(Status!=STATUS_SUCCESS) return Status;
+  return Bytes2==(ULONG_PTR)Length+1?STATUS_SUCCESS:STATUS_DEVICE_DATA_ERROR;
+}
 static WDFIOTARGET UsbTcTarget(USB_CONTROLLER *D,ULONG Index) {
   // The I2C devices are shared with Acpi.sys. GPIO write access selects an
   // exclusive output connection.
@@ -2124,6 +2150,18 @@ static int UsbTcWriteTcpc(void *Context,uint8_t Register,uint8_t Value) {
   if(Register==MTK_HUSB311_TYPEC_REG_POWER_CONTROL &&
       (Value&MTK_HUSB311_TYPEC_POWER_VCONN_MASK) && !UsbTcOutputReady()) return 1;
   return UsbTcWrite(Context,USB_TC_TCPC,Register,Value);
+}
+static int UsbTcWriteTcpcBlock(void *Context,uint8_t Register,uint8_t Length,const uint8_t *Bytes) {
+  USB_CONTROLLER *D=Context;
+  WDFIOTARGET Target=UsbTcTarget(D,USB_TC_TCPC);
+  if(!Target) return 1;
+  if(UsbWriteSpbBlock(Target,Register,Length,Bytes)==STATUS_SUCCESS) return 0;
+  UsbCloseTarget(&D->TcTargets[USB_TC_TCPC]);
+  return 1;
+}
+static uint32_t UsbTcNowMs(void *Context) {
+  UNREFERENCED_PARAMETER(Context);
+  return (uint32_t)(UsbNow(NULL)/1000U);
 }
 static int UsbTcReadCharger(void *Context,uint8_t Register,uint8_t *Value) {
   return UsbTcRead(Context,USB_TC_CHARGER,Register,1,Value);
@@ -2177,8 +2215,12 @@ static void UsbTcDiag(USB_CONTROLLER *D) {
   USB_TC *T=&D->Tc;
   // A probe that found nothing is routine; report it as idle.
   ULONG State=T->State==UsbTcProbing?UsbTcIdle:T->State;
-  ULONG Events=T->Attaches+T->Detaches+T->Faults+T->VconnOns+T->VconnOffs+
-               T->RxRetries+(T->RaTimeouts!=0U);
+  const USB_PD *P=&T->Pd;
+  ULONG Events=T->Attaches+T->Detaches+T->Faults+T->VconnOns+T->VconnOffs+T->Accessories+
+               D->AccState.Sequence+D->AccOverruns+T->RxRetries+(T->RaTimeouts!=0U)+P->Starts+P->Contracts+P->HardResetsSent+
+               P->HardResetsReceived+P->SoftResets+P->Swaps+T->PdRecoveries+P->Svids+
+               (ULONG)P->IdentityDone+(ULONG)P->CableDone+((ULONG)P->State<<20);
+  ULONG Index,Count;
   ULONGLONG Now=UsbNow(NULL);
   if(State==D->TcDiagState && T->LastError==D->TcDiagError && Events==D->TcDiagEvents &&
       T->PowerUps==D->TcDiagPowerUps &&
@@ -2195,6 +2237,33 @@ static void UsbTcDiag(USB_CONTROLLER *D) {
   UsbDiag(L"TcRaAttach",T->RaAttaches);
   UsbDiag(L"TcPort",T->Port);UsbDiag(L"TcPartner",UsbTcPartner(T));
   UsbDiag(L"TcVconn",(T->VconnOns<<16)|(T->VconnOffs&0xffffU));
+  UsbDiag(L"TcAccessory",((ULONG)D->AccState.Kind<<24)|((ULONG)D->AccState.Orientation<<16)|
+                         ((ULONG)D->AccState.Flags<<8)|D->AccState.CcStatus);
+  UsbDiag(L"TcAccessories",(T->Accessories<<16)|(D->AccState.Sequence&0xffffU));
+  UsbDiag(L"TcAccessoryCalls",(D->AccCalls<<16)|(D->AccOverruns&0xffffU));
+  /* USB Power Delivery: the engine state and roles, the contract, what
+   * discovery found, the reset and error counters and the last messages. */
+  UsbDiag(L"TcPd",((ULONG)P->State<<24)|((ULONG)P->Revision<<16)|((ULONG)P->Contract.Valid<<15)|
+                  ((ULONG)P->VconnOn<<14)|((ULONG)P->PowerRole<<13)|((ULONG)P->DataRole<<12)|
+                  (P->Starts&0xfffU));
+  UsbDiag(L"TcPdPdo",P->Contract.Pdo);UsbDiag(L"TcPdRdo",P->Contract.Rdo);
+  UsbDiag(L"TcPdError",P->LastError);
+  UsbDiag(L"TcPdResets",((P->HardResetsSent&0xffU)<<24)|((P->HardResetsReceived&0xffU)<<16)|
+                        ((P->SoftResets&0xffU)<<8)|(T->PdRecoveries&0xffU));
+  UsbDiag(L"TcPdCounts",((P->CapsSent&0xffffU)<<16)|((P->Contracts&0xffU)<<8)|(P->Swaps&0xffU));
+  UsbDiag(L"TcPdTx",((P->TxFailed&0xffU)<<24)|((P->TxDiscarded&0xffU)<<16)|
+                    ((P->ProtocolErrors&0xffU)<<8)|(P->IoErrors&0xffU));
+  UsbDiag(L"TcPdId",P->PartnerId[0]);UsbDiag(L"TcPdProduct",P->PartnerId[2]);
+  UsbDiag(L"TcPdCable",P->CableId[0]);UsbDiag(L"TcPdCableVdo",P->CableId[2]);
+  UsbDiag(L"TcPdSvids",((ULONG)P->Svid[0]<<16)|P->Svid[1]);
+  UsbDiag(L"TcPdSvids2",((ULONG)P->Svid[2]<<16)|P->Svid[3]);
+  /* Oldest first: TcPdLog0 is the earliest of the last USB_PD_HISTORY. */
+  Count=P->HistoryCount<USB_PD_HISTORY?P->HistoryCount:USB_PD_HISTORY;
+  for(Index=0;Index<USB_PD_HISTORY;Index++) {
+    static const PCWSTR Names[USB_PD_HISTORY]={L"TcPdLog0",L"TcPdLog1",L"TcPdLog2",L"TcPdLog3",
+                                               L"TcPdLog4",L"TcPdLog5",L"TcPdLog6",L"TcPdLog7"};
+    UsbDiag(Names[Index],Index<Count?P->History[(P->HistoryCount-Count+Index)%USB_PD_HISTORY]:0U);
+  }
   UsbDiagCommit(D,USB_DIAG_STATS);
 }
 /* TcStage = USB_TC_MARK << 24 | USB_TC_STATE << 16 | TCPC start-ups, flushed
@@ -2204,6 +2273,91 @@ static void UsbTcMark(void *Context,uint32_t Mark) {
   UsbDiag(L"TcStage",((ULONG)Mark<<24)|(((ULONG)D->Tc.State&0xffU)<<16)|(D->Tc.PowerUps&0xffffU));
   UsbDiagCommit(D,(Mark==UsbTcMarkStart||Mark==UsbTcMarkAdopt||Mark==UsbTcMarkEnable||
                    Mark==UsbTcMarkFault||Mark==UsbTcMarkStop)?USB_DIAG_EDGE:USB_DIAG_MARK);
+}
+/* Publish a changed accessory state and call the client, outside the lock,
+ * from the Type-C worker or from D0 exit once the worker has stopped. */
+static void UsbAccPublish(USB_CONTROLLER *D) {
+  USB_TC_ACCESSORY Now;
+  MTK_TYPEC_ACCESSORY_STATE Copy;
+  MTK_TYPEC_ACCESSORY_CLIENT Client;
+  KIRQL Old;BOOLEAN Call=FALSE;ULONGLONG Start;
+  UsbTcGetAccessory(&D->Tc,&Now);
+  KeAcquireSpinLock(&D->AccLock,&Old);
+  if(Now.Kind!=D->AccState.Kind||Now.Orientation!=D->AccState.Orientation||Now.Flags!=D->AccState.Flags) {
+    D->AccState.Kind=Now.Kind;D->AccState.Orientation=Now.Orientation;
+    D->AccState.Flags=Now.Flags;D->AccState.CcStatus=Now.CcStatus;
+    D->AccState.Sequence++;
+    if(D->AccLive) {
+      Call=TRUE;D->AccBusy=TRUE;KeClearEvent(&D->AccIdle);
+      Client=D->AccClient;Copy=D->AccState;
+    }
+  }
+  KeReleaseSpinLock(&D->AccLock,Old);
+  if(!Call) return;
+  Start=UsbNow(NULL);
+  Client.StateChanged(Client.Context,&Copy);
+  KeAcquireSpinLock(&D->AccLock,&Old);
+  D->AccCalls++;
+  if(UsbNow(NULL)-Start>(ULONGLONG)MTK_TYPEC_ACCESSORY_CALLBACK_MS*1000U) D->AccOverruns++;
+  D->AccBusy=FALSE;KeSetEvent(&D->AccIdle,IO_NO_INCREMENT,FALSE);
+  KeReleaseSpinLock(&D->AccLock,Old);
+}
+static NTSTATUS NTAPI UsbAccRegister(PVOID Context,const MTK_TYPEC_ACCESSORY_CLIENT *Client,
+                                     PULONGLONG Token,MTK_TYPEC_ACCESSORY_STATE *State) {
+  USB_CONTROLLER *D=(USB_CONTROLLER *)Context;KIRQL Old;NTSTATUS S=STATUS_SUCCESS;
+  if(KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if(!D||!Client||!Token||!State||Client->Size<sizeof(*Client)||!Client->StateChanged||
+      State->Size<sizeof(*State)) return STATUS_INVALID_PARAMETER;
+  KeAcquireSpinLock(&D->AccLock,&Old);
+  if(D->AccToken) S=STATUS_DEVICE_BUSY;
+  else {
+    D->AccClient=*Client;D->AccClient.Size=sizeof(D->AccClient);
+    D->AccToken=++D->AccTokens;D->AccLive=TRUE;
+    *Token=D->AccToken;*State=D->AccState;
+  }
+  KeReleaseSpinLock(&D->AccLock,Old);
+  return S;
+}
+static NTSTATUS NTAPI UsbAccUnregister(PVOID Context,ULONGLONG Token,ULONG BudgetMs) {
+  USB_CONTROLLER *D=(USB_CONTROLLER *)Context;KIRQL Old;LARGE_INTEGER Timeout;NTSTATUS S;
+  if(KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if(!D||!Token) return STATUS_INVALID_PARAMETER;
+  KeAcquireSpinLock(&D->AccLock,&Old);
+  S=D->AccToken==Token?STATUS_SUCCESS:STATUS_INVALID_PARAMETER;
+  // No callback starts after this; one already running is waited for.
+  if(S==STATUS_SUCCESS) D->AccLive=FALSE;
+  KeReleaseSpinLock(&D->AccLock,Old);
+  if(S!=STATUS_SUCCESS) return S;
+  Timeout.QuadPart=-(LONGLONG)BudgetMs*10000;
+  if(KeWaitForSingleObject(&D->AccIdle,Executive,KernelMode,FALSE,&Timeout)!=STATUS_SUCCESS)
+    return STATUS_TIMEOUT;
+  KeAcquireSpinLock(&D->AccLock,&Old);
+  if(D->AccToken==Token&&!D->AccBusy) {D->AccToken=0;RtlZeroMemory(&D->AccClient,sizeof(D->AccClient));}
+  else S=STATUS_TIMEOUT;
+  KeReleaseSpinLock(&D->AccLock,Old);
+  return S;
+}
+static NTSTATUS NTAPI UsbAccQuery(PVOID Context,MTK_TYPEC_ACCESSORY_STATE *State) {
+  USB_CONTROLLER *D=(USB_CONTROLLER *)Context;KIRQL Old;
+  if(!D||!State||State->Size<sizeof(*State)) return STATUS_INVALID_PARAMETER;
+  KeAcquireSpinLock(&D->AccLock,&Old);*State=D->AccState;KeReleaseSpinLock(&D->AccLock,Old);
+  return STATUS_SUCCESS;
+}
+static VOID UsbAccReference(PVOID Context) { WdfObjectReference(((USB_CONTROLLER *)Context)->Device); }
+static VOID UsbAccDereference(PVOID Context) { WdfObjectDereference(((USB_CONTROLLER *)Context)->Device); }
+static NTSTATUS UsbAccExpose(USB_CONTROLLER *D) {
+  MTK_TYPEC_ACCESSORY_INTERFACE I;WDF_QUERY_INTERFACE_CONFIG Q;NTSTATUS S;
+  KeInitializeSpinLock(&D->AccLock);KeInitializeEvent(&D->AccIdle,NotificationEvent,TRUE);
+  RtlZeroMemory(&D->AccState,sizeof(D->AccState));
+  D->AccState.Size=sizeof(D->AccState);D->AccState.Sequence=1;
+  D->AccState.Flags=MTK_TYPEC_ACCESSORY_STOPPED;
+  RtlZeroMemory(&I,sizeof(I));
+  I.Header.Size=sizeof(I);I.Header.Version=MTK_TYPEC_ACCESSORY_INTERFACE_VERSION;I.Header.Context=D;
+  I.Header.InterfaceReference=UsbAccReference;I.Header.InterfaceDereference=UsbAccDereference;
+  I.Register=UsbAccRegister;I.Unregister=UsbAccUnregister;I.QueryState=UsbAccQuery;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Q,(PINTERFACE)&I,&GUID_MTK_TYPEC_ACCESSORY_INTERFACE,NULL);
+  S=WdfDeviceAddQueryInterface(D->Device,&Q);if(!NT_SUCCESS(S)) return S;
+  return WdfDeviceCreateDeviceInterface(D->Device,&GUID_DEVINTERFACE_MTK_TYPEC_ACCESSORY,NULL);
 }
 static VOID UsbTcTimer(WDFTIMER Timer) {
   WdfWorkItemEnqueue(UsbObject(Timer)->Controller->TcWorker);
@@ -2243,6 +2397,7 @@ static void UsbChargerRemoving(WDFIOTARGET Target) {
   T->Gone=TRUE;
   if(C->Target==Target) {
     T->Controller->Tc.Stopping=1;
+    UsbTcStopPd(&T->Controller->Tc);
     UsbChargerDropLocked(C);
     T->Dispose=TRUE;
   }
@@ -2383,6 +2538,13 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
        R.State<=MtkChargerVbusAdopted &&
        (R.State!=MtkChargerVbusOff ||
         (!(R.ScReg03&MTK_SC8989X_OTG_REG03_BOOST_MASK) && !(R.Gpio86&1U)))) {
+      if(D->Tc.PdOn && R.State==MtkChargerVbusOff &&
+         C->Supply.Sample.State!=MtkChargerVbusOff) {
+        // A PD-requested stop updates the snapshot synchronously. A drop
+        // observed here is the owner's, so do not negotiate power again.
+        D->Tc.SourceFailed=1;
+        D->Tc.Stopping=1;
+      }
       C->Supply.Sample=R;
       if(UsbChargerReport(D)) {
         Delay=UsbTcPortStep(D);
@@ -2396,7 +2558,8 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
   // may need to unwind if the owner went away during a probe or a boost.
   if((C->Token || C->UnboundOff) &&
      (D->Tc.State==UsbTcSourcing || D->Tc.State==UsbTcProbing ||
-      D->Tc.State==UsbTcReleasing || D->Tc.State==UsbTcFaulted)) {
+      D->Tc.State==UsbTcAccessory || D->Tc.State==UsbTcReleasing ||
+      D->Tc.State==UsbTcFaulted)) {
     D->Tc.Stopping=1;
     Delay=UsbTcStep(&D->Tc);
   }
@@ -2408,6 +2571,7 @@ static VOID UsbTcWork(WDFWORKITEM Work) {
   ULONG Delay;
   if(!InterlockedCompareExchange(&D->TcRunning,1,1)) return;
   Delay=D->Tc.Supply?UsbChargerStep(D):UsbTcPortStep(D);
+  UsbAccPublish(D);
   UsbTcDiag(D);
   UsbDiagFlushDue(D,UsbNow(NULL));
   if(InterlockedCompareExchange(&D->TcRunning,1,1))
@@ -2438,6 +2602,7 @@ static void UsbTcPowerDown(USB_CONTROLLER *D) {
     UsbChargerUnlock(&D->Charger);
     UsbChargerClose(D);
   }
+  UsbAccPublish(D);
   UsbTcDiag(D);
   UsbCloseTarget(&D->TcTargets[USB_TC_TCPC]);
   UsbCloseTarget(&D->TcTargets[USB_TC_CHARGER]);
@@ -2446,11 +2611,12 @@ static void UsbTcClose(USB_CONTROLLER *D) {
   ULONG Index;
   for(Index=0;Index<USB_TC_TARGETS;Index++) UsbCloseTarget(&D->TcTargets[Index]);
 }
-static NTSTATUS UsbTcBind(USB_CONTROLLER *D) {
+static NTSTATUS UsbTcBind(USB_CONTROLLER *D, BOOLEAN ChargerOwned) {
   USB_TC_IO Io;
   Io.Context=D;Io.ReadTcpc=UsbTcReadTcpc;Io.WriteTcpc=UsbTcWriteTcpc;
   Io.ReadCharger=UsbTcReadCharger;Io.WriteCharger=UsbTcWriteCharger;
   Io.ReadPins=UsbTcReadPins;Io.WritePin=UsbTcWritePin;Io.DelayMs=UsbTcDelay;Io.Mark=UsbTcMark;
+  Io.WriteTcpcBlock=ChargerOwned?UsbTcWriteTcpcBlock:NULL;Io.NowMs=UsbTcNowMs;
   D->TcDiagState=MAXULONG;
   D->TcRxStatus=STATUS_SUCCESS;
   return UsbTcInitialize(&D->Tc,&Io)==0?STATUS_SUCCESS:STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -3059,7 +3225,8 @@ NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
   TcEnabled=(BOOLEAN)(I2cCount==2 && GpioCount==2);
   if(!TcEnabled && (I2cCount>1 || GpioCount)) return STATUS_DEVICE_CONFIGURATION_ERROR;
   if(I2cCount==1) TcEnabled=TRUE;
-  if(TcEnabled && UsbTcBind(D)!=STATUS_SUCCESS) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  if(TcEnabled && UsbTcBind(D,(BOOLEAN)(I2cCount==1))!=STATUS_SUCCESS)
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
   A.QuadPart=USB_BASE;D->Registers=MmMapIoSpaceEx(A,USB_BYTES,PAGE_READWRITE|PAGE_NOCACHE);
   if(!D->Registers) return STATUS_INSUFFICIENT_RESOURCES;
   A.QuadPart=USB_HANDOFF;D->Handoff=MmMapIoSpaceEx(A,USB_HANDOFF_BYTES,PAGE_READONLY|PAGE_NOCACHE);
@@ -4253,6 +4420,7 @@ NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   S=UcxRootHubCreate(D->Ucx,&H,&A,&D->RootHub);if(!NT_SUCCESS(S)) return S;UsbObject(D->RootHub)->Controller=D;
   WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&Q,WdfIoQueueDispatchParallel);Q.PowerManaged=WdfFalse;Q.EvtIoDeviceControl=UsbIoControl;
   S=WdfIoQueueCreate(Device,&Q,WDF_NO_OBJECT_ATTRIBUTES,WDF_NO_HANDLE);if(!NT_SUCCESS(S)) return S;
+  S=UsbAccExpose(D);if(!NT_SUCCESS(S)) return S;
   return WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_USB_HOST_CONTROLLER,NULL);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Path) {

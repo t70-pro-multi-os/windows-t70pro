@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * USB-C source for the MUSB host: the HUSB311 presents Rp to a sink and the
  * SC8989x OTG boost powers VBUS. A sink with Ra on its other CC pin (an
- * alternate mode adapter or a powered cable) also gets VCONN there. The
+ * alternate mode adapter or a powered cable) also gets VCONN there. An audio
+ * accessory (Ra on both pins) keeps Rp without VBUS, and a debug accessory
+ * (Rd on both pins) gets VBUS like a sink, as stock tcpci_typec does. The
  * onboard hub carries the data lines, so attach and detach never touch the
- * MUSB root port. The state machine reuses
- * the firmware HUSB311 and SC8989x cores and has no WDF dependency.
+ * MUSB root port. With a transmit path and a clock the source also speaks USB
+ * Power Delivery to a sink or an Rd+Ra partner (UsbPd.c). The state machine
+ * reuses the firmware HUSB311 and SC8989x cores and has no WDF dependency.
  */
 #ifndef MTK_USB_TYPEC_SOURCE_H
 #define MTK_USB_TYPEC_SOURCE_H
@@ -13,6 +16,8 @@
 #include <MtkChargerInterface.h>
 #include <Library/MtkHusb311TypecCore.h>
 #include <Library/MtkSc8989xOtgCore.h>
+#include <MtkTypecAccessoryInterface.h>
+#include "UsbPd.h"
 
 /* USB0.MOTP: GPIO48 in bits 7:0 and GPIO86 in bits 15:8. Each byte holds the
  * input level in bit 0, output direction in bit 1, the output latch in bit 2
@@ -31,6 +36,12 @@
 #define USB_TC_STABLE_SOURCE_MS 5000U
 #define USB_TC_BACKOFF_MIN_MS   1000U
 #define USB_TC_BACKOFF_MAX_MS   30000U
+/* An attached audio or debug accessory is checked this often and released
+ * once its CC pins have left its termination for the stock CC debounce
+ * (TYPEC_TIMER_CCDEBOUNCE, which stock typec_detach_wait_entry uses for
+ * both accessory states). */
+#define USB_TC_ACCESSORY_POLL_MS 50U
+#define USB_TC_ACCESSORY_DEBOUNCE_MS 200U
 
 /* Board access. Every callback returns 0 on success. */
 typedef struct {
@@ -45,6 +56,11 @@ typedef struct {
   /* Optional: called with a USB_TC_MARK before each step that changes the
    * hardware, only when it differs from the last one. */
   void (*Mark)(void *Context, uint32_t Mark);
+  /* Optional, both or neither: USB Power Delivery. One I2C write of Length
+   * bytes from Register (the TCPCI transmit buffer and the alert bytes), and
+   * a millisecond clock. Without them the port is Type-C only. */
+  int (*WriteTcpcBlock)(void *Context, uint8_t Register, uint8_t Length, const uint8_t *Bytes);
+  uint32_t (*NowMs)(void *Context);
 } USB_TC_IO;
 
 /* What the machine is about to do (USB_TC_IO.Mark, and Tc->LastMark). */
@@ -58,7 +74,8 @@ typedef enum {
   UsbTcMarkSourcing,  /* VBUS is on for a sink */
   UsbTcMarkRelease,   /* boost off, discharge, sink presentation back */
   UsbTcMarkFault,     /* a step failed: back off and start over */
-  UsbTcMarkStop       /* UsbTcStop: D0 exit begins, and again once it is done */
+  UsbTcMarkStop,      /* UsbTcStop: D0 exit begins, and again once it is done */
+  UsbTcMarkAccessory  /* an audio accessory attached: Rp stays, no VBUS */
 } USB_TC_MARK;
 
 typedef enum {
@@ -68,7 +85,8 @@ typedef enum {
   UsbTcProbing,
   UsbTcSourcing,
   UsbTcReleasing,
-  UsbTcFaulted
+  UsbTcFaulted,
+  UsbTcAccessory        /* an audio accessory is attached */
 } USB_TC_STATE;
 
 /* Where the last recorded failure happened (bits 31:24 of LastError). */
@@ -85,7 +103,9 @@ typedef enum {
   UsbTcAtRestore,
   UsbTcAtBoostLost,
   UsbTcAtPowerUp,       /* detail: power-up step << 8 | register */
-  UsbTcAtVconn          /* turning VCONN off; detail: step << 8 | register */
+  UsbTcAtVconn,         /* turning VCONN off; detail: step << 8 | register */
+  UsbTcAtPd             /* PD error recovery; status: the engine's reason
+                           (UsbPdErr*), detail: its state << 8 | detail */
 } USB_TC_WHERE;
 
 /* BAT0 owns the boost when USB0 has only the TCPC. The passive worker
@@ -114,11 +134,18 @@ typedef struct {
   uint8_t VconnFaultsSeen; /* Husb.VconnFaults already answered with a backoff */
   uint8_t RxRetried;    /* one RECEIVE_DETECT read retry per probe */
   uint8_t RaWaited;     /* this probe has seen Ra alone */
+  uint8_t AccessoryVbus; /* the attached audio accessory supplies VBUS */
+  uint8_t PdCapable;    /* Io has the PD transmit path and the clock */
+  uint8_t PdOn;         /* the PD engine serves the source being sourced */
+  uint8_t PdRecover;    /* the engine asked for a Type-C error recovery */
   uint32_t RxRetries;
   uint32_t RxRecovered; /* successful transfers, independent of the value read */
   uint32_t RaWaits;     /* probes, not samples */
   uint32_t RaTimeouts;
   uint32_t RaAttaches;  /* VBUS came up after seeing Ra alone in this probe */
+  uint32_t CheckAt;     /* NowMs of the next Type-C check while PD runs */
+  uint32_t PdRecoveries; /* error recoveries the engine asked for */
+  USB_PD Pd;
   uint32_t LostMs;
   uint32_t WaitMs;
   uint32_t StableMs;
@@ -136,7 +163,16 @@ typedef struct {
   uint32_t VconnOns;    /* sources that came up with VCONN */
   uint32_t VconnOffs;   /* VCONN turned off again; differs from VconnOns
                            only while such a source runs */
+  uint32_t Accessories; /* audio and debug accessory attaches */
 } USB_TC;
+
+/* The accessory state for MtkTypecAccessoryInterface.h. */
+typedef struct {
+  uint8_t Kind;         /* MTK_TYPEC_ACCESSORY_KIND */
+  uint8_t Orientation;  /* MTK_TYPEC_ORIENTATION */
+  uint8_t Flags;        /* MTK_TYPEC_ACCESSORY_VBUS, MTK_TYPEC_ACCESSORY_STOPPED */
+  uint8_t CcStatus;     /* CC_STATUS of the last port sample */
+} USB_TC_ACCESSORY;
 
 /* Port: ROLE_CONTROL << 24 | CC_STATUS << 16 | POWER_CONTROL << 8 |
  * POWER_STATUS. VCONN is POWER_CONTROL bit 0, VBUS POWER_STATUS bit 2. */
@@ -155,6 +191,10 @@ int32_t UsbTcEvidence(void *Context, MTK_CHARGER_TCPC_EVIDENCE *Evidence);
 int32_t UsbTcConfirm(void *Context, uint8_t Cc, uint8_t Role);
 void UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input);
 
+/* The accessory the port serves now. An accessory is None again as soon as
+ * its release begins; a stopped machine reports MTK_TYPEC_ACCESSORY_STOPPED. */
+void UsbTcGetAccessory(const USB_TC *Tc, USB_TC_ACCESSORY *Accessory);
+
 /* Zero Tc and bind both cores. Call only while nothing is being sourced by
  * this instance; Init re-derives any source left in hardware. */
 int UsbTcInitialize(USB_TC *Tc, const USB_TC_IO *Io);
@@ -169,5 +209,9 @@ uint32_t UsbTcStep(USB_TC *Tc);
 /* Turn the source off and restore the sink presentation, waiting with
  * Io.DelayMs for at most BudgetMs. Returns 0 when nothing is left owned. */
 int UsbTcStop(USB_TC *Tc, uint32_t BudgetMs);
+
+/* Stop PD traffic on loss of the charger owner. CC and VBUS stay under the
+ * Type-C release sequence. Call from the serialized worker or removal path. */
+void UsbTcStopPd(USB_TC *Tc);
 
 #endif

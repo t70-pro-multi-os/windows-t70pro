@@ -158,7 +158,7 @@ elif thermal:
 elif usb:
     power_cores=root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib'
     sources=[w/'MtkUsb/Driver.c',root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MusbHostCore.c',root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkMusbPlatformCore.c',root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkUsbPhyCore.c',
-             w/'MtkUsb/TypecSource.c',power_cores/'MtkHusb311TypecCore.c',power_cores/'MtkSc8989xOtgCore.c',power_cores/'StockPowerCore.c']
+             w/'MtkUsb/TypecSource.c',w/'MtkUsb/UsbPd.c',power_cores/'MtkHusb311TypecCore.c',power_cores/'MtkSc8989xOtgCore.c',power_cores/'StockPowerCore.c']
     driver_name='MtkUsb'
     inf_source=w/'MtkUsb/MtkUsb.inf'
 else:
@@ -479,8 +479,18 @@ if '--test' in sys.argv and (usb or thermal or cpu):
             '-o',str(native_exe)],check=True)
         native_result=subprocess.check_output([str(native_exe)],text=True).strip()
         print(native_result)
+        # The PD engine against a TCPCI and partner model.
+        pd_exe=b/'UsbPdTests'
+        subprocess.run(['clang' if Darwin else 'gcc','-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
+            '-fsanitize=address,undefined','-fno-sanitize-recover=all',
+            str(w/'MtkUsb/UsbPdTest.c'),str(w/'MtkUsb/UsbPd.c'),'-o',str(pd_exe)],check=True)
+        pd_result=subprocess.check_output([str(pd_exe)],text=True).strip()
+        print(pd_result)
+        native_result+='; '+pd_result
         test_headers=[library_headers/'MusbHostCore.h',library_headers/'MtkMusbPlatformCore.h',w/'MtkUsb/TypecSource.h',
                       w/'MtkUsb/TypecSourceTest.c',w/'MtkGpio/OutputReadyInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',
+                      w/'MtkUsb/UsbPd.h',w/'MtkUsb/UsbPdTest.c',
+                      root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',
                       library_headers/'MtkHusb311TypecCore.h',library_headers/'MtkSc8989xOtgCore.h',library_headers/'StockPowerCore.h']
         test_libraries=[str(wdk/'Lib/10.0.26100.0/km/ARM64/ucx/1.6/ucxstub.lib')]
         test_kind='usb'
@@ -939,7 +949,9 @@ elif ufs: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/Mt
 elif gpio: source_files += [w/'MtkGpio'/name for name in ('PinMap.h','Hardware.h','GpsLnaInterface.h','ConnPinsInterface.h','OutputReadyInterface.h')]
 elif usb: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in
     ('MusbHostCore.h','MtkMusbPlatformCore.h','MtkUsbPhyCore.h','MtkHusb311TypecCore.h','MtkSc8989xOtgCore.h','StockPowerCore.h')]+[
-    w/'MtkUsb/TypecSource.h',w/'MtkUsb/TypecSourceTest.c',w/'MtkGpio/OutputReadyInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',w/'test-request.py']
+    w/'MtkUsb/TypecSource.h',w/'MtkUsb/TypecSourceTest.c',w/'MtkGpio/OutputReadyInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',
+    w/'MtkUsb/UsbPd.h',w/'MtkUsb/UsbPdTest.c',
+    root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',w/'test-request.py']
 elif cpu: source_files += [w/'MtkCpu/decode-idle-record.py',w/'MtkCpu/DeepIdleCore.h',w/'MtkSystTimer/SystTimerCore.h',w/'MtkCpu/CpuIo.h',w/'MtkCpu/CpuPpmCore.h',
     w/'MtkCpu/CpuPpmCoreTest.c',w/'MtkCpu/DriverTest.c',w/'MtkCpu/test-package.py',
     w/'MtkCpu/MtkCpu.inf']

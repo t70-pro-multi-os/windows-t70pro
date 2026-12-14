@@ -484,6 +484,9 @@ if args.framework_entry_map:
 # failed power-state gate. Keep other harness limits unchanged.
 timeout_us=20000000 if args.test_name in ('MtkUfs','MtkUfsPower') else 10000000
 instruction_budget=100000000 if args.test_name in ('MtkUfs','MtkUfsPower') else 50000000
+if args.test_name=='MtkUsb':
+    # The full USB callback run also replays TCPC attach, PD and bounded detach polling.
+    instruction_budget=75000000
 emulation_started=time.monotonic()
 try:
     u.emu_start(base+entry,end,timeout=timeout_us,count=instruction_budget)
