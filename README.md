@@ -1,4 +1,4 @@
-# T70Pro Windows ARM64 드라이버
+# MT6789 Windows ARM64 드라이버
 
 현재 구현은 **MT6983 호환 I²C**, **MT6789 GPIO/EINT 컨트롤러**, 순정 바이너리 기반 **Himax 터치 드라이버**, **UFS Storport 저장장치 드라이버**, **화면 표시 DOD 드라이버**, **MUSB USB2 UCX 호스트**, **UMDF2 GNSS 위치 요청 처리**, Windows Battery Class 미니포트의 초기 경로다. 전체 Windows 포팅과 실제 터치 동작,
 충전 정책, USB PD, 실기 배터리 잔량 표시가 완료됐다는 뜻이 아니다.
@@ -7,7 +7,7 @@
 
 ## PMIC 배터리 계측
 
-MtkMali/PmicPrm은 게이지 raw 전류, T70 순정 정수 단위 전류, AUXADC raw 전압·thermistor 온도·칩 온도·BIF 값을 제공한다. 순정 parser가 r-fg-value=5, car-tune-value=101을 내부값 50/1010으로 확장하는 규칙을 따른다. 이 전류 값은 mA나 배터리 잔량·충전률이 아니다. BIF 변환은 원래 disable bit를 보존하고 복구한 뒤 다시 읽어 확인한다. 확인에 실패하면 gauge lease를 유지해 후속 PMIC 쓰기를 막는다.
+MtkMali/PmicPrm은 게이지 raw 전류, 태블릿 순정 정수 단위 전류, AUXADC raw 전압·thermistor 온도·칩 온도·BIF 값을 제공한다. 순정 parser가 r-fg-value=5, car-tune-value=101을 내부값 50/1010으로 확장하는 규칙을 따른다. 이 전류 값은 mA나 배터리 잔량·충전률이 아니다. BIF 변환은 원래 disable bit를 보존하고 복구한 뒤 다시 읽어 확인한다. 확인에 실패하면 gauge lease를 유지해 후속 PMIC 쓰기를 막는다.
 
 MtkMaliPmicPrmReadBatteryTemperatureDeciC는 thermistor, current latch, BIF ADC를 한 gauge lease에서 읽고 순정 계산으로 0.1°C 단위 온도를 반환한다. MtkMaliPmicPrmReadBatteryVoltageMv는 순정 OTP/eFuse 순서로 보정값을 읽어 캐시하고, BATADC와 CHIP_TEMP를 같은 lease에서 보정해 mV로 반환한다. MtkMaliPmicPrmReadBatterySnapshot은 보정 전압·배터리 온도·전류와 원시 샘플을 한 gauge lease에서 함께 수집한다. OTP read-enable과 클록 게이트를 복구한 뒤 다시 읽어 확인하며, 복구나 lease 반환을 확인할 수 없으면 gauge를 격리한다. 세 API 모두 전체 읽기와 lease 반환이 성공한 뒤에만 출력값을 갱신한다.
 
@@ -25,17 +25,17 @@ Windows/build.py --battery --test는 실제 프로필과 생산 SOC 코어를 AS
 
 ACPI `CPFM`과 `MtkCpu`는 순정 DTB의 A55 6코어와 A76 2코어가 각각 쓰는 CPU 성능 도메인을 연결한다. 순정 `mediatek-cpufreq-hw.ko`의 `cpufreq_mtk_offsets`, `mtk_cpu_resources_init`, `mtk_cpufreq_hw_get`과 `pwr_tbl_ver` 읽기를 근거로 두 도메인의 OPP 표와 현재 요청 주파수를 읽는다. System-start PEP는 ACPI0007 CPU UID를 A55/A76 도메인에 연결하고 Windows PPM 요청을 표의 주파수 단계로 바꾼다. 요청은 stock scaling mode가 허용할 때만 설정한다.
 
-`IOCTL_T70_CPU_QUERY_DOMAIN`의 입력은 도메인 번호 `ULONG` 0 또는 1이다. 응답에는 원시 요청값, kHz 단위 요청 주파수와 최대 32개 주파수 표가 들어간다. CPU 제어기가 비활성 상태거나 읽는 동안 요청값이나 표 형식이 바뀌면 다음 조회에서 새 값을 읽을 수 있도록 오류를 반환한다. Windows ARM64 빌드는 `Windows/build.py --cpu`, PEP/드라이버 검사와 native core 검사는 `Windows/build.py --cpu --test`를 사용한다. 실측 주파수, 검증된 전압·지속 성능 제한, 절전/복귀와 실제 Windows PPM 전환은 아직 확인하지 않았다.
+`IOCTL_MTK_CPU_QUERY_DOMAIN`의 입력은 도메인 번호 `ULONG` 0 또는 1이다. 응답에는 원시 요청값, kHz 단위 요청 주파수와 최대 32개 주파수 표가 들어간다. CPU 제어기가 비활성 상태거나 읽는 동안 요청값이나 표 형식이 바뀌면 다음 조회에서 새 값을 읽을 수 있도록 오류를 반환한다. Windows ARM64 빌드는 `Windows/build.py --cpu`, PEP/드라이버 검사와 native core 검사는 `Windows/build.py --cpu --test`를 사용한다. 실측 주파수, 검증된 전압·지속 성능 제한, 절전/복귀와 실제 Windows PPM 전환은 아직 확인하지 않았다.
 
 ## 전원·볼륨 버튼과 프레임워크 진입
 
-MtkButtons는 ACPI HANA6790의 읽기 전용 KPD 상태와 공용 PMIC PRM v2 키 이벤트를 함께 처리한다. 일반 KPD IRQ와 20ms 타이머는 PASSIVE_LEVEL 작업을 예약한다. PMIC 전원 키 enable bits0/2의 사용권을 얻고, 보존한 press/release와 TOPSTATUS로 폴링 사이에 끝난 짧은 누름도 전달한다. v2를 지원하지 않는다는 유효한 응답을 받은 경우만 기존 읽기 전용 폴링을 쓴다.
+MtkButtons는 ACPI HANA6790(KPD0)의 KPD 행렬로 볼륨 키를, 공용 PMIC PRM 클라이언트로 전원 키를 읽는다. 순정 `mtk_kpd`처럼 D0 진입 때 `KP_DEBOUNCE`=1024와 `KP_EN`=1을 쓰고 `KP_STA`는 읽지 않는다. `KP_MEM1` 비트 0·1이 0이면 각각 볼륨 올림·내림이 눌린 상태다. KPD 인터럽트(GSIV 138)와 20ms 타이머가 PASSIVE_LEVEL 작업을 예약한다. 인터럽트가 1초에 500번을 넘으면 끄고 폴링만 쓴다. D0 중에 설정이 풀리면 1초에 한 번까지 다시 쓰며, 그동안에도 키를 읽는다. 전원 키는 TOPSTATUS 비트 1(0이면 눌림)로 읽는다. PMIC v2 키 사용권이 있으면 캡처한 press로 폴링 사이의 짧은 누름도 잡는다. 다른 PSC 원인 때문에 확인 응답이 거절되면 다시 시도하면서 TOPSTATUS로 읽고, v2가 없으면 TOPSTATUS만 읽는다.
 
-별도 ACPI BTN0의 HANA6791·PNP0C40에 Windows 기본 버튼 알림 인터페이스로 32비트 키 값을 전달한다. 정확한 성공과 4바이트 완료 뒤에만 보존한 PMIC 이벤트 bits0/2를 지운다. 홈 키나 다른 상태가 남아 있으면 캡처를 보존하고 기다린다. 최초·D0 복귀의 눌린 키는 뗄 때까지 억제하고, 정상 D0 종료에는 이벤트 전달·모든 키 해제 뒤 자신이 켠 PMIC 비트만 복원한다. 결과가 불확실한 토글/W1C는 재실행하지 않는다. 종료 실패 시 상태를 남기지만, 이 반환만으로 실제 Windows 전원 전환 중단이나 객체 보존을 보장하지 않는다.
+키는 ACPI BTN0(HANA6791·PNP0C40)에 붙은 Windows 기본 msgpiowin32의 버튼 알림 인터페이스에 1바이트 버튼 번호로 쓴다. BTN0에는 GpioInt와 `_DSM`이 없으므로 msgpiowin32는 전원 쓰기 하나를 System Power Down 누름 한 번으로 보고한다. 그래서 전원은 누를 때 한 번만 쓰고 뗄 때는 쓰지 않는다. 볼륨은 누름과 뗌을 각각 쓴다. 인터페이스가 없거나 열기·쓰기가 실패하면 0.5초마다 다시 열고 같은 쓰기를 보낸다. 1.5초가 지난 쓰기는 버리고 볼륨 상태를 다시 맞춘다. 대상 제거 알림(query-remove, 취소, 완료)을 처리한다. 시작·D0 복귀 때 이미 눌린 키와 10초 넘게 눌린 볼륨 키는 뗄 때까지 무시한다. D0 종료는 실패를 반환하지 않으며, 눌린 볼륨을 짧은 제한 시간으로 떼고 PMIC 사용권을 돌려준다.
 
-버튼 공통 코드 ASan/UBSan 341개·실제 ARM64 드라이버 콜백 3,221개, 별도의 실제 PMIC 클라이언트 18,249개와 최종 펌웨어 PRM 71가지가 통과했다. 새 미서명 MtkButtons.sys는 28,672바이트다. 커널/WDF/MMIO/알림/PRM 경계는 모의 서비스다. PMIC 상위 GPIO IRQ는 계속 차단하며, 실제 Windows 로드·버튼·절전/제거 복구·OS 깨우기는 미실행이다.
+진단 기록은 장치 Device Parameters의 REG_BINARY `MtkButtonsDiag`에 PASSIVE_LEVEL에서만 쓴다. 형식은 `Windows/MtkButtons/ButtonsDiag.h`에 있다. 시작 단계·실패 상태·자원, KPD·PMIC 레지스터 사본, 인터럽트·폴링 횟수, 키별 누름·뗌·전달 횟수, 주입 대상 상태와 쓰기 결과, 최근 사건 16개가 들어 있다. `Platforms/Teclast/t70proPkg/Tools/decode-buttons-diag.py`로 `reg query` 출력, .reg 내보내기, 16진수, 오프라인 SYSTEM 하이브를 읽는다. `Windows/build.py --buttons --test`는 공통 코드를 ASan/UBSan으로 실행하고, 실제 ARM64 드라이버 콜백을 모의 WDF·커널·MMIO·PMIC·알림 경계에서 실행한 뒤 그 기록을 해독기로 읽는다.
 
-하드웨어 해제 실패에도 버튼의 MMIO 매핑과 인터럽트 핸들을 정리한다. 전달하지 못한 토글이나 보존한 PMIC 이벤트·사용권은 남기고 새 작업을 막는다. 자원 재할당 때는 새 인터럽트를 만들며, 터치의 이전 D0 진입 기록이 있으면 새 HMRD 확인을 요구한다. 터치 콜백 2,356개·I²C 콜백 2,697개도 실제 ARM64 코드로 확인했다. 새 HimaxTouch.sys는 36,864바이트, MtkI2c.sys는 28,160바이트다. Windows 전원 복구와 실기기 동작 확인은 별도다.
+하드웨어 해제 때 버튼은 MMIO 매핑과 인터럽트 핸들을 정리하고, 남은 PMIC 확인 응답과 사용권 반환을 한 번 더 시도한다. 자원 재할당 때는 새 인터럽트를 만들며, 터치의 이전 D0 진입 기록이 있으면 새 HMRD 확인을 요구한다. 터치 콜백 2,356개·I²C 콜백 2,697개도 실제 ARM64 코드로 확인했다. 새 HimaxTouch.sys는 36,864바이트, MtkI2c.sys는 28,160바이트다. Windows 전원 복구와 실기기 동작 확인은 별도다.
 
 공용 빌더는 KMDF인 I²C·GPIO·터치·USB·버튼 SYS를 [프레임워크 진입점 `FxDriverEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/building-and-loading-a-kmdf-driver)로 연결한다. 최종 PE의 진입 주소와 WDF 로더 가져오기, WDM 플래그·체크섬을 검사한다. 다섯 최종 SYS의 진입 코드를 ARM64 명령으로 실행해 원본 보안 쿠키 초기화와 WdfVersionBind 연결 실패 반환을 확인했다. MtkButtons는 실제 Worker·DriverEntry까지 실행해 WdfDriverCreate 성공과 실패 후 진단·프레임워크 해제도 확인했다. Windows 로더의 쿠키와 레지스트리 경로 복사·WDF 응답은 대체 함수다. 다른 네 드라이버의 정상 연결·PnP 장치 추가·실제 Windows 로드는 미실행이다. 결과는 `analysis/windows-framework-entry-execution.json`에 기록한다. Storport·순수 WDM·DOD 드라이버는 각 기존 진입 경로를 유지한다. 생성된 SYS/INF는 서명·설치하지 않았다.
 
@@ -66,7 +66,7 @@ MtkButtons는 ACPI HANA6790의 읽기 전용 KPD 상태와 공용 PMIC PRM v2 �
 ## ACPI 연결과 활성화 조건
 
 DSDT의 `I2T0`와 `I2C6`은 사설 시험 HID `HANA6789`를 쓴다.
-주소·크기·IRQ는 현재 T70Pro DTB의 두 I²C 노드와 대조한다.
+주소·크기·IRQ는 현재 MT6789 DTB의 두 I²C 노드와 대조한다.
 
 | 장치 | 컨트롤러 | APDMA | GSIV |
 | --- | --- | --- | --- |
@@ -80,7 +80,7 @@ DSDT의 `I2T0`와 `I2C6`은 사설 시험 HID `HANA6789`를 쓴다.
 
 Windows의 실제 초기화 주파수는 매번 IRCK에서 받는다. 이 메서드는 TOP I²C/AXI 선택, 두 pseudo gate와 APDMA/main gate, GPIO130/131 또는 142/143의 mode1·입력-high, 컨트롤러 START와 채널 DMA의 정지를 확인한다. PLL은 전원·격리·리셋·출력 게이트와 현재 PCW/post-divider를 검사해 26MHz·MAINPLL/32·UNIVPLL/20 중 현재 경로의 주파수를 계산한다. 지원 근거가 없는 AXI OSC_D4 선택은 거부한다. 두 번의 버스/DMA 표본과 클록 재확인을 사용하며 하드웨어에 쓰지 않는다. 실제 AML 54가지와 추가 접근 기록 5가지를 실행했고, 클록 거부 때 컨트롤러/DMA를 읽지 않는 것과 호출 사이에 사라진 준비 상태를 다시 검사하는 것을 확인했다. 공용 클록 소유자와의 사용권 연결, 전원 손실 뒤 복원과 실기기 복귀는 남아 있다.
 
-**T70I2cPlatformDxe의 보드 준비 상태 발행을 구현했다.** 런타임 DTB·클럭/gate·핀·직접 DMA 경로·버스 idle을 확인하고 ExitBootServices 때 재검사해 ACPI에 넘긴다. 현재 FV에 이 드라이버와 I²C 드라이버를 포함한다. 두 장치의 `_STA`는 EBS에서 새로 확인한 준비 값이 있을 때만 활성화된다. 실제 클록 gate·핀·단독 소유권·DMA 경로,
+**MtkI2cPlatformDxe의 보드 준비 상태 발행을 구현했다.** 런타임 DTB·클럭/gate·핀·직접 DMA 경로·버스 idle을 확인하고 ExitBootServices 때 재검사해 ACPI에 넘긴다. 현재 FV에 이 드라이버와 I²C 드라이버를 포함한다. 두 장치의 `_STA`는 EBS에서 새로 확인한 준비 값이 있을 때만 활성화된다. 실제 클록 gate·핀·단독 소유권·DMA 경로,
 레지스터 메모리 속성을 확인한 뒤에만 상태를 발행할 수 있다. 임의 26/136MHz 값을 넣지 않는다.
 터치 자식 HXT0는 보드의 정상 보고 확인과 I²C/GPIO 준비 값이 모두 있어야 노출한다. 충전기·TCPC 자식 연결은 남아 있다.
 
@@ -116,7 +116,7 @@ MDL·WDF·SpbCx·커널 함수와 I²C 엔진은 이 검사에서 대체한다. 
 
 `HimaxTouch/Driver.c`는 순정 HX83132 일반 이벤트(명령 0x30, 56바이트)를 공통 `HimaxCoreLib`로 해석해 VHF 다중 접점 보고로 변환한다. D0 진입은 ACPI `HMXR` 준비 응답을 확인한 뒤 간접 레지스터 `0x900000d0`에서 칩 ID를 직접 읽는다. ID가 맞으면 인터페이스를 깨우고 `0x13=0x31`·`0x0d=0x10`을 최대 10회 다시 읽어 확인한다. 확인됐을 때만 `0x9000005c`에 네 바이트 0을 쓰고 10 ms 대기한 뒤 명령 `0x31`에 0을 보내는 바이너리 확인 리셋 없는 SenseOn 경로를 실행한다. ID·전송 오류면 터치 장치를 활성화하지 않는다.
 
-조건부 ACPI `HXT0`/`HANA8313`와 `HMXR`를 구현했다. T70GpioPlatformDxe가 정확한 DTB, GPIO9 입력·GPIO152 리셋 해제, 단독 I²C 사용권, HX83132 ID·정상 보고와 IRQ 해제를 확인해 보드 프로토콜을 발행한다. 입력 드라이버 시작 후 정상 보고가 있어야 EBS에서 터치 준비 값을 내보낸다. Windows는 ACPI I²C V2 주소 0x48/400kHz/소스 `\_SB.I2T0`와 단독 하강 에지 IRQ를 검사한다. 이 공급자는 FV에 포함하며 EBS에서 새로 검증한 인계가 있어야 HMXR과 `_STA`가 활성화된다. D0 재진입은 HMRD의 요청 번호와 현재 GPIO152 리셋·GPIO9 IRQ 설정을 검사한다. VHF 보고를 다시 열기 전에 SPB로 칩 ID와 순정 실행 상태 레지스터를 읽는다. 전체 순정 `_hx83132_init`의 sense-off, 전원 손실 후 리셋 및 펌웨어 업로드·복구와 실기 IRQ는 미구현 또는 미확인이다. 공통 코어의 소프트웨어 리셋 명령은 별도로 구현했으나 입력 시작에서 호출하지 않는다. 자원 양쪽의 동일한 I²C ID와 IRQ 형식을 먼저 검증한다. Windows D0/인터럽트/VHF 실제 코드의 ARM64 모의 검사는 통과했지만 Windows 로드·서명·실기기 터치는 미실행이다. 상세 명령과 산출물은 [HimaxTouch/README.md](HimaxTouch/README.md)에 기록한다.
+조건부 ACPI `HXT0`/`HANA8313`와 `HMXR`를 구현했다. MtkGpioPlatformDxe가 정확한 DTB, GPIO9 입력·GPIO152 리셋 해제, 단독 I²C 사용권, HX83132 ID·정상 보고와 IRQ 해제를 확인해 보드 프로토콜을 발행한다. 입력 드라이버 시작 후 정상 보고가 있어야 EBS에서 터치 준비 값을 내보낸다. Windows는 ACPI I²C V2 주소 0x48/400kHz/소스 `\_SB.I2T0`와 단독 하강 에지 IRQ를 검사한다. 이 공급자는 FV에 포함하며 EBS에서 새로 검증한 인계가 있어야 HMXR과 `_STA`가 활성화된다. D0 재진입은 HMRD의 요청 번호와 현재 GPIO152 리셋·GPIO9 IRQ 설정을 검사한다. VHF 보고를 다시 열기 전에 SPB로 칩 ID와 순정 실행 상태 레지스터를 읽는다. 전체 순정 `_hx83132_init`의 sense-off, 전원 손실 후 리셋 및 펌웨어 업로드·복구와 실기 IRQ는 미구현 또는 미확인이다. 공통 코어의 소프트웨어 리셋 명령은 별도로 구현했으나 입력 시작에서 호출하지 않는다. 자원 양쪽의 동일한 I²C ID와 IRQ 형식을 먼저 검증한다. Windows D0/인터럽트/VHF 실제 코드의 ARM64 모의 검사는 통과했지만 Windows 로드·서명·실기기 터치는 미실행이다. 상세 명령과 산출물은 [HimaxTouch/README.md](HimaxTouch/README.md)에 기록한다.
 
 ## GPIO/EINT 연결부
 
@@ -139,7 +139,7 @@ MDL·WDF·SpbCx·커널 함수와 I²C 엔진은 이 검사에서 대체한다. 
 
 DSDT `GPO0`의 사설 HID는 `HANA678A`다. `_CRS`는 GPIO `0x10005000/0x1000`, EINT
 `0x1000b000/0x1000`, 여섯 IOCFG 블록과 논리 bank마다 하나씩 공유 Level/ActiveHigh GSIV 276을 기술한다.
-`T70GpioPlatformDxe`는 BootStatus가 게시한 런타임 DTB, GPIO 범위/연결, EINT 160개/인스턴스 1개,
+`MtkGpioPlatformDxe`는 BootStatus가 게시한 런타임 DTB, GPIO 범위/연결, EINT 160개/인스턴스 1개,
 GIC 부모·IRQ, GCD uncached 매핑, 모든 EINT의 mask와 AP 도메인을 확인한다.
 GPIO/EINT에 쓰지 않고 EBS 때 예약 RAM `0x43f7f090`에 준비 여부·188/126 핀 수·버전만 기록한다.
 BootShim은 I²C·GPIO·터치·UFS·화면과 MH248 덮개 인계 영역 128바이트, USB 인계 영역 64바이트를 지운다. 덮개 제공자·DSDT·BootShim 변경을 포함한 전체 펌웨어를 다시 빌드했고, 실제 FD에서 보드 드라이버 15개·표준 부팅 드라이버 11개·ACPI 표 5개를 대조했다. 생성한 부팅 이미지의 CPU 모의 실행 14가지도 통과했다.
@@ -185,6 +185,50 @@ READ/WRITE(6·10·12·16), DPO/FUA 읽기·쓰기, INQUIRY·REQUEST SENSE·MODE 
 정지가 확인되지 않으면 공통 버퍼를 재사용하지 않는다. 유휴 PnP 중단은 링크를 유지하며 DMA
 목록을 분리하고, 재시작은 모든 하드웨어 조건과 NOP·용량을 다시 검사한다. 공유 VEMC·TOP_UFS를 유지하는 전원 정지·복귀는 아래의 PRM 코어와 상위 필터에 연결했다. 전체 공급 전원 손실 뒤의 PHY 복귀와 실제 Windows 전원 전환은 확인하지 않았다.
 
+충돌 덤프는 dumpstorport의 덤프 사본으로 쓴다. 실행 중 드라이버는 `MiniportDumpData`로 자기
+확장 영역을 알리고 `RequestedDumpBufferSize`로 공통 버퍼와 같은 크기(0x21000+1023바이트)의
+DumpRegion을 받는다. 드라이버 개체 없이 불리는 덤프 사본은 GPT 쓰기 사본을 뺀 32KiB 이하의
+확장 영역을 쓰고, 인터럽트·DPC·타이머·잠금·성능 카운터·메모리 할당·레지스트리 없이 10µs
+멈춤을 센 반복으로만 기다린다. 덤프 스택은 실행 중 시스템에서도 HwFindAdapter를 부르므로
+여기서는 레지스터를 읽지 않고 실행 중 확장의 이름·크기, MMIO 범위, DumpRegion(1KiB 정렬,
+36비트 아래)만 검사한다. 메모리 표시와 재개 모드는 거부한다.
+
+HwInitialize, 그리고 시간 초과나 호스트 오류 뒤의 다음 요청(합쳐 최대 두 번)은 실행 중 확장의
+마지막 상태가 호스트 전원이 켜진 상태일 때만 레지스터를 만진다. 활성·장치 준비 중·장치 준비
+끝·호스트 재시작 중이거나, 유휴 Stop으로 목록만 분리한 상태다. HCE가 켜져 있어야 하며,
+인터럽트를 막고, 남은 요청은 끝나기를 기다리거나 UTRLCLR/UTMRLCLR로 지운다. 두 목록을 멈추고
+주소를 0으로 지운 뒤 DumpRegion에 다시 연결한다. 링크가 Hibernate8이면
+`VS_UNIPROPOWERDOWNCONTROL`을 0으로 쓰고 DME_HIBERNATE_EXIT로 깨운다. 이어서 NOP, 장치
+ACTIVE를 보내고, LU2 용량이 실행 중과 정확히 같아야 쓴다. 요청은 HwStartIo 안에서 끝난다.
+처리하는 명령은 READ/WRITE(6·10·12·16), SYNCHRONIZE CACHE, TEST UNIT READY, INQUIRY, 용량
+읽기, START STOP UNIT, FLUSH, SHUTDOWN이다. SHUTDOWN은 캐시를 비운 뒤 장치 전원을 끈다.
+CHECK CONDITION의 sense는 뒤따르는 REQUEST SENSE에 한 번 돌려준다. MODE SENSE·UNMAP 등은
+거부한다. 덤프 쓰기는 블록 0·1과 마지막 블록, 실행 중 GPT 보기에 있는 GPT 영역과 펌웨어
+파티션에 닿지 못하고 DATA PROTECT로 끝난다.
+
+최대 절전과 빠른 시작도 같은 덤프 사본으로 쓴다(`UFS_DUMP_HIBERNATION` 1, MtkUfsPower 0.2.6.0
+이상 필요). MtkUfsPower는 자기를 지나는 시스템 전원 IRP가 S4(최대 절전·빠른 시작)이면 그 뒤의
+D3에서 미니포트 PrepareDevice(캐시 비우기, 장치 전원 끄기)까지만 하고 PRM PrepareStop·StopHost·
+Release는 하지 않는다. Storport의 ScsiStopAdapter가 유휴 목록만 떼어 내므로 HCE·링크·클럭이
+켜진 채 남고, 덤프 사본이 이 호스트를 넘겨받아 최대 절전 파일을 쓴다. S5와 그 밖의 상태의
+D3는 전원을 모두 내린다.
+
+그 D3 뒤의 D0(재개, 또는 최대 절전 포기)에서는 미니포트가 ScsiRestartAdapter를 필터에 맡기고,
+필터는 Storport를 먼저 D0로 보낸 뒤 호스트를 처음부터 다시 올린다. PRM 질의(펌웨어가 다시 띄운
+PRM 처리부는 Dormant이고, 살아 있는 호스트를 보면 Active가 된다), PRM PrepareStop(Hibernate8),
+떼어 낸 호스트에도 듣는 StopHost(인터럽트·목록·HCE를 끄고 목록 주소를 지움), PRM
+Restore(컨트롤러와 장치 리셋, 링크 시작), RestartHost 순서다. 재개 뒤에는 펌웨어와 부트
+관리자가, 포기했을 때는 이 드라이버나 덤프 사본이 마지막으로 호스트를 썼으므로 어느 쪽이든 같은
+길로 올린다. 펌웨어는 내부 디스크를 읽기 전용으로만 내주고, PrepareDevice와 덤프 사본은 캐시를
+비우고 끝나므로 Restore의 장치 리셋으로 잃는 쓰기는 없다. 필터의 각 단계는 30초, PRM 바쁨
+재시도는 250ms, 미니포트의 HCE 끄기는 100번 확인으로 끝난다. Storport가 S4 D3를 거부하면 같은
+길로 호스트를 되살리고 D0에 남는다. 메모리 표시·재개 모드는 미니포트가
+`STOR_FEATURE_DUMP_RESUME_CAPABLE`을 켜지 않아 쓰이지 않고, 부트 관리자가 이미지 전체를 읽는다.
+
+실제 최대 절전·빠른 시작과 재개, 최대 절전을 포기한 뒤의 D0, 펌웨어가 다시 띄운 PRM 처리부의
+첫 질의, 내부 디스크가 읽기 전용일 때 winresume이 재개하는지, 실제 DumpRegion 주소, HCE를 다시
+켜지 않는 Hibernate8 빠져나오기, 실제 충돌 덤프 쓰기는 기기에서 확인해야 한다.
+
 2026-11-13. UFS·GPU의 WACS2 통신을 공용 PRM 처리부에 연결했다. 두 처리 함수가 같은 잠금과 지속 상태 기록을 사용하며, 상대가 응답을 처리 중이거나 실패한 명령이 남아 있으면 새 명령을 차단한다. GPU는 허용된 레일 레지스터만 읽고 쓰며, 쓴 값을 다시 확인하고 응답을 확정한 뒤 결과를 넘긴다. Windows GPU의 PWRAP 직접 매핑을 없애 MFG0 자원을 5영역으로 맞췄다. UFS 전원 필터는 첫 호출부터 OS 재시작까지 PRM 모듈을 고정하고, GPU도 처리 여부가 불명확하면 모듈 고정과 실패 상태를 보존한다. 이 경로의 PRM 모듈 실행 중 교체는 지원하지 않는다. UFS의 공유 VEMC·TOP_UFS 유지형 정지·복귀는 계속 연결되어 있다. C 검사 프로그램 11개의 보고된 확인 항목 590,580개, Windows GPU ARM64 검사 18묶음, 새 PMIC 연결 5,364개·SoC 131,876개와 UFS 전원 필터 586개 조건이 통과했다. 최종 4MiB 펌웨어의 PRM 함수 36개 전체 명령어와 공용 통신 실행 27가지, 두 처리 함수의 332바이트 MEDT 및 잘못된 PE 메타데이터 20가지 거부도 확인했다. UFS 처리 코어의 연결부 실행 검사는 모의 호출이며 별도 C 검사로 실제 코어를 확인했다. 보안 영역·다른 펌웨어와의 접근 배제, 공유 부모 전원·기기별 OPP/DMA 입증, 전체 전원 손실 복구와 전체 DXE·OS·실기기 실행은 남아 있다. 근거는 project-state.json의 latest_edk2_shared_pmic_broker와 연결된 검사 기록이다.
 
 ```sh
@@ -196,7 +240,7 @@ READ/WRITE(6·10·12·16), DPO/FUA 읽기·쓰기, INQUIRY·REQUEST SENSE·MODE 
 
 산출물은 `Windows/Build/MtkUfs.sys`, `MtkUfsPower.sys`와 각각의 `.inf`다. MtkUfsPower는 Windows 11 빌드 26100 이상에서 ACPI UFS 장치에 연결하는 상위 필터다. 실제 Driver.c ARM64 실행으로 자원 오류,
 검색·NOP·용량·읽기·쓰기·flush·shutdown·sense·시간초과·DMA 정지 실패·중단/재시작을
-검사했다. 정상 인계 값+HCE=0과 13개 전원 손실/오래된 재시작 조건을 MMIO/DMA 쓰기 전에 거부하고, 진행 중 Stop의 단일 중단 완료·호출자 버퍼 보존·HCE 정지 실패의 DMA 격리도 확인했다. 실제 테스트 ARM64 PE는 UFS 전용 100M 명령/20초 한도 안에서 2.271초에 복귀했다. 가짜 RAM/레지스터에 쓴 결과이며 태블릿 저장장치에는 쓰지 않았다.
+검사했다. 정상 인계 값+HCE=0과 13개 전원 손실/오래된 재시작 조건을 MMIO/DMA 쓰기 전에 거부하고, 진행 중 Stop의 단일 중단 완료·호출자 버퍼 보존·HCE 정지 실패의 DMA 격리도 확인했다. 덤프 사본의 찾기 거부 조건, 실행 중 상태 확인, 인계와 Hibernate8 빠져나오기, 폴링 읽기·쓰기, 쓰기 보호, sense, 시간 초과 뒤 다시 인계와 그 횟수 제한도 검사한다. 실제 테스트 ARM64 PE는 UFS 전용 100M 명령/20초 한도 안에서 2.271초에 복귀했다. 가짜 RAM/레지스터에 쓴 결과이며 태블릿 저장장치에는 쓰지 않았다.
 서명·InfVerif·Windows 로드·실제 저장 내용 대조·전원 복귀는 미실행이다.
 
 사용한 호출 규칙은 Microsoft의 [Storport 초기화](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/hardware-initialization-with-storport),
@@ -209,7 +253,7 @@ READ/WRITE(6·10·12·16), DPO/FUA 읽기·쓰기, INQUIRY·REQUEST SENSE·MODE 
 
 `MtkThermal`은 ACPI `HANA6794`의 AUXADC 채널 0과 1을 읽는다. ACPI 전원 리소스가 26 MHz 클록을 제어하고, 드라이버가 클록 상태를 확인한 뒤 지정된 보정 워드 하나를 읽는다. 각 요청에서 이전 변환 완료 표시를 지운 뒤 새 변환을 시작한다. 두 센서가 공유하는 순정 변환표를 사용하며 시간 초과와 범위 밖 샘플은 오류로 반환한다. 보정과 변환 순서는 [MediaTek AUXADC 소스](https://nest-open-source.googlesource.com/manifest_repos/kernel_device_modules-5.15/+/refs/heads/main/drivers/iio/adc/mt6577_auxadc.c)에서 확인했다.
 
-`ThermalIo.h`의 인터페이스는 채널 번호 0 또는 1을 받아 원시 코드, 0.001°C, 0.1 K 값을 반환한다. `IOCTL_T70_READ_SOC_TEMP`는 순정 LVTS 센서 번호 1~13 또는 전체 최고 온도(0)를 읽는다. 기존에 설정된 LVTS의 클록, 센서 선택과 보정 레지스터, 유효한 측정 값을 확인한다. 순정 DT의 두 eFuse 영역에서 공장 온도 보정값을 읽고, 사용하는 보정 비트가 모두 비어 있으면 순정 모듈의 기본값을 적용한다. 이전 ACPI에서는 제공된 공장 온도 값만 쓴다. 이 경로는 기존 설정의 LVTS를 읽는다. 표준 `IOCTL_THERMAL_READ_TEMPERATURE`도 SoC 최고 온도를 0.1 K 단위로 반환한다. 즉시 읽기와 임계값·기한 대기를 함께 처리하며, 대기 요청의 취소와 D0 종료 시 정리를 확인했다. ACPI `\_TZ.SOC0`가 NTC0 센서 공급자를 참조하고 순정 DT의 위험 온도 113.5°C를 사용한다. LVTS 초기화·전원 손실 복구와 실제 Windows 열 정책은 미구현 또는 미확인이다. [Windows 온도 읽기 규격](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/ioctl-thermal-read-temperature)
+`ThermalIo.h`의 인터페이스는 채널 번호 0 또는 1을 받아 원시 코드, 0.001°C, 0.1 K 값을 반환한다. `IOCTL_MTK_READ_SOC_TEMP`는 순정 LVTS 센서 번호 1~13 또는 전체 최고 온도(0)를 읽는다. 기존에 설정된 LVTS의 클록, 센서 선택과 보정 레지스터, 유효한 측정 값을 확인한다. 순정 DT의 두 eFuse 영역에서 공장 온도 보정값을 읽고, 사용하는 보정 비트가 모두 비어 있으면 순정 모듈의 기본값을 적용한다. 이전 ACPI에서는 제공된 공장 온도 값만 쓴다. 이 경로는 기존 설정의 LVTS를 읽는다. 표준 `IOCTL_THERMAL_READ_TEMPERATURE`도 SoC 최고 온도를 0.1 K 단위로 반환한다. 즉시 읽기와 임계값·기한 대기를 함께 처리하며, 대기 요청의 취소와 D0 종료 시 정리를 확인했다. ACPI `\_TZ.SOC0`가 NTC0 센서 공급자를 참조하고 순정 DT의 위험 온도 113.5°C를 사용한다. 수동 냉각은 순정 SoC 제어점인 85°C에서 CPU 8개를 함께 늦춘다. 같은 드라이버가 ACPI `HANA679C`(`\_SB.TSKN`)에서는 피부 온도 센서로 동작한다. 자원 없이 `CHAN`이 지정한 보드 NTC 채널을 NTC0 인터페이스로 읽어 `\_TZ.SKN0`의 온도 요청에 답하므로 AUXADC 변환은 NTC0만 시작한다. `SKN0`은 순정 기본 열 정책대로 56°C에서 수동 냉각, 68°C `_HOT`, 85°C `_CRT`이다. LVTS 초기화·전원 손실 복구와 실제 Windows 열 정책은 미구현 또는 미확인이다. [Windows 온도 읽기 규격](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/ioctl-thermal-read-temperature)
 
 ```sh
 python3 Windows/build.py --thermal --test
@@ -293,7 +337,7 @@ Wi-Fi/BT·오디오·카메라·센서·CCCI/DPMAIF WWAN·SIM/IMS/통화·GNSS�
 [WDK NuGet](https://learn.microsoft.com/en-us/windows-hardware/drivers/install-the-wdk-using-nuget),
 [ARM64 드라이버 빌드](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/building-arm64-drivers).
 
-## T70Pro inherited display
+## MT6789 inherited display
 
 `MtkDisplay/` implements a real Windows display-only miniport using Microsoft's
 pinned KMDOD mode/DDI base and a checked synchronous renderer. It validates the
@@ -413,8 +457,8 @@ STP 송신은 최대 1,996바이트, MCU 본문은 송신 1,992·수신 1,995바
 
 ### BTIF BTHX data path update
 
-The HANA6795 KMDF owner exposes an MS_BTHX_BTHMINI child and forwards static queries plus event/ACL reads and HCI writes through non-power-managed queues. The owner test routes HCI traffic through STP, the adapter and WDF queues, and exercises full-mode WMT Bluetooth function-on with firmware response gating. D0 exit and removal fail queued requests, and same-session resume binds a new HCI epoch. Owner tests passed 40,967 assertions and the HCI adapter passed 2,824. An unsigned 46,592-byte ARM64 SYS linked with its INF in `Windows/Build/btif-radio-wmt-host-20261122-r7/`; SHA-256 `b018137fc25c97cee52b73825b5ea892912e5bf2520bf3f39b7f36badba7242f`. Function ID 0 matches WMTDRV_TYPE_BT=0 in the T70 kernel-reference wmt_exp.h at commit a71515dbaf0d539ffb36416f14186dad17eef743; the WMT response path still has host coverage only. SCO sideband/HFP bypass, signing, OS loading and wireless exchange remain incomplete.
+The HANA6795 KMDF owner exposes an MS_BTHX_BTHMINI child and forwards static queries plus event/ACL reads and HCI writes through non-power-managed queues. The owner test routes HCI traffic through STP, the adapter and WDF queues, and exercises full-mode WMT Bluetooth function-on with firmware response gating. D0 exit and removal fail queued requests, and same-session resume binds a new HCI epoch. Owner tests passed 40,967 assertions and the HCI adapter passed 2,824. An unsigned 46,592-byte ARM64 SYS linked with its INF in `Windows/Build/btif-radio-wmt-host-20261122-r7/`; SHA-256 `b018137fc25c97cee52b73825b5ea892912e5bf2520bf3f39b7f36badba7242f`. Function ID 0 matches WMTDRV_TYPE_BT=0 in the tablet kernel-reference wmt_exp.h at commit a71515dbaf0d539ffb36416f14186dad17eef743; the WMT response path still has host coverage only. SCO sideband/HFP bypass, signing, OS loading and wireless exchange remain incomplete.
 
 Windows HFP bypass is an audio-driver path: it watches `GUID_DEVINTERFACE_BLUETOOTH_HFP_SCO_HCIBYPASS` instances as paired devices arrive and leave, creates the corresponding PortCls wave/topology subdevices, and opens the SCO stream when a KS pin enters ACQUIRE. The WCN0 SCO SRAM/IRQ owner and this audio path must be connected before advertising `ScoSupportHCIBypass` and its single supported channel. [Microsoft HFP bypass streaming](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/bluetooth-hfp-bypass-audio-streaming), [HFP audio driver startup](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/startup), [stream-open contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/bluetooth-hfp-ddi-ioctls).
 
-`MtkConn/ScoPacket.c` processes a captured BTCVSD interrupt batch: it validates the packet profile and both SRAM pointers, stages RX before TX, preserves per-slot padding, and leaves caller outputs untouched on validation failure. The WCN0 build runs its ASan/UBSan cases and compiles a 4,798-byte ARM64 object. `MtkConn` also captures and masks the stock INFRACFG_AO 0xf00 bit 11 under the existing SoC lease, then restores the inherited state after the WCN MCU stops; failed restoration retains the lease. Bootstrap checks passed 65,707 assertions and the SoC lease checks 133,310. The latest offline package and test report are in `Windows/Build/mtkconn-sco-irq-ack4-20261122/`. WCN0 validates and binds the distinct level-high GSIV 439, then its WDF ISR acknowledges only the BTCVSD control status bits from the referenced Linux driver while the SCO source remains masked; the exact T70 module mask is not binary-matched. The packet object is not linked into MtkConn.sys, no IRQ path transfers audio packets, and no HFP audio endpoint exists yet.
+`MtkConn/ScoPacket.c` processes a captured BTCVSD interrupt batch: it validates the packet profile and both SRAM pointers, stages RX before TX, preserves per-slot padding, and leaves caller outputs untouched on validation failure. The WCN0 build runs its ASan/UBSan cases and compiles a 4,798-byte ARM64 object. `MtkConn` also captures and masks the stock INFRACFG_AO 0xf00 bit 11 under the existing SoC lease, then restores the inherited state after the WCN MCU stops; failed restoration retains the lease. Bootstrap checks passed 65,707 assertions and the SoC lease checks 133,310. The latest offline package and test report are in `Windows/Build/mtkconn-sco-irq-ack4-20261122/`. WCN0 validates and binds the distinct level-high GSIV 439, then its WDF ISR acknowledges only the BTCVSD control status bits from the referenced Linux driver while the SCO source remains masked; the exact MT6789 module mask is not binary-matched. The packet object is not linked into MtkConn.sys, no IRQ path transfers audio packets, and no HFP audio endpoint exists yet.

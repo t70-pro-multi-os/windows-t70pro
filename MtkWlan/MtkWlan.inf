@@ -1,0 +1,67 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/14/2026,0.1.0.2
+CatalogFile=MtkWlan.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+%Description%=Install,ACPI\HANA67B0
+
+[DestinationDirs]
+WlanFiles=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+MtkWlan.sys=1
+WIFI_RAM_CODE_soc2_2_1d_1.bin=1
+WIFI_RAM_CODE_soc2_2_1e_1.bin=1
+
+; WiFiCx station adapter (NetAdapterCx): native 802.11 media, one interface.
+[Install.NT]
+CopyFiles=WlanFiles
+AddReg=Ndi.Reg
+Characteristics=0x84
+BusType=0
+*IfType=71
+*MediaType=16
+*PhysicalMediaType=9
+[WlanFiles]
+MtkWlan.sys
+WIFI_RAM_CODE_soc2_2_1d_1.bin
+WIFI_RAM_CODE_soc2_2_1e_1.bin
+
+[Ndi.Reg]
+HKR,Ndi,Service,0,"MtkWlan"
+HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
+HKR,Ndi\Interfaces,LowerRange,0,"wlan,ethernet"
+HKR,NetworkInterface,*IfConnectorPresent,0x00010001,1
+HKR,NetworkInterface,*ConnectionType,0x00010001,1
+HKR,NetworkInterface,*DirectionType,0x00010001,0
+HKR,NetworkInterface,*AccessType,0x00010001,2
+HKR,NetworkInterface,*HardwareLoopback,0x00010001,0
+; Station port only: no Wi-Fi Direct device or role adapters.
+HKR,,NumberOfNetworkInterfaces,0x00010001,1
+
+[Install.NT.Services]
+AddService=MtkWlan,2,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\MtkWlan.sys
+[Install.NT.Wdf]
+KmdfService=MtkWlan,Wdf
+[Wdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="MT6789 Port Project"
+Description="MT6789 Wi-Fi station"
+Disk="MT6789 ARM64 Wi-Fi driver"

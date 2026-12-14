@@ -20,6 +20,7 @@ static BOOLEAN QueueDpc(PRKDPC, PVOID, PVOID);
 static BOOLEAN DequeueDpc(PRKDPC);
 static void FlushDpcs(void);
 static ULONGLONG QueryTime(void);
+static ULONGLONG QueryTimePrecise(PULONG64);
 static PDEVICE_OBJECT GetPdo(PDEVICE_OBJECT);
 static PDMA_ADAPTER GetAdapter(PDEVICE_OBJECT, PDEVICE_DESCRIPTION, PULONG);
 static void Dereference(PVOID);
@@ -50,6 +51,7 @@ static NTSTATUS WaitForIo(PVOID, KWAIT_REASON, KPROCESSOR_MODE, BOOLEAN, PLARGE_
 #define KeRemoveQueueDpc DequeueDpc
 #define KeFlushQueuedDpcs FlushDpcs
 #define KeQueryInterruptTime QueryTime
+#define KeQueryInterruptTimePrecise QueryTimePrecise
 #define IoGetLowerDeviceObject GetPdo
 #define IoGetDeviceAttachmentBaseRef GetPdo
 #define IoGetDmaAdapter GetAdapter
@@ -68,14 +70,26 @@ static NTSTATUS WriteRegistry(ULONG, PCWSTR, PCWSTR, ULONG, PVOID, ULONG);
 #define RtlWriteRegistryValue WriteRegistry
 static KIRQL CurrentIrql(void);
 #define KeGetCurrentIrql CurrentIrql
+static PEX_TIMER AllocateHrTimer(PEXT_CALLBACK, PVOID, ULONG);
+static BOOLEAN SetHrTimer(PEX_TIMER, LONGLONG, LONGLONG, PEXT_SET_PARAMETERS);
+static BOOLEAN CancelHrTimer(PEX_TIMER, PEXT_CANCEL_PARAMETERS);
+static BOOLEAN DeleteHrTimer(PEX_TIMER, BOOLEAN, BOOLEAN, PEXT_DELETE_PARAMETERS);
+#define ExAllocateTimer AllocateHrTimer
+#define ExSetTimer SetHrTimer
+#define ExCancelTimer CancelHrTimer
+#define ExDeleteTimer DeleteHrTimer
 #include "Driver.c"
 
 #define TEST_COMMAND 0x034U
+#define TEST_ARGUMENT 0x038U
 #define TEST_RESPONSE 0x040U
 #define TEST_DMA_ADDRESS 0x090U
 #define TEST_DMA_CONTROL 0x098U
 #define TEST_CLK_STABLE (1U << 7)
 #define TEST_SDC_CFG 0x030U
+#define TEST_SDC_STS 0x03CU
+#define TEST_SDC_CMD_BUSY (1U << 1)
+#define TEST_SDC_WIDTH_MASK (3U << 16)
 #define TEST_PATCH0 0x0b0U
 
 static SDPORT_INITIALIZATION_DATA Api;
@@ -94,10 +108,12 @@ static ULONG MmioReads;
 static PKDEFERRED_ROUTINE TimerDpc;
 static PVOID TimerContext;
 static ULONGLONG Now;
+static ULONGLONG BusIdleAt;
 static KIRQL Irql;
 static BOOLEAN Card, UnknownCardState, PendingIo, BadOutput, StopStuck, BadAddress, ShortMap;
 static BOOLEAN Hclk, Source, Timer, Queued, Locked, ControlHeld;
 static BOOLEAN MmioUnavailable, DropPatchWrite, SaveDuringReset;
+static BOOLEAN DropBusWidthWrite;
 static ULONG MethodFault, RailCalls, References, Allocations, Frees, AdapterPuts, Commands, Starts, Stops, Completions;
 static ULONG Writes[4], PadWrites, Waits, MmioWrites, Failure;
 static ULONG Registers[MSDC1_REGISTER_BYTES / sizeof(ULONG)];
@@ -108,6 +124,18 @@ static ULONG PendingWriteBytes;
 static SDPORT_REQUEST Request, Other;
 static PSDPORT_REQUEST Completed;
 static NTSTATUS CompletionStatus;
+/* The descriptor table the next DMA start must name: the slot's common
+ * buffer, or in dump mode the port's descriptor buffer. */
+static PUCHAR DmaTable = Common;
+static ULONG DmaTableAddress = 0x80000000U;
+/* MSDC1 FIFO model: RXDATA pops FifoRx, TXDATA appends to FifoTx. */
+static UCHAR FifoRx[SD_DUMP_PIO_BYTES], FifoTx[SD_DUMP_PIO_BYTES];
+static ULONG FifoRxBytes, FifoRxRead, FifoTxBytes, FifoTxHeld, FifoClears;
+/* dumpsdport: SdPortCompleteRequest issues StartTransfer after a data
+ * command's response, from inside the completion. */
+static BOOLEAN DumpPort;
+static ULONG NestedIssues;
+static NTSTATUS NestedStatus;
 
 __declspec(dllexport) volatile ULONG MtkSdAssertionCount;
 #define CHECK(Condition) do { \
@@ -115,15 +143,16 @@ __declspec(dllexport) volatile ULONG MtkSdAssertionCount;
     if (!(Condition) && Failure == 0) { Failure = __LINE__; } \
 } while (0)
 
-/* T70Slot: the worker runs at once, as a PASSIVE system thread would. */
+/* MtkSlot: the worker runs at once, as a PASSIVE system thread would. */
 static UCHAR WorkToken;
-static ULONG WorkAllocs, WorkFrees, WorkQueues, RecordWrites;
+static ULONG WorkAllocs, WorkFrees, WorkQueues, RecordWrites, SdIoWrites;
 static SD_RECORD LastSlotRecord;
+static SD_IO_RECORD LastSdIo;
 
 static PIO_WORKITEM
 AllocateWork(PDEVICE_OBJECT Device)
 {
-    CHECK(Device == &Fdo && Irql == PASSIVE_LEVEL);
+    CHECK(Device == &Fdo && Irql == PASSIVE_LEVEL && !Slot->CrashdumpMode);
     ++WorkAllocs;
     return (PIO_WORKITEM)&WorkToken;
 }
@@ -132,6 +161,7 @@ static void
 QueueWork(PIO_WORKITEM Item, PIO_WORKITEM_ROUTINE Routine, WORK_QUEUE_TYPE Queue, PVOID Context)
 {
     KIRQL Saved = Irql;
+    CHECK(!Slot->CrashdumpMode);
     CHECK(Item == (PIO_WORKITEM)&WorkToken && Routine == RecordWorker && Queue == DelayedWorkQueue &&
           Context == Slot && Irql <= DISPATCH_LEVEL && !Locked && Slot->RecordState == 1);
     ++WorkQueues;
@@ -158,19 +188,29 @@ static ULONG Marks, LastSlotInit;
 static NTSTATUS
 WriteRegistry(ULONG Relative, PCWSTR Path, PCWSTR Name, ULONG Type, PVOID Data, ULONG Length)
 {
+    CHECK(Slot == NULL || !Slot->CrashdumpMode);
     /* SdMark: synchronous progress values beside the slot record. */
     if (Type == REG_DWORD) {
         CHECK(Relative == RTL_REGISTRY_SERVICES && Length == sizeof(ULONG) && Irql == PASSIVE_LEVEL &&
-              !Locked && Path[0] == L'M' && Path[5] == 0 && Name[0] == L'T' && Name[1] == L'7');
-        if (Name[2] == L'0' && Name[3] == L'S' && Name[4] == L'l') {
+              !Locked && Path[0] == L'M' && Path[5] == 0 && Name[0] == L'M' && Name[1] == L't');
+        if (Name[2] == L'k' && Name[3] == L'S' && Name[4] == L'l') {
             LastSlotInit = *(const ULONG *)Data;
         }
         ++Marks;
         return STATUS_SUCCESS;
     }
+    /* MtkSdIo: block transfer totals. */
+    if (Type == REG_BINARY && Length == sizeof(SD_IO_RECORD)) {
+        CHECK(Relative == RTL_REGISTRY_SERVICES && Irql == PASSIVE_LEVEL && !Locked);
+        CHECK(Path[0] == L'M' && Path[4] == L'd' && Path[5] == 0 && Name[0] == L'M' && Name[3] == L'S' &&
+              Name[4] == L'd' && Name[5] == L'I' && Name[6] == L'o' && Name[7] == 0);
+        RtlCopyMemory(&LastSdIo, Data, sizeof(LastSdIo));
+        ++SdIoWrites;
+        return STATUS_SUCCESS;
+    }
     CHECK(Relative == RTL_REGISTRY_SERVICES && Type == REG_BINARY && Length == sizeof(SD_RECORD) &&
           Irql == PASSIVE_LEVEL && !Locked);
-    CHECK(Path[0] == L'M' && Path[4] == L'd' && Path[5] == 0 && Name[0] == L'T' && Name[6] == L't' && Name[7] == 0);
+    CHECK(Path[0] == L'M' && Path[4] == L'd' && Path[5] == 0 && Name[0] == L'M' && Name[6] == L't' && Name[7] == 0);
     RtlCopyMemory(&LastSlotRecord, Data, sizeof(LastSlotRecord));
     ++RecordWrites;
     return STATUS_SUCCESS;
@@ -235,16 +275,72 @@ static BOOLEAN
 SetTimer(PKTIMER Object, LARGE_INTEGER Due, PKDPC Dpc)
 {
     BOOLEAN Previous = Timer;
-    CHECK(Object == &Slot->Timer && Due.QuadPart == -10000 && Dpc == &Slot->Dpc && Locked);
+    CHECK(Object == &Slot->Timer && Dpc == &Slot->Dpc && Locked && Slot->PollTimer == NULL &&
+          !Slot->CrashdumpMode);
+    CHECK(Due.QuadPart == -SD_POLL_100NS || Due.QuadPart == -SD_FALLBACK_100NS);
     Timer = TRUE;
     return Previous;
+}
+
+/* The high-resolution poll timer shares the Timer flag; Tick runs its expiry
+ * (PollExpired queues the slot DPC) before the DPC. */
+static UCHAR HrToken;
+static BOOLEAN HrAllocFail;
+static PEXT_CALLBACK HrCallback;
+static PVOID HrContext;
+static LONGLONG LastDue;
+static ULONG HrAllocs, HrDeletes;
+
+static PEX_TIMER
+AllocateHrTimer(PEXT_CALLBACK Callback, PVOID Context, ULONG Attributes)
+{
+    CHECK(Callback == PollExpired && Context == Slot && Attributes == EX_TIMER_HIGH_RESOLUTION &&
+          Irql == PASSIVE_LEVEL && !Locked);
+    if (HrAllocFail) {
+        return NULL;
+    }
+    ++HrAllocs;
+    HrCallback = Callback;
+    HrContext = Context;
+    return (PEX_TIMER)&HrToken;
+}
+
+static BOOLEAN
+SetHrTimer(PEX_TIMER Object, LONGLONG Due, LONGLONG Period, PEXT_SET_PARAMETERS Parameters)
+{
+    BOOLEAN Previous = Timer;
+    CHECK(Object == (PEX_TIMER)&HrToken && Period == 0 && Parameters == NULL && Locked &&
+          !Slot->CrashdumpMode);
+    CHECK(Due == -SD_POLL_100NS || Due == -SD_FALLBACK_100NS);
+    LastDue = Due;
+    Timer = TRUE;
+    return Previous;
+}
+
+static BOOLEAN
+CancelHrTimer(PEX_TIMER Object, PEXT_CANCEL_PARAMETERS Parameters)
+{
+    BOOLEAN Previous = Timer;
+    CHECK(Object == (PEX_TIMER)&HrToken && Parameters == NULL && Locked && !Slot->CrashdumpMode);
+    Timer = FALSE;
+    return Previous;
+}
+
+static BOOLEAN
+DeleteHrTimer(PEX_TIMER Object, BOOLEAN Cancel, BOOLEAN Wait, PEXT_DELETE_PARAMETERS Parameters)
+{
+    CHECK(Object == (PEX_TIMER)&HrToken && Cancel && Wait && Parameters == NULL &&
+          Irql == PASSIVE_LEVEL && !Locked);
+    Timer = FALSE;
+    ++HrDeletes;
+    return TRUE;
 }
 
 static BOOLEAN
 CancelTimer(PKTIMER Object)
 {
     BOOLEAN Previous = Timer;
-    CHECK(Object == &Slot->Timer && Locked);
+    CHECK(Object == &Slot->Timer && Locked && !Slot->CrashdumpMode);
     Timer = FALSE;
     return Previous;
 }
@@ -253,7 +349,8 @@ static BOOLEAN
 QueueDpc(PRKDPC Dpc, PVOID A, PVOID B)
 {
     BOOLEAN WasQueued = Queued;
-    CHECK(Dpc == &Slot->Dpc && A == NULL && B == NULL && Locked);
+    /* Under the slot lock, from the MSDC1 ISR or from the poll expiry. */
+    CHECK(Dpc == &Slot->Dpc && A == NULL && B == NULL && Irql >= DISPATCH_LEVEL && !Slot->CrashdumpMode);
     Queued = TRUE;
     return !WasQueued;
 }
@@ -269,11 +366,12 @@ DequeueDpc(PRKDPC Dpc)
 
 static void FlushDpcs(void) { CHECK(Irql == PASSIVE_LEVEL && !Queued && !Timer && !Locked); }
 static ULONGLONG QueryTime(void) { return Now; }
+static ULONGLONG QueryTimePrecise(PULONG64 Counter) { *Counter = Now; return Now; }
 
 static PDEVICE_OBJECT
 GetPdo(PDEVICE_OBJECT Device)
 {
-    CHECK(Device == &Fdo && Irql == PASSIVE_LEVEL);
+    CHECK(Device == &Fdo && Irql == PASSIVE_LEVEL && !Slot->CrashdumpMode);
     ++References;
     return &Pdo;
 }
@@ -305,7 +403,7 @@ GetAdapter(PDEVICE_OBJECT Device, PDEVICE_DESCRIPTION Description, PULONG Maps)
     CHECK(Device == &Pdo && Irql == PASSIVE_LEVEL && References == 2);
     CHECK(Description->Version == DEVICE_DESCRIPTION_VERSION && Description->Master &&
           Description->Dma32BitAddresses && Description->MaximumLength == SD_COMMON_BYTES);
-    *Maps = ShortMap ? 1 : 32;
+    *Maps = ShortMap ? 0 : 32;
     return &Adapter;
 }
 
@@ -355,7 +453,7 @@ CallLower(PDEVICE_OBJECT Device, PIRP Irp)
     PACPI_EVAL_OUTPUT_BUFFER IoOutput = Irp->AssociatedIrp.SystemBuffer;
     ULONG InBytes = Stack->Parameters.DeviceIoControl.InputBufferLength;
     ULONG Value = 1;
-    CHECK(Device == &Pdo && Irp == &IoctlIrp && IoctlOwned && !Irp->Tail.Overlay.Thread);
+    CHECK(Device == &Pdo && Irp == &IoctlIrp && IoctlOwned && !Irp->Tail.Overlay.Thread && !Slot->CrashdumpMode);
     CHECK(Stack->MajorFunction == IRP_MJ_DEVICE_CONTROL && Stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_ACPI_EVAL_METHOD);
     CHECK(!Locked && Irql <= APC_LEVEL && Stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(*IoOutput));
     if (Input->MethodNameAsUlong == 'POCS') {
@@ -381,6 +479,10 @@ CallLower(PDEVICE_OBJECT Device, PIRP Irp)
         CHECK(InBytes == sizeof(ACPI_EVAL_INPUT_BUFFER) && Input->Signature == ACPI_EVAL_INPUT_BUFFER_SIGNATURE);
         if (Input->MethodNameAsUlong == 'DCDS') {
             Value = UnknownCardState ? 2 : Card ? 1 : 0;
+        } else if (Input->MethodNameAsUlong == 'RFCS') {
+            /* SCFR is read-only and only queried inside the prepared source. */
+            CHECK(Hclk && Source);
+            Value = 0;
         } else {
             CHECK(Input->MethodNameAsUlong == 'CTDS' && Hclk && Source);
             ++PadWrites;
@@ -427,7 +529,7 @@ MtkSdPowerInitialize(MTK_SD_POWER *Power)
 NTSTATUS
 MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable)
 {
-    CHECK(Power == &Slot->Power && Irql <= APC_LEVEL && !Locked);
+    CHECK(Power == &Slot->Power && Irql <= APC_LEVEL && !Locked && !Slot->CrashdumpMode);
     if (!Enable) {
         CHECK((Registers[MSDC_CFG / 4] & MSDC_CARD_CLOCK) == 0);
         CHECK((Registers[MSDC_DMA_CFG / 4] & 1U) == 0);
@@ -440,7 +542,9 @@ MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable)
 NTSTATUS
 SdPortInitialize(PVOID Object, PVOID Path, PSDPORT_INITIALIZATION_DATA Initialization)
 {
-    CHECK(Object == &Fdo && Path == NULL && Initialization->StructureSize == sizeof(Api));
+    /* crashdmp calls the dump copy's DriverEntry without a driver object. */
+    CHECK((Object == &Fdo || (Object == NULL && Irql == HIGH_LEVEL)) && Path == NULL &&
+          Initialization->StructureSize == sizeof(Api));
     Api = *Initialization;
     return STATUS_SUCCESS;
 }
@@ -448,11 +552,17 @@ SdPortInitialize(PVOID Object, PVOID Path, PSDPORT_INITIALIZATION_DATA Initializ
 void
 SdPortCompleteRequest(PSDPORT_REQUEST Which, NTSTATUS Status)
 {
-    CHECK(Which == &Request && !Locked && !ControlHeld && Which->RequiredEvents == 0 && Which->Status == Status);
+    CHECK((Which == &Request || Which == &Other) && !Locked && !ControlHeld &&
+          Which->RequiredEvents == 0 && Which->Status == Status);
     CHECK(Which != Slot->ActiveRequest);
     Completed = Which;
     CompletionStatus = Status;
     ++Completions;
+    if (DumpPort && Which->Type == SdRequestTypeCommandWithTransfer && Status == STATUS_SUCCESS) {
+        Which->Type = SdRequestTypeStartTransfer;
+        ++NestedIssues;
+        NestedStatus = Api.IssueRequest(Slot, Which);
+    }
 }
 
 ULONG
@@ -466,6 +576,22 @@ SdPortReadRegisterUlong(PVOID Base, ULONG Offset)
     if (Offset == MSDC_CFG && Source) {
         return Registers[Offset / 4] | TEST_CLK_STABLE;
     }
+    if (Offset == MTK_SD_FIFO_STATUS) {
+        ULONG Rx = FifoRxBytes - FifoRxRead;
+        return (Registers[Offset / 4] & ~0x00ff00ffU) | (Rx > MTK_SD_FIFO_BYTES ? MTK_SD_FIFO_BYTES : Rx) |
+               (FifoTxHeld << 16U);
+    }
+    if (Offset == MTK_SD_FIFO_RX) {
+        ULONG Word;
+        CHECK((Registers[MSDC_CFG / 4] & MSDC_CFG_PIO) != 0 && FifoRxRead + 4U <= FifoRxBytes);
+        if (FifoRxRead + 4U > FifoRxBytes) {
+            return 0;
+        }
+        Word = (ULONG)FifoRx[FifoRxRead] | ((ULONG)FifoRx[FifoRxRead + 1] << 8) |
+               ((ULONG)FifoRx[FifoRxRead + 2] << 16) | ((ULONG)FifoRx[FifoRxRead + 3] << 24);
+        FifoRxRead += 4U;
+        return Word;
+    }
     return Registers[Offset / 4];
 }
 
@@ -475,7 +601,8 @@ SdPortWriteRegisterUlong(PVOID Base, ULONG Offset, ULONG Data)
     CHECK(Base == Registers && (Offset & 3U) == 0 && Offset < MSDC1_REGISTER_BYTES && Hclk);
     CHECK(!MmioUnavailable);
     ++MmioWrites;
-    if (DropPatchWrite && Offset == TEST_PATCH0) {
+    if ((DropPatchWrite && Offset == TEST_PATCH0) ||
+        (DropBusWidthWrite && Offset == TEST_SDC_CFG)) {
         return;
     }
     if (Offset == MSDC_INT) {
@@ -485,14 +612,24 @@ SdPortWriteRegisterUlong(PVOID Base, ULONG Offset, ULONG Data)
     if (Offset == MSDC_CFG) {
         Data &= ~(TEST_CLK_STABLE | (1U << 2));
     } else if (Offset == 0x014U) {
+        FifoClears += (Data & MTK_SD_FIFO_CLEAR) != 0;
         Data &= ~(1U << 31);
+    } else if (Offset == MTK_SD_FIFO_TX) {
+        CHECK((Registers[MSDC_CFG / 4] & MSDC_CFG_PIO) != 0 && FifoTxBytes + 4U <= sizeof(FifoTx));
+        if (FifoTxBytes + 4U <= sizeof(FifoTx)) {
+            for (ULONG I = 0; I < 4U; ++I) {
+                FifoTx[FifoTxBytes + I] = (UCHAR)(Data >> (8U * I));
+            }
+            FifoTxBytes += 4U;
+        }
+        return;
     } else if (Offset == TEST_COMMAND) {
         CHECK(Source && Slot->Power.Settled && Slot->CardClockHz != 0);
         ++Commands;
     } else if (Offset == TEST_DMA_CONTROL && (Data & 1U)) {
-        CHECK(Source && Slot->Power.Settled && Registers[TEST_DMA_ADDRESS / 4] == 0x80000000U);
-        CHECK((Common[0] & 1U) != 0);
-        if ((Registers[TEST_COMMAND / 4] & (1U << 13)) != 0) {
+        CHECK(Source && Slot->Power.Settled && Registers[TEST_DMA_ADDRESS / 4] == DmaTableAddress);
+        CHECK((DmaTable[0] & 1U) != 0 && (Registers[MSDC_CFG / 4] & MSDC_CFG_PIO) == 0);
+        if (!Slot->CrashdumpMode && (Registers[TEST_COMMAND / 4] & (1U << 13)) != 0) {
             CHECK(PendingWriteBytes > 0 && PendingWriteBytes <= SD_MAX_DATA_BYTES);
             for (ULONG I = 0; I < PendingWriteBytes; ++I) {
                 CHECK(Common[SD_BUFFER_OFFSET + I] == WriteBuffer[1 + I]);
@@ -512,7 +649,17 @@ SdPortWriteRegisterUlong(PVOID Base, ULONG Offset, ULONG Data)
     Registers[Offset / 4] = Data;
 }
 
-void SdPortWait(ULONG Microseconds) { CHECK(Irql <= DISPATCH_LEVEL && !Locked); Now += Microseconds * 10ULL; }
+void
+SdPortWait(ULONG Microseconds)
+{
+    /* dumpsdport's SdPortWait stalls the processor at any IRQL. */
+    CHECK((Irql <= DISPATCH_LEVEL || Slot->CrashdumpMode) && !Locked);
+    Now += Microseconds * 10ULL;
+    if (BusIdleAt != 0 && Now >= BusIdleAt) {
+        Registers[TEST_SDC_STS / 4] &= ~TEST_SDC_CMD_BUSY;
+        BusIdleAt = 0;
+    }
+}
 
 static void
 Tick(ULONG Milliseconds)
@@ -520,8 +667,14 @@ Tick(ULONG Milliseconds)
     Now += Milliseconds * 10000ULL;
     CHECK(Irql == PASSIVE_LEVEL);
     if (Timer || Queued) {
-        Timer = Queued = FALSE;
         Irql = DISPATCH_LEVEL;
+        if (Timer && Slot->PollTimer != NULL) {
+            const LONG Wakes = Slot->PollWakes;
+            Timer = FALSE;
+            HrCallback((PEX_TIMER)&HrToken, HrContext);
+            CHECK(Queued && Slot->PollWakes == Wakes + 1);
+        }
+        Timer = Queued = FALSE;
         TimerDpc(&Slot->Dpc, TimerContext, NULL, NULL);
         Irql = PASSIVE_LEVEL;
     }
@@ -535,6 +688,21 @@ Issue(void)
     Status = Api.IssueRequest(Slot, &Request);
     Irql = PASSIVE_LEVEL;
     return Status;
+}
+
+/* Synchronous failure in SlotIssueRequest must complete via SdPortCompleteRequest
+ * and return STATUS_PENDING so sdport cancels Request->TimeoutTimer cleanly. */
+static BOOLEAN
+IssueRejected(PSDPORT_REQUEST Which, NTSTATUS Expected)
+{
+    const ULONG Before = Completions;
+    NTSTATUS Status;
+    Irql = DISPATCH_LEVEL;
+    Status = Api.IssueRequest(Slot, Which);
+    Irql = PASSIVE_LEVEL;
+    return Status == STATUS_PENDING && Completions == Before + 1 &&
+           Completed == Which && CompletionStatus == Expected &&
+           Slot->ActiveRequest != Which;
 }
 
 static NTSTATUS
@@ -588,20 +756,31 @@ CheckResources(void)
 {
     SDPORT_CAPABILITIES Capabilities;
     UCHAR Count = 0;
-    ULONG WaitsBeforeCardQuery, IoctlBefore;
+    ULONG WaitsBeforeCardQuery, IoctlBefore, MarksBefore;
     CHECK(DriverEntry(&Fdo, NULL) == STATUS_SUCCESS);
-    CHECK(Api.PrivateExtensionSize == sizeof(*Slot) && !Api.CrashdumpSupported);
+    CHECK(Api.PrivateExtensionSize == sizeof(*Slot) && Api.CrashdumpSupported);
     CHECK(Api.GetSlotCount(&Miniport, &Count) == STATUS_SUCCESS && Count == 1);
     Api.GetSlotCapabilities(Slot, &Capabilities);
     CHECK(Capabilities.MaximumOutstandingRequests == 1 && Capabilities.MaximumBlockSize == 512);
-    CHECK(Capabilities.Supported.Voltage33V && !Capabilities.Supported.Voltage18V && !Capabilities.Supported.ScatterGatherDma);
+    CHECK(Capabilities.Supported.Voltage33V && !Capabilities.Supported.Voltage18V &&
+          Capabilities.Supported.ScatterGatherDma && Capabilities.Supported.Address64Bit &&
+          Capabilities.Supported.HighSpeed && Capabilities.Supported.AutoCmd12);
     CHECK(Capabilities.Supported.SaveContext && Api.SaveContext != NULL && Api.RestoreContext != NULL);
     CHECK(Capabilities.Flags.UsePioForRead && Capabilities.Flags.UsePioForWrite);
+    /* One map register's worth of dump descriptor buffer holds the chain of
+     * the largest dump transfer. */
+    CHECK(Capabilities.DmaDescriptorSize == MTK_SD_DUMP_TABLE_BYTES &&
+          Capabilities.PioTransferMaxThreshold <= SD_DUMP_PIO_BYTES);
     CHECK(Api.GetWriteProtectState(Slot));
     CHECK(Initialize(0x11230000, MSDC1_REGISTER_BYTES, FALSE) == STATUS_DEVICE_CONFIGURATION_ERROR);
     CHECK(Initialize(MSDC1_BASE, 0x800, FALSE) == STATUS_DEVICE_CONFIGURATION_ERROR);
-    CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, TRUE) == STATUS_DEVICE_CONFIGURATION_ERROR);
-    CHECK(References == 0 && Allocations == 0);
+    /* A dump slot checks the same window, at HIGH_LEVEL, without ACPI. */
+    MarksBefore = Marks;
+    Irql = HIGH_LEVEL;
+    CHECK(Initialize(0x11230000, MSDC1_REGISTER_BYTES, TRUE) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(Initialize(MSDC1_BASE, 0x800, TRUE) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    Irql = PASSIVE_LEVEL;
+    CHECK(References == 0 && Allocations == 0 && Marks == MarksBefore);
     ShortMap = TRUE;
     CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_INSUFFICIENT_RESOURCES);
     CHECK(Allocations == 0 && Frees == 0 && AdapterPuts == 1 && References == 0);
@@ -664,14 +843,15 @@ CardDetectInterrupt(void)
     Card = FALSE;
     CHECK(!Api.GetCardDetectState(Slot) && Slot->CardRemoved &&
           Api.GetWriteProtectState(Slot));
-    CHECK(Issue() == STATUS_NO_MEDIA_IN_DEVICE);
+    CHECK(IssueRejected(&Request, STATUS_NO_MEDIA_IN_DEVICE));
     Card = TRUE;
     CHECK(Api.GetCardDetectState(Slot) && Slot->CardPresent && Slot->CardRemoved);
-    CHECK(Api.GetWriteProtectState(Slot) && Issue() == STATUS_DEVICE_NOT_READY);
+    CHECK(Api.GetWriteProtectState(Slot) && IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
     CHECK(Waits == WaitsBefore + 3);
     ReadsAfterDetect = MmioReads;
     WritesAfterDetect = MmioWrites;
     WaitsAfterDetect = Waits;
+    Before = Completions;
 
     /* Removal also declines the controller callback without touching MSDC1. */
     Events = Errors = 0xdeadbeefU;
@@ -721,12 +901,21 @@ ControllerInterrupt(void)
     CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
     Registers[MSDC_INT / 4] = 0;
 
-    Registers[MSDC_INTEN / 4] = 0x5U;
-    WritesBefore = MmioWrites;
+    /* While removing, an armed line is still masked (an unclaimed level line
+     * storms), but the slot DPC is not woken. */
+    Registers[MSDC_INTEN / 4] = MTK_SD_COMMAND_IRQ_MASK;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Slot->Removing = TRUE;
-    CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning) && MmioWrites == WritesBefore);
+    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning) && !Queued);
+    CHECK(Registers[MSDC_INTEN / 4] == 0 && Registers[MSDC_INT / 4] == MTK_SD_COMMAND_IRQ_READY);
     Slot->Removing = FALSE;
     Registers[MSDC_INTEN / 4] = 0;
+    Registers[MSDC_INT / 4] = 0;
+    /* With the bus clock closed the ISR never touches MSDC1. */
+    WritesBefore = MmioWrites;
+    Slot->HostClockOpen = FALSE;
+    CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning) && MmioWrites == WritesBefore);
+    Slot->HostClockOpen = TRUE;
     Irql = PASSIVE_LEVEL;
 }
 
@@ -761,13 +950,12 @@ CheckCommands(void)
           !Slot->CardRemoved && Completions == Before);
     UnknownCardState = FALSE;
     CHECK(Api.GetCardDetectState(Slot));
-    Irql = DISPATCH_LEVEL;
-    CHECK(Api.IssueRequest(Slot, &Other) == STATUS_DEVICE_BUSY);
-    Irql = PASSIVE_LEVEL;
+    CHECK(IssueRejected(&Other, STATUS_DEVICE_BUSY));
+    Before = Completions;
     Tick(1);
     CHECK(Completions == Before);
     Registers[TEST_RESPONSE / 4] = 0x1AA;
-    Registers[MSDC_INT / 4] = T70_SD_COMMAND_IRQ_READY;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Tick(1);
     CheckCompletion(Before, STATUS_SUCCESS);
     Api.GetResponse(Slot, &Request.Command, &Response);
@@ -777,27 +965,252 @@ CheckCommands(void)
     Command(7, SdResponseTypeR1B);
     Registers[MSDC_PS / 4] = 0;
     CHECK(Issue() == STATUS_PENDING);
-    Registers[MSDC_INT / 4] = T70_SD_COMMAND_IRQ_READY;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Tick(1);
-    CHECK(Completions == Before && Slot->Command.Phase == T70SdCommandCardBusy);
+    CHECK(Completions == Before && Slot->Command.Phase == MtkSdCommandCardBusy);
     Registers[MSDC_PS / 4] = MSDC_DAT0;
     Tick(1);
     CheckCompletion(Before, STATUS_SUCCESS);
 
     Before = Completions;
     CHECK(Issue() == STATUS_PENDING);
-    Registers[MSDC_INT / 4] = T70_SD_COMMAND_IRQ_READY | T70_SD_COMMAND_IRQ_CRC;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY | MTK_SD_COMMAND_IRQ_CRC;
     Tick(1);
     CheckCompletion(Before, STATUS_CRC_ERROR);
 
     ULONG PreviousCommands = Commands;
+    CHECK(Api.IssueRequest(Slot, NULL) == STATUS_INVALID_PARAMETER);
     Command(24, SdResponseTypeR1);
-    CHECK(Issue() == STATUS_INVALID_PARAMETER);
-    Command(27, SdResponseTypeR1);
-    CHECK(Issue() == STATUS_MEDIA_WRITE_PROTECTED);
+    CHECK(IssueRejected(&Request, STATUS_INVALID_PARAMETER));
+    /* Only the commands that change the card for good are refused. */
+    for (UCHAR Index = 26; Index <= 29; ++Index) {
+        Command(Index, SdResponseTypeR1);
+        Request.Command.Class = SdCommandClassStandard;
+        CHECK(IssueRejected(&Request, STATUS_NOT_SUPPORTED));
+    }
+    CHECK(Commands == PreviousCommands);
+    /* An SDIO write (CMD52, R/W flag set) goes to the card like any other command. */
+    Before = Completions;
     Command(52, SdResponseTypeR5);
     Request.Command.Argument = 1U << 31;
-    CHECK(Issue() == STATUS_MEDIA_WRITE_PROTECTED && Commands == PreviousCommands);
+    CHECK(Issue() == STATUS_PENDING && Commands == PreviousCommands + 1);
+    Registers[TEST_RESPONSE / 4] = 0x1000;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    Registers[TEST_RESPONSE / 4] = 0;
+}
+
+static const SD_NOTE *
+LastNote(void)
+{
+    CHECK(Slot->Record.Count > 0);
+    return &Slot->Record.Notes[(ULONG)(Slot->Record.Count - 1) % SD_NOTE_SLOTS];
+}
+
+/*
+ * 11-30 device run: sdstor's first command, SEND_CID, never reached the slot;
+ * sdport refused it (STATUS_ACCESS_DENIED) because MtkSd.inf gave it no
+ * SdCmdFlags. With the INF table (CMD10 and CMD9 0x19) sdport sends CMD7 0
+ * without a response, CMD10 with the RCA (R2) and CMD7 with the RCA (R1b).
+ * sdstor (SdStorInitializeFdoDevice) reads PRV, OID and MID from bytes 6,
+ * 12-13 and 14 of the R2 buffer, the SDHCI layout of CID bits 127:8. The CID
+ * is that card's: MID fe, OID "42", name "SD", PRV 2.0, MDT 0x1a8. Each
+ * success is noted with its full 32-bit response.
+ */
+static void
+IdentifyInStandby(void)
+{
+    static const ULONG Bank[4] = {0xeb01a877U, 0x20123456U, 0x44000000U, 0xfe343253U};
+    UCHAR Cid[16];
+    ULONG Before = Completions;
+    ULONG I;
+
+    Command(7, SdResponseTypeNone);
+    CHECK(Issue() == STATUS_PENDING);
+    CHECK(Registers[TEST_COMMAND / 4] == 7U && Registers[TEST_ARGUMENT / 4] == 0);
+    Registers[TEST_RESPONSE / 4] = 0xffffffffU;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(LastNote()->Status == 7 && LastNote()->Value == 0);
+
+    Before = Completions;
+    Command(10, SdResponseTypeR2);
+    Request.Command.Argument = 0x00010000U;
+    CHECK(Issue() == STATUS_PENDING);
+    CHECK(Registers[TEST_COMMAND / 4] == (10U | (2U << 7)) && Registers[TEST_ARGUMENT / 4] == 0x00010000U);
+    for (I = 0; I < 4; ++I) {
+        Registers[TEST_RESPONSE / 4 + I] = Bank[I];
+    }
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    RtlFillMemory(Cid, sizeof(Cid), 0xCC);
+    Api.GetResponse(Slot, &Request.Command, Cid);
+    CHECK(Cid[15] == 0 && Cid[14] == 0xfe && Cid[13] == 0x34 && Cid[12] == 0x32);
+    CHECK(Cid[11] == 'S' && Cid[10] == 'D' && Cid[9] == 0 && Cid[8] == 0 && Cid[7] == 0);
+    CHECK(Cid[6] == 0x20 && Cid[2] == 0xeb && Cid[1] == 0x01 && Cid[0] == 0xa8);
+    CHECK(LastNote()->Status == 10 && LastNote()->Value == 0x56eb01a8U);
+
+    Before = Completions;
+    Command(7, SdResponseTypeR1B);
+    Request.Command.Argument = 0x00010000U;
+    CHECK(Issue() == STATUS_PENDING);
+    CHECK(Registers[TEST_COMMAND / 4] == (7U | (7U << 7)) && Registers[TEST_ARGUMENT / 4] == 0x00010000U);
+    for (I = 0; I < 4; ++I) {
+        Registers[TEST_RESPONSE / 4 + I] = 0;
+    }
+    Registers[TEST_RESPONSE / 4] = 0x00000700U;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(LastNote()->Status == 7 && LastNote()->Value == 0x700U);
+
+    /* The full word survives: an R3 OCR keeps busy and CCS (bits 31 and 30). */
+    Before = Completions;
+    Command(41, SdResponseTypeR3);
+    Request.Command.Class = SdCommandClassApp;
+    Request.Command.Argument = 0x40ff8000U;
+    CHECK(Issue() == STATUS_PENDING);
+    Registers[TEST_RESPONSE / 4] = 0xc0ff8000U;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(LastNote()->Status == 41 && LastNote()->Value == 0xc0ff8000U);
+    Registers[TEST_RESPONSE / 4] = 0;
+}
+
+static void
+PrepareErase(UCHAR Index, ULONG Argument, SDPORT_RESPONSE_TYPE Response)
+{
+    Command(Index, Response);
+    Request.Command.Class = SdCommandClassStandard;
+    Request.Command.Argument = Argument;
+}
+
+/* The pending command's response arrives; DAT0 decides whether R1b waits. */
+static void
+AnswerCommand(ULONG Response, NTSTATUS Status)
+{
+    const ULONG Before = Completions;
+    Registers[TEST_RESPONSE / 4] = Response;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Tick(1);
+    CheckCompletion(Before, Status);
+}
+
+static void
+EraseSequence(ULONG First, ULONG Last)
+{
+    PrepareErase(32, First, SdResponseTypeR1);
+    CHECK(Issue() == STATUS_PENDING);
+    CHECK(Registers[TEST_COMMAND / 4] == (32U | (1U << 7)) && Registers[TEST_ARGUMENT / 4] == First);
+    AnswerCommand(0x900, STATUS_SUCCESS);
+    PrepareErase(33, Last, SdResponseTypeR1);
+    CHECK(Issue() == STATUS_PENDING);
+    CHECK(Registers[TEST_COMMAND / 4] == (33U | (1U << 7)) && Registers[TEST_ARGUMENT / 4] == Last);
+    AnswerCommand(0x900, STATUS_SUCCESS);
+    CHECK(Slot->EraseRange == 3 && Slot->EraseStart == First && Slot->EraseEnd == Last);
+}
+
+/*
+ * Erase reaches the card (0.2.8.0 and older refused CMD32/33/38 as write
+ * protected). sdstor.sys never erases an SD card itself: its TRIM flag (FDO
+ * flag 0x10) comes only from an MMC EXT_CSD, so the trim property and the LBP
+ * VPD page say no and SdStorScsiUnMap refuses UNMAP, and sdport completes
+ * SDRF_ERASE_COMMAND without sending a command. CMD32/33/38 come from the
+ * IOCTL_SFFDISK_DEVICE_COMMAND pass-through. CMD38 waits for DAT0 as Linux
+ * does on MSDC, bounded like mmc_sd_erase_timeout.
+ */
+static void
+EraseRange(void)
+{
+    ULONGLONG Issued;
+    ULONG Before;
+
+    /* Eight blocks: 2 s busy bound, so DAT0 may stay low past the 1 s command bound. */
+    EraseSequence(0x1000, 0x1007);
+    PrepareErase(38, 0, SdResponseTypeR1B);
+    Issued = Now;
+    CHECK(Issue() == STATUS_PENDING);
+    CHECK(Registers[TEST_COMMAND / 4] == (38U | (7U << 7)) && Registers[TEST_ARGUMENT / 4] == 0);
+    CHECK(Slot->Deadline == Issued + 20000000ULL);
+    Before = Completions;
+    Registers[MSDC_PS / 4] = 0;
+    Registers[TEST_RESPONSE / 4] = 0x900;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Tick(1);
+    CHECK(Completions == Before && Slot->Command.Phase == MtkSdCommandCardBusy);
+    Tick(1500);
+    CHECK(Completions == Before && Slot->Command.Phase == MtkSdCommandCardBusy);
+    Registers[MSDC_PS / 4] = MSDC_DAT0;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(Slot->EraseRange == 0 && !Slot->Faulted);
+    CHECK(LastNote()->Status == 38 && LastNote()->Value == 0x900U);
+
+    /* One block: at least 1 s. Asked as R1, CMD38 still waits for busy (R1b);
+     * a card that keeps DAT0 low times out and needs a host reset. */
+    EraseSequence(0x2000, 0x2000);
+    PrepareErase(38, 0, SdResponseTypeR1);
+    Issued = Now;
+    CHECK(Issue() == STATUS_PENDING && Registers[TEST_COMMAND / 4] == (38U | (7U << 7)));
+    CHECK(Slot->Deadline == Issued + 10000000ULL);
+    Before = Completions;
+    Registers[MSDC_PS / 4] = 0;
+    Registers[TEST_RESPONSE / 4] = 0x900;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Tick(998);
+    CHECK(Completions == Before && Slot->Command.Phase == MtkSdCommandCardBusy);
+    Tick(2);
+    CheckCompletion(Before, STATUS_IO_TIMEOUT);
+    CHECK(Slot->Faulted && Slot->EraseRange == 0 && LastNote()->Status == (ULONG)STATUS_IO_TIMEOUT);
+    Registers[MSDC_PS / 4] = MSDC_DAT0;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->Faulted);
+
+    /* Discard: 250 ms. A full user area erase without a range: 1 s. */
+    PrepareErase(38, SD_DISCARD_ARG, SdResponseTypeR1B);
+    Issued = Now;
+    CHECK(Issue() == STATUS_PENDING && Slot->Deadline == Issued + 2500000ULL);
+    AnswerCommand(0x900, STATUS_SUCCESS);
+    PrepareErase(38, 2, SdResponseTypeR1B);
+    Issued = Now;
+    CHECK(Issue() == STATUS_PENDING && Slot->Deadline == Issued + 10000000ULL);
+    AnswerCommand(0x900, STATUS_SUCCESS);
+
+    /* The whole 32-bit range: capped at 60 s, sdport's own CMD38 bound. */
+    EraseSequence(0, 0xffffffffU);
+    PrepareErase(38, 0, SdResponseTypeR1B);
+    Issued = Now;
+    CHECK(Issue() == STATUS_PENDING && Slot->Deadline == Issued + 600000000ULL);
+    AnswerCommand(0x900, STATUS_SUCCESS);
+
+    /* Only the card's real write protection refuses an erase: WP_ERASE_SKIP or
+     * WP_VIOLATION in R1. Other R1 errors fail as data errors; the slot stays usable. */
+    EraseSequence(0x3000, 0x3000);
+    PrepareErase(38, 0, SdResponseTypeR1B);
+    CHECK(Issue() == STATUS_PENDING);
+    AnswerCommand(0x900 | SD_R1_WP_ERASE_SKIP, STATUS_MEDIA_WRITE_PROTECTED);
+    CHECK(!Slot->Faulted && Slot->EraseRange == 0);
+    PrepareErase(32, 0x3000, SdResponseTypeR1);
+    CHECK(Issue() == STATUS_PENDING);
+    AnswerCommand(0x900 | SD_R1_WP_VIOLATION, STATUS_MEDIA_WRITE_PROTECTED);
+    CHECK(Slot->EraseRange == 0);
+    PrepareErase(32, 0xfffffff0U, SdResponseTypeR1);
+    CHECK(Issue() == STATUS_PENDING);
+    AnswerCommand(0x900 | (1U << 31), STATUS_DEVICE_DATA_ERROR);
+    CHECK(!Slot->Faulted && Slot->EraseRange == 0);
+
+    /* A removed card reads as write protected and gets no erase. */
+    Card = FALSE;
+    CHECK(!Api.GetCardDetectState(Slot) && Api.GetWriteProtectState(Slot));
+    PrepareErase(32, 0x1000, SdResponseTypeR1);
+    CHECK(IssueRejected(&Request, STATUS_NO_MEDIA_IN_DEVICE));
+    Card = TRUE;
+    CHECK(Api.GetCardDetectState(Slot) && Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    CHECK(!Api.GetWriteProtectState(Slot) && !Slot->Faulted);
+    Registers[TEST_RESPONSE / 4] = 0;
 }
 
 static void
@@ -826,7 +1239,7 @@ BeginRead(USHORT Bytes, USHORT Blocks, BOOLEAN AutoStop)
     PrepareRead(Bytes, Blocks, AutoStop);
     CHECK(Issue() == STATUS_PENDING && Starts == Started);
     Registers[TEST_RESPONSE / 4] = 0;
-    Registers[MSDC_INT / 4] = T70_SD_COMMAND_IRQ_READY;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Tick(1);
     CHECK(Completions == Before + 1 && Starts == Started + 1 && CompletionStatus == STATUS_SUCCESS);
     Request.Type = SdRequestTypeStartTransfer;
@@ -835,13 +1248,195 @@ BeginRead(USHORT Bytes, USHORT Blocks, BOOLEAN AutoStop)
 }
 
 static void
+SetWidthAfterAcmd42(void)
+{
+    const ULONG WidthRequest = (ULONG)SdSetBusWidth << 24;
+    ULONG Before;
+    ULONG CommandsBefore;
+    LONG BusyRecord;
+    const SD_NOTE *Note;
+
+    /* The 12-05 trace ends with ACMD42 completion and bus operation
+     * 0x06000000. First verify that width zero works with an idle host. */
+    CHECK(Bus(SdSetBusWidth, SdBusWidthUndefined) == STATUS_SUCCESS);
+    Command(55, SdResponseTypeR1);
+    Request.Command.Argument = 0x00010000U;
+    Registers[TEST_SDC_STS / 4] = TEST_SDC_CMD_BUSY;
+    Before = Completions;
+    CommandsBefore = Commands;
+    BusyRecord = Slot->Record.Count;
+    CHECK(Issue() == STATUS_PENDING && Commands == CommandsBefore);
+    if (Failure != 0) {
+        return;
+    }
+    Note = &Slot->Record.Notes[BusyRecord % SD_NOTE_SLOTS];
+    CHECK(Note->Status == SD_NOTE_COMMAND_WAIT && Note->Value == 55);
+    Note = &Slot->Record.Notes[(BusyRecord + 1) % SD_NOTE_SLOTS];
+    CHECK(Note->Status == SD_NOTE_REQUEST_BUSY_SDC_STS && Note->Value == TEST_SDC_CMD_BUSY);
+    Tick(1);
+    CHECK(Timer && Commands == CommandsBefore && Completions == Before);
+    Registers[TEST_SDC_STS / 4] = 0;
+    Tick(1);
+    CHECK(Commands == CommandsBefore + 1 && Completions == Before);
+    BusyRecord = Slot->Record.Count;
+    CHECK(IssueRejected(&Other, STATUS_DEVICE_BUSY) && Slot->Record.Count == BusyRecord + 2);
+    Note = &Slot->Record.Notes[BusyRecord % SD_NOTE_SLOTS];
+    CHECK(Note->Status == SD_NOTE_REQUEST_BUSY && Note->Value == SD_BUSY_ACTIVE_REQUEST);
+    AnswerCommand(0x920, STATUS_SUCCESS);
+    Command(42, SdResponseTypeR1);
+    Request.Command.Class = SdCommandClassApp;
+    CHECK(Issue() == STATUS_PENDING);
+    Registers[TEST_SDC_STS / 4] = TEST_SDC_CMD_BUSY;
+    AnswerCommand(0x900, STATUS_SUCCESS);
+    CHECK(Slot->CardPresent && Slot->HostReady && Slot->Power.Settled && Slot->HostClockOpen);
+    CHECK(LastNote()->Status == 42 && (Registers[TEST_SDC_STS / 4] & TEST_SDC_CMD_BUSY) != 0);
+
+    /* Model a command bus that goes idle just after the response. */
+    BusIdleAt = Now + 40;
+    CHECK(Bus(SdSetBusWidth, SdBusWidthUndefined) == STATUS_SUCCESS);
+    CHECK(!BusIdleAt && Slot->BusWidth == 1 &&
+          (Registers[TEST_SDC_CFG / 4] & TEST_SDC_WIDTH_MASK) == 0);
+    CHECK(LastNote()->Status == STATUS_SUCCESS && LastNote()->Value == WidthRequest);
+    if (Failure != 0) {
+        return;
+    }
+
+    Command(55, SdResponseTypeR1);
+    Request.Command.Argument = 0x00010000U;
+    CHECK(Issue() == STATUS_PENDING);
+    AnswerCommand(0x920, STATUS_SUCCESS);
+    PrepareRead(8, 1, TRUE);
+    Request.Command.Index = 51;
+    Request.Command.Class = SdCommandClassApp;
+    CommandsBefore = Commands;
+    Registers[TEST_SDC_STS / 4] = 1U; // SDCBUSY alone blocks the SCR data command.
+    CHECK(Issue() == STATUS_PENDING && Commands == CommandsBefore && Slot->Dma.Phase == MtkSdDmaIdle);
+    Tick(1);
+    CHECK(Commands == CommandsBefore && Slot->Dma.Phase == MtkSdDmaIdle);
+    Registers[TEST_SDC_STS / 4] = 0;
+    Tick(1);
+    CHECK(Commands == CommandsBefore + 1 && (Registers[TEST_COMMAND / 4] & (1U << 28)) == 0);
+    AnswerCommand(0x900, STATUS_SUCCESS);
+    Request.Type = SdRequestTypeStartTransfer;
+    Request.Command.Index = 0;
+    CHECK(Issue() == STATUS_PENDING);
+    Before = Completions;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    for (ULONG Index = 0; Index < 8; ++Index) {
+        CHECK(ReadBuffer[1 + Index] == Index);
+    }
+    CHECK(ReadBuffer[0] == 0xcc && ReadBuffer[9] == 0xcc);
+}
+
+static void
+CheckCommandBusWait(void)
+{
+    ULONG Before, CommandsBefore;
+
+    Command(55, SdResponseTypeR1);
+    CHECK(Issue() == STATUS_PENDING);
+    AnswerCommand(0x120, STATUS_SUCCESS);
+    Command(41, SdResponseTypeR3);
+    Request.Command.Class = SdCommandClassApp;
+    Request.Command.Argument = 0x40ff8000U;
+    Before = Completions;
+    CommandsBefore = Commands;
+    Registers[TEST_SDC_STS / 4] = TEST_SDC_CMD_BUSY;
+    CHECK(Issue() == STATUS_PENDING && Slot->WaitingForBus);
+    Tick(7);
+    CHECK(Commands == CommandsBefore && Completions == Before);
+    Registers[TEST_SDC_STS / 4] = 0;
+    Tick(1);
+    CHECK(!Slot->WaitingForBus && Commands == CommandsBefore + 1 && Completions == Before);
+    AnswerCommand(0xc1ff8000U, STATUS_SUCCESS);
+
+    Command(55, SdResponseTypeR1);
+    Before = Completions;
+    CommandsBefore = Commands;
+    Registers[TEST_SDC_STS / 4] = TEST_SDC_CMD_BUSY;
+    CHECK(Issue() == STATUS_PENDING);
+    Tick(19);
+    CHECK(Slot->WaitingForBus && Completions == Before && Commands == CommandsBefore);
+    Tick(1);
+    CheckCompletion(Before, STATUS_IO_TIMEOUT);
+    CHECK(Slot->Faulted && !Slot->WaitingForBus && Commands == CommandsBefore);
+    Registers[TEST_SDC_STS / 4] = 0;
+    Tick(1);
+    CHECK(Completions == Before + 1 && Commands == CommandsBefore);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+
+    Before = Completions;
+    Registers[TEST_SDC_STS / 4] = TEST_SDC_CMD_BUSY;
+    CHECK(Issue() == STATUS_PENDING);
+    Registers[TEST_SDC_STS / 4] = 0;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    CHECK(Slot->ActiveRequest == NULL && Completions == Before);
+    Tick(21);
+    CHECK(!Slot->WaitingForBus && Completions == Before && Commands == CommandsBefore);
+
+    Before = Completions;
+    Registers[TEST_SDC_STS / 4] = TEST_SDC_CMD_BUSY;
+    CHECK(Issue() == STATUS_PENDING);
+    Card = FALSE;
+    CHECK(!Api.GetCardDetectState(Slot));
+    Tick(1);
+    CheckCompletion(Before, STATUS_NO_MEDIA_IN_DEVICE);
+    CHECK(!Slot->WaitingForBus && Commands == CommandsBefore);
+    Card = TRUE;
+    Registers[TEST_SDC_STS / 4] = 0;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+
+    Registers[TEST_SDC_STS / 4] = MAXULONG;
+    CHECK(IssueRejected(&Request, STATUS_DEVICE_BUSY) && Slot->Faulted && !Slot->WaitingForBus);
+    Registers[TEST_SDC_STS / 4] = 0;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+}
+
+static void
+CheckBusWidthFailures(void)
+{
+    const ULONG Config = Registers[TEST_SDC_CFG / 4];
+    const ULONG CommandsBefore = Commands;
+    const ULONG FourBitRequest = ((ULONG)SdSetBusWidth << 24) | SdBusWidth4Bit;
+
+    CHECK(Bus(SdSetBusWidth, SdBusWidth8Bit) == STATUS_NOT_SUPPORTED && !Slot->Faulted);
+    Registers[TEST_SDC_STS / 4] = TEST_SDC_CMD_BUSY;
+    CHECK(Bus(SdSetBusWidth, SdBusWidth4Bit) == STATUS_IO_DEVICE_ERROR);
+    CHECK(LastNote()->Status == (ULONG)STATUS_IO_DEVICE_ERROR && LastNote()->Value == FourBitRequest);
+    CHECK(Slot->Faulted && Slot->BusWidth == 1 && Registers[TEST_SDC_CFG / 4] == Config);
+    Registers[TEST_SDC_STS / 4] = 0;
+    Command(13, SdResponseTypeR1);
+    CHECK(IssueRejected(&Request, STATUS_DEVICE_NOT_READY) && Commands == CommandsBefore);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->Faulted);
+
+    DropBusWidthWrite = TRUE;
+    CHECK(Bus(SdSetBusWidth, SdBusWidth4Bit) == STATUS_IO_DEVICE_ERROR);
+    DropBusWidthWrite = FALSE;
+    CHECK(Slot->Faulted && Slot->BusWidth == 1 &&
+          (Registers[TEST_SDC_CFG / 4] & TEST_SDC_WIDTH_MASK) == 0);
+    CHECK(IssueRejected(&Request, STATUS_DEVICE_NOT_READY) && Commands == CommandsBefore);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->Faulted);
+    CHECK(Bus(SdSetBusWidth, SdBusWidth4Bit) == STATUS_SUCCESS && Slot->BusWidth == 4 &&
+          (Registers[TEST_SDC_CFG / 4] & TEST_SDC_WIDTH_MASK) == (1U << 16));
+    CHECK(Bus(SdSetBusWidth, SdBusWidth1Bit) == STATUS_SUCCESS && Slot->BusWidth == 1);
+}
+
+static void
 ReadAndStop(void)
 {
     /* Host resets also stop DMA (msdc_reset_hw); count this transfer's stop only. */
     const ULONG StopsBefore = Stops;
+    /* Successful block I/O is counted, not noted: 1 command and 128 blocks. */
+    const LONG NotesBefore = Slot->Record.Count;
+    const LONG RoutineBefore = Slot->Record.Routine;
+    const SD_IO_RECORD IoBefore = Slot->IoRecord;
+    const ULONG IoWritesBefore = SdIoWrites;
     BeginRead(512, 128, TRUE);
+    CHECK(Slot->IoActive && !Slot->IoWrite && Slot->IoIndex == 18 && Slot->IoBlocks == 128);
     const ULONG Before = Completions;
-    Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_COMPLETE;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
     Registers[MSDC_PS / 4] = 0;
     Tick(1);
     CHECK(Completions == Before && ReadBuffer[1] == 0xCC && Stops == StopsBefore + 1);
@@ -863,39 +1458,111 @@ ReadAndStop(void)
         }
     }
     CHECK(ReadBuffer[0] == 0xCC && ReadBuffer[1 + SD_MAX_DATA_BYTES] == 0xCC);
-    CHECK(Slot->Dma.Phase == T70SdDmaIdle && Slot->DataBytes == 0 && !Timer && !Queued);
-    CHECK(Issue() == STATUS_INVALID_PARAMETER);
+    CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && !Timer && !Queued);
+    CHECK(Slot->Record.Count == NotesBefore && Slot->Record.Routine == RoutineBefore + 129);
+    /* MtkSdIo: one read of 128 blocks, 128 block hand-overs, nothing failed,
+     * written by the worker with the card clock and bus width. */
+    CHECK(!Slot->IoActive && Slot->IoRecord.ReadCommands == IoBefore.ReadCommands + 1 &&
+          Slot->IoRecord.ReadBlocks == IoBefore.ReadBlocks + 128 &&
+          Slot->IoRecord.Rounds == IoBefore.Rounds + 128 && Slot->IoRecord.Errors == IoBefore.Errors &&
+          Slot->IoRecord.WriteCommands == IoBefore.WriteCommands && Slot->IoRecord.Passes > IoBefore.Passes &&
+          Slot->IoRecord.MaxIndex == 18);
+    CHECK(SdIoWrites == IoWritesBefore + 1 && LastSdIo.Version == 2 &&
+          LastSdIo.ReadBlocks == Slot->IoRecord.ReadBlocks && LastSdIo.ClockKhz == Slot->CardClockHz / 1000U &&
+          LastSdIo.BusWidth == Slot->BusWidth && LastSdIo.RecordWrites == Slot->IoRecord.RecordWrites);
+    CHECK(IssueRejected(&Request, STATUS_INVALID_PARAMETER));
+}
+
+
+/* Interrupt-driven read: the response phase arms only the command sources,
+ * the ISR masks the line and wakes the DPC without touching the status bits,
+ * the DPC consumes them and arms the data sources, and an idle slot leaves
+ * MSDC_INTEN zero. No poll timer expiry is needed on the way. */
+static void
+InterruptWake(void)
+{
+    ULONG Events, Errors;
+    BOOLEAN Changed, Sdio, Tuning;
+    const LONG IrqBefore = Slot->Interrupts;
+    const LONG WakesBefore = Slot->PollWakes;
+    const ULONG Before = Completions, Started = Starts;
+
+    PrepareRead(512, 8, TRUE);
+    CHECK(Issue() == STATUS_PENDING && Starts == Started);
+    CHECK(Registers[MSDC_INTEN / 4] == MTK_SD_COMMAND_IRQ_MASK && Timer && LastDue == -SD_FALLBACK_100NS);
+    Registers[TEST_RESPONSE / 4] = 0;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Irql = (KIRQL)4;
+    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
+    Irql = PASSIVE_LEVEL;
+    CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning && Queued);
+    CHECK(Registers[MSDC_INTEN / 4] == 0 && Registers[MSDC_INT / 4] == MTK_SD_COMMAND_IRQ_READY);
+    CHECK(Slot->Interrupts == IrqBefore + 1);
+    Timer = FALSE; /* run the woken DPC, not the fallback expiry */
+    Tick(0);
+    CHECK(Completions == Before + 1 && CompletionStatus == STATUS_SUCCESS && Starts == Started + 1);
+    CHECK(Registers[MSDC_INT / 4] == 0 && Slot->Dma.Phase == MtkSdDmaRunning);
+    CHECK(Registers[MSDC_INTEN / 4] == (MTK_SD_DMA_IRQ_MASK | MSDC_AUTO_STOP_MASK) &&
+          LastDue == -SD_FALLBACK_100NS);
+    Request.Type = SdRequestTypeStartTransfer;
+    Request.Command.Index = 0;
+    CHECK(Issue() == STATUS_PENDING);
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE | MSDC_AUTO_STOP_OK;
+    Registers[MSDC_PS / 4] = MSDC_DAT0;
+    Irql = (KIRQL)4;
+    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
+    Irql = PASSIVE_LEVEL;
+    CHECK(Queued && Registers[MSDC_INTEN / 4] == 0 && Slot->Interrupts == IrqBefore + 2);
+    Timer = FALSE;
+    Tick(0);
+    for (USHORT Block = 0; Block < 8; ++Block) {
+        CHECK(Completions == Before + 2 + Block);
+        CHECK(CompletionStatus == (Block == 7 ? STATUS_SUCCESS : STATUS_MORE_PROCESSING_REQUIRED));
+        for (USHORT I = 0; I < 512; ++I) {
+            CHECK(ReadBuffer[1 + Block * 512 + I] == (UCHAR)(Block + I));
+        }
+        if (Block != 7) {
+            CHECK(Issue() == STATUS_PENDING);
+            Tick(0);
+        }
+    }
+    CHECK(Registers[MSDC_INT / 4] == 0 && Registers[MSDC_INTEN / 4] == 0);
+    CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && !Timer && !Queued);
+    CHECK(Slot->PollWakes == WakesBefore);
 }
 
 static void
 ReadErrors(void)
 {
-    ULONG Before = Completions;
+    const ULONG ErrorsBefore = Slot->IoRecord.Errors;
+    ULONG Before;
     PrepareRead(512, 1, FALSE);
     Request.Command.TransferDirection = SdTransferDirectionWrite;
-    CHECK(Issue() == STATUS_INVALID_PARAMETER && Completions == Before);
+    CHECK(IssueRejected(&Request, STATUS_INVALID_PARAMETER));
     PrepareRead(512, 1, FALSE);
     Request.Command.Length = 511;
-    CHECK(Issue() == STATUS_INVALID_BUFFER_SIZE && Completions == Before);
+    CHECK(IssueRejected(&Request, STATUS_INVALID_BUFFER_SIZE));
 
     BeginRead(8, 1, FALSE);
     Before = Completions;
-    Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_COMPLETE;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
     Tick(1);
     CheckCompletion(Before, STATUS_SUCCESS);
     CHECK(ReadBuffer[0] == 0xCC && ReadBuffer[1] == 0 && ReadBuffer[8] == 7 && ReadBuffer[9] == 0xCC);
 
     BeginRead(512, 1, FALSE);
     Before = Completions;
-    Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_COMPLETE | T70_SD_DMA_IRQ_CRC;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE | MTK_SD_DMA_IRQ_CRC;
     Tick(1);
     CheckCompletion(Before, STATUS_CRC_ERROR);
     CHECK(ReadBuffer[1] == 0xCC && Slot->Faulted);
+    /* A failed transfer is always noted, with its status. */
+    CHECK(LastNote()->Status == (ULONG)STATUS_CRC_ERROR);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 
     BeginRead(512, 2, TRUE);
     Before = Completions;
-    Registers[MSDC_INT / 4] = MSDC_AUTO_STOP_OK | T70_SD_DMA_IRQ_COMPLETE;
+    Registers[MSDC_INT / 4] = MSDC_AUTO_STOP_OK | MTK_SD_DMA_IRQ_COMPLETE;
     Registers[SDC_ACMD_RESP / 4] = 1U << 22;
     Tick(1);
     CheckCompletion(Before, STATUS_DEVICE_DATA_ERROR);
@@ -908,7 +1575,7 @@ ReadErrors(void)
     CHECK(!Api.GetCardDetectState(Slot));
     Card = TRUE;
     CHECK(Api.GetCardDetectState(Slot));
-    Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_COMPLETE;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
     Tick(0);
     CheckCompletion(Before, STATUS_NO_MEDIA_IN_DEVICE);
     CHECK(ReadBuffer[1] == 0xCC && Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
@@ -918,14 +1585,14 @@ ReadErrors(void)
     BeginRead(8, 1, TRUE);
     CHECK((Registers[TEST_COMMAND / 4] & (1U << 28)) == 0 && !Slot->AutoStop && !Slot->WaitDat0);
     Before = Completions;
-    Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_COMPLETE;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
     Tick(1);
     CheckCompletion(Before, STATUS_SUCCESS);
     CHECK(ReadBuffer[1] == 0 && ReadBuffer[8] == 7 && ReadBuffer[9] == 0xCC);
     PrepareRead(512, 1, FALSE);
     Request.Command.TransferType = SdTransferTypeMultiBlock;
     Request.Command.UseAutoCmd12 = TRUE;
-    CHECK(Issue() == STATUS_INVALID_PARAMETER && Completions == Before + 1);
+    CHECK(IssueRejected(&Request, STATUS_INVALID_PARAMETER));
 
     /* SdhostSetBusWidthSd before the SCR is read: width 0 means 1-bit. */
     CHECK(Bus(SdSetBusWidth, SdBusWidth4Bit) == STATUS_SUCCESS && Slot->BusWidth == 4 &&
@@ -933,6 +1600,8 @@ ReadErrors(void)
     CHECK(Bus(SdSetBusWidth, SdBusWidthUndefined) == STATUS_SUCCESS && Slot->BusWidth == 1 &&
           (Registers[TEST_SDC_CFG / 4] & (3U << 16)) == 0);
     CHECK(Bus(SdSetBusWidth, SdBusWidth8Bit) == STATUS_NOT_SUPPORTED && Slot->BusWidth == 1);
+    /* Failed transfers count in MtkSdIo. */
+    CHECK(Slot->IoRecord.Errors > ErrorsBefore && !Slot->IoActive);
 }
 
 static void
@@ -968,10 +1637,10 @@ AcceptWriteCommand(void)
           ((Multi ? 0x02003099U : 0x02002898U) |
            (Request.Command.UseAutoCmd12 ? 1U << 28 : 0)));
     Registers[TEST_RESPONSE / 4] = 0;
-    Registers[MSDC_INT / 4] = T70_SD_COMMAND_IRQ_READY;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Tick(1);
     CheckCompletion(Prior, STATUS_SUCCESS);
-    CHECK(Slot->Dma.Phase == T70SdDmaArmed && Starts == Started);
+    CHECK(Slot->Dma.Phase == MtkSdDmaArmed && Starts == Started);
     CHECK(Common[SD_BUFFER_OFFSET] == 0xCC);
     Request.Type = SdRequestTypeStartTransfer;
     Request.Command.Index = 0;
@@ -984,26 +1653,27 @@ StartAcceptedWrite(void)
     const ULONG Started = Starts;
     PendingWriteBytes = Request.Command.Length;
     CHECK(Issue() == STATUS_PENDING && Starts == Started + 1 && !PendingWriteBytes);
-    CHECK(Slot->Dma.Phase == T70SdDmaRunning);
+    CHECK(Slot->Dma.Phase == MtkSdDmaRunning);
 }
 
 static void
 WriteAndStop(void)
 {
+    const SD_IO_RECORD IoBefore = Slot->IoRecord;
     for (USHORT Blocks = 1; Blocks <= 128; Blocks += 127) {
         const BOOLEAN Multi = Blocks > 1;
         PrepareWrite(Blocks, Multi);
         AcceptWriteCommand();
         const ULONG Started = Starts;
         Request.Command.Length--;
-        CHECK(Issue() == STATUS_INVALID_PARAMETER && Starts == Started);
+        CHECK(IssueRejected(&Request, STATUS_INVALID_PARAMETER) && Starts == Started);
         Request.Command.Length++;
         StartAcceptedWrite();
         const ULONG Before = Completions;
         Registers[MSDC_PS / 4] = 0;
-        Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_COMPLETE;
+        Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
         Tick(1);
-        CHECK(Completions == Before && Slot->Dma.Phase == T70SdDmaIdle);
+        CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaIdle);
         if (Multi) {
             Registers[MSDC_INT / 4] = MSDC_AUTO_STOP_OK;
             Tick(1);
@@ -1021,19 +1691,79 @@ WriteAndStop(void)
     StartAcceptedWrite();
     ULONG Before = Completions;
     Registers[MSDC_PS / 4] = 0;
-    Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_COMPLETE;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
     Tick(1);
     CheckCompletion(Before, STATUS_SUCCESS);
 
     Before = Completions;
     Command(12, SdResponseTypeR1B);
     CHECK(Issue() == STATUS_PENDING);
-    Registers[MSDC_INT / 4] = T70_SD_COMMAND_IRQ_READY;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Tick(1);
     CHECK(Completions == Before);
     Registers[MSDC_PS / 4] = MSDC_DAT0;
     Tick(1);
     CheckCompletion(Before, STATUS_SUCCESS);
+    /* Three writes (1, 128 and 2 blocks; the last stopped by CMD12, which
+     * is no transfer of its own) in MtkSdIo. */
+    CHECK(!Slot->IoActive && Slot->IoRecord.WriteCommands == IoBefore.WriteCommands + 3 &&
+          Slot->IoRecord.WriteBlocks == IoBefore.WriteBlocks + 131 &&
+          Slot->IoRecord.ReadCommands == IoBefore.ReadCommands && Slot->IoRecord.Errors == IoBefore.Errors);
+}
+
+static void
+LargeTransfers(void)
+{
+    const USHORT BlockCounts[] = {1024, (USHORT)(SD_MAX_DATA_BYTES / 512U)};
+    for (size_t Case = 0; Case < sizeof(BlockCounts) / sizeof(BlockCounts[0]); ++Case) {
+        const USHORT Blocks = BlockCounts[Case];
+        const ULONG TotalBytes = 512U * Blocks;
+
+        /* Multi-block read (> 64 KiB, up to 1 MiB) */
+        BeginRead(512, Blocks, TRUE);
+        CHECK(Slot->IoActive && !Slot->IoWrite && Slot->IoIndex == 18 && Slot->IoBlocks == Blocks);
+        ULONG Before = Completions;
+        Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE | MSDC_AUTO_STOP_OK;
+        Registers[MSDC_PS / 4] = MSDC_DAT0;
+        Tick(1);
+        for (USHORT Block = 0; Block < Blocks; ++Block) {
+            CHECK(Completions == Before + Block + 1);
+            CHECK(CompletionStatus == (Block == Blocks - 1 ? STATUS_SUCCESS : STATUS_MORE_PROCESSING_REQUIRED));
+            CHECK(Request.Command.BlockCount == Blocks - 1 - Block);
+            CHECK(ReadBuffer[1 + (ULONG)Block * 512U] == (UCHAR)Block &&
+                  ReadBuffer[1 + (ULONG)Block * 512U + 511U] == (UCHAR)(Block + 511U));
+            if (Block != Blocks - 1) {
+                CHECK(Issue() == STATUS_PENDING);
+                Tick(0);
+            }
+        }
+        CHECK(ReadBuffer[0] == 0xCC && ReadBuffer[1 + TotalBytes] == 0xCC);
+        CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0);
+
+        /* Multi-block write (> 64 KiB, up to 1 MiB) */
+        PrepareWrite(Blocks, TRUE);
+        AcceptWriteCommand();
+        StartAcceptedWrite();
+        Before = Completions;
+        Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE | MSDC_AUTO_STOP_OK;
+        Registers[MSDC_PS / 4] = MSDC_DAT0;
+        Tick(1);
+        CheckCompletion(Before, STATUS_SUCCESS);
+        CHECK(Request.Command.BlockCount == 0 && Slot->DataBytes == 0);
+        CHECK(Request.Command.DataBuffer == WriteBuffer + 1 + TotalBytes - 512U);
+    }
+
+    /* Requests exceeding SD_MAX_DATA_BYTES complete via SdPortCompleteRequest. */
+    Command(18, SdResponseTypeR1);
+    Request.Type = SdRequestTypeCommandWithTransfer;
+    Request.Command.TransferType = SdTransferTypeMultiBlock;
+    Request.Command.TransferMethod = SdTransferMethodPio;
+    Request.Command.TransferDirection = SdTransferDirectionRead;
+    Request.Command.BlockSize = 512;
+    Request.Command.BlockCount = (USHORT)(SD_MAX_DATA_BYTES / 512U + 1U);
+    Request.Command.Length = SD_MAX_DATA_BYTES + 512U;
+    Request.Command.UseAutoCmd12 = TRUE;
+    CHECK(IssueRejected(&Request, STATUS_INVALID_BUFFER_SIZE));
 }
 
 static void
@@ -1045,16 +1775,16 @@ WriteErrors(void)
     PrepareWrite(1, FALSE);
     CHECK(Issue() == STATUS_PENDING);
     Registers[TEST_RESPONSE / 4] = SD_R1_WP_VIOLATION;
-    Registers[MSDC_INT / 4] = T70_SD_COMMAND_IRQ_READY;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Tick(1);
     CheckCompletion(Before, STATUS_MEDIA_WRITE_PROTECTED);
-    CHECK(Starts == Started && Slot->Dma.Phase == T70SdDmaIdle);
+    CHECK(Starts == Started && Slot->Dma.Phase == MtkSdDmaIdle);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 
     PrepareWrite(1, FALSE);
     AcceptWriteCommand();
     Before = Completions;
-    Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_TIMEOUT;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_TIMEOUT;
     CHECK(Issue() == STATUS_PENDING && Starts == Started);
     Tick(0);
     CheckCompletion(Before, STATUS_IO_TIMEOUT);
@@ -1067,17 +1797,17 @@ WriteErrors(void)
     CHECK(!Api.GetCardDetectState(Slot) && Api.GetWriteProtectState(Slot));
     Card = TRUE;
     CHECK(Api.GetCardDetectState(Slot));
-    CHECK(Issue() == STATUS_DEVICE_NOT_READY && Starts == Started);
+    CHECK(IssueRejected(&Request, STATUS_DEVICE_NOT_READY) && Starts == Started);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Api.GetWriteProtectState(Slot));
 
     PrepareWrite(1, FALSE);
     AcceptWriteCommand();
     StartAcceptedWrite();
     Before = Completions;
-    Registers[MSDC_INT / 4] = T70_SD_DMA_IRQ_CRC | T70_SD_DMA_IRQ_COMPLETE;
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_CRC | MTK_SD_DMA_IRQ_COMPLETE;
     Tick(1);
     CheckCompletion(Before, STATUS_CRC_ERROR);
-    CHECK(Slot->Dma.Phase == T70SdDmaIdle && Slot->Faulted && Request.Command.BlockCount == 1);
+    CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->Faulted && Request.Command.BlockCount == 1);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 }
 
@@ -1113,7 +1843,8 @@ PowerTransitions(void)
     ULONG RegisterWrites = MmioWrites;
     Transition(Api.SaveContext);
     Command(13, SdResponseTypeR1);
-    CHECK(Issue() == STATUS_DEVICE_NOT_READY && Completions == Before && MmioWrites == RegisterWrites);
+    CHECK(IssueRejected(&Request, STATUS_DEVICE_NOT_READY) && MmioWrites == RegisterWrites);
+    Before = Completions;
     CHECK(Bus(SdSetClock, 400) == STATUS_DEVICE_NOT_READY);
 
     /* Model lost host registers with the board clocks, pads and rail retained. */
@@ -1133,7 +1864,7 @@ PowerTransitions(void)
     Transition(Api.RestoreContext);
     CHECK(MmioWrites == RegisterWrites);
     CHECK(Issue() == STATUS_PENDING);
-    Registers[MSDC_INT / 4] = T70_SD_COMMAND_IRQ_READY;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Tick(1);
     CheckCompletion(Before, STATUS_SUCCESS);
 
@@ -1141,7 +1872,7 @@ PowerTransitions(void)
     Source = FALSE;
     RegisterWrites = MmioWrites;
     Transition(Api.RestoreContext);
-    CHECK(Slot->ResumeFailed && MmioWrites == RegisterWrites && Issue() == STATUS_DEVICE_NOT_READY);
+    CHECK(Slot->ResumeFailed && MmioWrites == RegisterWrites && IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
     MethodFault = 1;
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_IO_DEVICE_ERROR && Slot->ResumeFailed);
     MethodFault = 0;
@@ -1160,7 +1891,7 @@ PowerTransitions(void)
     MmioUnavailable = TRUE;
     RegisterWrites = MmioWrites;
     Transition(Api.RestoreContext);
-    CHECK(Slot->ResumeFailed && MmioWrites == RegisterWrites && Issue() == STATUS_DEVICE_NOT_READY);
+    CHECK(Slot->ResumeFailed && MmioWrites == RegisterWrites && IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
     MmioUnavailable = FALSE;
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 
@@ -1171,7 +1902,7 @@ PowerTransitions(void)
     CHECK(Api.GetCardDetectState(Slot));
     RegisterWrites = MmioWrites;
     Transition(Api.RestoreContext);
-    CHECK(Slot->ResumeFailed && Issue() == STATUS_DEVICE_NOT_READY && MmioWrites == RegisterWrites);
+    CHECK(Slot->ResumeFailed && IssueRejected(&Request, STATUS_DEVICE_NOT_READY) && MmioWrites == RegisterWrites);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 
     /* A clock flag inconsistent with the programmed rate or a busy card
@@ -1185,7 +1916,7 @@ PowerTransitions(void)
         RegisterWrites = MmioWrites;
         Transition(Api.SaveContext);
         Transition(Api.RestoreContext);
-        CHECK(Slot->ResumeFailed && MmioWrites == RegisterWrites && Issue() == STATUS_DEVICE_NOT_READY);
+        CHECK(Slot->ResumeFailed && MmioWrites == RegisterWrites && IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
         Registers[MSDC_PS / 4] = MSDC_DAT0;
         CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->ResumeFailed);
     }
@@ -1193,7 +1924,7 @@ PowerTransitions(void)
     SaveDuringReset = TRUE;
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !SaveDuringReset);
     Transition(Api.RestoreContext);
-    CHECK(Slot->ResumeFailed && Issue() == STATUS_DEVICE_NOT_READY);
+    CHECK(Slot->ResumeFailed && IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->ResumeFailed);
 
     Before = Completions;
@@ -1211,7 +1942,7 @@ PowerTransitions(void)
     Transition(Api.SaveContext);
     Tick(0);
     CheckCompletion(Before, STATUS_DEVICE_POWER_FAILURE);
-    CHECK(ReadBuffer[1] == 0xCC && Slot->Dma.Phase == T70SdDmaDraining && Frees == 1 && Source);
+    CHECK(ReadBuffer[1] == 0xCC && Slot->Dma.Phase == MtkSdDmaDraining && Frees == 1 && Source);
     Transition(Api.RestoreContext);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_IO_TIMEOUT && Slot->ResumeFailed && Frees == 1);
     StopStuck = FALSE;
@@ -1220,9 +1951,11 @@ PowerTransitions(void)
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->ResumeFailed);
 
     Transition(Api.SaveContext);
-    CHECK(Bus(SdSetClock, 0) == STATUS_SUCCESS && !Source);
+    /* The source stays open for the dump path; only the card clock stops. */
+    CHECK(Bus(SdSetClock, 0) == STATUS_SUCCESS && Source && Hclk);
+    CHECK((Registers[MSDC_CFG / 4] & MSDC_CARD_CLOCK) == 0);
     Transition(Api.RestoreContext);
-    CHECK(!Source && !Slot->ResumeFailed && Slot->CardClockHz == 0);
+    CHECK(Source && !Slot->ResumeFailed && Slot->CardClockHz == 0);
     CHECK(Bus(SdSetClock, 25000) == STATUS_SUCCESS);
 
     Transition(Api.SaveContext);
@@ -1234,6 +1967,51 @@ PowerTransitions(void)
 }
 
 static void
+ResetAfterCardRemoval(void)
+{
+    ULONG Before = Completions;
+    Command(13, SdResponseTypeR1);
+    CHECK(Issue() == STATUS_PENDING);
+    Card = FALSE;
+    UnknownCardState = TRUE;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && Slot->CardPresent);
+    CHECK(Slot->ActiveRequest == NULL && Completions == Before);
+
+    UnknownCardState = FALSE;
+    Before = Completions;
+    Command(13, SdResponseTypeR1);
+    CHECK(Issue() == STATUS_PENDING);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    CHECK(Slot->ActiveRequest == NULL && Completions == Before);
+    CHECK(!Slot->CardPresent && Slot->CardRemoved && Api.GetWriteProtectState(Slot));
+    CHECK(IssueRejected(&Request, STATUS_NO_MEDIA_IN_DEVICE));
+    Tick(0);
+    CHECK(Completions == Before + 1);
+
+    Card = TRUE;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    BeginRead(512, 1, FALSE);
+    Before = Completions;
+    ULONG FreesBeforeReset = Frees;
+    Card = FALSE;
+    StopStuck = TRUE;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_IO_TIMEOUT);
+    CHECK(Slot->ActiveRequest == NULL && Completions == Before);
+    CHECK(!Slot->CardPresent && Slot->CardRemoved && Api.GetWriteProtectState(Slot));
+    CHECK(Slot->Dma.Phase == MtkSdDmaDraining && Frees == FreesBeforeReset);
+    CHECK(IssueRejected(&Request, STATUS_NO_MEDIA_IN_DEVICE));
+    Tick(0);
+    CHECK(Completions == Before + 1 && Frees == FreesBeforeReset);
+
+    StopStuck = FALSE;
+    Registers[TEST_DMA_CONTROL / 4] &= ~2U;
+    Registers[MSDC_DMA_CFG / 4] &= ~1U;
+    Card = TRUE;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    CHECK(Slot->CardPresent && !Slot->CardRemoved && !Api.GetWriteProtectState(Slot));
+}
+
+static void
 TimeoutAndRemoval(void)
 {
     ULONG Before = Completions;
@@ -1241,7 +2019,7 @@ TimeoutAndRemoval(void)
     CHECK(Issue() == STATUS_PENDING);
     Tick(1000);
     CheckCompletion(Before, STATUS_IO_TIMEOUT);
-    CHECK(Issue() == STATUS_DEVICE_NOT_READY && Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    CHECK(IssueRejected(&Request, STATUS_DEVICE_NOT_READY) && Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 
     /*
      * Removal while the host is in D0: SDPORT keeps GPIO7 disarmed, so the
@@ -1256,7 +2034,7 @@ TimeoutAndRemoval(void)
     CheckCompletion(Before, STATUS_IO_TIMEOUT);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
     CHECK(!Slot->CardPresent && Slot->CardRemoved && Api.GetWriteProtectState(Slot));
-    CHECK(Issue() == STATUS_NO_MEDIA_IN_DEVICE && Completions == Before + 1);
+    CHECK(IssueRejected(&Request, STATUS_NO_MEDIA_IN_DEVICE));
     Card = TRUE;
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
     CHECK(Slot->CardPresent && !Slot->CardRemoved && !Api.GetWriteProtectState(Slot));
@@ -1264,8 +2042,8 @@ TimeoutAndRemoval(void)
     BeginRead(512, 1, FALSE);
     Before = Completions;
     StopStuck = TRUE;
-    Tick(2000);
-    CHECK(Completions == Before && Timer && Slot->Dma.Phase == T70SdDmaDraining);
+    Tick((ULONG)(SD_DATA_TIMEOUT_100NS / 10000ULL));
+    CHECK(Completions == Before && Timer && Slot->Dma.Phase == MtkSdDmaDraining);
     Tick(10);
     CheckCompletion(Before, STATUS_IO_TIMEOUT);
     CHECK(ReadBuffer[1] == 0xCC && !Timer && Frees == 1);
@@ -1282,22 +2060,22 @@ TimeoutAndRemoval(void)
     StopStuck = TRUE;
     CHECK(Bus(SdSetPower, FALSE) == STATUS_IO_TIMEOUT);
     CHECK(Now - QuiesceStarted >= (ULONGLONG)SD_DMA_QUIESCE_TIMEOUT_US * 10U &&
-          Slot->Dma.Phase == T70SdDmaDraining && Frees == FreesBeforeQuiesce);
-    CheckCompletion(Before, STATUS_CANCELLED);
+          Slot->Dma.Phase == MtkSdDmaDraining && Frees == FreesBeforeQuiesce);
+    CHECK(Slot->ActiveRequest == NULL && Completions == Before);
     StopStuck = FALSE;
     Registers[TEST_DMA_CONTROL / 4] &= ~2U;
     Registers[MSDC_DMA_CFG / 4] &= ~1U;
     CHECK(Bus(SdSetPower, FALSE) == STATUS_SUCCESS);
-    CHECK(!Slot->Power.Settled && ReadBuffer[1] == 0xCC && Hclk && !Source);
+    CHECK(!Slot->Power.Settled && ReadBuffer[1] == 0xCC && Hclk && Source);
     CHECK(Bus(SdSetPower, TRUE) == STATUS_SUCCESS);
 
     BeginRead(512, 1, FALSE);
     Before = Completions;
     Api.Cleanup(&Miniport);
-    CheckCompletion(Before, STATUS_DEVICE_REMOVED);
+    CHECK(Slot->ActiveRequest == NULL && Completions == Before);
     CHECK(!Slot->Power.Settled && !Hclk && !Source && Frees == 2 && AdapterPuts == 3 && References == 0);
     Api.Cleanup(&Miniport);
-    CHECK(Frees == 2 && AdapterPuts == 3 && References == 0 && Completions == Before + 1);
+    CHECK(Frees == 2 && AdapterPuts == 3 && References == 0 && Completions == Before);
 
     CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_SUCCESS);
     CHECK(Bus(SdSetClock, 400) == STATUS_SUCCESS && Bus(SdSetPower, TRUE) == STATUS_SUCCESS);
@@ -1307,9 +2085,349 @@ TimeoutAndRemoval(void)
     Transition(Api.SaveContext);
     CHECK(Queued && !Timer && Completions == Before);
     Api.Cleanup(&Miniport);
-    CheckCompletion(Before, STATUS_DEVICE_REMOVED);
+    CHECK(Slot->ActiveRequest == NULL && Completions == Before);
     CHECK(Slot->Power.Settled && Hclk && Source && References == 0);
     CHECK(Frees == 2 && AdapterPuts == 3 && ReadBuffer[1] == 0xCC && !Timer && !Queued);
+}
+
+/*
+ * Crash dump and hibernation. dumpsdport gives the dump copy a zeroed private
+ * extension and polls it at HIGH_LEVEL with interrupts off: Interrupt about
+ * every microsecond until it reports events, then RequestDpc, until the
+ * request needs no more events. Past its deadline it calls RequestDpc with
+ * SDPORT_EVENT_ERROR. DumpHook plays the controller while it polls.
+ */
+static DECLSPEC_ALIGN(16) UCHAR DumpStorage[sizeof(MTK_SD_SLOT)];
+static DECLSPEC_ALIGN(16) UCHAR DumpDescriptors[MTK_SD_DUMP_TABLE_BYTES];
+#define TEST_DUMP_TABLE 0x40000000U
+#define TEST_DUMP_ELEMENTS 17U
+static void (*DumpHook)(ULONG Us);
+static ULONG DumpHookAt, DumpHookEvents, DumpHookRx;
+static union {
+    SCATTER_GATHER_LIST List;
+    UCHAR Bytes[sizeof(SCATTER_GATHER_LIST) + TEST_DUMP_ELEMENTS * sizeof(SCATTER_GATHER_ELEMENT)];
+} DumpSg;
+
+static void
+RaiseAt(ULONG Us)
+{
+    if (Us == DumpHookAt) {
+        Registers[MSDC_INT / 4] |= DumpHookEvents;
+        if (DumpHookRx != 0) {
+            FifoRxBytes = DumpHookRx;
+        }
+    }
+}
+
+static NTSTATUS
+DumpPoll(PSDPORT_REQUEST Which, ULONG LimitUs)
+{
+    ULONG Events, Errors;
+    BOOLEAN Changed, Sdio, Tuning;
+
+    for (ULONG Us = 0; Which->RequiredEvents != 0; ++Us) {
+        if (Us >= LimitUs) {
+            Api.RequestDpc(Slot, Which, SDPORT_EVENT_ERROR, 0x11);
+            return STATUS_IO_TIMEOUT;
+        }
+        if (DumpHook != NULL) {
+            DumpHook(Us);
+        }
+        Events = Errors = 0xdeadbeefU;
+        Changed = Sdio = Tuning = TRUE;
+        if (Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning)) {
+            CHECK(Errors == 0 && !Changed && !Sdio && !Tuning && (Events & 0x80fbU) != 0);
+            Api.RequestDpc(Slot, Which, Events & 0x80fbU, Errors);
+        } else {
+            CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning);
+        }
+        CHECK(Irql == HIGH_LEVEL && !Locked && Registers[MSDC_INTEN / 4] == 0);
+        Now += 10;
+    }
+    return Which->Status;
+}
+
+static BOOLEAN
+SameBytes(const UCHAR *A, const UCHAR *B, ULONG Bytes)
+{
+    for (ULONG I = 0; I < Bytes; ++I) {
+        if (A[I] != B[I]) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static NTSTATUS
+DumpIssue(void)
+{
+    CHECK(Irql == HIGH_LEVEL);
+    return Api.IssueRequest(Slot, &Request);
+}
+
+static void
+DumpPio(UCHAR Index, USHORT Bytes, ULONG FirstRx)
+{
+    Command(Index, SdResponseTypeR1);
+    Request.Type = SdRequestTypeCommandWithTransfer;
+    Request.Command.Class = Index == 51 ? SdCommandClassApp : SdCommandClassStandard;
+    Request.Command.TransferType = SdTransferTypeSingleBlock;
+    Request.Command.TransferMethod = SdTransferMethodPio;
+    Request.Command.TransferDirection = SdTransferDirectionRead;
+    Request.Command.BlockSize = Bytes;
+    Request.Command.BlockCount = 1;
+    Request.Command.DataBuffer = ReadBuffer + 1;
+    RtlFillMemory(ReadBuffer, sizeof(ReadBuffer), 0xCC);
+    for (ULONG I = 0; I < Bytes; ++I) {
+        FifoRx[I] = (UCHAR)(0x40U + I * 3U);
+    }
+    FifoRxBytes = FirstRx;
+    FifoRxRead = 0;
+}
+
+static void
+DumpSgTransfer(BOOLEAN Write)
+{
+    PSCATTER_GATHER_ELEMENT Element = DumpSg.List.Elements;
+    ULONG Bytes = 0;
+
+    Command(Write ? 25 : 18, SdResponseTypeR1);
+    Request.Type = SdRequestTypeCommandWithTransfer;
+    Request.Command.Class = SdCommandClassStandard;
+    Request.Command.TransferType = SdTransferTypeMultiBlock;
+    Request.Command.TransferMethod = SdTransferMethodSgDma;
+    Request.Command.TransferDirection = Write ? SdTransferDirectionWrite : SdTransferDirectionRead;
+    Request.Command.BlockSize = 512;
+    Request.Command.BlockCount = (USHORT)(MTK_SD_DUMP_BYTES / 512U);
+    Request.Command.Length = MTK_SD_DUMP_BYTES;
+    Request.Command.Argument = 0x1000;
+    Request.Command.UseAutoCmd12 = TRUE;
+    Request.Command.ScatterGatherList = &DumpSg.List;
+    Request.Command.DmaVirtualAddress = DumpDescriptors;
+    Request.Command.DmaPhysicalAddress.QuadPart = TEST_DUMP_TABLE;
+    /* 64 KiB from the middle of a page: 17 pages, none adjacent. */
+    DumpSg.List.NumberOfElements = TEST_DUMP_ELEMENTS;
+    for (ULONG I = 0; I < TEST_DUMP_ELEMENTS; ++I) {
+        Element[I].Address.QuadPart = 0x81000000LL + (LONGLONG)I * 0x3000LL + (I == 0 ? 0x200 : 0);
+        Element[I].Length = I == 0 ? 0xE00U : I == TEST_DUMP_ELEMENTS - 1 ? 0x200U : 0x1000U;
+        Bytes += Element[I].Length;
+    }
+    CHECK(Bytes == MTK_SD_DUMP_BYTES);
+    RtlFillMemory(DumpDescriptors, sizeof(DumpDescriptors), 0x5A);
+}
+
+static void
+CheckDumpChain(void)
+{
+    const PSCATTER_GATHER_ELEMENT Element = DumpSg.List.Elements;
+    const ULONG First = 2U * MTK_SD_DMA_GPD_BYTES;
+
+    CHECK((DumpDescriptors[0] & 1U) != 0 && Registers[TEST_DMA_ADDRESS / 4] == TEST_DUMP_TABLE);
+    for (ULONG I = 0; I < TEST_DUMP_ELEMENTS; ++I) {
+        const UCHAR *Bd = DumpDescriptors + First + I * MTK_SD_DMA_BD_BYTES;
+        const ULONG Address = (ULONG)Bd[8] | ((ULONG)Bd[9] << 8) | ((ULONG)Bd[10] << 16) | ((ULONG)Bd[11] << 24);
+        const ULONG Length = (ULONG)Bd[12] | ((ULONG)Bd[13] << 8) | ((ULONG)Bd[14] << 16) | ((ULONG)Bd[15] << 24);
+        CHECK(Address == Element[I].Address.LowPart && Length == Element[I].Length);
+        CHECK(((Bd[0] & 1U) != 0) == (I == TEST_DUMP_ELEMENTS - 1));
+    }
+    /* The chain stays inside one map register's descriptor buffer. */
+    CHECK(First + TEST_DUMP_ELEMENTS * MTK_SD_DMA_BD_BYTES <= MTK_SD_DUMP_TABLE_BYTES);
+}
+
+static void
+DumpMode(void)
+{
+    MTK_SD_SLOT *const Live = Slot;
+    const ULONG RailsBefore = RailCalls, MarksBefore = Marks, WorkBefore = WorkQueues;
+    const ULONG RefsBefore = References, AllocsBefore = Allocations, HrBefore = HrAllocs;
+    const ULONG IoctlBefore = IoctlAllocations, PadsBefore = PadWrites;
+    const ULONG ClockCalls = Writes[0] + Writes[1] + Writes[2] + Writes[3];
+    SDPORT_CAPABILITIES Capabilities;
+    ULONG Before, Started, Stopped, Commanded;
+
+    /* The live slot was cleaned up; the dump copy finds the bus clock and the
+     * source as the running driver keeps them, and the card clock running. */
+    Hclk = Source = TRUE;
+    Registers[MSDC_CFG / 4] = MSDC_CARD_CLOCK;
+    Registers[MSDC_INTEN / 4] = 0;
+    Registers[MSDC_INT / 4] = 0;
+    Registers[MSDC_DMA_CFG / 4] = 0;
+    Registers[TEST_DMA_CONTROL / 4] = 0;
+    Registers[MSDC_PS / 4] = MSDC_DAT0;
+    StopStuck = FALSE;
+    Irql = HIGH_LEVEL;
+    CHECK(DriverEntry(NULL, NULL) == STATUS_SUCCESS && Api.CrashdumpSupported && Marks == MarksBefore);
+    Slot = (MTK_SD_SLOT *)DumpStorage;
+    RtlFillMemory(DumpStorage, sizeof(DumpStorage), 0);
+    Slot->CrashdumpMode = TRUE; // the harness stubs see a dump slot from here on
+    CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, TRUE) == STATUS_SUCCESS);
+    CHECK(Slot->CrashdumpMode && Slot->Bounce == Slot->DumpPio && Slot->AcpiDevice == NULL &&
+          Slot->RecordWork == NULL && Slot->PollTimer == NULL && Slot->CommonBuffer == NULL);
+    CHECK(References == RefsBefore && Allocations == AllocsBefore && HrAllocs == HrBefore &&
+          IoctlAllocations == IoctlBefore);
+    Api.GetSlotCapabilities(Slot, &Capabilities);
+    CHECK(Capabilities.DmaDescriptorSize == MTK_SD_DUMP_TABLE_BYTES);
+
+    /* SdhostDumpOpen: resets, 3.3 V, 400 kHz, all without ACPI or the PMIC. */
+    CHECK(Bus(SdResetHw, 0) == STATUS_SUCCESS);
+    CHECK(Bus(SdResetHost, SdResetTypeAll) == STATUS_SUCCESS && Slot->HostReady);
+    CHECK((Registers[MSDC_CFG / 4] & MSDC_CARD_CLOCK) == 0);
+    CHECK(Bus(SdSetVoltage, SdBusVoltage33) == STATUS_SUCCESS);
+    CHECK(Bus(SdSetClock, 400) == STATUS_SUCCESS && Slot->CardClockHz == 400000U);
+    CHECK((Registers[MSDC_CFG / 4] & MSDC_CARD_CLOCK) != 0);
+    CHECK(Bus(SdSetBusWidth, SdBusWidth1Bit) == STATUS_SUCCESS && Slot->BusWidth == 1);
+    CHECK(Api.GetCardDetectState(Slot) && !Api.GetWriteProtectState(Slot));
+    Api.SaveContext(Slot);
+    Api.RestoreContext(Slot);
+    CHECK(!Slot->Suspended && !Slot->ResumeFailed);
+    CHECK(RailCalls == RailsBefore && PadWrites == PadsBefore && IoctlAllocations == IoctlBefore &&
+          Writes[0] + Writes[1] + Writes[2] + Writes[3] == ClockCalls);
+
+    DumpPort = TRUE;
+    /* CMD8, answered some polls later. */
+    Before = Completions;
+    Command(8, SdResponseTypeR1);
+    Request.Command.Argument = 0x1AA;
+    CHECK(DumpIssue() == STATUS_PENDING && Request.RequiredEvents == SDPORT_EVENT_CARD_RESPONSE);
+    Registers[TEST_RESPONSE / 4] = 0x1AA;
+    DumpHook = RaiseAt;
+    DumpHookAt = 40;
+    DumpHookEvents = MTK_SD_COMMAND_IRQ_READY;
+    DumpHookRx = 0;
+    CHECK(DumpPoll(&Request, 5000) == STATUS_SUCCESS && Completions == Before + 1 && Completed == &Request);
+    {
+        ULONG Response = 0;
+        Api.GetResponse(Slot, &Request.Command, &Response);
+        CHECK(Response == 0x1AA);
+    }
+    /* A CRC error ends the request with its status. */
+    Before = Completions;
+    CHECK(DumpIssue() == STATUS_PENDING);
+    DumpHookAt = 3;
+    DumpHookEvents = MTK_SD_COMMAND_IRQ_READY | MTK_SD_COMMAND_IRQ_CRC;
+    CHECK(DumpPoll(&Request, 5000) == STATUS_CRC_ERROR && Completions == Before + 1);
+    /* A request refused at once returns its status and is not completed. */
+    Before = Completions;
+    Command(27, SdResponseTypeR1);
+    Request.Command.Class = SdCommandClassStandard;
+    CHECK(DumpIssue() == STATUS_NOT_SUPPORTED && Request.RequiredEvents == 0 &&
+          Request.Status == STATUS_NOT_SUPPORTED && Completions == Before && Slot->ActiveRequest == NULL);
+
+    /* ACMD51 (SCR, 8 bytes) through the FIFO. */
+    Before = Completions;
+    NestedIssues = 0;
+    Commanded = Commands;
+    DumpPio(51, 8, 8);
+    const ULONG Clears = FifoClears;
+    CHECK(DumpIssue() == STATUS_PENDING && Commands == Commanded + 1);
+    CHECK((Registers[MSDC_CFG / 4] & MSDC_CFG_PIO) != 0 && FifoClears == Clears + 1 && Slot->Fifo);
+    Registers[TEST_RESPONSE / 4] = 0x920;
+    DumpHookAt = 2;
+    DumpHookEvents = MTK_SD_COMMAND_IRQ_READY | MTK_SD_DMA_IRQ_COMPLETE;
+    CHECK(DumpPoll(&Request, 5000) == STATUS_SUCCESS && NestedIssues == 1 && NestedStatus == STATUS_PENDING);
+    CHECK(Completions == Before + 2 && Request.Type == SdRequestTypeStartTransfer);
+    CHECK(SameBytes(ReadBuffer + 1, FifoRx, 8) && ReadBuffer[9] == 0xCC && ReadBuffer[0] == 0xCC);
+    CHECK(FifoRxRead == 8 && Slot->DataBytes == 0 && !Slot->Fifo && Registers[MSDC_DMA_CFG / 4] == 0);
+
+    /* CMD6 (64 bytes): the transfer-complete bit comes before the last words. */
+    Before = Completions;
+    DumpPio(6, 64, 32);
+    CHECK(DumpIssue() == STATUS_PENDING);
+    Registers[MSDC_INT / 4] |= MTK_SD_COMMAND_IRQ_READY | MTK_SD_DMA_IRQ_COMPLETE;
+    DumpHookAt = 25;
+    DumpHookEvents = 0;
+    DumpHookRx = 64;
+    CHECK(DumpPoll(&Request, 5000) == STATUS_SUCCESS && Completions == Before + 2);
+    CHECK(SameBytes(ReadBuffer + 1, FifoRx, 64) && ReadBuffer[65] == 0xCC);
+    /* Words that never come fail the transfer, bounded. */
+    Before = Completions;
+    DumpPio(6, 64, 32);
+    DumpHookRx = 0;
+    CHECK(DumpIssue() == STATUS_PENDING);
+    Registers[MSDC_INT / 4] |= MTK_SD_COMMAND_IRQ_READY | MTK_SD_DMA_IRQ_COMPLETE;
+    CHECK(DumpPoll(&Request, 5000) == STATUS_IO_DEVICE_ERROR && Completions == Before + 2);
+    CHECK(Slot->Faulted && Slot->DataBytes == 0);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->Faulted &&
+          Slot->CardClockHz == 400000U);
+
+    /* 4-bit at 25 MHz: the divider is figured from the fastest source, so
+     * the card never runs faster than asked. */
+    CHECK(Bus(SdSetBusWidth, SdBusWidth4Bit) == STATUS_SUCCESS && Slot->BusWidth == 4);
+    CHECK(Bus(SdSetClock, 25000) == STATUS_SUCCESS && Slot->CardClockHz <= 25000000U);
+
+    /* A 64 KiB read by scatter/gather DMA through the port's descriptor buffer. */
+    DmaTable = DumpDescriptors;
+    DmaTableAddress = TEST_DUMP_TABLE;
+    Before = Completions;
+    Started = Starts;
+    Stopped = Stops;
+    DumpSgTransfer(FALSE);
+    CHECK(DumpIssue() == STATUS_PENDING && (Registers[MSDC_CFG / 4] & MSDC_CFG_PIO) == 0);
+    CheckDumpChain();
+    Registers[TEST_RESPONSE / 4] = 0x900;
+    Registers[MSDC_INT / 4] |= MTK_SD_COMMAND_IRQ_READY;
+    DumpHookAt = 60;
+    DumpHookEvents = MTK_SD_DMA_IRQ_COMPLETE | MSDC_AUTO_STOP_OK;
+    DumpHookRx = 0;
+    CHECK(DumpPoll(&Request, 5000) == STATUS_SUCCESS && Completions == Before + 2);
+    CHECK(Starts == Started + 1 && Stops == Stopped + 1 && Request.Command.BlockCount == 0);
+    CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0);
+
+    /* The same for a write; the payload is already in the caller's pages. */
+    Before = Completions;
+    Started = Starts;
+    DumpSgTransfer(TRUE);
+    CHECK(DumpIssue() == STATUS_PENDING && Starts == Started);
+    CheckDumpChain();
+    Registers[MSDC_INT / 4] |= MTK_SD_COMMAND_IRQ_READY;
+    Registers[MSDC_PS / 4] = 0;
+    DumpHookAt = 30;
+    DumpHookEvents = MTK_SD_DMA_IRQ_COMPLETE | MSDC_AUTO_STOP_OK;
+    /* Programming holds DAT0 low past the port's deadline. */
+    CHECK(DumpPoll(&Request, 200) == STATUS_IO_TIMEOUT && Starts == Started + 1);
+    CHECK(Slot->ActiveRequest == NULL && Slot->Faulted && Slot->DataBytes == 0 &&
+          Slot->Dma.Phase == MtkSdDmaIdle && Completions == Before + 1);
+    Registers[MSDC_PS / 4] = MSDC_DAT0;
+    /* The port resets the host after its deadline; I/O then works again. */
+    Command(13, SdResponseTypeR1);
+    CHECK(DumpIssue() == STATUS_DEVICE_NOT_READY && Request.Status == STATUS_DEVICE_NOT_READY);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->Faulted && Slot->BusWidth == 4);
+    Before = Completions;
+    Started = Starts;
+    DumpSgTransfer(TRUE);
+    CHECK(DumpIssue() == STATUS_PENDING);
+    Registers[MSDC_INT / 4] |= MTK_SD_COMMAND_IRQ_READY;
+    DumpHookAt = 30;
+    DumpHookEvents = MTK_SD_DMA_IRQ_COMPLETE | MSDC_AUTO_STOP_OK;
+    CHECK(DumpPoll(&Request, 5000) == STATUS_SUCCESS && Completions == Before + 2 && Starts == Started + 1);
+
+    /* A data phase that never ends: the port's deadline stops the DMA. */
+    Before = Completions;
+    Stopped = Stops;
+    DumpSgTransfer(FALSE);
+    CHECK(DumpIssue() == STATUS_PENDING);
+    Registers[MSDC_INT / 4] |= MTK_SD_COMMAND_IRQ_READY;
+    DumpHook = NULL;
+    CHECK(DumpPoll(&Request, 100) == STATUS_IO_TIMEOUT && Completions == Before + 1);
+    CHECK(Stops == Stopped + 1 && Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 &&
+          (Registers[MSDC_DMA_CFG / 4] & 1U) == 0 && Slot->ActiveRequest == NULL);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+
+    /* SdhostDumpFinish: power off stops the card clock and leaves the rails. */
+    CHECK(Bus(SdSetPower, FALSE) == STATUS_SUCCESS);
+    CHECK((Registers[MSDC_CFG / 4] & MSDC_CARD_CLOCK) == 0 && Source && Hclk);
+    CHECK(RailCalls == RailsBefore && Marks == MarksBefore && WorkQueues == WorkBefore &&
+          References == RefsBefore && Allocations == AllocsBefore && HrAllocs == HrBefore &&
+          IoctlAllocations == IoctlBefore && !Timer && !Queued && !Locked && !ControlHeld &&
+          Registers[MSDC_INTEN / 4] == 0);
+    CHECK(Writes[0] + Writes[1] + Writes[2] + Writes[3] == ClockCalls && PadWrites == PadsBefore);
+
+    DumpPort = FALSE;
+    DumpHook = NULL;
+    DmaTable = Common;
+    DmaTableAddress = 0x80000000U;
+    Irql = PASSIVE_LEVEL;
+    Slot = Live;
 }
 
 int
@@ -1320,17 +2438,32 @@ TestMain(void)
     if (Failure) { return (int)Failure; }
     PowerAndReset();
     ControllerInterrupt();
+    SetWidthAfterAcmd42();
+    if (Failure) { return (int)Failure; }
+    CheckCommandBusWait();
+    if (Failure) { return (int)Failure; }
+    CheckBusWidthFailures();
+    if (Failure) { return (int)Failure; }
     CheckCommands();
+    IdentifyInStandby();
+    EraseRange();
     ReadAndStop();
+    InterruptWake();
     ReadErrors();
     WriteAndStop();
+    LargeTransfers();
     WriteErrors();
     PowerTransitions();
+    ResetAfterCardRemoval();
     TimeoutAndRemoval();
+    DumpMode();
     /* Every initialize allocated one record worker and every cleanup freed it;
      * the newest record names the last event and its line. */
     CHECK(WorkAllocs > 0 && WorkQueues > 0 && RecordWrites > 0 && LastSlotRecord.Version == 1);
     CHECK(LastSlotRecord.Count > 0 && LastSlotRecord.Writes > 0 && LastSlotRecord.Writes <= SD_RECORD_WRITES);
     CHECK(LastSlotRecord.Notes[(ULONG)(LastSlotRecord.Count - 1) % SD_NOTE_SLOTS].Line != 0);
+    CHECK(SdIoWrites > 0 && LastSdIo.Version == 2 && LastSdIo.ReadCommands > 0);
+    /* Each slot allocated a high-resolution poll timer and cleanup deleted it. */
+    CHECK(HrAllocs > 0 && HrDeletes > 0 && LastSdIo.PollWakes > 0 && LastSdIo.Interrupts > 0);
     return (int)Failure;
 }

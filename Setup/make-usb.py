@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Make a T70 Pro Windows install stick from the official Windows ARM64 ISO.
+"""Make an MT6789 Windows install stick from the official Windows ARM64 ISO.
 
 macOS and Linux. (Windows: make-usb.cmd.)
 
     sudo python3 make-usb.py --iso Win11_arm64.iso --disk /dev/sdX     (Linux, as root)
     python3 make-usb.py --iso Win11_arm64.iso --disk /dev/disk4        (macOS)
 
-It needs wimlib (brew install wimlib / apt install wimtools) and, on Linux,
-dosfstools. The whole stick is erased. The ISO is used as it is; the only
-changes are, all on the stick:
+It needs wimlib and QEMU (brew install wimlib qemu / apt install wimtools
+qemu-system-arm qemu-efi-aarch64) and, on Linux, dosfstools. The whole stick
+is erased. The ISO is used as it is; the only changes are, all on the stick:
 
   - one FAT32 partition holding the ISO's files;
   - sources\\install.wim split into install*.swm (FAT32 files stop at 4 GiB);
-  - the payload folder added to sources\\boot.wim (Setup image) as \\T70,
-    with winpeshl.ini so that WinPE runs \\T70\\StartT70Setup.cmd;
+  - the tablet drivers added to sources\\boot.wim (Setup image) with DISM, so
+    Plug and Play starts them as Windows PE boots, and \\WOA with
+    winpeshl.ini, which run Setup and get the new Windows ready for the test
+    signed drivers. macOS and Linux have no DISM: it runs in a virtual
+    machine started from a copy of that same Setup image;
   - test signing switched on for the Setup entry of efi\\microsoft\\boot\\bcd.
 
 Everything written is read back and compared before the stick is ejected.
@@ -36,7 +39,8 @@ sys.dont_write_bytecode = True      # leave the kit folder as it was
 sys.path.insert(0, str(HERE))
 import reghive  # noqa: E402
 
-LABEL = 'T70WIN'
+LABEL = 'WOAWIN'
+QEMU = 'qemu-system-aarch64'
 SPLIT_MIB = 3800
 FAT32_MAX = 4 * 1024 ** 3 - 1
 
@@ -80,19 +84,22 @@ def check_kit():
             bad.append(name)
     if bad:
         die('kit files differ from SHA256SUMS.txt: ' + ', '.join(bad[:5]))
-    for need in ('StartT70Setup.cmd', 'winpeshl.ini', 'trust-pe.reg', 'trust-os.reg', 'Drivers/order.txt'):
+    for need in ('WoaSetup.cmd', 'winpeshl.ini', 'ServiceSetupImage.cmd', 'trust-os.reg', 'winpe.txt', 'driver-versions.txt'):
         if not (payload / need).is_file():
             die(f'payload/{need} missing')
     return payload
 
 
 def need_tools():
-    tools = ['wimlib-imagex']
-    tools += ['diskutil', 'hdiutil'] if sys.platform == 'darwin' else ['sfdisk', 'mkfs.vfat', 'mount', 'umount', 'lsblk', 'blockdev']
+    tools = ['wimlib-imagex', QEMU]
+    tools += ['diskutil', 'hdiutil'] if sys.platform == 'darwin' else ['sfdisk', 'mkfs.vfat', 'mount', 'umount', 'lsblk', 'blockdev', 'losetup']
     missing = [t for t in tools if shutil.which(t) is None]
+    hint = ('brew install wimlib qemu' if sys.platform == 'darwin' else
+            'apt install wimtools qemu-system-arm qemu-efi-aarch64 dosfstools (or your distribution\'s packages)')
     if missing:
-        hint = 'brew install wimlib' if sys.platform == 'darwin' else 'apt install wimtools dosfstools (or your distribution\'s packages)'
         die('missing tools: ' + ', '.join(missing) + f' ({hint})')
+    if find_firmware() is None:
+        die(f'no UEFI firmware for 64-bit ARM virtual machines found ({hint})')
 
 
 # ---- the target disk ------------------------------------------------------
@@ -142,7 +149,7 @@ def mac_unmount(target, verb='unmount'):
 
 
 def format_disk(dev, mnt):
-    """Erase dev to one MBR FAT32 partition labelled T70WIN, mounted at mnt."""
+    """Erase dev to one MBR FAT32 partition labelled WOAWIN, mounted at mnt."""
     if sys.platform == 'darwin':
         mac_unmount(dev, 'unmountDisk')
         run('diskutil', 'eraseDisk', 'FAT32', LABEL, 'MBRFormat', dev)
@@ -278,21 +285,280 @@ def remove_mac_housekeeping(mnt):
                 (Path(root) / f).unlink()
 
 
-def make_boot_wim(src_wim, payload, work):
-    wim = work / 'boot.wim'
-    shutil.copyfile(src_wim, wim)
-    listing = run('wimlib-imagex', 'dir', wim, '2', '--path=/Windows/System32', capture=True, quiet=True).stdout
+# ---- the Setup image: DISM in the ISO's own Windows PE --------------------
+# DISM adds drivers to a Windows image; macOS and Linux have none. The Setup
+# image (image 2 of the ISO's boot.wim) is Windows PE with DISM, the very
+# build it services. A copy of it starts in a QEMU virtual machine
+# (64-bit ARM, UEFI) from one disk: a FAT32 partition with the ISO's boot
+# files, that copy as sources\boot.wim, and the work (WOASVC.TAG, WOASVC\:
+# the boot.wim to change, the kit's payload), then free space that Windows PE
+# formats NTFS for DISM to mount the image on. (Image 1, the plain Windows
+# PE, mounts the image but cannot add drivers: DISM's image session host fails
+# there with 0x80004002.) ServiceSetupImage.cmd does the
+# servicing, the same script make-usb.ps1 runs on Windows; the virtual
+# machine has no network and is gone when it powers off.
+SERVICE_FAT = 4 << 30
+SERVICE_DISK = 16 << 30
+SERVICE_MINUTES = 120
+# The image the virtual machine starts: Windows Setup's own Windows PE.
+SERVICE_IMAGE = '2'
+
+SERVICE_START = r'''@echo off
+rem MT6789 Setup image servicing (virtual machine only, made by make-usb.py).
+wpeinit.exe
+set "svc="
+for /l %%R in (1,1,60) do if not defined svc (
+    for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if exist "%%D:\WOASVC.TAG" set "svc=%%D:"
+    if not defined svc ping.exe -n 2 127.0.0.1 >nul
+)
+if not defined svc goto :End
+mkdir "%svc%\WOASVC\Result" 2>nul
+rem The only disk: its free space becomes the NTFS volume W: for DISM.
+> X:\woadp.txt echo select disk 0
+>>X:\woadp.txt echo create partition primary
+>>X:\woadp.txt echo format fs=ntfs quick label=WOAWORK
+>>X:\woadp.txt echo assign letter=W
+diskpart.exe /s X:\woadp.txt > "%svc%\WOASVC\Result\diskpart.txt" 2>&1
+call "%svc%\WOASVC\payload\ServiceSetupImage.cmd" "%svc%\WOASVC\boot.wim" "%svc%\WOASVC\payload" W:\WOA "%svc%\WOASVC\Result"
+:End
+wpeutil.exe shutdown
+'''
+
+
+def crlf_bytes(text):
+    return text.replace('\r\n', '\n').replace('\n', '\r\n').encode('ascii')
+
+
+def find_firmware():
+    """(code, vars template or None) for a 64-bit ARM UEFI virtual machine:
+    the distribution's AAVMF/edk2 build, or the one QEMU ships."""
+    qemu = shutil.which(QEMU)
+    shares = [Path(qemu).resolve().parent.parent / 'share/qemu'] if qemu else []
+    shares += [Path('/opt/homebrew/share/qemu'), Path('/usr/local/share/qemu'), Path('/usr/share/qemu')]
+    pairs = [(Path('/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd'), Path('/usr/share/AAVMF/AAVMF_VARS.fd')),
+             (Path('/usr/share/AAVMF/AAVMF_CODE.fd'), Path('/usr/share/AAVMF/AAVMF_VARS.fd')),
+             (Path('/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw'), Path('/usr/share/edk2/aarch64/vars-template-pflash.raw'))]
+    pairs += [(s / 'edk2-aarch64-code.fd', None) for s in shares]
+    for code, template in pairs:
+        if code.is_file():
+            return code, (template if template and template.is_file() else None)
+    return None
+
+
+def attach_raw(image):
+    """Attach a raw disk image as a block device; returns (device, detach)."""
+    if sys.platform == 'darwin':
+        out = run('hdiutil', 'attach', '-imagekey', 'diskimage-class=CRawDiskImage', '-nomount', '-plist',
+                  image, capture=True, quiet=True).stdout
+        devs = [e['dev-entry'] for e in plistlib.loads(out.encode())['system-entities'] if 'dev-entry' in e]
+        whole = min(devs, key=len)          # /dev/diskN, before any /dev/diskNsM
+        return whole, lambda: run('hdiutil', 'detach', whole, check=False, quiet=True)
+    dev = run('losetup', '-fP', '--show', image, capture=True, quiet=True).stdout.strip()
+    return dev, lambda: run('losetup', '-d', dev, check=False, quiet=True)
+
+
+def first_partition(dev):
+    if sys.platform == 'darwin':
+        info = plistlib.loads(run('diskutil', 'list', '-plist', dev, capture=True, quiet=True).stdout.encode())
+        parts = info['AllDisksAndPartitions'][0].get('Partitions', [])
+        return '/dev/' + parts[0]['DeviceIdentifier'] if parts else None
+    if shutil.which('udevadm'):
+        run('udevadm', 'settle', check=False, quiet=True)
+    rows = json.loads(run('lsblk', '-J', '--list', '-o', 'PATH,TYPE', dev, capture=True, quiet=True).stdout)
+    parts = [r['path'] for r in rows['blockdevices'] if r['type'] == 'part']
+    return parts[0] if parts else None
+
+
+def mount_fat(part, mnt, readonly=False):
+    if sys.platform == 'darwin':
+        run('diskutil', 'mount', *(['readOnly'] if readonly else []), 'nobrowse', '-mountPoint', mnt, part, quiet=True)
+    else:
+        run('mount', '-t', 'vfat', '-o', ('ro,' if readonly else '') + 'utf8', part, mnt, quiet=True)
+
+
+def unmount_fat(mnt):
+    if sys.platform == 'darwin':
+        mac_unmount(mnt)
+    else:
+        run('sync', quiet=True)
+        run('umount', mnt, quiet=True)
+
+
+def make_service_disk(image, src, service_wim, boot_wim, payload, mnt):
+    """The service VM's disk: FAT32 partition 1 (SERVICE_FAT) and free space."""
+    with open(image, 'xb') as f:
+        f.truncate(SERVICE_DISK)
+    dev, detach = attach_raw(image)
+    try:
+        if sys.platform == 'darwin':
+            run('diskutil', 'partitionDisk', dev, '2', 'MBR', 'FAT32', 'WOASVC', f'{SERVICE_FAT >> 20}M',
+                'Free Space', 'free', 'R', quiet=True)
+            part = first_partition(dev)
+            mac_unmount(part)
+        else:
+            r = subprocess.run(['sfdisk', '--quiet', dev], input=f'label: dos\n,{SERVICE_FAT >> 20}MiB,c,*\n', text=True)
+            if r.returncode:
+                die('sfdisk failed on the service disk')
+            run('blockdev', '--rereadpt', dev, check=False, quiet=True)
+            part = None
+            for _ in range(50):
+                part = first_partition(dev)
+                if part and os.path.exists(part):
+                    break
+                time.sleep(0.2)
+            run('mkfs.vfat', '-F', '32', '-n', 'WOASVC', part, quiet=True)
+        mount_fat(part, mnt)
+        try:
+            for rel in ('efi', 'boot'):
+                shutil.copytree(find(src, rel), Path(mnt) / rel, copy_function=shutil.copyfile)
+            shutil.copyfile(find(src, 'bootmgr.efi'), Path(mnt) / 'bootmgr.efi')
+            (Path(mnt) / 'sources').mkdir()
+            shutil.copyfile(service_wim, Path(mnt) / 'sources/boot.wim')
+            (Path(mnt) / 'WOASVC.TAG').write_bytes(b'Setup image servicing\r\n')
+            (Path(mnt) / 'WOASVC').mkdir()
+            shutil.copyfile(boot_wim, Path(mnt) / 'WOASVC/boot.wim')
+            shutil.copytree(payload, Path(mnt) / 'WOASVC/payload', copy_function=shutil.copyfile)
+            if sys.platform == 'darwin':
+                remove_mac_housekeeping(mnt)
+        finally:
+            unmount_fat(mnt)
+    finally:
+        detach()
+
+
+def read_service_disk(image, boot_wim, result, mnt):
+    """Copy the serviced boot.wim and the logs back; returns the completion line."""
+    dev, detach = attach_raw(image)
+    try:
+        part = None
+        for _ in range(50):
+            part = first_partition(dev)
+            if part and os.path.exists(part):
+                break
+            time.sleep(0.2)
+        mount_fat(part, mnt, readonly=True)
+        try:
+            res = Path(mnt) / 'WOASVC/Result'
+            if res.is_dir():
+                shutil.copytree(res, result, copy_function=shutil.copyfile, dirs_exist_ok=True)
+            done = (result / 'completion.txt').read_text(errors='replace').strip() if (result / 'completion.txt').is_file() else ''
+            if done == 'COMPLETE':
+                shutil.copyfile(Path(mnt) / 'WOASVC/boot.wim', boot_wim)
+            return done
+        finally:
+            unmount_fat(mnt)
+    finally:
+        detach()
+
+
+def run_service_vm(image, work):
+    code, template = find_firmware()
+    vars_fd = work / 'vars.fd'
+    if template:
+        shutil.copyfile(template, vars_fd)
+    else:
+        with open(vars_fd, 'wb') as f:
+            f.truncate(code.stat().st_size)
+    cmd = [QEMU, '-M', 'virt,gic-version=3,acpi=on', '-accel', 'tcg,thread=multi', '-cpu', 'cortex-a76',
+           '-m', '4096', '-smp', '4', '-nodefaults', '-nic', 'none', '-display', 'none',
+           '-device', 'ramfb', '-device', 'qemu-xhci', '-device', 'usb-kbd',
+           '-drive', f'if=pflash,unit=0,format=raw,readonly=on,file={code}',
+           '-drive', f'if=pflash,unit=1,format=raw,file={vars_fd}',
+           '-drive', f'if=none,format=raw,id=svc,file={image}',
+           '-device', 'nvme,drive=svc,serial=WOASVC,bootindex=1',
+           '-serial', 'null', '-monitor', 'none', '-no-reboot']
+    print(f'  The ISO\'s Setup image runs DISM in a virtual machine; '
+          f'this takes about 10 to 40 minutes.', flush=True)
+    with open(work / 'qemu.log', 'w') as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        start = time.monotonic()
+        try:
+            while proc.poll() is None:
+                minutes = (time.monotonic() - start) / 60
+                if minutes > SERVICE_MINUTES:
+                    proc.kill()
+                    proc.wait()
+                    die(f'the servicing virtual machine did not finish in {SERVICE_MINUTES} minutes')
+                time.sleep(15)
+                print(f'\r  {int(minutes)} min', end='', flush=True)
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            raise
+    print(f'\r  finished after {int((time.monotonic() - start) / 60)} min', flush=True)
+    if proc.returncode:
+        die(f'QEMU failed ({proc.returncode}); see {work / "qemu.log"}')
+
+
+def service_boot_wim(src, payload, work):
+    """boot.wim of the ISO with the tablet drivers and \\WOA in image 2, by DISM."""
+    src_wim = find(src, 'sources/boot.wim')
+    listing = run('wimlib-imagex', 'dir', src_wim, '2', '--path=/Windows/System32', capture=True, quiet=True).stdout
     if any(l.lower().endswith('/winpeshl.ini') for l in listing.splitlines()):
         die('boot.wim already has a winpeshl.ini; use the unmodified official ISO')
-    cmds = work / 'update.txt'
-    cmds.write_text(f'add "{payload}" /T70\nadd "{payload / "winpeshl.ini"}" /Windows/System32/winpeshl.ini\n')
+    host = run('wimlib-imagex', 'dir', src_wim, SERVICE_IMAGE, capture=True, quiet=True).stdout
+    if '/Windows/System32/Dism.exe' not in host:
+        die(f'image {SERVICE_IMAGE} of boot.wim has no DISM; use the official Windows 11 ARM64 ISO')
+    service_wim = work / 'service.wim'
+    run('wimlib-imagex', 'export', src_wim, SERVICE_IMAGE, service_wim, '--boot', quiet=True)
+    (work / 'winpeshl.ini').write_bytes(crlf_bytes('[LaunchApps]\n%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\WoaService.cmd\n'))
+    (work / 'WoaService.cmd').write_bytes(crlf_bytes(SERVICE_START))
+    cmds = work / 'service-update.txt'
+    cmds.write_text(f'add "{work / "winpeshl.ini"}" /Windows/System32/winpeshl.ini\n'
+                    f'add "{work / "WoaService.cmd"}" /Windows/System32/WoaService.cmd\n')
     with open(cmds) as f:
-        r = subprocess.run(['wimlib-imagex', 'update', str(wim), '2'], stdin=f)
-    if r.returncode:
-        die('wimlib-imagex update failed')
-    run('wimlib-imagex', 'verify', wim)
-    return wim
+        if subprocess.run(['wimlib-imagex', 'update', str(service_wim), '1'], stdin=f, stdout=subprocess.DEVNULL).returncode:
+            die('wimlib-imagex update failed on the service image')
+    boot_wim = work / 'boot.wim'
+    shutil.copyfile(src_wim, boot_wim)
+    os.chmod(boot_wim, 0o644)
+    disk, mnt, result = work / 'service.img', work / 'service-mnt', work / 'service-result'
+    mnt.mkdir()
+    result.mkdir()
+    make_service_disk(disk, src, service_wim, boot_wim, payload, mnt)
+    boot_wim.unlink()
+    service_wim.unlink()
+    run_service_vm(disk, work)
+    done = read_service_disk(disk, boot_wim, result, mnt)
+    disk.unlink()
+    if done != 'COMPLETE':
+        log = result / 'service.log'
+        tail = log.read_text(errors='replace').splitlines()[-15:] if log.is_file() else []
+        die('servicing the Setup image failed: ' + (done or 'no result') + '\n' + '\n'.join(tail))
+    # DISM appends what it saved; write the image out whole, then check it.
+    run('wimlib-imagex', 'optimize', boot_wim, quiet=True)
+    run('wimlib-imagex', 'verify', boot_wim, quiet=True)
+    check_boot_wim(boot_wim, src_wim, payload, result)
+    return boot_wim
 
+
+def check_boot_wim(boot_wim, src_wim, payload, result):
+    """Image 1 as in the ISO; image 2 with \\WOA, winpeshl.ini, the
+    certificates' settings, each winpe.txt package in its driver store and
+    the kit's programs, if any."""
+    if run('wimlib-imagex', 'dir', boot_wim, '1', capture=True, quiet=True).stdout != \
+            run('wimlib-imagex', 'dir', src_wim, '1', capture=True, quiet=True).stdout:
+        die('image 1 of boot.wim changed while servicing image 2')
+    tree = run('wimlib-imagex', 'dir', boot_wim, '2', capture=True, quiet=True).stdout.lower()
+    for need in ('/woa/woasetup.cmd', '/woa/trust-os.reg', '/woa/winpe.txt', '/woa/driver-versions.txt',
+                 '/windows/system32/winpeshl.ini'):
+        if need not in tree:
+            die(f'{need} missing from image 2 of boot.wim')
+    if (payload / 'apps.txt').is_file():
+        names = [n.strip() for n in (payload / 'apps.txt').read_text().splitlines()
+                 if n.strip() and not n.strip().startswith(';')]
+        for need in ['/woa/apps.txt', '/woa/woaapps.cmd'] + [f'/woa/apps/{n}/{n}.exe'.lower() for n in names]:
+            if need not in tree:
+                die(f'{need} missing from image 2 of boot.wim')
+    for line in (payload / 'winpe.txt').read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith(';'):
+            continue
+        inf = line.replace('\\', '/').split('/')[-1].lower()
+        if f'/windows/system32/driverstore/filerepository/{inf}_arm64_' not in tree:
+            die(f'{inf} is not in the driver store of image 2')
+    print(f'  Setup image: drivers in its store, \\WOA and winpeshl.ini present (logs in {result})', flush=True)
 
 def verify_stick(mnt, src, copied, image, boot_wim, bcd_bytes):
     print('Reading the stick back ...', flush=True)
@@ -325,10 +591,6 @@ def verify_stick(mnt, src, copied, image, boot_wim, bcd_bytes):
             die('install.wim was copied unsplit')
         first = find(mnt, 'sources/install.swm')
         run('wimlib-imagex', 'verify', first, f'--ref={first.parent}/install*.swm')
-    tree = run('wimlib-imagex', 'dir', find(mnt, 'sources/boot.wim'), '2', '--path=/T70', capture=True, quiet=True).stdout
-    for need in ('StartT70Setup.cmd', 'trust-pe.reg', 'trust-os.reg', 'Drivers/order.txt'):
-        if f'/T70/{need}' not in tree:
-            die(f'\\T70\\{need} missing from boot.wim')
     return sw
 
 
@@ -365,7 +627,7 @@ def main():
         die(f'{iso} not found')
     disk = mac_disk(a.disk) if sys.platform == 'darwin' else linux_disk(a.disk)
 
-    tmp = Path(tempfile.mkdtemp(prefix='t70-usb-'))
+    tmp = Path(tempfile.mkdtemp(prefix='woa-usb-'))
     src, mnt, work = tmp / 'iso', tmp / 'usb', tmp / 'work'
     for d in (src, mnt, work):
         d.mkdir()
@@ -382,8 +644,8 @@ def main():
         if not a.yes and input(f'Type the disk name ({a.disk}) to continue: ').strip() != a.disk:
             die('cancelled; nothing written')
 
-        print('Making the Setup image ...', flush=True)
-        boot_wim = make_boot_wim(find(src, 'sources/boot.wim'), payload, work)
+        print('Adding the tablet drivers to the Setup image ...', flush=True)
+        boot_wim = service_boot_wim(src, payload, work)
         bcd_src = find(src, 'efi/microsoft/boot/bcd')
         bcd_bytes, guid, state = reghive.bcd_testsigning(bcd_src.read_bytes())
         print(f'  BCD: testsigning on for {guid} ({state})')
@@ -413,8 +675,8 @@ def main():
     if sys.platform == 'darwin':
         run('diskutil', 'eject', a.disk, check=False)
     print(f'\nDone. {len(copied)} ISO files, install image as {", ".join(parts)}, '
-          f'Setup image with the T70 drivers, test signing on.')
-    print('Plug the stick into the T70 Pro and start it from the stick.')
+          f'Setup image with the tablet drivers in its driver store, test signing on.')
+    print('Plug the stick into the tablet and start it from the stick.')
 
 
 if __name__ == '__main__':

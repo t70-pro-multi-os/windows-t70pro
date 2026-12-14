@@ -1,41 +1,43 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Stock DPMAIF v3 table sizes and 64-byte DMA-pool alignment. */
+/* Stock DPMAIF table sizes and 64-byte DMA-pool alignment. */
 #include "DpmaifLayout.h"
 #include "DpmaifDma.h"
 #include "DpmaifDescriptor.h"
 #include <limits.h>
 #include <string.h>
 
-#define T70_DPMAIF_TABLE_ALIGNMENT 64U
-#define T70_DPMAIF_MAX_PIT_ENTRIES 0x3ffffU
-#define T70_DPMAIF_MAX_BAT_ENTRIES 0xffffU
-#define T70_DPMAIF_MAX_TX_DRB_ENTRIES (UINT16_MAX / 2U)
+#define MTK_DPMAIF_TABLE_ALIGNMENT 64U
+#define MTK_DPMAIF_MAX_PIT_ENTRIES 0x3ffffU
+#define MTK_DPMAIF_MAX_BAT_ENTRIES 0xffffU
+#define MTK_DPMAIF_MAX_TX_DRB_ENTRIES (UINT16_MAX / 2U)
 
 static int
 ValidCounts (
-  const T70_DPMAIF_QUEUE_COUNTS *Counts
+  const MTK_DPMAIF_QUEUE_COUNTS *Counts
   )
 {
   size_t Index;
 
   if (Counts == NULL || Counts->FragmentEnabled > 1U ||
+      (Counts->PitEntryBytes != MTK_DPMAIF_V1_PIT_ENTRY_BYTES &&
+       Counts->PitEntryBytes != MTK_DPMAIF_DATA_PIT_BYTES) ||
       Counts->PitEntries < 2U ||
-      Counts->PitEntries > T70_DPMAIF_MAX_PIT_ENTRIES ||
+      Counts->PitEntries > MTK_DPMAIF_MAX_PIT_ENTRIES ||
       Counts->RequestBatEntries < 2U ||
-      Counts->RequestBatEntries > T70_DPMAIF_MAX_BAT_ENTRIES) {
+      Counts->RequestBatEntries > MTK_DPMAIF_MAX_BAT_ENTRIES) {
     return 0;
   }
   if (Counts->FragmentEnabled != 0U) {
     if (Counts->FragmentBatEntries < 2U ||
-        Counts->FragmentBatEntries > T70_DPMAIF_MAX_BAT_ENTRIES) {
+        Counts->FragmentBatEntries > MTK_DPMAIF_MAX_BAT_ENTRIES) {
       return 0;
     }
   } else if (Counts->FragmentBatEntries != 0U) {
     return 0;
   }
-  for (Index = 0U; Index < T70_DPMAIF_HW_TX_QUEUES; ++Index) {
+  for (Index = 0U; Index < MTK_DPMAIF_HW_TX_QUEUES; ++Index) {
     if (Counts->TxDrbEntries[Index] < 2U ||
-        Counts->TxDrbEntries[Index] > T70_DPMAIF_MAX_TX_DRB_ENTRIES) {
+        Counts->TxDrbEntries[Index] > MTK_DPMAIF_MAX_TX_DRB_ENTRIES) {
       return 0;
     }
   }
@@ -59,67 +61,66 @@ RangeValid (
   )
 {
   return Address != 0U &&
-      (Address & (T70_DPMAIF_TABLE_ALIGNMENT - 1U)) == 0U &&
-      T70DpmaifDmaRangeValid(Address, Bytes);
+      (Address & (MTK_DPMAIF_TABLE_ALIGNMENT - 1U)) == 0U &&
+      MtkDpmaifDmaRangeValid(Address, Bytes);
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifQueueMemorySizes (
-  const T70_DPMAIF_QUEUE_COUNTS *Counts,
-  T70_DPMAIF_QUEUE_MEMORY_SIZES *Sizes
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifQueueMemorySizes (
+  const MTK_DPMAIF_QUEUE_COUNTS *Counts,
+  MTK_DPMAIF_QUEUE_MEMORY_SIZES *Sizes
   )
 {
-  T70_DPMAIF_QUEUE_MEMORY_SIZES Result;
+  MTK_DPMAIF_QUEUE_MEMORY_SIZES Result;
   uint64_t Total;
   size_t Index;
 
   if (Sizes == NULL || !ValidCounts(Counts)) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   memset(&Result, 0, sizeof(Result));
-  Result.PitBytes = TableBytes(Counts->PitEntries,
-      T70_DPMAIF_DATA_PIT_BYTES);
+  Result.PitBytes = TableBytes(Counts->PitEntries, Counts->PitEntryBytes);
   Result.RequestBatBytes = TableBytes(Counts->RequestBatEntries,
-      T70_DPMAIF_BAT_BYTES);
+      MTK_DPMAIF_BAT_BYTES);
   Result.FragmentBatBytes = Counts->FragmentEnabled != 0U ?
-      TableBytes(Counts->FragmentBatEntries, T70_DPMAIF_BAT_BYTES) : 0U;
+      TableBytes(Counts->FragmentBatEntries, MTK_DPMAIF_BAT_BYTES) : 0U;
   Total = (uint64_t)Result.PitBytes + Result.RequestBatBytes +
       Result.FragmentBatBytes;
-  for (Index = 0U; Index < T70_DPMAIF_HW_TX_QUEUES; ++Index) {
+  for (Index = 0U; Index < MTK_DPMAIF_HW_TX_QUEUES; ++Index) {
     Result.TxDrbBytes[Index] = TableBytes(Counts->TxDrbEntries[Index],
-        T70_DPMAIF_TX_DATA_BYTES);
+        MTK_DPMAIF_TX_DATA_BYTES);
     Total += Result.TxDrbBytes[Index];
   }
   if (Result.PitBytes == 0U || Result.RequestBatBytes == 0U ||
       (Counts->FragmentEnabled != 0U && Result.FragmentBatBytes == 0U) ||
       Total > UINT32_MAX) {
-    return T70DpmaifRingNoSpace;
+    return MtkDpmaifRingNoSpace;
   }
   Result.TotalBytes = (uint32_t)Total;
   *Sizes = Result;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifBuildQueueLayout (
-  const T70_DPMAIF_QUEUE_COUNTS *Counts,
-  const T70_DPMAIF_QUEUE_ADDRESSES *Addresses,
-  T70_DPMAIF_QUEUE_LAYOUT *Layout
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifBuildQueueLayout (
+  const MTK_DPMAIF_QUEUE_COUNTS *Counts,
+  const MTK_DPMAIF_QUEUE_ADDRESSES *Addresses,
+  MTK_DPMAIF_QUEUE_LAYOUT *Layout
   )
 {
-  T70_DPMAIF_QUEUE_LAYOUT Result;
-  uint64_t Starts[3U + T70_DPMAIF_HW_TX_QUEUES];
-  uint32_t Lengths[3U + T70_DPMAIF_HW_TX_QUEUES];
+  MTK_DPMAIF_QUEUE_LAYOUT Result;
+  uint64_t Starts[3U + MTK_DPMAIF_HW_TX_QUEUES];
+  uint32_t Lengths[3U + MTK_DPMAIF_HW_TX_QUEUES];
   size_t Active = 0U;
   size_t Index;
   size_t Other;
-  T70_DPMAIF_RING_STATUS Status;
+  MTK_DPMAIF_RING_STATUS Status;
 
   if (Counts == NULL || Addresses == NULL || Layout == NULL) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  Status = T70DpmaifQueueMemorySizes(Counts, &Result.Sizes);
-  if (Status != T70DpmaifRingSuccess) {
+  Status = MtkDpmaifQueueMemorySizes(Counts, &Result.Sizes);
+  if (Status != MtkDpmaifRingSuccess) {
     return Status;
   }
   memset(&Result.Queues, 0, sizeof(Result.Queues));
@@ -132,7 +133,7 @@ T70DpmaifBuildQueueLayout (
 
   if (!RangeValid(Addresses->PitAddress, Result.Sizes.PitBytes) ||
       !RangeValid(Addresses->RequestBatAddress, Result.Sizes.RequestBatBytes)) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   Result.Queues.PitAddress = Addresses->PitAddress;
   Result.Queues.RequestBatAddress = Addresses->RequestBatAddress;
@@ -144,19 +145,19 @@ T70DpmaifBuildQueueLayout (
   if (Counts->FragmentEnabled != 0U) {
     if (!RangeValid(Addresses->FragmentBatAddress,
             Result.Sizes.FragmentBatBytes)) {
-      return T70DpmaifRingInvalid;
+      return MtkDpmaifRingInvalid;
     }
     Result.Queues.FragmentBatAddress = Addresses->FragmentBatAddress;
     Starts[Active] = Addresses->FragmentBatAddress;
     Lengths[Active++] = Result.Sizes.FragmentBatBytes;
   } else if (Addresses->FragmentBatAddress != 0U) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
 
-  for (Index = 0U; Index < T70_DPMAIF_HW_TX_QUEUES; ++Index) {
+  for (Index = 0U; Index < MTK_DPMAIF_HW_TX_QUEUES; ++Index) {
     if (!RangeValid(Addresses->TxDrbAddress[Index],
             Result.Sizes.TxDrbBytes[Index])) {
-      return T70DpmaifRingInvalid;
+      return MtkDpmaifRingInvalid;
     }
     Result.Queues.TxDrbAddress[Index] = Addresses->TxDrbAddress[Index];
     Starts[Active] = Addresses->TxDrbAddress[Index];
@@ -167,11 +168,11 @@ T70DpmaifBuildQueueLayout (
     for (Other = Index + 1U; Other < Active; ++Other) {
       uint64_t OtherEnd = Starts[Other] + Lengths[Other];
       if (Starts[Index] < OtherEnd && Starts[Other] < End) {
-        return T70DpmaifRingInvalid;
+        return MtkDpmaifRingInvalid;
       }
     }
   }
   Result.BytesUsed = Result.Sizes.TotalBytes;
   *Layout = Result;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }

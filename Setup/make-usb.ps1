@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 <#
-Make a T70 Pro Windows install stick from the official Windows 11 ARM64 ISO,
+Make an MT6789 Windows install stick from the official Windows 11 ARM64 ISO,
 on Windows. Start make-usb.cmd from an administrator terminal:
 
     make-usb.cmd -Iso C:\Users\me\Downloads\Win11_arm64.iso -Disk 3
@@ -12,8 +12,10 @@ makes on macOS and Linux:
   - one FAT32 partition (at most 32 GB, the Windows FAT32 limit) with the
     ISO's files;
   - sources\install.wim split into install*.swm (FAT32 files stop at 4 GiB);
-  - payload\ added to sources\boot.wim (Setup image) as \T70, with
-    winpeshl.ini so that WinPE runs \T70\StartT70Setup.cmd;
+  - the tablet drivers added to sources\boot.wim (Setup image) with DISM
+    (payload\ServiceSetupImage.cmd), so Plug and Play starts them as
+    Windows PE boots, and \WOA with winpeshl.ini, which run Setup and get
+    the new Windows ready for the test signed drivers;
   - test signing switched on for the Setup entry of efi\microsoft\boot\bcd.
 
 Everything written is read back and compared at the end.
@@ -25,7 +27,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Label = 'T70WIN'
+$Label = 'WOAWIN'
 $Fat32Max = 4GB - 1
 
 function Die([string]$Message) {
@@ -52,7 +54,7 @@ foreach ($line in Get-Content $sums) {
     if (-not (Test-Path -LiteralPath $p) -or (Hash $p) -ne $digest.ToUpper()) { $bad += $name }
 }
 if ($bad) { Die ("kit files differ from SHA256SUMS.txt: " + ($bad[0..4] -join ', ')) }
-foreach ($need in 'StartT70Setup.cmd', 'winpeshl.ini', 'trust-pe.reg', 'trust-os.reg', 'Drivers\order.txt') {
+foreach ($need in 'WoaSetup.cmd', 'winpeshl.ini', 'ServiceSetupImage.cmd', 'trust-os.reg', 'winpe.txt', 'driver-versions.txt') {
     if (-not (Test-Path (Join-Path $payload $need))) { Die "payload\$need missing" }
 }
 
@@ -67,7 +69,7 @@ $d = Get-Disk -Number $Disk
 if ($d.IsBoot -or $d.IsSystem) { Die "disk $Disk holds the running system; refusing" }
 if ($d.BusType -notin 'USB', 'SD', 'MMC') { Die "disk $Disk is on $($d.BusType), not USB; refusing to erase it" }
 
-$work = Join-Path $env:TEMP ("t70-usb-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$work = Join-Path $env:TEMP ("woa-usb-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $work | Out-Null
 $image = Mount-DiskImage -ImagePath $Iso -PassThru
 try {
@@ -91,23 +93,18 @@ try {
     Write-Host "Disk ${Disk}: $($d.FriendlyName), $([math]::Round($d.Size / 1GB, 1)) GB. EVERYTHING ON IT WILL BE ERASED." -ForegroundColor Yellow
     if (-not $Yes -and (Read-Host "Type $Disk to continue") -ne "$Disk") { Die 'cancelled; nothing written' }
 
-    Write-Host 'Making the Setup image ...'
+    Write-Host 'Adding the tablet drivers to the Setup image (DISM) ...'
     $wim = Join-Path $work 'boot.wim'
     Copy-Item -LiteralPath (Join-Path $src 'sources\boot.wim') -Destination $wim
     Set-ItemProperty -LiteralPath $wim -Name IsReadOnly -Value $false
-    $mount = Join-Path $work 'mount'
-    New-Item -ItemType Directory -Path $mount | Out-Null
-    Mount-WindowsImage -ImagePath $wim -Index 2 -Path $mount | Out-Null
-    $saved = $false
-    try {
-        if (Test-Path (Join-Path $mount 'Windows\System32\winpeshl.ini')) { Die 'boot.wim already has a winpeshl.ini; use the unmodified official ISO' }
-        if (Test-Path (Join-Path $mount 'T70')) { Die 'boot.wim already has \T70; use the unmodified official ISO' }
-        Copy-Item -LiteralPath $payload -Destination (Join-Path $mount 'T70') -Recurse
-        Copy-Item -LiteralPath (Join-Path $payload 'winpeshl.ini') -Destination (Join-Path $mount 'Windows\System32\winpeshl.ini')
-        Dismount-WindowsImage -Path $mount -Save | Out-Null
-        $saved = $true
-    } finally {
-        if (-not $saved) { Dismount-WindowsImage -Path $mount -Discard | Out-Null }
+    $result = Join-Path $work 'service-result'
+    # The same script make-usb.py runs in Windows PE on macOS and Linux.
+    & (Join-Path $payload 'ServiceSetupImage.cmd') $wim $payload (Join-Path $work 'service') $result | Out-Host
+    $done = ''
+    if (Test-Path (Join-Path $result 'completion.txt')) { $done = (Get-Content (Join-Path $result 'completion.txt') -Raw).Trim() }
+    if ($LASTEXITCODE -or $done -ne 'COMPLETE') {
+        Get-Content (Join-Path $result 'service.log') -Tail 15 -ErrorAction SilentlyContinue | Out-Host
+        Die "servicing the Setup image failed: $done"
     }
 
     Write-Host 'Erasing and formatting the stick ...'
@@ -165,14 +162,14 @@ try {
     }
     $bcdCheck = Join-Path $work 'bcd-check'
     Copy-Item -LiteralPath $bcd -Destination $bcdCheck
-    reg.exe load HKLM\T70BCD $bcdCheck | Out-Null
+    reg.exe load HKLM\WOABCD $bcdCheck | Out-Null
     if ($LASTEXITCODE) { Die 'could not open the stick BCD' }
     try {
-        $default = (Get-ItemProperty 'HKLM:\T70BCD\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\23000003').Element
-        $ts = (Get-ItemProperty "HKLM:\T70BCD\Objects\$default\Elements\16000049" -ErrorAction SilentlyContinue).Element
+        $default = (Get-ItemProperty 'HKLM:\WOABCD\Objects\{9dea862c-5cdd-4e70-acc1-f32b344d4795}\Elements\23000003').Element
+        $ts = (Get-ItemProperty "HKLM:\WOABCD\Objects\$default\Elements\16000049" -ErrorAction SilentlyContinue).Element
     } finally {
         [gc]::Collect(); [gc]::WaitForPendingFinalizers()
-        reg.exe unload HKLM\T70BCD | Out-Null
+        reg.exe unload HKLM\WOABCD | Out-Null
     }
     if (-not $ts -or $ts[0] -ne 1) { Die 'test signing is not on in the stick BCD' }
     # Nothing on the stick that the ISO does not have (Windows' own System Volume Information aside).
@@ -182,8 +179,8 @@ try {
         Where-Object { -not $expected.ContainsKey($_.ToLower()) -and $_ -notmatch '^sources\\install\d*\.swm$' -and $_ -notmatch '^System Volume Information\\' })
     if ($extra) { Die ('the stick has files the ISO does not: ' + ($extra[0..7] -join ', ')) }
     Write-Host ''
-    Write-Host "Done. Install image as $($parts -join ', '), Setup image with the T70 drivers, test signing on." -ForegroundColor Green
-    Write-Host 'Plug the stick into the T70 Pro and start it from the stick.'
+    Write-Host "Done. Install image as $($parts -join ', '), Setup image with the tablet drivers in its driver store, test signing on." -ForegroundColor Green
+    Write-Host 'Plug the stick into the tablet and start it from the stick.'
 } finally {
     Dismount-DiskImage -ImagePath $Iso | Out-Null
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

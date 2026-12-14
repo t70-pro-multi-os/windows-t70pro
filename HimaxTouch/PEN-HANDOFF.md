@@ -1,4 +1,6 @@
-# T70 Pro: touch input is not proof of active pen support
+# MT6789: active pen
+
+## Evidence
 
 The captured effective stock DT (SHA-256
 a3dd45e28ee284f1995374091eca9634f68c88dfddc5ecd27a37cdcc877dd391)
@@ -20,22 +22,61 @@ has a conditional Himax pen implementation:
   path is gated by the configured byte (0x142a0–0x142a4).
 - himax_dev_set only allocates the separate himax-stylus input device
   when the configured byte is nonzero (0x1bf2c–0x1bf4c). The driver contains
-  explicit hover, tip, pressure, tilt and side-button handling. Presence of
-  those common module paths does not establish the tablet variant's sensor,
-  a pen protocol, or compatibility with any pen model.
+  explicit hover, tip, pressure, tilt and side-button handling.
 
-The [Windows driver](Driver.c) exposes a touchscreen/finger HID collection,
-not a pen collection. The common decoder expects the 56-byte T70 touch report;
-the optional 12-byte pen extension is not parsed. Finger contact pressure
-must not be presented as active-pen pressure. Do not enlarge the touch
-report or advertise a pen collection based only on the stock module names.
+The firmware observation comes from the touch firmware itself. The stock
+image Himax_firmware.bin (SHA-256
+49852ca3bcc829247f319372003a7c12fac2b3b9a517d61a50c066a24df26add,
+HX83132-D) carries its configuration block at flash 0x25500 (the CFG_VER
+descriptor); the info registers read by himax_mcu_tp_info_check map onto it
+as flash = SRAM - 0x10000400 + 0x2547a. In that block:
 
-Before implementing an active-pen branch, obtain matching board-variant
-evidence of a nonzero configured enable flag, a registered stock pen device,
-and actual valid pen packets for the same panel. Until then the correct status
-is: touch implemented; the captured DT does not enable stock active-pen
-registration; hardware and pen-protocol compatibility unknown. This audit
-did not transact with the controller or modify its firmware or DT.
+| Register (byte) | Flash | Value | Meaning |
+|---|---|---|---|
+| 0x1000059c (3) | 0x25619 | 1 | stylus function on |
+| 0x100005fc (2) | 0x25678 | 1 | pen ID format 2 |
+| 0x100005fc (3) | 0x25679 | 10 | pen coordinate ratio |
+
+The same mapping gives rx 32, tx 40, ten points, rx_ic 2, tx_ic 1 and an
+edge interrupt, the stock fixed defaults, which confirms it. The running
+firmware therefore appends the 12-byte pen block (stock STYLUS_INFO_SZ) to
+every event whether or not the AP parses it; the DT flag only decides
+whether Android reads it and registers himax-stylus. The stock driver has no
+stylus enable command (PEN_MODE_DATA is a diagnostic read), and nothing is
+written to the controller for the pen.
+
+## Windows implementation
+
+The driver reads the whole 68-byte event and decodes the pen block as stock
+himax_parse_report_points format 2 (HmDecodeEvent in HimaxCore): big-endian
+X, Y and pressure, signed X/Y tilt in degrees, a flag byte (bit0 hover,
+bit1 barrel, bit2 second button, bit3 ID frame, bits 4–7 ID part), then the
+battery byte or two ID bytes. The four ID parts form a 56-bit ID checked
+with the stock wgp_pen_id_crc hash. The stock checksum covers all 68 bytes
+when the stylus flag is set, so the pen block is accepted only under that
+sum; the finger report is accepted under its own 56-byte sum or the 68-byte
+sum. Coordinates past (max+1)*10-1 mean no pen, as in stock; an all-zero pen
+block is also taken as no pen.
+
+The VHF device adds a Digitizers Pen application collection with input
+report 3 (HM_HID_PEN_REPORT): Tip, Barrel, Secondary Barrel, In Range, X/Y
+over the finger screen's physical size at ten times its logical resolution
+with the null state, Tip Pressure 0–4095, X/Y Tilt in 0.01 degree over
+±60 degrees, and the pen ID as Transducer Serial Number and Part 2. Eraser
+and Invert are absent because stock never reports them; the battery byte has
+no known scale and is kept in HmDiag only. Pen and touch arbitration is left
+to Windows; the driver does not suppress fingers while the pen is in range.
+The pen leaves range after an interrupt fault, at D0 exit and after three
+pen blocks that fail the sum, so a lost pen cannot keep touch rejected.
+
+## Open on hardware
+
+Only a tablet with a compatible pen can show: the pen block contents without
+a pen (all zero or out-of-range coordinates), which checksum the firmware
+writes (its own block sum or one 68-byte sum; HmDiag FramesWholeChecksum and
+LastTail tell them apart), the tilt sign and axes, whether the second button
+is a secondary barrel or an eraser button, the battery scale, the pen ID
+format, and which pen protocol and pens the panel accepts.
 
 ## Exact Android-side selector
 

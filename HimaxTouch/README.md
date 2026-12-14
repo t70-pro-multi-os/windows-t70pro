@@ -8,10 +8,10 @@ KMDF/VHF 기반 ARM64 드라이버 소스와 미서명 SYS 파일을 만들었�
 
 - HimaxCore가 순정 HX83132 패킷을 검사하고, HID 변환기가 하드웨어 슬롯에 대응하는 접점 ID를 유지합니다.
 - INF는 Microsoft VHF가 요구하는 Vhf.sys lower filter를 기존 LowerFilters 목록을 보존하며 추가합니다. InfVerif는 실행하지 않았습니다.
-- HID Touch Screen 컬렉션은 10개 접점, Contact Count, Contact Count Maximum, 입력 보고서 ID 1(버퍼 72바이트), 기능 보고서 ID 2(버퍼 2바이트)를 정의합니다.
-- 입력 Contact Count는 현재 접점과 올림 상태를 알리는 이전 접점을 모두 셉니다. 활성 접점과 올림 접점을 앞쪽으로 압축하고, 올림 보고서에는 직전 좌표와 압력 0을 넣습니다.
+- HID Touch Screen 컬렉션은 10개 접점, Contact Count, Contact Count Maximum, 입력 보고서 ID 1(ID 포함 74바이트, `HM_HID_REPORT`와 같은 배치), 기능 보고서 ID 2(ID 포함 2바이트)를 정의합니다. 보고서 기술자는 `ReportDescriptor.h`에 있고, `DescriptorTest.c`가 기술자를 해석해 필드 위치를 `HM_HID_REPORT`와 대조합니다.
+- 입력 Contact Count는 현재 접점과 올림 상태를 알리는 이전 접점을 모두 셉니다. 활성 접점과 올림 접점을 앞쪽으로 압축하고, 올림 보고서에는 직전 좌표와 압력 0을 넣습니다. 눌린 접점이 없을 때의 올림 프레임과 해제 요청은 보고서를 보내지 않습니다. Contact Count 0은 이전 프레임의 이어지는 보고서라는 뜻이기 때문입니다.
 - Resource Hub 연결 경로를 열면 Windows가 이를 MtkI2c의 SPB 타깃으로 다시 연결합니다. MtkI2c `TargetConnect`가 I²C V2 설명자를 확인하므로 Himax는 SPB 타깃에 Resource Hub 전용 조회 IOCTL을 다시 보내지 않습니다. Himax 쪽은 주소 0x48, 400 kHz, raw/translated 자원에 같은 연결 ID, 단독 edge IRQ 하나, DTB의 GPIO9/하강 에지를 확인합니다.
-- PassiveHandling ISR은 50 ms 제한으로 0x30 명령을 보내고 56바이트를 읽는 SPB 결합 전송만 수행합니다. 주기적 폴링은 없습니다.
+- PassiveHandling ISR은 50 ms 제한으로 0x30 명령을 보내고 68바이트(손가락 보고서 56바이트와 펜 블록 12바이트)를 읽는 SPB 결합 전송만 수행합니다. 주기적 폴링은 없습니다.
 - 연속 3회 읽기·패킷 오류가 발생하면 오래된 대기 보고서를 버리고 접점 올림을 대기한 뒤 Windows IRQ를 비활성화합니다.
 - D0 진입은 HMXR 보드 준비 확인 뒤 간접 레지스터로 HX83132 ID를 직접 읽어 검증합니다. ID가 `[무시, 0x2a..0x2c, 0x13, 0x83]`와 맞지 않으면 입력 장치를 켜지 않습니다.
 - 최초 D0는 HMXR을 사용합니다. 이후 D0는 HMRD에서 GPIO152 리셋 해제와 GPIO9 입력 설정을 현재 값으로 확인합니다. 응답이 없거나 진입 번호가 일치하지 않으면 I²C에 접근하지 않습니다. 이어서 Resource Hub를 통해 칩 ID와 `0x900000a8`의 순정 실행 상태 `0x05`를 읽은 뒤에 입력을 다시 엽니다.
@@ -20,11 +20,22 @@ KMDF/VHF 기반 ARM64 드라이버 소스와 미서명 SYS 파일을 만들었�
 
 순정 Himax_firmware.bin(261,120바이트)의 AP CRC32C와 16바이트 descriptor를 해석·검사합니다. CRC/형식 검사는 정확한 파일 식별을 대신하지 않으며, 원본 manifest의 SHA-256으로 파일을 고정합니다. 상태가 유지된 절전 복귀에는 ID와 펌웨어 상태를 읽는 데 필요한 I²C 주소·버스트 설정만 사용합니다.
 
+## 펜
+
+- 순정 터치 펌웨어 설정 블록의 stylus 값이 1이고 펜 ID 형식 2, 좌표 배율 10입니다. 따라서 IC는 DT와 관계없이 이벤트마다 12바이트 펜 블록을 붙입니다. 순정 드라이버에는 펜을 켜는 명령이 없고, 이 드라이버도 펜 때문에 IC에 쓰는 값이 없습니다. 근거는 `PEN-HANDOFF.md`에 있습니다.
+- `HmDecodeEvent`가 순정 `himax_parse_report_points`의 형식 2대로 펜 블록을 해석합니다. 빅엔디언 X·Y·압력, 부호 있는 X/Y 기울기(도), 플래그(호버, 버튼, 두 번째 버튼, ID 프레임과 ID 조각 번호), 배터리 또는 ID 2바이트입니다. 손가락 보고서는 56바이트 합이나 68바이트 합 중 하나가 맞으면 받고, 펜 블록은 68바이트 합이 맞을 때만 받습니다. 펜 좌표가 순정 범위((최대+1)×10−1)를 넘거나 펜 블록이 전부 0이면 펜이 없는 것으로 봅니다.
+- 같은 VHF 장치에 Digitizers Pen 컬렉션(입력 보고서 ID 3, `HM_HID_PEN_REPORT` 20바이트)을 추가했습니다. Tip, Barrel, Secondary Barrel, In Range, X/Y(손가락과 같은 물리 크기, 논리 해상도 10배, NULL 상태 표시), Tip Pressure 0..4095, X/Y Tilt(0.01도 단위, ±60도), Transducer Serial Number와 Part 2(56비트 펜 ID)입니다. 지우개·반전은 순정이 보고하지 않아 넣지 않았습니다. 배터리는 눈금을 몰라 HID에 넣지 않고 진단 기록에만 남깁니다.
+- 방향 설정(`MtkOrientation`)은 펜 좌표를 손가락과 같게 바꾸고, 기울기도 축을 따라 바꿉니다. 펜 끝을 뗀 첫 보고서는 마지막 접촉 위치를, 범위를 벗어나는 보고서는 마지막 보고 위치를 씁니다. 펜 ID는 네 조각이 모여 순정 해시(다항식 0x43)가 맞을 때만 씁니다.
+- 펜과 손가락 사이의 입력 거부는 Windows 표준 동작에 맡깁니다. 드라이버는 펜이 있어도 손가락을 거르지 않습니다.
+- 펜 샘플은 손가락 프레임과 따로 대기열(8개, 가득 차면 가장 오래된 것을 버림)에 넣고, VHF 준비 토큰 하나에 보고서 하나씩 손가락과 번갈아 보냅니다. 연속 3회 버스 오류로 인터럽트를 끌 때, D0를 나갈 때, 펜 블록 합 오류가 3회 이어질 때 펜을 범위 밖으로 보고합니다. 토큰이 없으면 다음 D0 진입 뒤 먼저 보냅니다.
+- 진단 기록 HmDiag는 버전 2(160바이트)입니다. 펜 블록 분류, 범위 안·펜 끝 접촉·ID 프레임 수, ID 확인 결과, 펜 보고서 수, 버린 샘플 수, 마지막 배터리 바이트, 68바이트 합으로만 받은 손가락 보고서 수, 마지막 펜 블록 원본을 담습니다. `Platforms/Teclast/t70proPkg/Tools/decode-input-diag.py`로 읽습니다.
+- 실기에서 확인하지 않은 것: 펜이 없을 때 펜 블록 내용, 검사합 위치, 기울기 부호, 두 번째 버튼의 뜻, 배터리 눈금, 펜 ID 형식과 맞는 펜 종류입니다.
+
 ## 장치 활성화 조건과 미확인 사항
 
 INF의 ACPI\HANA8313에 대응하는 HXT0와 HMXR을 플랫폼 ACPI에 구현했습니다. `_DEP`는 I2T0와 GPO0이고 `_CRS`는 I²C V2/0x48/400 kHz와 GPIO9 Edge/ActiveLow입니다. HMXR은 두 부모 준비와 터치 준비 여부·주소·핀·버전을 모두 검사합니다. 보드 공급자와 터치 DXE는 현재 FV에 포함됩니다. HMXR은 보드 자원, 칩 펌웨어 실행 상태와 터치 DXE 시작을 확인합니다. 유휴 상태에서도 준비 값을 내보냅니다. Windows는 인터럽트를 열기 전에 대기 중인 보고서를 한 번 읽습니다.
 
-T70GpioPlatformDxe는 런타임 DTB·GPIO9 입력·GPIO152 리셋 해제·EINT 소유 상태를 확인하고 I²C master를 단독으로 열어 HX83132 ID와 정상 보고, 읽기 뒤 IRQ 해제를 확인합니다. 주파수는 400 kHz를 요청하며 분주 결과 100~400 kHz만 허용합니다. 부팅당 통신 검증은 최대 3회이고 소유권 반환 실패 때는 보드 프로토콜을 발행하지 않습니다. 입력 드라이버가 시작한 뒤 새 정상 보고를 확인해야 EBS에서 준비 값을 남기며, 오류·중단·반복 EBS 때 취소합니다. 전원을 잃은 경우의 초기화는 별도 경로가 필요합니다.
+MtkGpioPlatformDxe는 런타임 DTB·GPIO9 입력·GPIO152 리셋 해제·EINT 소유 상태를 확인하고 I²C master를 단독으로 열어 HX83132 ID와 정상 보고, 읽기 뒤 IRQ 해제를 확인합니다. 주파수는 400 kHz를 요청하며 분주 결과 100~400 kHz만 허용합니다. 부팅당 통신 검증은 최대 3회이고 소유권 반환 실패 때는 보드 프로토콜을 발행하지 않습니다. 입력 드라이버가 시작한 뒤 새 정상 보고를 확인해야 EBS에서 준비 값을 남기며, 오류·중단·반복 EBS 때 취소합니다. 전원을 잃은 경우의 초기화는 별도 경로가 필요합니다.
 
 순정 바이너리에서 이벤트 읽기 함수와 패킷 형식은 확인했지만, 실제 보드의 IRQ provider, 극성·트리거 설정, 읽기 완료 후 IRQ 해제 동작은 장비에서 검증하지 않았습니다. 따라서 ARM64 빌드와 변환기 검사 통과를 실기기 터치 지원 완료로 간주하면 안 됩니다.
 
@@ -35,11 +46,11 @@ T70GpioPlatformDxe는 런타임 DTB·GPIO9 입력·GPIO152 리셋 해제·EINT �
     python3 Windows/build.py --himax
     python3 Windows/build.py --himax --test
 
-첫 명령은 서명하거나 설치하지 않고 Windows/Build/HimaxTouch.sys를 ARM64 native driver로 교차 빌드합니다. 두 번째 명령은 실제 패킷 변환 코드와 Driver.c를 포함한 ARM64 PE harness를 실행합니다. Unicorn에서 실제 HmInterruptIsr, HmReadWork, HmD0Entry, HmD0Exit, HmVhfReady 경로를 실행하고 WDF/VHF/SPB/kernel 호출만 모의합니다. 칩 ID 성공·불일치, 인터페이스 재확인·소진, sense-on 명령 순서, HMXR 실패·재진입 시 무통신 거부, raw/translated 자원 불일치·잘못된 IRQ·누락을 검사합니다. Resource Hub 경로 열기부터 HmPrepare 성공/해제까지 실행하고, SPB 타깃에 Resource Hub 조회 IOCTL을 보내지 않는지 확인합니다. 잘못된 raw/translated 자원과 대상 생성/열기·인터럽트 생성 실패 뒤 정리도 검사합니다. I²C 설명자 검사는 MtkI2c의 `TargetConnect` 콜백 테스트에서 실행합니다. 동기식 VHF 준비 콜백, 제출 실패 뒤 다음 토큰 대기, 세 번 연속 읽기 실패 후 올림·IRQ 중단, 큐 넘침 뒤 재동기화, 준비 토큰 대기 중 FIFO 보존과 작업 반복 실행 방지, lift 제출 중 새 overflow 보존, 50 ms SPB 요청 구성을 확인합니다. 이 검사는 Windows 커널에서 드라이버 적재, 실제 IRQ line, 컨트롤러 전기 동작을 확인하지 않습니다. 태블릿에는 접근하지 않습니다.
+첫 명령은 서명하거나 설치하지 않고 Windows/Build/HimaxTouch.sys를 ARM64 native driver로 교차 빌드합니다. 두 번째 명령은 실제 패킷 변환 코드와 Driver.c를 포함한 ARM64 PE harness를 실행합니다. Unicorn에서 실제 HmInterruptIsr, HmReadWork, HmD0Entry, HmD0Exit, HmVhfReady 경로를 실행하고 WDF/VHF/SPB/kernel 호출만 모의합니다. 칩 ID 성공·불일치, 인터페이스 재확인·소진, sense-on 명령 순서, HMXR 실패·재진입 시 무통신 거부, raw/translated 자원 불일치·잘못된 IRQ·누락을 검사합니다. Resource Hub 경로 열기부터 HmPrepare 성공/해제까지 실행하고, SPB 타깃에 Resource Hub 조회 IOCTL을 보내지 않는지 확인합니다. 잘못된 raw/translated 자원과 대상 생성/열기·인터럽트 생성 실패 뒤 정리도 검사합니다. I²C 설명자 검사는 MtkI2c의 `TargetConnect` 콜백 테스트에서 실행합니다. 동기식 VHF 준비 콜백, 제출 실패 뒤 다음 토큰 대기, 세 번 연속 읽기 실패 후 올림·IRQ 중단, 큐 넘침 뒤 재동기화, 준비 토큰 대기 중 FIFO 보존과 작업 반복 실행 방지, lift 제출 중 새 overflow 보존, 50 ms SPB 요청 구성을 확인합니다. 펜 블록 해석, 펜 컬렉션 기술자 해석과 보고서 왕복, 펜 대기열과 범위 이탈·오류 경로도 같은 검사에 들어 있습니다. 이 검사는 Windows 커널에서 드라이버 적재, 실제 IRQ line, 컨트롤러 전기 동작을 확인하지 않습니다. 태블릿에는 접근하지 않습니다.
 
 ## 명시적 플래시 페이지 쓰기와 하드웨어 CRC
 
-공통 코어에 `HmProgramT70Firmware`와 `HmVerifyT70FirmwareFlash`를 구현했다. 순정 HX83132 모듈의 실제 ARM64 함수를 실행해 1,020개 페이지의 16+240바이트 쓰기, 53,041개 버스 요청과 하드웨어 CRC 14개 요청을 C 구현과 대조했다. 준비 지연 두 번, 페이지 busy 101회 제한, CRC busy 제한도 대조했다. 페이지 timeout은 101번 읽고 100번 기다리며, CRC timeout은 원본의 모호한 0 반환 대신 HmTimeout으로 끝낸다. 원본 CRC timeout의 진단 콜백은 검증한 함수 포인터 경계에서 모의 처리했다.
+공통 코어에 `HmProgramFirmware`와 `HmVerifyFirmwareFlash`를 구현했다. 순정 HX83132 모듈의 실제 ARM64 함수를 실행해 1,020개 페이지의 16+240바이트 쓰기, 53,041개 버스 요청과 하드웨어 CRC 14개 요청을 C 구현과 대조했다. 준비 지연 두 번, 페이지 busy 101회 제한, CRC busy 제한도 대조했다. 페이지 timeout은 101번 읽고 100번 기다리며, CRC timeout은 원본의 모호한 0 반환 대신 HmTimeout으로 끝낸다. 원본 CRC timeout의 진단 콜백은 검증한 함수 포인터 경계에서 모의 처리했다.
 
 대조에서 페이지 전송 제어값, WIP의 제어/명령/읽기 주소, SPI200 FIFO 예외 주소의 빠진 0을 수정했다. FIFO `0x8000002c`의 긴 전송은 주소 자동 증가를 끄며 일반 주소와 구분한다. CRC 길이 쓰기는 4바이트 `[count_lo,count_hi,0x99,0x00]`다. ASan/UBSan 공통 코어 검사 181,120개가 통과했다. 시작 경로 23가지와 지원하는 sense-off 경로 17가지는 순정 ARM64 실행 결과와 전송·대기 순서를 대조했다.
 

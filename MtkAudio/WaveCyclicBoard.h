@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVECYCLIC_BOARD_H
-#define T70_WAVECYCLIC_BOARD_H
+#ifndef MTK_WAVECYCLIC_BOARD_H
+#define MTK_WAVECYCLIC_BOARD_H
 #include "WaveCyclicPortOwner.h"
 #include "AfeIrqRecovery.h"
 extern "C" {
 #include "AfeMapping.h"
 }
-struct T70_WAVECYCLIC_BOARD_CONTRACT {
+struct MTK_WAVECYCLIC_BOARD_CONTRACT {
  void *Context;
  NTSTATUS (*ClaimDomain)(void *);
  NTSTATUS (*ReleaseDomain)(void *);
@@ -19,14 +19,14 @@ struct T70_WAVECYCLIC_BOARD_CONTRACT {
  // runs after the mapping lease and before PortCls/IRQ setup (which read AFE
  // registers); PowerOff runs after IRQ disconnect and stream detach, before
  // the lease ends. PowerOff is attempted whenever PowerOn was attempted.
- NTSTATUS (*PowerOn)(void *,T70_AFE_MAPPED_IO *)=nullptr;
- NTSTATUS (*PowerOff)(void *,T70_AFE_MAPPED_IO *)=nullptr;
+ NTSTATUS (*PowerOn)(void *,MTK_AFE_MAPPED_IO *)=nullptr;
+ NTSTATUS (*PowerOff)(void *,MTK_AFE_MAPPED_IO *)=nullptr;
 };
-struct T70_WAVECYCLIC_BOARD {
- T70_WAVECYCLIC_PORT_OWNER Port;
- T70_AFE_IRQ_RECOVERY Irq;
- T70_AFE_MAPPING_OWNER Mapping;
- T70_WAVECYCLIC_BOARD_CONTRACT Contract;
+struct MTK_WAVECYCLIC_BOARD {
+ MTK_WAVECYCLIC_PORT_OWNER Port;
+ MTK_AFE_IRQ_RECOVERY Irq;
+ MTK_AFE_MAPPING_OWNER Mapping;
+ MTK_WAVECYCLIC_BOARD_CONTRACT Contract;
  PUNKNOWN Parent;
  PRESOURCELIST Resources;
  NTSTATUS StartStatus,CleanupStatus;
@@ -50,8 +50,8 @@ struct T70_WAVECYCLIC_BOARD {
  * retain remaining ownership for explicit Close. Success is port+masked IRQ
  * initialization only, not RUN admission, publication, or audible playback.
  */
-NTSTATUS T70WaveCyclicBoardOpen(T70_WAVECYCLIC_BOARD *,PDEVICE_OBJECT,PDEVICE_OBJECT,
- PIRP,PUNKNOWN,PUNKNOWN,PRESOURCELIST,const T70_WAVECYCLIC_MINIPORT_PROVIDER &,
- const T70_WAVECYCLIC_BOARD_CONTRACT &);
-NTSTATUS T70WaveCyclicBoardClose(T70_WAVECYCLIC_BOARD *);
+NTSTATUS MtkWaveCyclicBoardOpen(MTK_WAVECYCLIC_BOARD *,PDEVICE_OBJECT,PDEVICE_OBJECT,
+ PIRP,PUNKNOWN,PUNKNOWN,PRESOURCELIST,const MTK_WAVECYCLIC_MINIPORT_PROVIDER &,
+ const MTK_WAVECYCLIC_BOARD_CONTRACT &);
+NTSTATUS MtkWaveCyclicBoardClose(MTK_WAVECYCLIC_BOARD *);
 #endif

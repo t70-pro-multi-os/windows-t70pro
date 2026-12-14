@@ -14,6 +14,8 @@
 #define MG_MMIO_LENGTH 0x1000U
 #define MG_SPACES 8U
 #define MG_CONN_PIN_FIELDS 8U
+/* EINT0..31 have a hardware debouncer (stock legacy map: debounce for i<32). */
+#define MG_DEBOUNCE_EINTS 32U
 #include "PinMap.h"
 /* Same values as the documented GpioClx pull configuration constants. */
 typedef enum { MgPullDefault, MgPullUp, MgPullDown, MgPullNone } MG_PULL;
@@ -26,9 +28,12 @@ typedef struct {
 } MG_IO;
 typedef struct {
   uint8_t Mode,Direction,Output,Kind,Saved,IrqSaved,Sensitivity,Polarity,Pad,IoAlias,Pull;
+  uint8_t SavedDrive; /* function pins: inherited raw drive + 1, 0 = drive untouched */
   uint8_t SharedIndex,SharedTarget,ContextValid,ContextMode,ContextDirection;
   uint8_t ContextOutput,ContextPad,ContextSchmitt,ContextDrive,ContextRsel,ContextEh;
   uint8_t ContextSensitivity,ContextPolarity,ContextUnmasked;
+  /* Inherited EINT debounce byte of an owned line below MG_DEBOUNCE_EINTS. */
+  uint8_t Debounce,DebounceSaved,ContextDebounce;
 } MG_PIN;
 typedef struct {
   MG_FIELD Field;
@@ -72,8 +77,18 @@ MG_STATUS MgConnPinsAcquire(MG_CORE *);
 MG_STATUS MgConnPinsRead(MG_CORE *,unsigned,unsigned,uint32_t *);
 MG_STATUS MgConnPinsWrite(MG_CORE *,unsigned,unsigned,uint32_t);
 MG_STATUS MgConnPinsRelease(MG_CORE *);
+/* GpioClx pin muxing (MsftFunctionConfig). Function 1..7 is the raw mux
+ * value; 0 is GPIO and belongs to MgConnect. Drive -1 keeps the pad drive,
+ * else raw 0..7, accepted only for a drive field no other pin shares. The pad
+ * is configured while still a GPIO input, then muxed. Disconnect, Stop and a
+ * failed connect restore the inherited mux, pad, latch and drive. */
+#define MG_FUNCTION_KIND 5U
+MG_STATUS MgConnectFunction(MG_CORE *,unsigned,unsigned,MG_PULL,int);
+MG_STATUS MgDisconnectFunction(MG_CORE *,unsigned);
 MG_STATUS MgConnect(MG_CORE *,unsigned,int);
 MG_STATUS MgConnectEx(MG_CORE *,unsigned,int,MG_PULL);
+/* Initial is -1 to keep the latch, or the first output level (0 or 1). */
+MG_STATUS MgConnectWithLevel(MG_CORE *,unsigned,int,MG_PULL,int Initial);
 MG_STATUS MgDisconnect(MG_CORE *,unsigned,int);
 MG_STATUS MgDisconnectInputOutput(MG_CORE *,unsigned,int);
 MG_STATUS MgDisableInterrupt(MG_CORE *,unsigned);
@@ -87,4 +102,25 @@ MG_STATUS MgQuery(MG_CORE *,unsigned,uint32_t,uint32_t *,uint32_t *);
 MG_STATUS MgRead(MG_CORE *,unsigned,int,uint32_t *);
 MG_STATUS MgWrite(MG_CORE *,unsigned,uint32_t,uint32_t);
 uint32_t MgValidMask(unsigned);
+/* Read-only view of one interrupt line for diagnostics: EINT status, raw
+ * status, mask, sensitivity, polarity and domain bits; for a line with a pad
+ * also the GPIO input level, the pinmux, the pull and input-enable fields and,
+ * below MG_DEBOUNCE_EINTS, the EINT debounce enable. Never writes MMIO and
+ * never changes core state, including on a read failure. The caller
+ * guarantees powered, mapped MMIO. */
+#define MG_SNAPSHOT_PENDING 0x01U /* EINT STA */
+#define MG_SNAPSHOT_MASKED 0x02U  /* EINT MASK */
+#define MG_SNAPSHOT_LEVEL 0x04U   /* EINT SENS: level, else edge */
+#define MG_SNAPSHOT_HIGH 0x08U    /* EINT POL: high/rising, else low/falling */
+#define MG_SNAPSHOT_INPUT 0x10U   /* GPIO DIN level */
+#define MG_SNAPSHOT_NO_PAD 0x20U  /* PMIC EINT route: no GPIO pad, no DIN */
+#define MG_SNAPSHOT_DOMAIN 0x40U  /* EINT DOMAIN: routed to this processor */
+#define MG_SNAPSHOT_VALID 0x80U   /* every read succeeded */
+#define MG_SNAPSHOT_RAW 0x100U    /* EINT RAW_STAT */
+#define MG_SNAPSHOT_DEBOUNCE 0x200U /* EINT debounce enabled (EINT0..31) */
+#define MG_SNAPSHOT_PULL_UP 0x400U  /* pad pull-up enabled */
+#define MG_SNAPSHOT_PULL_DOWN 0x800U /* pad pull-down enabled */
+#define MG_SNAPSHOT_INPUT_ENABLED 0x1000U /* pad input buffer (IES) enabled */
+#define MG_SNAPSHOT_GPIO_MODE 0x2000U /* pinmux is GPIO (mode 0) */
+MG_STATUS MgSnapshotInterrupt(MG_CORE *,unsigned,uint32_t *);
 #endif

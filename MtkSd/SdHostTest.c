@@ -27,6 +27,7 @@ typedef struct {
     unsigned Delayed;
     unsigned ClockSwitches;
     unsigned ReadyAt;
+    unsigned BusIdleAt;
     bool Source;
     bool ClockFault;
     bool GateFault;
@@ -108,6 +109,10 @@ Delay(void *Context, uint32_t Microseconds)
     HOST *Host = Context;
     CHECK(Microseconds == 1);
     ++Host->Delayed;
+    if (Host->BusIdleAt != 0 && Host->Delayed >= Host->BusIdleAt) {
+        Host->Registers[Status / 4] &= ~3U;
+        Host->BusIdleAt = 0;
+    }
     if (Host->Source && !Host->ClockFault && Host->Delayed >= Host->ReadyAt) {
         Host->Registers[Config / 4] |= ClockStable;
     }
@@ -123,12 +128,13 @@ int
 main(void)
 {
     HOST Host = {0};
-    const T70_SD_DMA_IO Registers = {&Host, Read, Write, Fence};
-    const T70_SD_HOST_IO Io = {&Registers, &Host, Gate, SetPads, Delay};
+    const MTK_SD_DMA_IO Registers = {&Host, Read, Write, Fence};
+    const MTK_SD_HOST_IO Io = {&Registers, &Host, Gate, SetPads, Delay};
     uint32_t Actual = UINT32_MAX;
     uint32_t Rate;
     unsigned Writes;
     unsigned Delayed;
+    unsigned Switches;
 
     CHECK(Gate(&Host, true));
     Host.Registers[IntEnable / 4] = 0x1234;
@@ -138,7 +144,7 @@ main(void)
     Host.Registers[Patch2 / 4] = 0x204080f0;
     {
         uint32_t Step = UINT32_MAX;
-        CHECK(T70SdResetHostStep(&Io, &Step) && Step == 0);
+        CHECK(MtkSdResetHostStep(&Io, &Step) && Step == 0);
     }
     CHECK(Host.PadSetups == 1 && Host.Delayed == 2);
     CHECK(Host.Registers[Config / 4] == 9);
@@ -154,53 +160,72 @@ main(void)
     CHECK(Host.Registers[Status / 4] == (1U << 30));   /* no SPM-MSDC ack wait */
     /* A high-speed AXI setting clears single burst. */
     Host.Registers[Emmc50Config2 / 4] = 0x0f000000;
-    CHECK(T70SdResetHost(&Io) && Host.Registers[Patch1 / 4] == 0xfffe4309);
+    CHECK(MtkSdResetHost(&Io) && Host.Registers[Patch1 / 4] == 0xfffe4309);
     Host.Registers[Emmc50Config2 / 4] = 0;
-    CHECK(T70SdResetHost(&Io) && Host.Registers[Patch1 / 4] == 0xffff4309);
+    CHECK(MtkSdResetHost(&Io) && Host.Registers[Patch1 / 4] == 0xffff4309);
     CHECK(Host.PadSetups == 3);
-    CHECK(T70SdSetBusWidth(&Io, 4));
+    CHECK(MtkSdSetBusWidth(&Io, 4));
     CHECK(Host.Registers[CardConfig / 4] == 0x03890190);
-    CHECK(!T70SdSetBusWidth(&Io, 8));
+    CHECK(!MtkSdSetBusWidth(&Io, 8));
 
-    CHECK(T70SdSetCardClock(&Io, 400000, &Actual));
+    Host.Registers[Status / 4] |= 3U;
+    Delayed = Host.Delayed;
+    Host.BusIdleAt = Delayed + 4;
+    CHECK(MtkSdSetBusWidth(&Io, 1) && Host.Delayed == Delayed + 4);
+    CHECK(Host.Registers[CardConfig / 4] == 0x03880190);
+    CHECK(MtkSdSetBusWidth(&Io, 4));
+
+    CHECK(MtkSdSetCardClock(&Io, 400000, &Actual));
     CHECK(Actual == 382352 && (Host.Registers[Config / 4] & 0xfff00) == 0x1100);
     CHECK((Host.Registers[Config / 4] & (ClockStable | CardClock)) == (ClockStable | CardClock));
     CHECK(Host.Registers[CardConfig / 4] == 0x03890190);
-    CHECK(T70SdSetCardClock(&Io, 25000000, &Actual));
+    CHECK(MtkSdSetCardClock(&Io, 25000000, &Actual));
     CHECK(Actual == 13000000 && (Host.Registers[Config / 4] & 0xfff00) == 0);
     CHECK((Host.Registers[CardConfig / 4] >> 24) == 4);
     for (Rate = 1588; Rate < 25000000; Rate += 8191) {
-        CHECK(T70SdSetCardClock(&Io, Rate, &Actual));
+        CHECK(MtkSdSetCardClock(&Io, Rate, &Actual));
         CHECK(Actual != 0 && Actual <= Rate);
         CHECK(Actual == 13000000 ||
               (uint64_t)(Actual + 1) * (4U * ((Host.Registers[Config / 4] >> 8) & 0xfffU)) > 26000000U);
     }
-    CHECK(T70SdSetCardClock(&Io, 0, &Actual) && Actual == 0 && !Host.Source);
+    Host.Registers[Status / 4] |= 3U;
+    Delayed = Host.Delayed;
+    Host.BusIdleAt = Delayed + 4;
+    CHECK(MtkSdSetCardClock(&Io, 25000000, &Actual) && Actual == 13000000);
+    CHECK(Host.Delayed >= Delayed + 4);
+    Host.Registers[Status / 4] = 0;
+
+    /* A card clock stop keeps the source running for the dump path. */
+    Switches = Host.ClockSwitches;
+    CHECK(MtkSdSetCardClock(&Io, 0, &Actual) && Actual == 0 && Host.Source);
+    CHECK((Host.Registers[Config / 4] & CardClock) == 0 && Host.ClockSwitches == Switches);
 
     Writes = Host.Writes;
-    CHECK(!T70SdSetCardClock(&Io, 1587, &Actual));
-    CHECK(!T70SdSetCardClock(&Io, 25000001, &Actual));
+    CHECK(!MtkSdSetCardClock(&Io, 1587, &Actual));
+    CHECK(!MtkSdSetCardClock(&Io, MTK_SD_MAX_HZ + 1U, &Actual));
     Host.Registers[Status / 4] = 2;
-    CHECK(!T70SdSetCardClock(&Io, 400000, &Actual));
-    CHECK(!T70SdSetBusWidth(&Io, 1));
+    Delayed = Host.Delayed;
+    CHECK(!MtkSdSetCardClock(&Io, 400000, &Actual) && Host.Delayed == Delayed + 100);
+    Delayed = Host.Delayed;
+    CHECK(!MtkSdSetBusWidth(&Io, 1) && Host.Delayed == Delayed + 100);
     Host.Registers[Status / 4] = 0;
     Host.Registers[DmaConfig / 4] = 1;
-    CHECK(!T70SdSetCardClock(&Io, 400000, &Actual));
+    CHECK(!MtkSdSetCardClock(&Io, 400000, &Actual));
     CHECK(Host.Writes == Writes && Actual == 0);
     /* Reset stops an active DMA first, as msdc_reset_hw does. */
     CHECK(Gate(&Host, true));
-    CHECK(T70SdResetHost(&Io) && Host.PadSetups == 4);
+    CHECK(MtkSdResetHost(&Io) && Host.PadSetups == 4);
     Host.Registers[DmaConfig / 4] = 0;
     CHECK(Gate(&Host, false));
 
     Host.ClockFault = true;
     Delayed = Host.Delayed;
-    CHECK(!T70SdSetCardClock(&Io, 400000, &Actual));
+    CHECK(!MtkSdSetCardClock(&Io, 400000, &Actual));
     CHECK(Host.Delayed == Delayed + 100 && !Host.Source && Actual == 0);
     CHECK((Host.Registers[Config / 4] & CardClock) == 0);
     Host.ClockFault = false;
     Host.GateFault = true;
-    CHECK(!T70SdSetCardClock(&Io, 400000, &Actual));
+    CHECK(!MtkSdSetCardClock(&Io, 400000, &Actual));
     CHECK(!Host.Source && Actual == 0);
     Host.GateFault = false;
     CHECK(Gate(&Host, true));
@@ -209,27 +234,27 @@ main(void)
         uint32_t Step;
         Delayed = Host.Delayed;
         Host.DmaFault = true;
-        CHECK(!T70SdResetHostStep(&Io, &Step) && Step == 3);
+        CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 3);
         CHECK(Host.Delayed == Delayed + 10000 && Host.PadSetups == 4);
         Host.DmaFault = false;
         Host.Registers[DmaControl / 4] = 0;
         Delayed = Host.Delayed;
         Host.CoreFault = true;
-        CHECK(!T70SdResetHostStep(&Io, &Step) && Step == 4);
+        CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 4);
         CHECK(Host.Delayed == Delayed + 10000 && Host.PadSetups == 4);
         Host.CoreFault = false;
         Host.FifoFault = true;
         Delayed = Host.Delayed;
-        CHECK(!T70SdResetHostStep(&Io, &Step) && Step == 6);
+        CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 6);
         CHECK(Host.Delayed == Delayed + 10001 && Host.PadSetups == 4);
         Host.FifoFault = false;
         Host.PadFault = true;
-        CHECK(!T70SdResetHostStep(&Io, &Step) && Step == 10);
+        CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 10);
         CHECK(Host.PadSetups == 5);
         Host.PadFault = false;
     }
-    CHECK(T70SdResetHost(&Io));
-    CHECK(T70SdSetCardClock(&Io, 400000, &Actual) && Actual == 382352);
+    CHECK(MtkSdResetHost(&Io));
+    CHECK(MtkSdSetCardClock(&Io, 400000, &Actual) && Actual == 382352);
     CHECK(Host.PadSetups == 6);
     printf("MSDC clock and reset checks passed: %u\n", Checks);
     return 0;

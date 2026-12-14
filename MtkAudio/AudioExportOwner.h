@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AUDIO_EXPORT_OWNER_H
-#define T70_AUDIO_EXPORT_OWNER_H
+#ifndef MTK_AUDIO_EXPORT_OWNER_H
+#define MTK_AUDIO_EXPORT_OWNER_H
 #include <portcls.h>
 #include "AudioServiceSinkOwner.h"
 /* Stable zeroed nonpaged storage owned by Parent. Wrap/Drain callers retain
@@ -19,7 +19,9 @@
  * or queued notification drain: perform those separately before freeing state.
  * Service-group calls forward to the ORIGINAL group; IRQ Notify must continue
  * targeting that group, not allocate an unrelated replacement group. */
-struct T70_AUDIO_EXPORT_OWNER {volatile LONG Gate,WorkGate,CollectionGate,ReclaimBusy;void *volatile Members;T70_AUDIO_SERVICE_GATE ServiceGate;};
+// CopyCalls/CopyBytes: diagnostic count of admitted channel CopyTo calls.
+struct MTK_AUDIO_EXPORT_OWNER {volatile LONG Gate,WorkGate,CollectionGate,ReclaimBusy;void *volatile Members;MTK_AUDIO_SERVICE_GATE ServiceGate;
+ volatile LONG CopyCalls,CopyBytes;};
 /* Permanently denies new proxy work and Wrap, without invalidating COM refs.
  * Nonblocking PASSIVE: NOT_READY until admitted method forwarding has returned.
  * Status methods return DEVICE_NOT_READY; scalar/pointer getters return zero /
@@ -40,17 +42,26 @@ struct T70_AUDIO_EXPORT_OWNER {volatile LONG Gate,WorkGate,CollectionGate,Reclai
  * available while paused and inherits this same gate. Resume allows even late
  * queued callbacks as CURRENT service work, so current buffers/provider state
  * must already be valid. Permanent Quiesce/Drain seals it and cannot resume. */
-NTSTATUS T70AudioExportPauseServices(T70_AUDIO_EXPORT_OWNER *);
-NTSTATUS T70AudioExportResumeServices(T70_AUDIO_EXPORT_OWNER *);
-NTSTATUS T70AudioExportQuiesce(T70_AUDIO_EXPORT_OWNER *);
+NTSTATUS MtkAudioExportPauseServices(MTK_AUDIO_EXPORT_OWNER *);
+NTSTATUS MtkAudioExportResumeServices(MTK_AUDIO_EXPORT_OWNER *);
+NTSTATUS MtkAudioExportQuiesce(MTK_AUDIO_EXPORT_OWNER *);
 // Quiesces proxy work and removes/drains every tracked service sink. Does not
 // drain IRQ/DPC/work producers or borrowed pointers, nor stop DMA. All members
 // must be registered exclusively through these proxies. Nodes remain owned
 // until final proxy Drain; group/sink references are released on successful
 // member rundown to avoid a sink→exported-proxy ownership cycle.
-NTSTATUS T70AudioExportDrainServices(T70_AUDIO_EXPORT_OWNER *);
-NTSTATUS T70AudioExportWrap(T70_AUDIO_EXPORT_OWNER *,PUNKNOWN Parent,
+NTSTATUS MtkAudioExportDrainServices(MTK_AUDIO_EXPORT_OWNER *);
+NTSTATUS MtkAudioExportWrap(MTK_AUDIO_EXPORT_OWNER *,PUNKNOWN Parent,
  PMINIPORTWAVECYCLICSTREAM,PDMACHANNEL,PSERVICEGROUP,
  PMINIPORTWAVECYCLICSTREAM *,PDMACHANNEL *,PSERVICEGROUP *);
-NTSTATUS T70AudioExportDrain(T70_AUDIO_EXPORT_OWNER *);
+NTSTATUS MtkAudioExportDrain(MTK_AUDIO_EXPORT_OWNER *);
+/* End of one publication, not teardown: every proxy of the previous Wrap has
+ * had its final Release (PortCls closed the pin). Removes the service-sink
+ * members registered through it, frees their nodes and leaves the owner open
+ * for the next Wrap. Nonblocking PASSIVE, no change on failure:
+ * STATUS_DEVICE_BUSY while any proxy is alive, NOT_READY while a member
+ * callback is still running (retry) or once Quiesce/Drain closed the owner.
+ * The shared service gate is left as it is. Serialized by the owner with Wrap
+ * and the teardown calls. */
+NTSTATUS MtkAudioExportRecycle(MTK_AUDIO_EXPORT_OWNER *);
 #endif

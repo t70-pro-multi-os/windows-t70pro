@@ -1,4 +1,4 @@
-# T70Pro Windows display-only driver
+# MT6789 Windows display-only driver
 
 `MtkDisplay.sys` is a software display-only miniport for an inherited BGRX8
 scanout. It is based on Microsoft's MIT-licensed KMDOD DDI/mode-management
@@ -34,18 +34,25 @@ Implemented paths:
   timings. No async completion is advertised.
 
 Valid D1/D2/D3 notifications succeed while blanking and unmapping the inherited
-buffer; all present/crash/visibility writes are gated. Gated presents succeed and
-drop the frame, and visibility and VidPN commits (including `PathPoweredOff`) are
-recorded, as the WDK requires while a monitor is off; the next scanout is a full
-repaint. A D0 transition calls `DxgkCbAcquirePostDisplayOwnership` and validates
+buffer. All scanout writes, including crash writes, stay gated. A bound source
+has a best-effort paged shadow in physical orientation (width × height × 4).
+Each validated present updates it even with the monitor off. An explicit hide,
+path removal or rotation change invalidates the previous image. On a visible,
+validated D0 the last valid image is copied to the new pitch without waiting
+for another present. The next present still repaints the whole display.
+Without a shadow, gated frames are counted as dropped and a new present is
+required. Stop and removal release the shadow.
+
+A D0 transition calls `DxgkCbAcquirePostDisplayOwnership` and validates
 fresh ACPI/layout data before mapping again, including adapter and monitor
 ordering. When Dxgk has no current POST mode (failure or `Width` 0, normal outside
 hibernate resume) the DFBI read identically on both sides of the call describes
 the scanout. Start and D0 accept the boot-time `D3DDDI_ID_UNINITIALIZED` target
 and ignore an `R8G8B8` report. D0 to D0 changes nothing, and visibility requested
 without a child D0 notification brings the scanout back. A failed reacquisition
-stays unmapped and reports the actual status. Native geometry changes are
-rejected until mode rebuilding is supported.
+stays unmapped and reports the actual status. A later D0 or visibility-on
+request can retry the check without reusing the rejected geometry. Native
+geometry changes are rejected until mode rebuilding is supported.
 These callbacks do not switch panel/DSI power or prove recovery from power loss.
 Panel/DSI cold start, backlight control and Mali WDDM rendering remain absent.
 
@@ -69,9 +76,33 @@ Sources:
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmdt/ne-d3dkmdt-_d3dkmdt_vidpn_present_path_rotation
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkcb_acquire_post_display_ownership
 
+## Display power diagnostics
+
+The service key `HKLM\SYSTEM\CurrentControlSet\Services\MtkDisplay` contains
+two best-effort REG_BINARY values. `MtkDisplayStart` records startup, and
+`MtkDisplayPower` holds eight 112-byte little-endian entries. The sequence
+starts at 1. A zero sequence marks an unused slot. The driver takes each
+snapshot under the present mutex and writes it after releasing the mutex.
+No pixels are written to the registry.
+
+| Byte offset | Fields in order (32 bits unless indicated) |
+| --- | --- |
+| 0 | Version 1, sequence, event (1 adapter, 2 child, 3 visibility), requested state or visibility, power action |
+| 20 | Adapter and monitor DEVICE_POWER_STATE, flags (1 mapped and ready, 2 hidden, 4 allocated, 8 valid frame, 16 bound) |
+| 32 | Resume NTSTATUS, MTK_START_STEP, MTK_CHECK_STEP, check NTSTATUS, POST NTSTATUS |
+| 52 | POST width, height, pitch, physical base (64 bits) |
+| 72 | DFBI width, height, pitch, POST format, DFBI base (64 bits) |
+| 96 | Successful presents, presents copied only to the shadow, drops, restores |
+
+A zero step means no check was made. The check and POST fields are meaningful
+only for steps reached. The POST fields are captured before any DFBI fallback.
+A successful adapter check with the monitor still off does not map or relight
+the display. Check the next child or visibility event for the ready flag and
+a change in the restore count. These counters cover one driver start.
+
 ## Direct3D 11 and 12 software execution
 
-`DirectX.cxx` builds `Windows/Build/T70DirectX.exe`, an ARM64 Windows application.
+`DirectX.cxx` builds `Windows/Build/MtkDirectX.exe`, an ARM64 Windows application.
 It explicitly selects Microsoft WARP (CPU) for D3D11 and D3D12. It compiles HLSL
 vertex/pixel shaders, draws a full-screen triangle into a 64x64 RGBA target and
 checks every staging/readback pixel. D3D12 records real resource transitions and
@@ -83,9 +114,9 @@ until process teardown. Win32 failures with an empty last-error code remain erro
 # builder, repository root; existing SDK/toolchain only
 ../.venv/bin/python Windows/MtkDisplay/build-directx.py
 # Windows ARM64, after the platform actually boots and provides a display
-T70DirectX.exe
-T70DirectX.exe --show11
-T70DirectX.exe --show12
+MtkDirectX.exe
+MtkDirectX.exe --show11
+MtkDirectX.exe --show12
 ```
 
 The optional window paths present a flip-discard double-buffered DXGI swap chain

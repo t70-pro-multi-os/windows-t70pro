@@ -2,7 +2,7 @@
 #include "ScoPacket.h"
 #include <string.h>
 
-// Verified against the stock T70 mtk-btcvsd.ko packet geometry and masks.
+// Verified against the stock MT6789 mtk-btcvsd.ko packet geometry and masks.
 static const struct {
     uint8_t payload, slots, tx_blocks, rx_blocks;
     uint32_t masks[6];
@@ -15,13 +15,13 @@ static const struct {
     {20,   9, 3, 6, {3, 6, 24, 48, 192, 384}},
 };
 
-bool T70ScoDecodePacket(uint32_t control, T70_SCO_PACKET *result) {
+bool MtkScoDecodePacket(uint32_t control, MTK_SCO_PACKET *result) {
     unsigned type = (control >> 18) & 7U;
     if (!result || !(control & UINT32_C(0x80000000)) ||
         type >= sizeof(Profiles) / sizeof(Profiles[0])) {
         return false;
     }
-    T70_SCO_PACKET packet = {0};
+    MTK_SCO_PACKET packet = {0};
     packet.PayloadBytes = Profiles[type].payload;
     packet.SramStride = (uint16_t)((packet.PayloadBytes + 3U) & ~3U);
     packet.SlotCount = Profiles[type].slots;
@@ -35,14 +35,14 @@ bool T70ScoDecodePacket(uint32_t control, T70_SCO_PACKET *result) {
     return true;
 }
 
-static size_t SramSpan(const T70_SCO_PACKET *packet) {
+static size_t SramSpan(const MTK_SCO_PACKET *packet) {
     return (packet->SlotCount - 1U) * packet->SramStride + packet->PayloadBytes;
 }
 
-bool T70ScoSramOffset(uint32_t control, uint32_t packet_pointer, uint16_t *offset) {
-    T70_SCO_PACKET packet;
+bool MtkScoSramOffset(uint32_t control, uint32_t packet_pointer, uint16_t *offset) {
+    MTK_SCO_PACKET packet;
     if (!offset || packet_pointer == UINT32_C(0xdeadfeed) ||
-        !T70ScoDecodePacket(control, &packet)) {
+        !MtkScoDecodePacket(control, &packet)) {
         return false;
     }
     unsigned start = packet_pointer & UINT32_C(0xffff);
@@ -53,7 +53,7 @@ bool T70ScoSramOffset(uint32_t control, uint32_t packet_pointer, uint16_t *offse
     return true;
 }
 
-static bool BuffersFit(const T70_SCO_PACKET *packet, const uint8_t *linear, size_t linear_bytes,
+static bool BuffersFit(const MTK_SCO_PACKET *packet, const uint8_t *linear, size_t linear_bytes,
                        const uint8_t *sram, size_t sram_bytes) {
     size_t packed = (size_t)packet->PayloadBytes * packet->SlotCount;
     size_t span = SramSpan(packet);
@@ -63,10 +63,10 @@ static bool BuffersFit(const T70_SCO_PACKET *packet, const uint8_t *linear, size
     return a <= b ? b - a >= packed : a - b >= span;
 }
 
-bool T70ScoUnpackRx(uint32_t control, const uint8_t *snapshot, size_t snapshot_bytes,
+bool MtkScoUnpackRx(uint32_t control, const uint8_t *snapshot, size_t snapshot_bytes,
                     uint8_t *encoded, size_t encoded_bytes) {
-    T70_SCO_PACKET packet;
-    if (!T70ScoDecodePacket(control, &packet) ||
+    MTK_SCO_PACKET packet;
+    if (!MtkScoDecodePacket(control, &packet) ||
         !BuffersFit(&packet, encoded, encoded_bytes, snapshot, snapshot_bytes)) return false;
     for (unsigned slot = 0; slot < packet.SlotCount; ++slot)
         for (unsigned byte = 0; byte < packet.PayloadBytes; ++byte)
@@ -74,10 +74,10 @@ bool T70ScoUnpackRx(uint32_t control, const uint8_t *snapshot, size_t snapshot_b
     return true;
 }
 
-bool T70ScoPackTx(uint32_t control, const uint8_t *encoded, size_t encoded_bytes,
+bool MtkScoPackTx(uint32_t control, const uint8_t *encoded, size_t encoded_bytes,
                   uint8_t *snapshot, size_t snapshot_bytes) {
-    T70_SCO_PACKET packet;
-    if (!T70ScoDecodePacket(control, &packet) ||
+    MTK_SCO_PACKET packet;
+    if (!MtkScoDecodePacket(control, &packet) ||
         !BuffersFit(&packet, encoded, encoded_bytes, snapshot, snapshot_bytes)) return false;
     for (unsigned slot = 0; slot < packet.SlotCount; ++slot)
         for (unsigned byte = 0; byte < packet.PayloadBytes; ++byte)
@@ -91,18 +91,18 @@ static bool RangesOverlap(const void *A, size_t ABytes, const void *B, size_t BB
     return AAddress <= BAddress ? BAddress - AAddress < ABytes : AAddress - BAddress < BBytes;
 }
 
-bool T70ScoProcessInterrupt(uint32_t control, uint32_t rx_pointer, uint32_t tx_pointer,
+bool MtkScoProcessInterrupt(uint32_t control, uint32_t rx_pointer, uint32_t tx_pointer,
                             uint8_t *sram, size_t sram_bytes,
                             const uint8_t *encoded_tx, size_t encoded_tx_bytes,
                             uint8_t *encoded_rx, size_t encoded_rx_bytes,
-                            T70_SCO_IRQ_PLAN *plan) {
-    T70_SCO_IRQ_PLAN Sample = {0};
+                            MTK_SCO_IRQ_PLAN *plan) {
+    MTK_SCO_IRQ_PLAN Sample = {0};
     uint8_t RxCopy[180];
     size_t Packed, Span;
     if (!sram || !encoded_tx || !encoded_rx || !plan ||
-        !T70ScoDecodePacket(control, &Sample.Packet) ||
-        !T70ScoSramOffset(control, rx_pointer, &Sample.RxOffset) ||
-        !T70ScoSramOffset(control, tx_pointer, &Sample.TxOffset))
+        !MtkScoDecodePacket(control, &Sample.Packet) ||
+        !MtkScoSramOffset(control, rx_pointer, &Sample.RxOffset) ||
+        !MtkScoSramOffset(control, tx_pointer, &Sample.TxOffset))
         return false;
     Packed = (size_t)Sample.Packet.PayloadBytes * Sample.Packet.SlotCount;
     Span = SramSpan(&Sample.Packet);
@@ -117,8 +117,8 @@ bool T70ScoProcessInterrupt(uint32_t control, uint32_t rx_pointer, uint32_t tx_p
         RangesOverlap(plan, sizeof(*plan), encoded_rx, Packed))
         return false;
 
-    if (!T70ScoUnpackRx(control, sram + Sample.RxOffset, Span, RxCopy, Packed) ||
-        !T70ScoPackTx(control, encoded_tx, Packed, sram + Sample.TxOffset, Span))
+    if (!MtkScoUnpackRx(control, sram + Sample.RxOffset, Span, RxCopy, Packed) ||
+        !MtkScoPackTx(control, encoded_tx, Packed, sram + Sample.TxOffset, Span))
         return false;
     memcpy(encoded_rx, RxCopy, Packed);
     *plan = Sample;

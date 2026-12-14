@@ -1,0 +1,567 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * SC89890H charging policy, at stock parity with:
+ *  - sc8989x_charger.c (init values, charge enable, BC1.2 force detection);
+ *  - mtk_basic_charger.c (SDP 500/500, CDP 1500/1500, DCP 2050/2050 mA, with
+ *    a completed unknown or non-standard BC1.2 result taken as DCP,
+ *    Type-C Rp 3000 and 1500 overrides, dynamic input voltage
+ *    limit, battery temperature window, VBUS over-voltage stop);
+ *  - mtk_pd.c (fixed PDOs, input min(PDO, 2100 mA), charge 3600 mA, input
+ *    voltage limit PDO - 1.2 V but at least 4.6 V, basic limits from 90 %);
+ *  - the Type-C audio accessory sink: VBUS from the port without a Type-C
+ *    source (VbusOnly) at 5 V / 500 mA.
+ * The Windows owner also handles these conditions:
+ *  - the charger watchdog is armed at 40 s and kicked only once the
+ *    programmed values read back: if this driver stops, or a value does not
+ *    hold, the IC returns to its own defaults instead of running on limits
+ *    nobody maintains (stock keeps the watchdog off);
+ *  - the CV falls to 4.288 V above 50 C and below 0 C: the device tree's
+ *    own JEITA step, which the stock build leaves disabled; it only lowers
+ *    the CV in those ranges;
+ *  - without a battery temperature: 500 mA input, 480 mA charge and
+ *    4.288 V, because the temperature window and the JEITA step cannot be
+ *    applied blind;
+ *  - no full register reset at start, so a boost that is already running
+ *    is not cut.
+ * BC1.2 drives D+/D-, so it runs only for a Type-C source without PD while
+ * the port's data lines are idle. With no port client, or only default Rp
+ * and no detection, use the interface's USB default. A PPS contract, which
+ * stock never requests, and a PD report without a usable voltage and current
+ * get the USB default 500 mA.
+ */
+#include "ChargerCore.h"
+#include <stddef.h>
+
+#define REG_INPUT     0x00U
+#define REG_CONTROL2  0x02U
+#define REG_CONTROL3  0x03U
+#define REG_CHARGE    0x04U
+#define REG_TERM      0x05U
+#define REG_VOLTAGE   0x06U
+#define REG_TIMER     0x07U
+#define REG_COMP      0x08U
+#define REG_STATUS    0x0BU
+#define REG_FAULT     0x0CU
+#define REG_VINDPM    0x0DU
+#define REG_VBAT_ADC  0x0EU
+#define REG_VSYS_ADC  0x0FU
+#define REG_VBUS_ADC  0x11U
+#define REG_ICHG_ADC  0x12U
+#define REG_PART      0x14U
+
+#define REG02_FORCE_DPDM 0x02U
+#define REG02_OWNED      0x59U /* CONV_RATE, ICO_EN, HVDCP_EN, AUTO_DPDM */
+#define REG02_VALUE      0x40U /* continuous ADC, the rest off */
+#define REG03_WD_RST     0x40U
+#define REG03_OTG_CFG    0x20U
+#define REG03_CHG_CFG    0x10U
+#define REG03_OWNED      0x1FU /* CHG_CFG, SYS_MIN, VBATMIN_SEL */
+#define REG03_SYS_MIN    0x0AU /* 3.5 V */
+#define REG05_VALUE      0x33U /* precharge 240 mA, termination 210 mA */
+#define REG06_FLAGS      0x02U /* VBAT_LOW 3.0 V, recharge 100 mV below CV */
+#define REG07_OWNED      0xFEU
+#define REG07_VALUE      0x94U /* EN_TERM, watchdog 40 s, safety timer off, TCHG 12 h */
+#define REG08_OWNED      0xFCU /* IR compensation and clamp off */
+#define REG0B_PG         0x04U
+#define REG11_VBUS_GD    0x80U
+#define REG0C_WATCHDOG   0x80U
+
+#define SC_PART_MASK 0x94U
+#define BC12_VINDPM_MV 5000U
+#define BC12_TIMEOUT_MS 900U
+#define BC12_POLL_MS 50U
+
+#define CV_STOCK_MV 4400U
+#define CV_JEITA_MV 4288U   /* 4.3 V on the 16 mV grid, rounded down */
+#define USB_DEFAULT_MA 500U
+#define UNPLUGGED_INPUT_MA 100U
+#define VBUS_OVP_MV 10500U
+
+uint8_t
+MtkChargerCorePartSupported (
+  uint8_t Reg14
+  )
+{
+  return (uint8_t)((SC_PART_MASK & (1U << ((Reg14 >> 3) & 7U))) != 0U);
+}
+
+void
+MtkChargerCoreInitialize (
+  MTK_CHARGER_CORE *Core
+  )
+{
+  if (Core != NULL) {
+    *Core = (MTK_CHARGER_CORE){0};
+    Core->PinLevel = 0xFF;
+  }
+}
+
+static uint32_t Min32(uint32_t A, uint32_t B) { return A < B ? A : B; }
+
+static uint8_t
+InputCode (uint32_t Ma)
+{
+  if (Ma < 100U) Ma = 100U;
+  if (Ma > 3250U) Ma = 3250U;
+  return (uint8_t)((Ma - 100U) / 50U);
+}
+
+static uint8_t
+ChargeCode (uint32_t Ma)
+{
+  if (Ma > 5040U) Ma = 5040U;
+  return (uint8_t)(Ma / 60U);
+}
+
+static uint8_t
+CvCode (uint32_t Mv)
+{
+  if (Mv < 3840U) Mv = 3840U;
+  if (Mv > 4400U) Mv = 4400U;   /* never above the stock CV */
+  return (uint8_t)((Mv - 3840U) / 16U);
+}
+
+static uint8_t
+VindpmCode (uint32_t Mv)
+{
+  if (Mv < 3900U) Mv = 3900U;
+  if (Mv > 15300U) Mv = 15300U;
+  return (uint8_t)((Mv - 2600U) / 100U);
+}
+
+void
+MtkChargerCorePolicy (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_INPUTS *Inputs,
+  MTK_CHARGER_CORE_TARGET *Target
+  )
+{
+  MTK_CHARGER_CORE_TARGET T = {0};
+  const MTK_CHARGER_INPUT *In = &Inputs->Input;
+  uint8_t Kind = Inputs->InputValid ? In->Kind : (uint8_t)MtkChargerInputVbusOnly;
+  uint8_t Bc12 = (Inputs->InputValid && In->Bc12 != MtkChargerBc12Unknown) ? In->Bc12 : Core->Bc12;
+  uint8_t Pd = 0;
+
+  /* A PD request in flight keeps the limits of the contract it replaces. */
+  if (Inputs->InputValid && (In->Flags & MTK_CHARGER_INPUT_REQUESTING) && Core->HaveTarget &&
+      Core->VbusPresent) {
+    *Target = Core->Target;
+    Target->Limits |= MTK_CHARGER_LIMIT_HELD;
+    return;
+  }
+
+  T.CvMv = CV_STOCK_MV;
+  T.ChargeEnable = 1;
+  if (!Core->VbusPresent || (Inputs->InputValid && Kind == MtkChargerInputNone) ||
+      (Inputs->InputValid && (In->Flags & MTK_CHARGER_INPUT_SOURCING))) {
+    /* Stock plug-out: 100 mA input and 4.6 V, so the next source starts low. */
+    T.InputMa = UNPLUGGED_INPUT_MA;
+    T.ChargeMa = USB_DEFAULT_MA;
+    T.VindpmMv = 4600U;
+    T.Limits = MTK_CHARGER_LIMIT_NO_INPUT;
+    *Target = T;
+    return;
+  }
+
+  /* BC1.2 classes (mtk_basic_charger). */
+  switch (Bc12) {
+  case MtkChargerBc12Sdp:
+    T.InputMa = 500U; T.ChargeMa = 500U; T.Limits |= MTK_CHARGER_LIMIT_BC12;
+    break;
+  case MtkChargerBc12Cdp:
+    T.InputMa = 1500U; T.ChargeMa = 1500U; T.Limits |= MTK_CHARGER_LIMIT_BC12;
+    break;
+  case MtkChargerBc12Dcp:
+    T.InputMa = 2050U; T.ChargeMa = 2050U; T.Limits |= MTK_CHARGER_LIMIT_BC12;
+    break;
+  default:
+    /* Stock fallback after detection. Unmeasured sources are capped below. */
+    T.InputMa = 2050U; T.ChargeMa = 2050U;
+    T.Limits |= MTK_CHARGER_LIMIT_BC12 | MTK_CHARGER_LIMIT_UNKNOWN_SOURCE;
+    break;
+  }
+
+  if (Inputs->InputValid && (Kind == MtkChargerInputPdPps ||
+      (Kind == MtkChargerInputPdFixed && (In->VoltageMv < 5000U || In->CurrentMa == 0U)))) {
+    /* Not a stock state: PPS is never requested. */
+    T.InputMa = USB_DEFAULT_MA; T.ChargeMa = USB_DEFAULT_MA;
+    T.Limits = MTK_CHARGER_LIMIT_UNKNOWN_SOURCE;
+  } else if (Kind == MtkChargerInputVbusOnly ||
+             (Kind == MtkChargerInputTypec && Bc12 == MtkChargerBc12Unknown &&
+              !Core->Bc12Done && In->Rp <= MtkChargerRpDefault)) {
+    /* No client or no evidence above USB default. In particular, the hub
+     * may be using the data lines, preventing a BC1.2 measurement. */
+    T.InputMa = USB_DEFAULT_MA; T.ChargeMa = USB_DEFAULT_MA;
+    T.Limits = MTK_CHARGER_LIMIT_UNKNOWN_SOURCE;
+  } else if (Inputs->InputValid && (In->Flags & MTK_CHARGER_INPUT_HARD_RESET)) {
+    T.InputMa = USB_DEFAULT_MA; T.ChargeMa = USB_DEFAULT_MA;
+    T.Limits = MTK_CHARGER_LIMIT_HARD_RESET;
+  } else if (Kind == MtkChargerInputPdFixed && In->VoltageMv >= 5000U && In->CurrentMa != 0U) {
+    Pd = 1;
+    if (Inputs->UiPercent >= 90) {
+      /* mtk_pd stops at 90 %; the basic DCP limits apply on the same contract. */
+      T.InputMa = Min32(In->CurrentMa, 2050U);
+      T.ChargeMa = 2050U;
+      T.Limits = MTK_CHARGER_LIMIT_PD | MTK_CHARGER_LIMIT_PD_HIGH_SOC;
+    } else {
+      T.InputMa = Min32(In->CurrentMa, 2100U);
+      T.ChargeMa = 3600U;
+      T.Limits = MTK_CHARGER_LIMIT_PD;
+    }
+    /* Inductor limits: 3 A at 5 V, 2.23 A at 9 V. */
+    T.InputMa = Min32(T.InputMa, In->VoltageMv > 5500U ? 2230U : 3000U);
+  } else if (Kind == MtkChargerInputTypec && Bc12 != MtkChargerBc12Sdp &&
+             Bc12 != MtkChargerBc12Cdp) {
+    if (In->Rp == MtkChargerRp3000 && Core->VbusMv < 6500U) {
+      T.InputMa = 3000U; T.ChargeMa = 3000U;
+      T.Limits = (T.Limits & ~MTK_CHARGER_LIMIT_UNKNOWN_SOURCE) | MTK_CHARGER_LIMIT_RP;
+    } else if (In->Rp == MtkChargerRp1500) {
+      T.InputMa = 1500U; T.ChargeMa = 2000U;
+      T.Limits = (T.Limits & ~MTK_CHARGER_LIMIT_UNKNOWN_SOURCE) | MTK_CHARGER_LIMIT_RP;
+    }
+  }
+
+  /* Input voltage limit: mtk_pd for PD, else the stock dynamic MIVR. */
+  if (Pd) {
+    T.VindpmMv = In->VoltageMv > 5800U ? In->VoltageMv - 1200U : 4600U;
+  } else {
+    uint32_t Vbat = Inputs->BatteryVoltageValid ? (uint32_t)Inputs->BatteryVoltageMv : Core->VbatMv;
+    T.VindpmMv = Vbat < 3900U ? 4200U : Vbat < 4100U ? 4400U : 4600U;
+  }
+
+  /* Battery temperature window, -9..60 C with the stock 2 C hysteresis. */
+  if (!Inputs->TemperatureValid) {
+    T.InputMa = Min32(T.InputMa, USB_DEFAULT_MA);
+    T.ChargeMa = Min32(T.ChargeMa, USB_DEFAULT_MA);
+    T.CvMv = CV_JEITA_MV;
+    T.Limits |= MTK_CHARGER_LIMIT_NO_TEMPERATURE;
+  } else {
+    int32_t Temp = Inputs->TemperatureDeciC;
+    if (Core->TemperatureStop) {
+      if (Temp >= -70 && Temp < 580) Core->TemperatureStop = 0;
+    } else if (Temp < -90 || Temp >= 600) {
+      Core->TemperatureStop = 1;
+    }
+    /* Device-tree JEITA: T4 50/47 C and T1 0/6 C. */
+    if (Core->HotCv) {
+      if (Temp < 470) Core->HotCv = 0;
+    } else if (Temp > 500) {
+      Core->HotCv = 1;
+    }
+    if (Core->ColdCv) {
+      if (Temp >= 60) Core->ColdCv = 0;
+    } else if (Temp < 0) {
+      Core->ColdCv = 1;
+    }
+    if (Core->HotCv || Core->ColdCv) {
+      T.CvMv = CV_JEITA_MV;
+      T.Limits |= MTK_CHARGER_LIMIT_JEITA_CV;
+    }
+    if (Core->TemperatureStop) {
+      T.ChargeEnable = 0;
+      T.Limits |= MTK_CHARGER_LIMIT_TEMPERATURE;
+    }
+  }
+
+  /* Software VBUS over-voltage stop at 10.5 V. */
+  if (Core->OvpStop) {
+    if (Core->VbusMv <= VBUS_OVP_MV) Core->OvpStop = 0;
+  } else if (Core->VbusMv > VBUS_OVP_MV) {
+    Core->OvpStop = 1;
+  }
+  if (Core->OvpStop) {
+    T.ChargeEnable = 0;
+    T.Limits |= MTK_CHARGER_LIMIT_VBUS_OVP;
+  }
+  if (T.ChargeMa < 60U) {
+    T.ChargeEnable = 0;
+  }
+  *Target = T;
+}
+
+static void
+Decode (MTK_CHARGER_CORE *Core)
+{
+  const uint8_t *R = Core->Regs;
+  uint8_t VbusStat = (uint8_t)(R[REG_STATUS] >> 5);
+
+  Core->VbusMv = (R[REG_VBUS_ADC] & 0x7FU) ? 2600U + 100U * (R[REG_VBUS_ADC] & 0x7FU) : 0U;
+  Core->VsysMv = 2304U + 20U * (R[REG_VSYS_ADC] & 0x7FU);
+  Core->VbatMv = 2304U + 20U * (R[REG_VBAT_ADC] & 0x7FU);
+  Core->ChargeCurrentMa = 50U * (R[REG_ICHG_ADC] & 0x7FU);
+  Core->Fault0C = R[REG_FAULT];
+  /* Match ACAD.APST and ISON. A boost can make the VBUS ADC read good. */
+  Core->VbusPresent = (uint8_t)(!(R[REG_CONTROL3] & REG03_OTG_CFG) && VbusStat != 7U &&
+    ((R[REG_STATUS] & REG0B_PG) != 0U || (R[REG_VBUS_ADC] & REG11_VBUS_GD) != 0U));
+}
+
+MTK_CHARGER_CORE_RESULT
+MtkChargerCoreSample (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io
+  )
+{
+  uint8_t Regs[MTK_CHARGER_CORE_REGISTERS];
+  uint8_t Index;
+
+  if (Core == NULL || Io == NULL || Io->Read == NULL) {
+    return MtkChargerCoreInvalid;
+  }
+  for (Index = 0; Index < MTK_CHARGER_CORE_REGISTERS; ++Index) {
+    if (Io->Read(Io->Context, Index, &Regs[Index]) != 0) {
+      Core->ReadFailures++;
+      Core->Valid = 0;
+      return MtkChargerCoreIoError;
+    }
+  }
+  for (Index = 0; Index < MTK_CHARGER_CORE_REGISTERS; ++Index) {
+    Core->Regs[Index] = Regs[Index];
+  }
+  Core->Valid = 1;
+  if (!MtkChargerCorePartSupported(Regs[REG_PART])) {
+    return MtkChargerCoreUnsupported;
+  }
+  Decode(Core);
+  return MtkChargerCoreOk;
+}
+
+static int
+WriteMasked (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io,
+  uint8_t Register,
+  uint8_t Mask,
+  uint8_t Value,
+  uint8_t *Changed
+  )
+{
+  uint8_t Next = (uint8_t)((Core->Regs[Register] & (uint8_t)~Mask) | (Value & Mask));
+
+  if (Next == Core->Regs[Register]) {
+    return 0;
+  }
+  if (Io->Write(Io->Context, Register, Next) != 0) {
+    Core->WriteFailures++;
+    return 1;
+  }
+  Core->Regs[Register] = Next;
+  *Changed = 1;
+  return 0;
+}
+
+/* Stock force detection: FORCE_DPDM with the input voltage limit raised to
+ * 5 V, wait (bounded) for the result, repeat once on "unknown". */
+static void
+RunBc12 (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io
+  )
+{
+  uint64_t Start;
+  uint8_t Value;
+  uint8_t Changed = 0;
+  uint8_t Stat = 0;
+
+  Core->Bc12Runs++;
+  Core->Bc12Attempts++;
+  if (WriteMasked(Core, Io, REG_VINDPM, 0xFFU, (uint8_t)(0x80U | VindpmCode(BC12_VINDPM_MV)),
+                  &Changed) != 0 ||
+      Io->DelayMs(Io->Context, 20U) != 0 ||
+      WriteMasked(Core, Io, REG_CONTROL2, REG02_FORCE_DPDM, REG02_FORCE_DPDM, &Changed) != 0) {
+    Core->Bc12Done = 1;
+    return;
+  }
+  Start = Io->NowMs(Io->Context);
+  for (;;) {
+    if (Io->DelayMs(Io->Context, BC12_POLL_MS) != 0 ||
+        Io->Read(Io->Context, REG_CONTROL2, &Value) != 0) {
+      break;
+    }
+    Core->Regs[REG_CONTROL2] = Value;
+    if ((Value & REG02_FORCE_DPDM) == 0U &&
+        Io->Read(Io->Context, REG_STATUS, &Value) == 0) {
+      Core->Regs[REG_STATUS] = Value;
+      if ((Value & REG0B_PG) != 0U) {
+        Stat = (uint8_t)(Value >> 5);
+        break;
+      }
+    }
+    if (Io->NowMs(Io->Context) - Start >= BC12_TIMEOUT_MS) {
+      break;
+    }
+  }
+  switch (Stat) {
+  case 1: Core->Bc12 = MtkChargerBc12Sdp; break;
+  case 2: Core->Bc12 = MtkChargerBc12Cdp; break;
+  case 3: case 4: Core->Bc12 = MtkChargerBc12Dcp; break;
+  case 6: Core->Bc12 = MtkChargerBc12NonStandard; break;
+  default: Core->Bc12 = MtkChargerBc12Unknown; break;
+  }
+  if (Core->Bc12 != MtkChargerBc12Unknown || Core->Bc12Attempts >= 2U) {
+    Core->Bc12Done = 1;
+  }
+}
+
+static int
+Kick (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io
+  )
+{
+  /* WD_RST self-clears; the other bits are written back as read. */
+  if (Io->Write(Io->Context, REG_CONTROL3, (uint8_t)(Core->Regs[REG_CONTROL3] | REG03_WD_RST)) != 0) {
+    Core->WriteFailures++;
+    return 1;
+  }
+  Core->Kicks++;
+  return 0;
+}
+
+static int
+Program (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io,
+  const MTK_CHARGER_CORE_TARGET *T,
+  uint8_t *Changed
+  )
+{
+  uint8_t Cv = (uint8_t)((CvCode(T->CvMv) << 2) | REG06_FLAGS);
+
+  /* Lower limits first, raise the charge enable last. */
+  return WriteMasked(Core, Io, REG_TIMER, REG07_OWNED, REG07_VALUE, Changed) ||
+    WriteMasked(Core, Io, REG_COMP, REG08_OWNED, 0U, Changed) ||
+    WriteMasked(Core, Io, REG_TERM, 0xFFU, REG05_VALUE, Changed) ||
+    WriteMasked(Core, Io, REG_VOLTAGE, 0xFFU, Cv, Changed) ||
+    WriteMasked(Core, Io, REG_CHARGE, 0x7FU, ChargeCode(T->ChargeMa), Changed) ||
+    WriteMasked(Core, Io, REG_INPUT, 0xFFU, InputCode(T->InputMa), Changed) ||
+    WriteMasked(Core, Io, REG_VINDPM, 0xFFU, (uint8_t)(0x80U | VindpmCode(T->VindpmMv)), Changed) ||
+    WriteMasked(Core, Io, REG_CONTROL2, REG02_OWNED, REG02_VALUE, Changed) ||
+    WriteMasked(Core, Io, REG_CONTROL3, REG03_OWNED,
+                (uint8_t)(REG03_SYS_MIN | (T->ChargeEnable ? REG03_CHG_CFG : 0U)), Changed);
+}
+
+static int
+Verify (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io
+  )
+{
+  static const uint8_t Registers[] = {
+    REG_INPUT, REG_CONTROL2, REG_CONTROL3, REG_CHARGE, REG_TERM, REG_VOLTAGE,
+    REG_TIMER, REG_COMP, REG_VINDPM
+  };
+  static const uint8_t Masks[] = {
+    0xFFU, REG02_OWNED, REG03_OWNED, 0x7FU, 0xFFU, 0xFFU, REG07_OWNED, REG08_OWNED, 0xFFU
+  };
+  uint8_t Index;
+  uint8_t Value;
+
+  for (Index = 0; Index < sizeof(Registers); ++Index) {
+    if (Io->Read(Io->Context, Registers[Index], &Value) != 0) {
+      Core->ReadFailures++;
+      return 1;
+    }
+    if (((Value ^ Core->Regs[Registers[Index]]) & Masks[Index]) != 0U) {
+      Core->VerifyFailures++;
+      Core->Regs[Registers[Index]] = Value;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+MTK_CHARGER_CORE_RESULT
+MtkChargerCorePoll (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io,
+  const MTK_CHARGER_CORE_INPUTS *Inputs
+  )
+{
+  MTK_CHARGER_CORE_TARGET Target;
+  MTK_CHARGER_CORE_RESULT Result;
+  uint8_t WasPresent;
+  uint8_t Changed = 0;
+  uint8_t ChgStat;
+
+  if (Core == NULL || Io == NULL || Inputs == NULL || Io->Read == NULL ||
+      Io->Write == NULL || Io->WriteEnablePin == NULL || Io->DelayMs == NULL ||
+      Io->NowMs == NULL) {
+    return MtkChargerCoreInvalid;
+  }
+  Core->Polls++;
+  WasPresent = Core->VbusPresent;
+  Result = MtkChargerCoreSample(Core, Io);
+  if (Result != MtkChargerCoreOk) {
+    Core->State = MtkChargerCoreFault;
+    return Result;
+  }
+  if (Inputs->OtgActive) {
+    Core->State = MtkChargerCoreBoosting;
+    return Kick(Core, Io) ? MtkChargerCoreIoError : MtkChargerCoreOk;
+  }
+
+  if (Core->VbusPresent && !WasPresent) {
+    Core->InsertedMs = Io->NowMs(Io->Context);
+    Core->Bc12 = MtkChargerBc12Unknown;
+    Core->Bc12Attempts = 0;
+    Core->Bc12Done = 0;
+  } else if (!Core->VbusPresent) {
+    Core->Bc12 = MtkChargerBc12Unknown;
+    Core->Bc12Attempts = 0;
+    Core->Bc12Done = 0;
+  }
+  /* BC1.2 drives D+/D-: only for a Type-C source without PD, with a port
+   * client that says the data lines are idle and has no BC1.2 result. An
+   * accessory (VbusOnly) may carry analog audio on those lines. */
+  if (Core->VbusPresent && !Core->Bc12Done && Inputs->InputValid &&
+      !(Inputs->Input.Flags & (MTK_CHARGER_INPUT_DATA_ACTIVE | MTK_CHARGER_INPUT_SOURCING)) &&
+      (Inputs->Input.Kind == MtkChargerInputTypec) &&
+      Inputs->Input.Bc12 == MtkChargerBc12Unknown) {
+    RunBc12(Core, Io);
+  }
+
+  MtkChargerCorePolicy(Core, Inputs, &Target);
+  /* Charge enable pin (GPIO48, active low) follows CHG_CFG like stock. */
+  if (Core->PinLevel != (uint8_t)(Target.ChargeEnable ? 0U : 1U)) {
+    if (Io->WriteEnablePin(Io->Context, (uint8_t)(Target.ChargeEnable ? 0U : 1U)) != 0) {
+      Core->WriteFailures++;
+      Core->PinLevel = 0xFF;
+      Core->State = MtkChargerCoreFault;
+      return MtkChargerCoreIoError;
+    }
+    Core->PinLevel = (uint8_t)(Target.ChargeEnable ? 0U : 1U);
+  }
+  if (Program(Core, Io, &Target, &Changed) != 0 || (Changed && Verify(Core, Io) != 0)) {
+    /* Leave the safe USB default in place and stop kicking: if the values
+     * cannot be held the watchdog returns the IC to its own defaults. */
+    MTK_CHARGER_CORE_TARGET Safe = Target;
+    uint8_t Ignored = 0;
+    Safe.InputMa = Min32(Target.InputMa, USB_DEFAULT_MA);
+    Safe.ChargeMa = Min32(Target.ChargeMa, USB_DEFAULT_MA);
+    Safe.Limits |= MTK_CHARGER_LIMIT_FALLBACK;
+    (void)WriteMasked(Core, Io, REG_CHARGE, 0x7FU, ChargeCode(Safe.ChargeMa), &Ignored);
+    (void)WriteMasked(Core, Io, REG_INPUT, 0xFFU, InputCode(Safe.InputMa), &Ignored);
+    Core->Target = Safe;
+    Core->HaveTarget = 1;
+    Core->State = MtkChargerCoreFault;
+    return MtkChargerCoreVerifyError;
+  }
+  Core->Target = Target;
+  Core->HaveTarget = 1;
+  if (Kick(Core, Io) != 0) {
+    Core->State = MtkChargerCoreFault;
+    return MtkChargerCoreIoError;
+  }
+
+  ChgStat = (uint8_t)((Core->Regs[REG_STATUS] >> 3) & 3U);
+  if (!Core->VbusPresent) {
+    Core->State = MtkChargerCoreOffline;
+  } else if (!Target.ChargeEnable || ChgStat == 0U) {
+    Core->State = MtkChargerCoreNotCharging;
+  } else if (ChgStat == 3U) {
+    Core->State = MtkChargerCoreDone;
+  } else {
+    Core->State = MtkChargerCoreCharging;
+  }
+  return MtkChargerCoreOk;
+}

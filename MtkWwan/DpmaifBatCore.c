@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* T70 BAT allocation/reclaim state follows dpmaif_bat_v3.c. */
+/* MT6789 BAT allocation/reclaim state follows dpmaif_bat_v3.c. */
 #include "DpmaifBatCore.h"
 #include "DpmaifDma.h"
 #include <stddef.h>
@@ -7,7 +7,7 @@
 
 static int
 ValidCore (
-  const T70_DPMAIF_BAT_CORE *Core
+  const MTK_DPMAIF_BAT_CORE *Core
   )
 {
   return Core != NULL && Core->Slots != NULL && Core->Capacity > 1U &&
@@ -22,35 +22,35 @@ ValidBuffer (
   uint32_t Bytes
   )
 {
-  return Token != 0 && T70DpmaifDmaRangeValid(Address, Bytes);
+  return Token != 0 && MtkDpmaifDmaRangeValid(Address, Bytes);
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifBatInitialize (
-  T70_DPMAIF_BAT_CORE *Core,
-  T70_DPMAIF_BAT_SLOT *Slots,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifBatInitialize (
+  MTK_DPMAIF_BAT_CORE *Core,
+  MTK_DPMAIF_BAT_SLOT *Slots,
   uint32_t Capacity
   )
 {
-  T70_DPMAIF_BAT_CORE Result;
+  MTK_DPMAIF_BAT_CORE Result;
 
   if (Core == NULL || Slots == NULL || Capacity <= 1U) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   memset(Slots, 0, (size_t)Capacity * sizeof(*Slots));
   Result.Capacity = Capacity;
   Result.HardwareReadIndex = 0;
   Result.WriteIndex = 0;
-  Result.BufferType = T70_DPMAIF_BUFFER_TYPE_REQUEST;
+  Result.BufferType = MTK_DPMAIF_BUFFER_TYPE_REQUEST;
   Result.Slots = Slots;
   *Core = Result;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifBatPostInitialBuffers (
-  T70_DPMAIF_BAT_CORE *Core,
-  T70_DPMAIF_BAT_SLOT *Slots,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifBatPostInitialBuffers (
+  MTK_DPMAIF_BAT_CORE *Core,
+  MTK_DPMAIF_BAT_SLOT *Slots,
   uint32_t Capacity,
   const uint64_t *BufferAddresses,
   uint32_t AddressCount,
@@ -63,7 +63,7 @@ T70DpmaifBatPostInitialBuffers (
 {
   size_t RequiredBytes;
   uint32_t Index;
-  T70_DPMAIF_RING_STATUS Status;
+  MTK_DPMAIF_RING_STATUS Status;
 
   if (Core == NULL || Slots == NULL || Capacity < 2U ||
       BufferAddresses == NULL || AddressCount == 0U ||
@@ -71,51 +71,51 @@ T70DpmaifBatPostInitialBuffers (
       BufferAlignment == 0U ||
       (BufferAlignment & (BufferAlignment - 1U)) != 0U ||
       DescriptorTable == NULL || PostedCount == NULL) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  RequiredBytes = (size_t)Capacity * T70_DPMAIF_BAT_BYTES;
-  if (RequiredBytes / T70_DPMAIF_BAT_BYTES != (size_t)Capacity) {
-    return T70DpmaifRingInvalid;
+  RequiredBytes = (size_t)Capacity * MTK_DPMAIF_BAT_BYTES;
+  if (RequiredBytes / MTK_DPMAIF_BAT_BYTES != (size_t)Capacity) {
+    return MtkDpmaifRingInvalid;
   }
   if (DescriptorTableBytes < RequiredBytes) {
-    return T70DpmaifRingNoSpace;
+    return MtkDpmaifRingNoSpace;
   }
   for (Index = 0U; Index < AddressCount; ++Index) {
     if (!ValidBuffer((uint64_t)Index + 1U,BufferAddresses[Index],BufferBytes) ||
         (BufferAddresses[Index] & (BufferAlignment - 1U)) != 0U) {
-      return T70DpmaifRingInvalid;
+      return MtkDpmaifRingInvalid;
     }
   }
 
-  Status = T70DpmaifBatInitialize(Core,Slots,Capacity);
-  if (Status != T70DpmaifRingSuccess) return Status;
+  Status = MtkDpmaifBatInitialize(Core,Slots,Capacity);
+  if (Status != MtkDpmaifRingSuccess) return Status;
   for (Index = 0U; Index < RequiredBytes; ++Index) {
     ((volatile uint8_t *)DescriptorTable)[Index] = 0U;
   }
   for (Index = 0U; Index < AddressCount; ++Index) {
-    T70_DPMAIF_BAT_PLAN Plan;
+    MTK_DPMAIF_BAT_PLAN Plan;
     uint32_t NewWriteIndex;
-    T70_DPMAIF_BAT Descriptor;
+    MTK_DPMAIF_BAT Descriptor;
 
-    Status = T70DpmaifBatPreparePost(Core,(uint64_t)Index+1U,
+    Status = MtkDpmaifBatPreparePost(Core,(uint64_t)Index+1U,
         BufferAddresses[Index],BufferBytes,&Plan);
-    if (Status != T70DpmaifRingSuccess) return Status;
+    if (Status != MtkDpmaifRingSuccess) return Status;
     Descriptor=Plan.Descriptor;
-    if (T70DpmaifEncodeBat(&Descriptor,
-          DescriptorTable+(size_t)Index*T70_DPMAIF_BAT_BYTES,
-          T70_DPMAIF_BAT_BYTES)!=T70DpmaifSuccess) {
-      return T70DpmaifRingInvalid;
+    if (MtkDpmaifEncodeBat(&Descriptor,
+          DescriptorTable+(size_t)Index*MTK_DPMAIF_BAT_BYTES,
+          MTK_DPMAIF_BAT_BYTES)!=MtkDpmaifSuccess) {
+      return MtkDpmaifRingInvalid;
     }
-    Status = T70DpmaifBatCommitPost(Core,&Plan,&NewWriteIndex);
-    if (Status != T70DpmaifRingSuccess) return Status;
+    Status = MtkDpmaifBatCommitPost(Core,&Plan,&NewWriteIndex);
+    if (Status != MtkDpmaifRingSuccess) return Status;
   }
   *PostedCount=AddressCount;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifBatObserveHardwareRead (
-  T70_DPMAIF_BAT_CORE *Core,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifBatObserveHardwareRead (
+  MTK_DPMAIF_BAT_CORE *Core,
   uint32_t HardwareReadIndex,
   uint32_t *Consumed
   )
@@ -125,52 +125,52 @@ T70DpmaifBatObserveHardwareRead (
 
   if (!ValidCore(Core) || Consumed == NULL ||
       HardwareReadIndex >= Core->Capacity) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  if (T70DpmaifRingReadable(Core->Capacity, Core->HardwareReadIndex,
-        HardwareReadIndex, &Advanced) != T70DpmaifRingSuccess ||
-      T70DpmaifRingReadable(Core->Capacity, Core->HardwareReadIndex,
-        Core->WriteIndex, &Posted) != T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+  if (MtkDpmaifRingReadable(Core->Capacity, Core->HardwareReadIndex,
+        HardwareReadIndex, &Advanced) != MtkDpmaifRingSuccess ||
+      MtkDpmaifRingReadable(Core->Capacity, Core->HardwareReadIndex,
+        Core->WriteIndex, &Posted) != MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   if (Advanced > Posted) {
-    return T70DpmaifRingStale;
+    return MtkDpmaifRingStale;
   }
   Core->HardwareReadIndex = HardwareReadIndex;
   *Consumed = Advanced;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifBatPreparePost (
-  const T70_DPMAIF_BAT_CORE *Core,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifBatPreparePost (
+  const MTK_DPMAIF_BAT_CORE *Core,
   uint64_t Token,
   uint64_t DmaAddress,
   uint32_t BufferBytes,
-  T70_DPMAIF_BAT_PLAN *Plan
+  MTK_DPMAIF_BAT_PLAN *Plan
   )
 {
-  T70_DPMAIF_BAT_PLAN Result;
+  MTK_DPMAIF_BAT_PLAN Result;
   uint32_t FreeSlots;
   uint32_t Next;
 
   if (!ValidCore(Core) || Plan == NULL ||
       !ValidBuffer(Token, DmaAddress, BufferBytes)) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  if (T70DpmaifRingWritable(Core->Capacity, Core->HardwareReadIndex,
-        Core->WriteIndex, &FreeSlots) != T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+  if (MtkDpmaifRingWritable(Core->Capacity, Core->HardwareReadIndex,
+        Core->WriteIndex, &FreeSlots) != MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   if (FreeSlots == 0U) {
-    return T70DpmaifRingNoSpace;
+    return MtkDpmaifRingNoSpace;
   }
-  if (T70DpmaifRingAdvance(Core->Capacity, Core->WriteIndex, 1U, &Next) !=
-      T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+  if (MtkDpmaifRingAdvance(Core->Capacity, Core->WriteIndex, 1U, &Next) !=
+      MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
-  if (Core->Slots[Core->WriteIndex].State != T70DpmaifBatFree) {
-    return T70DpmaifRingNoSpace;
+  if (Core->Slots[Core->WriteIndex].State != MtkDpmaifBatFree) {
+    return MtkDpmaifRingNoSpace;
   }
 
   memset(&Result, 0, sizeof(Result));
@@ -181,17 +181,17 @@ T70DpmaifBatPreparePost (
   Result.BufferBytes = BufferBytes;
   Result.Descriptor.BufferAddress = DmaAddress;
   *Plan = Result;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifBatCommitPost (
-  T70_DPMAIF_BAT_CORE *Core,
-  const T70_DPMAIF_BAT_PLAN *Plan,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifBatCommitPost (
+  MTK_DPMAIF_BAT_CORE *Core,
+  const MTK_DPMAIF_BAT_PLAN *Plan,
   uint32_t *NewWriteIndex
   )
 {
-  T70_DPMAIF_BAT_SLOT *Slot;
+  MTK_DPMAIF_BAT_SLOT *Slot;
   uint32_t FreeSlots;
   uint32_t Next;
 
@@ -200,40 +200,40 @@ T70DpmaifBatCommitPost (
       !ValidBuffer(Plan->Token, Plan->DmaAddress, Plan->BufferBytes) ||
       Plan->Descriptor.BufferAddress != Plan->DmaAddress ||
       Plan->Descriptor.Reserved != 0U) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   if (Plan->Index != Core->WriteIndex) {
-    return T70DpmaifRingStale;
+    return MtkDpmaifRingStale;
   }
-  if (T70DpmaifRingAdvance(Core->Capacity, Core->WriteIndex, 1U, &Next) !=
-      T70DpmaifRingSuccess || Plan->NextIndex != Next) {
-    return T70DpmaifRingStale;
+  if (MtkDpmaifRingAdvance(Core->Capacity, Core->WriteIndex, 1U, &Next) !=
+      MtkDpmaifRingSuccess || Plan->NextIndex != Next) {
+    return MtkDpmaifRingStale;
   }
-  if (T70DpmaifRingWritable(Core->Capacity, Core->HardwareReadIndex,
-        Core->WriteIndex, &FreeSlots) != T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+  if (MtkDpmaifRingWritable(Core->Capacity, Core->HardwareReadIndex,
+        Core->WriteIndex, &FreeSlots) != MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   if (FreeSlots == 0U) {
-    return T70DpmaifRingNoSpace;
+    return MtkDpmaifRingNoSpace;
   }
-  if (Core->Slots[Plan->Index].State != T70DpmaifBatFree) {
-    return T70DpmaifRingStale;
+  if (Core->Slots[Plan->Index].State != MtkDpmaifBatFree) {
+    return MtkDpmaifRingStale;
   }
 
   Slot = &Core->Slots[Plan->Index];
   Slot->Token = Plan->Token;
   Slot->DmaAddress = Plan->DmaAddress;
   Slot->BufferBytes = Plan->BufferBytes;
-  Slot->State = T70DpmaifBatPosted;
+  Slot->State = MtkDpmaifBatPosted;
   Core->WriteIndex = Plan->NextIndex;
   *NewWriteIndex = Core->WriteIndex;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifBatClaim (
-  T70_DPMAIF_BAT_CORE *Core,
-  const T70_DPMAIF_DATA_PIT *Pit,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifBatClaim (
+  MTK_DPMAIF_BAT_CORE *Core,
+  const MTK_DPMAIF_DATA_PIT *Pit,
   uint64_t *Token,
   uint32_t *Offset,
   uint32_t *Length
@@ -241,55 +241,55 @@ T70DpmaifBatClaim (
 {
   uint32_t BufferId;
   uint64_t Delta;
-  T70_DPMAIF_BAT_SLOT *Slot;
+  MTK_DPMAIF_BAT_SLOT *Slot;
 
   if (!ValidCore(Core) || Pit == NULL || Token == NULL ||
       Offset == NULL || Length == NULL || Pit->PacketType != 0U ||
-      Pit->BufferType > T70_DPMAIF_BUFFER_TYPE_FRAGMENT ||
+      Pit->BufferType > MTK_DPMAIF_BUFFER_TYPE_FRAGMENT ||
       Pit->BufferType != Core->BufferType ||
-      !T70DpmaifDmaRangeValid(Pit->DataAddress, Pit->DataLength)) {
-    return T70DpmaifRingInvalid;
+      !MtkDpmaifDmaRangeValid(Pit->DataAddress, Pit->DataLength)) {
+    return MtkDpmaifRingInvalid;
   }
   BufferId = Pit->CombinedBufferId;
   if (BufferId >= Core->Capacity) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   Slot = &Core->Slots[BufferId];
-  if (Slot->State != T70DpmaifBatPosted) {
-    return T70DpmaifRingStale;
+  if (Slot->State != MtkDpmaifBatPosted) {
+    return MtkDpmaifRingStale;
   }
   if (Pit->DataAddress < Slot->DmaAddress) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   Delta = Pit->DataAddress - Slot->DmaAddress;
   if (Delta >= Slot->BufferBytes ||
       Pit->DataLength > Slot->BufferBytes - (uint32_t)Delta) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
 
-  Slot->State = T70DpmaifBatInFlight;
+  Slot->State = MtkDpmaifBatInFlight;
   *Token = Slot->Token;
   *Offset = (uint32_t)Delta;
   *Length = Pit->DataLength;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifBatReturn (
-  T70_DPMAIF_BAT_CORE *Core,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifBatReturn (
+  MTK_DPMAIF_BAT_CORE *Core,
   uint32_t BufferId,
   uint64_t Token
   )
 {
-  T70_DPMAIF_BAT_SLOT *Slot;
+  MTK_DPMAIF_BAT_SLOT *Slot;
 
   if (!ValidCore(Core) || BufferId >= Core->Capacity || Token == 0) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   Slot = &Core->Slots[BufferId];
-  if (Slot->State != T70DpmaifBatInFlight || Slot->Token != Token) {
-    return T70DpmaifRingStale;
+  if (Slot->State != MtkDpmaifBatInFlight || Slot->Token != Token) {
+    return MtkDpmaifRingStale;
   }
   memset(Slot, 0, sizeof(*Slot));
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }

@@ -9,6 +9,8 @@
 #define UFS_POWER_OPERATION_TIMEOUT_100NS 300000000ULL
 #define UFS_POWER_IOCTL_TIMEOUT_SECONDS 10U
 #define UFS_POWER_POLL_DELAY_100NS 10000LL
+/* How long a PRM Busy (request refused, not run) is asked again. */
+#define UFS_POWER_BUSY_RETRY_100NS 2500000ULL
 
 typedef struct {
   SRB_IO_CONTROL Header;
@@ -32,13 +34,18 @@ typedef struct {
   PIO_WORKITEM PowerWorkItem;
   PIRP PowerWorkIrp;
   KSPIN_LOCK MiniportLock;
-  KEVENT MiniportDone;
+  KEVENT MiniportDone,RemovalStarted;
   PIRP MiniportIrp;
   BOOLEAN MiniportAbandoned;
   UFS_POWER_WIRE_BUFFER MiniportBuffer;
   ULONG PrmState;
   DEVICE_POWER_STATE PowerState;
   BOOLEAN PowerFaulted;
+  /* The last system set-power IRP through this filter was S4 (hibernation
+   * or Fast Startup); storport requests its device IRP after it. */
+  volatile LONG SystemHibernation;
+  /* PowerState D3 came from such a D3, which kept the host powered. */
+  BOOLEAN HibernateD3;
 } MTK_UFS_POWER_DEVICE;
 
 static NTSTATUS MtkUfsForwardCompletion(PDEVICE_OBJECT Device,PIRP Irp,PVOID Context);
@@ -61,6 +68,8 @@ static NTSTATUS MtkUfsPowerMapResult(ULONG Result) {
   default: return STATUS_DATA_ERROR;
   }
 }
+
+enum { UfsSurpriseRemoved=1, UfsRemoveStarted };
 
 static NTSTATUS MtkUfsPowerLive(MTK_UFS_POWER_DEVICE *Device) {
   return InterlockedCompareExchange(&Device->Removing,0,0)?STATUS_DEVICE_REMOVED:STATUS_SUCCESS;
@@ -90,7 +99,7 @@ static NTSTATUS MtkUfsMiniportComplete(PDEVICE_OBJECT Target,PIRP Irp,PVOID Cont
 }
 
 static NTSTATUS MtkUfsMiniportCall(MTK_UFS_POWER_DEVICE *Device,
-                                   MTK_UFS_POWER_REQUEST *Request) {
+                                   MTK_UFS_POWER_REQUEST *Request,ULONGLONG Started) {
   UFS_POWER_WIRE_BUFFER Wire;
   KIRQL Irql;
   IO_STATUS_BLOCK IoStatus;
@@ -103,6 +112,7 @@ static NTSTATUS MtkUfsMiniportCall(MTK_UFS_POWER_DEVICE *Device,
   if(!Device || !Device->Lower || !Request || KeGetCurrentIrql()!=PASSIVE_LEVEL)
     return STATUS_INVALID_PARAMETER;
   if(!NT_SUCCESS(MtkUfsPowerLive(Device))) return STATUS_DEVICE_REMOVED;
+  if(KeQueryInterruptTime()-Started>=UFS_POWER_OPERATION_TIMEOUT_100NS) return STATUS_IO_TIMEOUT;
   // The power worker serializes calls. A late completion owns the previous
   // buffer until the lower stack returns it.
   KeAcquireSpinLock(&Device->MiniportLock,&Irql);
@@ -145,12 +155,19 @@ static NTSTATUS MtkUfsMiniportCall(MTK_UFS_POWER_DEVICE *Device,
   KeReleaseSpinLock(&Device->MiniportLock,Irql);
   Status=IoCallDriver(Device->Lower,Irp);
   if(Status==STATUS_PENDING) {
-    DueTime.QuadPart=-UFS_POWER_OPERATION_TIMEOUT_100NS;
-    Status=KeWaitForSingleObject(&Device->MiniportDone,Executive,KernelMode,FALSE,&DueTime);
-    if(Status!=STATUS_SUCCESS) {
+    /* All progress polls share one deadline, including time in the lower driver. */
+    PVOID Events[]={&Device->MiniportDone,&Device->RemovalStarted};
+    ULONGLONG Elapsed=KeQueryInterruptTime()-Started;
+    DueTime.QuadPart=Elapsed>=UFS_POWER_OPERATION_TIMEOUT_100NS?0:
+      -(LONGLONG)(UFS_POWER_OPERATION_TIMEOUT_100NS-Elapsed);
+    Status=KeWaitForMultipleObjects(RTL_NUMBER_OF(Events),Events,WaitAny,Executive,
+                                    KernelMode,FALSE,&DueTime,NULL);
+    if(Status==STATUS_WAIT_1) Status=STATUS_DEVICE_REMOVED;
+    if(Status==STATUS_TIMEOUT) Status=STATUS_IO_TIMEOUT;
+    /* Cancellation can complete inline. Keep ownership until it returns,
+     * then hand an outstanding IRP to the completion under MiniportLock. */
+    if(Status!=STATUS_SUCCESS && !KeReadStateEvent(&Device->MiniportDone))
       (void)IoCancelIrp(Irp);
-      if(Status==STATUS_TIMEOUT) Status=STATUS_IO_TIMEOUT;
-    }
   }
 
   KeAcquireSpinLock(&Device->MiniportLock,&Irql);
@@ -187,7 +204,7 @@ static NTSTATUS MtkUfsMiniQuery(MTK_UFS_POWER_DEVICE *Device,
   RtlZeroMemory(Request,sizeof(*Request));
   Request->Size=sizeof(*Request); Request->Version=MTK_UFS_POWER_VERSION;
   Request->Operation=MtkUfsMiniPowerQuery;
-  Status=MtkUfsMiniportCall(Device,Request);
+  Status=MtkUfsMiniportCall(Device,Request,KeQueryInterruptTime());
   if(!NT_SUCCESS(Status)) return Status;
   Status=MtkUfsPowerMapResult(Request->Result);
   if(!NT_SUCCESS(Status)) return Status;
@@ -197,24 +214,59 @@ static NTSTATUS MtkUfsMiniQuery(MTK_UFS_POWER_DEVICE *Device,
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS MtkUfsMiniOperation(MTK_UFS_POWER_DEVICE *Device,
+/* The pause between PRM and miniport power steps. KeDelayExecutionThread
+ * rounds 1 ms up to the clock tick (15.6 ms by default), longer than the
+ * per-step hardware limits the PRM handler measures across calls (PMIC 10 ms,
+ * Hibernate8 15 ms, reference clock 3 ms): a step the hardware had finished
+ * was then reported as timed out, and D3 for shutdown, restart or hibernation
+ * failed. A high-resolution timer (Windows 8.1, "High-Resolution Timers")
+ * keeps the pause at 1 ms; KeDelayExecutionThread is only the fallback when
+ * none can be allocated. PASSIVE_LEVEL. */
+typedef struct {
+  PEX_TIMER Timer;
+  KEVENT Done;
+} UFS_POWER_PAUSE;
+static EXT_CALLBACK MtkUfsPauseDone;
+static VOID MtkUfsPauseDone(PEX_TIMER Timer,PVOID Context) {
+  UNREFERENCED_PARAMETER(Timer);
+  KeSetEvent(&((UFS_POWER_PAUSE *)Context)->Done,IO_NO_INCREMENT,FALSE);
+}
+static VOID MtkUfsPauseOpen(UFS_POWER_PAUSE *Pause) {
+  KeInitializeEvent(&Pause->Done,SynchronizationEvent,FALSE);
+  Pause->Timer=ExAllocateTimer(MtkUfsPauseDone,Pause,EX_TIMER_HIGH_RESOLUTION);
+}
+static VOID MtkUfsPause(UFS_POWER_PAUSE *Pause) {
+  LARGE_INTEGER Delay;
+  if(Pause->Timer) {
+    (void)ExSetTimer(Pause->Timer,-UFS_POWER_POLL_DELAY_100NS,0,NULL);
+    (void)KeWaitForSingleObject(&Pause->Done,Executive,KernelMode,FALSE,NULL);
+    return;
+  }
+  Delay.QuadPart=-UFS_POWER_POLL_DELAY_100NS;
+  (void)KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+}
+/* Waits for a callback still running before the stack event goes away. */
+static VOID MtkUfsPauseClose(UFS_POWER_PAUSE *Pause) {
+  if(Pause->Timer) (void)ExDeleteTimer(Pause->Timer,TRUE,TRUE,NULL);
+  Pause->Timer=NULL;
+}
+
+static NTSTATUS MtkUfsMiniSteps(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE *Pause,
                                     MTK_UFS_POWER_REQUEST *Request,
                                     MTK_UFS_MINIPORT_POWER_OPERATION Operation,
                                     ULONGLONG Generation,
                                     MTK_UFS_MINIPORT_POWER_STATE ExpectedState,
                                     ULONG ExpectedFlags) {
   ULONGLONG Started=KeQueryInterruptTime();
-  LARGE_INTEGER Delay;
   NTSTATUS Status;
   ULONG Iteration;
-  Delay.QuadPart=-UFS_POWER_POLL_DELAY_100NS;
   for(Iteration=0;Iteration<31000;Iteration++) {
     Status=MtkUfsPowerLive(Device);
     if(!NT_SUCCESS(Status)) return Status;
     RtlZeroMemory(Request,sizeof(*Request));
     Request->Size=sizeof(*Request); Request->Version=MTK_UFS_POWER_VERSION;
     Request->Operation=(USHORT)Operation; Request->Generation=Generation;
-    Status=MtkUfsMiniportCall(Device,Request);
+    Status=MtkUfsMiniportCall(Device,Request,Started);
     if(!NT_SUCCESS(Status)) return Status;
     Status=MtkUfsPowerLive(Device);
     if(!NT_SUCCESS(Status)) return Status;
@@ -223,7 +275,7 @@ static NTSTATUS MtkUfsMiniOperation(MTK_UFS_POWER_DEVICE *Device,
       if(!Request->Generation || Request->Generation<Generation ||
          KeQueryInterruptTime()-Started>=UFS_POWER_OPERATION_TIMEOUT_100NS) return STATUS_IO_TIMEOUT;
       Generation=Request->Generation;
-      (void)KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+      MtkUfsPause(Pause);
       continue;
     }
     if(!NT_SUCCESS(Status)) return Status;
@@ -233,18 +285,30 @@ static NTSTATUS MtkUfsMiniOperation(MTK_UFS_POWER_DEVICE *Device,
   }
   return STATUS_IO_TIMEOUT;
 }
+static NTSTATUS MtkUfsMiniOperation(MTK_UFS_POWER_DEVICE *Device,
+                                    MTK_UFS_POWER_REQUEST *Request,
+                                    MTK_UFS_MINIPORT_POWER_OPERATION Operation,
+                                    ULONGLONG Generation,
+                                    MTK_UFS_MINIPORT_POWER_STATE ExpectedState,
+                                    ULONG ExpectedFlags) {
+  UFS_POWER_PAUSE Pause;
+  NTSTATUS Status;
+  MtkUfsPauseOpen(&Pause);
+  Status=MtkUfsMiniSteps(Device,&Pause,Request,Operation,Generation,ExpectedState,ExpectedFlags);
+  MtkUfsPauseClose(&Pause);
+  return Status;
+}
 
-static NTSTATUS MtkUfsPrmTransaction(MTK_UFS_POWER_DEVICE *Device,
+static NTSTATUS MtkUfsPrmSteps(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE *Pause,
                                      MTK_UFS_POWER_OPERATION Operation,
                                      ULONG Flags,ULONGLONG InputGeneration,
                                      ULONG ExpectedState,
                                      ULONGLONG *OutputGeneration) {
   MTK_UFS_POWER_REQUEST Request;
-  LARGE_INTEGER Delay;
-  ULONGLONG Started=KeQueryInterruptTime(),Generation=InputGeneration;
+  ULONGLONG Started=KeQueryInterruptTime(),Generation=InputGeneration,BusySince=0;
+  BOOLEAN Busy=FALSE;
   NTSTATUS Status;
   ULONG Iteration;
-  Delay.QuadPart=-UFS_POWER_POLL_DELAY_100NS;
   for(Iteration=0;Iteration<31000;Iteration++) {
     Status=MtkUfsPowerLive(Device);
     if(!NT_SUCCESS(Status)) return Status;
@@ -262,13 +326,25 @@ static NTSTATUS MtkUfsPrmTransaction(MTK_UFS_POWER_DEVICE *Device,
        (Request.Capabilities&~(MTK_UFS_POWER_CAP_RETAINED_VEMC|
           MTK_UFS_POWER_CAP_LEAF_GATES|MTK_UFS_POWER_CAP_PROGRESS))) return STATUS_DATA_ERROR;
     Status=MtkUfsPowerMapResult(Request.Result);
+    if(Status==STATUS_DEVICE_BUSY) {
+      /* Busy is a refusal, not a step: the handler did not run this request
+         (another PRM caller holds the firmware power lock, or a PMIC broker
+         job owns the WACS channel). Ask again with the same input; the
+         handler resumes an operation by its transaction generation. */
+      ULONGLONG Now=KeQueryInterruptTime();
+      if(!Busy) { Busy=TRUE; BusySince=Now; }
+      if(Now-BusySince>=UFS_POWER_BUSY_RETRY_100NS) return STATUS_DEVICE_BUSY;
+      MtkUfsPause(Pause);
+      continue;
+    }
+    Busy=FALSE;
     if(Status==STATUS_PENDING) {
       if(Operation!=MtkUfsPowerQuery) {
         if(!Request.Generation || Request.Generation<Generation) return STATUS_DATA_ERROR;
         Generation=Request.Generation;
       }
       if(KeQueryInterruptTime()-Started>=UFS_POWER_OPERATION_TIMEOUT_100NS) return STATUS_IO_TIMEOUT;
-      (void)KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+      MtkUfsPause(Pause);
       continue;
     }
     if(!NT_SUCCESS(Status)) return Status;
@@ -283,10 +359,23 @@ static NTSTATUS MtkUfsPrmTransaction(MTK_UFS_POWER_DEVICE *Device,
   }
   return STATUS_IO_TIMEOUT;
 }
+static NTSTATUS MtkUfsPrmTransaction(MTK_UFS_POWER_DEVICE *Device,
+                                     MTK_UFS_POWER_OPERATION Operation,
+                                     ULONG Flags,ULONGLONG InputGeneration,
+                                     ULONG ExpectedState,
+                                     ULONGLONG *OutputGeneration) {
+  UFS_POWER_PAUSE Pause;
+  NTSTATUS Status;
+  MtkUfsPauseOpen(&Pause);
+  Status=MtkUfsPrmSteps(Device,&Pause,Operation,Flags,InputGeneration,ExpectedState,OutputGeneration);
+  MtkUfsPauseClose(&Pause);
+  return Status;
+}
 
 static NTSTATUS MtkUfsForwardPowerSync(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
   KEVENT Event;
   NTSTATUS Status,WaitStatus;
+  if(InterlockedCompareExchange(&Device->Removing,0,0)==UfsRemoveStarted) return STATUS_DEVICE_REMOVED;
   KeInitializeEvent(&Event,NotificationEvent,FALSE);
   IoCopyCurrentIrpStackLocationToNext(Irp);
   IoSetCompletionRoutine(Irp,MtkUfsForwardCompletion,&Event,TRUE,TRUE,TRUE);
@@ -448,6 +537,104 @@ static NTSTATUS MtkUfsHandleD0(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
   return STATUS_SUCCESS;
 }
 
+/* From DevicePrepared to Active through a cold host, whatever ran the
+ * controller since PrepareDevice: firmware and the boot manager after a
+ * resume, the hibernation dump copy, or nothing after an abandoned
+ * hibernation. PRM enters Hibernate8 on the live link (a PRM handler that
+ * firmware started again is Dormant until this query finds the host live),
+ * the miniport turns HCE off, also on a host storport detached, and PRM
+ * Restore resets the controller and the device before RestartHost. That
+ * reset loses no write: firmware gives the boot manager the internal disk
+ * read-only, and PrepareDevice and the dump copy end with a cache flush. */
+static NTSTATUS MtkUfsColdHost(MTK_UFS_POWER_DEVICE *Device,
+                               MTK_UFS_POWER_REQUEST *Mini) {
+  ULONGLONG Generation=0;
+  NTSTATUS Status;
+  Status=MtkUfsMiniQuery(Device,Mini);
+  if(!NT_SUCCESS(Status)) return Status;
+  if(Mini->State!=MtkUfsMiniPowerDevicePrepared || Mini->Flags!=MTK_UFS_POWER_DEVICE_DOWN_ACKED)
+    return STATUS_INVALID_DEVICE_STATE;
+  Status=MtkUfsPrmQuery(Device,MAXULONG,&Generation);
+  if(!NT_SUCCESS(Status)) return Status;
+  if(Device->PrmState==MtkUfsPowerActive) {
+    Status=MtkUfsPrmTransaction(Device,MtkUfsPowerPrepareStop,MTK_UFS_POWER_DEVICE_DOWN_ACKED,
+      Generation,MtkUfsPowerStopPrepared,&Generation);
+    if(!NT_SUCCESS(Status)) return Status;
+  } else if(Device->PrmState!=MtkUfsPowerStopPrepared) {
+    return STATUS_INVALID_DEVICE_STATE;
+  }
+  Status=MtkUfsPowerLive(Device);
+  if(!NT_SUCCESS(Status)) return Status;
+  Status=MtkUfsMiniOperation(Device,Mini,MtkUfsMiniPowerStopHost,Mini->Generation,
+    MtkUfsMiniPowerHostStopped,MTK_UFS_POWER_DEVICE_DOWN_ACKED);
+  if(!NT_SUCCESS(Status)) return Status;
+  Status=MtkUfsPowerLive(Device);
+  if(!NT_SUCCESS(Status)) return Status;
+  Status=MtkUfsPrmTransaction(Device,MtkUfsPowerRestore,0,Generation,MtkUfsPowerActive,&Generation);
+  if(!NT_SUCCESS(Status)) return Status;
+  Status=MtkUfsMiniQuery(Device,Mini);
+  if(!NT_SUCCESS(Status)) return Status;
+  if(Mini->State!=MtkUfsMiniPowerHostStopped || Mini->Flags!=MTK_UFS_POWER_DEVICE_DOWN_ACKED)
+    return STATUS_INVALID_DEVICE_STATE;
+  return MtkUfsMiniOperation(Device,Mini,MtkUfsMiniPowerRestartHost,Mini->Generation,
+    MtkUfsMiniPowerActive,0);
+}
+
+/* S4: the hibernation dump copy writes after this D3, so it leaves the host
+ * powered and clocked. The device is powered down (PrepareDevice); PRM
+ * PrepareStop, StopHost and Release are left out. */
+static NTSTATUS MtkUfsHandleHibernateD3(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
+  MTK_UFS_POWER_REQUEST Mini;
+  ULONGLONG PrmGeneration=0;
+  NTSTATUS Status,OriginalStatus;
+  if(Device->PowerFaulted) return STATUS_DEVICE_NOT_READY;
+  if(Device->PowerState==PowerDeviceD3) return MtkUfsForwardPowerSync(Device,Irp);
+  Status=MtkUfsMiniQuery(Device,&Mini);
+  if(!NT_SUCCESS(Status)) return Status;
+  if(Mini.State!=MtkUfsMiniPowerActive) return STATUS_INVALID_DEVICE_STATE;
+  Status=MtkUfsPrmQuery(Device,MtkUfsPowerActive,&PrmGeneration);
+  if(!NT_SUCCESS(Status)) return Status;
+  Status=MtkUfsMiniOperation(Device,&Mini,MtkUfsMiniPowerPrepareDevice,Mini.Generation,
+    MtkUfsMiniPowerDevicePrepared,MTK_UFS_POWER_DEVICE_DOWN_ACKED);
+  if(!NT_SUCCESS(Status)) {
+    if(MtkUfsMiniQuery(Device,&Mini)==STATUS_SUCCESS && Mini.State==MtkUfsMiniPowerActive) return Status;
+    Device->PowerFaulted=TRUE; return Status;
+  }
+  Status=MtkUfsPowerLive(Device);
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  Status=MtkUfsForwardPowerSync(Device,Irp);
+  if(!NT_SUCCESS(Status)) {
+    OriginalStatus=Status;
+    if(!NT_SUCCESS(MtkUfsPowerLive(Device)) || !NT_SUCCESS(MtkUfsColdHost(Device,&Mini))) Device->PowerFaulted=TRUE;
+    return OriginalStatus;
+  }
+  Device->HibernateD3=TRUE;
+  Device->PowerState=PowerDeviceD3;
+  (void)PoSetPowerState(Device->Device,DevicePowerState,
+    IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State);
+  return STATUS_SUCCESS;
+}
+
+/* The D0 after a hibernation D3, on a resume or when the hibernation was
+ * abandoned. Storport's ScsiRestartAdapter leaves the DevicePrepared host to
+ * this filter, which brings it up cold once storport is in D0. */
+static NTSTATUS MtkUfsHandleHibernateD0(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
+  MTK_UFS_POWER_REQUEST Mini;
+  NTSTATUS Status;
+  if(Device->PowerFaulted) return STATUS_DEVICE_NOT_READY;
+  Status=MtkUfsForwardPowerSync(Device,Irp);
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  Status=MtkUfsPowerLive(Device);
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  Status=MtkUfsColdHost(Device,&Mini);
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  Device->HibernateD3=FALSE;
+  Device->PowerState=PowerDeviceD0;
+  (void)PoSetPowerState(Device->Device,DevicePowerState,
+    IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State);
+  return STATUS_SUCCESS;
+}
+
 static VOID MtkUfsPowerWorker(PDEVICE_OBJECT DeviceObject,PVOID Context) {
   MTK_UFS_POWER_DEVICE *Device=Context;
   PIRP Irp=Device->PowerWorkIrp;
@@ -457,8 +644,12 @@ static VOID MtkUfsPowerWorker(PDEVICE_OBJECT DeviceObject,PVOID Context) {
   UNREFERENCED_PARAMETER(DeviceObject);
   if(KeGetCurrentIrql()!=PASSIVE_LEVEL) Status=STATUS_INVALID_DEVICE_STATE;
   else if(InterlockedCompareExchange(&Device->Removing,0,0)) Status=MtkUfsForwardPowerSync(Device,Irp);
-  else if(State==PowerDeviceD3) Status=MtkUfsHandleD3(Device,Irp);
-  else if(State==PowerDeviceD0) Status=MtkUfsHandleD0(Device,Irp);
+  else if(State==PowerDeviceD3)
+    Status=InterlockedCompareExchange(&Device->SystemHibernation,0,0)?
+      MtkUfsHandleHibernateD3(Device,Irp):MtkUfsHandleD3(Device,Irp);
+  else if(State==PowerDeviceD0)
+    Status=(Device->HibernateD3 && Device->PowerState==PowerDeviceD3)?
+      MtkUfsHandleHibernateD0(Device,Irp):MtkUfsHandleD0(Device,Irp);
   else Status=STATUS_NOT_SUPPORTED;
   Irp->IoStatus.Status=MtkUfsPowerExactStatus(Status);
   Irp->IoStatus.Information=0;
@@ -571,8 +762,8 @@ static NTSTATUS MtkUfsUsageNotification(MTK_UFS_POWER_DEVICE *Device,PIRP Irp,
     SetPagable=(BOOLEAN)!WasPagable;
   }
 
-  Status=MtkUfsForwardUsageSynchronously(Device,Irp);
-  if(NT_SUCCESS(Status)) {
+  Status=MtkUfsPowerExactStatus(MtkUfsForwardUsageSynchronously(Device,Irp));
+  if(Status==STATUS_SUCCESS) {
     if(InPath) Device->UsageCount[Index]++;
     else Device->UsageCount[Index]--;
     Total=MtkUfsUsageTotal(Device);
@@ -588,8 +779,7 @@ static NTSTATUS MtkUfsUsageNotification(MTK_UFS_POWER_DEVICE *Device,PIRP Irp,
     Device->Device->Flags&=~DO_POWER_PAGABLE;
   }
   (void)KeReleaseMutex(&Device->UsageMutex,FALSE);
-  Irp->IoStatus.Status=MtkUfsPowerExactStatus(Status);
-  Status=Irp->IoStatus.Status;
+  Irp->IoStatus.Status=Status;
   IoCompleteRequest(Irp,IO_NO_INCREMENT);
   IoReleaseRemoveLock(&Device->RemoveLock,Irp);
   return Status;
@@ -599,6 +789,7 @@ static NTSTATUS MtkUfsPowerDispatch(PDEVICE_OBJECT DeviceObject,PIRP Irp) {
   MTK_UFS_POWER_DEVICE *Device=DeviceObject?DeviceObject->DeviceExtension:NULL;
   PIO_STACK_LOCATION Stack;
   NTSTATUS Status;
+  LONG Removing;
   if(!Irp) return STATUS_INVALID_PARAMETER;
   if(!Device || Device->Signature!=UFS_POWER_DEVICE_SIGNATURE) {
     Irp->IoStatus.Status=STATUS_INVALID_PARAMETER; IoCompleteRequest(Irp,IO_NO_INCREMENT);
@@ -606,13 +797,15 @@ static NTSTATUS MtkUfsPowerDispatch(PDEVICE_OBJECT DeviceObject,PIRP Irp) {
   }
   Stack=IoGetCurrentIrpStackLocation(Irp);
   if(!Stack) { Irp->IoStatus.Status=STATUS_INVALID_PARAMETER; IoCompleteRequest(Irp,IO_NO_INCREMENT); return STATUS_INVALID_PARAMETER; }
+  Status=IoAcquireRemoveLock(&Device->RemoveLock,Irp);
+  if(!NT_SUCCESS(Status)) { Irp->IoStatus.Status=Status; IoCompleteRequest(Irp,IO_NO_INCREMENT); return Status; }
   if(Stack->MajorFunction==IRP_MJ_PNP && Stack->MinorFunction==IRP_MN_REMOVE_DEVICE) {
-    InterlockedExchange(&Device->Removing,1);
-    Status=IoAcquireRemoveLock(&Device->RemoveLock,Irp);
-    if(!NT_SUCCESS(Status)) { Irp->IoStatus.Status=Status; IoCompleteRequest(Irp,IO_NO_INCREMENT); return Status; }
-    IoReleaseRemoveLockAndWait(&Device->RemoveLock,Irp);
+    InterlockedExchange(&Device->Removing,UfsRemoveStarted);
+    KeSetEvent(&Device->RemovalStarted,IO_NO_INCREMENT,FALSE);
+    /* The lower stack may complete outstanding IRPs only on REMOVE. */
     IoSkipCurrentIrpStackLocation(Irp);
     Status=IoCallDriver(Device->Lower,Irp);
+    IoReleaseRemoveLockAndWait(&Device->RemoveLock,Irp);
     IoDetachDevice(Device->Lower);
     if(Device->PowerWorkItem) {
       IoFreeWorkItem(Device->PowerWorkItem);
@@ -622,17 +815,26 @@ static NTSTATUS MtkUfsPowerDispatch(PDEVICE_OBJECT DeviceObject,PIRP Irp) {
     IoDeleteDevice(DeviceObject);
     return Status;
   }
-  if(Stack->MajorFunction!=IRP_MJ_PNP && Stack->MajorFunction!=IRP_MJ_POWER &&
-     InterlockedCompareExchange(&Device->Removing,0,0)) {
-    Irp->IoStatus.Status=STATUS_DEVICE_REMOVED; IoCompleteRequest(Irp,IO_NO_INCREMENT); return STATUS_DEVICE_REMOVED;
+  if(Stack->MajorFunction==IRP_MJ_PNP && Stack->MinorFunction==IRP_MN_SURPRISE_REMOVAL) {
+    InterlockedCompareExchange(&Device->Removing,UfsSurpriseRemoved,0);
+    KeSetEvent(&Device->RemovalStarted,IO_NO_INCREMENT,FALSE);
   }
-  Status=IoAcquireRemoveLock(&Device->RemoveLock,Irp);
-  if(!NT_SUCCESS(Status)) { Irp->IoStatus.Status=Status; IoCompleteRequest(Irp,IO_NO_INCREMENT); return Status; }
-  if(Stack->MajorFunction==IRP_MJ_PNP && Stack->MinorFunction==IRP_MN_SURPRISE_REMOVAL)
-    InterlockedExchange(&Device->Removing,1);
-  if(InterlockedCompareExchange(&Device->Removing,0,0)) goto Forward;
+  Removing=InterlockedCompareExchange(&Device->Removing,0,0);
+  if(Removing==UfsSurpriseRemoved &&
+     (Stack->MajorFunction==IRP_MJ_PNP || Stack->MajorFunction==IRP_MJ_POWER ||
+      Stack->MajorFunction==IRP_MJ_CLEANUP || Stack->MajorFunction==IRP_MJ_CLOSE)) goto Forward;
+  if(Removing) {
+    Irp->IoStatus.Status=STATUS_DEVICE_REMOVED; Irp->IoStatus.Information=0;
+    IoCompleteRequest(Irp,IO_NO_INCREMENT);
+    IoReleaseRemoveLock(&Device->RemoveLock,Irp);
+    return STATUS_DEVICE_REMOVED;
+  }
   if(Stack->MajorFunction==IRP_MJ_PNP && Stack->MinorFunction==IRP_MN_DEVICE_USAGE_NOTIFICATION)
     return MtkUfsUsageNotification(Device,Irp,Stack);
+  if(Stack->MajorFunction==IRP_MJ_POWER && Stack->MinorFunction==IRP_MN_SET_POWER &&
+     Stack->Parameters.Power.Type==SystemPowerState)
+    InterlockedExchange(&Device->SystemHibernation,
+      Stack->Parameters.Power.State.SystemState==PowerSystemHibernate);
   if(Stack->MajorFunction==IRP_MJ_POWER && Stack->MinorFunction==IRP_MN_SET_POWER &&
      Stack->Parameters.Power.Type==DevicePowerState &&
      Stack->Parameters.Power.State.DeviceState!=PowerDeviceD0 &&
@@ -658,7 +860,7 @@ static NTSTATUS MtkUfsPowerDispatch(PDEVICE_OBJECT DeviceObject,PIRP Irp) {
     }
     Device->PowerWorkIrp=Irp;
     IoMarkIrpPending(Irp);
-    IoQueueWorkItem(Device->PowerWorkItem,MtkUfsPowerWorker,CriticalWorkQueue,Device);
+    IoQueueWorkItem(Device->PowerWorkItem,MtkUfsPowerWorker,DelayedWorkQueue,Device);
     return STATUS_PENDING;
   }
 Forward:
@@ -684,6 +886,7 @@ static NTSTATUS MtkUfsPowerAddDevice(PDRIVER_OBJECT DriverObject,PDEVICE_OBJECT 
   KeInitializeMutex(&Device->UsageMutex,0);
   KeInitializeSpinLock(&Device->MiniportLock);
   KeInitializeEvent(&Device->MiniportDone,NotificationEvent,FALSE);
+  KeInitializeEvent(&Device->RemovalStarted,NotificationEvent,FALSE);
   Device->PowerWorkItem=IoAllocateWorkItem(DeviceObject);
   if(!Device->PowerWorkItem) { Status=STATUS_INSUFFICIENT_RESOURCES; goto Fail; }
   Status=IoAttachDeviceToDeviceStackSafe(DeviceObject,Pdo,&Device->Lower);

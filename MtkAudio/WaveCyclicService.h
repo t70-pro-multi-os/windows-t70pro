@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVECYCLIC_SERVICE_H
-#define T70_WAVECYCLIC_SERVICE_H
+#ifndef MTK_WAVECYCLIC_SERVICE_H
+#define MTK_WAVECYCLIC_SERVICE_H
 #include <portcls.h>
-struct T70_WAVECYCLIC_SERVICE {
+struct MTK_WAVECYCLIC_SERVICE {
  IPortWaveCyclic *Port;
  PSERVICEGROUP Group;
  volatile LONG Gate;
  bool Attempted;
+ // Diagnostic counters: Notify submitted to PortCls, accepted while paused.
+ volatile LONG Submitted,Suppressed;
 };
 /* Stable zeroed nonpaged storage, all lifetime operations PASSIVE and serialized.
  * Acquire creates the actual PortCls service group, retaining the explicit port.
@@ -29,9 +31,9 @@ struct T70_WAVECYCLIC_SERVICE {
  * Resume reopens this software admission only; the caller separately establishes
  * actual hardware/service readiness before invoking it. Pause/Resume/Close are
  * PASSIVE lifecycle operations serialized by the integrating owner. */
-NTSTATUS T70WaveCyclicServiceAcquire(T70_WAVECYCLIC_SERVICE *,IPortWaveCyclic *);
-bool T70WaveCyclicServiceNotifyConfirmed(T70_WAVECYCLIC_SERVICE *);
-NTSTATUS T70WaveCyclicServicePause(T70_WAVECYCLIC_SERVICE *);
-NTSTATUS T70WaveCyclicServiceResume(T70_WAVECYCLIC_SERVICE *);
-NTSTATUS T70WaveCyclicServiceClose(T70_WAVECYCLIC_SERVICE *,NTSTATUS (*ConfirmDetached)(void *),void *);
+NTSTATUS MtkWaveCyclicServiceAcquire(MTK_WAVECYCLIC_SERVICE *,IPortWaveCyclic *);
+bool MtkWaveCyclicServiceNotifyConfirmed(MTK_WAVECYCLIC_SERVICE *);
+NTSTATUS MtkWaveCyclicServicePause(MTK_WAVECYCLIC_SERVICE *);
+NTSTATUS MtkWaveCyclicServiceResume(MTK_WAVECYCLIC_SERVICE *);
+NTSTATUS MtkWaveCyclicServiceClose(MTK_WAVECYCLIC_SERVICE *,NTSTATUS (*ConfirmDetached)(void *),void *);
 #endif

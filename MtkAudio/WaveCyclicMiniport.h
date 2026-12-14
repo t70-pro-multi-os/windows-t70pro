@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVECYCLIC_MINIPORT_H
-#define T70_WAVECYCLIC_MINIPORT_H
+#ifndef MTK_WAVECYCLIC_MINIPORT_H
+#define MTK_WAVECYCLIC_MINIPORT_H
 #include <portcls.h>
 #include <stddef.h>
 /* Explicit synchronous, non-reentrant providers. Owner retains Context/code and
@@ -24,15 +24,15 @@
  * a cycle. Output storage is disjoint from owner/provider/object/format storage.
  * Owner/Port final Release is nonpaged and safe at <=DISPATCH_LEVEL.
  */
-struct T70_WAVECYCLIC_MINIPORT_PROVIDER {
+struct MTK_WAVECYCLIC_MINIPORT_PROVIDER {
  void *Context;
  NTSTATUS (*Initialize)(void *,PUNKNOWN,PRESOURCELIST,IPortWaveCyclic *);
  NTSTATUS (*Create)(void *,IPortWaveCyclic *,PKSDATAFORMAT,
   PMINIPORTWAVECYCLICSTREAM *,PDMACHANNEL *,PSERVICEGROUP *);
 };
-class T70WaveCyclicMiniport final:public IMiniportWaveCyclic {
+class MtkWaveCyclicMiniport final:public IMiniportWaveCyclic {
 public:
- static NTSTATUS Create(PUNKNOWN,const T70_WAVECYCLIC_MINIPORT_PROVIDER &,T70WaveCyclicMiniport **);
+ static NTSTATUS Create(PUNKNOWN,const MTK_WAVECYCLIC_MINIPORT_PROVIDER &,MtkWaveCyclicMiniport **);
  // Permanently close provider/metadata admission without releasing Port.
  NTSTATUS QuiesceCalls();
  NTSTATUS Close(NTSTATUS (*ConfirmDetached)(void *),void *);
@@ -44,11 +44,11 @@ public:
  STDMETHODIMP_(NTSTATUS) Init(PUNKNOWN,PRESOURCELIST,PPORTWAVECYCLIC) override;
  STDMETHODIMP_(NTSTATUS) NewStream(PMINIPORTWAVECYCLICSTREAM *,PUNKNOWN,POOL_TYPE,ULONG,BOOLEAN,PKSDATAFORMAT,PDMACHANNEL *,PSERVICEGROUP *) override;
 private:
- T70WaveCyclicMiniport(const T70WaveCyclicMiniport &)=delete;
- T70WaveCyclicMiniport &operator=(const T70WaveCyclicMiniport &)=delete;
+ MtkWaveCyclicMiniport(const MtkWaveCyclicMiniport &)=delete;
+ MtkWaveCyclicMiniport &operator=(const MtkWaveCyclicMiniport &)=delete;
  static void *operator new(size_t,void *P) noexcept{return P;}
- T70WaveCyclicMiniport(PUNKNOWN,const T70_WAVECYCLIC_MINIPORT_PROVIDER &);
- ~T70WaveCyclicMiniport()=default;
+ MtkWaveCyclicMiniport(PUNKNOWN,const MTK_WAVECYCLIC_MINIPORT_PROVIDER &);
+ ~MtkWaveCyclicMiniport()=default;
  // Gate: bit 0 active method, bit 1 admission closed, bit 2 Close owner.
  // Exclusive method admission also serializes Init versus metadata/Create.
  volatile LONG Calls=0;
@@ -65,7 +65,7 @@ private:
  }
  void EndClose(){auto P=Owner;(void)InterlockedCompareExchange(&Calls,2,6);P->Release();}
  volatile LONG Refs;PUNKNOWN Owner;IPortWaveCyclic *Port;
- T70_WAVECYCLIC_MINIPORT_PROVIDER Provider;bool Attempted,Initialized,Closing;
+ MTK_WAVECYCLIC_MINIPORT_PROVIDER Provider;bool Attempted,Initialized,Closing;
  KSDATARANGE_AUDIO Ranges[11];PKSDATARANGE Pointers[11];
  PCPIN_DESCRIPTOR Pins[2];KSDATARANGE Bridge;PKSDATARANGE BridgePointer;
  PCNODE_DESCRIPTOR Dac;PCCONNECTION_DESCRIPTOR Connections[2];PCFILTER_DESCRIPTOR Filter;

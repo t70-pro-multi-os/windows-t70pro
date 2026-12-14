@@ -13,12 +13,12 @@ accept only tracked changes matching the existing ABI/compiler test reports:
 
 ```sh
 orb -m builder -w /home/builder/teclast-t70pro/Mu-Silicium \
-  Resources/Scripts/with-build-lock T70Pro 'Build native AArch64 PanVK' -- \
+  Resources/Scripts/with-build-lock MT6789 'Build native AArch64 PanVK' -- \
   python3 Windows/MtkMali/build-panvk.py --jobs 6
 ```
 
 The script stores build products under
-`/home/builder/teclast-t70pro/mesa/build-t70pro-panvk` and records artifact
+`/home/builder/teclast-t70pro/mesa/build-woa-panvk` and records artifact
 hashes and the compiler result in
 `/home/builder/teclast-t70pro/analysis/panvk-build.json`. It assembles and
 validates a small OpenCL 2.2 SPIR-V kernel, compiles it for Panfrost
@@ -29,7 +29,7 @@ node.
 
 The output establishes that this Mesa revision builds on the builder and that
 its arch-9 compiler emits disassemblable Valhall code. It does not prove that
-the PanVK kbase backend matches the stock T70Pro kernel ABI, that a Vulkan
+the PanVK kbase backend matches the stock MT6789 kernel ABI, that a Vulkan
 runtime can initialize the tablet, or that graphics applications work. No
 driver files are installed and no device runtime is launched.
 
@@ -38,7 +38,7 @@ driver files are installed and no device runtime is launched.
 
 `test-kbase-abi.py` tests the actual shared `kbase_jm_abi.h` used by Mesa's
 `kbase_kmod.c`. Run it with the existing Unicorn Python environment and
-`T70_MALI_ZIG` pointing to the existing Zig executable. It acquires the same
+`MTK_MALI_ZIG` pointing to the existing Zig executable. It acquires the same
 build lock itself:
 
 ```sh
@@ -54,7 +54,7 @@ both failure and device destruction.
 
 Native ASan/UBSan and ARM64 test-PE execution each pass 10,007 checks of the
 production packing/probe core with mocked submission and event I/O. Selected
-original T70Pro ARM64 instructions compare 512 atom normalizations, 8,704
+original MT6789 ARM64 instructions compare 512 atom normalizations, 8,704
 semantic-field loads, 792 entry stride/count guards and 1,024 completion
 records, plus 128 pending-cookie release cases. They establish that this stock parser accepts a 64-byte v2 atom or a
 72-byte seq_nr-first atom; the dependency-only 64-byte probe selects v2.
@@ -95,12 +95,12 @@ and GNU startup objects. GCC-only feature flags are omitted, including the
 FPCR builtin flags: Mesa's existing real AArch64 MRS/MSR fallback is compiled.
 
 ```sh
-T70_PROJECT=/Users/you/OrbStack/builder/home/builder/teclast-t70pro
+MTK_PROJECT=/Users/you/OrbStack/builder/home/builder/teclast-t70pro
 PYTHONDONTWRITEBYTECODE=1 \
-T70_MALI_ZIG=/private/tmp/t70-mali-python/ziglang/zig \
-python3 "$T70_PROJECT/Mu-Silicium/Resources/Scripts/with-build-lock" \
-  T70Pro 'Cross rebuild current ARM64 Linux PanVK ICD' -- \
-  python3 "$T70_PROJECT/Mu-Silicium/Windows/MtkMali/build-panvk.py" \
+MTK_MALI_ZIG=/private/tmp/woa-mali-python/ziglang/zig \
+python3 "$MTK_PROJECT/Mu-Silicium/Resources/Scripts/with-build-lock" \
+  MT6789 'Cross rebuild current ARM64 Linux PanVK ICD' -- \
+  python3 "$MTK_PROJECT/Mu-Silicium/Windows/MtkMali/build-panvk.py" \
   --macos-cross-icd --jobs 6
 ```
 

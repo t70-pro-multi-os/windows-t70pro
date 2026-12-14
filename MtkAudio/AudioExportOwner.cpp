@@ -12,11 +12,15 @@ const GUID ChannelId={0x22c6ac61,0x851b,0x11d0,{0x9a,0x7f,0,0xaa,0,0x38,0xac,0xf
 const GUID SinkId={0x22c6ac64,0x851b,0x11d0,{0x9a,0x7f,0,0xaa,0,0x38,0xac,0xfe}};
 const GUID GroupId={0x22c6ac65,0x851b,0x11d0,{0x9a,0x7f,0,0xaa,0,0x38,0xac,0xfe}};
 bool Same(REFIID A,const GUID &B){return !memcmp(&A,&B,sizeof A);}
+void Add(volatile LONG *P,ULONG N){
+ LONG V=InterlockedCompareExchange(P,0,0);
+ for(;;){LONG Old=InterlockedCompareExchange(P,(LONG)((ULONG)V+N),V);if(Old==V)return;V=Old;}
+}
 // Lock-free admission works at the forwarded interface's original IRQL.
 struct Work {
- T70_AUDIO_EXPORT_OWNER *Owner;
+ MTK_AUDIO_EXPORT_OWNER *Owner;
  bool Entered=false;
- explicit Work(T70_AUDIO_EXPORT_OWNER *O):Owner(O){
+ explicit Work(MTK_AUDIO_EXPORT_OWNER *O):Owner(O){
   LONG V=InterlockedCompareExchange(&O->WorkGate,0,0);
   for(;;){
    if(V<0||(V&Closing)||V==Closing-1)return;
@@ -27,8 +31,8 @@ struct Work {
  ~Work(){if(Entered)InterlockedDecrement(&Owner->WorkGate);}
 };
 struct Life {
- volatile LONG Refs=1;T70_AUDIO_EXPORT_OWNER *Owner;PUNKNOWN Parent;
- Life(T70_AUDIO_EXPORT_OWNER *O,PUNKNOWN P):Owner(O),Parent(P){P->AddRef();}
+ volatile LONG Refs=1;MTK_AUDIO_EXPORT_OWNER *Owner;PUNKNOWN Parent;
+ Life(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P):Owner(O),Parent(P){P->AddRef();}
 };
 #define COMMON(Type,Interface,Id,Extra) \
  static void *operator new(size_t,void *P)noexcept{return P;} \
@@ -45,7 +49,7 @@ struct Life {
 class Stream final:public IMiniportWaveCyclicStream {
  Life L;PMINIPORTWAVECYCLICSTREAM Target;
 public:
- Stream(T70_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PMINIPORTWAVECYCLICSTREAM T):L(O,P),Target(T){T->AddRef();}
+ Stream(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PMINIPORTWAVECYCLICSTREAM T):L(O,P),Target(T){T->AddRef();}
  COMMON(Stream,IMiniportWaveCyclicStream,StreamId,false)
  STDMETHODIMP_(NTSTATUS) SetFormat(PKSDATAFORMAT F)override{Work W(L.Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Target->SetFormat(F);}
  STDMETHODIMP_(ULONG) SetNotificationFreq(ULONG I,PULONG N)override{Work W(L.Owner);if(!W.Entered){return 0;}return Target->SetNotificationFreq(I,N);}
@@ -57,7 +61,7 @@ public:
 class Channel final:public IDmaChannel {
  Life L;PDMACHANNEL Target;
 public:
- Channel(T70_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PDMACHANNEL T):L(O,P),Target(T){T->AddRef();}
+ Channel(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PDMACHANNEL T):L(O,P),Target(T){T->AddRef();}
  COMMON(Channel,IDmaChannel,ChannelId,false)
  STDMETHODIMP_(NTSTATUS) AllocateBuffer(ULONG N,PPHYSICAL_ADDRESS A)override{Work W(L.Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Target->AllocateBuffer(N,A);}
  STDMETHODIMP_(void) FreeBuffer()override{Work W(L.Owner);if(!W.Entered){return;}Target->FreeBuffer();}
@@ -69,12 +73,13 @@ public:
  STDMETHODIMP_(void *) SystemAddress()override{Work W(L.Owner);if(!W.Entered){return nullptr;}return Target->SystemAddress();}
  STDMETHODIMP_(PHYSICAL_ADDRESS) PhysicalAddress()override{Work W(L.Owner);if(!W.Entered){return PHYSICAL_ADDRESS{};}return Target->PhysicalAddress();}
  STDMETHODIMP_(PADAPTER_OBJECT) GetAdapterObject()override{Work W(L.Owner);if(!W.Entered){return nullptr;}return Target->GetAdapterObject();}
- STDMETHODIMP_(void) CopyTo(void *D,void *S,ULONG N)override{Work W(L.Owner);if(!W.Entered){return;}Target->CopyTo(D,S,N);}
+ STDMETHODIMP_(void) CopyTo(void *D,void *S,ULONG N)override{Work W(L.Owner);if(!W.Entered){return;}
+  InterlockedIncrement(&L.Owner->CopyCalls);Add(&L.Owner->CopyBytes,N);Target->CopyTo(D,S,N);}
  STDMETHODIMP_(void) CopyFrom(void *D,void *S,ULONG N)override{Work W(L.Owner);if(!W.Entered){return;}Target->CopyFrom(D,S,N);}
 };
 struct Collection {
- T70_AUDIO_EXPORT_OWNER *Owner;bool Entered=false;
- explicit Collection(T70_AUDIO_EXPORT_OWNER *O):Owner(O){
+ MTK_AUDIO_EXPORT_OWNER *Owner;bool Entered=false;
+ explicit Collection(MTK_AUDIO_EXPORT_OWNER *O):Owner(O){
   LONG V=InterlockedCompareExchange(&O->CollectionGate,0,0);
   for(;;){if(V<0||(V&Closing)||V==Closing-1)return;
    LONG Old=InterlockedCompareExchange(&O->CollectionGate,V+1,V);if(Old==V){Entered=true;return;}V=Old;}
@@ -84,16 +89,16 @@ struct Collection {
 struct Member {
  Member *Next;
  PUNKNOWN Parent;PSERVICEGROUP Group;PSERVICESINK Original;
- T70_AUDIO_SERVICE_SINK_OWNER Registration;
+ MTK_AUDIO_SERVICE_SINK_OWNER Registration;
  volatile LONG RemoveRequested,AddDone,Closed;
 };
-static Member *Head(T70_AUDIO_EXPORT_OWNER *O){return static_cast<Member *>(InterlockedCompareExchangePointer(&O->Members,nullptr,nullptr));}
+static Member *Head(MTK_AUDIO_EXPORT_OWNER *O){return static_cast<Member *>(InterlockedCompareExchangePointer(&O->Members,nullptr,nullptr));}
 static NTSTATUS Remove(Member *M){
  LONG ClosedState=InterlockedCompareExchange(&M->Closed,0,0);
  if(ClosedState)return ClosedState==2?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
  InterlockedCompareExchange(&M->RemoveRequested,1,0);
  if(!InterlockedCompareExchange(&M->AddDone,0,0))return STATUS_DEVICE_NOT_READY;
- NTSTATUS S=T70AudioServiceSinkClose(&M->Registration);
+ NTSTATUS S=MtkAudioServiceSinkClose(&M->Registration);
  if(S==STATUS_SUCCESS){
   if(InterlockedCompareExchange(&M->Closed,1,0)==0){
    // Callback admission/rundown is complete. Do not retain a PortCls sink
@@ -109,7 +114,7 @@ static void FreeMember(Member *M){
  bool Released=InterlockedCompareExchange(&M->Closed,0,0)==2;
  ExFreePoolWithTag(M,Tag);if(!Released){S->Release();G->Release();}P->Release();
 }
-static NTSTATUS Add(T70_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP G,PSERVICESINK S){
+static NTSTATUS Add(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP G,PSERVICESINK S){
  if(!S||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Collection Guard(O);if(!Guard.Entered)return STATUS_DEVICE_NOT_READY;
  auto M=static_cast<Member *>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(Member),Tag));
@@ -125,14 +130,14 @@ static NTSTATUS Add(T70_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP G,PSERVIC
   auto Old=static_cast<Member *>(InterlockedCompareExchangePointer(&O->Members,M,H));
   if(Old==H)break;H=Old;
  }
- NTSTATUS Status=T70AudioServiceSinkOpen(&M->Registration,P,G,S,&O->ServiceGate);
+ NTSTATUS Status=MtkAudioServiceSinkOpen(&M->Registration,P,G,S,&O->ServiceGate);
  InterlockedCompareExchange(&M->AddDone,1,0);
  if(Status!=STATUS_SUCCESS||InterlockedCompareExchange(&M->RemoveRequested,0,0)){
   (void)Remove(M);
  }
  return Status;
 }
-static void RemoveMatching(T70_AUDIO_EXPORT_OWNER *O,PSERVICEGROUP G,PSERVICESINK S){
+static void RemoveMatching(MTK_AUDIO_EXPORT_OWNER *O,PSERVICEGROUP G,PSERVICESINK S){
  if(!S||KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
  Collection Guard(O);if(!Guard.Entered)return;
  for(auto M=Head(O);M;M=M->Next)if(!InterlockedCompareExchange(&M->Closed,0,0)&&M->Group==G&&M->Original==S)
@@ -141,7 +146,7 @@ static void RemoveMatching(T70_AUDIO_EXPORT_OWNER *O,PSERVICEGROUP G,PSERVICESIN
 class Group final:public IServiceGroup {
  Life L;PSERVICEGROUP Target;
 public:
- Group(T70_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP T):L(O,P),Target(T){T->AddRef();}
+ Group(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP T):L(O,P),Target(T){T->AddRef();}
  COMMON(Group,IServiceGroup,GroupId,Same(I,SinkId))
  STDMETHODIMP_(void) RequestService()override{Work W(L.Owner);if(!W.Entered){return;}Target->RequestService();}
  STDMETHODIMP_(NTSTATUS) AddMember(PSERVICESINK S)override{Work W(L.Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Add(L.Owner,L.Parent,Target,S);}
@@ -152,7 +157,7 @@ public:
 };
 #undef COMMON
 }
-NTSTATUS T70AudioExportWrap(T70_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,
+NTSTATUS MtkAudioExportWrap(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,
  PMINIPORTWAVECYCLICSTREAM S,PDMACHANNEL D,PSERVICEGROUP G,
  PMINIPORTWAVECYCLICSTREAM *OutS,PDMACHANNEL *OutD,PSERVICEGROUP *OutG){
  if(!O||!P||!S||!D||!G||!OutS||!OutD||!OutG||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
@@ -173,20 +178,20 @@ NTSTATUS T70AudioExportWrap(T70_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,
  auto WS=new(MS) Stream(O,P,S);auto WD=new(MD) Channel(O,P,D);auto WG=new(MG) Group(O,P,G);
  *OutS=WS;*OutD=WD;*OutG=WG;return STATUS_SUCCESS;
 }
-NTSTATUS T70AudioExportPauseServices(T70_AUDIO_EXPORT_OWNER *O){
+NTSTATUS MtkAudioExportPauseServices(MTK_AUDIO_EXPORT_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- return T70AudioServiceGatePause(&O->ServiceGate);
+ return MtkAudioServiceGatePause(&O->ServiceGate);
 }
-NTSTATUS T70AudioExportResumeServices(T70_AUDIO_EXPORT_OWNER *O){
+NTSTATUS MtkAudioExportResumeServices(MTK_AUDIO_EXPORT_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if((InterlockedCompareExchange(&O->Gate,0,0)&Closing)||
     (InterlockedCompareExchange(&O->WorkGate,0,0)&Closing)||
     (InterlockedCompareExchange(&O->CollectionGate,0,0)&Closing))return STATUS_DEVICE_NOT_READY;
- return T70AudioServiceGateResume(&O->ServiceGate);
+ return MtkAudioServiceGateResume(&O->ServiceGate);
 }
-NTSTATUS T70AudioExportQuiesce(T70_AUDIO_EXPORT_OWNER *O){
+NTSTATUS MtkAudioExportQuiesce(MTK_AUDIO_EXPORT_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- (void)T70AudioServiceGateSeal(&O->ServiceGate); // Seal now; callback drain remains separate.
+ (void)MtkAudioServiceGateSeal(&O->ServiceGate); // Seal now; callback drain remains separate.
  // Close Wrap admission too; existing proxies remain independently referenced.
  LONG V=InterlockedCompareExchange(&O->Gate,0,0);
  for(;;){if(V<0)return STATUS_INVALID_DEVICE_STATE;
@@ -196,19 +201,38 @@ NTSTATUS T70AudioExportQuiesce(T70_AUDIO_EXPORT_OWNER *O){
   LONG Old=InterlockedCompareExchange(&O->WorkGate,V|Closing,V);if(Old==V)break;V=Old;}
  return InterlockedCompareExchange(&O->WorkGate,0,0)==Closing?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
 }
-static NTSTATUS DrainMembers(T70_AUDIO_EXPORT_OWNER *O){
+static NTSTATUS DrainMembers(MTK_AUDIO_EXPORT_OWNER *O){
  NTSTATUS S;NTSTATUS Result=STATUS_SUCCESS;
  for(auto M=Head(O);M;M=M->Next){S=Remove(M);if(S!=STATUS_SUCCESS)Result=S;}
  return Result;
 }
-NTSTATUS T70AudioExportDrainServices(T70_AUDIO_EXPORT_OWNER *O){
- NTSTATUS S=T70AudioExportQuiesce(O);if(S!=STATUS_SUCCESS)return S;
+NTSTATUS MtkAudioExportDrainServices(MTK_AUDIO_EXPORT_OWNER *O){
+ NTSTATUS S=MtkAudioExportQuiesce(O);if(S!=STATUS_SUCCESS)return S;
  Collection Guard(O);if(!Guard.Entered)return Head(O)?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
  return DrainMembers(O);
 }
-NTSTATUS T70AudioExportDrain(T70_AUDIO_EXPORT_OWNER *O){
+NTSTATUS MtkAudioExportRecycle(MTK_AUDIO_EXPORT_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- NTSTATUS Service=T70AudioServiceGateSeal(&O->ServiceGate);
+ LONG V=InterlockedCompareExchange(&O->Gate,0,0);
+ if(V<0||(V&Closing))return STATUS_DEVICE_NOT_READY;
+ if(V)return STATUS_DEVICE_BUSY;
+ if(InterlockedCompareExchange(&O->ReclaimBusy,1,0)!=0)return STATUS_DEVICE_NOT_READY;
+ // No proxy exists, so no member call can start; close the member list for
+ // the walk anyway and reopen it afterwards.
+ NTSTATUS S=STATUS_DEVICE_NOT_READY;
+ if(InterlockedCompareExchange(&O->CollectionGate,Closing,0)==0){
+  S=DrainMembers(O);
+  if(S==STATUS_SUCCESS){
+   auto M=Head(O);InterlockedCompareExchangePointer(&O->Members,nullptr,M);
+   while(M){auto Next=M->Next;FreeMember(M);M=Next;}
+  }
+  InterlockedCompareExchange(&O->CollectionGate,0,Closing);
+ }
+ InterlockedCompareExchange(&O->ReclaimBusy,0,1);return S;
+}
+NTSTATUS MtkAudioExportDrain(MTK_AUDIO_EXPORT_OWNER *O){
+ if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+ NTSTATUS Service=MtkAudioServiceGateSeal(&O->ServiceGate);
  LONG V=InterlockedCompareExchange(&O->Gate,0,0);
  for(;;){if(V<0)return STATUS_INVALID_DEVICE_STATE;
   LONG Old=InterlockedCompareExchange(&O->Gate,V|Closing,V);if(Old==V)break;V=Old;}

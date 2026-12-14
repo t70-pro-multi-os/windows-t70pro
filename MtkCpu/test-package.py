@@ -21,14 +21,14 @@ checks={
         'WdfDeviceDelete' not in driver and 'DriverUnload' not in driver.split('NTSTATUS DriverEntry',1)[1],
     'capability_query_before_mmio_domain_read':
         driver.index('if (Notification == PEP_NOTIFY_PPM_QUERY_CAPABILITIES)') <
-        driver.index('if (CpuPpmBuildDomainsLocked(CpuPpmDevice, Domains))'),
+        driver.index('if (CpuPpmBuildDomainLocked(CpuPpmDevice, Domain))'),
     'performance_query_has_bootstrap_range_before_prepare':
         driver.index('case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES:') <
-        driver.index('if (CpuPpmBuildDomainsLocked(CpuPpmDevice, Domains))') <
+        driver.index('if (CpuPpmBuildDomainLocked(CpuPpmDevice, Domain))') <
         driver.index('CPU_PPM_EARLY_HIGH_LITTLE : CPU_PPM_EARLY_HIGH_BIG;') <
         driver.index('case PEP_NOTIFY_PPM_PERF_CONSTRAINTS:'),
     'any_irql_notifications_never_take_ppm_lock':
-        re.search(r'static BOOLEAN CpuPpmNotify\(.*?CpuPpmNotifyAnyIrql\(Notification, Data, &Accepted\)\)'
+        re.search(r'static BOOLEAN CpuPpmNotify\(.*?CpuPpmNotifyAnyIrql\(Handle, Notification, Data, &Accepted\)\)'
                   r' return Accepted;\s*KeAcquireSpinLock\(&CpuPpmLock', driver, re.S) is not None and
         all('case '+name+':' in driver.split('static BOOLEAN CpuPpmNotifyAnyIrql',1)[1].split('static BOOLEAN CpuPpmNotify(',1)[0]
             for name in ('PEP_NOTIFY_PPM_IS_PROCESSOR_HALTED','PEP_NOTIFY_PPM_INITIATE_WAKE',
@@ -38,9 +38,32 @@ checks={
         'CpuPpmKernelInformation = KernelInformation;' in driver and
         'CpuPpmKernelInformation.RequestWorker(KernelHandle)' in driver and
         'CpuPpmPerfConstraintChange' in driver,
+    # The idle path runs at HIGH_LEVEL with interrupts off: no lock, no
+    # allocation, no registry, only the processor's own record slot.
+    'deep_idle_execute_is_lock_free':
+        all(word not in driver.split('static VOID CpuIdleExecute',1)[1].split('static BOOLEAN CpuPpmNotifyAnyIrql',1)[0]
+            for word in ('KeAcquire','ExAllocate','Zw','ExAcquire')),
+    'deep_idle_power_down_through_kernel_psci_halt':
+        'PROCESSOR_HALT_VIA_PSCI_CPU_SUSPEND | PROCESSOR_HALT_CACHE_FLUSH_OVERRIDE' in driver and
+        'CpuPpmKernelInformation.ProcessorHalt(CPU_IDLE_HALT_FLAGS,' in driver,
+    # Deep states unlock only after the guard marker reached the disk.
+    'deep_idle_armed_after_durable_marker':
+        re.search(r'CpuIdleGuard\.Running = CpuIdleLevel;\s*if \(NT_SUCCESS\(CpuIdleWriteValue\(Key, L"DeepIdleRunning".*?'
+                  r'&& NT_SUCCESS\(ZwFlushKey\(Key\)\)\) \{.*?'
+                  r'InterlockedCompareExchange\(&CpuIdleAllowed, \(LONG\)CpuIdleLevel, 0\) == 0\)',
+                  driver, re.S) is not None and
+        '#define CPU_IDLE_HIVE_READY() CpuIdleSystemHiveOnDisk()' in driver,
+    'guard_registry_io_at_passive_level':
+        'static KMUTEX CpuIdleGuardLock;' in driver and 'ExAcquireFastMutex' not in driver,
+    'deep_idle_needs_this_boots_timer':
+        'MtkIdleTimerActive(CpuIdlePage)' in driver and 'CpuIdleStatesReported = Level != 0;' in driver,
+    'clean_shutdown_disarms_first':
+        re.search(r'VOID CpuIdleShutdown\(WDFDEVICE Device\) \{.*?InterlockedExchange\(&CpuIdleAllowed, CPU_IDLE_STOPPED\);'
+                  r'.*?MtkIdleGuardClean\(.*?ZwFlushKey', driver, re.S) is not None and
+        'WdfControlDeviceInitSetShutdownNotification(Init, CpuIdleShutdown, WdfDeviceShutdown);' in driver,
     'ppm_requests_use_bounded_selector':
-        'T70CpuPpmSelect(&Domains[Domain], Minimum,' in driver and
-        'Request->DesiredPerformance, Request->MaximumPerformance' in driver,
+        'MtkCpuPpmSelect(&Dvfs->Table, Minimum,' in driver and
+        'Request->MaximumPerformance, &FrequencyKhz' in driver,
 }
 failed=[name for name,passed in checks.items() if not passed]
 if failed: raise SystemExit('MtkCpu package checks failed: '+', '.join(failed))

@@ -9,8 +9,10 @@ if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
     print(
         "usage: Windows/build.py [TARGET] [--test] [--output-dir PATH]\n"
         "Targets: --sd, --sd-power-test, --pmic-prm-test, --cpu, --thermal, --buttons, --battery,\n"
-        "         --usb, --gpio, --himax, --ufs, --ufs-power, --display, --wwan-driver, --wwan-ring-test (CCCI/CCIF and DPMAIF cores)\n"
+        "         --usb, --gpio, --himax, --ufs, --ufs-power, --display, --spm, --wwan-driver, --wwan-ring-test (CCCI/CCIF and DPMAIF cores)\n"
         "         --mali (MtkMali, MtkMaliBoard and MtkMaliSoc packages via Windows/MtkMali/package.py)\n"
+        "         --systimer (always-on timer HAL extension via Windows/MtkSystTimer/build.py)\n"
+        "         --tpm-nv (firmware TPM NV store; --test runs its host core test)\n"
         "Default target: I2C. --output-dir selects an artifact directory."
     )
     raise SystemExit(0)
@@ -20,9 +22,12 @@ except ValueError as error:
     raise SystemExit(str(error))
 if '--locked' not in sys.argv:
     os.execv(root/'Resources/Scripts/with-build-lock',[
-        str(root/'Resources/Scripts/with-build-lock'),'T70Pro','Compile Windows ARM64 '+('Mali GPU packages' if '--mali' in sys.argv else 'T70 NDIS WWAN miniport' if '--wwan-driver' in sys.argv else 'CCCI/CCIF, DPMAIF and WDM DMA cores with host checks' if '--wwan-ring-test' in sys.argv else 'PMIC PRM host client test' if '--pmic-prm-test' in sys.argv else 'SD power client' if '--sd-power-test' in sys.argv else 'MSDC SD host' if '--sd' in sys.argv else 'MediaTek CPU performance domains' if '--cpu' in sys.argv else 'MediaTek thermal sensors' if '--thermal' in sys.argv else 'Windows battery and gauge miniport' if '--battery' in sys.argv else 'physical power/volume button provider' if '--buttons' in sys.argv else 'MUSB UCX USB2 host controller' if '--usb' in sys.argv else 'GpioClx controller' if '--gpio' in sys.argv else 'Himax VHF touch driver' if '--himax' in sys.argv else 'UFS PRM power filter' if '--ufs-power' in sys.argv else 'UFS Storport miniport' if '--ufs' in sys.argv else 'display-only driver' if '--display' in sys.argv else 'SpbCx driver'),'--',
+        str(root/'Resources/Scripts/with-build-lock'),'MT6789','Compile Windows ARM64 '+('firmware TPM NV store' if '--tpm-nv' in sys.argv else 'Mali GPU packages' if '--mali' in sys.argv else 'always-on timer HAL extension' if '--systimer' in sys.argv else 'NDIS WWAN miniport' if '--wwan-driver' in sys.argv else 'CCCI/CCIF, DPMAIF and WDM DMA cores with host checks' if '--wwan-ring-test' in sys.argv else 'PMIC PRM host client test' if '--pmic-prm-test' in sys.argv else 'SD power client' if '--sd-power-test' in sys.argv else 'SoC power and clock controller' if '--spm' in sys.argv else 'MSDC SD host' if '--sd' in sys.argv else 'MediaTek CPU performance domains' if '--cpu' in sys.argv else 'MediaTek thermal sensors' if '--thermal' in sys.argv else 'Windows battery and gauge miniport' if '--battery' in sys.argv else 'physical power/volume button provider' if '--buttons' in sys.argv else 'MUSB UCX USB2 host controller' if '--usb' in sys.argv else 'GpioClx controller' if '--gpio' in sys.argv else 'Himax VHF touch driver' if '--himax' in sys.argv else 'UFS PRM power filter' if '--ufs-power' in sys.argv else 'UFS Storport miniport' if '--ufs' in sys.argv else 'display-only driver' if '--display' in sys.argv else 'SpbCx driver'),'--',
         sys.executable,__file__,'--locked',*sys.argv[1:]])
 os.chdir(root)
+if '--systimer' in sys.argv:
+    raise SystemExit(subprocess.run([sys.executable,str(root/'Windows/MtkSystTimer/build.py'),str(output),
+        *(['--test'] if '--test' in sys.argv else [])]).returncode)
 if '--mali' in sys.argv:
     # The Mali sources use their own clang kernel flags and three packages.
     raise SystemExit(subprocess.run([sys.executable,str(root/'Windows/MtkMali/package.py'),str(output),
@@ -30,7 +35,7 @@ if '--mali' in sys.argv:
 w=root/'Windows'; t=w/'Toolchain'; b=output; b.mkdir(parents=True, exist_ok=True)
 Darwin=sys.platform=='darwin'
 Python=Path(sys.executable) if Darwin else root.parent/'.venv/bin/python'
-Zig=os.environ.get('T70_WINDOWS_ZIG')
+Zig=os.environ.get('MTK_WINDOWS_ZIG')
 wdk=t/'microsoft.windows.wdk.arm64/c'; sdk=t/'microsoft.windows.sdk.cpp/c'
 usb='--usb' in sys.argv
 wwan_driver='--wwan-driver' in sys.argv
@@ -38,6 +43,7 @@ thermal='--thermal' in sys.argv
 cpu='--cpu' in sys.argv
 buttons='--buttons' in sys.argv
 battery='--battery' in sys.argv
+tpm_nv='--tpm-nv' in sys.argv
 crt=next((t/'msvc-crt-headers').rglob('excpt.h')).parent
 includes=[wdk/'Include/10.0.26100.0/km',wdk/'Include/10.0.26100.0/shared',sdk/'Include/10.0.26100.0/shared',sdk/'Include/10.0.26100.0/ucrt',
           sdk/'Include/10.0.26100.0/um',crt,wdk/'Include/wdf/kmdf/1.33',wdk/'Include/10.0.26100.0/km/spb/1.1']
@@ -59,16 +65,18 @@ flags=['clang-cl','--target=arm64-pc-windows-msvc','/nologo','/c','/kernel','/O2
 flags += ['/imsvc'+str(p) for p in includes]
 if wwan_driver: flags += ['/DNDIS_MINIPORT_DRIVER=1','/DNDIS630_MINIPORT=1','/DNTDDI_VERSION=0x0A000010']
 flags += ['/I'+str(root/'Silicon/MediaTek/MediaTekPkg/Include'),'/clang:-Werror=incompatible-pointer-types']
+if tpm_nv: flags += ['/I'+str(root/'Platforms/Teclast/t70proPkg/EmuTpmPkg/Include'),'/W4','/WX']
 himax='--himax' in sys.argv
 gpio='--gpio' in sys.argv
 ufs='--ufs' in sys.argv
 ufs_power='--ufs-power' in sys.argv
+spm='--spm' in sys.argv
 display='--display' in sys.argv
 sd='--sd' in sys.argv
 wwan_ring_test='--wwan-ring-test' in sys.argv
-i2c=not any((battery,buttons,display,sd,ufs_power,ufs,gpio,himax,cpu,thermal,usb,wwan_ring_test,wwan_driver))
-if sum((buttons,battery,usb,gpio,himax,ufs,ufs_power,display,thermal,cpu,sd,wwan_ring_test,wwan_driver))>1: raise SystemExit('Choose one target')
-framework_driver=not (display or ufs or ufs_power or sd or wwan_driver)
+i2c=not any((battery,buttons,display,sd,ufs_power,spm,ufs,gpio,himax,cpu,thermal,usb,wwan_ring_test,wwan_driver,tpm_nv))
+if sum((buttons,battery,usb,gpio,himax,ufs,ufs_power,spm,display,thermal,cpu,sd,wwan_ring_test,wwan_driver,tpm_nv))>1: raise SystemExit('Choose one target')
+framework_driver=not (display or ufs or ufs_power or spm or sd or wwan_driver)
 wdm_image=True
 driver_entry='DriverEntry' if wwan_driver else 'FxDriverEntry' if framework_driver else 'GsDriverEntry'
 if wwan_ring_test:
@@ -83,20 +91,36 @@ elif wwan_driver:
              w/'MtkWwan/DpmaifSgCore.c']
     driver_name='MtkWwan'
     inf_source=w/'MtkWwan/MtkWwan.inf'
+elif spm:
+    sources=[w/'MtkSpm/Entry.c',w/'MtkSpm/Host.c',w/'MtkSpm/Spm.c',w/'MtkSpm/PmicPrm.c',
+             root/'Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c',
+             root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c']
+    driver_name='MtkSpm'
+    inf_source=w/'MtkSpm/MtkSpm.inf'
 elif battery:
     flags += ['/DNTDDI_VERSION=0x0A000010']
-    sources=[w/'MtkBattery/Driver.c',w/'MtkBattery/BatteryCore.c',w/'MtkMali/PmicPrm.c',
-             root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c']
+    power_cores=root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib'
+    # The charger owner shares the SC8989x boost core (and what it calls in
+    # the USB platform and stock power cores) with the firmware.
+    sources=[w/'MtkBattery/Driver.c',w/'MtkBattery/BatteryCore.c',w/'MtkBattery/Charger.c',
+             w/'MtkBattery/ChargerCore.c',w/'MtkSpm/PmicPrm.c',power_cores/'MtkGaugeCore.c',
+             power_cores/'MtkSc8989xOtgCore.c',power_cores/'StockPowerCore.c',
+             root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkMusbPlatformCore.c']
     driver_name='MtkBattery'
     inf_source=w/'MtkBattery/MtkBattery.inf'
+elif tpm_nv:
+    sources=[w/'EmuTpmNv/Driver.c',w/'EmuTpmNv/NvStoreCore.c',
+             root/'Platforms/Teclast/t70proPkg/EmuTpmPkg/Library/EmuTpmNvLib/NvImage.c']
+    driver_name='EmuTpmNv'
+    inf_source=w/'EmuTpmNv/EmuTpmNv.inf'
 elif buttons:
-    sources=[w/'MtkButtons/Driver.c',w/'MtkButtons/ButtonsCore.c',w/'MtkMali/PmicPrm.c',
+    sources=[w/'MtkButtons/Driver.c',w/'MtkButtons/ButtonsCore.c',w/'MtkSpm/PmicPrm.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c']
     driver_name='MtkButtons'
     inf_source=w/'MtkButtons/MtkButtons.inf'
 elif display:
     flags += ['/std:c++17','/GR-','/EHs-c-','/Gy']
-    sources=[w/'MtkDisplay'/n for n in ('bdd.cxx','bdd_ddi.cxx','bdd_dmm.cxx','bdd_util.cxx','blthw.cxx','memory.cxx','Framebuffer.c')]
+    sources=[w/'MtkDisplay'/n for n in ('bdd.cxx','bdd_ddi.cxx','bdd_dmm.cxx','bdd_util.cxx','blthw.cxx','memory.cxx','Framebuffer.c','BacklightPwm.c')]
     driver_name='MtkDisplay'
     inf_source=w/'MtkDisplay/MtkDisplay.inf'
 elif sd:
@@ -110,7 +134,7 @@ elif ufs_power:
     inf_source=w/'MtkUfsPower/MtkUfsPower.inf'
 elif ufs:
     sources=[w/'MtkUfs/Driver.c', root/'Silicon/MediaTek/MediaTekPkg/Library/UfsCoreLib/MtkUfsTransport.c',
-             root/'Silicon/MediaTek/MediaTekPkg/Library/UfsCoreLib/MtkUfsCore.c']
+             root/'Silicon/MediaTek/MediaTekPkg/Library/UfsCoreLib/MtkUfsCore.c', w/'MtkUfs/GptView.c']
     driver_name='MtkUfs'
     inf_source=w/'MtkUfs/MtkUfs.inf'
 elif gpio:
@@ -124,7 +148,7 @@ elif himax:
     inf_source=w/'HimaxTouch/HimaxTouch.inf'
 elif cpu:
     flags += ['/DNTDDI_VERSION=0x0A000000']
-    sources=[w/'MtkCpu/Driver.c',w/'MtkCpu/CpuPpmCore.c']
+    sources=[w/'MtkCpu/Driver.c',w/'MtkCpu/CpuPpmCore.c',w/'MtkCpu/DeepIdleCore.c']
     driver_name='MtkCpu'
     inf_source=w/'MtkCpu/MtkCpu.inf'
 elif thermal:
@@ -132,7 +156,9 @@ elif thermal:
     driver_name='MtkThermal'
     inf_source=w/'MtkThermal/MtkThermal.inf'
 elif usb:
-    sources=[w/'MtkUsb/Driver.c',root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MusbHostCore.c',root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkMusbPlatformCore.c',root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkUsbPhyCore.c']
+    power_cores=root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib'
+    sources=[w/'MtkUsb/Driver.c',root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MusbHostCore.c',root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkMusbPlatformCore.c',root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkUsbPhyCore.c',
+             w/'MtkUsb/TypecSource.c',power_cores/'MtkHusb311TypecCore.c',power_cores/'MtkSc8989xOtgCore.c',power_cores/'StockPowerCore.c']
     driver_name='MtkUsb'
     inf_source=w/'MtkUsb/MtkUsb.inf'
 else:
@@ -186,13 +212,13 @@ def verify_dpmaif_reference(root):
     acpi_resource_digest=hashlib.sha256(acpi_resource_path.read_bytes()).hexdigest()
     expected_acpi_resource_digest='8d38fe5c48adaafac2e4dcabe0fcf4e8275240692903dc56cc0e65f81a54b2f2'
     if acpi_resource_digest!=expected_acpi_resource_digest:
-        raise SystemExit('T70 HANA6797/HANA6798 ACPI resource map changed; review the WWAN map')
+        raise SystemExit('HANA6797/HANA6798 ACPI resource map changed; review the WWAN map')
     hashes['Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl']=acpi_resource_digest
     for path,expected_digest in expected.items():
         source=subprocess.check_output(['git','-C',str(kernel),'show','HEAD:'+path])
         digest=hashlib.sha256(source).hexdigest()
         if digest!=expected_digest:
-            raise SystemExit('T70 CCCI/DPMAIF kernel source changed; review it before rebuilding: '+path)
+            raise SystemExit('CCCI/DPMAIF kernel source changed; review it before rebuilding: '+path)
         hashes[path]=digest
     return {'commit':commit,'source_sha256':hashes}
 
@@ -297,20 +323,20 @@ if wwan_driver:
     print(wwan_package_validation)
 if '--pmic-prm-test' in sys.argv:
     sources_to_hash=[
-        w/'MtkMali/PmicPrmTests.c',w/'MtkMali/PmicPrmHostShim.h',
-        w/'MtkMali/PmicPrm.c',w/'MtkMali/PmicPrm.h',
+        w/'MtkSpm/PmicPrmTests.c',w/'MtkSpm/PmicPrmHostShim.h',
+        w/'MtkSpm/PmicPrm.c',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',
         root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c',
         root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h',
         root/'Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkPmicBroker.c',
         root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
         root/'Platforms/Teclast/t70proPkg/Tests/Ufs/MtkPmicBrokerTest.c',
         Path(__file__).resolve()]
-    exe=b/'MtkMaliPmicPrmHostTests'
+    exe=b/'MtkSpmPmicPrmHostTests'
     cc='clang' if Darwin else 'gcc'
     subprocess.run([cc,'-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
         '-fsanitize=address,undefined','-fno-sanitize-recover=all',
         '-DMTK_PMIC_PRM_HOST_TEST','-I'+str(root/'Silicon/MediaTek/MediaTekPkg/Include'),
-        str(w/'MtkMali/PmicPrmTests.c'),'-o',str(exe)],check=True)
+        str(w/'MtkSpm/PmicPrmTests.c'),'-o',str(exe)],check=True)
     native_result=subprocess.check_output([str(exe)],text=True).strip()
     broker_exe=b/'MtkPmicBrokerHostTests'
     subprocess.run([cc,'-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
@@ -324,7 +350,7 @@ if '--pmic-prm-test' in sys.argv:
         'scope':'actual Windows PMIC PRM client, firmware PMIC broker and stock gauge transaction core under ASan/UBSan; PRM/WACS and hardware responses modeled; no Windows or tablet execution',
         'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sources_to_hash}}
-    (b/'MtkMaliPmicPrm-tests.json').write_text(json.dumps(report,indent=2)+'\n')
+    (b/'MtkSpmPmicPrm-tests.json').write_text(json.dumps(report,indent=2)+'\n')
     print(native_result)
     print(broker_result)
     raise SystemExit(0)
@@ -346,6 +372,8 @@ if '--sd-power-test' in sys.argv:
                     '--production-source', str(power), '--test-source', str(test)], check=True)
     raise SystemExit(0)
 if '--test' in sys.argv and sd:
+    # sdport's command tables come only from MtkSd.inf (11-30: missing, sdstor Code 10).
+    subprocess.run([str(Python),str(w/'MtkSd/test-inf.py')],check=True)
     test_source=w/'MtkSd/DriverTest.c'
     test_inputs=[test_source,*sources[1:-1]]
     test_objects=[b/(path.stem+'-sd-test.obj') for path in test_inputs]
@@ -360,8 +388,10 @@ if '--test' in sys.argv and sd:
         '--production-source',str(sources[0]),'--test-source',str(test_source)],check=True)
     raise SystemExit(0)
 if '--test' in sys.argv and buttons:
-    checked=[*sources,w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/ButtonsCoreTest.c',
-             w/'MtkButtons/DriverTest.c',w/'MtkMali/PmicPrm.h',w/'MtkMali/Mfg.h',
+    decoder=root/'Platforms/Teclast/t70proPkg/Tools/decode-buttons-diag.py'
+    checked=[*sources,w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/ButtonsDiag.h',
+             w/'MtkButtons/ButtonsCoreTest.c',w/'MtkButtons/DriverTest.c',decoder,
+             w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',
              root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
              inf_source,Path(__file__).resolve(),w/'test-request.py']
     before={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in checked}
@@ -384,13 +414,36 @@ if '--test' in sys.argv and buttons:
         '--test-name','MtkButtons','--report',str(b/'MtkButtons-driver-tests.json'),
         '--production-source',str(w/'MtkButtons/Driver.c'),
         '--test-source',str(w/'MtkButtons/DriverTest.c')],check=True)
+    # Decode the record the ARM64 driver code wrote, in each accepted input form.
+    capture=bytes.fromhex(json.loads((b/'MtkButtons-driver-tests.json').read_text())['diag_capture_hex'])
+    with tempfile.TemporaryDirectory(prefix='buttons-diag-',dir=None if Darwin else b) as tmp:
+        forms={'reg-query.txt':('\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\\HANA6790\\0\\Device Parameters\r\n'
+                                '    MtkButtonsDiag    REG_BINARY    '+capture.hex().upper()+'\r\n').encode('utf-16'),
+               'export.reg':('Windows Registry Editor Version 5.00\r\n\r\n"MtkButtonsDiag"=hex:'+
+                             ',\\\r\n  '.join(','.join(f'{x:02x}' for x in capture[i:i+25]) for i in range(0,len(capture),25))+'\r\n').encode('utf-16'),
+               'bytes.txt':' '.join(str(x) for x in capture).encode()}
+        results=[]
+        for name,content in forms.items():
+            (Path(tmp)/name).write_bytes(content)
+            results.append(json.loads(subprocess.check_output([str(Python),str(decoder),str(Path(tmp)/name),'--json'],text=True)))
+        results.append(json.loads(subprocess.check_output([str(Python),str(decoder),capture.hex(),'--json'],text=True)))
+        text=subprocess.check_output([str(Python),str(decoder),capture.hex()],text=True)
+        bad=subprocess.run([str(Python),str(decoder),capture[:0x100].hex()],capture_output=True,text=True)
+    assert all(r==results[0] for r in results),'decoder input forms disagree'
+    d=results[0]
+    assert (d['Magic'],d['Version'],d['Size'],d['Reason'])==(0x4744424d,1,0x2b0,4),d
+    assert [k['Delivered'] for k in d['Keys']]==[2,2,1] and d['PowerTaps']==1 and d['IsrCalls']==1,d
+    assert d['InterruptVector']==138 and d['MemoryStart']==0x10010000 and d['KpdProgrammed']['Debounce']==1024,d
+    assert d['Events'] and d['Events'][-1]['Kind']==2 and d['EventCount']>=len(d['Events']),d
+    assert 'volume down' in text and 'power' in text and bad.returncode!=0,(text,bad.stderr)
     after={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in checked}
     assert before==after,'Button sources changed during execution'
     report={'status':'passed','native_core':native,
         'scope':'actual portable button core with ASan/UBSan and actual Driver.c ARM64 callbacks; kernel/WDF/MMIO/inbox button interface and PMIC client entry mocked; no Windows or device execution',
+        'diag_decoder':'record written by the ARM64 driver code decoded from reg query, .reg, decimal and hex input',
         'driver_harness':str(b/'MtkButtons-driver-tests.json'),'source_sha256':after,
         'inputs_unchanged_during_execution':True,'physical_wake_implemented':False,
-        'PMIC_client_independent_evidence':'Windows/Build/mali-verification.json PmicPrm group; shared actual source, not linked into this mocked callback test'}
+        'PMIC_client_independent_evidence':'Windows/Build/MtkSpmPmicPrm-tests.json; shared actual source, not linked into this mocked callback test'}
     (b/'MtkButtons-tests.json').write_text(json.dumps(report,indent=2)+'\n')
     print('Buttons core:',native,'and actual ARM64 driver callbacks passed')
     raise SystemExit(0)
@@ -402,14 +455,40 @@ if '--test' in sys.argv and (usb or thermal or cpu):
             str(w/'MtkCpu/CpuPpmCore.c'),str(w/'MtkCpu/CpuPpmCoreTest.c'),'-o',str(native_exe)],check=True)
         native_result=subprocess.check_output([str(native_exe)],text=True).strip()
         print(native_result)
+        idle_exe=b/'DeepIdleCoreTests'
+        subprocess.run(['gcc','-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
+            '-DMTK_IDLE_HOST_TEST=1','-DSYST_HOST_TEST=1','-I'+str(root/'Silicon/MediaTek/MediaTekPkg/Include'),
+            '-fsanitize=address,undefined','-fno-sanitize-recover=all',
+            str(w/'MtkCpu/DeepIdleCore.c'),str(w/'MtkCpu/DeepIdleCoreTest.c'),str(w/'MtkSystTimer/SystTimerCore.c'),
+            '-o',str(idle_exe)],check=True)
+        idle_result=subprocess.check_output([str(idle_exe)],text=True).strip()
+        print(idle_result)
+        decode_result=subprocess.check_output([sys.executable,str(w/'MtkCpu/test-decode-idle-record.py')],text=True).strip()
+        print(decode_result)
+        native_result+='; '+idle_result+'; '+decode_result
     library_headers=root/'Silicon/MediaTek/MediaTekPkg/Include/Library'
     if usb:
-        test_headers=[library_headers/'MusbHostCore.h',library_headers/'MtkMusbPlatformCore.h']
+        # The USB-C source state machine and the firmware power cores, natively
+        # under ASan/UBSan against a board model.
+        native_exe=b/'TypecSourceTests'
+        subprocess.run(['clang' if Darwin else 'gcc','-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
+            '-fsanitize=address,undefined','-fno-sanitize-recover=all',
+            '-I'+str(root/'Silicon/MediaTek/MediaTekPkg/Include'),
+            str(w/'MtkUsb/TypecSourceTest.c'),*[str(src) for src in sources[4:]],
+            str(root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkMusbPlatformCore.c'),
+            '-o',str(native_exe)],check=True)
+        native_result=subprocess.check_output([str(native_exe)],text=True).strip()
+        print(native_result)
+        test_headers=[library_headers/'MusbHostCore.h',library_headers/'MtkMusbPlatformCore.h',w/'MtkUsb/TypecSource.h',
+                      w/'MtkUsb/TypecSourceTest.c',w/'MtkGpio/OutputReadyInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',
+                      library_headers/'MtkHusb311TypecCore.h',library_headers/'MtkSc8989xOtgCore.h',library_headers/'StockPowerCore.h']
         test_libraries=[str(wdk/'Lib/10.0.26100.0/km/ARM64/ucx/1.6/ucxstub.lib')]
         test_kind='usb'
         scope='actual MtkUsb ARM64 callbacks, core root-port suspend/resume and host PHY validation under WDF/UCX/kernel/MMIO mocks'
     elif cpu:
-        test_headers=[w/'MtkCpu/CpuIo.h',w/'MtkCpu/CpuPpmCore.h',w/'MtkCpu/CpuPpmCoreTest.c']
+        test_headers=[w/'MtkCpu/CpuIo.h',w/'MtkCpu/CpuPpmCore.h',w/'MtkCpu/CpuPpmCoreTest.c',
+                      w/'MtkCpu/DeepIdleCore.h',w/'MtkCpu/DeepIdleCoreTest.c',w/'MtkSystTimer/SystTimerCore.h',
+                      root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkIdleRecord.h']
         test_libraries=[]
         test_kind='cpu'
         scope='actual MtkCpu ARM64 resource/OPP and PEP PPM callbacks under KMDF, PoFx-handle and MMIO mocks; native PPM domain core under ASan/UBSan'
@@ -420,6 +499,10 @@ if '--test' in sys.argv and (usb or thermal or cpu):
         scope='actual MtkThermal ARM64 callbacks and NTC/LVTS conversion with KMDF, ACPI, time and MMIO mocks'
     test_source=w/driver_name/'DriverTest.c'
     test_sources=[test_source,*sources[1:]]
+    if usb:
+        test_sources.append(w/'MtkBattery/ChargerCore.c')
+        test_headers += [w/'MtkBattery'/name for name in
+                         ('Charger.c','Charger.h','ChargerCore.h','BatteryCore.h','BatteryDiag.h')]
     test_objects=[]
     for src in test_sources:
         name=src.stem+'-'+test_kind+'-test'
@@ -440,7 +523,18 @@ if '--test' in sys.argv and (usb or thermal or cpu):
             'driver_harness':str(harness_report),
             'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in sources+[test_source,*test_headers,inf_source,Path(__file__).resolve(),w/'test-request.py']}}
-    if cpu:
+    if usb:
+        pair=b/'MtkUsbChargerTests.exe'
+        run(['lld-link','/nologo','/machine:arm64','/subsystem:native','/entry:TestChargerPair',
+             '/nodefaultlib','/opt:ref','/out:'+str(pair),*test_objects,
+             str(wdk/'Lib/10.0.26100.0/km/ARM64/ntoskrnl.lib'),*test_libraries],'MtkUsb-charger-tests-link')
+        pair_result=b/'MtkUsb-charger-tests.json'
+        subprocess.run([str(Python),str(w/'test-request.py'),str(pair),
+            '--test-name','MtkUsbCharger','--report',str(pair_result),
+            '--production-source',str(w/'MtkBattery/Charger.c'),'--test-source',str(test_source)],check=True)
+        report['charger_harness']=str(pair_result)
+        report['source_sha256']['Windows/MtkBattery/ChargerCore.c']=hashlib.sha256(test_sources[-1].read_bytes()).hexdigest()
+    if cpu or usb:
         report['native_core']=native_result
     (b/(driver_name+'-tests.json')).write_text(json.dumps(report,indent=2)+'\n')
     raise SystemExit(0)
@@ -451,6 +545,11 @@ if '--test' in sys.argv and display:
             '-fsanitize=address,undefined','-fno-sanitize-recover=all',
             str(w/'MtkDisplay/Framebuffer.c'),str(w/'MtkDisplay/Tests.c'),'-o',str(exe)],check=True)
         native=subprocess.check_output([str(exe)],text=True).strip()
+        exe=Path(tmp)/'BacklightPwmTests'
+        subprocess.run(['clang' if Darwin else 'gcc','-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
+            '-fsanitize=address,undefined','-fno-sanitize-recover=all',
+            str(w/'MtkDisplay/BacklightPwm.c'),str(w/'MtkDisplay/BacklightPwmTest.c'),'-o',str(exe)],check=True)
+        native_backlight=subprocess.check_output([str(exe)],text=True).strip()
     objects=[]
     for src in [*sources,w/'MtkDisplay/DriverTest.cxx']:
         obj=b/(src.stem+'-display-test.obj')
@@ -464,14 +563,21 @@ if '--test' in sys.argv and display:
         '--test-name','MtkDisplay','--report',str(b/'MtkDisplay-driver-tests.json'),
         '--production-source',str(w/'MtkDisplay/bdd.cxx'),
         '--test-source',str(w/'MtkDisplay/DriverTest.cxx')],check=True)
-    report={'status':'passed','native_framebuffer':native,
+    report={'status':'passed','native_framebuffer':native,'native_backlight':native_backlight,
         'scope':'actual DOD ARM64 production callbacks and software present under kernel/Dxgk/ACPI/MDL mocks; portable framebuffer ASan/UBSan; no Windows load or tablet access',
         'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
             for p in list((w/'MtkDisplay').glob('*'))+[Path(__file__).resolve(),w/'test-request.py'] if p.is_file()}}
     (b/'MtkDisplay-tests.json').write_text(json.dumps(report,indent=2)+'\n')
     print(native)
+    print(native_backlight)
     raise SystemExit(0)
 if '--test' in sys.argv and ufs:
+    with tempfile.TemporaryDirectory(prefix='gpt-view-',dir=None if Darwin else b) as tmp:
+        exe=Path(tmp)/'GptViewTests'
+        subprocess.run(['clang' if Darwin else 'gcc','-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
+            '-fsanitize=address,undefined','-fno-sanitize-recover=all',
+            str(w/'MtkUfs/GptView.c'),str(w/'MtkUfs/GptViewTests.c'),'-o',str(exe)],check=True)
+        print(subprocess.check_output([str(exe)],text=True).strip())
     test_sources=[w/'MtkUfs/DriverTest.c',*sources[1:]]
     test_objects=[]
     for src in test_sources:
@@ -488,7 +594,7 @@ if '--test' in sys.argv and ufs:
         '--test-source',str(w/'MtkUfs/DriverTest.c')],check=True)
     report={'status':'passed','scope':'actual ARM64 Driver.c Storport callbacks and portable UFS engine; fake kernel, IRQ, DMA and MMIO; no Windows load or tablet access',
             'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
-                for p in sources+[w/'MtkUfs/DriverTest.c',inf_source,
+                for p in sources+[w/'MtkUfs/DriverTest.c',w/'MtkUfs/GptViewTests.c',inf_source,
                   root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsTransport.h',
                   root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsCore.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h',*list((w/'MtkUfs').glob('*.h')),Path(__file__).resolve(),w/'test-request.py']}}
     (b/'MtkUfs-tests.json').write_text(json.dumps(report,indent=2)+'\n')
@@ -589,6 +695,13 @@ if '--test' in sys.argv and himax:
     core=root/'Silicon/MediaTek/MediaTekPkg/Library/HimaxCoreLib/HimaxCore.c'
     mapper=w/'HimaxTouch/InputReport.c'
     mapper_test=w/'HimaxTouch/Tests.c'
+    descriptor_test=w/'HimaxTouch/DescriptorTest.c'
+    # VhfCreate fails with STATUS_NOT_SUPPORTED (Code 31) unless vhf.sys is
+    # the lower filter of the device stack.
+    himax_inf=[l.strip() for l in (w/'HimaxTouch/HimaxTouch.inf').read_text().splitlines()]
+    if not {'[Install.NT.HW]','AddReg=HimaxTouch_Inst.NT.HW.AddReg','[HimaxTouch_Inst.NT.HW.AddReg]',
+            'HKR,,"LowerFilters",0x00010008,"vhf"'}.issubset(himax_inf):
+        raise SystemExit('HimaxTouch.inf must add vhf as the device lower filter')
     with tempfile.TemporaryDirectory(prefix='himax-mapper-',dir=None if Darwin else b) as tmp:
         exe=Path(tmp)/'HimaxTouchMapperTests'
         subprocess.run(['clang' if Darwin else 'gcc','-std=c11','-Wall','-Wextra','-Werror',
@@ -597,6 +710,16 @@ if '--test' in sys.argv and himax:
         result=subprocess.run([str(exe)],capture_output=True,text=True)
         if result.returncode:
             print(result.stdout+result.stderr); raise SystemExit(result.returncode)
+        # Parses both report descriptors and checks them against HM_HID_REPORT
+        # and HM_HID_PEN_REPORT.
+        exe=Path(tmp)/'HimaxTouchDescriptorTests'
+        subprocess.run(['clang' if Darwin else 'gcc','-std=c11','-Wall','-Wextra','-Werror',
+            '-I'+str(root/'Silicon/MediaTek/MediaTekPkg/Include'),
+            '-I'+str(w/'HimaxTouch'),str(core),str(mapper),str(descriptor_test),'-o',str(exe)],check=True)
+        result=subprocess.run([str(exe)],capture_output=True,text=True)
+        if result.returncode:
+            print(result.stdout+result.stderr); raise SystemExit(result.returncode)
+        print(result.stdout.strip())
     test_sources=[w/'HimaxTouch/DriverTest.c',mapper,core]
     test_objects=[]
     for src in test_sources:
@@ -614,6 +737,8 @@ if '--test' in sys.argv and himax:
     report={'scope':'HimaxCore native parser/mapper checks plus production Driver.c ARM64 callback execution in Unicorn; WDF/VHF/SPB/kernel mocked; no tablet access',
             'status':'passed',
             'checks':['10-contact HID mapping and transactional errors',
+                      'both report descriptors parsed: Touch Screen collection, input report 1 laid out as HM_HID_REPORT, feature report 2 Contact Count Maximum, built reports decode to their contacts',
+                      'actual HmReadWork sends no Contact Count 0 report when nothing is down',
                       'actual HmInterruptIsr SPB command 0x30, two-transfer sequence, 56-byte read and 50 ms timeout',
                       'actual HMXR D0 readiness gate',
                       'actual HmReadWork synchronous VHF-ready callback token race',
@@ -623,10 +748,35 @@ if '--test' in sys.argv and himax:
                       'actual HmD0Exit release submission and retained release when no VHF token exists'],
             'driver_harness':str(b/'HimaxTouch-driver-tests.json'),
             'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
-             for p in [core,mapper,mapper_test,w/'HimaxTouch/DriverTest.c',w/'HimaxTouch/Driver.c',
-                       w/'HimaxTouch/InputReport.h',w/'HimaxTouch/HimaxTouch.inf',w/'test-request.py',Path(__file__).resolve()]}}
+             for p in [core,mapper,mapper_test,descriptor_test,w/'HimaxTouch/DriverTest.c',w/'HimaxTouch/Driver.c',
+                       w/'HimaxTouch/InputReport.h',w/'HimaxTouch/ReportDescriptor.h',w/'HimaxTouch/HimaxTouch.inf',w/'test-request.py',Path(__file__).resolve()]}}
     (b/'HimaxTouch-tests.json').write_text(json.dumps(report,indent=2)+'\n')
     print('Himax native parser/mapper checks and production Driver.c ARM64 callback execution passed')
+    raise SystemExit(0)
+if '--test' in sys.argv and spm:
+    source=w/'MtkSpm/DriverTest.c'
+    obj=b/'MtkSpm-driver-test.obj'
+    run(flags+['/Gy','/GS-','/D_NTOSKRNL_',str(source),'/Fo'+str(obj)],'MtkSpm-driver-test')
+    exe=b/'MtkSpmDriverTests.exe'
+    run(['lld-link','/nologo','/machine:arm64','/subsystem:native','/entry:TestMain',
+         '/nodefaultlib','/opt:ref','/out:'+str(exe),str(obj),
+         str(wdk/'Lib/10.0.26100.0/km/ARM64/ntoskrnl.lib')],'MtkSpm-tests-link')
+    subprocess.run([str(Python),str(w/'test-request.py'),str(exe),
+        '--test-name','MtkSpm','--report',str(b/'MtkSpm-driver-tests.json'),
+        '--production-source',str(w/'MtkSpm/Spm.c'),
+        '--test-source',str(source)],check=True)
+    checked=[*sources,source,w/'MtkSpm/Spm.h',w/'MtkSpm/Host.h',w/'MtkSpm/Result.h',
+             w/'MtkSpm/ResourceList.h',w/'MtkSpm/ConnPowerInterface.h',w/'MtkSpm/MfgPowerInterface.h',w/'MtkSpm/CamPowerInterface.h',
+             w/'MtkSpm/VcodecPowerInterface.h',w/'MtkSpm/MdPowerInterface.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/PmicPrmHostShim.h',inf_source,
+             root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h',
+             root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
+             root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h',
+             Path(__file__).resolve(),w/'test-request.py']
+    report={'status':'passed',
+            'scope':'actual ARM64 WDM SoC power provider, CONN, MFG, CAM, VCODEC and MD1 lease interfaces and PRM PMIC routing under I/O-manager, power, PRM and MMIO mocks; no Windows load or tablet access',
+            'driver_harness':str(b/'MtkSpm-driver-tests.json'),
+            'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in checked}}
+    (b/'MtkSpm-tests.json').write_text(json.dumps(report,indent=2)+'\n')
     raise SystemExit(0)
 if '--test' in sys.argv and ufs_power:
     source=w/'MtkUfsPower/DriverTest.c'
@@ -663,6 +813,8 @@ if '--test' in sys.argv and battery:
         '--test-name','MtkBattery','--report',str(b/'MtkBattery-driver-tests.json'),
         '--production-source',str(w/'MtkBattery/Driver.c'),'--test-source',str(source)],check=True)
     raise SystemExit(0)
+if '--test' in sys.argv and tpm_nv:
+    raise SystemExit(subprocess.run([sys.executable,str(w/'EmuTpmNv/test-core.py')]).returncode)
 if '--test' in sys.argv and not display:
     src=w/'Tests/RequestTest.c'
     run(flags+['/Gy','/GS-','/D_NTOSKRNL_',str(src),'/Fo'+str(b/'RequestTest.obj')],'RequestTest')
@@ -743,6 +895,12 @@ if buttons:
         raise SystemExit('Buttons provider must use the inbox button interface, without USB/SPB/VHF')
 if ufs and 'ExGetPrmInterface' in info:
     raise SystemExit('Physical Storport miniport must not call the PRM WDM interface')
+if spm:
+    if 'ExGetPrmInterface' not in info:
+        raise SystemExit('MtkSpm is missing its shared PMIC PRM client import')
+    forbidden=[name for name in ('storport.sys','wdfldr.sys','wdf01000.sys','spbcx.sys') if name in info.lower()]
+    if forbidden:
+        raise SystemExit('MtkSpm WDM provider has unexpected framework imports: '+', '.join(forbidden))
 if ufs_power:
     if 'ExGetPrmInterface' not in info:
         raise SystemExit('UFS power filter is missing its PRM interface import')
@@ -756,25 +914,41 @@ if sd:
     if any(name in info.lower() for name in ('storport.sys','wdfldr.sys','spbcx.sys')):
         raise SystemExit('MtkSd has unexpected framework imports')
 
+if tpm_nv:
+    # Wdf01000 refuses a bind it cannot satisfy before DriverEntry runs (Code 37).
+    subprocess.run([sys.executable,str(w/'kmdf_bind.py'),str(pe),'--map',str(b/(driver_name+'.map'))],check=True)
+    if any(name in info.lower() for name in ('spbcx.sys','storport.sys','ndis.sys')) or 'ExGetPrmInterface' in info:
+        raise SystemExit('EmuTpmNv imports more than KMDF and the kernel')
 (b/(driver_name+'.inf')).write_bytes(inf_source.read_bytes())
 source_files=list(sources)
-if battery: source_files += [w/'MtkBattery/BatteryCore.h',w/'MtkBattery/BatteryCoreTest.c',w/'MtkBattery/StockProfile.h',w/'MtkBattery/MtkBattery.inf',
-    w/'MtkBattery/generate-profile.py',w/'MtkBattery/test-core.py',w/'MtkBattery/test-package.py',w/'MtkBattery/DriverTest.c',w/'MtkMali/PmicPrm.h',w/'MtkMali/Mfg.h',
-    root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
-    root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h']
-if buttons: source_files += [w/'MtkButtons/ButtonsCore.h',w/'MtkMali/PmicPrm.h',w/'MtkMali/Mfg.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
-elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/bdd.hxx',w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx']
+if battery: source_files += [w/'MtkBattery'/name for name in ('BatteryCore.h','BatteryCoreTest.c','BatteryDiag.h','Charger.h','ChargerCore.h',
+    'ChargerCoreTest.c','StockProfile.h','MtkBattery.inf','generate-profile.py','test-core.py','test-package.py','DriverTest.c')]+[
+    w/'MtkGpio/OutputReadyInterface.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Platforms/Teclast/t70proPkg/Tools/decode-battery-diag.py',
+    root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h']+[
+    root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in ('MtkPmicBroker.h','MtkGaugeCore.h',
+    'MtkSc8989xOtgCore.h','StockPowerCore.h','MtkMusbPlatformCore.h')]
+if buttons: source_files += [w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/ButtonsDiag.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
+elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/BacklightPwm.h',w/'MtkDisplay/bdd.hxx',w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx']
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]
 elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h']
+elif spm: source_files += [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','PmicPrm.h','PmicPrmHostShim.h')]+[
+    root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h',
+    root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
+    root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h']
 elif ufs: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsCore.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsTransport.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h',*list((w/'MtkUfs').glob('*.h'))]
-elif gpio: source_files += [w/'MtkGpio'/name for name in ('PinMap.h','Hardware.h','GpsLnaInterface.h','ConnPinsInterface.h')]
-elif usb: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MusbHostCore.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkMusbPlatformCore.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUsbPhyCore.h',w/'test-request.py']
-elif cpu: source_files += [w/'MtkCpu/CpuIo.h',w/'MtkCpu/CpuPpmCore.h',
+elif gpio: source_files += [w/'MtkGpio'/name for name in ('PinMap.h','Hardware.h','GpsLnaInterface.h','ConnPinsInterface.h','OutputReadyInterface.h')]
+elif usb: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in
+    ('MusbHostCore.h','MtkMusbPlatformCore.h','MtkUsbPhyCore.h','MtkHusb311TypecCore.h','MtkSc8989xOtgCore.h','StockPowerCore.h')]+[
+    w/'MtkUsb/TypecSource.h',w/'MtkUsb/TypecSourceTest.c',w/'MtkGpio/OutputReadyInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',w/'test-request.py']
+elif cpu: source_files += [w/'MtkCpu/decode-idle-record.py',w/'MtkCpu/DeepIdleCore.h',w/'MtkSystTimer/SystTimerCore.h',w/'MtkCpu/CpuIo.h',w/'MtkCpu/CpuPpmCore.h',
     w/'MtkCpu/CpuPpmCoreTest.c',w/'MtkCpu/DriverTest.c',w/'MtkCpu/test-package.py',
     w/'MtkCpu/MtkCpu.inf']
+elif tpm_nv: source_files += [w/'EmuTpmNv'/name for name in ('NvStoreCore.h','NvStoreCoreTest.c','test-core.py')]+[
+    root/'Platforms/Teclast/t70proPkg/EmuTpmPkg/Include/EmuTpm'/name for name in ('NvImage.h','Layout.h')]
 elif thermal: source_files += [w/'MtkThermal/ThermalIo.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkThermalCore.h']
 elif wwan_driver: source_files += [w/'MtkWwan/MtkWwan.inf',w/'MtkWwan/test-package.py',w/'MtkWwan/test-ring.py',w/'MtkWwan/test-oid.py',w/'MtkWwan/NdisOidCallbackHarness.c',w/'MtkWwan/CcciMemoryHandoffTest.c',w/'MtkWwan/NdisCallbackCore.h',w/'MtkWwan/NdisCallbackCoreTest.c',w/'MtkWwan/DpmaifResources.h',w/'MtkWwan/DpmaifLayout.h',w/'MtkWwan/DpmaifLayoutTest.c',w/'MtkWwan/DpmaifHwCore.h',w/'MtkWwan/DpmaifHwCoreTest.c',w/'MtkWwan/DpmaifDma.h',w/'MtkWwan/DpmaifWdmDma.h',w/'MtkWwan/DpmaifSgCore.h',w/'MtkWwan/DpmaifTxPacket.h',w/'MtkWwan/DpmaifDescriptor.h',w/'MtkWwan/DpmaifRing.h',w/'MtkWwan/DpmaifBatCore.h',w/'MtkWwan/DpmaifBatCoreTest.c',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkCcciMemoryHandoff.h',root/'Platforms/Teclast/t70proPkg/Library/MemoryMapLib/MemoryMapLib.c',root/'Platforms/Teclast/t70proPkg/Tests/RuntimeMemoryTest.c',root/'Platforms/Teclast/t70proPkg/verify-acpi.py',root/'Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl']
-elif himax: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/HimaxCore.h']
+elif himax: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/HimaxCore.h',
+    w/'HimaxTouch/InputReport.h',w/'HimaxTouch/ReportDescriptor.h']
 else: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkI2cCore.h']
 source_files += [inf_source,Path(__file__).resolve(),w/'build_output.py']
 if boot_inf_validation is not None: source_files.append(w/'test-storage-boot-inf.py')

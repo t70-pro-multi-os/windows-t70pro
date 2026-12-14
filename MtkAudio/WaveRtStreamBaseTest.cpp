@@ -7,9 +7,9 @@
 static unsigned Checks,Irql;
 #define C(X) do{Checks++;assert(X);}while(0)
 unsigned char KeGetCurrentIrql(void){return (unsigned char)Irql;}
-static_assert(std::is_abstract<T70WaveRtStreamBase>::value,"provider must be implemented");
-class Fake final:public T70WaveRtStreamBase{
-public:explicit Fake(const T70_AFE_PREPARED &P):T70WaveRtStreamBase(P){}
+static_assert(std::is_abstract<MtkWaveRtStreamBase>::value,"provider must be implemented");
+class Fake final:public MtkWaveRtStreamBase{
+public:explicit Fake(const MTK_AFE_PREPARED &P):MtkWaveRtStreamBase(P){}
  NTSTATUS QueryInterface(const GUID &,void **) override{return STATUS_NOT_SUPPORTED;}
  ULONG AddRef() override{return 1;} ULONG Release() override{return 1;}
  NTSTATUS AllocateAudioBuffer(ULONG,PMDL *,ULONG *,ULONG *,MEMORY_CACHING_TYPE *) override{return STATUS_DEVICE_NOT_READY;}
@@ -27,14 +27,14 @@ static void Format(uint8_t *B,unsigned Rate,unsigned Valid){
  W16(B+64,0xfffe);W16(B+66,2);W32(B+68,Rate);W32(B+72,Rate*A);W16(B+76,A);W16(B+78,Valid==16?16:32);W16(B+80,22);W16(B+82,Valid);W32(B+84,3);memcpy(B+88,Pcm,16);
 }
 int main(){
- T70_AFE_PREPARED P,O;C(T70AfeDl1Prepare(48000,T70AfeS16Le,2,0,512,256,&P));Fake S(P);IMiniportWaveRTStream *I=&S;
+ MTK_AFE_PREPARED P,O;C(MtkAfeDl1Prepare(48000,MtkAfeS16Le,2,0,512,256,&P));Fake S(P);IMiniportWaveRTStream *I=&S;
  alignas(KSDATAFORMAT) uint8_t B[104];Format(B,44100,16);
- C(I->SetFormat((PKSDATAFORMAT)B)==STATUS_SUCCESS);C(S.CopyPlan(&O));C(O.Rate==44100&&T70AfeDl1PreparedValid(&O));
+ C(I->SetFormat((PKSDATAFORMAT)B)==STATUS_SUCCESS);C(S.CopyPlan(&O));C(O.Rate==44100&&MtkAfeDl1PreparedValid(&O));
  for(unsigned V=0;V<=65535;V++){
  Format(B,48000,16);W16(B+80,V);NTSTATUS R=I->SetFormat((PKSDATAFORMAT)B);
  C((R==STATUS_SUCCESS)==(V==22));C(S.CopyPlan(&O));C(O.Rate==(V<22?44100u:48000u));
  }
- Format(B,48000,24);C(I->SetFormat((PKSDATAFORMAT)B)==STATUS_NOT_SUPPORTED);C(S.CopyPlan(&O)&&O.SampleFormat==T70AfeS16Le);
+ Format(B,48000,24);C(I->SetFormat((PKSDATAFORMAT)B)==STATUS_NOT_SUPPORTED);C(S.CopyPlan(&O)&&O.SampleFormat==MtkAfeS16Le);
  C(I->SetFormat(nullptr)==STATUS_INVALID_PARAMETER);
  for(int State=0;State<=3;State++)C(I->SetState((KSSTATE)State)==(State==0?STATUS_SUCCESS:STATUS_NOT_SUPPORTED));
  KSAUDIO_POSITION Pos={0x123,0x456};C(I->GetPosition(&Pos)==STATUS_DEVICE_NOT_READY);C(Pos.PlayOffset==0x123&&Pos.WriteOffset==0x456);
@@ -51,7 +51,7 @@ int main(){
   C(I->GetPosition(nullptr)==STATUS_INVALID_PARAMETER);
  }
  Irql=0;
- T70_AFE_PREPARED Bad={};Fake Invalid(Bad);C(Invalid.SetState(KSSTATE_STOP)==STATUS_INVALID_DEVICE_STATE);C(Invalid.SetFormat((PKSDATAFORMAT)B)==STATUS_INVALID_DEVICE_STATE);C(!Invalid.CopyPlan(&O));
- C(T70AfeDl1Prepare(48000,T70AfeS24Le32,2,0,512,256,&Bad));Fake Unsupported(Bad);C(Unsupported.SetState(KSSTATE_STOP)==STATUS_INVALID_DEVICE_STATE);
+ MTK_AFE_PREPARED Bad={};Fake Invalid(Bad);C(Invalid.SetState(KSSTATE_STOP)==STATUS_INVALID_DEVICE_STATE);C(Invalid.SetFormat((PKSDATAFORMAT)B)==STATUS_INVALID_DEVICE_STATE);C(!Invalid.CopyPlan(&O));
+ C(MtkAfeDl1Prepare(48000,MtkAfeS24Le32,2,0,512,256,&Bad));Fake Unsupported(Bad);C(Unsupported.SetState(KSSTATE_STOP)==STATUS_INVALID_DEVICE_STATE);
  printf("WaveRT interface: %u checks; fake provider, no stream registration\n",Checks);
 }

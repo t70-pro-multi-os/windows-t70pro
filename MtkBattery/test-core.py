@@ -1,72 +1,74 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build the T70 stock battery profile from its locked source and run the SOC core."""
+"""Check the stock battery profile against the stock device tree and run the
+battery and charger cores under ASan/UBSan."""
 from pathlib import Path
 import argparse, hashlib, json, os, subprocess, tempfile
 
-EXPECTED_COMMIT = 'a71515dbaf0d539ffb36416f14186dad17eef743'
-EXPECTED_TABLE_SHA256 = '5630de3582929dc5a8ac82be6ce36f07855359de6077a04da3874e7085d40489'
-SOURCE_PATH = 'mindone/modules/mt6358_battery/mtk_battery_table.h'
+# analysis/stock-fdt/effective.dtb, the device tree the stock kernel boots
+# with (as in Platforms/Teclast/t70proPkg/Tests/verify-stock-power-binary.py).
+EFFECTIVE_DTB_SHA256 = 'a3dd45e28ee284f1995374091eca9634f68c88dfddc5ecd27a37cdcc877dd391'
+
+
+def run_test(compiler, directory, name, sources, includes):
+    executable = directory / name
+    subprocess.run([
+        compiler, '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+        *[f'-I{path}' for path in includes], *[str(path) for path in sources],
+        '-o', str(executable)], check=True)
+    return subprocess.check_output([str(executable)], text=True).strip()
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--report', type=Path)
+    parser.add_argument('--dtb', type=Path)
     args = parser.parse_args()
     battery = Path(__file__).resolve().parent
     root = battery.parents[1]
-    kernel = root.parent / 'kernel-reference'
-    commit = subprocess.check_output(
-        ['git', '-C', str(kernel), 'rev-parse', 'HEAD'], text=True).strip()
-    if commit != EXPECTED_COMMIT:
-        raise SystemExit(f'kernel source commit changed: {commit}')
-    source = subprocess.check_output(
-        ['git', '-C', str(kernel), 'show', f'HEAD:{SOURCE_PATH}'])
-    digest = hashlib.sha256(source).hexdigest()
-    if digest != EXPECTED_TABLE_SHA256:
-        raise SystemExit(f'kernel battery profile changed: {digest}')
+    dtb = args.dtb or root.parent / 'analysis/stock-fdt/effective.dtb'
+    compiler = os.environ.get('CC', 'gcc')
+    include = root / 'Silicon/MediaTek/MediaTekPkg/Include'
 
     with tempfile.TemporaryDirectory(prefix='mtk-battery-core-') as directory:
         temp = Path(directory)
-        source_file = temp / 'mtk_battery_table.h'
-        generated = temp / 'StockProfile.h'
-        source_file.write_bytes(source)
-        subprocess.run([
-            'python3', str(battery / 'generate-profile.py'),
-            str(source_file), str(generated)], check=True, capture_output=True, text=True)
-        checked_in = (battery / 'StockProfile.h').read_bytes()
-        if generated.read_bytes() != checked_in:
-            raise SystemExit('checked-in stock profile does not match the locked kernel source')
-
-        compiler = os.environ.get('CC', 'gcc')
-        executable = temp / 'MtkBatteryCoreTest'
-        subprocess.run([
-            compiler, '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-            '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-            '-I', str(battery), str(battery / 'BatteryCore.c'),
-            str(battery / 'BatteryCoreTest.c'), '-o', str(executable)
-        ], check=True)
-        output = subprocess.check_output([str(executable)], text=True).strip()
+        if dtb.is_file():
+            digest = hashlib.sha256(dtb.read_bytes()).hexdigest()
+            if digest != EFFECTIVE_DTB_SHA256:
+                raise SystemExit(f'stock device tree changed: {digest}')
+            generated = temp / 'StockProfile.h'
+            generator = subprocess.run([
+                'python3', '-I', str(battery / 'generate-profile.py'), str(dtb), str(generated)],
+                check=True, capture_output=True, text=True).stdout.strip()
+            if generated.read_bytes() != (battery / 'StockProfile.h').read_bytes():
+                raise SystemExit('checked-in stock profile does not match the stock device tree')
+            profile = {'status': 'passed', 'dtb': 'analysis/stock-fdt/effective.dtb',
+                       'sha256': digest, 'generator': generator}
+        else:
+            profile = {'status': 'skipped', 'reason': f'{dtb} not present'}
+        battery_output = run_test(compiler, temp, 'MtkBatteryCoreTest',
+            [battery / 'BatteryCore.c', battery / 'BatteryCoreTest.c'], [battery])
+        charger_output = run_test(compiler, temp, 'MtkChargerCoreTest',
+            [battery / 'ChargerCore.c', battery / 'ChargerCoreTest.c'], [battery, include])
 
     report = {
         'status': 'passed',
-        'host_test': output,
-        'kernel_reference': {
-            'commit': commit,
-            'path': SOURCE_PATH,
-            'sha256': digest,
-            'battery_id': 0,
-            'profile_tables_in_port': 5,
-            'points_per_table': 100,
-            'kernel_active_table_config': 'not present in the checked-out source; port includes T0-T4',
-        },
-        'scope': 'production SOC profile interpolation, OCV initialization, stock 0.1 mA current conversion boundary, software coulomb integration, sleep re-anchor and status flags under ASan/UBSan; PMIC and Windows class APIs are not exercised',
+        'battery_core': battery_output,
+        'charger_core': charger_output,
+        'stock_profile': profile,
+        'scope': 'battery profile interpolation, IR-compensated OCV anchor, coulomb '
+                 'integration, UI percentage, cycle count and status; SC89890H policy, '
+                 'BC1.2, JEITA, watchdog and verification against a register model, under '
+                 'ASan/UBSan. PMIC, I2C, GPIO and Windows class APIs are not exercised.',
     }
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + '\n')
-    print(output)
-    print(f'kernel profile parity passed: {commit} {digest}')
+    print(battery_output)
+    print(charger_output)
+    print('stock profile parity ' + profile['status'] +
+          (': ' + profile['sha256'] if profile['status'] == 'passed' else ''))
 
 
 if __name__ == '__main__':

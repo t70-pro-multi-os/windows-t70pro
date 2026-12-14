@@ -11,7 +11,7 @@ inspection gives the following concrete path:
   (shift), adds 8 when AFE+0x98 is nonzero, then passes mask/value to
   regmap_update_bits_base at 0x1c30 or 0x1c94. The semaphore-controlled path is
   distinct; this component does not implement or bypass its ownership protocol.
-- T70 AFE DL1 descriptor at .rodata 0x1148 has +0x54=0x1b00 and +0x58=4.
+- MT6789 AFE DL1 descriptor at .rodata 0x1148 has +0x54=0x1b00 and +0x58=4.
   Probe instructions 0x9f9c and 0x9fb0 set AFE+0x98 to 1. Thus the selected
   disable alias is 0x1b08 and the bit is 0x10.
 
@@ -20,9 +20,9 @@ labels the bit-banding write-one action as memif disable. Its stop sequence is
 disable, IRQ disable, pending clear. It does not establish a Windows callback
 rundown or a DMA completion/idle contract. No source implementation was copied;
 the small callback helper was independently written from the observed register
-facts. This source is another board, not evidence of T70 codec/power wiring.
+facts. This source is another board, not evidence of MT6789 codec/power wiring.
 
-`T70AfeDl1RequestDisable` only reads the observed alias and requests its bit.
+`MtkAfeDl1RequestDisable` only reads the observed alias and requests its bit.
 Stock uses a generic masked update. Because other alias readback bits have not
 been characterized, this implementation refuses any value other than 0/0x10,
 rather than replay unknown bits in a write. For 0x10 it returns an observation
@@ -51,7 +51,7 @@ file uses no WDF API, so that compile is not a new WDF lifecycle validation.
 ## Normal STOP contract versus Windows PAUSE (follow-up)
 
 The earlier demand for an independently polled DMA-idle flag is not present in
-stock normal STOP. The T70 trigger returns after memif disable, IRQ disable and
+stock normal STOP. The tablet trigger returns after memif disable, IRQ disable and
 clear; common `mtk_afe_fe_hw_free` contains the ordinary
 `snd_pcm_lib_free_pages` path (stock .text0x1afc). For the same exclusively owned,
 accessible normal hardware path, the factory now executes this STOP sequence
@@ -60,9 +60,9 @@ buffer. This is adoption of the stock driver's normal-stop contract, not a new
 silicon-level bus-drain guarantee. Register failure or interrupted ownership
 still retains the allocation; no guessed timeout/idle register is introduced.
 
-The T70 prepare path (`mtk_afe_fe_prepare` .text0x2148, call0x21b8) delegates to
+The tablet prepare path (`mtk_afe_fe_prepare` .text0x2148, call0x21b8) delegates to
 `mtk_memif_set_pbuf_size` (.text0x2228). DL1 descriptor +0xa4..0xb8 encodes
-0x4c/mask3/shift12 followed by0x4c/mask15/shift20. T70
+0x4c/mask3/shift12 followed by0x4c/mask15/shift20. MT6789
 `mt6789_get_memif_pbuf_size` (.text0x41c) divides period_frames*1000 by rate;
 integer quotient >10 selects3, otherwise0. This is32/256-byte prefetch selection,
 not a CUR-reset operation. `AfePrefetch` independently implements these two
@@ -90,7 +90,7 @@ provider is therefore retained; no default no-op pretends to implement it.
 
 Official Microsoft WDK8 MSVAD archive basewave.cpp SetState preserves
 m_ulDmaPosition at PAUSE, reactivates at RUN, and resets it only at STOP. This
-supports the Windows meaning but its virtual timer is NOT T70 DMA evidence.
+supports the Windows meaning but its virtual timer is NOT MT6789 DMA evidence.
 The review did not locate an official AC97 source to establish another hardware
 contract. No timer or speculative paused-buffer relocation was ported.
 

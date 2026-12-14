@@ -129,7 +129,7 @@ static void PrivateProtocolAndMetadata(void) {
     DXGKARG_GETNODEMETADATA N;Fill(&N,sizeof(N),0xa5);
     CHECK(MtkMaliDdiGetNodeMetadata(&Adapter,0,&N)==STATUS_SUCCESS);
     CHECK(N.EngineType==DXGK_ENGINE_TYPE_OTHER && N.GpuMmuSupported && !N.IoMmuSupported && !N.Flags.Value);
-    CHECK(N.FriendlyName[0]=='T' && !N.FriendlyName[19] && !N.FriendlyName[31]);
+    CHECK(N.FriendlyName[0]=='M' && N.FriendlyName[10]=='M' && !N.FriendlyName[11] && !N.FriendlyName[31]);
     CHECK(MtkMaliDdiGetNodeMetadata(&Adapter,1,&N)==STATUS_NOT_SUPPORTED);
     CHECK(MtkMaliDdiGetNodeMetadata(&Adapter,0x10000,&N)==STATUS_NOT_SUPPORTED);
     CHECK(MtkMaliDdiGetNodeMetadata(&Adapter,0,0)==STATUS_INVALID_PARAMETER);

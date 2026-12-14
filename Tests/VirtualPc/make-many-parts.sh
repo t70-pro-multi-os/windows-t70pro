@@ -1,9 +1,9 @@
 #!/bin/bash
-# Test only: a disk shaped like the T70 internal storage for the launcher:
+# Test only: a disk shaped like the tablet internal storage for the launcher:
 # 60 GPT basic-data partitions without a file system (Android's), plus one
 # FAT partition that must keep its drive letter.
 set -euo pipefail
-W=${W:-$HOME/t70q/vmtest-20261129b}
+W=${W:-$HOME/woaq/vmtest-20261129b}
 mkdir -p "$W" && cd "$W"
 rm -f parts.img
 truncate -s 8G parts.img

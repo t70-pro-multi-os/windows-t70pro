@@ -22,7 +22,7 @@ assert "MS_BTHX_BTHMINI" in driver and "WdfFdoAddStaticChild" in driver
 spec = importlib.util.spec_from_file_location('btif_build', here/'build.py')
 build = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build)
-wmt_source=build.verify_t70_wmt_function(here.parents[1])
+wmt_source=build.verify_wmt_function(here.parents[1])
 assert wmt_source['enum']=='WMTDRV_TYPE_BT' and wmt_source['value']==0
 libs = [Path('wdk')/n for n in ('wdfdriverentry.lib', 'wdfldr.lib', 'ntoskrnl.lib', 'hal.lib', 'bufferoverflowfastfailk.lib')]
 for linker in (['lld-link'], ['/existing/zig', 'lld-link']):
@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix='btif-build-test-') as tmp:
     tmp = Path(tmp)
     out = tmp/'artifacts'
     env = dict(os.environ, PATH=str(tmp))
-    env.pop('T70_WINDOWS_ZIG', None)
+    env.pop('MTK_WINDOWS_ZIG', None)
     cases = [([], 'required'),
              (['--output-dir', str(out)], '--prototype'),
              (['--prototype', '--output-dir', str(out)], 'existing lld-link'),
@@ -53,4 +53,4 @@ with tempfile.TemporaryDirectory(prefix='btif-build-test-') as tmp:
                             env=env, text=True, capture_output=True)
     assert result.returncode == 2 and 'must not already exist' in result.stderr
     assert sentinel.read_text() == 'unchanged' and list(out.iterdir()) == [sentinel]
-print("BTIF build checks passed; T70 WMT enum {}={} confirmed at {}".format(wmt_source["enum"], wmt_source["value"], wmt_source["commit"]))
+print("BTIF build checks passed; MT6789 WMT enum {}={} confirmed at {}".format(wmt_source["enum"], wmt_source["value"], wmt_source["commit"]))

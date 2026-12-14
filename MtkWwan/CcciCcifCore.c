@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* AP CCIF channel send and interrupt acknowledgement rules from T70 kernel. */
+/* AP CCIF channel send and interrupt acknowledgement rules from MT6789 kernel. */
 #include "CcciCcifCore.h"
 #include <string.h>
 
@@ -15,149 +15,149 @@ enum {
   ExceptionAckMask = 0xffffU << RingExceptionBase,
   /* Every RCHNUM bit a stock ISR acknowledges: irq0 0..15, irq1 15..30. */
   StockAckMask = DataAckMask | ExceptionAckMask,
-  ValidChannelMask = (1U << T70_CCCI_CCIF_CHANNEL_COUNT) - 1U
+  ValidChannelMask = (1U << MTK_CCCI_CCIF_CHANNEL_COUNT) - 1U
 };
 
-T70_CCCI_CCIF_STATUS
-T70CcciCcifBuildSendPlan (
+MTK_CCCI_CCIF_STATUS
+MtkCcciCcifBuildSendPlan (
   uint32_t Channel,
   uint32_t BusyRegister,
-  T70_CCCI_CCIF_WRITE *Operations,
+  MTK_CCCI_CCIF_WRITE *Operations,
   size_t OperationCapacity,
   size_t *OperationCount
   )
 {
-  T70_CCCI_CCIF_WRITE Plan[T70_CCCI_CCIF_MAX_SEND_OPS];
+  MTK_CCCI_CCIF_WRITE Plan[MTK_CCCI_CCIF_MAX_SEND_OPS];
   uint32_t ChannelBit;
 
-  if (Channel >= T70_CCCI_CCIF_CHANNEL_COUNT ||
+  if (Channel >= MTK_CCCI_CCIF_CHANNEL_COUNT ||
       Operations == NULL || OperationCount == NULL) {
-    return T70CcciCcifInvalid;
+    return MtkCcciCcifInvalid;
   }
   ChannelBit = 1U << Channel;
   if ((BusyRegister & ChannelBit) != 0U) {
-    return T70CcciCcifBusy;
+    return MtkCcciCcifBusy;
   }
-  if (OperationCapacity < T70_CCCI_CCIF_MAX_SEND_OPS) {
-    return T70CcciCcifNoSpace;
+  if (OperationCapacity < MTK_CCCI_CCIF_MAX_SEND_OPS) {
+    return MtkCcciCcifNoSpace;
   }
   Plan[0].Offset = RegBusy;
   Plan[0].Value = ChannelBit;
   Plan[1].Offset = RegTchNum;
   Plan[1].Value = Channel;
   memcpy(Operations, Plan, sizeof(Plan));
-  *OperationCount = T70_CCCI_CCIF_MAX_SEND_OPS;
-  return T70CcciCcifSuccess;
+  *OperationCount = MTK_CCCI_CCIF_MAX_SEND_OPS;
+  return MtkCcciCcifSuccess;
 }
 
-T70_CCCI_CCIF_STATUS
-T70CcciCcifDecodeInterrupt (
+MTK_CCCI_CCIF_STATUS
+MtkCcciCcifDecodeInterrupt (
   uint32_t ReceivedChannels,
-  T70_CCCI_CCIF_INTERRUPT_KIND Kind,
-  T70_CCCI_CCIF_RX *Result
+  MTK_CCCI_CCIF_INTERRUPT_KIND Kind,
+  MTK_CCCI_CCIF_RX *Result
   )
 {
-  T70_CCCI_CCIF_RX Decoded;
+  MTK_CCCI_CCIF_RX Decoded;
   uint32_t AckMask;
 
   if (Result == NULL ||
-      (Kind != T70CcciCcifDataInterrupt &&
-       Kind != T70CcciCcifExceptionInterrupt)) {
-    return T70CcciCcifInvalid;
+      (Kind != MtkCcciCcifDataInterrupt &&
+       Kind != MtkCcciCcifExceptionInterrupt)) {
+    return MtkCcciCcifInvalid;
   }
   Decoded.ReceivedChannels = ReceivedChannels & ValidChannelMask;
   if (Decoded.ReceivedChannels == 0U) {
-    return T70CcciCcifEmpty;
+    return MtkCcciCcifEmpty;
   }
-  AckMask = (Kind == T70CcciCcifDataInterrupt) ?
+  AckMask = (Kind == MtkCcciCcifDataInterrupt) ?
       DataAckMask : ExceptionAckMask;
   Decoded.AckMask = Decoded.ReceivedChannels & AckMask;
   *Result = Decoded;
-  return T70CcciCcifSuccess;
+  return MtkCcciCcifSuccess;
 }
 
-T70_CCCI_CCIF_STATUS
-T70CcciCcifSend (
-  const T70_CCCI_CCIF_IO *Io,
+MTK_CCCI_CCIF_STATUS
+MtkCcciCcifSend (
+  const MTK_CCCI_CCIF_IO *Io,
   uint32_t Channel
   )
 {
-  T70_CCCI_CCIF_WRITE Operations[T70_CCCI_CCIF_MAX_SEND_OPS];
+  MTK_CCCI_CCIF_WRITE Operations[MTK_CCCI_CCIF_MAX_SEND_OPS];
   uint32_t Busy;
   size_t Count=0U,Index;
-  T70_CCCI_CCIF_STATUS Status;
+  MTK_CCCI_CCIF_STATUS Status;
 
   if (Io==NULL || Io->Read32==NULL || Io->Write32==NULL) {
-    return T70CcciCcifInvalid;
+    return MtkCcciCcifInvalid;
   }
   if (Io->Read32(Io->Context,RegBusy,&Busy)!=0) {
-    return T70CcciCcifIoError;
+    return MtkCcciCcifIoError;
   }
-  Status=T70CcciCcifBuildSendPlan(Channel,Busy,Operations,
-      T70_CCCI_CCIF_MAX_SEND_OPS,&Count);
-  if (Status!=T70CcciCcifSuccess) {
+  Status=MtkCcciCcifBuildSendPlan(Channel,Busy,Operations,
+      MTK_CCCI_CCIF_MAX_SEND_OPS,&Count);
+  if (Status!=MtkCcciCcifSuccess) {
     return Status;
   }
   for (Index=0U;Index<Count;Index++) {
     if (Io->Write32(Io->Context,Operations[Index].Offset,
         Operations[Index].Value)!=0) {
-      return T70CcciCcifIoError;
+      return MtkCcciCcifIoError;
     }
   }
-  return T70CcciCcifSuccess;
+  return MtkCcciCcifSuccess;
 }
 
-T70_CCCI_CCIF_STATUS
-T70CcciCcifReadAndAcknowledge (
-  const T70_CCCI_CCIF_IO *Io,
-  T70_CCCI_CCIF_INTERRUPT_KIND Kind,
-  T70_CCCI_CCIF_RX *Result
+MTK_CCCI_CCIF_STATUS
+MtkCcciCcifReadAndAcknowledge (
+  const MTK_CCCI_CCIF_IO *Io,
+  MTK_CCCI_CCIF_INTERRUPT_KIND Kind,
+  MTK_CCCI_CCIF_RX *Result
   )
 {
-  T70_CCCI_CCIF_RX Decoded;
+  MTK_CCCI_CCIF_RX Decoded;
   uint32_t Channels;
-  T70_CCCI_CCIF_STATUS Status;
+  MTK_CCCI_CCIF_STATUS Status;
 
   if (Io==NULL || Io->Read32==NULL || Io->Write32==NULL || Result==NULL ||
-      (Kind!=T70CcciCcifDataInterrupt && Kind!=T70CcciCcifExceptionInterrupt)) {
-    return T70CcciCcifInvalid;
+      (Kind!=MtkCcciCcifDataInterrupt && Kind!=MtkCcciCcifExceptionInterrupt)) {
+    return MtkCcciCcifInvalid;
   }
   if (Io->Read32(Io->Context,RegRchNum,&Channels)!=0) {
-    return T70CcciCcifIoError;
+    return MtkCcciCcifIoError;
   }
-  Status=T70CcciCcifDecodeInterrupt(Channels,Kind,&Decoded);
-  if (Status!=T70CcciCcifSuccess) {
+  Status=MtkCcciCcifDecodeInterrupt(Channels,Kind,&Decoded);
+  if (Status!=MtkCcciCcifSuccess) {
     return Status;
   }
   if (Io->Write32(Io->Context,RegAck,Decoded.AckMask)!=0) {
-    return T70CcciCcifIoError;
+    return MtkCcciCcifIoError;
   }
   *Result=Decoded;
-  return T70CcciCcifSuccess;
+  return MtkCcciCcifSuccess;
 }
 
-T70_CCCI_CCIF_STATUS
-T70CcciCcifServiceLine (
-  const T70_CCCI_CCIF_IO *Io,
-  T70_CCCI_CCIF_INTERRUPT_KIND Kind,
-  T70_CCCI_CCIF_LINE_STATE *State,
-  T70_CCCI_CCIF_LINE_RESULT *Result
+MTK_CCCI_CCIF_STATUS
+MtkCcciCcifServiceLine (
+  const MTK_CCCI_CCIF_IO *Io,
+  MTK_CCCI_CCIF_INTERRUPT_KIND Kind,
+  MTK_CCCI_CCIF_LINE_STATE *State,
+  MTK_CCCI_CCIF_LINE_RESULT *Result
   )
 {
-  T70_CCCI_CCIF_LINE_RESULT Line;
-  T70_CCCI_CCIF_RX Decoded;
+  MTK_CCCI_CCIF_LINE_RESULT Line;
+  MTK_CCCI_CCIF_RX Decoded;
   uint32_t Channels, Flush;
 
   if (Io==NULL || Io->Read32==NULL || Io->Write32==NULL || Result==NULL ||
-      (Kind!=T70CcciCcifDataInterrupt && Kind!=T70CcciCcifExceptionInterrupt)) {
-    return T70CcciCcifInvalid;
+      (Kind!=MtkCcciCcifDataInterrupt && Kind!=MtkCcciCcifExceptionInterrupt)) {
+    return MtkCcciCcifInvalid;
   }
   memset(&Line,0,sizeof(Line));
   /* md_ccif_isr / md_cd_ccif_isr: "must ack first". */
   if (Io->Read32(Io->Context,RegRchNum,&Channels)!=0) {
-    return T70CcciCcifIoError;
+    return MtkCcciCcifIoError;
   }
-  if (T70CcciCcifDecodeInterrupt(Channels,Kind,&Decoded)==T70CcciCcifSuccess) {
+  if (MtkCcciCcifDecodeInterrupt(Channels,Kind,&Decoded)==MtkCcciCcifSuccess) {
     Line.ReceivedChannels=Decoded.ReceivedChannels;
     Line.AckMask=Decoded.AckMask;
     if (Line.AckMask==0U) {
@@ -166,7 +166,7 @@ T70CcciCcifServiceLine (
     }
     if (Io->Write32(Io->Context,RegAck,Line.AckMask)!=0 ||
         Io->Read32(Io->Context,RegRchNum,&Flush)!=0) {
-      return T70CcciCcifIoError;
+      return MtkCcciCcifIoError;
     }
     Line.Claimed=1U;
     if (State!=NULL) {
@@ -179,37 +179,37 @@ T70CcciCcifServiceLine (
      * bits, else every pending one) so the level line drops instead of
      * running into the empty guard and losing the adapter. */
     Line.AckMask=Channels & StockAckMask &
-        (Kind==T70CcciCcifDataInterrupt ? DataAckMask : ExceptionAckMask);
+        (Kind==MtkCcciCcifDataInterrupt ? DataAckMask : ExceptionAckMask);
     if (Line.AckMask==0U) {
       Line.AckMask=Channels & StockAckMask;
       Line.Fallback=1U;
     }
     if (Io->Write32(Io->Context,RegAck,Line.AckMask)!=0 ||
         Io->Read32(Io->Context,RegRchNum,&Flush)!=0) {
-      return T70CcciCcifIoError;
+      return MtkCcciCcifIoError;
     }
     Line.Claimed=1U;
     if (State!=NULL) {
       State->EmptyRun=0U;
     }
   } else if (State!=NULL && State->Faulted==0U &&
-      ++State->EmptyRun>=T70_CCCI_CCIF_EMPTY_IRQ_LIMIT) {
+      ++State->EmptyRun>=MTK_CCCI_CCIF_EMPTY_IRQ_LIMIT) {
     if (Io->Write32(Io->Context,
-        Kind==T70CcciCcifDataInterrupt ? RegIrq0Mask : RegIrq1Mask,0U)!=0) {
-      return T70CcciCcifIoError;
+        Kind==MtkCcciCcifDataInterrupt ? RegIrq0Mask : RegIrq1Mask,0U)!=0) {
+      return MtkCcciCcifIoError;
     }
     State->Faulted=1U;
     Line.Masked=1U;
   }
   *Result=Line;
-  return T70CcciCcifSuccess;
+  return MtkCcciCcifSuccess;
 }
 
 int
-T70CcciCcifClocksReady (
+MtkCcciCcifClocksReady (
   uint32_t InfraCg1Status
   )
 {
   return (InfraCg1Status &
-      (T70_CCCI_CCIF_INFRA_AP_CG | T70_CCCI_CCIF_INFRA_MD_CG))==0U;
+      (MTK_CCCI_CCIF_INFRA_AP_CG | MTK_CCCI_CCIF_INFRA_MD_CG))==0U;
 }

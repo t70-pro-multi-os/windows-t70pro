@@ -14,15 +14,18 @@
 #define PINS_TOKEN 23U
 #define PMIC_TOKEN 29U
 
-static T70_CONN_BOOTSTRAP Device;
+static MTK_CONN_BOOTSTRAP Device;
 static BOOT_MODEL Board;
 static ULONG Window[0x100000 / sizeof(ULONG)];
 static ULONG ResetWord;
 static PUCHAR Grant;
 static LONGLONG PhysicalBase;
 static unsigned Maps, Unmaps, Allocs, Frees, MapFailure, FailAllocation;
+static unsigned WlanAdie;
+static BOOLEAN CorruptWlan;
 static unsigned PinLease, PowerLease, PowerRefs, PinRefs, PmicActive;
 static unsigned FailPins, FailPmic, FailUnlock, FailPowerRelease, RaisedIrql;
+static BOOLEAN FailPowerAcquire;
 static BOOLEAN ResourcesRevoked;
 static ULONG BtifGate;
 static unsigned BtifEnableCalls, BtifRestoreCalls;
@@ -30,6 +33,15 @@ static BOOLEAN FailBtifEnable, FailBtifRestore, RestoreAfterPowerOff;
 static BOOLEAN FailScoMaskWriteOnce, FailScoRestoreOnce;
 static BOOLEAN DeadIsland;
 static ULONGLONG Now100ns;
+
+/* Start progress reports, with the board state each one was reported in. */
+typedef struct {
+    ULONG Stage;
+    BOOLEAN Emi, Power, Pins, Pmic, On, Held;
+    unsigned Probes, Copies, Starts;
+} PROGRESS;
+static PROGRESS Reports[MtkConnStageCount];
+static unsigned ReportCount;
 
 ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *Counter)
 {
@@ -39,7 +51,7 @@ ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *Counter)
 }
 
 #define RECORD_PA 0x23f7f1c0LL
-static T70_CONN_EMI_HANDOFF RecordImage;
+static MTK_CONN_EMI_HANDOFF RecordImage;
 static unsigned RecordMaps, RecordUnmaps;
 
 PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Start, SIZE_T Bytes, ULONG Protect)
@@ -82,6 +94,10 @@ VOID MmUnmapIoSpace(PVOID Address, SIZE_T Bytes)
     if (Grant && Address == Grant) {
         CHECK(Bytes == MTK_CONN_EMI_SIZE && !PowerLease && !PinLease && !PmicActive &&
               PowerRefs == 1 && PinRefs == 1 && !BootOn(&Board));
+        if (FailPowerAcquire) {
+            for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index)
+                assert(Grant[Index] == GUARD);
+        }
         free(Grant);
         Grant = NULL;
         ++Frees;
@@ -189,6 +205,8 @@ NTSTATUS BCryptHash(PVOID Handle, PUCHAR Secret, ULONG SecretSize, PUCHAR Data,
     ULONG Bytes, PUCHAR Output, ULONG OutputSize)
 {
     CHECK(Handle == BCRYPT_SHA256_ALG_HANDLE && !Secret && !SecretSize && OutputSize == 32);
+    if (WlanAdie)
+        return SHA256(Data, Bytes, Output) ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
     return BootHash(&Board, Data, Bytes, Output) ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
 }
 
@@ -207,9 +225,9 @@ static void DropReference(PVOID Context)
 static NTSTATUS AcquirePower(PVOID Context, ULONGLONG Base, PULONGLONG Token)
 {
     CHECK(Context == &PowerRefs && PowerRefs == 2 && !PowerLease && Grant && Base == EMI_BASE);
-    for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index) {
-        assert(Grant[Index] == 0);
-    }
+    for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index)
+        assert(Grant[Index] == GUARD);
+    if (FailPowerAcquire) return STATUS_DEVICE_BUSY;
     PowerLease = POWER_TOKEN;
     *Token = PowerLease;
     return STATUS_SUCCESS;
@@ -310,6 +328,8 @@ static NTSTATUS PowerWrite(PVOID Context, ULONGLONG Token, MTK_CONN_REGION Regio
 static NTSTATUS AcquirePins(PVOID Context, PULONGLONG Token)
 {
     CHECK(Context == &PinRefs && PinRefs == 2 && !PinLease && PowerLease);
+    for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index)
+        assert(Grant[Index] == 0);
     if (FailPins) {
         return STATUS_DEVICE_BUSY;
     }
@@ -373,18 +393,18 @@ static NTSTATUS PinsWrite(PVOID Context, ULONGLONG Token, MTK_CONN_PIN_SPACE Reg
     return Error ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
 }
 
-NTSTATUS T70ConnPmicAcquire(T70_CONN_PMIC *Pmic)
+NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
 {
     CHECK(PowerLease && PinLease && !PmicActive && !Pmic->Lease);
     if (FailPmic) {
-        return STATUS_DEVICE_NOT_READY;
+        return STATUS_PRM_INTERFACE_INACCESSIBLE;
     }
     PmicActive = Pmic->Lease = PMIC_TOKEN;
     Pmic->ModuleLocked = TRUE;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70ConnPmicRelease(T70_CONN_PMIC *Pmic)
+NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
 {
     CHECK(!BootOn(&Board) && Pmic->Lease == PmicActive);
     if (FailUnlock && PmicActive) {
@@ -400,13 +420,13 @@ NTSTATUS T70ConnPmicRelease(T70_CONN_PMIC *Pmic)
     return STATUS_SUCCESS;
 }
 
-int T70ConnPmicRead(void *Context, unsigned Address, unsigned *Value)
+int MtkConnPmicRead(void *Context, unsigned Address, unsigned *Value)
 {
     CHECK(Context == &Device.Pmic && Device.Pmic.Lease == PmicActive && PmicActive);
     return ReadRailPmic(&Board, Address, Value);
 }
 
-int T70ConnPmicWrite(void *Context, unsigned Address, unsigned Value)
+int MtkConnPmicWrite(void *Context, unsigned Address, unsigned Value)
 {
     CHECK(Context == &Device.Pmic && Device.Pmic.Lease == PmicActive && PmicActive);
     if (Device.Rails.RuntimeOwner) {
@@ -453,22 +473,22 @@ static void Fresh(unsigned Chip)
 
 static void Record(uint64_t Base)
 {
-    RecordImage = (T70_CONN_EMI_HANDOFF){
-        T70_CONN_EMI_HANDOFF_SIGNATURE, T70_CONN_EMI_HANDOFF_VERSION, sizeof(RecordImage),
-        Base, T70_CONN_EMI_HANDOFF_EMI_BYTES, Base, T70_CONN_EMI_HANDOFF_EMI_BYTES, {0, 0}};
+    RecordImage = (MTK_CONN_EMI_HANDOFF){
+        MTK_CONN_EMI_HANDOFF_SIGNATURE, MTK_CONN_EMI_HANDOFF_VERSION, sizeof(RecordImage),
+        Base, MTK_CONN_EMI_HANDOFF_EMI_BYTES, Base, MTK_CONN_EMI_HANDOFF_EMI_BYTES, {0, 0}};
 }
 
 // Only a firmware record naming a valid LK consys window is accepted; the
 // driver must otherwise fail start instead of allocating a substitute.
 static void ReadEmiRecord(void)
 {
-    CM_PARTIAL_RESOURCE_DESCRIPTOR Raw = Resource((LONGLONG)T70_CONN_EMI_HANDOFF_ADDRESS, 0x40);
+    CM_PARTIAL_RESOURCE_DESCRIPTOR Raw = Resource((LONGLONG)MTK_CONN_EMI_HANDOFF_ADDRESS, 0x40);
     CM_PARTIAL_RESOURCE_DESCRIPTOR Translated = Resource(RECORD_PA, 0x40);
     Raw.Flags = Translated.Flags = CM_RESOURCE_MEMORY_READ_ONLY;
     unsigned Before = RecordMaps;
-    CHECK(T70ConnReadEmiHandoff(&Device, NULL, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MtkConnReadEmiHandoff(&Device, NULL, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
     Raw.u.Memory.Start.QuadPart += 0x40;
-    CHECK(T70ConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MtkConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_DEVICE_CONFIGURATION_ERROR);
     Raw.u.Memory.Start.QuadPart -= 0x40;
     CHECK(RecordMaps == Before);
     static const uint64_t Bad[] = {0, EMI_BASE + 0x100000ULL, 0x7f800000ULL, 0x80000000ULL};
@@ -476,11 +496,11 @@ static void ReadEmiRecord(void)
         Record(Index < RTL_NUMBER_OF(Bad) ? Bad[Index] : (uint64_t)EMI_BASE);
         if (Index == RTL_NUMBER_OF(Bad)) RecordImage.Signature ^= 1;
         if (Index == RTL_NUMBER_OF(Bad) + 1) RecordImage.EmiBytes = MTK_CONN_EMI_ALIGN;
-        CHECK(T70ConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_DEVICE_NOT_READY &&
+        CHECK(MtkConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_DEVICE_NOT_READY &&
               !Device.EmiHandoffValid && !Device.EmiHandoffBase);
     }
     Record(EMI_BASE);
-    CHECK(T70ConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_SUCCESS &&
+    CHECK(MtkConnReadEmiHandoff(&Device, &Raw, &Translated) == STATUS_SUCCESS &&
           Device.EmiHandoffValid && Device.EmiHandoffBase == EMI_BASE);
     CHECK(RecordMaps == Before + RTL_NUMBER_OF(Bad) + 3 && RecordMaps == RecordUnmaps);
 }
@@ -492,27 +512,27 @@ static void Prepare(void)
     CM_PARTIAL_RESOURCE_DESCRIPTOR TW = Resource(WINDOW_PA, sizeof(Window));
     CM_PARTIAL_RESOURCE_DESCRIPTOR TR = Resource(RESET_PA, sizeof(ResetWord));
     R.Flags = CM_RESOURCE_MEMORY_READ_ONLY;
-    CHECK(T70ConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MtkConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_DEVICE_CONFIGURATION_ERROR);
     R.Flags = CM_RESOURCE_MEMORY_READ_WRITE;
     TR.u.Memory.Start.QuadPart = WINDOW_PA + 0x18;
-    CHECK(T70ConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(MtkConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_DEVICE_CONFIGURATION_ERROR);
     CHECK(!Maps && !Unmaps);
     TR.u.Memory.Start.QuadPart = RESET_PA;
     MapFailure = 2;
-    CHECK(T70ConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(MtkConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_INSUFFICIENT_RESOURCES);
     CHECK(!Device.Window && !Device.Reset && Maps == 2 && Unmaps == 1);
     MapFailure = Maps = Unmaps = 0;
-    CHECK(T70ConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_SUCCESS);
-    CHECK(T70ConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_INVALID_DEVICE_STATE);
-    CHECK(Maps == 2 && !Unmaps && T70ConnCheck(&Device) == STATUS_DEVICE_NOT_READY);
+    CHECK(MtkConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_SUCCESS);
+    CHECK(MtkConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_INVALID_DEVICE_STATE);
+    CHECK(Maps == 2 && !Unmaps && MtkConnCheck(&Device) == STATUS_DEVICE_NOT_READY);
     ReadEmiRecord();
 }
 
 static void Closed(void)
 {
-    CHECK(T70ConnStop(&Device) == STATUS_SUCCESS);
-    CHECK(T70ConnReleaseHardware(&Device) == STATUS_SUCCESS);
-    CHECK(T70ConnReleaseHardware(&Device) == STATUS_SUCCESS);
+    CHECK(MtkConnStop(&Device) == STATUS_SUCCESS);
+    CHECK(MtkConnReleaseHardware(&Device) == STATUS_SUCCESS);
+    CHECK(MtkConnReleaseHardware(&Device) == STATUS_SUCCESS);
     CHECK(!Device.Window && !Device.Reset && !Device.Emi && !Device.EmiBase && !Device.Adie);
     CHECK(Maps == Unmaps && Allocs == Frees && PowerRefs == 1 && PinRefs == 1);
     CHECK(!BootOn(&Board) && !BootReset(&Board) && !Board.Rails);
@@ -557,8 +577,15 @@ NTSTATUS ZwOpenFile(HANDLE *Handle, ULONG Access, OBJECT_ATTRIBUTES *Attrs,
     unsigned Index = RomIo.OpenAttempts++;
     CHECK(Index < 2 * MtkConnRomPartCount);
     char Expected[40], Actual[40], Path[1024];
-    int Bytes = snprintf(Expected, sizeof(Expected), "soc2_2_ram_%s_%s_1_hdr.bin",
+    int Bytes;
+    if (WlanAdie) {
+        CHECK(Index == 0);
+        Bytes = snprintf(Expected, sizeof(Expected), "WIFI_RAM_CODE_soc2_2_%s_1.bin",
+                         WlanAdie == 0x6631U ? "1d" : "1e");
+    } else {
+        Bytes = snprintf(Expected, sizeof(Expected), "soc2_2_ram_%s_%s_1_hdr.bin",
                          Name[Index % MtkConnRomPartCount], Index < MtkConnRomPartCount ? "1d" : "1e");
+    }
     CHECK(Bytes > 0 && (size_t)Bytes < sizeof(Expected));
     CHECK(wcstombs(Actual, Attrs->ObjectName->Buffer, sizeof(Actual)) == (size_t)Bytes);
     CHECK(!strcmp(Expected, Actual));
@@ -602,6 +629,8 @@ NTSTATUS ZwReadFile(HANDLE File, HANDLE Event, void *Routine, void *Context,
     ULONG Requested = Bytes - (RomIo.OpenAttempts == 6 && RomIo.Fault == RomIoShortRead);
     Status->Information = fread(Data, 1, Requested, File);
     CHECK(Status->Information == Requested);
+    if (CorruptWlan)
+        ((PUCHAR)Data)[0] ^= 1;
     return STATUS_SUCCESS;
 }
 
@@ -648,11 +677,11 @@ static void CheckFirmwareFailures(const char *Directory)
         [RomIoShortRead] = STATUS_END_OF_FILE
     };
     for (unsigned Fault = RomIoMissingDirectory; Fault < RTL_NUMBER_OF(Expected); ++Fault) {
-        T70_CONN_FIRMWARE Firmware = {0};
+        MTK_CONN_FIRMWARE Firmware = {0};
         memset(&RomIo, 0, sizeof(RomIo));
         RomIo.Path = Directory;
         RomIo.Fault = Fault;
-        CHECK(T70ConnLoadFirmware(&TestDriver, &Firmware) == Expected[Fault]);
+        CHECK(MtkConnLoadFirmware(&TestDriver, &Firmware) == Expected[Fault]);
         CHECK(RomIo.OpenFiles == RomIo.ClosedFiles && RomIo.Pools == RomIo.Frees &&
               RomIo.Directories == RomIo.ClosedDirectories);
         for (unsigned Variant = 0; Variant < 2; ++Variant) {
@@ -660,22 +689,132 @@ static void CheckFirmwareFailures(const char *Directory)
                 CHECK(!Firmware.Images[Variant].Image[Part].Data && !Firmware.Images[Variant].Image[Part].Bytes);
             }
         }
-        T70ConnFreeFirmware(&Firmware);
+        MtkConnFreeFirmware(&Firmware);
     }
     CHECK(!MtkConnRomImageBytes(0x6632U, MtkConnRomMcu));
     CHECK(!MtkConnRomImageBytes(0x6631U, MtkConnRomPartCount));
 }
 
+static void CheckWlanStaging(const char *Directory)
+{
+    const unsigned Chips[] = {0x6631U, 0x6635U};
+    const unsigned Sizes[][2] = {{531344, 166416}, {527712, 164592}};
+    const unsigned CommandBytes[] = {13840, 14240};
+    const unsigned Offsets[] = {0x2f0000, 0x386000};
+    UCHAR *Emi = malloc(MTK_CONN_EMI_SIZE);
+    CHECK(Emi);
+    CHECK(MtkConnStageWlanEmi(&TestDriver, 0, Emi, MTK_CONN_EMI_SIZE) == STATUS_NOT_SUPPORTED);
+    for (unsigned Variant = 0; Variant < 2; ++Variant) {
+        WlanAdie = Chips[Variant];
+        char Path[1024];
+        snprintf(Path, sizeof(Path), "%s/WIFI_RAM_CODE_soc2_2_%s_1.bin", Directory, Variant ? "1e" : "1d");
+        FILE *Reference = fopen(Path, "rb");
+        CHECK(Reference && fseek(Reference, CommandBytes[Variant], SEEK_SET) == 0);
+        for (unsigned Bad = 0; Bad < 2; ++Bad) {
+            memset(&RomIo, 0, sizeof(RomIo));
+            RomIo.Path = Directory;
+            memset(Emi, GUARD, MTK_CONN_EMI_SIZE);
+            CorruptWlan = (BOOLEAN)Bad;
+            NTSTATUS Status = MtkConnStageWlanEmi(&TestDriver, WlanAdie, Emi, MTK_CONN_EMI_SIZE);
+            CHECK(Status == (Bad ? STATUS_INVALID_IMAGE_FORMAT : STATUS_SUCCESS));
+            CHECK(RomIo.Pools == 1 && RomIo.Frees == 1 && RomIo.ClosedDirectories == 1 && RomIo.ClosedFiles == 1);
+            for (unsigned Part = 0; Part < 2; ++Part) {
+                if (!Bad) {
+                    unsigned Size = Sizes[Variant][Part];
+                    UCHAR *Expected = malloc(Size);
+                    CHECK(Expected && fread(Expected, 1, Size, Reference) == Size);
+                    CHECK(!memcmp(Emi + Offsets[Part], Expected, Size));
+                    free(Expected);
+                } else {
+                    CHECK(Emi[Offsets[Part]] == GUARD);
+                }
+                CHECK(Emi[Offsets[Part] - 1] == GUARD && Emi[Offsets[Part] + Sizes[Variant][Part]] == GUARD);
+            }
+            CHECK(Emi[0x77000] == GUARD);
+        }
+        CHECK(fclose(Reference) == 0);
+    }
+    CorruptWlan = FALSE;
+    WlanAdie = 0;
+    free(Emi);
+}
+
+static VOID LogProgress(PVOID Context, ULONG Stage)
+{
+    CHECK(Context == &Reports && ReportCount < RTL_NUMBER_OF(Reports) && !RaisedIrql);
+    Reports[ReportCount++] = (PROGRESS){
+        Stage, Grant != NULL, PowerLease != 0, PinLease != 0, PmicActive != 0,
+        BootOn(&Board) != 0, BootReset(&Board) != 0, Board.ProbeAttempts, Board.Copies, Board.Starts};
+}
+
+static void TrackProgress(void)
+{
+    ReportCount = 0;
+    Device.Progress = LogProgress;
+    Device.ProgressContext = &Reports;
+}
+
+/* Each stage is reported, in order, before its first hardware step. A failed
+ * start then reports Stop before its unwinding stop releases anything. */
+static void CheckProgress(ULONG Last, unsigned Probes, BOOLEAN Failed)
+{
+    Device.Progress = NULL;
+    Device.ProgressContext = NULL;
+    CHECK(ReportCount == Last - MtkConnStageEmi + 1 + (Failed ? 1U : 0U) && !Device.ProgressSet);
+    if (Failed) {
+        const PROGRESS *R = &Reports[--ReportCount];
+        CHECK(R->Stage == MtkConnStageStop && Device.ProgressStage == MtkConnStageStop);
+        CHECK(R->Emi && (Last < MtkConnStagePinLease || R->Power));
+    }
+    for (unsigned Index = 0; Index < ReportCount; ++Index) {
+        const PROGRESS *R = &Reports[Index];
+        CHECK(R->Stage == MtkConnStageEmi + Index);
+        switch (R->Stage) {
+        case MtkConnStageEmi:
+            CHECK(!R->Emi && !R->Power && !R->Pins);
+            break;
+        case MtkConnStageSocLease:
+            CHECK(R->Emi && !R->Power && !R->Pins);
+            break;
+        case MtkConnStagePinLease:
+            CHECK(R->Power && !R->Pins && !R->Pmic);
+            break;
+        case MtkConnStageAdieProbe:
+            CHECK(R->Pins && R->Pmic && !R->Probes && !R->On);
+            break;
+        case MtkConnStagePowerOn:
+            CHECK(R->Probes == Probes && !R->On && !R->Copies && !R->Starts);
+            break;
+        case MtkConnStageRomBluetooth:
+        case MtkConnStageRomWifi:
+        case MtkConnStageRomMcu:
+            CHECK(R->On && R->Held && R->Copies == R->Stage - MtkConnStageRomBluetooth && !R->Starts);
+            break;
+        case MtkConnStageMcuBoot:
+            CHECK(R->On && R->Held && R->Copies == 3 && !R->Starts);
+            break;
+        case MtkConnStageCheck:
+            CHECK(R->On && !R->Held && R->Starts == 1);
+            break;
+        default:
+            CHECK(0);
+        }
+    }
+}
+
 // A dead island must not spend the stock 1 s per-poll timeout in each of the
 // six A-die probe attempts: the whole probe shares one 500 ms deadline, and
-// the cleanup Stop that follows runs without it.
+// the unwinding Stop that follows runs without it.
 static void TestDeadIslandProbeBounded(const MTK_CONN_ROM_SET Images[2])
 {
     Fresh(0x6631U);
     Prepare();
     DeadIsland = TRUE;
     ULONGLONG Start = Now100ns;
-    NTSTATUS Status = T70ConnStart(&Device, &Power, &Pins, Images);
+    TrackProgress();
+    NTSTATUS Status = MtkConnStart(&Device, &Power, &Pins, Images);
+    CheckProgress(MtkConnStageAdieProbe, 0, TRUE);
+    CHECK(!Device.StartAdie);
     ULONGLONG Elapsed = Now100ns - Start;
     DeadIsland = FALSE;
     CHECK(Status == STATUS_IO_DEVICE_ERROR || Status == STATUS_IO_TIMEOUT);
@@ -689,22 +828,22 @@ static void TestScoIrqMask(const MTK_CONN_ROM_SET Images[2])
     Fresh(0x6631U);
     Prepare();
     REG(&Board, BootInfra, 0x0f00U) = 0x12345678U;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
     CHECK(Device.ScoIrqMaskCaptured && Device.ScoIrqMaskBaseline == 0U &&
           REG(&Board, BootInfra, 0x0f00U) == 0x12345e78U);
-    CHECK(T70ConnStop(&Device) == STATUS_SUCCESS);
+    CHECK(MtkConnStop(&Device) == STATUS_SUCCESS);
     CHECK(!Device.ScoIrqMaskCaptured && REG(&Board, BootInfra, 0x0f00U) == 0x12345678U);
     Closed();
 
     Fresh(0x6631U);
     Prepare();
     REG(&Board, BootInfra, 0x0f00U) = 0x12345e78U;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
     CHECK(Device.ScoIrqMaskCaptured && Device.ScoIrqMaskBaseline == 0x800U);
     FailScoRestoreOnce = TRUE;
-    CHECK(T70ConnStop(&Device) == STATUS_IO_DEVICE_ERROR &&
+    CHECK(MtkConnStop(&Device) == STATUS_IO_DEVICE_ERROR &&
           Device.ScoIrqMaskCaptured && PowerLease && Grant);
-    CHECK(T70ConnStop(&Device) == STATUS_SUCCESS &&
+    CHECK(MtkConnStop(&Device) == STATUS_SUCCESS &&
           !Device.ScoIrqMaskCaptured && REG(&Board, BootInfra, 0x0f00U) == 0x12345e78U);
     Closed();
 
@@ -712,7 +851,7 @@ static void TestScoIrqMask(const MTK_CONN_ROM_SET Images[2])
     Prepare();
     REG(&Board, BootInfra, 0x0f00U) = 0x12345678U;
     FailScoMaskWriteOnce = TRUE;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Images) == STATUS_IO_DEVICE_ERROR &&
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_IO_DEVICE_ERROR &&
           REG(&Board, BootInfra, 0x0f00U) == 0x12345678U &&
           !Device.ScoIrqMaskCaptured);
     Closed();
@@ -722,43 +861,43 @@ static void TestBtifClock(const MTK_CONN_ROM_SET Images[2])
 {
     Fresh(0x6631U);
     Prepare();
-    CHECK(T70ConnEnableBtifClock(&Device) == STATUS_DEVICE_NOT_READY && !BtifEnableCalls);
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
-    CHECK(T70ConnEnableBtifClock(&Device) == STATUS_SUCCESS && !BtifGate && Device.BtifRestore);
-    CHECK(T70ConnRestoreBtifClock(&Device) == STATUS_SUCCESS);
+    CHECK(MtkConnEnableBtifClock(&Device) == STATUS_DEVICE_NOT_READY && !BtifEnableCalls);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
+    CHECK(MtkConnEnableBtifClock(&Device) == STATUS_SUCCESS && !BtifGate && Device.BtifRestore);
+    CHECK(MtkConnRestoreBtifClock(&Device) == STATUS_SUCCESS);
     CHECK(BtifGate == MTK_CONN_BTIF_GATE_MASK && !Device.BtifRestore && BtifRestoreCalls == 1);
-    CHECK(T70ConnRestoreBtifClock(&Device) == STATUS_SUCCESS && BtifRestoreCalls == 1);
+    CHECK(MtkConnRestoreBtifClock(&Device) == STATUS_SUCCESS && BtifRestoreCalls == 1);
 
     // An inherited live clock still goes through the parent checks.
     BtifGate = 0;
-    CHECK(T70ConnEnableBtifClock(&Device) == STATUS_SUCCESS && !Device.BtifRestore && BtifEnableCalls == 2);
-    CHECK(T70ConnRestoreBtifClock(&Device) == STATUS_SUCCESS && !BtifGate && BtifRestoreCalls == 1);
+    CHECK(MtkConnEnableBtifClock(&Device) == STATUS_SUCCESS && !Device.BtifRestore && BtifEnableCalls == 2);
+    CHECK(MtkConnRestoreBtifClock(&Device) == STATUS_SUCCESS && !BtifGate && BtifRestoreCalls == 1);
     Closed();
     CHECK(!BtifGate && BtifRestoreCalls == 1);
 
     Fresh(0x6635U);
     Prepare();
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
     FailBtifEnable = FailBtifRestore = TRUE;
-    CHECK(T70ConnEnableBtifClock(&Device) == STATUS_IO_DEVICE_ERROR);
+    CHECK(MtkConnEnableBtifClock(&Device) == STATUS_IO_DEVICE_ERROR);
     CHECK(!BtifGate && Device.BtifRestore && Grant && BtifRestoreCalls == 1);
 
     // A retry uses the original inherited gate even after an ambiguous write.
     FailBtifEnable = FailBtifRestore = FALSE;
-    CHECK(T70ConnEnableBtifClock(&Device) == STATUS_SUCCESS);
+    CHECK(MtkConnEnableBtifClock(&Device) == STATUS_SUCCESS);
     CHECK(!BtifGate && Device.BtifRestore && BtifRestoreCalls == 2);
     ResourcesRevoked = TRUE;
-    CHECK(T70ConnReleaseHardware(&Device) == STATUS_DEVICE_BUSY);
-    CHECK(T70ConnRestoreBtifClock(&Device) == STATUS_DEVICE_NOT_READY);
+    CHECK(MtkConnReleaseHardware(&Device) == STATUS_DEVICE_BUSY);
+    CHECK(MtkConnRestoreBtifClock(&Device) == STATUS_DEVICE_NOT_READY);
     CHECK(!BtifGate && Device.BtifRestore && BtifRestoreCalls == 2);
     ResourcesRevoked = FALSE;
     CM_PARTIAL_RESOURCE_DESCRIPTOR W = Resource(0x18000000, sizeof(Window));
     CM_PARTIAL_RESOURCE_DESCRIPTOR R = Resource(0x10007018, sizeof(ResetWord));
     CM_PARTIAL_RESOURCE_DESCRIPTOR TW = Resource(WINDOW_PA, sizeof(Window));
     CM_PARTIAL_RESOURCE_DESCRIPTOR TR = Resource(RESET_PA, sizeof(ResetWord));
-    CHECK(T70ConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_SUCCESS);
+    CHECK(MtkConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_SUCCESS);
     RestoreAfterPowerOff = FailBtifRestore = TRUE;
-    CHECK(T70ConnStop(&Device) == STATUS_IO_DEVICE_ERROR);
+    CHECK(MtkConnStop(&Device) == STATUS_IO_DEVICE_ERROR);
     CHECK(!BootOn(&Board) && Device.BtifRestore && Grant && PowerLease && BtifRestoreCalls == 3);
     FailBtifRestore = FALSE;
     Closed();
@@ -769,24 +908,28 @@ int main(int Argc, char **Argv)
 {
     CHECK(Argc == 2);
     CheckFirmwareFailures(Argv[1]);
+    CheckWlanStaging(Argv[1]);
     memset(&RomIo, 0, sizeof(RomIo));
     RomIo.Path = Argv[1];
-    T70_CONN_FIRMWARE Firmware = {0};
-    CHECK(T70ConnLoadFirmware(&TestDriver, &Firmware) == STATUS_SUCCESS);
+    MTK_CONN_FIRMWARE Firmware = {0};
+    CHECK(MtkConnLoadFirmware(&TestDriver, &Firmware) == STATUS_SUCCESS);
     CHECK(RomIo.OpenFiles == 6 && RomIo.ClosedFiles == 6 && RomIo.ClosedDirectories == 1 && RomIo.Pools == 6);
-    CHECK(T70ConnLoadFirmware(&TestDriver, &Firmware) == STATUS_INVALID_DEVICE_STATE);
+    CHECK(MtkConnLoadFirmware(&TestDriver, &Firmware) == STATUS_INVALID_DEVICE_STATE);
     MTK_CONN_ROM_SET *Set = Firmware.Images;
     for (unsigned Variant = 0; Variant < 2; ++Variant) {
         unsigned Chip = Variant == 0 ? 0x6631U : 0x6635U;
         Fresh(Chip);
         Prepare();
-        CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_SUCCESS);
-        CHECK(Device.Adie == Chip && T70ConnCheck(&Device) == STATUS_SUCCESS);
+        TrackProgress();
+        CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_SUCCESS);
+        CheckProgress(MtkConnStageCheck, Variant + 1, FALSE);
+        CHECK(Device.StartAdie == Chip);
+        CHECK(Device.Adie == Chip && MtkConnCheck(&Device) == STATUS_SUCCESS);
         unsigned Value;
         CHECK(Device.Boot.Io.Rom.Read32(&Device, MtkConnRomTop, 3, &Value) == STATUS_INVALID_PARAMETER);
         CHECK(Device.Boot.Io.Rom.Read32(&Device, MtkConnRomRgu, 0x24, &Value) == STATUS_INVALID_PARAMETER);
         CHECK(Device.Boot.Io.Write32(&Device, MtkConnRomRgu, 0x18, 0) == STATUS_INVALID_PARAMETER);
-        CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_INVALID_DEVICE_STATE);
+        CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_INVALID_DEVICE_STATE);
         CHECK(Board.ProbeAttempts == Variant + 1 && Board.IdleWait == 2 && Board.Starts == 1 &&
               Board.Copies == 3 && Board.Hashes == 3);
         for (unsigned Part = 0; Part < MtkConnRomPartCount; ++Part) {
@@ -794,15 +937,15 @@ int main(int Argc, char **Argv)
             CHECK(!memcmp(Grant + Offset[Part], Image->Data + HEADER, Image->Bytes - HEADER));
         }
         Board.FailVcn18Off = 1;
-        CHECK(T70ConnStop(&Device) == STATUS_IO_DEVICE_ERROR);
+        CHECK(MtkConnStop(&Device) == STATUS_IO_DEVICE_ERROR);
         CHECK(!Unmaps && !Frees && Grant && PinLease && PowerLease && PmicActive &&
-              !BootOn(&Board) && T70ConnCheck(&Device) == STATUS_DEVICE_NOT_READY);
+              !BootOn(&Board) && MtkConnCheck(&Device) == STATUS_DEVICE_NOT_READY);
         Board.FailVcn18Off = 0;
         FailUnlock = 1;
-        CHECK(T70ConnStop(&Device) == STATUS_DEVICE_BUSY && Grant && PinLease && PowerLease && PmicActive);
+        CHECK(MtkConnStop(&Device) == STATUS_DEVICE_BUSY && Grant && PinLease && PowerLease && PmicActive);
         FailUnlock = 0;
         FailPowerRelease = 1;
-        CHECK(T70ConnStop(&Device) == STATUS_DEVICE_BUSY && Grant && PowerLease && !PinLease && !PmicActive);
+        CHECK(MtkConnStop(&Device) == STATUS_DEVICE_BUSY && Grant && PowerLease && !PinLease && !PmicActive);
         CHECK(!Unmaps && !Frees && PowerRefs == 2 && PinRefs == 2);
         FailPowerRelease = 0;
         Closed();
@@ -811,22 +954,28 @@ int main(int Argc, char **Argv)
     Fresh(0x6631U);
     Prepare();
     RaisedIrql = 2;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_INVALID_PARAMETER);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_INVALID_PARAMETER);
     RaisedIrql = 0;
     FailAllocation = 1;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_INSUFFICIENT_RESOURCES);
     FailAllocation = 0;
     // No validated LK record: fail cleanly, never map or allocate a substitute.
     Device.EmiHandoffValid = FALSE;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_NOT_READY && !Grant && !Allocs);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_NOT_READY && !Grant && !Allocs);
     Device.EmiHandoffValid = TRUE;
+    FailPowerAcquire = TRUE;
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
+    CHECK(!Grant && !PowerLease && !PinLease && Allocs == 1 && Frees == 1);
+    FailPowerAcquire = FALSE;
     FailPins = 1;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
+    TrackProgress();
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
+    CheckProgress(MtkConnStagePinLease, 0, TRUE);
     FailPins = 0;
     FailPmic = 1;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_NOT_READY);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_PRM_INTERFACE_INACCESSIBLE);
     FailPmic = 0;
-    CHECK(!Grant && !Board.Writes && Allocs == 2 && Frees == 2);
+    CHECK(!Grant && !Board.Writes && Allocs == 3 && Frees == 3);
     Closed();
 
     Fresh(0x6635U);
@@ -834,7 +983,10 @@ int main(int Argc, char **Argv)
     MTK_CONN_ROM_IMAGE *Bad = &Set[1].Image[MtkConnRomMcu];
     unsigned char *Last = (unsigned char *)Bad->Data + Bad->Bytes - 1;
     *Last ^= 1;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_INVALID_PARAMETER);
+    TrackProgress();
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_INVALID_PARAMETER);
+    CheckProgress(MtkConnStagePowerOn, 2, TRUE);
+    CHECK(Device.StartAdie == 0x6635U);
     CHECK(Board.Hashes == 3 && !Board.Copies && !Board.Starts && !Grant);
     *Last ^= 1;
     Closed();
@@ -842,19 +994,21 @@ int main(int Argc, char **Argv)
     Fresh(0x6631U);
     Prepare();
     Board.IdleAfter = 100;
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_IO_TIMEOUT);
+    TrackProgress();
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_IO_TIMEOUT);
+    CheckProgress(MtkConnStageMcuBoot, 1, TRUE);
     CHECK(Board.Starts == 1 && !Grant && !Board.StartsAtIdle);
     Closed();
 
     Fresh(0x6635U);
     Prepare();
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_SUCCESS);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_SUCCESS);
     unsigned Before = Board.Writes;
     ResourcesRevoked = TRUE;
-    CHECK(T70ConnReleaseHardware(&Device) == STATUS_DEVICE_BUSY);
-    CHECK(T70ConnReleaseHardware(&Device) == STATUS_DEVICE_BUSY);
-    CHECK(T70ConnCheck(&Device) == STATUS_DEVICE_NOT_READY);
-    CHECK(T70ConnStop(&Device) == STATUS_DEVICE_NOT_READY);
+    CHECK(MtkConnReleaseHardware(&Device) == STATUS_DEVICE_BUSY);
+    CHECK(MtkConnReleaseHardware(&Device) == STATUS_DEVICE_BUSY);
+    CHECK(MtkConnCheck(&Device) == STATUS_DEVICE_NOT_READY);
+    CHECK(MtkConnStop(&Device) == STATUS_DEVICE_NOT_READY);
     CHECK(!Device.Window && !Device.Reset && Maps == Unmaps && !Frees &&
           Grant && PowerRefs == 2 && PinRefs == 2 && Board.Writes == Before);
     ResourcesRevoked = FALSE;
@@ -863,16 +1017,16 @@ int main(int Argc, char **Argv)
     CM_PARTIAL_RESOURCE_DESCRIPTOR R = Resource(0x10007018, sizeof(ResetWord));
     CM_PARTIAL_RESOURCE_DESCRIPTOR TW = Resource(WINDOW_PA, sizeof(Window));
     CM_PARTIAL_RESOURCE_DESCRIPTOR TR = Resource(RESET_PA, sizeof(ResetWord));
-    CHECK(T70ConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_SUCCESS);
-    CHECK(T70ConnStart(&Device, &Power, &Pins, Set) == STATUS_INVALID_DEVICE_STATE);
+    CHECK(MtkConnPrepareHardware(&Device, &W, &TW, &R, &TR) == STATUS_SUCCESS);
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_INVALID_DEVICE_STATE);
     Closed();
 
     TestDeadIslandProbeBounded(Set);
     TestScoIrqMask(Set);
     TestBtifClock(Set);
-    T70ConnFreeFirmware(&Firmware);
+    MtkConnFreeFirmware(&Firmware);
     CHECK(RomIo.Frees == 6);
-    T70ConnFreeFirmware(&Firmware);
+    MtkConnFreeFirmware(&Firmware);
     CHECK(RomIo.Frees == 6);
     printf("Windows CONN bootstrap: %u checks passed using stock ROMs and mocked kernel providers\n", Checks);
     return 0;

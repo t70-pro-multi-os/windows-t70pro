@@ -18,7 +18,7 @@ hardware-parameter function calls channel at 0xd44, rate at 0xd54 and format at
 The rate path uses descriptor shift/mask; mono uses its non-inverted DL1 field.
 This is field programming evidence, not a clock/power/start sequence.
 
-`T70AfeDl1UpdateFormat` validates the format first, then performs four fresh
+`MtkAfeDl1UpdateFormat` validates the format first, then performs four fresh
 read/masked-write pairs in that order. Here set mask bits mean UPDATE bits,
 unlike the AW preserve-mask API. The result is `(old & ~mask) | (value & mask)`;
 all other bits, including upper bits, are retained from that step's read.

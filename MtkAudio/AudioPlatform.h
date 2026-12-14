@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AUDIO_PLATFORM_H
-#define T70_AUDIO_PLATFORM_H
+#ifndef MTK_AUDIO_PLATFORM_H
+#define MTK_AUDIO_PLATFORM_H
 #include <stdint.h>
 /* Read-only check of the stock MT6789 audio prerequisites that live in blocks
  * owned by other devices (SPM, INFRACFG_AO, TOPCKGEN, APMIXEDSYS: MtkMali SoC
@@ -25,46 +25,46 @@
  * routes I2S3_HD_EN to the APLL2 widget for rate % 8000 == 0).
  */
 typedef enum {
-  T70AudioSpm, T70AudioInfra, T70AudioTopck, T70AudioApmixed, T70AudioGpio, T70AudioRegions
-} T70_AUDIO_REGION;
-#define T70_AUDIO_REGION_BASE(R) ((R)==T70AudioSpm?UINT64_C(0x10006000):(R)==T70AudioInfra?UINT64_C(0x10001000): \
-  (R)==T70AudioTopck?UINT64_C(0x10000000):(R)==T70AudioApmixed?UINT64_C(0x1000c000):UINT64_C(0x10005000))
-#define T70_AUDIO_REGION_BYTES 0x1000u
+  MtkAudioSpm, MtkAudioInfra, MtkAudioTopck, MtkAudioApmixed, MtkAudioGpio, MtkAudioRegions
+} MTK_AUDIO_REGION;
+#define MTK_AUDIO_REGION_BASE(R) ((R)==MtkAudioSpm?UINT64_C(0x10006000):(R)==MtkAudioInfra?UINT64_C(0x10001000): \
+  (R)==MtkAudioTopck?UINT64_C(0x10000000):(R)==MtkAudioApmixed?UINT64_C(0x1000c000):UINT64_C(0x10005000))
+#define MTK_AUDIO_REGION_BYTES 0x1000u
 typedef struct {
   void *Context;
   /* One 32-bit read inside the 4 KiB region; zero means complete success. */
-  int32_t (*Read32)(void *Context,T70_AUDIO_REGION Region,uint32_t Offset,uint32_t *Value);
-} T70_AUDIO_PLATFORM_IO;
+  int32_t (*Read32)(void *Context,MTK_AUDIO_REGION Region,uint32_t Offset,uint32_t *Value);
+} MTK_AUDIO_PLATFORM_IO;
 typedef enum {
-  T70AudioPlatformReady=0,
-  T70AudioPlatformInvalid,
-  T70AudioPlatformReadFailed,
-  T70AudioPlatformDomainOff,       /* SPM PWR_STATUS/PWR_STATUS_2ND bit 22 */
-  T70AudioPlatformDomainControl,   /* AUDIO_PWR_CON not in scpsys "on" state */
-  T70AudioPlatformBusProtected,    /* INFRA TOP_AXI_PROT_EN_2 bit 4 */
-  T70AudioPlatformInfraAudioGate,  /* CLK_IFRAO_AUDIO gated */
-  T70AudioPlatformInfra26mGate,    /* CLK_IFRAO_AUDIO_26M_BCLK gated */
-  T70AudioPlatformAudioMux,        /* audio_sel gated or parent not 26M */
-  T70AudioPlatformIntbusMux,       /* aud_intbus_sel gated or unknown parent */
-  T70AudioPlatformApll2Off,        /* APLL2 not enabled/powered */
-  T70AudioPlatformApll2Rate,       /* APLL2 not 196.608 MHz (+-100 ppm) */
-  T70AudioPlatformAud2Mux,         /* aud_2_sel gated or not apll2_ck */
-  T70AudioPlatformEngen2Mux,       /* aud_engen2_sel gated or not apll2_d8 */
-  T70AudioPlatformPinmux,          /* GPIO50/51/52 not I2S3 DO/BCK/LRCK */
-  T70AudioPlatformCodes
-} T70_AUDIO_PLATFORM_CODE;
+  MtkAudioPlatformReady=0,
+  MtkAudioPlatformInvalid,
+  MtkAudioPlatformReadFailed,
+  MtkAudioPlatformDomainOff,       /* SPM PWR_STATUS/PWR_STATUS_2ND bit 22 */
+  MtkAudioPlatformDomainControl,   /* AUDIO_PWR_CON not in scpsys "on" state */
+  MtkAudioPlatformBusProtected,    /* INFRA TOP_AXI_PROT_EN_2 bit 4 */
+  MtkAudioPlatformInfraAudioGate,  /* CLK_IFRAO_AUDIO gated */
+  MtkAudioPlatformInfra26mGate,    /* CLK_IFRAO_AUDIO_26M_BCLK gated */
+  MtkAudioPlatformAudioMux,        /* audio_sel gated or parent not 26M */
+  MtkAudioPlatformIntbusMux,       /* aud_intbus_sel gated or unknown parent */
+  MtkAudioPlatformApll2Off,        /* APLL2 not enabled/powered */
+  MtkAudioPlatformApll2Rate,       /* APLL2 not 196.608 MHz (+-100 ppm) */
+  MtkAudioPlatformAud2Mux,         /* aud_2_sel gated or not apll2_ck */
+  MtkAudioPlatformEngen2Mux,       /* aud_engen2_sel gated or not apll2_d8 */
+  MtkAudioPlatformPinmux,          /* GPIO50/51/52 not I2S3 DO/BCK/LRCK */
+  MtkAudioPlatformCodes
+} MTK_AUDIO_PLATFORM_CODE;
 typedef struct {
-  T70_AUDIO_PLATFORM_CODE Code;
+  MTK_AUDIO_PLATFORM_CODE Code;
   int32_t Status;           /* transport status for ReadFailed */
   uint32_t Region,Offset;   /* register that failed the check */
-  uint32_t Value;           /* raw value read there */
+  uint32_t Value;           /* raw value read there, or zero on ReadFailed */
   uint32_t Reads;
-} T70_AUDIO_PLATFORM_RESULT;
+} MTK_AUDIO_PLATFORM_RESULT;
 /* Reads only, in the order above; stops at the first unmet prerequisite.
  * Ready means every listed stock state was observed, not that it stays so:
  * the owners must keep it (no provider exists to pin it). */
-T70_AUDIO_PLATFORM_RESULT T70AudioPlatformCheck(const T70_AUDIO_PLATFORM_IO *Io);
+MTK_AUDIO_PLATFORM_RESULT MtkAudioPlatformCheck(const MTK_AUDIO_PLATFORM_IO *Io);
 /* Stock mtk_pll_recalc_rate for APLL1/2: fin 26 MHz, 32-bit pcw with 8 integer
  * bits, postdiv code at CON1[26:24]. */
-uint64_t T70AudioApllRate(uint32_t Con1,uint32_t Con2);
+uint64_t MtkAudioApllRate(uint32_t Con1,uint32_t Con2);
 #endif

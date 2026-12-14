@@ -28,7 +28,7 @@ STOCK_SHA = '3b5a27d70fbe3891f6e0a051899a4cff22bf89a3f8aefebfe1981ae31ef5b4cf'
 PINNED = '58f2c55854bd48b18df756edb11f187af9cd2fde'
 if '--locked' not in sys.argv:
     lock = R / 'Resources/Scripts/with-build-lock'
-    os.execv(lock, [str(lock), 'T70Pro', 'Check stock JM ABI and compile Mesa kbase backend',
+    os.execv(lock, [str(lock), 'MT6789', 'Check stock JM ABI and compile Mesa kbase backend',
                        '--', sys.executable, __file__, '--locked', *sys.argv[1:]])
 
 commands = []
@@ -163,9 +163,9 @@ def stock_comparison(library):
                     ('jobslot', C.c_uint8), ('core_req', C.c_uint32)]
     assert C.sizeof(Atom) == 48
     lib = C.CDLL(str(library))
-    lib.T70KbasePack.argtypes = [C.c_int, C.POINTER(Atom), C.c_uint, C.c_void_p]
-    lib.T70KbaseProbeCompletion.argtypes = [C.c_void_p, C.c_uint]
-    lib.T70KbaseProbeCompletion.restype = C.c_int
+    lib.MtkKbasePack.argtypes = [C.c_int, C.POINTER(Atom), C.c_uint, C.c_void_p]
+    lib.MtkKbaseProbeCompletion.argtypes = [C.c_void_p, C.c_uint]
+    lib.MtkKbaseProbeCompletion.restype = C.c_int
     pack = C.create_string_buffer(64)
     loads = [('atom_number', 0x29b0c, A.UC_ARM64_REG_X8), ('nr_extres', 0x29b70, A.UC_ARM64_REG_X8),
              ('core_req', 0x29b78, A.UC_ARM64_REG_X9), ('device_nr', 0x29b80, A.UC_ARM64_REG_X8),
@@ -184,7 +184,7 @@ def stock_comparison(library):
             a.pre_dep[:] = (Dep((i - 1) & 255, 1), Dep((i + 1) & 255, 2))
             a.atom_number = i; a.prio = i if i < 128 else i - 256
             a.device_nr = i ^ 0xa5; a.jobslot = i ^ 0x5a; a.core_req = 0x88770000 | i
-            lib.T70KbasePack(layout, C.byref(a), 1, pack)
+            lib.MtkKbasePack(layout, C.byref(a), 1, pack)
             wire = pack.raw if layout == 1 else pack.raw + bytes(8)
             actual = normalize(wire)
             assert actual == bytes(8) + bytes(a) + bytes(16)
@@ -214,12 +214,12 @@ def stock_comparison(library):
             assert b[5:8] == bytes([0xa5]) * 3
             events += 1
     probe_atom = Atom(); probe_atom.udata[0] = 0x45424f5250; probe_atom.atom_number = 1
-    lib.T70KbasePack(0, C.byref(probe_atom), 1, pack)
+    lib.MtkKbasePack(0, C.byref(probe_atom), 1, pack)
     actual = normalize(pack.raw)
     record = event(actual[48], 1, struct.unpack_from('<QQ', actual, 16))
-    assert lib.T70KbaseProbeCompletion(record, len(record)) == 1
+    assert lib.MtkKbaseProbeCompletion(record, len(record)) == 1
     fault = event(actual[48], 0x4001, struct.unpack_from('<QQ', actual, 16))
-    assert lib.T70KbaseProbeCompletion(fault, len(fault)) == -1
+    assert lib.MtkKbaseProbeCompletion(fault, len(fault)) == -1
     cookies = 0
     for i in range(64):
         for present in (False, True):
@@ -254,7 +254,7 @@ def stock_comparison(library):
 
 
 def compile_backend(zig, output, source=HEADER.parent / 'kbase_kmod.c', arch=None):
-    build = MESA / 'build-t70pro-panvk'
+    build = MESA / 'build-woa-panvk'
     entry = next(x for x in json.loads((build / 'compile_commands.json').read_text())
                  if x['file'].endswith(str(source.relative_to(MESA)))
                  and (arch is None or '-DPAN_ARCH=' + str(arch) in x['command']))
@@ -277,9 +277,9 @@ def compile_backend(zig, output, source=HEADER.parent / 'kbase_kmod.c', arch=Non
     # xf86drm.h lives beside libdrm/, so expose only that header via a VFS overlay.
     overlay = output.parent / 'drm-header-overlay.json'
     drm = vm_mount / 'usr/include/xf86drm.h'
-    overlay.write_text(json.dumps({'version':0,'roots':[{'type':'file','name':'/t70-drm/xf86drm.h','external-contents':str(drm)}]}))
+    overlay.write_text(json.dumps({'version':0,'roots':[{'type':'file','name':'/woa-drm/xf86drm.h','external-contents':str(drm)}]}))
     command = [zig,'cc','-target','aarch64-linux-gnu','-Wno-unknown-warning-option',
-               '-ivfsoverlay',overlay,'-I/t70-drm',*mapped,'-c',source,'-o',output]
+               '-ivfsoverlay',overlay,'-I/woa-drm',*mapped,'-c',source,'-o',output]
     diagnostic = run(command, cwd=build)
     raw = output.read_bytes()
     assert raw[:6] == bytes.fromhex('7f454c460201') and raw[18:20] == bytes.fromhex('b700')
@@ -307,7 +307,7 @@ def backend_test(zig, command, tmp, kind="memory"):
     # Include the original backend; retain its real BO paths at link time.
     run([*command[:-4],*extra,'-fno-builtin','-mno-outline-atomics','-fno-stack-protector',
          '-fno-unwind-tables','-fno-asynchronous-unwind-tables','-c',source,'-o',obj],
-        cwd=MESA/'build-t70pro-panvk')
+        cwd=MESA/'build-woa-panvk')
     exe = BUILD / ('PanvkKbaseQueueTests.elf' if queue else 'PanvkKbaseWsiSyncTests.elf' if wsi_sync else 'PanvkKbaseMemoryTests.elf')
     run([zig,'ld.lld','-m','aarch64linux','--gc-sections','--entry=TestMain','-o',exe,obj])
     raw = exe.read_bytes()
@@ -337,7 +337,7 @@ def backend_test(zig, command, tmp, kind="memory"):
     sht=struct.unpack_from('<Q',raw,40)[0];sw,n,_=struct.unpack_from('<HHH',raw,58)
     sections=[struct.unpack_from('<IIQQQQIIQQ',raw,sht+i*sw) for i in range(n)]
     counter=None
-    counter_name = 'T70KbaseQueueAssertionCount' if queue else 'T70KbaseWsiSyncAssertionCount' if wsi_sync else 'T70KbaseMemoryAssertionCount'
+    counter_name = 'MtkKbaseQueueAssertionCount' if queue else 'MtkKbaseWsiSyncAssertionCount' if wsi_sync else 'MtkKbaseMemoryAssertionCount'
     for sec in sections:
         if sec[1]!=2:continue
         ns=sections[sec[6]];names=raw[ns[4]:ns[4]+ns[5]]
@@ -399,17 +399,17 @@ def drm_identity_test(tmp):
 
 
 if '--identity-only' in sys.argv:
-    with tempfile.TemporaryDirectory(prefix='t70-panvk-identity-') as temp:
+    with tempfile.TemporaryDirectory(prefix='woa-panvk-identity-') as temp:
         drm_identity_test(Path(temp))
     sys.exit(0)
 
 
 BUILD.mkdir(exist_ok=True)
-zig = os.environ['T70_MALI_ZIG']
+zig = os.environ['MTK_MALI_ZIG']
 assert run(['git','-C',MESA,'rev-parse','HEAD']) == PINNED
 # Intermediates use the host temporary filesystem; source files remain in builder.
 # Python fd-relative directory removal is unreliable on this shared mount.
-with tempfile.TemporaryDirectory(prefix='t70-panvk-kbase-') as temp:
+with tempfile.TemporaryDirectory(prefix='woa-panvk-kbase-') as temp:
     tmp = Path(temp)
     cc = 'clang' if sys.platform == 'darwin' else 'cc'
     identity = drm_identity_test(tmp)
@@ -433,8 +433,8 @@ with tempfile.TemporaryDirectory(prefix='t70-panvk-kbase-') as temp:
          '-isystem',sdk/'ucrt','-isystem',sdk/'shared','-isystem',crt,'-c',TEST,'-o',obj])
     exe = BUILD/'PanvkKbaseAbiTests.exe'
     run([zig,'lld-link','/nologo','/threads:6','/noimplib','/machine:arm64','/subsystem:native',
-         '/entry:TestMain','/nodefaultlib','/opt:ref','/export:T70KbaseAbiAssertionCount,DATA','/out:'+str(exe),obj])
-    print(run([sys.executable,P/'test-wdk.py',exe,'T70KbaseAbiAssertionCount']), flush=True)
+         '/entry:TestMain','/nodefaultlib','/opt:ref','/export:MtkKbaseAbiAssertionCount,DATA','/out:'+str(exe),obj])
+    print(run([sys.executable,P/'test-wdk.py',exe,'MtkKbaseAbiAssertionCount']), flush=True)
     pe = json.loads(exe.with_suffix('.json').read_text())
     pe['scope'] = 'actual shared Linux Mesa JM ABI pack/probe header in an ARM64 test PE; all submit/wait/read I/O mocked; no Linux/Windows runtime, real ioctl, kernel or GPU'
     pe.pop('command_preparation',None)

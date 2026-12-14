@@ -43,14 +43,14 @@ Write(void *Context, uint32_t Offset, uint32_t Value)
     HOST *Host = Context;
     ++Host->Writes;
     if (Offset == Interrupt) {
-        CHECK((Value & ~T70_SD_COMMAND_IRQ_MASK) == 0);
+        CHECK((Value & ~MTK_SD_COMMAND_IRQ_MASK) == 0);
         if (!Host->StickInterrupt) {
             Host->Register[Offset / 4] &= ~Value;
         }
     } else {
         CHECK(Offset == Command || Offset == Argument || Offset == BlockCount);
         if (Offset == Command) {
-            CHECK((Host->Register[Interrupt / 4] & T70_SD_COMMAND_IRQ_MASK) == 0);
+            CHECK((Host->Register[Interrupt / 4] & MTK_SD_COMMAND_IRQ_MASK) == 0);
             CHECK(Host->Fences >= 2 * (Host->Commands + 1));
             ++Host->Commands;
         }
@@ -70,13 +70,13 @@ TestResponses(void)
 {
     static const uint32_t RawResponse[] = {0, 0x80, 0x100, 0x180, 0x200, 0x380};
     HOST Host = {0};
-    const T70_SD_DMA_IO Io = {&Host, Read, Write, Fence};
-    T70_SD_COMMAND Slot = {0};
-    T70_SD_COMMAND_REQUEST Request = {0};
+    const MTK_SD_DMA_IO Io = {&Host, Read, Write, Fence};
+    MTK_SD_COMMAND Slot = {0};
+    MTK_SD_COMMAND_REQUEST Request = {0};
     unsigned Type;
     unsigned Index;
     unsigned Reads;
-    const uint32_t Unrelated = T70_SD_DMA_IRQ_COMPLETE | (1U << 3);
+    const uint32_t Unrelated = MTK_SD_DMA_IRQ_COMPLETE | (1U << 3);
 
     Host.Register[Response0 / 4] = 0xfedcba98;
     Host.Register[Response0 / 4 + 1] = 0x76543210;
@@ -86,33 +86,33 @@ TestResponses(void)
     for (Type = 0; Type < sizeof(RawResponse) / sizeof(RawResponse[0]); ++Type) {
         for (Index = 0; Index <= 63; ++Index) {
             Request.Index = (uint8_t)Index;
-            Request.Response = (T70_SD_COMMAND_RESPONSE)Type;
+            Request.Response = (MTK_SD_COMMAND_RESPONSE)Type;
             Request.Argument = 0x10000 * Type + Index;
-            Host.Register[Interrupt / 4] = Unrelated | T70_SD_COMMAND_IRQ_MASK;
+            Host.Register[Interrupt / 4] = Unrelated | MTK_SD_COMMAND_IRQ_MASK;
             Reads = Host.Responses;
-            CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandPending);
+            CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
             CHECK(Host.Register[Argument / 4] == Request.Argument);
             CHECK(Host.Register[Command / 4] ==
                   (Index | RawResponse[Type] | (Index == 12U ? 0x4000U : 0)));
             CHECK(Host.Register[Interrupt / 4] == Unrelated);
-            CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandUnavailable);
-            CHECK(T70SdUpdateCommand(&Slot, 0, T70SdDmaKeepRunning) == T70SdCommandPending);
+            CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandUnavailable);
+            CHECK(MtkSdUpdateCommand(&Slot, 0, MtkSdDmaKeepRunning) == MtkSdCommandPending);
             if ((Index & 1U) != 0) {
-                Host.Register[Interrupt / 4] |= T70_SD_COMMAND_IRQ_READY;
+                Host.Register[Interrupt / 4] |= MTK_SD_COMMAND_IRQ_READY;
             }
-            CHECK(T70SdUpdateCommand(&Slot, T70_SD_COMMAND_IRQ_READY, T70SdDmaKeepRunning) ==
-                  T70SdCommandComplete);
-            CHECK(T70SdUpdateCommand(&Slot, T70_SD_COMMAND_IRQ_READY, T70SdDmaKeepRunning) ==
-                  T70SdCommandReady);
+            CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, MtkSdDmaKeepRunning) ==
+                  MtkSdCommandComplete);
+            CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, MtkSdDmaKeepRunning) ==
+                  MtkSdCommandReady);
             CHECK(Host.Register[Interrupt / 4] == Unrelated);
             CHECK(!Slot.NeedsReset);
-            if (Type == T70SdResponseLong) {
+            if (Type == MtkSdResponseLong) {
                 CHECK(Host.Responses == Reads + 4);
                 CHECK(Slot.ResponseWords[0] == 0x10fedcba && Slot.ResponseWords[1] == 0x67765432);
                 CHECK(Slot.ResponseWords[2] == 0xef012345 && Slot.ResponseWords[3] == 0x0089abcd);
             } else {
-                CHECK(Host.Responses == Reads + (Type != T70SdResponseNone));
-                CHECK(Slot.ResponseWords[0] == (Type == T70SdResponseNone ? 0 : 0xfedcba98));
+                CHECK(Host.Responses == Reads + (Type != MtkSdResponseNone));
+                CHECK(Slot.ResponseWords[0] == (Type == MtkSdResponseNone ? 0 : 0xfedcba98));
                 CHECK(Slot.ResponseWords[1] == 0 && Slot.ResponseWords[2] == 0 && Slot.ResponseWords[3] == 0);
             }
         }
@@ -123,52 +123,52 @@ static void
 TestBusyAndStop(void)
 {
     HOST Host = {0};
-    const T70_SD_DMA_IO Io = {&Host, Read, Write, Fence};
-    T70_SD_COMMAND Slot = {0};
-    T70_SD_COMMAND_REQUEST Request = {0, 0, 0, 7, T70SdResponseBusy, false, false};
-    const T70_SD_DMA_STOP Stops[] = {T70SdDmaCancel, T70SdDmaMediaRemoved, T70SdDmaDeadline};
-    const T70_SD_COMMAND_RESULT Results[] = {T70SdCommandCanceled, T70SdCommandRemoved, T70SdCommandTimeout};
+    const MTK_SD_DMA_IO Io = {&Host, Read, Write, Fence};
+    MTK_SD_COMMAND Slot = {0};
+    MTK_SD_COMMAND_REQUEST Request = {0, 0, 0, 7, MtkSdResponseBusy, false, false};
+    const MTK_SD_DMA_STOP Stops[] = {MtkSdDmaCancel, MtkSdDmaMediaRemoved, MtkSdDmaDeadline};
+    const MTK_SD_COMMAND_RESULT Results[] = {MtkSdCommandCanceled, MtkSdCommandRemoved, MtkSdCommandTimeout};
     size_t Index;
 
     Host.Register[Status / 4] = 1;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandUnavailable);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandBusBusy);
     CHECK(Host.Writes == 0);
     Request.Index = 12;
     Host.Register[Status / 4] = 3;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandUnavailable);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandBusBusy);
     Host.Register[Status / 4] = 1;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandPending);
-    Host.Register[Interrupt / 4] = T70_SD_COMMAND_IRQ_READY;
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
+    Host.Register[Interrupt / 4] = MTK_SD_COMMAND_IRQ_READY;
     Host.Register[Response0 / 4] = 0x900;
-    CHECK(T70SdUpdateCommand(&Slot, 0, T70SdDmaKeepRunning) == T70SdCommandPending);
-    CHECK(Slot.Phase == T70SdCommandCardBusy && Host.Responses == 1);
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandUnavailable);
-    CHECK(T70SdUpdateCommand(&Slot, 0, T70SdDmaKeepRunning) == T70SdCommandPending);
+    CHECK(MtkSdUpdateCommand(&Slot, 0, MtkSdDmaKeepRunning) == MtkSdCommandPending);
+    CHECK(Slot.Phase == MtkSdCommandCardBusy && Host.Responses == 1);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandUnavailable);
+    CHECK(MtkSdUpdateCommand(&Slot, 0, MtkSdDmaKeepRunning) == MtkSdCommandPending);
     Host.Register[Response0 / 4] = 0xbad;
     Host.Register[Pins / 4] = 1U << 16;
-    CHECK(T70SdUpdateCommand(&Slot, 0, T70SdDmaKeepRunning) == T70SdCommandComplete);
+    CHECK(MtkSdUpdateCommand(&Slot, 0, MtkSdDmaKeepRunning) == MtkSdCommandComplete);
     CHECK(Slot.ResponseWords[0] == 0x900 && Host.Responses == 1);
 
     for (Index = 0; Index < sizeof(Stops) / sizeof(Stops[0]); ++Index) {
         unsigned Writes;
         Host.Register[Pins / 4] = 0;
-        CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandPending);
+        CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
         if ((Index & 1U) != 0) {
-            CHECK(T70SdUpdateCommand(&Slot, T70_SD_COMMAND_IRQ_READY, T70SdDmaKeepRunning) ==
-                  T70SdCommandPending);
+            CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, MtkSdDmaKeepRunning) ==
+                  MtkSdCommandPending);
         }
         Writes = Host.Writes;
-        CHECK(T70SdUpdateCommand(&Slot, T70_SD_COMMAND_IRQ_READY, Stops[Index]) == Results[Index]);
+        CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, Stops[Index]) == Results[Index]);
         CHECK(Slot.NeedsReset && Host.Writes == Writes);
-        CHECK(T70SdUpdateCommand(&Slot, T70_SD_COMMAND_IRQ_READY, Stops[Index]) == T70SdCommandReady);
-        CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandUnavailable);
+        CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, Stops[Index]) == MtkSdCommandReady);
+        CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandUnavailable);
         CHECK(Host.Writes == Writes);
-        Slot = (T70_SD_COMMAND){0};
+        Slot = (MTK_SD_COMMAND){0};
     }
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandPending);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
     Host.Register[Pins / 4] = UINT32_MAX;
-    CHECK(T70SdUpdateCommand(&Slot, T70_SD_COMMAND_IRQ_READY, T70SdDmaKeepRunning) ==
-          T70SdCommandUnavailable);
+    CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, MtkSdDmaKeepRunning) ==
+          MtkSdCommandUnavailable);
     CHECK(Slot.NeedsReset);
 }
 
@@ -176,59 +176,59 @@ static void
 TestDataAndErrors(void)
 {
     HOST Host = {0};
-    const T70_SD_DMA_IO Io = {&Host, Read, Write, Fence};
-    T70_SD_COMMAND Slot = {0};
-    T70_SD_COMMAND_REQUEST Request = {0x345, 512, 1, 17, T70SdResponseShort, false, false};
+    const MTK_SD_DMA_IO Io = {&Host, Read, Write, Fence};
+    MTK_SD_COMMAND Slot = {0};
+    MTK_SD_COMMAND_REQUEST Request = {0x345, 512, 1, 17, MtkSdResponseShort, false, false};
     unsigned Events;
 
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandPending);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
     CHECK(Host.Register[BlockCount / 4] == 1 && Host.Register[Command / 4] == 0x02000891);
-    CHECK(T70SdUpdateCommand(&Slot, T70_SD_COMMAND_IRQ_READY, T70SdDmaKeepRunning) ==
-          T70SdCommandComplete);
+    CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, MtkSdDmaKeepRunning) ==
+          MtkSdCommandComplete);
     Request.Index = 18;
     Request.Blocks = 65535;
     Request.AutoStop = true;
     for (Events = 2; Events < 8; ++Events) {
         unsigned Reads = Host.Responses;
-        CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandPending);
+        CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
         CHECK(Host.Register[BlockCount / 4] == 65535 && Host.Register[Command / 4] == 0x12001092);
-        Host.Register[Interrupt / 4] = (Events << 8) | T70_SD_DMA_IRQ_CRC;
-        CHECK(T70SdUpdateCommand(&Slot, 0, T70SdDmaKeepRunning) ==
-              ((Events & 2U) != 0 ? T70SdCommandTimeout : T70SdCommandCrcError));
+        Host.Register[Interrupt / 4] = (Events << 8) | MTK_SD_DMA_IRQ_CRC;
+        CHECK(MtkSdUpdateCommand(&Slot, 0, MtkSdDmaKeepRunning) ==
+              ((Events & 2U) != 0 ? MtkSdCommandTimeout : MtkSdCommandCrcError));
         CHECK(Host.Responses == Reads && !Slot.NeedsReset);
-        CHECK(Host.Register[Interrupt / 4] == T70_SD_DMA_IRQ_CRC);
-        CHECK(T70SdUpdateCommand(&Slot, 0, T70SdDmaKeepRunning) == T70SdCommandReady);
+        CHECK(Host.Register[Interrupt / 4] == MTK_SD_DMA_IRQ_CRC);
+        CHECK(MtkSdUpdateCommand(&Slot, 0, MtkSdDmaKeepRunning) == MtkSdCommandReady);
     }
 
     Request.BlockBytes = 4096;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandInvalid);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandInvalid);
     Request.BlockBytes = 512;
     Request.Blocks = 0;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandInvalid);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandInvalid);
     Request.Blocks = 1;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandInvalid);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandInvalid);
     Request.AutoStop = false;
     Request.Index = 64;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandInvalid);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandInvalid);
     Request.Index = 17;
-    Request.Response = (T70_SD_COMMAND_RESPONSE)99;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandInvalid);
-    Request.Response = T70SdResponseNone;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandInvalid);
-    Request.Response = T70SdResponseShort;
+    Request.Response = (MTK_SD_COMMAND_RESPONSE)99;
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandInvalid);
+    Request.Response = MtkSdResponseNone;
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandInvalid);
+    Request.Response = MtkSdResponseShort;
     Host.Register[Status / 4] = UINT32_MAX;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandUnavailable && Slot.NeedsReset);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandUnavailable && Slot.NeedsReset);
     Host.Register[Status / 4] = 0;
-    Slot = (T70_SD_COMMAND){0};
+    Slot = (MTK_SD_COMMAND){0};
     Host.StickInterrupt = true;
-    Host.Register[Interrupt / 4] |= T70_SD_COMMAND_IRQ_READY;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandUnavailable && Slot.NeedsReset);
+    Host.Register[Interrupt / 4] |= MTK_SD_COMMAND_IRQ_READY;
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandUnavailable && Slot.NeedsReset);
     CHECK(Host.Commands == 7);
     Host.StickInterrupt = false;
-    Slot = (T70_SD_COMMAND){0};
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandPending);
+    Slot = (MTK_SD_COMMAND){0};
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
     Host.Register[Interrupt / 4] = UINT32_MAX;
-    CHECK(T70SdUpdateCommand(&Slot, 0, T70SdDmaKeepRunning) == T70SdCommandUnavailable);
+    CHECK(MtkSdUpdateCommand(&Slot, 0, MtkSdDmaKeepRunning) == MtkSdCommandUnavailable);
     CHECK(Slot.NeedsReset);
 }
 
@@ -236,24 +236,24 @@ static void
 TestWriteCommands(void)
 {
     HOST Host = {0};
-    const T70_SD_DMA_IO Io = {&Host, Read, Write, Fence};
-    T70_SD_COMMAND Slot = {0};
-    T70_SD_COMMAND_REQUEST Request = {0x999, 512, 1, 24, T70SdResponseShort, false, true};
+    const MTK_SD_DMA_IO Io = {&Host, Read, Write, Fence};
+    MTK_SD_COMMAND Slot = {0};
+    MTK_SD_COMMAND_REQUEST Request = {0x999, 512, 1, 24, MtkSdResponseShort, false, true};
 
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandPending);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
     CHECK(Host.Register[BlockCount / 4] == 1 && Host.Register[Command / 4] == 0x02002898);
-    CHECK(T70SdUpdateCommand(&Slot, T70_SD_COMMAND_IRQ_READY, T70SdDmaKeepRunning) ==
-          T70SdCommandComplete);
+    CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, MtkSdDmaKeepRunning) ==
+          MtkSdCommandComplete);
     Request.Index = 25;
     Request.Blocks = 2;
     Request.AutoStop = true;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandPending);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
     CHECK(Host.Register[BlockCount / 4] == 2 && Host.Register[Command / 4] == 0x12003099);
-    CHECK(T70SdUpdateCommand(&Slot, T70_SD_COMMAND_IRQ_READY, T70SdDmaKeepRunning) ==
-          T70SdCommandComplete);
+    CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, MtkSdDmaKeepRunning) ==
+          MtkSdCommandComplete);
     Request.Blocks = Request.BlockBytes = 0;
     Request.AutoStop = false;
-    CHECK(T70SdIssueCommand(&Slot, &Io, &Request) == T70SdCommandInvalid);
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandInvalid);
     CHECK(Host.Commands == 2);
 }
 

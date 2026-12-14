@@ -1,0 +1,1890 @@
+{
+ "generated_by": "gen/gen_sensor_tables.py",
+ "source": {
+  "repo": "~/t70-kleaf/git/t70pro-kernel_device_modules-6.12",
+  "branch": "t70pro",
+  "commit": "014b5076c10a10ad11a86656db9df56b19b9007b",
+  "file": "src/common/v1_1/imgsensor_pwr_seq.c",
+  "built_for": "imgsensor_isp6s.ko: common/v1_1/imgsensor_pwr_seq.c and common/v1_1/camera_hw/* (src/BUILD.bazel; isp6s/camera_hw is not built)"
+ },
+ "semantics": {
+  "power_on": "imgsensor_hw_power(): platform_power_sequence (empty for MT6789: only {NULL}) then sensor_power_sequence[<driver name>] in order: set pin to state, then mdelay(delay_ms)",
+  "power_off": "the same list walked backwards; every pin is set to pin_state_off, which is IMGSENSOR_HW_PIN_STATE_LEVEL_0 for these 3-field entries, followed by mdelay(pin_on_delay) (the on-delay, not pin_off_delay)",
+  "gpio_pins": "PDN, RST, AVDD, DVDD, DOVDD, AFVDD are GPIO-switched lines/supply enables in the MAIN, SUB and MAIN2 slots (imgsensor_custom_config: IMGSENSOR_HW_ID_GPIO); camera_hw/gpio/gpio.c: any state above LEVEL_0 (Vol_1800, Vol_2800, Vol_1200, Vol_High) selects the \"1\" pinctrl state, LEVEL_0 (Vol_Low) the \"0\" state: cam<idx>_pnd1/_pnd0 (PDN), cam<idx>_rst1/_rst0 (RST), cam<idx>_ldo_vcama_1/_0 (AVDD), cam<idx>_ldo_vcamd_1/_0 (DVDD), cam<idx>_ldo_vcamio_1/_0 (DOVDD), cam<idx>_ldo_vcamafvdd_1/_0 (AFVDD). The SoC does not set a voltage. A pinctrl state missing from the DT is skipped with only a debug message",
+  "mclk": "camera_hw/mclk/mclk.c: SensorMCLK Vol_High selects pinctrl cam<idx>_mclk_<2mA|4mA|6mA|8mA> by the slot drive current (default MCLK_STATE_ENABLE = 4mA; the HAL may change it with SENSOR_FEATURE_SET_MCLK_DRIVE_CURRENT, state = ISP_DRIVING_xMA + 1); Vol_Low selects cam<idx>_mclk_off. This pin entry only muxes/drives the pad: the clock rate and gate (the sensor's mclk, 24 MHz for all) are set by the HAL through seninf (KDSENINFIOC_X_SET_MCLK_PLL -> seninf_clk_set()). The kernel ID probe (imgsensor_check_is_alive(): power on, SENSOR_FEATURE_CHECK_SENSOR_ID -> get_imgsensor_id(), power off) makes no seninf clock call",
+  "enable_list": "imgsensor_hw_power() refuses sensors not named in the slot enable list (DT cam<idx>_enable_sensor)",
+  "config_table": "imgsensor_mt8781_config is used only when the DT has mtk_custom_project = \"tb8781p2_64\"; otherwise imgsensor_custom_config"
+ },
+ "board_slots": {
+  "MAIN (cam0)": "ov13855_mipi_raw ov13b10main_mipi_raw",
+  "SUB (cam1)": "ov08d10_mipi_raw ov8856_mipi_raw",
+  "MAIN2 (cam2)": "gc6153_mipi_raw gc030a_mipi_raw"
+ },
+ "board_dt": {
+  "file": "effective.dts (dtc of analysis/stock-fdt/effective.dtb)",
+  "enable_lists_match": true,
+  "imgsensor_pinctrl_names": [
+   "default",
+   "cam0_rst0",
+   "cam0_rst1",
+   "cam1_rst0",
+   "cam1_rst1",
+   "cam2_rst0",
+   "cam2_rst1",
+   "cam0_mclk_off",
+   "cam0_mclk_2mA",
+   "cam0_mclk_4mA",
+   "cam0_mclk_6mA",
+   "cam0_mclk_8mA",
+   "cam1_mclk_off",
+   "cam1_mclk_2mA",
+   "cam1_mclk_4mA",
+   "cam1_mclk_6mA",
+   "cam1_mclk_8mA",
+   "cam2_mclk_off",
+   "cam2_mclk_2mA",
+   "cam2_mclk_4mA",
+   "cam2_mclk_6mA",
+   "cam2_mclk_8mA",
+   "cam0_pnd0",
+   "cam0_pnd1",
+   "cam1_pnd0",
+   "cam1_pnd1",
+   "cam0_ldo_vcama_0",
+   "cam0_ldo_vcama_1",
+   "cam0_ldo_vcamio_0",
+   "cam0_ldo_vcamio_1",
+   "cam0_ldo_vcamd_0",
+   "cam0_ldo_vcamd_1",
+   "cam0_ldo_vcamafvdd_0",
+   "cam0_ldo_vcamafvdd_1",
+   "cam1_ldo_vcama_0",
+   "cam1_ldo_vcama_1",
+   "cam1_ldo_vcamio_0",
+   "cam1_ldo_vcamio_1",
+   "cam1_ldo_vcamd_0",
+   "cam1_ldo_vcamd_1",
+   "cam1_ldo_vcamafvdd_0",
+   "cam1_ldo_vcamafvdd_1",
+   "cam2_pnd0",
+   "cam2_pnd1",
+   "cam2_ldo_vcama_0",
+   "cam2_ldo_vcama_1",
+   "cam2_ldo_vcamio_0",
+   "cam2_ldo_vcamio_1",
+   "cam2_ldo_vcamd_0",
+   "cam2_ldo_vcamd_1"
+  ],
+  "note": "per-sequence \"dt_pinctrl\" lists the pinctrl state each step selects in its slot (MCLK at the default 4mA drive) and whether this DT defines it; missing states are skipped by the driver"
+ },
+ "slot_pin_config": {
+  "imgsensor_custom_config": [
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_MAIN",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_0",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AFVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_SUB",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_1",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AFVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_MAIN2",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_2",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AFVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_SUB2",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_3",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_MAIN3",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_4",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_REGULATOR"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_MIPI_SWITCH_EN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_MIPI_SWITCH_SEL",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_SUB3",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_5",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_REGULATOR"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_MAIN4",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_6",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_REGULATOR"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_SUB4",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_7",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_REGULATOR"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_MAIN5",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_7",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_REGULATOR"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_SUB5",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_7",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_REGULATOR"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_MAIN6",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_7",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_REGULATOR"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_SUB6",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_7",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_REGULATOR"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   }
+  ],
+  "imgsensor_mt8781_config": [
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_MAIN",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_0",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AFVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   },
+   {
+    "sensor_idx": "IMGSENSOR_SENSOR_IDX_SUB",
+    "i2c_dev": "IMGSENSOR_I2C_DEV_1",
+    "pins": [
+     {
+      "pin": "IMGSENSOR_HW_PIN_MCLK",
+      "hw": "IMGSENSOR_HW_ID_MCLK"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DOVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_DVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_AFVDD",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_PDN",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     },
+     {
+      "pin": "IMGSENSOR_HW_PIN_RST",
+      "hw": "IMGSENSOR_HW_ID_GPIO"
+     }
+    ]
+   }
+  ]
+ },
+ "sequences": [
+  {
+   "sensor": "ov13b10main_mipi_raw",
+   "macro": "SENSOR_DRVNAME_OV13B10MAIN_MIPI_RAW",
+   "line": 30,
+   "power_on": [
+    {
+     "pin": "SensorMCLK",
+     "pin_enum": "IMGSENSOR_HW_PIN_MCLK",
+     "pin_value": 12,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 32
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 5,
+     "line": 33
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 5,
+     "line": 34
+    },
+    {
+     "pin": "DOVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DOVDD",
+     "pin_value": 8,
+     "state": "Vol_1800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1800",
+     "state_value": 7,
+     "delay_ms": 0,
+     "line": 35
+    },
+    {
+     "pin": "AVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AVDD",
+     "pin_value": 3,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 0,
+     "line": 36
+    },
+    {
+     "pin": "DVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DVDD",
+     "pin_value": 6,
+     "state": "Vol_1200",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1200",
+     "state_value": 3,
+     "delay_ms": 0,
+     "line": 37
+    },
+    {
+     "pin": "AFVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AFVDD",
+     "pin_value": 5,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 5,
+     "line": 38
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 5,
+     "line": 39
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 5,
+     "line": 40
+    }
+   ],
+   "power_off": [
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "AFVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "DVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "AVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "DOVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "SensorMCLK",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    }
+   ],
+   "enabled_on_board": true,
+   "dt_pinctrl": {
+    "MAIN (cam0)": [
+     {
+      "pin": "SensorMCLK",
+      "pinctrl_state": "cam0_mclk_4mA",
+      "in_dt": true,
+      "if_hal_sets_isp_driving_current": {
+       "pinctrl_state": "cam0_mclk_4mA",
+       "in_dt": true
+      }
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam0_pnd0",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam0_rst0",
+      "in_dt": true
+     },
+     {
+      "pin": "DOVDD",
+      "pinctrl_state": "cam0_ldo_vcamio_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AVDD",
+      "pinctrl_state": "cam0_ldo_vcama_1",
+      "in_dt": true
+     },
+     {
+      "pin": "DVDD",
+      "pinctrl_state": "cam0_ldo_vcamd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AFVDD",
+      "pinctrl_state": "cam0_ldo_vcamafvdd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam0_pnd1",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam0_rst1",
+      "in_dt": true
+     }
+    ]
+   }
+  },
+  {
+   "sensor": "ov13855_mipi_raw",
+   "macro": "SENSOR_DRVNAME_OV13855_MIPI_RAW",
+   "line": 47,
+   "power_on": [
+    {
+     "pin": "SensorMCLK",
+     "pin_enum": "IMGSENSOR_HW_PIN_MCLK",
+     "pin_value": 12,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 49
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 50
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 51
+    },
+    {
+     "pin": "DOVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DOVDD",
+     "pin_value": 8,
+     "state": "Vol_1800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1800",
+     "state_value": 7,
+     "delay_ms": 1,
+     "line": 52
+    },
+    {
+     "pin": "AVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AVDD",
+     "pin_value": 3,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 1,
+     "line": 53
+    },
+    {
+     "pin": "DVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DVDD",
+     "pin_value": 6,
+     "state": "Vol_1200",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1200",
+     "state_value": 3,
+     "delay_ms": 5,
+     "line": 54
+    },
+    {
+     "pin": "AFVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AFVDD",
+     "pin_value": 5,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 1,
+     "line": 55
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 1,
+     "line": 56
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 2,
+     "line": 57
+    }
+   ],
+   "power_off": [
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 2
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 1
+    },
+    {
+     "pin": "AFVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 1
+    },
+    {
+     "pin": "DVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "AVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 1
+    },
+    {
+     "pin": "DOVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 1
+    },
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "SensorMCLK",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    }
+   ],
+   "enabled_on_board": true,
+   "dt_pinctrl": {
+    "MAIN (cam0)": [
+     {
+      "pin": "SensorMCLK",
+      "pinctrl_state": "cam0_mclk_4mA",
+      "in_dt": true,
+      "if_hal_sets_isp_driving_current": {
+       "pinctrl_state": "cam0_mclk_4mA",
+       "in_dt": true
+      }
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam0_pnd0",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam0_rst0",
+      "in_dt": true
+     },
+     {
+      "pin": "DOVDD",
+      "pinctrl_state": "cam0_ldo_vcamio_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AVDD",
+      "pinctrl_state": "cam0_ldo_vcama_1",
+      "in_dt": true
+     },
+     {
+      "pin": "DVDD",
+      "pinctrl_state": "cam0_ldo_vcamd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AFVDD",
+      "pinctrl_state": "cam0_ldo_vcamafvdd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam0_pnd1",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam0_rst1",
+      "in_dt": true
+     }
+    ]
+   }
+  },
+  {
+   "sensor": "ov08d10_mipi_raw",
+   "macro": "SENSOR_DRVNAME_OV08D10_MIPI_RAW",
+   "line": 63,
+   "power_on": [
+    {
+     "pin": "SensorMCLK",
+     "pin_enum": "IMGSENSOR_HW_PIN_MCLK",
+     "pin_value": 12,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 65
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 66
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 67
+    },
+    {
+     "pin": "DOVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DOVDD",
+     "pin_value": 8,
+     "state": "Vol_1800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1800",
+     "state_value": 7,
+     "delay_ms": 0,
+     "line": 68
+    },
+    {
+     "pin": "AVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AVDD",
+     "pin_value": 3,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 0,
+     "line": 69
+    },
+    {
+     "pin": "DVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DVDD",
+     "pin_value": 6,
+     "state": "Vol_1200",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1200",
+     "state_value": 3,
+     "delay_ms": 0,
+     "line": 70
+    },
+    {
+     "pin": "AFVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AFVDD",
+     "pin_value": 5,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 2,
+     "line": 71
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 72
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 73
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 5,
+     "line": 74
+    }
+   ],
+   "power_off": [
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "AFVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 2
+    },
+    {
+     "pin": "DVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "AVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "DOVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "SensorMCLK",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    }
+   ],
+   "enabled_on_board": true,
+   "dt_pinctrl": {
+    "SUB (cam1)": [
+     {
+      "pin": "SensorMCLK",
+      "pinctrl_state": "cam1_mclk_4mA",
+      "in_dt": true,
+      "if_hal_sets_isp_driving_current": {
+       "pinctrl_state": "cam1_mclk_8mA",
+       "in_dt": true
+      }
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam1_pnd0",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam1_rst0",
+      "in_dt": true
+     },
+     {
+      "pin": "DOVDD",
+      "pinctrl_state": "cam1_ldo_vcamio_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AVDD",
+      "pinctrl_state": "cam1_ldo_vcama_1",
+      "in_dt": true
+     },
+     {
+      "pin": "DVDD",
+      "pinctrl_state": "cam1_ldo_vcamd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AFVDD",
+      "pinctrl_state": "cam1_ldo_vcamafvdd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam1_pnd0",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam1_pnd1",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam1_rst1",
+      "in_dt": true
+     }
+    ]
+   }
+  },
+  {
+   "sensor": "ov8856_mipi_raw",
+   "macro": "SENSOR_DRVNAME_OV8856_MIPI_RAW",
+   "line": 79,
+   "power_on": [
+    {
+     "pin": "SensorMCLK",
+     "pin_enum": "IMGSENSOR_HW_PIN_MCLK",
+     "pin_value": 12,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 81
+    },
+    {
+     "pin": "DOVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DOVDD",
+     "pin_value": 8,
+     "state": "Vol_1800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1800",
+     "state_value": 7,
+     "delay_ms": 0,
+     "line": 82
+    },
+    {
+     "pin": "AVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AVDD",
+     "pin_value": 3,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 0,
+     "line": 83
+    },
+    {
+     "pin": "DVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DVDD",
+     "pin_value": 6,
+     "state": "Vol_1200",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1200",
+     "state_value": 3,
+     "delay_ms": 0,
+     "line": 84
+    },
+    {
+     "pin": "AFVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AFVDD",
+     "pin_value": 5,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 2,
+     "line": 85
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 86
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 87
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 88
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 5,
+     "line": 89
+    }
+   ],
+   "power_off": [
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "AFVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 2
+    },
+    {
+     "pin": "DVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "AVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "DOVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "SensorMCLK",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    }
+   ],
+   "enabled_on_board": true,
+   "dt_pinctrl": {
+    "SUB (cam1)": [
+     {
+      "pin": "SensorMCLK",
+      "pinctrl_state": "cam1_mclk_4mA",
+      "in_dt": true,
+      "if_hal_sets_isp_driving_current": {
+       "pinctrl_state": "cam1_mclk_8mA",
+       "in_dt": true
+      }
+     },
+     {
+      "pin": "DOVDD",
+      "pinctrl_state": "cam1_ldo_vcamio_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AVDD",
+      "pinctrl_state": "cam1_ldo_vcama_1",
+      "in_dt": true
+     },
+     {
+      "pin": "DVDD",
+      "pinctrl_state": "cam1_ldo_vcamd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AFVDD",
+      "pinctrl_state": "cam1_ldo_vcamafvdd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam1_pnd0",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam1_pnd1",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam1_rst0",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam1_rst1",
+      "in_dt": true
+     }
+    ]
+   }
+  },
+  {
+   "sensor": "gc6153_mipi_raw",
+   "macro": "SENSOR_DRVNAME_GC6153_MIPI_RAW",
+   "line": 95,
+   "power_on": [
+    {
+     "pin": "SensorMCLK",
+     "pin_enum": "IMGSENSOR_HW_PIN_MCLK",
+     "pin_value": 12,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 97
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 98
+    },
+    {
+     "pin": "DOVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DOVDD",
+     "pin_value": 8,
+     "state": "Vol_1800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1800",
+     "state_value": 7,
+     "delay_ms": 0,
+     "line": 99
+    },
+    {
+     "pin": "AVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AVDD",
+     "pin_value": 3,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 0,
+     "line": 100
+    },
+    {
+     "pin": "DVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DVDD",
+     "pin_value": 6,
+     "state": "Vol_1200",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1200",
+     "state_value": 3,
+     "delay_ms": 0,
+     "line": 101
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 102
+    }
+   ],
+   "power_off": [
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "DVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "AVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "DOVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "SensorMCLK",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    }
+   ],
+   "enabled_on_board": true,
+   "dt_pinctrl": {
+    "MAIN2 (cam2)": [
+     {
+      "pin": "SensorMCLK",
+      "pinctrl_state": "cam2_mclk_4mA",
+      "in_dt": true,
+      "if_hal_sets_isp_driving_current": {
+       "pinctrl_state": "cam2_mclk_6mA",
+       "in_dt": true
+      }
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam2_pnd1",
+      "in_dt": true
+     },
+     {
+      "pin": "DOVDD",
+      "pinctrl_state": "cam2_ldo_vcamio_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AVDD",
+      "pinctrl_state": "cam2_ldo_vcama_1",
+      "in_dt": true
+     },
+     {
+      "pin": "DVDD",
+      "pinctrl_state": "cam2_ldo_vcamd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam2_pnd0",
+      "in_dt": true
+     }
+    ]
+   }
+  },
+  {
+   "sensor": "gc05a2f_mipi_raw",
+   "macro": "SENSOR_DRVNAME_GC05A2F_MIPI_RAW",
+   "line": 108,
+   "power_on": [
+    {
+     "pin": "SensorMCLK",
+     "pin_enum": "IMGSENSOR_HW_PIN_MCLK",
+     "pin_value": 12,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 110
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 111
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 112
+    },
+    {
+     "pin": "DOVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DOVDD",
+     "pin_value": 8,
+     "state": "Vol_1800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1800",
+     "state_value": 7,
+     "delay_ms": 0,
+     "line": 113
+    },
+    {
+     "pin": "AVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AVDD",
+     "pin_value": 3,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 0,
+     "line": 114
+    },
+    {
+     "pin": "DVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DVDD",
+     "pin_value": 6,
+     "state": "Vol_1200",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1200",
+     "state_value": 3,
+     "delay_ms": 0,
+     "line": 115
+    },
+    {
+     "pin": "AFVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AFVDD",
+     "pin_value": 5,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 1,
+     "line": 116
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 117
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 5,
+     "line": 118
+    }
+   ],
+   "power_off": [
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "AFVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 1
+    },
+    {
+     "pin": "DVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "AVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "DOVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "SensorMCLK",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    }
+   ],
+   "enabled_on_board": false,
+   "dt_pinctrl": {}
+  },
+  {
+   "sensor": "gc030a_mipi_raw",
+   "macro": "SENSOR_DRVNAME_GC030A_MIPI_RAW",
+   "line": 124,
+   "power_on": [
+    {
+     "pin": "SensorMCLK",
+     "pin_enum": "IMGSENSOR_HW_PIN_MCLK",
+     "pin_value": 12,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 0,
+     "line": 126
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 5,
+     "line": 127
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 5,
+     "line": 128
+    },
+    {
+     "pin": "DOVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DOVDD",
+     "pin_value": 8,
+     "state": "Vol_1800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1800",
+     "state_value": 7,
+     "delay_ms": 0,
+     "line": 129
+    },
+    {
+     "pin": "AVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_AVDD",
+     "pin_value": 3,
+     "state": "Vol_2800",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_2800",
+     "state_value": 10,
+     "delay_ms": 0,
+     "line": 130
+    },
+    {
+     "pin": "DVDD",
+     "pin_enum": "IMGSENSOR_HW_PIN_DVDD",
+     "pin_value": 6,
+     "state": "Vol_1200",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_1200",
+     "state_value": 3,
+     "delay_ms": 0,
+     "line": 131
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 5,
+     "line": 132
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 5,
+     "line": 133
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 5,
+     "line": 134
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_High",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH",
+     "state_value": 12,
+     "delay_ms": 5,
+     "line": 135
+    },
+    {
+     "pin": "PDN",
+     "pin_enum": "IMGSENSOR_HW_PIN_PDN",
+     "pin_value": 1,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 136
+    },
+    {
+     "pin": "RST",
+     "pin_enum": "IMGSENSOR_HW_PIN_RST",
+     "pin_value": 2,
+     "state": "Vol_Low",
+     "state_enum": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "state_value": 0,
+     "delay_ms": 0,
+     "line": 137
+    }
+   ],
+   "power_off": [
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "DVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "AVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "DOVDD",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    },
+    {
+     "pin": "RST",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "PDN",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 5
+    },
+    {
+     "pin": "SensorMCLK",
+     "state": "IMGSENSOR_HW_PIN_STATE_LEVEL_0",
+     "delay_ms": 0
+    }
+   ],
+   "enabled_on_board": true,
+   "dt_pinctrl": {
+    "MAIN2 (cam2)": [
+     {
+      "pin": "SensorMCLK",
+      "pinctrl_state": "cam2_mclk_4mA",
+      "in_dt": true,
+      "if_hal_sets_isp_driving_current": {
+       "pinctrl_state": "cam2_mclk_6mA",
+       "in_dt": true
+      }
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam2_pnd1",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam2_rst1",
+      "in_dt": true
+     },
+     {
+      "pin": "DOVDD",
+      "pinctrl_state": "cam2_ldo_vcamio_1",
+      "in_dt": true
+     },
+     {
+      "pin": "AVDD",
+      "pinctrl_state": "cam2_ldo_vcama_1",
+      "in_dt": true
+     },
+     {
+      "pin": "DVDD",
+      "pinctrl_state": "cam2_ldo_vcamd_1",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam2_pnd0",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam2_rst0",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam2_pnd1",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam2_rst1",
+      "in_dt": true
+     },
+     {
+      "pin": "PDN",
+      "pinctrl_state": "cam2_pnd0",
+      "in_dt": true
+     },
+     {
+      "pin": "RST",
+      "pinctrl_state": "cam2_rst0",
+      "in_dt": true
+     }
+    ]
+   }
+  }
+ ]
+}

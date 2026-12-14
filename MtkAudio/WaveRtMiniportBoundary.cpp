@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "WaveRtMiniportBoundary.h"
 #include <stdint.h>
-T70WaveRtMiniportBoundary::T70WaveRtMiniportBoundary(ULONG P,const T70_WAVERT_MINIPORT_PROVIDER &B)
+MtkWaveRtMiniportBoundary::MtkWaveRtMiniportBoundary(ULONG P,const MTK_WAVERT_MINIPORT_PROVIDER &B)
  :Pin(P),Provider(B),Attempted(false),Initialized(false){}
-NTSTATUS T70WaveRtMiniportBoundary::Init(PUNKNOWN A,PRESOURCELIST R,PPORTWAVERT P){
+NTSTATUS MtkWaveRtMiniportBoundary::Init(PUNKNOWN A,PRESOURCELIST R,PPORTWAVERT P){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!R||!P)return STATUS_INVALID_PARAMETER;
  if(Attempted)return STATUS_INVALID_DEVICE_STATE;
  if(!Provider.Initialize||!Provider.Create)return STATUS_DEVICE_NOT_READY;
@@ -12,7 +12,7 @@ NTSTATUS T70WaveRtMiniportBoundary::Init(PUNKNOWN A,PRESOURCELIST R,PPORTWAVERT 
  if(S==STATUS_SUCCESS)Initialized=true;
  return S==STATUS_SUCCESS?S:(NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S);
 }
-NTSTATUS T70WaveRtMiniportBoundary::NewStream(PMINIPORTWAVERTSTREAM *Out,PPORTWAVERTSTREAM Port,
+NTSTATUS MtkWaveRtMiniportBoundary::NewStream(PMINIPORTWAVERTSTREAM *Out,PPORTWAVERTSTREAM Port,
  ULONG RequestedPin,BOOLEAN Capture,PKSDATAFORMAT Format){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!Out||!Port||!Format)return STATUS_INVALID_PARAMETER;
  if(!Initialized)return STATUS_DEVICE_NOT_READY;

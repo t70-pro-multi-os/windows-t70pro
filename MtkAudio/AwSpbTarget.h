@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AW_SPB_TARGET_H
-#define T70_AW_SPB_TARGET_H
+#ifndef MTK_AW_SPB_TARGET_H
+#define MTK_AW_SPB_TARGET_H
 #include "AwSpb.h"
-typedef struct {WDFIOTARGET Target;uint32_t ActiveUses;} T70_AW_SPB_TARGET_OWNER;
+typedef struct {WDFIOTARGET Target;uint32_t ActiveUses;} MTK_AW_SPB_TARGET_OWNER;
 /* Zero-initialized stable owner, never copied/edited while owned. Explicit
  * caller-assigned WDFDEVICE and resource-hub connection ID only; no discovery.
  * The MtkI2c SPB controller validates the ACPI descriptor during target open.
@@ -17,9 +17,9 @@ typedef struct {WDFIOTARGET Target;uint32_t ActiveUses;} T70_AW_SPB_TARGET_OWNER
  * be provided. This is NOT a concurrent removal/drain service.
  * Parent cleanup must first exclude new calls, finish leases, then Release.
  * Open success establishes an OS connection only, never chip/power readiness. */
-NTSTATUS T70AwSpbTargetAcquire(T70_AW_SPB_TARGET_OWNER *Owner,WDFDEVICE Device,
+NTSTATUS AwSpbTargetAcquire(MTK_AW_SPB_TARGET_OWNER *Owner,WDFDEVICE Device,
  uint64_t ConnectionId,uint64_t Base,uint16_t Address,uint16_t Channel);
-NTSTATUS T70AwSpbTargetBegin(T70_AW_SPB_TARGET_OWNER *Owner);
-NTSTATUS T70AwSpbTargetEnd(T70_AW_SPB_TARGET_OWNER *Owner);
-NTSTATUS T70AwSpbTargetRelease(T70_AW_SPB_TARGET_OWNER *Owner);
+NTSTATUS AwSpbTargetBegin(MTK_AW_SPB_TARGET_OWNER *Owner);
+NTSTATUS AwSpbTargetEnd(MTK_AW_SPB_TARGET_OWNER *Owner);
+NTSTATUS AwSpbTargetRelease(MTK_AW_SPB_TARGET_OWNER *Owner);
 #endif

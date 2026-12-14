@@ -147,11 +147,84 @@ public:
     explicit MTK_DISPLAY_GUARD(PKMUTEX mutex) : m_Mutex(mutex), Acquired(false) {
         Acquired = KeWaitForSingleObject(m_Mutex,Executive,KernelMode,FALSE,NULL) == STATUS_SUCCESS;
     }
-    ~MTK_DISPLAY_GUARD() { if (Acquired) KeReleaseMutex(m_Mutex,FALSE); }
+    void Release() {
+        if (Acquired) { KeReleaseMutex(m_Mutex,FALSE); Acquired = false; }
+    }
+    ~MTK_DISPLAY_GUARD() { Release(); }
     MTK_DISPLAY_GUARD(const MTK_DISPLAY_GUARD&) = delete;
     MTK_DISPLAY_GUARD& operator=(const MTK_DISPLAY_GUARD&) = delete;
 };
 class BASIC_DISPLAY_DRIVER;
+
+// Start diagnostic record: REG_BINARY value MtkDisplayStart under the
+// MtkDisplay service key (RTL_REGISTRY_SERVICES), written by every
+// StartDevice return. Little-endian, 108 bytes:
+//   0x00 Version (1)      0x04 Size              0x08 Step (MTK_START_*)
+//   0x0c Status (returned by StartDevice)
+//   0x10 CheckStep (MTK_CHECK_*, last CheckHardware)  0x14 CheckStatus
+//   0x18 PostWidth  0x1c PostHeight  0x20 PostPitch  0x24 PostColorFormat
+//   0x28 PostPhysicAddress (64-bit)  0x30 PostTargetId  0x34 PostAcpiId
+//   0x38 Dfbi: raw 48-byte MTK_FB_HANDOFF from the last DFBI evaluation
+//        (Ready 0x38, Revision 0x3c, Base 0x40, RegionSize 0x48, Width 0x50,
+//         Height 0x54, Pitch 0x58, Format 0x5c, Reserved 0x60)
+//   0x68 Starts
+// The Post fields are the DXGK_DISPLAY_INFORMATION as returned by
+// DxgkCbAcquirePostDisplayOwnership, before TargetId/ColorFormat are
+// normalized; they are zero when StartDevice stopped before that call.
+// CheckStep, CheckStatus and Dfbi are zero when CheckHardware did not run.
+enum MTK_START_STEP : ULONG {
+    MTK_START_BUSY = 1,            // present mutex not acquired
+    MTK_START_PARAMETERS = 2,      // invalid parameters or already started
+    MTK_START_DEVICE_INFO = 3,     // DxgkCbGetDeviceInformation failed
+    MTK_START_CHECK_FIRST = 4,     // CheckHardware before the POST query failed
+    MTK_START_ACQUIRE_POST = 5,    // DxgkCbAcquirePostDisplayOwnership failed
+    MTK_START_CHECK_SECOND = 6,    // CheckHardware after the POST query failed
+    MTK_START_HANDOFF_CHANGED = 7, // DFBI differs between the two reads
+    MTK_START_POST_MISMATCH = 8,   // POST information does not match DFBI
+    MTK_START_MAP = 9,             // framebuffer mapping failed
+    MTK_START_CLEAR = 10,          // framebuffer clear failed
+    MTK_START_DONE = 0xff
+};
+enum MTK_CHECK_STEP : ULONG {
+    MTK_CHECK_HID_EVAL = 1,        // _HID evaluation failed
+    MTK_CHECK_HID_CONTENT = 2,     // _HID output is not HANA678C
+    MTK_CHECK_DFBI_EVAL = 3,       // DFBI evaluation failed
+    MTK_CHECK_DFBI_BUFFER = 4,     // DFBI output is not a 48-byte buffer
+    MTK_CHECK_HANDOFF = 5,         // DFBI contents failed validation
+    MTK_CHECK_DONE = 0xff
+};
+#pragma pack(push,1)
+struct MTK_DISPLAY_START_RECORD {
+    ULONG Version, Size, Step;
+    LONG Status;
+    ULONG CheckStep;
+    LONG CheckStatus;
+    ULONG PostWidth, PostHeight, PostPitch, PostColorFormat;
+    ULONGLONG PostPhysicAddress;
+    ULONG PostTargetId, PostAcpiId;
+    MTK_FB_HANDOFF Dfbi;
+    ULONG Starts;
+};
+#pragma pack(pop)
+static_assert(sizeof(MTK_DISPLAY_START_RECORD) == 108, "start record layout");
+#define MTK_DISPLAY_START_RECORD_VERSION 1
+
+enum MTK_DISPLAY_EVENT : ULONG { MTK_ADAPTER = 1, MTK_CHILD, MTK_VISIBILITY };
+// Little-endian MtkDisplayPower. A slot with Sequence zero has not been used.
+// Step uses MTK_START_* for the D0 checks and is zero if no check ran.
+struct MTK_DISPLAY_POWER_ENTRY {
+    ULONG Version, Sequence, Event, Requested, Action, Adapter, Monitor, Flags;
+    LONG ResumeStatus;
+    ULONG Step, CheckStep;
+    LONG CheckStatus, PostStatus;
+    ULONG PostWidth, PostHeight, PostPitch;
+    ULONGLONG PostBase;
+    ULONG DfbiWidth, DfbiHeight, DfbiPitch, PostFormat;
+    ULONGLONG DfbiBase;
+    ULONG Presents, Deferred, Dropped, Restored;
+};
+static_assert(sizeof(MTK_DISPLAY_POWER_ENTRY) == 112, "power entry layout");
+struct MTK_DISPLAY_POWER_LOG { MTK_DISPLAY_POWER_ENTRY Entries[8]; };
 
 class BDD_HWBLT
 {
@@ -163,7 +236,8 @@ public:
     ~BDD_HWBLT();
 
     void Initialize(_In_ BASIC_DISPLAY_DRIVER* DevExt, _In_ UINT IdSrc) { m_DevExt = DevExt; m_SourceId = IdSrc; }
-    NTSTATUS ExecutePresentDisplayOnly(_In_ BYTE*             DstAddr,
+    NTSTATUS ExecutePresentDisplayOnly(_In_opt_ BYTE*         DstAddr,
+                                       _In_opt_ BYTE*         Shadow,
                                        _In_ UINT              DstBitPerPixel,
                                        _In_ BYTE*             SrcAddr,
                                        _In_ UINT              SrcBytesPerPixel,
@@ -212,7 +286,31 @@ private:
     KMUTEX m_PresentMutex;
     volatile LONG m_PowerTransition;
     NTSTATUS m_LastResumeStatus;
-    NTSTATUS ReacquireFrameBuffer(BOOLEAN MapBuffer);
+    // Tightly packed, in physical display orientation. Only the passive-level
+    // path touches this allocation, never the crash display callbacks.
+    BYTE* m_Shadow;
+    BOOLEAN m_ShadowValid;
+    BOOLEAN m_PathBound;
+    ULONG m_Deferred, m_Dropped, m_Restored, m_Presents;
+    VOID FreeShadow();
+    VOID RestoreVisibleFrame();
+    // Start diagnostics: last CheckHardware step/status and raw DFBI.
+    ULONG m_CheckStep;
+    NTSTATUS m_CheckStatus;
+    MTK_FB_HANDOFF m_LastDfbi;
+    ULONG m_Starts;
+    ULONG m_PowerSequence;
+    MTK_DISPLAY_POWER_LOG m_PowerLog;
+    VOID WritePowerRecord(MTK_DISPLAY_GUARD& Guard, MTK_DISPLAY_POWER_ENTRY& Entry);
+    NTSTATUS ReacquireFrameBuffer(BOOLEAN MapBuffer, MTK_DISPLAY_POWER_ENTRY& Entry);
+    NTSTATUS CheckResult(ULONG Step, NTSTATUS Status) { m_CheckStep = Step; m_CheckStatus = Status; return Status; }
+    NTSTATUS StartDeviceGuarded(_In_ DXGK_START_INFO* pDxgkStartInfo,
+                                _In_ DXGKRNL_INTERFACE* pDxgkInterface,
+                                _Out_ ULONG* pNumberOfViews,
+                                _Out_ ULONG* pNumberOfChildren,
+                                _Out_ ULONG* pStep,
+                                _Out_ DXGK_DISPLAY_INFORMATION* pPost);
+    VOID WriteStartRecord(ULONG Step, NTSTATUS Status, const DXGK_DISPLAY_INFORMATION* pPost);
 
 public:
     BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceObject);

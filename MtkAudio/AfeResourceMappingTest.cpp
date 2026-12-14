@@ -18,8 +18,8 @@ public:ULONG Refs=1,Count=2;bool NullRaw=false,NullTranslated=false;unsigned Rea
  PCM_PARTIAL_RESOURCE_DESCRIPTOR FindUntranslatedEntry(CM_RESOURCE_TYPE T,ULONG I)override{C(T==CmResourceTypeMemory&&I==1&&Refs==2);Reads++;return NullRaw?nullptr:&Raw[I];}
  PCM_PARTIAL_RESOURCE_DESCRIPTOR FindTranslatedEntry(CM_RESOURCE_TYPE T,ULONG I)override{C(T==CmResourceTypeMemory&&I==1&&Refs==2);Reads++;return NullTranslated?nullptr:&Translated[I];}
 };
-class Mini:public T70WaveRtMiniportBoundary{
-public:Mini(const T70_WAVERT_MINIPORT_PROVIDER &P):T70WaveRtMiniportBoundary(0,P){}
+class Mini:public MtkWaveRtMiniportBoundary{
+public:Mini(const MTK_WAVERT_MINIPORT_PROVIDER &P):MtkWaveRtMiniportBoundary(0,P){}
  NTSTATUS QueryInterface(const GUID &,void **)override{return STATUS_NOT_SUPPORTED;}
  ULONG AddRef()override{return 1;}ULONG Release()override{return 1;}
  NTSTATUS GetDescription(PPCFILTER_DESCRIPTOR *)override{return STATUS_NOT_SUPPORTED;}
@@ -30,7 +30,7 @@ static NTSTATUS NoStream(void *,PPORTWAVERTSTREAM,ULONG,PKSDATAFORMAT,PMINIPORTW
 int main(){
  unsigned char PortObject=0;PPORTWAVERT Port=(PPORTWAVERT)&PortObject;
  for(unsigned Case=0;Case<15;Case++){
-  Resources R;T70_AFE_RESOURCE_MAPPING O={};O.MemoryIndex=1;Maps=Unmaps=0;FailMap=Case==12;
+  Resources R;MTK_AFE_RESOURCE_MAPPING O={};O.MemoryIndex=1;Maps=Unmaps=0;FailMap=Case==12;
   if(Case==0)R.Count=1;
   if(Case==1)R.NullRaw=true;if(Case==2)R.NullTranslated=true;
   if(Case==3)R.Raw[1].u.Memory.Start.QuadPart++;
@@ -42,7 +42,7 @@ int main(){
   if(Case==9)R.Raw[1].Flags=1;
   if(Case==10)R.Translated[1].Flags=1;
   if(Case==11)O.Afe.Mapping.Length=1;
-  T70_WAVERT_MINIPORT_PROVIDER P={&O,T70AfeResourceMappingInitialize,NoStream};Mini M(P);
+  MTK_WAVERT_MINIPORT_PROVIDER P={&O,MtkAfeResourceMappingInitialize,NoStream};Mini M(P);
   NTSTATUS S=M.Init(nullptr,&R,Port);
   if(Case<=12){C(!NT_SUCCESS(S)&&!O.Resources&&R.Refs==1&&Maps==(Case==12?1u:0u)&&!Unmaps);}
   else{
@@ -50,25 +50,25 @@ int main(){
    C(M.Init(nullptr,&R,Port)==STATUS_INVALID_DEVICE_STATE&&Maps==1);
    PMINIPORTWAVERTSTREAM Stream=(PMINIPORTWAVERTSTREAM)(uintptr_t)0x55;KSDATAFORMAT Format={};
    C(M.NewStream(&Stream,(PPORTWAVERTSTREAM)&PortObject,0,0,&Format)==STATUS_DEVICE_NOT_READY&&Stream==(PMINIPORTWAVERTSTREAM)(uintptr_t)0x55);
-   Irql=2;C(T70AfeResourceMappingRelease(&O)==STATUS_INVALID_PARAMETER&&O.Resources==&R&&R.Refs==2&&!Unmaps);Irql=0;
-   C(T70AfeMappingBegin(&O.Afe)==0);
-   C(T70AfeResourceMappingRelease(&O)==STATUS_INVALID_DEVICE_STATE&&O.Resources==&R&&R.Refs==2&&!Unmaps);
-   C(T70AfeMappingEnd(&O.Afe)==0);
-   C(T70AfeResourceMappingRelease(&O)==0&&!O.Resources&&R.Refs==1&&Unmaps==1);
-   C(T70AfeResourceMappingRelease(&O)==0&&Unmaps==1);
+   Irql=2;C(MtkAfeResourceMappingRelease(&O)==STATUS_INVALID_PARAMETER&&O.Resources==&R&&R.Refs==2&&!Unmaps);Irql=0;
+   C(MtkAfeMappingBegin(&O.Afe)==0);
+   C(MtkAfeResourceMappingRelease(&O)==STATUS_INVALID_DEVICE_STATE&&O.Resources==&R&&R.Refs==2&&!Unmaps);
+   C(MtkAfeMappingEnd(&O.Afe)==0);
+   C(MtkAfeResourceMappingRelease(&O)==0&&!O.Resources&&R.Refs==1&&Unmaps==1);
+   C(MtkAfeResourceMappingRelease(&O)==0&&Unmaps==1);
   }
   if(Case==12){
    Maps=Unmaps=0;FailMap=false;
-   C(T70AfeResourceMappingInitialize(&O,nullptr,&R,Port)==0&&R.Refs==2&&Maps==1);
-   C(T70AfeResourceMappingRelease(&O)==0&&R.Refs==1&&Unmaps==1);
+   C(MtkAfeResourceMappingInitialize(&O,nullptr,&R,Port)==0&&R.Refs==2&&Maps==1);
+   C(MtkAfeResourceMappingRelease(&O)==0&&R.Refs==1&&Unmaps==1);
   }
-  if(Case==11)C(T70AfeResourceMappingRelease(&O)==STATUS_INVALID_DEVICE_STATE&&O.Afe.Mapping.Length==1);
+  if(Case==11)C(MtkAfeResourceMappingRelease(&O)==STATUS_INVALID_DEVICE_STATE&&O.Afe.Mapping.Length==1);
  }
- Resources R;T70_AFE_RESOURCE_MAPPING O={};O.MemoryIndex=1;Maps=0;FailMap=false;
- Irql=2;C(T70AfeResourceMappingInitialize(&O,nullptr,&R,Port)==STATUS_INVALID_PARAMETER&&R.Refs==1&&!Maps);Irql=0;
- C(T70AfeResourceMappingInitialize(nullptr,nullptr,&R,Port)==STATUS_INVALID_PARAMETER);
- C(T70AfeResourceMappingInitialize(&O,nullptr,nullptr,Port)==STATUS_INVALID_PARAMETER);
- C(T70AfeResourceMappingInitialize(&O,nullptr,&R,nullptr)==STATUS_INVALID_PARAMETER);
- C(T70AfeResourceMappingRelease(nullptr)==STATUS_INVALID_PARAMETER);
+ Resources R;MTK_AFE_RESOURCE_MAPPING O={};O.MemoryIndex=1;Maps=0;FailMap=false;
+ Irql=2;C(MtkAfeResourceMappingInitialize(&O,nullptr,&R,Port)==STATUS_INVALID_PARAMETER&&R.Refs==1&&!Maps);Irql=0;
+ C(MtkAfeResourceMappingInitialize(nullptr,nullptr,&R,Port)==STATUS_INVALID_PARAMETER);
+ C(MtkAfeResourceMappingInitialize(&O,nullptr,nullptr,Port)==STATUS_INVALID_PARAMETER);
+ C(MtkAfeResourceMappingInitialize(&O,nullptr,&R,nullptr)==STATUS_INVALID_PARAMETER);
+ C(MtkAfeResourceMappingRelease(nullptr)==STATUS_INVALID_PARAMETER);
  printf("AFE startup resource mapping: %u checks; fake map only\n",Checks);
 }

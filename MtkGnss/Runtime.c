@@ -12,3 +12,5 @@ void *memset(void *To,int Value,size_t Bytes) {
   RtlFillMemory(To,Bytes,(unsigned char)Value);
   return To;
 }
+/* Floating point without the CRT: the compiler references _fltused. */
+int _fltused = 0x9875;

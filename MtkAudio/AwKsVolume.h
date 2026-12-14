@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AW_KS_VOLUME_H
-#define T70_AW_KS_VOLUME_H
+#ifndef MTK_AW_KS_VOLUME_H
+#define MTK_AW_KS_VOLUME_H
 #include "AwSpbResources.h"
 /* Project adapter, NOT a registered topology property handler. Explicit owner
  * must already bind channel0/1 to verified board targets. PASSIVE, entire calls
@@ -18,14 +18,14 @@
  * GET supports individual channels only: no invented aggregate for unequal
  * values. Noncanonical/out-of-profile register values fail without output.
  * No state is cached or retained. BasicSupport/property registration is absent. */
-typedef struct { uint32_t ValidMask; int32_t Level[2]; } T70_AW_KS_LEVELS;
+typedef struct { uint32_t ValidMask; int32_t Level[2]; } MTK_AW_KS_LEVELS;
 typedef struct {
  NTSTATUS Status;
  uint32_t AttemptedMask,CompletedMask,FailedChannel;
- T70_AW_SPB_VOLUME_RESULT Channel[2];
-} T70_AW_KS_VOLUME_RESULT;
-T70_AW_KS_VOLUME_RESULT T70AwKsVolumeSet(T70_AW_SPB_RESOURCES *,const void *,size_t,
- uint16_t Profile,int32_t Channel,int32_t Level,T70_AW_KS_LEVELS *Applied);
-NTSTATUS T70AwKsVolumeGet(T70_AW_SPB_RESOURCES *,const void *,size_t,
+ MTK_AW_SPB_VOLUME_RESULT Channel[2];
+} MTK_AW_KS_VOLUME_RESULT;
+MTK_AW_KS_VOLUME_RESULT AwKsVolumeSet(MTK_AW_SPB_RESOURCES *,const void *,size_t,
+ uint16_t Profile,int32_t Channel,int32_t Level,MTK_AW_KS_LEVELS *Applied);
+NTSTATUS AwKsVolumeGet(MTK_AW_SPB_RESOURCES *,const void *,size_t,
  uint16_t Profile,uint32_t Channel,int32_t *Level);
 #endif

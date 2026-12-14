@@ -18,8 +18,8 @@ drives += ["-drive",f"if=none,format=raw,id=boot,file={boot},readonly=on"]
 if name=="service":
     for disk in ("transfer","scratch"):
         drives += ["-drive",f"if=none,format=raw,id={disk},file={WORK}/{disk}.img",
-                   "-device",f"nvme,drive={disk},serial=T70{disk.upper()}"]
-    drives += ["-device","nvme,drive=boot,serial=T70BOOT,bootindex=1"]
+                   "-device",f"nvme,drive={disk},serial=WOA{disk.upper()}"]
+    drives += ["-device","nvme,drive=boot,serial=WOABOOT,bootindex=1"]
 else:
     drives += ["-device","usb-storage,drive=boot,port=2,removable=on,bootindex=1"]
 if name in ("full-target","full-matched"):
@@ -27,8 +27,8 @@ if name in ("full-target","full-matched"):
     with disk.open("xb") as stream:
         stream.truncate(64*1024**3)
     drives += ["-drive",f"if=none,format=raw,id=target,file={disk}",
-               "-device","nvme,drive=target,serial=T70VIRTUALTARGET"]
-socket = f"/tmp/t70-{WORK.name.split('.')[-1]}-{name}.qmp"
+               "-device","nvme,drive=target,serial=WOAVIRTUALTARGET"]
+socket = f"/tmp/woa-{WORK.name.split('.')[-1]}-{name}.qmp"
 command=["qemu-system-aarch64",
         "-M","virt,gic-version=3,acpi=on","-accel","tcg,thread=multi","-cpu","cortex-a76",
         "-m","4096","-smp","4","-nodefaults","-nic","none","-display","none","-rtc","base=localtime",

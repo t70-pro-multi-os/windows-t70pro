@@ -4,14 +4,14 @@
 #define RESHUB_USE_HELPER_ROUTINES
 #include <reshub.h>
 
-static NTSTATUS Check(const T70_AW_SPB_TARGET_OWNER *O){
+static NTSTATUS Check(const MTK_AW_SPB_TARGET_OWNER *O){
  if(!O)return STATUS_INVALID_PARAMETER;
  return KeGetCurrentIrql()==PASSIVE_LEVEL?STATUS_SUCCESS:STATUS_INVALID_DEVICE_STATE;
 }
-NTSTATUS T70AwSpbTargetAcquire(T70_AW_SPB_TARGET_OWNER *O,WDFDEVICE Device,
+NTSTATUS AwSpbTargetAcquire(MTK_AW_SPB_TARGET_OWNER *O,WDFDEVICE Device,
  uint64_t Id,uint64_t Base,uint16_t Address,uint16_t Channel){
  NTSTATUS S=Check(O);if(!NT_SUCCESS(S))return S;
- if(!Device||!T70AwBoardTupleValid(Base,Address,Channel))return STATUS_INVALID_PARAMETER;
+ if(!Device||!AwBoardTupleValid(Base,Address,Channel))return STATUS_INVALID_PARAMETER;
  if(O->Target||O->ActiveUses)return STATUS_INVALID_DEVICE_STATE;
  WCHAR Buffer[RESOURCE_HUB_PATH_SIZE/sizeof(WCHAR)];
  UNICODE_STRING Path={0,sizeof(Buffer),Buffer};
@@ -29,17 +29,17 @@ NTSTATUS T70AwSpbTargetAcquire(T70_AW_SPB_TARGET_OWNER *O,WDFDEVICE Device,
   * its TargetConnect callback validates the ACPI descriptor. */
  O->Target=Target;return STATUS_SUCCESS;
 }
-NTSTATUS T70AwSpbTargetBegin(T70_AW_SPB_TARGET_OWNER *O){
+NTSTATUS AwSpbTargetBegin(MTK_AW_SPB_TARGET_OWNER *O){
  NTSTATUS S=Check(O);if(!NT_SUCCESS(S))return S;
  if(!O->Target||O->ActiveUses==UINT32_MAX)return STATUS_INVALID_DEVICE_STATE;
  ++O->ActiveUses;return STATUS_SUCCESS;
 }
-NTSTATUS T70AwSpbTargetEnd(T70_AW_SPB_TARGET_OWNER *O){
+NTSTATUS AwSpbTargetEnd(MTK_AW_SPB_TARGET_OWNER *O){
  NTSTATUS S=Check(O);if(!NT_SUCCESS(S))return S;
  if(!O->Target||!O->ActiveUses)return STATUS_INVALID_DEVICE_STATE;
  --O->ActiveUses;return STATUS_SUCCESS;
 }
-NTSTATUS T70AwSpbTargetRelease(T70_AW_SPB_TARGET_OWNER *O){
+NTSTATUS AwSpbTargetRelease(MTK_AW_SPB_TARGET_OWNER *O){
  NTSTATUS S=Check(O);if(!NT_SUCCESS(S))return S;
  if(O->ActiveUses)return STATUS_INVALID_DEVICE_STATE;
  if(!O->Target)return STATUS_SUCCESS;

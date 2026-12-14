@@ -7,9 +7,9 @@ HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[2]
 PROJECT=ROOT.parent
 MESA=PROJECT/"mesa"
-BUILD=MESA/"build-t70pro-shader"
+BUILD=MESA/"build-woa-shader"
 VKD3D=PROJECT/"vkd3d"
-VBUILD=VKD3D/"build-t70pro-shader"
+VBUILD=VKD3D/"build-woa-shader"
 OUT=ROOT/"Build/MaliShader"
 GENXML=MESA/"src/panfrost/genxml"
 FRAMEBUFFER_MESA_SOURCES=(
@@ -59,7 +59,7 @@ def provenance():
         revision=run(["git","-C",path,"rev-parse","HEAD"],capture_output=True,text=True).stdout.strip()
         if revision!=expected:raise RuntimeError(name+" source revision differs from qualified input")
         commits[name]=revision
-    generated=VKD3D/"build-t70pro-shader/generated-inputs.json"
+    generated=VKD3D/"build-woa-shader/generated-inputs.json"
     gd=json.loads(generated.read_text())
     if any(digest(VKD3D/name)!=value for name,value in gd["release_generated_input_sha256"].items()):
         raise RuntimeError("vkd3d generated release input changed")
@@ -111,7 +111,7 @@ def host_dependencies(env):
     run(["gmake","-j6","libvkd3d-shader.la"],cwd=VBUILD,env=venv)
 def main():
     if "--locked" not in sys.argv:
-        run([ROOT/"Resources/Scripts/with-build-lock","T70Pro",
+        run([ROOT/"Resources/Scripts/with-build-lock","MT6789",
              "Compile and execute DXBC to G57 shader pipeline","--",sys.executable,__file__,"--locked"])
         return
     if shutil.disk_usage(PROJECT).free<40*1024**3:raise RuntimeError("Less than 40 GiB free")
@@ -139,7 +139,7 @@ def main():
         obj=OUT/(Path(name).name+".o")
         source_flags=flags if source.suffix!=".cpp" else [f for f in flags if not f.startswith("-std=")]+["-std=c++17"]
         source_flags=[*source_flags,"-I"+str(generated_headers),*extra_flags]
-        if name=="ShaderCompiler.c":source_flags=[*source_flags,"-DT70_SHADER_TESTS"]
+        if name=="ShaderCompiler.c":source_flags=[*source_flags,"-DMTK_SHADER_TESTS"]
         run([compiler,*source_flags,"-c",source,"-o",obj],cwd=BUILD,env=env)
         objects.append(obj)
     libraries=sorted(BUILD.rglob("*.a"))
@@ -164,7 +164,7 @@ def main():
     token_threads=re.search(r"DDI threaded pipelines: (\d+)",result.stdout)
     if not token_threads:raise RuntimeError("Threaded DDI token summary missing")
     layout=OUT/"MaliShaderLayoutTests"
-    run([compiler,*flags,"-DT70_LAYOUT_NATIVE",HERE/"ShaderBitfieldTests.c","-o",layout],cwd=BUILD,env=env)
+    run([compiler,*flags,"-DMTK_LAYOUT_NATIVE",HERE/"ShaderBitfieldTests.c","-o",layout],cwd=BUILD,env=env)
     lr=run([layout],env=env,capture_output=True,text=True);print(lr.stdout,end="")
     lm=re.search(r"shader layouts: (\d+) checks passed",lr.stdout)
     if not lm:raise RuntimeError("Layout test summary missing")

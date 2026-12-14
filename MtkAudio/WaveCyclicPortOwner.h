@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVECYCLIC_PORT_OWNER_H
-#define T70_WAVECYCLIC_PORT_OWNER_H
+#ifndef MTK_WAVECYCLIC_PORT_OWNER_H
+#define MTK_WAVECYCLIC_PORT_OWNER_H
 #include "WaveCyclicMiniport.h"
-struct T70_WAVECYCLIC_PORT_OWNER {
- T70WaveCyclicMiniport *Miniport;
+struct MTK_WAVECYCLIC_PORT_OWNER {
+ MtkWaveCyclicMiniport *Miniport;
  PPORT Port;
  NTSTATUS InitStatus,CleanupStatus;
  bool Attempted,Initialized;
@@ -25,14 +25,14 @@ struct T70_WAVECYCLIC_PORT_OWNER {
  * Close breaks the miniport-to-port reference before releasing local port then
  * miniport. Explicit Publish/Withdraw owns registration; raw pointer exports
  * remain forbidden. */
-NTSTATUS T70WaveCyclicPortOpen(T70_WAVECYCLIC_PORT_OWNER *,PDEVICE_OBJECT,PIRP,
+NTSTATUS MtkWaveCyclicPortOpen(MTK_WAVECYCLIC_PORT_OWNER *,PDEVICE_OBJECT,PIRP,
  PUNKNOWN Parent,PUNKNOWN Adapter,PRESOURCELIST,
- const T70_WAVECYCLIC_MINIPORT_PROVIDER &,NTSTATUS (*Confirm)(void *),void *);
-NTSTATUS T70WaveCyclicPortClose(T70_WAVECYCLIC_PORT_OWNER *,NTSTATUS (*Confirm)(void *),void *);
+ const MTK_WAVECYCLIC_MINIPORT_PROVIDER &,NTSTATUS (*Confirm)(void *),void *);
+NTSTATUS MtkWaveCyclicPortClose(MTK_WAVECYCLIC_PORT_OWNER *,NTSTATUS (*Confirm)(void *),void *);
 /* Explicit final publication after board/IRQ/provider admission. This registers
  * one KS wave filter, not a complete topology/render endpoint. Serialized with
  * NewStream admission and removal. Name is driver-static for device lifetime.
  * Withdraw removes discoverability only; existing streams still need rundown. */
-NTSTATUS T70WaveCyclicPortPublish(T70_WAVECYCLIC_PORT_OWNER *,PDEVICE_OBJECT);
-NTSTATUS T70WaveCyclicPortWithdraw(T70_WAVECYCLIC_PORT_OWNER *);
+NTSTATUS MtkWaveCyclicPortPublish(MTK_WAVECYCLIC_PORT_OWNER *,PDEVICE_OBJECT);
+NTSTATUS MtkWaveCyclicPortWithdraw(MTK_WAVECYCLIC_PORT_OWNER *);
 #endif

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_IRQ_FIELDS_H
-#define T70_AFE_IRQ_FIELDS_H
+#ifndef MTK_AFE_IRQ_FIELDS_H
+#define MTK_AFE_IRQ_FIELDS_H
 #include "AfeIrqCount.h"
 #include "AfeFormatUpdate.h"
-typedef struct {uint32_t Id,CountOffset,CountShift,CountMask,RateOffset,RateShift,RateMask;} T70_AFE_IRQ_DESCRIPTOR;
-typedef enum {T70AfeIrqFieldsInvalid,T70AfeIrqFieldsReadFailed,T70AfeIrqFieldsWriteFailed,T70AfeIrqFieldsCompleted} T70_AFE_IRQ_FIELDS_CODE;
-typedef struct {T70_AFE_IRQ_FIELDS_CODE Code;int32_t TransportStatus;uint32_t FailedField,ReadsAttempted,WritesAttempted,WritesCompleted;} T70_AFE_IRQ_FIELDS_RESULT;
+typedef struct {uint32_t Id,CountOffset,CountShift,CountMask,RateOffset,RateShift,RateMask;} MTK_AFE_IRQ_DESCRIPTOR;
+typedef enum {MtkAfeIrqFieldsInvalid,MtkAfeIrqFieldsReadFailed,MtkAfeIrqFieldsWriteFailed,MtkAfeIrqFieldsCompleted} MTK_AFE_IRQ_FIELDS_CODE;
+typedef struct {MTK_AFE_IRQ_FIELDS_CODE Code;int32_t TransportStatus;uint32_t FailedField,ReadsAttempted,WritesAttempted,WritesCompleted;} MTK_AFE_IRQ_FIELDS_RESULT;
 /* Exact stock descriptor whitelist, not an IRQ allocator/ownership proof.
  * Caller must own the assigned IRQ and serialize shared-register RMWs across
  * ALL users, with quiescent DMA and valid ordered provider access. This call
@@ -16,6 +16,6 @@ typedef struct {T70_AFE_IRQ_FIELDS_CODE Code;int32_t TransportStatus;uint32_t Fa
  * may have applied, completed writes remain. No rollback/retry/readback claim.
  * Inputs immutable, context alive/serialized, no retained pointers/allocation.
  * Invalid snapshot/descriptor/callback causes zero I/O. */
-T70_AFE_IRQ_FIELDS_RESULT T70AfeDl1UpdateIrqFields(const T70_AFE_PREPARED *Prepared,
- const T70_AFE_IRQ_DESCRIPTOR *Descriptor,const T70_AFE_FORMAT_IO *Io);
+MTK_AFE_IRQ_FIELDS_RESULT MtkAfeDl1UpdateIrqFields(const MTK_AFE_PREPARED *Prepared,
+ const MTK_AFE_IRQ_DESCRIPTOR *Descriptor,const MTK_AFE_FORMAT_IO *Io);
 #endif

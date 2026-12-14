@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "WaveRtDmaOwner.h"
 #include <stddef.h>
-NTSTATUS T70WaveRtDmaRelease(T70_WAVERT_DMA_OWNER *O){
+NTSTATUS MtkWaveRtDmaRelease(MTK_WAVERT_DMA_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->ActiveUses)return STATUS_INVALID_DEVICE_STATE;
  if(!O->LeaseHeld){
@@ -14,11 +14,11 @@ NTSTATUS T70WaveRtDmaRelease(T70_WAVERT_DMA_OWNER *O){
   O->Free(O->Adapter,O->View.Bytes,O->Logical,O->View.Cpu,TRUE);
   O->Mapped=false;
  }
- NTSTATUS S=T70WaveRtMdlEnd(O->Backing);
+ NTSTATUS S=MtkWaveRtMdlEnd(O->Backing);
  if(!NT_SUCCESS(S))return S; // Logical mapping removed; MDL lease still retained.
  *O={};return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveRtDmaAcquire(T70_WAVERT_DMA_OWNER *O,T70_WAVERT_MDL_OWNER *B,PDMA_ADAPTER A){
+NTSTATUS MtkWaveRtDmaAcquire(MTK_WAVERT_DMA_OWNER *O,MTK_WAVERT_MDL_OWNER *B,PDMA_ADAPTER A){
  if(!O||!B||!A||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->Backing||O->Adapter||O->Free||O->LeaseHeld||O->Mapped||O->ActiveUses)return STATUS_INVALID_DEVICE_STATE;
  if(B->Uses)return STATUS_INVALID_DEVICE_STATE; // Bind before any borrowed publication.
@@ -26,7 +26,7 @@ NTSTATUS T70WaveRtDmaAcquire(T70_WAVERT_DMA_OWNER *O,T70_WAVERT_MDL_OWNER *B,PDM
  auto Ops=A->DmaOperations;
  if(Ops->Size<offsetof(DMA_OPERATIONS,CreateCommonBufferFromMdl)+sizeof(Ops->CreateCommonBufferFromMdl)||
     !Ops->CreateCommonBufferFromMdl||!Ops->FreeCommonBuffer)return STATUS_NOT_SUPPORTED;
- T70_WAVERT_MDL_VIEW V={};NTSTATUS S=T70WaveRtMdlBegin(B,&V);
+ MTK_WAVERT_MDL_VIEW V={};NTSTATUS S=MtkWaveRtMdlBegin(B,&V);
  if(!NT_SUCCESS(S))return S;
  O->Backing=B;O->Adapter=A;O->Free=Ops->FreeCommonBuffer;O->View=V;O->LeaseHeld=true;
  if(!V.Mdl||!V.Cpu||V.CpuCache!=MmCached||!V.Bytes||V.Bytes%PAGE_SIZE||
@@ -46,17 +46,17 @@ NTSTATUS T70WaveRtDmaAcquire(T70_WAVERT_DMA_OWNER *O,T70_WAVERT_MDL_OWNER *B,PDM
    S=STATUS_DEVICE_DATA_ERROR;
   }
  }
- NTSTATUS Cleanup=T70WaveRtDmaRelease(O);
+ NTSTATUS Cleanup=MtkWaveRtDmaRelease(O);
  return NT_SUCCESS(Cleanup)?S:Cleanup;
 }
 
-NTSTATUS T70WaveRtDmaBeginUse(T70_WAVERT_DMA_OWNER *O){
+NTSTATUS MtkWaveRtDmaBeginUse(MTK_WAVERT_DMA_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Mapped||!O->LeaseHeld||!O->Backing||!O->Backing->Uses||!O->Adapter||!O->Free||O->ActiveUses==UINT32_MAX)
   return STATUS_INVALID_DEVICE_STATE;
  ++O->ActiveUses;return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveRtDmaEndUse(T70_WAVERT_DMA_OWNER *O){
+NTSTATUS MtkWaveRtDmaEndUse(MTK_WAVERT_DMA_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Mapped||!O->LeaseHeld||!O->ActiveUses)return STATUS_INVALID_DEVICE_STATE;
  --O->ActiveUses;return STATUS_SUCCESS;

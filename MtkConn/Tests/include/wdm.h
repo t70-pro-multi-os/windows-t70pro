@@ -17,6 +17,50 @@ typedef struct {
 } INTERFACE;
 typedef enum { MmNonCached } MEMORY_CACHING_TYPE;
 
+typedef void (*PINTERFACE_REFERENCE)(PVOID);
+typedef void (*PINTERFACE_DEREFERENCE)(PVOID);
+typedef UCHAR KIRQL;
+typedef struct { unsigned Id; } KINTERRUPT, *PKINTERRUPT;
+typedef struct _KDPC *PKDPC;
+typedef VOID KDEFERRED_ROUTINE(PKDPC, PVOID, PVOID, PVOID);
+typedef BOOLEAN KSERVICE_ROUTINE(PKINTERRUPT, PVOID);
+typedef struct _KDPC {
+    KDEFERRED_ROUTINE *Callback;
+    PVOID Context;
+    BOOLEAN Queued;
+} KDPC;
+typedef enum { LevelSensitive, Latched } KINTERRUPT_MODE;
+typedef struct {
+    ULONG Version;
+    struct {
+        PVOID PhysicalDeviceObject;
+        PKINTERRUPT *InterruptObject;
+        KSERVICE_ROUTINE *ServiceRoutine;
+        PVOID ServiceContext;
+        ULONG Vector;
+        KIRQL Irql, SynchronizeIrql;
+        uint64_t ProcessorEnableMask;
+        KINTERRUPT_MODE InterruptMode;
+    } FullySpecified;
+} IO_CONNECT_INTERRUPT_PARAMETERS;
+typedef struct {
+    ULONG Version;
+    struct { PKINTERRUPT InterruptObject; } ConnectionContext;
+} IO_DISCONNECT_INTERRUPT_PARAMETERS;
+
+#define CONNECT_FULLY_SPECIFIED 1U
+#define DISPATCH_LEVEL 2U
+VOID KeInitializeDpc(PKDPC, KDEFERRED_ROUTINE *, PVOID);
+BOOLEAN KeInsertQueueDpc(PKDPC, PVOID, PVOID);
+VOID KeFlushQueuedDpcs(VOID);
+LONG InterlockedOr(volatile LONG *, LONG);
+NTSTATUS IoConnectInterruptEx(IO_CONNECT_INTERRUPT_PARAMETERS *);
+VOID IoDisconnectInterruptEx(IO_DISCONNECT_INTERRUPT_PARAMETERS *);
+
+#ifndef C_ASSERT
+#define C_ASSERT(Test) _Static_assert((Test), #Test)
+#endif
+
 #define _IRQL_requires_(Level)
 #define NTAPI
 #define PASSIVE_LEVEL 0
@@ -33,9 +77,11 @@ typedef enum { MmNonCached } MEMORY_CACHING_TYPE;
 #define CM_RESOURCE_MEMORY_READ_ONLY 1
 #define CM_RESOURCE_MEMORY_WRITE_ONLY 2
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
+#define STATUS_NOT_SUPPORTED ((NTSTATUS)0xc00000bb)
 #define STATUS_DEVICE_BUSY ((NTSTATUS)0x80000011)
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xc00000b5)
 #define STATUS_IO_DEVICE_ERROR ((NTSTATUS)0xc0000185)
+#define STATUS_PRM_INTERFACE_INACCESSIBLE ((NTSTATUS)0xc0ee020d)
 
 PVOID MmAllocateContiguousMemorySpecifyCache(SIZE_T, PHYSICAL_ADDRESS, PHYSICAL_ADDRESS,
                                             PHYSICAL_ADDRESS, MEMORY_CACHING_TYPE);

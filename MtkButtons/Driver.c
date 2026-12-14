@@ -2,17 +2,35 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include "ButtonsCore.h"
-#include "../MtkMali/PmicPrm.h"
+#include "ButtonsDiag.h"
+#include "../MtkSpm/PmicPrm.h"
 
 #define BUTTONS_KPD_PHYSICAL 0x10010000ULL
 #define BUTTONS_KPD_LENGTH   0x1000U
+#define BUTTONS_KPD_MEM1     0x04U
 #define BUTTONS_KPD_DEBOUNCE 0x18U
+#define BUTTONS_KPD_SEL      0x20U
 #define BUTTONS_KPD_ENABLE   0x24U
-/* Stock DT key-debounce-ms; mtk-kpd probe writes it masked to 14 bits. */
+/* Stock DT key-debounce-ms; mtk_kpd probe writes it masked to 14 bits and
+   then sets KP_EN = 1 as its last step. */
 #define BUTTONS_KPD_DEBOUNCE_VALUE 1024U
 #define BUTTONS_KPD_DEBOUNCE_MASK  0x3fffU
+#define BUTTONS_KPD_GSIV     138U
+#define BUTTONS_PMIC_TOPSTATUS 0x28U
 #define BUTTONS_POLL_MS      20U
 #define BUTTONS_WRITE_TIMEOUT_MS 1000U
+#define BUTTONS_EXIT_WRITE_TIMEOUT_MS 250U
+#define BUTTONS_OPEN_RETRY_MS 500U
+#define BUTTONS_PMIC_RETRY_MS 1000U
+#define BUTTONS_ACK_RETRY_MS 500U
+#define BUTTONS_KPD_REPROGRAM_MS 1000U
+#define BUTTONS_STORM_WINDOW_MS 1000U
+#define BUTTONS_STORM_LIMIT 500U
+#define BUTTONS_DIAG_FAST_MS 2000U
+#define BUTTONS_DIAG_FAST_UNTIL_MS 20000U
+#define BUTTONS_DIAG_SLOW_MS 60000U
+#define BUTTONS_DIAG_FLUSH_MS 1000U
+#define BUTTONS_INTERFACE_CHARS 4096U
 
 EVT_WDF_DRIVER_DEVICE_ADD ButtonsDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE ButtonsPrepareHardware;
@@ -24,64 +42,216 @@ EVT_WDF_TIMER ButtonsTimer;
 EVT_WDF_WORKITEM ButtonsWork;
 EVT_WDF_INTERRUPT_ISR ButtonsInterruptIsr;
 EVT_WDF_INTERRUPT_DPC ButtonsInterruptDpc;
-EVT_WDF_INTERRUPT_ENABLE ButtonsInterruptEnable;
-EVT_WDF_INTERRUPT_DISABLE ButtonsInterruptDisable;
+EVT_WDF_IO_TARGET_QUERY_REMOVE ButtonsTargetQueryRemove;
+EVT_WDF_IO_TARGET_REMOVE_CANCELED ButtonsTargetRemoveCanceled;
+EVT_WDF_IO_TARGET_REMOVE_COMPLETE ButtonsTargetRemoveComplete;
+
+enum {
+  ButtonsPmicUnknown = 0,
+  ButtonsPmicLevel = 1,     /* TOPSTATUS reads only */
+  ButtonsPmicSnapshot = 2   /* captured key events with a key IRQ lease */
+};
 
 typedef struct {
   WDFDEVICE Device;
-  WDFIOTARGET NotifyTarget;
+  WDFIOTARGET Target;
   WDFWORKITEM Work;
   WDFTIMER Timer;
   WDFINTERRUPT Interrupt;
+  WDFWAITLOCK Lock;
   PUCHAR Registers;
   MTK_BUTTONS_CORE Core;
   volatile LONG Active;
   volatile LONG WorkQueued;
   volatile LONG SamplePending;
-  volatile LONG Quarantined;
-  ULONG TranslatedInterruptVector;
-  ULONG PmicMode;
-  uint64_t KeyIrqLeaseToken;
-  MTK_PMIC_KEY_IRQ_SNAPSHOT KeyIrqSnapshot;
-  MTK_BUTTON_KPD_SAMPLE KeyIrqKpdSample;
-  BOOLEAN InterruptResourcePresent;
+  volatile LONG IsrCalls;
+  volatile LONG DpcCalls;
+  volatile LONG TimerTicks;
+  ULONG TranslatedVector;
+  BOOLEAN InterruptPresent;
   BOOLEAN Prepared;
-  BOOLEAN NotifyOpen;
-  BOOLEAN KeyIrqLeaseHeld;
-  BOOLEAN KeyIrqSnapshotPending;
-  BOOLEAN KeyIrqSnapshotSampled;
-  BOOLEAN PmicClientFaulted;
+  BOOLEAN InD0;
+  BOOLEAN TargetOpen;
+  BOOLEAN TargetRemovalPending; /* closed for query-remove: wait for cancel/complete */
+  BOOLEAN IrqDisabled;
+  BOOLEAN OpenRetryArmed;
+  BOOLEAN PmicRetryArmed;
+  BOOLEAN LeaseHeld;
+  BOOLEAN SnapshotPending;
+  BOOLEAN EventsClean;       /* PMIC status holds only events since the last sample */
+  BOOLEAN LevelSinceCapture; /* a TOPSTATUS-only sample followed the pending snapshot */
+  BOOLEAN PmicFirstPending;
+  BOOLEAN PmicFailing;
+  BOOLEAN KpdInvalid;
+  BOOLEAN DiagEventPending;
+  BOOLEAN DiagFlushPending;
+  ULONG PmicMode;
+  uint32_t D0EntryMs;
+  uint32_t OpenRetryAtMs;
+  uint32_t PmicRetryAtMs;
+  uint32_t AckRetryAtMs;
+  uint32_t KpdReprogramAtMs;
+  uint32_t StormWindowMs;
+  LONG StormWindowBase;
+  uint32_t LastDiagWriteMs;
+  uint32_t LastDiagFlushMs;
+  uint32_t LastKpdProgramSeen; /* KP_EN | KP_DEBOUNCE << 16 last logged */
+  MALI_RESULT LastAckResult;
+  MALI_RESULT LastSnapshotResult;
+  MALI_RESULT LastLeaseResult;
+  uint32_t LastOpenOutcome;
+  uint64_t LeaseToken;
+  MTK_PMIC_KEY_IRQ_SNAPSHOT Snapshot;
+  MTK_BUTTONS_DIAG_RECORD Diag;
 } BUTTONS_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BUTTONS_DEVICE, ButtonsContext)
 
-enum {
-  ButtonsPmicModeUnknown = 0,
-  ButtonsPmicModeLegacy = 1,
-  ButtonsPmicModeKeyIrqV2 = 2
-};
-
-/* GPIO buttons inbox notify interface; its write payload is a 32-bit enum. */
+/* GPIO buttons inbox notify interface (msgpiowin32 raw child
+   "{30ebfbf8-...}\GPIO_Buttons"). */
 static const GUID ButtonsNotifyInterfaceGuid = {
   0x30ebfbf8, 0xdf5f, 0x4d4d,
   { 0x9f, 0xc5, 0xa2, 0x6c, 0x7f, 0xd1, 0xdf, 0x4a }
 };
 
-static void ButtonsQuarantine(BUTTONS_DEVICE *D) {
-  InterlockedExchange(&D->Quarantined, 1);
-  InterlockedExchange(&D->Active, 0);
-  if (D->Timer) WdfTimerStop(D->Timer, FALSE);
+static const WCHAR ButtonsDiagValueName[] = L"MtkButtonsDiag";
+
+static uint32_t ButtonsNowMs(void) {
+  return (uint32_t)(KeQueryInterruptTime() / 10000ULL);
 }
 
-static void ButtonsQueueWork(BUTTONS_DEVICE *D) {
-  if (InterlockedCompareExchange(&D->Active, 0, 0) == 0 ||
-      InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0) {
+static BOOLEAN ButtonsDue(uint32_t Now, uint32_t At) {
+  return (BOOLEAN)((int32_t)(Now - At) >= 0);
+}
+
+/* ---- Diagnostic record (PASSIVE_LEVEL, under Lock) ---------------------- */
+
+static VOID ButtonsDiagStage(BUTTONS_DEVICE *D, ULONG Stage) {
+  D->Diag.StageMask |= 1UL << Stage;
+}
+
+static VOID ButtonsDiagFail(BUTTONS_DEVICE *D, ULONG Stage, NTSTATUS Status) {
+  D->Diag.FailStage = Stage;
+  D->Diag.FailStatus = (uint32_t)Status;
+  D->DiagEventPending = TRUE;
+}
+
+static VOID ButtonsDiagEvent(BUTTONS_DEVICE *D, UCHAR Kind, UCHAR Button,
+                             UCHAR Pressed, UCHAR Detail, uint32_t Status) {
+  MTK_BUTTONS_DIAG_EVENT *E =
+    &D->Diag.Events[D->Diag.EventCount % MTK_BUTTONS_DIAG_EVENTS];
+  E->Ms = ButtonsNowMs();
+  E->Kind = Kind;
+  E->Button = Button;
+  E->Pressed = Pressed;
+  E->Detail = Detail;
+  E->Status = Status;
+  E->Mem1 = D->Diag.KpdLatest.Mem[0];
+  E->TopStatus = D->Diag.PmicLatest.TopStatus;
+  ++D->Diag.EventCount;
+  D->DiagEventPending = TRUE;
+}
+
+static VOID ButtonsDiagWrite(BUTTONS_DEVICE *D, ULONG Reason, BOOLEAN Flush) {
+  MTK_BUTTONS_DIAG_RECORD *R = &D->Diag;
+  const MTK_BUTTONS_CORE *C = &D->Core;
+  uint32_t Now = ButtonsNowMs();
+  UNICODE_STRING Name;
+  PDEVICE_OBJECT Pdo;
+  HANDLE Key = NULL;
+  NTSTATUS Status;
+  ULONG Index;
+
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  Name.Buffer = (PWSTR)ButtonsDiagValueName;
+  Name.Length = (USHORT)(sizeof(ButtonsDiagValueName) - sizeof(WCHAR));
+  Name.MaximumLength = (USHORT)sizeof(ButtonsDiagValueName);
+  R->Magic = MTK_BUTTONS_DIAG_MAGIC;
+  R->Version = MTK_BUTTONS_DIAG_VERSION;
+  R->Size = (uint32_t)sizeof(*R);
+  ++R->Sequence;
+  R->Reason = Reason;
+  R->Flags = (D->Prepared ? MTK_BUTTONS_DIAG_PREPARED : 0U) |
+             (D->InD0 ? MTK_BUTTONS_DIAG_IN_D0 : 0U) |
+             (D->InterruptPresent ? MTK_BUTTONS_DIAG_INTERRUPT : 0U) |
+             (D->TargetOpen ? MTK_BUTTONS_DIAG_TARGET_OPEN : 0U) |
+             (D->LeaseHeld ? MTK_BUTTONS_DIAG_PMIC_SNAPSHOT : 0U) |
+             (D->EventsClean ? MTK_BUTTONS_DIAG_EVENTS_TRUSTED : 0U) |
+             (D->SnapshotPending ? MTK_BUTTONS_DIAG_ACK_PENDING : 0U) |
+             (D->IrqDisabled ? MTK_BUTTONS_DIAG_IRQ_DISABLED : 0U) |
+             (C->ResyncPending ? MTK_BUTTONS_DIAG_RESYNC_PENDING : 0U) |
+             (D->PmicFailing ? MTK_BUTTONS_DIAG_PMIC_FAILING : 0U) |
+             (D->KpdInvalid ? MTK_BUTTONS_DIAG_KPD_INVALID : 0U);
+  R->MsSinceBoot = Now;
+  R->MsSinceD0 = D->InD0 ? (uint32_t)(Now - D->D0EntryMs) : MTK_BUTTONS_DIAG_NO_TIME;
+  R->IsrCalls = (uint32_t)InterlockedCompareExchange(&D->IsrCalls, 0, 0);
+  R->DpcCalls = (uint32_t)InterlockedCompareExchange(&D->DpcCalls, 0, 0);
+  R->TimerTicks = (uint32_t)InterlockedCompareExchange(&D->TimerTicks, 0, 0);
+  R->PmicMode = (R->PmicMode & ~0xffU) | (uint32_t)(D->PmicMode & 0xffU);
+  for (Index = 0; Index < MTK_BUTTON_KEY_COUNT; ++Index) {
+    R->Keys[Index].Presses = C->Presses[Index];
+    R->Keys[Index].Releases = C->Releases[Index];
+    R->Keys[Index].Delivered = C->Delivered[Index];
+  }
+  R->PowerTaps = C->PowerTaps;
+  R->KpdInvalid = C->InvalidKpdSamples;
+  R->QueueOverflows = C->QueueOverflows;
+  R->StaleDropped = C->StaleDropped;
+  R->Resyncs = C->Resyncs;
+  R->HoldLimitReleases = C->HoldLimitReleases;
+  R->SuppressedAtBaseline = C->SuppressedAtBaseline;
+  R->State = (uint32_t)C->VolumePhysical | ((uint32_t)C->VolumeWanted << 8) |
+             ((uint32_t)C->VolumeDelivered << 16) | ((uint32_t)C->PowerPhysical << 24);
+  R->State2 = (uint32_t)C->VolumeSuppressed | ((uint32_t)C->PowerSuppressed << 8) |
+              ((uint32_t)C->Count << 16) | ((uint32_t)C->ResyncPending << 24);
+
+  D->LastDiagWriteMs = Now;
+  D->DiagEventPending = FALSE;
+  if (Flush) {
+    D->LastDiagFlushMs = Now;
+    D->DiagFlushPending = FALSE;
+  }
+  Pdo = WdfDeviceWdmGetPhysicalDevice(D->Device);
+  if (Pdo == NULL) {
+    R->DiagWriteStatus = (uint32_t)STATUS_NO_SUCH_DEVICE;
     return;
   }
+  Status = IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key);
+  if (NT_SUCCESS(Status)) {
+    Status = ZwSetValueKey(Key, &Name, 0, REG_BINARY, R, (ULONG)sizeof(*R));
+    if (NT_SUCCESS(Status) && Flush) Status = ZwFlushKey(Key);
+    ZwClose(Key);
+  }
+  R->DiagWriteStatus = (uint32_t)Status;
+}
+
+static VOID ButtonsReadKpd(BUTTONS_DEVICE *D, MTK_BUTTONS_DIAG_KPD *S) {
+  ULONG Index;
+  for (Index = 0; Index < 5U; ++Index) {
+    S->Mem[Index] = READ_REGISTER_USHORT(
+      (PUSHORT)(D->Registers + BUTTONS_KPD_MEM1 + Index * 4U));
+  }
+  S->Debounce = READ_REGISTER_USHORT((PUSHORT)(D->Registers + BUTTONS_KPD_DEBOUNCE));
+  S->Sel = READ_REGISTER_USHORT((PUSHORT)(D->Registers + BUTTONS_KPD_SEL));
+  S->Enable = READ_REGISTER_USHORT((PUSHORT)(D->Registers + BUTTONS_KPD_ENABLE));
+  S->Valid = 1;
+  S->Reserved = 0;
+}
+
+static VOID ButtonsProgramKpd(BUTTONS_DEVICE *D) {
+  /* Same programming as the stock mtk_kpd probe: debounce, then KP_EN = 1. */
+  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers + BUTTONS_KPD_DEBOUNCE),
+                        (USHORT)(BUTTONS_KPD_DEBOUNCE_VALUE & BUTTONS_KPD_DEBOUNCE_MASK));
+  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers + BUTTONS_KPD_ENABLE), 1U);
+}
+
+/* ---- Interrupt, timer and work admission -------------------------------- */
+
+static VOID ButtonsQueueWork(BUTTONS_DEVICE *D) {
+  if (InterlockedCompareExchange(&D->Active, 0, 0) == 0) return;
   InterlockedExchange(&D->SamplePending, 1);
   if (InterlockedCompareExchange(&D->WorkQueued, 1, 0) == 0) {
-    /* Recheck admission; D0 exit waits for every producer before the worker. */
-    if (InterlockedCompareExchange(&D->Active, 0, 0) == 0 ||
-        InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0) {
+    /* D0 exit clears Active before it stops the timer and flushes the work. */
+    if (InterlockedCompareExchange(&D->Active, 0, 0) == 0) {
       InterlockedExchange(&D->WorkQueued, 0);
       return;
     }
@@ -92,419 +262,574 @@ static void ButtonsQueueWork(BUTTONS_DEVICE *D) {
 BOOLEAN ButtonsInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageId) {
   BUTTONS_DEVICE *D = ButtonsContext(WdfInterruptGetDevice(Interrupt));
   UNREFERENCED_PARAMETER(MessageId);
-
-  if (D->Prepared == FALSE || D->Registers == NULL ||
-      InterlockedCompareExchange(&D->Active, 0, 0) == 0 ||
-      InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0) {
-    return FALSE;
+  /* Exclusive edge interrupt; the KPD has no acknowledge register. The work
+     item reads the whole matrix, as the stock tasklet does. */
+  InterlockedIncrement(&D->IsrCalls);
+  if (InterlockedCompareExchange(&D->Active, 0, 0) != 0) {
+    InterlockedExchange(&D->SamplePending, 1);
+    (void)WdfInterruptQueueDpcForIsr(Interrupt);
   }
-
-  /* Edge IRQ: no device-side ACK register is documented by the stock driver. */
-  InterlockedExchange(&D->SamplePending, 1);
-  (void)WdfInterruptQueueDpcForIsr(Interrupt);
   return TRUE;
 }
 
 VOID ButtonsInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject) {
   BUTTONS_DEVICE *D = ButtonsContext((WDFDEVICE)AssociatedObject);
   UNREFERENCED_PARAMETER(Interrupt);
-
-  if (D->Prepared && D->Registers != NULL &&
-      InterlockedCompareExchange(&D->Active, 0, 0) != 0 &&
-      InterlockedCompareExchange(&D->Quarantined, 0, 0) == 0) {
-    ButtonsQueueWork(D);
-  }
-}
-
-NTSTATUS ButtonsInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE Device) {
-  BUTTONS_DEVICE *D = ButtonsContext(Device);
-  UNREFERENCED_PARAMETER(Interrupt);
-
-  if (!D->Prepared || D->Registers == NULL ||
-      InterlockedCompareExchange(&D->Active, 0, 0) == 0 ||
-      InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0) {
-    return STATUS_DEVICE_NOT_READY;
-  }
-  return STATUS_SUCCESS;
-}
-
-NTSTATUS ButtonsInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE Device) {
-  UNREFERENCED_PARAMETER(Interrupt);
-  UNREFERENCED_PARAMETER(Device);
-  /* No device-side IRQ mask is documented; WDF owns D0 interrupt state. */
-  return STATUS_SUCCESS;
+  InterlockedIncrement(&D->DpcCalls);
+  ButtonsQueueWork(D);
 }
 
 VOID ButtonsTimer(WDFTIMER Timer) {
   BUTTONS_DEVICE *D = ButtonsContext(WdfTimerGetParentObject(Timer));
+  InterlockedIncrement(&D->TimerTicks);
   ButtonsQueueWork(D);
 }
 
-static NTSTATUS ButtonsOpenNotifyTarget(BUTTONS_DEVICE *D) {
+/* ---- Injection target ---------------------------------------------------- */
+
+static VOID ButtonsTargetEvent(BUTTONS_DEVICE *D, UCHAR Detail, NTSTATUS Status) {
+  ButtonsDiagEvent(D, MtkButtonsEventTarget, 0xff, 0, Detail, (uint32_t)Status);
+}
+
+/* Open the inbox injection interface. Attempts are throttled unless Force;
+   repeated identical outcomes are logged once. */
+static BOOLEAN ButtonsOpenTarget(BUTTONS_DEVICE *D, uint32_t Now, BOOLEAN Force) {
   NTSTATUS Status;
-  PWSTR InterfaceList = NULL;
-  ULONG Length = 0;
+  PWSTR List = NULL;
+  ULONG Length = 0, Count = 0;
   UNICODE_STRING Name;
   WDF_IO_TARGET_OPEN_PARAMS Open;
+  uint32_t Outcome;
+  UCHAR Detail;
 
-  if (D->NotifyOpen) return STATUS_SUCCESS;
-  Status = IoGetDeviceInterfaces((LPGUID)&ButtonsNotifyInterfaceGuid, NULL, 0,
-                                 &InterfaceList);
-  if (Status != STATUS_SUCCESS) {
-    if (InterfaceList) ExFreePool(InterfaceList);
-    return Status == STATUS_NOT_FOUND ? STATUS_DEVICE_NOT_READY : Status;
+  if (D->TargetOpen) return TRUE;
+  if (D->TargetRemovalPending) return FALSE;
+  if (!Force && D->OpenRetryArmed && !ButtonsDue(Now, D->OpenRetryAtMs)) return FALSE;
+  D->OpenRetryArmed = TRUE;
+  D->OpenRetryAtMs = Now + BUTTONS_OPEN_RETRY_MS;
+  ++D->Diag.InterfaceQueries;
+
+  Status = IoGetDeviceInterfaces((LPGUID)&ButtonsNotifyInterfaceGuid, NULL, 0, &List);
+  D->Diag.InterfaceLastStatus = (uint32_t)Status;
+  if (NT_SUCCESS(Status) && List != NULL) {
+    ULONG Start = 0;
+    /* REG_MULTI_SZ style list: count entries, remember the first one. */
+    while (Start < BUTTONS_INTERFACE_CHARS && List[Start] != L'\0') {
+      ULONG End = Start;
+      while (End < BUTTONS_INTERFACE_CHARS && List[End] != L'\0') ++End;
+      if (End >= BUTTONS_INTERFACE_CHARS) break;
+      if (Count == 0) Length = End - Start;
+      ++Count;
+      Start = End + 1U;
+    }
   }
-  if (InterfaceList == NULL || InterfaceList[0] == L'\0') {
-    if (InterfaceList) ExFreePool(InterfaceList);
-    return STATUS_DEVICE_NOT_READY;
+  D->Diag.InterfaceCount = Count;
+
+  if (!NT_SUCCESS(Status) || Count != 1U || Length == 0 || Length > 0x7fffU / sizeof(WCHAR)) {
+    if (List != NULL) ExFreePool(List);
+    Detail = (UCHAR)(NT_SUCCESS(Status) && Count > 1U ? MTK_BUTTONS_TARGET_MANY
+                                                       : MTK_BUTTONS_TARGET_NO_INTERFACE);
+    Outcome = ((uint32_t)Detail << 24) ^ (uint32_t)Status ^ (Count << 16);
+    if (Outcome != D->LastOpenOutcome) {
+      D->LastOpenOutcome = Outcome;
+      ButtonsDiagFail(D, MtkButtonsStageTargetOpen, NT_SUCCESS(Status) ? STATUS_DEVICE_NOT_READY : Status);
+      ButtonsTargetEvent(D, Detail, Status);
+    }
+    return FALSE;
   }
 
-  while (Length < 1024U && InterfaceList[Length] != L'\0') ++Length;
-  /* Exactly one array endpoint is expected; never guess among duplicates. */
-  if (Length == 0 || Length >= 1024U || InterfaceList[Length + 1U] != L'\0') {
-    ExFreePool(InterfaceList);
-    return STATUS_DEVICE_CONFIGURATION_ERROR;
-  }
-
-  Name.Buffer = InterfaceList;
+  Name.Buffer = List;
   Name.Length = (USHORT)(Length * sizeof(WCHAR));
   Name.MaximumLength = Name.Length;
   WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&Open, &Name, FILE_WRITE_DATA);
+  /* The raw child is exclusive by default; one writer, no sharing. */
   Open.ShareAccess = 0;
   Open.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-  Status = WdfIoTargetOpen(D->NotifyTarget, &Open);
-  ExFreePool(InterfaceList);
-  if (Status == STATUS_SUCCESS) D->NotifyOpen = TRUE;
-  else if (Status > STATUS_SUCCESS) WdfIoTargetClose(D->NotifyTarget);
-  return Status;
-}
-
-static NTSTATUS ButtonsDrainActions(BUTTONS_DEVICE *D) {
-  MTK_BUTTON_ACTION Action;
-  MTK_BUTTONS_CORE_STATUS CoreStatus;
-  NTSTATUS Status;
-  ULONG_PTR BytesWritten;
-
-  if (D->Core.ActionCount == 0) return STATUS_SUCCESS;
-  if (!D->NotifyOpen) {
-    Status = ButtonsOpenNotifyTarget(D);
-    if (Status != STATUS_SUCCESS) {
-      if (Status == STATUS_DEVICE_CONFIGURATION_ERROR) ButtonsQuarantine(D);
-      return Status;
-    }
-  }
-
-  for (;;) {
-    CoreStatus = MtkButtonsCorePeekAction(&D->Core, &Action);
-    if (CoreStatus == MtkButtonsCoreNotReady) return STATUS_SUCCESS;
-    if (CoreStatus != MtkButtonsCoreSuccess) {
-      ButtonsQuarantine(D);
-      return STATUS_DEVICE_HARDWARE_ERROR;
-    }
-
-    /* The in-box interface consumes GPIO_BUTTONS_BUTTON_TYPE, a ULONG enum. */
-    {
-      ULONG Button = (ULONG)Action.Button;
-      WDF_MEMORY_DESCRIPTOR Buffer;
-      WDF_REQUEST_SEND_OPTIONS Options;
-      BytesWritten = 0;
-      WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Buffer, &Button, sizeof(Button));
-      WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-      WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
-        &Options, WDF_REL_TIMEOUT_IN_MS(BUTTONS_WRITE_TIMEOUT_MS));
-      Status = WdfIoTargetSendWriteSynchronously(
-        D->NotifyTarget, NULL, &Buffer, NULL, &Options, &BytesWritten);
-      CoreStatus = MtkButtonsCoreCompleteAction(
-        &D->Core, &Action,
-        (uint8_t)(Status == STATUS_SUCCESS && BytesWritten == sizeof(Button)));
-    }
-
-    if (Status != STATUS_SUCCESS || BytesWritten != sizeof(ULONG) ||
-        CoreStatus != MtkButtonsCoreSuccess) {
-      /* A failed toggle may have reached the inbox; replay could undo it. */
-      ButtonsQuarantine(D);
-      return NT_SUCCESS(Status) ? STATUS_DEVICE_DATA_ERROR : Status;
-    }
-  }
-}
-
-static NTSTATUS ButtonsPmicFault(BUTTONS_DEVICE *D) {
-  D->PmicClientFaulted = TRUE;
-  ButtonsQuarantine(D);
-  return STATUS_DEVICE_HARDWARE_ERROR;
-}
-
-/* Query is the only route to v1 polling. Once v2 is accepted, an error cannot
-   silently switch back to a lossy level-only read. */
-static NTSTATUS ButtonsEnsurePmicPath(BUTTONS_DEVICE *D) {
-  MALI_RESULT PmicStatus;
-  uint64_t LeaseToken;
-
-  if (D->PmicMode == ButtonsPmicModeUnknown) {
-    PmicStatus = MtkMaliPmicPrmQueryKeyIrq();
-    if (PmicStatus == MaliUnsupported) {
-      D->PmicMode = ButtonsPmicModeLegacy;
-      return STATUS_SUCCESS;
-    }
-    if (PmicStatus == MaliBusy || PmicStatus == MaliOffline) {
-      return STATUS_DEVICE_NOT_READY;
-    }
-    if (PmicStatus != MaliOk) return ButtonsPmicFault(D);
-    D->PmicMode = ButtonsPmicModeKeyIrqV2;
-  }
-
-  if (D->PmicMode == ButtonsPmicModeLegacy) return STATUS_SUCCESS;
-  if (D->PmicMode != ButtonsPmicModeKeyIrqV2) return ButtonsPmicFault(D);
-  if (D->KeyIrqLeaseHeld) return STATUS_SUCCESS;
-
-  LeaseToken = 0;
-  PmicStatus = MtkMaliPmicPrmAcquireKeyIrqLease(&LeaseToken);
-  if (PmicStatus == MaliBusy || PmicStatus == MaliOffline) {
-    return STATUS_DEVICE_NOT_READY;
-  }
-  if (PmicStatus != MaliOk || LeaseToken == 0) return ButtonsPmicFault(D);
-
-  D->KeyIrqLeaseToken = LeaseToken;
-  D->KeyIrqLeaseHeld = TRUE;
-  return STATUS_SUCCESS;
-}
-
-/* Consume an already-read snapshot exactly once, drain all corresponding
-   inbox toggles, then ask the PMIC provider to acknowledge the capture. */
-static NTSTATUS ButtonsFinishKeyIrqSnapshot(BUTTONS_DEVICE *D) {
-  MTK_BUTTONS_CORE_STATUS CoreStatus;
-  MALI_RESULT PmicStatus;
-  NTSTATUS Status;
-
-  if (!D->KeyIrqSnapshotPending) return STATUS_SUCCESS;
-  if (!D->KeyIrqLeaseHeld || D->KeyIrqLeaseToken == 0) {
-    return ButtonsPmicFault(D);
-  }
-
-  if (!D->KeyIrqSnapshotSampled) {
-    CoreStatus = MtkButtonsCoreSamplePmicSnapshot(
-      &D->Core, &D->KeyIrqKpdSample, D->KeyIrqSnapshot.TopStatus,
-      (uint8_t)(D->KeyIrqSnapshot.GroupStatus & MTK_BUTTON_POWER_EVENT_MASK),
-      D->KeyIrqSnapshot.Generation, MTK_BUTTON_SAMPLE_ALL_VALID);
-    if (CoreStatus != MtkButtonsCoreSuccess) return ButtonsPmicFault(D);
-    D->KeyIrqSnapshotSampled = TRUE;
-  }
-
-  Status = ButtonsDrainActions(D);
-  if (Status != STATUS_SUCCESS) return Status;
-  PmicStatus = MtkMaliPmicPrmAckKeyIrqSnapshot(&D->KeyIrqSnapshot);
-  if (PmicStatus == MaliBusy) {
-    /* Sibling capture still owns shared status. Keep the same token and do not
-       resample or repeat inbox toggles. */
-    return STATUS_DEVICE_BUSY;
-  }
-  if (PmicStatus != MaliOk) return ButtonsPmicFault(D);
-
-  RtlZeroMemory(&D->KeyIrqSnapshot, sizeof(D->KeyIrqSnapshot));
-  RtlZeroMemory(&D->KeyIrqKpdSample, sizeof(D->KeyIrqKpdSample));
-  D->KeyIrqSnapshotPending = FALSE;
-  D->KeyIrqSnapshotSampled = FALSE;
-  return STATUS_SUCCESS;
-}
-
-static BOOLEAN ButtonsSample(BUTTONS_DEVICE *D) {
-  MTK_BUTTON_KPD_SAMPLE Kpd;
-  static const ULONG StatusOffsets[5] = {0x04U, 0x08U, 0x0cU, 0x10U, 0x14U};
-  ULONG Index;
-  USHORT StatusWord;
-  uint16_t PmicTopStatus = 0;
-  MALI_RESULT PmicStatus;
-  MTK_BUTTONS_CORE_STATUS CoreStatus;
-  MTK_PMIC_KEY_IRQ_SNAPSHOT Snapshot;
-  NTSTATUS Status;
-
-  if (!D->Prepared || D->Registers == NULL ||
-      InterlockedCompareExchange(&D->Active, 0, 0) == 0 ||
-      InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0) {
-    return FALSE;
-  }
-
-  /* Read the same five matrix words as the stock bottom half on every sample. */
-  Kpd.Enable = READ_REGISTER_USHORT((PUSHORT)(D->Registers + 0x24));
-  Kpd.Debounce = READ_REGISTER_USHORT((PUSHORT)(D->Registers + 0x18));
-  Kpd.StatusWord0 = 0;
-  for (Index = 0; Index < RTL_NUMBER_OF(StatusOffsets); ++Index) {
-    StatusWord = READ_REGISTER_USHORT(
-      (PUSHORT)(D->Registers + StatusOffsets[Index]));
-    if (Index == 0) Kpd.StatusWord0 = StatusWord;
-  }
-
-  if ((Kpd.Enable & 1U) == 0 ||
-      (Kpd.Debounce & BUTTONS_KPD_DEBOUNCE_MASK) != BUTTONS_KPD_DEBOUNCE_VALUE) {
-    return FALSE;
-  }
-
-  Status = ButtonsEnsurePmicPath(D);
-  if (Status != STATUS_SUCCESS) return FALSE;
-
-  if (D->PmicMode == ButtonsPmicModeKeyIrqV2) {
-    if (D->KeyIrqSnapshotPending) return FALSE;
-    /* Do not accumulate a new PMIC capture behind older undelivered toggles. */
-    if (D->Core.ActionCount != 0) {
-      Status = ButtonsDrainActions(D);
-      if (Status != STATUS_SUCCESS) return FALSE;
-    }
-
-    RtlZeroMemory(&Snapshot, sizeof(Snapshot));
-    PmicStatus = MtkMaliPmicPrmReadKeyIrqSnapshot(
-      D->KeyIrqLeaseToken, &Snapshot);
-    if (PmicStatus == MaliBusy || PmicStatus == MaliOffline) return FALSE;
-    if (PmicStatus != MaliOk) {
-      ButtonsPmicFault(D);
-      return FALSE;
-    }
-
-    /* Save provider ownership before any core decision; malformed/stale data
-       must remain quarantined and must never be silently discarded. */
-    D->KeyIrqSnapshot = Snapshot;
-    D->KeyIrqKpdSample = Kpd;
-    D->KeyIrqSnapshotPending = TRUE;
-    D->KeyIrqSnapshotSampled = FALSE;
-    if (Snapshot.Generation == 0) {
-      ButtonsPmicFault(D);
-      return FALSE;
-    }
-
-    CoreStatus = MtkButtonsCoreSamplePmicSnapshot(
-      &D->Core, &D->KeyIrqKpdSample, Snapshot.TopStatus,
-      (uint8_t)(Snapshot.GroupStatus & MTK_BUTTON_POWER_EVENT_MASK),
-      Snapshot.Generation, MTK_BUTTON_SAMPLE_ALL_VALID);
-    if (CoreStatus != MtkButtonsCoreSuccess) {
-      ButtonsPmicFault(D);
-      return FALSE;
-    }
-    D->KeyIrqSnapshotSampled = TRUE;
+  Open.EvtIoTargetQueryRemove = ButtonsTargetQueryRemove;
+  Open.EvtIoTargetRemoveCanceled = ButtonsTargetRemoveCanceled;
+  Open.EvtIoTargetRemoveComplete = ButtonsTargetRemoveComplete;
+  Status = WdfIoTargetOpen(D->Target, &Open);
+  ExFreePool(List);
+  D->Diag.TargetOpenLastStatus = (uint32_t)Status;
+  if (NT_SUCCESS(Status)) {
+    D->TargetOpen = TRUE;
+    D->OpenRetryArmed = FALSE;
+    D->LastOpenOutcome = 0;
+    ++D->Diag.TargetOpens;
+    ButtonsDiagStage(D, MtkButtonsStageTargetOpen);
+    ButtonsTargetEvent(D, MTK_BUTTONS_TARGET_OPENED, Status);
     return TRUE;
   }
-
-  PmicStatus = MtkMaliPmicPrmRead16(0x28U, &PmicTopStatus);
-  if (PmicStatus == MaliBusy || PmicStatus == MaliOffline ||
-      PmicStatus == MaliUnsupported) {
-    /* Preserve queued core actions until both halves of a sample are valid. */
-    return FALSE;
+  Outcome = ((uint32_t)MTK_BUTTONS_TARGET_OPEN_FAILED << 24) ^ (uint32_t)Status;
+  if (Outcome != D->LastOpenOutcome) {
+    D->LastOpenOutcome = Outcome;
+    ButtonsDiagFail(D, MtkButtonsStageTargetOpen, Status);
+    ButtonsTargetEvent(D, MTK_BUTTONS_TARGET_OPEN_FAILED, Status);
   }
-  if (PmicStatus != MaliOk) {
-    ButtonsQuarantine(D);
-    return FALSE;
-  }
-  if (InterlockedCompareExchange(&D->Active, 0, 0) == 0 ||
-      InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0) {
-    return FALSE;
-  }
-
-  CoreStatus = MtkButtonsCoreSample(&D->Core, &Kpd, PmicTopStatus,
-                                    MTK_BUTTON_SAMPLE_ALL_VALID);
-  if (CoreStatus == MtkButtonsCoreSuccess) return TRUE;
-  if (CoreStatus != MtkButtonsCoreNotReady) ButtonsQuarantine(D);
   return FALSE;
 }
 
-VOID ButtonsWork(WDFWORKITEM Work) {
-  BUTTONS_DEVICE *D = ButtonsContext(WdfWorkItemGetParentObject(Work));
+static VOID ButtonsCloseTarget(BUTTONS_DEVICE *D) {
+  if (!D->TargetOpen) return;
+  WdfIoTargetClose(D->Target);
+  D->TargetOpen = FALSE;
+  ++D->Diag.TargetCloses;
+}
+
+NTSTATUS ButtonsTargetQueryRemove(WDFIOTARGET Target) {
+  BUTTONS_DEVICE *D = ButtonsContext(WdfIoTargetGetDevice(Target));
+  WdfWaitLockAcquire(D->Lock, NULL);
+  /* Let the inbox device go; the target is reopened or closed below. */
+  WdfIoTargetCloseForQueryRemove(Target);
+  D->TargetOpen = FALSE;
+  D->TargetRemovalPending = TRUE;
+  ++D->Diag.TargetRemovals;
+  ButtonsTargetEvent(D, MTK_BUTTONS_TARGET_QUERY_REMOVE, STATUS_SUCCESS);
+  ButtonsDiagWrite(D, MtkButtonsDiagTarget, TRUE);
+  WdfWaitLockRelease(D->Lock);
+  return STATUS_SUCCESS;
+}
+
+VOID ButtonsTargetRemoveCanceled(WDFIOTARGET Target) {
+  BUTTONS_DEVICE *D = ButtonsContext(WdfIoTargetGetDevice(Target));
+  WDF_IO_TARGET_OPEN_PARAMS Open;
+  NTSTATUS Status;
+  WdfWaitLockAcquire(D->Lock, NULL);
+  D->TargetRemovalPending = FALSE;
+  WDF_IO_TARGET_OPEN_PARAMS_INIT_REOPEN(&Open);
+  Status = WdfIoTargetOpen(Target, &Open);
+  if (NT_SUCCESS(Status)) {
+    D->TargetOpen = TRUE;
+  } else {
+    /* Leave it fully closed; the worker opens it again by interface. */
+    WdfIoTargetClose(Target);
+    D->TargetOpen = FALSE;
+  }
+  ButtonsTargetEvent(D, MTK_BUTTONS_TARGET_REMOVE_CANCEL, Status);
+  ButtonsDiagWrite(D, MtkButtonsDiagTarget, TRUE);
+  WdfWaitLockRelease(D->Lock);
+}
+
+VOID ButtonsTargetRemoveComplete(WDFIOTARGET Target) {
+  BUTTONS_DEVICE *D = ButtonsContext(WdfIoTargetGetDevice(Target));
+  WdfWaitLockAcquire(D->Lock, NULL);
+  WdfIoTargetClose(Target);
+  D->TargetOpen = FALSE;
+  D->TargetRemovalPending = FALSE;
+  D->OpenRetryArmed = FALSE;
+  ++D->Diag.TargetRemovals;
+  ButtonsTargetEvent(D, MTK_BUTTONS_TARGET_REMOVED, STATUS_SUCCESS);
+  ButtonsDiagWrite(D, MtkButtonsDiagTarget, TRUE);
+  WdfWaitLockRelease(D->Lock);
+}
+
+/* Send queued writes in order. A write the inbox driver did not take stays
+   queued (it ages out in the core) and the target is reopened later. */
+static VOID ButtonsDeliver(BUTTONS_DEVICE *D, uint32_t Now, ULONG TimeoutMs,
+                           BOOLEAN Exit) {
   for (;;) {
+    MTK_BUTTON_ACTION Action;
+    UCHAR Button;
+    WDF_MEMORY_DESCRIPTOR Buffer;
+    WDF_REQUEST_SEND_OPTIONS Options;
+    ULONG_PTR BytesWritten = 0;
     NTSTATUS Status;
-    BOOLEAN SampleCommitted;
+    BOOLEAN Delivered;
+    uint32_t Stale = D->Core.StaleDropped;
+    uint32_t Key;
 
-    if (InterlockedCompareExchange(&D->Active, 0, 0) == 0 ||
-        InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0 ||
-        InterlockedExchange(&D->SamplePending, 0) == 0) {
-      break;
+    if (MtkButtonsCorePeek(&D->Core, Now, &Action) != MtkButtonsCoreSuccess) {
+      if (D->Core.StaleDropped != Stale) {
+        ButtonsDiagEvent(D, MtkButtonsEventDropped, 0xff, 0,
+                         (UCHAR)min(D->Core.StaleDropped - Stale, 0xffU), 0);
+      }
+      return;
     }
-
-    /* Keep edge delivery active; ISR only marks a deferred whole-sample request. */
-    if (!D->NotifyOpen) {
-      Status = ButtonsOpenNotifyTarget(D);
-      if (Status == STATUS_DEVICE_CONFIGURATION_ERROR) ButtonsQuarantine(D);
+    if (D->Core.StaleDropped != Stale) {
+      ButtonsDiagEvent(D, MtkButtonsEventDropped, 0xff, 0,
+                       (UCHAR)min(D->Core.StaleDropped - Stale, 0xffU), 0);
     }
+    if (!ButtonsOpenTarget(D, Now, Exit)) return;
 
-    if (InterlockedCompareExchange(&D->Active, 0, 0) == 0 ||
-        InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0) {
-      break;
-    }
-
-    if (D->KeyIrqSnapshotPending) {
-      Status = ButtonsFinishKeyIrqSnapshot(D);
-      if (Status != STATUS_SUCCESS) break;
+    Button = Action.Button;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Buffer, &Button, sizeof(Button));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options, WDF_REL_TIMEOUT_IN_MS(TimeoutMs));
+    Status = WdfIoTargetSendWriteSynchronously(D->Target, NULL, &Buffer, NULL,
+                                               &Options, &BytesWritten);
+    /* msgpiowin32 completes a one-byte index below 5 with success and
+       Information 1; every failure is returned before the index is queued. */
+    Delivered = (BOOLEAN)NT_SUCCESS(Status);
+    (void)MtkButtonsCoreComplete(&D->Core, &Action, Delivered ? 1U : 0U);
+    Key = Action.Button == MtkButtonVolumeUp ? MTK_BUTTON_KEY_VOLUME_UP
+        : Action.Button == MtkButtonVolumeDown ? MTK_BUTTON_KEY_VOLUME_DOWN
+        : MTK_BUTTON_KEY_POWER;
+    ++D->Diag.Writes;
+    D->Diag.LastWriteStatus = (uint32_t)Status;
+    D->Diag.LastWrite = (uint32_t)Action.Button | ((uint32_t)Action.Pressed << 8) |
+                        ((uint32_t)Action.Resync << 16) |
+                        ((uint32_t)min(BytesWritten, 0xffU) << 24);
+    ButtonsDiagEvent(D, MtkButtonsEventWrite, Action.Button, Action.Pressed,
+                     (UCHAR)(Action.Resync | (Exit ? 2U : 0U)), (uint32_t)Status);
+    if (Delivered) {
+      ButtonsDiagStage(D, MtkButtonsStageWrite);
+      if (Exit) ++D->Diag.D0ExitDelivered;
       continue;
     }
+    ++D->Diag.WriteFailures;
+    ++D->Diag.Keys[Key].WriteFailures;
+    ButtonsCloseTarget(D);
+    ButtonsTargetEvent(D, MTK_BUTTONS_TARGET_CLOSED, Status);
+    D->OpenRetryArmed = TRUE;
+    D->OpenRetryAtMs = Now + BUTTONS_OPEN_RETRY_MS;
+    return;
+  }
+}
 
-    SampleCommitted = ButtonsSample(D);
+/* ---- Sampling ------------------------------------------------------------ */
 
-    if (SampleCommitted) {
-      if (D->PmicMode == ButtonsPmicModeKeyIrqV2 &&
-          D->KeyIrqSnapshotPending) {
-        /* A snapshot captured just as D0 exit closes admission remains owned;
-           D0Exit drains it after flushing this worker. */
-        if (InterlockedCompareExchange(&D->Active, 0, 0) != 0 &&
-            InterlockedCompareExchange(&D->Quarantined, 0, 0) == 0) {
-          Status = ButtonsFinishKeyIrqSnapshot(D);
-          if (Status != STATUS_SUCCESS) break;
-        }
-      } else if (InterlockedCompareExchange(&D->Active, 0, 0) != 0 &&
-                 InterlockedCompareExchange(&D->Quarantined, 0, 0) == 0) {
-        (void)ButtonsDrainActions(D);
+static VOID ButtonsKeyEvents(BUTTONS_DEVICE *D, UCHAR Button, uint8_t Bit,
+                             uint8_t Before, uint8_t After, uint8_t Ignored) {
+  if (((Before ^ After) & Bit) == 0) return;
+  D->Diag.KpdLastEvent = D->Diag.KpdLatest;
+  D->Diag.PmicLastEvent = D->Diag.PmicLatest;
+  ButtonsDiagStage(D, MtkButtonsStageKeyEvent);
+  ButtonsDiagEvent(D, MtkButtonsEventKey, Button, (UCHAR)((After & Bit) != 0),
+                   (UCHAR)((Ignored & Bit) != 0), 0);
+}
+
+static VOID ButtonsSampleKpd(BUTTONS_DEVICE *D, uint32_t Now) {
+  MTK_BUTTON_KPD_SAMPLE Sample;
+  MTK_BUTTONS_DIAG_KPD *S = &D->Diag.KpdLatest;
+  uint8_t Before = D->Core.VolumePhysical;
+  uint8_t HadBaseline = D->Core.VolumeBaselineValid;
+  uint32_t HoldReleases = D->Core.HoldLimitReleases;
+  uint32_t Seen;
+  ULONG Index;
+
+  ButtonsReadKpd(D, S);
+  ++D->Diag.KpdSamples;
+  ButtonsDiagStage(D, MtkButtonsStageKpdSample);
+  if (((S->Enable & 1U) == 0 ||
+       (S->Debounce & BUTTONS_KPD_DEBOUNCE_MASK) != BUTTONS_KPD_DEBOUNCE_VALUE) &&
+      ButtonsDue(Now, D->KpdReprogramAtMs)) {
+    /* Something reset the block after D0Entry: program it again, at most
+       once a second. Sampling continues either way. */
+    ButtonsProgramKpd(D);
+    D->KpdReprogramAtMs = Now + BUTTONS_KPD_REPROGRAM_MS;
+    ++D->Diag.KpdReprograms;
+    Seen = (uint32_t)S->Enable | ((uint32_t)S->Debounce << 16);
+    if (Seen != D->LastKpdProgramSeen) {
+      D->LastKpdProgramSeen = Seen;
+      ButtonsDiagEvent(D, MtkButtonsEventKpdProgram, 0xff, 0, 0, Seen);
+    }
+  }
+  for (Index = 0; Index < 5U; ++Index) Sample.Mem[Index] = S->Mem[Index];
+  if (MtkButtonsCoreSampleVolume(&D->Core, &Sample, Now) != MtkButtonsCoreSuccess) {
+    if (!D->KpdInvalid) {
+      D->KpdInvalid = TRUE;
+      ButtonsDiagFail(D, MtkButtonsStageKpdSample, STATUS_DEVICE_DATA_ERROR);
+    }
+    MtkButtonsCoreCheckHoldLimit(&D->Core, Now);
+  } else {
+    D->KpdInvalid = FALSE;
+    if (HadBaseline) {
+      ButtonsKeyEvents(D, MtkButtonVolumeUp, MTK_BUTTON_STATE_VOLUME_UP, Before,
+                       D->Core.VolumePhysical, D->Core.VolumeSuppressed);
+      ButtonsKeyEvents(D, MtkButtonVolumeDown, MTK_BUTTON_STATE_VOLUME_DOWN, Before,
+                       D->Core.VolumePhysical, D->Core.VolumeSuppressed);
+    }
+  }
+  if (D->Core.HoldLimitReleases != HoldReleases) {
+    ButtonsDiagEvent(D, MtkButtonsEventHoldLimit, 0xff, 0,
+                     (UCHAR)(D->Core.VolumeSuppressed & MTK_BUTTON_STATE_VOLUME), 0);
+  }
+}
+
+static VOID ButtonsPmicEvent(BUTTONS_DEVICE *D, UCHAR Detail, MALI_RESULT Result) {
+  ButtonsDiagEvent(D, MtkButtonsEventPmic, 0xff, 0, Detail, (uint32_t)Result);
+}
+
+static VOID ButtonsPmicFailure(BUTTONS_DEVICE *D, UCHAR Operation, MALI_RESULT Result) {
+  ++D->Diag.PmicFailures;
+  D->Diag.PmicLastFailure = ((uint32_t)Result << 16) | Operation;
+}
+
+static VOID ButtonsPowerSample(BUTTONS_DEVICE *D, uint32_t Now, uint16_t TopStatus,
+                               uint8_t Events, BOOLEAN Trusted) {
+  uint8_t Before = D->Core.PowerPhysical;
+  uint8_t HadBaseline = D->Core.PowerBaselineValid;
+  uint32_t Taps = D->Core.PowerTaps;
+
+  ++D->Diag.PmicReads;
+  if (D->PmicFirstPending) {
+    D->PmicFirstPending = FALSE;
+    D->Diag.PmicFirst = D->Diag.PmicLatest;
+  }
+  ButtonsDiagStage(D, MtkButtonsStagePmicSample);
+  if (D->PmicFailing) {
+    D->PmicFailing = FALSE;
+    ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_LEVEL, MaliOk);
+  }
+  (void)MtkButtonsCoreSamplePower(&D->Core, TopStatus,
+                                  (uint8_t)(Events & MTK_BUTTON_POWER_EVENT_MASK),
+                                  Trusted ? 1U : 0U, Now);
+  if (HadBaseline) {
+    ButtonsKeyEvents(D, MtkButtonPower, MTK_BUTTON_STATE_POWER,
+                     (uint8_t)(Before ? MTK_BUTTON_STATE_POWER : 0U),
+                     (uint8_t)(D->Core.PowerPhysical ? MTK_BUTTON_STATE_POWER : 0U),
+                     (uint8_t)(D->Core.PowerSuppressed ? MTK_BUTTON_STATE_POWER : 0U));
+  }
+  if (D->Core.PowerTaps != Taps) {
+    D->Diag.KpdLastEvent = D->Diag.KpdLatest;
+    D->Diag.PmicLastEvent = D->Diag.PmicLatest;
+    ButtonsDiagStage(D, MtkButtonsStageKeyEvent);
+    ButtonsDiagEvent(D, MtkButtonsEventPowerTap, MtkButtonPower, 1, Events, 0);
+  }
+}
+
+static VOID ButtonsAckSnapshot(BUTTONS_DEVICE *D, uint32_t Now) {
+  MALI_RESULT Result = MtkSpmPmicPrmAckKeyIrqSnapshot(&D->Snapshot);
+  BOOLEAN Changed = (BOOLEAN)(Result != D->LastAckResult);
+  D->LastAckResult = Result;
+  if (Result == MaliOk) {
+    /* Only the captured bits were cleared. Events after the capture remain;
+       they are new unless a level sample has already seen them. */
+    D->SnapshotPending = FALSE;
+    D->EventsClean = (BOOLEAN)!D->LevelSinceCapture;
+    ++D->Diag.SnapshotAcks;
+    if (Changed) ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_ACK, Result); /* recovered */
+    return;
+  }
+  D->EventsClean = FALSE;
+  D->AckRetryAtMs = Now + BUTTONS_ACK_RETRY_MS;
+  if (Result == MaliBusy) {
+    /* Another PSC interrupt status bit is pending; the broker leaves the
+       shared register alone. Power falls back to TOPSTATUS reads. */
+    ++D->Diag.SnapshotAckBusy;
+    if (Changed) ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_ACK, Result);
+    return;
+  }
+  ++D->Diag.SnapshotAckFailures;
+  ButtonsPmicFailure(D, MTK_BUTTONS_PMIC_ACK, Result);
+  if (Changed) ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_ACK, Result);
+  if (Result == MaliInvalid) {
+    /* The client holds no such snapshot; nothing remains to acknowledge. */
+    D->SnapshotPending = FALSE;
+    RtlZeroMemory(&D->Snapshot, sizeof(D->Snapshot));
+  }
+}
+
+static VOID ButtonsSamplePmic(BUTTONS_DEVICE *D, uint32_t Now) {
+  MALI_RESULT Result;
+  BOOLEAN Changed;
+  uint16_t TopStatus = 0;
+
+  if (D->PmicMode == ButtonsPmicUnknown &&
+      (!D->PmicRetryArmed || ButtonsDue(Now, D->PmicRetryAtMs))) {
+    Result = MtkSpmPmicPrmQueryKeyIrq();
+    ButtonsDiagStage(D, MtkButtonsStagePmicQuery);
+    D->Diag.PmicMode = (D->Diag.PmicMode & ~0xff00U) | (((uint32_t)Result & 0xffU) << 8);
+    if (Result == MaliOk) {
+      D->PmicMode = ButtonsPmicSnapshot;
+      D->PmicRetryArmed = FALSE;
+    } else if (Result == MaliBusy || Result == MaliOffline || Result == MaliTimeout) {
+      D->PmicRetryArmed = TRUE;
+      D->PmicRetryAtMs = Now + BUTTONS_PMIC_RETRY_MS;
+    } else {
+      /* No captured-event support: TOPSTATUS level reads only. */
+      D->PmicMode = ButtonsPmicLevel;
+      ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_QUERY, Result);
+    }
+  }
+
+  if (D->PmicMode == ButtonsPmicSnapshot && !D->LeaseHeld &&
+      (!D->PmicRetryArmed || ButtonsDue(Now, D->PmicRetryAtMs))) {
+    uint64_t Token = 0;
+    Result = MtkSpmPmicPrmAcquireKeyIrqLease(&Token);
+    if (Result == MaliOk && Token == 0) Result = MaliInvalid;
+    D->Diag.PmicMode = (D->Diag.PmicMode & ~0xff0000U) | (((uint32_t)Result & 0xffU) << 16);
+    Changed = (BOOLEAN)(Result != D->LastLeaseResult);
+    D->LastLeaseResult = Result;
+    if (Result == MaliOk) {
+      D->LeaseHeld = TRUE;
+      D->LeaseToken = Token;
+      D->EventsClean = FALSE;
+      D->PmicRetryArmed = FALSE;
+      ++D->Diag.LeaseAcquires;
+      ButtonsDiagStage(D, MtkButtonsStagePmicLease);
+    } else {
+      ButtonsPmicFailure(D, MTK_BUTTONS_PMIC_LEASE, Result);
+      if (Changed) ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_LEASE, Result);
+      if (Result == MaliBusy || Result == MaliOffline || Result == MaliTimeout) {
+        D->PmicRetryArmed = TRUE;
+        D->PmicRetryAtMs = Now + BUTTONS_PMIC_RETRY_MS;
+      } else {
+        D->PmicMode = ButtonsPmicLevel;
       }
     }
   }
 
+  if (D->LeaseHeld) {
+    if (D->SnapshotPending && ButtonsDue(Now, D->AckRetryAtMs)) {
+      ButtonsAckSnapshot(D, Now);
+    }
+    if (!D->SnapshotPending) {
+      MTK_PMIC_KEY_IRQ_SNAPSHOT Snapshot;
+      RtlZeroMemory(&Snapshot, sizeof(Snapshot));
+      Result = MtkSpmPmicPrmReadKeyIrqSnapshot(D->LeaseToken, &Snapshot);
+      if (Result == MaliOk && Snapshot.Generation == 0) Result = MaliInvalid;
+      if (Result == MaliOk) {
+        BOOLEAN Trusted = D->EventsClean;
+        D->LastSnapshotResult = MaliOk;
+        D->Snapshot = Snapshot;
+        D->SnapshotPending = TRUE;
+        D->LevelSinceCapture = FALSE;
+        D->Diag.PmicLatest.Result = (uint32_t)Result;
+        D->Diag.PmicLatest.TopStatus = Snapshot.TopStatus;
+        D->Diag.PmicLatest.GroupStatus = Snapshot.GroupStatus;
+        D->Diag.PmicLatest.Generation = (uint32_t)Snapshot.Generation;
+        D->Diag.PmicLatest.Source = MTK_BUTTONS_PMIC_SOURCE_SNAPSHOT |
+                                    (Trusted ? MTK_BUTTONS_PMIC_SOURCE_TRUSTED : 0U);
+        ButtonsPowerSample(D, Now, Snapshot.TopStatus,
+                           (uint8_t)(Snapshot.GroupStatus & MTK_BUTTON_POWER_EVENT_MASK),
+                           Trusted);
+        /* The press is in the core queue: clear the captured status now. */
+        ButtonsAckSnapshot(D, Now);
+        return;
+      }
+      Changed = (BOOLEAN)(Result != D->LastSnapshotResult);
+      D->LastSnapshotResult = Result;
+      if (Result != MaliBusy && Result != MaliOffline) {
+        ButtonsPmicFailure(D, MTK_BUTTONS_PMIC_SNAPSHOT, Result);
+      }
+      if (Changed) ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_SNAPSHOT, Result);
+    }
+    /* Status bits now also cover what the level read below sees. */
+    D->EventsClean = FALSE;
+    D->LevelSinceCapture = TRUE;
+  }
+
+  Result = MtkSpmPmicPrmRead16(BUTTONS_PMIC_TOPSTATUS, &TopStatus);
+  if (Result == MaliOk) {
+    D->Diag.PmicLatest.Result = (uint32_t)Result;
+    D->Diag.PmicLatest.TopStatus = TopStatus;
+    D->Diag.PmicLatest.GroupStatus = 0;
+    D->Diag.PmicLatest.Generation = 0;
+    D->Diag.PmicLatest.Source = MTK_BUTTONS_PMIC_SOURCE_LEVEL;
+    ButtonsPowerSample(D, Now, TopStatus, 0, FALSE);
+    return;
+  }
+  D->Diag.PmicLatest.Result = (uint32_t)Result;
+  D->Diag.PmicLatest.Source = MTK_BUTTONS_PMIC_SOURCE_NONE;
+  if (D->PmicFirstPending) {
+    D->PmicFirstPending = FALSE;
+    D->Diag.PmicFirst = D->Diag.PmicLatest;
+  }
+  ButtonsPmicFailure(D, MTK_BUTTONS_PMIC_LEVEL, Result);
+  if (!D->PmicFailing) {
+    D->PmicFailing = TRUE;
+    ButtonsDiagFail(D, MtkButtonsStagePmicSample, STATUS_DEVICE_NOT_READY);
+    ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_LEVEL, Result);
+  }
+}
+
+static VOID ButtonsStormCheck(BUTTONS_DEVICE *D, uint32_t Now) {
+  LONG Calls;
+  if (!D->InterruptPresent || D->Interrupt == NULL || D->IrqDisabled) return;
+  if ((uint32_t)(Now - D->StormWindowMs) < BUTTONS_STORM_WINDOW_MS) return;
+  Calls = InterlockedCompareExchange(&D->IsrCalls, 0, 0);
+  if ((ULONG)(Calls - D->StormWindowBase) > BUTTONS_STORM_LIMIT) {
+    /* Key edges come at human rate; this many is a misrouted or level
+       interrupt. Polling keeps every key working without it. WDF keeps a
+       force-disconnected interrupt off across D0 transitions; the object
+       is replaced at the next PrepareHardware. */
+    WdfInterruptDisable(D->Interrupt);
+    D->IrqDisabled = TRUE;
+    ++D->Diag.IrqStormDisables;
+    ButtonsDiagEvent(D, MtkButtonsEventIrqStorm, 0xff, 0, 0,
+                     (uint32_t)(Calls - D->StormWindowBase));
+  }
+  D->StormWindowMs = Now;
+  D->StormWindowBase = Calls;
+}
+
+static VOID ButtonsDiagMaybeWrite(BUTTONS_DEVICE *D, uint32_t Now) {
+  uint32_t Interval;
+  BOOLEAN FlushDue = (BOOLEAN)((uint32_t)(Now - D->LastDiagFlushMs) >= BUTTONS_DIAG_FLUSH_MS);
+  if (D->DiagEventPending) {
+    /* Written at once; flushed at most once a second. */
+    ButtonsDiagWrite(D, MtkButtonsDiagEvent, FlushDue);
+    if (!FlushDue) D->DiagFlushPending = TRUE;
+    return;
+  }
+  if (D->DiagFlushPending && FlushDue) {
+    ButtonsDiagWrite(D, MtkButtonsDiagEvent, TRUE);
+    return;
+  }
+  Interval = (uint32_t)(Now - D->D0EntryMs) < BUTTONS_DIAG_FAST_UNTIL_MS
+           ? BUTTONS_DIAG_FAST_MS : BUTTONS_DIAG_SLOW_MS;
+  if ((uint32_t)(Now - D->LastDiagWriteMs) >= Interval) {
+    ButtonsDiagWrite(D, MtkButtonsDiagHeartbeat, FALSE);
+  }
+}
+
+VOID ButtonsWork(WDFWORKITEM Work) {
+  BUTTONS_DEVICE *D = ButtonsContext(WdfWorkItemGetParentObject(Work));
+
+  WdfWaitLockAcquire(D->Lock, NULL);
+  while (InterlockedCompareExchange(&D->Active, 0, 0) != 0 &&
+         InterlockedExchange(&D->SamplePending, 0) != 0) {
+    uint32_t Now = ButtonsNowMs();
+    ++D->Diag.WorkRuns;
+    ButtonsStormCheck(D, Now);
+    ButtonsSampleKpd(D, Now);
+    ButtonsSamplePmic(D, Now);
+    if (!D->TargetOpen) (void)ButtonsOpenTarget(D, Now, FALSE);
+    ButtonsDeliver(D, ButtonsNowMs(), BUTTONS_WRITE_TIMEOUT_MS, FALSE);
+    ButtonsDiagMaybeWrite(D, ButtonsNowMs());
+  }
+  WdfWaitLockRelease(D->Lock);
+
   InterlockedExchange(&D->WorkQueued, 0);
-  if (InterlockedCompareExchange(&D->Active, 0, 0) != 0 &&
-      InterlockedCompareExchange(&D->Quarantined, 0, 0) == 0 &&
-      InterlockedCompareExchange(&D->SamplePending, 0, 0) != 0) {
+  if (InterlockedCompareExchange(&D->SamplePending, 0, 0) != 0) {
     ButtonsQueueWork(D);
   }
 }
 
-/* The ACPI window has been declared ReadOnly; the driver now also programs
-   KP_DEBOUNCE/KP_EN, so ReadWrite is equally valid. WriteOnly is not. */
+/* ---- PnP and power ------------------------------------------------------- */
+
+/* The ACPI window is ReadWrite (KP_DEBOUNCE/KP_EN programmed at D0);
+   ReadOnly is accepted as well. WriteOnly is not. */
 static BOOLEAN ButtonsKpdWritabilityValid(USHORT Flags) {
   USHORT Access = (USHORT)(Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK);
   return (BOOLEAN)(Access == CM_RESOURCE_MEMORY_READ_ONLY ||
                    Access == CM_RESOURCE_MEMORY_READ_WRITE);
 }
 
-NTSTATUS ButtonsPrepareHardware(
-  WDFDEVICE Device,
+static NTSTATUS ButtonsCheckResources(
+  BUTTONS_DEVICE *D,
   WDFCMRESLIST Raw,
-  WDFCMRESLIST Translated
+  WDFCMRESLIST Translated,
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR *TranslatedMemory,
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR *RawInterrupt,
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR *TranslatedInterrupt
   ) {
-  BUTTONS_DEVICE *D = ButtonsContext(Device);
-  PCM_PARTIAL_RESOURCE_DESCRIPTOR RawMemory = NULL;
-  PCM_PARTIAL_RESOURCE_DESCRIPTOR TranslatedMemory = NULL;
-  PCM_PARTIAL_RESOURCE_DESCRIPTOR RawInterrupt = NULL;
-  PCM_PARTIAL_RESOURCE_DESCRIPTOR TranslatedInterrupt = NULL;
-  PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor;
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR RawMemory = NULL, Descriptor;
   ULONG Index, Count;
-  PHYSICAL_ADDRESS Address;
-  NTSTATUS Status;
-
-  if (D->Prepared || Raw == NULL || Translated == NULL) {
-    return STATUS_DEVICE_CONFIGURATION_ERROR;
-  }
-  if (D->PmicClientFaulted || D->Core.Quarantined ||
-      InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0) {
-    return STATUS_DEVICE_HARDWARE_ERROR;
-  }
-  if (D->KeyIrqLeaseHeld || D->KeyIrqSnapshotPending ||
-      D->Core.ActionCount != 0 || D->Core.DeliveredPressed != 0) {
-    return STATUS_DEVICE_BUSY;
-  }
 
   Count = WdfCmResourceListGetCount(Raw);
-  if (Count == 0 || Count > 2 ||
-      WdfCmResourceListGetCount(Translated) != Count) {
+  D->Diag.ResourceCount = Count;
+  if (Count == 0 || Count > 2 || WdfCmResourceListGetCount(Translated) != Count) {
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
-
   for (Index = 0; Index < Count; ++Index) {
     Descriptor = WdfCmResourceListGetDescriptor(Raw, Index);
     if (Descriptor == NULL) return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (Descriptor->Type == CmResourceTypeMemory) {
+      D->Diag.MemoryStart = Descriptor->u.Memory.Start.LowPart;
+      D->Diag.MemoryLength = Descriptor->u.Memory.Length;
+      D->Diag.MemoryFlags = Descriptor->Flags;
       if (RawMemory != NULL ||
           Descriptor->u.Memory.Start.QuadPart != BUTTONS_KPD_PHYSICAL ||
           Descriptor->u.Memory.Length != BUTTONS_KPD_LENGTH ||
@@ -513,58 +838,89 @@ NTSTATUS ButtonsPrepareHardware(
       }
       RawMemory = Descriptor;
     } else if (Descriptor->Type == CmResourceTypeInterrupt) {
-      if (RawInterrupt != NULL ||
-          Descriptor->u.Interrupt.Vector != 138U ||
+      D->Diag.InterruptVector = Descriptor->u.Interrupt.Vector;
+      D->Diag.InterruptFlags = (uint32_t)Descriptor->Flags |
+                               ((uint32_t)Descriptor->ShareDisposition << 16);
+      if (*RawInterrupt != NULL ||
+          Descriptor->u.Interrupt.Vector != BUTTONS_KPD_GSIV ||
           (Descriptor->Flags & CM_RESOURCE_INTERRUPT_LATCHED) == 0 ||
           (Descriptor->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0 ||
           Descriptor->ShareDisposition != CmResourceShareDeviceExclusive) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
       }
-      RawInterrupt = Descriptor;
+      *RawInterrupt = Descriptor;
     } else {
       return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
   }
-
   for (Index = 0; Index < Count; ++Index) {
     Descriptor = WdfCmResourceListGetDescriptor(Translated, Index);
     if (Descriptor == NULL) return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (Descriptor->Type == CmResourceTypeMemory) {
-      if (TranslatedMemory != NULL ||
+      if (*TranslatedMemory != NULL ||
           Descriptor->u.Memory.Start.QuadPart != BUTTONS_KPD_PHYSICAL ||
           Descriptor->u.Memory.Length != BUTTONS_KPD_LENGTH ||
           !ButtonsKpdWritabilityValid(Descriptor->Flags)) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
       }
-      TranslatedMemory = Descriptor;
+      *TranslatedMemory = Descriptor;
     } else if (Descriptor->Type == CmResourceTypeInterrupt) {
-      if (TranslatedInterrupt != NULL ||
+      D->Diag.TranslatedVector = Descriptor->u.Interrupt.Vector;
+      if (*TranslatedInterrupt != NULL ||
           (Descriptor->Flags & CM_RESOURCE_INTERRUPT_LATCHED) == 0 ||
           (Descriptor->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0 ||
           Descriptor->ShareDisposition != CmResourceShareDeviceExclusive) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
       }
-      TranslatedInterrupt = Descriptor;
+      *TranslatedInterrupt = Descriptor;
     } else {
       return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
   }
-
-  if (RawMemory == NULL || TranslatedMemory == NULL ||
-      ((RawInterrupt == NULL) != (TranslatedInterrupt == NULL)) ||
-      (D->Interrupt != NULL && RawInterrupt == NULL)) {
+  if (RawMemory == NULL || *TranslatedMemory == NULL ||
+      ((*RawInterrupt == NULL) != (*TranslatedInterrupt == NULL))) {
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
+  return STATUS_SUCCESS;
+}
 
-  Address = TranslatedMemory->u.Memory.Start;
-  D->Registers = (PUCHAR)MmMapIoSpaceEx(
-    Address, BUTTONS_KPD_LENGTH, PAGE_READWRITE | PAGE_NOCACHE);
-  if (D->Registers == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+NTSTATUS ButtonsPrepareHardware(
+  WDFDEVICE Device,
+  WDFCMRESLIST Raw,
+  WDFCMRESLIST Translated
+  ) {
+  BUTTONS_DEVICE *D = ButtonsContext(Device);
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR TranslatedMemory = NULL;
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR RawInterrupt = NULL;
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR TranslatedInterrupt = NULL;
+  NTSTATUS Status;
+  ULONG Stage = MtkButtonsStageResources;
 
+  WdfWaitLockAcquire(D->Lock, NULL);
+  ++D->Diag.Prepares;
+  if (D->Prepared || D->Registers != NULL || Raw == NULL || Translated == NULL) {
+    Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    goto Exit;
+  }
+  Status = ButtonsCheckResources(D, Raw, Translated, &TranslatedMemory,
+                                 &RawInterrupt, &TranslatedInterrupt);
+  if (!NT_SUCCESS(Status)) goto Exit;
+  ButtonsDiagStage(D, MtkButtonsStageResources);
+
+  Stage = MtkButtonsStageMapped;
+  D->Registers = (PUCHAR)MmMapIoSpaceEx(TranslatedMemory->u.Memory.Start,
+                                        BUTTONS_KPD_LENGTH,
+                                        PAGE_READWRITE | PAGE_NOCACHE);
+  if (D->Registers == NULL) {
+    Status = STATUS_INSUFFICIENT_RESOURCES;
+    goto Exit;
+  }
+  ButtonsDiagStage(D, MtkButtonsStageMapped);
+
+  Stage = MtkButtonsStageInterrupt;
   if (RawInterrupt != NULL && D->Interrupt == NULL) {
     WDF_INTERRUPT_CONFIG InterruptConfig;
     WDFINTERRUPT NewInterrupt = NULL;
-
     WDF_INTERRUPT_CONFIG_INIT(&InterruptConfig, ButtonsInterruptIsr,
                               ButtonsInterruptDpc);
     InterruptConfig.AutomaticSerialization = FALSE;
@@ -572,70 +928,84 @@ NTSTATUS ButtonsPrepareHardware(
     InterruptConfig.CanWakeDevice = FALSE;
     InterruptConfig.InterruptRaw = RawInterrupt;
     InterruptConfig.InterruptTranslated = TranslatedInterrupt;
-    InterruptConfig.EvtInterruptEnable = ButtonsInterruptEnable;
-    InterruptConfig.EvtInterruptDisable = ButtonsInterruptDisable;
     Status = WdfInterruptCreate(Device, &InterruptConfig,
                                 WDF_NO_OBJECT_ATTRIBUTES, &NewInterrupt);
-    if (Status != STATUS_SUCCESS || NewInterrupt == NULL) {
+    if (!NT_SUCCESS(Status) || NewInterrupt == NULL) {
+      if (NT_SUCCESS(Status)) Status = STATUS_DEVICE_CONFIGURATION_ERROR;
       MmUnmapIoSpace(D->Registers, BUTTONS_KPD_LENGTH);
       D->Registers = NULL;
-      return Status == STATUS_SUCCESS ? STATUS_DEVICE_CONFIGURATION_ERROR : Status;
+      goto Exit;
     }
     D->Interrupt = NewInterrupt;
+    ButtonsDiagStage(D, MtkButtonsStageInterrupt);
   }
-
-  D->InterruptResourcePresent = (TranslatedInterrupt != NULL);
-  D->TranslatedInterruptVector = TranslatedInterrupt != NULL
-                              ? TranslatedInterrupt->u.Interrupt.Vector : 0U;
+  D->InterruptPresent = (BOOLEAN)(D->Interrupt != NULL);
+  D->TranslatedVector = TranslatedInterrupt != NULL
+                      ? TranslatedInterrupt->u.Interrupt.Vector : 0U;
   D->Prepared = TRUE;
-  return STATUS_SUCCESS;
-}
+  ButtonsDiagStage(D, MtkButtonsStagePrepared);
+  Status = STATUS_SUCCESS;
 
-static NTSTATUS ButtonsStopPolling(BUTTONS_DEVICE *D) {
-  InterlockedExchange(&D->Active, 0);
-  /* WDF has drained interrupt DPCs before D0Exit/ReleaseHardware. */
-  WdfTimerStop(D->Timer, TRUE);
-  WdfWorkItemFlush(D->Work);
-  return InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0
-       ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_SUCCESS;
+Exit:
+  if (!NT_SUCCESS(Status)) ButtonsDiagFail(D, Stage, Status);
+  ButtonsDiagWrite(D, NT_SUCCESS(Status) ? MtkButtonsDiagPrepare
+                                         : MtkButtonsDiagPrepareFailed, TRUE);
+  WdfWaitLockRelease(D->Lock);
+  return Status;
 }
 
 NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
   BUTTONS_DEVICE *D = ButtonsContext(Device);
+  uint32_t Now = ButtonsNowMs();
   UNREFERENCED_PARAMETER(Previous);
-  if (!D->Prepared || D->Registers == NULL) return STATUS_DEVICE_NOT_READY;
-  if (InterlockedCompareExchange(&D->Quarantined, 0, 0) != 0) {
-    return STATUS_DEVICE_HARDWARE_ERROR;
+
+  WdfWaitLockAcquire(D->Lock, NULL);
+  ++D->Diag.D0Entries;
+  ButtonsDiagStage(D, MtkButtonsStageD0Entry);
+  if (!D->Prepared || D->Registers == NULL) {
+    ButtonsDiagFail(D, MtkButtonsStageD0Entry, STATUS_DEVICE_NOT_READY);
+    ButtonsDiagWrite(D, MtkButtonsDiagD0Entry, TRUE);
+    WdfWaitLockRelease(D->Lock);
+    return STATUS_DEVICE_NOT_READY;
   }
-  if (D->KeyIrqSnapshotPending || D->Core.ActionCount != 0 ||
-      D->Core.DeliveredPressed != 0) {
-    /* Do not overwrite a retained v2 capture or restart before its exact
-       inbox sequence has been delivered and acknowledged. */
-    return STATUS_DEVICE_BUSY;
-  }
-  if (D->InterruptResourcePresent) {
+  D->Diag.InterruptInfo = MTK_BUTTONS_DIAG_NO_TIME;
+  if (D->InterruptPresent) {
     WDF_INTERRUPT_INFO Info;
-    if (D->Interrupt == NULL) return STATUS_DEVICE_CONFIGURATION_ERROR;
     WDF_INTERRUPT_INFO_INIT(&Info);
     WdfInterruptGetInfo(D->Interrupt, &Info);
-    /* KMDF never fills Polarity for line interrupts (KINTERRUPT_POLARITY is
-       not exposed), so it stays WdfInterruptPolarityUnknown on hardware.
-       Reject only an explicit active-low report. */
-    if (Info.Vector != D->TranslatedInterruptVector ||
-        Info.Mode != Latched || Info.Polarity == WdfInterruptActiveLow ||
-        Info.ShareDisposition != CmResourceShareDeviceExclusive) {
-      return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
+    /* Recorded only: polling keeps the keys working whatever the routing. */
+    D->Diag.InterruptInfo = ((uint32_t)Info.Mode & 0xffU) |
+                            (((uint32_t)Info.Polarity & 0xffU) << 8) |
+                            (((uint32_t)Info.ShareDisposition & 0xffU) << 16) |
+                            ((Info.Vector == D->TranslatedVector ? 1U : 0U) << 24);
   }
-  /* Same programming as the stock mtk-kpd probe (debounce, then KP_EN=1), in
-     case LK/UEFI left the keypad unprogrammed. Done before WDF connects the
-     edge interrupt; sampling still validates both registers every time. */
-  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers + BUTTONS_KPD_DEBOUNCE),
-                        (USHORT)(BUTTONS_KPD_DEBOUNCE_VALUE & BUTTONS_KPD_DEBOUNCE_MASK));
-  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers + BUTTONS_KPD_ENABLE), 1U);
-  InterlockedExchange(&D->SamplePending, 0);
+
+  ButtonsReadKpd(D, &D->Diag.KpdFound);
+  ButtonsProgramKpd(D);
+  ButtonsReadKpd(D, &D->Diag.KpdProgrammed);
+  D->Diag.KpdLatest = D->Diag.KpdProgrammed;
+  ButtonsDiagStage(D, MtkButtonsStageKpdProgrammed);
+  D->KpdReprogramAtMs = Now + BUTTONS_KPD_REPROGRAM_MS;
+
+  (void)MtkButtonsCoreResetBaseline(&D->Core);
+  D->StormWindowMs = Now;
+  D->StormWindowBase = InterlockedCompareExchange(&D->IsrCalls, 0, 0);
+  D->EventsClean = FALSE;
+  D->PmicFirstPending = TRUE;
+  D->PmicFailing = FALSE;
+  D->KpdInvalid = FALSE;
+  D->OpenRetryArmed = FALSE;
+  D->PmicRetryArmed = FALSE;
+  D->AckRetryAtMs = Now;
+  RtlZeroMemory(&D->Diag.PmicFirst, sizeof(D->Diag.PmicFirst));
+  D->D0EntryMs = Now;
+  D->InD0 = TRUE;
+  InterlockedExchange(&D->SamplePending, 1);
   InterlockedExchange(&D->Active, 1);
   WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(BUTTONS_POLL_MS));
+  ButtonsDiagStage(D, MtkButtonsStagePolling);
+  ButtonsDiagWrite(D, MtkButtonsDiagD0Entry, TRUE);
+  WdfWaitLockRelease(D->Lock);
   ButtonsQueueWork(D);
   return STATUS_SUCCESS;
 }
@@ -646,73 +1016,84 @@ NTSTATUS ButtonsD0ExitPreInterruptsDisabled(
   ) {
   BUTTONS_DEVICE *D = ButtonsContext(Device);
   UNREFERENCED_PARAMETER(Target);
-  /* Stop new ISR and timer work before WDF disconnects the interrupt. */
+  /* Stop new interrupt and timer work before WDF disconnects the interrupt,
+     and wait for a worker pass in progress: it may disable the interrupt. */
   InterlockedExchange(&D->Active, 0);
+  WdfWaitLockAcquire(D->Lock, NULL);
+  WdfWaitLockRelease(D->Lock);
   return STATUS_SUCCESS;
+}
+
+static VOID ButtonsStopWork(BUTTONS_DEVICE *D) {
+  InterlockedExchange(&D->Active, 0);
+  WdfTimerStop(D->Timer, TRUE);
+  WdfWorkItemFlush(D->Work);
+}
+
+/* Best effort, never failing: release what the inbox driver reports down and
+   hand the PMIC key interrupt enables back. */
+static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
+  uint32_t Now = ButtonsNowMs();
+  uint32_t Dropped = 0;
+
+  if (D->LeaseHeld && D->SnapshotPending) ButtonsAckSnapshot(D, Now);
+  (void)MtkButtonsCoreQueueReleaseAll(&D->Core, Now, &Dropped);
+  if (Dropped != 0) {
+    ButtonsDiagEvent(D, MtkButtonsEventDropped, 0xff, 0, (UCHAR)min(Dropped, 0xffU), 0);
+  }
+  if (D->Core.Count != 0) {
+    ButtonsDeliver(D, Now, BUTTONS_EXIT_WRITE_TIMEOUT_MS, TRUE);
+  }
+  D->Diag.D0ExitUndelivered += D->Core.Count;
+  (void)MtkButtonsCoreResetBaseline(&D->Core);
+  if (D->LeaseHeld && !D->SnapshotPending) {
+    MALI_RESULT Result = MtkSpmPmicPrmReleaseKeyIrqLease(D->LeaseToken);
+    D->Diag.LeaseReleaseResult = (uint32_t)Result;
+    if (Result == MaliOk) {
+      D->LeaseHeld = FALSE;
+      D->LeaseToken = 0;
+    } else {
+      ButtonsPmicFailure(D, MTK_BUTTONS_PMIC_RELEASE, Result);
+      ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_RELEASE, Result);
+    }
+  }
+  D->EventsClean = FALSE;
+  ButtonsCloseTarget(D);
+  D->InD0 = FALSE;
 }
 
 NTSTATUS ButtonsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
   BUTTONS_DEVICE *D = ButtonsContext(Device);
-  NTSTATUS Status;
-  MALI_RESULT PmicStatus;
   UNREFERENCED_PARAMETER(Target);
 
-  Status = ButtonsStopPolling(D);
-  if (Status != STATUS_SUCCESS) return Status;
-  if (D->KeyIrqSnapshotPending) {
-    Status = ButtonsFinishKeyIrqSnapshot(D);
-    if (Status != STATUS_SUCCESS) return Status;
-  }
-  Status = ButtonsDrainActions(D);
-  if (Status != STATUS_SUCCESS) return Status;
-  if (MtkButtonsCoreQueueReleaseAll(&D->Core) != MtkButtonsCoreSuccess) {
-    ButtonsQuarantine(D);
-    return STATUS_DEVICE_HARDWARE_ERROR;
-  }
-  Status = ButtonsDrainActions(D);
-  if (Status != STATUS_SUCCESS) return Status;
-  if (MtkButtonsCoreResetBaseline(&D->Core) != MtkButtonsCoreSuccess) {
-    ButtonsQuarantine(D);
-    return STATUS_DEVICE_HARDWARE_ERROR;
-  }
-
-  if (D->KeyIrqLeaseHeld) {
-    PmicStatus = MtkMaliPmicPrmReleaseKeyIrqLease(D->KeyIrqLeaseToken);
-    if (PmicStatus == MaliBusy) {
-      /* The token remains owned; a later D0 teardown may retry this release. */
-      return STATUS_DEVICE_BUSY;
-    }
-    if (PmicStatus != MaliOk) return ButtonsPmicFault(D);
-    D->KeyIrqLeaseToken = 0;
-    D->KeyIrqLeaseHeld = FALSE;
-  }
-
-  if (D->NotifyOpen) {
-    WdfIoTargetClose(D->NotifyTarget);
-    D->NotifyOpen = FALSE;
-  }
+  ButtonsStopWork(D);
+  WdfWaitLockAcquire(D->Lock, NULL);
+  ButtonsLeaveD0(D);
+  ++D->Diag.D0Exits;
+  ButtonsDiagWrite(D, MtkButtonsDiagD0Exit, TRUE);
+  WdfWaitLockRelease(D->Lock);
   InterlockedExchange(&D->SamplePending, 0);
   return STATUS_SUCCESS;
 }
 
 NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
   BUTTONS_DEVICE *D = ButtonsContext(Device);
-  NTSTATUS Status;
   UNREFERENCED_PARAMETER(Resources);
 
-  Status = ButtonsStopPolling(D);
-  if (D->PmicClientFaulted) Status = STATUS_DEVICE_HARDWARE_ERROR;
-  if (Status == STATUS_SUCCESS &&
-      (D->KeyIrqLeaseHeld || D->KeyIrqSnapshotPending ||
-       D->Core.ActionCount != 0 || D->Core.DeliveredPressed != 0)) {
-    Status = STATUS_DEVICE_BUSY;
+  ButtonsStopWork(D);
+  WdfWaitLockAcquire(D->Lock, NULL);
+  if (D->InD0) ButtonsLeaveD0(D);
+  if (D->LeaseHeld) {
+    MALI_RESULT Result;
+    if (D->SnapshotPending) ButtonsAckSnapshot(D, ButtonsNowMs());
+    Result = MtkSpmPmicPrmReleaseKeyIrqLease(D->LeaseToken);
+    D->Diag.LeaseReleaseResult = (uint32_t)Result;
+    if (Result == MaliOk) {
+      D->LeaseHeld = FALSE;
+      D->LeaseToken = 0;
+    }
   }
-  /* Resource ownership ends even on failure. Keep journal tokens and pending
-     toggles, but never retain an MMIO mapping or reuse the deleted interrupt. */
-  if (D->NotifyOpen) {
-    WdfIoTargetClose(D->NotifyTarget);
-    D->NotifyOpen = FALSE;
-  }
+  ButtonsCloseTarget(D);
   if (D->Registers != NULL) {
     MmUnmapIoSpace(D->Registers, BUTTONS_KPD_LENGTH);
     D->Registers = NULL;
@@ -720,9 +1101,13 @@ NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
   D->Prepared = FALSE;
   /* Created in PrepareHardware: WDF deletes it after this callback returns. */
   D->Interrupt = NULL;
-  D->InterruptResourcePresent = FALSE;
-  D->TranslatedInterruptVector = 0U;
-  return Status;
+  D->InterruptPresent = FALSE;
+  D->IrqDisabled = FALSE;
+  D->TranslatedVector = 0U;
+  ++D->Diag.Releases;
+  ButtonsDiagWrite(D, MtkButtonsDiagRelease, TRUE);
+  WdfWaitLockRelease(D->Lock);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
@@ -739,48 +1124,57 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   Pnp.EvtDevicePrepareHardware = ButtonsPrepareHardware;
   Pnp.EvtDeviceReleaseHardware = ButtonsReleaseHardware;
   Pnp.EvtDeviceD0Entry = ButtonsD0Entry;
-  Pnp.EvtDeviceD0ExitPreInterruptsDisabled =
-    ButtonsD0ExitPreInterruptsDisabled;
+  Pnp.EvtDeviceD0ExitPreInterruptsDisabled = ButtonsD0ExitPreInterruptsDisabled;
   Pnp.EvtDeviceD0Exit = ButtonsD0Exit;
   WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Pnp);
 
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, BUTTONS_DEVICE);
   Attributes.SynchronizationScope = WdfSynchronizationScopeNone;
   Status = WdfDeviceCreate(&Init, &Attributes, &Device);
-  if (Status != STATUS_SUCCESS) return Status;
+  if (!NT_SUCCESS(Status)) return Status;
   D = ButtonsContext(Device);
   D->Device = Device;
-  Status = MtkButtonsCoreInitialize(&D->Core) == MtkButtonsCoreSuccess
-         ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
+  if (MtkButtonsCoreInitialize(&D->Core) != MtkButtonsCoreSuccess) {
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  }
+  D->Diag.MsSinceD0 = MTK_BUTTONS_DIAG_NO_TIME;
+  D->Diag.InterruptInfo = MTK_BUTTONS_DIAG_NO_TIME;
+  ButtonsDiagStage(D, MtkButtonsStageDeviceAdd);
+
+  WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+  Attributes.ParentObject = Device;
+  Status = WdfWaitLockCreate(&Attributes, &D->Lock);
   if (!NT_SUCCESS(Status)) return Status;
 
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
-  Status = WdfIoTargetCreate(Device, &Attributes, &D->NotifyTarget);
-  if (Status != STATUS_SUCCESS) return Status;
+  Status = WdfIoTargetCreate(Device, &Attributes, &D->Target);
+  if (!NT_SUCCESS(Status)) return Status;
 
   WDF_WORKITEM_CONFIG_INIT(&WorkConfig, ButtonsWork);
   WorkConfig.AutomaticSerialization = FALSE;
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfWorkItemCreate(&WorkConfig, &Attributes, &D->Work);
-  if (Status != STATUS_SUCCESS) return Status;
+  if (!NT_SUCCESS(Status)) return Status;
 
   WDF_TIMER_CONFIG_INIT_PERIODIC(&TimerConfig, ButtonsTimer, BUTTONS_POLL_MS);
   TimerConfig.AutomaticSerialization = FALSE;
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfTimerCreate(&TimerConfig, &Attributes, &D->Timer);
-  if (Status != STATUS_SUCCESS) return Status;
+  if (!NT_SUCCESS(Status)) return Status;
+
+  /* A record exists even if the device is never started. */
+  WdfWaitLockAcquire(D->Lock, NULL);
+  ButtonsDiagWrite(D, MtkButtonsDiagDeviceAdd, TRUE);
+  WdfWaitLockRelease(D->Lock);
   return STATUS_SUCCESS;
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath) {
   WDF_DRIVER_CONFIG Config;
   WDF_DRIVER_CONFIG_INIT(&Config, ButtonsDeviceAdd);
-  {
-    NTSTATUS Status = WdfDriverCreate(Driver, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
-                                      &Config, WDF_NO_HANDLE);
-    return Status == STATUS_SUCCESS ? STATUS_SUCCESS : Status;
-  }
+  return WdfDriverCreate(Driver, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
+                         &Config, WDF_NO_HANDLE);
 }

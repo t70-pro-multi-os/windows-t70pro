@@ -10,7 +10,7 @@ import tempfile
 def main():
     here = Path(__file__).resolve().parent
     silicon = here.parents[1] / "Silicon/MediaTek/MediaTekPkg"
-    with tempfile.TemporaryDirectory(prefix="t70-conn-pmic-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="woa-conn-pmic-") as tmp:
         stage = Path(tmp)
         adapter = stage / "ConnPmic.obj"
         fixture = stage / "ConnPmicTest.obj"

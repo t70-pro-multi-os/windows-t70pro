@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_POSITION_H
-#define T70_AFE_POSITION_H
+#ifndef MTK_AFE_POSITION_H
+#define MTK_AFE_POSITION_H
 #include "AfePrepare.h"
-typedef struct {uint32_t ByteOffset,FrameOffset;} T70_AFE_POSITION;
+typedef struct {uint32_t ByteOffset,FrameOffset;} MTK_AFE_POSITION;
 /* Convert an already coherently read full CUR address, without reading MMIO.
  * Revalidates every prepared field. Rejects out-of-range/34-bit overflow,
  * underflow and offsets not divisible by 16 or frame size; never modulo-wraps
@@ -14,13 +14,13 @@ typedef struct {uint32_t ByteOffset,FrameOffset;} T70_AFE_POSITION;
  * Caller ensures CUR halves are coherent and belong to this exact allocation.
  * Input remains immutable, output disjoint, no pointers retained. Output is
  * unchanged on failure. See AFE-POSITION-EVIDENCE.md. */
-int T70AfeDl1Position(const T70_AFE_PREPARED *Prepared,uint64_t Current,
-                      T70_AFE_POSITION *Position);
+int MtkAfeDl1Position(const MTK_AFE_PREPARED *Prepared,uint64_t Current,
+                      MTK_AFE_POSITION *Position);
 /* Separate stock-compatible rounding for an already in-range CUR: rounds the
  * byte offset down to 16 before converting to whole frames. Does NOT round the
  * absolute DMA address. Out-of-range/invalid snapshots still fail unchanged.
  * This reproduces stock arithmetic on the accepted domain, not its unchecked
  * overflow/error-to-zero behavior or an MMIO sampling implementation. */
-int T70AfeDl1NormalizedPosition(const T70_AFE_PREPARED *Prepared,uint64_t Current,
-                                T70_AFE_POSITION *Position);
+int MtkAfeDl1NormalizedPosition(const MTK_AFE_PREPARED *Prepared,uint64_t Current,
+                                MTK_AFE_POSITION *Position);
 #endif

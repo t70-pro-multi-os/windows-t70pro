@@ -19,13 +19,13 @@ class Owner:public IUnknown{public:ULONG Refs=1;ULONG AddRef()override{return ++
 static NTSTATUS Initialize(void *,PUNKNOWN,PRESOURCELIST,PPORTWAVERT){return 0;}
 static NTSTATUS CreateStream(void *,PPORTWAVERTSTREAM,ULONG,PKSDATAFORMAT,PMINIPORTWAVERTSTREAM *){return STATUS_DEVICE_NOT_READY;}
 int main(){
- Owner O;T70_WAVERT_MINIPORT_PROVIDER P={nullptr,Initialize,CreateStream};T70WaveRtMiniport *M=(T70WaveRtMiniport *)(uintptr_t)0x55;
- FailAlloc=true;C(T70WaveRtMiniport::Create(&O,P,&M)==STATUS_INSUFFICIENT_RESOURCES&&M==(T70WaveRtMiniport *)(uintptr_t)0x55&&O.Refs==1);FailAlloc=false;
- auto Missing=P;Missing.Create=nullptr;C(T70WaveRtMiniport::Create(&O,Missing,&M)==STATUS_DEVICE_NOT_READY&&!Allocated);
- C(T70WaveRtMiniport::Create(nullptr,P,&M)==STATUS_INVALID_PARAMETER);
- C(T70WaveRtMiniport::Create(&O,P,nullptr)==STATUS_INVALID_PARAMETER);
- Irql=2;C(T70WaveRtMiniport::Create(&O,P,&M)==STATUS_INVALID_PARAMETER);Irql=0;
- C(T70WaveRtMiniport::Create(&O,P,&M)==0&&O.Refs==2&&Allocated==1);
+ Owner O;MTK_WAVERT_MINIPORT_PROVIDER P={nullptr,Initialize,CreateStream};MtkWaveRtMiniport *M=(MtkWaveRtMiniport *)(uintptr_t)0x55;
+ FailAlloc=true;C(MtkWaveRtMiniport::Create(&O,P,&M)==STATUS_INSUFFICIENT_RESOURCES&&M==(MtkWaveRtMiniport *)(uintptr_t)0x55&&O.Refs==1);FailAlloc=false;
+ auto Missing=P;Missing.Create=nullptr;C(MtkWaveRtMiniport::Create(&O,Missing,&M)==STATUS_DEVICE_NOT_READY&&!Allocated);
+ C(MtkWaveRtMiniport::Create(nullptr,P,&M)==STATUS_INVALID_PARAMETER);
+ C(MtkWaveRtMiniport::Create(&O,P,nullptr)==STATUS_INVALID_PARAMETER);
+ Irql=2;C(MtkWaveRtMiniport::Create(&O,P,&M)==STATUS_INVALID_PARAMETER);Irql=0;
+ C(MtkWaveRtMiniport::Create(&O,P,&M)==0&&O.Refs==2&&Allocated==1);
  const GUID Ids[]={ {0,0,0,{0xc0,0,0,0,0,0,0,0x46}},
  {0xb4c90a24,0x5791,0x11d0,{0x86,0xf9,0,0xa0,0xc9,0x11,0xb5,0x44}},
  {0x0f9fc4d6,0x6061,0x4f3c,{0xb1,0xfc,7,0x5e,0x35,0xf7,0x96,0x0a}} };
@@ -61,8 +61,8 @@ int main(){
   ULONG Bytes=Output[72]|((ULONG)Output[73]<<8)|((ULONG)Output[74]<<16)|((ULONG)Output[75]<<24);
   C(Rate==Rates[I]&&Bytes==Rate*Align&&Output[76]==Align&&Output[78]==16&&Output[80]==22&&Output[82]==16&&Output[84]==(Channels==1?4:3));
   C(Output[104]==0xa5&&Output[107]==0xa5);
-  T70_AFE_PREPARED Prepared;C(T70WaveRtPrepareBufferFormat(Output,104,0,4096,1024,&Prepared)==T70WavePrepared);
-  C(Prepared.Rate==Rates[I]&&Prepared.Channels==Channels&&Prepared.SampleFormat==T70AfeS16Le);
+  MTK_AFE_PREPARED Prepared;C(MtkWaveRtPrepareBufferFormat(Output,104,0,4096,1024,&Prepared)==MtkWavePrepared);
+  C(Prepared.Rate==Rates[I]&&Prepared.Channels==Channels&&Prepared.SampleFormat==MtkAfeS16Le);
   Client.MinimumBitsPerSample=24;L=77;unsigned char Before[108];memcpy(Before,Output,108);
   C(M->DataRangeIntersection(0,&Client.DataRange,Matching,108,Output,&L)==STATUS_NO_MATCH&&L==77&&!memcmp(Output,Before,108));
  }
@@ -74,9 +74,9 @@ int main(){
   NTSTATUS R=M->DataRangeIntersection(0,&Client.DataRange,K.DataRanges[6],104,Output,&L);
   C((R==0)==Accepted);
   if(Accepted){
-   ULONG Channels=Sample?Sample/2:(Ch>=2?2:1);T70_AFE_PREPARED Prepared;
+   ULONG Channels=Sample?Sample/2:(Ch>=2?2:1);MTK_AFE_PREPARED Prepared;
    C(L==104&&Output[66]==Channels&&Output[8]==Channels*2);
-   C(T70WaveRtPrepareBufferFormat(Output,104,0,4096,1024,&Prepared)==T70WavePrepared&&Prepared.Channels==Channels);
+   C(MtkWaveRtPrepareBufferFormat(Output,104,0,4096,1024,&Prepared)==MtkWavePrepared&&Prepared.Channels==Channels);
   }else{C(R==STATUS_NO_MATCH&&L==77);for(auto V:Output)C(V==0xa5);}
  }
  for(unsigned Case=0;Case<12;Case++){

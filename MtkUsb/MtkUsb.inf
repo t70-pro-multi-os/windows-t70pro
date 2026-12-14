@@ -4,13 +4,13 @@ Signature="$WINDOWS NT$"
 Class=USB
 ClassGuid={36fc9e60-c465-11cf-8056-444553540000}
 Provider=%Provider%
-DriverVer=11/29/2026,0.3.6.0
+DriverVer=12/12/2026,0.3.11.4
 CatalogFile=MtkUsb.cat
 PnpLockdown=1
 [Manufacturer]
 %Provider%=Models,NTarm64.10.0...22621
 [Models.NTarm64.10.0...22621]
-%Description%=Install,ACPI\HANA678D
+%Description%=Install,ACPI\HANA67AC
 [DestinationDirs]
 DriverCopy=13
 [SourceDisksNames]
@@ -36,6 +36,6 @@ KmdfService=MtkUsb,Wdf
 [Wdf]
 KmdfLibraryVersion=1.33
 [Strings]
-Provider="T70Pro Port Project"
+Provider="MT6789 Port Project"
 Description="MediaTek MT6789 USB 2.0 host controller"
-Disk="T70Pro ARM64 USB controller driver"
+Disk="MT6789 ARM64 USB controller driver"

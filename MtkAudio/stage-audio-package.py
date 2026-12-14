@@ -9,7 +9,9 @@ the driver starts with both amplifiers held powered down (silent). With
 --stock-acf (accepted only with the stock SHA256) the file is placed next to
 MtkAudio.sys and the staged INF uncomments its two ";optional-acf " lines, so
 the driver store receives it and the driver applies its register profile 0.
-The source INF itself is never modified.
+The source INF itself is never modified. It is UTF-8 text; the staged INF is
+UTF-16LE with a byte order mark, the only encoding in which Windows reads INF
+text outside ASCII (the FM endpoint's name) without the system code page.
 This is not InfVerif/Inf2Cat validation, installation, or a working-driver claim.
 """
 import argparse
@@ -61,11 +63,23 @@ def verify_pe(data):
         need(not length or (offset > 0 and offset + length <= len(data)), 'section outside image')
 
 
+def inf_text(data):
+    """The text of a source (UTF-8) or staged (UTF-16 with BOM) INF."""
+    if data[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        return data.decode('utf-16')
+    return data.decode('utf-8-sig')
+
+
+def unicode_inf(data):
+    """A UTF-8 source INF as UTF-16LE with BOM, line for line."""
+    return codecs.BOM_UTF16_LE + data.decode('utf-8-sig').encode('utf-16-le')
+
+
 def inf_sections(data):
     # Deliberately bounded to this project's source INF, not a general INF parser.
     sections = {}
     current = None
-    for raw in data.decode('utf-8-sig').splitlines():
+    for raw in inf_text(data).splitlines():
         line = raw.split(';', 1)[0].strip()
         if not line:
             continue
@@ -95,7 +109,10 @@ def verify_inf(data, acf):
     need(sections.get('drivercopy') == files, 'unexpected driver copy list')
     need(entry('install.nt', 'copyfiles') == 'drivercopy', 'copy section mismatch')
     need(entry('service', 'servicebinary') == '%13%\\mtkaudio.sys', 'service binary mismatch')
-    need(entry('manufacturer', '%provider%') == 'models,ntarm64.10.0...26100', 'unexpected architecture/OS target')
+    need(sections.get('manufacturer') == ['%provider%=models,ntarm64.10.0...26100'], 'unexpected architecture/OS target')
+    models = {name: rows for name, rows in sections.items() if name == 'models' or name.startswith('models.')}
+    need(models == {'models.ntarm64.10.0...26100': [r'%description%=install,acpi\hana67ad']},
+         'expected only the HANA67AD AFE hardware ID')
     return entry('wdf', 'kmdflibraryversion')
 
 
@@ -172,16 +189,18 @@ def stage(report_path, inf_path, output, acf_path=None):
         inf = source_inf
     else:
         acf = acf_path.read_bytes()
-        need(sha(acf) == STOCK_ACF_SHA256, 'not the identified stock T70 aw882xx_acf.bin')
+        need(sha(acf) == STOCK_ACF_SHA256, 'not the identified stock MT6789 aw882xx_acf.bin')
         inf = enable_acf(source_inf)
         need(verify_inf(inf, True) == kmdf['libraries'], 'staged INF KMDF version changed')
         files[STOCK_ACF_NAME] = acf
-    files['MtkAudio.inf'] = inf
+    files['MtkAudio.inf'] = unicode_inf(inf)
+    need(inf_text(files['MtkAudio.inf']) == inf.decode('utf-8-sig'), 'staged INF text changed')
     manifest = {
         'status': 'unsigned_unvalidated_staging_only',
         'files': {name: sha(data) for name, data in sorted(files.items())},
         'build_report_sha256': sha(report_bytes),
         'source_inf': str(inf_path.resolve()), 'source_inf_sha256': sha(source_inf),
+        'inf_encoding': 'UTF-16LE with BOM, from the UTF-8 source',
         'kmdf_library_version': kmdf['libraries'],
         'amplifier_profile': ('stock ' + STOCK_ACF_NAME + ' staged: register profile 0 applied at start'
                               if acf_path else 'no ' + STOCK_ACF_NAME + ': amplifiers held powered down, silent'),
@@ -190,7 +209,7 @@ def stage(report_path, inf_path, output, acf_path=None):
         'inf2cat_command_template': 'Inf2Cat /driver:"<package-directory-on-Windows>" /os:10_GE_ARM64',
         'limitations': ['No CAT/signature generated; no InfVerif or Inf2Cat run.',
                         'No installation, OS load, endpoint or playback validation.',
-                        'Start requires the audio power/clock/pinmux state that the T70 UEFI '
+                        'Start requires the audio power/clock/pinmux state that the tablet UEFI '
                         'AudioPowerDxe leaves (verified read-only by the driver).'],
     }
     # All input validation precedes creation. Exclusive mkdir refuses collisions.

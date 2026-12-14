@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Board.h"
 #include "InterruptResources.h"
-#include "ResourceList.h"
+#include "../MtkSpm/ResourceList.h"
 #define BP_SIGNATURE 0x42503730u
 static int BpRange(const void *P,size_t N) {return P && N && (uintptr_t)P<=UINTPTR_MAX-N;}
 static int BpOverlap(const void *A,size_t N,const void *B,size_t M) {

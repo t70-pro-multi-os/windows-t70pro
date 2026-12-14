@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_PORTCLS_OWNER_H
-#define T70_PORTCLS_OWNER_H
+#ifndef MTK_PORTCLS_OWNER_H
+#define MTK_PORTCLS_OWNER_H
 #include "WdfHandles.h"
 #ifdef __cplusplus
 extern "C" {
@@ -18,10 +18,10 @@ typedef struct {
  PDRIVER_OBJECT Driver;
  WDFDRIVER Framework;
  PDRIVER_UNLOAD PortUnload;
-} T70_PORTCLS_OWNER;
-NTSTATUS T70PortClsInitialize(T70_PORTCLS_OWNER *Owner,PDRIVER_OBJECT Driver,
+} MTK_PORTCLS_OWNER;
+NTSTATUS MtkPortClsInitialize(MTK_PORTCLS_OWNER *Owner,PDRIVER_OBJECT Driver,
  PUNICODE_STRING RegistryPath,PDRIVER_ADD_DEVICE AddDevice,PDRIVER_UNLOAD Unload);
-NTSTATUS T70PortClsFinishUnload(T70_PORTCLS_OWNER *Owner);
+NTSTATUS MtkPortClsFinishUnload(MTK_PORTCLS_OWNER *Owner);
 #ifdef __cplusplus
 }
 #endif

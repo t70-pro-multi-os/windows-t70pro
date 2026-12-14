@@ -1,0 +1,85 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#ifndef MTK_GPT_VIEW_H_
+#define MTK_GPT_VIEW_H_
+#include <stddef.h>
+#include <stdint.h>
+/* Windows mounts every GPT basic-data partition. The tablet Android partitions
+ * (boot_a, nvram, userdata, ...) are basic data, so WinPE and Windows give
+ * them every drive letter and Explorer offers to format them (11-29 device
+ * run: 124 volumes, launcher "No free drive letter").
+ *
+ * Reads of the partition entry arrays show those partitions with
+ * GPT_BASIC_DATA_ATTRIBUTE_HIDDEN|NO_DRIVE_LETTER, so the mount manager never
+ * gives them a volume name or a letter. All but super and userdata (firmware,
+ * calibration, security, boot images) are also shown with
+ * GPT_ATTRIBUTE_PLATFORM_REQUIRED: diskpart refuses to delete them ("protected
+ * partition") unless told "override" (WinPE VM 11-30). super and userdata
+ * stay deletable for a Windows install on the internal storage. The storage
+ * is not changed:
+ *  - only the 8-byte attribute field of an entry differs, by one of seven
+ *    fixed XOR masks: bits 62/63/0 plus 32 bits in reserved bits 16..47
+ *    chosen so the mask, as a polynomial, is a multiple of the CRC-32
+ *    polynomial. The entry array CRC in both headers therefore stays valid
+ *    wherever the entry sits, and headers are read unchanged;
+ *  - every write into the GPT areas has the mask taken off again before it
+ *    reaches the device, so a layout Windows writes (Setup, diskpart) keeps
+ *    the stored attributes; reordered or added entries do not matter because
+ *    the mask is CRC-neutral at any position;
+ *  - a primary header Windows writes pointing away from the entries it
+ *    wrote with it is pointed back at them (GptView.c FixPrimary), so the
+ *    preloader, LK and UEFI keep a valid primary table;
+ *  - writes that would delete, move or overwrite a firmware partition, or
+ *    wipe the table, are refused as write protected
+ *    (MtkGptViewWriteAllowed), since the attribute alone does not stop
+ *    "delete partition override" (VM 11-30) or Setup.
+ * Partitions Windows creates are named "Basic data partition" and stay
+ * visible; so do entries with reserved bits 16..47 already in use. */
+#define MTK_GPT_ENTRY_BYTES 128U
+#define MTK_GPT_MAX_ENTRIES 1024U
+#define MTK_GPT_MAX_KEPT 128U
+
+typedef struct {
+  uint64_t Lba;          /* first block of the entry array */
+  uint32_t Count;        /* entries covered by the header CRC */
+  uint32_t Blocks;
+  uint8_t Known;
+} MTK_GPT_ARRAY;
+
+typedef struct {           /* a firmware partition seen in a read */
+  uint8_t Id[16];
+  uint64_t First, Last;
+} MTK_GPT_KEPT;
+
+typedef struct {
+  uint32_t BlockBytes;
+  uint8_t PrimaryKnown;
+  uint64_t FirstUsable, LastUsable, Alternate;
+  MTK_GPT_ARRAY Array[2];   /* primary, backup */
+  uint32_t Shown, Restored; /* entries changed by reads and by writes */
+  uint32_t HeadersFixed;    /* primary headers pointed back at their entries */
+  MTK_GPT_KEPT Kept[MTK_GPT_MAX_KEPT];
+  uint32_t KeptCount, Refused;
+} MTK_GPT_VIEW;
+
+void MtkGptViewInit(MTK_GPT_VIEW *View, uint32_t BlockBytes);
+/* After a read of Blocks blocks at Lba: notes GPT headers, then masks the
+ * Android entries in Data. Returns the entries masked. */
+uint32_t MtkGptViewRead(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_t *Data);
+/* Nonzero when MtkGptViewRead could note or change anything in a read of
+ * Blocks blocks at Lba (a header or a known entry array). The driver reads
+ * every other block straight into the caller's pages. */
+int MtkGptViewReadTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks);
+/* Zero when a write would lose or overwrite a firmware partition (GptView.c
+ * has the rules); the driver then fails it as write protected. */
+int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, const uint8_t *Data);
+/* Nonzero when a write of Blocks blocks at Lba touches a GPT area. */
+int MtkGptViewWriteTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks);
+/* Before such a write, on a private copy of the data: takes the masks off,
+ * and points a primary header Windows wrote with a wrong entry LBA at the
+ * entries it wrote with it (GptView.c FixPrimary). Returns the entries
+ * restored. */
+uint32_t MtkGptViewWrite(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_t *Data);
+uint32_t MtkGptCrc32(const uint8_t *Data, size_t Bytes);
+/* The attribute masks, for tests: index + 1 = 1 hidden | 2 no letter | 4 required. */
+extern const uint64_t MtkGptViewMask[7];
+#endif

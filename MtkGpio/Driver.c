@@ -6,6 +6,8 @@
 #include "Hardware.h"
 #include "GpsLnaInterface.h"
 #include "ConnPinsInterface.h"
+#include <initguid.h>
+#include "OutputReadyInterface.h"
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD MgDeviceAdd;
 EVT_WDF_DRIVER_UNLOAD MgDriverUnload;
@@ -25,9 +27,80 @@ GPIO_CLIENT_CLEAR_ACTIVE_INTERRUPTS MgClearInterrupts;
 GPIO_CLIENT_RECONFIGURE_INTERRUPT MgReconfigure;
 GPIO_CLIENT_CONNECT_IO_PINS MgConnectIo;
 GPIO_CLIENT_DISCONNECT_IO_PINS MgDisconnectIo;
+GPIO_CLIENT_CONNECT_FUNCTION_CONFIG_PINS MgConnectFunctionConfig;
+GPIO_CLIENT_DISCONNECT_FUNCTION_CONFIG_PINS MgDisconnectFunctionConfig;
 GPIO_CLIENT_READ_PINS_MASK MgReadPins;
 GPIO_CLIENT_WRITE_PINS_MASK MgWritePins;
 typedef struct MG_INTERFACE_CONTEXT MG_INTERFACE_CONTEXT;
+/* Diagnostic record: REG_BINARY value MtkGpioDiag under the MtkGpio service
+ * key (RTL_REGISTRY_SERVICES). Little-endian 32-bit fields:
+ *   0x00 Version (2)   0x04 Size (560)   0x08 Writes   0x0c Ticks
+ *   0x10 Starts        0x14 LastStartStatus             0x18 Flags
+ *   0x1c ActiveQueries 0x20 ActiveQueriesWithBits       0x24 UntrackedEnables
+ *   0x28 TimerStatus   0x2c SlotCount (8)
+ *   0x30 eight 64-byte pin slots, each:
+ *     +0x00 Pin (bank*32+number, 0xffffffff unused) +0x04 Mode +0x08 Polarity
+ *     +0x0c Enables +0x10 Disables +0x14 Masks +0x18 Unmasks +0x1c Hits
+ *     +0x20 Clears +0x24 Reconfigures +0x28 LastEnableStatus +0x2c HwBits
+ *     +0x30 Samples +0x34 DinTransitions +0x38 DinHighSamples
+ *     +0x3c PendingSamples
+ * Ticks counts 2 s sampler ticks since the last successful start. Flags: bit0
+ * core active, bit1 core suspended, bit2 power transition (no MMIO), bit3
+ * timer armed, bit4 HwBits were sampled. A slot is claimed by the first enable
+ * of a pin; Mode/Polarity are the KINTERRUPT_MODE/KINTERRUPT_POLARITY of the
+ * last enable request and LastEnableStatus its result. Hits counts the pin's
+ * bit in successful active-interrupt queries. HwBits is the MG_SNAPSHOT_* view
+ * taken when the record is written.
+ * Every tick samples each claimed slot through the same read-only snapshot,
+ * whether or not the record is written: Samples counts valid snapshots,
+ * PendingSamples those with EINT STA set, DinHighSamples those with the GPIO
+ * input high, and DinTransitions the input level changes between consecutive
+ * valid samples. The PMIC route has no pad and counts no input. These sample
+ * counters cover the whole driver lifetime; a power transition skips a tick.
+ * The record is written at PASSIVE_LEVEL only: once after every controller
+ * start, then on every tick for the first 120 s after a successful start and
+ * on every 15th tick (30 s) after that. DIRQL callbacks only update the
+ * enable, mask and query counters, with interlocked operations. */
+#define MG_DIAG_VERSION 2UL
+#define MG_DIAG_SLOTS 8U
+#define MG_DIAG_PERIOD 2L
+#define MG_DIAG_FAST_TICKS 60L
+#define MG_DIAG_SLOW_TICKS 15L
+#define MG_DIAG_FLAG_ACTIVE 0x01UL
+#define MG_DIAG_FLAG_SUSPENDED 0x02UL
+#define MG_DIAG_FLAG_TRANSITION 0x04UL
+#define MG_DIAG_FLAG_TIMER 0x08UL
+#define MG_DIAG_FLAG_SAMPLED 0x10UL
+typedef struct {
+  volatile LONG Key; /* pin+1, 0 when free */
+  volatile LONG Mode,Polarity,Enables,Disables,Masks,Unmasks,Hits,Clears,Reconfigures,LastEnableStatus;
+  /* Sampler, passive timer only. LastDin: 0 unknown, 1 low, 2 high. */
+  volatile LONG Samples,DinTransitions,DinHighSamples,PendingSamples,LastDin;
+} MG_DIAG_PIN;
+typedef struct {
+  MG_DIAG_PIN Pins[MG_DIAG_SLOTS];
+  volatile LONG Writes,Ticks,Starts,LastStartStatus,ActiveQueries,ActiveQueriesWithBits,UntrackedEnables;
+  volatile LONG Run; /* 0 disarmed, 1 armed, 2 callback re-arming */
+  NTSTATUS TimerStatus;
+  WDFTIMER Timer;
+} MG_DIAG;
+#pragma pack(push,1)
+typedef struct {
+  ULONG Pin,Mode,Polarity,Enables,Disables,Masks,Unmasks,Hits,Clears,Reconfigures;
+  LONG LastEnableStatus;
+  ULONG HwBits,Samples,DinTransitions,DinHighSamples,PendingSamples;
+} MG_DIAG_PIN_RECORD;
+typedef struct {
+  ULONG Version,Size,Writes,Ticks,Starts;
+  LONG LastStartStatus;
+  ULONG Flags,ActiveQueries,ActiveQueriesWithBits,UntrackedEnables;
+  LONG TimerStatus;
+  ULONG SlotCount;
+  MG_DIAG_PIN_RECORD Pins[MG_DIAG_SLOTS];
+} MG_DIAG_RECORD;
+#pragma pack(pop)
+C_ASSERT(sizeof(MG_DIAG_PIN_RECORD)==64 && sizeof(MG_DIAG_RECORD)==560);
+C_ASSERT(FIELD_OFFSET(MG_DIAG_RECORD,Pins)==0x30 && FIELD_OFFSET(MG_DIAG_PIN_RECORD,Samples)==0x30);
 typedef struct {
   WDFDEVICE Device;
   PUCHAR Registers[MG_SPACES];
@@ -37,7 +110,14 @@ typedef struct {
   BOOLEAN SeenStart,ReleaseFaulted;
   MG_INTERFACE_CONTEXT *Interfaces;
   ULONGLONG LnaToken[2],ConnPinsToken;
+  /* GpioClx writes the first output level before ConnectIoPins. Keep it
+   * per physical pin until connect (0 absent, 1 low, 2 high). */
+  CHAR InitialOutput[MG_PINS];
+  MG_DIAG Diag;
 } MG_DEVICE;
+typedef struct { MG_DEVICE *Controller; } MG_DIAG_TIMER_CONTEXT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MG_DIAG_TIMER_CONTEXT,MgGetDiagTimerContext)
+EVT_WDF_TIMER MgDiagTimer;
 /* This WDF context outlives GpioClx resource preparation. Its gate serializes
  * calls with resource release; ConfigurationLock also serializes ordinary GPIO. */
 struct MG_INTERFACE_CONTEXT {
@@ -275,8 +355,127 @@ static VOID BeginTransition(MG_DEVICE *D) {
   InterlockedExchange(&D->PowerTransition,1);
   while (InterlockedCompareExchange(&D->ActiveDirql,0,0))
     KeStallExecutionProcessor(1);
+  RtlZeroMemory(D->InitialOutput,sizeof(D->InitialOutput));
 }
 static VOID EndTransition(MG_DEVICE *D) { InterlockedExchange(&D->PowerTransition,0); }
+/* Counter helpers: interlocked operations only, safe at DIRQL. */
+static MG_DIAG_PIN *MgDiagFind(MG_DEVICE *D,unsigned Pin) {
+  unsigned I;
+  for (I=0;I<MG_DIAG_SLOTS;I++) if (D->Diag.Pins[I].Key==(LONG)Pin+1) return &D->Diag.Pins[I];
+  return NULL;
+}
+static MG_DIAG_PIN *MgDiagClaim(MG_DEVICE *D,unsigned Pin,KINTERRUPT_MODE Mode,KINTERRUPT_POLARITY Polarity) {
+  unsigned I; LONG Prev; MG_DIAG_PIN *T=MgDiagFind(D,Pin);
+  for (I=0;!T && I<MG_DIAG_SLOTS;I++) {
+    Prev=InterlockedCompareExchange(&D->Diag.Pins[I].Key,(LONG)Pin+1,0);
+    if (!Prev || Prev==(LONG)Pin+1) T=&D->Diag.Pins[I];
+  }
+  if (!T) { InterlockedIncrement(&D->Diag.UntrackedEnables); return NULL; }
+  InterlockedExchange(&T->Mode,(LONG)Mode); InterlockedExchange(&T->Polarity,(LONG)Polarity);
+  InterlockedIncrement(&T->Enables);
+  return T;
+}
+typedef enum { MgDiagMasks, MgDiagHits, MgDiagClears } MG_DIAG_BANK_COUNTER;
+static VOID MgDiagCountBank(MG_DEVICE *D,unsigned Bank,ULONG64 Bits,MG_DIAG_BANK_COUNTER Which) {
+  unsigned I; LONG Key; MG_DIAG_PIN *T;
+  if (!Bits) return;
+  for (I=0;I<MG_DIAG_SLOTS;I++) {
+    T=&D->Diag.Pins[I]; Key=T->Key;
+    if (!Key || (ULONG)(Key-1)/32U!=Bank || !(Bits&(1ULL<<((ULONG)(Key-1)%32U)))) continue;
+    InterlockedIncrement(Which==MgDiagMasks?&T->Masks:Which==MgDiagHits?&T->Hits:&T->Clears);
+  }
+}
+/* One valid sample of a claimed slot. Called from the passive timer only. */
+static VOID MgDiagCountSample(MG_DIAG_PIN *T,uint32_t Bits) {
+  LONG Din,Previous;
+  InterlockedIncrement(&T->Samples);
+  if (Bits&MG_SNAPSHOT_PENDING) InterlockedIncrement(&T->PendingSamples);
+  if (Bits&MG_SNAPSHOT_NO_PAD) return;
+  Din=(Bits&MG_SNAPSHOT_INPUT)?2:1;
+  if (Din==2) InterlockedIncrement(&T->DinHighSamples);
+  Previous=InterlockedExchange(&T->LastDin,Din);
+  if (Previous && Previous!=Din) InterlockedIncrement(&T->DinTransitions);
+}
+/* PASSIVE_LEVEL only (skipped otherwise). Hardware bits are sampled through
+ * the DIRQL rundown gate, so no MMIO happens during a power transition. Count
+ * adds the snapshot of every claimed slot to its sample counters; Write
+ * stores the record. Each slot is read once for both. */
+static VOID MgDiagUpdate(MG_DEVICE *D,BOOLEAN Count,BOOLEAN Write) {
+  MG_DIAG_RECORD R; unsigned I; LONG Key; BOOLEAN Sample; uint32_t Bits;
+  if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return;
+  RtlZeroMemory(&R,sizeof(R));
+  Sample=EnterDirql(D);
+  for (I=0;I<MG_DIAG_SLOTS;I++) {
+    MG_DIAG_PIN *T=&D->Diag.Pins[I]; MG_DIAG_PIN_RECORD *P=&R.Pins[I];
+    Key=T->Key; Bits=0;
+    if (Sample && Key && MgSnapshotInterrupt(&D->Core,(unsigned)(Key-1),&Bits)!=MgOk) Bits=0;
+    if (Count && (Bits&MG_SNAPSHOT_VALID)) MgDiagCountSample(T,Bits);
+    P->Pin=Key?(ULONG)(Key-1):MAXULONG;
+    P->Mode=(ULONG)T->Mode; P->Polarity=(ULONG)T->Polarity;
+    P->Enables=(ULONG)T->Enables; P->Disables=(ULONG)T->Disables;
+    P->Masks=(ULONG)T->Masks; P->Unmasks=(ULONG)T->Unmasks; P->Hits=(ULONG)T->Hits;
+    P->Clears=(ULONG)T->Clears; P->Reconfigures=(ULONG)T->Reconfigures;
+    P->LastEnableStatus=T->LastEnableStatus; P->HwBits=Bits;
+    P->Samples=(ULONG)T->Samples; P->DinTransitions=(ULONG)T->DinTransitions;
+    P->DinHighSamples=(ULONG)T->DinHighSamples; P->PendingSamples=(ULONG)T->PendingSamples;
+  }
+  if (Sample) LeaveDirql(D);
+  if (!Write) return;
+  R.Version=MG_DIAG_VERSION; R.Size=sizeof(R); R.SlotCount=MG_DIAG_SLOTS;
+  R.Writes=(ULONG)InterlockedIncrement(&D->Diag.Writes);
+  R.Ticks=(ULONG)D->Diag.Ticks; R.Starts=(ULONG)D->Diag.Starts;
+  R.LastStartStatus=D->Diag.LastStartStatus; R.TimerStatus=D->Diag.TimerStatus;
+  R.ActiveQueries=(ULONG)D->Diag.ActiveQueries;
+  R.ActiveQueriesWithBits=(ULONG)D->Diag.ActiveQueriesWithBits;
+  R.UntrackedEnables=(ULONG)D->Diag.UntrackedEnables;
+  if (D->Core.Active) R.Flags|=MG_DIAG_FLAG_ACTIVE;
+  if (D->Core.Suspended) R.Flags|=MG_DIAG_FLAG_SUSPENDED;
+  if (InterlockedCompareExchange(&D->PowerTransition,0,0)) R.Flags|=MG_DIAG_FLAG_TRANSITION;
+  if (InterlockedCompareExchange(&D->Diag.Run,0,0)) R.Flags|=MG_DIAG_FLAG_TIMER;
+  if (Sample) R.Flags|=MG_DIAG_FLAG_SAMPLED;
+  (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,L"MtkGpio",L"MtkGpioDiag",REG_BINARY,&R,sizeof(R));
+}
+/* Writes the record without adding a sample (controller start). */
+static VOID MgDiagWrite(MG_DEVICE *D) { MgDiagUpdate(D,FALSE,TRUE); }
+/* Passive WDF timer, re-armed only from here; stopped only by MgDiagDisarm.
+ * Every 2 s tick samples; the record is written on the ticks of the
+ * 2 s/120 s then 30 s schedule. */
+VOID MgDiagTimer(WDFTIMER Timer) {
+  MG_DEVICE *D=MgGetDiagTimerContext(Timer)->Controller; LONG Ticks;
+  if (!D) return;
+  Ticks=InterlockedIncrement(&D->Diag.Ticks);
+  MgDiagUpdate(D,TRUE,Ticks<=MG_DIAG_FAST_TICKS || !(Ticks%MG_DIAG_SLOW_TICKS));
+  if (InterlockedCompareExchange(&D->Diag.Run,2,1)==1) {
+    (VOID)WdfTimerStart(Timer,WDF_REL_TIMEOUT_IN_SEC(MG_DIAG_PERIOD));
+    InterlockedExchange(&D->Diag.Run,1);
+  }
+}
+/* PASSIVE_LEVEL, never from the timer callback. */
+static VOID MgDiagPrepare(MG_DEVICE *D,WDFDEVICE Device) {
+  WDF_TIMER_CONFIG Config; WDF_OBJECT_ATTRIBUTES A; WDFTIMER Timer;
+  if (D->Diag.Timer) return;
+  WDF_TIMER_CONFIG_INIT(&Config,MgDiagTimer);
+  Config.AutomaticSerialization=FALSE;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,MG_DIAG_TIMER_CONTEXT);
+  A.ParentObject=Device; A.ExecutionLevel=WdfExecutionLevelPassive;
+  D->Diag.TimerStatus=WdfTimerCreate(&Config,&A,&Timer);
+  if (!NT_SUCCESS(D->Diag.TimerStatus)) return;
+  MgGetDiagTimerContext(Timer)->Controller=D;
+  D->Diag.Timer=Timer;
+}
+static VOID MgDiagArm(MG_DEVICE *D) {
+  if (!D->Diag.Timer) return;
+  InterlockedExchange(&D->Diag.Ticks,0);
+  if (!InterlockedCompareExchange(&D->Diag.Run,1,0))
+    (VOID)WdfTimerStart(D->Diag.Timer,WDF_REL_TIMEOUT_IN_SEC(MG_DIAG_PERIOD));
+}
+/* PASSIVE_LEVEL, never from the timer callback. The callback takes no lock,
+ * so waiting for it here cannot deadlock. */
+static VOID MgDiagDisarm(MG_DEVICE *D) {
+  LONG Prev;
+  while ((Prev=InterlockedCompareExchange(&D->Diag.Run,0,1))==2) KeStallExecutionProcessor(1);
+  if (Prev==1 && D->Diag.Timer) (VOID)WdfTimerStop(D->Diag.Timer,TRUE);
+}
 /* GpioClx owns the WDF PnP/power callbacks, and its
  * GPIO_CLX_ProcessAddDevicePreDeviceCreate already fills this DeviceInit's
  * IRP_MJ_PNP preprocess slot (IRP_MN_QUERY_DEVICE_RELATIONS) and IRP_MJ_POWER.
@@ -339,6 +538,7 @@ NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST 
   D->Device=Device; D->Interfaces=MgGetInterfaceContext(Device);
   if (!D->Interfaces) return STATUS_INVALID_DEVICE_STATE;
   if (D->Interfaces->SurpriseRemoved) return STATUS_DEVICE_REMOVED;
+  MgDiagPrepare(D,Device);
   InterlockedExchange(&D->PowerTransition,1);
   InterlockedExchange(&D->ActiveDirql,0); D->SeenStart=FALSE;
   for (I=0;I<MG_SPACES;I++) {
@@ -373,6 +573,7 @@ NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
   MG_DEVICE *D=Context; MG_INTERFACE_CONTEXT *Q; unsigned I,Drop=0; NTSTATUS S;
   UNREFERENCED_PARAMETER(Device);
   if (!D || !D->Interfaces) return STATUS_INVALID_PARAMETER;
+  MgDiagDisarm(D);
   Q=D->Interfaces; ExAcquireFastMutex(&Q->Gate);
   MgAcquireConfigurationLock(D); BeginTransition(D);
   /* GpioClx calls CLIENT_ReleaseController after hardware becomes inaccessible.
@@ -394,9 +595,9 @@ NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
   while (Drop) { Drop--; MgInterfaceDereference(Q); }
   return S;
 }
-NTSTATUS MgControllerStart(PVOID Context,BOOLEAN Restore,WDF_POWER_DEVICE_STATE Previous) {
-  MG_DEVICE *D=Context; NTSTATUS S;
-  if (!D || !D->Registers[0] || !D->Registers[1]) return STATUS_DEVICE_NOT_READY;
+static NTSTATUS MgStartController(MG_DEVICE *D,BOOLEAN Restore,WDF_POWER_DEVICE_STATE Previous) {
+  NTSTATUS S;
+  if (!D->Registers[0] || !D->Registers[1]) return STATUS_DEVICE_NOT_READY;
   MgAcquireConfigurationLock(D);
   if (D->Interfaces->SurpriseRemoved) {
     MgReleaseConfigurationLock(D); return STATUS_DEVICE_REMOVED;
@@ -423,6 +624,17 @@ NTSTATUS MgControllerStart(PVOID Context,BOOLEAN Restore,WDF_POWER_DEVICE_STATE 
   MgReleaseConfigurationLock(D);
   return S;
 }
+/* GpioClx starts the controller at PASSIVE_LEVEL. Every start is recorded;
+ * a successful one also arms the diagnostic timer. */
+NTSTATUS MgControllerStart(PVOID Context,BOOLEAN Restore,WDF_POWER_DEVICE_STATE Previous) {
+  MG_DEVICE *D=Context; NTSTATUS S;
+  if (!D) return STATUS_DEVICE_NOT_READY;
+  S=MgStartController(D,Restore,Previous);
+  InterlockedIncrement(&D->Diag.Starts); InterlockedExchange(&D->Diag.LastStartStatus,S);
+  if (NT_SUCCESS(S)) MgDiagArm(D);
+  MgDiagWrite(D);
+  return S;
+}
 NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Target) {
   MG_DEVICE *D=Context; NTSTATUS S;
   if (!D) return STATUS_INVALID_PARAMETER;
@@ -443,6 +655,7 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
   if (D->LnaToken[0] || D->LnaToken[1]) {
     MgReleaseConfigurationLock(D); return STATUS_DEVICE_BUSY;
   }
+  MgDiagDisarm(D);
   BeginTransition(D);
   if (Save) {
     // GpioClx supplies no wake selection here. Save and mask the owned lines.
@@ -481,26 +694,33 @@ static NTSTATUS Trigger(KINTERRUPT_MODE Mode,KINTERRUPT_POLARITY Polarity,int *L
   *Level=Mode==LevelSensitive; *High=Polarity==InterruptActiveHigh; return STATUS_SUCCESS;
 }
 NTSTATUS MgInterruptEnable(PVOID Context,PGPIO_ENABLE_INTERRUPT_PARAMETERS P) {
-  MG_DEVICE *D=Context; unsigned N; int Level,High; NTSTATUS S;
+  MG_DEVICE *D=Context; unsigned N; int Level,High; NTSTATUS S; MG_DIAG_PIN *T;
   if (!D || !P) return STATUS_INVALID_PARAMETER;
   S=InterruptPin(P->BankId,P->PinNumber,&N); if (!NT_SUCCESS(S)) return S;
-  S=Trigger(P->InterruptMode,P->Polarity,&Level,&High); if (!NT_SUCCESS(S)) return S;
-  if (P->Flags.AsULONG || P->PullConfiguration>GPIO_PIN_PULL_CONFIGURATION_NONE || P->VendorDataLength)
-    return STATUS_NOT_SUPPORTED;
-  MgAcquireConfigurationLock(D);
-  if (D->Interfaces->SurpriseRemoved) {
-    MgReleaseConfigurationLock(D); return STATUS_DEVICE_REMOVED;
+  T=MgDiagClaim(D,N,P->InterruptMode,P->Polarity);
+  S=Trigger(P->InterruptMode,P->Polarity,&Level,&High);
+  if (NT_SUCCESS(S) &&
+      (P->Flags.AsULONG || P->PullConfiguration>GPIO_PIN_PULL_CONFIGURATION_NONE || P->VendorDataLength))
+    S=STATUS_NOT_SUPPORTED;
+  if (NT_SUCCESS(S)) {
+    MgAcquireConfigurationLock(D);
+    if (D->Interfaces->SurpriseRemoved) S=STATUS_DEVICE_REMOVED;
+    else {
+      GPIO_CLX_AcquireInterruptLock(D,P->BankId);
+      S=Convert(MgEnableEx(&D->Core,N,Level,High,(MG_PULL)P->PullConfiguration));
+      GPIO_CLX_ReleaseInterruptLock(D,P->BankId);
+    }
+    MgReleaseConfigurationLock(D);
   }
-  GPIO_CLX_AcquireInterruptLock(D,P->BankId);
-  S=Convert(MgEnableEx(&D->Core,N,Level,High,(MG_PULL)P->PullConfiguration));
-  GPIO_CLX_ReleaseInterruptLock(D,P->BankId);
-  MgReleaseConfigurationLock(D); return S;
+  if (T) InterlockedExchange(&T->LastEnableStatus,S);
+  return S;
 }
 NTSTATUS MgInterruptDisable(PVOID Context,PGPIO_DISABLE_INTERRUPT_PARAMETERS P) {
   MG_DEVICE *D=Context; unsigned N; NTSTATUS S;
   if (!D || !P) return STATUS_INVALID_PARAMETER;
   S=InterruptPin(P->BankId,P->PinNumber,&N); if (!NT_SUCCESS(S)) return S;
   if (N!=MG_PMIC_IRQ_PIN && N>=MG_IRQ_PINS) return STATUS_INVALID_PARAMETER;
+  { MG_DIAG_PIN *T=MgDiagFind(D,N); if (T) InterlockedIncrement(&T->Disables); }
   MgAcquireConfigurationLock(D);
   if (D->Interfaces->SurpriseRemoved) {
     MgReleaseConfigurationLock(D); return STATUS_DEVICE_REMOVED;
@@ -518,6 +738,7 @@ NTSTATUS MgInterruptUnmask(PVOID Context,PGPIO_ENABLE_INTERRUPT_PARAMETERS P) {
   MG_DEVICE *D=Context; unsigned N; NTSTATUS S;
   if (!D || !P) return STATUS_INVALID_PARAMETER;
   S=InterruptPin(P->BankId,P->PinNumber,&N); if (!NT_SUCCESS(S)) return S;
+  { MG_DIAG_PIN *T=MgDiagFind(D,N); if (T) InterlockedIncrement(&T->Unmasks); }
   if (!EnterDirql(D)) return STATUS_DEVICE_NOT_READY;
   S=Convert(MgUnmask(&D->Core,N)); LeaveDirql(D); return S;
 }
@@ -526,6 +747,7 @@ NTSTATUS MgInterruptMask(PVOID Context,PGPIO_MASK_INTERRUPT_PARAMETERS P) {
   if (!D || !P) return STATUS_INVALID_PARAMETER;
   P->FailedMask=P->PinMask;
   if (P->PinMask>>32) return STATUS_INVALID_PARAMETER;
+  MgDiagCountBank(D,P->BankId,P->PinMask,MgDiagMasks);
   if (!EnterDirql(D)) return STATUS_DEVICE_NOT_READY;
   S=Convert(MgMask(&D->Core,P->BankId,(uint32_t)P->PinMask));
   LeaveDirql(D); if (NT_SUCCESS(S)) P->FailedMask=0; return S;
@@ -533,9 +755,18 @@ NTSTATUS MgInterruptMask(PVOID Context,PGPIO_MASK_INTERRUPT_PARAMETERS P) {
 NTSTATUS MgActiveInterrupts(PVOID Context,PGPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETERS P) {
   MG_DEVICE *D=Context; uint32_t Active,Enabled; NTSTATUS S;
   if (!D || !P || P->EnabledMask>>32) return STATUS_INVALID_PARAMETER;
+  InterlockedIncrement(&D->Diag.ActiveQueries);
   if (!EnterDirql(D)) return STATUS_DEVICE_NOT_READY;
   S=Convert(MgQuery(&D->Core,P->BankId,(uint32_t)P->EnabledMask,&Active,&Enabled));
-  LeaveDirql(D); if (NT_SUCCESS(S)) P->ActiveMask=Active; return S;
+  LeaveDirql(D);
+  if (NT_SUCCESS(S)) {
+    P->ActiveMask=Active;
+    if (Active) {
+      InterlockedIncrement(&D->Diag.ActiveQueriesWithBits);
+      MgDiagCountBank(D,P->BankId,Active,MgDiagHits);
+    }
+  }
+  return S;
 }
 NTSTATUS MgEnabledInterrupts(PVOID Context,PGPIO_QUERY_ENABLED_INTERRUPTS_PARAMETERS P) {
   MG_DEVICE *D=Context; uint32_t Active,Enabled; NTSTATUS S;
@@ -549,6 +780,7 @@ NTSTATUS MgClearInterrupts(PVOID Context,PGPIO_CLEAR_ACTIVE_INTERRUPTS_PARAMETER
   if (!D || !P) return STATUS_INVALID_PARAMETER;
   P->FailedClearMask=P->ClearActiveMask;
   if (P->ClearActiveMask>>32) return STATUS_INVALID_PARAMETER;
+  MgDiagCountBank(D,P->BankId,P->ClearActiveMask,MgDiagClears);
   if (!EnterDirql(D)) return STATUS_DEVICE_NOT_READY;
   S=Convert(MgAck(&D->Core,P->BankId,(uint32_t)P->ClearActiveMask));
   LeaveDirql(D); if (NT_SUCCESS(S)) P->FailedClearMask=0; return S;
@@ -559,10 +791,12 @@ NTSTATUS MgReconfigure(PVOID Context,PGPIO_RECONFIGURE_INTERRUPTS_PARAMETERS P) 
   S=InterruptPin(P->BankId,P->PinNumber,&N); if (!NT_SUCCESS(S)) return S;
   S=Trigger(P->InterruptMode,P->Polarity,&Level,&High); if (!NT_SUCCESS(S)) return S;
   if (P->Flags.AsULONG) return STATUS_NOT_SUPPORTED;
+  { MG_DIAG_PIN *T=MgDiagFind(D,N); if (T) InterlockedIncrement(&T->Reconfigures); }
   if (!EnterDirql(D)) return STATUS_DEVICE_NOT_READY;
   S=Convert(MgConfigureInterrupt(&D->Core,N,Level,High)); LeaveDirql(D); return S;
 }
-static NTSTATUS IoPins(MG_DEVICE *D,unsigned Bank,const PIN_NUMBER *Pins,ULONG Count,int Connect,int Preserve,int Mode,MG_PULL Pull) {
+static NTSTATUS IoPins(MG_DEVICE *D,unsigned Bank,const PIN_NUMBER *Pins,ULONG Count,int Connect,
+    int Preserve,int Mode,MG_PULL Pull,const CHAR *Initial) {
   ULONG I,J; unsigned N; NTSTATUS S;
   if (!D || !Pins || !Count || Count>32 || Bank>=MG_BANKS) return STATUS_INVALID_PARAMETER;
   MgAcquireConfigurationLock(D);
@@ -582,7 +816,9 @@ static NTSTATUS IoPins(MG_DEVICE *D,unsigned Bank,const PIN_NUMBER *Pins,ULONG C
   GPIO_CLX_AcquireInterruptLock(D,(BANK_ID)Bank);
   for (I=0;I<Count;I++) {
     N=Bank*32U+Pins[I];
-    S=Convert(Connect?MgConnectEx(&D->Core,N,Mode,Pull):MgDisconnectInputOutput(&D->Core,N,Preserve));
+    int Level=Mode==2?Initial[I]-1:-1;
+    S=Convert(Connect?MgConnectWithLevel(&D->Core,N,Mode,Pull,Level):
+                      MgDisconnectInputOutput(&D->Core,N,Preserve));
     if (!NT_SUCCESS(S)) break;
   }
   if (!NT_SUCCESS(S) && Connect) {
@@ -601,16 +837,83 @@ Done:
   MgReleaseConfigurationLock(D); return S;
 }
 NTSTATUS MgConnectIo(PVOID Context,PGPIO_CONNECT_IO_PINS_PARAMETERS P) {
-  if (!P) return STATUS_INVALID_PARAMETER;
+  MG_DEVICE *D=Context;
+  CHAR Initial[32];
+  if (!D || !P || !P->PinNumberTable || !P->PinCount || P->PinCount>32 ||
+      P->BankId>=MG_BANKS) return STATUS_INVALID_PARAMETER;
+  /* Consume only the requested pins, even on a rejected connect. */
+  for (ULONG I=0;I<P->PinCount;I++) {
+    unsigned N;
+    NTSTATUS S=Pin(P->BankId,P->PinNumberTable[I],&N);
+    if (!NT_SUCCESS(S)) return S;
+    Initial[I]=InterlockedExchange8(&D->InitialOutput[N],0);
+  }
   if ((P->ConnectMode!=ConnectModeInput && P->ConnectMode!=ConnectModeOutput) ||
       P->PullConfiguration>GPIO_PIN_PULL_CONFIGURATION_NONE ||
       P->DebounceTimeout || P->VendorDataLength || P->ConnectFlags.AsULONG) return STATUS_NOT_SUPPORTED;
   if (P->DriveStrength) return STATUS_NOT_SUPPORTED;
-  return IoPins(Context,P->BankId,P->PinNumberTable,P->PinCount,1,0,P->ConnectMode==ConnectModeOutput?2:1,(MG_PULL)P->PullConfiguration);
+  return IoPins(Context,P->BankId,P->PinNumberTable,P->PinCount,1,0,P->ConnectMode==ConnectModeOutput?2:1,(MG_PULL)P->PullConfiguration,Initial);
 }
 NTSTATUS MgDisconnectIo(PVOID Context,PGPIO_DISCONNECT_IO_PINS_PARAMETERS P) {
   if (!P || (P->DisconnectFlags.AsULONG&~1U)) return STATUS_INVALID_PARAMETER;
-  return IoPins(Context,P->BankId,P->PinNumberTable,P->PinCount,0,P->DisconnectFlags.PreserveConfiguration,0,MgPullDefault);
+  return IoPins(Context,P->BankId,P->PinNumberTable,P->PinCount,0,P->DisconnectFlags.PreserveConfiguration,0,MgPullDefault,NULL);
+}
+/* MsftFunctionConfig server. GpioClx has already arbitrated the resource; the
+ * core still refuses pins held by GPIO, interrupt, LNA or CONN owners. */
+static NTSTATUS FunctionPins(MG_DEVICE *D,unsigned Bank,const PIN_NUMBER *Pins,ULONG Count,int Connect,
+    unsigned Function,MG_PULL Pull,int Drive) {
+  ULONG I,J; unsigned N; NTSTATUS S;
+  if (!D || !Pins || !Count || Count>32 || Bank>=MG_BANKS) return STATUS_INVALID_PARAMETER;
+  MgAcquireConfigurationLock(D);
+  if (D->Interfaces->SurpriseRemoved) { S=STATUS_DEVICE_REMOVED; goto Done; }
+  /* Reject the entire malformed/duplicate request before touching any pin. */
+  for (I=0;I<Count;I++) {
+    MG_PIN *P;
+    S=Pin(Bank,Pins[I],&N); if (!NT_SUCCESS(S)) goto Done;
+    P=&D->Core.Pin[N];
+    if (Connect ? (MgConnPinsOwns(&D->Core,N) || P->Saved || P->Kind) :
+        (!P->Saved || P->Kind!=MG_FUNCTION_KIND)) {
+      S=Connect?STATUS_DEVICE_BUSY:STATUS_INVALID_PARAMETER; goto Done;
+    }
+    for (J=0;J<I;J++) if (Pins[I]==Pins[J]) { S=STATUS_INVALID_PARAMETER; goto Done; }
+  }
+  GPIO_CLX_AcquireInterruptLock(D,(BANK_ID)Bank);
+  for (I=0;I<Count;I++) {
+    N=Bank*32U+Pins[I];
+    S=Convert(Connect?MgConnectFunction(&D->Core,N,Function,Pull,Drive):MgDisconnectFunction(&D->Core,N));
+    if (!NT_SUCCESS(S)) break;
+  }
+  if (!NT_SUCCESS(S) && Connect) {
+    /* Undo earlier pins and retry a snapshot the failed pin could not restore. */
+    for (J=0;J<=I && J<Count;J++) {
+      N=Bank*32U+Pins[J];
+      if (D->Core.Pin[N].Saved) (void)MgDisconnect(&D->Core,N,0);
+    }
+  }
+  GPIO_CLX_ReleaseInterruptLock(D,(BANK_ID)Bank);
+Done:
+  MgReleaseConfigurationLock(D); return S;
+}
+/* VendorData is optional: one byte 0x80|raw drive (0..7). */
+NTSTATUS MgConnectFunctionConfig(PVOID Context,PGPIO_CONNECT_FUNCTION_CONFIG_PINS_PARAMETERS P) {
+  int Drive=-1;
+  if (!P) return STATUS_INVALID_PARAMETER;
+  if (P->FunctionNumber<1 || P->FunctionNumber>7 ||
+      P->PullConfiguration>GPIO_PIN_PULL_CONFIGURATION_NONE || P->ConnectFlags.AsULONG) return STATUS_NOT_SUPPORTED;
+  if (P->VendorDataLength) {
+    UCHAR Value;
+    if (P->VendorDataLength!=1) return STATUS_NOT_SUPPORTED;
+    if (!P->VendorData) return STATUS_INVALID_PARAMETER;
+    Value=*(const UCHAR *)P->VendorData;
+    if ((Value&0xF8U)!=0x80U) return STATUS_NOT_SUPPORTED;
+    Drive=Value&7;
+  }
+  return FunctionPins(Context,P->BankId,P->PinNumberTable,P->PinCount,1,P->FunctionNumber,
+      (MG_PULL)P->PullConfiguration,Drive);
+}
+NTSTATUS MgDisconnectFunctionConfig(PVOID Context,PGPIO_DISCONNECT_FUNCTION_CONFIG_PINS_PARAMETERS P) {
+  if (!P || P->DisconnectFlags.AsULONG) return STATUS_INVALID_PARAMETER;
+  return FunctionPins(Context,P->BankId,P->PinNumberTable,P->PinCount,0,0,MgPullDefault,-1);
 }
 NTSTATUS MgReadPins(PVOID Context,PGPIO_READ_PINS_MASK_PARAMETERS P) {
   MG_DEVICE *D=Context; uint32_t Value; NTSTATUS S;
@@ -622,9 +925,26 @@ NTSTATUS MgReadPins(PVOID Context,PGPIO_READ_PINS_MASK_PARAMETERS P) {
 NTSTATUS MgWritePins(PVOID Context,PGPIO_WRITE_PINS_MASK_PARAMETERS P) {
   MG_DEVICE *D=Context;
   NTSTATUS S;
-  if (!D || !P || P->Flags.AsULONG || ((P->SetMask|P->ClearMask)>>32)) return STATUS_INVALID_PARAMETER;
+  uint32_t New=0;
+  if (!D || !P || P->BankId>=MG_BANKS || P->Flags.AsULONG ||
+      ((P->SetMask|P->ClearMask)>>32) || (P->SetMask&P->ClearMask)) return STATUS_INVALID_PARAMETER;
   if (!EnterDirql(D)) return STATUS_DEVICE_NOT_READY;
-  S=Convert(MgWrite(&D->Core,P->BankId,(uint32_t)P->SetMask,(uint32_t)P->ClearMask));
+  /* Only free physical pins can await connection. MgWrite validates the
+   * entire remainder before writing any already connected outputs. */
+  unsigned Bank=P->BankId;
+  uint32_t Set=(uint32_t)P->SetMask,Clear=(uint32_t)P->ClearMask;
+  for (unsigned N=Bank*32U;N<MG_PINS && N<(Bank+1)*32U;N++) {
+    uint32_t Bit=1U<<(N%32U);
+    if (((Set|Clear)&Bit) && !D->Core.Pin[N].Saved && !D->Core.Pin[N].Kind &&
+        !(D->Core.Owned[Bank]&Bit) && !MgConnPinsOwns(&D->Core,N)) New|=Bit;
+  }
+  S=Convert(MgWrite(&D->Core,Bank,Set&~New,Clear&~New));
+  if (NT_SUCCESS(S) && New) {
+    for (unsigned I=0;I<32;I++) {
+      uint32_t Bit=1U<<I;
+      if (New&Bit) InterlockedExchange8(&D->InitialOutput[Bank*32U+I],(Set&Bit)?2:1);
+    }
+  }
   LeaveDirql(D); return S;
 }
 NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
@@ -655,7 +975,10 @@ NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   ConnPins.Write=MgConnWrite; ConnPins.Release=MgConnRelease;
   WDF_QUERY_INTERFACE_CONFIG_INIT(&Query,(PINTERFACE)&ConnPins,&GUID_MTK_CONN_PINS_INTERFACE_V1,NULL);
   S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return S;
-  return WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_CONN_PINS,NULL);
+  S=WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_CONN_PINS,NULL);
+  if (!NT_SUCCESS(S)) return S;
+  /* In DeviceAdd, WDF enables the marker on PnP start and disables it on stop. */
+  return WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_GPIO_OUTPUT_READY,NULL);
 }
 VOID MgDriverUnload(WDFDRIVER Driver) { (void)GPIO_CLX_UnregisterClient(Driver); }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
@@ -672,5 +995,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
   R.CLIENT_ClearActiveInterrupts=MgClearInterrupts; R.CLIENT_ReconfigureInterrupt=MgReconfigure;
   R.CLIENT_ConnectIoPins=MgConnectIo; R.CLIENT_DisconnectIoPins=MgDisconnectIo;
   R.CLIENT_ReadGpioPinsUsingMask=MgReadPins; R.CLIENT_WriteGpioPinsUsingMask=MgWritePins;
+  R.CLIENT_ConnectFunctionConfigPins=MgConnectFunctionConfig;
+  R.CLIENT_DisconnectFunctionConfigPins=MgDisconnectFunctionConfig;
   return GPIO_CLX_RegisterClient(Driver,&R,Path);
 }

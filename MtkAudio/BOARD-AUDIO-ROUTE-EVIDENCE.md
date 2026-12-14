@@ -213,7 +213,7 @@ board profile IDs. No hardware operations or routing changes were performed.
 
 ## Read-only DL1/I2S3 selection observation
 
-`T70AfeObserveDl1I2s3` accepts an explicit read callback and returns both raw
+`MtkAfeObserveDl1I2s3` accepts an explicit read callback and returns both raw
 connection registers and their two DL1 selection bits only after both reads
 succeed. It never writes routing, replaces DAPM, enables clocks or starts DMA.
 Other mixer sources can remain selected; two set bits are not playback proof.
@@ -225,8 +225,8 @@ Pinned same-SoC public evidence (different board, GPL-2.0):
 - [Interconnection definitions](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/d26d588883468251678619757cc9f0f6a5f37cb8/sound/soc/mediatek/mt6789/mt6789-interconnection.h): DL1 channel bits 5/6.
 - [Register definitions](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/d26d588883468251678619757cc9f0f6a5f37cb8/sound/soc/mediatek/mt6789/mt6789-reg.h): CONN0/CONN1 AFE-relative offsets 0x20/0x24.
 
-These values match the T70 stock descriptor bytes at .data 0x60b8/0x6668
-re-read above; the T70 XML, not the Xiaomi board, supplies the named board path.
+These values match the tablet stock descriptor bytes at .data 0x60b8/0x6668
+re-read above; the tablet XML, not the Xiaomi board, supplies the named board path.
 This is an independently written callback observer using corroborated hardware
 facts. No GPL implementation, tables, headers or DAPM code were copied into the
 BSD-licensed component; the linked source retains its GPL-2.0 license. This
@@ -269,7 +269,7 @@ No hardware callback, write, power, I2C or MMIO operation is involved.
 
 ### Paired serial configuration observation
 
-`T70AwPairSerialObserve` connects the strict pair-profile view to serial field
+`AwPairSerialObserve` connects the strict pair-profile view to serial field
  decoding. It requires exactly one record each for 0x06/07/08/13 in each selected
 channel, rejects missing/duplicate records and unsupported decoded fields, and
 publishes both channels only after all checks pass. It copies values rather than
@@ -286,8 +286,8 @@ No hardware access or WDK execution is involved.
 
 ### Explicit Windows SPB pair observation
 
-`T70AwSpbProbePair` connects two caller-owned, already opened WDF I/O targets to
-`T70Aw88261PairProbe` via the actual `T70AwSpbReadRegister` adapter. It rejects
+`AwSpbProbePair` connects two caller-owned, already opened WDF I/O targets to
+`Aw88261PairProbe` via the actual `AwSpbReadRegister` adapter. It rejects
 NULL/reused handles and non-PASSIVE calls before reads; board tuples are checked
 by the shared pair core. It stops at the first failed ID/status read and retains
 the failing channel, stage, and transport status, publishing neither channel on
@@ -346,7 +346,7 @@ and [WdfIoTargetClose](https://learn.microsoft.com/en-us/windows-hardware/driver
 The pinned MT6789 I2S source still exposes DL1 mixer selection through
 SOC_DAPM_SINGLE_AUTODISABLE, not a standalone initialization transaction.
 Its I2S3 route declarations connect the output to enable, HD and MCLK/APLL
-supply widgets. This matches the previously recovered T70 mixer descriptor's
+supply widgets. This matches the previously recovered MT6789 mixer descriptor's
 `snd_soc_dapm_put_volsw` callback and the stock XML's named controls; it does
 not prove a raw MMIO replacement order or ownership/rollback behavior.
 

@@ -4,7 +4,7 @@
 set -euo pipefail
 ISO=/mnt/mac/Users/you/Downloads/Windows11_Client_arm64_ko-kr_26300_9457.iso
 KIT=/mnt/mac/Users/you/.tmp/teclast-t70pro/install-kit-20261129b
-W=~/t70q/vmtest-20261129b
+W=~/woaq/vmtest-20261129b
 mkdir -p $W && cd $W
 rm -f stick.img
 truncate -s 16G stick.img

@@ -1,0 +1,318 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Host test of the SC89890H charging policy against a register model. */
+#include "ChargerCore.h"
+#include <stdio.h>
+#include <string.h>
+
+static unsigned Checks;
+#define CHECK(Condition) do { \
+  ++Checks; \
+  if (!(Condition)) { \
+    fprintf(stderr, "charger core check failed at line %d: %s\n", __LINE__, #Condition); \
+    return __LINE__; \
+  } \
+} while (0)
+
+typedef struct {
+  uint8_t Regs[MTK_CHARGER_CORE_REGISTERS];
+  uint8_t Pin;
+  unsigned Writes;
+  unsigned Kicks;
+  unsigned PinWrites;
+  int FailReads;
+  int StuckRegister;     /* writes to it are ignored, -1 none */
+  int Bc12Polls;         /* reads of REG02 until detection completes */
+  uint8_t Bc12Result;    /* VBUS_STAT the detection reports */
+  unsigned Bc12Starts;
+  uint64_t Now;
+} CHIP;
+
+static int ChipRead(void *Context, uint8_t Register, uint8_t *Value) {
+  CHIP *C = Context;
+  if (C->FailReads) return 1;
+  if (Register == 0x02U && (C->Regs[2] & 0x02U) && C->Bc12Polls > 0 && --C->Bc12Polls == 0) {
+    C->Regs[2] &= (uint8_t)~0x02U;
+    C->Regs[0x0B] = (uint8_t)((C->Bc12Result << 5) | 0x04U | (C->Regs[0x0B] & 0x18U));
+  }
+  *Value = C->Regs[Register];
+  return 0;
+}
+static int ChipWrite(void *Context, uint8_t Register, uint8_t Value) {
+  CHIP *C = Context;
+  C->Writes++;
+  if ((int)Register == C->StuckRegister) return 0;
+  if (Register == 0x03U && (Value & 0x40U)) { C->Kicks++; Value &= (uint8_t)~0x40U; }
+  if (Register == 0x02U && (Value & 0x02U) && !(C->Regs[2] & 0x02U)) {
+    C->Bc12Starts++;
+    C->Bc12Polls = 4;
+  }
+  C->Regs[Register] = Value;
+  return 0;
+}
+static int ChipPin(void *Context, uint8_t Value) {
+  CHIP *C = Context; C->Pin = Value; C->PinWrites++; return 0;
+}
+static int ChipDelay(void *Context, uint32_t Ms) { ((CHIP *)Context)->Now += Ms; return 0; }
+static uint64_t ChipNow(void *Context) { return ((CHIP *)Context)->Now; }
+
+static void ChipReset(CHIP *C) {
+  memset(C, 0, sizeof(*C));
+  C->StuckRegister = -1;
+  C->Pin = 0;
+  /* Power-on defaults that matter here; part code 4 (SC89890H). */
+  C->Regs[0x00] = 0x08; C->Regs[0x02] = 0x3D; C->Regs[0x03] = 0x1A; C->Regs[0x04] = 0x20;
+  C->Regs[0x05] = 0x13; C->Regs[0x06] = 0x5E; C->Regs[0x07] = 0x9D; C->Regs[0x08] = 0x03;
+  C->Regs[0x0A] = 0x73; C->Regs[0x0D] = 0x12; C->Regs[0x0E] = 0x50; C->Regs[0x0F] = 0x50;
+  C->Regs[0x14] = 0x20;
+}
+static void Plug(CHIP *C, unsigned VbusMv) {
+  C->Regs[0x0B] = (uint8_t)((C->Regs[0x0B] & 0x18U) | 0x04U);
+  C->Regs[0x11] = (uint8_t)(0x80U | ((VbusMv - 2600U) / 100U));
+}
+static void Unplug(CHIP *C) { C->Regs[0x0B] &= 0x18U; C->Regs[0x11] = 0; }
+static unsigned InputMa(const CHIP *C) { return 100U + 50U * (C->Regs[0] & 0x3FU); }
+static unsigned ChargeMa(const CHIP *C) { return 60U * (C->Regs[4] & 0x7FU); }
+static unsigned CvMv(const CHIP *C) { return 3840U + 16U * (C->Regs[6] >> 2); }
+static unsigned VindpmMv(const CHIP *C) { return 2600U + 100U * (C->Regs[0x0D] & 0x7FU); }
+
+static MTK_CHARGER_CORE_INPUTS Typec(uint8_t Kind, uint8_t Rp, uint8_t Flags) {
+  MTK_CHARGER_CORE_INPUTS I;
+  memset(&I, 0, sizeof(I));
+  I.TemperatureDeciC = 250; I.TemperatureValid = 1;
+  I.BatteryVoltageMv = 4200; I.BatteryVoltageValid = 1;
+  I.UiPercent = 50;
+  I.InputValid = 1;
+  I.Input.Size = sizeof(I.Input);
+  I.Input.Kind = Kind; I.Input.Rp = Rp; I.Input.Flags = Flags;
+  I.Input.VoltageMv = 5000; I.Input.CurrentMa = Rp == MtkChargerRp3000 ? 3000 :
+                                                 Rp == MtkChargerRp1500 ? 1500 : 500;
+  return I;
+}
+
+int main(void) {
+  MTK_CHARGER_CORE Core;
+  MTK_CHARGER_CORE_INPUTS In;
+  MTK_CHARGER_CORE_TARGET T;
+  CHIP Chip;
+  MTK_CHARGER_CORE_IO Io = {&Chip, ChipRead, ChipWrite, ChipPin, ChipDelay, ChipNow};
+  unsigned Writes;
+
+  /* A part that is not an SC89890H is never written. */
+  ChipReset(&Chip); Chip.Regs[0x14] = 0x08;
+  MtkChargerCoreInitialize(&Core);
+  In = Typec(MtkChargerInputNone, MtkChargerRpNone, 0);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreUnsupported);
+  CHECK(Chip.Writes == 0 && Chip.PinWrites == 0 && Core.State == MtkChargerCoreFault);
+  /* A bus failure writes nothing and does not kick. */
+  ChipReset(&Chip); Chip.FailReads = 1;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreIoError);
+  CHECK(Chip.Writes == 0 && Chip.Kicks == 0);
+
+  /* Unplugged: stock init values, 100 mA input, watchdog armed and kicked. */
+  ChipReset(&Chip);
+  MtkChargerCoreInitialize(&Core);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Core.State == MtkChargerCoreOffline && Chip.Kicks == 1);
+  CHECK(InputMa(&Chip) == 100 && CvMv(&Chip) == 4400 && VindpmMv(&Chip) == 4600);
+  CHECK((Chip.Regs[0] & 0xC0U) == 0 && (Chip.Regs[0x0D] & 0x80U));
+  CHECK(Chip.Regs[0x05] == 0x33 && (Chip.Regs[0x06] & 3U) == 2U);
+  CHECK((Chip.Regs[0x07] & 0xFEU) == 0x94 && (Chip.Regs[0x07] & 1U) == 1U);
+  CHECK((Chip.Regs[0x08] & 0xFCU) == 0 && (Chip.Regs[0x08] & 3U) == 3U);
+  CHECK((Chip.Regs[0x02] & 0x59U) == 0x40 && (Chip.Regs[0x02] & 0xA6U) == 0x24U);
+  CHECK((Chip.Regs[0x03] & 0x1FU) == 0x1A && Chip.Pin == 0);
+  CHECK(Chip.Regs[0x0A] == 0x73);
+  Writes = Chip.Writes;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Writes == Writes + 1 && Chip.Kicks == 2);
+
+  /* A power-good input with CHG_STAT zero is online but not charging. */
+  Plug(&Chip, 5000);
+  In = Typec(MtkChargerInputVbusOnly, MtkChargerRpNone, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Core.State == MtkChargerCoreNotCharging);
+  Chip.Regs[0x0B] |= 0x10U; /* fast charge */
+  /* DCP found by the chip's BC1.2 with idle data lines: 2050 / 2040 mA. */
+  Plug(&Chip, 5000); Chip.Bc12Result = 3;
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Bc12Starts == 1 && Core.Bc12 == MtkChargerBc12Dcp);
+  CHECK(InputMa(&Chip) == 2050 && ChargeMa(&Chip) == 2040 && Core.State == MtkChargerCoreCharging);
+  CHECK(VindpmMv(&Chip) == 4600 && (Chip.Regs[0x02] & 0x02U) == 0);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Bc12Starts == 1);
+  /* Dynamic input voltage limit from the battery voltage. */
+  In.BatteryVoltageMv = 3800;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && VindpmMv(&Chip) == 4200);
+  In.BatteryVoltageMv = 4000;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && VindpmMv(&Chip) == 4400);
+  In.BatteryVoltageMv = 4200;
+  /* Charge termination. */
+  Chip.Regs[0x0B] |= 0x18U;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.State == MtkChargerCoreDone);
+  Chip.Regs[0x0B] &= (uint8_t)~0x18U;
+
+  /* Unplug and replug: unknown twice, then the DCP limits, as stock. */
+  Unplug(&Chip);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 100);
+  Plug(&Chip, 5000); Chip.Bc12Result = 5;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Bc12Starts == 3 && Core.Bc12Done && Core.Bc12 == MtkChargerBc12Unknown);
+  CHECK(InputMa(&Chip) == 2050 && ChargeMa(&Chip) == 2040);
+  CHECK((Core.Target.Limits & (MTK_CHARGER_LIMIT_UNKNOWN_SOURCE | MTK_CHARGER_LIMIT_BC12)) ==
+        (MTK_CHARGER_LIMIT_UNKNOWN_SOURCE | MTK_CHARGER_LIMIT_BC12));
+  /* Non-standard adapters get the DCP limits as well. */
+  Unplug(&Chip);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  Plug(&Chip, 5000); Chip.Bc12Result = 6;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.Bc12 == MtkChargerBc12NonStandard);
+  CHECK(InputMa(&Chip) == 2050 && ChargeMa(&Chip) == 2040);
+  /* Rp 3000 at 5 V lifts a non-SDP/CDP source to 3 A, Rp 1500 to 1.5 A / 2 A. */
+  In = Typec(MtkChargerInputTypec, MtkChargerRp3000, 0);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 3000 && ChargeMa(&Chip) == 3000);
+  In = Typec(MtkChargerInputTypec, MtkChargerRp1500, 0);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 1500 && ChargeMa(&Chip) == 1980);
+
+  /* The hub keeps D+/D- busy. Without detection, respect the reported Rp. */
+  Unplug(&Chip);
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  Plug(&Chip, 5000); Chip.Bc12Result = 1;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Bc12Starts == 4 && Core.Bc12 == MtkChargerBc12Unknown && InputMa(&Chip) == 500);
+  In.Input.Rp = MtkChargerRp1500;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 1500);
+  In.Input.Rp = MtkChargerRp3000;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 3000);
+  In.InputValid = 0;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+  CHECK(Chip.Bc12Starts == 4 && (Core.Target.Limits & MTK_CHARGER_LIMIT_UNKNOWN_SOURCE));
+  /* A BC1.2 result from the port client wins: SDP stays at 500 mA. */
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  In.Input.Bc12 = MtkChargerBc12Sdp;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+  CHECK(Chip.Bc12Starts == 4);
+
+  /* PD 9 V 2 A: input 2 A, charge 3.6 A, MIVR 7.8 V; from 90 % basic limits. */
+  In = Typec(MtkChargerInputPdFixed, MtkChargerRp3000, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  In.Input.VoltageMv = 9000; In.Input.CurrentMa = 2000;
+  Plug(&Chip, 9000);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 2000 && ChargeMa(&Chip) == 3600 && VindpmMv(&Chip) == 7800);
+  In.Input.CurrentMa = 3000; In.Input.VoltageMv = 5000; Plug(&Chip, 5000);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 2100 && VindpmMv(&Chip) == 4600);
+  In.UiPercent = 92;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 2050 && ChargeMa(&Chip) == 2040);
+  /* A request in flight holds the limits; a hard reset drops to 500 mA. */
+  In.Input.Flags |= MTK_CHARGER_INPUT_REQUESTING; In.Input.CurrentMa = 500;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 2050);
+  In.Input.Flags = MTK_CHARGER_INPUT_HARD_RESET;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 500 && ChargeMa(&Chip) == 480);
+  /* PPS is never requested; if it shows up, USB default. So is a PD report
+   * without a usable voltage and current. */
+  In = Typec(MtkChargerInputPdPps, MtkChargerRp3000, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  In.Input.CurrentMa = 3000;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+  In = Typec(MtkChargerInputPdFixed, MtkChargerRp3000, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  In.Input.VoltageMv = 9000; In.Input.CurrentMa = 0;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+
+  /* Temperature window and the conservative CV. */
+  In = Typec(MtkChargerInputTypec, MtkChargerRp3000, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  In.TemperatureDeciC = 600;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Pin == 1 && (Chip.Regs[3] & 0x10U) == 0 && Core.State == MtkChargerCoreNotCharging);
+  CHECK(CvMv(&Chip) == 4288);
+  In.TemperatureDeciC = 585;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
+  In.TemperatureDeciC = 575;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Pin == 0 && (Chip.Regs[3] & 0x10U) && CvMv(&Chip) == 4288);
+  In.TemperatureDeciC = 460;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && CvMv(&Chip) == 4400);
+  In.TemperatureDeciC = -95;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
+  In.TemperatureDeciC = -75;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
+  In.TemperatureDeciC = -65;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 0 && CvMv(&Chip) == 4288);
+  In.TemperatureDeciC = 70;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && CvMv(&Chip) == 4400);
+  In.TemperatureValid = 0;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 500 && ChargeMa(&Chip) == 480 && CvMv(&Chip) == 4288 && Chip.Pin == 0);
+  In.TemperatureValid = 1;
+
+  /* VBUS over 10.5 V stops charging. */
+  Plug(&Chip, 10600);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
+  CHECK(Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP);
+  Plug(&Chip, 5000);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 0);
+
+  /* Boosting: the kick is the only write. */
+  Writes = Chip.Writes;
+  In.OtgActive = 1;
+  Chip.Regs[0x03] |= 0x20U;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Writes == Writes + 1 && Core.State == MtkChargerCoreBoosting && !Core.VbusPresent);
+  In.OtgActive = 0;
+
+  /* A watchdog reset puts defaults back: the next cycle restores them. */
+  ChipReset(&Chip); Plug(&Chip, 5000);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 3000 && (Chip.Regs[0x07] & 0x30U) == 0x10U);
+  /* A value that does not hold: safe limits, no kick. */
+  Chip.StuckRegister = 0x04; Chip.Regs[4] = 0x20;
+  Writes = Chip.Kicks;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreVerifyError);
+  CHECK(Chip.Kicks == Writes && InputMa(&Chip) == 500 && Core.State == MtkChargerCoreFault);
+  CHECK(Core.Target.Limits & MTK_CHARGER_LIMIT_FALLBACK);
+
+  /* An accessory that supplies VBUS (VbusOnly): 500 mA, no BC1.2. */
+  ChipReset(&Chip);
+  MtkChargerCoreInitialize(&Core);
+  Plug(&Chip, 5000); Chip.Bc12Result = 3;
+  In = Typec(MtkChargerInputVbusOnly, MtkChargerRpNone, 0);
+  In.Input.Bc12 = MtkChargerBc12Dcp;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Bc12Starts == 0 && InputMa(&Chip) == 500 && ChargeMa(&Chip) == 480);
+  CHECK(Core.State == MtkChargerCoreNotCharging);
+
+  /* Both VBUS-only and a missing port client use the USB default. */
+  MtkChargerCoreInitialize(&Core);
+  Core.VbusPresent = 1; Core.VbusMv = 5000;
+  In = Typec(MtkChargerInputVbusOnly, MtkChargerRpNone, 0);
+  MtkChargerCorePolicy(&Core, &In, &T);
+  CHECK(T.InputMa == 500 && T.ChargeMa == 500 && T.ChargeEnable);
+  In.InputValid = 0;
+  MtkChargerCorePolicy(&Core, &In, &T);
+  CHECK(T.InputMa == 500 && T.ChargeMa == 500);
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
+  In.Input.Bc12 = MtkChargerBc12NonStandard;
+  MtkChargerCorePolicy(&Core, &In, &T);
+  CHECK(T.InputMa == 2050 && T.ChargeMa == 2050);
+  In.Input.Rp = MtkChargerRp1500;
+  MtkChargerCorePolicy(&Core, &In, &T);
+  CHECK(T.InputMa == 1500 && T.ChargeMa == 2000 && (T.Limits & MTK_CHARGER_LIMIT_RP));
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
+  In.Input.Bc12 = MtkChargerBc12Cdp;
+  MtkChargerCorePolicy(&Core, &In, &T);
+  CHECK(T.InputMa == 1500 && T.ChargeMa == 1500);
+  In.Input.Rp = MtkChargerRp3000;
+  MtkChargerCorePolicy(&Core, &In, &T);
+  CHECK(T.InputMa == 1500);
+  In.Input.Bc12 = MtkChargerBc12Sdp;
+  MtkChargerCorePolicy(&Core, &In, &T);
+  CHECK(T.InputMa == 500);
+  In = Typec(MtkChargerInputTypec, MtkChargerRpNone, MTK_CHARGER_INPUT_SOURCING);
+  MtkChargerCorePolicy(&Core, &In, &T);
+  CHECK(T.InputMa == 100 && (T.Limits & MTK_CHARGER_LIMIT_NO_INPUT));
+
+  printf("MtkChargerCoreTest passed, checks=%u\n", Checks);
+  return 0;
+}

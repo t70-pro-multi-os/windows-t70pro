@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#ifndef FM_RESOURCE_H
+#define FM_RESOURCE_H
+/* Shared by the C sources and FmRadio.rc; the resource compiler sees no SDK
+ * headers, so the few style values the dialogs need are defined here. */
+
+#define IDI_APP 1
+#define IDA_MAIN 1
+#define IDD_FREQUENCY 100
+#define IDD_RENAME 101
+#define IDC_DLG_EDIT 110
+#define IDC_DLG_HINT 111
+#define IDC_DLG_ERROR 112
+
+/* Main window controls */
+#define IDC_STATUS 200
+#define IDC_FREQUENCY 201
+#define IDC_INDICATORS 202
+#define IDC_PS 203
+#define IDC_RT 204
+#define IDC_SEEK_DOWN 205
+#define IDC_STEP_DOWN 206
+#define IDC_POWER 207
+#define IDC_STEP_UP 208
+#define IDC_SEEK_UP 209
+#define IDC_FAVORITE 210
+#define IDC_ENTRY 211
+#define IDC_SCAN 212
+#define IDC_MORE 213
+#define IDC_MUTE 214
+#define IDC_MONO 215
+#define IDC_VOLUME_LABEL 216
+#define IDC_VOLUME 217
+#define IDC_OUTPUT_LABEL 218
+#define IDC_OUTPUT 219
+#define IDC_LIST_LABEL 220
+#define IDC_FAVORITES_ONLY 221
+#define IDC_LIST 222
+#define IDC_LIST_EMPTY 223
+
+/* Commands (menus and accelerators) */
+#define IDM_STEP_DOWN 300
+#define IDM_STEP_UP 301
+#define IDM_SEEK_DOWN 302
+#define IDM_SEEK_UP 303
+#define IDM_POWER 304
+#define IDM_MUTE 305
+#define IDM_FAVORITE 306
+#define IDM_ENTRY 307
+#define IDM_SCAN 308
+#define IDM_VOLUME_DOWN 309
+#define IDM_VOLUME_UP 310
+#define IDM_SPACING_100 320
+#define IDM_SPACING_200 321
+#define IDM_SPACING_50 322
+#define IDM_FAVORITES_ONLY 323
+#define IDM_INFO 324
+#define IDM_SOUND_SETTINGS 325
+#define IDM_DEEMPHASIS_75 326
+#define IDM_DEEMPHASIS_50 327
+#define IDM_STATION_PLAY 330
+#define IDM_STATION_FAVORITE 331
+#define IDM_STATION_UNFAVORITE 332
+#define IDM_STATION_RENAME 333
+#define IDM_STATION_REMOVE 334
+
+/* Strings. 1000 + FM_MSG_* are the controller's status texts. */
+#define IDS_APP_TITLE 10
+#define IDS_POWER_ON 11
+#define IDS_POWER_OFF 12
+#define IDS_SEEK_DOWN 13
+#define IDS_STEP_DOWN 14
+#define IDS_STEP_UP 15
+#define IDS_SEEK_UP 16
+#define IDS_FAVORITE_ADD 17
+#define IDS_FAVORITE_REMOVE 18
+#define IDS_ENTRY 19
+#define IDS_SCAN 20
+#define IDS_SCAN_CANCEL 21
+#define IDS_MORE 22
+#define IDS_MUTE 23
+#define IDS_MONO 24
+#define IDS_VOLUME 25
+#define IDS_OUTPUT 26
+#define IDS_OUTPUT_DEFAULT 27
+#define IDS_LIST_LABEL 28
+#define IDS_FAVORITES_ONLY 29
+#define IDS_LIST_EMPTY 30
+#define IDS_STEREO 31
+#define IDS_MONO_INDICATOR 32
+#define IDS_RDS 33
+#define IDS_MHZ 35
+#define IDS_MENU_SPACING 36
+#define IDS_MENU_SPACING_100 37
+#define IDS_MENU_SPACING_200 38
+#define IDS_MENU_SPACING_50 39
+#define IDS_MENU_INFO 41
+#define IDS_MENU_SOUND 42
+#define IDS_MENU_PLAY 43
+#define IDS_MENU_RENAME 44
+#define IDS_MENU_REMOVE 45
+#define IDS_INFO_TITLE 46
+#define IDS_INFO_FORMAT 47
+#define IDS_INFO_NONE 48
+#define IDS_CAP_RDS 49
+#define IDS_CAP_STEREO 50
+#define IDS_CAP_SEEK 51
+#define IDS_CAP_SCAN 52
+#define IDS_CAP_SPACING_50 53
+#define IDS_CAP_SHORT_ANTENNA 54
+#define IDS_ENTRY_INVALID 55
+#define IDS_ENTRY_RANGE 56
+#define IDS_RENAMED 57
+#define IDS_RENAME_HINT 58
+#define IDS_ENTRY_HINT 59
+#define IDS_INSTALL_DONE 61
+#define IDS_INSTALL_FAILED 62
+#define IDS_UNINSTALL_ASK 63
+#define IDS_UNINSTALL_DONE 64
+#define IDS_UNINSTALL_FAILED 65
+#define IDS_SHORTCUT_NAME 66
+#define IDS_SHORTCUT_COMMENT 67
+#define IDS_MENU_DEEMPHASIS 68
+#define IDS_MENU_DEEMPHASIS_75 69
+#define IDS_MENU_DEEMPHASIS_50 70
+
+#define IDS_CORE_BASE 1000
+/* Shell status texts */
+#define IDS_AUDIO_NO_ENDPOINT 1100
+#define IDS_AUDIO_DISABLED 1101
+#define IDS_AUDIO_FAILED 1102
+#define IDS_OUTPUT_GONE 1103
+#define IDS_AUDIO_NO_OUTPUT 1104
+
+/* Style values for FmRadio.rc */
+#define FM_RC_DS_SETFONT 0x40L
+#define FM_RC_DS_MODALFRAME 0x80L
+#define FM_RC_DS_SHELLFONT 0x48L
+#define FM_RC_WS_POPUP 0x80000000L
+#define FM_RC_WS_CAPTION 0x00C00000L
+#define FM_RC_WS_SYSMENU 0x00080000L
+#define FM_RC_WS_TABSTOP 0x00010000L
+#define FM_RC_WS_BORDER 0x00800000L
+#define FM_RC_ES_AUTOHSCROLL 0x80L
+#define FM_RC_SS_LEFT 0x0L
+#define FM_RC_DS_CENTER 0x800L
+
+#endif

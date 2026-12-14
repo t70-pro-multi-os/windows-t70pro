@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_TEST_WORKER_H
-#define T70_MALI_TEST_WORKER_H
+#ifndef MTK_MALI_TEST_WORKER_H
+#define MTK_MALI_TEST_WORKER_H
 static PKSTART_ROUTINE ThreadRoutine;
 static PVOID ThreadContext;
 static unsigned ThreadCreateFailure,ThreadWaitFailure,ThreadCloseFailure,Terminated,Closed,Signals,CallRefs,Closing;

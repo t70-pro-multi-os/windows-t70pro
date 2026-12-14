@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parent
 source=(root/'Driver.c').read_text()
-start=source.index('static NTSTATUS ResourcesValid(')
+start=source.index('static BOOLEAN FunctionConfig(')
 end=source.index('\nstatic void ReleaseResources(',start)
 function=source[start:end]
 harness=r'''
@@ -14,13 +14,16 @@ harness=r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-typedef uint32_t ULONG; typedef uint64_t ULONGLONG; typedef int32_t NTSTATUS;
+typedef uint32_t ULONG; typedef uint64_t ULONGLONG; typedef int32_t NTSTATUS; typedef uint8_t BOOLEAN;
 typedef void *WDFCMRESLIST;
 #define STATUS_SUCCESS 0
 #define STATUS_DEVICE_CONFIGURATION_ERROR (-1)
 #define CmResourceTypeMemory 1
 #define CmResourceTypeInterrupt 2
 #define CmResourceTypeConnection 3
+#define CM_RESOURCE_CONNECTION_CLASS_GPIO 1
+#define CM_RESOURCE_CONNECTION_CLASS_FUNCTION_CONFIG 3
+#define CM_RESOURCE_CONNECTION_TYPE_FUNCTION_CONFIG 1
 #define CmResourceShareDeviceExclusive 1
 #define CmResourceShareDriverExclusive 2
 #define CM_RESOURCE_MEMORY_READ_WRITE 0
@@ -33,21 +36,23 @@ typedef void *WDFCMRESLIST;
 struct Resource { unsigned Type,Flags,ShareDisposition; union {
  struct { struct { ULONGLONG QuadPart; } Start; ULONG Length; } Memory;
  struct { ULONG Vector,Level; ULONGLONG Affinity; } Interrupt;
+ struct { unsigned char Class,Type; ULONG IdLowPart,IdHighPart; } Connection;
 } u; };
 typedef struct Resource *PCM_PARTIAL_RESOURCE_DESCRIPTOR;
 #define I2C6_BASE 0x1101a000ULL
-static struct Resource R[2][3]; static unsigned Count[2],Missing,Checks;
+static struct Resource R[2][4]; static unsigned Count[2],Missing,Checks;
 static ULONG WdfCmResourceListGetCount(WDFCMRESLIST L) {return Count[(uintptr_t)L-1];}
 static PCM_PARTIAL_RESOURCE_DESCRIPTOR WdfCmResourceListGetDescriptor(WDFCMRESLIST L,ULONG I) {
- return Missing==((uintptr_t)L-1)*3+I+1?NULL:&R[(uintptr_t)L-1][I];
+ return Missing==((uintptr_t)L-1)*4+I+1?NULL:&R[(uintptr_t)L-1][I];
 }
 #define CHECK(X) do {Checks++;if(!(X)){fprintf(stderr,"line %d: %s\n",__LINE__,#X);abort();}}while(0)
 '''
 tests=r'''
+#define INSTANCES 5
 static void Setup(unsigned Instance) {
- const ULONGLONG Bases[]={0x11e00000,0x11e01000,0x1101a000};
- const ULONGLONG Dmas[]={0x10217080,0x10217100,0x10217480};
- const ULONG Gsis[]={176,177,182};
+ const ULONGLONG Bases[INSTANCES]={0x11e00000,0x11e01000,0x1101a000,0x11eb1000,0x11eb2000};
+ const ULONGLONG Dmas[INSTANCES]={0x10217080,0x10217100,0x10217480,0x10217300,0x10217600};
+ const ULONG Gsis[INSTANCES]={176,177,182,180,184};
  memset(R,0,sizeof(R)); Count[0]=Count[1]=3; Missing=0;
  for(unsigned P=0;P<2;P++) {
   R[P][0].Type=R[P][1].Type=CmResourceTypeMemory;
@@ -55,15 +60,36 @@ static void Setup(unsigned Instance) {
   R[P][1].u.Memory.Start.QuadPart=Dmas[Instance]; R[P][1].u.Memory.Length=0x80;
   R[P][2].Type=CmResourceTypeInterrupt;R[P][2].ShareDisposition=CmResourceShareDeviceExclusive;
   R[P][2].u.Interrupt.Vector=P?0x1234:Gsis[Instance];
+  R[P][3].Type=CmResourceTypeConnection;
+  R[P][3].u.Connection.Class=CM_RESOURCE_CONNECTION_CLASS_FUNCTION_CONFIG;
+  R[P][3].u.Connection.Type=CM_RESOURCE_CONNECTION_TYPE_FUNCTION_CONFIG;
  }
 }
+static void WithFunctionConfig(void) { Count[0]=Count[1]=4; }
 int main(void) {
- for(unsigned I=0;I<3;I++) {
+ for(unsigned I=0;I<INSTANCES;I++) {
   Setup(I); CHECK(ResourcesValid((void*)1,(void*)2)==0);
+  Setup(I);WithFunctionConfig();CHECK(ResourcesValid((void*)1,(void*)2)==0);
+  for(unsigned M=1;M<=8;M++)if(M!=4){Setup(I);WithFunctionConfig();Missing=M;CHECK(ResourcesValid((void*)1,(void*)2)!=0);}
+  for(unsigned P=0;P<2;P++) {
+   Setup(I);WithFunctionConfig();R[P][3].u.Connection.Class=CM_RESOURCE_CONNECTION_CLASS_GPIO;CHECK(ResourcesValid((void*)1,(void*)2)!=0);
+   Setup(I);WithFunctionConfig();R[P][3].u.Connection.Type=2;CHECK(ResourcesValid((void*)1,(void*)2)!=0);
+   Setup(I);WithFunctionConfig();R[P][3].Type=CmResourceTypeMemory;CHECK(ResourcesValid((void*)1,(void*)2)!=0);
+   Setup(I);Count[P]=4;CHECK(ResourcesValid((void*)1,(void*)2)!=0);
+  }
+  /* Each controller accepts only its own APDMA channel and GSI. */
+  for(unsigned J=0;J<INSTANCES;J++) if(J!=I) {
+   const ULONGLONG Dmas[INSTANCES]={0x10217080,0x10217100,0x10217480,0x10217300,0x10217600};
+   const ULONG Gsis[INSTANCES]={176,177,182,180,184};
+   Setup(I);R[0][1].u.Memory.Start.QuadPart=R[1][1].u.Memory.Start.QuadPart=Dmas[J];CHECK(ResourcesValid((void*)1,(void*)2)!=0);
+   Setup(I);R[0][2].u.Interrupt.Vector=Gsis[J];CHECK(ResourcesValid((void*)1,(void*)2)!=0);
+  }
   CHECK(ResourcesValid(NULL,(void*)2)!=0);CHECK(ResourcesValid((void*)1,NULL)!=0);
-  for(unsigned M=1;M<=6;M++){Missing=M;CHECK(ResourcesValid((void*)1,(void*)2)!=0);}Missing=0;
+  for(unsigned M=1;M<=7;M++)if(M!=4){Missing=M;CHECK(ResourcesValid((void*)1,(void*)2)!=0);}
+  Missing=0;
   for(unsigned P=0;P<2;P++) {
    for(unsigned C=0;C<6;C++)if(C!=3){Setup(I);Count[P]=C;CHECK(ResourcesValid((void*)1,(void*)2)!=0);}
+   for(unsigned C=0;C<6;C++)if(C!=4){Setup(I);WithFunctionConfig();Count[P]=C;if(C!=3||P==1)CHECK(ResourcesValid((void*)1,(void*)2)!=0);}
    for(unsigned N=0;N<2;N++) for(unsigned F=0;F<5;F++) {
     Setup(I);
     if(F==0)R[P][N].u.Memory.Start.QuadPart++;
@@ -82,7 +108,7 @@ int main(void) {
  printf("I2C resource validator: %u checks passed\n",Checks);
 }
 '''
-with tempfile.TemporaryDirectory(prefix='t70-i2c-resources-') as d:
+with tempfile.TemporaryDirectory(prefix='woa-i2c-resources-') as d:
  c=Path(d)/'test.c';exe=Path(d)/'test';c.write_text(harness+function+tests)
  subprocess.run([os.environ.get('CC','clang'),'-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True)

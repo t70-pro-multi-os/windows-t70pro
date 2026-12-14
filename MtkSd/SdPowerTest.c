@@ -31,6 +31,13 @@ static USHORT FailOperation, CorruptOperation;
 static BOOLEAN Found, Locked, RejectV3, PermanentBusy, LoseReply, StaleStep, FailUnlock, DelayShort;
 static BOOLEAN FailWrite, DropWrite, Reenter;
 static NTSTATUS DelayStatus;
+/* PRM answers that did not run, RefuseStatus (the PRM interface closed, or
+ * another caller in the module), given before a call reaches the model
+ * (MAXULONG: always); InvokeHandler only for RefuseOperation. */
+static ULONG RefuseGet, RefuseLock, RefuseQuery, RefuseInvoke, RefuseUnlock, Refusals, PrmPauses;
+static USHORT RefuseOperation;
+static NTSTATUS RefuseStatus, PrmPauseStatus;
+static BOOLEAN Refused;
 static ULONG Fsm, WriteData, Response;
 static const uint32_t RailAddresses[] = {0x1E48U, 0x1E4CU, 0x1D70U, 0x1CD8U, 0x1CC4U};
 static uint32_t Rails[RTL_NUMBER_OF(RailAddresses)];
@@ -95,12 +102,30 @@ ModelTime(void *Context)
     return Time / 10U;
 }
 
+/* The PRM driver not attached yet: the call ends in the kernel, unseen. */
+static BOOLEAN
+Refuse(ULONG *Count)
+{
+    BOOLEAN Hit = *Count != 0;
+    if (Hit) {
+        if (*Count != MAXULONG) {
+            --*Count;
+        }
+        ++Refusals;
+    }
+    Refused = Hit && SdPrmIsBusy(RefuseStatus);
+    return Hit;
+}
+
 static NTSTATUS
 ModelLock(LPGUID Guid)
 {
     CHECK(!Locked && RtlEqualMemory(Guid, &SdPowerHandler, sizeof(*Guid)));
-    Locked = TRUE;
     ++LockCount;
+    if (Refuse(&RefuseLock)) {
+        return RefuseStatus;
+    }
+    Locked = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -109,6 +134,9 @@ ModelUnlock(LPGUID Guid)
 {
     CHECK(Locked && RtlEqualMemory(Guid, &SdPowerHandler, sizeof(*Guid)));
     ++UnlockCount;
+    if (Refuse(&RefuseUnlock)) {
+        return RefuseStatus;
+    }
     if (FailUnlock) {
         return STATUS_TIMEOUT;
     }
@@ -120,6 +148,9 @@ static NTSTATUS
 ModelQuery(LPGUID Guid, PBOOLEAN Present)
 {
     CHECK(Locked && RtlEqualMemory(Guid, &SdPowerHandler, sizeof(*Guid)));
+    if (Refuse(&RefuseQuery)) {
+        return RefuseStatus;
+    }
     *Present = Found;
     return STATUS_SUCCESS;
 }
@@ -133,6 +164,10 @@ ModelInvoke(LPGUID Guid, PVOID Buffer, ULONG Reserved, PULONG64 EfiStatus)
     CHECK(Locked && RtlEqualMemory(Guid, &SdPowerHandler, sizeof(*Guid)) && !Reserved);
     CHECK(Request->Operation <= MtkPmicBrokerReleaseSdPower && Request->Flags == 0 &&
           Request->State == 0 && Request->Result == 0 && !Request->Address && !Request->Value);
+    ULONG NoRefusal = 0;
+    if (Refuse(Request->Operation == RefuseOperation ? &RefuseInvoke : &NoRefusal)) {
+        return RefuseStatus;
+    }
     ++Invocations;
     *EfiStatus = 0;
     if (IoBusy[Request->Operation] || (PermanentBusy && FailOperation == Request->Operation)) {
@@ -171,6 +206,9 @@ TestGetInterface(ULONG Version, PPRM_INTERFACE Interface)
 {
     CHECK(Version == PRM_INTERFACE_V1 && Irql == PASSIVE_LEVEL);
     ++GetCount;
+    if (Refuse(&RefuseGet)) {
+        return RefuseStatus;
+    }
     *Interface = (PRM_INTERFACE){PRM_INTERFACE_V1, ModelUnlock, ModelLock, ModelInvoke, ModelQuery};
     return STATUS_SUCCESS;
 }
@@ -203,6 +241,15 @@ TestStall(ULONG Microseconds)
 static NTSTATUS
 TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Interval)
 {
+    if (Refused) {
+        /* The 1 ms pause after a session call another caller kept out. */
+        CHECK(Mode == KernelMode && !Alertable && Interval->QuadPart == -SD_PRM_CONTENDED_PAUSE_100NS &&
+              Irql <= APC_LEVEL && SdPrmIsBusy(RefuseStatus));
+        Refused = FALSE;
+        ++PrmPauses;
+        Time += SD_PRM_CONTENDED_PAUSE_100NS;
+        return PrmPauseStatus;
+    }
     CHECK(Mode == KernelMode && !Alertable && Interval->QuadPart < 0 && !Power.Settled &&
           Irql <= APC_LEVEL && Broker.State == MtkPmicBrokerStateIdle && Broker.SdPowerToken == Power.Lease);
     ++Delays;
@@ -226,6 +273,11 @@ Reset(VOID)
     FailOperation = CorruptOperation = MAXUSHORT;
     Locked = RejectV3 = PermanentBusy = LoseReply = StaleStep = FailUnlock = DelayShort = FALSE;
     FailWrite = DropWrite = Reenter = FALSE;
+    RefuseGet = RefuseLock = RefuseQuery = RefuseInvoke = RefuseUnlock = Refusals = PrmPauses = 0;
+    RefuseOperation = MAXUSHORT;
+    RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    PrmPauseStatus = STATUS_SUCCESS;
+    Refused = FALSE;
     Found = TRUE;
     DelayStatus = STATUS_SUCCESS;
     Rails[0] = 0x3200U;
@@ -251,8 +303,9 @@ TestPowerCycle(VOID)
     DelayShort = Reenter = TRUE;
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS);
     CHECK(Power.Lease && Power.Lease == Broker.SdPowerToken && Broker.State == MtkPmicBrokerStateIdle &&
-          Power.Settled && Power.ModuleLocked && Delays == 2 && Time - AcquireAck >= SD_POWER_SETTLE_100NS);
-    CHECK(LockCount == 1 && UnlockCount == 0 && Writes == 6 && ReadCommands == 17);
+          Power.Settled && !Power.ModuleLocked && !Locked && Delays == 2 &&
+          Time - AcquireAck >= SD_POWER_SETTLE_100NS);
+    CHECK(LockCount == 1 && UnlockCount == 1 && Writes == 6 && ReadCommands == 17);
     CHECK(Rails[0] == 0x3500 && Rails[1] == 0x3D00 && Rails[2] == 0x2001 &&
           Rails[3] == 0x0101 && Rails[4] == 0x1001);
     ULONG Calls = Invocations;
@@ -266,7 +319,7 @@ TestPowerCycle(VOID)
     Calls = Invocations;
     CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && Invocations == Calls);
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease > 1);
-    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && LockCount == 2 && UnlockCount == 2);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && LockCount == 4 && UnlockCount == 4);
 }
 
 static VOID
@@ -283,18 +336,32 @@ TestKnownFailures(VOID)
     PermanentBusy = TRUE;
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_BUSY && !Locked && !ReadCommands && !Power.Faulted);
     PermanentBusy = FALSE;
-    Rails[4] |= 1;
+    /* Since d3e24f2 (11-29) the broker takes rails left on, as Linux
+     * regulator_set_voltage does; it refuses only a VMCH enable that disagrees
+     * with VMCH_EINT_LOW (enable on, EINT bit 0 off): not ours to take. */
+    Rails[3] |= 1;
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_INVALID_DEVICE_STATE && !Locked && !Power.Faulted && !Writes);
     CHECK(Broker.State == MtkPmicBrokerStateIdle && !Broker.SdPowerToken);
+    Rails[3] &= ~1U;
+    /* VMC left on by the firmware is taken over and settled; release gives
+     * every rail back as found (the broker restores its baseline), so VMC
+     * stays on and VMCH, off before, goes off again. */
+    Rails[4] |= 1;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Power.Settled && !Locked &&
+          !Power.ModuleLocked && !Power.Faulted && Broker.SdPowerToken == Power.Lease);
+    CHECK((Rails[3] & 1) && (Rails[4] & 1));
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Locked && !Broker.SdPowerToken);
+    CHECK(!(Rails[3] & 1) && (Rails[4] & 1));
     Rails[4] &= ~1U;
+    Writes = 0;
     DelayStatus = STATUS_ALERTED;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_UNSUCCESSFUL && Power.Lease && !Power.Settled && Locked);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_UNSUCCESSFUL && Power.Lease && !Power.Settled && !Locked);
     ULONG SavedWrites = Writes;
     DelayStatus = STATUS_SUCCESS;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Writes == SavedWrites && Power.Settled);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Writes == SavedWrites && Power.Settled && !Locked);
     FailOperation = MtkPmicBrokerReleaseSdPower;
     PermanentBusy = TRUE;
-    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_DEVICE_BUSY && Power.Lease && !Power.Settled && Locked);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_DEVICE_BUSY && Power.Lease && !Power.Settled && !Locked);
     PermanentBusy = FALSE;
     CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Locked);
 }
@@ -305,7 +372,7 @@ TestUncertainOutcomes(VOID)
     Reset();
     FailOperation = MtkPmicBrokerAcquireSdPower;
     LoseReply = TRUE;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && Locked && Power.Faulted && !Power.Lease);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && !Locked && Power.Faulted && !Power.Lease);
     CHECK(Broker.State == MtkPmicBrokerStatePending && !ReadCommands);
     ULONG Calls = Invocations;
     CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_DEVICE_NOT_READY && Invocations == Calls);
@@ -313,35 +380,226 @@ TestUncertainOutcomes(VOID)
     Reset();
     FailOperation = MtkPmicBrokerStep;
     PermanentBusy = TRUE;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_TIMEOUT && Locked && Power.Faulted && !Power.Lease);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_TIMEOUT && !Locked && Power.Faulted && !Power.Lease);
     CHECK(Time < SD_POWER_JOB_100NS + 1000);
 
     Reset();
     StaleStep = TRUE;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_DATA_ERROR && Locked && Power.Faulted && !Writes);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_DATA_ERROR && !Locked && Power.Faulted && !Writes);
     CHECK(Broker.State == MtkPmicBrokerStatePending);
 
     Reset();
     CorruptOperation = MtkPmicBrokerAck;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_DATA_ERROR && Locked && Power.Faulted &&
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_DATA_ERROR && !Locked && Power.Faulted &&
           !Power.Lease && Broker.SdPowerToken && !Delays);
 
     Reset();
     FailWrite = TRUE;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && Locked && Power.Faulted && Writes == 1);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && !Locked && Power.Faulted && Writes == 1);
     CHECK(Broker.State == MtkPmicBrokerStateFault);
 
     Reset();
     DropWrite = TRUE;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && Locked && Power.Faulted && Writes == 1);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && !Locked && Power.Faulted && Writes == 1);
     CHECK(Broker.State == MtkPmicBrokerStateIdle && Broker.SdPowerFault && !MtkPmicBrokerBlocksUfs(&Broker));
 
     Reset();
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && !Locked && LockCount == 1 && UnlockCount == 1);
     FailUnlock = TRUE;
     CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_UNSUCCESSFUL);
     CHECK(Power.Faulted && Locked && !Power.Lease && !Broker.SdPowerToken && !Power.Settled);
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_NOT_READY && LockCount == 1 && UnlockCount == 1);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_NOT_READY && LockCount == 2 && UnlockCount == 2);
+}
+
+/* Firmware rails at the handoff: UEFI MsdcDxe leaves VMCH and VMC on at
+ * 3.3 V, VMCH through VMCH_EINT_LOW (PcdSdVmchEint 1). */
+static VOID
+FirmwareRails(VOID)
+{
+    Rails[0] = 0x3500U;
+    Rails[1] = 0x3D00U;
+    Rails[2] = 0x2001U;
+    Rails[3] = 0x0101U;
+    Rails[4] = 0x1001U;
+}
+
+/*
+ * STATUS_PRM_INTERFACE_INACCESSIBLE (the PRM interface not open, during boot
+ * until after IoInitSystem) and STATUS_PRM_CONCURRENT_OPERATION (another
+ * caller inside the module) mean the call did not run. Nothing waits for PRM
+ * and neither faults the slot. While PRM is closed the firmware rails are
+ * used; the first power operation with PRM open takes them under a lease.
+ */
+static VOID
+TestPrmNotRun(VOID)
+{
+    /* ExGetPrmInterface only at PASSIVE_LEVEL. */
+    Reset();
+    RtlZeroMemory(&Power, sizeof(Power));
+    Irql = APC_LEVEL;
+    CHECK(MtkSdPowerInitialize(&Power) == STATUS_INVALID_PARAMETER && GetCount == 1);
+    Irql = PASSIVE_LEVEL;
+    CHECK(MtkSdPowerInitialize(&Power) == STATUS_SUCCESS && GetCount == 2);
+
+    /* Boot, PRM closed: power-on adopts the firmware rails at once. */
+    Reset();
+    FirmwareRails();
+    RefuseLock = MAXULONG;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Settled && !Power.Lease &&
+          !Locked && !Power.ModuleLocked && !Power.Faulted && Power.Firmware == MtkSdFirmwareOn);
+    CHECK(Power.Event == MtkSdPowerAdopted && Power.Cause == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          LockCount == 1 && !PrmPauses && !Delays && !Time && !Writes && !ReadCommands && !Invocations);
+    /* sdport's power-off after identification is deferred, rails untouched. */
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Settled && !Power.Faulted &&
+          Power.Firmware == MtkSdFirmwareOffDeferred && Power.Event == MtkSdPowerOffDeferred &&
+          Power.Cause == STATUS_PRM_INTERFACE_INACCESSIBLE && !Writes && (Rails[3] & 1) && (Rails[4] & 1));
+    /* The card's START powers on again: adopted again. */
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Settled &&
+          Power.Firmware == MtkSdFirmwareOn && Power.Event == MtkSdPowerAdopted && LockCount == 3);
+    /* PRM open: the first power-on takes the firmware rails under a lease
+     * with nothing to write, then the usual 20 ms settle. */
+    RefuseLock = 0;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Power.Settled && !Locked &&
+          Power.Firmware == MtkSdFirmwareNone && Power.Event == MtkSdPowerAdoptionLeased &&
+          Power.Cause == STATUS_SUCCESS && Broker.SdPowerToken == Power.Lease && !Writes && Delays == 1);
+    /* From here the usual rules. Release restores the rails the broker found:
+     * the firmware's, still on. */
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Locked &&
+          Power.Event == MtkSdPowerReleased && !Writes && (Rails[3] & 1) && (Rails[4] & 1));
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Power.Event == MtkSdPowerLeased);
+
+    /* Power-off after adoption with PRM open: lease taken and given back. */
+    Reset();
+    FirmwareRails();
+    RefuseLock = 1;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Event == MtkSdPowerAdopted);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Locked && !Power.Settled &&
+          Power.Firmware == MtkSdFirmwareNone && Power.Event == MtkSdPowerAdoptionReleased &&
+          LockCount == 2 && UnlockCount == 1 && !Writes && (Rails[3] & 1) && (Rails[4] & 1) &&
+          Broker.State == MtkPmicBrokerStateIdle && !Broker.SdPowerToken);
+
+    /* A deferred power-off is finished the same way at the first call with
+     * PRM open; after that a power-off has nothing to do. */
+    Reset();
+    FirmwareRails();
+    RefuseLock = 2;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Event == MtkSdPowerAdopted);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && Power.Event == MtkSdPowerOffDeferred);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && Power.Event == MtkSdPowerAdoptionReleased &&
+          Power.Firmware == MtkSdFirmwareNone && !Locked && !Writes);
+    ULONG Calls = Invocations;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && Power.Event == MtkSdPowerNoChange &&
+          Invocations == Calls);
+
+    /* Rails the firmware did not turn on: power-on is still reported, and
+     * the card cannot answer sdport's first commands. */
+    Reset();
+    RefuseLock = MAXULONG;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Event == MtkSdPowerAdopted &&
+          !(Rails[3] & 1) && !(Rails[4] & 1) && !Writes);
+
+    /* An unlock that did not run: no fault; the next call uses the lock. */
+    Reset();
+    RefuseUnlock = 1;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Locked && Power.ModuleLocked &&
+          !Power.Faulted && LockCount == 1 && UnlockCount == 1);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Locked && !Power.ModuleLocked &&
+          !Power.Faulted && Power.Event == MtkSdPowerReleased && LockCount == 1 && UnlockCount == 2);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Locked && LockCount == 2 &&
+          UnlockCount == 3 && Power.Event == MtkSdPowerLeased);
+    RefuseUnlock = 1;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && Locked && Power.ModuleLocked &&
+          LockCount == 3 && UnlockCount == 4);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Locked && !Power.ModuleLocked &&
+          LockCount == 3 && UnlockCount == 5);
+
+    /* A release that did not run keeps the lease and unlocks cleanly: not ready, no fault. */
+    Reset();
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Locked);
+    RefuseOperation = MtkPmicBrokerReleaseSdPower;
+    RefuseInvoke = 1;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_DEVICE_NOT_READY && Power.Lease && !Locked &&
+          !Power.Faulted && Broker.SdPowerToken == Power.Lease);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Locked);
+
+    /* Contention on a session call: 1 ms pauses at PASSIVE_LEVEL, then on. */
+    Reset();
+    RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
+    RefuseLock = 3;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Power.Event == MtkSdPowerLeased &&
+          LockCount == 4 && PrmPauses == 3 && !Power.Faulted);
+    /* Up to 50 ms, then busy: nothing held, nothing faulted. */
+    Reset();
+    RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
+    RefuseLock = MAXULONG;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_BUSY && !Power.Lease && !Locked && !Power.Faulted &&
+          Power.Firmware == MtkSdFirmwareNone && Power.Event == MtkSdPowerNoChange);
+    CHECK(PrmPauses == 50 && LockCount == 51 && Time == SD_PRM_CONTENDED_LIMIT_100NS);
+    RefuseLock = 0;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease);
+    /* A failed pause ends it at once. */
+    Reset();
+    RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
+    RefuseLock = 3;
+    PrmPauseStatus = STATUS_ALERTED;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_BUSY && LockCount == 1 && PrmPauses == 1 &&
+          !Power.Faulted);
+    /* APC_LEVEL also pauses on contention (KeDelayExecutionThread is valid <= APC_LEVEL). */
+    Reset();
+    Irql = APC_LEVEL;
+    RefuseStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
+    RefuseLock = 2;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Locked &&
+          LockCount == 3 && PrmPauses == 2 && !Power.Faulted);
+    /* Persistent STATUS_PRM_MODULE_ALREADY_LOCKED: up to 50 ms, then busy, nothing held. */
+    Reset();
+    RefuseStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
+    RefuseLock = MAXULONG;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_BUSY && !Power.Lease && !Locked && !Power.Faulted &&
+          PrmPauses == 50 && LockCount == 51 && Time == SD_PRM_CONTENDED_LIMIT_100NS);
+    /* Above APC_LEVEL (DISPATCH_LEVEL), SdPrmContended never pauses. */
+    {
+        SD_PRM_CONTENTION C = {0};
+        Irql = DISPATCH_LEVEL;
+        CHECK(!SdPrmContended(&C, STATUS_PRM_CONCURRENT_OPERATION) && !C.Started);
+        CHECK(!SdPrmContended(&C, STATUS_PRM_MODULE_ALREADY_LOCKED) && !C.Started);
+        Irql = PASSIVE_LEVEL;
+    }
+
+    /* Contention on an invocation is a wire Busy, at any IRQL and inside the
+     * job too; no pause. */
+    Reset();
+    RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
+    RefuseOperation = MtkPmicBrokerQuery;
+    RefuseInvoke = 3;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Refusals == 3 && !PrmPauses);
+    Reset();
+    Irql = APC_LEVEL;
+    RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
+    RefuseOperation = MtkPmicBrokerStep;
+    RefuseInvoke = 5;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Power.Faulted && !PrmPauses);
+    /* An accepted job kept out past its 40 ms limit ends as any job that
+     * cannot finish: uncertain, module pinned. */
+    Reset();
+    RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
+    RefuseOperation = MtkPmicBrokerStep;
+    RefuseInvoke = MAXULONG;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_TIMEOUT && Power.Faulted && !Locked && !PrmPauses &&
+          Broker.State == MtkPmicBrokerStatePending);
+
+    /* Firmware rails in use and the first call kept out: they stay in use. */
+    Reset();
+    FirmwareRails();
+    RefuseLock = 1;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Event == MtkSdPowerAdopted);
+    RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
+    RefuseLock = MAXULONG;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && Power.Event == MtkSdPowerOffDeferred &&
+          Power.Cause == STATUS_DEVICE_BUSY && !Power.Faulted && PrmPauses == 50);
+    RefuseLock = 0;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease &&
+          Power.Event == MtkSdPowerAdoptionLeased);
 }
 
 ULONG
@@ -350,5 +608,6 @@ TestMain(VOID)
     TestPowerCycle();
     TestKnownFailures();
     TestUncertainOutcomes();
+    TestPrmNotRun();
     return Failure;
 }

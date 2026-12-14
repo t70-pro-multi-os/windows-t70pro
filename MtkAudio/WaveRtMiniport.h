@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVERT_MINIPORT_H
-#define T70_WAVERT_MINIPORT_H
+#ifndef MTK_WAVERT_MINIPORT_H
+#define MTK_WAVERT_MINIPORT_H
 #include "WaveRtMiniportBoundary.h"
 #include <stddef.h>
 /* Concrete, nonaggregated COM object, NOT a registered endpoint. Owner retains
@@ -17,9 +17,9 @@
  * InterfaceTypeUndefined requires a real PDO to supply bus identity. This does
  * not create a DMA adapter or prove cache/mapping compatibility.
  * Format negotiation is metadata, not readiness. */
-class T70WaveRtMiniport final:public T70WaveRtMiniportBoundary {
+class MtkWaveRtMiniport final:public MtkWaveRtMiniportBoundary {
 public:
- static NTSTATUS Create(PUNKNOWN Owner,const T70_WAVERT_MINIPORT_PROVIDER &,T70WaveRtMiniport **Out);
+ static NTSTATUS Create(PUNKNOWN Owner,const MTK_WAVERT_MINIPORT_PROVIDER &,MtkWaveRtMiniport **Out);
  STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID,void **) override;
  STDMETHODIMP_(ULONG) AddRef() override;
  STDMETHODIMP_(ULONG) Release() override;
@@ -29,8 +29,8 @@ public:
 private:
  // Class-local nonallocating placement construction; no throwing CRT new.
  static void *operator new(size_t,void *Storage)noexcept{return Storage;}
- T70WaveRtMiniport(PUNKNOWN,const T70_WAVERT_MINIPORT_PROVIDER &);
- ~T70WaveRtMiniport()=default;
+ MtkWaveRtMiniport(PUNKNOWN,const MTK_WAVERT_MINIPORT_PROVIDER &);
+ ~MtkWaveRtMiniport()=default;
  volatile LONG Refs;PUNKNOWN Owner;
  KSDATARANGE_AUDIO Ranges[11];PKSDATARANGE RangePointers[11];
  PCPIN_DESCRIPTOR PinDescriptor;PCFILTER_DESCRIPTOR Filter;

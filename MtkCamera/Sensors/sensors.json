@@ -1,0 +1,8175 @@
+{
+ "generated_by": "gen/gen_sensor_tables.py",
+ "source": {
+  "repo": "~/t70-kleaf/git/t70pro-kernel_device_modules-6.12",
+  "branch": "t70pro",
+  "commit": "014b5076c10a10ad11a86656db9df56b19b9007b",
+  "files": [
+   "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+   "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.h",
+   "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+   "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.h",
+   "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+   "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.h",
+   "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+   "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.h",
+   "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+   "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.h",
+   "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+   "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.h",
+   "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+   "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.h"
+  ]
+ },
+ "build": {
+  "module": "imgsensor_isp6s.ko (src/BUILD.bazel define_mgk_ddk_ko)",
+  "local_defines": [
+   "NO_I2C_MTK",
+   "NO_CLK_METER",
+   "SENINF_USE_RPM",
+   "DFS_CTRL_BY_OPP",
+   "SENINF_N3D_SUPPORT",
+   "GC030A_MIPI_RAW",
+   "GC05A2F_MIPI_RAW",
+   "GC6153_MIPI_RAW",
+   "OV08D10_MIPI_RAW",
+   "OV13855_MIPI_RAW",
+   "OV13B10MAIN_MIPI_RAW",
+   "OV8856_MIPI_RAW"
+  ],
+  "t70pro_sensor_list": [
+   "gc030a_mipi_raw",
+   "gc05a2f_mipi_raw",
+   "gc6153_mipi_raw",
+   "ov08d10_mipi_raw",
+   "ov13855_mipi_raw",
+   "ov13b10main_mipi_raw",
+   "ov8856_mipi_raw"
+  ],
+  "conditionals": [
+   {
+    "file": "ov13b10mipiraw_Sensor.h",
+    "line": 22,
+    "directive": "#ifndef _OV13B10MIPIRAW_SENSOR_H",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 190,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 216,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 252,
+    "directive": "#if 0",
+    "compiled": false
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 457,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 597,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 735,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 795,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 856,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 973,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 1098,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 1158,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 1220,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 1280,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 1342,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 1402,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 1464,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13b10mipiraw_Sensor.c",
+    "line": 1524,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "ov13855mipiraw_Sensor.h",
+    "line": 21,
+    "directive": "#ifndef _OV13855MIPIRAW_SENSOR_H",
+    "compiled": true
+   },
+   {
+    "file": "ov8856mipiraw_Sensor.h",
+    "line": 28,
+    "directive": "#ifndef _OV8856MIPI_SENSOR_H",
+    "compiled": true
+   },
+   {
+    "file": "ov8856mipiraw_Sensor.c",
+    "line": 205,
+    "directive": "#ifdef OV8856R1AOTP",
+    "compiled": true
+   },
+   {
+    "file": "ov8856mipiraw_Sensor.c",
+    "line": 247,
+    "directive": "#if 0",
+    "compiled": false
+   },
+   {
+    "file": "ov8856mipiraw_Sensor.c",
+    "line": 1059,
+    "directive": "#ifdef OV8856R1AOTP",
+    "compiled": true
+   },
+   {
+    "file": "ov08d10_mipi_raw_Sensor.h",
+    "line": 16,
+    "directive": "#ifndef _OV08DMIPIRAW_SENSOR_H",
+    "compiled": true
+   },
+   {
+    "file": "ov08d10_mipi_raw_Sensor.c",
+    "line": 174,
+    "directive": "#ifdef Enable_table_write",
+    "compiled": false
+   },
+   {
+    "file": "gc6153_mipi_raw.h",
+    "line": 16,
+    "directive": "#ifndef __GC6153MIPI_SENSOR_H__",
+    "compiled": true
+   },
+   {
+    "file": "gc6153_mipi_raw.h",
+    "line": 26,
+    "directive": "#if GC6153_MIRROR_NORMAL",
+    "compiled": true
+   },
+   {
+    "file": "gc6153_mipi_raw.h",
+    "line": 38,
+    "directive": "#if IS_ENABLED(CONFIG_MID_CSCI_SUPPORT)",
+    "compiled": false
+   },
+   {
+    "file": "gc6153_mipi_raw.c",
+    "line": 184,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "gc6153_mipi_raw.c",
+    "line": 206,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "gc6153_mipi_raw.c",
+    "line": 652,
+    "directive": "#if IS_ENABLED(CONFIG_MID_CSCI_SUPPORT)",
+    "compiled": false
+   },
+   {
+    "file": "gc030amipi_Sensor.h",
+    "line": 16,
+    "directive": "#ifndef _GC030AMIPI_SENSOR_H",
+    "compiled": true
+   },
+   {
+    "file": "gc030amipi_Sensor.h",
+    "line": 21,
+    "directive": "#if GC030A_MIRROR_FLIP_ENABLE",
+    "compiled": false
+   },
+   {
+    "file": "gc05a2fmipi_Sensor.h",
+    "line": 16,
+    "directive": "#ifndef __GC05A2FMIPI_SENSOR_H__",
+    "compiled": true
+   },
+   {
+    "file": "gc05a2fmipi_Sensor.h",
+    "line": 21,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "gc05a2fmipi_Sensor.h",
+    "line": 30,
+    "directive": "#if GC05A2F_MIRROR_FLIP_ENABLE",
+    "compiled": false
+   },
+   {
+    "file": "gc05a2fmipi_Sensor.c",
+    "line": 49,
+    "directive": "#if GC05A2F_DEBUG",
+    "compiled": false
+   },
+   {
+    "file": "gc05a2fmipi_Sensor.c",
+    "line": 241,
+    "directive": "#if MULTI_WRITE",
+    "compiled": true
+   },
+   {
+    "file": "gc05a2fmipi_Sensor.c",
+    "line": 1232,
+    "directive": "#if 1",
+    "compiled": true
+   },
+   {
+    "file": "gc05a2fmipi_Sensor.c",
+    "line": 2004,
+    "directive": "#if 0",
+    "compiled": false
+   },
+   {
+    "file": "gc05a2fmipi_Sensor.c",
+    "line": 2063,
+    "directive": "#if 0",
+    "compiled": false
+   }
+  ]
+ },
+ "conventions": {
+  "table_entry": "{Address, Value}; {MTK_SENSOR_REG_DELAY (0xFFFF), ms} = sleep",
+  "scenarios": "MediaTek MSDK_SCENARIO_ID_* -> table suffix: CAMERA_PREVIEW=Preview, CAMERA_CAPTURE_JPEG=Capture, VIDEO_PREVIEW=NormalVideo, HIGH_SPEED_VIDEO=HsVideo, SLIM_VIDEO=SlimVideo, CUSTOMn=Customn; CaptureNNfps = capture() with imgsensor.current_fps == imgsensor_info.cap1.max_framerate",
+  "state": "mode sequences start from the driver state right after open() (imgsensor.mirror = IMAGE_NORMAL, current_fps = pre.max_framerate unless stated)",
+  "gain_units": "gain arguments are in MediaTek units, BASEGAIN 0x40 = 1x",
+  "shutter_units": "shutter/frame length arguments are in lines (line_length pixels at pclk)",
+  "max_framerate": "fps * 10",
+  "bayer": "output_format first pixel: RAW_B=BGGR, RAW_Gb=GBRG, RAW_Gr=GRBG, RAW_R=RGGB",
+  "i2c_address": "every transfer uses i2c_msg.addr = i2c_write_id >> 1 (imgsensor_i2c.c); the address of the DT i2c client node is not used for transfers",
+  "probe_order": "imgsensor_set_driver() tries the drivers of gimgsensor_sensor_list in list order (ov13b10main, ov13855, ov8856, ov08d10, gc6153, gc05a2f, gc030a), skipping those not in the slot enable list; the first whose ID check passes wins"
+ },
+ "tables": {
+  "Ov13b10Init": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 131,
+   "writes": 130,
+   "delays": [
+    5
+   ],
+   "sequence": "Ov13b10Init",
+   "description": "open() after the sensor ID probe loop (line 1632)",
+   "origin": [
+    {
+     "chain": [
+      "open",
+      "sensor_init"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      595,
+      596
+     ],
+     "writes": 1,
+     "delays": 1
+    },
+    {
+     "chain": [
+      "open",
+      "sensor_init",
+      "ov13b10_table_write_cmos_sensor[addr_data_pair_init_ov13b10]"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      461,
+      589
+     ],
+     "writes": 129,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     259,
+     1
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 595
+   },
+   "last": {
+    "pair": [
+     20553,
+     164
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 589,
+    "array": "addr_data_pair_init_ov13b10",
+    "text": "0x5049, 0xa4"
+   }
+  },
+  "Ov13b10Preview": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 53,
+   "writes": 53,
+   "delays": [],
+   "sequence": "Ov13b10Preview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting",
+      "ov13b10_table_write_cmos_sensor[addr_data_pair_preview_ov13b10]"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      737,
+      789
+     ],
+     "writes": 53,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     773,
+     35
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 737,
+    "array": "addr_data_pair_preview_ov13b10",
+    "text": "0x0305, 0x23"
+   },
+   "last": {
+    "pair": [
+     20481,
+     13
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 789,
+    "array": "addr_data_pair_preview_ov13b10",
+    "text": "0x5001, 0x0d"
+   }
+  },
+  "Ov13b10Capture": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 53,
+   "writes": 53,
+   "delays": [],
+   "sequence": "Ov13b10Capture",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "capture_setting",
+      "ov13b10_table_write_cmos_sensor[addr_data_pair_capture_30fps_ov13b10]"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      914,
+      966
+     ],
+     "writes": 53,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     773,
+     70
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 914,
+    "array": "addr_data_pair_capture_30fps_ov13b10",
+    "text": "0x0305, 0x46"
+   },
+   "last": {
+    "pair": [
+     20481,
+     15
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 966,
+    "array": "addr_data_pair_capture_30fps_ov13b10",
+    "text": "0x5001, 0x0f"
+   }
+  },
+  "Ov13b10Capture15fps": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 53,
+   "writes": 53,
+   "delays": [],
+   "sequence": "Ov13b10Capture15fps",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "capture_setting",
+      "ov13b10_table_write_cmos_sensor[addr_data_pair_capture_15fps_ov13b10]"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      858,
+      910
+     ],
+     "writes": 53,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     773,
+     70
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 858,
+    "array": "addr_data_pair_capture_15fps_ov13b10",
+    "text": "0x0305, 0x46"
+   },
+   "last": {
+    "pair": [
+     20481,
+     15
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 910,
+    "array": "addr_data_pair_capture_15fps_ov13b10",
+    "text": "0x5001, 0x0f"
+   }
+  },
+  "Ov13b10NormalVideo": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 53,
+   "writes": 53,
+   "delays": [],
+   "sequence": "Ov13b10NormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "origin": [
+    {
+     "chain": [
+      "normal_video",
+      "normal_video_setting",
+      "ov13b10_table_write_cmos_sensor[addr_data_pair_video_ov13b10]"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      1100,
+      1152
+     ],
+     "writes": 53,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     773,
+     70
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 1100,
+    "array": "addr_data_pair_video_ov13b10",
+    "text": "0x0305, 0x46"
+   },
+   "last": {
+    "pair": [
+     20481,
+     15
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 1152,
+    "array": "addr_data_pair_video_ov13b10",
+    "text": "0x5001, 0x0f"
+   }
+  },
+  "Ov13b10HsVideo": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 53,
+   "writes": 53,
+   "delays": [],
+   "sequence": "Ov13b10HsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "origin": [
+    {
+     "chain": [
+      "hs_video",
+      "hs_video_setting",
+      "ov13b10_table_write_cmos_sensor[addr_data_pair_hs_video_ov13b10]"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      1222,
+      1274
+     ],
+     "writes": 53,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     773,
+     35
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 1222,
+    "array": "addr_data_pair_hs_video_ov13b10",
+    "text": "0x0305, 0x23"
+   },
+   "last": {
+    "pair": [
+     20481,
+     13
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 1274,
+    "array": "addr_data_pair_hs_video_ov13b10",
+    "text": "0x5001, 0x0d"
+   }
+  },
+  "Ov13b10SlimVideo": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 53,
+   "writes": 53,
+   "delays": [],
+   "sequence": "Ov13b10SlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "origin": [
+    {
+     "chain": [
+      "slim_video",
+      "slim_video_setting",
+      "ov13b10_table_write_cmos_sensor[addr_data_pair_slim_video_ov13b10]"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      1344,
+      1396
+     ],
+     "writes": 53,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     773,
+     35
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 1344,
+    "array": "addr_data_pair_slim_video_ov13b10",
+    "text": "0x0305, 0x23"
+   },
+   "last": {
+    "pair": [
+     20481,
+     13
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 1396,
+    "array": "addr_data_pair_slim_video_ov13b10",
+    "text": "0x5001, 0x0d"
+   }
+  },
+  "Ov13b10Custom1": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 53,
+   "writes": 53,
+   "delays": [],
+   "sequence": "Ov13b10Custom1",
+   "description": "control(MSDK_SCENARIO_ID_CUSTOM1) -> custom1()",
+   "origin": [
+    {
+     "chain": [
+      "custom1",
+      "custom1_setting",
+      "ov13b10_table_write_cmos_sensor[addr_data_pair_custom1_ov13b10]"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      1466,
+      1518
+     ],
+     "writes": 53,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     773,
+     70
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 1466,
+    "array": "addr_data_pair_custom1_ov13b10",
+    "text": "0x0305, 0x46"
+   },
+   "last": {
+    "pair": [
+     20481,
+     15
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 1518,
+    "array": "addr_data_pair_custom1_ov13b10",
+    "text": "0x5001, 0x0f"
+   }
+  },
+  "Ov13b10StreamOn": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 2,
+   "writes": 1,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov13b10StreamOn",
+   "description": "streaming_control(KAL_TRUE)",
+   "origin": [
+    {
+     "chain": [
+      "streaming_control"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      2221,
+      2225
+     ],
+     "writes": 1,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 2221
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 2221
+   }
+  },
+  "Ov13b10StreamOff": {
+   "sensor": "Ov13b10",
+   "kind": "registers",
+   "count": 2,
+   "writes": 1,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov13b10StreamOff",
+   "description": "streaming_control(KAL_FALSE)",
+   "origin": [
+    {
+     "chain": [
+      "streaming_control"
+     ],
+     "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+     "lines": [
+      2223,
+      2225
+     ],
+     "writes": 1,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 2223
+   },
+   "last": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+    "line": 2223
+   }
+  },
+  "Ov13855Init": {
+   "sensor": "Ov13855",
+   "kind": "registers",
+   "count": 200,
+   "writes": 199,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov13855Init",
+   "description": "open() after the sensor ID probe loop (line 1266)",
+   "origin": [
+    {
+     "chain": [
+      "open",
+      "sensor_init"
+     ],
+     "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+     "lines": [
+      629,
+      831
+     ],
+     "writes": 199,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 629
+   },
+   "last": {
+    "pair": [
+     21512,
+     74
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 831
+   }
+  },
+  "Ov13855Preview": {
+   "sensor": "Ov13855",
+   "kind": "registers",
+   "count": 41,
+   "writes": 41,
+   "delays": [],
+   "sequence": "Ov13855Preview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting"
+     ],
+     "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+     "lines": [
+      837,
+      880
+     ],
+     "writes": 41,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 837
+   },
+   "last": {
+    "pair": [
+     18487,
+     28
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 880
+   }
+  },
+  "Ov13855PreviewRmw": {
+   "sensor": "Ov13855",
+   "kind": "rmw",
+   "count": 1,
+   "sequence": "Ov13855Preview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 231,
+      "or_value": 8
+     },
+     "hex": "0x3820 = (read & 0xE7) | 0x08",
+     "line": 585
+    }
+   ]
+  },
+  "Ov13855Capture": {
+   "sensor": "Ov13855",
+   "kind": "registers",
+   "count": 43,
+   "writes": 41,
+   "delays": [
+    20,
+    20
+   ],
+   "sequence": "Ov13855Capture",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "capture_setting"
+     ],
+     "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+     "lines": [
+      896,
+      1003
+     ],
+     "writes": 41,
+     "delays": 2
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 896
+   },
+   "last": {
+    "pair": [
+     18487,
+     14
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 942
+   }
+  },
+  "Ov13855CaptureRmw": {
+   "sensor": "Ov13855",
+   "kind": "rmw",
+   "count": 1,
+   "sequence": "Ov13855Capture",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 231,
+      "or_value": 8
+     },
+     "hex": "0x3820 = (read & 0xE7) | 0x08",
+     "line": 585
+    }
+   ]
+  },
+  "Ov13855Capture15fps": {
+   "sensor": "Ov13855",
+   "kind": "registers",
+   "count": 43,
+   "writes": 41,
+   "delays": [
+    20,
+    20
+   ],
+   "sequence": "Ov13855Capture15fps",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "capture_setting"
+     ],
+     "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+     "lines": [
+      896,
+      1003
+     ],
+     "writes": 41,
+     "delays": 2
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 896
+   },
+   "last": {
+    "pair": [
+     18487,
+     14
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 989
+   }
+  },
+  "Ov13855Capture15fpsRmw": {
+   "sensor": "Ov13855",
+   "kind": "rmw",
+   "count": 1,
+   "sequence": "Ov13855Capture15fps",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 231,
+      "or_value": 8
+     },
+     "hex": "0x3820 = (read & 0xE7) | 0x08",
+     "line": 585
+    }
+   ]
+  },
+  "Ov13855NormalVideo": {
+   "sensor": "Ov13855",
+   "kind": "registers",
+   "count": 43,
+   "writes": 41,
+   "delays": [
+    1,
+    20
+   ],
+   "sequence": "Ov13855NormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "origin": [
+    {
+     "chain": [
+      "normal_video",
+      "normal_video_setting"
+     ],
+     "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+     "lines": [
+      1010,
+      1064
+     ],
+     "writes": 41,
+     "delays": 2
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1010
+   },
+   "last": {
+    "pair": [
+     18487,
+     14
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1055
+   }
+  },
+  "Ov13855NormalVideoRmw": {
+   "sensor": "Ov13855",
+   "kind": "rmw",
+   "count": 1,
+   "sequence": "Ov13855NormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 231,
+      "or_value": 8
+     },
+     "hex": "0x3820 = (read & 0xE7) | 0x08",
+     "line": 585
+    }
+   ]
+  },
+  "Ov13855HsVideo": {
+   "sensor": "Ov13855",
+   "kind": "registers",
+   "count": 42,
+   "writes": 41,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov13855HsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "origin": [
+    {
+     "chain": [
+      "hs_video",
+      "hs_video_setting"
+     ],
+     "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+     "lines": [
+      1070,
+      1122
+     ],
+     "writes": 41,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1070
+   },
+   "last": {
+    "pair": [
+     18487,
+     57
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1113
+   }
+  },
+  "Ov13855HsVideoRmw": {
+   "sensor": "Ov13855",
+   "kind": "rmw",
+   "count": 1,
+   "sequence": "Ov13855HsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 231,
+      "or_value": 8
+     },
+     "hex": "0x3820 = (read & 0xE7) | 0x08",
+     "line": 585
+    }
+   ]
+  },
+  "Ov13855SlimVideo": {
+   "sensor": "Ov13855",
+   "kind": "registers",
+   "count": 41,
+   "writes": 39,
+   "delays": [
+    1,
+    10
+   ],
+   "sequence": "Ov13855SlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "origin": [
+    {
+     "chain": [
+      "slim_video",
+      "slim_video_setting"
+     ],
+     "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+     "lines": [
+      1128,
+      1181
+     ],
+     "writes": 39,
+     "delays": 2
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1128
+   },
+   "last": {
+    "pair": [
+     18487,
+     28
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1172
+   }
+  },
+  "Ov13855SlimVideoRmw": {
+   "sensor": "Ov13855",
+   "kind": "rmw",
+   "count": 1,
+   "sequence": "Ov13855SlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 231,
+      "or_value": 8
+     },
+     "hex": "0x3820 = (read & 0xE7) | 0x08",
+     "line": 585
+    }
+   ]
+  },
+  "Ov13855StreamOn": {
+   "sensor": "Ov13855",
+   "kind": "registers",
+   "count": 2,
+   "writes": 1,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov13855StreamOn",
+   "description": "streaming_control(KAL_TRUE)",
+   "origin": [
+    {
+     "chain": [
+      "streaming_control"
+     ],
+     "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+     "lines": [
+      1921,
+      1925
+     ],
+     "writes": 1,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1921
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1921
+   }
+  },
+  "Ov13855StreamOff": {
+   "sensor": "Ov13855",
+   "kind": "registers",
+   "count": 2,
+   "writes": 1,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov13855StreamOff",
+   "description": "streaming_control(KAL_FALSE)",
+   "origin": [
+    {
+     "chain": [
+      "streaming_control"
+     ],
+     "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+     "lines": [
+      1923,
+      1925
+     ],
+     "writes": 1,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1923
+   },
+   "last": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+    "line": 1923
+   }
+  },
+  "Ov8856Init": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 192,
+   "writes": 191,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov8856Init",
+   "description": "open() after the sensor ID probe loop (line 1036)",
+   "origin": [
+    {
+     "chain": [
+      "open",
+      "sensor_init"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      511,
+      702
+     ],
+     "writes": 191,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "open"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      1058,
+      1058
+     ],
+     "writes": 0,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     259,
+     1
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 511
+   },
+   "last": {
+    "pair": [
+     24064,
+     0
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 702
+   }
+  },
+  "Ov8856Preview": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 51,
+   "writes": 51,
+   "delays": [],
+   "sequence": "Ov8856Preview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      711,
+      763
+     ],
+     "writes": 51,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 711
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 763
+   }
+  },
+  "Ov8856PreviewRmw": {
+   "sensor": "Ov8856",
+   "kind": "rmw",
+   "count": 6,
+   "sequence": "Ov8856Preview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 185,
+      "or_value": 0
+     },
+     "hex": "0x3820 = (read & 0xB9) | 0x00",
+     "line": 450
+    },
+    {
+     "rmw": {
+      "address": 14369,
+      "and_mask": 249,
+      "or_value": 70
+     },
+     "hex": "0x3821 = (read & 0xF9) | 0x46",
+     "line": 451
+    },
+    {
+     "rmw": {
+      "address": 20526,
+      "and_mask": 252,
+      "or_value": 3
+     },
+     "hex": "0x502E = (read & 0xFC) | 0x03",
+     "line": 452
+    },
+    {
+     "rmw": {
+      "address": 20481,
+      "and_mask": 251,
+      "or_value": 0
+     },
+     "hex": "0x5001 = (read & 0xFB) | 0x00",
+     "line": 453
+    },
+    {
+     "rmw": {
+      "address": 20484,
+      "and_mask": 251,
+      "or_value": 4
+     },
+     "hex": "0x5004 = (read & 0xFB) | 0x04",
+     "line": 454
+    },
+    {
+     "rmw": {
+      "address": 14187,
+      "and_mask": 192,
+      "or_value": 48
+     },
+     "hex": "0x376B = (read & 0xC0) | 0x30",
+     "line": 455
+    }
+   ]
+  },
+  "Ov8856PreviewPost": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 1,
+   "writes": 0,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov8856Preview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "origin": [
+    {
+     "chain": [
+      "preview"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      1144,
+      1144
+     ],
+     "writes": 0,
+     "delays": 1
+    }
+   ],
+   "first": null,
+   "last": null
+  },
+  "Ov8856Capture": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 52,
+   "writes": 51,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov8856Capture",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "capture_setting"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      826,
+      876
+     ],
+     "writes": 51,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "capture"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      1188,
+      1188
+     ],
+     "writes": 0,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 826
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 876
+   }
+  },
+  "Ov8856CaptureRmw": {
+   "sensor": "Ov8856",
+   "kind": "rmw",
+   "count": 6,
+   "sequence": "Ov8856Capture",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 185,
+      "or_value": 0
+     },
+     "hex": "0x3820 = (read & 0xB9) | 0x00",
+     "line": 450
+    },
+    {
+     "rmw": {
+      "address": 14369,
+      "and_mask": 249,
+      "or_value": 70
+     },
+     "hex": "0x3821 = (read & 0xF9) | 0x46",
+     "line": 451
+    },
+    {
+     "rmw": {
+      "address": 20526,
+      "and_mask": 252,
+      "or_value": 3
+     },
+     "hex": "0x502E = (read & 0xFC) | 0x03",
+     "line": 452
+    },
+    {
+     "rmw": {
+      "address": 20481,
+      "and_mask": 251,
+      "or_value": 0
+     },
+     "hex": "0x5001 = (read & 0xFB) | 0x00",
+     "line": 453
+    },
+    {
+     "rmw": {
+      "address": 20484,
+      "and_mask": 251,
+      "or_value": 4
+     },
+     "hex": "0x5004 = (read & 0xFB) | 0x04",
+     "line": 454
+    },
+    {
+     "rmw": {
+      "address": 14187,
+      "and_mask": 192,
+      "or_value": 48
+     },
+     "hex": "0x376B = (read & 0xC0) | 0x30",
+     "line": 455
+    }
+   ]
+  },
+  "Ov8856Capture15fps": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 52,
+   "writes": 51,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov8856Capture15fps",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "capture_setting"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      771,
+      821
+     ],
+     "writes": 51,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "capture"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      1188,
+      1188
+     ],
+     "writes": 0,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 771
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 821
+   }
+  },
+  "Ov8856Capture15fpsRmw": {
+   "sensor": "Ov8856",
+   "kind": "rmw",
+   "count": 6,
+   "sequence": "Ov8856Capture15fps",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 185,
+      "or_value": 0
+     },
+     "hex": "0x3820 = (read & 0xB9) | 0x00",
+     "line": 450
+    },
+    {
+     "rmw": {
+      "address": 14369,
+      "and_mask": 249,
+      "or_value": 70
+     },
+     "hex": "0x3821 = (read & 0xF9) | 0x46",
+     "line": 451
+    },
+    {
+     "rmw": {
+      "address": 20526,
+      "and_mask": 252,
+      "or_value": 3
+     },
+     "hex": "0x502E = (read & 0xFC) | 0x03",
+     "line": 452
+    },
+    {
+     "rmw": {
+      "address": 20481,
+      "and_mask": 251,
+      "or_value": 0
+     },
+     "hex": "0x5001 = (read & 0xFB) | 0x00",
+     "line": 453
+    },
+    {
+     "rmw": {
+      "address": 20484,
+      "and_mask": 251,
+      "or_value": 4
+     },
+     "hex": "0x5004 = (read & 0xFB) | 0x04",
+     "line": 454
+    },
+    {
+     "rmw": {
+      "address": 14187,
+      "and_mask": 192,
+      "or_value": 48
+     },
+     "hex": "0x376B = (read & 0xC0) | 0x30",
+     "line": 455
+    }
+   ]
+  },
+  "Ov8856NormalVideo": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 51,
+   "writes": 51,
+   "delays": [],
+   "sequence": "Ov8856NormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "origin": [
+    {
+     "chain": [
+      "normal_video",
+      "capture_setting"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      826,
+      876
+     ],
+     "writes": 51,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 826
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 876
+   }
+  },
+  "Ov8856NormalVideoRmw": {
+   "sensor": "Ov8856",
+   "kind": "rmw",
+   "count": 6,
+   "sequence": "Ov8856NormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 185,
+      "or_value": 0
+     },
+     "hex": "0x3820 = (read & 0xB9) | 0x00",
+     "line": 450
+    },
+    {
+     "rmw": {
+      "address": 14369,
+      "and_mask": 249,
+      "or_value": 70
+     },
+     "hex": "0x3821 = (read & 0xF9) | 0x46",
+     "line": 451
+    },
+    {
+     "rmw": {
+      "address": 20526,
+      "and_mask": 252,
+      "or_value": 3
+     },
+     "hex": "0x502E = (read & 0xFC) | 0x03",
+     "line": 452
+    },
+    {
+     "rmw": {
+      "address": 20481,
+      "and_mask": 251,
+      "or_value": 0
+     },
+     "hex": "0x5001 = (read & 0xFB) | 0x00",
+     "line": 453
+    },
+    {
+     "rmw": {
+      "address": 20484,
+      "and_mask": 251,
+      "or_value": 4
+     },
+     "hex": "0x5004 = (read & 0xFB) | 0x04",
+     "line": 454
+    },
+    {
+     "rmw": {
+      "address": 14187,
+      "and_mask": 192,
+      "or_value": 48
+     },
+     "hex": "0x376B = (read & 0xC0) | 0x30",
+     "line": 455
+    }
+   ]
+  },
+  "Ov8856NormalVideoPost": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 1,
+   "writes": 0,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov8856NormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "origin": [
+    {
+     "chain": [
+      "normal_video"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      1212,
+      1212
+     ],
+     "writes": 0,
+     "delays": 1
+    }
+   ],
+   "first": null,
+   "last": null
+  },
+  "Ov8856HsVideo": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 51,
+   "writes": 51,
+   "delays": [],
+   "sequence": "Ov8856HsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "origin": [
+    {
+     "chain": [
+      "hs_video",
+      "hs_video_setting",
+      "vga_setting_120fps"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      884,
+      935
+     ],
+     "writes": 51,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 884
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 935
+   }
+  },
+  "Ov8856HsVideoRmw": {
+   "sensor": "Ov8856",
+   "kind": "rmw",
+   "count": 6,
+   "sequence": "Ov8856HsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 185,
+      "or_value": 0
+     },
+     "hex": "0x3820 = (read & 0xB9) | 0x00",
+     "line": 450
+    },
+    {
+     "rmw": {
+      "address": 14369,
+      "and_mask": 249,
+      "or_value": 70
+     },
+     "hex": "0x3821 = (read & 0xF9) | 0x46",
+     "line": 451
+    },
+    {
+     "rmw": {
+      "address": 20526,
+      "and_mask": 252,
+      "or_value": 3
+     },
+     "hex": "0x502E = (read & 0xFC) | 0x03",
+     "line": 452
+    },
+    {
+     "rmw": {
+      "address": 20481,
+      "and_mask": 251,
+      "or_value": 0
+     },
+     "hex": "0x5001 = (read & 0xFB) | 0x00",
+     "line": 453
+    },
+    {
+     "rmw": {
+      "address": 20484,
+      "and_mask": 251,
+      "or_value": 4
+     },
+     "hex": "0x5004 = (read & 0xFB) | 0x04",
+     "line": 454
+    },
+    {
+     "rmw": {
+      "address": 14187,
+      "and_mask": 192,
+      "or_value": 48
+     },
+     "hex": "0x376B = (read & 0xC0) | 0x30",
+     "line": 455
+    }
+   ]
+  },
+  "Ov8856HsVideoPost": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 1,
+   "writes": 0,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov8856HsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "origin": [
+    {
+     "chain": [
+      "hs_video"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      1235,
+      1235
+     ],
+     "writes": 0,
+     "delays": 1
+    }
+   ],
+   "first": null,
+   "last": null
+  },
+  "Ov8856SlimVideo": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 51,
+   "writes": 51,
+   "delays": [],
+   "sequence": "Ov8856SlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "origin": [
+    {
+     "chain": [
+      "slim_video",
+      "slim_video_setting",
+      "preview_setting"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      711,
+      763
+     ],
+     "writes": 51,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 711
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 763
+   }
+  },
+  "Ov8856SlimVideoRmw": {
+   "sensor": "Ov8856",
+   "kind": "rmw",
+   "count": 6,
+   "sequence": "Ov8856SlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "ops": [
+    {
+     "rmw": {
+      "address": 14368,
+      "and_mask": 185,
+      "or_value": 0
+     },
+     "hex": "0x3820 = (read & 0xB9) | 0x00",
+     "line": 450
+    },
+    {
+     "rmw": {
+      "address": 14369,
+      "and_mask": 249,
+      "or_value": 70
+     },
+     "hex": "0x3821 = (read & 0xF9) | 0x46",
+     "line": 451
+    },
+    {
+     "rmw": {
+      "address": 20526,
+      "and_mask": 252,
+      "or_value": 3
+     },
+     "hex": "0x502E = (read & 0xFC) | 0x03",
+     "line": 452
+    },
+    {
+     "rmw": {
+      "address": 20481,
+      "and_mask": 251,
+      "or_value": 0
+     },
+     "hex": "0x5001 = (read & 0xFB) | 0x00",
+     "line": 453
+    },
+    {
+     "rmw": {
+      "address": 20484,
+      "and_mask": 251,
+      "or_value": 4
+     },
+     "hex": "0x5004 = (read & 0xFB) | 0x04",
+     "line": 454
+    },
+    {
+     "rmw": {
+      "address": 14187,
+      "and_mask": 192,
+      "or_value": 48
+     },
+     "hex": "0x376B = (read & 0xC0) | 0x30",
+     "line": 455
+    }
+   ]
+  },
+  "Ov8856SlimVideoPost": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 1,
+   "writes": 0,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov8856SlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "origin": [
+    {
+     "chain": [
+      "slim_video"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      1259,
+      1259
+     ],
+     "writes": 0,
+     "delays": 1
+    }
+   ],
+   "first": null,
+   "last": null
+  },
+  "Ov8856StreamOnDerived": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 1,
+   "writes": 1,
+   "delays": [],
+   "sequence": "Ov8856StreamOnDerived",
+   "description": "DERIVED (no streaming_control() in the driver): the last write of Ov8856Preview, which every mode setting ends with",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      763,
+      763
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 763
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 763
+   }
+  },
+  "Ov8856StreamOffDerived": {
+   "sensor": "Ov8856",
+   "kind": "registers",
+   "count": 1,
+   "writes": 1,
+   "delays": [],
+   "sequence": "Ov8856StreamOffDerived",
+   "description": "DERIVED (no streaming_control() in the driver): the first write of Ov8856Preview, which every mode setting starts with",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting"
+     ],
+     "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+     "lines": [
+      711,
+      711
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 711
+   },
+   "last": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+    "line": 711
+   }
+  },
+  "Ov08d10OpenPreIdProbe": {
+   "sensor": "Ov08d10",
+   "kind": "registers",
+   "count": 1,
+   "writes": 0,
+   "delays": [
+    9
+   ],
+   "sequence": "Ov08d10OpenPreIdProbe",
+   "description": "open() before the sensor ID probe loop (line 1796)",
+   "origin": [
+    {
+     "chain": [
+      "open"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      1793,
+      1793
+     ],
+     "writes": 0,
+     "delays": 1
+    }
+   ],
+   "first": null,
+   "last": null
+  },
+  "Ov08d10Init": {
+   "sensor": "Ov08d10",
+   "kind": "registers",
+   "count": 140,
+   "writes": 139,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov08d10Init",
+   "description": "open() after the sensor ID probe loop (line 1796)",
+   "origin": [
+    {
+     "chain": [
+      "open",
+      "sensor_init",
+      "load_init_setting"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      554,
+      691
+     ],
+     "writes": 138,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "open",
+      "sensor_init",
+      "set_mirror_flip"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      516,
+      516
+     ],
+     "writes": 1,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "open"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      1825,
+      1825
+     ],
+     "writes": 0,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     253,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 554
+   },
+   "last": {
+    "pair": [
+     50,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 516
+   }
+  },
+  "Ov08d10Preview": {
+   "sensor": "Ov08d10",
+   "kind": "registers",
+   "count": 161,
+   "writes": 161,
+   "delays": [],
+   "sequence": "Ov08d10Preview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "load_preview_setting"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      715,
+      874
+     ],
+     "writes": 160,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "preview",
+      "set_mirror_flip"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      516,
+      516
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     253,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 715
+   },
+   "last": {
+    "pair": [
+     50,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 516
+   }
+  },
+  "Ov08d10Capture": {
+   "sensor": "Ov08d10",
+   "kind": "registers",
+   "count": 136,
+   "writes": 136,
+   "delays": [],
+   "sequence": "Ov08d10Capture",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "load_capture_setting"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      884,
+      1018
+     ],
+     "writes": 135,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "capture",
+      "set_mirror_flip"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      516,
+      516
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     253,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 884
+   },
+   "last": {
+    "pair": [
+     50,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 516
+   }
+  },
+  "Ov08d10NormalVideo": {
+   "sensor": "Ov08d10",
+   "kind": "registers",
+   "count": 136,
+   "writes": 136,
+   "delays": [],
+   "sequence": "Ov08d10NormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "origin": [
+    {
+     "chain": [
+      "normal_video",
+      "load_normal_video_setting"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      1025,
+      1159
+     ],
+     "writes": 135,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "normal_video",
+      "set_mirror_flip"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      516,
+      516
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     253,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 1025
+   },
+   "last": {
+    "pair": [
+     50,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 516
+   }
+  },
+  "Ov08d10HsVideo": {
+   "sensor": "Ov08d10",
+   "kind": "registers",
+   "count": 173,
+   "writes": 173,
+   "delays": [],
+   "sequence": "Ov08d10HsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "origin": [
+    {
+     "chain": [
+      "hs_video",
+      "load_hs_video_setting"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      1336,
+      1507
+     ],
+     "writes": 172,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "hs_video",
+      "set_mirror_flip"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      516,
+      516
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     253,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 1336
+   },
+   "last": {
+    "pair": [
+     50,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 516
+   }
+  },
+  "Ov08d10SlimVideo": {
+   "sensor": "Ov08d10",
+   "kind": "registers",
+   "count": 166,
+   "writes": 166,
+   "delays": [],
+   "sequence": "Ov08d10SlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "origin": [
+    {
+     "chain": [
+      "slim_video",
+      "load_slim_video_setting"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      1515,
+      1679
+     ],
+     "writes": 165,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "slim_video",
+      "set_mirror_flip"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      516,
+      516
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     253,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 1515
+   },
+   "last": {
+    "pair": [
+     50,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 516
+   }
+  },
+  "Ov08d10StreamOn": {
+   "sensor": "Ov08d10",
+   "kind": "registers",
+   "count": 2,
+   "writes": 2,
+   "delays": [],
+   "sequence": "Ov08d10StreamOn",
+   "description": "streaming_control(KAL_TRUE)",
+   "origin": [
+    {
+     "chain": [
+      "streaming_control"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      1753,
+      1754
+     ],
+     "writes": 2,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     253,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 1753
+   },
+   "last": {
+    "pair": [
+     160,
+     1
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 1754
+   }
+  },
+  "Ov08d10StreamOff": {
+   "sensor": "Ov08d10",
+   "kind": "registers",
+   "count": 3,
+   "writes": 2,
+   "delays": [
+    10
+   ],
+   "sequence": "Ov08d10StreamOff",
+   "description": "streaming_control(KAL_FALSE)",
+   "origin": [
+    {
+     "chain": [
+      "streaming_control"
+     ],
+     "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+     "lines": [
+      1757,
+      1759
+     ],
+     "writes": 2,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     253,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 1757
+   },
+   "last": {
+    "pair": [
+     160,
+     0
+    ],
+    "file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+    "line": 1758
+   }
+  },
+  "Gc6153Init": {
+   "sensor": "Gc6153",
+   "kind": "registers",
+   "count": 200,
+   "writes": 200,
+   "delays": [],
+   "sequence": "Gc6153Init",
+   "description": "open() after the sensor ID probe loop (line 764)",
+   "origin": [
+    {
+     "chain": [
+      "open",
+      "sensor_init",
+      "gc6153_table_write_cmos_sensor[addr_data_pair_init_gc6153]"
+     ],
+     "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+     "lines": [
+      390,
+      615
+     ],
+     "writes": 200,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     252,
+     1
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 390,
+    "array": "addr_data_pair_init_gc6153",
+    "text": "0xfc, 0x01"
+   },
+   "last": {
+    "pair": [
+     62,
+     0
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 615,
+    "array": "addr_data_pair_init_gc6153",
+    "text": "0x3e, 0x00"
+   }
+  },
+  "Gc6153Preview": {
+   "sensor": "Gc6153",
+   "kind": "registers",
+   "count": 2,
+   "writes": 2,
+   "delays": [],
+   "sequence": "Gc6153Preview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting",
+      "gc6153_table_write_cmos_sensor[addr_data_pair_preview_gc6153]"
+     ],
+     "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+     "lines": [
+      619,
+      620
+     ],
+     "writes": 2,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 619,
+    "array": "addr_data_pair_preview_gc6153",
+    "text": "0xfe, 0x00"
+   },
+   "last": {
+    "pair": [
+     62,
+     144
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 620,
+    "array": "addr_data_pair_preview_gc6153",
+    "text": "0x3e, 0x90"
+   }
+  },
+  "Gc6153Capture": {
+   "sensor": "Gc6153",
+   "kind": "registers",
+   "count": 2,
+   "writes": 2,
+   "delays": [],
+   "sequence": "Gc6153Capture",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "capture_setting",
+      "gc6153_table_write_cmos_sensor[addr_data_pair_capture_gc6153]"
+     ],
+     "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+     "lines": [
+      624,
+      625
+     ],
+     "writes": 2,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 624,
+    "array": "addr_data_pair_capture_gc6153",
+    "text": "0xfe, 0x00"
+   },
+   "last": {
+    "pair": [
+     62,
+     144
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 625,
+    "array": "addr_data_pair_capture_gc6153",
+    "text": "0x3e, 0x90"
+   }
+  },
+  "Gc6153NormalVideo": {
+   "sensor": "Gc6153",
+   "kind": "registers",
+   "count": 2,
+   "writes": 2,
+   "delays": [],
+   "sequence": "Gc6153NormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "origin": [
+    {
+     "chain": [
+      "normal_video",
+      "normal_video_setting",
+      "gc6153_table_write_cmos_sensor[addr_data_pair_normal_video_gc6153]"
+     ],
+     "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+     "lines": [
+      629,
+      630
+     ],
+     "writes": 2,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 629,
+    "array": "addr_data_pair_normal_video_gc6153",
+    "text": "0xfe, 0x00"
+   },
+   "last": {
+    "pair": [
+     62,
+     144
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 630,
+    "array": "addr_data_pair_normal_video_gc6153",
+    "text": "0x3e, 0x90"
+   }
+  },
+  "Gc6153HsVideo": {
+   "sensor": "Gc6153",
+   "kind": "registers",
+   "count": 2,
+   "writes": 2,
+   "delays": [],
+   "sequence": "Gc6153HsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "origin": [
+    {
+     "chain": [
+      "hs_video",
+      "hs_video_setting",
+      "gc6153_table_write_cmos_sensor[addr_data_pair_hs_video_gc6153]"
+     ],
+     "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+     "lines": [
+      634,
+      635
+     ],
+     "writes": 2,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 634,
+    "array": "addr_data_pair_hs_video_gc6153",
+    "text": "0xfe, 0x00"
+   },
+   "last": {
+    "pair": [
+     62,
+     144
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 635,
+    "array": "addr_data_pair_hs_video_gc6153",
+    "text": "0x3e, 0x90"
+   }
+  },
+  "Gc6153SlimVideo": {
+   "sensor": "Gc6153",
+   "kind": "registers",
+   "count": 2,
+   "writes": 2,
+   "delays": [],
+   "sequence": "Gc6153SlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "origin": [
+    {
+     "chain": [
+      "slim_video",
+      "slim_video_setting",
+      "gc6153_table_write_cmos_sensor[addr_data_pair_slim_video_gc6153]"
+     ],
+     "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+     "lines": [
+      639,
+      640
+     ],
+     "writes": 2,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 639,
+    "array": "addr_data_pair_slim_video_gc6153",
+    "text": "0xfe, 0x00"
+   },
+   "last": {
+    "pair": [
+     62,
+     144
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 640,
+    "array": "addr_data_pair_slim_video_gc6153",
+    "text": "0x3e, 0x90"
+   }
+  },
+  "Gc6153StreamOnDerived": {
+   "sensor": "Gc6153",
+   "kind": "registers",
+   "count": 2,
+   "writes": 2,
+   "delays": [],
+   "sequence": "Gc6153StreamOnDerived",
+   "description": "DERIVED (no streaming_control() in the driver): every mode table is this sequence (copied from Gc6153Preview)",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting",
+      "gc6153_table_write_cmos_sensor[addr_data_pair_preview_gc6153]"
+     ],
+     "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+     "lines": [
+      619,
+      620
+     ],
+     "writes": 2,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 619,
+    "array": "addr_data_pair_preview_gc6153",
+    "text": "0xfe, 0x00"
+   },
+   "last": {
+    "pair": [
+     62,
+     144
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 620,
+    "array": "addr_data_pair_preview_gc6153",
+    "text": "0x3e, 0x90"
+   }
+  },
+  "Gc6153StreamOffDerived": {
+   "sensor": "Gc6153",
+   "kind": "registers",
+   "count": 2,
+   "writes": 2,
+   "delays": [],
+   "sequence": "Gc6153StreamOffDerived",
+   "description": "DERIVED (no streaming_control() in the driver): the registers of Gc6153StreamOnDerived with the values the init table leaves in them (page writes kept)",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting",
+      "gc6153_table_write_cmos_sensor[addr_data_pair_preview_gc6153]"
+     ],
+     "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+     "lines": [
+      619,
+      619
+     ],
+     "writes": 1,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "open",
+      "sensor_init",
+      "gc6153_table_write_cmos_sensor[addr_data_pair_init_gc6153]"
+     ],
+     "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+     "lines": [
+      615,
+      615
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 619,
+    "array": "addr_data_pair_preview_gc6153",
+    "text": "0xfe, 0x00"
+   },
+   "last": {
+    "pair": [
+     62,
+     0
+    ],
+    "file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+    "line": 615,
+    "array": "addr_data_pair_init_gc6153",
+    "text": "0x3e, 0x00"
+   }
+  },
+  "Gc030aInit": {
+   "sensor": "Gc030a",
+   "kind": "registers",
+   "count": 103,
+   "writes": 102,
+   "delays": [
+    100
+   ],
+   "sequence": "Gc030aInit",
+   "description": "open() after the sensor ID probe loop (line 560)",
+   "origin": [
+    {
+     "chain": [
+      "open",
+      "sensor_init"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      349,
+      463
+     ],
+     "writes": 102,
+     "delays": 1
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     128
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 349
+   },
+   "last": {
+    "pair": [
+     37,
+     226
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 463
+   }
+  },
+  "Gc030aPreview": {
+   "sensor": "Gc030a",
+   "kind": "registers",
+   "count": 3,
+   "writes": 3,
+   "delays": [],
+   "sequence": "Gc030aPreview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      469,
+      471
+     ],
+     "writes": 3,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     3
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 469
+   },
+   "last": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 471
+   }
+  },
+  "Gc030aCapture": {
+   "sensor": "Gc030a",
+   "kind": "registers",
+   "count": 3,
+   "writes": 3,
+   "delays": [],
+   "sequence": "Gc030aCapture",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "capture_setting"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      477,
+      479
+     ],
+     "writes": 3,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     3
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 477
+   },
+   "last": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 479
+   }
+  },
+  "Gc030aNormalVideo": {
+   "sensor": "Gc030a",
+   "kind": "registers",
+   "count": 3,
+   "writes": 3,
+   "delays": [],
+   "sequence": "Gc030aNormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "origin": [
+    {
+     "chain": [
+      "normal_video",
+      "normal_video_setting"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      485,
+      487
+     ],
+     "writes": 3,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     3
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 485
+   },
+   "last": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 487
+   }
+  },
+  "Gc030aHsVideo": {
+   "sensor": "Gc030a",
+   "kind": "registers",
+   "count": 3,
+   "writes": 3,
+   "delays": [],
+   "sequence": "Gc030aHsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "origin": [
+    {
+     "chain": [
+      "hs_video",
+      "hs_video_setting"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      493,
+      495
+     ],
+     "writes": 3,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     3
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 493
+   },
+   "last": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 495
+   }
+  },
+  "Gc030aSlimVideo": {
+   "sensor": "Gc030a",
+   "kind": "registers",
+   "count": 3,
+   "writes": 3,
+   "delays": [],
+   "sequence": "Gc030aSlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "origin": [
+    {
+     "chain": [
+      "slim_video",
+      "slim_video_setting"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      501,
+      503
+     ],
+     "writes": 3,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     3
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 501
+   },
+   "last": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 503
+   }
+  },
+  "Gc030aStreamOnDerived": {
+   "sensor": "Gc030a",
+   "kind": "registers",
+   "count": 3,
+   "writes": 3,
+   "delays": [],
+   "sequence": "Gc030aStreamOnDerived",
+   "description": "DERIVED (no streaming_control() in the driver): every mode table is this sequence (copied from Gc030aPreview)",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      469,
+      471
+     ],
+     "writes": 3,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     3
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 469
+   },
+   "last": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 471
+   }
+  },
+  "Gc030aStreamOffDerived": {
+   "sensor": "Gc030a",
+   "kind": "registers",
+   "count": 3,
+   "writes": 3,
+   "delays": [],
+   "sequence": "Gc030aStreamOffDerived",
+   "description": "DERIVED (no streaming_control() in the driver): the registers of Gc030aStreamOnDerived with the values the init table leaves in them (page writes kept)",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      469,
+      469
+     ],
+     "writes": 1,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "open",
+      "sensor_init"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      436,
+      436
+     ],
+     "writes": 1,
+     "delays": 0
+    },
+    {
+     "chain": [
+      "preview",
+      "preview_setting"
+     ],
+     "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+     "lines": [
+      471,
+      471
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     254,
+     3
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 469
+   },
+   "last": {
+    "pair": [
+     254,
+     0
+    ],
+    "file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+    "line": 471
+   }
+  },
+  "Gc05a2fInit": {
+   "sensor": "Gc05a2f",
+   "kind": "registers",
+   "count": 340,
+   "writes": 340,
+   "delays": [],
+   "sequence": "Gc05a2fInit",
+   "description": "open() after the sensor ID probe loop (line 1276)",
+   "origin": [
+    {
+     "chain": [
+      "open",
+      "sensor_init",
+      "table_write_cmos_sensor[gc05a2f_init_addr_data]"
+     ],
+     "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+     "lines": [
+      492,
+      849
+     ],
+     "writes": 340,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     789,
+     212
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 492,
+    "array": "gc05a2f_init_addr_data",
+    "text": "0x0315, 0xd4"
+   },
+   "last": {
+    "pair": [
+     796,
+     147
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 849,
+    "array": "gc05a2f_init_addr_data",
+    "text": "0x031c, 0x93"
+   }
+  },
+  "Gc05a2fPreview": {
+   "sensor": "Gc05a2f",
+   "kind": "registers",
+   "count": 90,
+   "writes": 90,
+   "delays": [],
+   "sequence": "Gc05a2fPreview",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+   "origin": [
+    {
+     "chain": [
+      "preview",
+      "preview_setting",
+      "table_write_cmos_sensor[gc05a2f_1296x972_addr_data]"
+     ],
+     "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+     "lines": [
+      854,
+      952
+     ],
+     "writes": 90,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     789,
+     212
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 854,
+    "array": "gc05a2f_1296x972_addr_data",
+    "text": "0x0315, 0xd4"
+   },
+   "last": {
+    "pair": [
+     272,
+     1
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 952,
+    "array": "gc05a2f_1296x972_addr_data",
+    "text": "0x0110, 0x01"
+   }
+  },
+  "Gc05a2fCapture": {
+   "sensor": "Gc05a2f",
+   "kind": "registers",
+   "count": 90,
+   "writes": 90,
+   "delays": [],
+   "sequence": "Gc05a2fCapture",
+   "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+   "origin": [
+    {
+     "chain": [
+      "capture",
+      "capture_setting",
+      "table_write_cmos_sensor[gc05a2f_2592x1944_addr_data]"
+     ],
+     "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+     "lines": [
+      957,
+      1055
+     ],
+     "writes": 90,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     789,
+     212
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 957,
+    "array": "gc05a2f_2592x1944_addr_data",
+    "text": "0x0315, 0xd4"
+   },
+   "last": {
+    "pair": [
+     272,
+     1
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 1055,
+    "array": "gc05a2f_2592x1944_addr_data",
+    "text": "0x0110, 0x01"
+   }
+  },
+  "Gc05a2fNormalVideo": {
+   "sensor": "Gc05a2f",
+   "kind": "registers",
+   "count": 90,
+   "writes": 90,
+   "delays": [],
+   "sequence": "Gc05a2fNormalVideo",
+   "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+   "origin": [
+    {
+     "chain": [
+      "normal_video",
+      "normal_video_setting",
+      "table_write_cmos_sensor[gc05a2f_1296x972_addr_data]"
+     ],
+     "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+     "lines": [
+      854,
+      952
+     ],
+     "writes": 90,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     789,
+     212
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 854,
+    "array": "gc05a2f_1296x972_addr_data",
+    "text": "0x0315, 0xd4"
+   },
+   "last": {
+    "pair": [
+     272,
+     1
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 952,
+    "array": "gc05a2f_1296x972_addr_data",
+    "text": "0x0110, 0x01"
+   }
+  },
+  "Gc05a2fHsVideo": {
+   "sensor": "Gc05a2f",
+   "kind": "registers",
+   "count": 90,
+   "writes": 90,
+   "delays": [],
+   "sequence": "Gc05a2fHsVideo",
+   "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+   "origin": [
+    {
+     "chain": [
+      "hs_video",
+      "hs_video_setting",
+      "table_write_cmos_sensor[gc05a2f_1296x972_addr_data]"
+     ],
+     "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+     "lines": [
+      854,
+      952
+     ],
+     "writes": 90,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     789,
+     212
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 854,
+    "array": "gc05a2f_1296x972_addr_data",
+    "text": "0x0315, 0xd4"
+   },
+   "last": {
+    "pair": [
+     272,
+     1
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 952,
+    "array": "gc05a2f_1296x972_addr_data",
+    "text": "0x0110, 0x01"
+   }
+  },
+  "Gc05a2fSlimVideo": {
+   "sensor": "Gc05a2f",
+   "kind": "registers",
+   "count": 90,
+   "writes": 90,
+   "delays": [],
+   "sequence": "Gc05a2fSlimVideo",
+   "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+   "origin": [
+    {
+     "chain": [
+      "slim_video",
+      "slim_video_setting",
+      "table_write_cmos_sensor[gc05a2f_1280x720_addr_data]"
+     ],
+     "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+     "lines": [
+      1060,
+      1158
+     ],
+     "writes": 90,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     789,
+     212
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 1060,
+    "array": "gc05a2f_1280x720_addr_data",
+    "text": "0x0315, 0xd4"
+   },
+   "last": {
+    "pair": [
+     272,
+     1
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 1158,
+    "array": "gc05a2f_1280x720_addr_data",
+    "text": "0x0110, 0x01"
+   }
+  },
+  "Gc05a2fStreamOn": {
+   "sensor": "Gc05a2f",
+   "kind": "registers",
+   "count": 1,
+   "writes": 1,
+   "delays": [],
+   "sequence": "Gc05a2fStreamOn",
+   "description": "streaming_control(KAL_TRUE)",
+   "origin": [
+    {
+     "chain": [
+      "streaming_control"
+     ],
+     "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+     "lines": [
+      484,
+      484
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 484
+   },
+   "last": {
+    "pair": [
+     256,
+     1
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 484
+   }
+  },
+  "Gc05a2fStreamOff": {
+   "sensor": "Gc05a2f",
+   "kind": "registers",
+   "count": 1,
+   "writes": 1,
+   "delays": [],
+   "sequence": "Gc05a2fStreamOff",
+   "description": "streaming_control(KAL_FALSE)",
+   "origin": [
+    {
+     "chain": [
+      "streaming_control"
+     ],
+     "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+     "lines": [
+      486,
+      486
+     ],
+     "writes": 1,
+     "delays": 0
+    }
+   ],
+   "first": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 486
+   },
+   "last": {
+    "pair": [
+     256,
+     0
+    ],
+    "file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+    "line": 486
+   }
+  }
+ },
+ "sensors": [
+  {
+   "name": "ov13b10main_mipi_raw",
+   "table_prefix": "Ov13b10",
+   "driver_file": "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.c",
+   "headers": [
+    "src/common/v1_1/ov13b10main_mipi_raw/ov13b10mipiraw_Sensor.h"
+   ],
+   "driver_name_macro": "SENSOR_DRVNAME_OV13B10MAIN_MIPI_RAW",
+   "board": {
+    "slot": "MAIN (cam0)",
+    "i2c_bus": "I2C8",
+    "enabled": true,
+    "slot_enable_list": "ov13855_mipi_raw ov13b10main_mipi_raw"
+   },
+   "sensor_id": {
+    "constant": "OV13B10MAIN_SENSOR_ID",
+    "value": 5639490,
+    "hex": "0x560D42"
+   },
+   "id_read": {
+    "function": "return_sensor_id()",
+    "registers_read": [
+     "0x300a",
+     "0x300b",
+     "0x300c"
+    ],
+    "writes_inside_open_probe_loop": [],
+    "formula": "(R(0x300a) << 16) | (R(0x300b) << 8) | R(0x300c) == 0x560d42; no offset",
+    "lines": {
+     "return_sensor_id": "1586-1590",
+     "get_imgsensor_id": "1592-1624"
+    }
+   },
+   "i2c": {
+    "write_ids_8bit": [
+     "0x6C",
+     "0x20"
+    ],
+    "addresses_7bit": [
+     "0x36",
+     "0x10"
+    ],
+    "probe_order": "i2c_addr_table order, terminated by 0xff",
+    "address_bits": 16,
+    "data_bits": 8,
+    "helpers": {
+     "ov13b10_table_write_cmos_sensor": {
+      "lines": "196-232",
+      "call": "iBurstWriteReg_multi",
+      "bytes_per_register": 3,
+      "speed": "imgsensor_info.i2c_speed",
+      "multi_write": 1
+     },
+     "read_cmos_sensor": {
+      "lines": "234-242",
+      "call": "iReadRegI2C",
+      "addr_bytes": 2,
+      "data_bytes": 1,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     },
+     "write_cmos_sensor": {
+      "lines": "244-250",
+      "call": "iWriteRegI2C",
+      "bytes": 3,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     }
+    },
+    "page_register": null,
+    "i2c_speed_khz": {
+     "imgsensor_info.i2c_speed": 400,
+     "IMGSENSOR_I2C_SPEED (iWriteRegI2C/iReadRegI2C)": 1000
+    }
+   },
+   "mclk_mhz": 24,
+   "isp_driving_current": {
+    "symbol": "ISP_DRIVING_4MA",
+    "value": 1,
+    "meaning": "MCLK pad drive strength (pinctrl cam<idx>_mclk_<2/4/6/8>mA)"
+   },
+   "sensor_interface_type": "SENSOR_INTERFACE_TYPE_MIPI",
+   "mipi_sensor_type": {
+    "symbol": "MIPI_OPHY_NCSI2",
+    "value": 0
+   },
+   "mipi_lane_num": {
+    "symbol": "SENSOR_MIPI_4_LANE",
+    "lanes": 4
+   },
+   "mipi_settle_delay_mode": {
+    "symbol": "1",
+    "value": 1,
+    "meaning": "0 = MIPI_SETTLEDELAY_AUTO, 1 = MIPI_SETTLEDELAY_MANUAL (per-mode mipi_data_lp2hs_settle_dc used)"
+   },
+   "output_format": {
+    "symbol": "SENSOR_OUTPUT_FORMAT_RAW_B",
+    "value": 0,
+    "first_pixel": "B",
+    "bayer_order": "BGGR"
+   },
+   "raw_bits": 10,
+   "raw_bits_basis": "not stated by the driver; SENSOR_OUTPUT_FORMAT_RAW_* (not RAW8_*/RAW12_*) is the MediaTek 10-bit Bayer format",
+   "limits": {
+    "margin": 8,
+    "min_shutter": 4,
+    "max_frame_length": 32767,
+    "min_gain": 64,
+    "max_gain": 992,
+    "min_gain_iso": 100,
+    "gain_step": 1,
+    "gain_type": 3,
+    "exp_step": 2
+   },
+   "frame_delays": {
+    "ae_shut_delay_frame": 0,
+    "ae_sensor_gain_delay_frame": 0,
+    "ae_ispGain_delay_frame": 2,
+    "frame_time_delay_frame": 1,
+    "pre_delay_frame": 2,
+    "cap_delay_frame": 3,
+    "video_delay_frame": 2,
+    "hs_video_delay_frame": 2,
+    "slim_video_delay_frame": 2,
+    "custom1_delay_frame": 2,
+    "sensor_mode_num": 6,
+    "ihdr_support": 0
+   },
+   "gain_format": "gain2reg: reg = gain * 256 / BASEGAIN(64) (1x = 0x100), clamped to 0x100..0xf80 (15.5x); written as 0x3508 = reg >> 8, 0x3509 = reg & 0xff",
+   "shutter_format": "lines, forced even; 0x3500 = s >> 16, 0x3501 = (s >> 8) & 0xff, 0x3502 = s & 0xff; frame length 0x380e = (fl >> 8) & 0x7f, 0x380f = fl & 0xff (also forced even)",
+   "mirror_flip": {
+    "default_imgsensor_mirror": "IMAGE_NORMAL",
+    "behaviour": "no set_mirror_flip(); orientation comes from 0x3820 in the mode tables (0x8b binned, 0x88 full size); imgsensor.mirror is never applied",
+    "set_mirror_flip_cases": null
+   },
+   "test_pattern": {
+    "enable=0": [
+     {
+      "write": [
+       20480,
+       255
+      ],
+      "hex": "0x5000 = 0xFF",
+      "line": 2183
+     },
+     {
+      "write": [
+       20608,
+       0
+      ],
+      "hex": "0x5080 = 0x0",
+      "line": 2184
+     }
+    ],
+    "enable=1": [
+     {
+      "write": [
+       20480,
+       129
+      ],
+      "hex": "0x5000 = 0x81",
+      "line": 2177
+     },
+     {
+      "write": [
+       20608,
+       129
+      ],
+      "hex": "0x5080 = 0x81",
+      "line": 2178
+     }
+    ],
+    "enable=2": [
+     {
+      "write": [
+       20480,
+       129
+      ],
+      "hex": "0x5000 = 0x81",
+      "line": 2180
+     },
+     {
+      "write": [
+       20608,
+       128
+      ],
+      "hex": "0x5080 = 0x80",
+      "line": 2181
+     }
+    ],
+    "enable=5": [
+     {
+      "write": [
+       20480,
+       129
+      ],
+      "hex": "0x5000 = 0x81",
+      "line": 2177
+     },
+     {
+      "write": [
+       20608,
+       129
+      ],
+      "hex": "0x5080 = 0x81",
+      "line": 2178
+     }
+    ]
+   },
+   "streaming": "streaming_control",
+   "modes": [
+    {
+     "name": "Preview",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_PREVIEW",
+     "info_struct": "imgsensor_info.pre",
+     "entry_function": "preview()",
+     "control_line": 1966,
+     "grabwindow_width": 2104,
+     "grabwindow_height": 1560,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 112000000,
+     "linelength": 1176,
+     "framelength": 3196,
+     "mipi_pixel_rate": 224000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 19,
+     "fps_from_pclk": 29.799,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 0,
+      "full_w": 4224,
+      "full_h": 3136,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 4224,
+      "h0_size": 3136,
+      "scale_w": 2112,
+      "scale_h": 1568,
+      "x1_offset": 4,
+      "y1_offset": 4,
+      "w1_size": 2104,
+      "h1_size": 1560,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 2104,
+      "h2_tg_size": 1560
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13b10Preview"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 1
+     }
+    },
+    {
+     "name": "Capture",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap",
+     "entry_function": "capture()",
+     "control_line": 1969,
+     "grabwindow_width": 4208,
+     "grabwindow_height": 3120,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 112000000,
+     "linelength": 1176,
+     "framelength": 3196,
+     "mipi_pixel_rate": 448000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 19,
+     "fps_from_pclk": 29.799,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 4224,
+      "full_h": 3136,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 4224,
+      "h0_size": 3136,
+      "scale_w": 4224,
+      "scale_h": 3136,
+      "x1_offset": 8,
+      "y1_offset": 8,
+      "w1_size": 4208,
+      "h1_size": 3120,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 4208,
+      "h2_tg_size": 3120
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13b10Capture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2
+     }
+    },
+    {
+     "name": "Capture15fps",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap1",
+     "entry_function": "capture()",
+     "control_line": 1969,
+     "grabwindow_width": 4208,
+     "grabwindow_height": 3120,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 112000000,
+     "linelength": 1176,
+     "framelength": 6392,
+     "mipi_pixel_rate": 448000000,
+     "max_framerate": 150,
+     "mipi_data_lp2hs_settle_dc": 19,
+     "fps_from_pclk": 14.9,
+     "max_framerate_fps": 15.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 4224,
+      "full_h": 3136,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 4224,
+      "h0_size": 3136,
+      "scale_w": 4224,
+      "scale_h": 3136,
+      "x1_offset": 8,
+      "y1_offset": 8,
+      "w1_size": 4208,
+      "h1_size": 3120,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 4208,
+      "h2_tg_size": 3120
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13b10Capture15fps"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 150
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2,
+      "current_fps": 150,
+      "frame_length": 6392,
+      "min_frame_length": 6392
+     }
+    },
+    {
+     "name": "NormalVideo",
+     "scenario": "MSDK_SCENARIO_ID_VIDEO_PREVIEW",
+     "info_struct": "imgsensor_info.normal_video",
+     "entry_function": "normal_video()",
+     "control_line": 1972,
+     "grabwindow_width": 4208,
+     "grabwindow_height": 3120,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 112000000,
+     "linelength": 1176,
+     "framelength": 3196,
+     "mipi_pixel_rate": 448000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 19,
+     "fps_from_pclk": 29.799,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 2,
+      "full_w": 4224,
+      "full_h": 3136,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 4224,
+      "h0_size": 3136,
+      "scale_w": 4224,
+      "scale_h": 3136,
+      "x1_offset": 8,
+      "y1_offset": 8,
+      "w1_size": 4208,
+      "h1_size": 3120,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 4208,
+      "h2_tg_size": 3120
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13b10NormalVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 3
+     }
+    },
+    {
+     "name": "HsVideo",
+     "scenario": "MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO",
+     "info_struct": "imgsensor_info.hs_video",
+     "entry_function": "hs_video()",
+     "control_line": 1975,
+     "grabwindow_width": 1280,
+     "grabwindow_height": 720,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 112000000,
+     "linelength": 1176,
+     "framelength": 798,
+     "mipi_pixel_rate": 224000000,
+     "max_framerate": 1200,
+     "mipi_data_lp2hs_settle_dc": 90,
+     "fps_from_pclk": 119.346,
+     "max_framerate_fps": 120.0,
+     "winsize_info": {
+      "index": 3,
+      "full_w": 4224,
+      "full_h": 3136,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 4224,
+      "h0_size": 3136,
+      "scale_w": 2112,
+      "scale_h": 1568,
+      "x1_offset": 416,
+      "y1_offset": 424,
+      "w1_size": 1280,
+      "h1_size": 720,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1280,
+      "h2_tg_size": 720
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13b10HsVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 4,
+      "frame_length": 798,
+      "min_frame_length": 798
+     }
+    },
+    {
+     "name": "SlimVideo",
+     "scenario": "MSDK_SCENARIO_ID_SLIM_VIDEO",
+     "info_struct": "imgsensor_info.slim_video",
+     "entry_function": "slim_video()",
+     "control_line": 1978,
+     "grabwindow_width": 1920,
+     "grabwindow_height": 1080,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 112000000,
+     "linelength": 1176,
+     "framelength": 1588,
+     "mipi_pixel_rate": 224000000,
+     "max_framerate": 600,
+     "mipi_data_lp2hs_settle_dc": 19,
+     "fps_from_pclk": 59.974,
+     "max_framerate_fps": 60.0,
+     "winsize_info": {
+      "index": 4,
+      "full_w": 4224,
+      "full_h": 3136,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 4224,
+      "h0_size": 3136,
+      "scale_w": 2112,
+      "scale_h": 1568,
+      "x1_offset": 96,
+      "y1_offset": 244,
+      "w1_size": 1920,
+      "h1_size": 1080,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1920,
+      "h2_tg_size": 1080
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13b10SlimVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 5,
+      "frame_length": 1588,
+      "min_frame_length": 1588
+     }
+    },
+    {
+     "name": "Custom1",
+     "scenario": "MSDK_SCENARIO_ID_CUSTOM1",
+     "info_struct": "imgsensor_info.custom1",
+     "entry_function": "custom1()",
+     "control_line": 1981,
+     "grabwindow_width": 4208,
+     "grabwindow_height": 3120,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 112000000,
+     "linelength": 1176,
+     "framelength": 3196,
+     "mipi_pixel_rate": 448000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 19,
+     "fps_from_pclk": 29.799,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 5,
+      "full_w": 4224,
+      "full_h": 3136,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 4224,
+      "h0_size": 3136,
+      "scale_w": 4224,
+      "scale_h": 3136,
+      "x1_offset": 8,
+      "y1_offset": 8,
+      "w1_size": 4208,
+      "h1_size": 3120,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 4208,
+      "h2_tg_size": 3120
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13b10Custom1"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 6
+     }
+    }
+   ],
+   "sequences": {
+    "Ov13b10Init": {
+     "description": "open() after the sensor ID probe loop (line 1632)",
+     "steps": [
+      {
+       "table": "Ov13b10Init"
+      }
+     ]
+    },
+    "Ov13b10Preview": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+     "steps": [
+      {
+       "table": "Ov13b10Preview"
+      }
+     ]
+    },
+    "Ov13b10Capture": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Ov13b10Capture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     }
+    },
+    "Ov13b10Capture15fps": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Ov13b10Capture15fps"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 150
+     }
+    },
+    "Ov13b10NormalVideo": {
+     "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+     "steps": [
+      {
+       "table": "Ov13b10NormalVideo"
+      }
+     ]
+    },
+    "Ov13b10HsVideo": {
+     "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+     "steps": [
+      {
+       "table": "Ov13b10HsVideo"
+      }
+     ]
+    },
+    "Ov13b10SlimVideo": {
+     "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+     "steps": [
+      {
+       "table": "Ov13b10SlimVideo"
+      }
+     ]
+    },
+    "Ov13b10Custom1": {
+     "description": "control(MSDK_SCENARIO_ID_CUSTOM1) -> custom1()",
+     "steps": [
+      {
+       "table": "Ov13b10Custom1"
+      }
+     ]
+    },
+    "Ov13b10StreamOn": {
+     "description": "streaming_control(KAL_TRUE)",
+     "steps": [
+      {
+       "table": "Ov13b10StreamOn"
+      }
+     ]
+    },
+    "Ov13b10StreamOff": {
+     "description": "streaming_control(KAL_FALSE)",
+     "steps": [
+      {
+       "table": "Ov13b10StreamOff"
+      }
+     ]
+    }
+   },
+   "tables": [
+    "Ov13b10Capture",
+    "Ov13b10Capture15fps",
+    "Ov13b10Custom1",
+    "Ov13b10HsVideo",
+    "Ov13b10Init",
+    "Ov13b10NormalVideo",
+    "Ov13b10Preview",
+    "Ov13b10SlimVideo",
+    "Ov13b10StreamOff",
+    "Ov13b10StreamOn"
+   ],
+   "notes": [
+    "get_imgsensor_id() retries the first address twice, the next ones once (retry = 1 after i++); open() retries the first address once and the next ones twice",
+    "stream on/off: streaming_control() writes 0x0100 then mdelay(10) in both directions; SET_STREAMING_RESUME first calls set_shutter(feature value) when it is non-zero"
+   ]
+  },
+  {
+   "name": "ov13855_mipi_raw",
+   "table_prefix": "Ov13855",
+   "driver_file": "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c",
+   "headers": [
+    "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.h"
+   ],
+   "driver_name_macro": "SENSOR_DRVNAME_OV13855_MIPI_RAW",
+   "board": {
+    "slot": "MAIN (cam0)",
+    "i2c_bus": "I2C8",
+    "enabled": true,
+    "slot_enable_list": "ov13855_mipi_raw ov13b10main_mipi_raw"
+   },
+   "sensor_id": {
+    "constant": "OV13855_SENSOR_ID",
+    "value": 55381,
+    "hex": "0xD855"
+   },
+   "id_read": {
+    "function": "return_sensor_id()",
+    "registers_read": [
+     "0x300B",
+     "0x300C",
+     "0x36f0"
+    ],
+    "writes_inside_open_probe_loop": [],
+    "formula": "(R(0x300B) << 8) | R(0x300C) == 0xD855; no offset",
+    "lines": {
+     "return_sensor_id": "272-275",
+     "get_imgsensor_id": "1201-1235"
+    }
+   },
+   "i2c": {
+    "write_ids_8bit": [
+     "0x20",
+     "0x6C"
+    ],
+    "addresses_7bit": [
+     "0x10",
+     "0x36"
+    ],
+    "probe_order": "i2c_addr_table order, terminated by 0xff",
+    "address_bits": 16,
+    "data_bits": 8,
+    "helpers": {
+     "read_cmos_sensor": {
+      "lines": "239-249",
+      "call": "iReadRegI2C",
+      "addr_bytes": 2,
+      "data_bytes": 1,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     },
+     "write_cmos_sensor": {
+      "lines": "251-257",
+      "call": "iWriteRegI2C",
+      "bytes": 3,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     }
+    },
+    "page_register": null,
+    "i2c_speed_khz": {
+     "imgsensor_info.i2c_speed": null,
+     "IMGSENSOR_I2C_SPEED (iWriteRegI2C/iReadRegI2C)": 1000
+    }
+   },
+   "mclk_mhz": 24,
+   "isp_driving_current": {
+    "symbol": "ISP_DRIVING_4MA",
+    "value": 1,
+    "meaning": "MCLK pad drive strength (pinctrl cam<idx>_mclk_<2/4/6/8>mA)"
+   },
+   "sensor_interface_type": "SENSOR_INTERFACE_TYPE_MIPI",
+   "mipi_sensor_type": {
+    "symbol": "MIPI_OPHY_NCSI2",
+    "value": 0
+   },
+   "mipi_lane_num": {
+    "symbol": "SENSOR_MIPI_4_LANE",
+    "lanes": 4
+   },
+   "mipi_settle_delay_mode": {
+    "symbol": "1",
+    "value": 1,
+    "meaning": "0 = MIPI_SETTLEDELAY_AUTO, 1 = MIPI_SETTLEDELAY_MANUAL (per-mode mipi_data_lp2hs_settle_dc used)"
+   },
+   "output_format": {
+    "symbol": "SENSOR_OUTPUT_FORMAT_RAW_B",
+    "value": 0,
+    "first_pixel": "B",
+    "bayer_order": "BGGR"
+   },
+   "raw_bits": 10,
+   "raw_bits_basis": "not stated by the driver; SENSOR_OUTPUT_FORMAT_RAW_* (not RAW8_*/RAW12_*) is the MediaTek 10-bit Bayer format",
+   "limits": {
+    "margin": 16,
+    "min_shutter": 4,
+    "max_frame_length": 32752,
+    "min_gain": 64,
+    "max_gain": 1024,
+    "min_gain_iso": 100,
+    "gain_step": 2,
+    "gain_type": 2
+   },
+   "frame_delays": {
+    "ae_shut_delay_frame": 0,
+    "ae_sensor_gain_delay_frame": 0,
+    "ae_ispGain_delay_frame": 2,
+    "frame_time_delay_frame": 2,
+    "pre_delay_frame": 2,
+    "cap_delay_frame": 3,
+    "video_delay_frame": 2,
+    "hs_video_delay_frame": 2,
+    "slim_video_delay_frame": 2,
+    "sensor_mode_num": 5,
+    "ihdr_support": 0
+   },
+   "gain_format": "gain2reg: reg = gain * 2 (1x = 0x80), max 0x7c0 (15.5x), no lower clamp; 0x3508 = reg >> 8, 0x3509 = reg & 0xff",
+   "shutter_format": "lines, forced even; 0x3500 = (s >> 12) & 0x0f, 0x3501 = (s >> 4) & 0xff, 0x3502 = (s << 4) & 0xf0; frame length 0x380e = (fl >> 8) & 0x7f, 0x380f = fl & 0xff (set_dummy() writes 0x380e without the 0x7f mask)",
+   "mirror_flip": {
+    "default_imgsensor_mirror": "IMAGE_NORMAL",
+    "behaviour": "set_mirror_flip() read-modify-writes 0x3820 bits 3..4 (mask 0xE7); called after every mode setting with imgsensor.mirror = IMAGE_NORMAL, which sets bit 3 (0x08)",
+    "set_mirror_flip_cases": {
+     "IMAGE_NORMAL": [
+      {
+       "rmw": {
+        "address": 14368,
+        "and_mask": 231,
+        "or_value": 8
+       },
+       "hex": "0x3820 = (read & 0xE7) | 0x08",
+       "line": 585
+      }
+     ],
+     "IMAGE_H_MIRROR": [
+      {
+       "rmw": {
+        "address": 14368,
+        "and_mask": 231,
+        "or_value": 0
+       },
+       "hex": "0x3820 = (read & 0xE7) | 0x00",
+       "line": 589
+      }
+     ],
+     "IMAGE_V_MIRROR": [
+      {
+       "rmw": {
+        "address": 14368,
+        "and_mask": 231,
+        "or_value": 24
+       },
+       "hex": "0x3820 = (read & 0xE7) | 0x18",
+       "line": 593
+      }
+     ],
+     "IMAGE_HV_MIRROR": [
+      {
+       "rmw": {
+        "address": 14368,
+        "and_mask": 231,
+        "or_value": 16
+       },
+       "hex": "0x3820 = (read & 0xE7) | 0x10",
+       "line": 597
+      }
+     ]
+    }
+   },
+   "test_pattern": {
+    "enable=1": [
+     {
+      "write": [
+       20480,
+       129
+      ],
+      "hex": "0x5000 = 0x81",
+      "line": 1904
+     },
+     {
+      "write": [
+       20608,
+       128
+      ],
+      "hex": "0x5080 = 0x80",
+      "line": 1905
+     }
+    ],
+    "enable=0": [
+     {
+      "write": [
+       20480,
+       255
+      ],
+      "hex": "0x5000 = 0xFF",
+      "line": 1907
+     },
+     {
+      "write": [
+       20608,
+       0
+      ],
+      "hex": "0x5080 = 0x0",
+      "line": 1908
+     }
+    ]
+   },
+   "streaming": "streaming_control",
+   "modes": [
+    {
+     "name": "Preview",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_PREVIEW",
+     "info_struct": "imgsensor_info.pre",
+     "entry_function": "preview()",
+     "control_line": 1668,
+     "grabwindow_width": 2112,
+     "grabwindow_height": 1568,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 108000000,
+     "linelength": 1122,
+     "framelength": 3214,
+     "mipi_pixel_rate": 216000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 40,
+     "fps_from_pclk": 29.949,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 0,
+      "full_w": 4256,
+      "full_h": 3152,
+      "x0_offset": 0,
+      "y0_offset": 8,
+      "w0_size": 4256,
+      "h0_size": 3144,
+      "scale_w": 2128,
+      "scale_h": 1572,
+      "x1_offset": 8,
+      "y1_offset": 2,
+      "w1_size": 2112,
+      "h1_size": 1568,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 2112,
+      "h2_tg_size": 1568
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13855Preview"
+      },
+      {
+       "rmw": "Ov13855PreviewRmw"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 1
+     }
+    },
+    {
+     "name": "Capture",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap",
+     "entry_function": "capture()",
+     "control_line": 1671,
+     "grabwindow_width": 4224,
+     "grabwindow_height": 3136,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 108000000,
+     "linelength": 1122,
+     "framelength": 3214,
+     "mipi_pixel_rate": 432000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 40,
+     "fps_from_pclk": 29.949,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 4256,
+      "full_h": 3152,
+      "x0_offset": 0,
+      "y0_offset": 8,
+      "w0_size": 4232,
+      "h0_size": 3144,
+      "scale_w": 4232,
+      "scale_h": 3144,
+      "x1_offset": 16,
+      "y1_offset": 8,
+      "w1_size": 4224,
+      "h1_size": 3136,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 4224,
+      "h2_tg_size": 3136
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13855Capture"
+      },
+      {
+       "rmw": "Ov13855CaptureRmw"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2
+     }
+    },
+    {
+     "name": "Capture15fps",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap1",
+     "entry_function": "capture()",
+     "control_line": 1671,
+     "grabwindow_width": 4224,
+     "grabwindow_height": 3136,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 108000000,
+     "linelength": 2244,
+     "framelength": 3214,
+     "mipi_pixel_rate": 432000000,
+     "max_framerate": 150,
+     "mipi_data_lp2hs_settle_dc": 40,
+     "fps_from_pclk": 14.975,
+     "max_framerate_fps": 15.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 4256,
+      "full_h": 3152,
+      "x0_offset": 0,
+      "y0_offset": 8,
+      "w0_size": 4232,
+      "h0_size": 3144,
+      "scale_w": 4232,
+      "scale_h": 3144,
+      "x1_offset": 16,
+      "y1_offset": 8,
+      "w1_size": 4224,
+      "h1_size": 3136,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 4224,
+      "h2_tg_size": 3136
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13855Capture15fps"
+      },
+      {
+       "rmw": "Ov13855Capture15fpsRmw"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 150
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2,
+      "current_fps": 150,
+      "line_length": 2244
+     }
+    },
+    {
+     "name": "NormalVideo",
+     "scenario": "MSDK_SCENARIO_ID_VIDEO_PREVIEW",
+     "info_struct": "imgsensor_info.normal_video",
+     "entry_function": "normal_video()",
+     "control_line": 1676,
+     "grabwindow_width": 4224,
+     "grabwindow_height": 3136,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 108000000,
+     "linelength": 1122,
+     "framelength": 3214,
+     "mipi_pixel_rate": 432000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 40,
+     "fps_from_pclk": 29.949,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 2,
+      "full_w": 4256,
+      "full_h": 3152,
+      "x0_offset": 0,
+      "y0_offset": 8,
+      "w0_size": 4232,
+      "h0_size": 3144,
+      "scale_w": 4232,
+      "scale_h": 3144,
+      "x1_offset": 16,
+      "y1_offset": 8,
+      "w1_size": 4224,
+      "h1_size": 3136,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 4224,
+      "h2_tg_size": 3136
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13855NormalVideo"
+      },
+      {
+       "rmw": "Ov13855NormalVideoRmw"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 3
+     }
+    },
+    {
+     "name": "HsVideo",
+     "scenario": "MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO",
+     "info_struct": "imgsensor_info.hs_video",
+     "entry_function": "hs_video()",
+     "control_line": 1681,
+     "grabwindow_width": 1024,
+     "grabwindow_height": 768,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 108000000,
+     "linelength": 1122,
+     "framelength": 804,
+     "mipi_pixel_rate": 432000000,
+     "max_framerate": 1200,
+     "mipi_data_lp2hs_settle_dc": 40,
+     "fps_from_pclk": 119.722,
+     "max_framerate_fps": 120.0,
+     "winsize_info": {
+      "index": 3,
+      "full_w": 4256,
+      "full_h": 3152,
+      "x0_offset": 64,
+      "y0_offset": 64,
+      "w0_size": 4192,
+      "h0_size": 3088,
+      "scale_w": 1048,
+      "scale_h": 772,
+      "x1_offset": 4,
+      "y1_offset": 4,
+      "w1_size": 1024,
+      "h1_size": 768,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1024,
+      "h2_tg_size": 768
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13855HsVideo"
+      },
+      {
+       "rmw": "Ov13855HsVideoRmw"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 4,
+      "frame_length": 804,
+      "min_frame_length": 804
+     }
+    },
+    {
+     "name": "SlimVideo",
+     "scenario": "MSDK_SCENARIO_ID_SLIM_VIDEO",
+     "info_struct": "imgsensor_info.slim_video",
+     "entry_function": "slim_video()",
+     "control_line": 1686,
+     "grabwindow_width": 2112,
+     "grabwindow_height": 1568,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 108000000,
+     "linelength": 1122,
+     "framelength": 3214,
+     "mipi_pixel_rate": 432000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 40,
+     "fps_from_pclk": 29.949,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 4,
+      "full_w": 4256,
+      "full_h": 3152,
+      "x0_offset": 0,
+      "y0_offset": 8,
+      "w0_size": 4256,
+      "h0_size": 3144,
+      "scale_w": 2128,
+      "scale_h": 1572,
+      "x1_offset": 8,
+      "y1_offset": 2,
+      "w1_size": 2112,
+      "h1_size": 1568,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 2112,
+      "h2_tg_size": 1568
+     },
+     "register_sequence": [
+      {
+       "table": "Ov13855SlimVideo"
+      },
+      {
+       "rmw": "Ov13855SlimVideoRmw"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 5
+     }
+    }
+   ],
+   "sequences": {
+    "Ov13855Init": {
+     "description": "open() after the sensor ID probe loop (line 1266)",
+     "steps": [
+      {
+       "table": "Ov13855Init"
+      }
+     ]
+    },
+    "Ov13855Preview": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+     "steps": [
+      {
+       "table": "Ov13855Preview"
+      },
+      {
+       "rmw": "Ov13855PreviewRmw"
+      }
+     ],
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0xAB",
+       "result": "0xAB",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov13855Capture": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Ov13855Capture"
+      },
+      {
+       "rmw": "Ov13855CaptureRmw"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     },
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0xA8",
+       "result": "0xA8",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov13855Capture15fps": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Ov13855Capture15fps"
+      },
+      {
+       "rmw": "Ov13855Capture15fpsRmw"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 150
+     },
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0xA8",
+       "result": "0xA8",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov13855NormalVideo": {
+     "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+     "steps": [
+      {
+       "table": "Ov13855NormalVideo"
+      },
+      {
+       "rmw": "Ov13855NormalVideoRmw"
+      }
+     ],
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0xA8",
+       "result": "0xA8",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov13855HsVideo": {
+     "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+     "steps": [
+      {
+       "table": "Ov13855HsVideo"
+      },
+      {
+       "rmw": "Ov13855HsVideoRmw"
+      }
+     ],
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0xAC",
+       "result": "0xAC",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov13855SlimVideo": {
+     "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+     "steps": [
+      {
+       "table": "Ov13855SlimVideo"
+      },
+      {
+       "rmw": "Ov13855SlimVideoRmw"
+      }
+     ],
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0xAB",
+       "result": "0xAB",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov13855StreamOn": {
+     "description": "streaming_control(KAL_TRUE)",
+     "steps": [
+      {
+       "table": "Ov13855StreamOn"
+      }
+     ]
+    },
+    "Ov13855StreamOff": {
+     "description": "streaming_control(KAL_FALSE)",
+     "steps": [
+      {
+       "table": "Ov13855StreamOff"
+      }
+     ]
+    }
+   },
+   "tables": [
+    "Ov13855Capture",
+    "Ov13855Capture15fps",
+    "Ov13855Capture15fpsRmw",
+    "Ov13855CaptureRmw",
+    "Ov13855HsVideo",
+    "Ov13855HsVideoRmw",
+    "Ov13855Init",
+    "Ov13855NormalVideo",
+    "Ov13855NormalVideoRmw",
+    "Ov13855Preview",
+    "Ov13855PreviewRmw",
+    "Ov13855SlimVideo",
+    "Ov13855SlimVideoRmw",
+    "Ov13855StreamOff",
+    "Ov13855StreamOn"
+   ],
+   "notes": [
+    "capture_setting() keeps static state: it writes its registers (and the first mdelay(20)) only when currefps differs from the previous capture call (open() resets the state); a repeated capture with the same fps only does the final mdelay(20). The Capture tables are the first-call sequence.",
+    "open() reads 0x36f0 (0x06 = ECO silicon) for a log message only",
+    "stream on/off: streaming_control() writes 0x0100 then mdelay(10); SET_STREAMING_RESUME first calls set_shutter(feature value) when it is non-zero",
+    "src/common/v1_1/ov13855_mipi_raw/ov13855mipiraw_Sensor.c:1290: run-time condition `(read_cmos_sensor(0x36f0) == 0x06)` only selects log messages; ignored"
+   ]
+  },
+  {
+   "name": "ov8856_mipi_raw",
+   "table_prefix": "Ov8856",
+   "driver_file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+   "headers": [
+    "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.h"
+   ],
+   "driver_name_macro": "SENSOR_DRVNAME_OV8856_MIPI_RAW",
+   "board": {
+    "slot": "SUB (cam1)",
+    "i2c_bus": "I2C4",
+    "enabled": true,
+    "slot_enable_list": "ov08d10_mipi_raw ov8856_mipi_raw"
+   },
+   "sensor_id": {
+    "constant": "OV8856_SENSOR_ID",
+    "value": 34906,
+    "hex": "0x885A"
+   },
+   "id_read": {
+    "function": "get_imgsensor_id()",
+    "registers_read": [
+     "0x300B",
+     "0x300C",
+     "0x302A"
+    ],
+    "writes_inside_open_probe_loop": [],
+    "formula": "(R(0x300B) << 8) | R(0x300C) == 0x885A; no offset. get_imgsensor_id() answers only when cust_get_imgsensor_alive_idx() == IMGSENSOR_SENSOR_IDX_SUB (slot SUB)",
+    "lines": {
+     "get_imgsensor_id": "971-1008"
+    }
+   },
+   "i2c": {
+    "write_ids_8bit": [
+     "0x42",
+     "0x6C"
+    ],
+    "addresses_7bit": [
+     "0x21",
+     "0x36"
+    ],
+    "probe_order": "i2c_addr_table order, terminated by 0xff",
+    "address_bits": 16,
+    "data_bits": 8,
+    "helpers": {
+     "read_cmos_sensor": {
+      "lines": "189-196",
+      "call": "iReadRegI2C",
+      "addr_bytes": 2,
+      "data_bytes": 1,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     },
+     "write_cmos_sensor": {
+      "lines": "198-203",
+      "call": "iWriteRegI2C",
+      "bytes": 3,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     }
+    },
+    "page_register": null,
+    "i2c_speed_khz": {
+     "imgsensor_info.i2c_speed": null,
+     "IMGSENSOR_I2C_SPEED (iWriteRegI2C/iReadRegI2C)": 1000
+    }
+   },
+   "mclk_mhz": 24,
+   "isp_driving_current": {
+    "symbol": "ISP_DRIVING_8MA",
+    "value": 3,
+    "meaning": "MCLK pad drive strength (pinctrl cam<idx>_mclk_<2/4/6/8>mA)"
+   },
+   "sensor_interface_type": "SENSOR_INTERFACE_TYPE_MIPI",
+   "mipi_sensor_type": {
+    "symbol": "MIPI_OPHY_NCSI2",
+    "value": 0
+   },
+   "mipi_lane_num": {
+    "symbol": "SENSOR_MIPI_2_LANE",
+    "lanes": 2
+   },
+   "mipi_settle_delay_mode": {
+    "symbol": "MIPI_SETTLEDELAY_MANUAL",
+    "value": 1,
+    "meaning": "0 = MIPI_SETTLEDELAY_AUTO, 1 = MIPI_SETTLEDELAY_MANUAL (per-mode mipi_data_lp2hs_settle_dc used)"
+   },
+   "output_format": {
+    "symbol": "SENSOR_OUTPUT_FORMAT_RAW_B",
+    "value": 0,
+    "first_pixel": "B",
+    "bayer_order": "BGGR"
+   },
+   "raw_bits": 10,
+   "raw_bits_basis": "not stated by the driver; SENSOR_OUTPUT_FORMAT_RAW_* (not RAW8_*/RAW12_*) is the MediaTek 10-bit Bayer format",
+   "limits": {
+    "margin": 6,
+    "min_shutter": 6,
+    "max_frame_length": 37111,
+    "min_gain": 73,
+    "max_gain": 4096,
+    "min_gain_iso": 100,
+    "gain_step": 1,
+    "gain_type": 0,
+    "exp_step": 2
+   },
+   "frame_delays": {
+    "ae_shut_delay_frame": 0,
+    "ae_sensor_gain_delay_frame": 0,
+    "ae_ispGain_delay_frame": 2,
+    "pre_delay_frame": 3,
+    "cap_delay_frame": 3,
+    "video_delay_frame": 3,
+    "hs_video_delay_frame": 3,
+    "slim_video_delay_frame": 3,
+    "sensor_mode_num": 5,
+    "ihdr_support": 0
+   },
+   "gain_format": "set_gain: gain clamped to BASEGAIN..16*BASEGAIN (64..1024), reg = gain * 2 (1x = 0x80); 0x3508 = reg >> 8, 0x3509 = reg & 0xff. Note imgsensor_info.min_gain/max_gain say 73/4096, wider than this clamp",
+   "shutter_format": "lines; frame length rounded up to even; 0x3502 = (s << 4) & 0xff, 0x3501 = (s >> 4) & 0xff, 0x3500 = (s >> 12) & 0x0f; frame length 0x380e = fl >> 8, 0x380f = fl & 0xff",
+   "mirror_flip": {
+    "default_imgsensor_mirror": "IMAGE_NORMAL",
+    "behaviour": "set_mirror_flip() read-modify-writes 0x3820, 0x3821, 0x502e, 0x5001, 0x5004 and 0x376b; called after every mode setting (after the setting has already written 0x0100 = 1, i.e. while streaming) with imgsensor.mirror = IMAGE_NORMAL",
+    "set_mirror_flip_cases": {
+     "IMAGE_NORMAL": [
+      {
+       "rmw": {
+        "address": 14368,
+        "and_mask": 185,
+        "or_value": 0
+       },
+       "hex": "0x3820 = (read & 0xB9) | 0x00",
+       "line": 450
+      },
+      {
+       "rmw": {
+        "address": 14369,
+        "and_mask": 249,
+        "or_value": 70
+       },
+       "hex": "0x3821 = (read & 0xF9) | 0x46",
+       "line": 451
+      },
+      {
+       "rmw": {
+        "address": 20526,
+        "and_mask": 252,
+        "or_value": 3
+       },
+       "hex": "0x502E = (read & 0xFC) | 0x03",
+       "line": 452
+      },
+      {
+       "rmw": {
+        "address": 20481,
+        "and_mask": 251,
+        "or_value": 0
+       },
+       "hex": "0x5001 = (read & 0xFB) | 0x00",
+       "line": 453
+      },
+      {
+       "rmw": {
+        "address": 20484,
+        "and_mask": 251,
+        "or_value": 4
+       },
+       "hex": "0x5004 = (read & 0xFB) | 0x04",
+       "line": 454
+      },
+      {
+       "rmw": {
+        "address": 14187,
+        "and_mask": 192,
+        "or_value": 48
+       },
+       "hex": "0x376B = (read & 0xC0) | 0x30",
+       "line": 455
+      }
+     ],
+     "IMAGE_H_MIRROR": [
+      {
+       "rmw": {
+        "address": 14368,
+        "and_mask": 185,
+        "or_value": 0
+       },
+       "hex": "0x3820 = (read & 0xB9) | 0x00",
+       "line": 459
+      },
+      {
+       "rmw": {
+        "address": 14369,
+        "and_mask": 249,
+        "or_value": 0
+       },
+       "hex": "0x3821 = (read & 0xF9) | 0x00",
+       "line": 460
+      },
+      {
+       "rmw": {
+        "address": 20526,
+        "and_mask": 252,
+        "or_value": 3
+       },
+       "hex": "0x502E = (read & 0xFC) | 0x03",
+       "line": 461
+      },
+      {
+       "rmw": {
+        "address": 20481,
+        "and_mask": 251,
+        "or_value": 0
+       },
+       "hex": "0x5001 = (read & 0xFB) | 0x00",
+       "line": 462
+      },
+      {
+       "rmw": {
+        "address": 20484,
+        "and_mask": 251,
+        "or_value": 0
+       },
+       "hex": "0x5004 = (read & 0xFB) | 0x00",
+       "line": 463
+      },
+      {
+       "rmw": {
+        "address": 14187,
+        "and_mask": 192,
+        "or_value": 48
+       },
+       "hex": "0x376B = (read & 0xC0) | 0x30",
+       "line": 464
+      }
+     ],
+     "IMAGE_V_MIRROR": [
+      {
+       "rmw": {
+        "address": 14368,
+        "and_mask": 185,
+        "or_value": 70
+       },
+       "hex": "0x3820 = (read & 0xB9) | 0x46",
+       "line": 467
+      },
+      {
+       "rmw": {
+        "address": 14369,
+        "and_mask": 249,
+        "or_value": 70
+       },
+       "hex": "0x3821 = (read & 0xF9) | 0x46",
+       "line": 468
+      },
+      {
+       "rmw": {
+        "address": 20526,
+        "and_mask": 252,
+        "or_value": 0
+       },
+       "hex": "0x502E = (read & 0xFC) | 0x00",
+       "line": 469
+      },
+      {
+       "rmw": {
+        "address": 20481,
+        "and_mask": 251,
+        "or_value": 4
+       },
+       "hex": "0x5001 = (read & 0xFB) | 0x04",
+       "line": 470
+      },
+      {
+       "rmw": {
+        "address": 20484,
+        "and_mask": 251,
+        "or_value": 4
+       },
+       "hex": "0x5004 = (read & 0xFB) | 0x04",
+       "line": 471
+      },
+      {
+       "rmw": {
+        "address": 14187,
+        "and_mask": 192,
+        "or_value": 54
+       },
+       "hex": "0x376B = (read & 0xC0) | 0x36",
+       "line": 472
+      }
+     ],
+     "IMAGE_HV_MIRROR": [
+      {
+       "rmw": {
+        "address": 14368,
+        "and_mask": 185,
+        "or_value": 70
+       },
+       "hex": "0x3820 = (read & 0xB9) | 0x46",
+       "line": 475
+      },
+      {
+       "rmw": {
+        "address": 14369,
+        "and_mask": 249,
+        "or_value": 0
+       },
+       "hex": "0x3821 = (read & 0xF9) | 0x00",
+       "line": 476
+      },
+      {
+       "rmw": {
+        "address": 20526,
+        "and_mask": 252,
+        "or_value": 0
+       },
+       "hex": "0x502E = (read & 0xFC) | 0x00",
+       "line": 477
+      },
+      {
+       "rmw": {
+        "address": 20481,
+        "and_mask": 251,
+        "or_value": 4
+       },
+       "hex": "0x5001 = (read & 0xFB) | 0x04",
+       "line": 478
+      },
+      {
+       "rmw": {
+        "address": 20484,
+        "and_mask": 251,
+        "or_value": 0
+       },
+       "hex": "0x5004 = (read & 0xFB) | 0x00",
+       "line": 479
+      },
+      {
+       "rmw": {
+        "address": 14187,
+        "and_mask": 192,
+        "or_value": 54
+       },
+       "hex": "0x376B = (read & 0xC0) | 0x36",
+       "line": 480
+      }
+     ]
+    }
+   },
+   "test_pattern": {
+    "modes=0": [
+     {
+      "write": [
+       24064,
+       0
+      ],
+      "hex": "0x5E00 = 0x0",
+      "line": 1557
+     },
+     {
+      "write": [
+       1536,
+       0
+      ],
+      "hex": "0x600 = 0x0",
+      "line": 1558
+     }
+    ],
+    "modes=1": "not tabulated: src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c:1539: condition ((modes == 1) && (pdata != NULL)) depends on run time (pdata) and a branch writes registers (see control.c)",
+    "modes=2": [
+     {
+      "write": [
+       24064,
+       128
+      ],
+      "hex": "0x5E00 = 0x80",
+      "line": 1554
+     }
+    ],
+    "modes=5": []
+   },
+   "streaming": "derived: mode settings start with stream off and end with stream on",
+   "modes": [
+    {
+     "name": "Preview",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_PREVIEW",
+     "info_struct": "imgsensor_info.pre",
+     "entry_function": "preview()",
+     "control_line": 1380,
+     "grabwindow_width": 1632,
+     "grabwindow_height": 1224,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 144000000,
+     "linelength": 1932,
+     "framelength": 2482,
+     "mipi_pixel_rate": null,
+     "not_initialised": [
+      "mipi_pixel_rate"
+     ],
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 15,
+     "fps_from_pclk": 30.03,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 0,
+      "full_w": 3296,
+      "full_h": 2480,
+      "x0_offset": 0,
+      "y0_offset": 12,
+      "w0_size": 3296,
+      "h0_size": 2456,
+      "scale_w": 1648,
+      "scale_h": 1228,
+      "x1_offset": 8,
+      "y1_offset": 2,
+      "w1_size": 1632,
+      "h1_size": 1224,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1632,
+      "h2_tg_size": 1224
+     },
+     "register_sequence": [
+      {
+       "table": "Ov8856Preview"
+      },
+      {
+       "rmw": "Ov8856PreviewRmw"
+      },
+      {
+       "table": "Ov8856PreviewPost"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 1
+     }
+    },
+    {
+     "name": "Capture",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap",
+     "entry_function": "capture()",
+     "control_line": 1383,
+     "grabwindow_width": 3264,
+     "grabwindow_height": 2448,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 150000000,
+     "linelength": 1976,
+     "framelength": 2530,
+     "mipi_pixel_rate": null,
+     "not_initialised": [
+      "mipi_pixel_rate"
+     ],
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 15,
+     "fps_from_pclk": 30.004,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 3296,
+      "full_h": 2480,
+      "x0_offset": 0,
+      "y0_offset": 12,
+      "w0_size": 3296,
+      "h0_size": 2456,
+      "scale_w": 3296,
+      "scale_h": 2456,
+      "x1_offset": 16,
+      "y1_offset": 4,
+      "w1_size": 3264,
+      "h1_size": 2448,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 3264,
+      "h2_tg_size": 2448
+     },
+     "register_sequence": [
+      {
+       "table": "Ov8856Capture"
+      },
+      {
+       "rmw": "Ov8856CaptureRmw"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2,
+      "pclk": 150000000,
+      "frame_length": 2530,
+      "line_length": 1976,
+      "min_frame_length": 2530
+     }
+    },
+    {
+     "name": "Capture15fps",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap1",
+     "entry_function": "capture()",
+     "control_line": 1383,
+     "grabwindow_width": 3264,
+     "grabwindow_height": 2448,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 150000000,
+     "linelength": 3872,
+     "framelength": 2582,
+     "mipi_pixel_rate": null,
+     "not_initialised": [
+      "mipi_pixel_rate"
+     ],
+     "max_framerate": 150,
+     "mipi_data_lp2hs_settle_dc": 15,
+     "fps_from_pclk": 15.004,
+     "max_framerate_fps": 15.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 3296,
+      "full_h": 2480,
+      "x0_offset": 0,
+      "y0_offset": 12,
+      "w0_size": 3296,
+      "h0_size": 2456,
+      "scale_w": 3296,
+      "scale_h": 2456,
+      "x1_offset": 16,
+      "y1_offset": 4,
+      "w1_size": 3264,
+      "h1_size": 2448,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 3264,
+      "h2_tg_size": 2448
+     },
+     "register_sequence": [
+      {
+       "table": "Ov8856Capture15fps"
+      },
+      {
+       "rmw": "Ov8856Capture15fpsRmw"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 150
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2,
+      "current_fps": 150,
+      "pclk": 150000000,
+      "frame_length": 2582,
+      "line_length": 3872,
+      "min_frame_length": 2582
+     }
+    },
+    {
+     "name": "NormalVideo",
+     "scenario": "MSDK_SCENARIO_ID_VIDEO_PREVIEW",
+     "info_struct": "imgsensor_info.normal_video",
+     "entry_function": "normal_video()",
+     "control_line": 1386,
+     "grabwindow_width": 3264,
+     "grabwindow_height": 2448,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 150000000,
+     "linelength": 1976,
+     "framelength": 2530,
+     "mipi_pixel_rate": null,
+     "not_initialised": [
+      "mipi_pixel_rate"
+     ],
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 15,
+     "fps_from_pclk": 30.004,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 2,
+      "full_w": 3296,
+      "full_h": 2480,
+      "x0_offset": 0,
+      "y0_offset": 12,
+      "w0_size": 3296,
+      "h0_size": 2456,
+      "scale_w": 3296,
+      "scale_h": 2456,
+      "x1_offset": 16,
+      "y1_offset": 4,
+      "w1_size": 3264,
+      "h1_size": 2448,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 3264,
+      "h2_tg_size": 2448
+     },
+     "register_sequence": [
+      {
+       "table": "Ov8856NormalVideo"
+      },
+      {
+       "rmw": "Ov8856NormalVideoRmw"
+      },
+      {
+       "table": "Ov8856NormalVideoPost"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 3,
+      "pclk": 150000000,
+      "frame_length": 2530,
+      "line_length": 1976,
+      "min_frame_length": 2530
+     }
+    },
+    {
+     "name": "HsVideo",
+     "scenario": "MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO",
+     "info_struct": "imgsensor_info.hs_video",
+     "entry_function": "hs_video()",
+     "control_line": 1389,
+     "grabwindow_width": 640,
+     "grabwindow_height": 480,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 144000000,
+     "linelength": 1932,
+     "framelength": 620,
+     "mipi_pixel_rate": null,
+     "not_initialised": [
+      "mipi_pixel_rate"
+     ],
+     "max_framerate": 1200,
+     "mipi_data_lp2hs_settle_dc": 15,
+     "fps_from_pclk": 120.216,
+     "max_framerate_fps": 120.0,
+     "winsize_info": {
+      "index": 3,
+      "full_w": 3296,
+      "full_h": 2480,
+      "x0_offset": 336,
+      "y0_offset": 272,
+      "w0_size": 2624,
+      "h0_size": 1936,
+      "scale_w": 656,
+      "scale_h": 484,
+      "x1_offset": 8,
+      "y1_offset": 2,
+      "w1_size": 640,
+      "h1_size": 480,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 640,
+      "h2_tg_size": 480
+     },
+     "register_sequence": [
+      {
+       "table": "Ov8856HsVideo"
+      },
+      {
+       "rmw": "Ov8856HsVideoRmw"
+      },
+      {
+       "table": "Ov8856HsVideoPost"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 4,
+      "frame_length": 620,
+      "min_frame_length": 620
+     }
+    },
+    {
+     "name": "SlimVideo",
+     "scenario": "MSDK_SCENARIO_ID_SLIM_VIDEO",
+     "info_struct": "imgsensor_info.slim_video",
+     "entry_function": "slim_video()",
+     "control_line": 1392,
+     "grabwindow_width": 1632,
+     "grabwindow_height": 1224,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 144000000,
+     "linelength": 1932,
+     "framelength": 2482,
+     "mipi_pixel_rate": null,
+     "not_initialised": [
+      "mipi_pixel_rate"
+     ],
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 15,
+     "fps_from_pclk": 30.03,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 4,
+      "full_w": 3296,
+      "full_h": 2480,
+      "x0_offset": 0,
+      "y0_offset": 12,
+      "w0_size": 3296,
+      "h0_size": 2456,
+      "scale_w": 1648,
+      "scale_h": 1228,
+      "x1_offset": 8,
+      "y1_offset": 2,
+      "w1_size": 1632,
+      "h1_size": 1224,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1632,
+      "h2_tg_size": 1224
+     },
+     "register_sequence": [
+      {
+       "table": "Ov8856SlimVideo"
+      },
+      {
+       "rmw": "Ov8856SlimVideoRmw"
+      },
+      {
+       "table": "Ov8856SlimVideoPost"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 5
+     }
+    }
+   ],
+   "sequences": {
+    "Ov8856Init": {
+     "description": "open() after the sensor ID probe loop (line 1036)",
+     "steps": [
+      {
+       "table": "Ov8856Init"
+      },
+      {
+       "procedural": "read_otp()",
+       "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+       "line": 1061,
+       "chain": [
+        "open"
+       ]
+      },
+      {
+       "procedural": "apply_otp()",
+       "file": "src/common/v1_1/ov8856_mipi_raw/ov8856mipiraw_Sensor.c",
+       "line": 1062,
+       "chain": [
+        "open"
+       ]
+      }
+     ]
+    },
+    "Ov8856Preview": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+     "steps": [
+      {
+       "table": "Ov8856Preview"
+      },
+      {
+       "rmw": "Ov8856PreviewRmw"
+      },
+      {
+       "table": "Ov8856PreviewPost"
+      }
+     ],
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0x90",
+       "result": "0x90",
+       "changes_value": false
+      },
+      {
+       "address": "0x3821",
+       "last_written": "0x67",
+       "result": "0x67",
+       "changes_value": false
+      },
+      {
+       "address": "0x502E",
+       "last_written": "0x03",
+       "result": "0x03",
+       "changes_value": false
+      },
+      {
+       "address": "0x5001",
+       "last_written": "0x0A",
+       "result": "0x0A",
+       "changes_value": false
+      },
+      {
+       "address": "0x5004",
+       "last_written": "0x04",
+       "result": "0x04",
+       "changes_value": false
+      },
+      {
+       "address": "0x376B",
+       "last_written": "0x30",
+       "result": "0x30",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov8856Capture": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Ov8856Capture"
+      },
+      {
+       "rmw": "Ov8856CaptureRmw"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     },
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0x80",
+       "result": "0x80",
+       "changes_value": false
+      },
+      {
+       "address": "0x3821",
+       "last_written": "0x46",
+       "result": "0x46",
+       "changes_value": false
+      },
+      {
+       "address": "0x502E",
+       "last_written": "0x03",
+       "result": "0x03",
+       "changes_value": false
+      },
+      {
+       "address": "0x5001",
+       "last_written": "0x0A",
+       "result": "0x0A",
+       "changes_value": false
+      },
+      {
+       "address": "0x5004",
+       "last_written": "0x04",
+       "result": "0x04",
+       "changes_value": false
+      },
+      {
+       "address": "0x376B",
+       "last_written": "0x30",
+       "result": "0x30",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov8856Capture15fps": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Ov8856Capture15fps"
+      },
+      {
+       "rmw": "Ov8856Capture15fpsRmw"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 150
+     },
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0x80",
+       "result": "0x80",
+       "changes_value": false
+      },
+      {
+       "address": "0x3821",
+       "last_written": "0x46",
+       "result": "0x46",
+       "changes_value": false
+      },
+      {
+       "address": "0x502E",
+       "last_written": "0x03",
+       "result": "0x03",
+       "changes_value": false
+      },
+      {
+       "address": "0x5001",
+       "last_written": "0x0A",
+       "result": "0x0A",
+       "changes_value": false
+      },
+      {
+       "address": "0x5004",
+       "last_written": "0x04",
+       "result": "0x04",
+       "changes_value": false
+      },
+      {
+       "address": "0x376B",
+       "last_written": "0x30",
+       "result": "0x30",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov8856NormalVideo": {
+     "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+     "steps": [
+      {
+       "table": "Ov8856NormalVideo"
+      },
+      {
+       "rmw": "Ov8856NormalVideoRmw"
+      },
+      {
+       "table": "Ov8856NormalVideoPost"
+      }
+     ],
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0x80",
+       "result": "0x80",
+       "changes_value": false
+      },
+      {
+       "address": "0x3821",
+       "last_written": "0x46",
+       "result": "0x46",
+       "changes_value": false
+      },
+      {
+       "address": "0x502E",
+       "last_written": "0x03",
+       "result": "0x03",
+       "changes_value": false
+      },
+      {
+       "address": "0x5001",
+       "last_written": "0x0A",
+       "result": "0x0A",
+       "changes_value": false
+      },
+      {
+       "address": "0x5004",
+       "last_written": "0x04",
+       "result": "0x04",
+       "changes_value": false
+      },
+      {
+       "address": "0x376B",
+       "last_written": "0x30",
+       "result": "0x30",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov8856HsVideo": {
+     "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+     "steps": [
+      {
+       "table": "Ov8856HsVideo"
+      },
+      {
+       "rmw": "Ov8856HsVideoRmw"
+      },
+      {
+       "table": "Ov8856HsVideoPost"
+      }
+     ],
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0x90",
+       "result": "0x90",
+       "changes_value": false
+      },
+      {
+       "address": "0x3821",
+       "last_written": "0x67",
+       "result": "0x67",
+       "changes_value": false
+      },
+      {
+       "address": "0x502E",
+       "last_written": "0x03",
+       "result": "0x03",
+       "changes_value": false
+      },
+      {
+       "address": "0x5001",
+       "last_written": "0x0A",
+       "result": "0x0A",
+       "changes_value": false
+      },
+      {
+       "address": "0x5004",
+       "last_written": "0x04",
+       "result": "0x04",
+       "changes_value": false
+      },
+      {
+       "address": "0x376B",
+       "last_written": "0x30",
+       "result": "0x30",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov8856SlimVideo": {
+     "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+     "steps": [
+      {
+       "table": "Ov8856SlimVideo"
+      },
+      {
+       "rmw": "Ov8856SlimVideoRmw"
+      },
+      {
+       "table": "Ov8856SlimVideoPost"
+      }
+     ],
+     "rmw_if_readback_equals_last_write": [
+      {
+       "address": "0x3820",
+       "last_written": "0x90",
+       "result": "0x90",
+       "changes_value": false
+      },
+      {
+       "address": "0x3821",
+       "last_written": "0x67",
+       "result": "0x67",
+       "changes_value": false
+      },
+      {
+       "address": "0x502E",
+       "last_written": "0x03",
+       "result": "0x03",
+       "changes_value": false
+      },
+      {
+       "address": "0x5001",
+       "last_written": "0x0A",
+       "result": "0x0A",
+       "changes_value": false
+      },
+      {
+       "address": "0x5004",
+       "last_written": "0x04",
+       "result": "0x04",
+       "changes_value": false
+      },
+      {
+       "address": "0x376B",
+       "last_written": "0x30",
+       "result": "0x30",
+       "changes_value": false
+      }
+     ]
+    },
+    "Ov8856StreamOnDerived": {
+     "description": "DERIVED (no streaming_control() in the driver): the last write of Ov8856Preview, which every mode setting ends with",
+     "steps": [
+      {
+       "table": "Ov8856StreamOnDerived"
+      }
+     ]
+    },
+    "Ov8856StreamOffDerived": {
+     "description": "DERIVED (no streaming_control() in the driver): the first write of Ov8856Preview, which every mode setting starts with",
+     "steps": [
+      {
+       "table": "Ov8856StreamOffDerived"
+      }
+     ]
+    }
+   },
+   "tables": [
+    "Ov8856Capture",
+    "Ov8856Capture15fps",
+    "Ov8856Capture15fpsRmw",
+    "Ov8856CaptureRmw",
+    "Ov8856HsVideo",
+    "Ov8856HsVideoPost",
+    "Ov8856HsVideoRmw",
+    "Ov8856Init",
+    "Ov8856NormalVideo",
+    "Ov8856NormalVideoPost",
+    "Ov8856NormalVideoRmw",
+    "Ov8856Preview",
+    "Ov8856PreviewPost",
+    "Ov8856PreviewRmw",
+    "Ov8856SlimVideo",
+    "Ov8856SlimVideoPost",
+    "Ov8856SlimVideoRmw",
+    "Ov8856StreamOffDerived",
+    "Ov8856StreamOnDerived"
+   ],
+   "notes": [
+    "no streaming_control() and no STREAMING_SUSPEND/RESUME feature: every mode setting starts with 0x0100 = 0 and ends with 0x0100 = 1 (stream on)",
+    "open() runs read_otp() and apply_otp() from ov8856_otp.h after the init table (quoted in control.c): OTP read and white-balance/LSC application are procedural",
+    "imgsensor_info has no mipi_pixel_rate initialisers: GET_MIPI_PIXEL_RATE returns 0 for every mode (zero-initialised static)"
+   ]
+  },
+  {
+   "name": "ov08d10_mipi_raw",
+   "table_prefix": "Ov08d10",
+   "driver_file": "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.c",
+   "headers": [
+    "src/common/v1_1/ov08d10_mipi_raw/ov08d10_mipi_raw_Sensor.h"
+   ],
+   "driver_name_macro": "SENSOR_DRVNAME_OV08D10_MIPI_RAW",
+   "board": {
+    "slot": "SUB (cam1)",
+    "i2c_bus": "I2C4",
+    "enabled": true,
+    "slot_enable_list": "ov08d10_mipi_raw ov8856_mipi_raw"
+   },
+   "sensor_id": {
+    "constant": "OV08D10_SENSOR_ID",
+    "value": 22024,
+    "hex": "0x5608"
+   },
+   "id_read": {
+    "function": "get_imgsensor_id()",
+    "registers_read": [
+     "0x00",
+     "0x01"
+    ],
+    "writes_inside_open_probe_loop": [
+     {
+      "line": 1801,
+      "text": "write_cmos_sensor(0xfd, 0x00);"
+     }
+    ],
+    "formula": "write 0xfd = 0x00 (page 0), then (R(0x00) << 8) | R(0x01) == 0x5608; no offset. get_imgsensor_id() and open() both do the page write before every read attempt. get_imgsensor_id() answers only when cust_get_imgsensor_alive_idx() == IMGSENSOR_SENSOR_IDX_SUB",
+    "lines": {
+     "get_imgsensor_id": "1703-1747"
+    }
+   },
+   "i2c": {
+    "write_ids_8bit": [
+     "0x6C",
+     "0x20"
+    ],
+    "addresses_7bit": [
+     "0x36",
+     "0x10"
+    ],
+    "probe_order": "i2c_addr_table order, terminated by 0xff",
+    "address_bits": 8,
+    "data_bits": 8,
+    "helpers": {
+     "read_cmos_sensor": {
+      "lines": "209-215",
+      "call": "iReadRegI2C",
+      "addr_bytes": 1,
+      "data_bytes": 1,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     },
+     "write_cmos_sensor": {
+      "lines": "217-221",
+      "call": "iWriteRegI2C",
+      "bytes": 2,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     }
+    },
+    "page_register": "0xFD",
+    "i2c_speed_khz": {
+     "imgsensor_info.i2c_speed": 400,
+     "IMGSENSOR_I2C_SPEED (iWriteRegI2C/iReadRegI2C)": 1000
+    }
+   },
+   "mclk_mhz": 24,
+   "isp_driving_current": {
+    "symbol": "ISP_DRIVING_8MA",
+    "value": 3,
+    "meaning": "MCLK pad drive strength (pinctrl cam<idx>_mclk_<2/4/6/8>mA)"
+   },
+   "sensor_interface_type": "SENSOR_INTERFACE_TYPE_MIPI",
+   "mipi_sensor_type": {
+    "symbol": "MIPI_OPHY_NCSI2",
+    "value": 0
+   },
+   "mipi_lane_num": {
+    "symbol": "SENSOR_MIPI_2_LANE",
+    "lanes": 2
+   },
+   "mipi_settle_delay_mode": {
+    "symbol": "0",
+    "value": 0,
+    "meaning": "0 = MIPI_SETTLEDELAY_AUTO, 1 = MIPI_SETTLEDELAY_MANUAL (per-mode mipi_data_lp2hs_settle_dc used)"
+   },
+   "output_format": {
+    "symbol": "SENSOR_OUTPUT_FORMAT_RAW_B",
+    "value": 0,
+    "first_pixel": "B",
+    "bayer_order": "BGGR"
+   },
+   "raw_bits": 10,
+   "raw_bits_basis": "not stated by the driver; SENSOR_OUTPUT_FORMAT_RAW_* (not RAW8_*/RAW12_*) is the MediaTek 10-bit Bayer format",
+   "limits": {
+    "margin": 20,
+    "min_shutter": 4,
+    "max_frame_length": 8388586,
+    "min_gain": 64,
+    "max_gain": 992,
+    "min_gain_iso": 100,
+    "gain_step": 1,
+    "gain_type": 1
+   },
+   "frame_delays": {
+    "ae_shut_delay_frame": 0,
+    "ae_sensor_gain_delay_frame": 0,
+    "ae_ispGain_delay_frame": 2,
+    "frame_time_delay_frame": 2,
+    "pre_delay_frame": 3,
+    "cap_delay_frame": 3,
+    "video_delay_frame": 3,
+    "hs_video_delay_frame": 3,
+    "slim_video_delay_frame": 3,
+    "sensor_mode_num": 5,
+    "ihdr_support": 0
+   },
+   "gain_format": "gain2reg: gain clamped to 64..992 (15.5x), reg = gain / 4 (1x = 0x10); writes 0xfd = 0x01, 0x24 = reg, 0x01 = 0x01 (page 1, then latch)",
+   "shutter_format": "page 1 (0xfd = 0x01): 0x02 = (2s >> 16) & 0xff, 0x03 = (2s >> 8) & 0xff, 0x04 = 2s & 0xff, then 0x01 = 0x01 to latch; frame length is written as vertical blanking 0x05/0x06 = 2 * (frame_length - vblank_convert) (0x05 masked 0x7f00 >> 8), vblank_convert set per mode by the entry function; shutters above max_frame_length - margin switch to a fixed long-exposure setting",
+   "mirror_flip": {
+    "default_imgsensor_mirror": "IMAGE_NORMAL",
+    "behaviour": "set_mirror_flip() writes 0x32 (0x00 normal, 0x01 H, 0x02 V, 0x03 HV) without selecting a page first; it runs after every mode setting and at the end of sensor_init()",
+    "set_mirror_flip_cases": {
+     "IMAGE_NORMAL": [
+      {
+       "write": [
+        50,
+        0
+       ],
+       "hex": "0x32 = 0x0",
+       "line": 516
+      }
+     ],
+     "IMAGE_H_MIRROR": [
+      {
+       "write": [
+        50,
+        1
+       ],
+       "hex": "0x32 = 0x1",
+       "line": 519
+      }
+     ],
+     "IMAGE_V_MIRROR": [
+      {
+       "write": [
+        50,
+        2
+       ],
+       "hex": "0x32 = 0x2",
+       "line": 522
+      }
+     ],
+     "IMAGE_HV_MIRROR": [
+      {
+       "write": [
+        50,
+        3
+       ],
+       "hex": "0x32 = 0x3",
+       "line": 525
+      }
+     ]
+    }
+   },
+   "test_pattern": {
+    "enable=1": [
+     {
+      "write": [
+       253,
+       2
+      ],
+      "hex": "0xFD = 0x2",
+      "line": 2360
+     },
+     {
+      "write": [
+       154,
+       0
+      ],
+      "hex": "0x9A = 0x0",
+      "line": 2361
+     },
+     {
+      "write": [
+       253,
+       7
+      ],
+      "hex": "0xFD = 0x7",
+      "line": 2362
+     },
+     {
+      "write": [
+       1,
+       32
+      ],
+      "hex": "0x1 = 0x20",
+      "line": 2363
+     },
+     {
+      "write": [
+       253,
+       1
+      ],
+      "hex": "0xFD = 0x1",
+      "line": 2364
+     },
+     {
+      "write": [
+       18,
+       1
+      ],
+      "hex": "0x12 = 0x1",
+      "line": 2365
+     }
+    ],
+    "enable=0": [
+     {
+      "write": [
+       253,
+       2
+      ],
+      "hex": "0xFD = 0x2",
+      "line": 2367
+     },
+     {
+      "write": [
+       154,
+       48
+      ],
+      "hex": "0x9A = 0x30",
+      "line": 2368
+     },
+     {
+      "write": [
+       253,
+       7
+      ],
+      "hex": "0xFD = 0x7",
+      "line": 2369
+     },
+     {
+      "write": [
+       1,
+       43
+      ],
+      "hex": "0x1 = 0x2B",
+      "line": 2370
+     },
+     {
+      "write": [
+       253,
+       1
+      ],
+      "hex": "0xFD = 0x1",
+      "line": 2371
+     },
+     {
+      "write": [
+       18,
+       0
+      ],
+      "hex": "0x12 = 0x0",
+      "line": 2372
+     }
+    ]
+   },
+   "streaming": "streaming_control",
+   "modes": [
+    {
+     "name": "Preview",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_PREVIEW",
+     "info_struct": "imgsensor_info.pre",
+     "entry_function": "preview()",
+     "control_line": 2140,
+     "grabwindow_width": 1632,
+     "grabwindow_height": 1224,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 36000000,
+     "linelength": 478,
+     "framelength": 2504,
+     "mipi_pixel_rate": 144000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.077,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 0,
+      "full_w": 3264,
+      "full_h": 2448,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 3264,
+      "h0_size": 2448,
+      "scale_w": 1632,
+      "scale_h": 1224,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 1632,
+      "h1_size": 1224,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1632,
+      "h2_tg_size": 1224
+     },
+     "register_sequence": [
+      {
+       "table": "Ov08d10Preview"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 1,
+      "vblank_convert": 1252
+     }
+    },
+    {
+     "name": "Capture",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap",
+     "entry_function": "capture()",
+     "control_line": 2143,
+     "grabwindow_width": 3264,
+     "grabwindow_height": 2448,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 36000000,
+     "linelength": 460,
+     "framelength": 2608,
+     "mipi_pixel_rate": 288000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.008,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 3264,
+      "full_h": 2448,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 3264,
+      "h0_size": 2448,
+      "scale_w": 3264,
+      "scale_h": 2448,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 3264,
+      "h1_size": 2448,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 3264,
+      "h2_tg_size": 2448
+     },
+     "register_sequence": [
+      {
+       "table": "Ov08d10Capture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2,
+      "frame_length": 2608,
+      "line_length": 460,
+      "min_frame_length": 2608
+     }
+    },
+    {
+     "name": "NormalVideo",
+     "scenario": "MSDK_SCENARIO_ID_VIDEO_PREVIEW",
+     "info_struct": "imgsensor_info.normal_video",
+     "entry_function": "normal_video()",
+     "control_line": 2146,
+     "grabwindow_width": 3264,
+     "grabwindow_height": 2448,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 36000000,
+     "linelength": 460,
+     "framelength": 2608,
+     "mipi_pixel_rate": 288000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.008,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 2,
+      "full_w": 3264,
+      "full_h": 2448,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 3264,
+      "h0_size": 2448,
+      "scale_w": 3264,
+      "scale_h": 2448,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 3264,
+      "h1_size": 2448,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 3264,
+      "h2_tg_size": 2448
+     },
+     "register_sequence": [
+      {
+       "table": "Ov08d10NormalVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 3,
+      "frame_length": 2608,
+      "line_length": 460,
+      "min_frame_length": 2608
+     }
+    },
+    {
+     "name": "HsVideo",
+     "scenario": "MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO",
+     "info_struct": "imgsensor_info.hs_video",
+     "entry_function": "hs_video()",
+     "control_line": 2149,
+     "grabwindow_width": 640,
+     "grabwindow_height": 480,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 36000000,
+     "linelength": 478,
+     "framelength": 628,
+     "mipi_pixel_rate": 144000000,
+     "max_framerate": 1200,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 119.926,
+     "max_framerate_fps": 120.0,
+     "winsize_info": {
+      "index": 3,
+      "full_w": 3264,
+      "full_h": 2448,
+      "x0_offset": 992,
+      "y0_offset": 744,
+      "w0_size": 1280,
+      "h0_size": 960,
+      "scale_w": 640,
+      "scale_h": 480,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 640,
+      "h1_size": 480,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 640,
+      "h2_tg_size": 480
+     },
+     "register_sequence": [
+      {
+       "table": "Ov08d10HsVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 4,
+      "current_fps": 1200,
+      "vblank_convert": 776,
+      "frame_length": 628,
+      "min_frame_length": 628
+     }
+    },
+    {
+     "name": "SlimVideo",
+     "scenario": "MSDK_SCENARIO_ID_SLIM_VIDEO",
+     "info_struct": "imgsensor_info.slim_video",
+     "entry_function": "slim_video()",
+     "control_line": 2152,
+     "grabwindow_width": 1280,
+     "grabwindow_height": 720,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 36000000,
+     "linelength": 478,
+     "framelength": 2504,
+     "mipi_pixel_rate": 144000000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.077,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 4,
+      "full_w": 3264,
+      "full_h": 2448,
+      "x0_offset": 352,
+      "y0_offset": 504,
+      "w0_size": 2560,
+      "h0_size": 1440,
+      "scale_w": 1280,
+      "scale_h": 720,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 1280,
+      "h1_size": 720,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1280,
+      "h2_tg_size": 720
+     },
+     "register_sequence": [
+      {
+       "table": "Ov08d10SlimVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 5,
+      "vblank_convert": 528
+     }
+    }
+   ],
+   "sequences": {
+    "Ov08d10OpenPreIdProbe": {
+     "description": "open() before the sensor ID probe loop (line 1796)",
+     "steps": [
+      {
+       "table": "Ov08d10OpenPreIdProbe"
+      }
+     ]
+    },
+    "Ov08d10Init": {
+     "description": "open() after the sensor ID probe loop (line 1796)",
+     "steps": [
+      {
+       "table": "Ov08d10Init"
+      }
+     ]
+    },
+    "Ov08d10Preview": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+     "steps": [
+      {
+       "table": "Ov08d10Preview"
+      }
+     ]
+    },
+    "Ov08d10Capture": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Ov08d10Capture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     }
+    },
+    "Ov08d10NormalVideo": {
+     "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+     "steps": [
+      {
+       "table": "Ov08d10NormalVideo"
+      }
+     ]
+    },
+    "Ov08d10HsVideo": {
+     "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+     "steps": [
+      {
+       "table": "Ov08d10HsVideo"
+      }
+     ]
+    },
+    "Ov08d10SlimVideo": {
+     "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+     "steps": [
+      {
+       "table": "Ov08d10SlimVideo"
+      }
+     ]
+    },
+    "Ov08d10StreamOn": {
+     "description": "streaming_control(KAL_TRUE)",
+     "steps": [
+      {
+       "table": "Ov08d10StreamOn"
+      }
+     ]
+    },
+    "Ov08d10StreamOff": {
+     "description": "streaming_control(KAL_FALSE)",
+     "steps": [
+      {
+       "table": "Ov08d10StreamOff"
+      }
+     ]
+    }
+   },
+   "tables": [
+    "Ov08d10Capture",
+    "Ov08d10HsVideo",
+    "Ov08d10Init",
+    "Ov08d10NormalVideo",
+    "Ov08d10OpenPreIdProbe",
+    "Ov08d10Preview",
+    "Ov08d10SlimVideo",
+    "Ov08d10StreamOff",
+    "Ov08d10StreamOn"
+   ],
+   "notes": [
+    "stream on: 0xfd = 0x00, 0xa0 = 0x01; stream off: 0xfd = 0x00, 0xa0 = 0x00, mdelay(10); close() also streams off",
+    "open() waits mdelay(9) before the ID probe",
+    "the 1280x720 hs_video setting in load_hs_video_setting() is inside a /* */ comment; the built hs_video mode is 640x480 at 120 fps"
+   ]
+  },
+  {
+   "name": "gc6153_mipi_raw",
+   "table_prefix": "Gc6153",
+   "driver_file": "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.c",
+   "headers": [
+    "src/common/v1_1/gc6153_mipi_raw/gc6153_mipi_raw.h"
+   ],
+   "driver_name_macro": "SENSOR_DRVNAME_GC6153_MIPI_RAW",
+   "board": {
+    "slot": "MAIN2 (cam2)",
+    "i2c_bus": "I2C2",
+    "enabled": true,
+    "slot_enable_list": "gc6153_mipi_raw gc030a_mipi_raw"
+   },
+   "sensor_id": {
+    "constant": "GC6153_SENSOR_ID",
+    "value": 24915,
+    "hex": "0x6153"
+   },
+   "id_read": {
+    "function": "return_sensor_id()",
+    "registers_read": [],
+    "writes_inside_open_probe_loop": [],
+    "formula": "return_sensor_id() returns GC6153_SENSOR_ID (0x6153) without any I2C read; the read it replaced, (R(0xf0) << 8) | R(0xf1), is commented out. The ID check always passes whenever slot MAIN2 probes this driver",
+    "lines": {
+     "return_sensor_id": "244-249",
+     "get_imgsensor_id": "727-755"
+    }
+   },
+   "i2c": {
+    "write_ids_8bit": [
+     "0x80"
+    ],
+    "addresses_7bit": [
+     "0x40"
+    ],
+    "probe_order": "i2c_addr_table order, terminated by 0xff",
+    "address_bits": 8,
+    "data_bits": 8,
+    "helpers": {
+     "gc6153_table_write_cmos_sensor": {
+      "lines": "190-219",
+      "call": "iBurstWriteReg_multi",
+      "bytes_per_register": 2,
+      "speed": "imgsensor_info.i2c_speed",
+      "multi_write": 1
+     },
+     "read_cmos_sensor": {
+      "lines": "221-229",
+      "call": "iReadRegI2CTiming",
+      "addr_bytes": 1,
+      "data_bytes": 1,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     },
+     "write_cmos_sensor": {
+      "lines": "231-235",
+      "call": "iWriteRegI2C",
+      "bytes": 2,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     }
+    },
+    "page_register": "0xFE",
+    "i2c_speed_khz": {
+     "imgsensor_info.i2c_speed": 100,
+     "IMGSENSOR_I2C_SPEED (iWriteRegI2C/iReadRegI2C)": 1000
+    }
+   },
+   "mclk_mhz": 24,
+   "isp_driving_current": {
+    "symbol": "ISP_DRIVING_6MA",
+    "value": 2,
+    "meaning": "MCLK pad drive strength (pinctrl cam<idx>_mclk_<2/4/6/8>mA)"
+   },
+   "sensor_interface_type": "SENSOR_INTERFACE_TYPE_MIPI",
+   "mipi_sensor_type": {
+    "symbol": "MIPI_OPHY_NCSI2",
+    "value": 0
+   },
+   "mipi_lane_num": {
+    "symbol": "SENSOR_MIPI_1_LANE",
+    "lanes": 1
+   },
+   "mipi_settle_delay_mode": {
+    "symbol": "MIPI_SETTLEDELAY_AUTO",
+    "value": 0,
+    "meaning": "0 = MIPI_SETTLEDELAY_AUTO, 1 = MIPI_SETTLEDELAY_MANUAL (per-mode mipi_data_lp2hs_settle_dc used)"
+   },
+   "output_format": {
+    "symbol": "SENSOR_OUTPUT_FORMAT_RAW_R",
+    "value": 3,
+    "first_pixel": "R",
+    "bayer_order": "RGGB"
+   },
+   "raw_bits": 10,
+   "raw_bits_basis": "not stated by the driver; SENSOR_OUTPUT_FORMAT_RAW_* (not RAW8_*/RAW12_*) is the MediaTek 10-bit Bayer format",
+   "limits": {
+    "margin": 16,
+    "min_shutter": 4,
+    "max_frame_length": 16383,
+    "min_gain": 73,
+    "max_gain": 4096,
+    "min_gain_iso": 100,
+    "gain_step": 1,
+    "gain_type": 0,
+    "exp_step": 2
+   },
+   "frame_delays": {
+    "ae_shut_delay_frame": 0,
+    "ae_sensor_gain_delay_frame": 0,
+    "ae_ispGain_delay_frame": 2,
+    "pre_delay_frame": 2,
+    "cap_delay_frame": 2,
+    "video_delay_frame": 2,
+    "hs_video_delay_frame": 2,
+    "slim_video_delay_frame": 2,
+    "sensor_mode_num": 5,
+    "ihdr_support": 0
+   },
+   "gain_format": "gain2reg: reg = gain << 4 (1x = 0x400) clamped to 0x400..12*0x400; the highest GC6153_AGC_Param row with reg >= threshold selects the analog step: page 0 0xb6 = step; digital gain temp = reg * 0x400 / threshold, 0xb1 = (temp >> 8) & 0x1f, 0xb2 = temp & 0xff",
+   "shutter_format": "page 0: 0x03 = (s >> 8) & 0x3f, 0x04 = s & 0xff; frame length 0x41 = (fl >> 8) & 0x3f, 0x42 = fl & 0xff",
+   "mirror_flip": {
+    "default_imgsensor_mirror": "IMAGE_NORMAL",
+    "behaviour": "no set_mirror_flip() (commented out); orientation is register 0x17 = GC6153_MIRROR (0x80, GC6153_MIRROR_NORMAL) in the init table. A CONFIG_MID_CSCI_SUPPORT block would rewrite 0x17 from csci properties; that option is off in this build",
+    "set_mirror_flip_cases": null
+   },
+   "test_pattern": {
+    "enable=1": [
+     {
+      "write": [
+       254,
+       1
+      ],
+      "hex": "0xFE = 0x1",
+      "line": 713
+     },
+     {
+      "write": [
+       140,
+       17
+      ],
+      "hex": "0x8C = 0x11",
+      "line": 714
+     },
+     {
+      "write": [
+       254,
+       0
+      ],
+      "hex": "0xFE = 0x0",
+      "line": 715
+     }
+    ],
+    "enable=0": [
+     {
+      "write": [
+       254,
+       1
+      ],
+      "hex": "0xFE = 0x1",
+      "line": 717
+     },
+     {
+      "write": [
+       140,
+       16
+      ],
+      "hex": "0x8C = 0x10",
+      "line": 718
+     },
+     {
+      "write": [
+       254,
+       0
+      ],
+      "hex": "0xFE = 0x0",
+      "line": 719
+     }
+    ]
+   },
+   "streaming": "derived: every mode table switches the MIPI output on",
+   "modes": [
+    {
+     "name": "Preview",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_PREVIEW",
+     "info_struct": "imgsensor_info.pre",
+     "entry_function": "preview()",
+     "control_line": 1033,
+     "grabwindow_width": 320,
+     "grabwindow_height": 240,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 0,
+      "full_w": 320,
+      "full_h": 240,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 320,
+      "h0_size": 240,
+      "scale_w": 320,
+      "scale_h": 240,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 320,
+      "h1_size": 240,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 320,
+      "h2_tg_size": 240
+     },
+     "register_sequence": [
+      {
+       "table": "Gc6153Preview"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 1
+     }
+    },
+    {
+     "name": "Capture",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap",
+     "entry_function": "capture()",
+     "control_line": 1036,
+     "grabwindow_width": 320,
+     "grabwindow_height": 240,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 320,
+      "full_h": 240,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 320,
+      "h0_size": 240,
+      "scale_w": 320,
+      "scale_h": 240,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 320,
+      "h1_size": 240,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 320,
+      "h2_tg_size": 240
+     },
+     "register_sequence": [
+      {
+       "table": "Gc6153Capture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2
+     }
+    },
+    {
+     "name": "NormalVideo",
+     "scenario": "MSDK_SCENARIO_ID_VIDEO_PREVIEW",
+     "info_struct": "imgsensor_info.normal_video",
+     "entry_function": "normal_video()",
+     "control_line": 1039,
+     "grabwindow_width": 320,
+     "grabwindow_height": 240,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 2,
+      "full_w": 320,
+      "full_h": 240,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 320,
+      "h0_size": 240,
+      "scale_w": 320,
+      "scale_h": 240,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 320,
+      "h1_size": 240,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 320,
+      "h2_tg_size": 240
+     },
+     "register_sequence": [
+      {
+       "table": "Gc6153NormalVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 3
+     }
+    },
+    {
+     "name": "HsVideo",
+     "scenario": "MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO",
+     "info_struct": "imgsensor_info.hs_video",
+     "entry_function": "hs_video()",
+     "control_line": 1042,
+     "grabwindow_width": 320,
+     "grabwindow_height": 240,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 3,
+      "full_w": 320,
+      "full_h": 240,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 320,
+      "h0_size": 240,
+      "scale_w": 320,
+      "scale_h": 240,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 320,
+      "h1_size": 240,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 320,
+      "h2_tg_size": 240
+     },
+     "register_sequence": [
+      {
+       "table": "Gc6153HsVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 4
+     }
+    },
+    {
+     "name": "SlimVideo",
+     "scenario": "MSDK_SCENARIO_ID_SLIM_VIDEO",
+     "info_struct": "imgsensor_info.slim_video",
+     "entry_function": "slim_video()",
+     "control_line": 1045,
+     "grabwindow_width": 320,
+     "grabwindow_height": 240,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 4,
+      "full_w": 320,
+      "full_h": 240,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 320,
+      "h0_size": 240,
+      "scale_w": 320,
+      "scale_h": 240,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 320,
+      "h1_size": 240,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 320,
+      "h2_tg_size": 240
+     },
+     "register_sequence": [
+      {
+       "table": "Gc6153SlimVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 5
+     }
+    }
+   ],
+   "sequences": {
+    "Gc6153Init": {
+     "description": "open() after the sensor ID probe loop (line 764)",
+     "steps": [
+      {
+       "table": "Gc6153Init"
+      }
+     ]
+    },
+    "Gc6153Preview": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+     "steps": [
+      {
+       "table": "Gc6153Preview"
+      }
+     ]
+    },
+    "Gc6153Capture": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Gc6153Capture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     }
+    },
+    "Gc6153NormalVideo": {
+     "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+     "steps": [
+      {
+       "table": "Gc6153NormalVideo"
+      }
+     ]
+    },
+    "Gc6153HsVideo": {
+     "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+     "steps": [
+      {
+       "table": "Gc6153HsVideo"
+      }
+     ]
+    },
+    "Gc6153SlimVideo": {
+     "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+     "steps": [
+      {
+       "table": "Gc6153SlimVideo"
+      }
+     ]
+    },
+    "Gc6153StreamOnDerived": {
+     "description": "DERIVED (no streaming_control() in the driver): every mode table is this sequence (copied from Gc6153Preview)",
+     "steps": [
+      {
+       "table": "Gc6153StreamOnDerived"
+      }
+     ]
+    },
+    "Gc6153StreamOffDerived": {
+     "description": "DERIVED (no streaming_control() in the driver): the registers of Gc6153StreamOnDerived with the values the init table leaves in them (page writes kept)",
+     "steps": [
+      {
+       "table": "Gc6153StreamOffDerived"
+      }
+     ]
+    }
+   },
+   "tables": [
+    "Gc6153Capture",
+    "Gc6153HsVideo",
+    "Gc6153Init",
+    "Gc6153NormalVideo",
+    "Gc6153Preview",
+    "Gc6153SlimVideo",
+    "Gc6153StreamOffDerived",
+    "Gc6153StreamOnDerived"
+   ],
+   "notes": [
+    "no streaming_control(): the init table ends with page 0 0x3e = 0x00 and every mode table is page 0 0x3e = 0x90 (MIPI output on)",
+    "reads use iReadRegI2CTiming at imgsensor_info.i2c_speed (100 kHz); burst writes too"
+   ]
+  },
+  {
+   "name": "gc030a_mipi_raw",
+   "table_prefix": "Gc030a",
+   "driver_file": "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.c",
+   "headers": [
+    "src/common/v1_1/gc030a_mipi_raw/gc030amipi_Sensor.h"
+   ],
+   "driver_name_macro": "SENSOR_DRVNAME_GC030A_MIPI_RAW",
+   "board": {
+    "slot": "MAIN2 (cam2)",
+    "i2c_bus": "I2C2",
+    "enabled": true,
+    "slot_enable_list": "gc6153_mipi_raw gc030a_mipi_raw"
+   },
+   "sensor_id": {
+    "constant": "GC030A_SENSOR_ID",
+    "value": 778,
+    "hex": "0x030A"
+   },
+   "id_read": {
+    "function": "return_sensor_id()",
+    "registers_read": [
+     "0xf0",
+     "0xf1"
+    ],
+    "writes_inside_open_probe_loop": [],
+    "formula": "(R(0xf0) << 8) | R(0xf1) == 0x030a; no offset, no page write before the read",
+    "lines": {
+     "return_sensor_id": "202-205",
+     "get_imgsensor_id": "523-550"
+    }
+   },
+   "i2c": {
+    "write_ids_8bit": [
+     "0x42"
+    ],
+    "addresses_7bit": [
+     "0x21"
+    ],
+    "probe_order": "i2c_addr_table order, terminated by 0xff",
+    "address_bits": 8,
+    "data_bits": 8,
+    "helpers": {
+     "read_cmos_sensor": {
+      "lines": "181-189",
+      "call": "iReadRegI2C",
+      "addr_bytes": 1,
+      "data_bytes": 1,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     },
+     "write_cmos_sensor": {
+      "lines": "191-196",
+      "call": "iWriteRegI2C",
+      "bytes": 2,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     }
+    },
+    "page_register": "0xFE",
+    "i2c_speed_khz": {
+     "imgsensor_info.i2c_speed": 400,
+     "IMGSENSOR_I2C_SPEED (iWriteRegI2C/iReadRegI2C)": 1000
+    }
+   },
+   "mclk_mhz": 24,
+   "isp_driving_current": {
+    "symbol": "ISP_DRIVING_6MA",
+    "value": 2,
+    "meaning": "MCLK pad drive strength (pinctrl cam<idx>_mclk_<2/4/6/8>mA)"
+   },
+   "sensor_interface_type": "SENSOR_INTERFACE_TYPE_MIPI",
+   "mipi_sensor_type": {
+    "symbol": "MIPI_OPHY_NCSI2",
+    "value": 0
+   },
+   "mipi_lane_num": {
+    "symbol": "SENSOR_MIPI_1_LANE",
+    "lanes": 1
+   },
+   "mipi_settle_delay_mode": {
+    "symbol": "MIPI_SETTLEDELAY_AUTO",
+    "value": 0,
+    "meaning": "0 = MIPI_SETTLEDELAY_AUTO, 1 = MIPI_SETTLEDELAY_MANUAL (per-mode mipi_data_lp2hs_settle_dc used)"
+   },
+   "output_format": {
+    "symbol": "SENSOR_OUTPUT_FORMAT_RAW_B",
+    "value": 0,
+    "first_pixel": "B",
+    "bayer_order": "BGGR"
+   },
+   "raw_bits": 10,
+   "raw_bits_basis": "not stated by the driver; SENSOR_OUTPUT_FORMAT_RAW_* (not RAW8_*/RAW12_*) is the MediaTek 10-bit Bayer format",
+   "limits": {
+    "margin": 16,
+    "min_shutter": 4,
+    "max_frame_length": 4595,
+    "min_gain": 73,
+    "max_gain": 4096,
+    "min_gain_iso": 100,
+    "gain_step": 1,
+    "gain_type": 0,
+    "exp_step": 2
+   },
+   "frame_delays": {
+    "ae_shut_delay_frame": 0,
+    "ae_sensor_gain_delay_frame": 0,
+    "ae_ispGain_delay_frame": 2,
+    "pre_delay_frame": 2,
+    "cap_delay_frame": 2,
+    "video_delay_frame": 2,
+    "hs_video_delay_frame": 2,
+    "slim_video_delay_frame": 2,
+    "sensor_mode_num": 5,
+    "ihdr_support": 0
+   },
+   "gain_format": "set_gain: gain (BASEGAIN 64 = 1x) is mapped to a digital pre-gain only: temp = gain (64..90), or 64 * gain / ANALOG_GAIN_n for the bands 91/126/178/242; 0xb1 = temp >> 6, 0xb2 = (temp << 2) & 0xfc. No analog-gain register is written",
+   "shutter_format": "clamped to 6..4095; 0x04 = s & 0xff, 0x03 = (s >> 8) & 0x0f (no page write); set_dummy() is empty, so frame length is never written",
+   "mirror_flip": {
+    "default_imgsensor_mirror": "IMAGE_NORMAL",
+    "behaviour": "no set_mirror_flip() (commented out); orientation is 0x17 = GC030A_MIRROR (0x54 with GC030A_MIRROR_FLIP_ENABLE 0) plus 0x92/0x94 start offsets in the init table",
+    "set_mirror_flip_cases": null
+   },
+   "test_pattern": {
+    "enable=1": [
+     {
+      "write": [
+       254,
+       0
+      ],
+      "hex": "0xFE = 0x0",
+      "line": 511
+     },
+     {
+      "write": [
+       139,
+       48
+      ],
+      "hex": "0x8B = 0x30",
+      "line": 512
+     }
+    ],
+    "enable=0": [
+     {
+      "write": [
+       254,
+       0
+      ],
+      "hex": "0xFE = 0x0",
+      "line": 514
+     },
+     {
+      "write": [
+       139,
+       32
+      ],
+      "hex": "0x8B = 0x20",
+      "line": 515
+     }
+    ]
+   },
+   "streaming": "derived: every mode table switches the MIPI output on",
+   "modes": [
+    {
+     "name": "Preview",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_PREVIEW",
+     "info_struct": "imgsensor_info.pre",
+     "entry_function": "preview()",
+     "control_line": 828,
+     "grabwindow_width": 640,
+     "grabwindow_height": 480,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 0,
+      "full_w": 640,
+      "full_h": 480,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 640,
+      "h0_size": 480,
+      "scale_w": 640,
+      "scale_h": 480,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 640,
+      "h1_size": 480,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 640,
+      "h2_tg_size": 480
+     },
+     "register_sequence": [
+      {
+       "table": "Gc030aPreview"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 1
+     }
+    },
+    {
+     "name": "Capture",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap",
+     "entry_function": "capture()",
+     "control_line": 831,
+     "grabwindow_width": 640,
+     "grabwindow_height": 480,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 640,
+      "full_h": 480,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 640,
+      "h0_size": 480,
+      "scale_w": 640,
+      "scale_h": 480,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 640,
+      "h1_size": 480,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 640,
+      "h2_tg_size": 480
+     },
+     "register_sequence": [
+      {
+       "table": "Gc030aCapture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2
+     }
+    },
+    {
+     "name": "NormalVideo",
+     "scenario": "MSDK_SCENARIO_ID_VIDEO_PREVIEW",
+     "info_struct": "imgsensor_info.normal_video",
+     "entry_function": "normal_video()",
+     "control_line": 834,
+     "grabwindow_width": 640,
+     "grabwindow_height": 480,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 2,
+      "full_w": 640,
+      "full_h": 480,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 640,
+      "h0_size": 480,
+      "scale_w": 640,
+      "scale_h": 480,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 640,
+      "h1_size": 480,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 640,
+      "h2_tg_size": 480
+     },
+     "register_sequence": [
+      {
+       "table": "Gc030aNormalVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 3
+     }
+    },
+    {
+     "name": "HsVideo",
+     "scenario": "MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO",
+     "info_struct": "imgsensor_info.hs_video",
+     "entry_function": "hs_video()",
+     "control_line": 837,
+     "grabwindow_width": 640,
+     "grabwindow_height": 480,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 3,
+      "full_w": 640,
+      "full_h": 480,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 640,
+      "h0_size": 480,
+      "scale_w": 640,
+      "scale_h": 480,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 640,
+      "h1_size": 480,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 640,
+      "h2_tg_size": 480
+     },
+     "register_sequence": [
+      {
+       "table": "Gc030aHsVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 4
+     }
+    },
+    {
+     "name": "SlimVideo",
+     "scenario": "MSDK_SCENARIO_ID_SLIM_VIDEO",
+     "info_struct": "imgsensor_info.slim_video",
+     "entry_function": "slim_video()",
+     "control_line": 840,
+     "grabwindow_width": 640,
+     "grabwindow_height": 480,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 24000000,
+     "linelength": 1579,
+     "framelength": 506,
+     "mipi_pixel_rate": 14400000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.039,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 4,
+      "full_w": 640,
+      "full_h": 480,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 640,
+      "h0_size": 480,
+      "scale_w": 640,
+      "scale_h": 480,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 640,
+      "h1_size": 480,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 640,
+      "h2_tg_size": 480
+     },
+     "register_sequence": [
+      {
+       "table": "Gc030aSlimVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 5
+     }
+    }
+   ],
+   "sequences": {
+    "Gc030aInit": {
+     "description": "open() after the sensor ID probe loop (line 560)",
+     "steps": [
+      {
+       "table": "Gc030aInit"
+      }
+     ]
+    },
+    "Gc030aPreview": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+     "steps": [
+      {
+       "table": "Gc030aPreview"
+      }
+     ]
+    },
+    "Gc030aCapture": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Gc030aCapture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     }
+    },
+    "Gc030aNormalVideo": {
+     "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+     "steps": [
+      {
+       "table": "Gc030aNormalVideo"
+      }
+     ]
+    },
+    "Gc030aHsVideo": {
+     "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+     "steps": [
+      {
+       "table": "Gc030aHsVideo"
+      }
+     ]
+    },
+    "Gc030aSlimVideo": {
+     "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+     "steps": [
+      {
+       "table": "Gc030aSlimVideo"
+      }
+     ]
+    },
+    "Gc030aStreamOnDerived": {
+     "description": "DERIVED (no streaming_control() in the driver): every mode table is this sequence (copied from Gc030aPreview)",
+     "steps": [
+      {
+       "table": "Gc030aStreamOnDerived"
+      }
+     ]
+    },
+    "Gc030aStreamOffDerived": {
+     "description": "DERIVED (no streaming_control() in the driver): the registers of Gc030aStreamOnDerived with the values the init table leaves in them (page writes kept)",
+     "steps": [
+      {
+       "table": "Gc030aStreamOffDerived"
+      }
+     ]
+    }
+   },
+   "tables": [
+    "Gc030aCapture",
+    "Gc030aHsVideo",
+    "Gc030aInit",
+    "Gc030aNormalVideo",
+    "Gc030aPreview",
+    "Gc030aSlimVideo",
+    "Gc030aStreamOffDerived",
+    "Gc030aStreamOnDerived"
+   ],
+   "notes": [
+    "no streaming_control(): mode tables write page 3 0x10 = 0x90 (MIPI on) and return to page 0"
+   ]
+  },
+  {
+   "name": "gc05a2f_mipi_raw",
+   "table_prefix": "Gc05a2f",
+   "driver_file": "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.c",
+   "headers": [
+    "src/common/v1_1/gc05a2f_mipi_raw/gc05a2fmipi_Sensor.h"
+   ],
+   "driver_name_macro": "SENSOR_DRVNAME_GC05A2F_MIPI_RAW",
+   "board": {
+    "slot": null,
+    "i2c_bus": null,
+    "enabled": false,
+    "slot_enable_list": null
+   },
+   "sensor_id": {
+    "constant": "GC05A2F_SENSOR_ID",
+    "value": 1443,
+    "hex": "0x05A3"
+   },
+   "id_read": {
+    "function": "return_sensor_id()",
+    "registers_read": [
+     "0x03f0",
+     "0x03f1"
+    ],
+    "writes_inside_open_probe_loop": [],
+    "formula": "(R(0x03f0) << 8) | R(0x03f1) + 1 - by C precedence this is (R(0x03f0) << 8) | (R(0x03f1) + 1): a chip reading 0x05, 0xa2 gives 0x05a3 = GC05A2F_SENSOR_ID. get_imgsensor_id() answers only in slot SUB",
+    "lines": {
+     "return_sensor_id": "254-260",
+     "get_imgsensor_id": "1227-1266"
+    }
+   },
+   "i2c": {
+    "write_ids_8bit": [
+     "0x6E",
+     "0x7E"
+    ],
+    "addresses_7bit": [
+     "0x37",
+     "0x3F"
+    ],
+    "probe_order": "i2c_addr_table order, terminated by 0xff",
+    "address_bits": 16,
+    "data_bits": 8,
+    "helpers": {
+     "read_cmos_sensor": {
+      "lines": "191-202",
+      "call": "iReadRegI2C",
+      "addr_bytes": 2,
+      "data_bytes": 1,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     },
+     "write_cmos_sensor": {
+      "lines": "204-214",
+      "call": "iWriteRegI2C",
+      "bytes": 4,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     },
+     "write_cmos_sensor_8bit": {
+      "lines": "216-225",
+      "call": "iWriteRegI2C",
+      "bytes": 3,
+      "speed": "IMGSENSOR_I2C_SPEED"
+     },
+     "table_write_cmos_sensor": {
+      "lines": "228-252",
+      "call": "iBurstWriteReg_multi",
+      "bytes_per_register": 3,
+      "speed": "imgsensor_info.i2c_speed",
+      "multi_write": 1
+     }
+    },
+    "page_register": null,
+    "i2c_speed_khz": {
+     "imgsensor_info.i2c_speed": 400,
+     "IMGSENSOR_I2C_SPEED (iWriteRegI2C/iReadRegI2C)": 1000
+    }
+   },
+   "mclk_mhz": 24,
+   "isp_driving_current": {
+    "symbol": "ISP_DRIVING_4MA",
+    "value": 1,
+    "meaning": "MCLK pad drive strength (pinctrl cam<idx>_mclk_<2/4/6/8>mA)"
+   },
+   "sensor_interface_type": "SENSOR_INTERFACE_TYPE_MIPI",
+   "mipi_sensor_type": {
+    "symbol": "MIPI_OPHY_NCSI2",
+    "value": 0
+   },
+   "mipi_lane_num": {
+    "symbol": "SENSOR_MIPI_2_LANE",
+    "lanes": 2
+   },
+   "mipi_settle_delay_mode": {
+    "symbol": "MIPI_SETTLEDELAY_AUTO",
+    "value": 0,
+    "meaning": "0 = MIPI_SETTLEDELAY_AUTO, 1 = MIPI_SETTLEDELAY_MANUAL (per-mode mipi_data_lp2hs_settle_dc used)"
+   },
+   "output_format": {
+    "symbol": "SENSOR_OUTPUT_FORMAT_RAW_Gr",
+    "value": 2,
+    "first_pixel": "Gr",
+    "bayer_order": "GRBG"
+   },
+   "raw_bits": 10,
+   "raw_bits_basis": "not stated by the driver; SENSOR_OUTPUT_FORMAT_RAW_* (not RAW8_*/RAW12_*) is the MediaTek 10-bit Bayer format",
+   "limits": {
+    "margin": 16,
+    "min_shutter": 4,
+    "max_frame_length": 65534,
+    "min_gain": 64,
+    "max_gain": 1024,
+    "min_gain_iso": 100,
+    "gain_step": 1,
+    "gain_type": 4,
+    "exp_step": 1
+   },
+   "frame_delays": {
+    "ae_shut_delay_frame": 0,
+    "ae_sensor_gain_delay_frame": 0,
+    "ae_ispGain_delay_frame": 2,
+    "frame_time_delay_frame": 2,
+    "pre_delay_frame": 2,
+    "cap_delay_frame": 2,
+    "video_delay_frame": 2,
+    "hs_video_delay_frame": 2,
+    "slim_video_delay_frame": 2,
+    "sensor_mode_num": 5,
+    "ihdr_support": 0
+   },
+   "gain_format": "set_gain: gain clamped to min_gain..max_gain (64..1024), reg = gain << 4 (1x = 0x400), one 16-bit write to 0x0204",
+   "shutter_format": "16-bit writes: frame length 0x0340 = fl & 0xfffe, shutter 0x0202 = s",
+   "mirror_flip": {
+    "default_imgsensor_mirror": "IMAGE_NORMAL",
+    "behaviour": "set_mirror_flip() is empty; GC05A2F_MIRROR (0x00) is not referenced by the tables",
+    "set_mirror_flip_cases": {
+     "IMAGE_NORMAL": [],
+     "IMAGE_H_MIRROR": [],
+     "IMAGE_V_MIRROR": [],
+     "IMAGE_HV_MIRROR": []
+    }
+   },
+   "test_pattern": {
+    "enable=1": [
+     {
+      "write": [
+       140,
+       1
+      ],
+      "hex": "0x8C = 0x1",
+      "line": 1215
+     }
+    ],
+    "enable=0": [
+     {
+      "write": [
+       140,
+       0
+      ],
+      "hex": "0x8C = 0x0",
+      "line": 1217
+     }
+    ]
+   },
+   "streaming": "streaming_control",
+   "modes": [
+    {
+     "name": "Preview",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_PREVIEW",
+     "info_struct": "imgsensor_info.pre",
+     "entry_function": "preview()",
+     "control_line": 1646,
+     "grabwindow_width": 1296,
+     "grabwindow_height": 972,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 224000000,
+     "linelength": 3616,
+     "framelength": 2064,
+     "mipi_pixel_rate": 89600000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.013,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 0,
+      "full_w": 2592,
+      "full_h": 1944,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 2592,
+      "h0_size": 1944,
+      "scale_w": 1296,
+      "scale_h": 972,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 1296,
+      "h1_size": 972,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1296,
+      "h2_tg_size": 972
+     },
+     "register_sequence": [
+      {
+       "table": "Gc05a2fPreview"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 1
+     }
+    },
+    {
+     "name": "Capture",
+     "scenario": "MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG",
+     "info_struct": "imgsensor_info.cap",
+     "entry_function": "capture()",
+     "control_line": 1649,
+     "grabwindow_width": 2592,
+     "grabwindow_height": 1944,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 224000000,
+     "linelength": 3664,
+     "framelength": 2032,
+     "mipi_pixel_rate": 179200000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.086,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 1,
+      "full_w": 2592,
+      "full_h": 1944,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 2592,
+      "h0_size": 1944,
+      "scale_w": 2592,
+      "scale_h": 1944,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 2592,
+      "h1_size": 1944,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 2592,
+      "h2_tg_size": 1944
+     },
+     "register_sequence": [
+      {
+       "table": "Gc05a2fCapture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     },
+     "runtime_state_after_entry": {
+      "sensor_mode": 2,
+      "frame_length": 2032,
+      "line_length": 3664,
+      "min_frame_length": 2032
+     }
+    },
+    {
+     "name": "NormalVideo",
+     "scenario": "MSDK_SCENARIO_ID_VIDEO_PREVIEW",
+     "info_struct": "imgsensor_info.normal_video",
+     "entry_function": "normal_video()",
+     "control_line": 1652,
+     "grabwindow_width": 1296,
+     "grabwindow_height": 972,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 224000000,
+     "linelength": 3616,
+     "framelength": 2064,
+     "mipi_pixel_rate": 89600000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.013,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 2,
+      "full_w": 2592,
+      "full_h": 1944,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 2592,
+      "h0_size": 1944,
+      "scale_w": 1296,
+      "scale_h": 972,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 1296,
+      "h1_size": 972,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1296,
+      "h2_tg_size": 972
+     },
+     "register_sequence": [
+      {
+       "table": "Gc05a2fNormalVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 3
+     }
+    },
+    {
+     "name": "HsVideo",
+     "scenario": "MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO",
+     "info_struct": "imgsensor_info.hs_video",
+     "entry_function": "hs_video()",
+     "control_line": 1655,
+     "grabwindow_width": 1296,
+     "grabwindow_height": 972,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 224000000,
+     "linelength": 3616,
+     "framelength": 2064,
+     "mipi_pixel_rate": 89600000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.013,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 3,
+      "full_w": 2592,
+      "full_h": 1944,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 2592,
+      "h0_size": 1944,
+      "scale_w": 1296,
+      "scale_h": 972,
+      "x1_offset": 0,
+      "y1_offset": 0,
+      "w1_size": 1296,
+      "h1_size": 972,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1296,
+      "h2_tg_size": 972
+     },
+     "register_sequence": [
+      {
+       "table": "Gc05a2fHsVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 4
+     }
+    },
+    {
+     "name": "SlimVideo",
+     "scenario": "MSDK_SCENARIO_ID_SLIM_VIDEO",
+     "info_struct": "imgsensor_info.slim_video",
+     "entry_function": "slim_video()",
+     "control_line": 1658,
+     "grabwindow_width": 1280,
+     "grabwindow_height": 720,
+     "startx": 0,
+     "starty": 0,
+     "pclk": 224000000,
+     "linelength": 3616,
+     "framelength": 2064,
+     "mipi_pixel_rate": 89600000,
+     "max_framerate": 300,
+     "mipi_data_lp2hs_settle_dc": 85,
+     "fps_from_pclk": 30.013,
+     "max_framerate_fps": 30.0,
+     "winsize_info": {
+      "index": 4,
+      "full_w": 2592,
+      "full_h": 1944,
+      "x0_offset": 0,
+      "y0_offset": 0,
+      "w0_size": 2592,
+      "h0_size": 1944,
+      "scale_w": 1296,
+      "scale_h": 972,
+      "x1_offset": 8,
+      "y1_offset": 126,
+      "w1_size": 1280,
+      "h1_size": 720,
+      "x2_tg_offset": 0,
+      "y2_tg_offset": 0,
+      "w2_tg_size": 1280,
+      "h2_tg_size": 720
+     },
+     "register_sequence": [
+      {
+       "table": "Gc05a2fSlimVideo"
+      }
+     ],
+     "runtime_state_after_entry": {
+      "sensor_mode": 5
+     }
+    }
+   ],
+   "sequences": {
+    "Gc05a2fInit": {
+     "description": "open() after the sensor ID probe loop (line 1276)",
+     "steps": [
+      {
+       "table": "Gc05a2fInit"
+      }
+     ]
+    },
+    "Gc05a2fPreview": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_PREVIEW) -> preview()",
+     "steps": [
+      {
+       "table": "Gc05a2fPreview"
+      }
+     ]
+    },
+    "Gc05a2fCapture": {
+     "description": "control(MSDK_SCENARIO_ID_CAMERA_CAPTURE_JPEG) -> capture()",
+     "steps": [
+      {
+       "table": "Gc05a2fCapture"
+      }
+     ],
+     "assumed_state": {
+      "imgsensor.current_fps": 300
+     }
+    },
+    "Gc05a2fNormalVideo": {
+     "description": "control(MSDK_SCENARIO_ID_VIDEO_PREVIEW) -> normal_video()",
+     "steps": [
+      {
+       "table": "Gc05a2fNormalVideo"
+      }
+     ]
+    },
+    "Gc05a2fHsVideo": {
+     "description": "control(MSDK_SCENARIO_ID_HIGH_SPEED_VIDEO) -> hs_video()",
+     "steps": [
+      {
+       "table": "Gc05a2fHsVideo"
+      }
+     ]
+    },
+    "Gc05a2fSlimVideo": {
+     "description": "control(MSDK_SCENARIO_ID_SLIM_VIDEO) -> slim_video()",
+     "steps": [
+      {
+       "table": "Gc05a2fSlimVideo"
+      }
+     ]
+    },
+    "Gc05a2fStreamOn": {
+     "description": "streaming_control(KAL_TRUE)",
+     "steps": [
+      {
+       "table": "Gc05a2fStreamOn"
+      }
+     ]
+    },
+    "Gc05a2fStreamOff": {
+     "description": "streaming_control(KAL_FALSE)",
+     "steps": [
+      {
+       "table": "Gc05a2fStreamOff"
+      }
+     ]
+    }
+   },
+   "tables": [
+    "Gc05a2fCapture",
+    "Gc05a2fHsVideo",
+    "Gc05a2fInit",
+    "Gc05a2fNormalVideo",
+    "Gc05a2fPreview",
+    "Gc05a2fSlimVideo",
+    "Gc05a2fStreamOff",
+    "Gc05a2fStreamOn"
+   ],
+   "notes": [
+    "not in any enable list of this board (the SUB list is ov08d10, ov8856): never probed",
+    "register tables use 16-bit address, 8-bit data (table_write_cmos_sensor); write_cmos_sensor() sends 16-bit data (exposure, gain, frame length) and write_cmos_sensor_8bit() 8-bit data (stream, test pattern)",
+    "stream on/off: 0x0100 = 0x01 / 0x00 with write_cmos_sensor_8bit, no delay"
+   ]
+  }
+ ]
+}

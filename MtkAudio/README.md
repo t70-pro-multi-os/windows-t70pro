@@ -1,7 +1,7 @@
-# T70 audio: AW88261 configuration component
+# MT6789 audio: AW88261 configuration component
 
 `AwAcf.c` is an allocation-free C component intended for a future Windows audio
-amplifier driver. It validates the actual T70 AW88261 ACF v1 envelope, every
+amplifier driver. It validates the actual MT6789 AW88261 ACF v1 envelope, every
 section boundary and CRC8, and finds a unique device-index/profile/type section.
 It is executable parsing code, not a PnP driver, INF, audio endpoint or playback
 implementation. No driver currently calls it. It never performs hardware I/O.
@@ -12,7 +12,7 @@ CRC8 does not authenticate firmware. Trusted-file acquisition is still required.
 
 The extracted `vendor_a_firmware/aw882xx_acf.bin` has SHA256
 `4bb530416e53d20bdb4e42fd63a77e04c7d1aa26ced0c24404752bf967385bd5`,
-3856 bytes, an 80-byte header and twelve 64-byte descriptors. It identifies T70
+3856 bytes, an 80-byte header and twelve 64-byte descriptors. It identifies MT6789
 and aw88261, with device indices 0..3, profile IDs 0/10, and section types 4/10.
 The envelope parser alone does not map indices onto DT amplifier addresses,
 assign human profile names or issue register writes. Register-bin decoding and
@@ -37,8 +37,8 @@ Compile only this portable component and its host test:
 ```sh
 clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -fno-sanitize-recover=all Windows/MtkAudio/AwAcf.c \
-  Windows/MtkAudio/AcfTest.c -o /tmp/t70-acf-test
-/tmp/t70-acf-test /path/to/stock/aw882xx_acf.bin
+  Windows/MtkAudio/AcfTest.c -o /tmp/woa-acf-test
+/tmp/woa-acf-test /path/to/stock/aw882xx_acf.bin
 ```
 
 The fixture is read externally, not copied or redistributed here. Tests cover
@@ -85,7 +85,7 @@ the additional binary evidence below is used for the board selection layer.
 
 ## Board-to-profile connection
 
-`AwBoard.c` now feeds the verified T70 I2C1/base 0x11e01000, address 0x34/0x35,
+`AwBoard.c` now feeds the verified MT6789 I2C1/base 0x11e01000, address 0x34/0x35,
 and sound-channel 0/1 identity to the validated ACF/register path. Mismatched
 bus/address/channel tuples, unsupported profiles and out-of-range records fail
 without changing output. Device indices 2/3 remain inaccessible through this
@@ -104,8 +104,8 @@ consumes supplied identity and is not a PnP/SPB implementation or hardware probe
 ## Windows SPB register transport (not yet a bound device)
 
 `AwSpb.c` now contains actual KMDF I/O-target calls rather than a parser-only
-callback: `T70AwSpbWriteRegister` sends three bytes through
-WdfIoTargetSendWriteSynchronously; `T70AwSpbReadRegister` submits one atomic
+callback: `AwSpbWriteRegister` sends three bytes through
+WdfIoTargetSendWriteSynchronously; `AwSpbReadRegister` submits one atomic
 IOCTL_SPB_EXECUTE_SEQUENCE (write register byte, read two value bytes).
 Both require PASSIVE_LEVEL, use a bounded 50 ms request timeout, check exact
 three-byte completion, propagate errors, and never retry a possibly applied
@@ -171,7 +171,7 @@ connection identities, power ownership or PnP lifecycle. Those remain unresolved
 ## Stock preserve-mask update connected to SPB
 
 `AwMask.c` implements the independently recovered `aw882xx_i2c_write_bits`
-operation through read/write callbacks. `T70AwSpbUpdatePreservedBits` connects
+operation through read/write callbacks. `AwSpbUpdatePreservedBits` connects
 those callbacks to the real Windows transport and preserves its failure status.
 The mask means **bits to preserve**, so the update is
 `(old & preserve_mask) | (new_value & ~preserve_mask)`, restricted to 16 bits.
@@ -218,7 +218,7 @@ Host tests cover all 65,536 IDs on successful and failing callbacks, null input,
 exact read-only behavior, short/overreported transfers and output preservation:
 393,220 identity assertions and 1,572,664 adapter assertions, ASan/UBSan.
 Existing mask and ACF suites also pass. No chip was accessed; matching a mock
-ID is not evidence that the actual T70 amplifier is powered or reachable.
+ID is not evidence that the actual MT6789 amplifier is powered or reachable.
 The control core does not assume automatic device enumeration or a particular OS.
 
 ## Pure volume-field arithmetic
@@ -286,7 +286,7 @@ the function preserves the upper six bits and applies the previously verified
 clamp/encode calculation. The output register value is published only after a
 complete write succeeds. It never retries or rolls back a failed write, which
 may already have affected hardware. It retains no pointers after return.
-The existing optional SPB adapter is connected through T70AwSpbUpdateVolume;
+The existing optional SPB adapter is connected through AwSpbUpdateVolume;
 its short transfers and original failure statuses propagate through this path.
 
 Host failure-injection results: 2,488,929 update assertions and 1,572,731 SPB
@@ -349,8 +349,8 @@ status or a firmware/OS build result.
 ### Read-only register preflight inventory
 
 `AwPreflight.c/h` accepts an already selected inner register-bin (for example,
-`T70AwAcfFind` section type 4). `T70AwPreflightCount` and zero-based
-`T70AwPreflightEntry` validate the entire bin and enumerate known special
+`AwAcfFind` section type 4). `AwPreflightCount` and zero-based
+`AwPreflightEntry` validate the entire bin and enumerate known special
 addresses 0x04/05/08/14/50 without changing data or invoking any transport.
 Each entry includes the original record index, byte offset relative to the
 inner bin, address and value. Duplicates and ordering are preserved. Unlisted
@@ -365,10 +365,10 @@ empty inventories, invalid ordinals and null outputs under ASan/UBSan.
 
 ### Explicit board profile view
 
-`T70AwProfileView` joins the existing board-tuple check, ACF selection,
+`AwProfileView` joins the existing board-tuple check, ACF selection,
 register-bin validation and special-record inventory. Its result contains a
 borrowed read-only section plus record and special-record counts; use
-`T70AwPreflightEntry` to enumerate that section. The caller must keep the entire
+`AwPreflightEntry` to enumerate that section. The caller must keep the entire
 ACF alive and immutable for every use of the view. No allocation, transport,
 internal retained state or hardware discovery is involved, and failure preserves
 the output. This is not an executable driver or an application approval.
@@ -384,7 +384,7 @@ are not provenance verification. Only the selected register-bin is interpreted.
 
 ### Explicit, non-destructive probe
 
-`T70Aw88261Probe` validates the caller's board tuple before any callback, reads
+`Aw88261Probe` validates the caller's board tuple before any callback, reads
 chip ID through the existing identity core, and only on a match reads SYSST
 through the existing clock-snapshot core. It returns phase-specific errors with
 the original transport status. Every failure leaves the whole output unchanged;
@@ -402,7 +402,7 @@ at either phase. These are host checks, not real I2C access or speaker testing.
 
 ### Two-channel probe publication
 
-`T70Aw88261PairProbe` takes separate explicit endpoints in channel 0/1 order,
+`Aw88261PairProbe` takes separate explicit endpoints in channel 0/1 order,
 validates both before I/O, then runs the existing probe on each. It publishes
 neither snapshot until both finish successfully. Failures identify the channel
 and underlying probe phase/status; subsequent reads stop immediately. Invalid
@@ -426,7 +426,7 @@ map, start DMA, select a playback route, or establish that sound can play.
 
 ### Restricted DL1 format encoding
 
-`T70AfeDl1Format` validates the recovered DL1 frontend rate/channel combinations
+`MtkAfeDl1Format` validates the recovered DL1 frontend rate/channel combinations
 and encodes S16_LE or S24_LE-in-32-bit-container as unshifted rate/HD/alignment/
 mono values plus storage widths. S32 and unknown combinations fail without
 changing output. See `AFE-FORMAT-EVIDENCE.md` for the scope and stock offsets.
@@ -434,7 +434,7 @@ This does not select a speaker route, configure clocks, write MMIO or start DMA.
 
 ### Combined DL1 arithmetic preparation
 
-`T70AfeDl1Prepare` derives frame storage size from the accepted DL1 format and
+`MtkAfeDl1Prepare` derives frame storage size from the accepted DL1 format and
 runs the geometry checks with that exact size. A self-contained value snapshot
 is published only when both succeed; failed calls preserve prior output. There
 are no retained pointers or shared internal state. Callers should treat the
@@ -446,14 +446,14 @@ not hardware initialization or a claim that DMA or speaker output is operational
 
 ### CUR position conversion
 
-`T70AfeDl1Position` validates a prepared snapshot and converts a caller-supplied
+`MtkAfeDl1Position` validates a prepared snapshot and converts a caller-supplied
 coherent CUR to byte/frame offsets without MMIO. Out-of-range, wrapping arithmetic,
 misaligned offsets and altered derived fields fail without changing output.
 It deliberately rejects rather than reproducing stock rounding. A CUR at BASE
 is zero; no lap count or temporal wrap can be inferred. See
 `AFE-POSITION-EVIDENCE.md` for exact semantics and missing sampling guarantees.
 
-`T70AfeDl1NormalizedPosition` is a separate option that rounds a validated
+`MtkAfeDl1NormalizedPosition` is a separate option that rounds a validated
 in-range CUR byte offset down to 16, matching the stock arithmetic before frame
 conversion. Invalid addresses still fail; the original strict API retains its
 behavior. This resolves rounding compatibility only, not coherent MMIO sampling
@@ -461,8 +461,8 @@ or live playback integration.
 
 ### Period-frame IRQ count
 
-`T70AfeDl1IrqCount` revalidates prepared data and returns the period frame count
-within the recovered 18-bit field limit. `T70AfeIrqCountField` exposes that pure
+`MtkAfeDl1IrqCount` revalidates prepared data and returns the period frame count
+within the recovered 18-bit field limit. `MtkAfeIrqCountField` exposes that pure
 bound check for independent testing; neither selects or programs an IRQ. Count
 is frames, not bytes and not frames-minus-one. See `AFE-IRQ-COUNT-EVIDENCE.md`.
 Prepared-field validation is shared with CUR conversion, preserving both strict
@@ -477,7 +477,7 @@ No fake Running state or mock-backed production connection has been added.
 
 ### DL1 base/end callback connection
 
-`T70AfeDl1SetAddress` now sends the verified snapshot's base/end halves to an
+`MtkAfeDl1SetAddress` now sends the verified snapshot's base/end halves to an
 explicit write callback in the recovered stock order. It never writes CUR or
 starts DMA. Invalid input causes no calls; a failed write stops the sequence and
 returns attempted/completed counts and the failed offset. Partial writes are
@@ -487,7 +487,7 @@ provider remain prerequisites, not implemented here. See
 
 ### DL1 format masked updates
 
-`T70AfeDl1UpdateFormat` connects the validated format to four explicit read/write
+`MtkAfeDl1UpdateFormat` connects the validated format to four explicit read/write
 pairs at offset 0x4c, preserving unrelated bits. It rejects invalid requests
 before I/O and stops at the first callback error, reporting phase and progress.
 The masks identify bits to update, not bits to preserve. Quiescence and exclusive
@@ -558,8 +558,8 @@ See STREAM-INTEGRATION-GAPS.md for the unconnected upper-owner requirements.
 
 ## Combined read-only route and amplifier inspection
 
-`T70AudioInspectWithRoute` is a separate opt-in consumer of `T70AudioInspect`
-and `T70AfeObserveDl1I2s3`; the original API is unchanged. It first rejects a
+`MtkAudioInspectWithRoute` is a separate opt-in consumer of `MtkAudioInspect`
+and `MtkAfeObserveDl1I2s3`; the original API is unchanged. It first rejects a
 missing route reader or reused/nonexistent endpoint contexts, then collects
 the validated DL1 input copy, ACF views and four amplifier reads, then the two
 route reads. Only full success publishes the combined result. A failed stage
@@ -580,7 +580,7 @@ No MMIO/I2C operations, power actions or native WDK compilation were performed.
 
 ## CPU-memory PCM ring copy
 
-`T70PcmRingCopy` connects a revalidated DL1 prepare snapshot to caller-owned
+`MtkPcmRingCopy` connects a revalidated DL1 prepare snapshot to caller-owned
 ordinary memory. It copies frame-aligned bytes with at most one wrap and returns
 new write offset, copied bytes and frames. The caller supplies available space;
 this code does not infer consumer progress or choose an underrun/overwrite
@@ -599,7 +599,7 @@ wraps, invalid availability/capacity, overlap and integer overflow rejection.
 
 ## Caller-supplied Windows AFE mapping adapter
 
-`AfeMappedIo` supplies callbacks compatible with `T70AfeDl1Configure` for an
+`AfeMappedIo` supplies callbacks compatible with `MtkAfeDl1Configure` for an
 already owned resident mapping. It requires the stock DT tuple
 0x11210000/0x2000, a non-NULL 4-byte-aligned virtual base and aligned in-range
 32-bit offsets. It rejects virtual-range overflow and read outputs overlapping
@@ -658,7 +658,7 @@ Windows runtime ownership integration remain unverified.
 
 ## Configure under an explicit mapping lease
 
-`T70AfeConfigureMapped` validates the prepared snapshot, begins a lease on an
+`MtkAfeConfigureMapped` validates the prepared snapshot, begins a lease on an
 existing owner, calls the real DL1 configure with AfeMappedIo callbacks and
 attempts End exactly once after every normal configure return. Begin failure
 causes no register callbacks; configure failure still ends the lease. The
@@ -679,7 +679,7 @@ kernel build or real device test.
 
 ## Route observation under a mapping lease
 
-`T70AfeObserveMappedRoute` connects the existing two-register observer to
+`MtkAfeObserveMappedRoute` connects the existing two-register observer to
 AfeMappedIo through an explicit owner Begin/End lease. It rejects NULL,
 misaligned, overflowing or owner/mapping-overlapping output before admission.
 Both reads and End must succeed before publishing output. If a read fails,
@@ -696,7 +696,7 @@ adapter over fake kernel primitives. No real mapping/MMIO or WDK build occurred.
 
 ## Strict Windows extensible PCM descriptor parser
 
-`T70WaveExtensiblePrepare` parses an explicitly bounded little-endian 40-byte
+`MtkWaveExtensiblePrepare` parses an explicitly bounded little-endian 40-byte
 WAVEFORMATEXTENSIBLE descriptor without native structure casts or WDK headers.
 It requires cbSize=22, the integer PCM GUID, mono/front-center or stereo/FL+FR,
 exact block alignment and a checked 64-bit byte-rate product that fits uint32.
@@ -706,7 +706,7 @@ formats. Supported rates and numeric geometry use the existing DL1 prepare API.
 S16/16 succeeds; every other result preserves output.
 
 Crucially, a valid 24-in-32 descriptor returns the distinct non-success
-`T70WaveNeeds24BitNormalization` after structural/geometry checks. Microsoft
+`MtkWaveNeeds24BitNormalization` after structural/geometry checks. Microsoft
 requires significant bits to be LEFT-aligned when valid bits are fewer than the
 container size. It is not safe to alias that data directly to the existing
 ALSA-derived S24_LE path merely because both use four bytes. The
@@ -715,7 +715,7 @@ identifies S24_LE as using the low three bytes. No sample
 normalization is implemented here, and no 24-bit prepared output is published.
 This prevents the existing byte-copy ring helper from silently accepting an
 unconverted layout. Caller must not treat the enum as a boolean success; only
-`T70WavePrepared` publishes a usable numeric snapshot.
+`MtkWavePrepared` publishes a usable numeric snapshot.
 
 Primary format references:
 - [WAVEFORMATEXTENSIBLE fields and valid-bit alignment](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ksmedia/ns-ksmedia-waveformatextensible)
@@ -732,7 +732,7 @@ No hardware, resource creation, sample routing or playback guarantee is added.
 
 ## Explicit Windows 24-bit sample normalization
 
-`T70Wave24ToS24Le` is a separate, pure CPU conversion, not a change to the
+`MtkWave24ToS24Le` is a separate, pure CPU conversion, not a change to the
 descriptor parser. Microsoft defines 24 valid bits in a 32-bit PCM container
 as left-aligned with zero low padding; Linux's S24_LE definition uses the low
 three bytes in a four-byte container (primary links above). The converter moves
@@ -758,7 +758,7 @@ flush caches, feed hardware or establish playback compatibility.
 
 ## Explicit 24-bit conversion-to-ring memory path
 
-`T70Wave24RingCopy` connects the strict descriptor validator, existing immutable
+`MtkWave24RingCopy` connects the strict descriptor validator, existing immutable
 DL1 numeric preparation, caller-provided scratch, CPU normalization and ring
 copy. It accepts only matching S24_LE32 rate/channels and a Windows descriptor
 classified as 24-bit normalization-required. S16 and S32 cannot silently fall
@@ -777,7 +777,7 @@ The parser's public normalization-required behavior remains unchanged.
 
 ## Strict PCM buffer dispatch
 
-`T70WaveRingCopy` is an optional CPU frontend consumer of the existing APIs,
+`MtkWaveRingCopy` is an optional CPU frontend consumer of the existing APIs,
 not an installed OS endpoint. A matching strict descriptor selects direct S16
 ring copying or the explicit Windows 24/32 conversion path; neither malformed
 formats nor S32 fall back to S16. The independently validated prepared snapshot
@@ -793,7 +793,7 @@ DMA mapping, cache synchronization, start sequence or playback readiness.
 
 ## Read-only mapped DL1 format comparison
 
-`T70AfeObserveMappedFormat` validates a numeric prepared snapshot, acquires an
+`MtkAfeObserveMappedFormat` validates a numeric prepared snapshot, acquires an
 existing mapping-owner lease, reads configuration register 0x4c once and releases
 the lease. Masks/shifts are the same stock-backed fields in AFE-FIELD-EVIDENCE.md
 and AfeFormatUpdate: mono bit 8, rate bits 27:24, HD bits 1:0, alignment bit 4.
@@ -812,7 +812,7 @@ they use a fake reader and do not validate real MMIO or WDK ABI.
 
 ## Read-only mapped DL1 base/end comparison
 
-`T70AfeObserveMappedAddress` uses the stock descriptor offsets documented in
+`MtkAfeObserveMappedAddress` uses the stock descriptor offsets documented in
 AFE-ADDRESS-EVIDENCE.md: base-low 0x54, end-low 0x64, base-high 0x50, end-high 0x60.
 Within one existing owner lease it reads them in that order, then compares each
 raw word to the corresponding validated prepared value. MatchMask bits 1/2/4/8
@@ -850,7 +850,10 @@ python3 Windows/MtkAudio/stage-audio-package.py \
 The destination must not already exist and must be outside the repository or
 in a git-ignored path (`Build/`). Staging checks the current production
 source/header set and hashes against the report, plus the linked image hash and
-bounded ARM64 PE/INF structure. Its standalone synthetic regression is
+bounded ARM64 PE/INF structure. The source INF is UTF-8; the staged
+`MtkAudio.inf` is the same text in UTF-16LE with a byte order mark, because
+Windows reads INF text outside ASCII (the FM endpoint's name) without the
+system code page only in UTF-16. Its standalone synthetic regression is
 `python3 Windows/MtkAudio/stage-audio-package-test.py`. This is not an official
 INF validator. Staging records hashes and explicit unvalidated/unsigned status; it does not generate a CAT or execute Windows tools.
 
@@ -858,8 +861,8 @@ On a Windows WDK host, after staging the exact INF/SYS pair, run the following
 with the installed official tools (replace the package path):
 
 ```bat
-InfVerif.exe /w /v C:\T70AudioPackage\MtkAudio.inf
-Inf2Cat.exe /driver:C:\T70AudioPackage /os:10_GE_ARM64 /verbose
+InfVerif.exe /w /v C:\MtkAudioPackage\MtkAudio.inf
+Inf2Cat.exe /driver:C:\MtkAudioPackage /os:10_GE_ARM64 /verbose
 ```
 
 `10_GE_ARM64` is the documented Windows 11 24H2 Arm64 target matching the
@@ -872,7 +875,7 @@ process before a normal production installation; possessing a generic signing
 certificate alone does not establish modern Windows kernel acceptance. No test
 mode, certificate trust or Secure Boot settings are changed by this project.
 
-Current builder result (2026-11-22): the documented official WDK 10.0.28000.2526/KMDF 1.35 compiled all 93 production translation units and linked `MtkAudio.sys`; no unresolved project symbols remained. `stage-audio-package.py` and its 5 package checks staged the unsigned, unvalidated pair at `/tmp/t70-audio-package-20261122-current/`. SHA-256: SYS `0a698fd06199e32e4548ac57592ac3b9405c5942939be2c8bd437d78253c02b9`; INF `3dbd76d2ac8f4c4363045b026dafbc693aa61070132fef0aaae3bae143564373`. The physical `AccessReady` gate still returns `STATUS_DEVICE_NOT_READY`; staging does not enable audio. The exact report is `Windows/Build/audio-wdk-components-current-20261122/report.json`.
+Current builder result (2026-11-22): the documented official WDK 10.0.28000.2526/KMDF 1.35 compiled all 93 production translation units and linked `MtkAudio.sys`; no unresolved project symbols remained. `stage-audio-package.py` and its 5 package checks staged the unsigned, unvalidated pair at `/tmp/woa-audio-package-20261122-current/`. SHA-256: SYS `0a698fd06199e32e4548ac57592ac3b9405c5942939be2c8bd437d78253c02b9`; INF `3dbd76d2ac8f4c4363045b026dafbc693aa61070132fef0aaae3bae143564373`. The physical `AccessReady` gate still returns `STATUS_DEVICE_NOT_READY`; staging does not enable audio. The exact report is `Windows/Build/audio-wdk-components-current-20261122/report.json`.
 
 Current tool availability: the official cached WDK contains `bin/.../x86/Inf2Cat.exe` (a managed PE, despite the directory name)
 and ARM64 `infverif.exe`; SDK contains Windows `signtool.exe`. The available
@@ -914,7 +917,7 @@ Official property and channel contracts:
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/ksproperty-audio-volumelevel
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ksmedia/ns-ksmedia-ksnodeproperty_audio_channel
 
-`T70AwKsVolumeSet/Get` now call the existing resource-owner volume operations,
+`AwKsVolumeSet/Get` now call the existing resource-owner volume operations,
 which bracket the actual SPB profile-volume/read paths with target Begin/End.
 SET reports attempted/completed channel masks and the underlying write/End
 results separately; its output is unchanged unless the selected operation fully
@@ -952,8 +955,8 @@ Official interface contracts:
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/basic-support-queries-for-audio-properties
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/exposing-multichannel-nodes
 
-`T70AudioEndpointOpenWithVolume` selects the bound topology constructor; the
-ordinary `T70AudioEndpointOpen` still selects the control-free constructor. The
+`MtkAudioEndpointOpenWithVolume` selects the bound topology constructor; the
+ordinary `MtkAudioEndpointOpen` still selects the control-free constructor. The
 optional node handles channel GET/SET and multichannel BasicSupport, including
 the KS TOPOLOGY request modifier. GET of channel -1 remains unsupported rather
 than inventing an aggregate of independently controlled amplifiers. The object
@@ -1021,7 +1024,7 @@ not a Windows load test or a hardware playback/PAUSE-position validation.
 
 ## Stock trigger correction: pause-position preservation remains unproved
 
-The actual T70 trigger accepts START and STOP/SUSPEND, not RESUME or
+The actual MT6789 trigger accepts START and STOP/SUSPEND, not RESUME or
 PAUSE_PUSH/RELEASE. The common helper's RESUME support is not the selected
 MT6789 ops entry. Stock capability flags also omit PAUSE and RESUME. See
 [the corrected source/binary evidence](AFE-DISABLE-EVIDENCE.md#normal-stop-contract-versus-windows-pause-follow-up).
@@ -1064,7 +1067,7 @@ route was unavailable; no new official WDK build is claimed.
 fails Start with Code 10, releases what was acquired, and records the stage):
 
 1. I2C resources: both `AFE0.AMPS` connections validated (no I/O).
-2. `T70AudioPlatformVerify` (`AudioPlatform.c`, `AudioPlatformMap.c`): maps the
+2. `MtkAudioPlatformVerify` (`AudioPlatform.c`, `AudioPlatformMap.c`): maps the
    SPM, INFRACFG_AO, TOPCKGEN, APMIXEDSYS and GPIO pages `PAGE_READONLY` and
    checks the state the stock drivers would have produced: audio MTCMOS on
    (`mtk-scpsys-mt6789.c`: PWR_STATUS/2ND bit 22, AUDIO_PWR_CON 0x358, SRAM
@@ -1075,7 +1078,7 @@ fails Start with Code 10, releases what was acquired, and records the stage):
    GPIO50/51/52 in I2S3 function 2 (`mt6789-pinctrl.dtsi` aud_gpio_i2s3_on).
    These blocks belong to MtkMali (SoC provider) and MtkGpio, and neither exposes
    audio writes, so nothing is written there. No AFE register is touched first.
-3. `T70AudioAmplifiersOpen` (`AudioAmplifiers.c`): framework parent, both
+3. `MtkAudioAmplifiersOpen` (`AudioAmplifiers.c`): framework parent, both
    Resource Hub targets, AW88261 ID check, optional `aw882xx_acf.bin` read
    from the driver package directory (as MtkConn reads its ROMs), register
    profile 0 applied to both amplifiers by `AwStart.c` (stock record loop and
@@ -1093,18 +1096,34 @@ before the existing DL1 memif/IRQ0 start. PAUSE/close reverse it. Board close
 runs the stock runtime-suspend sequence (bounded 20 ms DAC_MON poll) before the
 mapping is released.
 
+One stream at a time, any number per board start. The audio engine closes
+and reopens the render pin routinely (idle, format or device changes). When
+PortCls has released every exported object of a stream (the pin is closed),
+the runtime's worker thread, woken by that final release, stops and frees
+the stream: the stream's own close from whatever state it was left in (stock
+DL1 STOP under the IRQ executor, then the speaker path off, as at device
+stop), notification submission and service callbacks closed, the service-sink
+registrations removed, then the stream, its DMA channel and buffer released
+(`MtkWaveCyclicFactoryReclaim`). NewStream does the same first if the worker
+has not yet. A second pin while the first still holds any object is refused,
+as before. Release and NewStream are serialized by one runtime lock that the
+teardown paths also take; the render diagnostics drop their ring pointer
+before the buffer is freed. A failed release keeps the stream (and refuses new
+ones) and is retried by the worker, every 10 ms for the first 50 attempts,
+then every second; a pin closed in Dx is released on the return to D0.
+
 Power restore (Fast Startup/hibernate, 0.3.0.1): Start registers the runtime
 as the PortCls `IAdapterPowerManagement` (refusal sets bit 0x100 in the Started
 record value; Start still succeeds). Fast Startup and hibernate resume reset
 the SoC, so a D0 entered from D1-D3 re-runs, in the power path, only
-register-level work: the read-only `T70AudioPlatformVerify`, then the AFE
+register-level work: the read-only `MtkAudioPlatformVerify`, then the AFE
 `PowerOn` under the IRQ executor. If the domain/bus/bus-clock rules fail, the
-mapping's access gate (`T70_AFE_MAPPED_IO.AccessClosed`) makes every AFE
+mapping's access gate (`MTK_AFE_MAPPED_IO.AccessClosed`) makes every AFE
 register callback fail with DEVICE_NOT_READY before any access, until a later
 D0 passes; any failure refuses streams and the next stream attempt records
 stage 12 (platform) or 13 (AFE power-on). The amplifier profile (re-applied
 from the copy of `aw882xx_acf.bin` kept since Start, no file I/O) and the
-current stream's stopped DL1 registers (`T70WaveCyclicStream::RestoreDl1`) are
+current stream's stopped DL1 registers (`MtkWaveCyclicStream::RestoreDl1`) are
 restored by the next PAUSE->RUN, before the I2S3 clocks; no I2C, file or
 registry access happens inside the power IRP. Not hardware-tested.
 
@@ -1120,6 +1139,82 @@ blob and is not committed. It is optional (next section). With
 and uncomments the INF's two `;optional-acf` lines in the staged copy so the
 driver store receives it; without it the package is INF + SYS only.
 
+## Amplifier and I2S3 start state
+
+Both AW88261 are supplied from the battery rail and keep their registers
+across a warm restart, so Start cannot assume power-on defaults: an earlier
+OS session, driver or firmware may have left them powered, unmuted, with
+another profile or with registers outside profile 0 changed. Open therefore
+identifies both, then writes Awinic's soft reset (0x55aa to the ID register,
+as mainline `aw88261_dev_init` does before its first profile load), waits
+2 ms and requires the chip ID to read back before the profile or stop
+sequence. Restore (D0 after Fast Startup/hibernate) does the same. A reset
+that fails is recorded as stage 4 (amplifier identify) with detail
+`(AW start code << 24) | (register << 16) | value` (code 6 = ID never read
+back after the reset). On the AFE side, Start reads AFE_I2S_CON3 and the two
+PLAYBACK1_TO_I2S3 mixer registers before the AFE power-on and runs the
+SpeakerDisable sequence when I2S3_EN, I2S3_HD_EN or a mixer bit was left
+set. A DL1/IRQ0 left running still refuses the start (stage 10), since the
+IRQ domain must be exclusively ours.
+
+## Render diagnostics (MtkRenderDiag)
+
+The driver keeps one REG_BINARY value, `MtkRenderDiag`, under the speaker
+device's Device Parameters key, next to the `MtkStart*` start record and the
+`MtkStartAttempt` marker (both unchanged). Layout version 2 is 0x588 bytes,
+little-endian, documented in `AudioRenderDiag.h` and checked at compile time;
+it is version 1 (0x418 bytes) followed by the FM receive path. It is
+rewritten whole and flushed at PASSIVE_LEVEL only:
+
+| Reason | When |
+| --- | --- |
+| 1 Start | end of a successful Start |
+| 2 Run | after PAUSE->RUN, with both amplifiers read after power-up |
+| 3 Timer | while running: every 2 s until 20 s after RUN, then every 30 s |
+| 4 Stop | after leaving RUN, and on reaching STOP (or a failed transition to it) |
+| 5 Close | device stop/removal, or a start that failed after its runtime existed |
+| 6 NewStream | a failed NewStream |
+| 7 Release | a stream released after PortCls closed its pin, or a failed attempt (once per distinct status) |
+| 8 Fm | the FM capture reached RUN, stopped, or failed to start |
+| 9 FmTimer | while the FM capture runs: on the reason 3 schedule from its own RUN |
+
+The record counts the released streams (0x410) and keeps the state the last
+one was left in with the failed attempts (0x414); a failed release is the
+last error with where 0x400.
+
+The FM section (0x418, 16 DWORDs) holds its flags (opened, published,
+running, ASRC clock gate cleared by FM, pinned, notification refused,
+sealed), the open status, ms since its RUN, RUN/stop/start-failure/
+stop-failure counts, IRQ14 events, GetPosition calls and the last position,
+the ring and period sizes, and its last error (stage as in `MtkFmCaptureStage`,
+status, location, value). Two snapshots of 32 FM registers (AUDIO_TOP_CON0/1,
+AFE_DAC_CON0, VUL2, IRQ14, UL3 interconnect, CONNSYS I2S, ASRC, AFE_AGENT_ON)
+follow: just after its RUN (0x458) and latest (0x4f0), which is the runtime
+worker's timer read while it runs (VUL2_CUR read again 2 ms later) and its
+owner's read just before the memif stops once it stopped. The FM owner keeps
+the section under its own diagnostic spin lock; the runtime copies it under
+DiagLock without ever taking the FM owner's mutex.
+
+Run, Timer, Stop, NewStream and Release writes come from the runtime's worker thread;
+SetState only takes memory and register snapshots. Reads are bounded fixed
+lists (32 AFE registers through the IRQ executor, 16 AW88261 registers per
+amplifier under the amplifier lock); nothing is written to the hardware, and
+no stream, start or power result depends on a diagnostic read. AW88261
+SYSINT (0x02) clears on read.
+
+The record keeps what Start found before touching anything: the 32 AFE
+registers before the I2S3 path reset and AFE power-on, both amplifiers'
+registers before the soft reset, and per amplifier the registers that the
+reset changed. Flags 0x80 (an amplifier configuration register changed by the
+reset) and 0x100 (I2S3 path found on) show state left by an earlier session;
+the boot type itself is not observable from the driver, so these and the
+start time since boot stand in for it.
+
+Read it on the device with `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67AD" /s /v MtkRenderDiag`
+and decode the output (either version) with `Platforms/Teclast/t70proPkg/Tools/decode-audio-diag.py`
+(a file or `-` for stdin; `--hive SYSTEM` reads an offline hive with regipy;
+`--json` for machine output).
+
 ## Optional ACF (2026-11-26)
 
 Decision: register profile 0 is required for sound, so the file stays
@@ -1132,20 +1227,20 @@ optional rather than being replaced by defaults.
   powering the amplifier unless `fw_status == AW88261_DEV_FW_OK`.
 - Its DAI has no `hw_params`/`set_fmt` ops and the regmap has no defaults: after
   the 0x55aa soft reset, I2S mode, data width, rate and the input channel come
-  only from the profile's register bin. On T70 those differ per amplifier
+  only from the profile's register bin. On MT6789 those differ per amplifier
   (0x06 = 0x04e8 left / 0x08e8 right, 32-bit I2S; BOARD-AUDIO-ROUTE-EVIDENCE.md),
   as do the gain/boost records. No power-on register reference is in the repo.
-- The stock T70 `snd-soc-aw882xx.ko` is Awinic's vendor variant of the same
+- The stock MT6789 `snd-soc-aw882xx.ko` is Awinic's vendor variant of the same
   design (ACF parse/CRC at 0x5f88/0x781c, record loop at 0xf9a4); its
   no-firmware branch was not re-read for this change.
 
 Behaviour: without `aw882xx_acf.bin` in the driver directory,
-`T70AudioAmplifiersOpen` still identifies both amplifiers, applies only the
+`MtkAudioAmplifiersOpen` still identifies and soft-resets both amplifiers, applies only the
 stock stop sequence (mute, amppd, pwd; the end state of `aw88261_dev_init`)
-and returns success; `T70AudioAmplifiersPowerUp` then succeeds without I/O,
+and returns success; `MtkAudioAmplifiersPowerUp` then succeeds without I/O,
 so streams run (DL1, I2S3, IRQ0, positions) with silent speakers. Start
-records `T70StartStage=0`, `T70StartValue=1`. With the file, profile 0 is
-applied as before (`T70StartValue=0`). A present but invalid file, or any
+records `MtkStartStage=0`, `MtkStartValue=1`. With the file, profile 0 is
+applied as before (`MtkStartValue=0`). A present but invalid file, or any
 other open error, still fails Start at stage 5.
 
 Stock location: `vendor_a_firmware/` holds the vendor_a EROFS `/firmware`
@@ -1157,6 +1252,109 @@ kernel-reference `mindone/dts/mindone.dts`; multi-path `fw_path_para` in
 `drivers/base/firmware_loader/main.c`) or the ueventd user-helper fallback
 (`CONFIG_FW_LOADER_USER_HELPER=y`). Mainline requests `aw88261_acf.bin`
 instead, which is why the Linux DKMS path uses that name.
+
+## VUL12 capture DMA
+
+`AfeCapture.c` configures the disabled VUL12 capture engine for 48 kHz stereo
+S16. It checks the DMA geometry, preserves unrelated AFE fields, checks
+register readback and reads the active cursor with a bounded high/low/high
+snapshot. The capture owner must retain the DMA allocation through failures.
+
+## Built-in microphone
+
+The stock device tree has one analog ACC microphone on AIN0 with MICBIAS0
+at 1.9 V and the PGA at code 4 (24 dB) on both channels; the HAL records it
+as 48 kHz stereo S16 through UL1/VUL12 on IRQ13. The driver publishes it as
+`MtkTopologyMic` (one `KSNODETYPE_MICROPHONE` bridge pin with an integrated
+jack description) connected to the `MtkWaveIn` capture filter.
+
+- `CaptureUplink.c`: the stock codec and AFE uplink power-up and power-down
+  order (supplies, ADC, PGA, bias, MTKAIF TX, ADDA UL, UL1 mixer).
+- `CaptureMemif.c`, `AfeCapture.c`: VUL12 window, format, memif and IRQ13.
+- `CapturePmic.c`, `CaptureCodec.c`: the MT6366 codec registers through the
+  firmware PMIC broker's audio lease (v6), held only while a stream runs.
+- `CapturePins.c`: the MTKAIF pins must be in their stock state (firmware).
+- `CaptureMiniport.cpp`, `MicTopology.cpp`, `AudioCapture.cpp`: filters,
+  stream admission and the hardware owner. Power is on only between
+  PAUSE->RUN and RUN->PAUSE; pin close, adapter D3, removal and stop all
+  power down. A closed pin frees its buffer and reopens admission.
+
+A refusal (pins, lease, ports) leaves the speaker path running and is
+recorded as `MtkCaptureStage`, `MtkCaptureStatus`, `MtkCaptureLocation` and
+`MtkCaptureValue` under Device Parameters. `MtkCaptureAttempt` marks a
+microphone start or first capture that never returned; the next start
+retries it within the bounded budget of `AudioAttempt.h`, the same as the
+speaker's `MtkStartAttempt`.
+
+Run the capture core test from this directory:
+
+```sh
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -fno-sanitize-recover=all AfeGeometry.c AfeCapture.c AfeCaptureTest.c -o /tmp/woa-vul12-test
+/tmp/woa-vul12-test
+```
+
+### Speaker and microphone together
+
+The microphone borrows the speaker runtime's AFE mapping and interrupt; the
+two never hold each other's locks:
+
+- The runtime's order is StreamLock, then DiagOrder/DiagLock, then the IRQ
+  executor's mutex or AmpLock. The microphone owner's mutex comes before the
+  IRQ executor's mutex or the PMIC lease, never both at once. The executor
+  mutex is the only lock both sides take, as a leaf.
+- The runtime calls into the microphone only outside StreamLock and the
+  diagnostic locks: open at the end of Start, seal on surprise removal before
+  StreamLock, quiesce before and close after the StreamLock section of
+  Release. A stalled microphone start (PMIC lease) cannot delay NewStream,
+  SetState or the worker's reclaim, and a parked reclaim cannot delay a
+  microphone pin or the D3 callback.
+- Adapter D3 refuses streams (PlatformLost) before it stops the uplink, so a
+  microphone RUN racing the callback is either stopped by it or refused.
+- The microphone owner holds a reference on the runtime: after Release the
+  runtime stays allocated until PortCls releases an open capture pin, and the
+  withdrawn filter refuses new pins.
+- Records do not share names: `MtkStart*`, `MtkStartAttempt` and the
+  `MtkRenderDiag` binary belong to the speaker; `MtkCapture*` and
+  `MtkCaptureAttempt` to the microphone. Each marker covers only its own
+  start and first stream.
+
+## FM receiver
+
+The FM receiver's 32 kHz I2S enters the AFE on CONNSYS I2S and reaches
+UL3/VUL2 through the ASRC as 48 kHz stereo S16, on IRQ14. The driver
+publishes it as `MtkTopologyFm` (one `KSNODETYPE_FM_RX` bridge pin named
+"FM 라디오", integrated and always connected) connected to the `MtkWaveFm`
+capture filter. The receiver itself is powered and tuned by MtkFm.
+`FM-AUDIO-PATH.md` has the stock sources, register sequences and design.
+
+- `FmPath.c`: converter clock gate, VUL2 window and format, CONNSYS I2S and
+  ASRC, UL3 interconnect, IRQ14 and trigger, and their reverse.
+- `FmTopology.cpp`, `FmCapture.cpp`: the topology filter and the hardware
+  owner, on the microphone's `CaptureMiniport`. No PMIC, codec or GPIO.
+- `FmRecord.c`: `MtkFmCaptureStage`, `MtkFmCaptureStatus`,
+  `MtkFmCaptureLocation`, `MtkFmCaptureValue` and the `MtkFmCaptureAttempt`
+  marker. A refusal leaves the speaker and microphone running.
+
+IRQ14 is routed to the AP and serviced only while the FM stream runs;
+otherwise the ISR never claims it. A refused FM notification turns only
+IRQ14 off. The FM owner's mutex is a peer of the microphone's, never held
+with it or with the runtime's locks; under it only the IRQ executor and
+spin locks are taken. Its diagnostic section is in `MtkRenderDiag`
+version 2, copied under the FM owner's diagnostic spin lock only.
+
+### All three together
+
+`AudioDuplexTest` runs the real runtime, the real microphone and FM owners
+and the real AFE ISR on one adapter: render, microphone and FM pins opened,
+run and closed from separate threads in every order and concurrently, under
+an IRQ13/IRQ14 storm with spurious IRQ14, across D3/D0, with a refused IRQ14
+notification, a faulted ISR, a stalled PMIC lease, a parked reclaim and
+device release with capture pins open. It records every KMUTEX, spin lock,
+IRQ executor and PMIC acquisition and checks that the lock graph has no
+cycle, no edge between any two owners and no lock taken under a spin lock.
+`test-audio-config.py --linux-system-thread-sanitizer` builds every suite
+with ThreadSanitizer instead of AddressSanitizer.
 
 ## Build with Windows/Toolchain (2026-11-26)
 
@@ -1180,7 +1378,7 @@ python3 Windows/MtkAudio/build.py --output-dir Windows/Build/mtkaudio-20261126 \
   `wdfrequest.h` defines it without the fixed type, which clang rejects even
   with `-fms-compatibility` (WDK 10.0.28000 fixed `wdfrequest.h`). They only
   need the handle types, declared with the same `DECLARE_HANDLE`.
-- `WaveRtFormat.c` builds its GUIDs with `T70_KS_GUID` (`KsGuid.h`), which
+- `WaveRtFormat.c` builds its GUIDs with `MTK_KS_GUID` (`KsGuid.h`), which
   braces the WDK's flat `STATIC_KSDATAFORMAT_*` lists for `-Wmissing-braces`.
 - Libraries used (each supplies symbols): portcls, ntoskrnl, hal,
   volatileaccessk, bufferoverflowfastfailk, wdfdriverentry, wdfldr. No `ks.lib`,
@@ -1192,11 +1390,24 @@ the private WDK 10.0.28000 cache (KMDF 1.35 headers, 1.33 floor) and are not
 part of this build.
 
 Diagnosis without a debugger: `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\
-ACPI\HANA6793\0\Device Parameters"` shows `T70StartStage/Status/Location/Value`
-(encoding in `AudioDiagnostic.c`; stage 0 with status 0 means started).
+ACPI\HANA67AD\0\Device Parameters"` shows `MtkStartStage/Status/Location/Value`
+and `MtkStartTime` (encoding in `AudioDiagnostic.c`; stage 0 with status 0
+means started).
+
+Attempt markers (`AudioAttempt.h`): `MtkStartAttempt` and `MtkCaptureAttempt`
+(0x100 | stage) are flushed while a start, or the first stream of a boot,
+runs, and deleted when it returns. A marker found at the next start is
+recorded as stage `Interrupted` and is a bounded retry budget, never a
+permanent stop: a marker of another driver build starts at once; one of the
+same build is retried `MTK_AUDIO_ATTEMPT_RETRIES` times in a row, then one
+start is refused (`STATUS_DEVICE_NOT_READY`) and the marker cleared, so the
+following start begins a fresh budget. `MtkStartBuild`/`MtkCaptureBuild`
+hold the DriverVer of the driver that started last (one byte per field) and
+`MtkStartRetry`/`MtkCaptureRetry` the count.
 
 Host tests: `AudioPlatformTest` (every single-bit flip of every checked
 register, APLL rate bounds, read failures), `AfeBringupTest`, `AwStartTest`
 (exhaustive record transforms, power sequences, every failure point),
 `AudioHardwareTest` (real amplifier/platform/diagnostic code on fake OS edges),
+`AudioAttemptTest` (the attempt markers' retry budget on a registry model),
 plus the updated `WaveCyclicBoardTest` and `AudioDriverTest`.

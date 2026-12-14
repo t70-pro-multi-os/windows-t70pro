@@ -1,25 +1,26 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* DPMAIF v3 descriptor views from the T70 kernel reference. */
-#ifndef T70_DPMAIF_DESCRIPTOR_H
-#define T70_DPMAIF_DESCRIPTOR_H
+/* DPMAIF descriptor views from the tablet kernel reference. */
+#ifndef MTK_DPMAIF_DESCRIPTOR_H
+#define MTK_DPMAIF_DESCRIPTOR_H
 
 #include <stddef.h>
 #include <stdint.h>
 
 typedef enum {
-    T70DpmaifSuccess = 0,
-    T70DpmaifInvalidParameter,
-    T70DpmaifBufferSize,
-    T70DpmaifWrongType,
-    T70DpmaifSequenceError
-} T70_DPMAIF_STATUS;
+    MtkDpmaifSuccess = 0,
+    MtkDpmaifInvalidParameter,
+    MtkDpmaifBufferSize,
+    MtkDpmaifWrongType,
+    MtkDpmaifSequenceError,
+    MtkDpmaifNoData
+} MTK_DPMAIF_STATUS;
 
-#define T70_DPMAIF_DATA_PIT_BYTES 16U
-#define T70_DPMAIF_MESSAGE_PIT_BYTES 16U
-#define T70_DPMAIF_BAT_BYTES 8U
-#define T70_DPMAIF_TX_DATA_BYTES 8U
-#define T70_DPMAIF_TX_MESSAGE_BYTES 8U
-#define T70_DPMAIF_DMA_ADDRESS_LIMIT (UINT64_C(1) << 40)
+#define MTK_DPMAIF_DATA_PIT_BYTES 16U
+#define MTK_DPMAIF_MESSAGE_PIT_BYTES 16U
+#define MTK_DPMAIF_BAT_BYTES 8U
+#define MTK_DPMAIF_TX_DATA_BYTES 8U
+#define MTK_DPMAIF_TX_MESSAGE_BYTES 8U
+#define MTK_DPMAIF_DMA_ADDRESS_LIMIT (UINT64_C(1) << 40)
 
 typedef struct {
     uint8_t PacketType, Continuation, BufferType;
@@ -27,7 +28,7 @@ typedef struct {
     uint64_t DataAddress;
     uint8_t PitSequence, HighBufferId, Reserved2, Ignore, BufferInfo;
     uint8_t HeaderOffset, UlqDone, DlqDone;
-} T70_DPMAIF_DATA_PIT;
+} MTK_DPMAIF_DATA_PIT;
 
 typedef struct {
     uint8_t PacketType, Continuation, Checksum, Error, SourceQueue;
@@ -39,66 +40,90 @@ typedef struct {
     uint8_t Protocol, Reserved4, Hash, PitSequence, HighBufferId, Reserved5;
     uint8_t Ignore, Reserved6, MulticastRoute, Reserved7, IpChecksum;
     uint8_t UlqDone, DlqDone;
-} T70_DPMAIF_MESSAGE_PIT;
+} MTK_DPMAIF_MESSAGE_PIT;
 
 typedef struct {
     uint64_t BufferAddress;
     uint32_t Reserved;
-} T70_DPMAIF_BAT;
+} MTK_DPMAIF_BAT;
 
 typedef struct {
     uint8_t Type, Continuation, Reserved, AddressExtension;
     uint16_t DataLength;
     uint32_t AddressLow;
     uint64_t DataAddress;
-} T70_DPMAIF_TX_DATA;
+} MTK_DPMAIF_TX_DATA;
 
 typedef struct {
     uint8_t Type, Continuation;
     uint16_t Reserved0, PacketLength;
     uint16_t CountLow;
     uint8_t ChannelId, NetworkType, Reserved1, Ipv4Checksum, L4Checksum, Reserved2;
-} T70_DPMAIF_TX_MESSAGE;
+} MTK_DPMAIF_TX_MESSAGE;
 
 typedef enum {
-    T70DpmaifRxMessage = 1,
-    T70DpmaifRxData = 2
-} T70_DPMAIF_RX_KIND;
+    MtkDpmaifRxMessage = 1,
+    MtkDpmaifRxData = 2
+} MTK_DPMAIF_RX_KIND;
+
+typedef struct {
+    MTK_DPMAIF_RX_KIND Kind;
+    uint8_t Continuation;
+    union {
+        /* Fields unique to v3 are zero. BufferId and CombinedBufferId
+         * carry the same v1 BAT index for the common BAT lookup. */
+        MTK_DPMAIF_DATA_PIT Data;
+        struct {
+            uint8_t Checksum, Error, ChannelId, NetworkType, Flow, Command;
+            uint16_t CountLow;
+        } Message;
+    } Entry;
+} MTK_DPMAIF_V1_PIT;
+
+/* v1 dpmaifq_normal_pit / dpmaifq_msg_pit use a 12-byte stride. */
+MTK_DPMAIF_STATUS MtkDpmaifV1DecodePit(
+    const uint8_t *Entry, size_t Bytes, MTK_DPMAIF_V1_PIT *Pit);
+
+/* Snapshot the next entry without moving a cursor or returning DMA credit.
+ * Order the producer register read before reading the coherent table. */
+MTK_DPMAIF_STATUS MtkDpmaifV1PeekPit(
+    const volatile uint32_t *Table, size_t TableBytes, uint32_t Consumer,
+    uint32_t Producer, MTK_DPMAIF_V1_PIT *Pit);
 
 typedef struct {
     uint8_t HaveMessage, ChannelId, Checksum, DataPath;
     uint32_t PacketSegments, PacketBytes;
-} T70_DPMAIF_RX_STATE;
+} MTK_DPMAIF_RX_STATE;
 
 typedef struct {
     uint8_t Kind, HaveMessage, ChannelId, Checksum, DataPath, PacketComplete;
     uint32_t PacketSegments, PacketBytes;
-    T70_DPMAIF_DATA_PIT Data;
-    T70_DPMAIF_MESSAGE_PIT Message;
-} T70_DPMAIF_RX_EVENT;
+    MTK_DPMAIF_DATA_PIT Data;
+    MTK_DPMAIF_MESSAGE_PIT Message;
+} MTK_DPMAIF_RX_EVENT;
 
 /* Decode and encode the exact little-endian PIT/BAT/DRB fields from
  * ccci_hif_dpmaif_v3.h. Reserved fields are preserved by decode. Descriptor
  * encode validates required zero fields and commits output only on success. */
-T70_DPMAIF_STATUS T70DpmaifDecodeDataPit(const uint8_t *Entry, size_t Bytes,
-                                         T70_DPMAIF_DATA_PIT *Pit);
-T70_DPMAIF_STATUS T70DpmaifDecodeMessagePit(const uint8_t *Entry, size_t Bytes,
-                                            T70_DPMAIF_MESSAGE_PIT *Pit);
-T70_DPMAIF_STATUS T70DpmaifDecodeBat(const uint8_t *Entry, size_t Bytes,
-                                     T70_DPMAIF_BAT *Bat);
-T70_DPMAIF_STATUS T70DpmaifEncodeBat(const T70_DPMAIF_BAT *Bat,
+MTK_DPMAIF_STATUS MtkDpmaifDecodeDataPit(const uint8_t *Entry, size_t Bytes,
+                                         MTK_DPMAIF_DATA_PIT *Pit);
+MTK_DPMAIF_STATUS MtkDpmaifDecodeMessagePit(const uint8_t *Entry, size_t Bytes,
+                                            MTK_DPMAIF_MESSAGE_PIT *Pit);
+MTK_DPMAIF_STATUS MtkDpmaifDecodeBat(const uint8_t *Entry, size_t Bytes,
+                                     MTK_DPMAIF_BAT *Bat);
+MTK_DPMAIF_STATUS MtkDpmaifEncodeBat(const MTK_DPMAIF_BAT *Bat,
                                      uint8_t *Entry, size_t Bytes);
-T70_DPMAIF_STATUS T70DpmaifDecodeTxData(const uint8_t *Entry, size_t Bytes,
-                                        T70_DPMAIF_TX_DATA *Descriptor);
-T70_DPMAIF_STATUS T70DpmaifDecodeTxMessage(const uint8_t *Entry, size_t Bytes,
-                                           T70_DPMAIF_TX_MESSAGE *Descriptor);
-T70_DPMAIF_STATUS T70DpmaifEncodeTxData(const T70_DPMAIF_TX_DATA *Descriptor,
+MTK_DPMAIF_STATUS MtkDpmaifDecodeTxData(const uint8_t *Entry, size_t Bytes,
+                                        MTK_DPMAIF_TX_DATA *Descriptor);
+MTK_DPMAIF_STATUS MtkDpmaifDecodeTxMessage(const uint8_t *Entry, size_t Bytes,
+                                           MTK_DPMAIF_TX_MESSAGE *Descriptor);
+MTK_DPMAIF_STATUS MtkDpmaifEncodeTxData(const MTK_DPMAIF_TX_DATA *Descriptor,
                                         uint8_t *Entry, size_t Bytes);
-T70_DPMAIF_STATUS T70DpmaifEncodeTxMessage(const T70_DPMAIF_TX_MESSAGE *Descriptor,
+MTK_DPMAIF_STATUS MtkDpmaifEncodeTxMessage(const MTK_DPMAIF_TX_MESSAGE *Descriptor,
                                            uint8_t *Entry, size_t Bytes);
-T70_DPMAIF_STATUS T70DpmaifRxWalkInit(T70_DPMAIF_RX_STATE *State);
-T70_DPMAIF_STATUS T70DpmaifRxWalkStep(T70_DPMAIF_RX_STATE *State,
+MTK_DPMAIF_STATUS MtkDpmaifRxWalkInit(MTK_DPMAIF_RX_STATE *State);
+MTK_DPMAIF_STATUS MtkDpmaifRxWalkStep(MTK_DPMAIF_RX_STATE *State,
                                       const uint8_t *Entry, size_t Bytes,
-                                      T70_DPMAIF_RX_EVENT *Event);
+                                      MTK_DPMAIF_RX_EVENT *Event);
 
 #endif

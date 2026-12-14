@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_MAPPED_IO_H
-#define T70_AFE_MAPPED_IO_H
+#ifndef MTK_AFE_MAPPED_IO_H
+#define MTK_AFE_MAPPED_IO_H
 #include <ntddk.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -9,11 +9,11 @@ typedef struct {
  uint64_t PhysicalBase;
  volatile void *VirtualBase;
  size_t Length;
- /* Nonzero: the owner found the audio power domain/bus clocks unverified
-  * (adapter D0 after a power loss) and no register may be touched. Both
-  * callbacks then fail with STATUS_DEVICE_NOT_READY before any access. */
+ /* Nonzero while the adapter sleeps or the audio domain and bus clocks
+  * have not been verified after wake. Both callbacks fail with
+  * STATUS_DEVICE_NOT_READY before any register access. */
  volatile LONG AccessClosed;
-} T70_AFE_MAPPED_IO;
+} MTK_AFE_MAPPED_IO;
 /* Caller supplies an already valid resident Windows device mapping for exactly
  * AFE 0x11210000/0x2000. The numeric tuple cannot prove the mapping or ownership.
  * Context itself is ordinary resident memory, immutable and outside device
@@ -28,8 +28,8 @@ typedef struct {
  * error. Bounds are not a register-policy allowlist. Never use this to bypass
  * unresolved power/reset/IRQ semantics. Host tests substitute the primitives,
  * so they do not validate WDK ABI, Windows barriers or real MMIO. */
-int32_t T70AfeMappedRead32(void *Context,uint32_t Offset,uint32_t *Value);
-int32_t T70AfeMappedWrite32(void *Context,uint32_t Offset,uint32_t Value);
-/* Bind using { &CallerOwnedMapping, T70AfeMappedRead32, T70AfeMappedWrite32 }
- * as T70_AFE_FORMAT_IO. Binding alone performs no accesses. */
+int32_t MtkAfeMappedRead32(void *Context,uint32_t Offset,uint32_t *Value);
+int32_t MtkAfeMappedWrite32(void *Context,uint32_t Offset,uint32_t Value);
+/* Bind using { &CallerOwnedMapping, MtkAfeMappedRead32, MtkAfeMappedWrite32 }
+ * as MTK_AFE_FORMAT_IO. Binding alone performs no accesses. */
 #endif

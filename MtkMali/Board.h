@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_BOARD_H
-#define T70_MALI_BOARD_H
+#ifndef MTK_MALI_BOARD_H
+#define MTK_MALI_BOARD_H
 #include "Miniport.h"
 #include "Mfg.h"
 /* The PnP host supplies real resources associated with this same GPU stack.

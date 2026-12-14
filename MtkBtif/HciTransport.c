@@ -5,8 +5,12 @@
 // unchanged on STP channel zero. BTHX packet types are the H4 indicators.
 C_ASSERT(HciPacketCommand == 1 && HciPacketAclData == 2 && HciPacketEvent == 4);
 C_ASSERT(FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) == 5);
+// The BTHX contract requires HCI-bypass SCO with exactly one channel or the
+// stack does not load. Voice uses the controller's sideband CVSD path; HCI SCO
+// data is never carried on this transport. Idle and wake stay off until a BTIF
+// wake source is wired, so the stack never idles the child.
 static const BTHX_CAPABILITIES BthxCapabilities = {
-    T70_BT_MAX_ACL_BYTES, ScoSupportNone, 0, FALSE, FALSE
+    MTK_BT_MAX_ACL_BYTES, ScoSupportHCIBypass, 1, FALSE, FALSE
 };
 
 static USHORT BtHciHeaderBytes(UCHAR Type) {
@@ -25,27 +29,27 @@ static ULONG BtHciPacketBytes(UCHAR Type, const UCHAR *Packet, USHORT Header) {
     return Header + Length;
 }
 
-static NTSTATUS BtHciState(const T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch) {
+static NTSTATUS BtHciState(const MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch) {
     if (!Hci || !Epoch) return STATUS_INVALID_PARAMETER;
     if (!Hci->Link || !Hci->Btif || Hci->Epoch != Epoch) return STATUS_DEVICE_NOT_CONNECTED;
     if (Hci->Faulted || Hci->Link->Faulted || Hci->Btif->Faulted) return STATUS_DEVICE_DATA_ERROR;
     return STATUS_SUCCESS;
 }
 
-static void BtHciWipeReceive(T70_BT_HCI_TRANSPORT *Hci) {
+static void BtHciWipeReceive(MTK_BT_HCI_TRANSPORT *Hci) {
     RtlSecureZeroMemory(Hci->Receive, sizeof(Hci->Receive));
     RtlSecureZeroMemory(&Hci->Events, sizeof(Hci->Events));
     RtlSecureZeroMemory(&Hci->Acl, sizeof(Hci->Acl));
     Hci->Used = Hci->Expected = 0;
 }
 
-static NTSTATUS BtHciFault(T70_BT_HCI_TRANSPORT *Hci, NTSTATUS Status) {
+static NTSTATUS BtHciFault(MTK_BT_HCI_TRANSPORT *Hci, NTSTATUS Status) {
     Hci->Faulted = TRUE;
     BtHciWipeReceive(Hci);
     return Status;
 }
 
-NTSTATUS T70BtHciOpen(T70_BT_HCI_TRANSPORT *Hci, MTK_STP_FULL_LINK *Link,
+NTSTATUS MtkBtHciOpen(MTK_BT_HCI_TRANSPORT *Hci, MTK_STP_FULL_LINK *Link,
                           MTK_BTIF_CORE *Btif, PULONG Epoch) {
     if (!Hci || !Link || !Btif || !Epoch || !Link->Write) return STATUS_INVALID_PARAMETER;
     if (Hci->Link) return STATUS_DEVICE_BUSY;
@@ -61,27 +65,29 @@ NTSTATUS T70BtHciOpen(T70_BT_HCI_TRANSPORT *Hci, MTK_STP_FULL_LINK *Link,
 }
 
 
-NTSTATUS T70BtHciClose(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch) {
+NTSTATUS MtkBtHciClose(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch) {
     if (!Hci || !Epoch) return STATUS_INVALID_PARAMETER;
     if (Hci->Epoch != Epoch) return STATUS_DEVICE_NOT_CONNECTED;
     Hci->Link = NULL;
     Hci->Btif = NULL;
-    Hci->TxRemaining = Hci->PendingTxBytes = 0;
+    Hci->TxRemaining = Hci->PendingTxBytes = Hci->QueuedTxBytes = 0;
+    Hci->QueueIfBusy = FALSE;
+    RtlSecureZeroMemory(Hci->Transmit, sizeof(Hci->Transmit));
     BtHciWipeReceive(Hci);
     return STATUS_SUCCESS;
 }
 
-static T70_BT_HCI_QUEUE *BtHciQueue(T70_BT_HCI_TRANSPORT *Hci, UCHAR Type) {
+static MTK_BT_HCI_QUEUE *BtHciQueue(MTK_BT_HCI_TRANSPORT *Hci, UCHAR Type) {
     return Type == HciPacketEvent ? &Hci->Events : &Hci->Acl;
 }
 
-static BOOLEAN BtHciPublishPacket(T70_BT_HCI_TRANSPORT *Hci) {
-    T70_BT_HCI_QUEUE *Queue;
-    T70_BT_HCI_PACKET *Packet;
+static BOOLEAN BtHciPublishPacket(MTK_BT_HCI_TRANSPORT *Hci) {
+    MTK_BT_HCI_QUEUE *Queue;
+    MTK_BT_HCI_PACKET *Packet;
     if (!Hci->Expected || Hci->Used != Hci->Expected) return TRUE;
     Queue = BtHciQueue(Hci, Hci->Receive[0]);
-    if (Queue->Count == T70_BT_PENDING_PACKETS) return FALSE;
-    Packet = &Queue->Packets[(Queue->Head + Queue->Count) % T70_BT_PENDING_PACKETS];
+    if (Queue->Count == MTK_BT_PENDING_PACKETS) return FALSE;
+    Packet = &Queue->Packets[(Queue->Head + Queue->Count) % MTK_BT_PENDING_PACKETS];
     Packet->Length = Hci->Used - 1;
     RtlCopyMemory(Packet->Bytes, Hci->Receive + 1, Packet->Length);
     Queue->Count++;
@@ -90,7 +96,7 @@ static BOOLEAN BtHciPublishPacket(T70_BT_HCI_TRANSPORT *Hci) {
     return TRUE;
 }
 
-NTSTATUS T70BtHciReceive(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
+NTSTATUS MtkBtHciReceive(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
                         const MTK_STP_FRAME *Frame, PULONG Consumed) {
     NTSTATUS Status = BtHciState(Hci, Epoch);
     if (!Consumed) return STATUS_INVALID_PARAMETER;
@@ -98,7 +104,7 @@ NTSTATUS T70BtHciReceive(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
     if (Status != STATUS_SUCCESS) return Status;
     if (!Frame || Frame->Length > MTK_STP_RX_MAX || (!Frame->Data && Frame->Length))
         return STATUS_INVALID_PARAMETER;
-    if (Frame->Channel != T70_BT_STP_CHANNEL) return STATUS_NOT_SUPPORTED;
+    if (Frame->Channel != MTK_BT_STP_CHANNEL) return STATUS_NOT_SUPPORTED;
     if (!BtHciPublishPacket(Hci)) return STATUS_DEVICE_BUSY;
 
     while (*Consumed < Frame->Length) {
@@ -110,7 +116,7 @@ NTSTATUS T70BtHciReceive(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
         USHORT Header = BtHciHeaderBytes(Type);
         if (Hci->Used == Header + 1U) {
             ULONG PacketBytes = BtHciPacketBytes(Type, Hci->Receive + 1, Header);
-            if (PacketBytes > T70_BT_MAX_ACL_BYTES)
+            if (PacketBytes > MTK_BT_MAX_ACL_BYTES)
                 return BtHciFault(Hci, STATUS_DEVICE_DATA_ERROR);
             Hci->Expected = (USHORT)(PacketBytes + 1U);
         }
@@ -119,11 +125,11 @@ NTSTATUS T70BtHciReceive(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70BtHciRead(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, UCHAR Type,
+NTSTATUS MtkBtHciRead(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, UCHAR Type,
                      PBTHX_HCI_READ_WRITE_CONTEXT Output, SIZE_T OutputBytes,
                      SIZE_T *Returned) {
-    T70_BT_HCI_QUEUE *Queue;
-    T70_BT_HCI_PACKET *Packet;
+    MTK_BT_HCI_QUEUE *Queue;
+    MTK_BT_HCI_PACKET *Packet;
     SIZE_T Bytes;
     NTSTATUS Status = BtHciState(Hci, Epoch);
     if (!Returned || !Output || (Type != HciPacketAclData && Type != HciPacketEvent))
@@ -141,17 +147,29 @@ NTSTATUS T70BtHciRead(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, UCHAR Type,
     *Returned = Bytes;
     RtlSecureZeroMemory(Packet->Bytes, Packet->Length);
     Packet->Length = 0;
-    Queue->Head = (Queue->Head + 1U) % T70_BT_PENDING_PACKETS;
+    Queue->Head = (Queue->Head + 1U) % MTK_BT_PENDING_PACKETS;
     Queue->Count--;
     (void)BtHciPublishPacket(Hci);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70BtHciWrite(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
+static NTSTATUS PostHci(MTK_BT_HCI_TRANSPORT *Hci, ULONG Bytes)
+{
+    const ULONG Before = Hci->Btif->Count;
+    const MTK_STP_STATUS Sent = MtkStpFullTransmit(Hci->Link, MTK_BT_STP_CHANNEL, Hci->Transmit,
+                                                  Bytes + 1U, Hci->NowMs);
+    if (Sent == MtkStpFull) return STATUS_DEVICE_BUSY;
+    RtlSecureZeroMemory(Hci->Transmit, Bytes + 1U);
+    if (Sent != MtkStpOk) return BtHciFault(Hci, STATUS_IO_DEVICE_ERROR);
+    if (Hci->Btif->Count <= Before) return BtHciFault(Hci, STATUS_DATA_ERROR);
+    Hci->TxRemaining = Hci->Btif->Count;
+    Hci->PendingTxBytes = Bytes;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MtkBtHciWrite(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
                       const BTHX_HCI_READ_WRITE_CONTEXT *Input, SIZE_T InputBytes,
                       PULONG Written) {
-    MTK_STP_STATUS Sent;
-    ULONG Before;
     const SIZE_T Offset = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data);
     NTSTATUS Status = BtHciState(Hci, Epoch);
     if (!Written) return STATUS_INVALID_PARAMETER;
@@ -162,27 +180,37 @@ NTSTATUS T70BtHciWrite(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
     ULONG Bytes = Input->DataLen;
     USHORT Header = BtHciHeaderBytes(Type);
     if ((Type != HciPacketCommand && Type != HciPacketAclData) ||
-        Bytes < Header || Bytes > T70_BT_MAX_ACL_BYTES || InputBytes - Offset < Bytes ||
+        Bytes < Header || Bytes > MTK_BT_MAX_ACL_BYTES || InputBytes - Offset < Bytes ||
         BtHciPacketBytes(Type, Input->Data, Header) != Bytes)
         return STATUS_INVALID_PARAMETER;
 
+    if (Hci->QueuedTxBytes) return STATUS_DEVICE_BUSY;
     Hci->Transmit[0] = Type;
     RtlCopyMemory(Hci->Transmit + 1, Input->Data, Bytes);
-    Before = Hci->Btif->Count;
-    Sent = MtkStpFullTransmit(Hci->Link, T70_BT_STP_CHANNEL, Hci->Transmit,
-                              Bytes + 1U, Hci->NowMs);
-    RtlSecureZeroMemory(Hci->Transmit, Bytes + 1U);
-    if (Sent == MtkStpFull) return STATUS_DEVICE_BUSY;
-    if (Sent != MtkStpOk) return BtHciFault(Hci, STATUS_IO_DEVICE_ERROR);
-    if (Hci->Btif->Count < Before) return BtHciFault(Hci, STATUS_DATA_ERROR);
-    Hci->TxRemaining = Hci->Btif->Count;
-    if (!Hci->TxRemaining) return BtHciFault(Hci, STATUS_DATA_ERROR);
-    Hci->PendingTxBytes = Bytes;
-    *Written = Bytes;
-    return STATUS_SUCCESS;
+    Status = PostHci(Hci, Bytes);
+    if (Status == STATUS_DEVICE_BUSY) {
+        if (Hci->QueueIfBusy) {
+            Hci->QueuedTxBytes = Bytes;
+            Status = STATUS_SUCCESS;
+        } else {
+            RtlSecureZeroMemory(Hci->Transmit, Bytes + 1U);
+        }
+    }
+    if (Status == STATUS_SUCCESS) *Written = Bytes;
+    return Status;
 }
 
-static MTK_BTIF_CORE *BtHciBtif(const T70_BT_HCI_TRANSPORT *Hci) {
+NTSTATUS MtkBtHciPostQueued(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch)
+{
+    NTSTATUS Status = BtHciState(Hci, Epoch);
+    if (Status != STATUS_SUCCESS) return Status;
+    if (!Hci->QueuedTxBytes || Hci->TxRemaining) return STATUS_INVALID_DEVICE_STATE;
+    Status = PostHci(Hci, Hci->QueuedTxBytes);
+    if (Status != STATUS_DEVICE_BUSY) Hci->QueuedTxBytes = 0;
+    return Status;
+}
+
+static MTK_BTIF_CORE *BtHciBtif(const MTK_BT_HCI_TRANSPORT *Hci) {
     if (!Hci->Link || !Hci->Btif || !Hci->Link->Context ||
         Hci->Link->Context != Hci->Btif || Hci->Link->Write != MtkBtifFullStpWrite ||
         !Hci->Btif->Running || !Hci->Btif->Owned)
@@ -190,10 +218,9 @@ static MTK_BTIF_CORE *BtHciBtif(const T70_BT_HCI_TRANSPORT *Hci) {
     return Hci->Btif;
 }
 
-NTSTATUS T70BtBthxRequest(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
+NTSTATUS MtkBtBthxRequest(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
                          const void *Input, SIZE_T InputBytes,
-                         void *Output, SIZE_T OutputBytes, SIZE_T *Returned,
-                         BOOLEAN ScoBypassVerified) {
+                         void *Output, SIZE_T OutputBytes, SIZE_T *Returned) {
     NTSTATUS Status;
     MTK_BTIF_CORE *Btif;
     ULONG Written;
@@ -216,7 +243,6 @@ NTSTATUS T70BtBthxRequest(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
         return Version.Version == BTHX_DDI_VERSION_1 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
     case IOCTL_BTHX_QUERY_CAPABILITIES:
         if (!Output || OutputBytes < sizeof(BthxCapabilities)) return STATUS_BUFFER_TOO_SMALL;
-        if (BthxCapabilities.ScoSupport == ScoSupportHCIBypass && !ScoBypassVerified) return STATUS_NOT_SUPPORTED;
         RtlCopyMemory(Output, &BthxCapabilities, sizeof(BthxCapabilities));
         *Returned = sizeof(BthxCapabilities);
         return STATUS_SUCCESS;
@@ -234,14 +260,14 @@ NTSTATUS T70BtBthxRequest(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
         if (!Input || InputBytes < sizeof(Type)) return STATUS_BUFFER_TOO_SMALL;
         Type = *(const UCHAR *)Input;
         if (Type != HciPacketEvent && Type != HciPacketAclData) return STATUS_INVALID_PARAMETER;
-        Maximum = Type == HciPacketEvent ? 257U : T70_BT_MAX_ACL_BYTES;
+        Maximum = Type == HciPacketEvent ? 257U : MTK_BT_MAX_ACL_BYTES;
         if (!Output || OutputBytes < FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + Maximum)
             return STATUS_BUFFER_TOO_SMALL;
-        return T70BtHciRead(Hci, Epoch, Type, Output, OutputBytes, Returned);
+        return MtkBtHciRead(Hci, Epoch, Type, Output, OutputBytes, Returned);
     case IOCTL_BTHX_WRITE_HCI:
         if (!Output || OutputBytes < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
         if (Hci->TxRemaining) return STATUS_DEVICE_BUSY;
-        Status = T70BtHciWrite(Hci, Epoch, Input, InputBytes, &Written);
+        Status = MtkBtHciWrite(Hci, Epoch, Input, InputBytes, &Written);
         if (Status != STATUS_SUCCESS) return Status;
         // Completion waits until the accepted full-mode frame has left BTIF.
         return STATUS_PENDING;
@@ -250,7 +276,7 @@ NTSTATUS T70BtBthxRequest(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
     }
 }
 
-static NTSTATUS BtHciTransmitState(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, PULONG Written) {
+static NTSTATUS BtHciTransmitState(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, PULONG Written) {
     NTSTATUS Status;
     if (!Written) return STATUS_INVALID_PARAMETER;
     *Written = 0;
@@ -260,7 +286,7 @@ static NTSTATUS BtHciTransmitState(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, PULON
     return BtHciBtif(Hci) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
-static VOID BtHciTransmitted(T70_BT_HCI_TRANSPORT *Hci, ULONG Transmitted, PULONG Written) {
+static VOID BtHciTransmitted(MTK_BT_HCI_TRANSPORT *Hci, ULONG Transmitted, PULONG Written) {
     if (Hci->TxRemaining && Transmitted >= Hci->TxRemaining) {
         *Written = Hci->PendingTxBytes;
         Hci->TxRemaining = Hci->PendingTxBytes = 0;
@@ -269,7 +295,7 @@ static VOID BtHciTransmitted(T70_BT_HCI_TRANSPORT *Hci, ULONG Transmitted, PULON
     }
 }
 
-NTSTATUS T70BtBthxService(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
+NTSTATUS MtkBtBthxService(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
                          UCHAR *Rx, ULONG Capacity, MTK_BTIF_SERVICE *Service, PULONG Written) {
     MTK_BTIF_STATUS Result;
     NTSTATUS Status = BtHciTransmitState(Hci, Epoch, Written);
@@ -284,7 +310,7 @@ NTSTATUS T70BtBthxService(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70BtBthxAccount(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Transmitted,
+NTSTATUS MtkBtBthxAccount(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Transmitted,
                          PULONG Written) {
     NTSTATUS Status = BtHciTransmitState(Hci, Epoch, Written);
     if (Status != STATUS_SUCCESS) return Status;
@@ -292,9 +318,14 @@ NTSTATUS T70BtBthxAccount(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Transmit
     return STATUS_SUCCESS;
 }
 
-BOOLEAN T70BtBthxCancelWrite(T70_BT_HCI_TRANSPORT *Hci, ULONG Epoch) {
-    if (!Hci || !Hci->Link || Hci->Epoch != Epoch || !Hci->PendingTxBytes)
-        return FALSE;
+BOOLEAN MtkBtBthxCancelWrite(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch) {
+    if (!Hci || !Hci->Link || Hci->Epoch != Epoch) return FALSE;
+    if (Hci->QueuedTxBytes) {
+        RtlSecureZeroMemory(Hci->Transmit, Hci->QueuedTxBytes + 1U);
+        Hci->QueuedTxBytes = 0;
+        return TRUE;
+    }
+    if (!Hci->PendingTxBytes) return FALSE;
     Hci->PendingTxBytes = 0;
     return TRUE;
 }

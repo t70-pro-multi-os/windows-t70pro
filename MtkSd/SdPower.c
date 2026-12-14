@@ -7,6 +7,11 @@
 #define SD_POWER_JOB_100NS 400000ULL
 #define SD_POWER_SETTLE_100NS 200000ULL
 #define SD_VMCH_VOLTAGE 0x1E48U
+#define SD_PRM_CONTENDED_PAUSE_100NS 10000LL
+#define SD_PRM_CONTENDED_LIMIT_100NS 500000ULL
+#ifndef STATUS_PRM_MODULE_ALREADY_LOCKED
+#define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)
+#endif
 
 C_ASSERT(sizeof(MTK_PMIC_BROKER_REQUEST) == 64);
 
@@ -14,6 +19,11 @@ typedef struct {
     ULONGLONG Start;
     ULONG Calls;
 } SD_POWER_POLL;
+
+typedef struct {
+    ULONGLONG Since;
+    BOOLEAN Started;
+} SD_PRM_CONTENTION;
 
 static const GUID SdPowerHandler = MTK_PMIC_PRM_HANDLER_GUID;
 
@@ -30,6 +40,52 @@ SdExactStatus(NTSTATUS Status)
     return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
 }
 
+/*
+ * Two PRM statuses say the call did not run. The kernel returns
+ * STATUS_PRM_INTERFACE_INACCESSIBLE until it opens the PRM interface, which
+ * it does once, after IoInitSystem; IoInitSystem waits for every START, this
+ * host's included, so waiting for it here cannot succeed. prm.sys returns
+ * STATUS_PRM_CONCURRENT_OPERATION when another caller is inside the module:
+ * it tries the module lock once, at DISPATCH_LEVEL. Neither faults the slot.
+ * A session call (LockModule, QueryHandler, UnlockModule) that meets the
+ * second is made again after 1 ms at PASSIVE_LEVEL, for up to 50 ms; then,
+ * or above PASSIVE_LEVEL, it is busy. An invocation that meets it is a wire
+ * Busy (SdCall).
+ */
+static BOOLEAN
+SdPrmIsBusy(NTSTATUS Status)
+{
+    return Status == STATUS_PRM_CONCURRENT_OPERATION ||
+           Status == STATUS_PRM_MODULE_ALREADY_LOCKED;
+}
+
+static BOOLEAN
+SdPrmContended(SD_PRM_CONTENTION *Contention, NTSTATUS Status)
+{
+    if (!SdPrmIsBusy(Status) || KeGetCurrentIrql() > APC_LEVEL) {
+        return FALSE;
+    }
+    ULONGLONG Now = SdNow();
+    if (!Contention->Started) {
+        Contention->Started = TRUE;
+        Contention->Since = Now;
+    }
+    if (Now < Contention->Since || Now - Contention->Since >= SD_PRM_CONTENDED_LIMIT_100NS) {
+        return FALSE;
+    }
+    LARGE_INTEGER Delay;
+    Delay.QuadPart = -SD_PRM_CONTENDED_PAUSE_100NS;
+    return KeDelayExecutionThread(KernelMode, FALSE, &Delay) == STATUS_SUCCESS;
+}
+
+/* A session call's result; STATUS_PRM_INTERFACE_INACCESSIBLE stays for
+ * MtkSdPowerSet, which then keeps the firmware rails. */
+static NTSTATUS
+SdPrmStatus(NTSTATUS Status)
+{
+    return SdPrmIsBusy(Status) ? STATUS_DEVICE_BUSY : SdExactStatus(Status);
+}
+
 static BOOLEAN
 SdKnownRail(ULONG Address)
 {
@@ -37,7 +93,8 @@ SdKnownRail(ULONG Address)
            Address == 0x1CD8U || Address == 0x1CC4U;
 }
 
-/* Only a validated wire Busy proves that the input had no side effects. */
+/* Only a validated wire Busy, or an invocation that did not run, proves that
+   the input had no side effects. */
 static NTSTATUS
 SdCall(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, USHORT Operation,
        ULONGLONG Generation, MTK_PMIC_BROKER_REQUEST *Request)
@@ -52,6 +109,13 @@ SdCall(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, USHORT Operation,
         Request->Generation = Generation;
         ++Poll->Calls;
         NTSTATUS Status = Power->Interface.InvokeHandler(&Guid, Request, 0, &EfiStatus);
+        if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
+            return Status;
+        }
+        if (SdPrmIsBusy(Status)) {
+            KeStallExecutionProcessor(SD_POWER_POLL_US);
+            continue;
+        }
         if (Status != STATUS_SUCCESS || EfiStatus) {
             return STATUS_IO_DEVICE_ERROR;
         }
@@ -80,12 +144,24 @@ SdOpen(MTK_SD_POWER *Power)
 {
     GUID Guid = SdPowerHandler;
     BOOLEAN Found = FALSE;
-    NTSTATUS Status = SdExactStatus(Power->Interface.LockModule(&Guid));
-    if (Status != STATUS_SUCCESS) {
-        return Status;
+    SD_PRM_CONTENTION Contention = {0};
+    NTSTATUS Status;
+    /* A lock whose unlock did not run is still this context's: use it. */
+    if (!Power->ModuleLocked) {
+        do {
+            Status = Power->Interface.LockModule(&Guid);
+        } while (SdPrmContended(&Contention, Status));
+        Status = SdPrmStatus(Status);
+        if (Status != STATUS_SUCCESS) {
+            return Status;
+        }
+        Power->ModuleLocked = TRUE;
     }
-    Power->ModuleLocked = TRUE;
-    Status = SdExactStatus(Power->Interface.QueryHandler(&Guid, &Found));
+    Contention.Started = FALSE;
+    do {
+        Status = Power->Interface.QueryHandler(&Guid, &Found);
+    } while (SdPrmContended(&Contention, Status));
+    Status = SdPrmStatus(Status);
     if (Status != STATUS_SUCCESS || Found != TRUE) {
         return Status == STATUS_SUCCESS ? STATUS_NOT_SUPPORTED : Status;
     }
@@ -107,11 +183,24 @@ SdOpen(MTK_SD_POWER *Power)
     return STATUS_SUCCESS;
 }
 
+/* An unlock that did not run leaves the module locked and the slot usable:
+   the next call uses the lock, or closes it again. */
 static NTSTATUS
 SdClose(MTK_SD_POWER *Power)
 {
     GUID Guid = SdPowerHandler;
-    NTSTATUS Status = SdExactStatus(Power->Interface.UnlockModule(&Guid));
+    SD_PRM_CONTENTION Contention = {0};
+    NTSTATUS Status;
+    do {
+        Status = Power->Interface.UnlockModule(&Guid);
+    } while (SdPrmContended(&Contention, Status));
+    if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (SdPrmIsBusy(Status)) {
+        return STATUS_DEVICE_BUSY;
+    }
+    Status = SdExactStatus(Status);
     if (Status == STATUS_SUCCESS) {
         Power->ModuleLocked = FALSE;
     } else {
@@ -127,7 +216,8 @@ SdRunJob(MTK_SD_POWER *Power, BOOLEAN Enable)
     MTK_PMIC_BROKER_REQUEST Request;
     USHORT Operation = Enable ? MtkPmicBrokerAcquireSdPower : MtkPmicBrokerReleaseSdPower;
     NTSTATUS Status = SdCall(Power, &Poll, Operation, Power->Lease, &Request);
-    if (Status == STATUS_DEVICE_BUSY) {
+    if (Status == STATUS_DEVICE_BUSY || Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
+        /* Not run: nothing was accepted. */
         return Status;
     }
     if (Status != STATUS_SUCCESS) {
@@ -206,7 +296,48 @@ Uncertain:
     /* An accepted job may still own WACS. Leave its module pinned and avoid
        replaying any operation after losing its response or deadline. */
     Power->Faulted = TRUE;
-    return Status == STATUS_DEVICE_BUSY ? STATUS_IO_TIMEOUT : Status;
+    return Status == STATUS_DEVICE_BUSY ? STATUS_IO_TIMEOUT :
+           Status == STATUS_PRM_INTERFACE_INACCESSIBLE ? STATUS_IO_DEVICE_ERROR : Status;
+}
+
+/*
+ * No lease held: power-on, or the first power operation since firmware rails
+ * were adopted. The broker takes rails it finds on and, at release, restores
+ * what it found, so an off after adoption leaves the firmware rails on.
+ * When nothing ran (PRM not open, or, with firmware rails in use, only
+ * refusals), the firmware rails stay in use: on is reported at once and the
+ * card's answers to sdport's next commands show whether it has power; off is
+ * deferred to the first operation with PRM open.
+ */
+static NTSTATUS
+SdNoLease(MTK_SD_POWER *Power, BOOLEAN Enable)
+{
+    MTK_SD_FIRMWARE_POWER Firmware = Power->Firmware;
+    NTSTATUS Status = SdOpen(Power);
+    if (Status == STATUS_SUCCESS) {
+        Status = SdRunJob(Power, TRUE);
+    }
+    if (Status == STATUS_SUCCESS) {
+        Power->Firmware = MtkSdFirmwareNone;
+        Power->Event = Firmware == MtkSdFirmwareNone ? MtkSdPowerLeased : MtkSdPowerAdoptionLeased;
+        if (!Enable) {
+            Status = SdRunJob(Power, FALSE);
+            if (Status == STATUS_SUCCESS) {
+                Power->Event = MtkSdPowerAdoptionReleased;
+            }
+        }
+        return Status;
+    }
+    if (Power->Faulted || Power->Lease ||
+        (Status != STATUS_PRM_INTERFACE_INACCESSIBLE &&
+         (Status != STATUS_DEVICE_BUSY || Firmware == MtkSdFirmwareNone))) {
+        return Status;
+    }
+    Power->Cause = Status;
+    Power->Firmware = Enable ? MtkSdFirmwareOn : MtkSdFirmwareOffDeferred;
+    Power->Settled = Enable;
+    Power->Event = Enable ? MtkSdPowerAdopted : MtkSdPowerOffDeferred;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -238,6 +369,9 @@ SdWaitSettled(MTK_SD_POWER *Power)
 NTSTATUS
 MtkSdPowerInitialize(MTK_SD_POWER *Power)
 {
+    /* PASSIVE_LEVEL only: ExGetPrmInterface bugchecks (0x121) at any other
+       IRQL. It succeeds before the PRM interface opens; the calls through
+       the interface report that. */
     if (!Power || KeGetCurrentIrql() != PASSIVE_LEVEL || Power->Interface.Version) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -263,26 +397,40 @@ MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable)
     if (InterlockedCompareExchange(&Power->Busy, 1, 0)) {
         return STATUS_DEVICE_BUSY;
     }
+    BOOLEAN WasFaulted = Power->Faulted;
     NTSTATUS Status = STATUS_SUCCESS;
-    if (Power->Faulted) {
+    Power->Event = MtkSdPowerNoChange;
+    Power->Cause = STATUS_SUCCESS;
+    if (WasFaulted) {
         Status = STATUS_DEVICE_NOT_READY;
-    } else if (Enable && !Power->Lease) {
-        Status = SdOpen(Power);
-        if (Status == STATUS_SUCCESS) {
-            Status = SdRunJob(Power, TRUE);
+    } else if (Power->Lease) {
+        if (!Enable) {
+            Status = SdOpen(Power);
+            if (Status == STATUS_SUCCESS) {
+                Power->Settled = FALSE;
+                Status = SdRunJob(Power, FALSE);
+                if (Status == STATUS_SUCCESS) {
+                    Power->Event = MtkSdPowerReleased;
+                }
+            }
         }
-    } else if (!Enable && Power->Lease) {
-        Power->Settled = FALSE;
-        Status = SdRunJob(Power, FALSE);
+    } else if (Enable || Power->Firmware != MtkSdFirmwareNone) {
+        Status = SdNoLease(Power, Enable);
     }
-    if (!Power->Lease && Power->ModuleLocked && !Power->Faulted) {
+    /* Always release the shared PRM module lock after each power call (unless
+     * already faulted before entry) so sibling drivers in MtkUfsPrm.dll
+     * (MtkBattery, MtkUfsPower) are never starved by an active SD lease. */
+    if (!WasFaulted && Power->ModuleLocked) {
         NTSTATUS CloseStatus = SdClose(Power);
-        if (CloseStatus != STATUS_SUCCESS) {
+        if (Status == STATUS_SUCCESS && CloseStatus != STATUS_SUCCESS && Power->Faulted) {
             Status = CloseStatus;
         }
     }
     if (Status == STATUS_SUCCESS && Enable && !Power->Settled) {
         Status = SdWaitSettled(Power);
+    }
+    if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
+        Status = STATUS_DEVICE_NOT_READY;
     }
     InterlockedExchange(&Power->Busy, 0);
     return Status;

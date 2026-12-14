@@ -50,14 +50,14 @@ typedef struct UMD_STATE {
 typedef struct UMD_SHADER {
     struct UMD_SHADER *Next;
     uint64_t Id;
-    struct t70_shader_token_request Source;
+    struct mtk_shader_token_request Source;
 } UMD_SHADER;
 typedef struct UMD_PROGRAM {
     struct UMD_PROGRAM *Next;
     uint64_t Id;
     UINT Live,NeedsIdle,Pending;
-    struct t70_shader_pipeline Compiled;
-    struct t70_shader Preload; /* optional internal framebuffer-load fragment program */
+    struct mtk_shader_pipeline Compiled;
+    struct mtk_shader Preload; /* optional internal framebuffer-load fragment program */
     UMD_BO Bo[4]; /* VS, PS, immutable program descriptors, optional preload RX code */
 } UMD_PROGRAM;
 typedef struct UMD_PENDING {
@@ -120,7 +120,7 @@ typedef struct {
 #define UMD_DRAW_SCRATCH_BYTES ((UMD_DRAW_PRELOAD_FAU_OFFSET+2048u+4095u)&~4095u)
 _Static_assert(sizeof(MALI_ALLOCATION_DESC)==40,"shared allocation ABI");
 _Static_assert(sizeof(MALI_UMD_PROGRAM)==104,"uploaded program view ABI");
-_Static_assert(sizeof(struct t70_shader_fb_preload_sysvals)==8,"preload inclusive bbox ABI");
+_Static_assert(sizeof(struct mtk_shader_fb_preload_sysvals)==8,"preload inclusive bbox ABI");
 _Static_assert(sizeof(UMD_TOKEN)==16,"runtime private resource/view/shader storage");
 _Static_assert(D3D10_SB_OPCODE_DCL_INPUT==0x5f && D3D10_SB_OPCODE_DCL_OUTPUT_SIV==0x67 &&
     D3D10_SB_OPCODE_CUSTOMDATA==0x35,"DDI declaration opcodes used by CPU compiler");
@@ -283,8 +283,8 @@ static HRESULT UmdReap(UMD_DEVICE *D) {
         HRESULT H=S_OK;
         for(UINT I=0;I<4;I++){H=UmdDisposeBo(D,&P->Bo[I]);if(FAILED(H))break;}
         if(FAILED(H)){Result=H;ProgramLink=&P->Next;continue;}
-        t70_shader_free(&P->Preload);
-        t70_shader_free_pipeline(&P->Compiled);
+        mtk_shader_free(&P->Preload);
+        mtk_shader_free_pipeline(&P->Compiled);
         *ProgramLink=P->Next;--D->ProgramCount;UmdFree(P);
     }
     return Result;
@@ -691,39 +691,39 @@ static VOID APIENTRY UmdSetRenderTargets(D3D10DDI_HDEVICE H,const D3D10DDI_HREND
     LeaveCriticalSection(&D->Gate);UmdError(D,R);
 }
 static int UmdShaderIo(const UMD_SHADER *V,const UMD_SHADER *P) {
-    if(!V || !P || V->Source.stage!=T70_SHADER_VERTEX || P->Source.stage!=T70_SHADER_PIXEL ||
+    if(!V || !P || V->Source.stage!=MTK_SHADER_VERTEX || P->Source.stage!=MTK_SHADER_PIXEL ||
        V->Source.input_count!=1 || V->Source.output_count!=1 || P->Source.input_count!=0 || P->Source.output_count!=1 ||
        !V->Source.inputs || !V->Source.outputs || !P->Source.outputs)return 0;
-    const struct t70_shader_signature_entry *VI=V->Source.inputs,*VO=V->Source.outputs,*PO=P->Source.outputs;
+    const struct mtk_shader_signature_entry *VI=V->Source.inputs,*VO=V->Source.outputs,*PO=P->Source.outputs;
     return VI[0].system_value==D3D10_SB_NAME_VERTEX_ID && VI[0].register_index==0 && VI[0].mask==1 &&
        VO[0].system_value==D3D10_SB_NAME_POSITION && VO[0].register_index==0 && VO[0].mask==15 &&
        PO[0].system_value==D3D10_SB_NAME_UNDEFINED && PO[0].register_index==0 && PO[0].mask==15;
 }
-static int UmdFauConst(const struct t70_shader *S,UINT Index) {
+static int UmdFauConst(const struct mtk_shader *S,UINT Index) {
     return (S->fau_const_mask[Index>>5]>>(Index&31u))&1u;
 }
 static HRESULT UmdShaderResult(int Status);
 static HRESULT UmdUploadSelected(UMD_DEVICE *D,
-    const struct t70_shader_io_types *Types,struct t70_shader *Preload,MALI_UMD_PROGRAM *Out);
-static int UmdDrawPreload(const struct t70_shader *P) {
-    if(!P || !P->binary || P->stage!=T70_SHADER_PIXEL || P->arch!=9 ||
+    const struct mtk_shader_io_types *Types,struct mtk_shader *Preload,MALI_UMD_PROGRAM *Out);
+static int UmdDrawPreload(const struct mtk_shader *P) {
+    if(!P || !P->binary || P->stage!=MTK_SHADER_PIXEL || P->arch!=9 ||
        P->tls_size || P->wls_size || P->attributes_read || P->attribute_count ||
        P->varying_count || P->varying_stride || P->cb_mask ||
-       (P->flags&~(T70_SHADER_FLAG_FTZ32|T70_SHADER_FLAG_FTZ16)) ||
-       P->fau_reserved!=T70_SHADER_FB_PRELOAD_FAU_WORDS ||
-       P->fau_count<T70_SHADER_FB_PRELOAD_FAU_WORDS || P->fau_count>128)return 0;
-    for(UINT I=T70_SHADER_FB_PRELOAD_FAU_WORDS;I<P->fau_count;I++)if(!UmdFauConst(P,I))return 0;
+       (P->flags&~(MTK_SHADER_FLAG_FTZ32|MTK_SHADER_FLAG_FTZ16)) ||
+       P->fau_reserved!=MTK_SHADER_FB_PRELOAD_FAU_WORDS ||
+       P->fau_count<MTK_SHADER_FB_PRELOAD_FAU_WORDS || P->fau_count>128)return 0;
+    for(UINT I=MTK_SHADER_FB_PRELOAD_FAU_WORDS;I<P->fau_count;I++)if(!UmdFauConst(P,I))return 0;
     return 1;
 }
 static int UmdDrawShader(const MALI_UMD_PROGRAM *P) {
     if(!P || !P->Compiled)return 0;
-    const struct t70_shader *V=&P->Compiled->vertex,*F=&P->Compiled->pixel;
+    const struct mtk_shader *V=&P->Compiled->vertex,*F=&P->Compiled->pixel;
     if(V->tls_size || V->wls_size || F->tls_size || F->wls_size || V->attributes_read || V->attribute_count ||
        V->varying_count || V->varying_stride || F->varying_count || F->varying_stride || V->cb_mask || F->cb_mask ||
        V->sampler_mask || F->sampler_mask || V->texture_mask[0] || V->texture_mask[1] || V->texture_mask[2] || V->texture_mask[3] ||
        F->texture_mask[0] || F->texture_mask[1] || F->texture_mask[2] || F->texture_mask[3] ||
-       (V->flags&~(T70_SHADER_FLAG_IDVS|T70_SHADER_FLAG_FTZ32|T70_SHADER_FLAG_FTZ16)) ||
-       (F->flags&~(T70_SHADER_FLAG_FTZ32|T70_SHADER_FLAG_FTZ16)) || !(V->flags&T70_SHADER_FLAG_IDVS) ||
+       (V->flags&~(MTK_SHADER_FLAG_IDVS|MTK_SHADER_FLAG_FTZ32|MTK_SHADER_FLAG_FTZ16)) ||
+       (F->flags&~(MTK_SHADER_FLAG_FTZ32|MTK_SHADER_FLAG_FTZ16)) || !(V->flags&MTK_SHADER_FLAG_IDVS) ||
        V->fau_reserved!=12 || V->fau_count<12 || V->fau_count>128 || V->fau_count<V->fau_reserved ||
        F->fau_reserved || F->fau_count>128)return 0;
     for(UINT I=12;I<V->fau_count;I++)if(!UmdFauConst(V,I))return 0;
@@ -742,7 +742,7 @@ static UINT UmdFloatBits(FLOAT Value) {UINT Bits;CopyMemory(&Bits,&Value,sizeof(
 static VOID APIENTRY UmdDraw(D3D10DDI_HDEVICE H,UINT VertexCount,UINT StartVertex) {
     UMD_DEVICE *D=UmdDevice(H);if(!D)return;EnterCriticalSection(&D->Gate);HRESULT R=UmdActive(D);
     MALI_UMD_PROGRAM Program={0};UMD_RESOURCE *Scratch=0;
-    struct t70_shader *Preload=0;UMD_PROGRAM *Uploaded=0;UINT Borrowed=0;
+    struct mtk_shader *Preload=0;UMD_PROGRAM *Uploaded=0;UINT Borrowed=0;
     if(FAILED(R))goto Done;
     if(!VertexCount)goto Done;
     if(VertexCount<3 || VertexCount%3 || StartVertex>INT32_MAX || StartVertex>UINT_MAX-VertexCount || D->DrawInvalidMask ||
@@ -771,14 +771,14 @@ static VOID APIENTRY UmdDraw(D3D10DDI_HDEVICE H,UINT VertexCount,UINT StartVerte
        D->DrawPixel==D->PixelShader->Id && D->DrawFormat==Target->Format) {
         Program=D->DrawProgram;Borrowed=1;
     } else {
-        struct t70_shader_io_types Types={0};
-        struct t70_shader_fb_preload_request PreloadRequest={T70_SHADER_ABI,T70_SHADER_GPU_ID,
-            Target->Format==DXGI_FORMAT_R8G8B8A8_UNORM?T70_SHADER_FB_RGBA8_UNORM:
-            Target->Format==DXGI_FORMAT_B8G8R8A8_UNORM?T70_SHADER_FB_BGRA8_UNORM:T70_SHADER_FB_BGRX8_UNORM,1,1,0};
+        struct mtk_shader_io_types Types={0};
+        struct mtk_shader_fb_preload_request PreloadRequest={MTK_SHADER_ABI,MTK_SHADER_GPU_ID,
+            Target->Format==DXGI_FORMAT_R8G8B8A8_UNORM?MTK_SHADER_FB_RGBA8_UNORM:
+            Target->Format==DXGI_FORMAT_B8G8R8A8_UNORM?MTK_SHADER_FB_BGRA8_UNORM:MTK_SHADER_FB_BGRX8_UNORM,1,1,0};
         /* Shader metadata includes fixed FAU/varying arrays. Keep it off the
            callback stack; the program consumes its output after linking. */
         Preload=UmdNew(sizeof(*Preload));if(!Preload){R=E_OUTOFMEMORY;goto Done;}
-        R=UmdShaderResult(t70_shader_compile_framebuffer_preload(&PreloadRequest,Preload,0,0));
+        R=UmdShaderResult(mtk_shader_compile_framebuffer_preload(&PreloadRequest,Preload,0,0));
         if(FAILED(R))goto Done;
         if(!UmdDrawPreload(Preload)){R=DXGI_ERROR_UNSUPPORTED;goto Done;}
         R=UmdUploadSelected(D,&Types,Preload,&Program);if(FAILED(R))goto Done;
@@ -812,11 +812,11 @@ static VOID APIENTRY UmdDraw(D3D10DDI_HDEVICE H,UINT VertexCount,UINT StartVerte
         (D->Caps.JobFeatures[I]&(1u<<11))){VertexSlot=I;break;}
     if(VertexSlot==UINT_MAX){R=DXGI_ERROR_UNSUPPORTED;goto ScratchFailed;}
     unsigned char *Bytes=Scratch->Bo.Cpu;UINT *Vfau=(void *)(Bytes+UMD_DRAW_VERTEX_FAU_OFFSET);
-    UINT *Ffau=(void *)(Bytes+UMD_DRAW_PIXEL_FAU_OFFSET);const struct t70_shader *Vs=&Program.Compiled->vertex,*Ps=&Program.Compiled->pixel;
+    UINT *Ffau=(void *)(Bytes+UMD_DRAW_PIXEL_FAU_OFFSET);const struct mtk_shader *Vs=&Program.Compiled->vertex,*Ps=&Program.Compiled->pixel;
     CopyMemory(Vfau,Vs->fau_words,Vs->fau_count*sizeof(UINT));CopyMemory(Ffau,Ps->fau_words,Ps->fau_count*sizeof(UINT));
     UINT *Lfau=(void *)(Bytes+UMD_DRAW_PRELOAD_FAU_OFFSET);
     CopyMemory(Lfau,Uploaded->Preload.fau_words,Uploaded->Preload.fau_count*sizeof(UINT));
-    struct t70_shader_fb_preload_sysvals Bounds={0,0,(uint16_t)(Target->Desc.Width-1u),(uint16_t)(Target->Desc.Height-1u)};
+    struct mtk_shader_fb_preload_sysvals Bounds={0,0,(uint16_t)(Target->Desc.Width-1u),(uint16_t)(Target->Desc.Height-1u)};
     CopyMemory(Lfau,&Bounds,sizeof(Bounds));
     FLOAT XScale=D->Viewport.Width*0.5f,YScale=-D->Viewport.Height*0.5f,ZScale=D->Viewport.MaxDepth-D->Viewport.MinDepth;
     Vfau[0]=UmdFloatBits(XScale);Vfau[1]=UmdFloatBits(YScale);Vfau[2]=UmdFloatBits(ZScale);
@@ -857,7 +857,7 @@ static VOID APIENTRY UmdDraw(D3D10DDI_HDEVICE H,UINT VertexCount,UINT StartVerte
 ScratchFailed:
     Scratch->Initializing=0;Scratch->Live=0;(void)UmdReap(D);
 Done:
-    if(Preload){t70_shader_free(Preload);UmdFree(Preload);}
+    if(Preload){mtk_shader_free(Preload);UmdFree(Preload);}
     if(Program.Id && !Borrowed) {
         HRESULT Release=MtkMaliUmdReleaseProgram(H,&Program);
         if(FAILED(Release) && Release!=HRESULT_FROM_WIN32(ERROR_BUSY)) {
@@ -1123,21 +1123,21 @@ void MtkMaliUmdResourceFunctions(D3D10DDI_DEVICEFUNCS *F) {
 
 static HRESULT UmdShaderResult(int Status) {
     switch(Status) {
-        case T70_SHADER_OK:return S_OK;
-        case T70_SHADER_MEMORY:return E_OUTOFMEMORY;
-        case T70_SHADER_INVALID:return E_INVALIDARG;
-        case T70_SHADER_UNSUPPORTED:return DXGI_ERROR_UNSUPPORTED;
+        case MTK_SHADER_OK:return S_OK;
+        case MTK_SHADER_MEMORY:return E_OUTOFMEMORY;
+        case MTK_SHADER_INVALID:return E_INVALIDARG;
+        case MTK_SHADER_UNSUPPORTED:return DXGI_ERROR_UNSUPPORTED;
         default:return E_FAIL;
     }
 }
 static HRESULT UmdShaderSource(const UINT *Code,const D3D10DDIARG_STAGE_IO_SIGNATURES *Signatures,
     UINT Stage,SIZE_T *Bytes) {
-    if(!Code || Stage>T70_SHADER_VERTEX || (Code[0]>>16)!=Stage || Code[1]<2 ||
-        Code[1]>T70_SHADER_MAX_INPUT/4u)return E_INVALIDARG;
+    if(!Code || Stage>MTK_SHADER_VERTEX || (Code[0]>>16)!=Stage || Code[1]<2 ||
+        Code[1]>MTK_SHADER_MAX_INPUT/4u)return E_INVALIDARG;
     UINT Major=(Code[0]>>4)&15u,Minor=Code[0]&15u;
     if(Major<4 || Major>5 || Minor>1 || (Major==5 && Minor))return DXGI_ERROR_UNSUPPORTED;
-    if(Signatures && (Signatures->NumInputSignatureEntries>T70_SHADER_MAX_SIGNATURE ||
-        Signatures->NumOutputSignatureEntries>T70_SHADER_MAX_SIGNATURE ||
+    if(Signatures && (Signatures->NumInputSignatureEntries>MTK_SHADER_MAX_SIGNATURE ||
+        Signatures->NumOutputSignatureEntries>MTK_SHADER_MAX_SIGNATURE ||
         (Signatures->NumInputSignatureEntries && !Signatures->pInputSignature) ||
         (Signatures->NumOutputSignatureEntries && !Signatures->pOutputSignature)))return E_INVALIDARG;
     *Bytes=(SIZE_T)Code[1]*4u;return S_OK;
@@ -1158,39 +1158,39 @@ static VOID UmdCreateShader(D3D10DDI_HDEVICE Handle,const UINT *Code,D3D10DDI_HS
     UINT Inputs=Signatures?Signatures->NumInputSignatureEntries:0;
     UINT Outputs=Signatures?Signatures->NumOutputSignatureEntries:0;
     EnterCriticalSection(&D->Gate);H=UmdActive(D);
-    UMD_SHADER *S=0;struct t70_shader *Compiled=0;
+    UMD_SHADER *S=0;struct mtk_shader *Compiled=0;
     if(FAILED(H))goto Done;
     if(D->ShaderCount==UMD_LIMIT || D->NextId==UINT64_MAX){H=E_OUTOFMEMORY;goto Done;}
-    S=UmdNew(sizeof(*S)+Bytes+(Inputs+Outputs)*sizeof(struct t70_shader_signature_entry));
+    S=UmdNew(sizeof(*S)+Bytes+(Inputs+Outputs)*sizeof(struct mtk_shader_signature_entry));
     Compiled=UmdNew(sizeof(*Compiled));
     if(!S || !Compiled){H=E_OUTOFMEMORY;goto Done;}
     unsigned char *Tokens=(void *)(S+1);CopyMemory(Tokens,Code,Bytes);
-    struct t70_shader_signature_entry *Entries=(void *)(Tokens+Bytes);
-    S->Source=(struct t70_shader_token_request){.abi=T70_SHADER_ABI,.gpu_id=D->Caps.GpuId,.stage=Stage,
+    struct mtk_shader_signature_entry *Entries=(void *)(Tokens+Bytes);
+    S->Source=(struct mtk_shader_token_request){.abi=MTK_SHADER_ABI,.gpu_id=D->Caps.GpuId,.stage=Stage,
         .tokens=Tokens,.tokens_size=Bytes,.inputs=Inputs?Entries:0,.outputs=Outputs?Entries+Inputs:0,
         .input_count=Inputs,.output_count=Outputs};
     for(UINT I=0;I<Inputs+Outputs;I++) {
         const D3D10DDIARG_SIGNATURE_ENTRY *E=I<Inputs?&Signatures->pInputSignature[I]:
             &Signatures->pOutputSignature[I-Inputs];
-        Entries[I]=(struct t70_shader_signature_entry){E->SystemValue,E->Register,E->Mask};
+        Entries[I]=(struct mtk_shader_signature_entry){E->SystemValue,E->Register,E->Mask};
     }
-    H=UmdShaderResult(t70_shader_compile_tokens(&S->Source,Compiled,0,0));
+    H=UmdShaderResult(mtk_shader_compile_tokens(&S->Source,Compiled,0,0));
     if(SUCCEEDED(H)) {
         S->Id=++D->NextId;S->Next=D->Shaders;D->Shaders=S;++D->ShaderCount;
         Token->Id=S->Id;S=0;
     }
 Done:
     /* Create errors do not get a runtime DestroyShader callback. */
-    if(Compiled){t70_shader_free(Compiled);UmdFree(Compiled);}UmdFree(S);
+    if(Compiled){mtk_shader_free(Compiled);UmdFree(Compiled);}UmdFree(S);
     LeaveCriticalSection(&D->Gate);UmdError(D,H);
 }
 static VOID APIENTRY UmdCreateVertexShader(D3D10DDI_HDEVICE Handle,const UINT *Code,D3D10DDI_HSHADER Shader,
     D3D10DDI_HRTSHADER Runtime,const D3D10DDIARG_STAGE_IO_SIGNATURES *Signatures) {
-    (void)Runtime;UmdCreateShader(Handle,Code,Shader,Signatures,T70_SHADER_VERTEX);
+    (void)Runtime;UmdCreateShader(Handle,Code,Shader,Signatures,MTK_SHADER_VERTEX);
 }
 static VOID APIENTRY UmdCreatePixelShader(D3D10DDI_HDEVICE Handle,const UINT *Code,D3D10DDI_HSHADER Shader,
     D3D10DDI_HRTSHADER Runtime,const D3D10DDIARG_STAGE_IO_SIGNATURES *Signatures) {
-    (void)Runtime;UmdCreateShader(Handle,Code,Shader,Signatures,T70_SHADER_PIXEL);
+    (void)Runtime;UmdCreateShader(Handle,Code,Shader,Signatures,MTK_SHADER_PIXEL);
 }
 static UMD_SHADER *UmdFindShader(UMD_DEVICE *D,const void *Private) {
     if(!Private || ((const UMD_TOKEN *)Private)->Owner!=D)return 0;
@@ -1215,27 +1215,27 @@ static VOID UmdSetShader(D3D10DDI_HDEVICE Handle,D3D10DDI_HSHADER Shader,UINT St
     EnterCriticalSection(&D->Gate);HRESULT H=UmdActive(D);
     UMD_SHADER *S=UmdFindShader(D,Shader.pDrvPrivate);
     if(SUCCEEDED(H) && Shader.pDrvPrivate && (!S || S->Source.stage!=Stage))H=E_INVALIDARG;
-    UINT Invalid=Stage==T70_SHADER_VERTEX?UMD_DRAW_INVALID_VERTEX_SHADER:UMD_DRAW_INVALID_PIXEL_SHADER;
-    if(SUCCEEDED(H)){if(Stage==T70_SHADER_VERTEX)D->VertexShader=S;else D->PixelShader=S;D->DrawInvalidMask&=~Invalid;}
+    UINT Invalid=Stage==MTK_SHADER_VERTEX?UMD_DRAW_INVALID_VERTEX_SHADER:UMD_DRAW_INVALID_PIXEL_SHADER;
+    if(SUCCEEDED(H)){if(Stage==MTK_SHADER_VERTEX)D->VertexShader=S;else D->PixelShader=S;D->DrawInvalidMask&=~Invalid;}
     else D->DrawInvalidMask|=Invalid;
     LeaveCriticalSection(&D->Gate);UmdError(D,H);
 }
 static VOID APIENTRY UmdVsSetShader(D3D10DDI_HDEVICE Handle,D3D10DDI_HSHADER Shader) {
-    UmdSetShader(Handle,Shader,T70_SHADER_VERTEX);
+    UmdSetShader(Handle,Shader,MTK_SHADER_VERTEX);
 }
 static VOID APIENTRY UmdPsSetShader(D3D10DDI_HDEVICE Handle,D3D10DDI_HSHADER Shader) {
-    UmdSetShader(Handle,Shader,T70_SHADER_PIXEL);
+    UmdSetShader(Handle,Shader,MTK_SHADER_PIXEL);
 }
-static HRESULT UmdCompileSelected(UMD_DEVICE *D,const struct t70_shader_io_types *Types,
-    struct t70_shader_pipeline *Out) {
+static HRESULT UmdCompileSelected(UMD_DEVICE *D,const struct mtk_shader_io_types *Types,
+    struct mtk_shader_pipeline *Out) {
     HRESULT H=UmdActive(D);if(FAILED(H))return H;
     if(!D->VertexShader || !D->PixelShader)return E_INVALIDARG;
-    struct t70_shader_token_request Vertex=D->VertexShader->Source,Pixel=D->PixelShader->Source;
+    struct mtk_shader_token_request Vertex=D->VertexShader->Source,Pixel=D->PixelShader->Source;
     Vertex.types=Pixel.types=*Types;
-    return UmdShaderResult(t70_shader_compile_token_pipeline(&Vertex,&Pixel,Out,0,0));
+    return UmdShaderResult(mtk_shader_compile_token_pipeline(&Vertex,&Pixel,Out,0,0));
 }
 HRESULT MtkMaliUmdCompileBoundShaders(D3D10DDI_HDEVICE Handle,
-    const struct t70_shader_io_types *Types,struct t70_shader_pipeline *Out) {
+    const struct mtk_shader_io_types *Types,struct mtk_shader_pipeline *Out) {
     UMD_DEVICE *D=UmdDevice(Handle);
     if(!D || !Types || !Out || Out->vertex.binary || Out->vertex.spirv || Out->pixel.binary || Out->pixel.spirv)return E_INVALIDARG;
     EnterCriticalSection(&D->Gate);HRESULT H=UmdCompileSelected(D,Types,Out);
@@ -1243,33 +1243,33 @@ HRESULT MtkMaliUmdCompileBoundShaders(D3D10DDI_HDEVICE Handle,
 }
 /* Compiler metadata is not a GPU address. Each entry point must stay within
    the exact code, including eight-byte instruction and 48-bit VA limits. */
-static int UmdShaderMetadata(const struct t70_shader *S,UINT Stage) {
+static int UmdShaderMetadata(const struct mtk_shader *S,UINT Stage) {
     if(!S->binary || !S->binary_size || (S->binary_size&7u) || S->binary_size>UMD_TARGET_LIMIT ||
        S->stage!=Stage || S->arch!=9 || !S->work_registers || S->work_registers>64 || S->fau_count>510 ||
        (S->preload&UINT64_C(0x0000ffffffffffff)) ||
-       ((S->flags&T70_SHADER_FLAG_FTZ16) && !(S->flags&T70_SHADER_FLAG_FTZ32)))return 0;
-    if(Stage==T70_SHADER_PIXEL)return !(S->flags&(T70_SHADER_FLAG_IDVS|T70_SHADER_FLAG_SECONDARY));
-    if(!(S->flags&T70_SHADER_FLAG_IDVS) || (S->no_point_size_offset&7u) ||
+       ((S->flags&MTK_SHADER_FLAG_FTZ16) && !(S->flags&MTK_SHADER_FLAG_FTZ32)))return 0;
+    if(Stage==MTK_SHADER_PIXEL)return !(S->flags&(MTK_SHADER_FLAG_IDVS|MTK_SHADER_FLAG_SECONDARY));
+    if(!(S->flags&MTK_SHADER_FLAG_IDVS) || (S->no_point_size_offset&7u) ||
        S->no_point_size_offset>S->binary_size-8u)return 0;
-    return !(S->flags&T70_SHADER_FLAG_SECONDARY) ||
+    return !(S->flags&MTK_SHADER_FLAG_SECONDARY) ||
         (!(S->secondary_offset&7u) && S->secondary_offset<=S->binary_size-8u &&
          S->secondary_registers && S->secondary_registers<=64 &&
          !(S->secondary_preload&UINT64_C(0x0000ffffffffffff)));
 }
-static HRESULT UmdPackProgram(UMD_DEVICE *D,const struct t70_shader *S,uint64_t Va,
+static HRESULT UmdPackProgram(UMD_DEVICE *D,const struct mtk_shader *S,uint64_t Va,
     UINT Offset,UINT Secondary,void *Output) {
-    MALI_COMMAND_SHADER Desc={sizeof(Desc),S->stage==T70_SHADER_VERTEX?3u:2u,
+    MALI_COMMAND_SHADER Desc={sizeof(Desc),S->stage==MTK_SHADER_VERTEX?3u:2u,
         Secondary?S->secondary_registers:S->work_registers,
-        S->stage==T70_SHADER_VERTEX && !Secondary?1u:0u,
-        S->flags&T70_SHADER_FLAG_FTZ32?(S->flags&T70_SHADER_FLAG_FTZ16?2u:1u):0u,
-        S->stage==T70_SHADER_PIXEL && (S->flags&T70_SHADER_FLAG_BARRIER)?1u:0u,
+        S->stage==MTK_SHADER_VERTEX && !Secondary?1u:0u,
+        S->flags&MTK_SHADER_FLAG_FTZ32?(S->flags&MTK_SHADER_FLAG_FTZ16?2u:1u):0u,
+        S->stage==MTK_SHADER_PIXEL && (S->flags&MTK_SHADER_FLAG_BARRIER)?1u:0u,
         Va+Offset,Secondary?S->secondary_preload:S->preload};
     return MaliCommandsBuildShader(&D->Caps,&Desc,Output,MALI_COMMAND_SHADER_BYTES)==MaliOk?S_OK:E_UNEXPECTED;
 }
 /* Gate held. A supplied internal preload is consumed only after its owning
    program object is linked; failures before then leave it with the caller. */
 static HRESULT UmdUploadSelected(UMD_DEVICE *D,
-    const struct t70_shader_io_types *Types,struct t70_shader *Preload,MALI_UMD_PROGRAM *Out) {
+    const struct mtk_shader_io_types *Types,struct mtk_shader *Preload,MALI_UMD_PROGRAM *Out) {
     MALI_UMD_PROGRAM Empty={0};
     if(!D || !Types || !Out || Out->Id || Out->Owner || Out->Compiled ||
        Out->Code[0].Va || Out->Code[0].Bytes || Out->Code[0].Access ||
@@ -1278,7 +1278,7 @@ static HRESULT UmdUploadSelected(UMD_DEVICE *D,
        Out->Shader[0] || Out->Shader[1] || Out->Shader[2] || Out->Shader[3])return E_INVALIDARG;
     HRESULT H=UmdActive(D);
     if(FAILED(H))goto Done;
-    if(Preload && !UmdShaderMetadata(Preload,T70_SHADER_PIXEL)){H=E_INVALIDARG;goto Done;}
+    if(Preload && !UmdShaderMetadata(Preload,MTK_SHADER_PIXEL)){H=E_INVALIDARG;goto Done;}
     (void)UmdReap(D);
     if(!D->VertexShader || !D->PixelShader){H=E_INVALIDARG;goto Done;}
     if(D->ProgramCount==UMD_PROGRAM_LIMIT || D->NextId==UINT64_MAX){H=E_OUTOFMEMORY;goto Done;}
@@ -1286,14 +1286,14 @@ static HRESULT UmdUploadSelected(UMD_DEVICE *D,
     P->Id=++D->NextId;P->Next=D->Programs;D->Programs=P;++D->ProgramCount;
     if(Preload){P->Preload=*Preload;ZeroMemory(Preload,sizeof(*Preload));}
     H=UmdCompileSelected(D,Types,&P->Compiled);if(FAILED(H))goto Failed;
-    if(!UmdShaderMetadata(&P->Compiled.vertex,T70_SHADER_VERTEX) ||
-       !UmdShaderMetadata(&P->Compiled.pixel,T70_SHADER_PIXEL)){H=E_UNEXPECTED;goto Failed;}
+    if(!UmdShaderMetadata(&P->Compiled.vertex,MTK_SHADER_VERTEX) ||
+       !UmdShaderMetadata(&P->Compiled.pixel,MTK_SHADER_PIXEL)){H=E_UNEXPECTED;goto Failed;}
     uint64_t Total=4096,Fence=0;
     UINT BoCount=P->Preload.binary?4u:3u;
     for(UINT N=0;N<BoCount;N++) {
         /* The optional RX code must exist before its immutable descriptor. */
         UINT I=BoCount==4u && N>=2u?(N==2u?3u:2u):N;
-        const struct t70_shader *S=I==3u?&P->Preload:I?&P->Compiled.pixel:&P->Compiled.vertex;
+        const struct mtk_shader *S=I==3u?&P->Preload:I?&P->Compiled.pixel:&P->Compiled.vertex;
         uint64_t Bytes=I==2?4096:(S->binary_size+4095u)&~UINT64_C(4095);
         if(I!=2)Total+=Bytes;
         if(Total>UMD_TARGET_LIMIT){H=E_OUTOFMEMORY;goto Failed;}
@@ -1304,10 +1304,10 @@ static HRESULT UmdUploadSelected(UMD_DEVICE *D,
         ZeroMemory(P->Bo[I].Cpu,(SIZE_T)Bytes);
         if(I!=2)CopyMemory(P->Bo[I].Cpu,S->binary,S->binary_size);
         else {
-            const struct t70_shader *V=&P->Compiled.vertex;uint8_t *Cpu=P->Bo[I].Cpu;
+            const struct mtk_shader *V=&P->Compiled.vertex;uint8_t *Cpu=P->Bo[I].Cpu;
             H=UmdPackProgram(D,V,P->Bo[0].Va,0,0,Cpu);if(FAILED(H))goto Failed;
             H=UmdPackProgram(D,V,P->Bo[0].Va,V->no_point_size_offset,0,Cpu+32);if(FAILED(H))goto Failed;
-            if(V->flags&T70_SHADER_FLAG_SECONDARY) {
+            if(V->flags&MTK_SHADER_FLAG_SECONDARY) {
                 H=UmdPackProgram(D,V,P->Bo[0].Va,V->secondary_offset,1,Cpu+64);if(FAILED(H))goto Failed;
             }
             H=UmdPackProgram(D,&P->Compiled.pixel,P->Bo[1].Va,0,0,Cpu+96);if(FAILED(H))goto Failed;
@@ -1325,7 +1325,7 @@ static HRESULT UmdUploadSelected(UMD_DEVICE *D,
     Empty.Id=P->Id;Empty.Owner=D;Empty.Compiled=&P->Compiled;
     for(UINT I=0;I<2;I++)Empty.Code[I]=(MALI_COMMAND_RESOURCE){P->Bo[I].Va,(uint32_t)P->Bo[I].Bytes,MaliPteRead|MaliPteExecute};
     Empty.Descriptors=(MALI_COMMAND_RESOURCE){P->Bo[2].Va,4096,MaliPteRead};
-    for(UINT I=0;I<4;I++)Empty.Shader[I]=I==MaliUmdVarying && !(P->Compiled.vertex.flags&T70_SHADER_FLAG_SECONDARY)?0:P->Bo[2].Va+I*32u;
+    for(UINT I=0;I<4;I++)Empty.Shader[I]=I==MaliUmdVarying && !(P->Compiled.vertex.flags&MTK_SHADER_FLAG_SECONDARY)?0:P->Bo[2].Va+I*32u;
     *Out=Empty;goto Done;
 Failed:
     (void)UmdReap(D);
@@ -1333,7 +1333,7 @@ Done:
     return H;
 }
 HRESULT MtkMaliUmdUploadBoundShaders(D3D10DDI_HDEVICE Handle,
-    const struct t70_shader_io_types *Types,MALI_UMD_PROGRAM *Out) {
+    const struct mtk_shader_io_types *Types,MALI_UMD_PROGRAM *Out) {
     UMD_DEVICE *D=UmdDevice(Handle);if(!D)return E_INVALIDARG;
     EnterCriticalSection(&D->Gate);HRESULT H=UmdUploadSelected(D,Types,0,Out);
     LeaveCriticalSection(&D->Gate);return H;
@@ -1417,7 +1417,7 @@ HRESULT MtkMaliUmdSubmitRaster(D3D10DDI_HDEVICE Handle,const MALI_UMD_PROGRAM *P
     Draw.Position.Shader=Code->Bo[2].Va+((Draw.Primitive&255u)==1?0:32u);
     Draw.Fragment.Shader=Code->Bo[2].Va+96u;
     Draw.Primitive&=~(1u<<18);Draw.VaryingStride=0;ZeroMemory(&Draw.Varying,sizeof(Draw.Varying));
-    if(Code->Compiled.vertex.flags&T70_SHADER_FLAG_SECONDARY) {
+    if(Code->Compiled.vertex.flags&MTK_SHADER_FLAG_SECONDARY) {
         Draw.Primitive|=1u<<18;Draw.VaryingStride=Code->Compiled.varying_stride;
         Draw.Varying=Draw.Position;Draw.Varying.Shader=Code->Bo[2].Va+64u;
     }

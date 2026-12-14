@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_BRINGUP_H
-#define T70_AFE_BRINGUP_H
+#ifndef MTK_AFE_BRINGUP_H
+#define MTK_AFE_BRINGUP_H
 #include "AfeFormatUpdate.h"
 /* AFE-internal (0x11210000) stock sequences. Every external prerequisite
  * (audio MTCMOS, infra/topckgen clocks, APLL2, pinmux) must already have been
- * verified by T70AudioPlatformCheck: AFE MMIO is never touched before that.
+ * verified by MtkAudioPlatformCheck: AFE MMIO is never touched before that.
  * Read-modify-writes write only when the value changes (regmap_update_bits).
  * First failure stops; earlier writes stay applied. Caller serializes.
  * Stock sources (kernel-reference mindone/modules/snd_soc_mt6789_afe):
@@ -31,12 +31,18 @@ typedef struct {
   uint32_t Step,Reads,Writes,Completed,TimedOut;
   int32_t Status;   /* transport error, or STATUS_DEVICE_NOT_READY on readback */
   uint32_t Offset,Value;
-} T70_AFE_BRINGUP_RESULT;
-T70_AFE_BRINGUP_RESULT T70AfePowerOn(const T70_AFE_FORMAT_IO *Io);
+} MTK_AFE_BRINGUP_RESULT;
+MTK_AFE_BRINGUP_RESULT MtkAfePowerOn(const MTK_AFE_FORMAT_IO *Io);
 /* Stall is a bounded busy wait (microseconds) safe at the caller's IRQL. */
-T70_AFE_BRINGUP_RESULT T70AfePowerOff(const T70_AFE_FORMAT_IO *Io,
+MTK_AFE_BRINGUP_RESULT MtkAfePowerOff(const MTK_AFE_FORMAT_IO *Io,
                                       void (*Stall)(void *,uint32_t),void *StallContext);
 /* Only the 48 kHz rate matching both AW88261 board profiles is accepted. */
-T70_AFE_BRINGUP_RESULT T70AfeSpeakerEnable(const T70_AFE_FORMAT_IO *Io,uint32_t Rate);
-T70_AFE_BRINGUP_RESULT T70AfeSpeakerDisable(const T70_AFE_FORMAT_IO *Io);
+MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerEnable(const MTK_AFE_FORMAT_IO *Io,uint32_t Rate);
+MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerDisable(const MTK_AFE_FORMAT_IO *Io);
+/* Start from a known speaker path whatever an earlier session or firmware
+ * left: reads AFE_I2S_CON3 and the two PLAYBACK1_TO_I2S3 mixer registers and,
+ * only when I2S3_EN, I2S3_HD_EN or a mixer bit is set, runs SpeakerDisable.
+ * Value (on completion) is the I2S_CON3 value found; Writes is zero when the
+ * path was already off. */
+MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerReset(const MTK_AFE_FORMAT_IO *Io);
 #endif

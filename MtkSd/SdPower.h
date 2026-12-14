@@ -1,9 +1,28 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_SD_POWER_H
-#define T70_SD_POWER_H
+#ifndef MTK_SD_POWER_H
+#define MTK_SD_POWER_H
 
 #include <ntddk.h>
 #include <prminterface.h>
+
+/* Card rails the firmware left on (UEFI MsdcDxe powers the card and keeps
+ * the rails at ExitBootServices), used while PRM is not open. */
+typedef enum {
+    MtkSdFirmwareNone = 0,         /* no firmware rails in use */
+    MtkSdFirmwareOn = 1,           /* adopted: reported on, no lease */
+    MtkSdFirmwareOffDeferred = 2   /* reported off, rails still as the firmware set them */
+} MTK_SD_FIRMWARE_POWER;
+
+/* What the last MtkSdPowerSet did to the card rails, for the slot record. */
+typedef enum {
+    MtkSdPowerNoChange = 0,
+    MtkSdPowerLeased = 1,           /* broker lease taken, rails on */
+    MtkSdPowerReleased = 2,         /* lease given back, rails as found at the acquire */
+    MtkSdPowerAdopted = 3,          /* PRM not open: firmware rails reported on, no lease */
+    MtkSdPowerOffDeferred = 4,      /* PRM not open: off reported, rails left as they were */
+    MtkSdPowerAdoptionLeased = 5,   /* PRM open: the adopted rails taken under a lease */
+    MtkSdPowerAdoptionReleased = 6  /* PRM open, off after adoption: lease taken and given back */
+} MTK_SD_POWER_EVENT;
 
 typedef struct {
     PRM_INTERFACE Interface;
@@ -12,6 +31,9 @@ typedef struct {
     BOOLEAN ModuleLocked;
     BOOLEAN Settled;
     BOOLEAN Faulted;
+    MTK_SD_FIRMWARE_POWER Firmware;
+    MTK_SD_POWER_EVENT Event;
+    NTSTATUS Cause;                 /* the PRM status behind an Adopted or OffDeferred event */
 } MTK_SD_POWER;
 
 /* The slot supplies a zeroed, nonpaged context at initialization. */

@@ -40,14 +40,18 @@ $packages = @(Get-ChildItem -LiteralPath $inputRoot.FullName -Directory |
     Where-Object { @(Get-ChildItem -LiteralPath $_.FullName -File -Filter '*.inf').Count -gt 0 })
 if ($packages.Count -eq 0) { throw 'InputPath must contain a subdirectory per driver package.' }
 
-$staged = Join-Path $parent ('.t70-test-sign-' + [Guid]::NewGuid().ToString('N'))
+$staged = Join-Path $parent ('.woa-test-sign-' + [Guid]::NewGuid().ToString('N'))
 $cert = $null
 New-Item -Path $staged -ItemType Directory | Out-Null
 try {
-    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=T70 Pro Local Test Signing' `
+    # Code signing plus the HAL extension EKU: winload loads a HAL extension
+    # (MtkSystTimer) only when its signer carries 1.3.6.1.4.1.311.61.5.1, even
+    # with testsigning on. The extra EKU changes nothing for other drivers.
+    $cert = New-SelfSignedCertificate -Type Custom -KeyUsage DigitalSignature -Subject 'CN=WOA Local Test Signing' `
+        -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3&1.3.6.1.4.1.311.61.5.1') `
         -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 `
         -KeyExportPolicy NonExportable -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(1)
-    Export-Certificate -Cert $cert -FilePath (Join-Path $staged 'T70Pro-Test.cer') | Out-Null
+    Export-Certificate -Cert $cert -FilePath (Join-Path $staged 'WOA-Test.cer') | Out-Null
 
     foreach ($package in $packages) {
         if ($package.Attributes -band [IO.FileAttributes]::ReparsePoint) {

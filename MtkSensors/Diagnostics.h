@@ -1,0 +1,84 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#ifndef MTK_SENSORS_DIAGNOSTICS_H
+#define MTK_SENSORS_DIAGNOSTICS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Passive record of the sensor hub driver, REG_BINARY "MtkSensorsDiag" under
+ * the device's Device Parameters\MtkSensors key. It is written on every stage
+ * change (flushed) and when a counter reaches a power of two; it never
+ * changes driver behaviour. Platforms/Teclast/t70proPkg/Tools/
+ * decode-sensors-diag.py decodes it. Little endian, fixed offsets; a new
+ * layout gets a new version.
+ */
+#define MTK_SENSORS_DIAG_MAGIC 0x44534E53U /* "SNSD" */
+#define MTK_SENSORS_DIAG_VERSION 1U
+
+typedef enum {
+    MtkSnsStageNone = 0,
+    MtkSnsStageResources = 1,  /* resources validated and mapped */
+    MtkSnsStageInterrupt = 2,  /* interrupt object created */
+    MtkSnsStageReady = 3,      /* hub answered READY */
+    MtkSnsStageShare = 4,      /* six rings initialised and shared */
+    MtkSnsStageTimeSync = 5,
+    MtkSnsStageList = 6,       /* sensor list read */
+    MtkSnsStageConfig = 7,     /* calibration restored */
+    MtkSnsStageSensors = 8,    /* SensorsCx sensors created */
+    MtkSnsStageD0 = 9,         /* running in D0 */
+    MtkSnsStageDx = 10,        /* left D0 */
+    MtkSnsStageReleased = 11,
+} MTK_SNS_STAGE;
+
+typedef struct {
+    uint32_t Magic;              /* 0x00 */
+    uint16_t Version;            /* 0x04 */
+    uint16_t Bytes;              /* 0x06 */
+    uint32_t Writes;             /* 0x08 records written since start */
+    uint32_t Stage;              /* 0x0C MTK_SNS_STAGE reached */
+    int32_t StageStatus;         /* 0x10 NTSTATUS of the current stage */
+    uint32_t FailedStage;        /* 0x14 first stage that failed */
+    int32_t FailedStatus;        /* 0x18 */
+    uint32_t ListMask[3];        /* 0x1C hub types 0..95 in the sensor list */
+    uint32_t CreatedMask;        /* 0x28 Windows sensors created (MTK_WIN_SENSOR bits) */
+    uint32_t StartedMask;        /* 0x2C */
+    uint32_t EnabledMask;        /* 0x30 Windows sensors enabled on the hub */
+    uint32_t Interrupts;         /* 0x34 */
+    uint32_t Acks;               /* 0x38 accepted control acknowledgements */
+    uint32_t AckTimeouts;        /* 0x3C */
+    uint32_t Refused;            /* 0x40 negative firmware status */
+    uint32_t Notifies;           /* 0x44 */
+    uint32_t DataNotifies;       /* 0x48 DATA and FULL */
+    uint32_t Items;              /* 0x4C data-ring items read */
+    uint32_t ItemsSkipped;       /* 0x50 undecodable or unknown */
+    uint32_t RingCorrupt;        /* 0x54 impossible write position */
+    uint32_t OtherDropped;       /* 0x58 super/debug/foreign notifications */
+    uint32_t Reports;            /* 0x5C samples handed to SensorsCx */
+    int32_t LastFirmwareStatus;  /* 0x60 last nonzero int8 status */
+    uint32_t LastCommand;        /* 0x64 hub type << 8 | command of the last control */
+    uint32_t ReadyWaitMs;        /* 0x68 READY notify to READY reply */
+    uint32_t D0Entries;          /* 0x6C */
+    uint32_t D0Exits;            /* 0x70 */
+    uint32_t ListCount;          /* 0x74 accepted list entries */
+    uint64_t DataPhys;           /* 0x78 */
+    uint32_t DataBytes;          /* 0x80 */
+    uint32_t AuxBytes;           /* 0x84 */
+    uint64_t AuxPhys;            /* 0x88 */
+    uint32_t Readies;            /* 0x90 READY notifications after start-up */
+    uint32_t CalibrationSaves;   /* 0x94 */
+    uint32_t LastNotify;         /* 0x98 hub type << 8 | command of the last notify */
+    uint32_t TickMs;             /* 0x9C low 32 bits of GetTickCount64 at the write */
+} MTK_SENSORS_DIAG;
+
+#define MTK_SENSORS_DIAG_BYTES 0xA0U
+
+typedef char MtkSensorsDiagSize[sizeof(MTK_SENSORS_DIAG) == MTK_SENSORS_DIAG_BYTES ? 1 : -1];
+typedef char MtkSensorsDiagStage[offsetof(MTK_SENSORS_DIAG, Stage) == 0x0C ? 1 : -1];
+typedef char MtkSensorsDiagList[offsetof(MTK_SENSORS_DIAG, ListMask) == 0x1C ? 1 : -1];
+typedef char MtkSensorsDiagReports[offsetof(MTK_SENSORS_DIAG, Reports) == 0x5C ? 1 : -1];
+typedef char MtkSensorsDiagData[offsetof(MTK_SENSORS_DIAG, DataPhys) == 0x78 ? 1 : -1];
+typedef char MtkSensorsDiagAux[offsetof(MTK_SENSORS_DIAG, AuxPhys) == 0x88 ? 1 : -1];
+typedef char MtkSensorsDiagTick[offsetof(MTK_SENSORS_DIAG, TickMs) == 0x9C ? 1 : -1];
+
+#endif

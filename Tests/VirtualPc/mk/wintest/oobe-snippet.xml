@@ -22,14 +22,14 @@
         <ProtectYourPC>3</ProtectYourPC>
       </OOBE>
       <UserAccounts>
-        <AdministratorPassword><Value>T70test!</Value><PlainText>true</PlainText></AdministratorPassword>
+        <AdministratorPassword><Value>Woatest!</Value><PlainText>true</PlainText></AdministratorPassword>
       </UserAccounts>
       <AutoLogon>
         <Enabled>true</Enabled><Username>Administrator</Username><LogonCount>5</LogonCount>
-        <Password><Value>T70test!</Value><PlainText>true</PlainText></Password>
+        <Password><Value>Woatest!</Value><PlainText>true</PlainText></Password>
       </AutoLogon>
       <FirstLogonCommands>
-        <SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd.exe /c for %d in (D E F G H I J K L M) do @if exist %d:\t70test\run-test.cmd call %d:\t70test\run-test.cmd %d:</CommandLine></SynchronousCommand>
+        <SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd.exe /c for %d in (D E F G H I J K L M) do @if exist %d:\woatest\run-test.cmd call %d:\woatest\run-test.cmd %d:</CommandLine></SynchronousCommand>
       </FirstLogonCommands>
     </component>
   </settings>

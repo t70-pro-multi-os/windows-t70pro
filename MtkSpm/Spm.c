@@ -1,0 +1,1099 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "Spm.h"
+#include "PmicPrm.h"
+#include "ResourceList.h"
+#define SPM_SIGNATURE 0x53504d30u
+static const uint64_t SpmBases[MTK_SPM_REGIONS]={0x10006000,0x10001000,0x10000000,0x1000c000};
+static NTSTATUS SpmExact(NTSTATUS S) {return S!=STATUS_SUCCESS && NT_SUCCESS(S)?STATUS_UNSUCCESSFUL:S;}
+static int SpmRange(const void *P,size_t N) {return P && N && (uintptr_t)P<=UINTPTR_MAX-N;}
+static int SpmOverlap(const void *A,size_t An,const void *B,size_t Bn) {
+    return (uintptr_t)A<(uintptr_t)B+Bn && (uintptr_t)B<(uintptr_t)A+An;
+}
+static NTSTATUS SpmLock(MTK_SPM_PROVIDER *S) {
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !SpmRange(S,sizeof(*S)) || ((uintptr_t)S&7u) || S->Signature!=SPM_SIGNATURE)
+        return STATUS_INVALID_PARAMETER;
+    return SpmExact(KeWaitForSingleObject(&S->Mutex,Executive,KernelMode,FALSE,0));
+}
+static NTSTATUS SpmUnlock(MTK_SPM_PROVIDER *S,NTSTATUS Result) {
+    KeReleaseMutex(&S->Mutex,FALSE);return SpmExact(Result);
+}
+static NTSTATUS SpmReady(const MTK_SPM_PROVIDER *S) {
+    if(S->Closing || S->Removed)return STATUS_DEVICE_REMOVED;
+    if(!S->Started || S->Stopping || S->Suspended)return STATUS_DEVICE_NOT_READY;
+    return STATUS_SUCCESS;
+}
+/* From MtkConnPower.c. The all-ones bus error is tested before masking. */
+enum {
+    ConnControl,ConnStatus,ConnStatusSecond,ConnProtect,ConnProtectAck,
+    ConnProtectSecond,ConnProtectSecondAck,ConnGate,ConnEmi,ConnPeripheral,ConnBtifGate,ConnScoIrqMask
+};
+static const struct {
+    MTK_CONN_REGION Region;
+    ULONG Offset,Mask,OffValue;
+} SpmConnFields[MTK_SPM_CONN_FIELDS]={
+    {MtkConnSpm,0x304,0x1f,0x12},
+    {MtkConnSpm,0x16c,0x02,0},
+    {MtkConnSpm,0x170,0x02,0},
+    {MtkConnInfra,0x220,0x46000,0x46000},
+    {MtkConnInfra,0x228,0x46000,0x46000},
+    {MtkConnInfra,0x250,0x00400,0x00400},
+    {MtkConnInfra,0x258,0x00400,0x00400},
+    {MtkConnInfra,0x0c8,1u<<28,0},
+    {MtkConnInfra,0x380,0xfffff,0},
+    {MtkConnInfra,0x388,0xfffff,0},
+    {MtkConnInfra,MTK_CONN_BTIF_GATE_STATUS,MTK_CONN_BTIF_GATE_MASK,0},
+    /* Stock BTCVSD IRQ source mask; only this bit is borrower-owned. */
+    {MtkConnInfra,0x0f00U,0x00000800U,0x00000800U}
+};
+static volatile ULONG *SpmConnRegister(MTK_SPM_PROVIDER *S,MTK_CONN_REGION Region,ULONG Offset) {
+    return (volatile ULONG *)((UCHAR *)S->Mappings[Region==MtkConnSpm?0:1]+Offset);
+}
+static NTSTATUS SpmConnReadMasked(MTK_SPM_PROVIDER *S,MTK_CONN_REGION Region,ULONG Offset,ULONG Mask,PULONG Value) {
+    ULONG Live=READ_REGISTER_ULONG(SpmConnRegister(S,Region,Offset));
+    if(Live==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    *Value=Live&Mask;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS SpmConnReadField(MTK_SPM_PROVIDER *S,ULONG Field,PULONG Value) {
+    return SpmConnReadMasked(S,SpmConnFields[Field].Region,SpmConnFields[Field].Offset,SpmConnFields[Field].Mask,Value);
+}
+static NTSTATUS SpmConnLease(const MTK_SPM_PROVIDER *S,ULONGLONG Token) {
+    NTSTATUS Result=SpmReady(S);
+    if(Result!=STATUS_SUCCESS)return Result;
+    return Token && S->ConnToken==Token?STATUS_SUCCESS:STATUS_ACCESS_DENIED;
+}
+static BOOLEAN SpmConnAlias(ULONG Offset,ULONG Value);
+
+typedef struct {
+    MTK_SPM_PROVIDER *Spm;
+    ULONGLONG Started;
+    NTSTATUS WaitStatus;
+} SPM_CONN_OFF;
+
+static int SpmConnOffRead(void *Context,MTK_CONN_REGION Region,unsigned Offset,unsigned *Value) {
+    SPM_CONN_OFF *Off=Context;
+    ULONG Live;
+    NTSTATUS Status=SpmConnReadMasked(Off->Spm,Region,Offset,MAXULONG,&Live);
+    if(Status!=STATUS_SUCCESS)return 1;
+    *Value=Live;
+    return 0;
+}
+static int SpmConnOffWrite(void *Context,MTK_CONN_REGION Region,unsigned Offset,unsigned Value) {
+    SPM_CONN_OFF *Off=Context;
+    /* Only AP-side SET aliases for the stock CONN protection steps. */
+    if(Region!=MtkConnInfra || (Offset!=0x2a0 && Offset!=0x2a8) ||
+       !SpmConnAlias(Offset,Value))return 1;
+    WRITE_REGISTER_ULONG(SpmConnRegister(Off->Spm,Region,Offset),Value);
+    return 0;
+}
+static int SpmConnOffWait(void *Context,unsigned Microseconds) {
+    SPM_CONN_OFF *Off=Context;
+    ULONGLONG Counter;
+    (void)Microseconds;
+    if(KeQueryInterruptTimePrecise(&Counter)-Off->Started>=10000000ULL) {
+        Off->WaitStatus=STATUS_IO_TIMEOUT;
+        return 1;
+    }
+    LARGE_INTEGER Delay={.QuadPart=-10000};
+    Off->WaitStatus=KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+    return Off->WaitStatus!=STATUS_SUCCESS;
+}
+static void SpmConnOffBarrier(void *Context) {
+    (void)Context;
+    KeMemoryBarrier();
+}
+static NTSTATUS SpmPrepareConnOff(MTK_SPM_PROVIDER *S) {
+    ULONGLONG Counter;
+    SPM_CONN_OFF Off={S,KeQueryInterruptTimePrecise(&Counter),STATUS_SUCCESS};
+    const MTK_CONN_POWER_IO Io={&Off,SpmConnOffRead,SpmConnOffWrite,SpmConnOffWait,SpmConnOffBarrier};
+    MTK_CONN_POWER_STATUS Result=MtkConnPowerPrepareOff(&Io);
+    if(Off.WaitStatus!=STATUS_SUCCESS)return SpmExact(Off.WaitStatus);
+    switch(Result) {
+    case MtkConnPowerOk:return STATUS_SUCCESS;
+    case MtkConnPowerBusy:case MtkConnPowerNotReady:return STATUS_DEVICE_BUSY;
+    case MtkConnPowerTimeout:return STATUS_IO_TIMEOUT;
+    default:return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+}
+
+static NTSTATUS NTAPI SpmConnAcquire(PVOID Context,ULONGLONG EmiBase,PULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Token,sizeof(*Token)) || SpmOverlap(S,sizeof(*S),Token,sizeof(*Token)) ||
+       !EmiBase || (EmiBase&(MTK_CONN_EMI_ALIGN-1U)) || EmiBase>MTK_CONN_EMI_LIMIT-MTK_CONN_EMI_SIZE)
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->ConnReferences<=0 || S->Quarantined || S->ReferenceFault)
+        return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->ConnToken)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if(S->ConnGeneration==UINT64_MAX)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    Result=SpmPrepareConnOff(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    for(ULONG Field=0;Field<MTK_SPM_CONN_FIELDS;Field++) {
+        Result=SpmConnReadField(S,Field,&S->ConnSaved[Field]);
+        if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+        if(Field<ConnGate && S->ConnSaved[Field]!=SpmConnFields[Field].OffValue)
+            return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    }
+    S->ConnEmiBase=EmiBase;
+    S->ConnToken=++S->ConnGeneration;
+    S->Lifetime.Reference(S->Lifetime.Context);
+    *Token=S->ConnToken;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static NTSTATUS NTAPI SpmConnRead(PVOID Context,ULONGLONG Token,MTK_CONN_REGION Region,ULONG Offset,PULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Value,sizeof(*Value)) || SpmOverlap(S,sizeof(*S),Value,sizeof(*Value)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmConnLease(S,Token);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(Region==MtkConnSpm && Offset==0)
+        return SpmUnlock(S,SpmConnReadMasked(S,Region,Offset,0xffff,Value));
+    for(ULONG Field=0;Field<MTK_SPM_CONN_FIELDS;Field++) {
+        if(Region==SpmConnFields[Field].Region && Offset==SpmConnFields[Field].Offset)
+            return SpmUnlock(S,SpmConnReadField(S,Field,Value));
+    }
+    return SpmUnlock(S,STATUS_ACCESS_DENIED);
+}
+static BOOLEAN SpmConnAlias(ULONG Offset,ULONG Value) {
+    switch(Offset) {
+    case 0x0c0:case 0x0c4:return Value==SpmConnFields[ConnGate].Mask;
+    case 0x2a0:case 0x2a4:return Value==0x42000 || Value==0x04000;
+    case 0x2a8:case 0x2ac:return Value==SpmConnFields[ConnProtectSecond].Mask;
+    case 0xc14:return Value==0; /* CONN status clear during reset. */
+    default:return FALSE;
+    }
+}
+/* The SPM register-control clock is shared. The stock key can only set
+   bit 0 while preserving every other low-half field. */
+static NTSTATUS SpmConnEnableSpmClock(MTK_SPM_PROVIDER *S,ULONG Value) {
+    const ULONG Key=0x0b160000;
+    if((Value&0xffff0001)!= (Key|1))return STATUS_ACCESS_DENIED;
+    volatile ULONG *Register=SpmConnRegister(S,MtkConnSpm,0);
+    ULONG Live=READ_REGISTER_ULONG(Register);
+    if(Live==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    if(Value!= (Key|(Live&0xffff)|1))return STATUS_ACCESS_DENIED;
+    if(!(Live&1))WRITE_REGISTER_ULONG(Register,Value);
+    return STATUS_SUCCESS;
+}
+/* The stock DT binds btifc and apdmac to INFRACFG_AO clock IDs 18 and 61.
+   clk-mt6789-bus.ko also puts the APDMA pseudo gate on their AXI parent.
+   The I2C controllers share APDMA, so only the dedicated BTIF gate is written. */
+static NTSTATUS SpmConnBtifParentsReady(MTK_SPM_PROVIDER *S) {
+    volatile ULONG *AxiRegister=(volatile ULONG *)((PUCHAR)S->Mappings[2]+0x10);
+    ULONG Axi=READ_REGISTER_ULONG(AxiRegister);
+    ULONG Dma=READ_REGISTER_ULONG(SpmConnRegister(S,MtkConnInfra,0xd8));
+    ULONG Pseudo=READ_REGISTER_ULONG(SpmConnRegister(S,MtkConnInfra,0x90));
+    if(Axi==MAXULONG || Dma==MAXULONG || Pseudo==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    ULONG Parent=Axi&7u;
+    if(Parent>5 || (Dma&(1u<<31)) || (Pseudo&(1u<<12)))return STATUS_DEVICE_NOT_READY;
+    if(Parent) {
+        volatile ULONG *Pll=(volatile ULONG *)((PUCHAR)S->Mappings[3]+0x340);
+        ULONG Control=READ_REGISTER_ULONG(Pll);
+        ULONG Setting=READ_REGISTER_ULONG(Pll+1);
+        ULONG Power=READ_REGISTER_ULONG(Pll+3);
+        if(Control==MAXULONG || Setting==MAXULONG || Power==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+        ULONGLONG Vco=(26000000ull*(Setting&0x3fffffu))>>14;
+        if((Control&0xff800001u)!=0xff800001u || (Power&3u)!=1 ||
+           Vco<1500000000ull || Vco>3800000000ull)return STATUS_DEVICE_NOT_READY;
+    }
+    return READ_REGISTER_ULONG(AxiRegister)==Axi?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+}
+
+static NTSTATUS SpmConnSetBtifGate(MTK_SPM_PROVIDER *S,ULONG Offset,ULONG Value) {
+    BOOLEAN Gated=Offset==MTK_CONN_BTIF_GATE_SET;
+    if(Value!=MTK_CONN_BTIF_GATE_MASK || (Gated && !S->ConnSaved[ConnBtifGate]))
+        return STATUS_ACCESS_DENIED;
+    if(!Gated) {
+        NTSTATUS Status=SpmConnBtifParentsReady(S);
+        if(Status!=STATUS_SUCCESS)return Status;
+    }
+    ULONG Live,Target=Gated?MTK_CONN_BTIF_GATE_MASK:0;
+    NTSTATUS Status=SpmConnReadField(S,ConnBtifGate,&Live);
+    if(Status!=STATUS_SUCCESS || Live==Target)return Status;
+    WRITE_REGISTER_ULONG(SpmConnRegister(S,MtkConnInfra,Offset),Value);
+    Status=SpmConnReadField(S,ConnBtifGate,&Live);
+    if(Status!=STATUS_SUCCESS)return Status;
+    return Live==Target?STATUS_SUCCESS:STATUS_DEVICE_HARDWARE_ERROR;
+}
+static NTSTATUS NTAPI SpmConnWrite(PVOID Context,ULONGLONG Token,MTK_CONN_REGION Region,ULONG Offset,ULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    Result=SpmConnLease(S,Token);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(Region==MtkConnSpm && Offset==0)
+        return SpmUnlock(S,SpmConnEnableSpmClock(S,Value));
+    if(Region==MtkConnInfra && (Offset==MTK_CONN_BTIF_GATE_SET || Offset==MTK_CONN_BTIF_GATE_CLEAR))
+        return SpmUnlock(S,SpmConnSetBtifGate(S,Offset,Value));
+    if(Region==MtkConnInfra && Offset==SpmConnFields[ConnScoIrqMask].Offset) {
+        const ULONG Mask=SpmConnFields[ConnScoIrqMask].Mask;
+        if((Value&~Mask) ||
+           (Value!=S->ConnSaved[ConnScoIrqMask] &&
+            Value!=(S->ConnSaved[ConnScoIrqMask]^Mask)))
+            return SpmUnlock(S,STATUS_ACCESS_DENIED);
+        volatile ULONG *Register=SpmConnRegister(S,Region,Offset);
+        ULONG Live=READ_REGISTER_ULONG(Register);
+        if(Live==MAXULONG)return SpmUnlock(S,STATUS_DEVICE_HARDWARE_ERROR);
+        ULONG Updated=(Live&~Mask)|Value;
+        if(Updated!=Live)WRITE_REGISTER_ULONG(Register,Updated);
+        Live=READ_REGISTER_ULONG(Register);
+        if(Live==MAXULONG)return SpmUnlock(S,STATUS_DEVICE_HARDWARE_ERROR);
+        return SpmUnlock(S,(Live&Mask)==Value?STATUS_SUCCESS:STATUS_DEVICE_HARDWARE_ERROR);
+    }
+    if(Region==MtkConnInfra && SpmConnAlias(Offset,Value)) {
+        WRITE_REGISTER_ULONG(SpmConnRegister(S,Region,Offset),Value);
+        return SpmUnlock(S,STATUS_SUCCESS);
+    }
+
+    ULONG Field;
+    if(Region==MtkConnSpm && Offset==SpmConnFields[ConnControl].Offset)Field=ConnControl;
+    else if(Region==MtkConnInfra && Offset==SpmConnFields[ConnEmi].Offset)Field=ConnEmi;
+    else if(Region==MtkConnInfra && Offset==SpmConnFields[ConnPeripheral].Offset)Field=ConnPeripheral;
+    else return SpmUnlock(S,STATUS_ACCESS_DENIED);
+    ULONG Mask=SpmConnFields[Field].Mask;
+    if((Value&~Mask) ||
+       (Field==ConnEmi && Value!=S->ConnSaved[Field] && Value!= (ULONG)(S->ConnEmiBase>>16)) ||
+       (Field==ConnPeripheral && Value!=S->ConnSaved[Field] && Value!=0x1000))
+        return SpmUnlock(S,STATUS_ACCESS_DENIED);
+    volatile ULONG *Register=SpmConnRegister(S,Region,Offset);
+    ULONG Live=READ_REGISTER_ULONG(Register);
+    if(Live==MAXULONG)return SpmUnlock(S,STATUS_DEVICE_HARDWARE_ERROR);
+    WRITE_REGISTER_ULONG(Register,(Live&~Mask)|Value);
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static NTSTATUS NTAPI SpmConnRelease(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    Result=SpmConnLease(S,Token);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    for(ULONG Field=0;Field<MTK_SPM_CONN_FIELDS;Field++) {
+        ULONG Live;
+        Result=SpmConnReadField(S,Field,&Live);
+        if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+        if(Live!=S->ConnSaved[Field])return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    }
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    S->ConnToken=0;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+    return STATUS_SUCCESS;
+}
+static void SpmConnHold(MTK_SPM_PROVIDER *S) {
+    ++S->ConnReferences;
+    S->Lifetime.Reference(S->Lifetime.Context);
+}
+static VOID NTAPI SpmConnReference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->ConnReferences>0 && S->ConnReferences<MAXLONG)SpmConnHold(S);
+    else S->ReferenceFault=1;
+    SpmUnlock(S,STATUS_SUCCESS);
+}
+static VOID NTAPI SpmConnDereference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->ConnReferences<=0) {
+        S->ReferenceFault=1;
+        SpmUnlock(S,STATUS_DRIVER_INTERNAL_ERROR);
+        return;
+    }
+    --S->ConnReferences;
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+}
+NTSTATUS MtkSpmGetConnPower(MTK_SPM_PROVIDER *S,MTK_CONN_POWER_INTERFACE *Out) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->Quarantined || S->ReferenceFault)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->ConnReferences==MAXLONG)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    MTK_CONN_POWER_INTERFACE Interface={
+        {sizeof(Interface),MTK_CONN_POWER_INTERFACE_VERSION,S,SpmConnReference,SpmConnDereference},
+        SpmConnAcquire,SpmConnRead,SpmConnWrite,SpmConnRelease
+    };
+    SpmConnHold(S);
+    *Out=Interface;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+
+/* The exclusive MFG power lease. Acquire/Release only account; Enter owns the
+   provider mutex across the client's complete serialized hardware operation,
+   so CONN lease operations and the MFG sequence never interleave inside one
+   register read-modify-write. The provider itself writes nothing here: the
+   client owns the stock MFG sequencing and its authorization proofs. An
+   out-of-contract access poisons only this lease; the CONN lease and its
+   masked fields stay available to their own client. */
+static int SpmMfgEntered(MTK_SPM_PROVIDER *S,ULONGLONG Token) {
+    return SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE &&
+        Token && S->MfgToken==Token && !S->MfgQuarantined && !S->CamEntered && !S->VcodecEntered &&
+        S->AccessThread==KeGetCurrentThread() && SpmReady(S)==STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI SpmMfgAcquire(PVOID Context,PULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Token,sizeof(*Token)) || SpmOverlap(S,sizeof(*S),Token,sizeof(*Token)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->MfgReferences<=0 || S->Quarantined || S->ReferenceFault || S->MfgQuarantined)
+        return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->MfgToken)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if(S->MfgGeneration==UINT64_MAX)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    S->MfgToken=++S->MfgGeneration;
+    S->Lifetime.Reference(S->Lifetime.Context);
+    *Token=S->MfgToken;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static NTSTATUS NTAPI SpmMfgEnter(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(!Token || S->MfgToken!=Token)return SpmUnlock(S,STATUS_ACCESS_DENIED);
+    if(S->MfgQuarantined || S->Quarantined || S->ReferenceFault)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->AccessThread)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    S->AccessThread=KeGetCurrentThread();return STATUS_SUCCESS; /* mutex spans the whole hardware operation */
+}
+static NTSTATUS NTAPI SpmMfgRead32(PVOID Context,ULONGLONG Token,MTK_MFG_POWER_REGION Region,ULONG Offset,PULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(!SpmMfgEntered(S,Token) || (ULONG)Region>=MTK_SPM_REGIONS || Offset>4092 || (Offset&3) ||
+       !SpmRange(Value,sizeof(*Value)) || SpmOverlap(S,sizeof(*S),Value,sizeof(*Value))) {
+        if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->MfgQuarantined=1;
+        return STATUS_ACCESS_DENIED;
+    }
+    *Value=READ_REGISTER_ULONG((volatile ULONG *)((UCHAR *)S->Mappings[Region]+Offset));
+    return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI SpmMfgWrite32(PVOID Context,ULONGLONG Token,MTK_MFG_POWER_REGION Region,ULONG Offset,ULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(!SpmMfgEntered(S,Token) || (ULONG)Region>=MTK_SPM_REGIONS || Offset>4092 || (Offset&3)) {
+        if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->MfgQuarantined=1;
+        return STATUS_ACCESS_DENIED;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)((UCHAR *)S->Mappings[Region]+Offset),Value);
+    return STATUS_SUCCESS;
+}
+/* Exact bidirectional MALI_RESULT mapping; the client recovers the original
+   PRM client result from the status. */
+static NTSTATUS SpmPmicStatus(MALI_RESULT Result) {
+    switch(Result) {
+    case MaliOk:return STATUS_SUCCESS;
+    case MaliInvalid:return STATUS_INVALID_PARAMETER;
+    case MaliUnsupported:return STATUS_NOT_SUPPORTED;
+    case MaliBusy:return STATUS_DEVICE_BUSY;
+    case MaliTimeout:return STATUS_IO_TIMEOUT;
+    case MaliFault:return STATUS_DEVICE_HARDWARE_ERROR;
+    default:return STATUS_DEVICE_NOT_READY; /* MaliOffline */
+    }
+}
+static NTSTATUS NTAPI SpmMfgPmicRead16(PVOID Context,ULONGLONG Token,ULONG Address,PUSHORT Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(!SpmMfgEntered(S,Token) ||
+       !SpmRange(Value,sizeof(*Value)) || SpmOverlap(S,sizeof(*S),Value,sizeof(*Value))) {
+        if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->MfgQuarantined=1;
+        return STATUS_ACCESS_DENIED;
+    }
+    return SpmPmicStatus(MtkSpmPmicPrmRead16(Address,Value));
+}
+static NTSTATUS NTAPI SpmMfgPmicWrite16(PVOID Context,ULONGLONG Token,ULONG Address,USHORT Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(!SpmMfgEntered(S,Token)) {
+        if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->MfgQuarantined=1;
+        return STATUS_ACCESS_DENIED;
+    }
+    return SpmPmicStatus(MtkSpmPmicPrmWrite16(Address,Value));
+}
+static VOID NTAPI SpmMfgLeave(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !SpmRange(S,sizeof(*S)) || ((uintptr_t)S&7u) ||
+       S->Signature!=SPM_SIGNATURE || !Token || S->MfgToken!=Token ||
+       S->AccessThread!=KeGetCurrentThread() || S->CamEntered || S->VcodecEntered) {
+        if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->MfgQuarantined=1;
+        return; /* Never release another thread's or another lease's mutex. */
+    }
+    if(Quarantine)S->MfgQuarantined=1;
+    S->AccessThread=0;KeReleaseMutex(&S->Mutex,FALSE);
+}
+static NTSTATUS NTAPI SpmMfgRelease(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!Token || S->MfgToken!=Token)return SpmUnlock(S,STATUS_ACCESS_DENIED);
+    /* A poisoned lease retains the token: the hardware journal is uncertain
+       and only a provider restart may hand the regions to a new owner. */
+    if(S->MfgQuarantined)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    S->MfgToken=0;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+    return STATUS_SUCCESS;
+}
+static void SpmMfgHold(MTK_SPM_PROVIDER *S) {
+    ++S->MfgReferences;
+    S->Lifetime.Reference(S->Lifetime.Context);
+}
+static VOID NTAPI SpmMfgReference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->MfgReferences>0 && S->MfgReferences<MAXLONG)SpmMfgHold(S);
+    else S->ReferenceFault=1;
+    SpmUnlock(S,STATUS_SUCCESS);
+}
+static VOID NTAPI SpmMfgDereference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->MfgReferences<=0) {
+        S->ReferenceFault=1;
+        SpmUnlock(S,STATUS_DRIVER_INTERNAL_ERROR);
+        return;
+    }
+    --S->MfgReferences;
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+}
+NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *S,MTK_MFG_POWER_INTERFACE *Out) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->Quarantined || S->ReferenceFault || S->MfgQuarantined)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->MfgReferences==MAXLONG)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    MTK_MFG_POWER_INTERFACE Interface={
+        {sizeof(Interface),MTK_MFG_POWER_INTERFACE_VERSION,S,SpmMfgReference,SpmMfgDereference},
+        SpmMfgAcquire,SpmMfgEnter,SpmMfgRead32,SpmMfgWrite32,
+        SpmMfgPmicRead16,SpmMfgPmicWrite16,SpmMfgLeave,SpmMfgRelease
+    };
+    SpmMfgHold(S);
+    *Out=Interface;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+
+/* The exclusive CAM power and camera clock lease. The bracket is the same
+   provider gate as MFG, so CONN, MFG and CAM hardware operations never
+   interleave. Unlike MFG the provider checks every access against the camera
+   policy below before any MMIO; a refused access performs no register write,
+   poisons only this lease and leaves CONN and MFG available. */
+#define SPM_CAM_PWR_CON 0x35cU
+#define SPM_CAM_PWR_CON_CLIENT 0x11fU /* RST_B, ISO, ON, ON_2ND, CLK_DIS, SRAM_PDN */
+#define SPM_CAM_PWR_CON_ACK (1U<<12)  /* SRAM_PDN_ACK, read-only */
+static const struct {ULONG Offset,Mask;} SpmCamTopFields[]={
+    {0x34,0x008f0000},{0x38,0x008f0000}, /* CFG_2: CAM_SEL [19:16], pdn 23 */
+    {0x54,0x87000000},{0x58,0x87000000}, /* CFG_4: CAMTG [26:24], pdn 31 */
+    {0x64,0x00878787},{0x68,0x00878787}, /* CFG_5: CAMTG2..4, pdn 7/15/23 */
+    {0xb4,0x87870000},{0xb8,0x87870000}, /* CFG_10: SENINF, SENINF1 */
+    {0xc4,0x00008787},{0xc8,0x00008787}, /* CFG_11: SENINF2, SENINF3 */
+    {0x04,0x00780400},                   /* UPDATE: CAM 10, CAMTG..CAMTG4 19..22 */
+    {0x08,0x00007800}                    /* UPDATE1: SENINF..SENINF3 11..14 */
+};
+static int SpmCamReadAllowed(MTK_CAM_POWER_REGION Region,ULONG Offset) {
+    static const ULONG Spm[]={0x000,0x16c,0x170,0x354,0x35c,0x360,0x364};
+    static const ULONG Infra[]={0x2d0,0x2ec};
+    static const ULONG Top[]={0x004,0x008,0x030,0x050,0x060,0x0b0,0x0c0};
+    const ULONG *List;ULONG Count;
+    if(Region==MtkCamPowerSpm){List=Spm;Count=sizeof(Spm)/sizeof(Spm[0]);}
+    else if(Region==MtkCamPowerInfra){List=Infra;Count=sizeof(Infra)/sizeof(Infra[0]);}
+    else if(Region==MtkCamPowerTopckgen){List=Top;Count=sizeof(Top)/sizeof(Top[0]);}
+    else return 0;
+    for(ULONG I=0;I<Count;I++)if(List[I]==Offset)return 1;
+    return 0;
+}
+static volatile ULONG *SpmCamRegister(MTK_SPM_PROVIDER *S,MTK_CAM_POWER_REGION Region,ULONG Offset) {
+    return (volatile ULONG *)((UCHAR *)S->Mappings[Region]+Offset);
+}
+static int SpmCamEntered(MTK_SPM_PROVIDER *S,ULONGLONG Token) {
+    return SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE &&
+        Token && S->CamToken==Token && !S->CamQuarantined && S->CamEntered &&
+        S->AccessThread==KeGetCurrentThread() && SpmReady(S)==STATUS_SUCCESS;
+}
+static NTSTATUS SpmCamDeny(MTK_SPM_PROVIDER *S) {
+    if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->CamQuarantined=1;
+    return STATUS_ACCESS_DENIED;
+}
+static NTSTATUS NTAPI SpmCamAcquire(PVOID Context,PULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Token,sizeof(*Token)) || SpmOverlap(S,sizeof(*S),Token,sizeof(*Token)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->CamReferences<=0 || S->Quarantined || S->ReferenceFault || S->CamQuarantined)
+        return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->CamToken)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if(S->CamGeneration==UINT64_MAX)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    S->CamToken=++S->CamGeneration;
+    S->Lifetime.Reference(S->Lifetime.Context);
+    *Token=S->CamToken;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static NTSTATUS NTAPI SpmCamEnter(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(!Token || S->CamToken!=Token)return SpmUnlock(S,STATUS_ACCESS_DENIED);
+    if(S->CamQuarantined || S->Quarantined || S->ReferenceFault)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->AccessThread)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    S->AccessThread=KeGetCurrentThread();S->CamEntered=1;
+    return STATUS_SUCCESS; /* mutex spans the whole hardware operation */
+}
+static NTSTATUS NTAPI SpmCamRead32(PVOID Context,ULONGLONG Token,MTK_CAM_POWER_REGION Region,ULONG Offset,PULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(!SpmCamEntered(S,Token) || (ULONG)Region>=MTK_SPM_REGIONS || !SpmCamReadAllowed(Region,Offset) ||
+       !SpmRange(Value,sizeof(*Value)) || SpmOverlap(S,sizeof(*S),Value,sizeof(*Value)))
+        return SpmCamDeny(S);
+    *Value=READ_REGISTER_ULONG(SpmCamRegister(S,Region,Offset));
+    return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI SpmCamWrite32(PVOID Context,ULONGLONG Token,MTK_CAM_POWER_REGION Region,ULONG Offset,ULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(!SpmCamEntered(S,Token) || (ULONG)Region>=MTK_SPM_REGIONS)return SpmCamDeny(S);
+    if(Region==MtkCamPowerSpm && Offset==0) {
+        /* The shared register-control key: only bit 0 may be set. */
+        NTSTATUS Result=SpmConnEnableSpmClock(S,Value);
+        return Result==STATUS_ACCESS_DENIED?SpmCamDeny(S):Result;
+    }
+    if(Region==MtkCamPowerSpm && Offset==SPM_CAM_PWR_CON) {
+        volatile ULONG *Register=SpmCamRegister(S,Region,Offset);
+        ULONG Live=READ_REGISTER_ULONG(Register);
+        if(Live==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+        if((Value^Live)&~(SPM_CAM_PWR_CON_CLIENT|SPM_CAM_PWR_CON_ACK))return SpmCamDeny(S);
+        WRITE_REGISTER_ULONG(Register,(Value&~SPM_CAM_PWR_CON_ACK)|(Live&SPM_CAM_PWR_CON_ACK));
+        return STATUS_SUCCESS;
+    }
+    if(Region==MtkCamPowerInfra && (Offset==0x2d4 || Offset==0x2d8)) {
+        if(!Value || (Value&~0xfU))return SpmCamDeny(S);
+        WRITE_REGISTER_ULONG(SpmCamRegister(S,Region,Offset),Value);
+        return STATUS_SUCCESS;
+    }
+    if(Region==MtkCamPowerTopckgen) {
+        for(ULONG I=0;I<sizeof(SpmCamTopFields)/sizeof(SpmCamTopFields[0]);I++) {
+            if(SpmCamTopFields[I].Offset!=Offset)continue;
+            if(!Value || (Value&~SpmCamTopFields[I].Mask))return SpmCamDeny(S);
+            WRITE_REGISTER_ULONG(SpmCamRegister(S,Region,Offset),Value);
+            return STATUS_SUCCESS;
+        }
+    }
+    return SpmCamDeny(S);
+}
+static VOID NTAPI SpmCamLeave(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !SpmRange(S,sizeof(*S)) || ((uintptr_t)S&7u) ||
+       S->Signature!=SPM_SIGNATURE || !Token || S->CamToken!=Token || !S->CamEntered ||
+       S->AccessThread!=KeGetCurrentThread()) {
+        (void)SpmCamDeny(S);
+        return; /* Never release another thread's or another lease's mutex. */
+    }
+    if(Quarantine)S->CamQuarantined=1;
+    S->CamEntered=0;S->AccessThread=0;KeReleaseMutex(&S->Mutex,FALSE);
+}
+static NTSTATUS NTAPI SpmCamRelease(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!Token || S->CamToken!=Token)return SpmUnlock(S,STATUS_ACCESS_DENIED);
+    /* An entered bracket keeps the gate; a poisoned lease retains the token
+       because the hardware journal is uncertain until the provider restarts. */
+    if(S->CamEntered || S->CamQuarantined)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    S->CamToken=0;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+    return STATUS_SUCCESS;
+}
+static void SpmCamHold(MTK_SPM_PROVIDER *S) {
+    ++S->CamReferences;
+    S->Lifetime.Reference(S->Lifetime.Context);
+}
+static VOID NTAPI SpmCamReference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->CamReferences>0 && S->CamReferences<MAXLONG)SpmCamHold(S);
+    else S->ReferenceFault=1;
+    SpmUnlock(S,STATUS_SUCCESS);
+}
+static VOID NTAPI SpmCamDereference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->CamReferences<=0) {
+        S->ReferenceFault=1;
+        SpmUnlock(S,STATUS_DRIVER_INTERNAL_ERROR);
+        return;
+    }
+    --S->CamReferences;
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+}
+NTSTATUS MtkSpmGetCamPower(MTK_SPM_PROVIDER *S,MTK_CAM_POWER_INTERFACE *Out) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->Quarantined || S->ReferenceFault || S->CamQuarantined)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->CamReferences==MAXLONG)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    MTK_CAM_POWER_INTERFACE Interface={
+        {sizeof(Interface),MTK_CAM_POWER_INTERFACE_VERSION,S,SpmCamReference,SpmCamDereference},
+        SpmCamAcquire,SpmCamEnter,SpmCamRead32,SpmCamWrite32,SpmCamLeave,SpmCamRelease
+    };
+    SpmCamHold(S);
+    *Out=Interface;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+
+/* VDEC and VENC share one power lease with independent lifetime and revocation. */
+static volatile ULONG *SpmVcodecRegister(MTK_SPM_PROVIDER *S,MTK_VCODEC_POWER_REGION Region,ULONG Offset) {
+    return (volatile ULONG *)((UCHAR *)S->Mappings[Region]+Offset);
+}
+static int SpmVcodecEntered(MTK_SPM_PROVIDER *S,ULONGLONG Token) {
+    return SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE &&
+        Token && S->VcodecToken==Token && !S->VcodecQuarantined && S->VcodecEntered &&
+        S->AccessThread==KeGetCurrentThread() && SpmReady(S)==STATUS_SUCCESS;
+}
+static NTSTATUS SpmVcodecDeny(MTK_SPM_PROVIDER *S) {
+    if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->VcodecQuarantined=1;
+    return STATUS_ACCESS_DENIED;
+}
+static NTSTATUS NTAPI SpmVcodecAcquire(PVOID Context,PULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Token,sizeof(*Token)) || SpmOverlap(S,sizeof(*S),Token,sizeof(*Token)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->VcodecReferences<=0 || S->Quarantined || S->ReferenceFault || S->VcodecQuarantined)
+        return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->VcodecToken)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if(S->VcodecGeneration==UINT64_MAX)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    S->VcodecToken=++S->VcodecGeneration;
+    S->Lifetime.Reference(S->Lifetime.Context);
+    *Token=S->VcodecToken;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static NTSTATUS NTAPI SpmVcodecEnter(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(!Token || S->VcodecToken!=Token)return SpmUnlock(S,STATUS_ACCESS_DENIED);
+    if(S->VcodecQuarantined || S->Quarantined || S->ReferenceFault)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->AccessThread)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    S->AccessThread=KeGetCurrentThread();S->VcodecEntered=1;
+    return STATUS_SUCCESS; /* mutex spans the whole hardware operation */
+}
+static NTSTATUS NTAPI SpmVcodecRead32(PVOID Context,ULONGLONG Token,MTK_VCODEC_POWER_REGION Region,ULONG Offset,PULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    int Allowed=(Region==MtkVcodecPowerSpm && (Offset==0 || Offset==0x16c || Offset==0x170 ||
+                    Offset==0x340 || Offset==0x348 || Offset==0x354)) ||
+        (Region==MtkVcodecPowerInfra && (Offset==0x2d0 || Offset==0x2ec)) ||
+        (Region==MtkVcodecPowerTopckgen && Offset==0xf0);
+    if(!SpmVcodecEntered(S,Token) || !Allowed || !SpmRange(Value,sizeof(*Value)) ||
+       SpmOverlap(S,sizeof(*S),Value,sizeof(*Value)))return SpmVcodecDeny(S);
+    *Value=READ_REGISTER_ULONG(SpmVcodecRegister(S,Region,Offset));
+    return *Value==MAXULONG?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;
+}
+/* The active display owns DISP. Never toggle its domain under scanout.
+   The two status registers and power control must agree. */
+static NTSTATUS NTAPI SpmVcodecParentGet(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    ULONG A,B,Power;
+    if(!SpmVcodecEntered(S,Token))return SpmVcodecDeny(S);
+    if(S->VcodecParent)return STATUS_DEVICE_BUSY;
+    if(SpmVcodecRead32(S,Token,MtkVcodecPowerSpm,0x16c,&A)!=STATUS_SUCCESS ||
+       SpmVcodecRead32(S,Token,MtkVcodecPowerSpm,0x170,&B)!=STATUS_SUCCESS ||
+       SpmVcodecRead32(S,Token,MtkVcodecPowerSpm,0x354,&Power)!=STATUS_SUCCESS)
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    if(!(A&B&(1u<<21)) || (Power&0x111fu)!=0xdu)return STATUS_DEVICE_NOT_READY;
+    S->VcodecParent=1;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI SpmVcodecParentPut(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(!SpmVcodecEntered(S,Token) || !S->VcodecParent)return SpmVcodecDeny(S);
+    S->VcodecParent=0;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI SpmVcodecSetVcoreFloor(PVOID Context,ULONGLONG Token,ULONG Microvolts) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(!SpmVcodecEntered(S,Token) || !S->VcodecParent)return SpmVcodecDeny(S);
+    /* SPM0 has no DVFSRC register resource. Never acknowledge an unmade vote. */
+    return Microvolts?STATUS_NOT_SUPPORTED:STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI SpmVcodecWrite32(PVOID Context,ULONGLONG Token,MTK_VCODEC_POWER_REGION Region,ULONG Offset,ULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    ULONG Mask=0;
+    if(!SpmVcodecEntered(S,Token) || !S->VcodecParent)return SpmVcodecDeny(S);
+    if(Region==MtkVcodecPowerSpm && Offset==0) {
+        NTSTATUS Result=SpmConnEnableSpmClock(S,Value);
+        return Result==STATUS_ACCESS_DENIED?SpmVcodecDeny(S):Result;
+    }
+    if(Region==MtkVcodecPowerSpm && (Offset==0x340 || Offset==0x348)) {
+        volatile ULONG *Reg=SpmVcodecRegister(S,Region,Offset);
+        ULONG Live=READ_REGISTER_ULONG(Reg);
+        if(Live==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+        if((Value^Live)&~0x111fu)return SpmVcodecDeny(S);
+        WRITE_REGISTER_ULONG(Reg,(Value&~0x1000u)|(Live&0x1000u));
+        return STATUS_SUCCESS;
+    }
+    if(Region==MtkVcodecPowerInfra && (Offset==0x2d4 || Offset==0x2d8))Mask=0x0f000000u;
+    /* Only the two gates and update strobes. Retain the selected parents. */
+    if(Region==MtkVcodecPowerTopckgen) {
+        if(Offset==0xf4 || Offset==0xf8)Mask=0x8080u;
+        if(Offset==0x08)Mask=0x06000000u;
+    }
+    if(!Value || (Value&~Mask))return SpmVcodecDeny(S);
+    WRITE_REGISTER_ULONG(SpmVcodecRegister(S,Region,Offset),Value);
+    return STATUS_SUCCESS;
+}
+static VOID NTAPI SpmVcodecLeave(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !SpmRange(S,sizeof(*S)) || ((uintptr_t)S&7u) ||
+       S->Signature!=SPM_SIGNATURE || !Token || S->VcodecToken!=Token || !S->VcodecEntered ||
+       S->AccessThread!=KeGetCurrentThread()) {
+        (void)SpmVcodecDeny(S);
+        return; /* Never release another thread's or another lease's mutex. */
+    }
+    if(Quarantine)S->VcodecQuarantined=1;
+    S->VcodecEntered=0;S->AccessThread=0;KeReleaseMutex(&S->Mutex,FALSE);
+}
+static NTSTATUS NTAPI SpmVcodecRelease(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!Token || S->VcodecToken!=Token)return SpmUnlock(S,STATUS_ACCESS_DENIED);
+    /* An entered bracket keeps the gate; a poisoned lease retains the token
+       because the hardware journal is uncertain until the provider restarts. */
+    if(S->VcodecEntered || S->VcodecParent || S->VcodecQuarantined)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    S->VcodecToken=0;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+    return STATUS_SUCCESS;
+}
+static void SpmVcodecHold(MTK_SPM_PROVIDER *S) {
+    ++S->VcodecReferences;
+    S->Lifetime.Reference(S->Lifetime.Context);
+}
+static VOID NTAPI SpmVcodecReference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->VcodecReferences>0 && S->VcodecReferences<MAXLONG)SpmVcodecHold(S);
+    else S->ReferenceFault=1;
+    SpmUnlock(S,STATUS_SUCCESS);
+}
+static VOID NTAPI SpmVcodecDereference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->VcodecReferences<=0) {
+        S->ReferenceFault=1;
+        SpmUnlock(S,STATUS_DRIVER_INTERNAL_ERROR);
+        return;
+    }
+    --S->VcodecReferences;
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+}
+NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *S,MTK_VCODEC_POWER_INTERFACE *Out) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->Quarantined || S->ReferenceFault || S->VcodecQuarantined)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->VcodecReferences==MAXLONG)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    MTK_VCODEC_POWER_INTERFACE Interface={
+        {sizeof(Interface),MTK_VCODEC_POWER_INTERFACE_VERSION,S,SpmVcodecReference,SpmVcodecDereference},
+        SpmVcodecAcquire,SpmVcodecEnter,SpmVcodecRead32,SpmVcodecWrite32,
+        SpmVcodecParentGet,SpmVcodecParentPut,SpmVcodecSetVcoreFloor,SpmVcodecLeave,SpmVcodecRelease
+    };
+    SpmVcodecHold(S);
+    *Out=Interface;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+
+/* The exclusive MD1 (modem) power lease: a masked whitelist like the CONN
+   lease, held only around one client power sequence. Acquire and Release do
+   no MMIO; the client owns the stock order. Fields: md_sys1_platform.c
+   srclken_o1_on/off and md1_topclkgen_on/off; mtk-scpsys-mt6789.c MD domain
+   (control 0x300, status bit 0, external buck isolation 0x398 bits 0..1 and
+   the two BUS_PROT_IGN steps); clk-mt6789-bus.c CCIF/CCIF1/CCIF4/CCIF5 and
+   DPMAIF_MAIN gates named by the stock ccifdriver and dpmaif nodes;
+   clk-mt6789.c dpmaif_main_sel; ccci_hif_dpmaif.c dpmaif_late_init routing. */
+enum {
+    MdSrclkenO1,MdControl,MdStatus,MdStatusSecond,MdBuckIso,
+    MdProtect,MdProtectAck,MdProtectSecond,MdProtectSecondAck,
+    MdGateFirst,MdGateThird,MdDpmaifControl,MdTopClock,MdDpmaifMux,MdFieldCount
+};
+static const struct {
+    MTK_MD_POWER_REGION Region;
+    ULONG Offset,Mask,WriteMask;
+} SpmMdFields[MdFieldCount]={
+    {MtkMdPowerSpm,0x008,0x00200000,0x00200000}, /* SPM_POWER_ON_VAL1, DT srclken-o1 */
+    {MtkMdPowerSpm,0x300,0x0000001f,0x00000005}, /* MD1_PWR_CON: PWR_RST_B, PWR_ON */
+    {MtkMdPowerSpm,0x16c,0x00000001,0},
+    {MtkMdPowerSpm,0x170,0x00000001,0},
+    {MtkMdPowerSpm,0x398,0x00000003,0x00000003},
+    {MtkMdPowerInfra,0x220,0x00000080,0},        /* MT6789_TOP_AXI_PROT_EN_MD */
+    {MtkMdPowerInfra,0x228,0x00000080,0},
+    {MtkMdPowerInfra,0xb80,0x00008421,0},        /* MT6789_TOP_AXI_PROT_EN_INFRA_VDNR_MD */
+    {MtkMdPowerInfra,0xb90,0x00008421,0},
+    {MtkMdPowerInfra,0x094,0x04803000,0},        /* CG1: CCIF1_AP/MD 12/13, CCIF_AP 23, CCIF_MD 26 */
+    {MtkMdPowerInfra,0x0c8,0x24000400,0},        /* CG3: CCIF5_MD 10, DPMAIF_MAIN 26, CCIF4_MD 29 */
+    {MtkMdPowerInfra,0xc00,0x00003000,0x00003000}, /* INFRA_DPMAIF_CTRL_REG IP busy/wakeup */
+    {MtkMdPowerTopckgen,0x000,0x00000300,0x00000300},
+    {MtkMdPowerTopckgen,0x0e0,0x87000000,0}      /* CLK_CFG_13 dpmaif_main_sel mux and pdn */
+};
+static volatile ULONG *SpmMdRegister(MTK_SPM_PROVIDER *S,MTK_MD_POWER_REGION Region,ULONG Offset) {
+    return (volatile ULONG *)((UCHAR *)S->Mappings[Region]+Offset);
+}
+static ULONG SpmMdField(MTK_MD_POWER_REGION Region,ULONG Offset) {
+    ULONG Field=0;
+    while(Field<MdFieldCount && (Region!=SpmMdFields[Field].Region || Offset!=SpmMdFields[Field].Offset))++Field;
+    return Field;
+}
+/* Set/clear aliases accept only the stock values: one bus-protection mask
+   per step, nonzero subsets of the leased gates, the dpmaif_main pdn bit and
+   its CLK_CFG_UPDATE1 bit (mtk_clk_mux_enable_setclr writes clr, then upd),
+   and the single reset bits of ccci_hif_ccif.c ccci_reset_ccif_hw (CCIF0,
+   ccif_hw_reset_ver 0) and ccci_hif_dpmaif.c dpmaif_hw_reset (DPMAIF PD and
+   AO domains) in INFRA_RST0/RST1. */
+static BOOLEAN SpmMdAlias(MTK_MD_POWER_REGION Region,ULONG Offset,ULONG Value) {
+    if(Region==MtkMdPowerInfra)switch(Offset) {
+    case 0x2a0:case 0x2a4:return Value==SpmMdFields[MdProtect].Mask;
+    case 0xb84:case 0xb88:return Value==0x8401u || Value==0x20u; /* MD1 domain or DPMAIF reset */
+    case 0x088:case 0x08c:return Value && !(Value&~SpmMdFields[MdGateFirst].Mask);
+    case 0x0c0:case 0x0c4:return Value && !(Value&~SpmMdFields[MdGateThird].Mask);
+    case 0x150:case 0x154:return Value==1u<<8 || Value==1u<<2; /* PD: CCIF0, DPMAIF */
+    case 0x140:case 0x144:return Value==1u<<6;                 /* AO: DPMAIF */
+    default:return FALSE;
+    }
+    if(Region==MtkMdPowerTopckgen)switch(Offset) {
+    case 0x0e4:case 0x0e8:return Value==0x80000000u;
+    case 0x008:return Value==1u<<24;
+    default:return FALSE;
+    }
+    return FALSE;
+}
+static NTSTATUS SpmMdLease(const MTK_SPM_PROVIDER *S,ULONGLONG Token) {
+    NTSTATUS Result=SpmReady(S);
+    if(Result!=STATUS_SUCCESS)return Result;
+    return Token && S->MdToken==Token?STATUS_SUCCESS:STATUS_ACCESS_DENIED;
+}
+static NTSTATUS NTAPI SpmMdAcquire(PVOID Context,PULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Token,sizeof(*Token)) || SpmOverlap(S,sizeof(*S),Token,sizeof(*Token)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->MdReferences<=0 || S->Quarantined || S->ReferenceFault)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->MdToken)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if(S->MdGeneration==UINT64_MAX)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    S->MdToken=++S->MdGeneration;
+    S->Lifetime.Reference(S->Lifetime.Context);
+    *Token=S->MdToken;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static NTSTATUS NTAPI SpmMdRead(PVOID Context,ULONGLONG Token,MTK_MD_POWER_REGION Region,ULONG Offset,PULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Value,sizeof(*Value)) || SpmOverlap(S,sizeof(*S),Value,sizeof(*Value)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmMdLease(S,Token);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    ULONG Mask;
+    if(Region==MtkMdPowerSpm && Offset==0)Mask=0xffff; /* shared keyed enable */
+    else {
+        ULONG Field=SpmMdField(Region,Offset);
+        if(Field==MdFieldCount)return SpmUnlock(S,STATUS_ACCESS_DENIED);
+        Mask=SpmMdFields[Field].Mask;
+    }
+    ULONG Live=READ_REGISTER_ULONG(SpmMdRegister(S,Region,Offset));
+    if(Live==MAXULONG)return SpmUnlock(S,STATUS_DEVICE_HARDWARE_ERROR);
+    *Value=Live&Mask;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static NTSTATUS NTAPI SpmMdWrite(PVOID Context,ULONGLONG Token,MTK_MD_POWER_REGION Region,ULONG Offset,ULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    Result=SpmMdLease(S,Token);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    /* md_sys1_platform.c srclken_o1_on writes the same stock key as CONN. */
+    if(Region==MtkMdPowerSpm && Offset==0)return SpmUnlock(S,SpmConnEnableSpmClock(S,Value));
+    if(SpmMdAlias(Region,Offset,Value)) {
+        WRITE_REGISTER_ULONG(SpmMdRegister(S,Region,Offset),Value);
+        return SpmUnlock(S,STATUS_SUCCESS);
+    }
+    ULONG Field=SpmMdField(Region,Offset);
+    if(Field==MdFieldCount || !SpmMdFields[Field].WriteMask || (Value&~SpmMdFields[Field].WriteMask))
+        return SpmUnlock(S,STATUS_ACCESS_DENIED);
+    volatile ULONG *Register=SpmMdRegister(S,Region,Offset);
+    ULONG Live=READ_REGISTER_ULONG(Register);
+    if(Live==MAXULONG)return SpmUnlock(S,STATUS_DEVICE_HARDWARE_ERROR);
+    ULONG Updated=(Live&~SpmMdFields[Field].WriteMask)|Value;
+    if(Updated!=Live)WRITE_REGISTER_ULONG(Register,Updated);
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static NTSTATUS NTAPI SpmMdRelease(PVOID Context,ULONGLONG Token) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    Result=SpmMdLease(S,Token);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    S->MdToken=0;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+    return STATUS_SUCCESS;
+}
+static void SpmMdHold(MTK_SPM_PROVIDER *S) {
+    ++S->MdReferences;
+    S->Lifetime.Reference(S->Lifetime.Context);
+}
+static VOID NTAPI SpmMdReference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->MdReferences>0 && S->MdReferences<MAXLONG)SpmMdHold(S);
+    else S->ReferenceFault=1;
+    SpmUnlock(S,STATUS_SUCCESS);
+}
+static VOID NTAPI SpmMdDereference(PVOID Context) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(SpmLock(S)!=STATUS_SUCCESS)return;
+    if(S->MdReferences<=0) {
+        S->ReferenceFault=1;
+        SpmUnlock(S,STATUS_DRIVER_INTERNAL_ERROR);
+        return;
+    }
+    --S->MdReferences;
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    SpmUnlock(S,STATUS_SUCCESS);
+    Life.Dereference(Life.Context);
+}
+NTSTATUS MtkSpmGetMdPower(MTK_SPM_PROVIDER *S,MTK_MD_POWER_INTERFACE *Out) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->Quarantined || S->ReferenceFault)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->MdReferences==MAXLONG)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    MTK_MD_POWER_INTERFACE Interface={
+        {sizeof(Interface),MTK_MD_POWER_INTERFACE_VERSION,S,SpmMdReference,SpmMdDereference},
+        SpmMdAcquire,SpmMdRead,SpmMdWrite,SpmMdRelease
+    };
+    SpmMdHold(S);
+    *Out=Interface;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+
+NTSTATUS MtkSpmInitialize(MTK_SPM_PROVIDER *S,const MTK_SPM_LIFETIME *Life) {
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !SpmRange(S,sizeof(*S)) || ((uintptr_t)S&7u) ||
+       !SpmRange(Life,sizeof(*Life)) || SpmOverlap(S,sizeof(*S),Life,sizeof(*Life)) ||
+       !Life->Reference || !Life->Dereference)return STATUS_INVALID_PARAMETER;
+    if(S->Signature || S->Started || S->Closing || S->Removed ||
+       S->ConnReferences || S->ConnToken || S->MfgReferences || S->MfgToken || S->AccessThread ||
+       S->MdReferences || S->MdToken || S->CamReferences || S->CamToken || S->CamEntered ||
+       S->VcodecReferences || S->VcodecToken || S->VcodecEntered || S->VcodecQuarantined || S->VcodecParent ||
+       S->Quarantined || S->ReferenceFault || S->MfgQuarantined || S->CamQuarantined)return STATUS_DEVICE_BUSY;
+    S->Lifetime=*Life;KeInitializeMutex(&S->Mutex,0);S->Signature=SPM_SIGNATURE;return STATUS_SUCCESS;
+}
+NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *S,const CM_RESOURCE_LIST *Raw,const CM_RESOURCE_LIST *Translated) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(S->Closing || S->Removed || S->Quarantined || S->ReferenceFault)return SpmUnlock(S,STATUS_DELETE_PENDING);
+    if(S->Started || S->ConnReferences || S->ConnToken || S->MfgReferences || S->MfgToken ||
+       S->MdReferences || S->MdToken || S->CamReferences || S->CamToken || S->CamEntered ||
+       S->VcodecReferences || S->VcodecToken || S->VcodecEntered || S->VcodecQuarantined || S->VcodecParent ||
+       S->AccessThread || S->MfgQuarantined || S->CamQuarantined)
+        return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    /* Content, not layout: Version/Revision and descriptors of other types or
+       unrelated addresses do not decide START. Raw and translated lists stay
+       parallel; each of the four DT regions must appear exactly once. */
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawItems[MALI_RESOURCE_MAX_PARTIAL],*TranslatedItems[MALI_RESOURCE_MAX_PARTIAL];
+    ULONG Count=MaliResourceFlatten(Raw,RawItems,MALI_RESOURCE_MAX_PARTIAL);
+    if(!Count || MaliResourceFlatten(Translated,TranslatedItems,MALI_RESOURCE_MAX_PARTIAL)!=Count)
+        return SpmUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
+    ULONG Seen=0;
+    for(ULONG I=0;I<Count;I++) {
+        const CM_PARTIAL_RESOURCE_DESCRIPTOR *A=RawItems[I],*B=TranslatedItems[I];
+        if(A->Type!=B->Type)return SpmUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
+        if(A->Type!=CmResourceTypeMemory)continue;
+        ULONG Index=0;while(Index<MTK_SPM_REGIONS && (uint64_t)A->u.Memory.Start.QuadPart!=SpmBases[Index])++Index;
+        if(Index==MTK_SPM_REGIONS)continue;
+        if((Seen&(1u<<Index)) ||
+           A->ShareDisposition!=CmResourceShareDeviceExclusive || B->ShareDisposition!=CmResourceShareDeviceExclusive ||
+           (A->Flags&CM_RESOURCE_MEMORY_WRITEABILITY_MASK)!=CM_RESOURCE_MEMORY_READ_WRITE ||
+           (B->Flags&CM_RESOURCE_MEMORY_WRITEABILITY_MASK)!=CM_RESOURCE_MEMORY_READ_WRITE ||
+           A->u.Memory.Length!=4096 || B->u.Memory.Length!=4096 || A->u.Memory.Start.QuadPart!=B->u.Memory.Start.QuadPart)
+            return SpmUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
+        Seen|=1u<<Index;S->Raw[Index]=*A;S->Translated[Index]=*B;
+    }
+    if(Seen!=(1u<<MTK_SPM_REGIONS)-1u)return SpmUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
+    for(ULONG I=0;I<MTK_SPM_REGIONS;I++) {
+        S->Mappings[I]=MmMapIoSpaceEx(S->Translated[I].u.Memory.Start,4096,PAGE_READWRITE|PAGE_NOCACHE);
+        if(!S->Mappings[I]) {
+            for(ULONG J=I;J-->0;){MmUnmapIoSpace(S->Mappings[J],4096);S->Mappings[J]=0;}
+            return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+        }
+    }
+    S->Started=1;S->Stopping=0;S->Suspended=0;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static int SpmIdle(const MTK_SPM_PROVIDER *S) {
+    return !S->ConnReferences && !S->ConnToken && !S->MfgReferences && !S->MfgToken &&
+        !S->MdReferences && !S->MdToken && !S->CamReferences && !S->CamToken && !S->CamEntered &&
+        !S->VcodecReferences && !S->VcodecToken && !S->VcodecEntered && !S->VcodecParent && !S->VcodecQuarantined &&
+        !S->AccessThread && !S->Quarantined && !S->ReferenceFault && !S->MfgQuarantined && !S->CamQuarantined;
+}
+NTSTATUS MtkSpmSetStopping(MTK_SPM_PROVIDER *S,ULONG Minor) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(Minor!=IRP_MN_QUERY_STOP_DEVICE && Minor!=IRP_MN_QUERY_REMOVE_DEVICE && Minor!=IRP_MN_STOP_DEVICE)
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    if(S->Closing || S->Removed)return SpmUnlock(S,STATUS_DELETE_PENDING);
+    if(!SpmIdle(S) || (S->Stopping && S->Stopping!=Minor &&
+        !(Minor==IRP_MN_STOP_DEVICE && S->Stopping==IRP_MN_QUERY_STOP_DEVICE)))return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    S->Stopping=Minor;return SpmUnlock(S,STATUS_SUCCESS);
+}
+NTSTATUS MtkSpmCancelStopping(MTK_SPM_PROVIDER *S,ULONG Minor) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(Minor!=IRP_MN_CANCEL_STOP_DEVICE && Minor!=IRP_MN_CANCEL_REMOVE_DEVICE)return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    if(!S->Closing && !S->Removed &&
+       ((Minor==IRP_MN_CANCEL_STOP_DEVICE && S->Stopping==IRP_MN_QUERY_STOP_DEVICE) ||
+        (Minor==IRP_MN_CANCEL_REMOVE_DEVICE && S->Stopping==IRP_MN_QUERY_REMOVE_DEVICE)))S->Stopping=0;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+static void SpmUnmap(MTK_SPM_PROVIDER *S) {
+    for(ULONG I=MTK_SPM_REGIONS;I-->0;)if(S->Mappings[I]){MmUnmapIoSpace(S->Mappings[I],4096);S->Mappings[I]=0;}
+    S->Started=0;
+}
+NTSTATUS MtkSpmStop(MTK_SPM_PROVIDER *S) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmIdle(S))return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    SpmUnmap(S);S->Stopping=IRP_MN_STOP_DEVICE;return SpmUnlock(S,STATUS_SUCCESS);
+}
+NTSTATUS MtkSpmWithdraw(MTK_SPM_PROVIDER *S) {
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !S || S->Signature!=SPM_SIGNATURE)return STATUS_INVALID_PARAMETER;
+    InterlockedExchange(&S->Closing,1);
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    InterlockedExchange(&S->Removed,1);
+    ULONG Revoked=(S->ConnToken?1u:0u)+(S->MfgToken?1u:0u)+(S->CamToken?1u:0u)+(S->VcodecToken?1u:0u)+(S->MdToken?1u:0u);
+    MTK_SPM_LIFETIME Life=S->Lifetime;
+    S->ConnToken=0;S->MfgToken=0;S->CamToken=0;S->VcodecToken=0;S->VcodecParent=0;S->MdToken=0;
+    SpmUnlock(S,STATUS_SUCCESS);
+    while(Revoked--)Life.Dereference(Life.Context);
+    return STATUS_SUCCESS;
+}
+NTSTATUS MtkSpmClose(MTK_SPM_PROVIDER *S) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;S->Closing=1;
+    if(!SpmIdle(S))return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    SpmUnmap(S);return SpmUnlock(S,STATUS_SUCCESS);
+}
+
+NTSTATUS MtkSpmSuspend(MTK_SPM_PROVIDER *S) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!S->Started || S->Closing || S->Removed || S->Quarantined || S->ReferenceFault)
+        return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    /* Clients may retain their software interfaces and the unentered MFG and
+       CAM leases, but no active CONN or MD1 lease or entered hardware operation may
+       cross the owner's power boundary. */
+    if(S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    S->Suspended=1;return SpmUnlock(S,STATUS_SUCCESS);
+}
+NTSTATUS MtkSpmResume(MTK_SPM_PROVIDER *S) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!S->Started || S->Closing || S->Removed || S->Quarantined || S->ReferenceFault)
+        return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->AccessThread)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    S->Suspended=0;return SpmUnlock(S,STATUS_SUCCESS);
+}
+NTSTATUS MtkSpmFencePower(MTK_SPM_PROVIDER *S) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!S->Started || S->Closing || S->Removed || S->Quarantined || S->ReferenceFault)
+        return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    S->Suspended=1;return SpmUnlock(S,STATUS_SUCCESS);
+}

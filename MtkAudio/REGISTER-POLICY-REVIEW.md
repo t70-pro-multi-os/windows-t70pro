@@ -3,7 +3,7 @@
 This review is about data semantics only. It adds no hardware access, power or
 reset operation, automatic enumeration, or guessed board state.
 
-## T70 stock evidence
+## MT6789 stock evidence
 
 For the already identified snd-soc-aw882xx.ko (SHA256
 `ea99858a0dffa782cf024871793c7b897839c6fdb3020a7344f47a982cd04f0f`),
@@ -26,7 +26,7 @@ selected current control state, records volume and efuse-mode information,
 changes a transmit setting, skips a calibration register's original value,
 and subsequently invokes calibration logic. These observations prove why a
 raw list is insufficient; they do not establish identical handling in the
-T70 family driver. Its failure behavior must also be checked independently,
+MT6789 family driver. Its failure behavior must also be checked independently,
 not inferred from the public routine's return path.
 
 ## Outcome
@@ -83,7 +83,7 @@ speaker initialization. No firmware build or device access occurred.
 
 ## Executable independent subset: selected-profile attenuation
 
-`AwSpbProfileVolume` now connects the validated T70 channel/profile selection
+`AwSpbProfileVolume` now connects the validated MT6789 channel/profile selection
 and existing stock-derived volume setter to the actual WDF SPB transport. It
 requires an already opened, externally pinned/serialized target and a board
 provider's verified target/tuple association. It validates the whole ACF and
@@ -101,11 +101,11 @@ TX-enable, PLL, calibration or any unknown register, or claim mute/power state.
 The full register-bin and startup remain unimplemented in this path because
 special power/calibration handling cannot be replaced with raw writes.
 
-The T70 descriptor and setter evidence for init+requested clamp/encoding is
+The tablet descriptor and setter evidence for init+requested clamp/encoding is
 recorded in README.md (0x1306c..0x1307c,0x14154/0x14164,720 limit). Current
 upstream aw88261_dev_reg_update independently extracts init volume from the
 SYSCTRL2 record, but its live setter now takes an already selected control
-volume directly. We retain the T70 stock semantics rather than claim that the
+volume directly. We retain the tablet stock semantics rather than claim that the
 current upstream complete startup/setter policy is identical. No GPL source
 was copied; the new adapter composes existing independently written components.
 https://github.com/torvalds/linux/blob/master/sound/soc/codecs/aw88261.c
@@ -140,7 +140,7 @@ power transition is performed to create that state. No SYSCTRL, PLL, TX enable,
 calibration or AFE routing write is added. Full codec/AFE wire compatibility and
 playback remain separate; writing slot selectors does not enable transmission.
 Public driver and register definitions were used as factual references, not
-copied implementation or a replacement for T70 wiring evidence:
+copied implementation or a replacement for MT6789 wiring evidence:
 https://github.com/torvalds/linux/blob/master/sound/soc/codecs/aw88261.h
 https://github.com/torvalds/linux/blob/master/sound/soc/codecs/aw88261.c
 
@@ -149,7 +149,7 @@ https://github.com/torvalds/linux/blob/master/sound/soc/codecs/aw88261.c
 `AwSpbResources` now consumes two real translated
 `CM_PARTIAL_RESOURCE_DESCRIPTOR` connection resources with their owning
 `WDFDEVICE`s. It checks SERIAL/I2C, reconstructs the full 64-bit Resource Hub ID,
-rejects duplicate IDs and incorrect T70 tuples, then opens both existing
+rejects duplicate IDs and incorrect MT6789 tuples, then opens both existing
 `AwSpbTarget` owners. Failure opening the second target closes the first.
 The supplied tuple must match stock `/soc/i2c@11e01000`: sound-channel 0 at
 0x34, channel 1 at 0x35. These are not asserted physical left/right labels.

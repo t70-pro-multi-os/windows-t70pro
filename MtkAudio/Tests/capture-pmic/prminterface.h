@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * Host shape of the WDK PRM direct-call interface; not a Windows ABI. */
+#ifndef CAPTURE_PMIC_TEST_PRMINTERFACE_H
+#define CAPTURE_PMIC_TEST_PRMINTERFACE_H
+#define PRM_INTERFACE_V1 1
+typedef NTSTATUS PRM_UNLOCK_MODULE(LPGUID);
+typedef NTSTATUS PRM_LOCK_MODULE(LPGUID);
+typedef NTSTATUS PRM_INVOKE_HANDLER(LPGUID,PVOID,ULONG,PULONG64);
+typedef NTSTATUS PRM_QUERY_HANDLER(LPGUID,PBOOLEAN);
+typedef struct {
+  ULONG Version;
+  PRM_UNLOCK_MODULE *UnlockModule;
+  PRM_LOCK_MODULE *LockModule;
+  PRM_INVOKE_HANDLER *InvokeHandler;
+  PRM_QUERY_HANDLER *QueryHandler;
+} PRM_INTERFACE,*PPRM_INTERFACE;
+NTSTATUS ExGetPrmInterface(ULONG Version,PPRM_INTERFACE Interface);
+#endif

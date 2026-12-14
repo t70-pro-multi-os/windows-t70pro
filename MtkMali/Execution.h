@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_EXECUTION_H
-#define T70_MALI_EXECUTION_H
+#ifndef MTK_MALI_EXECUTION_H
+#define MTK_MALI_EXECUTION_H
 #include "MaliJm.h"
 #define MALI_EXEC_CONTEXTS 64u
 #define MALI_EXEC_QUEUE_DEPTH 32u

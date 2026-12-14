@@ -4,9 +4,9 @@
 #include "DpmaifDma.h"
 #include <limits.h>
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifNormalizeSgSegments (
-  T70_DPMAIF_TX_SEGMENT *Segments,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifNormalizeSgSegments (
+  MTK_DPMAIF_TX_SEGMENT *Segments,
   uint32_t InputCount,
   uint32_t ExpectedBytes,
   uint32_t Capacity,
@@ -21,21 +21,21 @@ T70DpmaifNormalizeSgSegments (
 
   if (Segments == NULL || NormalizedCount == NULL || InputCount == 0U ||
       ExpectedBytes == 0U || ExpectedBytes > UINT16_MAX) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
 
   /* Preflight every element so malformed mappings never leave a partial list. */
   for (Index = 0U; Index < InputCount; ++Index) {
-    const T70_DPMAIF_TX_SEGMENT *Segment = &Segments[Index];
+    const MTK_DPMAIF_TX_SEGMENT *Segment = &Segments[Index];
     int Adjacent;
 
     if (Segment->Length == 0U || Segment->Length > UINT16_MAX ||
-        !T70DpmaifDmaRangeValid(Segment->DmaAddress, Segment->Length)) {
-      return T70DpmaifRingInvalid;
+        !MtkDpmaifDmaRangeValid(Segment->DmaAddress, Segment->Length)) {
+      return MtkDpmaifRingInvalid;
     }
     TotalBytes += Segment->Length;
     if (TotalBytes > ExpectedBytes) {
-      return T70DpmaifRingInvalid;
+      return MtkDpmaifRingInvalid;
     }
 
     Adjacent = OutputCount != 0U &&
@@ -50,16 +50,16 @@ T70DpmaifNormalizeSgSegments (
     }
   }
   if (TotalBytes != ExpectedBytes) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   if (OutputCount > Capacity) {
-    return T70DpmaifRingNoSpace;
+    return MtkDpmaifRingNoSpace;
   }
 
   /* The preflight proved these writes fit and cannot fail. */
   OutputCount = 0U;
   for (Index = 0U; Index < InputCount; ++Index) {
-    const T70_DPMAIF_TX_SEGMENT Segment = Segments[Index];
+    const MTK_DPMAIF_TX_SEGMENT Segment = Segments[Index];
     if (OutputCount != 0U &&
         Segments[OutputCount - 1U].DmaAddress +
             Segments[OutputCount - 1U].Length == Segment.DmaAddress &&
@@ -71,5 +71,5 @@ T70DpmaifNormalizeSgSegments (
     }
   }
   *NormalizedCount = OutputCount;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }

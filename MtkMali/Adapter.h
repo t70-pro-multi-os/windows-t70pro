@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_ADAPTER_H
-#define T70_MALI_ADAPTER_H
+#ifndef MTK_MALI_ADAPTER_H
+#define MTK_MALI_ADAPTER_H
 #include "Allocation.h"
 #define MALI_ADAPTER_ABI_VERSION 1u
 #define MALI_ADAPTER_IMMEDIATE_WRITE 1u

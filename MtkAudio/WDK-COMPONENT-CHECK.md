@@ -9,8 +9,8 @@ case-insensitive VFS overlay (no download or installation by this script):
 
 ```sh
 python3 Windows/MtkAudio/check-wdk-components.py \
-  --cache "$HOME/.cache/t70-official-wdk/10.0.28000.2526" \
-  --output /tmp/t70-audio-wdk-components-new
+  --cache "$HOME/.cache/woa-official-wdk/10.0.28000.2526" \
+  --output /tmp/woa-audio-wdk-components-new
 ```
 
 The output directory must be new and outside the source directory. The script
@@ -25,8 +25,8 @@ compatibility warnings; this is not a warning-free MSVC/WDK build.
 
 ## Observed result
 
-Run `/tmp/t70-audio-wdk-components-3`: **48/48 components compiled**, zero
-unresolved T70 project references. All component objects participate directly
+Run `/tmp/woa-audio-wdk-components-3`: **48/48 components compiled**, zero
+unresolved MT6789 project references. All component objects participate directly
 in the diagnostic link with `/opt:noref`; no fake entry, unresolved-symbol force,
 or dead-code elimination is used to conceal missing consumers.
 
@@ -67,13 +67,13 @@ explicit mapping, DMA adapter or two SPB targets. PortCls creates an FDO attache
 to a supplied real PDO. Its StartDevice callback receives the device's assigned
 resource list. A bare physical address or a fabricated DEVICE_OBJECT cannot
 replace that ownership chain. This describes the Windows API requirement, not
-an assumption that T70 currently has automatic enumeration or an installed PDO.
+an assumption that MT6789 currently has automatic enumeration or an installed PDO.
 
 The official [SysVAD adapter.cpp](https://github.com/microsoft/Windows-driver-samples/blob/main/audio/sysvad/adapter.cpp)
 uses WdfDriverCreate with WdfDriverInitNoDispatchOverride before PortCls driver
 initialization, preserves PortCls dispatch ownership, and combines PortCls
-unload with WdfDriverMiniportUnload. Its virtual-device behavior supplies no T70
-hardware resources and must not be imported as evidence of T70 readiness.
+unload with WdfDriverMiniportUnload. Its virtual-device behavior supplies no MT6789
+hardware resources and must not be imported as evidence of MT6789 readiness.
 Only API relationships were examined; no sample implementation was copied.
 
 [WdfDeviceMiniportCreate](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfminiport/nf-wdfminiport-wdfdeviceminiportcreate)
@@ -123,7 +123,7 @@ pointers. It does not claim rollback of undocumented OS internals or permit a
 previous framework binding.
 
 After the real caller has drained and destroyed all device resources,
-`T70PortClsFinishUnload` invokes PortCls unload before
+`MtkPortClsFinishUnload` invokes PortCls unload before
 [WdfDriverMiniportUnload](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfminiport/nf-wdfminiport-wdfdriverminiportunload).
 The owner is detached before callbacks to prevent a second release of the same
 ownership record. This is a driver-wide, externally serialized lifecycle, **not**
@@ -156,7 +156,7 @@ flags/reserved, fixed SampleSize equal to block alignment, and the existing stri
 40-byte extensible descriptor. Attribute lists, DSOUND, ordinary WAVEFORMATEX and
 other Windows-valid formats are deliberately unsupported. Existing S16 mono/
 stereo and discrete rate checks are reused, not a claim that all these rates
-are routed to the T70 speakers. 24-valid-in-32 returns the explicit normalization-
+are routed to the tablet speakers. 24-valid-in-32 returns the explicit normalization-
 required result and preserves output: it MUST NOT be treated as stream acceptance.
 An eventual direct-mapped WaveRT implementation must reject it until a real safe
 conversion path exists. No stream/pin support, DMA mapping, coherency, ownership,
@@ -309,7 +309,7 @@ link. No actual mapping, device transfer, cache flush or hardware I/O occurred.
 
 ## WaveRT stream preparation consumes the actual DMA logical mapping
 
-`T70WaveRtStreamBase::ConfigureMapped` now connects the stream's validated
+`MtkWaveRtStreamBase::ConfigureMapped` now connects the stream's validated
 rate/format/channel/period metadata to the DMA owner's actual returned logical
 address and buffer length, rebuilds a checked DL1 plan, and invokes the existing
 AFE mapped configure path. The real resource owner calls this explicit method;
@@ -382,8 +382,8 @@ a usable OS audio stream.
 
 The review also distinguishes the hardware/page lifetimes emphasized in
 [Microsoft's buffer-management discussion](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/managing-memory-buffers-rebalance).
-That example concerns HD Audio and is not evidence of T70 power or enumeration
-behavior. No STOP software state is treated as proof that T70 DMA references
+That example concerns HD Audio and is not evidence of MT6789 power or enumeration
+behavior. No STOP software state is treated as proof that MT6789 DMA references
 are gone.
 Final focused tests pass 556 ASan/UBSan assertions across allocation/map/DMA/
 policy failures, all 12 configure failure positions, AFE End failure, output
@@ -402,7 +402,7 @@ provides device-access testing and a logical address, but does not explicitly
 certify the cache/coherency properties of these already-cached WaveRT pages.
 [AllocateCommonBuffer](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nc-wdm-pallocate_common_buffer)
 separately documents device-specific ARM64 coherence selection using ACPI _CCA.
-Neither a mock success nor an MmCached enum establishes that T70 device contract.
+Neither a mock success nor an MmCached enum establishes that MT6789 device contract.
 [MapAllocatedPages](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcls-iportwavertstream-mapallocatedpages)
 requires client-compatible access alignment. No default-success cache provider,
 new ACPI declaration, noncached alias, or hardware experiment was added.
@@ -422,7 +422,7 @@ Host ASan/UBSan/-Werror full regression passed, including 148095 Allocate/Free
 checks: every request 1..4096, a 1536-byte period requiring 12288 bytes for a
 4097-byte request, the maximum size, oversized/UINT32_MAX, and a valid period
 with no page-backed solution. Existing partial-config/recovery tests remain.
-Official ARM64 WDK audit `/tmp/t70-audio-wdk-rounding-1` compiled 55/55 production
+Official ARM64 WDK audit `/tmp/woa-audio-wdk-rounding-1` compiled 55/55 production
 units with no unresolved project references. Diagnostic linking still fails
 on missing real DriverEntry. This does not establish loadability, a concrete
 cache/recovery provider, DMA stopping, or playback.
@@ -459,7 +459,7 @@ Full host regression passed; the actual-interface mock now passes 197405
 ASan/UBSan/-Werror checks, including every KIRQL byte and NULL/output preservation.
 Independent review reproduced that count and identified a stale all-PASSIVE
 header comment, corrected to document the GetPosition exception. Official WDK
-55/55 component compilation passed (`/tmp/t70-audio-wdk-position-irql-1`), with
+55/55 component compilation passed (`/tmp/woa-audio-wdk-position-irql-1`), with
 no unresolved project symbols. Diagnostic driver link remains blocked only by
 the missing real DriverEntry, not treated as a loadable driver result.
 
@@ -495,14 +495,14 @@ invalid arguments/IRQL, and no caller-reference consumption.
 Full host regression and independent read-only review passed; the focused fake
 port test has 71 sanitizer/-Werror checks. Its Init mock does not emulate
 PortCls-internal references or a real miniport initializer. Official WDK audit
-`/tmp/t70-audio-wdk-portbind-1` compiled 56/56 production units, resolving the new
+`/tmp/woa-audio-wdk-portbind-1` compiled 56/56 production units, resolving the new
 PcNewPort import with official portcls.lib. There are no unresolved project
 symbols; diagnostic linking still fails for the absent real DriverEntry.
 No loaded endpoint, playback, or actual device access was tested.
 
 ## Actual IMiniportWaveRT Init/NewStream admission boundary
 
-`T70WaveRtMiniportBoundary` implements the real WDK Init and NewStream signatures
+`MtkWaveRtMiniportBoundary` implements the real WDK Init and NewStream signatures
 as final methods. It remains abstract for COM ownership, filter/range metadata
 and the actual device description. No endpoint or creatable miniport factory is
 invented. A retained, non-reentrant, externally serialized provider supplies
@@ -519,7 +519,7 @@ are released. Success-with-NULL is rejected. Before output publication the
 boundary checks STOP and both initial position fields, using sentinel values
 to detect a provider that reports success without writing its result. Any error
 releases the unpublished stream. These checks do not certify hardware readiness.
-The existing T70 abstract stream's DEVICE_NOT_READY position response prevents
+The existing MT6789 abstract stream's DEVICE_NOT_READY position response prevents
 it from being passed off as a completed NewStream result.
 
 Official contracts: [IMiniportWaveRT::Init](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcls-iminiportwavert-init)
@@ -534,26 +534,26 @@ passed, including actual PortBind -> fake system port -> actual miniport Init
 and NewStream. The system port and stream factory are fakes, not a real COM
 QueryInterface/resource implementation. Official headers caught a missing
 stdint include (masked by the test header); this was corrected. Final official
-WDK audit `/tmp/t70-audio-wdk-miniport-2` compiled 57/57 production units, no
+WDK audit `/tmp/woa-audio-wdk-miniport-2` compiled 57/57 production units, no
 unresolved project symbols. The diagnostic link still lacks real DriverEntry;
 there is no loadable-driver or playback claim.
 
 ## Concrete miniport COM object and bounded filter metadata
 
-`T70WaveRtMiniport` is now a concrete nonaggregated IMiniportWaveRT object, created
+`MtkWaveRtMiniport` is now a concrete nonaggregated IMiniportWaveRT object, created
 from nonpaged pool with one caller reference. It retains an explicitly supplied
 IUnknown lifetime owner for its provider context/code/resources. Atomic reference
 counts and QueryInterface for IUnknown/IMiniport/IMiniportWaveRT use one identity;
 unsupported queries clear the output and fail. Final Release destroys/frees the
 miniport and releases the owner. The owner's rundown must already be real,
 DISPATCH-safe when required, and cycle-free; streams retain their own owner.
-No concrete T70 resource owner is invented by this factory.
+No concrete MT6789 resource owner is invented by this factory.
 
 GetDescription supplies object-lifetime filter metadata only after the explicit
 initialization callback succeeds. Pin 0 is a single software render admission
 pin, with eleven discrete rates already accepted by AfeFormat, one/two-channel
 S16 only, and no physical pins, codec nodes or connection claims. These ranges
-are arithmetic/format metadata, not evidence that a T70 playback route works.
+are arithmetic/format metadata, not evidence that an MT6789 playback route works.
 The provider must also enforce single-stream admission. DataRangeIntersection
 remains unsupported and GetDeviceDescription fails without a proven device DMA
 contract. No PcRegisterSubdevice call or working RUN path was added. Actual
@@ -567,7 +567,7 @@ and [ExAllocatePool2](https://learn.microsoft.com/en-us/windows-hardware/drivers
 [SysVAD minwavert.cpp](https://github.com/microsoft/Windows-driver-samples/blob/main/audio/sysvad/EndpointsCommon/minwavert.cpp)
 was checked for interface identity/reference and descriptor-return patterns.
 No sample implementation or its virtual PCI/DMA device description was copied;
-that description would not establish a T70 device contract.
+that description would not establish an MT6789 device contract.
 
 Independent ASan/UBSan/-Werror host checks passed: 39 checks plus 80000 concurrent
 AddRef/Release pairs while retaining the creator reference. Allocation failure,
@@ -576,7 +576,7 @@ stream publication and final owner/free balance are covered. Final full host
 regression passed. WDK initially rejected the CRT new header's throwing paths;
 class-local nonallocating placement construction avoids those paths without
 enabling kernel exceptions. Final official audit
-`/tmp/t70-audio-wdk-miniport-com-2` compiled 58/58 production units, resolving
+`/tmp/woa-audio-wdk-miniport-com-2` compiled 58/58 production units, resolving
 pool imports in official kernel libraries. No internal unresolved symbols;
 DriverEntry still absent at diagnostic link, no loadable or playable endpoint.
 
@@ -615,7 +615,7 @@ Nonzero SampleSize2/4 now participates in channel selection before validation;
 other sizes or insufficient channel ceilings fail. The expanded channel/sample
 matrix and all returned formats pass the production parser. Final full host
 regression and independent 374098 checks plus 80000 reference pairs passed with
-ASan/UBSan/-Werror. Official WDK audit `/tmp/t70-audio-wdk-intersection-3` compiled
+ASan/UBSan/-Werror. Official WDK audit `/tmp/woa-audio-wdk-intersection-3` compiled
 59/59 units, including native header layout assertions for the serialized format.
 No internal unresolved symbols; diagnostic link still lacks real DriverEntry.
 No hardware or endpoint execution was performed.
@@ -655,14 +655,14 @@ active lease refusal and unmap-before-list-release. NoStream still fails and
 preserves its output, so successful resource mapping does not expose playback.
 
 Final full host regression and independent 92-check ASan/UBSan/-Werror run
-passed. Official WDK audit `/tmp/t70-audio-wdk-resource-1` compiled 60/60
+passed. Official WDK audit `/tmp/woa-audio-wdk-resource-1` compiled 60/60
 production units with no unresolved project symbols. Diagnostic link still
 fails only for missing real DriverEntry; resource ownership tests do not
 establish an actual device stack or loaded driver.
 
 ## COM resource owner, client leases and fail-closed teardown admission
 
-`T70AudioResourceOwner` is an actual IUnknown owner usable as the concrete
+`MtkAudioResourceOwner` is an actual IUnknown owner usable as the concrete
 miniport's lifetime owner and provider context. Its Initialize callback connects
 the existing resource-list/AFE mapping acquisition. Successful mapping holds a
 self-reference independently of the miniport's reference. BeginUse pins an
@@ -701,7 +701,7 @@ passed. Tests cover actual miniport-owner retention, lease admission closure,
 failed/pending proof, close retry, map failure self-pin unwind and final balance.
 A deliberately outstanding raw mapping lease also prevents close even after a
 client lease is dropped. Independent review's object-vs-code pin distinction
-is stated explicitly above. Official WDK audit `/tmp/t70-audio-wdk-owner-1`
+is stated explicitly above. Official WDK audit `/tmp/woa-audio-wdk-owner-1`
 compiled 61/61 production units with no unresolved project symbols. Diagnostic
 link still lacks real DriverEntry; neither actual removal nor DMA stop ran.
 
@@ -734,7 +734,7 @@ No new abstract wrapper or fabricated resource/capability was introduced.
 
 Full host regression and independent 172-check ASan/UBSan/-Werror integration
 run passed. No production ownership defect was reproduced in these cases.
-Official WDK audit `/tmp/t70-audio-wdk-admission-integration-1` reconfirmed 61/61
+Official WDK audit `/tmp/woa-audio-wdk-admission-integration-1` reconfirmed 61/61
 production units and no unresolved project symbols; diagnostic linking still
 fails for the absent real DriverEntry. These results do not unblock RUN or
 establish a real factory/cache/latency/teardown provider.
@@ -763,7 +763,7 @@ actual Windows platform; compilation alone does not prove PortCls/HAL behavior.
 Its return type is VOID, not an NTSTATUS that can express unknown. The output
 requires FIFO bytes and chipset/codec delay in 100-nanosecond units. The pinned
 public MT6789 `mt6789-afe-pcm.c` has `fifo_size=0`, but that ALSA declaration is
-not a measurement of the complete T70 path or proof of zero codec delay.
+not a measurement of the complete MT6789 path or proof of zero codec delay.
 Its `mt6789_get_memif_pbuf_size` selects 32/256-byte prefetch configurations.
 Stock AFE module SHA256 67f1ec09fc9d883d2d4933b8f4b062bf8c473f5bd4968761054914f703706ba8,
 .text 0x41c..0x440, independently computes period_frames*1000/rate and returns
@@ -781,7 +781,7 @@ Validation: full audio host regression passed with ASan/UBSan and warnings as
 errors, including pre-Init output preservation, invalid IRQL/null, and exact
 post-Init DMA description fields. Independent read review found no blocking
 issue; its pre-Init test recommendation was applied. Official WDK audit
-`/tmp/t70-audio-wdk-description-1` compiled all 61 production translation units
+`/tmp/woa-audio-wdk-description-1` compiled all 61 production translation units
 with zero unresolved project symbols. Diagnostic driver link still fails on
 missing real DriverEntry; no driver load or hardware execution was performed.
 
@@ -824,14 +824,14 @@ overflow, IRQL/duplicate operations, failed/pending quiescence, and malformed
 adapter/table sizes. Independent review passed the initial 41 checks and its
 boundary recommendations were added (final 79 checks). Mock table repair tests
 are cleanup fixtures, not an operating-system recovery mechanism.
-Official WDK audit `/tmp/t70-audio-wdk-dma-owner-2` compiled all 62 production
+Official WDK audit `/tmp/woa-audio-wdk-dma-owner-2` compiled all 62 production
 units with no unresolved project symbols. Diagnostic linking still fails due
 to the absent real DriverEntry. No OS adapter acquisition ran on real hardware.
 
 ## MDL mapping retains the OS adapter owner
 
-`T70WaveRtOwnedDmaAcquire` now connects the actual adapter-owner lease to the
-existing `T70WaveRtDmaAcquire` MDL mapping. The composite retains that adapter
+`MtkWaveRtOwnedDmaAcquire` now connects the actual adapter-owner lease to the
+existing `MtkWaveRtDmaAcquire` MDL mapping. The composite retains that adapter
 lease until the logical mapping and backing MDL lease have both been removed.
 Its Mapping member can be supplied to the existing DL1 configure consumer;
 that consumer's ActiveUses pin still blocks release after hardware configuration
@@ -857,7 +857,7 @@ No actual mapping, cache validation, DMA start or quiescence was performed.
 Validation: focused 119 checks passed independently under ASan/UBSan and
 warnings-as-errors; full host regression passed. The backing MDL owner is a
 synthetic valid fixture, not an end-to-end real MDL allocation/configure test.
-Official WDK `/tmp/t70-audio-wdk-dma-bound-1` compiled 62 production units with
+Official WDK `/tmp/woa-audio-wdk-dma-bound-1` compiled 62 production units with
 zero unresolved project symbols. Diagnostic link remains incomplete without
 real DriverEntry. Independent review found no defect in the lease/retry path.
 
@@ -885,7 +885,7 @@ https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/using-ntstatus
 
 Full host regression passed; independent buffered-stream run passed 148248
 checks with ASan/UBSan and warnings-as-errors. Official WDK audit
-`/tmp/t70-audio-wdk-pending-1` compiled all 62 production units, no unresolved
+`/tmp/woa-audio-wdk-pending-1` compiled all 62 production units, no unresolved
 project symbols. Diagnostic driver link still fails at missing DriverEntry.
 No production callback provider, actual cache proof or hardware test was added.
 
@@ -935,7 +935,7 @@ The new 3-positive-status by 4-stage regression failed on the original Init
 path, then passed after the fix. Independent admission test: 292 checks under
 ASan/UBSan and warnings-as-errors. No real asynchronous operation was executed.
 Full host regression passed. Official WDK audit
-`/tmp/t70-audio-wdk-admission-status-1` compiled 62 production units with zero
+`/tmp/woa-audio-wdk-admission-status-1` compiled 62 production units with zero
 unresolved project symbols; diagnostic link still lacks real DriverEntry.
 
 ## Concurrent COM references versus serialized close
@@ -966,12 +966,12 @@ Validation: full host suite passed. Independent focused test passed 684 checks
 with ASan/UBSan/-Werror; a separate focused ThreadSanitizer run also passed with
 no reported race. Go/Drop barriers preserve lifetime but do not force every
 reference-loop instruction to overlap Close; the stress test samples schedules.
-Official WDK `/tmp/t70-audio-wdk-com-race-1`: 62 units compiled, zero unresolved
+Official WDK `/tmp/woa-audio-wdk-com-race-1`: 62 units compiled, zero unresolved
 project symbols, final diagnostic link still missing real DriverEntry.
 
 ## Actual device-start resource composition
 
-`T70AudioDevicePrepare` now connects explicit real startup objects through the
+`MtkAudioDevicePrepare` now connects explicit real startup objects through the
 existing concrete implementations: AFE resource owner, concrete WaveRT miniport,
 PcNewPort/IPort::Init binding, then OS DMA adapter acquisition. No device or PDO
 is discovered/fabricated, and no DriverEntry stub or endpoint registration is
@@ -1009,7 +1009,7 @@ Once Release is attempted, remaining fields are recovery-only: never resume use,
 even if Prepared remains true during a partially completed teardown.
 
 Validation: full host regression and independent focused 60 checks passed under
-ASan/UBSan/-Werror. Official WDK `/tmp/t70-audio-wdk-device-prepare-1` compiled
+ASan/UBSan/-Werror. Official WDK `/tmp/woa-audio-wdk-device-prepare-1` compiled
 63 production units with zero unresolved project symbols. DriverEntry remains
 absent and diagnostic link incomplete. No real OS/device startup was executed.
 
@@ -1047,7 +1047,7 @@ or permission to claim/assign resources. This check does not close that gap.
 
 Validation: full host regression passed. Independent 68-check review passed;
 its additional input-device assertion was applied (final focused count 79).
-Official WDK `/tmp/t70-audio-wdk-pdo-identity-1` compiled 63 production units
+Official WDK `/tmp/woa-audio-wdk-pdo-identity-1` compiled 63 production units
 with zero unresolved project symbols; PcGetPhysicalDeviceObject resolved through
 the official PortCls library in the diagnostic link. Real DriverEntry is still
 missing; no actual device creation, start or endpoint publication occurred.
@@ -1141,17 +1141,13 @@ Sources:
 
 ## Development AFE device binding and real DriverEntry (supersedes absent-entry gap)
 
-The project explicitly assigned the new development identity `HANA6793` after
-the inventory above. It is not represented as an official MediaTek ID. A separate
-Audio.asl SSDT now declares AFE0 and is included in AcpiTables.inf without editing
-DSDT/USB. Its single MMIO resource is 0x11210000/0x2000; the stock AFE node's
-GIC SPI 234, flags 4 becomes level/high GSI 266. No clocks, power resources,
-register operations, codec/amp declarations or DMA coherency assertion were added.
-The separate overlapping 0x1000 syscon description is NOT the PCM resource used.
+The project assigns `HANA67AD` exclusively to AFE0. AcpiTables.inf includes
+the separate Audio.asl SSDT. The PCM resource spans 0x2000 bytes at 0x11210000.
+The stock AFE interrupt (GIC SPI 234, flags 4) maps to level/high GSI 266.
 
 MtkAudio.inf matches exactly that ID, with a development-only description.
 AudioDriver.cpp provides actual DriverEntry and AddDevice callbacks, using
-T70PortClsInitialize and PcAddAdapterDevice. StartDevice receives the OS's real
+MtkPortClsInitialize and PcAddAdapterDevice. StartDevice receives the OS's real
 FDO/start IRP/resource list, then runs the existing resource owner, WaveRT
 miniport and Port.Init path. It requires exactly one memory resource; the
 existing owner validates both raw and translated MMIO address/length. This maps
@@ -1190,8 +1186,8 @@ Reproduce with the existing official-header check-wdk-components.py command;
 its successfully linked image is now named MtkAudio.sys to match the INF, and
 its report records the image hash. No software or driver installation is run.
 
-Final official build report: `/tmp/t70-audio-wdk-entry-final/report.json` on
-builder; image `/tmp/t70-audio-wdk-entry-final/MtkAudio.sys`, SHA-256
+Final official build report: `/tmp/woa-audio-wdk-entry-final/report.json` on
+builder; image `/tmp/woa-audio-wdk-entry-final/MtkAudio.sys`, SHA-256
 `67a8f84b37120bb4f2b8010033bc32305884dce350064a7a468fd6e7d27425ad`.
 Independent review reran the focused test and found no blocking lifetime defect
 in this deliberately unpublished path. Its recommendation to directly assert
@@ -1226,7 +1222,7 @@ worker launch. The production GetHWLatency remains absent rather than inventing
 a value; the test's fake latency callback is never called. This is not proof of
 hardware access, latency, endpoint creation or a runnable stream.
 
-Official WDK report: `/tmp/t70-audio-wdk-comstream-1/report.json` compiled 65
+Official WDK report: `/tmp/woa-audio-wdk-comstream-1/report.json` compiled 65
 production units and linked successfully with no unresolved project symbols.
 This working-tree build also includes the three preserved, uncommitted IRQ
 validation files from the stopped task; those are NOT part of this COM commit.
@@ -1277,7 +1273,7 @@ Host regression tests use fake providers and invoke actual NewStream/factory,
 missing-provider and describe-error paths, strict format/geometry, allocation
 failure, retained Port/parent references, pin failure, MDL allocation failure and
 balanced recovery. Official WDK report
-`/tmp/t70-audio-wdk-stream-factory-1/report.json` compiled 66 production units and
+`/tmp/woa-audio-wdk-stream-factory-1/report.json` compiled 66 production units and
 linked with no unresolved project symbols. As with the previous report, the
 working-tree build includes the preserved uncommitted IRQ files and is not an
 exact committed-tree driver image. No driver load or actual resource I/O ran.
@@ -1289,7 +1285,7 @@ subsequent successful recovery and duplicate-Recover no-double-free behavior.
 These tests retain the external stream reference throughout recovery; they do
 not directly exercise survival on only the internal recovery reference.
 Final official 66-unit compile/link report is
-`/tmp/t70-audio-wdk-stream-factory-final/report.json` (same dirty-tree caveat).
+`/tmp/woa-audio-wdk-stream-factory-final/report.json` (same dirty-tree caveat).
 
 ## ARM AFE cache-coherency declaration and remaining WaveRT restriction
 
@@ -1315,7 +1311,7 @@ not automatically establish the suitability of separately allocated cached
 WaveRT MDLs. MapAllocatedPages requires client memory without extra platform
 alignment restrictions; substituting uncached Device Memory blindly would break
 that contract. The Intel HDA recommendation for MmWriteCombined is not proof of
-T70 ARM64 memory attributes. FlushDmaBuffer documents an MDL passed to MapTransfer;
+MT6789 ARM64 memory attributes. FlushDmaBuffer documents an MDL passed to MapTransfer;
 our CreateCommonBufferFromMdl path has no such transfer. No speculative flush,
 noncached alias or default-success Verify callback was added. The real board
 Verify provider is still absent, so cached WaveRT creation remains unapproved.
@@ -1335,7 +1331,7 @@ Sources:
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nc-wdm-pflush_dma_buffer
 
 Two temporary contradictory-coherency configurations were rejected before AML
-compilation. Official WDK `/tmp/t70-audio-wdk-cca-1/report.json` again compiled
+compilation. Official WDK `/tmp/woa-audio-wdk-cca-1/report.json` again compiled
 66 production units and linked; preserved uncommitted IRQ files remain part of
 that working-tree build but are excluded from this commit. No C/C++ production
 source was changed in this cache-declaration step.
@@ -1369,14 +1365,14 @@ Primary contracts:
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcls-idmachannel-copyto
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/wave-filters
 
-Official ARM64 WDK audit `/tmp/t70-wdk-cyclic-1/report.json`: 67 production
+Official ARM64 WDK audit `/tmp/woa-wdk-cyclic-1/report.json`: 67 production
 translation units, no mock headers, linked `MtkAudio.sys`, no unresolved project
 symbols. Existing three stopped IRQ edits remain uncommitted and are included
 in the working-tree audit, so this is not a pristine committed-tree image.
 Builder host-ASan launch failed because its clang runtime libraries are absent;
 no installation was attempted. The Mac host regression uses its existing ASan
 and UBSan instead. These are host/compile checks, not installation or playback.
-Mac complete host suite passed (`/tmp/t70-cyclic-suite-mac.log`). Independent
+Mac complete host suite passed (`/tmp/woa-cyclic-suite-mac.log`). Independent
 review reran the focused ASan/UBSan test and found no blocker under the stated
 unpublished-buffer contract. Its additional NULL-success, short allocation,
 lease overflow/underflow, failed-copy no-write and retry cases were added and
@@ -1422,8 +1418,8 @@ possible Port/miniport reference cycle instead of assuming destructor order.
 Failed/pending confirmation retains the reference and permits retry. No hardware
 stop is inferred from this confirmation callback. Independent narrow miniport
 review/tests cover 193 checks; independent stream tests also pass ASan/UBSan.
-Final full Mac ASan/UBSan regression passed (`/tmp/t70-cyclic-stream-final.log`).
-Official WDK ARM64 audit `/tmp/t70-wdk-cyclic-stream-final/report.json` compiled
+Final full Mac ASan/UBSan regression passed (`/tmp/woa-cyclic-stream-final.log`).
+Official WDK ARM64 audit `/tmp/woa-wdk-cyclic-stream-final/report.json` compiled
 69 production units and linked the development MtkAudio.sys with no unresolved
 project symbols. Existing stopped IRQ edits remain part of that dirty-tree
 compile, not this commit. No install/load/INF validation or playback was done.
@@ -1455,9 +1451,9 @@ these objects are not installed, published, streaming or running an IRQ.
 
 Contracts: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcls-pcnewport
 and https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcls-iport-init
-Complete Mac host regression passed (`/tmp/t70-cyclic-port-suite.log`); additional
+Complete Mac host regression passed (`/tmp/woa-cyclic-port-suite.log`); additional
 review-requested cleanup assertions passed in the focused test. Official WDK
-ARM64 `/tmp/t70-wdk-cyclic-port-1/report.json`: 70 production units and linked
+ARM64 `/tmp/woa-wdk-cyclic-port-1/report.json`: 70 production units and linked
 development image, no unresolved project symbols. Existing three stopped IRQ
 edits remain uncommitted and included in this dirty-tree compilation only.
 
@@ -1476,10 +1472,10 @@ and https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-po
 
 Independent review and controlled concurrent Notify/Close host test passed
 ASan/UBSan. Additional count-limit, NULL confirmation and IRQL failures passed.
-Official WDK ARM64 `/tmp/t70-wdk-cyclic-service-1/report.json`: 71 production
+Official WDK ARM64 `/tmp/woa-wdk-cyclic-service-1/report.json`: 71 production
 units, linked development image and no unresolved project symbols. Existing
 three stopped IRQ edits are uncommitted dirty-tree inputs, not changes here.
-Complete Mac ASan/UBSan regression passed (`/tmp/t70-cyclic-service-suite.log`),
+Complete Mac ASan/UBSan regression passed (`/tmp/woa-cyclic-service-suite.log`),
 followed by the focused review-requested additional boundary checks.
 
 ## Source-derived AFE DL1 ISR entry (2026-11-18)
@@ -1494,10 +1490,10 @@ Independent review found and corrected the ISR's recognized-source return value:
 after selecting a nonzero mask, notification/clear failure now returns TRUE
 while latching the error. Read failures before source identification return
 FALSE. The review rerun passed. Official final WDK ARM64 audit
-`/tmp/t70-wdk-isr-final/report.json` compiled 72 production units and linked the
+`/tmp/woa-wdk-isr-final/report.json` compiled 72 production units and linked the
 development image with no unresolved project symbols. This includes the three
 preserved dirty IRQ validation files, not a pristine committed-tree image.
-Final full Mac ASan/UBSan regression passed (`/tmp/t70-isr-final-suite.log`).
+Final full Mac ASan/UBSan regression passed (`/tmp/woa-isr-final-suite.log`).
 No device, live interrupt, hardware MMIO, power operation or firmware build ran.
 
 ## Actual Windows interrupt connection owner (2026-11-18)
@@ -1537,8 +1533,8 @@ Official contracts:
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/using-the-connect-fully-specified-version-of-ioconnectinterruptex
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iodisconnectinterruptex
 Independent review rerun and complete Mac ASan/UBSan regression passed
-(`/tmp/t70-irqowner-final-suite.log`). Official final ARM64 WDK audit
-`/tmp/t70-wdk-irqowner-final/report.json`: 73 production units, linked image,
+(`/tmp/woa-irqowner-final-suite.log`). Official final ARM64 WDK audit
+`/tmp/woa-wdk-irqowner-final/report.json`: 73 production units, linked image,
 no unresolved project symbols. The preserved three dirty IRQ validation files
 remain included in this compile, not committed here. No OS IRQ was connected,
 no device registers were executed, and no driver was installed or loaded.
@@ -1560,7 +1556,7 @@ An initial host C-header mock declaration failure was fixed with a C++ guard.
 
 Official WDK/SDK 10.0.28000.2526 ARM64 compile/link audit passed for **74**
 production translation units; actual KeSynchronizeExecution resolves through
-kernel imports. No mocks in that compile. Report `/tmp/t70-wdk-irqsource/report.json`
+kernel imports. No mocks in that compile. Report `/tmp/woa-wdk-irqsource/report.json`
 on builder, image SHA256:
 `b0f81803f8647bad358c64895740b9011ab70323462b9ba8d42fcb5b0604b348`.
 The tree still includes the three preserved uncommitted AudioDriver/test/mock
@@ -1583,8 +1579,8 @@ OS scheduling. This is not live Windows kernel concurrency verification.
 Official ARM64 WDK/SDK compile/link: **75 production translation units** passed,
 no project symbols unresolved, linked image SHA256
 `889d21fb24be72b30495680134b1bb7223805bf9755b77f60a2b36a05a1cfb60`.
-Report: builder `/tmp/t70-wdk-recovery-final/report.json`; final host log on Mac
-`/tmp/t70-recovery-final-suite.log`. Preserved three uncommitted IRQ validation
+Report: builder `/tmp/woa-wdk-recovery-final/report.json`; final host log on Mac
+`/tmp/woa-recovery-final-suite.log`. Preserved three uncommitted IRQ validation
 files remain included in compilation, so this is not an exact committed-tree
 build. No signing/install/load, firmware build, or actual I/O/IRQ execution.
 
@@ -1628,8 +1624,8 @@ int*) difference hidden by the host ABI. The mapped-read bridge now receives a
 uint32_t temporary and copies to ULONG only on success. Final compile/link audit
 passed **76 production units**, no unresolved project symbols. Image SHA256:
 `88c1d43a50284f4b782b710ea253758759563c71ab0e5bfe41d632920fd9d51a`.
-Report: builder `/tmp/t70-wdk-board-final/report.json`. Independent ASan/UBSan
-review passed; full host log `/tmp/t70-board-final-suite.log`. This still includes
+Report: builder `/tmp/woa-wdk-board-final/report.json`. Independent ASan/UBSan
+review passed; full host log `/tmp/woa-board-final-suite.log`. This still includes
 the three preserved uncommitted edits, not an exact committed-tree build.
 No firmware build, signing/install/load, actual mapping/IRQ/MMIO, or sound test.
 
@@ -1652,14 +1648,14 @@ retained through every partial failure.
 The start request ports the stock *normal period-wakeup DL1 render* trigger
 subset: memif SET alias0x1b04 bit4 → observation0x1b00 → IRQ0 count0x300 → rate0x2e4
 → ON0x3a0 bit0. mtk_memif_set_enable uses descriptor+0x54/+0x58 and +4 when
-bit-banding is active (stock common 0x2014..2040 and0x2078..20a4). T70 trigger
+bit-banding is active (stock common 0x2014..2040 and0x2078..20a4). MT6789 trigger
 0x130 enables memif,0x1a8 count,0x1d0/0x1e8 rate,0x200 IRQ enable. Firmware-managed
 or no-period-wakeup branches are NOT silently treated as this mode. Unknown
 SET-alias readback bits are rejected; unchanged values skip writes. No power,
 clock, codec/amp, reset or DMA-drain sequence is invented.
 
 Whole transactions run through an explicit executor; the real available
-T70AfeIrqRecoveryExecute holds its lifetime mutex and KeSynchronizeExecution ISR
+MtkAfeIrqRecoveryExecute holds its lifetime mutex and KeSynchronizeExecution ISR
 lock while running the bounded nonpaged callback. It rejects closed/closing,
 disconnected or faulted owners. Independent review found a real race in an early
 version: an ISR could fault after the mutex-side check but before the ISR lock.
@@ -1698,8 +1694,8 @@ Final full host ASan/UBSan suite and independent Stream/Buffer/Recovery reruns
 passed. Official WDK/SDK ARM64 **77 production units** compiled/linked with no
 unresolved project symbols; image SHA256
 `ff29d8ee668a13520c57e87b2b7b6573a2fc84c8113b7f92c38389ceeadfc293`.
-Builder report `/tmp/t70-wdk-streamstart-reviewed/report.json`, Mac full host log
-`/tmp/t70-streamstart-final3-suite.log`. Preserved three dirty files remain in the
+Builder report `/tmp/woa-wdk-streamstart-reviewed/report.json`, Mac full host log
+`/tmp/woa-streamstart-final3-suite.log`. Preserved three dirty files remain in the
 build, so not an exact committed-tree artifact. No signing/install/load, device
 I/O, DMA, interrupt, firmware build or power execution was performed.
 
@@ -1720,7 +1716,7 @@ references for retry. Independent Stream/CUR and Recovery reviews plus full Mac
 ASan/UBSan suite passed. Official WDK/SDK ARM64 **78 production units** compiled
 and linked; no unresolved project symbols. Image SHA256:
 `8213ca7b88d39e895e68b6f4dc65274d16ea8172190bc707df910daff01c0664`.
-Builder report `/tmp/t70-wdk-position/report.json`, host `/tmp/t70-position-suite.log`.
+Builder report `/tmp/woa-wdk-position/report.json`, host `/tmp/woa-position-suite.log`.
 The three preserved dirty files remain part of the compile, not an exact clean
 commit build. No firmware build, signing/install/load, device I/O, IRQ/DMA or
 power execution. See AFE-POSITION-EVIDENCE.md for estimator limitations/sources.
@@ -1770,7 +1766,7 @@ https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcl
 Final independent ASan/UBSan review and full host suite passed. Official WDK/SDK
 ARM64 **79 production units** compiled/linked with no unresolved project symbols.
 Image SHA256 `2d8b828caa87be493a6f1984a133c28dbae10842e34d72a2c04092e07df4de0b`.
-Builder `/tmp/t70-wdk-state-final/report.json`, Mac `/tmp/t70-state-reviewed-suite.log`.
+Builder `/tmp/woa-wdk-state-final/report.json`, Mac `/tmp/woa-state-reviewed-suite.log`.
 The preserved three uncommitted files remain in this compile; no exact clean
 commit build claim. No firmware build, install/load, device MMIO/DMA/IRQ, power
 execution or audible playback verification occurred.
@@ -1823,9 +1819,9 @@ channel counts including fractional10ms rounding. Actual BoardClose hook failure
 also proves no disconnect/unmap. Separate IRQ concurrency tests remain in the
 full suite. These are mocks, not real interrupt or DMA execution.
 
-Full host ASan/UBSan/-Werror suite passed (`/tmp/t70-factory-reviewed-suite.log`).
+Full host ASan/UBSan/-Werror suite passed (`/tmp/woa-factory-reviewed-suite.log`).
 Official installed SDK/WDK ARM64 **80 production units** compiled and linked,
-no unresolved project symbols (`/tmp/t70-wdk-cyclic-factory-final/report.json`).
+no unresolved project symbols (`/tmp/woa-wdk-cyclic-factory-final/report.json`).
 Image SHA256 `73bd3521886cf5f1a56c7c1eaf28451d11788113e4842b479fe8381126f7626a`.
 The preserved three uncommitted files were included in compilation; this is not
 an exact clean commit artifact. No hardware mapping/IRQ/DMA, firmware build,
@@ -1847,14 +1843,14 @@ and through ACQUIRE, all6 close-stop errors, and normal PortCls adjacent cycles.
 Review caught and removed a direct-STOP-only policy: it would break PortCls's
 required RUN->PAUSE->ACQUIRE->STOP sequence. Real pause-preservation callbacks
 remain mandatory. Microsoft MSVAD is a virtual reference for position semantics,
-not proof T70 retains CUR when disabled. See AFE-DISABLE-EVIDENCE.md for exact
+not proof MT6789 retains CUR when disabled. See AFE-DISABLE-EVIDENCE.md for exact
 stock symbols and the unresolved physical pause distinction. No new rewind,
 power, live device operation or fabricated successful playback was introduced.
 
-Full Mac ASan/UBSan/-Werror suite passed (`/tmp/t70-prefetch-reviewed-final.log`).
+Full Mac ASan/UBSan/-Werror suite passed (`/tmp/woa-prefetch-reviewed-final.log`).
 Independent code review accepted the corrected PortCls-boundary version.
 Official installed SDK/WDK ARM64 **81 production units** compiled and linked,
-no unresolved project symbols (`/tmp/t70-wdk-prefetch-portcls-final/report.json`).
+no unresolved project symbols (`/tmp/woa-wdk-prefetch-portcls-final/report.json`).
 Image SHA256 `8f6a2897a5b94cc89dbfaea3f6b2b7420cf6b537f3b691c74a5d9d8b8af2fb56`.
 Preserved three dirty files remain included in this compile; not a clean-commit
 artifact. No device/MMIO/DMA/IRQ execution, firmware build, signing or load test.
@@ -1870,9 +1866,9 @@ No power/reset/TX or unrelated register operation was added.
 
 Independent ASan/UBSan review passed23,983 checks; final additional alias,
 alignment and overflow regression is included in the full host suite log
-`/tmp/t70-spb-profile-volume-reviewed.log`. Official installed SDK/WDK ARM64
+`/tmp/woa-spb-profile-volume-reviewed.log`. Official installed SDK/WDK ARM64
 **82 production units** compiled and linked with no unresolved project symbols
-(`/tmp/t70-wdk-profile-volume/report.json`). Image SHA256
+(`/tmp/woa-wdk-profile-volume/report.json`). Image SHA256
 `e67b8c45b20efc88709a5a99a9b8ccf2e802b6449644c4f643fc51e236ff232c`.
 The preserved three dirty files are included in compilation, not a clean-commit
 artifact. No actual I2C/MMIO, power, DMA, driver load or firmware build occurred.
@@ -1888,9 +1884,9 @@ verified target. This does not infer wire format from the DL1 memory format.
 
 Independent ASan/UBSan/-Werror review passed29,488 combined volume/serial checks.
 Final NULL/tuple/IRQL/overflow no-I/O cases are in the full host suite log
-`/tmp/t70-spb-serial-reviewed.log`. Official SDK/WDK ARM64 **83 production units**
+`/tmp/woa-spb-serial-reviewed.log`. Official SDK/WDK ARM64 **83 production units**
 compiled and linked with no unresolved project symbols
-(`/tmp/t70-wdk-profile-serial/report.json`). Image SHA256
+(`/tmp/woa-wdk-profile-serial/report.json`). Image SHA256
 `d463ae790942aeade5dbce928617e63702ed605a26ec89ad37fbddaa360bb9fa`.
 Preserved three dirty files are included in the build, not a clean-commit image.
 No I2C/MMIO/DMA/IRQ device execution, power, firmware build, signing or load.
@@ -1899,14 +1895,14 @@ No I2C/MMIO/DMA/IRQ device execution, power, firmware build, signing or load.
 
 `AwSpbResources` links real I2C connection resource IDs to target ownership and
 existing serial-profile SPB application, without inventing the board supplier.
-Full ASan/UBSan host regression passed (`/tmp/t70-spb-resources-reviewed.log`);
+Full ASan/UBSan host regression passed (`/tmp/woa-spb-resources-reviewed.log`);
 independent review reran 286 ownership-boundary checks and 29,528 real
 volume/serial transport-generation checks. Both-channel preflight precedes all
 leases and I/O. External parent/removal/traffic exclusion remains required.
 
 Official ARM64 WDK component audit compiled 84 production units and linked
 `MtkAudio.sys` with no unresolved project symbols; real headers, no mock include
-paths. Report: `/tmp/t70-wdk-spb-resources-reviewed/report.json` on builder.
+paths. Report: `/tmp/woa-wdk-spb-resources-reviewed/report.json` on builder.
 SHA256: `1e543fb78afea540079f7e264723fb45ecc7aa1b15d987c2dd21f53d539a84dd`.
 This is a dirty-tree compile/link check, including the three preserved existing
 AudioDriver/AudioDriverTest/shared-ntddk changes, not an exact clean commit
@@ -1930,11 +1926,11 @@ wire fields, sample-size constraints, unsupported formats, output preservation,
 alias rejection and closing state. This fixes OS format negotiation, not board
 readiness, endpoint publication, I2C supplier absence or audible playback.
 
-Full host regression passed (`/tmp/t70-cyclic-intersection.log`); Cyclic
+Full host regression passed (`/tmp/woa-cyclic-intersection.log`); Cyclic
 miniport suite: 374,180 checks. Existing WaveRT checks remain enabled for the
 shared implementation. Official WDK compiled 84 production units and linked
 MtkAudio.sys, no unresolved project symbols, using real headers without mocks.
-Builder report: `/tmp/t70-wdk-cyclic-intersection/report.json`.
+Builder report: `/tmp/woa-wdk-cyclic-intersection/report.json`.
 Image SHA256: `4cc20471d62a5c6b38dc825854e55045e956b2970fa2ba7babb3b5617dc02e43`.
 The three preserved dirty files remain included in this dirty-tree compilation;
 this is not a clean-commit artifact, signed/installed driver or hardware test.
@@ -1945,7 +1941,7 @@ the previous implementation fails (assertion exit 134); updated code passes.
 ### NewStream failure is not device teardown
 
 Tracing the actual miniport → factory → stream flow exposed a recoverability
-bug: stream-allocation failure called `T70WaveCyclicFactoryClose`, permanently
+bug: stream-allocation failure called `MtkWaveCyclicFactoryClose`, permanently
 setting Closing and dropping the initialized port even after complete cleanup.
 Subsequent NewStream calls therefore failed until device teardown/re-init.
 The factory now separates unpublished-stream cleanup from whole-device Close.
@@ -1969,15 +1965,15 @@ Official contracts:
 Independent ASan/UBSan/-Werror review reproduced the failure against the previous
 Factory (assertion exit134) and passed the corrected real-code mock flow.
 Official WDK audit compiled 84 production units and linked MtkAudio.sys with no
-unresolved project symbols; report `/tmp/t70-wdk-cyclic-retry/report.json`.
+unresolved project symbols; report `/tmp/woa-wdk-cyclic-retry/report.json`.
 The three preserved dirty files remain included in the compile/link snapshot.
 No actual PortCls load, firmware build, I2C/MMIO or playback was performed.
-Full host regression passed: `/tmp/t70-cyclic-retry-final.log`.
+Full host regression passed: `/tmp/woa-cyclic-retry-final.log`.
 Image SHA256: `c9de5ff7b703aa65e1a1c45f202ae8edb0bb2a91b8359018bca6c08afc2f82dc`.
 
 ### DriverEntry reaches the WaveCyclic software owners
 
-`AudioDriver::StartDevice` now calls `T70AudioCyclicStart`, not the old temporary
+`AudioDriver::StartDevice` now calls `MtkAudioCyclicStart`, not the old temporary
 WaveRT/NoStream path. The production runtime owns the Board, Factory, software
 AFE domain and public COM export lifetime. The previously paused IRQ validation
 hunks and their tests are retained/included as authorized, not discarded.
@@ -2004,13 +2000,13 @@ contracts. The actual factory mock flow exercises publication through proxies,
 stream state/position forwarding and retained cleanup before final Release.
 
 Verification: full ASan/UBSan/-Werror host regression passed in
-`/tmp/t70-cyclic-domain-export.log`, including 1,000 competing software claims,
+`/tmp/woa-cyclic-domain-export.log`, including 1,000 competing software claims,
 80,000 concurrent COM reference pairs, 200 drain/final-Release races, all proxy
 methods, partial allocations and 75 DriverEntry/start checks. The real Board
 test proves missing AccessReady releases the software claim without any mapping.
 Official WDK compiled 87 production units and linked MtkAudio.sys with no
 unresolved project symbols; no mock includes. Builder report:
-`/tmp/t70-wdk-cyclic-domain-export/report.json`.
+`/tmp/woa-wdk-cyclic-domain-export/report.json`.
 Image SHA256: `0949cc89e12183481536d757a946482ec9cbfbe89c8366b14700b6ce4ad2806f`.
 No signed/loaded driver, endpoint, power/clock/USB change or live hardware test.
 
@@ -2065,9 +2061,9 @@ Official references:
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/handling-an-irp-mn-query-remove-device-request
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mn-remove-device
 Full ASan/UBSan/-Werror host regression passed in
-`/tmp/t70-cyclic-remove-reviewed.log`; DriverEntry/lifecycle test: 116 checks.
+`/tmp/woa-cyclic-remove-reviewed.log`; DriverEntry/lifecycle test: 116 checks.
 Official WDK compiled 87 production units and linked without unresolved project
-symbols. Report: `/tmp/t70-wdk-cyclic-remove-reviewed/report.json` on builder.
+symbols. Report: `/tmp/woa-wdk-cyclic-remove-reviewed/report.json` on builder.
 Image SHA256: `be1f3752800f1970f19f3278c0921ea0064dd2baba20a27b18678eb16ba05bd7`.
 No load, live PnP removal, firmware build or hardware I/O was performed.
 
@@ -2085,7 +2081,7 @@ runtime slot instead of immediately closing it. This is not permission to enable
 that provider before active/surprise removal and platform readiness are complete.
 
 `WaveCyclicPortOwner` obtains the real `IUnregisterSubdevice` interface before
-`PcRegisterSubdevice`, with a driver-static `T70Wave` name. Exact success owns the
+`PcRegisterSubdevice`, with a driver-static `MtkWave` name. Exact success owns the
 registration; QI/registration failure releases only references actually acquired.
 BoardClose rejects new streams (`Started=false`), withdraws discoverability, then
 runs the existing stream/export, IRQ/worker/service, port, mapping and domain
@@ -2114,26 +2110,26 @@ Contracts: [PcRegisterSubdevice](https://learn.microsoft.com/en-us/windows-hardw
 and [dynamic interface removal](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/managing-dynamic-topologies).
 
 Validation for this change: full `test-audio-config.py` ASan/UBSan regression
-passed (`/tmp/t70-publish-reviewed-host.log`); independent reviewer reran the
+passed (`/tmp/woa-publish-reviewed-host.log`); independent reviewer reran the
 PortOwner suite and DriverEntry's 116 checks. The official SDK/WDK ARM64 audit
 compiled 87 production units and linked the diagnostic driver without unresolved
-project symbols (`/tmp/t70-wdk-publish-reviewed/report.json` on builder). No
+project symbols (`/tmp/woa-wdk-publish-reviewed/report.json` on builder). No
 INF verification, installation, device execution or endpoint functionality was
 tested. Shared USB/DSDT and other working-tree changes were not modified.
 
 ## Concrete WaveCyclic topology and physical link (2026-11-18)
 
-`T70TopologyMiniport` implements the actual IMiniportTopology COM interface with
+`MtkTopologyMiniport` implements the actual IMiniportTopology COM interface with
 an analog input pin 0 directly connected to speaker-category output pin 1. No
 volume, mute, jack-presence, geometry, power or measured readiness is invented.
 The WaveCyclic miniport now describes stream pin 0 -> logical DAC node -> analog
 bridge pin 1. This describes conversion in the intended digital-to-speaker path,
-not a new MMIO block or proof of T70 routing/clock/amp initialization. Stream
+not a new MMIO block or proof of MT6789 routing/clock/amp initialization. Stream
 creation/PCM intersection still only admit streaming pin 0.
 
 `AudioEndpoint` creates/initializes a real Topology port and acquires unregister
 interfaces before publication. After real board admission it registers
-`T70Topology`, registers `T70Wave`, then calls PcRegisterPhysicalConnection for
+`MtkTopology`, registers `MtkWave`, then calls PcRegisterPhysicalConnection for
 wave pin 1 -> topology pin 0. Startup failure keeps every acquired object in the
 persistent Runtime; withdrawal removes the physical connection first, then wave
 and topology registration. Errors retain remaining state and references for
@@ -2160,11 +2156,11 @@ and facts, without copying sample implementation bodies:
 and [Microsoft INF interface reference conventions](https://github.com/microsoft/Windows-driver-samples/blob/main/audio/sysvad/TabletAudioSample/ComponentizedAudioSample.inx).
 
 Validation: full ASan/UBSan regression passed in
-`/tmp/t70-topology-reviewed-host.log`, including topology 209 checks + 80,000 COM
+`/tmp/woa-topology-reviewed-host.log`, including topology 209 checks + 80,000 COM
 reference pairs and endpoint 474 failure/lifetime checks. Two independent reviews
 covered the endpoint integration and topology/lifetime behavior. Official SDK/WDK
 ARM64 compilation passed for 89 production units; diagnostic driver linking
-succeeded without unresolved project symbols (`/tmp/t70-wdk-topology/report.json`
+succeeded without unresolved project symbols (`/tmp/woa-wdk-topology/report.json`
 on builder). Static INF reference-name/two-subdevice checks run in the host suite;
 these do not replace INFVerif, installation, OS enumeration or playback testing.
 
@@ -2174,7 +2170,7 @@ The existing normal STOP sequence remains the stock DL1 disable/readback/IRQ-off
 and clear sequence; this change does not replace it with an invented idle bit.
 It also does not claim that full active PnP STOP/REMOVE has been completed.
 
-`T70AfeIrqRecoverySurpriseRemove` is a separate OS-surprise-notification path.
+`MtkAfeIrqRecoverySurpriseRemove` is a separate OS-surprise-notification path.
 It atomically publishes removal and the ISR pre-I/O gate before waiting for
 the recovery mutex; the mask callback rechecks removal under the interrupt lock.
 KeSynchronizeExecution then joins previously admitted transactions and closes
@@ -2210,7 +2206,7 @@ References: [KeSynchronizeExecution](https://learn.microsoft.com/en-us/windows-h
 [SURPRISE](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/handling-an-irp-mn-surprise-removal-request),
 and [REMOVE](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/handling-an-irp-mn-remove-device-request).
 The surprise documentation permits stopping hardware if still safely accessible;
-T70 lacks that access-presence provider, so the separate no-MMIO path is the
+MT6789 lacks that access-presence provider, so the separate no-MMIO path is the
 conservative implementation here, not a claim that all drivers must avoid MMIO.
 
 Independent review found and corrected a worker-first race: removal was formerly
@@ -2222,10 +2218,10 @@ joined rather than falsely declared cancelled. The focused independent
 ASan/UBSan test passed, including original-fault preservation and drain retries.
 
 Final validation: full ASan/UBSan host regression passed
-(`/tmp/t70-surprise-final-host.log`), including 154 actual DriverEntry/runtime
+(`/tmp/woa-surprise-final-host.log`), including 154 actual DriverEntry/runtime
 checks with fake board/OS boundaries. Official SDK/WDK ARM64 compilation passed
 for 89 production units and diagnostic linking had no unresolved project
-symbols (`/tmp/t70-wdk-surprise-reviewed/report.json`, builder). No device
+symbols (`/tmp/woa-wdk-surprise-reviewed/report.json`, builder). No device
 removal, hardware access, installed-driver or active PnP completion test occurred.
 
 ## Normal Close uses stock STOP, not PAUSE position recovery (2026-11-18)
@@ -2245,7 +2241,7 @@ IRQ clear without CUR reads. Export-drain failure keeps the channel allocated.
 An independent test using the old HEAD Close with this new regression fails at
 the lease/Stopped assertion; the corrected implementation passes.
 
-Actual Runtime Release now calls `T70AudioExportQuiesce` before endpoint and
+Actual Runtime Release now calls `MtkAudioExportQuiesce` before endpoint and
 board shutdown. Its atomically closed admission gate counts in-flight forwarded
 stream/channel/group work. Failure leaves hardware and ownership untouched for
 retry. Closed NTSTATUS methods return NOT_READY with outputs preserved; pointer
@@ -2279,14 +2275,14 @@ RemoveMember releases the membership reference; neither it nor cancellation is
 assumed to wait for every in-flight callback.
 
 Validation: full ASan/UBSan regression passed
-(`/tmp/t70-normal-stop-reviewed-host.log`). Independent reviews reran the actual
+(`/tmp/woa-normal-stop-reviewed-host.log`). Independent reviews reran the actual
 Stream/Factory test, demonstrated old Close failing Error48, and exercised
 export gate and single-sink callback/Close races. Additional tests cover
 informational/pending AddMember quarantine and failure while an early callback
 continues; fixture-only destruction of a known fake is not presented as real
 unknown-ownership recovery. Official WDK ARM64 compilation passed for 90
 production units and diagnostic linking reported no unresolved project symbols
-(`/tmp/t70-wdk-normal-stop/report.json`, builder). No installation, physical
+(`/tmp/woa-wdk-normal-stop/report.json`, builder). No installation, physical
 STOP/REMOVE, audio output, USB, clock or power operation was performed.
 
 ## Counted service membership in the actual WaveCyclic export path
@@ -2299,7 +2295,7 @@ Successful callback rundown immediately releases original sink/group references,
 not at final proxy destruction, avoiding a sink-to-export reference cycle.
 Unknown positive registration statuses retain ownership rather than guessing.
 
-`T70AudioExportDrainServices` closes work admission, removes tracked members,
+`MtkAudioExportDrainServices` closes work admission, removes tracked members,
 and requires all admitted original callbacks to return. It is wired to the
 factory's post-stock-STOP `Remove` contract and the board's post-IRQ/worker
 `DrainService` contract. Final COM reference drainage remains a separate step.
@@ -2326,7 +2322,7 @@ reentrant registration/removal, live callback drainage, late callbacks, ambiguou
 registration ownership, and the sink/export reference cycle. Actual DriverEntry
 runtime with a fake board edge passed 179 assertions. Official WDK 10.0.28000.2526
 headers compiled all 90 production translation units and linked the ARM64 kernel
-image with `/opt:noref`, no unresolved project symbols (`t70-wdk-service-collection-reviewed`).
+image with `/opt:noref`, no unresolved project symbols (`woa-wdk-service-collection-reviewed`).
 This does not substitute for PortCls on-device execution or driver signing.
 
 ## Hardware quiesce is not final PortCls reference destruction
@@ -2371,7 +2367,7 @@ actual Runtime/Driver with fake board edge passed 185 checks. The factory tests
 hold export references across successful quiesce, model IRQ removal, verify final
 Close does not repeat MMIO, then release references and finish cleanup. All 90
 production units compiled with official WDK headers and the ARM64 kernel image
-linked without unresolved project symbols (`t70-wdk-hardware-ref-split`).
+linked without unresolved project symbols (`woa-wdk-hardware-ref-split`).
 Independent source review found no new blocking defect in this split.
 
 ## Retained Runtime ownership and code lifetime after final REMOVE
@@ -2434,7 +2430,7 @@ DISPATCH-level COM release, notification-driven NOT_READY retry and isolated
 quarantine. Actual wave miniport passed 377,828 checks; topology passed 222 plus
 80,000 reference pairs. The retirement path was independently reviewed alongside
 the miniport admission changes. Official WDK compilation/link covers all 90
-production units (`t70-wdk-retired-runtime-complete`); host mocks do not validate
+production units (`woa-wdk-retired-runtime-complete`); host mocks do not validate
 real PortCls scheduling, IRP completion, kernel loading or hardware behavior.
 
 ## Accepted PCM descriptors match the advertised WaveCyclic format
@@ -2472,7 +2468,7 @@ Independent reproduction using only the pre-change factory with the new parser
 and integration test aborts at the first valid plain-PCM creation assertion;
 the corrected factory passes. Official WDK compiled all 90 production units and
 linked the ARM64 kernel image with no unresolved project symbols
-(`t70-wdk-pcm-format-compat`). Independent review found no blocking defect.
+(`woa-wdk-pcm-format-compat`). Independent review found no blocking defect.
 
 ## WaveCyclic byte-position normalization
 
@@ -2485,7 +2481,7 @@ https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcl
 The existing quotient/remainder conversion now accepts those byte counts too,
 while retaining negative/null/closed-stream checks, signed-result overflow
 rejection and unchanged output on errors. This is an API compatibility fix, not
-evidence that Windows has issued a non-frame-aligned call on T70 or that the
+evidence that Windows has issued a non-frame-aligned call on MT6789 or that the
 unimplemented platform readiness prerequisites have been satisfied. No new
 wrapper, hardware access, state transition or notification policy is introduced.
 
@@ -2495,7 +2491,7 @@ signed-result overflow boundaries. Full ASan/UBSan host regression passed.
 Independent review reproduced the old implementation rejecting the three-byte
 case, while the corrected implementation passes. Official WDK compiled all 90
 production units and linked the ARM64 image with no unresolved project symbols
-(`t70-wdk-normalize-byte`). No live Windows/device playback was tested.
+(`woa-wdk-normalize-byte`). No live Windows/device playback was tested.
 
 ## Idempotent WaveCyclic notification requests
 
@@ -2519,7 +2515,7 @@ transitions, and a separate 5ms selection. Both accepted and rejected requests
 preserve the complete stream representation, fake registers and I/O call count
 outside STOP. The old stream implementation fails the new repeat-request
 assertion. Full ASan/UBSan regression, independent review, official WDK 90-unit
-compilation and ARM64 link passed (`t70-wdk-repeat-cadence`). These are host and
+compilation and ARM64 link passed (`woa-wdk-repeat-cadence`). These are host and
 compiler checks, not a running Windows endpoint or audible playback test.
 
 ## Current WaveCyclic DMA size versus allocation ownership
@@ -2553,7 +2549,7 @@ rings, changed device address, pre-RUN mismatch, active mismatch and STOP or
 stopped-provider failures. HEAD's stream fails the corrected END assertion;
 the new stream passes. Full ASan/UBSan regression and independent review passed.
 Official WDK compiled 90 production units and linked the ARM64 image with no
-unresolved project symbols (`t70-wdk-current-ring`). Device execution, atomic
+unresolved project symbols (`woa-wdk-current-ring`). Device execution, atomic
 live resize and complete platform playback readiness remain unverified.
 
 ## Preserve notification budget across ring resizing
@@ -2579,7 +2575,7 @@ The actual proxy/factory regression now covers 3840→192→1936 with a legal
 968-byte IRQ period, shrink-then-10ms requests, and a live 1ms idempotent request
 that must not underreport the retained 1920-byte budget. Stream state and I/O
 remain unchanged by that live request. Full ASan/UBSan regression and official
-WDK 90-unit compilation/ARM64 link passed (`t70-wdk-notify-budget-final`).
+WDK 90-unit compilation/ARM64 link passed (`woa-wdk-notify-budget-final`).
 Independent final review passed, including the conservative live-query budget
 case. Substituting HEAD's stream into the new regression reproduces failure at
 the small-ring 10ms budget assertion. No Windows runtime or audible playback
@@ -2612,7 +2608,7 @@ followed by a newly configured RUN use the same retained CPU allocation, with
 its distinct device address in the mock DL1 registers. Independent ASan/UBSan
 review passed. The split-wrap case is a caller simulation, not observation of
 PortCls internals. Official WDK 90-unit compilation and ARM64 link passed
-(`t70-wdk-copy-path`); production sources were intentionally unchanged.
+(`woa-wdk-copy-path`); production sources were intentionally unchanged.
 
 Full ASan/UBSan host regression also passed. No endpoint or device was run.
 
@@ -2627,7 +2623,7 @@ https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/installing-a-po
 
 The host test checks these directives inside the actual DDInstall section,
 not merely anywhere in the file. Existing checks and independent review cover
-T70Wave/T70Topology reference-name agreement with PcRegisterSubdevice; the
+MtkWave/MtkTopology reference-name agreement with PcRegisterSubdevice; the
 wave output 1 to topology input 0 physical connection; speaker output category
 and endpoint association; service binary naming; and the KMDF NoDispatchOverride
 miniport initialization. No extra PortCls service, fake endpoint property or
@@ -2654,7 +2650,7 @@ NOT established. Resolve with a supported compiler/SDK combination and matching
 framework target before claiming this package can load on that OS.
 
 Full host regression and official 90-unit KMDF1.35 ARM64 compilation/link passed
-for the retained core-registration change (`t70-wdk-inf-registration`). The
+for the retained core-registration change (`woa-wdk-inf-registration`). The
 static regression reproduces the old INF's missing Include directive. Neither
 these checks nor the repaired Include/Needs resolve the framework-version issue.
 

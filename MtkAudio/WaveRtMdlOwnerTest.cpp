@@ -22,31 +22,31 @@ public:
  void FreePagesFromMdl(PMDL X)override{C(X==&M);Free++;}
 };
 int main(){
- static Fake P;T70_WAVERT_MDL_OWNER O={};T70_WAVERT_MDL_VIEW V={};
- for(ULONG N=0;N<=196609;N++)if(!N||N%PAGE_SIZE||N>196608)C(T70WaveRtMdlAcquire(&O,&P,N)==STATUS_INVALID_PARAMETER);
- C(P.Alloc==0&&P.Refs==1);C(T70WaveRtMdlAcquire(nullptr,&P,4096)==STATUS_INVALID_PARAMETER);C(T70WaveRtMdlAcquire(&O,nullptr,4096)==STATUS_INVALID_PARAMETER);
+ static Fake P;MTK_WAVERT_MDL_OWNER O={};MTK_WAVERT_MDL_VIEW V={};
+ for(ULONG N=0;N<=196609;N++)if(!N||N%PAGE_SIZE||N>196608)C(MtkWaveRtMdlAcquire(&O,&P,N)==STATUS_INVALID_PARAMETER);
+ C(P.Alloc==0&&P.Refs==1);C(MtkWaveRtMdlAcquire(nullptr,&P,4096)==STATUS_INVALID_PARAMETER);C(MtkWaveRtMdlAcquire(&O,nullptr,4096)==STATUS_INVALID_PARAMETER);
  for(unsigned F=1;F<=7;F++){
   P.Fail=F;unsigned OldFree=P.Free,OldUnmap=P.Unmap;
-  NTSTATUS S=T70WaveRtMdlAcquire(&O,&P,4096);C(S==(F==1||F==6?STATUS_INSUFFICIENT_RESOURCES:STATUS_DEVICE_DATA_ERROR));
+  NTSTATUS S=MtkWaveRtMdlAcquire(&O,&P,4096);C(S==(F==1||F==6?STATUS_INSUFFICIENT_RESOURCES:STATUS_DEVICE_DATA_ERROR));
   C(!O.Port&&!O.Mdl&&!O.Cpu&&!O.Bytes&&!O.Uses&&P.Refs==1);
   C(P.Free==OldFree+(F!=1));C(P.Unmap==OldUnmap+(F==7));
  }
  P.Fail=0;
  for(unsigned Pages=1;Pages<=48;Pages++){
-  unsigned N=Pages*PAGE_SIZE;C(T70WaveRtMdlAcquire(&O,&P,N)==0);C(P.Refs==2);
+  unsigned N=Pages*PAGE_SIZE;C(MtkWaveRtMdlAcquire(&O,&P,N)==0);C(P.Refs==2);
   for(unsigned I=0;I<N;I++)C(P.Ram[I]==0);
   if(N<sizeof P.Ram)C(P.Ram[N]==0xa5);
-  C(T70WaveRtMdlAcquire(&O,&P,N)==STATUS_INVALID_DEVICE_STATE);
-  C(T70WaveRtMdlEnd(&O)==STATUS_INVALID_DEVICE_STATE);
-  C(T70WaveRtMdlBegin(&O,&V)==0);C(V.Mdl==&P.M&&V.Cpu==P.Ram&&V.Bytes==N&&V.CpuCache==MmCached);
-  C(T70WaveRtMdlRelease(&O)==STATUS_INVALID_DEVICE_STATE);C(P.Refs==2);
-  C(T70WaveRtMdlBegin(&O,&V)==0);C(O.Uses==2);C(T70WaveRtMdlEnd(&O)==0);C(T70WaveRtMdlEnd(&O)==0);
-  C(T70WaveRtMdlBegin(&O,reinterpret_cast<T70_WAVERT_MDL_VIEW *>(&O))==STATUS_INVALID_PARAMETER);
-  C(T70WaveRtMdlBegin(&O,reinterpret_cast<T70_WAVERT_MDL_VIEW *>(P.Ram))==STATUS_INVALID_PARAMETER);C(O.Uses==0);
-  O.Uses=UINT32_MAX;C(T70WaveRtMdlBegin(&O,&V)==STATUS_INVALID_DEVICE_STATE);O.Uses=0;
-  Irql=2;C(T70WaveRtMdlRelease(&O)==STATUS_INVALID_PARAMETER);C(T70WaveRtMdlBegin(&O,&V)==STATUS_INVALID_PARAMETER);Irql=0;
-  C(T70WaveRtMdlRelease(&O)==0);C(P.Refs==1);C(T70WaveRtMdlRelease(&O)==0);
+  C(MtkWaveRtMdlAcquire(&O,&P,N)==STATUS_INVALID_DEVICE_STATE);
+  C(MtkWaveRtMdlEnd(&O)==STATUS_INVALID_DEVICE_STATE);
+  C(MtkWaveRtMdlBegin(&O,&V)==0);C(V.Mdl==&P.M&&V.Cpu==P.Ram&&V.Bytes==N&&V.CpuCache==MmCached);
+  C(MtkWaveRtMdlRelease(&O)==STATUS_INVALID_DEVICE_STATE);C(P.Refs==2);
+  C(MtkWaveRtMdlBegin(&O,&V)==0);C(O.Uses==2);C(MtkWaveRtMdlEnd(&O)==0);C(MtkWaveRtMdlEnd(&O)==0);
+  C(MtkWaveRtMdlBegin(&O,reinterpret_cast<MTK_WAVERT_MDL_VIEW *>(&O))==STATUS_INVALID_PARAMETER);
+  C(MtkWaveRtMdlBegin(&O,reinterpret_cast<MTK_WAVERT_MDL_VIEW *>(P.Ram))==STATUS_INVALID_PARAMETER);C(O.Uses==0);
+  O.Uses=UINT32_MAX;C(MtkWaveRtMdlBegin(&O,&V)==STATUS_INVALID_DEVICE_STATE);O.Uses=0;
+  Irql=2;C(MtkWaveRtMdlRelease(&O)==STATUS_INVALID_PARAMETER);C(MtkWaveRtMdlBegin(&O,&V)==STATUS_INVALID_PARAMETER);Irql=0;
+  C(MtkWaveRtMdlRelease(&O)==0);C(P.Refs==1);C(MtkWaveRtMdlRelease(&O)==0);
  }
- O.Port=&P;C(T70WaveRtMdlRelease(&O)==STATUS_INVALID_DEVICE_STATE);C(O.Port==&P);
+ O.Port=&P;C(MtkWaveRtMdlRelease(&O)==STATUS_INVALID_DEVICE_STATE);C(O.Port==&P);
  printf("WaveRT MDL owner: %u checks; fake PortStream pages only\n",Checks);
 }

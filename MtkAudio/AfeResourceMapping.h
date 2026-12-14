@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_RESOURCE_MAPPING_H
-#define T70_AFE_RESOURCE_MAPPING_H
+#ifndef MTK_AFE_RESOURCE_MAPPING_H
+#define MTK_AFE_RESOURCE_MAPPING_H
 #include <portcls.h>
 extern "C" {
 #include "AfeMapping.h"
 }
-struct T70_AFE_RESOURCE_MAPPING {
+struct MTK_AFE_RESOURCE_MAPPING {
  ULONG MemoryIndex; // Explicit index chosen by actual resource owner, not discovery.
  PRESOURCELIST Resources;
- T70_AFE_MAPPING_OWNER Afe;
+ MTK_AFE_MAPPING_OWNER Afe;
 };
 /* Set MemoryIndex once; zero all other fields. Stable nonpaged owner, caller
  * is disjoint from Resources/Port and their storage; caller
@@ -22,7 +22,7 @@ struct T70_AFE_RESOURCE_MAPPING {
  * still be a separate real stream provider, never a fabricated success.
  * Caller pins this context and performs release/rundown before its owner dies.
  */
-NTSTATUS T70AfeResourceMappingInitialize(void *Context,PUNKNOWN Adapter,
+NTSTATUS MtkAfeResourceMappingInitialize(void *Context,PUNKNOWN Adapter,
  PRESOURCELIST Resources,PPORTWAVERT Port);
-NTSTATUS T70AfeResourceMappingRelease(T70_AFE_RESOURCE_MAPPING *Owner);
+NTSTATUS MtkAfeResourceMappingRelease(MTK_AFE_RESOURCE_MAPPING *Owner);
 #endif

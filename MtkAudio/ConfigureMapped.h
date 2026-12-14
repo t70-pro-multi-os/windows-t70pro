@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_CONFIGURE_MAPPED_H
-#define T70_CONFIGURE_MAPPED_H
+#ifndef MTK_CONFIGURE_MAPPED_H
+#define MTK_CONFIGURE_MAPPED_H
 #include "AfeMapping.h"
 #include "AfeConfigure.h"
-typedef enum {T70MappedConfigInvalid,T70MappedConfigBeginFailed,
- T70MappedConfigConfigureFailed,T70MappedConfigEndFailed,
- T70MappedConfigCallbacksCompleted} T70_MAPPED_CONFIG_CODE;
+typedef enum {MtkMappedConfigInvalid,MtkMappedConfigBeginFailed,
+ MtkMappedConfigConfigureFailed,MtkMappedConfigEndFailed,
+ MtkMappedConfigCallbacksCompleted} MTK_MAPPED_CONFIG_CODE;
 typedef struct {
- T70_MAPPED_CONFIG_CODE Code;
+ MTK_MAPPED_CONFIG_CODE Code;
  NTSTATUS BeginStatus,EndStatus;
  uint32_t BeginAttempted,ConfigureStarted,EndAttempted,LeaseEnded;
- T70_AFE_CONFIG_RESULT Configure; /* applicable only when ConfigureStarted */
-} T70_MAPPED_CONFIG_RESULT;
+ MTK_AFE_CONFIG_RESULT Configure; /* applicable only when ConfigureStarted */
+} MTK_MAPPED_CONFIG_RESULT;
 /* Existing mapping only; no acquire/map/release/unmap is performed. Validate
  * snapshot before Begin; after a successful Begin, attempt End exactly once on
  * every normal configure return, including errors. Exceptions/bus faults are
@@ -26,6 +26,6 @@ typedef struct {
  * CallbacksCompleted means only callbacks and End returned success. It is NOT
  * device-ready or permission to retry a previous partially applied configure.
  * Prepared and Owner must be disjoint ordinary resident objects. */
-T70_MAPPED_CONFIG_RESULT T70AfeConfigureMapped(T70_AFE_MAPPING_OWNER *Owner,
-                                             const T70_AFE_PREPARED *Prepared);
+MTK_MAPPED_CONFIG_RESULT MtkAfeConfigureMapped(MTK_AFE_MAPPING_OWNER *Owner,
+                                             const MTK_AFE_PREPARED *Prepared);
 #endif

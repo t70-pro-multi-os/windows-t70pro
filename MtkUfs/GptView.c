@@ -1,0 +1,282 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "GptView.h"
+
+#define REQUIRED  0x0000000000000001ULL
+#define HIDDEN    0x4000000000000000ULL
+#define NO_LETTER 0x8000000000000000ULL
+#define RESERVED  0x0000ffffffff0000ULL
+/* Bits 62/63/0 plus reserved bits 16..47; each a multiple of the CRC-32
+ * polynomial (checked by MtkGptViewTests and DriverTest). Index + 1:
+ * 1 hidden, 2 no letter, 4 required. */
+const uint64_t MtkGptViewMask[7]={
+  0x40006b8929ac0000ULL, 0x8000d71253580000ULL, 0xc000bc9b7af40000ULL,
+  0x0000191b31410001ULL, 0x4000729218ed0001ULL, 0x8000ce0962190001ULL,
+  0xc000a5804bb50001ULL
+};
+/* EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 as stored. */
+static const uint8_t BasicData[16]={
+  0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7
+};
+/* The Android partitions Windows may take: system and user data. All the
+ * others hold firmware, calibration and boot images (preloader is not on
+ * this LU) and are shown as platform required. */
+static const char *const OsNames[]={"super","userdata"};
+
+static uint32_t Le32(const uint8_t *P) {
+  return (uint32_t)P[0]|((uint32_t)P[1]<<8)|((uint32_t)P[2]<<16)|((uint32_t)P[3]<<24);
+}
+static uint64_t Le64(const uint8_t *P) { return (uint64_t)Le32(P)|((uint64_t)Le32(P+4)<<32); }
+static void Put64(uint8_t *P, uint64_t V) {
+  unsigned I; for(I=0;I<8;I++) P[I]=(uint8_t)(V>>(I*8));
+}
+static void Put32(uint8_t *P, uint32_t V) {
+  unsigned I; for(I=0;I<4;I++) P[I]=(uint8_t)(V>>(I*8));
+}
+uint32_t MtkGptCrc32(const uint8_t *Data, size_t Bytes) {
+  uint32_t C=0xffffffffU; size_t I; unsigned K;
+  for(I=0;I<Bytes;I++) {
+    C^=Data[I];
+    for(K=0;K<8;K++) C=(C>>1)^(0xedb88320U&(0U-(C&1U)));
+  }
+  return ~C;
+}
+void MtkGptViewInit(MTK_GPT_VIEW *View, uint32_t BlockBytes) {
+  uint8_t *P=(uint8_t *)View; size_t I;
+  for(I=0;I<sizeof(*View);I++) P[I]=0;
+  View->BlockBytes=BlockBytes;
+}
+static int Same(const uint8_t *A, const uint8_t *B, size_t N) {
+  size_t I; for(I=0;I<N;I++) if(A[I]!=B[I]) return 0;
+  return 1;
+}
+/* Signature, size and header CRC; returns the header size or 0. */
+static uint32_t HeaderOk(const MTK_GPT_VIEW *View, const uint8_t *H) {
+  uint8_t Copy[512]; uint32_t Size,I;
+  if(!Same(H,(const uint8_t *)"EFI PART",8)) return 0;
+  Size=Le32(H+12);
+  if(Size<92 || Size>sizeof(Copy) || Size>View->BlockBytes) return 0;
+  for(I=0;I<Size;I++) Copy[I]=H[I];
+  for(I=16;I<20;I++) Copy[I]=0;
+  return MtkGptCrc32(Copy,Size)==Le32(H+16)?Size:0;
+}
+/* A header is used only at LBA 1 or at the primary's alternate LBA. */
+static void NoteHeader(MTK_GPT_VIEW *View, uint64_t Lba, const uint8_t *H) {
+  uint32_t Count,EntryBytes,Blocks;
+  uint64_t My,Alternate,First,Last,Entries;
+  int Primary=Lba==1;
+  MTK_GPT_ARRAY *A;
+  if(!Primary && (!View->PrimaryKnown || Lba!=View->Alternate)) return;
+  if(!HeaderOk(View,H)) return;
+  My=Le64(H+24); Alternate=Le64(H+32); First=Le64(H+40); Last=Le64(H+48);
+  Entries=Le64(H+72); Count=Le32(H+80); EntryBytes=Le32(H+84);
+  if(My!=Lba || EntryBytes!=MTK_GPT_ENTRY_BYTES || !Count || Count>MTK_GPT_MAX_ENTRIES) return;
+  Blocks=(Count*MTK_GPT_ENTRY_BYTES+View->BlockBytes-1)/View->BlockBytes;
+  if(Primary) {
+    if(Alternate<=Last || First>Last || Entries<2 || Entries+Blocks>First) return;
+    View->FirstUsable=First; View->LastUsable=Last; View->Alternate=Alternate;
+    View->PrimaryKnown=1;
+    A=&View->Array[0];
+  } else {
+    if(Alternate!=1 || First!=View->FirstUsable || Last!=View->LastUsable ||
+       Entries<=Last || Entries+Blocks>My) return;
+    A=&View->Array[1];
+  }
+  A->Lba=Entries; A->Count=Count; A->Blocks=Blocks; A->Known=1;
+}
+static void NoteHeaders(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, const uint8_t *Data) {
+  uint32_t B;
+  for(B=0;B<Blocks;B++) {
+    uint64_t L=Lba+B;
+    if(L==1 || (View->PrimaryKnown && L==View->Alternate))
+      NoteHeader(View,L,Data+(size_t)B*View->BlockBytes);
+  }
+}
+/* The UTF-16 name is exactly Name. */
+static int Named(const uint8_t *E, const char *Name) {
+  unsigned I;
+  for(I=0;;I++) {
+    if(E[56+2*I]!=(uint8_t)Name[I] || E[57+2*I]) return 0;
+    if(!Name[I]) return 1;
+  }
+}
+/* Android entry: basic data, named, not named by Windows, reserved bits
+ * free. Firmware: an Android entry other than super and userdata. */
+enum { NotAndroid, OsPartition, Firmware };
+static int Kind(const uint8_t *E) {
+  unsigned I;
+  if(!Same(E,BasicData,16) || (Le64(E+48)&RESERVED) || (!E[56] && !E[57]) || Named(E,"Basic data partition"))
+    return NotAndroid;
+  for(I=0;I<sizeof(OsNames)/sizeof(OsNames[0]);I++) if(Named(E,OsNames[I])) return OsPartition;
+  return Firmware;
+}
+static void Keep(MTK_GPT_VIEW *View, const uint8_t *E) {
+  uint32_t I; MTK_GPT_KEPT *K;
+  for(I=0;I<View->KeptCount;I++) if(Same(View->Kept[I].Id,E+16,16)) return;
+  if(View->KeptCount>=MTK_GPT_MAX_KEPT) return;
+  K=&View->Kept[View->KeptCount++];
+  for(I=0;I<16;I++) K->Id[I]=E[16+I];
+  K->First=Le64(E+32); K->Last=Le64(E+40);
+}
+static int Mask(MTK_GPT_VIEW *View, uint8_t *E) {
+  uint64_t Attributes=Le64(E+48),Want=HIDDEN|NO_LETTER|REQUIRED,Add;
+  int K=Kind(E);
+  if(K==NotAndroid) return 0;
+  if(K==OsPartition) Want&=~REQUIRED; else Keep(View,E);
+  Add=Want&~Attributes;
+  if(!Add) return 0;
+  Put64(E+48,Attributes^MtkGptViewMask[((Add>>62)|((Add&REQUIRED)<<2))-1]);
+  return 1;
+}
+static int Unmask(uint8_t *E) {
+  uint64_t Attributes=Le64(E+48); unsigned I;
+  if(!Same(E,BasicData,16)) return 0;
+  for(I=0;I<7;I++) {
+    uint64_t M=MtkGptViewMask[I];
+    if((Attributes&(RESERVED|M))==M) { Put64(E+48,Attributes^M); return 1; }
+  }
+  return 0;
+}
+static uint32_t Walk(MTK_GPT_VIEW *View, const MTK_GPT_ARRAY *A, uint64_t Lba, uint32_t Blocks,
+                     uint8_t *Data, int (*Change)(MTK_GPT_VIEW *, uint8_t *)) {
+  uint32_t B,Changed=0,PerBlock=View->BlockBytes/MTK_GPT_ENTRY_BYTES;
+  if(!A->Known) return 0;
+  for(B=0;B<Blocks;B++) {
+    uint64_t L=Lba+B; uint32_t First,I;
+    if(L<A->Lba || L>=A->Lba+A->Blocks) continue;
+    First=(uint32_t)(L-A->Lba)*PerBlock;
+    for(I=0;I<PerBlock && First+I<A->Count;I++)
+      Changed+=(uint32_t)Change(View,Data+(size_t)B*View->BlockBytes+(size_t)I*MTK_GPT_ENTRY_BYTES);
+  }
+  return Changed;
+}
+uint32_t MtkGptViewRead(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_t *Data) {
+  uint32_t N;
+  if(!View || !Data || !Blocks || View->BlockBytes<512 || View->BlockBytes%MTK_GPT_ENTRY_BYTES) return 0;
+  NoteHeaders(View,Lba,Blocks,Data);
+  N=Walk(View,&View->Array[0],Lba,Blocks,Data,Mask)+Walk(View,&View->Array[1],Lba,Blocks,Data,Mask);
+  View->Shown+=N;
+  return N;
+}
+/* GPT areas: blocks 1..FirstUsable-1 and LastUsable+1..Alternate. */
+static int InArea(const MTK_GPT_VIEW *View, uint64_t L) {
+  return View->PrimaryKnown && ((L>=1 && L<View->FirstUsable) || (L>View->LastUsable && L<=View->Alternate));
+}
+int MtkGptViewWriteTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks) {
+  uint32_t B;
+  if(!View || !View->PrimaryKnown) return 0;
+  for(B=0;B<Blocks;B++) if(InArea(View,Lba+B)) return 1;
+  return 0;
+}
+/* The entries of header H when they are inside this write with the
+ * header's CRC: at its entry LBA or, for the primary, at LBA 2 (FixPrimary). */
+static const uint8_t *EntriesIn(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, const uint8_t *Data,
+                                const uint8_t *H, uint32_t *Count) {
+  uint64_t At[2]; uint32_t ArrayBlocks,I;
+  *Count=Le32(H+80);
+  if(Le32(H+84)!=MTK_GPT_ENTRY_BYTES || !*Count || *Count>MTK_GPT_MAX_ENTRIES) return 0;
+  ArrayBlocks=(*Count*MTK_GPT_ENTRY_BYTES+View->BlockBytes-1)/View->BlockBytes;
+  At[0]=Le64(H+72); At[1]=Le64(H+24)==1?2:At[0];
+  for(I=0;I<2;I++) {
+    const uint8_t *A;
+    if(At[I]<Lba || At[I]+ArrayBlocks>Lba+Blocks) continue;
+    A=Data+(size_t)(At[I]-Lba)*View->BlockBytes;
+    if(MtkGptCrc32(A,(size_t)*Count*MTK_GPT_ENTRY_BYTES)==Le32(H+88)) return A;
+  }
+  return 0;
+}
+static int Overlaps(uint64_t Lba, uint32_t Blocks, uint64_t First, uint64_t Last) {
+  return Lba<=Last && First<Lba+Blocks;
+}
+/* Exactly the blocks MtkGptViewRead looks at: the primary header (LBA 1),
+ * the backup header once the primary is known, and the known entry arrays.
+ * A read touching none of them leaves MtkGptViewRead without effect. */
+int MtkGptViewReadTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks) {
+  unsigned I;
+  if(!View || !Blocks) return 0;
+  if(Overlaps(Lba,Blocks,1,1)) return 1;
+  if(View->PrimaryKnown && Overlaps(Lba,Blocks,View->Alternate,View->Alternate)) return 1;
+  for(I=0;I<2;I++) {
+    const MTK_GPT_ARRAY *A=&View->Array[I];
+    if(A->Known && A->Blocks && Overlaps(Lba,Blocks,A->Lba,A->Lba+A->Blocks-1)) return 1;
+  }
+  return 0;
+}
+/* Refused once the firmware entries are known (an earlier read):
+ *  - data into a firmware partition (format, raw writes);
+ *  - block 0 without the protective MBR (clean, convert);
+ *  - a header at LBA 1 or at the backup LBA unless its entries are in the
+ *    same write and keep every firmware entry (same unique GUID, type and
+ *    LBAs): partition deletes, "override" included;
+ *  - the known entry arrays without such a header in the same write (clean).
+ * Windows writes each GPT copy, header and entries, in one transfer (QEMU
+ * write trace 11-30), so its layout changes pass when they keep firmware. */
+int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, const uint8_t *Data) {
+  uint32_t B,K,I,Count,Headers=0;
+  if(!View || !Data || !Blocks || !View->PrimaryKnown || !View->KeptCount) return 1;
+  for(K=0;K<View->KeptCount;K++)
+    if(Overlaps(Lba,Blocks,View->Kept[K].First,View->Kept[K].Last)) goto Refuse;
+  if(Lba==0 && (Data[510]!=0x55 || Data[511]!=0xaa || Data[450]!=0xee)) goto Refuse;
+  for(B=0;B<Blocks;B++) {
+    uint64_t L=Lba+B; const uint8_t *H=Data+(size_t)B*View->BlockBytes,*A;
+    if(L!=1 && L!=View->Alternate) continue;
+    if(!HeaderOk(View,H) || Le64(H+24)!=L || !(A=EntriesIn(View,Lba,Blocks,Data,H,&Count))) goto Refuse;
+    for(K=0;K<View->KeptCount;K++) {
+      const MTK_GPT_KEPT *P=&View->Kept[K];
+      for(I=0;I<Count;I++) {
+        const uint8_t *E=A+(size_t)I*MTK_GPT_ENTRY_BYTES;
+        if(Same(E+16,P->Id,16) && Same(E,BasicData,16) && Le64(E+32)==P->First && Le64(E+40)==P->Last) break;
+      }
+      if(I==Count) goto Refuse;
+    }
+    Headers++;
+  }
+  if(!Headers)
+    for(I=0;I<2;I++) {
+      const MTK_GPT_ARRAY *A=&View->Array[I];
+      if(A->Known && Overlaps(Lba,Blocks,A->Lba,A->Lba+A->Blocks-1)) goto Refuse;
+    }
+  return 1;
+Refuse:
+  View->Refused++;
+  return 0;
+}
+/* Windows writes the primary header and its entries in one transfer from
+ * LBA 1, so the entries land at LBA 2, but stores FirstUsable minus the entry
+ * blocks as PartitionEntryLBA (2016 on a disk whose first usable LBA is 2048;
+ * WinPE 26100, QEMU write trace 11-30, also without MtkUfs). The primary
+ * table is then invalid for the preloader, LK and UEFI. When the entries in
+ * that transfer match the header's entry CRC and the header points
+ * elsewhere, the header is pointed at LBA 2. */
+static void FixPrimary(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_t *Data) {
+  uint8_t *H; uint32_t Size,Count,ArrayBlocks; uint64_t Entries;
+  if(Lba>1 || Lba+Blocks<=1) return;
+  H=Data+(size_t)(1-Lba)*View->BlockBytes;
+  if(!(Size=HeaderOk(View,H)) || Le64(H+24)!=1 || Le32(H+84)!=MTK_GPT_ENTRY_BYTES) return;
+  Entries=Le64(H+72); Count=Le32(H+80);
+  if(Entries==2 || !Count || Count>MTK_GPT_MAX_ENTRIES) return;
+  ArrayBlocks=(Count*MTK_GPT_ENTRY_BYTES+View->BlockBytes-1)/View->BlockBytes;
+  if(2+ArrayBlocks>Le64(H+40) || 2+ArrayBlocks>Lba+Blocks ||
+     MtkGptCrc32(Data+(size_t)(2-Lba)*View->BlockBytes,(size_t)Count*MTK_GPT_ENTRY_BYTES)!=Le32(H+88))
+    return;
+  if(Entries>=Lba && Entries+ArrayBlocks<=Lba+Blocks &&
+     MtkGptCrc32(Data+(size_t)(Entries-Lba)*View->BlockBytes,(size_t)Count*MTK_GPT_ENTRY_BYTES)==Le32(H+88))
+    return;  /* the entries are also where it points */
+  Put64(H+72,2); Put32(H+16,0); Put32(H+16,MtkGptCrc32(H,Size));
+  View->HeadersFixed++;
+}
+/* Every whole entry in a GPT area block is unmasked, not only the arrays the
+ * last headers named: Windows writes the entries before the header. */
+uint32_t MtkGptViewWrite(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_t *Data) {
+  uint32_t B,I,N=0,PerBlock;
+  if(!View || !Data || !View->PrimaryKnown || View->BlockBytes%MTK_GPT_ENTRY_BYTES) return 0;
+  PerBlock=View->BlockBytes/MTK_GPT_ENTRY_BYTES;
+  for(B=0;B<Blocks;B++) {
+    uint8_t *P=Data+(size_t)B*View->BlockBytes;
+    if(!InArea(View,Lba+B) || Same(P,(const uint8_t *)"EFI PART",8)) continue;
+    for(I=0;I<PerBlock;I++) N+=(uint32_t)Unmask(P+(size_t)I*MTK_GPT_ENTRY_BYTES);
+  }
+  FixPrimary(View,Lba,Blocks,Data);
+  NoteHeaders(View,Lba,Blocks,Data);
+  View->Restored+=N;
+  return N;
+}

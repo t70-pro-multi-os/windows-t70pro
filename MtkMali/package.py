@@ -19,7 +19,7 @@ args=[a for a in sys.argv[1:] if not a.startswith('--')]
 if len(args)!=1:raise SystemExit(__doc__)
 B=Path(args[0]).resolve();B.mkdir(parents=True,exist_ok=True)
 Darwin=sys.platform=='darwin'
-Zig=os.environ.get('T70_MALI_ZIG')
+Zig=os.environ.get('MTK_MALI_ZIG')
 LD=[Zig,'lld-link'] if Zig else ['lld-link'];LIB=[Zig,'lib'] if Zig else ['llvm-lib']
 T=R/'Windows/Toolchain';WDK=T/'microsoft.windows.wdk.arm64/c';SDK=T/'microsoft.windows.sdk.cpp/c'
 V=Path(sys.executable)
@@ -31,7 +31,7 @@ def run(argv):
  if r.returncode:print(r.stdout);raise SystemExit('failed: '+' '.join(str(x) for x in argv[:2])+' ... '+str(argv[-1]))
  return r.stdout.strip()
 KERNEL=('MaliJm','Wddm','Memory','Execution','Ddi','Worker','Commands','Prepare','Allocation','Vm','Residency',
- 'Runtime','Mfg','Miniport','Board','Soc','Host','Interfaces','PmicPrm')
+ 'Runtime','Mfg','Miniport','Board','Soc','Host','Interfaces')
 with tempfile.TemporaryDirectory(prefix='mali-package-') as tmp:
  tmp=Path(tmp)
  overlay=tmp/'wdk-overlay.json'
@@ -49,8 +49,6 @@ with tempfile.TemporaryDirectory(prefix='mali-package-') as tmp:
   obj=tmp/(name+'.obj');out=run([*flags,P/(name+'.c'),'-o',obj])
   if out:print(out)
   objects.append(obj)
- gauge=tmp/'MtkGaugeCore.obj';run([*flags,R/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c','-o',gauge])
- objects.append(gauge)
  frames={}
  for obj in objects:
   su=obj.with_suffix('.su')
@@ -75,11 +73,13 @@ with tempfile.TemporaryDirectory(prefix='mali-package-') as tmp:
  packages={'MtkMali':('MtkMali.inf',[miniport],r'ACPI\HANA678E'),
            'MtkMaliBoard':('MtkMaliBoard.inf',[board],r'ACPI\HANA678E'),
            'MtkMaliSoc':('MtkMaliSoc.inf',[board],r'ACPI\HANA678F')}
+ # Each package's DriverVer date: a package moves only when its image changes.
+ dates={'MtkMali':'12/12/2026','MtkMaliBoard':'12/12/2026','MtkMaliSoc':'12/12/2026'}
  for folder,(inf,images,hwid) in packages.items():
   text=(P/inf).read_text()
   ini=configparser.ConfigParser(interpolation=None,allow_no_value=True,delimiters=('=',),strict=False);ini.optionxform=str
   ini.read_string(text)
-  assert ini['Version']['DriverVer'].startswith('11/26/2026,') and hwid in text,inf
+  assert ini['Version']['DriverVer'].startswith(dates[folder]+',') and hwid in text,inf
   for image in images:assert image.name in ini['SourceDisksFiles'],inf+' does not list '+image.name
   target=B/folder
   if target.exists():shutil.rmtree(target)
@@ -99,7 +99,7 @@ with tempfile.TemporaryDirectory(prefix='mali-package-') as tmp:
   for name in ('MaliJm','Wddm','Execution','Commands','Mfg','Interfaces','TestRuntime'):
    obj=tmp/(name+'-test.obj');run([*test_flags,P/(name+'.c'),'-o',obj]);shared.append(obj)
   cases=[(n,[]) for n in ('Wddm','Memory','Execution','Ddi','Commands','Prepare','Allocation','Vm','Residency','Adapter',
-   'Runtime','Mfg','Miniport','Board','Host','Soc','PmicPrm')]
+   'Runtime','Mfg','Miniport','Board','Host','Soc')]
   cases+=[(n,['-DNT_PROCESSOR_GROUPS=1']) for n in ('Ddi','Board','Host','Soc')]
   for name,defs in cases:
    tag=name+('Groups' if defs else '')

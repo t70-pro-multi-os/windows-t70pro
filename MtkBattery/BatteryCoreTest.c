@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "BatteryCore.h"
 #include "StockProfile.h"
-#include <assert.h>
 #include <stdio.h>
 
 static unsigned Checks;
@@ -14,21 +13,35 @@ static unsigned Checks;
   } \
 } while (0)
 
+#define SECOND UINT64_C(10000000)
+
 static MTK_BATTERY_SAMPLE
 Sample (
   uint16_t VoltageMv,
   int32_t CurrentStockUnits,
-  int32_t TemperatureDeciC,
-  uint64_t Time100ns
+  uint64_t Time100ns,
+  MTK_BATTERY_CHARGER_STATE Charger
   )
 {
-  MTK_BATTERY_SAMPLE Value;
+  MTK_BATTERY_SAMPLE Value = {0};
   Value.VoltageMv = VoltageMv;
   Value.CurrentStockUnits = CurrentStockUnits;
-  Value.TemperatureDeciC = TemperatureDeciC;
+  Value.TemperatureDeciC = 250;
   Value.Time100ns = Time100ns;
   Value.AcState = MtkBatteryAcUnknown;
+  Value.ChargerState = Charger;
+  Value.Flags = MTK_BATTERY_SAMPLE_CURRENT_VALID | MTK_BATTERY_SAMPLE_TEMPERATURE_VALID;
   return Value;
+}
+
+static int
+Run (
+  MTK_BATTERY_CORE *Core,
+  MTK_BATTERY_SAMPLE Input,
+  MTK_BATTERY_STATE *State
+  )
+{
+  return MtkBatteryCoreUpdate(Core, &Input, State) == MtkBatteryCoreSuccess;
 }
 
 int
@@ -37,131 +50,293 @@ main (
   )
 {
   MTK_BATTERY_CORE Core;
+  MTK_BATTERY_CORE Before;
   MTK_BATTERY_STATE State;
   MTK_BATTERY_STATE BeforeState;
-  MTK_BATTERY_CORE BeforeCore;
-  MTK_BATTERY_SAMPLE Input;
-  int32_t PreviousSoc;
+  uint64_t Time;
+  int32_t Previous;
   int Voltage;
+  int Step;
 
-  CHECK(sizeof(T70BatteryStockProfile) / sizeof(T70BatteryStockProfile[0]) == 5U);
-  CHECK(sizeof(T70BatteryStockProfile[0]) / sizeof(T70BatteryStockProfile[0][0]) == 100U);
-  CHECK(T70_BATTERY_PROFILE_SOURCE_SHA256[0] != '\0');
-  CHECK(MtkBatteryCoreDesignCapacityMwh() > 5000);
-  CHECK(MtkBatteryCoreDesignCapacityMwh() < 20000);
+  /* Stock device-tree profile: six identical 100-point tables, the vboot cut. */
+  CHECK(sizeof(MtkBatteryStockProfile) / sizeof(MtkBatteryStockProfile[0]) == 6U);
+  CHECK(sizeof(MtkBatteryStockProfile[0]) / sizeof(MtkBatteryStockProfile[0][0]) == 100U);
+  CHECK(MtkBatteryStockProfile[0][0].VoltageTenthMv == 43420);
+  CHECK(MtkBatteryStockProfile[5][99].MahTenth == 105020);
+  CHECK(MtkBatteryCoreFullMahTenth() > 103000 && MtkBatteryCoreFullMahTenth() < 104000);
+  CHECK(MTK_BATTERY_PROFILE_NOMINAL_MV > 3880 && MTK_BATTERY_PROFILE_NOMINAL_MV < 3940);
+  CHECK(MtkBatteryCoreDesignCapacityMwh() > 40000 && MtkBatteryCoreDesignCapacityMwh() < 41000);
 
-  MtkBatteryCoreInitialize(&Core);
-  Input = Sample(4350, 0, 250, 100000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK(State.StateOfCharge10000 == 10000);
-  CHECK(State.RemainingCapacityMwh == State.FullCapacityMwh);
-
-  MtkBatteryCoreInitialize(&Core);
-  Input = Sample(2700, 0, 250, 100000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK(State.StateOfCharge10000 == 0);
-  CHECK(State.RemainingCapacityMwh == 0);
-
-  PreviousSoc = -1;
-  for (Voltage = 2900; Voltage <= 4350; Voltage += 10) {
-    MtkBatteryCoreInitialize(&Core);
-    Input = Sample((uint16_t)Voltage, 0, 250, 100000000U);
-    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-    CHECK(State.StateOfCharge10000 >= PreviousSoc);
-    CHECK(State.StateOfCharge10000 >= 0 && State.StateOfCharge10000 <= 10000);
-    PreviousSoc = State.StateOfCharge10000;
+  /* OCV mapping: monotonic, full at the top, empty at the vboot OCV. */
+  CHECK(MtkBatteryCoreOcvSoc(4350, 0, 250, 1) == 10000);
+  CHECK(MtkBatteryCoreOcvSoc(MTK_BATTERY_PROFILE_CUTOFF_TENTH_MV / 10 - 5, 0, 250, 1) == 0);
+  Previous = -1;
+  for (Voltage = 3300; Voltage <= 4400; Voltage += 10) {
+    int32_t Soc = MtkBatteryCoreOcvSoc(Voltage, 0, 250, 1);
+    CHECK(Soc >= Previous && Soc >= 0 && Soc <= 10000);
+    Previous = Soc;
   }
+  /* IR compensation: charging raises the terminal voltage above the OCV,
+   * discharging lowers it. 1 A x ~95 mOhm is about 95 mV. */
+  CHECK(MtkBatteryCoreOcvSoc(3900, 10000, 250, 1) < MtkBatteryCoreOcvSoc(3900, 0, 250, 1));
+  CHECK(MtkBatteryCoreOcvSoc(3900, -10000, 250, 1) > MtkBatteryCoreOcvSoc(3900, 0, 250, 1));
+  CHECK(MtkBatteryCoreOcvSoc(4000, -10000, 250, 1) > MtkBatteryCoreOcvSoc(4080, 0, 250, 1) &&
+        MtkBatteryCoreOcvSoc(4000, -10000, 250, 1) < MtkBatteryCoreOcvSoc(4120, 0, 250, 1));
+  CHECK(MtkBatteryCoreOcvSoc(3900, 10000, 250, 0) == MtkBatteryCoreOcvSoc(3900, 0, 250, 1));
 
+  /* Coulomb counting: trapezoid over 100 ns, remainder kept below 1 s. */
   MtkBatteryCoreInitialize(&Core);
-  Input = Sample(3800, 0, 250, 100000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+  Time = 100 * SECOND;
+  CHECK(Run(&Core, Sample(3800, 0, Time, MtkBatteryChargerCharging), &State));
+  CHECK((State.Flags & MTK_BATTERY_STATE_ANCHORED) != 0U);
   BeforeState = State;
-  Input = Sample(3800, 36000, 250, 700000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK(State.RemainingMahTenth == BeforeState.RemainingMahTenth + 600);
-  CHECK(State.CurrentMa == 3600);
-  CHECK(State.RateMw > 0);
-  CHECK((State.PowerState & MTK_BATTERY_POWER_CHARGING) != 0);
+  Time += 60 * SECOND;
+  CHECK(Run(&Core, Sample(3800, 36000, Time, MtkBatteryChargerCharging), &State));
+  CHECK(State.RemainingMahTenth == BeforeState.RemainingMahTenth + 300);
+  Time += 60 * SECOND;
+  CHECK(Run(&Core, Sample(3800, 36000, Time, MtkBatteryChargerCharging), &State));
+  CHECK(State.RemainingMahTenth == BeforeState.RemainingMahTenth + 900);
+  CHECK(State.CurrentMa == 3600 && State.RateMw == 3600 * 3800 / 1000);
+  CHECK(State.PowerState == (MTK_BATTERY_POWER_ONLINE | MTK_BATTERY_POWER_CHARGING));
   BeforeState = State;
-  Input = Sample(3800, -36000, 250, 1300000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK(State.RemainingMahTenth == BeforeState.RemainingMahTenth - 600);
-  CHECK(State.RateMw < 0);
-  CHECK((State.PowerState & MTK_BATTERY_POWER_DISCHARGING) != 0);
+  for (Step = 0; Step < 10; ++Step) {
+    Time += SECOND / 2;
+    CHECK(Run(&Core, Sample(3800, 3600, Time, MtkBatteryChargerCharging), &State));
+  }
+  /* 3.6 A -> 0.36 A trapezoid over 0.5 s (0.275 mAh), then 0.36 A x 4.5 s. */
+  CHECK(State.RemainingMahTenth == BeforeState.RemainingMahTenth + 7 && Core.CoulombRemainder > 0);
 
+  /* Discharge counts toward the cycle count; stock reports cycles + 1. */
   MtkBatteryCoreInitialize(&Core);
-  Input = Sample(3900, 10000, 250, 100000000U);
-  Input.AcState = MtkBatteryAcOnline;
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK(State.CurrentMa == 1000);
-  CHECK((State.PowerState & (MTK_BATTERY_POWER_CHARGING |
-        MTK_BATTERY_POWER_ONLINE)) ==
-        (MTK_BATTERY_POWER_CHARGING | MTK_BATTERY_POWER_ONLINE));
-  CHECK(!MtkBatteryCoreNotificationSatisfied(&State,
-        MTK_BATTERY_POWER_CHARGING, 0, UINT32_MAX));
-  CHECK(MtkBatteryCoreNotificationSatisfied(&State,
-        MTK_BATTERY_POWER_CHARGING | MTK_BATTERY_POWER_ONLINE, 0, UINT32_MAX));
-  CHECK(!MtkBatteryCoreNotificationSatisfied(&State,
-        MTK_BATTERY_POWER_DISCHARGING, 0,
-        UINT32_MAX));
-  CHECK(!MtkBatteryCoreNotificationSatisfied(&State,
-        MTK_BATTERY_POWER_CHARGING | MTK_BATTERY_POWER_DISCHARGING,
-        0, UINT32_MAX));
-  CHECK(!MtkBatteryCoreNotificationSatisfied(&State, 0, 0, UINT32_MAX));
-  CHECK(!MtkBatteryCoreNotificationSatisfied(&State,
-        0, (uint32_t)State.RemainingCapacityMwh + 1U,
-        UINT32_MAX));
-  Input = Sample(4200, 0, 250, Input.Time100ns + 10000000U);
-  Input.AcState = MtkBatteryAcOnline;
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK(State.PowerState == MTK_BATTERY_POWER_ONLINE);
-  Input.AcState = MtkBatteryAcUnknown;
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK(State.PowerState == MTK_BATTERY_POWER_ONLINE);
-  Input.AcState = MtkBatteryAcOffline;
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK(State.PowerState == 0);
-  Input.AcState = MtkBatteryAcOnline;
-  Input.CurrentStockUnits = -1000;
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+  MtkBatteryCoreSetDischarged(&Core, (uint64_t)MtkBatteryCoreFullMahTenth() * 2U);
+  Time = 100 * SECOND;
+  CHECK(Run(&Core, Sample(3900, 0, Time, MtkBatteryChargerOffline), &State));
+  CHECK(State.CycleCount == 3U);
+  Time += 3600 * SECOND / 12;
+  CHECK(Run(&Core, Sample(3900, -24000, Time, MtkBatteryChargerOffline), &State));
+  CHECK(Core.DischargedMahTenth == (uint64_t)MtkBatteryCoreFullMahTenth() * 2U + 1000U);
+
+  /* Offline with no measurable current is discharging, never "unknown". */
+  CHECK(Run(&Core, Sample(3900, 0, Time + SECOND, MtkBatteryChargerOffline), &State));
   CHECK(State.PowerState == MTK_BATTERY_POWER_DISCHARGING);
+  CHECK(MtkBatteryCoreNotificationSatisfied(&State, MTK_BATTERY_POWER_DISCHARGING, 0, UINT32_MAX));
+  CHECK(!MtkBatteryCoreNotificationSatisfied(&State, MTK_BATTERY_POWER_ONLINE, 0, UINT32_MAX));
+  CHECK(!MtkBatteryCoreNotificationSatisfied(&State, MTK_BATTERY_POWER_DISCHARGING,
+                                             (uint32_t)State.RemainingCapacityMwh + 1U,
+                                             UINT32_MAX));
+
+  /* Charging: the gauge can be full, the shown value stops at 99 until the
+   * charger terminates; then it climbs 1 % per 10 s and status turns full. */
+  MtkBatteryCoreInitialize(&Core);
+  Time = 100 * SECOND;
+  CHECK(Run(&Core, Sample(4430, 2000, Time, MtkBatteryChargerCharging), &State));
+  CHECK(State.UiPercent == 99 && State.StateOfCharge10000 == 10000);
+  CHECK(State.PowerState == (MTK_BATTERY_POWER_ONLINE | MTK_BATTERY_POWER_CHARGING));
+  Time += 10 * SECOND;
+  CHECK(Run(&Core, Sample(4400, 0, Time, MtkBatteryChargerDone), &State));
+  CHECK(State.UiPercent == 100 && State.PowerState == MTK_BATTERY_POWER_ONLINE);
+  CHECK(State.RemainingCapacityMwh == State.FullCapacityMwh);
+  /* Keep-100: unplugged, the shown 100 % holds while the gauge is above 98 %. */
+  for (Step = 0; Step < 30; ++Step) {
+    Time += 10 * SECOND;
+    CHECK(Run(&Core, Sample(4300, -50000, Time, MtkBatteryChargerOffline), &State));
+    if (State.StateOfCharge10000 >= 9850) {
+      CHECK(State.UiPercent == 100);
+    }
+  }
+  CHECK(State.StateOfCharge10000 < 9850 && State.UiPercent < 100);
+  CHECK(State.PowerState == MTK_BATTERY_POWER_DISCHARGING);
+
+  /* Done with the shown value below 100: still charging until it gets there. */
+  MtkBatteryCoreInitialize(&Core);
+  Time = 100 * SECOND;
+  CHECK(Run(&Core, Sample(4100, 10000, Time, MtkBatteryChargerCharging), &State));
+  Previous = State.UiPercent;
+  CHECK(Previous < 99);
+  Time += 10 * SECOND;
+  CHECK(Run(&Core, Sample(4400, 0, Time, MtkBatteryChargerDone), &State));
+  CHECK(State.UiPercent == Previous + 1);
+  CHECK(State.PowerState == (MTK_BATTERY_POWER_ONLINE | MTK_BATTERY_POWER_CHARGING));
+  Time += 5 * SECOND;
+  CHECK(Run(&Core, Sample(4400, 0, Time, MtkBatteryChargerDone), &State));
+  CHECK(State.UiPercent == Previous + 1);
+
+  /* 1 % is held while the voltage is fine. */
+  MtkBatteryCoreInitialize(&Core);
+  Time = 100 * SECOND;
+  CHECK(Run(&Core, Sample(3460, -100, Time, MtkBatteryChargerOffline), &State));
+  CHECK(State.StateOfCharge10000 == 0 && State.UiPercent == 1);
+  for (Step = 0; Step < 10; ++Step) {
+    Time += 10 * SECOND;
+    CHECK(Run(&Core, Sample(3460, -100, Time, MtkBatteryChargerOffline), &State));
+  }
+  CHECK(State.UiPercent == 1 && (State.PowerState & MTK_BATTERY_POWER_CRITICAL) == 0U);
+
+  /* Low-voltage sequence: -1 % per 10 s to 0 %, critical after 40 s at 0 %. */
+  MtkBatteryCoreInitialize(&Core);
+  Time = 100 * SECOND;
+  CHECK(Run(&Core, Sample(3700, -10000, Time, MtkBatteryChargerOffline), &State));
+  Previous = State.UiPercent;
+  CHECK(Previous > 5);
+  for (Step = 0; Step < Previous + 5; ++Step) {
+    int32_t Last = State.UiPercent;
+    Time += 10 * SECOND;
+    CHECK(Run(&Core, Sample(3340, -10000, Time, MtkBatteryChargerOffline), &State));
+    CHECK(State.UiPercent == Last || State.UiPercent == Last - 1);
+    CHECK(Step < 5 || (State.Flags & MTK_BATTERY_STATE_LOW_VOLTAGE) != 0U);
+  }
+  CHECK(State.UiPercent == 0 && (State.PowerState & MTK_BATTERY_POWER_CRITICAL) == 0U);
+  for (Step = 0; Step < 4; ++Step) {
+    Time += 10 * SECOND;
+    CHECK(Run(&Core, Sample(3340, -10000, Time, MtkBatteryChargerOffline), &State));
+  }
+  CHECK(State.UiPercent == 0 && (State.PowerState & MTK_BATTERY_POWER_CRITICAL) != 0U);
+  /* Plugged in and charging clears it. */
+  Time += 10 * SECOND;
+  CHECK(Run(&Core, Sample(3600, 15000, Time, MtkBatteryChargerCharging), &State));
+  CHECK((State.PowerState & MTK_BATTERY_POWER_CRITICAL) == 0U);
+
+  /* Voltage only (current unreadable): degraded, rate unknown. */
+  MtkBatteryCoreInitialize(&Core);
   {
-    MTK_BATTERY_STATE Transition={0};
-    Transition.PowerState=MTK_BATTERY_POWER_DISCHARGING;
-    CHECK(MtkBatteryCoreNotificationSatisfied(&Transition,
-          MTK_BATTERY_POWER_DISCHARGING,0,UINT32_MAX));
-    Transition.PowerState|=MTK_BATTERY_POWER_CRITICAL;
-    CHECK(!MtkBatteryCoreNotificationSatisfied(&Transition,
-          MTK_BATTERY_POWER_DISCHARGING,0,UINT32_MAX));
-    Transition.PowerState=0;
-    CHECK(MtkBatteryCoreNotificationSatisfied(&Transition,0,0,UINT32_MAX));
+    MTK_BATTERY_SAMPLE Input = Sample(3900, 12345, 100 * SECOND, MtkBatteryChargerUnknown);
+    Input.Flags = 0;
+    Input.AcState = MtkBatteryAcOnline;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    CHECK((State.Flags & MTK_BATTERY_STATE_DEGRADED) != 0U &&
+          (State.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID) == 0U);
+    CHECK(State.RateMw == MTK_BATTERY_RATE_UNKNOWN && State.CurrentMa == 0);
+    CHECK(State.StateOfCharge10000 == MtkBatteryCoreOcvSoc(3900, 0, 250, 0));
+    CHECK(State.PowerState == MTK_BATTERY_POWER_ONLINE);
   }
 
-  BeforeCore = Core;
-  BeforeState = State;
-  Input = Sample(1000, 0, 250, 200000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreInvalid);
-  CHECK(Core.Initialized == BeforeCore.Initialized);
-  CHECK(Core.RemainingMahTenth == BeforeCore.RemainingMahTenth);
-  CHECK(State.RemainingMahTenth == BeforeState.RemainingMahTenth);
-  Input = Sample(3900, 0, 250, 90000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreInvalid);
-  CHECK(Core.LastSampleTime100ns == BeforeCore.LastSampleTime100ns);
-
+  /* Without a charger owner the AC state and current decide. */
   MtkBatteryCoreInitialize(&Core);
-  Input = Sample(3800, 0, -100, 100000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+  {
+    MTK_BATTERY_SAMPLE Input = Sample(3900, 10000, 100 * SECOND, MtkBatteryChargerUnknown);
+    Input.AcState = MtkBatteryAcOnline;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    CHECK(State.PowerState == (MTK_BATTERY_POWER_ONLINE | MTK_BATTERY_POWER_CHARGING));
+    Input.AcState = MtkBatteryAcUnknown;
+    Input.CurrentStockUnits = 0;
+    Input.Time100ns += SECOND;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    CHECK(State.PowerState == MTK_BATTERY_POWER_ONLINE);
+    CHECK(Core.AcState == MtkBatteryAcUnknown);
+    Input.Time100ns += 20 * SECOND;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    CHECK(State.PowerState == 0);
+
+    Input.AcState = MtkBatteryAcOffline;
+    Input.CurrentStockUnits = 10000;
+    Input.Time100ns += SECOND;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    CHECK(State.PowerState == MTK_BATTERY_POWER_DISCHARGING);
+
+    Input.AcState = MtkBatteryAcUnknown;
+    Input.Flags &= ~MTK_BATTERY_SAMPLE_CURRENT_VALID;
+    Input.Time100ns += SECOND;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    CHECK(State.PowerState == MTK_BATTERY_POWER_DISCHARGING);
+
+    Input.Flags |= MTK_BATTERY_SAMPLE_CURRENT_VALID;
+    Input.Time100ns += SECOND;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    CHECK(State.PowerState == (MTK_BATTERY_POWER_ONLINE | MTK_BATTERY_POWER_CHARGING));
+
+    Input.CurrentStockUnits = 0;
+    Input.Time100ns += SECOND;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    CHECK(State.PowerState == 0);
+
+    Input.AcState = MtkBatteryAcOnline;
+    Input.Time100ns += SECOND;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    MtkBatteryCoreSuspend(&Core);
+    Input.AcState = MtkBatteryAcUnknown;
+    Input.Time100ns += SECOND;
+    CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
+    CHECK(State.PowerState == 0);
+  }
+
+  /* A charger reading can also carry AC state across a brief bus outage. */
+  MtkBatteryCoreInitialize(&Core);
+  {
+    MTK_BATTERY_SAMPLE Input = Sample(3900, 0, 100 * SECOND, MtkBatteryChargerNotCharging);
+    CHECK(Run(&Core, Input, &State) && State.PowerState == MTK_BATTERY_POWER_ONLINE);
+    Input.ChargerState = MtkBatteryChargerUnknown;
+    Input.Time100ns += 10 * SECOND;
+    CHECK(Run(&Core, Input, &State) && State.PowerState == MTK_BATTERY_POWER_ONLINE);
+    CHECK(Core.AcState == MtkBatteryAcUnknown);
+    Input.Time100ns += 11 * SECOND;
+    CHECK(Run(&Core, Input, &State) && State.PowerState == 0);
+
+    Input.ChargerState = MtkBatteryChargerNotCharging;
+    Input.Time100ns += SECOND;
+    CHECK(Run(&Core, Input, &State) && State.PowerState == MTK_BATTERY_POWER_ONLINE);
+    Input.ChargerState = MtkBatteryChargerUnknown;
+    Input.AcState = MtkBatteryAcOffline;
+    Input.Time100ns += SECOND;
+    CHECK(Run(&Core, Input, &State) && State.PowerState == MTK_BATTERY_POWER_DISCHARGING);
+
+    Input.ChargerState = MtkBatteryChargerOffline;
+    Input.AcState = MtkBatteryAcOnline;
+    Input.Time100ns += SECOND;
+    CHECK(Run(&Core, Input, &State) && State.PowerState == MTK_BATTERY_POWER_DISCHARGING);
+    Input.ChargerState = MtkBatteryChargerUnknown;
+    Input.AcState = MtkBatteryAcUnknown;
+    Input.Time100ns += SECOND;
+    CHECK(Run(&Core, Input, &State) && State.PowerState == MTK_BATTERY_POWER_DISCHARGING);
+    MtkBatteryCoreSuspend(&Core);
+    Input.Time100ns += SECOND;
+    CHECK(Run(&Core, Input, &State) && State.PowerState == 0);
+  }
+
+  /* Resume: offline the whole time, a higher relaxed voltage adds nothing;
+   * with a charger it re-anchors to the voltage. */
+  MtkBatteryCoreInitialize(&Core);
+  Time = 100 * SECOND;
+  CHECK(Run(&Core, Sample(3800, -5000, Time, MtkBatteryChargerOffline), &State));
+  BeforeState = State;
   MtkBatteryCoreSuspend(&Core);
   CHECK(Core.ReanchorOnNextSample != 0);
-  Input = Sample(3900, 0, 250, 200000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK(Core.ReanchorOnNextSample == 0);
-  CHECK(Core.StateOfCharge10000 > 0);
+  Time += 3600 * SECOND;
+  CHECK(Run(&Core, Sample(3950, 0, Time, MtkBatteryChargerOffline), &State));
+  CHECK(Core.ReanchorOnNextSample == 0 && State.RemainingMahTenth == BeforeState.RemainingMahTenth);
+  MtkBatteryCoreSuspend(&Core);
+  Time += 3600 * SECOND;
+  CHECK(Run(&Core, Sample(3950, 0, Time, MtkBatteryChargerCharging), &State));
+  CHECK(State.RemainingMahTenth > BeforeState.RemainingMahTenth);
+  /* A long gap without suspend re-anchors too. */
+  Before = Core;
+  Time += 301 * SECOND;
+  CHECK(Run(&Core, Sample(3700, 0, Time, MtkBatteryChargerCharging), &State));
+  CHECK((State.Flags & MTK_BATTERY_STATE_ANCHORED) != 0U &&
+        State.RemainingMahTenth < Before.RemainingMahTenth);
 
-  MtkBatteryCoreInitialize(&Core);
-  Input = Sample(2900, -10000, 250, 100000000U);
-  CHECK(MtkBatteryCoreUpdate(&Core, &Input, &State) == MtkBatteryCoreSuccess);
-  CHECK((State.PowerState & MTK_BATTERY_POWER_CRITICAL) != 0);
+  /* Bad samples change nothing. */
+  Before = Core;
+  BeforeState = State;
+  CHECK(!Run(&Core, Sample(1000, 0, Time + SECOND, MtkBatteryChargerCharging), &State));
+  CHECK(!Run(&Core, Sample(3900, 0, Time - SECOND, MtkBatteryChargerCharging), &State));
+  CHECK(!Run(&Core, Sample(3900, 200000, Time + SECOND, MtkBatteryChargerCharging), &State));
+  CHECK(!Run(&Core, Sample(3900, 0, Time + SECOND, (MTK_BATTERY_CHARGER_STATE)9), &State));
+  CHECK(Core.RemainingMahTenth == Before.RemainingMahTenth &&
+        Core.LastSampleTime100ns == Before.LastSampleTime100ns &&
+        State.RemainingMahTenth == BeforeState.RemainingMahTenth);
+
+  /* Notification masks. */
+  {
+    MTK_BATTERY_STATE Transition = {0};
+    Transition.PowerState = MTK_BATTERY_POWER_DISCHARGING;
+    CHECK(MtkBatteryCoreNotificationSatisfied(&Transition, MTK_BATTERY_POWER_DISCHARGING, 0,
+                                              UINT32_MAX));
+    Transition.PowerState |= MTK_BATTERY_POWER_CRITICAL;
+    CHECK(!MtkBatteryCoreNotificationSatisfied(&Transition, MTK_BATTERY_POWER_DISCHARGING, 0,
+                                               UINT32_MAX));
+    Transition.PowerState = 0;
+    CHECK(MtkBatteryCoreNotificationSatisfied(&Transition, 0, 0, UINT32_MAX));
+  }
 
   printf("MtkBatteryCoreTest passed, checks=%u\n", Checks);
   return 0;

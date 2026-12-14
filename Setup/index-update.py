@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Validate and seal one complete WoaUpdate folder, with no old installer."""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+
+
+BINDINGS = {
+    "mtkusb.inf": ("HANA67AC", (0, 3, 11, 4)),
+    "mtkbattery.inf": ("HANA67AE", (0, 1, 5, 4)),
+    "mtkaudio.inf": ("HANA67AD", (0, 3, 1, 5)),
+    "mtkgpio.inf": ("HANA678A", (0, 1, 7, 2)),
+    "mtkcamerahub.inf": ("HANA67AB", (0, 1, 1, 1)),
+}
+
+
+def build_index(root):
+    base = root / "Drivers"
+    certs = root / "Certs"
+    if not base.is_dir() or base.is_symlink() or not certs.is_dir() or certs.is_symlink():
+        raise ValueError("Missing Drivers or Certs")
+    files = [root / "Remove-Old.ps1", root / "Remove.txt"]
+    expected = {"T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer"}
+    if (base / "MtkSystTimer" / "MtkSystTimer.inf").is_file():
+        expected.update({"T70HALROOT.cer", "T70HALEXT.cer"})
+    if {p.name for p in certs.iterdir()} != expected:
+        raise ValueError("Unexpected certificate set")
+    files.extend(certs.iterdir())
+    seen = {}
+    count = 0
+    for package in sorted(base.iterdir()):
+        if not package.is_dir() or package.is_symlink() or not re.fullmatch(r"[a-zA-Z0-9_-]+", package.name):
+            raise ValueError(f"Invalid package folder {package.name}")
+        group = list(package.iterdir())
+        exts = [p.suffix.lower() for p in group]
+        if (exts.count(".inf") != 1 or exts.count(".cat") != 1 or
+                not {".sys", ".dll"}.intersection(exts)):
+            raise ValueError(f"Incomplete package {package.name}")
+        inf = next(p for p in group if p.suffix.lower() == ".inf")
+        cat = next(p for p in group if p.suffix.lower() == ".cat")
+        raw_inf = inf.read_bytes()
+        text = raw_inf.decode("utf-16" if raw_inf.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+        text = "\n".join(text.splitlines())
+        catalog = re.search(r"^CatalogFile\s*=\s*(\S+)", text, re.M | re.I)
+        if (not catalog or cat.name.casefold() != catalog[1].casefold() or
+                cat.stem.casefold() != inf.stem.casefold()):
+            raise ValueError(f"Catalog mismatch for {inf.name}")
+        # Keep each controller paired with the revision advertised in ACPI.
+        # No compatible ID may select the previous output or audio path.
+        name = inf.name.casefold()
+        if name in BINDINGS:
+            device, minimum = BINDINGS[name]
+            content = re.sub(r";[^\n]*", "", text)
+            ids = re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content)
+            match = re.search(r"(?im)^[ \t]*%[^%\n]+%[ \t]*=[ \t]*Install[ \t]*,[ \t]*ACPI\\([A-Z0-9]+)[ \t]*$", content)
+            if not match or [x.upper() for x in ids] != [device]:
+                raise ValueError(f"Incompatible hardware ID for {inf.name}")
+            version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", content)
+            if not version or tuple(map(int, version[1].split("."))) < minimum:
+                raise ValueError(f"Unsupported driver version for {inf.name}")
+        graphics = inf.name.casefold() == "maliwddm.inf"
+        if graphics:
+            sources = re.search(r"^\[SourceDisksFiles\]\s*(.*?)(?=^\[|\Z)",
+                                text, re.I | re.S | re.M)
+            expected = set()
+            if sources:
+                expected = {line.partition("=")[0].strip().lower()
+                            for line in sources[1].splitlines() if "=" in line.split(";",1)[0]}
+            actual = {p.name.casefold() for p in group if p != inf and p != cat}
+            if not expected or actual != expected:
+                raise ValueError("Incomplete GPU payload or undeclared file")
+        count += 1
+        for path in group:
+            suffixes = "inf|sys|cat|dll|bin" + ("|json|man" if graphics else "")
+            engine_file = (inf.name.casefold() == "mtkgnss.inf" and package.name.casefold() == "mtkgnss"
+                           and path.name.casefold() in {"libmnl.so", "mnl_config.xml"})
+            if not engine_file and not re.fullmatch(r"[a-zA-Z0-9_.-]+\.(" + suffixes + ")", path.name, re.I):
+                raise ValueError(f"Unexpected driver file {path.name}")
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Not a regular input file: {path.name}")
+            name = path.name.casefold()
+            previous = seen.get(name)
+            if previous is None:
+                seen[name] = path
+            elif path.suffix.lower() != ".bin" or path.read_bytes() != previous.read_bytes():
+                raise ValueError(f"Filename collision in a single set: {path.name}")
+            files.append(path)
+    if "mtkgpio.inf" not in seen:
+        raise ValueError("USB power control requires MtkGpio 0.1.7.2 or later")
+    if "mtkusb.inf" not in seen:
+        raise ValueError("MtkUsb is missing")
+    if "mtkbattery.inf" not in seen:
+        raise ValueError("Type-C power requires MtkBattery with the BAT0 charger interface")
+    if "maliwddm.inf" in seen:
+        if seen.keys() & {"mtkdisplay.inf", "mtkmali.inf", "mtkmaliboard.inf", "mtkmalisoc.inf", "malikm.inf"}:
+            raise ValueError("Conflicting display providers")
+        if "mtkspm.inf" not in seen:
+            raise ValueError("GPU package requires MtkSpm")
+    rows = []
+    for p in sorted(files):
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f"Not a regular input file: {p.name}")
+        rows.append(hashlib.sha256(p.read_bytes()).hexdigest() + "  " + p.relative_to(root).as_posix())
+    return ("\r\n".join(rows) + "\r\n").encode("ascii"), count
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    data, count = build_index(args.folder)
+    index = args.folder / "Files.sha256"
+    if args.check:
+        if index.read_bytes() != data:
+            parser.error("File index does not match the package")
+    else:
+        if index.is_symlink():
+            parser.error("Refusing a linked index")
+        index.write_bytes(data)
+    print(f"{count} packages, {len(data.splitlines())} verified files")

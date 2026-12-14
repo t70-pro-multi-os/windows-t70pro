@@ -41,9 +41,11 @@ static void HostEvent(PRKEVENT,EVENT_TYPE,BOOLEAN);
 static LONG HostSetEvent(PRKEVENT,KPRIORITY,BOOLEAN);
 static NTSTATUS HostWait(void *,KWAIT_REASON,KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
 static NTSTATUS HostDelay(KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
-static NTSTATUS HostRegister(PDEVICE_OBJECT,const GUID *,PUNICODE_STRING,PUNICODE_STRING);
-static NTSTATUS HostSetInterface(PUNICODE_STRING,BOOLEAN);
-static void HostFreeUnicode(PUNICODE_STRING);
+static NTSTATUS HostGetInterfaces(const GUID *,PDEVICE_OBJECT,ULONG,PWSTR *);
+static NTSTATUS HostOpenDevice(PUNICODE_STRING,ACCESS_MASK,PFILE_OBJECT *,PDEVICE_OBJECT *);
+static void HostFreePool(void *);
+static void HostInvalidate(PDEVICE_OBJECT,DEVICE_RELATION_TYPE);
+static void HostInitUnicode(PUNICODE_STRING,PCWSTR);
 #undef KeGetCurrentIrql
 #define KeGetCurrentIrql() HostIrql
 #define IoCreateDevice HostCreate
@@ -55,9 +57,13 @@ static void HostFreeUnicode(PUNICODE_STRING);
 #define IoAllocateWorkItem HostAllocateWork
 #define IoFreeWorkItem HostFreeWork
 #define IoQueueWorkItem HostQueueWork
-#define IoRegisterDeviceInterface HostRegister
-#define IoSetDeviceInterfaceState HostSetInterface
-#define RtlFreeUnicodeString HostFreeUnicode
+#define IoGetDeviceInterfaces HostGetInterfaces
+#define IoGetDeviceObjectPointer HostOpenDevice
+#undef ExFreePool
+#define ExFreePool HostFreePool
+#define IoInvalidateDeviceRelations HostInvalidate
+#undef RtlInitUnicodeString
+#define RtlInitUnicodeString HostInitUnicode
 #undef IoInitializeRemoveLock
 #define IoInitializeRemoveLock HostLockInit
 #undef IoAcquireRemoveLock
@@ -113,20 +119,24 @@ static LARGE_INTEGER SocTestCounter(PLARGE_INTEGER Frequency) {
 }
 #define KeQueryPerformanceCounter SocTestCounter
 #include "Soc.c"
+static ULONG SocMapCalls,SocUnmapCalls,SocMapFail,SocMapMask,SocHardwareReads,SocHardwareWrites,SocStallUs;
+static ULONG SocMdlBuilds,SocCacheFlushes;
+static ULONG SocMockThread=1;
+/* Shared PRM PMIC executor behavior behind the leased SoC power interface. */
 static ULONG SocPmicReads,SocPmicWrites;
 static ULONG SocPmicMask(uint32_t Address) {
     if(Address==0x1508 || Address==0x1bc8)return 1;
     if(Address==0x1526 || Address==0x1bf4)return 0x7f;
     return 0;
 }
-MALI_RESULT MtkMaliPmicPrmRead16(uint32_t Address,uint16_t *Value) {
+static MALI_RESULT FixturePmicRead16(uint32_t Address,uint16_t *Value) {
     if(!Value || Address>UINT16_MAX || (Address&1))return MaliInvalid;
     if(Address!=0x1508 && Address!=0x1520 && Address!=0x1526 && Address!=0x1bc8 &&
        Address!=0x1be2 && Address!=0x1be4 && Address!=0x1bf4)return MaliUnsupported;
     CHECK(Address/2<sizeof(BRegs)/sizeof(BRegs[0]));++SocPmicReads;
     *Value=BRegs[Address/2];return MaliOk;
 }
-MALI_RESULT MtkMaliPmicPrmWrite16(uint32_t Address,uint16_t Value) {
+static MALI_RESULT FixturePmicWrite16(uint32_t Address,uint16_t Value) {
     ULONG Mask=SocPmicMask(Address);
     if(Address>UINT16_MAX || (Address&1))return MaliInvalid;
     if(!Mask)return MaliUnsupported;
@@ -138,6 +148,83 @@ MALI_RESULT MtkMaliPmicPrmWrite16(uint32_t Address,uint16_t Value) {
     if(Address==0x1bf4)BRegs[0x1be2/2]=(BRegs[0x1be2/2]&~0x7f00u)|((Value&0x7f)<<8);
     return MaliOk;
 }
+/* Leased SoC power provider fixture: the one exclusive MFG lease over the
+   shared regions and the routed PMIC executor, with its provider-side gate. */
+static ULONG SpmPins,SpmAcquires,SpmReleases,SpmEnters,SpmLeaves,SpmEntered,SpmQuarantined;
+static ULONGLONG SpmTokenLive,SpmTokenSeq;
+static NTSTATUS SpmAcquireResult,SpmEnterResult;
+static ULONG SpmAcquireEmpty;
+static NTSTATUS SpmFixtureStatus(MALI_RESULT Result) {
+    switch(Result) {
+    case MaliOk:return STATUS_SUCCESS;
+    case MaliInvalid:return STATUS_INVALID_PARAMETER;
+    case MaliUnsupported:return STATUS_NOT_SUPPORTED;
+    case MaliBusy:return STATUS_DEVICE_BUSY;
+    case MaliTimeout:return STATUS_IO_TIMEOUT;
+    case MaliFault:return STATUS_DEVICE_HARDWARE_ERROR;
+    default:return STATUS_DEVICE_NOT_READY;
+    }
+}
+static void NTAPI SpmFixtureReference(void *X) {CHECK(X==&SpmPins);++SpmPins;}
+static void NTAPI SpmFixtureDereference(void *X) {CHECK(X==&SpmPins && SpmPins);--SpmPins;}
+static NTSTATUS NTAPI SpmFixtureAcquire(PVOID X,PULONGLONG Token) {
+    CHECK(X==&SpmPins && Token);
+    if(SpmAcquireResult!=STATUS_SUCCESS)return SpmAcquireResult;
+    if(SpmAcquireEmpty){*Token=0;return STATUS_SUCCESS;}
+    if(SpmQuarantined)return STATUS_DEVICE_NOT_READY;
+    if(SpmTokenLive)return STATUS_DEVICE_BUSY;
+    ++SpmAcquires;SpmTokenLive=++SpmTokenSeq;*Token=SpmTokenLive;return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI SpmFixtureEnter(PVOID X,ULONGLONG Token) {
+    CHECK(X==&SpmPins);
+    if(!Token || Token!=SpmTokenLive)return STATUS_ACCESS_DENIED;
+    if(SpmQuarantined)return STATUS_DEVICE_NOT_READY;
+    if(SpmEnterResult!=STATUS_SUCCESS)return SpmEnterResult;
+    CHECK(!SpmEntered);SpmEntered=1;++SpmEnters;return STATUS_SUCCESS;
+}
+static const uint32_t SpmFixtureSpace[MTK_MFG_POWER_REGIONS]={0,1,3,4};
+static NTSTATUS NTAPI SpmFixtureRead32(PVOID X,ULONGLONG Token,MTK_MFG_POWER_REGION Region,ULONG Offset,PULONG Value) {
+    CHECK(X==&SpmPins && Value && Token && Token==SpmTokenLive && SpmEntered && !SpmQuarantined &&
+        (ULONG)Region<MTK_MFG_POWER_REGIONS && Offset<=4092 && !(Offset&3));
+    ++SocHardwareReads;*Value=ReadCombined(PDevice,SpmFixtureSpace[Region],Offset);return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI SpmFixtureWrite32(PVOID X,ULONGLONG Token,MTK_MFG_POWER_REGION Region,ULONG Offset,ULONG Value) {
+    CHECK(X==&SpmPins && Token && Token==SpmTokenLive && SpmEntered && !SpmQuarantined &&
+        (ULONG)Region<MTK_MFG_POWER_REGIONS && Offset<=4092 && !(Offset&3));
+    ++SocHardwareWrites;WriteCombined(PDevice,SpmFixtureSpace[Region],Offset,Value);return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI SpmFixturePmicRead16(PVOID X,ULONGLONG Token,ULONG Address,PUSHORT Value) {
+    CHECK(X==&SpmPins && Token && Token==SpmTokenLive && SpmEntered && !SpmQuarantined);
+    uint16_t Word=0;MALI_RESULT Result=FixturePmicRead16(Address,&Word);
+    if(Result==MaliOk && Value)*Value=Word;
+    return SpmFixtureStatus(Result);
+}
+static NTSTATUS NTAPI SpmFixturePmicWrite16(PVOID X,ULONGLONG Token,ULONG Address,USHORT Value) {
+    CHECK(X==&SpmPins && Token && Token==SpmTokenLive && SpmEntered && !SpmQuarantined);
+    return SpmFixtureStatus(FixturePmicWrite16(Address,Value));
+}
+static void NTAPI SpmFixtureLeave(PVOID X,ULONGLONG Token,BOOLEAN Quarantine) {
+    CHECK(X==&SpmPins && Token && Token==SpmTokenLive && SpmEntered);
+    if(Quarantine)SpmQuarantined=1;
+    SpmEntered=0;++SpmLeaves;
+}
+static NTSTATUS NTAPI SpmFixtureRelease(PVOID X,ULONGLONG Token) {
+    CHECK(X==&SpmPins);
+    if(!Token || Token!=SpmTokenLive)return STATUS_ACCESS_DENIED;
+    if(SpmEntered || SpmQuarantined)return STATUS_DEVICE_BUSY;
+    ++SpmReleases;SpmTokenLive=0;return STATUS_SUCCESS;
+}
+static void SpmFixtureFill(MTK_MFG_POWER_INTERFACE *I) {
+    RtlZeroMemory(I,sizeof(*I));
+    I->Header.Size=sizeof(*I);I->Header.Version=MTK_MFG_POWER_INTERFACE_VERSION;
+    I->Header.Context=&SpmPins;
+    I->Header.InterfaceReference=SpmFixtureReference;I->Header.InterfaceDereference=SpmFixtureDereference;
+    I->Acquire=SpmFixtureAcquire;I->Enter=SpmFixtureEnter;
+    I->Read32=SpmFixtureRead32;I->Write32=SpmFixtureWrite32;
+    I->PmicRead16=SpmFixturePmicRead16;I->PmicWrite16=SpmFixturePmicWrite16;
+    I->Leave=SpmFixtureLeave;I->Release=SpmFixtureRelease;
+}
+static MTK_MFG_POWER_INTERFACE SpmFixture;
 
 static DRIVER_OBJECT HostDriver;
 static DRIVER_EXTENSION HostExtension;
@@ -149,9 +236,13 @@ static unsigned LockCount,LockRemoved,LockDrained,HostCompleted,PowerCalls;
 static unsigned FailCreate,FailWork,FailTarget,FailBuild,FailAttach,IdKind,Malformed,NoParentCookie;
 static unsigned QueryPending,QueryOutstanding,InlineWork,NotifyDuringClose;
 static NTSTATUS QueryResult,OpenResult,CloseResult;
-static NTSTATUS ConnRegisterResult,ConnEnableResult;
-static ULONG ConnRegistrations,ConnEnables,ConnDisables,ConnFrees;
-static BOOLEAN ConnLinkLive,SocConnMock,SocBtifGateStuck;
+static DEVICE_OBJECT SpmDevice;
+static FILE_OBJECT SpmFileObject;
+static unsigned SpmFileRefs,SpmListAllocs,SpmListFrees,SpmInvalidations,SpmQueryActive;
+static unsigned SpmListEmpty,SpmMalformed;
+static NTSTATUS SpmListResult,SpmOpenResult,SpmQueryResult;
+static WCHAR SpmLinkName[]=L"\\??\\MT6789-MfgPower\0";
+static WCHAR SpmEmptyList[2];
 static PIRP LockTags[16];
 static PIO_WORKITEM_ROUTINE QueuedRoutine;
 static void *QueuedContext;
@@ -218,32 +309,31 @@ static void HostDelete(PDEVICE_OBJECT Device) {
     CHECK(!ParentRefs && !ParentLive && !PdoObjectRefs && !TargetObjectRefs && WorkAllocated==WorkFreed);
     CHECK(!Attached || (Detached && LockDrained && !LockCount));
     CHECK(!HostStore.InterfacePins && !Provider.References[0] && !Provider.References[1]);
-    CHECK(!ConnLinkLive && ConnFrees==ConnRegistrations);
+    CHECK(!HostStore.SpmHeld && !HostStore.SpmFile && !SpmFileRefs && SpmListAllocs==SpmListFrees);
     ++Deleted;HostDriver.DeviceObject=0;
 }
-static NTSTATUS HostRegister(PDEVICE_OBJECT Pdo,const GUID *Class,PUNICODE_STRING Reference,PUNICODE_STRING Link) {
-    static WCHAR Instance[]=L"MT6789-ConnPower";
-    CHECK(Pdo==&PnpPdo && Class && RtlEqualMemory(Class,&GUID_DEVINTERFACE_MTK_CONN_POWER,sizeof(*Class)) &&
-        !Reference && Link==&HostStore.ConnLink && !Link->Buffer && !ConnRegistrations);
-    if(NT_SUCCESS(ConnRegisterResult)) {
-        ++ConnRegistrations;
-        Link->Buffer=Instance;Link->Length=sizeof(Instance)-sizeof(WCHAR);Link->MaximumLength=sizeof(Instance);
-    }
-    return ConnRegisterResult;
+static NTSTATUS HostGetInterfaces(const GUID *Class,PDEVICE_OBJECT Pdo,ULONG Flags,PWSTR *List) {
+    CHECK(Class && RtlEqualMemory(Class,&GUID_DEVINTERFACE_MTK_MFG_POWER,sizeof(*Class)) && !Pdo && !Flags && List);
+    if(SpmListResult!=STATUS_SUCCESS)return SpmListResult;
+    ++SpmListAllocs;*List=SpmListEmpty?SpmEmptyList:SpmLinkName;return STATUS_SUCCESS;
 }
-static NTSTATUS HostSetInterface(PUNICODE_STRING Link,BOOLEAN Enable) {
-    CHECK(Link==&HostStore.ConnLink && Link->Buffer && ConnRegistrations==1 && !ConnFrees);
-    CHECK(Enable!=ConnLinkLive);
-    if(Enable) {
-        ++ConnEnables;
-        if(NT_SUCCESS(ConnEnableResult))ConnLinkLive=TRUE;
-        return ConnEnableResult;
-    }
-    ++ConnDisables;ConnLinkLive=FALSE;return STATUS_SUCCESS;
+static void HostFreePool(void *Address) {
+    CHECK((Address==SpmLinkName || Address==SpmEmptyList) && SpmListFrees<SpmListAllocs);
+    ++SpmListFrees;
 }
-static void HostFreeUnicode(PUNICODE_STRING Link) {
-    CHECK(Link==&HostStore.ConnLink && Link->Buffer && !ConnLinkLive && !ConnFrees);
-    ++ConnFrees;RtlZeroMemory(Link,sizeof(*Link));
+static NTSTATUS HostOpenDevice(PUNICODE_STRING Name,ACCESS_MASK Access,PFILE_OBJECT *File,PDEVICE_OBJECT *Device) {
+    CHECK(Name && Name->Buffer==SpmLinkName && Name->Length==sizeof(SpmLinkName)-2*sizeof(WCHAR) &&
+        Access==FILE_READ_ATTRIBUTES && File && Device);
+    if(SpmOpenResult!=STATUS_SUCCESS)return SpmOpenResult;
+    ++SpmFileRefs;*File=&SpmFileObject;*Device=&SpmDevice;return STATUS_SUCCESS;
+}
+static void HostInvalidate(PDEVICE_OBJECT Pdo,DEVICE_RELATION_TYPE Type) {
+    CHECK(Pdo==&PnpPdo && Type==PowerRelations && HostStore.SpmHeld);++SpmInvalidations;
+}
+static void HostInitUnicode(PUNICODE_STRING Out,PCWSTR Source) {
+    CHECK(Out && Source);ULONG Count=0;while(Source[Count])++Count;
+    Out->Buffer=(PWSTR)Source;Out->Length=(USHORT)(Count*sizeof(WCHAR));
+    Out->MaximumLength=(USHORT)((Count+1)*sizeof(WCHAR));
 }
 static NTSTATUS HostAttach(PDEVICE_OBJECT Device,PDEVICE_OBJECT Pdo,PDEVICE_OBJECT *Lower) {
     CHECK(Device==&HostDevice && Pdo==&PnpPdo && Lower==&HostStore.Lower &&
@@ -315,6 +405,7 @@ static LONG_PTR HostObjectReference(void *Object) {
 static LONG_PTR HostObjectDereference(void *Object) {
     if(Object==&HostDevice){CHECK(HostObjectRefs);return --HostObjectRefs;}
     if(Object==&PnpPdo){CHECK(PdoObjectRefs);return --PdoObjectRefs;}
+    if(Object==&SpmFileObject){CHECK(SpmFileRefs);return --SpmFileRefs;}
     CHECK(Object==&PnpOther && TargetObjectRefs);return --TargetObjectRefs;
 }
 static PDEVICE_OBJECT HostTarget(PDEVICE_OBJECT Pdo) {
@@ -323,8 +414,10 @@ static PDEVICE_OBJECT HostTarget(PDEVICE_OBJECT Pdo) {
 }
 static PIRP HostBuild(ULONG Major,PDEVICE_OBJECT Target,void *Buffer,ULONG Bytes,PLARGE_INTEGER Offset,
     PKEVENT Event,PIO_STATUS_BLOCK Result) {
-    CHECK(Major==IRP_MJ_PNP && Target==&PnpOther && !Buffer && !Bytes && !Offset && Event==ParentEvent && Result);
+    CHECK(Major==IRP_MJ_PNP && (Target==&PnpOther || Target==&SpmDevice) && !Buffer && !Bytes && !Offset &&
+        Event==ParentEvent && Result);
     if(FailBuild)return 0;
+    SpmQueryActive=Target==&SpmDevice;
     RtlZeroMemory(&ParentIrp,sizeof(ParentIrp));RtlZeroMemory(ParentStacks,sizeof(ParentStacks));
     ParentIrp.Tail.Overlay.CurrentStackLocation=ParentStacks+2;ParentIrp.CurrentLocation=3;ParentIrp.StackCount=2;
     ParentStacks[1].MajorFunction=(UCHAR)Major;ParentResult=Result;return &ParentIrp;
@@ -350,9 +443,30 @@ static void CompleteParent(void) {
     }
     ParentResult->Status=QueryResult;ParentEvent->Header.SignalState=1;QueryOutstanding=0;
 }
+static void CompleteSpmQuery(void) {
+    PIO_STACK_LOCATION S=IoGetNextIrpStackLocation(&ParentIrp);
+    CHECK(S->MajorFunction==IRP_MJ_PNP && S->MinorFunction==IRP_MN_QUERY_INTERFACE &&
+        RtlEqualMemory(S->Parameters.QueryInterface.InterfaceType,&GUID_MTK_MFG_POWER_INTERFACE_V1,sizeof(GUID)) &&
+        S->Parameters.QueryInterface.Size==sizeof(MTK_MFG_POWER_INTERFACE) &&
+        S->Parameters.QueryInterface.Version==MTK_MFG_POWER_INTERFACE_VERSION &&
+        !S->Parameters.QueryInterface.InterfaceSpecificData &&
+        S->Parameters.QueryInterface.Interface==(PINTERFACE)&HostStore.SpmPower);
+    if(SpmQueryResult==STATUS_SUCCESS) {
+        MTK_MFG_POWER_INTERFACE *I=(void *)S->Parameters.QueryInterface.Interface;
+        SpmFixtureFill(I);
+        if(SpmMalformed==1)I->Header.Size--;
+        if(SpmMalformed==2)I->Header.Version++;
+        if(SpmMalformed==3)I->Header.Context=0;
+        if(SpmMalformed==4)I->Header.InterfaceDereference=0;
+        /* The provider pins the interface before answering the query. */
+        if(!SpmMalformed)I->Header.InterfaceReference(I->Header.Context);
+    }
+    ParentResult->Status=SpmQueryResult;ParentEvent->Header.SignalState=1;SpmQueryActive=0;
+}
 static NTSTATUS HostCall(PDEVICE_OBJECT Target,PIRP Irp) {
-    CHECK(Target==&PnpOther && !Deleted);
+    CHECK((Target==&PnpOther || (Target==&SpmDevice && Irp==&ParentIrp && SpmQueryActive)) && !Deleted);
     if(Irp==&ParentIrp) {
+        if(SpmQueryActive){CompleteSpmQuery();return ParentResult->Status;}
         CHECK(TargetObjectRefs==1);++ParentQueries;
         if(QueryPending){QueryOutstanding=1;return STATUS_PENDING;}
         CompleteParent();return QueryResult;
@@ -390,8 +504,12 @@ static void ResetHost(void) {
     FailCreate=FailWork=FailTarget=FailBuild=FailAttach=IdKind=Malformed=NoParentCookie=0;
     QueryPending=QueryOutstanding=InlineWork=NotifyDuringClose=0;
     QueryResult=OpenResult=CloseResult=STATUS_SUCCESS;
-    ConnRegisterResult=ConnEnableResult=STATUS_SUCCESS;
-    ConnRegistrations=ConnEnables=ConnDisables=ConnFrees=0;ConnLinkLive=SocConnMock=SocBtifGateStuck=FALSE;
+    SpmListResult=SpmOpenResult=SpmQueryResult=STATUS_SUCCESS;
+    SpmAcquireResult=SpmEnterResult=STATUS_SUCCESS;SpmAcquireEmpty=0;
+    SpmListEmpty=SpmMalformed=SpmQueryActive=0;
+    SpmFileRefs=SpmListAllocs=SpmListFrees=SpmInvalidations=0;
+    SpmPins=SpmAcquires=SpmReleases=SpmEnters=SpmLeaves=SpmEntered=SpmQuarantined=0;
+    SpmTokenLive=SpmTokenSeq=0;SpmFixtureFill(&SpmFixture);
     RtlZeroMemory(LockTags,sizeof(LockTags));QueuedRoutine=0;QueuedContext=0;ParentEvent=0;ParentResult=0;
     PassPending=PassOutstanding=0;PassStatus=STATUS_SUCCESS;HostIrql=BoardIrql=PASSIVE_LEVEL;
 }
@@ -542,11 +660,9 @@ int MALI_HOST_TEST_ENTRY(void) {
     HostValidation();return (int)Failure;
 }
 
-/* Actual SoC provider uses these virtual Windows/MMIO boundaries. */
-static ULONG SocMapCalls,SocUnmapCalls,SocMapFail,SocMapMask,SocHardwareReads,SocHardwareWrites,SocStallUs;
-static ULONG SocMdlBuilds,SocCacheFlushes;
-static ULONG SocMockThread=1;
-static ULONG SocMappedRegisters[MALI_SOC_REGIONS][1024];
+/* Actual SoC provider uses these virtual Windows/MMIO boundaries: only the
+   one MFG_TOP page is mapped; the shared regions ride the leased interface. */
+static ULONG SocMappedRegisters[1024];
 static PKTHREAD SocTestThread(void) {return (PKTHREAD)(uintptr_t)(0x7000u+SocMockThread*0x100u);}
 static void SocTestMutexInit(PRKMUTEX Mutex,ULONG Level) {
     CHECK(Mutex && !Level);RtlZeroMemory(Mutex,sizeof(*Mutex));Mutex->Header.SignalState=1;
@@ -565,83 +681,24 @@ static LONG SocTestMutexRelease(PRKMUTEX Mutex,BOOLEAN Wait) {
 static void *SocTestMap(PHYSICAL_ADDRESS Address,SIZE_T Bytes,ULONG Protect) {
     CHECK(Bytes==4096 && Protect==(PAGE_READWRITE|PAGE_NOCACHE));
     ++SocMapCalls;if(SocMapCalls==SocMapFail)return 0;
-    for(UINT I=0;I<MALI_SOC_REGIONS;I++)if((uint64_t)Address.QuadPart==SocBases[I]) {
-        CHECK(!(SocMapMask&(1u<<I)));SocMapMask|=1u<<I;return SocMappedRegisters[I];
-    }
-    CHECK(0);return 0;
+    CHECK((uint64_t)Address.QuadPart==SOC_MFG_TOP_BASE && !SocMapMask);
+    SocMapMask=1u<<SOC_MFG_TOP_REGION;return SocMappedRegisters;
 }
 static void SocTestUnmap(void *Address,SIZE_T Bytes) {
-    CHECK(Bytes==4096);
-    for(UINT I=0;I<MALI_SOC_REGIONS;I++)if(Address==SocMappedRegisters[I]) {
-        CHECK(SocMapMask&(1u<<I));SocMapMask&=~(1u<<I);++SocUnmapCalls;return;
-    }
-    CHECK(0);
+    CHECK(Bytes==4096 && Address==SocMappedRegisters && SocMapMask);
+    SocMapMask=0;++SocUnmapCalls;
 }
 static ULONG SocTestRead(volatile ULONG *Address) {
     uintptr_t A=(uintptr_t)Address;
-    for(UINT I=0;I<MALI_SOC_REGIONS;I++)if(A>=(uintptr_t)SocMappedRegisters[I] && A<(uintptr_t)SocMappedRegisters[I]+4096) {
-        ULONG Offset=(ULONG)(A-(uintptr_t)SocMappedRegisters[I]);CHECK(SocMapMask&(1u<<I));++SocHardwareReads;
-        if(SocConnMock)return SocMappedRegisters[I][Offset/4];
-        return ReadCombined(PDevice,I,Offset);
-    }
-    CHECK(0);return 0;
-}
-static void SocTestConnWrite(ULONG Space,ULONG Offset,ULONG Value) {
-    ULONG *Regs=SocMappedRegisters[Space];
-    if(Space==0) {
-        if(Offset==0) {
-            CHECK(Value==(0x0b160000|(Regs[0]&0xffff)|1u));
-            Regs[0]=Value&0xffff;
-            return;
-        }
-        CHECK(Offset==0x304 && !((Regs[0x304/4]^Value)&~0x1fu));
-        Regs[0x304/4]=Value;
-        for(ULONG Status=0x16c;Status<=0x170;Status+=4) {
-            if((Value&0xc)==0xc)Regs[Status/4]|=2;
-            if(!(Value&0xc))Regs[Status/4]&=~2u;
-        }
-        return;
-    }
-    switch(Offset) {
-    case 0x80:case 0x84:
-        CHECK(Value==1u<<31);
-        if(SocBtifGateStuck)break;
-        if(Offset==0x80)Regs[0x90/4]|=Value;
-        else Regs[0x90/4]&=~Value;
-        break;
-    case 0x0c0:case 0x0c4:
-        CHECK(Value==1u<<28);
-        if(Offset==0x0c0)Regs[0x0c8/4]|=Value;
-        else Regs[0x0c8/4]&=~Value;
-        break;
-    case 0x2a0:case 0x2a4:
-        CHECK(Value==0x42000 || Value==0x04000);
-        if(Offset==0x2a0){Regs[0x220/4]|=Value;Regs[0x228/4]|=Value;}
-        else {Regs[0x220/4]&=~Value;Regs[0x228/4]&=~Value;}
-        break;
-    case 0x2a8:case 0x2ac:
-        CHECK(Value==0x00400);
-        if(Offset==0x2a8){Regs[0x250/4]|=Value;Regs[0x258/4]|=Value;}
-        else {Regs[0x250/4]&=~Value;Regs[0x258/4]&=~Value;}
-        break;
-    case 0x380:case 0x388:
-        CHECK(!((Regs[Offset/4]^Value)&~0xfffffu));Regs[Offset/4]=Value;break;
-    case 0xc14:
-        CHECK(!Value);Regs[Offset/4]=0;break;
-    case 0x0f00:
-        CHECK(!((Regs[Offset/4]^Value)&~0x00000800U));Regs[Offset/4]=Value;break;
-    default:CHECK(0);break;
-    }
+    CHECK(A>=(uintptr_t)SocMappedRegisters && A<(uintptr_t)SocMappedRegisters+4096 && SocMapMask);
+    ++SocHardwareReads;
+    return ReadCombined(PDevice,SOC_MFG_TOP_REGION,(uint32_t)(A-(uintptr_t)SocMappedRegisters));
 }
 static void SocTestWrite(volatile ULONG *Address,ULONG Value) {
     uintptr_t A=(uintptr_t)Address;
-    for(UINT I=0;I<MALI_SOC_REGIONS;I++)if(A>=(uintptr_t)SocMappedRegisters[I] && A<(uintptr_t)SocMappedRegisters[I]+4096) {
-        ULONG Offset=(ULONG)(A-(uintptr_t)SocMappedRegisters[I]);CHECK(SocMapMask&(1u<<I));++SocHardwareWrites;
-        if(SocConnMock && I<2)SocTestConnWrite(I,Offset,Value);
-        else WriteCombined(PDevice,I,Offset,Value);
-        return;
-    }
-    CHECK(0);
+    CHECK(A>=(uintptr_t)SocMappedRegisters && A<(uintptr_t)SocMappedRegisters+4096 && SocMapMask);
+    ++SocHardwareWrites;
+    WriteCombined(PDevice,SOC_MFG_TOP_REGION,(uint32_t)(A-(uintptr_t)SocMappedRegisters),Value);
 }
 static void SocTestStall(ULONG Us) {CHECK(Us && Us<=1000);SocStallUs+=Us;}
 static void SocTestBuildMdl(PMDL Mdl) {

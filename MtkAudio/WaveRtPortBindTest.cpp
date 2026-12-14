@@ -31,7 +31,7 @@ int main(){
   NewStatus=T==0?STATUS_INSUFFICIENT_RESOURCES:0;InitStatus=T==1?STATUS_NOT_SUPPORTED:0;
   PPORT Out=(PPORT)(uintptr_t)0x55;
   if(T==4)Irql=DISPATCH_LEVEL;
-  NTSTATUS S=T70WaveRtPortBind(T==5?nullptr:Dev,T==6?nullptr:Request,Mini,Adapter,Res,T==3?nullptr:&Out);
+  NTSTATUS S=MtkWaveRtPortBind(T==5?nullptr:Dev,T==6?nullptr:Request,Mini,Adapter,Res,T==3?nullptr:&Out);
   if(T==0||T==1||T==2||T>=3){
    C(!NT_SUCCESS(S)&&Out==(PPORT)(uintptr_t)0x55);
    C(Creates==(T<3?1u:0u)&&Inits==(T==1?1u:0u)&&Releases==(T==1?1u:0u));
@@ -42,12 +42,12 @@ int main(){
  Irql=0;NullPort=false;NewStatus=InitStatus=0;
  for(unsigned Optional=0;Optional<2;Optional++){
   Creates=Inits=Releases=0;Adapter=Optional?&A:nullptr;PPORT Out=nullptr;
-  C(T70WaveRtPortBind(Dev,Request,Mini,Adapter,Res,&Out)==0);
+  C(MtkWaveRtPortBind(Dev,Request,Mini,Adapter,Res,&Out)==0);
   C(Out==&Fake&&Fake.Refs==1&&Creates==1&&Inits==1&&!Releases);
   Out->Release();C(!Fake.Refs&&Releases==1);
  }
  PPORT Out=nullptr;Creates=0;
- C(T70WaveRtPortBind(Dev,Request,nullptr,Adapter,Res,&Out)==STATUS_INVALID_PARAMETER);
- C(T70WaveRtPortBind(Dev,Request,Mini,Adapter,nullptr,&Out)==STATUS_INVALID_PARAMETER);C(!Creates);
+ C(MtkWaveRtPortBind(Dev,Request,nullptr,Adapter,Res,&Out)==STATUS_INVALID_PARAMETER);
+ C(MtkWaveRtPortBind(Dev,Request,Mini,Adapter,nullptr,&Out)==STATUS_INVALID_PARAMETER);C(!Creates);
  printf("WaveRT port binding: %u checks; fake explicit startup objects only\n",Checks);
 }

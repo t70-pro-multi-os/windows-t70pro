@@ -16,6 +16,12 @@
 #define POL_SET 0x340U
 #define POL_CLR 0x380U
 #define DOMAIN 0x400U
+#define DBNC_CTRL 0x500U
+#define DBNC_SET 0x600U
+#define DBNC_CLR 0x700U
+#define RAW_STAT 0xA00U
+#define DBNC_EN 0x01U
+#define DBNC_RST 0x02U
 static int Valid(const MG_CORE *C) { return C && C->Signature==SIGNATURE; }
 static int Ready(const MG_CORE *C) { return Valid(C) && C->Active; }
 uint32_t MgValidMask(unsigned Bank) { return Bank>=MG_BANKS?0:Bank==5?0x1FFFFFFFU:UINT32_MAX; }
@@ -49,6 +55,44 @@ static MG_STATUS SoftClear(MG_CORE *C,unsigned Bank,uint32_t Bit) {
   uint32_t V; MG_STATUS S=BankWrite(C,SOFT_CLR,Bank,Bit);
   if (S==MgOk) S=Read(C,EINT,0x200U+Bank*4U,&V);
   return S!=MgOk?S:(V&Bit)?MgIoError:MgOk;
+}
+/* GpioClx emulates debouncing for this controller (EmulateDebouncing) and
+ * runs ActiveBoth lines as level interrupts with a flipped polarity. The
+ * MediaTek EINT debouncer acts on level lines only, and stock resets it after
+ * every interrupt it delivers; nothing here does. An owned line therefore
+ * never also passes through the hardware debouncer: enable saves the
+ * inherited byte of EINT0..31 and clears it, Restore puts it back. */
+static unsigned DebounceOffset(unsigned Pin) { return (Pin/4U)*4U; }
+static unsigned DebounceShift(unsigned Pin) { return (Pin%4U)*8U; }
+static MG_STATUS DebounceSave(MG_CORE *C,unsigned Pin) {
+  uint32_t V; MG_STATUS S;
+  C->Pin[Pin].Debounce=0; C->Pin[Pin].DebounceSaved=0;
+  if (Pin>=MG_DEBOUNCE_EINTS) return MgOk;
+  S=Read(C,EINT,DBNC_CTRL+DebounceOffset(Pin),&V); if (S!=MgOk) return S;
+  C->Pin[Pin].Debounce=(uint8_t)(V>>DebounceShift(Pin)); C->Pin[Pin].DebounceSaved=1;
+  return MgOk;
+}
+static MG_STATUS DebounceOff(MG_CORE *C,unsigned Pin) {
+  uint32_t V; unsigned Shift=DebounceShift(Pin); MG_STATUS S;
+  if (Pin>=MG_DEBOUNCE_EINTS) return MgOk;
+  S=Read(C,EINT,DBNC_CTRL+DebounceOffset(Pin),&V); if (S!=MgOk) return S;
+  if (!((V>>Shift)&0xFFU)) return MgOk;
+  S=Write(C,EINT,DBNC_CLR+DebounceOffset(Pin),0xFFU<<Shift); if (S!=MgOk) return S;
+  S=Read(C,EINT,DBNC_CTRL+DebounceOffset(Pin),&V); if (S!=MgOk) return S;
+  return ((V>>Shift)&0xFFU)?MgIoError:MgOk;
+}
+static MG_STATUS DebounceRestore(MG_CORE *C,unsigned Pin) {
+  MG_PIN *P=&C->Pin[Pin]; unsigned Shift=DebounceShift(Pin); MG_STATUS S=MgOk;
+  if (!P->DebounceSaved) return MgOk;
+  if (P->Debounce) {
+    S=Write(C,EINT,DBNC_CLR+DebounceOffset(Pin),0xFFU<<Shift);
+    /* As stock: program the setting together with a debouncer reset. */
+    if (S==MgOk)
+      S=Write(C,EINT,DBNC_SET+DebounceOffset(Pin),
+              (uint32_t)((P->Debounce&~DBNC_RST)|((P->Debounce&DBNC_EN)?DBNC_RST:0U))<<Shift);
+  }
+  if (S==MgOk) { P->Debounce=0; P->DebounceSaved=0; }
+  return S;
 }
 static MG_STATUS PmicDomain(MG_CORE *C) {
   uint32_t Value; MG_STATUS S=Read(C,EINT,DOMAIN+MG_PMIC_EINT_BANK*4U,&Value);
@@ -255,7 +299,10 @@ static MG_STATUS PinModeRead(MG_CORE *C,unsigned Pin,uint8_t *Value) {
  * siblings are tracked here and may share only the same captured raw value. */
 static MG_STATUS FieldConsumersSafe(MG_CORE *C,unsigned Pin,const MG_FIELD *F,unsigned Value,int CheckBaseline) {
   unsigned Q; uint8_t M; MG_STATUS S;
-  if (C->Suspended) {
+  /* This driver owns the mux of a function pin; only its siblings matter. */
+  if (C->Pin[Pin].Kind==MG_FUNCTION_KIND) {
+    if (C->Suspended && !C->Pin[Pin].ContextValid) return MgBusy;
+  } else if (C->Suspended) {
     if (!C->Pin[Pin].ContextValid || C->Pin[Pin].ContextMode!=0) return MgBusy;
   } else if (CheckBaseline && C->Pin[Pin].Saved && C->Pin[Pin].Mode!=0) return MgBusy;
   else {
@@ -266,7 +313,8 @@ static MG_STATUS FieldConsumersSafe(MG_CORE *C,unsigned Pin,const MG_FIELD *F,un
     MG_PIN *Other=&C->Pin[Q]; const MG_PAD *Pad=&MgPads[Q]; int Matches=0;
     if (Other->Saved && CheckBaseline && !C->Suspended && Other->Mode!=0) return MgBusy;
     if (C->Suspended && Other->Saved) {
-      if (!Other->ContextValid || Other->ContextMode!=0) return MgBusy;
+      /* A muxed function sibling only accepts its own saved value back. */
+      if (!Other->ContextValid || (Other->ContextMode!=0 && Other->Kind!=MG_FUNCTION_KIND)) return MgBusy;
       if (Pad->Schmitt.Width && SameField(&Pad->Schmitt,F)) {
         Matches=1; if (Other->ContextSchmitt!=Value) return MgBusy;
       }
@@ -405,7 +453,7 @@ static MG_STATUS Save(MG_CORE *C,unsigned Pin) {
   P->Mode=(uint8_t)((M>>((Pin%8U)*4U))&7U);
   P->Direction=(uint8_t)((D>>(Pin%32U))&1U);
   P->Output=(uint8_t)((O>>(Pin%32U))&1U);
-  P->Saved=1; P->ContextValid=0; P->SharedIndex=0; P->SharedTarget=0;
+  P->Saved=1; P->ContextValid=0; P->SharedIndex=0; P->SharedTarget=0; P->SavedDrive=0;
   return MgOk;
 }
 static MG_STATUS ContextFieldRead(MG_CORE *C,const MG_FIELD *F,uint8_t *Value) {
@@ -433,8 +481,13 @@ static MG_STATUS Snapshot(MG_CORE *C,unsigned Pin,MG_PIN *P) {
     P->ContextPolarity=(uint8_t)!!(V&Bit);
     S=Read(C,EINT,MASK+Bank*4U,&V); if (S!=MgOk) return S;
     P->ContextUnmasked=(uint8_t)!(V&Bit);
+    P->ContextDebounce=0;
+    if (Pin<MG_DEBOUNCE_EINTS) {
+      S=Read(C,EINT,DBNC_CTRL+DebounceOffset(Pin),&V); if (S!=MgOk) return S;
+      P->ContextDebounce=(uint8_t)(V>>DebounceShift(Pin));
+    }
   } else {
-    P->ContextSensitivity=P->ContextPolarity=P->ContextUnmasked=0;
+    P->ContextSensitivity=P->ContextPolarity=P->ContextUnmasked=P->ContextDebounce=0;
   }
   P->ContextValid=1; return MgOk;
 }
@@ -446,6 +499,7 @@ static MG_STATUS Restore(MG_CORE *C,unsigned Pin) {
     uint32_t Bit=1U<<(Pin%32U); unsigned B=Pin/32U;
     S=BankWrite(C,P->Polarity?POL_SET:POL_CLR,B,Bit);
     T=BankWrite(C,P->Sensitivity?SENS_SET:SENS_CLR,B,Bit); if (S==MgOk) S=T;
+    T=DebounceRestore(C,Pin); if (S==MgOk) S=T;
   }
   T=Direction(C,Pin,0); if (T!=MgOk) return S==MgOk?T:S;
   /* Disconnect the DSP mux before releasing a possibly shared pad field. */
@@ -453,12 +507,19 @@ static MG_STATUS Restore(MG_CORE *C,unsigned Pin) {
     T=Mode(C,Pin,0); if (T!=MgOk) return S==MgOk?T:S;
   }
   T=PadRestore(C,Pin); if (T!=MgOk) return S==MgOk?T:S;
+  if (P->SavedDrive) {
+    T=FieldWrite(C,&MgPads[Pin].Drive,P->SavedDrive-1U); if (T!=MgOk) return S==MgOk?T:S;
+    P->SavedDrive=0;
+  }
   T=Output(C,Pin,P->Output); if (S==MgOk) S=T;
   if (S==MgOk) S=SharedRelease(C,Pin,0);
   T=Mode(C,Pin,P->Mode); if (S==MgOk) S=T;
   /* Do not drive the pin after a failed data/mux restoration. */
   if (S==MgOk) S=Direction(C,Pin,P->Direction);
-  if (S==MgOk) { P->Saved=0; P->Kind=0; P->IrqSaved=0; P->ContextValid=0; P->IoAlias=0; P->Pull=0; }
+  if (S==MgOk) {
+    P->Saved=0; P->Kind=0; P->IrqSaved=0; P->ContextValid=0; P->IoAlias=0; P->Pull=0;
+    P->Debounce=P->DebounceSaved=0;
+  }
   return S;
 }
 MG_STATUS MgInitialize(MG_CORE *C,const MG_IO *Io) {
@@ -475,6 +536,7 @@ MG_STATUS MgInitialize(MG_CORE *C,const MG_IO *Io) {
     C->Pin[I].ContextOutput=C->Pin[I].ContextPad=C->Pin[I].ContextSchmitt=0;
     C->Pin[I].ContextDrive=C->Pin[I].ContextRsel=C->Pin[I].ContextEh=0;
     C->Pin[I].ContextSensitivity=C->Pin[I].ContextPolarity=C->Pin[I].ContextUnmasked=0;
+    C->Pin[I].Debounce=C->Pin[I].DebounceSaved=C->Pin[I].ContextDebounce=0;
     C->Shared[I].Valid=C->Shared[I].Users=0;
   }
   PmicClearState(C);
@@ -640,7 +702,11 @@ MG_STATUS MgConnect(MG_CORE *C,unsigned Pin,int Kind) {
   return MgConnectEx(C,Pin,Kind,MgPullDefault);
 }
 MG_STATUS MgConnectEx(MG_CORE *C,unsigned Pin,int Kind,MG_PULL Pull) {
+  return MgConnectWithLevel(C,Pin,Kind,Pull,-1);
+}
+MG_STATUS MgConnectWithLevel(MG_CORE *C,unsigned Pin,int Kind,MG_PULL Pull,int Initial) {
   MG_STATUS S,T;
+  if (Initial!=-1 && (Kind!=2 || (unsigned)Initial>1U)) return MgInvalid;
   if (!Ready(C)) return MgNotReady;
   if (Pin>=MG_PINS || Kind<1 || Kind>3 || (unsigned)Pull>MgPullNone) return MgInvalid;
   if (Kind==3 && Pin>=MG_IRQ_PINS) return MgUnsupported;
@@ -668,6 +734,7 @@ MG_STATUS MgConnectEx(MG_CORE *C,unsigned Pin,int Kind,MG_PULL Pull) {
     return T==MgOk?MgBusy:Fault(C,T);
   }
   if (S==MgOk) S=PadConfigure(C,Pin,Kind!=2,Pull);
+  if (S==MgOk && Initial!=-1) S=Output(C,Pin,(unsigned)Initial);
   if (S==MgOk && Kind==2) S=Direction(C,Pin,1);
   if (S==MgOk) { C->Pin[Pin].Kind=(uint8_t)Kind; C->Pin[Pin].Pull=(uint8_t)Pull; }
   return Fault(C,S);
@@ -688,7 +755,7 @@ MG_STATUS MgDisconnect(MG_CORE *C,unsigned Pin,int Preserve) {
     S=SharedRelease(C,Pin,1);
     if (S!=MgOk) return Fault(C,S);
     C->Pin[Pin].Saved=0; C->Pin[Pin].Kind=0; C->Pin[Pin].IrqSaved=0; C->Pin[Pin].ContextValid=0;
-    C->Pin[Pin].IoAlias=C->Pin[Pin].Pull=0;
+    C->Pin[Pin].IoAlias=C->Pin[Pin].Pull=0; C->Pin[Pin].Debounce=C->Pin[Pin].DebounceSaved=0;
     return MgOk;
   }
   return Fault(C,Restore(C,Pin));
@@ -700,6 +767,39 @@ MG_STATUS MgDisconnectInputOutput(MG_CORE *C,unsigned Pin,int Preserve) {
   }
   if (C->Pin[Pin].Kind!=1 && C->Pin[Pin].Kind!=2) return MgInvalid;
   return MgDisconnect(C,Pin,Preserve);
+}
+MG_STATUS MgConnectFunction(MG_CORE *C,unsigned Pin,unsigned Function,MG_PULL Pull,int Drive) {
+  const MG_PAD *Pad; MG_PIN *P; uint8_t Current; unsigned Q; MG_STATUS S,T;
+  if (!Ready(C)) return MgNotReady;
+  if (Pin>=MG_PINS || Function<1U || Function>7U || (unsigned)Pull>MgPullNone || Drive<-1 || Drive>7)
+    return MgInvalid;
+  Pad=&MgPads[Pin]; P=&C->Pin[Pin];
+  if (MgConnPinsOwns(C,Pin) || P->Saved || P->Kind) return MgBusy;
+  /* Retuning a shared drive field would change a sibling pad as well. */
+  if (Drive>=0) {
+    if (!Pad->Drive.Width) return MgUnsupported;
+    for (Q=0;Q<MG_PINS;Q++) if (Q!=Pin && PadUses(&MgPads[Q],&Pad->Drive)) return MgUnsupported;
+  }
+  S=Save(C,Pin); if (S!=MgOk) return S;
+  /* Configure the pad while it is a GPIO input, then switch the mux. */
+  S=Direction(C,Pin,0);
+  if (S==MgOk) S=PadConfigure(C,Pin,1,Pull);
+  if (S==MgOk && Drive>=0) {
+    S=FieldRead(C,&Pad->Drive,&Current);
+    if (S==MgOk && Current!=(unsigned)Drive) {
+      P->SavedDrive=(uint8_t)(Current+1U); S=FieldWrite(C,&Pad->Drive,(unsigned)Drive);
+    }
+  }
+  if (S==MgOk) S=Mode(C,Pin,Function);
+  if (S==MgOk) { P->Kind=(uint8_t)MG_FUNCTION_KIND; P->Pull=(uint8_t)Pull; return MgOk; }
+  /* A failed restore keeps the snapshot (Kind 0) for MgDisconnect or Stop. */
+  T=Restore(C,Pin);
+  return Fault(C,T==MgOk?S:T);
+}
+MG_STATUS MgDisconnectFunction(MG_CORE *C,unsigned Pin) {
+  if (!Valid(C) || Pin>=MG_PINS) return MgInvalid;
+  if (!C->Pin[Pin].Saved || C->Pin[Pin].Kind!=MG_FUNCTION_KIND) return MgInvalid;
+  return Fault(C,Restore(C,Pin));
 }
 MG_STATUS MgDisableInterrupt(MG_CORE *C,unsigned Pin) {
   MG_PIN *P; MG_STATUS S; unsigned B; uint32_t Bit;
@@ -713,6 +813,7 @@ MG_STATUS MgDisableInterrupt(MG_CORE *C,unsigned Pin) {
   if (S==MgOk) S=BankWrite(C,ACK,B,Bit);
   if (S==MgOk && P->IrqSaved) S=BankWrite(C,P->Polarity?POL_SET:POL_CLR,B,Bit);
   if (S==MgOk && P->IrqSaved) S=BankWrite(C,P->Sensitivity?SENS_SET:SENS_CLR,B,Bit);
+  if (S==MgOk) S=DebounceRestore(C,Pin);
   if (S!=MgOk) return Fault(C,S);
   C->Owned[B]&=~Bit; P->Kind=1; P->IoAlias=0; P->IrqSaved=0;
   return MgOk;
@@ -756,10 +857,12 @@ MG_STATUS MgEnableEx(MG_CORE *C,unsigned Pin,int Level,int High,MG_PULL Pull) {
   B=Pin/32U; Bit=1U<<(Pin%32U);
   S=Read(C,EINT,0x140U+B*4,&Sensitivity); if (S!=MgOk) return Fault(C,S);
   S=Read(C,EINT,0x300U+B*4,&Polarity); if (S!=MgOk) return Fault(C,S);
+  S=DebounceSave(C,Pin); if (S!=MgOk) return Fault(C,S);
   C->Pin[Pin].Sensitivity=(uint8_t)!!(Sensitivity&Bit);
   C->Pin[Pin].Polarity=(uint8_t)!!(Polarity&Bit); C->Pin[Pin].IrqSaved=1;
   C->Owned[B]|=Bit;
   S=BankWrite(C,MASK_SET,B,Bit);
+  if (S==MgOk) S=DebounceOff(C,Pin);
   if (S==MgOk) S=MgConfigureInterrupt(C,Pin,Level,High);
   if (S==MgOk) S=BankWrite(C,MASK_CLR,B,Bit);
   if (S!=MgOk) (void)BankWrite(C,MASK_SET,B,Bit);
@@ -856,6 +959,44 @@ MG_STATUS MgQuery(MG_CORE *C,unsigned Bank,uint32_t Enabled,uint32_t *Active,uin
   R=Read(C,EINT,MASK+Bank*4,&M); if (R!=MgOk) return Fault(C,R);
   R=Read(C,EINT,Bank*4,&S); if (R!=MgOk) return Fault(C,R);
   *Unmasked=(~M)&C->Owned[Bank]; *Active=S&(*Unmasked)&Enabled; return MgOk;
+}
+MG_STATUS MgSnapshotInterrupt(MG_CORE *C,unsigned Pin,uint32_t *Bits) {
+  static const struct { unsigned Offset; uint32_t Flag; } Eint[]={
+    {0x000U,MG_SNAPSHOT_PENDING},{MASK,MG_SNAPSHOT_MASKED},{0x140U,MG_SNAPSHOT_LEVEL},
+    {0x300U,MG_SNAPSHOT_HIGH},{DOMAIN,MG_SNAPSHOT_DOMAIN},{RAW_STAT,MG_SNAPSHOT_RAW}};
+  unsigned Bank,I; uint32_t Bit,V,Out=0; MG_STATUS S;
+  if (!Bits) return MgInvalid;
+  *Bits=0;
+  if (!Valid(C)) return MgInvalid;
+  if (Pin==MG_PMIC_IRQ_PIN) { Bank=MG_PMIC_EINT_BANK; Bit=MG_PMIC_EINT_BIT; Out=MG_SNAPSHOT_NO_PAD; }
+  else if (Pin<MG_IRQ_PINS) { Bank=Pin/32U; Bit=1U<<(Pin%32U); }
+  else return MgInvalid;
+  for (I=0;I<sizeof(Eint)/sizeof(Eint[0]);I++) {
+    S=Read(C,EINT,Eint[I].Offset+Bank*4U,&V); if (S!=MgOk) return S;
+    if (V&Bit) Out|=Eint[I].Flag;
+  }
+  if (Pin!=MG_PMIC_IRQ_PIN) {
+    uint8_t Pad;
+    S=Read(C,GPIO,0x200U+Bank*16U,&V); if (S!=MgOk) return S;
+    if (V&Bit) Out|=MG_SNAPSHOT_INPUT;
+    if (Pin<MG_DEBOUNCE_EINTS) {
+      S=Read(C,EINT,DBNC_CTRL+DebounceOffset(Pin),&V); if (S!=MgOk) return S;
+      if ((V>>DebounceShift(Pin))&DBNC_EN) Out|=MG_SNAPSHOT_DEBOUNCE;
+    }
+    S=Read(C,GPIO,0x300U+(Pin/8U)*16U,&V); if (S!=MgOk) return S;
+    if (!((V>>((Pin%8U)*4U))&7U)) Out|=MG_SNAPSHOT_GPIO_MODE;
+    S=PadRead(C,Pin,&Pad); if (S!=MgOk) return S;
+    /* PadRead packs First|Second<<1|Third<<2|IES<<3. PU/PD pads: First is
+     * pull-up, Second pull-down. PUPD pads: First selects down, R0/R1 enable. */
+    if (MgPads[Pin].Type==4) {
+      if (Pad&6U) Out|=(Pad&1U)?MG_SNAPSHOT_PULL_DOWN:MG_SNAPSHOT_PULL_UP;
+    } else {
+      if (Pad&1U) Out|=MG_SNAPSHOT_PULL_UP;
+      if (Pad&2U) Out|=MG_SNAPSHOT_PULL_DOWN;
+    }
+    if (Pad&8U) Out|=MG_SNAPSHOT_INPUT_ENABLED;
+  }
+  *Bits=Out|MG_SNAPSHOT_VALID; return MgOk;
 }
 MG_STATUS MgRead(MG_CORE *C,unsigned Bank,int Latch,uint32_t *Value) {
   uint32_t D,O=0,Input=0,OutputMask=0; unsigned P; MG_STATUS S;
@@ -1016,7 +1157,8 @@ MG_STATUS MgResumeRetained(MG_CORE *C) {
         Live.ContextPad!=Saved->ContextPad || Live.ContextSchmitt!=Saved->ContextSchmitt ||
         Live.ContextDrive!=Saved->ContextDrive || Live.ContextRsel!=Saved->ContextRsel ||
         Live.ContextEh!=Saved->ContextEh || Live.ContextPolarity!=Saved->ContextPolarity ||
-        Live.ContextSensitivity!=Saved->ContextSensitivity || Live.ContextUnmasked)
+        Live.ContextSensitivity!=Saved->ContextSensitivity ||
+        Live.ContextDebounce!=Saved->ContextDebounce || Live.ContextUnmasked)
       return MgNotReady;
   }
   if (C->PmicInterrupt.Saved) {
@@ -1058,6 +1200,7 @@ MG_STATUS MgResume(MG_CORE *C) {
     if (Pin->Kind==3) {
       S=BankWrite(C,Pin->ContextPolarity?POL_SET:POL_CLR,B,Bit);
       if (S==MgOk) S=BankWrite(C,Pin->ContextSensitivity?SENS_SET:SENS_CLR,B,Bit);
+      if (S==MgOk) S=DebounceOff(C,P);
       if (S!=MgOk) { (void)KeepOwnedMasked(C); return S; }
     }
     S=Direction(C,P,Pin->ContextDirection);

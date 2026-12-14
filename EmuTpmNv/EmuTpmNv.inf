@@ -1,0 +1,49 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Saves the firmware TPM's NV image to the EFI system partition.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=12/12/2026,0.1.0.0
+CatalogFile=EmuTpmNv.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+%Description%=Install,ACPI\HANA67C0
+
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+EmuTpmNv.sys=1
+
+[Install.NT]
+CopyFiles=DriverCopy
+[DriverCopy]
+EmuTpmNv.sys
+[Install.NT.HW]
+AddReg=Security
+[Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GR;;;BA)"
+[Install.NT.Services]
+AddService=EmuTpmNv,0x00000002,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\EmuTpmNv.sys
+
+[Install.NT.Wdf]
+KmdfService=EmuTpmNv,Wdf
+[Wdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="MT6789 Port Project"
+Description="Firmware TPM NV store"
+Disk="Firmware TPM NV store driver"

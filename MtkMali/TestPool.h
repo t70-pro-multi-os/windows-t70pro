@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* OS pool fixture only. Production uses ExAllocatePool2/ExFreePoolWithTag. */
-#ifndef T70_MALI_TEST_POOL_H
-#define T70_MALI_TEST_POOL_H
+#ifndef MTK_MALI_TEST_POOL_H
+#define MTK_MALI_TEST_POOL_H
 #include "TestInterrupt.h"
 #define TEST_POOL_SLOTS (MALI_ALLOCATION_LIMIT+MALI_ALLOCATION_BATCH+8u)
 static __declspec(align(16)) uint8_t TestPoolBytes[TEST_POOL_SLOTS][256];

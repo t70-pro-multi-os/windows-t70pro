@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Shared synthetic MMIO, never a board-power implementation. CHECK is supplied by each test. */
-#ifndef T70_MALI_TEST_GPU_H
-#define T70_MALI_TEST_GPU_H
+#ifndef MTK_MALI_TEST_GPU_H
+#define MTK_MALI_TEST_GPU_H
 #include <string.h>
 typedef struct {
     uint32_t Reg[4096],Offsets[1024],Values[1024],Writes,Reads,Delays,Barriers;

@@ -23,7 +23,7 @@ def execute(image):
     assert not imports.VirtualAddress and not imports.Size
     pe.parse_data_directories([pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]])
     counter, = (symbol.address for symbol in pe.DIRECTORY_ENTRY_EXPORT.symbols
-                if symbol.name == b"T70BtHciAssertions")
+                if symbol.name == b"MtkBtHciAssertions")
     base = pe.OPTIONAL_HEADER.ImageBase
     size = pe.OPTIONAL_HEADER.SizeOfImage
     runner = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
@@ -62,7 +62,7 @@ def main():
                                         "Tests/HciTransportTest.c", "test-hci.py")]
     inputs += cores + [silicon / "Include/Library" / name for name in ("MtkStpCore.h", "MtkBtifCore.h", "MtkStpFull.h")]
     sources = {str(path.relative_to(root)): digest(path) for path in inputs}
-    with tempfile.TemporaryDirectory(prefix="t70-bt-hci-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="woa-bt-hci-") as tmp:
         stage = Path(tmp)
         adapter, fixture = stage / "HciTransport.obj", stage / "HciTransportTest.obj"
         for option, path in (("--hci-object", adapter), ("--hci-test-object", fixture)):
@@ -77,7 +77,7 @@ def main():
         subprocess.run(["llvm-lib", "/nologo", "/machine:arm64", f"/out:{library}", *objects], check=True)
         image = stage / "HciTransportTest.exe"
         subprocess.run(["lld-link", "/nologo", "/machine:arm64", "/subsystem:native",
-                        "/nodefaultlib", "/entry:TestMain", "/export:T70BtHciAssertions,DATA",
+                        "/nodefaultlib", "/entry:TestMain", "/export:MtkBtHciAssertions,DATA",
                         f"/out:{image}", fixture, library], check=True)
         assertions = execute(image)
         assert sources == {str(path.relative_to(root)): digest(path) for path in inputs}

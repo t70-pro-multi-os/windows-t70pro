@@ -49,7 +49,7 @@
 #define EMMC50_CFG2_AXI_SET_LEN_MASK (0xfU << 24)
 #define SDC_FIFO_CFG_VALIDSEL (3U << 24)
 /* Linux waits for the reset bits without a limit; allow 10 ms. */
-#define T70_SD_RESET_WAIT_US 10000U
+#define MTK_SD_RESET_WAIT_US 10000U
 #define MSDC_CONTEXT_MASK (MSDC_CFG_MODE | MSDC_CFG_PIO | MSDC_CFG_CLOCK_MASK | MSDC_CFG_CARD_CLOCK)
 
 static const struct {
@@ -68,20 +68,20 @@ static const struct {
 };
 
 _Static_assert(sizeof(mTiming) / sizeof(mTiming[0]) ==
-               sizeof(((T70_SD_HOST_STATE *)0)->Timing) / sizeof(uint32_t), "host timing register count");
+               sizeof(((MTK_SD_HOST_STATE *)0)->Timing) / sizeof(uint32_t), "host timing register count");
 
 static bool
-ValidRegisters(const T70_SD_DMA_IO *Registers)
+ValidRegisters(const MTK_SD_DMA_IO *Registers)
 {
     return Registers != NULL && Registers->Read32 != NULL &&
            Registers->Write32 != NULL && Registers->Fence != NULL;
 }
 
 static bool
-WaitRegisterFor(const T70_SD_HOST_IO *Io, uint32_t Register, uint32_t Mask, uint32_t Value,
+WaitRegisterFor(const MTK_SD_HOST_IO *Io, uint32_t Register, uint32_t Mask, uint32_t Value,
                 unsigned Attempts)
 {
-    const T70_SD_DMA_IO *Host = Io->Registers;
+    const MTK_SD_DMA_IO *Host = Io->Registers;
     unsigned Attempt;
 
     for (Attempt = 0; Attempt < Attempts; ++Attempt) {
@@ -98,7 +98,7 @@ WaitRegisterFor(const T70_SD_HOST_IO *Io, uint32_t Register, uint32_t Mask, uint
 }
 
 static bool
-WaitRegister(const T70_SD_HOST_IO *Io, uint32_t Register, uint32_t Mask, uint32_t Value)
+WaitRegister(const MTK_SD_HOST_IO *Io, uint32_t Register, uint32_t Mask, uint32_t Value)
 {
     return WaitRegisterFor(Io, Register, Mask, Value, 100);
 }
@@ -107,7 +107,7 @@ WaitRegister(const T70_SD_HOST_IO *Io, uint32_t Register, uint32_t Mask, uint32_
  * read back (some fields are write-trigger); an all-ones read means the
  * block lost power or clock. */
 static bool
-UpdateBits(const T70_SD_DMA_IO *Host, uint32_t Register, uint32_t Mask, uint32_t Value)
+UpdateBits(const MTK_SD_DMA_IO *Host, uint32_t Register, uint32_t Mask, uint32_t Value)
 {
     uint32_t Before = Host->Read32(Host->Context, Register);
 
@@ -120,19 +120,19 @@ UpdateBits(const T70_SD_DMA_IO *Host, uint32_t Register, uint32_t Mask, uint32_t
 
 /* msdc_reset_hw: stop DMA (STOP is self-clearing). */
 static bool
-StopDma(const T70_SD_HOST_IO *Io)
+StopDma(const MTK_SD_HOST_IO *Io)
 {
-    const T70_SD_DMA_IO *Host = Io->Registers;
+    const MTK_SD_DMA_IO *Host = Io->Registers;
 
     if (!UpdateBits(Host, MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP, MSDC_DMA_CTRL_STOP)) {
         return false;
     }
     Host->Fence(Host->Context);
-    return WaitRegisterFor(Io, MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP, 0, T70_SD_RESET_WAIT_US);
+    return WaitRegisterFor(Io, MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP, 0, MTK_SD_RESET_WAIT_US);
 }
 
 static bool
-ChangeBits(const T70_SD_DMA_IO *Host, uint32_t Register, uint32_t Mask, uint32_t Value)
+ChangeBits(const MTK_SD_DMA_IO *Host, uint32_t Register, uint32_t Mask, uint32_t Value)
 {
     uint32_t Before = Host->Read32(Host->Context, Register);
     uint32_t After;
@@ -154,51 +154,51 @@ ChangeBits(const T70_SD_DMA_IO *Host, uint32_t Register, uint32_t Mask, uint32_t
  * *Step is 0 on success, else the step that failed.
  */
 bool
-T70SdResetHostStep(const T70_SD_HOST_IO *Io, uint32_t *Step)
+MtkSdResetHostStep(const MTK_SD_HOST_IO *Io, uint32_t *Step)
 {
-    const T70_SD_DMA_IO *Host;
+    const MTK_SD_DMA_IO *Host;
     uint32_t Value;
     uint32_t Patch1;
 
-#define T70_SD_FAIL(N) do { if (Step != NULL) { *Step = (N); } return false; } while (0)
+#define MTK_SD_FAIL(N) do { if (Step != NULL) { *Step = (N); } return false; } while (0)
     if (Step != NULL) {
         *Step = 0;
     }
     if (Io == NULL || !ValidRegisters(Io->Registers) || Io->ConfigurePadSampling == NULL ||
         Io->DelayMicroseconds == NULL) {
-        T70_SD_FAIL(1);
+        MTK_SD_FAIL(1);
     }
     Host = Io->Registers;
     Value = Host->Read32(Host->Context, MSDC_CFG);
     if (Value == UINT32_MAX) {
-        T70_SD_FAIL(2);
+        MTK_SD_FAIL(2);
     }
 
     /* MMC/SD mode, PIO until a DMA request, card clock off; then reset. */
     Host->Write32(Host->Context, MSDC_INTEN, 0);
     Host->Write32(Host->Context, MSDC_CFG, (Value | MSDC_CFG_MODE | MSDC_CFG_PIO) & ~MSDC_CFG_CARD_CLOCK);
     if (!StopDma(Io)) {
-        T70_SD_FAIL(3);
+        MTK_SD_FAIL(3);
     }
     Host->Write32(Host->Context, MSDC_CFG, Host->Read32(Host->Context, MSDC_CFG) | MSDC_CFG_RESET);
     Host->Fence(Host->Context);
-    if (!WaitRegisterFor(Io, MSDC_CFG, MSDC_CFG_RESET, 0, T70_SD_RESET_WAIT_US)) {
-        T70_SD_FAIL(4);
+    if (!WaitRegisterFor(Io, MSDC_CFG, MSDC_CFG_RESET, 0, MTK_SD_RESET_WAIT_US)) {
+        MTK_SD_FAIL(4);
     }
     if (!StopDma(Io)) {
-        T70_SD_FAIL(5);
+        MTK_SD_FAIL(5);
     }
     Host->Write32(Host->Context, MSDC_FIFOCS, MSDC_FIFO_CLEAR);
     Host->Fence(Host->Context);
-    if (!WaitRegisterFor(Io, MSDC_FIFOCS, MSDC_FIFO_CLEAR, 0, T70_SD_RESET_WAIT_US)) {
-        T70_SD_FAIL(6);
+    if (!WaitRegisterFor(Io, MSDC_FIFOCS, MSDC_FIFO_CLEAR, 0, MTK_SD_RESET_WAIT_US)) {
+        MTK_SD_FAIL(6);
     }
 
     /* Disable and clear all interrupts. */
     Host->Write32(Host->Context, MSDC_INTEN, 0);
     Value = Host->Read32(Host->Context, MSDC_INT);
     if (Value == UINT32_MAX) {
-        T70_SD_FAIL(7);
+        MTK_SD_FAIL(7);
     }
     Host->Write32(Host->Context, MSDC_INT, Value);
 
@@ -209,7 +209,7 @@ T70SdResetHostStep(const T70_SD_HOST_IO *Io, uint32_t *Step)
      * busy check off. */
     Value = Host->Read32(Host->Context, EMMC50_CFG2);
     if (Value == UINT32_MAX) {
-        T70_SD_FAIL(8);
+        MTK_SD_FAIL(8);
     }
     Patch1 = 0xfffe4089U;
     if ((Value & EMMC50_CFG2_AXI_SET_LEN_MASK) == 0) {
@@ -223,11 +223,11 @@ T70SdResetHostStep(const T70_SD_HOST_IO *Io, uint32_t *Step)
                     MSDC_PB2_CFGCRCSTS | MSDC_PB2_SUPPORT_64G,
                     (8U << 20) | (3U << 2) | MSDC_PB2_CFGCRCSTS | MSDC_PB2_SUPPORT_64G) ||
         !UpdateBits(Host, SDC_FIFO_CFG, SDC_FIFO_CFG_VALIDSEL, 0)) {
-        T70_SD_FAIL(9);
+        MTK_SD_FAIL(9);
     }
     /* EMMC_TOP enhanced RX and data/command RX delay select. */
     if (!Io->ConfigurePadSampling(Io->Context)) {
-        T70_SD_FAIL(10);
+        MTK_SD_FAIL(10);
     }
     /* SDIO mode without SDIO detect interrupt, external card detect, default
      * data timeout 3 and write/busy timeout 100, one-bit bus. */
@@ -238,60 +238,73 @@ T70SdResetHostStep(const T70_SD_HOST_IO *Io, uint32_t *Step)
         !UpdateBits(Host, SDC_ADV_CFG0, SDC_DAT1_IRQ_TRIGGER, SDC_DAT1_IRQ_TRIGGER) ||
         /* No SPM-MSDC handshake on mt6789: DMA must not wait for its ack. */
         !UpdateBits(Host, SDC_STS, SDC_STS_NOT_WAIT_ACK, SDC_STS_NOT_WAIT_ACK)) {
-        T70_SD_FAIL(11);
+        MTK_SD_FAIL(11);
     }
     Host->Fence(Host->Context);
-#undef T70_SD_FAIL
+#undef MTK_SD_FAIL
     return true;
 }
 
 bool
-T70SdResetHost(const T70_SD_HOST_IO *Io)
+MtkSdResetHost(const MTK_SD_HOST_IO *Io)
 {
-    return T70SdResetHostStep(Io, NULL);
+    return MtkSdResetHostStep(Io, NULL);
 }
 
+#define MSDC_CFG_CKMOD_NO_DIV (1U << 20)
+
 bool
-T70SdSetCardClock(const T70_SD_HOST_IO *Io, uint32_t RequestedHz, uint32_t *ActualHz)
+MtkSdSetCardClockWithSource(const MTK_SD_HOST_IO *Io, uint32_t SourceHz,
+                            uint32_t RequestedHz, uint32_t *ActualHz)
 {
-    const T70_SD_DMA_IO *Host;
+    const MTK_SD_DMA_IO *Host;
+    uint32_t Mode = 0;
     uint32_t Divider;
     uint32_t Frequency;
     uint32_t Cycles;
     uint32_t Timeout;
 
     if (Io == NULL || !ValidRegisters(Io->Registers) || Io->SetSourceClock == NULL ||
-        Io->DelayMicroseconds == NULL || ActualHz == NULL || RequestedHz > T70_SD_MAX_HZ) {
+        Io->DelayMicroseconds == NULL || ActualHz == NULL ||
+        SourceHz == 0 || SourceHz > MTK_SD_MAX_SOURCE_HZ || RequestedHz > MTK_SD_MAX_HZ) {
         return false;
     }
     Host = Io->Registers;
-    if ((Host->Read32(Host->Context, SDC_STS) & SDC_BUSY_MASK) != 0 ||
+    /* A command response can arrive before the controller finishes the bus cycle. */
+    if (!WaitRegister(Io, SDC_STS, SDC_BUSY_MASK, 0) ||
         (Host->Read32(Host->Context, MSDC_DMA_CFG) & 1U) != 0) {
         return false;
     }
 
+    /* Stopping the card clock leaves the source clock running: the crash
+     * dump and hibernation path programs MSDC1 without ACPI, so it can
+     * change the divider but cannot open a gated source again. */
     if (RequestedHz == 0) {
-        if (!ChangeBits(Host, MSDC_CFG, MSDC_CFG_CARD_CLOCK, 0) ||
-            !Io->SetSourceClock(Io->Context, false)) {
+        if (!ChangeBits(Host, MSDC_CFG, MSDC_CFG_CARD_CLOCK, 0)) {
             return false;
         }
         *ActualHz = 0;
         return true;
     }
-    if (RequestedHz >= T70_SD_SOURCE_HZ / 2) {
+    if (RequestedHz >= SourceHz) {
+        Mode = MSDC_CFG_CKMOD_NO_DIV;
         Divider = 0;
-        Frequency = T70_SD_SOURCE_HZ / 2;
+        Frequency = SourceHz;
+    } else if (RequestedHz >= SourceHz / 2U) {
+        Divider = 0;
+        Frequency = SourceHz / 2U;
     } else {
-        uint32_t Scale = 4 * RequestedHz;
-        Divider = (T70_SD_SOURCE_HZ + Scale - 1) / Scale;
-        if (Divider > 0xfffU) {
+        uint64_t Scale = 4ULL * (uint64_t)RequestedHz;
+        uint64_t Div64 = ((uint64_t)SourceHz + Scale - 1ULL) / Scale;
+        if (Div64 == 0 || Div64 > 0xfffU) {
             return false;
         }
-        Frequency = T70_SD_SOURCE_HZ / (4 * Divider);
+        Divider = (uint32_t)Div64;
+        Frequency = SourceHz / (4U * Divider);
     }
     if (!ChangeBits(Host, MSDC_CFG, MSDC_CFG_CARD_CLOCK, 0) ||
         !Io->SetSourceClock(Io->Context, false) ||
-        !ChangeBits(Host, MSDC_CFG, MSDC_CFG_CLOCK_MASK, Divider << 8) ||
+        !ChangeBits(Host, MSDC_CFG, MSDC_CFG_CLOCK_MASK, Mode | (Divider << 8)) ||
         !Io->SetSourceClock(Io->Context, true)) {
         return false;
     }
@@ -313,20 +326,28 @@ T70SdSetCardClock(const T70_SD_HOST_IO *Io, uint32_t RequestedHz, uint32_t *Actu
 }
 
 bool
-T70SdSetBusWidth(const T70_SD_HOST_IO *Io, uint32_t Width)
+MtkSdSetCardClock(const MTK_SD_HOST_IO *Io, uint32_t RequestedHz, uint32_t *ActualHz)
 {
-    const T70_SD_DMA_IO *Host;
+    return MtkSdSetCardClockWithSource(Io, MTK_SD_SOURCE_HZ, RequestedHz, ActualHz);
+}
 
-    if (Io == NULL || !ValidRegisters(Io->Registers) || (Width != 1U && Width != 4U)) {
+bool
+MtkSdSetBusWidth(const MTK_SD_HOST_IO *Io, uint32_t Width)
+{
+    const MTK_SD_DMA_IO *Host;
+
+    if (Io == NULL || !ValidRegisters(Io->Registers) || Io->DelayMicroseconds == NULL ||
+        (Width != 1U && Width != 4U)) {
         return false;
     }
     Host = Io->Registers;
-    return (Host->Read32(Host->Context, SDC_STS) & SDC_BUSY_MASK) == 0 &&
+    /* A command response can arrive before the controller finishes the bus cycle. */
+    return WaitRegister(Io, SDC_STS, SDC_BUSY_MASK, 0) &&
            ChangeBits(Host, SDC_CFG, SDC_CFG_WIDTH_MASK, Width == 4U ? (1U << 16) : 0);
 }
 
 static bool
-HostIdle(const T70_SD_DMA_IO *Host)
+HostIdle(const MTK_SD_DMA_IO *Host)
 {
     return (Host->Read32(Host->Context, SDC_STS) & SDC_BUSY_MASK) == 0 &&
            (Host->Read32(Host->Context, MSDC_DMA_CFG) & 1U) == 0 &&
@@ -334,12 +355,12 @@ HostIdle(const T70_SD_DMA_IO *Host)
 }
 
 bool
-T70SdSaveHostState(const T70_SD_HOST_IO *Io, bool ClockRunning, T70_SD_HOST_STATE *State)
+MtkSdSaveHostState(const MTK_SD_HOST_IO *Io, bool ClockRunning, MTK_SD_HOST_STATE *State)
 {
     if (Io == NULL || !ValidRegisters(Io->Registers) || State == NULL) {
         return false;
     }
-    const T70_SD_DMA_IO *Host = Io->Registers;
+    const MTK_SD_DMA_IO *Host = Io->Registers;
     uint32_t Config = Host->Read32(Host->Context, MSDC_CFG);
     if ((Config & (MSDC_CFG_MODE | MSDC_CFG_RESET)) != MSDC_CFG_MODE ||
         ((Config & MSDC_CFG_CARD_CLOCK) != 0) != ClockRunning || !HostIdle(Host)) {
@@ -363,12 +384,12 @@ T70SdSaveHostState(const T70_SD_HOST_IO *Io, bool ClockRunning, T70_SD_HOST_STAT
 }
 
 bool
-T70SdRestoreHostState(const T70_SD_HOST_IO *Io, const T70_SD_HOST_STATE *State)
+MtkSdRestoreHostState(const MTK_SD_HOST_IO *Io, const MTK_SD_HOST_STATE *State)
 {
     if (Io == NULL || !ValidRegisters(Io->Registers) || State == NULL) {
         return false;
     }
-    const T70_SD_DMA_IO *Host = Io->Registers;
+    const MTK_SD_DMA_IO *Host = Io->Registers;
     uint32_t Config = Host->Read32(Host->Context, MSDC_CFG);
     uint32_t Output = State->Config & MSDC_CFG_CARD_CLOCK;
     if (Config == UINT32_MAX || (Config & MSDC_CFG_RESET) || !HostIdle(Host) ||

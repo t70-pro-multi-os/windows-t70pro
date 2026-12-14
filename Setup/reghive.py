@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Minimal Windows registry hive (regf) reader and editor.
 
-make-t70-usb.py uses it on macOS and Linux to switch on test signing in the
+make-woa-usb.py uses it on macOS and Linux to switch on test signing in the
 install stick's BCD store, which is a registry hive; Windows hosts use
 bcdedit for the same change. Only what that needs is implemented: walk keys,
 read small values, and set a small value, creating the last key of the path

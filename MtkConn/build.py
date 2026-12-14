@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Test WCN0 against stock T70 Pro firmware and link its unsigned ARM64 driver."""
+"""Test WCN0 against stock MT6789 firmware and link its unsigned ARM64 driver."""
 import argparse
 import configparser
 import hashlib
@@ -9,6 +9,7 @@ import re
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 PORT = Path(__file__).resolve().parent
@@ -27,6 +28,10 @@ DRIVER = PORT / "Driver.c"
 INF = PORT / "MtkConn.inf"
 BOOTSTRAP = PORT / "Bootstrap.c"
 FIRMWARE = PORT / "Firmware.c"
+WLAN_COMMAND = PORT / "WlanCommand.c"
+WLAN_FIRMWARE = PORT / "WlanFirmware.c"
+RADIO_CHANNELS = PORT / "RadioChannels.c"
+RADIO_PDO = PORT / "RadioPdo.c"
 PMIC = WINDOWS / "MtkBtif/ConnPmic.c"
 CONN_CORE = [CORE / f"MtkConn{name}.c" for name in ("Boot", "Power", "Rails", "Rom")]
 
@@ -37,11 +42,12 @@ def run(*command):
 
 def firmware_names():
     names = set(re.findall(r'L"(soc2_2_ram_[^"]+\.bin)"', FIRMWARE.read_text()))
+    names.update(re.findall(r'L"(WIFI_RAM_CODE_[^"]+\.bin)"', FIRMWARE.read_text()))
     inf = configparser.ConfigParser(allow_no_value=True, interpolation=None)
     inf.optionxform = str
     inf.read(INF)
     files = names | {"MtkConn.sys"}
-    if (len(names) != 6 or set(inf["SourceDisksFiles"]) != files or set(inf["ConnFiles"]) != files
+    if (len(names) != 8 or set(inf["SourceDisksFiles"]) != files or set(inf["ConnFiles"]) != files
             or inf["Install.NT"]["CopyFiles"] != "ConnFiles"
             or inf["DestinationDirs"]["ConnFiles"] != "13"
             or inf["Models.NTarm64.10.0...26100"]["%Description%"] != r"Install,ACPI\HANA6796"
@@ -54,7 +60,8 @@ def firmware_names():
 def verify_driver(image, link_map):
     info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
     required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER",
-                "WdfVersionBind", "BCryptHash", "ExGetPrmInterface", "IoGetDriverDirectory", "ZwReadFile")
+                "WdfVersionBind", "BCryptHash", "ExGetPrmInterface", "IoGetDriverDirectory", "ZwReadFile",
+                "IoOpenDeviceRegistryKey", "ZwFlushKey", "ZwDeleteValueKey")
     if not all(field in info for field in required):
         raise ValueError("Unexpected ARM64 KMDF driver imports or PE flags")
     if "TERMINAL_SERVER_AWARE" in info:
@@ -69,15 +76,19 @@ def verify_driver(image, link_map):
     if (symbols["FxDriverEntry"] != hex_field("ImageBase") + hex_field("AddressOfEntryPoint")
             or symbols["DriverEntry"] == symbols["FxDriverEntry"]
             or "ConnScoInterrupt" not in symbols or "ConnWlanInterrupt" not in symbols
+            or "MtkConnStageWlanEmi" not in symbols or "MtkWlanRamPlan" not in symbols
             or "ConnD0EntryPostInterruptsEnabled" not in symbols):
         raise ValueError("Invalid KMDF framework entry")
-    return info
+    bind = json.loads(subprocess.check_output(
+        [sys.executable, WINDOWS / "kmdf_bind.py", image, "--map", link_map], text=True))
+    return info, bind
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stock-firmware", type=Path,
                         default=ROOT.parent / "analysis/stock-binaries/vendor_a_firmware")
+    parser.add_argument("--wlan-firmware-dir", type=Path, help="directory with both stock WLAN RAM images (defaults to --stock-firmware)")
     parser.add_argument("--output-dir", type=Path, help="new directory for the unsigned driver and stock ROM files")
     args = parser.parse_args()
     if args.output_dir and args.output_dir.exists():
@@ -86,28 +97,50 @@ def main():
                 SDK / f"Include/{VERSION}/shared", SDK / f"Include/{VERSION}/ucrt",
                 SDK / f"Include/{VERSION}/um",
                 next((TOOLCHAIN / "msvc-crt-headers").rglob("excpt.h")).parent, KMDF_INCLUDE]
-    with tempfile.TemporaryDirectory(prefix="t70-conn-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="woa-conn-") as temporary:
         work = Path(temporary)
         package = work / "package"
         package.mkdir()
         for name in firmware_names():
-            shutil.copyfile(args.stock_firmware / name, package / name)
+            directory = (args.wlan_firmware_dir or args.stock_firmware) if name.startswith("WIFI_RAM_CODE_") else args.stock_firmware
+            shutil.copyfile(directory / name, package / name)
         shutil.copyfile(INF, package / INF.name)
         test_flags = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
                       "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wno-multichar",
                       "-I", PORT / "Tests/include", "-I", WINDOWS / "MtkBtif/Tests/include",
                       "-I", SILICON / "Include"]
         bootstrap_test = work / "bootstrap-test"
-        run(*test_flags, BOOTSTRAP, FIRMWARE, PORT / "Tests/BootstrapTest.c",
+        run(*test_flags, BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, PORT / "Tests/BootstrapTest.c",
             *CONN_CORE, "-lcrypto", "-o", bootstrap_test)
         run(bootstrap_test, package)
         driver_test = work / "driver-test"
-        run(*test_flags, PORT / "Tests/DriverTest.c", "-o", driver_test)
+        run(*test_flags, PORT / "Tests/DriverTest.c", RADIO_CHANNELS, "-o", driver_test)
         run(driver_test)
         sco_packet_test = work / "sco-packet-test"
         run(*test_flags, PORT / "ScoPacket.c", PORT / "Tests/ScoPacketTest.c",
             "-o", sco_packet_test)
         run(sco_packet_test)
+        radio_test = work / "radio-channels-test"
+        run(*test_flags, RADIO_CHANNELS, CORE / "MtkStpFull.c",
+            PORT / "Tests/RadioChannelsTest.c", "-o", radio_test)
+        run(radio_test)
+        radio_pdo_test = work / "radio-pdo-test"
+        run(*test_flags, "-ffunction-sections", "-Wl,--gc-sections",
+            RADIO_CHANNELS, PORT / "Tests/RadioPdoTest.c", "-o", radio_pdo_test)
+        run(radio_pdo_test)
+        wlan_command_test = work / "wlan-command-test"
+        run(*test_flags, WLAN_COMMAND, PORT / "Tests/WlanCommandTest.c",
+            "-o", wlan_command_test)
+        run(wlan_command_test)
+        wlan_firmware_test = work / "wlan-firmware-test"
+        run(*test_flags, WLAN_FIRMWARE, PORT / "Tests/WlanFirmwareTest.c",
+            "-o", wlan_firmware_test)
+        wlan_images = [
+            package / f"WIFI_RAM_CODE_soc2_2_{flavor}_1.bin"
+            for flavor in ("1d", "1e")
+        ]
+        run(wlan_firmware_test, *wlan_images)
+        run(sys.executable, WINDOWS / "test-kmdf-bind.py")
 
         overlay = work / "wdk-overlay.json"
         overlay.write_text(json.dumps({"version": 0, "case-sensitive": False, "roots": [
@@ -117,14 +150,18 @@ def main():
         flags = ["clang", "--driver-mode=cl", "--target=arm64-pc-windows-msvc",
                  "/nologo", "/c", "/kernel", "/O2", "/GS", "/Zl", "/W4", "/WX", "/Gy",
                  "/D_ARM64_", "/DWIN64", "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00",
-                 "/DNTDDI_VERSION=0x0A000010", "/clang:-Wno-invalid-token-paste",
+                 "/DNTDDI_VERSION=0x0A000010",
+                 # wdffuncenum.h sets WdfMinimumVersionRequired from KMDF_VERSION_MINOR;
+                 # without it the value is (ULONG)-1 and the framework refuses to bind.
+                 "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33", "/clang:-Wno-invalid-token-paste",
                  "/clang:-Wno-nonportable-include-path", "/clang:-Wno-ignored-attributes",
                  "/clang:-ivfsoverlay", "/clang:" + str(overlay), "/I" + str(SILICON / "Include"),
                  *["/imsvc" + str(folder) for folder in includes]]
         sco_packet_object = work / "ScoPacket.obj"
         run(*flags, "/Tc" + str(PORT / "ScoPacket.c"), "/Fo" + str(sco_packet_object))
+        run(*flags, "/Tc" + str(WLAN_COMMAND), "/Fo" + str(work / "WlanCommand.obj"))
         objects = []
-        for source in (DRIVER, BOOTSTRAP, FIRMWARE, PMIC, *CONN_CORE):
+        for source in (DRIVER, BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS, RADIO_PDO, PMIC, *CONN_CORE):
             obj = work / (source.stem + ".obj")
             run(*flags, "/Tc" + str(source), "/Fo" + str(obj))
             objects.append(obj)
@@ -136,7 +173,7 @@ def main():
             KMDF_LIB / "wdfdriverentry.lib", KMDF_LIB / "wdfldr.lib",
             KM / "ntoskrnl.lib", KM / "hal.lib", KM / "cng.lib", KM / "libcntpr.lib",
             KM / "bufferoverflowfastfailk.lib")
-        imports = verify_driver(image, link_map)
+        imports, bind = verify_driver(image, link_map)
         if args.output_dir:
             report = {
                 "hardware_id": r"ACPI\HANA6796",
@@ -164,7 +201,9 @@ def main():
                     "reported_inactive_while_wlan_off": True,
                     "stock_ack": "WPDMA_INT_STA write-1-to-clear, only while a WLAN function holds driver own",
                     "wlan_function_on_linked": False,
+                    "runtime_emi_staging": "A-die selected SHA-256 verified stock image; two EMI regions copied and read back",
                 },
+                "kmdf_bind": bind,
                 "imports": imports,
             }
             (package / "verification.json").write_text(json.dumps(report, indent=2) + "\n")

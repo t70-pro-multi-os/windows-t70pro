@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_IRQ_RECOVERY_H
-#define T70_AFE_IRQ_RECOVERY_H
+#ifndef MTK_AFE_IRQ_RECOVERY_H
+#define MTK_AFE_IRQ_RECOVERY_H
 #include "AfeIrqSource.h"
-struct T70_AFE_IRQ_RECOVERY {
- T70_AFE_INTERRUPT_OWNER Owner;
- T70_AFE_IRQ_SOURCE Source;
+struct MTK_AFE_IRQ_RECOVERY {
+ MTK_AFE_INTERRUPT_OWNER Owner;
+ MTK_AFE_IRQ_SOURCE Source;
  PUNKNOWN Parent;
  PIO_WORKITEM Work;
  KDPC Dpc;
@@ -30,21 +30,21 @@ struct T70_AFE_IRQ_RECOVERY {
  * Mask failure keeps everything for explicit retry. Original fault is preserved.
  * After successful Close caller must still exclude all API callers before free.
  */
-NTSTATUS T70AfeIrqRecoveryInit(T70_AFE_IRQ_RECOVERY *,PUNKNOWN,PDEVICE_OBJECT);
-NTSTATUS T70AfeIrqRecoveryConnect(T70_AFE_IRQ_RECOVERY *,IPortWaveCyclic *,
- const T70_AFE_INTERRUPT_RESOURCE &,const T70_AFE_DL1_INTERRUPT &,
+NTSTATUS MtkAfeIrqRecoveryInit(MTK_AFE_IRQ_RECOVERY *,PUNKNOWN,PDEVICE_OBJECT);
+NTSTATUS MtkAfeIrqRecoveryConnect(MTK_AFE_IRQ_RECOVERY *,IPortWaveCyclic *,
+ const MTK_AFE_INTERRUPT_RESOURCE &,const MTK_AFE_DL1_INTERRUPT &,
  NTSTATUS (*Ready)(void *),void *);
 // Only after actual OS surprise-removal notification. No source-mask/MMIO.
 // Waits for in-flight interrupt critical section, then denies further I/O;
 // active observation reservations return NOT_READY and retain references until
 // retry. Successful result proves IRQ/work/service rundown only, NOT DMA idle,
 // normal STOP, safe DMA-buffer release, or device access availability.
-NTSTATUS T70AfeIrqRecoverySurpriseRemove(T70_AFE_IRQ_RECOVERY *,NTSTATUS (*DrainService)(void *),void *);
-NTSTATUS T70AfeIrqRecoveryClose(T70_AFE_IRQ_RECOVERY *,NTSTATUS (*DrainService)(void *),void *);
+NTSTATUS MtkAfeIrqRecoverySurpriseRemove(MTK_AFE_IRQ_RECOVERY *,NTSTATUS (*DrainService)(void *),void *);
+NTSTATUS MtkAfeIrqRecoveryClose(MTK_AFE_IRQ_RECOVERY *,NTSTATUS (*DrainService)(void *),void *);
 // Bounded nonpaged register transaction at connected SynchronizeIrql. Caller
 // owns surrounding stream/resource lifetime; callback cannot sleep/reenter.
-NTSTATUS T70AfeIrqRecoveryExecute(void *,NTSTATUS (*)(void *),void *);
+NTSTATUS MtkAfeIrqRecoveryExecute(void *,NTSTATUS (*)(void *),void *);
 // Nonblocking <=DISPATCH observation. Gate pins IRQ until callback returns;
 // Close/worker close admission and retain IRQ on active observations (retry).
-NTSTATUS T70AfeIrqRecoveryObserve(void *,NTSTATUS (*)(void *),void *);
+NTSTATUS MtkAfeIrqRecoveryObserve(void *,NTSTATUS (*)(void *),void *);
 #endif

@@ -8,19 +8,19 @@
 #else
 #define EXPORT
 #endif
-EXPORT volatile unsigned T70ShaderLayoutAssertions;
-#define CHECK(x) do { ++T70ShaderLayoutAssertions; if (!(x)) return __LINE__; } while (0)
+EXPORT volatile unsigned MtkShaderLayoutAssertions;
+#define CHECK(x) do { ++MtkShaderLayoutAssertions; if (!(x)) return __LINE__; } while (0)
 static_assert(sizeof(struct pan_bi_tex_flags)==4, "Bifrost flags word");
 static_assert(sizeof(struct pan_va_tex_flags)==4, "Valhall flags word");
 static_assert(sizeof(bi_index)==8, "compiler hash key");
-static_assert(sizeof(struct t70_shader_request)==32, "64-bit public request ABI");
-static_assert(offsetof(struct t70_shader_request,dxbc)==16, "DXBC pointer ABI");
-static_assert(offsetof(struct t70_shader_request,dxbc_size)==24, "DXBC size ABI");
-static_assert(offsetof(struct t70_shader_pipeline,pixel)==sizeof(struct t70_shader), "pipeline stage ABI");
-static_assert(sizeof(struct t70_shader_pipeline)==2*sizeof(struct t70_shader)+8, "pipeline metadata ABI");
-static_assert(sizeof(struct t70_shader_signature_entry)==12,"DDI signature ABI");
-static_assert(sizeof(struct t70_shader_token_request)==72,"DDI request ABI");
-static_assert(offsetof(struct t70_shader_token_request,tokens)==16,"DDI token ABI");
+static_assert(sizeof(struct mtk_shader_request)==32, "64-bit public request ABI");
+static_assert(offsetof(struct mtk_shader_request,dxbc)==16, "DXBC pointer ABI");
+static_assert(offsetof(struct mtk_shader_request,dxbc_size)==24, "DXBC size ABI");
+static_assert(offsetof(struct mtk_shader_pipeline,pixel)==sizeof(struct mtk_shader), "pipeline stage ABI");
+static_assert(sizeof(struct mtk_shader_pipeline)==2*sizeof(struct mtk_shader)+8, "pipeline metadata ABI");
+static_assert(sizeof(struct mtk_shader_signature_entry)==12,"DDI signature ABI");
+static_assert(sizeof(struct mtk_shader_token_request)==72,"DDI request ABI");
+static_assert(offsetof(struct mtk_shader_token_request,tokens)==16,"DDI token ABI");
 EXPORT int DriverEntry(void);
 EXPORT int DriverEntry(void)
 {
@@ -62,11 +62,11 @@ EXPORT int DriverEntry(void)
    }
    return 0;
 }
-#ifdef T70_LAYOUT_NATIVE
+#ifdef MTK_LAYOUT_NATIVE
 int main(void) {
    int result=DriverEntry();
    if (result) fprintf(stderr,"shader layout failed at line %d\n",result);
-   else printf("shader layouts: %u checks passed\n",T70ShaderLayoutAssertions);
+   else printf("shader layouts: %u checks passed\n",MtkShaderLayoutAssertions);
    return result?1:0;
 }
 #endif

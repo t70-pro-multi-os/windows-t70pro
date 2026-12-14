@@ -4,7 +4,7 @@
 set -euo pipefail
 S=/mnt/mac/private/tmp/claude-501/-Users-you--tmp/b787dcb2-42ea-4d7b-93c1-f4cf5d10879c/scratchpad/mk
 ISO=/mnt/mac/Users/you/Downloads/Windows11_Client_arm64_ko-kr_26300_9457.iso
-W=~/t70q/kit-test/${DIR:-full}
+W=~/woaq/kit-test/${DIR:-full}
 mkdir "$W" && cd "$W"
 truncate -s 16G stick.img
 L=$(sudo losetup -fP --show stick.img)

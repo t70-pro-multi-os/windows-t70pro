@@ -51,8 +51,14 @@ static VOID TestKeInitializeMutex(PRKMUTEX,ULONG);
 static LONG TestKeReleaseMutex(PRKMUTEX,BOOLEAN);
 static LONG TestKeSetEvent(PRKEVENT,KPRIORITY,BOOLEAN);
 static NTSTATUS TestKeWaitForSingleObject(PVOID,KWAIT_REASON,KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
+static NTSTATUS TestKeWaitForMultipleObjects(ULONG,PVOID *,WAIT_TYPE,KWAIT_REASON,
+                                              KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER,PKWAIT_BLOCK);
 static NTSTATUS TestKeDelayExecutionThread(KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
+static PEX_TIMER TestExAllocateTimer(PEXT_CALLBACK,PVOID,ULONG);
+static BOOLEAN TestExSetTimer(PEX_TIMER,LONGLONG,LONGLONG,PEXT_SET_PARAMETERS);
+static BOOLEAN TestExDeleteTimer(PEX_TIMER,BOOLEAN,BOOLEAN,PEXT_DELETE_PARAMETERS);
 static ULONGLONG TestKeQueryInterruptTime(VOID);
+static ULONGLONG TestKeQueryInterruptTimePrecise(PULONG64);
 static VOID TestIoCompleteRequest(PIRP,CCHAR);
 static VOID TestIoMarkIrpPending(PIRP);
 static POWER_STATE TestPoSetPowerState(PDEVICE_OBJECT,POWER_STATE_TYPE,POWER_STATE);
@@ -98,6 +104,7 @@ static BOOLEAN TestRtlEqualUnicodeString(PCUNICODE_STRING,PCUNICODE_STRING,BOOLE
 #undef KeReleaseMutex
 #undef KeSetEvent
 #undef KeWaitForSingleObject
+#undef KeWaitForMultipleObjects
 #undef KeDelayExecutionThread
 #undef KeQueryInterruptTime
 #undef IoCompleteRequest
@@ -143,8 +150,17 @@ static BOOLEAN TestRtlEqualUnicodeString(PCUNICODE_STRING,PCUNICODE_STRING,BOOLE
 #define KeReleaseMutex TestKeReleaseMutex
 #define KeSetEvent TestKeSetEvent
 #define KeWaitForSingleObject TestKeWaitForSingleObject
+#define KeWaitForMultipleObjects TestKeWaitForMultipleObjects
 #define KeDelayExecutionThread TestKeDelayExecutionThread
+#undef ExAllocateTimer
+#undef ExSetTimer
+#undef ExDeleteTimer
+#define ExAllocateTimer TestExAllocateTimer
+#define ExSetTimer TestExSetTimer
+#define ExDeleteTimer TestExDeleteTimer
 #define KeQueryInterruptTime TestKeQueryInterruptTime
+#undef KeQueryInterruptTimePrecise
+#define KeQueryInterruptTimePrecise TestKeQueryInterruptTimePrecise
 #define IoCompleteRequest TestIoCompleteRequest
 #define IoMarkIrpPending TestIoMarkIrpPending
 #define PoSetPowerState TestPoSetPowerState
@@ -159,9 +175,15 @@ static ULONG PrmCallCount,PrmPrepareCount,PrmReleaseCount,PrmRestoreCount;
 static ULONG PrmGetCount,PrmLockCount,PrmQueryHandlerCount,PrmUnlockCount,PrmUpdateCount;
 static LONG PrmModuleLockDepth;
 static ULONG WorkQueued,WorkFreed,CompleteCount,RemoveAcquires,RemoveReleases;
-static ULONG TraceCount,Trace[64],MalformedMiniResponse;
+static ULONG TraceCount,Trace[512],MalformedMiniResponse;
+#define TRACE_PUSH(Event) do { if(TraceCount<RTL_NUMBER_OF(Trace)) Trace[TraceCount++]=(Event); } while(0)
 static LONG CurrentIrql=PASSIVE_LEVEL;
 static ULONGLONG FakeTime=1;
+static UCHAR TimerToken;
+static PEXT_CALLBACK TimerCallback;
+static PVOID TimerContext;
+static ULONG TimersAllocated,TimersDeleted,TimerSets,Delays;
+static BOOLEAN TimerAllocFail;
 static NTSTATUS LowerPowerStatus=STATUS_SUCCESS,LowerPowerReturnStatus=STATUS_SUCCESS;
 static NTSTATUS PrmApiFailure=STATUS_SUCCESS,PrmLockFailure=STATUS_SUCCESS;
 static NTSTATUS PrmQueryFailure=STATUS_SUCCESS,PrmInvokeFailure=STATUS_SUCCESS,PrmUnlockFailure=STATUS_SUCCESS;
@@ -172,6 +194,14 @@ static NTSTATUS PrmReenterStatus=STATUS_SUCCESS;
 static BOOLEAN MiniPending,MiniOperationAccepted,MiniPendingLiveResume,MiniHceLive,PrmPending,MiniTimeoutStop;
 static ULONG PrmState=MtkUfsPowerActive,PrmPendingOperation;
 static ULONGLONG PrmGeneration=1;
+/* Busy replies before the handler runs: firmware power lock or broker job. */
+static ULONG PrmBusyReplies; static BOOLEAN PrmBusyForever;
+/* PRM answers that did not run, PrmRefuseStatus (the PRM interface closed,
+   or another caller in the module), before a call reaches the model
+   (MAXULONG: always); refused calls are not counted, run or traced. */
+static ULONG PrmRefuseGet,PrmRefuseLock,PrmRefuseQuery,PrmRefuseInvoke,PrmRefuseUnlock,PrmRefusals;
+static NTSTATUS PrmRefuseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+static LONGLONG LastDelay;
 static ULONG MiniState=MtkUfsMiniPowerActive,MiniFlags;
 static ULONGLONG MiniGeneration=1;
 static USHORT MiniPendingOperation;
@@ -187,7 +217,11 @@ static BOOLEAN UsageModifyLowerFlags,UsageSawLastRemovalPageable;
 static ULONG UsageForwardCount;
 static ULONG IoctlFrees,IoctlCancels,FilterReferences,LowerReferences;
 static BOOLEAN IoctlDispatched,MiniportLockHeld;
+static BOOLEAN RemoveWhileWaiting,CompleteOnCancel,SlowMiniport;
 static NTSTATUS IoctlRegistrationStatus;
+static PIRP WaitWakeIrp;
+static PIO_COMPLETION_ROUTINE WaitWakeCompletion;
+static PVOID WaitWakeContext;
 static PIRP WorkerIrp;
 static BOOLEAN WorkerCompleted;
 static ULONG MalformedMiniInformation;
@@ -208,6 +242,7 @@ static VOID ResetModel(VOID) {
   /* Test-only isolation; production has no PRM session reset or unlock path. */
   RtlZeroMemory(&mInterface,sizeof(mInterface));
   mClientState=MtkUfsPrmClientUninitialized;
+  mLockKept=FALSE;
   InterlockedExchange(&mClientBusy,0);
   RtlZeroMemory(&FilterDevice,sizeof(FilterDevice));
   RtlZeroMemory(&PhysicalDevice,sizeof(PhysicalDevice));
@@ -232,7 +267,9 @@ static VOID ResetModel(VOID) {
   PrmReenterStatus=STATUS_SUCCESS; WorkPending=FALSE; Deleted=FALSE; Detached=FALSE;
   MiniPending=FALSE; MiniOperationAccepted=FALSE; MiniPendingLiveResume=FALSE; MiniHceLive=TRUE;
   MiniPendingOperation=0; PrmPending=FALSE; PrmPendingOperation=MAXULONG;
-  PrmState=MtkUfsPowerActive; PrmGeneration=1;
+  PrmState=MtkUfsPowerActive; PrmGeneration=1; PrmBusyReplies=0; PrmBusyForever=FALSE;
+  PrmRefuseGet=PrmRefuseLock=PrmRefuseQuery=PrmRefuseInvoke=PrmRefuseUnlock=PrmRefusals=0; LastDelay=0;
+  PrmRefuseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
   MiniState=MtkUfsMiniPowerActive; MiniFlags=0; MiniGeneration=1;
   MiniCallCount=MiniPrepareCount=MiniStopCount=MiniRestartCount=MiniNopCount=MiniLiveResumeCount=0;
   PrmCallCount=PrmPrepareCount=PrmReleaseCount=PrmRestoreCount=0;
@@ -245,7 +282,9 @@ static VOID ResetModel(VOID) {
   IoctlOwned=IoctlDone=IoctlTimeout=IoctlCompletionDelayed=RemoveForwarded=RemovePending=FALSE;
   IoctlFrees=IoctlCancels=FilterReferences=LowerReferences=0;
   IoctlDispatched=MiniportLockHeld=FALSE;
+  RemoveWhileWaiting=CompleteOnCancel=SlowMiniport=FALSE;
   IoctlRegistrationStatus=STATUS_SUCCESS;
+  WaitWakeIrp=NULL; WaitWakeCompletion=NULL; WaitWakeContext=NULL;
   WorkerIrp=NULL; WorkerCompleted=FALSE;
   MalformedMiniInformation=0;
   MockPoolState=0; PoolAllocationFails=WorkItemAllocationFails=FALSE; HardwareIdValid=TRUE;
@@ -289,6 +328,20 @@ static NTSTATUS PowerIrp(PDEVICE_OBJECT Device,DEVICE_POWER_STATE Target) {
   Status=MtkUfsPowerDispatch(Device,&Irp);
   if(Status==STATUS_PENDING) RunQueuedWork();
   return Status==STATUS_PENDING?Irp.IoStatus.Status:Status;
+}
+
+static VOID SystemIrp(SYSTEM_POWER_STATE Target) {
+  IRP Irp; IO_STACK_LOCATION Stack;
+  InitIrp(&Irp,&Stack,IRP_MJ_POWER,IRP_MN_SET_POWER);
+  Stack.Parameters.Power.Type=SystemPowerState;
+  Stack.Parameters.Power.State.SystemState=Target;
+  CHECK(MtkUfsPowerDispatch(&FilterDevice,&Irp)==STATUS_SUCCESS && !WorkPending);
+}
+
+static ULONG TraceIndex(ULONG From,ULONG Event) {
+  ULONG I;
+  for(I=From;I<TraceCount;I++) if(Trace[I]==Event) return I;
+  return MAXULONG;
 }
 
 static VOID TestPrmClient(VOID) {
@@ -346,22 +399,23 @@ static VOID TestPrmClient(VOID) {
 
   Status=MtkUfsPrmInvoke(&Request);
   CHECK(Status==STATUS_SUCCESS && Request.Result==MtkUfsPowerSuccess && Request.State==PrmState);
-  CHECK(PrmCallCount==1 && PrmGetCount==11 && PrmLockCount==8 &&
-        PrmQueryHandlerCount==5 && PrmUnlockCount==4 && PrmModuleLockDepth==1);
-  CHECK(TestPrmTryUpdate()==STATUS_DEVICE_BUSY && PrmUpdateCount==3);
+  CHECK(PrmCallCount==1 && PrmGetCount==4 && PrmLockCount==8 &&
+        PrmQueryHandlerCount==5 && PrmUnlockCount==5 && PrmModuleLockDepth==0);
+  CHECK(TestPrmTryUpdate()==STATUS_SUCCESS && PrmUpdateCount==3);
 
   RtlZeroMemory(&Request,sizeof(Request));
   Request.Size=sizeof(Request); Request.Version=MTK_UFS_POWER_VERSION;
   Request.Operation=MtkUfsPowerQuery;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && PrmCallCount==2 &&
-        PrmGetCount==11 && PrmLockCount==8 && PrmQueryHandlerCount==5 &&
-        PrmUnlockCount==4 && PrmModuleLockDepth==1);
+        PrmGetCount==4 && PrmLockCount==9 && PrmQueryHandlerCount==6 &&
+        PrmUnlockCount==6 && PrmModuleLockDepth==0);
   RtlZeroMemory(&Request,sizeof(Request));
   Request.Size=sizeof(Request); Request.Version=MTK_UFS_POWER_VERSION;
   Request.Operation=MtkUfsPowerQuery;
   PrmReenter=TRUE;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && PrmReenterStatus==STATUS_DEVICE_BUSY &&
-        PrmCallCount==3 && PrmLockCount==8 && PrmQueryHandlerCount==5 && PrmUnlockCount==4);
+        PrmCallCount==3 && PrmLockCount==10 && PrmQueryHandlerCount==7 && PrmUnlockCount==7 &&
+        PrmModuleLockDepth==0);
 }
 
 static VOID TestPrmUnlockFailureQuarantine(NTSTATUS UnlockFailure,NTSTATUS ExpectedStatus) {
@@ -396,15 +450,15 @@ static VOID TestPrmInvokeQuarantine(NTSTATUS InjectedStatus,BOOLEAN EfiFailure) 
   ExpectedStatus=NT_SUCCESS(InjectedStatus)?STATUS_UNSUCCESSFUL:InjectedStatus;
   CHECK(MtkUfsPrmInvoke(&Request)==ExpectedStatus &&
         PrmPending && PrmState==MtkUfsPowerStopPreparing && PrmGeneration>1 &&
-        mClientState==MtkUfsPrmClientQuarantined && PrmModuleLockDepth==1 &&
-        PrmLockCount==1 && PrmQueryHandlerCount==1 && PrmUnlockCount==0);
+        mClientState==MtkUfsPrmClientQuarantined && PrmModuleLockDepth==0 &&
+        PrmLockCount==1 && PrmQueryHandlerCount==1 && PrmUnlockCount==1);
   Gets=PrmGetCount; Locks=PrmLockCount; Queries=PrmQueryHandlerCount;
   Invokes=PrmCallCount; Unlocks=PrmUnlockCount;
   PrmInvokeFailure=STATUS_SUCCESS; PrmEfiFailure=FALSE;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_NOT_READY &&
         PrmGetCount==Gets && PrmLockCount==Locks && PrmQueryHandlerCount==Queries &&
         PrmCallCount==Invokes && PrmUnlockCount==Unlocks &&
-        TestPrmTryUpdate()==STATUS_DEVICE_BUSY);
+        TestPrmTryUpdate()==STATUS_SUCCESS);
 }
 
 static VOID TestPowerTransitions(VOID) {
@@ -417,8 +471,9 @@ static VOID TestPowerTransitions(VOID) {
   CHECK(Device->PowerState==PowerDeviceD3 && !Device->PowerFaulted &&
         MiniState==MtkUfsMiniPowerHostStopped && MiniFlags==MTK_UFS_POWER_DEVICE_DOWN_ACKED &&
         PrmState==MtkUfsPowerReleased && !MiniHceLive);
-  CHECK(PrmLockCount==1 && PrmQueryHandlerCount==1 && PrmUnlockCount==0 &&
-        PrmModuleLockDepth==1 && TestPrmTryUpdate()==STATUS_DEVICE_BUSY);
+  CHECK(PrmLockCount==PrmCallCount && PrmQueryHandlerCount==PrmCallCount &&
+        PrmUnlockCount==PrmCallCount && PrmModuleLockDepth==0 &&
+        TestPrmTryUpdate()==STATUS_SUCCESS);
   CHECK(WorkQueued==1 && WorkFreed==0 && !Device->PowerWorkActive &&
         RemoveAcquires==3 && RemoveReleases==3 && CompleteCount==3);
   for(I=0;I<TraceCount;I++) {
@@ -432,12 +487,113 @@ static VOID TestPowerTransitions(VOID) {
   CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_SUCCESS);
   CHECK(Device->PowerState==PowerDeviceD0 && !Device->PowerFaulted &&
         MiniState==MtkUfsMiniPowerActive && MiniFlags==0 && PrmState==MtkUfsPowerActive && MiniHceLive);
-  CHECK(PrmLockCount==1 && PrmQueryHandlerCount==1 && PrmUnlockCount==0 &&
-        PrmModuleLockDepth==1 && TestPrmTryUpdate()==STATUS_DEVICE_BUSY);
+  CHECK(PrmLockCount==PrmCallCount && PrmQueryHandlerCount==PrmCallCount &&
+        PrmUnlockCount==PrmCallCount && PrmModuleLockDepth==0 &&
+        TestPrmTryUpdate()==STATUS_SUCCESS);
   CHECK(WorkQueued==2 && WorkFreed==0 && !Device->PowerWorkActive &&
         RemoveAcquires==4 && RemoveReleases==4 && CompleteCount==4);
   CHECK(MiniPrepareCount==1 && MiniStopCount==1 && MiniRestartCount==1 && MiniNopCount==1 &&
         PrmPrepareCount==1 && PrmReleaseCount==1 && PrmRestoreCount==1);
+}
+
+/* The cold bring-up after a hibernation D3: storport goes to D0 first, then
+   PRM Hibernate8 entry, StopHost, PRM Restore and a cold RestartHost. */
+static VOID CheckColdD0(ULONG From) {
+  ULONG Lower=TraceIndex(From,TRACE_LOWER_POWER),Prepare=TraceIndex(From,TRACE_PRM_PREPARE);
+  ULONG Stop=TraceIndex(From,TRACE_MINI_STOP),Restore=TraceIndex(From,TRACE_PRM_RESTORE);
+  ULONG Restart=TraceIndex(From,TRACE_MINI_RESTART);
+  CHECK(Lower<Prepare && Prepare<Stop && Stop<Restore && Restore<Restart && Restart!=MAXULONG &&
+        TraceIndex(From,TRACE_PRM_RELEASE)==MAXULONG);
+  CHECK(MiniState==MtkUfsMiniPowerActive && !MiniFlags && PrmState==MtkUfsPowerActive && MiniHceLive &&
+        MiniNopCount==1 && !MiniLiveResumeCount);
+}
+
+static VOID TestHibernation(VOID) {
+  MTK_UFS_POWER_DEVICE *Device;
+  ULONG I,From;
+  /* S4 (hibernation or Fast Startup): PrepareDevice only, so the host stays
+   * powered for the dump copy. */
+  for(I=0;I<2;I++) {
+    ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+    SystemIrp(PowerSystemHibernate); From=TraceCount;
+    CHECK(Device->SystemHibernation && !MiniCallCount && !PrmCallCount);
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(Device->PowerState==PowerDeviceD3 && Device->HibernateD3 && !Device->PowerFaulted &&
+          MiniState==MtkUfsMiniPowerDevicePrepared && MiniFlags==MTK_UFS_POWER_DEVICE_DOWN_ACKED &&
+          PrmState==MtkUfsPowerActive && MiniHceLive && MiniPrepareCount==1 && !MiniStopCount &&
+          !PrmPrepareCount && !PrmReleaseCount && !PrmRestoreCount);
+    CHECK(TraceIndex(From,TRACE_MINI_PREPARE)<TraceIndex(From,TRACE_LOWER_POWER) &&
+          TraceIndex(From,TRACE_LOWER_POWER)!=MAXULONG);
+    /* I==0: a resume. Firmware booted again: a live host and a Dormant PRM
+     * handler at its first generation. I==1: the hibernation was abandoned
+     * with everything as this D3 left it. */
+    if(!I) { PrmState=MtkUfsPowerDormant; PrmGeneration=1; }
+    SystemIrp(PowerSystemWorking);
+    CHECK(!Device->SystemHibernation);
+    From=TraceCount;
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_SUCCESS);
+    CHECK(Device->PowerState==PowerDeviceD0 && !Device->HibernateD3 && !Device->PowerFaulted);
+    CheckColdD0(From);
+    CHECK(MiniStopCount==1 && PrmPrepareCount==1 && PrmRestoreCount==1 && MiniRestartCount==1 &&
+          !PrmReleaseCount && PrmLockCount==PrmUnlockCount && PrmModuleLockDepth==0);
+    /* The next D3 in S0 is a full one again. */
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(Device->PowerState==PowerDeviceD3 && !Device->HibernateD3 &&
+          MiniState==MtkUfsMiniPowerHostStopped && PrmState==MtkUfsPowerReleased && PrmReleaseCount==1);
+  }
+  /* S5 and every other system state keep the full D3, and S0 after an S4
+   * that never reached D3 does too. */
+  for(I=0;I<3;I++) {
+    static const SYSTEM_POWER_STATE States[3]={PowerSystemShutdown,PowerSystemSleeping3,PowerSystemWorking};
+    ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+    if(I==2) SystemIrp(PowerSystemHibernate);
+    SystemIrp(States[I]);
+    CHECK(!Device->SystemHibernation);
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(Device->PowerState==PowerDeviceD3 && !Device->HibernateD3 &&
+          MiniState==MtkUfsMiniPowerHostStopped && PrmState==MtkUfsPowerReleased &&
+          MiniStopCount==1 && PrmPrepareCount==1 && PrmReleaseCount==1);
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_SUCCESS);
+    CHECK(Device->PowerState==PowerDeviceD0 && MiniState==MtkUfsMiniPowerActive &&
+          PrmState==MtkUfsPowerActive && PrmRestoreCount==1 && PrmPrepareCount==1);
+  }
+  /* Storport refuses the S4 D3: the host comes back through the same cold
+   * path and stays in D0. */
+  ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+  SystemIrp(PowerSystemHibernate); From=TraceCount; LowerPowerStatus=STATUS_UNSUCCESSFUL;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_UNSUCCESSFUL);
+  CHECK(Device->PowerState==PowerDeviceD0 && !Device->HibernateD3 && !Device->PowerFaulted);
+  CheckColdD0(From);
+  /* PrepareDevice refused: still Active, nothing else asked, not faulted. */
+  ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+  SystemIrp(PowerSystemHibernate); From=TraceCount; MiniState=MtkUfsMiniPowerDevicePrepared;
+  MiniFlags=MTK_UFS_POWER_DEVICE_DOWN_ACKED;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_INVALID_DEVICE_STATE);
+  CHECK(Device->PowerState==PowerDeviceD0 && !Device->HibernateD3 && !Device->PowerFaulted &&
+        !PrmCallCount && TraceIndex(From,TRACE_LOWER_POWER)==MAXULONG);
+  /* A resume onto a host firmware left off: the PRM query finds it not
+   * live, nothing is written and the D0 fails without a second try. */
+  ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+  SystemIrp(PowerSystemHibernate);
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+  PrmState=MtkUfsPowerDormant; PrmGeneration=1; MiniHceLive=FALSE;
+  SystemIrp(PowerSystemWorking);
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_INVALID_DEVICE_STATE);
+  CHECK(Device->PowerFaulted && Device->PowerState==PowerDeviceD3 && !PrmPrepareCount &&
+        !MiniStopCount && !PrmRestoreCount && !MiniRestartCount);
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_DEVICE_NOT_READY);
+  /* The cold bring-up stopping halfway faults, with every later step left out. */
+  for(I=0;I<3;I++) {
+    static const ULONG Fail[3]={MtkUfsPowerPrepareStop,MtkUfsMiniPowerStopHost,MtkUfsPowerRestore};
+    ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+    SystemIrp(PowerSystemHibernate);
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+    SystemIrp(PowerSystemWorking);
+    if(I==1) MiniFailureOperation=Fail[I]; else PrmFailureOperation=Fail[I];
+    CHECK(!NT_SUCCESS(PowerIrp(&FilterDevice,PowerDeviceD0)));
+    CHECK(Device->PowerFaulted && Device->PowerState==PowerDeviceD3 && !MiniRestartCount &&
+          (I<1 || PrmPrepareCount==1) && (I<2 || MiniStopCount==1) && !PrmRestoreCount);
+  }
 }
 
 static VOID TestFailureBoundaries(VOID) {
@@ -461,14 +617,14 @@ static VOID TestFailureBoundaries(VOID) {
   CHECK(!Device->PowerFaulted && MiniState==MtkUfsMiniPowerActive && PrmState==MtkUfsPowerActive &&
         MiniStopCount==0 && MiniRestartCount==1 && MiniLiveResumeCount==1 &&
         MiniNopCount==0 && MiniHceLive && MiniOperationAccepted);
-  CHECK(mClientState==MtkUfsPrmClientPinned && PrmModuleLockDepth==1 &&
-        PrmUnlockCount==0 && TestPrmTryUpdate()==STATUS_DEVICE_BUSY);
+  CHECK(mClientState==MtkUfsPrmClientReady && PrmModuleLockDepth==0 &&
+        PrmLockCount==PrmUnlockCount && TestPrmTryUpdate()==STATUS_SUCCESS);
 
   ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
   MiniFailureOperation=MtkUfsMiniPowerStopHost;
   CHECK(!NT_SUCCESS(PowerIrp(&FilterDevice,PowerDeviceD3)));
   CHECK(Device->PowerFaulted && MiniState==MtkUfsMiniPowerFault && PrmState==MtkUfsPowerStopPrepared);
-  CHECK(mClientState==MtkUfsPrmClientPinned && PrmModuleLockDepth==1 && PrmUnlockCount==0);
+  CHECK(mClientState==MtkUfsPrmClientReady && PrmModuleLockDepth==0 && PrmLockCount==PrmUnlockCount);
 
   ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
   MiniTimeoutStop=TRUE;
@@ -489,6 +645,149 @@ static VOID TestFailureBoundaries(VOID) {
     CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_DEVICE_NOT_READY && !MiniRestartCount &&
           MiniCallCount==Calls && MiniGeneration==Generation);
   }
+}
+
+/* A Busy reply means the PRM handler refused the request without running it.
+   Short refusals are asked again; a persistent one still fails, unchanged. */
+static VOID TestPrmBusyRetried(VOID) {
+  MTK_UFS_POWER_DEVICE *Device;
+  AddFilter(); Device=FilterDevice.DeviceExtension;
+  PrmBusyReplies=3;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(Device->PowerState==PowerDeviceD3 && !Device->PowerFaulted &&
+        PrmState==MtkUfsPowerReleased && !PrmBusyReplies &&
+        PrmPrepareCount==1 && PrmReleaseCount==1);
+  PrmBusyReplies=2;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_SUCCESS);
+  CHECK(Device->PowerState==PowerDeviceD0 && !Device->PowerFaulted &&
+        PrmState==MtkUfsPowerActive && MiniHceLive && !PrmBusyReplies && PrmRestoreCount==1);
+
+  ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+  PrmBusyForever=TRUE;
+  {
+    ULONGLONG Before=FakeTime;
+    CHECK(!NT_SUCCESS(PowerIrp(&FilterDevice,PowerDeviceD3)));
+    CHECK(FakeTime-Before>=UFS_POWER_BUSY_RETRY_100NS &&
+          FakeTime-Before<UFS_POWER_BUSY_RETRY_100NS*4);
+  }
+  CHECK(!Device->PowerFaulted && Device->PowerState==PowerDeviceD0 &&
+        PrmState==MtkUfsPowerActive && MiniState==MtkUfsMiniPowerActive && !PrmPrepareCount);
+}
+
+/* STATUS_PRM_INTERFACE_INACCESSIBLE (the PRM interface not open, during
+   boot until after IoInitSystem) and STATUS_PRM_CONCURRENT_OPERATION
+   (another caller inside the module) mean the call did not run: not ready,
+   or 1 ms pauses at PASSIVE_LEVEL for up to 50 ms and then busy. Neither
+   quarantines the client; nothing waits for the interface to open. */
+static VOID PrmQueryRequest(MTK_UFS_POWER_REQUEST *Request) {
+  RtlZeroMemory(Request,sizeof(*Request));
+  Request->Size=sizeof(*Request); Request->Version=MTK_UFS_POWER_VERSION;
+  Request->Operation=MtkUfsPowerQuery;
+}
+static VOID TestPrmNotRun(VOID) {
+  MTK_UFS_POWER_REQUEST Request;
+  MTK_UFS_POWER_DEVICE *Device;
+  ULONGLONG Since=MAXULONGLONG,Before;
+
+  /* The interface closed: LockModule not run, not ready at once. */
+  PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  PrmRefuseLock=1;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_NOT_READY && mClientState==MtkUfsPrmClientReady &&
+        PrmModuleLockDepth==0 && !mLockKept && !Delays && FakeTime==Before && PrmGetCount==1 && !PrmCallCount);
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && mClientState==MtkUfsPrmClientReady &&
+        Request.Result==MtkUfsPowerSuccess && PrmCallCount==1 && PrmModuleLockDepth==0 &&
+        PrmLockCount==1 && PrmUnlockCount==1);
+  /* ExGetPrmInterface: the same. */
+  ResetModel(); PrmQueryRequest(&Request);
+  PrmRefuseGet=1;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_NOT_READY && mClientState==MtkUfsPrmClientUninitialized &&
+        !PrmLockCount);
+  /* QueryHandler not run: unlocks cleanly on exit; next request locks and succeeds. */
+  ResetModel(); PrmQueryRequest(&Request);
+  PrmRefuseQuery=1;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_NOT_READY && mClientState==MtkUfsPrmClientReady &&
+        PrmModuleLockDepth==0 && !mLockKept && PrmLockCount==1 && PrmUnlockCount==1 && !PrmCallCount);
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && mClientState==MtkUfsPrmClientReady &&
+        PrmGetCount==1 && PrmLockCount==2 && PrmQueryHandlerCount==1 && PrmCallCount==1 &&
+        PrmUnlockCount==2 && PrmModuleLockDepth==0);
+  /* The invocation not run: no quarantine, module unlocked cleanly. */
+  ResetModel(); PrmQueryRequest(&Request);
+  PrmRefuseInvoke=1;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_NOT_READY && mClientState==MtkUfsPrmClientReady &&
+        PrmModuleLockDepth==0 && PrmUnlockCount==1 && !PrmCallCount &&
+        Request.Operation==MtkUfsPowerQuery && !Request.Generation);
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && PrmCallCount==1 &&
+        Request.Result==MtkUfsPowerSuccess && PrmModuleLockDepth==0);
+  /* An unlock not run after a failed query: lock kept and reused by next call, not quarantined. */
+  ResetModel(); PrmQueryRequest(&Request);
+  PrmQueryFailure=STATUS_TIMEOUT; PrmRefuseUnlock=1;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_UNSUCCESSFUL && mClientState==MtkUfsPrmClientReady &&
+        PrmModuleLockDepth==1 && mLockKept && !PrmUnlockCount);
+  PrmQueryFailure=STATUS_SUCCESS;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && mClientState==MtkUfsPrmClientReady &&
+        PrmLockCount==1 && PrmQueryHandlerCount==2 && PrmUnlockCount==1 &&
+        PrmModuleLockDepth==0 && !mLockKept);
+
+  /* Contention (STATUS_PRM_CONCURRENT_OPERATION): 1 ms pauses, then on and unlocked. */
+  ResetModel(); PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
+  PrmRefuseLock=PrmRefuseQuery=PrmRefuseInvoke=PrmRefuseUnlock=2;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && Request.Result==MtkUfsPowerSuccess &&
+        Request.State==PrmState && mClientState==MtkUfsPrmClientReady && PrmCallCount==1 &&
+        PrmModuleLockDepth==0 && !mLockKept);
+  CHECK(Delays==8 && LastDelay==-MTK_UFS_PRM_CONTENDED_PAUSE_100NS &&
+        FakeTime-Before==8*MTK_UFS_PRM_CONTENDED_PAUSE_100NS);
+  /* Contention (STATUS_PRM_MODULE_ALREADY_LOCKED from sibling driver): 1 ms pauses, then succeeds. */
+  ResetModel(); PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  PrmRefuseStatus=STATUS_PRM_MODULE_ALREADY_LOCKED; PrmRefuseLock=3;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && Request.Result==MtkUfsPowerSuccess &&
+        Delays==3 && PrmModuleLockDepth==0 && PrmLockCount==1 && PrmUnlockCount==1 &&
+        FakeTime-Before==3*MTK_UFS_PRM_CONTENDED_PAUSE_100NS);
+  /* Persistent STATUS_PRM_MODULE_ALREADY_LOCKED: up to 50 ms, then busy, nothing pinned. */
+  ResetModel(); PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  PrmRefuseStatus=STATUS_PRM_MODULE_ALREADY_LOCKED; PrmRefuseLock=MAXULONG;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_BUSY && mClientState==MtkUfsPrmClientReady &&
+        PrmModuleLockDepth==0 && Delays==50 && PrmRefusals==51 &&
+        FakeTime-Before==MTK_UFS_PRM_CONTENDED_LIMIT_100NS);
+  /* For up to 50 ms on CONCURRENT_OPERATION, then busy: nothing pinned or quarantined. */
+  ResetModel(); PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
+  PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION; PrmRefuseLock=MAXULONG;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_BUSY && mClientState==MtkUfsPrmClientReady &&
+        PrmModuleLockDepth==0 && Delays==50 && PrmRefusals==51 &&
+        FakeTime-Before==MTK_UFS_PRM_CONTENDED_LIMIT_100NS);
+  ResetModel(); PrmQueryRequest(&Request);
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && PrmModuleLockDepth==0);
+  PrmQueryRequest(&Request);
+  PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION; PrmRefuseInvoke=MAXULONG; Delays=0;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_BUSY && mClientState==MtkUfsPrmClientReady &&
+        PrmModuleLockDepth==0 && Delays==50 && PrmCallCount==1 && Request.Operation==MtkUfsPowerQuery);
+  PrmRefuseInvoke=0; PrmQueryRequest(&Request);
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && PrmCallCount==2 && PrmModuleLockDepth==0);
+
+  /* A D3 whose first PRM call finds the interface closed fails without a
+     power fault; the next D3 goes through. */
+  ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension; Delays=0;
+  PrmRefuseLock=1;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_DEVICE_NOT_READY);
+  CHECK(Device->PowerState==PowerDeviceD0 && !Device->PowerFaulted && PrmState==MtkUfsPowerActive &&
+        mClientState==MtkUfsPrmClientReady && PrmModuleLockDepth==0 && !Delays);
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(Device->PowerState==PowerDeviceD3 && !Device->PowerFaulted && PrmState==MtkUfsPowerReleased &&
+        PrmModuleLockDepth==0);
+
+  /* No pause above PASSIVE_LEVEL, after 50 ms or for another status. */
+  ResetModel(); Delays=0;
+  CurrentIrql=APC_LEVEL;
+  CHECK(!MtkUfsPrmContended(STATUS_PRM_CONCURRENT_OPERATION,&Since) && Since==MAXULONGLONG);
+  CHECK(!MtkUfsPrmContended(STATUS_PRM_MODULE_ALREADY_LOCKED,&Since) && Since==MAXULONGLONG);
+  CurrentIrql=PASSIVE_LEVEL;
+  CHECK(!MtkUfsPrmContended(STATUS_PRM_INTERFACE_INACCESSIBLE,&Since) &&
+        !MtkUfsPrmContended(STATUS_DEVICE_BUSY,&Since) && !MtkUfsPrmContended(STATUS_SUCCESS,&Since));
+  FakeTime=MTK_UFS_PRM_CONTENDED_LIMIT_100NS+1; Since=1;
+  CHECK(!MtkUfsPrmContended(STATUS_PRM_CONCURRENT_OPERATION,&Since) && !Delays);
+  CHECK(!MtkUfsPrmContended(STATUS_PRM_MODULE_ALREADY_LOCKED,&Since) && !Delays);
+  PrmQueryRequest(&Request); PrmLockFailure=STATUS_DEVICE_BUSY;
+  CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_BUSY && PrmLockCount==1 && !Delays);
 }
 
 static VOID TestPowerWorkAdmission(VOID) {
@@ -539,7 +838,7 @@ static VOID TestMalformedEndpointReplies(VOID) {
     Request.Size=sizeof(Request); Request.Version=MTK_UFS_POWER_VERSION;
     Request.Operation=MtkUfsMiniPowerQuery;
     MalformedMiniResponse=Mode;
-    CHECK(MtkUfsMiniportCall(Device,&Request)==STATUS_DATA_ERROR && MalformedMiniResponse==0);
+    CHECK(MtkUfsMiniportCall(Device,&Request,FakeTime)==STATUS_DATA_ERROR && MalformedMiniResponse==0);
   }
   RtlZeroMemory(&Request,sizeof(Request));
   Request.Size=sizeof(Request); Request.Version=MTK_UFS_POWER_VERSION;
@@ -550,7 +849,7 @@ static VOID TestMalformedEndpointReplies(VOID) {
   Request.Size=sizeof(Request); Request.Version=MTK_UFS_POWER_VERSION;
   Request.Operation=MtkUfsMiniPowerQuery;
   MalformedMiniInformation=1;
-  CHECK(MtkUfsMiniportCall(Device,&Request)==STATUS_DATA_ERROR && !MalformedMiniInformation);
+  CHECK(MtkUfsMiniportCall(Device,&Request,FakeTime)==STATUS_DATA_ERROR && !MalformedMiniInformation);
   IoctlReturnStatus=STATUS_TIMEOUT;
   CHECK(MtkUfsMiniQuery(Device,&Request)==STATUS_UNSUCCESSFUL && IoctlReturnStatus==STATUS_SUCCESS);
   IoctlCompletionStatus=STATUS_TIMEOUT;
@@ -561,7 +860,7 @@ static VOID TestMalformedEndpointReplies(VOID) {
   ULONG PreviousFrees=IoctlFrees;
   IoctlReturnStatus=STATUS_PENDING; IoctlTimeout=TRUE;
   CHECK(MtkUfsMiniQuery(Device,&Request)==STATUS_IO_TIMEOUT &&
-        IoctlCancels==1 && IoctlFrees==PreviousFrees+1 && !IoctlOwned);
+        !IoctlCancels && IoctlFrees==PreviousFrees+1 && !IoctlOwned);
   PreviousFrees=IoctlFrees;
   ULONG PreviousCalls=MiniCallCount;
   IoctlRegistrationStatus=STATUS_INSUFFICIENT_RESOURCES;
@@ -570,6 +869,36 @@ static VOID TestMalformedEndpointReplies(VOID) {
         !IoctlOwned && !FilterReferences && !LowerReferences);
   IoctlRegistrationStatus=STATUS_SUCCESS;
   CHECK(MtkUfsMiniQuery(Device,&Request)==STATUS_SUCCESS && !IoctlOwned);
+}
+
+static VOID TestMiniportDeadline(VOID) {
+  MTK_UFS_POWER_REQUEST Request;
+  ResetModel(); AddFilter(); SlowMiniport=TRUE;
+  ULONGLONG Start=FakeTime;
+  CHECK(MtkUfsMiniOperation(FilterDevice.DeviceExtension,&Request,MtkUfsMiniPowerPrepareDevice,
+        MiniGeneration,MtkUfsMiniPowerDevicePrepared,MTK_UFS_POWER_DEVICE_DOWN_ACKED)==STATUS_IO_TIMEOUT);
+  CHECK(FakeTime-Start==UFS_POWER_OPERATION_TIMEOUT_100NS && MiniCallCount==2 &&
+        IoctlFrees==2 && !IoctlOwned && !FilterReferences && !LowerReferences);
+}
+
+static VOID TestRemoveDuringWait(VOID) {
+  for(ULONG Inline=0;Inline<=1;Inline++) {
+    IRP Remove; IO_STACK_LOCATION Stack;
+    ResetModel(); AddFilter();
+    IoctlReturnStatus=STATUS_PENDING; RemoveWhileWaiting=TRUE;
+    CompleteOnCancel=(BOOLEAN)Inline;
+    ULONGLONG Start=FakeTime;
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_DEVICE_REMOVED);
+    CHECK(FakeTime==Start && IoctlCancels==1 && IoctlFrees==Inline && !PrmCallCount &&
+          FilterReferences==1-Inline && LowerReferences==1-Inline);
+    InitIrp(&Remove,&Stack,IRP_MJ_PNP,IRP_MN_REMOVE_DEVICE);
+    CHECK(MtkUfsPowerDispatch(&FilterDevice,&Remove)==STATUS_SUCCESS && Detached && Deleted);
+    if(IoctlOwned) {
+      IoctlIrp.IoStatus.Status=STATUS_CANCELLED;
+      CompleteMiniportIrp();
+    }
+    CHECK(!IoctlOwned && IoctlFrees==1 && !FilterReferences && !LowerReferences);
+  }
 }
 
 static VOID TestLateMiniportTimeout(VOID) {
@@ -634,6 +963,9 @@ static VOID TestUsageNotificationPowerFlags(VOID) {
         UsageSawLastRemovalPageable);
 
   ResetModel();LowerDevice.Flags=DO_POWER_PAGABLE;AddFilter();Device=FilterDevice.DeviceExtension;
+  UsageCompletionStatus=STATUS_TIMEOUT;
+  CHECK(SendUsageNotification(DeviceUsageTypeDumpFile,TRUE)==STATUS_UNSUCCESSFUL);
+  CHECK(!Device->UsageCount[2] && (FilterDevice.Flags&DO_POWER_PAGABLE));
   UsageCompletionStatus=STATUS_UNSUCCESSFUL;UsageModifyLowerFlags=TRUE;
   CHECK(SendUsageNotification(DeviceUsageTypeDumpFile,TRUE)==STATUS_UNSUCCESSFUL);
   CHECK(Device->UsageCount[2]==0U && (FilterDevice.Flags&DO_POWER_PAGABLE) &&
@@ -660,6 +992,36 @@ static VOID TestUsageNotificationPowerFlags(VOID) {
   CHECK(UsageForwardCount==ForwardedBefore+1U && Device->UsageCount[0]==0U &&
         Device->UsageCount[1]==0U && Device->UsageCount[2]==0U);
   ResetModel();
+}
+
+/* The lower driver holds WAIT_WAKE until it receives REMOVE_DEVICE. */
+static VOID TestRemoveDrainsLower(VOID) {
+  IRP Wake,Remove;
+  IO_STACK_LOCATION WakeStack,RemoveStack;
+  ResetModel(); AddFilter();
+  InitIrp(&Wake,&WakeStack,IRP_MJ_POWER,IRP_MN_WAIT_WAKE);
+  CHECK(MtkUfsPowerDispatch(&FilterDevice,&Wake)==STATUS_PENDING);
+  CHECK(WaitWakeIrp==&Wake && RemoveAcquires==1 && !RemoveReleases);
+  InitIrp(&Remove,&RemoveStack,IRP_MJ_PNP,IRP_MN_REMOVE_DEVICE);
+  CHECK(MtkUfsPowerDispatch(&FilterDevice,&Remove)==STATUS_SUCCESS);
+  CHECK(!WaitWakeCompletion && RemoveForwarded && Detached && Deleted && !WaitWakeIrp &&
+        Wake.IoStatus.Status==STATUS_CANCELLED && RemoveAcquires==RemoveReleases);
+}
+
+static VOID TestRemoveQueuedPower(VOID) {
+  IRP Power,Remove;
+  IO_STACK_LOCATION PowerStack,RemoveStack;
+  ResetModel(); AddFilter();
+  InitIrp(&Power,&PowerStack,IRP_MJ_POWER,IRP_MN_SET_POWER);
+  PowerStack.Parameters.Power.Type=DevicePowerState;
+  PowerStack.Parameters.Power.State.DeviceState=PowerDeviceD3;
+  CHECK(MtkUfsPowerDispatch(&FilterDevice,&Power)==STATUS_PENDING && WorkPending);
+  WorkerIrp=&Power;
+  InitIrp(&Remove,&RemoveStack,IRP_MJ_PNP,IRP_MN_REMOVE_DEVICE);
+  CHECK(MtkUfsPowerDispatch(&FilterDevice,&Remove)==STATUS_SUCCESS);
+  CHECK(WorkerCompleted && Power.IoStatus.Status==STATUS_DEVICE_REMOVED &&
+        !TraceCount && WorkFreed==1 && !WorkPending && Detached && Deleted);
+  WorkerIrp=NULL;
 }
 
 static VOID TestPnpLifecycle(VOID) {
@@ -694,23 +1056,41 @@ static VOID TestPnpLifecycle(VOID) {
 
   ResetModel(); AddFilter();
   CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS &&
-        mClientState==MtkUfsPrmClientPinned && PrmModuleLockDepth==1 && PrmUnlockCount==0);
-  CHECK(TestPrmTryUpdate()==STATUS_DEVICE_BUSY);
+        mClientState==MtkUfsPrmClientReady && PrmModuleLockDepth==0 && PrmLockCount==PrmUnlockCount);
+  CHECK(TestPrmTryUpdate()==STATUS_SUCCESS);
   InitIrp(&Irp,&Stack,IRP_MJ_PNP,IRP_MN_SURPRISE_REMOVAL);
   Status=MtkUfsPowerDispatch(&FilterDevice,&Irp);
   CHECK(Status==STATUS_SUCCESS && ((MTK_UFS_POWER_DEVICE *)FilterDevice.DeviceExtension)->Removing &&
-        mClientState==MtkUfsPrmClientPinned && PrmModuleLockDepth==1 && PrmUnlockCount==0);
+        mClientState==MtkUfsPrmClientReady && PrmModuleLockDepth==0 && PrmLockCount==PrmUnlockCount);
+  InitIrp(&Irp,&Stack,IRP_MJ_CLEANUP,0);
+  CHECK(MtkUfsPowerDispatch(&FilterDevice,&Irp)==STATUS_SUCCESS);
+  InitIrp(&Irp,&Stack,IRP_MJ_CLOSE,0);
+  CHECK(MtkUfsPowerDispatch(&FilterDevice,&Irp)==STATUS_SUCCESS);
   InitIrp(&Irp,&Stack,IRP_MJ_PNP,IRP_MN_REMOVE_DEVICE);
   Status=MtkUfsPowerDispatch(&FilterDevice,&Irp);
-  CHECK(Status==STATUS_SUCCESS && Detached && Deleted && mClientState==MtkUfsPrmClientPinned &&
-        PrmModuleLockDepth==1 && PrmUnlockCount==0 && TestPrmTryUpdate()==STATUS_DEVICE_BUSY);
+  CHECK(Status==STATUS_SUCCESS && Detached && Deleted && mClientState==MtkUfsPrmClientReady &&
+        PrmModuleLockDepth==0 && PrmLockCount==PrmUnlockCount && TestPrmTryUpdate()==STATUS_SUCCESS);
 }
 
 ULONG TestMain(VOID) {
   MtkUfsPowerAssertionCount=0; Checks=0; FailureLine=0;
+  TestRemoveDrainsLower();
+  TestRemoveQueuedPower();
+  TestMiniportDeadline();
+  TestRemoveDuringWait();
   ResetModel(); TestPrmClient();
-  ResetModel(); TestPowerTransitions();
+  ResetModel(); TimersAllocated=TimersDeleted=TimerSets=Delays=0; TestPowerTransitions();
+  /* Every pause between power steps was a high-resolution 1 ms timer, each
+   * allocated timer was deleted, and the tick-rounded delay was not used. */
+  CHECK(TimerSets>0 && TimersAllocated>0 && TimersAllocated==TimersDeleted && !Delays);
+  /* No high-resolution timer: the same transitions on KeDelayExecutionThread. */
+  ResetModel(); TimerAllocFail=TRUE; TimersAllocated=TimersDeleted=TimerSets=Delays=0; TestPowerTransitions();
+  CHECK(!TimerSets && !TimersAllocated && !TimersDeleted && Delays>0);
+  TimerAllocFail=FALSE;
   ResetModel(); TestFailureBoundaries();
+  TestHibernation();
+  ResetModel(); TestPrmBusyRetried();
+  ResetModel(); TestPrmNotRun();
   ResetModel(); TestPowerWorkAdmission();
   ResetModel(); TestPowerWorkAllocationFailures();
   ResetModel(); TestMalformedEndpointReplies();
@@ -776,7 +1156,12 @@ static VOID TestIoReleaseRemoveLock(PIO_REMOVE_LOCK Lock,PVOID Tag) {
   RemoveReleases++;
 }
 static VOID TestIoReleaseRemoveLockAndWait(PIO_REMOVE_LOCK Lock,PVOID Tag) {
-  UNREFERENCED_PARAMETER(Lock); UNREFERENCED_PARAMETER(Tag); RemoveReleases++; RemoveAcquires=RemoveReleases;
+  UNREFERENCED_PARAMETER(Lock); UNREFERENCED_PARAMETER(Tag);
+  /* A real wait here could never finish if REMOVE is still above the port. */
+  CHECK(RemoveForwarded && !WaitWakeIrp && !Detached && !Deleted);
+  if(WorkPending) RunQueuedWork();
+  RemoveReleases++;
+  CHECK(RemoveAcquires==RemoveReleases);
 }
 static PVOID TestExAllocatePool2(POOL_FLAGS Flags,SIZE_T Bytes,ULONG Tag) {
   CHECK(Flags==POOL_FLAG_NON_PAGED && Bytes<=sizeof(MockPool) && Tag==UFS_POWER_TAG);
@@ -794,7 +1179,7 @@ static PIO_WORKITEM TestIoAllocateWorkItem(PDEVICE_OBJECT Device) {
 static VOID TestIoFreeWorkItem(PIO_WORKITEM WorkItem) { CHECK(WorkItem==(PIO_WORKITEM)DummyWorkItemBuffer); WorkFreed++; }
 static VOID TestIoQueueWorkItem(PIO_WORKITEM WorkItem,PIO_WORKITEM_ROUTINE Routine,
                                WORK_QUEUE_TYPE QueueType,PVOID Context) {
-  CHECK(WorkItem==(PIO_WORKITEM)DummyWorkItemBuffer && Routine==MtkUfsPowerWorker && QueueType==CriticalWorkQueue && Context==FilterDevice.DeviceExtension && !WorkPending);
+  CHECK(WorkItem==(PIO_WORKITEM)DummyWorkItemBuffer && Routine==MtkUfsPowerWorker && QueueType==DelayedWorkQueue && Context==FilterDevice.DeviceExtension && !WorkPending);
   WorkPending=TRUE; WorkQueued++; QueuedWorkRoutine=Routine; QueuedWorkContext=Context;
   QueuedWorkDevice=&FilterDevice;
 }
@@ -828,7 +1213,7 @@ static VOID ProcessMiniRequest(UFS_POWER_WIRE_BUFFER *Wire) {
   MTK_UFS_POWER_REQUEST Request;
   ULONG Result=MtkUfsPowerSuccess;
   RtlCopyMemory(&Request,Wire->RequestBytes,sizeof(Request));
-  MiniCallCount++; Trace[TraceCount++]=10+Request.Operation;
+  MiniCallCount++; TRACE_PUSH(10+Request.Operation);
   if(Request.Operation==MtkUfsMiniPowerQuery) {
     if(Request.Generation) Result=MtkUfsPowerInvalid;
     else if(MiniFailureOperation==MtkUfsMiniPowerQuery) Result=MtkUfsPowerIoError;
@@ -846,14 +1231,14 @@ static VOID ProcessMiniRequest(UFS_POWER_WIRE_BUFFER *Wire) {
       MiniPending=FALSE;
       if(Request.Operation==MtkUfsMiniPowerPrepareDevice) {
         MiniState=MtkUfsMiniPowerDevicePrepared; MiniFlags=MTK_UFS_POWER_DEVICE_DOWN_ACKED;
-        MiniPrepareCount++; Trace[TraceCount++]=TRACE_MINI_PREPARE;
+        MiniPrepareCount++; TRACE_PUSH(TRACE_MINI_PREPARE);
       } else if(Request.Operation==MtkUfsMiniPowerStopHost) {
         MiniState=MtkUfsMiniPowerHostStopped; MiniHceLive=FALSE;
-        MiniStopCount++; Trace[TraceCount++]=TRACE_MINI_STOP;
+        MiniStopCount++; TRACE_PUSH(TRACE_MINI_STOP);
         if(MiniTimeoutStop) { MiniTimeoutStop=FALSE; IoctlCompletionStatus=STATUS_TIMEOUT; }
       } else {
         MiniState=MtkUfsMiniPowerActive; MiniFlags=0; MiniHceLive=TRUE;
-        MiniRestartCount++; Trace[TraceCount++]=TRACE_MINI_RESTART;
+        MiniRestartCount++; TRACE_PUSH(TRACE_MINI_RESTART);
       }
       SetMiniResponse(Wire,&Request,MtkUfsPowerSuccess);
     } else if(!MiniPending && Request.Generation==MiniGeneration) {
@@ -914,7 +1299,7 @@ static NTSTATUS TestIoCallDriver(PDEVICE_OBJECT Device,PIRP Irp) {
   CHECK(Device==&LowerDevice);
   if(Irp==&IoctlIrp) {
     UFS_POWER_WIRE_BUFFER *Wire=Irp->AssociatedIrp.SystemBuffer;
-    NTSTATUS ReturnStatus=IoctlReturnStatus;
+    NTSTATUS ReturnStatus=SlowMiniport?STATUS_PENDING:IoctlReturnStatus;
     MTK_UFS_POWER_DEVICE *Extension=FilterDevice.DeviceExtension;
     CHECK(IoctlOwned && !IoctlDispatched && Wire==&Extension->MiniportBuffer &&
           Extension->MiniportIrp==Irp && FilterReferences>=1 && LowerReferences>=1 &&
@@ -937,6 +1322,11 @@ static NTSTATUS TestIoCallDriver(PDEVICE_OBJECT Device,PIRP Irp) {
     CHECK(CurrentIrql==PASSIVE_LEVEL && !Detached && !Deleted);
     CHECK(!SavedCompletion || (IoctlOwned && !IoctlDone));
     RemoveForwarded=TRUE;
+    if(WaitWakeIrp) {
+      WaitWakeIrp->IoStatus.Status=STATUS_CANCELLED;
+      CHECK(WaitWakeCompletion(Device,WaitWakeIrp,WaitWakeContext)==STATUS_CONTINUE_COMPLETION);
+      WaitWakeIrp=NULL; WaitWakeCompletion=NULL; WaitWakeContext=NULL;
+    }
     return RemovePending?STATUS_PENDING:STATUS_SUCCESS;
   }
   if(TestGetStack(Irp)->MajorFunction==IRP_MJ_PNP &&
@@ -975,14 +1365,25 @@ static NTSTATUS TestIoCallDriver(PDEVICE_OBJECT Device,PIRP Irp) {
   return STATUS_SUCCESS;
 }
 static BOOLEAN TestIoCancelIrp(PIRP Irp) {
-  CHECK(Irp==&IoctlIrp && IoctlOwned);
+  CHECK(Irp==&IoctlIrp && IoctlOwned && !IoctlDone && !MiniportLockHeld);
   IoctlCancels++;
+  if(CompleteOnCancel) {
+    Irp->IoStatus.Status=STATUS_CANCELLED;
+    CompleteMiniportIrp();
+    return TRUE;
+  }
   return FALSE;
 }
 
 static NTSTATUS TestPoCallDriver(PDEVICE_OBJECT Device,PIRP Irp) {
-  CHECK(Device==&LowerDevice);
-  Trace[TraceCount++]=TRACE_LOWER_POWER;
+  CHECK(Device==&LowerDevice && !RemoveForwarded);
+  if(TestGetStack(Irp)->MinorFunction==IRP_MN_WAIT_WAKE) {
+    WaitWakeIrp=Irp; WaitWakeCompletion=SavedCompletion; WaitWakeContext=SavedCompletionContext;
+    SavedCompletion=NULL; SavedCompletionContext=NULL;
+    Irp->PendingReturned=TRUE;
+    return STATUS_PENDING;
+  }
+  TRACE_PUSH(TRACE_LOWER_POWER);
   Irp->IoStatus.Status=LowerPowerStatus;
   if(SavedCompletion) {
     PIO_COMPLETION_ROUTINE Routine=SavedCompletion; PVOID Context=SavedCompletionContext;
@@ -1045,24 +1446,75 @@ static LONG TestKeSetEvent(PRKEVENT Event,KPRIORITY Increment,BOOLEAN Wait) {
 static NTSTATUS TestKeWaitForSingleObject(PVOID Object,KWAIT_REASON Reason,KPROCESSOR_MODE Mode,
                                           BOOLEAN Alertable,PLARGE_INTEGER Timeout) {
   CHECK(Object && Reason==Executive && Mode==KernelMode && !Alertable && CurrentIrql==PASSIVE_LEVEL);
-  if(IoctlOwned && !IoctlDone &&
-     Object==&((MTK_UFS_POWER_DEVICE *)FilterDevice.DeviceExtension)->MiniportDone) {
-    CHECK(Timeout && Timeout->QuadPart<0);
-    if(IoctlTimeout) {
-      IoctlTimeout=FALSE;
-      if(!IoctlCompletionDelayed) CompleteMiniportIrp();
-      return STATUS_TIMEOUT;
-    }
-    CompleteMiniportIrp();
-  }
+  CHECK(!Timeout);
   return STATUS_SUCCESS;
 }
+static NTSTATUS TestKeWaitForMultipleObjects(ULONG Count,PVOID *Objects,WAIT_TYPE Type,
+    KWAIT_REASON Reason,KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Timeout,PKWAIT_BLOCK Blocks) {
+  MTK_UFS_POWER_DEVICE *Device=FilterDevice.DeviceExtension;
+  CHECK(Count==2 && Type==WaitAny && Reason==Executive && Mode==KernelMode &&
+        !Alertable && CurrentIrql==PASSIVE_LEVEL && !Blocks && IoctlOwned && !IoctlDone);
+  CHECK(Objects[0]==&Device->MiniportDone && Objects[1]==&Device->RemovalStarted);
+  CHECK(Timeout && Timeout->QuadPart<0);
+  if(RemoveWhileWaiting) {
+    IRP Surprise; IO_STACK_LOCATION Stack;
+    PIO_COMPLETION_ROUTINE Saved=SavedCompletion;
+    PVOID Context=SavedCompletionContext;
+    SavedCompletion=NULL; SavedCompletionContext=NULL;
+    InitIrp(&Surprise,&Stack,IRP_MJ_PNP,IRP_MN_SURPRISE_REMOVAL);
+    CHECK(MtkUfsPowerDispatch(&FilterDevice,&Surprise)==STATUS_SUCCESS);
+    SavedCompletion=Saved; SavedCompletionContext=Context;
+    CHECK(KeReadStateEvent(Objects[1]) && !KeReadStateEvent(Objects[0]));
+    return STATUS_WAIT_1;
+  }
+  if(SlowMiniport) {
+    ULONGLONG Delay=200000000ULL;
+    BOOLEAN Expired=(BOOLEAN)((ULONGLONG)-Timeout->QuadPart<Delay);
+    FakeTime+=Expired?(ULONGLONG)-Timeout->QuadPart:Delay;
+    CompleteMiniportIrp();
+    return Expired?STATUS_TIMEOUT:STATUS_SUCCESS;
+  }
+  if(IoctlTimeout) {
+    IoctlTimeout=FALSE;
+    if(!IoctlCompletionDelayed) CompleteMiniportIrp();
+    return STATUS_TIMEOUT;
+  }
+  CompleteMiniportIrp();
+  return STATUS_SUCCESS;
+}
+/* The 1 ms pause between power steps: a high-resolution timer whose
+ * callback runs at once and advances the fake clock by exactly the pause;
+ * TimerAllocFail exercises the KeDelayExecutionThread fallback. */
+static PEX_TIMER TestExAllocateTimer(PEXT_CALLBACK Callback,PVOID Context,ULONG Attributes) {
+  CHECK(Callback && Context && Attributes==EX_TIMER_HIGH_RESOLUTION && CurrentIrql==PASSIVE_LEVEL);
+  if(TimerAllocFail) return NULL;
+  TimerCallback=Callback; TimerContext=Context; TimersAllocated++;
+  return (PEX_TIMER)&TimerToken;
+}
+static BOOLEAN TestExSetTimer(PEX_TIMER Timer,LONGLONG DueTime,LONGLONG Period,PEXT_SET_PARAMETERS Parameters) {
+  CHECK(Timer==(PEX_TIMER)&TimerToken && DueTime==-10000 && !Period && !Parameters);
+  TimerSets++; FakeTime+=(ULONGLONG)(-DueTime);
+  TimerCallback(Timer,TimerContext);
+  return FALSE;
+}
+static BOOLEAN TestExDeleteTimer(PEX_TIMER Timer,BOOLEAN Cancel,BOOLEAN Wait,PEXT_DELETE_PARAMETERS Parameters) {
+  CHECK(Timer==(PEX_TIMER)&TimerToken && Cancel && Wait && !Parameters && CurrentIrql==PASSIVE_LEVEL);
+  TimersDeleted++;
+  return FALSE;
+}
 static NTSTATUS TestKeDelayExecutionThread(KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Interval) {
-  UNREFERENCED_PARAMETER(Mode); UNREFERENCED_PARAMETER(Alertable);
+  Delays++;
+  CHECK(Mode==KernelMode && !Alertable && CurrentIrql<=APC_LEVEL);
+  if(Interval) LastDelay=Interval->QuadPart;
   if(Interval && Interval->QuadPart<0) FakeTime+=(ULONGLONG)(-Interval->QuadPart);
   return STATUS_SUCCESS;
 }
 static ULONGLONG TestKeQueryInterruptTime(VOID) { return FakeTime; }
+static ULONGLONG TestKeQueryInterruptTimePrecise(PULONG64 Counter) {
+  CHECK(Counter!=NULL);
+  if(Counter) *Counter=FakeTime;
+  return FakeTime;
+}
 static VOID TestIoCompleteRequest(PIRP Irp,CCHAR PriorityBoost) {
   UNREFERENCED_PARAMETER(PriorityBoost); CHECK(Irp!=NULL); CompleteCount++;
   if(Irp==WorkerIrp) WorkerCompleted=TRUE;
@@ -1073,25 +1525,47 @@ static POWER_STATE TestPoSetPowerState(PDEVICE_OBJECT Device,POWER_STATE_TYPE Ty
   UNREFERENCED_PARAMETER(State); return Previous;
 }
 
+static BOOLEAN PrmRefuse(ULONG *Count) {
+  if(!*Count) return FALSE;
+  if(*Count!=MAXULONG) (*Count)--;
+  PrmRefusals++;
+  return TRUE;
+}
 static NTSTATUS TestPrmLock(LPGUID Guid) {
-  UNREFERENCED_PARAMETER(Guid); Trace[TraceCount++]=1; PrmLockCount++;
+  if(PrmRefuse(&PrmRefuseLock)) return PrmRefuseStatus;
+  UNREFERENCED_PARAMETER(Guid); TRACE_PUSH(1); PrmLockCount++;
   if(PrmLockFailure!=STATUS_SUCCESS) return PrmLockFailure;
   if(PrmModuleLockDepth!=0) return STATUS_DEVICE_BUSY;
   PrmModuleLockDepth=1; return STATUS_SUCCESS;
 }
 static NTSTATUS TestPrmUnlock(LPGUID Guid) {
-  UNREFERENCED_PARAMETER(Guid); Trace[TraceCount++]=4; PrmUnlockCount++;
+  if(PrmRefuse(&PrmRefuseUnlock)) return PrmRefuseStatus;
+  UNREFERENCED_PARAMETER(Guid); TRACE_PUSH(4); PrmUnlockCount++;
   if(PrmUnlockFailure!=STATUS_SUCCESS) return PrmUnlockFailure;
   if(PrmModuleLockDepth!=1) return STATUS_INVALID_DEVICE_STATE;
   PrmModuleLockDepth=0; return STATUS_SUCCESS;
 }
 static NTSTATUS TestPrmQueryHandler(LPGUID Guid,PBOOLEAN Found) {
-  UNREFERENCED_PARAMETER(Guid); Trace[TraceCount++]=2; PrmQueryHandlerCount++;
+  if(PrmRefuse(&PrmRefuseQuery)) return PrmRefuseStatus;
+  UNREFERENCED_PARAMETER(Guid); TRACE_PUSH(2); PrmQueryHandlerCount++;
   *Found=PrmFound; return PrmQueryFailure;
 }
 static NTSTATUS TestPrmInvokeHandler(LPGUID Guid,PVOID Buffer,ULONG Reserved,PULONG64 EfiStatus) {
   MTK_UFS_POWER_REQUEST *Request=Buffer;
-  UNREFERENCED_PARAMETER(Guid); CHECK(Reserved==0 && Request!=NULL); Trace[TraceCount++]=3; PrmCallCount++;
+  UNREFERENCED_PARAMETER(Guid); CHECK(Reserved==0 && Request!=NULL);
+  if(PrmRefuse(&PrmRefuseInvoke)) {
+    /* Not run. The buffer is left scribbled: the client sends its own copy
+       of the request again, never this one. */
+    Request->Operation^=0x40; Request->Generation^=1;
+    return PrmRefuseStatus;
+  }
+  /* Refused before running: no trace entry (the trace holds 64 events). */
+  if(Request->Operation!=MtkUfsPowerQuery && (PrmBusyForever || PrmBusyReplies)) {
+    if(PrmBusyReplies) PrmBusyReplies--;
+    Request->Result=MtkUfsPowerBusy; Request->State=0; Request->Generation=0;
+    Request->Capabilities=0; *EfiStatus=0; return STATUS_SUCCESS;
+  }
+  TRACE_PUSH(3); PrmCallCount++;
   if(PrmReenter) {
     MTK_UFS_POWER_REQUEST Nested;
     PrmReenter=FALSE;
@@ -1101,7 +1575,10 @@ static NTSTATUS TestPrmInvokeHandler(LPGUID Guid,PVOID Buffer,ULONG Reserved,PUL
     PrmReenterStatus=MtkUfsPrmInvoke(&Nested);
   }
   if(Request->Operation==MtkUfsPowerQuery) {
-    Request->Result=(PrmState==MtkUfsPowerActive && !MiniHceLive)?
+    /* A handler that firmware started again is Dormant until a query finds
+       the host live. */
+    if(PrmState==MtkUfsPowerDormant && MiniHceLive) PrmState=MtkUfsPowerActive;
+    Request->Result=((PrmState==MtkUfsPowerActive || PrmState==MtkUfsPowerDormant) && !MiniHceLive)?
       MtkUfsPowerWrongState:MtkUfsPowerSuccess;
     Request->State=PrmState; Request->Generation=PrmGeneration;
   } else if(Request->Operation==PrmFailureOperation) {
@@ -1114,13 +1591,13 @@ static NTSTATUS TestPrmInvokeHandler(LPGUID Guid,PVOID Buffer,ULONG Reserved,PUL
       PrmPending=FALSE;
       if(Request->Operation==MtkUfsPowerPrepareStop) {
         PrmState=MtkUfsPowerStopPrepared; Request->State=MtkUfsPowerStopPrepared;
-        PrmPrepareCount++; Trace[TraceCount++]=TRACE_PRM_PREPARE;
+        PrmPrepareCount++; TRACE_PUSH(TRACE_PRM_PREPARE);
       } else if(Request->Operation==MtkUfsPowerRelease) {
         PrmState=MtkUfsPowerReleased; Request->State=MtkUfsPowerReleased;
-        PrmReleaseCount++; Trace[TraceCount++]=TRACE_PRM_RELEASE;
+        PrmReleaseCount++; TRACE_PUSH(TRACE_PRM_RELEASE);
       } else {
         PrmState=MtkUfsPowerActive; MiniHceLive=TRUE; Request->State=MtkUfsPowerActive;
-        PrmRestoreCount++; Trace[TraceCount++]=TRACE_PRM_RESTORE;
+        PrmRestoreCount++; TRACE_PUSH(TRACE_PRM_RESTORE);
       }
       Request->Generation=PrmGeneration; Request->Result=MtkUfsPowerSuccess;
     }
@@ -1147,6 +1624,7 @@ static NTSTATUS TestPrmInvokeHandler(LPGUID Guid,PVOID Buffer,ULONG Reserved,PUL
 }
 
 static NTSTATUS TestExGetPrmInterface(ULONG Version,PPRM_INTERFACE Interface) {
+  if(PrmRefuse(&PrmRefuseGet)) return PrmRefuseStatus;
   PrmGetCount++;
   CHECK(Version==PRM_INTERFACE_V1 && Interface);
   if(PrmApiFailure!=STATUS_SUCCESS) return PrmApiFailure;

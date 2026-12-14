@@ -113,6 +113,15 @@ def inf_kmdf_version(inf):
     return values[0]
 
 
+def inf_driver_build(inf):
+    """MTK_AUDIO_DRIVER_BUILD: DriverVer a.b.c.d as one byte per field."""
+    values = re.findall(r'^\s*DriverVer\s*=\s*[^,\s]+\s*,\s*(\d+)\.(\d+)\.(\d+)\.(\d+)\s*$', inf, re.M | re.I)
+    need(len(values) == 1, 'MtkAudio.inf must declare exactly one DriverVer a.b.c.d')
+    fields = [int(x) for x in values[0]]
+    need(all(x < 256 for x in fields) and any(fields), 'DriverVer fields must each fit one byte')
+    return f'{(fields[0] << 24) | (fields[1] << 16) | (fields[2] << 8) | fields[3]:#010x}u'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--output-dir', type=Path, required=True,
@@ -140,7 +149,7 @@ def main():
         parser.error('missing tools: ' + ', '.join(missing))
     if not args.locked:
         os.execv(root / 'Resources/Scripts/with-build-lock', [
-            str(root / 'Resources/Scripts/with-build-lock'), 'T70Pro',
+            str(root / 'Resources/Scripts/with-build-lock'), 'MT6789',
             'Link MtkAudio PortCls driver', '--', sys.executable,
             str(Path(__file__).resolve()), '--locked', *sys.argv[1:]])
 
@@ -162,7 +171,7 @@ def main():
     inputs = [*sources, *headers, inf_path, Path(__file__).resolve(), here/'stage-audio-package.py',
               here/'check-kmdf-minimum.py', toolchain/'manifest.json', *libraries]
     before = {str(p.relative_to(root)): sha(p) for p in inputs}
-    inf_version = inf_kmdf_version(inf_path.read_text())
+    inf_version = inf_kmdf_version(inf_path.read_text(encoding='utf-8'))
     need(inf_version == KMDF_VERSION, f'MtkAudio.inf KmdfLibraryVersion={inf_version}, linked {KMDF_VERSION}')
 
     with tempfile.TemporaryDirectory(prefix='.mtkaudio-build-', dir=out.parent) as tmp:
@@ -179,6 +188,8 @@ def main():
                  # Exact KMDF contract: 1.33 headers/libraries, 1.33 runtime minimum.
                  '/DKMDF_VERSION_MAJOR=1', f'/DKMDF_VERSION_MINOR={KMDF_MINOR}',
                  f'/DKMDF_MINIMUM_VERSION_REQUIRED={KMDF_MINOR}',
+                 # Attempt markers name the build that left them (AudioAttempt.h).
+                 '/DMTK_AUDIO_DRIVER_BUILD=' + inf_driver_build(inf_path.read_text(encoding='utf-8')),
                  # WDK relies on MSVC accepting invalid ## token pastes and intrinsic annotations.
                  '/clang:-Wno-invalid-token-paste', '/clang:-Wno-nonportable-include-path',
                  '/clang:-Wno-ignored-attributes', '/clang:-Werror=incompatible-pointer-types',
@@ -212,7 +223,7 @@ def main():
         for library in libraries:
             providers[library.name] = sorted(undefined & symbols(library, False))
         unresolved = sorted(undefined - set().union(*map(set, providers.values())))
-        project = sorted(x for x in undefined if x.removeprefix('__imp_').startswith('T70'))
+        project = sorted(x for x in undefined if x.removeprefix('__imp_').startswith(('Mtk', 'MTK', 'Aw', 'AW')))
         need(not project, 'unresolved project symbols: ' + ', '.join(project))
         need(not unresolved, 'symbols without an import library: ' + ', '.join(unresolved))
         # wdfldr.lib serves wdfdriverentry.lib's FxDriverEntry (WdfVersionBind/

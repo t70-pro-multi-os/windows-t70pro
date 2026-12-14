@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_COMMON_BUFFER_FILL_H
-#define T70_COMMON_BUFFER_FILL_H
+#ifndef MTK_COMMON_BUFFER_FILL_H
+#define MTK_COMMON_BUFFER_FILL_H
 #include "AfeCommonBuffer.h"
 #include "WaveRing.h"
-typedef enum {T70BufferFillInvalid,T70BufferFillBeginFailed,
- T70BufferFillConversionFailed,T70BufferFillEndFailed,T70BufferFillCopied} T70_BUFFER_FILL_CODE;
+typedef enum {MtkBufferFillInvalid,MtkBufferFillBeginFailed,
+ MtkBufferFillConversionFailed,MtkBufferFillEndFailed,MtkBufferFillCopied} MTK_BUFFER_FILL_CODE;
 typedef struct {
- T70_BUFFER_FILL_CODE Code;
+ MTK_BUFFER_FILL_CODE Code;
  NTSTATUS BeginStatus,EndStatus;
  uint32_t BeginAttempted,EndAttempted,LeaseHeld,CopyCalls,ProgressValid;
- T70_PCM_RING_PROGRESS Progress;
-} T70_BUFFER_FILL_RESULT;
+ MTK_PCM_RING_PROGRESS Progress;
+} MTK_BUFFER_FILL_RESULT;
 /* CPU fill only: ordinary RAM Staging of at least Owner.Length plus conversion
  * Scratch when needed. All supplied ranges are disjoint, accessible/resident;
  * source/descriptor immutable. Owner was acquired by AfeCommonBuffer and is
@@ -29,7 +29,7 @@ typedef struct {
  * bytes rather than pretending rollback. Caller must recover that lease.
  * Success is CPU copy only, NOT DMA visibility/publication or playback readiness.
  * Link requires WDK volatileaccessk.lib; object compilation alone is not linking. */
-T70_BUFFER_FILL_RESULT T70AfeCommonBufferFill(T70_AFE_COMMON_BUFFER *Owner,
+MTK_BUFFER_FILL_RESULT MtkAfeCommonBufferFill(MTK_AFE_COMMON_BUFFER *Owner,
  const void *Descriptor,size_t DescriptorBytes,const void *Source,size_t Bytes,
  void *Scratch,size_t ScratchCapacity,void *Staging,size_t StagingCapacity,
  size_t WriteOffset,size_t AvailableBytes);

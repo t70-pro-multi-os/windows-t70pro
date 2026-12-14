@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=11/26/2026,0.1.1.0
+DriverVer=12/12/2026,0.1.5.0
 CatalogFile=MtkButtons.cat
 PnpLockdown=1
 [Manufacturer]
@@ -34,6 +34,6 @@ KmdfService=MtkButtons,Wdf
 [Wdf]
 KmdfLibraryVersion=1.33
 [Strings]
-Provider="T70Pro Port Project"
+Provider="MT6789 Port Project"
 Description="MediaTek MT6789 power and volume buttons"
-Disk="T70Pro ARM64 button provider"
+Disk="MT6789 ARM64 button provider"

@@ -3,33 +3,33 @@
 #include <stdint.h>
 #include <string.h>
 static constexpr ULONG Tag=0x4f413754; // T7AO
-T70AudioResourceOwner::T70AudioResourceOwner(ULONG I):Refs(1),Resource{},Users(0),Open(false),Closing(false),Closed(false),Quiesced(false){Resource.MemoryIndex=I;}
-NTSTATUS T70AudioResourceOwner::Create(ULONG I,T70AudioResourceOwner **Out){
+MtkAudioResourceOwner::MtkAudioResourceOwner(ULONG I):Refs(1),Resource{},Users(0),Open(false),Closing(false),Closed(false),Quiesced(false){Resource.MemoryIndex=I;}
+NTSTATUS MtkAudioResourceOwner::Create(ULONG I,MtkAudioResourceOwner **Out){
  if(!Out||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- void *Memory=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(T70AudioResourceOwner),Tag);
+ void *Memory=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(MtkAudioResourceOwner),Tag);
  if(!Memory)return STATUS_INSUFFICIENT_RESOURCES;
- *Out=new(Memory) T70AudioResourceOwner(I);return STATUS_SUCCESS;
+ *Out=new(Memory) MtkAudioResourceOwner(I);return STATUS_SUCCESS;
 }
-NTSTATUS T70AudioResourceOwner::QueryInterface(REFIID Id,void **Out){
+NTSTATUS MtkAudioResourceOwner::QueryInterface(REFIID Id,void **Out){
  static const GUID Unknown={0,0,0,{0xc0,0,0,0,0,0,0,0x46}};
  if(!Out)return STATUS_INVALID_PARAMETER;*Out=nullptr;
  if(memcmp(&Id,&Unknown,sizeof Id))return STATUS_NOINTERFACE;
  *Out=static_cast<IUnknown *>(this);AddRef();return STATUS_SUCCESS;
 }
-ULONG T70AudioResourceOwner::AddRef(){return (ULONG)InterlockedIncrement(&Refs);}
-ULONG T70AudioResourceOwner::Release(){
+ULONG MtkAudioResourceOwner::AddRef(){return (ULONG)InterlockedIncrement(&Refs);}
+ULONG MtkAudioResourceOwner::Release(){
  LONG N=InterlockedDecrement(&Refs);
- if(!N){this->~T70AudioResourceOwner();ExFreePoolWithTag(this,Tag);}return (ULONG)N;
+ if(!N){this->~MtkAudioResourceOwner();ExFreePoolWithTag(this,Tag);}return (ULONG)N;
 }
-NTSTATUS T70AudioResourceOwner::Initialize(void *C,PUNKNOWN A,PRESOURCELIST R,PPORTWAVERT P){
- auto O=static_cast<T70AudioResourceOwner *>(C);
+NTSTATUS MtkAudioResourceOwner::Initialize(void *C,PUNKNOWN A,PRESOURCELIST R,PPORTWAVERT P){
+ auto O=static_cast<MtkAudioResourceOwner *>(C);
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->Open||O->Closing||O->Closed)return STATUS_INVALID_DEVICE_STATE;
  O->AddRef(); // Mapping lifetime does not depend on miniport's last reference.
- NTSTATUS S=T70AfeResourceMappingInitialize(&O->Resource,A,R,P);
+ NTSTATUS S=MtkAfeResourceMappingInitialize(&O->Resource,A,R,P);
  if(NT_SUCCESS(S))O->Open=true;else O->Release();return S;
 }
-NTSTATUS T70AudioResourceOwner::BeginUse(T70_AUDIO_RESOURCE_USE *Use,T70_AFE_MAPPING_OWNER **Out){
+NTSTATUS MtkAudioResourceOwner::BeginUse(MTK_AUDIO_RESOURCE_USE *Use,MTK_AFE_MAPPING_OWNER **Out){
  if(!Use||!Out||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  uintptr_t A=(uintptr_t)Use,B=(uintptr_t)Out,C=(uintptr_t)this;
  if(sizeof(*Use)>UINTPTR_MAX-A||sizeof(*Out)>UINTPTR_MAX-B||sizeof(*this)>UINTPTR_MAX-C||
@@ -38,12 +38,12 @@ NTSTATUS T70AudioResourceOwner::BeginUse(T70_AUDIO_RESOURCE_USE *Use,T70_AFE_MAP
  if(Use->Owner||!Open||Closing||Users==UINT32_MAX)return STATUS_INVALID_DEVICE_STATE;
  ++Users;AddRef();Use->Owner=this;*Out=&Resource.Afe;return STATUS_SUCCESS;
 }
-NTSTATUS T70AudioResourceOwner::EndUse(T70_AUDIO_RESOURCE_USE *Use){
+NTSTATUS MtkAudioResourceOwner::EndUse(MTK_AUDIO_RESOURCE_USE *Use){
  if(!Use||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(Use->Owner!=this||!Open||!Users)return STATUS_INVALID_DEVICE_STATE;
  Use->Owner=nullptr;--Users;Release();return STATUS_SUCCESS;
 }
-NTSTATUS T70AudioResourceOwner::Close(NTSTATUS (*Confirm)(void *),void *Context){
+NTSTATUS MtkAudioResourceOwner::Close(NTSTATUS (*Confirm)(void *),void *Context){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(Closed)return STATUS_SUCCESS;
  Closing=true; // Admission remains closed across failure/recovery.
@@ -54,7 +54,7 @@ NTSTATUS T70AudioResourceOwner::Close(NTSTATUS (*Confirm)(void *),void *Context)
   NTSTATUS S=Confirm(Context);if(S!=STATUS_SUCCESS)return NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
   Quiesced=true;
  }
- NTSTATUS S=T70AfeResourceMappingRelease(&Resource);if(!NT_SUCCESS(S))return S;
+ NTSTATUS S=MtkAfeResourceMappingRelease(&Resource);if(!NT_SUCCESS(S))return S;
  Open=false;Closed=true;Release(); // Drop self-pin only after successful unmap.
  return STATUS_SUCCESS;
 }

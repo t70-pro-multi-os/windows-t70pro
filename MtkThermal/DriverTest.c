@@ -11,6 +11,8 @@ static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGE
 static VOID TestStall(ULONG Microseconds);
 static KIRQL CurrentIrql;
 static KIRQL TestCurrentIrql(VOID) { return CurrentIrql; }
+static NTSTATUS TestGetInterfaces(const GUID *Guid, PDEVICE_OBJECT Physical, ULONG Flags, PZZWSTR *List);
+static VOID TestFreePool(PVOID Buffer);
 
 #undef READ_REGISTER_ULONG
 #undef KeGetCurrentIrql
@@ -23,6 +25,10 @@ static KIRQL TestCurrentIrql(VOID) { return CurrentIrql; }
 #define KeQueryInterruptTimePrecise TestTime
 #define KeDelayExecutionThread TestDelay
 #define KeStallExecutionProcessor TestStall
+#undef IoGetDeviceInterfaces
+#undef ExFreePool
+#define IoGetDeviceInterfaces TestGetInterfaces
+#define ExFreePool TestFreePool
 #include "Driver.c"
 
 #define HANDLE_OF(Type, Number) ((Type)(ULONG_PTR)(Number))
@@ -36,6 +42,10 @@ static KIRQL TestCurrentIrql(VOID) { return CurrentIrql; }
 #define TEST_LOCK HANDLE_OF(WDFSPINLOCK, 0x107)
 #define TEST_IMMEDIATE HANDLE_OF(WDFREQUEST, 0x108)
 #define TEST_LOWER HANDLE_OF(WDFIOTARGET, 0x109)
+#define TEST_PROVIDER HANDLE_OF(WDFIOTARGET, 0x10a)
+#define TEST_WAIT_LOCK HANDLE_OF(WDFWAITLOCK, 0x10b)
+#define TEST_MEMORY HANDLE_OF(WDFMEMORY, 0x10c)
+#define TEST_INIT HANDLE_OF(PWDFDEVICE_INIT, 0x10d)
 #define CHECK(Condition) do { if (!(Condition) && !Failure) Failure = __LINE__; } while (0)
 
 static int Failure;
@@ -59,13 +69,45 @@ static BOOLEAN StaleReady, MissingReady, LoseClockOnWait, RejectPower;
 static ULONGLONG Now;
 static NTSTATUS Completed;
 static ULONG_PTR Information;
-static union { ULONG Channel; T70_NTC_READING Reading; } BufferedIo;
+static union { ULONG Channel; MTK_NTC_READING Reading; } BufferedIo;
 static union { THERMAL_WAIT_READ Input; ULONG Output; } ThermalIo[2];
 static NTC_THERMAL_WAIT WaitContext;
 static WDFREQUEST PendingThermal;
 static ULONGLONG NextPoll;
 static ULONG WaitQueueStarts, WaitQueuePurges, QueueRefs;
 static BOOLEAN Locked, CancelOnRetrieve;
+/* Skin sensor role: CHAN evaluation, NTC0 interface lookup and the remote
+ * target that carries IOCTL_MTK_READ_NTC. */
+static NTSTATUS ChanStatus, InterfaceStatus, TargetCreateStatus, TargetOpenStatus, ProviderStatus;
+static ULONGLONG ChanValue;
+static USHORT ChanType, ChanLength;
+static ULONG ChanCalls, InterfaceLookups, PoolFrees, TargetCreates, TargetOpens, ProviderDeletes;
+static ULONG ProviderReads, LastProviderChannel;
+static ULONG_PTR ProviderBytes;
+static MTK_NTC_READING ProviderReading;
+static WDF_IO_TARGET_STATE ProviderState;
+static BOOLEAN WaitLocked;
+static WCHAR InterfaceList[128];
+/* Device creation. */
+static NTSTATUS HardwareIdStatus;
+static const WCHAR *HardwareIds;
+static size_t HardwareIdBytes;
+static ULONG MemoryDeletes, DeviceCreates, QueueCreates, InterfaceCreates, WaitLockCreates;
+
+static NTSTATUS TestGetInterfaces(const GUID *Guid, PDEVICE_OBJECT Physical, ULONG Flags, PZZWSTR *List) {
+    CHECK(Guid == &GUID_DEVINTERFACE_MTK_NTC && !Physical && !Flags && List && WaitLocked);
+    InterfaceLookups++;
+    if (!NT_SUCCESS(InterfaceStatus)) {
+        *List = NULL;
+        return InterfaceStatus;
+    }
+    *List = InterfaceList;
+    return InterfaceStatus;
+}
+static VOID TestFreePool(PVOID Buffer) {
+    CHECK(Buffer == InterfaceList);
+    PoolFrees++;
+}
 
 static ULONG TestRead(PULONG Address) {
     /* Clock and SocClock are the INFRACFG_AO gate words; only CKST reports them. */
@@ -178,11 +220,44 @@ static NTSTATUS TestAcpi(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target, WDFREQ
     PWDF_REQUEST_SEND_OPTIONS Options, PULONG_PTR Bytes) {
     UNREFERENCED_PARAMETER(Globals);
     CHECK(CurrentIrql == PASSIVE_LEVEL);
+    CHECK(Options->Flags == WDF_REQUEST_SEND_OPTION_TIMEOUT && Options->Timeout == WDF_REL_TIMEOUT_IN_SEC(1));
+    if (Target == TEST_PROVIDER) {
+        /* NTC0's buffered channel read, sent only on the open target. */
+        CHECK(!Request && Code == IOCTL_MTK_READ_NTC && WaitLocked && Device.Provider == TEST_PROVIDER);
+        CHECK(ProviderState == WdfIoTargetStarted);
+        CHECK(Input->Type == WdfMemoryDescriptorTypeBuffer && Input->u.BufferType.Length == sizeof(ULONG));
+        CHECK(Output && Output->Type == WdfMemoryDescriptorTypeBuffer &&
+              Output->u.BufferType.Length == sizeof(MTK_NTC_READING) && Bytes);
+        LastProviderChannel = *(PULONG)Input->u.BufferType.Buffer;
+        ProviderReads++;
+        if (!NT_SUCCESS(ProviderStatus)) return ProviderStatus;
+        *(MTK_NTC_READING *)Output->u.BufferType.Buffer = ProviderReading;
+        *Bytes = ProviderBytes;
+        return STATUS_SUCCESS;
+    }
     CHECK(Target == TEST_LOWER && !Request && Code == IOCTL_ACPI_EVAL_METHOD);
     CHECK(Input->Type == WdfMemoryDescriptorTypeBuffer && Input->u.BufferType.Length == sizeof(ACPI_EVAL_INPUT_BUFFER));
     PACPI_EVAL_INPUT_BUFFER Acpi = Input->u.BufferType.Buffer;
     CHECK(Acpi->Signature == ACPI_EVAL_INPUT_BUFFER_SIGNATURE);
-    CHECK(Options->Flags == WDF_REQUEST_SEND_OPTION_TIMEOUT && Options->Timeout == WDF_REL_TIMEOUT_IN_SEC(1));
+    if (Acpi->MethodName[0] == 'C' && Acpi->MethodName[1] == 'H' &&
+        Acpi->MethodName[2] == 'A' && Acpi->MethodName[3] == 'N') {
+        /* \_SB.TSKN.CHAN: the AUXADC channel of the skin thermistor. */
+        CHECK(Device.Sensor && Output && Bytes && Output->Type == WdfMemoryDescriptorTypeBuffer);
+        CHECK(Output->u.BufferType.Length == FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + 8);
+        ChanCalls++;
+        if (!NT_SUCCESS(ChanStatus)) return ChanStatus;
+        PACPI_EVAL_OUTPUT_BUFFER Eval = Output->u.BufferType.Buffer;
+        Eval->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+        Eval->Length = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + ChanLength;
+        Eval->Count = 1;
+        Eval->Argument[0].Type = ChanType;
+        Eval->Argument[0].DataLength = ChanLength;
+        for (ULONG Index = 0; Index < ChanLength; Index++)
+            Eval->Argument[0].Data[Index] = (UCHAR)(ChanValue >> (8 * Index));
+        *Bytes = Eval->Length;
+        return STATUS_SUCCESS;
+    }
+    CHECK(!Device.Sensor);  // A sensor never evaluates NTC0's clock methods.
     if (Acpi->MethodName[0] == 'C' && Acpi->MethodName[1] == 'K' &&
         Acpi->MethodName[2] == 'S' && Acpi->MethodName[3] == 'T') {
         /* \_SB.NTC0.CKST: Buffer(8) {INFRACFG_AO+0x94, INFRACFG_AO+0x90}. */
@@ -231,7 +306,7 @@ static NTSTATUS TestOutput(PWDF_DRIVER_GLOBALS Globals, WDFREQUEST Request, size
         CHECK(Request == TEST_REQUEST || Request == TEST_IMMEDIATE);
         *Buffer = &ThermalIo[Request == TEST_IMMEDIATE].Output;
     } else {
-        CHECK(Request == TEST_REQUEST && Bytes == sizeof(T70_NTC_READING));
+        CHECK(Request == TEST_REQUEST && Bytes == sizeof(MTK_NTC_READING));
         *Buffer = &BufferedIo.Reading;
     }
     return STATUS_SUCCESS;
@@ -310,6 +385,140 @@ static BOOLEAN TestTimerStop(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, BOOLEA
     NextPoll = 0;
     return WasStarted;
 }
+static WDF_IO_TARGET_STATE TestTargetState(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Target == TEST_PROVIDER && Device.Provider == TEST_PROVIDER && WaitLocked);
+    return ProviderState;
+}
+static NTSTATUS TestTargetCreate(PWDF_DRIVER_GLOBALS Globals, WDFDEVICE Parent, PWDF_OBJECT_ATTRIBUTES Attributes,
+                                 WDFIOTARGET *Target) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Parent == TEST_DEVICE && Attributes == WDF_NO_OBJECT_ATTRIBUTES && Target && WaitLocked);
+    CHECK(!Device.Provider);
+    TargetCreates++;
+    if (!NT_SUCCESS(TargetCreateStatus)) return TargetCreateStatus;
+    *Target = TEST_PROVIDER;
+    ProviderState = WdfIoTargetClosed;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS TestTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target, PWDF_IO_TARGET_OPEN_PARAMS Params) {
+    ULONG Length = 0;
+    UNREFERENCED_PARAMETER(Globals);
+    while (InterfaceList[Length]) Length++;
+    CHECK(Target == TEST_PROVIDER && WaitLocked && Params->Size == sizeof(*Params));
+    CHECK(Params->Type == WdfIoTargetOpenByName && Params->TargetDeviceName.Buffer == InterfaceList);
+    CHECK(Params->TargetDeviceName.Length == Length * sizeof(WCHAR));
+    CHECK(Params->DesiredAccess == FILE_READ_DATA &&
+          Params->ShareAccess == (FILE_SHARE_READ | FILE_SHARE_WRITE));
+    /* The framework's default query-remove, cancel and removal handling. */
+    CHECK(!Params->EvtIoTargetQueryRemove && !Params->EvtIoTargetRemoveCanceled &&
+          !Params->EvtIoTargetRemoveComplete);
+    TargetOpens++;
+    if (NT_SUCCESS(TargetOpenStatus)) ProviderState = WdfIoTargetStarted;
+    return TargetOpenStatus;
+}
+static VOID TestDelete(PWDF_DRIVER_GLOBALS Globals, WDFOBJECT Object) {
+    UNREFERENCED_PARAMETER(Globals);
+    if (Object == (WDFOBJECT)TEST_MEMORY) {
+        MemoryDeletes++;
+        return;
+    }
+    CHECK(Object == (WDFOBJECT)TEST_PROVIDER && WaitLocked);
+    ProviderDeletes++;
+    ProviderState = WdfIoTargetDeleted;
+}
+static NTSTATUS TestWaitAcquire(PWDF_DRIVER_GLOBALS Globals, WDFWAITLOCK Lock, PLONGLONG Timeout) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Lock == TEST_WAIT_LOCK && !Timeout && !WaitLocked && !Locked && CurrentIrql == PASSIVE_LEVEL);
+    WaitLocked = TRUE;
+    return STATUS_SUCCESS;
+}
+static VOID TestWaitRelease(PWDF_DRIVER_GLOBALS Globals, WDFWAITLOCK Lock) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Lock == TEST_WAIT_LOCK && WaitLocked);
+    WaitLocked = FALSE;
+}
+
+static NTSTATUS TestQueryProperty(PWDF_DRIVER_GLOBALS Globals, PWDFDEVICE_INIT Init, DEVICE_REGISTRY_PROPERTY Property,
+                                  POOL_TYPE Pool, PWDF_OBJECT_ATTRIBUTES Attributes, WDFMEMORY *Memory) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Init == TEST_INIT && Property == DevicePropertyHardwareID && Pool == NonPagedPoolNx);
+    CHECK(Attributes == WDF_NO_OBJECT_ATTRIBUTES && Memory);
+    if (!NT_SUCCESS(HardwareIdStatus)) return HardwareIdStatus;
+    *Memory = TEST_MEMORY;
+    return STATUS_SUCCESS;
+}
+static PVOID TestMemoryBuffer(PWDF_DRIVER_GLOBALS Globals, WDFMEMORY Memory, size_t *Bytes) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Memory == TEST_MEMORY && Bytes);
+    *Bytes = HardwareIdBytes;
+    return (PVOID)HardwareIds;
+}
+static VOID TestSetPower(PWDF_DRIVER_GLOBALS Globals, PWDFDEVICE_INIT Init, PWDF_PNPPOWER_EVENT_CALLBACKS Power) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Init == TEST_INIT && Power->EvtDevicePrepareHardware == NtcPrepare &&
+          Power->EvtDeviceReleaseHardware == NtcRelease && Power->EvtDeviceD0Entry == NtcD0Entry &&
+          Power->EvtDeviceD0Exit == NtcD0Exit && MemoryDeletes == 1);
+}
+static VOID TestSetRequestAttributes(PWDF_DRIVER_GLOBALS Globals, PWDFDEVICE_INIT Init, PWDF_OBJECT_ATTRIBUTES Attributes) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Init == TEST_INIT && Attributes->ContextTypeInfo == WDF_GET_CONTEXT_TYPE_INFO(NTC_THERMAL_WAIT));
+}
+static NTSTATUS TestDeviceCreate(PWDF_DRIVER_GLOBALS Globals, PWDFDEVICE_INIT *Init, PWDF_OBJECT_ATTRIBUTES Attributes,
+                                 WDFDEVICE *Created) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(*Init == TEST_INIT && Attributes->ContextTypeInfo == WDF_GET_CONTEXT_TYPE_INFO(NTC_DEVICE));
+    *Init = NULL;
+    DeviceCreates++;
+    *Created = TEST_DEVICE;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS TestQueueCreate(PWDF_DRIVER_GLOBALS Globals, WDFDEVICE Parent, PWDF_IO_QUEUE_CONFIG Config,
+                                PWDF_OBJECT_ATTRIBUTES Attributes, WDFQUEUE *Created) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Parent == TEST_DEVICE);
+    if (QueueCreates++ == 0) {
+        CHECK(Config->DefaultQueue && Config->DispatchType == WdfIoQueueDispatchSequential &&
+              Config->PowerManaged == WdfTrue && Config->EvtIoDeviceControl == NtcIoControl);
+        CHECK(Attributes->ExecutionLevel == WdfExecutionLevelPassive && Created == WDF_NO_HANDLE);
+    } else {
+        CHECK(!Config->DefaultQueue && Config->DispatchType == WdfIoQueueDispatchManual &&
+              Config->PowerManaged == WdfFalse && Attributes == WDF_NO_OBJECT_ATTRIBUTES && Created);
+        *Created = TEST_WAIT_QUEUE;
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS TestSpinLockCreate(PWDF_DRIVER_GLOBALS Globals, PWDF_OBJECT_ATTRIBUTES Attributes, WDFSPINLOCK *Created) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Attributes->ParentObject == (WDFOBJECT)TEST_DEVICE);
+    *Created = TEST_LOCK;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS TestTimerCreate(PWDF_DRIVER_GLOBALS Globals, PWDF_TIMER_CONFIG Config, PWDF_OBJECT_ATTRIBUTES Attributes,
+                                WDFTIMER *Created) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Config->EvtTimerFunc == NtcThermalPoll && !Config->AutomaticSerialization);
+    CHECK(Attributes->ParentObject == (WDFOBJECT)TEST_DEVICE &&
+          Attributes->ExecutionLevel == WdfExecutionLevelPassive);
+    *Created = TEST_TIMER;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS TestWaitLockCreate(PWDF_DRIVER_GLOBALS Globals, PWDF_OBJECT_ATTRIBUTES Attributes, WDFWAITLOCK *Created) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Attributes->ParentObject == (WDFOBJECT)TEST_DEVICE &&
+          Attributes->ExecutionLevel == WdfExecutionLevelInheritFromParent);
+    WaitLockCreates++;
+    *Created = TEST_WAIT_LOCK;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS TestCreateInterface(PWDF_DRIVER_GLOBALS Globals, WDFDEVICE Parent, const GUID *Guid,
+                                    PCUNICODE_STRING Reference) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Parent == TEST_DEVICE && Guid == &GUID_DEVINTERFACE_MTK_NTC && !Reference);
+    InterfaceCreates++;
+    return STATUS_SUCCESS;
+}
+
 static VOID TestAcquire(PWDF_DRIVER_GLOBALS Globals, WDFSPINLOCK Lock) {
     UNREFERENCED_PARAMETER(Globals);
     CHECK(Lock == TEST_LOCK && !Locked);
@@ -340,6 +549,22 @@ static VOID ResetFixture(VOID) {
     CkstType = ACPI_METHOD_ARGUMENT_BUFFER;
     CurrentIrql = PASSIVE_LEVEL;
     DescriptorCount = ResourceCount;
+    ChanStatus = InterfaceStatus = TargetCreateStatus = TargetOpenStatus = ProviderStatus = STATUS_SUCCESS;
+    ChanValue = 0;
+    ChanType = ACPI_METHOD_ARGUMENT_INTEGER;
+    ChanLength = sizeof(ULONG);
+    ChanCalls = InterfaceLookups = PoolFrees = TargetCreates = TargetOpens = ProviderDeletes = 0;
+    ProviderReads = 0;
+    LastProviderChannel = MAXULONG;
+    ProviderBytes = sizeof(MTK_NTC_READING);
+    ProviderReading = (MTK_NTC_READING){2048, 32263, 3054};
+    ProviderState = WdfIoTargetDeleted;
+    WaitLocked = FALSE;
+    RtlZeroMemory(InterfaceList, sizeof(InterfaceList));
+    HardwareIdStatus = STATUS_SUCCESS;
+    HardwareIds = NULL;
+    HardwareIdBytes = 0;
+    MemoryDeletes = DeviceCreates = QueueCreates = InterfaceCreates = WaitLockCreates = 0;
     MapFailure = Maps = Unmaps = Writes = ChannelReads = LastTrigger = 0;
     StaleReady = MissingReady = LoseClockOnWait = RejectPower = FALSE;
     Now = 0;
@@ -362,22 +587,22 @@ static VOID Request(ULONG Channel, size_t InputBytes, size_t OutputBytes, ULONG 
     Information = (ULONG_PTR)-1;
     NtcIoControl(TEST_QUEUE, TEST_REQUEST, OutputBytes, InputBytes, Ioctl);
     CHECK(Completed == Expected);
-    CHECK(Information == (Expected == STATUS_SUCCESS ? sizeof(T70_NTC_READING) : 0));
+    CHECK(Information == (Expected == STATUS_SUCCESS ? sizeof(MTK_NTC_READING) : 0));
     if (Expected != STATUS_SUCCESS) {
         CHECK(BufferedIo.Reading.RawCode == Channel && BufferedIo.Reading.MilliCelsius == -777);
         CHECK(BufferedIo.Reading.DeciKelvin == 777);
     }
 }
 static VOID Read(ULONG Channel, NTSTATUS Expected) {
-    Request(Channel, sizeof(ULONG), sizeof(T70_NTC_READING), IOCTL_T70_READ_NTC, Expected);
+    Request(Channel, sizeof(ULONG), sizeof(MTK_NTC_READING), IOCTL_MTK_READ_NTC, Expected);
 }
 
 static VOID ReadSoc(ULONG Sensor, NTSTATUS Expected) {
-    Request(Sensor, sizeof(ULONG), sizeof(T70_NTC_READING), IOCTL_T70_READ_SOC_TEMP, Expected);
+    Request(Sensor, sizeof(ULONG), sizeof(MTK_NTC_READING), IOCTL_MTK_READ_SOC_TEMP, Expected);
 }
 
 static VOID PrimeLvts(BOOLEAN BlankFuses) {
-    for (ULONG Index = 0; Index < T70_SOC_SENSOR_COUNT; Index++) {
+    for (ULONG Index = 0; Index < MTK_SOC_SENSOR_COUNT; Index++) {
         ULONG *Bank = SocRegisters + (Index / 4) * (LVTS_BANK_BYTES / 4);
         Bank[0] |= LVTS_MON_ENABLE | (1u << (Index % 4));
         Bank[LVTS_CLOCK_ENABLE / 4] = 1;
@@ -419,7 +644,7 @@ static VOID CheckLvts(VOID) {
     CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
     CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     ULONG BaselineWrites = Writes;
-    ReadSoc(T70_SOC_SENSOR_COUNT + 1, STATUS_INVALID_PARAMETER);
+    ReadSoc(MTK_SOC_SENSOR_COUNT + 1, STATUS_INVALID_PARAMETER);
     ReadSoc(1, STATUS_DEVICE_NOT_READY); // Gated before any bank MMIO.
     CHECK(!SocReads);
     SocClock = 0;
@@ -439,7 +664,7 @@ static VOID CheckLvts(VOID) {
     ReadSoc(1, STATUS_SUCCESS);
     CHECK(BufferedIo.Reading.MilliCelsius == 0); // Programmed R keeps golden 0.
     SocFuse[0] = 62u << 24;
-    for (ULONG Id = 1; Id <= T70_SOC_SENSOR_COUNT; Id++) {
+    for (ULONG Id = 1; Id <= MTK_SOC_SENSOR_COUNT; Id++) {
         ReadSoc(Id, STATUS_SUCCESS);
         CHECK(BufferedIo.Reading.RawCode == 16385 - Id);
         CHECK(BufferedIo.Reading.MilliCelsius == 31000 + (250460 * (Id - 1)) / 16384);
@@ -595,6 +820,208 @@ static VOID CheckThermalWait(VOID) {
     CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS && Unmaps == ResourceCount);
 }
 
+static const WCHAR ControllerIds[] = L"ACPI\\VEN_HANA&DEV_6794\0ACPI\\HANA6794\0*HANA6794\0";
+static const WCHAR SensorIds[] = L"ACPI\\VEN_HANA&DEV_679C\0ACPI\\HANA679C\0*HANA679C\0";
+
+static VOID CheckRole(VOID) {
+    static const WCHAR Lower[] = L"*hana679c\0acpi\\hana679c\0";
+    static const WCHAR Longer[] = L"ACPI\\HANA679C0\0ACPI\\HANA679\0";
+    static const WCHAR Open[] = L"ACPI\\HANA679C";
+
+    CHECK(NtcIdsNameSensor(SensorIds, sizeof(SensorIds)));
+    CHECK(NtcIdsNameSensor(Lower, sizeof(Lower)));
+    CHECK(!NtcIdsNameSensor(ControllerIds, sizeof(ControllerIds)));
+    CHECK(!NtcIdsNameSensor(Longer, sizeof(Longer)));
+    CHECK(!NtcIdsNameSensor(Open, sizeof(Open) - sizeof(WCHAR)));  // No terminator.
+    CHECK(!NtcIdsNameSensor(SensorIds, 0));
+    CHECK(!NtcIdsNameSensor(L"", sizeof(WCHAR)));
+
+    /* NTC0 publishes the provider interface; a sensor gets the provider lock. */
+    for (ULONG Role = 0; Role < 2; Role++) {
+        PWDFDEVICE_INIT Init = TEST_INIT;
+        ResetFixture();
+        HardwareIds = Role ? SensorIds : ControllerIds;
+        HardwareIdBytes = Role ? sizeof(SensorIds) : sizeof(ControllerIds);
+        CHECK(NtcAdd(NULL, Init) == STATUS_SUCCESS);
+        CHECK(MemoryDeletes == 1 && DeviceCreates == 1 && QueueCreates == 2);
+        CHECK(Device.Sensor == (BOOLEAN)Role && Device.ThermalStopping);
+        CHECK(Device.ThermalWaitQueue == TEST_WAIT_QUEUE && Device.ThermalTimer == TEST_TIMER);
+        CHECK(Device.ThermalTimerLock == TEST_LOCK);
+        CHECK(InterfaceCreates == 1 - Role && WaitLockCreates == Role);
+        CHECK(Device.ProviderLock == (Role ? TEST_WAIT_LOCK : NULL));
+    }
+    ResetFixture();
+    HardwareIdStatus = STATUS_INSUFFICIENT_RESOURCES;
+    CHECK(NtcAdd(NULL, TEST_INIT) == STATUS_INSUFFICIENT_RESOURCES && !DeviceCreates);
+}
+
+static VOID SensorFixture(VOID) {
+    static const WCHAR Path[] = L"\\??\\ACPI#HANA6794#0#{c5e8b4ee-ea13-456d-b2d7-7e314f0b3e56}";
+    ResetFixture();
+    Device.Sensor = TRUE;
+    Device.ProviderLock = TEST_WAIT_LOCK;
+    DescriptorCount = 0;
+    PendingThermal = NULL;
+    NextPoll = 0;
+    WaitQueueStarts = WaitQueuePurges = QueueRefs = 0;
+    CancelOnRetrieve = FALSE;
+    RtlCopyMemory(InterfaceList, Path, sizeof(Path));
+}
+
+static ULONG SensorThermalRead(NTSTATUS Expected) {
+    ThermalRequest(TEST_IMMEDIATE, 0, 0, MAXULONG);
+    CHECK(Completed == Expected && !WaitLocked);
+    CHECK(Information == (Expected == STATUS_SUCCESS ? sizeof(ULONG) : 0));
+    return ThermalIo[1].Output;
+}
+
+static VOID CheckSensor(VOID) {
+    /* Prepare: no resources, CHAN from ACPI, never any MMIO. */
+    SensorFixture();
+    DescriptorCount = 1;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR && !ChanCalls);
+    DescriptorCount = 0;
+    ChanStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_OBJECT_NAME_NOT_FOUND);
+    ChanStatus = STATUS_SUCCESS;
+    ChanType = ACPI_METHOD_ARGUMENT_STRING;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_DATA_ERROR);
+    ChanType = ACPI_METHOD_ARGUMENT_INTEGER;
+    ChanLength = 2;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_DATA_ERROR);
+    ChanLength = sizeof(ULONGLONG);
+    ChanValue = 1ULL << 32;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_DATA_ERROR);
+    ChanValue = 2;  // NTC0 has channels 0 and 1 only.
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    ChanValue = 1;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS && Device.SensorChannel == 1);
+    ChanLength = sizeof(ULONG);
+    ChanValue = 0;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS && Device.SensorChannel == 0);
+    CHECK(ChanCalls == 7 && !Maps && !CkstCalls);
+
+    /* Immediate reads before D0 entry go nowhere. */
+    Device.ThermalWaitQueue = TEST_WAIT_QUEUE;
+    Device.ThermalTimer = TEST_TIMER;
+    Device.ThermalTimerLock = TEST_LOCK;
+    Device.ThermalStopping = TRUE;
+    SensorThermalRead(STATUS_DEVICE_NOT_READY);
+    CHECK(!InterfaceLookups);
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && Device.Online && WaitQueueStarts == 1);
+    CHECK(!CkstCalls && !Writes && !RestoreClockCalls);
+
+    /* Provider lookup: NTC0 not started yet, lookup failure, duplicates. */
+    InterfaceList[0] = 0;
+    SensorThermalRead(STATUS_DEVICE_NOT_READY);
+    CHECK(InterfaceLookups == 1 && PoolFrees == 1 && !TargetCreates);
+    InterfaceStatus = STATUS_INVALID_DEVICE_REQUEST;
+    SensorThermalRead(STATUS_INVALID_DEVICE_REQUEST);
+    CHECK(InterfaceLookups == 2 && PoolFrees == 1 && !TargetCreates);
+    InterfaceStatus = STATUS_SUCCESS;
+    {
+        static const WCHAR Two[] = L"\\??\\A\0\\??\\B\0";
+        RtlCopyMemory(InterfaceList, Two, sizeof(Two));
+        SensorThermalRead(STATUS_DEVICE_CONFIGURATION_ERROR);
+        CHECK(InterfaceLookups == 3 && PoolFrees == 2 && !TargetCreates);
+    }
+    {
+        static const WCHAR Path[] = L"\\??\\ACPI#HANA6794#0#{c5e8b4ee-ea13-456d-b2d7-7e314f0b3e56}";
+        RtlZeroMemory(InterfaceList, sizeof(InterfaceList));
+        RtlCopyMemory(InterfaceList, Path, sizeof(Path));
+    }
+    TargetCreateStatus = STATUS_INSUFFICIENT_RESOURCES;
+    SensorThermalRead(STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(TargetCreates == 1 && !TargetOpens && PoolFrees == 3 && !Device.Provider);
+    TargetCreateStatus = STATUS_SUCCESS;
+    TargetOpenStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+    SensorThermalRead(STATUS_OBJECT_NAME_NOT_FOUND);
+    CHECK(TargetOpens == 1 && ProviderDeletes == 1 && PoolFrees == 4 && !Device.Provider && !ProviderReads);
+    TargetOpenStatus = STATUS_SUCCESS;
+
+    /* Open once, then reuse the target for every sample of channel CHAN. */
+    CHECK(SensorThermalRead(STATUS_SUCCESS) == 3054);
+    CHECK(Device.Provider == TEST_PROVIDER && TargetOpens == 2 && PoolFrees == 5);
+    CHECK(ProviderReads == 1 && LastProviderChannel == 0);
+    Device.SensorChannel = 1;
+    CHECK(SensorThermalRead(STATUS_SUCCESS) == 3054);
+    CHECK(InterfaceLookups == 6 && TargetOpens == 2 && ProviderReads == 2 && LastProviderChannel == 1);
+    Device.SensorChannel = 0;
+
+    /* Only a complete, self-consistent sample reaches the thermal zone. */
+    ProviderStatus = STATUS_IO_TIMEOUT;
+    SensorThermalRead(STATUS_IO_TIMEOUT);
+    ProviderStatus = STATUS_SUCCESS;
+    ProviderBytes = sizeof(MTK_NTC_READING) - 1;
+    SensorThermalRead(STATUS_DEVICE_DATA_ERROR);
+    ProviderBytes = sizeof(MTK_NTC_READING);
+    ProviderReading.DeciKelvin = 3055;
+    SensorThermalRead(STATUS_DEVICE_DATA_ERROR);
+    ProviderReading = (MTK_NTC_READING){0x1000, 32263, 3054};
+    SensorThermalRead(STATUS_DEVICE_DATA_ERROR);
+    ProviderReading = (MTK_NTC_READING){2048, 32263, 3054};
+    CHECK(ProviderReads == 6 && TargetOpens == 2 && ProviderDeletes == 1);
+
+    /* Raw channel and LVTS requests belong to NTC0. */
+    Read(0, STATUS_INVALID_DEVICE_REQUEST);
+    ReadSoc(0, STATUS_INVALID_DEVICE_REQUEST);
+    CHECK(ProviderReads == 6);
+
+    /* NTC0 query-removed: no I/O; canceled: the reopened target is used;
+     * removed: the stale target is dropped and the new NTC0 opened. */
+    ProviderState = WdfIoTargetClosedForQueryRemove;
+    SensorThermalRead(STATUS_DEVICE_NOT_READY);
+    CHECK(ProviderReads == 6 && ProviderDeletes == 1 && InterfaceLookups == 6);
+    ProviderState = WdfIoTargetStarted;
+    CHECK(SensorThermalRead(STATUS_SUCCESS) == 3054 && ProviderReads == 7);
+    ProviderState = WdfIoTargetClosed;
+    CHECK(SensorThermalRead(STATUS_SUCCESS) == 3054);
+    CHECK(ProviderDeletes == 2 && InterfaceLookups == 7 && TargetOpens == 3 && ProviderReads == 8);
+    ProviderState = WdfIoTargetDeleted;
+    CHECK(SensorThermalRead(STATUS_SUCCESS) == 3054);
+    CHECK(ProviderDeletes == 3 && InterfaceLookups == 8 && TargetOpens == 4 && ProviderReads == 9);
+
+    /* Never sends from an elevated IRQL. */
+    CurrentIrql = DISPATCH_LEVEL;
+    SensorThermalRead(STATUS_INVALID_DEVICE_STATE);
+    CurrentIrql = PASSIVE_LEVEL;
+    CHECK(ProviderReads == 9);
+
+    /* Threshold wait at the slower thermistor poll interval. */
+    ThermalRequest(TEST_REQUEST, THERMAL_WAIT_READ_TIMEOUT_NONE, 3054, 3054 + 20);
+    CHECK(PendingThermal == TEST_REQUEST && Information == (ULONG_PTR)-1);
+    CHECK(NextPoll == Now + SENSOR_POLL_100NS);
+    FireThermalPoll();
+    CHECK(Information == (ULONG_PTR)-1 && PendingThermal && NextPoll == Now + SENSOR_POLL_100NS);
+    ProviderReading = (MTK_NTC_READING){1100, 60000, 3332};
+    FireThermalPoll();
+    CHECK(Completed == STATUS_SUCCESS && Information == sizeof(ULONG) && ThermalIo[0].Output == 3332);
+    CHECK(!PendingThermal && !NextPoll && ProviderReads == 12);
+
+    ThermalRequest(TEST_REQUEST, 2500, 0, MAXULONG);
+    CHECK(PendingThermal && NextPoll == Now + SENSOR_POLL_100NS && WaitContext.Deadline == Now + 25000000);
+    ProviderStatus = STATUS_IO_TIMEOUT;
+    FireThermalPoll();
+    CHECK(Completed == STATUS_IO_TIMEOUT && Information == 0 && !PendingThermal && !NextPoll);
+    ProviderStatus = STATUS_SUCCESS;
+
+    /* D0 exit purges waits; nothing is read while powered down. */
+    ThermalRequest(TEST_REQUEST, THERMAL_WAIT_READ_TIMEOUT_NONE, 0, MAXULONG);
+    CHECK(PendingThermal && NextPoll);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && !Device.Online);
+    CHECK(WaitQueuePurges == 1 && !PendingThermal && !NextPoll);
+    ULONG ReadsBefore = ProviderReads;
+    NtcThermalPoll(TEST_TIMER);
+    SensorThermalRead(STATUS_DEVICE_NOT_READY);
+    CHECK(ProviderReads == ReadsBefore && Device.Provider == TEST_PROVIDER);
+
+    /* Release drops the NTC0 handle; no MMIO was ever mapped. */
+    CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CHECK(!Device.Provider && ProviderDeletes == 4 && !WaitLocked);
+    CHECK(!Maps && !Unmaps && !Writes && !ChannelReads && !SocReads && !CkstCalls);
+    CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS && ProviderDeletes == 4);
+}
+
 int TestMain(VOID) {
     TestWdf[WdfObjectGetTypedContextWorkerTableIndex] = (WDFFUNC)TestContext;
     TestWdf[WdfCmResourceListGetCountTableIndex] = (WDFFUNC)TestCount;
@@ -617,6 +1044,22 @@ int TestMain(VOID) {
     TestWdf[WdfTimerStopTableIndex] = (WDFFUNC)TestTimerStop;
     TestWdf[WdfSpinLockAcquireTableIndex] = (WDFFUNC)TestAcquire;
     TestWdf[WdfSpinLockReleaseTableIndex] = (WDFFUNC)TestRelease;
+    TestWdf[WdfIoTargetGetStateTableIndex] = (WDFFUNC)TestTargetState;
+    TestWdf[WdfIoTargetCreateTableIndex] = (WDFFUNC)TestTargetCreate;
+    TestWdf[WdfIoTargetOpenTableIndex] = (WDFFUNC)TestTargetOpen;
+    TestWdf[WdfObjectDeleteTableIndex] = (WDFFUNC)TestDelete;
+    TestWdf[WdfWaitLockAcquireTableIndex] = (WDFFUNC)TestWaitAcquire;
+    TestWdf[WdfWaitLockReleaseTableIndex] = (WDFFUNC)TestWaitRelease;
+    TestWdf[WdfFdoInitAllocAndQueryPropertyTableIndex] = (WDFFUNC)TestQueryProperty;
+    TestWdf[WdfMemoryGetBufferTableIndex] = (WDFFUNC)TestMemoryBuffer;
+    TestWdf[WdfDeviceInitSetPnpPowerEventCallbacksTableIndex] = (WDFFUNC)TestSetPower;
+    TestWdf[WdfDeviceInitSetRequestAttributesTableIndex] = (WDFFUNC)TestSetRequestAttributes;
+    TestWdf[WdfDeviceCreateTableIndex] = (WDFFUNC)TestDeviceCreate;
+    TestWdf[WdfIoQueueCreateTableIndex] = (WDFFUNC)TestQueueCreate;
+    TestWdf[WdfSpinLockCreateTableIndex] = (WDFFUNC)TestSpinLockCreate;
+    TestWdf[WdfTimerCreateTableIndex] = (WDFFUNC)TestTimerCreate;
+    TestWdf[WdfWaitLockCreateTableIndex] = (WDFFUNC)TestWaitLockCreate;
+    TestWdf[WdfDeviceCreateDeviceInterfaceTableIndex] = (WDFFUNC)TestCreateInterface;
 
     for (ULONG Index = 0; Index < ResourceCount; Index++) {
         ResetFixture();
@@ -686,9 +1129,9 @@ int TestMain(VOID) {
     RejectPower = FALSE;
     CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     ULONG BaselineWrites = Writes;
-    Request(0, 0, sizeof(T70_NTC_READING), IOCTL_T70_READ_NTC, STATUS_INVALID_PARAMETER);
-    Request(0, sizeof(ULONG), 4, IOCTL_T70_READ_NTC, STATUS_BUFFER_TOO_SMALL);
-    Request(0, sizeof(ULONG), sizeof(T70_NTC_READING), 0, STATUS_INVALID_DEVICE_REQUEST);
+    Request(0, 0, sizeof(MTK_NTC_READING), IOCTL_MTK_READ_NTC, STATUS_INVALID_PARAMETER);
+    Request(0, sizeof(ULONG), 4, IOCTL_MTK_READ_NTC, STATUS_BUFFER_TOO_SMALL);
+    Request(0, sizeof(ULONG), sizeof(MTK_NTC_READING), 0, STATUS_INVALID_DEVICE_REQUEST);
     Read(2, STATUS_INVALID_PARAMETER);
     CHECK(Writes == BaselineWrites);
 
@@ -737,5 +1180,7 @@ int TestMain(VOID) {
     CheckLvts();
     CheckLvtsClockResume();
     CheckThermalWait();
+    CheckRole();
+    CheckSensor();
     return Failure;
 }

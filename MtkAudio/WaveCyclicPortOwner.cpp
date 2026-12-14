@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "WaveCyclicPortOwner.h"
 static NTSTATUS Exact(NTSTATUS S){return S==STATUS_SUCCESS?S:(NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S);}
-NTSTATUS T70WaveCyclicPortWithdraw(T70_WAVECYCLIC_PORT_OWNER *O){
+NTSTATUS MtkWaveCyclicPortWithdraw(MTK_WAVECYCLIC_PORT_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  O->PublicationClosed=true;
  if(!O->Registered)return STATUS_SUCCESS;
@@ -11,7 +11,7 @@ NTSTATUS T70WaveCyclicPortWithdraw(T70_WAVECYCLIC_PORT_OWNER *O){
  O->Registered=false;O->RegisteredDevice=nullptr;
  return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveCyclicPortPublish(T70_WAVECYCLIC_PORT_OWNER *O,PDEVICE_OBJECT D){
+NTSTATUS MtkWaveCyclicPortPublish(MTK_WAVECYCLIC_PORT_OWNER *O,PDEVICE_OBJECT D){
  if(!O||!D||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(D!=O->OpenDevice||!O->Initialized||!O->Port||!O->Miniport||O->Registered||O->PublicationClosed||O->Unregister)
   return STATUS_INVALID_DEVICE_STATE;
@@ -21,14 +21,14 @@ NTSTATUS T70WaveCyclicPortPublish(T70_WAVECYCLIC_PORT_OWNER *O,PDEVICE_OBJECT D)
  if(S!=STATUS_SUCCESS)return S;
  if(!U)return STATUS_DEVICE_DATA_ERROR;
  O->Unregister=U;
- static WCHAR Name[]={'T','7','0','W','a','v','e',0};
+ static WCHAR Name[]={'M','t','k','W','a','v','e',0};
  S=Exact(PcRegisterSubdevice(D,Name,O->Port));
  if(S!=STATUS_SUCCESS){O->Unregister=nullptr;U->Release();return S;}
  O->RegisteredDevice=D;O->Registered=true;return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveCyclicPortClose(T70_WAVECYCLIC_PORT_OWNER *O,NTSTATUS (*Confirm)(void *),void *Context){
+NTSTATUS MtkWaveCyclicPortClose(MTK_WAVECYCLIC_PORT_OWNER *O,NTSTATUS (*Confirm)(void *),void *Context){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- NTSTATUS Withdraw=T70WaveCyclicPortWithdraw(O);
+ NTSTATUS Withdraw=MtkWaveCyclicPortWithdraw(O);
  if(Withdraw!=STATUS_SUCCESS){O->CleanupStatus=Withdraw;return Withdraw;}
  if(O->Miniport){
   // Init can have succeeded internally even when the enclosing Port.Init fails.
@@ -47,13 +47,13 @@ NTSTATUS T70WaveCyclicPortClose(T70_WAVECYCLIC_PORT_OWNER *O,NTSTATUS (*Confirm)
  if(U)U->Release();if(P)P->Release();if(M)M->Release();
  O->CleanupStatus=STATUS_SUCCESS;return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveCyclicPortOpen(T70_WAVECYCLIC_PORT_OWNER *O,PDEVICE_OBJECT D,PIRP I,
- PUNKNOWN Parent,PUNKNOWN Adapter,PRESOURCELIST R,const T70_WAVECYCLIC_MINIPORT_PROVIDER &Provider,
+NTSTATUS MtkWaveCyclicPortOpen(MTK_WAVECYCLIC_PORT_OWNER *O,PDEVICE_OBJECT D,PIRP I,
+ PUNKNOWN Parent,PUNKNOWN Adapter,PRESOURCELIST R,const MTK_WAVECYCLIC_MINIPORT_PROVIDER &Provider,
  NTSTATUS (*Confirm)(void *),void *Context){
  if(!O||!D||!I||!Parent||!R||!Confirm||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->Attempted||O->Miniport||O->Port)return STATUS_INVALID_DEVICE_STATE;
  O->Attempted=true;O->OpenDevice=D;
- NTSTATUS S=T70WaveCyclicMiniport::Create(Parent,Provider,&O->Miniport);
+ NTSTATUS S=MtkWaveCyclicMiniport::Create(Parent,Provider,&O->Miniport);
  if(S!=STATUS_SUCCESS){O->InitStatus=S;return S;}
  static const GUID Cyclic={0xb4c90a2a,0x5791,0x11d0,{0x86,0xf9,0,0xa0,0xc9,0x11,0xb5,0x44}};
  PPORT P=nullptr;S=Exact(PcNewPort(&P,Cyclic));
@@ -64,6 +64,6 @@ NTSTATUS T70WaveCyclicPortOpen(T70_WAVECYCLIC_PORT_OWNER *O,PDEVICE_OBJECT D,PIR
  }
  O->Port=P;
  S=Exact(P->Init(D,I,O->Miniport,Adapter,R));O->InitStatus=S;
- if(S!=STATUS_SUCCESS){T70WaveCyclicPortClose(O,Confirm,Context);return S;}
+ if(S!=STATUS_SUCCESS){MtkWaveCyclicPortClose(O,Confirm,Context);return S;}
  O->Initialized=true;return STATUS_SUCCESS;
 }

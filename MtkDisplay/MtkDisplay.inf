@@ -5,7 +5,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/26/2026,0.1.2.0
+DriverVer=12/11/2026,0.1.4.1
 CatalogFile=MtkDisplay.cat
 PnpLockdown=1
 [DestinationDirs]
@@ -31,6 +31,6 @@ ServiceBinary=%12%\MtkDisplay.sys
 [DriverFiles]
 MtkDisplay.sys
 [Strings]
-Provider="T70Pro Port Project"
-Device="T70Pro inherited framebuffer display"
-Disk="T70Pro Display Driver"
+Provider="MT6789 Port Project"
+Device="MT6789 inherited framebuffer display"
+Disk="MT6789 Display Driver"

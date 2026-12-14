@@ -12,15 +12,15 @@ examines data flow only; no trigger or MMIO operation was executed or added.
 AFE `irq_data` at .rodata 0x928, length 0x6c0, contains 27 records of 0x40
 bytes with IDs 0..26. All records have count shift 0 at +8 and count mask
 0x3ffff at +0xc: an 18-bit unshifted field. Count register offsets at +4 vary
-by IRQ. The runtime uses the memif's assigned IRQ descriptor. Correction below: T70's
+by IRQ. The runtime uses the memif's assigned IRQ descriptor. Correction below: MT6789's
 probe initializes a fixed table with DL1 assigned IRQ0 and const_irq=1; the
 startup dynamic-allocation fallback does not make this board's DL1 dynamic.
 The descriptor alone still does not establish a Windows driver's ownership.
 No register addresses or IRQ allocation decisions are emitted by the new API.
 
-`T70AfeIrqCountField` accepts positive frame counts through 0x3ffff and returns
+`MtkAfeIrqCountField` accepts positive frame counts through 0x3ffff and returns
 the count unchanged. Zero is rejected as an invalid period policy, not assigned
-a guessed hardware meaning. `T70AfeDl1IrqCount` first revalidates every field of
+a guessed hardware meaning. `MtkAfeDl1IrqCount` first revalidates every field of
 the prepared snapshot, then applies that bound to its PeriodFrames. Under the
 currently accepted geometry, the largest period is 98304 bytes and the smallest
 frame is 2 bytes, so 49152 frames is the reachable maximum. The field helper's
@@ -123,7 +123,7 @@ The related binding
 https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/sound/mt8186-afe-pcm.yaml
 specifies `mediatek,mt8186-sound` and one external interrupt. It is a device
 resource description, not an MT6789 register-clear or per-bit ownership contract.
-It does not establish bit 31's source or who may acknowledge it on T70.
+It does not establish bit 31's source or who may acknowledge it on MT6789.
 
 Searches for MT6789-specific IRQ31/W1C documentation did not yield a primary
 hardware specification establishing those properties. This is a search result

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_ALLOCATION_H
-#define T70_MALI_ALLOCATION_H
+#ifndef MTK_MALI_ALLOCATION_H
+#define MTK_MALI_ALLOCATION_H
 #include "Wddm.h"
 #include <dispmprt.h>
 #include "AllocationAbi.h"

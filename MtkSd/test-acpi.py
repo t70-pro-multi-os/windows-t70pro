@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Run the T70 Pro SD clock, pad and detect methods under ACPICA."""
+"""Run the tablet SD clock, pad and detect methods under ACPICA."""
 import argparse
 from pathlib import Path
 import re
@@ -31,11 +31,21 @@ def fixture(path, fields):
 
 good = {
     "SCMX": 0x13000077, "SCST": 0x84080000, "IAXI": 0,
+    "MPC0": 0, "MPC1": 0, "MPWR": 0,
+    "MSC0": 0, "MSC1": 0, "MSPW": 0,
     "GRAD": 1, "GREV": 1, "GPIN": 188, "GIRQ": 126,
     "SDD0": 0, "SDIN": 0x80, "SDM0": 0, "SDDR": 0x10400 & ~0x1F00,
     "SDM1": 0x12345678, "SDM2": 0x44411111, "PIES": 0x100007C,
     "PDRV": 0x436DB600, "PUPD": 0x18000001, "PRZV": 0x2A00003E, "PROV": 0x30000001,
 }
+# MAINPLL = 2184 MHz (PCW 0x150000, postdiv 1) -> MAINPLL/12 = 182 MHz (mux 2).
+mainpll_2184 = {"MPC0": 0xFF800001, "MPC1": 0x00150000, "MPWR": 1}
+# MSDCPLL = 400 MHz (VCO 1600 MHz, PCW 0x0F6276, postdiv 4) -> MSDCPLL/2 = 200 MHz (mux 4).
+msdcpll_400 = {"MSC0": 1, "MSC1": 0x020F6276, "MSPW": 1}
+# MSDCPLL = 384 MHz (VCO 1536 MHz, PCW 0x0EC4EC, postdiv 4) -> MSDCPLL/2 = 192 MHz (mux 4).
+msdcpll_384 = {"MSC0": 1, "MSC1": 0x020EC4EC, "MSPW": 1}
+top_set_main = (0x10000084, 0x200)
+top_set_msdc = (0x10000084, 0x400)
 
 bus_open = (0x1000108c, 0x10)
 bus_stop = (0x10001088, 0x10)
@@ -87,15 +97,39 @@ cases = [
     ("already stopped", "SCOP 3", {"SCST": 0x84090010}, 1, []),
     ("configure sampling", "SDTC", {}, 1, tune),
     ("sampling with clock stopped", "SDTC", {"SCST": 0x84090000}, 0, []),
+    ("SCFR 26 MHz fallback", "SCFR", {}, 26000000, []),
+    ("SCFR gated", "SCFR", {"SCMX": 0x13008077}, 0, []),
+    ("SCFR unsupported mux 1", "SCFR", {"SCMX": 0x13000177}, 0, []),
+    ("SCFR MAINPLL/12 without PLL", "SCFR", {"SCMX": 0x13000277}, 0, []),
+    ("SCFR MAINPLL/12 182 MHz", "SCFR", {"SCMX": 0x13000277} | mainpll_2184, 182000000, []),
+    ("SCFR MSDCPLL/2 200 MHz", "SCFR", {"SCMX": 0x13000477} | msdcpll_400, 200000000, []),
+    ("SCFR MSDCPLL/2 192 MHz", "SCFR", {"SCMX": 0x13000477} | msdcpll_384, 192000000, []),
+    ("SCOP 1 selects MAINPLL/12", "SCOP 1", {"SCST": 0x84090000} | mainpll_2184,
+     0, [top_select, top_set_main, top_commit]),
+    ("SCOP 1 retained MAINPLL/12", "SCOP 1", {"SCST": 0x84090000, "SCMX": 0x13000277} | mainpll_2184,
+     1, []),
+    ("SCOP 1 prefers MSDCPLL/2", "SCOP 1", {"SCST": 0x84090000} | mainpll_2184 | msdcpll_400,
+     0, [top_select, top_set_msdc, top_commit]),
+    ("SCOP 1 retained MSDCPLL/2", "SCOP 1", {"SCST": 0x84090000, "SCMX": 0x13000477} | msdcpll_400,
+     1, []),
+    ("SCOP 2 open MAINPLL/12", "SCOP 2", {"SCMX": 0x13000277} | mainpll_2184, 1, []),
+    ("SCOP 2 open MSDCPLL/2", "SCOP 2", {"SCMX": 0x13000477} | msdcpll_400, 1, []),
+    ("SCOP 2 rejects MAINPLL mux if PLL off", "SCOP 2", {"SCMX": 0x13000277}, 0, []),
+    ("SDTC with MAINPLL/12", "SDTC", {"SCMX": 0x13000277} | mainpll_2184, 1, tune),
+    ("SDTC with MSDCPLL/2", "SDTC", {"SCMX": 0x13000477} | msdcpll_400, 1, tune),
+    # sdport.sys accepts paging and hibernation only on a slot whose card
+    # child (_ADR 8) is not removable.
+    ("card child address", "SDMM._ADR", {}, 8, []),
+    ("card child not removable", "SDMM._RMV", {}, 0, []),
 ]
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--dsdt", type=Path, default=Path(__file__).resolve().parents[2] /
                     "Silicium-ACPI/Platforms/Teclast/t70pro/DSDT.asl")
 args = parser.parse_args()
-parent_fields = {"IAXI", "GRAD", "GREV", "GPIN", "GIRQ"}
+parent_fields = {"IAXI", "MPC0", "MPC1", "MPWR", "GRAD", "GREV", "GPIN", "GIRQ"}
 fields = {name: ("\\_SB." if name in parent_fields else "\\_SB.SDC1.") + name for name in good}
-with tempfile.TemporaryDirectory(prefix="t70-sd-acpi-") as temp:
+with tempfile.TemporaryDirectory(prefix="woa-sd-acpi-") as temp:
     path = Path(temp)
     dsdt = compile_asl(args.dsdt, path / "DSDT")
     mock = fixture(path, fields)
@@ -111,4 +145,4 @@ with tempfile.TemporaryDirectory(prefix="t70-sd-acpi-") as temp:
             r"SystemMemory Write:\s+Val ([0-9A-F]+) Addr ([0-9A-F]+) BitWidth 20", trace)]
         assert readback == [value] and actual_writes == writes, (case, readback, actual_writes, trace)
         assert not re.search(r"\bAE_[A-Z_]+\b", trace), (case, trace)
-print(f"T70 Pro SD ACPI checks passed: {len(cases)}")
+print(f"SD ACPI checks passed: {len(cases)}")

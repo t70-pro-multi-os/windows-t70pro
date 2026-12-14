@@ -3,7 +3,7 @@
 # driven by key presses sent through the harness's cmd file.
 set -euo pipefail
 S=/mnt/mac/private/tmp/claude-501/-Users-you--tmp/b787dcb2-42ea-4d7b-93c1-f4cf5d10879c/scratchpad/mk
-W=~/t70q/kit-test/inter
+W=~/woaq/kit-test/inter
 mkdir "$W" && cd "$W"
 cp --sparse=always ../full/stick.img inter-stick.img
 truncate -s 64G target.img

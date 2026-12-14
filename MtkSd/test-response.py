@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 root=Path(__file__).resolve().parent
-with tempfile.TemporaryDirectory(prefix='t70-sd-response-') as tmp:
+with tempfile.TemporaryDirectory(prefix='woa-sd-response-') as tmp:
     exe=Path(tmp)/'response-test'
     subprocess.run([os.environ.get('CC', 'clang'),'-std=c11','-Wall','-Wextra','-Werror',
                     '-fsanitize=address,undefined','-fno-sanitize-recover=all',

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_MFG_H
-#define T70_MALI_MFG_H
+#ifndef MTK_MALI_MFG_H
+#define MTK_MALI_MFG_H
 #include "MaliJm.h"
 enum {MaliMfgSpm=0,MaliMfgInfraAo=1};
 #define MALI_MFG_DOMAINS 4u

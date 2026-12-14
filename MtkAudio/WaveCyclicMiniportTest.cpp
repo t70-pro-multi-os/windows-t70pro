@@ -48,16 +48,16 @@ static NTSTATUS Factory(void *V,IPortWaveCyclic *P,PKSDATAFORMAT F,PMINIPORTWAVE
 }
 static NTSTATUS Confirm(void *P){return *(NTSTATUS *)P;}
 static NTSTATUS BlockConfirm(void *){BlockCall();return STATUS_SUCCESS;}
-static T70WaveCyclicMiniport *GateObject;
+static MtkWaveCyclicMiniport *GateObject;
 static void CloseDuringCall(){
  NTSTATUS S=0;C(GateObject->Close(Confirm,&S)==STATUS_DEVICE_NOT_READY);
  PPCFILTER_DESCRIPTOR D=(PPCFILTER_DESCRIPTOR)1;C(GateObject->GetDescription(&D)==STATUS_DEVICE_NOT_READY&&D==(void*)1);
 }
 int main(){
- Owner O;Context X;T70_WAVECYCLIC_MINIPORT_PROVIDER B={&X,Initialize,Factory};T70WaveCyclicMiniport *M=nullptr;
- Fail=true;C(T70WaveCyclicMiniport::Create(&O,B,&M)==STATUS_INSUFFICIENT_RESOURCES&&!M&&O.Refs==1);Fail=false;
- auto Bad=B;Bad.Create=nullptr;C(T70WaveCyclicMiniport::Create(&O,Bad,&M)==STATUS_DEVICE_NOT_READY&&!M);
- C(T70WaveCyclicMiniport::Create(&O,B,&M)==0&&O.Refs==2);
+ Owner O;Context X;MTK_WAVECYCLIC_MINIPORT_PROVIDER B={&X,Initialize,Factory};MtkWaveCyclicMiniport *M=nullptr;
+ Fail=true;C(MtkWaveCyclicMiniport::Create(&O,B,&M)==STATUS_INSUFFICIENT_RESOURCES&&!M&&O.Refs==1);Fail=false;
+ auto Bad=B;Bad.Create=nullptr;C(MtkWaveCyclicMiniport::Create(&O,Bad,&M)==STATUS_DEVICE_NOT_READY&&!M);
+ C(MtkWaveCyclicMiniport::Create(&O,B,&M)==0&&O.Refs==2);
  PPCFILTER_DESCRIPTOR Desc=(PPCFILTER_DESCRIPTOR)1;C(M->GetDescription(&Desc)==STATUS_DEVICE_NOT_READY&&Desc==(void *)1);
  const GUID Id={0xb4c90a27,0x5791,0x11d0,{0x86,0xf9,0,0xa0,0xc9,0x11,0xb5,0x44}};void *Q=nullptr;
  C(M->QueryInterface(Id,&Q)==0&&Q==static_cast<IMiniportWaveCyclic *>(M));C(M->Release()==1);
@@ -155,19 +155,19 @@ int main(){
  C(M->DataRangeIntersection(0,&Client.DataRange,K.DataRanges[0],104,Output,&L)==STATUS_DEVICE_NOT_READY);
  C(M->Close(nullptr,nullptr)==0);C(M->Release()==0&&O.Refs==1&&X.P.Refs==1);
  for(NTSTATUS Status:{STATUS_DEVICE_DATA_ERROR,(NTSTATUS)0x103,(NTSTATUS)1}){
-  X.InitStatus=Status;C(T70WaveCyclicMiniport::Create(&O,B,&M)==0);
+  X.InitStatus=Status;C(MtkWaveCyclicMiniport::Create(&O,B,&M)==0);
   C(M->Init(nullptr,(PRESOURCELIST)&Dummy,&X.P)==(Status<0?Status:STATUS_DEVICE_NOT_READY)&&X.P.Refs==1);
   C(M->Init(nullptr,(PRESOURCELIST)&Dummy,&X.P)==STATUS_INVALID_DEVICE_STATE);
   C(M->NewStream(&S,nullptr,(POOL_TYPE)0,0,FALSE,&F,&D,&G)==STATUS_DEVICE_NOT_READY);
   C(M->Release()==0&&O.Refs==1);
  }
- X.InitStatus=0;C(T70WaveCyclicMiniport::Create(&O,B,&M)==0);
+ X.InitStatus=0;C(MtkWaveCyclicMiniport::Create(&O,B,&M)==0);
  C(M->Init(nullptr,(PRESOURCELIST)&Dummy,&X.P)==0);
  GateObject=M;GateHook=CloseDuringCall;Desc=nullptr;
  C(M->GetDescription(&Desc)==0&&Desc&&X.P.Refs==2&&O.Refs==2);
  Proof=0;C(M->Close(Confirm,&Proof)==0&&X.P.Refs==1);
  C(M->Release()==0&&O.Refs==1);
- C(T70WaveCyclicMiniport::Create(&O,B,&M)==0);C(M->Init(nullptr,(PRESOURCELIST)&Dummy,&X.P)==0);
+ C(MtkWaveCyclicMiniport::Create(&O,B,&M)==0);C(M->Init(nullptr,(PRESOURCELIST)&Dummy,&X.P)==0);
  GateHook=BlockCall;PPCFILTER_DESCRIPTOR Racing=nullptr;
  std::thread Active([&]{C(M->GetDescription(&Racing)==0);});
  while(!CallEntered.load())std::this_thread::yield();
@@ -176,13 +176,13 @@ int main(){
  C(M->GetDescription(&Rejected)==STATUS_DEVICE_NOT_READY&&Rejected==(void*)1);
  CallContinue=true;Active.join();C(Racing&&O.Refs==2);
  C(M->Close(Confirm,&Proof)==0&&X.P.Refs==1);C(M->Release()==0&&O.Refs==1);
- C(T70WaveCyclicMiniport::Create(&O,B,&M)==0);C(M->Init(nullptr,(PRESOURCELIST)&Dummy,&X.P)==0);
+ C(MtkWaveCyclicMiniport::Create(&O,B,&M)==0);C(M->Init(nullptr,(PRESOURCELIST)&Dummy,&X.P)==0);
  CallEntered=false;CallContinue=false;
  std::thread Closing([&]{C(M->Close(BlockConfirm,nullptr)==0);});
  while(!CallEntered.load())std::this_thread::yield();
  C(O.Refs==3&&M->Close(Confirm,&Proof)==STATUS_DEVICE_NOT_READY&&X.P.Refs==2);
  CallContinue=true;Closing.join();C(O.Refs==2&&X.P.Refs==1);C(M->Release()==0&&O.Refs==1);
- C(T70WaveCyclicMiniport::Create(&O,B,&M)==0);C(M->Init(nullptr,(PRESOURCELIST)&Dummy,&X.P)==0);
+ C(MtkWaveCyclicMiniport::Create(&O,B,&M)==0);C(M->Init(nullptr,(PRESOURCELIST)&Dummy,&X.P)==0);
  CallEntered=false;CallContinue=false;BlockFactory=true;X.CreateStatus=STATUS_DEVICE_DATA_ERROR;X.Mask=0;
  std::thread Creating([&]{C(M->NewStream(&S,nullptr,(POOL_TYPE)0,0,FALSE,&F,&D,&G)==STATUS_DEVICE_DATA_ERROR);});
  while(!CallEntered.load())std::this_thread::yield();

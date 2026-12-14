@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  *
- * Signing WinPE helper: adds T70ROOT.cer (current folder) to the local
- * machine Root store and T70TEST.cer to TrustedPublisher, so signtool and
+ * Signing WinPE helper: adds WOAROOT.cer (current folder) to the local
+ * machine Root store and WOATEST.cer to TrustedPublisher, so signtool and
  * Inf2Cat accept the run's test CA. Exit code 0 when both are added, 2
  * otherwise. Same calls and arguments as the 2.5 KB tool of 2026-11-22
  * whose source was lost; build with build-import-test-cert.sh. */
@@ -63,5 +63,5 @@ Import(const WCHAR *File, const WCHAR *StoreName)
 void
 Start(void)
 {
-    ExitProcess(Import(L"T70ROOT.cer", L"Root") && Import(L"T70TEST.cer", L"TrustedPublisher") ? 0 : 2);
+    ExitProcess(Import(L"WOAROOT.cer", L"Root") && Import(L"WOATEST.cer", L"TrustedPublisher") ? 0 : 2);
 }

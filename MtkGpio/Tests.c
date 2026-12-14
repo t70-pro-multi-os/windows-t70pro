@@ -749,7 +749,242 @@ static void FaultQuietsLines(void) {
   Core.Suspended=1; CHECK(MgQuery(&Core,0,0,&A,&E)==MgNotReady && MgMask(&Core,0,0)==MgNotReady);
   Core.Suspended=0;
 }
+/* The diagnostic snapshot only reads, and a failed read leaves the core alone. */
+static void Snapshot(void) {
+  const uint32_t Pad=MG_SNAPSHOT_PENDING|MG_SNAPSHOT_MASKED|MG_SNAPSHOT_HIGH|MG_SNAPSHOT_DOMAIN|
+                     MG_SNAPSHOT_INPUT|MG_SNAPSHOT_RAW|MG_SNAPSHOT_DEBOUNCE|MG_SNAPSHOT_PULL_UP|
+                     MG_SNAPSHOT_INPUT_ENABLED|MG_SNAPSHOT_GPIO_MODE|MG_SNAPSHOT_VALID;
+  const MG_PAD *P9=&MgPads[9];
+  uint32_t Bits=1,Bit=1U<<9,Other=1U<<10,Pmic=MG_PMIC_EINT_BIT; unsigned H=MG_PMIC_EINT_BANK,Before,W,G,P;
+  Start();
+  CHECK(MgSnapshotInterrupt(&Core,9,NULL)==MgInvalid);
+  CHECK(MgSnapshotInterrupt(&Core,MG_IRQ_PINS,&Bits)==MgInvalid && Bits==0);
+  Bits=1; CHECK(MgSnapshotInterrupt(&Core,187,&Bits)==MgInvalid && Bits==0);
+  CHECK(P9->Type==1);
+  Registers[1][0]=Bit; Registers[1][0x80/4]=Bit; Registers[1][0x140/4]=Other;
+  Registers[1][0x300/4]=Bit; Registers[1][0x400/4]=Bit; Registers[1][0xA00/4]=Bit; Registers[0][0x200/4]=Bit;
+  Registers[1][0x508/4]=0x7100U; /* EINT9 is byte 1 of the EINT8..11 debounce word */
+  SetField(&P9->First,1); SetField(&P9->Second,0); SetField(&P9->Input,1); SetMode(9,0);
+  W=Writes; Before=Operations;
+  /* Six EINT words, DIN, debounce, mux and the PU, PD and IES fields. */
+  CHECK(MgSnapshotInterrupt(&Core,9,&Bits)==MgOk && Bits==Pad && Writes==W && Operations==Before+12);
+  Registers[1][0]=Other; Registers[1][0x80/4]=Other; Registers[1][0x140/4]=Bit;
+  Registers[1][0x300/4]=Other; Registers[1][0x400/4]=Other; Registers[1][0xA00/4]=Other; Registers[0][0x200/4]=Other;
+  Registers[1][0x508/4]=0x00710071U; /* EINT8 and EINT10 only */
+  SetField(&P9->First,0); SetField(&P9->Second,1); SetField(&P9->Input,0); SetMode(9,1);
+  CHECK(MgSnapshotInterrupt(&Core,9,&Bits)==MgOk && Bits==(MG_SNAPSHOT_LEVEL|MG_SNAPSHOT_PULL_DOWN|MG_SNAPSHOT_VALID));
+  SetMode(9,0);
+  /* PUPD pads: PUPD selects the direction, R0/R1 enable the pull. */
+  for (P=0;P<MG_IRQ_PINS && MgPads[P].Type!=4;P++) {}
+  CHECK(P<MG_IRQ_PINS);
+  SetField(&MgPads[P].Input,1);
+  SetField(&MgPads[P].First,0); SetField(&MgPads[P].Second,1); SetField(&MgPads[P].Third,0);
+  CHECK(MgSnapshotInterrupt(&Core,P,&Bits)==MgOk && (Bits&(MG_SNAPSHOT_PULL_UP|MG_SNAPSHOT_PULL_DOWN))==MG_SNAPSHOT_PULL_UP);
+  SetField(&MgPads[P].First,1); SetField(&MgPads[P].Second,0); SetField(&MgPads[P].Third,1);
+  CHECK(MgSnapshotInterrupt(&Core,P,&Bits)==MgOk && (Bits&(MG_SNAPSHOT_PULL_UP|MG_SNAPSHOT_PULL_DOWN))==MG_SNAPSHOT_PULL_DOWN);
+  SetField(&MgPads[P].Third,0);
+  CHECK(MgSnapshotInterrupt(&Core,P,&Bits)==MgOk && !(Bits&(MG_SNAPSHOT_PULL_UP|MG_SNAPSHOT_PULL_DOWN)));
+  /* Bank 2 pin 70 reads its own bank registers and has no debouncer. */
+  Registers[1][2]=1U<<6; Registers[0][0x200/4+2*4]=1U<<6; Registers[1][0x544/4]=0x7171U;
+  Before=Operations;
+  CHECK(MgSnapshotInterrupt(&Core,70,&Bits)==MgOk && !(Bits&MG_SNAPSHOT_DEBOUNCE) &&
+        (Bits&(MG_SNAPSHOT_PENDING|MG_SNAPSHOT_INPUT))==(MG_SNAPSHOT_PENDING|MG_SNAPSHOT_INPUT));
+  CHECK(Operations==Before+(MgPads[70].Type==4?12U:11U));
+  /* The PMIC route has no pad: six EINT reads, no GPIO read. */
+  Registers[1][H]=Pmic; Registers[1][0x80/4+H]=0; Registers[1][0x140/4+H]=Pmic;
+  Registers[1][0x300/4+H]=0; Registers[1][0x400/4+H]=Pmic; Registers[1][0xA00/4+H]=0;
+  W=Writes; Before=Operations; G=GpioOperations;
+  CHECK(MgSnapshotInterrupt(&Core,MG_PMIC_IRQ_PIN,&Bits)==MgOk && Writes==W && Operations==Before+6 && GpioOperations==G);
+  CHECK(Bits==(MG_SNAPSHOT_PENDING|MG_SNAPSHOT_LEVEL|MG_SNAPSHOT_DOMAIN|MG_SNAPSHOT_NO_PAD|MG_SNAPSHOT_VALID));
+  for (P=1;P<=12;P++) {
+    FailOperation=Operations+P; W=Writes;
+    CHECK(MgSnapshotInterrupt(&Core,9,&Bits)==MgIoError && Bits==0 && Core.Active && Writes==W);
+  }
+  FailOperation=0;
+  CHECK(MgStop(&Core)==MgOk);
+}
+/* GpioClx emulates debouncing and runs an ActiveBoth line, such as the cover
+ * sensor on EINT0, as a level interrupt with a flipped polarity. The EINT
+ * debouncer of EINT0..31 acts on level lines and stock resets it after every
+ * interrupt, so an owned line must not keep an inherited debouncer. The
+ * inherited byte comes back on release, programmed with a reset as stock. */
+static void Debounce(void) {
+  const uint32_t Inherited=0x00005171U; /* EINT0 0x71: enabled, prescaler 7; EINT1 0x51 */
+  unsigned N,Count; uint32_t Bits;
+  Start(); Registers[1][0x500/4]=Inherited; Registers[1][0x520/4]=0x7100U; /* EINT33 */
+  CHECK(MgEnable(&Core,0,1,1)==MgOk && Registers[1][0x500/4]==0x5100U);
+  CHECK(MgSnapshotInterrupt(&Core,0,&Bits)==MgOk && !(Bits&MG_SNAPSHOT_DEBOUNCE) && (Bits&MG_SNAPSHOT_LEVEL));
+  /* EINT32 and up have no debouncer: never touched. */
+  CHECK(MgEnable(&Core,33,1,1)==MgOk && Registers[1][0x520/4]==0x7100U);
+  /* Polarity flips leave it off. */
+  CHECK(MgConfigureInterrupt(&Core,0,1,0)==MgOk && Registers[1][0x500/4]==0x5100U);
+  CHECK(MgDisconnect(&Core,0,0)==MgOk && Registers[1][0x500/4]==Inherited && DebounceResets==1);
+  CHECK(MgStop(&Core)==MgOk && Registers[1][0x520/4]==0x7100U && DebounceResets==1);
+  /* An inherited byte that is already zero causes no debounce write. */
+  Start(); Registers[1][0x500/4]=0x5100U;
+  CHECK(MgEnable(&Core,0,1,1)==MgOk && Registers[1][0x500/4]==0x5100U);
+  CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==0x5100U && !DebounceResets);
+  /* The OpRegion alias keeps the pad; dropping the interrupt still restores. */
+  Start(); Registers[1][0x500/4]=Inherited;
+  CHECK(MgConnect(&Core,0,1)==MgOk && MgEnable(&Core,0,1,1)==MgOk && Registers[1][0x500/4]==0x5100U);
+  CHECK(MgDisableInterrupt(&Core,0)==MgOk && Core.Pin[0].Kind==1 && Registers[1][0x500/4]==Inherited);
+  CHECK(MgEnable(&Core,0,1,1)==MgOk && Registers[1][0x500/4]==0x5100U);
+  CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==Inherited);
+  /* A retained resume refuses a debouncer that came back; a full resume clears it. */
+  Start(); Registers[1][0x500/4]=Inherited;
+  CHECK(MgEnable(&Core,0,1,1)==MgOk && MgSuspend(&Core)==MgOk && Core.Pin[0].ContextDebounce==0);
+  Registers[1][0x500/4]=Inherited;
+  CHECK(MgResumeRetained(&Core)==MgNotReady && Core.Suspended);
+  CHECK(MgResume(&Core)==MgOk && Registers[1][0x500/4]==0x5100U && !(Registers[1][0x80/4]&1U));
+  CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==Inherited);
+  /* Preserving a disconnect keeps the hardware as it is. */
+  Start(); Registers[1][0x500/4]=Inherited;
+  CHECK(MgEnable(&Core,0,1,1)==MgOk && MgDisconnect(&Core,0,1)==MgOk && !Core.Pin[0].DebounceSaved);
+  CHECK(Registers[1][0x500/4]==0x5100U && MgStop(&Core)==MgOk && Registers[1][0x500/4]==0x5100U);
+  /* A debouncer that does not turn off fails the enable with the line masked. */
+  Start(); Registers[1][0x500/4]=Inherited; DropDebounceClear=1;
+  CHECK(MgEnable(&Core,0,1,1)==MgIoError && !Core.Active && (Registers[1][0x80/4]&1U));
+  CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==Inherited);
+  /* Any failing step leaves the line masked, and stop restores everything. */
+  Start(); Registers[1][0x500/4]=Inherited; Operations=0;
+  CHECK(MgEnable(&Core,0,1,1)==MgOk); Count=Operations; CHECK(MgStop(&Core)==MgOk);
+  for (N=1;N<=Count;N++) {
+    Start(); Registers[1][0x500/4]=Inherited; Operations=0; FailOperation=N;
+    CHECK(MgEnable(&Core,0,1,1)==MgIoError); FailOperation=0;
+    CHECK(Registers[1][0x80/4]&1U);
+    CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==Inherited);
+    CHECK(!memcmp(Original,Registers[0],sizeof(Original)));
+  }
+}
+static unsigned ModeOf(unsigned Pin) { return (Registers[0][0x300/4+(Pin/8)*4]>>((Pin%8)*4))&7U; }
+static unsigned OriginalField(const MG_FIELD *F) {
+  return (PadOriginal[F->Space][F->Offset/4]>>F->Bit)&((1U<<F->Width)-1U);
+}
+static int DriveShared(unsigned Pin) {
+  const MG_FIELD *D=&MgPads[Pin].Drive; unsigned Q;
+  for (Q=0;Q<MG_PINS;Q++) {
+    const MG_PAD *O=&MgPads[Q];
+    if (Q!=Pin && ((O->First.Width && SameDescriptor(&O->First,D)) || (O->Second.Width && SameDescriptor(&O->Second,D)) ||
+        (O->Third.Width && SameDescriptor(&O->Third,D)) || (O->Input.Width && SameDescriptor(&O->Input,D)) ||
+        (O->Schmitt.Width && SameDescriptor(&O->Schmitt,D)) || (O->Drive.Width && SameDescriptor(&O->Drive,D)) ||
+        (O->Rsel.Width && SameDescriptor(&O->Rsel,D)) || (O->Eh.Width && SameDescriptor(&O->Eh,D)))) return 1;
+  }
+  return 0;
+}
+static void FunctionMux(void) {
+  const MG_PAD *Pad=&MgPads[128]; unsigned P,N,Count,Before,F,Drive; uint32_t V;
+  /* Camera MCLK: drive is changed and restored, pull disabled, input enabled. */
+  Start(); SetRawField(&Pad->Drive,3); SetField(&Pad->First,1); SetField(&Pad->Input,0);
+  memcpy(PadOriginal,Registers,sizeof(Registers));
+  CHECK(MgConnectFunction(&Core,128,1,MgPullNone,1)==MgOk && Core.Pin[128].Kind==MG_FUNCTION_KIND);
+  CHECK(ModeOf(128)==1 && RawField(&Pad->Drive)==1 && Field(&Pad->First)==0 && Field(&Pad->Second)==0);
+  CHECK(Field(&Pad->Input)==1 && Core.Pin[128].SavedDrive==4 && !(Registers[0][4*4]&1U));
+  CHECK(MgRead(&Core,4,0,&V)==MgOk && !(V&1U));
+  Before=Writes;
+  CHECK(MgWrite(&Core,4,1U,0)==MgInvalid && MgConnectFunction(&Core,128,2,MgPullNone,-1)==MgBusy);
+  CHECK(MgConnect(&Core,128,1)==MgBusy && MgEnable(&Core,128,1,1)==MgUnsupported);
+  CHECK(MgDisconnectInputOutput(&Core,128,0)==MgInvalid && Writes==Before);
+  CHECK(MgDisconnectFunction(&Core,128)==MgOk && !Core.Pin[128].Saved && !Core.Pin[128].Kind);
+  CHECK(!memcmp(Registers,PadOriginal,sizeof(Registers)));
+  CHECK(MgDisconnectFunction(&Core,128)==MgInvalid);
+  /* An unchanged drive request records nothing to restore. */
+  CHECK(MgConnectFunction(&Core,128,1,MgPullDefault,3)==MgOk && Core.Pin[128].SavedDrive==0);
+  CHECK(MgDisconnectFunction(&Core,128)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)));
+  CHECK(MgStop(&Core)==MgOk);
+  /* I2C4 SCL/SDA with the inherited pulls. */
+  Start(); SetField(&MgPads[138].First,1); SetField(&MgPads[139].Second,1);
+  memcpy(PadOriginal,Registers,sizeof(Registers));
+  CHECK(MgConnectFunction(&Core,138,1,MgPullDefault,-1)==MgOk && MgConnectFunction(&Core,139,1,MgPullDefault,-1)==MgOk);
+  CHECK(ModeOf(138)==1 && ModeOf(139)==1 && Field(&MgPads[138].First)==1 && Field(&MgPads[139].Second)==1);
+  CHECK(RawField(&MgPads[138].Drive)==OriginalField(&MgPads[138].Drive) && !Core.Pin[138].SavedDrive);
+  CHECK(MgDisconnectFunction(&Core,139)==MgOk && MgDisconnectFunction(&Core,138)==MgOk);
+  CHECK(!memcmp(Registers,PadOriginal,sizeof(Registers)));
+  CHECK(MgStop(&Core)==MgOk);
+  /* Camera MCLK and camera I2C pads own their drive fields; GPIO15-22 share one. */
+  CHECK(!DriveShared(126) && !DriveShared(128) && !DriveShared(129) && !DriveShared(138) && !DriveShared(139));
+  CHECK(!DriveShared(146) && !DriveShared(147) && !DriveShared(134) && !DriveShared(135) && DriveShared(16));
+  /* Every physical pin and function: exact restoration; shared drive refused. */
+  for (P=0;P<MG_PINS;P++) {
+    Start(); memcpy(PadOriginal,Registers,sizeof(Registers)); F=1+P%7;
+    CHECK(MgConnectFunction(&Core,P,F,(MG_PULL)(P%4),-1)==MgOk && ModeOf(P)==F);
+    CHECK(MgDisconnectFunction(&Core,P)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)));
+    Before=Writes;
+    if (!MgPads[P].Drive.Width || DriveShared(P)) {
+      CHECK(MgConnectFunction(&Core,P,F,MgPullNone,(int)(P%8))==MgUnsupported && Writes==Before && !Core.Pin[P].Saved);
+    } else {
+      Drive=(OriginalField(&MgPads[P].Drive)+1U)%(1U<<MgPads[P].Drive.Width);
+      CHECK(MgConnectFunction(&Core,P,F,MgPullNone,(int)Drive)==MgOk && RawField(&MgPads[P].Drive)==Drive);
+      CHECK(Core.Pin[P].SavedDrive==OriginalField(&MgPads[P].Drive)+1U);
+      CHECK(MgDisconnectFunction(&Core,P)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)));
+    }
+    CHECK(MgStop(&Core)==MgOk);
+  }
+  /* Validation happens before MMIO. */
+  Start(); Before=Writes; Operations=0;
+  CHECK(MgConnectFunction(&Core,128,0,MgPullNone,-1)==MgInvalid && MgConnectFunction(&Core,128,8,MgPullNone,-1)==MgInvalid);
+  CHECK(MgConnectFunction(&Core,188,1,MgPullNone,-1)==MgInvalid && MgConnectFunction(&Core,999,1,MgPullNone,-1)==MgInvalid);
+  CHECK(MgConnectFunction(&Core,128,1,(MG_PULL)4,-1)==MgInvalid && MgConnectFunction(&Core,128,1,MgPullNone,8)==MgInvalid);
+  CHECK(MgConnectFunction(&Core,128,1,MgPullNone,-2)==MgInvalid && MgDisconnectFunction(&Core,188)==MgInvalid);
+  CHECK(MgConnectFunction(0,128,1,MgPullNone,-1)==MgNotReady && MgDisconnectFunction(0,128)==MgInvalid);
+  CHECK(Operations==0 && Writes==Before);
+  /* A GPIO, interrupt, LNA or CONN owner keeps its pin. */
+  CHECK(MgConnect(&Core,152,2)==MgOk && MgConnectFunction(&Core,152,1,MgPullNone,-1)==MgBusy);
+  CHECK(MgDisconnectFunction(&Core,152)==MgInvalid && MgDisconnect(&Core,152,0)==MgOk);
+  CHECK(MgEnable(&Core,9,1,0)==MgOk && MgConnectFunction(&Core,9,1,MgPullNone,-1)==MgBusy);
+  CHECK(MgGpsLnaAcquire(&Core,25)==MgOk && MgConnectFunction(&Core,25,2,MgPullNone,-1)==MgBusy);
+  CHECK(MgDisconnect(&Core,25,0)==MgOk);
+  CHECK(MgConnPinsAcquire(&Core)==MgOk);
+  Before=Writes; CHECK(MgConnectFunction(&Core,68,1,MgPullNone,-1)==MgBusy && MgConnectFunction(&Core,180,1,MgPullNone,-1)==MgBusy && Writes==Before);
+  CHECK(MgConnPinsRelease(&Core)==MgOk && MgConnectFunction(&Core,68,1,MgPullNone,-1)==MgOk);
+  CHECK(MgConnPinsAcquire(&Core)==MgBusy && MgDisconnectFunction(&Core,68)==MgOk);
+  CHECK(MgStop(&Core)==MgOk);
+  CHECK(MgConnectFunction(&Core,128,1,MgPullNone,-1)==MgNotReady);
+  /* Failure at every connect and disconnect operation: Stop restores exactly. */
+  Start(); Operations=0; CHECK(MgConnectFunction(&Core,128,1,MgPullUp,2)==MgOk); Count=Operations;
+  for (N=1;N<=Count;N++) {
+    Start(); memcpy(PadOriginal,Registers,sizeof(Registers)); Operations=0; FailOperation=N;
+    CHECK(MgConnectFunction(&Core,128,1,MgPullUp,2)==MgIoError); FailOperation=0;
+    CHECK(Core.Pin[128].Kind==0);
+    CHECK(MgStop(&Core)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)) && !Core.Pin[128].Saved);
+  }
+  Start(); CHECK(MgConnectFunction(&Core,128,1,MgPullUp,2)==MgOk); Operations=0;
+  CHECK(MgDisconnectFunction(&Core,128)==MgOk); Count=Operations;
+  for (N=1;N<=Count;N++) {
+    Start(); memcpy(PadOriginal,Registers,sizeof(Registers));
+    CHECK(MgConnectFunction(&Core,128,1,MgPullUp,2)==MgOk);
+    Operations=0; FailOperation=N; CHECK(MgDisconnectFunction(&Core,128)==MgIoError); FailOperation=0;
+    CHECK(!Core.Active && Core.Pin[128].Saved);
+    CHECK(MgStop(&Core)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)) && !Core.Pin[128].Saved);
+  }
+  /* A silently dropped mux write is not accepted. */
+  Start(); memcpy(PadOriginal,Registers,sizeof(Registers)); DropGpioWrite=2;
+  CHECK(MgConnectFunction(&Core,128,1,MgPullNone,1)==MgIoError && !Core.Active);
+  CHECK(MgStop(&Core)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)));
+  /* Stop restores every function pin. */
+  Start(); SetRawField(&Pad->Drive,0); memcpy(PadOriginal,Registers,sizeof(Registers));
+  CHECK(MgConnectFunction(&Core,128,1,MgPullNone,1)==MgOk && MgConnectFunction(&Core,126,1,MgPullNone,1)==MgOk);
+  CHECK(MgConnectFunction(&Core,146,1,MgPullDefault,-1)==MgOk && MgConnectFunction(&Core,147,1,MgPullDefault,-1)==MgOk);
+  CHECK(MgStop(&Core)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)));
+  for (P=0;P<MG_PINS;P++) CHECK(!Core.Pin[P].Saved && !Core.Pin[P].Kind);
+  /* Suspend keeps function pins in the context; resume restores mux and drive
+   * after register loss, and a retained resume accepts them unchanged. */
+  Start(); SetRawField(&Pad->Drive,3); memcpy(PadOriginal,Registers,sizeof(Registers));
+  CHECK(MgConnectFunction(&Core,128,1,MgPullNone,1)==MgOk);
+  CHECK(MgConnectFunction(&Core,138,1,MgPullUp,-1)==MgOk && MgConnectFunction(&Core,139,1,MgPullUp,-1)==MgOk);
+  CHECK(MgSuspend(&Core)==MgOk && Core.Suspended);
+  CHECK(Core.Pin[128].ContextValid && Core.Pin[128].ContextMode==1 && Core.Pin[128].ContextDrive==1);
+  CHECK(Core.Pin[139].ContextValid && Core.Pin[139].ContextMode==1);
+  CHECK(MgResumeRetained(&Core)==MgOk && Core.Active && ModeOf(128)==1);
+  CHECK(MgSuspend(&Core)==MgOk);
+  memset(Registers,0,sizeof(Registers));
+  CHECK(MgResume(&Core)==MgOk && Core.Active && !Core.Suspended);
+  CHECK(ModeOf(128)==1 && RawField(&Pad->Drive)==1 && Field(&Pad->Input)==1);
+  CHECK(ModeOf(138)==1 && ModeOf(139)==1 && Field(&MgPads[138].First)==1 && Field(&MgPads[139].First)==1);
+  CHECK(Core.Pin[128].Kind==MG_FUNCTION_KIND && Core.Pin[128].SavedDrive==4);
+  CHECK(MgDisconnectFunction(&Core,128)==MgOk && RawField(&Pad->Drive)==3 && ModeOf(128)==0);
+  CHECK(MgStop(&Core)==MgOk);
+}
 int main(void) {
-  Pins(); Interrupts(); PmicInterrupts(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); InputInterruptSharing(); GpsLna(); FaultQuietsLines();
-  printf("GPIO/EINT hardware: %u checks passed (188 physical GPIOs, 126 pad interrupt routes, logical PMIC EINT137 route, inherited EINT restoration, suspend/resume, pad isolation, aliases, ownership failures)\n",Checks); return 0;
+  Pins(); Interrupts(); PmicInterrupts(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); InputInterruptSharing(); GpsLna(); FaultQuietsLines(); Debounce(); Snapshot(); FunctionMux();
+  printf("GPIO/EINT hardware: %u checks passed (188 physical GPIOs, 126 pad interrupt routes, logical PMIC EINT137 route, inherited EINT restoration, suspend/resume, pad isolation, aliases, ownership failures, EINT debounce ownership, read-only diagnostic snapshot, function-config pin muxing)\n",Checks); return 0;
 }

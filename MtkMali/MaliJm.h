@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_MALI_JM_H
-#define T70_MALI_JM_H
+#ifndef MTK_MALI_JM_H
+#define MTK_MALI_JM_H
 #include <stdint.h>
 #include <stddef.h>
 #ifdef __cplusplus
@@ -13,10 +13,7 @@ extern "C" {
 #define MALI_JM_VA_LIMIT (UINT64_C(1) << 48)
 #define MALI_JM_PA_LIMIT (UINT64_C(1) << 40)
 #define MALI_JM_MEMATTR UINT64_C(0x00004c8d888d8f88)
-typedef enum {
-    MaliOk=0, MaliInvalid, MaliUnsupported, MaliBusy, MaliTimeout,
-    MaliFault, MaliOffline
-} MALI_RESULT;
+#include "../MtkSpm/Result.h"
 enum {
     MaliPteValid=1u, MaliPteRead=2u, MaliPteWrite=4u, MaliPteExecute=8u,
     MaliPteCached=16u, MaliPteTable=32u

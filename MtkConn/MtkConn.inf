@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/26/2026,0.1.3.0
+DriverVer=12/14/2026,0.1.10.0
 CatalogFile=MtkConn.cat
 PnpLockdown=1
 
@@ -19,6 +19,8 @@ ConnFiles=13
 1=%Disk%,,,
 [SourceDisksFiles]
 MtkConn.sys=1
+WIFI_RAM_CODE_soc2_2_1d_1.bin=1
+WIFI_RAM_CODE_soc2_2_1e_1.bin=1
 soc2_2_ram_bt_1d_1_hdr.bin=1
 soc2_2_ram_wifi_1d_1_hdr.bin=1
 soc2_2_ram_mcu_1d_1_hdr.bin=1
@@ -30,6 +32,8 @@ soc2_2_ram_mcu_1e_1_hdr.bin=1
 CopyFiles=ConnFiles
 [ConnFiles]
 MtkConn.sys
+WIFI_RAM_CODE_soc2_2_1d_1.bin
+WIFI_RAM_CODE_soc2_2_1e_1.bin
 soc2_2_ram_bt_1d_1_hdr.bin
 soc2_2_ram_wifi_1d_1_hdr.bin
 soc2_2_ram_mcu_1d_1_hdr.bin
@@ -51,6 +55,6 @@ KmdfService=MtkConn,Wdf
 KmdfLibraryVersion=1.33
 
 [Strings]
-Provider="T70Pro Port Project"
+Provider="MT6789 Port Project"
 Description="MT6789 CONN firmware and shared resource owner"
-Disk="T70Pro ARM64 CONN driver"
+Disk="MT6789 ARM64 CONN driver"

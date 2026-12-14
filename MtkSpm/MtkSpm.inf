@@ -1,0 +1,35 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/13/2026,0.1.2.2
+CatalogFile=MtkSpm.cat
+PnpLockdown=1
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+%Description%=Install,ACPI\HANA679A
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+MtkSpm.sys=1
+[Install.NT]
+CopyFiles=DriverCopy
+[DriverCopy]
+MtkSpm.sys
+[Install.NT.Services]
+AddService=MtkSpm,2,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\MtkSpm.sys
+[Strings]
+Provider="MT6789 Port Project"
+Description="MT6789 SoC power and clock controller"
+Disk="MT6789 ARM64 SoC power controller"

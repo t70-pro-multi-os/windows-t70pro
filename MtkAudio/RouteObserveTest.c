@@ -13,10 +13,10 @@ static int32_t Read(void *Context,uint32_t Offset,uint32_t *Value) {
   return M->Calls==M->Fail?M->Error:0;
 }
 static void Success(uint32_t A,uint32_t B) {
-  MOCK M={{A,B},0,0,0};T70_AFE_ROUTE_READER Io={&M,Read};
-  T70_AFE_ROUTE_OBSERVATION O;memset(&O,0xa5,sizeof(O));
-  T70_AFE_ROUTE_RESULT R=T70AfeObserveDl1I2s3(&Io,&O);
-  CHECK(R.Code==T70AfeRouteObserved);CHECK(R.TransportStatus==0);
+  MOCK M={{A,B},0,0,0};MTK_AFE_ROUTE_READER Io={&M,Read};
+  MTK_AFE_ROUTE_OBSERVATION O;memset(&O,0xa5,sizeof(O));
+  MTK_AFE_ROUTE_RESULT R=MtkAfeObserveDl1I2s3(&Io,&O);
+  CHECK(R.Code==MtkAfeRouteObserved);CHECK(R.TransportStatus==0);
   CHECK(R.ReadsAttempted==2 && R.FailedRead==2 && M.Calls==2);
   CHECK(O.Conn0==A && O.Conn1==B);
   CHECK(O.Dl1Channel1Selected==((A&32)!=0));
@@ -30,19 +30,19 @@ int main(void) {
   const int32_t Errors[]={-1,1,INT32_MIN,INT32_MAX};
   for(unsigned F=1;F<=2;F++)for(unsigned E=0;E<4;E++) {
     MOCK M={{UINT32_MAX,UINT32_MAX},0,F,Errors[E]};
-    T70_AFE_ROUTE_READER Io={&M,Read};T70_AFE_ROUTE_OBSERVATION O,Before;
+    MTK_AFE_ROUTE_READER Io={&M,Read};MTK_AFE_ROUTE_OBSERVATION O,Before;
     memset(&O,0xa5,sizeof(O));Before=O;
-    T70_AFE_ROUTE_RESULT R=T70AfeObserveDl1I2s3(&Io,&O);
-    CHECK(R.Code==T70AfeRouteReadFailed && R.TransportStatus==Errors[E]);
+    MTK_AFE_ROUTE_RESULT R=MtkAfeObserveDl1I2s3(&Io,&O);
+    CHECK(R.Code==MtkAfeRouteReadFailed && R.TransportStatus==Errors[E]);
     CHECK(R.ReadsAttempted==F && R.FailedRead==F-1 && M.Calls==F);
     CHECK(memcmp(&O,&Before,sizeof(O))==0);
   }
-  MOCK M={{0,0},0,0,0};T70_AFE_ROUTE_READER Io={&M,Read},Bad={&M,0};
-  T70_AFE_ROUTE_OBSERVATION O,Before;memset(&O,0xa5,sizeof(O));Before=O;
-  T70_AFE_ROUTE_RESULT R=T70AfeObserveDl1I2s3(0,&O);
-  CHECK(R.Code==T70AfeRouteInvalid && R.ReadsAttempted==0 && R.FailedRead==2);
-  R=T70AfeObserveDl1I2s3(&Bad,&O);CHECK(R.Code==T70AfeRouteInvalid);
-  R=T70AfeObserveDl1I2s3(&Io,0);CHECK(R.Code==T70AfeRouteInvalid);
+  MOCK M={{0,0},0,0,0};MTK_AFE_ROUTE_READER Io={&M,Read},Bad={&M,0};
+  MTK_AFE_ROUTE_OBSERVATION O,Before;memset(&O,0xa5,sizeof(O));Before=O;
+  MTK_AFE_ROUTE_RESULT R=MtkAfeObserveDl1I2s3(0,&O);
+  CHECK(R.Code==MtkAfeRouteInvalid && R.ReadsAttempted==0 && R.FailedRead==2);
+  R=MtkAfeObserveDl1I2s3(&Bad,&O);CHECK(R.Code==MtkAfeRouteInvalid);
+  R=MtkAfeObserveDl1I2s3(&Io,0);CHECK(R.Code==MtkAfeRouteInvalid);
   CHECK(M.Calls==0 && memcmp(&O,&Before,sizeof(O))==0);
   printf("RouteObserveTest: %u checks passed\n",Checks);return 0;
 }

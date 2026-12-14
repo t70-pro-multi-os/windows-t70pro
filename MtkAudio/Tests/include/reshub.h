@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * Host mock declaration only; not resource-hub formatting or Windows ABI. */
-#ifndef T70_TEST_RESHUB_H
-#define T70_TEST_RESHUB_H
+#ifndef MTK_TEST_RESHUB_H
+#define MTK_TEST_RESHUB_H
 #include <wdf.h>
 #define RESOURCE_HUB_PATH_SIZE 128
 #define IOCTL_RH_QUERY_CONNECTION_PROPERTIES 0x100

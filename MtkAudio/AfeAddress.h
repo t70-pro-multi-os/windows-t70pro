@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_ADDRESS_H
-#define T70_AFE_ADDRESS_H
+#ifndef MTK_AFE_ADDRESS_H
+#define MTK_AFE_ADDRESS_H
 #include "AfePrepare.h"
 typedef struct {
   void *Context;
@@ -8,13 +8,13 @@ typedef struct {
    * The provider owns the verified MMIO mapping, ordering/barriers and exclusive
    * access. This core has no MMIO implementation and does not verify ownership. */
   int32_t (*Write32)(void *Context,uint32_t Offset,uint32_t Value);
-} T70_AFE_ADDRESS_IO;
-typedef enum {T70AfeAddressConfigured,T70AfeAddressInvalid,T70AfeAddressWriteFailed} T70_AFE_ADDRESS_CODE;
+} MTK_AFE_ADDRESS_IO;
+typedef enum {MtkAfeAddressConfigured,MtkAfeAddressInvalid,MtkAfeAddressWriteFailed} MTK_AFE_ADDRESS_CODE;
 typedef struct {
-  T70_AFE_ADDRESS_CODE Code;
+  MTK_AFE_ADDRESS_CODE Code;
   int32_t TransportStatus;
   uint32_t WritesAttempted,WritesCompleted,FailedOffset;
-} T70_AFE_ADDRESS_RESULT;
+} MTK_AFE_ADDRESS_RESULT;
 /* DL1 only. CALLER MUST establish DMA quiescence and exclusive resource ownership
  * before calling and retain it through all writes and failure recovery. This is
  * a precondition, not a boolean proof supplied to this function. No enable,
@@ -25,6 +25,6 @@ typedef struct {
  * must not be interpreted as permitting DMA/memory release or stream restart.
  * Result is returned by value; Configured means only four callbacks succeeded,
  * not playback readiness. See AFE-ADDRESS-EVIDENCE.md. */
-T70_AFE_ADDRESS_RESULT T70AfeDl1SetAddress(const T70_AFE_PREPARED *Prepared,
-                                         const T70_AFE_ADDRESS_IO *Io);
+MTK_AFE_ADDRESS_RESULT MtkAfeDl1SetAddress(const MTK_AFE_PREPARED *Prepared,
+                                         const MTK_AFE_ADDRESS_IO *Io);
 #endif

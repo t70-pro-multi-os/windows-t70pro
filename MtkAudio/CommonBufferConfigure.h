@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_COMMON_BUFFER_CONFIGURE_H
-#define T70_COMMON_BUFFER_CONFIGURE_H
+#ifndef MTK_COMMON_BUFFER_CONFIGURE_H
+#define MTK_COMMON_BUFFER_CONFIGURE_H
 #include "AfeCommonBuffer.h"
 #include "ConfigureMapped.h"
-typedef enum {T70BufferConfigInvalid,T70BufferConfigBeginFailed,
- T70BufferConfigNotStarted,T70BufferConfigLeaseRetained} T70_BUFFER_CONFIG_CODE;
+typedef enum {MtkBufferConfigInvalid,MtkBufferConfigBeginFailed,
+ MtkBufferConfigNotStarted,MtkBufferConfigLeaseRetained} MTK_BUFFER_CONFIG_CODE;
 typedef struct {
- T70_BUFFER_CONFIG_CODE Code;
+ MTK_BUFFER_CONFIG_CODE Code;
  NTSTATUS BufferBeginStatus,BufferEndStatus;
  uint32_t BufferBeginAttempted,BufferEndAttempted,BufferLeaseHeld,MappedCalled;
- T70_MAPPED_CONFIG_RESULT Mapped;
-} T70_BUFFER_CONFIG_RESULT;
+ MTK_MAPPED_CONFIG_RESULT Mapped;
+} MTK_BUFFER_CONFIG_RESULT;
 /* Existing explicit owners only. No allocation or CPU buffer access. Require
  * PASSIVE_LEVEL, live retained adapter/mapping and externally serialized,
  * quiescent/exclusive device throughout call and subsequent failure recovery.
@@ -26,6 +26,6 @@ typedef struct {
  * recovery. All exceptions/bus faults remain outside this normal-return API.
  * LeaseRetained is not success: inspect Mapped for precise partial operations.
  * It does not authorize using Device Memory with ordinary PCM ring helpers. */
-T70_BUFFER_CONFIG_RESULT T70AfeConfigureCommonBufferMapped(
- T70_AFE_COMMON_BUFFER *Buffer,T70_AFE_MAPPING_OWNER *Mapping);
+MTK_BUFFER_CONFIG_RESULT MtkAfeConfigureCommonBufferMapped(
+ MTK_AFE_COMMON_BUFFER *Buffer,MTK_AFE_MAPPING_OWNER *Mapping);
 #endif

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_PCM_INTERSECTION_H
-#define T70_PCM_INTERSECTION_H
+#ifndef MTK_PCM_INTERSECTION_H
+#define MTK_PCM_INTERSECTION_H
 #include <portcls.h>
 #include <stdint.h>
 #include <ksmedia.h>
@@ -10,7 +10,7 @@ static_assert(sizeof(WAVEFORMATEXTENSIBLE)==40,"wave payload size");
 #include <string.h>
 static inline void Put16(unsigned char *B,ULONG V){B[0]=(unsigned char)V;B[1]=(unsigned char)(V>>8);}
 static inline void Put32(unsigned char *B,ULONG V){Put16(B,V);Put16(B+2,V>>16);}
-static inline NTSTATUS T70PcmIntersection(const KSDATARANGE_AUDIO (&Ranges)[11],
+static inline NTSTATUS MtkPcmIntersection(const KSDATARANGE_AUDIO (&Ranges)[11],
  const void *Owner,size_t OwnerSize,bool Ready,ULONG RequestedPin,PKSDATARANGE Client,
  PKSDATARANGE Matching,ULONG Capacity,void *Output,PULONG Length){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!Client||!Matching||!Length||(!Output&&Capacity))return STATUS_INVALID_PARAMETER;

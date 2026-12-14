@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_VM_H
-#define T70_MALI_VM_H
+#ifndef MTK_MALI_VM_H
+#define MTK_MALI_VM_H
 #include "Allocation.h"
 #define MALI_VM_TABLE_LIMIT 4096u
 #define MALI_VM_HOLD_LIMIT 33u

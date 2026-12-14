@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AUDIO_RESOURCE_OWNER_H
-#define T70_AUDIO_RESOURCE_OWNER_H
+#ifndef MTK_AUDIO_RESOURCE_OWNER_H
+#define MTK_AUDIO_RESOURCE_OWNER_H
 #include "AfeResourceMapping.h"
 #include <stddef.h>
-class T70AudioResourceOwner;
-struct T70_AUDIO_RESOURCE_USE {T70AudioResourceOwner *Owner;};
+class MtkAudioResourceOwner;
+struct MTK_AUDIO_RESOURCE_USE {MtkAudioResourceOwner *Owner;};
 /* Explicit COM owner, not an OS removal/interrupt registration implementation.
  * All operations except AddRef/Release are PASSIVE, externally serialized and
  * non-reentrant. COM methods require an existing reference; final Release may
@@ -21,23 +21,23 @@ struct T70_AUDIO_RESOURCE_USE {T70AudioResourceOwner *Owner;};
  * global quiescence callback, so dropping leases alone cannot permit unmap.
  * A lease is zeroed, unique, uncopied, disjoint storage; no stale use after End.
  * Caller retains returned AFE pointer only within a live lease. */
-class T70AudioResourceOwner final:public IUnknown {
+class MtkAudioResourceOwner final:public IUnknown {
 public:
- static NTSTATUS Create(ULONG MemoryIndex,T70AudioResourceOwner **Out);
+ static NTSTATUS Create(ULONG MemoryIndex,MtkAudioResourceOwner **Out);
  static NTSTATUS Initialize(void *,PUNKNOWN,PRESOURCELIST,PPORTWAVERT);
  STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID,void **) override;
  STDMETHODIMP_(ULONG) AddRef() override;
  STDMETHODIMP_(ULONG) Release() override;
- NTSTATUS BeginUse(T70_AUDIO_RESOURCE_USE *,T70_AFE_MAPPING_OWNER **);
- NTSTATUS EndUse(T70_AUDIO_RESOURCE_USE *);
+ NTSTATUS BeginUse(MTK_AUDIO_RESOURCE_USE *,MTK_AFE_MAPPING_OWNER **);
+ NTSTATUS EndUse(MTK_AUDIO_RESOURCE_USE *);
  NTSTATUS Close(NTSTATUS (*ConfirmQuiesced)(void *),void *Context);
 private:
- explicit T70AudioResourceOwner(ULONG);
- ~T70AudioResourceOwner()=default;
+ explicit MtkAudioResourceOwner(ULONG);
+ ~MtkAudioResourceOwner()=default;
  static void *operator new(size_t,void *Storage)noexcept{return Storage;}
- T70AudioResourceOwner(const T70AudioResourceOwner &)=delete;
- T70AudioResourceOwner &operator=(const T70AudioResourceOwner &)=delete;
- volatile LONG Refs;T70_AFE_RESOURCE_MAPPING Resource;
+ MtkAudioResourceOwner(const MtkAudioResourceOwner &)=delete;
+ MtkAudioResourceOwner &operator=(const MtkAudioResourceOwner &)=delete;
+ volatile LONG Refs;MTK_AFE_RESOURCE_MAPPING Resource;
  ULONG Users;bool Open,Closing,Closed,Quiesced;
 };
 #endif

@@ -1,0 +1,224 @@
+# MtkCamera.sys: camera capture driver
+
+`MtkCamera.sys` is the AVStream capture driver for the two camera slots,
+`ACPI\HANA67A9` (CAM0, rear) and `ACPI\HANA67AA` (CAM1, front). Each slot is
+its own device with its own filter, so Windows reads each camera's own
+`_PLD` for panel and rotation. The driver owns no hardware: it is a client
+of the camera hub (`MtkCameraHub.sys` on `ACPI\HANA67AB`, see
+`../CameraHub.h`), which hands out raw MIPI10 frames and owns the sensors,
+the SoC capture path and the flash LED. All image processing happens here,
+in software, through the ISP core in `../CameraIsp.c`.
+
+| File | Role |
+| --- | --- |
+| `CaptureCore.h`, `CaptureCore.c` | Portable core: output sizes, layouts, pacing, timestamps, AE/AWB loop, still and flash state machine, hub client lifetime. No kernel dependencies. |
+| `CaptureCoreTest.c` | Host test of the core against an emulated hub (ASan/UBSan). |
+| `Capture.h` | Private declarations shared by the KS glue. |
+| `Driver.c` | Device: hub discovery and attach, PnP notifications, frame worker thread, hub side of the core's ops. |
+| `Filter.c` | KS objects: descriptors, format parsing and intersection, properties, pin queues. |
+| `MtkCamera.inf` | Camera-class package for both hardware IDs. |
+| `build.py` | Host test, kernel compile and link, image and INF checks, package output. |
+
+## Build
+
+```
+python3 Windows/MtkCamera/Capture/build.py [--output-dir NEW_DIR]
+```
+
+The script runs the core's host test, compiles `Driver.c`, `Filter.c`,
+`CaptureCore.c` and `../CameraIsp.c` with clang in cl mode (`/W4 /WX`,
+ARM64, `/kernel`) through `../wdk.py`, links a WDM image against `ks.lib`
+and `ksguid.lib` with `GsDriverEntry`, checks the PE flags and that the
+image imports the AVStream, PnP and thread routines it relies on and nothing
+from KMDF, and checks the INF against the package. With `--output-dir` the
+directory receives `MtkCamera.sys`, `MtkCamera.inf` and `verification.json`
+(imports, sizes, SHA-256). `../build.py` calls it the same way. The package
+is unsigned; it is installed with test signing like the other drivers here.
+
+## Formats
+
+Formats come from the slot's streaming mode as the hub reports it
+(`MTK_CAMERA_SENSOR_INFO`), so the filter factory is created only after the
+first successful hub query. Sizes, in order:
+
+* the largest centred 4:3 window, a multiple of 8 wide, read 1:1 (2080x1560
+  from a 2104x1560 mode, 1632x1224 from 1632x1224);
+* 1920x1080 when the centred 16:9 window holds it (rear only);
+* 1280x960, 1280x720, 640x480, 640x360 scaled down from the centred 4:3 or
+  16:9 window.
+
+Nothing is ever scaled up. Each size is offered as NV12 and YUY2, first as
+`KS_DATARANGE_VIDEO` (`KS_VIDEOINFOHEADER`), then as `KS_DATARANGE_VIDEO2`
+(`KS_VIDEOINFOHEADER2`, progressive, picture aspect 4:3 or 16:9), the way
+`usbvideo.sys` lists both. `biSizeImage` is the DWORD-aligned layout: for
+NV12 the luma plane is `stride * height` and the interleaved CbCr plane
+`stride * height / 2` right after it; YUY2 rows are `2 * width` rounded up to
+4 bytes ([Recommended 8-bit YUV formats][yuv]). A connection format may
+set `rcTarget` at the origin and a wider `biWidth`; then `biWidth` is the
+row pitch and the stride padding is left untouched.
+
+The nominal rate is the sensor's (30 fps). `ConfigCaps` allow down to a
+quarter of it, and `KSPROPERTY_VIDEOCONTROL_FRAME_RATES` reports the sensor
+rate, half and quarter. A slower pin rate drops frames evenly rather than
+in bursts.
+
+## Pins and streaming
+
+The filter has a capture pin (`PINNAME_VIDEO_CAPTURE`, one instance,
+required) and a still pin (`PINNAME_VIDEO_STILL`, one instance, optional),
+both `KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY`, with framing set to the format's
+frame size as a preference only. Each pin kind is exclusive across filter
+instances of the device.
+
+Pins follow the clone pattern of the [avshws sample][avshws]
+([KsStreamPointerClone][clone]): the pin's Process callback, which AVStream
+serialises, clones each locked leading-edge frame into a small per-pin
+queue and advances the leading edge; a system worker thread fills clones
+and deletes them, which completes the frames. When the queue is full,
+Process returns `STATUS_PENDING` and the worker calls
+`KsPinAttemptProcessing` once it frees a slot. Buffers are mapped with
+`KsStreamPointerGetMdl` and `MmGetSystemAddressForMdlSafe`
+(`MdlMappingNoExecute`). Every completed frame carries `DataUsed`,
+`PresentationTime`, `Duration` and, when the client's header has room for
+it, `KS_FRAME_INFO` with the picture number and drop count
+([KS_FRAME_INFO][frameinfo]). Leaving RUN, a reset and pin close return
+held frames empty.
+
+The hub's frame-ready callback arrives at `DISPATCH_LEVEL` from its DPC and
+only sets an event. The worker then, at `PASSIVE_LEVEL`: acquires the newest
+frame, computes statistics, runs AE (`SetExposure` when the exposure
+changes) and AWB, converts into the next queued buffer of each running pin
+honouring the KS stride, stamps it, and releases the frame. All of it is
+integer arithmetic.
+
+Timestamps come from the hub's `KeQueryPerformanceCounter` value at the
+frame-done interrupt, converted to 100 ns and moved back one frame interval
+to the start of exposure. With a reference clock on the pin
+([KsPinGetReferenceClockInterface][clock]), the time is mapped onto that
+clock by the age of the frame; without one, the QPC time is used as is,
+the epoch Media Foundation uses for device timestamps.
+
+The hub client is opened and started when the first pin leaves STOP,
+stopped when the last pin returns to STOP, and closed when the last filter
+closes. Device power-down stops it and power-up starts it again if a pin is
+still active.
+
+## Stills, flash and torch
+
+`PROPSETID_VIDCAP_VIDEOCONTROL` is a filter property set whose
+`StreamIndex` is the pin id ([KSPROPERTY_VIDEOCONTROL_MODE][mode]). The
+still pin reports `KS_VideoControlFlag_ExternalTriggerEnable` and
+`KS_VideoControlFlag_Trigger`; setting `Trigger` latches one still, which
+the next suitable frame fills on the still pin, the pull model described in
+[Capturing Still Frames from a USB Camera][still].
+
+On a slot the flash LED serves (`HasFlash`), the filter also implements
+`KSPROPERTY_CAMERACONTROL_EXTENDED_FLASHMODE` (off, on, auto) and
+`KSPROPERTY_CAMERACONTROL_EXTENDED_TORCHMODE` (off, on) at filter scope,
+synchronously ([flash mode][flash], [torch mode][torch]); elsewhere they
+are absent. A still with flash on, or with auto when the scene needs at
+least 4x analog gain at the longest nominal exposure:
+
+1. turns the LED on with `SetFlash(TRUE, FlashMaxMs)`; the hub turns it off
+   after that pulse however the client behaves;
+2. skips the two frames that may have rows exposed before the LED lit;
+3. lets AE meter the lit frames and takes the first converged frame read
+   out inside the pulse, or the last frame that still fits in it;
+4. turns the LED off (or back to torch) and restores the exposure and white
+   balance from before the flash.
+
+A pulse too short to hold one lit frame is not used; a still whose buffer
+arrives after the pulse is taken unlit once exposure recovers. Torch is
+`SetFlash(TRUE, 0)` while the client runs; it is reapplied after each start
+and goes off with Stop and Close.
+
+## Hub connection and removal
+
+`PostStart` registers for `GUID_DEVINTERFACE_MTK_CAMERA_HUB` arrivals with
+existing interfaces included. Arrival only queues a work item, since
+opening the device inside the callback can deadlock PnP ([device interface
+change notification][ifnotify]). The work item opens the hub's interface,
+sends `IRP_MN_QUERY_INTERFACE` for `GUID_MTK_CAMERA_HUB_INTERFACE_V1` to the
+top of its stack ([IRP_MN_QUERY_INTERFACE][qi]), checks the returned
+interface, queries the slot, registers for target device change
+notification on the hub's file object, and then, holding the device mutex
+as [KsCreateFilterFactory][factory] requires, creates the filter factory
+under the reference string `GLOBAL` and enables its device classes.
+
+Following [target device change notification][target]:
+
+* `GUID_TARGET_DEVICE_QUERY_REMOVE` is refused while a pin is active;
+  otherwise the driver stops and closes the hub client, dereferences the
+  interface, closes the file object, keeps the registration and hides the
+  filter.
+* `GUID_TARGET_DEVICE_REMOVE_CANCELLED` drops the old registration and
+  connects again.
+* `GUID_TARGET_DEVICE_REMOVE_COMPLETE` (also sent after a surprise removal)
+  disconnects, drops the registration and hides the filter.
+
+While the hub is gone, pins keep their KS state but receive nothing, and
+leaving STOP fails with `STATUS_DEVICE_NOT_CONNECTED`. A later arrival with
+the same streaming mode brings the stream back; a different mode is refused,
+because the published formats came from the old one.
+
+## Locking
+
+One `KMUTEX` per device serialises every call into the core and the hub.
+A kernel mutex keeps the holder at `PASSIVE_LEVEL` with special kernel APCs
+enabled, which the hub's synchronous I/O needs; a fast or guarded mutex
+would not. AVStream's mutexes are always taken before it, never after: the
+device mutex (held by AVStream around start, power and filter creation,
+taken by the work item before the factory calls) and the filter control
+mutex (held around pin and property callbacks) ([device mutex][devmutex]).
+The worker thread takes only this mutex and the pin queue spin locks,
+never an AVStream mutex, so a state change waiting in AVStream cannot
+deadlock with it. Process takes only the pin queue spin lock.
+
+## Host test
+
+`CaptureCoreTest.c` drives the core against an emulated hub that renders
+MIPI10 BGGR frames of flat, ramp and split scenes whose level follows the
+programmed exposure two frames late, with an LED that lights frames fully
+from the third after it turns on and honours its timeout. It checks:
+
+* the size lists of the rear and front modes, crops and malformed modes;
+* layouts and strides, interval limits, QPC conversion, clock mapping,
+  pacing;
+* conversion byte for byte against a direct ISP conversion with stride
+  padding untouched, and that crops keep the scene's layout and colour;
+* AE convergence for dim, bright and too-dark scenes, request pacing, and
+  that AWB brings grey to neutral;
+* flash on, auto in bright and dark scenes, a pulse too short, a refused
+  pulse, a late still, cancelling mid-flash, torch, and that exposure is
+  restored afterwards;
+* the order of Open, Start, Stop and Close, that no frame is held across
+  Close or acquired outside Start and Stop, drop accounting, removal and
+  return of the hub, and suspend and resume;
+* hub failures: busy slot, refused start, acquire errors, a short frame,
+  failing exposure writes, a buffer too small for the format.
+
+## Not covered here
+
+* Validation on the device; the KS glue is compiled and linked but has only
+  been checked by review.
+* Conversion is single-threaded; banding a frame across threads is not
+  done.
+* No digital gain, no metadata (`PINNAME_IMAGE`, photo sequence, frame
+  metadata); the still pin is the UVC-style trigger only.
+* Descriptors are built once; a hub that returns with a different streaming
+  mode is refused rather than republished.
+
+[yuv]: https://learn.microsoft.com/en-us/windows/win32/medfound/recommended-8-bit-yuv-formats-for-video-rendering
+[avshws]: https://github.com/microsoft/Windows-driver-samples/tree/main/avstream/avshws
+[clone]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ks/nf-ks-ksstreampointerclone
+[frameinfo]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ksmedia/ns-ksmedia-tagks_frame_info
+[clock]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ks/nf-ks-kspingetreferenceclockinterface
+[mode]: https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/ksproperty-videocontrol-mode
+[still]: https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/capturing-still-frames-from-a-usb-camera
+[flash]: https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/ksproperty-cameracontrol-extended-flashmode
+[torch]: https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/ksproperty-cameracontrol-extended-torchmode
+[ifnotify]: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/using-pnp-device-interface-change-notification
+[qi]: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mn-query-interface
+[factory]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ks/nf-ks-kscreatefilterfactory
+[target]: https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/using-pnp-target-device-change-notification
+[devmutex]: https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/device-mutex-in-avstream

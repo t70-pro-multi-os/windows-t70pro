@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Check the T70 ACPI WWAN miniport package and its not-ready behavior."""
+"""Check the tablet ACPI WWAN miniport package and its not-ready behavior."""
 from pathlib import Path
 import re
 import subprocess
@@ -68,22 +68,22 @@ checks={
      'AddService=MtkWwan,2,ServiceInstall','ServiceType=1','StartType=3',
      'ServiceBinary=%12%\\MtkWwan.sys','LoadOrderGroup=NDIS')),
  'source_derived_dma_and_resources':all(v in driver for v in (
-     'T70DpmaifMapResources','T70DpmaifWdmDmaInitialize',
-     'T70DpmaifWdmAllocateCommonBuffer','T70DpmaifWdmFreeCommonBuffer',
-     'T70DpmaifWdmAllocateCommonBufferVector',
-     'T70DpmaifWdmGetCommonBufferVectorElement',
-     'T70DpmaifWdmFreeCommonBufferVector','T70DpmaifBatPostInitialBuffers',
-     'T70DpmaifQueueMemorySizes','T70DpmaifBuildQueueLayout',
+     'MtkDpmaifMapResources','MtkDpmaifWdmDmaInitialize',
+     'MtkDpmaifWdmAllocateCommonBuffer','MtkDpmaifWdmFreeCommonBuffer',
+     'MtkDpmaifWdmAllocateCommonBufferVector',
+     'MtkDpmaifWdmGetCommonBufferVectorElement',
+     'MtkDpmaifWdmFreeCommonBufferVector','MtkDpmaifBatPostInitialBuffers',
+     'MtkDpmaifQueueMemorySizes','MtkDpmaifBuildQueueLayout',
      'WwInitializeQueueMemory','PitMemory','RequestBatMemory',
      'FragmentBatMemory','TxDrbMemory','RequestBatBuffers',
      'FragmentBatBuffers','RequestBatSlots','FragmentBatSlots',
-     'WwInitializeRxBatPools','T70DpmaifV1BuildStartupPlan',
+     'WwInitializeRxBatPools','MtkDpmaifV1BuildStartupPlan',
      'StartupPlanCount','StartupPlanBuilt',
-     'T70CcciMemoryHandoffIsValid','CcciHandoffLength',
+     'MtkCcciMemoryHandoffIsValid','CcciHandoffLength',
      'NdisMSendNetBufferListsComplete(Adapter->NdisHandle',
-     'NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL','T70WwSendCompleteFlags',
-     'T70WwCopyFromDeviceMemory',
-     'NdisMGetDeviceProperty','NdisMMapIoSpace','T70WwZeroDeviceMemory','NDIS_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2',
+     'NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL','MtkWwSendCompleteFlags',
+     'MtkWwCopyFromDeviceMemory',
+     'NdisMGetDeviceProperty','NdisMMapIoSpace','MtkWwZeroDeviceMemory','NDIS_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2',
      'NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_2')),
  'dsdt_ssdt_memory32fixed_resources_do_not_conflict':(
      memory_ranges_disjoint and usb_handoff is not None and
@@ -94,9 +94,9 @@ checks={
          (acpi_dir/'DSDT.asl').read_text()),
  'firmware_reserves_md1_handoff':(
      'Memory32Fixed (ReadOnly, 0x43F7F180, 0x40)' in asl and
-     'T70_CCCI_MEMORY_HANDOFF_ADDRESS' in driver and
+     'MTK_CCCI_MEMORY_HANDOFF_ADDRESS' in driver and
      'PublishCcciMemoryHandoff (TRUE)' in memory_map and
-     'T70CcciMemoryHandoffIsValid' in driver),
+     'MtkCcciMemoryHandoffIsValid' in driver),
  'firmware_discovers_and_reserves_lk_md1':(
      'ParseCcciMdMemory' in memory_map and
      'RANGE_OWNER_MODEM_MEMORY' in memory_map and
@@ -106,7 +106,7 @@ checks={
  'unsupported_device_caps_do_not_claim_modem_ready':re.search(
      r'case OID_WWAN_DEVICE_CAPS:.*?return NDIS_STATUS_NOT_SUPPORTED;',driver,re.S) is not None,
   "packet_filter_set_query_state_matches":(
-     "T70WwPacketFilterStore(Value, &PacketFilter)" in driver and
+     "MtkWwPacketFilterStore(Value, &PacketFilter)" in driver and
      "Adapter->PacketFilter = (ULONG)PacketFilter;" in driver and
      "*Current = Requested;" in (here/"NdisCallbackCore.h").read_text()),
  'driver_model_not_advertised_until_complete':all(
@@ -131,21 +131,21 @@ checks.update({
      'HKR,Ndi\\Interfaces,LowerRange,0,"nolower"' in inf,
  'driver_version_bumped':'DriverVer=11/26/2026,0.1.3.0' in inf,
  'dpmaif_v1_start_interrupt_and_stop':all(v in driver for v in (
-     'WwModemBooted','WwCheckDpmaifClock','T70DpmaifV1ClockReady',
+     'WwModemBooted','WwCheckDpmaifClock','MtkDpmaifV1ClockReady',
      'Status = WwPrepareQueueStart(Adapter);','WwStartDpmaif','StartupArmIndex',
      'NdisMRegisterInterruptEx','NdisMDeregisterInterruptEx',
-     'NDIS_CONNECT_LINE_BASED','T70DpmaifV1ServiceInterrupt',
-     'T70DpmaifV1BuildStopPlan','WwStopDpmaif','DmaQuiesced',
-     'NdisMRemoveMiniport','KeStallExecutionProcessor','T70_WWAN_PLAN_BUDGET')),
+     'NDIS_CONNECT_LINE_BASED','MtkDpmaifV1ServiceInterrupt',
+     'MtkDpmaifV1BuildStopPlan','WwStopDpmaif','DmaQuiesced',
+     'NdisMRemoveMiniport','KeStallExecutionProcessor','MTK_WWAN_PLAN_BUDGET')),
  'ccif_interrupts_connected':all(v in driver for v in (
      '#include "CcciCcifCore.c"','#include "CcciCcifResources.c"',
-     'T70CcciCcifMapResources','T70CcciCcifClocksReady',
-     'T70CcciCcifServiceLine','IoConnectInterruptEx','CONNECT_FULLY_SPECIFIED',
+     'MtkCcciCcifMapResources','MtkCcciCcifClocksReady',
+     'MtkCcciCcifServiceLine','IoConnectInterruptEx','CONNECT_FULLY_SPECIFIED',
      'IoDisconnectInterruptEx','KeFlushQueuedDpcs','CcifInterruptLock')),
  # INFRACFG_AO/TOPCKGEN belong to MtkMali: MtkWwan maps them read-only.
  'soc_clock_pages_read_only':'PAGE_READWRITE' not in driver and
      'PAGE_READONLY | PAGE_NOCACHE' in driver and
-     re.search(r'WwReadSocRegisters\s*\(\s*T70_WWAN_INFRACFG_AO_BASE',driver) is not None,
+     re.search(r'WwReadSocRegisters\s*\(\s*MTK_WWAN_INFRACFG_AO_BASE',driver) is not None,
 })
 failed=[name for name,passed in checks.items() if not passed]
 if failed: raise SystemExit('MtkWwan package checks failed: '+', '.join(failed))

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AUDIO_DEVICE_START_H
-#define T70_AUDIO_DEVICE_START_H
+#ifndef MTK_AUDIO_DEVICE_START_H
+#define MTK_AUDIO_DEVICE_START_H
 #include "AudioResourceOwner.h"
 #include "DmaAdapterOwner.h"
 #include "WaveRtPortBind.h"
-struct T70_AUDIO_DEVICE_START {
- T70AudioResourceOwner *Resources;
- T70WaveRtMiniport *Miniport;
+struct MTK_AUDIO_DEVICE_START {
+ MtkAudioResourceOwner *Resources;
+ MtkWaveRtMiniport *Miniport;
  PPORT Port;
- T70_DMA_ADAPTER_OWNER Dma;
+ MTK_DMA_ADAPTER_OWNER Dma;
  bool Prepared;
 };
 /* Explicit actual device/start IRP/resource list/PDO from an integrating driver.
@@ -29,7 +29,7 @@ struct T70_AUDIO_DEVICE_START {
  * Resources or Dma must cover all downstream use; dropping them is not proof.
  * No copying; retain owner storage and recovery path until Release succeeds.
  */
-NTSTATUS T70AudioDevicePrepare(T70_AUDIO_DEVICE_START *,PDEVICE_OBJECT Device,PIRP StartIrp,
+NTSTATUS MtkAudioDevicePrepare(MTK_AUDIO_DEVICE_START *,PDEVICE_OBJECT Device,PIRP StartIrp,
  PDEVICE_OBJECT Pdo,PRESOURCELIST Resources,ULONG MemoryIndex);
-NTSTATUS T70AudioDeviceRelease(T70_AUDIO_DEVICE_START *,NTSTATUS (*ConfirmQuiesced)(void *),void *);
+NTSTATUS MtkAudioDeviceRelease(MTK_AUDIO_DEVICE_START *,NTSTATUS (*ConfirmQuiesced)(void *),void *);
 #endif

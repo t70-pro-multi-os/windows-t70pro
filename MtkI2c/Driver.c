@@ -201,14 +201,51 @@ void RequestCancel(WDFREQUEST Request) {
   if (R->Wake) KeSetEvent(R->Wake,IO_NO_INCREMENT,FALSE);
   KeSetEvent(&R->CancelDone,IO_NO_INCREMENT,FALSE);
 }
-static NTSTATUS CopyMdl(PMDL Mdl,PUCHAR Buffer,ULONG Length,BOOLEAN ToMdl) {
+/* D->Buffer is an uncached DMA common buffer (Device memory on Windows ARM64).
+ * Ordinary RtlCopyMemory/RtlZeroMemory can issue unaligned, SIMD, or DC ZVA
+ * accesses against it and fault with STATUS_DATATYPE_MISALIGNMENT (0x1E).
+ * Access the device side only through naturally aligned volatile transfers. */
+static void CopyToDeviceBuffer(volatile UCHAR *Destination,const UCHAR *Source,ULONG Bytes) {
+  while (Bytes!=0 && (((ULONG_PTR)Destination&7U)!=0)) {
+    *Destination++=*Source++; Bytes--;
+  }
+  while (Bytes>=8U) {
+    ULONGLONG Word=0; ULONG Byte;
+    for (Byte=0;Byte<8U;Byte++) Word|=(ULONGLONG)Source[Byte]<<(8U*Byte);
+    *(volatile ULONGLONG *)Destination=Word;
+    Destination+=8; Source+=8; Bytes-=8U;
+  }
+  while (Bytes!=0) { *Destination++=*Source++; Bytes--; }
+}
+static void CopyFromDeviceBuffer(PUCHAR Destination,const volatile UCHAR *Source,ULONG Bytes) {
+  while (Bytes!=0 && (((ULONG_PTR)Source&7U)!=0)) {
+    *Destination++=*Source++; Bytes--;
+  }
+  while (Bytes>=8U) {
+    ULONGLONG Word=*(const volatile ULONGLONG *)Source; ULONG Byte;
+    for (Byte=0;Byte<8U;Byte++) Destination[Byte]=(UCHAR)(Word>>(8U*Byte));
+    Destination+=8; Source+=8; Bytes-=8U;
+  }
+  while (Bytes!=0) { *Destination++=*Source++; Bytes--; }
+}
+static void ZeroDeviceBuffer(volatile UCHAR *Destination,ULONG Bytes) {
+  while (Bytes!=0 && (((ULONG_PTR)Destination&7U)!=0)) {
+    *Destination++=0; Bytes--;
+  }
+  while (Bytes>=8U) {
+    *(volatile ULONGLONG *)Destination=0;
+    Destination+=8; Bytes-=8U;
+  }
+  while (Bytes!=0) { *Destination++=0; Bytes--; }
+}
+static NTSTATUS CopyMdl(PMDL Mdl,volatile UCHAR *Buffer,ULONG Length,BOOLEAN ToMdl) {
   ULONG Done=0;
   while (Mdl && Done<Length) {
     ULONG N=MmGetMdlByteCount(Mdl); PUCHAR P;
     if (N>Length-Done) N=Length-Done;
     P=MmGetSystemAddressForMdlSafe(Mdl,NormalPagePriority|MdlMappingNoExecute);
     if (!P) return STATUS_INSUFFICIENT_RESOURCES;
-    if (ToMdl) RtlCopyMemory(P,Buffer+Done,N); else RtlCopyMemory(Buffer+Done,P,N);
+    if (ToMdl) CopyFromDeviceBuffer(P,Buffer+Done,N); else CopyToDeviceBuffer(Buffer+Done,P,N);
     Done+=N; Mdl=Mdl->Next;
   }
   return Done==Length?STATUS_SUCCESS:STATUS_INVALID_BUFFER_SIZE;
@@ -264,7 +301,7 @@ static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG 
     if (Available!=Length) { S=STATUS_INVALID_BUFFER_SIZE; goto Unlock; }
     if (X[I].Direction==SpbTransferDirectionToDevice) {
       S=CopyMdl(M[I],B+Offset,Length,FALSE); if (!NT_SUCCESS(S)) goto Unlock;
-    } else RtlZeroMemory(B+Offset,Length);
+    } else ZeroDeviceBuffer(B+Offset,Length);
     Messages[I].Buffer=B+Offset; Messages[I].Length=Length;
     Messages[I].Dma=A.QuadPart+Offset; Messages[I].DelayUs=X[I].DelayInUs;
     Messages[I].Read=X[I].Direction==SpbTransferDirectionFromDevice;
@@ -316,20 +353,32 @@ void IoRead(WDFDEVICE D,SPBTARGET T,SPBREQUEST R,size_t N) { UNREFERENCED_PARAME
 void IoWrite(WDFDEVICE D,SPBTARGET T,SPBREQUEST R,size_t N) { UNREFERENCED_PARAMETER(N); Transfer(D,T,R,1); }
 void IoSequence(WDFDEVICE D,SPBTARGET T,SPBREQUEST R,ULONG N) { Transfer(D,T,R,N); }
 /* Validate the complete raw/translated contract before mapping anything.
- * Supported T70Pro controllers share the HID; APDMA/GSI must match the instance. */
+ * Supported MT6789 controllers share the HID; APDMA/GSI must match the instance.
+ * An optional trailing MsftFunctionConfig resource is handled by SpbCx, which
+ * muxes the bus pins while a target is open. */
+static BOOLEAN FunctionConfig(PCM_PARTIAL_RESOURCE_DESCRIPTOR Q) {
+  return Q && Q->Type==CmResourceTypeConnection &&
+      Q->u.Connection.Class==CM_RESOURCE_CONNECTION_CLASS_FUNCTION_CONFIG &&
+      Q->u.Connection.Type==CM_RESOURCE_CONNECTION_TYPE_FUNCTION_CONFIG;
+}
 static NTSTATUS ResourcesValid(WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
-  ULONG Pass,I; PCM_PARTIAL_RESOURCE_DESCRIPTOR First;
+  ULONG Pass,I,Count; PCM_PARTIAL_RESOURCE_DESCRIPTOR First;
   ULONGLONG Base,Dma; ULONG Gsi;
-  if (!Raw || !Translated || WdfCmResourceListGetCount(Raw)!=3 ||
-      WdfCmResourceListGetCount(Translated)!=3) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  if (!Raw || !Translated) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  Count=WdfCmResourceListGetCount(Raw);
+  if ((Count!=3 && Count!=4) || WdfCmResourceListGetCount(Translated)!=Count)
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
   First=WdfCmResourceListGetDescriptor(Raw,0);
   if (!First || First->Type!=CmResourceTypeMemory) return STATUS_DEVICE_CONFIGURATION_ERROR;
   Base=First->u.Memory.Start.QuadPart;
   if (Base==0x11e00000) { Dma=0x10217080; Gsi=176; }
   else if (Base==0x11e01000) { Dma=0x10217100; Gsi=177; }
   else if (Base==I2C6_BASE) { Dma=0x10217480; Gsi=182; }
+  /* Camera buses on the IMP_IIC_WRAP_EN wrapper: I2C4 and I2C8. */
+  else if (Base==0x11eb1000) { Dma=0x10217300; Gsi=180; }
+  else if (Base==0x11eb2000) { Dma=0x10217600; Gsi=184; }
   else return STATUS_DEVICE_CONFIGURATION_ERROR;
-  for (Pass=0;Pass<2;Pass++) for (I=0;I<3;I++) {
+  for (Pass=0;Pass<2;Pass++) for (I=0;I<Count;I++) {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR Q=WdfCmResourceListGetDescriptor(Pass?Translated:Raw,I);
     if (!Q) return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (I<2) {
@@ -337,13 +386,13 @@ static NTSTATUS ResourcesValid(WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
           Q->u.Memory.Length!=(I?0x80:0x1000) ||
           (Q->Flags&CM_RESOURCE_MEMORY_WRITEABILITY_MASK)!=CM_RESOURCE_MEMORY_READ_WRITE)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    } else {
+    } else if (I==2) {
       if (Q->Type!=CmResourceTypeInterrupt ||
           (Q->ShareDisposition!=CmResourceShareDeviceExclusive && Q->ShareDisposition!=CmResourceShareDriverExclusive) ||
           (Q->Flags&(CM_RESOURCE_INTERRUPT_LATCHED|CM_RESOURCE_INTERRUPT_MESSAGE|CM_RESOURCE_INTERRUPT_SECONDARY_INTERRUPT)) ||
           (!Pass && Q->u.Interrupt.Vector!=Gsi)) return STATUS_DEVICE_CONFIGURATION_ERROR;
       /* The translated vector/level/affinity are assigned by Windows. */
-    }
+    } else if (!FunctionConfig(Q)) return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
   return STATUS_SUCCESS;
 }

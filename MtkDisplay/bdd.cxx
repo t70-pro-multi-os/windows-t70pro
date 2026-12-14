@@ -38,6 +38,15 @@ BASIC_DISPLAY_DRIVER::BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceOb
     RtlZeroMemory(m_CurrentModes, sizeof(m_CurrentModes));
     RtlZeroMemory(&m_DeviceInfo, sizeof(m_DeviceInfo));
     RtlZeroMemory(&m_Handoff, sizeof(m_Handoff));
+    RtlZeroMemory(&m_LastDfbi, sizeof(m_LastDfbi));
+    m_CheckStep = 0;
+    m_CheckStatus = STATUS_SUCCESS;
+    m_Starts = 0;
+    m_PowerSequence = 0;
+    RtlZeroMemory(&m_PowerLog,sizeof(m_PowerLog));
+    m_Shadow = NULL;
+    m_ShadowValid = m_PathBound = FALSE;
+    m_Deferred = m_Dropped = m_Restored = m_Presents = 0;
     KeInitializeMutex(&m_PresentMutex,0);
     m_SystemDisplaySourceId = D3DDDI_ID_UNINITIALIZED;
     m_PowerTransition = 1;
@@ -56,6 +65,7 @@ BASIC_DISPLAY_DRIVER::~BASIC_DISPLAY_DRIVER()
 
 
     CleanUp();
+    FreeShadow();
 }
 
 
@@ -65,8 +75,55 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
                                            _Out_ ULONG*             pNumberOfChildren)
 {
     PAGED_CODE();
+    ULONG step = MTK_START_BUSY;
+    DXGK_DISPLAY_INFORMATION post = {};
+    NTSTATUS status = StartDeviceGuarded(pDxgkStartInfo,pDxgkInterface,pNumberOfViews,
+        pNumberOfChildren,&step,&post);
+    // Every return path is recorded, after the present mutex is released.
+    WriteStartRecord(step,status,&post);
+    return status;
+}
+
+// PASSIVE_LEVEL (StartDevice is paged code). The CheckHardware fields are read
+// after the present mutex is released; no other DDI runs CheckHardware before
+// StartDevice has returned.
+VOID BASIC_DISPLAY_DRIVER::WriteStartRecord(ULONG Step, NTSTATUS Status, const DXGK_DISPLAY_INFORMATION* pPost)
+{
+    PAGED_CODE();
+    MTK_DISPLAY_START_RECORD r = {};
+    r.Version = MTK_DISPLAY_START_RECORD_VERSION;
+    r.Size = sizeof(r);
+    r.Step = Step;
+    r.Status = Status;
+    if (Step >= MTK_START_CHECK_FIRST) {
+        r.CheckStep = m_CheckStep;
+        r.CheckStatus = m_CheckStatus;
+        r.Dfbi = m_LastDfbi;
+    }
+    r.PostWidth = pPost->Width;
+    r.PostHeight = pPost->Height;
+    r.PostPitch = pPost->Pitch;
+    r.PostColorFormat = (ULONG)pPost->ColorFormat;
+    r.PostPhysicAddress = (ULONGLONG)pPost->PhysicAddress.QuadPart;
+    r.PostTargetId = pPost->TargetId;
+    r.PostAcpiId = pPost->AcpiId;
+    r.Starts = ++m_Starts;
+    (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,L"MtkDisplay",L"MtkDisplayStart",
+        REG_BINARY,&r,sizeof(r));
+}
+
+NTSTATUS BASIC_DISPLAY_DRIVER::StartDeviceGuarded(_In_  DXGK_START_INFO*   pDxgkStartInfo,
+                                                  _In_  DXGKRNL_INTERFACE* pDxgkInterface,
+                                                  _Out_ ULONG*             pNumberOfViews,
+                                                  _Out_ ULONG*             pNumberOfChildren,
+                                                  _Out_ ULONG*             pStep,
+                                                  _Out_ DXGK_DISPLAY_INFORMATION* pPost)
+{
+    PAGED_CODE();
     MTK_DISPLAY_GUARD guard(&m_PresentMutex);
+    *pStep = MTK_START_BUSY;
     if (!guard.Acquired) return STATUS_DEVICE_BUSY;
+    *pStep = MTK_START_PARAMETERS;
     if (!pDxgkStartInfo || !pDxgkInterface || !pNumberOfViews || !pNumberOfChildren ||
         m_Flags.DriverStarted || !pDxgkInterface->DxgkCbGetDeviceInformation ||
         !pDxgkInterface->DxgkCbEvalAcpiMethod || !pDxgkInterface->DxgkCbAcquirePostDisplayOwnership)
@@ -75,26 +132,44 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartIn
     RtlCopyMemory(&m_StartInfo,pDxgkStartInfo,sizeof(m_StartInfo));
     RtlCopyMemory(&m_DxgkInterface,pDxgkInterface,sizeof(m_DxgkInterface));
     RtlZeroMemory(m_CurrentModes,sizeof(m_CurrentModes));
+    *pStep = MTK_START_DEVICE_INFO;
     NTSTATUS status = m_DxgkInterface.DxgkCbGetDeviceInformation(m_DxgkInterface.DeviceHandle,&m_DeviceInfo);
     if (!NT_SUCCESS(status)) return status;
+    m_CheckStep = 0; m_CheckStatus = STATUS_SUCCESS;
+    RtlZeroMemory(&m_LastDfbi,sizeof(m_LastDfbi));
+    *pStep = MTK_START_CHECK_FIRST;
     status = CheckHardware();
     if (!NT_SUCCESS(status)) return status;
-    MTK_FB_HANDOFF first = m_Handoff;
+    MTK_FB_HANDOFF first = m_LastDfbi;
     DXGK_DISPLAY_INFORMATION *d = &m_CurrentModes[0].DispInfo;
+    *pStep = MTK_START_ACQUIRE_POST;
     status = m_DxgkInterface.DxgkCbAcquirePostDisplayOwnership(m_DxgkInterface.DeviceHandle,d);
+    *pPost = *d;
     if (!NT_SUCCESS(status)) return status;
+    *pStep = MTK_START_CHECK_SECOND;
     status = CheckHardware();
-    if (!NT_SUCCESS(status) || memcmp(&first,&m_Handoff,sizeof(first)) ||
-        !MtkPostMatchesHandoff(d,&m_Handoff))
-        return STATUS_GRAPHICS_DRIVER_MISMATCH;
+    if (!NT_SUCCESS(status)) return STATUS_GRAPHICS_DRIVER_MISMATCH;
+    *pStep = MTK_START_HANDOFF_CHANGED;
+    if (memcmp(&first,&m_LastDfbi,sizeof(first))) return STATUS_GRAPHICS_DRIVER_MISMATCH;
+    *pStep = MTK_START_POST_MISMATCH;
+    if (!MtkPostMatchesHandoff(d,&m_LastDfbi)) return STATUS_GRAPHICS_DRIVER_MISMATCH;
+    m_Handoff = m_LastDfbi;
+    *pStep = MTK_START_MAP;
     status = MapFrameBuffer(d->PhysicAddress,(ULONG)((SIZE_T)d->Pitch*d->Height),&m_CurrentModes[0].FrameBuffer.Ptr);
     if (!NT_SUCCESS(status)) return status;
     // Device-memory-safe clear (aligned volatile stores, never CRT memset).
+    *pStep = MTK_START_CLEAR;
     if (!MtkFbClear(m_CurrentModes[0].FrameBuffer.Ptr,(SIZE_T)d->Pitch*d->Height)) {
         UnmapFrameBuffer(m_CurrentModes[0].FrameBuffer.Ptr,(ULONG)((SIZE_T)d->Pitch*d->Height));
         m_CurrentModes[0].FrameBuffer.Ptr = NULL;
         return STATUS_DATATYPE_MISALIGNMENT;
     }
+    // Optional. Memory pressure must never prevent POST takeover. The
+    // validated handoff bounds Width*4*Height by Pitch*Height.
+    m_Shadow = (BYTE*)ExAllocatePool2(POOL_FLAG_PAGED,(SIZE_T)d->Width*4*d->Height,BDDTAG);
+    m_ShadowValid = m_PathBound = FALSE;
+    m_Deferred = m_Dropped = m_Restored = m_Presents = 0;
+    *pStep = MTK_START_DONE;
     KeMemoryBarrier();
     m_CurrentModes[0].Flags.FrameBufferIsActive = TRUE;
     m_CurrentModes[0].Flags.SourceNotVisible = TRUE;
@@ -120,15 +195,41 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDevice(VOID)
 
     InterlockedExchange(&m_PowerTransition,1);
     CleanUp();
+    FreeShadow();
     m_LastResumeStatus = STATUS_DEVICE_NOT_READY;
     m_Flags.DriverStarted = FALSE;
 
     return STATUS_SUCCESS;
 }
 
+VOID BASIC_DISPLAY_DRIVER::FreeShadow()
+{
+    PAGED_CODE();
+    if (m_Shadow) {
+        ExFreePool(m_Shadow);
+        m_Shadow = NULL;
+    }
+    m_ShadowValid = FALSE;
+}
+
+VOID BASIC_DISPLAY_DRIVER::RestoreVisibleFrame()
+{
+    PAGED_CODE();
+    const auto m = &m_CurrentModes[0];
+    if (!IsScanoutReady() || m->Flags.SourceNotVisible || !m_PathBound || !m_ShadowValid) return;
+    const auto& d = m->DispInfo;
+    const ULONG pitch = d.Width * 4;
+    if (MtkFbWrite(m->FrameBuffer.Ptr,d.Width,d.Height,d.Pitch,(SIZE_T)d.Pitch*d.Height,
+                   m_Shadow,d.Width,d.Height,pitch,(SIZE_T)pitch*d.Height,0,0)) {
+        KeMemoryBarrier();
+        ++m_Restored;
+    }
+}
+
 VOID BASIC_DISPLAY_DRIVER::CleanUp(BOOLEAN PreserveVisibility)
 {
     PAGED_CODE();
+    if (!PreserveVisibility) m_ShadowValid = m_PathBound = FALSE;
 
     m_SystemDisplaySourceId = D3DDDI_ID_UNINITIALIZED;
     for (UINT Source = 0; Source < MAX_VIEWS; ++Source)
@@ -157,17 +258,54 @@ NTSTATUS BASIC_DISPLAY_DRIVER::DispatchIoRequest(_In_  ULONG                 Vid
     return STATUS_NOT_IMPLEMENTED;
 }
 
+// Snapshot under the present mutex. Registry calls are best effort, outside
+// that mutex, and never on the per-frame or crash paths.
+VOID BASIC_DISPLAY_DRIVER::WritePowerRecord(MTK_DISPLAY_GUARD& guard, MTK_DISPLAY_POWER_ENTRY& r)
+{
+    PAGED_CODE();
+    r.Version = 1;
+    r.Sequence = ++m_PowerSequence;
+    r.Adapter = m_AdapterPowerState;
+    r.Monitor = m_MonitorPowerState;
+    r.Flags = (IsScanoutReady() ? 1u : 0u) | (m_CurrentModes[0].Flags.SourceNotVisible ? 2u : 0u) |
+              (m_Shadow ? 4u : 0u) | (m_ShadowValid ? 8u : 0u) | (m_PathBound ? 16u : 0u);
+    r.ResumeStatus = m_LastResumeStatus;
+    if (r.Step) {
+        r.CheckStep = m_CheckStep;
+        r.CheckStatus = m_CheckStatus;
+        r.DfbiWidth = m_LastDfbi.Width;
+        r.DfbiHeight = m_LastDfbi.Height;
+        r.DfbiPitch = m_LastDfbi.Pitch;
+        r.DfbiBase = m_LastDfbi.Base;
+    }
+    r.Presents = m_Presents;
+    r.Deferred = m_Deferred;
+    r.Dropped = m_Dropped;
+    r.Restored = m_Restored;
+    m_PowerLog.Entries[(r.Sequence-1)%ARRAYSIZE(m_PowerLog.Entries)] = r;
+    MTK_DISPLAY_POWER_LOG snapshot = m_PowerLog;
+    guard.Release();
+    (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,L"MtkDisplay",L"MtkDisplayPower",
+        REG_BINARY,&snapshot,sizeof(snapshot));
+}
+
 // Reacquire POST on every adapter D0 notification, including hibernate resume.
 // Never use a stale mapping or silently change an established VidPN geometry.
-NTSTATUS BASIC_DISPLAY_DRIVER::ReacquireFrameBuffer(BOOLEAN MapBuffer)
+NTSTATUS BASIC_DISPLAY_DRIVER::ReacquireFrameBuffer(BOOLEAN MapBuffer, MTK_DISPLAY_POWER_ENTRY& r)
 {
     if (!IsDriverActive() || !m_DxgkInterface.DxgkCbAcquirePostDisplayOwnership)
         return STATUS_DEVICE_NOT_READY;
+    r.Step=MTK_START_CHECK_FIRST;
+    RtlZeroMemory(&m_LastDfbi,sizeof(m_LastDfbi));
     NTSTATUS status=CheckHardware();
     if (!NT_SUCCESS(status)) return status;
-    MTK_FB_HANDOFF first=m_Handoff;
+    MTK_FB_HANDOFF first=m_LastDfbi;
     DXGK_DISPLAY_INFORMATION d={};
     NTSTATUS post=m_DxgkInterface.DxgkCbAcquirePostDisplayOwnership(m_DxgkInterface.DeviceHandle,&d);
+    r.PostStatus=post;
+    r.PostBase=d.PhysicAddress.QuadPart;
+    r.PostWidth=d.Width; r.PostHeight=d.Height; r.PostPitch=d.Pitch; r.PostFormat=d.ColorFormat;
+    r.Step=MTK_START_CHECK_SECOND;
     status=CheckHardware();
     if (!NT_SUCCESS(status)) return status;
     auto m=&m_CurrentModes[0];
@@ -176,20 +314,27 @@ NTSTATUS BASIC_DISPLAY_DRIVER::ReacquireFrameBuffer(BOOLEAN MapBuffer)
         // (failure or Width 0). The inherited scanout is then described only by
         // the firmware DFBI, read identically on both sides of the callback.
         d=m->DispInfo;
-        d.PhysicAddress.QuadPart=(LONGLONG)m_Handoff.Base;
-        d.Pitch=m_Handoff.Pitch;
+        d.PhysicAddress.QuadPart=(LONGLONG)m_LastDfbi.Base;
+        d.Pitch=m_LastDfbi.Pitch;
     }
-    if (memcmp(&first,&m_Handoff,sizeof(first)) || !MtkPostMatchesHandoff(&d,&m_Handoff) ||
+    r.Step=MTK_START_HANDOFF_CHANGED;
+    if (memcmp(&first,&m_LastDfbi,sizeof(first))) return STATUS_GRAPHICS_DRIVER_MISMATCH;
+    r.Step=MTK_START_POST_MISMATCH;
+    if (!MtkPostMatchesHandoff(&d,&m_LastDfbi) ||
         d.Width!=m->DispInfo.Width || d.Height!=m->DispInfo.Height)
         return STATUS_GRAPHICS_DRIVER_MISMATCH;
-    if (!MapBuffer) return STATUS_SUCCESS;
+    if (!MapBuffer) { r.Step=MTK_START_DONE; return STATUS_SUCCESS; }
+    r.Step=MTK_START_MAP;
     PVOID mapped=NULL;
     status=MapFrameBuffer(d.PhysicAddress,(ULONG)((SIZE_T)d.Pitch*d.Height),&mapped);
     if (!NT_SUCCESS(status)) return status;
+    r.Step=MTK_START_CLEAR;
     if (!MtkFbClear(mapped,(SIZE_T)d.Pitch*d.Height)) {
         UnmapFrameBuffer(mapped,(ULONG)((SIZE_T)d.Pitch*d.Height));
         return STATUS_DATATYPE_MISALIGNMENT;
     }
+    r.Step=MTK_START_DONE;
+    m_Handoff=m_LastDfbi;
     m->DispInfo=d; m->FrameBuffer.Ptr=mapped;
     m->Flags.FullscreenPresent=TRUE;
     KeMemoryBarrier(); m->Flags.FrameBufferIsActive=TRUE;
@@ -200,7 +345,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_ ULONG HardwareUid,
                                              _In_ POWER_ACTION ActionType)
 {
     PAGED_CODE();
-    UNREFERENCED_PARAMETER(ActionType);
+    MTK_DISPLAY_POWER_ENTRY r = {};
+    r.Event = HardwareUid==DISPLAY_ADAPTER_HW_ID ? MTK_ADAPTER : MTK_CHILD;
+    r.Requested = DevicePowerState;
+    r.Action = ActionType;
     if ((HardwareUid!=DISPLAY_ADAPTER_HW_ID && HardwareUid!=0) ||
         DevicePowerState<PowerDeviceD0 || DevicePowerState>PowerDeviceD3)
         return STATUS_INVALID_PARAMETER;
@@ -213,8 +361,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_ ULONG HardwareUid,
     // D0 to D0 (for example the monitor notification at boot) changes nothing;
     // do not unmap and blank a desktop that may not be presented again soon.
     if (DevicePowerState==PowerDeviceD0 && IsScanoutReady() &&
-        (HardwareUid==DISPLAY_ADAPTER_HW_ID ? m_AdapterPowerState : m_MonitorPowerState)==PowerDeviceD0)
+        (HardwareUid==DISPLAY_ADAPTER_HW_ID ? m_AdapterPowerState : m_MonitorPowerState)==PowerDeviceD0) {
+        WritePowerRecord(guard,r);
         return STATUS_SUCCESS;
+    }
     // This DOD owns inherited scanout only. Logical low power blanks and gates
     // CPU access; panel/clock rail management remains the platform's job.
     if (DevicePowerState!=PowerDeviceD0 && IsScanoutReady()) BlackOutScreen(0);
@@ -224,15 +374,17 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_ ULONG HardwareUid,
     CleanUp(TRUE);
     m_LastResumeStatus=STATUS_DEVICE_NOT_READY;
     if (DevicePowerState==PowerDeviceD0 && m_AdapterPowerState==PowerDeviceD0 && IsDriverActive()) {
-        m_LastResumeStatus=ReacquireFrameBuffer(m_MonitorPowerState==PowerDeviceD0);
-        if (NT_SUCCESS(m_LastResumeStatus) && m_MonitorPowerState==PowerDeviceD0)
+        m_LastResumeStatus=ReacquireFrameBuffer(m_MonitorPowerState==PowerDeviceD0,r);
+        if (NT_SUCCESS(m_LastResumeStatus) && m_MonitorPowerState==PowerDeviceD0) {
             InterlockedExchange(&m_PowerTransition,0);
-        else if (!NT_SUCCESS(m_LastResumeStatus))
+            RestoreVisibleFrame();
+        } else if (!NT_SUCCESS(m_LastResumeStatus))
             DbgPrintEx(DPFLTR_IHVVIDEO_ID,DPFLTR_ERROR_LEVEL,
                 "MtkDisplay: D0 scanout revalidation failed: 0x%08x\n",m_LastResumeStatus);
     }
     // WDDM requires power notifications to succeed. Failed D0 validation keeps
     // all display writes gated and records the actual error separately.
+    WritePowerRecord(guard,r);
     return STATUS_SUCCESS;
 }
 
@@ -397,7 +549,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CheckHardware()
     NTSTATUS status = m_DxgkInterface.DxgkCbEvalAcpiMethod(m_DxgkInterface.DeviceHandle,
         DISPLAY_ADAPTER_HW_ID,&in,sizeof(in),out,sizeof(storage));
     const ULONG head = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data);
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) return CheckResult(MTK_CHECK_HID_EVAL,status);
     // Validate by content: the first argument must lie inside both the reported
     // Length and our buffer; Length may include ACPI padding.
     ULONG used = head + out->Argument[0].DataLength;
@@ -405,25 +557,26 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CheckHardware()
         out->Length > sizeof(storage) || used > out->Length ||
         out->Argument[0].Type != ACPI_METHOD_ARGUMENT_STRING ||
         out->Argument[0].DataLength < 8 || memcmp(out->Argument[0].Data,"HANA678C",8))
-        return STATUS_GRAPHICS_DRIVER_MISMATCH;
+        return CheckResult(MTK_CHECK_HID_CONTENT,STATUS_GRAPHICS_DRIVER_MISMATCH);
     for (ULONG i = 8; i < out->Argument[0].DataLength; i++)
-        if (out->Argument[0].Data[i]) return STATUS_GRAPHICS_DRIVER_MISMATCH;
+        if (out->Argument[0].Data[i]) return CheckResult(MTK_CHECK_HID_CONTENT,STATUS_GRAPHICS_DRIVER_MISMATCH);
     RtlZeroMemory(storage.Bytes,sizeof(storage));
     in.MethodNameAsUlong = 'IBFD';
     status = m_DxgkInterface.DxgkCbEvalAcpiMethod(m_DxgkInterface.DeviceHandle,
         DISPLAY_ADAPTER_HW_ID,&in,sizeof(in),out,sizeof(storage));
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) return CheckResult(MTK_CHECK_DFBI_EVAL,status);
     MTK_FB_HANDOFF h = {};
     used = head + out->Argument[0].DataLength;
     // A longer buffer is accepted; its first 48 bytes are validated by content.
     if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || !out->Count ||
         out->Length > sizeof(storage) || used > out->Length ||
         out->Argument[0].Type != ACPI_METHOD_ARGUMENT_BUFFER ||
-        out->Argument[0].DataLength < sizeof(h)) return STATUS_ACPI_INVALID_DATA;
+        out->Argument[0].DataLength < sizeof(h))
+        return CheckResult(MTK_CHECK_DFBI_BUFFER,STATUS_ACPI_INVALID_DATA);
     RtlCopyMemory(&h,out->Argument[0].Data,sizeof(h));
-    if (!MtkFbValidateHandoff(&h)) return STATUS_DEVICE_NOT_READY;
-    m_Handoff = h;
-    return STATUS_SUCCESS;
+    m_LastDfbi = h;
+    if (!MtkFbValidateHandoff(&h)) return CheckResult(MTK_CHECK_HANDOFF,STATUS_DEVICE_NOT_READY);
+    return CheckResult(MTK_CHECK_DONE,STATUS_SUCCESS);
 }
 
 // Even though Sample Basic Display Driver does not support hardware cursors, and reports such
@@ -466,15 +619,23 @@ NTSTATUS BASIC_DISPLAY_DRIVER::PresentDisplayOnly(_In_ CONST DXGKARG_PRESENT_DIS
         !IsDriverActive() || pPresentDisplayOnly->BytesPerPixel != 4 ||
         pPresentDisplayOnly->Flags.Value & ~1U) return STATUS_INVALID_PARAMETER;
     CURRENT_BDD_MODE *m = &m_CurrentModes[0];
-    // Presents must still be honored while the monitor is off (WDK CommitVidPn
-    // flags). Drop the frame; scanout return always forces a full repaint.
-    if (!IsScanoutReady() || m->Flags.SourceNotVisible) return STATUS_SUCCESS;
+    const bool display = IsScanoutReady() && !m->Flags.SourceNotVisible;
+    if (!m_PathBound || (!display && !m_Shadow)) {
+        ++m_Dropped;
+        return STATUS_SUCCESS;
+    }
     auto rotation = pPresentDisplayOnly->Flags.Rotate ? m->Rotation : D3DKMDT_VPPR_IDENTITY;
-    NTSTATUS status = m_HardwareBlt[0].ExecutePresentDisplayOnly((BYTE*)m->FrameBuffer.Ptr,32,
+    NTSTATUS status = m_HardwareBlt[0].ExecutePresentDisplayOnly(
+        display ? (BYTE*)m->FrameBuffer.Ptr : NULL,m_Shadow,32,
         (BYTE*)pPresentDisplayOnly->pSource,4,pPresentDisplayOnly->Pitch,
         pPresentDisplayOnly->NumMoves,pPresentDisplayOnly->pMoves,
         pPresentDisplayOnly->NumDirtyRects,pPresentDisplayOnly->pDirtyRect,rotation);
-    if (NT_SUCCESS(status)) m->Flags.FullscreenPresent = FALSE;
+    if (NT_SUCCESS(status)) {
+        ++m_Presents;
+        if (!display) ++m_Deferred;
+        m_ShadowValid = m_Shadow != NULL;
+        m->Flags.FullscreenPresent = FALSE;
+    }
     return status;
 }
 

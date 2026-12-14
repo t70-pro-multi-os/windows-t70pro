@@ -1,6 +1,6 @@
 /* Shared OS/VM/DDI fixture; define MALI_VM_TEST_COUNTER before inclusion. */
-#ifndef T70_MALI_TEST_VM_H
-#define T70_MALI_TEST_VM_H
+#ifndef MTK_MALI_TEST_VM_H
+#define MTK_MALI_TEST_VM_H
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Actual OS CPU page-table writes, registry and allocation/DDI lifetimes.
    Only OS memory allocation/physical identity, callbacks and GPU MMIO are fixtures. */

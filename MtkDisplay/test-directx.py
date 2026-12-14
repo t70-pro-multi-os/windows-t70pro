@@ -5,7 +5,7 @@ from pathlib import Path
 import hashlib,json,re,struct
 from unicorn import Uc,UC_ARCH_ARM64,UC_MODE_ARM,UC_HOOK_CODE
 import unicorn.arm64_const as ar
-root=Path(__file__).resolve().parents[2];w=root/'Windows';exe=w/'Build/T70DirectX.exe'
+root=Path(__file__).resolve().parents[2];w=root/'Windows';exe=w/'Build/MtkDirectX.exe'
 um=w/'Toolchain/microsoft.windows.sdk.cpp/c/Include/10.0.26100.0/um'
 headers={p.name.lower():p for d in [um,um.parent/'shared'] for p in d.iterdir() if p.is_file()}
 def methods(interface,file):
@@ -44,7 +44,7 @@ class Run:
                 symbol='D3D12CreateDevice' if name>>63 and dll=='d3d12.dll' and (name&65535)==101 else self.string(self.base+name+2) if not name>>63 else 'forbidden-ordinal'
                 self.putq(iat+i*8,self.hook(lambda symbol=symbol:self.api(symbol)));i+=1
             desc+=20
-        self.command=self.alloc(('"T70DirectX.exe" '+option).encode('utf-16-le')+b'\0\0')
+        self.command=self.alloc(('"MtkDirectX.exe" '+option).encode('utf-16-le')+b'\0\0')
         self.u.hook_add(UC_HOOK_CODE,self.dispatch,begin=self.trap,end=self.trap+0xfffff)
         self.u.reg_write(ar.UC_ARM64_REG_SP,0x701ffff0);self.u.reg_write(ar.UC_ARM64_REG_X30,self.trap+0xffff0)
         entry=self.base+struct.unpack_from('<I',data,op+16)[0]
@@ -252,7 +252,7 @@ results=[]
 for case,option in cases:
     r=Run(case,option);results.append({'case':case or option or 'success','exit_code':r.exit,'status':'passed'})
 report={'status':'passed','cases':len(results),'results':results,
-        'scope':'actual ARM64 T70DirectX.exe Entry and D3D11/12 control flow; Win32, DXGI, D3D compiler/runtime, COM resources and pixel output mocked; no Windows or GPU execution',
+        'scope':'actual ARM64 MtkDirectX.exe Entry and D3D11/12 control flow; Win32, DXGI, D3D compiler/runtime, COM resources and pixel output mocked; no Windows or GPU execution',
         'binary_sha256':hashlib.sha256(exe.read_bytes()).hexdigest(),
         'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [Path(__file__).resolve(),w/'MtkDisplay/DirectX.cxx']},
         'runtime_executed':False,'device_tested':False}

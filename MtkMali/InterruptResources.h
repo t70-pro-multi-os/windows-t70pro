@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_INTERRUPT_RESOURCES_H
-#define T70_MALI_INTERRUPT_RESOURCES_H
+#ifndef MTK_MALI_INTERRUPT_RESOURCES_H
+#define MTK_MALI_INTERRUPT_RESOURCES_H
 #include "Ddi.h"
 /* Shared by the PnP resource binder and the DDI interrupt domain. */
 static NTSTATUS MaliValidateInterruptResources(const CM_PARTIAL_RESOURCE_DESCRIPTOR *Resources,

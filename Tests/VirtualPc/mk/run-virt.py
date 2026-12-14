@@ -8,7 +8,7 @@ from pathlib import Path
 name, stick, target = sys.argv[1:4]
 minutes = float(os.environ.get('MINUTES', '240'))
 every = int(os.environ.get('EVERY', '60'))
-base = Path.home() / 't70q' / 'virt'
+base = Path.home() / 'woaq' / 'virt'
 out = base / name
 out.mkdir(parents=True, exist_ok=False)
 vars_fd = Path(os.environ.get('VARS', str(base / 'vars.fd')))
@@ -23,7 +23,7 @@ cmd = ['qemu-system-aarch64', '-M', 'virt,gic-version=3,acpi=on', '-accel', 'tcg
        '-drive', 'if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd',
        '-drive', f'if=pflash,unit=1,format=raw,file={vars_fd}',
        '-drive', f'if=none,format=raw,id=stick,file={stick}' + (',snapshot=on' if os.environ.get('SNAP_STICK') == '1' else ''), '-device', stick_dev,
-       '-drive', f'if=none,format=raw,id=target,file={target}' + (',snapshot=on' if os.environ.get('SNAP_TARGET') == '1' else ''), '-device', 'nvme,drive=target,serial=T70TARGET',
+       '-drive', f'if=none,format=raw,id=target,file={target}' + (',snapshot=on' if os.environ.get('SNAP_TARGET') == '1' else ''), '-device', 'nvme,drive=target,serial=WOATARGET',
        *os.environ.get('EXTRA', '').split(),
        '-serial', f'file:{out}/serial.log', '-qmp', f'unix:{qmp_path},server=on,wait=off', '-no-reboot']
 log = open(out / 'qemu.log', 'w')

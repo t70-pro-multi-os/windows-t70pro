@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#define T70_DIRECTX_READBACK_TEST
+#define MTK_DIRECTX_READBACK_TEST
 #include "DirectX.cxx"
 #include <assert.h>
 #include <stdio.h>

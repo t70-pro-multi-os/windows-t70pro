@@ -9,36 +9,31 @@ static int Match(const uint16_t *S,uint32_t N,uint32_t At,const char *Text,uint3
   for(uint32_t I=0;I<Length;I++)if(Upper(S[At+I])!=(uint16_t)Text[I])return 0;
   return 1;
 }
-int T70CpuPpmBuild(const uint32_t FrequenciesKhz[T70_CPU_PPM_DOMAINS][T70_CPU_PPM_MAX_OPPS],
-  const uint32_t Counts[T70_CPU_PPM_DOMAINS],const uint32_t CapacityDmipsMhz[T70_CPU_PPM_DOMAINS],
-  T70_CPU_PPM_DOMAIN Output[T70_CPU_PPM_DOMAINS]) {
-  if(!FrequenciesKhz||!Counts||!CapacityDmipsMhz||!Output)return 0;
-  T70_CPU_PPM_DOMAIN Result[T70_CPU_PPM_DOMAINS]={{0}};
-  for(uint32_t D=0;D<T70_CPU_PPM_DOMAINS;D++) {
-    if(!Counts[D]||Counts[D]>T70_CPU_PPM_MAX_OPPS||!CapacityDmipsMhz[D])return 0;
-    Result[D].Count=Counts[D];
-    for(uint32_t I=0;I<Counts[D];I++) {
-      uint32_t F=FrequenciesKhz[D][I];
-      uint64_t Scaled;
-      if(!F||(I&&F>=FrequenciesKhz[D][I-1]))return 0;
-      Scaled=((uint64_t)F*CapacityDmipsMhz[D]+500U)/1000U;
-      if(!Scaled||Scaled>UINT32_MAX||(I&&Scaled>=Result[D].Performance[I-1]))return 0;
-      Result[D].FrequencyKhz[I]=F;
-      Result[D].Performance[I]=(uint32_t)Scaled;
-    }
-    Result[D].HighestPerformance=Result[D].Performance[0];
-    // The stock table exposes no separate boost or nonlinear thresholds.
-    Result[D].NominalPerformance=Result[D].HighestPerformance;
-    Result[D].LowestPerformance=Result[D].Performance[Counts[D]-1U];
-    Result[D].LowestNonlinearPerformance=Result[D].LowestPerformance;
+int MtkCpuPpmBuild(const uint32_t *FrequenciesKhz, uint32_t Count,
+  uint32_t CapacityDmipsMhz, MTK_CPU_PPM_DOMAIN *Output) {
+  if (!FrequenciesKhz || !Count || Count > MTK_CPU_PPM_MAX_OPPS || !CapacityDmipsMhz || !Output)
+    return 0;
+  MTK_CPU_PPM_DOMAIN Result = {0};
+  Result.Count = Count;
+  for (uint32_t Index = 0; Index < Count; ++Index) {
+    uint32_t Frequency = FrequenciesKhz[Index];
+    uint64_t Scaled = ((uint64_t)Frequency * CapacityDmipsMhz + 500U) / 1000U;
+    if (!Scaled || Scaled > UINT32_MAX || (Index && Scaled >= Result.Performance[Index - 1U]))
+      return 0;
+    Result.FrequencyKhz[Index] = Frequency;
+    Result.Performance[Index] = (uint32_t)Scaled;
   }
-  for(uint32_t D=0;D<T70_CPU_PPM_DOMAINS;D++)Output[D]=Result[D];
+  // The stock table exposes no separate boost or nonlinear thresholds.
+  Result.HighestPerformance = Result.NominalPerformance = Result.Performance[0];
+  Result.LowestNonlinearPerformance = Result.LowestPerformance = Result.Performance[Count - 1U];
+  *Output = Result;
   return 1;
 }
-int T70CpuPpmSelect(const T70_CPU_PPM_DOMAIN *Domain,uint32_t Minimum,
+
+int MtkCpuPpmSelect(const MTK_CPU_PPM_DOMAIN *Domain,uint32_t Minimum,
   uint32_t Desired,uint32_t Maximum,uint32_t *FrequencyKhz) {
   uint32_t Best=UINT32_MAX,BestDistance=UINT32_MAX;
-  if(!Domain||!FrequencyKhz||!Domain->Count||Domain->Count>T70_CPU_PPM_MAX_OPPS||
+  if(!Domain||!FrequencyKhz||!Domain->Count||Domain->Count>MTK_CPU_PPM_MAX_OPPS||
       Minimum>Maximum||Domain->LowestPerformance>Domain->HighestPerformance)return 0;
   if(Desired<Minimum)Desired=Minimum;
   if(Desired>Maximum)Desired=Maximum;
@@ -57,7 +52,7 @@ int T70CpuPpmSelect(const T70_CPU_PPM_DOMAIN *Domain,uint32_t Minimum,
   return 1;
 }
 
-int T70CpuPpmUidFromDeviceId(const uint16_t *Id,uint32_t Characters,uint32_t *Uid) {
+int MtkCpuPpmUidFromDeviceId(const uint16_t *Id,uint32_t Characters,uint32_t *Uid) {
   uint32_t Found=UINT32_MAX,Length=Characters,LastSlash=UINT32_MAX;
   if(!Id||!Uid)return 0;
   while(Length&&Id[Length-1U]==0U)Length--;

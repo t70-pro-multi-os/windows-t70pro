@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AwPairSerial.h"
 static uint16_t U16(const uint8_t *P){return (uint16_t)(P[0]|((uint16_t)P[1]<<8));}
-int T70AwPairSerialObserve(const void *Acf,size_t Bytes,uint64_t Base,
- uint16_t Address0,uint16_t Address1,uint16_t Profile,T70_AW_PAIR_SERIAL *Out){
- T70_AW_PAIR_PROFILE_VIEW V;T70_AW_PAIR_SERIAL S={0};
+int AwPairSerialObserve(const void *Acf,size_t Bytes,uint64_t Base,
+ uint16_t Address0,uint16_t Address1,uint16_t Profile,MTK_AW_PAIR_SERIAL *Out){
+ MTK_AW_PAIR_PROFILE_VIEW V;MTK_AW_PAIR_SERIAL S={0};
  uintptr_t A=(uintptr_t)Acf,O=(uintptr_t)Out;
  if(!Acf||!Out||!Bytes||Bytes>UINTPTR_MAX-A||sizeof(*Out)>UINTPTR_MAX-O||
-    O%_Alignof(T70_AW_PAIR_SERIAL)||(A<O+sizeof(*Out)&&O<A+Bytes))return 0;
- if(!T70AwPairProfileView(Acf,Bytes,Base,Address0,Address1,Profile,&V))return 0;
+    O%_Alignof(MTK_AW_PAIR_SERIAL)||(A<O+sizeof(*Out)&&O<A+Bytes))return 0;
+ if(!AwPairProfileView(Acf,Bytes,Base,Address0,Address1,Profile,&V))return 0;
  for(unsigned C=0;C<2;C++){
   uint16_t Words[4]={0};unsigned Seen=0;
   for(uint32_t I=0;I<V.Channel[C].RecordCount;I++){
@@ -17,7 +17,7 @@ int T70AwPairSerialObserve(const void *Acf,size_t Bytes,uint64_t Base,
    if(Seen&(1u<<K))return 0;
    Seen|=1u<<K;Words[K]=U16(P+2);
   }
-  if(Seen!=15||!T70AwDecodeSerialFields(Words[0],Words[1],Words[2],Words[3],&S.Channel[C]))return 0;
+  if(Seen!=15||!AwDecodeSerialFields(Words[0],Words[1],Words[2],Words[3],&S.Channel[C]))return 0;
  }
  S.Profile=Profile;*Out=S;return 1;
 }

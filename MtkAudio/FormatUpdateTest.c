@@ -21,14 +21,14 @@ static void Test(uint32_t Old,unsigned Format,unsigned Channels,unsigned Fail,in
   M.Expected[1]=(M.Expected[0]&0xf0ffffffU)|0x0a000000U;
   M.Expected[2]=(M.Expected[1]&~3U)|(Format==1?0:1);
   M.Expected[3]=M.Expected[2]&~0x10U;
-  T70_AFE_FORMAT_IO Io={&M,Read,Write};
-  T70_AFE_FIELDS_RESULT R=T70AfeDl1UpdateFormat(48000,Format,Channels,&Io);
+  MTK_AFE_FORMAT_IO Io={&M,Read,Write};
+  MTK_AFE_FIELDS_RESULT R=MtkAfeDl1UpdateFormat(48000,Format,Channels,&Io);
   if(Fail==8){
-    C(R.Code==T70AfeFieldsUpdated&&R.FailedField==4&&R.TransportStatus==0&&M.Calls==8);
+    C(R.Code==MtkAfeFieldsUpdated&&R.FailedField==4&&R.TransportStatus==0&&M.Calls==8);
     C(R.ReadsAttempted==4&&R.WritesAttempted==4&&R.WritesCompleted==4&&M.Value==M.Expected[3]);
     C((M.Value&~0x0f000113U)==(Old&~0x0f000113U));
   }else{
-    C(R.Code==(Fail%2?T70AfeFieldsWriteFailed:T70AfeFieldsReadFailed)&&R.TransportStatus==Error&&R.FailedField==Fail/2);
+    C(R.Code==(Fail%2?MtkAfeFieldsWriteFailed:MtkAfeFieldsReadFailed)&&R.TransportStatus==Error&&R.FailedField==Fail/2);
     C(M.Calls==Fail+1&&R.ReadsAttempted==Fail/2+1&&R.WritesAttempted==(Fail+1)/2&&R.WritesCompleted==Fail/2);
   }
 }
@@ -43,15 +43,15 @@ int main(void){
     MOCK N={0};N.Fail=8;N.Value=0xffffffff;
     N.Expected[0]=0xfffffeff;N.Expected[1]=(N.Expected[0]&0xf0ffffffU)|(Codes[I]<<24);
     N.Expected[2]=N.Expected[1]&~3U;N.Expected[3]=N.Expected[2]&~0x10U;
-    T70_AFE_FORMAT_IO J={&N,Read,Write};
-    C(T70AfeDl1UpdateFormat(Rates[I],1,2,&J).Code==T70AfeFieldsUpdated&&N.Value==N.Expected[3]);
+    MTK_AFE_FORMAT_IO J={&N,Read,Write};
+    C(MtkAfeDl1UpdateFormat(Rates[I],1,2,&J).Code==MtkAfeFieldsUpdated&&N.Value==N.Expected[3]);
   }
-  MOCK M={0};T70_AFE_FORMAT_IO Io={&M,Read,Write};
-  C(T70AfeDl1UpdateFormat(12000,1,2,&Io).Code==T70AfeFieldsInvalid);
-  C(T70AfeDl1UpdateFormat(48000,3,2,&Io).Code==T70AfeFieldsInvalid);
-  C(T70AfeDl1UpdateFormat(48000,1,0,&Io).Code==T70AfeFieldsInvalid);
-  C(T70AfeDl1UpdateFormat(48000,1,2,NULL).Code==T70AfeFieldsInvalid);
-  Io.Read32=NULL;C(T70AfeDl1UpdateFormat(48000,1,2,&Io).Code==T70AfeFieldsInvalid);
-  Io.Read32=Read;Io.Write32=NULL;C(T70AfeDl1UpdateFormat(48000,1,2,&Io).Code==T70AfeFieldsInvalid&&M.Calls==0);
+  MOCK M={0};MTK_AFE_FORMAT_IO Io={&M,Read,Write};
+  C(MtkAfeDl1UpdateFormat(12000,1,2,&Io).Code==MtkAfeFieldsInvalid);
+  C(MtkAfeDl1UpdateFormat(48000,3,2,&Io).Code==MtkAfeFieldsInvalid);
+  C(MtkAfeDl1UpdateFormat(48000,1,0,&Io).Code==MtkAfeFieldsInvalid);
+  C(MtkAfeDl1UpdateFormat(48000,1,2,NULL).Code==MtkAfeFieldsInvalid);
+  Io.Read32=NULL;C(MtkAfeDl1UpdateFormat(48000,1,2,&Io).Code==MtkAfeFieldsInvalid);
+  Io.Read32=Read;Io.Write32=NULL;C(MtkAfeDl1UpdateFormat(48000,1,2,&Io).Code==MtkAfeFieldsInvalid&&M.Calls==0);
   printf("AFE format field callbacks: %u checks; mocks only\n",Checks);
 }

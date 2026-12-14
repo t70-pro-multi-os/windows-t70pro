@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_MINIPORT_H
-#define T70_MALI_MINIPORT_H
+#ifndef MTK_MALI_MINIPORT_H
+#define MTK_MALI_MINIPORT_H
 #include "Runtime.h"
 #define MALI_MINIPORT_POOL_TAG 0x50303754u
 /* The SoC provider owns shared PMIC/SPM/clock registers and serialized leases.

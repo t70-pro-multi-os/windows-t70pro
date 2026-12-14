@@ -100,7 +100,7 @@ def main():
     defined = set().union(*(symbols(x) for x in objects))
     undefined = set().union(*(symbols(x, True) for x in objects)) - defined
     report['external_symbols'] = sorted(undefined)
-    report['unresolved_project_symbols'] = sorted(x for x in undefined if x.removeprefix('__imp_').startswith('T70'))
+    report['unresolved_project_symbols'] = sorted(x for x in undefined if x.removeprefix('__imp_').startswith(('Mtk', 'MTK', 'Aw', 'AW')))
     libs = [wdk/'Lib'/version/'km/ARM64'/x for x in
             ('ntoskrnl.lib', 'hal.lib', 'volatileaccessk.lib', 'bufferoverflowfastfailk.lib', 'portcls.lib')]
     libs += [wdk/'Lib/wdf/kmdf/ARM64/1.35'/x for x in ('wdfdriverentry.lib', 'wdfldr.lib')]

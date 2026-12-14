@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_ALLOCATION_ABI_H
-#define T70_MALI_ALLOCATION_ABI_H
+#ifndef MTK_MALI_ALLOCATION_ABI_H
+#define MTK_MALI_ALLOCATION_ABI_H
 #include <stdint.h>
 #define MALI_ALLOCATION_VERSION 1u
 #define MALI_ALLOCATION_BUFFER 1u

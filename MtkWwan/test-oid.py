@@ -12,7 +12,7 @@ end=source.index("\nstatic NDIS_STATUS\nWwOidRequest",start)
 callbacks=source[start:end]
 harness=(here/"NdisOidCallbackHarness.c").read_text()
 prefix,suffix=harness.split("/* PRODUCTION_CALLBACKS */",1)
-with tempfile.TemporaryDirectory(prefix="t70-wwan-oid-") as temp:
+with tempfile.TemporaryDirectory(prefix="woa-wwan-oid-") as temp:
     c=Path(temp)/"oid-test.c"
     exe=Path(temp)/"oid-test"
     c.write_text(prefix+callbacks+suffix)

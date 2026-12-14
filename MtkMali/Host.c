@@ -8,9 +8,9 @@ typedef struct {
     IO_REMOVE_LOCK RemoveLock;
     PIO_WORKITEM Reap;
     volatile LONG InterfacePins,Removing,RemoveDone,ReapState,PnpActive;
-    volatile LONG ConnPublished;
-    UNICODE_STRING ConnLink;
-    ULONG ParentHeld,Opened,BoardInitialized,SocInitialized,Quarantined;
+    ULONG ParentHeld,Opened,BoardInitialized,SocInitialized,Quarantined,SpmHeld;
+    PFILE_OBJECT SpmFile;
+    MTK_MFG_POWER_INTERFACE SpmPower;
     NTSTATUS CleanupStatus;
     MALI_BOARD_PARENT_INTERFACE Parent;
     void *ParentCookie;
@@ -39,12 +39,27 @@ static void BhDereference(void *Context) {
     }
     BhRequestReap(H);ObDereferenceObject(Device);
 }
+/* The SoC power owner's interface outlives every use in Soc.c: it is taken
+   before START hands it over and given back only after Close succeeded. */
+static void BhReleaseSpm(MALI_BOARD_HOST *H) {
+    if(H->SpmHeld) {
+        H->SpmHeld=0;
+        H->SpmPower.Header.InterfaceDereference(H->SpmPower.Header.Context);
+        RtlZeroMemory(&H->SpmPower,sizeof(H->SpmPower));
+    }
+    if(H->SpmFile){ObDereferenceObject(H->SpmFile);H->SpmFile=0;}
+}
 /* No interface lock participates in IRP remove rundown: a poisoned lease must
    retain its objects without hanging the system's REMOVE_DEVICE request. */
 static NTSTATUS BhCleanup(MALI_BOARD_HOST *H) {
     if(InterlockedCompareExchange(&H->InterfacePins,0,0))return STATUS_DEVICE_BUSY;
     NTSTATUS S=STATUS_SUCCESS;
-    if(H->Role)return H->SocInitialized?MtkMaliSocClose(&H->Soc):STATUS_SUCCESS;
+    if(H->Role) {
+        S=H->SocInitialized?MtkMaliSocClose(&H->Soc):STATUS_SUCCESS;
+        if(S!=STATUS_SUCCESS)return S;
+        BhReleaseSpm(H);
+        return STATUS_SUCCESS;
+    }
     if(H->BoardInitialized) {
         if(H->Board.Pdo) {
             S=MtkMaliBoardUnbindResources(&H->Board,H->Pdo);
@@ -75,7 +90,6 @@ static void BhReap(PDEVICE_OBJECT Device,void *Context) {
             InterlockedExchange(&H->ReapState,3);
             PDEVICE_OBJECT Pdo=H->Pdo;PIO_WORKITEM Work=H->Reap;
             H->Reap=0;H->Signature=0;
-            if(H->ConnLink.Buffer)RtlFreeUnicodeString(&H->ConnLink);
             IoFreeWorkItem(Work);ObDereferenceObject(Pdo);IoDeleteDevice(Device);return;
         }
         H->Quarantined=1;
@@ -115,24 +129,44 @@ static NTSTATUS BhSocPublish(MALI_BOARD_HOST *H,BOOLEAN Publish) {
     } else if(BhSocOwner==H)BhSocOwner=0;
     KeReleaseMutex(&BhSocRegistry,FALSE);return BhExact(S);
 }
-static NTSTATUS BhSocPublishStart(MALI_BOARD_HOST *H) {
-    NTSTATUS S=IoSetDeviceInterfaceState(&H->ConnLink,TRUE);
-    if(!NT_SUCCESS(S))return S;
-    S=BhSocPublish(H,TRUE);
-    if(S==STATUS_SUCCESS)InterlockedExchange(&H->ConnPublished,1);
-    else (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
-    return S;
-}
-static void BhConnUnpublish(MALI_BOARD_HOST *H) {
-    if(InterlockedExchange(&H->ConnPublished,0))
-        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
-}
-static NTSTATUS BhQueryConnPower(MALI_BOARD_HOST *H,PIO_STACK_LOCATION Stack) {
-    if(InterlockedCompareExchange(&H->Removing,0,0))return STATUS_DEVICE_REMOVED;
-    if(!InterlockedCompareExchange(&H->ConnPublished,0,0))return STATUS_DEVICE_NOT_READY;
-    if(Stack->Parameters.QueryInterface.Version!=MTK_CONN_POWER_INTERFACE_VERSION)return STATUS_NOT_SUPPORTED;
-    if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_CONN_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
-    return MtkMaliSocGetConnPower(&H->Soc,(MTK_CONN_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
+/* The SoC power owner publishes its MFG device interface only while started;
+   _DEP has already started it before this device's START arrives. */
+static NTSTATUS BhOpenSpm(MALI_BOARD_HOST *H) {
+    if(H->SpmHeld || H->SpmFile)return STATUS_DEVICE_BUSY;
+    PWSTR List=0;
+    NTSTATUS S=IoGetDeviceInterfaces(&GUID_DEVINTERFACE_MTK_MFG_POWER,0,0,&List);
+    if(S!=STATUS_SUCCESS)return BhExact(S);
+    if(!List)return STATUS_DEVICE_NOT_READY;
+    if(!List[0]){ExFreePool(List);return STATUS_DEVICE_NOT_READY;}
+    UNICODE_STRING Name;RtlInitUnicodeString(&Name,List);
+    PFILE_OBJECT File=0;PDEVICE_OBJECT Target=0;
+    S=BhExact(IoGetDeviceObjectPointer(&Name,FILE_READ_ATTRIBUTES,&File,&Target));
+    ExFreePool(List);
+    if(S!=STATUS_SUCCESS)return S;
+    KEVENT Event;IO_STATUS_BLOCK Result={0};KeInitializeEvent(&Event,NotificationEvent,FALSE);
+    PIRP Irp=IoBuildSynchronousFsdRequest(IRP_MJ_PNP,Target,0,0,0,&Event,&Result);
+    if(!Irp){ObDereferenceObject(File);return STATUS_INSUFFICIENT_RESOURCES;}
+    PIO_STACK_LOCATION Stack=IoGetNextIrpStackLocation(Irp);
+    Stack->MinorFunction=IRP_MN_QUERY_INTERFACE;
+    Stack->Parameters.QueryInterface.InterfaceType=(LPGUID)&GUID_MTK_MFG_POWER_INTERFACE_V1;
+    Stack->Parameters.QueryInterface.Size=sizeof(H->SpmPower);
+    Stack->Parameters.QueryInterface.Version=MTK_MFG_POWER_INTERFACE_VERSION;
+    Stack->Parameters.QueryInterface.Interface=(PINTERFACE)&H->SpmPower;
+    Stack->Parameters.QueryInterface.InterfaceSpecificData=0;
+    Irp->IoStatus.Status=STATUS_NOT_SUPPORTED;
+    (void)IoCallDriver(Target,Irp);
+    KeWaitForSingleObject(&Event,Executive,KernelMode,FALSE,0);
+    S=BhExact(Result.Status);
+    if(S==STATUS_SUCCESS &&
+       (H->SpmPower.Header.Size<sizeof(H->SpmPower) ||
+        H->SpmPower.Header.Version!=MTK_MFG_POWER_INTERFACE_VERSION ||
+        !H->SpmPower.Header.Context || !H->SpmPower.Header.InterfaceDereference))
+        S=STATUS_DRIVER_INTERNAL_ERROR;
+    if(S!=STATUS_SUCCESS) {
+        RtlZeroMemory(&H->SpmPower,sizeof(H->SpmPower));
+        ObDereferenceObject(File);return S;
+    }
+    H->SpmFile=File;H->SpmHeld=1;return STATUS_SUCCESS;
 }
 static void BhPnpWait(MALI_BOARD_HOST *H) {
     LARGE_INTEGER Delay;Delay.QuadPart=-10000;
@@ -149,7 +183,6 @@ static NTSTATUS BhSocPnp(MALI_BOARD_HOST *H,PIRP Irp) {
         S=BhSocPublish(H,FALSE);
         NTSTATUS Withdraw=MtkMaliSocWithdraw(&H->Soc);
         if(S==STATUS_SUCCESS)S=Withdraw;
-        BhConnUnpublish(H);
         if(S!=STATUS_SUCCESS)H->Soc.Quarantined=1;
     } else switch(Minor) {
     case IRP_MN_START_DEVICE:
@@ -171,16 +204,22 @@ static NTSTATUS BhSocPnp(MALI_BOARD_HOST *H,PIRP Irp) {
         if(S==STATUS_SUCCESS && Local!=STATUS_SUCCESS)S=Local;
         if(S==STATUS_SUCCESS)switch(Minor) {
         case IRP_MN_START_DEVICE:
-            S=MtkMaliSocStart(&H->Soc,Stack->Parameters.StartDevice.AllocatedResources,
-                Stack->Parameters.StartDevice.AllocatedResourcesTranslated);
+            S=BhOpenSpm(H);
             if(S==STATUS_SUCCESS) {
-                S=BhSocPublishStart(H);
-                if(S!=STATUS_SUCCESS)(void)MtkMaliSocStop(&H->Soc);
+                S=MtkMaliSocStart(&H->Soc,Stack->Parameters.StartDevice.AllocatedResources,
+                    Stack->Parameters.StartDevice.AllocatedResourcesTranslated,&H->SpmPower);
+                if(S==STATUS_SUCCESS) {
+                    S=BhSocPublish(H,TRUE);
+                    if(S!=STATUS_SUCCESS)(void)MtkMaliSocStop(&H->Soc);
+                }
+                if(S!=STATUS_SUCCESS)BhReleaseSpm(H);
+                /* The power relation keeps the SoC power owner in D0 with us. */
+                else IoInvalidateDeviceRelations(H->Pdo,PowerRelations);
             }
             break;
         case IRP_MN_STOP_DEVICE:
-            BhConnUnpublish(H);
-            S=BhSocPublish(H,FALSE);if(S==STATUS_SUCCESS)S=MtkMaliSocStop(&H->Soc);break;
+            S=BhSocPublish(H,FALSE);if(S==STATUS_SUCCESS)S=MtkMaliSocStop(&H->Soc);
+            if(S==STATUS_SUCCESS)BhReleaseSpm(H);break;
         case IRP_MN_CANCEL_STOP_DEVICE:case IRP_MN_CANCEL_REMOVE_DEVICE:
             S=MtkMaliSocCancelStopping(&H->Soc,Minor);break;
         default:break;
@@ -322,16 +361,9 @@ NTSTATUS MtkMaliBoardHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
     if(S!=STATUS_SUCCESS){Irp->IoStatus.Status=S;IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;}
     if(Stack->MajorFunction==IRP_MJ_PNP) {
         UCHAR Minor=Stack->MinorFunction;
-        if(H->Role && Minor==IRP_MN_QUERY_INTERFACE) {
-            const GUID *Guid=Stack->Parameters.QueryInterface.InterfaceType;
-            if(!Guid || !RtlEqualMemory(Guid,&GUID_MTK_CONN_POWER_INTERFACE_V1,sizeof(*Guid)))goto Forward;
-            S=BhQueryConnPower(H,Stack);
-            Irp->IoStatus.Status=S;Irp->IoStatus.Information=0;
-        } else {
-            if(Minor==IRP_MN_SURPRISE_REMOVAL || Minor==IRP_MN_REMOVE_DEVICE)InterlockedExchange(&H->Removing,1);
-            S=H->Role?BhSocPnp(H,Irp):!H->BoardInitialized?BhDeferredPnp(H,Irp):
-                MtkMaliBoardProcessPnp(&H->Board,H->Pdo,H->Lower,Irp);
-        }
+        if(Minor==IRP_MN_SURPRISE_REMOVAL || Minor==IRP_MN_REMOVE_DEVICE)InterlockedExchange(&H->Removing,1);
+        S=H->Role?BhSocPnp(H,Irp):!H->BoardInitialized?BhDeferredPnp(H,Irp):
+            MtkMaliBoardProcessPnp(&H->Board,H->Pdo,H->Lower,Irp);
         if(Minor==IRP_MN_REMOVE_DEVICE) {
             IoReleaseRemoveLockAndWait(&H->RemoveLock,Irp);
             IoDetachDevice(H->Lower);H->Lower=0;
@@ -349,7 +381,6 @@ NTSTATUS MtkMaliBoardHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
         S=BhSocPower(H,Irp);Irp->IoStatus.Status=S;
         IoReleaseRemoveLock(&H->RemoveLock,Irp);IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
     }
-Forward:
     IoCopyCurrentIrpStackLocationToNext(Irp);
     IoSetCompletionRoutine(Irp,BhPassComplete,H,TRUE,TRUE,TRUE);
     if(Stack->MajorFunction==IRP_MJ_POWER)return PoCallDriver(H->Lower,Irp);
@@ -373,11 +404,7 @@ NTSTATUS MtkMaliBoardHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {
     if(Root) {
         MALI_BOARD_LIFETIME Life={H,BhReference,BhDereference};
         S=MtkMaliSocInitialize(&H->Soc,&Life);
-        if(S==STATUS_SUCCESS) {
-            H->SocInitialized=1;
-            S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_CONN_POWER,0,&H->ConnLink);
-            if(NT_SUCCESS(S))S=STATUS_SUCCESS;
-        }
+        if(S==STATUS_SUCCESS)H->SocInitialized=1;
     } else {
         S=BhQueryParent(H);
         if(S==STATUS_NOT_SUPPORTED || S==STATUS_DEVICE_NOT_READY) {
@@ -395,7 +422,6 @@ Fail:
     H->CleanupStatus=BhCleanup(H);
     if(H->CleanupStatus!=STATUS_SUCCESS){H->Quarantined=1;InterlockedExchange(&H->Removing,1);return S;}
     if(H->Reap)IoFreeWorkItem(H->Reap);
-    if(H->ConnLink.Buffer)RtlFreeUnicodeString(&H->ConnLink);
     H->Signature=0;ObDereferenceObject(Pdo);IoDeleteDevice(Device);return S;
 }
 static void BhUnload(PDRIVER_OBJECT Object) {(void)Object; /* Device removal owns all storage. */}

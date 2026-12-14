@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=SCSIAdapter
 ClassGuid={4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=11/29/2026,0.3.1.0
+DriverVer=12/12/2026,0.3.4.3
 CatalogFile=MtkUfs.cat
 PnpLockdown=1
 [Manufacturer]
@@ -36,9 +36,9 @@ AddReg=ServiceReg
 ; the adapter's bus (ACPIBus = 17) and the bus type (BusTypeUfs = 0x13).
 HKR,"Parameters\PnpInterface","17",0x00010001,0x00000001
 HKR,"Parameters","BusType",0x00010001,0x00000013
-; HwFindAdapter keeps what it saw here (T70FindAdapter); the key must exist.
+; HwFindAdapter keeps what it saw here (MtkFindAdapter); the key must exist.
 HKR,"Parameters\Device",,0x00000010
 [Strings]
-Provider="T70Pro Port Project"
+Provider="MT6789 Port Project"
 Description="MT6789 initial-D0 UFS storage (experimental)"
-Disk="T70Pro ARM64 UFS driver"
+Disk="MT6789 ARM64 UFS driver"

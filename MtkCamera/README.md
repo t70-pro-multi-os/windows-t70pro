@@ -1,0 +1,102 @@
+# MT6789 cameras for Windows
+
+The rear and front cameras and the rear flash LED, without the vendor HAL
+or the MediaTek ISP: the sensors stream RAW10 over MIPI CSI-2, SENINF and a
+CAMSV engine write the raw frames into memory, and a software ISP turns
+them into NV12 or YUY2 for the Windows camera stack.
+
+## Hardware (stock device tree, imgsensor sources and vendor HAL)
+
+| Slot | Candidates (probe order) | I2C (7-bit) | CSI | Clock |
+|---|---|---|---|---|
+| rear (`cam0`) | OV13B10 (`0x36`, `0x10`), OV13855 (`0x10`, `0x36`) | bus at `0x11eb2000` | 4 lanes | MCLK on GPIO128, CAMTG3 |
+| front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | 2 lanes | MCLK on GPIO126, CAMTG1 |
+
+The supplies (AVDD, DVDD, DOVDD, AFVDD) are GPIO-switched and shared by
+both slots; each slot has its own PDN and RST. The power, identification,
+init, mode and stream sequences come from the stock imgsensor driver
+sources: `Sensors/gen_sensor_tables.py` writes `sensors.json`,
+`power_sequences.json` and `MtkSensorTables.c`, and `gen_sensor_info.py`
+writes `SensorInfo.h`. The D65 colour matrix and white balance gain of each
+sensor come from the stock 3A tuning libraries (`vendor/lib64/tuning`);
+`Sensors/gen_tuning.py` prints them and with `--check` compares them with
+`CameraSensor.c`. The flash is the CP2155 that stock
+`flashlights-cp2155.ko` drives with one enable line, GPIO154; the LM3643
+node in the device tree has no stock driver.
+
+## Drivers
+
+Microsoft's camera driver model for a device without its own ISP driver is
+an AVStream camera minidriver per camera, optionally followed by a Device
+MFT. The MIPI camera model (separate sensor and ISP drivers joined by the
+platform's ISP framework) needs the vendor ISP stack, which Windows does not
+have here, so processing happens in the capture driver.
+
+`MtkCameraHub.sys` (`Hub/`, KMDF, `ACPI\HANA67AB`, device `CAMS`) owns all
+camera hardware. It maps camsys, larb13, SENINF, the cam sub-common, the
+CSI PHY and CAMSV2..4, holds the SPM0 CAM power lease
+(`Windows/MtkSpm/CamPowerInterface.h`), opens the sensor I2C targets, the
+slot GPIO lines and the MCLK pin-mux connections, probes both slots and
+keeps a ring of raw buffers. It publishes `GUID_DEVINTERFACE_MTK_CAMERA_HUB`
+and serves `GUID_MTK_CAMERA_HUB_INTERFACE_V1` (`CameraHub.h`). One slot
+streams at a time.
+
+`MtkCamera.sys` (`Capture/`, AVStream, `ACPI\HANA67A9` rear and
+`ACPI\HANA67AA` front) is the camera the Windows Camera app sees. It opens
+its slot on the hub, converts each raw frame with the ISP core, runs auto
+exposure and auto white balance, and drives the rear flash as torch and as
+photo flash. The panel and rotation of each camera come from its ACPI
+`_PLD`.
+
+## Portable cores
+
+All hardware logic is OS-independent C with host tests:
+
+| File | Role |
+|---|---|
+| `CameraSoc.c` | CAM power domain and clocks over the lease, SENINF, CSI PHY, camera mux, CAMSV and IMGO, route signal check, interrupt decode |
+| `CameraSensor.c` | sensor power sequences, ID probe, init, mode and stream tables, exposure and gain |
+| `CameraHubCore.c` | slot ownership, start and stop, first-use calibration of CSI route, camera mux and IMGO layout, the raw buffer ring fed by SOF and DONE, exposure delay bookkeeping, flash line |
+| `CameraIsp.c` | black level, white balance, colour matrix, gamma, binning or demosaic, NV12 and YUY2 |
+| `Capture/CaptureCore.c` | output formats and sizes, frame pacing, AE and AWB loop, stills and flash sequencing |
+
+`CameraSocModel.h` is the emulated register model the SoC and hub driver
+tests share; `Hub/Tests/` runs `Hub/Driver.c` against stand-ins for KMDF,
+the Resource Hub targets and the SPM lease.
+
+## Build and test
+
+    python3 Windows/MtkCamera/build.py [--output-dir ~/out/woa-drivers-camera]
+
+runs the ISP, SoC, sensor, hub core and hub driver host tests (ASan and
+UBSan), checks that `SensorInfo.h` regenerates unchanged and that the
+record decoder matches `Hub/HubDiag.h`, then compiles and links the hub as
+a KMDF 1.33 driver against the pinned WDK and checks its PE flags, imports
+and framework bind information. `Capture/build.py` does the same for the
+capture driver. With `--output-dir`, each driver's INF-listed files go to
+`<output-dir>/<Driver>/`, unsigned, with `verification.json`.
+
+## Diagnostics
+
+The hub writes REG_BINARY `MtkCameraHubDiag` under the CAMS device's
+Device Parameters key, flushed before each start stage is entered, so a
+hang leaves the stage it hung in:
+
+    reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67AB\0\Device Parameters" /v MtkCameraHubDiag > camera.txt
+    Platforms/Teclast/t70proPkg/Tools/decode-camera-diag.py camera.txt
+
+## Confirmed only on the device
+
+- which sensor each slot carries, and the front CSI half;
+- the camera mux feeding CAMSV2 and the IMGO layout (found by the first
+  start and kept in the hub record);
+- the bit order of CAMSV packed RAW10 (`MtkIspRawPacked10` assumed);
+- the CAMSV2 interrupt trigger mode;
+- colour and exposure against stock, and the CP2155 on one enable line.
+
+## Not done
+
+Autofocus (rear AF actuator), the third `cam2` slot of the stock device
+tree (GC6153 and GC030A candidates, absent from the stock HAL metadata),
+OTP calibration, lens shading, full-resolution still modes, and the
+MediaTek hardware ISP and JPEG paths.

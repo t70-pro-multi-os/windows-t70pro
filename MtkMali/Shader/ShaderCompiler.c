@@ -30,34 +30,34 @@ static uint32_t le32(const void *ptr)
    const uint8_t *p=ptr;
    return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
 }
-static int validate_dxbc(const struct t70_shader_request *r)
+static int validate_dxbc(const struct mtk_shader_request *r)
 {
    const uint8_t *p=r->dxbc;
    size_t n=r->dxbc_size;
-   if (!p || n<36 || n>T70_SHADER_MAX_INPUT || (n&3) || memcmp(p,"DXBC",4) ||
+   if (!p || n<36 || n>MTK_SHADER_MAX_INPUT || (n&3) || memcmp(p,"DXBC",4) ||
        le32(p+20)!=1 || le32(p+24)!=n)
-      return T70_SHADER_INVALID;
+      return MTK_SHADER_INVALID;
    uint32_t count=le32(p+28), found=0;
    if (!count || count>256 || count>(n-32)/4)
-      return T70_SHADER_INVALID;
+      return MTK_SHADER_INVALID;
    for (uint32_t i=0;i<count;i++) {
       uint32_t offset=le32(p+32+4*i);
       if ((offset&3) || offset<32+4*count || offset>n-8)
-         return T70_SHADER_INVALID;
+         return MTK_SHADER_INVALID;
       uint32_t size=le32(p+offset+4);
       if (size>n-offset-8)
-         return T70_SHADER_INVALID;
+         return MTK_SHADER_INVALID;
       if (!memcmp(p+offset,"SHDR",4) || !memcmp(p+offset,"SHEX",4)) {
          if (++found!=1 || size<8 || (size&3) || le32(p+offset+12)!=size/4)
-            return T70_SHADER_INVALID;
+            return MTK_SHADER_INVALID;
          uint32_t version=le32(p+offset+8);
          if ((version>>16)!=r->stage || ((version>>4)&15)<4 ||
              ((version>>4)&15)>5 || (version&15)>1 ||
              (((version>>4)&15)==5 && (version&15)))
-            return T70_SHADER_UNSUPPORTED;
+            return MTK_SHADER_UNSUPPORTED;
       }
    }
-   return found==1 ? T70_SHADER_OK:T70_SHADER_UNSUPPORTED;
+   return found==1 ? MTK_SHADER_OK:MTK_SHADER_UNSUPPORTED;
 }
 struct link_lane {
    uint8_t valid, location, component;
@@ -67,7 +67,7 @@ struct varying_link {
 };
 static int validate_signature(const struct vkd3d_shader_signature *signature)
 {
-   if (signature->element_count>256) return T70_SHADER_UNSUPPORTED;
+   if (signature->element_count>256) return MTK_SHADER_UNSUPPORTED;
    uint32_t occupied[32]={0};
    for (unsigned i=0;i<signature->element_count;i++) {
       const struct vkd3d_shader_signature_element *e=&signature->elements[i];
@@ -75,25 +75,25 @@ static int validate_signature(const struct vkd3d_shader_signature *signature)
       if (e->stream_index || e->register_index>=32 || !e->mask || (e->mask&~15u) ||
           (e->used_mask&~e->mask) || !e->semantic_name || !*e->semantic_name ||
           (occupied[e->register_index]&e->mask))
-         return T70_SHADER_INVALID;
+         return MTK_SHADER_INVALID;
       if (e->component_type!=VKD3D_SHADER_COMPONENT_FLOAT &&
           e->component_type!=VKD3D_SHADER_COMPONENT_INT &&
           e->component_type!=VKD3D_SHADER_COMPONENT_UINT)
-         return T70_SHADER_UNSUPPORTED;
+         return MTK_SHADER_UNSUPPORTED;
       occupied[e->register_index]|=e->mask;
       const struct vkd3d_shader_signature_element *first=
          vkd3d_shader_find_signature_element(signature,e->semantic_name,e->semantic_index,0);
-      if (first!=e) return T70_SHADER_INVALID;
+      if (first!=e) return MTK_SHADER_INVALID;
    }
-   return T70_SHADER_OK;
+   return MTK_SHADER_OK;
 }
-static int build_link(const struct t70_shader_request *vertex,
-                      const struct t70_shader_request *pixel, struct varying_link *link,
+static int build_link(const struct mtk_shader_request *vertex,
+                      const struct mtk_shader_request *pixel, struct varying_link *link,
                       bool registers, char *message, size_t message_size)
 {
-   const struct t70_shader_request *requests[2]={vertex,pixel};
+   const struct mtk_shader_request *requests[2]={vertex,pixel};
    struct vkd3d_shader_scan_signature_info signatures[2]={0};
-   int status=T70_SHADER_OK;
+   int status=MTK_SHADER_OK;
    for (unsigned i=0;i<2;i++) {
       signatures[i].type=VKD3D_SHADER_STRUCTURE_TYPE_SCAN_SIGNATURE_INFO;
       struct vkd3d_shader_compile_info ci={
@@ -105,7 +105,7 @@ static int build_link(const struct t70_shader_request *vertex,
       char *messages=NULL;
       int result=vkd3d_shader_scan(&ci,&messages);
       if (result<0)
-         status=fail(T70_SHADER_TRANSLATION,message,message_size,"%s",
+         status=fail(MTK_SHADER_TRANSLATION,message,message_size,"%s",
                      messages?messages:"shader signature scan failed");
       vkd3d_shader_free_messages(messages);
       if (status) goto cleanup;
@@ -131,7 +131,7 @@ static int build_link(const struct t70_shader_request *vertex,
                supplied|=output->mask;
          }
          if (input->mask&~supplied) {
-            status=fail(T70_SHADER_UNSUPPORTED,message,message_size,
+            status=fail(MTK_SHADER_UNSUPPORTED,message,message_size,
                         "pixel register %u mask %#x has no vertex output",
                         input->register_index,input->mask&~supplied);
             goto cleanup;
@@ -149,7 +149,7 @@ static int build_link(const struct t70_shader_request *vertex,
       const struct vkd3d_shader_signature_element *input=&ps->elements[i];
       if (input->sysval_semantic!=VKD3D_SHADER_SV_NONE) continue;
       if (index>=map_count || map[index].output_signature_index>=vs->element_count) {
-         status=fail(T70_SHADER_UNSUPPORTED,message,message_size,
+         status=fail(MTK_SHADER_UNSUPPORTED,message,message_size,
                      "pixel input %s%u has no vertex output",input->semantic_name,input->semantic_index);
          goto cleanup;
       }
@@ -158,7 +158,7 @@ static int build_link(const struct t70_shader_request *vertex,
       if (output->sysval_semantic!=VKD3D_SHADER_SV_NONE ||
           input->component_type!=output->component_type ||
           __builtin_popcount(input->mask)>__builtin_popcount(output->mask)) {
-         status=fail(T70_SHADER_UNSUPPORTED,message,message_size,
+         status=fail(MTK_SHADER_UNSUPPORTED,message,message_size,
                      "incompatible type or width for %s%u",input->semantic_name,input->semantic_index);
          goto cleanup;
       }
@@ -170,7 +170,7 @@ static int build_link(const struct t70_shader_request *vertex,
          unsigned lane=__builtin_ctz(source); source&=source-1;
          struct link_lane *entry=&link->lanes[output->register_index][lane];
          if (entry->valid) {
-            status=fail(T70_SHADER_INVALID,message,message_size,"overlapping semantic linkage");
+            status=fail(MTK_SHADER_INVALID,message,message_size,"overlapping semantic linkage");
             goto cleanup;
          }
          *entry=(struct link_lane){1,input->register_index,c};
@@ -302,26 +302,26 @@ static void spirv_message(void *data, enum nir_spirv_debug_level level,
 {
    (void)level; (void)offset; (void)data; (void)text;
 }
-uint32_t t70_shader_abi_version(void) { return T70_SHADER_ABI; }
-void t70_shader_free(struct t70_shader *s)
+uint32_t mtk_shader_abi_version(void) { return MTK_SHADER_ABI; }
+void mtk_shader_free(struct mtk_shader *s)
 {
    if (!s) return;
    free(s->binary);
    free(s->spirv);
    memset(s,0,sizeof(*s));
 }
-static int compile_shader(const struct t70_shader_request *r, struct t70_shader *out,
+static int compile_shader(const struct mtk_shader_request *r, struct mtk_shader *out,
                           const struct varying_link *link,
                           const struct pan_varying_layout *shared_layout,
                           struct pan_varying_layout *compiled_layout, uint32_t *noperspective,
                           char *message, size_t message_size)
 {
    if (message && message_size) message[0]=0;
-   if (!r || !out || r->abi!=T70_SHADER_ABI || r->reserved ||
-       r->stage>T70_SHADER_VERTEX || out->binary || out->spirv)
-      return fail(T70_SHADER_INVALID,message,message_size,"invalid shader request or nonempty output");
-   if (r->gpu_id!=T70_SHADER_GPU_ID)
-      return fail(T70_SHADER_UNSUPPORTED,message,message_size,"GPU is not the qualified G57 arch-9 model");
+   if (!r || !out || r->abi!=MTK_SHADER_ABI || r->reserved ||
+       r->stage>MTK_SHADER_VERTEX || out->binary || out->spirv)
+      return fail(MTK_SHADER_INVALID,message,message_size,"invalid shader request or nonempty output");
+   if (r->gpu_id!=MTK_SHADER_GPU_ID)
+      return fail(MTK_SHADER_UNSUPPORTED,message,message_size,"GPU is not the qualified G57 arch-9 model");
    int status=validate_dxbc(r);
    if (status) return fail(status,message,message_size,"invalid DXBC container or unsupported shader stage/model");
    struct vkd3d_shader_compile_info ci={
@@ -338,10 +338,10 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
    char *messages=NULL;
    status=vkd3d_shader_scan(&ci,&messages);
    if (status<0) {
-      fail(T70_SHADER_TRANSLATION,message,message_size,"%s",messages?messages:"DXBC scan failed");
+      fail(MTK_SHADER_TRANSLATION,message,message_size,"%s",messages?messages:"DXBC scan failed");
       vkd3d_shader_free_messages(messages);
       vkd3d_shader_free_scan_descriptor_info(&scan);
-      return T70_SHADER_TRANSLATION;
+      return MTK_SHADER_TRANSLATION;
    }
    vkd3d_shader_free_messages(messages); messages=NULL;
    struct vkd3d_shader_resource_binding bindings[158]={0};
@@ -368,7 +368,7 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
       if (i>=158 || !mask || desc->register_space || desc->register_index>=limit ||
           desc->count!=1 || (*mask&(1u<<(desc->register_index%32)))) {
          vkd3d_shader_free_scan_descriptor_info(&scan);
-         return fail(T70_SHADER_UNSUPPORTED,message,message_size,"unsupported descriptor type, array, space or register");
+         return fail(MTK_SHADER_UNSUPPORTED,message,message_size,"unsupported descriptor type, array, space or register");
       }
       *mask|=1u<<(desc->register_index%32);
       bindings[i]=(struct vkd3d_shader_resource_binding){
@@ -386,14 +386,14 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
    struct vkd3d_shader_code spirv={0};
    status=vkd3d_shader_compile(&ci,&spirv,&messages);
    if (status<0) {
-      fail(T70_SHADER_TRANSLATION,message,message_size,"%s",messages?messages:"DXBC to SPIR-V failed");
+      fail(MTK_SHADER_TRANSLATION,message,message_size,"%s",messages?messages:"DXBC to SPIR-V failed");
       vkd3d_shader_free_messages(messages);
       vkd3d_shader_free_shader_code(&spirv);
-      return T70_SHADER_TRANSLATION;
+      return MTK_SHADER_TRANSLATION;
    }
    vkd3d_shader_free_messages(messages);
    glsl_type_singleton_init_or_ref();
-   mesa_shader_stage stage=r->stage==T70_SHADER_PIXEL?MESA_SHADER_FRAGMENT:MESA_SHADER_VERTEX;
+   mesa_shader_stage stage=r->stage==MTK_SHADER_PIXEL?MESA_SHADER_FRAGMENT:MESA_SHADER_VERTEX;
    struct spirv_to_nir_options opts={
       .environment=NIR_SPIRV_VULKAN,
       .ubo_addr_format=nir_address_format_32bit_index_offset,
@@ -406,7 +406,7 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
    nir_shader *nir=spirv_to_nir(spirv.code,spirv.size/4,NULL,stage,"main",&opts,
                                pan_get_nir_shader_compiler_options(9,stage,false));
    if (!nir) {
-      status=fail(T70_SHADER_TRANSLATION,message,message_size,"SPIR-V to NIR failed");
+      status=fail(MTK_SHADER_TRANSLATION,message,message_size,"SPIR-V to NIR failed");
       goto cleanup;
    }
    NIR_PASS(_,nir,nir_lower_variable_initializers,nir_var_function_temp);
@@ -429,7 +429,7 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
    bool invalid_texture=false;
    NIR_PASS(_,nir,nir_shader_tex_pass,lower_texture,nir_metadata_control_flow,&invalid_texture);
    if (invalid_texture) {
-      status=fail(T70_SHADER_UNSUPPORTED,message,message_size,"unsupported texture descriptor dereference");
+      status=fail(MTK_SHADER_UNSUPPORTED,message,message_size,"unsupported texture descriptor dereference");
       goto cleanup;
    }
    NIR_PASS(_,nir,nir_shader_intrinsics_pass,lower_cbv,nir_metadata_control_flow,NULL);
@@ -438,7 +438,7 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
       nir_foreach_shader_in_variable(var,nir) {
          unsigned index=var->data.location-VERT_ATTRIB_GENERIC0;
          if (index>=32) {
-            status=fail(T70_SHADER_UNSUPPORTED,message,message_size,"vertex input register exceeds D3D limit");
+            status=fail(MTK_SHADER_UNSUPPORTED,message,message_size,"vertex input register exceeds D3D limit");
             goto cleanup;
          }
          var->data.driver_location=pan_res_handle(3,index);
@@ -458,14 +458,14 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
       struct remap_context ctx={.link=link};
       NIR_PASS(_,nir,nir_shader_intrinsics_pass,remap_vs_output,nir_metadata_control_flow,&ctx);
       if (ctx.invalid) {
-         status=fail(T70_SHADER_UNSUPPORTED,message,message_size,"unsupported vertex output addressing");
+         status=fail(MTK_SHADER_UNSUPPORTED,message,message_size,"unsupported vertex output addressing");
          goto cleanup;
       }
       NIR_PASS(_,nir,nir_opt_constant_folding);
       NIR_PASS(_,nir,nir_opt_dce);
-#ifdef T70_SHADER_TESTS
+#ifdef MTK_SHADER_TESTS
       /* Observe real lowered values only in the host test build. */
-      extern void t70_shader_test_linked_constant(unsigned, unsigned, uint32_t);
+      extern void mtk_shader_test_linked_constant(unsigned, unsigned, uint32_t);
       nir_foreach_function_impl(impl,nir) {
          nir_foreach_block(block,impl) {
             nir_foreach_instr(instr,block) {
@@ -475,16 +475,16 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
                nir_io_semantics sem=nir_intrinsic_io_semantics(intr);
                if (sem.location>=VARYING_SLOT_VAR0 && intr->num_components==1 &&
                    nir_src_bit_size(intr->src[0])==32 && nir_src_is_const(intr->src[0]))
-                  t70_shader_test_linked_constant(sem.location-VARYING_SLOT_VAR0,
+                  mtk_shader_test_linked_constant(sem.location-VARYING_SLOT_VAR0,
                        nir_intrinsic_component(intr),nir_src_as_uint(intr->src[0]));
             }
          }
       }
 #endif
    }
-#ifdef T70_SHADER_TESTS
+#ifdef MTK_SHADER_TESTS
    if (stage==MESA_SHADER_FRAGMENT) {
-      extern void t70_shader_test_linked_input(unsigned, unsigned, unsigned);
+      extern void mtk_shader_test_linked_input(unsigned, unsigned, unsigned);
       nir_foreach_function_impl(impl,nir) {
          nir_foreach_block(block,impl) {
             nir_foreach_instr(instr,block) {
@@ -494,7 +494,7 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
                    intr->intrinsic!=nir_intrinsic_load_interpolated_input) continue;
                nir_src *offset=nir_get_io_offset_src(intr);
                if (nir_src_is_const(*offset))
-                  t70_shader_test_linked_input(nir_intrinsic_io_semantics(intr).location+nir_src_as_uint(*offset),
+                  mtk_shader_test_linked_input(nir_intrinsic_io_semantics(intr).location+nir_src_as_uint(*offset),
                        nir_intrinsic_component(intr),intr->num_components);
             }
          }
@@ -503,7 +503,7 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
 #endif
    nir_shader_gather_info(nir,nir_shader_get_entrypoint(nir));
    if (nir->info.bit_sizes_float&64) {
-      status=fail(T70_SHADER_UNSUPPORTED,message,message_size,"FP64 shader arithmetic requires software lowering");
+      status=fail(MTK_SHADER_UNSUPPORTED,message,message_size,"FP64 shader arithmetic requires software lowering");
       goto cleanup;
    }
    uint32_t attribute_mask=stage==MESA_SHADER_VERTEX?
@@ -522,19 +522,19 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
    struct pan_shader_info info={0};
    pan_postprocess_nir(nir,&input,&info);
    NIR_PASS(_,nir,nir_shader_intrinsics_pass,lower_sysval,nir_metadata_control_flow,NULL);
-   nir_validate_shader(nir,"t70 DXBC lowering");
+   nir_validate_shader(nir,"DXBC lowering");
    struct util_dynarray binary=UTIL_DYNARRAY_INIT;
    pan_shader_compile(nir,&input,&binary,&info);
    if (!binary.size || (binary.size&7)) {
-      status=fail(T70_SHADER_TRANSLATION,message,message_size,"empty or unaligned Mali code");
+      status=fail(MTK_SHADER_TRANSLATION,message,message_size,"empty or unaligned Mali code");
       util_dynarray_fini(&binary);
       goto cleanup;
    }
    out->binary=malloc(binary.size);
    out->spirv=malloc(spirv.size);
    if (!out->binary || !out->spirv) {
-      t70_shader_free(out);
-      status=fail(T70_SHADER_MEMORY,message,message_size,"shader allocation failed");
+      mtk_shader_free(out);
+      status=fail(MTK_SHADER_MEMORY,message,message_size,"shader allocation failed");
       util_dynarray_fini(&binary);
       goto cleanup;
    }
@@ -552,31 +552,31 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
    out->attributes_read=attribute_mask;
    out->attribute_count=attribute_mask?32-__builtin_clz(attribute_mask):0;
    out->varying_stride=layout->generic_size_B;
-   out->flags=(info.ftz_fp32?T70_SHADER_FLAG_FTZ32:0)|
-      (info.ftz_fp16?T70_SHADER_FLAG_FTZ16:0)|
-      (info.contains_barrier?T70_SHADER_FLAG_BARRIER:0)|
-      (info.bifrost.uses_flat_shading?T70_SHADER_FLAG_FLAT:0)|
-      (info.bifrost.uses_ld_var?T70_SHADER_FLAG_VARYING_DESCRIPTORS:0);
+   out->flags=(info.ftz_fp32?MTK_SHADER_FLAG_FTZ32:0)|
+      (info.ftz_fp16?MTK_SHADER_FLAG_FTZ16:0)|
+      (info.contains_barrier?MTK_SHADER_FLAG_BARRIER:0)|
+      (info.bifrost.uses_flat_shading?MTK_SHADER_FLAG_FLAT:0)|
+      (info.bifrost.uses_ld_var?MTK_SHADER_FLAG_VARYING_DESCRIPTORS:0);
    if (stage==MESA_SHADER_VERTEX) {
-      out->flags|=(info.vs.idvs?T70_SHADER_FLAG_IDVS:0)|
-         (info.vs.secondary_enable?T70_SHADER_FLAG_SECONDARY:0)|
-         (info.vs.needs_extended_fifo?T70_SHADER_FLAG_EXTENDED_FIFO:0);
+      out->flags|=(info.vs.idvs?MTK_SHADER_FLAG_IDVS:0)|
+         (info.vs.secondary_enable?MTK_SHADER_FLAG_SECONDARY:0)|
+         (info.vs.needs_extended_fifo?MTK_SHADER_FLAG_EXTENDED_FIFO:0);
       out->secondary_offset=info.vs.secondary_enable?info.vs.secondary_offset:0;
       out->secondary_registers=info.vs.secondary_enable?info.vs.secondary_work_reg_count:0;
       out->secondary_preload=info.vs.secondary_enable?info.vs.secondary_preload:0;
       out->no_point_size_offset=info.vs.no_psiz_offset;
    } else {
-      out->flags|=(info.fs.can_discard?T70_SHADER_FLAG_DISCARD:0)|
-         (info.fs.writes_depth?T70_SHADER_FLAG_DEPTH:0)|
-         (info.fs.writes_coverage?T70_SHADER_FLAG_COVERAGE:0);
+      out->flags|=(info.fs.can_discard?MTK_SHADER_FLAG_DISCARD:0)|
+         (info.fs.writes_depth?MTK_SHADER_FLAG_DEPTH:0)|
+         (info.fs.writes_coverage?MTK_SHADER_FLAG_COVERAGE:0);
    }
    out->varying_count=info.varyings.formats.count;
-   assert(out->varying_count<=T70_SHADER_VARYINGS);
+   assert(out->varying_count<=MTK_SHADER_VARYINGS);
    for (unsigned i=0;i<out->varying_count;i++) {
       const struct pan_varying_slot *slot=&info.varyings.formats.slots[i];
       const struct pan_varying_slot *memory=pan_varying_layout_find_slot(layout,slot->location);
       if (!slot->alu_type || slot->section!=PAN_VARYING_SECTION_GENERIC) memory=NULL;
-      out->varyings[i]=(struct t70_shader_varying){
+      out->varyings[i]=(struct mtk_shader_varying){
          .location=slot->location,.components=slot->ncomps,
          .kind=nir_alu_type_get_base_type(slot->alu_type),
          .bits=nir_alu_type_get_type_size(memory?memory->alu_type:slot->alu_type),
@@ -590,7 +590,7 @@ static int compile_shader(const struct t70_shader_request *r, struct t70_shader 
    if (compiled_layout) *compiled_layout=*layout;
    if (noperspective) *noperspective=info.varyings.noperspective;
    util_dynarray_fini(&binary);
-   status=T70_SHADER_OK;
+   status=MTK_SHADER_OK;
 cleanup:
    ralloc_free(nir);
    glsl_type_singleton_decref();
@@ -621,11 +621,11 @@ static bool lower_framebuffer_preload_instr(nir_builder *b, nir_instr *instr,
       tex->texture_index=0;
       tex->sampler_index=0;
       nir_tex_instr_add_src(tex,nir_tex_src_sampler_handle,
-                            pan_nir_res_handle(b,T70_SHADER_FB_PRELOAD_SAMPLER_TABLE,
-                                               T70_SHADER_FB_PRELOAD_SAMPLER_INDEX,NULL));
+                            pan_nir_res_handle(b,MTK_SHADER_FB_PRELOAD_SAMPLER_TABLE,
+                                               MTK_SHADER_FB_PRELOAD_SAMPLER_INDEX,NULL));
       nir_tex_instr_add_src(tex,nir_tex_src_texture_handle,
-                            pan_nir_res_handle(b,T70_SHADER_FB_PRELOAD_TEXTURE_TABLE,
-                                               T70_SHADER_FB_PRELOAD_TEXTURE_INDEX,NULL));
+                            pan_nir_res_handle(b,MTK_SHADER_FB_PRELOAD_TEXTURE_TABLE,
+                                               MTK_SHADER_FB_PRELOAD_TEXTURE_INDEX,NULL));
       ctx->texture_count++;
       return true;
    }
@@ -654,30 +654,30 @@ static bool lower_framebuffer_preload_instr(nir_builder *b, nir_instr *instr,
    return true;
 }
 
-int t70_shader_compile_framebuffer_preload(
-   const struct t70_shader_fb_preload_request *request,
-   struct t70_shader *out, char *message, size_t message_size)
+int mtk_shader_compile_framebuffer_preload(
+   const struct mtk_shader_fb_preload_request *request,
+   struct mtk_shader *out, char *message, size_t message_size)
 {
    if (message && message_size) message[0]=0;
-   if (!request || !out || request->abi!=T70_SHADER_ABI || request->reserved ||
+   if (!request || !out || request->abi!=MTK_SHADER_ABI || request->reserved ||
        request->array_layers==0 || out->binary || out->spirv)
-      return fail(T70_SHADER_INVALID,message,message_size,
+      return fail(MTK_SHADER_INVALID,message,message_size,
                   "invalid framebuffer preload request or nonempty output");
-   if (request->gpu_id!=T70_SHADER_GPU_ID || request->sample_count!=1 ||
-       request->array_layers>T70_SHADER_FB_PRELOAD_MAX_LAYERS ||
-       (request->format!=T70_SHADER_FB_RGBA8_UNORM &&
-        request->format!=T70_SHADER_FB_BGRA8_UNORM &&
-        request->format!=T70_SHADER_FB_BGRX8_UNORM))
-      return fail(T70_SHADER_UNSUPPORTED,message,message_size,
+   if (request->gpu_id!=MTK_SHADER_GPU_ID || request->sample_count!=1 ||
+       request->array_layers>MTK_SHADER_FB_PRELOAD_MAX_LAYERS ||
+       (request->format!=MTK_SHADER_FB_RGBA8_UNORM &&
+        request->format!=MTK_SHADER_FB_BGRA8_UNORM &&
+        request->format!=MTK_SHADER_FB_BGRX8_UNORM))
+      return fail(MTK_SHADER_UNSUPPORTED,message,message_size,
                   "unsupported framebuffer preload target");
 
-   struct t70_shader generated={0};
-   int status=T70_SHADER_OK;
+   struct mtk_shader generated={0};
+   int status=MTK_SHADER_OK;
    glsl_type_singleton_init_or_ref();
-   nir_shader *nir=t70_shader_build_framebuffer_preload_nir(
+   nir_shader *nir=mtk_shader_build_framebuffer_preload_nir(
       request->format,request->array_layers);
    if (!nir) {
-      status=fail(T70_SHADER_TRANSLATION,message,message_size,
+      status=fail(MTK_SHADER_TRANSLATION,message,message_size,
                   "Mesa framebuffer preload generator failed");
       goto cleanup;
    }
@@ -687,7 +687,7 @@ int t70_shader_compile_framebuffer_preload(
                                 nir_metadata_control_flow,&lowering);
    if (lowering.invalid || lowering.texture_count!=1 ||
        lowering.render_area_count!=1 || lowering.layer_count!=1) {
-      status=fail(T70_SHADER_UNSUPPORTED,message,message_size,
+      status=fail(MTK_SHADER_UNSUPPORTED,message,message_size,
                   "unexpected Mesa framebuffer preload NIR shape (invalid=%u, tex=%u, area=%u, layer=%u)",
                   (unsigned)lowering.invalid,lowering.texture_count,
                   lowering.render_area_count,lowering.layer_count);
@@ -699,39 +699,39 @@ int t70_shader_compile_framebuffer_preload(
       .arch=9,
       .model=pan_get_model(request->gpu_id,0,2,0),
       .is_blit=true,
-      .fau={.reserved=T70_SHADER_FB_PRELOAD_FAU_WORDS},
+      .fau={.reserved=MTK_SHADER_FB_PRELOAD_FAU_WORDS},
    };
    struct pan_shader_info info={0};
    pan_postprocess_nir(nir,&input,&info);
-   nir_validate_shader(nir,"t70 framebuffer preload lowering");
+   nir_validate_shader(nir,"framebuffer preload lowering");
    struct util_dynarray binary=UTIL_DYNARRAY_INIT;
    pan_shader_compile(nir,&input,&binary,&info);
    /* The machine-code backend publishes FAU metadata, not NIR postprocessing. */
    if (info.fau.count>sizeof(generated.fau_words)/sizeof(generated.fau_words[0]) ||
-       info.fau.reserved!=T70_SHADER_FB_PRELOAD_FAU_WORDS ||
+       info.fau.reserved!=MTK_SHADER_FB_PRELOAD_FAU_WORDS ||
        info.varyings.formats.count) {
-      status=fail(T70_SHADER_UNSUPPORTED,message,message_size,
+      status=fail(MTK_SHADER_UNSUPPORTED,message,message_size,
                   "unexpected framebuffer preload compiler metadata (fau=%u/%u, varyings=%u)",
                   info.fau.count,info.fau.reserved,info.varyings.formats.count);
       util_dynarray_fini(&binary);
       goto cleanup;
    }
    if (!binary.size || (binary.size&7)) {
-      status=fail(T70_SHADER_TRANSLATION,message,message_size,
+      status=fail(MTK_SHADER_TRANSLATION,message,message_size,
                   "empty or unaligned framebuffer preload code");
       util_dynarray_fini(&binary);
       goto cleanup;
    }
    generated.binary=malloc(binary.size);
    if (!generated.binary) {
-      status=fail(T70_SHADER_MEMORY,message,message_size,
+      status=fail(MTK_SHADER_MEMORY,message,message_size,
                   "framebuffer preload allocation failed");
       util_dynarray_fini(&binary);
       goto cleanup;
    }
    memcpy(generated.binary,binary.data,binary.size);
    generated.binary_size=binary.size;
-   generated.stage=T70_SHADER_PIXEL;
+   generated.stage=MTK_SHADER_PIXEL;
    generated.arch=9;
    generated.work_registers=info.work_reg_count;
    generated.tls_size=info.tls_size;
@@ -742,14 +742,14 @@ int t70_shader_compile_framebuffer_preload(
    generated.fau_reserved=info.fau.reserved;
    memcpy(generated.fau_words,info.fau.words,sizeof(generated.fau_words));
    memcpy(generated.fau_const_mask,info.fau.is_const,sizeof(generated.fau_const_mask));
-   generated.flags=(info.ftz_fp32?T70_SHADER_FLAG_FTZ32:0)|
-      (info.ftz_fp16?T70_SHADER_FLAG_FTZ16:0)|
-      (info.contains_barrier?T70_SHADER_FLAG_BARRIER:0)|
-      (info.bifrost.uses_flat_shading?T70_SHADER_FLAG_FLAT:0)|
-      (info.bifrost.uses_ld_var?T70_SHADER_FLAG_VARYING_DESCRIPTORS:0)|
-      (info.fs.can_discard?T70_SHADER_FLAG_DISCARD:0)|
-      (info.fs.writes_depth?T70_SHADER_FLAG_DEPTH:0)|
-      (info.fs.writes_coverage?T70_SHADER_FLAG_COVERAGE:0);
+   generated.flags=(info.ftz_fp32?MTK_SHADER_FLAG_FTZ32:0)|
+      (info.ftz_fp16?MTK_SHADER_FLAG_FTZ16:0)|
+      (info.contains_barrier?MTK_SHADER_FLAG_BARRIER:0)|
+      (info.bifrost.uses_flat_shading?MTK_SHADER_FLAG_FLAT:0)|
+      (info.bifrost.uses_ld_var?MTK_SHADER_FLAG_VARYING_DESCRIPTORS:0)|
+      (info.fs.can_discard?MTK_SHADER_FLAG_DISCARD:0)|
+      (info.fs.writes_depth?MTK_SHADER_FLAG_DEPTH:0)|
+      (info.fs.writes_coverage?MTK_SHADER_FLAG_COVERAGE:0);
    util_dynarray_fini(&binary);
    *out=generated;
 
@@ -757,59 +757,59 @@ cleanup:
    ralloc_free(nir);
    glsl_type_singleton_decref();
    if (status)
-      t70_shader_free(&generated);
+      mtk_shader_free(&generated);
    return status;
 }
 
-int t70_shader_compile(const struct t70_shader_request *r, struct t70_shader *out,
+int mtk_shader_compile(const struct mtk_shader_request *r, struct mtk_shader *out,
                        char *message, size_t message_size)
 {
    return compile_shader(r,out,NULL,NULL,NULL,NULL,message,message_size);
 }
-void t70_shader_free_pipeline(struct t70_shader_pipeline *pipeline)
+void mtk_shader_free_pipeline(struct mtk_shader_pipeline *pipeline)
 {
    if (!pipeline) return;
-   t70_shader_free(&pipeline->vertex);
-   t70_shader_free(&pipeline->pixel);
+   mtk_shader_free(&pipeline->vertex);
+   mtk_shader_free(&pipeline->pixel);
    memset(pipeline,0,sizeof(*pipeline));
 }
-static int compile_pipeline(const struct t70_shader_request *vertex,
-                               const struct t70_shader_request *pixel,
-                               struct t70_shader_pipeline *out, bool registers,
+static int compile_pipeline(const struct mtk_shader_request *vertex,
+                               const struct mtk_shader_request *pixel,
+                               struct mtk_shader_pipeline *out, bool registers,
                                char *message, size_t message_size)
 {
    if (message && message_size) message[0]=0;
    if (!vertex || !pixel || !out || out->vertex.binary || out->vertex.spirv ||
-       out->pixel.binary || out->pixel.spirv || vertex->abi!=T70_SHADER_ABI ||
-       pixel->abi!=T70_SHADER_ABI || vertex->reserved || pixel->reserved ||
-       vertex->stage!=T70_SHADER_VERTEX || pixel->stage!=T70_SHADER_PIXEL)
-      return fail(T70_SHADER_INVALID,message,message_size,"invalid pipeline request or nonempty output");
-   if (vertex->gpu_id!=T70_SHADER_GPU_ID || pixel->gpu_id!=T70_SHADER_GPU_ID)
-      return fail(T70_SHADER_UNSUPPORTED,message,message_size,"unsupported pipeline GPU");
+       out->pixel.binary || out->pixel.spirv || vertex->abi!=MTK_SHADER_ABI ||
+       pixel->abi!=MTK_SHADER_ABI || vertex->reserved || pixel->reserved ||
+       vertex->stage!=MTK_SHADER_VERTEX || pixel->stage!=MTK_SHADER_PIXEL)
+      return fail(MTK_SHADER_INVALID,message,message_size,"invalid pipeline request or nonempty output");
+   if (vertex->gpu_id!=MTK_SHADER_GPU_ID || pixel->gpu_id!=MTK_SHADER_GPU_ID)
+      return fail(MTK_SHADER_UNSUPPORTED,message,message_size,"unsupported pipeline GPU");
    int status=validate_dxbc(vertex);
    if (!status) status=validate_dxbc(pixel);
    if (status) return fail(status,message,message_size,"invalid pipeline DXBC or shader model");
    struct varying_link link={0};
    status=build_link(vertex,pixel,&link,registers,message,message_size);
    if (status) return status;
-   struct t70_shader_pipeline compiled={0};
+   struct mtk_shader_pipeline compiled={0};
    struct pan_varying_layout layout;
    status=compile_shader(vertex,&compiled.vertex,&link,NULL,&layout,NULL,message,message_size);
    if (!status)
       status=compile_shader(pixel,&compiled.pixel,NULL,&layout,NULL,
                             &compiled.noperspective_mask,message,message_size);
    if (status) {
-      t70_shader_free_pipeline(&compiled);
+      mtk_shader_free_pipeline(&compiled);
       return status;
    }
    compiled.varying_stride=layout.generic_size_B;
    *out=compiled;
-   return T70_SHADER_OK;
+   return MTK_SHADER_OK;
 }
 
-int t70_shader_compile_pipeline(const struct t70_shader_request *vertex,
-                               const struct t70_shader_request *pixel,
-                               struct t70_shader_pipeline *out,
+int mtk_shader_compile_pipeline(const struct mtk_shader_request *vertex,
+                               const struct mtk_shader_request *pixel,
+                               struct mtk_shader_pipeline *out,
                                char *message, size_t message_size)
 {
    return compile_pipeline(vertex,pixel,out,false,message,message_size);
@@ -820,75 +820,75 @@ int t70_shader_compile_pipeline(const struct t70_shader_request *vertex,
 struct token_element { uint32_t reg, mask, system, operand, used_mask; };
 struct token_signature {
    unsigned count;
-   struct token_element elements[T70_SHADER_MAX_SIGNATURE];
+   struct token_element elements[MTK_SHADER_MAX_SIGNATURE];
 };
 static void put32(void *ptr, uint32_t value)
 {
    uint8_t *p=ptr;
    for (unsigned i=0;i<4;i++) p[i]=(uint8_t)(value>>(8*i));
 }
-static int full_signature(const struct t70_shader_signature_entry *entries, unsigned count)
+static int full_signature(const struct mtk_shader_signature_entry *entries, unsigned count)
 {
-   if (count>T70_SHADER_MAX_SIGNATURE || (count && !entries)) return T70_SHADER_INVALID;
+   if (count>MTK_SHADER_MAX_SIGNATURE || (count && !entries)) return MTK_SHADER_INVALID;
    uint32_t occupied[32]={0};
    for (unsigned i=0;i<count;i++) {
-      const struct t70_shader_signature_entry *e=&entries[i];
+      const struct mtk_shader_signature_entry *e=&entries[i];
       if (e->system_value>10 || !e->mask || (e->mask&~15u) || e->register_index>=32 ||
-          (occupied[e->register_index]&e->mask)) return T70_SHADER_INVALID;
+          (occupied[e->register_index]&e->mask)) return MTK_SHADER_INVALID;
       occupied[e->register_index]|=e->mask;
    }
-   return T70_SHADER_OK;
+   return MTK_SHADER_OK;
 }
 static int add_declaration(struct token_signature *sig, const uint8_t *p, size_t n,
                            unsigned stage, unsigned opcode, uint32_t instruction,
-                           const struct t70_shader_signature_entry *full, unsigned full_count)
+                           const struct mtk_shader_signature_entry *full, unsigned full_count)
 {
    bool output=opcode>=0x65;
    bool system=opcode==0x60 || opcode==0x61 || opcode==0x63 || opcode==0x64 ||
                opcode==0x66 || opcode==0x67;
-   if (n<4 || (instruction&0x80000000u)) return T70_SHADER_INVALID;
+   if (n<4 || (instruction&0x80000000u)) return MTK_SHADER_INVALID;
    uint32_t operand=le32(p), extension=operand;
    size_t offset=4;
    while (extension&0x80000000u) {
-      if (n-offset<4) return T70_SHADER_INVALID;
+      if (n-offset<4) return MTK_SHADER_INVALID;
       extension=le32(p+offset); offset+=4;
    }
    unsigned type=(operand>>12)&255, dimensions=(operand>>20)&3;
    unsigned components=operand&3;
    unsigned mask=components==1?1:(operand>>4)&15;
    if ((components!=1 && components!=2) || !mask ||
-       (components==2 && ((operand>>2)&3))) return T70_SHADER_INVALID;
+       (components==2 && ((operand>>2)&3))) return MTK_SHADER_INVALID;
    struct token_element e={.reg=UINT32_MAX,.mask=mask,.operand=type,.used_mask=mask};
    if (type==(output?2u:1u)) {
       if (dimensions!=1 || ((operand>>22)&7) || n-offset<4)
-         return T70_SHADER_INVALID;
+         return MTK_SHADER_INVALID;
       e.reg=le32(p+offset);offset+=4;
-      if (e.reg>=32) return T70_SHADER_UNSUPPORTED;
+      if (e.reg>=32) return MTK_SHADER_UNSUPPORTED;
    } else {
-      bool special=stage==T70_SHADER_PIXEL && !system && !dimensions && components==1 &&
+      bool special=stage==MTK_SHADER_PIXEL && !system && !dimensions && components==1 &&
          (output?(type==12 || type==15 || type==38 || type==39):(type==11 || type==35));
-      if (!special) return T70_SHADER_UNSUPPORTED;
+      if (!special) return MTK_SHADER_UNSUPPORTED;
    }
    if (system) {
-      if (n-offset<4) return T70_SHADER_INVALID;
+      if (n-offset<4) return MTK_SHADER_INVALID;
       e.system=le32(p+offset);offset+=4;
-      if (!e.system || e.system>10) return T70_SHADER_UNSUPPORTED;
+      if (!e.system || e.system>10) return MTK_SHADER_UNSUPPORTED;
    }
-   if (offset!=n || sig->count>=T70_SHADER_MAX_SIGNATURE) return T70_SHADER_INVALID;
+   if (offset!=n || sig->count>=MTK_SHADER_MAX_SIGNATURE) return MTK_SHADER_INVALID;
    if (full_count && e.reg!=UINT32_MAX) {
       unsigned covered=0;
       for (unsigned i=0;i<full_count;i++)
          if (full[i].register_index==e.reg && full[i].system_value==e.system)
             covered|=full[i].mask;
-      if (e.mask&~covered) return T70_SHADER_INVALID;
+      if (e.mask&~covered) return MTK_SHADER_INVALID;
    }
    for (unsigned i=0;i<sig->count;i++) {
       const struct token_element *old=&sig->elements[i];
       if (old->reg==e.reg && (e.reg!=UINT32_MAX || old->operand==e.operand) &&
-          (old->mask&e.mask)) return T70_SHADER_INVALID;
+          (old->mask&e.mask)) return MTK_SHADER_INVALID;
    }
    sig->elements[sig->count++]=e;
-   return T70_SHADER_OK;
+   return MTK_SHADER_OK;
 }
 static int link_clip_cull(struct token_signature *sig, const struct token_signature *upstream)
 {
@@ -901,7 +901,7 @@ static int link_clip_cull(struct token_signature *sig, const struct token_signat
          const struct token_element *v=&upstream->elements[j];
          if (v->system==e->system && v->reg==e->reg) provided|=v->mask;
       }
-      if (e->mask&~provided) return T70_SHADER_UNSUPPORTED;
+      if (e->mask&~provided) return MTK_SHADER_UNSUPPORTED;
       used[e->system-2][e->reg]|=e->mask;systems|=1u<<e->system;
    }
    unsigned count=0;
@@ -915,24 +915,24 @@ static int link_clip_cull(struct token_signature *sig, const struct token_signat
       if (!(systems&(1u<<e.system))) continue;
       for (unsigned j=0;j<sig->count;j++)
          if (sig->elements[j].reg==e.reg && (sig->elements[j].mask&e.mask))
-            return T70_SHADER_UNSUPPORTED;
-      if (sig->count==T70_SHADER_MAX_SIGNATURE) return T70_SHADER_INVALID;
+            return MTK_SHADER_UNSUPPORTED;
+      if (sig->count==MTK_SHADER_MAX_SIGNATURE) return MTK_SHADER_INVALID;
       e.operand=1;e.used_mask=e.mask&used[e.system-2][e.reg];
       sig->elements[sig->count++]=e;
    }
-   return T70_SHADER_OK;
+   return MTK_SHADER_OK;
 }
 static int signature_chunk(const struct token_signature *sig, unsigned stage, bool output,
-                            const struct t70_shader_io_types *types, const struct token_signature *upstream,
+                            const struct mtk_shader_io_types *types, const struct token_signature *upstream,
                             struct vkd3d_shader_code *chunk)
 {
-   static const char *const names[]={"T70_REG","SV_Position","SV_ClipDistance","SV_CullDistance",
+   static const char *const names[]={"MTK_REG","SV_Position","SV_ClipDistance","SV_CullDistance",
       "SV_RenderTargetArrayIndex","SV_ViewportArrayIndex","SV_VertexID","SV_PrimitiveID",
       "SV_InstanceID","SV_IsFrontFace","SV_SampleIndex"};
    /* Every emitted semantic name fits in 32 bytes. */
    size_t size=8+sig->count*(24+32);
    uint8_t *data=calloc(1,size);
-   if (!data) return T70_SHADER_MEMORY;
+   if (!data) return MTK_SHADER_MEMORY;
    put32(data,sig->count);put32(data+4,8);
    size_t next=8+24*sig->count;
    for (unsigned i=0;i<sig->count;i++) {
@@ -941,7 +941,7 @@ static int signature_chunk(const struct token_signature *sig, unsigned stage, bo
       unsigned index=e->reg*16+e->mask;
       unsigned sysvalue=e->system;
       unsigned component=e->system>=4?VKD3D_SHADER_COMPONENT_UINT:VKD3D_SHADER_COMPONENT_FLOAT;
-      if (!e->system && e->reg<32 && stage==T70_SHADER_VERTEX && !output) {
+      if (!e->system && e->reg<32 && stage==MTK_SHADER_VERTEX && !output) {
          if (types->vertex_uint&(1u<<e->reg)) component=VKD3D_SHADER_COMPONENT_UINT;
          if (types->vertex_sint&(1u<<e->reg)) component=VKD3D_SHADER_COMPONENT_INT;
       }
@@ -958,14 +958,14 @@ static int signature_chunk(const struct token_signature *sig, unsigned stage, bo
                if (v->reg==e->reg) provided|=v->mask;
                if (v->reg<e->reg) earlier|=1u<<v->reg;
             }
-            if (e->mask&~provided) {free(data);return T70_SHADER_UNSUPPORTED;}
+            if (e->mask&~provided) {free(data);return MTK_SHADER_UNSUPPORTED;}
             index=__builtin_popcount(earlier);
          }
-      } else if (output && stage==T70_SHADER_PIXEL) {
+      } else if (output && stage==MTK_SHADER_PIXEL) {
          index=e->reg;
          switch (e->operand) {
          case 2:
-            if (e->reg>=8) {free(data);return T70_SHADER_UNSUPPORTED;}
+            if (e->reg>=8) {free(data);return MTK_SHADER_UNSUPPORTED;}
             name="SV_Target";
             if (types->target_uint&(1u<<e->reg)) component=VKD3D_SHADER_COMPONENT_UINT;
             if (types->target_sint&(1u<<e->reg)) component=VKD3D_SHADER_COMPONENT_INT;
@@ -974,7 +974,7 @@ static int signature_chunk(const struct token_signature *sig, unsigned stage, bo
          case 15:name="SV_Coverage";index=0;component=VKD3D_SHADER_COMPONENT_UINT;break;
          case 38:name="SV_DepthGreaterEqual";index=0;break;
          case 39:name="SV_DepthLessEqual";index=0;break;
-         default:free(data);return T70_SHADER_UNSUPPORTED;
+         default:free(data);return MTK_SHADER_UNSUPPORTED;
          }
       } else if (e->operand==11) {
          name="SV_PrimitiveID";index=0;sysvalue=VKD3D_SHADER_SV_PRIMITIVE_ID;
@@ -991,40 +991,40 @@ static int signature_chunk(const struct token_signature *sig, unsigned stage, bo
       memcpy(data+next,name,length);next+=length;
    }
    chunk->code=data;chunk->size=(next+3)&~(size_t)3;
-   return T70_SHADER_OK;
+   return MTK_SHADER_OK;
 }
-static int tokens_dxbc(const struct t70_shader_token_request *r, struct vkd3d_shader_code *code,
+static int tokens_dxbc(const struct mtk_shader_token_request *r, struct vkd3d_shader_code *code,
                         const struct token_signature *upstream, struct token_signature *outputs,
                         char *message, size_t message_size)
 {
-   if (!r || r->abi!=T70_SHADER_ABI || r->reserved || r->stage>T70_SHADER_VERTEX ||
-       !r->tokens || r->tokens_size<8 || r->tokens_size>T70_SHADER_MAX_INPUT ||
+   if (!r || r->abi!=MTK_SHADER_ABI || r->reserved || r->stage>MTK_SHADER_VERTEX ||
+       !r->tokens || r->tokens_size<8 || r->tokens_size>MTK_SHADER_MAX_INPUT ||
        (r->tokens_size&3) || (r->types.vertex_uint&r->types.vertex_sint) ||
        (r->types.target_uint&r->types.target_sint) || ((r->types.target_uint|r->types.target_sint)&~255u) ||
        full_signature(r->inputs,r->input_count) ||
        full_signature(r->outputs,r->output_count))
-      return fail(T70_SHADER_INVALID,message,message_size,"invalid DDI token request/signatures");
-   if (r->gpu_id!=T70_SHADER_GPU_ID)
-      return fail(T70_SHADER_UNSUPPORTED,message,message_size,"unsupported DDI shader GPU");
+      return fail(MTK_SHADER_INVALID,message,message_size,"invalid DDI token request/signatures");
+   if (r->gpu_id!=MTK_SHADER_GPU_ID)
+      return fail(MTK_SHADER_UNSUPPORTED,message,message_size,"unsupported DDI shader GPU");
    const uint8_t *p=r->tokens;
    uint32_t version=le32(p),major=(version>>4)&15,minor=version&15;
    if (le32(p+4)!=r->tokens_size/4)
-      return fail(T70_SHADER_INVALID,message,message_size,"invalid DDI token word count");
+      return fail(MTK_SHADER_INVALID,message,message_size,"invalid DDI token word count");
    if ((version>>16)!=r->stage || major<4 || major>5 || minor>1 || (major==5 && minor))
-      return fail(T70_SHADER_UNSUPPORTED,message,message_size,"unsupported DDI shader model/stage");
+      return fail(MTK_SHADER_UNSUPPORTED,message,message_size,"unsupported DDI shader model/stage");
    struct token_signature *signatures=calloc(2,sizeof(*signatures));
-   if (!signatures) return fail(T70_SHADER_MEMORY,message,message_size,"DDI signature allocation failed");
-   int status=T70_SHADER_OK;
+   if (!signatures) return fail(MTK_SHADER_MEMORY,message,message_size,"DDI signature allocation failed");
+   int status=MTK_SHADER_OK;
    struct vkd3d_shader_code chunks[2]={0};
    for (size_t pos=8;pos<r->tokens_size;) {
       uint32_t instruction=le32(p+pos),opcode=instruction&0x7ff;
       size_t words=(instruction>>24)&127;
       if (opcode==0x35) {
-         if (r->tokens_size-pos<8) { status=T70_SHADER_INVALID;break; }
+         if (r->tokens_size-pos<8) { status=MTK_SHADER_INVALID;break; }
          words=le32(p+pos+4);
-         if (words<2) { status=T70_SHADER_INVALID;break; }
+         if (words<2) { status=MTK_SHADER_INVALID;break; }
       }
-      if (!words || words>(r->tokens_size-pos)/4) { status=T70_SHADER_INVALID;break; }
+      if (!words || words>(r->tokens_size-pos)/4) { status=MTK_SHADER_INVALID;break; }
       if (opcode>=0x5f && opcode<=0x67) {
          bool output=opcode>=0x65;
          status=add_declaration(&signatures[output],p+pos+4,words*4-4,r->stage,opcode,instruction,
@@ -1042,45 +1042,45 @@ static int tokens_dxbc(const struct t70_shader_token_request *r, struct vkd3d_sh
          {.tag=major==5?0x58454853:0x52444853,.data={r->tokens,r->tokens_size}},
       };
       int result=vkd3d_shader_serialize_dxbc(3,sections,code,NULL);
-      if (result<0) status=result==VKD3D_ERROR_OUT_OF_MEMORY?T70_SHADER_MEMORY:T70_SHADER_TRANSLATION;
+      if (result<0) status=result==VKD3D_ERROR_OUT_OF_MEMORY?MTK_SHADER_MEMORY:MTK_SHADER_TRANSLATION;
    }
    if (!status && outputs) *outputs=signatures[1];
    free((void *)chunks[0].code);free((void *)chunks[1].code);free(signatures);
    if (status) fail(status,message,message_size,"invalid/unsupported DDI declarations or container allocation");
    return status;
 }
-int t70_shader_compile_tokens(const struct t70_shader_token_request *r,
-                              struct t70_shader *out, char *message, size_t message_size)
+int mtk_shader_compile_tokens(const struct mtk_shader_token_request *r,
+                              struct mtk_shader *out, char *message, size_t message_size)
 {
    if (message && message_size) message[0]=0;
    if (!out || out->binary || out->spirv)
-      return fail(T70_SHADER_INVALID,message,message_size,"nonempty or missing DDI shader output");
+      return fail(MTK_SHADER_INVALID,message,message_size,"nonempty or missing DDI shader output");
    struct vkd3d_shader_code code={0};
    int status=tokens_dxbc(r,&code,NULL,NULL,message,message_size);
    if (!status) {
-      const struct t70_shader_request request={r->abi,r->gpu_id,r->stage,0,code.code,code.size};
-      status=t70_shader_compile(&request,out,message,message_size);
+      const struct mtk_shader_request request={r->abi,r->gpu_id,r->stage,0,code.code,code.size};
+      status=mtk_shader_compile(&request,out,message,message_size);
    }
    vkd3d_shader_free_shader_code(&code);
    return status;
 }
-int t70_shader_compile_token_pipeline(const struct t70_shader_token_request *vertex,
-                                     const struct t70_shader_token_request *pixel,
-                                     struct t70_shader_pipeline *out,
+int mtk_shader_compile_token_pipeline(const struct mtk_shader_token_request *vertex,
+                                     const struct mtk_shader_token_request *pixel,
+                                     struct mtk_shader_pipeline *out,
                                      char *message, size_t message_size)
 {
    if (message && message_size) message[0]=0;
-   if (!vertex || !pixel || vertex->stage!=T70_SHADER_VERTEX || pixel->stage!=T70_SHADER_PIXEL ||
+   if (!vertex || !pixel || vertex->stage!=MTK_SHADER_VERTEX || pixel->stage!=MTK_SHADER_PIXEL ||
        !out || out->vertex.binary || out->vertex.spirv || out->pixel.binary || out->pixel.spirv)
-      return fail(T70_SHADER_INVALID,message,message_size,"invalid DDI pipeline request/output");
+      return fail(MTK_SHADER_INVALID,message,message_size,"invalid DDI pipeline request/output");
    struct vkd3d_shader_code codes[2]={0};
    struct token_signature *outputs=calloc(1,sizeof(*outputs));
-   if (!outputs) return fail(T70_SHADER_MEMORY,message,message_size,"DDI linkage allocation failed");
+   if (!outputs) return fail(MTK_SHADER_MEMORY,message,message_size,"DDI linkage allocation failed");
    int status=tokens_dxbc(vertex,&codes[0],NULL,outputs,message,message_size);
    if (!status) status=tokens_dxbc(pixel,&codes[1],outputs,NULL,message,message_size);
    if (!status) {
-      const struct t70_shader_request vs={vertex->abi,vertex->gpu_id,vertex->stage,0,codes[0].code,codes[0].size};
-      const struct t70_shader_request ps={pixel->abi,pixel->gpu_id,pixel->stage,0,codes[1].code,codes[1].size};
+      const struct mtk_shader_request vs={vertex->abi,vertex->gpu_id,vertex->stage,0,codes[0].code,codes[0].size};
+      const struct mtk_shader_request ps={pixel->abi,pixel->gpu_id,pixel->stage,0,codes[1].code,codes[1].size};
       status=compile_pipeline(&vs,&ps,out,true,message,message_size);
    }
    free(outputs);vkd3d_shader_free_shader_code(&codes[0]);vkd3d_shader_free_shader_code(&codes[1]);

@@ -19,9 +19,12 @@ audio = root/'Windows/MtkAudio'
 acpi = root/'Silicium-ACPI/Platforms/Teclast/t70pro'
 source = (acpi/'Audio.asl').read_text()
 inf = (audio/'MtkAudio.inf').read_text()
-assert source.count('"HANA6793"') == 1
-assert inf.count('ACPI\\HANA6793') == 1
-assert 'HANA6793' not in (acpi/'DSDT.asl').read_text()
+assert source.count('Name (_HID, "HANA67AD")') == 1
+assert '_CID' not in source and 'HANA6793' not in source.upper()
+assert [line.strip() for line in inf.splitlines() if 'ACPI\\' in line.upper()] == [
+    r'%Description%=Install,ACPI\HANA67AD']
+dsdt = (acpi/'DSDT.asl').read_text().upper()
+assert 'HANA67AD' not in dsdt and 'HANA6793' not in dsdt
 assert (acpi/'AcpiTables.inf').read_text().splitlines().count('  Audio.asl') == 1
 for forbidden in ('PowerResource', '_PR0', '_PR3', '_PS0', '_PS3', 'OperationRegion'):
     assert forbidden not in source
@@ -41,7 +44,7 @@ def cells(prop):
         ['fdtget', '-t', 'x', str(a.dtb), node, prop], text=True).split()]
 assert cells('reg') == [0, 0x11210000, 0, 0x2000]
 assert cells('interrupts') == [0, 234, 4, 0]
-with tempfile.TemporaryDirectory(prefix='t70-audio-ssdt-') as tmp:
+with tempfile.TemporaryDirectory(prefix='woa-audio-ssdt-') as tmp:
     prefix = Path(tmp)/'Audio'
     subprocess.run(['iasl', '-p', str(prefix), str(acpi/'Audio.asl')], check=True)
     aml = prefix.with_suffix('.aml').read_bytes()

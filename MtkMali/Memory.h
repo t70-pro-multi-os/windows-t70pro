@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_MEMORY_H
-#define T70_MALI_MEMORY_H
+#ifndef MTK_MALI_MEMORY_H
+#define MTK_MALI_MEMORY_H
 #include <ntddk.h>
 #include "Wddm.h"
 #define MALI_WDK_MAX_ALLOCATION (UINT64_C(1) << 30)

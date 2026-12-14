@@ -22,8 +22,9 @@
 #define ENABLER ((WDFDMAENABLER)(uintptr_t)17)
 #define BUFFER0 ((WDFCOMMONBUFFER)(uintptr_t)18)
 #define BUFFER1 ((WDFCOMMONBUFFER)(uintptr_t)19)
+#define TIMER ((WDFTIMER)(uintptr_t)20)
 
-#define VFF T70_BTIF_DMA_VFF_BYTES
+#define VFF MTK_BTIF_DMA_VFF_BYTES
 #define DMA_BIT(Region) (1U << (Region))
 /* APDMA channel register offsets, btif_dma_priv.h. */
 #define R_FLAG 0x00U
@@ -53,6 +54,7 @@ typedef struct {
 } TEST_WRITE;
 
 static unsigned Checks;
+static ULONGLONG TimerDue;
 static BTIF_OWNER Owner;
 static MTK_STP_FULL_LINK TestPeer;
 static BOOLEAN TestPeerStarted;
@@ -66,7 +68,7 @@ static struct {
     unsigned Acquires, Access, Releases, Quiesced, Lock, Guard, BarrierPending;
     unsigned Paths, BadInterface, RemoveDuringQuery, Lost, RejectStartWrite;
     unsigned TxUsed, TxFrames, AckNext, Acks;
-    unsigned Silent, RejectMode, DelayAck, RemoveDuringWait;
+    unsigned Silent, RejectMode, DelayAck, RemoveDuringWait, RadioSilent;
     unsigned PdoAllocations, PdoIds, QueueCreates, ChildAdds, ForwardRequests, Completions, DeviceInitFrees;
     unsigned CancelMarks, CancelUnmarks, Direct, DirectWrites;
     unsigned DataFrames, RadioFrames, DataChannel, DataPayloadBytes;
@@ -85,10 +87,52 @@ static struct {
     ULONGLONG Token, NextToken, Session, NowMs, AckAt;
     ULONG Regs[3][0x1000 / 4];
     unsigned RxHead, RxTail;
-    UCHAR Rx[2048], Tx[64];
+    UCHAR Rx[2048], Tx[512];
+    ULONG VendorAdie, VendorCommands, RejectVendor, SilentVendor, RandomCalls;
+    ULONG RadioCaps, ClientControlFrames, ClientDataFrames, SharedTxCount, SharedTxChannels[16];
+    BOOLEAN SilentSharedControl;
+    MTK_CONN_RADIO_CHANNELS Channels;
+    MTK_CONN_BTIF_RADIO_WAKE *RadioWake;
+    PVOID RadioWakeContext;
+    BOOLEAN VendorCommandStatus;
+    MTK_BT_VENDOR_DIAG VendorDiag;
+    BOOLEAN BdStored;
+    UCHAR BdAddress[MTK_BT_ADDRESS_BYTES];
 } S;
 static WDF_PNPPOWER_EVENT_CALLBACKS Callbacks;
 static WDF_DRIVER_CONFIG DriverConfig;
+
+/* The device's Device Parameters key. Durable* is what a reset keeps: the
+ * state at the last flush. Fresh() starts a new device with an empty key. */
+typedef struct {
+    BOOLEAN Present, DurablePresent;
+    ULONG Marker, DurableMarker, Type, Length;
+    BOOLEAN Recorded;
+    ULONG Record[3];
+    unsigned Writes, Flushes, Opens, Closes;
+} KEY_STATE;
+static KEY_STATE Reg;
+static BOOLEAN KeyFail, SetFail;
+static UCHAR TestIrql;
+/* Simulated reset: the durable key when the marker first reaches CrashAt. */
+static ULONG CrashAt;
+static BOOLEAN Crashed;
+static KEY_STATE CrashImage;
+/* Distinct durable markers seen by hardware and WCN0 steps while Track is set. */
+static BOOLEAN Track;
+static ULONG Seen[32];
+static unsigned SeenCount;
+#define KEY ((HANDLE)(uintptr_t)0xe1)
+
+static ULONG Durable(void) { return Reg.DurablePresent ? Reg.DurableMarker : 0; }
+
+static void Observe(void)
+{
+    if (Track && (!SeenCount || Seen[SeenCount - 1] != Durable())) {
+        CHECK(SeenCount < RTL_NUMBER_OF(Seen));
+        Seen[SeenCount++] = Durable();
+    }
+}
 static WDF_INTERRUPT_CONFIG IrqConfigs[3];
 static WDF_IO_TARGET_OPEN_PARAMS TargetConfig;
 
@@ -141,6 +185,7 @@ PCM_PARTIAL_RESOURCE_DESCRIPTOR WdfCmResourceListGetDescriptor(WDFCMRESLIST List
 
 PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS Address, SIZE_T Bytes, ULONG Protection)
 {
+    Observe();
     unsigned Index = S.Maps++;
     CHECK(Index < 3 && (ULONGLONG)Address.QuadPart == BtifBase[Index] && Bytes == BtifLength[Index]);
     CHECK(Protection == (PAGE_READWRITE | PAGE_NOCACHE));
@@ -424,6 +469,11 @@ static void PeerByte(UCHAR Value)
         // A full-mode link ACK: no payload, sequence bits clear.
         CHECK(S.TxUsed == 4);
         S.AckNext = (S.Tx[0] + 1U) & 7U;
+        if (S.RadioCaps && TestPeerStarted) {
+            MTK_STP_FRAME Ack;
+            unsigned Consumed;
+            CHECK(MtkStpFullReceive(&TestPeer, S.Tx, S.TxUsed, &Consumed, &Ack) == MtkStpNeedMore);
+        }
         ++S.Acks;
         ++S.TxFrames;
         S.TxUsed = 0;
@@ -444,6 +494,10 @@ static void PeerByte(UCHAR Value)
             static const UCHAR Reply[] = {2, 6, 1, 0, 0};
             MTK_STP_FRAME Wmt;
             unsigned Consumed = 0;
+            if (S.RadioSilent) {
+                S.TxUsed = 0;
+                return;
+            }
             if (!TestPeerStarted) {
                 CHECK(MtkStpFullInit(&TestPeer, NULL, WritePeer) == MtkStpOk);
                 TestPeer.TxNext = Owner.Mode.Link.RxNext;
@@ -453,13 +507,61 @@ static void PeerByte(UCHAR Value)
             CHECK(MtkStpFullReceive(&TestPeer, S.Tx, S.TxUsed, &Consumed, &Wmt) ==
                   MtkStpFrameReady && Consumed == S.TxUsed && Wmt.Channel == MTK_STP_WMT_CHANNEL &&
                   Wmt.Length == 6 && Wmt.Data[0] == 1 && Wmt.Data[1] == 6 &&
-                  Wmt.Data[4] == T70_WMT_FUNCTION_BT && Wmt.Data[5] == 1);
+                  Wmt.Data[4] == MTK_WMT_FUNCTION_BT && Wmt.Data[5] == 1);
             CHECK(MtkStpFullAccept(&TestPeer) == MtkStpOk);
             CHECK(MtkStpFullService(&TestPeer, S.NowMs) == MtkStpOk);
             CHECK(MtkStpFullTransmit(&TestPeer, MTK_STP_WMT_CHANNEL, Reply,
                                     sizeof(Reply), S.NowMs) == MtkStpOk);
             S.RadioFrames++;
-        } else if (Channel == T70_BT_STP_CHANNEL) {
+        } else if (Channel == MTK_BT_STP_CHANNEL && S.VendorAdie && !Owner.VendorReady) {
+            static const USHORT Opcodes[] = {0xfc1a, 0xfc79, 0xfc2d, 0xfc93, 0xfc7a, 0x0c03};
+            static const UCHAR Lengths[] = {6, 8, 255, 96, 7, 0};
+            MTK_STP_FRAME Frame;
+            unsigned Consumed = 0;
+            CHECK(S.VendorCommands < RTL_NUMBER_OF(Opcodes));
+            CHECK(MtkStpFullReceive(&TestPeer, S.Tx, S.TxUsed, &Consumed, &Frame) == MtkStpFrameReady);
+            const UCHAR *H4 = Frame.Data;
+            USHORT Opcode = (USHORT)(H4[1] | (H4[2] << 8));
+            CHECK(H4[0] == 1 && Opcode == Opcodes[S.VendorCommands] &&
+                  H4[3] == Lengths[S.VendorCommands] && Frame.Length == 4U + H4[3]);
+            if (Opcode == 0xfc1a)
+                for (unsigned I = 0; I < 6; ++I) CHECK(S.BdAddress[5 - I] == H4[4 + I]);
+            if (Opcode == 0xfc79) {
+                CHECK(H4[4] == (S.VendorAdie == 0x6631U ? 7 : 8));
+                CHECK(H4[8] == (S.VendorAdie == 0x6631U ? 5 : 6));
+            }
+            UCHAR Event[] = {4, 0x0e, 4, 1, H4[1], H4[2], (UCHAR)(S.RejectVendor == Opcode)};
+            CHECK(MtkStpFullAccept(&TestPeer) == MtkStpOk);
+            CHECK(MtkStpFullService(&TestPeer, S.NowMs) == MtkStpOk);
+            if (S.VendorCommandStatus && S.RejectVendor == Opcode) {
+                UCHAR Rejected[] = {4, 0x0f, 4, 1, 1, H4[1], H4[2]};
+                CHECK(MtkStpFullTransmit(&TestPeer, MTK_BT_STP_CHANNEL, Rejected, sizeof(Rejected), S.NowMs) == MtkStpOk);
+            } else if (S.SilentVendor != Opcode) {
+                CHECK(MtkStpFullTransmit(&TestPeer, MTK_BT_STP_CHANNEL, Event, sizeof(Event), S.NowMs) == MtkStpOk);
+            }
+            ++S.VendorCommands;
+        } else if (S.RadioCaps && Owner.VendorReady) {
+            CHECK(S.SharedTxCount < RTL_NUMBER_OF(S.SharedTxChannels));
+            S.SharedTxChannels[S.SharedTxCount++] = Channel;
+            MTK_STP_FRAME Frame;
+            unsigned Consumed;
+            CHECK(MtkStpFullReceive(&TestPeer, S.Tx, S.TxUsed, &Consumed, &Frame) == MtkStpFrameReady &&
+                  Frame.Channel == Channel);
+            CHECK(MtkStpFullAccept(&TestPeer) == MtkStpOk && MtkStpFullService(&TestPeer, S.NowMs) == MtkStpOk);
+            if (Channel == MTK_STP_WMT_CHANNEL) {
+                const UCHAR Reply[] = {2, 6, 1, 0, 0};
+                CHECK(Frame.Length == 6 && Frame.Data[0] == 1 && Frame.Data[1] == 6 &&
+                      (S.RadioCaps & (1U << Frame.Data[4])));
+                if (!S.SilentSharedControl)
+                    CHECK(MtkStpFullTransmit(&TestPeer, MTK_STP_WMT_CHANNEL, Reply, sizeof(Reply), S.NowMs) == MtkStpOk);
+                ++S.ClientControlFrames;
+            } else if (Channel == MTK_BT_STP_CHANNEL) {
+                ++S.DataFrames;
+            } else {
+                CHECK((S.RadioCaps & (1U << Channel)) && Frame.Length > 0);
+                ++S.ClientDataFrames;
+            }
+        } else if (Channel == MTK_BT_STP_CHANNEL) {
             S.DataFrames++;
             S.DataChannel = Channel;
             S.DataPayloadBytes = Payload;
@@ -532,6 +634,7 @@ static VOID DerefConn(PVOID Context) { CHECK(Context == PROVIDER && S.Ref && !S.
 static NTSTATUS AcquireConn(PVOID Context, PULONGLONG Token)
 {
     CHECK(Context == PROVIDER && S.Ref && S.Lock && !S.Token);
+    Observe();
     ++S.Acquires;
     *Token = 0;
     if (S.AcquireStatus == STATUS_SUCCESS) {
@@ -540,9 +643,10 @@ static NTSTATUS AcquireConn(PVOID Context, PULONGLONG Token)
     return S.AcquireStatus;
 }
 
-static NTSTATUS AccessConn(PVOID Context, ULONGLONG Token, T70_CONN_BTIF_ACCESS *Op, PVOID Arg)
+static NTSTATUS AccessConn(PVOID Context, ULONGLONG Token, MTK_CONN_BTIF_ACCESS *Op, PVOID Arg)
 {
     CHECK(Context == PROVIDER && S.Ref && S.Lock && !S.Guard && Token && Token == S.Token);
+    Observe();
     ++S.Access;
     if (S.Lost) {
         return STATUS_DEVICE_REMOVED;
@@ -571,6 +675,7 @@ static NTSTATUS ReleaseConn(PVOID Context, ULONGLONG Token, BOOLEAN Quiesced)
 static NTSTATUS ClaimConn(PVOID Context, ULONGLONG Token, PULONGLONG Session, BOOLEAN *Fresh)
 {
     CHECK(Context == PROVIDER && S.Ref && S.Lock && !S.Guard && Token && Token == S.Token);
+    Observe();
     *Fresh = !S.Session;
     if (*Fresh) {
         S.Session = Token;
@@ -581,7 +686,8 @@ static NTSTATUS ClaimConn(PVOID Context, ULONGLONG Token, PULONGLONG Session, BO
 
 NTSTATUS IoGetDeviceInterfaces(const GUID *Class, PDEVICE_OBJECT Pdo, ULONG Flags, PWSTR *Paths)
 {
-    CHECK(!memcmp(Class, &GUID_DEVINTERFACE_T70_CONN_BTIF, sizeof(*Class)) && !Pdo && !Flags && !S.Lock);
+    CHECK(!memcmp(Class, &GUID_DEVINTERFACE_MTK_CONN_BTIF, sizeof(*Class)) && !Pdo && !Flags && !S.Lock);
+    Observe();
     static const wchar_t Empty[] = L"\0";
     static const wchar_t One[] = L"\\??\\WCN0\0";
     static const wchar_t Two[] = L"\\??\\WCN0\0\\??\\WCN1\0";
@@ -613,16 +719,53 @@ NTSTATUS WdfIoTargetOpen(WDFIOTARGET Target, WDF_IO_TARGET_OPEN_PARAMS *Params)
 
 WDFDEVICE WdfIoTargetGetDevice(WDFIOTARGET Target) { CHECK(Target == TARGET); return DEVICE; }
 
+static NTSTATUS TestGetAdie(PVOID Context, ULONGLONG Token, PULONG Adie)
+{
+    CHECK(S.Lock && Context == PROVIDER && Token == S.Token);
+    *Adie = S.VendorAdie;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS TestBindRadio(PVOID Context, ULONGLONG Token,
+    MTK_CONN_BTIF_RADIO_WAKE *Wake, PVOID WakeContext, MTK_CONN_BTIF_RADIO *Radio)
+{
+    CHECK(Context == PROVIDER && Token == S.Token && S.Lock && !S.Guard);
+    if (!Radio) {
+        MtkRadioStop(&S.Channels);
+        S.RadioWake = NULL;
+        return STATUS_SUCCESS;
+    }
+    CHECK(Wake && WakeContext == TIMER && MtkRadioStart(&S.Channels, S.RadioCaps) == MtkRadioOk);
+    S.RadioWake = Wake;
+    S.RadioWakeContext = WakeContext;
+    *Radio = (MTK_CONN_BTIF_RADIO){&S.Channels, MtkRadioNextTx, MtkRadioTxPosted,
+                                   MtkRadioControlReply, MtkRadioReceive, MtkRadioStop};
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS WdfIoTargetQueryForInterface(WDFIOTARGET Target, const GUID *Id, INTERFACE *Header,
                                     USHORT Size, USHORT Version, void *Data)
 {
-    CHECK(Target == TARGET && !S.Lock && !Data && !memcmp(Id, &GUID_T70_CONN_BTIF_INTERFACE_V2, sizeof(*Id)));
-    CHECK(Size == sizeof(T70_CONN_BTIF_INTERFACE) && Version == T70_CONN_BTIF_INTERFACE_VERSION);
+    CHECK(Target == TARGET && !S.Lock && !Data);
+    if (!memcmp(Id, &GUID_MTK_CONN_BTIF_INTERFACE_V4, sizeof(*Id))) {
+        if (!S.RadioCaps) return STATUS_NOT_SUPPORTED;
+        CHECK(Size == sizeof(MTK_CONN_BTIF_INTERFACE_V4) && Version == MTK_CONN_BTIF_VERSION_4);
+        MTK_CONN_BTIF_INTERFACE_V4 *Full = (MTK_CONN_BTIF_INTERFACE_V4 *)Header;
+        Full->V3.GetAdie = TestGetAdie;
+        Full->BindRadio = TestBindRadio;
+    } else if (!memcmp(Id, &GUID_MTK_CONN_BTIF_INTERFACE_V3, sizeof(*Id))) {
+        if (!S.VendorAdie) return STATUS_NOT_SUPPORTED;
+        CHECK(Size == sizeof(MTK_CONN_BTIF_INTERFACE_V3) && Version == MTK_CONN_BTIF_VERSION_3);
+        ((MTK_CONN_BTIF_INTERFACE_V3 *)Header)->GetAdie = TestGetAdie;
+    } else {
+        CHECK(!memcmp(Id, &GUID_MTK_CONN_BTIF_INTERFACE_V2, sizeof(*Id)));
+        CHECK(Size == sizeof(MTK_CONN_BTIF_INTERFACE) && Version == MTK_CONN_BTIF_INTERFACE_VERSION);
+    }
     if (S.RemoveDuringQuery) {
         S.Lost = 1;
         TargetConfig.EvtIoTargetRemoveComplete(TARGET);
     }
-    *(T70_CONN_BTIF_INTERFACE *)Header = (T70_CONN_BTIF_INTERFACE){
+    *(MTK_CONN_BTIF_INTERFACE *)Header = (MTK_CONN_BTIF_INTERFACE){
         {Size, (USHORT)(Version + S.BadInterface), PROVIDER, RefConn, DerefConn},
         AcquireConn, AccessConn, ReleaseConn, ClaimConn
     };
@@ -691,6 +834,37 @@ VOID WdfWaitLockRelease(WDFWAITLOCK Lock)
     S.Lock = 0;
 }
 
+NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *Config, WDF_OBJECT_ATTRIBUTES *Attrs, WDFTIMER *Timer)
+{
+    CHECK(Attrs->ParentObject == DEVICE && Attrs->ExecutionLevel == WdfExecutionLevelPassive);
+    CHECK(Config->Callback == BtifRetryTimeout && !Config->AutomaticSerialization);
+    *Timer = TIMER;
+    return STATUS_SUCCESS;
+}
+
+WDFOBJECT WdfTimerGetParentObject(WDFTIMER Timer)
+{
+    CHECK(Timer == TIMER);
+    return DEVICE;
+}
+
+BOOLEAN WdfTimerStart(WDFTIMER Timer, LONGLONG Due)
+{
+    CHECK(Timer == TIMER && Due < 0);
+    CHECK(S.Lock || (S.RadioWake && Due == WDF_REL_TIMEOUT_IN_MS(1)));
+    BOOLEAN Pending = TimerDue != 0;
+    TimerDue = S.NowMs + (ULONGLONG)(-Due) / 10000U;
+    return Pending;
+}
+
+BOOLEAN WdfTimerStop(WDFTIMER Timer, BOOLEAN Wait)
+{
+    CHECK(Timer == TIMER && Wait && !S.Lock);
+    BOOLEAN Pending = TimerDue != 0;
+    TimerDue = 0;
+    return Pending;
+}
+
 NTSTATUS WdfWaitLockCreate(WDF_OBJECT_ATTRIBUTES *Attrs, WDFWAITLOCK *Lock)
 {
     CHECK(Attrs->ParentObject == DEVICE);
@@ -708,6 +882,7 @@ static unsigned IrqIndex(WDFINTERRUPT Interrupt)
 NTSTATUS WdfInterruptCreate(WDFDEVICE Device, WDF_INTERRUPT_CONFIG *Config,
                             WDF_OBJECT_ATTRIBUTES *Attrs, WDFINTERRUPT *Interrupt)
 {
+    Observe();
     unsigned Index = S.Interrupts++;
     CHECK(Index < 3 && Device == DEVICE && !Attrs && !S.Lock && !S.Token);
     CHECK(Config->PassiveHandling && Config->WaitLock == NULL && Owner.Lock == LOCK &&
@@ -744,6 +919,7 @@ NTSTATUS WdfDmaEnablerCreate(WDFDEVICE Device, WDF_DMA_ENABLER_CONFIG *Config,
                              WDF_OBJECT_ATTRIBUTES *Attrs, WDFDMAENABLER *Enabler)
 {
     CHECK(Device == DEVICE && !Attrs && !S.Lock && S.Alignment == 8);
+    Observe();
     CHECK(Config->Profile == WdfDmaProfilePacket && Config->MaximumLength == VFF);
     CHECK(S.Enablers == S.EnablerDeletes);
     *Enabler = NULL;
@@ -821,7 +997,7 @@ PWDFDEVICE_INIT WdfPdoInitAllocate(WDFDEVICE Parent)
 
 NTSTATUS WdfPdoInitAssignDeviceID(PWDFDEVICE_INIT Init, PUNICODE_STRING Id)
 {
-    static const WCHAR Expected[] = L"T70BTHX\\HCI";
+    static const WCHAR Expected[] = L"MTKBTHX\\HCI";
     CHECK(Init == PDO_INIT && MatchesUnicode(Id, Expected, sizeof(Expected)-sizeof(WCHAR)));
     ++S.PdoIds;
     return STATUS_SUCCESS;
@@ -829,7 +1005,7 @@ NTSTATUS WdfPdoInitAssignDeviceID(PWDFDEVICE_INIT Init, PUNICODE_STRING Id)
 
 NTSTATUS WdfPdoInitAddHardwareID(PWDFDEVICE_INIT Init, PUNICODE_STRING Id)
 {
-    static const WCHAR Expected[] = L"T70BTHX\\HCI";
+    static const WCHAR Expected[] = L"MTKBTHX\\HCI";
     CHECK(Init == PDO_INIT && MatchesUnicode(Id, Expected, sizeof(Expected)-sizeof(WCHAR)));
     ++S.PdoIds;
     return STATUS_SUCCESS;
@@ -846,6 +1022,14 @@ NTSTATUS WdfPdoInitAddCompatibleID(PWDFDEVICE_INIT Init, PUNICODE_STRING Id)
 NTSTATUS WdfPdoInitAssignInstanceID(PWDFDEVICE_INIT Init, PUNICODE_STRING Id)
 {
     static const WCHAR Expected[] = L"0";
+    CHECK(Init == PDO_INIT && MatchesUnicode(Id, Expected, sizeof(Expected)-sizeof(WCHAR)));
+    ++S.PdoIds;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfPdoInitAssignContainerID(PWDFDEVICE_INIT Init, PUNICODE_STRING Id)
+{
+    static const WCHAR Expected[] = L"{00000000-0000-0000-ffff-ffffffffffff}";
     CHECK(Init == PDO_INIT && MatchesUnicode(Id, Expected, sizeof(Expected)-sizeof(WCHAR)));
     ++S.PdoIds;
     return STATUS_SUCCESS;
@@ -1009,9 +1193,142 @@ NTSTATUS WdfDriverCreate(PDRIVER_OBJECT Driver, PUNICODE_STRING Path, WDF_OBJECT
     return S.DriverStatus;
 }
 
+UCHAR KeGetCurrentIrql(VOID) { return TestIrql; }
+ULONG DbgPrintEx(ULONG Component, ULONG Level, const char *Format, ...)
+{
+    (void)Component; (void)Level; (void)Format;
+    return 0;
+}
+
+NTSTATUS BCryptGenRandom(PVOID Handle, PUCHAR Buffer, ULONG Size, ULONG Flags)
+{
+    CHECK(!Handle && Size == MTK_BT_ADDRESS_BYTES && Flags == BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    for (ULONG I = 0; I < Size; ++I) Buffer[I] = (UCHAR)(0x21 + I);
+    ++S.RandomCalls;
+    return STATUS_SUCCESS;
+}
+
+static int NameIs(const UNICODE_STRING *Name, const wchar_t *Text)
+{
+    return Name && Name->Length == wcslen(Text) * sizeof(wchar_t) && !memcmp(Name->Buffer, Text, Name->Length);
+}
+
+NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT Pdo, ULONG Type, ULONG Access, HANDLE *Key)
+{
+    CHECK(Pdo == PDO && Type == PLUGPLAY_REGKEY_DEVICE && Key && !TestIrql);
+    CHECK(Access == KEY_QUERY_VALUE || Access == KEY_SET_VALUE ||
+          Access == (KEY_QUERY_VALUE | KEY_SET_VALUE));
+    if (KeyFail) return STATUS_INSUFFICIENT_RESOURCES;
+    ++Reg.Opens;
+    *Key = KEY;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ZwClose(HANDLE Key)
+{
+    CHECK(Key == KEY && Reg.Closes < Reg.Opens);
+    ++Reg.Closes;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ZwQueryValueKey(HANDLE Key, UNICODE_STRING *Name, KEY_VALUE_INFORMATION_CLASS Class,
+                         PVOID Output, ULONG Length, ULONG *Result)
+{
+    if (NameIs(Name, L"BdAddr")) {
+        CHECK(Key == KEY && Class == KeyValuePartialInformation && Output && Result);
+        if (!S.BdStored) return STATUS_OBJECT_NAME_NOT_FOUND;
+        KEY_VALUE_PARTIAL_INFORMATION *Address = Output;
+        CHECK(Length >= FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(S.BdAddress));
+        Address->Type = REG_BINARY;
+        Address->DataLength = sizeof(S.BdAddress);
+        memcpy(Address->Data, S.BdAddress, sizeof(S.BdAddress));
+        *Result = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(S.BdAddress);
+        return STATUS_SUCCESS;
+    }
+    CHECK(Key == KEY && NameIs(Name, L"MtkBtifAttempt") && Class == KeyValuePartialInformation);
+    CHECK(Output && Result && Length == sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG));
+    if (!Reg.Present) return STATUS_OBJECT_NAME_NOT_FOUND;
+    KEY_VALUE_PARTIAL_INFORMATION *Info = Output;
+    Info->TitleIndex = 0;
+    Info->Type = Reg.Type;
+    Info->DataLength = Reg.Length;
+    memcpy(Info->Data, &Reg.Marker, sizeof(ULONG));
+    *Result = Length;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ZwSetValueKey(HANDLE Key, UNICODE_STRING *Name, ULONG TitleIndex, ULONG Type, PVOID Data, ULONG Size)
+{
+    static const wchar_t *const Record[] = {L"MtkBtifStage", L"MtkBtifStatus", L"MtkBtifDetail"};
+    if (NameIs(Name, L"MtkBtifVendorDiag")) {
+        CHECK(Key == KEY && !TitleIndex && Type == REG_BINARY && Data && Size == sizeof(S.VendorDiag));
+        memcpy(&S.VendorDiag, Data, Size);
+        return STATUS_SUCCESS;
+    }
+    if (NameIs(Name, L"BdAddr")) {
+        CHECK(Key == KEY && !TitleIndex && Type == REG_BINARY && Data && Size == sizeof(S.BdAddress));
+        memcpy(S.BdAddress, Data, Size);
+        S.BdStored = TRUE;
+        return STATUS_SUCCESS;
+    }
+    CHECK(Key == KEY && !TitleIndex && Type == REG_DWORD && Data && Size == sizeof(ULONG));
+    if (SetFail) return STATUS_INSUFFICIENT_RESOURCES;
+    ++Reg.Writes;
+    if (NameIs(Name, L"MtkBtifAttempt")) {
+        Reg.Present = TRUE;
+        Reg.Type = REG_DWORD;
+        Reg.Length = sizeof(ULONG);
+        memcpy(&Reg.Marker, Data, sizeof(ULONG));
+        return STATUS_SUCCESS;
+    }
+    for (unsigned Index = 0; Index < RTL_NUMBER_OF(Record); ++Index) {
+        if (NameIs(Name, Record[Index])) {
+            memcpy(&Reg.Record[Index], Data, sizeof(ULONG));
+            Reg.Recorded = TRUE;
+            return STATUS_SUCCESS;
+        }
+    }
+    CHECK(0);
+    return STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS ZwDeleteValueKey(HANDLE Key, UNICODE_STRING *Name)
+{
+    CHECK(Key == KEY && NameIs(Name, L"MtkBtifAttempt"));
+    if (!Reg.Present) return STATUS_OBJECT_NAME_NOT_FOUND;
+    Reg.Present = FALSE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ZwFlushKey(HANDLE Key)
+{
+    CHECK(Key == KEY);
+    ++Reg.Flushes;
+    Reg.DurablePresent = Reg.Present;
+    Reg.DurableMarker = Reg.Marker;
+    if (CrashAt && !Crashed && Reg.DurablePresent && Reg.DurableMarker == CrashAt) {
+        Crashed = TRUE;
+        CrashImage = Reg;
+    }
+    return STATUS_SUCCESS;
+}
+
+static void Recorded(ULONG Stage, NTSTATUS Status, ULONG Detail)
+{
+    CHECK(Reg.Recorded && Reg.Record[0] == Stage && Reg.Record[1] == (ULONG)Status && Reg.Record[2] == Detail);
+}
+
+/* No attempt is open and no marker is left behind. */
+static void NoMarker(void)
+{
+    CHECK(!Owner.Attempt && !Reg.Present && !Reg.DurablePresent && Reg.Opens == Reg.Closes);
+}
+
 static void Fresh(void)
 {
     CHECK(!S.Ref && !S.PdoRef && !S.Lock && !S.Token);
+    memset(&Reg, 0, sizeof(Reg));
+    KeyFail = SetFail = FALSE;
     memset(&Owner, 0, sizeof(Owner));
     memset(&S, 0, sizeof(S));
     memset(&TestPeer, 0, sizeof(TestPeer)); TestPeerStarted = FALSE;
@@ -1042,7 +1359,7 @@ static void Fresh(void)
     CHECK(Owner.BthxChild == CHILD && Owner.ParentQueue == PARENT_QUEUE);
     CHECK(Owner.ReadEventQueue == (WDFQUEUE)(uintptr_t)12 &&
           Owner.ReadAclQueue == (WDFQUEUE)(uintptr_t)13 && Owner.WriteQueue == (WDFQUEUE)(uintptr_t)14);
-    CHECK(S.PdoAllocations == 1 && S.PdoIds == 4 && S.QueueCreates == 5 && S.ChildAdds == 1);
+    CHECK(S.PdoAllocations == 1 && S.PdoIds == 5 && S.QueueCreates == 5 && S.ChildAdds == 1);
     BtifChildIoctl(CHILD_QUEUE, (WDFREQUEST)(uintptr_t)11, 0, 0, IOCTL_BTHX_GET_VERSION);
     CHECK(S.ForwardRequests == 1 && S.Completions == 0);
     BtifChildIoctl(CHILD_QUEUE, (WDFREQUEST)(uintptr_t)11, 0, 0, 0);
@@ -1109,7 +1426,7 @@ static void TestHciOwnerQueues(void)
     CHECK(MtkStpFullInit(&Peer, NULL, WritePeer) == MtkStpOk);
     Peer.TxNext = Owner.Mode.Link.RxNext;
     Peer.RxNext = Owner.Mode.Link.TxNext;
-    CHECK(MtkStpFullTransmit(&Peer, T70_BT_STP_CHANNEL, Event, sizeof(Event), S.NowMs) == MtkStpOk);
+    CHECK(MtkStpFullTransmit(&Peer, MTK_BT_STP_CHANNEL, Event, sizeof(Event), S.NowMs) == MtkStpOk);
     unsigned Acks = S.Acks;
     // The RX VFF threshold line delivers the event; GSIV222 stays quiet.
     CHECK(!Asserted(0) && Asserted(2) && Interrupt());
@@ -1155,7 +1472,7 @@ static void TestHciOwnerQueues(void)
     // frame into the TX VFF (an 8-byte burst plus a flushed 2-byte tail) and
     // completed the write from the write queue.
     CHECK(S.PendingRequests[2] == NULL && S.DataFrames == 1 &&
-          S.DataChannel == T70_BT_STP_CHANNEL && S.DataPayloadBytes == 4 && S.Flushes == Flushes + 1);
+          S.DataChannel == MTK_BT_STP_CHANNEL && S.DataPayloadBytes == 4 && S.Flushes == Flushes + 1);
     CHECK(S.Completions == Completed + 1 && S.CompletionStatuses[Completed] == STATUS_SUCCESS);
     CHECK(S.CompletionInfo[Completed] == sizeof(BytesWritten) && BytesWritten == 3);
     CHECK(S.CancelMarks == 0U && S.CancelUnmarks == 0U);
@@ -1184,7 +1501,13 @@ static void TestQueueCancellation(void)
 }
 
 static NTSTATUS Prepare(void) { return BtifPrepare(DEVICE, &Lists[0], &Lists[1]); }
-static NTSTATUS Start(void) { TestPeerStarted = FALSE; return BtifD0Entry(DEVICE, WdfPowerDeviceD3); }
+static NTSTATUS Start(void)
+{
+    TestPeerStarted = FALSE;
+    NTSTATUS Status = BtifD0Entry(DEVICE, WdfPowerDeviceD3);
+    // KMDF connects the interrupts, then reports them enabled.
+    return Status == STATUS_SUCCESS ? BtifD0EntryPostInterruptsEnabled(DEVICE, WdfPowerDeviceD3) : Status;
+}
 static NTSTATUS Stop(void) { return BtifD0Exit(DEVICE, WdfPowerDeviceD3); }
 
 static void Release(void)
@@ -1196,6 +1519,8 @@ static void Release(void)
 static void Rejected(void)
 {
     CHECK(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR && !S.Maps && !S.Unmaps && !Owner.Prepared);
+    Recorded(MtkBtifStageResources, STATUS_DEVICE_CONFIGURATION_ERROR, Lists[0].Count);
+    NoMarker();
 }
 
 static BOOLEAN Isr(unsigned Index)
@@ -1242,6 +1567,7 @@ static void TestResources(void)
         Fresh();
         S.FailMap = I;
         CHECK(Prepare() == STATUS_INSUFFICIENT_RESOURCES && S.Maps == I && S.Unmaps == I - 1);
+        Recorded(MtkBtifStageResources, STATUS_INSUFFICIENT_RESOURCES, 6);
         Release();
         CHECK(!S.Reads && !S.Writes && !S.Opens && !S.Enablers);
     }
@@ -1269,6 +1595,7 @@ static void TestResources(void)
     }
     Fresh();
     CHECK(BtifPrepare(DEVICE, NULL, &Lists[1]) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    Recorded(MtkBtifStageResources, STATUS_DEVICE_CONFIGURATION_ERROR, 0);
     CHECK(BtifPrepare(DEVICE, &Lists[0], NULL) == STATUS_DEVICE_CONFIGURATION_ERROR);
 }
 
@@ -1276,8 +1603,11 @@ static void TestProviderFailures(void)
 {
     Fresh();
     CHECK(Start() == STATUS_DEVICE_NOT_READY && !S.Reads);
+    Recorded(MtkBtifStageLease, STATUS_DEVICE_NOT_READY, 0);
+    NoMarker();
     S.Paths = 0;
     CHECK(Prepare() == STATUS_DEVICE_NOT_READY && !S.Interrupts && !S.Opens && !S.Enablers);
+    Recorded(MtkBtifStageProvider, STATUS_DEVICE_NOT_READY, 0);
     Release();
     CHECK(S.Unmaps == 3);
     Fresh();
@@ -1296,6 +1626,7 @@ static void TestProviderFailures(void)
     Fresh();
     S.IrqStatus = STATUS_INSUFFICIENT_RESOURCES;
     CHECK(Prepare() == S.IrqStatus && S.Interrupts == 1 && !S.Reads && !S.Writes && !S.Enablers);
+    Recorded(MtkBtifStageInterrupts, STATUS_INSUFFICIENT_RESOURCES, 222);
     Release();
     CHECK(S.Unmaps == 3 && S.Deletes == 1);
     // The RX DMA line (resource 5) failing to connect fails before DMA memory.
@@ -1303,6 +1634,7 @@ static void TestProviderFailures(void)
     S.IrqStatus = STATUS_INSUFFICIENT_RESOURCES;
     S.IrqFailAt = 3;
     CHECK(Prepare() == S.IrqStatus && S.Interrupts == 3 && !S.Reads && !S.Writes && !S.Enablers);
+    Recorded(MtkBtifStageInterrupts, STATUS_INSUFFICIENT_RESOURCES, 217);
     Release();
     CHECK(S.Unmaps == 3 && S.Deletes == 1);
 }
@@ -1315,6 +1647,8 @@ static void TestDmaResources(void)
     S.EnablerStatus = STATUS_INSUFFICIENT_RESOURCES;
     CHECK(Prepare() == STATUS_INSUFFICIENT_RESOURCES && S.Interrupts == 3 && !S.Enablers &&
           !Owner.DmaEnabler && !Owner.Prepared);
+    Recorded(MtkBtifStageDma, STATUS_INSUFFICIENT_RESOURCES, 0);
+    NoMarker();
     Release();
     CHECK(!S.Reads && !S.Writes && S.Unmaps == 3);
     for (unsigned Fail = 1; Fail <= 2; ++Fail) {
@@ -1404,12 +1738,16 @@ static void TestInterrupt(void)
     for (unsigned Line = 0; Line < 3; ++Line) CHECK(!Isr(Line) && !S.Reads);
     S.AcquireStatus = STATUS_DEVICE_BUSY;
     CHECK(Start() == S.AcquireStatus && !S.Token && !S.Access && !S.Reads);
+    Recorded(MtkBtifStageLease, STATUS_DEVICE_BUSY, 0);
+    NoMarker();
     S.AcquireStatus = STATUS_SUCCESS;
     S.DelayAck = 1;
     S.LogOn = 1;
     NTSTATUS Started = Start();
     S.LogOn = 0;
     CHECK(Started == STATUS_SUCCESS && S.Token && Owner.Fifo.Running && Owner.Dma.Running);
+    Recorded(MtkBtifStageStarted, STATUS_SUCCESS, 1);
+    NoMarker();
     CheckStartSequence();
     // DMA owns the data path: the controller IER is masked in hardware, the
     // core's RX enable and the TX enables of its queued writes live in the
@@ -1513,11 +1851,15 @@ static void TestFaults(void)
     CHECK(Prepare() == STATUS_SUCCESS);
     S.Regs[1][2] = 1;
     CHECK(Start() == STATUS_DEVICE_BUSY && !S.Writes && !S.Quiesced && S.Releases == 1 && !S.Token);
+    Recorded(MtkBtifStageFifo, STATUS_DEVICE_BUSY, 0);
+    NoMarker();
     Release();
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS);
     S.RejectStartWrite = 1;
     CHECK(Start() == STATUS_IO_DEVICE_ERROR && !Owner.Fifo.Owned && S.Quiesced == 1 && S.Releases == 1);
+    Recorded(MtkBtifStageFifo, STATUS_IO_DEVICE_ERROR, 0);
+    NoMarker();
     CHECK(!Owner.Dma.Live && !REG(1, R_ADDR));
     CHECK(Start() == STATUS_SUCCESS && Stop() == STATUS_SUCCESS);
     Release();
@@ -1702,6 +2044,149 @@ static void TestDmaChannels(void)
     CHECK(S.EnablerDeletes == 1);
 }
 
+static void FireAckTimer(void)
+{
+    CHECK(TimerDue != 0 && TimerDue >= S.NowMs);
+    S.NowMs = TimerDue;
+    TimerDue = 0;
+    BtifRetryTimeout(TIMER);
+}
+
+static void RunRadioWork(void)
+{
+    CHECK(S.RadioWake);
+    S.RadioWake(S.RadioWakeContext);
+    FireAckTimer();
+    Settle();
+}
+
+static void TestSharedRadio(void)
+{
+    Fresh();
+    S.VendorAdie = 0x6635U;
+    S.RadioCaps = (1U << MTK_CONN_RADIO_FM) | (1U << MTK_CONN_RADIO_GPS);
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS && S.Channels.Online);
+    Settle();
+    char FmFile, GpsFile;
+    MTK_CONN_RADIO_HANDLE Fm, Gps;
+    uint64_t FmTicket, GpsTicket;
+    CHECK(MtkRadioBeginOpen(&S.Channels, &FmFile, 1, &Fm, &FmTicket) == MtkRadioPending);
+    CHECK(MtkRadioBeginOpen(&S.Channels, &GpsFile, 2, &Gps, &GpsTicket) == MtkRadioPending);
+    RunRadioWork();
+    CHECK(MtkRadioGetResult(&S.Channels, &FmFile, &Fm, FmTicket) == MtkRadioOk);
+    CHECK(MtkRadioGetResult(&S.Channels, &GpsFile, &Gps, GpsTicket) == MtkRadioOk);
+    CHECK(S.ClientControlFrames == 2 && !Owner.SharedTicket);
+
+    const UCHAR Payload[] = {0x1a, 0x2b, 0x3c};
+    CHECK(MtkRadioBeginWrite(&S.Channels, &GpsFile, &Gps, Payload, sizeof(Payload), &GpsTicket) == MtkRadioPending);
+    CHECK(MtkRadioBeginWrite(&S.Channels, &FmFile, &Fm, Payload, sizeof(Payload), &FmTicket) == MtkRadioPending);
+    S.RadioWake(S.RadioWakeContext);
+    FireAckTimer();
+    CHECK(Owner.Mode.Link.TxLength && S.ClientDataFrames == 1);
+    ULONG First = S.SharedTxCount - 1;
+    ULONG Written = 0;
+    WriteCommand((WDFREQUEST)(uintptr_t)657, &Written);
+    Settle();
+    CHECK(Written == 3 && S.DataFrames == 1 && S.ClientDataFrames == 2);
+    CHECK(S.SharedTxChannels[First] == 1 && S.SharedTxChannels[First + 1] == 0 &&
+          S.SharedTxChannels[First + 2] == 2);
+    CHECK(MtkRadioGetResult(&S.Channels, &GpsFile, &Gps, GpsTicket) == MtkRadioOk &&
+          MtkRadioGetResult(&S.Channels, &FmFile, &Fm, FmTicket) == MtkRadioOk);
+    CHECK(MtkStpFullTransmit(&TestPeer, 1, Payload, sizeof(Payload), S.NowMs) == MtkStpOk);
+    Settle();
+    UCHAR Out[sizeof(Payload)];
+    size_t Bytes;
+    CHECK(MtkRadioRead(&S.Channels, &FmFile, &Fm, Out, sizeof(Out), &Bytes) == MtkRadioOk &&
+          Bytes == sizeof(Out) && !memcmp(Out, Payload, Bytes));
+    CHECK(MtkRadioRead(&S.Channels, &GpsFile, &Gps, Out, sizeof(Out), &Bytes) == MtkRadioPending);
+
+    S.SilentSharedControl = TRUE;
+    CHECK(MtkRadioBeginClose(&S.Channels, &FmFile, &Fm, &FmTicket) == MtkRadioPending);
+    RunRadioWork();
+    CHECK(Owner.SharedTicket && !Owner.Mode.Link.TxLength && !Owner.Faulted);
+    FireAckTimer();
+    CHECK(!Owner.SharedTicket && Owner.SharedUncertain && !Owner.Faulted && !S.Channels.Online);
+    CHECK(MtkRadioGetResult(&S.Channels, &FmFile, &Fm, FmTicket) == MtkRadioReset);
+
+    Written = 0;
+    WriteCommand((WDFREQUEST)(uintptr_t)658, &Written);
+    CHECK(Written == 3 && S.DataFrames == 2 && !Owner.Faulted);
+    Settle();
+    CHECK(Stop() == STATUS_IO_DEVICE_ERROR && !S.RadioWake);
+    Release();
+}
+
+static void TestVendorStart(void)
+{
+    for (unsigned Variant = 0; Variant < 5; ++Variant) {
+        Fresh();
+        S.VendorAdie = Variant == 0 ? 0x6631U : 0x6635U;
+        if (Variant == 1) {
+            const UCHAR Existing[] = {2, 3, 4, 5, 6, 7};
+            memcpy(S.BdAddress, Existing, sizeof(Existing));
+            S.BdStored = TRUE;
+        }
+        if (Variant == 2 || Variant == 3) S.RejectVendor = 0xfc79;
+        S.VendorCommandStatus = Variant == 3;
+        if (Variant == 4) S.SilentVendor = 0xfc79;
+        CHECK(Prepare() == STATUS_SUCCESS);
+        if (Variant == 4) {
+            CHECK(Start() == STATUS_IO_TIMEOUT && S.VendorCommands == 2 && !Owner.VendorReady);
+            Recorded(MtkBtifStageVendor, STATUS_IO_TIMEOUT, 0xfc790000U);
+            CHECK(S.VendorDiag.Result == MtkBtVendorTimeout && S.VendorDiag.Completed == 1);
+        } else if (Variant >= 2) {
+            CHECK(Start() == STATUS_DEVICE_DATA_ERROR && S.VendorCommands == 2 && !Owner.VendorReady);
+            Recorded(MtkBtifStageVendor, STATUS_DEVICE_DATA_ERROR, 0xfc790001U);
+            CHECK(S.VendorDiag.Result == MtkBtVendorRejected && S.VendorDiag.Completed == 1);
+        } else {
+            CHECK(Start() == STATUS_SUCCESS && Owner.VendorReady && S.VendorCommands == 6);
+            CHECK(S.BdStored && MtkBtAddressValid(S.BdAddress) && S.RandomCalls == (Variant == 0));
+            CHECK(S.VendorDiag.Completed == 6 && S.VendorDiag.Adie == S.VendorAdie);
+            CHECK(S.VendorDiag.AddressSource == (Variant == 0 ? MtkBtAddressGenerated : MtkBtAddressStored));
+            Settle();
+            ULONGLONG Session = Owner.VendorSession;
+            CHECK(Stop() == STATUS_SUCCESS && !Owner.VendorReady);
+            CHECK(Start() == STATUS_SUCCESS && Owner.VendorSession == Session && S.VendorCommands == 6);
+            Settle();
+            CHECK(Stop() == STATUS_SUCCESS);
+        }
+        Release();
+    }
+}
+
+static void TestQuietPeer(void)
+{
+    ULONG Written = 0;
+    Fresh();
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
+    Settle();
+    WriteCommand((WDFREQUEST)(uintptr_t)630, &Written);
+    CHECK(Written == 3 && Owner.Mode.Link.TxLength && TimerDue);
+    unsigned Frames = S.DataFrames;
+    FireAckTimer();
+    CHECK(S.DataFrames == Frames + 1 && TimerDue && !Owner.Faulted);
+    AckLink();
+    CHECK(!Owner.Mode.Link.TxLength);
+    unsigned Access = S.Access;
+    FireAckTimer();
+    CHECK(!TimerDue && S.Access == Access && !Owner.Faulted);
+    CHECK(Stop() == STATUS_SUCCESS);
+    Release();
+
+    Fresh();
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
+    Settle();
+    WriteCommand((WDFREQUEST)(uintptr_t)631, &Written);
+    for (unsigned Retry = 0; Retry < MTK_STP_FULL_RETRIES + 1U; ++Retry)
+        FireAckTimer();
+    CHECK(Owner.Faulted && S.Failed == 1 && !TimerDue);
+    CHECK(Stop() == STATUS_IO_DEVICE_ERROR);
+    Release();
+    Access = S.Access;
+    BtifRetryTimeout(TIMER);
+    CHECK(S.Access == Access && !TimerDue);
+}
+
 static void TestDmaRepeats(void)
 {
     ULONG Written = 0;
@@ -1772,7 +2257,7 @@ static void TestBackpressure(void)
     Peer.TxNext = Owner.Mode.Link.RxNext;
     Peer.RxNext = Owner.Mode.Link.TxNext;
     for (unsigned Index = 0; Index < Events; ++Index) {
-        CHECK(MtkStpFullTransmit(&Peer, T70_BT_STP_CHANNEL, Event, sizeof(Event), S.NowMs) == MtkStpOk);
+        CHECK(MtkStpFullTransmit(&Peer, MTK_BT_STP_CHANNEL, Event, sizeof(Event), S.NowMs) == MtkStpOk);
         // The driver's link ACKs reach the harness, not this peer: release its window.
         Peer.TxLength = 0;
         Peer.TxNext = (Peer.TxNext + 1U) & 7U;
@@ -1811,6 +2296,9 @@ static void TestModeFailure(void)
     Fresh();
     S.Silent = 1;
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_IO_TIMEOUT);
+    Recorded(MtkBtifStageMode, STATUS_IO_TIMEOUT, BtifModeDetail(&Owner));
+    CHECK(Reg.Record[2] >> 24 == MtkWmtModeQueryMandatory);
+    NoMarker();
     CHECK(S.TxFrames == 1 && S.NowMs == MTK_WMT_MODE_TIMEOUT_MS && Owner.Faulted);
     CHECK(!S.Token && !Owner.ModeSession && S.Releases == 1 && !S.Quiesced && !S.Regs[0][1] && Halted());
     for (unsigned Line = 0; Line < 3; ++Line) CHECK(!Isr(Line));
@@ -1821,12 +2309,17 @@ static void TestModeFailure(void)
     Fresh();
     S.RejectMode = 1;
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_DATA_ERROR);
+    Recorded(MtkBtifStageMode, STATUS_DATA_ERROR, BtifModeDetail(&Owner));
+    CHECK(Reg.Record[2] >> 24 == MtkWmtModeSetFull && (Reg.Record[2] & 0xffffU));
+    NoMarker();
     CHECK(S.TxFrames == 2 && !Owner.ModeSession && !S.Quiesced && S.Releases == 1 && Halted());
     Release();
 
     Fresh();
     S.RemoveDuringWait = 1;
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_DEVICE_REMOVED);
+    Recorded(MtkBtifStageMode, STATUS_DEVICE_REMOVED, BtifModeDetail(&Owner));
+    NoMarker();
     // The first WMT frame left through DMA in the first pass, before the wait.
     CHECK(S.TxFrames == 1 && !Owner.ModeSession && !S.Token && !S.Quiesced && S.Releases == 1);
     CHECK(Halted());
@@ -1863,6 +2356,153 @@ static void TestRemoval(void)
     }
 }
 
+/* Distinct durable markers seen by the steps of a full start, in order. */
+static const ULONG FullStart[] = {
+    0x102,  // map the BTIF, APDMA TX and RX windows
+    0x103,  // open the WCN0 BTIF interface
+    0x104,  // GSIV 222/216/217 interrupts
+    0x105,  // DMA enabler and VFF buffers
+    0x106,  // WCN0 lease
+    0x107,  // BTIF and APDMA start
+    0x108,  // WCN0 session claim
+    0x109,  // WMT mode handshake
+    0x10b   // WMT BT function-on (HCI open has no hardware step)
+};
+
+/* A surviving marker refuses PrepareHardware before any mapping or provider. */
+static void Refused(ULONG Detail)
+{
+    unsigned Writes = Reg.Writes, Flushes = Reg.Flushes;
+    ULONG Marker = Reg.Marker;
+    CHECK(Prepare() == STATUS_DEVICE_NOT_READY);
+    CHECK(!S.Maps && !S.Opens && !S.Interrupts && !S.Enablers && !S.Acquires && !S.Ref);
+    CHECK(!Owner.Prepared && !Owner.Mapping[0] && !Owner.Target && !Owner.Attempt);
+    Recorded(MtkBtifStageInterrupted, STATUS_DEVICE_NOT_READY, Detail);
+    // Only the record is written; the marker stays until it is deleted.
+    CHECK(Reg.Writes == Writes + 3 && Reg.Flushes == Flushes);
+    CHECK(Reg.Present && Reg.Marker == Marker && Reg.Opens == Reg.Closes);
+    Release();
+}
+
+static void StartStop(void)
+{
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS && Owner.RadioReady);
+    Recorded(MtkBtifStageStarted, STATUS_SUCCESS, 1);
+    NoMarker();
+    CHECK(Stop() == STATUS_SUCCESS);
+    Release();
+    NoMarker();
+}
+
+static void TestStartAttempt(void)
+{
+    // The marker is written and flushed before every stage, and deleted when
+    // each attempt (PrepareHardware, power-up) returns.
+    Fresh();
+    Track = TRUE;
+    SeenCount = 0;
+    CHECK(Prepare() == STATUS_SUCCESS);
+    NoMarker();
+    CHECK(Reg.Flushes == 4 + 1);
+    CHECK(Start() == STATUS_SUCCESS && Owner.RadioReady);
+    Track = FALSE;
+    NoMarker();
+    CHECK(SeenCount == RTL_NUMBER_OF(FullStart) && !memcmp(Seen, FullStart, sizeof(FullStart)));
+    CHECK(Reg.Flushes == 4 + 1 + 7 + 1);
+    Recorded(MtkBtifStageStarted, STATUS_SUCCESS, 1);
+    // Leaving D0 after a completed start writes nothing. A power-up on the
+    // same MCU session skips the mode handshake.
+    unsigned Writes = Reg.Writes;
+    CHECK(Stop() == STATUS_SUCCESS && Reg.Writes == Writes);
+    CHECK(Start() == STATUS_SUCCESS && Owner.RadioReady);
+    Recorded(MtkBtifStageStarted, STATUS_SUCCESS, 0);
+    NoMarker();
+    CHECK(Reg.Flushes == 4 + 1 + 7 + 1 + 6 + 1);
+    CHECK(Stop() == STATUS_SUCCESS);
+    Release();
+
+    // A peer that never answers WMT BT function-on fails the STP link: the
+    // radio stage and the still-pending request are recorded.
+    Fresh();
+    S.RadioSilent = 1;
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_IO_DEVICE_ERROR && Owner.Faulted);
+    Recorded(MtkBtifStageRadio, STATUS_IO_DEVICE_ERROR, BtifRadioDetail(&Owner));
+    CHECK((Reg.Record[2] & (1UL << 16)) && !(Reg.Record[2] & (1UL << 18)) && !(Reg.Record[2] & (1UL << 19)));
+    NoMarker();
+    CHECK(Stop() == STATUS_SUCCESS);
+    Release();
+
+    // KMDF could not connect the interrupts: D0Exit ends the attempt.
+    Fresh();
+    CHECK(Prepare() == STATUS_SUCCESS && BtifD0Entry(DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(Owner.Attempt && Durable() == (0x100U | MtkBtifStageConnect));
+    CHECK(BtifD0Exit(DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    Recorded(MtkBtifStageConnect, STATUS_REQUEST_ABORTED, WdfPowerDeviceD3Final);
+    NoMarker();
+    Release();
+
+    // A reset inside any stage leaves that stage's marker. The next start is
+    // refused, every time, until the marker is deleted.
+    for (ULONG Stage = MtkBtifStageResources; Stage <= MtkBtifStageConnect; ++Stage) {
+        Fresh();
+        CrashAt = 0x100U | Stage;
+        CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS && Stop() == STATUS_SUCCESS);
+        Release();
+        CHECK(Crashed);
+        Fresh();
+        Reg.Present = Reg.DurablePresent = CrashImage.DurablePresent;
+        Reg.Marker = Reg.DurableMarker = CrashImage.DurableMarker;
+        Reg.Type = REG_DWORD;
+        Reg.Length = sizeof(ULONG);
+        CrashAt = 0;
+        Crashed = FALSE;
+        Refused(0x100U | Stage);
+        Refused(0x100U | Stage);
+        // reg delete ... /v MtkBtifAttempt
+        Reg.Present = Reg.DurablePresent = FALSE;
+        StartStop();
+    }
+
+    // A marker that is not one REG_DWORD refuses too. A zero DWORD does not.
+    Fresh();
+    Reg.Present = Reg.DurablePresent = TRUE;
+    Reg.Type = REG_SZ;
+    Reg.Length = sizeof(ULONG);
+    Reg.Marker = 0x109U;
+    Refused(MAXULONG);
+    Reg.Type = REG_DWORD;
+    Reg.Length = 2 * sizeof(ULONG);
+    Refused(MAXULONG);
+    Reg.Length = sizeof(ULONG);
+    Reg.Marker = 0;
+    StartStop();
+
+    // Registry failures never block a start.
+    Fresh();
+    KeyFail = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS && Owner.RadioReady);
+    CHECK(Stop() == STATUS_SUCCESS);
+    Release();
+    CHECK(!Reg.Writes && !Reg.Flushes && !Reg.Opens);
+    Fresh();
+    SetFail = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS && Owner.RadioReady);
+    CHECK(Stop() == STATUS_SUCCESS);
+    Release();
+    CHECK(!Reg.Writes && !Reg.Flushes && Reg.Opens && Reg.Opens == Reg.Closes);
+    SetFail = FALSE;
+    // Above PASSIVE_LEVEL the registry is never opened and nothing is refused.
+    unsigned Opens = Reg.Opens;
+    ULONG Previous = 1;
+    TestIrql = 2;
+    BtifAttemptStage(PDO, MtkBtifStageLease);
+    BtifAttemptEnd(PDO);
+    BtifRecordStart(PDO, MtkBtifStageLease, STATUS_IO_TIMEOUT, 0);
+    CHECK(BtifAttemptBegin(PDO, &Previous) == STATUS_SUCCESS && !Previous);
+    TestIrql = 0;
+    CHECK(Reg.Opens == Opens);
+}
+
 int main(void)
 {
     Fresh();
@@ -1881,6 +2521,7 @@ int main(void)
     CHECK(S.DeviceInitFrees == 1 && S.ChildAdds == 1);
     CHECK(Callbacks.EvtDevicePrepareHardware == BtifPrepare && Callbacks.EvtDeviceReleaseHardware == BtifRelease);
     CHECK(Callbacks.EvtDeviceD0Entry == BtifD0Entry && Callbacks.EvtDeviceD0Exit == BtifD0Exit);
+    CHECK(Callbacks.EvtDeviceD0EntryPostInterruptsEnabled == BtifD0EntryPostInterruptsEnabled);
     TestResources();
     TestProviderFailures();
     TestDmaResources();
@@ -1889,9 +2530,13 @@ int main(void)
     TestDmaTx();
     TestDmaChannels();
     TestDmaRepeats();
+    TestQuietPeer();
+    TestVendorStart();
+    TestSharedRadio();
     TestBackpressure();
     TestModeFailure();
     TestRemoval();
-    printf("BTIF owner: %u checks passed (PnP, WCN0 access, WMT mode/radio gate, APDMA TX/RX IRQs, teardown)\n", Checks);
+    TestStartAttempt();
+    printf("BTIF owner: %u checks passed (PnP, WCN0 access, WMT mode/radio gate, APDMA TX/RX IRQs, teardown, start attempt marker)\n", Checks);
     return 0;
 }

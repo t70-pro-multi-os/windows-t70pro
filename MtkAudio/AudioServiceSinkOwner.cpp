@@ -1,22 +1,58 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AudioServiceSinkOwner.h"
+#include <stdint.h>
 #include <string.h>
 namespace {
 constexpr LONG Closed=0x40000000,Paused=0x20000000,CountMask=0x1fffffff;
 constexpr ULONG Tag=0x53413754;
+// Validate the integer representation before forming a pointer to State.
+// The shared gate is nonpaged, LONG aligned, and pinned by the parent.
+bool ValidGateAddress(uintptr_t A){
+ return A>=0x10000u&&A<=UINTPTR_MAX-(sizeof(MTK_AUDIO_SERVICE_GATE)-1)&&
+        A%alignof(MTK_AUDIO_SERVICE_GATE)==0;
+}
 enum {New,Registered,Unregistered,Unknown,Finished,Failed};
 struct Lock {
- T70_AUDIO_SERVICE_SINK_OWNER *O;bool Held;
- explicit Lock(T70_AUDIO_SERVICE_SINK_OWNER *P):O(P),Held(InterlockedCompareExchange(&P->Busy,1,0)==0){}
+ MTK_AUDIO_SERVICE_SINK_OWNER *O;bool Held;
+ explicit Lock(MTK_AUDIO_SERVICE_SINK_OWNER *P):O(P),Held(InterlockedCompareExchange(&P->Busy,1,0)==0){}
  ~Lock(){if(Held)InterlockedCompareExchange(&O->Busy,0,1);}
 };
 class Sink final:public IServiceSink {
  volatile LONG Refs=1,Gate=0;
- PUNKNOWN Parent;PSERVICESINK Target;T70_AUDIO_SERVICE_GATE *Shared;
+ PUNKNOWN const Parent;PSERVICESINK const Target;
+ // Check a single snapshot against the registration. The offset is relative
+ // to the retained parent so it does not borrow a recyclable Member record.
+ volatile uintptr_t SharedAddress;
+ const uintptr_t GateOffset;
+ const bool Gated;
  static void *operator new(size_t,void *P)noexcept{return P;}
- Sink(PUNKNOWN P,PSERVICESINK T,T70_AUDIO_SERVICE_GATE *S):Parent(P),Target(T),Shared(S){P->AddRef();T->AddRef();}
+ Sink(PUNKNOWN P,PSERVICESINK T,MTK_AUDIO_SERVICE_GATE *S):Parent(P),Target(T),
+  SharedAddress((uintptr_t)S),GateOffset((uintptr_t)S-(uintptr_t)P),Gated(S!=nullptr){
+  P->AddRef();T->AddRef();
+ }
+ void Forward(){
+  const uintptr_t A=SharedAddress;
+  // Missing or replaced shared state must never select the ungated path.
+  if(A!=(uintptr_t)Parent+GateOffset)return;
+  if(!Gated){if(!A)Target->RequestService();return;}
+  if(!ValidGateAddress(A))return;
+  auto *const Bound=reinterpret_cast<MTK_AUDIO_SERVICE_GATE *>(A);
+  LONG S=InterlockedCompareExchange(&Bound->State,0,0);
+  for(;;){
+   if(S<0||(S&(Closed|Paused))||(S&CountMask)==CountMask){
+    InterlockedIncrement(&Bound->Suppressed);return;
+   }
+   LONG Old=InterlockedCompareExchange(&Bound->State,S+1,S);
+   if(Old==S)break;
+   S=Old;
+  }
+  Target->RequestService();
+  // Target can reenter RemoveMember. Pair every update with the same gate.
+  InterlockedDecrement(&Bound->State);
+  InterlockedIncrement(&Bound->Forwarded);
+ }
 public:
- static Sink *Create(PUNKNOWN P,PSERVICESINK T,T70_AUDIO_SERVICE_GATE *S){
+ static Sink *Create(PUNKNOWN P,PSERVICESINK T,MTK_AUDIO_SERVICE_GATE *S){
   void *M=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(Sink),Tag);
   return M?new(M) Sink(P,T,S):nullptr;
  }
@@ -38,16 +74,7 @@ public:
   for(;;){if(V<0||(V&Closed)||V==Closed-1)break;
    LONG Old=InterlockedCompareExchange(&Gate,V+1,V);if(Old==V){Entered=true;break;}V=Old;}
   if(Entered){
-   bool SharedEntered=!Shared;
-   if(Shared){
-    LONG S=InterlockedCompareExchange(&Shared->State,0,0);
-    for(;;){
-     if(S<0||(S&(Closed|Paused))||(S&CountMask)==CountMask)break;
-     LONG Old=InterlockedCompareExchange(&Shared->State,S+1,S);
-     if(Old==S){SharedEntered=true;break;}S=Old;
-    }
-   }
-   if(SharedEntered){Target->RequestService();if(Shared)InterlockedDecrement(&Shared->State);}
+   Forward();
    InterlockedDecrement(&Gate);
   }
   Release();
@@ -59,9 +86,10 @@ public:
  }
 };
 }
-NTSTATUS T70AudioServiceSinkOpen(T70_AUDIO_SERVICE_SINK_OWNER *O,PUNKNOWN P,
- PSERVICEGROUP G,PSERVICESINK T,T70_AUDIO_SERVICE_GATE *Shared){
+NTSTATUS MtkAudioServiceSinkOpen(MTK_AUDIO_SERVICE_SINK_OWNER *O,PUNKNOWN P,
+ PSERVICEGROUP G,PSERVICESINK T,MTK_AUDIO_SERVICE_GATE *Shared){
  if(!O||!P||!G||!T||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+ if(Shared&&!ValidGateAddress((uintptr_t)Shared))return STATUS_INVALID_PARAMETER;
  if(Shared&&(InterlockedCompareExchange(&Shared->State,0,0)&Closed))return STATUS_DEVICE_NOT_READY;
  Lock L(O);if(!L.Held)return STATUS_DEVICE_NOT_READY;
  if(O->State!=New||O->Group||O->Proxy)return STATUS_INVALID_DEVICE_STATE;
@@ -75,7 +103,7 @@ NTSTATUS T70AudioServiceSinkOpen(T70_AUDIO_SERVICE_SINK_OWNER *O,PUNKNOWN P,
  if(!S->Quiesce())return R; // early callback can outlive failed registration
  O->Group=nullptr;O->Proxy=nullptr;G->Release();S->Release();return R;
 }
-NTSTATUS T70AudioServiceSinkClose(T70_AUDIO_SERVICE_SINK_OWNER *O){
+NTSTATUS MtkAudioServiceSinkClose(MTK_AUDIO_SERVICE_SINK_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Lock L(O);if(!L.Held)return STATUS_DEVICE_NOT_READY;
  if(O->State==Finished)return STATUS_SUCCESS;
@@ -91,8 +119,8 @@ NTSTATUS T70AudioServiceSinkClose(T70_AUDIO_SERVICE_SINK_OWNER *O){
  G->Release();S->Release();return STATUS_SUCCESS;
 }
 
-static NTSTATUS SetSharedFlag(T70_AUDIO_SERVICE_GATE *G,LONG Flag){
- if(!G||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+static NTSTATUS SetSharedFlag(MTK_AUDIO_SERVICE_GATE *G,LONG Flag){
+ if(!ValidGateAddress((uintptr_t)G)||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  LONG S=InterlockedCompareExchange(&G->State,0,0);
  for(;;){
   if(S<0||((S&Closed)&&Flag!=Closed))return STATUS_DEVICE_NOT_READY;
@@ -100,10 +128,10 @@ static NTSTATUS SetSharedFlag(T70_AUDIO_SERVICE_GATE *G,LONG Flag){
  }
  return (InterlockedCompareExchange(&G->State,0,0)&CountMask)?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
 }
-NTSTATUS T70AudioServiceGatePause(T70_AUDIO_SERVICE_GATE *G){return SetSharedFlag(G,Paused);}
-NTSTATUS T70AudioServiceGateSeal(T70_AUDIO_SERVICE_GATE *G){return SetSharedFlag(G,Closed);}
-NTSTATUS T70AudioServiceGateResume(T70_AUDIO_SERVICE_GATE *G){
- if(!G||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+NTSTATUS MtkAudioServiceGatePause(MTK_AUDIO_SERVICE_GATE *G){return SetSharedFlag(G,Paused);}
+NTSTATUS MtkAudioServiceGateSeal(MTK_AUDIO_SERVICE_GATE *G){return SetSharedFlag(G,Closed);}
+NTSTATUS MtkAudioServiceGateResume(MTK_AUDIO_SERVICE_GATE *G){
+ if(!ValidGateAddress((uintptr_t)G)||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  LONG S=InterlockedCompareExchange(&G->State,0,0);
  for(;;){
   if(S<0||(S&Closed)||(S&CountMask))return STATUS_DEVICE_NOT_READY;

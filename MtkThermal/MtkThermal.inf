@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=11/26/2026,0.1.1.0
+DriverVer=12/12/2026,0.1.2.0
 CatalogFile=MtkThermal.cat
 PnpLockdown=1
 
@@ -12,6 +12,7 @@ PnpLockdown=1
 %Provider%=Models,NTarm64.10.0...26100
 [Models.NTarm64.10.0...26100]
 %Description%=Install,ACPI\HANA6794
+%SkinDescription%=Install,ACPI\HANA679C
 
 [DestinationDirs]
 DriverCopy=13
@@ -43,6 +44,7 @@ KmdfService=MtkThermal,Wdf
 KmdfLibraryVersion=1.33
 
 [Strings]
-Provider="T70Pro Port Project"
+Provider="MT6789 Port Project"
 Description="MediaTek MT6789 temperature sensors"
-Disk="T70Pro ARM64 temperature driver"
+SkinDescription="MediaTek MT6789 skin temperature sensor"
+Disk="MT6789 ARM64 temperature driver"

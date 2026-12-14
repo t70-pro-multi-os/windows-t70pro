@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVERT_FORMAT_H
-#define T70_WAVERT_FORMAT_H
+#ifndef MTK_WAVERT_FORMAT_H
+#define MTK_WAVERT_FORMAT_H
 #include "WavePrepare.h"
 /* Consume a retained, immutable KS render format after a real owner supplies
  * DMA geometry. NOT NewStream itself (NewStream precedes buffer allocation).
@@ -13,6 +13,6 @@
  * serialized lifetime; passing validates metadata, not MDL/cache/DMA ownership,
  * stream creation, endpoint support, pin assignment or hardware readiness.
  * Failure preserves Out, including alias/range failure. No retained pointers. */
-T70_WAVE_PREPARE_RESULT T70WaveRtPrepareBufferFormat(const void *KsFormat,size_t Bytes,
- uint64_t DmaBase,uint64_t BufferBytes,uint64_t PeriodBytes,T70_AFE_PREPARED *Out);
+MTK_WAVE_PREPARE_RESULT MtkWaveRtPrepareBufferFormat(const void *KsFormat,size_t Bytes,
+ uint64_t DmaBase,uint64_t BufferBytes,uint64_t PeriodBytes,MTK_AFE_PREPARED *Out);
 #endif

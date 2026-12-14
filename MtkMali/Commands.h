@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_COMMANDS_H
-#define T70_MALI_COMMANDS_H
+#ifndef MTK_MALI_COMMANDS_H
+#define MTK_MALI_COMMANDS_H
 #include "Execution.h"
 #define MALI_COMMAND_MAX_DMA (64u*1024u)
 #define MALI_COMMAND_MAX_JOBS 64u

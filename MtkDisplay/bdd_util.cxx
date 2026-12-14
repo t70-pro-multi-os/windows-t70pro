@@ -63,8 +63,12 @@ MapFrameBuffer(
         return STATUS_INVALID_PARAMETER;
     }
 
-    // Match the producer's UC mapping; never create a WC alias of that region.
-    *VirtualAddress = MmMapIoSpaceEx(PhysicalAddress,Length,PAGE_READWRITE | PAGE_NOCACHE);
+    // First try the firmware's ARM64 Normal non-cacheable memory attribute
+    // (PAGE_WRITECOMBINE). The PAGE_NOCACHE fallback uses Device memory and
+    // issues separate bus writes for individual stores.
+    *VirtualAddress = MmMapIoSpaceEx(PhysicalAddress,Length,PAGE_READWRITE | PAGE_WRITECOMBINE);
+    if (!*VirtualAddress)
+        *VirtualAddress = MmMapIoSpaceEx(PhysicalAddress,Length,PAGE_READWRITE | PAGE_NOCACHE);
     if (!*VirtualAddress) return STATUS_NO_MEMORY;
 
     return STATUS_SUCCESS;

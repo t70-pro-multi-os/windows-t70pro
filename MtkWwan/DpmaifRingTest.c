@@ -13,23 +13,23 @@ TestArithmetic (
   uint32_t Count = 0xaaaaU;
   uint32_t Next = 0xbbbbU;
 
-  CHECK(T70DpmaifRingReadable(8, 6, 2, &Count) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRingReadable(8, 6, 2, &Count) == MtkDpmaifRingSuccess);
   CHECK(Count == 4U);
-  CHECK(T70DpmaifRingWritable(8, 6, 2, &Count) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRingWritable(8, 6, 2, &Count) == MtkDpmaifRingSuccess);
   CHECK(Count == 3U);
-  CHECK(T70DpmaifRingAdvance(8, 7, 3, &Next) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRingAdvance(8, 7, 3, &Next) == MtkDpmaifRingSuccess);
   CHECK(Next == 2U);
   Count = 0xaaaaU;
-  CHECK(T70DpmaifRingReadable(1, 0, 0, &Count) == T70DpmaifRingInvalid);
+  CHECK(MtkDpmaifRingReadable(1, 0, 0, &Count) == MtkDpmaifRingInvalid);
   CHECK(Count == 0xaaaaU);
-  CHECK(T70DpmaifRingWritable(8, 8, 0, &Count) == T70DpmaifRingInvalid);
-  CHECK(T70DpmaifRingAdvance(8, 8, 1, &Next) == T70DpmaifRingInvalid);
+  CHECK(MtkDpmaifRingWritable(8, 8, 0, &Count) == MtkDpmaifRingInvalid);
+  CHECK(MtkDpmaifRingAdvance(8, 8, 1, &Next) == MtkDpmaifRingInvalid);
   CHECK(Next == 2U);
-  CHECK(T70DpmaifRingAdvance(8, 0, 9, &Next) == T70DpmaifRingInvalid);
+  CHECK(MtkDpmaifRingAdvance(8, 0, 9, &Next) == MtkDpmaifRingInvalid);
   CHECK(Next == 2U);
-  CHECK(T70DpmaifRingReadable(8, 0, 0, NULL) == T70DpmaifRingInvalid);
-  CHECK(T70DpmaifRingWritable(8, 0, 0, NULL) == T70DpmaifRingInvalid);
-  CHECK(T70DpmaifRingAdvance(8, 0, 0, NULL) == T70DpmaifRingInvalid);
+  CHECK(MtkDpmaifRingReadable(8, 0, 0, NULL) == MtkDpmaifRingInvalid);
+  CHECK(MtkDpmaifRingWritable(8, 0, 0, NULL) == MtkDpmaifRingInvalid);
+  CHECK(MtkDpmaifRingAdvance(8, 0, 0, NULL) == MtkDpmaifRingInvalid);
 }
 
 static void
@@ -37,46 +37,46 @@ TestRxRing (
   void
   )
 {
-  T70_DPMAIF_RX_RING Ring;
-  T70_DPMAIF_RX_RING Before;
+  MTK_DPMAIF_RX_RING Ring;
+  MTK_DPMAIF_RX_RING Before;
   uint32_t Available = 0xaaaaU;
   uint32_t Index = 0xbbbbU;
 
-  CHECK(T70DpmaifRxRingInitialize(&Ring, 1) == T70DpmaifRingInvalid);
-  CHECK(T70DpmaifRxRingInitialize(NULL, 8) == T70DpmaifRingInvalid);
-  CHECK(T70DpmaifRxRingInitialize(&Ring, 8) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRxRingInitialize(&Ring, 1) == MtkDpmaifRingInvalid);
+  CHECK(MtkDpmaifRxRingInitialize(NULL, 8) == MtkDpmaifRingInvalid);
+  CHECK(MtkDpmaifRxRingInitialize(&Ring, 8) == MtkDpmaifRingSuccess);
   CHECK(Ring.Capacity == 8U && Ring.HardwareWriteIndex == 0U &&
         Ring.ReadIndex == 0U && Ring.ReleaseIndex == 0U);
-  CHECK(T70DpmaifRxRingAvailable(&Ring, &Available) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRxRingAvailable(&Ring, &Available) == MtkDpmaifRingSuccess);
   CHECK(Available == 0U);
   Before = Ring;
-  CHECK(T70DpmaifRxRingObserveHardwareWrite(&Ring, 3, &Available) ==
-        T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRxRingObserveHardwareWrite(&Ring, 3, &Available) ==
+        MtkDpmaifRingSuccess);
   CHECK(Available == 3U && Ring.HardwareWriteIndex == 3U);
-  CHECK(T70DpmaifRxRingObserveHardwareWrite(&Ring, 1, &Available) ==
-        T70DpmaifRingStale);
+  CHECK(MtkDpmaifRxRingObserveHardwareWrite(&Ring, 1, &Available) ==
+        MtkDpmaifRingStale);
   CHECK(Ring.HardwareWriteIndex == 3U);
-  CHECK(T70DpmaifRxRingConsume(&Ring, 2, &Index) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRxRingConsume(&Ring, 2, &Index) == MtkDpmaifRingSuccess);
   CHECK(Index == 2U && Ring.ReadIndex == 2U);
-  CHECK(T70DpmaifRxRingRelease(&Ring, 1, &Index) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRxRingRelease(&Ring, 1, &Index) == MtkDpmaifRingSuccess);
   CHECK(Index == 1U && Ring.ReleaseIndex == 1U);
   Before = Ring;
-  CHECK(T70DpmaifRxRingRelease(&Ring, 2, &Index) == T70DpmaifRingStale);
+  CHECK(MtkDpmaifRxRingRelease(&Ring, 2, &Index) == MtkDpmaifRingStale);
   CHECK(Ring.ReleaseIndex == Before.ReleaseIndex && Index == 1U);
-  CHECK(T70DpmaifRxRingRelease(&Ring, 1, &Index) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRxRingRelease(&Ring, 1, &Index) == MtkDpmaifRingSuccess);
   CHECK(Index == 2U && Ring.ReleaseIndex == 2U);
-  CHECK(T70DpmaifRxRingObserveHardwareWrite(&Ring, 1, &Available) ==
-        T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRxRingObserveHardwareWrite(&Ring, 1, &Available) ==
+        MtkDpmaifRingSuccess);
   CHECK(Available == 7U);
-  CHECK(T70DpmaifRxRingConsume(&Ring, 8, &Index) == T70DpmaifRingStale);
+  CHECK(MtkDpmaifRxRingConsume(&Ring, 8, &Index) == MtkDpmaifRingStale);
   CHECK(Ring.ReadIndex == 2U);
-  CHECK(T70DpmaifRxRingConsume(&Ring, 7, &Index) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRxRingConsume(&Ring, 7, &Index) == MtkDpmaifRingSuccess);
   CHECK(Index == 1U && Ring.ReadIndex == 1U);
-  CHECK(T70DpmaifRxRingRelease(&Ring, 7, &Index) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifRxRingRelease(&Ring, 7, &Index) == MtkDpmaifRingSuccess);
   CHECK(Index == 1U && Ring.ReleaseIndex == 1U);
   Before = Ring;
-  CHECK(T70DpmaifRxRingObserveHardwareWrite(&Ring, 8, &Available) ==
-        T70DpmaifRingInvalid);
+  CHECK(MtkDpmaifRxRingObserveHardwareWrite(&Ring, 8, &Available) ==
+        MtkDpmaifRingInvalid);
   CHECK(Ring.HardwareWriteIndex == Before.HardwareWriteIndex);
 }
 
@@ -85,64 +85,64 @@ TestTxRing (
   void
   )
 {
-  T70_DPMAIF_TX_RING Ring;
-  T70_DPMAIF_TX_RING Before;
+  MTK_DPMAIF_TX_RING Ring;
+  MTK_DPMAIF_TX_RING Before;
   uint32_t FreeSlots = 0;
   uint32_t Start = 0xaaaaU;
   uint32_t Next = 0xbbbbU;
   uint32_t Completed = 0;
   uint32_t Release = 0;
 
-  CHECK(T70DpmaifTxRingInitialize(&Ring, 0) == T70DpmaifRingInvalid);
-  CHECK(T70DpmaifTxRingInitialize(&Ring, 8) == T70DpmaifRingSuccess);
-  CHECK(T70DpmaifTxRingObserveHardwareRead(&Ring, 1, &Completed) ==
-        T70DpmaifRingStale);
+  CHECK(MtkDpmaifTxRingInitialize(&Ring, 0) == MtkDpmaifRingInvalid);
+  CHECK(MtkDpmaifTxRingInitialize(&Ring, 8) == MtkDpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingObserveHardwareRead(&Ring, 1, &Completed) ==
+        MtkDpmaifRingStale);
   CHECK(Ring.HardwareReadIndex == 0U);
-  CHECK(T70DpmaifTxRingFreeSlots(&Ring, &FreeSlots) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingFreeSlots(&Ring, &FreeSlots) == MtkDpmaifRingSuccess);
   CHECK(FreeSlots == 7U);
-  CHECK(T70DpmaifTxRingReserve(&Ring, 7, &Start, &Next) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingReserve(&Ring, 7, &Start, &Next) == MtkDpmaifRingSuccess);
   CHECK(Start == 0U && Next == 7U && Ring.WriteIndex == 0U);
-  CHECK(T70DpmaifTxRingCommit(&Ring, Start, 7, &Next) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingCommit(&Ring, Start, 7, &Next) == MtkDpmaifRingSuccess);
   CHECK(Next == 7U && Ring.WriteIndex == 7U);
-  CHECK(T70DpmaifTxRingFreeSlots(&Ring, &FreeSlots) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingFreeSlots(&Ring, &FreeSlots) == MtkDpmaifRingSuccess);
   CHECK(FreeSlots == 0U);
   Before = Ring;
-  CHECK(T70DpmaifTxRingReserve(&Ring, 1, &Start, &Next) == T70DpmaifRingNoSpace);
+  CHECK(MtkDpmaifTxRingReserve(&Ring, 1, &Start, &Next) == MtkDpmaifRingNoSpace);
   CHECK(Start == 0U && Next == 7U && Ring.WriteIndex == Before.WriteIndex);
-  CHECK(T70DpmaifTxRingObserveHardwareRead(&Ring, 3, &Completed) ==
-        T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingObserveHardwareRead(&Ring, 3, &Completed) ==
+        MtkDpmaifRingSuccess);
   CHECK(Completed == 3U && Ring.HardwareReadIndex == 3U);
-  CHECK(T70DpmaifTxRingRelease(&Ring, 3, &Release) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingRelease(&Ring, 3, &Release) == MtkDpmaifRingSuccess);
   CHECK(Release == 3U && Ring.ReleaseIndex == 3U);
-  CHECK(T70DpmaifTxRingFreeSlots(&Ring, &FreeSlots) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingFreeSlots(&Ring, &FreeSlots) == MtkDpmaifRingSuccess);
   CHECK(FreeSlots == 3U);
-  CHECK(T70DpmaifTxRingReserve(&Ring, 3, &Start, &Next) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingReserve(&Ring, 3, &Start, &Next) == MtkDpmaifRingSuccess);
   CHECK(Start == 7U && Next == 2U);
-  CHECK(T70DpmaifTxRingCommit(&Ring, Start + 1U, 3, &Release) ==
-        T70DpmaifRingStale);
+  CHECK(MtkDpmaifTxRingCommit(&Ring, Start + 1U, 3, &Release) ==
+        MtkDpmaifRingStale);
   CHECK(Ring.WriteIndex == 7U);
-  CHECK(T70DpmaifTxRingCommit(&Ring, Start, 3, &Release) ==
-        T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingCommit(&Ring, Start, 3, &Release) ==
+        MtkDpmaifRingSuccess);
   CHECK(Release == 2U && Ring.WriteIndex == 2U);
-  CHECK(T70DpmaifTxRingObserveHardwareRead(&Ring, 7, &Completed) ==
-        T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingObserveHardwareRead(&Ring, 7, &Completed) ==
+        MtkDpmaifRingSuccess);
   CHECK(Completed == 4U);
-  CHECK(T70DpmaifTxRingRelease(&Ring, 4, &Release) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingRelease(&Ring, 4, &Release) == MtkDpmaifRingSuccess);
   CHECK(Release == 7U);
   Before = Ring;
-  CHECK(T70DpmaifTxRingObserveHardwareRead(&Ring, 3, &Completed) ==
-        T70DpmaifRingStale);
+  CHECK(MtkDpmaifTxRingObserveHardwareRead(&Ring, 3, &Completed) ==
+        MtkDpmaifRingStale);
   CHECK(Ring.HardwareReadIndex == Before.HardwareReadIndex);
-  CHECK(T70DpmaifTxRingObserveHardwareRead(&Ring, 2, &Completed) ==
-        T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingObserveHardwareRead(&Ring, 2, &Completed) ==
+        MtkDpmaifRingSuccess);
   CHECK(Completed == 3U);
-  CHECK(T70DpmaifTxRingRelease(&Ring, 3, &Release) == T70DpmaifRingSuccess);
+  CHECK(MtkDpmaifTxRingRelease(&Ring, 3, &Release) == MtkDpmaifRingSuccess);
   CHECK(Release == 2U);
   Before = Ring;
-  CHECK(T70DpmaifTxRingObserveHardwareRead(&Ring, 8, &Completed) ==
-        T70DpmaifRingInvalid);
+  CHECK(MtkDpmaifTxRingObserveHardwareRead(&Ring, 8, &Completed) ==
+        MtkDpmaifRingInvalid);
   CHECK(Ring.HardwareReadIndex == Before.HardwareReadIndex);
-  CHECK(T70DpmaifTxRingRelease(&Ring, 1, &Release) == T70DpmaifRingStale);
+  CHECK(MtkDpmaifTxRingRelease(&Ring, 1, &Release) == MtkDpmaifRingStale);
   CHECK(Ring.ReleaseIndex == Before.ReleaseIndex);
 }
 
@@ -159,6 +159,6 @@ main (
             Failure, Checks);
     return (int)Failure;
   }
-  printf("T70 DPMAIF ring lifecycle: %u source-semantics checks passed\n", Checks);
+  printf("DPMAIF ring lifecycle: %u source-semantics checks passed\n", Checks);
   return 0;
 }

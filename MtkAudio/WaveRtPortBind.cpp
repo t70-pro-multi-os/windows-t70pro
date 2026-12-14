@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "WaveRtPortBind.h"
-NTSTATUS T70WaveRtPortBind(PDEVICE_OBJECT Device,PIRP Irp,PUNKNOWN Miniport,
+NTSTATUS MtkWaveRtPortBind(PDEVICE_OBJECT Device,PIRP Irp,PUNKNOWN Miniport,
  PUNKNOWN Adapter,PRESOURCELIST Resources,PPORT *Out){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL||!Device||!Irp||!Miniport||!Resources||!Out)
   return STATUS_INVALID_PARAMETER;

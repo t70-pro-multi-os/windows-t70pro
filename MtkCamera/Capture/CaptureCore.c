@@ -1,0 +1,621 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "CaptureCore.h"
+
+#include <string.h>
+
+static uint32_t Even(uint32_t Value)
+{
+    return Value & ~1u;
+}
+
+static uint32_t Align4(uint32_t Value)
+{
+    return (Value + 3u) & ~3u;
+}
+
+MTK_CAPTURE_STATUS MtkCaptureSensorCheck(const MTK_CAPTURE_SENSOR *Sensor)
+{
+    if (!Sensor) return MtkCaptureInvalid;
+    const MTK_CAPTURE_SENSOR *S = Sensor;
+    if (S->Width < 64u || S->Height < 48u || (S->Width | S->Height) & 1u ||
+        S->Width > MTK_ISP_MAX_SOURCE_WIDTH || S->Height > MTK_ISP_MAX_SOURCE_HEIGHT)
+        return MtkCaptureInvalid;
+    if ((uint32_t)S->Layout > (uint32_t)MtkIspRaw16 || (uint32_t)S->Order > (uint32_t)MtkIspBayerBggr)
+        return MtkCaptureInvalid;
+    uint32_t Row = MtkIspRawRowBytes(S->Layout, S->Width);
+    if (!Row || S->Stride < Row || (uint64_t)S->Stride * (S->Height - 1u) + Row > S->Bytes)
+        return MtkCaptureInvalid;
+    if (S->WhiteLevel > 1023u || S->WhiteLevel <= S->BlackLevel + 64u)
+        return MtkCaptureInvalid;
+    if (!S->FrameInterval || S->FrameInterval > 100000000u || !S->AwbGainR || !S->AwbGainB)
+        return MtkCaptureInvalid;
+    MTK_ISP_AE Ae;
+    if (MtkIspAeInitialize(&Ae, &S->Ae, (uint32_t)S->WhiteLevel - S->BlackLevel,
+            S->InitialLines, S->InitialGain) != MtkIspOk)
+        return MtkCaptureInvalid;
+    return MtkCaptureOk;
+}
+
+/* Largest centred region of the raw frame with aspect AspectW:AspectH. */
+static MTK_CAPTURE_SIZE AspectCrop(const MTK_CAPTURE_SENSOR *S, uint32_t AspectW, uint32_t AspectH, int Wide)
+{
+    uint32_t Width = S->Width;
+    uint32_t Height = (uint32_t)((uint64_t)S->Width * AspectH / AspectW);
+    if (Height > S->Height) {
+        Height = S->Height;
+        Width = (uint32_t)((uint64_t)S->Height * AspectW / AspectH);
+    }
+    MTK_CAPTURE_SIZE C;
+    C.CropWidth = Even(Width);
+    C.CropHeight = Even(Height);
+    C.CropX = Even((S->Width - C.CropWidth) / 2u);
+    C.CropY = Even((S->Height - C.CropHeight) / 2u);
+    C.Width = C.CropWidth;
+    C.Height = C.CropHeight;
+    C.Wide = Wide ? 1u : 0u;
+    return C;
+}
+
+static void AddSize(MTK_CAPTURE_SIZE *Sizes, uint32_t Capacity, uint32_t *Count,
+    const MTK_CAPTURE_SIZE *Crop, uint32_t Width, uint32_t Height)
+{
+    if (!Width || !Height || Width > Crop->CropWidth || Height > Crop->CropHeight) return;
+    for (uint32_t I = 0; I < *Count; ++I)
+        if (Sizes[I].Width == Width && Sizes[I].Height == Height) return;
+    if (*Count >= Capacity) return;
+    MTK_CAPTURE_SIZE *Size = &Sizes[(*Count)++];
+    *Size = *Crop;
+    Size->Width = Width;
+    Size->Height = Height;
+}
+
+uint32_t MtkCaptureSizes(const MTK_CAPTURE_SENSOR *Sensor, MTK_CAPTURE_SIZE *Sizes, uint32_t Capacity)
+{
+    if (!Sizes || MtkCaptureSensorCheck(Sensor) != MtkCaptureOk) return 0;
+    MTK_CAPTURE_SIZE Standard = AspectCrop(Sensor, 4u, 3u, 0);
+    MTK_CAPTURE_SIZE Wide = AspectCrop(Sensor, 16u, 9u, 1);
+    /* Full 4:3: a multiple of 8 wide, read 1:1 from a centred crop of the
+     * same size so it is not rescaled by a fraction of a pixel. */
+    MTK_CAPTURE_SIZE Full = Standard;
+    Full.Width = Full.CropWidth = Standard.CropWidth & ~7u;
+    Full.Height = Full.CropHeight = Full.Width / 4u * 3u;
+    if (Full.CropHeight > Standard.CropHeight) {
+        Full.Height = Full.CropHeight = Standard.CropHeight / 6u * 6u;
+        Full.Width = Full.CropWidth = Full.Height / 3u * 4u;
+    }
+    Full.CropX = Even((Sensor->Width - Full.CropWidth) / 2u);
+    Full.CropY = Even((Sensor->Height - Full.CropHeight) / 2u);
+    uint32_t Count = 0;
+    AddSize(Sizes, Capacity, &Count, &Full, Full.Width, Full.Height);
+    AddSize(Sizes, Capacity, &Count, &Wide, 1920u, 1080u);
+    AddSize(Sizes, Capacity, &Count, &Standard, 1280u, 960u);
+    AddSize(Sizes, Capacity, &Count, &Wide, 1280u, 720u);
+    AddSize(Sizes, Capacity, &Count, &Standard, 640u, 480u);
+    AddSize(Sizes, Capacity, &Count, &Wide, 640u, 360u);
+    return Count;
+}
+
+MTK_CAPTURE_STATUS MtkCaptureLayout(MTK_ISP_PIXEL_FORMAT Format, uint32_t Width, uint32_t Height,
+    uint32_t StrideWidth, MTK_CAPTURE_LAYOUT *Layout)
+{
+    if (!Layout || !Width || !Height || (Width | Height) & 1u ||
+        Width > MTK_ISP_MAX_OUTPUT_WIDTH || Height > MTK_ISP_MAX_OUTPUT_HEIGHT ||
+        (Format != MtkIspNv12 && Format != MtkIspYuy2))
+        return MtkCaptureInvalid;
+    if (!StrideWidth) StrideWidth = Width;
+    if (StrideWidth < Width || StrideWidth > 4u * MTK_ISP_MAX_OUTPUT_WIDTH) return MtkCaptureInvalid;
+    uint32_t Stride = Align4(Format == MtkIspNv12 ? StrideWidth : StrideWidth * 2u);
+    uint64_t Bytes = (uint64_t)Stride * Height;
+    MTK_CAPTURE_LAYOUT L;
+    L.Format = Format;
+    L.Width = Width;
+    L.Height = Height;
+    L.Stride = Stride;
+    L.Plane1Offset = 0;
+    if (Format == MtkIspNv12) {
+        L.Plane1Offset = (uint32_t)Bytes;
+        Bytes += (uint64_t)Stride * (Height / 2u);
+    }
+    if (Bytes > 0x7fffffffu) return MtkCaptureInvalid;
+    L.Bytes = (uint32_t)Bytes;
+    *Layout = L;
+    return MtkCaptureOk;
+}
+
+uint32_t MtkCaptureImageBytes(MTK_ISP_PIXEL_FORMAT Format, uint32_t Width, uint32_t Height)
+{
+    MTK_CAPTURE_LAYOUT L;
+    return MtkCaptureLayout(Format, Width, Height, 0, &L) == MtkCaptureOk ? L.Bytes : 0u;
+}
+
+int MtkCaptureIntervalValid(const MTK_CAPTURE_SENSOR *Sensor, uint64_t Interval)
+{
+    if (!Sensor || !Sensor->FrameInterval) return 0;
+    uint64_t Nominal = Sensor->FrameInterval;
+    return Interval + Nominal / 1000u >= Nominal && Interval <= Nominal * MTK_CAPTURE_SLOWEST_DIVIDER;
+}
+
+int64_t MtkCaptureQpcTo100ns(int64_t Qpc, int64_t Frequency)
+{
+    if (Frequency <= 0 || Qpc <= 0) return 0;
+    uint64_t Q = (uint64_t)Qpc, F = (uint64_t)Frequency;
+    return (int64_t)((Q / F) * 10000000u + (Q % F) * 10000000u / F);
+}
+
+int64_t MtkCaptureClockTime(int64_t ClockNow, int64_t Now, int64_t Time)
+{
+    int64_t Age = Now > Time ? Now - Time : 0;
+    return ClockNow > Age ? ClockNow - Age : 0;
+}
+
+void MtkCapturePacerReset(MTK_CAPTURE_PACER *Pacer, uint64_t Interval)
+{
+    if (!Pacer) return;
+    Pacer->Interval = Interval;
+    Pacer->Next = 0;
+    Pacer->Primed = 0;
+}
+
+int MtkCapturePacerTake(MTK_CAPTURE_PACER *Pacer, int64_t Time, uint64_t SourceInterval)
+{
+    if (!Pacer) return 0;
+    /* At the sensor rate every frame goes out. */
+    if (Pacer->Interval <= SourceInterval + SourceInterval / 64u) return 1;
+    int64_t Interval = (int64_t)Pacer->Interval;
+    if (Pacer->Primed && Time + (int64_t)(SourceInterval / 2u) < Pacer->Next) return 0;
+    /* First frame, or a gap of more than one output interval: restart the
+     * schedule from this frame rather than bursting to catch up. */
+    if (!Pacer->Primed || Time >= Pacer->Next + Interval) Pacer->Next = Time + Interval;
+    else Pacer->Next += Interval;
+    Pacer->Primed = 1;
+    return 1;
+}
+
+static MTK_ISP_COLOUR Colour(const MTK_CAPTURE_ENGINE *E)
+{
+    MTK_ISP_COLOUR C;
+    C.GainR = E->Awb.GainR;
+    C.GainG = 256u;
+    C.GainB = E->Awb.GainB;
+    memcpy(C.Ccm, E->Sensor.Ccm, sizeof(C.Ccm));
+    C.DigitalGain = 256u;
+    return C;
+}
+
+MTK_CAPTURE_STATUS MtkCaptureInitialize(MTK_CAPTURE_ENGINE *Engine, const MTK_CAPTURE_SENSOR *Sensor,
+    const MTK_CAPTURE_OPS *Ops, void *Context)
+{
+    if (!Engine || !Ops || !Ops->Open || !Ops->Start || !Ops->Acquire || !Ops->Release ||
+        !Ops->SetExposure || !Ops->SetFlash || !Ops->Stop || !Ops->Close || !Ops->GetBuffer ||
+        !Ops->Complete)
+        return MtkCaptureInvalid;
+    MTK_CAPTURE_STATUS Status = MtkCaptureSensorCheck(Sensor);
+    if (Status != MtkCaptureOk) return Status;
+    memset(Engine, 0, sizeof(*Engine));
+    Engine->Sensor = *Sensor;
+    Engine->Ops = Ops;
+    Engine->Context = Context;
+    Engine->SizeCount = MtkCaptureSizes(Sensor, Engine->Sizes, MTK_CAPTURE_MAX_SIZES);
+    if (!Engine->SizeCount) return MtkCaptureInvalid;
+    if (MtkIspAeInitialize(&Engine->Ae, &Sensor->Ae, (uint32_t)Sensor->WhiteLevel - Sensor->BlackLevel,
+            Sensor->InitialLines, Sensor->InitialGain) != MtkIspOk)
+        return MtkCaptureInvalid;
+    MtkIspAwbInitialize(&Engine->Awb, Sensor->AwbGainR, Sensor->AwbGainB);
+    /* Statistics read the whole raw frame; the plan's output is unused. */
+    MTK_ISP_GEOMETRY G;
+    memset(&G, 0, sizeof(G));
+    G.CropWidth = Sensor->Width;
+    G.CropHeight = Sensor->Height;
+    G.OutputWidth = Even(Sensor->Width / 2u);
+    G.OutputHeight = Even(Sensor->Height / 2u);
+    G.Format = MtkIspNv12;
+    G.BlackLevel = Sensor->BlackLevel;
+    G.WhiteLevel = Sensor->WhiteLevel;
+    MTK_ISP_COLOUR C = Colour(Engine);
+    if (MtkIspPlan(&Engine->StatsPlan, &G, &C, Sensor->Width, Sensor->Height) != MtkIspOk)
+        return MtkCaptureInvalid;
+    Engine->FlashMode = MtkCaptureFlashOff;
+    return MtkCaptureOk;
+}
+
+MTK_CAPTURE_STATUS MtkCaptureSetFormat(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_ISP_PIXEL_FORMAT Format,
+    uint32_t Width, uint32_t Height, uint32_t StrideWidth, uint64_t Interval)
+{
+    if (!Engine || Pin >= MTK_CAPTURE_PINS) return MtkCaptureInvalid;
+    MTK_CAPTURE_PIN *P = &Engine->Pins[Pin];
+    if (P->State != MtkCaptureStop) return MtkCaptureWrongState;
+    uint32_t Index = 0;
+    while (Index < Engine->SizeCount &&
+           (Engine->Sizes[Index].Width != Width || Engine->Sizes[Index].Height != Height))
+        ++Index;
+    if (Index == Engine->SizeCount) return MtkCaptureInvalid;
+    MTK_CAPTURE_LAYOUT Layout;
+    if (MtkCaptureLayout(Format, Width, Height, StrideWidth, &Layout) != MtkCaptureOk) return MtkCaptureInvalid;
+    if (!Interval) Interval = Engine->Sensor.FrameInterval;
+    if (!MtkCaptureIntervalValid(&Engine->Sensor, Interval)) return MtkCaptureInvalid;
+    const MTK_CAPTURE_SIZE *Size = &Engine->Sizes[Index];
+    MTK_ISP_GEOMETRY G;
+    memset(&G, 0, sizeof(G));
+    G.CropX = Size->CropX;
+    G.CropY = Size->CropY;
+    G.CropWidth = Size->CropWidth;
+    G.CropHeight = Size->CropHeight;
+    G.OutputWidth = Width;
+    G.OutputHeight = Height;
+    G.Format = Format;
+    /* Media Foundation's default for YUV without a matrix: BT.709 from 720 lines. */
+    G.Bt709 = Height >= 720u ? 1u : 0u;
+    G.BlackLevel = Engine->Sensor.BlackLevel;
+    G.WhiteLevel = Engine->Sensor.WhiteLevel;
+    MTK_ISP_COLOUR C = Colour(Engine);
+    P->Configured = 0;
+    if (MtkIspPlan(&P->Plan, &G, &C, Engine->Sensor.Width, Engine->Sensor.Height) != MtkIspOk)
+        return MtkCaptureInvalid;
+    P->SizeIndex = Index;
+    P->Layout = Layout;
+    P->Interval = Interval;
+    P->PlanGainR = C.GainR;
+    P->PlanGainB = C.GainB;
+    P->ColourValid = 1;
+    P->Configured = 1;
+    return MtkCaptureOk;
+}
+
+int MtkCaptureActive(const MTK_CAPTURE_ENGINE *Engine)
+{
+    if (!Engine) return 0;
+    for (uint32_t I = 0; I < MTK_CAPTURE_PINS; ++I)
+        if (Engine->Pins[I].State != MtkCaptureStop) return 1;
+    return 0;
+}
+
+static void SetExposure(MTK_CAPTURE_ENGINE *E, uint32_t Lines, uint32_t Gain)
+{
+    if (E->Ops->SetExposure(E->Context, Lines, Gain) != MtkCaptureOk) E->Counters.ExposureErrors++;
+}
+
+static uint32_t RecoveryFrames(const MTK_CAPTURE_ENGINE *E)
+{
+    uint32_t Settle = E->Ae.Limits.SettleFrames;
+    return Settle > MTK_CAPTURE_FLASH_RISE_FRAMES ? Settle : MTK_CAPTURE_FLASH_RISE_FRAMES;
+}
+
+/* Put back the exposure and white balance from before the flash. The LED
+ * itself is left to the caller (the hub turns it off on Stop). */
+static void RestoreAfterFlash(MTK_CAPTURE_ENGINE *E, int Program)
+{
+    E->Ae.Lines = E->SavedLines;
+    E->Ae.Gain = E->SavedGain;
+    E->Ae.Wait = RecoveryFrames(E);
+    E->Ae.Converged = 0;
+    E->Awb.GainR = E->SavedAwbR;
+    E->Awb.GainB = E->SavedAwbB;
+    if (Program) SetExposure(E, E->SavedLines, E->SavedGain);
+}
+
+static void FinishFlash(MTK_CAPTURE_ENGINE *E)
+{
+    if (E->Ops->SetFlash(E->Context, E->Torch ? 1u : 0u, 0) != MtkCaptureOk) E->Counters.FlashErrors++;
+    RestoreAfterFlash(E, 1);
+}
+
+static void CancelStill(MTK_CAPTURE_ENGINE *E)
+{
+    if (E->Still == MtkCaptureStillFlash) {
+        if (E->Started) FinishFlash(E);
+        else RestoreAfterFlash(E, 0);
+    }
+    E->Still = MtkCaptureStillIdle;
+    E->StillNoFlash = 0;
+    E->StillHold = 0;
+}
+
+static MTK_CAPTURE_STATUS EnsureStreaming(MTK_CAPTURE_ENGINE *E)
+{
+    if (E->Removed) return MtkCaptureNoDevice;
+    if (!E->Open) {
+        MTK_CAPTURE_STATUS Status = E->Ops->Open(E->Context);
+        if (Status != MtkCaptureOk) return Status;
+        E->Open = 1;
+    }
+    if (!E->Started && !E->Suspended) {
+        MTK_CAPTURE_STATUS Status = E->Ops->Start(E->Context);
+        if (Status != MtkCaptureOk) {
+            E->Counters.StartErrors++;
+            return Status;
+        }
+        E->Started = 1;
+        /* Resume from the last exposure rather than the sensor default. */
+        E->Ae.Wait = E->Ae.Limits.SettleFrames;
+        E->Ae.Converged = 0;
+        SetExposure(E, E->Ae.Lines, E->Ae.Gain);
+        if (E->Torch && E->Ops->SetFlash(E->Context, 1, 0) != MtkCaptureOk) E->Counters.FlashErrors++;
+    }
+    return MtkCaptureOk;
+}
+
+static void StopStreaming(MTK_CAPTURE_ENGINE *E)
+{
+    /* Stop turns the LED off; only the exposure needs restoring. */
+    if (E->Still == MtkCaptureStillFlash) RestoreAfterFlash(E, 0);
+    E->Still = MtkCaptureStillIdle;
+    E->StillNoFlash = 0;
+    E->StillHold = 0;
+    if (E->Started) {
+        E->Ops->Stop(E->Context);
+        E->Started = 0;
+    }
+}
+
+MTK_CAPTURE_STATUS MtkCaptureSetState(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_CAPTURE_PIN_STATE State)
+{
+    if (!Engine || Pin >= MTK_CAPTURE_PINS || (uint32_t)State > (uint32_t)MtkCaptureRun)
+        return MtkCaptureInvalid;
+    MTK_CAPTURE_PIN *P = &Engine->Pins[Pin];
+    MTK_CAPTURE_PIN_STATE Old = P->State;
+    if (State == Old) return MtkCaptureOk;
+    if (State != MtkCaptureStop && !P->Configured) return MtkCaptureWrongState;
+    if (Old == MtkCaptureStop) {
+        MTK_CAPTURE_STATUS Status = EnsureStreaming(Engine);
+        if (Status != MtkCaptureOk) return Status;
+    }
+    P->State = State;
+    if (State == MtkCaptureRun) {
+        MtkCapturePacerReset(&P->Pacer, P->Interval);
+        P->Delivered = 0;
+        P->Dropped = 0;
+    }
+    if (Old == MtkCaptureRun && Pin == MTK_CAPTURE_PIN_STILL) CancelStill(Engine);
+    if (State == MtkCaptureStop && !MtkCaptureActive(Engine)) StopStreaming(Engine);
+    return MtkCaptureOk;
+}
+
+void MtkCaptureRelease(MTK_CAPTURE_ENGINE *Engine)
+{
+    if (!Engine) return;
+    for (uint32_t I = 0; I < MTK_CAPTURE_PINS; ++I) Engine->Pins[I].State = MtkCaptureStop;
+    StopStreaming(Engine);
+    if (Engine->Open) {
+        Engine->Ops->Close(Engine->Context);
+        Engine->Open = 0;
+    }
+    Engine->FlashMode = MtkCaptureFlashOff;
+    Engine->Torch = 0;
+}
+
+void MtkCaptureDetach(MTK_CAPTURE_ENGINE *Engine)
+{
+    if (!Engine) return;
+    StopStreaming(Engine);
+    if (Engine->Open) {
+        Engine->Ops->Close(Engine->Context);
+        Engine->Open = 0;
+    }
+    Engine->Removed = 1;
+}
+
+void MtkCaptureAttach(MTK_CAPTURE_ENGINE *Engine)
+{
+    if (!Engine) return;
+    Engine->Removed = 0;
+    if (MtkCaptureActive(Engine)) (void)EnsureStreaming(Engine);
+}
+
+void MtkCaptureSuspend(MTK_CAPTURE_ENGINE *Engine)
+{
+    if (!Engine) return;
+    StopStreaming(Engine);
+    Engine->Suspended = 1;
+}
+
+void MtkCaptureResume(MTK_CAPTURE_ENGINE *Engine)
+{
+    if (!Engine) return;
+    Engine->Suspended = 0;
+    if (MtkCaptureActive(Engine) && !Engine->Removed) (void)EnsureStreaming(Engine);
+}
+
+int MtkCaptureDark(const MTK_CAPTURE_ENGINE *Engine)
+{
+    if (!Engine) return 0;
+    const MTK_ISP_AE_LIMITS *L = &Engine->Ae.Limits;
+    uint64_t Gain = MTK_CAPTURE_AUTO_FLASH_GAIN < L->MaxGain ? MTK_CAPTURE_AUTO_FLASH_GAIN : L->MaxGain;
+    return (uint64_t)Engine->Ae.Lines * Engine->Ae.Gain >= (uint64_t)L->MaxLines * Gain;
+}
+
+MTK_CAPTURE_STATUS MtkCaptureTrigger(MTK_CAPTURE_ENGINE *Engine)
+{
+    if (!Engine) return MtkCaptureInvalid;
+    if (!Engine->Pins[MTK_CAPTURE_PIN_STILL].Configured) return MtkCaptureWrongState;
+    if (Engine->Still == MtkCaptureStillIdle) {
+        Engine->Still = MtkCaptureStillWaiting;
+        Engine->StillNoFlash = 0;
+        Engine->StillHold = 0;
+    }
+    return MtkCaptureOk;
+}
+
+MTK_CAPTURE_STATUS MtkCaptureSetFlashMode(MTK_CAPTURE_ENGINE *Engine, MTK_CAPTURE_FLASH_MODE Mode)
+{
+    if (!Engine || (uint32_t)Mode > (uint32_t)MtkCaptureFlashAuto) return MtkCaptureInvalid;
+    if (Mode != MtkCaptureFlashOff && !Engine->Sensor.HasFlash) return MtkCaptureUnsupported;
+    Engine->FlashMode = Mode;
+    return MtkCaptureOk;
+}
+
+MTK_CAPTURE_STATUS MtkCaptureSetTorch(MTK_CAPTURE_ENGINE *Engine, uint8_t On)
+{
+    if (!Engine) return MtkCaptureInvalid;
+    if (!Engine->Sensor.HasFlash) return MtkCaptureUnsupported;
+    On = On ? 1u : 0u;
+    /* While a flash still is exposing, the torch state applies when it ends. */
+    if (Engine->Started && Engine->Still != MtkCaptureStillFlash && On != Engine->Torch) {
+        MTK_CAPTURE_STATUS Status = Engine->Ops->SetFlash(Engine->Context, On, 0);
+        if (Status != MtkCaptureOk) return Status;
+    }
+    Engine->Torch = On;
+    return MtkCaptureOk;
+}
+
+static int WantFlash(const MTK_CAPTURE_ENGINE *E)
+{
+    if (!E->Sensor.HasFlash || !E->Sensor.FlashMaxMs || E->Torch) return 0;
+    return E->FlashMode == MtkCaptureFlashOn || (E->FlashMode == MtkCaptureFlashAuto && MtkCaptureDark(E));
+}
+
+/* Turn the LED on for a still. Frames are counted from the one being
+ * processed: the next RISE frames may have rows exposed before the LED
+ * lit; the last frame read out entirely inside the pulse is bounded by the
+ * pulse length over the current frame time, less one frame of margin. */
+static int ArmFlash(MTK_CAPTURE_ENGINE *E, const MTK_CAPTURE_FRAME *F)
+{
+    const MTK_ISP_AE_LIMITS *L = &E->Ae.Limits;
+    uint64_t Stretch = ((uint64_t)E->Ae.Lines + L->MaxLines - 1u) / L->MaxLines;
+    uint64_t FrameTime = (uint64_t)E->Sensor.FrameInterval * (Stretch ? Stretch : 1u);
+    uint64_t Frames = (uint64_t)E->Sensor.FlashMaxMs * 10000u / FrameTime;
+    if (Frames < MTK_CAPTURE_FLASH_RISE_FRAMES + 2u) return 0;
+    if (E->Ops->SetFlash(E->Context, 1, E->Sensor.FlashMaxMs) != MtkCaptureOk) {
+        E->Counters.FlashErrors++;
+        return 0;
+    }
+    E->SavedLines = E->Ae.Lines;
+    E->SavedGain = E->Ae.Gain;
+    E->SavedAwbR = E->Awb.GainR;
+    E->SavedAwbB = E->Awb.GainB;
+    E->FlashFirst = F->Sequence + MTK_CAPTURE_FLASH_RISE_FRAMES + 1u;
+    E->FlashLast = F->Sequence + Frames - 1u;
+    /* Meter only fully lit frames, and only fresh results count. */
+    E->Ae.Wait = MTK_CAPTURE_FLASH_RISE_FRAMES;
+    E->Ae.Converged = 0;
+    E->Still = MtkCaptureStillFlash;
+    return 1;
+}
+
+typedef enum { StillNone = 0, StillPlain, StillLit } STILL_PICK;
+
+static STILL_PICK StillStep(MTK_CAPTURE_ENGINE *E, const MTK_CAPTURE_FRAME *F)
+{
+    if (E->Still == MtkCaptureStillIdle || E->Pins[MTK_CAPTURE_PIN_STILL].State != MtkCaptureRun)
+        return StillNone;
+    if (E->Still == MtkCaptureStillWaiting) {
+        if (E->StillHold) {
+            E->StillHold--;
+            return StillNone;
+        }
+        if (!E->StillNoFlash && WantFlash(E)) {
+            if (ArmFlash(E, F)) return StillNone;
+            E->StillNoFlash = 1;
+        }
+        return StillPlain;
+    }
+    if (F->Sequence < E->FlashFirst) return StillNone;
+    if (F->Sequence > E->FlashLast) {
+        /* The pulse ran out before a lit frame reached a buffer: give up on
+         * the flash and take the next frame once exposure has recovered. */
+        E->Counters.LateFlashStills++;
+        FinishFlash(E);
+        E->Still = MtkCaptureStillWaiting;
+        E->StillNoFlash = 1;
+        E->StillHold = (uint8_t)RecoveryFrames(E);
+        return StillNone;
+    }
+    if (E->Ae.Converged || F->Sequence == E->FlashLast) return StillLit;
+    return StillNone;
+}
+
+static MTK_CAPTURE_STATUS Deliver(MTK_CAPTURE_ENGINE *E, uint32_t Pin, const MTK_ISP_RAW_FRAME *Raw,
+    const MTK_CAPTURE_FRAME *F, uint32_t Flags)
+{
+    MTK_CAPTURE_PIN *P = &E->Pins[Pin];
+    MTK_CAPTURE_BUFFER B;
+    memset(&B, 0, sizeof(B));
+    if (E->Ops->GetBuffer(E->Context, Pin, &B) != MtkCaptureOk) {
+        if (Pin == MTK_CAPTURE_PIN_VIDEO) P->Dropped++;
+        return MtkCaptureEmpty;
+    }
+    MTK_CAPTURE_SAMPLE S;
+    memset(&S, 0, sizeof(S));
+    const MTK_CAPTURE_LAYOUT *L = &P->Layout;
+    if (!B.Data || B.Bytes < L->Bytes) {
+        E->Counters.ShortBuffers++;
+    } else {
+        if (!P->ColourValid || P->PlanGainR != E->Awb.GainR || P->PlanGainB != E->Awb.GainB) {
+            MTK_ISP_COLOUR C = Colour(E);
+            P->ColourValid = MtkIspSetColour(&P->Plan, &C) == MtkIspOk;
+            P->PlanGainR = C.GainR;
+            P->PlanGainB = C.GainB;
+        }
+        MTK_ISP_OUTPUT O;
+        O.Plane0 = B.Data;
+        O.Stride0 = L->Stride;
+        O.Plane1 = L->Format == MtkIspNv12 ? B.Data + L->Plane1Offset : NULL;
+        O.Stride1 = L->Format == MtkIspNv12 ? L->Stride : 0u;
+        O.Bytes0 = L->Format == MtkIspNv12 ? L->Plane1Offset : L->Bytes;
+        O.Bytes1 = L->Format == MtkIspNv12 ? L->Bytes - L->Plane1Offset : 0u;
+        if (P->ColourValid && MtkIspConvert(&P->Plan, Raw, &O, 0, L->Height, &E->Scratch) == MtkIspOk)
+            S.Bytes = L->Bytes;
+        else
+            E->Counters.ConvertErrors++;
+    }
+    P->Delivered++;
+    int64_t Start = F->Time - (int64_t)E->Sensor.FrameInterval;
+    S.Time = Start > 0 ? Start : 0;
+    S.Duration = P->Interval;
+    S.PictureNumber = P->Delivered + P->Dropped;
+    S.DropCount = P->Dropped;
+    S.Flags = Flags;
+    E->Ops->Complete(E->Context, Pin, &B, &S);
+    return MtkCaptureOk;
+}
+
+void MtkCaptureProcess(MTK_CAPTURE_ENGINE *Engine)
+{
+    if (!Engine || !Engine->Started) return;
+    MTK_CAPTURE_ENGINE *E = Engine;
+    MTK_CAPTURE_FRAME F;
+    memset(&F, 0, sizeof(F));
+    MTK_CAPTURE_STATUS Status = E->Ops->Acquire(E->Context, &F);
+    if (Status == MtkCaptureEmpty) return;
+    if (Status != MtkCaptureOk) {
+        E->Counters.AcquireErrors++;
+        return;
+    }
+    E->Counters.Frames++;
+    const MTK_CAPTURE_SENSOR *S = &E->Sensor;
+    MTK_ISP_RAW_FRAME Raw;
+    Raw.Data = F.Data;
+    Raw.Bytes = F.Bytes;
+    Raw.Width = S->Width;
+    Raw.Height = S->Height;
+    Raw.Stride = S->Stride;
+    Raw.Layout = S->Layout;
+    Raw.Order = S->Order;
+    if (!F.Data || MtkIspStatistics(&E->StatsPlan, &Raw, MTK_CAPTURE_STATS_BUDGET, &E->Stats) != MtkIspOk) {
+        E->Counters.BadFrames++;
+        E->Ops->Release(E->Context, F.Index);
+        return;
+    }
+    MTK_CAPTURE_PIN *Video = &E->Pins[MTK_CAPTURE_PIN_VIDEO];
+    if (Video->State == MtkCaptureRun) Video->Dropped += F.Dropped;
+
+    MTK_ISP_AE_RESULT Ae;
+    MtkIspAeUpdate(&E->Ae, &E->Stats, &Ae);
+    if (Ae.Changed) SetExposure(E, Ae.Lines, Ae.Gain);
+    MtkIspAwbUpdate(&E->Awb, &E->Stats);
+
+    STILL_PICK Still = StillStep(E, &F);
+    if (Video->State == MtkCaptureRun && MtkCapturePacerTake(&Video->Pacer, F.Time, S->FrameInterval))
+        (void)Deliver(E, MTK_CAPTURE_PIN_VIDEO, &Raw, &F, 0);
+    if (Still != StillNone &&
+        Deliver(E, MTK_CAPTURE_PIN_STILL, &Raw, &F, Still == StillLit ? MTK_CAPTURE_SAMPLE_FLASH : 0u) == MtkCaptureOk) {
+        E->Counters.Stills++;
+        if (Still == StillLit) {
+            E->Counters.FlashStills++;
+            FinishFlash(E);
+        }
+        E->Still = MtkCaptureStillIdle;
+        E->StillNoFlash = 0;
+        E->StillHold = 0;
+    }
+    E->Ops->Release(E->Context, F.Index);
+}

@@ -12,17 +12,17 @@ for /l %%R in (1,1,20) do (
 
 echo FAIL: WinPE could not read the USB fixture.
 pnputil.exe /enum-devices /instanceid "ACPI\HANA6789\6"
-pnputil.exe /enum-devices /instanceid "ACPI\HANA678D\0"
+pnputil.exe /enum-devices /instanceid "ACPI\HANA67AC\0"
 exit /b 1
 
 :CheckUSB
 if /i "%~1"=="%SystemDrive%" exit /b 0
-if not exist "%~1\T70USB.TAG" exit /b 0
+if not exist "%~1\WOAUSB.TAG" exit /b 0
 set "contents="
-set /p "contents="<"%~1\T70USB.TAG"
-if "%contents%"=="T70-WINPE-USB-READ-V1" set "usb=%~1"
+set /p "contents="<"%~1\WOAUSB.TAG"
+if "%contents%"=="WOA-WINPE-USB-READ-V1" set "usb=%~1"
 exit /b 0
 
 :pass
-echo PASS: WinPE read the expected bytes from %usb%\T70USB.TAG.
+echo PASS: WinPE read the expected bytes from %usb%\WOAUSB.TAG.
 exit /b 0

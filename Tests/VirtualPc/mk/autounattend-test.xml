@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Test harness only, never part of the kit: drives Windows Setup in the
      virtual PC (which has no working keyboard path for Setup's pages) so the
-     T70 launcher's whole flow can run. It does not touch the hardware checks;
+     MT6789 launcher's whole flow can run. It does not touch the hardware checks;
      those still decide whether Setup may install. -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">

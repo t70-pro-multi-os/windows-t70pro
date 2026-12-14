@@ -1,0 +1,819 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#define NDIS630 1
+#include <ntddk.h>
+#include <wdf.h>
+#include <netadaptercx.h>
+#include <net/virtualaddress.h>
+#include <mbbcx.h>
+#include "MdmControl.h"
+#include "MdmData.h"
+#include "MbimCore.h"
+
+#define MDM_POLL_MS 10U
+#define MDM_CONTROL_MTU 4096U
+
+typedef struct {
+    WDFDEVICE Device;
+    WDFWAITLOCK ControlLock;
+    WDFWORKITEM BootWork, ServiceWork;
+    WDFTIMER Timer;
+    WDFINTERRUPT Irqs[4];
+    PDEVICE_OBJECT PowerPdo;
+    MDM_VIEW Views[9];
+    MDM_CONTROL Control;
+    MDM_DATA Data;
+    MBIM_CORE Mbim;
+    KSPIN_LOCK ObjectLock;
+    NETADAPTER Adapters[MDM_MAX_SESSIONS];
+    NETPACKETQUEUE RxQueues[MDM_MAX_SESSIONS], TxQueues[MDM_MAX_SESSIONS];
+    volatile LONG Active, Ready, Removed, Response, SessionMask, LinkChanged;
+    volatile LONG RxArmed[MDM_MAX_SESSIONS], TxArmed[MDM_MAX_SESSIONS];
+} MDM_DEVICE;
+
+typedef struct {
+    MDM_DEVICE *Device;
+    ULONG Session;
+} MDM_ADAPTER;
+
+typedef struct {
+    MDM_ADAPTER *Adapter;
+    const NET_RING_COLLECTION *Rings;
+    NET_EXTENSION VirtualAddress;
+    BOOLEAN Rx;
+    uint8_t TxFrame[MDM_IP_MTU];
+} MDM_QUEUE;
+
+typedef struct { unsigned Line; } MDM_IRQ;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MDM_DEVICE, ModemDevice);
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MDM_ADAPTER, ModemAdapter);
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MDM_QUEUE, ModemQueue);
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MDM_IRQ, ModemInterrupt);
+
+DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_DEVICE_ADD AddDevice;
+static EVT_MBB_DEVICE_SEND_MBIM_FRAGMENT SendFragment;
+static EVT_MBB_DEVICE_RECEIVE_MBIM_FRAGMENT ReceiveFragment;
+static EVT_MBB_DEVICE_SEND_DEVICE_SERVICE_SESSION_DATA SendService;
+static EVT_MBB_DEVICE_CREATE_ADAPTER CreateAdapter;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE PrepareHardware;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE ReleaseHardware;
+static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED StartDevice;
+static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED StopDevice;
+static EVT_WDF_DEVICE_SURPRISE_REMOVAL SurpriseRemoval;
+static EVT_WDF_WORKITEM BootWork, ServiceWork;
+static EVT_WDF_TIMER PollTimer;
+static EVT_WDF_INTERRUPT_ISR Interrupt;
+static EVT_WDF_INTERRUPT_DPC InterruptDpc;
+static EVT_WDF_INTERRUPT_SYNCHRONIZE FenceInterrupt;
+static EVT_WDFDEVICE_WDM_IRP_PREPROCESS QueryRelations;
+
+static uint64_t NowMs(void)
+{
+    return KeQueryInterruptTime() / 10000U;
+}
+
+static bool AtWrite(void *Context, const uint8_t *Bytes, size_t Length)
+{
+    MDM_DEVICE *D = Context;
+    return MdmControlSendAt(&D->Control, Bytes, Length);
+}
+
+static void AtReceive(void *Context, const uint8_t *Bytes, uint32_t Length)
+{
+    MDM_DEVICE *D = Context;
+    MbimCoreAtReceive(&D->Mbim, Bytes, Length, NowMs());
+}
+
+static void ResponseReady(void *Context)
+{
+    MDM_DEVICE *D = Context;
+    InterlockedExchange(&D->Response, 1);
+}
+
+static void SessionChanged(void *Context, uint32_t Session, bool Up, const MBIM_CORE_IP_INFO *Info)
+{
+    MDM_DEVICE *D = Context;
+    if (Session >= MDM_MAX_SESSIONS)
+        return;
+    MdmDataSetSession(&D->Data, Session, Up);
+    LONG Bit = 1L << Session;
+    if (Up)
+        InterlockedOr(&D->SessionMask, Bit);
+    else
+        InterlockedAnd(&D->SessionMask, ~Bit);
+    InterlockedOr(&D->LinkChanged, Bit);
+    UNREFERENCED_PARAMETER(Info);
+}
+
+static void PacketStats(void *Context, MBIM_CORE_PACKET_STATS *Stats)
+{
+    MDM_DATA *D = &((MDM_DEVICE *)Context)->Data;
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->Lock, &Irql);
+    Stats->InPackets = D->RxPackets;
+    Stats->InOctets = D->RxOctets;
+    Stats->InDiscards = D->RxDrops;
+    Stats->OutPackets = D->TxPackets;
+    Stats->OutOctets = D->TxOctets;
+    Stats->OutDiscards = D->TxDrops;
+    KeReleaseSpinLock(&D->Lock, Irql);
+}
+
+static int StartData(void *Context)
+{
+    return MdmDataStart(&((MDM_DEVICE *)Context)->Data);
+}
+
+static void SetLink(NETADAPTER Adapter, BOOLEAN Up)
+{
+    NET_ADAPTER_LINK_STATE State;
+    if (Up)
+        NET_ADAPTER_LINK_STATE_INIT(&State, 0, MediaConnectStateConnected, MediaDuplexStateUnknown,
+                                   NetAdapterPauseFunctionTypeUnsupported, NetAdapterAutoNegotiationFlagNone);
+    else
+        NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&State);
+    NetAdapterSetLinkState(Adapter, &State);
+}
+
+static void Publish(MDM_DEVICE *D)
+{
+    if (InterlockedExchange(&D->Response, 0))
+        MbbDeviceResponseAvailable(D->Device);
+    ULONG Changed = (ULONG)InterlockedExchange(&D->LinkChanged, 0);
+    ULONG Up = (ULONG)InterlockedCompareExchange(&D->SessionMask, 0, 0);
+    for (unsigned Session = 0; Changed && Session < MDM_MAX_SESSIONS; ++Session) {
+        ULONG Bit = 1U << Session;
+        if (!(Changed & Bit))
+            continue;
+        Changed &= ~Bit;
+        KIRQL Irql;
+        KeAcquireSpinLock(&D->ObjectLock, &Irql);
+        NETADAPTER Adapter = D->Adapters[Session];
+        if (Adapter)
+            WdfObjectReference(Adapter);
+        KeReleaseSpinLock(&D->ObjectLock, Irql);
+        if (Adapter) {
+            SetLink(Adapter, (Up & Bit) != 0);
+            WdfObjectDereference(Adapter);
+        }
+    }
+}
+
+static void NotifyQueues(MDM_DEVICE *D, ULONG Rx, BOOLEAN Tx)
+{
+    for (unsigned Session = 0; Session < MDM_MAX_SESSIONS; ++Session) {
+        KIRQL Irql;
+        KeAcquireSpinLock(&D->ObjectLock, &Irql);
+        NETPACKETQUEUE RxQueue = (Rx & (1U << Session)) && D->RxArmed[Session] ? D->RxQueues[Session] : NULL;
+        NETPACKETQUEUE TxQueue = Tx && D->TxArmed[Session] ? D->TxQueues[Session] : NULL;
+        if (RxQueue)
+            WdfObjectReference(RxQueue);
+        if (TxQueue)
+            WdfObjectReference(TxQueue);
+        KeReleaseSpinLock(&D->ObjectLock, Irql);
+        if (RxQueue) {
+            NetRxQueueNotifyMoreReceivedPacketsAvailable(RxQueue);
+            WdfObjectDereference(RxQueue);
+        }
+        if (TxQueue) {
+            NetTxQueueNotifyMoreCompletedPacketsAvailable(TxQueue);
+            WdfObjectDereference(TxQueue);
+        }
+    }
+}
+
+static VOID SendFragment(WDFDEVICE Device, MBBREQUEST Request)
+{
+    MDM_DEVICE *D = ModemDevice(Device);
+    size_t Bytes;
+    const void *Buffer = MbbRequestGetBuffer(Request, &Bytes);
+    WdfWaitLockAcquire(D->ControlLock, NULL);
+    MBIM_CORE_RESULT Result = MbimCoreSubmitFragment(&D->Mbim, Buffer, Bytes, NowMs());
+    WdfWaitLockRelease(D->ControlLock);
+    MbbRequestComplete(Request, Result == MbimCoreOk ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER);
+    Publish(D);
+}
+
+static VOID ReceiveFragment(WDFDEVICE Device, MBBREQUEST Request)
+{
+    MDM_DEVICE *D = ModemDevice(Device);
+    size_t Capacity, Bytes = 0;
+    bool More = false;
+    void *Buffer = MbbRequestGetBuffer(Request, &Capacity);
+    WdfWaitLockAcquire(D->ControlLock, NULL);
+    MBIM_CORE_RESULT Result = MbimCoreFetchResponse(&D->Mbim, Buffer, Capacity, &Bytes, &More);
+    WdfWaitLockRelease(D->ControlLock);
+    NTSTATUS Status = Result == MbimCoreOk ? STATUS_SUCCESS :
+                      Result == MbimCoreBufferTooSmall ? STATUS_BUFFER_TOO_SMALL : STATUS_NO_MORE_ENTRIES;
+    MbbRequestCompleteWithInformation(Request, Status, Result == MbimCoreOk ? Bytes : 0);
+    if (More)
+        InterlockedExchange(&D->Response, 1);
+    Publish(D);
+}
+
+static VOID SendService(WDFDEVICE Device, DSS_SESSION_ID Session, WDFMEMORY Memory)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(Session);
+    MbbDeviceSendDeviceServiceSessionDataComplete(Memory, STATUS_NOT_SUPPORTED);
+}
+
+static VOID TxAdvance(NETPACKETQUEUE Object)
+{
+    MDM_QUEUE *Q = ModemQueue(Object);
+    NET_RING *Packets = NetRingCollectionGetPacketRing(Q->Rings);
+    NET_RING *Fragments = NetRingCollectionGetFragmentRing(Q->Rings);
+    while (Packets->NextIndex != Packets->EndIndex) {
+        const NET_PACKET *Packet = NetRingGetPacketAtIndex(Packets, Packets->NextIndex);
+        if (!Packet->Ignore) {
+            ULONG Bytes = 0;
+            UINT32 Index = Packet->FragmentIndex;
+            for (UINT16 N = 0; N < Packet->FragmentCount; ++N) {
+                const NET_FRAGMENT *F = NetRingGetFragmentAtIndex(Fragments, Index);
+                const NET_FRAGMENT_VIRTUAL_ADDRESS *Va = NetExtensionGetFragmentVirtualAddress(&Q->VirtualAddress, Index);
+                if (!Va->VirtualAddress || F->Offset > F->Capacity || F->ValidLength > F->Capacity - F->Offset ||
+                    F->ValidLength > sizeof(Q->TxFrame) - Bytes) {
+                    Bytes = 0;
+                    break;
+                }
+                RtlCopyMemory(Q->TxFrame + Bytes, (const UCHAR *)Va->VirtualAddress + F->Offset, F->ValidLength);
+                Bytes += F->ValidLength;
+                Index = NetRingIncrementIndex(Fragments, Index);
+            }
+            if (Bytes && !MdmDataSend(&Q->Adapter->Device->Data, Q->Adapter->Session, Q->TxFrame, Bytes))
+                break;
+        }
+        if (Packet->FragmentCount) {
+            UINT32 End = NetRingAdvanceIndex(Fragments, Packet->FragmentIndex, Packet->FragmentCount);
+            Fragments->NextIndex = Fragments->BeginIndex = End;
+        }
+        Packets->NextIndex = Packets->BeginIndex = NetRingIncrementIndex(Packets, Packets->NextIndex);
+    }
+}
+
+static VOID RxAdvance(NETPACKETQUEUE Object)
+{
+    MDM_QUEUE *Q = ModemQueue(Object);
+    NET_RING *Packets = NetRingCollectionGetPacketRing(Q->Rings);
+    NET_RING *Fragments = NetRingCollectionGetFragmentRing(Q->Rings);
+    Fragments->NextIndex = Fragments->EndIndex;
+    while (Packets->BeginIndex != Packets->EndIndex && Fragments->BeginIndex != Fragments->NextIndex) {
+        NET_FRAGMENT *F = NetRingGetFragmentAtIndex(Fragments, Fragments->BeginIndex);
+        const NET_FRAGMENT_VIRTUAL_ADDRESS *Va = NetExtensionGetFragmentVirtualAddress(&Q->VirtualAddress,
+                                                                                       Fragments->BeginIndex);
+        if (!Va->VirtualAddress)
+            break;
+        const ULONG Bytes = MdmDataReceive(&Q->Adapter->Device->Data, Q->Adapter->Session,
+                                           Va->VirtualAddress, (ULONG)F->Capacity);
+        if (!Bytes)
+            break;
+        F->Offset = 0;
+        F->ValidLength = Bytes;
+        NET_PACKET *Packet = NetRingGetPacketAtIndex(Packets, Packets->BeginIndex);
+        RtlZeroMemory(Packet, sizeof(*Packet));
+        Packet->FragmentIndex = Fragments->BeginIndex;
+        Packet->FragmentCount = 1;
+        Packet->Layout.Layer2Type = NetPacketLayer2TypeNull;
+        const UCHAR *Ip = Va->VirtualAddress;
+        if (Ip[0] >> 4 == 4) {
+            Packet->Layout.Layer3Type = NetPacketLayer3TypeIPv4UnspecifiedOptions;
+            Packet->Layout.Layer3HeaderLength = (UINT16)((Ip[0] & 15U) * 4);
+        } else {
+            Packet->Layout.Layer3Type = NetPacketLayer3TypeIPv6UnspecifiedExtensions;
+            Packet->Layout.Layer3HeaderLength = 40;
+        }
+        Fragments->BeginIndex = NetRingIncrementIndex(Fragments, Fragments->BeginIndex);
+        Packets->BeginIndex = NetRingIncrementIndex(Packets, Packets->BeginIndex);
+    }
+}
+
+static VOID TxNotify(NETPACKETQUEUE Object, BOOLEAN Enabled)
+{
+    MDM_ADAPTER *A = ModemQueue(Object)->Adapter;
+    InterlockedExchange(&A->Device->TxArmed[A->Session], Enabled);
+}
+
+static VOID RxNotify(NETPACKETQUEUE Object, BOOLEAN Enabled)
+{
+    MDM_ADAPTER *A = ModemQueue(Object)->Adapter;
+    MDM_DATA *Data = &A->Device->Data;
+    InterlockedExchange(&A->Device->RxArmed[A->Session], Enabled);
+    if (Enabled) {
+        KIRQL Irql;
+        KeAcquireSpinLock(&Data->Lock, &Irql);
+        const MDM_RX_QUEUE *Q = Data->Queues ? &Data->Queues[A->Session] : NULL;
+        BOOLEAN Ready = Q && Q->Read != Q->Write;
+        KeReleaseSpinLock(&Data->Lock, Irql);
+        if (Ready)
+            NetRxQueueNotifyMoreReceivedPacketsAvailable(Object);
+    }
+}
+
+static VOID TxCancel(NETPACKETQUEUE Object)
+{
+    const NET_RING_COLLECTION *Rings = ModemQueue(Object)->Rings;
+    NET_RING *Packets = NetRingCollectionGetPacketRing(Rings);
+    NET_RING *Fragments = NetRingCollectionGetFragmentRing(Rings);
+    Packets->NextIndex = Packets->BeginIndex = Packets->EndIndex;
+    Fragments->NextIndex = Fragments->BeginIndex = Fragments->EndIndex;
+}
+
+static VOID RxCancel(NETPACKETQUEUE Object)
+{
+    const NET_RING_COLLECTION *Rings = ModemQueue(Object)->Rings;
+    NET_RING *Packets = NetRingCollectionGetPacketRing(Rings);
+    NET_RING *Fragments = NetRingCollectionGetFragmentRing(Rings);
+    while (Packets->BeginIndex != Packets->EndIndex) {
+        NetRingGetPacketAtIndex(Packets, Packets->BeginIndex)->Ignore = 1;
+        Packets->BeginIndex = NetRingIncrementIndex(Packets, Packets->BeginIndex);
+    }
+    Fragments->NextIndex = Fragments->BeginIndex = Fragments->EndIndex;
+}
+
+static VOID QueueCleanup(WDFOBJECT Object)
+{
+    MDM_QUEUE *Q = ModemQueue(Object);
+    if (!Q->Adapter)
+        return;
+    MDM_DEVICE *D = Q->Adapter->Device;
+    ULONG Session = Q->Adapter->Session;
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
+    NETPACKETQUEUE *Slot = Q->Rx ? &D->RxQueues[Session] : &D->TxQueues[Session];
+    if (*Slot == (NETPACKETQUEUE)Object)
+        *Slot = NULL;
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
+}
+
+static NTSTATUS InitQueue(NETADAPTER Adapter, NETPACKETQUEUE Queue, BOOLEAN Rx)
+{
+    MDM_QUEUE *Q = ModemQueue(Queue);
+    Q->Rx = Rx;
+    Q->Rings = Rx ? NetRxQueueGetRingCollection(Queue) : NetTxQueueGetRingCollection(Queue);
+    NET_EXTENSION_QUERY Query;
+    NET_EXTENSION_QUERY_INIT(&Query, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
+                             NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1, NetExtensionTypeFragment);
+    if (Rx)
+        NetRxQueueGetExtension(Queue, &Query, &Q->VirtualAddress);
+    else
+        NetTxQueueGetExtension(Queue, &Query, &Q->VirtualAddress);
+    if (!Q->VirtualAddress.Enabled)
+        return STATUS_NOT_SUPPORTED;
+    MDM_ADAPTER *A = ModemAdapter(Adapter);
+    Q->Adapter = A;
+    KIRQL Irql;
+    KeAcquireSpinLock(&A->Device->ObjectLock, &Irql);
+    NETPACKETQUEUE *Slot = Rx ? &A->Device->RxQueues[A->Session] : &A->Device->TxQueues[A->Session];
+    *Slot = Queue;
+    KeReleaseSpinLock(&A->Device->ObjectLock, Irql);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CreateTx(NETADAPTER Adapter, NETTXQUEUE_INIT *Init)
+{
+    NET_PACKET_QUEUE_CONFIG Config;
+    NET_PACKET_QUEUE_CONFIG_INIT(&Config, TxAdvance, TxNotify, TxCancel);
+    WDF_OBJECT_ATTRIBUTES Attributes;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, MDM_QUEUE);
+    Attributes.EvtCleanupCallback = QueueCleanup;
+    NETPACKETQUEUE Queue;
+    NTSTATUS Status = NetTxQueueCreate(Init, &Attributes, &Config, &Queue);
+    return NT_SUCCESS(Status) ? InitQueue(Adapter, Queue, FALSE) : Status;
+}
+
+static NTSTATUS CreateRx(NETADAPTER Adapter, NETRXQUEUE_INIT *Init)
+{
+    NET_PACKET_QUEUE_CONFIG Config;
+    NET_PACKET_QUEUE_CONFIG_INIT(&Config, RxAdvance, RxNotify, RxCancel);
+    WDF_OBJECT_ATTRIBUTES Attributes;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, MDM_QUEUE);
+    Attributes.EvtCleanupCallback = QueueCleanup;
+    NETPACKETQUEUE Queue;
+    NTSTATUS Status = NetRxQueueCreate(Init, &Attributes, &Config, &Queue);
+    return NT_SUCCESS(Status) ? InitQueue(Adapter, Queue, TRUE) : Status;
+}
+
+static VOID AdapterCleanup(WDFOBJECT Object)
+{
+    MDM_ADAPTER *A = ModemAdapter(Object);
+    if (!A->Device)
+        return;
+    KIRQL Irql;
+    KeAcquireSpinLock(&A->Device->ObjectLock, &Irql);
+    if (A->Device->Adapters[A->Session] == (NETADAPTER)Object)
+        A->Device->Adapters[A->Session] = NULL;
+    KeReleaseSpinLock(&A->Device->ObjectLock, Irql);
+}
+
+static NTSTATUS CreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *Init)
+{
+    NET_ADAPTER_DATAPATH_CALLBACKS Datapath;
+    NET_ADAPTER_DATAPATH_CALLBACKS_INIT(&Datapath, CreateTx, CreateRx);
+    NetAdapterInitSetDatapathCallbacks(Init, &Datapath);
+    WDF_OBJECT_ATTRIBUTES Attr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, MDM_ADAPTER);
+    Attr.EvtCleanupCallback = AdapterCleanup;
+    NETADAPTER Adapter;
+    NTSTATUS Status = NetAdapterCreate(Init, &Attr, &Adapter);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = MbbAdapterInitialize(Adapter);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    ULONG Session = MbbAdapterGetSessionId(Adapter);
+    if (Session >= MDM_MAX_SESSIONS)
+        return STATUS_NOT_SUPPORTED;
+    MDM_DEVICE *D = ModemDevice(Device);
+    *ModemAdapter(Adapter) = (MDM_ADAPTER){D, Session};
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES Link;
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&Link, 150000000ULL, 50000000ULL);
+    NetAdapterSetLinkLayerCapabilities(Adapter, &Link);
+    NetAdapterSetLinkLayerMtuSize(Adapter, MDM_IP_MTU);
+    NET_ADAPTER_TX_CAPABILITIES Tx;
+    NET_ADAPTER_TX_CAPABILITIES_INIT(&Tx, 1);
+    NET_ADAPTER_RX_CAPABILITIES Rx;
+    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&Rx, MDM_IP_MTU, 1);
+    NetAdapterSetDataPathCapabilities(Adapter, &Tx, &Rx);
+    SetLink(Adapter, FALSE);
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
+    if (D->Adapters[Session]) {
+        KeReleaseSpinLock(&D->ObjectLock, Irql);
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    D->Adapters[Session] = Adapter;
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
+    Status = NetAdapterStart(Adapter);
+    if (NT_SUCCESS(Status)) {
+        InterlockedOr(&D->LinkChanged, 1L << Session);
+        Publish(D);
+    }
+    return Status;
+}
+
+static BOOLEAN Interrupt(WDFINTERRUPT Object, ULONG Message)
+{
+    UNREFERENCED_PARAMETER(Message);
+    MDM_DEVICE *D = ModemDevice(WdfInterruptGetDevice(Object));
+    unsigned Line = ModemInterrupt(Object)->Line;
+    if (!D->Active)
+        return FALSE;
+    BOOLEAN Claimed = Line == 2 ? MdmDataInterrupt(&D->Data) : MdmControlInterrupt(&D->Control, Line);
+    if (Claimed && D->Ready)
+        WdfInterruptQueueDpcForIsr(Object);
+    return Claimed;
+}
+
+static VOID InterruptDpc(WDFINTERRUPT Object, WDFOBJECT Device)
+{
+    UNREFERENCED_PARAMETER(Object);
+    MDM_DEVICE *D = ModemDevice((WDFDEVICE)Device);
+    if (D->Active && D->Ready)
+        WdfWorkItemEnqueue(D->ServiceWork);
+}
+
+static BOOLEAN FenceInterrupt(WDFINTERRUPT Object, WDFCONTEXT Context)
+{
+    UNREFERENCED_PARAMETER(Object);
+    UNREFERENCED_PARAMETER(Context);
+    return TRUE;
+}
+
+static VOID PollTimer(WDFTIMER Timer)
+{
+    MDM_DEVICE *D = ModemDevice((WDFDEVICE)WdfTimerGetParentObject(Timer));
+    if (D->Active && D->Ready)
+        WdfWorkItemEnqueue(D->ServiceWork);
+}
+
+static NTSTATUS QueryRelations(WDFDEVICE Device, PIRP Irp)
+{
+    if (IoGetCurrentIrpStackLocation(Irp)->Parameters.QueryDeviceRelations.Type == PowerRelations) {
+        MDM_DEVICE *D = ModemDevice(Device);
+        KIRQL Irql;
+        KeAcquireSpinLock(&D->ObjectLock, &Irql);
+        PDEVICE_OBJECT Provider = D->PowerPdo;
+        if (Provider)
+            ObReferenceObject(Provider);
+        KeReleaseSpinLock(&D->ObjectLock, Irql);
+        if (Provider) {
+            PDEVICE_RELATIONS Old = (PDEVICE_RELATIONS)Irp->IoStatus.Information;
+            const ULONG Count = Old ? Old->Count : 0;
+            BOOLEAN Found = FALSE;
+            for (ULONG I = 0; I < Count; ++I)
+                Found |= Old->Objects[I] == Provider;
+            if (!Found) {
+                const SIZE_T Bytes = FIELD_OFFSET(DEVICE_RELATIONS, Objects) +
+                                     ((SIZE_T)Count + 1) * sizeof(PDEVICE_OBJECT);
+                PDEVICE_RELATIONS Relations = ExAllocatePool2(POOL_FLAG_NON_PAGED, Bytes, 'rDkM');
+                if (!Relations) {
+                    ObDereferenceObject(Provider);
+                    Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+                    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                if (Old) {
+                    RtlCopyMemory(Relations->Objects, Old->Objects, Count * sizeof(PDEVICE_OBJECT));
+                    ExFreePool(Old);
+                }
+                Relations->Count = Count + 1;
+                Relations->Objects[Count] = Provider;
+                Irp->IoStatus.Information = (ULONG_PTR)Relations;
+                Irp->IoStatus.Status = STATUS_SUCCESS;
+            } else {
+                ObDereferenceObject(Provider);
+            }
+        }
+    }
+    IoSkipCurrentIrpStackLocation(Irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+}
+
+static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
+{
+    static const uint64_t Addresses[] = {0x10209000, 0x1020a000, 0x10014000, 0x1022d000, 0x1022c000,
+                                       0x1022e000, 0x0d0cf000, MTK_CCCI_MEMORY_HANDOFF_ADDRESS,
+                                       MTK_CCCI_RUNTIME_ADDRESS};
+    static const ULONG Lines[] = {258, 259, 273, 142};
+    MDM_DEVICE *D = ModemDevice(Device);
+    const ULONG Count = WdfCmResourceListGetCount(Raw);
+    ULONG SeenMem = 0, SeenIrq = 0;
+    if (Count != WdfCmResourceListGetCount(Translated) || D->Data.Armed)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG Index = 0; Index < Count; ++Index) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR R = WdfCmResourceListGetDescriptor(Raw, Index);
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR T = WdfCmResourceListGetDescriptor(Translated, Index);
+        if (!R || !T || R->Type != T->Type)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (R->Type == CmResourceTypeMemory) {
+            unsigned Slot;
+            for (Slot = 0; Slot < RTL_NUMBER_OF(Addresses); ++Slot)
+                if ((uint64_t)R->u.Memory.Start.QuadPart == Addresses[Slot])
+                    break;
+            if (Slot == RTL_NUMBER_OF(Addresses) || (SeenMem & (1U << Slot)) ||
+                R->u.Memory.Length != (Slot < 7 ? 0x1000U : 0x40U) ||
+                T->u.Memory.Length != R->u.Memory.Length)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            ULONG Access = Slot < 6 ? PAGE_READWRITE : PAGE_READONLY;
+            D->Views[Slot] = (MDM_VIEW){MmMapIoSpaceEx(T->u.Memory.Start, T->u.Memory.Length,
+                                                       Access | PAGE_NOCACHE), T->u.Memory.Length};
+            if (!D->Views[Slot].Va)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            SeenMem |= 1U << Slot;
+        } else if (R->Type == CmResourceTypeInterrupt) {
+            unsigned Slot;
+            for (Slot = 0; Slot < RTL_NUMBER_OF(Lines); ++Slot)
+                if (R->u.Interrupt.Vector == Lines[Slot])
+                    break;
+            if (Slot == RTL_NUMBER_OF(Lines) || (SeenIrq & (1U << Slot)) ||
+                ((T->Flags & CM_RESOURCE_INTERRUPT_LATCHED) != 0) != (Slot == 3))
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            WDF_INTERRUPT_CONFIG Config;
+            WDF_INTERRUPT_CONFIG_INIT(&Config, Interrupt, InterruptDpc);
+            Config.InterruptRaw = R;
+            Config.InterruptTranslated = T;
+            WDF_OBJECT_ATTRIBUTES Attr;
+            WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, MDM_IRQ);
+            NTSTATUS Status = WdfInterruptCreate(Device, &Config, &Attr, &D->Irqs[Slot]);
+            if (!NT_SUCCESS(Status))
+                return Status;
+            ModemInterrupt(D->Irqs[Slot])->Line = Slot;
+            SeenIrq |= 1U << Slot;
+        }
+    }
+    if (SeenMem != ((1U << RTL_NUMBER_OF(Addresses)) - 1U) || SeenIrq != 0xfU)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (unsigned I = 0; I < RTL_NUMBER_OF(D->Data.Registers); ++I)
+        D->Data.Registers[I] = (volatile ULONG *)D->Views[I + 2].Va;
+    NTSTATUS Status = MdmControlPrepare(&D->Control, Device, D->Views[0], D->Views[1],
+                                       &D->Views[7], &D->Views[8]);
+    if (NT_SUCCESS(Status))
+        Status = MdmDataPrepare(&D->Data, WdfDeviceWdmGetPhysicalDevice(Device));
+    if (!NT_SUCCESS(Status))
+        return Status;
+    PDEVICE_OBJECT PowerPdo = WdfIoTargetWdmGetTargetPhysicalDevice(D->Control.PowerTarget);
+    if (!PowerPdo)
+        return STATUS_DEVICE_NOT_READY;
+    ObReferenceObject(PowerPdo);
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
+    D->PowerPdo = PowerPdo;
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
+    IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(Device), PowerRelations);
+    MBB_DEVICE_MBIM_PARAMETERS Params;
+    MBB_DEVICE_MBIM_PARAMETERS_INIT(&Params, MbbMbimVersion1Dot0, MDM_CONTROL_MTU,
+                                     MbbMbimExtendedVersion1Dot0);
+    MbbDeviceSetMbimParameters(Device, &Params);
+    return STATUS_SUCCESS;
+}
+
+static VOID BootWork(WDFWORKITEM Item)
+{
+    MDM_DEVICE *D = ModemDevice((WDFDEVICE)WdfWorkItemGetParentObject(Item));
+    if (!D->Active)
+        return;
+    NTSTATUS Status = MdmControlStart(&D->Control);
+    if (!D->Active)
+        return;
+    WdfWaitLockAcquire(D->ControlLock, NULL);
+    MbimCoreSetModemState(&D->Mbim, NT_SUCCESS(Status) ? MbimModemReady : MbimModemFailed, NowMs());
+    InterlockedExchange(&D->Ready, NT_SUCCESS(Status));
+    WdfWaitLockRelease(D->ControlLock);
+    Publish(D);
+    if (NT_SUCCESS(Status)) {
+        WdfWorkItemEnqueue(D->ServiceWork);
+    } else {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "MtkWwan: modem startup %#lx\n", Status);
+        WdfDeviceSetFailed(D->Device, WdfDeviceFailedNoRestart);
+    }
+}
+
+static VOID ServiceWork(WDFWORKITEM Item)
+{
+    MDM_DEVICE *D = ModemDevice((WDFDEVICE)WdfWorkItemGetParentObject(Item));
+    if (!D->Active || !D->Ready)
+        return;
+    BOOLEAN Tx;
+    ULONG Rx = MdmDataService(&D->Data, &Tx);
+    WdfWaitLockAcquire(D->ControlLock, NULL);
+    BOOLEAN Fault = D->Data.Failed || !MdmControlService(&D->Control);
+    if (Fault) {
+        InterlockedExchange(&D->Ready, 0);
+        MbimCoreSetModemState(&D->Mbim, MbimModemFailed, NowMs());
+    } else {
+        MbimCoreTick(&D->Mbim, NowMs());
+    }
+    WdfWaitLockRelease(D->ControlLock);
+    Publish(D);
+    // Poll pending TX as a retry for a busy MMIO doorbell with no completion.
+    NotifyQueues(D, Rx, Tx || !Fault);
+    if (Fault)
+        WdfDeviceSetFailed(D->Device, WdfDeviceFailedNoRestart);
+}
+
+static NTSTATUS StartDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+{
+    UNREFERENCED_PARAMETER(PreviousState);
+    MDM_DEVICE *D = ModemDevice(Device);
+    if (D->Data.Armed || D->Control.NeedsPowerOff)
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    InterlockedExchange(&D->Control.Stopping, 0);
+    InterlockedExchange(&D->Active, 1);
+    WdfWaitLockAcquire(D->ControlLock, NULL);
+    MbimCoreSetModemState(&D->Mbim, MbimModemBooting, NowMs());
+    WdfWaitLockRelease(D->ControlLock);
+    WdfWorkItemEnqueue(D->BootWork);
+    WdfTimerStart(D->Timer, WDF_REL_TIMEOUT_IN_MS(MDM_POLL_MS));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    UNREFERENCED_PARAMETER(TargetState);
+    MDM_DEVICE *D = ModemDevice(Device);
+    InterlockedExchange(&D->Active, 0);
+    InterlockedExchange(&D->Ready, 0);
+    InterlockedExchange(&D->Control.Stopping, 1);
+    WdfTimerStop(D->Timer, TRUE);
+    for (unsigned I = 0; I < RTL_NUMBER_OF(D->Irqs); ++I)
+        if (D->Irqs[I])
+            WdfInterruptSynchronize(D->Irqs[I], FenceInterrupt, NULL);
+    WdfWorkItemFlush(D->BootWork);
+    WdfWorkItemFlush(D->ServiceWork);
+    WdfWaitLockAcquire(D->ControlLock, NULL);
+    MbimCoreSetModemState(&D->Mbim, MbimModemOff, NowMs());
+    WdfWaitLockRelease(D->ControlLock);
+    Publish(D);
+    if (D->Removed)
+        return STATUS_SUCCESS;
+    BOOLEAN Armed = D->Data.Armed;
+    NTSTATUS Data = MdmDataStop(&D->Data);
+    if (Armed) {
+        NTSTATUS Reset = MdmControlResetData(&D->Control);
+        if (NT_SUCCESS(Reset)) {
+            D->Data.Armed = FALSE;
+            Data = STATUS_SUCCESS;
+        } else if (NT_SUCCESS(Data)) {
+            Data = Reset;
+        }
+    }
+    NTSTATUS Power = MdmControlStop(&D->Control);
+    return NT_SUCCESS(Data) ? Power : Data;
+}
+
+static VOID SurpriseRemoval(WDFDEVICE Device)
+{
+    MDM_DEVICE *D = ModemDevice(Device);
+    InterlockedExchange(&D->Active, 0);
+    InterlockedExchange(&D->Control.Stopping, 1);
+    InterlockedExchange(&D->Data.Online, 0);
+    InterlockedExchange(&D->Removed, 1);
+}
+
+static NTSTATUS ReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
+{
+    UNREFERENCED_PARAMETER(Translated);
+    MDM_DEVICE *D = ModemDevice(Device);
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
+    PDEVICE_OBJECT PowerPdo = D->PowerPdo;
+    D->PowerPdo = NULL;
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
+    if (PowerPdo) {
+        ObDereferenceObject(PowerPdo);
+        IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(Device), PowerRelations);
+    }
+    MdmDataRelease(&D->Data);
+    MdmControlRelease(&D->Control);
+    for (unsigned I = 0; I < RTL_NUMBER_OF(D->Irqs); ++I) {
+        if (D->Irqs[I])
+            WdfObjectDelete(D->Irqs[I]);
+        D->Irqs[I] = NULL;
+    }
+    for (unsigned I = 0; I < RTL_NUMBER_OF(D->Views); ++I) {
+        if (D->Views[I].Va)
+            MmUnmapIoSpace(D->Views[I].Va, D->Views[I].Bytes);
+        D->Views[I].Va = NULL;
+        D->Views[I].Bytes = 0;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    NTSTATUS Status = NetDeviceInitConfig(Init);
+    if (NT_SUCCESS(Status))
+        Status = MbbDeviceInitConfig(Init);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
+    Pnp.EvtDevicePrepareHardware = PrepareHardware;
+    Pnp.EvtDeviceReleaseHardware = ReleaseHardware;
+    Pnp.EvtDeviceD0EntryPostInterruptsEnabled = StartDevice;
+    Pnp.EvtDeviceD0ExitPreInterruptsDisabled = StopDevice;
+    Pnp.EvtDeviceSurpriseRemoval = SurpriseRemoval;
+    WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Pnp);
+    UCHAR Minor = IRP_MN_QUERY_DEVICE_RELATIONS;
+    Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(Init, QueryRelations, IRP_MJ_PNP, &Minor, 1);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    WDF_OBJECT_ATTRIBUTES Attr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, MDM_DEVICE);
+    Attr.ExecutionLevel = WdfExecutionLevelPassive;
+    Attr.SynchronizationScope = WdfSynchronizationScopeNone;
+    WDFDEVICE Device;
+    Status = WdfDeviceCreate(&Init, &Attr, &Device);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    MDM_DEVICE *D = ModemDevice(Device);
+    D->Device = Device;
+    KeInitializeSpinLock(&D->ObjectLock);
+    KeInitializeSpinLock(&D->Data.Lock);
+    D->Control.Context = D;
+    D->Control.StartData = StartData;
+    D->Control.AtReceive = AtReceive;
+    MBIM_CORE_CONFIG Mbim = {.MaxControlTransfer = MDM_CONTROL_MTU, .MaxSessions = MDM_MAX_SESSIONS,
+                             .CidBase = 1, .DefaultMtu = MDM_IP_MTU, .MtkDialect = true,
+                             .HardwareInfo = "MediaTek MT6789"};
+    MBIM_CORE_IO Io = {D, AtWrite, ResponseReady, SessionChanged, PacketStats};
+    MbimCoreInitialize(&D->Mbim, &Mbim, &Io);
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attr);
+    Attr.ParentObject = Device;
+    Status = WdfWaitLockCreate(&Attr, &D->ControlLock);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    WDF_WORKITEM_CONFIG Work;
+    WDF_WORKITEM_CONFIG_INIT(&Work, BootWork);
+    Work.AutomaticSerialization = FALSE;
+    Status = WdfWorkItemCreate(&Work, &Attr, &D->BootWork);
+    WDF_WORKITEM_CONFIG_INIT(&Work, ServiceWork);
+    Work.AutomaticSerialization = FALSE;
+    if (NT_SUCCESS(Status))
+        Status = WdfWorkItemCreate(&Work, &Attr, &D->ServiceWork);
+    WDF_TIMER_CONFIG Timer;
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&Timer, PollTimer, MDM_POLL_MS);
+    Timer.AutomaticSerialization = FALSE;
+    // PollTimer queues the PASSIVE-level modem worker from a periodic DPC.
+    Attr.ExecutionLevel = WdfExecutionLevelDispatch;
+    if (NT_SUCCESS(Status))
+        Status = WdfTimerCreate(&Timer, &Attr, &D->Timer);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    MBB_DEVICE_CONFIG Mbb;
+    MBB_DEVICE_CONFIG_INIT(&Mbb, SendFragment, ReceiveFragment, SendService, CreateAdapter);
+    return MbbDeviceInitialize(Device, &Mbb);
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry)
+{
+    WDF_DRIVER_CONFIG Config;
+    WDF_DRIVER_CONFIG_INIT(&Config, AddDevice);
+    return WdfDriverCreate(Driver, Registry, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
+}

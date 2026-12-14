@@ -10,17 +10,26 @@ static ULONG Failure,Checks,MutexDepth;
 static KMDDOD_INITIALIZATION_DATA Registered;
 static __declspec(align(16)) UCHAR Pool[512*1024];
 static SIZE_T PoolNext;
-static ULONG Allocations,Frees,Maps,Unmaps,Locks,Unlocks,Mdls,MdlFrees;
-static BOOLEAN PoolFail,MapFail,MdlFail,MdlMapFail;
+static ULONG Allocations,Frees,Maps,NocacheMaps,Unmaps,Locks,Unlocks,Mdls,MdlFrees;
+static BOOLEAN PoolFail,MapFail,WcRefused,MdlFail,MdlMapFail;
 static ULONG AcpiBad,AcpiCalls,AcquireFail,AcquireMismatch,AcquireCalls,ResumeDiagnostics;
 static SIZE_T MappedLength;
 static MTK_FB_HANDOFF H;
 static UCHAR Fb[4096],Source[4096],Before[4096];
 static MDL Mdl;
+static MTK_DISPLAY_START_RECORD LastStart;
+static ULONG StartRecords;
+static MTK_DISPLAY_POWER_LOG PowerLog;
+static ULONG PowerRecords;
+static const MTK_DISPLAY_POWER_ENTRY& LastPower() {
+    return PowerLog.Entries[(PowerRecords-1)%ARRAYSIZE(PowerLog.Entries)];
+}
 static void Reset() {
     CHECK(MutexDepth==0);
-    PoolNext=0;Allocations=Frees=Maps=Unmaps=Locks=Unlocks=Mdls=MdlFrees=0;
-    PoolFail=MapFail=MdlFail=MdlMapFail=FALSE;
+    PowerRecords=0;memset(&PowerLog,0,sizeof(PowerLog));
+    StartRecords=0;memset(&LastStart,0,sizeof(LastStart));
+    PoolNext=0;Allocations=Frees=Maps=NocacheMaps=Unmaps=Locks=Unlocks=Mdls=MdlFrees=0;
+    PoolFail=MapFail=WcRefused=MdlFail=MdlMapFail=FALSE;
     AcpiBad=AcpiCalls=AcquireFail=AcquireMismatch=AcquireCalls=ResumeDiagnostics=0;MappedLength=0;
     H={1,1,0x80000000,4096,16,8,80,1,0};
     memset(Fb,0xa5,sizeof(Fb));memset(Source,0x37,sizeof(Source));
@@ -31,6 +40,27 @@ ULONG FakeDebugPrintEx(ULONG component,ULONG level,PCSTR format,...) {
     ResumeDiagnostics++;return 0;
 }
 decltype(&DbgPrintEx) __imp_DbgPrintEx=FakeDebugPrintEx;
+static BOOLEAN SameText(PCWSTR a,PCWSTR b) {
+    if (!a || !b) return FALSE;
+    while (*a && *a==*b) { a++; b++; }
+    return *a==*b;
+}
+/* The start record is written whole, after the present mutex is released. */
+NTSTATUS NTAPI FakeWriteRegistry(ULONG relative,PCWSTR path,PCWSTR name,ULONG type,PVOID data,ULONG length) {
+    CHECK(relative==RTL_REGISTRY_SERVICES && SameText(path,L"MtkDisplay") && !MutexDepth);
+    if (SameText(name,L"MtkDisplayPower")) {
+        CHECK(type==REG_BINARY && data && length==sizeof(PowerLog));
+        if (data && length==sizeof(PowerLog)) memcpy(&PowerLog,data,sizeof(PowerLog));
+        PowerRecords++;
+        CHECK(LastPower().Version==1 && LastPower().Sequence==PowerRecords);
+        return STATUS_SUCCESS;
+    }
+    CHECK(SameText(name,L"MtkDisplayStart"));
+    CHECK(type==REG_BINARY && data && length==sizeof(MTK_DISPLAY_START_RECORD) && MutexDepth==0);
+    if (data && length==sizeof(LastStart)) memcpy(&LastStart,data,sizeof(LastStart));
+    StartRecords++;return STATUS_SUCCESS;
+}
+decltype(&RtlWriteRegistryValue) __imp_RtlWriteRegistryValue=FakeWriteRegistry;
 VOID KeInitializeMutex(PRKMUTEX mutex,ULONG level) { CHECK(mutex && !level);memset(mutex,0,sizeof(*mutex)); }
 NTSTATUS KeWaitForSingleObject(PVOID object,KWAIT_REASON reason,KPROCESSOR_MODE mode,BOOLEAN alert,PLARGE_INTEGER timeout) {
     CHECK(object && reason==Executive && mode==KernelMode && !alert && !timeout);MutexDepth++;return STATUS_SUCCESS;
@@ -43,9 +73,17 @@ PVOID ExAllocatePool2(POOL_FLAGS flags,SIZE_T bytes,ULONG tag) {
     void *p=Pool+PoolNext; PoolNext=(PoolNext+bytes+15)&~15ULL; Allocations++;memset(p,0,bytes);return p;
 }
 VOID ExFreePoolWithTag(PVOID p,ULONG tag) { CHECK(p>=Pool && p<Pool+sizeof(Pool));UNREFERENCED_PARAMETER(tag);Frees++; }
+/* Write-combined first; Device memory (PAGE_NOCACHE) only after a refusal.
+ * Maps counts map sequences (each starts write-combined). */
 PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS a,SIZE_T n,ULONG protect) {
-    CHECK(a.QuadPart==H.Base && n==H.Pitch*H.Height && protect==(PAGE_READWRITE|PAGE_NOCACHE));
-    Maps++;if(MapFail)return NULL;MappedLength=n;return Fb;
+    CHECK(a.QuadPart==H.Base && n==H.Pitch*H.Height);
+    if (protect==(PAGE_READWRITE|PAGE_WRITECOMBINE)) {
+        Maps++;if(MapFail || WcRefused)return NULL;
+    } else {
+        CHECK(protect==(PAGE_READWRITE|PAGE_NOCACHE) && (MapFail || WcRefused));
+        NocacheMaps++;if(MapFail)return NULL;
+    }
+    MappedLength=n;return Fb;
 }
 VOID MmUnmapIoSpace(PVOID p,SIZE_T n) { CHECK(p==Fb && n==MappedLength);Unmaps++;MappedLength=0; }
 PMDL IoAllocateMdl(PVOID p,ULONG n,BOOLEAN secondary,BOOLEAN quota,PIRP irp) {
@@ -130,6 +168,13 @@ static NTSTATUS Start(PVOID ctx) {
     if (NT_SUCCESS(status)) CHECK(views==1 && children==1);
     else CHECK(views==0 && children==0);
     return status;
+}
+// One record per StartDevice, with the failing step, its status and the
+// CheckHardware sub-step.
+static void CheckStart(ULONG step,NTSTATUS status,ULONG check) {
+    CHECK(StartRecords==1 && LastStart.Version==MTK_DISPLAY_START_RECORD_VERSION);
+    CHECK(LastStart.Size==sizeof(LastStart) && LastStart.Size==108 && LastStart.Starts==1);
+    CHECK(LastStart.Step==step && LastStart.Status==status && LastStart.CheckStep==check);
 }
 static D3DKMDT_VIDPN_SOURCE_MODE Mode(unsigned w,unsigned h) {
     D3DKMDT_VIDPN_SOURCE_MODE s={};s.Type=D3DKMDT_RMT_GRAPHICS;
@@ -269,6 +314,72 @@ static void Enable(PVOID d,unsigned r=0) {
     Pinned.Format.Graphics.PrimSurfSize.cx--;
     CHECK(!SourceRefs && !ModeRefs && !PathRefs && !TargetRefs && !TargetModeRefs);
 }
+static void TestResumeFrame() {
+    Reset();auto ctx=Add();CHECK(Start(ctx)==STATUS_SUCCESS);Enable(ctx);
+    DXGKARG_PRESENT_DISPLAYONLY p={};p.pSource=Source;p.BytesPerPixel=4;p.Pitch=80;
+    RECT rect={0,0,16,8};p.NumDirtyRects=1;p.pDirtyRect=&rect;
+    Source[7*80+60]=0xfe;
+    CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS);
+    // Child off, hybrid shutdown abandoned, adapter back before the child.
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD3,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,PowerActionHibernate)==STATUS_SUCCESS);
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(!Fb[0] && !MappedLength);
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(Fb[0]==0x37 && Fb[7*80+60]==0xfe && Fb[640]==0xa5);
+    CHECK(LastPower().Event==MTK_CHILD && LastPower().Step==MTK_START_DONE &&
+        LastPower().Restored==1 && LastPower().Presents==1 && !LastPower().Deferred &&
+        LastPower().PostBase==H.Base && LastPower().DfbiBase==H.Base);
+    CHECK(PowerLog.Entries[(PowerRecords-3)%8].Action==PowerActionHibernate);
+    // Paint while gated. No source pointer may be retained past the call.
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD3,PowerActionNone)==STATUS_SUCCESS);
+    Source[0]=0x51;rect.right=1;rect.bottom=1;
+    CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS && !Fb[0]);
+    memset(Source,0x22,sizeof(Source));
+    H.Pitch=96;H.Base+=4096;
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(Fb[0]==0x51 && Fb[7*96+60]==0xfe && !Fb[767] && Fb[768]==0xa5);
+    CHECK(LastPower().Deferred==1 && !LastPower().Dropped && LastPower().Restored==2);
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD3,PowerActionNone)==STATUS_SUCCESS);
+    AcquireMismatch=2;
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(!Fb[0] && !MappedLength && LastPower().Step==MTK_START_POST_MISMATCH &&
+        LastPower().ResumeStatus==STATUS_GRAPHICS_DRIVER_MISMATCH && !(LastPower().Flags&1) &&
+        LastPower().PostBase!=LastPower().DfbiBase);
+    AcquireMismatch=0;
+    DXGKARG_SETVIDPNSOURCEVISIBILITY v={};v.Visible=TRUE;
+    CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(ctx,&v)==STATUS_SUCCESS);
+    CHECK(Fb[0]==0x51 && LastPower().Event==MTK_VISIBILITY && LastPower().Restored==3);
+    // Hide invalidates the old image. A replacement stays hidden until requested.
+    v.Visible=FALSE;
+    CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(ctx,&v)==STATUS_SUCCESS && !Fb[0]);
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD3,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(!Fb[0] && (LastPower().Flags&2) && !(LastPower().Flags&8));
+    CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS && !Fb[0]);
+    v.Visible=TRUE;
+    CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(ctx,&v)==STATUS_SUCCESS);
+    CHECK(Fb[0]==0x22 && Fb[7*96+60]==0x22 && LastPower().Restored==4 && PowerRecords>8);
+    Registered.DxgkDdiRemoveDevice(ctx);
+    CHECK(Allocations==Frees && Maps==Unmaps && Locks==Unlocks && Mdls==MdlFrees);
+}
+
+static void TestNoShadow() {
+    Reset();auto ctx=Add();PoolFail=TRUE;
+    CHECK(Start(ctx)==STATUS_SUCCESS);
+    PoolFail=FALSE;Enable(ctx);
+    CHECK(!(LastPower().Flags&4));
+    DXGKARG_PRESENT_DISPLAYONLY p={};p.pSource=Source;p.BytesPerPixel=4;p.Pitch=80;
+    RECT rect={0,0,1,1};p.NumDirtyRects=1;p.pDirtyRect=&rect;
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD3,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS && !Fb[0]);
+    CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    CHECK(LastPower().Dropped==1 && !LastPower().Restored && !Fb[0]);
+    CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS && Fb[7*80+60]==0x37);
+    Registered.DxgkDdiRemoveDevice(ctx);
+    CHECK(Allocations==Frees && Maps==Unmaps && Locks==Unlocks && Mdls==MdlFrees);
+}
+
 static void TestPowerLifecycle() {
     for(unsigned state=PowerDeviceD1;state<=PowerDeviceD3;state++) {
         Reset();auto ctx=Add();CHECK(Start(ctx)==STATUS_SUCCESS);Enable(ctx);
@@ -280,7 +391,7 @@ static void TestPowerLifecycle() {
         CHECK(AcquireCalls==1 && Maps==1 && Unmaps==1 && !d->IsScanoutReady());
         CHECK(Fb[0]==0 && Fb[639]==0 && Fb[640]==0xa5);
         memcpy(Before,Fb,sizeof(Fb));
-        // Presents are honored (dropped) while gated; visibility and commits are recorded.
+        // A gated present updates only the shadow. Visibility and commits are recorded.
         CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS);
         DXGKARG_SETVIDPNSOURCEVISIBILITY visibility={};visibility.Visible=TRUE;
         CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(ctx,&visibility)==STATUS_SUCCESS);
@@ -329,6 +440,9 @@ static void TestPowerLifecycle() {
             continue;
         }
         CHECK(!NT_SUCCESS(d->GetLastResumeStatus()) && !d->IsScanoutReady() && ResumeDiagnostics==1);
+        CHECK(LastPower().ResumeStatus==d->GetLastResumeStatus() && !(LastPower().Flags&1));
+        if (bad==0) CHECK(LastPower().CheckStep==MTK_CHECK_HID_EVAL && !LastPower().PostWidth);
+        if (bad==6) CHECK(LastPower().Step==MTK_START_MAP && LastPower().PostWidth==16);
         CHECK(!d->GetCurrentMode(0)->FrameBuffer.Ptr && !d->GetCurrentMode(0)->Flags.FrameBufferIsActive);
         CHECK(!memcmp(Before,Fb,sizeof(Fb)) && Unmaps==1);
         UINT w,h;D3DDDIFORMAT format;DXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS flags={};
@@ -363,6 +477,7 @@ static void TestPowerLifecycle() {
         DXGKARG_SETVIDPNSOURCEVISIBILITY visibility={};visibility.Visible=TRUE;
         CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(ctx,&visibility)==STATUS_SUCCESS);
         CHECK(AcquireCalls==2 && Maps==2 && ((BASIC_DISPLAY_DRIVER*)ctx)->IsScanoutReady());
+        CHECK(!Fb[0] && !LastPower().Restored);
         p.Pitch=48;p.Flags.Rotate=TRUE;rect.right=8;rect.bottom=16;
         CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&p)==STATUS_SUCCESS && Fb[0]==0x37);
         Registered.DxgkDdiRemoveDevice(ctx);CHECK(Unmaps==2 && Allocations==Frees && !ResumeDiagnostics);
@@ -395,18 +510,54 @@ extern "C" ULONG TestMain() {
     for(unsigned bad=0;bad<=13;bad++) {
         bool good=bad==0 || bad==9 || bad==10 || bad==11;
         Reset();auto ctx=Add();AcpiBad=bad;CHECK(NT_SUCCESS(Start(ctx))==good);
+        if (good) {
+            CheckStart(MTK_START_DONE,STATUS_SUCCESS,MTK_CHECK_DONE);
+            CHECK(LastStart.PostWidth==16 && LastStart.PostHeight==8 && LastStart.PostPitch==80 &&
+                LastStart.PostPhysicAddress==H.Base && LastStart.PostColorFormat==D3DDDIFMT_X8R8G8B8);
+            CHECK(LastStart.Dfbi.Ready==1 && LastStart.Dfbi.Base==H.Base && LastStart.Dfbi.Width==16 &&
+                LastStart.Dfbi.Height==8 && LastStart.Dfbi.Pitch==80 && LastStart.CheckStatus==STATUS_SUCCESS);
+        } else if (bad==1) {
+            CheckStart(MTK_START_CHECK_FIRST,STATUS_IO_DEVICE_ERROR,MTK_CHECK_HID_EVAL);
+            CHECK(LastStart.CheckStatus==STATUS_IO_DEVICE_ERROR && !LastStart.PostWidth && !LastStart.Dfbi.Ready);
+        } else if (bad==2 || bad==7 || bad==12 || bad==13) {
+            CheckStart(MTK_START_CHECK_FIRST,STATUS_GRAPHICS_DRIVER_MISMATCH,MTK_CHECK_HID_CONTENT);
+        } else if (bad==8) {
+            // The second DFBI read differs from the first one (Width).
+            CheckStart(MTK_START_HANDOFF_CHANGED,STATUS_GRAPHICS_DRIVER_MISMATCH,MTK_CHECK_DONE);
+            CHECK(LastStart.Dfbi.Width==17 && LastStart.PostWidth==16);
+        } else {
+            CheckStart(MTK_START_CHECK_FIRST,STATUS_ACPI_INVALID_DATA,MTK_CHECK_DFBI_BUFFER);
+            CHECK(LastStart.CheckStatus==STATUS_ACPI_INVALID_DATA && !LastStart.Dfbi.Ready);
+        }
         Registered.DxgkDdiRemoveDevice(ctx);CHECK(Allocations==Frees && Maps==(good?1:0) && Maps==Unmaps);
     }
     for(unsigned bad=1;bad<=4;bad++) {
         Reset();auto ctx=Add();AcquireMismatch=bad;CHECK(!NT_SUCCESS(Start(ctx)));
+        // The POST information is recorded as Dxgk returned it.
+        CheckStart(MTK_START_POST_MISMATCH,STATUS_GRAPHICS_DRIVER_MISMATCH,MTK_CHECK_DONE);
+        CHECK(bad!=1 || LastStart.PostWidth==17);
+        CHECK(bad!=2 || LastStart.PostPhysicAddress==H.Base+4096);
+        CHECK(bad!=3 || LastStart.PostColorFormat==D3DDDIFMT_R5G6B5);
+        CHECK(bad!=4 || LastStart.PostTargetId==1);
         Registered.DxgkDdiRemoveDevice(ctx);CHECK(Allocations==Frees && !Maps);
     }
-    Reset();auto ctx=Add();AcquireFail=1;CHECK(!NT_SUCCESS(Start(ctx)));Registered.DxgkDdiRemoveDevice(ctx);
+    Reset();auto ctx=Add();AcquireFail=1;CHECK(!NT_SUCCESS(Start(ctx)));
+    CheckStart(MTK_START_ACQUIRE_POST,STATUS_UNSUCCESSFUL,MTK_CHECK_DONE);
+    Registered.DxgkDdiRemoveDevice(ctx);
     // Not the POST device: never adopt a framebuffer another driver may own.
-    Reset();ctx=Add();AcquireMismatch=6;CHECK(!NT_SUCCESS(Start(ctx)) && !Maps);Registered.DxgkDdiRemoveDevice(ctx);
+    Reset();ctx=Add();AcquireMismatch=6;CHECK(!NT_SUCCESS(Start(ctx)) && !Maps);
+    CheckStart(MTK_START_POST_MISMATCH,STATUS_GRAPHICS_DRIVER_MISMATCH,MTK_CHECK_DONE);
+    CHECK(!LastStart.PostWidth && LastStart.Dfbi.Width==16);
+    Registered.DxgkDdiRemoveDevice(ctx);
+    /* A refused write-combined map falls back to Device memory and still starts. */
+    Reset();WcRefused=TRUE;ctx=Add();CHECK(NT_SUCCESS(Start(ctx)) && Maps==1 && NocacheMaps==1);
+    Registered.DxgkDdiRemoveDevice(ctx);CHECK(Unmaps==1 && Allocations==Frees);
     // Boot-time POST data: uninitialized TargetId and an ignorable R8G8B8 report.
     for(unsigned quirk=7;quirk<=8;quirk++) {
         Reset();ctx=Add();AcquireMismatch=quirk;CHECK(Start(ctx)==STATUS_SUCCESS && Maps==1);
+        CheckStart(MTK_START_DONE,STATUS_SUCCESS,MTK_CHECK_DONE);
+        CHECK(quirk!=7 || LastStart.PostTargetId==D3DDDI_ID_UNINITIALIZED);
+        CHECK(quirk!=8 || LastStart.PostColorFormat==D3DDDIFMT_R8G8B8);
         auto d=(BASIC_DISPLAY_DRIVER*)ctx;
         CHECK(d->GetCurrentMode(0)->DispInfo.TargetId==0 && d->GetCurrentMode(0)->DispInfo.ColorFormat==D3DDDIFMT_X8R8G8B8);
         Enable(ctx);
@@ -418,8 +569,23 @@ extern "C" ULONG TestMain() {
     Reset();ctx=Add();AcquireMismatch=5;CHECK(Start(ctx)==STATUS_SUCCESS);Registered.DxgkDdiRemoveDevice(ctx);
     Reset();ctx=Add();MapFail=TRUE;
     CHECK(Start(ctx)==STATUS_NO_MEMORY && Maps==1 && !Unmaps && Fb[0]==0xa5);
+    CheckStart(MTK_START_MAP,STATUS_NO_MEMORY,MTK_CHECK_DONE);
     Registered.DxgkDdiRemoveDevice(ctx);CHECK(Allocations==Frees && !Unmaps);
     Reset();ctx=Add();H.Ready=0;CHECK(Start(ctx)==STATUS_DEVICE_NOT_READY);
+    // The rejected DFBI is recorded raw.
+    CheckStart(MTK_START_CHECK_FIRST,STATUS_DEVICE_NOT_READY,MTK_CHECK_HANDOFF);
+    CHECK(LastStart.CheckStatus==STATUS_DEVICE_NOT_READY && !LastStart.Dfbi.Ready && LastStart.Dfbi.Base==H.Base);
+    Registered.DxgkDdiRemoveDevice(ctx);
+    // A second start is refused and recorded; the count is per device.
+    Reset();ctx=Add();CHECK(Start(ctx)==STATUS_SUCCESS);
+    {
+        DXGKRNL_INTERFACE i={};DXGK_START_INFO start={};ULONG views=99,children=99;
+        i.DeviceHandle=(HANDLE)0x1234;i.DxgkCbGetDeviceInformation=DeviceInfo;
+        i.DxgkCbEvalAcpiMethod=Acpi;i.DxgkCbAcquirePostDisplayOwnership=Acquire;
+        CHECK(Registered.DxgkDdiStartDevice(ctx,&start,&i,&views,&children)==STATUS_INVALID_PARAMETER);
+        CHECK(StartRecords==2 && LastStart.Step==MTK_START_PARAMETERS && LastStart.Status==STATUS_INVALID_PARAMETER);
+        CHECK(LastStart.Starts==2 && !LastStart.CheckStep && !LastStart.Dfbi.Ready && !LastStart.PostWidth);
+    }
     Registered.DxgkDdiRemoveDevice(ctx);
     Reset();ctx=Add();CHECK(Start(ctx)==STATUS_SUCCESS);SetupVidpn(0);Unpinned=TRUE;
     Path.ContentTransformation.Rotation=D3DKMDT_VPPR_UNPINNED;
@@ -436,7 +602,7 @@ extern "C" ULONG TestMain() {
         present.Pitch=(r&1)?48:80;present.Flags.Rotate=TRUE;
         RECT rect={0,0,(r&1)?8:16,(r&1)?16:8};present.NumDirtyRects=1;present.pDirtyRect=&rect;
         CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&present)==STATUS_SUCCESS && Fb[0]==0x37 && Fb[640]==0xa5);
-        CHECK(Mdls==1 && MdlFrees==1 && Locks==1 && Unlocks==1 && Allocations==Frees+1);
+        CHECK(Mdls==1 && MdlFrees==1 && Locks==1 && Unlocks==1 && Allocations==Frees+2);
         memcpy(Before,Fb,sizeof(Fb));rect.right++;
         CHECK(Registered.DxgkDdiPresentDisplayOnly(ctx,&present)==STATUS_INVALID_PARAMETER && !memcmp(Before,Fb,sizeof(Fb)));
         rect.right--;present.BytesPerPixel=8;
@@ -450,6 +616,7 @@ extern "C" ULONG TestMain() {
         PoolFail=FALSE;
         CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD3,PowerActionSleep)==STATUS_SUCCESS);
         CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+        CHECK(!memcmp(Before,Fb,sizeof(Fb)) && LastPower().Restored==1);
         DXGK_CHILD_DESCRIPTOR children[2];
         CHECK(Registered.DxgkDdiQueryChildRelations(ctx,children,sizeof(children[0]))==STATUS_BUFFER_TOO_SMALL);
         CHECK(Registered.DxgkDdiQueryChildRelations(ctx,children,sizeof(children))==STATUS_SUCCESS && !children[1].ChildUid);
@@ -468,5 +635,7 @@ extern "C" ULONG TestMain() {
         CHECK(Allocations==Frees && Mdls==MdlFrees && Locks==Unlocks);
     }
     TestPowerLifecycle();
+    TestResumeFrame();
+    TestNoShadow();
     return Failure;
 }

@@ -4,13 +4,13 @@
 #pragma code_seg("PAGE")
 BDD_HWBLT::BDD_HWBLT() : m_SourceId(0), m_DevExt(NULL) {}
 BDD_HWBLT::~BDD_HWBLT() {}
-NTSTATUS BDD_HWBLT::ExecutePresentDisplayOnly(BYTE *DstAddr,UINT DstBitPerPixel,
+NTSTATUS BDD_HWBLT::ExecutePresentDisplayOnly(BYTE *DstAddr,BYTE *Shadow,UINT DstBitPerPixel,
     BYTE *SrcAddr,UINT SrcBytesPerPixel,LONG SrcPitch,ULONG NumMoves,
     D3DKMT_MOVE_RECT *Moves,ULONG NumDirtyRects,RECT *DirtyRect,
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation) {
     PAGED_CODE();
     const CURRENT_BDD_MODE *m = m_DevExt->GetCurrentMode(m_SourceId);
-    if (!m || DstBitPerPixel != 32 || SrcBytesPerPixel != 4 || SrcPitch <= 0 ||
+    if (!m || (!DstAddr && !Shadow) || DstBitPerPixel != 32 || SrcBytesPerPixel != 4 || SrcPitch <= 0 ||
         SrcPitch > 65536 || !SrcAddr || Rotation < D3DKMDT_VPPR_IDENTITY ||
         Rotation > D3DKMDT_VPPR_ROTATE270 || NumMoves > MTK_FB_MAX_RECTS ||
         NumDirtyRects > MTK_FB_MAX_RECTS-NumMoves ||
@@ -45,11 +45,18 @@ NTSTATUS BDD_HWBLT::ExecutePresentDisplayOnly(BYTE *DstAddr,UINT DstBitPerPixel,
                 if (source) {
                     MTK_FB_RECT full = {0,0,(int32_t)sw,(int32_t)sh};
                     // Validate every submitted rectangle before replacing by a full repaint.
-                    status = MtkFbPresent(DstAddr,m->DispInfo.Width,m->DispInfo.Height,m->DispInfo.Pitch,dn,
-                        source,sw,sh,SrcPitch,sn,rot,
-                        m->Flags.FullscreenPresent ? NULL : moves,m->Flags.FullscreenPresent ? 0 : NumMoves,
-                        m->Flags.FullscreenPresent ? &full : rects,m->Flags.FullscreenPresent ? 1 : NumDirtyRects)
-                        ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+                    const bool repaint = m->Flags.FullscreenPresent;
+                    auto paint = [&](BYTE *dst,UINT pitch) {
+                        return MtkFbPresent(dst,m->DispInfo.Width,m->DispInfo.Height,pitch,
+                            (SIZE_T)pitch*m->DispInfo.Height,source,sw,sh,SrcPitch,sn,rot,
+                            repaint ? NULL : moves,repaint ? 0 : NumMoves,
+                            repaint ? &full : rects,repaint ? 1 : NumDirtyRects);
+                    };
+                    // Both copies use the same validated rectangles and locked
+                    // source. Never read pixels back from a Device mapping.
+                    status = (!Shadow || paint(Shadow,m->DispInfo.Width*4)) &&
+                             (!DstAddr || paint(DstAddr,m->DispInfo.Pitch))
+                             ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
                     KeMemoryBarrier();
                 }
             } __except(EXCEPTION_EXECUTE_HANDLER) { status = GetExceptionCode(); }

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_WWAN_DMA_TEST_NTDDK_H
-#define T70_WWAN_DMA_TEST_NTDDK_H
+#ifndef MTK_WWAN_DMA_TEST_NTDDK_H
+#define MTK_WWAN_DMA_TEST_NTDDK_H
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>

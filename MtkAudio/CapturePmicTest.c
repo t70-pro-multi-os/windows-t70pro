@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+/* The capture PMIC client against the firmware broker core (MtkPmicBroker.c)
+ * over a WACS model, with the PRM wrapper's Busy rule (MtkUfsPrm.c: a Busy
+ * answer restores the input). Only the kernel entry points are mocked. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <Library/MtkPmicBroker.h>
+#include <ntddk.h>
+#include <prminterface.h>
+#include "CaptureUplink.h"
+static KIRQL ModelIrql(VOID);
+static ULONGLONG ModelTime(PULONG64 Counter);
+static VOID ModelStall(ULONG Us);
+static NTSTATUS ModelDelay(KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Interval);
+static NTSTATUS ModelGetInterface(ULONG Version,PPRM_INTERFACE Interface);
+#define KeGetCurrentIrql ModelIrql
+#define KeQueryInterruptTimePrecise ModelTime
+#define KeStallExecutionProcessor ModelStall
+#define KeDelayExecutionThread ModelDelay
+#define ExGetPrmInterface ModelGetInterface
+#include "CapturePmic.c"
+static unsigned Allocations,Frees,FailAllocation;
+PVOID ExAllocatePool2(ULONGLONG Flags,size_t Bytes,ULONG Tag){
+  if(Flags!=POOL_FLAG_NON_PAGED||Tag!=0x43433754u||!Bytes)abort();
+  if(FailAllocation){--FailAllocation;return NULL;}
+  ++Allocations;return calloc(1,Bytes);
+}
+VOID ExFreePoolWithTag(PVOID P,ULONG Tag){if(!P||Tag!=0x43433754u)abort();++Frees;free(P);}
+#include "CaptureCodec.c"
+#define CHECK(X) do{if(!(X)){fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#X);exit(1);}}while(0)
+
+/* The request ABI repeated in CapturePmic.h is the firmware's. */
+#define SAME_FIELD(F) _Static_assert(offsetof(MTK_CAPTURE_PMIC_REQUEST,F)==offsetof(MTK_PMIC_BROKER_REQUEST,F)&& \
+  sizeof(((MTK_CAPTURE_PMIC_REQUEST*)0)->F)==sizeof(((MTK_PMIC_BROKER_REQUEST*)0)->F),#F)
+_Static_assert(sizeof(MTK_CAPTURE_PMIC_REQUEST)==sizeof(MTK_PMIC_BROKER_REQUEST),"size");
+SAME_FIELD(Size);SAME_FIELD(Version);SAME_FIELD(Operation);SAME_FIELD(Flags);SAME_FIELD(State);
+SAME_FIELD(Generation);SAME_FIELD(Result);SAME_FIELD(Address);SAME_FIELD(Value);
+SAME_FIELD(Reserved0);SAME_FIELD(Reserved);
+_Static_assert(MTK_CAPTURE_PMIC_VERSION==MTK_PMIC_BROKER_VERSION_AUDIO,"version");
+_Static_assert(MTK_CAPTURE_PMIC_CAP_AUDIO==MTK_PMIC_BROKER_CAP_AUDIO_LEASE,"capability");
+_Static_assert(MtkCapturePmicOpQuery==MtkPmicBrokerQuery&&MtkCapturePmicOpStep==MtkPmicBrokerStep&&
+  MtkCapturePmicOpAck==MtkPmicBrokerAck&&MtkCapturePmicOpAcquire==MtkPmicBrokerAcquireAudioLease&&
+  MtkCapturePmicOpRelease==MtkPmicBrokerReleaseAudioLease&&
+  MtkCapturePmicOpRead==MtkPmicBrokerBeginAudioRead&&
+  MtkCapturePmicOpWrite==MtkPmicBrokerBeginAudioWrite,"operations");
+_Static_assert(MtkCapturePmicIdle==MtkPmicBrokerStateIdle&&MtkCapturePmicPending==MtkPmicBrokerStatePending&&
+  MtkCapturePmicDone==MtkPmicBrokerStateDone&&MtkCapturePmicFault==MtkPmicBrokerStateFault,"states");
+_Static_assert(MtkCapturePmicSuccess==MtkPmicBrokerResultSuccess&&
+  MtkCapturePmicInProgress==MtkPmicBrokerResultInProgress&&MtkCapturePmicInvalid==MtkPmicBrokerResultInvalid&&
+  MtkCapturePmicBusy==MtkPmicBrokerResultBusy&&MtkCapturePmicWrongState==MtkPmicBrokerResultWrongState&&
+  MtkCapturePmicIoError==MtkPmicBrokerResultIoError&&MtkCapturePmicTimeout==MtkPmicBrokerResultTimeout&&
+  MtkCapturePmicStaleGeneration==MtkPmicBrokerResultStaleGeneration&&
+  MtkCapturePmicExhausted==MtkPmicBrokerResultExhausted,"results");
+
+static MTK_PMIC_BROKER Broker;
+static MTK_CAPTURE_PMIC Pmic;
+static uint16_t Registers[0x8000];
+static unsigned Channel,Data,Response,Writes,Invocations,Locks,Unlocks,Pauses;
+static unsigned IgnoreWrite,LoseOperation,OtherOwned,FailStatusRead,Legacy,RefuseLock,RefuseInvoke;
+static unsigned RefuseOperation,BusyQuery;
+static NTSTATUS RefuseStatus,GetStatus,LockStatus,UnlockStatus;
+static ULONGLONG Time;
+static KIRQL Irql;
+static const GUID Handler=MTK_CAPTURE_PMIC_GUID;
+
+static MTK_PMIC_BROKER_IO_STATUS WacsRead(void *C,uint32_t Offset,uint32_t *Value){
+  CHECK(C==&Broker);
+  switch(Offset){
+  case 0:*Value=1;break;
+  case 0x8A8:if(FailStatusRead){--FailStatusRead;return MtkPmicBrokerIoFailed;}*Value=Channel<<1;break;
+  case 0x894:*Value=Response;break;
+  default:CHECK(0);return MtkPmicBrokerIoFailed;
+  }
+  return MtkPmicBrokerIoOk;
+}
+static MTK_PMIC_BROKER_IO_STATUS WacsWrite(void *C,uint32_t Offset,uint32_t Value){
+  /* The PRM wrapper's final gate: no write outside the audio allowlist. */
+  CHECK(C==&Broker&&MtkPmicBrokerWacsWriteAllowed(&Broker,Offset,Value));
+  if(Offset==0x884){CHECK(!Channel&&Value<=0xFFFF);Data=Value;}
+  else if(Offset==0x8A4){CHECK(Channel==6&&Value==1);Channel=0;}
+  else{
+    CHECK(Offset==0x880&&!Channel);
+    unsigned Address=Value&0xFFFF;
+    CHECK(Address<0x8000);
+    if(Value&0x20000000U){
+      ++Writes;CHECK(MtkPmicBrokerAudioAddressAllowed(Address));
+      if(Address!=IgnoreWrite)Registers[Address]=(uint16_t)Data;
+    }else{Channel=6;Response=Registers[Address];}
+  }
+  return MtkPmicBrokerIoOk;
+}
+static uint64_t WacsUs(void *C){CHECK(C==&Broker);return Time/10U;}
+static NTSTATUS ModelLock(LPGUID Guid){
+  CHECK(!memcmp(Guid,&Handler,sizeof *Guid)&&Locks==Unlocks);
+  if(LockStatus)return LockStatus;
+  if(RefuseLock){if(RefuseLock!=~0U)--RefuseLock;return STATUS_PRM_CONCURRENT_OPERATION;}
+  ++Locks;return STATUS_SUCCESS;
+}
+static NTSTATUS ModelUnlock(LPGUID Guid){
+  CHECK(!memcmp(Guid,&Handler,sizeof *Guid)&&Locks==Unlocks+1);
+  if(UnlockStatus)return UnlockStatus;
+  ++Unlocks;return STATUS_SUCCESS;
+}
+static NTSTATUS ModelQuery(LPGUID Guid,PBOOLEAN Present){
+  CHECK(!memcmp(Guid,&Handler,sizeof *Guid)&&Locks==Unlocks+1);
+  *Present=TRUE;return STATUS_SUCCESS;
+}
+static NTSTATUS ModelInvoke(LPGUID Guid,PVOID Buffer,ULONG Reserved,PULONG64 EfiStatus){
+  CHECK(!memcmp(Guid,&Handler,sizeof *Guid)&&!Reserved&&Locks==Unlocks+1&&Irql==PASSIVE_LEVEL);
+  MTK_PMIC_BROKER_REQUEST *Request=Buffer,Input=*Request;
+  if(RefuseInvoke&&Request->Operation==RefuseOperation){--RefuseInvoke;return RefuseStatus;}
+  MTK_PMIC_BROKER_IO Io={&Broker,WacsRead,WacsWrite,WacsUs};
+  ++Invocations;*EfiStatus=0;
+  if(Legacy)Request->Result=MtkPmicBrokerResultInvalid;
+  else if(BusyQuery&&Request->Operation==MtkPmicBrokerQuery){--BusyQuery;Request->Result=MtkPmicBrokerResultBusy;}
+  else{
+    int Other=OtherOwned?(--OtherOwned,1):0;
+    if(MtkPmicBrokerHandle(&Broker,&Io,Other,Request)==MtkPmicBrokerResultBusy){
+      *Request=Input;Request->Result=MtkPmicBrokerResultBusy;
+    }
+  }
+  if(LoseOperation&&LoseOperation==Input.Operation){LoseOperation=0;return STATUS_IO_DEVICE_ERROR;}
+  return STATUS_SUCCESS;
+}
+static NTSTATUS ModelGetInterface(ULONG Version,PPRM_INTERFACE Interface){
+  CHECK(Version==PRM_INTERFACE_V1);
+  if(GetStatus)return GetStatus;
+  *Interface=(PRM_INTERFACE){Version,ModelUnlock,ModelLock,ModelInvoke,ModelQuery};
+  return STATUS_SUCCESS;
+}
+static KIRQL ModelIrql(VOID){return Irql;}
+static ULONGLONG ModelTime(PULONG64 Counter){*Counter=Time;return Time;}
+static VOID ModelStall(ULONG Us){CHECK(Us>0&&Us<=300U);Time+=(ULONGLONG)Us*10U;}
+static NTSTATUS ModelDelay(KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Interval){
+  CHECK(Mode==KernelMode&&!Alertable&&Interval&&Interval->QuadPart<0&&Irql==PASSIVE_LEVEL);
+  ++Pauses;Time+=(ULONGLONG)-Interval->QuadPart;return STATUS_SUCCESS;
+}
+/* Codec uplink powered down, as mt6358_codec_init_reg leaves it. */
+static void Reset(void){
+  MtkPmicBrokerInitialize(&Broker);
+  memset(Registers,0,sizeof Registers);memset(&Pmic,0,sizeof Pmic);
+  Registers[0x2422]=0x0010;Registers[0x220C]=0x0006;Registers[0x2292]=0x00AD;Registers[0x22CC]=0x3000;
+  Registers[0x1AC4]=0x0001;Registers[0x0030]=0x0FF0;
+  /* Neighbouring fields owned by others must survive every write. */
+  Registers[0x0088]|=0x0FFF;Registers[0x07AC]|=0xDFFF;Registers[0x2292]|=0xFF00;Registers[0x22CC]|=0x00FF;
+  Registers[0x2422]|=0xFFC0;Registers[0x2424]|=0xDAFF;Registers[0x220C]|=0xFFF9;
+  Channel=Data=Response=Writes=Invocations=Locks=Unlocks=Pauses=0;
+  IgnoreWrite=LoseOperation=OtherOwned=FailStatusRead=Legacy=RefuseLock=RefuseInvoke=0;
+  RefuseOperation=BusyQuery=0;RefuseStatus=GetStatus=LockStatus=UnlockStatus=STATUS_SUCCESS;Irql=PASSIVE_LEVEL;
+}
+static int32_t AfeUpdate(void *C,uint32_t O,uint32_t M,uint32_t V,uint32_t Verify){
+  (void)O;(void)M;(void)V;(void)Verify;CHECK(C==&Pmic);return 0;
+}
+static int32_t PmicUpdate(void *C,uint32_t A,uint32_t M,uint32_t V){return MtkCapturePmicUpdate(C,A,M,V);}
+static int32_t PmicRead(void *C,uint32_t A,uint32_t *V){
+  ULONG Value=0;NTSTATUS S=MtkCapturePmicRead(C,A,&Value);*V=Value;return S;
+}
+static void UplinkSleep(void *C,uint32_t Us){CHECK(C==&Pmic);Time+=(ULONGLONG)Us*10U;}
+static const MTK_CAPTURE_UPLINK_IO Uplink={&Pmic,AfeUpdate,PmicUpdate,PmicRead,UplinkSleep};
+
+int main(void){
+  /* A whole capture session: lease, stock power-up and power-down, release. */
+  Reset();
+  uint16_t Before[0x8000];memcpy(Before,Registers,sizeof Before);
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS&&Pmic.Lease&&Pmic.ModuleLocked&&Locks==1&&!Unlocks);
+  CHECK(Broker.AudioLeaseToken==Pmic.Lease);
+  Registers[0x23A0]=0x0A0A;
+  MTK_CAPTURE_UPLINK_RESULT U=MtkCaptureUplinkPowerUp(&Uplink);
+  CHECK(U.Code==MtkCaptureUplinkOk&&!U.Retoggled&&U.Rc==0x0A0A);
+  CHECK(Registers[0x239A]==0x0021&&Registers[0x2388]==0x5441&&Registers[0x238A]==0x5441);
+  CHECK(Registers[0x22CC]==0x31FF&&Registers[0x2292]==0xFF00&&Registers[0x00DE]==0x0249);
+  CHECK(Registers[0x228E]==1&&Registers[0x2288]==1&&Registers[0x2394]==1&&Registers[0x07AC]==0xFFFF);
+  CHECK(!Pmic.Uncertain);
+  U=MtkCaptureUplinkPowerDown(&Uplink);
+  CHECK(U.Code==MtkCaptureUplinkOk);
+  /* Every codec field is back where it started. */
+  for(unsigned A=0;A<0x8000;A++)CHECK(Registers[A]==Before[A]||A==0x23A0);
+  unsigned Lease=(unsigned)Pmic.Lease;
+  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS&&!Pmic.Lease&&!Pmic.ModuleLocked&&Unlocks==1);
+  CHECK(!Broker.AudioLeaseToken&&Broker.State==MtkPmicBrokerStateIdle);
+  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS&&Unlocks==1);
+  /* A later session gets a fresh lease. */
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS&&Pmic.Lease>Lease);
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_BUSY);
+
+  /* The broker keeps the uplink inside its allowlist. */
+  unsigned W=Writes,I=Invocations;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2292,0x0010,0x0010)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2290,0x0001,0x0001)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x00DE,0xFFFF,0x0248)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x22CC,0xFF00,0x3200)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x1AC4,0x0001,0x0000)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x23A0,0x0001,0x0001)==STATUS_INVALID_PARAMETER);
+  ULONG Value=0;
+  CHECK(MtkCapturePmicRead(&Pmic,0x2290,&Value)==STATUS_INVALID_PARAMETER);
+  CHECK(Writes==W&&Invocations==I+7&&!Pmic.Uncertain);
+  /* The client refuses malformed requests before any call. */
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0002)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0,0)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x10000,1,1)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x10000,0)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicRead(&Pmic,0x2388,NULL)==STATUS_INVALID_PARAMETER);
+  CHECK(Invocations==I+7);
+  /* A no-op update reads but does not write. */
+  W=Writes;CHECK(MtkCapturePmicUpdate(&Pmic,0x1AC4,1,1)==STATUS_SUCCESS&&Writes==W);
+  /* Other WACS users: Busy is retried, the job completes. */
+  OtherOwned=3;CHECK(MtkCapturePmicUpdate(&Pmic,0x2394,1,1)==STATUS_SUCCESS&&Registers[0x2394]==1);
+  BusyQuery=0;RefuseOperation=MtkPmicBrokerBeginAudioWrite;RefuseInvoke=2;RefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2394,1,0)==STATUS_SUCCESS&&Registers[0x2394]==0&&!RefuseInvoke);
+  /* An inaccessible PRM interface is reported as such and nothing ran. */
+  RefuseInvoke=1;RefuseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2394,1,1)==STATUS_PRM_INTERFACE_INACCESSIBLE&&!Pmic.Uncertain);
+  /* A field that does not take the write: the broker reports it, the job is
+   * acknowledged, and the client stays usable. */
+  IgnoreWrite=0x2388;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0001)==STATUS_IO_DEVICE_ERROR&&!Pmic.Uncertain);
+  CHECK(Broker.State==MtkPmicBrokerStateIdle);
+  IgnoreWrite=0;CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0001)==STATUS_SUCCESS);
+  CHECK(MtkCapturePmicRead(&Pmic,0x2388,&Value)==STATUS_SUCCESS&&(Value&1));
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0)==STATUS_SUCCESS);
+  /* Only at PASSIVE_LEVEL. */
+  Irql=DISPATCH_LEVEL;I=Invocations;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,1,1)==STATUS_INVALID_PARAMETER&&
+        MtkCapturePmicRead(&Pmic,0x2388,&Value)==STATUS_INVALID_PARAMETER&&
+        MtkCapturePmicRelease(&Pmic)==STATUS_INVALID_PARAMETER&&Invocations==I);
+  Irql=PASSIVE_LEVEL;
+  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS&&Locks==Unlocks);
+  /* Without a lease nothing reaches the broker. */
+  I=Invocations;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,1,1)==STATUS_DEVICE_NOT_READY&&Invocations==I);
+
+  /* A job whose answer was lost: the lease and module stay pinned. */
+  Reset();
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS);
+  LoseOperation=MtkPmicBrokerBeginAudioWrite;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0001)==STATUS_IO_DEVICE_ERROR&&Pmic.Uncertain);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0)==STATUS_DEVICE_NOT_READY);
+  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_DEVICE_NOT_READY&&Locks==Unlocks+1&&Pmic.Lease);
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_NOT_READY);
+  /* A broker fault (WACS status read failed) is uncertain too. */
+  Reset();
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS);
+  FailStatusRead=1;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0001)!=STATUS_SUCCESS&&Pmic.Uncertain);
+
+  /* Firmware without the audio lease. */
+  Reset();Legacy=1;
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_NOT_SUPPORTED&&Locks==1&&Unlocks==1&&!Pmic.ModuleLocked);
+  Reset();GetStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_PRM_INTERFACE_INACCESSIBLE&&!Locks);
+  /* Another PRM caller in the module: wait 1 ms at a time, up to 50 ms. */
+  Reset();RefuseLock=3;
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS&&Pauses==3);
+  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS);
+  Reset();RefuseLock=~0U;
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_BUSY&&Pauses==50&&!Locks&&!Pmic.ModuleLocked);
+  /* A held audio lease (a crashed earlier owner) is Busy and unlocks. */
+  Reset();Broker.AudioLeaseToken=99;
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_BUSY&&Locks==1&&Unlocks==1);
+  CHECK(MtkCapturePmicAcquire(NULL)==STATUS_INVALID_PARAMETER);
+
+  /* The same PRM refusal is deferrable only before the first module lock. */
+  Reset();
+  MTK_CAPTURE_CODEC *Probe=NULL;
+  GetStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  CHECK(MtkCaptureCodecOpen(&Probe)==STATUS_PRM_INTERFACE_INACCESSIBLE&&!Probe);
+  GetStatus=STATUS_SUCCESS;LockStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  CHECK(MtkCaptureCodecOpen(&Probe)==STATUS_PRM_INTERFACE_INACCESSIBLE&&!Probe);
+  CHECK(!Locks&&!Invocations&&!Pauses&&!Writes&&Allocations==Frees);
+  LockStatus=STATUS_SUCCESS;
+  RefuseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  RefuseOperation=MtkPmicBrokerQuery;RefuseInvoke=1;
+  CHECK(MtkCaptureCodecOpen(&Probe)==STATUS_DEVICE_NOT_READY&&!Probe&&Locks==1&&Unlocks==1);
+  RefuseOperation=MtkPmicBrokerAcquireAudioLease;RefuseInvoke=1;
+  CHECK(MtkCaptureCodecOpen(&Probe)==STATUS_DEVICE_NOT_READY&&!Probe);
+  CHECK(Locks==2&&Unlocks==2&&!Broker.AudioLeaseToken&&!Writes&&Allocations==Frees);
+  Legacy=1;
+  CHECK(MtkCaptureCodecOpen(&Probe)==STATUS_NOT_SUPPORTED&&!Probe&&Locks==Unlocks);
+  Legacy=0;
+  CHECK(MtkCaptureCodecOpen(&Probe)==STATUS_SUCCESS&&Broker.AudioLeaseToken);
+  RefuseOperation=MtkPmicBrokerReleaseAudioLease;RefuseInvoke=1;
+  CHECK(MtkCaptureCodecClose(Probe)==STATUS_PRM_INTERFACE_INACCESSIBLE&&Probe->Pmic.Lease);
+  UnlockStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  CHECK(MtkCaptureCodecClose(Probe)==STATUS_PRM_INTERFACE_INACCESSIBLE&&!Probe->Pmic.Lease&&Probe->Pmic.ModuleLocked);
+  UnlockStatus=STATUS_SUCCESS;
+  CHECK(MtkCaptureCodecClose(Probe)==STATUS_SUCCESS&&Allocations==Frees&&Locks==Unlocks);
+
+  /* A failed rollback or a missing Ack must not look like early boot. */
+  Reset();Legacy=1;UnlockStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_NOT_READY&&Pmic.ModuleLocked&&!Pmic.Lease);
+  UnlockStatus=STATUS_SUCCESS;
+  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS&&Locks==Unlocks);
+  Reset();RefuseOperation=MtkPmicBrokerAck;RefuseInvoke=1;RefuseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_NOT_READY&&Pmic.Uncertain&&Pmic.ModuleLocked);
+  CHECK(!Unlocks&&MtkCapturePmicRelease(&Pmic)==STATUS_DEVICE_NOT_READY&&!Unlocks);
+
+  /* The opaque codec handle the capture stream holds for one RUN. */
+  Reset();Allocations=Frees=0;
+  MTK_CAPTURE_CODEC *Codec=(MTK_CAPTURE_CODEC *)1;
+  CHECK(MtkCaptureCodecOpen(&Codec)==STATUS_SUCCESS&&Codec&&Allocations==1&&Locks==1);
+  uint32_t Read=0;
+  CHECK(MtkCaptureCodecUpdate(Codec,0x2394,1,1)==STATUS_SUCCESS&&Registers[0x2394]==1);
+  CHECK(MtkCaptureCodecRead(Codec,0x2394,&Read)==STATUS_SUCCESS&&Read==1);
+  CHECK(MtkCaptureCodecUpdate(Codec,0x2394,1,0)==STATUS_SUCCESS);
+  CHECK(MtkCaptureCodecUpdate(NULL,0x2394,1,1)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCaptureCodecRead(Codec,0x2394,NULL)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCaptureCodecClose(Codec)==STATUS_SUCCESS&&Frees==1&&Unlocks==1&&!Broker.AudioLeaseToken);
+  CHECK(MtkCaptureCodecClose(NULL)==STATUS_SUCCESS);
+  /* Fifty RUN/PAUSE leases in a row, each fully released. */
+  for(unsigned N=0;N<50;N++){
+    CHECK(MtkCaptureCodecOpen(&Codec)==STATUS_SUCCESS);
+    CHECK(MtkCaptureCodecClose(Codec)==STATUS_SUCCESS);
+  }
+  CHECK(Allocations==51&&Frees==51&&Locks==51&&Unlocks==51);
+  /* Refusals free the handle; no allocation means nothing to free. */
+  Broker.AudioLeaseToken=99;
+  CHECK(MtkCaptureCodecOpen(&Codec)==STATUS_DEVICE_BUSY&&!Codec&&Frees==52);
+  Broker.AudioLeaseToken=0;FailAllocation=1;
+  CHECK(MtkCaptureCodecOpen(&Codec)==STATUS_INSUFFICIENT_RESOURCES&&!Codec&&Allocations==52);
+  Irql=DISPATCH_LEVEL;CHECK(MtkCaptureCodecOpen(&Codec)==STATUS_INVALID_PARAMETER);Irql=PASSIVE_LEVEL;
+  CHECK(MtkCaptureCodecOpen(NULL)==STATUS_INVALID_PARAMETER);
+  /* A lost release keeps the handle (and the pinned module) alive. */
+  CHECK(MtkCaptureCodecOpen(&Codec)==STATUS_SUCCESS);
+  LoseOperation=MtkPmicBrokerBeginAudioWrite;
+  CHECK(MtkCaptureCodecUpdate(Codec,0x2388,1,1)==STATUS_IO_DEVICE_ERROR);
+  unsigned F=Frees;
+  CHECK(MtkCaptureCodecClose(Codec)==STATUS_DEVICE_NOT_READY&&Frees==F&&Locks==Unlocks+1);
+  free(Codec);
+  puts("CapturePmicTest passed");
+  return 0;
+}

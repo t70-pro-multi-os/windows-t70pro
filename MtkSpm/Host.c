@@ -1,0 +1,353 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "Host.h"
+#define SH_SIGNATURE 0x48533530u
+#define SH_TAG 0x30533530u
+typedef struct {
+    ULONG Signature;
+    PDEVICE_OBJECT Device,Pdo,Lower;
+    IO_REMOVE_LOCK RemoveLock;
+    PIO_WORKITEM Reap;
+    volatile LONG InterfacePins,Removing,RemoveDone,ReapState,PnpActive;
+    volatile LONG Published;
+    UNICODE_STRING ConnLink,MfgLink,CamLink,VcodecLink,MdLink;
+    ULONG SpmInitialized,Quarantined;
+    NTSTATUS CleanupStatus;
+    MTK_SPM_PROVIDER Spm;
+} MTK_SPM_HOST;
+static void ShRequestReap(MTK_SPM_HOST *H);
+static NTSTATUS ShExact(NTSTATUS S) {return S!=STATUS_SUCCESS && NT_SUCCESS(S)?STATUS_UNSUCCESSFUL:S;}
+static MTK_SPM_HOST *ShHost(PDEVICE_OBJECT Device) {
+    MTK_SPM_HOST *H=Device?Device->DeviceExtension:0;
+    return H && H->Signature==SH_SIGNATURE && H->Device==Device?H:0;
+}
+static void ShReference(void *Context) {
+    MTK_SPM_HOST *H=Context;ObReferenceObject(H->Device);
+    InterlockedIncrement(&H->InterfacePins);
+}
+static void ShDereference(void *Context) {
+    MTK_SPM_HOST *H=Context;PDEVICE_OBJECT Device=H->Device;
+    if(InterlockedDecrement(&H->InterfacePins)<0) {
+        InterlockedExchange((volatile LONG *)&H->Spm.ReferenceFault,1);return;
+    }
+    ShRequestReap(H);ObDereferenceObject(Device);
+}
+/* No interface lock participates in IRP remove rundown: a poisoned lease must
+   retain its objects without hanging the system's REMOVE_DEVICE request. */
+static NTSTATUS ShCleanup(MTK_SPM_HOST *H) {
+    if(InterlockedCompareExchange(&H->InterfacePins,0,0))return STATUS_DEVICE_BUSY;
+    return H->SpmInitialized?MtkSpmClose(&H->Spm):STATUS_SUCCESS;
+}
+static void ShFreeLinks(MTK_SPM_HOST *H) {
+    if(H->ConnLink.Buffer)RtlFreeUnicodeString(&H->ConnLink);
+    if(H->MfgLink.Buffer)RtlFreeUnicodeString(&H->MfgLink);
+    if(H->MdLink.Buffer)RtlFreeUnicodeString(&H->MdLink);
+    if(H->VcodecLink.Buffer)RtlFreeUnicodeString(&H->VcodecLink);
+    if(H->CamLink.Buffer)RtlFreeUnicodeString(&H->CamLink);
+}
+static void ShReap(PDEVICE_OBJECT Device,void *Context) {
+    MTK_SPM_HOST *H=Context;(void)Device;
+    for(;;) {
+        H->CleanupStatus=ShCleanup(H);
+        if(H->CleanupStatus==STATUS_SUCCESS) {
+            /* No valid reference can reappear after both admission and remove
+               rundown closed. An I/O work item pins the device/code to return. */
+            InterlockedExchange(&H->ReapState,3);
+            PDEVICE_OBJECT Pdo=H->Pdo;PIO_WORKITEM Work=H->Reap;
+            H->Reap=0;H->Signature=0;
+            ShFreeLinks(H);
+            IoFreeWorkItem(Work);ObDereferenceObject(Pdo);IoDeleteDevice(Device);return;
+        }
+        H->Quarantined=1;
+        /* 0 idle, 1 queued/running, 2 notified while running, 3 destroyed.
+           The last dereference cannot be lost while this worker goes idle. */
+        LONG Previous=InterlockedCompareExchange(&H->ReapState,0,1);
+        if(Previous==1)return;
+        if(Previous!=2)return;
+        InterlockedCompareExchange(&H->ReapState,1,2);
+    }
+}
+static void ShRequestReap(MTK_SPM_HOST *H) {
+    if(!InterlockedCompareExchange(&H->RemoveDone,0,0))return;
+    for(;;) {
+        LONG State=InterlockedCompareExchange(&H->ReapState,0,0);
+        if(State==3 || State==2)return;
+        if(State==1) {
+            if(InterlockedCompareExchange(&H->ReapState,2,1)==1)return;
+        } else if(InterlockedCompareExchange(&H->ReapState,1,0)==0) {
+            IoQueueWorkItem(H->Reap,ShReap,DelayedWorkQueue,H);return;
+        }
+    }
+}
+static NTSTATUS ShPublish(MTK_SPM_HOST *H) {
+    NTSTATUS S=IoSetDeviceInterfaceState(&H->ConnLink,TRUE);
+    if(!NT_SUCCESS(S))return S;
+    S=IoSetDeviceInterfaceState(&H->MfgLink,TRUE);
+    if(!NT_SUCCESS(S)) {
+        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
+        return S;
+    }
+    S=IoSetDeviceInterfaceState(&H->CamLink,TRUE);
+    if(!NT_SUCCESS(S)) {
+        (void)IoSetDeviceInterfaceState(&H->MfgLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
+        return S;
+    }
+    S=IoSetDeviceInterfaceState(&H->VcodecLink,TRUE);
+    if(!NT_SUCCESS(S)) {
+        (void)IoSetDeviceInterfaceState(&H->CamLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->MfgLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
+        return S;
+    }
+    S=IoSetDeviceInterfaceState(&H->MdLink,TRUE);
+    if(!NT_SUCCESS(S)) {
+        (void)IoSetDeviceInterfaceState(&H->VcodecLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->CamLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->MfgLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
+        return S;
+    }
+    InterlockedExchange(&H->Published,1);
+    return STATUS_SUCCESS;
+}
+static void ShUnpublish(MTK_SPM_HOST *H) {
+    if(InterlockedExchange(&H->Published,0)) {
+        (void)IoSetDeviceInterfaceState(&H->MdLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->VcodecLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->CamLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->MfgLink,FALSE);
+        (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
+    }
+}
+typedef enum {ShConnLease,ShMfgLease,ShCamLease,ShVcodecLease,ShMdLease} SH_LEASE;
+static NTSTATUS ShQueryPower(MTK_SPM_HOST *H,PIO_STACK_LOCATION Stack,SH_LEASE Lease) {
+    if(InterlockedCompareExchange(&H->Removing,0,0))return STATUS_DEVICE_REMOVED;
+    if(!InterlockedCompareExchange(&H->Published,0,0))return STATUS_DEVICE_NOT_READY;
+    if(Lease==ShMdLease) {
+        if(Stack->Parameters.QueryInterface.Version!=MTK_MD_POWER_INTERFACE_VERSION)return STATUS_NOT_SUPPORTED;
+        if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_MD_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
+        return MtkSpmGetMdPower(&H->Spm,(MTK_MD_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
+    }
+    if(Lease==ShVcodecLease) {
+        if(Stack->Parameters.QueryInterface.Version!=MTK_VCODEC_POWER_INTERFACE_VERSION)return STATUS_NOT_SUPPORTED;
+        if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_VCODEC_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
+        return MtkSpmGetVcodecPower(&H->Spm,(MTK_VCODEC_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
+    }
+    if(Lease==ShCamLease) {
+        if(Stack->Parameters.QueryInterface.Version!=MTK_CAM_POWER_INTERFACE_VERSION)return STATUS_NOT_SUPPORTED;
+        if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_CAM_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
+        return MtkSpmGetCamPower(&H->Spm,(MTK_CAM_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
+    }
+    if(Lease==ShMfgLease) {
+        if(Stack->Parameters.QueryInterface.Version!=MTK_MFG_POWER_INTERFACE_VERSION)return STATUS_NOT_SUPPORTED;
+        if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_MFG_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
+        return MtkSpmGetMfgPower(&H->Spm,(MTK_MFG_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
+    }
+    if(Stack->Parameters.QueryInterface.Version!=MTK_CONN_POWER_INTERFACE_VERSION)return STATUS_NOT_SUPPORTED;
+    if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_CONN_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
+    return MtkSpmGetConnPower(&H->Spm,(MTK_CONN_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
+}
+static void ShPnpWait(MTK_SPM_HOST *H) {
+    LARGE_INTEGER Delay;Delay.QuadPart=-10000;
+    while(InterlockedCompareExchange(&H->PnpActive,1,0))
+        KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+}
+/* Shared nonalertable lower-PnP completion drain; caller validates/pins IRP and lower. */
+static NTSTATUS ShForwardComplete(PDEVICE_OBJECT Device,PIRP Irp,void *Context) {
+    (void)Device;(void)Irp;KeSetEvent((PKEVENT)Context,IO_NO_INCREMENT,FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+static NTSTATUS ShForwardPnp(PDEVICE_OBJECT Lower,PIRP Irp) {
+    KEVENT Event;KeInitializeEvent(&Event,NotificationEvent,FALSE);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp,ShForwardComplete,&Event,TRUE,TRUE,TRUE);
+    (void)IoCallDriver(Lower,Irp);
+    KeWaitForSingleObject(&Event,Executive,KernelMode,FALSE,0);
+    return ShExact(Irp->IoStatus.Status);
+}
+static NTSTATUS ShPnp(MTK_SPM_HOST *H,PIRP Irp) {
+    PIO_STACK_LOCATION Stack=IoGetCurrentIrpStackLocation(Irp);UCHAR Minor=Stack->MinorFunction;
+    int Forced=Minor==IRP_MN_REMOVE_DEVICE || Minor==IRP_MN_SURPRISE_REMOVAL;
+    if(Forced)ShPnpWait(H);
+    else if(InterlockedCompareExchange(&H->PnpActive,1,0)){Irp->IoStatus.Status=STATUS_DEVICE_BUSY;return STATUS_DEVICE_BUSY;}
+    NTSTATUS S=STATUS_SUCCESS;
+    if(Forced) {
+        S=MtkSpmWithdraw(&H->Spm);
+        ShUnpublish(H);
+        if(S!=STATUS_SUCCESS)H->Spm.Quarantined=1;
+    } else switch(Minor) {
+    case IRP_MN_START_DEVICE:
+        if(H->Spm.Started)S=STATUS_DEVICE_BUSY;
+        break;
+    case IRP_MN_QUERY_STOP_DEVICE:case IRP_MN_QUERY_REMOVE_DEVICE:case IRP_MN_STOP_DEVICE:
+        S=MtkSpmSetStopping(&H->Spm,Minor);break;
+    default:break;
+    }
+    if(S==STATUS_SUCCESS || Forced) {
+        NTSTATUS Local=S;
+        /* Preserve unknown PnP requests; claim the requests owned here. */
+        if(Forced || Minor==IRP_MN_START_DEVICE || Minor==IRP_MN_QUERY_STOP_DEVICE ||
+           Minor==IRP_MN_QUERY_REMOVE_DEVICE || Minor==IRP_MN_STOP_DEVICE ||
+           Minor==IRP_MN_CANCEL_STOP_DEVICE || Minor==IRP_MN_CANCEL_REMOVE_DEVICE) {
+            Irp->IoStatus.Status=STATUS_SUCCESS;Irp->IoStatus.Information=0;
+        }
+        S=ShForwardPnp(H->Lower,Irp);
+        if(S==STATUS_SUCCESS && Local!=STATUS_SUCCESS)S=Local;
+        if(S==STATUS_SUCCESS)switch(Minor) {
+        case IRP_MN_START_DEVICE:
+            S=MtkSpmStart(&H->Spm,Stack->Parameters.StartDevice.AllocatedResources,
+                Stack->Parameters.StartDevice.AllocatedResourcesTranslated);
+            if(S==STATUS_SUCCESS) {
+                S=ShPublish(H);
+                if(S!=STATUS_SUCCESS)(void)MtkSpmStop(&H->Spm);
+            }
+            break;
+        case IRP_MN_STOP_DEVICE:
+            ShUnpublish(H);
+            S=MtkSpmStop(&H->Spm);break;
+        case IRP_MN_CANCEL_STOP_DEVICE:case IRP_MN_CANCEL_REMOVE_DEVICE:
+            S=MtkSpmCancelStopping(&H->Spm,Minor);break;
+        default:break;
+        }
+    }
+    InterlockedExchange(&H->PnpActive,0);Irp->IoStatus.Status=S;return S;
+}
+static NTSTATUS ShPowerComplete(PDEVICE_OBJECT Device,PIRP Irp,void *Context) {
+    (void)Device;(void)Irp;KeSetEvent((PKEVENT)Context,IO_NO_INCREMENT,FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+static NTSTATUS ShPower(MTK_SPM_HOST *H,PIRP Irp) {
+    PIO_STACK_LOCATION Stack=IoGetCurrentIrpStackLocation(Irp);
+    DEVICE_POWER_STATE State=Stack->Parameters.Power.State.DeviceState;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    if(State!=PowerDeviceD0 && State!=PowerDeviceD3)return STATUS_NOT_SUPPORTED;
+    NTSTATUS S=State==PowerDeviceD3?MtkSpmSuspend(&H->Spm):MtkSpmFencePower(&H->Spm);
+    if(S!=STATUS_SUCCESS)return S;
+    KEVENT Event;KeInitializeEvent(&Event,NotificationEvent,FALSE);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp,ShPowerComplete,&Event,TRUE,TRUE,TRUE);
+    (void)PoCallDriver(H->Lower,Irp);
+    KeWaitForSingleObject(&Event,Executive,KernelMode,FALSE,0);
+    S=ShExact(Irp->IoStatus.Status);
+    if(S==STATUS_SUCCESS && State==PowerDeviceD0)S=MtkSpmResume(&H->Spm);
+    else if(S!=STATUS_SUCCESS && State==PowerDeviceD3)(void)MtkSpmResume(&H->Spm);
+    if(S==STATUS_SUCCESS)PoSetPowerState(H->Device,DevicePowerState,Stack->Parameters.Power.State);
+    return S;
+}
+static NTSTATUS ShHardwareId(PDEVICE_OBJECT Pdo) {
+    WCHAR Buffer[128],Text[]=L"ACPI\\HANA679A";ULONG Bytes=0;
+    UNICODE_STRING Expected={sizeof(Text)-sizeof(WCHAR),sizeof(Text),Text};
+    NTSTATUS S=IoGetDeviceProperty(Pdo,DevicePropertyHardwareID,sizeof(Buffer),Buffer,&Bytes);
+    if(S!=STATUS_SUCCESS)return ShExact(S);
+    if(Bytes<2*sizeof(WCHAR) || Bytes>sizeof(Buffer) || (Bytes&1) ||
+       Buffer[Bytes/sizeof(WCHAR)-1] || Buffer[Bytes/sizeof(WCHAR)-2])return STATUS_DEVICE_CONFIGURATION_ERROR;
+    ULONG Offset=0,Count=Bytes/sizeof(WCHAR);int Found=0;
+    while(Offset<Count && Buffer[Offset]) {
+        ULONG End=Offset;while(End<Count && Buffer[End])++End;
+        UNICODE_STRING Id={(USHORT)((End-Offset)*sizeof(WCHAR)),(USHORT)((End-Offset)*sizeof(WCHAR)),Buffer+Offset};
+        if(RtlEqualUnicodeString(&Id,&Expected,TRUE))Found=1;
+        Offset=End+1;
+    }
+    return Found?STATUS_SUCCESS:STATUS_NO_SUCH_DEVICE;
+}
+static NTSTATUS ShPassComplete(PDEVICE_OBJECT Device,PIRP Irp,void *Context) {
+    MTK_SPM_HOST *H=Context;(void)Device;
+    if(Irp->PendingReturned)IoMarkIrpPending(Irp);
+    IoReleaseRemoveLock(&H->RemoveLock,Irp);return STATUS_CONTINUE_COMPLETION;
+}
+NTSTATUS MtkSpmHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
+    MTK_SPM_HOST *H=ShHost(Device);NTSTATUS S=STATUS_INVALID_PARAMETER;
+    if(!Irp)return S;
+    if(!H){Irp->IoStatus.Status=S;IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;}
+    PIO_STACK_LOCATION Stack=IoGetCurrentIrpStackLocation(Irp);
+    if(!Stack || Irp->CurrentLocation<=1 || Irp->CurrentLocation>Irp->StackCount ||
+       (Stack->MajorFunction==IRP_MJ_PNP && (KeGetCurrentIrql()!=PASSIVE_LEVEL || Irp->RequestorMode!=KernelMode))) {
+        Irp->IoStatus.Status=S;IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
+    }
+    S=IoAcquireRemoveLock(&H->RemoveLock,Irp);
+    if(S!=STATUS_SUCCESS){Irp->IoStatus.Status=S;IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;}
+    if(Stack->MajorFunction==IRP_MJ_PNP) {
+        UCHAR Minor=Stack->MinorFunction;
+        if(Minor==IRP_MN_QUERY_INTERFACE) {
+            const GUID *Guid=Stack->Parameters.QueryInterface.InterfaceType;
+            BOOLEAN Conn=Guid && RtlEqualMemory(Guid,&GUID_MTK_CONN_POWER_INTERFACE_V1,sizeof(*Guid));
+            BOOLEAN Mfg=Guid && RtlEqualMemory(Guid,&GUID_MTK_MFG_POWER_INTERFACE_V1,sizeof(*Guid));
+            BOOLEAN Cam=Guid && RtlEqualMemory(Guid,&GUID_MTK_CAM_POWER_INTERFACE_V1,sizeof(*Guid));
+            BOOLEAN Vcodec=Guid && RtlEqualMemory(Guid,&GUID_MTK_VCODEC_POWER_INTERFACE_V1,sizeof(*Guid));
+            BOOLEAN Md=Guid && RtlEqualMemory(Guid,&GUID_MTK_MD_POWER_INTERFACE_V1,sizeof(*Guid));
+            if(!Conn && !Mfg && !Cam && !Vcodec && !Md)goto Forward;
+            S=ShQueryPower(H,Stack,Md?ShMdLease:Vcodec?ShVcodecLease:Cam?ShCamLease:Mfg?ShMfgLease:ShConnLease);
+            Irp->IoStatus.Status=S;Irp->IoStatus.Information=0;
+        } else {
+            if(Minor==IRP_MN_SURPRISE_REMOVAL || Minor==IRP_MN_REMOVE_DEVICE)InterlockedExchange(&H->Removing,1);
+            S=ShPnp(H,Irp);
+        }
+        if(Minor==IRP_MN_REMOVE_DEVICE) {
+            IoReleaseRemoveLockAndWait(&H->RemoveLock,Irp);
+            IoDetachDevice(H->Lower);H->Lower=0;
+            InterlockedExchange(&H->RemoveDone,1);ShRequestReap(H);
+            /* The reaper can delete Device now; no host field is read below. */
+        } else IoReleaseRemoveLock(&H->RemoveLock,Irp);
+        IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
+    }
+    if(InterlockedCompareExchange(&H->Removing,0,0)) {
+        S=STATUS_DEVICE_REMOVED;IoReleaseRemoveLock(&H->RemoveLock,Irp);
+        Irp->IoStatus.Status=S;IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
+    }
+    if(Stack->MajorFunction==IRP_MJ_POWER && Stack->MinorFunction==IRP_MN_SET_POWER &&
+       Stack->Parameters.Power.Type==DevicePowerState) {
+        S=ShPower(H,Irp);Irp->IoStatus.Status=S;
+        IoReleaseRemoveLock(&H->RemoveLock,Irp);IoCompleteRequest(Irp,IO_NO_INCREMENT);return S;
+    }
+Forward:
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp,ShPassComplete,H,TRUE,TRUE,TRUE);
+    if(Stack->MajorFunction==IRP_MJ_POWER)return PoCallDriver(H->Lower,Irp);
+    return IoCallDriver(H->Lower,Irp);
+}
+NTSTATUS MtkSpmHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Pdo)return STATUS_INVALID_PARAMETER;
+    NTSTATUS S=ShHardwareId(Pdo);
+    if(S!=STATUS_SUCCESS)return S;
+    PDEVICE_OBJECT Device=0;
+    S=IoCreateDevice(Object,sizeof(MTK_SPM_HOST),0,Pdo->DeviceType,FILE_DEVICE_SECURE_OPEN,FALSE,&Device);
+    if(S!=STATUS_SUCCESS)return ShExact(S);
+    MTK_SPM_HOST *H=Device->DeviceExtension;RtlZeroMemory(H,sizeof(*H));
+    H->Signature=SH_SIGNATURE;H->Device=Device;H->Pdo=Pdo;ObReferenceObject(Pdo);
+    IoInitializeRemoveLock(&H->RemoveLock,SH_TAG,0,0);
+    H->Reap=IoAllocateWorkItem(Device);
+    if(!H->Reap){S=STATUS_INSUFFICIENT_RESOURCES;goto Fail;}
+    {
+        MTK_SPM_LIFETIME Life={H,ShReference,ShDereference};
+        S=MtkSpmInitialize(&H->Spm,&Life);
+    }
+    if(S!=STATUS_SUCCESS)goto Fail;
+    H->SpmInitialized=1;
+    S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_CONN_POWER,0,&H->ConnLink);
+    if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_MFG_POWER,0,&H->MfgLink);
+    if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_CAM_POWER,0,&H->CamLink);
+    if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_VCODEC_POWER,0,&H->VcodecLink);
+    if(NT_SUCCESS(S))S=IoRegisterDeviceInterface(Pdo,&GUID_DEVINTERFACE_MTK_MD_POWER,0,&H->MdLink);
+    if(NT_SUCCESS(S))S=STATUS_SUCCESS;
+    if(S!=STATUS_SUCCESS)goto Fail;
+    S=ShExact(IoAttachDeviceToDeviceStackSafe(Device,Pdo,&H->Lower));if(S!=STATUS_SUCCESS)goto Fail;
+    Device->Flags|=H->Lower->Flags&(DO_BUFFERED_IO|DO_DIRECT_IO|DO_POWER_PAGABLE|DO_POWER_INRUSH);
+    if(Device->AlignmentRequirement<H->Lower->AlignmentRequirement)Device->AlignmentRequirement=H->Lower->AlignmentRequirement;
+    Device->Flags&=~DO_POWER_INRUSH;Device->Flags|=DO_POWER_PAGABLE;
+    Device->Flags&=~DO_DEVICE_INITIALIZING;return STATUS_SUCCESS;
+Fail:
+    H->CleanupStatus=ShCleanup(H);
+    if(H->CleanupStatus!=STATUS_SUCCESS){H->Quarantined=1;InterlockedExchange(&H->Removing,1);return S;}
+    if(H->Reap)IoFreeWorkItem(H->Reap);
+    ShFreeLinks(H);
+    H->Signature=0;ObDereferenceObject(Pdo);IoDeleteDevice(Device);return S;
+}
+static void ShUnload(PDRIVER_OBJECT Object) {(void)Object; /* Device removal owns all storage. */}
+NTSTATUS MtkSpmHostDriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
+    (void)Path;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Object->DriverExtension || Object->DeviceObject)
+        return STATUS_INVALID_PARAMETER;
+    for(ULONG I=0;I<=IRP_MJ_MAXIMUM_FUNCTION;I++)Object->MajorFunction[I]=MtkSpmHostDispatch;
+    Object->DriverExtension->AddDevice=MtkSpmHostAddDevice;Object->DriverUnload=ShUnload;
+    return STATUS_SUCCESS;
+}

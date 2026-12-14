@@ -72,7 +72,7 @@ HKR,Ndi\Interfaces,UpperRange,0,"noupper"
 HKR,Ndi\Interfaces,LowerRange,0,"nolower"
 
 [Strings]
-Provider="T70Pro Port Project"
-Description="T70Pro MediaTek WWAN adapter"
-CcifDescription="T70Pro MediaTek CCIF modem doorbell"
-Disk="T70Pro ARM64 WWAN driver"
+Provider="MT6789 Port Project"
+Description="MediaTek MT6789 WWAN adapter"
+CcifDescription="MediaTek MT6789 CCIF modem doorbell"
+Disk="MT6789 ARM64 WWAN driver"

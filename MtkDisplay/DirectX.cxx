@@ -16,7 +16,7 @@ static int DxPixelsValid(const void *Data,uint32_t Pitch,uint64_t Bytes,uint32_t
     }
     return 1;
 }
-#ifndef T70_DIRECTX_READBACK_TEST
+#ifndef MTK_DIRECTX_READBACK_TEST
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -49,10 +49,10 @@ static HRESULT Shaders(ID3DBlob **Vs,ID3DBlob **Ps) {
     const char V[]="float4 main(uint n:SV_VertexID):SV_Position { float2 p[3]={float2(-1,-1),float2(-1,3),float2(3,-1)};return float4(p[n],0,1);}";
     const char P[]="float4 main():SV_Target {return float4(0.25,0.5,0.75,1);}";
     ID3DBlob *Error=nullptr;
-    HRESULT R=D3DCompile(V,sizeof(V)-1,"T70-VS",nullptr,nullptr,"main","vs_5_0",
+    HRESULT R=D3DCompile(V,sizeof(V)-1,"WOA-VS",nullptr,nullptr,"main","vs_5_0",
         D3DCOMPILE_ENABLE_STRICTNESS,0,Vs,&Error);Drop(Error);
     if(FAILED(R))return R;
-    R=D3DCompile(P,sizeof(P)-1,"T70-PS",nullptr,nullptr,"main","ps_5_0",
+    R=D3DCompile(P,sizeof(P)-1,"WOA-PS",nullptr,nullptr,"main","ps_5_0",
         D3DCOMPILE_ENABLE_STRICTNESS,0,Ps,&Error);Drop(Error);return R;
 }
 static bool WindowClosed;
@@ -63,9 +63,9 @@ static LRESULT CALLBACK WindowProc(HWND W,UINT M,WPARAM A,LPARAM B) {
 }
 static HWND OpenWindow() {
     WindowClosed=false;WNDCLASSW C={};C.lpfnWndProc=WindowProc;
-    C.hInstance=GetModuleHandleW(nullptr);C.lpszClassName=L"T70DirectX";
+    C.hInstance=GetModuleHandleW(nullptr);C.lpszClassName=L"MtkDirectX";
     if(!RegisterClassW(&C) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return nullptr;
-    return CreateWindowExW(0,C.lpszClassName,L"T70Pro DirectX - WARP CPU rendering",
+    return CreateWindowExW(0,C.lpszClassName,L"MT6789 DirectX - WARP CPU rendering",
         WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,960,640,
         nullptr,nullptr,C.hInstance,nullptr);
 }
@@ -296,8 +296,8 @@ static bool Options(bool *Show11,bool *Show12) {
 }
 extern "C" void Entry() {
     bool Show11=false,Show12=false;
-    if(!Options(&Show11,&Show12)){Text("Usage: T70DirectX.exe [--show11|--show12]\n");ExitProcess(64);}
-    Text("T70 DirectX: WARP CPU rendering; no Mali hardware acceleration.\n");
+    if(!Options(&Show11,&Show12)){Text("Usage: MtkDirectX.exe [--show11|--show12]\n");ExitProcess(64);}
+    Text("DirectX: WARP CPU rendering; no Mali hardware acceleration.\n");
     HRESULT R11,R12;
     {
         DX11 G;R11=G.Create();if(SUCCEEDED(R11))R11=G.Check();

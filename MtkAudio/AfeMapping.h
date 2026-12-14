@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_MAPPING_H
-#define T70_AFE_MAPPING_H
+#ifndef MTK_AFE_MAPPING_H
+#define MTK_AFE_MAPPING_H
 #include "AfeMappedIo.h"
 typedef struct {
- T70_AFE_MAPPED_IO Mapping;
+ MTK_AFE_MAPPED_IO Mapping;
  uint32_t ActiveUses;
-} T70_AFE_MAPPING_OWNER;
+} MTK_AFE_MAPPING_OWNER;
 /* Owner must start all-zero, remain at a stable address and never be copied or
  * modified by callers while owned. Caller supplies an ALREADY ASSIGNED,
  * translated physical memory resource, not a guessed address from a DT alone.
@@ -22,8 +22,8 @@ typedef struct {
  * Release is idempotent when empty; unmaps exactly once after leases end.
  * End without a lease fails. On failed Acquire/Release the owner is preserved.
  * Zero return means API operation completed, never playback readiness. */
-NTSTATUS T70AfeMappingAcquire(T70_AFE_MAPPING_OWNER *Owner,uint64_t PhysicalBase,size_t Length);
-NTSTATUS T70AfeMappingBegin(T70_AFE_MAPPING_OWNER *Owner);
-NTSTATUS T70AfeMappingEnd(T70_AFE_MAPPING_OWNER *Owner);
-NTSTATUS T70AfeMappingRelease(T70_AFE_MAPPING_OWNER *Owner);
+NTSTATUS MtkAfeMappingAcquire(MTK_AFE_MAPPING_OWNER *Owner,uint64_t PhysicalBase,size_t Length);
+NTSTATUS MtkAfeMappingBegin(MTK_AFE_MAPPING_OWNER *Owner);
+NTSTATUS MtkAfeMappingEnd(MTK_AFE_MAPPING_OWNER *Owner);
+NTSTATUS MtkAfeMappingRelease(MTK_AFE_MAPPING_OWNER *Owner);
 #endif

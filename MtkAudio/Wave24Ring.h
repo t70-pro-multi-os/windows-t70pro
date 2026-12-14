@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVE24_RING_H
-#define T70_WAVE24_RING_H
+#ifndef MTK_WAVE24_RING_H
+#define MTK_WAVE24_RING_H
 #include "PcmRingCopy.h"
 /* Ordinary CPU memory only. Prepared must be a validated S24Le32 snapshot and
  * Descriptor the matching strict Windows 24/32 PCM descriptor. No S16 fallback.
@@ -15,8 +15,8 @@
  * lifetime through return. No pointers retained; scratch can then be reused.
  * No mapping, DMA ownership, cache operation, hardware or playback readiness.
  * Returns 1/0; zero bytes still validates descriptor, geometry and ring offset. */
-int T70Wave24RingCopy(const void *Descriptor,size_t DescriptorBytes,
- const T70_AFE_PREPARED *Prepared,const void *Source,size_t Bytes,
+int MtkWave24RingCopy(const void *Descriptor,size_t DescriptorBytes,
+ const MTK_AFE_PREPARED *Prepared,const void *Source,size_t Bytes,
  void *Scratch,size_t ScratchCapacity,void *Ring,size_t RingCapacity,
- size_t WriteOffset,size_t AvailableBytes,T70_PCM_RING_PROGRESS *Progress);
+ size_t WriteOffset,size_t AvailableBytes,MTK_PCM_RING_PROGRESS *Progress);
 #endif

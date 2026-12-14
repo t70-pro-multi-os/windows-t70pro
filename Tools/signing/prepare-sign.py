@@ -15,7 +15,7 @@ ROOT = WORK.parent
 # Everything signing needs lives in inputs/ (restored 11-29 from the
 # snapshot after the old work folders were cleaned up).
 BASE = WORK / "inputs"
-USB = Path("/mnt/mac/Volumes/T70WINPE")
+USB = Path("/mnt/mac/Volumes/WOAWINPE")
 REPO = Path("/home/builder/teclast-t70pro/Mu-Silicium")
 TOOLS = WORK / "inputs/pe-tools/root/usr"
 WDK = WORK / "inputs/Tools"
@@ -91,7 +91,7 @@ def catalog_name(inf):
     return m.group(1)
 
 def make_signing(stage, private):
-    password=private/"T70TEST.pass"
+    password=private/"WOATEST.pass"
     password.write_text(secrets.token_hex(24)+"\n")
     ca_key=private/"root.key"
     ca=private/"root.pem"
@@ -102,17 +102,17 @@ def make_signing(stage, private):
     ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
                    "extendedKeyUsage=codeSigning\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
     run("openssl","req","-new","-newkey","rsa:3072","-nodes","-x509","-sha256","-days","30",
-        "-subj","/CN=T70 Pro WinPE Trial Test CA","-addext","basicConstraints=critical,CA:TRUE,pathlen:0",
+        "-subj","/CN=WOA WinPE Trial Test CA","-addext","basicConstraints=critical,CA:TRUE,pathlen:0",
         "-addext","keyUsage=critical,keyCertSign,cRLSign","-keyout",ca_key,"-out",ca)
     run("openssl","req","-new","-newkey","rsa:3072","-nodes","-sha256",
-        "-subj","/CN=T70 Pro WinPE Trial Publisher","-keyout",leaf_key,"-out",csr)
+        "-subj","/CN=WOA WinPE Trial Publisher","-keyout",leaf_key,"-out",csr)
     run("openssl","x509","-req","-in",csr,"-CA",ca,"-CAkey",ca_key,"-CAcreateserial",
         "-days","30","-sha256","-extfile",ext,"-out",leaf)
     run("openssl","verify","-CAfile",ca,leaf)
-    pfx=private/"T70TEST.pfx"
+    pfx=private/"WOATEST.pfx"
     run("openssl","pkcs12","-export","-inkey",leaf_key,"-in",leaf,"-certfile",ca,"-out",pfx,
         "-passout","file:"+str(password),"-keysig","-CSP","Microsoft Enhanced RSA and AES Cryptographic Provider")
-    for source,name in ((ca,"T70ROOT"),(leaf,"T70TEST")):
+    for source,name in ((ca,"WOAROOT"),(leaf,"WOATEST")):
         der=stage/(name+".cer")
         run("openssl","x509","-in",source,"-outform","DER","-out",der)
         batch(stage/(name+".sha1"),hashlib.sha1(der.read_bytes()).hexdigest().upper())
@@ -140,7 +140,7 @@ def prepare():
     private=WORK/"private-signing"
     private.mkdir()
     shutil.copytree(WDK,stage/"Tools")
-    batch(stage/"T70SERV.TAG","T70 isolated WinPE service")
+    batch(stage/"WOASERV.TAG","isolated WinPE service")
     for name in NAMES:
         package=stage/"Drivers"/name
         package.mkdir(parents=True)
@@ -156,7 +156,7 @@ def prepare():
               "PublicVersion=0x0000001\nEncodingType=0x00010001\nCatalogVersion=2\n"
               "HashAlgorithms=SHA256\nCATATTR1=0x10010001:OSAttr:2:10.0\n"
               "[CatalogFiles]\n"+"".join(f"<hash>File{i}={f}\n" for i,f in enumerate(files,1)))
-        sign='SIGN "%stage%\\Tools\\signtool.exe" sign /fd SHA256 /f "%disk%\\T70TEST.pfx" /p "!pass!"'
+        sign='SIGN "%stage%\\Tools\\signtool.exe" sign /fd SHA256 /f "%disk%\\WOATEST.pfx" /p "!pass!"'
         lines=[f'{sign} "{b}"' for b in binaries]
         lines.append('"%stage%\\Tools\\Inf2Cat.exe" /driver:"%CD%" /os:10_GE_ARM64 /uselocaltime > "%out%\\'+name+'-inf2cat.log" 2>&1')
         lines.append(f'if not exist "{cat}" "%stage%\\Tools\\makecat.exe" package.cdf > "%out%\\{name}-makecat.log" 2>&1')
@@ -171,7 +171,7 @@ def prepare():
     password,pfx=make_signing(stage,private)
 
     batch(stage/"service.cmd",SERVICE)
-    transfer=fat_disk(WORK/"transfer.img",2*1024**3,"T70SERV")
+    transfer=fat_disk(WORK/"transfer.img",2*1024**3,"WOASERV")
     run("mcopy","-i",transfer,"-s",*sorted(stage.iterdir()),"::/")
 
     scratch=WORK/"scratch.img"
@@ -180,27 +180,27 @@ def prepare():
     partition=WORK/"scratch.partition"
     with partition.open("xb") as stream:
         stream.truncate(size)
-    batch(WORK/"T70WORK.TAG","T70 isolated NTFS scratch")
-    run(TOOLS/"sbin/mkntfs","-q","-F","-L","T70WORK","-p","2048",partition,env=PE_TOOLS)
-    for source in (WORK/"T70WORK.TAG",password,pfx):
+    batch(WORK/"WOAWORK.TAG","isolated NTFS scratch")
+    run(TOOLS/"sbin/mkntfs","-q","-F","-L","WOAWORK","-p","2048",partition,env=PE_TOOLS)
+    for source in (WORK/"WOAWORK.TAG",password,pfx):
         run(TOOLS/"sbin/ntfscp","-q","-f",partition,source,"/"+source.name,env=PE_TOOLS)
     run("dd","if="+str(partition),"of="+str(scratch),"bs=1M","seek=1","conv=sparse,notrunc","status=none")
     partition.unlink()
 
     service_boot=WORK/"serviceboot.wim"
     shutil.copyfile(BASE/"original.wim",service_boot)
-    batch(WORK/"winpeshl.ini","[LaunchApps]\nX:\\Windows\\System32\\cmd.exe, /c X:\\Windows\\System32\\T70ServiceStart.cmd")
-    batch(WORK/"T70ServiceStart.cmd",START)
-    for filename in ("winpeshl.ini","T70ServiceStart.cmd"):
+    batch(WORK/"winpeshl.ini","[LaunchApps]\nX:\\Windows\\System32\\cmd.exe, /c X:\\Windows\\System32\\WoaServiceStart.cmd")
+    batch(WORK/"WoaServiceStart.cmd",START)
+    for filename in ("winpeshl.ini","WoaServiceStart.cmd"):
         wim_update(service_boot,2,'add "'+str(WORK/filename)+'" "/Windows/System32/'+filename+'"')
-    make_control_disk(WORK/"serviceboot.img",service_boot,BASE/"original.bcd","T70BOOT")
+    make_control_disk(WORK/"serviceboot.img",service_boot,BASE/"original.bcd","WOABOOT")
     print("Prepared isolated WinPE servicing images.",flush=True)
 
 START=r"""
 @echo off
 wpeinit
 for /l %%R in (1,1,30) do (
-    for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if exist "%%D:\T70SERV.TAG" (
+    for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if exist "%%D:\WOASERV.TAG" (
         call "%%D:\service.cmd"
         if errorlevel 1 exit /b 1
         wpeutil shutdown
@@ -208,22 +208,22 @@ for /l %%R in (1,1,30) do (
     )
     ping -n 2 127.0.0.1 > nul
 )
-echo No T70 servicing media found.
+echo No MT6789 servicing media found.
 """
 
 SERVICE=r"""
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
-if not exist T70SERV.TAG exit /b 1
+if not exist WOASERV.TAG exit /b 1
 set "stage=%~d0"
 set "disk="
-for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if exist "%%D:\T70WORK.TAG" set "disk=%%D:"
+for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if exist "%%D:\WOAWORK.TAG" set "disk=%%D:"
 if not defined disk (
     echo SCRATCH_MISSING > "%stage%\completion.txt"
     exit /b 2
 )
-set "ntfs=%disk%\T70"
+set "ntfs=%disk%\WOA"
 set "out=%stage%\Result"
 mkdir "%out%" 2>nul
 mkdir "%ntfs%" 2>nul
@@ -231,10 +231,10 @@ mkdir "%ntfs%\mount" 2>nul
 mkdir "%ntfs%\scratch" 2>nul
 set "log=%out%\service.log"
 set "status=%out%\packages.txt"
-set /p "rootthumb="<T70ROOT.sha1
-set /p "thumb="<T70TEST.sha1
-set /p "pass="<"%disk%\T70TEST.pass"
-echo Begin T70 WinPE servicing > "%log%"
+set /p "rootthumb="<WOAROOT.sha1
+set /p "thumb="<WOATEST.sha1
+set /p "pass="<"%disk%\WOATEST.pass"
+echo Begin MT6789 WinPE servicing > "%log%"
 "%stage%\Tools\import-test-cert.exe" >> "%log%" 2>&1 || goto fail
 for /d %%P in ("%stage%\Drivers\*") do (
     call :Sign "%%~fP"

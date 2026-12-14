@@ -4,21 +4,21 @@
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/lib/pan_fb.h"
 
-struct nir_shader *t70_shader_build_framebuffer_preload_nir(uint32_t format,
+struct nir_shader *mtk_shader_build_framebuffer_preload_nir(uint32_t format,
                                                             uint32_t array_layers)
 {
    /* The accepted UNORM formats all use F32 NIR; the bound view carries the
     * concrete channel ordering and X/alpha interpretation. */
    switch (format) {
-   case T70_SHADER_FB_RGBA8_UNORM:
-   case T70_SHADER_FB_BGRA8_UNORM:
-   case T70_SHADER_FB_BGRX8_UNORM:
+   case MTK_SHADER_FB_RGBA8_UNORM:
+   case MTK_SHADER_FB_BGRA8_UNORM:
+   case MTK_SHADER_FB_BGRX8_UNORM:
       break;
    default:
       return NULL;
    }
 
-   if (array_layers == 0 || array_layers > T70_SHADER_FB_PRELOAD_MAX_LAYERS)
+   if (array_layers == 0 || array_layers > MTK_SHADER_FB_PRELOAD_MAX_LAYERS)
       return NULL;
 
    const struct pan_fb_shader_key key = {

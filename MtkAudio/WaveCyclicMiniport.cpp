@@ -8,7 +8,7 @@ static const GUID Unknown={0,0,0,{0xc0,0,0,0,0,0,0,0x46}};
 static const GUID Miniport={0xb4c90a24,0x5791,0x11d0,{0x86,0xf9,0,0xa0,0xc9,0x11,0xb5,0x44}};
 static const GUID Cyclic={0xb4c90a27,0x5791,0x11d0,{0x86,0xf9,0,0xa0,0xc9,0x11,0xb5,0x44}};
 static NTSTATUS Exact(NTSTATUS S){return S==STATUS_SUCCESS?S:(NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S);}
-T70WaveCyclicMiniport::T70WaveCyclicMiniport(PUNKNOWN O,const T70_WAVECYCLIC_MINIPORT_PROVIDER &P)
+MtkWaveCyclicMiniport::MtkWaveCyclicMiniport(PUNKNOWN O,const MTK_WAVECYCLIC_MINIPORT_PROVIDER &P)
  :Refs(1),Owner(O),Port(nullptr),Provider(P),Attempted(false),Initialized(false),Closing(false),Ranges{},Pointers{},Pins{},Bridge{},BridgePointer{},Dac{},Connections{},Filter{}{
  const ULONG Rates[]={8000,11025,16000,22050,32000,44100,48000,88200,96000,176400,192000};
  const GUID Audio={0x73647561,0,0x10,{0x80,0,0,0xaa,0,0x38,0x9b,0x71}};
@@ -37,44 +37,44 @@ T70WaveCyclicMiniport::T70WaveCyclicMiniport(PUNKNOWN O,const T70_WAVECYCLIC_MIN
  Filter.NodeSize=sizeof Dac;Filter.NodeCount=1;Filter.Nodes=&Dac;
  Filter.ConnectionCount=2;Filter.Connections=Connections;
 }
-NTSTATUS T70WaveCyclicMiniport::Create(PUNKNOWN O,const T70_WAVECYCLIC_MINIPORT_PROVIDER &P,T70WaveCyclicMiniport **Out){
+NTSTATUS MtkWaveCyclicMiniport::Create(PUNKNOWN O,const MTK_WAVECYCLIC_MINIPORT_PROVIDER &P,MtkWaveCyclicMiniport **Out){
  if(!O||!Out||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!P.Initialize||!P.Create)return STATUS_DEVICE_NOT_READY;
- void *M=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(T70WaveCyclicMiniport),Tag);
+ void *M=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(MtkWaveCyclicMiniport),Tag);
  if(!M)return STATUS_INSUFFICIENT_RESOURCES;
- O->AddRef();*Out=new(M) T70WaveCyclicMiniport(O,P);return STATUS_SUCCESS;
+ O->AddRef();*Out=new(M) MtkWaveCyclicMiniport(O,P);return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveCyclicMiniport::QueryInterface(REFIID Id,void **Out){
+NTSTATUS MtkWaveCyclicMiniport::QueryInterface(REFIID Id,void **Out){
  if(!Out)return STATUS_INVALID_PARAMETER;*Out=nullptr;
  if(memcmp(&Id,&Unknown,sizeof Id)&&memcmp(&Id,&Miniport,sizeof Id)&&memcmp(&Id,&Cyclic,sizeof Id))return STATUS_NOINTERFACE;
  *Out=static_cast<IMiniportWaveCyclic *>(this);AddRef();return STATUS_SUCCESS;
 }
-ULONG T70WaveCyclicMiniport::AddRef(){return (ULONG)InterlockedIncrement(&Refs);}
-ULONG T70WaveCyclicMiniport::Release(){
+ULONG MtkWaveCyclicMiniport::AddRef(){return (ULONG)InterlockedIncrement(&Refs);}
+ULONG MtkWaveCyclicMiniport::Release(){
  LONG N=InterlockedDecrement(&Refs);
- if(!N){auto O=Owner;auto P=Port;this->~T70WaveCyclicMiniport();ExFreePoolWithTag(this,Tag);if(P)P->Release();O->Release();}
+ if(!N){auto O=Owner;auto P=Port;this->~MtkWaveCyclicMiniport();ExFreePoolWithTag(this,Tag);if(P)P->Release();O->Release();}
  return (ULONG)N;
 }
-NTSTATUS T70WaveCyclicMiniport::Init(PUNKNOWN A,PRESOURCELIST R,PPORTWAVECYCLIC P){
+NTSTATUS MtkWaveCyclicMiniport::Init(PUNKNOWN A,PRESOURCELIST R,PPORTWAVECYCLIC P){
  if(!R||!P||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Call Guard(&Calls,Owner);if(!Guard.Entered)return STATUS_INVALID_DEVICE_STATE;
  if(Attempted||Closing)return STATUS_INVALID_DEVICE_STATE;
  Attempted=true;P->AddRef();NTSTATUS S=Exact(Provider.Initialize(Provider.Context,A,R,P));
  if(S!=STATUS_SUCCESS){P->Release();return S;}Port=P;Initialized=true;return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveCyclicMiniport::GetDescription(PPCFILTER_DESCRIPTOR *Out){
+NTSTATUS MtkWaveCyclicMiniport::GetDescription(PPCFILTER_DESCRIPTOR *Out){
  if(!Out||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Call Guard(&Calls,Owner);if(!Guard.Entered)return STATUS_DEVICE_NOT_READY;
  if(!Initialized||Closing)return STATUS_DEVICE_NOT_READY;*Out=&Filter;return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveCyclicMiniport::DataRangeIntersection(ULONG PinId,PKSDATARANGE Client,
+NTSTATUS MtkWaveCyclicMiniport::DataRangeIntersection(ULONG PinId,PKSDATARANGE Client,
  PKSDATARANGE Matching,ULONG Capacity,void *Output,PULONG Length){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Call Guard(&Calls,Owner);if(!Guard.Entered)return STATUS_DEVICE_NOT_READY;
- return T70PcmIntersection(Ranges,this,sizeof(*this),Initialized&&!Closing,
+ return MtkPcmIntersection(Ranges,this,sizeof(*this),Initialized&&!Closing,
   PinId,Client,Matching,Capacity,Output,Length);
 }
-NTSTATUS T70WaveCyclicMiniport::NewStream(PMINIPORTWAVECYCLICSTREAM *Out,PUNKNOWN Outer,POOL_TYPE Pool,ULONG PinId,BOOLEAN Capture,PKSDATAFORMAT F,PDMACHANNEL *D,PSERVICEGROUP *G){
+NTSTATUS MtkWaveCyclicMiniport::NewStream(PMINIPORTWAVECYCLICSTREAM *Out,PUNKNOWN Outer,POOL_TYPE Pool,ULONG PinId,BOOLEAN Capture,PKSDATAFORMAT F,PDMACHANNEL *D,PSERVICEGROUP *G){
  (void)Pool; // Allocation policy belongs to the explicit nonpaged provider.
  if(!Out||!D||!G||!F||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  uintptr_t A[]={(uintptr_t)Out,(uintptr_t)D,(uintptr_t)G,(uintptr_t)this};
@@ -91,13 +91,13 @@ NTSTATUS T70WaveCyclicMiniport::NewStream(PMINIPORTWAVECYCLICSTREAM *Out,PUNKNOW
  *Out=S;*D=C;*G=V;return STATUS_SUCCESS;
 }
 
-NTSTATUS T70WaveCyclicMiniport::QuiesceCalls(){
+NTSTATUS MtkWaveCyclicMiniport::QuiesceCalls(){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  LONG S=InterlockedCompareExchange(&Calls,0,0);
  for(;;){LONG N=S|2;LONG P=InterlockedCompareExchange(&Calls,N,S);
   if(P==S)return N==2?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;S=P;}
 }
-NTSTATUS T70WaveCyclicMiniport::Close(NTSTATUS (*Confirm)(void *),void *Context){
+NTSTATUS MtkWaveCyclicMiniport::Close(NTSTATUS (*Confirm)(void *),void *Context){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!BeginClose())return STATUS_DEVICE_NOT_READY;
  Closing=true;

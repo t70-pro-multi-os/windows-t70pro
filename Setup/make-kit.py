@@ -1,37 +1,42 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build the T70 Pro Windows install kit from a signed driver set.
+"""Build the tablet Windows install kit from a signed driver set.
 
-    python3 make-kit.py --drivers SIGNED_DIR --out KIT_DIR
+    python3 make-kit.py --drivers SIGNED_DIR [--apps APPS_DIR] --out KIT_DIR
 
 SIGNED_DIR holds one folder per driver package (.inf, .sys, .cat) and the
-.cer files they are signed with. The kit is what a user downloads: the
-stick makers for Windows, macOS and Linux, the install guide, and payload/,
-which they put into the official ISO's Setup image as X:\\T70.
+.cer files they are signed with. APPS_DIR holds one folder per program that
+is not a driver, NAME/NAME.exe with the files it needs; such a program goes
+to Program Files of the new Windows and must register itself (Start menu,
+installed apps) with "NAME.exe /register /quiet" run as SYSTEM. The kit is
+what a user downloads: the stick makers for Windows, macOS and Linux, the
+install guide, and payload/, from which they add the drivers to the
+official ISO's Setup image with DISM (ServiceSetupImage.cmd) and put the
+script around Setup in it as X:\\WOA.
 """
 import argparse
 import hashlib
+import json
+import lzma
+import re
+import runpy
 import shutil
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# Drivers WinPE loads for Setup, in order. USB first: the install stick
-# sits behind it, so from the next driver on the step log and the UFS state
-# after each step go to the stick (T70-progress.txt), and the stick is
-# already a disk when the UFS disk appears. WinPE's disk class driver
-# (classpnp.sys 26100) leaves when disk.sys loses its last disk and can
-# stop the system with 0xCE as it goes; with UFS loaded first that happened
-# twice, before anything reached the stick. Then UFS, buses and pins, SD.
-# An extension package (Class=Extension, such as the MtkUfsPower filter) is
-# staged in the driver store (order.txt line "+Package\Package.inf",
-# pnputil /add-driver) just before the package whose device it extends, so
-# that package's drvload installs both and starts the device once; loaded
-# afterwards it would restart the running device. Every package in the
-# kit, loaded in WinPE or not, goes to the new Windows.
-ORDER = ['MtkUsb', 'MtkUfs', 'MtkGpio', 'MtkI2c', 'MtkSd']
+# Drivers Windows PE needs for Setup, added to the Setup image's driver
+# store (winpe.txt), where Plug and Play starts them as Windows PE boots:
+# USB (the stick sits behind it), UFS, the buses and pins, SD, and touch
+# for the Setup screens. An extension package (Class=Extension, such as the
+# MtkUfsPower filter) goes with the package whose devices it extends, so the
+# device starts once with both. Every package in the kit goes to the new
+# Windows after Setup.
+WINPE = ['MtkUsb', 'MtkUfs', 'MtkGpio', 'MtkI2c', 'MtkSd', 'HimaxTouch']
 KIT_FILES = ['make-usb.py', 'reghive.py', 'make-usb.cmd', 'make-usb.ps1', 'README.md']
+PAYLOAD_SCRIPTS = ['WoaSetup.cmd', 'winpeshl.ini', 'ServiceSetupImage.cmd']
 
 
 def die(msg):
@@ -126,37 +131,260 @@ def hardware_ids(inf):
     return ids
 
 
-def load_order(src, packages):
-    """WinPE order.txt entries: the ORDER packages, each preceded by the
-    extension packages for its devices, marked '+' (staged, not loaded), so
-    the base package's drvload installs them together. Other packages only go
-    to the new Windows."""
+def winpe_packages(src, packages):
+    """The WINPE packages, each preceded by the extension packages for its
+    devices, for the Setup image's driver store."""
     extensions = {n for n in packages if is_extension(src / n / packages[n])}
     bases = [n for n in packages if n not in extensions]
-    order = [n for n in ORDER if n in bases]
+    required = WINPE
+    if 'MtkBattery' in packages and 'ACPI\\HANA67AE' in hardware_ids(
+            src / 'MtkBattery' / packages['MtkBattery']):
+        # BAT0 owns the charger and supplies the USB-C host in Setup.
+        required = ['MtkGpio', 'MtkI2c', 'MtkBattery'] + [
+            name for name in WINPE if name not in ('MtkGpio', 'MtkI2c')
+        ]
+    order = [n for n in required if n in bases]
     for ext in sorted(extensions):
         ids = hardware_ids(src / ext / packages[ext])
         if not any(ids & hardware_ids(src / n / packages[n]) for n in bases):
             die(f'{ext}: extension package without its base package in the kit')
-        loaded = [i for i, n in enumerate(order)
-                  if n in bases and ids & hardware_ids(src / n / packages[n])]
+        loaded = [i for i, n in enumerate(order) if ids & hardware_ids(src / n / packages[n])]
         if loaded:
-            order.insert(loaded[0], '+' + ext)
+            order.insert(loaded[0], ext)
     return order
+
+
+def paired_firmware(path):
+    """Read the ACPI hardware IDs from the exact ARM64 image shipped with Setup."""
+    if not path.is_file() or path.stat().st_size != 64 << 20:
+        die('boot_b must be a regular 64 MiB image')
+    boot = path.read_bytes()
+    kernel_size, ramdisk_size, _, header_size = struct.unpack_from('<4I', boot, 8)
+    if (boot[:8] != b'ANDROID!' or struct.unpack_from('<I', boot, 40)[0] != 4
+            or header_size != 1584 or ramdisk_size != 0
+            or not 4 <= kernel_size <= len(boot) - 4096
+            or boot[4096:4100] != b'\x02\x21\x4c\x18'):
+        die('invalid T70 Pro boot header or payload')
+    arm_image = subprocess.run(
+        ['lz4', '-dc'], input=boot[4096:4096 + kernel_size], capture_output=True, check=True
+    ).stdout
+    if len(arm_image) != 0x401000 or arm_image[56:60] != b'ARM\x64':
+        die('expected the T70 Pro ARM64 boot shim')
+    parse = runpy.run_path(str(HERE.parents[1] / 'Platforms/Teclast/t70proPkg/verify-acpi-fv.py'))
+    files, sections = parse['files'], parse['sections']
+    outer = files(arm_image[0x1000:])
+    [(kind, guided)] = sections(outer['8642f9e8-2005-4199-89f2-0552c6810876'])
+    if kind != 2 or guided[:16].hex() != '98584eee143959429d6edc7bd79403cf':
+        die('unexpected compression on the firmware volume')
+    offset = struct.unpack_from('<H', guided, 16)[0] - 4
+    if not 20 <= offset < len(guided):
+        die('invalid firmware volume offset')
+    [volume] = [data for kind, data in sections(lzma.decompress(guided[offset:])) if kind == 0x17]
+    records = sections(files(volume)['dc48e1ab-ed92-4cb3-a12f-8149619187ef'])
+    tables, ids = {}, set()
+    for kind, data in records:
+        if kind != 0x19:
+            continue
+        size = struct.unpack_from('<I', data, 4)[0]
+        if not 36 <= size <= len(data):
+            die('invalid ACPI table length')
+        signature = data[:4].decode('ascii')
+        table_id = data[16:24].decode('ascii').rstrip('\0 ') if signature == 'SSDT' else signature
+        if table_id in tables:
+            die(f'duplicate ACPI table {table_id}')
+        tables[table_id] = hashlib.sha256(data[:size]).hexdigest()
+        if signature in ('DSDT', 'SSDT'):
+            # Each project HID is an AML NameOp for _HID with a literal string.
+            ids.update(match.decode('ascii') for match in
+                       re.findall(rb'\x08_HID\x0d(HANA[0-9A-F]{4})\x00', data[:size]))
+    if not {'DSDT', 'FACP', 'T70AUDIO', 'T70CAM'} <= tables.keys() or not ids:
+        die('T70 Pro ACPI tables or hardware IDs are missing')
+    return boot, tables, ids
+
+
+def driver_version(inf):
+    values = []
+    for line in inf_sections(inf).get('version', []):
+        name, _, value = line.partition('=')
+        if name.strip().lower() == 'driverver':
+            values.append(value.partition(',')[2].strip())
+    if len(values) != 1 or not re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,5}){3}', values[0]):
+        die(f'{inf.name}: expected one numeric four-part INF DriverVer')
+    return tuple(map(int, values[0].split('.')))
+
+
+def paired_driver_report(src, packages, firmware_ids):
+    missing = set(WINPE) - packages.keys()
+    if missing:
+        die('missing Setup drivers: ' + ', '.join(sorted(missing)))
+    names = {name.casefold() for name in packages.values()}
+    conflicts = {'mtkdisplay.inf', 'mtkmali.inf', 'mtkmaliboard.inf', 'mtkmalisoc.inf', 'malikm.inf'}
+    if 'maliwddm.inf' in names and (names & conflicts or 'mtkspm.inf' not in names):
+        die('the Mali display driver needs MtkSpm and exclusive ownership of the display')
+    bindings, providers = {}, {}
+    for name, inf_name in packages.items():
+        folder = src / name
+        inf = folder / inf_name
+        ids = {value[5:] for value in hardware_ids(inf) if re.fullmatch(r'ACPI\\HANA[0-9A-F]{4}', value)}
+        if ids - firmware_ids:
+            die(f'{name} advertises IDs absent from boot_b: {", ".join(sorted(ids - firmware_ids))}')
+        if ids:
+            bindings[name] = sorted(ids)
+        if not is_extension(inf):
+            for device in ids:
+                if device in providers:
+                    die(f'{device} has two base driver packages: {providers[device]} and {name}')
+                providers[device] = name
+        for driver in folder.glob('*.sys'):
+            data = driver.read_bytes()
+            if len(data) < 64 or data[:2] != b'MZ':
+                die(f'{driver.name} is not a PE driver')
+            offset = struct.unpack_from('<I', data, 0x3c)[0]
+            if data[offset:offset + 6] != b'PE\0\0\x64\xaa':
+                die(f'{driver.name} is not an ARM64 kernel driver')
+    if 'HANA67AE' in firmware_ids and providers.get('HANA67AE') != 'MtkBattery':
+        die('boot_b assigns the charger to BAT0, so its corresponding battery driver is required')
+    revisions = {}
+    if 'HANA67AE' in firmware_ids:
+        revisions.update(MtkBattery=(0, 1, 5, 4), MtkUsb=(0, 3, 11, 4), MtkGpio=(0, 1, 7, 2))
+    if 'HANA67C8' in firmware_ids:
+        revisions.update(maliwddm=(1, 0, 59, 0), mtkvcu=(1, 0, 59, 0), MtkSpm=(0, 1, 2, 0))
+        if providers.get('HANA67C8') != 'mtkvcu' or providers.get('HANA678E') != 'maliwddm':
+            die('boot_b requires the corresponding Mali display and VCU packages')
+    radios = ()
+    if 'HANA67B8' in firmware_ids:
+        radios = (
+            ('HANA679A', 'MtkSpm', (0, 1, 2, 2)),
+            ('HANA6796', 'MtkConn', (0, 1, 9, 2)),
+            ('HANA6795', 'MtkBtif', (1, 0, 7, 0)),
+            ('HANA67B0', 'MtkWlan', (0, 1, 0, 2)),
+            ('HANA67B8', 'MtkMdm', (0, 1, 5, 1)),
+        )
+        for device, name, minimum in radios:
+            if providers.get(device) != name:
+                die(f'boot_b requires {name} for {device}')
+            revisions[name] = minimum
+    child_packages = {
+        'MtkGnss': (r'MTK\MT6789_GNSS', (0, 2, 0, 0),
+                    ('MtkGnss.dll', 'libmnl.so', 'MNL_Config.xml')),
+        'MtkFm': (r'MTK\MT6789_FM', (0, 1, 0, 2),
+                  ('MtkFm.dll', 'mt6631_fm_v1_patch.bin', 'mt6631_fm_v1_coeff.bin',
+                   'mt6635_fm_v1_patch.bin', 'mt6635_fm_v1_coeff.bin')),
+    }
+    shared_conn = (0, 1, 10, 0)
+    child_bindings = {}
+    target_radios = [name for _, name, _ in radios]
+    shared_children = (
+        'MtkFm' in packages
+        or ('MtkGnss' in packages and
+            driver_version(src / 'MtkGnss' / packages['MtkGnss']) >= child_packages['MtkGnss'][1])
+        or ('MtkConn' in packages and driver_version(src / 'MtkConn' / packages['MtkConn']) >= shared_conn)
+    )
+    if shared_children:
+        for device, name, minimum in (
+            ('HANA679A', 'MtkSpm', (0, 1, 2, 2)),
+            ('HANA6796', 'MtkConn', shared_conn),
+            ('HANA6795', 'MtkBtif', (1, 0, 8, 0)),
+            ('HANA67AD', 'MtkAudio', (0, 3, 2, 0)),
+        ):
+            if providers.get(device) != name:
+                die(f'GNSS and FM require {name} for {device}')
+            revisions[name] = minimum
+            target_radios.append(name)
+        for name, (device, minimum, files) in child_packages.items():
+            folder = src / name
+            if name not in packages or hardware_ids(folder / packages[name]) != {device}:
+                die(f'GNSS and FM require {name} for {device}')
+            for filename in files:
+                if not (folder / filename).is_file():
+                    die(f'{name} is missing {filename}')
+            dll = (folder / files[0]).read_bytes()
+            if len(dll) < 64 or dll[:2] != b'MZ':
+                die(f'{files[0]} is not a PE driver')
+            offset = struct.unpack_from('<I', dll, 0x3c)[0]
+            if dll[offset:offset + 6] != b'PE\0\0\x64\xaa':
+                die(f'{files[0]} is not an ARM64 UMDF driver')
+            revisions[name] = minimum
+            child_bindings[name] = device
+            target_radios.append(name)
+    for name, minimum in revisions.items():
+        if name not in packages or driver_version(src / name / packages[name]) < minimum:
+            version = '.'.join(map(str, minimum))
+            die(f'boot_b requires {name} {version} or newer')
+    return {'driver_bindings': bindings,
+            'firmware_ids_without_a_package': sorted(firmware_ids - providers.keys()),
+            'windows_radio_children': child_bindings,
+            'windows_target_radio_drivers': list(dict.fromkeys(target_radios))}
+
+
+
+def driver_versions(src, packages, required):
+    """Relative INF paths, normalized DriverVer versions, and boot requirement."""
+    if len({n.casefold() for n in packages}) != len(packages):
+        die('package folders differ only by case')
+    if len({inf.casefold() for inf in packages.values()}) != len(packages):
+        die('driver INF basenames must be unique regardless of case')
+
+    order = required + sorted(packages.keys() - set(required))
+    rows = ['; relative INF|version|requirement']
+    for name in order:
+        inf = packages[name]
+        for component in (name, inf):
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', component) or component.endswith('.'):
+                die(f'{name}: unsupported package or INF name {component}')
+        version = '.'.join(map(str, driver_version(src / name / inf)))
+        kind = 'required' if name in required else 'optional'
+        rows.append(f'{name}\\{inf}|{version}|{kind}')
+    return ('\r\n'.join(rows) + '\r\n').encode('ascii')
+
+
+def app_names(apps):
+    """Program folders of APPS_DIR, each NAME/NAME.exe."""
+    names = []
+    for d in sorted(p for p in apps.iterdir() if p.is_dir()):
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', d.name) or d.name.endswith('.'):
+            die(f'{d.name}: unsupported program folder name')
+        if not (d / f'{d.name}.exe').is_file():
+            die(f'{d.name}: expected {d.name}/{d.name}.exe')
+        names.append(d.name)
+    if not names:
+        die(f'{apps}: no program folders')
+    if len({n.casefold() for n in names}) != len(names):
+        die('program folders differ only by case')
+    return names
 
 
 def crlf(path):
     return path.read_text().replace('\r\n', '\n').replace('\n', '\r\n').encode('ascii')
 
 
+def add_apps(payload, apps):
+    """payload/Apps/NAME for each program, apps.txt listing them, and
+    WoaApps.cmd, which registers them on the new Windows."""
+    names = app_names(apps)
+    for name in names:
+        shutil.copytree(apps / name, payload / 'Apps' / name)
+    (payload / 'apps.txt').write_bytes(
+        ('; programs copied to Program Files of the new Windows and registered when Setup ends\r\n' +
+         ''.join(f'{n}\r\n' for n in names)).encode('ascii'))
+    (payload / 'WoaApps.cmd').write_bytes(crlf(HERE / 'WoaApps.cmd'))
+    return names
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--drivers', required=True, type=Path)
+    ap.add_argument('--apps', type=Path, help='programs for the new Windows, one NAME/NAME.exe folder each')
     ap.add_argument('--out', required=True, type=Path)
+    ap.add_argument('--require-all', action='store_true', help='verify every selected driver in the installed Windows image')
+    ap.add_argument('--boot-b', type=Path, help='verify and include the matching T70 Pro boot_b image')
     a = ap.parse_args()
     src = a.drivers.resolve()
     if a.out.exists():
         die(f'{a.out} exists; give a new folder')
+    apps_dir = a.apps.resolve() if a.apps else None
+    if apps_dir:
+        app_names(apps_dir)
 
     packages = {}
     for d in sorted(p for p in src.iterdir() if p.is_dir()):
@@ -166,7 +394,22 @@ def main():
         packages[d.name] = infs[0].name
     if 'MtkUsb' not in packages:
         die('no MtkUsb package; the stick cannot be read without it')
-    order = load_order(src, packages)
+    order = winpe_packages(src, packages)
+    required = order.copy()
+    if a.boot_b:
+        boot, tables, ids = paired_firmware(a.boot_b)
+        pairing = paired_driver_report(src, packages, ids)
+        pairing.update(boot_b_sha256=hashlib.sha256(boot).hexdigest(),
+                       acpi_tables=tables, windows_setup_drivers=order)
+        required.extend(name for name in pairing['windows_target_radio_drivers'] if name not in required)
+        # CPU performance and its wake timer are installed into the destination
+        # Windows. WinPE itself uses the Setup-only driver list.
+        cpu_packages = ('MtkCpu', 'MtkSystTimer')
+        if {'HANA6799', 'HANA67D0'} <= ids and set(cpu_packages) <= packages.keys():
+            required.extend(cpu_packages)
+    if a.require_all:
+        required.extend(sorted(packages.keys() - set(required)))
+    versions = driver_versions(src, packages, required)
 
     certs = []
     for c in sorted(src.glob('*.cer')):
@@ -181,29 +424,35 @@ def main():
     (payload / 'Drivers').mkdir(parents=True)
     for name in packages:
         shutil.copytree(src / name, payload / 'Drivers' / name)
-    (payload / 'Drivers' / 'order.txt').write_bytes(
-        ('; drvload order; + = staged for the next package\r\n' +
-         ''.join(f'{n}\\{packages[n.lstrip("+")]}\r\n' for n in order)).encode('ascii'))
+    (payload / 'winpe.txt').write_bytes(
+        ('; drivers added to the Setup image (DISM /Add-Driver)\r\n' +
+         ''.join(f'{n}\\{packages[n]}\r\n' for n in order)).encode('ascii'))
+    (payload / 'driver-versions.txt').write_bytes(versions)
     (payload / 'certs').mkdir()
     for c in sorted(src.glob('*.cer')):
         shutil.copyfile(c, payload / 'certs' / c.name)
-    (payload / 'trust-pe.reg').write_bytes(reg_file('HKEY_LOCAL_MACHINE\\SOFTWARE', certs))
-    (payload / 'trust-os.reg').write_bytes(reg_file('HKEY_LOCAL_MACHINE\\T70OS', certs))
-    (payload / 'StartT70Setup.cmd').write_bytes(crlf(HERE / 'StartT70Setup.cmd'))
-    (payload / 'winpeshl.ini').write_bytes(crlf(HERE / 'winpeshl.ini'))
+    # For a SOFTWARE hive loaded as HKLM\\WOAOS: the Setup image's, then the new Windows'.
+    (payload / 'trust-os.reg').write_bytes(reg_file('HKEY_LOCAL_MACHINE\\WOAOS', certs))
+    for f in PAYLOAD_SCRIPTS:
+        (payload / f).write_bytes(crlf(HERE / f))
+    apps = add_apps(payload, apps_dir) if apps_dir else []
     for f in KIT_FILES:
         if f.endswith(('.cmd', '.ps1')):
             (out / f).write_bytes(crlf(HERE / f))
         else:
             shutil.copyfile(HERE / f, out / f)
 
+    if a.boot_b:
+        (out / 'boot_b.img').write_bytes(boot)
+        (out / 'firmware-driver-pair.json').write_text(json.dumps(pairing, indent=2) + '\n')
+
     sums = []
     for p in sorted(out.rglob('*')):
         if p.is_file():
             sums.append(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out).as_posix()}')
     (out / 'SHA256SUMS.txt').write_text('\n'.join(sums) + '\n')
-    print(f'kit: {out} ({len(packages)} driver packages, WinPE loads {", ".join(order)}; '
-          f'{len(certs)} certificates)')
+    print(f'kit: {out} ({len(packages)} driver packages, Setup image gets {", ".join(order)}; '
+          f'{len(certs)} certificates' + (f'; programs {", ".join(apps)}' if apps else '') + ')')
 
 
 if __name__ == '__main__':

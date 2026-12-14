@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Wave24Convert.h"
-int T70Wave24ToS24Le(const void *Source,size_t Bytes,uint32_t Channels,
+int MtkWave24ToS24Le(const void *Source,size_t Bytes,uint32_t Channels,
                     void *Destination,size_t Capacity)
 {
   const unsigned char *S = Source;

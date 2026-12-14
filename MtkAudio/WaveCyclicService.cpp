@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "WaveCyclicService.h"
 static constexpr LONG Closing=0x40000000,Paused=0x20000000,CountMask=0x1fffffff;
-NTSTATUS T70WaveCyclicServiceAcquire(T70_WAVECYCLIC_SERVICE *O,IPortWaveCyclic *P){
+NTSTATUS MtkWaveCyclicServiceAcquire(MTK_WAVECYCLIC_SERVICE *O,IPortWaveCyclic *P){
  if(!O||!P||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->Attempted||O->Port||O->Group||O->Gate)return STATUS_INVALID_DEVICE_STATE;
  O->Attempted=true;P->AddRef();PSERVICEGROUP G=nullptr;
@@ -10,24 +10,24 @@ NTSTATUS T70WaveCyclicServiceAcquire(T70_WAVECYCLIC_SERVICE *O,IPortWaveCyclic *
  if(!G){P->Release();return STATUS_DEVICE_DATA_ERROR;}
  O->Port=P;O->Group=G;return STATUS_SUCCESS;
 }
-bool T70WaveCyclicServiceNotifyConfirmed(T70_WAVECYCLIC_SERVICE *O){
+bool MtkWaveCyclicServiceNotifyConfirmed(MTK_WAVECYCLIC_SERVICE *O){
  if(!O)return false;
  LONG V=InterlockedCompareExchange(&O->Gate,0,0);
  for(;;){
   if(V&Closing)return false;
   // Pause can linearize immediately before Close. No pointer access on this
   // path: the paused notification is deliberately accepted without submission.
-  if(V&Paused)return true;
+  if(V&Paused){InterlockedIncrement(&O->Suppressed);return true;}
   if((V&CountMask)==CountMask)return false;
   LONG Old=InterlockedCompareExchange(&O->Gate,V+1,V);
   if(Old==V)break;V=Old;
  }
  // Acquire completion precedes installing ISR; Close cannot free while counted.
  bool Live=O->Port&&O->Group;
- if(Live)O->Port->Notify(O->Group);
+ if(Live){O->Port->Notify(O->Group);InterlockedIncrement(&O->Submitted);}
  InterlockedDecrement(&O->Gate);return Live;
 }
-NTSTATUS T70WaveCyclicServicePause(T70_WAVECYCLIC_SERVICE *O){
+NTSTATUS MtkWaveCyclicServicePause(MTK_WAVECYCLIC_SERVICE *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Port||!O->Group)return STATUS_DEVICE_NOT_READY;
  LONG V=InterlockedCompareExchange(&O->Gate,0,0);
@@ -38,7 +38,7 @@ NTSTATUS T70WaveCyclicServicePause(T70_WAVECYCLIC_SERVICE *O){
  }
  return (InterlockedCompareExchange(&O->Gate,0,0)&CountMask)?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
 }
-NTSTATUS T70WaveCyclicServiceResume(T70_WAVECYCLIC_SERVICE *O){
+NTSTATUS MtkWaveCyclicServiceResume(MTK_WAVECYCLIC_SERVICE *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Port||!O->Group)return STATUS_DEVICE_NOT_READY;
  LONG V=InterlockedCompareExchange(&O->Gate,0,0);
@@ -48,7 +48,7 @@ NTSTATUS T70WaveCyclicServiceResume(T70_WAVECYCLIC_SERVICE *O){
   if(Old==V)return STATUS_SUCCESS;V=Old;
  }
 }
-NTSTATUS T70WaveCyclicServiceClose(T70_WAVECYCLIC_SERVICE *O,NTSTATUS (*Confirm)(void *),void *C){
+NTSTATUS MtkWaveCyclicServiceClose(MTK_WAVECYCLIC_SERVICE *O,NTSTATUS (*Confirm)(void *),void *C){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  LONG V=InterlockedCompareExchange(&O->Gate,0,0);
  for(;;){LONG Old=InterlockedCompareExchange(&O->Gate,V|Closing,V);if(Old==V)break;V=Old;}

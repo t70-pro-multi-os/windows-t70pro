@@ -1,5 +1,5 @@
-#ifndef T70_MALI_TEST_RESIDENCY_H
-#define T70_MALI_TEST_RESIDENCY_H
+#ifndef MTK_MALI_TEST_RESIDENCY_H
+#define MTK_MALI_TEST_RESIDENCY_H
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Real MDL residency + private tables + preparation + scheduler/DDIs.
    Only OS allocation/MDL/cache services, callbacks and GPU MMIO are fixtures.

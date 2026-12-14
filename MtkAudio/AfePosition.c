@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AfePosition.h"
-static int Position(const T70_AFE_PREPARED *Prepared,uint64_t Current,
-                    int Normalize,T70_AFE_POSITION *Output) {
-  T70_AFE_PREPARED P;T70_AFE_POSITION R;uint64_t Offset;
-  if(!Output || !T70AfeDl1PreparedValid(Prepared))return 0;
+static int Position(const MTK_AFE_PREPARED *Prepared,uint64_t Current,
+                    int Normalize,MTK_AFE_POSITION *Output) {
+  MTK_AFE_PREPARED P;MTK_AFE_POSITION R;uint64_t Offset;
+  if(!Output || !MtkAfeDl1PreparedValid(Prepared))return 0;
   P=*Prepared;
-  if(Current>T70_AFE_DMA_MAX || Current<P.DmaBase || Current>P.Geometry.EndInclusive)return 0;
+  if(Current>MTK_AFE_DMA_MAX || Current<P.DmaBase || Current>P.Geometry.EndInclusive)return 0;
   Offset=Current-P.DmaBase;
   if(Normalize)Offset-=Offset%16;
   else if(Offset%16)return 0;
@@ -14,11 +14,11 @@ static int Position(const T70_AFE_PREPARED *Prepared,uint64_t Current,
   *Output=R;return 1;
 }
 
-int T70AfeDl1Position(const T70_AFE_PREPARED *Prepared,uint64_t Current,
-                      T70_AFE_POSITION *Output) {
+int MtkAfeDl1Position(const MTK_AFE_PREPARED *Prepared,uint64_t Current,
+                      MTK_AFE_POSITION *Output) {
   return Position(Prepared,Current,0,Output);
 }
-int T70AfeDl1NormalizedPosition(const T70_AFE_PREPARED *Prepared,uint64_t Current,
-                                T70_AFE_POSITION *Output) {
+int MtkAfeDl1NormalizedPosition(const MTK_AFE_PREPARED *Prepared,uint64_t Current,
+                                MTK_AFE_POSITION *Output) {
   return Position(Prepared,Current,1,Output);
 }

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVECYCLIC_BUFFER_H
-#define T70_WAVECYCLIC_BUFFER_H
+#ifndef MTK_WAVECYCLIC_BUFFER_H
+#define MTK_WAVECYCLIC_BUFFER_H
 #include <portcls.h>
 #include <stdint.h>
-struct T70_WAVECYCLIC_BUFFER {
+struct MTK_WAVECYCLIC_BUFFER {
  IPortWaveCyclic *Port;
  IDmaChannel *Channel;
  void *Cpu;
@@ -18,9 +18,9 @@ struct T70_WAVECYCLIC_BUFFER {
  * DMA is restricted to 32 bits (a subset of AFE's 34), no address identity
  * assumed. Begin/End pins release only; not hardware quiescence proof.
  * Do not publish Channel to hardware until a separate lifetime owner exists. */
-NTSTATUS T70WaveCyclicBufferAcquire(T70_WAVECYCLIC_BUFFER *,IPortWaveCyclic *,ULONG,ULONG);
-NTSTATUS T70WaveCyclicBufferCopy(T70_WAVECYCLIC_BUFFER *,ULONG,const void *,ULONG);
-NTSTATUS T70WaveCyclicBufferBegin(T70_WAVECYCLIC_BUFFER *);
-NTSTATUS T70WaveCyclicBufferEnd(T70_WAVECYCLIC_BUFFER *);
-NTSTATUS T70WaveCyclicBufferRelease(T70_WAVECYCLIC_BUFFER *);
+NTSTATUS MtkWaveCyclicBufferAcquire(MTK_WAVECYCLIC_BUFFER *,IPortWaveCyclic *,ULONG,ULONG);
+NTSTATUS MtkWaveCyclicBufferCopy(MTK_WAVECYCLIC_BUFFER *,ULONG,const void *,ULONG);
+NTSTATUS MtkWaveCyclicBufferBegin(MTK_WAVECYCLIC_BUFFER *);
+NTSTATUS MtkWaveCyclicBufferEnd(MTK_WAVECYCLIC_BUFFER *);
+NTSTATUS MtkWaveCyclicBufferRelease(MTK_WAVECYCLIC_BUFFER *);
 #endif

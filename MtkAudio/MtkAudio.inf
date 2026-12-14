@@ -1,31 +1,42 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
-; T70 speaker path: MT6789 AFE DL1 -> I2S3 -> two AW88261 amplifiers (I2C1 0x34/0x35).
+; MT6789 speaker path: MT6789 AFE DL1 -> I2S3 -> two AW88261 amplifiers (I2C1 0x34/0x35).
+; Microphone path: built-in analog mic (AIN0, MICBIAS0) -> MT6366 ADC over
+; MTKAIF -> AFE UL1 -> VUL12 (IRQ13), 48 kHz stereo. The codec is reached
+; through the firmware PMIC audio lease (PRM); without it, or with the MTKAIF
+; pins not in their stock state, only the microphone is left out
+; (MtkCapture* under Device Parameters).
+; FM receive path: the FM receiver's 32 kHz I2S (connsys pad) -> AFE CONNSYS
+; I2S -> ASRC -> UL3 -> VUL2 (IRQ14), 48 kHz stereo, as a capture endpoint of
+; category KSNODETYPE_FM_RX; refusals leave only it out (MtkFmCapture*). The
+; receiver itself is powered and tuned by MtkFm.
 ; StartDevice verifies read-only that the audio MTCMOS, infra/topckgen audio
 ; clocks, APLL2 and the I2S3 pinmux are in the stock state (those blocks belong
 ; to MtkMali/MtkGpio; no write provider exists), identifies both amplifiers,
 ; powers the AFE and connects GSIV 266. Any unmet step fails Start (Code 10)
-; and is recorded under Device Parameters (T70Start*).
+; and is recorded under Device Parameters (MtkStart*).
 ; aw882xx_acf.bin (stock /vendor/firmware/aw882xx_acf.bin, SHA256 4bb53041...bd5)
 ; is optional and not in this repository. With it, both amplifiers get its
 ; register profile 0 and play. Without it Start still succeeds, both amplifiers
-; stay powered down and muted, and playback is silent (T70StartValue=1).
+; stay powered down and muted, and playback is silent (MtkStartValue=1).
 ; After Fast Startup or hibernate (adapter D0 from D3) the same read-only check
 ; runs again before any AFE register access, then AFE power-on; the next
-; playback re-applies the amplifier profile (T70StartStage 12/13 on failure).
+; playback re-applies the amplifier profile (MtkStartStage 12/13 on failure).
 ; The ";optional-acf " lines below are uncommented only in a package staged
 ; by stage-audio-package.py --stock-acf. Unsigned development package.
+; This source is UTF-8 (the FM endpoint's name is not ASCII); the staged
+; package INF is the same text in UTF-16LE with a byte order mark.
 [Version]
 Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/26/2026,0.3.0.1
+DriverVer=12/14/2026,0.3.2.0
 CatalogFile=MtkAudio.cat
 PnpLockdown=1
 [Manufacturer]
 %Provider%=Models,NTarm64.10.0...26100
 [Models.NTarm64.10.0...26100]
-%Description%=Install,ACPI\HANA6793
+%Description%=Install,ACPI\HANA67AD
 [DestinationDirs]
 DriverCopy=13
 [SourceDisksNames]
@@ -37,29 +48,70 @@ MtkAudio.sys=1
 Include=ks.inf,wdmaudio.inf
 Needs=KS.Registration,WDMAUDIO.Registration
 CopyFiles=DriverCopy
+AddReg=FmName.Reg
 [DriverCopy]
 MtkAudio.sys
 ;optional-acf aw882xx_acf.bin
 [Install.NT.Interfaces]
-AddInterface=%AudioCategory%,T70Wave,WaveInterface
-AddInterface=%RenderCategory%,T70Wave,WaveInterface
-AddInterface=%AudioCategory%,T70Topology,TopologyInterface
-AddInterface=%TopologyCategory%,T70Topology,TopologyInterface
+AddInterface=%AudioCategory%,MtkWave,WaveInterface
+AddInterface=%RenderCategory%,MtkWave,WaveInterface
+AddInterface=%AudioCategory%,MtkTopology,TopologyInterface
+AddInterface=%TopologyCategory%,MtkTopology,TopologyInterface
+AddInterface=%AudioCategory%,MtkWaveIn,WaveInInterface
+AddInterface=%CaptureCategory%,MtkWaveIn,WaveInInterface
+AddInterface=%AudioCategory%,MtkTopologyMic,MicInterface
+AddInterface=%TopologyCategory%,MtkTopologyMic,MicInterface
+AddInterface=%AudioCategory%,MtkWaveFm,FmWaveInterface
+AddInterface=%CaptureCategory%,MtkWaveFm,FmWaveInterface
+AddInterface=%AudioCategory%,MtkTopologyFm,FmInterface
+AddInterface=%TopologyCategory%,MtkTopologyFm,FmInterface
 [WaveInterface]
 AddReg=WaveInterface.Reg
 [WaveInterface.Reg]
 HKR,,CLSID,,%KsProxy%
-HKR,,FriendlyName,,"T70 Wave"
+HKR,,FriendlyName,,"MT6789 AFE Wave"
 [TopologyInterface]
 AddReg=TopologyInterface.Reg
 [TopologyInterface.Reg]
 HKR,,CLSID,,%KsProxy%
-HKR,,FriendlyName,,"T70 Speakers"
+HKR,,FriendlyName,,"Speakers"
 HKR,EP\0,%EndpointAssociation%,,%SpeakerCategory%
 ; Both AW88261 profiles and the APLL2-clocked I2S3 path run at 48 kHz; other
 ; rates are refused at stream creation, so default the engine to 48 kHz/16/2.
 HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
 ; No event-driven/pull-mode, jack presence or hardware-volume claim.
+[WaveInInterface]
+AddReg=WaveInInterface.Reg
+[WaveInInterface.Reg]
+HKR,,CLSID,,%KsProxy%
+HKR,,FriendlyName,,"MT6789 AFE Wave In"
+[MicInterface]
+AddReg=MicInterface.Reg
+[MicInterface.Reg]
+HKR,,CLSID,,%KsProxy%
+HKR,,FriendlyName,,"Microphone"
+HKR,EP\0,%EndpointAssociation%,,%MicrophoneCategory%
+; VUL12 records 48 kHz/16/2 only (stock record memif with the HAL's stereo
+; builtin-mic route); default the capture engine to that format.
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+[FmWaveInterface]
+AddReg=FmWaveInterface.Reg
+[FmWaveInterface.Reg]
+HKR,,CLSID,,%KsProxy%
+HKR,,FriendlyName,,"MT6789 AFE FM In"
+[FmInterface]
+AddReg=FmInterface.Reg
+[FmInterface.Reg]
+HKR,,CLSID,,%KsProxy%
+HKR,,FriendlyName,,%FmName%
+HKR,EP\0,%EndpointAssociation%,,%FmRxCategory%
+; VUL2 records the ASRC output at 48 kHz/16/2 only; default the capture
+; engine to that format.
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,%REG_BINARY%,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+; Endpoint description: the name of the FM bridge pin's name GUID, in the
+; driver's software key where the audio stack looks it up first.
+[FmName.Reg]
+HKR,%MediaCategories%\%FmNameGuid%,Name,,%FmName%
 [Install.NT.Services]
 AddService=MtkAudio,0x00000002,Service
 [Service]
@@ -74,15 +126,21 @@ KmdfService=MtkAudio,Wdf
 ; Built and linked against KMDF 1.33 (Windows/MtkAudio/build.py), minimum 1.33.
 KmdfLibraryVersion=1.33
 [Strings]
-Provider="T70Pro Port Project"
-Description="T70 Speakers (MT6789 AFE, AW88261)"
-Disk="T70Pro ARM64 audio development driver"
+Provider="MT6789 Port Project"
+Description="MT6789 AFE Audio (AW88261 speakers, microphone, FM receiver)"
+Disk="MT6789 ARM64 audio development driver"
 
 AudioCategory="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
 RenderCategory="{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+CaptureCategory="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
 TopologyCategory="{DDA54A40-1E4C-11D1-A050-405705C10000}"
 KsProxy="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 EndpointAssociation="{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
 SpeakerCategory="{DFF21CE1-F70F-11D0-B917-00A0C9223196}"
+MicrophoneCategory="{DFF21BE1-F70F-11D0-B917-00A0C9223196}"
+FmRxCategory="{834A733C-F485-41C0-A62B-513025014E40}"
+FmNameGuid="{046238F9-955C-4FEC-AAD6-4E6475A49BA7}"
+MediaCategories="MediaCategories"
+FmName="FM 라디오"
 PKEY_AudioEngine_OEMFormat="{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04},3"
 REG_BINARY=0x00000001

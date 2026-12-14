@@ -2,7 +2,7 @@
 #include "AwSpb.h"
 #include <spb.h>
 #define AW_TIMEOUT_MS 50
-NTSTATUS T70AwSpbWriteRegister(WDFIOTARGET Target,USHORT Register,USHORT Value) {
+NTSTATUS AwSpbWriteRegister(WDFIOTARGET Target,USHORT Register,USHORT Value) {
   UCHAR Wire[3]; WDF_MEMORY_DESCRIPTOR Input; WDF_REQUEST_SEND_OPTIONS Options;
   ULONG_PTR Written=0; NTSTATUS Status;
   if(!Target || Register>0xff) return STATUS_INVALID_PARAMETER;
@@ -15,7 +15,7 @@ NTSTATUS T70AwSpbWriteRegister(WDFIOTARGET Target,USHORT Register,USHORT Value) 
   if(!NT_SUCCESS(Status)) return Status;
   return Written==sizeof(Wire)?STATUS_SUCCESS:STATUS_DEVICE_DATA_ERROR;
 }
-NTSTATUS T70AwSpbReadRegister(WDFIOTARGET Target,USHORT Register,USHORT *Value) {
+NTSTATUS AwSpbReadRegister(WDFIOTARGET Target,USHORT Register,USHORT *Value) {
   UCHAR Address=(UCHAR)Register,Data[2]={0};
   SPB_TRANSFER_LIST_AND_ENTRIES(2) Sequence={0};
   WDF_MEMORY_DESCRIPTOR Input; WDF_REQUEST_SEND_OPTIONS Options;
@@ -43,64 +43,64 @@ NTSTATUS T70AwSpbReadRegister(WDFIOTARGET Target,USHORT Register,USHORT *Value) 
 typedef struct { WDFIOTARGET Target; NTSTATUS Status; } AW_MASK_CONTEXT;
 static int AwMaskRead(void *Context,uint16_t Register,uint16_t *Value) {
   AW_MASK_CONTEXT *C=Context;
-  C->Status=T70AwSpbReadRegister(C->Target,Register,Value);
+  C->Status=AwSpbReadRegister(C->Target,Register,Value);
   return NT_SUCCESS(C->Status);
 }
 static int AwMaskWrite(void *Context,uint16_t Register,uint16_t Value) {
   AW_MASK_CONTEXT *C=Context;
-  C->Status=T70AwSpbWriteRegister(C->Target,Register,Value);
+  C->Status=AwSpbWriteRegister(C->Target,Register,Value);
   return NT_SUCCESS(C->Status);
 }
-NTSTATUS T70AwSpbUpdatePreservedBits(WDFIOTARGET Target,USHORT Register,
+NTSTATUS AwSpbUpdatePreservedBits(WDFIOTARGET Target,USHORT Register,
                                     USHORT PreserveMask,USHORT Value) {
   AW_MASK_CONTEXT C={Target,STATUS_INVALID_PARAMETER};
-  T70_AW_REGISTER_IO Io={&C,AwMaskRead,AwMaskWrite};
+  MTK_AW_REGISTER_IO Io={&C,AwMaskRead,AwMaskWrite};
   if(!Target || Register>0xff)return STATUS_INVALID_PARAMETER;
-  if(!T70AwUpdatePreservedBits(&Io,Register,PreserveMask,Value))return C.Status;
+  if(!AwUpdatePreservedBits(&Io,Register,PreserveMask,Value))return C.Status;
   return STATUS_SUCCESS;
 }
 
 #include "AwIdentity.h"
-NTSTATUS T70AwSpbIdentify88261(WDFIOTARGET Target,USHORT *ChipId) {
+NTSTATUS AwSpbIdentify88261(WDFIOTARGET Target,USHORT *ChipId) {
   AW_MASK_CONTEXT C={Target,STATUS_INVALID_PARAMETER};
-  T70_AW_REGISTER_IO Io={&C,AwMaskRead,NULL};
+  MTK_AW_REGISTER_IO Io={&C,AwMaskRead,NULL};
   if(!Target || !ChipId)return STATUS_INVALID_PARAMETER;
-  if(!T70Aw88261Identify(&Io,ChipId))
+  if(!Aw88261Identify(&Io,ChipId))
     return NT_SUCCESS(C.Status)?STATUS_NO_SUCH_DEVICE:C.Status;
   return STATUS_SUCCESS;
 }
 
 #include "AwVolumeUpdate.h"
 static int32_t AwStatusRead(void *Context,uint16_t Register,uint16_t *Value) {
-  return T70AwSpbReadRegister((WDFIOTARGET)Context,Register,Value);
+  return AwSpbReadRegister((WDFIOTARGET)Context,Register,Value);
 }
 static int32_t AwStatusWrite(void *Context,uint16_t Register,uint16_t Value) {
-  return T70AwSpbWriteRegister((WDFIOTARGET)Context,Register,Value);
+  return AwSpbWriteRegister((WDFIOTARGET)Context,Register,Value);
 }
-NTSTATUS T70AwSpbUpdateVolume(WDFIOTARGET Target,USHORT Initial,
+NTSTATUS AwSpbUpdateVolume(WDFIOTARGET Target,USHORT Initial,
                              uint32_t Requested,USHORT *AppliedRegister) {
-  T70_AW_VOLUME_IO Io={Target,AwStatusRead,AwStatusWrite};
-  T70_AW_VOLUME_UPDATE_RESULT Result;
+  MTK_AW_VOLUME_IO Io={Target,AwStatusRead,AwStatusWrite};
+  MTK_AW_VOLUME_UPDATE_RESULT Result;
   if(!Target)return STATUS_INVALID_PARAMETER;
-  Result=T70Aw88261UpdateVolume(&Io,Initial,Requested,AppliedRegister);
-  if(Result.Code==T70AwVolumeInvalid)return STATUS_INVALID_PARAMETER;
-  return Result.Code==T70AwVolumeUpdated?STATUS_SUCCESS:Result.TransportStatus;
+  Result=Aw88261UpdateVolume(&Io,Initial,Requested,AppliedRegister);
+  if(Result.Code==AwVolumeInvalid)return STATUS_INVALID_PARAMETER;
+  return Result.Code==AwVolumeUpdated?STATUS_SUCCESS:Result.TransportStatus;
 }
 
 #include "AwTxUpdate.h"
-NTSTATUS T70AwSpbUpdateTx(WDFIOTARGET Target,unsigned Enabled,USHORT *AppliedRegister) {
-  T70_AW_TX_IO Io={Target,AwStatusRead,AwStatusWrite};
-  T70_AW_TX_UPDATE_RESULT Result;
+NTSTATUS AwSpbUpdateTx(WDFIOTARGET Target,unsigned Enabled,USHORT *AppliedRegister) {
+  MTK_AW_TX_IO Io={Target,AwStatusRead,AwStatusWrite};
+  MTK_AW_TX_UPDATE_RESULT Result;
   if(!Target)return STATUS_INVALID_PARAMETER;
-  Result=T70Aw88261UpdateTx(&Io,Enabled,AppliedRegister);
-  if(Result.Code==T70AwTxInvalid)return STATUS_INVALID_PARAMETER;
-  return Result.Code==T70AwTxUpdated?STATUS_SUCCESS:Result.TransportStatus;
+  Result=Aw88261UpdateTx(&Io,Enabled,AppliedRegister);
+  if(Result.Code==AwTxInvalid)return STATUS_INVALID_PARAMETER;
+  return Result.Code==AwTxUpdated?STATUS_SUCCESS:Result.TransportStatus;
 }
 
-NTSTATUS T70AwSpbReadClockStatus(WDFIOTARGET Target,T70_AW_CLOCK_SNAPSHOT *Snapshot) {
-  T70_AW_STATUS_IO Io={Target,AwStatusRead};T70_AW_STATUS_RESULT Result;
+NTSTATUS AwSpbReadClockStatus(WDFIOTARGET Target,MTK_AW_CLOCK_SNAPSHOT *Snapshot) {
+  MTK_AW_STATUS_IO Io={Target,AwStatusRead};MTK_AW_STATUS_RESULT Result;
   if(!Target)return STATUS_INVALID_PARAMETER;
-  Result=T70Aw88261ReadClockStatus(&Io,Snapshot);
-  if(Result.Code==T70AwStatusInvalid)return STATUS_INVALID_PARAMETER;
-  return Result.Code==T70AwStatusRead?STATUS_SUCCESS:Result.TransportStatus;
+  Result=Aw88261ReadClockStatus(&Io,Snapshot);
+  if(Result.Code==AwStatusInvalid)return STATUS_INVALID_PARAMETER;
+  return Result.Code==AwStatusReadOk?STATUS_SUCCESS:Result.TransportStatus;
 }

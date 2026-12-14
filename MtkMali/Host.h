@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_HOST_H
-#define T70_MALI_HOST_H
+#ifndef MTK_MALI_HOST_H
+#define MTK_MALI_HOST_H
 #include "Board.h"
 #define MALI_BOARD_PARENT_INTERFACE_GUID_INIT {0x5ed36789,0x4701,0x42d1,{0xb1,0x70,0x53,0x72,0x70,0x03,0x10,0x01}}
 /* Published by the real SoC resource owner (same-stack interface or shared

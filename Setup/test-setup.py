@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Host checks only: the order of steps in the Setup scripts, the BCD editor
+# against a hive Windows wrote, and the kit builder. DISM and Windows Setup
+# themselves run in the virtual-PC test, not here.
+import hashlib
+import importlib.util
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+setup = (HERE / 'WoaSetup.cmd').read_text()
+service = (HERE / 'ServiceSetupImage.cmd').read_text()
+apps_cmd = (HERE / 'WoaApps.cmd').read_text()
+
+
+def before(a, b, text):
+    assert text.index(a) < text.index(b), (a, b)
+
+
+def section(text, label, following):
+    return text[text.index(f'\n:{label}\n'):text.index(f'\n:{following}\n')]
+
+
+# winpeshl.ini runs the script around Setup and nothing else.
+assert (HERE / 'winpeshl.ini').read_text().split() == \
+    ['[LaunchApps]', '%SYSTEMROOT%\\System32\\cmd.exe,', '/c', '%SYSTEMDRIVE%\\WOA\\WoaSetup.cmd']
+
+# WoaSetup.cmd loads no driver and waits for nothing before Setup: Plug and
+# Play started the drivers from the image's driver store as Windows PE booted.
+main = setup[:setup.index('\n:NotInstalled\n')]
+for banned in ('drvload', 'pnputil.exe /add-driver', 'ping.exe', 'for /l', 'LabConfig'):
+    assert banned not in setup.lower() if banned.islower() else banned not in setup, banned
+# The one registry value added after Setup: the hardware clock keeps UTC.
+clock = section(setup, 'UtcClock', 'NotInstalled')
+assert setup.lower().count('reg.exe add') == 1 and clock.count('reg.exe add') == 1
+assert ('reg.exe add "HKLM\\WOASYS\\ControlSet00%controlSet%\\Control\\TimeZoneInformation" '
+        '/v RealTimeIsUniversal /t REG_DWORD /d 1') in clock
+before('reg.exe load HKLM\\WOASYS "%target%\\Windows\\System32\\config\\SYSTEM"',
+       'reg.exe query HKLM\\WOASYS\\Select /v Current', clock)
+before('reg.exe add', 'reg.exe unload HKLM\\WOASYS', clock)
+assert 'goto :Stop' not in clock and clock.count('exit /b 0') == 2
+assert setup.count('wpeinit.exe') == 1 and setup.count('/noreboot') == 1
+before('wpeinit.exe', 'start "" /wait "%SystemDrive%\\sources\\setup.exe" /noreboot', main)
+# Records and Setup's logs go to the stick whatever Setup did; nothing is
+# changed unless Setup says it installed.
+before('/noreboot', 'set "setupResult=%errorlevel%"', main)
+before('set "setupResult=%errorlevel%"', 'call :SaveRecords', main)
+before('call :SaveRecords', 'if not "%setupResult%"=="0" goto :NotInstalled', main)
+before('if not "%setupResult%"=="0" goto :NotInstalled', 'call :MountEsp', main)
+# The new Windows: test signing, drivers, certificates, then the restart.
+before('call :FindTarget', 'testsigning on', main)
+before('testsigning on', '/Add-Driver /Driver:"%WOA%\\Drivers" /Recurse', main)
+before('/Recurse', 'call :VerifyDrivers', main)
+before('call :VerifyDrivers', 'if errorlevel 1 goto :Stop\ncall :Log "driver certificates', main)
+before('call :VerifyDrivers', 'reg.exe load HKLM\\WOAOS', main)
+before('reg.exe import "%WOA%\\trust-os.reg"', 'reg.exe unload HKLM\\WOAOS', main)
+before('reg.exe unload HKLM\\WOAOS', 'wpeutil.exe reboot', main)
+before('reg.exe unload HKLM\\WOAOS', 'call :UtcClock', main)
+before('call :UtcClock', 'wpeutil.exe reboot', main)
+assert setup.count('wpeutil.exe reboot') == 1
+# The kit's programs, after the drivers and the clock: copied to Program
+# Files, registered by the new Windows once Setup ends; never fatal.
+before('call :UtcClock', 'call :Apps', main)
+before('call :Apps', 'wpeutil.exe reboot', main)
+apps = setup[setup.index('\n:Apps\n'):setup.index('\n:CopyApp\n')]
+copy_app = setup[setup.index('\n:CopyApp\n'):]
+for text in (apps, copy_app):
+    assert 'goto :Stop' not in text and 'exit /b 1' not in text and 'call :Fail' not in text
+assert apps.index('if not exist "%WOA%\\apps.txt" exit /b 0') < apps.index('call :CopyApp "%%A"')
+assert 'xcopy.exe "%WOA%\\Apps\\%~1" "%target%\\Program Files\\%~1\\"' in copy_app
+before('if not defined appsCopied exit /b 0', '"%appScripts%\\WoaApps.txt"', apps)
+before('"%appScripts%\\WoaApps.txt"', '"%appScripts%\\WoaApps.cmd"', apps)
+before('"%appScripts%\\WoaApps.cmd"', '"%appScripts%\\SetupComplete.cmd"', apps)
+# SetupComplete.cmd is appended to, never replaced.
+assert apps.count('"%appScripts%\\SetupComplete.cmd"') == 1
+assert '>>"%appScripts%\\SetupComplete.cmd" echo call "%%WINDIR%%\\Setup\\Scripts\\WoaApps.cmd"' in apps
+# WoaApps.cmd, as SYSTEM on the new Windows: each listed program registers
+# itself from Program Files; a failure is logged, never fatal.
+assert 'in ("%HERE%WoaApps.txt")' in apps_cmd
+assert 'set "exe=%ProgramFiles%\\%~1\\%~1.exe"' in apps_cmd
+assert 'start "" /wait "%exe%" /register /quiet' in apps_cmd and 'exit /b 1' not in apps_cmd
+# The successful path inventories once; only missing exact pairs are retried.
+verify = section(setup, 'VerifyDrivers', 'ReadDriverInventory')
+before('call :ReadDriverInventory', 'call :RetryMissing "%%P" "%%Q"', verify)
+before('if not defined retried exit /b 0', 'call :ReportMissing "%%P" "%%Q" "%%R"', verify)
+assert verify.count('call :ReadDriverInventory') == 2
+assert verify.count('if errorlevel 1 goto :AddRequiredWithoutInventory') == 2
+before('if defined missingRequired', 'exit /b 1', verify)
+inventory = section(setup, 'ReadDriverInventory', 'RecordDriverVersion')
+assert '/Get-Drivers /Format:List' in inventory and 'if not "%errorlevel%"=="0"' in inventory
+for field in ('Published Name ', 'Original File Name ', 'Version '):
+    assert f'"{field}"' in inventory
+record = section(setup, 'RecordDriverVersion', 'RetryMissing')
+assert 'if /i "%listedInf%"=="%%~nxP" if "%~1"=="%%Q"' in record
+retry = section(setup, 'RetryMissing', 'ReportMissing')
+before('if defined MtkDriver_%~nx1_%~2 exit /b 0', 'call :AddOne "%~1"', retry)
+missing = section(setup, 'ReportMissing', 'AddRequiredWithoutInventory')
+assert 'if /i "%~3"=="required" set "missingRequired=1"' in missing
+fallback = section(setup, 'AddRequiredWithoutInventory', 'AddOne')
+assert '"%WOA%\\winpe.txt"' in fallback and 'Optional driver presence is unverified' in fallback
+assert 'in ("%driverVersions%") do if /i "%%R"=="required"' in fallback
+assert 'call :AddOne "%%P"' in fallback
+assert 'if errorlevel 1 set "addFailed=1"' in fallback
+one = section(setup, 'AddOne', 'MountEsp')
+assert '/Driver:"%WOA%\\Drivers\\%~1"' in one and '/Recurse' not in one
+before('if not "%errorlevel%"=="0"', 'call :Log "DISM could not add %~1"', one)
+before('call :Log "DISM could not add %~1"', 'exit /b 1', one)
+records = section(setup, 'SaveRecords', 'VerifyDrivers')
+for x in ('Services\\MtkSd /v MtkSdEntry', 'Services\\MtkSd /v MtkSdSlots', 'Services\\MtkSd /v MtkSlotInit',
+          'Services\\MtkSd /v MtkSlot', 'Services\\MtkSd /v MtkSdIo', 'Services\\MtkUfs\\Parameters\\Device',
+          'Services\\MtkUsb\\Parameters\\Diag', '/enum-devices /problem', '/class DiskDrive /connected', '"%stick%\\WOA-records.txt"',
+          '%SystemDrive%\\Windows\\Panther', '%SystemDrive%\\$Windows.~bt\\Sources\\Panther'):
+    assert x in records, x
+assert records.count('>>"%stick%\\WOA-records.txt"') == 1, 'one write to the stick'
+# The ESP: Setup's letter first, never the stick or X:, then mountvol /S.
+esp = section(setup, 'MountEsp', 'EspLetter') + section(setup, 'EspLetter', 'PickLetter')
+before('call :EspLetter', 'mountvol.exe %ESP% /S', esp)
+assert 'if /i "%~1"=="%SystemDrive%" exit /b 0' in esp and 'if /i "%~1"=="%stick%" exit /b 0' in esp
+
+# ServiceSetupImage.cmd: image 2 only; every winpe.txt package with DISM;
+# the image trusts the certificates; Setup's checks and stop parameters;
+# \WOA and winpeshl.ini; saved only when everything worked.
+assert '/Mount-Image /ImageFile:"%WIM%" /Index:2 ' in service and '/Index:1' not in service
+before('/Mount-Image', 'in ("%PAYLOAD%\\winpe.txt")', service)
+driver = section(service, 'AddDriver', 'SystemSettings')
+assert '/Add-Driver /Driver:"%PAYLOAD%\\Drivers\\%~1" /ForceUnsigned' in driver and '/Recurse' not in driver
+before('in ("%PAYLOAD%\\winpe.txt")', 'reg.exe load HKLM\\WOAOS "%MOUNT%\\Windows\\System32\\config\\SOFTWARE"', service)
+before('reg.exe import "%PAYLOAD%\\trust-os.reg"', 'reg.exe unload HKLM\\WOAOS', service)
+settings = section(service, 'SystemSettings', 'Log')
+assert 'HKLM\\WOASYS\\Setup\\LabConfig /v Bypass%%CCheck' in settings
+assert all(c in settings for c in ('TPM', 'SecureBoot', 'CPU', 'RAM', 'Storage'))
+assert '"%CS%\\Control\\CrashControl" /v DisplayParameters /t REG_DWORD /d 1' in settings
+assert '"%CS%\\Control\\TimeZoneInformation" /v RealTimeIsUniversal /t REG_DWORD /d 1' in settings
+assert 'set "CS=HKLM\\WOASYS\\ControlSet00%controlSet%"' in settings
+before('reg.exe query HKLM\\WOASYS\\Select /v Current', 'call :SystemSettings', service)
+for x in ('WoaSetup.cmd', 'trust-os.reg', 'winpe.txt', 'driver-versions.txt'):
+    assert f'"%PAYLOAD%\\{x}" "%MOUNT%\\WOA\\{x}"' in service, x
+assert '"%PAYLOAD%\\winpeshl.ini" "%MOUNT%\\Windows\\System32\\winpeshl.ini"' in service
+add_apps = section(service, 'AddApps', 'SystemSettings')
+before('xcopy.exe "%PAYLOAD%\\Drivers"', 'if exist "%PAYLOAD%\\apps.txt" (\n    call :AddApps\n    if errorlevel 1 exit /b 1', service)
+before('call :AddApps', '/Unmount-Image /MountDir:"%MOUNT%" /Commit', service)
+for x in ('apps.txt', 'WoaApps.cmd'):
+    assert f'"%PAYLOAD%\\{x}" "%MOUNT%\\WOA\\{x}"' in add_apps, x
+assert 'xcopy.exe "%PAYLOAD%\\Apps" "%MOUNT%\\WOA\\Apps\\"' in add_apps
+assert service.count('/Commit') == 1 and 'echo COMPLETE' in service
+before('/Unmount-Image /MountDir:"%MOUNT%" /Commit', 'echo COMPLETE', service)
+fail = service[service.index('\n:Fail\n'):]
+assert '/Unmount-Image /MountDir:"%MOUNT%" /Discard' in fail and 'echo FAILED' in fail
+# Every failure path stops the script.
+for line in service.splitlines():
+    if 'call :Fail' in line and not line.strip().startswith('call :Fail'):
+        assert 'exit /b 1' in line, line
+
+
+# DISM exits with an HRESULT, negative on failure, which "if errorlevel 1"
+# takes for success: every DISM call that can fail the run is compared with 0.
+for name, text in (('WoaSetup.cmd', setup), ('ServiceSetupImage.cmd', service)):
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith('dism.exe') and '/Get-Drivers' not in line and '/Discard' not in line:
+            assert lines[i + 1].lstrip().startswith('if not "%errorlevel%"=="0"'), (name, line)
+
+# WoaUpdate uses a single Windows driver set, never a sequence of live
+# restarts. The legacy removal step may only delete unused packages.
+update = (HERE / 'WoaUpdate' / 'Install.cmd').read_text()
+remove = (HERE / 'WoaUpdate' / 'Remove-Old.ps1').read_text()
+stage = (HERE / 'WoaUpdate' / 'Stage-Set.ps1').read_text(encoding='utf-8-sig')
+assert '!' not in update and 'EnableDelayedExpansion' not in update
+assert 'set "HERE=%~dp0"' in update and 'DisableDelayedExpansion' in update
+assert update.count('-File "%HERE%Stage-Set.ps1"') == 1
+assert 'set "RC=%errorlevel%"' in update and 'exit /b %RC%' in update
+for text in (update, stage, remove):
+    for option in ('/install', '/uninstall', '/restart-device', '/reboot'):
+        assert option not in text.lower(), option
+# When the display is held, add the signed package to the Driver Store
+# without requesting a live driver install or adding it to the restart set.
+assert '/add-driver' not in update.lower() and '/add-driver' not in remove.lower()
+assert stage.lower().count('/add-driver') == 1
+before('if ($hold) {', '/add-driver ($gpu[0].File.FullName)', stage)
+before('/add-driver ($gpu[0].File.FullName)', '[IO.File]::Delete', stage)
+assert 'const uint DIIRFLAG_INSTALL_AS_SET = 0x40;' in stage
+assert stage.count('DiInstallDriverW(IntPtr.Zero, path, DIIRFLAG_INSTALL_AS_SET, out reboot)') == 1
+assert stage.count('[T70DriverSet]::Stage($flat, [ref]$reboot)') == 1
+assert 'Marshal.GetLastWin32Error()' in stage and 'if ($code -ne 0)' in stage
+before('$packages = @(Check-Files)', '::Copy(', stage)
+before('::Copy(', 'certutil.exe', stage)
+before('certutil.exe', "PSScriptRoot 'Remove-Old.ps1'", stage)
+before("PSScriptRoot 'Remove-Old.ps1'", '::Stage($flat', stage)
+before('::Stage($flat', 'Remove-Item -LiteralPath $flat', stage)
+assert 'finally {' in stage and 'if ($LASTEXITCODE -ne 0)' in stage
+assert '[IO.File]::Copy($item.File.FullName, $copy, $false)' in stage
+assert 'Get-FileHash -LiteralPath $copy' in stage
+assert 'if ($names.ContainsKey($entry.Name))' in stage
+assert 'if ($VerifyOnly)' in stage and 'exit $result' in stage
+assert 'RealTimeIsUniversal' in stage
+before("PSScriptRoot 'Remove-Old.ps1'", "$hold = Get-DisplayConflict", stage)
+before('Initialize-GpuTrial $key', '::Stage($flat', stage)
+assert "SetValue('Mt6789Probation', 3, $dword)" in stage and '$Key.Flush()' in stage
+assert 'DeleteValue(' not in stage and "SetValue('Mt6789GuardOverride'" not in stage
+assert '$f.File.DirectoryName -eq $gpu[0].File.DirectoryName' in stage
+assert '$d.Driver -in $bound' in remove and '/force' not in remove.lower()
+# Remove-Old.ps1 exits 1 on a delete that fails (0 and 3010 are success),
+# and on a list or driver store it cannot read.
+assert "$ErrorActionPreference = 'Stop'" in remove
+reading = remove[remove.index('try {'):remove.index('foreach ($d in $drivers)')]
+assert 'Get-Content -LiteralPath $ListFile' in reading and 'Get-WindowsDriver -Online' in reading
+assert reading.index('} catch {') < reading.index('exit 1')
+delete = remove[remove.index('& pnputil.exe /delete-driver'):]
+assert delete.splitlines()[1].strip() == '$rc = $LASTEXITCODE'
+assert 'if ($rc -ne 0 -and $rc -ne 3010) {' in delete and '$failed = $true' in delete
+assert remove.rstrip().endswith('if ($failed) { exit 1 }\nexit 0')
+
+spec = importlib.util.spec_from_file_location('reghive', HERE / 'reghive.py')
+reghive = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(reghive)
+mk = importlib.util.spec_from_file_location('make_kit', HERE / 'make-kit.py')
+make_kit = importlib.util.module_from_spec(mk)
+mk.loader.exec_module(make_kit)
+
+# The lh hash is the one Windows writes.
+assert reghive._lh_hash('16000049') == (((((((ord('1') * 37 + ord('6')) * 37 + ord('0')) * 37 + ord('0')) * 37
+                                          + ord('0')) * 37 + ord('0')) * 37 + ord('4')) * 37 + ord('9')) & 0xFFFFFFFF
+
+# A BCD given on the command line (the official ISO's efi/microsoft/boot/bcd):
+# the edit adds exactly the key Windows' own bcdedit adds, nothing else.
+if len(sys.argv) > 1:
+    original = Path(sys.argv[1]).read_bytes()
+    data, guid, state = reghive.bcd_testsigning(original)
+    assert state == 'created' and guid == '{7619dcc9-fafe-11d9-b411-000476eba25f}'
+    assert reghive.bcd_testsigning(data)[2] == 'unchanged'
+
+    def tree(h, k, path=''):
+        out = {(path, v['name']): (v['type'], v['data']) for v in h.values(k)}
+        for s in h.subkeys(k):
+            out.update(tree(h, s, path + '\\' + s['name']))
+        return out
+    a, b = reghive.Hive(data), reghive.Hive(original)
+    ta, tb = tree(a, a.key(a.root)), tree(b, b.key(b.root))
+    added = {k: ta[k] for k in ta.keys() - tb.keys()}
+    assert added == {(f'\\Objects\\{guid}\\Elements\\16000049', 'Element'): (3, b'\x01')}, added
+    assert not (tb.keys() - ta.keys()) and all(ta[k] == tb[k] for k in tb)
+    new = a.open(f'Objects\\{guid}\\Elements\\16000049')
+    assert (new['flags'], new['nval'], new['maxvname'], new['maxvdata']) == (0x20, 1, 14, 1)
+    names = [s['name'] for s in a.subkeys(a.open(f'Objects\\{guid}\\Elements'))]
+    assert names == sorted(names, key=str.upper)
+
+# The certificate blob is the SHA-1 and DER properties Windows stores.
+with tempfile.TemporaryDirectory() as tmp:
+    key = Path(tmp) / 'k.pem'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(key),
+                    '-subj', '/CN=Test Root', '-days', '1', '-outform', 'DER', '-out', str(Path(tmp) / 'r.cer')],
+                   check=True, capture_output=True)
+    der = (Path(tmp) / 'r.cer').read_bytes()
+issuer, subject = make_kit.cert_names(der)
+assert issuer == subject
+blob = make_kit.store_blob(der)
+assert blob[:12] == struct.pack('<III', 3, 1, 20) and blob[12:32] == hashlib.sha1(der).digest()
+assert blob[32:44] == struct.pack('<III', 0x20, 1, len(der)) and blob[44:] == der
+reg = make_kit.reg_file('HKEY_LOCAL_MACHINE\\SOFTWARE', [('ROOT', der)]).decode('utf-16')
+assert reg.startswith('Windows Registry Editor Version 5.00\r\n')
+hexes = ''.join(c for c in reg.split('"Blob"=hex:')[1] if c in '0123456789abcdef')
+assert bytes.fromhex(hexes) == blob
+# The Setup image's driver store: the WINPE packages, USB first, each
+# extension package just before its base package; other packages (and an
+# extension whose base is not in Windows PE) only go to the new Windows.
+with tempfile.TemporaryDirectory() as tmp:
+    src = Path(tmp)
+    def pkg(name, ids, extension=False):
+        (src / name).mkdir()
+        cls = 'Class=Extension\r\nExtensionId={00000000-0000-0000-0000-000000000001}' if extension else 'Class=SCSIAdapter'
+        models = ''.join(f'%D%=Install,{i}\r\n' for i in ids)
+        (src / name / f'{name}.inf').write_bytes(
+            (f'[Version]\r\nSignature="$WINDOWS NT$"\r\n{cls}\r\nDriverVer=12/06/2026,00.2.03.0\r\n[Manufacturer]\r\n'
+             f'%P%=Models,NTarm64.10.0...26100\r\n[Models.NTarm64.10.0...26100]\r\n{models}').encode('utf-16'))
+    for n, ids in (('MtkGpio', ['ACPI\\HANA6781']), ('MtkI2c', ['ACPI\\HANA6782']),
+                   ('MtkUfs', ['ACPI\\HANA678B']), ('MtkSd', ['ACPI\\HANA678C']),
+                   ('MtkUsb', ['ACPI\\HANA67AC']), ('HimaxTouch', ['ACPI\\HANA67A0'])):
+        pkg(n, ids)
+    pkg('MtkUfsPower', ['ACPI\\hana678b'], extension=True)
+    pkg('MtkAudio', ['ACPI\\HANA67AD'])                    # new Windows only
+    pkg('MtkAudioExt', ['ACPI\\HANA67AD'], extension=True)  # its base is not in Windows PE
+    packages = {d.name: f'{d.name}.inf' for d in src.iterdir()}
+    order = make_kit.winpe_packages(src, packages)
+    assert order == ['MtkUsb', 'MtkUfsPower', 'MtkUfs', 'MtkGpio', 'MtkI2c', 'MtkSd', 'HimaxTouch'], order
+    manifest = make_kit.driver_versions(src, packages, order).decode('ascii').splitlines()
+    assert manifest[1:] == [
+        f'{n}\\{packages[n]}|0.2.3.0|{"required" if n in order else "optional"}'
+        for n in order + ['MtkAudio', 'MtkAudioExt']]
+    for invalid in ({**packages, 'bad folder': 'X.inf'},
+                    {**packages, 'mtkusb': 'Another.inf'},
+                    {**packages, 'Another': 'MTKUSB.inf'}):
+        try:
+            make_kit.driver_versions(src, invalid, order)
+            raise AssertionError('invalid or ambiguous package names must be refused')
+        except SystemExit:
+            pass
+    pkg('MtkBattery', ['ACPI\\HANA67AE'])
+    packages['MtkBattery'] = 'MtkBattery.inf'
+    charger_order = make_kit.winpe_packages(src, packages)
+    assert charger_order[:4] == ['MtkGpio', 'MtkI2c', 'MtkBattery', 'MtkUsb'], charger_order
+    paired_ids = {value[5:] for name, inf in packages.items()
+                  for value in make_kit.hardware_ids(src / name / inf)}
+    battery_contract = {'MtkBattery': '0.1.5.4', 'MtkUsb': '0.3.11.4', 'MtkGpio': '0.1.7.2'}
+    for name, version in battery_contract.items():
+        inf = src / name / packages[name]
+        inf.write_text(inf.read_text(encoding='utf-16').replace('00.2.03.0', version), encoding='utf-16')
+    make_kit.paired_driver_report(src, packages, paired_ids)
+    battery_inf = src / 'MtkBattery' / packages['MtkBattery']
+    current_battery = battery_inf.read_text(encoding='utf-16')
+    battery_inf.write_text(current_battery.replace('0.1.5.4', '0.1.5.3'), encoding='utf-16')
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids)
+        raise AssertionError('accepted BAT0 without the AC-state recovery fix')
+    except SystemExit as error:
+        assert 'requires MtkBattery 0.1.5.4' in str(error), error
+    battery_inf.write_text(current_battery, encoding='utf-16')
+    usb_inf = src / 'MtkUsb' / packages['MtkUsb']
+    current_usb = usb_inf.read_text(encoding='utf-16')
+    usb_inf.write_text(current_usb.replace('0.3.11.4', '0.3.11.3'), encoding='utf-16')
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids)
+        raise AssertionError('accepted USB without the charger interface')
+    except SystemExit as error:
+        assert 'requires MtkUsb 0.3.11.4' in str(error), error
+    usb_inf.write_text(current_usb, encoding='utf-16')
+    try:
+        make_kit.paired_driver_report(src, packages, (paired_ids - {'HANA67AE'}) | {'HANA679B'})
+        raise AssertionError('accepted an ARM64 driver for a different BAT0')
+    except SystemExit as error:
+        assert 'HANA67AE' in str(error), error
+    radios = (
+        ('MtkSpm', 'HANA679A', '0.1.2.2'), ('MtkConn', 'HANA6796', '0.1.9.2'),
+        ('MtkBtif', 'HANA6795', '1.0.7.0'), ('MtkWlan', 'HANA67B0', '0.1.0.2'),
+        ('MtkMdm', 'HANA67B8', '0.1.5.1'),
+    )
+    radio_ids = {device for _, device, _ in radios}
+    for name, device, version in radios:
+        pkg(name, [f'ACPI\\{device}'])
+        packages[name] = f'{name}.inf'
+        inf = src / name / packages[name]
+        inf.write_text(inf.read_text(encoding='utf-16').replace('00.2.03.0', version), encoding='utf-16')
+    report = make_kit.paired_driver_report(src, packages, paired_ids | radio_ids)
+    winpe_order = make_kit.winpe_packages(src, packages)
+    target_radios = report['windows_target_radio_drivers']
+    assert target_radios == [name for name, _, _ in radios]
+    assert not set(target_radios) & set(winpe_order)
+    manifest = make_kit.driver_versions(src, packages, winpe_order + target_radios).decode('ascii')
+    for name, _, version in radios:
+        assert f'{name}\\{name}.inf|{version}|required' in manifest
+    for missing, _, _ in radios:
+        try:
+            without = {name: inf for name, inf in packages.items() if name != missing}
+            make_kit.paired_driver_report(src, without, paired_ids | radio_ids)
+            raise AssertionError(f'combined radio firmware accepted missing {missing}')
+        except SystemExit as error:
+            assert f'requires {missing}' in str(error), error
+    conn_inf = src / 'MtkConn' / packages['MtkConn']
+    conn_inf.write_text(conn_inf.read_text(encoding='utf-16').replace('0.1.9.2', '0.1.9.1'), encoding='utf-16')
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids | radio_ids)
+        raise AssertionError('combined radio firmware accepted CONN without the Wi-Fi aperture lease')
+    except SystemExit as error:
+        assert 'requires MtkConn 0.1.9.2' in str(error), error
+    # Versions with CONN radio PDOs must carry both UMDF drivers and the FM audio capture provider.
+    conn_inf.write_text(conn_inf.read_text(encoding='utf-16').replace('0.1.9.1', '0.1.10.0'), encoding='utf-16')
+    btif_inf = src / 'MtkBtif' / packages['MtkBtif']
+    btif_inf.write_text(btif_inf.read_text(encoding='utf-16').replace('1.0.7.0', '1.0.8.0'), encoding='utf-16')
+    extra = (
+        ('MtkAudio', r'ACPI\HANA67AD', '0.3.2.0', ()),
+        ('MtkGnss', r'MTK\MT6789_GNSS', '0.2.0.0', ('libmnl.so', 'MNL_Config.xml')),
+        ('MtkFm', r'MTK\MT6789_FM', '0.1.0.2', (
+            'mt6631_fm_v1_patch.bin', 'mt6631_fm_v1_coeff.bin',
+            'mt6635_fm_v1_patch.bin', 'mt6635_fm_v1_coeff.bin')),
+    )
+    for name, device, version, firmware in extra:
+        if name not in packages:
+            pkg(name, [device])
+            packages[name] = f'{name}.inf'
+        folder = src / name
+        inf = folder / packages[name]
+        inf.write_text(inf.read_text(encoding='utf-16').replace('00.2.03.0', version), encoding='utf-16')
+        if firmware:
+            dll = bytearray(70)
+            dll[:2], dll[64:70] = b'MZ', b'PE\0\0\x64\xaa'
+            struct.pack_into('<I', dll, 0x3c, 64)
+            (folder / (name + '.dll')).write_bytes(dll)
+            for filename in firmware:
+                (folder / filename).write_bytes(b'firmware')
+    report = make_kit.paired_driver_report(src, packages, paired_ids | radio_ids | {'HANA67AD'})
+    assert report['windows_radio_children'] == {name: device for name, device, _, files in extra if files}
+    assert set(report['windows_target_radio_drivers']) == {name for name, _, _ in radios} | {
+        name for name, _, _, _ in extra}
+    mnl = src / 'MtkGnss/libmnl.so'
+    mnl.unlink()
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids | radio_ids | {'HANA67AD'})
+        raise AssertionError('GNSS package accepted without its engine')
+    except SystemExit as error:
+        assert 'MtkGnss is missing libmnl.so' in str(error), error
+    mnl.write_bytes(b'firmware')
+    without_fm = {name: inf for name, inf in packages.items() if name != 'MtkFm'}
+    try:
+        make_kit.paired_driver_report(src, without_fm, paired_ids | radio_ids | {'HANA67AD'})
+        raise AssertionError('the shared CONN set accepted a missing FM package')
+    except SystemExit as error:
+        assert r'GNSS and FM require MtkFm for MTK\MT6789_FM' in str(error), error
+    pkg('Orphan', ['ACPI\\HANA6799'], extension=True)
+    packages['Orphan'] = 'Orphan.inf'
+    try:
+        make_kit.winpe_packages(src, packages)
+        raise AssertionError('an extension without its base package must be refused')
+    except SystemExit:
+        pass
+# Programs: NAME/NAME.exe folders, copied with apps.txt and WoaApps.cmd.
+with tempfile.TemporaryDirectory() as tmp:
+    apps_dir, payload = Path(tmp) / 'apps', Path(tmp) / 'payload'
+    (apps_dir / 'FmRadio').mkdir(parents=True)
+    (apps_dir / 'FmRadio' / 'FmRadio.exe').write_bytes(b'MZ')
+    payload.mkdir()
+    assert make_kit.add_apps(payload, apps_dir) == ['FmRadio']
+    assert (payload / 'Apps/FmRadio/FmRadio.exe').read_bytes() == b'MZ'
+    listed = (payload / 'apps.txt').read_bytes()
+    assert listed.endswith(b'\r\nFmRadio\r\n') and listed.startswith(b';')
+    assert b'\r\n' in (payload / 'WoaApps.cmd').read_bytes()
+    for bad in ('Other', 'bad name'):
+        (apps_dir / bad).mkdir()
+        try:
+            make_kit.app_names(apps_dir)
+            raise AssertionError(f'{bad}: a folder without NAME.exe or with a bad name must be refused')
+        except SystemExit:
+            pass
+        (apps_dir / bad).rmdir()
+print('WoaSetup, ServiceSetupImage, WoaApps, reghive and make-kit checks passed')

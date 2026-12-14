@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AUDIO_ROUTE_INSPECT_H
-#define T70_AUDIO_ROUTE_INSPECT_H
+#ifndef MTK_AUDIO_ROUTE_INSPECT_H
+#define MTK_AUDIO_ROUTE_INSPECT_H
 #include "AudioInspect.h"
 #include "AfeRouteObserve.h"
 typedef struct {
- T70_AUDIO_INSPECTION Audio;
- T70_AFE_ROUTE_OBSERVATION Route;
-} T70_AUDIO_ROUTE_INSPECTION;
-typedef enum {T70AudioRouteInvalid,T70AudioRouteAudioFailed,
- T70AudioRouteReadFailed,T70AudioRouteCollected} T70_AUDIO_ROUTE_CODE;
+ MTK_AUDIO_INSPECTION Audio;
+ MTK_AFE_ROUTE_OBSERVATION Route;
+} MTK_AUDIO_ROUTE_INSPECTION;
+typedef enum {MtkAudioRouteInvalid,MtkAudioRouteAudioFailed,
+ MtkAudioRouteReadFailed,MtkAudioRouteCollected} MTK_AUDIO_ROUTE_CODE;
 typedef struct {
- T70_AUDIO_ROUTE_CODE Code;
+ MTK_AUDIO_ROUTE_CODE Code;
  uint32_t AudioStarted,RouteStarted;
- T70_AUDIO_INSPECT_RESULT Audio; /* only applicable when AudioStarted */
- T70_AFE_ROUTE_RESULT Route; /* only applicable when RouteStarted */
-} T70_AUDIO_ROUTE_RESULT;
-/* Separate opt-in observer; original T70AudioInspect remains unchanged.
+ MTK_AUDIO_INSPECT_RESULT Audio; /* only applicable when AudioStarted */
+ MTK_AFE_ROUTE_RESULT Route; /* only applicable when RouteStarted */
+} MTK_AUDIO_ROUTE_RESULT;
+/* Separate opt-in observer; original MtkAudioInspect remains unchanged.
  * Validate distinct non-NULL route/amp contexts, collect AudioInspect, then
  * observe route. Publish entire result only after success (not an atomic CPU
  * store or hardware snapshot). Failure preserves Out, not prior I/O effects.
@@ -26,8 +26,8 @@ typedef struct {
  * Context identity checks cannot prove physical target identity or lifetime.
  * ACF stays immutable/alive for borrowed views. No context pointers retained,
  * writes, retry, allocation, discovery, power actions or automatic setup. */
-T70_AUDIO_ROUTE_RESULT T70AudioInspectWithRoute(const T70_AFE_PREPARED *Dl1,
- const void *Acf,size_t Bytes,const T70_AW_PROBE_ENDPOINT *First,
- const T70_AW_PROBE_ENDPOINT *Second,uint16_t Profile,
- const T70_AFE_ROUTE_READER *Route,T70_AUDIO_ROUTE_INSPECTION *Out);
+MTK_AUDIO_ROUTE_RESULT MtkAudioInspectWithRoute(const MTK_AFE_PREPARED *Dl1,
+ const void *Acf,size_t Bytes,const MTK_AW_PROBE_ENDPOINT *First,
+ const MTK_AW_PROBE_ENDPOINT *Second,uint16_t Profile,
+ const MTK_AFE_ROUTE_READER *Route,MTK_AUDIO_ROUTE_INSPECTION *Out);
 #endif

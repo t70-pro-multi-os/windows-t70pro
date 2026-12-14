@@ -42,39 +42,39 @@ int main(){
  unsigned char Args[3]={};Resources R;Ops.Size=sizeof Ops;Ops.PutDmaAdapter=Put;Adapter={1,sizeof Adapter,&Ops};
  ExpectedDevice=(PDEVICE_OBJECT)&Args[0];AssociatedPdo=(PDEVICE_OBJECT)&Args[2];
  for(Fail=1;Fail<=5;Fail++){
-  Allocations=Frees=Maps=Unmaps=Puts=0;T70_AUDIO_DEVICE_START O={};
-  C(T70AudioDevicePrepare(&O,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==STATUS_INSUFFICIENT_RESOURCES);
+  Allocations=Frees=Maps=Unmaps=Puts=0;MTK_AUDIO_DEVICE_START O={};
+  C(MtkAudioDevicePrepare(&O,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==STATUS_INSUFFICIENT_RESOURCES);
   C(!O.Resources&&!O.Miniport&&!O.Port&&!O.Prepared&&!PdoRefs&&!SystemPort.Refs&&R.Refs==1&&Maps==Unmaps);
   C(Frees==(Fail==1?0u:Fail==2?1u:2u));
-  C(T70AudioDeviceRelease(&O,nullptr,nullptr)==0);
+  C(MtkAudioDeviceRelease(&O,nullptr,nullptr)==0);
  }
- Fail=0;Allocations=Frees=Maps=Unmaps=Puts=0;T70_AUDIO_DEVICE_START O={};
- C(T70AudioDevicePrepare(&O,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==0);
+ Fail=0;Allocations=Frees=Maps=Unmaps=Puts=0;MTK_AUDIO_DEVICE_START O={};
+ C(MtkAudioDevicePrepare(&O,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==0);
  C(O.Prepared&&PdoRefs==1&&R.Refs==2&&SystemPort.Refs==1);
- C(T70AudioDevicePrepare(&O,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==STATUS_INVALID_DEVICE_STATE);
+ C(MtkAudioDevicePrepare(&O,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==STATUS_INVALID_DEVICE_STATE);
  KSDATAFORMAT F={};PMINIPORTWAVERTSTREAM Stream=(PMINIPORTWAVERTSTREAM)(uintptr_t)0x55;
  C(O.Miniport->NewStream(&Stream,(PPORTWAVERTSTREAM)&Args[0],0,0,&F)==STATUS_DEVICE_NOT_READY&&Stream==(PMINIPORTWAVERTSTREAM)(uintptr_t)0x55);
- T70_DMA_ADAPTER_USE Use={};PDMA_ADAPTER A=nullptr;C(T70DmaAdapterBegin(&O.Dma,&Use,&A)==0);
- NTSTATUS Proof=0;C(T70AudioDeviceRelease(&O,Confirm,&Proof)==STATUS_INVALID_DEVICE_STATE&&!Puts&&!Unmaps);
- C(T70DmaAdapterEnd(&O.Dma,&Use)==0);
- Proof=0x103;C(T70AudioDeviceRelease(&O,Confirm,&Proof)==STATUS_DEVICE_NOT_READY&&!Puts&&!Unmaps&&O.Prepared);
- Proof=0;C(T70AudioDeviceRelease(&O,Confirm,&Proof)==0&&Puts==1&&Maps==Unmaps&&!PdoRefs&&R.Refs==1&&Frees==2&&!SystemPort.Refs);
- C(!O.Prepared&&!O.Resources&&!O.Miniport&&!O.Port);C(T70AudioDeviceRelease(&O,nullptr,nullptr)==0&&Puts==1);
- C(T70AudioDevicePrepare(&O,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==0);
- T70_AUDIO_RESOURCE_USE ResourceUse={};T70_AFE_MAPPING_OWNER *Mapping=nullptr;
+ MTK_DMA_ADAPTER_USE Use={};PDMA_ADAPTER A=nullptr;C(MtkDmaAdapterBegin(&O.Dma,&Use,&A)==0);
+ NTSTATUS Proof=0;C(MtkAudioDeviceRelease(&O,Confirm,&Proof)==STATUS_INVALID_DEVICE_STATE&&!Puts&&!Unmaps);
+ C(MtkDmaAdapterEnd(&O.Dma,&Use)==0);
+ Proof=0x103;C(MtkAudioDeviceRelease(&O,Confirm,&Proof)==STATUS_DEVICE_NOT_READY&&!Puts&&!Unmaps&&O.Prepared);
+ Proof=0;C(MtkAudioDeviceRelease(&O,Confirm,&Proof)==0&&Puts==1&&Maps==Unmaps&&!PdoRefs&&R.Refs==1&&Frees==2&&!SystemPort.Refs);
+ C(!O.Prepared&&!O.Resources&&!O.Miniport&&!O.Port);C(MtkAudioDeviceRelease(&O,nullptr,nullptr)==0&&Puts==1);
+ C(MtkAudioDevicePrepare(&O,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==0);
+ MTK_AUDIO_RESOURCE_USE ResourceUse={};MTK_AFE_MAPPING_OWNER *Mapping=nullptr;
  C(O.Resources->BeginUse(&ResourceUse,&Mapping)==0);
  unsigned BeforePuts=Puts,BeforeUnmaps=Unmaps;
- Irql=2;C(T70AudioDeviceRelease(&O,Confirm,&Proof)==STATUS_INVALID_PARAMETER&&Puts==BeforePuts);Irql=0;
+ Irql=2;C(MtkAudioDeviceRelease(&O,Confirm,&Proof)==STATUS_INVALID_PARAMETER&&Puts==BeforePuts);Irql=0;
  // Adapter is closed first, but a resource lease prevents AFE/port destruction.
- C(T70AudioDeviceRelease(&O,Confirm,&Proof)==STATUS_INVALID_DEVICE_STATE&&Puts==BeforePuts+1&&Unmaps==BeforeUnmaps&&O.Port&&O.Miniport&&O.Prepared);
+ C(MtkAudioDeviceRelease(&O,Confirm,&Proof)==STATUS_INVALID_DEVICE_STATE&&Puts==BeforePuts+1&&Unmaps==BeforeUnmaps&&O.Port&&O.Miniport&&O.Prepared);
  C(O.Resources->EndUse(&ResourceUse)==0);
- C(T70AudioDeviceRelease(&O,Confirm,&Proof)==0&&Puts==BeforePuts+1&&Unmaps==BeforeUnmaps+1&&!SystemPort.Refs&&R.Refs==1);
- T70_AUDIO_DEVICE_START Empty={};unsigned BeforeAlloc=Allocations,BeforeMaps=Maps;
+ C(MtkAudioDeviceRelease(&O,Confirm,&Proof)==0&&Puts==BeforePuts+1&&Unmaps==BeforeUnmaps+1&&!SystemPort.Refs&&R.Refs==1);
+ MTK_AUDIO_DEVICE_START Empty={};unsigned BeforeAlloc=Allocations,BeforeMaps=Maps;
  for(unsigned Bad=0;Bad<4;Bad++){
   PdoStatus=Bad==0?STATUS_NOT_SUPPORTED:Bad==1?(NTSTATUS)0x103:STATUS_SUCCESS;
   AssociatedPdo=Bad==2?nullptr:Bad==3?(PDEVICE_OBJECT)&Args[0]:(PDEVICE_OBJECT)&Args[2];
   NTSTATUS Expected=Bad==0?STATUS_NOT_SUPPORTED:Bad==1?STATUS_DEVICE_NOT_READY:STATUS_NO_SUCH_DEVICE;
-  C(T70AudioDevicePrepare(&Empty,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==Expected);
+  C(MtkAudioDevicePrepare(&Empty,(PDEVICE_OBJECT)&Args[0],(PIRP)&Args[1],(PDEVICE_OBJECT)&Args[2],&R,0)==Expected);
   C(Allocations==BeforeAlloc&&Maps==BeforeMaps&&!Empty.Resources&&!Empty.Miniport&&!Empty.Port&&!PdoRefs);
  }
  printf("Audio device prepare: %u checks; fake OS, no endpoint/start\n",Checks);

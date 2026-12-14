@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_PREPARE_H
-#define T70_MALI_PREPARE_H
+#ifndef MTK_MALI_PREPARE_H
+#define MTK_MALI_PREPARE_H
 #include "Ddi.h"
 #include "Commands.h"
 /* These are real parent render-KMD/VidMm integration points, never defaults.

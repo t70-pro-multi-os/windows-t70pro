@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_PCM_RING_COPY_H
-#define T70_PCM_RING_COPY_H
+#ifndef MTK_PCM_RING_COPY_H
+#define MTK_PCM_RING_COPY_H
 #include <stddef.h>
 #include "AfePrepare.h"
 typedef struct {
  size_t NextWriteOffset,BytesCopied,FramesCopied;
-} T70_PCM_RING_PROGRESS;
+} MTK_PCM_RING_PROGRESS;
 /* Copies at most one logical ring's worth of frame-aligned PCM bytes.
  * AvailableBytes is an authoritative caller-supplied free-space snapshot, NOT
  * inferred from CUR, a read index or DMA. It must be frame-aligned and <= ring
@@ -22,7 +22,7 @@ typedef struct {
  * This is not an MMIO accessor, DMA mapping/cache flush or a live-DMA ownership
  * protocol. Invalid actual pointers cannot be detected. No retained pointers,
  * allocations, DMA operations or format conversion. Returns 1/0 success/error. */
-int T70PcmRingCopy(const T70_AFE_PREPARED *Prepared,void *Ring,size_t RingCapacity,
+int MtkPcmRingCopy(const MTK_AFE_PREPARED *Prepared,void *Ring,size_t RingCapacity,
  size_t WriteOffset,size_t AvailableBytes,const void *Source,size_t Bytes,
- T70_PCM_RING_PROGRESS *Progress);
+ MTK_PCM_RING_PROGRESS *Progress);
 #endif

@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=11/26/2026,0.1.4.0
+DriverVer=12/12/2026,0.1.7.2
 CatalogFile=MtkGpio.cat
 PnpLockdown=1
 [Manufacturer]
@@ -27,8 +27,10 @@ AddService=MtkGpio,0x00000002,Service
 DisplayName=%Description%
 ServiceType=1
 StartType=3
-; SD card detection and its GPIO interrupt provider are needed in these boot modes.
-BootFlags=0x88
+; WinPE only (0x80). SD boot (0x08) would load this driver before its
+; inbox GpioClx dependency (GPIOClx0101, Start=3, no BootFlags) can load,
+; which stops boot with 0x5A. SDC1 reads card detect from MMIO, not GPO0.
+BootFlags=0x80
 ErrorControl=1
 ServiceBinary=%13%\MtkGpio.sys
 [Install.NT.Wdf]
@@ -36,6 +38,6 @@ KmdfService=MtkGpio,Wdf
 [Wdf]
 KmdfLibraryVersion=1.33
 [Strings]
-Provider="T70Pro Port Project"
+Provider="MT6789 Port Project"
 Description="MT6789 GPIO and EINT controller (experimental)"
-Disk="T70Pro ARM64 GPIO driver"
+Disk="MT6789 ARM64 GPIO driver"

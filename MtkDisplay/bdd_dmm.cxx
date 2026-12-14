@@ -502,16 +502,19 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetVidPnSourceVisibility(_In_ CONST DXGKARG_SETVI
 
     if (!pSetVidPnSourceVisibility || (pSetVidPnSourceVisibility->VidPnSourceId != 0 &&
         pSetVidPnSourceVisibility->VidPnSourceId != D3DDDI_ID_ALL)) return STATUS_INVALID_PARAMETER;
-    // Record visibility even while scanout is gated (monitor off, D0 pending):
-    // every write checks IsScanoutReady() and scanout return forces a full repaint.
+    MTK_DISPLAY_POWER_ENTRY r = {};
+    r.Event = MTK_VISIBILITY;
+    r.Requested = pSetVidPnSourceVisibility->Visible ? 1 : 0;
+    const bool wasHidden = m_CurrentModes[0].Flags.SourceNotVisible;
+    const bool retry = m_MonitorPowerState != PowerDeviceD0 || !NT_SUCCESS(m_LastResumeStatus);
     if (pSetVidPnSourceVisibility->Visible && IsDriverActive() &&
-        m_AdapterPowerState == PowerDeviceD0 && m_MonitorPowerState != PowerDeviceD0)
+        m_AdapterPowerState == PowerDeviceD0 && retry)
     {
         // Windows may turn a path back on without a child D0 notification (WDK
         // DXGKARG_COMMITVIDPN_FLAGS remarks); visibility requests scanout.
         m_MonitorPowerState = PowerDeviceD0;
         CleanUp(TRUE);
-        m_LastResumeStatus = ReacquireFrameBuffer(TRUE);
+        m_LastResumeStatus = ReacquireFrameBuffer(TRUE,r);
         if (NT_SUCCESS(m_LastResumeStatus)) InterlockedExchange(&m_PowerTransition,0);
     }
     BDD_ASSERT((pSetVidPnSourceVisibility->VidPnSourceId < MAX_VIEWS) ||
@@ -528,12 +531,17 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetVidPnSourceVisibility(_In_ CONST DXGKARG_SETVI
         }
         else
         {
+            // A hidden desktop must not reappear merely because power returns.
+            m_ShadowValid = FALSE;
+            m_CurrentModes[SourceId].Flags.FullscreenPresent = TRUE;
             BlackOutScreen(SourceId);
         }
 
         // Store current visibility so it can be dealt with during Present call
         m_CurrentModes[SourceId].Flags.SourceNotVisible = !(pSetVidPnSourceVisibility->Visible);
     }
+    if (pSetVidPnSourceVisibility->Visible && (wasHidden || retry)) RestoreVisibleFrame();
+    WritePowerRecord(guard,r);
 
     return STATUS_SUCCESS;
 }
@@ -743,6 +751,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::UpdateActiveVidPnPresentPath(_In_ CONST DXGKARG_U
     if (m->SrcModeWidth != (transpose ? m_Handoff.Height : m_Handoff.Width) ||
         m->SrcModeHeight != (transpose ? m_Handoff.Width : m_Handoff.Height))
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+    if (m->Rotation != r) m_ShadowValid = FALSE;
     m->Rotation = r;
 
     return STATUS_SUCCESS;
@@ -775,6 +784,8 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_M
     pCurrentBddMode->Scaling = D3DKMDT_VPPS_IDENTITY;
     pCurrentBddMode->SrcModeWidth = pSourceMode->Format.Graphics.PrimSurfSize.cx;
     pCurrentBddMode->SrcModeHeight = pSourceMode->Format.Graphics.PrimSurfSize.cy;
+    if (pCurrentBddMode->Rotation != rotation) m_ShadowValid = FALSE;
+    m_PathBound = TRUE;
     pCurrentBddMode->Rotation = rotation;
     pCurrentBddMode->Flags.FullscreenPresent = TRUE;
     // Monitor off, power transition or failed D0 revalidation: keep the mode for
@@ -794,7 +805,10 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetSourceModeAndPath(CONST D3DKMDT_VIDPN_SOURCE_M
     {
 
         pCurrentBddMode->Flags.FrameBufferIsActive = TRUE;
-        BlackOutScreen(pPath->VidPnSourceId);
+        if (m_ShadowValid && !pCurrentBddMode->Flags.SourceNotVisible)
+            RestoreVisibleFrame();
+        else
+            BlackOutScreen(pPath->VidPnSourceId);
 
         // Mark that the next present should be fullscreen so the screen doesn't go from black to actual pixels one dirty rect at a time.
         pCurrentBddMode->Flags.FullscreenPresent = TRUE;

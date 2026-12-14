@@ -8,8 +8,8 @@ from unicorn.arm64_const import UC_ARM64_REG_PC,UC_ARM64_REG_SP,UC_ARM64_REG_X0,
 parser=argparse.ArgumentParser()
 parser.add_argument('image')
 parser.add_argument('--report')
-parser.add_argument('--production-source')
-parser.add_argument('--test-source')
+parser.add_argument('--production-source', action='append')
+parser.add_argument('--test-source', action='append')
 parser.add_argument('--test-name',default='MtkI2c')
 parser.add_argument('--framework-entry-map',help='execute the real KMDF FxDriverEntry in IMAGE using this linker map')
 parser.add_argument('--framework-entry-case',choices=('bind-failure','create-success','create-failure'),default='bind-failure',
@@ -499,8 +499,10 @@ assert returned_to_sentinel, ('ARM64 harness did not return to sentinel before e
                               hex(u.reg_read(UC_ARM64_REG_PC)),timeout_us,instruction_budget)
 line=u.reg_read(UC_ARM64_REG_X0)
 windows_source=Path(__file__).resolve().parent
-test_source=Path(args.test_source) if args.test_source else windows_source/'Tests/RequestTest.c'
-production_source=Path(args.production_source) if args.production_source else windows_source/'MtkI2c/Driver.c'
+test_sources=list(map(Path,args.test_source)) if args.test_source else [windows_source/'Tests/RequestTest.c']
+test_source=test_sources[-1]
+production_sources=list(map(Path,args.production_source)) if args.production_source else [windows_source/'MtkI2c/Driver.c']
+production_source=production_sources[-1]
 assert line==0, f'Windows ARM64 {args.test_name} execution failed at {test_source.name}:{line}'
 if args.test_name=='MtkDisplay':
     coverage=['actual Dxgk display-only callback registration; no fake ISR/VSync or worker threads',
@@ -562,16 +564,25 @@ elif args.test_name=='MtkGpio':
               'mask/query/ACK/reconfigure and original pin restoration',
               'bank interrupt lock calling rules for passive and DIRQL callbacks']
 elif args.test_name=='MtkButtons':
-    coverage=['actual WDF PnP/D0 timer/work and ordinary KPD ISR/DPC callbacks from Driver.c and production button core',
-              'exact read-only KPD resource plus optional raw GSIV138 exclusive edge IRQ; translated vector remains HAL-assigned',
-              'default interrupt parent with manual callback synchronization; creation errors and NULL output unwind MMIO for retry',
-              'interrupt vector/mode/polarity/share validation only in D0Entry after PrepareHardware; failures admit no timer/work/sample',
-              'five ordered 16-bit matrix reads plus shared PMIC TOPSTATUS complete sample; persistent 20ms power-key polling and no PMIC writes',
-              'IRQ/timer sample coalescing including IRQ arrival during PMIC read; no per-sample hardware-mask claim',
-              'initial held-button suppression, press/release ordering and no repeat of uncertain inbox toggles',
-              'exclusive GUID_GPIOBUTTONS_NOTIFY_INTERFACE handle and four-byte button enum writes',
-              'D0ExitPreInterruptsDisabled closes admission; D0/stop drains work and retains cleanup on failures',
+    coverage=['actual WDF DeviceAdd, PnP/D0 timer/work, KPD ISR/DPC and target removal callbacks from Driver.c with the production button core',
+              'exact KPD window (read-write or read-only) and optional raw GSIV138 exclusive edge IRQ; every rejection and partial-setup unwind',
+              'D0Entry programs KP_DEBOUNCE=1024 then KP_EN=1 like the stock probe; KP_STA never read; lost programming rewritten at most once a second',
+              'volume up/down decode with active-low matrix bits, press/release order and unmapped bits ignored',
+              'power key: one inbox write per press, none on release, by TOPSTATUS or captured PMIC events, sibling-pending acknowledgement fallback',
+              'PMIC query/lease/snapshot/acknowledge Busy, Offline, Invalid and Fault paths, lease release and retry at D0 exit and release',
+              'inbox interface missing, several, open refused, write failure reopen and retry, age-out, query-remove cancel and complete',
+              'interrupt coalescing, interrupt during PMIC read, storm disable with polling, hold limit and unreadable matrix',
+              'D0 exit releases held keys with a short timeout and never fails; held keys ignored and undelivered releases resynchronized after D0 entry',
+              'PASSIVE-only MtkButtonsDiag record: reasons, flush limit, heartbeat intervals, event ring and registry failures',
               'kernel/WDF/MMIO/PMIC entry and inbox interface are mocks; no Windows load, OS suspend or physical wake']
+elif args.test_name=='MtkBattery':
+    coverage=['battery class tag, capacity, alert ordering and status callbacks',
+              'ACST fallback and power-change notification, stale samples and D0 exit',
+              'gauge and charger are mocks here; the USB charger harness runs the owner separately']
+elif args.test_name=='MtkUsbCharger':
+    coverage=['TCPC-only USB0 with late or missing charger, rejected interface version and provider removal',
+              'real BAT0 charger and USB Type-C callbacks with modeled I2C, GPIO and CPIN samples',
+              'GPIO first-output gate, source validation, charge input, discharge and detach']
 elif args.test_name=='MtkUsb':
     coverage=['actual UCX endpoint callbacks, SET_ADDRESS on address zero and configure/disable request routing',
               'control, bulk and interrupt URB validation with MDL transfer-buffer staging',
@@ -596,8 +607,9 @@ elif args.test_name=='MtkCpu':
               'buffered read API validation and suppression of unstable or unavailable samples',
               'buffered OPP requests on both clusters; duplicate, invalid and concurrent requests, and register readback failure',
               'PEP registration callbacks, ACPI0007 CPU UID mapping, A55/A76 performance domains and member counts',
-              'PEP DPM device-start and D0 return notifications; system resume invalidates cached OPP domains',
-              'PEP performance query, bounds-respecting OPP selection, unsupported scaling-mode and released-device rejection']
+              'CPFM D0 startup, per-domain firmware enable and SVS readiness, and deferred PEP request replay',
+              'D0 exit and resume invalidate saved OPP tables and restore the requested performance',
+              'PEP performance query, bounded OPP selection, raw kHz mode and released-device rejection']
 elif args.test_name=='MtkThermal':
     coverage=['actual KMDF resource, D0, buffered read IOCTL and release code',
               'all seven map failure rollbacks, older ACPI resource layouts and resource rejection before writes',
@@ -608,18 +620,50 @@ elif args.test_name=='MtkThermal':
               'stock golden temperature and thirteen factory trims with both eFuse cells, blank and partially programmed trims, and MMIO failure',
               'LVTS clock gate restore via LVON with live readback, legacy AML, missing banks and independent board temperature',
               'standard thermal IOCTL immediate reads, threshold crossing, deadline and indefinite waits',
-              'manual-queue cancellation, immediate reads during a wait, power-down purge and re-entry']
+              'manual-queue cancellation, immediate reads during a wait, power-down purge and re-entry',
+              'device creation for both hardware IDs: only NTC0 publishes the NTC interface, the skin sensor gets the provider lock',
+              'skin sensor CHAN evaluation, resource rejection and no MMIO, mapping or clock method use',
+              'single-provider NTC0 lookup, remote target reuse, query-remove, cancel and completed removal',
+              'skin temperature from NTC0 only when complete and self-consistent, threshold waits at the thermistor interval']
 elif args.test_name=='MtkGnss':
-    coverage=['actual UMDF2 device creation, every partial initialization failure and real GNSS interface registration',
-              'single-owner file, platform handshake and honest single-shot capabilities',
-              'actual buffered GNSS IOCTL session start/modify/stop and lower 500 ms timeout call shape',
-              'pending fix cancellation, duplicate GET rejection, final fix and secure cached-event clearing',
-              'strictly increasing receiver leases survive failed re-query; new provider generation resets lease history',
-              'old-session and stale/future fix rejection; monotonic cached-fix expiry despite stalled/backward wall time',
-              'actual D0, file cleanup and removal paths; uncertain stop/start quarantined until confirmed reset',
-              'MSL versus ellipsoid altitude, unavailable NaNs, explicit 95 percent accuracy and constellation/band coalescing',
-              'actual portable NMEA stream output mapped into Windows GNSS_EVENT_2',
-              'WDF, receiver and clock mocked; no real receiver provider, Windows runtime or RF execution']
+    coverage=['actual UMDF2 device creation, every partial initialization failure, engine image load and data directory',
+              'NMEA GGA, RMC, GSA, GSV and ACCURACY epochs to GNSS_FIXDATA_2; 68 percent ACCURACY reported at 95 percent',
+              'single-owner file, platform handshake, location switch off until set, honest single-shot capabilities',
+              'single-shot start/modify/stop, final fix by accuracy or response time, stale fixes not reported',
+              'AGNSS time and position requests and injection, ClearAgnssData and ResetEngine',
+              'CONN radio client: per-request sessions, generations, stale CLOSE, writes split at MaxWrite, bounded READ slices',
+              'first attach, no event replay, RESET_START/END/FAIL and STOPPING during a session; L1-only fallback',
+              'engine create, start, stop, restart limits, poisoned engine and host restart limit',
+              'flushed attempt markers, stage/status/detail and the binary diagnostic record',
+              'WDF, CONN supplier and MNL engine host mocked; no Windows load, engine image or RF execution']
+elif args.test_name=='MtkSensors':
+    coverage=['actual UMDF2 SensorsCx device creation, resource validation and mailbox interrupt registration',
+              'stock sensorhub bring-up order: READY, ring headers, SHARE_MEMORY, TIMESYNC, LIST and stored CONFIG',
+              'one SensorsCx sensor per listed hub type with enumeration, properties, data fields and field ranges',
+              'ENABLE/DISABLE payloads, report interval clamping and change sensitivity thresholds',
+              'data ring drain, frame and unit conversion, quaternion mapping, item timestamps and pedometer reset',
+              'D0 exit masking and calibration save, D0 entry re-enable and SCP restart recovery',
+              'acknowledgement timeout, retry, stale and refused acknowledgements, busy mailbox and corrupt ring',
+              'aligned 32-bit register access only; SensorsCx is never called with the device lock held',
+              'WDF, SensorsCx, registry, clock and the SCP firmware are modelled; no Windows load or hardware access']
+elif args.test_name=='FmRadioApp':
+    coverage=['band, raster, step, snap, frequency text and direct entry',
+              'RDS character table, name cleaning and UTF-8/UTF-16 conversion',
+              'station list, favorites, scan merge and the settings file format',
+              'audio ring priming, underrun and bounded delay',
+              'FM endpoint selection and wired headset detection rules',
+              'controller requests, cancellation, events, CONN reset retries and device removal against a fake MtkFm device that checks every request']
+elif args.test_name=='MtkFm':
+    coverage=['FM protocol core against the receiver model: power-up and firmware download on both A-dies, tune, seek, scan, RDS with bad blocks and AF, reset during a search, bounded deadlines',
+              'actual UMDF2 device creation, every partial initialization failure, local target opened by file and FM interface registration',
+              'one controlling handle, exact request lengths and parameters, powered-only requests',
+              'supplier QUERY/OPEN/CLOSE/WRITE/READ call shapes and deadlines, MaxWrite splitting and bounded busy retries',
+              'CONN reset during play, tune and seek: RESET event, CLOSE of the old session, wait for READY, no stale CLOSE',
+              'receive overflow, refused or malformed OPEN, CLOSE timeout, missing or oversized firmware, silent receiver',
+              'seek found, not found and cancelled with the start frequency restored; scan; app cancel and cleanup abort',
+              'event queue with one waiter, overflow and sequence numbers; RDS, AF and signal events from the timer',
+              'flushed attempt markers before each risky stage and the diagnostic record',
+              'WDF, supplier, receiver, registry, files and clock mocked; no Windows load or radio hardware']
 elif args.test_name=='HimaxTouch':
     coverage=['actual HmInterruptIsr combined SPB command/read and 50 ms timeout shape',
               'actual HmPrepare through ResourceHub v2 exact controller/address/speed/general flags and all cleanup failures',
@@ -646,16 +690,30 @@ else:
               'bounded 5 ms passive waits, cancellation wakes before completion and stale event cleared once per request',
               'exact I2cSerialBusV2 Resource Hub descriptor bounds, exclusive flags, address and speed',
               'portable MiTransfer engine is mocked here; independent ASan/UBSan core tests exercise IRQ/polling modes']
+def source_digest(paths):
+    if len(paths)==1:
+        return hashlib.sha256(paths[0].read_bytes()).hexdigest()
+    digest=hashlib.sha256()
+    for path in paths:
+        contents=path.read_bytes()
+        digest.update(struct.pack('<Q',len(contents)))
+        digest.update(contents)
+    return digest.hexdigest()
+
 report={'status':'pass','test_name':args.test_name,
-        'scope':('actual Windows ARM64 PE machine code in Unicorn; WDF/kernel/MMIO/shared PMIC entry/inbox button interface mocked; no Windows load or physical wake' if args.test_name=='MtkButtons' else 'actual Windows ARM64 PE machine code in Unicorn; UMDF/WDF/receiver/clock mocked; no Windows load or hardware/location access' if args.test_name=='MtkGnss' else 'Windows ARM64 PE machine code in Unicorn with MUSB port and bulk transfer logic. UCX, WDF, kernel services and hardware are modeled. No Windows load.' if args.test_name=='MtkUsb' else 'actual Windows ARM64 PE machine code in Unicorn; Dxgk/ACPI/MDL/kernel mocked; no Windows load' if args.test_name=='MtkDisplay' else 'actual Windows ARM64 PE machine code in Unicorn; WDM/kernel/I/O/power/storage/PRM mocked; no Windows load' if args.test_name=='MtkUfsPower' else 'actual Windows ARM64 PE machine code in Unicorn; Storport/kernel/IRQ/DMA/MMIO mocked; no Windows load' if args.test_name=='MtkUfs' else 'actual Windows ARM64 PE machine code in Unicorn; kernel/WDF/GpioClx/ACPI/MMIO mocked; no Windows load' if args.test_name=='MtkGpio' else 'actual Windows ARM64 PE machine code in Unicorn; kernel/WDF/VHF/SpbCx mocked; no Windows load' if args.test_name=='HimaxTouch' else 'actual Windows ARM64 CPU and PEP callback machine code in Unicorn; WDF, PoFx handles and MMIO mocked; no Windows load' if args.test_name=='MtkCpu' else 'actual Windows ARM64 PE machine code in Unicorn; WDF, time, ACPI and MMIO mocked; no Windows load' if args.test_name=='MtkThermal' else 'actual Windows ARM64 PE machine code in Unicorn; kernel/WDF/SpbCx/ACPI/MMIO and transfer core mocked; no Windows load'),
+        'scope':('ARM64 battery miniport in Unicorn with modeled PRM, KMDF and charger.' if args.test_name=='MtkBattery' else 'ARM64 MtkUsb and BAT0 in Unicorn with modeled kernel, WDF, buses and hardware.' if args.test_name=='MtkUsbCharger' else 'actual Windows ARM64 PE machine code in Unicorn; WDF/kernel/MMIO/shared PMIC entry/inbox button interface mocked; no Windows load or physical wake' if args.test_name=='MtkButtons' else 'actual Windows ARM64 PE machine code in Unicorn; UMDF/WDF, CONN radio supplier, MNL engine host and clock mocked; no Windows load or hardware/location access' if args.test_name=='MtkGnss' else 'Windows ARM64 PE machine code in Unicorn with MUSB port and bulk transfer logic. UCX, WDF, kernel services and hardware are modeled. No Windows load.' if args.test_name=='MtkUsb' else 'actual Windows ARM64 PE machine code in Unicorn; Dxgk/ACPI/MDL/kernel mocked; no Windows load' if args.test_name=='MtkDisplay' else 'actual Windows ARM64 PE machine code in Unicorn; WDM/kernel/I/O/power/storage/PRM mocked; no Windows load' if args.test_name=='MtkUfsPower' else 'actual Windows ARM64 PE machine code in Unicorn; Storport/kernel/IRQ/DMA/MMIO mocked; no Windows load' if args.test_name=='MtkUfs' else 'actual Windows ARM64 PE machine code in Unicorn; kernel/WDF/GpioClx/ACPI/MMIO mocked; no Windows load' if args.test_name=='MtkGpio' else 'actual Windows ARM64 PE machine code in Unicorn; kernel/WDF/VHF/SpbCx mocked; no Windows load' if args.test_name=='HimaxTouch' else 'actual Windows ARM64 CPU and PEP callback machine code in Unicorn; WDF, PoFx handles and MMIO mocked; no Windows load' if args.test_name=='MtkCpu' else 'actual Windows ARM64 PE machine code in Unicorn; WDF, time, ACPI and MMIO mocked; no Windows load' if args.test_name=='MtkThermal' else 'actual Windows ARM64 PE machine code in Unicorn; kernel/WDF/SpbCx/ACPI/MMIO and transfer core mocked; no Windows load'),
         'coverage':coverage,'returned_to_sentinel':returned_to_sentinel,'unexecuted_kernel_imports':imports,
         'emulation_limits':{'timeout_us':timeout_us,'instruction_budget':instruction_budget},
         'emulation_elapsed_seconds':emulation_elapsed,
         'binary_sha256':hashlib.sha256(data).hexdigest(),
-        'production_source_sha256':hashlib.sha256(production_source.read_bytes()).hexdigest(),
-        'test_source_sha256':hashlib.sha256(test_source.read_bytes()).hexdigest(),
+        'production_source_sha256':source_digest(production_sources),
+        'test_source_sha256':source_digest(test_sources),
         'test_runner_source_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
-if args.test_name in ('MtkButtons','MtkGnss','MtkUfsPower','HimaxTouch','MtkI2c','MtkCpu','MtkSdPower','MtkSd'):
+if args.test_name=='MtkFm':
+    report['scope']='Windows ARM64 UMDF2 FM callbacks and protocol in Unicorn with a modeled CONN supplier, receiver and clock'
+if args.test_name=='FmRadioApp':
+    report['scope']='Windows ARM64 FM application logic in Unicorn against a fake tuner and audio endpoint'
+if args.test_name in ('MtkButtons','MtkGnss','MtkUfsPower','HimaxTouch','MtkI2c','MtkCpu','MtkSdPower','MtkSd','MtkSensors','MtkFm','FmRadioApp'):
     export_rva,export_size=struct.unpack_from('<II',data,optional+112)
     assert export_rva and export_size and export_rva+40<=size
     exports=bytes(u.mem_read(base+export_rva,40))
@@ -673,8 +731,27 @@ if args.test_name in ('MtkButtons','MtkGnss','MtkUfsPower','HimaxTouch','MtkI2c'
             break
     assert assertion_count and assertion_count>0, args.test_name+' production callback assertions did not execute'
     report['assertions']=assertion_count
+    capture_sizes={'MtkButtons':0x2b0,'MtkGnss':488}
+    if args.test_name in capture_sizes:
+        # The last diagnostic record the driver wrote, for the offline decoder.
+        capture=None
+        for i in range(name_count):
+            name_rva=struct.unpack('<I',u.mem_read(base+names+4*i,4))[0]
+            name=bytes(u.mem_read(base+name_rva,min(256,size-name_rva))).split(b'\0',1)[0]
+            if name==(args.test_name+'DiagCapture').encode():
+                ordinal=struct.unpack('<H',u.mem_read(base+ordinals+2*i,2))[0]
+                assert ordinal<function_count
+                value_rva=struct.unpack('<I',u.mem_read(base+functions+4*ordinal,4))[0]
+                record_size=struct.unpack('<I',u.mem_read(base+value_rva+8,4))[0]
+                assert record_size==capture_sizes[args.test_name] and value_rva+record_size<=size
+                capture=bytes(u.mem_read(base+value_rva,record_size))
+                break
+        assert capture is not None, args.test_name+'DiagCapture export missing'
+        report['diag_capture_hex']=capture.hex()
 if args.test_name=='MtkSdPower':
     report['scope']='actual Windows ARM64 PE and firmware broker in Unicorn, with PRM interface, time and WACS registers modeled'
+if args.test_name=='MtkSensors':
+    report['scope']='actual Windows ARM64 UMDF2 SensorsCx callbacks and sensor hub code in Unicorn, with WDF, SensorsCx, registry, clock and SCP mailbox modelled'
 if args.test_name=='MtkSd':
     report['scope']='actual Windows ARM64 SDPORT callbacks and MSDC host, command and DMA code in Unicorn, with SDPORT, ACPI, PRM client and kernel services mocked'
 report_path=Path(args.report) if args.report else p.parent/'request-tests.json'

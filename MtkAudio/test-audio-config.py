@@ -5,6 +5,7 @@ The stock aw882xx_acf.bin fixture is optional: without it the suites that
 decode the real ACF are skipped and every other suite still runs."""
 import argparse
 import hashlib
+import importlib.util
 from pathlib import Path
 import subprocess
 import sys
@@ -15,15 +16,26 @@ parser.add_argument('stock_acf', type=Path, nargs='?',
                     help='optional hash-checked stock aw882xx_acf.bin for the ACF decoder suites')
 parser.add_argument('--linux-system-sanitizers', action='store_true',
                     help='link existing system libasan/libubsan with Clang instrumentation')
+parser.add_argument('--linux-system-thread-sanitizer', action='store_true',
+                    help='build every suite with ThreadSanitizer instead of AddressSanitizer '
+                         'and link existing system libtsan/libubsan')
 args = parser.parse_args()
 if args.linux_system_sanitizers and sys.platform != 'linux':
     parser.error('--linux-system-sanitizers requires Linux')
+if args.linux_system_thread_sanitizer and sys.platform != 'linux':
+    parser.error('--linux-system-thread-sanitizer requires Linux')
+if args.linux_system_sanitizers and args.linux_system_thread_sanitizer:
+    parser.error('choose one of --linux-system-sanitizers and --linux-system-thread-sanitizer')
 
 
 def compile_test(command, **kwargs):
-    if args.linux_system_sanitizers and '-c' not in command:
+    if args.linux_system_thread_sanitizer:
+        command = ['-fsanitize=thread,undefined' if c == '-fsanitize=address,undefined' else c
+                   for c in command]
+    if (args.linux_system_sanitizers or args.linux_system_thread_sanitizer) and '-c' not in command:
         # Keep the sanitizer runtimes first in ELF DT_NEEDED.
-        command = command[:1] + ['-fno-sanitize-link-runtime', '-lasan', '-lubsan'] + command[1:]
+        runtime = '-ltsan' if args.linux_system_thread_sanitizer else '-lasan'
+        command = command[:1] + ['-fno-sanitize-link-runtime', runtime, '-lubsan'] + command[1:]
     return subprocess.run(command, **kwargs)
 
 
@@ -31,7 +43,7 @@ def compile_test(command, **kwargs):
 fixture = args.stock_acf.resolve() if args.stock_acf else None
 expected = '4bb530416e53d20bdb4e42fd63a77e04c7d1aa26ced0c24404752bf967385bd5'
 if fixture and hashlib.sha256(fixture.read_bytes()).hexdigest() != expected:
-    parser.error('fixture is not the independently identified T70 stock ACF')
+    parser.error('fixture is not the independently identified MT6789 stock ACF')
 skipped = []
 
 
@@ -45,8 +57,8 @@ def run_fixture(exe, name):
 
 root = Path(__file__).resolve().parent
 # Static reference-name check, not Microsoft's INFVerif or installation.
-inf = (root/'MtkAudio.inf').read_text()
-assert inf.count('AddInterface=') == 4
+inf = (root/'MtkAudio.inf').read_text(encoding='utf-8')
+assert inf.count('AddInterface=') == 12
 # The INF declares exactly the KMDF that build.py compiles and links.
 assert inf.count('KmdfLibraryVersion=') == 1 and 'KmdfLibraryVersion=1.33' in inf
 builder = (root/'build.py').read_text()
@@ -54,6 +66,8 @@ assert "KMDF_MINOR = 33" in builder
 assert "f'/DKMDF_VERSION_MINOR={KMDF_MINOR}'" in builder
 assert "f'/DKMDF_MINIMUM_VERSION_REQUIRED={KMDF_MINOR}'" in builder
 assert "'/W4', '/WX'" in builder
+# Attempt markers name the driver build: the INF DriverVer, one byte per field.
+assert "'/DMTK_AUDIO_DRIVER_BUILD=' + inf_driver_build(inf_path.read_text(" in builder
 # aw882xx_acf.bin is optional: never an active SourceDisksFiles/CopyFiles entry
 # in the source INF, only the two lines stage-audio-package.py --stock-acf enables.
 active = [line.split(';', 1)[0].strip().lower() for line in inf.splitlines()]
@@ -61,22 +75,37 @@ assert not any('aw882xx_acf.bin' in line for line in active)
 assert [line.strip() for line in inf.splitlines() if line.startswith(';optional-acf ')] == [
     ';optional-acf aw882xx_acf.bin=1', ';optional-acf aw882xx_acf.bin']
 driver_ver = [line.split('=', 1)[1].strip() for line in inf.splitlines() if line.startswith('DriverVer=')]
-assert driver_ver == ['11/26/2026,0.3.0.1']
+assert driver_ver == ['12/14/2026,0.3.2.0']
+assert [line for line in active if 'acpi\\' in line] == [r'%description%=install,acpi\hana67ad']
 # Core PortCls/KS registration belongs to the model's actual DDInstall.
 install = inf.split('[Install.NT]', 1)[1].split('[', 1)[0]
 entries = dict(line.lower().replace(' ', '').split('=', 1) for line in install.splitlines()
                if '=' in line and not line.lstrip().startswith(';'))
 assert set(entries['include'].split(',')) == {'ks.inf', 'wdmaudio.inf'}
 assert set(entries['needs'].split(',')) == {'ks.registration', 'wdmaudio.registration'}
-for name, source in (('T70Wave', 'WaveCyclicPortOwner.cpp'), ('T70Topology', 'AudioEndpoint.cpp')):
+for name, source in (('MtkWave', 'WaveCyclicPortOwner.cpp'), ('MtkTopology', 'AudioEndpoint.cpp'),
+                     ('MtkWaveIn', 'AudioCapture.cpp'), ('MtkTopologyMic', 'AudioCapture.cpp'),
+                     ('MtkWaveFm', 'FmCapture.cpp'), ('MtkTopologyFm', 'FmCapture.cpp')):
     assert ','.join(repr(c) for c in name) in (root/source).read_text()
     assert inf.count(','+name+',') == 2
-assert 'StartDevice,2,' in (root/'AudioDriver.cpp').read_text()
-with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
+# The FM endpoint: KSNODETYPE_FM_RX association, and its name under the bridge
+# pin's name GUID in the driver's software key (FmTopology.cpp declares both).
+fm_topology = (root/'FmTopology.cpp').read_text()
+assert 'FmRx={0x834a733c,0xf485,0x41c0,' in fm_topology and 'FmName={0x046238f9,0x955c,0x4fec,' in fm_topology
+assert 'HKR,EP\\0,%EndpointAssociation%,,%FmRxCategory%' in inf
+assert 'FmRxCategory="{834A733C-F485-41C0-A62B-513025014E40}"' in inf
+assert 'FmNameGuid="{046238F9-955C-4FEC-AAD6-4E6475A49BA7}"' in inf
+assert 'HKR,%MediaCategories%\\%FmNameGuid%,Name,,%FmName%' in inf and 'AddReg=FmName.Reg' in install
+assert 'MediaCategories="MediaCategories"' in inf and 'FmName="FM \uB77C\uB514\uC624"' in inf
+assert 'HKLM' not in inf
+# Only that name is outside ASCII; the staged INF is UTF-16 (stage-audio-package.py).
+assert [line for line in inf.splitlines() if not line.isascii()] == ['FmName="FM \uB77C\uB514\uC624"']
+assert 'StartDevice,4,' in (root/'AudioDriver.cpp').read_text()
+with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
     for name, sources in (
-        ('T70TopologyMiniportTest', ('T70TopologyMiniport', 'T70TopologyMiniportTest')),
+        ('MtkTopologyMiniportTest', ('MtkTopologyMiniport', 'MtkTopologyMiniportTest')),
         ('AudioServiceSinkOwnerTest', ('AudioServiceSinkOwner', 'AudioServiceSinkOwnerTest')),
-        ('AudioEndpointTest', ('T70TopologyMiniport', 'AudioEndpoint', 'AudioEndpointTest'))):
+        ('AudioEndpointTest', ('MtkTopologyMiniport', 'AudioEndpoint', 'AudioEndpointTest'))):
         exe = Path(tmp)/name
         compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
@@ -93,12 +122,12 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                         '-I'+str(root/'Tests/spb-resources'), '-I'+str(root/'Tests/include'),
                         '-c', str(root/(name+'.c')), '-o', str(obj)], check=True)
         topology_objects.append(str(obj))
-    exe = Path(tmp)/'T70TopologyVolumeTest'
+    exe = Path(tmp)/'MtkTopologyVolumeTest'
     compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/spb-resources'), '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.cpp')) for name in ('T70TopologyMiniport',
-                      'T70TopologyVolume','AudioEndpointVolume','T70TopologyVolumeTest')],
+                    *[str(root/(name+'.cpp')) for name in ('MtkTopologyMiniport',
+                      'MtkTopologyVolume','AudioEndpointVolume','MtkTopologyVolumeTest')],
                     *topology_objects, '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     exe = Path(tmp)/'WaveCyclicBufferTest'
@@ -294,13 +323,29 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                     '-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 
+    render_diag = Path(tmp)/'AudioRenderDiag.o'
+    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    '-c', str(root/'AudioRenderDiag.c'), '-o', str(render_diag)], check=True)
+    exe = Path(tmp) / 'RenderDiagTest'
+    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    str(root/'AudioRenderDiag.c'), str(root/'RenderDiagTest.c'),
+                    '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    # The decoder reads the same layout the C structure writes.
+    sample = subprocess.run([str(exe), '--sample'], check=True, capture_output=True, text=True).stdout
+    decoder = root.parent.parent/'Platforms/Teclast/t70proPkg/Tools/decode-audio-diag.py'
+    subprocess.run([sys.executable, str(root/'RenderDiagDecodeTest.py'), str(decoder)],
+                   input=sample, check=True, text=True)
+
     exe = Path(tmp) / 'AudioDriverTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'),
                     *[str(root/(name+'.cpp')) for name in ('AudioDomainOwner',
                       'AudioServiceSinkOwner','AudioExportOwner','AudioCyclicStart','AudioDriverTest')],
-                    '-o', str(exe)], check=True)
+                    str(render_diag), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
     exe = Path(tmp) / 'AudioDeviceStartTest'
@@ -724,6 +769,103 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                     '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
+    # DL1 start next to running capture memifs, the VUL12 capture DMA, and
+    # the FM path (CONNSYS I2S, ASRC, interconnect, VUL2 and IRQ14).
+    for name, sources in (
+        ('StartRequestTest', ('AfeStartRequest', 'AfeIrqCount', 'AfePrepare', 'AfeFormat',
+                              'AfeGeometry', 'StartRequestTest')),
+        ('AfeCaptureTest', ('AfeCapture', 'AfeGeometry', 'AfeCaptureTest')),
+        ('FmPathTest', ('FmPath', 'AfeGeometry', 'FmPathTest'))):
+        exe = Path(tmp) / name
+        compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                        *[str(root/(x+'.c')) for x in sources], '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
+    # Microphone uplink: the stock codec/AFE sequences, the VUL12 memif and
+    # IRQ13 trigger, the MTKAIF pin check, its records and attempt marker,
+    # and the PMIC client and codec handle driving the firmware broker core
+    # over a WACS model.
+    silicon = root.parents[1]/'Silicon/MediaTek/MediaTekPkg'
+    for name, sources, extra in (
+        ('CaptureUplinkTest', ('CaptureUplink', 'CaptureUplinkTest'), []),
+        ('CaptureMemifTest', ('CaptureMemif', 'CaptureMemifTest'), []),
+        ('CapturePinsTest', ('CapturePins', 'CapturePinsTest'), []),
+        ('CaptureRecordTest', ('CapturePins', 'CaptureRecord', 'CaptureRecordTest'),
+         ['-fshort-wchar', '-I'+str(root/'Tests/audio-hardware'), '-I'+str(root/'Tests/include')]),
+        ('FmRecordTest', ('FmRecord', 'FmRecordTest'),
+         ['-fshort-wchar', '-I'+str(root/'Tests/audio-hardware'), '-I'+str(root/'Tests/include')]),
+        ('CapturePmicTest', ('CaptureUplink', 'CapturePmicTest'),
+         ['-I'+str(root/'Tests/capture-pmic'), '-I'+str(silicon/'Include'),
+          str(silicon/'Drivers/MtkUfsPrm/MtkPmicBroker.c')])):
+        exe = Path(tmp) / name
+        compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all', *extra,
+                        *[str(root/(x+'.c')) for x in sources], '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
+    # Microphone endpoint: capture/topology miniports and the stream owner with
+    # the real uplink, VUL12, memif, service, buffer and ISR code on PortCls,
+    # AFE, interrupt-lock and PMIC codec models (open/run/stop/close cycles,
+    # close during RUN, concurrent opens, D3, failures, removal).
+    capture_objects = []
+    for name in ('CaptureUplink', 'CaptureMemif', 'AfeCapture', 'AfeGeometry'):
+        obj = Path(tmp)/('capture-'+name+'.o')
+        compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                        '-I'+str(root/'Tests/include'), '-c', str(root/(name+'.c')),
+                        '-o', str(obj)], check=True)
+        capture_objects.append(str(obj))
+    exe = Path(tmp) / 'AudioCaptureTest'
+    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    '-I'+str(root/'Tests/include'),
+                    *[str(root/(name+'.cpp')) for name in ('WaveCyclicService', 'WaveCyclicBuffer',
+                      'AfeDl1Interrupt', 'CaptureMiniport', 'MicTopology', 'AudioCapture',
+                      'AudioCaptureTest')],
+                    *capture_objects, '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+    # FM endpoint: the same capture miniport with the FM topology and owner,
+    # the real FM path, service, buffer and ISR code (IRQ14, unrouted IRQ14,
+    # refused notification, start failure per stage, D3, removal), and its
+    # diagnostic description at every step.
+    fm_objects = []
+    for name in ('FmPath',):
+        obj = Path(tmp)/('fm-'+name+'.o')
+        compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                        '-I'+str(root/'Tests/include'), '-c', str(root/(name+'.c')),
+                        '-o', str(obj)], check=True)
+        fm_objects.append(str(obj))
+    exe = Path(tmp) / 'FmCaptureTest'
+    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    '-I'+str(root/'Tests/include'),
+                    *[str(root/(name+'.cpp')) for name in ('WaveCyclicService', 'WaveCyclicBuffer',
+                      'AfeDl1Interrupt', 'CaptureMiniport', 'FmTopology', 'FmCapture',
+                      'FmCaptureTest')],
+                    *fm_objects, *capture_objects, str(render_diag), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+    # Speaker, microphone and FM on one adapter: the real runtime (StreamLock,
+    # reclaim worker, render diagnostics, adapter power) with the real
+    # microphone and FM owners and the real AFE ISR; all three pins opened,
+    # run and closed from separate threads in every order and concurrently,
+    # under an IRQ13/IRQ14 storm, across D3/D0, spurious, refused and faulted
+    # IRQ14, a stalled PMIC lease, a parked render reclaim and device release;
+    # lock graph checked.
+    exe = Path(tmp) / 'AudioDuplexTest'
+    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    '-I'+str(root/'Tests/include'),
+                    *[str(root/(name+'.cpp')) for name in ('AudioDomainOwner',
+                      'AudioServiceSinkOwner', 'AudioExportOwner', 'AudioCyclicStart',
+                      'WaveCyclicService', 'WaveCyclicBuffer', 'CaptureMiniport', 'MicTopology',
+                      'AudioCapture', 'FmTopology', 'FmCapture', 'AfeDl1Interrupt', 'AudioDuplexTest')],
+                    str(render_diag), *fm_objects, *capture_objects, '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
     exe = Path(tmp) / 'CommonBufferFillTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
@@ -741,7 +883,7 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
         ('AudioPlatformTest', ('AudioPlatform', 'AudioPlatformTest'), []),
         ('AfeBringupTest', ('AfeBringup', 'AfeBringupTest'), []),
         ('AwStartTest', ('AwStart', 'AwRegisters', 'AwAcf', 'AwStartTest'), []),
-        ('AudioHardwareTest', ('AudioAmplifiers', 'AudioPlatformMap', 'AudioDiagnostic',
+        ('AudioHardwareTest', ('AudioAmplifiers', 'AudioPlatformMap', 'AudioDiagnostic', 'AudioRenderDiag',
                                'AudioPlatform', 'AwStart', 'AwRegisters', 'AwAcf',
                                'AudioHardwareTest'),
          ['-fshort-wchar', '-I'+str(root/'Tests/audio-hardware'),
@@ -751,4 +893,22 @@ with tempfile.TemporaryDirectory(prefix='t70-audio-config-') as tmp:
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', *extra,
                         *[str(root/(x+'.c')) for x in sources], '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
+
+    # Attempt markers of the speaker and the microphone: the bounded retry
+    # policy on a model of the Device Parameters key, compiled for the build
+    # value build.py derives from the INF.
+    spec = importlib.util.spec_from_file_location('mtkaudio_build', root/'build.py')
+    build_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_module)
+    driver_build = build_module.inf_driver_build(inf)
+    fields = [int(x) for x in driver_ver[0].split(',')[1].split('.')]
+    assert driver_build == f'{int.from_bytes(bytes(fields), "big"):#010x}u'
+    exe = Path(tmp) / 'AudioAttemptTest'
+    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fshort-wchar',
+                    '-I'+str(root/'Tests/audio-hardware'), '-I'+str(root/'Tests/include'),
+                    '-DMTK_AUDIO_DRIVER_BUILD='+driver_build,
+                    *[str(root/(x+'.c')) for x in ('AudioAttempt', 'AudioAttemptTest')],
+                    '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
 print('Audio host suites passed' + ('; skipped without the stock ACF fixture: ' + ', '.join(skipped) if skipped else ''))

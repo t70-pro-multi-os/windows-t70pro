@@ -81,27 +81,27 @@ struct CyclicSink final:IServiceSink {
 static void PauseServicesTests(){
  for(unsigned Final=0;Final<3;Final++){
   Parent P;Stream S;Channel D;MultiGroup G;BlockingSink A,B;
-  T70_AUDIO_EXPORT_OWNER O={};PMINIPORTWAVECYCLICSTREAM OS=nullptr;PDMACHANNEL OD=nullptr;PSERVICEGROUP OG=nullptr;
-  assert(T70AudioExportWrap(&O,&P,&S,&D,&G,&OS,&OD,&OG)==0);
+  MTK_AUDIO_EXPORT_OWNER O={};PMINIPORTWAVECYCLICSTREAM OS=nullptr;PDMACHANNEL OD=nullptr;PSERVICEGROUP OG=nullptr;
+  assert(MtkAudioExportWrap(&O,&P,&S,&D,&G,&OS,&OD,&OG)==0);
   assert(OG->AddMember(&A)==0);auto LateA=G.Retain(0);
   A.Hold=true;std::thread T([&]{LateA->RequestService();});while(!A.In)std::this_thread::yield();
-  assert(T70AudioExportPauseServices(&O)==STATUS_DEVICE_NOT_READY);
-  assert(T70AudioExportResumeServices(&O)==STATUS_DEVICE_NOT_READY);
+  assert(MtkAudioExportPauseServices(&O)==STATUS_DEVICE_NOT_READY);
+  assert(MtkAudioExportResumeServices(&O)==STATUS_DEVICE_NOT_READY);
   // New registration during pause inherits the same gate, including synchronous delivery.
   G.Early=true;assert(OG->AddMember(&B)==0);auto LateB=G.Retain(1);
   LateA->RequestService();LateB->RequestService();assert(A.Calls==1&&B.Calls==0);
-  A.Hold=false;T.join();assert(T70AudioExportPauseServices(&O)==0);
+  A.Hold=false;T.join();assert(MtkAudioExportPauseServices(&O)==0);
   LateA->RequestService();LateB->RequestService();assert(A.Calls==1&&B.Calls==0);
-  assert(T70AudioExportResumeServices(&O)==0);LateA->RequestService();LateB->RequestService();
+  assert(MtkAudioExportResumeServices(&O)==0);LateA->RequestService();LateB->RequestService();
   assert(A.Calls==2&&B.Calls==1); // queued pre-pause refs become CURRENT callbacks after resume.
-  assert(T70AudioExportPauseServices(&O)==0);
-  if(Final==0)assert(T70AudioExportQuiesce(&O)==0);
-  if(Final==1)assert(T70AudioExportDrainServices(&O)==0);
-  if(Final==2)assert(T70AudioExportDrain(&O)==STATUS_DEVICE_NOT_READY);
-  assert(T70AudioExportResumeServices(&O)==STATUS_DEVICE_NOT_READY);
+  assert(MtkAudioExportPauseServices(&O)==0);
+  if(Final==0)assert(MtkAudioExportQuiesce(&O)==0);
+  if(Final==1)assert(MtkAudioExportDrainServices(&O)==0);
+  if(Final==2)assert(MtkAudioExportDrain(&O)==STATUS_DEVICE_NOT_READY);
+  assert(MtkAudioExportResumeServices(&O)==STATUS_DEVICE_NOT_READY);
   LateA->RequestService();LateB->RequestService();assert(A.Calls==2&&B.Calls==1);
-  assert(T70AudioExportDrainServices(&O)==0);OS->Release();OD->Release();OG->Release();
-  assert(T70AudioExportDrain(&O)==0);LateA->Release();LateB->Release();
+  assert(MtkAudioExportDrainServices(&O)==0);OS->Release();OD->Release();OG->Release();
+  assert(MtkAudioExportDrain(&O)==0);LateA->Release();LateB->Release();
   assert(P.Refs==1&&A.Refs==1&&B.Refs==1&&G.Refs==1);
  }
 }
@@ -109,15 +109,15 @@ int main(){
  PauseServicesTests();
  Parent P;Stream S;Channel D;Group G;
  for(unsigned Failure=1;Failure<=3;Failure++){
-  T70_AUDIO_EXPORT_OWNER O={};Alloc=Freed=0;Fail=Failure;
+  MTK_AUDIO_EXPORT_OWNER O={};Alloc=Freed=0;Fail=Failure;
   PMINIPORTWAVECYCLICSTREAM OS=(PMINIPORTWAVECYCLICSTREAM)1;PDMACHANNEL OD=(PDMACHANNEL)2;PSERVICEGROUP OG=(PSERVICEGROUP)3;
-  assert(T70AudioExportWrap(&O,&P,&S,&D,&G,&OS,&OD,&OG)==STATUS_INSUFFICIENT_RESOURCES);
+  assert(MtkAudioExportWrap(&O,&P,&S,&D,&G,&OS,&OD,&OG)==STATUS_INSUFFICIENT_RESOURCES);
   assert(OS==(void *)1&&OD==(void *)2&&OG==(void *)3&&!O.Gate&&Freed==Failure-1);
   assert(P.Refs==1&&S.Refs==1&&D.Refs==1&&G.Refs==1);
  }
- T70_AUDIO_EXPORT_OWNER O={};Alloc=Freed=Fail=0;
+ MTK_AUDIO_EXPORT_OWNER O={};Alloc=Freed=Fail=0;
  PMINIPORTWAVECYCLICSTREAM OS=nullptr;PDMACHANNEL OD=nullptr;PSERVICEGROUP OG=nullptr;
- assert(T70AudioExportWrap(&O,&P,&S,&D,&G,&OS,&OD,&OG)==0);
+ assert(MtkAudioExportWrap(&O,&P,&S,&D,&G,&OS,&OD,&OG)==0);
  assert(OS!=&S&&OD!=&D&&OG!=&G&&O.Gate==3&&P.Refs==4&&S.Refs==2&&D.Refs==2&&G.Refs==2);
  ULONG N=0;LONGLONG Position=0;KSDATAFORMAT F={};char Bytes[4]={1,2,3,4};
  assert(OS->SetFormat(&F)==STATUS_NOT_SUPPORTED&&OS->SetNotificationFreq(10,&N)==10&&N==40);
@@ -126,6 +126,7 @@ int main(){
  assert(OD->AllocateBuffer(32,nullptr)==STATUS_NOT_SUPPORTED&&OD->TransferCount()==3&&OD->MaximumBufferSize()==32&&OD->AllocatedBufferSize()==32);
  OD->SetBufferSize(16);assert(OD->BufferSize()==16&&OD->SystemAddress()==D.Bytes&&OD->PhysicalAddress().QuadPart==0x123400&&OD->GetAdapterObject()==(void *)0x1234);
  const char Source[4]={1,2,3,4};OD->CopyTo(D.Bytes,(void *)Source,4);OD->CopyFrom(Bytes,D.Bytes,4);assert(!memcmp(Bytes,Source,4));
+ OD->CopyTo(D.Bytes,(void *)Source,3);assert(O.CopyCalls==2&&O.CopyBytes==7); // admitted CopyTo calls/bytes
  OD->FreeBuffer();assert(!D.Size);
  Sink K;assert(OG->AddMember(&K)==0&&K.Refs==3);G.RequestService();assert(K.Calls==1);OG->RequestService();assert(K.Calls==2);
  OG->SupportDelayedService();OG->RequestDelayedService(42);OG->CancelDelayedService();OG->RemoveMember(&K);assert(K.Refs==1&&G.Calls==5);
@@ -137,32 +138,32 @@ int main(){
  std::thread T([&]{for(unsigned I=0;I<40000;I++){OS->AddRef();OS->Release();}});
  for(unsigned I=0;I<40000;I++){OD->AddRef();OD->Release();}
  T.join();
- assert(T70AudioExportDrain(&O)==STATUS_DEVICE_NOT_READY);
+ assert(MtkAudioExportDrain(&O)==STATUS_DEVICE_NOT_READY);
  auto Before=Alloc;PMINIPORTWAVECYCLICSTREAM B1=nullptr;PDMACHANNEL B2=nullptr;PSERVICEGROUP B3=nullptr;
- assert(T70AudioExportWrap(&O,&P,&S,&D,&G,&B1,&B2,&B3)==STATUS_DEVICE_NOT_READY&&Alloc==Before);
- assert(OS->Release()==0);assert(T70AudioExportDrain(&O)==STATUS_DEVICE_NOT_READY);
- assert(OD->Release()==0);assert(T70AudioExportDrain(&O)==STATUS_DEVICE_NOT_READY);
- assert(OG->Release()==0);assert(T70AudioExportDrain(&O)==0&&Freed==Alloc&&P.Refs==1&&S.Refs==1&&D.Refs==1&&G.Refs==1);
- assert(T70AudioExportDrain(&O)==0);
- T70_AUDIO_EXPORT_OWNER Empty={};assert(T70AudioExportDrain(&Empty)==0);
- assert(T70AudioExportWrap(&Empty,&P,&S,&D,&G,&B1,&B2,&B3)==STATUS_DEVICE_NOT_READY);
- assert(T70AudioExportWrap(nullptr,&P,&S,&D,&G,&B1,&B2,&B3)==STATUS_INVALID_PARAMETER);
- T70_AUDIO_EXPORT_OWNER Invalid={};
- assert(T70AudioExportWrap(&Invalid,&P,&S,&D,&G,&B1,(PDMACHANNEL *)&B1,&B3)==STATUS_INVALID_PARAMETER);
- Irql=DISPATCH_LEVEL;assert(T70AudioExportDrain(&Invalid)==STATUS_INVALID_PARAMETER);Irql=0;
+ assert(MtkAudioExportWrap(&O,&P,&S,&D,&G,&B1,&B2,&B3)==STATUS_DEVICE_NOT_READY&&Alloc==Before);
+ assert(OS->Release()==0);assert(MtkAudioExportDrain(&O)==STATUS_DEVICE_NOT_READY);
+ assert(OD->Release()==0);assert(MtkAudioExportDrain(&O)==STATUS_DEVICE_NOT_READY);
+ assert(OG->Release()==0);assert(MtkAudioExportDrain(&O)==0&&Freed==Alloc&&P.Refs==1&&S.Refs==1&&D.Refs==1&&G.Refs==1);
+ assert(MtkAudioExportDrain(&O)==0);
+ MTK_AUDIO_EXPORT_OWNER Empty={};assert(MtkAudioExportDrain(&Empty)==0);
+ assert(MtkAudioExportWrap(&Empty,&P,&S,&D,&G,&B1,&B2,&B3)==STATUS_DEVICE_NOT_READY);
+ assert(MtkAudioExportWrap(nullptr,&P,&S,&D,&G,&B1,&B2,&B3)==STATUS_INVALID_PARAMETER);
+ MTK_AUDIO_EXPORT_OWNER Invalid={};
+ assert(MtkAudioExportWrap(&Invalid,&P,&S,&D,&G,&B1,(PDMACHANNEL *)&B1,&B3)==STATUS_INVALID_PARAMETER);
+ Irql=DISPATCH_LEVEL;assert(MtkAudioExportDrain(&Invalid)==STATUS_INVALID_PARAMETER);Irql=0;
  for(unsigned Race=0;Race<200;Race++){
-  T70_AUDIO_EXPORT_OWNER Racing={};PMINIPORTWAVECYCLICSTREAM RS=nullptr;PDMACHANNEL RD=nullptr;PSERVICEGROUP RG=nullptr;
-  assert(T70AudioExportWrap(&Racing,&P,&S,&D,&G,&RS,&RD,&RG)==0);
+  MTK_AUDIO_EXPORT_OWNER Racing={};PMINIPORTWAVECYCLICSTREAM RS=nullptr;PDMACHANNEL RD=nullptr;PSERVICEGROUP RG=nullptr;
+  assert(MtkAudioExportWrap(&Racing,&P,&S,&D,&G,&RS,&RD,&RG)==0);
   std::atomic<bool> Go{false};
   std::thread Releaser([&]{while(!Go.load(std::memory_order_acquire)){}RS->Release();RD->Release();RG->Release();});
   Go.store(true,std::memory_order_release);
-  auto Status=T70AudioExportDrain(&Racing);assert(Status==0||Status==STATUS_DEVICE_NOT_READY);
-  Releaser.join();assert(T70AudioExportDrain(&Racing)==0&&P.Refs==1&&S.Refs==1&&D.Refs==1&&G.Refs==1);
+  auto Status=MtkAudioExportDrain(&Racing);assert(Status==0||Status==STATUS_DEVICE_NOT_READY);
+  Releaser.join();assert(MtkAudioExportDrain(&Racing)==0&&P.Refs==1&&S.Refs==1&&D.Refs==1&&G.Refs==1);
  }
  // Quiesce closes work admission, not COM lifetime or original sink delivery.
  {
-  T70_AUDIO_EXPORT_OWNER Work={};PMINIPORTWAVECYCLICSTREAM WS=nullptr;PDMACHANNEL WD=nullptr;PSERVICEGROUP WG=nullptr;
-  assert(T70AudioExportWrap(&Work,&P,&S,&D,&G,&WS,&WD,&WG)==0);
+  MTK_AUDIO_EXPORT_OWNER Work={};PMINIPORTWAVECYCLICSTREAM WS=nullptr;PDMACHANNEL WD=nullptr;PSERVICEGROUP WG=nullptr;
+  assert(MtkAudioExportWrap(&Work,&P,&S,&D,&G,&WS,&WD,&WG)==0);
   Work.WorkGate=0x3fffffff;ULONG Sentinel=42;
   assert(WS->GetPosition(&Sentinel)==STATUS_DEVICE_NOT_READY&&Sentinel==42);
   Work.WorkGate=0;
@@ -170,7 +171,7 @@ int main(){
   S.Hold=true;S.Entered=false;ULONG At=0;
   std::thread Call([&]{assert(WS->GetPosition(&At)==0&&At==16);});
   while(!S.Entered)std::this_thread::yield();
-  assert(T70AudioExportQuiesce(&Work)==STATUS_DEVICE_NOT_READY);
+  assert(MtkAudioExportQuiesce(&Work)==STATUS_DEVICE_NOT_READY);
   ULONG Output=0x1234;LONGLONG Wide=0x1234;
   assert(WS->GetPosition(&Output)==STATUS_DEVICE_NOT_READY&&Output==0x1234);
   assert(WS->SetFormat(&F)==STATUS_DEVICE_NOT_READY&&WS->SetState(KSSTATE_PAUSE)==STATUS_DEVICE_NOT_READY);
@@ -182,46 +183,47 @@ int main(){
   D.Size=19;WD->FreeBuffer();WD->SetBufferSize(1);assert(D.Size==19);
   assert(!WD->TransferCount()&&!WD->MaximumBufferSize()&&!WD->AllocatedBufferSize()&&!WD->BufferSize());
   assert(!WD->SystemAddress()&&!WD->GetAdapterObject()&&!WD->PhysicalAddress().QuadPart);
-  char Copy[]={9,9,9,9};WD->CopyTo(Copy,Data,4);WD->CopyFrom(Copy,Data,4);assert(Copy[0]==9);
+  auto Copies=Work.CopyCalls;
+  char Copy[]={9,9,9,9};WD->CopyTo(Copy,Data,4);WD->CopyFrom(Copy,Data,4);assert(Copy[0]==9&&Work.CopyCalls==Copies);
   auto GroupCalls=G.Calls;WG->RequestService();WG->SupportDelayedService();WG->RequestDelayedService(42);
   assert(G.Calls==GroupCalls&&WG->AddMember(&Member)==STATUS_DEVICE_NOT_READY);
   // Permanent quiesce seals callbacks already registered with the original group.
   G.RequestService();assert(Member.Calls==0);
   WG->CancelDelayedService();assert(G.Calls==GroupCalls+2);
   WG->RemoveMember(&Member);assert(Member.Refs==1&&!G.Member);
-  assert(T70AudioExportWrap(&Work,&P,&S,&D,&G,&B1,&B2,&B3)==STATUS_DEVICE_NOT_READY);
-  S.Hold=false;Call.join();assert(T70AudioExportQuiesce(&Work)==0);
-  assert(T70AudioExportDrain(&Work)==STATUS_DEVICE_NOT_READY);
+  assert(MtkAudioExportWrap(&Work,&P,&S,&D,&G,&B1,&B2,&B3)==STATUS_DEVICE_NOT_READY);
+  S.Hold=false;Call.join();assert(MtkAudioExportQuiesce(&Work)==0);
+  assert(MtkAudioExportDrain(&Work)==STATUS_DEVICE_NOT_READY);
   assert(WS->QueryInterface(Unknown,&Q)==0);((IUnknown*)Q)->Release();
-  WS->Release();WD->Release();WG->Release();assert(T70AudioExportDrain(&Work)==0&&P.Refs==1);
+  WS->Release();WD->Release();WG->Release();assert(MtkAudioExportDrain(&Work)==0&&P.Refs==1);
  }
  {
-  T70_AUDIO_EXPORT_OWNER Work={};assert(T70AudioExportQuiesce(&Work)==0);
-  assert(T70AudioExportQuiesce(&Work)==0&&T70AudioExportDrain(&Work)==0);
-  assert(T70AudioExportQuiesce(nullptr)==STATUS_INVALID_PARAMETER);
-  Irql=DISPATCH_LEVEL;assert(T70AudioExportQuiesce(&Work)==STATUS_INVALID_PARAMETER);Irql=0;
+  MTK_AUDIO_EXPORT_OWNER Work={};assert(MtkAudioExportQuiesce(&Work)==0);
+  assert(MtkAudioExportQuiesce(&Work)==0&&MtkAudioExportDrain(&Work)==0);
+  assert(MtkAudioExportQuiesce(nullptr)==STATUS_INVALID_PARAMETER);
+  Irql=DISPATCH_LEVEL;assert(MtkAudioExportQuiesce(&Work)==STATUS_INVALID_PARAMETER);Irql=0;
  }
  {
-  T70_AUDIO_EXPORT_OWNER Owner={};MultiGroup Actual;BlockingSink A,B;
+  MTK_AUDIO_EXPORT_OWNER Owner={};MultiGroup Actual;BlockingSink A,B;
   PMINIPORTWAVECYCLICSTREAM Sx=nullptr;PDMACHANNEL Dx=nullptr;PSERVICEGROUP Gx=nullptr;
-  assert(T70AudioExportWrap(&Owner,&P,&S,&D,&Actual,&Sx,&Dx,&Gx)==0);
+  assert(MtkAudioExportWrap(&Owner,&P,&S,&D,&Actual,&Sx,&Dx,&Gx)==0);
   assert(Gx->AddMember(&A)==0&&Gx->AddMember(&B)==0);
   assert(Gx->AddMember(&A)==STATUS_INVALID_DEVICE_STATE&&Actual.Adds==2);
   auto Late=Actual.Retain(0);A.Hold=true;
   std::thread Callback([&]{Late->RequestService();});while(!A.In)std::this_thread::yield();
-  assert(T70AudioExportDrainServices(&Owner)==STATUS_DEVICE_NOT_READY&&Actual.Removes==2);
+  assert(MtkAudioExportDrainServices(&Owner)==STATUS_DEVICE_NOT_READY&&Actual.Removes==2);
   assert(Actual.Members.empty());Late->RequestService(); // rejected, not blocked
   assert(A.Calls==1&&B.Calls==0);A.Hold=false;Callback.join();
-  assert(T70AudioExportDrainServices(&Owner)==0&&Actual.Removes==2);
-  assert(T70AudioExportDrainServices(&Owner)==0);
-  Sx->Release();Dx->Release();Gx->Release();assert(T70AudioExportDrain(&Owner)==0);
+  assert(MtkAudioExportDrainServices(&Owner)==0&&Actual.Removes==2);
+  assert(MtkAudioExportDrainServices(&Owner)==0);
+  Sx->Release();Dx->Release();Gx->Release();assert(MtkAudioExportDrain(&Owner)==0);
   assert(A.Refs==2&&B.Refs==1);Late->RequestService();assert(A.Calls==1);Late->Release();assert(A.Refs==1&&P.Refs==1);
-  assert(T70AudioExportDrainServices(&Owner)==0);
+  assert(MtkAudioExportDrainServices(&Owner)==0);
  }
  {
-  T70_AUDIO_EXPORT_OWNER Owner={};MultiGroup Actual;BlockingSink A;
+  MTK_AUDIO_EXPORT_OWNER Owner={};MultiGroup Actual;BlockingSink A;
   PMINIPORTWAVECYCLICSTREAM Sx=nullptr;PDMACHANNEL Dx=nullptr;PSERVICEGROUP Gx=nullptr;
-  assert(T70AudioExportWrap(&Owner,&P,&S,&D,&Actual,&Sx,&Dx,&Gx)==0);
+  assert(MtkAudioExportWrap(&Owner,&P,&S,&D,&Actual,&Sx,&Dx,&Gx)==0);
   Actual.Early=true;A.Reenter=Gx;
   assert(Gx->AddMember(&A)==0&&Actual.Removes==1&&Actual.Members.empty());
   A.Reenter=nullptr;Actual.Early=false;
@@ -232,43 +234,43 @@ int main(){
   Fail=Alloc+1;assert(Gx->AddMember(&A)==STATUS_INSUFFICIENT_RESOURCES);Fail=0;
   Fail=Alloc+2;assert(Gx->AddMember(&A)==STATUS_INSUFFICIENT_RESOURCES);Fail=0;
   Actual.Status=STATUS_NOT_SUPPORTED;assert(Gx->AddMember(&A)==STATUS_NOT_SUPPORTED);Actual.Status=0;
-  assert(T70AudioExportDrainServices(&Owner)==0);Sx->Release();Dx->Release();Gx->Release();
-  assert(T70AudioExportDrain(&Owner)==0&&P.Refs==1&&A.Refs==1&&Actual.Refs==1);
+  assert(MtkAudioExportDrainServices(&Owner)==0);Sx->Release();Dx->Release();Gx->Release();
+  assert(MtkAudioExportDrain(&Owner)==0&&P.Refs==1&&A.Refs==1&&Actual.Refs==1);
  }
  {
-  T70_AUDIO_EXPORT_OWNER Owner={};MultiGroup Actual;BlockingSink A;
+  MTK_AUDIO_EXPORT_OWNER Owner={};MultiGroup Actual;BlockingSink A;
   PMINIPORTWAVECYCLICSTREAM Sx=nullptr;PDMACHANNEL Dx=nullptr;PSERVICEGROUP Gx=nullptr;
-  assert(T70AudioExportWrap(&Owner,&P,&S,&D,&Actual,&Sx,&Dx,&Gx)==0);
+  assert(MtkAudioExportWrap(&Owner,&P,&S,&D,&Actual,&Sx,&Dx,&Gx)==0);
   Actual.HoldAdd=true;
   std::thread Adding([&]{assert(Gx->AddMember(&A)==0);});
   while(!Actual.InAdd)std::this_thread::yield();
   assert(Gx->AddMember(&A)==STATUS_INVALID_DEVICE_STATE);
-  Gx->RemoveMember(&A);assert(T70AudioExportDrainServices(&Owner)==STATUS_DEVICE_NOT_READY);
+  Gx->RemoveMember(&A);assert(MtkAudioExportDrainServices(&Owner)==STATUS_DEVICE_NOT_READY);
   Actual.HoldAdd=false;Adding.join();assert(Actual.Removes==1&&Actual.Members.empty());
-  assert(T70AudioExportDrainServices(&Owner)==0);
-  Sx->Release();Dx->Release();Gx->Release();assert(T70AudioExportDrain(&Owner)==0&&A.Refs==1&&P.Refs==1);
+  assert(MtkAudioExportDrainServices(&Owner)==0);
+  Sx->Release();Dx->Release();Gx->Release();assert(MtkAudioExportDrain(&Owner)==0&&A.Refs==1&&P.Refs==1);
  }
  {
-  T70_AUDIO_EXPORT_OWNER Owner={};MultiGroup Actual;
+  MTK_AUDIO_EXPORT_OWNER Owner={};MultiGroup Actual;
   PMINIPORTWAVECYCLICSTREAM Sx=nullptr;PDMACHANNEL Dx=nullptr;PSERVICEGROUP Gx=nullptr;
-  assert(T70AudioExportWrap(&Owner,&P,&S,&D,&Actual,&Sx,&Dx,&Gx)==0);
+  assert(MtkAudioExportWrap(&Owner,&P,&S,&D,&Actual,&Sx,&Dx,&Gx)==0);
   bool Destroyed=false;auto Cyclic=new CyclicSink(Gx,&Destroyed);
   assert(Gx->AddMember(Cyclic)==0);Cyclic->Release();
-  assert(T70AudioExportDrainServices(&Owner)==0&&Destroyed);
-  Sx->Release();Dx->Release();Gx->Release();assert(T70AudioExportDrain(&Owner)==0&&P.Refs==1);
+  assert(MtkAudioExportDrainServices(&Owner)==0&&Destroyed);
+  Sx->Release();Dx->Release();Gx->Release();assert(MtkAudioExportDrain(&Owner)==0&&P.Refs==1);
  }
  {
   // Unknown informational registration ownership is intentionally quarantined.
   // Static roots retain the real lifetimes; no fictional RemoveMember/free.
-  static T70_AUDIO_EXPORT_OWNER Owner={};static Parent QP;static Stream QS;
+  static MTK_AUDIO_EXPORT_OWNER Owner={};static Parent QP;static Stream QS;
   static Channel QD;static MultiGroup Actual;static BlockingSink A;
   PMINIPORTWAVECYCLICSTREAM Sx=nullptr;PDMACHANNEL Dx=nullptr;PSERVICEGROUP Gx=nullptr;
-  assert(T70AudioExportWrap(&Owner,&QP,&QS,&QD,&Actual,&Sx,&Dx,&Gx)==0);
+  assert(MtkAudioExportWrap(&Owner,&QP,&QS,&QD,&Actual,&Sx,&Dx,&Gx)==0);
   Actual.Status=1;
   assert(Gx->AddMember(&A)==STATUS_DEVICE_NOT_READY);
-  assert(T70AudioExportDrainServices(&Owner)==STATUS_DEVICE_NOT_READY&&!Actual.Removes);
+  assert(MtkAudioExportDrainServices(&Owner)==STATUS_DEVICE_NOT_READY&&!Actual.Removes);
   Sx->Release();Dx->Release();Gx->Release();
-  assert(T70AudioExportDrain(&Owner)==STATUS_DEVICE_NOT_READY&&Owner.Members&&QP.Refs>1&&A.Refs>1);
+  assert(MtkAudioExportDrain(&Owner)==STATUS_DEVICE_NOT_READY&&Owner.Members&&QP.Refs>1&&A.Refs>1);
  }
  puts("AudioExportOwner: COM forwarding, partial-allocation cleanup, tracked group members/callback rundown/ownership cycles, work quiesce, admission/drain 80000 concurrent reference pairs and 200 drain/final-release races passed");
 }

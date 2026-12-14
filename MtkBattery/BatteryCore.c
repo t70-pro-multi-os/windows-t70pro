@@ -1,4 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * State of charge for the T70 Pro battery, following the stock MediaTek gauge:
+ *  - capacity: the stock profile depth at vboot (QMAX_SEL=1), not the table
+ *    depth and not the reference q_max placeholder;
+ *  - anchor: the profile OCV with the stock IR compensation,
+ *    OCV = V - I * (R_profile + fg-meter-resistance + r-fg-value);
+ *  - between anchors: coulomb counting of the stock 0.1 mA current;
+ *  - shown percentage: the stock UI rules (1 % steps toward the gauge, 100 %
+ *    only at charge termination, 100 % kept for the first 1 %, 1 % held until
+ *    the low-voltage sequence, then 0 % for 40 s before shutdown).
+ * Integer arithmetic only: it also runs in the kernel driver.
+ */
 #include "BatteryCore.h"
 #include <limits.h>
 #include <stddef.h>
@@ -6,10 +18,25 @@
 #include "StockProfile.h"
 
 #define MTK_BATTERY_SOURCE_CURRENT_TO_MA 10
+/* fg-meter-resistance 70 (7 mOhm) + r-fg-value 5 mOhm, in 0.1 mOhm. */
+#define MTK_BATTERY_COMPENSATION_TENTH_MOHM 120
 #define MTK_BATTERY_MAX_SAMPLE_GAP_100NS UINT64_C(3000000000)
-#define MTK_BATTERY_CHARGE_CURRENT_THRESHOLD_MA 20
-#define MTK_BATTERY_CRITICAL_SOC_10000 200
-#define MTK_BATTERY_CRITICAL_VOLTAGE_MV 3350
+#define MTK_BATTERY_COULOMB_DIVISOR INT64_C(72000000000) /* 2 x 3600 s in 100 ns */
+#define MTK_BATTERY_CURRENT_DEADBAND_MA 20
+/* Bridge at most two normal polls without an ACST reading. */
+#define MTK_BATTERY_AC_CACHE_MAX_AGE_100NS UINT64_C(200000000)
+#define MTK_BATTERY_UI_STEP_100NS UINT64_C(100000000)
+#define MTK_BATTERY_ZERO_HOLD_100NS UINT64_C(400000000)
+/* Stock low-battery sequence: armed below 3.45 V, the shown percentage then
+ * falls 1 % per step while the system voltage averages below 3.36 V
+ * (3.35 V below 5 C). */
+#define MTK_BATTERY_LOW_ARM_MV 3450
+#define MTK_BATTERY_LOW_DISARM_MV 3500
+#define MTK_BATTERY_LOW_SYSTEM_MV 3360
+#define MTK_BATTERY_LOW_SYSTEM_COLD_MV 3350
+#define MTK_BATTERY_LOW_COLD_DECI_C 50
+/* Backstop below the stock sequence: nearly empty under any load. */
+#define MTK_BATTERY_CRITICAL_AVERAGE_MV 3300
 
 static int32_t
 Interpolate (
@@ -20,15 +47,13 @@ Interpolate (
   int32_t X
   )
 {
-  int64_t Denominator;
+  int64_t Denominator = (int64_t)X2 - X1;
   int64_t Value;
 
-  Denominator = (int64_t)X2 - X1;
   if (Denominator == 0) {
     return Y2;
   }
-
-  Value = (int64_t)(Y2 - Y1) * ((int64_t)X - X1);
+  Value = ((int64_t)Y2 - Y1) * ((int64_t)X - X1);
   Value /= Denominator;
   Value += Y1;
   if (Value > INT32_MAX) {
@@ -40,106 +65,139 @@ Interpolate (
   return (int32_t)Value;
 }
 
+typedef struct {
+  int32_t Mah[MTK_BATTERY_PROFILE_POINTS];
+  int32_t Ocv[MTK_BATTERY_PROFILE_POINTS];
+  int32_t Resistance[MTK_BATTERY_PROFILE_POINTS];
+} PROFILE;
+
 static void
-BuildTemperatureProfile (
+BuildProfile (
   int32_t TemperatureDeciC,
-  int32_t Mah[MTK_BATTERY_PROFILE_POINTS],
-  int32_t VoltageTenthMv[MTK_BATTERY_PROFILE_POINTS]
+  PROFILE *Profile
   )
 {
-  int32_t TemperatureC;
-  unsigned HighIndex;
-  unsigned LowIndex;
+  unsigned High;
+  unsigned Low;
   unsigned Index;
 
-  TemperatureC = TemperatureDeciC / 10;
-  if (TemperatureC >= T70BatteryProfileTemperatureC[0]) {
-    HighIndex = 0;
-    LowIndex = 0;
-  } else if (TemperatureC <= T70BatteryProfileTemperatureC[MTK_BATTERY_PROFILE_COUNT - 1]) {
-    HighIndex = MTK_BATTERY_PROFILE_COUNT - 1;
-    LowIndex = HighIndex;
+  if (TemperatureDeciC >= MtkBatteryProfileTemperatureC[0] * 10) {
+    High = Low = 0;
+  } else if (TemperatureDeciC <=
+             MtkBatteryProfileTemperatureC[MTK_BATTERY_PROFILE_COUNT - 1] * 10) {
+    High = Low = MTK_BATTERY_PROFILE_COUNT - 1;
   } else {
-    for (LowIndex = 1; LowIndex < MTK_BATTERY_PROFILE_COUNT; ++LowIndex) {
-      if (TemperatureC >= T70BatteryProfileTemperatureC[LowIndex]) {
+    for (Low = 1; Low < MTK_BATTERY_PROFILE_COUNT - 1; ++Low) {
+      if (TemperatureDeciC >= MtkBatteryProfileTemperatureC[Low] * 10) {
         break;
       }
     }
-    HighIndex = LowIndex - 1;
+    High = Low - 1;
   }
 
   for (Index = 0; Index < MTK_BATTERY_PROFILE_POINTS; ++Index) {
-    if (HighIndex == LowIndex) {
-      Mah[Index] = T70BatteryStockProfile[HighIndex][Index].MahTenth;
-      VoltageTenthMv[Index] =
-        T70BatteryStockProfile[HighIndex][Index].VoltageTenthMv;
+    const MTK_BATTERY_PROFILE_POINT *H = &MtkBatteryStockProfile[High][Index];
+    const MTK_BATTERY_PROFILE_POINT *L = &MtkBatteryStockProfile[Low][Index];
+    int32_t TH = MtkBatteryProfileTemperatureC[High] * 10;
+    int32_t TL = MtkBatteryProfileTemperatureC[Low] * 10;
+
+    if (High == Low) {
+      Profile->Mah[Index] = H->MahTenth;
+      Profile->Ocv[Index] = H->VoltageTenthMv;
+      Profile->Resistance[Index] = H->ResistanceTenthMilliohm;
     } else {
-      int32_t HighTemperature = T70BatteryProfileTemperatureC[HighIndex];
-      int32_t LowTemperature = T70BatteryProfileTemperatureC[LowIndex];
-      Mah[Index] = Interpolate(
-        HighTemperature,
-        T70BatteryStockProfile[HighIndex][Index].MahTenth,
-        LowTemperature,
-        T70BatteryStockProfile[LowIndex][Index].MahTenth,
-        TemperatureC);
-      VoltageTenthMv[Index] = Interpolate(
-        HighTemperature,
-        T70BatteryStockProfile[HighIndex][Index].VoltageTenthMv,
-        LowTemperature,
-        T70BatteryStockProfile[LowIndex][Index].VoltageTenthMv,
-        TemperatureC);
+      Profile->Mah[Index] = Interpolate(TH, H->MahTenth, TL, L->MahTenth, TemperatureDeciC);
+      Profile->Ocv[Index] = Interpolate(TH, H->VoltageTenthMv, TL, L->VoltageTenthMv,
+                                        TemperatureDeciC);
+      Profile->Resistance[Index] = Interpolate(TH, H->ResistanceTenthMilliohm, TL,
+                                               L->ResistanceTenthMilliohm, TemperatureDeciC);
     }
   }
 }
 
+/* Depth (0.1 mAh) at an OCV (0.1 mV). The OCV falls with depth. */
 static int32_t
-OcvToSoc (
-  const int32_t Mah[MTK_BATTERY_PROFILE_POINTS],
-  const int32_t VoltageTenthMv[MTK_BATTERY_PROFILE_POINTS],
-  int32_t VoltageMv,
-  int32_t *FullMahTenth
+DepthAtOcv (
+  const PROFILE *Profile,
+  int32_t OcvTenthMv
   )
 {
-  int32_t Voltage;
-  int32_t DepthMahTenth;
-  int32_t Percentage;
   unsigned Index;
 
-  *FullMahTenth = Mah[MTK_BATTERY_PROFILE_POINTS - 1];
-  if (*FullMahTenth <= 0) {
-    return -1;
+  if (OcvTenthMv >= Profile->Ocv[0]) {
+    return Profile->Mah[0];
   }
-
-  Voltage = VoltageMv * 10;
-  for (Index = 0; Index < MTK_BATTERY_PROFILE_POINTS; ++Index) {
-    if (VoltageTenthMv[Index] <= Voltage) {
-      break;
+  for (Index = 1; Index < MTK_BATTERY_PROFILE_POINTS; ++Index) {
+    if (Profile->Ocv[Index] <= OcvTenthMv) {
+      return Interpolate(Profile->Ocv[Index - 1], Profile->Mah[Index - 1],
+                         Profile->Ocv[Index], Profile->Mah[Index], OcvTenthMv);
     }
   }
-
-  if (Index == 0) {
-    DepthMahTenth = Mah[0];
-  } else if (Index >= MTK_BATTERY_PROFILE_POINTS) {
-    DepthMahTenth = Mah[MTK_BATTERY_PROFILE_POINTS - 1];
-  } else {
-    DepthMahTenth = Interpolate(
-      VoltageTenthMv[Index - 1], Mah[Index - 1],
-      VoltageTenthMv[Index], Mah[Index], Voltage);
-  }
-
-  Percentage = (int32_t)(((int64_t)DepthMahTenth * 10000) / *FullMahTenth);
-  if (Percentage < 0) {
-    Percentage = 0;
-  } else if (Percentage > 10000) {
-    Percentage = 10000;
-  }
-  return 10000 - Percentage;
+  return Profile->Mah[MTK_BATTERY_PROFILE_POINTS - 1];
 }
 
 static int32_t
-NominalVoltageMv (void)
+ResistanceAtDepth (
+  const PROFILE *Profile,
+  int32_t Depth
+  )
 {
-  return T70BatteryStockProfile[1][MTK_BATTERY_PROFILE_POINTS / 2].VoltageTenthMv / 10;
+  unsigned Index;
+
+  if (Depth <= Profile->Mah[0]) {
+    return Profile->Resistance[0];
+  }
+  for (Index = 1; Index < MTK_BATTERY_PROFILE_POINTS; ++Index) {
+    if (Profile->Mah[Index] >= Depth) {
+      return Interpolate(Profile->Mah[Index - 1], Profile->Resistance[Index - 1],
+                         Profile->Mah[Index], Profile->Resistance[Index], Depth);
+    }
+  }
+  return Profile->Resistance[MTK_BATTERY_PROFILE_POINTS - 1];
+}
+
+/* Remaining charge (0.1 mAh, 0..Q) that the voltage indicates. */
+static int32_t
+EstimateRemaining (
+  const PROFILE *Profile,
+  int32_t VoltageMv,
+  int32_t CurrentStockUnits,
+  uint8_t CurrentValid
+  )
+{
+  int32_t Voltage = VoltageMv * 10;
+  int32_t Depth = DepthAtOcv(Profile, Voltage);
+  int Pass;
+
+  if (CurrentValid) {
+    /* 0.1 mA x 0.1 mOhm = 1e-5 mV. Two passes settle the resistance. */
+    for (Pass = 0; Pass < 2; ++Pass) {
+      int64_t Resistance = (int64_t)ResistanceAtDepth(Profile, Depth) +
+        MTK_BATTERY_COMPENSATION_TENTH_MOHM;
+      int64_t Ocv = (int64_t)Voltage - ((int64_t)CurrentStockUnits * Resistance) / 10000;
+      if (Ocv < 0) {
+        Ocv = 0;
+      } else if (Ocv > INT32_MAX) {
+        Ocv = INT32_MAX;
+      }
+      Depth = DepthAtOcv(Profile, (int32_t)Ocv);
+    }
+  }
+  if (Depth >= MTK_BATTERY_PROFILE_Q_MAH_TENTH) {
+    return 0;
+  }
+  if (Depth <= 0) {
+    return MTK_BATTERY_PROFILE_Q_MAH_TENTH;
+  }
+  return MTK_BATTERY_PROFILE_Q_MAH_TENTH - Depth;
+}
+
+int32_t
+MtkBatteryCoreFullMahTenth (
+  void
+  )
+{
+  return MTK_BATTERY_PROFILE_Q_MAH_TENTH;
 }
 
 int32_t
@@ -147,13 +205,24 @@ MtkBatteryCoreDesignCapacityMwh (
   void
   )
 {
-  int32_t Mah = T70BatteryStockProfile[1][MTK_BATTERY_PROFILE_POINTS - 1].MahTenth / 10;
-  int32_t Voltage = NominalVoltageMv();
+  return (int32_t)(((int64_t)MTK_BATTERY_PROFILE_Q_MAH_TENTH *
+                    MTK_BATTERY_PROFILE_NOMINAL_MV) / 10000);
+}
 
-  if (Mah <= 0 || Voltage <= 0) {
-    return 0;
-  }
-  return (int32_t)(((int64_t)Mah * Voltage) / 1000);
+int32_t
+MtkBatteryCoreOcvSoc (
+  int32_t VoltageMv,
+  int32_t CurrentStockUnits,
+  int32_t TemperatureDeciC,
+  uint8_t CurrentValid
+  )
+{
+  PROFILE Profile;
+
+  BuildProfile(TemperatureDeciC, &Profile);
+  return (int32_t)(((int64_t)EstimateRemaining(&Profile, VoltageMv, CurrentStockUnits,
+                                               CurrentValid) * 10000) /
+                   MTK_BATTERY_PROFILE_Q_MAH_TENTH);
 }
 
 void
@@ -164,12 +233,9 @@ MtkBatteryCoreInitialize (
   if (Core == NULL) {
     return;
   }
-  Core->RemainingMahTenth = 0;
-  Core->StateOfCharge10000 = 0;
-  Core->CoulombRemainder = 0;
-  Core->LastSampleTime100ns = 0;
-  Core->Initialized = 0;
-  Core->ReanchorOnNextSample = 0;
+  *Core = (MTK_BATTERY_CORE){0};
+  Core->UiPercent = -1;
+  Core->AcState = MtkBatteryAcUnknown;
 }
 
 void
@@ -180,9 +246,39 @@ MtkBatteryCoreSuspend (
   if (Core == NULL) {
     return;
   }
-  Core->LastSampleTime100ns = 0;
   Core->CoulombRemainder = 0;
+  Core->LastCurrentValid = 0;
+  Core->LastKnownAcTime100ns = 0;
+  Core->OnlineAtSuspend = Core->LastOnline;
   Core->ReanchorOnNextSample = 1;
+}
+
+void
+MtkBatteryCoreSetDischarged (
+  MTK_BATTERY_CORE *Core,
+  uint64_t DischargedMahTenth
+  )
+{
+  if (Core != NULL) {
+    Core->DischargedMahTenth = DischargedMahTenth;
+  }
+}
+
+static int32_t
+ClampRemaining (
+  MTK_BATTERY_CORE *Core,
+  int64_t Remaining
+  )
+{
+  if (Remaining <= 0) {
+    Core->CoulombRemainder = 0;
+    return 0;
+  }
+  if (Remaining >= MTK_BATTERY_PROFILE_Q_MAH_TENTH) {
+    Core->CoulombRemainder = 0;
+    return MTK_BATTERY_PROFILE_Q_MAH_TENTH;
+  }
+  return (int32_t)Remaining;
 }
 
 MTK_BATTERY_CORE_RESULT
@@ -192,115 +288,238 @@ MtkBatteryCoreUpdate (
   MTK_BATTERY_STATE *State
   )
 {
-  int32_t Mah[MTK_BATTERY_PROFILE_POINTS];
-  int32_t VoltageTenthMv[MTK_BATTERY_PROFILE_POINTS];
-  MTK_BATTERY_CORE NextCore;
-  MTK_BATTERY_STATE NextState;
-  int32_t FullMahTenth;
-  int32_t OcvSoc;
+  PROFILE Profile;
+  MTK_BATTERY_CORE Next;
+  MTK_BATTERY_STATE Out;
+  MTK_BATTERY_AC_STATE AcState;
+  uint8_t CurrentValid;
+  uint8_t ChargingCurrent;
+  uint8_t TemperatureValid;
+  uint8_t ChargerKnown;
+  uint8_t Online;
+  uint8_t Done;
+  uint8_t Anchored = 0;
+  uint8_t Low;
+  int32_t Temperature;
+  int32_t Estimate;
   int32_t CurrentMa;
-  int32_t NominalMv;
-  uint64_t Elapsed100ns;
-  int64_t ElapsedSeconds;
-  int64_t DeltaMahTenth;
+  int32_t Target;
+  int32_t SystemMv;
+  int64_t Remaining;
+  uint64_t Now;
 
   if (Core == NULL || Sample == NULL || State == NULL) {
     return MtkBatteryCoreInvalid;
   }
-  if (Sample->VoltageMv < 2500 || Sample->VoltageMv > 5000 ||
-      Sample->TemperatureDeciC < -500 || Sample->TemperatureDeciC > 800 ||
-      Sample->CurrentStockUnits < -100000 || Sample->CurrentStockUnits > 100000) {
+  CurrentValid = (uint8_t)((Sample->Flags & MTK_BATTERY_SAMPLE_CURRENT_VALID) != 0U);
+  TemperatureValid = (uint8_t)((Sample->Flags & MTK_BATTERY_SAMPLE_TEMPERATURE_VALID) != 0U);
+  Now = Sample->Time100ns;
+  if (Sample->VoltageMv < 2500 || Sample->VoltageMv > 5000 || Now == 0 ||
+      (CurrentValid && (Sample->CurrentStockUnits < -100000 ||
+                        Sample->CurrentStockUnits > 100000)) ||
+      (TemperatureValid && (Sample->TemperatureDeciC < -500 ||
+                            Sample->TemperatureDeciC > 800)) ||
+      (unsigned)Sample->AcState > MtkBatteryAcOnline ||
+      (unsigned)Sample->ChargerState > MtkBatteryChargerNotCharging) {
     return MtkBatteryCoreInvalid;
   }
-  if (Core->Initialized && Core->LastSampleTime100ns != 0 &&
-      Sample->Time100ns != 0 && Sample->Time100ns < Core->LastSampleTime100ns) {
+  if (Core->Initialized && Now < Core->LastSampleTime100ns) {
     return MtkBatteryCoreInvalid;
   }
 
-  BuildTemperatureProfile(Sample->TemperatureDeciC, Mah, VoltageTenthMv);
-  OcvSoc = OcvToSoc(Mah, VoltageTenthMv, Sample->VoltageMv, &FullMahTenth);
-  if (OcvSoc < 0 || FullMahTenth <= 0) {
-    return MtkBatteryCoreNotReady;
+  Next = *Core;
+  Temperature = TemperatureValid ? Sample->TemperatureDeciC : 250;
+  CurrentMa = CurrentValid ? Sample->CurrentStockUnits / MTK_BATTERY_SOURCE_CURRENT_TO_MA : 0;
+  ChargingCurrent = (uint8_t)(CurrentValid && CurrentMa > MTK_BATTERY_CURRENT_DEADBAND_MA);
+  ChargerKnown = (uint8_t)(Sample->ChargerState != MtkBatteryChargerUnknown);
+  Done = (uint8_t)(Sample->ChargerState == MtkBatteryChargerDone);
+  Next.AcState = Sample->AcState;
+  /* The charger is the preferred source. Cache its confirmed AC state too,
+   * since an I2C failure can make both the charger and ACST unreadable. */
+  AcState = Sample->AcState;
+  if (ChargerKnown) {
+    AcState = Sample->ChargerState == MtkBatteryChargerOffline ?
+      MtkBatteryAcOffline : MtkBatteryAcOnline;
   }
+  if (AcState != MtkBatteryAcUnknown) {
+    Next.LastKnownAcState = AcState;
+    Next.LastKnownAcTime100ns = Now;
+  } else if (ChargingCurrent) {
+    AcState = MtkBatteryAcOnline;
+    if (Next.LastKnownAcState == MtkBatteryAcOffline) {
+      Next.LastKnownAcTime100ns = 0;
+    }
+  } else if (Next.LastKnownAcTime100ns != 0 &&
+             Now - Next.LastKnownAcTime100ns <= MTK_BATTERY_AC_CACHE_MAX_AGE_100NS) {
+    AcState = Next.LastKnownAcState;
+  }
+  Online = (uint8_t)(AcState == MtkBatteryAcOnline);
 
-  NextCore = *Core;
-  if (!NextCore.Initialized || NextCore.ReanchorOnNextSample) {
-    NextCore.StateOfCharge10000 = OcvSoc;
-    NextCore.RemainingMahTenth =
-      (int32_t)(((int64_t)FullMahTenth * OcvSoc) / 10000);
-    NextCore.CoulombRemainder = 0;
-    NextCore.ReanchorOnNextSample = 0;
-  } else if (NextCore.LastSampleTime100ns != 0 && Sample->Time100ns != 0) {
-    Elapsed100ns = Sample->Time100ns - NextCore.LastSampleTime100ns;
-    if (Elapsed100ns > MTK_BATTERY_MAX_SAMPLE_GAP_100NS) {
-      NextCore.StateOfCharge10000 = OcvSoc;
-      NextCore.RemainingMahTenth =
-        (int32_t)(((int64_t)FullMahTenth * OcvSoc) / 10000);
-      NextCore.CoulombRemainder = 0;
-    } else {
-      ElapsedSeconds = (int64_t)(Elapsed100ns / UINT64_C(10000000));
-      CurrentMa = Sample->CurrentStockUnits;
-      DeltaMahTenth = (int64_t)CurrentMa * ElapsedSeconds +
-        NextCore.CoulombRemainder;
-      DeltaMahTenth /= 3600;
-      NextCore.CoulombRemainder =
-        (int64_t)CurrentMa * ElapsedSeconds +
-        NextCore.CoulombRemainder - DeltaMahTenth * 3600;
-      NextCore.RemainingMahTenth += (int32_t)DeltaMahTenth;
+  BuildProfile(Temperature, &Profile);
+  Estimate = EstimateRemaining(&Profile, Sample->VoltageMv, Sample->CurrentStockUnits,
+                               CurrentValid);
+
+  if (!Next.Initialized) {
+    Remaining = Estimate;
+    Anchored = 1;
+  } else if (Next.ReanchorOnNextSample || Next.LastSampleTime100ns == 0 ||
+             Now - Next.LastSampleTime100ns > MTK_BATTERY_MAX_SAMPLE_GAP_100NS) {
+    /* Nothing was counted over the gap. Without a charger during it the
+     * battery cannot have gained charge, whatever the voltage says. */
+    Remaining = Estimate;
+    if (!Online && !Next.OnlineAtSuspend && !Next.LastOnline &&
+        Estimate > Next.RemainingMahTenth) {
+      Remaining = Next.RemainingMahTenth;
+    }
+    Next.CoulombRemainder = 0;
+    Anchored = 1;
+  } else if (!CurrentValid) {
+    Remaining = Estimate;
+  } else {
+    int64_t Sum = (int64_t)Sample->CurrentStockUnits +
+      (Next.LastCurrentValid ? Next.LastCurrentStockUnits : Sample->CurrentStockUnits);
+    int64_t Total = Sum * (int64_t)(Now - Next.LastSampleTime100ns) + Next.CoulombRemainder;
+    int64_t Delta = Total / MTK_BATTERY_COULOMB_DIVISOR;
+
+    Next.CoulombRemainder = Total - Delta * MTK_BATTERY_COULOMB_DIVISOR;
+    Remaining = (int64_t)Next.RemainingMahTenth + Delta;
+    if (Delta < 0) {
+      Next.DischargedMahTenth += (uint64_t)(-Delta);
     }
   }
+  /* Charge termination is the stock full calibration point. */
+  if (Done) {
+    Remaining = MTK_BATTERY_PROFILE_Q_MAH_TENTH;
+  }
+  Next.RemainingMahTenth = ClampRemaining(&Next, Remaining);
+  Next.LastSampleTime100ns = Now;
+  Next.LastCurrentStockUnits = Sample->CurrentStockUnits;
+  Next.LastCurrentValid = CurrentValid;
+  Next.ReanchorOnNextSample = 0;
+  Next.LastOnline = Online;
 
-  if (NextCore.RemainingMahTenth < 0) {
-    NextCore.RemainingMahTenth = 0;
-    NextCore.CoulombRemainder = 0;
-  } else if (NextCore.RemainingMahTenth > FullMahTenth) {
-    NextCore.RemainingMahTenth = FullMahTenth;
-    NextCore.CoulombRemainder = 0;
+  SystemMv = Sample->SystemVoltageMv != 0U ? Sample->SystemVoltageMv : Sample->VoltageMv;
+  Next.AverageVoltageMv = (!Next.Initialized || Anchored) ? SystemMv
+                                                          : (Next.AverageVoltageMv + SystemMv) / 2;
+  if (Sample->VoltageMv < MTK_BATTERY_LOW_ARM_MV) {
+    Next.LowVoltageArmed = 1;
+  } else if (Sample->VoltageMv >= MTK_BATTERY_LOW_DISARM_MV ||
+             (CurrentValid && CurrentMa > MTK_BATTERY_CURRENT_DEADBAND_MA)) {
+    Next.LowVoltageArmed = 0;
   }
-  NextCore.StateOfCharge10000 =
-    (int32_t)(((int64_t)NextCore.RemainingMahTenth * 10000) / FullMahTenth);
-  NextCore.LastSampleTime100ns = Sample->Time100ns;
-  NextCore.Initialized = 1;
+  Low = (uint8_t)(Next.LowVoltageArmed &&
+                  Next.AverageVoltageMv < (Temperature < MTK_BATTERY_LOW_COLD_DECI_C ?
+                                           MTK_BATTERY_LOW_SYSTEM_COLD_MV :
+                                           MTK_BATTERY_LOW_SYSTEM_MV) &&
+                  !(CurrentValid && CurrentMa > MTK_BATTERY_CURRENT_DEADBAND_MA));
 
-  CurrentMa = Sample->CurrentStockUnits / MTK_BATTERY_SOURCE_CURRENT_TO_MA;
-  NominalMv = NominalVoltageMv();
-  if (NominalMv <= 0) {
-    return MtkBatteryCoreNotReady;
+  Target = (int32_t)(((int64_t)Next.RemainingMahTenth * 100 +
+                      MTK_BATTERY_PROFILE_Q_MAH_TENTH / 2) / MTK_BATTERY_PROFILE_Q_MAH_TENTH);
+  if (Done) {
+    Target = 100;
+  } else if (ChargerKnown && Target > 99) {
+    Target = 99;
+  }
+  if (Next.UiPercent < 0) {
+    Next.UiPercent = Target;
+    if (!Low && Next.UiPercent < 1) {
+      Next.UiPercent = 1;
+    }
+    Next.UiStepTime100ns = Now;
+  } else if (Now - Next.UiStepTime100ns >= MTK_BATTERY_UI_STEP_100NS) {
+    uint8_t Up = (uint8_t)(!Low &&
+      (Done || (Online && (!CurrentValid || CurrentMa >= -MTK_BATTERY_CURRENT_DEADBAND_MA)) ||
+       (CurrentValid && CurrentMa > MTK_BATTERY_CURRENT_DEADBAND_MA)));
+    uint8_t Down = (uint8_t)(Low ||
+      (!Done && (CurrentValid ? CurrentMa <= MTK_BATTERY_CURRENT_DEADBAND_MA : !Online)));
+
+    if (Low) {
+      if (Next.UiPercent > 0) {
+        Next.UiPercent--;
+      }
+    } else if (Target > Next.UiPercent && Up) {
+      Next.UiPercent++;
+    } else if (Target < Next.UiPercent && Down &&
+               !(Next.UiPercent == 100 && Target > 98)) {
+      Next.UiPercent--;
+    }
+    if (!Low && Next.UiPercent < 1) {
+      Next.UiPercent = 1;
+    }
+    Next.UiStepTime100ns = Now;
+  }
+  if (Next.UiPercent == 0) {
+    if (Next.ZeroSince100ns == 0) {
+      Next.ZeroSince100ns = Now;
+    }
+  } else {
+    Next.ZeroSince100ns = 0;
+  }
+  Next.Initialized = 1;
+
+  Out.FullMahTenth = MTK_BATTERY_PROFILE_Q_MAH_TENTH;
+  Out.RemainingMahTenth = Next.RemainingMahTenth;
+  Out.StateOfCharge10000 = (int32_t)(((int64_t)Next.RemainingMahTenth * 10000) /
+                                     MTK_BATTERY_PROFILE_Q_MAH_TENTH);
+  Out.UiPercent = Next.UiPercent;
+  Out.FullCapacityMwh = MtkBatteryCoreDesignCapacityMwh();
+  Out.RemainingCapacityMwh = (int32_t)(((int64_t)Out.FullCapacityMwh * Next.UiPercent) / 100);
+  Out.VoltageMv = Sample->VoltageMv;
+  Out.CurrentMa = CurrentMa;
+  Out.RateMw = CurrentValid ? (int32_t)(((int64_t)CurrentMa * Sample->VoltageMv) / 1000)
+                            : MTK_BATTERY_RATE_UNKNOWN;
+  Out.TemperatureDeciC = Temperature;
+  Out.Flags = (CurrentValid ? 0U : MTK_BATTERY_STATE_DEGRADED) |
+    (TemperatureValid ? MTK_BATTERY_STATE_TEMPERATURE_VALID : 0U) |
+    (Low ? MTK_BATTERY_STATE_LOW_VOLTAGE : 0U) |
+    (Anchored ? MTK_BATTERY_STATE_ANCHORED : 0U);
+  Out.CycleCount = (uint32_t)(1U + Next.DischargedMahTenth /
+                              (uint64_t)MTK_BATTERY_PROFILE_Q_MAH_TENTH);
+
+  Out.PowerState = 0;
+  if (ChargerKnown) {
+    switch (Sample->ChargerState) {
+    case MtkBatteryChargerOffline:
+      Out.PowerState = MTK_BATTERY_POWER_DISCHARGING;
+      break;
+    case MtkBatteryChargerCharging:
+    case MtkBatteryChargerDone:
+      Out.PowerState = MTK_BATTERY_POWER_ONLINE;
+      if (CurrentValid && CurrentMa < -MTK_BATTERY_CURRENT_DEADBAND_MA) {
+        Out.PowerState |= MTK_BATTERY_POWER_DISCHARGING;
+      } else if (!Done || Next.UiPercent < 100) {
+        /* Stock reports Full only once the shown percentage reaches 100. */
+        Out.PowerState |= MTK_BATTERY_POWER_CHARGING;
+      }
+      break;
+    default:
+      Out.PowerState = MTK_BATTERY_POWER_ONLINE;
+      if (CurrentValid && CurrentMa < -MTK_BATTERY_CURRENT_DEADBAND_MA) {
+        Out.PowerState |= MTK_BATTERY_POWER_DISCHARGING;
+      }
+      break;
+    }
+  } else if (Online) {
+    Out.PowerState = MTK_BATTERY_POWER_ONLINE;
+    if (ChargingCurrent) {
+      Out.PowerState |= MTK_BATTERY_POWER_CHARGING;
+    } else if (CurrentValid && CurrentMa < -MTK_BATTERY_CURRENT_DEADBAND_MA) {
+      Out.PowerState |= MTK_BATTERY_POWER_DISCHARGING;
+    }
+  } else if (AcState == MtkBatteryAcOffline ||
+             (CurrentValid && CurrentMa < -MTK_BATTERY_CURRENT_DEADBAND_MA)) {
+    Out.PowerState = MTK_BATTERY_POWER_DISCHARGING;
+  }
+  if ((Out.PowerState & MTK_BATTERY_POWER_CHARGING) == 0U &&
+      ((Next.UiPercent == 0 && Next.ZeroSince100ns != 0 &&
+        Now - Next.ZeroSince100ns >= MTK_BATTERY_ZERO_HOLD_100NS) ||
+       (!Anchored && Next.AverageVoltageMv < MTK_BATTERY_CRITICAL_AVERAGE_MV &&
+        !(CurrentValid && CurrentMa > MTK_BATTERY_CURRENT_DEADBAND_MA)))) {
+    Out.PowerState |= MTK_BATTERY_POWER_CRITICAL;
   }
 
-  NextState.FullMahTenth = FullMahTenth;
-  NextState.RemainingMahTenth = NextCore.RemainingMahTenth;
-  NextState.StateOfCharge10000 = NextCore.StateOfCharge10000;
-  NextState.FullCapacityMwh =
-    (int32_t)(((int64_t)(FullMahTenth / 10) * NominalMv) / 1000);
-  NextState.RemainingCapacityMwh =
-    (int32_t)(((int64_t)NextState.FullCapacityMwh *
-      NextState.StateOfCharge10000) / 10000);
-  NextState.VoltageMv = Sample->VoltageMv;
-  NextState.CurrentMa = CurrentMa;
-  NextState.RateMw =
-    (int32_t)(((int64_t)CurrentMa * Sample->VoltageMv) / 1000);
-  NextState.TemperatureDeciC = Sample->TemperatureDeciC;
-  if (Sample->AcState == MtkBatteryAcOffline || Sample->AcState == MtkBatteryAcOnline) {
-    NextCore.AcState = Sample->AcState;
-  }
-  NextState.PowerState = 0;
-  if (CurrentMa >= MTK_BATTERY_CHARGE_CURRENT_THRESHOLD_MA) {
-    NextState.PowerState |= MTK_BATTERY_POWER_CHARGING;
-  } else if (CurrentMa <= -MTK_BATTERY_CHARGE_CURRENT_THRESHOLD_MA) {
-    NextState.PowerState |= MTK_BATTERY_POWER_DISCHARGING;
-  }
-  if (NextCore.AcState == MtkBatteryAcOnline &&
-      !(NextState.PowerState & MTK_BATTERY_POWER_DISCHARGING)) {
-    NextState.PowerState |= MTK_BATTERY_POWER_ONLINE;
-  }
-  if (NextState.StateOfCharge10000 <= MTK_BATTERY_CRITICAL_SOC_10000 &&
-      Sample->VoltageMv <= MTK_BATTERY_CRITICAL_VOLTAGE_MV) {
-    NextState.PowerState |= MTK_BATTERY_POWER_CRITICAL;
-  }
-
-  *Core = NextCore;
-  *State = NextState;
+  *Core = Next;
+  *State = Out;
   return MtkBatteryCoreSuccess;
 }
 

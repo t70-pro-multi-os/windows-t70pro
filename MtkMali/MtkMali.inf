@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
-; Render-only WDDM 3.1 miniport for the T70 Pro Mali-G57 (ACPI GPU0). It runs
+; Render-only WDDM 3.1 miniport for the tablet Mali-G57 (ACPI GPU0). It runs
 ; beside MtkDisplay (display-only, ACPI DISP). The MtkMaliBoard lower filter
 ; comes from the MtkMaliBoard extension package and the shared MFG/PMIC owner
 ; from MtkMaliSoc (ACPI MFG0); without them StartDevice fails cleanly.
@@ -8,7 +8,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/26/2026,0.2.0.2
+DriverVer=12/12/2026,0.2.1.1
 CatalogFile=MtkMali.cat
 PnpLockdown=1
 [DestinationDirs]
@@ -35,6 +35,6 @@ StartType=3
 ErrorControl=1
 ServiceBinary=%13%\MtkMaliMiniport.sys
 [Strings]
-Provider="T70Pro Port Project"
-Description="T70Pro Mali-G57 render-only GPU (experimental)"
-Disk="T70Pro ARM64 Mali GPU driver"
+Provider="MT6789 Port Project"
+Description="MT6789 Mali-G57 render-only GPU (experimental)"
+Disk="MT6789 ARM64 Mali GPU driver"

@@ -13,7 +13,7 @@ static unsigned AdapterGets,AdapterPuts,MapCalls,PutCalls,CompletionCalls,NullCo
 static ULONG DmaWidth=36U;
 static volatile LONG ReleaseReady,ReleaseGo;
 static NTSTATUS ReleaseStatus[2];
-static T70_DPMAIF_WDM_DMA *DmaForRelease;
+static MTK_DPMAIF_WDM_DMA *DmaForRelease;
 static PDRIVER_LIST_CONTROL SavedCompletion;
 static PVOID SavedContext,ExpectedUserContext;
 static SCATTER_GATHER_LIST List;
@@ -51,13 +51,13 @@ static void *ReleaseWorker(void *Argument){
   uintptr_t Index=(uintptr_t)Argument;
   __atomic_add_fetch(&ReleaseReady,1,__ATOMIC_SEQ_CST);
   while(!__atomic_load_n(&ReleaseGo,__ATOMIC_SEQ_CST))sched_yield();
-  ReleaseStatus[Index]=T70DpmaifWdmDmaRelease(DmaForRelease);
+  ReleaseStatus[Index]=MtkDpmaifWdmDmaRelease(DmaForRelease);
   return NULL;
 }
 static VOID Completion(PDEVICE_OBJECT Pdo,PIRP Irp,PSCATTER_GATHER_LIST Sg,PVOID Context){
  CHECK(Pdo&&Irp&&Context==ExpectedUserContext);CompletionCalls++;
- if(!Sg){NullCompletions++;CHECK(((T70_DPMAIF_WDM_MAPPING *)SavedContext)->State==T70DpmaifMappingFailed);}
- else CHECK(Sg==&List&&((T70_DPMAIF_WDM_MAPPING *)Context)->State==T70DpmaifMappingReady);
+ if(!Sg){NullCompletions++;CHECK(((MTK_DPMAIF_WDM_MAPPING *)SavedContext)->State==MtkDpmaifMappingFailed);}
+ else CHECK(Sg==&List&&((MTK_DPMAIF_WDM_MAPPING *)Context)->State==MtkDpmaifMappingReady);
 }
 static NTSTATUS AllocateVector(PDMA_ADAPTER A,PHYSICAL_ADDRESS Low,
     PHYSICAL_ADDRESS High,ULONG Cache,ULONG Node,ULONG Flags,ULONG Elements,
@@ -103,100 +103,100 @@ static VOID Reset(void){
  SavedCompletion=NULL;SavedContext=NULL;CurrentIrql=0;List.NumberOfElements=1;List.Elements[0].Address.QuadPart=0x10000;List.Elements[0].Length=128;
 }
 static void TestCommonBufferVectors(void){
- T70_DPMAIF_WDM_DMA Dma=T70_DPMAIF_WDM_DMA_INITIALIZER;
- T70_DPMAIF_WDM_COMMON_BUFFER_VECTOR Vector=T70_DPMAIF_WDM_COMMON_BUFFER_VECTOR_INITIALIZER;
- T70_DPMAIF_WDM_COMMON_BUFFER_VECTOR Other=T70_DPMAIF_WDM_COMMON_BUFFER_VECTOR_INITIALIZER;
+ MTK_DPMAIF_WDM_DMA Dma=MTK_DPMAIF_WDM_DMA_INITIALIZER;
+ MTK_DPMAIF_WDM_COMMON_BUFFER_VECTOR Vector=MTK_DPMAIF_WDM_COMMON_BUFFER_VECTOR_INITIALIZER;
+ MTK_DPMAIF_WDM_COMMON_BUFFER_VECTOR Other=MTK_DPMAIF_WDM_COMMON_BUFFER_VECTOR_INITIALIZER;
  DEVICE_OBJECT Pdo={0};PVOID Virtual=(PVOID)(uintptr_t)0x55;PHYSICAL_ADDRESS Logical={0x66};
  Reset();
- CHECK(T70DpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);
- CHECK(T70DpmaifWdmAllocateCommonBufferVector(&Dma,4,128,128,&Vector)==STATUS_SUCCESS);
+ CHECK(MtkDpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);
+ CHECK(MtkDpmaifWdmAllocateCommonBufferVector(&Dma,4,128,128,&Vector)==STATUS_SUCCESS);
  CHECK(Vector.Ready&&Vector.Owner==&Dma&&Vector.Vector==&NativeVector&&
        Vector.NumberOfElements==4&&Vector.ElementBytes==128&&Vector.ElementAlignment==128&&
        VectorAllocCalls==1&&VectorElements==4&&VectorElementBytes==128&&Dma.Closing==1);
- CHECK(T70DpmaifWdmDmaRelease(&Dma)==STATUS_DEVICE_BUSY&&AdapterPuts==0);
- CHECK(T70DpmaifWdmGetCommonBufferVectorElement(&Vector,2,&Virtual,&Logical)==STATUS_SUCCESS);
+ CHECK(MtkDpmaifWdmDmaRelease(&Dma)==STATUS_DEVICE_BUSY&&AdapterPuts==0);
+ CHECK(MtkDpmaifWdmGetCommonBufferVectorElement(&Vector,2,&Virtual,&Logical)==STATUS_SUCCESS);
  CHECK(Virtual==VectorMemory[2]&&Logical.QuadPart==0x20100&&VectorGetCalls==1);
  Virtual=(PVOID)(uintptr_t)0x55;Logical.QuadPart=0x66;
- CHECK(T70DpmaifWdmGetCommonBufferVectorElement(&Vector,4,&Virtual,&Logical)==STATUS_INVALID_PARAMETER&&
+ CHECK(MtkDpmaifWdmGetCommonBufferVectorElement(&Vector,4,&Virtual,&Logical)==STATUS_INVALID_PARAMETER&&
        Virtual==(PVOID)(uintptr_t)0x55&&Logical.QuadPart==0x66&&VectorGetCalls==1);
- CHECK(T70DpmaifWdmFreeCommonBufferVector(&Dma,&Other)==STATUS_INVALID_PARAMETER);
+ CHECK(MtkDpmaifWdmFreeCommonBufferVector(&Dma,&Other)==STATUS_INVALID_PARAMETER);
  VectorMode=1;
- CHECK(T70DpmaifWdmGetCommonBufferVectorElement(&Vector,0,&Virtual,&Logical)==STATUS_DEVICE_CONFIGURATION_ERROR&&
+ CHECK(MtkDpmaifWdmGetCommonBufferVectorElement(&Vector,0,&Virtual,&Logical)==STATUS_DEVICE_CONFIGURATION_ERROR&&
        Virtual==(PVOID)(uintptr_t)0x55&&Logical.QuadPart==0x66);
  VectorMode=2;
- CHECK(T70DpmaifWdmGetCommonBufferVectorElement(&Vector,0,&Virtual,&Logical)==STATUS_DEVICE_CONFIGURATION_ERROR&&
+ CHECK(MtkDpmaifWdmGetCommonBufferVectorElement(&Vector,0,&Virtual,&Logical)==STATUS_DEVICE_CONFIGURATION_ERROR&&
        Virtual==(PVOID)(uintptr_t)0x55&&Logical.QuadPart==0x66);
  VectorMode=3;
- CHECK(T70DpmaifWdmGetCommonBufferVectorElement(&Vector,0,&Virtual,&Logical)==STATUS_DEVICE_CONFIGURATION_ERROR&&
+ CHECK(MtkDpmaifWdmGetCommonBufferVectorElement(&Vector,0,&Virtual,&Logical)==STATUS_DEVICE_CONFIGURATION_ERROR&&
        Virtual==(PVOID)(uintptr_t)0x55&&Logical.QuadPart==0x66);
  VectorMode=0;
  {
   VOID (*SavedFree)(PDMA_ADAPTER,PDMA_COMMON_BUFFER_VECTOR)=AdapterOps.FreeCommonBufferVector;
   AdapterOps.FreeCommonBufferVector=NULL;
-  NTSTATUS MissingFree=T70DpmaifWdmFreeCommonBufferVector(&Dma,&Vector);
+  NTSTATUS MissingFree=MtkDpmaifWdmFreeCommonBufferVector(&Dma,&Vector);
   CHECK(MissingFree==STATUS_NOT_SUPPORTED&&Vector.Ready&&Dma.Closing==0x40000001L&&VectorFreeCalls==0);
   AdapterOps.FreeCommonBufferVector=SavedFree;
  }
- CHECK(T70DpmaifWdmFreeCommonBufferVector(&Dma,&Vector)==STATUS_SUCCESS&&
+ CHECK(MtkDpmaifWdmFreeCommonBufferVector(&Dma,&Vector)==STATUS_SUCCESS&&
        !Vector.Ready&&!Vector.Vector&&!Vector.Owner&&Dma.Closing==0x40000000L&&VectorFreeCalls==1);
- CHECK(T70DpmaifWdmFreeCommonBufferVector(&Dma,&Vector)==STATUS_INVALID_PARAMETER&&VectorFreeCalls==1);
- CHECK(T70DpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
+ CHECK(MtkDpmaifWdmFreeCommonBufferVector(&Dma,&Vector)==STATUS_INVALID_PARAMETER&&VectorFreeCalls==1);
+ CHECK(MtkDpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
 
- Reset();Dma=(T70_DPMAIF_WDM_DMA)T70_DPMAIF_WDM_DMA_INITIALIZER;
- CHECK(T70DpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);
+ Reset();Dma=(MTK_DPMAIF_WDM_DMA)MTK_DPMAIF_WDM_DMA_INITIALIZER;
+ CHECK(MtkDpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);
  VectorAllocationStatus=STATUS_INSUFFICIENT_RESOURCES;
- CHECK(T70DpmaifWdmAllocateCommonBufferVector(&Dma,4,128,128,&Vector)==STATUS_INSUFFICIENT_RESOURCES&&
+ CHECK(MtkDpmaifWdmAllocateCommonBufferVector(&Dma,4,128,128,&Vector)==STATUS_INSUFFICIENT_RESOURCES&&
        !Vector.Ready&&!Vector.Vector&&Dma.Closing==0);
  VectorAllocationStatus=STATUS_SUCCESS;VectorReturnNull=TRUE;
- CHECK(T70DpmaifWdmAllocateCommonBufferVector(&Dma,4,128,128,&Vector)==STATUS_INSUFFICIENT_RESOURCES&&
+ CHECK(MtkDpmaifWdmAllocateCommonBufferVector(&Dma,4,128,128,&Vector)==STATUS_INSUFFICIENT_RESOURCES&&
        !Vector.Ready&&!Vector.Vector&&Dma.Closing==0);
  VectorReturnNull=FALSE;
- CHECK(T70DpmaifWdmAllocateCommonBufferVector(&Dma,0,128,128,&Vector)==STATUS_INVALID_PARAMETER&&VectorAllocCalls==2);
- CHECK(T70DpmaifWdmAllocateCommonBufferVector(&Dma,4,128,3,&Vector)==STATUS_INVALID_PARAMETER&&VectorAllocCalls==2);
+ CHECK(MtkDpmaifWdmAllocateCommonBufferVector(&Dma,0,128,128,&Vector)==STATUS_INVALID_PARAMETER&&VectorAllocCalls==2);
+ CHECK(MtkDpmaifWdmAllocateCommonBufferVector(&Dma,4,128,3,&Vector)==STATUS_INVALID_PARAMETER&&VectorAllocCalls==2);
  {
   NTSTATUS (*SavedAllocate)(PDMA_ADAPTER,PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,ULONG,ULONG,ULONG,ULONG,ULONG,PDMA_COMMON_BUFFER_VECTOR*)=AdapterOps.AllocateCommonBufferVector;
   AdapterOps.AllocateCommonBufferVector=NULL;
-  CHECK(T70DpmaifWdmAllocateCommonBufferVector(&Dma,4,128,128,&Vector)==STATUS_NOT_SUPPORTED&&Dma.Closing==0);
+  CHECK(MtkDpmaifWdmAllocateCommonBufferVector(&Dma,4,128,128,&Vector)==STATUS_NOT_SUPPORTED&&Dma.Closing==0);
   AdapterOps.AllocateCommonBufferVector=SavedAllocate;
  }
- CHECK(T70DpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
+ CHECK(MtkDpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
 }
 
 int main(void){
- T70_DPMAIF_WDM_DMA Dma=T70_DPMAIF_WDM_DMA_INITIALIZER;
- T70_DPMAIF_WDM_MAPPING Mapping=T70_DPMAIF_WDM_MAPPING_INITIALIZER;
+ MTK_DPMAIF_WDM_DMA Dma=MTK_DPMAIF_WDM_DMA_INITIALIZER;
+ MTK_DPMAIF_WDM_MAPPING Mapping=MTK_DPMAIF_WDM_MAPPING_INITIALIZER;
  DEVICE_OBJECT Pdo={0},Target={0};MDL Mdl={(PVOID)0x20000,128};IRP Irp={0};
- Reset();ExpectedUserContext=&Mapping;CHECK(T70DpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS&&Dma.Ready&&Dma.MapRegisterCount==7);
- CHECK(T70DpmaifWdmMappingInitialize(&Mapping)==STATUS_SUCCESS);
- CHECK(T70DpmaifWdmGetScatterGatherList(&Dma,&Target,&Mdl,Mdl.Address,Mdl.Bytes,Completion,ExpectedUserContext,TRUE,&Mapping)==STATUS_SUCCESS);
+ Reset();ExpectedUserContext=&Mapping;CHECK(MtkDpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS&&Dma.Ready&&Dma.MapRegisterCount==7);
+ CHECK(MtkDpmaifWdmMappingInitialize(&Mapping)==STATUS_SUCCESS);
+ CHECK(MtkDpmaifWdmGetScatterGatherList(&Dma,&Target,&Mdl,Mdl.Address,Mdl.Bytes,Completion,ExpectedUserContext,TRUE,&Mapping)==STATUS_SUCCESS);
  CHECK(MapCalls==1&&Dma.Closing==1&&CompletionCalls==0);
- CHECK(T70DpmaifWdmDmaRelease(&Dma)==STATUS_DEVICE_BUSY&&AdapterPuts==0);
- CHECK(T70DpmaifWdmDmaRelease(&Dma)==STATUS_DEVICE_BUSY&&AdapterPuts==0);
+ CHECK(MtkDpmaifWdmDmaRelease(&Dma)==STATUS_DEVICE_BUSY&&AdapterPuts==0);
+ CHECK(MtkDpmaifWdmDmaRelease(&Dma)==STATUS_DEVICE_BUSY&&AdapterPuts==0);
  SavedCompletion(&Pdo,&Irp,&List,SavedContext);
- CHECK(CompletionCalls==1&&Mapping.State==T70DpmaifMappingReady);
- CHECK(T70DpmaifWdmPutScatterGatherList(&Mapping)==STATUS_SUCCESS&&PutCalls==1&&PutIrql==DISPATCH_LEVEL&&CurrentIrql==0);
- CHECK(T70DpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1&&!Dma.Ready);
- CHECK(T70DpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
+ CHECK(CompletionCalls==1&&Mapping.State==MtkDpmaifMappingReady);
+ CHECK(MtkDpmaifWdmPutScatterGatherList(&Mapping)==STATUS_SUCCESS&&PutCalls==1&&PutIrql==DISPATCH_LEVEL&&CurrentIrql==0);
+ CHECK(MtkDpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1&&!Dma.Ready);
+ CHECK(MtkDpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
 
- Reset();Dma=(T70_DPMAIF_WDM_DMA)T70_DPMAIF_WDM_DMA_INITIALIZER;Mapping=(T70_DPMAIF_WDM_MAPPING)T70_DPMAIF_WDM_MAPPING_INITIALIZER;
- ExpectedUserContext=&Mapping;CHECK(T70DpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);
- CHECK(T70DpmaifWdmMappingInitialize(&Mapping)==STATUS_SUCCESS);
- CHECK(T70DpmaifWdmGetScatterGatherList(&Dma,&Target,&Mdl,Mdl.Address,Mdl.Bytes,Completion,ExpectedUserContext,TRUE,&Mapping)==STATUS_SUCCESS);
+ Reset();Dma=(MTK_DPMAIF_WDM_DMA)MTK_DPMAIF_WDM_DMA_INITIALIZER;Mapping=(MTK_DPMAIF_WDM_MAPPING)MTK_DPMAIF_WDM_MAPPING_INITIALIZER;
+ ExpectedUserContext=&Mapping;CHECK(MtkDpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);
+ CHECK(MtkDpmaifWdmMappingInitialize(&Mapping)==STATUS_SUCCESS);
+ CHECK(MtkDpmaifWdmGetScatterGatherList(&Dma,&Target,&Mdl,Mdl.Address,Mdl.Bytes,Completion,ExpectedUserContext,TRUE,&Mapping)==STATUS_SUCCESS);
  SavedCompletion(&Pdo,&Irp,NULL,SavedContext);
- CHECK(NullCompletions==1&&Mapping.State==T70DpmaifMappingFailed&&Dma.Closing==0);
- CHECK(T70DpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
+ CHECK(NullCompletions==1&&Mapping.State==MtkDpmaifMappingFailed&&Dma.Closing==0);
+ CHECK(MtkDpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
 
- Reset();Dma=(T70_DPMAIF_WDM_DMA)T70_DPMAIF_WDM_DMA_INITIALIZER;Mapping=(T70_DPMAIF_WDM_MAPPING)T70_DPMAIF_WDM_MAPPING_INITIALIZER;
- ExpectedUserContext=&Mapping;CHECK(T70DpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);
- CHECK(T70DpmaifWdmMappingInitialize(&Mapping)==STATUS_SUCCESS);
- CHECK(T70DpmaifWdmGetScatterGatherList(&Dma,&Target,&Mdl,Mdl.Address,Mdl.Bytes,NULL,ExpectedUserContext,TRUE,&Mapping)==STATUS_INVALID_PARAMETER);
- CHECK(T70DpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
+ Reset();Dma=(MTK_DPMAIF_WDM_DMA)MTK_DPMAIF_WDM_DMA_INITIALIZER;Mapping=(MTK_DPMAIF_WDM_MAPPING)MTK_DPMAIF_WDM_MAPPING_INITIALIZER;
+ ExpectedUserContext=&Mapping;CHECK(MtkDpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);
+ CHECK(MtkDpmaifWdmMappingInitialize(&Mapping)==STATUS_SUCCESS);
+ CHECK(MtkDpmaifWdmGetScatterGatherList(&Dma,&Target,&Mdl,Mdl.Address,Mdl.Bytes,NULL,ExpectedUserContext,TRUE,&Mapping)==STATUS_INVALID_PARAMETER);
+ CHECK(MtkDpmaifWdmDmaRelease(&Dma)==STATUS_SUCCESS&&AdapterPuts==1);
 
- Reset();Dma=(T70_DPMAIF_WDM_DMA)T70_DPMAIF_WDM_DMA_INITIALIZER;DmaWidth=35U;
- CHECK(T70DpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_NOT_SUPPORTED&&AdapterPuts==1&&!Dma.Ready);
+ Reset();Dma=(MTK_DPMAIF_WDM_DMA)MTK_DPMAIF_WDM_DMA_INITIALIZER;DmaWidth=35U;
+ CHECK(MtkDpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_NOT_SUPPORTED&&AdapterPuts==1&&!Dma.Ready);
  TestCommonBufferVectors();
- Reset();Dma=(T70_DPMAIF_WDM_DMA)T70_DPMAIF_WDM_DMA_INITIALIZER;
- CHECK(T70DpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);DmaForRelease=&Dma;
+ Reset();Dma=(MTK_DPMAIF_WDM_DMA)MTK_DPMAIF_WDM_DMA_INITIALIZER;
+ CHECK(MtkDpmaifWdmDmaInitialize(&Dma,&Pdo,65536)==STATUS_SUCCESS);DmaForRelease=&Dma;
  pthread_t Threads[2];
  for(uintptr_t I=0;I<2;I++)CHECK(pthread_create(&Threads[I],NULL,ReleaseWorker,(void *)I)==0);
  while(__atomic_load_n(&ReleaseReady,__ATOMIC_SEQ_CST)<2)sched_yield();

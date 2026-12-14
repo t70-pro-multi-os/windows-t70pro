@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WDF_HANDLES_H
-#define T70_WDF_HANDLES_H
+#ifndef MTK_WDF_HANDLES_H
+#define MTK_WDF_HANDLES_H
 #include <ntddk.h>
 /* Framework types for headers shared by C and C++ translation units.
  *

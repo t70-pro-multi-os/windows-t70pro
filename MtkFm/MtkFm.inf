@@ -1,0 +1,64 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+; Class System: the receiver is a tuner the FM app controls through the
+; private GUID_DEVINTERFACE_MTK_FM_RADIO interface. It has no audio endpoint
+; of its own (the audio reaches the AFE over I2S and MtkAudio owns the
+; endpoint), so neither MEDIA nor AudioEndpoint fits.
+;
+; The four firmware files come from the stock vendor partition and are added
+; by stage-fm-package.py, which checks their SHA-256; this INF is not
+; installable without them.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=12/12/2026,0.1.0.2
+CatalogFile=MtkFm.cat
+PnpLockdown=1
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+; Child PDO of the CONN owner (MtkConn), STP channel 1.
+%Description%=Install,MTK\MT6789_FM
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+MtkFm.dll=1
+mt6631_fm_v1_patch.bin=1
+mt6631_fm_v1_coeff.bin=1
+mt6635_fm_v1_patch.bin=1
+mt6635_fm_v1_coeff.bin=1
+[DriverCopy]
+MtkFm.dll
+mt6631_fm_v1_patch.bin
+mt6631_fm_v1_coeff.bin
+mt6635_fm_v1_patch.bin
+mt6635_fm_v1_coeff.bin
+[Install.NT]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT
+CopyFiles=DriverCopy
+[Install.NT.HW]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.HW
+AddReg=DeviceSecurity
+[DeviceSecurity]
+; SYSTEM full access; administrators and interactive users read and write,
+; so the FM app opens the interface without elevation.
+HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)"
+[Install.NT.Services]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.Services
+[Install.NT.Wdf]
+UmdfService=MtkFm,Umdf
+UmdfServiceOrder=MtkFm
+[Umdf]
+UmdfLibraryVersion=2.33
+ServiceBinary=%13%\MtkFm.dll
+[Strings]
+Provider="MT6789 Port Project"
+Description="MT6789 FM radio receiver"
+Disk="MT6789 ARM64 FM radio driver"

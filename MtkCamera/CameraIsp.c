@@ -1,0 +1,566 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "CameraIsp.h"
+
+#include <stddef.h>
+
+/* sRGB transfer, 12-bit linear knot -> 8-bit. Knots chosen offline so that
+ * linear interpolation stays within one level of round(255 * srgb(x / 4095))
+ * (checked by CameraIspTest). */
+static const uint16_t GammaKnotX[] = {
+    0, 21, 40, 76, 113, 158, 225, 291, 357, 442, 526, 619, 734, 846, 936,
+    1081, 1238, 1428, 1612, 1833, 2045, 2272, 2458, 2624, 2854, 3128, 3417,
+    3686, 3931, 4095};
+static const uint8_t GammaKnotY[] = {
+    0, 16, 25, 37, 46, 55, 66, 75, 83, 92, 100, 108, 117, 125, 131,
+    140, 149, 159, 168, 178, 187, 196, 203, 209, 217, 226, 235,
+    243, 250, 255};
+
+typedef struct {
+    int32_t Y[3], Cb[3], Cr[3];
+} YUV_COEFFICIENTS;
+
+/* Limited-range Q8 coefficients (Y 16..235, CbCr 16..240). */
+static const YUV_COEFFICIENTS Bt601 = {{66, 129, 25}, {-38, -74, 112}, {112, -94, -18}};
+static const YUV_COEFFICIENTS Bt709 = {{47, 157, 16}, {-26, -86, 112}, {112, -102, -10}};
+
+static uint32_t Clamp32(int64_t Value, uint32_t Maximum)
+{
+    if (Value < 0) return 0;
+    if (Value > (int64_t)Maximum) return Maximum;
+    return (uint32_t)Value;
+}
+
+static uint8_t ClampByte(int32_t Value)
+{
+    return (uint8_t)(Value < 0 ? 0 : Value > 255 ? 255 : Value);
+}
+
+uint32_t MtkIspRawRowBytes(MTK_ISP_RAW_LAYOUT Layout, uint32_t Width)
+{
+    if (!Width || Width > MTK_ISP_MAX_SOURCE_WIDTH) return 0;
+    switch (Layout) {
+    case MtkIspRawMipi10: return ((Width + 3u) / 4u) * 5u;
+    case MtkIspRawPacked10: return (Width * 10u + 7u) / 8u;
+    case MtkIspRaw16: return Width * 2u;
+    default: return 0;
+    }
+}
+
+MTK_ISP_STATUS MtkIspOutputBytes(MTK_ISP_PIXEL_FORMAT Format, uint32_t Width, uint32_t Height,
+    uint32_t *Plane0Bytes, uint32_t *Plane1Bytes)
+{
+    if (!Plane0Bytes || !Plane1Bytes || !Width || !Height || (Width & 1u) || (Height & 1u) ||
+        Width > MTK_ISP_MAX_OUTPUT_WIDTH || Height > MTK_ISP_MAX_OUTPUT_HEIGHT)
+        return MtkIspInvalid;
+    if (Format == MtkIspNv12) {
+        *Plane0Bytes = Width * Height;
+        *Plane1Bytes = Width * Height / 2u;
+    } else if (Format == MtkIspYuy2) {
+        *Plane0Bytes = Width * Height * 2u;
+        *Plane1Bytes = 0;
+    } else {
+        return MtkIspInvalid;
+    }
+    return MtkIspOk;
+}
+
+static int RawFrameValid(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw)
+{
+    const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
+    uint32_t RowBytes = MtkIspRawRowBytes(Raw->Layout, Raw->Width);
+    if (!Raw->Data || !RowBytes || Raw->Stride < RowBytes || !Raw->Height ||
+        Raw->Height > MTK_ISP_MAX_SOURCE_HEIGHT || (Raw->Order & ~3u))
+        return 0;
+    if (G->CropX + G->CropWidth > Raw->Width || G->CropY + G->CropHeight > Raw->Height)
+        return 0;
+    /* Every row up to the last one is fully addressable. */
+    if ((uint64_t)Raw->Stride * (Raw->Height - 1u) + RowBytes > Raw->Bytes) return 0;
+    return 1;
+}
+
+static uint32_t ReadSample(const MTK_ISP_RAW_FRAME *Raw, uint32_t X, uint32_t Y)
+{
+    const uint8_t *Row = Raw->Data + (size_t)Raw->Stride * Y;
+    uint32_t Value;
+    switch (Raw->Layout) {
+    case MtkIspRawMipi10: {
+        const uint8_t *Group = Row + (X >> 2) * 5u;
+        uint32_t Lane = X & 3u;
+        Value = ((uint32_t)Group[Lane] << 2) | ((Group[4] >> (Lane * 2u)) & 3u);
+        break;
+    }
+    case MtkIspRawPacked10: {
+        uint32_t Bit = X * 10u;
+        const uint8_t *Byte = Row + (Bit >> 3);
+        Value = (((uint32_t)Byte[0] | ((uint32_t)Byte[1] << 8)) >> (Bit & 7u)) & 0x3ffu;
+        break;
+    }
+    default:
+        Value = ((uint32_t)Row[X * 2u] | ((uint32_t)Row[X * 2u + 1u] << 8)) & 0x3ffu;
+        break;
+    }
+    return Value;
+}
+
+/* Unpack Count samples of row Y starting at column X0 into Line. */
+static void UnpackRow(const MTK_ISP_RAW_FRAME *Raw, uint32_t X0, uint32_t Y, uint32_t Count,
+    uint16_t *Line)
+{
+    const uint8_t *Row = Raw->Data + (size_t)Raw->Stride * Y;
+    uint32_t I = 0;
+    if (Raw->Layout == MtkIspRawMipi10) {
+        /* Head up to a group boundary, then whole groups, then the tail. */
+        while (I < Count && ((X0 + I) & 3u)) { Line[I] = (uint16_t)ReadSample(Raw, X0 + I, Y); ++I; }
+        while (I + 4u <= Count) {
+            const uint8_t *G = Row + ((X0 + I) >> 2) * 5u;
+            uint32_t Low = G[4];
+            Line[I] = (uint16_t)(((uint32_t)G[0] << 2) | (Low & 3u));
+            Line[I + 1u] = (uint16_t)(((uint32_t)G[1] << 2) | ((Low >> 2) & 3u));
+            Line[I + 2u] = (uint16_t)(((uint32_t)G[2] << 2) | ((Low >> 4) & 3u));
+            Line[I + 3u] = (uint16_t)(((uint32_t)G[3] << 2) | (Low >> 6));
+            I += 4u;
+        }
+    } else if (Raw->Layout == MtkIspRaw16) {
+        for (; I < Count; ++I) {
+            const uint8_t *P = Row + (size_t)(X0 + I) * 2u;
+            Line[I] = (uint16_t)(((uint32_t)P[0] | ((uint32_t)P[1] << 8)) & 0x3ffu);
+        }
+    }
+    for (; I < Count; ++I) Line[I] = (uint16_t)ReadSample(Raw, X0 + I, Y);
+}
+
+/* Bayer channel of a pixel: 0 R, 1 G on an R row, 2 G on a B row, 3 B. */
+static uint32_t Channel(MTK_ISP_BAYER Order, uint32_t X, uint32_t Y)
+{
+    static const uint8_t Map[4][4] = {
+        /* (x&1) | (y&1)<<1 -> channel */
+        {0, 1, 2, 3}, /* RGGB */
+        {1, 0, 3, 2}, /* GRBG */
+        {2, 3, 0, 1}, /* GBRG */
+        {3, 2, 1, 0}, /* BGGR */
+    };
+    return Map[Order][(X & 1u) | ((Y & 1u) << 1)];
+}
+
+static void BuildGamma(uint8_t *Gamma)
+{
+    uint32_t Knot = 0;
+    for (uint32_t X = 0; X <= MTK_ISP_LINEAR_MAX; ++X) {
+        while (X > GammaKnotX[Knot + 1u]) ++Knot;
+        uint32_t X0 = GammaKnotX[Knot], X1 = GammaKnotX[Knot + 1u];
+        uint32_t Y0 = GammaKnotY[Knot], Y1 = GammaKnotY[Knot + 1u];
+        Gamma[X] = (uint8_t)(Y0 + ((Y1 - Y0) * (X - X0) + (X1 - X0) / 2u) / (X1 - X0));
+    }
+}
+
+static MTK_ISP_STATUS BuildMatrix(MTK_ISP_PLAN *Plan, const MTK_ISP_COLOUR *Colour)
+{
+    const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
+    uint32_t Range = (uint32_t)G->WhiteLevel - G->BlackLevel;
+    const uint16_t Gain[3] = {Colour->GainR, Colour->GainG, Colour->GainB};
+    if (!Colour->GainR || !Colour->GainG || !Colour->GainB || !Colour->DigitalGain ||
+        Colour->GainR > 4096u || Colour->GainG > 4096u || Colour->GainB > 4096u ||
+        Colour->DigitalGain > 4096u)
+        return MtkIspInvalid;
+    for (uint32_t I = 0; I < 9u; ++I) {
+        if (Colour->Ccm[I] < -4096 || Colour->Ccm[I] > 4096) return MtkIspInvalid;
+        /* Ccm Q10 * gain Q8 * digital gain Q8 * 4095 / Range -> Q12 */
+        int64_t Numerator = (int64_t)Colour->Ccm[I] * Gain[I % 3u] * Colour->DigitalGain *
+            (int64_t)MTK_ISP_LINEAR_MAX * 4096;
+        int64_t Denominator = (int64_t)1024 * 256 * 256 * Range;
+        int64_t Value = Numerator >= 0 ? (Numerator + Denominator / 2) / Denominator
+                                       : -((-Numerator + Denominator / 2) / Denominator);
+        Plan->Matrix[I] = (int32_t)Value;
+    }
+    return MtkIspOk;
+}
+
+MTK_ISP_STATUS MtkIspSetColour(MTK_ISP_PLAN *Plan, const MTK_ISP_COLOUR *Colour)
+{
+    if (!Plan || !Colour || !Plan->SourceColumns) return MtkIspInvalid;
+    int32_t Saved[9];
+    for (uint32_t I = 0; I < 9u; ++I) Saved[I] = Plan->Matrix[I];
+    MTK_ISP_STATUS Status = BuildMatrix(Plan, Colour);
+    if (Status != MtkIspOk)
+        for (uint32_t I = 0; I < 9u; ++I) Plan->Matrix[I] = Saved[I];
+    return Status;
+}
+
+MTK_ISP_STATUS MtkIspPlan(MTK_ISP_PLAN *Plan, const MTK_ISP_GEOMETRY *Geometry,
+    const MTK_ISP_COLOUR *Colour, uint32_t RawWidth, uint32_t RawHeight)
+{
+    if (!Plan || !Geometry || !Colour) return MtkIspInvalid;
+    const MTK_ISP_GEOMETRY *G = Geometry;
+    if (!RawWidth || !RawHeight || RawWidth > MTK_ISP_MAX_SOURCE_WIDTH ||
+        RawHeight > MTK_ISP_MAX_SOURCE_HEIGHT ||
+        ((G->CropX | G->CropY | G->CropWidth | G->CropHeight) & 1u) ||
+        G->CropWidth < 4u || G->CropHeight < 4u ||
+        G->CropX > RawWidth || G->CropWidth > RawWidth - G->CropX ||
+        G->CropY > RawHeight || G->CropHeight > RawHeight - G->CropY ||
+        !G->OutputWidth || !G->OutputHeight || ((G->OutputWidth | G->OutputHeight) & 1u) ||
+        G->OutputWidth > MTK_ISP_MAX_OUTPUT_WIDTH || G->OutputHeight > MTK_ISP_MAX_OUTPUT_HEIGHT ||
+        (G->Format != MtkIspNv12 && G->Format != MtkIspYuy2) || G->Bt709 > 1u ||
+        G->WhiteLevel > 1023u || G->BlackLevel >= G->WhiteLevel ||
+        (uint32_t)G->WhiteLevel - G->BlackLevel < 64u)
+        return MtkIspInvalid;
+
+    Plan->SourceColumns = 0;
+    Plan->Geometry = *G;
+    uint32_t Quads = G->CropWidth / 2u, QuadRows = G->CropHeight / 2u;
+    Plan->Binned = Quads >= G->OutputWidth && QuadRows >= G->OutputHeight;
+    Plan->SourceColumns = Plan->Binned ? Quads : G->CropWidth;
+    Plan->SourceRows = Plan->Binned ? QuadRows : G->CropHeight;
+    if (BuildMatrix(Plan, Colour) != MtkIspOk) {
+        Plan->SourceColumns = 0;
+        return MtkIspInvalid;
+    }
+    BuildGamma(Plan->Gamma);
+    for (uint32_t X = 0; X < G->OutputWidth; ++X) {
+        if (Plan->Binned) {
+            uint32_t Start = (uint32_t)((uint64_t)X * Quads / G->OutputWidth);
+            uint32_t End = (uint32_t)((uint64_t)(X + 1u) * Quads / G->OutputWidth);
+            Plan->ColumnStart[X] = (uint16_t)Start;
+            Plan->ColumnCount[X] = (uint16_t)(End - Start);
+        } else {
+            /* Centre of the output pixel in source pixels. */
+            Plan->ColumnStart[X] = (uint16_t)(((uint64_t)(2u * X + 1u) * G->CropWidth) /
+                                              (2u * G->OutputWidth));
+            Plan->ColumnCount[X] = 1;
+        }
+    }
+    return MtkIspOk;
+}
+
+static void Transform(const MTK_ISP_PLAN *Plan, uint32_t R, uint32_t G, uint32_t B, uint8_t *Rgb)
+{
+    const int32_t *M = Plan->Matrix;
+    int64_t Rl = ((int64_t)M[0] * R + (int64_t)M[1] * G + (int64_t)M[2] * B + 2048) >> 12;
+    int64_t Gl = ((int64_t)M[3] * R + (int64_t)M[4] * G + (int64_t)M[5] * B + 2048) >> 12;
+    int64_t Bl = ((int64_t)M[6] * R + (int64_t)M[7] * G + (int64_t)M[8] * B + 2048) >> 12;
+    Rgb[0] = Plan->Gamma[Clamp32(Rl, MTK_ISP_LINEAR_MAX)];
+    Rgb[1] = Plan->Gamma[Clamp32(Gl, MTK_ISP_LINEAR_MAX)];
+    Rgb[2] = Plan->Gamma[Clamp32(Bl, MTK_ISP_LINEAR_MAX)];
+}
+
+static uint32_t Black(uint32_t Value, uint32_t Level)
+{
+    return Value > Level ? Value - Level : 0;
+}
+
+/* One output row of 8-bit RGB from the quad box mean. */
+static void BinnedRow(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw, uint32_t OutputRow,
+    MTK_ISP_SCRATCH *S, uint8_t *Rgb)
+{
+    const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
+    uint32_t Quads = Plan->SourceColumns;
+    uint32_t Y0 = (uint32_t)((uint64_t)OutputRow * Plan->SourceRows / G->OutputHeight);
+    uint32_t Y1 = (uint32_t)((uint64_t)(OutputRow + 1u) * Plan->SourceRows / G->OutputHeight);
+    uint32_t Level = G->BlackLevel;
+    /* Top-left colour of the crop; X/Y offsets are even so the phase holds. */
+    MTK_ISP_BAYER Order = Raw->Order;
+    for (uint32_t Q = 0; Q < Quads; ++Q) S->Sum[0][Q] = S->Sum[1][Q] = S->Sum[2][Q] = 0;
+    for (uint32_t Qy = Y0; Qy < Y1; ++Qy) {
+        uint32_t Y = G->CropY + 2u * Qy;
+        UnpackRow(Raw, G->CropX, Y, G->CropWidth, S->Line[0]);
+        UnpackRow(Raw, G->CropX, Y + 1u, G->CropWidth, S->Line[1]);
+        for (uint32_t Q = 0; Q < Quads; ++Q) {
+            uint32_t Px[4] = {
+                Black(S->Line[0][2u * Q], Level), Black(S->Line[0][2u * Q + 1u], Level),
+                Black(S->Line[1][2u * Q], Level), Black(S->Line[1][2u * Q + 1u], Level)};
+            uint32_t R = 0, Gs = 0, B = 0;
+            for (uint32_t K = 0; K < 4u; ++K) {
+                uint32_t C = Channel(Order, K & 1u, K >> 1);
+                if (C == 0) R = Px[K];
+                else if (C == 3) B = Px[K];
+                else Gs += Px[K];
+            }
+            S->Sum[0][Q] += R;
+            S->Sum[1][Q] += Gs;
+            S->Sum[2][Q] += B;
+        }
+    }
+    uint32_t Rows = Y1 - Y0;
+    for (uint32_t X = 0; X < G->OutputWidth; ++X) {
+        uint32_t Start = Plan->ColumnStart[X], Count = Plan->ColumnCount[X];
+        uint32_t R = 0, Gs = 0, B = 0;
+        for (uint32_t Q = Start; Q < Start + Count; ++Q) {
+            R += S->Sum[0][Q];
+            Gs += S->Sum[1][Q];
+            B += S->Sum[2][Q];
+        }
+        uint32_t N = Count * Rows;
+        Transform(Plan, (R + N / 2u) / N, (Gs + N) / (2u * N), (B + N / 2u) / N, Rgb + 3u * X);
+    }
+}
+
+/* One output row of 8-bit RGB from the bilinear demosaic. */
+static void DemosaicRow(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw, uint32_t OutputRow,
+    MTK_ISP_SCRATCH *S, uint8_t *Rgb)
+{
+    const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
+    uint32_t W = G->CropWidth, H = G->CropHeight, Level = G->BlackLevel;
+    uint32_t Sy = (uint32_t)(((uint64_t)(2u * OutputRow + 1u) * H) / (2u * G->OutputHeight));
+    /* Reflect across the edge: keeps the Bayer phase of the missing row. */
+    uint32_t Up = Sy ? Sy - 1u : Sy + 1u, Down = Sy + 1u < H ? Sy + 1u : Sy - 1u;
+    UnpackRow(Raw, G->CropX, G->CropY + Up, W, S->Line[0]);
+    UnpackRow(Raw, G->CropX, G->CropY + Sy, W, S->Line[1]);
+    UnpackRow(Raw, G->CropX, G->CropY + Down, W, S->Line[2]);
+    const uint16_t *A = S->Line[0], *C = S->Line[1], *D = S->Line[2];
+    for (uint32_t X = 0; X < G->OutputWidth; ++X) {
+        uint32_t Sx = Plan->ColumnStart[X];
+        uint32_t L = Sx ? Sx - 1u : Sx + 1u, Rt = Sx + 1u < W ? Sx + 1u : Sx - 1u;
+        uint32_t Centre = Black(C[Sx], Level);
+        uint32_t Cross = (Black(A[Sx], Level) + Black(D[Sx], Level) +
+                          Black(C[L], Level) + Black(C[Rt], Level) + 2u) / 4u;
+        uint32_t Diagonal = (Black(A[L], Level) + Black(A[Rt], Level) +
+                             Black(D[L], Level) + Black(D[Rt], Level) + 2u) / 4u;
+        uint32_t Horizontal = (Black(C[L], Level) + Black(C[Rt], Level) + 1u) / 2u;
+        uint32_t Vertical = (Black(A[Sx], Level) + Black(D[Sx], Level) + 1u) / 2u;
+        uint32_t R, Gv, B;
+        switch (Channel(Raw->Order, Sx, Sy)) {
+        case 0: R = Centre; Gv = Cross; B = Diagonal; break;
+        case 3: B = Centre; Gv = Cross; R = Diagonal; break;
+        case 1: Gv = Centre; R = Horizontal; B = Vertical; break;
+        default: Gv = Centre; B = Horizontal; R = Vertical; break;
+        }
+        Transform(Plan, R, Gv, B, Rgb + 3u * X);
+    }
+}
+
+static void OutputRow(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw, uint32_t Row,
+    MTK_ISP_SCRATCH *S, uint8_t *Rgb)
+{
+    if (Plan->Binned) BinnedRow(Plan, Raw, Row, S, Rgb);
+    else DemosaicRow(Plan, Raw, Row, S, Rgb);
+}
+
+static uint8_t Luma(const YUV_COEFFICIENTS *K, const uint8_t *P)
+{
+    return ClampByte(16 + ((K->Y[0] * P[0] + K->Y[1] * P[1] + K->Y[2] * P[2] + 128) >> 8));
+}
+
+static void Chroma(const YUV_COEFFICIENTS *K, int32_t R, int32_t G, int32_t B, uint8_t *Cb, uint8_t *Cr)
+{
+    /* R, G, B are sums of four samples (Q2). */
+    *Cb = ClampByte(128 + ((K->Cb[0] * R + K->Cb[1] * G + K->Cb[2] * B + 512) >> 10));
+    *Cr = ClampByte(128 + ((K->Cr[0] * R + K->Cr[1] * G + K->Cr[2] * B + 512) >> 10));
+}
+
+MTK_ISP_STATUS MtkIspConvert(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw,
+    const MTK_ISP_OUTPUT *Output, uint32_t FirstRow, uint32_t Rows, MTK_ISP_SCRATCH *Scratch)
+{
+    if (!Plan || !Raw || !Output || !Scratch || !Plan->SourceColumns) return MtkIspInvalid;
+    const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
+    if ((FirstRow | Rows) & 1u || FirstRow > G->OutputHeight || Rows > G->OutputHeight - FirstRow ||
+        !RawFrameValid(Plan, Raw) || !Output->Plane0)
+        return MtkIspInvalid;
+    uint32_t W = G->OutputWidth, H = G->OutputHeight;
+    if (G->Format == MtkIspNv12) {
+        if (!Output->Plane1 || Output->Stride0 < W || Output->Stride1 < W ||
+            (uint64_t)Output->Stride0 * (H - 1u) + W > Output->Bytes0 ||
+            (uint64_t)Output->Stride1 * (H / 2u - 1u) + W > Output->Bytes1)
+            return MtkIspInvalid;
+    } else if (Output->Stride0 < 2u * W || (uint64_t)Output->Stride0 * (H - 1u) + 2u * W > Output->Bytes0) {
+        return MtkIspInvalid;
+    }
+    const YUV_COEFFICIENTS *K = G->Bt709 ? &Bt709 : &Bt601;
+    for (uint32_t Y = FirstRow; Y < FirstRow + Rows; Y += 2u) {
+        uint8_t *Top = Scratch->Rgb[0], *Bottom = Scratch->Rgb[1];
+        OutputRow(Plan, Raw, Y, Scratch, Top);
+        OutputRow(Plan, Raw, Y + 1u, Scratch, Bottom);
+        if (G->Format == MtkIspNv12) {
+            uint8_t *L0 = Output->Plane0 + (size_t)Output->Stride0 * Y;
+            uint8_t *L1 = L0 + Output->Stride0;
+            uint8_t *Uv = Output->Plane1 + (size_t)Output->Stride1 * (Y / 2u);
+            for (uint32_t X = 0; X < W; X += 2u) {
+                const uint8_t *P = Top + 3u * X, *Q = Bottom + 3u * X;
+                L0[X] = Luma(K, P);
+                L0[X + 1u] = Luma(K, P + 3);
+                L1[X] = Luma(K, Q);
+                L1[X + 1u] = Luma(K, Q + 3);
+                Chroma(K, P[0] + P[3] + Q[0] + Q[3], P[1] + P[4] + Q[1] + Q[4],
+                       P[2] + P[5] + Q[2] + Q[5], &Uv[X], &Uv[X + 1u]);
+            }
+        } else {
+            for (uint32_t Half = 0; Half < 2u; ++Half) {
+                const uint8_t *Rgb = Half ? Bottom : Top;
+                uint8_t *Line = Output->Plane0 + (size_t)Output->Stride0 * (Y + Half);
+                for (uint32_t X = 0; X < W; X += 2u) {
+                    const uint8_t *P = Rgb + 3u * X;
+                    Line[2u * X] = Luma(K, P);
+                    Line[2u * X + 2u] = Luma(K, P + 3);
+                    Chroma(K, 2 * (P[0] + P[3]), 2 * (P[1] + P[4]), 2 * (P[2] + P[5]),
+                           &Line[2u * X + 1u], &Line[2u * X + 3u]);
+                }
+            }
+        }
+    }
+    return MtkIspOk;
+}
+
+static uint32_t IntegerRoot(uint32_t Value)
+{
+    uint32_t Root = 0, Bit = 1u << 30;
+    while (Bit > Value) Bit >>= 2;
+    while (Bit) {
+        if (Value >= Root + Bit) { Value -= Root + Bit; Root = (Root >> 1) + Bit; }
+        else Root >>= 1;
+        Bit >>= 2;
+    }
+    return Root;
+}
+
+MTK_ISP_STATUS MtkIspStatistics(const MTK_ISP_PLAN *Plan, const MTK_ISP_RAW_FRAME *Raw,
+    uint32_t Budget, MTK_ISP_STATS *Stats)
+{
+    if (!Plan || !Raw || !Stats || !Plan->SourceColumns || !Budget || !RawFrameValid(Plan, Raw))
+        return MtkIspInvalid;
+    const MTK_ISP_GEOMETRY *G = &Plan->Geometry;
+    MTK_ISP_STATS Out = {0};
+    uint32_t Quads = G->CropWidth / 2u, QuadRows = G->CropHeight / 2u;
+    uint32_t Step = IntegerRoot(Quads * QuadRows / Budget);
+    if (!Step) Step = 1;
+    uint32_t Range = (uint32_t)G->WhiteLevel - G->BlackLevel;
+    for (uint32_t Qy = Step / 2u; Qy < QuadRows; Qy += Step) {
+        uint32_t Y = G->CropY + 2u * Qy;
+        int CentreY = Qy >= QuadRows / 4u && Qy < QuadRows - QuadRows / 4u;
+        for (uint32_t Qx = Step / 2u; Qx < Quads; Qx += Step) {
+            uint32_t X = G->CropX + 2u * Qx;
+            uint32_t R = 0, Gs = 0, B = 0, Clip = 0;
+            for (uint32_t K = 0; K < 4u; ++K) {
+                uint32_t Value = ReadSample(Raw, X + (K & 1u), Y + (K >> 1));
+                if (Value >= G->WhiteLevel) Clip = 1;
+                Value = Black(Value, G->BlackLevel);
+                if (Value > Range) Value = Range;
+                uint32_t C = Channel(Raw->Order, K & 1u, K >> 1);
+                if (C == 0) R = Value;
+                else if (C == 3) B = Value;
+                else Gs += Value;
+            }
+            uint32_t Y4 = (R + Gs + B) / 4u;
+            uint32_t Weight = CentreY && Qx >= Quads / 4u && Qx < Quads - Quads / 4u ? 2u : 1u;
+            Out.Sampled++;
+            Out.WeightedLuma += (uint64_t)Y4 * Weight;
+            Out.Weight += Weight;
+            Out.Histogram[(uint64_t)Y4 * MTK_ISP_HISTOGRAM_BINS / (Range + 1u)]++;
+            if (Clip) {
+                Out.Clipped++;
+                continue;
+            }
+            Out.SumR += R;
+            Out.SumG += Gs;
+            Out.SumB += B;
+            Out.Counted++;
+        }
+    }
+    *Stats = Out;
+    return MtkIspOk;
+}
+
+void MtkIspAwbInitialize(MTK_ISP_AWB *Awb, uint16_t GainR, uint16_t GainB)
+{
+    if (!Awb) return;
+    Awb->MinGain = 192;   /* 0.75 */
+    Awb->MaxGain = 1024;  /* 4.0 */
+    Awb->GainR = GainR < Awb->MinGain ? Awb->MinGain : GainR > Awb->MaxGain ? Awb->MaxGain : GainR;
+    Awb->GainB = GainB < Awb->MinGain ? Awb->MinGain : GainB > Awb->MaxGain ? Awb->MaxGain : GainB;
+    Awb->Converged = 0;
+}
+
+static uint16_t AwbStep(MTK_ISP_AWB *Awb, uint16_t Current, uint64_t Green, uint64_t Colour, int *Settled)
+{
+    uint64_t Target = Colour ? (Green * 256u + Colour / 2u) / Colour : Awb->MaxGain;
+    if (Target < Awb->MinGain) Target = Awb->MinGain;
+    if (Target > Awb->MaxGain) Target = Awb->MaxGain;
+    int32_t Delta = (int32_t)Target - (int32_t)Current;
+    if (Delta > 3 || Delta < -3) *Settled = 0;
+    return (uint16_t)((int32_t)Current + Delta / 4);
+}
+
+void MtkIspAwbUpdate(MTK_ISP_AWB *Awb, const MTK_ISP_STATS *Stats)
+{
+    if (!Awb || !Stats || !Stats->Sampled) return;
+    /* Too little unclipped content or too dark to judge colour. */
+    if (Stats->Counted < Stats->Sampled / 8u || Stats->Counted < 64u) return;
+    uint64_t Green = Stats->SumG / 2u;
+    if (Green / Stats->Counted < 16u) return;
+    int Settled = 1;
+    Awb->GainR = AwbStep(Awb, Awb->GainR, Green, Stats->SumR, &Settled);
+    Awb->GainB = AwbStep(Awb, Awb->GainB, Green, Stats->SumB, &Settled);
+    Awb->Converged = (uint8_t)Settled;
+}
+
+MTK_ISP_STATUS MtkIspAeInitialize(MTK_ISP_AE *Ae, const MTK_ISP_AE_LIMITS *Limits,
+    uint32_t Range, uint32_t Lines, uint32_t Gain)
+{
+    if (!Ae || !Limits || !Limits->MinLines || Limits->MaxLines < Limits->MinLines ||
+        Limits->MaxLinesSlow < Limits->MaxLines || Limits->MinGain < 1024u ||
+        Limits->MaxGain < Limits->MinGain || Limits->MaxGain > 64u * 1024u ||
+        Limits->MaxLinesSlow > 0x00ffffffu || Range < 64u || Range > 1023u || Limits->SettleFrames > 8u)
+        return MtkIspInvalid;
+    Ae->Limits = *Limits;
+    Ae->Range = Range;
+    Ae->Target = Range * 18u / 100u;
+    Ae->Lines = Lines < Limits->MinLines ? Limits->MinLines : Lines > Limits->MaxLines ? Limits->MaxLines : Lines;
+    Ae->Gain = Gain < Limits->MinGain ? Limits->MinGain : Gain > Limits->MaxGain ? Limits->MaxGain : Gain;
+    Ae->Wait = Limits->SettleFrames;
+    Ae->Converged = 0;
+    return MtkIspOk;
+}
+
+void MtkIspAeUpdate(MTK_ISP_AE *Ae, const MTK_ISP_STATS *Stats, MTK_ISP_AE_RESULT *Result)
+{
+    if (!Result) return;
+    Result->Changed = 0;
+    if (!Ae || !Stats || !Ae->Range) return;
+    Result->Lines = Ae->Lines;
+    Result->Gain = Ae->Gain;
+    if (Ae->Wait) {
+        Ae->Wait--;
+        return;
+    }
+    if (!Stats->Weight) return;
+    const MTK_ISP_AE_LIMITS *L = &Ae->Limits;
+    uint64_t Mean = Stats->WeightedLuma / Stats->Weight;
+    uint64_t Target = Ae->Target;
+    /* Protect highlights when a large part of the frame clips. */
+    if (Stats->Clipped * 5u > Stats->Sampled) Target /= 2u;
+    else if (Stats->Clipped * 20u > Stats->Sampled) Target = Target * 3u / 4u;
+    /* Ratio Q8, limited to x1/4..x4 per step. */
+    uint64_t Ratio = Mean ? (Target * 256u + Mean / 2u) / Mean : 1024u;
+    if (Ratio > 1024u) Ratio = 1024u;
+    if (Ratio < 64u) Ratio = 64u;
+    if (Ratio >= 236u && Ratio <= 276u) {
+        Ae->Converged = 1;
+        return;
+    }
+    Ae->Converged = 0;
+    uint64_t Exposure = (uint64_t)Ae->Lines * Ae->Gain;   /* lines x Q10 gain */
+    uint64_t Wanted = (Exposure * Ratio + 128u) >> 8;
+    uint64_t Minimum = (uint64_t)L->MinLines * L->MinGain;
+    uint64_t Maximum = (uint64_t)L->MaxLinesSlow * L->MaxGain;
+    if (Wanted < Minimum) Wanted = Minimum;
+    if (Wanted > Maximum) Wanted = Maximum;
+    /* Exposure time first, then analog gain, then a longer frame. */
+    uint64_t Lines = Wanted / L->MinGain;
+    if (Lines > L->MaxLines) Lines = L->MaxLines;
+    if (Lines < L->MinLines) Lines = L->MinLines;
+    uint64_t Gain = (Wanted + Lines / 2u) / Lines;
+    if (Gain > L->MaxGain) {
+        Gain = L->MaxGain;
+        Lines = (Wanted + Gain / 2u) / Gain;
+        if (Lines > L->MaxLinesSlow) Lines = L->MaxLinesSlow;
+        if (Lines < L->MaxLines) Lines = L->MaxLines;
+    }
+    if (Gain < L->MinGain) Gain = L->MinGain;
+    if ((uint32_t)Lines == Ae->Lines && (uint32_t)Gain == Ae->Gain) {
+        Ae->Converged = 1;
+        return;
+    }
+    Ae->Lines = (uint32_t)Lines;
+    Ae->Gain = (uint32_t)Gain;
+    Ae->Wait = L->SettleFrames;
+    Result->Lines = Ae->Lines;
+    Result->Gain = Ae->Gain;
+    Result->Changed = 1;
+}

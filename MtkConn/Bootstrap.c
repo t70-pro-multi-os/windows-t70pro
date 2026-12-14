@@ -12,16 +12,52 @@
 #define CONN_RESET_PRESERVE 0x00ffefffU
 #define CONN_DRAM_BASE 0x40000000ULL
 /* Stock mtk-btcvsd-snd mediatek,offset: INFRACFG_AO +0xf00, bit 11. */
-#define CONN_SCO_IRQ_MASK_OFFSET T70_CONN_SCO_IRQ_MASK_OFFSET
-#define CONN_SCO_IRQ_MASK T70_CONN_SCO_IRQ_MASK
+#define CONN_SCO_IRQ_MASK_OFFSET MTK_CONN_SCO_IRQ_MASK_OFFSET
+#define CONN_SCO_IRQ_MASK MTK_CONN_SCO_IRQ_MASK
 /* Whole A-die probe budget (3 rounds x 2 candidates). A healthy probe ends
  * after one or two candidates in well under this; a CONN island that never
  * acknowledges would otherwise spend the stock 1 s scpsys/bus-protection
- * poll timeout in every attempt. Expiry fails the remaining waits; the stop
- * that follows runs without a deadline. */
+ * poll timeout in every attempt. Expiry fails the remaining waits, the
+ * per-candidate stop inside the probe included; the stop that unwinds the
+ * failed start runs without a deadline and finishes that teardown. */
 #define CONN_ADIE_PROBE_BUDGET_100NS 5000000ULL
 
 static NTSTATUS ExactSuccess(NTSTATUS Status);
+
+_Static_assert(MtkConnStageRomWifi == MtkConnStageRomBluetooth + MtkConnRomWifi &&
+               MtkConnStageRomMcu == MtkConnStageRomBluetooth + MtkConnRomMcu &&
+               MtkConnStageMcuBoot == MtkConnStageRomMcu + 1 &&
+               MtkConnStageCount <= 0x100,
+               "ROM stages follow the ROM part order and fit the attempt marker");
+
+static VOID Progress(MTK_CONN_BOOTSTRAP *Owner, ULONG Stage)
+{
+    Owner->ProgressStage = Stage;
+    if (Owner->Progress) {
+        Owner->Progress(Owner->ProgressContext, Stage);
+    }
+}
+
+/* MtkConnRomLoad copies the parts in order, each from its own image. Report
+ * a part's stage when its copy begins (its readback follows the copy). */
+static VOID RomProgress(MTK_CONN_BOOTSTRAP *Owner, const unsigned char *Data)
+{
+    const MTK_CONN_ROM_SET *Set = Owner->ProgressSet;
+    if (!Set) {
+        return;
+    }
+    SIZE_T At = (SIZE_T)Data;
+    for (ULONG Part = 0; Part < MtkConnRomPartCount; ++Part) {
+        SIZE_T Start = (SIZE_T)Set->Image[Part].Data;
+        if (At >= Start && At - Start < Set->Image[Part].Bytes) {
+            ULONG Stage = MtkConnStageRomBluetooth + Part;
+            if (Stage > Owner->ProgressStage) {
+                Progress(Owner, Stage);
+            }
+            return;
+        }
+    }
+}
 
 static NTSTATUS ConnStatus(MTK_CONN_POWER_STATUS Status)
 {
@@ -45,7 +81,7 @@ static BOOLEAN ValidResource(const CM_PARTIAL_RESOURCE_DESCRIPTOR *Resource, ULO
            (Resource->u.Memory.Start.QuadPart & (sizeof(ULONG) - 1)) == 0;
 }
 
-NTSTATUS T70ConnPrepareHardware(T70_CONN_BOOTSTRAP *Owner,
+NTSTATUS MtkConnPrepareHardware(MTK_CONN_BOOTSTRAP *Owner,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawWindow,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *TranslatedWindow,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawReset,
@@ -86,12 +122,12 @@ NTSTATUS T70ConnPrepareHardware(T70_CONN_BOOTSTRAP *Owner,
     return STATUS_SUCCESS;
 }
 
-_Static_assert(T70_CONN_EMI_HANDOFF_EMI_BYTES == MTK_CONN_EMI_SIZE &&
-               T70_CONN_EMI_HANDOFF_ALIGNMENT == MTK_CONN_EMI_ALIGN &&
-               T70_CONN_EMI_HANDOFF_LIMIT == MTK_CONN_EMI_LIMIT,
+_Static_assert(MTK_CONN_EMI_HANDOFF_EMI_BYTES == MTK_CONN_EMI_SIZE &&
+               MTK_CONN_EMI_HANDOFF_ALIGNMENT == MTK_CONN_EMI_ALIGN &&
+               MTK_CONN_EMI_HANDOFF_LIMIT == MTK_CONN_EMI_LIMIT,
                "firmware CONN EMI record must match the CONN power contract");
 
-NTSTATUS T70ConnReadEmiHandoff(T70_CONN_BOOTSTRAP *Owner,
+NTSTATUS MtkConnReadEmiHandoff(MTK_CONN_BOOTSTRAP *Owner,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawRecord,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *TranslatedRecord)
 {
@@ -102,26 +138,26 @@ NTSTATUS T70ConnReadEmiHandoff(T70_CONN_BOOTSTRAP *Owner,
     Owner->EmiHandoffBase = 0;
     if (!RawRecord || !TranslatedRecord ||
         RawRecord->Type != CmResourceTypeMemory || TranslatedRecord->Type != CmResourceTypeMemory ||
-        RawRecord->u.Memory.Start.QuadPart != (LONGLONG)T70_CONN_EMI_HANDOFF_ADDRESS ||
-        RawRecord->u.Memory.Length != T70_CONN_EMI_HANDOFF_BYTES ||
-        TranslatedRecord->u.Memory.Length != T70_CONN_EMI_HANDOFF_BYTES ||
+        RawRecord->u.Memory.Start.QuadPart != (LONGLONG)MTK_CONN_EMI_HANDOFF_ADDRESS ||
+        RawRecord->u.Memory.Length != MTK_CONN_EMI_HANDOFF_BYTES ||
+        TranslatedRecord->u.Memory.Length != MTK_CONN_EMI_HANDOFF_BYTES ||
         TranslatedRecord->u.Memory.Start.QuadPart <= 0 ||
         (TranslatedRecord->u.Memory.Start.QuadPart & (sizeof(ULONGLONG) - 1)) != 0) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     const volatile UCHAR *Record = MmMapIoSpaceEx(TranslatedRecord->u.Memory.Start,
-                                                  T70_CONN_EMI_HANDOFF_BYTES,
+                                                  MTK_CONN_EMI_HANDOFF_BYTES,
                                                   PAGE_READONLY | PAGE_NOCACHE);
     if (!Record) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    T70_CONN_EMI_HANDOFF Handoff;
+    MTK_CONN_EMI_HANDOFF Handoff;
     PUCHAR Copy = (PUCHAR)&Handoff;
     for (ULONG Index = 0; Index < sizeof(Handoff); ++Index) {
         Copy[Index] = Record[Index];
     }
-    MmUnmapIoSpace((PVOID)Record, T70_CONN_EMI_HANDOFF_BYTES);
-    if (!T70ConnEmiHandoffIsValid(&Handoff) || Handoff.EmiBase < CONN_DRAM_BASE) {
+    MmUnmapIoSpace((PVOID)Record, MTK_CONN_EMI_HANDOFF_BYTES);
+    if (!MtkConnEmiHandoffIsValid(&Handoff) || Handoff.EmiBase < CONN_DRAM_BASE) {
         return STATUS_DEVICE_NOT_READY;
     }
     Owner->EmiHandoffBase = Handoff.EmiBase;
@@ -132,7 +168,7 @@ NTSTATUS T70ConnReadEmiHandoff(T70_CONN_BOOTSTRAP *Owner,
 /* Map the LK-reserved, firmware-validated consys EMI. Never allocate a
  * substitute: stock connsys DMA is confined to the LK region. Normal
  * non-cacheable (write-combined) memory permits the ROM copy and zeroing. */
-static NTSTATUS ReserveEmi(T70_CONN_BOOTSTRAP *Owner)
+static NTSTATUS ReserveEmi(MTK_CONN_BOOTSTRAP *Owner)
 {
     if (!Owner->EmiHandoffValid || !Owner->EmiHandoffBase ||
         (Owner->EmiHandoffBase & (MTK_CONN_EMI_ALIGN - 1)) != 0 ||
@@ -145,14 +181,12 @@ static NTSTATUS ReserveEmi(T70_CONN_BOOTSTRAP *Owner)
     if (!Emi) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    RtlZeroMemory(Emi, MTK_CONN_EMI_SIZE);
-    KeMemoryBarrier();
     Owner->Emi = Emi;
     Owner->EmiBase = Owner->EmiHandoffBase;
     return STATUS_SUCCESS;
 }
 
-static PULONG Register(T70_CONN_BOOTSTRAP *Owner, MTK_CONN_ROM_REGION Region, unsigned Offset)
+static PULONG Register(MTK_CONN_BOOTSTRAP *Owner, MTK_CONN_ROM_REGION Region, unsigned Offset)
 {
     if (Region == MtkConnRomRgu) {
         return Offset == CONN_RESET_OFFSET ? Owner->Reset : NULL;
@@ -175,7 +209,7 @@ static PULONG Register(T70_CONN_BOOTSTRAP *Owner, MTK_CONN_ROM_REGION Region, un
     return (PULONG)(Owner->Window + Base[Region] + Offset);
 }
 
-static int ReadPin(T70_CONN_BOOTSTRAP *Owner, MTK_CONN_PIN_SPACE Region,
+static int ReadPin(MTK_CONN_BOOTSTRAP *Owner, MTK_CONN_PIN_SPACE Region,
                    unsigned Offset, unsigned *Value)
 {
     ULONG Result;
@@ -187,7 +221,7 @@ static int ReadPin(T70_CONN_BOOTSTRAP *Owner, MTK_CONN_PIN_SPACE Region,
     return Status;
 }
 
-static int WritePin(T70_CONN_BOOTSTRAP *Owner, MTK_CONN_PIN_SPACE Region,
+static int WritePin(MTK_CONN_BOOTSTRAP *Owner, MTK_CONN_PIN_SPACE Region,
                     unsigned Offset, unsigned Value)
 {
     return Owner->Pins.Write(Owner->Pins.Header.Context, Owner->PinsToken, Region, Offset, Value);
@@ -195,7 +229,7 @@ static int WritePin(T70_CONN_BOOTSTRAP *Owner, MTK_CONN_PIN_SPACE Region,
 
 static int ReadRegister(void *Context, MTK_CONN_ROM_REGION Region, unsigned Offset, unsigned *Value)
 {
-    T70_CONN_BOOTSTRAP *Owner = Context;
+    MTK_CONN_BOOTSTRAP *Owner = Context;
     if (Region == MtkConnGpio || Region == MtkConnIoCfg) {
         return ReadPin(Owner, Region == MtkConnGpio ? MtkConnPinsGpio : MtkConnPinsIoCfg,
                        Offset, Value);
@@ -210,7 +244,7 @@ static int ReadRegister(void *Context, MTK_CONN_ROM_REGION Region, unsigned Offs
 
 static int WriteRegister(void *Context, MTK_CONN_ROM_REGION Region, unsigned Offset, unsigned Value)
 {
-    T70_CONN_BOOTSTRAP *Owner = Context;
+    MTK_CONN_BOOTSTRAP *Owner = Context;
     if (Region == MtkConnGpio || Region == MtkConnIoCfg) {
         return WritePin(Owner, Region == MtkConnGpio ? MtkConnPinsGpio : MtkConnPinsIoCfg,
                         Offset, Value);
@@ -227,6 +261,12 @@ static int WriteRegister(void *Context, MTK_CONN_ROM_REGION Region, unsigned Off
         if (Value != (CONN_RESET_KEY | (Current & CONN_RESET_PRESERVE) | (Value & CONN_RESET_FIELD))) {
             return STATUS_INVALID_PARAMETER;
         }
+        // A start releases the MCU reset once, with the island on, after the
+        // MCU RAM is loaded and the MCU configured. Report it before the write.
+        if (!(Value & CONN_RESET_FIELD) && Owner->ProgressStage == MtkConnStageRomMcu &&
+            Owner->Boot.Power.State == MtkConnOn) {
+            Progress(Owner, MtkConnStageMcuBoot);
+        }
     }
     WRITE_REGISTER_ULONG(Address, Value);
     return STATUS_SUCCESS;
@@ -234,7 +274,7 @@ static int WriteRegister(void *Context, MTK_CONN_ROM_REGION Region, unsigned Off
 
 static int ReadPower(void *Context, MTK_CONN_REGION Region, unsigned Offset, unsigned *Value)
 {
-    T70_CONN_BOOTSTRAP *Owner = Context;
+    MTK_CONN_BOOTSTRAP *Owner = Context;
     ULONG Result;
     NTSTATUS Status = Owner->Power.Read(Owner->Power.Header.Context, Owner->PowerToken,
                                        Region, Offset, &Result);
@@ -246,12 +286,12 @@ static int ReadPower(void *Context, MTK_CONN_REGION Region, unsigned Offset, uns
 
 static int WritePower(void *Context, MTK_CONN_REGION Region, unsigned Offset, unsigned Value)
 {
-    T70_CONN_BOOTSTRAP *Owner = Context;
+    MTK_CONN_BOOTSTRAP *Owner = Context;
     return Owner->Power.Write(Owner->Power.Header.Context, Owner->PowerToken, Region, Offset, Value);
 }
 
 /* Keep the sideband line quiet until a client owns the SCO data path. */
-static NTSTATUS CaptureAndMaskScoIrq(T70_CONN_BOOTSTRAP *Owner)
+static NTSTATUS CaptureAndMaskScoIrq(MTK_CONN_BOOTSTRAP *Owner)
 {
     unsigned Value;
     NTSTATUS Status = ExactSuccess(ReadPower(Owner, MtkConnInfra, CONN_SCO_IRQ_MASK_OFFSET, &Value));
@@ -266,7 +306,7 @@ static NTSTATUS CaptureAndMaskScoIrq(T70_CONN_BOOTSTRAP *Owner)
     return Value == CONN_SCO_IRQ_MASK ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
 }
 
-static NTSTATUS RestoreScoIrqMask(T70_CONN_BOOTSTRAP *Owner)
+static NTSTATUS RestoreScoIrqMask(MTK_CONN_BOOTSTRAP *Owner)
 {
     if (!Owner->ScoIrqMaskCaptured) return STATUS_SUCCESS;
     if (!Owner->PowerToken || !Owner->Power.Write || !Owner->Power.Read) return STATUS_DEVICE_NOT_READY;
@@ -284,7 +324,7 @@ static NTSTATUS RestoreScoIrqMask(T70_CONN_BOOTSTRAP *Owner)
 
 static int WaitUs(void *Context, unsigned Microseconds)
 {
-    T70_CONN_BOOTSTRAP *Owner = Context;
+    MTK_CONN_BOOTSTRAP *Owner = Context;
     if (Owner && Owner->WaitDeadline) {
         ULONGLONG Counter;
         if (KeQueryInterruptTimePrecise(&Counter) >= Owner->WaitDeadline) {
@@ -311,7 +351,7 @@ static int Digest(void *Context, const unsigned char *Data, unsigned Bytes, unsi
     return BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (PUCHAR)Data, Bytes, Hash, 32);
 }
 
-static PUCHAR EmiRange(T70_CONN_BOOTSTRAP *Owner, ULONGLONG Address, unsigned Size)
+static PUCHAR EmiRange(MTK_CONN_BOOTSTRAP *Owner, ULONGLONG Address, unsigned Size)
 {
     if (!Owner->Emi || Address < Owner->EmiBase || !Size || Size > MTK_CONN_EMI_SIZE ||
         Address - Owner->EmiBase > MTK_CONN_EMI_SIZE - Size) {
@@ -322,6 +362,7 @@ static PUCHAR EmiRange(T70_CONN_BOOTSTRAP *Owner, ULONGLONG Address, unsigned Si
 
 static int WriteEmi(void *Context, unsigned long long Address, const unsigned char *Data, unsigned Size)
 {
+    RomProgress(Context, Data);
     PUCHAR Target = EmiRange(Context, Address, Size);
     if (!Target) {
         return STATUS_INVALID_PARAMETER;
@@ -342,14 +383,14 @@ static int ReadEmi(void *Context, unsigned long long Address, unsigned char *Dat
 
 static int ReadRail(void *Context, unsigned Address, unsigned *Value)
 {
-    T70_CONN_BOOTSTRAP *Owner = Context;
-    return T70ConnPmicRead(&Owner->Pmic, Address, Value);
+    MTK_CONN_BOOTSTRAP *Owner = Context;
+    return MtkConnPmicRead(&Owner->Pmic, Address, Value);
 }
 
 static int WriteRail(void *Context, unsigned Address, unsigned Value)
 {
-    T70_CONN_BOOTSTRAP *Owner = Context;
-    return T70ConnPmicWrite(&Owner->Pmic, Address, Value);
+    MTK_CONN_BOOTSTRAP *Owner = Context;
+    return MtkConnPmicWrite(&Owner->Pmic, Address, Value);
 }
 
 static int ReadRailPin(void *Context, unsigned Offset, unsigned *Value)
@@ -364,7 +405,7 @@ static int WriteRailPin(void *Context, unsigned Offset, unsigned Value)
 
 static int RailAuthorized(void *Context, MTK_CONN_RAIL Rail)
 {
-    T70_CONN_BOOTSTRAP *Owner = Context;
+    MTK_CONN_BOOTSTRAP *Owner = Context;
     return (unsigned)Rail <= MtkConnRuntimeVcn33 && Owner->PinsToken && Owner->Pmic.Lease &&
            Owner->Pmic.ModuleLocked && !Owner->Pmic.Uncertain;
 }
@@ -393,7 +434,7 @@ static NTSTATUS ExactSuccess(NTSTATUS Status)
     return Status != STATUS_SUCCESS && NT_SUCCESS(Status) ? STATUS_IO_DEVICE_ERROR : Status;
 }
 
-NTSTATUS T70ConnStart(T70_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE *Power,
+NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE *Power,
     const MTK_CONN_PINS_INTERFACE *Pins, const MTK_CONN_ROM_SET Images[2])
 {
     if (!Owner || !Power || !Pins || !Images || KeGetCurrentIrql() != PASSIVE_LEVEL ||
@@ -406,6 +447,9 @@ NTSTATUS T70ConnStart(T70_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     if (!Owner->Window || !Owner->Reset || Owner->Emi) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    Owner->StartAdie = 0;
+    Owner->ProgressSet = NULL;
+    Progress(Owner, MtkConnStageEmi);
     NTSTATUS Status = ReserveEmi(Owner);
     if (Status != STATUS_SUCCESS) {
         return Status;
@@ -414,6 +458,7 @@ NTSTATUS T70ConnStart(T70_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     Owner->Pins = *Pins;
     Power->Header.InterfaceReference(Power->Header.Context);
     Pins->Header.InterfaceReference(Pins->Header.Context);
+    Progress(Owner, MtkConnStageSocLease);
     Status = Power->Acquire(Power->Header.Context, Owner->EmiBase, &Owner->PowerToken);
     if (Status != STATUS_SUCCESS || !Owner->PowerToken) {
         goto Fail;
@@ -422,11 +467,16 @@ NTSTATUS T70ConnStart(T70_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     if (Status != STATUS_SUCCESS) {
         goto Fail;
     }
+    // The SoC lease now proves CONN is off and isolated. A refused start
+    // must not clear the EMI that a live CONN MCU could still be using.
+    RtlZeroMemory(Owner->Emi, MTK_CONN_EMI_SIZE);
+    KeMemoryBarrier();
+    Progress(Owner, MtkConnStagePinLease);
     Status = Pins->Acquire(Pins->Header.Context, &Owner->PinsToken);
     if (Status != STATUS_SUCCESS || !Owner->PinsToken) {
         goto Fail;
     }
-    Status = T70ConnPmicAcquire(&Owner->Pmic);
+    Status = MtkConnPmicAcquire(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
         goto Fail;
     }
@@ -440,6 +490,7 @@ NTSTATUS T70ConnStart(T70_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     };
     const MTK_CONN_PROBE_IO ProbeIo = {&Owner->Rails, MtkConnRailsSetProbeRail};
     unsigned Adie;
+    Progress(Owner, MtkConnStageAdieProbe);
     MTK_CONN_POWER_STATUS Result = MtkConnRailsInit(&Owner->Rails, &RailsIo);
     if (Result == MtkConnPowerOk) {
         Result = MtkConnBootInit(&Owner->Boot, &PowerIo, &BootIo);
@@ -451,10 +502,15 @@ NTSTATUS T70ConnStart(T70_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         Owner->WaitDeadline = 0;
     }
     if (Result == MtkConnPowerOk) {
+        Owner->StartAdie = Adie;
+        Owner->ProgressSet = &Images[Adie == 0x6635U];
+        Progress(Owner, MtkConnStagePowerOn);
         Result = MtkConnBootStartPowered(&Owner->Boot, Owner->EmiBase, MTK_CONN_EMI_SIZE, Adie,
                                         &Images[Adie == 0x6635U], &Owner->Rails);
+        Owner->ProgressSet = NULL;
     }
     if (Result == MtkConnPowerOk) {
+        Progress(Owner, MtkConnStageCheck);
         Result = MtkConnBootCheck(&Owner->Boot);
     }
     Status = ConnStatus(Result);
@@ -467,11 +523,14 @@ Fail:
     if (NT_SUCCESS(Status)) {
         Status = STATUS_IO_DEVICE_ERROR;
     }
-    NTSTATUS Cleanup = T70ConnStop(Owner);
+    // The unwind polls the same acknowledgements as power-on and can hang
+    // the same way; report it apart from the stage that failed.
+    Progress(Owner, MtkConnStageStop);
+    NTSTATUS Cleanup = MtkConnStop(Owner);
     return Cleanup == STATUS_SUCCESS ? Status : Cleanup;
 }
 
-NTSTATUS T70ConnCheck(const T70_CONN_BOOTSTRAP *Owner)
+NTSTATUS MtkConnCheck(const MTK_CONN_BOOTSTRAP *Owner)
 {
     if (!Owner || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
@@ -479,7 +538,7 @@ NTSTATUS T70ConnCheck(const T70_CONN_BOOTSTRAP *Owner)
     return Owner->Adie ? ConnStatus(MtkConnBootCheck(&Owner->Boot)) : STATUS_DEVICE_NOT_READY;
 }
 
-NTSTATUS T70ConnRestoreBtifClock(T70_CONN_BOOTSTRAP *Owner)
+NTSTATUS MtkConnRestoreBtifClock(MTK_CONN_BOOTSTRAP *Owner)
 {
     if (!Owner || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
@@ -497,13 +556,13 @@ NTSTATUS T70ConnRestoreBtifClock(T70_CONN_BOOTSTRAP *Owner)
     return ExactSuccess(Status);
 }
 
-NTSTATUS T70ConnEnableBtifClock(T70_CONN_BOOTSTRAP *Owner)
+NTSTATUS MtkConnEnableBtifClock(MTK_CONN_BOOTSTRAP *Owner)
 {
-    NTSTATUS Status = T70ConnCheck(Owner);
+    NTSTATUS Status = MtkConnCheck(Owner);
     if (Status != STATUS_SUCCESS) {
         return Status;
     }
-    Status = T70ConnRestoreBtifClock(Owner);
+    Status = MtkConnRestoreBtifClock(Owner);
     if (Status != STATUS_SUCCESS) {
         return Status;
     }
@@ -520,13 +579,13 @@ NTSTATUS T70ConnEnableBtifClock(T70_CONN_BOOTSTRAP *Owner)
     // Always ask the SoC provider to verify the parents, including a borrowed clock.
     Status = WritePower(Owner, MtkConnInfra, MTK_CONN_BTIF_GATE_CLEAR, MTK_CONN_BTIF_GATE_MASK);
     if (Status != STATUS_SUCCESS) {
-        NTSTATUS Cleanup = T70ConnRestoreBtifClock(Owner);
+        NTSTATUS Cleanup = MtkConnRestoreBtifClock(Owner);
         return Cleanup == STATUS_SUCCESS ? ExactSuccess(Status) : Cleanup;
     }
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70ConnStop(T70_CONN_BOOTSTRAP *Owner)
+NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Owner)
 {
     if (!Owner || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
@@ -554,11 +613,11 @@ NTSTATUS T70ConnStop(T70_CONN_BOOTSTRAP *Owner)
     }
     // A lost BTIF client may have left the peer active. Isolate CONN before
     // restoring the peripheral gate when the client could not prove idle.
-    Status = T70ConnRestoreBtifClock(Owner);
+    Status = MtkConnRestoreBtifClock(Owner);
     if (Status != STATUS_SUCCESS) {
         return Status;
     }
-    Status = T70ConnPmicRelease(&Owner->Pmic);
+    Status = MtkConnPmicRelease(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
         return ExactSuccess(Status);
     }
@@ -587,7 +646,7 @@ NTSTATUS T70ConnStop(T70_CONN_BOOTSTRAP *Owner)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70ConnReleaseHardware(T70_CONN_BOOTSTRAP *Owner)
+NTSTATUS MtkConnReleaseHardware(MTK_CONN_BOOTSTRAP *Owner)
 {
     if (!Owner || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;

@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_CONFIGURE_H
-#define T70_AFE_CONFIGURE_H
+#ifndef MTK_AFE_CONFIGURE_H
+#define MTK_AFE_CONFIGURE_H
 #include "AfeAddress.h"
 #include "AfeFormatUpdate.h"
-typedef enum {T70AfeConfigInvalid,T70AfeConfigAddressFailed,
-              T70AfeConfigFormatFailed,T70AfeConfigCallbacksCompleted} T70_AFE_CONFIG_CODE;
+typedef enum {MtkAfeConfigInvalid,MtkAfeConfigAddressFailed,
+              MtkAfeConfigFormatFailed,MtkAfeConfigCallbacksCompleted} MTK_AFE_CONFIG_CODE;
 typedef struct {
-  T70_AFE_CONFIG_CODE Code;
+  MTK_AFE_CONFIG_CODE Code;
   /* A false Started flag means the corresponding result is not applicable. */
   uint32_t AddressStarted,FormatStarted;
-  T70_AFE_ADDRESS_RESULT Address;
-  T70_AFE_FIELDS_RESULT Format;
-} T70_AFE_CONFIG_RESULT;
+  MTK_AFE_ADDRESS_RESULT Address;
+  MTK_AFE_FIELDS_RESULT Format;
+} MTK_AFE_CONFIG_RESULT;
 /* Validate the complete snapshot and both callbacks before any I/O. Same target
  * and context throughout: address writes, then mono/rate/HD/alignment RMWs.
  * Caller must establish quiescence, exclusive ownership and provider ordering
@@ -23,6 +23,6 @@ typedef struct {
  * callbacks succeeded, NOT hardware readiness, verification or playback.
  * This is the register subset of stock hw_params, not the whole operation.
  */
-T70_AFE_CONFIG_RESULT T70AfeDl1Configure(const T70_AFE_PREPARED *Prepared,
-                                        const T70_AFE_FORMAT_IO *Io);
+MTK_AFE_CONFIG_RESULT MtkAfeDl1Configure(const MTK_AFE_PREPARED *Prepared,
+                                        const MTK_AFE_FORMAT_IO *Io);
 #endif

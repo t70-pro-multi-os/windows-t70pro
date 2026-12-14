@@ -983,7 +983,7 @@ NTSTATUS APIENTRY MtkMaliDdiGetNodeMetadata(HANDLE Adapter,UINT Node,DXGKARG_GET
     else if(!Out)S=STATUS_INVALID_PARAMETER;
     else if(Node)S=STATUS_NOT_SUPPORTED;
     else {
-        DXGKARG_GETNODEMETADATA N={0};const WCHAR Name[]=L"Teclast Mali-G57 JM";
+        DXGKARG_GETNODEMETADATA N={0};const WCHAR Name[]=L"Mali-G57 JM";
         N.EngineType=DXGK_ENGINE_TYPE_OTHER;N.GpuMmuSupported=TRUE;
         RtlCopyMemory(N.FriendlyName,Name,sizeof(Name));RtlCopyMemory(Out,&N,sizeof(N));
     }

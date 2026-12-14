@@ -6,16 +6,16 @@ build work, and did not execute hardware operations.
 
 ## What can actually be called now
 
-- `T70AfeDl1Prepare`: validates values and produces a format/geometry snapshot.
+- `MtkAfeDl1Prepare`: validates values and produces a format/geometry snapshot.
   Its DMA address is an integer supplied by the caller, not a retained mapping.
-- `T70AfeDl1Configure`: now connects address writes and format field updates
+- `MtkAfeDl1Configure`: now connects address writes and format field updates
   through an explicit provider callback. Completion is not readback or playback
   readiness; no concrete MMIO provider, buffer lease or IRQ owner is supplied.
-- `T70AwPairProfileView`: validates both board-channel catalogs and publishes
+- `AwPairProfileView`: validates both board-channel catalogs and publishes
   borrowed register-bin views. It does not apply either amplifier profile.
-- `T70AfeDl1IrqCount`: validates that snapshot and returns a count. It neither
+- `MtkAfeDl1IrqCount`: validates that snapshot and returns a count. It neither
   acquires an IRQ nor proves exclusive DL1 ownership.
-- `T70AfeDl1NormalizedPosition`: converts a supplied CUR address. It does not
+- `MtkAfeDl1NormalizedPosition`: converts a supplied CUR address. It does not
   obtain coherent hardware samples or pin the buffer while reading.
 - AW identity/status and pair-probe callbacks access amplifier register values.
   The optional `AwSpb` adapter uses an already owned amplifier I2C target. It is
@@ -68,12 +68,12 @@ stock evidence supports the following distinctions:
 | Codec/amp route and state | Board evidence identifies two AW88261 targets; current identity/clock snapshots prove only the observed ID and bits 0/4 in their respective reads. | Verified PCM route and codec/amp configuration/state agreement for both targets. No MT6366 route or AW startup completion contract is implemented by these snapshots. No unverified sequence is prescribed here. |
 | Position | CUR evidence establishes low-before-high order but not coherent sampling. | A same-allocation coherent reader and lifetime protection; normalized arithmetic cannot supply them. |
 
-`T70AfeDl1Configure` assumes quiescence/exclusive ownership BEFORE its first
+`MtkAfeDl1Configure` assumes quiescence/exclusive ownership BEFORE its first
 write. It cannot establish them afterward. On an address or format failure,
 completed writes remain and a failing write may also have applied. Progress
 counts therefore do not authorize automatic retry, DMA start or memory release.
 Even all callbacks completing successfully leaves every provider dependency
-above outstanding. No combination of `T70AfeConfigCallbacksCompleted`, a valid profile view and
+above outstanding. No combination of `MtkAfeConfigCallbacksCompleted`, a valid profile view and
 `ClockPairSet` is a substitute for a verified hardware-ready state.
 
 No independent production start/ownership implementation is justified by the
@@ -85,7 +85,7 @@ added. Prior host successes test value and callback contracts, not playback.
 
 ## SPB target lifetime and concurrent teardown (2026-11-18)
 
-A symbol search of Windows C/header sources finds `T70AwSpb*` only in
+A symbol search of Windows C/header sources finds `AwSpb*` only in
 `AwSpb.c`, `AwSpb.h` and `SpbTest.c`. There is no production caller in that
 scope that acquires/releases a target lease, gates new calls during removal,
 or serializes teardown with these operations. The portable pair APIs accept
@@ -128,7 +128,7 @@ I/O were performed, and no runtime lifetime-safety claim is made.
 Microsoft documents a concrete route from an externally assigned connection ID
 through RESOURCE_HUB_CREATE_PATH_FROM_ID to WdfIoTargetOpen:
 https://learn.microsoft.com/en-us/windows-hardware/drivers/spb/connection-ids-for-spb-connected-peripheral-devices
-The ID is not the I2C slave address or a value derivable from the T70 DT tuple.
+The ID is not the I2C slave address or a value derivable from the tablet DT tuple.
 Its association with I2C1/channel 0 or 1 must come from the actual resource
 supplier; a successful open alone cannot establish the board association.
 
@@ -164,7 +164,7 @@ were executed for this static review.
 
 The audio scope contains no IMiniportWaveRT/IMiniportWaveRTStream implementation,
 PortCls stream owner or AllocateAudioBuffer implementation. The only C callers
-of T70WaveRingCopy are WaveRingTest.c. Thus another CPU wrapper would not connect
+of MtkWaveRingCopy are WaveRingTest.c. Thus another CPU wrapper would not connect
 this code to an operating-system stream.
 
 Microsoft's [WaveRT overview](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/understanding-the-wavert-port-driver)
@@ -192,7 +192,7 @@ Returning RUN success without a real backend would be false playback success.
 reports byte offsets in the cyclic buffer, not the producer copy's NextWriteOffset.
 The [official SysVAD stream example](https://github.com/microsoft/Windows-driver-samples/blob/main/audio/sysvad/EndpointsCommon/minwavertstream.cpp)
 uses a performance-counter-driven UpdatePosition in its GetPosition path. That
-virtual-device behavior is not evidence of T70 DMA progress and must not be
+virtual-device behavior is not evidence of MT6789 DMA progress and must not be
 copied as a hardware position provider. No sample source was copied.
 
 Missing concrete interfaces before a real connection can be implemented:
@@ -227,7 +227,7 @@ offers GetPhysicalPagesCount/GetPhysicalPageAddress for an owned MDL.
 [MapAllocatedPages](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcls-iportwavertstream-mapallocatedpages)
 returns a contiguous *virtual* mapping or NULL; that does not establish physical
 contiguity. Its accepted cache values are MmNonCached, MmCached and
-MmWriteCombined. Membership in this enum is not proof of T70 coherency, safe
+MmWriteCombined. Membership in this enum is not proof of MT6789 coherency, safe
 aliases or device access. The real owner must supply the chosen cache policy
 and keep the mapping/MDL alive throughout validation and every later access.
 
@@ -242,7 +242,7 @@ The eventual bounded validation boundary must distinguish:
   A CPU address, first physical page or fabricated identity-map flag is not
   accepted as a substitute.
 - Numeric format/period/34-bit inclusive-end constraints, already implemented by
-  T70AfeDl1Prepare. That function remains numeric validation only.
+  MtkAfeDl1Prepare. That function remains numeric validation only.
 
 Release is also an ownership contract:
 [FreeAudioBuffer](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcls-iminiportwavertstream-freeaudiobuffer)
@@ -281,11 +281,11 @@ not be claimed. Specifically:
   signature suitable for fabricating a replacement PortCls header.
 
 These are useful real allocation interfaces, but this tree still lacks a
-verified T70 Windows stream/device mapping contract. The current DL1 code
+verified MT6789 Windows stream/device mapping contract. The current DL1 code
 passes the prepared base directly to hardware-register value construction.
 Microsoft's general [map-register contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/map-registers)
 distinguishes device-accessible logical ranges from system physical pages.
-The reviewed WaveRT pages do not establish T70 identity translation or the
+The reviewed WaveRT pages do not establish MT6789 identity translation or the
 required platform coherency. This is a missing target-specific proof, not a
 claim that WaveRT cannot support DMA. Nor may
 [MmGetPhysicalAddress](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmgetphysicaladdress)
@@ -331,7 +331,7 @@ registers or reserved-memory contents were inspected.
 For ACPI, the stable Silicium-ACPI commit
 6859d4b4e92c6c3e443c2d3094b5650f7284f667 was read via git show for
 Platforms/Teclast/t70pro/AcpiTables.inf. Sources are MADT, GTDT, FADT, PPTT and
-DSDT only; no IORT/SMMU table is listed. T70 Acpi.dsc selects that INF, and the
+DSDT only; no IORT/SMMU table is listed. MT6789 Acpi.dsc selects that INF, and the
 board FDF includes its ACPITABLE entry plus AcpiPlatformDxe. Existing IORT files
 listed elsewhere in the repository belong to Qualcomm platforms, not this
 table bundle. This is source-inclusion evidence, not a fresh firmware/table dump
@@ -519,7 +519,7 @@ and [FreeCommonBuffer](https://learn.microsoft.com/en-us/windows-hardware/driver
 
 ## Allocation-to-configure lifetime connection
 
-`T70AfeConfigureCommonBufferMapped` now connects the existing explicit buffer and
+`MtkAfeConfigureCommonBufferMapped` now connects the existing explicit buffer and
 AFE mapping owners. Before any register callback it revalidates the prepared
 snapshot and requires its base/length to equal the allocation's returned logical
 address/length, with no existing buffer leases. It does not derive a CPU physical

@@ -2,7 +2,7 @@
 #include "PortClsOwner.h"
 #include <portcls.h>
 #include <wdfminiport.h>
-NTSTATUS T70PortClsInitialize(T70_PORTCLS_OWNER *O,PDRIVER_OBJECT D,
+NTSTATUS MtkPortClsInitialize(MTK_PORTCLS_OWNER *O,PDRIVER_OBJECT D,
  PUNICODE_STRING R,PDRIVER_ADD_DEVICE Add,PDRIVER_UNLOAD Unload){
  if(!O||!D||!D->DriverExtension||!R||!R->Buffer||!R->Length||
     R->Length>R->MaximumLength||R->Length%sizeof(WCHAR)||!Add||!Unload||
@@ -28,12 +28,12 @@ NTSTATUS T70PortClsInitialize(T70_PORTCLS_OWNER *O,PDRIVER_OBJECT D,
  D->DriverUnload=Unload;
  return S;
 }
-NTSTATUS T70PortClsFinishUnload(T70_PORTCLS_OWNER *O){
+NTSTATUS MtkPortClsFinishUnload(MTK_PORTCLS_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Driver&&!O->Framework&&!O->PortUnload)return STATUS_SUCCESS;
  if(!O->Driver||!O->Framework)return STATUS_INVALID_DEVICE_STATE;
  /* Detach before callbacks: reentry cannot release the same owner twice. */
- T70_PORTCLS_OWNER Saved=*O;
+ MTK_PORTCLS_OWNER Saved=*O;
  O->Driver=NULL;O->Framework=NULL;O->PortUnload=NULL;
  if(Saved.PortUnload)Saved.PortUnload(Saved.Driver);
  WdfDriverMiniportUnload(Saved.Framework);

@@ -10,11 +10,11 @@ import tempfile
 here=Path(__file__).resolve().parent
 cc=os.environ.get('CC') or shutil.which('gcc') or shutil.which('clang')
 if not cc: raise SystemExit('clang or gcc is required')
-with tempfile.TemporaryDirectory(prefix='t70-ccci-ring-') as directory:
+with tempfile.TemporaryDirectory(prefix='woa-ccci-ring-') as directory:
     exe=Path(directory)/'CcciRingTest'
     subprocess.run([cc,'-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
         '-fsanitize=address,undefined','-fno-sanitize-recover=all',
-        '-DT70_CCCI_HOST_TEST',str(here/'CcciRing.c'),str(here/'CcciNet.c'),str(here/'CcciRingTest.c'),
+        '-DMTK_CCCI_HOST_TEST',str(here/'CcciRing.c'),str(here/'CcciNet.c'),str(here/'CcciRingTest.c'),
         '-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
     descriptor_exe=Path(directory)/"DpmaifDescriptorTest"
@@ -98,3 +98,21 @@ with tempfile.TemporaryDirectory(prefix='t70-ccci-ring-') as directory:
         str(here/"NdisCallbackCoreTest.c"),"-o",str(callback_exe)],check=True)
     subprocess.run([str(callback_exe)],check=True)
     subprocess.run([sys.executable,str(here/"test-oid.py")],check=True)
+    for name, sources in (
+            ("FsTransportTest", ["FsTransport.c"]),
+            ("LkCcciTagsTest", ["LkCcciTags.c"]),
+            ("MdPowerTest", ["MdPower.c"]),
+            ("CcifHifTest", ["CcifHif.c", "CcciRing.c", "CcciCcifCore.c"]),
+            ("MdBootTest", ["MdBoot.c", "CcifHif.c", "CcciRing.c", "CcciCcifCore.c"])):
+        binary = Path(directory) / name
+        subprocess.run([cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DMTK_CCCI_HOST_TEST",
+                        *(str(here / source) for source in sources), str(here / "Tests" / (name + ".c")),
+                        "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
+    mbim_exe = Path(directory) / "MbimTransportTest"
+    subprocess.run([cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    str(here / "MbimCore.c"), str(here / "AtEngine.c"),
+                    str(here / "Tests/MbimTransportTest.c"), "-o", str(mbim_exe)], check=True)
+    subprocess.run([str(mbim_exe)], check=True)

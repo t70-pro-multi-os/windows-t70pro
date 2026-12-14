@@ -33,7 +33,7 @@
 #define TX_DMA_INTEN_BIT 1U
 #define RX_DMA_INT_BITS 3U /* RX_DMA_INT_THRE | RX_DMA_INT_DONE, and their enables */
 
-#define TX_THRE (T70_BTIF_DMA_VFF_BYTES - 7U) /* DMA_TX_THRE(n) */
+#define TX_THRE (MTK_BTIF_DMA_VFF_BYTES - 7U) /* DMA_TX_THRE(n) */
 #define RX_THRE 1U                            /* DMA_RX_THRE(n) */
 
 /* BTIF controller registers, btif_priv.h. */
@@ -65,20 +65,20 @@
 #define DRAIN_POLLS 50U
 #define DRAIN_POLL_US 100U
 
-static NTSTATUS Fail(T70_BTIF_DMA *Dma, NTSTATUS Status)
+static NTSTATUS Fail(MTK_BTIF_DMA *Dma, NTSTATUS Status)
 {
     Dma->Faulted = TRUE;
     return Status;
 }
 
 /* BTIF_READ32. A read of all ones is an absent or clock-gated target. */
-static BOOLEAN Rd(T70_BTIF_DMA *Dma, unsigned Region, unsigned Offset, unsigned *Value)
+static BOOLEAN Rd(MTK_BTIF_DMA *Dma, unsigned Region, unsigned Offset, unsigned *Value)
 {
     return !Dma->Io.Read(Dma->Io.Context, Region, Offset, Value) && *Value != MAXULONG;
 }
 
 /* btif_reg_sync_writel: writel followed by mb(). */
-static NTSTATUS Wr(T70_BTIF_DMA *Dma, unsigned Region, unsigned Offset, unsigned Value)
+static NTSTATUS Wr(MTK_BTIF_DMA *Dma, unsigned Region, unsigned Offset, unsigned Value)
 {
     int Failed = Dma->Io.Write(Dma->Io.Context, Region, Offset, Value);
     Dma->Io.Barrier(Dma->Io.Context);
@@ -86,7 +86,7 @@ static NTSTATUS Wr(T70_BTIF_DMA *Dma, unsigned Region, unsigned Offset, unsigned
 }
 
 /* BTIF_SET_BIT and BTIF_CLR_BIT: readl, writel, mb(). */
-static NTSTATUS Modify(T70_BTIF_DMA *Dma, unsigned Region, unsigned Offset,
+static NTSTATUS Modify(MTK_BTIF_DMA *Dma, unsigned Region, unsigned Offset,
                        unsigned Clear, unsigned Set)
 {
     unsigned Value;
@@ -94,7 +94,7 @@ static NTSTATUS Modify(T70_BTIF_DMA *Dma, unsigned Region, unsigned Offset,
     return Wr(Dma, Region, Offset, (Value & ~Clear) | Set);
 }
 
-static NTSTATUS Expect(T70_BTIF_DMA *Dma, unsigned Region, unsigned Offset,
+static NTSTATUS Expect(MTK_BTIF_DMA *Dma, unsigned Region, unsigned Offset,
                        unsigned Mask, unsigned Value)
 {
     unsigned Actual;
@@ -107,11 +107,11 @@ static unsigned Channel(unsigned Region)
     return Region == REGION_TX ? 0U : 1U;
 }
 
-NTSTATUS T70BtifDmaAttach(T70_BTIF_DMA *Dma, const T70_BTIF_DMA_IO *Io,
+NTSTATUS MtkBtifDmaAttach(MTK_BTIF_DMA *Dma, const MTK_BTIF_DMA_IO *Io,
                           PVOID TxVff, ULONGLONG TxLogical,
                           PVOID RxVff, ULONGLONG RxLogical)
 {
-    const ULONGLONG Limit = 0x100000000ULL - T70_BTIF_DMA_VFF_BYTES;
+    const ULONGLONG Limit = 0x100000000ULL - MTK_BTIF_DMA_VFF_BYTES;
     if (!Dma || !Io || !Io->Read || !Io->Write || !Io->Barrier || !Io->Stall ||
         !TxVff || !RxVff)
         return STATUS_INVALID_PARAMETER;
@@ -121,7 +121,7 @@ NTSTATUS T70BtifDmaAttach(T70_BTIF_DMA *Dma, const T70_BTIF_DMA_IO *Io,
     if ((TxLogical & ~(ULONGLONG)DMA_ADDR_MASK & 7U) || TxLogical > Limit ||
         (RxLogical & ~(ULONGLONG)DMA_ADDR_MASK & 7U) || RxLogical > Limit ||
         (TxLogical < RxLogical ? RxLogical - TxLogical : TxLogical - RxLogical) <
-            T70_BTIF_DMA_VFF_BYTES)
+            MTK_BTIF_DMA_VFF_BYTES)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     RtlZeroMemory(Dma, sizeof(*Dma));
     Dma->Io = *Io;
@@ -129,7 +129,7 @@ NTSTATUS T70BtifDmaAttach(T70_BTIF_DMA *Dma, const T70_BTIF_DMA_IO *Io,
     Dma->Vff[1] = RxVff;
     Dma->Logical[0] = TxLogical;
     Dma->Logical[1] = RxLogical;
-    for (unsigned Index = 0; Index < T70_BTIF_DMA_VFF_BYTES; ++Index) {
+    for (unsigned Index = 0; Index < MTK_BTIF_DMA_VFF_BYTES; ++Index) {
         Dma->Vff[0][Index] = 0; /* __GFP_ZERO */
         Dma->Vff[1][Index] = 0;
     }
@@ -137,7 +137,7 @@ NTSTATUS T70BtifDmaAttach(T70_BTIF_DMA *Dma, const T70_BTIF_DMA_IO *Io,
     return STATUS_SUCCESS;
 }
 
-BOOLEAN T70BtifDmaDetach(T70_BTIF_DMA *Dma)
+BOOLEAN MtkBtifDmaDetach(MTK_BTIF_DMA *Dma)
 {
     if (!Dma || Dma->Live) return FALSE;
     RtlZeroMemory(Dma, sizeof(*Dma));
@@ -146,7 +146,7 @@ BOOLEAN T70BtifDmaDetach(T70_BTIF_DMA *Dma)
 
 /* hal_btif_dma_hw_init for one direction, then hal_btif_dma_ctrl(ENABLE) and
  * hal_btif_{tx,rx}_mode_ctrl(BTIF_MODE_DMA), as _btif_{tx,rx}_dma_setup. */
-static NTSTATUS SetupChannel(T70_BTIF_DMA *Dma, unsigned Region)
+static NTSTATUS SetupChannel(MTK_BTIF_DMA *Dma, unsigned Region)
 {
     const BOOLEAN Tx = Region == REGION_TX;
     const ULONGLONG Logical = Dma->Logical[Channel(Region)];
@@ -170,7 +170,7 @@ static NTSTATUS SetupChannel(T70_BTIF_DMA *Dma, unsigned Region)
     }
     if ((Status = Wr(Dma, Region, DMA_VFF_ADDR, (unsigned)Logical)) != STATUS_SUCCESS ||
         (Status = Wr(Dma, Region, DMA_VFF_ADDR_H, (unsigned)(Logical >> 32))) != STATUS_SUCCESS ||
-        (Status = Wr(Dma, Region, DMA_VFF_LEN, T70_BTIF_DMA_VFF_BYTES)) != STATUS_SUCCESS ||
+        (Status = Wr(Dma, Region, DMA_VFF_LEN, MTK_BTIF_DMA_VFF_BYTES)) != STATUS_SUCCESS ||
         (Status = Wr(Dma, Region, DMA_VFF_WPT, 0)) != STATUS_SUCCESS ||
         (Status = Wr(Dma, Region, DMA_VFF_RPT, 0)) != STATUS_SUCCESS ||
         (Status = Wr(Dma, Region, DMA_VFF_THRE, Tx ? TX_THRE : RX_THRE)) != STATUS_SUCCESS)
@@ -188,7 +188,7 @@ static NTSTATUS SetupChannel(T70_BTIF_DMA *Dma, unsigned Region)
     if ((Status = Expect(Dma, Region, DMA_VFF_ADDR, DMA_ADDR_MASK,
                          (unsigned)Logical & DMA_ADDR_MASK)) != STATUS_SUCCESS ||
         (Status = Expect(Dma, Region, DMA_VFF_LEN, DMA_LEN_MASK,
-                         T70_BTIF_DMA_VFF_BYTES)) != STATUS_SUCCESS ||
+                         MTK_BTIF_DMA_VFF_BYTES)) != STATUS_SUCCESS ||
         (Status = Expect(Dma, Region, DMA_VFF_THRE, DMA_THRE_MASK,
                          Tx ? TX_THRE : RX_THRE)) != STATUS_SUCCESS)
         return Status;
@@ -196,7 +196,7 @@ static NTSTATUS SetupChannel(T70_BTIF_DMA *Dma, unsigned Region)
     return Modify(Dma, REGION_BTIF, BTIF_DMA_EN, 0, Tx ? BTIF_DMA_EN_TX : BTIF_DMA_EN_RX);
 }
 
-NTSTATUS T70BtifDmaStart(T70_BTIF_DMA *Dma)
+NTSTATUS MtkBtifDmaStart(MTK_BTIF_DMA *Dma)
 {
     unsigned Ier;
     NTSTATUS Status;
@@ -224,7 +224,7 @@ NTSTATUS T70BtifDmaStart(T70_BTIF_DMA *Dma)
 
 /* _tx_dma_flush. Stock tests (stop && DMA_STOP_BIT), so any nonzero STOP
  * register omits the flush. */
-static NTSTATUS TxFlush(T70_BTIF_DMA *Dma)
+static NTSTATUS TxFlush(MTK_BTIF_DMA *Dma)
 {
     unsigned Stop;
     if (!Rd(Dma, REGION_TX, DMA_STOP, &Stop)) return STATUS_IO_DEVICE_ERROR;
@@ -232,7 +232,7 @@ static NTSTATUS TxFlush(T70_BTIF_DMA *Dma)
 }
 
 /* hal_tx_dma_irq_handler. */
-static NTSTATUS TxInterrupt(T70_BTIF_DMA *Dma, BOOLEAN *Claimed)
+static NTSTATUS TxInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
 {
     unsigned Flag, Enable, Length, Valid, Left;
     NTSTATUS Status;
@@ -243,7 +243,7 @@ static NTSTATUS TxInterrupt(T70_BTIF_DMA *Dma, BOOLEAN *Claimed)
         !Rd(Dma, REGION_TX, DMA_VFF_VALID_SIZE, &Valid) ||
         !Rd(Dma, REGION_TX, DMA_VFF_LEFT_SIZE, &Left))
         return STATUS_IO_DEVICE_ERROR;
-    if (Length != T70_BTIF_DMA_VFF_BYTES || Left > Length || Valid > Length)
+    if (Length != MTK_BTIF_DMA_VFF_BYTES || Left > Length || Valid > Length)
         return STATUS_DEVICE_DATA_ERROR;
     if (Valid > 0 && Valid < 8) {
         /*
@@ -283,7 +283,7 @@ static NTSTATUS TxInterrupt(T70_BTIF_DMA *Dma, BOOLEAN *Claimed)
 }
 
 /* Head of hal_rx_dma_irq_handler: disable the RX IER, clear both flags. */
-static NTSTATUS RxAcknowledge(T70_BTIF_DMA *Dma, BOOLEAN *Claimed)
+static NTSTATUS RxAcknowledge(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
 {
     unsigned Flag, Enable;
     NTSTATUS Status;
@@ -297,7 +297,7 @@ static NTSTATUS RxAcknowledge(T70_BTIF_DMA *Dma, BOOLEAN *Claimed)
 
 /* The controller interrupt is masked in DMA mode; if it was found enabled,
  * mask it again and claim it. */
-static NTSTATUS ControllerInterrupt(T70_BTIF_DMA *Dma, BOOLEAN *Claimed)
+static NTSTATUS ControllerInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
 {
     unsigned Ier;
     if (!Rd(Dma, REGION_BTIF, BTIF_IER, &Ier)) return STATUS_IO_DEVICE_ERROR;
@@ -308,14 +308,14 @@ static NTSTATUS ControllerInterrupt(T70_BTIF_DMA *Dma, BOOLEAN *Claimed)
 static BOOLEAN ValidPointer(unsigned Pointer)
 {
     return !(Pointer & ~(DMA_PTR_MASK | DMA_PTR_WRAP)) &&
-           (Pointer & DMA_PTR_MASK) < T70_BTIF_DMA_VFF_BYTES;
+           (Pointer & DMA_PTR_MASK) < MTK_BTIF_DMA_VFF_BYTES;
 }
 
 /* Loop body of hal_rx_dma_irq_handler, bounded to Capacity bytes per pass.
  * Stock compares the WPT wrap with the last recorded one because it always
  * drains to WPT; a bounded pass compares it with the RPT wrap instead. */
-static NTSTATUS RxDrain(T70_BTIF_DMA *Dma, UCHAR *Out, ULONG Capacity,
-                        T70_BTIF_DMA_SERVICE *Result)
+static NTSTATUS RxDrain(MTK_BTIF_DMA *Dma, UCHAR *Out, ULONG Capacity,
+                        MTK_BTIF_DMA_SERVICE *Result)
 {
     unsigned Rpt, Wpt, Read, Write, Available, Count, Wrap;
     if (!Rd(Dma, REGION_RX, DMA_VFF_RPT, &Rpt) || !Rd(Dma, REGION_RX, DMA_VFF_WPT, &Wpt))
@@ -325,7 +325,7 @@ static NTSTATUS RxDrain(T70_BTIF_DMA *Dma, UCHAR *Out, ULONG Capacity,
     Write = Wpt & DMA_PTR_MASK;
     if ((Rpt ^ Wpt) & DMA_PTR_WRAP) {
         if (Write > Read) return STATUS_DEVICE_DATA_ERROR;
-        Available = Write + T70_BTIF_DMA_VFF_BYTES - Read;
+        Available = Write + MTK_BTIF_DMA_VFF_BYTES - Read;
     } else {
         if (Write < Read) return STATUS_DEVICE_DATA_ERROR;
         Available = Write - Read;
@@ -336,37 +336,37 @@ static NTSTATUS RxDrain(T70_BTIF_DMA *Dma, UCHAR *Out, ULONG Capacity,
     /* The device wrote the bytes before WPT; order the buffer reads after it. */
     Dma->Io.Barrier(Dma->Io.Context);
     for (unsigned Index = 0; Index < Count; ++Index)
-        Out[Index] = Dma->Vff[1][(Read + Index) % T70_BTIF_DMA_VFF_BYTES];
+        Out[Index] = Dma->Vff[1][(Read + Index) % MTK_BTIF_DMA_VFF_BYTES];
     /* "mb(); for dma irq" before RPT releases the space. */
     Dma->Io.Barrier(Dma->Io.Context);
     Wrap = Rpt & DMA_PTR_WRAP;
     Read += Count;
-    if (Read >= T70_BTIF_DMA_VFF_BYTES) {
-        Read -= T70_BTIF_DMA_VFF_BYTES;
+    if (Read >= MTK_BTIF_DMA_VFF_BYTES) {
+        Read -= MTK_BTIF_DMA_VFF_BYTES;
         Wrap ^= DMA_PTR_WRAP;
     }
     Result->Received = Count;
     return Wr(Dma, REGION_RX, DMA_VFF_RPT, Read | Wrap);
 }
 
-NTSTATUS T70BtifDmaService(T70_BTIF_DMA *Dma, ULONG Line, BOOLEAN First,
-                           UCHAR *Rx, ULONG Capacity, T70_BTIF_DMA_SERVICE *Result)
+NTSTATUS MtkBtifDmaService(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN First,
+                           UCHAR *Rx, ULONG Capacity, MTK_BTIF_DMA_SERVICE *Result)
 {
     NTSTATUS Status = STATUS_SUCCESS;
     if (!Result) return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(Result, sizeof(*Result));
-    if (!Dma || !Rx || !Capacity || Capacity > MTK_BTIF_RX_BUDGET || Line > T70_BTIF_LINE_RX_DMA)
+    if (!Dma || !Rx || !Capacity || Capacity > MTK_BTIF_RX_BUDGET || Line > MTK_BTIF_LINE_RX_DMA)
         return STATUS_INVALID_PARAMETER;
     if (!Dma->Running || Dma->Faulted) return STATUS_DEVICE_NOT_READY;
     if (First) {
-        if (Line == T70_BTIF_LINE_BTIF) Status = ControllerInterrupt(Dma, &Result->Claimed);
-        else if (Line == T70_BTIF_LINE_TX_DMA) Status = TxInterrupt(Dma, &Result->Claimed);
-        else if (Line == T70_BTIF_LINE_RX_DMA) Status = RxAcknowledge(Dma, &Result->Claimed);
+        if (Line == MTK_BTIF_LINE_BTIF) Status = ControllerInterrupt(Dma, &Result->Claimed);
+        else if (Line == MTK_BTIF_LINE_TX_DMA) Status = TxInterrupt(Dma, &Result->Claimed);
+        else if (Line == MTK_BTIF_LINE_RX_DMA) Status = RxAcknowledge(Dma, &Result->Claimed);
         if (Status != STATUS_SUCCESS) return Fail(Dma, Status);
     }
     Status = RxDrain(Dma, Rx, Capacity, Result);
     if (Status != STATUS_SUCCESS) return Fail(Dma, Status);
-    if (First && Line == T70_BTIF_LINE_RX_DMA && Result->Claimed) {
+    if (First && Line == MTK_BTIF_LINE_RX_DMA && Result->Claimed) {
         /* An RX flag that keeps returning with no data would refire forever;
          * the RX IER stays disabled from the acknowledgement. */
         if (Result->Received) Dma->RxEmpty = 0;
@@ -375,7 +375,7 @@ NTSTATUS T70BtifDmaService(T70_BTIF_DMA *Dma, ULONG Line, BOOLEAN First,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70BtifDmaRearmRx(T70_BTIF_DMA *Dma)
+NTSTATUS MtkBtifDmaRearmRx(MTK_BTIF_DMA *Dma)
 {
     NTSTATUS Status;
     if (!Dma || !Dma->Running || Dma->Faulted) return STATUS_DEVICE_NOT_READY;
@@ -392,7 +392,7 @@ static BOOLEAN ValidCore(const MTK_BTIF_CORE *Core)
 }
 
 /* hal_dma_send_data with _btif_dma_write's room check folded in. */
-static NTSTATUS Send(T70_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitted)
+static NTSTATUS Send(MTK_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitted)
 {
     unsigned Room, Pointer, Write, Wrap, Count, Flush, Valid;
     NTSTATUS Status;
@@ -401,19 +401,19 @@ static NTSTATUS Send(T70_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitted)
         return Status;
     if (!Rd(Dma, REGION_TX, DMA_VFF_LEFT_SIZE, &Room) || !Rd(Dma, REGION_TX, DMA_VFF_WPT, &Pointer))
         return STATUS_IO_DEVICE_ERROR;
-    if (Room > T70_BTIF_DMA_VFF_BYTES || !ValidPointer(Pointer)) return STATUS_DEVICE_DATA_ERROR;
+    if (Room > MTK_BTIF_DMA_VFF_BYTES || !ValidPointer(Pointer)) return STATUS_DEVICE_DATA_ERROR;
     Count = Core->Count < Room ? Core->Count : Room;
     if (Count) {
         Write = Pointer & DMA_PTR_MASK;
         Wrap = Pointer & DMA_PTR_WRAP;
         for (unsigned Index = 0; Index < Count; ++Index)
-            Dma->Vff[0][(Write + Index) % T70_BTIF_DMA_VFF_BYTES] =
+            Dma->Vff[0][(Write + Index) % MTK_BTIF_DMA_VFF_BYTES] =
                 Core->Tx[(Core->Head + Index) & (MTK_BTIF_TX_BYTES - 1U)];
         /* "make sure all data write to memory area tx vfifo locates" */
         Dma->Io.Barrier(Dma->Io.Context);
         Write += Count;
-        if (Write >= T70_BTIF_DMA_VFF_BYTES) {
-            Write -= T70_BTIF_DMA_VFF_BYTES;
+        if (Write >= MTK_BTIF_DMA_VFF_BYTES) {
+            Write -= MTK_BTIF_DMA_VFF_BYTES;
             Wrap ^= DMA_PTR_WRAP;
         }
         /* hal_dma_is_tx_allow: wait out a flush once before moving WPT. */
@@ -445,7 +445,7 @@ static NTSTATUS Send(T70_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitted)
     return Modify(Dma, REGION_TX, DMA_INT_EN, 0, TX_DMA_INTEN_BIT);
 }
 
-NTSTATUS T70BtifDmaSend(T70_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitted)
+NTSTATUS MtkBtifDmaSend(MTK_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitted)
 {
     NTSTATUS Status;
     if (!Transmitted) return STATUS_INVALID_PARAMETER;
@@ -459,7 +459,7 @@ NTSTATUS T70BtifDmaSend(T70_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitt
     return Status == STATUS_SUCCESS ? Status : Fail(Dma, Status);
 }
 
-NTSTATUS T70BtifDmaMask(T70_BTIF_DMA *Dma)
+NTSTATUS MtkBtifDmaMask(MTK_BTIF_DMA *Dma)
 {
     unsigned Enable;
     NTSTATUS Status;
@@ -477,7 +477,7 @@ NTSTATUS T70BtifDmaMask(T70_BTIF_DMA *Dma)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70BtifDmaUnmask(T70_BTIF_DMA *Dma)
+NTSTATUS MtkBtifDmaUnmask(MTK_BTIF_DMA *Dma)
 {
     NTSTATUS Status = STATUS_SUCCESS;
     if (!Dma || !Dma->Running || Dma->Faulted) return STATUS_DEVICE_NOT_READY;
@@ -492,7 +492,7 @@ NTSTATUS T70BtifDmaUnmask(T70_BTIF_DMA *Dma)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70BtifDmaQuiet(T70_BTIF_DMA *Dma, BOOLEAN *TxLive, BOOLEAN *RxLive)
+NTSTATUS MtkBtifDmaQuiet(MTK_BTIF_DMA *Dma, BOOLEAN *TxLive, BOOLEAN *RxLive)
 {
     unsigned Enable;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -519,7 +519,7 @@ NTSTATUS T70BtifDmaQuiet(T70_BTIF_DMA *Dma, BOOLEAN *TxLive, BOOLEAN *RxLive)
 /* btif_{tx,rx}_dma_ctrl(DMA_CTRL_DISABLE): set STOP until it reads clear,
  * for at most BTIF_STOP_DMA_TIME. Stock reports success after a timeout;
  * here a timeout is a failure. */
-static NTSTATUS StopChannel(T70_BTIF_DMA *Dma, unsigned Region)
+static NTSTATUS StopChannel(MTK_BTIF_DMA *Dma, unsigned Region)
 {
     unsigned Stop;
     for (unsigned Poll = 0; Poll < STOP_POLLS; ++Poll) {
@@ -532,7 +532,7 @@ static NTSTATUS StopChannel(T70_BTIF_DMA *Dma, unsigned Region)
     return STATUS_IO_TIMEOUT;
 }
 
-static NTSTATUS Disable(T70_BTIF_DMA *Dma, BOOLEAN Force)
+static NTSTATUS Disable(MTK_BTIF_DMA *Dma, BOOLEAN Force)
 {
     static const struct { unsigned Region, Offset, Clear; } Steps[] = {
         {REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT},
@@ -570,7 +570,7 @@ static NTSTATUS Disable(T70_BTIF_DMA *Dma, BOOLEAN Force)
 /* btif_is_tx_complete (hal_dma_is_tx_complete; tx_done is 1 with
  * MTK_BTIF_ENABLE_CLK_REF_COUNTER) and btif_is_rx_complete
  * (hal_dma_rx_has_pending). */
-static NTSTATUS Idle(T70_BTIF_DMA *Dma, const MTK_BTIF_CORE *Core)
+static NTSTATUS Idle(MTK_BTIF_DMA *Dma, const MTK_BTIF_CORE *Core)
 {
     unsigned Valid, Buffered, Enable, Stop, Wpt, Rpt;
     if (!ValidCore(Core)) return STATUS_INVALID_PARAMETER;
@@ -593,7 +593,7 @@ static NTSTATUS Idle(T70_BTIF_DMA *Dma, const MTK_BTIF_CORE *Core)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS T70BtifDmaStop(T70_BTIF_DMA *Dma, const MTK_BTIF_CORE *Core)
+NTSTATUS MtkBtifDmaStop(MTK_BTIF_DMA *Dma, const MTK_BTIF_CORE *Core)
 {
     if (!Dma) return STATUS_INVALID_PARAMETER;
     if (!Dma->Live) return STATUS_SUCCESS;
@@ -604,7 +604,7 @@ NTSTATUS T70BtifDmaStop(T70_BTIF_DMA *Dma, const MTK_BTIF_CORE *Core)
     return Disable(Dma, FALSE);
 }
 
-NTSTATUS T70BtifDmaHalt(T70_BTIF_DMA *Dma)
+NTSTATUS MtkBtifDmaHalt(MTK_BTIF_DMA *Dma)
 {
     if (!Dma) return STATUS_INVALID_PARAMETER;
     return Dma->Live ? Disable(Dma, TRUE) : STATUS_SUCCESS;

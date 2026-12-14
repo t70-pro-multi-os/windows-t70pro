@@ -25,20 +25,20 @@ void *ExAllocatePool2(uint64_t Flags,size_t Bytes,ULONG Tag){
 void ExFreePoolWithTag(void *P,ULONG Tag){C(Tag==0x53573754&&Parent.Refs==2&&Destroyed==1);Freed++;free(P);}
 void *MmMapIoSpaceEx(PHYSICAL_ADDRESS,size_t,ULONG){assert(false);return nullptr;}
 void MmUnmapIoSpace(void *,size_t){assert(false);}
-extern "C" int32_t T70AfeMappedRead32(void *,uint32_t,uint32_t *){assert(false);return -1;}
-extern "C" int32_t T70AfeMappedWrite32(void *,uint32_t,uint32_t){assert(false);return -1;}
-static_assert(std::is_abstract<T70WaveRtComStreamBase>::value,"hardware providers must remain mandatory");
-class Fake final:public T70WaveRtComStreamBase{
-public:Fake(PUNKNOWN O,const T70_AFE_PREPARED &P):T70WaveRtComStreamBase(O,P,nullptr,nullptr,nullptr,nullptr){}
+extern "C" int32_t MtkAfeMappedRead32(void *,uint32_t,uint32_t *){assert(false);return -1;}
+extern "C" int32_t MtkAfeMappedWrite32(void *,uint32_t,uint32_t){assert(false);return -1;}
+static_assert(std::is_abstract<MtkWaveRtComStreamBase>::value,"hardware providers must remain mandatory");
+class Fake final:public MtkWaveRtComStreamBase{
+public:Fake(PUNKNOWN O,const MTK_AFE_PREPARED &P):MtkWaveRtComStreamBase(O,P,nullptr,nullptr,nullptr,nullptr){}
  ~Fake()override{C(::Parent.Refs==2&&Freed==0);Destroyed++;}
  void GetHWLatency(KSRTAUDIO_HWLATENCY *)override{assert(false);}
  NTSTATUS PinRecoveryLifetime()override{return STATUS_DEVICE_NOT_READY;}
  void UnpinRecoveryLifetime()override{assert(false);}
- NTSTATUS VerifyClientMapping(const T70_WAVERT_DMA_OWNER &)override{return STATUS_DEVICE_NOT_READY;}
+ NTSTATUS VerifyClientMapping(const MTK_WAVERT_DMA_OWNER &)override{return STATUS_DEVICE_NOT_READY;}
  NTSTATUS RemoveHardwareReferences()override{return STATUS_DEVICE_NOT_READY;}
 };
 int main(){
- T70_AFE_PREPARED P;C(T70AfeDl1Prepare(48000,T70AfeS16Le,2,0,512,256,&P));
+ MTK_AFE_PREPARED P;C(MtkAfeDl1Prepare(48000,MtkAfeS16Le,2,0,512,256,&P));
  Fail=true;C(new Fake(&Parent,P)==nullptr);C(Parent.Refs==1&&!Allocated&&!Destroyed);Fail=false;
  Fake *S=new Fake(&Parent,P);C(S&&Parent.Refs==2&&Allocated==1);
  const GUID Unknown={0,0,0,{0xc0,0,0,0,0,0,0,0x46}};

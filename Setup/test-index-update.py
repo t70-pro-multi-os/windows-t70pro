@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Exercise the exact input checks of the integrated Windows driver set."""
+from pathlib import Path
+import runpy
+from tempfile import TemporaryDirectory
+import unittest
+
+index = runpy.run_path(str(Path(__file__).with_name('index-update.py')))['build_index']
+
+
+class SetTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / 'T70 ! input'
+        for name in ('Remove.txt', 'Remove-Old.ps1', 'Certs/T70Pro-Setup-Test-CA.cer',
+                     'Certs/T70Pro-Setup-Test-Publisher.cer'):
+            self.file(name)
+        self.add_driver('MtkUsb')
+        self.add_driver('MtkGpio')
+        self.add_driver('MtkBattery')
+
+    def file(self, name, data=b'test'):
+        p = self.root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+    def add_driver(self, name):
+        base = 'Drivers/' + name + '/' + name
+        content = 'CatalogFile='+name+'.cat\r\n'
+        devices = {'MtkUsb': ('HANA67AC', '0.3.11.4'), 'MtkBattery': ('HANA67AE', '0.1.5.4'), 'MtkAudio': ('HANA67AD', '0.3.1.5'),
+                   'MtkGpio': ('HANA678A', '0.1.7.2'), 'MtkCameraHub': ('HANA67AB', '0.1.1.1')}
+        if name in devices:
+            hid, version = devices[name]
+            content += f'DriverVer=12/12/2026,{version}\r\n%Description%=Install,ACPI\\{hid}\r\n'
+        if name == 'maliwddm':
+            content += '[SourceDisksFiles]\r\nmaliwddm.sys = 1\r\nmalivk.json=1\r\nmaliwddm.man=1\r\n[Manufacturer]\r\n'
+            self.file(base.rsplit('/',1)[0] + '/malivk.json')
+            self.file(base+'.man')
+        self.file(base+'.inf', content.encode())
+        self.file(base+'.cat')
+        self.file(base+'.sys')
+
+    def test_output_and_audio_binding(self):
+        self.add_driver('MtkCameraHub')
+        self.add_driver('MtkAudio')
+        self.assertEqual(index(self.root)[1], 5)
+        for name, current, previous in (
+            ('MtkUsb', b'HANA67AC', b'HANA678D'),
+            ('MtkBattery', b'HANA67AE', b'HANA679B'),
+            ('MtkAudio', b'HANA67AD', b'HANA6793'),
+            ('MtkCameraHub', b'HANA67AB', b'HANA67A8'),
+        ):
+            inf = self.root / 'Drivers' / name / (name + '.inf')
+            valid = inf.read_bytes()
+            for invalid in (valid.replace(current, previous),
+                            valid.replace(current, current + b',ACPI\\' + previous),
+                            valid + b'%Old%=Install,ACPI\\' + previous + b'\r\n'):
+                inf.write_bytes(invalid)
+                with self.assertRaisesRegex(ValueError, 'hardware ID'):
+                    index(self.root)
+            inf.write_bytes(valid)
+
+    def test_usb_requires_output_provider(self):
+        import shutil
+        folder = self.root / 'Drivers/MtkGpio'
+        inf = folder / 'MtkGpio.inf'
+        inf.write_bytes(inf.read_bytes().replace(b'0.1.7.2', b'0.1.7.1'))
+        with self.assertRaisesRegex(ValueError, 'driver version'):
+            index(self.root)
+        shutil.rmtree(folder)
+        with self.assertRaisesRegex(ValueError, 'requires MtkGpio'):
+            index(self.root)
+
+    def test_charger_pair(self):
+        import shutil
+        for driver, version, older in [('MtkBattery', b'0.1.5.4', b'0.1.5.3'),
+                                       ('MtkUsb', b'0.3.11.4', b'0.3.11.3')]:
+            inf = self.root / 'Drivers' / driver / (driver + '.inf')
+            valid = inf.read_bytes()
+            inf.write_bytes(valid.replace(version, older))
+            with self.assertRaisesRegex(ValueError, 'driver version'):
+                index(self.root)
+            inf.write_bytes(valid)
+        shutil.rmtree(self.root / 'Drivers/MtkBattery')
+        with self.assertRaisesRegex(ValueError, 'requires MtkBattery'):
+            index(self.root)
+
+    def test_no_pre_contract_builds(self):
+        for name in ('MtkUsb', 'MtkCameraHub', 'MtkAudio'):
+            self.add_driver(name)
+            inf = self.root / 'Drivers' / name / (name + '.inf')
+            valid = inf.read_bytes()
+            inf.write_bytes(valid.replace(b',0.', b',0.0.0.0 ;'))
+            with self.assertRaisesRegex(ValueError, 'driver version'):
+                index(self.root)
+            inf.write_bytes(valid)
+
+    def test_has_both_hal_certificates_for_the_timer(self):
+        self.add_driver('MtkSystTimer')
+        with self.assertRaisesRegex(ValueError, 'certificate set'):
+            index(self.root)
+        self.file('Certs/T70HALROOT.cer')
+        with self.assertRaisesRegex(ValueError, 'certificate set'):
+            index(self.root)
+        self.file('Certs/T70HALEXT.cer')
+        digest, count = index(self.root)
+        self.assertEqual(count, 4)
+        self.assertIn(b'Certs/T70HALROOT.cer', digest)
+        self.assertIn(b'Certs/T70HALEXT.cer', digest)
+
+    def test_complete(self):
+        self.add_driver('HimaxTouch')
+        digest, count = index(self.root)
+        self.assertEqual(count, 4)
+        self.assertEqual(len(digest.splitlines()), 16)
+        self.assertEqual(digest, index(self.root)[0])
+        self.file('Drivers/MtkUsb/MtkUsb.sys', b'changed')
+        self.assertNotEqual(digest, index(self.root)[0])
+
+    def test_missing_catalog(self):
+        (self.root / 'Drivers/MtkUsb/MtkUsb.cat').unlink()
+        with self.assertRaisesRegex(ValueError, 'Incomplete'):
+            index(self.root)
+
+    def test_cross_package_collision(self):
+        self.add_driver('HimaxTouch')
+        self.file('Drivers/HimaxTouch/mtkusb.SYS')
+        with self.assertRaisesRegex(ValueError, 'collision'):
+            index(self.root)
+
+    def test_shared_firmware(self):
+        for name in ("MtkConn", "MtkWlan"):
+            self.add_driver(name)
+        first = "Drivers/MtkConn/WIFI_RAM_CODE_soc2_2_1d_1.bin"
+        second = "Drivers/MtkWlan/wifi_ram_code_soc2_2_1d_1.BIN"
+        self.file(first, b"same firmware")
+        other = self.file(second, b"same firmware")
+        manifest, count = index(self.root)
+        self.assertEqual(count, 5)
+        self.assertIn(first.encode(), manifest)
+        self.assertIn(second.encode(), manifest)
+        other.write_bytes(b"different firmware")
+        with self.assertRaisesRegex(ValueError, "collision"):
+            index(self.root)
+
+    def test_gnss_engine_and_unicode_audio_inf(self):
+        self.add_driver('MtkGnss')
+        self.add_driver('MtkAudio')
+        so = 'Drivers/MtkGnss/libmnl.so'
+        xml = 'Drivers/MtkGnss/MNL_Config.xml'
+        self.file(so)
+        self.file(xml)
+        inf = self.root / 'Drivers/MtkAudio/MtkAudio.inf'
+        inf.write_text(inf.read_text(), encoding='utf-16')
+        manifest, count = index(self.root)
+        self.assertEqual(count, 5)
+        self.assertIn(so.encode(), manifest)
+        self.assertIn(xml.encode(), manifest)
+        self.file('Drivers/MtkUsb/libmnl.so')
+        with self.assertRaisesRegex(ValueError, 'Unexpected driver file'):
+            index(self.root)
+
+    def test_catalog_name(self):
+        self.file('Drivers/MtkUsb/MtkUsb.inf', b'CatalogFile=other.cat')
+        with self.assertRaisesRegex(ValueError, 'Catalog mismatch'):
+            index(self.root)
+
+    def test_no_extraneous_files(self):
+        self.file('Drivers/MtkUsb/test.cmd')
+        with self.assertRaisesRegex(ValueError, 'Unexpected'):
+            index(self.root)
+
+    def test_gpu_contract(self):
+        self.add_driver('maliwddm')
+        with self.assertRaisesRegex(ValueError, 'requires MtkSpm'):
+            index(self.root)
+        self.add_driver('MtkSpm')
+        self.assertEqual(index(self.root)[1], 5)
+        (self.root / 'Drivers/maliwddm/malivk.json').unlink()
+        with self.assertRaisesRegex(ValueError, 'Incomplete GPU'):
+            index(self.root)
+
+    def test_gpu_excludes_compute_only(self):
+        self.add_driver('maliwddm')
+        self.add_driver('MtkSpm')
+        self.add_driver('malikm')
+        with self.assertRaisesRegex(ValueError, 'Conflicting'):
+            index(self.root)
+
+    def test_no_other_display(self):
+        self.add_driver('MtkDisplay')
+        self.add_driver('maliwddm')
+        with self.assertRaisesRegex(ValueError, 'Conflicting'):
+            index(self.root)
+
+
+if __name__ == '__main__':
+    unittest.main()

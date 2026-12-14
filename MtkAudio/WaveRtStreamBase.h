@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVERT_STREAM_BASE_H
-#define T70_WAVERT_STREAM_BASE_H
+#ifndef MTK_WAVERT_STREAM_BASE_H
+#define MTK_WAVERT_STREAM_BASE_H
 #include <portcls.h>
 #include "WaveRtDmaOwner.h"
 extern "C" {
@@ -18,14 +18,14 @@ extern "C" {
  * State is deliberately final/fail-closed in this integration stage. Actual
  * running requires revising this class together with SetFormat/buffer lifetime;
  * this base never enables DMA or claims an unknown hardware state is stopped. */
-struct T70_STREAM_CONFIG_RESULT {
+struct MTK_STREAM_CONFIG_RESULT {
  bool BeginAttempted,EndAttempted,DmaLeaseHeld;
  NTSTATUS BeginStatus,EndStatus;
- T70_MAPPED_CONFIG_RESULT Mapped;
+ MTK_MAPPED_CONFIG_RESULT Mapped;
 };
-class T70WaveRtStreamBase : public IMiniportWaveRTStream {
+class MtkWaveRtStreamBase : public IMiniportWaveRTStream {
 public:
- explicit T70WaveRtStreamBase(const T70_AFE_PREPARED &InitialPlan);
+ explicit MtkWaveRtStreamBase(const MTK_AFE_PREPARED &InitialPlan);
  STDMETHODIMP_(NTSTATUS) SetFormat(PKSDATAFORMAT DataFormat) override;
  STDMETHODIMP_(NTSTATUS) SetState(KSSTATE State) override final;
  STDMETHODIMP_(NTSTATUS) GetPosition(PKSAUDIO_POSITION Position) override;
@@ -39,15 +39,15 @@ public:
   * Caller must retain both owners, resolve AFE End failure and independently
   * remove hardware buffer references before DmaEndUse; no automatic release.
   * Result is callback progress, never readiness or DMA-stop proof. */
- T70_STREAM_CONFIG_RESULT ConfigureMapped(T70_WAVERT_DMA_OWNER *Dma,T70_AFE_MAPPING_OWNER *Afe);
- bool CopyPlan(T70_AFE_PREPARED *Out) const;
+ MTK_STREAM_CONFIG_RESULT ConfigureMapped(MTK_WAVERT_DMA_OWNER *Dma,MTK_AFE_MAPPING_OWNER *Afe);
+ bool CopyPlan(MTK_AFE_PREPARED *Out) const;
 protected:
- ~T70WaveRtStreamBase() = default;
+ ~MtkWaveRtStreamBase() = default;
 private:
- T70_AFE_PREPARED Plan;
+ MTK_AFE_PREPARED Plan;
  bool Valid;
  bool ConfigurationAttempted;
- T70WaveRtStreamBase(const T70WaveRtStreamBase &) = delete;
- T70WaveRtStreamBase &operator=(const T70WaveRtStreamBase &) = delete;
+ MtkWaveRtStreamBase(const MtkWaveRtStreamBase &) = delete;
+ MtkWaveRtStreamBase &operator=(const MtkWaveRtStreamBase &) = delete;
 };
 #endif

@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 SILICIUM = HERE.parents[1]
 PROJECT = SILICIUM.parent
 MESA = PROJECT / "mesa"
-BUILD = MESA / "build-t70pro-panvk"
+BUILD = MESA / "build-woa-panvk"
 REPORT = PROJECT / "analysis" / "panvk-build.json"
 
 
@@ -231,7 +231,7 @@ def prepare_wayland(root: Path) -> tuple[list[Path], dict]:
     if tool_version(str(scanner), ["--version"]) != "wayland-scanner 1.24.0":
         raise RuntimeError("The scanner must match the builder Wayland 1.24.0 library")
     output = BUILD / "src/loader"
-    check_dir = BUILD / "t70-wayland-protocol-check"
+    check_dir = BUILD / "woa-wayland-protocol-check"
     output.mkdir(parents=True, exist_ok=True)
     check_dir.mkdir(parents=True, exist_ok=True)
     xmls = [root / "usr/share/wayland-protocols" / name for name in WAYLAND_PROTOCOLS]
@@ -344,7 +344,7 @@ def macos_cross_icd(jobs: int) -> int:
     old_icd = BUILD / "src/panfrost/vulkan/libvulkan_panfrost.so"
     if sha256(old_icd) != original["artifacts"]["panvk_icd"]["sha256"]:
         raise RuntimeError("Retained ICD does not match its build record")
-    zig = Path(os.environ.get("T70_MALI_ZIG", "/private/tmp/t70-mali-python/ziglang/zig"))
+    zig = Path(os.environ.get("MTK_MALI_ZIG", "/private/tmp/woa-mali-python/ziglang/zig"))
     if not zig.is_file():
         raise RuntimeError("Existing Zig compiler not found")
     vm_project = str(Path(vm_mesa).parent)
@@ -374,7 +374,7 @@ def macos_cross_icd(jobs: int) -> int:
                      MESA / "src/loader/loader_wayland_helper.c", *protocol_sources]
     for source in extra_sources:
         relative = os.path.relpath(source, BUILD)
-        output = "src/vulkan/wsi/libvulkan_wsi.a.p/t70-wayland-" + source.name + ".o"
+        output = "src/vulkan/wsi/libvulkan_wsi.a.p/woa-wayland-" + source.name + ".o"
         edges[output] = {"out": [output], "in": [relative], "rule": "c_COMPILER",
                          "ARGS": edges[wsi_object]["ARGS"]}
         wsi_archive["in"].append(output)
@@ -422,9 +422,9 @@ def macos_cross_icd(jobs: int) -> int:
         return {str(path): sha256(path) for path in sorted(inputs) if path.is_file()}
     snapshot = input_snapshot()
     snapshot_hash = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
-    state_file = BUILD / "t70-macos-cross-state.json"
+    state_file = BUILD / "woa-macos-cross-state.json"
     state = json.loads(state_file.read_text()) if state_file.exists() else {}
-    cc = Path(os.environ.get("T70_PANVK_CC", "/usr/bin/clang"))
+    cc = Path(os.environ.get("MTK_PANVK_CC", "/usr/bin/clang"))
     compiler_hash = sha256(cc)
     skipped = {"-mtls-dialect=desc", "-flifetime-dse=1", "-DHAVE___BUILTIN_ADD_OVERFLOW_P",
                "-DHAVE___BUILTIN_SUB_OVERFLOW_P", "-DHAVE___BUILTIN_MUL_OVERFLOW_P",
@@ -461,7 +461,7 @@ def macos_cross_icd(jobs: int) -> int:
     rebuilt = reused = 0
     try:
         # Check newly enabled WSI sources before the full ICD object graph.
-        new_edges = [edge for edge in compile_edges if "/t70-wayland-" in edge["out"][0]]
+        new_edges = [edge for edge in compile_edges if "/woa-wayland-" in edge["out"][0]]
         for edge in new_edges:
             output, record, command, cached = compile_one(edge)
             state[output] = record
@@ -610,7 +610,7 @@ def artifact_for(targets: list[dict], name: str) -> Path:
 
 
 def compile_smoke(compiler: Path, disassembler: Path) -> dict:
-    smoke_dir = BUILD / "t70-g57-offline-smoke"
+    smoke_dir = BUILD / "woa-g57-offline-smoke"
     smoke_dir.mkdir(parents=True, exist_ok=True)
     asm = smoke_dir / "store_constant.spvasm"
     spirv = smoke_dir / "store_constant.spv"
@@ -623,7 +623,7 @@ def compile_smoke(compiler: Path, disassembler: Path) -> dict:
     spirv_val = os.environ.get("SPIRV_VAL", "spirv-val")
     run([spirv_as, "--target-env", "opencl2.2", str(asm), "-o", str(spirv)])
     run([spirv_val, "--target-env", "opencl2.2", str(spirv)])
-    run([str(compiler), "t70_store_constant", "9", str(spirv), str(out_h), str(out_c)])
+    run([str(compiler), "mtk_store_constant", "9", str(spirv), str(out_h), str(out_c)])
 
     generated = out_c.read_text(encoding="utf-8")
     match = re.search(
@@ -858,7 +858,7 @@ def main() -> int:
             "hardware_usable": False,
             "limitations": [
                 "The shader check exercises the Mesa arch-9 Valhall compiler and disassembler only.",
-                "It does not establish compatibility with the stock T70Pro kbase kernel ABI.",
+                "It does not establish compatibility with the stock MT6789 kbase kernel ABI.",
                 "No Mali device node was opened and no PanVK Vulkan runtime was launched.",
                 "A successful native build does not establish boot, display, memory-management, or application support.",
             ],

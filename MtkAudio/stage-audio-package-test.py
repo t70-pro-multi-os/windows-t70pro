@@ -20,7 +20,7 @@ spec.loader.exec_module(m)
 
 class StagingTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix='t70-package-fixture-')
+        self.tmp = tempfile.TemporaryDirectory(prefix='woa-package-fixture-')
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.output = self.base / 'package'
@@ -77,14 +77,33 @@ class StagingTests(unittest.TestCase):
         crlf = source.replace(b'\n', b'\r\n')
         self.assertEqual(m.enable_acf(crlf), staged.replace(b'\n', b'\r\n'))
 
+    def test_only_the_new_afe_id_can_bind(self):
+        source = self.inf.read_bytes()
+        current, old = rb'ACPI\HANA67AD', rb'ACPI\HANA6793'
+        self.assertEqual(source.count(current), 1)
+        for acf in (False, True):
+            inf = m.enable_acf(source) if acf else source
+            for replacement in (old, current + b',' + old,
+                                current + b'\n%Description%=Install,' + old,
+                                current + b'\n[Models]\n%Description%=Install,' + old):
+                with self.subTest(acf=acf, model=replacement):
+                    with self.assertRaisesRegex(ValueError, 'AFE hardware ID'):
+                        m.verify_inf(inf.replace(current, replacement), acf)
+
     def test_success_without_acf(self):
         self.save()
         r = self.stage(acf=False)
         self.assertEqual({p.name for p in self.output.iterdir()}, {'MtkAudio.sys', 'MtkAudio.inf', 'manifest.json'})
-        self.assertEqual((self.output / 'MtkAudio.inf').read_bytes(), self.inf.read_bytes())
+        staged = (self.output / 'MtkAudio.inf').read_bytes()
+        self.assertEqual(staged, m.unicode_inf(self.inf.read_bytes()))
+        self.assertEqual(staged[:2], b'\xff\xfe')
+        self.assertEqual(staged[2:].decode('utf-16-le'), self.inf.read_bytes().decode('utf-8'))
+        self.assertEqual(m.verify_inf(staged, False), '1.33')
         self.assertEqual((self.output / 'MtkAudio.sys').read_bytes(), self.image)
         self.assertEqual(set(r['files']), {'MtkAudio.sys', 'MtkAudio.inf'})
-        self.assertEqual(r['files']['MtkAudio.inf'], r['source_inf_sha256'])
+        self.assertEqual(r['files']['MtkAudio.inf'], m.sha(staged))
+        self.assertNotEqual(r['files']['MtkAudio.inf'], r['source_inf_sha256'])
+        self.assertIn('UTF-16LE', r['inf_encoding'])
         self.assertIn('held powered down', r['amplifier_profile'])
         self.assertEqual(r['stock_acf_device_path'], '/vendor/firmware/aw882xx_acf.bin')
         self.assertEqual(r['kmdf_library_version'], '1.33')
@@ -97,7 +116,9 @@ class StagingTests(unittest.TestCase):
         self.assertEqual((self.output / 'aw882xx_acf.bin').read_bytes(), self.acf.read_bytes())
         self.assertEqual(r['files']['aw882xx_acf.bin'], m.sha(self.acf.read_bytes()))
         self.assertEqual((self.output / 'MtkAudio.sys').read_bytes(), self.image)
-        self.assertEqual((self.output / 'MtkAudio.inf').read_bytes(), m.enable_acf(self.inf.read_bytes()))
+        staged = (self.output / 'MtkAudio.inf').read_bytes()
+        self.assertEqual(staged, m.unicode_inf(m.enable_acf(self.inf.read_bytes())))
+        self.assertEqual(m.verify_inf(staged, True), '1.33')
         self.assertNotEqual(r['files']['MtkAudio.inf'], r['source_inf_sha256'])
         self.assertEqual(r['status'], 'unsigned_unvalidated_staging_only')
         self.assertIn('/os:10_GE_ARM64', r['inf2cat_command_template'])
@@ -106,7 +127,7 @@ class StagingTests(unittest.TestCase):
 
     def test_report_failures_no_directory(self):
         cases = [('audit_completed', False), ('driver_link_succeeded', False),
-                 ('link', {'exit': 1}), ('unresolved_project_symbols', ['T70Missing']),
+                 ('link', {'exit': 1}), ('unresolved_project_symbols', ['MtkMissing']),
                  ('components', []), ('project_headers_sha256', {}),
                  ('kmdf', {}), ('kmdf', {'headers': '1.35', 'libraries': '1.35', 'KMDF_MINIMUM_VERSION_REQUIRED': 33}),
                  ('kmdf', {'headers': '1.33', 'libraries': '1.33', 'KMDF_MINIMUM_VERSION_REQUIRED': 31}),
@@ -131,7 +152,7 @@ class StagingTests(unittest.TestCase):
         (self.base / 'MtkAudio.sys').write_bytes(b'corrupt')
         with self.assertRaises(ValueError): self.stage()
         self.assertFalse(self.output.exists())
-        original = self.inf.read_text()
+        original = self.inf.read_text(encoding='utf-8')
         for old, new, modes in [('MtkAudio.cat', 'Other.cat', (False, True)), ('MtkAudio.sys', 'Other.sys', (False, True)),
                                 ('NTarm64', 'NTamd64', (False, True)), ('CopyFiles=DriverCopy', 'CopyFiles=Other', (False, True)),
                                 ('KmdfLibraryVersion=1.33', 'KmdfLibraryVersion=1.35', (False, True)),
@@ -143,9 +164,24 @@ class StagingTests(unittest.TestCase):
                                 (';optional-acf aw882xx_acf.bin=1', ';optional-acf other.bin=1', (True,))]:
             for acf in modes:
                 with self.subTest(old=old, acf=acf):
-                    self.save(); self.inf.write_text(original.replace(old, new))
+                    self.save(); self.inf.write_text(original.replace(old, new), encoding='utf-8')
                     with self.assertRaises(ValueError): self.stage(acf)
                     self.assertFalse(self.output.exists())
+
+    def test_unicode_inf(self):
+        # Every character survives, including text outside ASCII and both
+        # line-ending styles; a source that is not UTF-8 is refused.
+        text = '[Strings]\r\nName="FM \ub77c\ub514\uc624"\nPlain="x"\n'
+        staged = m.unicode_inf(text.encode('utf-8'))
+        self.assertEqual(staged, b'\xff\xfe' + text.encode('utf-16-le'))
+        self.assertEqual(m.unicode_inf(b'\xef\xbb\xbf' + text.encode('utf-8')), staged)
+        self.assertEqual(m.inf_text(staged), text)
+        self.assertEqual(m.inf_text(b'\xfe\xff' + text.encode('utf-16-be')), text)
+        with self.assertRaises(ValueError): m.unicode_inf(b'Name="\xb6\xf3"\n')
+        self.save()
+        self.inf.write_bytes(self.inf.read_bytes().replace(b'Provider="', b'Provider="\xff'))
+        with self.assertRaises(ValueError): self.stage(False)
+        self.assertFalse(self.output.exists())
 
     def test_acf_must_be_stock(self):
         self.save()

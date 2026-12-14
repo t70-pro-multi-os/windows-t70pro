@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* OS interrupt-priority/spin-lock boundary only. Production calls real WDK
    services. These deterministic tests do not execute Windows multiprocessors. */
-#ifndef T70_MALI_TEST_INTERRUPT_H
-#define T70_MALI_TEST_INTERRUPT_H
+#ifndef MTK_MALI_TEST_INTERRUPT_H
+#define MTK_MALI_TEST_INTERRUPT_H
 static unsigned TestIrqLockHeld,TestIrqAcquires,TestIrqReleases,TestIrqRaises;
 static PKSPIN_LOCK TestIrqOwnedLock;
 static void (*TestIrqBeforeAcquire)(void),(*TestIrqAfterLower)(void);

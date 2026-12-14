@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AW_START_H
-#define T70_AW_START_H
+#ifndef MTK_AW_START_H
+#define MTK_AW_START_H
 #include <stddef.h>
 #include <stdint.h>
 /* AW88261 register programming for one already identified, exclusively owned
@@ -31,21 +31,31 @@ typedef struct {
   int32_t (*Read)(void *Context,uint16_t Register,uint16_t *Value);
   int32_t (*Write)(void *Context,uint16_t Register,uint16_t Value);
   void (*Delay)(void *Context,uint32_t Microseconds);
-} T70_AW_START_IO;
+} MTK_AW_START_IO;
 typedef enum {
-  T70AwStartDone=0,T70AwStartInvalid,T70AwStartBadProfile,T70AwStartIoFailed,
-  T70AwStartPllUnlocked,T70AwStartStatusBad
-} T70_AW_START_CODE;
+  AwStartDone=0,AwStartInvalid,AwStartBadProfile,AwStartIoFailed,
+  AwStartPllUnlocked,AwStartStatusBad,AwStartResetFailed
+} MTK_AW_START_CODE;
 typedef struct {
-  T70_AW_START_CODE Code;
+  MTK_AW_START_CODE Code;
   int32_t Status;            /* transport status for IoFailed */
   uint32_t Records,Written,Skipped;
   uint16_t Register,Value;   /* last register touched / last status read */
-} T70_AW_START_RESULT;
-T70_AW_START_RESULT T70Aw88261ApplyProfile(const T70_AW_START_IO *Io,const void *Bin,size_t Bytes);
-T70_AW_START_RESULT T70Aw88261PowerUp(const T70_AW_START_IO *Io);
+} MTK_AW_START_RESULT;
+/* Awinic's soft reset (mainline aw88261_dev_init before its first profile
+ * load, and the forced aw88261_reg_update path): 0x55aa written to the ID
+ * register 0x00 returns every register to its power-on default. The AW88261
+ * is supplied from the battery rail, so it keeps whatever state an earlier
+ * OS session, driver or firmware left across a warm restart (powered,
+ * unmuted, another profile, registers outside profile 0). After the write,
+ * waits 2 ms and requires the chip ID 0x2113 to read back (at most 5 reads,
+ * 1 ms apart). Value holds the last ID read; ResetFailed means the ID never
+ * matched, IoFailed a transport error (Register 0). */
+MTK_AW_START_RESULT Aw88261SoftReset(const MTK_AW_START_IO *Io);
+MTK_AW_START_RESULT Aw88261ApplyProfile(const MTK_AW_START_IO *Io,const void *Bin,size_t Bytes);
+MTK_AW_START_RESULT Aw88261PowerUp(const MTK_AW_START_IO *Io);
 /* Attempts all three steps; reports the first failure. */
-T70_AW_START_RESULT T70Aw88261PowerDown(const T70_AW_START_IO *Io);
+MTK_AW_START_RESULT Aw88261PowerDown(const MTK_AW_START_IO *Io);
 /* Profile record transform used by ApplyProfile; returns 0 to skip. */
-int T70Aw88261ProfileRecord(uint16_t Register,uint16_t Value,uint16_t *Write);
+int Aw88261ProfileRecord(uint16_t Register,uint16_t Value,uint16_t *Write);
 #endif

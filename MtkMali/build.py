@@ -6,12 +6,12 @@ import configparser,hashlib,importlib.util,json,os,re,struct,subprocess,sys,temp
 R=Path(__file__).resolve().parents[2]; P=Path(__file__).resolve().parent
 if '--locked' not in sys.argv:
  os.execv(R/'Resources/Scripts/with-build-lock',[str(R/'Resources/Scripts/with-build-lock'),
-  'T70Pro','Check Mali backend and build WDK ARM64 library','--',sys.executable,__file__,'--locked'])
+  'MT6789','Check Mali backend and build WDK ARM64 library','--',sys.executable,__file__,'--locked'])
 os.chdir(R)
 B=R/'Windows/Build';B.mkdir(exist_ok=True)
 Darwin=sys.platform=='darwin'
 V=Path(sys.executable) if Darwin else R.parent/'.venv/bin/python'
-Zig=os.environ.get('T70_MALI_ZIG')
+Zig=os.environ.get('MTK_MALI_ZIG')
 CC=['clang']
 LD=[Zig,'lld-link'] if Zig else ['lld-link']
 LIB=[Zig,'lib'] if Zig else ['llvm-lib']
@@ -107,10 +107,8 @@ BrokerHeader=MediaTekInclude/'Library/MtkPmicBroker.h'
 BrokerCore=R/'Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkPmicBroker.c'
 GaugeCore=R/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c'
 GaugeHeader=MediaTekInclude/'Library/MtkGaugeCore.h'
-ConnPowerHeader=MediaTekInclude/'Library/MtkConnPower.h'
-ConnPowerCore=R/'Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c'
 SourceFiles=[*sorted(p for p in P.iterdir() if p.is_file() and p.suffix in ('.c','.h','.py','.inf')),
-             P/'Shader/ShaderCompiler.h',BrokerHeader,BrokerCore,GaugeHeader,GaugeCore,ConnPowerHeader,ConnPowerCore]
+             P/'Shader/ShaderCompiler.h',BrokerHeader,BrokerCore,GaugeHeader,GaugeCore]
 FrozenSources={str(f.relative_to(R)):digest(f) for f in SourceFiles}
 with tempfile.TemporaryDirectory(prefix='mali-check-',dir=None if Darwin else B) as tmp:
  tmp=Path(tmp)
@@ -153,14 +151,11 @@ with tempfile.TemporaryDirectory(prefix='mali-check-',dir=None if Darwin else B)
   '-Werror=incompatible-pointer-types','-ivfsoverlay',str(overlay)]
  for d in includes: flags+=['-isystem',str(d)]
  objects=[];stack_usage={}
- for name in ('MaliJm','Wddm','Memory','Execution','Ddi','Worker','Commands','Prepare','Allocation','Vm','Residency','Runtime','Mfg','Miniport','Board','Soc','Host','Interfaces','PmicPrm'):
+ for name in ('MaliJm','Wddm','Memory','Execution','Ddi','Worker','Commands','Prepare','Allocation','Vm','Residency','Runtime','Mfg','Miniport','Board','Soc','Host','Interfaces'):
   obj=tmp/(name+'.obj');output=run([*flags,P/(name+'.c'),'-o',str(obj)])
   if output:print(output)
   if obj.read_bytes()[:2]!=b'\x64\xaa':raise SystemExit('Non-ARM64 COFF member: '+str(obj))
   objects.append(obj)
- gauge_obj=tmp/'MtkGaugeCore.obj'
- run([*flags,GaugeCore,'-o',gauge_obj])
- objects.append(gauge_obj)
  # WDK exposes processor groups either as a Group field or the high half of
  # Level. Compile the real product DDI and execute its tests in both layouts.
  group_obj=tmp/'Ddi-groups.obj'
@@ -205,7 +200,7 @@ with tempfile.TemporaryDirectory(prefix='mali-check-',dir=None if Darwin else B)
  # six shader callbacks execute in fixtures below; this proves the DLL boundary,
  # not Direct3D runtime registration or GPU rendering.
  sys.path.insert(0,str(P/'Shader'))
- spec=importlib.util.spec_from_file_location('t70_shader_windows',P/'Shader/build-windows.py')
+ spec=importlib.util.spec_from_file_location('mtk_shader_windows',P/'Shader/build-windows.py')
  shader_windows=importlib.util.module_from_spec(spec);spec.loader.exec_module(shader_windows)
  shader_proofs={}
  for report_name in ('mali-shader-verification.json','mali-shader-windows.json'):
@@ -238,7 +233,7 @@ with tempfile.TemporaryDirectory(prefix='mali-check-',dir=None if Darwin else B)
  if not all(name in user_map_text for name in ('_DllMainCRTStartupForGS','__security_init_cookie','__security_check_cookie')):
   raise SystemExit('User DLL does not initialize/check the production MSVC stack cookie')
  user_pe=shader_windows.inspect_pe(user_dll)
- expected_imports={'t70_shader_compile_tokens','t70_shader_compile_token_pipeline','t70_shader_compile_framebuffer_preload','t70_shader_free','t70_shader_free_pipeline'}
+ expected_imports={'mtk_shader_compile_tokens','mtk_shader_compile_token_pipeline','mtk_shader_compile_framebuffer_preload','mtk_shader_free','mtk_shader_free_pipeline'}
  if set(user_pe['exports'])!=set(user_exports) or not expected_imports<=set(user_pe['imports'].get('mtkmalishader.dll',[])):
   raise SystemExit('User component does not import the actual shader ABI')
  host_entry=tmp/'HostEntry.obj'
@@ -265,9 +260,9 @@ with tempfile.TemporaryDirectory(prefix='mali-check-',dir=None if Darwin else B)
  if Darwin:assert 'file format coff-arm64' in host_pe and '(NT native)' in host_pe
  else:assert 'IMAGE_FILE_MACHINE_ARM64' in host_pe and 'IMAGE_SUBSYSTEM_NATIVE' in host_pe
  assert 'dxgkrnl' not in host_pe.lower() and 'DxgkInitialize' not in host_pe
- if not prm_import:raise SystemExit('Board SYS does not import the fixed-GUID PRM client API')
- if any(symbol not in host_imports for symbol in ('IoRegisterDeviceInterface','IoSetDeviceInterfaceState')):
-  raise SystemExit('Board SYS does not publish the CONN device interface')
+ if prm_import:raise SystemExit('Board SYS unexpectedly imports the PRM client API; PMIC transactions route through the MtkSpm MFG lease')
+ if any(symbol not in host_imports for symbol in ('IoGetDeviceInterfaces','IoGetDeviceObjectPointer')):
+  raise SystemExit('Board SYS does not consume the SoC power owner device interface')
  map_text=host_map.read_text()
  assert 'HostEntry.obj' in map_text and 'MtkMaliBoardHostDriverEntry' in map_text and 'Host.obj' in map_text
  assert 'Soc.obj' in map_text and 'MtkMaliSocStart' in map_text
@@ -379,7 +374,7 @@ with tempfile.TemporaryDirectory(prefix='mali-check-',dir=None if Darwin else B)
  common=[]
  for name in ('MaliJm','Wddm','Execution','Commands','Mfg','Interfaces','TestRuntime'):
   obj=tmp/(name+'-test.obj');run([*test_flags,P/(name+'.c'),'-o',str(obj)]);common.append(obj)
- for name in ('Wddm','Memory','Execution','Ddi','Commands','Prepare','Allocation','Vm','Residency','Adapter','Runtime','Mfg','Miniport','Board','Host','Soc','PmicPrm'):
+ for name in ('Wddm','Memory','Execution','Ddi','Commands','Prepare','Allocation','Vm','Residency','Adapter','Runtime','Mfg','Miniport','Board','Host','Soc'):
   obj=tmp/(name+'Tests.obj');run([*test_flags,P/(name+'Tests.c'),'-o',str(obj)])
   exe=B/('Mali'+name+'Tests.exe');counter='MtkMali'+name+'AssertionCount'
   run([*LD,'/nologo','/threads:6','/noimplib','/machine:arm64','/subsystem:native','/entry:TestMain','/nodefaultlib',
@@ -527,8 +522,8 @@ with tempfile.TemporaryDirectory(prefix='mali-check-',dir=None if Darwin else B)
   'soc_root_device_power_lifecycle_implemented':True,'soc_noncoherent_table_cache_clean_implemented':True,
   'soc_device_qualification_backend_implemented':False,'soc_qualified_adjusted_OPP_installed':False,
   'soc_scope':'actual HANA678F root FDO in the same MtkMaliBoard service, five OS-assigned exclusive DT MMIO regions with PWRAP excluded, all-or-none mapping, fixed-GUID ExGetPrmInterface client for shared PMIC transactions, one PRM module lock across each Begin/Step/Ack journal, real parent factory and device lifetime pins, shared mutex spanning PMIC/SPM/clock operations, real controller composition, nonpaged table MDL cache clean through KeFlushIoBuffers, START/STOP/cancel/restart/removal and parent D3/D0 fences. Qualification is a mandatory kernel input with live owner/direct-DMA/idle/OPP proof; no production device qualification is installed, so hardware acquisition remains refused by default. ARM64 execution uses OS/MMIO and qualification fixtures; no Windows or device execution.',
-  'soc_direct_pwrap_mapping_implemented':False,'soc_shared_prm_pmic_client_implemented':True,
-  'soc_shared_pmic_prm_interface_import':'ExGetPrmInterface',
+  'soc_direct_pwrap_mapping_implemented':False,'soc_shared_prm_pmic_client_implemented':False,
+  'soc_pmic_transactions_route':'MtkSpm MFG power lease PmicRead16/PmicWrite16',
   'board_host_scope':'real WDM DriverEntry/AddDevice, exact ACPI hardware-id check, synchronous same-stack or same-service root parent-resource lookup/Open, deferred requery after lower START when AddDevice precedes owner publication, immutable config and initial-ref ownership, IoCreateDevice and IoAttachDeviceToDeviceStackSafe, raw/translated START through Board.c, independent interface ObReferenceObject pins, completion-held IO_REMOVE_LOCK for ordinary/power requests, lower REMOVE completion before lock drain/detach/IRP completion, deferred last-reference cleanup and live/poisoned/invalid-owner retention. Actual code plus real MFG controller runs in both WDK IRQ layouts with Windows objects/I/O manager/parent resources/MMIO mocked. A separate unsigned board lower-filter SYS and device-specific Extension INF are linked and entry-map/checksum/import validated. Shared SoC resource owner is implemented separately; actual device qualification and Windows/device execution remain; this is not a graphics miniport SYS or D3D UMD.',
   'board_provider_PnP_dispatch_scope':'actual WDM stack copy and completion routine, nonalertable lower-completion drain, lower-success-only START resource publication, reversible query-stop/remove admission fence, matching lower-success-only cancel, live reference/lease/journal stop veto, restart on the same provider, STOP after failed START, synchronous unhandled PnP status/information preservation, forced-removal withdrawal and hardware-gate drain before the lower bus, post-removal MMIO prohibition and live/poisoned lease quarantine. Immediate, pending, cancelled and failed lower completion and hardware-gate interleavings are executed as ARM64 PE in both WDK IRQ layouts. The owning WDM filter, remove-lock rundown, device reference pins and deferred quarantine storage are implemented and tested separately below. Actual shared-resource/cache provider is implemented by Soc.c; device address/OPP qualification and Windows I/O manager concurrency remain.',
   'board_provider_PnP_invalid_resource_cases':44,'board_provider_PnP_invalid_query_cases':23,

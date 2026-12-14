@@ -6,7 +6,7 @@ import hashlib,json,os,struct,subprocess,sys,tempfile
 root=Path(__file__).resolve().parents[2]
 if '--locked' not in sys.argv:
     os.execv(root/'Resources/Scripts/with-build-lock',[
-        str(root/'Resources/Scripts/with-build-lock'),'T70Pro','Build Direct3D11/12 WARP app and validate readback bounds','--',
+        str(root/'Resources/Scripts/with-build-lock'),'MT6789','Build Direct3D11/12 WARP app and validate readback bounds','--',
         sys.executable,__file__,'--locked',*sys.argv[1:]])
 if set(sys.argv[1:])!={'--locked'}:raise SystemExit('No extra arguments accepted')
 os.chdir(root)
@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='directx-',dir=b) as td:
     for dll,names in imports.items():
         definition=tmp/(dll+'.def');definition.write_text('LIBRARY '+dll+'.dll\nEXPORTS\n'+'\n'.join(names)+'\n')
         run(['llvm-dlltool','-m','arm64','-d',definition,'-l',tmp/(dll+'.lib')])
-    obj=tmp/'DirectX.obj';exe=b/'T70DirectX.exe'
+    obj=tmp/'DirectX.obj';exe=b/'MtkDirectX.exe'
     flags=['clang-cl','--target=arm64-pc-windows-msvc','/nologo','/c','/O2','/GS-','/Zl','/W3',
         '/std:c++17','/GR-','/EHs-c-','/D_ARM64_','/DWIN64','/DWINVER=0x0A00','/D_WIN32_WINNT=0x0A00',
         '/clang:-Wno-nonportable-include-path','/clang:-Wno-ignored-attributes',

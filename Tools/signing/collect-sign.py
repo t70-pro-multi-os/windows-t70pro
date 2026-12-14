@@ -32,8 +32,8 @@ def main():
             elif f!=cat:
                 assert value==(WORK/"share"/name/f).read_bytes(), f
             (pkg/f).write_bytes(value)
-    (out/"T70Pro-Setup-Test-CA.cer").write_bytes(data("T70ROOT.cer"))
-    (out/"T70Pro-Setup-Test-Publisher.cer").write_bytes(data("T70TEST.cer"))
+    (out/"WOA-Setup-Test-CA.cer").write_bytes(data("WOAROOT.cer"))
+    (out/"WOA-Setup-Test-Publisher.cer").write_bytes(data("WOATEST.cer"))
     print("signed:", ", ".join(PREP["NAMES"]))
 
 main()

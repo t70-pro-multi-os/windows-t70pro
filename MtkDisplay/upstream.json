@@ -2,7 +2,7 @@
   "repository": "https://github.com/microsoft/Windows-driver-samples",
   "commit": "47e616d951b7a5aa379d7727d394d9ddc08ebd3b",
   "component": "video/KMDOD",
-  "state": "Microsoft KMDOD mode/DDI base adapted for validated T70 inherited BGRX8 scanout; unsigned offline build and mocks only",
+  "state": "Microsoft KMDOD mode/DDI base adapted for validated MT6789 inherited BGRX8 scanout; unsigned offline build and mocks only",
   "files": {
     "bdd.cxx": {
       "url": "https://raw.githubusercontent.com/microsoft/Windows-driver-samples/47e616d951b7a5aa379d7727d394d9ddc08ebd3b/video/KMDOD/bdd.cxx",

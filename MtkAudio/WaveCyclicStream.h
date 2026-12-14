@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVECYCLIC_STREAM_H
-#define T70_WAVECYCLIC_STREAM_H
+#ifndef MTK_WAVECYCLIC_STREAM_H
+#define MTK_WAVECYCLIC_STREAM_H
 #include "WaveCyclicBuffer.h"
 #include <stddef.h>
 extern "C" {
@@ -35,9 +35,18 @@ extern "C" {
  * All methods except COM refs externally serialized; no callback reentry.
  * Silence uses the alignment-safe Device Memory copy accessor, not memcpy.
  * Caller storage is resident, valid and disjoint from this object/owner. */
-class T70WaveCyclicStream final:public IMiniportWaveCyclicStream {
+// Diagnostic counters kept in owner storage that outlives the stream.
+struct MTK_WAVECYCLIC_STREAM_COUNTERS {
+ volatile LONG PositionCalls,PositionFailures,LastPosition,SilenceCalls,SilenceBytes,NotificationMs;
+};
+// Plan and state of a stream for diagnostics (Describe).
+struct MTK_WAVECYCLIC_STREAM_INFO {
+ ULONG Rate,FrameBytes,AllocatedBytes,RingBytes,PeriodBytes,PeriodFrames,DmaBase,State;
+ void *Ring; // CPU view of the DMA ring (Device Memory: copy with RtlCopyDeviceMemory)
+};
+class MtkWaveCyclicStream final:public IMiniportWaveCyclicStream {
 public:
- static NTSTATUS Create(PUNKNOWN,T70_WAVECYCLIC_BUFFER *,ULONG Rate,T70WaveCyclicStream **);
+ static NTSTATUS Create(PUNKNOWN,MTK_WAVECYCLIC_BUFFER *,ULONG Rate,MtkWaveCyclicStream **);
  NTSTATUS Close();
  // Completed stock STOP can await callback rundown/CUR observation. Only a
  // repeated PAUSE retries that completion; RUN/position remain unavailable.
@@ -54,22 +63,22 @@ public:
  NTSTATUS BindStateControl(void *,NTSTATUS (*PrepareFromStop)(void *),
                            NTSTATUS (*Ready)(void *),NTSTATUS (*ConfirmStopped)(void *),
                            NTSTATUS (*AbortRun)(void *)=nullptr);
- // Explicit unpublished integration; use T70AfeIrqRecoveryExecute with the actual connected board IRQ owner.
+ // Explicit unpublished integration; use MtkAfeIrqRecoveryExecute with the actual connected board IRQ owner.
  // ConfirmAccess proves stopped/exclusive writable resources. RemoveReferences
  // must later prove actual hardware references removed, even after partial error.
- NTSTATUS ConfigureDl1(const T70_AFE_FORMAT_IO &,NTSTATUS (*ConfirmAccess)(void *),
+ NTSTATUS ConfigureDl1(const MTK_AFE_FORMAT_IO &,NTSTATUS (*ConfirmAccess)(void *),
                        NTSTATUS (*RemoveReferences)(void *),void *,
-                       NTSTATUS (*Execute)(void *,NTSTATUS (*)(void *),void *),void *,T70_AFE_CONFIG_RESULT *);
+                       NTSTATUS (*Execute)(void *,NTSTATUS (*)(void *),void *),void *,MTK_AFE_CONFIG_RESULT *);
  // Ready additionally proves clock/route/amp, DMA visibility, IRQ/service and
  // recovery providers. Zero means register callbacks returned, NOT KSSTATE_RUN.
  // PASSIVE raw DMA observation only, using the configured channel's retained
  // allocation and real IRQ executor. Not a WaveCyclic DAC-position estimate.
- NTSTATUS ObserveDmaPosition(T70_AFE_POSITION *);
- // Bind actual <=DISPATCH read executor (T70AfeIrqRecoveryObserve) before start.
+ NTSTATUS ObserveDmaPosition(MTK_AFE_POSITION *);
+ // Bind actual <=DISPATCH read executor (MtkAfeIrqRecoveryObserve) before start.
  // GetPosition uses uncompensated CUR as best available play-position estimate;
  // unknown FIFO/codec delay is NOT asserted to be zero or calibrated.
  NTSTATUS BindPositionExecutor(NTSTATUS (*)(void *,NTSTATUS (*)(void *),void *),void *);
- NTSTATUS RequestStartDl1(NTSTATUS (*Ready)(void *),void *,T70_AFE_START_RESULT *);
+ NTSTATUS RequestStartDl1(NTSTATUS (*Ready)(void *),void *,MTK_AFE_START_RESULT *);
  // Adapter D0 after a possible power loss (registers back at reset values).
  // Re-executes the STOP->ACQUIRE register subset (address/format, prefetch)
  // of the current plan through the bound executor, for a stopped DL1 only:
@@ -79,6 +88,14 @@ public:
  // PASSIVE; may be called from the bound Ready provider during PAUSE->RUN
  // (before the start transaction), the only supported reentry.
  NTSTATUS RestoreDl1();
+ // Optional diagnostics. Observer runs at PASSIVE inside every bound SetState:
+ // once before the transition (Status STATUS_PENDING) and once after it with
+ // its result. It cannot change the result and may only call Describe on this
+ // stream. Counters receive GetPosition/Silence/notification-interval counts.
+ // Bind before publication; neither changes stream behaviour.
+ NTSTATUS BindObserver(void (*Observer)(void *,KSSTATE From,KSSTATE To,NTSTATUS),void *,
+                       MTK_WAVECYCLIC_STREAM_COUNTERS *);
+ void Describe(MTK_WAVECYCLIC_STREAM_INFO *) const;
  STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID,void **) override;
  STDMETHODIMP_(ULONG) AddRef() override;
  STDMETHODIMP_(ULONG) Release() override;
@@ -89,21 +106,24 @@ public:
  STDMETHODIMP_(NTSTATUS) NormalizePhysicalPosition(PLONGLONG) override;
  STDMETHODIMP_(void) Silence(void *,ULONG) override;
 private:
- NTSTATUS RequestStartCore(NTSTATUS (*)(void *),void *,T70_AFE_START_RESULT *);
+ NTSTATUS RequestStartCore(NTSTATUS (*)(void *),void *,MTK_AFE_START_RESULT *);
+ NTSTATUS Position(PULONG);
  NTSTATUS Transition(KSSTATE);
  NTSTATUS FinishPause();
  static void *operator new(size_t,void *P)noexcept{return P;}
- T70WaveCyclicStream(PUNKNOWN,T70_WAVECYCLIC_BUFFER *,ULONG);
- ~T70WaveCyclicStream()=default;
- volatile LONG Refs;PUNKNOWN Owner;T70_WAVECYCLIC_BUFFER *Buffer;
+ MtkWaveCyclicStream(PUNKNOWN,MTK_WAVECYCLIC_BUFFER *,ULONG);
+ ~MtkWaveCyclicStream()=default;
+ volatile LONG Refs;PUNKNOWN Owner;MTK_WAVECYCLIC_BUFFER *Buffer;
  ULONG Rate,Frame;bool Closed;
  uint64_t NotificationBudget; // last accepted byte budget, not resize-selected period
- T70_AFE_PREPARED HardwarePlan;T70_AFE_FORMAT_IO HardwareIo;
+ MTK_AFE_PREPARED HardwarePlan;MTK_AFE_FORMAT_IO HardwareIo;
  NTSTATUS (*RemoveReferences)(void *);void *HardwareContext;
  NTSTATUS (*ExecuteIo)(void *,NTSTATUS (*)(void *),void *);void *ExecuteContext;
  NTSTATUS (*PositionIo)(void *,NTSTATUS (*)(void *),void *);void *PositionContext;
  bool HardwareTouched,Configured,StartAttempted,StartCompleted;
  void *StateContext;NTSTATUS (*PrepareFromStop)(void *),(*ReadyToRun)(void *),(*ConfirmStopped)(void *),(*AbortRun)(void *);
  KSSTATE State;ULONG FrozenPosition;bool StateBound,StateFault,PausePending,PauseDrained;
+ void (*Observer)(void *,KSSTATE,KSSTATE,NTSTATUS)=nullptr;void *ObserverContext=nullptr;
+ MTK_WAVECYCLIC_STREAM_COUNTERS *Counters=nullptr;
 };
 #endif

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* WDM DMA adapter setup and lifetime for the T70 DPMAIF bus-master device. */
+/* WDM DMA adapter setup and lifetime for the tablet DPMAIF bus-master device. */
 #include "DpmaifWdmDma.h"
 #include "DpmaifSgCore.h"
 
@@ -9,7 +9,7 @@
 
 static NTSTATUS
 DmaAcquire (
-  T70_DPMAIF_WDM_DMA *Dma
+  MTK_DPMAIF_WDM_DMA *Dma
   )
 {
   LONG State, Desired;
@@ -29,7 +29,7 @@ DmaAcquire (
 
 static VOID
 DmaReleaseReference (
-  T70_DPMAIF_WDM_DMA *Dma
+  MTK_DPMAIF_WDM_DMA *Dma
   )
 {
   LONG State, Desired;
@@ -42,8 +42,8 @@ DmaReleaseReference (
 }
 
 NTSTATUS
-T70DpmaifWdmDmaInitialize (
-  T70_DPMAIF_WDM_DMA *Dma,
+MtkDpmaifWdmDmaInitialize (
+  MTK_DPMAIF_WDM_DMA *Dma,
   PDEVICE_OBJECT PhysicalDeviceObject,
   ULONG MaximumTransferBytes
   )
@@ -67,7 +67,7 @@ T70DpmaifWdmDmaInitialize (
   Description.Master = TRUE;
   Description.ScatterGather = TRUE;
   Description.Dma64BitAddresses = TRUE;
-  Description.DmaAddressWidth = T70_DPMAIF_DMA_MASK_BITS;
+  Description.DmaAddressWidth = MTK_DPMAIF_DMA_MASK_BITS;
   Description.MaximumLength = MaximumTransferBytes;
 
   Adapter = IoGetDmaAdapter(PhysicalDeviceObject, &Description,
@@ -92,7 +92,7 @@ T70DpmaifWdmDmaInitialize (
   AdapterInfo.Version = DMA_ADAPTER_INFO_VERSION1;
   Status = Adapter->DmaOperations->GetDmaAdapterInfo(Adapter, &AdapterInfo);
   if (!NT_SUCCESS(Status) ||
-      AdapterInfo.V1.DmaAddressWidth < T70_DPMAIF_DMA_MASK_BITS) {
+      AdapterInfo.V1.DmaAddressWidth < MTK_DPMAIF_DMA_MASK_BITS) {
     Adapter->DmaOperations->PutDmaAdapter(Adapter);
     return NT_SUCCESS(Status) ? STATUS_NOT_SUPPORTED : Status;
   }
@@ -106,8 +106,8 @@ T70DpmaifWdmDmaInitialize (
 }
 
 NTSTATUS
-T70DpmaifWdmMappingInitialize (
-  T70_DPMAIF_WDM_MAPPING *Mapping
+MtkDpmaifWdmMappingInitialize (
+  MTK_DPMAIF_WDM_MAPPING *Mapping
   )
 {
   LONG State;
@@ -116,9 +116,9 @@ T70DpmaifWdmMappingInitialize (
     return STATUS_INVALID_PARAMETER;
   }
   State = InterlockedCompareExchange(&Mapping->State, 0, 0);
-  if (State != T70DpmaifMappingEmpty &&
-      State != T70DpmaifMappingReleased &&
-      State != T70DpmaifMappingFailed) {
+  if (State != MtkDpmaifMappingEmpty &&
+      State != MtkDpmaifMappingReleased &&
+      State != MtkDpmaifMappingFailed) {
     return STATUS_DEVICE_BUSY;
   }
   RtlZeroMemory(Mapping, sizeof(*Mapping));
@@ -126,8 +126,8 @@ T70DpmaifWdmMappingInitialize (
 }
 
 NTSTATUS
-T70DpmaifWdmDmaRelease (
-  T70_DPMAIF_WDM_DMA *Dma
+MtkDpmaifWdmDmaRelease (
+  MTK_DPMAIF_WDM_DMA *Dma
   )
 {
   PDMA_ADAPTER Adapter;
@@ -158,8 +158,8 @@ T70DpmaifWdmDmaRelease (
 }
 
 NTSTATUS
-T70DpmaifWdmCommonBufferInitialize (
-  T70_DPMAIF_COMMON_BUFFER *Buffer
+MtkDpmaifWdmCommonBufferInitialize (
+  MTK_DPMAIF_COMMON_BUFFER *Buffer
   )
 {
   if (Buffer == NULL) {
@@ -173,12 +173,12 @@ T70DpmaifWdmCommonBufferInitialize (
 }
 
 NTSTATUS
-T70DpmaifWdmAllocateCommonBuffer (
-  T70_DPMAIF_WDM_DMA *Dma,
+MtkDpmaifWdmAllocateCommonBuffer (
+  MTK_DPMAIF_WDM_DMA *Dma,
   ULONG Length,
   ULONG Alignment,
   BOOLEAN CacheEnabled,
-  T70_DPMAIF_COMMON_BUFFER *Buffer
+  MTK_DPMAIF_COMMON_BUFFER *Buffer
   )
 {
   PHYSICAL_ADDRESS LogicalAddress;
@@ -207,7 +207,7 @@ T70DpmaifWdmAllocateCommonBuffer (
   }
 
   AlignmentMask = (ULONG_PTR)Alignment - 1U;
-  if (!T70DpmaifDmaRangeValid((uint64_t)LogicalAddress.QuadPart, Length) ||
+  if (!MtkDpmaifDmaRangeValid((uint64_t)LogicalAddress.QuadPart, Length) ||
       (((ULONG_PTR)VirtualAddress & AlignmentMask) != 0U) ||
       (((ULONG_PTR)LogicalAddress.QuadPart & AlignmentMask) != 0U)) {
     Dma->Adapter->DmaOperations->FreeCommonBuffer(Dma->Adapter, Length,
@@ -225,9 +225,9 @@ T70DpmaifWdmAllocateCommonBuffer (
 }
 
 NTSTATUS
-T70DpmaifWdmFreeCommonBuffer (
-  T70_DPMAIF_WDM_DMA *Dma,
-  T70_DPMAIF_COMMON_BUFFER *Buffer
+MtkDpmaifWdmFreeCommonBuffer (
+  MTK_DPMAIF_WDM_DMA *Dma,
+  MTK_DPMAIF_COMMON_BUFFER *Buffer
   )
 {
   if (Dma == NULL || Buffer == NULL || Buffer->Owner != Dma ||
@@ -251,16 +251,16 @@ DmaListComplete (
   PVOID Context
   )
 {
-  T70_DPMAIF_WDM_MAPPING *Mapping = (T70_DPMAIF_WDM_MAPPING *)Context;
+  MTK_DPMAIF_WDM_MAPPING *Mapping = (MTK_DPMAIF_WDM_MAPPING *)Context;
   LONG Previous;
-  T70_DPMAIF_WDM_DMA *Dma;
+  MTK_DPMAIF_WDM_DMA *Dma;
 
   if (Mapping == NULL) {
     return;
   }
   Previous = InterlockedCompareExchange(&Mapping->State,
-      T70DpmaifMappingCompleting, T70DpmaifMappingPending);
-  if (Previous != T70DpmaifMappingPending) {
+      MtkDpmaifMappingCompleting, MtkDpmaifMappingPending);
+  if (Previous != MtkDpmaifMappingPending) {
     return;
   }
   if (ScatterGather == NULL) {
@@ -268,20 +268,20 @@ DmaListComplete (
     PVOID UserContext=Mapping->UserContext;
     Dma=Mapping->Owner;
     Mapping->Owner=NULL; Mapping->Completion=NULL; Mapping->UserContext=NULL;
-    InterlockedExchange(&Mapping->State,T70DpmaifMappingFailed);
+    InterlockedExchange(&Mapping->State,MtkDpmaifMappingFailed);
     if (Dma!=NULL) DmaReleaseReference(Dma);
     if (Completion!=NULL) Completion(DeviceObject,Irp,NULL,UserContext);
     return;
   }
 
   Mapping->ScatterGather = ScatterGather;
-  InterlockedExchange(&Mapping->State, T70DpmaifMappingReady);
+  InterlockedExchange(&Mapping->State, MtkDpmaifMappingReady);
   Mapping->Completion(DeviceObject, Irp, ScatterGather, Mapping->UserContext);
 }
 
 NTSTATUS
-T70DpmaifWdmGetScatterGatherList (
-  T70_DPMAIF_WDM_DMA *Dma,
+MtkDpmaifWdmGetScatterGatherList (
+  MTK_DPMAIF_WDM_DMA *Dma,
   PDEVICE_OBJECT TargetDeviceObject,
   PMDL Mdl,
   PVOID CurrentVa,
@@ -289,7 +289,7 @@ T70DpmaifWdmGetScatterGatherList (
   PDRIVER_LIST_CONTROL Completion,
   PVOID UserContext,
   BOOLEAN WriteToDevice,
-  T70_DPMAIF_WDM_MAPPING *Mapping
+  MTK_DPMAIF_WDM_MAPPING *Mapping
   )
 {
   NTSTATUS Status;
@@ -307,8 +307,8 @@ T70DpmaifWdmGetScatterGatherList (
     DmaReleaseReference(Dma);
     return STATUS_INVALID_BUFFER_SIZE;
   }
-  if (InterlockedCompareExchange(&Mapping->State, T70DpmaifMappingPending,
-        T70DpmaifMappingEmpty) != T70DpmaifMappingEmpty) {
+  if (InterlockedCompareExchange(&Mapping->State, MtkDpmaifMappingPending,
+        MtkDpmaifMappingEmpty) != MtkDpmaifMappingEmpty) {
     DmaReleaseReference(Dma);
     return STATUS_DEVICE_BUSY;
   }
@@ -319,14 +319,14 @@ T70DpmaifWdmGetScatterGatherList (
   Mapping->Completion = Completion;
   Mapping->UserContext = UserContext;
   Mapping->WriteToDevice = WriteToDevice;
-  InterlockedExchange(&Mapping->State, T70DpmaifMappingPending);
+  InterlockedExchange(&Mapping->State, MtkDpmaifMappingPending);
 
   Status = Dma->Adapter->DmaOperations->GetScatterGatherList(
       Dma->Adapter, TargetDeviceObject, Mdl, CurrentVa, Length,
       DmaListComplete, Mapping, WriteToDevice);
   if (!NT_SUCCESS(Status)) {
-    if (InterlockedCompareExchange(&Mapping->State, T70DpmaifMappingFailed,
-          T70DpmaifMappingPending) == T70DpmaifMappingPending) {
+    if (InterlockedCompareExchange(&Mapping->State, MtkDpmaifMappingFailed,
+          MtkDpmaifMappingPending) == MtkDpmaifMappingPending) {
       Mapping->Owner = NULL;
       DmaReleaseReference(Dma);
     }
@@ -335,21 +335,21 @@ T70DpmaifWdmGetScatterGatherList (
 }
 
 NTSTATUS
-T70DpmaifWdmPutScatterGatherList (
-  T70_DPMAIF_WDM_MAPPING *Mapping
+MtkDpmaifWdmPutScatterGatherList (
+  MTK_DPMAIF_WDM_MAPPING *Mapping
   )
 {
-  T70_DPMAIF_WDM_DMA *Dma;
+  MTK_DPMAIF_WDM_DMA *Dma;
   PSCATTER_GATHER_LIST ScatterGather;
   KIRQL OldIrql,CurrentIrql;
 
   if (Mapping == NULL ||
       InterlockedCompareExchange(&Mapping->State, 0, 0) !=
-        T70DpmaifMappingReady) {
+        MtkDpmaifMappingReady) {
     return STATUS_INVALID_DEVICE_STATE;
   }
-  if (InterlockedCompareExchange(&Mapping->State, T70DpmaifMappingReleasing,
-        T70DpmaifMappingReady) != T70DpmaifMappingReady) {
+  if (InterlockedCompareExchange(&Mapping->State, MtkDpmaifMappingReleasing,
+        MtkDpmaifMappingReady) != MtkDpmaifMappingReady) {
     return STATUS_DEVICE_BUSY;
   }
   Dma = Mapping->Owner;
@@ -357,12 +357,12 @@ T70DpmaifWdmPutScatterGatherList (
   if (Dma == NULL || ScatterGather == NULL || Dma->Adapter == NULL ||
       Dma->Adapter->DmaOperations == NULL ||
       Dma->Adapter->DmaOperations->PutScatterGatherList == NULL) {
-    InterlockedExchange(&Mapping->State, T70DpmaifMappingReady);
+    InterlockedExchange(&Mapping->State, MtkDpmaifMappingReady);
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
   CurrentIrql=KeGetCurrentIrql();
   if (CurrentIrql>DISPATCH_LEVEL) {
-    InterlockedExchange(&Mapping->State,T70DpmaifMappingReady);
+    InterlockedExchange(&Mapping->State,MtkDpmaifMappingReady);
     return STATUS_INVALID_DEVICE_STATE;
   }
   if (CurrentIrql<DISPATCH_LEVEL) KeRaiseIrql(DISPATCH_LEVEL,&OldIrql);
@@ -371,16 +371,16 @@ T70DpmaifWdmPutScatterGatherList (
   if (CurrentIrql<DISPATCH_LEVEL) KeLowerIrql(OldIrql);
   Mapping->Owner = NULL;
   Mapping->ScatterGather = NULL;
-  InterlockedExchange(&Mapping->State, T70DpmaifMappingReleased);
+  InterlockedExchange(&Mapping->State, MtkDpmaifMappingReleased);
   DmaReleaseReference(Dma);
   return STATUS_SUCCESS;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifWdmNormalizeScatterGatherList (
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifWdmNormalizeScatterGatherList (
   PSCATTER_GATHER_LIST ScatterGather,
   uint32_t ExpectedBytes,
-  T70_DPMAIF_TX_SEGMENT *Segments,
+  MTK_DPMAIF_TX_SEGMENT *Segments,
   uint32_t Capacity,
   uint32_t *NormalizedCount
   )
@@ -393,23 +393,23 @@ T70DpmaifWdmNormalizeScatterGatherList (
       ScatterGather->NumberOfElements > Capacity || ExpectedBytes == 0U ||
       ExpectedBytes > UINT16_MAX) {
     return ScatterGather != NULL &&
-        ScatterGather->NumberOfElements > Capacity ? T70DpmaifRingNoSpace :
-        T70DpmaifRingInvalid;
+        ScatterGather->NumberOfElements > Capacity ? MtkDpmaifRingNoSpace :
+        MtkDpmaifRingInvalid;
   }
   for (Index = 0U; Index < ScatterGather->NumberOfElements; ++Index) {
     const SCATTER_GATHER_ELEMENT *Element = &ScatterGather->Elements[Index];
     uint64_t Address = (uint64_t)Element->Address.QuadPart;
     if (Element->Length == 0U || Element->Length > UINT16_MAX ||
-        !T70DpmaifDmaRangeValid(Address, Element->Length)) {
-      return T70DpmaifRingInvalid;
+        !MtkDpmaifDmaRangeValid(Address, Element->Length)) {
+      return MtkDpmaifRingInvalid;
     }
     TotalBytes += Element->Length;
     if (TotalBytes > ExpectedBytes) {
-      return T70DpmaifRingInvalid;
+      return MtkDpmaifRingInvalid;
     }
   }
   if (TotalBytes != ExpectedBytes) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
 
   for (Index = 0U; Index < ScatterGather->NumberOfElements; ++Index) {
@@ -417,7 +417,7 @@ T70DpmaifWdmNormalizeScatterGatherList (
     Segments[Index].DmaAddress = (uint64_t)Element->Address.QuadPart;
     Segments[Index].Length = Element->Length;
   }
-  return T70DpmaifNormalizeSgSegments(Segments,
+  return MtkDpmaifNormalizeSgSegments(Segments,
       ScatterGather->NumberOfElements, ExpectedBytes, Capacity,
       NormalizedCount);
 }
@@ -433,12 +433,12 @@ DmaHasOperation (
 }
 
 NTSTATUS
-T70DpmaifWdmAllocateCommonBufferVector (
-  T70_DPMAIF_WDM_DMA *Dma,
+MtkDpmaifWdmAllocateCommonBufferVector (
+  MTK_DPMAIF_WDM_DMA *Dma,
   ULONG NumberOfElements,
   ULONG ElementBytes,
   ULONG ElementAlignment,
-  T70_DPMAIF_WDM_COMMON_BUFFER_VECTOR *Vector
+  MTK_DPMAIF_WDM_COMMON_BUFFER_VECTOR *Vector
   )
 {
   PDMA_OPERATIONS Operations;
@@ -478,7 +478,7 @@ T70DpmaifWdmAllocateCommonBufferVector (
   }
 
   LowAddress.QuadPart = 0U;
-  HighAddress.QuadPart = (LONGLONG)(T70_DPMAIF_DMA_MASK_LIMIT - 1U);
+  HighAddress.QuadPart = (LONGLONG)(MTK_DPMAIF_DMA_MASK_LIMIT - 1U);
   Status = Operations->AllocateCommonBufferVector(Dma->Adapter,
       LowAddress, HighAddress, MmWriteCombined, MM_ANY_NODE_OK, 0U,
       NumberOfElements, ElementBytes, &NativeVector);
@@ -497,14 +497,14 @@ T70DpmaifWdmAllocateCommonBufferVector (
 }
 
 NTSTATUS
-T70DpmaifWdmGetCommonBufferVectorElement (
-  T70_DPMAIF_WDM_COMMON_BUFFER_VECTOR *Vector,
+MtkDpmaifWdmGetCommonBufferVectorElement (
+  MTK_DPMAIF_WDM_COMMON_BUFFER_VECTOR *Vector,
   ULONG Index,
   PVOID *VirtualAddress,
   PHYSICAL_ADDRESS *LogicalAddress
   )
 {
-  T70_DPMAIF_WDM_DMA *Dma;
+  MTK_DPMAIF_WDM_DMA *Dma;
   PDMA_OPERATIONS Operations;
   PVOID LocalVirtual = NULL;
   PHYSICAL_ADDRESS LocalLogical;
@@ -532,7 +532,7 @@ T70DpmaifWdmGetCommonBufferVectorElement (
   if (LocalVirtual == NULL || LocalLogical.QuadPart < 0 ||
       (((uint64_t)LocalLogical.QuadPart &
         (Vector->ElementAlignment - 1U)) != 0U) ||
-      !T70DpmaifDmaRangeValid((uint64_t)LocalLogical.QuadPart,
+      !MtkDpmaifDmaRangeValid((uint64_t)LocalLogical.QuadPart,
           Vector->ElementBytes)) {
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
@@ -542,9 +542,9 @@ T70DpmaifWdmGetCommonBufferVectorElement (
 }
 
 NTSTATUS
-T70DpmaifWdmFreeCommonBufferVector (
-  T70_DPMAIF_WDM_DMA *Dma,
-  T70_DPMAIF_WDM_COMMON_BUFFER_VECTOR *Vector
+MtkDpmaifWdmFreeCommonBufferVector (
+  MTK_DPMAIF_WDM_DMA *Dma,
+  MTK_DPMAIF_WDM_COMMON_BUFFER_VECTOR *Vector
   )
 {
   PDMA_OPERATIONS Operations;

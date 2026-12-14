@@ -12,8 +12,8 @@ ValidIndex (
   return Capacity > 1U && Index < Capacity;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifRingReadable (
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifRingReadable (
   uint32_t Capacity,
   uint32_t ReadIndex,
   uint32_t WriteIndex,
@@ -24,16 +24,16 @@ T70DpmaifRingReadable (
 
   if (Count == NULL || !ValidIndex(Capacity, ReadIndex) ||
       !ValidIndex(Capacity, WriteIndex)) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   Result = WriteIndex >= ReadIndex ? (uint64_t)WriteIndex - ReadIndex :
       (uint64_t)Capacity + WriteIndex - ReadIndex;
   *Count = (uint32_t)Result;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifRingWritable (
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifRingWritable (
   uint32_t Capacity,
   uint32_t ReleaseIndex,
   uint32_t WriteIndex,
@@ -44,17 +44,17 @@ T70DpmaifRingWritable (
 
   if (Count == NULL || !ValidIndex(Capacity, ReleaseIndex) ||
       !ValidIndex(Capacity, WriteIndex)) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   Result = WriteIndex < ReleaseIndex ?
       (uint64_t)ReleaseIndex - WriteIndex - 1U :
       (uint64_t)Capacity + ReleaseIndex - WriteIndex - 1U;
   *Count = (uint32_t)Result;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifRingAdvance (
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifRingAdvance (
   uint32_t Capacity,
   uint32_t Index,
   uint32_t Count,
@@ -64,35 +64,35 @@ T70DpmaifRingAdvance (
   uint64_t Result;
 
   if (NextIndex == NULL || !ValidIndex(Capacity, Index) || Count > Capacity) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   Result = (uint64_t)Index + Count;
   if (Result >= Capacity) {
     Result -= Capacity;
   }
   *NextIndex = (uint32_t)Result;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifRxRingInitialize (
-  T70_DPMAIF_RX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifRxRingInitialize (
+  MTK_DPMAIF_RX_RING *Ring,
   uint32_t Capacity
   )
 {
-  T70_DPMAIF_RX_RING Result = {0};
+  MTK_DPMAIF_RX_RING Result = {0};
 
   if (Ring == NULL || Capacity <= 1U) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   Result.Capacity = Capacity;
   *Ring = Result;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifRxRingObserveHardwareWrite (
-  T70_DPMAIF_RX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifRxRingObserveHardwareWrite (
+  MTK_DPMAIF_RX_RING *Ring,
   uint32_t HardwareWriteIndex,
   uint32_t *Available
   )
@@ -105,43 +105,43 @@ T70DpmaifRxRingObserveHardwareWrite (
       !ValidIndex(Ring->Capacity, HardwareWriteIndex) ||
       !ValidIndex(Ring->Capacity, Ring->ReadIndex) ||
       !ValidIndex(Ring->Capacity, Ring->HardwareWriteIndex)) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  if (T70DpmaifRingReadable(
+  if (MtkDpmaifRingReadable(
         Ring->Capacity, Ring->ReadIndex, HardwareWriteIndex, &Count) !=
-      T70DpmaifRingSuccess ||
-      T70DpmaifRingWritable(
+      MtkDpmaifRingSuccess ||
+      MtkDpmaifRingWritable(
         Ring->Capacity, Ring->ReleaseIndex, Ring->HardwareWriteIndex,
-        &FreeSlots) != T70DpmaifRingSuccess ||
-      T70DpmaifRingReadable(
+        &FreeSlots) != MtkDpmaifRingSuccess ||
+      MtkDpmaifRingReadable(
         Ring->Capacity, Ring->HardwareWriteIndex, HardwareWriteIndex,
-        &Produced) != T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+        &Produced) != MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   if (Produced > FreeSlots) {
-    return T70DpmaifRingStale;
+    return MtkDpmaifRingStale;
   }
   Ring->HardwareWriteIndex = HardwareWriteIndex;
   *Available = Count;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifRxRingAvailable (
-  const T70_DPMAIF_RX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifRxRingAvailable (
+  const MTK_DPMAIF_RX_RING *Ring,
   uint32_t *Available
   )
 {
   if (Ring == NULL || Available == NULL) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  return T70DpmaifRingReadable(
+  return MtkDpmaifRingReadable(
     Ring->Capacity, Ring->ReadIndex, Ring->HardwareWriteIndex, Available);
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifRxRingConsume (
-  T70_DPMAIF_RX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifRxRingConsume (
+  MTK_DPMAIF_RX_RING *Ring,
   uint32_t Count,
   uint32_t *NewReadIndex
   )
@@ -150,26 +150,26 @@ T70DpmaifRxRingConsume (
   uint32_t Next;
 
   if (Ring == NULL || NewReadIndex == NULL) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  if (T70DpmaifRxRingAvailable(Ring, &Available) != T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+  if (MtkDpmaifRxRingAvailable(Ring, &Available) != MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   if (Count > Available) {
-    return T70DpmaifRingStale;
+    return MtkDpmaifRingStale;
   }
-  if (T70DpmaifRingAdvance(Ring->Capacity, Ring->ReadIndex, Count, &Next) !=
-      T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+  if (MtkDpmaifRingAdvance(Ring->Capacity, Ring->ReadIndex, Count, &Next) !=
+      MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   Ring->ReadIndex = Next;
   *NewReadIndex = Next;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifRxRingRelease (
-  T70_DPMAIF_RX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifRxRingRelease (
+  MTK_DPMAIF_RX_RING *Ring,
   uint32_t Count,
   uint32_t *NewReleaseIndex
   )
@@ -178,58 +178,58 @@ T70DpmaifRxRingRelease (
   uint32_t Next;
 
   if (Ring == NULL || NewReleaseIndex == NULL) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  if (T70DpmaifRingReadable(
+  if (MtkDpmaifRingReadable(
         Ring->Capacity, Ring->ReleaseIndex, Ring->ReadIndex, &Releasable) !=
-      T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+      MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   if (Count > Releasable) {
-    return T70DpmaifRingStale;
+    return MtkDpmaifRingStale;
   }
-  if (T70DpmaifRingAdvance(
+  if (MtkDpmaifRingAdvance(
         Ring->Capacity, Ring->ReleaseIndex, Count, &Next) !=
-      T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+      MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   Ring->ReleaseIndex = Next;
   *NewReleaseIndex = Next;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifTxRingInitialize (
-  T70_DPMAIF_TX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifTxRingInitialize (
+  MTK_DPMAIF_TX_RING *Ring,
   uint32_t Capacity
   )
 {
-  T70_DPMAIF_TX_RING Result = {0};
+  MTK_DPMAIF_TX_RING Result = {0};
 
   if (Ring == NULL || Capacity <= 1U) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   Result.Capacity = Capacity;
   *Ring = Result;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifTxRingFreeSlots (
-  const T70_DPMAIF_TX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifTxRingFreeSlots (
+  const MTK_DPMAIF_TX_RING *Ring,
   uint32_t *FreeSlots
   )
 {
   if (Ring == NULL || FreeSlots == NULL) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  return T70DpmaifRingWritable(
+  return MtkDpmaifRingWritable(
     Ring->Capacity, Ring->ReleaseIndex, Ring->WriteIndex, FreeSlots);
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifTxRingReserve (
-  const T70_DPMAIF_TX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifTxRingReserve (
+  const MTK_DPMAIF_TX_RING *Ring,
   uint32_t Count,
   uint32_t *StartIndex,
   uint32_t *NextIndex
@@ -239,26 +239,26 @@ T70DpmaifTxRingReserve (
   uint32_t Next;
 
   if (Ring == NULL || StartIndex == NULL || NextIndex == NULL) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  if (T70DpmaifTxRingFreeSlots(Ring, &FreeSlots) != T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+  if (MtkDpmaifTxRingFreeSlots(Ring, &FreeSlots) != MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   if (Count > FreeSlots) {
-    return T70DpmaifRingNoSpace;
+    return MtkDpmaifRingNoSpace;
   }
-  if (T70DpmaifRingAdvance(Ring->Capacity, Ring->WriteIndex, Count, &Next) !=
-      T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+  if (MtkDpmaifRingAdvance(Ring->Capacity, Ring->WriteIndex, Count, &Next) !=
+      MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   *StartIndex = Ring->WriteIndex;
   *NextIndex = Next;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifTxRingCommit (
-  T70_DPMAIF_TX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifTxRingCommit (
+  MTK_DPMAIF_TX_RING *Ring,
   uint32_t ExpectedStartIndex,
   uint32_t Count,
   uint32_t *NewWriteIndex
@@ -268,28 +268,28 @@ T70DpmaifTxRingCommit (
   uint32_t Next;
 
   if (Ring == NULL || NewWriteIndex == NULL) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
   if (ExpectedStartIndex != Ring->WriteIndex) {
-    return T70DpmaifRingStale;
+    return MtkDpmaifRingStale;
   }
-  if (T70DpmaifTxRingReserve(Ring, Count, &Start, &Next) !=
-      T70DpmaifRingSuccess) {
+  if (MtkDpmaifTxRingReserve(Ring, Count, &Start, &Next) !=
+      MtkDpmaifRingSuccess) {
     uint32_t FreeSlots = 0;
-    (void)T70DpmaifTxRingFreeSlots(Ring, &FreeSlots);
-    return Count > FreeSlots ? T70DpmaifRingNoSpace : T70DpmaifRingInvalid;
+    (void)MtkDpmaifTxRingFreeSlots(Ring, &FreeSlots);
+    return Count > FreeSlots ? MtkDpmaifRingNoSpace : MtkDpmaifRingInvalid;
   }
   if (Start != ExpectedStartIndex) {
-    return T70DpmaifRingStale;
+    return MtkDpmaifRingStale;
   }
   Ring->WriteIndex = Next;
   *NewWriteIndex = Next;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifTxRingObserveHardwareRead (
-  T70_DPMAIF_TX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifTxRingObserveHardwareRead (
+  MTK_DPMAIF_TX_RING *Ring,
   uint32_t HardwareReadIndex,
   uint32_t *Completed
   )
@@ -301,27 +301,27 @@ T70DpmaifTxRingObserveHardwareRead (
       !ValidIndex(Ring->Capacity, HardwareReadIndex) ||
       !ValidIndex(Ring->Capacity, Ring->HardwareReadIndex) ||
       !ValidIndex(Ring->Capacity, Ring->WriteIndex)) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  if (T70DpmaifRingReadable(
+  if (MtkDpmaifRingReadable(
         Ring->Capacity, Ring->HardwareReadIndex, HardwareReadIndex, &Count) !=
-      T70DpmaifRingSuccess ||
-      T70DpmaifRingReadable(
+      MtkDpmaifRingSuccess ||
+      MtkDpmaifRingReadable(
         Ring->Capacity, Ring->HardwareReadIndex, Ring->WriteIndex, &Posted) !=
-      T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+      MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   if (Count > Posted) {
-    return T70DpmaifRingStale;
+    return MtkDpmaifRingStale;
   }
   Ring->HardwareReadIndex = HardwareReadIndex;
   *Completed = Count;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }
 
-T70_DPMAIF_RING_STATUS
-T70DpmaifTxRingRelease (
-  T70_DPMAIF_TX_RING *Ring,
+MTK_DPMAIF_RING_STATUS
+MtkDpmaifTxRingRelease (
+  MTK_DPMAIF_TX_RING *Ring,
   uint32_t Count,
   uint32_t *NewReleaseIndex
   )
@@ -330,22 +330,22 @@ T70DpmaifTxRingRelease (
   uint32_t Next;
 
   if (Ring == NULL || NewReleaseIndex == NULL) {
-    return T70DpmaifRingInvalid;
+    return MtkDpmaifRingInvalid;
   }
-  if (T70DpmaifRingReadable(
+  if (MtkDpmaifRingReadable(
         Ring->Capacity, Ring->ReleaseIndex, Ring->HardwareReadIndex,
-        &Releasable) != T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+        &Releasable) != MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   if (Count > Releasable) {
-    return T70DpmaifRingStale;
+    return MtkDpmaifRingStale;
   }
-  if (T70DpmaifRingAdvance(
+  if (MtkDpmaifRingAdvance(
         Ring->Capacity, Ring->ReleaseIndex, Count, &Next) !=
-      T70DpmaifRingSuccess) {
-    return T70DpmaifRingInvalid;
+      MtkDpmaifRingSuccess) {
+    return MtkDpmaifRingInvalid;
   }
   Ring->ReleaseIndex = Next;
   *NewReleaseIndex = Next;
-  return T70DpmaifRingSuccess;
+  return MtkDpmaifRingSuccess;
 }

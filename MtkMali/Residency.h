@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_RESIDENCY_H
-#define T70_MALI_RESIDENCY_H
+#ifndef MTK_MALI_RESIDENCY_H
+#define MTK_MALI_RESIDENCY_H
 #include "Prepare.h"
 #include "Memory.h"
 #define MALI_RESIDENCY_DATA_LIMIT (17u+MALI_COMMAND_MAX_JOBS)

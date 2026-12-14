@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AfeResourceMapping.h"
-static bool MappingEmpty(const T70_AFE_MAPPING_OWNER &M){
+static bool MappingEmpty(const MTK_AFE_MAPPING_OWNER &M){
  return !M.Mapping.VirtualBase&&!M.Mapping.PhysicalBase&&!M.Mapping.Length&&!M.ActiveUses;
 }
 static bool BoardMemory(PCM_PARTIAL_RESOURCE_DESCRIPTOR R){
  return R&&R->Type==CmResourceTypeMemory&&R->Flags==CM_RESOURCE_MEMORY_READ_WRITE&&
   R->u.Memory.Start.QuadPart==0x11210000LL&&R->u.Memory.Length==0x2000;
 }
-NTSTATUS T70AfeResourceMappingInitialize(void *Context,PUNKNOWN Adapter,
+NTSTATUS MtkAfeResourceMappingInitialize(void *Context,PUNKNOWN Adapter,
  PRESOURCELIST Resources,PPORTWAVERT Port){
  (void)Adapter;
- auto O=static_cast<T70_AFE_RESOURCE_MAPPING *>(Context);
+ auto O=static_cast<MTK_AFE_RESOURCE_MAPPING *>(Context);
  if(!O||!Resources||!Port||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->Resources||!MappingEmpty(O->Afe))return STATUS_INVALID_DEVICE_STATE;
  // Reference the list before retaining any entry/view; raw and translated
@@ -24,16 +24,16 @@ NTSTATUS T70AfeResourceMappingInitialize(void *Context,PUNKNOWN Adapter,
  if(!BoardMemory(Raw)||!BoardMemory(Translated)){
   Resources->Release();return STATUS_DEVICE_DATA_ERROR;
  }
- NTSTATUS S=T70AfeMappingAcquire(&O->Afe,(uint64_t)Translated->u.Memory.Start.QuadPart,
+ NTSTATUS S=MtkAfeMappingAcquire(&O->Afe,(uint64_t)Translated->u.Memory.Start.QuadPart,
                                 Translated->u.Memory.Length);
  if(!NT_SUCCESS(S)){Resources->Release();return S;}
  O->Resources=Resources;return STATUS_SUCCESS;
 }
-NTSTATUS T70AfeResourceMappingRelease(T70_AFE_RESOURCE_MAPPING *O){
+NTSTATUS MtkAfeResourceMappingRelease(MTK_AFE_RESOURCE_MAPPING *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Resources){
   return !MappingEmpty(O->Afe)?STATUS_INVALID_DEVICE_STATE:STATUS_SUCCESS;
  }
- NTSTATUS S=T70AfeMappingRelease(&O->Afe);if(!NT_SUCCESS(S))return S;
+ NTSTATUS S=MtkAfeMappingRelease(&O->Afe);if(!NT_SUCCESS(S))return S;
  auto Resources=O->Resources;O->Resources=nullptr;Resources->Release();return STATUS_SUCCESS;
 }

@@ -2,31 +2,34 @@
 [Version]
 Signature="$WINDOWS NT$"
 Class=HIDClass
-ClassGuid={745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
+ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider=%Provider%
-DriverVer=11/09/2026,0.1.0.0
+DriverVer=12/12/2026,0.1.12.1
 CatalogFile=HimaxTouch.cat
 PnpLockdown=1
+
 [Manufacturer]
 %Provider%=Models,NTarm64.10.0...26100
 [Models.NTarm64.10.0...26100]
 %Description%=Install,ACPI\HANA8313
-[Install.NT.HW]
-AddReg=HimaxTouch_Inst.NT.HW.AddReg
-[HimaxTouch_Inst.NT.HW.AddReg]
-HKR,,"LowerFilters",0x00010008,"vhf"
+
 [DestinationDirs]
-DriverCopy=13
+HidFiles=13
 [SourceDisksNames]
 1=%Disk%,,,
 [SourceDisksFiles]
 HimaxTouch.sys=1
 [Install.NT]
-CopyFiles=DriverCopy
-[DriverCopy]
+CopyFiles=HidFiles
+[HidFiles]
 HimaxTouch.sys
+; VhfCreate needs vhf.sys as the lower filter of this device stack.
+[Install.NT.HW]
+AddReg=HimaxTouch_Inst.NT.HW.AddReg
+[HimaxTouch_Inst.NT.HW.AddReg]
+HKR,,"LowerFilters",0x00010008,"vhf"
 [Install.NT.Services]
-AddService=HimaxTouch,0x00000002,Service
+AddService=HimaxTouch,2,Service
 [Service]
 DisplayName=%Description%
 ServiceType=1
@@ -38,6 +41,6 @@ KmdfService=HimaxTouch,Wdf
 [Wdf]
 KmdfLibraryVersion=1.33
 [Strings]
-Provider="T70Pro Port Project"
-Description="Himax HX83132 ten-contact touch input (experimental)"
-Disk="T70Pro ARM64 Himax input driver"
+Provider="MT6789 Port Project"
+Description="Himax HX83132 Touch Screen"
+Disk="HimaxTouch Installation Disk"

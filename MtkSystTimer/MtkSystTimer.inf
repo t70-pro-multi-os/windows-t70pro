@@ -1,0 +1,40 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Always-on wake timer HAL extension. HANA67D0 is a resource-free anchor in
+; the DSDT; the extension itself is loaded by winload from the
+; OsExtensionDatabase key that matches the CSRT resource group, from the
+; next boot on. The image must carry the HAL extension EKU.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=12/12/2026,0.1.0.0
+CatalogFile=MtkSystTimer.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+%Description%=Install,ACPI\HANA67D0
+
+[DestinationDirs]
+ExtensionCopy=11
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+HalExtMtkSyst.dll=1
+
+[Install.NT]
+CopyFiles=ExtensionCopy
+AddReg=ExtensionRegistration
+[ExtensionCopy]
+HalExtMtkSyst.dll
+[ExtensionRegistration]
+HKLM,"SYSTEM\CurrentControlSet\Control\OsExtensionDatabase\VEN_MTKS&DEV_0001&REV_0001",HALExtension,0x00000000,"\SystemRoot\System32\HalExtMtkSyst.dll"
+[Install.NT.Services]
+AddService=,0x00000002
+
+[Strings]
+Provider="MT6789 Port Project"
+Description="MediaTek MT6789 always-on wake timer"
+Disk="MT6789 ARM64 always-on wake timer"

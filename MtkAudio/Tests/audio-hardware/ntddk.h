@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * Host-only additions for the C kernel services (AudioAmplifiers/PlatformMap/
  * Diagnostic). Reduced shapes, not Windows ABI declarations. */
-#ifndef T70_TEST_AUDIO_HARDWARE_NTDDK
-#define T70_TEST_AUDIO_HARDWARE_NTDDK
+#ifndef MTK_TEST_AUDIO_HARDWARE_NTDDK
+#define MTK_TEST_AUDIO_HARDWARE_NTDDK
 #include "../include/ntddk.h"
 #include "../include/wdf.h"
 #define STATUS_UNSUCCESSFUL ((NTSTATUS)0xc0000001)
@@ -38,6 +38,7 @@ NTSTATUS ZwReadFile(HANDLE,HANDLE,void *,void *,IO_STATUS_BLOCK *,void *,ULONG,L
 NTSTATUS ZwClose(HANDLE);
 void RtlInitUnicodeString(UNICODE_STRING *,PCWSTR);
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE,BOOLEAN,LARGE_INTEGER *);
+void KeQuerySystemTimePrecise(LARGE_INTEGER *);
 #define RtlZeroMemory(P,N) memset((P),0,(N))
 #include <string.h>
 #define DPFLTR_IHVAUDIO_ID 81
@@ -47,6 +48,14 @@ ULONG DbgPrintEx(ULONG,ULONG,const char *,...);
 #define PLUGPLAY_REGKEY_DEVICE 1
 #define KEY_SET_VALUE 2u
 #define REG_DWORD 4u
+#define REG_BINARY 3u
 NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT,ULONG,ULONG,HANDLE *);
 NTSTATUS ZwSetValueKey(HANDLE,UNICODE_STRING *,ULONG,ULONG,void *,ULONG);
+#define KEY_QUERY_VALUE 1u
+#define MAXULONG 0xffffffffu
+typedef enum {KeyValuePartialInformation=2} KEY_VALUE_INFORMATION_CLASS;
+typedef struct {ULONG TitleIndex;ULONG Type;ULONG DataLength;UCHAR Data[1];} KEY_VALUE_PARTIAL_INFORMATION;
+NTSTATUS ZwQueryValueKey(HANDLE,UNICODE_STRING *,KEY_VALUE_INFORMATION_CLASS,void *,ULONG,ULONG *);
+NTSTATUS ZwDeleteValueKey(HANDLE,UNICODE_STRING *);
+NTSTATUS ZwFlushKey(HANDLE);
 #endif

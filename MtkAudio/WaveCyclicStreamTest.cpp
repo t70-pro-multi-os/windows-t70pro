@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <thread>
 #include <atomic>
-static unsigned char Irql;
+#include <vector>
+#include <mutex>
+static thread_local unsigned char Irql; // per thread, as the real IRQL
 unsigned char KeGetCurrentIrql(){return Irql;}
 struct Channel:IDmaChannel{
  ULONG Refs=1,Free=0,Copies=0,Size=0;NTSTATUS Status=0;bool Bad=false;LONGLONG Dma=0x123400;ULONG Actual=512;unsigned char Ram[32768]={};
@@ -25,7 +27,8 @@ struct Channel:IDmaChannel{
  void CopyTo(void *D,void *S,ULONG N)override{++Copies;memcpy(D,S,N);}
 };
 struct Port:IPortWaveCyclic{
- ULONG Refs=1,Notifications=0;NTSTATUS Status=0;bool Null=false;Channel C;
+ // Refs: export proxies release their parent (this port) on PortCls threads.
+ std::atomic<ULONG> Refs{1};ULONG Notifications=0;NTSTATUS Status=0;bool Null=false;Channel C;
  void Notify(PSERVICEGROUP G)override{assert(G);++Notifications;}
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  NTSTATUS Init(void *,void *,PUNKNOWN,PUNKNOWN,PRESOURCELIST)override{return STATUS_NOT_SUPPORTED;}
@@ -38,6 +41,7 @@ static bool FailAllocation;static unsigned Allocations,Frees;
 LONG InterlockedCompareExchange(volatile LONG *P,LONG V,LONG E){return __sync_val_compare_and_swap(P,E,V);}
 LONG InterlockedIncrement(volatile LONG *P){return __atomic_add_fetch(P,1,__ATOMIC_SEQ_CST);}
 LONG InterlockedDecrement(volatile LONG *P){return __atomic_sub_fetch(P,1,__ATOMIC_SEQ_CST);}
+LONG InterlockedExchange(volatile LONG *P,LONG V){return __atomic_exchange_n(P,V,__ATOMIC_SEQ_CST);}
 void *ExAllocatePool2(uint64_t,size_t N,ULONG){if(FailAllocation)return nullptr;++Allocations;return calloc(1,N);}
 void ExFreePoolWithTag(void *P,ULONG){++Frees;free(P);}
 static unsigned Calls,Fail;static NTSTATUS ConfirmStatus,RemoveStatus,ExecuteStatus;static bool SkipExecute;static uint32_t Registers[0x800],Trace[256];
@@ -49,15 +53,15 @@ static NTSTATUS PrepareStatus,StoppedStatus;static unsigned Prepared,Stopped;
 static NTSTATUS PrepareState(void *){++Prepared;if(PrepareStatus)return PrepareStatus;Registers[0x5c/4]=0x123400;Registers[0x58/4]=0;return 0;}
 static NTSTATUS StoppedState(void *){++Stopped;return StoppedStatus;}
 static NTSTATUS Confirm(void *){return ConfirmStatus;}
-static T70WaveCyclicStream *RestoreTarget;static unsigned RestoreCalls;static NTSTATUS RestoreResult;
+static MtkWaveCyclicStream *RestoreTarget;static unsigned RestoreCalls;static NTSTATUS RestoreResult;
 static NTSTATUS ReadyRestore(void *){++RestoreCalls;RestoreResult=RestoreTarget->RestoreDl1();return RestoreResult;}
 static NTSTATUS Remove(void *){return RemoveStatus;}
 // Factory tests replace MMIO and IRQ locking only; real stream/buffer/miniport
 // functions execute below. Full owner concurrency is covered separately.
-extern "C" int32_t T70AfeMappedRead32(void *C,uint32_t A,uint32_t *V){return ReadReg(C,A,V);}
-extern "C" int32_t T70AfeMappedWrite32(void *C,uint32_t A,uint32_t V){return WriteReg(C,A,V);}
-NTSTATUS T70AfeIrqRecoveryExecute(void *C,NTSTATUS (*F)(void *),void *X){return Execute(C,F,X);}
-NTSTATUS T70AfeIrqRecoveryObserve(void *C,NTSTATUS (*F)(void *),void *X){return PositionExecute(C,F,X);}
+extern "C" int32_t MtkAfeMappedRead32(void *C,uint32_t A,uint32_t *V){return ReadReg(C,A,V);}
+extern "C" int32_t MtkAfeMappedWrite32(void *C,uint32_t A,uint32_t V){return WriteReg(C,A,V);}
+NTSTATUS MtkAfeIrqRecoveryExecute(void *C,NTSTATUS (*F)(void *),void *X){return Execute(C,F,X);}
+NTSTATUS MtkAfeIrqRecoveryObserve(void *C,NTSTATUS (*F)(void *),void *X){return PositionExecute(C,F,X);}
 struct Group:IServiceGroup {ULONG Refs=1;PSERVICESINK Member=nullptr;
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  NTSTATUS AddMember(PSERVICESINK S)override{assert(!Member);Member=S;S->AddRef();return 0;}
@@ -65,33 +69,45 @@ struct Group:IServiceGroup {ULONG Refs=1;PSERVICESINK Member=nullptr;
 };
 NTSTATUS PcNewServiceGroup(PSERVICEGROUP *,PUNKNOWN){abort();}
 static NTSTATUS DrainStatus;static unsigned Drains;
-static T70_AUDIO_EXPORT_OWNER *Exports;
+static MTK_AUDIO_EXPORT_OWNER *Exports;
 static NTSTATUS Publish(void *P,PMINIPORTWAVECYCLICSTREAM S,PDMACHANNEL D,PSERVICEGROUP G,
  PMINIPORTWAVECYCLICSTREAM *OS,PDMACHANNEL *OD,PSERVICEGROUP *OG){
- return T70AudioExportWrap(Exports,(Port *)P,S,D,G,OS,OD,OG);
+ return MtkAudioExportWrap(Exports,(Port *)P,S,D,G,OS,OD,OG);
 }
-static NTSTATUS Drain(void *){++Drains;return DrainStatus?DrainStatus:Exports?T70AudioExportDrain(Exports):0;}
+static NTSTATUS Drain(void *){++Drains;return DrainStatus?DrainStatus:Exports?MtkAudioExportDrain(Exports):0;}
+// Diagnostics: the SetState observer (with Describe from inside it) and the
+// NewStream notification; neither may change any result checked below.
+struct Observation {KSSTATE From,To;NTSTATUS Status;MTK_WAVECYCLIC_STREAM_INFO Info;};
+static std::vector<Observation> Observations;static std::vector<NTSTATUS> Creations;
+static MTK_WAVECYCLIC_FACTORY *ObservedFactory;static void *ObservedContext;
+static void Observed(void *C,KSSTATE From,KSSTATE To,NTSTATUS S){
+ assert(C==ObservedContext&&Irql==PASSIVE_LEVEL&&ObservedFactory->Stream);
+ Observation O={From,To,S,{}};ObservedFactory->Stream->Describe(&O.Info);Observations.push_back(O);
+}
+static void CreatedHook(void *C,NTSTATUS S){assert(C==ObservedContext&&Irql==PASSIVE_LEVEL);Creations.push_back(S);}
 static void FactoryTests(){
  const ULONG Rates[]={8000,11025,16000,22050,32000,44100,48000,88200,96000,176400,192000};
  for(unsigned Error=0;Error<115;Error++){
   ULONG Rate=Error>=18&&Error<40?Rates[(Error-18)/2]:48000,Channels=Error>=18&&Error<40?1+(Error-18)%2:2,Frame=Channels*2;
   if(Error>=49){Rate=Rates[((Error-49)%22)/2];Channels=1+(Error-49)%2;Frame=Channels*2;}
-  Port P;P.C.Actual=32768;Group Group;T70_AUDIO_EXPORT_OWNER ExportOwner={};Exports=Error==47?&ExportOwner:nullptr;
+  Port P;P.C.Actual=32768;Group Group;MTK_AUDIO_EXPORT_OWNER ExportOwner={};Exports=Error==47?&ExportOwner:nullptr;
   Calls=Fail=0;ConfirmStatus=ExecuteStatus=RemoveStatus=PrepareStatus=StoppedStatus=DrainStatus=0;SkipExecute=false;memset(Registers,0,sizeof Registers);
-  T70_WAVECYCLIC_BOARD B={};B.Parent=&P;B.Resources=(PRESOURCELIST)&B;B.Lease=true;B.Started=true;
+  MTK_WAVECYCLIC_BOARD B={};B.Parent=&P;B.Resources=(PRESOURCELIST)&B;B.Lease=true;B.Started=true;
   B.Irq.Owner.Interrupt=(PKINTERRUPT)&B;B.Irq.Owner.Service.Port=&P;B.Irq.Owner.Service.Group=&Group;
-  T70_WAVECYCLIC_FACTORY F={};F.Board=&B;F.Contract={&P,Confirm,Remove,PrepareState,Confirm,StoppedState,Drain};
+  MTK_WAVECYCLIC_FACTORY F={};F.Board=&B;F.Contract={&P,Confirm,Remove,PrepareState,Confirm,StoppedState,Drain};
   if(Exports)F.Contract.Publish=Publish;
-  auto Provider=T70WaveCyclicFactoryProvider(&F);T70WaveCyclicMiniport *Mini=nullptr;
-  assert(T70WaveCyclicMiniport::Create(&P,Provider,&Mini)==0&&Mini->Init(nullptr,B.Resources,&P)==0);
+  const bool Observing=Error==0||Error==13||Error==47||Error==60;
+  if(Observing){F.Contract.Observe=Observed;F.Contract.Created=CreatedHook;ObservedFactory=&F;ObservedContext=&P;Observations.clear();Creations.clear();}
+  auto Provider=MtkWaveCyclicFactoryProvider(&F);MtkWaveCyclicMiniport *Mini=nullptr;
+  assert(MtkWaveCyclicMiniport::Create(&P,Provider,&Mini)==0&&Mini->Init(nullptr,B.Resources,&P)==0);
   assert(B.BeforeIrqClose&&B.StreamOwner==&F);
   KSDATAFORMAT_WAVEFORMATEXTENSIBLE W={};auto &K=W.DataFormat;auto V=(unsigned char *)&W.WaveFormatExt;
   auto U16=[&](unsigned A,unsigned X){V[A]=(unsigned char)X;V[A+1]=(unsigned char)(X>>8);};
   auto U32=[&](unsigned A,unsigned X){for(unsigned J=0;J<4;J++)V[A+J]=(unsigned char)(X>>(J*8));};
   K.FormatSize=104;K.SampleSize=Frame;
-  K.MajorFormat=GUID T70_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO);K.SubFormat=GUID T70_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM);K.Specifier=GUID T70_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
+  K.MajorFormat=GUID MTK_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO);K.SubFormat=GUID MTK_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM);K.Specifier=GUID MTK_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
   U16(0,0xfffe);U16(2,Channels);U32(4,Rate);U32(8,Rate*Frame);U16(12,Frame);U16(14,16);U16(16,22);U16(18,16);U32(20,Channels==2?3:4);
-  GUID PCM=T70_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM);memcpy(V+24,&PCM,16);
+  GUID PCM=MTK_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM);memcpy(V+24,&PCM,16);
   // Model PortCls negotiation before the actual NewStream/factory/stream flow.
   PPCFILTER_DESCRIPTOR Desc=nullptr;assert(Mini->GetDescription(&Desc)==0);
   PKSDATARANGE Matching=nullptr;
@@ -118,6 +134,8 @@ static void FactoryTests(){
   if(Error==46)Fail=3; // partial configure error, then successful normal STOP cleanup
   PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP G=nullptr;
   auto R=Mini->NewStream(&S,nullptr,(POOL_TYPE)0,0,FALSE,&K,&D,&G);FailAllocation=false;
+  if(Observing)assert(Creations.size()==1&&Creations[0]==R&&F.Creates==1&&F.CreateFailures==(R?1:0)&&F.LastCreateStatus==R&&F.FormatSize==K.FormatSize);
+  if(Observing&&!R)assert(F.Bits==16&&Observations.empty());
   if(Error==17||Error==46){
    assert(R==(Error==17?STATUS_INSUFFICIENT_RESOURCES:STATUS_DEVICE_DATA_ERROR)&&!S&&!D&&!G);
    if(Error==17)assert(!Calls);else assert(Calls>3);
@@ -147,7 +165,7 @@ static void FactoryTests(){
    if(Error==0){assert(S->SetNotificationFreq(5,&Size)==5&&Size==960);Expected=960;}
    assert(S->SetNotificationFreq(0,&Size)==0&&!Size);assert(S->SetNotificationFreq(UINT32_MAX,&Size)==0&&!Size);
    auto RepeatCadence=[&]{
-    unsigned char BeforeStream[sizeof(T70WaveCyclicStream)];uint32_t BeforeRegs[0x800];
+    unsigned char BeforeStream[sizeof(MtkWaveCyclicStream)];uint32_t BeforeRegs[0x800];
     memcpy(BeforeStream,static_cast<const void *>(F.Stream),sizeof BeforeStream);memcpy(BeforeRegs,Registers,sizeof BeforeRegs);
     auto BeforeCalls=Calls;ULONG CurrentRequest=Error==0?5:10;
     ULONG ExpectedInterval=(ULONG)(((uint64_t)Expected*1000+Rate*Frame-1)/(Rate*Frame));
@@ -197,6 +215,31 @@ static void FactoryTests(){
     D->SetBufferSize(1920);CheckPublicCopy(1920); // same retained allocation while STOP
    }
    assert(S->SetState(KSSTATE_ACQUIRE)==0&&S->SetState(KSSTATE_PAUSE)==0&&S->SetState(KSSTATE_RUN)==0);
+   if(Observing){
+    // Two observations per SetState: before (PENDING, old state) and after.
+    const KSSTATE Path[]={KSSTATE_STOP,KSSTATE_ACQUIRE,KSSTATE_PAUSE,KSSTATE_RUN,KSSTATE_PAUSE,KSSTATE_ACQUIRE,
+     KSSTATE_STOP,KSSTATE_ACQUIRE,KSSTATE_PAUSE,KSSTATE_RUN};
+    assert(Observations.size()==18);
+    for(unsigned J=0;J<18;J++){
+     auto &O=Observations[J];
+     assert(O.From==Path[J/2]&&O.To==Path[J/2+1]&&O.Status==(J&1?0:STATUS_PENDING));
+     assert(O.Info.State==(ULONG)(J&1?O.To:O.From)&&O.Info.Rate==Rate&&O.Info.FrameBytes==Frame);
+     assert(O.Info.Ring==F.Buffer.Cpu&&O.Info.AllocatedBytes==F.Buffer.Bytes);
+    }
+    auto &Run=Observations[17].Info;
+    // The plan programmed into DL1 and the IRQ0 period.
+    assert(Run.RingBytes==Registers[0x64/4]-Registers[0x54/4]+1&&Run.DmaBase==Registers[0x54/4]);
+    assert(Run.PeriodBytes==Run.PeriodFrames*Frame&&(Registers[0x300/4]&0x3ffff)==Run.PeriodFrames&&Run.RingBytes%Run.PeriodBytes==0);
+    assert(F.StreamCounters.PositionCalls>=1&&!F.StreamCounters.PositionFailures&&F.StreamCounters.NotificationMs);
+    auto Calls0=F.StreamCounters.PositionCalls,Silences=F.StreamCounters.SilenceCalls,Bytes=F.StreamCounters.SilenceBytes;
+    ULONG Position=0;assert(S->GetPosition(&Position)==0&&F.StreamCounters.PositionCalls==Calls0+1&&F.StreamCounters.LastPosition==(LONG)Position);
+    unsigned char Quiet[6];S->Silence(Quiet,6);
+    assert(F.StreamCounters.SilenceCalls==Silences+1&&F.StreamCounters.SilenceBytes==Bytes+6);
+    // Refused before any transition: not observed.
+    auto Before=Observations.size();
+    Irql=DISPATCH_LEVEL;assert(S->SetState(KSSTATE_PAUSE)==STATUS_INVALID_PARAMETER);Irql=0;
+    assert(Observations.size()==Before);
+   }
    if(Error==47){
     assert(Registers[0x64/4]-Registers[0x54/4]+1==1920&&F.Buffer.Bytes==3840);
     CheckPublicCopy(1920);Expected=960; // new hardware period, same common-buffer CPU allocation
@@ -217,7 +260,7 @@ static void FactoryTests(){
     // Model Board's IRQ teardown between the real pre-hook and final Close.
     B.Irq.Owner.Interrupt=nullptr;
     assert(B.BeforeIrqClose(B.StreamOwner)==0&&Calls==IoBefore&&Drains==DrainsBefore);
-    assert(T70WaveCyclicFactoryClose(&F)==STATUS_DEVICE_NOT_READY&&Calls==IoBefore);
+    assert(MtkWaveCyclicFactoryClose(&F)==STATUS_DEVICE_NOT_READY&&Calls==IoBefore);
     assert(F.Stream&&F.Buffer.Channel&&F.Port==&P&&!P.C.Free);
    }
    if(Error==48){
@@ -233,40 +276,40 @@ static void FactoryTests(){
   }
   RemoveStatus=0;Fail=0;assert(B.BeforeIrqClose(B.StreamOwner)==0);
   auto BeforeFinalIo=Calls;B.Irq.Owner.Interrupt=nullptr;
-  assert(T70WaveCyclicFactoryClose(&F)==0&&!F.Stream&&!F.Buffer.Channel&&!F.Port&&Calls==BeforeFinalIo);
-  assert(T70WaveCyclicFactoryClose(&F)==0);
+  assert(MtkWaveCyclicFactoryClose(&F)==0&&!F.Stream&&!F.Buffer.Channel&&!F.Port&&Calls==BeforeFinalIo);
+  assert(MtkWaveCyclicFactoryClose(&F)==0);
   assert(Mini->Close(Confirm,&P)==0&&Mini->Release()==0&&P.Refs==1&&Group.Refs==1);
  }
 }
 static void PrefetchTests(){
- T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_PREPARED P={};
+ MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};MTK_AFE_PREPARED P={};
  for(unsigned Frames:{480u,524u,528u})for(unsigned Pattern=0;Pattern<256;Pattern++){
-  assert(T70AfeDl1Prepare(48000,T70AfeS16Le,2,0x123400,Frames*8,Frames*4,&P));
+  assert(MtkAfeDl1Prepare(48000,MtkAfeS16Le,2,0x123400,Frames*8,Frames*4,&P));
   uint32_t Old=0x01010101u*Pattern;Registers[0x4c/4]=Old;Calls=Fail=0;
-  assert(T70AfeDl1PreparePrefetch(&P,&Io)==0);
+  assert(MtkAfeDl1PreparePrefetch(&P,&Io)==0);
   uint32_t Code=Frames>=528?3:0;
   assert(Registers[0x4c/4]==((Old&~0xf03000u)|(Code<<12)|(Code<<20)));
   for(unsigned N=0;N<Calls;N++)assert((Trace[N]&0x7fffffff)==0x4c);
  }
  for(unsigned Failure=1;Failure<=4;Failure++){
   Registers[0x4c/4]=0;Calls=0;Fail=Failure;
-  assert(T70AfeDl1PreparePrefetch(&P,&Io)==STATUS_DEVICE_DATA_ERROR&&Calls==Failure);
+  assert(MtkAfeDl1PreparePrefetch(&P,&Io)==STATUS_DEVICE_DATA_ERROR&&Calls==Failure);
  }
- Calls=Fail=0;P.Rate=0;assert(T70AfeDl1PreparePrefetch(&P,&Io)!=0&&!Calls);
+ Calls=Fail=0;P.Rate=0;assert(MtkAfeDl1PreparePrefetch(&P,&Io)!=0&&!Calls);
 }
-static T70_WAVECYCLIC_SERVICE *CheckedService;
+static MTK_WAVECYCLIC_SERVICE *CheckedService;
 static Port *CheckedPort;
 static unsigned ReadyCalls,PrepareCalls,StopCalls;
-static T70_AUDIO_EXPORT_OWNER *CheckedExports;
-static NTSTATUS PauseCallbacks(void *){return T70AudioExportPauseServices(CheckedExports);}
-static NTSTATUS ResumeCallbacks(void *){return T70AudioExportResumeServices(CheckedExports);}
+static MTK_AUDIO_EXPORT_OWNER *CheckedExports;
+static NTSTATUS PauseCallbacks(void *){return MtkAudioExportPauseServices(CheckedExports);}
+static NTSTATUS ResumeCallbacks(void *){return MtkAudioExportResumeServices(CheckedExports);}
 struct CallbackSink:IServiceSink {
  ULONG Refs=1,Calls=0;std::atomic<bool> Hold{false},Entered{false};
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  void RequestService()override{++Calls;Entered=true;while(Hold.load())std::this_thread::yield();}
 };
 static NTSTATUS CheckPaused(){
- unsigned N=CheckedPort->Notifications;assert(T70WaveCyclicServiceNotifyConfirmed(CheckedService));
+ unsigned N=CheckedPort->Notifications;assert(MtkWaveCyclicServiceNotifyConfirmed(CheckedService));
  assert(CheckedPort->Notifications==N);return STATUS_SUCCESS;
 }
 static NTSTATUS CheckedPrepare(void *C){++PrepareCalls;CheckPaused();return PrepareState(C);}
@@ -274,18 +317,18 @@ static NTSTATUS CheckedReady(void *){++ReadyCalls;CheckPaused();return ConfirmSt
 static NTSTATUS CheckedStop(void *C){++StopCalls;CheckPaused();return StoppedState(C);}
 static void ServiceFactoryTests(){
  for(unsigned Case=0;Case<12;Case++){
-  Port P;P.C.Actual=32768;Group G;T70_AUDIO_EXPORT_OWNER E={};Exports=&E;CheckedExports=&E;CallbackSink Sink;
+  Port P;P.C.Actual=32768;Group G;MTK_AUDIO_EXPORT_OWNER E={};Exports=&E;CheckedExports=&E;CallbackSink Sink;
   Calls=Fail=Prepared=Stopped=ReadyCalls=PrepareCalls=StopCalls=0;
   ConfirmStatus=ExecuteStatus=RemoveStatus=PrepareStatus=StoppedStatus=DrainStatus=0;SkipExecute=false;memset(Registers,0,sizeof Registers);
-  T70_WAVECYCLIC_BOARD B={};B.Parent=&P;B.Resources=(PRESOURCELIST)&B;B.Lease=B.Started=true;
+  MTK_WAVECYCLIC_BOARD B={};B.Parent=&P;B.Resources=(PRESOURCELIST)&B;B.Lease=B.Started=true;
   B.Irq.Owner.Interrupt=(PKINTERRUPT)&B;B.Irq.Owner.Service.Port=&P;B.Irq.Owner.Service.Group=&G;
   CheckedService=&B.Irq.Owner.Service;CheckedPort=&P;
-  T70_WAVECYCLIC_FACTORY F={};F.Board=&B;F.Contract={&P,Confirm,Remove,CheckedPrepare,CheckedReady,CheckedStop,Drain,Publish,PauseCallbacks,ResumeCallbacks};
-  T70WaveCyclicMiniport *M=nullptr;auto Provider=T70WaveCyclicFactoryProvider(&F);
-  assert(T70WaveCyclicMiniport::Create(&P,Provider,&M)==0&&M->Init(nullptr,B.Resources,&P)==0);
+  MTK_WAVECYCLIC_FACTORY F={};F.Board=&B;F.Contract={&P,Confirm,Remove,CheckedPrepare,CheckedReady,CheckedStop,Drain,Publish,PauseCallbacks,ResumeCallbacks};
+  MtkWaveCyclicMiniport *M=nullptr;auto Provider=MtkWaveCyclicFactoryProvider(&F);
+  assert(MtkWaveCyclicMiniport::Create(&P,Provider,&M)==0&&M->Init(nullptr,B.Resources,&P)==0);
   alignas(8) unsigned char W[104]={};auto Put16=[&](unsigned A,unsigned V){W[A]=(unsigned char)V;W[A+1]=(unsigned char)(V>>8);};
   auto Put32=[&](unsigned A,uint32_t V){for(unsigned I=0;I<4;I++)W[A+I]=(unsigned char)(V>>(I*8));};
-  GUID Audio=T70_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO),Pcm=T70_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM),Wave=T70_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
+  GUID Audio=MTK_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO),Pcm=MTK_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM),Wave=MTK_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
   Put32(0,82);memcpy(W+16,&Audio,16);memcpy(W+32,&Pcm,16);memcpy(W+48,&Wave,16);
   Put16(64,1);Put16(66,2);Put32(68,48000);Put32(72,192000);Put16(76,4);Put16(78,16);
   PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP GroupOut=nullptr;
@@ -307,7 +350,7 @@ static void ServiceFactoryTests(){
     CheckPaused();auto Count=Calls;assert(S->SetState(KSSTATE_RUN)==STATUS_DEVICE_NOT_READY&&Calls==Count);
     assert(F.Stream&&F.Buffer.Channel&&!P.C.Free); // no rollback/free disguised as success
    }else{
-    assert(Run==0);unsigned N=P.Notifications;assert(T70WaveCyclicServiceNotifyConfirmed(CheckedService)&&P.Notifications==N+1);
+    assert(Run==0);unsigned N=P.Notifications;assert(MtkWaveCyclicServiceNotifyConfirmed(CheckedService)&&P.Notifications==N+1);
     Registers[0x5c/4]=0x123400+192;Registers[0x58/4]=0;
     if(Case==7)StoppedStatus=STATUS_IO_TIMEOUT;
     if(Case==8)B.Irq.Owner.Service.Gate=1;
@@ -350,26 +393,187 @@ static void ServiceFactoryTests(){
   if(Case==2||Case==8)InterlockedDecrement(&B.Irq.Owner.Service.Gate);
   if(Case!=0)CheckPaused();
   Fail=0;ExecuteStatus=ConfirmStatus=PrepareStatus=StoppedStatus=0;
-  assert(T70AudioExportDrainServices(&E)==0);Late->RequestService();Late->Release();assert(Sink.Refs==1);
+  assert(MtkAudioExportDrainServices(&E)==0);Late->RequestService();Late->Release();assert(Sink.Refs==1);
   S->Release();D->Release();GroupOut->Release();
   assert(B.BeforeIrqClose(B.StreamOwner)==0);B.Irq.Owner.Interrupt=nullptr;
-  assert(T70WaveCyclicFactoryClose(&F)==0&&M->Close(Confirm,&P)==0&&M->Release()==0);
+  assert(MtkWaveCyclicFactoryClose(&F)==0&&M->Close(Confirm,&P)==0&&M->Release()==0);
   assert(P.Refs==1&&G.Refs==1&&P.C.Free==1);
  }
  puts("Factory service pause/resume: 12 actual service/stream failure and ordering cases");
 }
+// Stream release: once PortCls has released every exported object of a
+// stream (pin closed), Reclaim stops DL1 through the stream's own Close from
+// whatever state it was left in, pauses the IRQ service and the export
+// callbacks, frees the stream, its channel and buffer and the member nodes,
+// and reopens admission. Real stream, factory, miniport and export owner.
+static std::vector<std::pair<KSSTATE,NTSTATUS>> ReleaseCalls;static unsigned Removes;
+static NTSTATUS Recycle(void *C){assert(C==CheckedPort);return MtkAudioExportRecycle(CheckedExports);}
+static void ReleasedHook(void *C,KSSTATE At,NTSTATUS S){assert(C==CheckedPort&&Irql==PASSIVE_LEVEL);ReleaseCalls.push_back({At,S});}
+static NTSTATUS CountedRemove(void *C){++Removes;return Remove(C);}
+static bool Wrote(unsigned From,uint32_t A){for(unsigned I=From;I<Calls&&I<256;I++)if(Trace[I]==(A|0x80000000u))return true;return false;}
+static void ReclaimTests(){
+ Port P;P.C.Actual=32768;Group G;MTK_AUDIO_EXPORT_OWNER E={};Exports=&E;CheckedExports=&E;
+ Calls=Fail=Prepared=Stopped=ReadyCalls=PrepareCalls=StopCalls=Removes=0;
+ ConfirmStatus=ExecuteStatus=RemoveStatus=PrepareStatus=StoppedStatus=DrainStatus=0;SkipExecute=false;memset(Registers,0,sizeof Registers);
+ MTK_WAVECYCLIC_BOARD B={};B.Parent=&P;B.Resources=(PRESOURCELIST)&B;B.Lease=B.Started=true;
+ B.Irq.Owner.Interrupt=(PKINTERRUPT)&B;B.Irq.Owner.Service.Port=&P;B.Irq.Owner.Service.Group=&G;
+ CheckedService=&B.Irq.Owner.Service;CheckedPort=&P;
+ MTK_WAVECYCLIC_FACTORY F={};F.Board=&B;
+ F.Contract={&P,Confirm,CountedRemove,CheckedPrepare,CheckedReady,CheckedStop,Drain,Publish,PauseCallbacks,ResumeCallbacks};
+ F.Contract.Observe=Observed;F.Contract.Created=CreatedHook;F.Contract.RecycleExports=Recycle;F.Contract.Released=ReleasedHook;
+ ObservedFactory=&F;ObservedContext=&P;Observations.clear();Creations.clear();ReleaseCalls.clear();
+ MtkWaveCyclicMiniport *M=nullptr;auto Provider=MtkWaveCyclicFactoryProvider(&F);
+ assert(MtkWaveCyclicMiniport::Create(&P,Provider,&M)==0&&M->Init(nullptr,B.Resources,&P)==0);
+ const ULONG PortRefs=P.Refs;
+ alignas(8) unsigned char W[104]={};auto Put16=[&](unsigned A,unsigned V){W[A]=(unsigned char)V;W[A+1]=(unsigned char)(V>>8);};
+ auto Put32=[&](unsigned A,uint32_t V){for(unsigned I=0;I<4;I++)W[A+I]=(unsigned char)(V>>(I*8));};
+ GUID Audio=MTK_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO),Pcm=MTK_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM),Wave=MTK_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
+ Put32(0,82);memcpy(W+16,&Audio,16);memcpy(W+32,&Pcm,16);memcpy(W+48,&Wave,16);
+ Put16(64,1);Put16(66,2);Put32(68,48000);Put32(72,192000);Put16(76,4);Put16(78,16);
+ struct Pin {PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP G=nullptr;
+  void Drop(){if(S)S->Release();if(D)D->Release();if(G)G->Release();S=nullptr;D=nullptr;G=nullptr;}};
+ auto Open=[&](NTSTATUS Expected){
+  Pin X;NTSTATUS St=M->NewStream(&X.S,nullptr,(POOL_TYPE)0,0,FALSE,(PKSDATAFORMAT)W,&X.D,&X.G);
+  assert(St==Expected);assert(Expected==0?(X.S&&X.D&&X.G&&F.Stream&&F.Published):(!X.S&&!X.D&&!X.G));return X;
+ };
+ auto ToRun=[&](Pin &X){
+  assert(X.S->SetState(KSSTATE_ACQUIRE)==0&&X.S->SetState(KSSTATE_PAUSE)==0&&X.S->SetState(KSSTATE_RUN)==0);
+  assert(Registers[0x3a0/4]&1);unsigned N=P.Notifications;
+  assert(MtkWaveCyclicServiceNotifyConfirmed(CheckedService)&&P.Notifications==N+1); // live IRQ path
+  Registers[0x5c/4]=0x123400+192;Registers[0x58/4]=0;
+ };
+ // The released stream is gone: hardware stopped, service and callbacks
+ // paused, every reference returned, admission open again.
+ auto Gone=[&](unsigned From,unsigned Frees,unsigned Releases){
+  assert(!F.Stream&&!F.Published&&!F.Buffer.Channel&&!F.Rate&&!F.Channels&&!F.Closing);
+  assert(F.Releases==(LONG)Releases&&F.LastReleaseStatus==0&&F.CleanupStatus==0);
+  assert(Wrote(From,0x3a8)&&!(Registers[0x3a0/4]&1)); // stock STOP: IRQ off, status cleared
+  assert(P.C.Free==Frees&&!P.C.Refs&&P.Refs==PortRefs&&G.Refs==1&&!G.Member&&!E.Members&&!E.Gate); // channel returned to the port // channel returned to the port
+  unsigned N=P.Notifications;assert(MtkWaveCyclicServiceNotifyConfirmed(CheckedService)&&P.Notifications==N);
+ };
+ unsigned Frees=0,Releases=0,Created=0;
+ for(unsigned Cycle=0;Cycle<60;Cycle++){
+  // 0: normal RUN->STOP then close; 1: close during RUN (no stop at all);
+  // 2: close in PAUSE; 3: close in ACQUIRE; 4: close before any state.
+  const unsigned Kind=Cycle%5;Calls=0;
+  auto X=Open(STATUS_SUCCESS);Created++;CallbackSink Sink;
+  assert(X.G->AddMember(&Sink)==0&&G.Member);
+  KSSTATE At=KSSTATE_STOP;
+  if(Kind<=2){ToRun(X);At=KSSTATE_RUN;}
+  if(Kind==0){assert(X.S->SetState(KSSTATE_PAUSE)==0&&X.S->SetState(KSSTATE_ACQUIRE)==0&&X.S->SetState(KSSTATE_STOP)==0);At=KSSTATE_STOP;}
+  if(Kind==2){assert(X.S->SetState(KSSTATE_PAUSE)==0);At=KSSTATE_PAUSE;}
+  if(Kind==3){assert(X.S->SetState(KSSTATE_ACQUIRE)==0);At=KSSTATE_ACQUIRE;}
+  // PortCls removes its member itself on even cycles, not on odd ones.
+  if(!(Cycle&1))X.G->RemoveMember(&Sink);
+  // A pin still holding any one object keeps its stream: no hardware access.
+  X.S->Release();X.D->Release();X.S=nullptr;X.D=nullptr;
+  const unsigned Before=Calls;const size_t Seen=ReleaseCalls.size();
+  assert(MtkWaveCyclicFactoryReclaim(&F)==STATUS_DEVICE_BUSY&&F.Stream&&F.Published&&Calls==Before&&ReleaseCalls.size()==Seen);
+  X.Drop();Frees++;Releases++;const unsigned Stops=Removes;
+  if(Cycle%3!=2){
+   assert(MtkWaveCyclicFactoryReclaim(&F)==0);
+   assert(Removes==Stops+1&&ReleaseCalls.size()==Seen+2&&ReleaseCalls[Seen].first==At&&ReleaseCalls[Seen].second==STATUS_PENDING);
+   assert(ReleaseCalls[Seen+1].first==At&&ReleaseCalls[Seen+1].second==0&&F.ReleaseState==(ULONG)At);
+   Gone(Before,Frees,Releases);
+   assert(MtkWaveCyclicFactoryReclaim(&F)==0&&Removes==Stops+1&&ReleaseCalls.size()==Seen+2); // nothing left
+  }else{
+   // Not yet reclaimed: the next NewStream does it before admission.
+   auto Y=Open(STATUS_SUCCESS);Created++;
+   assert(Removes==Stops+1&&ReleaseCalls.size()==Seen+2&&ReleaseCalls[Seen+1].second==0&&P.C.Free==Frees);
+   assert(F.Releases==(LONG)Releases&&Wrote(Before,0x3a8));
+   ToRun(Y);assert(Y.S->SetState(KSSTATE_PAUSE)==0);
+   Y.Drop();Frees++;Releases++;Calls=0;
+   assert(MtkWaveCyclicFactoryReclaim(&F)==0&&ReleaseCalls.back().first==KSSTATE_PAUSE);Gone(0,Frees,Releases);
+  }
+  assert(Sink.Refs==1&&F.CreateFailures==0&&F.Creates==(LONG)Created&&F.ReleaseFailures==0);
+ }
+ assert(Creations.size()==Created&&Releases==80);
+ // A second pin while the first is open is still refused (one DL1); once the
+ // first closes, the next open reclaims it and succeeds.
+ {
+  Calls=0;auto A=Open(STATUS_SUCCESS);ToRun(A);
+  auto Refused=Open(STATUS_DEVICE_NOT_READY);(void)Refused;
+  assert(F.CreateFailures==1&&Creations.back()==STATUS_DEVICE_NOT_READY&&F.Stream&&F.Published);
+  ULONG Position=0;assert(A.S->GetPosition(&Position)==0&&Position==192); // first pin unaffected
+  A.Drop();Frees++;Releases++;
+  auto Next=Open(STATUS_SUCCESS);assert(ReleaseCalls.back().first==KSSTATE_RUN&&ReleaseCalls.back().second==0);
+  assert(F.Releases==(LONG)Releases&&P.C.Free==Frees);
+  Next.Drop();Frees++;Releases++;Calls=0;assert(MtkWaveCyclicFactoryReclaim(&F)==0);Gone(0,Frees,Releases);
+ }
+ // A sink callback still returning: Recycle cannot close that member yet,
+ // so nothing is stopped; it completes on the retry.
+ {
+  Calls=0;auto A=Open(STATUS_SUCCESS);CallbackSink Sink;assert(A.G->AddMember(&Sink)==0);auto Late=G.Member;Late->AddRef();
+  ToRun(A);Sink.Entered=false;Sink.Hold=true;std::thread Active([&]{Late->RequestService();});
+  while(!Sink.Entered.load())std::this_thread::yield();
+  A.Drop();const unsigned Stops=Removes;const size_t Seen=ReleaseCalls.size();
+  assert(MtkWaveCyclicFactoryReclaim(&F)==STATUS_DEVICE_NOT_READY&&Removes==Stops&&ReleaseCalls.size()==Seen&&F.Stream);
+  assert(Open(STATUS_DEVICE_NOT_READY).S==nullptr&&F.CreateFailures==2);
+  Sink.Hold=false;Active.join();
+  Frees++;Releases++;assert(MtkWaveCyclicFactoryReclaim(&F)==0&&Removes==Stops+1);
+  Late->RequestService();Late->Release();assert(Sink.Refs==1); // a late group-held reference is a no-op
+  Gone(0,Frees,Releases); // the group-held reference pinned the parent until now
+ }
+ // A failed stop (IRQ executor refused) keeps the stream and is retried; an
+ // ISR Notify still returning after the stop keeps it too, without a second
+ // stop. Failures are counted and reported to the Released hook.
+ {
+  Calls=0;auto A=Open(STATUS_SUCCESS);ToRun(A);A.Drop();
+  const size_t Seen=ReleaseCalls.size();
+  ExecuteStatus=STATUS_DEVICE_DATA_ERROR;
+  assert(MtkWaveCyclicFactoryReclaim(&F)==STATUS_DEVICE_DATA_ERROR&&F.Stream&&F.Published&&F.ReleaseFailures==1);
+  assert(ReleaseCalls.size()==Seen+2&&ReleaseCalls[Seen+1]==std::make_pair(KSSTATE_RUN,(NTSTATUS)STATUS_DEVICE_DATA_ERROR));
+  assert(F.LastReleaseStatus==STATUS_DEVICE_DATA_ERROR&&(Registers[0x3a0/4]&1));
+  ExecuteStatus=0;B.Irq.Owner.Service.Gate=1;
+  assert(MtkWaveCyclicFactoryReclaim(&F)==STATUS_DEVICE_NOT_READY&&F.Stream&&F.ReleaseFailures==2&&!(Registers[0x3a0/4]&1));
+  InterlockedDecrement(&B.Irq.Owner.Service.Gate);const unsigned Stops=Removes,After=Calls;
+  Frees++;Releases++;assert(MtkWaveCyclicFactoryReclaim(&F)==0&&Removes==Stops&&Calls==After); // already stopped
+  assert(ReleaseCalls.back()==std::make_pair(KSSTATE_RUN,(NTSTATUS)0));Gone(0,Frees,Releases);
+ }
+ // Concurrency: PortCls threads drop the three objects in any order while a
+ // worker reclaims and NewStream admits, both under one lock as in the
+ // runtime (StreamLock). Every open after a release succeeds.
+ {
+  std::mutex StreamLock;std::atomic<bool> Done{false};std::atomic<unsigned> Tries{0};
+  std::thread Worker([&]{
+   while(!Done.load()){
+    {std::lock_guard<std::mutex> L(StreamLock);NTSTATUS S=MtkWaveCyclicFactoryReclaim(&F);
+     assert(S==0||S==STATUS_DEVICE_BUSY);Tries++;}
+    std::this_thread::yield();
+   }
+  });
+  for(unsigned Round=0;Round<300;Round++){
+   Pin X;{std::lock_guard<std::mutex> L(StreamLock);Calls=0;X=Open(STATUS_SUCCESS);}
+   if(Round%2){assert(X.S->SetState(KSSTATE_ACQUIRE)==0&&X.S->SetState(KSSTATE_PAUSE)==0);}
+   PUNKNOWN Objects[3]={X.S,X.D,X.G};const unsigned R=Round%6;
+   const unsigned Order[6][3]={{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+   std::thread Dropper([&]{for(auto I:Order[R])Objects[I]->Release();});
+   Dropper.join();Frees++;Releases++;
+   for(unsigned Wait=0;Wait<200000&&InterlockedCompareExchange(&F.Releases,0,0)!=(LONG)Releases;Wait++)std::this_thread::yield();
+   assert(InterlockedCompareExchange(&F.Releases,0,0)==(LONG)Releases);
+  }
+  Done=true;Worker.join();assert(Tries>0&&!F.Stream&&P.C.Free==Frees&&F.ReleaseFailures==2);
+ }
+ assert(F.CreateFailures==2&&F.Releases==(LONG)Releases);
+ // Board stop after releases: nothing left to stop or drain.
+ assert(B.BeforeIrqClose(B.StreamOwner)==0);B.Irq.Owner.Interrupt=nullptr;
+ assert(MtkWaveCyclicFactoryClose(&F)==0&&M->Close(Confirm,&P)==0&&M->Release()==0);
+ assert(P.Refs==1&&G.Refs==1&&P.C.Free==Frees);
+ printf("Stream release: %u releases (pin closed in STOP/ACQUIRE/PAUSE/RUN, BUSY, callback, stop failure, concurrent)\n",Releases);
+ Exports=nullptr;CheckedExports=nullptr;ObservedFactory=nullptr;ObservedContext=nullptr;
+}
 static void ResizeTests(){
  for(unsigned Case=0;Case<15;Case++){
-  Port P;P.C.Actual=32768;Group G;T70_AUDIO_EXPORT_OWNER E={};Exports=&E;
+  Port P;P.C.Actual=32768;Group G;MTK_AUDIO_EXPORT_OWNER E={};Exports=&E;
   Calls=Fail=0;ConfirmStatus=ExecuteStatus=RemoveStatus=PrepareStatus=StoppedStatus=DrainStatus=0;SkipExecute=false;memset(Registers,0,sizeof Registers);
-  T70_WAVECYCLIC_BOARD B={};B.Parent=&P;B.Resources=(PRESOURCELIST)&B;B.Lease=B.Started=true;
+  MTK_WAVECYCLIC_BOARD B={};B.Parent=&P;B.Resources=(PRESOURCELIST)&B;B.Lease=B.Started=true;
   B.Irq.Owner.Interrupt=(PKINTERRUPT)&B;B.Irq.Owner.Service.Port=&P;B.Irq.Owner.Service.Group=&G;
-  T70_WAVECYCLIC_FACTORY F={};F.Board=&B;F.Contract={&P,Confirm,Remove,PrepareState,Confirm,StoppedState,Drain,Publish};
-  T70WaveCyclicMiniport *M=nullptr;auto Provider=T70WaveCyclicFactoryProvider(&F);
-  assert(T70WaveCyclicMiniport::Create(&P,Provider,&M)==0&&M->Init(nullptr,B.Resources,&P)==0);
+  MTK_WAVECYCLIC_FACTORY F={};F.Board=&B;F.Contract={&P,Confirm,Remove,PrepareState,Confirm,StoppedState,Drain,Publish};
+  MtkWaveCyclicMiniport *M=nullptr;auto Provider=MtkWaveCyclicFactoryProvider(&F);
+  assert(MtkWaveCyclicMiniport::Create(&P,Provider,&M)==0&&M->Init(nullptr,B.Resources,&P)==0);
   unsigned char W[104]={};auto Put16=[&](unsigned A,unsigned V){W[A]=(unsigned char)V;W[A+1]=(unsigned char)(V>>8);};
   auto Put32=[&](unsigned A,uint32_t V){for(unsigned I=0;I<4;I++)W[A+I]=(unsigned char)(V>>(I*8));};
-  GUID Audio=T70_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO),Pcm=T70_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM),Wave=T70_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
+  GUID Audio=MTK_KS_GUID(STATIC_KSDATAFORMAT_TYPE_AUDIO),Pcm=MTK_KS_GUID(STATIC_KSDATAFORMAT_SUBTYPE_PCM),Wave=MTK_KS_GUID(STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX);
   Put32(0,82);memcpy(W+16,&Audio,16);memcpy(W+32,&Pcm,16);memcpy(W+48,&Wave,16);
   Put16(64,1);Put16(66,2);Put32(68,48000);Put32(72,192000);Put16(76,4);Put16(78,16);
   PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP GroupOut=nullptr;
@@ -398,7 +602,7 @@ static void ResizeTests(){
    ULONG Period=(Registers[0x300/4]&0x3ffff)*4;
    assert(Period<=1920&&Period>=16&&Span%Period==0&&Span/Period>=2);
    if(Case==2){
-    unsigned char BeforeStream[sizeof(T70WaveCyclicStream)];
+    unsigned char BeforeStream[sizeof(MtkWaveCyclicStream)];
     memcpy(BeforeStream,static_cast<const void *>(F.Stream),sizeof BeforeStream);
     auto BeforeQuery=Calls;ULONG Budget=77;
     assert(S->SetNotificationFreq(1,&Budget)==1&&Budget==1920);
@@ -424,7 +628,7 @@ static void ResizeTests(){
   Fail=0;StoppedStatus=0;P.C.Actual=32768;P.C.Dma=0x123400;
   S->Release();D->Release();GroupOut->Release();
   assert(B.BeforeIrqClose(B.StreamOwner)==0);B.Irq.Owner.Interrupt=nullptr;
-  assert(T70WaveCyclicFactoryClose(&F)==0&&P.C.Free==1);
+  assert(MtkWaveCyclicFactoryClose(&F)==0&&P.C.Free==1);
   assert(M->Close(Confirm,&P)==0&&M->Release()==0&&P.Refs==1&&G.Refs==1);
  }
  Exports=nullptr;puts("WaveCyclic channel resize: 15 actual proxy/factory geometry and failure cases");
@@ -433,9 +637,9 @@ static void NormalizeTests(){
  const unsigned Rates[]={8000,11025,16000,22050,32000,44100,48000,88200,96000,176400,192000};
  unsigned Cases=0;
  for(unsigned Rate:Rates)for(unsigned Ch=1;Ch<=2;Ch++){
-  Port P;T70_WAVECYCLIC_BUFFER B={};T70WaveCyclicStream *S=nullptr;
-  assert(T70WaveCyclicBufferAcquire(&B,&P,192,Ch*2)==0);
-  assert(T70WaveCyclicStream::Create(&P,&B,Rate,&S)==0);
+  Port P;MTK_WAVECYCLIC_BUFFER B={};MtkWaveCyclicStream *S=nullptr;
+  assert(MtkWaveCyclicBufferAcquire(&B,&P,192,Ch*2)==0);
+  assert(MtkWaveCyclicStream::Create(&P,&B,Rate,&S)==0);
   uint64_t Den=(uint64_t)Rate*Ch*2;
   auto Check=[&](uint64_t Bytes){
    assert(Bytes<=(uint64_t)INT64_MAX);LONGLONG Value=(LONGLONG)Bytes,Before=Value;
@@ -455,17 +659,17 @@ static void NormalizeTests(){
   LONGLONG Negative=-1;assert(S->NormalizePhysicalPosition(&Negative)==STATUS_INVALID_PARAMETER&&Negative==-1);
   assert(S->Close()==0);LONGLONG Closed=3;
   assert(S->NormalizePhysicalPosition(&Closed)==STATUS_INVALID_DEVICE_STATE&&Closed==3);
-  assert(S->Release()==0&&T70WaveCyclicBufferRelease(&B)==0&&P.Refs==1);
+  assert(S->Release()==0&&MtkWaveCyclicBufferRelease(&B)==0&&P.Refs==1);
  }
  printf("NormalizePhysicalPosition: %u byte/overflow oracle cases\n",Cases);
 }
 int main(){
 
- Port P;T70_WAVECYCLIC_BUFFER B={};assert(T70WaveCyclicBufferAcquire(&B,&P,192,4)==0);
- T70WaveCyclicStream *S=nullptr;
- FailAllocation=true;assert(T70WaveCyclicStream::Create(&P,&B,48000,&S)!=0&&!S&&!B.Uses);
- FailAllocation=false;assert(T70WaveCyclicStream::Create(&P,&B,48000,&S)==0&&B.Uses==1&&P.Refs==3);
- assert(T70WaveCyclicBufferRelease(&B)!=0);
+ Port P;MTK_WAVECYCLIC_BUFFER B={};assert(MtkWaveCyclicBufferAcquire(&B,&P,192,4)==0);
+ MtkWaveCyclicStream *S=nullptr;
+ FailAllocation=true;assert(MtkWaveCyclicStream::Create(&P,&B,48000,&S)!=0&&!S&&!B.Uses);
+ FailAllocation=false;assert(MtkWaveCyclicStream::Create(&P,&B,48000,&S)==0&&B.Uses==1&&P.Refs==3);
+ assert(MtkWaveCyclicBufferRelease(&B)!=0);
  assert(S->SetState(KSSTATE_STOP)==0&&S->SetState(KSSTATE_RUN)!=0);
  ULONG Position=77;assert(S->GetPosition(&Position)==0&&Position==0);
  Irql=DISPATCH_LEVEL;Position=77;assert(S->GetPosition(&Position)==0&&Position==0);
@@ -476,110 +680,128 @@ int main(){
  Time=3;assert(S->NormalizePhysicalPosition(&Time)==0&&Time==156);
  Time=INT64_MAX-3;auto Saved=Time;assert(S->NormalizePhysicalPosition(&Time)!=0&&Time==Saved);
  unsigned char Silence[7];memset(Silence,0xaa,7);S->Silence(Silence,7);for(auto V:Silence)assert(V==0);
+ {
+  // Observer binding: PASSIVE only, once, never after Close. Counters count
+  // GetPosition calls/failures and Silence calls/bytes; results unchanged.
+  static MTK_WAVECYCLIC_STREAM_COUNTERS K; // owner storage outlives the stream
+  auto Hook=[](void *,KSSTATE,KSSTATE,NTSTATUS){assert(false);};
+  assert(S->BindObserver(nullptr,nullptr,&K)==STATUS_INVALID_PARAMETER);
+  Irql=DISPATCH_LEVEL;assert(S->BindObserver(Hook,nullptr,&K)==STATUS_INVALID_PARAMETER);Irql=0;
+  assert(S->BindObserver(Hook,nullptr,&K)==0&&S->BindObserver(Hook,nullptr,&K)==STATUS_INVALID_DEVICE_STATE);
+  assert(S->SetState(KSSTATE_STOP)==0); // unbound state control: no observation
+  Position=77;assert(S->GetPosition(&Position)==0&&Position==0&&K.PositionCalls==1&&!K.LastPosition&&!K.PositionFailures);
+  Irql=7;assert(S->GetPosition(&Position)==STATUS_INVALID_PARAMETER&&K.PositionCalls==1);Irql=0;
+  memset(Silence,0xaa,7);S->Silence(Silence,7);S->Silence(nullptr,7);S->Silence(Silence,0);
+  assert(K.SilenceCalls==1&&K.SilenceBytes==7&&!Silence[6]);
+  MTK_WAVECYCLIC_STREAM_INFO I;memset(&I,0xee,sizeof I);S->Describe(&I);S->Describe(nullptr);
+  assert(I.Rate==48000&&I.FrameBytes==4&&I.State==KSSTATE_STOP&&I.Ring==B.Cpu&&I.AllocatedBytes==B.Bytes);
+ }
  GUID Id={0,0,0,{0xc0,0,0,0,0,0,0,0x46}};void *Q=nullptr;
  assert(S->QueryInterface(Id,&Q)==0&&Q==S);((IUnknown *)Q)->Release();
  assert(S->Close()==0&&!B.Uses);assert(S->Close()==0);assert(S->SetState(KSSTATE_STOP)!=0);
+ {MTK_WAVECYCLIC_STREAM_COUNTERS K={};assert(S->BindObserver([](void *,KSSTATE,KSSTATE,NTSTATUS){},nullptr,&K)==STATUS_INVALID_DEVICE_STATE);
+  ULONG Closed=5;assert(S->GetPosition(&Closed)==STATUS_INVALID_DEVICE_STATE&&Closed==5);}
  assert(S->Release()==0&&Allocations==Frees&&P.Refs==2);
- assert(T70WaveCyclicStream::Create(&P,&B,48000,&S)==0);
+ assert(MtkWaveCyclicStream::Create(&P,&B,48000,&S)==0);
  assert(S->Release()==1&&B.Uses==1); // only the recovery/self reference remains
  assert(S->Close()==0&&B.Uses==0&&Allocations==Frees);
- assert(T70WaveCyclicBufferRelease(&B)==0&&P.Refs==1);
+ assert(MtkWaveCyclicBufferRelease(&B)==0&&P.Refs==1);
  for(unsigned Error=0;Error<=12;Error++){
-  Port Q;T70_WAVECYCLIC_BUFFER V={};T70WaveCyclicStream *Stream=nullptr;
-  assert(T70WaveCyclicBufferAcquire(&V,&Q,192,4)==0);
-  assert(T70WaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
+  Port Q;MTK_WAVECYCLIC_BUFFER V={};MtkWaveCyclicStream *Stream=nullptr;
+  assert(MtkWaveCyclicBufferAcquire(&V,&Q,192,4)==0);
+  assert(MtkWaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
   Calls=0;Fail=Error;ConfirmStatus=0;RemoveStatus=STATUS_DEVICE_NOT_READY;memset(Registers,0,sizeof Registers);
-  T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_CONFIG_RESULT C={};
+  MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};MTK_AFE_CONFIG_RESULT C={};
   auto Result=Stream->ConfigureDl1(Io,Confirm,Remove,nullptr,Execute,&Q,&C);
   assert((Result==0)==(Error==0)&&Calls==(Error?Error:12));
   assert(Stream->SetState(KSSTATE_STOP)!=0&&Stream->Close()!=0&&V.Uses==1);
-  assert(T70WaveCyclicBufferRelease(&V)!=0);RemoveStatus=0;
-  assert(Stream->Close()==0&&Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);
+  assert(MtkWaveCyclicBufferRelease(&V)!=0);RemoveStatus=0;
+  assert(Stream->Close()==0&&Stream->Release()==0&&MtkWaveCyclicBufferRelease(&V)==0);
  }
  for(unsigned Error=0;Error<=10;Error++){
-  Port Q;T70_WAVECYCLIC_BUFFER V={};T70WaveCyclicStream *Stream=nullptr;
-  assert(T70WaveCyclicBufferAcquire(&V,&Q,192,4)==0&&T70WaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
+  Port Q;MTK_WAVECYCLIC_BUFFER V={};MtkWaveCyclicStream *Stream=nullptr;
+  assert(MtkWaveCyclicBufferAcquire(&V,&Q,192,4)==0&&MtkWaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
   Calls=Fail=0;ConfirmStatus=RemoveStatus=0;memset(Registers,0,sizeof Registers);
-  T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_CONFIG_RESULT C={};
+  MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};MTK_AFE_CONFIG_RESULT C={};
   assert(Stream->ConfigureDl1(Io,Confirm,Remove,nullptr,Execute,&Q,&C)==0);
-  Calls=0;Fail=Error==10?0:Error;if(Error==10)Registers[0x1b04/4]=2;T70_AFE_START_RESULT R={};
+  Calls=0;Fail=Error==10?0:Error;if(Error==10)Registers[0x1b04/4]=2;MTK_AFE_START_RESULT R={};
   auto Result=Stream->RequestStartDl1(Confirm,nullptr,&R);
   assert((Result==0)==(Error==0)&&Calls==(Error==10?1:Error?Error:9));
   if(!Error){const uint32_t Expected[]={0x1b04,0x80001b04,0x1b00,0x300,0x80000300,0x2e4,0x800002e4,0x3a0,0x800003a0};assert(!memcmp(Trace,Expected,sizeof Expected));}
   auto N=Calls;assert(Stream->RequestStartDl1(Confirm,nullptr,&R)!=0&&Calls==N);
   assert(Stream->SetState(KSSTATE_RUN)!=0); // callbacks do not establish playback
-  assert(Stream->Close()==0&&Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);
+  assert(Stream->Close()==0&&Stream->Release()==0&&MtkWaveCyclicBufferRelease(&V)==0);
  }
  for(LONGLONG Dma:{(LONGLONG)-1,(LONGLONG)0x100000000ULL,(LONGLONG)0xfffffff0}){
-  Port Q;Q.C.Dma=Dma;T70_WAVECYCLIC_BUFFER V={};T70WaveCyclicStream *Stream=nullptr;
-  assert(T70WaveCyclicBufferAcquire(&V,&Q,192,4)==0&&T70WaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
+  Port Q;Q.C.Dma=Dma;MTK_WAVECYCLIC_BUFFER V={};MtkWaveCyclicStream *Stream=nullptr;
+  assert(MtkWaveCyclicBufferAcquire(&V,&Q,192,4)==0&&MtkWaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
   Calls=Fail=0;ConfirmStatus=0;RemoveStatus=STATUS_DEVICE_NOT_READY;
-  T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_CONFIG_RESULT C={};
+  MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};MTK_AFE_CONFIG_RESULT C={};
   assert(Stream->ConfigureDl1(Io,Confirm,Remove,nullptr,Execute,&Q,&C)!=0&&!Calls);
-  assert(Stream->Close()==0&&Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);
+  assert(Stream->Close()==0&&Stream->Release()==0&&MtkWaveCyclicBufferRelease(&V)==0);
  }
  for(unsigned Case=0;Case<5;Case++){
-  Port Q;T70_WAVECYCLIC_BUFFER V={};T70WaveCyclicStream *Stream=nullptr;
-  assert(T70WaveCyclicBufferAcquire(&V,&Q,192,4)==0&&T70WaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
+  Port Q;MTK_WAVECYCLIC_BUFFER V={};MtkWaveCyclicStream *Stream=nullptr;
+  assert(MtkWaveCyclicBufferAcquire(&V,&Q,192,4)==0&&MtkWaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
   Calls=Fail=0;ConfirmStatus=Case==0?0x103:0;ExecuteStatus=Case==1?0x103:Case==2?STATUS_DEVICE_DATA_ERROR:0;SkipExecute=Case==3;RemoveStatus=0;
-  memset(Registers,0,sizeof Registers);T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_CONFIG_RESULT C={};
+  memset(Registers,0,sizeof Registers);MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};MTK_AFE_CONFIG_RESULT C={};
   auto Result=Stream->ConfigureDl1(Io,Confirm,Remove,nullptr,Execute,&Q,&C);
   if(Case<4)assert(Result!=0&&!Calls);
-  else {assert(Result==0);Calls=0;ConfirmStatus=0x103;T70_AFE_START_RESULT Start={};
+  else {assert(Result==0);Calls=0;ConfirmStatus=0x103;MTK_AFE_START_RESULT Start={};
    assert(Stream->RequestStartDl1(Confirm,nullptr,&Start)==STATUS_DEVICE_NOT_READY&&!Calls);
    ConfirmStatus=0;assert(Stream->RequestStartDl1(Confirm,nullptr,&Start)==0&&Calls==9);}
   ExecuteStatus=0;SkipExecute=false;
-  assert(Stream->Close()==0&&Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);
+  assert(Stream->Close()==0&&Stream->Release()==0&&MtkWaveCyclicBufferRelease(&V)==0);
  }
- {T70_AFE_PREPARED Plan;assert(T70AfeDl1Prepare(48000,T70AfeS16Le,2,0x123400,192,96,&Plan));
+ {MTK_AFE_PREPARED Plan;assert(MtkAfeDl1Prepare(48000,MtkAfeS16Le,2,0x123400,192,96,&Plan));
   memset(Registers,0,sizeof Registers);Registers[0x1b04/4]=0x10;Registers[0x300/4]=24;Registers[0x2e4/4]=Plan.Format.RateCode;Registers[0x3a0/4]=1;
-  Calls=Fail=0;T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};auto R=T70AfeDl1RequestStart(&Plan,&Io);
+  Calls=Fail=0;MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};auto R=MtkAfeDl1RequestStart(&Plan,&Io);
   assert(R.Completed&&R.Reads==5&&!R.Writes&&Calls==5); // source-value semantics only; not valid fresh RUN admission
  }
 
- {Port Q;T70_WAVECYCLIC_BUFFER V={};T70WaveCyclicStream *Stream=nullptr;
-  assert(T70WaveCyclicBufferAcquire(&V,&Q,192,4)==0&&T70WaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
+ {Port Q;MTK_WAVECYCLIC_BUFFER V={};MtkWaveCyclicStream *Stream=nullptr;
+  assert(MtkWaveCyclicBufferAcquire(&V,&Q,192,4)==0&&MtkWaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
   Calls=Fail=0;ConfirmStatus=ExecuteStatus=RemoveStatus=0;SkipExecute=false;memset(Registers,0,sizeof Registers);
-  T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_CONFIG_RESULT C={};
+  MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};MTK_AFE_CONFIG_RESULT C={};
   assert(Stream->ConfigureDl1(Io,Confirm,Remove,nullptr,Execute,&Q,&C)==0);
   for(unsigned Offset=0;Offset<192;Offset++){
    Calls=0;Registers[0x5c/4]=0x123400+Offset;Registers[0x58/4]=0;
-   T70_AFE_POSITION P={999,999};assert(Stream->ObserveDmaPosition(&P)==0&&P.ByteOffset==(Offset&~15u)&&P.FrameOffset==P.ByteOffset/4&&Calls==2&&Trace[0]==0x5c&&Trace[1]==0x58);
+   MTK_AFE_POSITION P={999,999};assert(Stream->ObserveDmaPosition(&P)==0&&P.ByteOffset==(Offset&~15u)&&P.FrameOffset==P.ByteOffset/4&&Calls==2&&Trace[0]==0x5c&&Trace[1]==0x58);
   }
   for(unsigned Bad=0;Bad<5;Bad++){
    Calls=0;Fail=Bad<2?Bad+1:0;Registers[0x5c/4]=Bad==3?0x1233ff:Bad==4?0x1234c0:0x123400;Registers[0x58/4]=Bad==2?1:0;
-   T70_AFE_POSITION P={999,999};assert(Stream->ObserveDmaPosition(&P)!=0&&P.ByteOffset==999&&P.FrameOffset==999);
+   MTK_AFE_POSITION P={999,999};assert(Stream->ObserveDmaPosition(&P)!=0&&P.ByteOffset==999&&P.FrameOffset==999);
   }
-  Fail=0;Registers[0x58/4]=0;Registers[0x5c/4]=0x1234bf;T70_AFE_POSITION P={};Calls=0;
+  Fail=0;Registers[0x58/4]=0;Registers[0x5c/4]=0x1234bf;MTK_AFE_POSITION P={};Calls=0;
   assert(Stream->ObserveDmaPosition(&P)==0&&P.ByteOffset==176);Registers[0x5c/4]=0x123400;assert(Stream->ObserveDmaPosition(&P)==0&&!P.ByteOffset);
   ULONG Play=77;Calls=0;assert(Stream->GetPosition(&Play)==0&&!Play&&!Calls);
   assert(Stream->BindPositionExecutor(PositionExecute,&Q)==0);
-  T70_AFE_START_RESULT Start={};assert(Stream->RequestStartDl1(Confirm,nullptr,&Start)==0);
+  MTK_AFE_START_RESULT Start={};assert(Stream->RequestStartDl1(Confirm,nullptr,&Start)==0);
   Calls=0;Registers[0x5c/4]=0x12343f;Play=77;assert(Stream->GetPosition(&Play)==0&&Play==48&&Calls==2);
   Irql=DISPATCH_LEVEL;Calls=0;Registers[0x5c/4]=0x123400;assert(Stream->GetPosition(&Play)==0&&!Play&&Calls==2&&Irql==DISPATCH_LEVEL);Calls=0;assert(Stream->ObserveDmaPosition(&P)==STATUS_INVALID_PARAMETER&&!Calls);Irql=0;
   Registers[0x58/4]=1;Play=77;assert(Stream->GetPosition(&Play)==STATUS_DEVICE_DATA_ERROR&&Play==77);
-  assert(Stream->Close()==0&&Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);
+  assert(Stream->Close()==0&&Stream->Release()==0&&MtkWaveCyclicBufferRelease(&V)==0);
  }
- {T70_AFE_PREPARED P;T70_AFE_FORMAT_IO I={Registers,ReadReg,WriteReg};T70_AFE_POSITION V={99,99};
-  assert(T70AfeDl1Prepare(48000,T70AfeS16Le,2,0xffffff40,192,96,&P));
+ {MTK_AFE_PREPARED P;MTK_AFE_FORMAT_IO I={Registers,ReadReg,WriteReg};MTK_AFE_POSITION V={99,99};
+  assert(MtkAfeDl1Prepare(48000,MtkAfeS16Le,2,0xffffff40,192,96,&P));
   Calls=Fail=0;Registers[0x5c/4]=0xffffffff;Registers[0x58/4]=0;
-  assert(T70AfeDl1ReadCur32(&P,&I,&V)==0&&V.ByteOffset==176);
-  assert(T70AfeDl1Prepare(48000,T70AfeS16Le,2,0xfffffff0,192,96,&P));Calls=0;V={99,99};
-  assert(T70AfeDl1ReadCur32(&P,&I,&V)==STATUS_INVALID_PARAMETER&&!Calls&&V.ByteOffset==99);
+  assert(MtkAfeDl1ReadCur32(&P,&I,&V)==0&&V.ByteOffset==176);
+  assert(MtkAfeDl1Prepare(48000,MtkAfeS16Le,2,0xfffffff0,192,96,&P));Calls=0;V={99,99};
+  assert(MtkAfeDl1ReadCur32(&P,&I,&V)==STATUS_INVALID_PARAMETER&&!Calls&&V.ByteOffset==99);
  }
 
  for(unsigned Error=0;Error<=11;Error++){
-  Port Q;T70_WAVECYCLIC_BUFFER V={};T70WaveCyclicStream *Stream=nullptr;
-  assert(T70WaveCyclicBufferAcquire(&V,&Q,192,4)==0&&T70WaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
+  Port Q;MTK_WAVECYCLIC_BUFFER V={};MtkWaveCyclicStream *Stream=nullptr;
+  assert(MtkWaveCyclicBufferAcquire(&V,&Q,192,4)==0&&MtkWaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
   Calls=Fail=Prepared=Stopped=0;ConfirmStatus=ExecuteStatus=RemoveStatus=PrepareStatus=StoppedStatus=0;SkipExecute=false;memset(Registers,0,sizeof Registers);
-  T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_CONFIG_RESULT Config={};
+  MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};MTK_AFE_CONFIG_RESULT Config={};
   assert(Stream->ConfigureDl1(Io,Confirm,Remove,nullptr,Execute,&Q,&Config)==0);
   assert(Stream->BindPositionExecutor(PositionExecute,&Q)==0);
   assert(Stream->BindStateControl(&Q,PrepareState,Confirm,StoppedState)==0);
   auto N=Calls;assert(Stream->SetState(KSSTATE_RUN)==STATUS_INVALID_DEVICE_STATE&&Calls==N);
   assert(Stream->SetState(KSSTATE_STOP)==0&&Stream->SetState(KSSTATE_ACQUIRE)==0&&Prepared==1);
   assert(Stream->SetState(KSSTATE_PAUSE)==0&&Stream->SetState(KSSTATE_RUN)==0);
-  T70_AFE_START_RESULT Start={};assert(Stream->RequestStartDl1(Confirm,nullptr,&Start)==STATUS_INVALID_DEVICE_STATE);
+  MTK_AFE_START_RESULT Start={};assert(Stream->RequestStartDl1(Confirm,nullptr,&Start)==STATUS_INVALID_DEVICE_STATE);
   Calls=0;Registers[0x5c/4]=0x12343f;ULONG Position=999;
   assert(Stream->GetPosition(&Position)==0&&Position==48);
   Calls=0;Fail=Error<=8?Error:0;StoppedStatus=Error==9?0x103:Error==10?STATUS_DEVICE_DATA_ERROR:0;
@@ -597,14 +819,14 @@ int main(){
    assert(Stream->SetState(KSSTATE_ACQUIRE)==0&&Prepared==2&&Stream->SetState(KSSTATE_PAUSE)==0&&Stream->SetState(KSSTATE_RUN)==0);
    assert(Stream->GetPosition(&Position)==0&&!Position);
   }
-  Fail=0;StoppedStatus=0;assert(Stream->Close()==0&&Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);
+  Fail=0;StoppedStatus=0;assert(Stream->Close()==0&&Stream->Release()==0&&MtkWaveCyclicBufferRelease(&V)==0);
  }
 
  for(unsigned Error=0;Error<28;Error++){
-  Port Q;T70_WAVECYCLIC_BUFFER V={};T70WaveCyclicStream *Stream=nullptr;
-  assert(T70WaveCyclicBufferAcquire(&V,&Q,192,4)==0&&T70WaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
+  Port Q;MTK_WAVECYCLIC_BUFFER V={};MtkWaveCyclicStream *Stream=nullptr;
+  assert(MtkWaveCyclicBufferAcquire(&V,&Q,192,4)==0&&MtkWaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
   Calls=Fail=0;ConfirmStatus=ExecuteStatus=RemoveStatus=PrepareStatus=StoppedStatus=0;SkipExecute=false;memset(Registers,0,sizeof Registers);
-  T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_CONFIG_RESULT Config={};
+  MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};MTK_AFE_CONFIG_RESULT Config={};
   assert(Stream->ConfigureDl1(Io,Confirm,Remove,nullptr,Execute,&Q,&Config)==0&&Stream->BindPositionExecutor(PositionExecute,&Q)==0&&Stream->BindStateControl(&Q,PrepareState,Confirm,StoppedState)==0);
   Calls=0;
   if(Error<12)Fail=Error+1;
@@ -614,15 +836,15 @@ int main(){
   if(Error>=14&&Error<24){assert(Status==0&&Stream->SetState(KSSTATE_PAUSE)==0);ConfirmStatus=Error==14?0x103:0;Calls=0;Fail=Error==14?0:Error-14;Status=Stream->SetState(KSSTATE_RUN);if(Error==14)assert(!Calls);else assert(Calls==Error-14);}
   assert(Status!=0&&Stream->SetState(KSSTATE_RUN)==STATUS_DEVICE_NOT_READY);
   RemoveStatus=STATUS_DEVICE_NOT_READY;assert(Stream->Close()!=0&&V.Uses==1);RemoveStatus=0;Fail=0;
-  assert(Stream->Close()==0&&Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);
+  assert(Stream->Close()==0&&Stream->Release()==0&&MtkWaveCyclicBufferRelease(&V)==0);
  }
  // Adapter D0 after a power loss: RestoreDl1 re-executes the stopped DL1
  // register subset from the current plan; refused while running/faulted.
  {
-  Port Q;T70_WAVECYCLIC_BUFFER V={};T70WaveCyclicStream *Stream=nullptr;
-  assert(T70WaveCyclicBufferAcquire(&V,&Q,192,4)==0&&T70WaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
+  Port Q;MTK_WAVECYCLIC_BUFFER V={};MtkWaveCyclicStream *Stream=nullptr;
+  assert(MtkWaveCyclicBufferAcquire(&V,&Q,192,4)==0&&MtkWaveCyclicStream::Create(&Q,&V,48000,&Stream)==0);
   Calls=Fail=Prepared=Stopped=0;ConfirmStatus=ExecuteStatus=RemoveStatus=PrepareStatus=StoppedStatus=0;SkipExecute=false;memset(Registers,0,sizeof Registers);
-  T70_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};T70_AFE_CONFIG_RESULT Config={};
+  MTK_AFE_FORMAT_IO Io={Registers,ReadReg,WriteReg};MTK_AFE_CONFIG_RESULT Config={};
   assert(Stream->RestoreDl1()==0&&!Calls);                       // nothing programmed
   assert(Stream->ConfigureDl1(Io,Confirm,Remove,nullptr,Execute,&Q,&Config)==0&&Stream->BindPositionExecutor(PositionExecute,&Q)==0);
   Calls=0;assert(Stream->RestoreDl1()==0&&!Calls);               // not state-bound
@@ -644,11 +866,11 @@ int main(){
   Calls=0;assert(Stream->RestoreDl1()==STATUS_DEVICE_NOT_READY&&!Calls); // RUN
   assert(Stream->SetState(KSSTATE_PAUSE)==0&&Stream->RestoreDl1()==0);
   assert(Stream->Close()==0&&Stream->RestoreDl1()==STATUS_INVALID_DEVICE_STATE);
-  assert(Stream->Release()==0&&T70WaveCyclicBufferRelease(&V)==0);RestoreTarget=nullptr;
+  assert(Stream->Release()==0&&MtkWaveCyclicBufferRelease(&V)==0);RestoreTarget=nullptr;
  }
  ResizeTests();
  NormalizeTests();
  PrefetchTests();
- FactoryTests();ServiceFactoryTests();
+ FactoryTests();ServiceFactoryTests();ReclaimTests();
  puts("WaveCyclic concrete stream COM, lease, failure and PCM methods passed");
 }

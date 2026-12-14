@@ -1,0 +1,58 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature="$WINDOWS NT$"
+Class=Sensor
+ClassGuid={5175D334-C371-4806-B3BA-71FD53C9258D}
+Provider=%Provider%
+DriverVer=12/12/2026,0.2.1.0
+CatalogFile=MtkSensors.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%Description%=Install,ACPI\HANA67A0
+
+[DestinationDirs]
+DriverCopy=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+MtkSensors.dll=1
+
+[DriverCopy]
+MtkSensors.dll
+
+[Install.NT]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT
+CopyFiles=DriverCopy
+
+[Install.NT.HW]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.HW
+
+[Install.NT.Services]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.Services
+
+[Install.NT.Wdf]
+UmdfService=MtkSensors,MtkSensors_Install
+UmdfServiceOrder=MtkSensors
+UmdfDirectHardwareAccess=AllowDirectHardwareAccess
+UmdfRegisterAccessMode=RegisterAccessUsingUserModeMapping
+UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
+UmdfFsContextUsePolicy=CannotUseFsContexts
+
+[MtkSensors_Install]
+UmdfLibraryVersion=2.33
+ServiceBinary=%13%\MtkSensors.dll
+UmdfExtensions=SensorsCx0102
+
+[Strings]
+Provider="MT6789 Port Project"
+Description="MT6789 SCP sensor hub"
+Disk="MT6789 ARM64 sensor driver"

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "WaveRtMdlOwner.h"
 #include <string.h>
-static bool Live(const T70_WAVERT_MDL_OWNER *O){return O&&O->Port&&O->Mdl&&O->Cpu&&O->Bytes;}
-NTSTATUS T70WaveRtMdlAcquire(T70_WAVERT_MDL_OWNER *O,IPortWaveRTStream *P,ULONG N){
+static bool Live(const MTK_WAVERT_MDL_OWNER *O){return O&&O->Port&&O->Mdl&&O->Cpu&&O->Bytes;}
+NTSTATUS MtkWaveRtMdlAcquire(MTK_WAVERT_MDL_OWNER *O,IPortWaveRTStream *P,ULONG N){
  if(!O||!P||KeGetCurrentIrql()!=PASSIVE_LEVEL||!N||N>196608||N%PAGE_SIZE)
   return STATUS_INVALID_PARAMETER;
  if(O->Port||O->Mdl||O->Cpu||O->Bytes||O->Uses)return STATUS_INVALID_DEVICE_STATE;
@@ -26,7 +26,7 @@ NTSTATUS T70WaveRtMdlAcquire(T70_WAVERT_MDL_OWNER *O,IPortWaveRTStream *P,ULONG 
  O->Port=P;O->Mdl=M;O->Cpu=Cpu;O->Bytes=N;O->Uses=0;
  return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveRtMdlBegin(T70_WAVERT_MDL_OWNER *O,T70_WAVERT_MDL_VIEW *V){
+NTSTATUS MtkWaveRtMdlBegin(MTK_WAVERT_MDL_OWNER *O,MTK_WAVERT_MDL_VIEW *V){
  if(!O||!V||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  uintptr_t A=(uintptr_t)O,B=(uintptr_t)V;
  if(sizeof(*O)>UINTPTR_MAX-A||sizeof(*V)>UINTPTR_MAX-B||
@@ -36,12 +36,12 @@ NTSTATUS T70WaveRtMdlBegin(T70_WAVERT_MDL_OWNER *O,T70_WAVERT_MDL_VIEW *V){
  if(O->Bytes>UINTPTR_MAX-Cpu||(B<Cpu+O->Bytes&&Cpu<B+sizeof(*V)))return STATUS_INVALID_PARAMETER;
  ++O->Uses;*V={O->Mdl,O->Cpu,O->Bytes,MmCached};return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveRtMdlEnd(T70_WAVERT_MDL_OWNER *O){
+NTSTATUS MtkWaveRtMdlEnd(MTK_WAVERT_MDL_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!Live(O)||!O->Uses)return STATUS_INVALID_DEVICE_STATE;
  --O->Uses;return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveRtMdlRelease(T70_WAVERT_MDL_OWNER *O){
+NTSTATUS MtkWaveRtMdlRelease(MTK_WAVERT_MDL_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Port&&!O->Mdl&&!O->Cpu&&!O->Bytes&&!O->Uses)return STATUS_SUCCESS;
  if(!Live(O)||O->Uses)return STATUS_INVALID_DEVICE_STATE;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AFE_CUR32_H
-#define T70_AFE_CUR32_H
+#ifndef MTK_AFE_CUR32_H
+#define MTK_AFE_CUR32_H
 #include "AfePosition.h"
 #include "AfeFormatUpdate.h"
 /* Stock CUR-low(0x5c), CUR-high(0x58) order for a retained allocation ENTIRELY
@@ -13,5 +13,5 @@
  * DMA offset, NOT DAC play position, RUN proof, elapsed laps or drain evidence.
  * Every error preserves output. Zero transport status means complete read.
  */
-int32_t T70AfeDl1ReadCur32(const T70_AFE_PREPARED *,const T70_AFE_FORMAT_IO *,T70_AFE_POSITION *);
+int32_t MtkAfeDl1ReadCur32(const MTK_AFE_PREPARED *,const MTK_AFE_FORMAT_IO *,MTK_AFE_POSITION *);
 #endif

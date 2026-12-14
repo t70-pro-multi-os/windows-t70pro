@@ -8,27 +8,27 @@ SM4.0/4.1/5.0의 정점·픽셀 셰이더를 받으며, 고른 대상은 G57
 ## 호출과 출력
 
 `ShaderCompiler.h`의 C ABI는 C++에서도 호출할 수 있다.
-`t70_shader_request`에 ABI 버전·대상 GPU·단계·DXBC 주소/크기를 넣고,
-0으로 지운 `t70_shader`를 `t70_shader_compile`에 전달한다.
+`mtk_shader_request`에 ABI 버전·대상 GPU·단계·DXBC 주소/크기를 넣고,
+0으로 지운 `mtk_shader`를 `mtk_shader_compile`에 전달한다.
 반환값이 0이면 생성된 코드와 부가 정보를 사용하고,
-`t70_shader_free`로 같은 DLL에서 해제한다.
+`mtk_shader_free`로 같은 DLL에서 해제한다.
 
-정점·픽셀 쌍은 `t70_shader_compile_pipeline`으로 함께 컴파일한다.
-0으로 지운 `t70_shader_pipeline`과 두 요청을 전달하고,
-`t70_shader_free_pipeline`으로 두 단계의 메모리를 함께 해제한다.
+정점·픽셀 쌍은 `mtk_shader_compile_pipeline`으로 함께 컴파일한다.
+0으로 지운 `mtk_shader_pipeline`과 두 요청을 전달하고,
+`mtk_shader_free_pipeline`으로 두 단계의 메모리를 함께 해제한다.
 DXBC의 semantic 이름·번호로 대응시키고, 서로 다른 레지스터와 xy/zw 성분
 배치도 옮긴다. 소비하지 않는 일반 출력은 제거한다. 형식이 다르거나 정점
 출력의 성분 수가 부족하거나 대응 출력이 없으면 결과를 바꾸지 않고 실패한다.
 
-Windows가 넘기는 명령어는 `t70_shader_compile_tokens`와
-`t70_shader_compile_token_pipeline`으로 받는다. 버전·명령어 수를 포함한
+Windows가 넘기는 명령어는 `mtk_shader_compile_tokens`와
+`mtk_shader_compile_token_pipeline`으로 받는다. 버전·명령어 수를 포함한
 토큰 길이를 검사하고, 실제 입력/출력 선언에서 ISGN/OSGN을 복원해 vkd3d로
 DXBC 체크섬을 만든다. DDI의 전체 입력/출력 목록에 사용하지 않는 항목이 있어도
 일반 값은 실제 선언만 컴파일한다. clip/cull 거리 배열은 정점 출력의 전체 배치를
 유지해 픽셀 입력이 일부만 읽어도 같은 성분을 가리키게 한다. 이미 정해진
 레지스터와 xyzw 위치는 그대로 보존한다.
 
-DDI 목록에는 자료형이 없다. `t70_shader_io_types`의 `vertex_uint/sint`는
+DDI 목록에는 자료형이 없다. `mtk_shader_io_types`의 `vertex_uint/sint`는
 입력 배치의 레지스터별 정수 형식이고 `target_uint/sint`는 출력 대상별 형식이다.
 각 비트가 모두 0이면 실수/정규화 형식이다. 실제 그리기에는 입력 배치·출력 자원의
 형식과 맞춰야 한다. 정수 입력을 실수로 가정하면 GPU attribute 읽기 명령이
@@ -66,15 +66,15 @@ viewport나 정점 시작 값을 컴파일 때 고정하지 않는다.
 
 ## 프레임버퍼 LOAD_IMAGE 셰이더
 
-`t70_shader_compile_framebuffer_preload`는 Mesa의 `pan_get_fb_shader_v9`로
+`mtk_shader_compile_framebuffer_preload`는 Mesa의 `pan_get_fb_shader_v9`로
 단일 RGBA8/BGRA8/BGRX8 UNORM 대상의 단일 샘플 `LOAD_IMAGE` 픽셀 셰이더를
 만든다. `array_layers=1`은 2D, 2..256은 2D 배열 대상이다. 반환값은 같은
-`t70_shader`이며 SPIR-V 포인터는 비어 있고, 코드는 `t70_shader_free`로 해제한다.
+`mtk_shader`이며 SPIR-V 포인터는 비어 있고, 코드는 `mtk_shader_free`로 해제한다.
 실패하면 전달한 출력 구조체를 바꾸지 않는다.
 
 셰이더는 자원 표 0의 텍스처 1과 샘플러 0을 읽는다. UMD는 이 슬롯에 해당
 프레임버퍼 뷰를 바인딩해야 한다. FAU의 첫 두 32비트 단어에
-`t70_shader_fb_preload_sysvals`를 넣는다. 좌표는 Mesa와 같이 최대 x/y를 포함한다.
+`mtk_shader_fb_preload_sysvals`를 넣는다. 좌표는 Mesa와 같이 최대 x/y를 포함한다.
 반환된 기존 D3D `texture_mask`/`sampler_mask`는 이 내부 고정 슬롯을 나타내지 않는다.
 배열 대상에서는 현재 레이어 인덱스(0..array_layers-1)를 frame argument의
 하위 8비트로 전달한다. 색상 형식, 샘플 수, 배열 길이를 호출 전에 확인하며
@@ -94,7 +94,7 @@ viewport나 정점 시작 값을 컴파일 때 고정하지 않는다.
 Mesa는 `58f2c55854bd48b18df756edb11f187af9cd2fde`,
 vkd3d 2.1은 `fb7f9ff3c1f8d972ee6f1b8c6a92caf6c8ba1e10`에 고정한다.
 vkd3d 릴리스의 생성 입력 26개는
-`vkd3d/build-t70pro-shader/generated-inputs.json`의 해시로 확인한다.
+`vkd3d/build-woa-shader/generated-inputs.json`의 해시로 확인한다.
 새 소스 사본이나 전역 설치를 만들지 않는다.
 
 Mu-Silicium 루트에서 실행한다. 두 도구 모두 공용 빌드 잠금과 작업 6개

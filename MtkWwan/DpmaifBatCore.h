@@ -1,28 +1,28 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* DPMAIF BAT buffer ownership, independent of the OS DMA allocator. */
-#ifndef T70_DPMAIF_BAT_CORE_H
-#define T70_DPMAIF_BAT_CORE_H
+#ifndef MTK_DPMAIF_BAT_CORE_H
+#define MTK_DPMAIF_BAT_CORE_H
 
 #include <stddef.h>
 #include <stdint.h>
 #include "DpmaifDescriptor.h"
 #include "DpmaifRing.h"
 
-#define T70_DPMAIF_BUFFER_TYPE_REQUEST 0U
-#define T70_DPMAIF_BUFFER_TYPE_FRAGMENT 1U
+#define MTK_DPMAIF_BUFFER_TYPE_REQUEST 0U
+#define MTK_DPMAIF_BUFFER_TYPE_FRAGMENT 1U
 
 typedef enum {
-  T70DpmaifBatFree = 0,
-  T70DpmaifBatPosted,
-  T70DpmaifBatInFlight
-} T70_DPMAIF_BAT_SLOT_STATE;
+  MtkDpmaifBatFree = 0,
+  MtkDpmaifBatPosted,
+  MtkDpmaifBatInFlight
+} MTK_DPMAIF_BAT_SLOT_STATE;
 
 typedef struct {
   uint64_t Token;
   uint64_t DmaAddress;
   uint32_t BufferBytes;
   uint8_t State;
-} T70_DPMAIF_BAT_SLOT;
+} MTK_DPMAIF_BAT_SLOT;
 
 typedef struct {
   uint32_t Index;
@@ -30,22 +30,22 @@ typedef struct {
   uint64_t Token;
   uint64_t DmaAddress;
   uint32_t BufferBytes;
-  T70_DPMAIF_BAT Descriptor;
-} T70_DPMAIF_BAT_PLAN;
+  MTK_DPMAIF_BAT Descriptor;
+} MTK_DPMAIF_BAT_PLAN;
 
 typedef struct {
   uint32_t Capacity;
   uint32_t HardwareReadIndex;
   uint32_t WriteIndex;
   uint8_t BufferType;
-  T70_DPMAIF_BAT_SLOT *Slots;
-} T70_DPMAIF_BAT_CORE;
+  MTK_DPMAIF_BAT_SLOT *Slots;
+} MTK_DPMAIF_BAT_CORE;
 
-T70_DPMAIF_RING_STATUS T70DpmaifBatInitialize(
-  T70_DPMAIF_BAT_CORE *Core, T70_DPMAIF_BAT_SLOT *Slots, uint32_t Capacity);
-T70_DPMAIF_RING_STATUS T70DpmaifBatPostInitialBuffers(
-  T70_DPMAIF_BAT_CORE *Core,
-  T70_DPMAIF_BAT_SLOT *Slots,
+MTK_DPMAIF_RING_STATUS MtkDpmaifBatInitialize(
+  MTK_DPMAIF_BAT_CORE *Core, MTK_DPMAIF_BAT_SLOT *Slots, uint32_t Capacity);
+MTK_DPMAIF_RING_STATUS MtkDpmaifBatPostInitialBuffers(
+  MTK_DPMAIF_BAT_CORE *Core,
+  MTK_DPMAIF_BAT_SLOT *Slots,
   uint32_t Capacity,
   const uint64_t *BufferAddresses,
   uint32_t AddressCount,
@@ -54,18 +54,18 @@ T70_DPMAIF_RING_STATUS T70DpmaifBatPostInitialBuffers(
   uint8_t *DescriptorTable,
   size_t DescriptorTableBytes,
   uint32_t *PostedCount);
-T70_DPMAIF_RING_STATUS T70DpmaifBatObserveHardwareRead(
-  T70_DPMAIF_BAT_CORE *Core, uint32_t HardwareReadIndex, uint32_t *Consumed);
-T70_DPMAIF_RING_STATUS T70DpmaifBatPreparePost(
-  const T70_DPMAIF_BAT_CORE *Core, uint64_t Token, uint64_t DmaAddress,
-  uint32_t BufferBytes, T70_DPMAIF_BAT_PLAN *Plan);
-T70_DPMAIF_RING_STATUS T70DpmaifBatCommitPost(
-  T70_DPMAIF_BAT_CORE *Core, const T70_DPMAIF_BAT_PLAN *Plan,
+MTK_DPMAIF_RING_STATUS MtkDpmaifBatObserveHardwareRead(
+  MTK_DPMAIF_BAT_CORE *Core, uint32_t HardwareReadIndex, uint32_t *Consumed);
+MTK_DPMAIF_RING_STATUS MtkDpmaifBatPreparePost(
+  const MTK_DPMAIF_BAT_CORE *Core, uint64_t Token, uint64_t DmaAddress,
+  uint32_t BufferBytes, MTK_DPMAIF_BAT_PLAN *Plan);
+MTK_DPMAIF_RING_STATUS MtkDpmaifBatCommitPost(
+  MTK_DPMAIF_BAT_CORE *Core, const MTK_DPMAIF_BAT_PLAN *Plan,
   uint32_t *NewWriteIndex);
-T70_DPMAIF_RING_STATUS T70DpmaifBatClaim(
-  T70_DPMAIF_BAT_CORE *Core, const T70_DPMAIF_DATA_PIT *Pit,
+MTK_DPMAIF_RING_STATUS MtkDpmaifBatClaim(
+  MTK_DPMAIF_BAT_CORE *Core, const MTK_DPMAIF_DATA_PIT *Pit,
   uint64_t *Token, uint32_t *Offset, uint32_t *Length);
-T70_DPMAIF_RING_STATUS T70DpmaifBatReturn(
-  T70_DPMAIF_BAT_CORE *Core, uint32_t BufferId, uint64_t Token);
+MTK_DPMAIF_RING_STATUS MtkDpmaifBatReturn(
+  MTK_DPMAIF_BAT_CORE *Core, uint32_t BufferId, uint64_t Token);
 
 #endif

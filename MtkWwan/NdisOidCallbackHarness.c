@@ -16,7 +16,7 @@ typedef struct {
   struct { PVOID InformationBuffer; ULONG InformationBufferLength, BytesRead, BytesNeeded; } SET_INFORMATION;
 } NDIS_OID_DATA;
 typedef struct { NDIS_OID_DATA DATA; } NDIS_OID_REQUEST, *PNDIS_OID_REQUEST;
-typedef struct { NDIS_SPIN_LOCK OidLock; ULONG PacketFilter, Lookahead; } T70_WWAN_ADAPTER;
+typedef struct { NDIS_SPIN_LOCK OidLock; ULONG PacketFilter, Lookahead; } MTK_WWAN_ADAPTER;
 #define NDIS_STATUS_SUCCESS ((NDIS_STATUS)0)
 #define NDIS_STATUS_NOT_SUPPORTED ((NDIS_STATUS)-1)
 #define NDIS_STATUS_BUFFER_TOO_SHORT ((NDIS_STATUS)-2)
@@ -51,18 +51,18 @@ typedef struct { NDIS_SPIN_LOCK OidLock; ULONG PacketFilter, Lookahead; } T70_WW
 #define NDIS_MAC_OPTION_NO_LOOPBACK 8U
 #define NDIS_MINIPORT_MAJOR_VERSION 6U
 #define NDIS_MINIPORT_MINOR_VERSION 30U
-#define T70_WWAN_MTU 1500U
+#define MTK_WWAN_MTU 1500U
 #define RtlCopyMemory(D,S,N) memcpy((D),(S),(N))
 static const NDIS_OID gSupportedOids[]={OID_GEN_CURRENT_PACKET_FILTER};
-static const char gVendorDescription[]="T70 callback harness";
+static const char gVendorDescription[]="callback harness";
 static unsigned LockDepth,LockAcquires,LockReleases,Checks,Failure;
 #define CHECK(X) do { ++Checks; if (!(X) && !Failure) Failure=__LINE__; } while (0)
 static VOID NdisAcquireSpinLock(NDIS_SPIN_LOCK *Lock){CHECK(Lock&&!Lock->Held&&!LockDepth);Lock->Held=1;LockDepth++;LockAcquires++;}
 static VOID NdisReleaseSpinLock(NDIS_SPIN_LOCK *Lock){CHECK(Lock&&Lock->Held&&LockDepth==1U);Lock->Held=0;LockDepth--;LockReleases++;}
 /* PRODUCTION_CALLBACKS */
 int main(void){
- T70_WWAN_ADAPTER Adapter={0};NDIS_OID_REQUEST Set={0},Query={0};ULONG Requested,Returned=0xfeedU;
- Requested=T70_WWAN_PACKET_FILTER_MULTICAST|T70_WWAN_PACKET_FILTER_BROADCAST;
+ MTK_WWAN_ADAPTER Adapter={0};NDIS_OID_REQUEST Set={0},Query={0};ULONG Requested,Returned=0xfeedU;
+ Requested=MTK_WWAN_PACKET_FILTER_MULTICAST|MTK_WWAN_PACKET_FILTER_BROADCAST;
  Set.DATA.SET_INFORMATION.InformationBuffer=&Requested;Set.DATA.SET_INFORMATION.InformationBufferLength=sizeof(Requested);
  CHECK(WwSetOid(&Adapter,&Set,OID_GEN_CURRENT_PACKET_FILTER)==NDIS_STATUS_SUCCESS);
  CHECK(Adapter.PacketFilter==Requested&&Set.DATA.SET_INFORMATION.BytesRead==sizeof(Requested));
@@ -71,7 +71,7 @@ int main(void){
  CHECK(Returned==Requested&&Query.DATA.QUERY_INFORMATION.BytesWritten==sizeof(Returned));
  Requested=0x10U;Set.DATA.SET_INFORMATION.BytesRead=0U;
  CHECK(WwSetOid(&Adapter,&Set,OID_GEN_CURRENT_PACKET_FILTER)==NDIS_STATUS_NOT_SUPPORTED);
- CHECK(Adapter.PacketFilter==(T70_WWAN_PACKET_FILTER_MULTICAST|T70_WWAN_PACKET_FILTER_BROADCAST)&&Set.DATA.SET_INFORMATION.BytesRead==0U);
+ CHECK(Adapter.PacketFilter==(MTK_WWAN_PACKET_FILTER_MULTICAST|MTK_WWAN_PACKET_FILTER_BROADCAST)&&Set.DATA.SET_INFORMATION.BytesRead==0U);
  Requested=0U;
  CHECK(WwSetOid(&Adapter,&Set,OID_GEN_CURRENT_PACKET_FILTER)==NDIS_STATUS_SUCCESS&&Adapter.PacketFilter==0U);
  Requested=0U;CHECK(WwSetOid(&Adapter,&Set,OID_GEN_CURRENT_LOOKAHEAD)==NDIS_STATUS_SUCCESS&&Adapter.Lookahead==0U);

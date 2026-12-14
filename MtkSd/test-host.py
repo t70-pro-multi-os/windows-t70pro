@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parent
-with tempfile.TemporaryDirectory(prefix="t70-sd-host-") as temp:
+with tempfile.TemporaryDirectory(prefix="woa-sd-host-") as temp:
     exe = Path(temp) / "host-test"
     subprocess.run([
         os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra", "-Werror",

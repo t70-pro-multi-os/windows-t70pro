@@ -46,36 +46,36 @@ public:ULONG Refs=1,Frees=0;bool Mapped=false;MDL M={};alignas(PAGE_SIZE) unsign
 };
 static NTSTATUS RejectAfterOwnership(void *Context,PPORTWAVERTSTREAM Port,ULONG,PKSDATAFORMAT,PMINIPORTWAVERTSTREAM *){
  AdmissionCalls++;
- auto Owner=static_cast<T70AudioResourceOwner *>(Context);T70_AUDIO_RESOURCE_USE Use={};T70_AFE_MAPPING_OWNER *Afe=nullptr;
+ auto Owner=static_cast<MtkAudioResourceOwner *>(Context);MTK_AUDIO_RESOURCE_USE Use={};MTK_AFE_MAPPING_OWNER *Afe=nullptr;
  NTSTATUS Status=Owner->BeginUse(&Use,&Afe);if(!NT_SUCCESS(Status))return Status;
  C(Afe&&Afe->Mapping.VirtualBase==Ram);
- T70_WAVERT_MDL_OWNER Pages={};T70_WAVERT_DMA_OWNER Dma={};
+ MTK_WAVERT_MDL_OWNER Pages={};MTK_WAVERT_DMA_OWNER Dma={};
  DMA_OPERATIONS Ops={};Ops.Size=sizeof Ops;Ops.FreeCommonBuffer=FreeDma;Ops.CreateCommonBufferFromMdl=MapMdl;
  DMA_ADAPTER Adapter={1,sizeof Adapter,&Ops};
- Status=T70WaveRtMdlAcquire(&Pages,Port,4096);
- if(NT_SUCCESS(Status))Status=T70WaveRtDmaAcquire(&Dma,&Pages,&Adapter);
+ Status=MtkWaveRtMdlAcquire(&Pages,Port,4096);
+ if(NT_SUCCESS(Status))Status=MtkWaveRtDmaAcquire(&Dma,&Pages,&Adapter);
  // No cache proof, no hardware configuration or DMA use has occurred. Thus
  // unmap/free below is safe in this fixture, unlike partial DL1 configuration.
  if(NT_SUCCESS(Status))Status=STATUS_DEVICE_NOT_READY;
- C(T70WaveRtDmaRelease(&Dma)==0);C(T70WaveRtMdlRelease(&Pages)==0);C(Owner->EndUse(&Use)==0);
+ C(MtkWaveRtDmaRelease(&Dma)==0);C(MtkWaveRtMdlRelease(&Pages)==0);C(Owner->EndUse(&Use)==0);
  return Status;
 }
 int main(){
- T70AudioResourceOwner *O=(T70AudioResourceOwner *)(uintptr_t)0x55;FailAlloc=true;
- C(T70AudioResourceOwner::Create(0,&O)==STATUS_INSUFFICIENT_RESOURCES&&O==(T70AudioResourceOwner *)(uintptr_t)0x55);FailAlloc=false;
- C(T70AudioResourceOwner::Create(0,&O)==0);
+ MtkAudioResourceOwner *O=(MtkAudioResourceOwner *)(uintptr_t)0x55;FailAlloc=true;
+ C(MtkAudioResourceOwner::Create(0,&O)==STATUS_INSUFFICIENT_RESOURCES&&O==(MtkAudioResourceOwner *)(uintptr_t)0x55);FailAlloc=false;
+ C(MtkAudioResourceOwner::Create(0,&O)==0);
  GUID Id={0,0,0,{0xc0,0,0,0,0,0,0,0x46}};void *Unknown=nullptr;
  C(O->QueryInterface(Id,&Unknown)==0&&Unknown==static_cast<IUnknown *>(O));C(static_cast<IUnknown *>(Unknown)->Release()==1);
- T70_AUDIO_RESOURCE_USE Use={};T70_AFE_MAPPING_OWNER *Afe=(T70_AFE_MAPPING_OWNER *)(uintptr_t)0x55;
- C(O->BeginUse(&Use,&Afe)==STATUS_INVALID_DEVICE_STATE&&!Use.Owner&&Afe==(T70_AFE_MAPPING_OWNER *)(uintptr_t)0x55);
+ MTK_AUDIO_RESOURCE_USE Use={};MTK_AFE_MAPPING_OWNER *Afe=(MTK_AFE_MAPPING_OWNER *)(uintptr_t)0x55;
+ C(O->BeginUse(&Use,&Afe)==STATUS_INVALID_DEVICE_STATE&&!Use.Owner&&Afe==(MTK_AFE_MAPPING_OWNER *)(uintptr_t)0x55);
  Resources R;unsigned char Port=0;
- T70_WAVERT_MINIPORT_PROVIDER P={O,T70AudioResourceOwner::Initialize,NoStream};T70WaveRtMiniport *M=nullptr;
- C(T70WaveRtMiniport::Create(O,P,&M)==0);C(M->Init(nullptr,&R,(PPORTWAVERT)&Port)==0&&R.Refs==2&&Maps==1);
+ MTK_WAVERT_MINIPORT_PROVIDER P={O,MtkAudioResourceOwner::Initialize,NoStream};MtkWaveRtMiniport *M=nullptr;
+ C(MtkWaveRtMiniport::Create(O,P,&M)==0);C(M->Init(nullptr,&R,(PPORTWAVERT)&Port)==0&&R.Refs==2&&Maps==1);
  C(O->BeginUse(&Use,&Afe)==0&&Use.Owner==O&&Afe->Mapping.VirtualBase==Ram);
  C(O->BeginUse(&Use,&Afe)==STATUS_INVALID_DEVICE_STATE);
  C(M->Release()==0&&Freed==1&&R.Refs==2&&!Unmaps); // Miniport gone, lease/self-pin remain.
  C(O->Close(Confirm,Ram)==STATUS_INVALID_DEVICE_STATE&&!Confirms&&!Unmaps);
- T70_AUDIO_RESOURCE_USE Other={};T70_AFE_MAPPING_OWNER *Out=nullptr;
+ MTK_AUDIO_RESOURCE_USE Other={};MTK_AFE_MAPPING_OWNER *Out=nullptr;
  C(O->BeginUse(&Other,&Out)==STATUS_INVALID_DEVICE_STATE&&!Other.Owner&&!Out);
  C(O->EndUse(&Use)==0&&!Use.Owner);C(O->EndUse(&Use)==STATUS_INVALID_DEVICE_STATE);
  C(O->Close(nullptr,nullptr)==STATUS_DEVICE_NOT_READY&&!Unmaps&&R.Refs==2);
@@ -84,26 +84,26 @@ int main(){
  ConfirmStatus=0x103;C(O->Close(Confirm,Ram)==STATUS_DEVICE_NOT_READY&&Confirms==2&&!Unmaps&&R.Refs==2);
  ConfirmStatus=0;C(O->Close(Confirm,Ram)==0&&Confirms==3&&Unmaps==1&&R.Refs==1);
  C(O->Close(Confirm,Ram)==0&&Confirms==3&&Unmaps==1);
- C(T70AudioResourceOwner::Initialize(O,nullptr,&R,(PPORTWAVERT)&Port)==STATUS_INVALID_DEVICE_STATE);
+ C(MtkAudioResourceOwner::Initialize(O,nullptr,&R,(PPORTWAVERT)&Port)==STATUS_INVALID_DEVICE_STATE);
  C(O->Release()==0&&Allocated==Freed);
  // Failed initialization removes the provisional self-pin; empty close/free.
- C(T70AudioResourceOwner::Create(0,&O)==0);FailMap=true;
- C(T70AudioResourceOwner::Initialize(O,nullptr,&R,(PPORTWAVERT)&Port)==STATUS_INSUFFICIENT_RESOURCES&&R.Refs==1);
+ C(MtkAudioResourceOwner::Create(0,&O)==0);FailMap=true;
+ C(MtkAudioResourceOwner::Initialize(O,nullptr,&R,(PPORTWAVERT)&Port)==STATUS_INSUFFICIENT_RESOURCES&&R.Refs==1);
  C(O->AddRef()==2&&O->Release()==1);C(O->Close(nullptr,nullptr)==0);C(O->Release()==0&&Allocated==Freed);FailMap=false;
  // A raw mapping lease also blocks confirmation/unmap even after a client ends.
- C(T70AudioResourceOwner::Create(0,&O)==0);C(T70AudioResourceOwner::Initialize(O,nullptr,&R,(PPORTWAVERT)&Port)==0);
- C(O->BeginUse(&Use,&Afe)==0);C(T70AfeMappingBegin(Afe)==0);
+ C(MtkAudioResourceOwner::Create(0,&O)==0);C(MtkAudioResourceOwner::Initialize(O,nullptr,&R,(PPORTWAVERT)&Port)==0);
+ C(O->BeginUse(&Use,&Afe)==0);C(MtkAfeMappingBegin(Afe)==0);
  C(O->EndUse(&Use)==0);unsigned Before=Confirms;
  C(O->Close(Confirm,Ram)==STATUS_INVALID_DEVICE_STATE&&Confirms==Before);
  // Test keeps Afe only to simulate the independently retained mapping lease.
- C(T70AfeMappingEnd(Afe)==0);C(O->Close(Confirm,Ram)==0);C(O->Release()==0&&Allocated==Freed&&R.Refs==1);
+ C(MtkAfeMappingEnd(Afe)==0);C(O->Close(Confirm,Ram)==0);C(O->Release()==0&&Allocated==Freed&&R.Refs==1);
  // Actual miniport -> explicit resource owner -> real MDL/DMA ownership,
  // failing at each allocation stage and at missing-cache-provider admission.
  for(AdmissionCase=1;AdmissionCase<=4;AdmissionCase++){
   static PortStream Ps;Ps.Frees=0;DmaFrees=AdmissionCalls=0;
-  C(T70AudioResourceOwner::Create(0,&O)==0);
-  T70_WAVERT_MINIPORT_PROVIDER Policy={O,T70AudioResourceOwner::Initialize,RejectAfterOwnership};
-  C(T70WaveRtMiniport::Create(O,Policy,&M)==0);C(M->Init(nullptr,&R,(PPORTWAVERT)&Port)==0);
+  C(MtkAudioResourceOwner::Create(0,&O)==0);
+  MTK_WAVERT_MINIPORT_PROVIDER Policy={O,MtkAudioResourceOwner::Initialize,RejectAfterOwnership};
+  C(MtkWaveRtMiniport::Create(O,Policy,&M)==0);C(M->Init(nullptr,&R,(PPORTWAVERT)&Port)==0);
   KSDATAFORMAT F={};PMINIPORTWAVERTSTREAM Stream=(PMINIPORTWAVERTSTREAM)(uintptr_t)0x55;
   NTSTATUS Status=M->NewStream(&Stream,&Ps,0,0,&F);
   C(Status==(AdmissionCase==4?STATUS_DEVICE_NOT_READY:STATUS_INSUFFICIENT_RESOURCES));
@@ -116,9 +116,9 @@ int main(){
  // Each worker owns references BEFORE launching. No raw-pointer resurrection
  // and no parallel Begin/End/Close (those remain externally serialized).
  for(unsigned Round=0;Round<32;Round++){
-  C(T70AudioResourceOwner::Create(0,&O)==0);
-  T70_WAVERT_MINIPORT_PROVIDER Policy={O,T70AudioResourceOwner::Initialize,NoStream};
-  C(T70WaveRtMiniport::Create(O,Policy,&M)==0);C(M->Init(nullptr,&R,(PPORTWAVERT)&Port)==0);
+  C(MtkAudioResourceOwner::Create(0,&O)==0);
+  MTK_WAVERT_MINIPORT_PROVIDER Policy={O,MtkAudioResourceOwner::Initialize,NoStream};
+  C(MtkWaveRtMiniport::Create(O,Policy,&M)==0);C(M->Init(nullptr,&R,(PPORTWAVERT)&Port)==0);
   std::atomic<unsigned> Ready{0};std::atomic<bool> Go{false},Drop{false};
   std::thread Workers[8];auto Owner=O;auto Miniport=M;
   for(auto &Worker:Workers){

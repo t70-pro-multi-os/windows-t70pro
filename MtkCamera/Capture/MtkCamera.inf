@@ -1,0 +1,70 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature="$WINDOWS NT$"
+Class=Camera
+ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider=%Provider%
+DriverVer=12/12/2026,0.1.0.0
+CatalogFile=MtkCamera.cat
+PnpLockdown=1
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+%Rear.Description%=Rear,ACPI\HANA67A9
+%Front.Description%=Front,ACPI\HANA67AA
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+MtkCamera.sys=1
+[DriverCopy]
+MtkCamera.sys
+[Rear.NT]
+Include=ks.inf,kscaptur.inf
+Needs=KS.Registration,KSCAPTUR.Registration.NT
+CopyFiles=DriverCopy
+[Front.NT]
+Include=ks.inf,kscaptur.inf
+Needs=KS.Registration,KSCAPTUR.Registration.NT
+CopyFiles=DriverCopy
+[Rear.NT.Interfaces]
+AddInterface=%KSCATEGORY_CAPTURE%,"GLOBAL",Rear.Interface
+AddInterface=%KSCATEGORY_VIDEO%,"GLOBAL",Rear.Interface
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,"GLOBAL",Rear.Interface
+[Front.NT.Interfaces]
+AddInterface=%KSCATEGORY_CAPTURE%,"GLOBAL",Front.Interface
+AddInterface=%KSCATEGORY_VIDEO%,"GLOBAL",Front.Interface
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,"GLOBAL",Front.Interface
+[Rear.Interface]
+AddReg=Rear.Interface.AddReg
+[Front.Interface]
+AddReg=Front.Interface.AddReg
+[Rear.Interface.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Rear.FriendlyName%
+[Front.Interface.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Front.FriendlyName%
+[Rear.NT.Services]
+AddService=MtkCamera,0x00000002,Service
+[Front.NT.Services]
+AddService=MtkCamera,0x00000002,Service
+[Service]
+DisplayName=%Service.Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\MtkCamera.sys
+[Strings]
+Provider="MT6789 Port Project"
+Rear.Description="MediaTek MT6789 rear camera"
+Front.Description="MediaTek MT6789 front camera"
+Rear.FriendlyName="Rear Camera"
+Front.FriendlyName="Front Camera"
+Service.Description="MediaTek MT6789 camera capture"
+Disk="MT6789 ARM64 camera capture"
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_VIDEO="{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA="{E5323777-F976-4f5b-9B55-B94699C46E44}"

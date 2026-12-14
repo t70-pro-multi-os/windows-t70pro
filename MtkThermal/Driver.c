@@ -26,9 +26,11 @@
 #define LVTS_CLOCK_ENABLE 0xe4
 #define LVTS_SAMPLE_VALID (1u << 16)
 #define THERMAL_POLL_100NS 1000000ULL
-C_ASSERT(T70_SOC_SENSOR_COUNT == MTK_LVTS_SENSOR_COUNT);
+#define SENSOR_POLL_100NS 10000000ULL
+#define SENSOR_PATH_CHARS 1024u
+C_ASSERT(MTK_SOC_SENSOR_COUNT == MTK_LVTS_SENSOR_COUNT);
 
-/* The INFRACFG_AO gate words belong to the MFG0 page. NTC0 does not claim
+/* The INFRACFG_AO gate words belong to the SPM0 page. NTC0 does not claim
  * them; \_SB.NTC0.CKST returns them instead (DWORD 0 = +0x94 bank 1 with the
  * AUXADC gate, DWORD 1 = +0x90 bank 0 with the LVTS gate, both bit 10). */
 typedef enum {
@@ -64,6 +66,13 @@ typedef struct {
     WDFSPINLOCK ThermalTimerLock;
     BOOLEAN ThermalStopping;
     ULONGLONG ThermalPollDue;
+    /* Skin sensor role (ACPI HANA679C): no resources of its own. It reads
+     * one NTC0 AUXADC channel through NTC0's interface, so NTC0 stays the
+     * only driver that triggers conversions. */
+    BOOLEAN Sensor;
+    ULONG SensorChannel;
+    WDFWAITLOCK ProviderLock;
+    WDFIOTARGET Provider;
 } NTC_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTC_DEVICE, NtcDevice)
 
@@ -120,6 +129,45 @@ static NTSTATUS NtcReadGates(const NTC_DEVICE *Device, PULONG AuxadcStatus, PULO
     return STATUS_SUCCESS;
 }
 
+/* Evaluate an integer object (for example \_SB.TSKN.CHAN) on this device's
+ * ACPI stack. ACPI may report the value as 32 or 64 bits. */
+static NTSTATUS NtcEvalInteger(const NTC_DEVICE *Device, const char Name[4], PULONG Value) {
+    ACPI_EVAL_INPUT_BUFFER Input = {0};
+    union {
+        ACPI_EVAL_OUTPUT_BUFFER Header;
+        UCHAR Bytes[FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + sizeof(ULONGLONG)];
+    } Output = {0};
+    WDF_MEMORY_DESCRIPTOR InputMemory, OutputMemory;
+    WDF_REQUEST_SEND_OPTIONS Options;
+    ULONG_PTR Returned = 0;
+    const ACPI_METHOD_ARGUMENT *Argument = &Output.Header.Argument[0];
+    ULONG Needed;
+    NTSTATUS Status;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Device->Handle) return STATUS_INVALID_DEVICE_STATE;
+    Input.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    RtlCopyMemory(Input.MethodName, Name, sizeof(Input.MethodName));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&InputMemory, &Input, sizeof(Input));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&OutputMemory, &Output, sizeof(Output));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options, WDF_REL_TIMEOUT_IN_SEC(1));
+    Status = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device->Handle), NULL,
+        IOCTL_ACPI_EVAL_METHOD, &InputMemory, &OutputMemory, &Options, &Returned);
+    if (!NT_SUCCESS(Status)) return Status;
+    Needed = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + Argument->DataLength;
+    if (Output.Header.Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || Output.Header.Count != 1 ||
+        Argument->Type != ACPI_METHOD_ARGUMENT_INTEGER ||
+        (Argument->DataLength != sizeof(ULONG) && Argument->DataLength != sizeof(ULONGLONG)) ||
+        Returned < Needed || Returned > sizeof(Output) || Output.Header.Length < Needed)
+        return STATUS_DEVICE_DATA_ERROR;
+    for (ULONG Index = sizeof(ULONG); Index < Argument->DataLength; Index++) {
+        if (Argument->Data[Index]) return STATUS_DEVICE_DATA_ERROR;
+    }
+    *Value = (ULONG)Argument->Data[0] | ((ULONG)Argument->Data[1] << 8) |
+        ((ULONG)Argument->Data[2] << 16) | ((ULONG)Argument->Data[3] << 24);
+    return STATUS_SUCCESS;
+}
+
 static BOOLEAN NtcClockReady(const NTC_DEVICE *Device) {
     ULONG Auxadc, Lvts;
     return NT_SUCCESS(NtcReadGates(Device, &Auxadc, &Lvts)) &&
@@ -154,8 +202,26 @@ static BOOLEAN NtcResourceMatches(PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor, UL
         (Descriptor->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == NtcResources[Index].Access;
 }
 
+static NTSTATUS SensorPrepare(NTC_DEVICE *Device, WDFDEVICE Handle, WDFCMRESLIST Raw,
+                              WDFCMRESLIST Translated) {
+    ULONG Channel;
+    NTSTATUS Status;
+
+    if (WdfCmResourceListGetCount(Raw) || WdfCmResourceListGetCount(Translated))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Device->Handle = Handle;
+    Status = NtcEvalInteger(Device, "CHAN", &Channel);
+    if (!NT_SUCCESS(Status)) return Status;
+    // NTC0 serves AUXADC channels 0 (board) and 1 (LTE PA).
+    if (Channel > 1) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Device->SensorChannel = Channel;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS NtcPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated) {
     NTC_DEVICE *Device = NtcDevice(Handle);
+
+    if (Device->Sensor) return SensorPrepare(Device, Handle, Raw, Translated);
 
     ULONG Count = WdfCmResourceListGetCount(Raw);
     BOOLEAN LegacyLvts = Count == LvtsRcCalibration;
@@ -203,6 +269,15 @@ NTSTATUS NtcRelease(WDFDEVICE Handle, WDFCMRESLIST Translated) {
 
     NtcPowerDown(Device);
     NtcUnmap(Device);
+    if (Device->Sensor) {
+        // Drop the handle on NTC0 so it can be stopped or removed freely.
+        WdfWaitLockAcquire(Device->ProviderLock, NULL);
+        if (Device->Provider) {
+            WdfObjectDelete(Device->Provider);
+            Device->Provider = NULL;
+        }
+        WdfWaitLockRelease(Device->ProviderLock);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -229,11 +304,28 @@ static VOID LvtsRestoreClock(WDFDEVICE Handle, const NTC_DEVICE *Device) {
         IOCTL_ACPI_EVAL_METHOD, &Buffer, NULL, &Options, NULL);
 }
 
+static VOID NtcResumeThermalWaits(NTC_DEVICE *Device) {
+    if (Device->ThermalWaitQueue) {
+        WdfIoQueueStart(Device->ThermalWaitQueue);
+        WdfSpinLockAcquire(Device->ThermalTimerLock);
+        Device->ThermalStopping = FALSE;
+        WdfSpinLockRelease(Device->ThermalTimerLock);
+    }
+}
+
 NTSTATUS NtcD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Previous) {
     NTC_DEVICE *Device = NtcDevice(Handle);
     PULONG Misc;
     ULONG Fuse, Value;
     UNREFERENCED_PARAMETER(Previous);
+
+    if (Device->Sensor) {
+        // No hardware of its own; NTC0 checks its clock on every read.
+        if (!Device->Handle) return STATUS_DEVICE_NOT_READY;
+        Device->Online = TRUE;
+        NtcResumeThermalWaits(Device);
+        return STATUS_SUCCESS;
+    }
 
     /* ACPI owns the clock. Confirm it (CKST) before touching the ADC. */
     if (!Device->Region[AdcRegisters] || !Device->Region[Calibration] || !NtcClockReady(Device))
@@ -266,12 +358,7 @@ NTSTATUS NtcD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Previous) {
     }
     LvtsRestoreClock(Handle, Device);
     Device->Online = TRUE;
-    if (Device->ThermalWaitQueue) {
-        WdfIoQueueStart(Device->ThermalWaitQueue);
-        WdfSpinLockAcquire(Device->ThermalTimerLock);
-        Device->ThermalStopping = FALSE;
-        WdfSpinLockRelease(Device->ThermalTimerLock);
-    }
+    NtcResumeThermalWaits(Device);
     return STATUS_SUCCESS;
 }
 
@@ -307,7 +394,7 @@ static NTSTATUS NtcWaitSample(NTC_DEVICE *Device, PULONG Register, BOOLEAN Ready
     return STATUS_IO_TIMEOUT;
 }
 
-static NTSTATUS NtcRead(NTC_DEVICE *Device, ULONG Channel, T70_NTC_READING *Reading) {
+static NTSTATUS NtcRead(NTC_DEVICE *Device, ULONG Channel, MTK_NTC_READING *Reading) {
     PULONG Adc, SampleReg;
     ULONG Trigger = 1u << Channel, Code;
     NTSTATUS Status;
@@ -351,7 +438,7 @@ static BOOLEAN LvtsClockReady(const NTC_DEVICE *Device) {
 /* The caller confirmed the LVTS gate open; this re-checks it after the sample
  * and before any further bank read, so a closing gate stops MMIO. */
 static NTSTATUS LvtsSample(NTC_DEVICE *Device, ULONG Index, const MTK_LVTS_CALIBRATION *Trim,
-                           T70_NTC_READING *Reading) {
+                           MTK_NTC_READING *Reading) {
     PULONG Bank = Device->Region[LvtsRegisters] +
         (Index / 4) * (LVTS_BANK_BYTES / sizeof(ULONG));
     ULONG Slot = Index % 4;
@@ -382,7 +469,7 @@ static NTSTATUS LvtsSample(NTC_DEVICE *Device, ULONG Index, const MTK_LVTS_CALIB
     if (!MtkThermalLvtsConvert(Sample, Trim->Golden, &MilliCelsius) ||
         !MtkThermalToAcpi(MilliCelsius, &DeciKelvin))
         return STATUS_DEVICE_DATA_ERROR;
-    *Reading = (T70_NTC_READING){Sample, MilliCelsius, DeciKelvin};
+    *Reading = (MTK_NTC_READING){Sample, MilliCelsius, DeciKelvin};
     return STATUS_SUCCESS;
 }
 
@@ -402,24 +489,114 @@ static BOOLEAN LvtsReadCalibration(const NTC_DEVICE *Device, MTK_LVTS_CALIBRATIO
     return MtkThermalLvtsCalibration(Words, Trim) != 0;
 }
 
-static NTSTATUS LvtsRead(NTC_DEVICE *Device, ULONG SensorId, T70_NTC_READING *Reading) {
+static NTSTATUS LvtsRead(NTC_DEVICE *Device, ULONG SensorId, MTK_NTC_READING *Reading) {
     ULONG First = SensorId ? SensorId - 1 : 0;
-    ULONG End = SensorId ? SensorId : T70_SOC_SENSOR_COUNT;
+    ULONG End = SensorId ? SensorId : MTK_SOC_SENSOR_COUNT;
     MTK_LVTS_CALIBRATION Trim;
-    T70_NTC_READING Best;
+    MTK_NTC_READING Best;
 
     if (!Device->Online) return STATUS_DEVICE_NOT_READY;
     if (!Device->Region[LvtsRegisters]) return STATUS_NOT_SUPPORTED;
     if (!LvtsClockReady(Device)) return STATUS_DEVICE_NOT_READY;
     if (!LvtsReadCalibration(Device, &Trim)) return STATUS_DEVICE_DATA_ERROR;
     for (ULONG Index = First; Index < End; Index++) {
-        T70_NTC_READING Sample;
+        MTK_NTC_READING Sample;
         NTSTATUS Status = LvtsSample(Device, Index, &Trim, &Sample);
         if (!NT_SUCCESS(Status)) return Status;
         if (Index == First || Sample.MilliCelsius > Best.MilliCelsius) Best = Sample;
     }
     *Reading = Best;
     return STATUS_SUCCESS;
+}
+
+/* Open NTC0's interface; the caller holds ProviderLock. The framework closes
+ * the target when NTC0 is query-removed and reopens it if the removal is
+ * canceled. After a completed removal the target is closed, and this opens
+ * whichever NTC0 instance has registered since. */
+static NTSTATUS SensorOpenProvider(NTC_DEVICE *Device) {
+    PWSTR Paths = NULL;
+    UNICODE_STRING Name;
+    WDF_IO_TARGET_OPEN_PARAMS Params;
+    WDFIOTARGET Target;
+    ULONG Length = 0;
+    NTSTATUS Status;
+
+    if (Device->Provider) {
+        WDF_IO_TARGET_STATE State = WdfIoTargetGetState(Device->Provider);
+        if (State == WdfIoTargetStarted) return STATUS_SUCCESS;
+        if (State != WdfIoTargetClosed && State != WdfIoTargetDeleted) return STATUS_DEVICE_NOT_READY;
+        WdfObjectDelete(Device->Provider);
+        Device->Provider = NULL;
+    }
+
+    Status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_MTK_NTC, NULL, 0, &Paths);
+    if (Status != STATUS_SUCCESS) {
+        if (Paths) ExFreePool(Paths);
+        return NT_SUCCESS(Status) ? STATUS_DEVICE_NOT_READY : Status;
+    }
+    if (!Paths) return STATUS_DEVICE_NOT_READY;
+    while (Length < SENSOR_PATH_CHARS && Paths[Length]) Length++;
+    if (!Length) {
+        Status = STATUS_DEVICE_NOT_READY;
+    } else if (Length >= SENSOR_PATH_CHARS || Paths[Length + 1]) {
+        // Exactly one NTC0 is described; never guess among several.
+        Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    } else {
+        Name.Buffer = Paths;
+        Name.Length = (USHORT)(Length * sizeof(WCHAR));
+        Name.MaximumLength = Name.Length;
+        Status = WdfIoTargetCreate(Device->Handle, WDF_NO_OBJECT_ATTRIBUTES, &Target);
+        if (NT_SUCCESS(Status)) {
+            WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&Params, &Name, FILE_READ_DATA);
+            Params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+            Status = WdfIoTargetOpen(Target, &Params);
+            if (NT_SUCCESS(Status)) Device->Provider = Target;
+            else WdfObjectDelete(Target);
+        }
+    }
+    ExFreePool(Paths);
+    return Status;
+}
+
+static NTSTATUS SensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
+    ULONG Channel = Device->SensorChannel;
+    MTK_NTC_READING Sample = {0};
+    WDF_MEMORY_DESCRIPTOR Input, Output;
+    WDF_REQUEST_SEND_OPTIONS Options;
+    ULONG_PTR Returned = 0;
+    unsigned int DeciKelvin;
+    NTSTATUS Status;
+
+    if (!Device->Online) return STATUS_DEVICE_NOT_READY;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input, &Channel, sizeof(Channel));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output, &Sample, sizeof(Sample));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options, WDF_REL_TIMEOUT_IN_SEC(1));
+    WdfWaitLockAcquire(Device->ProviderLock, NULL);
+    Status = SensorOpenProvider(Device);
+    if (NT_SUCCESS(Status))
+        Status = WdfIoTargetSendIoctlSynchronously(Device->Provider, NULL, IOCTL_MTK_READ_NTC,
+            &Input, &Output, &Options, &Returned);
+    WdfWaitLockRelease(Device->ProviderLock);
+    if (!NT_SUCCESS(Status)) return Status;
+    // NTC0 converts with the stock table; accept only a self-consistent sample.
+    if (Returned != sizeof(Sample) || Sample.RawCode > 0xfffu ||
+        !MtkThermalToAcpi(Sample.MilliCelsius, &DeciKelvin) || DeciKelvin != Sample.DeciKelvin)
+        return STATUS_DEVICE_DATA_ERROR;
+    *Reading = Sample;
+    return STATUS_SUCCESS;
+}
+
+/* The temperature reported by IOCTL_THERMAL_READ_TEMPERATURE: the hottest
+ * LVTS site for NTC0, the configured thermistor for a sensor device. */
+static NTSTATUS NtcThermalSample(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
+    return Device->Sensor ? SensorRead(Device, Reading) : LvtsRead(Device, 0, Reading);
+}
+
+// A board thermistor changes over seconds; LVTS follows the die directly.
+static ULONGLONG NtcThermalPollInterval(const NTC_DEVICE *Device) {
+    return Device->Sensor ? SENSOR_POLL_100NS : THERMAL_POLL_100NS;
 }
 
 static ULONGLONG NtcThermalNow(VOID) {
@@ -435,7 +612,7 @@ static VOID NtcScheduleThermalPoll(NTC_DEVICE *Device, ULONGLONG Deadline) {
     WdfSpinLockAcquire(Device->ThermalTimerLock);
     if (!Device->ThermalStopping) {
         ULONGLONG Now = NtcThermalNow();
-        ULONGLONG Due = min(Deadline, Now + THERMAL_POLL_100NS);
+        ULONGLONG Due = min(Deadline, Now + NtcThermalPollInterval(Device));
         if (!Device->ThermalPollDue || Due < Device->ThermalPollDue) {
             Device->ThermalPollDue = Due;
             WdfTimerStart(Device->ThermalTimer, Due > Now ? -(LONGLONG)(Due - Now) : -1);
@@ -456,7 +633,7 @@ static VOID NtcThermalComplete(WDFREQUEST Request, NTSTATUS Status, ULONG Temper
 VOID NtcThermalPoll(WDFTIMER Timer) {
     NTC_DEVICE *Device = NtcDevice(WdfTimerGetParentObject(Timer));
     WDFREQUEST Found, Request;
-    T70_NTC_READING Reading = {0};
+    MTK_NTC_READING Reading = {0};
     NTSTATUS Status;
     BOOLEAN Stopping;
 
@@ -468,7 +645,7 @@ VOID NtcThermalPoll(WDFTIMER Timer) {
         return;
 
     NTC_THERMAL_WAIT Wait = *NtcThermalWait(Found);
-    Status = LvtsRead(Device, 0, &Reading);
+    Status = NtcThermalSample(Device, &Reading);
     if (!NT_SUCCESS(Status) || NtcThermalDue(&Wait, Reading.DeciKelvin, NtcThermalNow())) {
         // Cancellation can remove a request between Find and Retrieve.
         if (NT_SUCCESS(WdfIoQueueRetrieveFoundRequest(Device->ThermalWaitQueue, Found, &Request)))
@@ -482,7 +659,7 @@ VOID NtcThermalPoll(WDFTIMER Timer) {
 static VOID NtcThermalRead(NTC_DEVICE *Device, WDFREQUEST Request, size_t OutputLength, size_t InputLength) {
     PTHERMAL_WAIT_READ Input;
     NTC_THERMAL_WAIT Wait;
-    T70_NTC_READING Reading = {0};
+    MTK_NTC_READING Reading = {0};
     NTSTATUS Status;
     ULONG Pending;
 
@@ -499,7 +676,7 @@ static VOID NtcThermalRead(NTC_DEVICE *Device, WDFREQUEST Request, size_t Output
     Wait.High = Input->HighTemperature;
     Wait.Deadline = Input->Timeout == THERMAL_WAIT_READ_TIMEOUT_NONE ? MAXULONGLONG :
         NtcThermalNow() + (ULONGLONG)Input->Timeout * 10000;
-    Status = LvtsRead(Device, 0, &Reading);
+    Status = NtcThermalSample(Device, &Reading);
     if (!NT_SUCCESS(Status) || NtcThermalDue(&Wait, Reading.DeciKelvin, NtcThermalNow())) {
         NtcThermalComplete(Request, Status, Reading.DeciKelvin);
         return;
@@ -522,18 +699,20 @@ static VOID NtcThermalRead(NTC_DEVICE *Device, WDFREQUEST Request, size_t Output
 }
 
 VOID NtcIoControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_t InputLength, ULONG Code) {
+    NTC_DEVICE *Device = NtcDevice(WdfIoQueueGetDevice(Queue));
     NTSTATUS Status;
     ULONG Channel;
     PULONG Input;
-    T70_NTC_READING Reading;
-    T70_NTC_READING *Output;
+    MTK_NTC_READING Reading;
+    MTK_NTC_READING *Output;
 
     if (Code == IOCTL_THERMAL_READ_TEMPERATURE) {
-        NtcThermalRead(NtcDevice(WdfIoQueueGetDevice(Queue)), Request, OutputLength, InputLength);
+        NtcThermalRead(Device, Request, OutputLength, InputLength);
         return;
     }
 
-    if (Code != IOCTL_T70_READ_NTC && Code != IOCTL_T70_READ_SOC_TEMP) {
+    // Raw channel and LVTS reads belong to NTC0, the owner of the hardware.
+    if ((Code != IOCTL_MTK_READ_NTC && Code != IOCTL_MTK_READ_SOC_TEMP) || Device->Sensor) {
         Status = STATUS_INVALID_DEVICE_REQUEST;
     } else if (InputLength != sizeof(ULONG)) {
         Status = STATUS_INVALID_PARAMETER;
@@ -543,18 +722,51 @@ VOID NtcIoControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_
         Status = WdfRequestRetrieveInputBuffer(Request, sizeof(*Input), (PVOID *)&Input, NULL);
         if (NT_SUCCESS(Status)) {
             Channel = *Input;
-            ULONG MaxChannel = Code == IOCTL_T70_READ_NTC ? 1 : T70_SOC_SENSOR_COUNT;
+            ULONG MaxChannel = Code == IOCTL_MTK_READ_NTC ? 1 : MTK_SOC_SENSOR_COUNT;
             Status = Channel > MaxChannel ? STATUS_INVALID_PARAMETER :
                 WdfRequestRetrieveOutputBuffer(Request, sizeof(*Output), (PVOID *)&Output, NULL);
             if (NT_SUCCESS(Status)) {
-                NTC_DEVICE *Device = NtcDevice(WdfIoQueueGetDevice(Queue));
-                Status = Code == IOCTL_T70_READ_NTC ? NtcRead(Device, Channel, &Reading) :
+                Status = Code == IOCTL_MTK_READ_NTC ? NtcRead(Device, Channel, &Reading) :
                     LvtsRead(Device, Channel, &Reading);
                 if (NT_SUCCESS(Status)) *Output = Reading;
             }
         }
     }
     WdfRequestCompleteWithInformation(Request, Status, NT_SUCCESS(Status) ? sizeof(Reading) : 0);
+}
+
+/* True if a REG_MULTI_SZ hardware ID list names the skin sensor device. */
+static BOOLEAN NtcIdsNameSensor(PCWSTR Ids, size_t Bytes) {
+    static const WCHAR Sensor[] = L"ACPI\\HANA679C";
+    size_t Count = Bytes / sizeof(WCHAR), Start = 0;
+
+    while (Start < Count && Ids[Start]) {
+        size_t Length = 0;
+        BOOLEAN Match = TRUE;
+        while (Start + Length < Count && Ids[Start + Length]) {
+            WCHAR Char = Ids[Start + Length];
+            if (Char >= L'a' && Char <= L'z') Char = (WCHAR)(Char - L'a' + L'A');
+            if (Length >= ARRAYSIZE(Sensor) - 1 || Char != Sensor[Length]) Match = FALSE;
+            Length++;
+        }
+        if (Start + Length == Count) return FALSE;  // Not terminated.
+        if (Match && Length == ARRAYSIZE(Sensor) - 1) return TRUE;
+        Start += Length + 1;
+    }
+    return FALSE;
+}
+
+static NTSTATUS NtcQueryRole(PWDFDEVICE_INIT Init, BOOLEAN *Sensor) {
+    WDFMEMORY Memory;
+    size_t Bytes = 0;
+    PCWSTR Ids;
+    NTSTATUS Status = WdfFdoInitAllocAndQueryProperty(Init, DevicePropertyHardwareID,
+        NonPagedPoolNx, WDF_NO_OBJECT_ATTRIBUTES, &Memory);
+    if (!NT_SUCCESS(Status)) return Status;
+    Ids = WdfMemoryGetBuffer(Memory, &Bytes);
+    *Sensor = Ids && NtcIdsNameSensor(Ids, Bytes);
+    WdfObjectDelete(Memory);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS NtcAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
@@ -564,8 +776,12 @@ NTSTATUS NtcAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     WDF_TIMER_CONFIG Timer;
     WDFDEVICE Device;
     NTC_DEVICE *State;
+    BOOLEAN Sensor = FALSE;
     NTSTATUS Status;
     UNREFERENCED_PARAMETER(Driver);
+
+    Status = NtcQueryRole(Init, &Sensor);
+    if (!NT_SUCCESS(Status)) return Status;
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Power);
     Power.EvtDevicePrepareHardware = NtcPrepare;
@@ -589,6 +805,7 @@ NTSTATUS NtcAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     if (!NT_SUCCESS(Status)) return Status;
 
     State = NtcDevice(Device);
+    State->Sensor = Sensor;
     State->ThermalStopping = TRUE;
     WDF_IO_QUEUE_CONFIG_INIT(&Queue, WdfIoQueueDispatchManual);
     Queue.PowerManaged = WdfFalse;
@@ -606,7 +823,14 @@ NTSTATUS NtcAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     Status = WdfTimerCreate(&Timer, &Attributes, &State->ThermalTimer);
     if (!NT_SUCCESS(Status)) return Status;
 
-    return WdfDeviceCreateDeviceInterface(Device, &GUID_DEVINTERFACE_T70_NTC, NULL);
+    if (Sensor) {
+        // A sensor serves only the thermal zone; it does not publish the
+        // NTC interface, which would make it its own provider.
+        WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+        Attributes.ParentObject = Device;
+        return WdfWaitLockCreate(&Attributes, &State->ProviderLock);
+    }
+    return WdfDeviceCreateDeviceInterface(Device, &GUID_DEVINTERFACE_MTK_NTC, NULL);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Path) {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_TEST_PORTCLS_H
-#define T70_TEST_PORTCLS_H
+#ifndef MTK_TEST_PORTCLS_H
+#define MTK_TEST_PORTCLS_H
 #include <wdf.h>
 #include <ks.h>
 NTSTATUS PcInitializeAdapterDriver(PDRIVER_OBJECT,PUNICODE_STRING,PDRIVER_ADD_DEVICE);
@@ -157,7 +157,7 @@ typedef struct {KSDATAFORMAT DataRange;ULONG MaximumChannels,MinimumBitsPerSampl
 #define KSPIN_COMMUNICATION_NONE 0
 #define PCFILTER_NODE ((ULONG)-1)
 typedef struct {ULONG DataRangesCount;KSDATAFORMAT **DataRanges;ULONG DataFlow,Communication;const GUID *Category,*Name;} KSPIN_DESCRIPTOR;
-typedef struct {ULONG MaxGlobalInstanceCount,MaxFilterInstanceCount,MinFilterInstanceCount;void *AutomationTable;KSPIN_DESCRIPTOR KsPinDescriptor;} PCPIN_DESCRIPTOR;
+typedef struct {ULONG MaxGlobalInstanceCount,MaxFilterInstanceCount,MinFilterInstanceCount;const void *AutomationTable;KSPIN_DESCRIPTOR KsPinDescriptor;} PCPIN_DESCRIPTOR;
 typedef struct {ULONG Version;void *AutomationTable;ULONG PinSize,PinCount;const PCPIN_DESCRIPTOR *Pins;ULONG NodeSize,NodeCount;const void *Nodes;ULONG ConnectionCount;const void *Connections;ULONG CategoryCount;const GUID *Categories;} PCFILTER_DESCRIPTOR,*PPCFILTER_DESCRIPTOR;
 typedef KSDATAFORMAT KSDATARANGE,*PKSDATARANGE;
 typedef struct {ULONG FromNode,FromNodePin,ToNode,ToNodePin;} PCCONNECTION_DESCRIPTOR;
@@ -212,8 +212,8 @@ class IMiniportWaveCyclic:public IUnknown {public:
 #ifdef __cplusplus
 BOOLEAN KeSynchronizeExecution(PKINTERRUPT,BOOLEAN (*)(void *),void *);
 #endif
-#if defined(__cplusplus) && !defined(T70_TEST_RECOVERY_OS)
-#define T70_TEST_RECOVERY_OS
+#if defined(__cplusplus) && !defined(MTK_TEST_RECOVERY_OS)
+#define MTK_TEST_RECOVERY_OS
 struct KDPC {void (*Routine)(KDPC *,void *,void *,void *);void *Context;};
 struct KEVENT {void *Host;};
 struct KMUTEX {void *Host;};
@@ -236,8 +236,8 @@ void IoFreeWorkItem(PIO_WORKITEM);
 void IoQueueWorkItem(PIO_WORKITEM,void (*)(PDEVICE_OBJECT,void *),WORK_QUEUE_TYPE,void *);
 #endif
 
-#if defined(__cplusplus) && !defined(T70_TEST_SYSTEM_THREAD_OS)
-#define T70_TEST_SYSTEM_THREAD_OS
+#if defined(__cplusplus) && !defined(MTK_TEST_SYSTEM_THREAD_OS)
+#define MTK_TEST_SYSTEM_THREAD_OS
 typedef void *HANDLE;typedef HANDLE *PHANDLE;
 typedef unsigned char KIRQL;
 typedef uintptr_t KSPIN_LOCK;
@@ -251,10 +251,12 @@ void KeClearEvent(KEVENT *);
 void KeInitializeSpinLock(KSPIN_LOCK *);
 void KeAcquireSpinLock(KSPIN_LOCK *,KIRQL *);
 void KeReleaseSpinLock(KSPIN_LOCK *,KIRQL);
+typedef union {int64_t QuadPart;} LARGE_INTEGER;
+ULONGLONG KeQueryInterruptTime();
 #endif
 
-#if defined(__cplusplus) && !defined(T70_TEST_ADAPTER_POWER_OS)
-#define T70_TEST_ADAPTER_POWER_OS
+#if defined(__cplusplus) && !defined(MTK_TEST_ADAPTER_POWER_OS)
+#define MTK_TEST_ADAPTER_POWER_OS
 /* Reduced host shapes of the PortCls adapter power interface. */
 typedef enum {PowerDeviceUnspecified,PowerDeviceD0,PowerDeviceD1,PowerDeviceD2,PowerDeviceD3,PowerDeviceMaximum} DEVICE_POWER_STATE;
 typedef union {int SystemState;DEVICE_POWER_STATE DeviceState;} POWER_STATE;

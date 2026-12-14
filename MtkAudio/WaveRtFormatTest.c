@@ -16,42 +16,42 @@ static void Build(uint8_t *B,unsigned Ch,uint32_t Rate,unsigned Valid){
  W16(B+64,0xfffe);W16(B+66,Ch);W32(B+68,Rate);W32(B+72,Rate*Align);W16(B+76,Align);W16(B+78,Width);W16(B+80,22);W16(B+82,Valid);W32(B+84,Ch==1?4:3);memcpy(B+88,Pcm,16);
 }
 int main(void){
- uint8_t Storage[106],Good[104];uint8_t *B=Storage+1;T70_AFE_PREPARED O,Expected;unsigned char Before[sizeof O];
+ uint8_t Storage[106],Good[104];uint8_t *B=Storage+1;MTK_AFE_PREPARED O,Expected;unsigned char Before[sizeof O];
 #define RESET() do{memset(&O,0xa5,sizeof O);memcpy(Before,&O,sizeof O);}while(0)
-#define RUN() T70WaveRtPrepareBufferFormat(B,104,0x100000000ULL,512,256,&O)
+#define RUN() MtkWaveRtPrepareBufferFormat(B,104,0x100000000ULL,512,256,&O)
 #define KEEP() C(!memcmp(Before,&O,sizeof O))
  const unsigned Rates[]={8000,11025,16000,22050,32000,44100,48000,88200,96000,176400,192000};
  for(unsigned I=0;I<11;I++)for(unsigned Ch=1;Ch<=2;Ch++){
- Build(B,Ch,Rates[I],16);RESET();C(RUN()==T70WavePrepared);C(T70WaveExtensiblePrepare(B+64,40,0x100000000ULL,512,256,&Expected)==T70WavePrepared);C(O.Rate==Expected.Rate&&O.Channels==Expected.Channels&&T70AfeDl1PreparedValid(&O));
- Build(B,Ch,Rates[I],24);RESET();C(RUN()==T70WaveNeeds24BitNormalization);KEEP();
- Build(B,Ch,Rates[I],32);RESET();C(RUN()==T70WaveInvalid);KEEP();
+ Build(B,Ch,Rates[I],16);RESET();C(RUN()==MtkWavePrepared);C(MtkWaveExtensiblePrepare(B+64,40,0x100000000ULL,512,256,&Expected)==MtkWavePrepared);C(O.Rate==Expected.Rate&&O.Channels==Expected.Channels&&MtkAfeDl1PreparedValid(&O));
+ Build(B,Ch,Rates[I],24);RESET();C(RUN()==MtkWaveNeeds24BitNormalization);KEEP();
+ Build(B,Ch,Rates[I],32);RESET();C(RUN()==MtkWaveInvalid);KEEP();
  }
  Build(Good,2,48000,16);
- for(unsigned Bit=0;Bit<512;Bit++){memcpy(B,Good,104);B[Bit/8]^=(uint8_t)(1u<<(Bit%8));RESET();C(RUN()==(Bit==66?T70WavePrepared:T70WaveInvalid));if(Bit!=66)KEEP();}
+ for(unsigned Bit=0;Bit<512;Bit++){memcpy(B,Good,104);B[Bit/8]^=(uint8_t)(1u<<(Bit%8));RESET();C(RUN()==(Bit==66?MtkWavePrepared:MtkWaveInvalid));if(Bit!=66)KEEP();}
  for(unsigned V=0;V<65536;V++){
- memcpy(B,Good,104);W32(B+4,V);RESET();C((RUN()==T70WavePrepared)==(V==0));if(V)KEEP();
- memcpy(B,Good,104);W32(B+8,V);RESET();C((RUN()==T70WavePrepared)==(V==0||V==4));if(V!=0&&V!=4)KEEP();
+ memcpy(B,Good,104);W32(B+4,V);RESET();C((RUN()==MtkWavePrepared)==(V==0));if(V)KEEP();
+ memcpy(B,Good,104);W32(B+8,V);RESET();C((RUN()==MtkWavePrepared)==(V==0||V==4));if(V!=0&&V!=4)KEEP();
  }
  memcpy(B,Good,104);
- for(unsigned N=0;N<=106;N++)if(N!=104){RESET();C(T70WaveRtPrepareBufferFormat(B,N,0,512,256,&O)==T70WaveInvalid);KEEP();}
- RESET();C(T70WaveRtPrepareBufferFormat(NULL,104,0,512,256,&O)==T70WaveInvalid);KEEP();
- C(T70WaveRtPrepareBufferFormat(B,104,0,512,256,NULL)==T70WaveInvalid);
- RESET();C(T70WaveRtPrepareBufferFormat(B,104,UINT64_MAX,512,256,&O)==T70WaveInvalid);KEEP();
- RESET();C(T70WaveRtPrepareBufferFormat(B,104,0,511,256,&O)==T70WaveInvalid);KEEP();
- RESET();C(T70WaveRtPrepareBufferFormat(B,104,0,512,255,&O)==T70WaveInvalid);KEEP();
- _Alignas(T70_AFE_PREPARED) uint8_t Alias[512];memset(Alias,0xa5,sizeof Alias);memcpy(Alias,Good,104);uint8_t Copy[512];memcpy(Copy,Alias,512);
- C(T70WaveRtPrepareBufferFormat(Alias,104,0,512,256,(T70_AFE_PREPARED *)(void *)Alias)==T70WaveInvalid);C(!memcmp(Alias,Copy,512));
- C(T70WaveRtPrepareBufferFormat(B,104,0,512,256,(T70_AFE_PREPARED *)(void *)(Alias+1))==T70WaveInvalid);C(!memcmp(Alias,Copy,512));
+ for(unsigned N=0;N<=106;N++)if(N!=104){RESET();C(MtkWaveRtPrepareBufferFormat(B,N,0,512,256,&O)==MtkWaveInvalid);KEEP();}
+ RESET();C(MtkWaveRtPrepareBufferFormat(NULL,104,0,512,256,&O)==MtkWaveInvalid);KEEP();
+ C(MtkWaveRtPrepareBufferFormat(B,104,0,512,256,NULL)==MtkWaveInvalid);
+ RESET();C(MtkWaveRtPrepareBufferFormat(B,104,UINT64_MAX,512,256,&O)==MtkWaveInvalid);KEEP();
+ RESET();C(MtkWaveRtPrepareBufferFormat(B,104,0,511,256,&O)==MtkWaveInvalid);KEEP();
+ RESET();C(MtkWaveRtPrepareBufferFormat(B,104,0,512,255,&O)==MtkWaveInvalid);KEEP();
+ _Alignas(MTK_AFE_PREPARED) uint8_t Alias[512];memset(Alias,0xa5,sizeof Alias);memcpy(Alias,Good,104);uint8_t Copy[512];memcpy(Copy,Alias,512);
+ C(MtkWaveRtPrepareBufferFormat(Alias,104,0,512,256,(MTK_AFE_PREPARED *)(void *)Alias)==MtkWaveInvalid);C(!memcmp(Alias,Copy,512));
+ C(MtkWaveRtPrepareBufferFormat(B,104,0,512,256,(MTK_AFE_PREPARED *)(void *)(Alias+1))==MtkWaveInvalid);C(!memcmp(Alias,Copy,512));
  // Official WAVEFORMATEX descriptor is 82 bytes, not an 88-byte padded wrapper.
  uint8_t Plain[82];
  for(unsigned I=0;I<11;I++)for(unsigned Ch=1;Ch<=2;Ch++)for(unsigned Zero=0;Zero<2;Zero++){
-  Build(B,Ch,Rates[I],16);C(RUN()==T70WavePrepared);Expected=O;
+  Build(B,Ch,Rates[I],16);C(RUN()==MtkWavePrepared);Expected=O;
   memcpy(Plain,B,82);W32(Plain,82);W16(Plain+64,1);W16(Plain+80,0);if(Zero)W32(Plain+8,0);
-  RESET();C(T70WaveRtPrepareBufferFormat(Plain,82,0x100000000ULL,512,256,&O)==T70WavePrepared);
+  RESET();C(MtkWaveRtPrepareBufferFormat(Plain,82,0x100000000ULL,512,256,&O)==MtkWavePrepared);
   C(!memcmp(&O,&Expected,sizeof O));
  }
  for(unsigned Extra=0;Extra<65536;Extra++){
-  W16(Plain+80,Extra);RESET();C(T70WaveRtPrepareBufferFormat(Plain,82,0,512,256,&O)==T70WavePrepared);
+  W16(Plain+80,Extra);RESET();C(MtkWaveRtPrepareBufferFormat(Plain,82,0,512,256,&O)==MtkWavePrepared);
  }
  for(unsigned Case=0;Case<14;Case++){
   Build(B,2,48000,16);memcpy(Plain,B,82);W32(Plain,82);W16(Plain+64,1);W16(Plain+80,0);
@@ -69,11 +69,11 @@ int main(void){
   if(Case==11)Plain[16]^=1;
   if(Case==12)W32(Plain+4,1);
   if(Case==13)W32(Plain+12,1);
-  RESET();C(T70WaveRtPrepareBufferFormat(Plain,82,0,512,256,&O)==T70WaveInvalid);KEEP();
+  RESET();C(MtkWaveRtPrepareBufferFormat(Plain,82,0,512,256,&O)==MtkWaveInvalid);KEEP();
  }
  Build(B,2,48000,16);W32(B,82);W16(B+64,1);W16(B+80,0);
- for(unsigned N=0;N<=106;N++)if(N!=82){RESET();C(T70WaveRtPrepareBufferFormat(B,N,0,512,256,&O)==T70WaveInvalid);KEEP();}
+ for(unsigned N=0;N<=106;N++)if(N!=82){RESET();C(MtkWaveRtPrepareBufferFormat(B,N,0,512,256,&O)==MtkWaveInvalid);KEEP();}
  memcpy(Alias,B,82);memcpy(Copy,Alias,512);
- C(T70WaveRtPrepareBufferFormat(Alias,82,0,512,256,(T70_AFE_PREPARED *)(void *)Alias)==T70WaveInvalid);C(!memcmp(Alias,Copy,512));
+ C(MtkWaveRtPrepareBufferFormat(Alias,82,0,512,256,(MTK_AFE_PREPARED *)(void *)Alias)==MtkWaveInvalid);C(!memcmp(Alias,Copy,512));
  printf("WaveRT KS format: %u checks; metadata only\n",Checks);return 0;
 }

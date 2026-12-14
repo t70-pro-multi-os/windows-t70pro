@@ -11,10 +11,10 @@ ROOT=HERE.parents[2]
 PROJECT=ROOT.parent
 MESA=PROJECT/"mesa"
 VKD3D=PROJECT/"vkd3d"
-MBUILD=MESA/"build-t70pro-shader-windows"
-VBUILD=VKD3D/"build-t70pro-shader-windows"
+MBUILD=MESA/"build-woa-shader-windows"
+VBUILD=VKD3D/"build-woa-shader-windows"
 OUT=ROOT/"Build/MaliShader/windows"
-ZIG=Path(os.environ.get("T70_MALI_ZIG","/private/tmp/t70-mali-python/ziglang/zig"))
+ZIG=Path(os.environ.get("MTK_MALI_ZIG","/private/tmp/woa-mali-python/ziglang/zig"))
 def run(args, **kw):
     subprocess.run([str(a) for a in args],check=True,**kw)
 
@@ -67,9 +67,9 @@ def layout_test(flags,env):
          "/out:"+str(pe),obj],env=env)
     penv=env.copy()
     penv["PYTHONPATH"]=os.pathsep.join(filter(None,[
-        os.environ.get("T70_MALI_PYTHONPATH","/private/tmp/t70-mali-python"),
+        os.environ.get("MTK_MALI_PYTHONPATH","/private/tmp/woa-mali-python"),
         str(PROJECT/".venv/lib/python3.14/site-packages"),env.get("PYTHONPATH","")]))
-    run([sys.executable,HERE.parent/"test-wdk.py",pe,"T70ShaderLayoutAssertions"],env=penv)
+    run([sys.executable,HERE.parent/"test-wdk.py",pe,"MtkShaderLayoutAssertions"],env=penv)
     report=json.loads(pe.with_suffix(".json").read_text())
     report["scope"]="Actual Windows ARM64 compiler layout instructions executed under Unicorn. Tests 33 words against explicit bit-position oracles for Bifrost/Valhall texture flags and the 64-bit compiler index key. No OS/GPU services are called, and neither shader DLL is executed."
     report["command_preparation"]="not applicable"
@@ -78,7 +78,7 @@ def layout_test(flags,env):
 
 def main():
     if "--locked" not in sys.argv:
-        run([ROOT/"Resources/Scripts/with-build-lock","T70Pro",
+        run([ROOT/"Resources/Scripts/with-build-lock","MT6789",
              "Cross-build real G57 shader compiler for Windows ARM64","--",
              sys.executable,__file__,"--locked",*sys.argv[1:]])
         return
@@ -182,7 +182,7 @@ def main():
         source_flags=[*flags,"-I"+str(HERE),"-I"+str(MESA/"src/panfrost"),"-I"+str(MESA/"src/panfrost/model"),
                       "-I"+str(MESA/"src/gallium/include"),"-I"+str(VKD3D/"include"),
                       "-I"+str(generated_headers),*extra_flags]
-        if name=="ShaderCompiler.c":source_flags.append("-DT70_SHADER_BUILD_DLL")
+        if name=="ShaderCompiler.c":source_flags.append("-DMTK_SHADER_BUILD_DLL")
         run([*source_flags,"-c",source,"-o",obj],cwd=MBUILD,env=env)
         objects.append(obj)
     libraries=sorted(MBUILD.rglob("*.a"))
@@ -193,14 +193,14 @@ def main():
     layout,layout_pe=layout_test(flags,env)
     dll=OUT/"MtkMaliShader.dll";dependency=OUT/"vkd3d-shader.dll"
     pe=inspect_pe(dll);dp=inspect_pe(dependency)
-    expected={"t70_shader_abi_version","t70_shader_compile","t70_shader_free",
-              "t70_shader_compile_pipeline","t70_shader_free_pipeline",
-              "t70_shader_compile_tokens","t70_shader_compile_token_pipeline",
-              "t70_shader_compile_framebuffer_preload"}
+    expected={"mtk_shader_abi_version","mtk_shader_compile","mtk_shader_free",
+              "mtk_shader_compile_pipeline","mtk_shader_free_pipeline",
+              "mtk_shader_compile_tokens","mtk_shader_compile_token_pipeline",
+              "mtk_shader_compile_framebuffer_preload"}
     if set(pe["exports"])!=expected or "vkd3d-shader.dll" not in pe["imports"]:
         raise RuntimeError("Public compiler ABI or dynamic vkd3d dependency differs")
     if (not shader_import_library.is_file() or
-        b"t70_shader_compile_framebuffer_preload" not in shader_import_library.read_bytes()):
+        b"mtk_shader_compile_framebuffer_preload" not in shader_import_library.read_bytes()):
         raise RuntimeError("Shader compiler import library is missing the preload entrypoint")
     if not {"vkd3d_shader_compile","vkd3d_shader_scan"}<=set(dp["exports"]):
         raise RuntimeError("vkd3d shader exports missing")

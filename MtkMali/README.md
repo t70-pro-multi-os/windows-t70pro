@@ -1,6 +1,6 @@
 # Mali-G57 실행 제어와 Windows GPU 지원 코드
 
-`MaliJm.c`는 실제 Mali JM/MMU 레지스터를 사용하는 공용 코어다. 순정 T70Pro 모듈의 AArch64-4K 주소 변환 형식을 구현한다. 원본 모듈·DTB 해시와 함수 위치는 프로젝트의 `analysis/mali-stock-evidence.json`에 있다.
+`MaliJm.c`는 실제 Mali JM/MMU 레지스터를 사용하는 공용 코어다. 순정 MT6789 모듈의 AArch64-4K 주소 변환 형식을 구현한다. 원본 모듈·DTB 해시와 함수 위치는 프로젝트의 `analysis/mali-stock-evidence.json`에 있다.
 
 Linux Mesa의 순정 kbase 연결도 원본 소스에서 수정했다. 작업 형식 확인 실패 시 장치 생성을 중단하고, 새 컨텍스트·완료 코드·작업 번호·두 사용자 데이터 값을 확인한다. 실제 포장/판별 코드는 ASan/UBSan·ARM64 모의 실행 각각 10,007개 검사, 순정 ARM64 입력 512개·필드 읽기 8,704개·완료 기록 1,024개 대조를 통과했다. 전체 Linux 백엔드 파일의 ARM64 객체 컴파일도 통과했다. 실행용 메모리의 일반 영역 반환 처리와 실패한 매핑의 임시 핸들 정리도 수정했고, 실제 할당/매핑/해제/가져오기 코드의 ARM64 Linux 모의 실행 364개·순정 핸들 정리 128가지 검사를 통과했다. 수정한 현재 소스로 ARM64 Linux용 PanVK 공유 라이브러리를 다시 빌드·링크했다. 객체 956개·라이브러리 62개, Vulkan 로더 진입점 3개와 실제 ELF를 확인했다. 누락된 Wayland 보조 소스·헤더를 복원하고 화면 생성·프로토콜 7종을 연결했으며 XML 원본과 실제 C 데이터의 실행 검사 1,006개를 통과했다. 기존 생성물 128개와 builder의 Linux 라이브러리를 재사용했으며 실제 Vulkan 실행·화면 출력은 남아 있다. 자세한 범위는 [PanvkBuild.md](PanvkBuild.md)와 `analysis/panvk-kbase-abi-verification.json`에 기록했다.
 
@@ -24,7 +24,7 @@ Linux Mesa의 순정 kbase 연결도 원본 소스에서 수정했다. 작업 �
 | `Mfg.c` | MT6789 전원 도메인 4개·SRAM 대기·MFG1 버스 보호, mux/BG3D 클록과 레일·기준 클록을 연결한 전원 시작/종료·참조 수명·버스 유휴 대기, 실패 후 자원 보존. |
 | `Miniport.c` | WDDM 3.1 DriverEntry 등록 호출·장치 추가/시작/중지/제거, GPU 자원 검사·PnP 보드/별도 전원 인터페이스 참조·MMIO 매핑·코어/실행 묶음과 객체 보존 D0/D3 연결, 실패 후 자원 보존·재시도. 실제 보드 제공자는 별도 필요. |
 | `Board.c` | 기존 보드/별도 전원 인터페이스를 실제 MFG 제어기에 연결. 자원/접근 사용권·독립 참조·고유 사용권 번호·실패 후 보존·공유 하드웨어 격리 통지·철회 후 정리 수명 구현. 같은 PDO의 IRQ 대조·조회와 실제 WDM START/STOP/취소/제거 요청 처리 구현. 중지 취소·재시작, 강제 제거 후 MMIO 차단과 사용권 보존. 필터 부착·호출 종료는 Host.c에 연결. 공유 자원 제공자·캐시 처리는 Soc.c에 연결. 실제 기기 조건 확인은 별도 필요. |
-| `Soc.c`·`Soc.h` | OS가 할당한 공유 레지스터 5영역의 매핑, SPM/클록 호출 전체의 잠금과 공용 PRM PMIC 연결, 실제 보드 팩토리와 참조, 캐시 처리·장치 전원·제거 수명. 필수 기기 조건 입력이 없으면 전원 확보 거부. |
+| `Soc.c`·`Soc.h` | OS가 할당한 MFG_TOP 한 영역의 매핑과, SoC 전원 소유자(MtkSpm)에서 임대한 MFG 전원 인터페이스로 공유 영역·PMIC에 접근, SPM/클록 호출 전체의 잠금, 실제 보드 팩토리와 참조, 캐시 처리·장치 전원·제거 수명. 필수 기기 조건 입력이 없으면 전원 확보 거부. |
 | `PmicPrm.c`·`PmicPrm.h` | 고정 GUID의 공용 UFS/GPU PMIC 거래, 요청·응답 전체 검증, Begin부터 Ack까지 모듈 고정. 처리 여부 불명·확정 실패 뒤에는 고정과 실패 상태를 OS 재시작까지 보존하고 추가 호출 차단. |
 | `Host.c`·`HostEntry.c` | 실제 WDM 하위 필터의 DriverEntry·AddDevice·장치 부착·요청 전달, 완료까지 유지하는 제거 잠금, 인터페이스별 장치 참조, 제거 완료 후 남은 참조/사용권 보존과 지연 정리. |
 | `Host.h`·`Interfaces.c` | 실제 부모 자원 제공자 조회 형식과 보드/전원 GUID. 부모는 같은 PDO의 소유권·주소·캐시·기기 보정 OPP를 확인해야 함. |
@@ -86,7 +86,7 @@ ACPI `GPU0`(`HANA678E`)의 실제 AML에서 위 MMIO·IRQ 자원과 비일관성
 
 ## 공유 자원 제공자와 부모 장치
 
-`ACPI\HANA678F` (`\_SB.MFG0`)가 SPM·INFRACFG_AO·MFG_TOP·TOPCKGEN·APMIXED의 다섯 영역을 한 Windows 장치로 소유한다. GPU `_DEP`가 이 장치를 참조한다. `MtkMaliSoc.inf`와 GPU의 Extension INF는 같은 `MtkMaliBoard` 서비스·SYS를 사용한다. OS가 준 원본/변환 자원의 주소·크기·독점 할당을 모두 대조하며 다섯 매핑 중 하나라도 실패하면 이전 매핑을 전부 해제한다. 초기화·START·팩토리 Open은 MMIO를 실행하지 않는다. 순정 DT의 PWRAP `0x10026000`은 Windows 자원에서 제외하고 두 PRM 처리 함수만 변환된 런타임 매핑으로 접근한다.
+`ACPI\HANA678F` (`\_SB.MFG0`)는 MFG_TOP 한 영역만 한 Windows 장치로 소유한다. SPM·INFRACFG_AO·TOPCKGEN·APMIXED 네 공유 영역은 SoC 전원 소유자(`\_SB.SPM0`, `MtkSpm`)가 소유하고, 이 장치는 START에서 그 장치 인터페이스를 조회해 단 하나의 MFG 임대(토큰)로 접근한다. GPU `_DEP`가 이 장치를, 이 장치의 `_DEP`가 SPM0을 참조한다. `MtkMaliSoc.inf`와 GPU의 Extension INF는 같은 `MtkMaliBoard` 서비스·SYS를 사용한다. OS가 준 원본/변환 자원에서 MFG_TOP 한 영역의 주소·크기·독점 할당을 대조하며, 매핑이나 임대 확보가 실패하면 아무것도 남기지 않는다. 초기화·START·팩토리 Open은 MMIO를 실행하지 않는다. 순정 DT의 PWRAP `0x10026000`은 Windows 자원에서 제외하고 두 PRM 처리 함수만 변환된 런타임 매핑으로 접근한다.
 
 부모 팩토리는 실제 GPU PDO와 부모 장치 참조를 유지한다. Enter/Leave의 커널 뮤텍스는 레일·SPM·클록 작업 전체를 감싸며, 부분 고장·잘못된 반납·강제 제거 뒤에는 매핑과 사용권을 보존하고 추가 하드웨어 접근을 막는다. 부모 장치 D3는 GPU 전원 정리가 끝났을 때 허용한다. D0는 하위 완료와 현재 조건을 다시 확인한 뒤 접근을 재개하고 `PoSetPowerState`로 OS에 알린다. 시스템 전체의 절전 정책과 Windows 실제 실행은 별도 검증 대상이다.
 
@@ -130,7 +130,7 @@ ReserveShadow는 24KiB 명령 사본과 제출 전용 페이지 표를 만든다
 객체의 삭제는 참조를 지우며, 이전 핸들이 새 객체를 가리키지 못한다. 살아 있는
 셰이더가 있으면 Close는 정리를 기다린다. `MtkMaliUmdCompileBoundShaders`는
 부모가 실제 입력 배치/출력 자원에서 준 정수 형식으로 선택한 쌍을 다시 컴파일한다.
-결과는 호출자가 소유하고 `t70_shader_free_pipeline`으로 해제한다. 이 결과를
+결과는 호출자가 소유하고 `mtk_shader_free_pipeline`으로 해제한다. 이 결과를
 GPU 메모리 전송은 아래 업로드 API로 연결했다. 생성한 프로그램을 사용하는 명시적 정점/fragment 제출은 아래 API로 연결했고, 제한된 삼각형 Draw와 기존 픽셀 preload 생성은 아래에 연결했다.
 
 사용자 구성 요소를 실제 ARM64 `Windows/Build/MtkMaliUmd.dll`로 링크했다.

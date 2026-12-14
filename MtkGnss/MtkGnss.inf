@@ -1,17 +1,23 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+; The package holds two stock files that are not in the repository:
+; libmnl.so (the MNL engine) and MNL_Config.xml. stage-gnss-package.py
+; checks their SHA-256 and places them next to MtkGnss.dll; the driver loads
+; them from its own directory. The engine's writable directory (the stock
+; /data/vendor/gps) is the framework's driver data directory for this driver
+; (WdfDriverRetrieveDriverDataDirectoryString), so the INF creates none.
 [Version]
 Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=11/11/2026,0.1.0.0
+DriverVer=12/12/2026,0.2.0.0
 CatalogFile=MtkGnss.cat
 PnpLockdown=1
 [Manufacturer]
 %Provider%=Models,NTarm64.10.0...26100
 [Models.NTarm64.10.0...26100]
-; Child PDO ID must be supplied by the real conninfra/receiver bus owner.
-; Deliberately no Root device and no fabricated ACPI-ready flag.
+; GNSS PDO of the MtkConn radio bus (functions 2 and 6).
 %Description%=Install,MTK\MT6789_GNSS
 [DestinationDirs]
 DriverCopy=13
@@ -19,8 +25,12 @@ DriverCopy=13
 1=%Disk%,,,
 [SourceDisksFiles]
 MtkGnss.dll=1
+libmnl.so=1
+MNL_Config.xml=1
 [DriverCopy]
 MtkGnss.dll
+libmnl.so
+MNL_Config.xml
 [Install.NT]
 Include=WUDFRD.inf
 Needs=WUDFRD.NT
@@ -28,19 +38,26 @@ CopyFiles=DriverCopy
 [Install.NT.HW]
 Include=WUDFRD.inf
 Needs=WUDFRD.NT.HW
-AddReg=DeviceSecurity
+AddReg=DeviceSecurity,DiagKey
 [DeviceSecurity]
 HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)"
+[DiagKey]
+; Device Parameters\MtkGnss: the driver's flushed diagnostic record.
+HKR,MtkGnss,,0x00000010
 [Install.NT.Services]
 Include=WUDFRD.inf
 Needs=WUDFRD.NT.Services
 [Install.NT.Wdf]
 UmdfService=MtkGnss,Umdf
 UmdfServiceOrder=MtkGnss
+; The engine runs in this driver's host process; no other driver shares it,
+; and failing the device after an engine that did not stop restarts the
+; device in a new process.
+UmdfHostProcessSharing=ProcessSharingDisabled
 [Umdf]
 UmdfLibraryVersion=2.33
 ServiceBinary=%13%\MtkGnss.dll
 [Strings]
-Provider="T70Pro Port Project"
+Provider="MT6789 Port Project"
 Description="MT6789 GNSS location adapter"
-Disk="T70Pro ARM64 GNSS driver"
+Disk="MT6789 ARM64 GNSS driver"

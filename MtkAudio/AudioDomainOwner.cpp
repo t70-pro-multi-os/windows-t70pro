@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AudioDomainOwner.h"
 static volatile LONG Claimed;
-NTSTATUS T70AudioDomainAcquire(T70_AUDIO_DOMAIN_OWNER *O,PDEVICE_OBJECT D,PDEVICE_OBJECT P){
+NTSTATUS MtkAudioDomainAcquire(MTK_AUDIO_DOMAIN_OWNER *O,PDEVICE_OBJECT D,PDEVICE_OBJECT P){
  if(!O||!D||!P||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->Held||O->Device||O->Pdo)return STATUS_INVALID_DEVICE_STATE;
  PDEVICE_OBJECT Actual=nullptr;NTSTATUS S=PcGetPhysicalDeviceObject(D,&Actual);
@@ -11,7 +11,7 @@ NTSTATUS T70AudioDomainAcquire(T70_AUDIO_DOMAIN_OWNER *O,PDEVICE_OBJECT D,PDEVIC
  ObReferenceObject(D);ObReferenceObject(P);O->Device=D;O->Pdo=P;O->Held=true;
  return STATUS_SUCCESS;
 }
-NTSTATUS T70AudioDomainRelease(T70_AUDIO_DOMAIN_OWNER *O){
+NTSTATUS MtkAudioDomainRelease(MTK_AUDIO_DOMAIN_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Held)return (!O->Device&&!O->Pdo)?STATUS_SUCCESS:STATUS_INVALID_DEVICE_STATE;
  if(!O->Device||!O->Pdo)return STATUS_INVALID_DEVICE_STATE;

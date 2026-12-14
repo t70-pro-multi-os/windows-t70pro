@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "PortClsOwner.h"
 #include "AudioCyclicStart.h"
+#include "AudioHardware.h"
 
-static T70_PORTCLS_OWNER DriverOwner;
-static T70_AUDIO_CYCLIC_DEVICE *DeviceState(PDEVICE_OBJECT D){
+static MTK_PORTCLS_OWNER DriverOwner;
+static MTK_AUDIO_CYCLIC_DEVICE *DeviceState(PDEVICE_OBJECT D){
  if(!D||!D->DeviceExtension)return nullptr;
- return (T70_AUDIO_CYCLIC_DEVICE *)((unsigned char *)D->DeviceExtension+PORT_CLASS_DEVICE_EXTENSION_SIZE);
+ return (MTK_AUDIO_CYCLIC_DEVICE *)((unsigned char *)D->DeviceExtension+PORT_CLASS_DEVICE_EXTENSION_SIZE);
 }
 static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
  if(!D||!I)return STATUS_INVALID_PARAMETER;
@@ -15,7 +16,7 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
   if(Stack->MinorFunction==IRP_MN_QUERY_REMOVE_DEVICE||Stack->MinorFunction==IRP_MN_QUERY_STOP_DEVICE){
    // Only failed/unpublished starts exist today. No active playback is torn
    // down on a query; an active implementation needs cancel-remove handling.
-   NTSTATUS S=T70AudioCyclicQueryRelease(Slot);
+   NTSTATUS S=MtkAudioCyclicQueryRelease(Slot);
    if(S!=STATUS_SUCCESS){
     // This request was not passed to PortCls or marked pending. Complete it
     // synchronously, not with PcCompleteIrp (which is for pending IRPs).
@@ -23,10 +24,10 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
     IoCompleteRequest(I,IO_NO_INCREMENT);return S;
    }
   }else if(Stack->MinorFunction==IRP_MN_SURPRISE_REMOVAL){
-   (void)T70AudioCyclicSurpriseRemove(Slot);
+   (void)MtkAudioCyclicSurpriseRemove(Slot);
   }else if(Stack->MinorFunction==IRP_MN_REMOVE_DEVICE){
-   (void)T70AudioCyclicRemove(Slot);
-   if(Slot->Runtime)(void)T70AudioCyclicRetire(Slot,&Retired);
+   (void)MtkAudioCyclicRemove(Slot);
+   if(Slot->Runtime)(void)MtkAudioCyclicRetire(Slot,&Retired);
    // Final REMOVE is not vetoable. Transfer any retained runtime out of the
    // soon-to-be-deleted extension. A dedicated OS-pinned thread can finish
    // eligible CPU-only cleanup; failed hardware remains explicitly retained.
@@ -36,18 +37,27 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
  // PortCls may delete D/extension here. Only the separately retained heap
  // token is touched afterwards; a returned PENDING status is not completion.
  NTSTATUS S=PcDispatchIrp(D,I);
- if(Retired)T70AudioCyclicForwardReturned(Retired);
+ if(Retired)MtkAudioCyclicForwardReturned(Retired);
  return S;
+}
+// A resource refusal leaves a start record like every later start stage.
+static NTSTATUS Refuse(PDEVICE_OBJECT D,ULONG Location,ULONG Value){
+ PDEVICE_OBJECT P=nullptr;
+ if(PcGetPhysicalDeviceObject(D,&P)==STATUS_SUCCESS&&P)
+  MtkAudioRecordStart(P,MtkAudioStageResources,STATUS_DEVICE_DATA_ERROR,Location,Value);
+ return STATUS_DEVICE_DATA_ERROR;
 }
 static NTSTATUS StartDevice(PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
  if(!D||!I||!R||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  // The project SSDT declares exactly one AFE memory range; do not select a
  // coincidental range from another device's resources.
- if(R->NumberOfEntriesOfType(CmResourceTypeMemory)!=1)return STATUS_DEVICE_DATA_ERROR;
+ const ULONG Memory=R->NumberOfEntriesOfType(CmResourceTypeMemory);
+ if(Memory!=1)return Refuse(D,MTK_AUDIO_RESOURCE_MEMORY,Memory);
  // Require the board's line interrupt before any allocation or mapping. Raw
  // Vector describes our ACPI GSI; translated Vector/Level are OS assignments,
  // not values to compare with that GSI or a guessed processor IRQL.
- if(R->NumberOfEntriesOfType(CmResourceTypeInterrupt)!=1)return STATUS_DEVICE_DATA_ERROR;
+ const ULONG Interrupts=R->NumberOfEntriesOfType(CmResourceTypeInterrupt);
+ if(Interrupts!=1)return Refuse(D,MTK_AUDIO_RESOURCE_INTERRUPT,Interrupts);
  auto RawIrq=R->FindUntranslatedEntry(CmResourceTypeInterrupt,0);
  auto Irq=R->FindTranslatedEntry(CmResourceTypeInterrupt,0);
  if(!RawIrq||!Irq||RawIrq->Type!=CmResourceTypeInterrupt||Irq->Type!=CmResourceTypeInterrupt||
@@ -55,18 +65,18 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
     Irq->Flags!=CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE||
     RawIrq->ShareDisposition!=CmResourceShareDeviceExclusive||
     Irq->ShareDisposition!=CmResourceShareDeviceExclusive||RawIrq->u.Interrupt.Vector!=266)
-  return STATUS_DEVICE_DATA_ERROR;
- return T70AudioCyclicStart(DeviceState(D),D,I,R);
+  return Refuse(D,MTK_AUDIO_RESOURCE_INTERRUPT_SHAPE,RawIrq&&RawIrq->Type==CmResourceTypeInterrupt?RawIrq->u.Interrupt.Vector:0);
+ return MtkAudioCyclicStart(DeviceState(D),D,I,R);
 }
 static NTSTATUS AddDevice(PDRIVER_OBJECT D,PDEVICE_OBJECT Pdo){
  if(!D||!Pdo||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- return PcAddAdapterDevice(D,Pdo,StartDevice,2,PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(T70_AUDIO_CYCLIC_DEVICE));
+ return PcAddAdapterDevice(D,Pdo,StartDevice,4,PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));
 }
 static void Unload(PDRIVER_OBJECT D){
- if(D==DriverOwner.Driver)(void)T70PortClsFinishUnload(&DriverOwner);
+ if(D==DriverOwner.Driver)(void)MtkPortClsFinishUnload(&DriverOwner);
 }
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT D,PUNICODE_STRING R){
- NTSTATUS S=T70PortClsInitialize(&DriverOwner,D,R,AddDevice,Unload);
+ NTSTATUS S=MtkPortClsInitialize(&DriverOwner,D,R,AddDevice,Unload);
  if(S==STATUS_SUCCESS)D->MajorFunction[IRP_MJ_PNP]=DispatchPnp;
  return S;
 }

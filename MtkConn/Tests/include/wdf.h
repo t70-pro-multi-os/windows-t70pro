@@ -27,6 +27,7 @@ typedef struct {
 
 typedef enum { WdfPowerDeviceD0, WdfPowerDeviceD3, WdfPowerDeviceD3Final,
                WdfPowerDevicePrepareForHibernation } WDF_POWER_DEVICE_STATE;
+typedef void *WDFWORKITEM;
 typedef NTSTATUS EVT_WDF_DRIVER_DEVICE_ADD(WDFDRIVER, PWDFDEVICE_INIT);
 typedef VOID EVT_WDF_DRIVER_UNLOAD(WDFDRIVER);
 typedef NTSTATUS EVT_WDF_DEVICE_PREPARE_HARDWARE(WDFDEVICE, WDFCMRESLIST, WDFCMRESLIST);
@@ -56,6 +57,7 @@ typedef struct {
     unsigned ExecutionLevel, SynchronizationScope;
     size_t ContextSize;
     WDFOBJECT ParentObject;
+    VOID (*EvtCleanupCallback)(WDFOBJECT);
 } WDF_OBJECT_ATTRIBUTES;
 typedef struct {
     INTERFACE *Interface;
@@ -97,11 +99,11 @@ typedef LONG KPRIORITY;
 #define WdfDeviceFailedNoRestart 1
 #define FILE_SHARE_WRITE 2U
 #define STATUS_DEVICE_REMOVED ((NTSTATUS)0xc00002b6)
-#define STATUS_NOT_SUPPORTED ((NTSTATUS)0xc00000bb)
 #define IRP_MJ_PNP 0x1b
 #define IRP_MN_QUERY_DEVICE_RELATIONS 7
 #define DPFLTR_IHVDRIVER_ID 77
 #define DPFLTR_ERROR_LEVEL 0
+#define DPFLTR_INFO_LEVEL 3
 #define IoGetCurrentIrpStackLocation(Irp) (&(Irp)->Current)
 #define IoSkipCurrentIrpStackLocation(Irp) (++(Irp)->Skipped)
 #define FIELD_OFFSET(Type, Field) offsetof(Type, Field)
@@ -122,7 +124,7 @@ NTSTATUS WdfIoTargetOpen(WDFIOTARGET, WDF_IO_TARGET_OPEN_PARAMS *);
 NTSTATUS WdfIoTargetQueryForInterface(WDFIOTARGET, const GUID *, INTERFACE *, USHORT, USHORT, void *);
 NTSTATUS WdfInterruptCreate(WDFDEVICE, WDF_INTERRUPT_CONFIG *, WDF_OBJECT_ATTRIBUTES *, WDFINTERRUPT *);
 WDFDEVICE WdfInterruptGetDevice(WDFINTERRUPT);
-VOID WdfInterruptReportInactive(WDFINTERRUPT);
+VOID WdfInterruptDisable(WDFINTERRUPT);
 PDEVICE_OBJECT WdfIoTargetWdmGetTargetPhysicalDevice(WDFIOTARGET);
 VOID WdfIoTargetClose(WDFIOTARGET);
 VOID WdfDeviceSetFailed(WDFDEVICE, ULONG);
@@ -142,6 +144,7 @@ NTSTATUS WdfDriverCreate(PDRIVER_OBJECT, PUNICODE_STRING, WDF_OBJECT_ATTRIBUTES 
                          WDF_DRIVER_CONFIG *, WDFDRIVER *);
 NTSTATUS IoGetDeviceInterfaces(const GUID *, PDEVICE_OBJECT, ULONG, PWSTR *);
 VOID IoInvalidateDeviceRelations(PDEVICE_OBJECT, DEVICE_RELATION_TYPE);
+NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT, ULONG, ULONG, HANDLE *);
 VOID ObReferenceObject(PDEVICE_OBJECT);
 VOID ObDereferenceObject(PDEVICE_OBJECT);
 VOID ExFreePool(PVOID);

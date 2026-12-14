@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVERT_MDL_OWNER_H
-#define T70_WAVERT_MDL_OWNER_H
+#ifndef MTK_WAVERT_MDL_OWNER_H
+#define MTK_WAVERT_MDL_OWNER_H
 #include <portcls.h>
 #include <stdint.h>
 /* Explicit real PortStream provider, PASSIVE_LEVEL, externally serialized and non-reentrant.
@@ -16,16 +16,16 @@
  * only after those references are actually gone. Counters cannot prove rundown.
  * No user mapping, DMA registration, PortCls AllocateAudioBuffer success,
  * hardware programming or stream readiness is supplied by this owner. */
-struct T70_WAVERT_MDL_OWNER {
+struct MTK_WAVERT_MDL_OWNER {
  IPortWaveRTStream *Port;
  PMDL Mdl;
  void *Cpu;
  ULONG Bytes;
  uint32_t Uses;
 };
-struct T70_WAVERT_MDL_VIEW {PMDL Mdl;void *Cpu;ULONG Bytes;MEMORY_CACHING_TYPE CpuCache;};
-NTSTATUS T70WaveRtMdlAcquire(T70_WAVERT_MDL_OWNER *Owner,IPortWaveRTStream *Port,ULONG Bytes);
-NTSTATUS T70WaveRtMdlBegin(T70_WAVERT_MDL_OWNER *Owner,T70_WAVERT_MDL_VIEW *View);
-NTSTATUS T70WaveRtMdlEnd(T70_WAVERT_MDL_OWNER *Owner);
-NTSTATUS T70WaveRtMdlRelease(T70_WAVERT_MDL_OWNER *Owner);
+struct MTK_WAVERT_MDL_VIEW {PMDL Mdl;void *Cpu;ULONG Bytes;MEMORY_CACHING_TYPE CpuCache;};
+NTSTATUS MtkWaveRtMdlAcquire(MTK_WAVERT_MDL_OWNER *Owner,IPortWaveRTStream *Port,ULONG Bytes);
+NTSTATUS MtkWaveRtMdlBegin(MTK_WAVERT_MDL_OWNER *Owner,MTK_WAVERT_MDL_VIEW *View);
+NTSTATUS MtkWaveRtMdlEnd(MTK_WAVERT_MDL_OWNER *Owner);
+NTSTATUS MtkWaveRtMdlRelease(MTK_WAVERT_MDL_OWNER *Owner);
 #endif

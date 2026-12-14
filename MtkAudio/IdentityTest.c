@@ -9,15 +9,15 @@ static int Read(void *C,uint16_t Register,uint16_t *Value) {
  *Value=Response;return !Fail;
 }
 int main(void){
- T70_AW_REGISTER_IO Io={&Response,Read,NULL};
+ MTK_AW_REGISTER_IO Io={&Response,Read,NULL};
  for(unsigned V=0;V<65536;V++)for(unsigned F=0;F<2;F++) {
   Response=(uint16_t)V;Fail=F;Reads=0;uint16_t Id=0xbeef;
   int Expected=!F && V==0x2113;
-  CHECK(T70Aw88261Identify(&Io,&Id)==Expected && Reads==1);
-  CHECK(Id==(Expected?T70_AW88261_CHIP_ID:0xbeef));
+  CHECK(Aw88261Identify(&Io,&Id)==Expected && Reads==1);
+  CHECK(Id==(Expected?MTK_AW88261_CHIP_ID:0xbeef));
  }
  unsigned Before=Reads;uint16_t Id=0xbeef;
- CHECK(!T70Aw88261Identify(NULL,&Id));CHECK(!T70Aw88261Identify(&Io,NULL));
- Io.Read=NULL;CHECK(!T70Aw88261Identify(&Io,&Id));CHECK(Reads==Before && Id==0xbeef);
+ CHECK(!Aw88261Identify(NULL,&Id));CHECK(!Aw88261Identify(&Io,NULL));
+ Io.Read=NULL;CHECK(!Aw88261Identify(&Io,&Id));CHECK(Reads==Before && Id==0xbeef);
  printf("AW identity: %u checks passed\n",Checks);return 0;
 }

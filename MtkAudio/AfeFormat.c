@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AfeFormat.h"
-int T70AfeDl1Format(uint32_t Rate,uint32_t Format,uint32_t Channels,
-                    T70_AFE_FORMAT *Result) {
-  T70_AFE_FORMAT R={0};
+int MtkAfeDl1Format(uint32_t Rate,uint32_t Format,uint32_t Channels,
+                    MTK_AFE_FORMAT *Result) {
+  MTK_AFE_FORMAT R={0};
   if(!Result || Channels<1 || Channels>2)return 0;
   switch(Format){
-  case T70AfeS16Le:R.SampleBytes=2;R.HdMode=0;break;
-  case T70AfeS24Le32:R.SampleBytes=4;R.HdMode=1;break;
+  case MtkAfeS16Le:R.SampleBytes=2;R.HdMode=0;break;
+  case MtkAfeS24Le32:R.SampleBytes=4;R.HdMode=1;break;
   default:return 0;
   }
   switch(Rate){

@@ -45,6 +45,21 @@ NTSTATUS ZwQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, ULONG, ULONG)
 NTSTATUS ZwReadFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, ULONG,
                     LARGE_INTEGER *, ULONG *);
 NTSTATUS ZwClose(HANDLE);
+
+/* Device registry key access for start records. */
+typedef enum { KeyValuePartialInformation = 2 } KEY_VALUE_INFORMATION_CLASS;
+typedef struct { ULONG TitleIndex, Type, DataLength; UCHAR Data[1]; } KEY_VALUE_PARTIAL_INFORMATION;
+#define REG_BINARY 3U
+#define REG_SZ 1U
+#define REG_DWORD 4U
+#define KEY_QUERY_VALUE 0x0001U
+#define KEY_SET_VALUE 0x0002U
+#define PLUGPLAY_REGKEY_DEVICE 1U
+#define STATUS_REQUEST_ABORTED ((NTSTATUS)0xc0000240)
+NTSTATUS ZwQueryValueKey(HANDLE, UNICODE_STRING *, KEY_VALUE_INFORMATION_CLASS, PVOID, ULONG, ULONG *);
+NTSTATUS ZwSetValueKey(HANDLE, UNICODE_STRING *, ULONG, ULONG, PVOID, ULONG);
+NTSTATUS ZwDeleteValueKey(HANDLE, UNICODE_STRING *);
+NTSTATUS ZwFlushKey(HANDLE);
 PVOID ExAllocatePool2(ULONGLONG, SIZE_T, ULONG);
 VOID ExFreePoolWithTag(PVOID, ULONG);
 

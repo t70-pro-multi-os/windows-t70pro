@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_DDI_H
-#define T70_MALI_DDI_H
+#ifndef MTK_MALI_DDI_H
+#define MTK_MALI_DDI_H
 #include "Wddm.h"
 #include <dispmprt.h>
 #include "Execution.h"

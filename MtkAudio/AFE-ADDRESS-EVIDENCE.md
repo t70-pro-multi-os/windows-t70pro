@@ -19,7 +19,7 @@ nonzero explicit end/high fields, so fallback offsets for other memifs are not
 used. This evidence supports the four values and their call order only. It does
 not establish that programming them while DMA runs is safe.
 
-`T70AfeDl1SetAddress` connects a revalidated prepared snapshot to an explicit
+`MtkAfeDl1SetAddress` connects a revalidated prepared snapshot to an explicit
 32-bit write callback, using exactly those relative offsets in that order. No
 physical address is invented or mapped by this component. The provider owns the
 verified AFE mapping and required access ordering/barriers. The caller must

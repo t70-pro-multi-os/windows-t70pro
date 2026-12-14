@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_RUNTIME_H
-#define T70_MALI_RUNTIME_H
+#ifndef MTK_MALI_RUNTIME_H
+#define MTK_MALI_RUNTIME_H
 #include "Worker.h"
 #include "Residency.h"
 /* Parent allocates one NEW, zeroed nonpaged object; never put this on the

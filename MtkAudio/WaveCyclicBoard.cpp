@@ -7,36 +7,36 @@ static bool Line(PCM_PARTIAL_RESOURCE_DESCRIPTOR R){return R&&R->Type==CmResourc
  R->Flags==CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE&&R->ShareDisposition==CmResourceShareDeviceExclusive;}
 static NTSTATUS Read(void *C,ULONG A,ULONG *V){
  if(!V)return STATUS_INVALID_PARAMETER;uint32_t Value=0;
- NTSTATUS S=T70AfeMappedRead32(C,A,&Value);if(S==0)*V=(ULONG)Value;return S;
+ NTSTATUS S=MtkAfeMappedRead32(C,A,&Value);if(S==0)*V=(ULONG)Value;return S;
 }
-static NTSTATUS Write(void *C,ULONG A,ULONG V){return T70AfeMappedWrite32(C,A,V);}
+static NTSTATUS Write(void *C,ULONG A,ULONG V){return MtkAfeMappedWrite32(C,A,V);}
 static NTSTATUS Ready(void *C){
- auto O=(T70_WAVECYCLIC_BOARD *)C;ULONG On=0,Enable=0,Status=0;
+ auto O=(MTK_WAVECYCLIC_BOARD *)C;ULONG On=0,Enable=0,Status=0;
  NTSTATUS S=Read(&O->Mapping.Mapping,0x3a0,&On);if(S)return S;
  S=Read(&O->Mapping.Mapping,0x3b4,&Enable);if(S)return S;
  S=Read(&O->Mapping.Mapping,0x3a4,&Status);if(S)return S;
  return ((On|(Enable&Status))&0x87ffffffu)?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
 }
-NTSTATUS T70WaveCyclicBoardClose(T70_WAVECYCLIC_BOARD *O){
+NTSTATUS MtkWaveCyclicBoardClose(MTK_WAVECYCLIC_BOARD *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  O->Started=false;NTSTATUS S=0;auto &C=O->Contract;
  // Started=false rejects new streams before removing the public KS link.
- S=T70WaveCyclicPortWithdraw(&O->Port);if(S)goto Done;
+ S=MtkWaveCyclicPortWithdraw(&O->Port);if(S)goto Done;
  if(O->BeforeIrqClose){S=Exact(O->BeforeIrqClose(O->StreamOwner));if(S)goto Done;O->BeforeIrqClose=nullptr;O->StreamOwner=nullptr;}
- if(O->Irq.Initialized){S=T70AfeIrqRecoveryClose(&O->Irq,C.DrainService,C.Context);if(S)goto Done;}
- S=T70WaveCyclicPortClose(&O->Port,C.DetachStreams,C.Context);if(S)goto Done;
+ if(O->Irq.Initialized){S=MtkAfeIrqRecoveryClose(&O->Irq,C.DrainService,C.Context);if(S)goto Done;}
+ S=MtkWaveCyclicPortClose(&O->Port,C.DetachStreams,C.Context);if(S)goto Done;
  if(O->Powered){S=C.PowerOff?Exact(C.PowerOff(C.Context,&O->Mapping.Mapping)):STATUS_SUCCESS;if(S)goto Done;O->Powered=false;}
- if(O->Lease){S=T70AfeMappingEnd(&O->Mapping);if(S)goto Done;O->Lease=false;}
- S=T70AfeMappingRelease(&O->Mapping);if(S)goto Done;
+ if(O->Lease){S=MtkAfeMappingEnd(&O->Mapping);if(S)goto Done;O->Lease=false;}
+ S=MtkAfeMappingRelease(&O->Mapping);if(S)goto Done;
  if(O->DomainHeld){S=Exact(C.ReleaseDomain(C.Context));if(S)goto Done;O->DomainHeld=false;}
  if(O->Resources){auto R=O->Resources;O->Resources=nullptr;R->Release();}
  if(O->Parent){auto P=O->Parent;O->Parent=nullptr;P->Release();}
  O->Started=false;
 Done:O->CleanupStatus=S;return S;
 }
-NTSTATUS T70WaveCyclicBoardOpen(T70_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT Device,PDEVICE_OBJECT Pdo,
+NTSTATUS MtkWaveCyclicBoardOpen(MTK_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT Device,PDEVICE_OBJECT Pdo,
  PIRP Irp,PUNKNOWN Parent,PUNKNOWN Adapter,PRESOURCELIST Resources,
- const T70_WAVECYCLIC_MINIPORT_PROVIDER &Provider,const T70_WAVECYCLIC_BOARD_CONTRACT &C){
+ const MTK_WAVECYCLIC_MINIPORT_PROVIDER &Provider,const MTK_WAVECYCLIC_BOARD_CONTRACT &C){
  if(!O||!Device||!Pdo||!Irp||!Parent||!Resources||!C.ClaimDomain||!C.ReleaseDomain||
     !C.DrainService||!C.DetachStreams||(C.PowerOn&&!C.PowerOff)||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->Attempted||O->Parent)return STATUS_INVALID_DEVICE_STATE;
@@ -54,16 +54,16 @@ NTSTATUS T70WaveCyclicBoardOpen(T70_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT Device,PD
  Group=I->u.Interrupt.Group;
  if(Group==0xffff)return STATUS_DEVICE_DATA_ERROR; // require a concrete OS group
 #endif
- T70_AFE_INTERRUPT_RESOURCE R={Pdo,266,I->u.Interrupt.Vector,(unsigned char)I->u.Interrupt.Level,Group,I->u.Interrupt.Affinity};
+ MTK_AFE_INTERRUPT_RESOURCE R={Pdo,266,I->u.Interrupt.Vector,(unsigned char)I->u.Interrupt.Level,Group,I->u.Interrupt.Affinity};
  O->Attempted=true;O->Contract=C;Parent->AddRef();O->Parent=Parent;Resources->AddRef();O->Resources=Resources;
  NTSTATUS S=Exact(C.ClaimDomain(C.Context));
  IPortWaveCyclic *Port=nullptr;
  if(S)goto Failed;O->DomainHeld=true;
  if(C.AccessReady){S=Exact(C.AccessReady(C.Context));if(S)goto Failed;}
- S=T70AfeMappingAcquire(&O->Mapping,(uint64_t)M->u.Memory.Start.QuadPart,M->u.Memory.Length);if(S)goto Failed;
- S=T70AfeMappingBegin(&O->Mapping);if(S)goto Failed;O->Lease=true;
+ S=MtkAfeMappingAcquire(&O->Mapping,(uint64_t)M->u.Memory.Start.QuadPart,M->u.Memory.Length);if(S)goto Failed;
+ S=MtkAfeMappingBegin(&O->Mapping);if(S)goto Failed;O->Lease=true;
  if(C.PowerOn){O->Powered=true;S=Exact(C.PowerOn(C.Context,&O->Mapping.Mapping));if(S)goto Failed;}
- S=T70WaveCyclicPortOpen(&O->Port,Device,Irp,Parent,Adapter,Resources,Provider,C.DetachStreams,C.Context);
+ S=MtkWaveCyclicPortOpen(&O->Port,Device,Irp,Parent,Adapter,Resources,Provider,C.DetachStreams,C.Context);
  if(S&&O->Port.Miniport&&O->Port.CleanupStatus!=0){
   O->StartStatus=S;O->CleanupStatus=O->Port.CleanupStatus;return S;
  }
@@ -73,13 +73,14 @@ NTSTATUS T70WaveCyclicBoardOpen(T70_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT Device,PD
   S=Exact(O->Port.Port->QueryInterface(Id,(void **)&Port));
  }
  if(S)goto Failed;if(!Port){S=STATUS_DEVICE_DATA_ERROR;goto Failed;}
- S=T70AfeIrqRecoveryInit(&O->Irq,Parent,Device);if(S)goto Failed;
+ S=MtkAfeIrqRecoveryInit(&O->Irq,Parent,Device);if(S)goto Failed;
  {
-  T70_AFE_DL1_INTERRUPT H={};H.IoContext=&O->Mapping.Mapping;H.Read32=Read;H.Write32=Write;H.DomainExclusive=true;
-  S=T70AfeIrqRecoveryConnect(&O->Irq,Port,R,H,Ready,O);
+  MTK_AFE_DL1_INTERRUPT H={};H.IoContext=&O->Mapping.Mapping;H.Read32=Read;H.Write32=Write;H.DomainExclusive=true;
+  H.AccessClosed=&O->Mapping.Mapping.AccessClosed;
+  S=MtkAfeIrqRecoveryConnect(&O->Irq,Port,R,H,Ready,O);
  }
  if(S)goto Failed;
  Port->Release();O->Started=true;O->StartStatus=STATUS_SUCCESS;return STATUS_SUCCESS;
 Failed:
- if(Port)Port->Release();O->StartStatus=S;T70WaveCyclicBoardClose(O);return S;
+ if(Port)Port->Release();O->StartStatus=S;MtkWaveCyclicBoardClose(O);return S;
 }

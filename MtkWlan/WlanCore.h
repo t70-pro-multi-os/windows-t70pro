@@ -1,0 +1,292 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#ifndef MTK_WLAN_CORE_H
+#define MTK_WLAN_CORE_H
+
+/*
+ * Portable MT6789 (gen4m SOC2_1X1, CONNAC) station core: WFDMA rings,
+ * firmware download, MCU commands and events, and the station MLME (scan,
+ * open/external authentication, association, keys, data). No OS types; the
+ * Windows front end (WiFiCx/NetAdapterCx) supplies the platform and
+ * receives the events. Host tests drive the same code with a CONN model.
+ *
+ * Concurrency: the caller serializes every call on one core with one lock.
+ * MtkWlanCoreStart and MtkWlanCoreStop run at PASSIVE_LEVEL with the data
+ * path and interrupt delivery stopped; they may stall (bounded) and call
+ * EmiWrite. Every other call is non-blocking and may run at DISPATCH_LEVEL;
+ * firmware commands complete later from MtkWlanCoreService or time out in
+ * MtkWlanCoreTick. Events are delivered synchronously from inside the call
+ * that caused them, with the caller's lock held: an event handler must not
+ * call back into the core. Pointers passed to an event are valid only
+ * during that event.
+ */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    MtkWlanOk = 0,
+    MtkWlanPending,
+    MtkWlanInvalid,
+    MtkWlanBusy,
+    MtkWlanNoResources,
+    MtkWlanTimeout,
+    MtkWlanDeviceError,
+    MtkWlanFirmwareError,
+    MtkWlanUnsupported,
+    MtkWlanNotReady,
+    MtkWlanRemoved
+} MTK_WLAN_STATUS;
+
+/* ---- Lower edge ---------------------------------------------------------- */
+
+typedef struct {
+    void *Context;
+    /* Byte offsets in the 1 MiB CONN aperture (stock "bus" addresses). */
+    uint32_t (*Read32)(void *Context, uint32_t Offset);
+    void (*Write32)(void *Context, uint32_t Offset, uint32_t Value);
+    /* Orders earlier stores to DMA memory before the next register write,
+     * and an earlier register read before later DMA memory reads. */
+    void (*Barrier)(void *Context);
+    /* Start/Stop only. */
+    void (*StallUs)(void *Context, uint32_t Microseconds);
+    uint64_t (*NowUs)(void *Context);
+    /* Start only: Wi-Fi RAM regions routed to the consys EMI. */
+    MTK_WLAN_STATUS (*EmiWrite)(void *Context, uint32_t Offset, const void *Data, uint32_t Bytes);
+    /* Ask the CONN owner to deliver (or stop delivering) WFDMA interrupts. */
+    MTK_WLAN_STATUS (*SetInterrupt)(void *Context, bool Enable);
+    /* The lease's EMI window [EmiOffset, EmiOffset + EmiBytes) (consys EMI
+     * offsets as in the firmware's region addresses). Start checks every
+     * EMI-routed region against it before the first EmiWrite; an empty
+     * window rejects any image that routes a region to EMI. */
+    uint32_t EmiOffset;
+    uint32_t EmiBytes;
+} MTK_WLAN_PLATFORM;
+
+/* One device-visible region of MtkWlanCoreDmaBytes() bytes, below 4 GiB,
+ * mapped non-cached (the CONN masters are not cache coherent). */
+typedef struct {
+    volatile uint8_t *Va;
+    uint64_t Bus;
+    uint32_t Bytes;
+} MTK_WLAN_DMA_REGION;
+
+/* ---- Upper edge ---------------------------------------------------------- */
+
+#define MTK_WLAN_ETH_ALEN 6U
+#define MTK_WLAN_MAX_SSID 32U
+#define MTK_WLAN_MAX_SCAN_SSIDS 4U
+#define MTK_WLAN_MAX_CHANNELS 64U
+#define MTK_WLAN_MAX_KEY_BYTES 32U
+/* Largest 802.3 frame (DA, SA, type, payload) the core transmits. */
+#define MTK_WLAN_MAX_ETH_FRAME 1514U
+
+typedef enum { MtkWlanBand2G = 0, MtkWlanBand5G = 1 } MTK_WLAN_BAND;
+
+typedef struct {
+    uint8_t Band;       /* MTK_WLAN_BAND */
+    uint8_t Number;     /* IEEE channel number */
+} MTK_WLAN_CHANNEL;
+
+typedef struct {
+    uint8_t PermanentAddress[MTK_WLAN_ETH_ALEN]; /* firmware-reported, may be zero */
+    uint32_t FirmwareVersion;
+    char FirmwareBuild[16];
+    uint8_t Bands;              /* bit (1 << MTK_WLAN_BAND) */
+    uint8_t SpatialStreams;
+    bool Ht, Vht, Sae, ManagementFrameProtection, Gcmp;
+    uint8_t MaxScanSsids;
+    uint16_t MaxScanIeBytes;
+    uint16_t ChannelCount;
+    MTK_WLAN_CHANNEL Channels[MTK_WLAN_MAX_CHANNELS];
+} MTK_WLAN_CAPABILITIES;
+
+typedef struct {
+    uint8_t Length;
+    uint8_t Bytes[MTK_WLAN_MAX_SSID];
+} MTK_WLAN_SSID;
+
+typedef struct {
+    uint8_t SsidCount;                      /* 0: wildcard probe only */
+    MTK_WLAN_SSID Ssids[MTK_WLAN_MAX_SCAN_SSIDS];
+    uint16_t ChannelCount;                  /* 0: every supported channel */
+    MTK_WLAN_CHANNEL Channels[MTK_WLAN_MAX_CHANNELS];
+    bool Passive;
+    uint16_t DwellMs;                       /* 0: firmware default */
+    uint8_t Bssid[MTK_WLAN_ETH_ALEN];       /* ff:ff:ff:ff:ff:ff for any */
+    const uint8_t *ExtraIes;                /* appended to probe requests */
+    uint16_t ExtraIeBytes;
+} MTK_WLAN_SCAN_REQUEST;
+
+typedef struct {
+    uint8_t Bssid[MTK_WLAN_ETH_ALEN];
+    MTK_WLAN_CHANNEL Channel;
+    int8_t RssiDbm;
+    bool ProbeResponse;                     /* false: beacon */
+    uint64_t Timestamp;
+    uint16_t BeaconInterval, Capability;
+    const uint8_t *Ies;                     /* information elements only */
+    uint16_t IeBytes;
+    const uint8_t *Frame;                   /* whole 802.11 management frame */
+    uint16_t FrameBytes;
+} MTK_WLAN_BSS_REPORT;
+
+/* IEEE 802.11 authentication algorithm numbers. */
+#define MTK_WLAN_AUTH_OPEN 0U
+#define MTK_WLAN_AUTH_SAE 3U
+/* IEEE 802.11 cipher/AKM suite selectors (OUI 00-0F-AC). */
+#define MTK_WLAN_SUITE(Type) (0x000fac00UL | (uint32_t)(Type))
+#define MTK_WLAN_CIPHER_NONE 0UL
+#define MTK_WLAN_CIPHER_TKIP MTK_WLAN_SUITE(2)
+#define MTK_WLAN_CIPHER_CCMP MTK_WLAN_SUITE(4)
+#define MTK_WLAN_CIPHER_BIP_CMAC MTK_WLAN_SUITE(6)
+#define MTK_WLAN_CIPHER_GCMP MTK_WLAN_SUITE(8)
+#define MTK_WLAN_AKM_PSK MTK_WLAN_SUITE(2)
+#define MTK_WLAN_AKM_SAE MTK_WLAN_SUITE(8)
+
+typedef struct {
+    uint8_t Bssid[MTK_WLAN_ETH_ALEN];
+    MTK_WLAN_CHANNEL Channel;
+    MTK_WLAN_SSID Ssid;
+    uint16_t BeaconInterval, Capability;
+    const uint8_t *BssIes;                  /* IEs of the selected beacon/probe response */
+    uint16_t BssIeBytes;
+    uint16_t AuthAlgorithm;                 /* OPEN: core authenticates; SAE: external */
+    uint32_t PairwiseCipher, GroupCipher, GroupManagementCipher, Akm;
+    bool ManagementFrameProtection;
+    const uint8_t *AssocIes;                /* RSN/RSNXE/extended capabilities/vendor IEs */
+    uint16_t AssocIeBytes;
+    uint16_t ListenInterval;
+} MTK_WLAN_CONNECT_REQUEST;
+
+typedef enum {
+    MtkWlanPhaseNone = 0,
+    MtkWlanPhaseJoin,           /* BSS/STA records, channel grant */
+    MtkWlanPhaseAuthentication,
+    MtkWlanPhaseAssociation
+} MTK_WLAN_PHASE;
+
+typedef struct {
+    MTK_WLAN_STATUS Status;
+    MTK_WLAN_PHASE FailedPhase;
+    uint16_t StatusCode;                    /* 802.11 status from the peer, if any */
+    uint16_t AssociationId;
+    uint8_t Bssid[MTK_WLAN_ETH_ALEN];
+    const uint8_t *RequestFrame;            /* association request as sent */
+    uint16_t RequestBytes;
+    const uint8_t *ResponseFrame;           /* association response as received */
+    uint16_t ResponseBytes;
+} MTK_WLAN_ASSOC_RESULT;
+
+typedef enum { MtkWlanKeyPairwise = 0, MtkWlanKeyGroup, MtkWlanKeyIgtk } MTK_WLAN_KEY_TYPE;
+
+typedef struct {
+    MTK_WLAN_KEY_TYPE Type;
+    uint8_t Index;                          /* 0-3 group, 4-5 IGTK, 0 pairwise */
+    uint32_t Cipher;
+    uint8_t Peer[MTK_WLAN_ETH_ALEN];
+    uint8_t KeyBytes;
+    uint8_t Key[MTK_WLAN_MAX_KEY_BYTES];
+    uint64_t ReceiveSequence;
+} MTK_WLAN_KEY;
+
+typedef enum {
+    MtkWlanPowerActive = 0,     /* CAM */
+    MtkWlanPowerSaveFast,       /* fast PSP */
+    MtkWlanPowerSaveMax         /* max PSP */
+} MTK_WLAN_POWER_MODE;
+
+/* Receive flags. */
+#define MTK_WLAN_RX_EAPOL 0x1U          /* ethertype 0x888e */
+#define MTK_WLAN_RX_UNPROTECTED 0x2U    /* arrived without encryption */
+/* Transmit flags. */
+#define MTK_WLAN_TX_EXEMPT 0x1U         /* send before keys (EAPOL), unencrypted */
+
+typedef struct {
+    void *Context;
+    void (*BssReport)(void *Context, const MTK_WLAN_BSS_REPORT *Report);
+    void (*ScanComplete)(void *Context, MTK_WLAN_STATUS Status);
+    /* Authentication frames while external (SAE) authentication runs. */
+    void (*AuthenticationReceived)(void *Context, const uint8_t *Frame, uint16_t Bytes);
+    void (*AssociationComplete)(void *Context, const MTK_WLAN_ASSOC_RESULT *Result);
+    void (*Disconnected)(void *Context, uint16_t ReasonCode, bool Local);
+    /* 802.3 frame: destination, source, ethertype, payload. */
+    void (*Receive)(void *Context, const uint8_t *Frame, uint32_t Bytes, uint32_t Flags);
+    void (*TransmitComplete)(void *Context, uint32_t Cookie, MTK_WLAN_STATUS Status);
+    void (*LinkQuality)(void *Context, int8_t RssiDbm, uint32_t TxRateKbps);
+    /* Firmware or bus failure; the front end stops and may restart the core.
+     * Stage is an MTK_WLAN_STAGE value for the diagnostic record. */
+    void (*Fault)(void *Context, MTK_WLAN_STATUS Status, uint32_t Stage, uint32_t Detail);
+} MTK_WLAN_EVENTS;
+
+/* Start stages, also used by the diagnostic record and Fault. */
+typedef enum {
+    MtkWlanStageNone = 0,
+    MtkWlanStageDriverOwn,
+    MtkWlanStageDmaInit,
+    MtkWlanStageFirmwarePlan,
+    MtkWlanStageFirmwareDownload,
+    MtkWlanStageFirmwareStart,
+    MtkWlanStageFirmwareReady,
+    MtkWlanStageCapability,
+    MtkWlanStageConfiguration,
+    MtkWlanStageRunning,
+    MtkWlanStageStop,
+    MtkWlanStageCount
+} MTK_WLAN_STAGE;
+
+typedef struct MTK_WLAN_CORE MTK_WLAN_CORE;
+
+/* Caller allocates MtkWlanCoreBytes() zeroed, 8-byte aligned bytes. */
+size_t MtkWlanCoreBytes(void);
+uint32_t MtkWlanCoreDmaBytes(void);
+
+MTK_WLAN_STATUS MtkWlanCoreInit(MTK_WLAN_CORE *Core, const MTK_WLAN_PLATFORM *Platform,
+                                const MTK_WLAN_EVENTS *Events, const MTK_WLAN_DMA_REGION *Dma);
+/* Driver own, WFDMA, firmware download (Adie selects the image the caller
+ * passes: 0x6631 -> WIFI_RAM_CODE_soc2_2_1d_1.bin, 0x6635 -> ..._1e_1.bin),
+ * firmware ready, NIC capability and the default configuration. On failure
+ * the core is stopped and *Stage names the failed step. */
+MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
+                                 const uint8_t *RamImage, size_t RamBytes,
+                                 MTK_WLAN_CAPABILITIES *Capabilities, uint32_t *Stage);
+/* Stops WFDMA, masks interrupts and returns firmware own. Idempotent;
+ * safe after a failed Start and from the CONN revoke callback. */
+MTK_WLAN_STATUS MtkWlanCoreStop(MTK_WLAN_CORE *Core);
+/* Caller serializes this query with start and stop. */
+bool MtkWlanCoreDmaQuiesced(const MTK_WLAN_CORE *Core);
+/* Interrupt status bits already acknowledged by the CONN owner. */
+MTK_WLAN_STATUS MtkWlanCoreService(MTK_WLAN_CORE *Core, uint32_t InterruptStatus);
+/* Call about every 100 ms while started: command, scan and join timeouts. */
+void MtkWlanCoreTick(MTK_WLAN_CORE *Core);
+
+MTK_WLAN_STATUS MtkWlanSetAddress(MTK_WLAN_CORE *Core, const uint8_t Address[MTK_WLAN_ETH_ALEN]);
+MTK_WLAN_STATUS MtkWlanSetRadio(MTK_WLAN_CORE *Core, bool On);
+MTK_WLAN_STATUS MtkWlanSetPowerMode(MTK_WLAN_CORE *Core, MTK_WLAN_POWER_MODE Mode);
+/* Two-letter ISO 3166 code ("00" world) for the firmware channel plan. */
+MTK_WLAN_STATUS MtkWlanSetCountry(MTK_WLAN_CORE *Core, const char Code[2]);
+
+MTK_WLAN_STATUS MtkWlanScan(MTK_WLAN_CORE *Core, const MTK_WLAN_SCAN_REQUEST *Request);
+MTK_WLAN_STATUS MtkWlanScanAbort(MTK_WLAN_CORE *Core);
+
+/* OPEN: completes with AssociationComplete. SAE: after the join phase the
+ * core waits; the front end sends SAE frames with MtkWlanSendAuthentication
+ * and, once SAE succeeded, calls MtkWlanAssociate. */
+MTK_WLAN_STATUS MtkWlanConnect(MTK_WLAN_CORE *Core, const MTK_WLAN_CONNECT_REQUEST *Request);
+MTK_WLAN_STATUS MtkWlanSendAuthentication(MTK_WLAN_CORE *Core, uint16_t Algorithm,
+                                          uint16_t Transaction, uint16_t StatusCode,
+                                          const uint8_t *Body, uint16_t BodyBytes);
+MTK_WLAN_STATUS MtkWlanAssociate(MTK_WLAN_CORE *Core);
+MTK_WLAN_STATUS MtkWlanDisconnect(MTK_WLAN_CORE *Core, uint16_t ReasonCode);
+
+MTK_WLAN_STATUS MtkWlanSetKey(MTK_WLAN_CORE *Core, const MTK_WLAN_KEY *Key);
+MTK_WLAN_STATUS MtkWlanDeleteKey(MTK_WLAN_CORE *Core, MTK_WLAN_KEY_TYPE Type, uint8_t Index,
+                                 const uint8_t Peer[MTK_WLAN_ETH_ALEN]);
+/* Data frames other than exempt ones flow only while the port is open. */
+MTK_WLAN_STATUS MtkWlanSetPortOpen(MTK_WLAN_CORE *Core, bool Open);
+
+/* Copies the frame into a TX buffer. MtkWlanBusy when no slot is free. */
+MTK_WLAN_STATUS MtkWlanTransmit(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t Bytes,
+                                uint32_t Flags, uint32_t Cookie);
+uint32_t MtkWlanTransmitSlots(const MTK_WLAN_CORE *Core);
+
+#endif

@@ -16,7 +16,7 @@ static uint8_t Crc(const uint8_t *P,size_t N) {
   }
   return C;
 }
-int T70AwAcfValidate(const void *Buffer,size_t Bytes,uint32_t *Count) {
+int AwAcfValidate(const void *Buffer,size_t Bytes,uint32_t *Count) {
   const uint8_t *B=Buffer;
   size_t Cursor; uint32_t N;
   if(!B || !Count || Bytes<80 || U32(B)!=0x0a15f908 ||
@@ -43,14 +43,14 @@ int T70AwAcfValidate(const void *Buffer,size_t Bytes,uint32_t *Count) {
   if(Cursor!=Bytes) return 0;
   *Count=N;return 1;
 }
-int T70AwAcfFind(const void *Buffer,size_t Bytes,uint16_t DeviceIndex,
-                uint16_t Profile,uint32_t Type,T70_AW_SECTION *Section) {
+int AwAcfFind(const void *Buffer,size_t Bytes,uint16_t DeviceIndex,
+                uint16_t Profile,uint32_t Type,MTK_AW_SECTION *Section) {
   uint32_t N; const uint8_t *B=Buffer;
-  if(!Section || !T70AwAcfValidate(Buffer,Bytes,&N)) return 0;
+  if(!Section || !AwAcfValidate(Buffer,Bytes,&N)) return 0;
   for(uint32_t I=0;I<N;I++) {
     const uint8_t *D=B+80+(size_t)I*64;
     if(U16(D+20)==DeviceIndex && U16(D+26)==Profile && U32(D+28)==Type) {
-      T70_AW_SECTION S={DeviceIndex,Profile,Type,B+U32(D+36),U32(D+32)};
+      MTK_AW_SECTION S={DeviceIndex,Profile,Type,B+U32(D+36),U32(D+32)};
       *Section=S;return 1;
     }
   }

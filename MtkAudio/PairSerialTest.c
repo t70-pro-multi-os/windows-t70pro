@@ -11,11 +11,11 @@ static void Repair(uint8_t *B,unsigned D){uint32_t O=U32(B+D+36),N=U32(B+D+32),S
  for(unsigned I=4;I<N;I++)Sum+=B[O+I];Put32(B+O,Sum);
  for(unsigned I=0;I<N;I++){Crc^=B[O+I];for(unsigned J=0;J<8;J++)Crc=(uint8_t)((Crc>>1)^((Crc&1)?0x8c:0));}B[D+40]=Crc;
 }
-static void Fail(const void *B,size_t N,unsigned Profile){T70_AW_PAIR_SERIAL S,Old;memset(&S,0xa5,sizeof S);Old=S;
- C(!T70AwPairSerialObserve(B,N,0x11e01000,0x34,0x35,Profile,&S));C(!memcmp(&S,&Old,sizeof S));}
-int main(int Argc,char **Argv){uint8_t B[3857],Copy[3857];T70_AW_PAIR_SERIAL S;
+static void Fail(const void *B,size_t N,unsigned Profile){MTK_AW_PAIR_SERIAL S,Old;memset(&S,0xa5,sizeof S);Old=S;
+ C(!AwPairSerialObserve(B,N,0x11e01000,0x34,0x35,Profile,&S));C(!memcmp(&S,&Old,sizeof S));}
+int main(int Argc,char **Argv){uint8_t B[3857],Copy[3857];MTK_AW_PAIR_SERIAL S;
  C(Argc==2);FILE *F=fopen(Argv[1],"rb");C(F);size_t N=fread(B,1,sizeof B,F);C(!ferror(F));fclose(F);C(N==3856);
- for(unsigned P=0;P<=10;P+=10){C(T70AwPairSerialObserve(B,N,0x11e01000,0x34,0x35,P,&S));C(S.Profile==P);
+ for(unsigned P=0;P<=10;P+=10){C(AwPairSerialObserve(B,N,0x11e01000,0x34,0x35,P,&S));C(S.Profile==P);
   for(unsigned Ch=0;Ch<2;Ch++)C(S.Channel[Ch].InputChannel==Ch+1&&S.Channel[Ch].TxChannel==Ch&&S.Channel[Ch].DataBits==32&&S.Channel[Ch].ModeCode==0&&S.Channel[Ch].Reg13==0x2102);
   for(size_t I=0;I<N;I++)Fail(B,I,P);
  }
@@ -30,10 +30,10 @@ int main(int Argc,char **Argv){uint8_t B[3857],Copy[3857];T70_AW_PAIR_SERIAL S;
   memcpy(Copy,B,N);Copy[O+32]=3;Repair(Copy,D);Fail(Copy,N,P);
  }
  C(Selected==4);Fail(NULL,N,0);Fail(B,N,1);
- C(!T70AwPairSerialObserve(B,N,0,0x34,0x35,0,&S));C(!T70AwPairSerialObserve(B,N,0x11e01000,0x35,0x34,0,&S));
- C(!T70AwPairSerialObserve(B,N,0x11e01000,0x34,0x35,0,NULL));
- memcpy(Copy,B,N);C(!T70AwPairSerialObserve(Copy,N,0x11e01000,0x34,0x35,0,(void *)Copy));C(!memcmp(Copy,B,N));
- C(!T70AwPairSerialObserve(B,SIZE_MAX,0x11e01000,0x34,0x35,0,&S));
- C(T70AwPairSerialObserve(Copy,N,0x11e01000,0x34,0x35,0,&S));T70_AW_PAIR_SERIAL Old=S;memset(Copy,0,sizeof Copy);C(!memcmp(&S,&Old,sizeof S));
+ C(!AwPairSerialObserve(B,N,0,0x34,0x35,0,&S));C(!AwPairSerialObserve(B,N,0x11e01000,0x35,0x34,0,&S));
+ C(!AwPairSerialObserve(B,N,0x11e01000,0x34,0x35,0,NULL));
+ memcpy(Copy,B,N);C(!AwPairSerialObserve(Copy,N,0x11e01000,0x34,0x35,0,(void *)Copy));C(!memcmp(Copy,B,N));
+ C(!AwPairSerialObserve(B,SIZE_MAX,0x11e01000,0x34,0x35,0,&S));
+ C(AwPairSerialObserve(Copy,N,0x11e01000,0x34,0x35,0,&S));MTK_AW_PAIR_SERIAL Old=S;memset(Copy,0,sizeof Copy);C(!memcmp(&S,&Old,sizeof S));
  printf("PairSerial: %u checks; copied configuration only\n",Checks);return 0;
 }

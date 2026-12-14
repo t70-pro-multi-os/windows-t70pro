@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/26/2026,0.2.0.0
+DriverVer=12/12/2026,0.3.0.0
 CatalogFile=MtkMaliSoc.cat
 PnpLockdown=1
 [Manufacturer]
@@ -30,6 +30,6 @@ StartType=3
 ErrorControl=1
 ServiceBinary=%13%\MtkMaliBoard.sys
 [Strings]
-Provider="T70Pro Port Project"
-Description="MT6789 shared MFG resource owner (experimental)"
-Disk="T70Pro ARM64 MFG resource owner"
+Provider="MT6789 Port Project"
+Description="MT6789 MFG resource owner (experimental)"
+Disk="MT6789 ARM64 MFG resource owner"

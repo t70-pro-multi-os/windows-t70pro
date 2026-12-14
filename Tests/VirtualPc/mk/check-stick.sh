@@ -33,7 +33,7 @@ print('ISO files', len(a), 'missing', missing[:5], 'size differs', size[:5], 'co
 bcd = open(b['efi/microsoft/boot/bcd'], 'rb').read(); hv = m.Hive(bcd); g = m.bcd_default(hv)
 v = hv.value(f'Objects\\{g}\\Elements\\16000049', 'Element')
 print('BCD default', g, 'testsigning', v and v['data'].hex())
-print(subprocess.run(['wimlib-imagex', 'dir', b['sources/boot.wim'], '2', '--path=/T70'], capture_output=True, text=True).stdout.count('\n'), 'entries under \\T70 in boot.wim image 2')
+print(subprocess.run(['wimlib-imagex', 'dir', b['sources/boot.wim'], '2', '--path=/WOA'], capture_output=True, text=True).stdout.count('\n'), 'entries under \\WOA in boot.wim image 2')
 print(subprocess.run(['wimlib-imagex', 'dir', b['sources/boot.wim'], '2', '--path=/Windows/System32/winpeshl.ini'], capture_output=True, text=True).stdout.strip())
 print([ (k, os.path.getsize(p)) for k, p in b.items() if k.startswith('sources/install')])
 PY

@@ -7,7 +7,7 @@ static bool CanPut(PDMA_ADAPTER A){
  offsetof(DMA_OPERATIONS,PutDmaAdapter)+sizeof(A->DmaOperations->PutDmaAdapter)&&
  A->DmaOperations->PutDmaAdapter;
 }
-NTSTATUS T70DmaAdapterOpen(T70_DMA_ADAPTER_OWNER *O,T70WaveRtMiniport *M,PDEVICE_OBJECT P){
+NTSTATUS MtkDmaAdapterOpen(MTK_DMA_ADAPTER_OWNER *O,MtkWaveRtMiniport *M,PDEVICE_OBJECT P){
  if(!O||!M||!P||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->Miniport||O->Pdo||O->Adapter||O->MapRegisters||O->Users||O->Closing)return STATUS_INVALID_DEVICE_STATE;
  DEVICE_DESCRIPTION D={};NTSTATUS S=M->GetDeviceDescription(&D);if(S!=STATUS_SUCCESS)return S;
@@ -19,17 +19,17 @@ NTSTATUS T70DmaAdapterOpen(T70_DMA_ADAPTER_OWNER *O,T70WaveRtMiniport *M,PDEVICE
  if(!CanPut(A)){O->Closing=true;return STATUS_DEVICE_DATA_ERROR;}
  return STATUS_SUCCESS;
 }
-NTSTATUS T70DmaAdapterBegin(T70_DMA_ADAPTER_OWNER *O,T70_DMA_ADAPTER_USE *U,PDMA_ADAPTER *Out){
+NTSTATUS MtkDmaAdapterBegin(MTK_DMA_ADAPTER_OWNER *O,MTK_DMA_ADAPTER_USE *U,PDMA_ADAPTER *Out){
  if(!O||!U||!Out||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Adapter||!O->Miniport||!O->Pdo||O->Closing||U->Owner||O->Users==UINT32_MAX)return STATUS_INVALID_DEVICE_STATE;
  ++O->Users;U->Owner=O;*Out=O->Adapter;return STATUS_SUCCESS;
 }
-NTSTATUS T70DmaAdapterEnd(T70_DMA_ADAPTER_OWNER *O,T70_DMA_ADAPTER_USE *U){
+NTSTATUS MtkDmaAdapterEnd(MTK_DMA_ADAPTER_OWNER *O,MTK_DMA_ADAPTER_USE *U){
  if(!O||!U||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(U->Owner!=O||!O->Adapter||!O->Users)return STATUS_INVALID_DEVICE_STATE;
  U->Owner=nullptr;--O->Users;return STATUS_SUCCESS;
 }
-NTSTATUS T70DmaAdapterClose(T70_DMA_ADAPTER_OWNER *O,NTSTATUS (*Confirm)(void *),void *C){
+NTSTATUS MtkDmaAdapterClose(MTK_DMA_ADAPTER_OWNER *O,NTSTATUS (*Confirm)(void *),void *C){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!O->Adapter)return (O->Miniport||O->Pdo||O->Users||O->MapRegisters)?STATUS_INVALID_DEVICE_STATE:STATUS_SUCCESS;
  O->Closing=true;
@@ -42,23 +42,23 @@ NTSTATUS T70DmaAdapterClose(T70_DMA_ADAPTER_OWNER *O,NTSTATUS (*Confirm)(void *)
  *O={};ObDereferenceObject(P);M->Release();return STATUS_SUCCESS;
 }
 
-NTSTATUS T70WaveRtOwnedDmaRelease(T70_WAVERT_OWNED_DMA *O){
+NTSTATUS MtkWaveRtOwnedDmaRelease(MTK_WAVERT_OWNED_DMA *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- NTSTATUS S=T70WaveRtDmaRelease(&O->Mapping);
+ NTSTATUS S=MtkWaveRtDmaRelease(&O->Mapping);
  if(S!=STATUS_SUCCESS)return S; // Keep adapter alive through partial MDL cleanup.
- if(O->AdapterUse.Owner)return T70DmaAdapterEnd(O->AdapterUse.Owner,&O->AdapterUse);
+ if(O->AdapterUse.Owner)return MtkDmaAdapterEnd(O->AdapterUse.Owner,&O->AdapterUse);
  return STATUS_SUCCESS;
 }
-NTSTATUS T70WaveRtOwnedDmaAcquire(T70_WAVERT_OWNED_DMA *O,T70_WAVERT_MDL_OWNER *B,T70_DMA_ADAPTER_OWNER *A){
+NTSTATUS MtkWaveRtOwnedDmaAcquire(MTK_WAVERT_OWNED_DMA *O,MTK_WAVERT_MDL_OWNER *B,MTK_DMA_ADAPTER_OWNER *A){
  if(!O||!B||!A||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  auto &M=O->Mapping;
  if(O->AdapterUse.Owner||M.Backing||M.Adapter||M.Free||M.LeaseHeld||M.Mapped||M.ActiveUses)return STATUS_INVALID_DEVICE_STATE;
- PDMA_ADAPTER Adapter=nullptr;NTSTATUS S=T70DmaAdapterBegin(A,&O->AdapterUse,&Adapter);
+ PDMA_ADAPTER Adapter=nullptr;NTSTATUS S=MtkDmaAdapterBegin(A,&O->AdapterUse,&Adapter);
  if(S!=STATUS_SUCCESS)return S;
- S=T70WaveRtDmaAcquire(&O->Mapping,B,Adapter);
+ S=MtkWaveRtDmaAcquire(&O->Mapping,B,Adapter);
  if(S==STATUS_SUCCESS)return S;
  // On failure the lower layer can retain cleanup ownership. Retain the adapter
  // in either case until that ownership is fully removed, even if cleanup fails.
- NTSTATUS Cleanup=T70WaveRtOwnedDmaRelease(O);
+ NTSTATUS Cleanup=MtkWaveRtOwnedDmaRelease(O);
  return Cleanup==STATUS_SUCCESS?S:Cleanup;
 }

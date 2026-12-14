@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_AW_SPB_H
-#define T70_AW_SPB_H
+#ifndef MTK_AW_SPB_H
+#define MTK_AW_SPB_H
 #include "WdfHandles.h"
 #include <stdint.h>
 #include "AwStatus.h"
@@ -11,17 +11,17 @@
  * separately implementing the stock register programming/calibration policy.
  * Failed writes may have reached hardware; there is deliberately no retry.
  * Read output is unchanged unless the complete transfer succeeds. */
-NTSTATUS T70AwSpbReadRegister(WDFIOTARGET Target,USHORT Register,USHORT *Value);
-NTSTATUS T70AwSpbWriteRegister(WDFIOTARGET Target,USHORT Register,USHORT Value);
+NTSTATUS AwSpbReadRegister(WDFIOTARGET Target,USHORT Register,USHORT *Value);
+NTSTATUS AwSpbWriteRegister(WDFIOTARGET Target,USHORT Register,USHORT Value);
 /* Caller must hold its serialization lock across the whole read-modify-write.
  * PreserveMask uses stock semantics: set bits retain their old value. */
-NTSTATUS T70AwSpbUpdatePreservedBits(WDFIOTARGET Target,USHORT Register,
+NTSTATUS AwSpbUpdatePreservedBits(WDFIOTARGET Target,USHORT Register,
                                     USHORT PreserveMask,USHORT Value);
 /* Read-only identification; output changes only for a verified AW88261 ID.
  * This does not authorize register writes or establish board/power readiness. */
-NTSTATUS T70AwSpbIdentify88261(WDFIOTARGET Target,USHORT *ChipId);
-NTSTATUS T70AwSpbUpdateVolume(WDFIOTARGET Target,USHORT Initial,
+NTSTATUS AwSpbIdentify88261(WDFIOTARGET Target,USHORT *ChipId);
+NTSTATUS AwSpbUpdateVolume(WDFIOTARGET Target,USHORT Initial,
                              uint32_t Requested,USHORT *AppliedRegister);
-NTSTATUS T70AwSpbUpdateTx(WDFIOTARGET Target,unsigned Enabled,USHORT *AppliedRegister);
-NTSTATUS T70AwSpbReadClockStatus(WDFIOTARGET Target,T70_AW_CLOCK_SNAPSHOT *Snapshot);
+NTSTATUS AwSpbUpdateTx(WDFIOTARGET Target,unsigned Enabled,USHORT *AppliedRegister);
+NTSTATUS AwSpbReadClockStatus(WDFIOTARGET Target,MTK_AW_CLOCK_SNAPSHOT *Snapshot);
 #endif

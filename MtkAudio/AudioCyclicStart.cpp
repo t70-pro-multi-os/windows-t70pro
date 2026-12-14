@@ -5,11 +5,14 @@
 #include "AudioEndpoint.h"
 #include "WaveCyclicFactory.h"
 #include "AudioHardware.h"
+#include "AudioCapture.h"
+#include "FmCapture.h"
 #include <string.h>
 extern "C" {
 #include "AfeBringup.h"
 }
 static constexpr ULONG Tag=0x53433741;
+static volatile LONG StartsSinceLoad; // MtkRenderDiag: Start calls since the image loaded
 // The runtime is also the adapter's PortCls IAdapterPowerManagement object.
 static const GUID AdapterPowerId={0x793417d0,0x35fe,0x11d1,{0xad,0x08,0x00,0xa0,0xc9,0x0a,0xb1,0xb0}};
 class Runtime final:public IAdapterPowerManagement {
@@ -27,42 +30,411 @@ class Runtime final:public IAdapterPowerManagement {
  Runtime()=default;
  ~Runtime()=default;
 public:
- T70_AUDIO_DOMAIN_OWNER Domain;
- T70_AUDIO_EXPORT_OWNER Exports={};
- T70_WAVECYCLIC_BOARD Board={};
- T70_WAVECYCLIC_FACTORY Factory={};
- T70_AUDIO_ENDPOINT Endpoint={};
+ MTK_AUDIO_DOMAIN_OWNER Domain;
+ MTK_AUDIO_EXPORT_OWNER Exports={};
+ MTK_WAVECYCLIC_BOARD Board={};
+ MTK_WAVECYCLIC_FACTORY Factory={};
+ MTK_AUDIO_ENDPOINT Endpoint={};
  PDEVICE_OBJECT Device=nullptr,Pdo=nullptr;
  // Both AW88261 targets and their framework parent: configured (powered down,
  // muted) during Start, powered only between RUN and PAUSE/STOP, and only when
  // the optional aw882xx_acf.bin profile was applied (otherwise silent).
- T70_AUDIO_AMPLIFIERS *Amplifiers=nullptr;
- bool SpeakerOn=false,Recorded=false;
+ MTK_AUDIO_AMPLIFIERS *Amplifiers=nullptr;
+ // Built-in microphone (AudioCapture): borrows this board's AFE mapping and
+ // interrupt; quiesced before the board closes and closed after it.
+ MtkAudioCapture *Capture=nullptr;
+ // FM receive endpoint (FmCapture): borrows the same board as the
+ // microphone, opened after it; suspended, quiesced, closed and sealed next
+ // to it.
+ MtkFmCapture *Fm=nullptr;
+ // I2S3 and the amplifiers are on: set and cleared by the stream path and the
+ // power-off, read by the worker's records; interlocked.
+ volatile LONG SpeakerOn=0;
+ bool Recorded=false;
+ bool Speaker(){return InterlockedCompareExchange(&SpeakerOn,0,0)!=0;}
+ void SetSpeaker(bool On){InterlockedExchange(&SpeakerOn,On?1:0);}
+ // Attempt marker state (MtkAudioAttempt*): set while Start runs, and while
+ // the first playback of this boot has not yet stopped cleanly.
+ bool Starting=false,StreamMarked=false,StreamProven=false;
+ ULONG Found=0;                      // MTK_AUDIO_ATTEMPT_FOUND of this start
+ NTSTATUS StopNoted=STATUS_SUCCESS;  // last I2S3 stop failure recorded
+ void StartMark(ULONG Stage){if(Starting)MtkAudioAttemptStage(Pdo,Stage);}
+ void StreamMarkEnd(bool Proven){
+  if(!StreamMarked)return;
+  StreamMarked=false;StreamProven=Proven;MtkAudioAttemptEnd(Pdo);
+ }
  // Adapter power. PortCls serializes its PASSIVE power callbacks; flags shared
  // with the stream path are interlocked. A D0 after Dx may follow a power loss
  // (Fast Startup and hibernate resume reset the SoC; UEFI AudioPowerDxe runs
  // again): the AFE registers and both amplifiers are back at reset values.
- DEVICE_POWER_STATE PowerState=PowerDeviceD0;
+ volatile LONG PowerState=PowerDeviceD0; // read by the stream path and the worker
+ bool InD0(){return InterlockedCompareExchange(&PowerState,0,0)==PowerDeviceD0;}
  bool PowerRegistered=false;
  volatile LONG RestorePending=0;  // next PAUSE->RUN re-applies amplifiers/DL1
- volatile LONG PlatformLost=0;    // last D0 check or AFE power-on failed
+ volatile LONG PlatformLost=0;    // asleep, restoring, or a failed D0 check
  volatile LONG ResumeNotePending=0;
  ULONG ResumeStage=0,ResumeLocation=0,ResumeValue=0;NTSTATUS ResumeStatus=STATUS_SUCCESS;
+ // Leaf lock around every amplifier call once Start has opened them: the
+ // stream path and the diagnostic reads of the worker thread share the I2C
+ // targets. Nothing else is acquired while it is held.
+ KMUTEX AmpLock;
+ // Outermost lock around stream ownership: NewStream (through the provider
+ // wrapper below), the worker thread's reclaim of a stream PortCls released,
+ // and every teardown path that touches Factory or Exports. Order: StreamLock,
+ // then DiagOrder/DiagLock, then the IRQ executor's mutex or AmpLock.
+ // The microphone's own mutex is never held together with any of these: its
+ // stream, D3 and teardown paths take it, then the IRQ executor's mutex or
+ // the PMIC lease (never both at once), and are called here only outside
+ // StreamLock and the diagnostic locks. The FM owner's mutex sits at the
+ // same level as the microphone's: never held with it or with any lock
+ // here, it is followed only by the IRQ executor's mutex, and the FM owner
+ // is called here only outside StreamLock and the diagnostic locks. The IRQ
+ // executor's mutex is a leaf shared by all three paths and held for single
+ // register transactions only.
+ KMUTEX StreamLock;
+ MTK_WAVECYCLIC_MINIPORT_PROVIDER Inner={}; // the factory's own provider
+ ULONG ReclaimTries=0;NTSTATUS ReleaseNoted=STATUS_SUCCESS;
+ static void Acquire(KMUTEX *M){(void)KeWaitForSingleObject(M,Executive,KernelMode,FALSE,nullptr);}
+ static void Drop(KMUTEX *M){(void)KeReleaseMutex(M,FALSE);}
  void ReleaseAmplifiers(){
   // Closes the WDF children before PortCls can delete the FDO. Powers both
   // amplifiers down first if a stream left them up.
-  if(Amplifiers){auto A=Amplifiers;Amplifiers=nullptr;T70AudioAmplifiersClose(A);}
+  Acquire(&AmpLock);
+  if(Amplifiers){auto A=Amplifiers;Amplifiers=nullptr;MtkAudioAmplifiersClose(A);}
+  Drop(&AmpLock);
  }
  // Start-time failure record; a later generic board failure does not overwrite it.
  void Record(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){
-  Recorded=true;T70AudioRecordStart(Pdo,Stage,S,Location,Value);
+  Recorded=true;if(S!=STATUS_SUCCESS)DiagError(MTK_RENDER_DIAG_WHERE_STAGE|Stage,S,Location,Value);
+  MtkAudioRecordStart(Pdo,Stage,S,Location,Value);
  }
  // Run-time (stream) failure record.
- void Note(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){T70AudioRecordStart(Pdo,Stage,S,Location,Value);}
+ void Note(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){
+  if(S!=STATUS_SUCCESS)DiagError(MTK_RENDER_DIAG_WHERE_STAGE|Stage,S,Location,Value);
+  MtkAudioRecordStart(Pdo,Stage,S,Location,Value);
+ }
+ // Render diagnostics (MtkRenderDiag, AudioRenderDiag.h). Observation only:
+ // no stream, start or power result depends on anything below, and no
+ // register is written. DiagOrder keeps whole-record registry writes in
+ // sequence; DiagLock guards Diag and the run state. Lock order: DiagOrder,
+ // DiagLock, then the IRQ executor's mutex or AmpLock. Error fields are kept
+ // under the DiagSpin spin lock so any PASSIVE path can note an error. The
+ // FM section is copied under the FM owner's diagnostic spin lock
+ // (MtkFmCaptureDescribe), a leaf: never its mutex.
+ KMUTEX DiagOrder,DiagLock;KSPIN_LOCK DiagSpin;
+ MTK_RENDER_DIAG_RECORD Diag={},DiagOut={};
+ MTK_WAVECYCLIC_STREAM_INFO DiagStream={};
+ ULONG DiagFlags=0,ErrWhere=0,ErrLocation=0,ErrValue=0;NTSTATUS ErrStatus=STATUS_SUCCESS;
+ bool DiagClosed=false,DiagRunning=false;
+ ULONGLONG DiagRunTime=0;ULONG DiagDue=0;
+ volatile LONG DiagKick=0;
+ enum {KickRun=1,KickStop=2,KickStream=4,KickRelease=8,KickFm=16};
+ // FM section (DiagLock): the owner as opened (it outlives every record:
+ // DiagClose precedes its close), the open result, and the timer's state.
+ MtkFmCapture *DiagFm=nullptr;bool FmOpened=false;NTSTATUS FmOpenStatus=STATUS_SUCCESS;
+ uint32_t FmRunsSeen=0,FmLiveRun=0;ULONG FmDue=0;MTK_RENDER_DIAG_AFE FmLive={};
+ static ULONG Ms(ULONGLONG T){return (ULONG)(T/10000);}
+ ULONG SinceRun() const{return DiagRunning?Ms(KeQueryInterruptTime()-DiagRunTime):MTK_RENDER_DIAG_NO_TIME;}
+ void DiagError(ULONG Where,NTSTATUS S,ULONG Location,ULONG Value){
+  KIRQL Q;KeAcquireSpinLock(&DiagSpin,&Q);
+  ErrWhere=Where;ErrStatus=S;ErrLocation=Location;ErrValue=Value;KeReleaseSpinLock(&DiagSpin,Q);
+ }
+ void Wake(){KIRQL Q;KeAcquireSpinLock(&RefLock,&Q);KeSetEvent(&Changed,IO_NO_INCREMENT,FALSE);KeReleaseSpinLock(&RefLock,Q);}
+ void DiagKickThread(LONG Bits){
+  LONG V=InterlockedCompareExchange(&DiagKick,0,0);
+  for(;;){LONG Old=InterlockedCompareExchange(&DiagKick,V|Bits,V);if(Old==V)break;V=Old;}
+  Wake();
+ }
+ // PASSIVE, DiagLock held. D0 does not pin the external domain or bus
+ // clocks. Check them before each diagnostic transaction, outside the IRQ
+ // executor. A failed observation never changes stream or power state.
+ NTSTATUS DiagAfeAccess(){
+  if(!Board.Started||!Board.Powered||!Board.Lease||!Board.Irq.Initialized||!InD0()||
+     InterlockedCompareExchange(&PlatformLost,0,0))return STATUS_DEVICE_NOT_READY;
+  MTK_AUDIO_PLATFORM_RESULT P={};NTSTATUS S=MtkAudioPlatformVerify(&P);
+  DiagPlatform(S,P);return S;
+ }
+ struct DiagAfeWork {MTK_AFE_MAPPED_IO *Map;MTK_RENDER_DIAG_AFE *Out;uint32_t Cur;int32_t Status;};
+ // PASSIVE, DiagLock held. Through the IRQ executor: serialized with the ISR,
+ // the Dx access seal and IRQ teardown, refused once those closed access.
+ // Later: DL1_CUR is read again 2 ms after the snapshot (worker thread only).
+ void DiagAfe(MTK_RENDER_DIAG_AFE *Out,bool Later){
+  MtkRenderDiagReadAfe(nullptr,nullptr,Out);
+  DiagAfeWork W={&Board.Mapping.Mapping,Out,0,0};
+  NTSTATUS S=DiagAfeAccess();
+  if(S==STATUS_SUCCESS)
+   S=MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
+    auto X=static_cast<DiagAfeWork *>(V);MtkRenderDiagReadAfe(X->Map,MtkAfeMappedRead32,X->Out);return STATUS_SUCCESS;
+   },&W);
+  if(S!=STATUS_SUCCESS)Out->Status=(uint32_t)S;
+  Out->Ms=SinceRun();
+  if(!Later||Out->Status)return;
+  KeStallExecutionProcessor(2000);
+  if(DiagAfeAccess()!=STATUS_SUCCESS)return;
+  S=MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
+   auto X=static_cast<DiagAfeWork *>(V);
+   X->Status=MtkAfeMappedRead32(X->Map,MtkRenderDiagAfeOffsets[MTK_RENDER_DIAG_AFE_CUR],&X->Cur);return STATUS_SUCCESS;
+  },&W);
+  if(S==STATUS_SUCCESS&&!W.Status){Out->LaterCur=W.Cur;Out->LaterUs=2000;}
+ }
+ // Worker thread, DiagLock held: the FM register list the same way, with
+ // VUL2_CUR read again 2 ms later; Ms since the FM RUN.
+ void DiagFmAfe(MTK_RENDER_DIAG_AFE *Out,ULONG Ms){
+  MtkRenderDiagReadFm(nullptr,nullptr,Out);
+  DiagAfeWork W={&Board.Mapping.Mapping,Out,0,0};
+  NTSTATUS S=DiagAfeAccess();
+  if(S==STATUS_SUCCESS)
+   S=MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
+    auto X=static_cast<DiagAfeWork *>(V);MtkRenderDiagReadFm(X->Map,MtkAfeMappedRead32,X->Out);return STATUS_SUCCESS;
+   },&W);
+  if(S!=STATUS_SUCCESS)Out->Status=(uint32_t)S;
+  Out->Ms=Ms;
+  if(Out->Status)return;
+  KeStallExecutionProcessor(2000);
+  if(DiagAfeAccess()!=STATUS_SUCCESS)return;
+  S=MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
+   auto X=static_cast<DiagAfeWork *>(V);
+   X->Status=MtkAfeMappedRead32(X->Map,MtkRenderDiagFmOffsets[MTK_RENDER_DIAG_FM_CUR],&X->Cur);return STATUS_SUCCESS;
+  },&W);
+  if(S==STATUS_SUCCESS&&!W.Status){Out->LaterCur=W.Cur;Out->LaterUs=2000;}
+ }
+ // DiagLock held: the FM capture's own timer, on the render schedule from
+ // its RUN. True when a timer record is due (registers read into FmLive).
+ bool DiagFmTimer(){
+  if(DiagClosed||!DiagFm)return false;
+  MTK_RENDER_DIAG_FM F;MtkFmCaptureDescribe(DiagFm,&F,nullptr,nullptr);
+  if(!(F.Flags&MTK_RENDER_DIAG_FM_RUNNING))return false;
+  if(F.Runs!=FmRunsSeen){FmRunsSeen=F.Runs;FmDue=MtkRenderDiagNextDue(0);}
+  if(F.MsSinceRun<FmDue)return false;
+  DiagFmAfe(&FmLive,F.MsSinceRun);FmLiveRun=F.Runs;FmDue=MtkRenderDiagNextDue(F.MsSinceRun);
+  return true;
+ }
+ // DiagLock held: ms until the FM timer is due, 0 when it is not running.
+ ULONG DiagFmWait(){
+  if(DiagClosed||!DiagFm)return 0;
+  MTK_RENDER_DIAG_FM F;MtkFmCaptureDescribe(DiagFm,&F,nullptr,nullptr);
+  if(!(F.Flags&MTK_RENDER_DIAG_FM_RUNNING))return 0;
+  if(F.Runs!=FmRunsSeen)return 1;
+  return FmDue>F.MsSinceRun?FmDue-F.MsSinceRun:1;
+ }
+ // PASSIVE, DiagLock held: both amplifiers' register lists under AmpLock.
+ void DiagAmps(MTK_RENDER_DIAG_AMP *Out){
+  Acquire(&AmpLock);
+  for(unsigned C=0;C<2;C++){
+   if(Amplifiers)(void)MtkAudioAmplifiersObserve(Amplifiers,C,&Out[C]);
+   else{MtkRenderDiagReadAmp(nullptr,nullptr,&Out[C]);Out[C].Status=(uint32_t)STATUS_DEVICE_NOT_READY;}
+   Out[C].Ms=SinceRun();
+  }
+  Drop(&AmpLock);
+ }
+ static void CopyRing(void *To,const volatile void *From,uint32_t Bytes){(void)RtlCopyDeviceMemory(To,From,Bytes);}
+ // PASSIVE, DiagLock held, only while the stream is in RUN (ring alive).
+ void DiagScan(){
+  if(!DiagRunning||!DiagStream.Ring)return;
+  MtkRenderDiagScan(CopyRing,DiagStream.Ring,DiagStream.RingBytes,&Diag.Buffer);Diag.Buffer.Ms=SinceRun();
+ }
+ void DiagPlatform(NTSTATUS S,const MTK_AUDIO_PLATFORM_RESULT &P){
+  Diag.PlatformStatus=(uint32_t)S;Diag.PlatformCode=(uint32_t)P.Code;
+  Diag.PlatformLocation=(P.Region<<16)|P.Offset;Diag.PlatformValue=P.Value;
+ }
+ static uint32_t Peek(volatile LONG &V){return (uint32_t)InterlockedCompareExchange(&V,0,0);}
+ // PASSIVE, StreamLock (Factory), DiagOrder and DiagLock held: current
+ // counters into Diag/DiagOut.
+ void DiagFill(ULONG Reason){
+  auto &D=Diag;
+  D.Magic=MTK_RENDER_DIAG_MAGIC;D.Version=MTK_RENDER_DIAG_VERSION;D.Size=sizeof D;D.Sequence++;D.Reason=Reason;
+  ULONG F=DiagFlags;
+  if(DiagRunning)F|=MTK_RENDER_DIAG_RUNNING;
+  if(Speaker())F|=MTK_RENDER_DIAG_SPEAKER_ON;
+  if(InterlockedCompareExchange(&PlatformLost,0,0))F|=MTK_RENDER_DIAG_PLATFORM_LOST;
+  if(InterlockedCompareExchange(&RestorePending,0,0))F|=MTK_RENDER_DIAG_RESTORE_PENDING;
+  if(InterlockedCompareExchange(&Board.Irq.Owner.Handler.Faulted,0,0))F|=MTK_RENDER_DIAG_IRQ_FAULTED;
+  if(PowerRegistered)F|=MTK_RENDER_DIAG_POWER_REGISTERED;
+  D.Flags=F;D.MsSinceRun=SinceRun();D.MsSinceBoot=Ms(KeQueryInterruptTime());
+  D.StreamCreates=(uint32_t)Factory.Creates;D.StreamCreateFailures=(uint32_t)Factory.CreateFailures;
+  D.LastCreateStatus=(uint32_t)Factory.LastCreateStatus;
+  auto &H=Board.Irq.Owner.Handler;
+  // Counters the ISR, DPC and stream methods update outside StreamLock.
+  D.IsrCalls=Peek(H.Calls);D.IsrDl1=Peek(H.Dl1);D.IsrUnclaimed=Peek(H.Unclaimed);D.IrqLastError=Peek(H.LastError);
+  auto &V=Board.Irq.Owner.Service;D.NotifySubmitted=Peek(V.Submitted);D.NotifySuppressed=Peek(V.Suppressed);
+  D.ServiceForwarded=Peek(Exports.ServiceGate.Forwarded);D.ServiceSuppressed=Peek(Exports.ServiceGate.Suppressed);
+  auto &K=Factory.StreamCounters;
+  D.PositionCalls=Peek(K.PositionCalls);D.PositionFailures=Peek(K.PositionFailures);D.LastPosition=Peek(K.LastPosition);
+  D.CopyCalls=Peek(Exports.CopyCalls);D.CopyBytes=Peek(Exports.CopyBytes);
+  D.SilenceCalls=Peek(K.SilenceCalls);D.SilenceBytes=Peek(K.SilenceBytes);D.NotificationMs=Peek(K.NotificationMs);
+  if(Factory.Rate){D.Rate=Factory.Rate;D.Channels=Factory.Channels;}
+  D.Bits=Factory.Bits;D.FormatSize=Factory.FormatSize;
+  D.AllocatedBytes=DiagStream.AllocatedBytes;D.RingBytes=DiagStream.RingBytes;D.PeriodBytes=DiagStream.PeriodBytes;
+  D.PeriodFrames=DiagStream.PeriodFrames;D.DmaBase=DiagStream.DmaBase;D.State=DiagStream.State;
+  ULONG Failed=(ULONG)Factory.ReleaseFailures;if(Failed>0xffffffu)Failed=0xffffffu;
+  D.StreamReleases=(uint32_t)Factory.Releases;D.ReleaseState=(Factory.ReleaseState&0xffu)|(Failed<<8);
+  KIRQL Q;KeAcquireSpinLock(&DiagSpin,&Q);
+  D.ErrorWhere=ErrWhere;D.ErrorStatus=(uint32_t)ErrStatus;D.ErrorLocation=ErrLocation;D.ErrorValue=ErrValue;
+  KeReleaseSpinLock(&DiagSpin,Q);
+  Acquire(&AmpLock);if(Amplifiers)MtkAudioAmplifiersDescribe(Amplifiers,D.Amp,D.AmpFound);Drop(&AmpLock);
+  // FM: the owner's section and snapshots (its spin lock only), the fields
+  // kept here, and while it runs the timer's read of its registers.
+  MTK_RENDER_DIAG_AFE Stopped={};D.Fm=MTK_RENDER_DIAG_FM{};D.FmRun=MTK_RENDER_DIAG_AFE{};
+  if(DiagFm)MtkFmCaptureDescribe(DiagFm,&D.Fm,&D.FmRun,&Stopped);else D.Fm.MsSinceRun=MTK_RENDER_DIAG_NO_TIME;
+  if(FmOpened){D.Fm.Flags|=MTK_RENDER_DIAG_FM_OPENED;D.Fm.OpenStatus=(uint32_t)FmOpenStatus;}
+  if(InterlockedCompareExchange(&H.FmFaulted,0,0))D.Fm.Flags|=MTK_RENDER_DIAG_FM_REFUSED;
+  D.Fm.Irq14=Peek(H.Fm);
+  if(!(D.Fm.Flags&MTK_RENDER_DIAG_FM_RUNNING))D.FmLatest=Stopped;
+  else D.FmLatest=FmLiveRun==D.Fm.Runs?FmLive:MTK_RENDER_DIAG_AFE{};
+  DiagOut=D;
+ }
+ // PASSIVE: one whole record; Close also ends all later diagnostics. The
+ // factory's stream state is read under StreamLock, which NewStream and the
+ // reclaim hold while they change it; it is dropped before the registry write.
+ void DiagWrite(ULONG Reason,bool Close=false){
+  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+  Acquire(&StreamLock);Acquire(&DiagOrder);Acquire(&DiagLock);
+  const bool Skip=DiagClosed;
+  if(!Skip){DiagFill(Reason);if(Close){DiagClosed=true;DiagRunning=false;}}
+  Drop(&DiagLock);Drop(&StreamLock);
+  if(!Skip)MtkAudioRecordRender(Pdo,&DiagOut,sizeof DiagOut);
+  Drop(&DiagOrder);
+ }
+ // Teardown entry (PASSIVE): waits for any diagnostic read or write in
+ // progress, then stops them for good. Write leaves a final Close record.
+ void DiagClose(bool Write){
+  if(Write){DiagWrite(MtkRenderDiagClose,true);if(DiagClosed)return;}
+  Acquire(&DiagOrder);Acquire(&DiagLock);DiagClosed=true;DiagRunning=false;Drop(&DiagLock);Drop(&DiagOrder);
+ }
+ // End of a successful Start: start-time flags, then a synchronous record.
+ void DiagStart(bool Profiled){
+  Acquire(&DiagLock);
+  Diag.AmpProfileState=Profiled?MTK_AUDIO_AMP_PROFILE_APPLIED:MTK_AUDIO_AMP_PROFILE_ABSENT;
+  if(Profiled)DiagFlags|=MTK_RENDER_DIAG_PROFILED;
+  Acquire(&AmpLock);if(Amplifiers)MtkAudioAmplifiersDescribe(Amplifiers,Diag.Amp,Diag.AmpFound);Drop(&AmpLock);
+  for(auto &A:Diag.AmpFound)if(A.Reset&MTK_RENDER_DIAG_AMP_CONFIG_MASK)DiagFlags|=MTK_RENDER_DIAG_AMP_RETAINED;
+  Drop(&DiagLock);
+  DiagWrite(MtkRenderDiagStart);
+ }
+ // In Live mode the PASSIVE worker takes the amplifier snapshot after RUN,
+ // the timer snapshots and all writes except Start and Close.
+ // Returns ms until the next timer write, 0 for none.
+ ULONG DiagService(){
+  LONG Kick=InterlockedExchange(&DiagKick,0);
+  bool Timer=false;
+  Acquire(&DiagLock);
+  const bool FmTimer=DiagFmTimer();
+  bool Live=!DiagClosed&&DiagRunning;
+  if(Live&&(Kick&KickRun)&&Diag.AmpRun[0].Status==(uint32_t)STATUS_PENDING)DiagAmps(Diag.AmpRun);
+  if(Live&&SinceRun()>=DiagDue){
+   Timer=true;DiagAfe(&Diag.AfeLatest,true);DiagAmps(Diag.AmpLatest);DiagScan();
+   DiagDue=MtkRenderDiagNextDue(SinceRun());
+  }
+  Drop(&DiagLock);
+  if(Kick&KickRun)DiagWrite(MtkRenderDiagRun);
+  if(Timer)DiagWrite(MtkRenderDiagTimer);
+  if(Kick&KickStop)DiagWrite(MtkRenderDiagStop);
+  if(Kick&KickStream)DiagWrite(MtkRenderDiagNewStream);
+  if(Kick&KickRelease)DiagWrite(MtkRenderDiagRelease);
+  if(Kick&KickFm)DiagWrite(MtkRenderDiagFm);
+  if(FmTimer)DiagWrite(MtkRenderDiagFmTimer);
+  ULONG Wait=0;
+  Acquire(&DiagLock);
+  if(!DiagClosed&&DiagRunning){ULONG Now=SinceRun();Wait=DiagDue>Now?DiagDue-Now:1;}
+  const ULONG FmWait=DiagFmWait();
+  if(FmWait&&(!Wait||FmWait<Wait))Wait=FmWait;
+  Drop(&DiagLock);
+  return Wait;
+ }
+ // SetState observer (MtkWaveCyclicStream::BindObserver), PASSIVE, around
+ // every bound transition. Only the snapshot before leaving RUN reads the
+ // amplifiers here (bounded I2C reads, before the stop sequence); the rest
+ // is memory and MMIO reads, and the writes are left to the worker thread.
+ static void DiagObserve(void *C,KSSTATE From,KSSTATE To,NTSTATUS S){
+  auto O=static_cast<Runtime *>(C);
+  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+  LONG Kick=0;
+  Acquire(&O->DiagLock);
+  if(!O->DiagClosed){
+   auto &D=O->Diag;
+   if(O->Factory.Stream)O->Factory.Stream->Describe(&O->DiagStream);
+   if(S==STATUS_PENDING){
+    if((ULONG)To<4)D.SetState[To]++;
+    if(From==KSSTATE_RUN&&To!=KSSTATE_RUN&&O->DiagRunning){
+     O->DiagAfe(&D.AfeLatest,false);O->DiagAmps(D.AmpLatest);O->DiagScan();O->DiagRunning=false;
+    }
+   }else{
+    D.LastTransition=(ULONG)From|((ULONG)To<<8);D.LastTransitionStatus=(uint32_t)S;
+    if(S!=STATUS_SUCCESS){D.SetStateFailures++;O->DiagError(MTK_RENDER_DIAG_WHERE_SET_STATE,S,(ULONG)From,(ULONG)To);}
+    else if(To==KSSTATE_RUN&&From!=KSSTATE_RUN){
+     D.Runs++;O->DiagRunning=true;O->DiagRunTime=KeQueryInterruptTime();O->DiagDue=MtkRenderDiagNextDue(0);
+     O->DiagAfe(&D.AfeRun,false);
+     for(auto &A:D.AmpRun){MtkRenderDiagReadAmp(nullptr,nullptr,&A);A.Status=(uint32_t)STATUS_PENDING;}
+     Kick|=KickRun;
+    }
+    if((From==KSSTATE_RUN&&To!=KSSTATE_RUN)||(To==KSSTATE_STOP&&From!=KSSTATE_STOP))Kick|=KickStop;
+   }
+  }
+  Drop(&O->DiagLock);
+  if(Kick)O->DiagKickThread(Kick);
+ }
+ // End of every NewStream (PASSIVE): a failure is noted and written.
+ static void DiagCreated(void *C,NTSTATUS S){
+  auto O=static_cast<Runtime *>(C);
+  if(!O||S==STATUS_SUCCESS)return;
+  O->DiagError(MTK_RENDER_DIAG_WHERE_NEW_STREAM,S,O->Factory.FormatSize,0);O->DiagKickThread(KickStream);
+ }
+ // Factory Reclaim (PASSIVE, StreamLock held), around stopping and freeing a
+ // stream PortCls released in state At. Before (PENDING): a last snapshot of
+ // a stream left running, while its ring still exists, then no diagnostic
+ // path refers to the stream or its ring any more. After: the result is
+ // written once (a retried failure with the same status is not rewritten).
+ static void DiagReleased(void *C,KSSTATE At,NTSTATUS S){
+  auto O=static_cast<Runtime *>(C);
+  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+  bool Kick=false;
+  Acquire(&O->DiagLock);
+  if(S==STATUS_PENDING){
+   if(!O->DiagClosed&&O->DiagRunning){O->DiagAfe(&O->Diag.AfeLatest,false);O->DiagAmps(O->Diag.AmpLatest);O->DiagScan();}
+   O->DiagRunning=false;O->DiagStream.Ring=nullptr;O->DiagStream.State=(ULONG)At;
+  }else if(!O->DiagClosed){
+   if(S!=STATUS_SUCCESS)O->DiagError(MTK_RENDER_DIAG_WHERE_RELEASE,S,(ULONG)At,0);
+   Kick=S==STATUS_SUCCESS||S!=O->ReleaseNoted;O->ReleaseNoted=S;
+  }
+  Drop(&O->DiagLock);
+  if(Kick)O->DiagKickThread(KickRelease);
+ }
+ // Worker thread, Live mode (PASSIVE). Every final Release of an exported
+ // proxy wakes the thread; once PortCls has released all of them (it closed
+ // the pin), the stream is stopped and freed here rather than at the next
+ // NewStream. Returns ms until a retry of a failed release, 0 for none.
+ ULONG ReclaimService(){
+  Acquire(&StreamLock);
+  // The worker can wake during BoardOpen or its failure cleanup. Stream
+  // starts null and only NewStream can install it under this lock. Check
+  // it before reading any flags those startup paths can still be writing.
+  // Not in Dx: AFE access is sealed there; the return to D0 wakes the thread.
+  const bool Due=Factory.Stream&&Factory.Published&&!Factory.Closing&&Board.Started&&InD0()&&
+   InterlockedCompareExchange(&Exports.Gate,0,0)==0;
+  NTSTATUS S=Due?MtkWaveCyclicFactoryReclaim(&Factory):STATUS_SUCCESS;
+  Drop(&StreamLock);
+  if(S==STATUS_SUCCESS||S==STATUS_DEVICE_BUSY){ReclaimTries=0;return 0;}
+  // A sink callback or notification still returning, or a failed stop.
+  return ++ReclaimTries<50?10:1000;
+ }
+ // Miniport provider: the factory's, with NewStream under StreamLock.
+ static NTSTATUS ProviderInit(void *C,PUNKNOWN A,PRESOURCELIST R,IPortWaveCyclic *P){
+  auto O=static_cast<Runtime *>(C);return O->Inner.Initialize(O->Inner.Context,A,R,P);
+ }
+ static NTSTATUS ProviderCreate(void *C,IPortWaveCyclic *P,PKSDATAFORMAT F,
+   PMINIPORTWAVECYCLICSTREAM *S,PDMACHANNEL *D,PSERVICEGROUP *G){
+  auto O=static_cast<Runtime *>(C);
+  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+  Acquire(&O->StreamLock);NTSTATUS R=O->Inner.Create(O->Inner.Context,P,F,S,D,G);Drop(&O->StreamLock);
+  return R;
+ }
  static NTSTATUS Create(PDEVICE_OBJECT Device,Runtime **Out){
   void *P=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(Runtime),Tag);if(!P)return STATUS_INSUFFICIENT_RESOURCES;
   auto O=new(P) Runtime;O->Device=Device;
   KeInitializeSpinLock(&O->RefLock);KeInitializeEvent(&O->Changed,NotificationEvent,FALSE);
+  KeInitializeMutex(&O->AmpLock,0);KeInitializeMutex(&O->DiagOrder,0);KeInitializeMutex(&O->DiagLock,0);
+  KeInitializeMutex(&O->StreamLock,0);
+  KeInitializeSpinLock(&O->DiagSpin);
   OBJECT_ATTRIBUTES A;InitializeObjectAttributes(&A,nullptr,OBJ_KERNEL_HANDLE,nullptr,nullptr);
   HANDLE H=nullptr;NTSTATUS S=IoCreateSystemThread(Device,&H,THREAD_ALL_ACCESS,&A,nullptr,nullptr,Thread,O);
   if(S!=STATUS_SUCCESS){O->~Runtime();ExFreePoolWithTag(O,Tag);return NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;}
@@ -78,7 +450,7 @@ public:
   KeSetEvent(&Changed,IO_NO_INCREMENT,FALSE);KeReleaseSpinLock(&RefLock,Q);return (ULONG)N;
  }
  void ReleaseSlot(){RequestExit();Release();}
- static NTSTATUS Retire(T70_AUDIO_CYCLIC_DEVICE *,void **);
+ static NTSTATUS Retire(MTK_AUDIO_CYCLIC_DEVICE *,void **);
  static void Forwarded(void *);
  STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID I,void **Out)override{
   static const GUID Unknown={0,0,0,{0xc0,0,0,0,0,0,0,0x46}};
@@ -88,15 +460,30 @@ public:
   else return STATUS_NOINTERFACE;
   AddRef();return STATUS_SUCCESS;
  }
- // PortCls adapter power callbacks (PASSIVE). Only a D0 entered from D1-D3
- // does anything: see Resume. Lower states leave the hardware alone (PortCls
- // has paused the streams; the amplifiers are already down after PAUSE).
+ static NTSTATUS SealAccess(void *C){
+  auto Mapping=static_cast<MTK_AFE_MAPPED_IO *>(C);
+  InterlockedExchange(&Mapping->AccessClosed,1);return STATUS_SUCCESS;
+ }
+ // PortCls has paused the streams before sleep. Close MMIO admission under
+ // the interrupt lock so an already running DL1 ISR finishes before the seal.
+ // A disconnected or faulted source still needs the ordinary access gate.
  STDMETHODIMP_(void) PowerChangeState(POWER_STATE New)override{
   if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
-  DEVICE_POWER_STATE Next=New.DeviceState,Previous=PowerState;
+  DEVICE_POWER_STATE Next=New.DeviceState;
   if(Next<PowerDeviceD0||Next>PowerDeviceD3)return;
-  PowerState=Next;
-  if(Next==PowerDeviceD0&&Previous!=PowerDeviceD0)Resume();
+  const auto Previous=(DEVICE_POWER_STATE)InterlockedExchange(&PowerState,Next);
+  if(Next!=PowerDeviceD0&&Previous==PowerDeviceD0){
+   // Streams are refused first, so a microphone or FM RUN racing this
+   // callback either finished before the suspend (which stops it) or is
+   // refused. Then the uplink and the FM path go off while AFE access remains.
+   InterlockedExchange(&PlatformLost,1);
+   if(Capture)MtkAudioCaptureSuspend(Capture);
+   if(Fm)MtkFmCaptureSuspend(Fm);
+   auto &B=Board;
+   if(!B.Started||!B.Irq.Initialized||
+      MtkAfeIrqRecoveryExecute(&B.Irq,SealAccess,&B.Mapping.Mapping)!=STATUS_SUCCESS)
+    SealAccess(&B.Mapping.Mapping);
+  }else if(Next==PowerDeviceD0&&Previous!=PowerDeviceD0){Resume();Wake();} // a pin closed in Dx is released now
  }
  STDMETHODIMP_(NTSTATUS) QueryPowerChangeState(POWER_STATE)override{return STATUS_SUCCESS;}
  STDMETHODIMP_(NTSTATUS) QueryDeviceCapabilities(PDEVICE_CAPABILITIES)override{return STATUS_SUCCESS;}
@@ -114,19 +501,22 @@ public:
   auto &B=Board;
   InterlockedExchange(&RestorePending,1);
   if(!B.Started||!B.Powered||!B.Lease||!B.Mapping.Mapping.VirtualBase)return;
-  T70_AUDIO_PLATFORM_RESULT P={};
-  NTSTATUS S=T70AudioPlatformVerify(&P);
+  MTK_AUDIO_PLATFORM_RESULT P={};
+  NTSTATUS S=MtkAudioPlatformVerify(&P);
   if(S!=STATUS_SUCCESS){
-   if(P.Code<T70AudioPlatformApll2Off)InterlockedExchange(&B.Mapping.Mapping.AccessClosed,1);
-   ResumeFailed(T70AudioStageResumePlatform,S,((ULONG)P.Code<<24)|(P.Region<<16)|P.Offset,P.Value);return;
+   // An output clock or pinmux failure still permits AFE teardown once
+   // the domain and bus checks have passed. Keep streams refused.
+   const bool CoreUnverified=P.Code<MtkAudioPlatformApll2Off||P.Code>=MtkAudioPlatformCodes;
+   InterlockedExchange(&B.Mapping.Mapping.AccessClosed,CoreUnverified?1:0);
+   ResumeFailed(MtkAudioStageResumePlatform,S,((ULONG)P.Code<<24)|(P.Region<<16)|P.Offset,P.Value);return;
   }
   InterlockedExchange(&B.Mapping.Mapping.AccessClosed,0);
-  struct Work {T70_AFE_FORMAT_IO Io;T70_AFE_BRINGUP_RESULT Result;};
-  Work W={{&B.Mapping.Mapping,T70AfeMappedRead32,T70AfeMappedWrite32},{}};
-  S=T70AfeIrqRecoveryExecute(&B.Irq,[](void *V)->NTSTATUS{
-   auto W=static_cast<Work *>(V);W->Result=T70AfePowerOn(&W->Io);return BringupStatus(W->Result);
+  struct Work {MTK_AFE_FORMAT_IO Io;MTK_AFE_BRINGUP_RESULT Result;};
+  Work W={{&B.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},{}};
+  S=MtkAfeIrqRecoveryExecute(&B.Irq,[](void *V)->NTSTATUS{
+   auto W=static_cast<Work *>(V);W->Result=MtkAfePowerOn(&W->Io);return BringupStatus(W->Result);
   },&W);
-  if(S!=STATUS_SUCCESS){ResumeFailed(T70AudioStageResumeAfePower,S,W.Result.Offset,W.Result.Value);return;}
+  if(S!=STATUS_SUCCESS){ResumeFailed(MtkAudioStageResumeAfePower,S,W.Result.Offset,W.Result.Value);return;}
   InterlockedExchange(&PlatformLost,0);
  }
  // Stream path half of the restore (PASSIVE, PAUSE->RUN before the I2S3
@@ -134,29 +524,30 @@ public:
  // DL1 registers. Pending is re-armed on failure so the next RUN retries.
  NTSTATUS Restore(){
   InterlockedExchange(&RestorePending,0);
-  T70_AUDIO_AMP_RESULT Amp={};
-  NTSTATUS S=T70AudioAmplifiersRestore(Amplifiers,&Amp);
+  MTK_AUDIO_AMP_RESULT Amp={};
+  Acquire(&AmpLock);NTSTATUS S=MtkAudioAmplifiersRestore(Amplifiers,&Amp);Drop(&AmpLock);
   if(S!=STATUS_SUCCESS){InterlockedExchange(&RestorePending,1);Note(Amp.Stage,S,Amp.Channel,Amp.Detail);return S;}
   if(Factory.Stream){
    S=Factory.Stream->RestoreDl1();
-   if(S!=STATUS_SUCCESS){InterlockedExchange(&RestorePending,1);Note(T70AudioStageSpeaker,S,1,0);return S;}
+   if(S!=STATUS_SUCCESS){InterlockedExchange(&RestorePending,1);Note(MtkAudioStageSpeaker,S,1,0);return S;}
   }
   return STATUS_SUCCESS;
  }
- static NTSTATUS Claim(void *C){auto O=(Runtime *)C;return T70AudioDomainAcquire(&O->Domain,O->Device,O->Pdo);}
- static NTSTATUS Unclaim(void *C){return T70AudioDomainRelease(&((Runtime *)C)->Domain);}
- static NTSTATUS PauseService(void *C){return T70AudioExportPauseServices(&((Runtime *)C)->Exports);}
- static NTSTATUS ResumeService(void *C){return T70AudioExportResumeServices(&((Runtime *)C)->Exports);}
- static NTSTATUS DrainService(void *C){return T70AudioExportDrainServices(&((Runtime *)C)->Exports);}
- static NTSTATUS Drain(void *C){return T70AudioExportDrain(&((Runtime *)C)->Exports);}
+ static NTSTATUS Claim(void *C){auto O=(Runtime *)C;return MtkAudioDomainAcquire(&O->Domain,O->Device,O->Pdo);}
+ static NTSTATUS Unclaim(void *C){return MtkAudioDomainRelease(&((Runtime *)C)->Domain);}
+ static NTSTATUS PauseService(void *C){return MtkAudioExportPauseServices(&((Runtime *)C)->Exports);}
+ static NTSTATUS ResumeService(void *C){return MtkAudioExportResumeServices(&((Runtime *)C)->Exports);}
+ static NTSTATUS DrainService(void *C){return MtkAudioExportDrainServices(&((Runtime *)C)->Exports);}
+ static NTSTATUS Drain(void *C){return MtkAudioExportDrain(&((Runtime *)C)->Exports);}
+ static NTSTATUS Recycle(void *C){return MtkAudioExportRecycle(&((Runtime *)C)->Exports);}
  static NTSTATUS Detach(void *C){
   auto O=(Runtime *)C;
-  NTSTATUS S=T70WaveCyclicFactoryClose(&O->Factory);
+  NTSTATUS S=MtkWaveCyclicFactoryClose(&O->Factory);
   return S==STATUS_SUCCESS?Drain(C):S;
  }
  static NTSTATUS Publish(void *C,PMINIPORTWAVECYCLICSTREAM S,PDMACHANNEL D,PSERVICEGROUP G,
    PMINIPORTWAVECYCLICSTREAM *OS,PDMACHANNEL *OD,PSERVICEGROUP *OG){
-  auto O=(Runtime *)C;return T70AudioExportWrap(&O->Exports,O,S,D,G,OS,OD,OG);
+  auto O=(Runtime *)C;return MtkAudioExportWrap(&O->Exports,O,S,D,G,OS,OD,OG);
  }
  // Board AccessReady: runs after the software domain claim, before ANY AFE
  // mapping. Validates the two I2C connections (no I/O), proves the stock
@@ -164,9 +555,10 @@ public:
  // applied when aw882xx_acf.bin is staged, otherwise held powered down).
  static NTSTATUS StartAccessReady(void *C){
   auto O=static_cast<Runtime *>(C);
+  O->StartMark(MtkAudioStagePlatform);
   auto R=O->Board.Resources;
   if(!R||R->NumberOfEntriesOfType(CmResourceTypeConnection)!=2){
-   O->Record(T70AudioStageResources,STATUS_DEVICE_NOT_READY,0,0);return STATUS_DEVICE_NOT_READY;
+   O->Record(MtkAudioStageResources,STATUS_DEVICE_NOT_READY,0,0);return STATUS_DEVICE_NOT_READY;
   }
   const CM_PARTIAL_RESOURCE_DESCRIPTOR *Connections[2]={};
   for(unsigned Channel=0;Channel<2;Channel++){
@@ -178,21 +570,23 @@ public:
       Raw->u.Connection.Type!=CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C||
       Raw->u.Connection.IdLowPart!=Translated->u.Connection.IdLowPart||
       Raw->u.Connection.IdHighPart!=Translated->u.Connection.IdHighPart){
-    O->Record(T70AudioStageResources,STATUS_DEVICE_DATA_ERROR,Channel,0);return STATUS_DEVICE_DATA_ERROR;
+    O->Record(MtkAudioStageResources,STATUS_DEVICE_DATA_ERROR,Channel,0);return STATUS_DEVICE_DATA_ERROR;
    }
    // AFE0.AMPS declares 0x34, then 0x35; the target open checks each address.
    Connections[Channel]=Translated;
   }
-  T70_AUDIO_PLATFORM_RESULT Platform={};
-  NTSTATUS S=T70AudioPlatformVerify(&Platform);
+  MTK_AUDIO_PLATFORM_RESULT Platform={};
+  NTSTATUS S=MtkAudioPlatformVerify(&Platform);
+  Acquire(&O->DiagLock);O->DiagPlatform(S,Platform);Drop(&O->DiagLock);
   if(S!=STATUS_SUCCESS){
    S=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
-   O->Record(T70AudioStagePlatform,S,((ULONG)Platform.Code<<24)|(Platform.Region<<16)|Platform.Offset,Platform.Value);
+   O->Record(MtkAudioStagePlatform,S,((ULONG)Platform.Code<<24)|(Platform.Region<<16)|Platform.Offset,Platform.Value);
    return S;
   }
-  if(O->Amplifiers)return STATUS_INVALID_DEVICE_STATE;
-  T70_AUDIO_AMP_RESULT Amp={};
-  S=T70AudioAmplifiersOpen(O->Device,O->Pdo,Connections[0],Connections[1],&O->Amplifiers,&Amp);
+  if(O->Amplifiers){O->Record(MtkAudioStageAmpOpen,STATUS_INVALID_DEVICE_STATE,2,0);return STATUS_INVALID_DEVICE_STATE;}
+  O->StartMark(MtkAudioStageAmpOpen);
+  MTK_AUDIO_AMP_RESULT Amp={};
+  S=MtkAudioAmplifiersOpen(O->Device,O->Pdo,Connections[0],Connections[1],&O->Amplifiers,&Amp);
   if(S!=STATUS_SUCCESS){
    O->Amplifiers=nullptr;S=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
    O->Record(Amp.Stage,S,Amp.Channel,Amp.Detail);return S;
@@ -200,23 +594,35 @@ public:
   return STATUS_SUCCESS;
  }
  static void Stall(void *,uint32_t Microseconds){KeStallExecutionProcessor(Microseconds);}
- static NTSTATUS BringupStatus(const T70_AFE_BRINGUP_RESULT &R){
+ static NTSTATUS BringupStatus(const MTK_AFE_BRINGUP_RESULT &R){
   return R.Completed?STATUS_SUCCESS:(R.Status<0?(NTSTATUS)R.Status:STATUS_DEVICE_NOT_READY);
  }
  // Board PowerOn/PowerOff: AFE-internal clocks and AFE_ON on our own mapping,
  // only reachable after StartAccessReady proved the external prerequisites.
- static NTSTATUS PowerOn(void *C,T70_AFE_MAPPED_IO *M){
+ static NTSTATUS PowerOn(void *C,MTK_AFE_MAPPED_IO *M){
   auto O=static_cast<Runtime *>(C);
-  T70_AFE_FORMAT_IO Io={M,T70AfeMappedRead32,T70AfeMappedWrite32};
-  auto R=T70AfePowerOn(&Io);NTSTATUS S=BringupStatus(R);
-  if(S!=STATUS_SUCCESS)O->Record(T70AudioStageAfePower,S,R.Offset,R.Value);
+  O->StartMark(MtkAudioStageAfePower);
+  MTK_AFE_FORMAT_IO Io={M,MtkAfeMappedRead32,MtkAfeMappedWrite32};
+  // Diagnostics: the AFE state as found, before this driver writes anything.
+  Acquire(&O->DiagLock);
+  MtkRenderDiagReadAfe(M,MtkAfeMappedRead32,&O->Diag.AfeFound);O->Diag.AfeFound.Ms=MTK_RENDER_DIAG_NO_TIME;
+  Drop(&O->DiagLock);
+  // An I2S3 path left on by an earlier session or firmware is switched off
+  // first, so every start configures it from the same state.
+  auto R=MtkAfeSpeakerReset(&Io);NTSTATUS S=BringupStatus(R);
+  Acquire(&O->DiagLock);
+  O->Diag.AfeResetWrites=R.Writes;O->Diag.AfeResetStatus=(uint32_t)S;
+  if(R.Writes)O->DiagFlags|=MTK_RENDER_DIAG_I2S3_RETAINED;
+  Drop(&O->DiagLock);
+  if(S==STATUS_SUCCESS){R=MtkAfePowerOn(&Io);S=BringupStatus(R);}
+  if(S!=STATUS_SUCCESS)O->Record(MtkAudioStageAfePower,S,R.Offset,R.Value);
   return S;
  }
- static NTSTATUS PowerOff(void *C,T70_AFE_MAPPED_IO *M){
+ static NTSTATUS PowerOff(void *C,MTK_AFE_MAPPED_IO *M){
   auto O=static_cast<Runtime *>(C);
-  O->SpeakerOn=false; // streams are detached; AFE_ON off also stops I2S3
-  T70_AFE_FORMAT_IO Io={M,T70AfeMappedRead32,T70AfeMappedWrite32};
-  return BringupStatus(T70AfePowerOff(&Io,Stall,nullptr));
+  O->SetSpeaker(false); // streams are detached; AFE_ON off also stops I2S3
+  MTK_AFE_FORMAT_IO Io={M,MtkAfeMappedRead32,MtkAfeMappedWrite32};
+  return BringupStatus(MtkAfePowerOff(&Io,Stall,nullptr));
  }
  // Stream platform contract (WaveCyclicFactory/Stream). All at PASSIVE.
  static NTSTATUS StreamAccess(void *C){
@@ -232,22 +638,33 @@ public:
   if(O->Factory.Rate!=48000||(O->Factory.Channels!=1&&O->Factory.Channels!=2))return STATUS_NOT_SUPPORTED;
   return STATUS_SUCCESS;
  }
- struct SpeakerWork {T70_AFE_FORMAT_IO Io;ULONG Rate;bool Enable;T70_AFE_BRINGUP_RESULT Result;};
+ struct SpeakerWork {MTK_AFE_FORMAT_IO Io;ULONG Rate;bool Enable;MTK_AFE_BRINGUP_RESULT Result;};
  static NTSTATUS SpeakerAfe(Runtime *O,bool Enable){
-  SpeakerWork W={{&O->Board.Mapping.Mapping,T70AfeMappedRead32,T70AfeMappedWrite32},O->Factory.Rate,Enable,{}};
+  SpeakerWork W={{&O->Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},O->Factory.Rate,Enable,{}};
   // Serialized with the ISR and refused after an IRQ fault or removal.
-  return T70AfeIrqRecoveryExecute(&O->Board.Irq,[](void *V)->NTSTATUS{
+  return MtkAfeIrqRecoveryExecute(&O->Board.Irq,[](void *V)->NTSTATUS{
    auto W=static_cast<SpeakerWork *>(V);
-   W->Result=W->Enable?T70AfeSpeakerEnable(&W->Io,W->Rate):T70AfeSpeakerDisable(&W->Io);
+   W->Result=W->Enable?MtkAfeSpeakerEnable(&W->Io,W->Rate):MtkAfeSpeakerDisable(&W->Io);
    return BringupStatus(W->Result);
   },&W);
  }
  static NTSTATUS SpeakerOff(Runtime *O,bool IgnoreAmplifier){
-  if(!O->SpeakerOn)return STATUS_SUCCESS;
-  NTSTATUS A=O->Amplifiers?T70AudioAmplifiersPowerDown(O->Amplifiers):STATUS_SUCCESS;
+  if(!O->Speaker())return STATUS_SUCCESS;
+  Acquire(&O->AmpLock);
+  NTSTATUS A=O->Amplifiers?MtkAudioAmplifiersPowerDown(O->Amplifiers):STATUS_SUCCESS;
+  Drop(&O->AmpLock);
   NTSTATUS S=SpeakerAfe(O,false);
-  if(S!=STATUS_SUCCESS)return S;
-  O->SpeakerOn=false;
+  if(S!=STATUS_SUCCESS){
+   // The stop returned, so the playback did not hang: its marker ends
+   // unproven (the next playback is marked again). A retried stop with the
+   // same status is not rewritten.
+   if(S!=O->StopNoted){O->StopNoted=S;O->Note(MtkAudioStageSpeaker,S,MTK_AUDIO_SPEAKER_STOP,0);}
+   O->StreamMarkEnd(false);return S;
+  }
+  O->StopNoted=STATUS_SUCCESS;
+  O->SetSpeaker(false);
+  // The first playback of this boot reached a clean stop.
+  O->StreamMarkEnd(true);
   return IgnoreAmplifier?STATUS_SUCCESS:A;
  }
  // PAUSE->RUN, before the DL1 memif/IRQ0 start: I2S3 clocks first, because
@@ -255,26 +672,50 @@ public:
  static NTSTATUS StreamReady(void *C){
   auto O=static_cast<Runtime *>(C);
   NTSTATUS S=StreamAccess(C);if(S!=STATUS_SUCCESS)return S;
-  if(O->SpeakerOn)return STATUS_SUCCESS;
-  if(InterlockedCompareExchange(&O->RestorePending,0,0)){S=O->Restore();if(S!=STATUS_SUCCESS)return S;}
+  if(O->Speaker())return STATUS_SUCCESS;
+  if(!O->StreamProven&&!O->StreamMarked){MtkAudioAttemptStage(O->Pdo,MtkAudioStageSpeaker);O->StreamMarked=true;}
+  if(InterlockedCompareExchange(&O->RestorePending,0,0)){S=O->Restore();if(S!=STATUS_SUCCESS){O->StreamMarkEnd(false);return S;}}
   S=SpeakerAfe(O,true);
   if(S!=STATUS_SUCCESS){
    (void)SpeakerAfe(O,false);
-   O->Note(T70AudioStageSpeaker,S,0,0);return S;
+   O->Note(MtkAudioStageSpeaker,S,0,0);O->StreamMarkEnd(false);return S;
   }
-  O->SpeakerOn=true;
-  T70_AUDIO_AMP_RESULT Amp={};
-  S=T70AudioAmplifiersPowerUp(O->Amplifiers,&Amp);
+  O->SetSpeaker(true);
+  MTK_AUDIO_AMP_RESULT Amp={};
+  Acquire(&O->AmpLock);S=MtkAudioAmplifiersPowerUp(O->Amplifiers,&Amp);Drop(&O->AmpLock);
   if(S!=STATUS_SUCCESS){
    // PowerUp already left both amplifiers down; stop the clocks again.
-   if(SpeakerAfe(O,false)==STATUS_SUCCESS)O->SpeakerOn=false;
-   O->Note(Amp.Stage,S,Amp.Channel,Amp.Detail);return S;
+   if(SpeakerAfe(O,false)==STATUS_SUCCESS)O->SetSpeaker(false);
+   O->Note(Amp.Stage,S,Amp.Channel,Amp.Detail);O->StreamMarkEnd(false);return S;
   }
   return STATUS_SUCCESS;
  }
+ // The microphone and the FM endpoint never fail Start: refusals are
+ // recorded as MtkCapture* and MtkFmCapture*.
+ static NTSTATUS CaptureAccess(void *C){
+  auto O=static_cast<Runtime *>(C);auto &B=O->Board;
+  return B.Started&&B.Powered&&B.Lease&&!InterlockedCompareExchange(&O->PlatformLost,0,0)?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+ }
+ void OpenCapture(PIRP I,PRESOURCELIST R){
+  MTK_AUDIO_CAPTURE_PLATFORM C={Device,Pdo,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
+   &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,CaptureAccess,this};
+  MtkAudioCapture *M=nullptr;(void)MtkAudioCaptureOpen(&M,I,static_cast<IAdapterPowerManagement *>(this),R,C);
+  Capture=M;
+ }
+ // The FM owner asks for a record (reason 8) after its RUN, stop or failed
+ // start, under its own mutex: interlocked bits and the worker's event only.
+ static void FmChanged(void *C){static_cast<Runtime *>(C)->DiagKickThread(KickFm);}
+ void OpenFm(PIRP I,PRESOURCELIST R){
+  MTK_AUDIO_CAPTURE_PLATFORM C={Device,Pdo,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
+   &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,CaptureAccess,this};
+  MtkFmCapture *M=nullptr;
+  NTSTATUS S=MtkFmCaptureOpen(&M,I,static_cast<IAdapterPowerManagement *>(this),R,C,FmChanged);
+  Fm=M;
+  Acquire(&DiagLock);DiagFm=M;FmOpened=true;FmOpenStatus=S;Drop(&DiagLock);
+ }
  static NTSTATUS StreamPrepare(void *C){
   auto O=static_cast<Runtime *>(C);
-  return O->SpeakerOn?STATUS_DEVICE_NOT_READY:StreamAccess(C);
+  return O->Speaker()?STATUS_DEVICE_NOT_READY:StreamAccess(C);
  }
  // After stock DL1 STOP (RUN->PAUSE): mute/power down, then stop I2S3.
  static NTSTATUS StreamStopped(void *C){return SpeakerOff(static_cast<Runtime *>(C),false);}
@@ -282,9 +723,37 @@ public:
  // stream (and the device) from being released once the clocks are off.
  static NTSTATUS StreamRemove(void *C){return SpeakerOff(static_cast<Runtime *>(C),true);}
 };
-NTSTATUS T70AudioCyclicRelease(T70_AUDIO_CYCLIC_DEVICE *Slot){
+static NTSTATUS ReleaseLocked(MTK_AUDIO_CYCLIC_DEVICE *,Runtime *);
+NTSTATUS MtkAudioCyclicRelease(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  if(!Slot||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  auto O=(Runtime *)Slot->Runtime;if(!O){Slot->CleanupStatus=STATUS_SUCCESS;return STATUS_SUCCESS;}
+ // Final diagnostic record; no diagnostic I/O after this point.
+ O->DiagClose(true);
+ // The microphone is serialized by its own lock (then the IRQ executor and the
+ // PMIC lease) and never takes StreamLock or the diagnostic locks; the FM
+ // owner likewise (its lock, then the IRQ executor). Both are quiesced
+ // (stopped, withdrawn) before and closed after the board teardown, all
+ // outside StreamLock, so no path waits on another.
+ NTSTATUS S=O->Capture?MtkAudioCaptureQuiesce(O->Capture):STATUS_SUCCESS;
+ if(S==STATUS_SUCCESS&&O->Fm)S=MtkFmCaptureQuiesce(O->Fm);
+ if(S!=STATUS_SUCCESS){Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;return Slot->CleanupStatus;}
+ // No NewStream or stream reclaim runs while the board is taken down.
+ Runtime::Acquire(&O->StreamLock);S=ReleaseLocked(Slot,O);Runtime::Drop(&O->StreamLock);
+ if(S!=STATUS_SUCCESS)return S; // initial ref and retry handle stay in FDO
+ if(O->Capture){
+  S=MtkAudioCaptureClose(O->Capture);
+  if(S!=STATUS_SUCCESS){Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;return Slot->CleanupStatus;}
+  O->Capture=nullptr;
+ }
+ if(O->Fm){
+  S=MtkFmCaptureClose(O->Fm);
+  if(S!=STATUS_SUCCESS){Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;return Slot->CleanupStatus;}
+  O->Fm=nullptr;
+ }
+ O->ReleaseAmplifiers();
+ Slot->Runtime=nullptr;O->ReleaseSlot();return STATUS_SUCCESS;
+}
+static NTSTATUS ReleaseLocked(MTK_AUDIO_CYCLIC_DEVICE *Slot,Runtime *O){
  // No PortCls power callback may reach a board that is being closed. Even if
  // PortCls kept a reference, Resume does nothing once Started is cleared.
  if(O->PowerRegistered){(void)PcUnregisterAdapterPowerManagement(O->Device);O->PowerRegistered=false;}
@@ -294,117 +763,150 @@ NTSTATUS T70AudioCyclicRelease(T70_AUDIO_CYCLIC_DEVICE *Slot){
  if(Admission!=STATUS_SUCCESS){Slot->CleanupStatus=Admission;return Admission;}
  // Stop new device-facing proxy work before the stock STOP/rundown path.
  // This does not claim that opaque PortCls service callbacks have drained.
- Admission=T70AudioExportQuiesce(&O->Exports);
+ Admission=MtkAudioExportQuiesce(&O->Exports);
  if(Admission!=STATUS_SUCCESS){Slot->CleanupStatus=Admission;return Admission;}
  O->Board.Started=false;
- NTSTATUS S=T70AudioEndpointWithdraw(&O->Endpoint);
- if(S==STATUS_SUCCESS)S=T70WaveCyclicBoardClose(&O->Board);
- if(S==STATUS_SUCCESS)S=T70AudioEndpointClose(&O->Endpoint);
+ NTSTATUS S=MtkAudioEndpointWithdraw(&O->Endpoint);
+ if(S==STATUS_SUCCESS)S=MtkWaveCyclicBoardClose(&O->Board);
+ if(S==STATUS_SUCCESS)S=MtkAudioEndpointClose(&O->Endpoint);
  if(S!=STATUS_SUCCESS&&NT_SUCCESS(S))S=STATUS_DEVICE_NOT_READY;
- Slot->CleanupStatus=S;
- if(S!=STATUS_SUCCESS)return S; // initial ref and retry handle stay in FDO
- O->ReleaseAmplifiers();
- Slot->Runtime=nullptr;O->ReleaseSlot();return STATUS_SUCCESS;
+ Slot->CleanupStatus=S;return S;
 }
 static bool ActiveRuntime(Runtime *O){
  auto &B=O->Board;
- return B.Started||B.Powered||O->SpeakerOn||B.Mapping.Mapping.VirtualBase||B.Lease||B.Irq.Initialized||
+ return B.Started||B.Powered||O->Speaker()||B.Mapping.Mapping.VirtualBase||B.Lease||B.Irq.Initialized||
   O->Factory.Stream||O->Factory.Buffer.Channel||O->Factory.Published||
-  O->Endpoint.Registered||O->Endpoint.Connected||B.Port.Registered;
+  O->Endpoint.Registered||O->Endpoint.Connected||B.Port.Registered||MtkAudioCaptureActive(O->Capture)||
+  MtkFmCaptureActive(O->Fm);
 }
-NTSTATUS T70AudioCyclicQueryRelease(T70_AUDIO_CYCLIC_DEVICE *Slot){
+NTSTATUS MtkAudioCyclicQueryRelease(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  if(!Slot||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  auto O=(Runtime *)Slot->Runtime;
  // QUERY may be cancelled by another device. Never irreversibly unregister,
  // stop a live stream or close admission until restart/cancel is implemented.
  if(O&&ActiveRuntime(O))return STATUS_DEVICE_NOT_READY;
- return T70AudioCyclicRelease(Slot);
+ return MtkAudioCyclicRelease(Slot);
 }
-NTSTATUS T70AudioCyclicSurpriseRemove(T70_AUDIO_CYCLIC_DEVICE *Slot){
+NTSTATUS MtkAudioCyclicSurpriseRemove(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  if(!Slot||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Slot->Removing=true;Slot->SurpriseRemoved=true;auto O=(Runtime *)Slot->Runtime;
  if(!O)return STATUS_SUCCESS;
+ O->DiagClose(false);
+ // No further microphone or FM register access (their own locks only; codec
+ // powered down through the lease), before the IRQ is surprise-removed.
+ if(O->Capture)MtkAudioCaptureSeal(O->Capture);
+ if(O->Fm)MtkFmCaptureSeal(O->Fm);
+ Runtime::Acquire(&O->StreamLock);
  O->Board.Started=false;O->Factory.Closing=true;
- if(O->Board.Irq.Initialized){
-  NTSTATUS S=T70AfeIrqRecoverySurpriseRemove(&O->Board.Irq,Runtime::DrainService,O);
-  if(S!=STATUS_SUCCESS){Slot->CleanupStatus=S;return S;}
- }
+ NTSTATUS Removed=O->Board.Irq.Initialized?MtkAfeIrqRecoverySurpriseRemove(&O->Board.Irq,Runtime::DrainService,O):STATUS_SUCCESS;
+ Runtime::Drop(&O->StreamLock);
+ if(Removed!=STATUS_SUCCESS){Slot->CleanupStatus=Removed;return Removed;}
  // Disconnect is not proof of DMA completion. Never use normal MMIO Close or
  // free a buffer still referenced by hardware. Production admission remains
  // sealed until bus quiescence plus final REMOVE/unload ownership is supplied.
  if(ActiveRuntime(O)){Slot->CleanupStatus=STATUS_DEVICE_NOT_READY;return Slot->CleanupStatus;}
- return T70AudioCyclicRemoveUnpublished(Slot);
+ return MtkAudioCyclicRemoveUnpublished(Slot);
 }
-NTSTATUS T70AudioCyclicRemove(T70_AUDIO_CYCLIC_DEVICE *Slot){
+NTSTATUS MtkAudioCyclicRemove(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  if(!Slot||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Slot->Removing=true;
  if(!Slot->SurpriseRemoved){
-  NTSTATUS S=T70AudioCyclicRelease(Slot);
+  NTSTATUS S=MtkAudioCyclicRelease(Slot);
   if(S==STATUS_SUCCESS)return S;
   if(Slot->Runtime&&ActiveRuntime((Runtime *)Slot->Runtime))return S;
  }
  // Retained active state must not be force-freed on failure. The current
  // AccessReady gate stays sealed until asynchronous final-remove ownership is
  // available for a failed STOP or references that outlive this dispatch.
- return T70AudioCyclicRemoveUnpublished(Slot);
+ return MtkAudioCyclicRemoveUnpublished(Slot);
 }
-NTSTATUS T70AudioCyclicRemoveUnpublished(T70_AUDIO_CYCLIC_DEVICE *Slot){
+NTSTATUS MtkAudioCyclicRemoveUnpublished(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  if(!Slot||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Slot->Removing=true;
  auto Existing=(Runtime *)Slot->Runtime;
  if(Existing&&ActiveRuntime(Existing)){Slot->CleanupStatus=STATUS_DEVICE_NOT_READY;return Slot->CleanupStatus;}
- NTSTATUS S=T70AudioCyclicRelease(Slot);if(S==STATUS_SUCCESS)return S;
+ NTSTATUS S=MtkAudioCyclicRelease(Slot);if(S==STATUS_SUCCESS)return S;
  auto O=(Runtime *)Slot->Runtime;if(!O)return S;
+ O->DiagClose(false);
  auto &B=O->Board;
  // AccessReady is sealed to reject. Confirm the exact absence of anything that
  // could need device access, notification drainage or asynchronous teardown.
- if(O->Endpoint.Port||O->Endpoint.Miniport||O->Endpoint.Registered||O->Endpoint.Connected||
+ Runtime::Acquire(&O->StreamLock);
+ const bool Busy=O->Capture||O->Fm||O->Endpoint.Port||O->Endpoint.Miniport||O->Endpoint.Registered||O->Endpoint.Connected||
     O->Endpoint.Unregister||O->Endpoint.Unlink||B.Mapping.Mapping.VirtualBase||B.Lease||B.Irq.Initialized||B.Port.Port||
     B.Port.Miniport||B.Port.Registered||B.Port.Unregister||B.BeforeIrqClose||O->Factory.Stream||O->Factory.Buffer.Channel||
-    O->Factory.Published||T70AudioExportDrain(&O->Exports)!=STATUS_SUCCESS)return S;
+    O->Factory.Published||MtkAudioExportDrain(&O->Exports)!=STATUS_SUCCESS;
+ Runtime::Drop(&O->StreamLock);
+ if(Busy)return S;
  // No hardware resource exists. A retained failed-start owner can release the
  // actual software claim/references directly; do not fail/veto final REMOVE.
- S=T70AudioDomainRelease(&O->Domain);if(S!=STATUS_SUCCESS)return S;
+ S=MtkAudioDomainRelease(&O->Domain);if(S!=STATUS_SUCCESS)return S;
  B.DomainHeld=false;
  if(B.Resources){auto R=B.Resources;B.Resources=nullptr;R->Release();}
  if(B.Parent){auto P=B.Parent;B.Parent=nullptr;P->Release();}
  O->ReleaseAmplifiers();
  Slot->Runtime=nullptr;Slot->CleanupStatus=STATUS_SUCCESS;O->ReleaseSlot();return STATUS_SUCCESS;
 }
-NTSTATUS T70AudioCyclicStart(T70_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
+NTSTATUS MtkAudioCyclicStart(MTK_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
  if(!Slot||!D||!I||!R||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- if(Slot->Removing)return STATUS_INVALID_DEVICE_STATE;
- NTSTATUS S=T70AudioCyclicRelease(Slot);if(S!=STATUS_SUCCESS)return S;
- PDEVICE_OBJECT P=nullptr;S=PcGetPhysicalDeviceObject(D,&P);
+ // The PDO first: every refusal below leaves a start record.
+ PDEVICE_OBJECT P=nullptr;NTSTATUS S=PcGetPhysicalDeviceObject(D,&P);
  if(S!=STATUS_SUCCESS)return NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
  if(!P)return STATUS_NO_SUCH_DEVICE;
- Runtime *O=nullptr;S=Runtime::Create(D,&O);if(S!=STATUS_SUCCESS)return S;
+ if(Slot->Removing){
+  MtkAudioRecordStart(P,MtkAudioStageBoard,STATUS_INVALID_DEVICE_STATE,MTK_AUDIO_BOARD_REMOVING,0);
+  return STATUS_INVALID_DEVICE_STATE;
+ }
+ S=MtkAudioCyclicRelease(Slot);
+ if(S!=STATUS_SUCCESS){MtkAudioRecordStart(P,MtkAudioStageBoard,S,MTK_AUDIO_BOARD_RETAINED,0);return S;}
+ // A marker left by a start or first playback that never returned (bugcheck,
+ // hang, hard reset) is retried within the bounded budget of AudioAttempt.h.
+ MTK_AUDIO_ATTEMPT Attempt={};S=MtkAudioAttemptBegin(P,&Attempt);
+ if(Attempt.Previous||S!=STATUS_SUCCESS)
+  MtkAudioRecordStart(P,MtkAudioStageInterrupted,S,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
+ if(S!=STATUS_SUCCESS)return S;
+ Runtime *O=nullptr;S=Runtime::Create(D,&O);
+ if(S!=STATUS_SUCCESS){MtkAudioRecordStart(P,MtkAudioStageBoard,S,MTK_AUDIO_BOARD_RUNTIME,0);return S;}
  Slot->Runtime=O; // transfer the initial ref BEFORE any fallible board step
- O->Device=D;O->Pdo=P;O->Factory.Board=&O->Board;
+ O->Device=D;O->Pdo=P;O->Factory.Board=&O->Board;O->Found=MTK_AUDIO_ATTEMPT_FOUND(Attempt);
+ O->Diag.StartMsSinceBoot=Runtime::Ms(KeQueryInterruptTime());
+ O->Diag.StartsSinceLoad=(uint32_t)InterlockedIncrement(&StartsSinceLoad);
  O->Factory.Contract={O,Runtime::StreamAccess,Runtime::StreamRemove,
    Runtime::StreamPrepare,Runtime::StreamReady,Runtime::StreamStopped,
    Runtime::Drain,Runtime::Publish,Runtime::PauseService,Runtime::ResumeService};
- T70_WAVECYCLIC_BOARD_CONTRACT C={O,Runtime::Claim,Runtime::Unclaim,
+ O->Factory.Contract.Observe=Runtime::DiagObserve;O->Factory.Contract.Created=Runtime::DiagCreated;
+ O->Factory.Contract.RecycleExports=Runtime::Recycle;O->Factory.Contract.Released=Runtime::DiagReleased;
+ O->Inner=MtkWaveCyclicFactoryProvider(&O->Factory);
+ const MTK_WAVECYCLIC_MINIPORT_PROVIDER Provider={O,Runtime::ProviderInit,Runtime::ProviderCreate};
+ MTK_WAVECYCLIC_BOARD_CONTRACT C={O,Runtime::Claim,Runtime::Unclaim,
    Runtime::DrainService,Runtime::Detach,Runtime::StartAccessReady,
    Runtime::PowerOn,Runtime::PowerOff};
- S=T70WaveCyclicBoardOpen(&O->Board,D,P,I,O,O,R,T70WaveCyclicFactoryProvider(&O->Factory),C);
- if(S!=STATUS_SUCCESS&&!O->Recorded)O->Record(T70AudioStageBoard,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
+ O->Starting=true;O->StartMark(MtkAudioStageBoard);
+ S=MtkWaveCyclicBoardOpen(&O->Board,D,P,I,O,O,R,Provider,C);
+ if(S!=STATUS_SUCCESS&&!O->Recorded)O->Record(MtkAudioStageBoard,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
  if(S==STATUS_SUCCESS){
-  S=T70AudioEndpointOpen(&O->Endpoint,D,I,O,R,&O->Board.Port);
+  O->StartMark(MtkAudioStageEndpoint);
+  S=MtkAudioEndpointOpen(&O->Endpoint,D,I,O,R,&O->Board.Port);
   if(S==STATUS_SUCCESS){ // slot owns runtime
-   ULONG Value=T70AudioAmplifiersProfiled(O->Amplifiers)?T70_AUDIO_AMP_PROFILE_APPLIED:T70_AUDIO_AMP_PROFILE_ABSENT;
+   ULONG Value=(MtkAudioAmplifiersProfiled(O->Amplifiers)?MTK_AUDIO_AMP_PROFILE_APPLIED:MTK_AUDIO_AMP_PROFILE_ABSENT)|O->Found;
    // Adapter power callbacks restore the hardware after Fast Startup or
    // hibernate. A refusal is recorded but does not fail a working Start.
    NTSTATUS Power=PcRegisterAdapterPowerManagement(static_cast<IAdapterPowerManagement *>(O),D);
-   if(Power==STATUS_SUCCESS)O->PowerRegistered=true;else Value|=T70_AUDIO_START_NO_POWER_RESTORE;
-   O->Record(T70AudioStageStarted,STATUS_SUCCESS,Power==STATUS_SUCCESS?0:(ULONG)Power,Value);
+   if(Power==STATUS_SUCCESS)O->PowerRegistered=true;else Value|=MTK_AUDIO_START_NO_POWER_RESTORE;
+   O->Record(MtkAudioStageStarted,STATUS_SUCCESS,Power==STATUS_SUCCESS?0:(ULONG)Power,Value);
+   O->Starting=false;MtkAudioAttemptEnd(P);
+   O->DiagStart(!(Value&MTK_AUDIO_AMP_PROFILE_ABSENT));
+   O->OpenCapture(I,R);
+   O->OpenFm(I,R);
    return STATUS_SUCCESS;
   }
-  O->Record(T70AudioStageEndpoint,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
+  O->Record(MtkAudioStageEndpoint,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
  }
  // Failed admission. Cleanup failure remains reachable from this FDO slot and
  // can be retried by Start/query-remove/remove.
- NTSTATUS Cleanup=T70AudioCyclicRelease(Slot);
+ O->Starting=false;
+ NTSTATUS Cleanup=MtkAudioCyclicRelease(Slot);
+ MtkAudioAttemptEnd(P);
  return Cleanup==STATUS_SUCCESS?S:Cleanup;
 }
 
@@ -441,7 +943,7 @@ void Runtime::Thread(void *Context){
    // Every exported proxy contributes a Parent ref; its final Release wakes us.
    LONG Gate=InterlockedCompareExchange(&O->Exports.Gate,0,0);
    if((Gate&0x3fffffff)==0){
-    NTSTATUS S=O->CleanupCpu();
+    Acquire(&O->StreamLock);NTSTATUS S=O->CleanupCpu();Drop(&O->StreamLock);
     KeAcquireSpinLock(&O->RefLock,&Q);O->RetirementStatus=S;
     if(S==STATUS_SUCCESS)O->Mode=ExitWait;
     else if(S!=STATUS_DEVICE_NOT_READY)O->Mode=Quarantined;
@@ -452,15 +954,24 @@ void Runtime::Thread(void *Context){
     KeReleaseSpinLock(&O->RefLock,Q);
    }
   }
+  // Live: render diagnostics (requested writes and the timer while a stream
+  // runs). Teardown closes them first; every other mode waits as before.
+  // A pin PortCls closed: its stream is stopped and freed first.
+  ULONG Retry=State==Live?O->ReclaimService():0;
+  ULONG Wait=State==Live?O->DiagService():0;
+  if(Retry&&(!Wait||Retry<Wait))Wait=Retry;
+  LARGE_INTEGER Timeout;Timeout.QuadPart=-10000LL*(LONGLONG)Wait;
   // A dedicated OS-pinned thread, not a system worker-pool thread. Quarantine
   // waits without automatic retries or resource release after uncertain STOP.
-  (void)KeWaitForSingleObject(&O->Changed,Executive,KernelMode,FALSE,nullptr);
+  (void)KeWaitForSingleObject(&O->Changed,Executive,KernelMode,FALSE,Wait?&Timeout:nullptr);
  }
 }
-NTSTATUS Runtime::Retire(T70_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
+NTSTATUS Runtime::Retire(MTK_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  if(!Slot||!Token||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  *Token=nullptr;auto O=static_cast<Runtime *>(Slot->Runtime);if(!O)return STATUS_SUCCESS;
  Slot->Removing=true;
+ O->DiagClose(false);
+ Acquire(&O->StreamLock);
  if(O->PowerRegistered){(void)PcUnregisterAdapterPowerManagement(O->Device);O->PowerRegistered=false;}
  // Amplifier targets are children of a framework parent on this FDO. Delete
  // them before PortCls can delete the FDO; never defer this to the CPU worker.
@@ -468,20 +979,20 @@ NTSTATUS Runtime::Retire(T70_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  auto &B=O->Board;
  NTSTATUS Calls=B.Port.Miniport?B.Port.Miniport->QuiesceCalls():STATUS_SUCCESS;
  if(Calls!=STATUS_SUCCESS)Slot->CleanupStatus=Calls;
- bool Eligible=Calls==STATUS_SUCCESS&&!Slot->SurpriseRemoved&&O->Factory.Closing&&!B.BeforeIrqClose&&!B.Started&&
+ bool Eligible=Calls==STATUS_SUCCESS&&!Slot->SurpriseRemoved&&!O->Capture&&!O->Fm&&O->Factory.Closing&&!B.BeforeIrqClose&&!B.Started&&
   (!B.Irq.Initialized||B.Irq.Closed)&&!B.Irq.Owner.Interrupt&&!B.Irq.Work&&!B.Irq.Owner.ConnectionUnknown&&
   !O->Endpoint.Connected&&!O->Endpoint.Registered&&!B.Port.Registered&&
   O->Endpoint.Closing&&B.Port.PublicationClosed&&
-  T70AudioExportQuiesce(&O->Exports)==STATUS_SUCCESS&&
-  T70AudioExportDrainServices(&O->Exports)==STATUS_SUCCESS;
+  MtkAudioExportQuiesce(&O->Exports)==STATUS_SUCCESS&&
+  MtkAudioExportDrainServices(&O->Exports)==STATUS_SUCCESS;
  // Finish device-resource teardown before the final REMOVE is forwarded. The
  // pre-created thread's OS reference remains; no new device reference is taken.
  if(Eligible){
   NTSTATUS S=STATUS_SUCCESS;
   if(B.Powered){S=PowerOff(O,&B.Mapping.Mapping);if(S==STATUS_SUCCESS)B.Powered=false;}
-  if(S==STATUS_SUCCESS&&B.Lease){S=T70AfeMappingEnd(&B.Mapping);if(S==STATUS_SUCCESS)B.Lease=false;}
-  if(S==STATUS_SUCCESS)S=T70AfeMappingRelease(&B.Mapping);
-  if(S==STATUS_SUCCESS&&B.DomainHeld){S=T70AudioDomainRelease(&O->Domain);if(S==STATUS_SUCCESS)B.DomainHeld=false;}
+  if(S==STATUS_SUCCESS&&B.Lease){S=MtkAfeMappingEnd(&B.Mapping);if(S==STATUS_SUCCESS)B.Lease=false;}
+  if(S==STATUS_SUCCESS)S=MtkAfeMappingRelease(&B.Mapping);
+  if(S==STATUS_SUCCESS&&B.DomainHeld){S=MtkAudioDomainRelease(&O->Domain);if(S==STATUS_SUCCESS)B.DomainHeld=false;}
   if(S!=STATUS_SUCCESS){Eligible=false;Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;}
  }
  KIRQL Q;KeAcquireSpinLock(&O->RefLock,&Q);
@@ -491,6 +1002,7 @@ NTSTATUS Runtime::Retire(T70_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  if(O->Mode!=Live){Eligible=false;Slot->CleanupStatus=STATUS_INVALID_DEVICE_STATE;}
  O->CpuEligible=Eligible;O->RetirementStatus=Slot->CleanupStatus;O->Mode=RetireAwait;
  KeReleaseSpinLock(&O->RefLock,Q);
+ Drop(&O->StreamLock);
  Slot->Runtime=nullptr;*Token=O; // transfer slot reference; thread waits for Forwarded
  return STATUS_SUCCESS;
 }
@@ -501,5 +1013,5 @@ void Runtime::Forwarded(void *Token){
  KeSetEvent(&O->Changed,IO_NO_INCREMENT,FALSE);KeReleaseSpinLock(&O->RefLock,Q);
  O->Release(); // consume token, no FDO/extension access after dispatch
 }
-NTSTATUS T70AudioCyclicRetire(T70_AUDIO_CYCLIC_DEVICE *S,void **T){return Runtime::Retire(S,T);}
-void T70AudioCyclicForwardReturned(void *T){Runtime::Forwarded(T);}
+NTSTATUS MtkAudioCyclicRetire(MTK_AUDIO_CYCLIC_DEVICE *S,void **T){return Runtime::Retire(S,T);}
+void MtkAudioCyclicForwardReturned(void *T){Runtime::Forwarded(T);}

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "ButtonsCore.h"
 
-#define MTK_BUTTONS_CORE_SIGNATURE 0x42373054U
+#define MTK_BUTTONS_CORE_SIGNATURE 0x42373055U
 
 static void MtkButtonsZero(void *Buffer, uint32_t Length) {
   uint8_t *Bytes = (uint8_t *)Buffer;
@@ -15,13 +15,16 @@ static int MtkButtonsCoreValid(const MTK_BUTTONS_CORE *Core) {
   return Core != 0 && Core->Signature == MTK_BUTTONS_CORE_SIGNATURE;
 }
 
-static uint8_t MtkButtonsButtonBit(uint8_t Button) {
-  switch (Button) {
-    case MtkButtonPower: return MTK_BUTTON_STATE_POWER;
-    case MtkButtonVolumeUp: return MTK_BUTTON_STATE_VOLUME_UP;
-    case MtkButtonVolumeDown: return MTK_BUTTON_STATE_VOLUME_DOWN;
-    default: return 0;
-  }
+static uint8_t MtkButtonsVolumeBit(uint8_t Button) {
+  if (Button == MtkButtonVolumeUp) return MTK_BUTTON_STATE_VOLUME_UP;
+  if (Button == MtkButtonVolumeDown) return MTK_BUTTON_STATE_VOLUME_DOWN;
+  return 0;
+}
+
+static uint32_t MtkButtonsKeyIndex(uint8_t Button) {
+  if (Button == MtkButtonVolumeUp) return MTK_BUTTON_KEY_VOLUME_UP;
+  if (Button == MtkButtonVolumeDown) return MTK_BUTTON_KEY_VOLUME_DOWN;
+  return MTK_BUTTON_KEY_POWER;
 }
 
 MTK_BUTTONS_CORE_STATUS MtkButtonsCoreInitialize(MTK_BUTTONS_CORE *Core) {
@@ -30,345 +33,354 @@ MTK_BUTTONS_CORE_STATUS MtkButtonsCoreInitialize(MTK_BUTTONS_CORE *Core) {
   }
   MtkButtonsZero(Core, (uint32_t)sizeof(*Core));
   Core->Signature = MTK_BUTTONS_CORE_SIGNATURE;
-  Core->NextToken = 1;
   return MtkButtonsCoreSuccess;
 }
 
-static uint8_t MtkButtonsPhysicalState(
-  const MTK_BUTTON_KPD_SAMPLE *KpdSample,
-  uint16_t PmicTopStatus
-  ) {
-  uint8_t Pressed = 0;
-  if ((KpdSample->StatusWord0 & 0x0001U) == 0) {
-    Pressed |= MTK_BUTTON_STATE_VOLUME_UP;
+int MtkButtonsCoreDecodeKpd(const MTK_BUTTON_KPD_SAMPLE *Sample,
+                            uint8_t *Pressed) {
+  uint8_t State = 0;
+  if (Sample == 0 || Pressed == 0) {
+    return 0;
   }
-  if ((KpdSample->StatusWord0 & 0x0002U) == 0) {
-    Pressed |= MTK_BUTTON_STATE_VOLUME_DOWN;
+  /* A working matrix idles with every status bit high (released); all low,
+     MEM5 included, is what an unclocked or absent block reads. */
+  if (Sample->Mem[0] == 0 && Sample->Mem[1] == 0 && Sample->Mem[2] == 0 &&
+      Sample->Mem[3] == 0 &&
+      (Sample->Mem[4] & MTK_BUTTON_KPD_MEM5_MASK) == 0) {
+    return 0;
   }
-  if ((PmicTopStatus & 0x0002U) == 0) {
-    Pressed |= MTK_BUTTON_STATE_POWER;
+  if ((Sample->Mem[0] & MTK_BUTTON_KPD_VOLUME_UP_BIT) == 0) {
+    State |= MTK_BUTTON_STATE_VOLUME_UP;
   }
-  return Pressed;
+  if ((Sample->Mem[0] & MTK_BUTTON_KPD_VOLUME_DOWN_BIT) == 0) {
+    State |= MTK_BUTTON_STATE_VOLUME_DOWN;
+  }
+  *Pressed = State;
+  return 1;
 }
 
-static void MtkButtonsAppend(
-  MTK_BUTTON_ACTION *Actions,
-  uint8_t *Count,
-  uint8_t Button,
-  uint8_t Pressed
-  ) {
-  Actions[*Count].Button = Button;
-  Actions[*Count].Pressed = Pressed;
-  Actions[*Count].Reserved = 0;
-  ++*Count;
-}
-
-static int MtkButtonsTokensAvailable(
-  const MTK_BUTTONS_CORE *Core,
-  uint8_t Needed
-  ) {
-  if (Needed == 0) {
-    return 1;
+static int MtkButtonsEnqueue(MTK_BUTTONS_CORE *Core, uint8_t Button,
+                             uint8_t Pressed, uint8_t Resync, uint32_t NowMs) {
+  MTK_BUTTON_ACTION *Slot;
+  if (Core->Count >= MTK_BUTTON_QUEUE_CAPACITY) {
+    return 0;
   }
-  return Core->NextToken != 0 &&
-         (uint32_t)Needed <= (uint32_t)(0xffffffffU - Core->NextToken);
+  Slot = &Core->Queue[(Core->Head + Core->Count) % MTK_BUTTON_QUEUE_CAPACITY];
+  Slot->Button = Button;
+  Slot->Pressed = Pressed;
+  Slot->Resync = Resync;
+  Slot->Reserved = 0;
+  Slot->QueuedMs = NowMs;
+  ++Core->Count;
+  return 1;
 }
 
-static void MtkButtonsCommitBatch(
-  MTK_BUTTONS_CORE *Core,
-  MTK_BUTTON_ACTION *Pending,
-  uint8_t Needed
-  ) {
+static void MtkButtonsPop(MTK_BUTTONS_CORE *Core) {
+  MtkButtonsZero(&Core->Queue[Core->Head], (uint32_t)sizeof(Core->Queue[0]));
+  Core->Head = (uint8_t)((Core->Head + 1U) % MTK_BUTTON_QUEUE_CAPACITY);
+  --Core->Count;
+  if (Core->Count == 0) {
+    Core->Head = 0;
+  }
+}
+
+static int MtkButtonsVolumeQueued(const MTK_BUTTONS_CORE *Core) {
   uint8_t Index;
-  for (Index = 0; Index < Needed; ++Index) {
-    uint8_t Tail = (uint8_t)((Core->ActionHead + Core->ActionCount) %
-                             MTK_BUTTON_ACTION_CAPACITY);
-    Pending[Index].Token = Core->NextToken++;
-    Core->Actions[Tail] = Pending[Index];
-    ++Core->ActionCount;
-  }
-}
-
-MTK_BUTTONS_CORE_STATUS
-MtkButtonsCoreSample(
-  MTK_BUTTONS_CORE *Core,
-  const MTK_BUTTON_KPD_SAMPLE *KpdSample,
-  uint16_t PmicTopStatus,
-  uint32_t ValidFlags
-  ) {
-  uint8_t Physical, Old, Suppressed, NewSuppressed;
-  uint8_t PressedEdges, ReleasedEdges;
-  uint8_t Needed = 0;
-  MTK_BUTTON_ACTION Pending[3];
-
-  if (!MtkButtonsCoreValid(Core) || KpdSample == 0 ||
-      (ValidFlags & ~MTK_BUTTON_SAMPLE_ALL_VALID) != 0) {
-    return MtkButtonsCoreInvalid;
-  }
-  if (Core->Quarantined) {
-    return MtkButtonsCoreQuarantined;
-  }
-  if (ValidFlags != MTK_BUTTON_SAMPLE_ALL_VALID) {
-    return MtkButtonsCoreNotReady;
-  }
-  if ((KpdSample->Enable & 0x0001U) == 0 ||
-      (KpdSample->Debounce & 0x3fffU) != 1024U) {
-    return MtkButtonsCoreNotReady;
-  }
-
-  Physical = MtkButtonsPhysicalState(KpdSample, PmicTopStatus);
-  if (!Core->BaselineValid) {
-    Core->PhysicalPressed = Physical;
-    Core->SuppressUntilRelease = Physical;
-    Core->BaselineValid = 1;
-    return MtkButtonsCoreSuccess;
-  }
-
-  Old = Core->PhysicalPressed;
-  Suppressed = Core->SuppressUntilRelease;
-  NewSuppressed = (uint8_t)(Suppressed & Physical);
-  PressedEdges = (uint8_t)((Physical & (uint8_t)~Old) & (uint8_t)~Suppressed);
-  ReleasedEdges = (uint8_t)((Old & (uint8_t)~Physical) & (uint8_t)~Suppressed);
-
-  /* Release non-power controls first. A simultaneous power release is last. */
-  if (ReleasedEdges & MTK_BUTTON_STATE_VOLUME_DOWN) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeDown, 0);
-  }
-  if (ReleasedEdges & MTK_BUTTON_STATE_VOLUME_UP) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeUp, 0);
-  }
-  /* Press power first so a chord becomes visible before the other new key. */
-  if (PressedEdges & MTK_BUTTON_STATE_POWER) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonPower, 1);
-  }
-  if (PressedEdges & MTK_BUTTON_STATE_VOLUME_UP) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeUp, 1);
-  }
-  if (PressedEdges & MTK_BUTTON_STATE_VOLUME_DOWN) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeDown, 1);
-  }
-  if (ReleasedEdges & MTK_BUTTON_STATE_POWER) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonPower, 0);
-  }
-
-  if ((uint32_t)Core->ActionCount + Needed > MTK_BUTTON_ACTION_CAPACITY) {
-    Core->Quarantined = 1;
-    return MtkButtonsCoreQueueFull;
-  }
-  if (!MtkButtonsTokensAvailable(Core, Needed)) {
-    Core->Quarantined = 1;
-    return MtkButtonsCoreQuarantined;
-  }
-
-  MtkButtonsCommitBatch(Core, Pending, Needed);
-  Core->PhysicalPressed = Physical;
-  Core->SuppressUntilRelease = NewSuppressed;
-  return MtkButtonsCoreSuccess;
-}
-
-MTK_BUTTONS_CORE_STATUS
-MtkButtonsCoreSamplePmicSnapshot(
-  MTK_BUTTONS_CORE *Core,
-  const MTK_BUTTON_KPD_SAMPLE *KpdSample,
-  uint16_t TopStatus,
-  uint8_t PowerEventMask,
-  uint64_t SnapshotGeneration,
-  uint32_t ValidFlags
-  ) {
-  uint8_t Physical, Old, Suppressed, NewSuppressed;
-  uint8_t PressedEdges, ReleasedEdges;
-  uint8_t PowerUp = 0, PowerDown = 0, PowerTapDownUp = 0;
-  uint8_t PowerTapUpDown = 0;
-  uint8_t Needed = 0;
-  MTK_BUTTON_ACTION Pending[5];
-
-  if (!MtkButtonsCoreValid(Core) || KpdSample == 0 || SnapshotGeneration == 0 ||
-      (ValidFlags & ~MTK_BUTTON_SAMPLE_ALL_VALID) != 0 ||
-      (PowerEventMask & (uint8_t)~MTK_BUTTON_POWER_EVENT_MASK) != 0) {
-    return MtkButtonsCoreInvalid;
-  }
-  if (Core->Quarantined) {
-    return MtkButtonsCoreQuarantined;
-  }
-  if (ValidFlags != MTK_BUTTON_SAMPLE_ALL_VALID ||
-      (KpdSample->Enable & 0x0001U) == 0 ||
-      (KpdSample->Debounce & 0x3fffU) != 1024U) {
-    return MtkButtonsCoreNotReady;
-  }
-  if (SnapshotGeneration <= Core->LastSnapshotGeneration) {
-    return MtkButtonsCoreNotReady;
-  }
-
-  Physical = MtkButtonsPhysicalState(KpdSample, TopStatus);
-  if (!Core->BaselineValid) {
-    Core->PhysicalPressed = Physical;
-    Core->SuppressUntilRelease = Physical;
-    Core->BaselineValid = 1;
-    Core->LastSnapshotGeneration = SnapshotGeneration;
-    return MtkButtonsCoreSuccess;
-  }
-
-  Old = Core->PhysicalPressed;
-  Suppressed = Core->SuppressUntilRelease;
-  NewSuppressed = (uint8_t)(Suppressed & Physical);
-  PressedEdges = (uint8_t)((Physical & (uint8_t)~Old) & (uint8_t)~Suppressed);
-  ReleasedEdges = (uint8_t)((Old & (uint8_t)~Physical) & (uint8_t)~Suppressed);
-
-  if ((Suppressed & MTK_BUTTON_STATE_POWER) == 0 &&
-      ((Old ^ Physical) & MTK_BUTTON_STATE_POWER) == 0) {
-    if ((Old & MTK_BUTTON_STATE_POWER) == 0 &&
-        (PowerEventMask & MTK_BUTTON_POWER_EVENT_PRESSED) != 0) {
-      PowerTapDownUp = 1;
-    } else if ((Old & MTK_BUTTON_STATE_POWER) != 0 &&
-               (PowerEventMask & MTK_BUTTON_POWER_EVENT_RELEASED) != 0) {
-      PowerTapUpDown = 1;
+  for (Index = 0; Index < Core->Count; ++Index) {
+    if (MtkButtonsVolumeBit(
+          Core->Queue[(Core->Head + Index) % MTK_BUTTON_QUEUE_CAPACITY].Button)) {
+      return 1;
     }
   }
-  PowerUp = (uint8_t)(((PressedEdges & MTK_BUTTON_STATE_POWER) != 0) ||
-                      PowerTapDownUp);
-  PowerDown = (uint8_t)(((ReleasedEdges & MTK_BUTTON_STATE_POWER) != 0) ||
-                        PowerTapDownUp);
+  return 0;
+}
 
-  /* Keep volume release order; a captured down/down power cycle is release-first. */
-  if (ReleasedEdges & MTK_BUTTON_STATE_VOLUME_DOWN) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeDown, 0);
+/* Remove every queued volume write, keeping power writes in order. */
+static uint32_t MtkButtonsDropVolume(MTK_BUTTONS_CORE *Core) {
+  MTK_BUTTON_ACTION Kept[MTK_BUTTON_QUEUE_CAPACITY];
+  uint8_t Index, KeptCount = 0;
+  uint32_t Dropped = 0;
+  for (Index = 0; Index < Core->Count; ++Index) {
+    MTK_BUTTON_ACTION *Entry =
+      &Core->Queue[(Core->Head + Index) % MTK_BUTTON_QUEUE_CAPACITY];
+    if (MtkButtonsVolumeBit(Entry->Button)) {
+      ++Dropped;
+    } else {
+      Kept[KeptCount++] = *Entry;
+    }
   }
-  if (ReleasedEdges & MTK_BUTTON_STATE_VOLUME_UP) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeUp, 0);
+  MtkButtonsZero(Core->Queue, (uint32_t)sizeof(Core->Queue));
+  for (Index = 0; Index < KeptCount; ++Index) {
+    Core->Queue[Index] = Kept[Index];
   }
-  if (PowerTapUpDown) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonPower, 0);
-    MtkButtonsAppend(Pending, &Needed, MtkButtonPower, 1);
-  } else if (PowerUp) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonPower, 1);
+  Core->Head = 0;
+  Core->Count = KeptCount;
+  return Dropped;
+}
+
+/* Queue toggles that move the wanted volume state to NewWanted. Once a
+   toggle could not be queued, later changes wait for the resynchronization so
+   that press/release pairs never split. */
+static void MtkButtonsApplyVolume(MTK_BUTTONS_CORE *Core, uint8_t NewWanted,
+                                  uint32_t NowMs) {
+  static const uint8_t Order[4][2] = {
+    { MTK_BUTTON_STATE_VOLUME_DOWN, 0 }, { MTK_BUTTON_STATE_VOLUME_UP, 0 },
+    { MTK_BUTTON_STATE_VOLUME_UP, 1 }, { MTK_BUTTON_STATE_VOLUME_DOWN, 1 }
+  };
+  uint8_t Changed = (uint8_t)(NewWanted ^ Core->VolumeWanted);
+  uint32_t Index;
+
+  if (Changed & NewWanted & MTK_BUTTON_STATE_VOLUME_UP) {
+    Core->VolumeWantedSinceMs[0] = NowMs;
   }
-  if (PressedEdges & MTK_BUTTON_STATE_VOLUME_UP) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeUp, 1);
+  if (Changed & NewWanted & MTK_BUTTON_STATE_VOLUME_DOWN) {
+    Core->VolumeWantedSinceMs[1] = NowMs;
   }
-  if (PressedEdges & MTK_BUTTON_STATE_VOLUME_DOWN) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeDown, 1);
+  for (Index = 0; Index < 4U && !Core->ResyncPending; ++Index) {
+    uint8_t Bit = Order[Index][0];
+    uint8_t Pressed = Order[Index][1];
+    if ((Changed & Bit) == 0 || ((NewWanted & Bit) != 0) != (Pressed != 0)) {
+      continue;
+    }
+    if (!MtkButtonsEnqueue(Core,
+                           Bit == MTK_BUTTON_STATE_VOLUME_UP
+                             ? (uint8_t)MtkButtonVolumeUp
+                             : (uint8_t)MtkButtonVolumeDown,
+                           Pressed, 0, NowMs)) {
+      ++Core->QueueOverflows;
+      Core->ResyncPending = 1;
+    }
   }
-  if (!PowerTapUpDown && PowerDown) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonPower, 0);
+  Core->VolumeWanted = NewWanted;
+}
+
+static uint8_t MtkButtonsHoldLimit(MTK_BUTTONS_CORE *Core, uint8_t Wanted,
+                                   uint32_t NowMs) {
+  static const uint8_t Bits[2] = {
+    MTK_BUTTON_STATE_VOLUME_UP, MTK_BUTTON_STATE_VOLUME_DOWN
+  };
+  uint32_t Index;
+  for (Index = 0; Index < 2U; ++Index) {
+    uint8_t Bit = Bits[Index];
+    if ((Wanted & Core->VolumeWanted & Bit) != 0 &&
+        (uint32_t)(NowMs - Core->VolumeWantedSinceMs[Index]) >=
+          MTK_BUTTON_VOLUME_HOLD_LIMIT_MS) {
+      Core->VolumeSuppressed |= Bit;
+      Wanted &= (uint8_t)~Bit;
+      ++Core->HoldLimitReleases;
+    }
+  }
+  return Wanted;
+}
+
+MTK_BUTTONS_CORE_STATUS MtkButtonsCoreSampleVolume(
+  MTK_BUTTONS_CORE *Core,
+  const MTK_BUTTON_KPD_SAMPLE *Sample,
+  uint32_t NowMs) {
+  uint8_t Physical = 0, Changed, NewWanted;
+
+  if (!MtkButtonsCoreValid(Core) || Sample == 0) {
+    return MtkButtonsCoreInvalid;
+  }
+  if (!MtkButtonsCoreDecodeKpd(Sample, &Physical)) {
+    ++Core->InvalidKpdSamples;
+    return MtkButtonsCoreNotReady;
+  }
+  if (!Core->VolumeBaselineValid) {
+    Core->VolumeBaselineValid = 1;
+    Core->VolumePhysical = Physical;
+    Core->VolumeSuppressed = Physical;
+    if (Physical & MTK_BUTTON_STATE_VOLUME_UP) ++Core->SuppressedAtBaseline;
+    if (Physical & MTK_BUTTON_STATE_VOLUME_DOWN) ++Core->SuppressedAtBaseline;
+    MtkButtonsApplyVolume(Core, 0, NowMs);
+    if (Core->VolumeDelivered != Core->VolumeWanted) {
+      Core->ResyncPending = 1;
+    }
+    return MtkButtonsCoreSuccess;
   }
 
-  if ((uint32_t)Core->ActionCount + Needed > MTK_BUTTON_ACTION_CAPACITY) {
-    Core->Quarantined = 1;
-    return MtkButtonsCoreQueueFull;
+  Changed = (uint8_t)(Physical ^ Core->VolumePhysical);
+  if (Changed & MTK_BUTTON_STATE_VOLUME_UP) {
+    if (Physical & MTK_BUTTON_STATE_VOLUME_UP) ++Core->Presses[MTK_BUTTON_KEY_VOLUME_UP];
+    else ++Core->Releases[MTK_BUTTON_KEY_VOLUME_UP];
   }
-  if (!MtkButtonsTokensAvailable(Core, Needed)) {
-    Core->Quarantined = 1;
-    return MtkButtonsCoreQuarantined;
+  if (Changed & MTK_BUTTON_STATE_VOLUME_DOWN) {
+    if (Physical & MTK_BUTTON_STATE_VOLUME_DOWN) ++Core->Presses[MTK_BUTTON_KEY_VOLUME_DOWN];
+    else ++Core->Releases[MTK_BUTTON_KEY_VOLUME_DOWN];
   }
-
-  MtkButtonsCommitBatch(Core, Pending, Needed);
-  Core->PhysicalPressed = Physical;
-  Core->SuppressUntilRelease = NewSuppressed;
-  Core->LastSnapshotGeneration = SnapshotGeneration;
+  Core->VolumePhysical = Physical;
+  Core->VolumeSuppressed &= Physical;
+  NewWanted = (uint8_t)(Physical & (uint8_t)~Core->VolumeSuppressed);
+  NewWanted = MtkButtonsHoldLimit(Core, NewWanted, NowMs);
+  MtkButtonsApplyVolume(Core, NewWanted, NowMs);
   return MtkButtonsCoreSuccess;
 }
 
-MTK_BUTTONS_CORE_STATUS
-MtkButtonsCorePeekAction(
-  const MTK_BUTTONS_CORE *Core,
-  MTK_BUTTON_ACTION *Action
-  ) {
+void MtkButtonsCoreCheckHoldLimit(MTK_BUTTONS_CORE *Core, uint32_t NowMs) {
+  uint8_t Wanted;
+  if (!MtkButtonsCoreValid(Core) || !Core->VolumeBaselineValid) {
+    return;
+  }
+  Wanted = MtkButtonsHoldLimit(Core, Core->VolumeWanted, NowMs);
+  MtkButtonsApplyVolume(Core, Wanted, NowMs);
+}
+
+MTK_BUTTONS_CORE_STATUS MtkButtonsCoreSamplePower(
+  MTK_BUTTONS_CORE *Core,
+  uint16_t TopStatus,
+  uint8_t EventMask,
+  uint8_t EventsTrusted,
+  uint32_t NowMs) {
+  uint8_t Physical;
+  uint8_t Press = 0;
+
+  if (!MtkButtonsCoreValid(Core) || EventsTrusted > 1 ||
+      (EventMask & (uint8_t)~MTK_BUTTON_POWER_EVENT_MASK) != 0) {
+    return MtkButtonsCoreInvalid;
+  }
+  Physical = (uint8_t)((TopStatus & MTK_BUTTON_PMIC_PWRKEY_LEVEL_BIT) == 0);
+  if (!Core->PowerBaselineValid) {
+    Core->PowerBaselineValid = 1;
+    Core->PowerPhysical = Physical;
+    Core->PowerSuppressed = Physical;
+    if (Physical) ++Core->SuppressedAtBaseline;
+    return MtkButtonsCoreSuccess;
+  }
+
+  if (Physical && !Core->PowerPhysical) {
+    ++Core->Presses[MTK_BUTTON_KEY_POWER];
+    Press = 1;
+  } else if (!Physical && Core->PowerPhysical) {
+    ++Core->Releases[MTK_BUTTON_KEY_POWER];
+  } else if (!Physical && !Core->PowerPhysical && EventsTrusted &&
+             (EventMask & MTK_BUTTON_POWER_EVENT_PRESSED) != 0) {
+    /* Up at both samples, but the PMIC captured a press since the status was
+       last cleared: a complete tap between two samples. */
+    ++Core->PowerTaps;
+    ++Core->Presses[MTK_BUTTON_KEY_POWER];
+    ++Core->Releases[MTK_BUTTON_KEY_POWER];
+    Press = 1;
+  }
+  Core->PowerPhysical = Physical;
+  Core->PowerSuppressed = (uint8_t)(Core->PowerSuppressed && Physical);
+  if (Press && !MtkButtonsEnqueue(Core, MtkButtonPower, 1, 0, NowMs)) {
+    ++Core->QueueOverflows;
+  }
+  return MtkButtonsCoreSuccess;
+}
+
+static void MtkButtonsDropStale(MTK_BUTTONS_CORE *Core, uint32_t NowMs) {
+  while (Core->Count != 0) {
+    MTK_BUTTON_ACTION *Head = &Core->Queue[Core->Head];
+    if ((uint32_t)(NowMs - Head->QueuedMs) <= MTK_BUTTON_ACTION_MAX_AGE_MS) {
+      return;
+    }
+    if (MtkButtonsVolumeBit(Head->Button)) {
+      Core->StaleDropped += MtkButtonsDropVolume(Core);
+      Core->ResyncPending = 1;
+    } else {
+      MtkButtonsPop(Core);
+      ++Core->StaleDropped;
+    }
+  }
+}
+
+static void MtkButtonsQueueResync(MTK_BUTTONS_CORE *Core, uint32_t NowMs) {
+  uint8_t Release = (uint8_t)(Core->VolumeDelivered & (uint8_t)~Core->VolumeWanted);
+  uint8_t Press = (uint8_t)(Core->VolumeWanted & (uint8_t)~Core->VolumeDelivered);
+  int Queued = 1;
+
+  Core->ResyncPending = 0;
+  if ((Release | Press) == 0) {
+    return;
+  }
+  ++Core->Resyncs;
+  if (Release & MTK_BUTTON_STATE_VOLUME_DOWN)
+    Queued &= MtkButtonsEnqueue(Core, MtkButtonVolumeDown, 0, 1, NowMs);
+  if (Release & MTK_BUTTON_STATE_VOLUME_UP)
+    Queued &= MtkButtonsEnqueue(Core, MtkButtonVolumeUp, 0, 1, NowMs);
+  if (Press & MTK_BUTTON_STATE_VOLUME_UP)
+    Queued &= MtkButtonsEnqueue(Core, MtkButtonVolumeUp, 1, 1, NowMs);
+  if (Press & MTK_BUTTON_STATE_VOLUME_DOWN)
+    Queued &= MtkButtonsEnqueue(Core, MtkButtonVolumeDown, 1, 1, NowMs);
+  if (!Queued) {
+    ++Core->QueueOverflows;
+    Core->StaleDropped += MtkButtonsDropVolume(Core);
+    Core->ResyncPending = 1;
+  }
+}
+
+MTK_BUTTONS_CORE_STATUS MtkButtonsCorePeek(MTK_BUTTONS_CORE *Core,
+                                           uint32_t NowMs,
+                                           MTK_BUTTON_ACTION *Action) {
   if (!MtkButtonsCoreValid(Core) || Action == 0) {
     return MtkButtonsCoreInvalid;
   }
-  if (Core->Quarantined) {
-    return MtkButtonsCoreQuarantined;
+  MtkButtonsDropStale(Core, NowMs);
+  if (Core->ResyncPending && !MtkButtonsVolumeQueued(Core)) {
+    MtkButtonsQueueResync(Core, NowMs);
   }
-  if (Core->ActionCount == 0) {
+  if (Core->Count == 0) {
     return MtkButtonsCoreNotReady;
   }
-  *Action = Core->Actions[Core->ActionHead];
+  *Action = Core->Queue[Core->Head];
   return MtkButtonsCoreSuccess;
 }
 
-MTK_BUTTONS_CORE_STATUS
-MtkButtonsCoreCompleteAction(
-  MTK_BUTTONS_CORE *Core,
-  const MTK_BUTTON_ACTION *Action,
-  uint8_t ExactWriteSucceeded
-  ) {
-  MTK_BUTTON_ACTION *Head;
+MTK_BUTTONS_CORE_STATUS MtkButtonsCoreComplete(MTK_BUTTONS_CORE *Core,
+                                               const MTK_BUTTON_ACTION *Action,
+                                               uint8_t Delivered) {
+  const MTK_BUTTON_ACTION *Head;
   uint8_t Bit;
 
-  if (!MtkButtonsCoreValid(Core) || Action == 0 || ExactWriteSucceeded > 1) {
+  if (!MtkButtonsCoreValid(Core) || Action == 0 || Delivered > 1) {
     return MtkButtonsCoreInvalid;
   }
-  if (Core->Quarantined) {
-    return MtkButtonsCoreQuarantined;
-  }
-  if (Core->ActionCount == 0) {
+  if (Core->Count == 0) {
     return MtkButtonsCoreNotReady;
   }
-  Head = &Core->Actions[Core->ActionHead];
-  if (Head->Token != Action->Token || Head->Button != Action->Button ||
-      Head->Pressed != Action->Pressed || Head->Reserved != Action->Reserved) {
+  Head = &Core->Queue[Core->Head];
+  if (Head->Button != Action->Button || Head->Pressed != Action->Pressed ||
+      Head->Resync != Action->Resync || Head->QueuedMs != Action->QueuedMs) {
     return MtkButtonsCoreInvalid;
   }
-  if (!ExactWriteSucceeded) {
-    Core->Quarantined = 1;
-    return MtkButtonsCoreIoUncertain;
+  if (!Delivered) {
+    return MtkButtonsCoreSuccess;
   }
-
-  Bit = MtkButtonsButtonBit(Head->Button);
-  if (Bit == 0 || Head->Pressed > 1 ||
-      (Head->Pressed && (Core->DeliveredPressed & Bit)) ||
-      (!Head->Pressed && !(Core->DeliveredPressed & Bit))) {
-    Core->Quarantined = 1;
-    return MtkButtonsCoreIoUncertain;
+  Bit = MtkButtonsVolumeBit(Head->Button);
+  if (Bit != 0) {
+    /* Every accepted write toggles the inbox state. */
+    if (((Core->VolumeDelivered & Bit) != 0) == (Head->Pressed != 0)) {
+      Core->ResyncPending = 1;
+    }
+    Core->VolumeDelivered ^= Bit;
   }
-  if (Head->Pressed) {
-    Core->DeliveredPressed |= Bit;
-  } else {
-    Core->DeliveredPressed &= (uint8_t)~Bit;
-  }
-  MtkButtonsZero(Head, (uint32_t)sizeof(*Head));
-  Core->ActionHead = (uint8_t)((Core->ActionHead + 1U) %
-                               MTK_BUTTON_ACTION_CAPACITY);
-  --Core->ActionCount;
+  ++Core->Delivered[MtkButtonsKeyIndex(Head->Button)];
+  MtkButtonsPop(Core);
   return MtkButtonsCoreSuccess;
 }
 
-MTK_BUTTONS_CORE_STATUS MtkButtonsCoreQueueReleaseAll(MTK_BUTTONS_CORE *Core) {
-  MTK_BUTTON_ACTION Pending[3];
-  uint8_t Needed = 0;
-  uint8_t Delivered;
-
+MTK_BUTTONS_CORE_STATUS MtkButtonsCoreQueueReleaseAll(MTK_BUTTONS_CORE *Core,
+                                                      uint32_t NowMs,
+                                                      uint32_t *Dropped) {
+  uint32_t Count;
   if (!MtkButtonsCoreValid(Core)) {
     return MtkButtonsCoreInvalid;
   }
-  if (Core->Quarantined) {
-    return MtkButtonsCoreQuarantined;
+  Count = Core->Count;
+  MtkButtonsZero(Core->Queue, (uint32_t)sizeof(Core->Queue));
+  Core->Head = 0;
+  Core->Count = 0;
+  Core->StaleDropped += Count;
+  if (Dropped != 0) {
+    *Dropped = Count;
   }
-  if (Core->ActionCount != 0) {
-    return MtkButtonsCoreNotReady;
-  }
-
-  Delivered = Core->DeliveredPressed;
-  if (Delivered & MTK_BUTTON_STATE_VOLUME_DOWN) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeDown, 0);
-  }
-  if (Delivered & MTK_BUTTON_STATE_VOLUME_UP) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonVolumeUp, 0);
-  }
-  if (Delivered & MTK_BUTTON_STATE_POWER) {
-    MtkButtonsAppend(Pending, &Needed, MtkButtonPower, 0);
-  }
-
-  if ((uint32_t)Core->ActionCount + Needed > MTK_BUTTON_ACTION_CAPACITY ||
-      !MtkButtonsTokensAvailable(Core, Needed)) {
-    Core->Quarantined = 1;
-    return MtkButtonsCoreQuarantined;
-  }
-
-  MtkButtonsCommitBatch(Core, Pending, Needed);
-
-  /* After resume, don't synthesize a fresh press for a key held over D0. */
-  Core->SuppressUntilRelease = Core->PhysicalPressed;
+  Core->ResyncPending = 0;
+  Core->VolumeWanted = 0;
+  if (Core->VolumeDelivered & MTK_BUTTON_STATE_VOLUME_DOWN)
+    (void)MtkButtonsEnqueue(Core, MtkButtonVolumeDown, 0, 1, NowMs);
+  if (Core->VolumeDelivered & MTK_BUTTON_STATE_VOLUME_UP)
+    (void)MtkButtonsEnqueue(Core, MtkButtonVolumeUp, 0, 1, NowMs);
   return MtkButtonsCoreSuccess;
 }
 
@@ -376,14 +388,17 @@ MTK_BUTTONS_CORE_STATUS MtkButtonsCoreResetBaseline(MTK_BUTTONS_CORE *Core) {
   if (!MtkButtonsCoreValid(Core)) {
     return MtkButtonsCoreInvalid;
   }
-  if (Core->Quarantined) {
-    return MtkButtonsCoreQuarantined;
-  }
-  if (Core->ActionCount != 0 || Core->DeliveredPressed != 0) {
-    return MtkButtonsCoreNotReady;
-  }
-  Core->BaselineValid = 0;
-  Core->PhysicalPressed = 0;
-  Core->SuppressUntilRelease = 0;
+  Core->StaleDropped += Core->Count;
+  MtkButtonsZero(Core->Queue, (uint32_t)sizeof(Core->Queue));
+  Core->Head = 0;
+  Core->Count = 0;
+  Core->VolumeBaselineValid = 0;
+  Core->VolumePhysical = 0;
+  Core->VolumeSuppressed = 0;
+  Core->VolumeWanted = 0;
+  Core->PowerBaselineValid = 0;
+  Core->PowerPhysical = 0;
+  Core->PowerSuppressed = 0;
+  Core->ResyncPending = (uint8_t)(Core->VolumeDelivered != 0);
   return MtkButtonsCoreSuccess;
 }

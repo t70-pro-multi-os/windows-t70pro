@@ -1,6 +1,6 @@
 # BTIF FIFO driver
 
-The KMDF driver owns the T70 Pro BTIF resources declared by `Btif.asl`.
+The KMDF driver owns the tablet BTIF resources declared by `RadioBtif.asl`.
 
 | DT/ACPI index | Resource |
 |---|---|
@@ -106,25 +106,25 @@ consumed prefix so the caller can retain the suffix. A partial TX acceptance
 requires stream recovery. The KMDF owner now serializes HCI with STP and binds the BTHX read/write
 queues. After full-mode negotiation, D0 startup sends the WMT Bluetooth
 function-on command and waits up to two seconds for the firmware status and
-the STP/FIFO queues to drain. The function ID `0` matches `WMTDRV_TYPE_BT=0` in the T70 kernel-reference
+the STP/FIFO queues to drain. The function ID `0` matches `WMTDRV_TYPE_BT=0` in the tablet kernel-reference
 `wmt_exp.h` at commit `a71515dbaf0d539ffb36416f14186dad17eef743` (header SHA-256
 `47d802fc0fe3df51d87dd35ce67c511ca970c7e4de5a06f340ae088be1af2054`).
 
-`T70BtBthxRequest` processes static version/capability requests before the
+`MtkBtBthxRequest` processes static version/capability requests before the
 BTIF session exists, since the Bluetooth child receives them before D0.
 The BTHX child forwards static queries and HCI data through non-power-managed
 parent queues; HCI data still requires an active BTIF session. The adapter validates
 the WDK version, capabilities and packet buffers. Packet reads preserve data when their buffers are too short. An
-accepted write reports pending until `T70BtBthxService` moves its whole STP
+accepted write reports pending until `MtkBtBthxService` moves its whole STP
 frame into the BTIF FIFO. Shared WMT frames queued earlier are included in the
 bytes ahead of the write. Cancellation completes the request without
 replaying the packet and lets its already-enqueued frame drain in order.
-The current capability reply advertises `ScoSupportNone` and zero SCO channels. Microsoft requires `ScoSupportHCIBypass` and one SCO channel; a capability reply that does not meet this contract prevents the Bluetooth stack from loading ([BTHX capability contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthxddi/ni-bthxddi-ioctl_bthx_query_capabilities)). T70 is a non-USB controller whose HFP voice path must use a sideband audio channel. Until the WCN owner exposes the T70 SCO SRAM/IRQ path and an HFP bypass audio endpoint uses it, this BTIF BTHX child is not a usable Windows radio. The WMT function-on path has host coverage only; firmware acknowledgement, signed package installation, Windows loading and RF exchange remain unverified.
+The capability reply advertises `ScoSupportHCIBypass` with one SCO channel, as the [BTHX capability contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthxddi/ni-bthxddi-ioctl_bthx_query_capabilities) requires; any other reply keeps the Bluetooth stack from loading. Idle and wake are not advertised. HCI SCO data is never carried on this transport: MT6789 voice uses the controller's CVSD/mSBC packet SRAM (`mtk-btcvsd-snd`, 0x18050000 and 0x18080000, GSIV 439), so HFP voice needs a sideband audio endpoint that consumes `GUID_DEVINTERFACE_BLUETOOTH_HFP_SCO_HCIBYPASS` and moves PCM through that SRAM. ACL traffic (pairing, A2DP, HID, BLE) does not depend on it. The child PDO carries the internal container ID `{00000000-0000-0000-ffff-ffffffffffff}` so the radio belongs to the computer. The WMT function-on path has host coverage only; firmware acknowledgement, signed package installation, Windows loading and RF exchange remain unverified.
 
 To build an ARM64 static library and check the same object code on the builder:
 
 ```sh
-Resources/Scripts/with-build-lock T70Pro 'Verify BTIF HCI' -- \
+Resources/Scripts/with-build-lock MT6789 'Verify BTIF HCI' -- \
   ../.venv/bin/python Windows/MtkBtif/test-hci.py --output-dir Windows/Build/btif-hci-dev
 ```
 
@@ -134,9 +134,15 @@ partial writes, and stale epochs after teardown. It also checks BTHX buffer
 sizes, delayed FIFO completion, WMT ordering, cancellation, and transmit
 failure after a partial FIFO transfer.
 
+## Controller initialization
+
+With the V3 BTIF interface, the owner obtains the probed A-die from WCN0 under its active BTIF token. On a fresh MCU session it waits for the WMT function-on response and runs the six stock HCI initialization commands before accepting BTHX traffic. It selects the radio parameters for MT6631 or MT6635. The V2 provider continues to use the existing WMT start path. A clean same-session resume reuses the configured controller.
+
+The six-byte `BdAddr` value under the BTI0 device key holds the Windows controller identity in most-significant-byte-first order. A missing or invalid value is replaced with a locally generated unicast address and flushed before the first controller command. At stage 13, `MtkBtifDetail` records the opcode in bits 31–16 and the HCI status in bits 7–0. `MtkBtifVendorDiag` records the detected A-die, address source and number of completed commands. Pairing and headset audio need device verification.
+
 ## Shared CONN power domain
 
-`MtkConnPower.c` follows the T70 Pro stock WMT driver’s CCIF4 clock and SCPSYS
+`MtkConnPower.c` follows the tablet stock WMT driver’s CCIF4 clock and SCPSYS
 runtime power path. It waits for both SPM status registers, releases the island
 reset before opening the three bus protections, and closes the protections
 before power-off. A shutdown timeout retains ownership for a retry. An
@@ -156,8 +162,8 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I Silicon/MediaTek/MediaTekPkg/Include \
   Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c \
   Platforms/Teclast/t70proPkg/Tests/MtkConnPowerTest.c \
-  -o /tmp/t70-conn-power-test
-/tmp/t70-conn-power-test
+  -o /tmp/woa-conn-power-test
+/tmp/woa-conn-power-test
 ```
 
 ## CONN PMIC access from Windows

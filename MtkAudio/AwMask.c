@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AwMask.h"
-int T70AwUpdatePreservedBits(const T70_AW_REGISTER_IO *Io,uint16_t Register,
+int AwUpdatePreservedBits(const MTK_AW_REGISTER_IO *Io,uint16_t Register,
                             uint16_t PreserveMask,uint16_t Value) {
   uint16_t Old,Updated;
   if(!Io || !Io->Read || !Io->Write || Register>0xff)return 0;

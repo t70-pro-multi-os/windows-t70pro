@@ -42,7 +42,7 @@ range is used as an inferred DMA allocation pool by this implementation.
 
 ## Implemented and deliberately unimplemented
 
-`T70AfeBufferGeometry` checks the recovered byte/period limits, integral periods,
+`MtkAfeBufferGeometry` checks the recovered byte/period limits, integral periods,
 16-byte buffer-length step, whole-frame divisibility and nonwrapping 34-bit
 inclusive range. It computes frame counts and address halves with no I/O.
 Frame storage width is supplied by the caller; this is NOT validation of any

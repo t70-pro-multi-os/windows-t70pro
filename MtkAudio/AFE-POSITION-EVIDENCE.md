@@ -21,7 +21,7 @@ playback pointer callback. Integration requires resolving that compatibility
 question rather than treating rejection as a hardware fault.
 The inclusive END arithmetic was separately established in the geometry review.
 
-`T70AfeDl1Position` accepts a coherent full CUR supplied by the caller and
+`MtkAfeDl1Position` accepts a coherent full CUR supplied by the caller and
 revalidates the prepared format/geometry, including every derived field. It
 checks the 34-bit range and inclusive buffer bounds before subtracting, then
 requires an exact 16-byte and whole-frame offset. Unlike the stock rounding and
@@ -42,7 +42,7 @@ occurred. Host tests cover every offset through the largest accepted buffer,
 
 ## Separate normalized API
 
-`T70AfeDl1NormalizedPosition` retains all snapshot and address-bound checks, but
+`MtkAfeDl1NormalizedPosition` retains all snapshot and address-bound checks, but
 rounds the validated byte offset down to 16 before frame conversion. Within the
 accepted buffer extent, this equals the stock expression
 `((CUR - BASE) << 3) & 0x7ffffffff80`, divided by frame bits. The bounded extent
@@ -50,7 +50,7 @@ makes the upper-bit mask irrelevant; invalid addresses are still rejected before
 subtraction instead of being silently masked. It rounds the offset, not the
 absolute address, which matters for bases not divisible by 16.
 
-The original `T70AfeDl1Position` remains strict and unchanged in behavior. Both
+The original `MtkAfeDl1Position` remains strict and unchanged in behavior. Both
 APIs share validation and publish only after success. Supported frame sizes
 2/4/8 divide 16, so normalized offsets are whole frames; this is also explicitly
 checked. Tests compare every in-range offset with the literal stock bit
@@ -112,13 +112,13 @@ The same-SoC/stock pointer function uses CUR minus BASE rounded to16bytes, with
 no identified FIFO correction in that path. We use that available estimator
 rather than invent a delay or block all position reporting until perfect
 measurement. This is an engineering inference from those sources, not Microsoft
-certification of this T70 estimate. Searches of official samples found virtual
-MSVAD/SysVAD timing models and older AC97 references, not a physical T70 FIFO
+certification of this MT6789 estimate. Searches of official samples found virtual
+MSVAD/SysVAD timing models and older AC97 references, not a physical MT6789 FIFO
 calibration; no simulated timer or unrelated sample delay was copied.
 https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcls-iminiportwavecyclicstream-getposition
 
 The prior PASSIVE mutex executor cannot satisfy GetPosition's <=DISPATCH IRQL.
-T70AfeIrqRecoveryObserve instead takes a nonblocking atomic observation lease,
+MtkAfeIrqRecoveryObserve instead takes a nonblocking atomic observation lease,
 then KeSynchronizeExecution. Close/worker close lease admission before attempting
 disconnection. Active observations force NOT_READY with IRQ/references retained;
 after they finish, explicit Close retry can disconnect. No blocking wait or

@@ -21,51 +21,65 @@
 
 static const uint8_t MsdcResponseType[] = {0, 1, 2, 3, 4, 7};
 
-T70_SD_COMMAND_RESULT
-T70SdIssueCommand(T70_SD_COMMAND *Command, const T70_SD_DMA_IO *Io,
-                 const T70_SD_COMMAND_REQUEST *Request)
+MTK_SD_COMMAND_RESULT
+MtkSdCheckCommandBus(MTK_SD_COMMAND *Command, const MTK_SD_DMA_IO *Io,
+                     const MTK_SD_COMMAND_REQUEST *Request)
 {
-    uint32_t Status;
-    uint32_t BusyMask = SDC_STS_CMDBUSY;
+    uint32_t Status, Mask = SDC_STS_CMDBUSY;
+
+    if (Command == NULL || Io == NULL || Io->Read32 == NULL || Request == NULL) {
+        return MtkSdCommandInvalid;
+    }
+    if (Command->Phase != MtkSdCommandIdle || Command->NeedsReset) {
+        return MtkSdCommandUnavailable;
+    }
+    /* CMD12 can stop a data transaction while SDCBUSY is still set. */
+    if (Request->Index != SD_STOP_TRANSMISSION &&
+        (Request->Blocks != 0 || Request->Response == MtkSdResponseBusy)) {
+        Mask |= SDC_STS_BUSY;
+    }
+    Status = Io->Read32(Io->Context, SDC_STS);
+    if (Status == UINT32_MAX) {
+        Command->NeedsReset = true;
+        return MtkSdCommandUnavailable;
+    }
+    return (Status & Mask) != 0 ? MtkSdCommandBusBusy : MtkSdCommandReady;
+}
+
+MTK_SD_COMMAND_RESULT
+MtkSdIssueCommand(MTK_SD_COMMAND *Command, const MTK_SD_DMA_IO *Io,
+                 const MTK_SD_COMMAND_REQUEST *Request)
+{
+    MTK_SD_COMMAND_RESULT Bus;
     uint32_t RawCommand;
     size_t Index;
 
     if (Command == NULL || Io == NULL || Io->Read32 == NULL ||
         Io->Write32 == NULL || Io->Fence == NULL || Request == NULL ||
-        Request->Index > 63U || (unsigned)Request->Response > T70SdResponseBusy ||
+        Request->Index > 63U || (unsigned)Request->Response > MtkSdResponseBusy ||
         Request->BlockBytes > 0xfffU ||
         ((Request->Blocks == 0) != (Request->BlockBytes == 0)) ||
         (Request->AutoStop && Request->Blocks < 2U) ||
         (Request->Write && Request->Blocks == 0) ||
-        (Request->Blocks != 0 && Request->Response != T70SdResponseShort) ||
+        (Request->Blocks != 0 && Request->Response != MtkSdResponseShort) ||
         (Request->Index == SD_STOP_TRANSMISSION && Request->Blocks != 0)) {
-        return T70SdCommandInvalid;
+        return MtkSdCommandInvalid;
     }
-    if (Command->Phase != T70SdCommandIdle || Command->NeedsReset) {
-        return T70SdCommandUnavailable;
+    Bus = MtkSdCheckCommandBus(Command, Io, Request);
+    if (Bus != MtkSdCommandReady) {
+        return Bus;
     }
 
     RawCommand = Request->Index | ((uint32_t)MsdcResponseType[Request->Response] << 7);
     if (Request->Index == SD_STOP_TRANSMISSION) {
-        /* CMD12 stops an in-flight data transaction. Wait only for CMD. */
         RawCommand |= SDC_CMD_STOP;
-    } else if (Request->Blocks != 0 || Request->Response == T70SdResponseBusy) {
-        BusyMask |= SDC_STS_BUSY;
-    }
-    Status = Io->Read32(Io->Context, SDC_STS);
-    if (Status == UINT32_MAX) {
-        Command->NeedsReset = true;
-        return T70SdCommandUnavailable;
-    }
-    if ((Status & BusyMask) != 0) {
-        return T70SdCommandUnavailable;
     }
 
-    Io->Write32(Io->Context, MSDC_INT, T70_SD_COMMAND_IRQ_MASK);
+    Io->Write32(Io->Context, MSDC_INT, MTK_SD_COMMAND_IRQ_MASK);
     Io->Fence(Io->Context);
-    if ((Io->Read32(Io->Context, MSDC_INT) & T70_SD_COMMAND_IRQ_MASK) != 0) {
+    if ((Io->Read32(Io->Context, MSDC_INT) & MTK_SD_COMMAND_IRQ_MASK) != 0) {
         Command->NeedsReset = true;
-        return T70SdCommandUnavailable;
+        return MtkSdCommandUnavailable;
     }
     if (Request->Blocks != 0) {
         RawCommand |= Request->Blocks == 1 ? SDC_CMD_SINGLE_BLOCK : SDC_CMD_MULTI_BLOCK;
@@ -80,7 +94,7 @@ T70SdIssueCommand(T70_SD_COMMAND *Command, const T70_SD_DMA_IO *Io,
     }
 
     Command->Io = Io;
-    Command->Phase = T70SdCommandResponse;
+    Command->Phase = MtkSdCommandResponse;
     Command->Response = Request->Response;
     for (Index = 0; Index < 4; ++Index) {
         Command->ResponseWords[Index] = 0;
@@ -88,21 +102,21 @@ T70SdIssueCommand(T70_SD_COMMAND *Command, const T70_SD_DMA_IO *Io,
     Io->Write32(Io->Context, SDC_ARG, Request->Argument);
     Io->Fence(Io->Context);
     Io->Write32(Io->Context, SDC_CMD, RawCommand);
-    return T70SdCommandPending;
+    return MtkSdCommandPending;
 }
 
 static void
-ReadResponse(T70_SD_COMMAND *Command)
+ReadResponse(MTK_SD_COMMAND *Command)
 {
-    const T70_SD_DMA_IO *Io = Command->Io;
+    const MTK_SD_DMA_IO *Io = Command->Io;
     uint32_t Word;
     size_t Index;
 
-    if (Command->Response == T70SdResponseNone) {
+    if (Command->Response == MtkSdResponseNone) {
         return;
     }
     Word = Io->Read32(Io->Context, SDC_RESP0);
-    if (Command->Response != T70SdResponseLong) {
+    if (Command->Response != MtkSdResponseLong) {
         Command->ResponseWords[0] = Word;
         return;
     }
@@ -116,68 +130,68 @@ ReadResponse(T70_SD_COMMAND *Command)
     Command->ResponseWords[3] = Word >> 8;
 }
 
-static T70_SD_COMMAND_RESULT
-FinishCommand(T70_SD_COMMAND *Command, T70_SD_COMMAND_RESULT Result, bool NeedsReset)
+static MTK_SD_COMMAND_RESULT
+FinishCommand(MTK_SD_COMMAND *Command, MTK_SD_COMMAND_RESULT Result, bool NeedsReset)
 {
-    Command->Phase = T70SdCommandIdle;
+    Command->Phase = MtkSdCommandIdle;
     Command->Io = NULL;
     Command->NeedsReset = NeedsReset;
     return Result;
 }
 
-T70_SD_COMMAND_RESULT
-T70SdUpdateCommand(T70_SD_COMMAND *Command, uint32_t CapturedEvents,
-                  T70_SD_DMA_STOP Stop)
+MTK_SD_COMMAND_RESULT
+MtkSdUpdateCommand(MTK_SD_COMMAND *Command, uint32_t CapturedEvents,
+                  MTK_SD_DMA_STOP Stop)
 {
-    const T70_SD_DMA_IO *Io;
+    const MTK_SD_DMA_IO *Io;
     uint32_t Events;
     uint32_t Pins;
 
-    if (Command == NULL || (unsigned)Stop > T70SdDmaDeadline) {
-        return T70SdCommandInvalid;
+    if (Command == NULL || (unsigned)Stop > MtkSdDmaDeadline) {
+        return MtkSdCommandInvalid;
     }
-    if (Command->Phase == T70SdCommandIdle) {
-        return T70SdCommandReady;
+    if (Command->Phase == MtkSdCommandIdle) {
+        return MtkSdCommandReady;
     }
-    if (Stop == T70SdDmaMediaRemoved) {
-        return FinishCommand(Command, T70SdCommandRemoved, true);
+    if (Stop == MtkSdDmaMediaRemoved) {
+        return FinishCommand(Command, MtkSdCommandRemoved, true);
     }
-    if (Stop == T70SdDmaCancel) {
-        return FinishCommand(Command, T70SdCommandCanceled, true);
+    if (Stop == MtkSdDmaCancel) {
+        return FinishCommand(Command, MtkSdCommandCanceled, true);
     }
-    if (Stop == T70SdDmaDeadline) {
-        return FinishCommand(Command, T70SdCommandTimeout, true);
+    if (Stop == MtkSdDmaDeadline) {
+        return FinishCommand(Command, MtkSdCommandTimeout, true);
     }
 
     Io = Command->Io;
-    if (Command->Phase == T70SdCommandResponse) {
+    if (Command->Phase == MtkSdCommandResponse) {
         Events = Io->Read32(Io->Context, MSDC_INT);
         if (Events == UINT32_MAX) {
-            return FinishCommand(Command, T70SdCommandUnavailable, true);
+            return FinishCommand(Command, MtkSdCommandUnavailable, true);
         }
-        Events = (Events | CapturedEvents) & T70_SD_COMMAND_IRQ_MASK;
+        Events = (Events | CapturedEvents) & MTK_SD_COMMAND_IRQ_MASK;
         if (Events == 0) {
-            return T70SdCommandPending;
+            return MtkSdCommandPending;
         }
         Io->Write32(Io->Context, MSDC_INT, Events);
-        if ((Events & T70_SD_COMMAND_IRQ_TIMEOUT) != 0) {
-            return FinishCommand(Command, T70SdCommandTimeout, false);
+        if ((Events & MTK_SD_COMMAND_IRQ_TIMEOUT) != 0) {
+            return FinishCommand(Command, MtkSdCommandTimeout, false);
         }
-        if ((Events & T70_SD_COMMAND_IRQ_CRC) != 0) {
-            return FinishCommand(Command, T70SdCommandCrcError, false);
+        if ((Events & MTK_SD_COMMAND_IRQ_CRC) != 0) {
+            return FinishCommand(Command, MtkSdCommandCrcError, false);
         }
         ReadResponse(Command);
-        if (Command->Response != T70SdResponseBusy) {
-            return FinishCommand(Command, T70SdCommandComplete, false);
+        if (Command->Response != MtkSdResponseBusy) {
+            return FinishCommand(Command, MtkSdCommandComplete, false);
         }
-        Command->Phase = T70SdCommandCardBusy;
+        Command->Phase = MtkSdCommandCardBusy;
     }
     Pins = Io->Read32(Io->Context, MSDC_PS);
     if (Pins == UINT32_MAX) {
-        return FinishCommand(Command, T70SdCommandUnavailable, true);
+        return FinishCommand(Command, MtkSdCommandUnavailable, true);
     }
     if ((Pins & MSDC_PS_DAT0) == 0) {
-        return T70SdCommandPending;
+        return MtkSdCommandPending;
     }
-    return FinishCommand(Command, T70SdCommandComplete, false);
+    return FinishCommand(Command, MtkSdCommandComplete, false);
 }

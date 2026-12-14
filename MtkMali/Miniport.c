@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Miniport.h"
-#include "ResourceList.h"
+#include "../MtkSpm/ResourceList.h"
 #define MP_SIGNATURE 0x4d503730u
 #define MP_INTERFACE 1u
 #define MP_MAPPING 2u

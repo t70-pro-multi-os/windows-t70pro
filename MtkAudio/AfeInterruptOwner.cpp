@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AfeInterruptOwner.h"
 static NTSTATUS Exact(NTSTATUS S){return S==STATUS_SUCCESS?S:(NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S);}
-NTSTATUS T70AfeInterruptConnect(T70_AFE_INTERRUPT_OWNER *O,PUNKNOWN Parent,IPortWaveCyclic *Port,
- const T70_AFE_INTERRUPT_RESOURCE &R,const T70_AFE_DL1_INTERRUPT &H,
+NTSTATUS MtkAfeInterruptConnect(MTK_AFE_INTERRUPT_OWNER *O,PUNKNOWN Parent,IPortWaveCyclic *Port,
+ const MTK_AFE_INTERRUPT_RESOURCE &R,const MTK_AFE_DL1_INTERRUPT &H,
  NTSTATUS (*Ready)(void *),void *Context){
  if(!O||!Parent||!Port||!R.Pdo||!Ready||KeGetCurrentIrql()!=PASSIVE_LEVEL||
     R.RawGsi!=266||!R.Vector||!R.Affinity||R.Irql<=DISPATCH_LEVEL||R.Irql>HIGH_LEVEL||
@@ -10,11 +10,11 @@ NTSTATUS T70AfeInterruptConnect(T70_AFE_INTERRUPT_OWNER *O,PUNKNOWN Parent,IPort
  if(O->Removed||O->Attempted||O->Parent||O->Interrupt||O->Service.Attempted)return STATUS_INVALID_DEVICE_STATE;
  O->Attempted=true;NTSTATUS S=Exact(Ready(Context));if(S!=STATUS_SUCCESS)return S;
  Parent->AddRef();O->Parent=Parent;O->Handler=H;O->Handler.Service=&O->Service;
- S=T70WaveCyclicServiceAcquire(&O->Service,Port);
+ S=MtkWaveCyclicServiceAcquire(&O->Service,Port);
  if(S!=STATUS_SUCCESS){O->Parent=nullptr;Parent->Release();return S;}
  IO_CONNECT_INTERRUPT_PARAMETERS P={};P.Version=CONNECT_FULLY_SPECIFIED_GROUP;
  P.FullySpecified.PhysicalDeviceObject=R.Pdo;P.FullySpecified.InterruptObject=&O->Interrupt;
- P.FullySpecified.ServiceRoutine=T70AfeDl1Interrupt;P.FullySpecified.ServiceContext=&O->Handler;
+ P.FullySpecified.ServiceRoutine=MtkAfeDl1Interrupt;P.FullySpecified.ServiceContext=&O->Handler;
  P.FullySpecified.SynchronizeIrql=R.Irql;P.FullySpecified.Irql=R.Irql;
  P.FullySpecified.Vector=R.Vector;P.FullySpecified.InterruptMode=LevelSensitive;
  P.FullySpecified.ProcessorEnableMask=R.Affinity;P.FullySpecified.Group=R.Group;
@@ -31,7 +31,7 @@ NTSTATUS T70AfeInterruptConnect(T70_AFE_INTERRUPT_OWNER *O,PUNKNOWN Parent,IPort
  return STATUS_SUCCESS;
 }
 static BOOLEAN MarkRemoved(void *Context){
- auto O=(T70_AFE_INTERRUPT_OWNER *)Context;
+ auto O=(MTK_AFE_INTERRUPT_OWNER *)Context;
  InterlockedCompareExchange(&O->Removed,1,0);
  // Publish handler removal before Faulted: a faulted ISR may otherwise quiet
  // the source through MMIO that removal has just forbidden.
@@ -41,7 +41,7 @@ static BOOLEAN MarkRemoved(void *Context){
  InterlockedCompareExchange(&O->Handler.Faulted,1,0);
  return TRUE;
 }
-NTSTATUS T70AfeInterruptMarkRemoved(T70_AFE_INTERRUPT_OWNER *O){
+NTSTATUS MtkAfeInterruptMarkRemoved(MTK_AFE_INTERRUPT_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->ConnectionUnknown)return STATUS_DEVICE_NOT_READY;
  if(O->Interrupt){
@@ -49,7 +49,7 @@ NTSTATUS T70AfeInterruptMarkRemoved(T70_AFE_INTERRUPT_OWNER *O){
  }else MarkRemoved(O);
  return STATUS_SUCCESS;
 }
-NTSTATUS T70AfeInterruptQuiesce(T70_AFE_INTERRUPT_OWNER *O,NTSTATUS (*Mask)(void *),void *Context){
+NTSTATUS MtkAfeInterruptQuiesce(MTK_AFE_INTERRUPT_OWNER *O,NTSTATUS (*Mask)(void *),void *Context){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(O->ConnectionUnknown)return STATUS_DEVICE_NOT_READY;
  if(!O->Parent)return STATUS_SUCCESS;
@@ -64,9 +64,9 @@ NTSTATUS T70AfeInterruptQuiesce(T70_AFE_INTERRUPT_OWNER *O,NTSTATUS (*Mask)(void
  }
  return STATUS_SUCCESS;
 }
-NTSTATUS T70AfeInterruptClose(T70_AFE_INTERRUPT_OWNER *O,NTSTATUS (*Mask)(void *),NTSTATUS (*Drain)(void *),void *Context){
- NTSTATUS Q=T70AfeInterruptQuiesce(O,Mask,Context);if(Q!=STATUS_SUCCESS)return Q;
+NTSTATUS MtkAfeInterruptClose(MTK_AFE_INTERRUPT_OWNER *O,NTSTATUS (*Mask)(void *),NTSTATUS (*Drain)(void *),void *Context){
+ NTSTATUS Q=MtkAfeInterruptQuiesce(O,Mask,Context);if(Q!=STATUS_SUCCESS)return Q;
  if(!O->Parent)return STATUS_SUCCESS;
- NTSTATUS S=T70WaveCyclicServiceClose(&O->Service,Drain,Context);if(S!=STATUS_SUCCESS)return S;
+ NTSTATUS S=MtkWaveCyclicServiceClose(&O->Service,Drain,Context);if(S!=STATUS_SUCCESS)return S;
  auto Parent=O->Parent;O->Parent=nullptr;Parent->Release();return STATUS_SUCCESS;
 }

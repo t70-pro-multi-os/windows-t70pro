@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_TEST_KSMEDIA_H
-#define T70_TEST_KSMEDIA_H
+#ifndef MTK_TEST_KSMEDIA_H
+#define MTK_TEST_KSMEDIA_H
 #include <ks.h>
 /* Flat 11-value lists, spelled like the official ks.h/ksmedia.h macros. */
 #define STATIC_KSDATAFORMAT_TYPE_AUDIO 0x73647561,0,0x0010,0x80,0,0,0xaa,0,0x38,0x9b,0x71

@@ -1,4 +1,4 @@
-# T70 Pro stock Bluetooth SCO routing evidence
+# MT6789 stock Bluetooth SCO routing evidence
 
 The effective stock DTB (SHA-256 `a3dd45e28ee284f1995374091eca9634f68c88dfddc5ecd27a37cdcc877dd391`)
 describes `/mtk-btcvsd-snd@18050000` with `compatible = "mediatek,mtk-btcvsd-snd"`.
@@ -18,22 +18,22 @@ The stock `vendor_dlkm_a/mtk-btcvsd.ko` (SHA-256
 exports the matching OF alias and contains the SCO IRQ handler, TX/RX
 operations, and ASoC component registration. The Windows ISR uses the status
 clear mask from the linked Android common source below; that mask has not been
-binary-matched against the exact T70 module. This is an independent path:
+binary-matched against the exact MT6789 module. This is an independent path:
 the stock AFE's `CONNSYS_I2S` DAI is capture-only, and its bidirectional
 `PCM 2` routes are `PCM 2 Playback -> AFE_TO_MD1` and
 `MD1_TO_AFE -> PCM 2 Capture`.
 
 ## Interrupt polarity at the parent GIC
 
-The exact T70 stock object's `mtk_btcvsd_snd_probe` passes zero in AArch64
+The exact MT6789 stock object's `mtk_btcvsd_snd_probe` passes zero in AArch64
 register `x4` at offset `0x1c4`, immediately before the call at `0x1cc`
 to `devm_request_threaded_irq`. The request has no trigger override and
 the module does not import `irq_set_irq_type`. The SCO node inherits the
 root's direct `arm,gic-v3` parent (phandle 1); its DT interrupt tuple is
 `<0 0x197 4 0>`. The effective stock DT has no explicit MediaTek SYSIRQ
-controller in that path. Thus level-high at GSIV 439 follows the T70
+controller in that path. Thus level-high at GSIV 439 follows the tablet
 firmware-visible resource; the level-low flag in the published reference
-driver is not a property of this T70 module. This says nothing about
+driver is not a property of this MT6789 module. This says nothing about
 the electrical signal before the GIC or undocumented boot-time setup.
 
 The current Linux module archive contains the unmodified SCO module under

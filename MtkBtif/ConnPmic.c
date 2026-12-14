@@ -5,6 +5,8 @@
 #define CONN_PMIC_POLL_US 10U
 #define CONN_PMIC_JOB_100NS 400000ULL
 #define CONN_PMIC_MAX_CALLS 4096U
+#define CONN_PMIC_CONTENDED_PAUSE_100NS 10000LL
+#define CONN_PMIC_CONTENDED_LIMIT_100NS 500000ULL
 
 C_ASSERT(sizeof(MTK_PMIC_BROKER_REQUEST) == 64U);
 
@@ -21,7 +23,35 @@ static ULONGLONG PmicNow(VOID)
     return KeQueryInterruptTimePrecise(&Counter);
 }
 
-static NTSTATUS PmicCall(T70_CONN_PMIC *Pmic, CONN_PMIC_POLL *Poll,
+/* Preserve STATUS_PRM_INTERFACE_INACCESSIBLE for the WCN start status and
+   return immediately when PRM is closed. Contention on a session call is
+   retried for up to 50 ms, then reported as busy. Invocation contention
+   uses the broker poll budget. A refused unlock leaves ModuleLocked for
+   Release to finish. All entry points run at PASSIVE_LEVEL. */
+static NTSTATUS PmicSessionStatus(NTSTATUS Status)
+{
+    return Status == STATUS_PRM_CONCURRENT_OPERATION ? STATUS_DEVICE_BUSY : Status;
+}
+
+/* TRUE after a 1 ms pause, until 50 ms after the first (*Since, MAXULONGLONG before it). */
+static BOOLEAN PmicContended(NTSTATUS Status, ULONGLONG *Since)
+{
+    if (Status != STATUS_PRM_CONCURRENT_OPERATION || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    ULONGLONG Now = PmicNow();
+    if (*Since == MAXULONGLONG) {
+        *Since = Now;
+    }
+    if (Now < *Since || Now - *Since >= CONN_PMIC_CONTENDED_LIMIT_100NS) {
+        return FALSE;
+    }
+    LARGE_INTEGER Delay;
+    Delay.QuadPart = -CONN_PMIC_CONTENDED_PAUSE_100NS;
+    return KeDelayExecutionThread(KernelMode, FALSE, &Delay) == STATUS_SUCCESS;
+}
+
+static NTSTATUS PmicCall(MTK_CONN_PMIC *Pmic, CONN_PMIC_POLL *Poll,
                         USHORT Operation, ULONGLONG Generation, ULONG Address,
                         ULONG Value, MTK_PMIC_BROKER_REQUEST *Reply)
 {
@@ -36,7 +66,15 @@ static NTSTATUS PmicCall(T70_CONN_PMIC *Pmic, CONN_PMIC_POLL *Poll,
         Reply->Address = Address;
         Reply->Value = Value;
         ++Poll->Calls;
-        if (Pmic->Interface.InvokeHandler(&Guid, Reply, 0, &EfiStatus) != STATUS_SUCCESS || EfiStatus) {
+        NTSTATUS Status = Pmic->Interface.InvokeHandler(&Guid, Reply, 0, &EfiStatus);
+        if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
+            return Status;
+        }
+        if (Status == STATUS_PRM_CONCURRENT_OPERATION) {
+            KeStallExecutionProcessor(CONN_PMIC_POLL_US);
+            continue;
+        }
+        if (Status != STATUS_SUCCESS || EfiStatus) {
             return STATUS_IO_DEVICE_ERROR;
         }
         if (Reply->Size != sizeof(*Reply) || Reply->Version != MTK_PMIC_BROKER_VERSION_CONN_RAILS ||
@@ -80,14 +118,15 @@ static BOOLEAN BeginRejected(const MTK_PMIC_BROKER_REQUEST *Reply)
             Reply->Result == MtkPmicBrokerResultExhausted);
 }
 
-static NTSTATUS PmicJob(T70_CONN_PMIC *Pmic, USHORT Operation, ULONG Address,
+static NTSTATUS PmicJob(MTK_CONN_PMIC *Pmic, USHORT Operation, ULONG Address,
                        ULONG Value, PULONG ReadValue)
 {
     BOOLEAN Acquire = Operation == MtkPmicBrokerAcquireConnRails;
     CONN_PMIC_POLL Poll = {PmicNow(), 0};
     MTK_PMIC_BROKER_REQUEST Reply;
     NTSTATUS Status = PmicCall(Pmic, &Poll, Operation, Pmic->Lease, Address, Value, &Reply);
-    if (Status == STATUS_DEVICE_BUSY) {
+    if (Status == STATUS_DEVICE_BUSY || Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
+        /* Not run: nothing was accepted. */
         return Status;
     }
     if (Status != STATUS_SUCCESS) {
@@ -157,17 +196,22 @@ Uncertain:
     return Status == STATUS_DEVICE_BUSY ? STATUS_IO_TIMEOUT : Status;
 }
 
-static NTSTATUS PmicUnlock(T70_CONN_PMIC *Pmic)
+static NTSTATUS PmicUnlock(MTK_CONN_PMIC *Pmic)
 {
     GUID Guid = PmicHandler;
-    NTSTATUS Status = Pmic->Interface.UnlockModule(&Guid);
+    ULONGLONG Since = MAXULONGLONG;
+    NTSTATUS Status;
+    do {
+        Status = Pmic->Interface.UnlockModule(&Guid);
+    } while (PmicContended(Status, &Since));
+    Status = PmicSessionStatus(Status);
     if (Status == STATUS_SUCCESS) {
         Pmic->ModuleLocked = FALSE;
     }
     return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
 }
 
-NTSTATUS T70ConnPmicAcquire(T70_CONN_PMIC *Pmic)
+NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
 {
     if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
@@ -179,7 +223,7 @@ NTSTATUS T70ConnPmicAcquire(T70_CONN_PMIC *Pmic)
         return STATUS_DEVICE_BUSY;
     }
     PRM_INTERFACE Interface = {0};
-    NTSTATUS Status = ExGetPrmInterface(PRM_INTERFACE_V1, &Interface);
+    NTSTATUS Status = PmicSessionStatus(ExGetPrmInterface(PRM_INTERFACE_V1, &Interface));
     if (Status != STATUS_SUCCESS) {
         return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
     }
@@ -188,7 +232,11 @@ NTSTATUS T70ConnPmicAcquire(T70_CONN_PMIC *Pmic)
         return STATUS_NOT_SUPPORTED;
     }
     GUID Guid = PmicHandler;
-    Status = Interface.LockModule(&Guid);
+    ULONGLONG Since = MAXULONGLONG;
+    do {
+        Status = Interface.LockModule(&Guid);
+    } while (PmicContended(Status, &Since));
+    Status = PmicSessionStatus(Status);
     if (Status != STATUS_SUCCESS) {
         return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
     }
@@ -196,7 +244,11 @@ NTSTATUS T70ConnPmicAcquire(T70_CONN_PMIC *Pmic)
     Pmic->ModuleLocked = TRUE;
 
     BOOLEAN Present = FALSE;
-    Status = Interface.QueryHandler(&Guid, &Present);
+    Since = MAXULONGLONG;
+    do {
+        Status = Interface.QueryHandler(&Guid, &Present);
+    } while (PmicContended(Status, &Since));
+    Status = PmicSessionStatus(Status);
     if (Status == STATUS_SUCCESS && Present == TRUE) {
         CONN_PMIC_POLL Poll = {PmicNow(), 0};
         MTK_PMIC_BROKER_REQUEST Reply;
@@ -225,7 +277,7 @@ NTSTATUS T70ConnPmicAcquire(T70_CONN_PMIC *Pmic)
     return Status;
 }
 
-NTSTATUS T70ConnPmicRelease(T70_CONN_PMIC *Pmic)
+NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
 {
     if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
@@ -252,9 +304,9 @@ NTSTATUS T70ConnPmicRelease(T70_CONN_PMIC *Pmic)
     return Pmic->ModuleLocked ? PmicUnlock(Pmic) : STATUS_SUCCESS;
 }
 
-int T70ConnPmicRead(void *Context, unsigned Address, unsigned *Value)
+int MtkConnPmicRead(void *Context, unsigned Address, unsigned *Value)
 {
-    T70_CONN_PMIC *Pmic = Context;
+    MTK_CONN_PMIC *Pmic = Context;
     ULONG Result;
     if (!Pmic || !Value || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
@@ -269,9 +321,9 @@ int T70ConnPmicRead(void *Context, unsigned Address, unsigned *Value)
     return Status;
 }
 
-int T70ConnPmicWrite(void *Context, unsigned Address, unsigned Value)
+int MtkConnPmicWrite(void *Context, unsigned Address, unsigned Value)
 {
-    T70_CONN_PMIC *Pmic = Context;
+    MTK_CONN_PMIC *Pmic = Context;
     if (!Pmic || Value > MAXUSHORT || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
     }

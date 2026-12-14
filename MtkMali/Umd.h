@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#ifndef T70_MALI_UMD_H
-#define T70_MALI_UMD_H
+#ifndef MTK_MALI_UMD_H
+#define MTK_MALI_UMD_H
 #ifndef D3D_UMD_INTERFACE_VERSION
 #define D3D_UMD_INTERFACE_VERSION 0x10000
 #endif
@@ -42,11 +42,11 @@ void MtkMaliUmdResourceFunctions(D3D10DDI_DEVICEFUNCS *Functions);
 void MtkMaliUmdShaderFunctions(D3D10DDI_DEVICEFUNCS *Functions);
 /* Compiles a snapshot of the currently selected VS+PS. The caller owns out,
    supplies Types from its actual input layout/attachments, frees out with
-   t70_shader_free_pipeline(), and uploads it before submitting
+   mtk_shader_free_pipeline(), and uploads it before submitting
    GPU jobs. This function performs CPU compilation only and returns errors;
    a parent Draw callback must report its own errors to the runtime. */
 HRESULT MtkMaliUmdCompileBoundShaders(D3D10DDI_HDEVICE Device,
-    const struct t70_shader_io_types *Types,struct t70_shader_pipeline *Out);
+    const struct mtk_shader_io_types *Types,struct mtk_shader_pipeline *Out);
 /* A unique, device-owned upload. Compiled stays valid until ReleaseProgram;
    shader destruction/rebinding does not alter it. Shader[0..3] are actual arch-9
    program descriptor addresses: point position, non-point position, optional
@@ -63,13 +63,13 @@ enum { MaliUmdPositionPoints=0, MaliUmdPositionTriangles=1, MaliUmdVarying=2, Ma
 typedef struct {
     uint64_t Id;
     const void *Owner;
-    const struct t70_shader_pipeline *Compiled;
+    const struct mtk_shader_pipeline *Compiled;
     MALI_COMMAND_RESOURCE Code[2]; /* VS, PS */
     MALI_COMMAND_RESOURCE Descriptors;
     uint64_t Shader[4];
 } MALI_UMD_PROGRAM;
 HRESULT MtkMaliUmdUploadBoundShaders(D3D10DDI_HDEVICE Device,
-    const struct t70_shader_io_types *Types,MALI_UMD_PROGRAM *Out);
+    const struct mtk_shader_io_types *Types,MALI_UMD_PROGRAM *Out);
 HRESULT MtkMaliUmdReleaseProgram(D3D10DDI_HDEVICE Device,MALI_UMD_PROGRAM *Program);
 /* Snapshot a live owned allocation's full page range. Access is Read or
    Read|Write. A discard rename invalidates that snapshot; SubmitRaster rejects

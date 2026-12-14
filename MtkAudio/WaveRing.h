@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef T70_WAVE_RING_H
-#define T70_WAVE_RING_H
+#ifndef MTK_WAVE_RING_H
+#define MTK_WAVE_RING_H
 #include "PcmRingCopy.h"
 /* Strict 40-byte extensible PCM frontend for ordinary CPU buffers. Selects
  * direct S16 copy or explicit Windows24/32 normalization solely from a valid
@@ -14,8 +14,8 @@
  * No retained pointers: scratch may be reused after return. No actual endpoint
  * consumer is installed by this optional API, nor DMA/cache/start operation.
  * Returns 1/0. Zero-byte requests still validate format and ring position. */
-int T70WaveRingCopy(const void *Descriptor,size_t DescriptorBytes,
- const T70_AFE_PREPARED *Prepared,const void *Source,size_t Bytes,
+int MtkWaveRingCopy(const void *Descriptor,size_t DescriptorBytes,
+ const MTK_AFE_PREPARED *Prepared,const void *Source,size_t Bytes,
  void *Scratch,size_t ScratchCapacity,void *Ring,size_t RingCapacity,
- size_t WriteOffset,size_t AvailableBytes,T70_PCM_RING_PROGRESS *Progress);
+ size_t WriteOffset,size_t AvailableBytes,MTK_PCM_RING_PROGRESS *Progress);
 #endif
