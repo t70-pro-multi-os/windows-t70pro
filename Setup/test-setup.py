@@ -408,6 +408,31 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError('the shared CONN set accepted a missing FM package')
     except SystemExit as error:
         assert r'GNSS and FM require MtkFm for MTK\MT6789_FM' in str(error), error
+    for name, hid in [('mtkvcu', 'HANA67C8'), ('maliwddm', 'HANA678E')]:
+        pkg(name, [f'ACPI\\{hid}'])
+        packages[name] = f'{name}.inf'
+        inf = src / name / packages[name]
+        inf.write_text(inf.read_text(encoding='utf-16').replace('00.2.03.0', '1.0.60.0'), encoding='utf-16')
+    gpio = src / 'MtkGpio' / packages['MtkGpio']
+    gpio_original = gpio.read_text(encoding='utf-16')
+    gpio.write_text(gpio_original.replace('HANA6781', 'HANA678A'), encoding='utf-16')
+    gpu_ids = (paired_ids - {'HANA6781'}) | radio_ids | {'HANA678A', 'HANA67C8', 'HANA678E'}
+    make_kit.paired_driver_report(src, packages, gpu_ids, gpu_accelerated=True)
+    gpu_inf = src / 'maliwddm' / packages['maliwddm']
+    preferred = gpu_inf.read_text(encoding='utf-16')
+    gpu_inf.write_text(preferred.replace('1.0.60.0', '1.0.59.0'), encoding='utf-16')
+    try:
+        make_kit.paired_driver_report(src, packages, gpu_ids, gpu_accelerated=True)
+        raise AssertionError('accepted an old Mali driver for the accelerated profile')
+    except SystemExit as error:
+        assert 'requires maliwddm 1.0.60.0' in str(error), error
+    gpu_inf.write_text(preferred, encoding='utf-16')
+    gpio.write_text(gpio_original, encoding='utf-16')
+    try:
+        make_kit.paired_driver_report(src, packages, gpu_ids | {'HANA6781'}, gpu_accelerated=True)
+        raise AssertionError('accepted the accelerated profile without the GPIO provider')
+    except SystemExit as error:
+        assert 'requires MtkGpio as the sole provider for HANA678A' in str(error), error
     pkg('Orphan', ['ACPI\\HANA6799'], extension=True)
     packages['Orphan'] = 'Orphan.inf'
     try:

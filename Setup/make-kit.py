@@ -154,7 +154,7 @@ def winpe_packages(src, packages):
     return order
 
 
-def paired_firmware(path):
+def paired_firmware(path, gpu_accelerated=False):
     """Read the ACPI hardware IDs from the exact ARM64 image shipped with Setup."""
     if not path.is_file() or path.stat().st_size != 64 << 20:
         die('boot_b must be a regular 64 MiB image')
@@ -180,7 +180,13 @@ def paired_firmware(path):
     if not 20 <= offset < len(guided):
         die('invalid firmware volume offset')
     [volume] = [data for kind, data in sections(lzma.decompress(guided[offset:])) if kind == 0x17]
-    records = sections(files(volume)['dc48e1ab-ed92-4cb3-a12f-8149619187ef'])
+    packaged = files(volume)
+    if gpu_accelerated:
+        try:
+            parse['verify_gpu_power_driver'](packaged)
+        except (AssertionError, KeyError, struct.error):
+            die('the accelerated profile requires the ARM64 GpuPowerDxe in boot_b')
+    records = sections(packaged['dc48e1ab-ed92-4cb3-a12f-8149619187ef'])
     tables, ids = {}, set()
     for kind, data in records:
         if kind != 0x19:
@@ -213,7 +219,7 @@ def driver_version(inf):
     return tuple(map(int, values[0].split('.')))
 
 
-def paired_driver_report(src, packages, firmware_ids):
+def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False):
     missing = set(WINPE) - packages.keys()
     if missing:
         die('missing Setup drivers: ' + ', '.join(sorted(missing)))
@@ -248,9 +254,17 @@ def paired_driver_report(src, packages, firmware_ids):
     if 'HANA67AE' in firmware_ids:
         revisions.update(MtkBattery=(0, 1, 5, 4), MtkUsb=(0, 3, 11, 4), MtkGpio=(0, 1, 7, 2))
     if 'HANA67C8' in firmware_ids:
-        revisions.update(maliwddm=(1, 0, 59, 0), mtkvcu=(1, 0, 59, 0), MtkSpm=(0, 1, 2, 0))
-        if providers.get('HANA67C8') != 'mtkvcu' or providers.get('HANA678E') != 'maliwddm':
-            die('boot_b requires the corresponding Mali display and VCU packages')
+        gpu_version = (1, 0, 60, 0) if gpu_accelerated else (1, 0, 59, 0)
+        revisions.update(maliwddm=gpu_version, mtkvcu=gpu_version, MtkSpm=(0, 1, 2, 0))
+        gpu_providers = [('HANA67C8', 'mtkvcu'), ('HANA678E', 'maliwddm')]
+        if gpu_accelerated:
+            revisions['MtkGpio'] = (0, 1, 7, 2)
+            gpu_providers.extend((('HANA679A', 'MtkSpm'), ('HANA678A', 'MtkGpio')))
+        for device, provider in gpu_providers:
+            if providers.get(device) != provider:
+                die(f'boot_b requires {provider} as the sole provider for {device}')
+    elif gpu_accelerated:
+        die('the accelerated profile requires VCU0 in boot_b')
     radios = ()
     if 'HANA67B8' in firmware_ids:
         radios = (
@@ -378,7 +392,11 @@ def main():
     ap.add_argument('--out', required=True, type=Path)
     ap.add_argument('--require-all', action='store_true', help='verify every selected driver in the installed Windows image')
     ap.add_argument('--boot-b', type=Path, help='verify and include the matching T70 Pro boot_b image')
+    ap.add_argument('--gpu-accelerated', action='store_true',
+                    help='pair the display, VCU, GPIO, and SPM drivers with GPU firmware')
     a = ap.parse_args()
+    if a.gpu_accelerated and a.boot_b is None:
+        ap.error('--gpu-accelerated requires --boot-b')
     src = a.drivers.resolve()
     if a.out.exists():
         die(f'{a.out} exists; give a new folder')
@@ -397,8 +415,8 @@ def main():
     order = winpe_packages(src, packages)
     required = order.copy()
     if a.boot_b:
-        boot, tables, ids = paired_firmware(a.boot_b)
-        pairing = paired_driver_report(src, packages, ids)
+        boot, tables, ids = paired_firmware(a.boot_b, gpu_accelerated=a.gpu_accelerated)
+        pairing = paired_driver_report(src, packages, ids, gpu_accelerated=a.gpu_accelerated)
         pairing.update(boot_b_sha256=hashlib.sha256(boot).hexdigest(),
                        acpi_tables=tables, windows_setup_drivers=order)
         required.extend(name for name in pairing['windows_target_radio_drivers'] if name not in required)
