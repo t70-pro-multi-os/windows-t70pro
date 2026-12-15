@@ -42,6 +42,7 @@ inline IO_STACK_LOCATION *IoGetCurrentIrpStackLocation(PIRP I){return &I->Stack;
 #define PORT_CLASS_DEVICE_EXTENSION_SIZE (64*sizeof(uintptr_t))
 #define IRP_MJ_PNP 27
 #define IRP_MN_QUERY_REMOVE_DEVICE 1
+#define IRP_MN_STOP_DEVICE 4
 #define IRP_MN_QUERY_STOP_DEVICE 5
 #define IRP_MN_CANCEL_STOP_DEVICE 6
 #define IRP_MN_REMOVE_DEVICE 2

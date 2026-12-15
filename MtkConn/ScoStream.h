@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     unsigned Directions, Codec;
     unsigned TxHead, TxCount, RxHead, RxCount;
+    uint64_t TxBytesCopied;
     uint32_t RxEpoch, RxBlockEpoch[MTK_SCO_RX_QUEUE];
     bool FirstRx;
     uint8_t Tx[MTK_SCO_TX_QUEUE][MTK_SCO_TX_BYTES];
@@ -44,6 +45,8 @@ typedef enum {
  * opens the interrupt gate after start and closes it before stopping. */
 bool MtkScoStreamStart(MTK_SCO_STREAM *Stream, unsigned Directions, unsigned Codec);
 void MtkScoStreamStop(MTK_SCO_STREAM *Stream);
+/* Discard a validated subset of the leased queues and restart RX continuity. */
+void MtkScoStreamResetDirections(MTK_SCO_STREAM *Stream, unsigned Directions);
 bool MtkScoStreamQueueTx(MTK_SCO_STREAM *Stream, const uint8_t *Blocks, unsigned Count);
 /* Optional Epochs distinguish continuity after a dropped hardware batch. */
 unsigned MtkScoStreamReadRx(MTK_SCO_STREAM *Stream, MTK_SCO_RX_BLOCK *Blocks,

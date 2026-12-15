@@ -60,6 +60,7 @@ static KINTERRUPT WlanInterruptObject;
 static MTK_CONN_WLAN_INTERFACE WlanInterface;
 static MTK_CONN_SCO_INTERFACE ScoInterface;
 static MTK_CONN_SCO_PCM_INTERFACE ScoPcmInterface;
+static MTK_CONN_SCO_PCM_INTERFACE_V2 ScoPcmV2;
 static BOOLEAN InterruptWhileEncoding;
 static unsigned ScoSramReads16, ScoSramReads32, ScoSramWrites16, ScoSramWrites32;
 static unsigned WlanInterruptCreates, WlanMmioReads, WlanMmioWrites;
@@ -431,6 +432,17 @@ NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE Device, WDF_QUERY_INTERFACE_CONFIG
         memcpy(&ScoPcmInterface, Query->Interface, sizeof(ScoPcmInterface));
         assert(ScoPcmInterface.Acquire && ScoPcmInterface.QueueTx &&
                ScoPcmInterface.ReadRx && ScoPcmInterface.Release);
+        return STATUS_SUCCESS;
+    }
+    if (!memcmp(Query->InterfaceType, &GUID_MTK_CONN_SCO_PCM_INTERFACE_V2, sizeof(GUID))) {
+        assert(ScoPcmInterface.Acquire && Query->Interface->Size == sizeof(ScoPcmV2) &&
+               Query->Interface->Version == MTK_CONN_SCO_PCM_INTERFACE_VERSION_2);
+        memcpy(&ScoPcmV2, Query->Interface, sizeof(ScoPcmV2));
+        assert(ScoPcmV2.V1.Acquire == ScoPcmInterface.Acquire &&
+               ScoPcmV2.V1.QueueTx == ScoPcmInterface.QueueTx &&
+               ScoPcmV2.V1.ReadRx == ScoPcmInterface.ReadRx &&
+               ScoPcmV2.V1.Release == ScoPcmInterface.Release &&
+               ScoPcmV2.GetTxProgress && ScoPcmV2.ResetDirections);
         return STATUS_SUCCESS;
     }
     assert(BtifV1Registered && !BtifInterface.ClaimSession);
@@ -1819,6 +1831,138 @@ static VOID CheckScoPcmInterface(VOID)
     Release(STATUS_SUCCESS);
 }
 
+static VOID CheckScoPcmProgress(PVOID Device, ULONGLONG Token, ULONGLONG ExpectedFrames, ULONG ExpectedQueue)
+{
+    ULONGLONG Frames = (ULONGLONG)-1;
+    ULONG Queued = MAXULONG;
+    assert(ScoPcmV2.GetTxProgress(Device, Token, &Frames, &Queued) == STATUS_SUCCESS);
+    assert(Frames == ExpectedFrames && Queued == ExpectedQueue);
+}
+
+static VOID CheckScoPcmReset(PVOID Device, ULONGLONG Token, ULONG Directions)
+{
+    unsigned Reads = ScoMmioReads, Writes = ScoMmioWrites;
+    unsigned AonReads = InfraReads, AonWrites = InfraWrites;
+    assert(ScoPcmV2.ResetDirections(Device, Token, Directions) == STATUS_SUCCESS);
+    assert(ScoMmioReads == Reads && ScoMmioWrites == Writes &&
+           InfraReads == AonReads && InfraWrites == AonWrites);
+}
+
+static VOID CheckScoPcmV2(VOID)
+{
+    enum { TxFrames = 3 * MTK_CONN_SCO_PCM_TX_FRAMES, RxFrames = 6 * MTK_CONN_SCO_PCM_RX_FRAMES };
+    const ULONG RxOffset = 0x0120U, TxOffset = 0x0420U;
+    const ULONG Profile = CONN_SCO_CONTROL_INTERRUPT | (1U << 25) | (1U << 18) | 7U;
+    UCHAR *Sram = (UCHAR *)Aperture + CONN_SCO_SRAM_START;
+    volatile ULONG *Pointers = (volatile ULONG *)((PUCHAR)Aperture + CONN_SCO_REGISTER_FIRST);
+    volatile ULONG *Control = (volatile ULONG *)((PUCHAR)Aperture + CONN_SCO_CONTROL_OFFSET);
+    int16_t Tx[2 * TxFrames], Rx[RxFrames], ExpectedRx[RxFrames];
+    UCHAR Encoded[TxFrames], Incoming[RxFrames];
+    MTK_HFP_CVSD_ENCODER Encoder;
+    MTK_HFP_CVSD_DECODER Decoder;
+    ULONGLONG Token, Next, Btif;
+    ULONG Count;
+
+    for (ULONG Index = 0; Index < RTL_NUMBER_OF(Tx); ++Index)
+        Tx[Index] = (int16_t)(((int)(Index % 41) - 20) * 590);
+    for (ULONG Index = 0; Index < sizeof(Incoming); ++Index)
+        Incoming[Index] = (UCHAR)(Index * 73U + 0x12U);
+
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
+    assert(BtifInterface.Acquire(BtifInterface.Header.Context, &Btif) == STATUS_SUCCESS);
+    const MTK_CONN_SCO_PCM_INTERFACE *Pcm = &ScoPcmV2.V1;
+    PVOID Device = Pcm->Header.Context;
+    Pcm->Header.InterfaceReference(Device);
+    InfraScoMask = MTK_CONN_SCO_IRQ_MASK | 0x400U;
+    *Control = 0;
+    assert(Pcm->Acquire(Device, MTK_SCO_RX | MTK_SCO_TX, &Token) == STATUS_SUCCESS && Token);
+    CheckScoPcmProgress(Device, Token, 0, 0);
+    assert(ScoPcmV2.ResetDirections(Device, Token, 0) == STATUS_INVALID_PARAMETER);
+    assert(ScoPcmV2.ResetDirections(Device, Token, 4) == STATUS_INVALID_PARAMETER);
+
+    // A V1 queue call can use the same PCM lease. Admission and a missed
+    // controller TX pointer leave the playback position unchanged.
+    assert(ScoPcmInterface.QueueTx(Device, Token, Tx, 3) == STATUS_SUCCESS);
+    CheckScoPcmProgress(Device, Token, 0, 3);
+    Pointers[0] = 0x18080000U | RxOffset;
+    Pointers[1] = CONN_SCO_BUS_ASLEEP;
+    memcpy(Sram + RxOffset, Incoming, sizeof(Incoming));
+    unsigned TxWrites = ScoSramWrites32;
+    *Control = Profile;
+    assert(FireScoInterrupt() && ScoSramWrites32 == TxWrites);
+    CheckScoPcmProgress(Device, Token, 0, 3);
+
+    Pointers[1] = 0x18080000U | TxOffset;
+    MtkHfpCvsdResetEncoder(&Encoder);
+    MtkHfpCvsdEncode(&Encoder, Tx, Encoded, TxFrames);
+    *Control = Profile;
+    assert(FireScoInterrupt() && !memcmp(Sram + TxOffset, Encoded, sizeof(Encoded)));
+    CheckScoPcmProgress(Device, Token, TxFrames, 0);
+
+    MtkHfpCvsdResetDecoder(&Decoder);
+    MtkHfpCvsdDecode(&Decoder, Incoming, ExpectedRx, RxFrames);
+    assert(Pcm->ReadRx(Device, Token, Rx, 2, &Count) == STATUS_SUCCESS && Count == 2);
+    const ULONG Prefix = 2 * MTK_CONN_SCO_PCM_RX_FRAMES;
+    assert(!memcmp(Rx, ExpectedRx, Prefix * sizeof(Rx[0])));
+
+    // TX reset discards admitted data, resets its predictor, and leaves the
+    // unread RX data and already-running decoder intact.
+    assert(Pcm->QueueTx(Device, Token, Tx, 3) == STATUS_SUCCESS);
+    CheckScoPcmReset(Device, Token, MTK_SCO_TX);
+    CheckScoPcmProgress(Device, Token, TxFrames, 0);
+    assert(Pcm->ReadRx(Device, Token, Rx, 6, &Count) == STATUS_SUCCESS && Count == 4);
+    assert(!memcmp(Rx, ExpectedRx + Prefix, (RxFrames - Prefix) * sizeof(Rx[0])));
+    MtkHfpCvsdResetEncoder(&Encoder);
+    MtkHfpCvsdEncode(&Encoder, Tx + TxFrames, Encoded, TxFrames);
+    assert(Pcm->QueueTx(Device, Token, Tx + TxFrames, 3) == STATUS_SUCCESS);
+    *Control = Profile;
+    assert(FireScoInterrupt() && !memcmp(Sram + TxOffset, Encoded, sizeof(Encoded)));
+    CheckScoPcmProgress(Device, Token, 2 * TxFrames, 0);
+
+    // RX reset drops the queued RX data and skips the next stale packet.
+    // The queued TX batch still transfers with its original encoder history.
+    MtkHfpCvsdEncode(&Encoder, Tx, Encoded, TxFrames);
+    assert(Pcm->QueueTx(Device, Token, Tx, 3) == STATUS_SUCCESS);
+    CheckScoPcmReset(Device, Token, MTK_SCO_RX);
+    CheckScoPcmProgress(Device, Token, 2 * TxFrames, 3);
+    assert(Pcm->ReadRx(Device, Token, Rx, 6, &Count) == STATUS_SUCCESS && !Count);
+    unsigned RxReads = ScoSramReads32;
+    *Control = Profile;
+    assert(FireScoInterrupt() && ScoSramReads32 == RxReads &&
+           !memcmp(Sram + TxOffset, Encoded, sizeof(Encoded)));
+    CheckScoPcmProgress(Device, Token, 3 * TxFrames, 0);
+    assert(Pcm->ReadRx(Device, Token, Rx, 6, &Count) == STATUS_SUCCESS && !Count);
+    *Control = Profile;
+    assert(FireScoInterrupt());
+    assert(Pcm->ReadRx(Device, Token, Rx, 6, &Count) == STATUS_SUCCESS && Count == 6);
+    assert(!memcmp(Rx, ExpectedRx, sizeof(Rx)));
+    CheckScoPcmProgress(Device, Token, 3 * TxFrames, 0);
+
+    // An IRQ fault retires the token even if the payload had reached SRAM.
+    assert(Pcm->QueueTx(Device, Token, Tx, 3) == STATUS_SUCCESS);
+    ScoStickyBits = CONN_SCO_CONTROL_INTERRUPT;
+    *Control = Profile;
+    assert(FireScoInterrupt() && (InfraScoMask & MTK_CONN_SCO_IRQ_MASK));
+    ULONGLONG Frames = (ULONGLONG)-1;
+    ULONG Queued = MAXULONG;
+    assert(ScoPcmV2.GetTxProgress(Device, Token, &Frames, &Queued) == STATUS_INVALID_PARAMETER);
+    assert(Frames == (ULONGLONG)-1 && Queued == MAXULONG);
+    assert(ScoPcmV2.ResetDirections(Device, Token, MTK_SCO_TX) == STATUS_INVALID_PARAMETER);
+    ScoStickyBits = 0;
+    *Control = 0;
+    assert(Pcm->Acquire(Device, MTK_SCO_RX, &Next) == STATUS_SUCCESS && Next > Token);
+    assert(ScoPcmV2.ResetDirections(Device, Next, MTK_SCO_RX | MTK_SCO_TX) == STATUS_INVALID_DEVICE_STATE);
+    assert(ScoPcmV2.GetTxProgress(Device, Next, &Frames, &Queued) == STATUS_INVALID_DEVICE_STATE);
+    assert(Pcm->Release(Device, Next) == STATUS_SUCCESS);
+    assert(Pcm->Acquire(Device, MTK_SCO_TX, &Next) == STATUS_SUCCESS);
+    CheckScoPcmProgress(Device, Next, 0, 0);
+    assert(ScoPcmInterface.Release(Device, Next) == STATUS_SUCCESS);
+    assert(BtifInterface.Release(BtifInterface.Header.Context, Btif, TRUE) == STATUS_SUCCESS);
+    assert(Exit() == STATUS_SUCCESS);
+    Pcm->Header.InterfaceDereference(Device);
+    Release(STATUS_SUCCESS);
+}
+
 int main(void)
 {
     UNICODE_STRING Path;
@@ -2023,6 +2167,7 @@ int main(void)
     NoMarker();
     CheckScoStreamInterface();
     CheckScoPcmInterface();
+    CheckScoPcmV2();
     DriverCallbacks.EvtDriverUnload(&DriverState);
     puts("Windows WCN0 KMDF: PnP, power, BTIF rundown, SCO GSIV 439, WLAN GSIV 441, BGF wake GSIV 442 "
          "resource/ISR and start attempt marker checks passed");

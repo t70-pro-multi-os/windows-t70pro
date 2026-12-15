@@ -109,6 +109,23 @@ NTSTATUS PcUnregisterAdapterPowerManagement(PDEVICE_OBJECT D){
 }
 LONG InterlockedExchange(volatile LONG *P,LONG V){return __atomic_exchange_n(P,V,__ATOMIC_SEQ_CST);}
 extern "C" BOOLEAN MtkAudioAmplifiersProfiled(const MTK_AUDIO_AMPLIFIERS *A){C(A==&AmpObject&&FrameworkLive==1);return AmpProfiled;}
+// Fail observer startup to exercise its independence from the on-board
+// endpoints. Inject a live observer when checking PortCls PnP ordering.
+struct MTK_HFP_ADAPTER { bool Busy, Stopped, Final; };
+static MTK_HFP_ADAPTER Hfp;
+static unsigned HfpReleases;
+NTSTATUS MtkHfpAudioStart(MTK_HFP_ADAPTER **Slot,PDEVICE_OBJECT D){C(Slot&&D==ExpectedDevice);return STATUS_NOT_SUPPORTED;}
+void MtkHfpAudioStop(MTK_HFP_ADAPTER **Slot,BOOLEAN Final){
+ C(Slot);if(!*Slot)return;
+ C(*Slot==&Hfp&&ExpectedDevice->DeviceExtension);
+ Hfp.Stopped=true;Hfp.Final=Final!=FALSE;
+}
+void MtkHfpAudioRelease(MTK_HFP_ADAPTER *Adapter){
+ C(Adapter==&Hfp&&Hfp.Stopped&&Hfp.Final&&!ExpectedDevice->DeviceExtension);++HfpReleases;
+}
+NTSTATUS MtkHfpAudioQueryStop(MTK_HFP_ADAPTER *Adapter){
+ C(!Adapter||Adapter==&Hfp);return Adapter&&Hfp.Busy?STATUS_DEVICE_BUSY:STATUS_SUCCESS;
+}
 static unsigned Records;static ULONG LastStage,LastValue;static NTSTATUS LastRecord;
 static ULONG LastLocation;static unsigned Interrupts;static NTSTATUS InterruptStatus;static ULONG InterruptLocation,InterruptValue;
 extern "C" void MtkAudioRecordStart(PDEVICE_OBJECT P,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){
@@ -661,13 +678,13 @@ extern "C" NTSTATUS MtkPortClsFinishUnload(MTK_PORTCLS_OWNER *O){C(O->Driver!=nu
 static ULONG PortClsMaxObjects;
 NTSTATUS PcAddAdapterDevice(PDRIVER_OBJECT D,PDEVICE_OBJECT P,PCPFNSTARTDEVICE S,ULONG N,ULONG Bytes){
  PortClsMaxObjects=N;
- C(D&&P&&S&&N==6&&Bytes==PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));InstalledStart=S;Added++;return 0;
+ C(D&&P&&S&&N==6+MTK_HFP_MAX_SUBDEVICES&&Bytes==PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));InstalledStart=S;Added++;return 0;
 }
 NTSTATUS PcDispatchIrp(PDEVICE_OBJECT D,PIRP I){
  Forwarded++;if(PoisonRemove&&I->Stack.MinorFunction==IRP_MN_REMOVE_DEVICE)D->DeviceExtension=nullptr;
  return DispatchStatus;
 }
-void IoCompleteRequest(PIRP I,char Boost){C(Boost==IO_NO_INCREMENT&&I->IoStatus.Status==(NT_SUCCESS(CloseStatus)?STATUS_DEVICE_NOT_READY:CloseStatus)&&!I->IoStatus.Information);Completed++;}
+void IoCompleteRequest(PIRP I,char Boost){C(Boost==IO_NO_INCREMENT&&I->IoStatus.Status==(Hfp.Busy?STATUS_DEVICE_BUSY:(NT_SUCCESS(CloseStatus)?STATUS_DEVICE_NOT_READY:CloseStatus))&&!I->IoStatus.Information);Completed++;}
 #ifndef MTK_AUDIO_DUPLEX_TEST
 int main(){
  DRIVER_OBJECT Driver={};UNICODE_STRING Registry={};Resources R;
@@ -1269,9 +1286,16 @@ int main(){
  *Slot={};CloseStatus=STATUS_DEVICE_NOT_READY;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY&&Slot->Runtime);
  LastBoard->Started=true;C0=Closes;CloseStatus=0;
+ Slot->Hfp=&Hfp;Hfp={true,false,false};
+ auto BeforeHfpForward=Forwarded;
+ Q.Stack.MinorFunction=IRP_MN_QUERY_STOP_DEVICE;
+ C(Dispatch(ExpectedDevice,&Q)==STATUS_DEVICE_BUSY&&Forwarded==BeforeHfpForward&&!Hfp.Stopped);
+ Hfp.Busy=false;
+ Q.Stack.MinorFunction=IRP_MN_STOP_DEVICE;
+ C(Dispatch(ExpectedDevice,&Q)==0&&Hfp.Stopped&&!Hfp.Final&&Slot->Hfp==&Hfp&&!HfpReleases);
  Q.Stack.MinorFunction=IRP_MN_REMOVE_DEVICE;
  C(Dispatch(ExpectedDevice,&Q)==0&&!Device.DeviceExtension&&!Slot->Runtime&&!PdoRefs);
- C(Closes==C0+1&&!Slot->SurpriseRemoved);
+ C(Closes==C0+1&&!Slot->SurpriseRemoved&&HfpReleases==1&&!Slot->Hfp);
  Device.DeviceExtension=Extension;
  // Unexpected mapped state is never sent through normal MMIO close after
  // surprise. This is containment only; actual physical admission is sealed.

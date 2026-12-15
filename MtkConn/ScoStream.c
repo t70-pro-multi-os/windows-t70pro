@@ -22,6 +22,7 @@ bool MtkScoStreamStart(MTK_SCO_STREAM *Stream, unsigned Directions, unsigned Cod
     Stream->Directions = Directions;
     Stream->Codec = Codec;
     Stream->TxHead = Stream->TxCount = Stream->RxHead = Stream->RxCount = 0;
+    Stream->TxBytesCopied = 0;
     Stream->RxEpoch = 0;
     Stream->FirstRx = true;
     return true;
@@ -32,7 +33,18 @@ void MtkScoStreamStop(MTK_SCO_STREAM *Stream)
     if (!Stream) return;
     Stream->Directions = Stream->Codec = 0;
     Stream->TxHead = Stream->TxCount = Stream->RxHead = Stream->RxCount = 0;
+    Stream->TxBytesCopied = 0;
     Stream->FirstRx = false;
+}
+
+void MtkScoStreamResetDirections(MTK_SCO_STREAM *Stream, unsigned Directions)
+{
+    if (Directions & MTK_SCO_TX) Stream->TxHead = Stream->TxCount = 0;
+    if (Directions & MTK_SCO_RX) {
+        Stream->RxHead = Stream->RxCount = 0;
+        ++Stream->RxEpoch;
+        Stream->FirstRx = true;
+    }
 }
 
 bool MtkScoStreamQueueTx(MTK_SCO_STREAM *Stream, const uint8_t *Blocks, unsigned Count)
@@ -155,6 +167,11 @@ static bool Transmit(MTK_SCO_STREAM *Stream, const MTK_SCO_STREAM_IO *Io,
     if (!Transfer(Io, Packet, Offset, Batch, true)) return false;
     Stream->TxHead = (Stream->TxHead + Packet->TxBlocks) % MTK_SCO_TX_QUEUE;
     Stream->TxCount -= Packet->TxBlocks;
+    const uint64_t Copied = Packet->TxBlocks * MTK_SCO_TX_BYTES;
+    if (Stream->TxBytesCopied > UINT64_MAX - Copied)
+        Stream->TxBytesCopied = UINT64_MAX;
+    else
+        Stream->TxBytesCopied += Copied;
     *Written = true;
     return true;
 }

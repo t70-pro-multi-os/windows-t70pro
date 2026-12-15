@@ -1113,7 +1113,7 @@ static NTSTATUS ScoValidateLease(const CONN_DEVICE *Context, ULONGLONG Token, BO
 {
     if (Token != Context->ScoToken || Pcm != Context->ScoPcmMode)
         return STATUS_INVALID_PARAMETER;
-    if (Direction && !(Context->ScoStream.Directions & Direction))
+    if (Direction & ~Context->ScoStream.Directions)
         return STATUS_INVALID_DEVICE_STATE;
     return STATUS_SUCCESS;
 }
@@ -1246,6 +1246,64 @@ static NTSTATUS NTAPI ScoPcmReadRx(PVOID InterfaceContext, ULONGLONG Token, int1
                 Samples += MTK_CONN_SCO_PCM_RX_FRAMES;
             }
             *Count = Received;
+        }
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+static NTSTATUS NTAPI ScoPcmGetTxProgress(PVOID InterfaceContext, ULONGLONG Token,
+                                         PULONGLONG Frames, PULONG QueuedBlocks)
+{
+    if (!Token || !Frames || !QueuedBlocks || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS Status = ScoAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) {
+        WdfInterruptAcquireLock(Context->ScoInterrupt);
+        Status = ScoValidateLease(Context, Token, TRUE, MTK_SCO_TX);
+        // One encoded CVSD byte represents one PCM frame.
+        ULONGLONG Copied = Context->ScoStream.TxBytesCopied;
+        ULONG Queued = Context->ScoStream.TxCount;
+        WdfInterruptReleaseLock(Context->ScoInterrupt);
+        if (Status == STATUS_SUCCESS) {
+            *Frames = Copied;
+            *QueuedBlocks = Queued;
+        }
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+static NTSTATUS NTAPI ScoPcmResetDirections(PVOID InterfaceContext, ULONGLONG Token, ULONG Directions)
+{
+    if (!Token || !Directions || (Directions & ~(MTK_SCO_RX | MTK_SCO_TX)) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS Status = ScoAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) {
+        WdfInterruptAcquireLock(Context->ScoInterrupt);
+        Status = ScoValidateLease(Context, Token, TRUE, Directions);
+        if (Status == STATUS_SUCCESS)
+            MtkScoStreamResetDirections(&Context->ScoStream, Directions);
+        uint32_t RxEpoch = Context->ScoStream.RxEpoch;
+        WdfInterruptReleaseLock(Context->ScoInterrupt);
+        // Codec state is passive-only. A subsequent IRQ can advance the
+        // RX epoch, which ReadRx will observe in the dequeued batch.
+        if (Status == STATUS_SUCCESS) {
+            if (Directions & MTK_SCO_TX) MtkHfpCvsdResetEncoder(&Context->ScoEncoder);
+            if (Directions & MTK_SCO_RX) {
+                MtkHfpCvsdResetDecoder(&Context->ScoDecoder);
+                Context->ScoDecoderEpoch = RxEpoch;
+                Context->ScoDecoderSynchronized = TRUE;
+            }
         }
     }
     WdfWaitLockRelease(Driver->Lock);
@@ -1848,6 +1906,18 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
             ScoPcmAcquire, ScoPcmQueueTx, ScoPcmReadRx, ScoPcmRelease
         };
         WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Pcm.Header, &GUID_MTK_CONN_SCO_PCM_INTERFACE_V1, NULL);
+        Status = WdfDeviceAddQueryInterface(Device, &Query);
+    }
+    if (Status == STATUS_SUCCESS) {
+        MTK_CONN_SCO_PCM_INTERFACE_V2 Pcm = {
+            {
+                {sizeof(Pcm), MTK_CONN_SCO_PCM_INTERFACE_VERSION_2, Device,
+                 BtifInterfaceReference, BtifInterfaceDereference},
+                ScoPcmAcquire, ScoPcmQueueTx, ScoPcmReadRx, ScoPcmRelease
+            },
+            ScoPcmGetTxProgress, ScoPcmResetDirections
+        };
+        WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Pcm.V1.Header, &GUID_MTK_CONN_SCO_PCM_INTERFACE_V2, NULL);
         Status = WdfDeviceAddQueryInterface(Device, &Query);
     }
     if (Status == STATUS_SUCCESS)

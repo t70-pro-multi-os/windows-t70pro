@@ -219,6 +219,7 @@ def main():
                     str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                     for path in (DRIVER, BOOTSTRAP, SCO_PACKET, SCO_STREAM, SCO_CVSD,
                                  PORT / "ScoInterface.h", PORT / "ScoPacket.h", PORT / "ScoStream.h",
+                                 PORT / "BtifInterface.h", PORT / "BtifDeviceInterface.h",
                                  PORT / "ScoCvsd.h", PORT / "Tests/DriverTest.c",
                                  PORT / "Tests/ScoPacketTest.c", PORT / "Tests/ScoStreamTest.c", PORT / "Tests/ScoCvsdTest.c",
                                  PORT / "Tests/include/wdf.h", PORT / "Tests/include/wdm.h",

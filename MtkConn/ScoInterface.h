@@ -51,4 +51,20 @@ typedef struct {
     NTSTATUS (NTAPI *Release)(PVOID Context, ULONGLONG Token);
 } MTK_CONN_SCO_PCM_INTERFACE;
 
+static const GUID GUID_MTK_CONN_SCO_PCM_INTERFACE_V2 =
+    {0x488bccc7,0x606a,0x4f5e,{0x84,0xdb,0xc7,0xf4,0x93,0xb8,0xee,0x55}};
+#define MTK_CONN_SCO_PCM_INTERFACE_VERSION_2 2U
+
+/* Query V2 with its own GUID, size and version. Its V1 prefix owns the same
+ * PCM lease. Both added calls run at PASSIVE_LEVEL. GetTxProgress needs
+ * a leased TX direction. On success it returns the cumulative frames
+ * copied to controller SRAM and the 60-frame blocks still queued in software.
+ * ResetDirections accepts a nonempty subset of the leased MTK_SCO_TX/MTK_SCO_RX
+ * directions. It discards those queues while preserving the lease and TX progress. */
+typedef struct {
+    MTK_CONN_SCO_PCM_INTERFACE V1;
+    NTSTATUS (NTAPI *GetTxProgress)(PVOID Context, ULONGLONG Token, PULONGLONG Frames, PULONG QueuedBlocks);
+    NTSTATUS (NTAPI *ResetDirections)(PVOID Context, ULONGLONG Token, ULONG Directions);
+} MTK_CONN_SCO_PCM_INTERFACE_V2;
+
 #endif

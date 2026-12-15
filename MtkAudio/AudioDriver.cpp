@@ -11,21 +11,28 @@ static MTK_AUDIO_CYCLIC_DEVICE *DeviceState(PDEVICE_OBJECT D){
 static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
  if(!D||!I)return STATUS_INVALID_PARAMETER;
  void *Retired=nullptr;
+ MTK_HFP_ADAPTER *HfpRetired=nullptr;
  auto Slot=DeviceState(D);auto Stack=IoGetCurrentIrpStackLocation(I);
  if(Slot&&Stack){
   if(Stack->MinorFunction==IRP_MN_QUERY_REMOVE_DEVICE||Stack->MinorFunction==IRP_MN_QUERY_STOP_DEVICE){
    // Only failed/unpublished starts exist today. No active playback is torn
    // down on a query; an active implementation needs cancel-remove handling.
-   NTSTATUS S=MtkAudioCyclicQueryRelease(Slot);
+   NTSTATUS S=MtkHfpAudioQueryStop(Slot->Hfp);
+   if(S==STATUS_SUCCESS)S=MtkAudioCyclicQueryRelease(Slot);
    if(S!=STATUS_SUCCESS){
     // This request was not passed to PortCls or marked pending. Complete it
     // synchronously, not with PcCompleteIrp (which is for pending IRPs).
     I->IoStatus.Status=S;I->IoStatus.Information=0;
     IoCompleteRequest(I,IO_NO_INCREMENT);return S;
    }
+  }else if(Stack->MinorFunction==IRP_MN_STOP_DEVICE){
+   MtkHfpAudioStop(&Slot->Hfp,FALSE);
   }else if(Stack->MinorFunction==IRP_MN_SURPRISE_REMOVAL){
+   MtkHfpAudioStop(&Slot->Hfp,FALSE);
    (void)MtkAudioCyclicSurpriseRemove(Slot);
   }else if(Stack->MinorFunction==IRP_MN_REMOVE_DEVICE){
+   MtkHfpAudioStop(&Slot->Hfp,TRUE);
+   HfpRetired=Slot->Hfp;Slot->Hfp=nullptr;
    (void)MtkAudioCyclicRemove(Slot);
    if(Slot->Runtime)(void)MtkAudioCyclicRetire(Slot,&Retired);
    // Final REMOVE is not vetoable. Transfer any retained runtime out of the
@@ -38,6 +45,7 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
  // token is touched afterwards; a returned PENDING status is not completion.
  NTSTATUS S=PcDispatchIrp(D,I);
  if(Retired)MtkAudioCyclicForwardReturned(Retired);
+ if(HfpRetired)MtkHfpAudioRelease(HfpRetired);
  return S;
 }
 // A resource refusal leaves a start record like every later start stage.
@@ -66,13 +74,16 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
     RawIrq->ShareDisposition!=CmResourceShareDeviceExclusive||
     Irq->ShareDisposition!=CmResourceShareDeviceExclusive||RawIrq->u.Interrupt.Vector!=266)
   return Refuse(D,MTK_AUDIO_RESOURCE_INTERRUPT_SHAPE,RawIrq&&RawIrq->Type==CmResourceTypeInterrupt?RawIrq->u.Interrupt.Vector:0);
- return MtkAudioCyclicStart(DeviceState(D),D,I,R);
+ auto Slot=DeviceState(D);
+ const auto Status=MtkAudioCyclicStart(Slot,D,I,R);
+ if(Status==STATUS_SUCCESS)(void)MtkHfpAudioStart(&Slot->Hfp,D);
+ return Status;
 }
 static NTSTATUS AddDevice(PDRIVER_OBJECT D,PDEVICE_OBJECT Pdo){
  if(!D||!Pdo||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  // PortCls counts each PcRegisterSubdevice, including both filters of
  // each capture endpoint. Reserve Wave + Topology for speaker, mic and FM.
- constexpr ULONG MaxSubdevices=2+2+2;
+ constexpr ULONG MaxSubdevices=2+2+2+MTK_HFP_MAX_SUBDEVICES;
  return PcAddAdapterDevice(D,Pdo,StartDevice,MaxSubdevices,PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));
 }
 static void Unload(PDRIVER_OBJECT D){
