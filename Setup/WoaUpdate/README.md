@@ -24,6 +24,23 @@ state before dispatch. The index checks these drivers together. On an
 existing installation, stage this set and restart before switching to the
 new device IDs, so Windows has an input driver available at first boot.
 
+## Rebuilding from the matching release
+
+With Python 3.11 or later and lz4 on the build host, run these commands
+from the Mu-Silicium root. Use a fresh destination outside the release.
+
+```sh
+python3 -B Windows/Setup/make-update.py /path/to/T70Pro-Install /new/WoaUpdate
+python3 -B Windows/Setup/index-update.py /new/WoaUpdate --check
+python3 -B Windows/Setup/test-make-update.py /path/to/T70Pro-Install
+```
+
+The builder compares the boot image, ACPI inventory, driver versions,
+INF source files and release hashes. It copies the original driver packages
+and certificates into a separate update folder, with no automatic driver
+removal list. It neither installs drivers nor writes a boot image.
+These consistency checks do not verify Windows signature trust.
+
 ## Preparing the folder
 
 1. Place the launcher and its two PowerShell helpers in the folder.

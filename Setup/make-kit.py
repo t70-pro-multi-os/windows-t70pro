@@ -165,7 +165,28 @@ def uses_modem_cooling(ssdt):
     return b'\x08_TZD\x12\x0c\x01\\._SB_MDM0' in ssdt
 
 
-def paired_firmware(path, gpu_accelerated=False, features=None):
+def peripheral_features(table_id, data):
+    """Distinguish revisions that share a hardware ID in the T70 tables."""
+    found = set()
+    if table_id == 'T70SENS' and b'SNS0\x08_HID\x0dHANA67A0\0' in data:
+        found.add('scp_sensors')
+    if table_id == 'DSDT' and b'HXT0\x08_HID\x0dHANA8313\0' in data:
+        found.add('himax_pen')
+    if table_id == 'T70CAM':
+        endpoints = {addr for addr in (12, 14)
+                     if bytes([addr, 0]) + b'\\_SB.I2C8\0' in data}
+        if len(endpoints) == 1:
+            die('CAMS has only one of the two rear lens connections')
+        if endpoints:
+            found.add('rear_focus')
+    if table_id == 'DSDT' and b'KPD0\x08_HID\x0dHANA6790\0' in data:
+        found.add('physical_buttons')
+    if table_id == 'T70BTIF' and b'CNTS\x08_HID\x0dHANA679C\0' in data:
+        found.add('radio_temperature')
+    return found
+
+
+def paired_firmware(path, gpu_accelerated=False, features=None, installed_hashes=None):
     """Read the ACPI hardware IDs from the exact ARM64 image shipped with Setup."""
     if not path.is_file() or path.stat().st_size != 64 << 20:
         die('boot_b must be a regular 64 MiB image')
@@ -210,6 +231,15 @@ def paired_firmware(path, gpu_accelerated=False, features=None):
         if table_id in tables:
             die(f'duplicate ACPI table {table_id}')
         tables[table_id] = hashlib.sha256(data[:size]).hexdigest()
+        if installed_hashes is not None:
+            # Compiled ASLC tables have byte 9 filled by the ACPI installer.
+            # Keep the raw hash too. Never normalize the AML payloads.
+            installed = bytearray(data[:size])
+            if signature not in ('DSDT', 'SSDT') and not installed[9]:
+                installed[9] = (-sum(installed)) & 255
+            installed_hashes[table_id] = hashlib.sha256(installed).hexdigest()
+        if features is not None:
+            features.update(peripheral_features(table_id, data[:size]))
         if features is not None and signature == 'DSDT' and uses_charger_cooling(data[:size]):
             features.add('charger_cooling')
         if features is not None and table_id == 'T70MDM' and uses_modem_cooling(data[:size]):
@@ -344,11 +374,51 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
             revisions[name] = minimum
             child_bindings[name] = device
             target_radios.append(name)
+    # A device can retain its ID while the expected report format, child
+    # endpoints or cooling callbacks change. Check the boot image in hand.
+    peripheral_packages = []
+    for feature, device, name, minimum, binary in (
+        ('scp_sensors', 'HANA67A0', 'MtkSensors', (0, 2, 4, 2), 'MtkSensors.dll'),
+        ('himax_pen', 'HANA8313', 'HimaxTouch', (0, 1, 12, 1), 'HimaxTouch.sys'),
+        ('physical_buttons', 'HANA6790', 'MtkButtons', (0, 1, 5, 0), 'MtkButtons.sys'),
+        ('rear_focus', 'HANA67AB', 'MtkCameraHub', (0, 1, 1, 2), 'MtkCameraHub.sys'),
+        ('rear_focus', 'HANA67A9', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
+        ('rear_focus', 'HANA67AA', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
+        ('radio_temperature', 'HANA6795', 'MtkBtif', (1, 0, 9, 0), 'MtkBtif.sys'),
+        ('radio_temperature', 'HANA679C', 'MtkThermal', (0, 1, 5, 0), 'MtkThermal.sys'),
+    ):
+        if feature not in features:
+            continue
+        if providers.get(device) != name:
+            die(f'{feature} requires {name} for {device}')
+        revisions[name] = max(minimum, revisions.get(name, ()))
+        image = src / name / binary
+        if not image.is_file():
+            die(f'{name} is missing {binary}')
+        if name == 'HimaxTouch':
+            sections = inf_sections(src / name / packages[name])
+            hw_lists = [ref.strip().lower() for line in sections.get('install.nt.hw', [])
+                        if line.partition('=')[0].strip().lower() == 'addreg'
+                        for ref in line.partition('=')[2].split(',')]
+            if not any(re.fullmatch(r'HKR\s*,\s*,\s*"?LowerFilters"?\s*,\s*0x00010008\s*,\s*"?vhf"?',
+                                    line, re.I)
+                       for key in hw_lists for line in sections.get(key, [])):
+                die('HimaxTouch requires the VHF lower filter for pen and touch')
+        if image.suffix.lower() == '.dll':
+            content = image.read_bytes()
+            if len(content) < 64 or content[:2] != b'MZ':
+                die(f'{binary} is not a PE driver')
+            offset = struct.unpack_from('<I', content, 0x3c)[0]
+            if content[offset:offset+6] != b'PE\0\0\x64\xaa':
+                die(f'{binary} is not an ARM64 UMDF driver')
+        if name not in peripheral_packages:
+            peripheral_packages.append(name)
     for name, minimum in revisions.items():
         if name not in packages or driver_version(src / name / packages[name]) < minimum:
             version = '.'.join(map(str, minimum))
             die(f'boot_b requires {name} {version} or newer')
     return {'driver_bindings': bindings,
+            'windows_target_peripherals': peripheral_packages,
             'firmware_ids_without_a_package': sorted(firmware_ids - providers.keys()),
             'windows_radio_children': child_bindings,
             'windows_target_radio_drivers': list(dict.fromkeys(target_radios))}
@@ -450,6 +520,7 @@ def main():
         pairing.update(boot_b_sha256=hashlib.sha256(boot).hexdigest(),
                        acpi_tables=tables, windows_setup_drivers=order)
         required.extend(name for name in pairing['windows_target_radio_drivers'] if name not in required)
+        required.extend(name for name in pairing['windows_target_peripherals'] if name not in required)
         # CPU performance and its wake timer are installed into the destination
         # Windows. WinPE itself uses the Setup-only driver list.
         cpu_packages = ('MtkCpu', 'MtkSystTimer')
