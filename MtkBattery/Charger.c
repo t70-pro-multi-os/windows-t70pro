@@ -615,6 +615,7 @@ ChgBind (PVOID Context, const MTK_CHARGER_CLIENT *Client, PULONGLONG Token)
     return STATUS_DEVICE_BUSY;
   }
   RtlCopyMemory(&C->Client, Client, sizeof(C->Client));
+  MtkChargerCoreForgetSource(&C->Core);
   C->ClientBinds++;
   InputLock = C->InputLock;
   WdfSpinLockAcquire(InputLock);
@@ -714,6 +715,13 @@ ChgReportInput (PVOID Context, ULONGLONG Token, const MTK_CHARGER_INPUT *Input)
     }
   }
   if (NT_SUCCESS(Status)) {
+    /* Two port reports can arrive between polls, with VBUS still high.
+     * Retire the old source here, before the next report can hide detach. */
+    if (!C->InputValid || C->Input.Kind != Input->Kind ||
+        (Input->Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_SUSPEND_SINK |
+                         MTK_CHARGER_INPUT_HARD_RESET))) {
+      MtkChargerCoreForgetSource(&C->Core);
+    }
     WdfSpinLockAcquire(C->InputLock);
     C->Input = *Input;
     C->InputValid = TRUE;

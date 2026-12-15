@@ -21,6 +21,7 @@ typedef struct {
   unsigned PinWrites;
   int FailReads;
   int StuckRegister;     /* writes to it are ignored, -1 none */
+  int FailDetection, TimeoutDetection;
   int Bc12Polls;         /* reads of REG02 until detection completes */
   uint8_t Bc12Result;    /* VBUS_STAT the detection reports */
   unsigned Bc12Starts;
@@ -44,7 +45,7 @@ static int ChipWrite(void *Context, uint8_t Register, uint8_t Value) {
   if (Register == 0x03U && (Value & 0x40U)) { C->Kicks++; Value &= (uint8_t)~0x40U; }
   if (Register == 0x02U && (Value & 0x02U) && !(C->Regs[2] & 0x02U)) {
     C->Bc12Starts++;
-    C->Bc12Polls = 4;
+    C->Bc12Polls = C->TimeoutDetection ? 0 : 4;
   }
   C->Regs[Register] = Value;
   return 0;
@@ -52,7 +53,11 @@ static int ChipWrite(void *Context, uint8_t Register, uint8_t Value) {
 static int ChipPin(void *Context, uint8_t Value) {
   CHIP *C = Context; C->Pin = Value; C->PinWrites++; return 0;
 }
-static int ChipDelay(void *Context, uint32_t Ms) { ((CHIP *)Context)->Now += Ms; return 0; }
+static int ChipDelay(void *Context, uint32_t Ms) {
+  CHIP *C = Context;
+  C->Now += Ms;
+  return C->FailDetection;
+}
 static uint64_t ChipNow(void *Context) { return ((CHIP *)Context)->Now; }
 
 static void ChipReset(CHIP *C) {
@@ -96,6 +101,76 @@ int main(void) {
   CHIP Chip;
   MTK_CHARGER_CORE_IO Io = {&Chip, ChipRead, ChipWrite, ChipPin, ChipDelay, ChipNow};
   unsigned Writes;
+
+  /* Detection errors must not become the stock completed-unknown fallback. */
+  for (unsigned Failure = 0; Failure < 5; ++Failure) {
+    ChipReset(&Chip);
+    MtkChargerCoreInitialize(&Core);
+    Plug(&Chip, 5000);
+    In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
+    Chip.FailDetection = Failure == 0;
+    Chip.TimeoutDetection = Failure == 1;
+    Chip.Bc12Result = Failure == 2 ? 0 : Failure == 3 ? 7 : 5;
+    if (Failure == 4) Chip.FailDetection = 1;
+    for (unsigned Poll = 0; Poll < 4; ++Poll) {
+      CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+      CHECK(!Core.Bc12Done && InputMa(&Chip) == (Failure == 3 ? 100U : 500U) && ChargeMa(&Chip) == 480);
+      CHECK(Core.VbusPresent == (Failure != 3));
+      CHECK(VindpmMv(&Chip) == 4600 && Core.Bc12Attempts <= 2);
+      if (Failure == 4) Chip.FailDetection = 0;
+    }
+    CHECK(Core.Bc12Runs == ((Failure == 1 || Failure == 3) ? 1U : 2U));
+    Chip.Now = Core.Bc12LastAttemptMs + 29999;
+    Chip.FailDetection = 0;
+    Chip.Bc12Result = 2;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Core.Bc12Done);
+    Chip.Now++;
+    In.Input.Flags = MTK_CHARGER_INPUT_DATA_ACTIVE;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Core.Bc12Done);
+    In.Input.Flags = 0;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    if (Failure == 1 || Failure == 3) {
+      /* A pending trigger or an OTG indication still forbids a new run. */
+      CHECK(!Core.Bc12Done && Core.Bc12Runs == 1);
+    } else {
+      CHECK(Core.Bc12Done && Core.Bc12 == MtkChargerBc12Cdp && InputMa(&Chip) == 1500);
+      CHECK(!Core.Bc12UnknownResults && Core.Bc12Runs == 3);
+    }
+  }
+  /* Retry once after a failed start. Reset and detach can arrive with VBUS high. */
+  ChipReset(&Chip);
+  MtkChargerCoreInitialize(&Core);
+  Plug(&Chip, 5000);
+  Chip.FailDetection = 1;
+  Chip.Bc12Result = 3;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+  Chip.FailDetection = 0;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 2050);
+  CHECK(Chip.Bc12Starts == 1 && Core.Bc12Done);
+  In.Input.Kind = MtkChargerInputNone;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Core.Bc12Done);
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+  In.Input.Flags = MTK_CHARGER_INPUT_HARD_RESET;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Bc12Starts == 1);
+  CHECK(Core.Target.Limits & MTK_CHARGER_LIMIT_HARD_RESET);
+  In = Typec(MtkChargerInputTypec, MtkChargerRp3000, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 3000);
+  In = Typec(MtkChargerInputPdFixed, MtkChargerRpDefault, MTK_CHARGER_INPUT_REQUESTING);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+  CHECK(!(Core.Target.Limits & MTK_CHARGER_LIMIT_HELD));
+
+  /* A failed register snapshot can hide removal, even if VBUS is high
+   * on both valid samples and the new port client owns the data lines. */
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.Bc12Done);
+  Chip.FailReads = 1;
+  Writes = Chip.Writes;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreIoError && Chip.Writes == Writes);
+  CHECK(!Core.HaveTarget && !Core.Bc12Done);
+  Chip.FailReads = 0;
+  In.Input.Flags = MTK_CHARGER_INPUT_DATA_ACTIVE;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
 
   /* A part that is not an SC89890H is never written. */
   ChipReset(&Chip); Chip.Regs[0x14] = 0x08;

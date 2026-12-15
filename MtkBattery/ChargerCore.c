@@ -71,6 +71,8 @@
 #define BC12_VINDPM_MV 5000U
 #define BC12_TIMEOUT_MS 900U
 #define BC12_POLL_MS 50U
+/* Limit disruptive detection bursts on a persistently unreadable charger. */
+#define BC12_RETRY_MS 30000U
 
 #define CV_STOCK_MV 4400U
 #define CV_JEITA_MV 4288U   /* 4.3 V on the 16 mV grid, rounded down */
@@ -105,6 +107,17 @@ InputCode (uint32_t Ma)
   if (Ma < 100U) Ma = 100U;
   if (Ma > 3250U) Ma = 3250U;
   return (uint8_t)((Ma - 100U) / 50U);
+}
+
+void
+MtkChargerCoreForgetSource (MTK_CHARGER_CORE *Core)
+{
+  Core->Bc12 = MtkChargerBc12Unknown;
+  Core->Bc12Attempts = 0;
+  Core->Bc12UnknownResults = 0;
+  Core->Bc12LastAttemptMs = 0;
+  Core->Bc12Done = 0;
+  Core->HaveTarget = 0;
 }
 
 static uint8_t
@@ -203,6 +216,8 @@ MtkChargerCorePolicy (
   /* A PD request in flight keeps the limits of the contract it replaces. */
   if (Inputs->InputValid && (In->Flags & MTK_CHARGER_INPUT_REQUESTING) && Core->HaveTarget &&
       Core->VbusPresent && Kind == MtkChargerInputPdFixed &&
+      (Core->Target.Limits & MTK_CHARGER_LIMIT_PD) &&
+      !(Core->Target.Limits & MTK_CHARGER_LIMIT_FALLBACK) &&
       !(In->Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_HARD_RESET))) {
     *Target = Core->Target;
     Target->Limits |= MTK_CHARGER_LIMIT_HELD;
@@ -242,9 +257,13 @@ MtkChargerCorePolicy (
     break;
   }
 
-  if (Inputs->InputValid && (Kind == MtkChargerInputPdPps ||
+  if (Inputs->InputValid && (In->Flags & MTK_CHARGER_INPUT_HARD_RESET)) {
+    T.InputMa = USB_DEFAULT_MA; T.ChargeMa = USB_DEFAULT_MA;
+    T.Limits = MTK_CHARGER_LIMIT_HARD_RESET;
+  } else if (Inputs->InputValid && ((In->Flags & MTK_CHARGER_INPUT_REQUESTING) ||
+      Kind == MtkChargerInputPdPps ||
       (Kind == MtkChargerInputPdFixed && (In->VoltageMv < 5000U || In->CurrentMa == 0U)))) {
-    /* Not a stock state: PPS is never requested. */
+    /* No verified fixed contract to hold, or no usable offer. */
     T.InputMa = USB_DEFAULT_MA; T.ChargeMa = USB_DEFAULT_MA;
     T.Limits = MTK_CHARGER_LIMIT_UNKNOWN_SOURCE;
   } else if (Kind == MtkChargerInputVbusOnly ||
@@ -254,9 +273,6 @@ MtkChargerCorePolicy (
      * may be using the data lines, preventing a BC1.2 measurement. */
     T.InputMa = USB_DEFAULT_MA; T.ChargeMa = USB_DEFAULT_MA;
     T.Limits = MTK_CHARGER_LIMIT_UNKNOWN_SOURCE;
-  } else if (Inputs->InputValid && (In->Flags & MTK_CHARGER_INPUT_HARD_RESET)) {
-    T.InputMa = USB_DEFAULT_MA; T.ChargeMa = USB_DEFAULT_MA;
-    T.Limits = MTK_CHARGER_LIMIT_HARD_RESET;
   } else if (Kind == MtkChargerInputPdFixed && In->VoltageMv >= 5000U && In->CurrentMa != 0U) {
     Pd = 1;
     if (Inputs->UiPercent >= 90) {
@@ -379,11 +395,11 @@ RunBc12 (
 
   Core->Bc12Runs++;
   Core->Bc12Attempts++;
+  Core->Bc12LastAttemptMs = Io->NowMs(Io->Context);
   if (WriteMasked(Core, Io, REG_VINDPM, 0xFFU, (uint8_t)(0x80U | VindpmCode(BC12_VINDPM_MV)),
                   &Changed) != 0 ||
       Io->DelayMs(Io->Context, 20U) != 0 ||
       WriteMasked(Core, Io, REG_CONTROL2, REG02_FORCE_DPDM, REG02_FORCE_DPDM, &Changed) != 0) {
-    Core->Bc12Done = 1;
     return;
   }
   Start = Io->NowMs(Io->Context);
@@ -396,6 +412,8 @@ RunBc12 (
     if ((Value & REG02_FORCE_DPDM) == 0U &&
         Io->Read(Io->Context, REG_STATUS, &Value) == 0) {
       Core->Regs[REG_STATUS] = Value;
+      Decode(Core);
+      if (!Core->VbusPresent) break;
       if ((Value & REG0B_PG) != 0U) {
         Stat = (uint8_t)(Value >> 5);
         break;
@@ -412,7 +430,10 @@ RunBc12 (
   case 6: Core->Bc12 = MtkChargerBc12NonStandard; break;
   default: Core->Bc12 = MtkChargerBc12Unknown; break;
   }
-  if (Core->Bc12 != MtkChargerBc12Unknown || Core->Bc12Attempts >= 2U) {
+  /* A failed trigger, a timed-out conversion, no input (0) and OTG (7)
+   * are not the chip's completed unknown-source result (5). */
+  if (Stat == 5U) Core->Bc12UnknownResults++;
+  if (Core->Bc12 != MtkChargerBc12Unknown || Core->Bc12UnknownResults >= 2U) {
     Core->Bc12Done = 1;
   }
 }
@@ -577,8 +598,16 @@ MtkChargerCorePoll (
   WasPresent = Core->VbusPresent;
   Result = MtkChargerCoreSample(Core, Io);
   if (Result != MtkChargerCoreOk) {
+    /* An unreadable interval can hide a disconnect and a new source. */
+    MtkChargerCoreForgetSource(Core);
     Core->State = MtkChargerCoreFault;
     return Result;
+  }
+  if (!WasPresent || !Core->VbusPresent || !Inputs->InputValid || Inputs->OtgActive ||
+      Inputs->Input.Kind == MtkChargerInputNone || Inputs->Input.Kind == MtkChargerInputVbusOnly ||
+      (Inputs->Input.Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_SUSPEND_SINK |
+                              MTK_CHARGER_INPUT_HARD_RESET))) {
+    MtkChargerCoreForgetSource(Core);
   }
   if (Inputs->OtgActive) {
     Core->State = MtkChargerCoreBoosting;
@@ -596,22 +625,22 @@ MtkChargerCorePoll (
 
   if (Core->VbusPresent && !WasPresent) {
     Core->InsertedMs = Io->NowMs(Io->Context);
-    Core->Bc12 = MtkChargerBc12Unknown;
-    Core->Bc12Attempts = 0;
-    Core->Bc12Done = 0;
-  } else if (!Core->VbusPresent) {
-    Core->Bc12 = MtkChargerBc12Unknown;
-    Core->Bc12Attempts = 0;
-    Core->Bc12Done = 0;
   }
   /* BC1.2 drives D+/D-: only for a Type-C source without PD, with a port
    * client that says the data lines are idle and has no BC1.2 result. An
    * accessory (VbusOnly) may carry analog audio on those lines. */
   if (Core->VbusPresent && !Core->Bc12Done && Inputs->InputValid &&
-      !(Inputs->Input.Flags & (MTK_CHARGER_INPUT_DATA_ACTIVE | MTK_CHARGER_INPUT_SOURCING)) &&
+      !(Core->Regs[REG_CONTROL2] & REG02_FORCE_DPDM) &&
+      !(Inputs->Input.Flags & (MTK_CHARGER_INPUT_DATA_ACTIVE | MTK_CHARGER_INPUT_SOURCING |
+                               MTK_CHARGER_INPUT_HARD_RESET | MTK_CHARGER_INPUT_REQUESTING)) &&
       (Inputs->Input.Kind == MtkChargerInputTypec) &&
       Inputs->Input.Bc12 == MtkChargerBc12Unknown) {
-    RunBc12(Core, Io);
+    if (Core->Bc12Attempts >= 2U &&
+        Io->NowMs(Io->Context) - Core->Bc12LastAttemptMs >= BC12_RETRY_MS) {
+      Core->Bc12Attempts = 0;
+      Core->Bc12UnknownResults = 0;
+    }
+    if (Core->Bc12Attempts < 2U) RunBc12(Core, Io);
   }
 
   MtkChargerCorePolicy(Core, Inputs, &Target);

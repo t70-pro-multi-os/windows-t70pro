@@ -82,7 +82,7 @@ typedef struct {
   uint8_t PinLevel;           /* GPIO48 level last written, 0xFF unknown */
   uint8_t HaveTarget;
   uint8_t SinkIsolationOwned;  /* BAT0 set Hi-Z during a role transition */
-  uint8_t Reserved;
+  uint8_t Bc12UnknownResults; /* completed VBUS_STAT=5, excluding transport failures */
   MTK_CHARGER_CORE_TARGET Target;
   uint32_t VbusMv;
   uint32_t VsysMv;
@@ -95,6 +95,7 @@ typedef struct {
   uint32_t VerifyFailures;
   uint32_t Bc12Runs;
   uint64_t InsertedMs;
+  uint64_t Bc12LastAttemptMs;
 } MTK_CHARGER_CORE;
 
 typedef enum {
@@ -106,6 +107,8 @@ typedef enum {
 } MTK_CHARGER_CORE_RESULT;
 
 void MtkChargerCoreInitialize(MTK_CHARGER_CORE *Core);
+/* Invalidate the previous source even if the charger still sees residual VBUS. */
+void MtkChargerCoreForgetSource(MTK_CHARGER_CORE *Core);
 /* Stock limits for the inputs. Pure: no hardware. */
 void MtkChargerCorePolicy(MTK_CHARGER_CORE *Core, const MTK_CHARGER_CORE_INPUTS *Inputs,
                           MTK_CHARGER_CORE_TARGET *Target);

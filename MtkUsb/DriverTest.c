@@ -5747,6 +5747,22 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(B->Core.Target.InputMa==2000 && !B->Core.Bc12Runs && !B->ClientAskedBoost);
   MTK_CHARGER_INPUT Contract=B->Input;
+  /* The worker may miss the entire detach between two charger polls.
+   * Keep the SC sample high to exercise the port report path alone. */
+  MTK_CHARGER_INPUT Detach={0}, Pending=Contract;
+  Detach.Size=sizeof(Detach);
+  Detach.Flags=MTK_CHARGER_INPUT_DATA_ACTIVE;
+  Pending.Flags|=MTK_CHARGER_INPUT_REQUESTING;
+  CHECK(ChgReportInput(B,B->Token,&Pending)==STATUS_SUCCESS);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.InputMa==2000 && (B->Core.Target.Limits&MTK_CHARGER_LIMIT_HELD));
+  CHECK(ChgReportInput(B,B->Token,&Detach)==STATUS_SUCCESS && !B->Core.HaveTarget);
+  CHECK(ChgReportInput(B,B->Token,&Pending)==STATUS_SUCCESS);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.InputMa==500 && !(B->Core.Target.Limits&MTK_CHARGER_LIMIT_HELD));
+  CHECK(ChgReportInput(B,B->Token,&Contract)==STATUS_SUCCESS);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.InputMa==2000 && !B->Core.Bc12Runs);
   CHECK(ChgReportInput(B,B->Token+1,&Suspend)==STATUS_INVALID_PARAMETER);
   ULONG Pins=UsbTestBoard.PinWrites;
   CHECK(ChgReportInput(B,B->Token,&Suspend)==STATUS_SUCCESS && (UsbTestBoard.Sc[0]&0x80));
