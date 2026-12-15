@@ -46,6 +46,7 @@ public:
  // Built-in microphone (AudioCapture): borrows this board's AFE mapping and
  // interrupt; quiesced before the board closes and closed after it.
  MtkAudioCapture *Capture=nullptr;
+ MTK_AUDIO_CODEC_POWER *CodecPower=nullptr;
  // FM receive endpoint (FmCapture): borrows the same board as the
  // microphone, opened after it; suspended, quiesced, closed and sealed next
  // to it.
@@ -446,9 +447,11 @@ public:
   KeInitializeMutex(&O->AmpLock,0);KeInitializeMutex(&O->DiagOrder,0);KeInitializeMutex(&O->DiagLock,0);
   KeInitializeMutex(&O->StreamLock,0);KeInitializeMutex(&O->OutputLock,0);
   KeInitializeSpinLock(&O->DiagSpin);
+  NTSTATUS Codec=MtkAudioCodecPowerCreate(&O->CodecPower,CodecAdda,O);
+  if(Codec!=STATUS_SUCCESS){O->~Runtime();ExFreePoolWithTag(O,Tag);return Codec;}
   OBJECT_ATTRIBUTES A;InitializeObjectAttributes(&A,nullptr,OBJ_KERNEL_HANDLE,nullptr,nullptr);
   HANDLE H=nullptr;NTSTATUS S=IoCreateSystemThread(Device,&H,THREAD_ALL_ACCESS,&A,nullptr,nullptr,Thread,O);
-  if(S!=STATUS_SUCCESS){O->~Runtime();ExFreePoolWithTag(O,Tag);return NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;}
+  if(S!=STATUS_SUCCESS){(void)O->ReleaseCodecPower();O->~Runtime();ExFreePoolWithTag(O,Tag);return NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;}
   // Valid kernel handle from successful creation; OS pins Device/code until
   // Thread returns, independently of our COM refs and the domain claim.
   (void)ZwClose(H);*Out=O;return STATUS_SUCCESS;
@@ -459,6 +462,11 @@ public:
   // Signal before dropping the lock: final worker inspection cannot free the
   // event while this release is still using it. Thread owns the last reference.
   KeSetEvent(&Changed,IO_NO_INCREMENT,FALSE);KeReleaseSpinLock(&RefLock,Q);return (ULONG)N;
+ }
+ NTSTATUS ReleaseCodecPower(){
+  NTSTATUS S=MtkAudioCodecPowerDestroy(CodecPower);
+  if(S==STATUS_SUCCESS)CodecPower=nullptr;
+  return S;
  }
  void ReleaseSlot(){RequestExit();Release();}
  static NTSTATUS Retire(MTK_AUDIO_CYCLIC_DEVICE *,void **);
@@ -708,13 +716,40 @@ public:
   }
   return STATUS_SUCCESS;
  }
- struct HeadphoneAfeWork {MTK_AFE_FORMAT_IO Io;ULONG Rate;bool Enable;};
+ static NTSTATUS CodecAdda(void *C,MTK_CODEC_ADDA_ACTION Action,BOOLEAN *On){
+  auto O=static_cast<Runtime *>(C);
+  struct Work {MTK_AFE_MAPPED_IO *Mapping;MTK_CODEC_ADDA_ACTION Action;BOOLEAN *On;};
+  Work W={&O->Board.Mapping.Mapping,Action,On};
+  return MtkAfeIrqRecoveryExecute(&O->Board.Irq,[](void *V)->NTSTATUS{
+   auto X=static_cast<Work *>(V);
+   constexpr uint32_t Adda=0x124;
+   uint32_t Seen=0;
+   int32_t S=MtkAfeMappedRead32(X->Mapping,Adda,&Seen);
+   if(S)return (NTSTATUS)S;
+   if(X->Action!=MtkCodecAddaRead){
+    const uint32_t Wanted=(Seen&~1u)|(X->Action==MtkCodecAddaOn?1u:0u);
+    if(Wanted!=Seen){
+     S=MtkAfeMappedWrite32(X->Mapping,Adda,Wanted);
+     if(S)return (NTSTATUS)S;
+     S=MtkAfeMappedRead32(X->Mapping,Adda,&Seen);
+     if(S)return (NTSTATUS)S;
+     if((Seen^Wanted)&1u)return STATUS_DEVICE_NOT_READY;
+    }
+   }
+   if(X->On)*X->On=(Seen&1u)!=0;
+   return STATUS_SUCCESS;
+  },&W);
+ }
+ struct HeadphoneAfeWork {MTK_AFE_FORMAT_IO Io;ULONG Rate;bool Enable,Shared;};
  static NTSTATUS HeadphoneAfe(Runtime *O,bool Enable){
-  HeadphoneAfeWork W={{&O->Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},O->Factory.Rate,Enable};
+  HeadphoneAfeWork W={{&O->Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
+                      O->Factory.Rate,Enable,(bool)MtkHeadphoneCodecShared(O->Headphone)};
   return MtkAfeIrqRecoveryExecute(&O->Board.Irq,[](void *V)->NTSTATUS{
    auto W=static_cast<HeadphoneAfeWork *>(V);
-   // The firmware audio lease fences capture before the caller changes
-   // ADDA Enable, which belongs to both the uplink and downlink.
+   // The shared owner supplies ADDA Enable on v12. Only the legacy
+   // exclusive headphone path may change the shared gate here.
+   if(W->Shared)
+    return BringupStatus(W->Enable?MtkAfeHeadphoneEnable(&W->Io,W->Rate):MtkAfeHeadphoneDisable(&W->Io));
    constexpr uint32_t Adda=0x124;
    if(!W->Enable){
     NTSTATUS S=BringupStatus(MtkAfeHeadphoneDisable(&W->Io));
@@ -768,7 +803,7 @@ public:
    return S;
   }
   InterlockedExchange(&O->HeadphoneOwned,1);
-  S=MtkHeadphoneCodecOpen(&O->Headphone);
+  S=MtkHeadphoneCodecOpen(O->CodecPower,&O->Headphone);
   if(S==STATUS_SUCCESS){
    O->HeadphoneAfeOwned=true; // a failed MMIO update still needs rollback
    S=HeadphoneAfe(O,true);
@@ -860,9 +895,20 @@ public:
   auto O=static_cast<Runtime *>(C);auto &B=O->Board;
   return B.Started&&B.Powered&&B.Lease&&!InterlockedCompareExchange(&O->PlatformLost,0,0)?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
  }
+ static NTSTATUS CaptureInput(void *C,MTK_CAPTURE_INPUT *Input){
+  auto O=static_cast<Runtime *>(C);
+  *Input=MtkCaptureInputBuiltIn;
+  if(!O->Amplifiers)return STATUS_SUCCESS;
+  MTK_AUDIO_JACK_STATE Route={};
+  NTSTATUS S=MtkAudioHeadsetQuery(O->Amplifiers,&Route);
+  if(S==STATUS_SUCCESS&&(Route.Flags&MTK_AUDIO_JACK_MIC))
+   *Input=MtkCaptureInputHeadset;
+  // A missing or restarting jack provider leaves the built-in path usable.
+  return STATUS_SUCCESS;
+ }
  NTSTATUS OpenCapture(PIRP I,PRESOURCELIST R){
   MTK_AUDIO_CAPTURE_PLATFORM C={Device,Pdo,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
-   &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,CaptureAccess,this};
+   &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,CaptureAccess,this,CodecPower,CaptureInput};
   MtkAudioCapture *M=nullptr;NTSTATUS S=MtkAudioCaptureOpen(&M,I,static_cast<IAdapterPowerManagement *>(this),R,C);
   Capture=M;return S;
  }
@@ -915,6 +961,8 @@ NTSTATUS MtkAudioCyclicRelease(MTK_AUDIO_CYCLIC_DEVICE *Slot){
   if(S!=STATUS_SUCCESS){Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;return Slot->CleanupStatus;}
   O->Fm=nullptr;
  }
+ S=O->ReleaseCodecPower();
+ if(S!=STATUS_SUCCESS){Slot->CleanupStatus=S;return S;}
  O->ReleaseAmplifiers();
  Slot->Runtime=nullptr;O->ReleaseSlot();return STATUS_SUCCESS;
 }
@@ -959,6 +1007,7 @@ NTSTATUS MtkAudioCyclicSurpriseRemove(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  O->DiagClose(false);
  InterlockedExchange(&O->OutputMonitor,0);
  InterlockedExchange(&O->PlatformLost,1);
+ MtkAudioCodecSealAfe(O->CodecPower);
  (void)Runtime::StopOutput(O,true,false);
  // No further microphone or FM register access (their own locks only; codec
  // powered down through the lease), before the IRQ is surprise-removed.
@@ -1012,6 +1061,8 @@ NTSTATUS MtkAudioCyclicRemoveUnpublished(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  B.DomainHeld=false;
  if(B.Resources){auto R=B.Resources;B.Resources=nullptr;R->Release();}
  if(B.Parent){auto P=B.Parent;B.Parent=nullptr;P->Release();}
+ S=O->ReleaseCodecPower();
+ if(S!=STATUS_SUCCESS){Slot->CleanupStatus=S;return S;}
  O->ReleaseAmplifiers();
  Slot->Runtime=nullptr;Slot->CleanupStatus=STATUS_SUCCESS;O->ReleaseSlot();return STATUS_SUCCESS;
 }
@@ -1155,6 +1206,7 @@ NTSTATUS Runtime::Retire(MTK_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  InterlockedExchange(&O->OutputMonitor,0);
  InterlockedExchange(&O->PlatformLost,1);
  O->DiagClose(false);
+ MtkAudioCodecSealAfe(O->CodecPower);
  (void)StopOutput(O,true,false);
  Acquire(&O->StreamLock);
  if(O->PowerRegistered){(void)PcUnregisterAdapterPowerManagement(O->Device);O->PowerRegistered=false;}
@@ -1178,6 +1230,7 @@ NTSTATUS Runtime::Retire(MTK_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
   if(S==STATUS_SUCCESS&&B.Lease){S=MtkAfeMappingEnd(&B.Mapping);if(S==STATUS_SUCCESS)B.Lease=false;}
   if(S==STATUS_SUCCESS)S=MtkAfeMappingRelease(&B.Mapping);
   if(S==STATUS_SUCCESS&&B.DomainHeld){S=MtkAudioDomainRelease(&O->Domain);if(S==STATUS_SUCCESS)B.DomainHeld=false;}
+  if(S==STATUS_SUCCESS)S=O->ReleaseCodecPower();
   if(S!=STATUS_SUCCESS){Eligible=false;Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;}
  }
  KIRQL Q;KeAcquireSpinLock(&O->RefLock,&Q);

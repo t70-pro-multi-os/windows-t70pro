@@ -82,6 +82,7 @@ private:
  void Reap(){if(Active&&InterlockedCompareExchange(&Active->Released,0,0))Finish(Active);}
  void Finish(MtkCaptureStream *S);
  NTSTATUS Down(MtkCaptureStream *S,ULONG *Location,ULONG *Value);
+ NTSTATUS ReleaseCodec();
  NTSTATUS Withdraw();
  // MTK_CAPTURE_UPLINK_IO: AFE fields one transaction each under the IRQ
  // lock, codec fields through the PMIC audio lease of this RUN.
@@ -105,6 +106,7 @@ private:
  bool WaveRegistered=false,TopoRegistered=false,Connected=false;
  MtkCaptureStream *Active=nullptr;
  MTK_CAPTURE_CODEC *Codec=nullptr;
+ MTK_CAPTURE_INPUT Input=MtkCaptureInputBuiltIn;
  bool CodecLost=false;      // a lease release failed: kept, never reopened
  bool Sealed=false;         // no new stream or RUN
  bool Disconnected=false;   // speaker board closed: no ISR, AFE off
@@ -114,6 +116,11 @@ private:
 
 int32_t MtkAudioCapture::AfeUpdate(void *C,uint32_t Offset,uint32_t Mask,uint32_t Value,uint32_t Verify){
  auto H=static_cast<MtkAudioCapture *>(C);
+ if(Offset==0x124 && MtkCaptureCodecShared(H->Codec)){
+  /* The v12 common owner holds ADDA_AFE_ON until both paths stop. */
+  Mask&=~1u;Verify&=~1u;Value&=Mask;
+  if(!Mask&&!Verify)return STATUS_SUCCESS;
+ }
  if(InterlockedCompareExchange(&H->Gone,0,0)||H->Disconnected)return STATUS_DEVICE_NOT_READY;
  struct Work {const MTK_AFE_FORMAT_IO *Io;uint32_t Offset,Mask,Value,Verify;};
  Work W={&H->P.Afe,Offset,Mask,Value,Verify};
@@ -134,6 +141,13 @@ NTSTATUS MtkAudioCapture::Start(MtkCaptureStream *S){
  if(Sealed||Disconnected||InterlockedCompareExchange(&Gone,0,0)||S!=Active||S->Hardware||S->Pinned)return STATUS_DEVICE_NOT_READY;
  NTSTATUS R=Exact(P.Access(P.AccessContext));if(R!=STATUS_SUCCESS)return R;
  if(CodecLost||Codec)return STATUS_DEVICE_NOT_READY;
+ MTK_CAPTURE_INPUT Selected=MtkCaptureInputBuiltIn;
+ if(P.SelectInput){
+  R=Exact(P.SelectInput(P.AccessContext,&Selected));
+  if(R!=STATUS_SUCCESS)return R;
+  if(Selected!=MtkCaptureInputBuiltIn&&Selected!=MtkCaptureInputHeadset)
+   return STATUS_DEVICE_DATA_ERROR;
+ }
  // The ring PortCls settled on (it may shrink it to whole notifications).
  auto Channel=S->Buffer.Channel;
  const ULONG Ring=Channel->BufferSize();const PHYSICAL_ADDRESS Base=Channel->PhysicalAddress();ULONG Period=0;
@@ -147,14 +161,29 @@ NTSTATUS MtkAudioCapture::Start(MtkCaptureStream *S){
  const ULONG From=(ULONG)InterlockedCompareExchange(&S->Frozen,0,0);
  if(From&&From<Ring)S->Silence((unsigned char *)S->Buffer.Cpu+From,Ring-From);
  MarkBegin();
- R=MtkCaptureCodecOpen(&Codec);
+ R=MtkCaptureCodecOpen(P.CodecPower,&Codec);
  if(R!=STATUS_SUCCESS){
-  Codec=nullptr;MarkEnd(false);
+  if(Codec)(void)ReleaseCodec();
+  MarkEnd(false);
   Record(MtkCaptureStageCodec,Exact(R),MtkCaptureCodecRunOpen,0);return Exact(R);
  }
+ if(Selected==MtkCaptureInputHeadset){
+  // ACCDET owns MICBIAS1's VREF and low-power selection. Confirm the
+  // board's 2.6 V reference before enabling the bias supply at bit 0.
+  uint32_t Bias=0;
+  R=MtkCaptureCodecShared(Codec)?Exact((NTSTATUS)MtkCaptureCodecRead(Codec,0x239c,&Bias)):
+                                  STATUS_NOT_SUPPORTED;
+  if(R==STATUS_SUCCESS&&(Bias&0x0070)!=0x0060)R=STATUS_DEVICE_NOT_READY;
+  if(R!=STATUS_SUCCESS){
+   (void)ReleaseCodec();MarkEnd(false);
+   Record(MtkCaptureStageCodec,R,MTK_CAPTURE_UPLINK_PMIC|0x239c,Bias);
+   return R;
+  }
+ }
+ Input=Selected;
  S->Hardware=true;
  ULONG Stage=MtkCaptureStageUplink,Location=0,Value=0;
- MTK_CAPTURE_UPLINK_RESULT U=MtkCaptureUplinkPowerUp(&Uplink);
+ MTK_CAPTURE_UPLINK_RESULT U=MtkCaptureUplinkPowerUpForInput(&Uplink,Input);
  if(U.Code!=MtkCaptureUplinkOk){R=U.Status<0?(NTSTATUS)U.Status:STATUS_DEVICE_NOT_READY;Location=U.Location;Value=U.Value;}
  if(R==STATUS_SUCCESS){
   Stage=MtkCaptureStageMemif;
@@ -202,6 +231,14 @@ NTSTATUS MtkAudioCapture::Start(MtkCaptureStream *S){
 
 // Locked. VUL12/IRQ13 off and detached, service paused, uplink down, lease
 // released; every step runs even after a failure. Clears Hardware.
+NTSTATUS MtkAudioCapture::ReleaseCodec(){
+ if(!Codec)return STATUS_SUCCESS;
+ NTSTATUS R=Exact(MtkCaptureCodecClose(Codec));
+ if(R==STATUS_SUCCESS){Codec=nullptr;CodecLost=false;}
+ else CodecLost=true;
+ return R;
+}
+
 NTSTATUS MtkAudioCapture::Down(MtkCaptureStream *S,ULONG *Location,ULONG *Value){
  NTSTATUS First=STATUS_SUCCESS;
  auto Fail=[&](NTSTATUS R,ULONG L,ULONG V){if(First==STATUS_SUCCESS){First=Exact(R);*Location=L;*Value=V;}};
@@ -236,10 +273,10 @@ NTSTATUS MtkAudioCapture::Down(MtkCaptureStream *S,ULONG *Location,ULONG *Value)
  }
  if(S->Service.Port){NTSTATUS Q=MtkWaveCyclicServicePause(&S->Service);if(Q!=STATUS_SUCCESS)Fail(Q,0,0);}
  if(Codec){
-  MTK_CAPTURE_UPLINK_RESULT U=MtkCaptureUplinkPowerDown(&Uplink);
+  MTK_CAPTURE_UPLINK_RESULT U=MtkCaptureUplinkPowerDownForInput(&Uplink,Input);
   if(U.Code!=MtkCaptureUplinkOk)Fail(U.Status<0?(NTSTATUS)U.Status:STATUS_DEVICE_NOT_READY,U.Location,U.Value);
-  NTSTATUS C=MtkCaptureCodecClose(Codec);
-  if(C==STATUS_SUCCESS)Codec=nullptr;else{CodecLost=true;Fail(C,MTK_CAPTURE_UPLINK_PMIC,0);}
+  NTSTATUS C=ReleaseCodec();
+  if(C!=STATUS_SUCCESS)Fail(C,MTK_CAPTURE_UPLINK_PMIC,0);
  }
  S->Hardware=false;return First;
 }
@@ -291,7 +328,8 @@ void MtkAudioCapture::Suspend(){
 NTSTATUS MtkAudioCapture::Quiesce(){
  AddRef();Lock();Sealed=true;Reap();
  if(Active&&Active->Hardware)(void)Stop(Active);
- NTSTATUS R=Withdraw();
+ NTSTATUS R=Codec?ReleaseCodec():STATUS_SUCCESS;
+ if(R==STATUS_SUCCESS)R=Withdraw();
  Unlock();Release();return R;
 }
 void MtkAudioCapture::Seal(){
@@ -304,7 +342,8 @@ NTSTATUS MtkAudioCapture::Close(){
  AddRef();Lock();
  Sealed=true;Disconnected=true;
  if(Active&&InterlockedCompareExchange(&Active->Released,0,0))Finish(Active);
- NTSTATUS R=Withdraw();
+ NTSTATUS R=Codec?ReleaseCodec():STATUS_SUCCESS;
+ if(R==STATUS_SUCCESS)R=Withdraw();
  if(R==STATUS_SUCCESS&&Wave)R=Wave->Close();
  if(R==STATUS_SUCCESS&&Topo)R=Topo->Close();
  if(R==STATUS_SUCCESS){
@@ -377,8 +416,9 @@ NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PRES
  // defer the probe to RUN, which always acquires and validates its own lease.
  MtkCaptureAttemptStage(P.Pdo,MtkCaptureStageCodec);
  MTK_CAPTURE_CODEC *Probe=nullptr;
- R=MtkCaptureCodecOpen(&Probe);
- const bool Deferred=R==STATUS_PRM_INTERFACE_INACCESSIBLE&&!Probe;
+ R=MtkCaptureCodecOpen(nullptr,&Probe);
+ const bool Deferred=!Probe&&(R==STATUS_PRM_INTERFACE_INACCESSIBLE ||
+                              (P.CodecPower&&R==STATUS_DEVICE_BUSY));
  const bool Opened=R==STATUS_SUCCESS;
  if(Opened)R=MtkCaptureCodecClose(Probe);
  if(!Deferred&&R!=STATUS_SUCCESS){

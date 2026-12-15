@@ -36,6 +36,10 @@ typedef struct {
   void (*Sleep)(void *Context,uint32_t Microseconds);
 } MTK_CAPTURE_UPLINK_IO;
 typedef enum {
+  MtkCaptureInputBuiltIn=0,
+  MtkCaptureInputHeadset=1
+} MTK_CAPTURE_INPUT;
+typedef enum {
   MtkCaptureUplinkOk=0,
   MtkCaptureUplinkInvalid,
   MtkCaptureUplinkAfeFailed,
@@ -52,11 +56,19 @@ typedef struct {
   uint32_t Rc;           /* AUDENC_ANA_CON12 after ADC power-up (last read) */
   uint32_t Retoggled;    /* the RC status asked for the ADC re-toggle */
 } MTK_CAPTURE_UPLINK_RESULT;
-/* Stops at the first failure; the caller then runs PowerDown, which returns
- * every field touched here to its stock off state. */
-MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerUp(const MTK_CAPTURE_UPLINK_IO *Io);
+/* The board's stock headset_mic_input route selects AIN1 on both PGAs;
+ * built-in capture selects AIN0. Power-up stops on failure; use the same
+ * input for its matching power-down. */
+MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerUpForInput(
+    const MTK_CAPTURE_UPLINK_IO *Io,MTK_CAPTURE_INPUT Input);
 /* Runs every step even after a failure (mic bias and ADC off first) and
  * reports the first failure. */
+MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerDownForInput(
+    const MTK_CAPTURE_UPLINK_IO *Io,MTK_CAPTURE_INPUT Input);
+/* Legacy entry points preserve the stock built-in AIN0/MICBIAS0 sequence.
+ * Power-up stops at the first failure; the caller then runs PowerDown. */
+MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerUp(const MTK_CAPTURE_UPLINK_IO *Io);
+/* Runs every step even after a failure and reports the first failure. */
 MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerDown(const MTK_CAPTURE_UPLINK_IO *Io);
 /* Stock mic PGA gain register value used for both channels (24 dB). */
 #define MTK_CAPTURE_UPLINK_PGA_GAIN 4u

@@ -5,6 +5,7 @@
  * owner (no PRM or WDF header here). All functions require PASSIVE_LEVEL and
  * serialization by the capture owner. */
 #include "CapturePins.h"
+#include "AudioCodecPower.h"
 #include "AudioAttempt.h"
 #ifdef __cplusplus
 extern "C" {
@@ -55,12 +56,15 @@ void MtkCaptureAttemptEnd(PDEVICE_OBJECT Pdo);
 void MtkCaptureSleep(void *Context,uint32_t Microseconds);
 /* The PMIC audio lease (CapturePmic) behind an opaque handle. Open returns
  * STATUS_PRM_INTERFACE_INACCESSIBLE only before acquiring the module lock.
- * Close can return the same status with a live handle. On success it releases
+ * A v12 owner can return a retained handle on failed activation so the
+ * caller can finish rollback. A null owner selects the legacy probe path.
+ * Close can return an error with a live handle. On success it releases
  * the lease and frees the handle; on failure the handle stays valid and
  * owned by the caller (a lost job keeps the lease pinned). Update/Read match
  * MTK_CAPTURE_UPLINK_IO with the handle as context. */
 typedef struct _MTK_CAPTURE_CODEC MTK_CAPTURE_CODEC;
-NTSTATUS MtkCaptureCodecOpen(MTK_CAPTURE_CODEC **Codec);
+NTSTATUS MtkCaptureCodecOpen(MTK_AUDIO_CODEC_POWER *Power,MTK_CAPTURE_CODEC **Codec);
+BOOLEAN MtkCaptureCodecShared(const MTK_CAPTURE_CODEC *Codec);
 NTSTATUS MtkCaptureCodecClose(MTK_CAPTURE_CODEC *Codec);
 int32_t MtkCaptureCodecUpdate(void *Codec,uint32_t Address,uint32_t Mask,uint32_t Value);
 int32_t MtkCaptureCodecRead(void *Codec,uint32_t Address,uint32_t *Value);

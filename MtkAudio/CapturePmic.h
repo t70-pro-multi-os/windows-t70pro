@@ -15,6 +15,8 @@
 #define MTK_CAPTURE_PMIC_CAP_AUDIO (1u << 5)
 #define MTK_HEADPHONE_PMIC_VERSION 11u
 #define MTK_HEADPHONE_PMIC_CAP_AUDIO (1u << 10)
+#define MTK_DUPLEX_PMIC_VERSION 12u
+#define MTK_DUPLEX_PMIC_CAP_AUDIO (1u << 11)
 enum {
   MtkCapturePmicOpQuery=0,MtkCapturePmicOpStep=3,MtkCapturePmicOpAck=4,
   MtkCapturePmicOpAcquire=19,MtkCapturePmicOpRelease=20,
@@ -47,6 +49,7 @@ typedef struct {
 NTSTATUS MtkCapturePmicAcquire(MTK_CAPTURE_PMIC *Pmic);
 /* Same transaction protocol with the headphone-only allowlist. */
 NTSTATUS MtkHeadphonePmicAcquire(MTK_CAPTURE_PMIC *Pmic);
+NTSTATUS MtkDuplexPmicAcquire(MTK_CAPTURE_PMIC *Pmic);
 NTSTATUS MtkCapturePmicRelease(MTK_CAPTURE_PMIC *Pmic);
 NTSTATUS MtkCapturePmicRead(MTK_CAPTURE_PMIC *Pmic,ULONG Address,ULONG *Value);
 /* regmap_update_bits on one codec register: Mask and Data are 16-bit,

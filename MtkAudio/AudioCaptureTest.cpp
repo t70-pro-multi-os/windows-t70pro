@@ -70,19 +70,23 @@ static NTSTATUS AccessStatus;static int AccessToken;
 static NTSTATUS Access(void *C0){C(C0==&AccessToken);return AccessStatus;}
 // ---- PMIC codec model ----
 static uint16_t Pmic[0x8000],PmicBase[0x8000];static bool CodecOpen;static unsigned CodecTries,CodecOpens,CodecCloses;
-static NTSTATUS CodecOpenStatus,CodecCloseStatus;static uint32_t FailPmicAt=NoFault;static char CodecToken;
+static NTSTATUS CodecOpenStatus,CodecCloseStatus;
+static BOOLEAN SharedCodecFixture;static uint32_t FailPmicAt=NoFault;static char CodecToken;
 static void PmicReset(){
  memset(Pmic,0,sizeof Pmic);
  Pmic[0x2422]=0x0010;Pmic[0x220C]=0x0006;Pmic[0x2292]=0x00AD;Pmic[0x22CC]=0x3000;Pmic[0x1AC4]=1;Pmic[0x0030]=0x0FF0;
  Pmic[0x23A0]=0x0A0A;memcpy(PmicBase,Pmic,sizeof Pmic);
 }
-extern "C" NTSTATUS MtkCaptureCodecOpen(MTK_CAPTURE_CODEC **Out){
- C(Out&&Irql==0&&!CodecOpen);++CodecTries;*Out=nullptr;if(CodecOpenStatus)return CodecOpenStatus;
+extern "C" NTSTATUS MtkCaptureCodecOpen(MTK_AUDIO_CODEC_POWER *Power,MTK_CAPTURE_CODEC **Out){
+ C(!Power&&Out&&Irql==0&&!CodecOpen);++CodecTries;*Out=nullptr;if(CodecOpenStatus)return CodecOpenStatus;
  CodecOpen=true;++CodecOpens;*Out=(MTK_CAPTURE_CODEC *)&CodecToken;return 0;
 }
 extern "C" NTSTATUS MtkCaptureCodecClose(MTK_CAPTURE_CODEC *H){
  C(H==(MTK_CAPTURE_CODEC *)&CodecToken&&CodecOpen);if(CodecCloseStatus)return CodecCloseStatus;
  CodecOpen=false;++CodecCloses;return 0;
+}
+extern "C" BOOLEAN MtkCaptureCodecShared(const MTK_CAPTURE_CODEC *Codec){
+ C(Codec==(MTK_CAPTURE_CODEC *)&CodecToken&&CodecOpen);return SharedCodecFixture;
 }
 extern "C" int32_t MtkCaptureCodecUpdate(void *H,uint32_t A,uint32_t M,uint32_t V){
  C(H==&CodecToken&&CodecOpen&&A<0x8000&&!IrqLocked);if(FailPmicAt==A){FailPmicAt=NoFault;return STATUS_IO_TIMEOUT;}
@@ -221,6 +225,7 @@ static MTK_AUDIO_CAPTURE_PLATFORM Platform(){
  return {&Device,&Pdo,{&Afe,AfeRead,AfeWrite},&IrqToken,Execute,Observe,&Handler,Access,&AccessToken};
 }
 static void Reset(){
+ SharedCodecFixture=FALSE;
  Afe.clear();Cursor=0;AfeWrites.clear();FailAfeWrite=NoFault;AgentStuck=0;RefuseExecute=RefuseObserve=0;
  PmicReset();CodecOpenStatus=CodecCloseStatus=0;FailPmicAt=NoFault;AccessStatus=0;PinsStatus=0;Sleeps.clear();
  Last={};Marker=0;FailRegister=0;FailRegisterAt=0;Names.clear();ChannelFailures=0;
@@ -257,6 +262,11 @@ static bool PoweredDown(){
 static bool Running(){
  return CodecOpen&&Pmic[0x239A]==0x0021&&Pmic[0x2388]==0x5441&&Pmic[0x238A]==0x5441&&
   (Afe[0x1b00]&0x80000000u)&&(Afe[0x3a0]&0x2000u)&&(Afe[0x3b4]&0x2000u)&&Handler.CaptureService;
+}
+static MTK_CAPTURE_INPUT InputFixture;
+static NTSTATUS SelectInputFixture(void *Context,MTK_CAPTURE_INPUT *Input){
+ C(Context==&AccessToken&&Input);
+ *Input=InputFixture;return STATUS_SUCCESS;
 }
 static MtkAudioCapture *OpenCapture(){
  MtkAudioCapture *M=nullptr;C(MtkAudioCaptureOpen(&M,&Irp,&Adapter,&List,Platform())==0&&M);
@@ -555,6 +565,31 @@ int main(){
   C(OpenPin(P)==0);ClosePin(P);
  }
  CloseCapture(M);
+ // The published capture pin selects the confirmed input at RUN. A legacy
+ // lease and an incorrect ACCDET reference cannot energize MICBIAS1.
+ Reset();
+ {
+  MTK_AUDIO_CAPTURE_PLATFORM Routed=Platform();
+  Routed.SelectInput=SelectInputFixture;InputFixture=MtkCaptureInputHeadset;
+  M=nullptr;
+  C(MtkAudioCaptureOpen(&M,&Irp,&Adapter,&List,Routed)==STATUS_SUCCESS&&M);
+  Pin P;C(OpenPin(P)==STATUS_SUCCESS);
+  C(Run(P)==STATUS_NOT_SUPPORTED&&PoweredDown());
+  SharedCodecFixture=TRUE;Pmic[0x239c]=0x0014;Afe[0x124]=1;
+  C(P.S->SetState(KSSTATE_RUN)==STATUS_DEVICE_NOT_READY&&!CodecOpen);
+  C(Pmic[0x239c]==0x0014&&Pmic[0x239a]==0&&!(Afe[0x1b00]&0x80000000u));
+  Pmic[0x239c]=0x0064;
+  C(P.S->SetState(KSSTATE_RUN)==STATUS_SUCCESS&&CodecOpen&&Handler.CaptureService);
+  C(Pmic[0x2388]==0x5481&&Pmic[0x238a]==0x5481&&Pmic[0x239c]==0x0065&&Pmic[0x239a]==0);
+  // A new route is picked at the next RUN. The stop matches the active
+  // headset input and leaves the other direction's common ADDA gate on.
+  InputFixture=MtkCaptureInputBuiltIn;
+  C(P.S->SetState(KSSTATE_STOP)==STATUS_SUCCESS&&!CodecOpen&&!Handler.CaptureService);
+  C(Pmic[0x239c]==0x0064&&Pmic[0x239a]==0&&(Afe[0x124]&1));
+  C(Run(P)==STATUS_SUCCESS&&Running()&&Pmic[0x239c]==0x0064);
+  C(P.S->SetState(KSSTATE_STOP)==STATUS_SUCCESS&&!CodecOpen);
+  ClosePin(P);CloseCapture(M);
+ }
  C(!LiveChannels&&LiveGroups==BaseGroups&&!LivePorts&&LiveObjects()==ObjectsBefore&&Adapter.Refs==AdapterRefs&&!MutexDepth);
  C(MtkWaveCyclicServiceClose(&RenderService,[](void *)->NTSTATUS{return 0;},nullptr)==0);
  C(!LiveGroups);

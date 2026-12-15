@@ -145,7 +145,43 @@ static MTK_AFE_BRINGUP_RESULT Bringup(bool Ok){MTK_AFE_BRINGUP_RESULT R={};R.Com
 // AFE registers exist only for the read-only render diagnostics; every AFE
 // sequence that writes is a fake below with its own real-code test.
 static uint32_t AfeRegs[0x800];static std::atomic<unsigned> AfeDiagReads{0};static NTSTATUS AfeReadStatus;
-struct _MTK_HEADPHONE_CODEC {bool Open,Enabled;};
+struct _MTK_AUDIO_CODEC_POWER {
+ MTK_CODEC_ADDA_IO Adda;
+ void *Context;
+ bool Sealed=false;
+ unsigned Roles=0;
+ std::mutex Mutex;
+};
+extern "C" NTSTATUS MtkAudioCodecPowerCreate(MTK_AUDIO_CODEC_POWER **Out,MTK_CODEC_ADDA_IO Adda,void *Context){
+ C(Out&&Adda&&Context&&Irql==PASSIVE_LEVEL);
+ auto P=new MTK_AUDIO_CODEC_POWER;
+ P->Adda=Adda;P->Context=Context;*Out=P;return STATUS_SUCCESS;
+}
+extern "C" NTSTATUS MtkAudioCodecPowerDestroy(MTK_AUDIO_CODEC_POWER *P){
+ C(Irql==PASSIVE_LEVEL&&(!P||!P->Roles));delete P;return STATUS_SUCCESS;
+}
+extern "C" void MtkAudioCodecSealAfe(MTK_AUDIO_CODEC_POWER *P){
+ if(P){std::lock_guard<std::mutex> L(P->Mutex);P->Sealed=true;}
+}
+static NTSTATUS MockCodecTake(MTK_AUDIO_CODEC_POWER *P,unsigned Bit){
+ std::lock_guard<std::mutex> L(P->Mutex);
+ C(!P->Sealed&&!(P->Roles&Bit));
+ if(!P->Roles){
+  NTSTATUS S=P->Adda(P->Context,MtkCodecAddaOn,nullptr);
+  if(S!=STATUS_SUCCESS)return S;
+ }
+ P->Roles|=Bit;
+ return STATUS_SUCCESS;
+}
+static NTSTATUS MockCodecDrop(MTK_AUDIO_CODEC_POWER *P,unsigned Bit){
+ std::lock_guard<std::mutex> L(P->Mutex);C(P->Roles&Bit);
+ if(P->Roles==Bit&&!P->Sealed){
+  NTSTATUS S=P->Adda(P->Context,MtkCodecAddaOff,nullptr);
+  if(S!=STATUS_SUCCESS)return S;
+ }
+ P->Roles&=~Bit;return STATUS_SUCCESS;
+}
+struct _MTK_HEADPHONE_CODEC {bool Open,Enabled;MTK_AUDIO_CODEC_POWER *Power;};
 static _MTK_HEADPHONE_CODEC HeadphoneObject;
 static std::atomic<ULONG> JackFlags{0},JackEpoch{1};
 static std::atomic<unsigned> HeadphoneOns{0},HeadphoneOffs{0},HeadphoneStarts{0};
@@ -155,9 +191,13 @@ extern "C" NTSTATUS MtkAudioHeadsetQuery(MTK_AUDIO_AMPLIFIERS *A,MTK_AUDIO_JACK_
  C(A==&AmpObject&&Route&&Irql==PASSIVE_LEVEL);
  Route->Sequence=JackEpoch;Route->Flags=JackFlags;return STATUS_SUCCESS;
 }
-extern "C" NTSTATUS MtkHeadphoneCodecOpen(MTK_HEADPHONE_CODEC **Codec){
- C(Codec&&!HeadphoneObject.Open);HeadphoneObject.Open=true;*Codec=&HeadphoneObject;
- return STATUS_SUCCESS;
+extern "C" NTSTATUS MtkHeadphoneCodecOpen(MTK_AUDIO_CODEC_POWER *Power,MTK_HEADPHONE_CODEC **Codec){
+ C(Codec&&Power&&!Power->Sealed&&!HeadphoneObject.Open);
+ HeadphoneObject.Open=true;HeadphoneObject.Power=Power;*Codec=&HeadphoneObject;
+ return MockCodecTake(Power,1u<<MtkCodecHeadphone);
+}
+extern "C" BOOLEAN MtkHeadphoneCodecShared(const MTK_HEADPHONE_CODEC *Codec){
+ return Codec&&Codec->Power;
 }
 extern "C" NTSTATUS MtkHeadphoneCodecStart(MTK_HEADPHONE_CODEC *Codec){
  C(Codec==&HeadphoneObject&&Codec->Open&&!Codec->Enabled&&Irql==PASSIVE_LEVEL);
@@ -169,7 +209,12 @@ extern "C" NTSTATUS MtkHeadphoneCodecStop(MTK_HEADPHONE_CODEC *Codec){
  if(Codec){C(Codec==&HeadphoneObject&&Codec->Open);Codec->Enabled=false;}return STATUS_SUCCESS;
 }
 extern "C" NTSTATUS MtkHeadphoneCodecClose(MTK_HEADPHONE_CODEC *Codec){
- if(Codec){C(Codec==&HeadphoneObject&&Codec->Open&&!Codec->Enabled);Codec->Open=false;HeadphoneCloses++;}
+ if(Codec){
+  C(Codec==&HeadphoneObject&&Codec->Open&&!Codec->Enabled);
+  NTSTATUS S=MockCodecDrop(Codec->Power,1u<<MtkCodecHeadphone);
+  if(S!=STATUS_SUCCESS)return S;
+  Codec->Power=nullptr;Codec->Open=false;HeadphoneCloses++;
+ }
  return STATUS_SUCCESS;
 }
 extern "C" BOOLEAN MtkHeadphoneCodecEnabled(const MTK_HEADPHONE_CODEC *Codec){return Codec&&Codec->Enabled;}

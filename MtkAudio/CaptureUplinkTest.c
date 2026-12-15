@@ -98,6 +98,33 @@ static void Same(const OP *E,unsigned Expected){
     CHECK(Trace[I].Kind==E[I].Kind&&Trace[I].Address==E[I].Address&&Trace[I].Mask==E[I].Mask&&
           Trace[I].Value==E[I].Value&&Trace[I].Verify==E[I].Verify);
 }
+static void SameAt(unsigned I,OP E){
+  CHECK(Trace[I].Kind==E.Kind&&Trace[I].Address==E.Address&&Trace[I].Mask==E.Mask&&
+        Trace[I].Value==E.Value&&Trace[I].Verify==E.Verify);
+}
+static void SameHeadsetUp(void){
+  unsigned Out=0;int BiasInserted=0;
+  for(unsigned I=0;I<N(Up);I++){
+    OP E=Up[I];
+    if(E.Kind=='P'&&E.Address==0x239A){
+      if(!BiasInserted){SameAt(Out++,(OP)P(0x239C,1,1));BiasInserted=1;}
+      continue;
+    }
+    if(E.Kind=='P'&&(E.Address==0x2388||E.Address==0x238A)&&E.Mask==0x00C0)
+      E.Value=0x0080;
+    SameAt(Out++,E);
+  }
+  CHECK(BiasInserted&&Count==Out);
+}
+static void SameHeadsetDown(void){
+  unsigned Out=0;
+  for(unsigned I=0;I<N(Down);I++){
+    OP E=Down[I];
+    if(E.Kind=='P'&&E.Address==0x239A)continue;
+    SameAt(Out++,E);
+  }
+  CHECK(Count==Out);
+}
 static unsigned Fallibles(const OP *E,unsigned Total){
   unsigned F=0;for(unsigned I=0;I<Total;I++)F+=E[I].Kind!='S';return F;
 }
@@ -123,6 +150,40 @@ int main(void){
   CHECK(Pmic[0x228E]==0&&Pmic[0x2424]==0&&Pmic[0x2394]==0&&Pmic[0x07AC]==0&&Pmic[0x1AC4]==1);
   CHECK((Afe[0]&(1u<<24))&&!(Afe[0x124/4]&1)&&!(Afe[0x114/4]&1)&&!(Afe[0xe40/4]&1));
   CHECK(!Afe[0x470/4]&&!Afe[0x474/4]);
+
+  /* The stock headset route uses both AIN1 PGAs and MICBIAS1. ACCDET's
+   * VREF/low-power configuration on 0x239C survives the bit-0 lease. */
+  Reset();
+  const uint16_t AccdetBias1=0x0064u;
+  Pmic[0x239C]=AccdetBias1;
+  Result=MtkCaptureUplinkPowerUpForInput(&Io,MtkCaptureInputHeadset);
+  CHECK(Result.Code==MtkCaptureUplinkOk&&!Result.Status&&!Result.Retoggled&&Result.Rc==0x0A0A);
+  SameHeadsetUp();
+  CHECK(Result.Step+3==Count&&Slept==3500); /* RC check logs four trace events for one step. */
+  CHECK(Pmic[0x239C]==(uint16_t)(AccdetBias1|1u));
+  CHECK(Pmic[0x239A]==0);
+  CHECK(Pmic[0x2388]==0x5481&&Pmic[0x238A]==0x5481); /* AIN1, PGA 24 dB, ADC on */
+  unsigned BiasCall=0,SeenCalls=0;
+  for(unsigned I=0;I<Count;I++){
+    if(Trace[I].Kind!='S')SeenCalls++;
+    if(Trace[I].Kind=='P'&&Trace[I].Address==0x239C){BiasCall=SeenCalls;break;}
+  }
+  CHECK(BiasCall);
+  Reset();Pmic[0x239C]=AccdetBias1;FailAt=BiasCall;
+  Result=MtkCaptureUplinkPowerUpForInput(&Io,MtkCaptureInputHeadset);
+  CHECK(Result.Code==MtkCaptureUplinkPmicFailed&&Result.Status==(int32_t)0xc0000185);
+  CHECK(Calls==BiasCall&&Result.Location==(MTK_CAPTURE_UPLINK_PMIC|0x239Cu)&&Result.Value==1);
+  CHECK(Pmic[0x239C]==AccdetBias1&&Pmic[0x2388]==0&&Pmic[0x238A]==0);
+
+  Reset();Pmic[0x239C]=AccdetBias1;
+  Result=MtkCaptureUplinkPowerUpForInput(&Io,MtkCaptureInputHeadset);
+  CHECK(Result.Code==MtkCaptureUplinkOk);
+  Count=Calls=0;Slept=0;
+  Result=MtkCaptureUplinkPowerDownForInput(&Io,MtkCaptureInputHeadset);
+  CHECK(Result.Code==MtkCaptureUplinkOk&&Result.Step==Count);
+  SameHeadsetDown();CHECK(Slept==625);
+  CHECK(Pmic[0x239C]==AccdetBias1&&Pmic[0x239A]==0);
+  CHECK(Pmic[0x2388]==0&&Pmic[0x238A]==0);
 
   /* RC calibration: a code at 0 or 0x1f on either channel power-cycles both
    * ADCs once (L off, R off, L on, R on); the second read is reported. */
@@ -177,6 +238,10 @@ int main(void){
     CHECK(Result.Code==MtkCaptureUplinkPmicFailed&&Result.Location==(MTK_CAPTURE_UPLINK_PMIC|0x23A0u));
     CHECK(Pmic[0x2388]&0x1000);
   }
+  /* Invalid input values are rejected before any I/O. */
+  Reset();
+  CHECK(MtkCaptureUplinkPowerUpForInput(&Io,(MTK_CAPTURE_INPUT)99).Code==MtkCaptureUplinkInvalid&&!Count);
+  CHECK(MtkCaptureUplinkPowerDownForInput(&Io,(MTK_CAPTURE_INPUT)99).Code==MtkCaptureUplinkInvalid&&!Count);
   /* Incomplete callbacks: no I/O at all. */
   MTK_CAPTURE_UPLINK_IO Bad=Io;Bad.Sleep=NULL;Reset();
   CHECK(MtkCaptureUplinkPowerUp(&Bad).Code==MtkCaptureUplinkInvalid&&!Count);

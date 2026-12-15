@@ -11,12 +11,14 @@ typedef uint16_t USHORT;
 typedef uint32_t ULONG,*PULONG;
 typedef uint64_t ULONGLONG,ULONG64,*PULONG64;
 typedef int64_t LONGLONG;
-typedef int32_t NTSTATUS;
+typedef int32_t NTSTATUS,LONG;
+typedef struct {unsigned Held;} KMUTEX;
 typedef union {LONGLONG QuadPart;} LARGE_INTEGER,*PLARGE_INTEGER;
 typedef struct {uint32_t Data1;uint16_t Data2,Data3;uint8_t Data4[8];} GUID,*LPGUID;
 typedef enum {KernelMode,UserMode} KPROCESSOR_MODE;
 #define TRUE 1
 #define FALSE 0
+#define Executive 0
 #define PASSIVE_LEVEL 0
 #define DISPATCH_LEVEL 2
 #define MAXUSHORT 0xffffU
@@ -49,4 +51,7 @@ KIRQL KeGetCurrentIrql(VOID);
 ULONGLONG KeQueryInterruptTimePrecise(PULONG64 Counter);
 VOID KeStallExecutionProcessor(ULONG Microseconds);
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Interval);
+VOID KeInitializeMutex(KMUTEX *,ULONG);
+NTSTATUS KeWaitForSingleObject(PVOID,ULONG,KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
+LONG KeReleaseMutex(KMUTEX *,BOOLEAN);
 #endif

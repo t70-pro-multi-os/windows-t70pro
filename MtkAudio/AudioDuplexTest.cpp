@@ -90,6 +90,8 @@ std::atomic<bool> CodecOpen{false},StallPmic{false},PmicStalled{false};
 std::atomic<unsigned> CodecOpens{0},CodecCloses{0};
 std::mutex StallLock;std::condition_variable StallCv;
 uint16_t Pmic[0x8000],PmicBase[0x8000];char CodecToken;
+bool WiredFixture=false;
+MTK_AUDIO_CODEC_POWER *SharedCapturePower=nullptr;
 void PmicReset(){
  memset(Pmic,0,sizeof Pmic);
  Pmic[0x2422]=0x0010;Pmic[0x220C]=0x0006;Pmic[0x2292]=0x00AD;Pmic[0x22CC]=0x3000;Pmic[0x1AC4]=1;Pmic[0x0030]=0x0FF0;
@@ -232,14 +234,26 @@ extern "C" int32_t MtkAfeMappedWrite32(void *,uint32_t A,uint32_t V){
  return 0;
 }
 NTSTATUS MtkWaveCyclicStream::RestoreDl1(){C((void *)this==(void *)RelPlaceholder);duplex::DlRestores++;return STATUS_SUCCESS;}
-extern "C" NTSTATUS MtkCaptureCodecOpen(MTK_CAPTURE_CODEC **Out){
+extern "C" NTSTATUS MtkCaptureCodecOpen(MTK_AUDIO_CODEC_POWER *Power,MTK_CAPTURE_CODEC **Out){
+ if(Power&&duplex::WiredFixture){
+  C(!duplex::SharedCapturePower);
+  NTSTATUS S=MockCodecTake(Power,1u<<MtkCodecCapture);
+  if(S!=STATUS_SUCCESS)return S;
+  duplex::SharedCapturePower=Power;
+ }
  duplex::PmicCall P;C(Out&&!duplex::CodecOpen);duplex::CodecOpen=true;duplex::CodecOpens++;
  *Out=(MTK_CAPTURE_CODEC *)&duplex::CodecToken;return 0;
 }
 extern "C" NTSTATUS MtkCaptureCodecClose(MTK_CAPTURE_CODEC *H){
+ if(duplex::SharedCapturePower){
+  NTSTATUS S=MockCodecDrop(duplex::SharedCapturePower,1u<<MtkCodecCapture);
+  if(S!=STATUS_SUCCESS)return S;
+  duplex::SharedCapturePower=nullptr;
+ }
  duplex::PmicCall P;C(H==(MTK_CAPTURE_CODEC *)&duplex::CodecToken&&duplex::CodecOpen);
  duplex::CodecOpen=false;duplex::CodecCloses++;return 0;
 }
+extern "C" BOOLEAN MtkCaptureCodecShared(const MTK_CAPTURE_CODEC *){return duplex::SharedCapturePower!=nullptr;}
 extern "C" int32_t MtkCaptureCodecUpdate(void *H,uint32_t A,uint32_t M,uint32_t V){
  duplex::PmicCall P;C(H==&duplex::CodecToken&&duplex::CodecOpen&&A<0x8000);
  if(duplex::StallPmic){
@@ -551,6 +565,36 @@ int main(){
   CheckIdle();
  }
  C(SpeakerMarks==1&&CaptureRunMarks==1&&FmRunMarks==1&&!AttemptMarker&&!CaptureMarker&&!FmMarker);
+
+ // The real PortCls capture owner selects AIN1 from a ready headset and
+ // both stream callbacks borrow the ADDA gate on the same adapter.
+ WiredFixture=true;JackFlags=MTK_AUDIO_JACK_OUTPUT|MTK_AUDIO_JACK_MIC;
+ for(bool CaptureFirst:{false,true}){
+  const LONG Released=RenderReleases();
+  const unsigned Unmutes=HeadphoneUnmutes;
+  RenderPin RP;CapturePin CP;
+  Pmic[0x239c]=0x64; // ACCDET-owned 2.6 V and low-power bits
+  RenderOpen(RP);C(CaptureOpen(CP)==STATUS_SUCCESS);
+  if(CaptureFirst){
+   C(CaptureRun(CP)==STATUS_SUCCESS&&RenderRun(RP)==STATUS_SUCCESS);
+  }else{
+   C(RenderRun(RP)==STATUS_SUCCESS&&CaptureRun(CP)==STATUS_SUCCESS);
+  }
+  C(HeadphoneUnmutes==Unmutes+1&&SharedCapturePower&&MicOn());
+  C(Pmic[0x239c]==0x65&&Pmic[0x239a]==0&&Pmic[0x2388]==0x5481&&Pmic[0x238a]==0x5481);
+  Pulse(true,false);
+  if(CaptureFirst){
+   CaptureStop(CP);C(Reg(0x124)&1);CaptureClose(CP);
+   RenderStop(RP);RenderClose(RP);
+  }else{
+   RenderStop(RP);C(MicOn()&&(Reg(0x124)&1));Pulse(true,false);RenderClose(RP);
+   CaptureStop(CP);CaptureClose(CP);
+  }
+  AwaitRenderReclaim(Released+1);
+  C(!(Reg(0x124)&1)&&!SharedCapturePower&&Pmic[0x239c]==0x64);
+  Pmic[0x239c]=0;CheckIdle();
+ }
+ JackFlags=0;JackEpoch++;WiredFixture=false;
 
  // All three concurrently, unsynchronized, under the storm: 60 render, 50
  // microphone and 50 FM cycles, alternately stopped first or closed in RUN.

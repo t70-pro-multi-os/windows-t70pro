@@ -2,12 +2,15 @@
 #include "CaptureUplink.h"
 /* Register names from snd_soc_mt6789_afe/mt6789-reg.h and
  * snd_soc_mt6366/mt6358.h; ordering rules in CaptureUplink.h. */
-enum {OpAfe,OpPmic,OpSleep,OpRc};
-typedef struct {uint8_t Kind;uint32_t Address,Mask,Value,Verify;} MTK_CAPTURE_OP;
-#define AFE(O,M,V) {OpAfe,O,M,V,M}
-#define AFE_CHECK(O,M,V,C) {OpAfe,O,M,V,C}
-#define PMIC(A,M,V) {OpPmic,A,M,V,0}
-#define SLEEP(U) {OpSleep,0,0,U,0}
+enum {OpAfe,OpPmic,OpSleep,OpRc,OpBuiltInPmic,OpHeadsetPmic,OpPgaMux};
+typedef struct {uint8_t Kind;uint32_t Address,Mask,Value,Verify,Alternate;} MTK_CAPTURE_OP;
+#define AFE(O,M,V) {OpAfe,O,M,V,M,0}
+#define AFE_CHECK(O,M,V,C) {OpAfe,O,M,V,C,0}
+#define PMIC(A,M,V) {OpPmic,A,M,V,0,0}
+#define BUILTIN_PMIC(A,M,V) {OpBuiltInPmic,A,M,V,0,0}
+#define HEADSET_PMIC(A,M,V) {OpHeadsetPmic,A,M,V,0,0}
+#define PGA_MUX(A,B,H) {OpPgaMux,A,0x00C0u,B,0,H}
+#define SLEEP(U) {OpSleep,0,0,U,0,0}
 #define GAIN (MTK_CAPTURE_UPLINK_PGA_GAIN<<8)
 static const MTK_CAPTURE_OP Up[]={
   /* mtk_dai_adda_hw_params, capture: AFE_ADDA_IIR_COEF_02_01..10_09 */
@@ -45,17 +48,21 @@ static const MTK_CAPTURE_OP Up[]={
   PMIC(0x2288,0x0001u,0x0001u),
   /* AIF1TX PRE: capture_gpio_set, MISO pads in function 1 (GPIO_MODE3) */
   PMIC(0x00DE,0xFFFFu,0x0249u),
-  /* Mic Type Mux PRE, mt6358_amic_enable: MICBIAS0 1.9 V (AUDENC_ANA_CON9),
-   * PGA gain, reset, L then R: preamp input AIN0, preamp on, ADC input
-   * preamp, 1 ms, ADC power up; RC check; MTKAIF TX; UL on. */
-  PMIC(0x239A,0xFF00u,0),PMIC(0x239A,0x00FFu,0x0021u),
+  /* Mic Type Mux PRE, mt6358_amic_enable: route-specific bias, PGA gain,
+   * reset, L then R: AIN0 for built-in or AIN1 for headset, preamp on,
+   * ADC input preamp, 1 ms, ADC power up; RC check; MTKAIF TX; UL on. */
+  /* Built-in AIN0 retains its exact two MICBIAS0 operations. Stock
+   * headset_mic_input selects AIN1 and enables MICBIAS1. ACCDET owns the
+   * VREF/low-power fields in CON10 (0x239C), so only bit 0 is changed here. */
+  BUILTIN_PMIC(0x239A,0xFF00u,0),BUILTIN_PMIC(0x239A,0x00FFu,0x0021u),
+  HEADSET_PMIC(0x239C,0x0001u,0x0001u),
   PMIC(0x2388,0x0700u,GAIN),PMIC(0x238A,0x0700u,GAIN),
   PMIC(0x2388,0xF8FDu,0),PMIC(0x238A,0xF8FDu,0),
-  PMIC(0x2388,0x00C0u,0x0040u),PMIC(0x2388,0x0001u,0x0001u),PMIC(0x2388,0x6000u,0x4000u),
+  PGA_MUX(0x2388,0x0040u,0x0080u),PMIC(0x2388,0x0001u,0x0001u),PMIC(0x2388,0x6000u,0x4000u),
   SLEEP(1000),PMIC(0x2388,0x1000u,0x1000u),
-  PMIC(0x238A,0x00C0u,0x0040u),PMIC(0x238A,0x0001u,0x0001u),PMIC(0x238A,0x6000u,0x4000u),
+  PGA_MUX(0x238A,0x0040u,0x0080u),PMIC(0x238A,0x0001u,0x0001u),PMIC(0x238A,0x6000u,0x4000u),
   SLEEP(1000),PMIC(0x238A,0x1000u,0x1000u),
-  {OpRc,0x23A0,0,0,0},
+  {OpRc,0x23A0,0,0,0,0},
   PMIC(0x22B4,0xFFFFu,0),PMIC(0x22CC,0xFF00u,0x3100u),  /* mt6358_mtkaif_tx_enable */
   PMIC(0x228C,0xFFFFu,0),PMIC(0x228E,0xFFFFu,0x0001u),  /* UL dmic off, UL on */
   /* Mic Type Mux POST_PMU (mt_mic_type_event): restore the PGA gain */
@@ -69,7 +76,7 @@ static const MTK_CAPTURE_OP Down[]={
   PMIC(0x228E,0x0001u,0),PMIC(0x22CC,0xFF00u,0x3000u),
   PMIC(0x2388,0xF000u,0),PMIC(0x2388,0x0FF9u,0),PMIC(0x2388,0x0004u,0),
   PMIC(0x238A,0xF000u,0),PMIC(0x238A,0x0FF9u,0),PMIC(0x238A,0x0004u,0),
-  PMIC(0x239A,0xFFFFu,0),PMIC(0x239C,0x0001u,0),
+  BUILTIN_PMIC(0x239A,0xFFFFu,0),PMIC(0x239C,0x0001u,0),
   /* AIF1TX POST_PMD: capture_gpio_reset (GPIO_MODE3, GPIO_DIR0 [15:12]) */
   PMIC(0x00DE,0xFFFFu,0),PMIC(0x0088,0xF000u,0),
   /* supplies in descending subsequence, PRE_PMD delays before the clear */
@@ -87,6 +94,9 @@ static const MTK_CAPTURE_OP Down[]={
 };
 static int Valid(const MTK_CAPTURE_UPLINK_IO *Io){
   return Io&&Io->AfeUpdate&&Io->PmicUpdate&&Io->PmicRead&&Io->Sleep;
+}
+static int ValidInput(MTK_CAPTURE_INPUT Input){
+  return Input==MtkCaptureInputBuiltIn||Input==MtkCaptureInputHeadset;
 }
 static int32_t Pmic(const MTK_CAPTURE_UPLINK_IO *Io,uint32_t Address,uint32_t Mask,uint32_t Value,
                     uint32_t *Location,uint32_t *Requested){
@@ -113,32 +123,48 @@ static int32_t Rc(const MTK_CAPTURE_UPLINK_IO *Io,MTK_CAPTURE_UPLINK_RESULT *R,
   if((S=Io->PmicRead(Io->Context,0x23A0u,&V))!=0)return S;
   R->Rc=V;return 0;
 }
-static MTK_CAPTURE_UPLINK_RESULT Run(const MTK_CAPTURE_UPLINK_IO *Io,const MTK_CAPTURE_OP *Ops,
-                                     unsigned Count,int Continue){
+static MTK_CAPTURE_UPLINK_RESULT Run(const MTK_CAPTURE_UPLINK_IO *Io,MTK_CAPTURE_INPUT Input,
+                                     const MTK_CAPTURE_OP *Ops,unsigned Count,int Continue){
   MTK_CAPTURE_UPLINK_RESULT R={0};
-  if(!Valid(Io)){R.Code=MtkCaptureUplinkInvalid;return R;}
-  R.Step=Count;
+  if(!Valid(Io)||!ValidInput(Input)){R.Code=MtkCaptureUplinkInvalid;return R;}
+  uint32_t Step=0;
   for(unsigned I=0;I<Count;I++){
     const MTK_CAPTURE_OP *Op=&Ops[I];int32_t S=0;uint32_t Location=0,Requested=Op->Value;
+    if((Op->Kind==OpBuiltInPmic&&Input!=MtkCaptureInputBuiltIn)||
+       (Op->Kind==OpHeadsetPmic&&Input!=MtkCaptureInputHeadset))continue;
+    uint32_t CurrentStep=Step++;
     switch(Op->Kind){
     case OpAfe:
       Location=MTK_CAPTURE_UPLINK_AFE|Op->Address;
       S=Io->AfeUpdate(Io->Context,Op->Address,Op->Mask,Op->Value,Op->Verify);break;
-    case OpPmic:S=Pmic(Io,Op->Address,Op->Mask,Op->Value,&Location,&Requested);break;
+    case OpPmic:case OpBuiltInPmic:case OpHeadsetPmic:
+      S=Pmic(Io,Op->Address,Op->Mask,Op->Value,&Location,&Requested);break;
+    case OpPgaMux:
+      Requested=Input==MtkCaptureInputBuiltIn?Op->Value:Op->Alternate;
+      S=Pmic(Io,Op->Address,Op->Mask,Requested,&Location,&Requested);break;
     case OpSleep:Io->Sleep(Io->Context,Op->Value);break;
     default:S=Rc(Io,&R,&Location,&Requested);break;
     }
     if(S&&R.Code==MtkCaptureUplinkOk){
       R.Code=(Location&MTK_CAPTURE_UPLINK_AFE)?MtkCaptureUplinkAfeFailed:MtkCaptureUplinkPmicFailed;
-      R.Status=S;R.Step=I;R.Location=Location;R.Value=Requested;
+      R.Status=S;R.Step=CurrentStep;R.Location=Location;R.Value=Requested;
       if(!Continue)return R;
     }
   }
+  if(R.Code==MtkCaptureUplinkOk)R.Step=Step;
   return R;
 }
+MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerUpForInput(const MTK_CAPTURE_UPLINK_IO *Io,
+                                                           MTK_CAPTURE_INPUT Input){
+  return Run(Io,Input,Up,sizeof Up/sizeof Up[0],0);
+}
+MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerDownForInput(const MTK_CAPTURE_UPLINK_IO *Io,
+                                                             MTK_CAPTURE_INPUT Input){
+  return Run(Io,Input,Down,sizeof Down/sizeof Down[0],1);
+}
 MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerUp(const MTK_CAPTURE_UPLINK_IO *Io){
-  return Run(Io,Up,sizeof Up/sizeof Up[0],0);
+  return MtkCaptureUplinkPowerUpForInput(Io,MtkCaptureInputBuiltIn);
 }
 MTK_CAPTURE_UPLINK_RESULT MtkCaptureUplinkPowerDown(const MTK_CAPTURE_UPLINK_IO *Io){
-  return Run(Io,Down,sizeof Down/sizeof Down[0],1);
+  return MtkCaptureUplinkPowerDownForInput(Io,MtkCaptureInputBuiltIn);
 }

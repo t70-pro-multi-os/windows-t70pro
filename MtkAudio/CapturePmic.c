@@ -49,8 +49,9 @@ static NTSTATUS PmicCall(MTK_CAPTURE_PMIC *Pmic, CAPTURE_PMIC_POLL *Poll, USHORT
                          ULONGLONG Generation, ULONG Address, ULONG Value,
                          MTK_CAPTURE_PMIC_REQUEST *Reply)
 {
-    const BOOLEAN HeadphoneAcquire=Pmic->Version==MTK_HEADPHONE_PMIC_VERSION &&
-                                     Operation==MtkCapturePmicOpAcquire;
+    const BOOLEAN PlaybackAcquire=(Pmic->Version==MTK_HEADPHONE_PMIC_VERSION ||
+                                   Pmic->Version==MTK_DUPLEX_PMIC_VERSION) &&
+                                    Operation==MtkCapturePmicOpAcquire;
     while (Poll->Calls < CAPTURE_PMIC_MAX_CALLS && PmicNow() - Poll->Start < CAPTURE_PMIC_JOB_100NS) {
         GUID Guid = PmicHandler;
         ULONGLONG EfiStatus = MAXULONGLONG;
@@ -67,7 +68,7 @@ static NTSTATUS PmicCall(MTK_CAPTURE_PMIC *Pmic, CAPTURE_PMIC_POLL *Poll, USHORT
             return Status;
         }
         if (Status == STATUS_PRM_CONCURRENT_OPERATION) {
-            if (HeadphoneAcquire) return STATUS_DEVICE_BUSY;
+            if (PlaybackAcquire) return STATUS_DEVICE_BUSY;
             KeStallExecutionProcessor(CAPTURE_PMIC_POLL_US);
             continue;
         }
@@ -88,7 +89,7 @@ static NTSTATUS PmicCall(MTK_CAPTURE_PMIC *Pmic, CAPTURE_PMIC_POLL *Poll, USHORT
             Reply->Address != Address || Reply->Value != Value) {
             return STATUS_DEVICE_DATA_ERROR;
         }
-        if (HeadphoneAcquire) return STATUS_DEVICE_BUSY;
+        if (PlaybackAcquire) return STATUS_DEVICE_BUSY;
         KeStallExecutionProcessor(CAPTURE_PMIC_POLL_US);
     }
     return STATUS_DEVICE_BUSY;
@@ -289,6 +290,11 @@ NTSTATUS MtkCapturePmicAcquire(MTK_CAPTURE_PMIC *Pmic)
 NTSTATUS MtkHeadphonePmicAcquire(MTK_CAPTURE_PMIC *Pmic)
 {
     return PmicAcquire(Pmic, MTK_HEADPHONE_PMIC_VERSION, MTK_HEADPHONE_PMIC_CAP_AUDIO);
+}
+
+NTSTATUS MtkDuplexPmicAcquire(MTK_CAPTURE_PMIC *Pmic)
+{
+    return PmicAcquire(Pmic, MTK_DUPLEX_PMIC_VERSION, MTK_DUPLEX_PMIC_CAP_AUDIO);
 }
 
 NTSTATUS MtkCapturePmicRelease(MTK_CAPTURE_PMIC *Pmic)

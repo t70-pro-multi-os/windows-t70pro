@@ -4,6 +4,8 @@
 #include "AfeDl1Interrupt.h"
 extern "C" {
 #include "AfeFormatUpdate.h"
+#include "AudioCodecPower.h"
+#include "CaptureUplink.h"
 }
 /* Built-in microphone endpoint beside the speaker path: MtkTopologyMic
  * (microphone -> bridge) physically connected to MtkWaveIn (VUL12 capture).
@@ -36,6 +38,8 @@ struct MTK_AUDIO_CAPTURE_PLATFORM {
  MTK_AFE_DL1_INTERRUPT *Interrupt;   // live ISR context (CaptureService)
  NTSTATUS (*Access)(void *);         // board started, powered and verified
  void *AccessContext;
+ MTK_AUDIO_CODEC_POWER *CodecPower=nullptr;
+ NTSTATUS (*SelectInput)(void *, MTK_CAPTURE_INPUT *)=nullptr; /* at RUN, before power-up */
 };
 class MtkAudioCapture;
 /* PASSIVE. On success *Out holds the caller's reference. On failure *Out is

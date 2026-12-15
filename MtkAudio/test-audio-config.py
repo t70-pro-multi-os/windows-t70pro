@@ -75,7 +75,7 @@ assert not any('aw882xx_acf.bin' in line for line in active)
 assert [line.strip() for line in inf.splitlines() if line.startswith(';optional-acf ')] == [
     ';optional-acf aw882xx_acf.bin=1', ';optional-acf aw882xx_acf.bin']
 driver_ver = [line.split('=', 1)[1].strip() for line in inf.splitlines() if line.startswith('DriverVer=')]
-assert driver_ver == ['12/15/2026,0.3.2.2']
+assert driver_ver == ['12/15/2026,0.3.2.3']
 assert [line for line in active if 'acpi\\' in line] == [r'%description%=install,acpi\hana67ad']
 # Core PortCls/KS registration belongs to the model's actual DDInstall.
 install = inf.split('[Install.NT]', 1)[1].split('[', 1)[0]
