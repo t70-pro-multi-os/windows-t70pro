@@ -76,7 +76,9 @@ void __cdecl __security_init_cookie(void) {}
 #define TRANSLATED ((WDFCMRESLIST)(ULONG_PTR)0x7000)
 #define HKEY_FAKE ((HANDLE)(ULONG_PTR)0x5555)
 #define RETRY_TIMER ((WDFTIMER)(ULONG_PTR)0x8000)
+#define SERVICE_WORK ((WDFWORKITEM)(ULONG_PTR)0x8100)
 static LONGLONG RetryDue;
+static BOOLEAN WorkEnqueued;
 static NTSTATUS MockTimerCreate(PWDF_DRIVER_GLOBALS G1, PWDF_TIMER_CONFIG Config,
                                 PWDF_OBJECT_ATTRIBUTES A, WDFTIMER *Out)
 {
@@ -106,7 +108,10 @@ static SNS_SENSOR_CONTEXT SensorContexts[MtkWinSensorCount];
 static ULONGLONG Tick;
 static unsigned Depth, Unmaps, Flushes, Closes, SpmClears, BadAccess;
 static WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
+static WDF_POWER_POLICY_EVENT_CALLBACKS PowerPolicy;
 static SENSOR_CONTROLLER_CONFIG Controller;
+static unsigned InterruptCreates, IdleAssignments, IdleReferences;
+static BOOLEAN IdleAssigned, CanWake;
 static CM_PARTIAL_RESOURCE_DESCRIPTOR Res[6], RawRes[6];
 static ULONG ResCount;
 
@@ -336,7 +341,28 @@ static void Notify(LONG Write)
     QueueNotify(0, MtkHubNotifyData, Values);
 }
 
-static void Fire(void) { (VOID)SnsIsr(INTR, 0); }
+static void RunService(void)
+{
+    for (unsigned Round = 0; WorkEnqueued && Round < 8; ++Round) {
+        WorkEnqueued = FALSE;
+        SnsServiceWork(SERVICE_WORK);
+    }
+    CHECK(!WorkEnqueued);
+}
+
+static void Fire(void)
+{
+    (VOID)SnsIsr(INTR, 0);
+    RunService();
+}
+
+static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
+{
+    NTSTATUS Status = Pnp.EvtDeviceD0Entry(Device, Previous);
+    if (NT_SUCCESS(Status)) Status = Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Device, Previous);
+    RunService();
+    return Status;
+}
 
 // ---- WDF mocks ---------------------------------------------------------------
 
@@ -413,6 +439,66 @@ static NTSTATUS MockLock(PWDF_DRIVER_GLOBALS Gl, WDFWAITLOCK L, PLONGLONG T) { (
 static VOID MockUnlock(PWDF_DRIVER_GLOBALS Gl, WDFWAITLOCK L) { (void)Gl; CHECK(L == LOCK && Depth == 1); Depth--; }
 static NTSTATUS MockLockCreate(PWDF_DRIVER_GLOBALS Gl, PWDF_OBJECT_ATTRIBUTES A, WDFWAITLOCK *L) { (void)Gl; (void)A; *L = LOCK; return STATUS_SUCCESS; }
 static VOID MockPnp(PWDF_DRIVER_GLOBALS Gl, PWDFDEVICE_INIT Init, PWDF_PNPPOWER_EVENT_CALLBACKS P) { (void)Gl; (void)Init; memcpy(&Pnp, P, sizeof(Pnp)); }
+static VOID MockPowerPolicy(PWDF_DRIVER_GLOBALS Gl, PWDFDEVICE_INIT Init, PWDF_POWER_POLICY_EVENT_CALLBACKS Config)
+{
+    (void)Gl; (void)Init;
+    PowerPolicy = *Config;
+}
+static NTSTATUS MockAssignIdle(PWDF_DRIVER_GLOBALS Gl, WDFDEVICE D, PWDF_DEVICE_POWER_POLICY_IDLE_SETTINGS S)
+{
+    (void)Gl;
+    CHECK(D == DEV && S->IdleCaps == IdleCanWakeFromS0 && S->DxState == PowerDeviceD3 &&
+          S->ExcludeD3Cold == WdfTrue);
+    CHECK(S->Enabled == WdfTrue || S->Enabled == WdfFalse);
+    IdleAssigned = S->Enabled == WdfTrue;
+    ++IdleAssignments;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS MockStopIdle(PWDF_DRIVER_GLOBALS Gl, WDFDEVICE D, BOOLEAN Wait, PVOID Tag, LONG Line, PCCH File)
+{
+    (void)Gl; (void)Tag; (void)Line; (void)File;
+    CHECK(D == DEV && IdleAssigned);
+    if (Wait) {
+        CHECK(!Depth);
+        if (!DeviceContext.InD0 && !NT_SUCCESS(EnterD0(DEV, WdfPowerDeviceD3)))
+            return STATUS_DEVICE_NOT_READY;
+    }
+    ++IdleReferences;
+    return STATUS_SUCCESS;
+}
+static VOID MockResumeIdle(PWDF_DRIVER_GLOBALS Gl, WDFDEVICE D, PVOID Tag, LONG Line, PCCH File)
+{
+    (void)Gl; (void)Tag; (void)Line; (void)File;
+    CHECK(D == DEV && !Depth && IdleReferences);
+    if (IdleReferences) --IdleReferences;
+}
+static NTSTATUS MockWorkCreate(PWDF_DRIVER_GLOBALS Gl, PWDF_WORKITEM_CONFIG Config,
+    PWDF_OBJECT_ATTRIBUTES Attributes, WDFWORKITEM *Work)
+{
+    (void)Gl;
+    CHECK(Config->EvtWorkItemFunc == SnsServiceWork && !Config->AutomaticSerialization && Attributes->ParentObject == DEV);
+    *Work = SERVICE_WORK;
+    return STATUS_SUCCESS;
+}
+static WDFOBJECT MockWorkParent(PWDF_DRIVER_GLOBALS Gl, WDFWORKITEM Work)
+{
+    (void)Gl;
+    CHECK(Work == SERVICE_WORK);
+    return (WDFOBJECT)DEV;
+}
+static VOID MockWorkEnqueue(PWDF_DRIVER_GLOBALS Gl, WDFWORKITEM Work)
+{
+    (void)Gl;
+    CHECK(Work == SERVICE_WORK && Depth == 1 && !WorkEnqueued);
+    WorkEnqueued = TRUE;
+}
+static VOID MockWorkFlush(PWDF_DRIVER_GLOBALS Gl, WDFWORKITEM Work)
+{
+    (void)Gl;
+    CHECK(Work == SERVICE_WORK && !Depth && !DeviceContext.ServiceReady);
+    RunService();
+    CHECK(!DeviceContext.ServiceQueued);
+}
 static NTSTATUS MockDeviceCreate(PWDF_DRIVER_GLOBALS Gl, PWDFDEVICE_INIT *Init, PWDF_OBJECT_ATTRIBUTES A, WDFDEVICE *D)
 {
     (void)Gl; (void)Init;
@@ -444,6 +530,9 @@ static NTSTATUS MockInterrupt(PWDF_DRIVER_GLOBALS Gl, WDFDEVICE D, PWDF_INTERRUP
 {
     (void)Gl; (void)A;
     CHECK(D == DEV && C->PassiveHandling && C->EvtInterruptIsr == SnsIsr && C->InterruptTranslated == &Res[4] && C->InterruptRaw == &RawRes[4]);
+    CHECK(C->CanWakeDevice == IdleAssigned);
+    CanWake = C->CanWakeDevice;
+    ++InterruptCreates;
     *I = INTR;
     return STATUS_SUCCESS;
 }
@@ -519,6 +608,8 @@ static NTSTATUS CxSensorInit(PSENSORSCX_DRIVER_GLOBALS Gl, SENSOROBJECT S, PSENS
     EnumCount[Index] = C->pEnumerationList->Count;
     CHECK(SnsKeyEqual(&C->pEnumerationList->List[0].Key, &DEVPKEY_Sensor_Type) && C->pEnumerationList->List[0].Value.vt == VT_CLSID);
     CreatedType[Index] = *C->pEnumerationList->List[0].Value.puuid;
+    for (ULONG Property = 0; Property < EnumCount[Index]; ++Property)
+        CHECK(!SnsKeyEqual(&C->pEnumerationList->List[Property].Key, &PKEY_Sensor_WakeCapable));
     if (SnsGuidEqual(&CreatedType[Index], &GUID_SensorType_Custom)) {
         BOOLEAN FoundName = FALSE, FoundSubType = FALSE;
         CHECK(EnumCount[Index] == 8);
@@ -574,13 +665,17 @@ static void Fresh(void)
     memset(SensorContexts, 0, sizeof(SensorContexts)); memset(Reports, 0, sizeof(Reports));
     memset(DiagStore, 0, sizeof(DiagStore)); memset(Objects, 0, sizeof(Objects));
     SensorCount = CreateFailAt = 0;
+    InterruptCreates = IdleAssignments = IdleReferences = 0;
+    IdleAssigned = CanWake = WorkEnqueued = FALSE;
     Depth = Unmaps = Flushes = Closes = SpmClears = BadAccess = 0;
     DiagWrites = 0;
     Tick = 1000;
     memset(Res, 0, sizeof(Res)); memset(RawRes, 0, sizeof(RawRes));
     Memory(0, CFG_PHYS, 0x1000); Memory(1, MBOX_PHYS, 0x110); Memory(2, DATA_PHYS, 0x100000); Memory(3, AUX_PHYS, 0x13200);
     Res[4].Type = RawRes[4].Type = CmResourceTypeInterrupt;
-    Res[4].u.Interrupt.Vector = 502;
+    RawRes[4].ShareDisposition = CmResourceShareDeviceExclusive;
+    Res[4].ShareDisposition = CmResourceShareDriverExclusive;
+    RawRes[4].u.Interrupt.Vector = Res[4].u.Interrupt.Vector = SNS_MBOX_GSIV;
     ResCount = 5;
     CHECK(NT_SUCCESS(SnsDeviceAdd((WDFDRIVER)(ULONG_PTR)0x800, (PWDFDEVICE_INIT)(ULONG_PTR)0x900)));
     CHECK(DeviceContext.Device == DEV && DeviceContext.Lock == LOCK && !DeviceContext.HubUp);
@@ -597,9 +692,13 @@ static void BringUpTest(void)
     for (unsigned I = 0; I < 24; ++I) CalStore[1][I] = (UCHAR)(0x10 + I);
     CalBytes[1] = 24;
     Fresh();
-    CHECK(Pnp.EvtDevicePrepareHardware == SnsPrepareHardware && Pnp.EvtDeviceD0Entry == SnsD0Entry && Pnp.EvtDeviceD0Exit == SnsD0Exit);
+    CHECK(Pnp.EvtDevicePrepareHardware == SnsPrepareHardware && Pnp.EvtDeviceD0Entry == SnsD0Entry &&
+          Pnp.EvtDeviceD0EntryPostInterruptsEnabled == SnsD0Ready && Pnp.EvtDeviceD0Exit == SnsD0Exit);
     CHECK(Controller.EvtSensorStart == SnsStart && Controller.EvtSensorStop == SnsStop && Controller.EvtSensorSetDataThresholds == SnsSetThresholds &&
-          Controller.EvtSensorGetDataFieldProperties == SnsGetFieldProperties && Controller.DriverIsPowerPolicyOwner == WdfUseDefault);
+          Controller.EvtSensorGetDataFieldProperties == SnsGetFieldProperties && Controller.DriverIsPowerPolicyOwner == WdfTrue);
+    CHECK(Controller.EvtSensorEnableWake == SnsEnableWake && Controller.EvtSensorDisableWake == SnsDisableWake);
+    CHECK(PowerPolicy.EvtDeviceArmWakeFromS0 == SnsArmWake && PowerPolicy.EvtDeviceDisarmWakeFromS0 == SnsDisarmWake &&
+          PowerPolicy.EvtDeviceWakeFromS0Triggered == SnsWakeTriggered && !PowerPolicy.EvtDeviceArmWakeFromSx);
     CHECK(Prepare() == STATUS_SUCCESS);
     CHECK(DeviceContext.HubUp && DeviceContext.Running && Depth == 0 && BadAccess == 0);
     /* Stock order: READY, SHARE_MEMORY x2, TIMESYNC, LIST, CONFIG. */
@@ -627,14 +726,14 @@ static void BringUpTest(void)
     CHECK(DeviceContext.Sensors[MtkWinAmbientLight].Model[8] == L'a' &&
           DeviceContext.Sensors[MtkWinProximity].Model[8] == L'p');
     /* Diagnostic record: magic, layout, last stage, list and flushed writes. */
-    CHECK(Diag()->Magic == MTK_SENSORS_DIAG_MAGIC && Diag()->Version == 1 && Diag()->Bytes == MTK_SENSORS_DIAG_BYTES);
+    CHECK(Diag()->Magic == MTK_SENSORS_DIAG_MAGIC && Diag()->Version == MTK_SENSORS_DIAG_VERSION && Diag()->Bytes == MTK_SENSORS_DIAG_BYTES);
     CHECK(Diag()->Stage == MtkSnsStageSensors && Diag()->FailedStage == 0 && Diag()->ListCount == 29);
     CHECK(Diag()->ListMask[0] == ((1U << 1) | (1U << 2) | (1U << 3) | (1U << 4) | (1U << 5) | (1U << 8) | (1U << 9) | (1U << 10) |
                                   (1U << 11) | (1U << 14) | (1U << 16) | (1U << 17) | (1U << 18) | (1U << 22) | (1U << 23) | (1U << 15) | (1U << 19) | (1U << 20) | (1U << MtkHubDeviceOrientation) |
                                   (1U << 6) | (1U << 24) | (1U << 25) | (1U << 29) | (1U << 30)) &&
           Diag()->ListMask[1] == ((1U << 3) | (1U << 4) | (1U << 23) | (1U << 24) | (1U << 25)));
     CHECK(Diag()->DataPhys == (uint64_t)DATA_PHYS && Diag()->AuxPhys == (uint64_t)AUX_PHYS && Flushes >= 8);
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && Scp.LogCount == 5);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && Scp.LogCount == 5);
 }
 
 static void PropertyTest(void)
@@ -892,7 +991,7 @@ static void PowerTest(void)
     CHECK(CalBytes[1] == 24 && CalStore[1][0] == 1 && CalStore[1][8] == 3 && CalStore[1][12] == 0x1C && CalBytes[8] == 8 && !DeviceContext.CalDirty);
     CHECK(Diag()->Stage == MtkSnsStageDx && DeviceContext.Diag.EnabledMask == 0);
     Scp.LogCount = 0;
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Scp.Log[0] == MtkHubUnmaskNotify && !Scp.Masked && Scp.Enabled[1] && Scp.Enabled[5] && Scp.Enabled[8] && !Scp.Enabled[4]);
     CHECK(Diag()->Stage == MtkSnsStageD0 && Diag()->D0Entries == 2 && Diag()->D0Exits == 1);
     /* The SCP restarted: shared memory, time, calibration and enables again. */
@@ -1022,7 +1121,7 @@ static void FailureTest(void)
 static void Running(void)
 {
     Fresh();
-    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(SnsStart(Object(MtkWinAccelerometer)) == STATUS_SUCCESS && SnsStart(Object(MtkWinAmbientLight)) == STATUS_SUCCESS);
     CHECK(Scp.Enabled[MtkHubAccelerometer] && Scp.Enabled[MtkHubLight] && !DeviceContext.Masked);
 }
@@ -1066,7 +1165,7 @@ static void D0UnmaskRefusedTest(void)
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Scp.Masked && !Acc->Enabled);
     Scp.LogCount = 0;
     Scp.RefuseCommand = MtkHubUnmaskNotify; Scp.RefuseStatus = -16;
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(DeviceContext.Masked && Scp.Masked && Scp.LogCount == 1 && Scp.Log[0] == MtkHubUnmaskNotify);
     CHECK(Acc->Started && !Acc->Enabled && Light->Started && !Light->Enabled && DeviceContext.Diag.EnabledMask == 0);
     CHECK(Diag()->Stage == MtkSnsStageD0 && Diag()->StageStatus == STATUS_DEVICE_PROTOCOL_ERROR);
@@ -1075,7 +1174,7 @@ static void D0UnmaskRefusedTest(void)
     Scp.RefuseCommand = -1;
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     Scp.LogCount = 0;
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Scp.Log[0] == MtkHubUnmaskNotify);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Scp.Log[0] == MtkHubUnmaskNotify);
     CHECK(!DeviceContext.Masked && !Scp.Masked && Acc->Enabled && Light->Enabled && Scp.Period[MtkHubAccelerometer] == 50000000ULL &&
           Scp.Enabled[MtkHubLight] && Diag()->Stage == MtkSnsStageD0 && Diag()->StageStatus == STATUS_SUCCESS);
     CHECK(Depth == 0 && BadAccess == 0);
@@ -1090,7 +1189,7 @@ static void D0UnmaskTimeoutTest(void)
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     Scp.LogCount = 0;
     Scp.DropAcks = SNS_ACK_ATTEMPTS;
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Logged(MtkHubUnmaskNotify) == SNS_ACK_ATTEMPTS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Logged(MtkHubUnmaskNotify) == SNS_ACK_ATTEMPTS);
     CHECK(DeviceContext.Masked && Scp.Masked && Logged(0x100U | MtkHubEnable) == 0 && !Acc->Enabled && !Light->Enabled);
     CHECK(Diag()->Stage == MtkSnsStageD0 && Diag()->StageStatus == STATUS_IO_TIMEOUT);
     ReadyAgain();
@@ -1108,11 +1207,11 @@ static void D0EnableRefusedTest(void)
     Running();
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     Scp.RefuseCommand = MtkHubEnable; Scp.RefuseType = MtkHubLight; Scp.RefuseStatus = -22;
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !DeviceContext.Masked && !Scp.Masked);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !DeviceContext.Masked && !Scp.Masked);
     CHECK(Acc->Enabled && Scp.Enabled[MtkHubAccelerometer] && Light->Started && !Light->Enabled && !Scp.Enabled[MtkHubLight]);
     CHECK(DeviceContext.Diag.EnabledMask == SnsBit(MtkWinAccelerometer) && Diag()->StageStatus == STATUS_DEVICE_PROTOCOL_ERROR);
     Scp.RefuseCommand = Scp.RefuseType = -1;
-    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Acc->Enabled && Light->Enabled && Scp.Enabled[MtkHubLight] && Diag()->StageStatus == STATUS_SUCCESS);
     CHECK(Depth == 0 && BadAccess == 0);
 }
@@ -1131,7 +1230,7 @@ static void RestartShareFailureTest(void)
     Scp.RefuseCommand = -1;
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     Scp.LogCount = 0;
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Logged(MtkHubShareMemory) == 2 && Logged(MtkHubTimeSync) == 1 && Logged(MtkHubUnmaskNotify) == 1 && !DeviceContext.Masked);
     CHECK(Acc->Enabled && Light->Enabled && Scp.Enabled[MtkHubAccelerometer] && Scp.Enabled[MtkHubLight] &&
           Diag()->Stage == MtkSnsStageD0 && Diag()->StageStatus == STATUS_SUCCESS);
@@ -1168,6 +1267,7 @@ static void RetryAfter(ULONG Ms)
     Tick += Ms;
     RetryDue = 0;
     SnsRetry(RETRY_TIMER);
+    RunService();
 }
 
 static void LateDiscoveryTest(void)
@@ -1177,7 +1277,7 @@ static void LateDiscoveryTest(void)
     Fresh();
     Scp.NoDeviceOrientation = TRUE;
     CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1);
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(SnsStart(Object(MtkWinAmbientLight)) == STATUS_SUCCESS);
     Scp.LogCount = 0;
     CHECK(RetryDue == WDF_REL_TIMEOUT_IN_MS(250));
@@ -1201,7 +1301,7 @@ static void LateDiscoveryTest(void)
      * already registered objects. */
     Fresh();
     Scp.LegacyList = TRUE;
-    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     Scp.LegacyList = FALSE;
     Scp.WrongPrivateNames = TRUE;
     CreateFailAt = 22;
@@ -1218,21 +1318,21 @@ static void LateDiscoveryTest(void)
     /* An outstanding list cannot register new sensors during sleep. */
     Fresh();
     Scp.LegacyList = TRUE;
-    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     Scp.LegacyList = FALSE;
     RetryAfter(250);
     CHECK(DeviceContext.RefreshPending);
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !RetryDue);
     Fire();
     CHECK(SensorCount == 20 && !DeviceContext.RefreshPending);
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     RetryAfter(250); Fire();
     CHECK(SensorCount == MtkWinSensorCount && !RetryDue);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     /* Optional types need not exist. Do not keep polling a partial hub. */
     Fresh();
     Scp.LegacyList = TRUE;
-    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     RetryAfter(250); Fire();
     RetryAfter(1000); Fire();
     RetryAfter(5000); Fire();
@@ -1289,7 +1389,7 @@ static void RecoveryTimerTest(void)
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     Scp.RefuseType = -1;
     Scp.RefuseCommand = MtkHubUnmaskNotify;
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(SnsStart(Object(MtkWinGyrometer)) == STATUS_DEVICE_NOT_READY);
     RetryAfter(250);
     RetryAfter(1000);
@@ -1298,7 +1398,7 @@ static void RecoveryTimerTest(void)
     CHECK(!RetryDue && DeviceContext.Masked && !Scp.Enabled[1]);
     Scp.RefuseCommand = -1;
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Scp.Enabled[1] && Scp.Enabled[5] && !RetryDue);
     Scp.RefuseCommand = MtkHubTimeSync;
     ReadyAgain();
@@ -1306,20 +1406,129 @@ static void RecoveryTimerTest(void)
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !RetryDue);
     Before = Scp.Controls;
     SnsRetry(RETRY_TIMER);
+    RunService();
     CHECK(Before == Scp.Controls && !RetryDue);
     Scp.RefuseCommand = -1;
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Scp.Enabled[1]);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Scp.Enabled[1]);
     Scp.RefuseCommand = MtkHubEnable;
     ReadyAgain();
     CHECK(RetryDue && SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !RetryDue);
     Before = Scp.Controls;
     SnsRetry(RETRY_TIMER);
+    RunService();
     CHECK(Scp.Controls == Before && !BadAccess && !Depth);
+}
+
+static BOOLEAN HasWakeProperty(MTK_WIN_SENSOR Kind)
+{
+    SNS_PROPERTY_LIST Properties;
+    ULONG Size;
+    SENSOR_COLLECTION_LIST_INIT(&Properties.List, sizeof(Properties));
+    CHECK(SnsGetProperties(Object(Kind), &Properties.List, &Size) == STATUS_SUCCESS);
+    for (ULONG I = 0; I < Properties.List.Count; ++I) {
+        const SENSOR_VALUE_PAIR *Pair = &Properties.List.List[I];
+        if (SnsKeyEqual(&Pair->Key, &PKEY_Sensor_WakeCapable))
+            return Pair->Value.vt == VT_BOOL && Pair->Value.boolVal == VARIANT_TRUE;
+    }
+    return FALSE;
+}
+
+static void WakeLifecycleTest(void)
+{
+    Fresh();
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(!CanWake && !IdleAssignments && !HasWakeProperty(MtkWinStepDetector));
+    CHECK(SnsEnableWake(Object(MtkWinStepDetector)) == STATUS_NOT_SUPPORTED);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !DeviceContext.Interrupt);
+    CHECK(Prepare() == STATUS_SUCCESS && InterruptCreates == 2 && DeviceContext.Interrupt == INTR);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+
+    Fresh();
+    RawRes[4].Flags = CM_RESOURCE_INTERRUPT_WAKE_HINT;
+    CHECK(Prepare() == STATUS_SUCCESS && IdleAssignments == 1 && IdleAssigned && CanWake);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    SENSOROBJECT Step = Object(MtkWinStepDetector);
+    SENSOROBJECT Acc = Object(MtkWinAccelerometer);
+    uint32_t StepMask = SnsBit(MtkWinStepDetector);
+    CHECK(HasWakeProperty(MtkWinStepDetector) && HasWakeProperty(MtkWinProximity));
+    CHECK(!HasWakeProperty(MtkWinAccelerometer) && !HasWakeProperty(MtkWinPedometer));
+    CHECK(SnsEnableWake(Acc) == STATUS_NOT_SUPPORTED && !IdleReferences);
+    CHECK(SnsStart(Acc) == STATUS_SUCCESS && SnsStart(Step) == STATUS_SUCCESS && IdleReferences == 2);
+    unsigned StepEnables = Logged((MtkHubStepDetector << 8) | MtkHubEnable);
+    CHECK(SnsEnableWake(Step) == STATUS_SUCCESS && Scp.Enabled[MtkHubStepDetector] &&
+          IdleReferences == 1 && Logged((MtkHubStepDetector << 8) | MtkHubEnable) == StepEnables);
+    CHECK(SnsStop(Step) == STATUS_SUCCESS && Scp.Enabled[MtkHubStepDetector] && IdleReferences == 1);
+    CHECK(SnsStop(Acc) == STATUS_SUCCESS && !Scp.Enabled[MtkHubAccelerometer] && IdleReferences == 0);
+
+    Scp.RefuseCommand = MtkHubMaskNotify;
+    Scp.RefuseType = 0;
+    Scp.RefuseStatus = -1;
+    CHECK(!NT_SUCCESS(PowerPolicy.EvtDeviceArmWakeFromS0(DEV)));
+    CHECK(!DeviceContext.WakeArmed && !Scp.Masked && !DeviceContext.Masked && DeviceContext.Diag.RequestedWakeMask == StepMask);
+    Scp.RefuseCommand = -1;
+    CHECK(PowerPolicy.EvtDeviceArmWakeFromS0(DEV) == STATUS_SUCCESS && DeviceContext.WakeArmed);
+    CHECK(Scp.Masked && DeviceContext.Diag.ArmedWakeMask == StepMask);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !DeviceContext.InD0 &&
+          Scp.Enabled[MtkHubStepDetector]);
+    Item(MtkHubStepDetector, MtkHubActionData, 3, Scp.ScpNs, 1, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(!Reports[Slot(MtkWinStepDetector)] && DeviceContext.Events[0].Pending && !DataMem[0]);
+
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && DeviceContext.InD0 &&
+          !Scp.Masked && Logged((MtkHubStepDetector << 8) | MtkHubEnable) == StepEnables);
+    CHECK(Reports[Slot(MtkWinStepDetector)] == 1 && !DeviceContext.Events[0].Pending);
+    Fire(); /* An empty wake ISR after resume must not report the event again. */
+    PowerPolicy.EvtDeviceWakeFromS0Triggered(DEV);
+    PowerPolicy.EvtDeviceDisarmWakeFromS0(DEV);
+    CHECK(Reports[Slot(MtkWinStepDetector)] == 1 && DeviceContext.Diag.WakeSignals == 1 &&
+          !DeviceContext.Diag.ArmedWakeMask && Scp.Enabled[MtkHubStepDetector]);
+
+    CHECK(SnsStart(Step) == STATUS_SUCCESS && !IdleReferences);
+    CHECK(SnsDisableWake(Step) == STATUS_SUCCESS && IdleReferences == 1 &&
+          !DeviceContext.Diag.RequestedWakeMask && Scp.Enabled[MtkHubStepDetector]);
+    CHECK(SnsStop(Step) == STATUS_SUCCESS && !IdleReferences && !Scp.Enabled[MtkHubStepDetector]);
+    CHECK(SnsEnableWake(Step) == STATUS_SUCCESS && IdleReferences == 0);
+    CHECK(PowerPolicy.EvtDeviceArmWakeFromS0(DEV) == STATUS_SUCCESS && Scp.Masked);
+    PowerPolicy.EvtDeviceDisarmWakeFromS0(DEV);
+    CHECK(!Scp.Masked && !DeviceContext.WakeArmed && DeviceContext.InD0);
+
+    /* A sensor can wake the host while the notification pin is still
+     * pending. Read its cursor before the first unmask clears the latch. */
+    CHECK(PowerPolicy.EvtDeviceArmWakeFromS0(DEV) == STATUS_SUCCESS);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    Scp.ScpNs += 20000000;
+    Item(MtkHubStepDetector, MtkHubActionData, 3, Scp.ScpNs, 1, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    CHECK(Scp.Pending & (1U << MTK_HUB_PIN_NOTIFY_IN));
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Reports[Slot(MtkWinStepDetector)] == 2);
+    CHECK(!(Scp.Pending & (1U << MTK_HUB_PIN_NOTIFY_IN)));
+
+    CHECK(PowerPolicy.EvtDeviceArmWakeFromS0(DEV) == STATUS_SUCCESS);
+    ReadyAgain();
+    CHECK(!DeviceContext.WakeArmed && !DeviceContext.Diag.ArmedWakeMask && Scp.Enabled[MtkHubStepDetector]);
+    CHECK(PowerPolicy.EvtDeviceArmWakeFromS0(DEV) == STATUS_SUCCESS);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    Scp.RefuseCommand = MtkHubUnmaskNotify;
+    Scp.RefuseStatus = -1;
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && DeviceContext.Masked);
+    CHECK(SnsDisableWake(Step) == STATUS_SUCCESS && !DeviceContext.Diag.RequestedWakeMask &&
+          Scp.Enabled[MtkHubStepDetector]);
+    Scp.RefuseCommand = -1;
+    SnsRetry(RETRY_TIMER);
+    RunService();
+    CHECK(!DeviceContext.Masked && !Scp.Enabled[MtkHubStepDetector] && !IdleReferences);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && !Scp.Enabled[MtkHubStepDetector]);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !IdleReferences);
 }
 
 int TestMain(void)
 {
     Table[WdfDeviceInitSetPnpPowerEventCallbacksTableIndex] = (WDFFUNC)MockPnp;
+    Table[WdfDeviceInitSetPowerPolicyEventCallbacksTableIndex] = (WDFFUNC)MockPowerPolicy;
+    Table[WdfDeviceAssignS0IdleSettingsTableIndex] = (WDFFUNC)MockAssignIdle;
+    Table[WdfDeviceStopIdleActualTableIndex] = (WDFFUNC)MockStopIdle;
+    Table[WdfDeviceResumeIdleActualTableIndex] = (WDFFUNC)MockResumeIdle;
     Table[WdfDeviceCreateTableIndex] = (WDFFUNC)MockDeviceCreate;
     Table[WdfObjectGetTypedContextWorkerTableIndex] = (WDFFUNC)MockContext;
     Table[WdfWaitLockCreateTableIndex] = (WDFFUNC)MockLockCreate;
@@ -1327,6 +1536,10 @@ int TestMain(void)
     Table[WdfTimerStartTableIndex] = (WDFFUNC)MockTimerStart;
     Table[WdfTimerStopTableIndex] = (WDFFUNC)MockTimerStop;
     Table[WdfTimerGetParentObjectTableIndex] = (WDFFUNC)MockTimerParent;
+    Table[WdfWorkItemCreateTableIndex] = (WDFFUNC)MockWorkCreate;
+    Table[WdfWorkItemGetParentObjectTableIndex] = (WDFFUNC)MockWorkParent;
+    Table[WdfWorkItemEnqueueTableIndex] = (WDFFUNC)MockWorkEnqueue;
+    Table[WdfWorkItemFlushTableIndex] = (WDFFUNC)MockWorkFlush;
     Table[WdfWaitLockAcquireTableIndex] = (WDFFUNC)MockLock;
     Table[WdfWaitLockReleaseTableIndex] = (WDFFUNC)MockUnlock;
     Table[WdfCmResourceListGetCountTableIndex] = (WDFFUNC)MockResCount;
@@ -1364,7 +1577,7 @@ int TestMain(void)
     RecoveryTimerTest();
     NoDeviceOrientationTest();
     Fresh();
-    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(SnsGuidEqual(&CreatedType[Slot(MtkWinBarometer)], &GUID_SensorType_Barometer));
     CHECK(SnsGuidEqual(&CreatedType[Slot(MtkWinHinge)], &GUID_SensorType_HingeAngle));
     CHECK(SnsStart(Object(MtkWinBarometer)) == STATUS_SUCCESS);
@@ -1403,7 +1616,7 @@ int TestMain(void)
     Fresh();
     /* A full list is now larger than the 24-report staging queue.
      * A single notification must drain all items without another IRQ. */
-    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; Kind++) {
         SNS_SENSOR *S = &DeviceContext.Sensors[Kind];
         CHECK(SnsStart(S->Object) == STATUS_SUCCESS);
@@ -1421,7 +1634,7 @@ int TestMain(void)
     Fresh();
     /* Extended records use a 76-byte stride. Exercise the wrap, both
      * notification kinds, a full dispatch queue and independent data IRQs. */
-    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(SnsStart(Object(MtkWinPickup)) == STATUS_SUCCESS);
     CHECK(SnsStart(Object(MtkWinBarometer)) == STATUS_SUCCESS);
     {
@@ -1461,7 +1674,7 @@ int TestMain(void)
     Scp.LegacyList = TRUE;
     CHECK(Prepare() == STATUS_SUCCESS && SensorCount == 20 && DeviceContext.Diag.CreatedMask == 0xfffffU);
     CHECK(Object(MtkWinBarometer) == NULL && Object(MtkWinPickup) == NULL);
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     Scp.LegacyList = FALSE;
     ReadyAgain();
     CHECK(SensorCount == 29 && Object(MtkWinPickup) != NULL && Object(MtkWinBarometer) != NULL);
@@ -1473,7 +1686,7 @@ int TestMain(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.Zts = TRUE;
-    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(SnsStart(Object(MtkWinBarometer)) == STATUS_SUCCESS);
     Item(6, MtkHubActionData, 3, Scp.ScpNs, 120001, 0, 0);
     Notify((LONG)Scp.DataWrite);
@@ -1510,11 +1723,12 @@ int TestMain(void)
     Fresh();
     Scp.NoDeviceOrientation = TRUE;
     CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1);
-    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     Scp.NoDeviceOrientation = FALSE;
     ReadyAgain();
     CHECK(SensorCount == MtkWinSensorCount && Object(MtkWinSimpleOrientation) != NULL);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    WakeLifecycleTest();
     CHECK(Depth == 0);
     return (int)Failure;
 }

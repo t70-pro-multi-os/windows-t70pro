@@ -20,7 +20,9 @@ the device only when that record is complete.
 3. The data ring (scp_share payload 2, 1 MiB).
 4. The auxiliary payloads (scp_share 8..12: super data, list, debug,
    custom write, custom read).
-5. The mailbox 2 interrupt, level high, handled at passive level.
+5. The mailbox 2 interrupt, GSIV502 level high. SNS0 describes the
+   interrupt as exclusive and wake-capable for S0 idle. The driver also
+   accepts earlier firmware's ordinary interrupt resource.
 
 ## Operation
 
@@ -37,13 +39,16 @@ the device only when that record is complete.
   converts and filters samples (interval and change sensitivity) and hands
   them to SensorsCx outside the device lock. A READY while running means
   the SCP restarted: memory, time, calibration and enables are restored.
-- D0 exit disables enabled sensors, sends `MASK_NOTIFY` and stores the
-  calibration; D0 entry unmasks and re-enables started sensors. Only an
-  acknowledged unmask or enable counts: a refused or unanswered one, or a
-  restart whose `SHARE_MEMORY`/`TIMESYNC` failed, schedules up to four one-shot
-  retries in D0 after 250 ms, 1 s, 5 s and 15 s. Subsequent D0 entry or
-  READY events renew that budget. Exit and release stop the timer before
-  the hardware is unmapped.
+- S0 idle keeps only the sensor streams requested through SensorsCx wake
+  callbacks. The SCP acknowledges `MASK_NOTIFY` before arming, matching
+  the stock sensor hub's suspend protocol. D0 restores ordinary
+  streams and acknowledges `UNMASK_NOTIFY`. The wake ISR can deliver a
+  retained report when the sensor has a wake request without a data
+  subscription. Ordinary subscribers hold a D0 reference.
+- A refused or unanswered command, or a restart whose
+  `SHARE_MEMORY`/`TIMESYNC` failed, schedules up to four one-shot retries in
+  D0 after 250 ms, 1 s, 5 s and 15 s. D0 entry and READY renew that budget.
+  Exit and release stop the timer before the hardware is unmapped.
 - If the boot or restart list contains only a subset of supported sensors,
   version 0.2.4.3 uses the same four bounded retries to request the list
   asynchronously in D0. A later valid reply can register a new SensorsCx
@@ -112,8 +117,11 @@ libraries with simulated inputs, compares their catalog with the driver
 and checks the diagnostic mask order. No Android services are started.
 
 
-Reports require an acknowledged enable in the current session. Events are available during D0. System wake requires a separate verified
-wake interrupt path. A repeated trigger with the same value is still
+Reports require an acknowledged enable in the current session. The
+S0 wake path covers proximity, significant motion, step detection, wake
+and glance gestures, pick-up, stationary detection and motion detection.
+These are stock transceiver wake types, exposed only when the running
+hub lists them. A repeated trigger with the same value is still
 delivered. Enumeration uses up to three list requests, keeps the most
 complete usable reply and fails if no recognized sensor responds. An SCP
 restart refreshes the list and registers newly available sensor types.
@@ -125,8 +133,10 @@ the step duration untouched. A new stream can start on a new SCP time base.
 ## Diagnostics
 
 `MtkSensorsDiag` (REG_BINARY, `Diagnostics.h`) records the stage reached,
-the first failure and counters; it is flushed at every stage. Decode it
-with `Platforms/Teclast/t70proPkg/Tools/decode-sensors-diag.py`.
+the first failure and counters. Version 2 adds the requested and armed
+wake sensor masks, the last arm status and the WDF wake signal count.
+Decode either version with
+`Platforms/Teclast/t70proPkg/Tools/decode-sensors-diag.py`.
 
 ## Build and tests
 

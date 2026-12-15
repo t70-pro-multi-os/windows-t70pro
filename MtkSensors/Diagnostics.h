@@ -14,7 +14,7 @@
  * layout gets a new version.
  */
 #define MTK_SENSORS_DIAG_MAGIC 0x44534E53U /* "SNSD" */
-#define MTK_SENSORS_DIAG_VERSION 1U
+#define MTK_SENSORS_DIAG_VERSION 2U
 
 typedef enum {
     MtkSnsStageNone = 0,
@@ -69,9 +69,13 @@ typedef struct {
     uint32_t CalibrationSaves;   /* 0x94 */
     uint32_t LastNotify;         /* 0x98 hub type << 8 | command of the last notify */
     uint32_t TickMs;             /* 0x9C low 32 bits of GetTickCount64 at the write */
+    uint32_t RequestedWakeMask;  /* 0xA0 */
+    uint32_t ArmedWakeMask;      /* 0xA4 */
+    int32_t WakeArmStatus;       /* 0xA8 */
+    uint32_t WakeSignals;        /* 0xAC WDF wake callbacks */
 } MTK_SENSORS_DIAG;
 
-#define MTK_SENSORS_DIAG_BYTES 0xA0U
+#define MTK_SENSORS_DIAG_BYTES 0xB0U
 
 typedef char MtkSensorsDiagSize[sizeof(MTK_SENSORS_DIAG) == MTK_SENSORS_DIAG_BYTES ? 1 : -1];
 typedef char MtkSensorsDiagStage[offsetof(MTK_SENSORS_DIAG, Stage) == 0x0C ? 1 : -1];
@@ -80,5 +84,6 @@ typedef char MtkSensorsDiagReports[offsetof(MTK_SENSORS_DIAG, Reports) == 0x5C ?
 typedef char MtkSensorsDiagData[offsetof(MTK_SENSORS_DIAG, DataPhys) == 0x78 ? 1 : -1];
 typedef char MtkSensorsDiagAux[offsetof(MTK_SENSORS_DIAG, AuxPhys) == 0x88 ? 1 : -1];
 typedef char MtkSensorsDiagTick[offsetof(MTK_SENSORS_DIAG, TickMs) == 0x9C ? 1 : -1];
+typedef char MtkSensorsDiagWake[offsetof(MTK_SENSORS_DIAG, RequestedWakeMask) == 0xA0 ? 1 : -1];
 
 #endif
