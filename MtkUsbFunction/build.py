@@ -34,7 +34,7 @@ def main():
             parser.error("--test requires Python with Unicorn installed")
 
     backend = args.backend_dir.resolve()
-    sources = [HERE / "Driver.c", HERE / "Transfer.c", backend / "FunctionCore.c"]
+    sources = [HERE / "Driver.c", HERE / "Transfer.c", HERE / "Interrupt.c", backend / "FunctionCore.c"]
     inputs = [*sources, HERE / "UsbFunction.h", HERE / "Peer.h", backend / "FunctionCore.h",
               Path(__file__).resolve(), HERE / "MtkUsbFunction.inf.in"]
     if args.test:
@@ -68,7 +68,7 @@ def main():
                     "--test-name", "MtkUsbFunction", "--report", test_report,
                     "--production-source", HERE / "Transfer.c", "--test-source", test)
             evidence = json.loads(test_report.read_text())
-            evidence["scope"] = "Actual ARM64 transfer work and cancellation callbacks with a synthetic MUSB backend."
+            evidence["scope"] = "ARM64 transfer work, HostConnect, and cancellation with a synthetic MUSB backend."
             evidence["coverage"] = [
                 "Each lease prerequisite is necessary before service.",
                 "Bus reset retires an old transfer; stale EP0 IN token cannot advance a current request.",
@@ -78,6 +78,9 @@ def main():
                 "EP2 descriptor, packet and interval bounds, one-packet IN, ZLP, halt and receipt.",
                 "EP2 reconfiguration disables first, deconfiguration retires first, and reset and cancel retire pending work.",
                 "Unmark/cancel ownership, data-line revocation, and failed pull-up teardown.",
+                "Deferred HostConnect confirms the token without the transfer lock before setting pull-up.",
+                "Confirmation error, revocation, token change, D0 closure and teardown prevent pull-up.",
+                "Duplicate kicks and a shutdown racing confirmation complete a HostConnect event exactly once.",
             ]
             test_report.write_text(json.dumps(evidence, indent=2) + "\n")
             report["transfer_tests"] = test_report.name

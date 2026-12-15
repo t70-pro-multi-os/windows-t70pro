@@ -625,7 +625,8 @@ elif args.test_name=='MtkUsbCharger':
               'role subscription, source and sink publication, DCP revocation, stale generation, D+/D- confirmation and detach during confirmation',
               'GPIO first-output gate, source validation, charge input, discharge and detach']
 elif args.test_name=='MtkUsb':
-    coverage=['accessory STOPPED on failed D0 teardown, duplicate suppression and sequence wrap',
+    coverage=['URS host hardware identity, unordered role-child resources, provider lifetime, revocation, D0 resume and lease drain',
+              'accessory STOPPED on failed D0 teardown, duplicate suppression and sequence wrap',
               'actual UCX endpoint callbacks, SET_ADDRESS on address zero and configure/disable request routing',
               'control, bulk and interrupt URB validation with MDL transfer-buffer staging',
               'manual endpoint queue NAK retry, unmark-cancel race and timer requeue',

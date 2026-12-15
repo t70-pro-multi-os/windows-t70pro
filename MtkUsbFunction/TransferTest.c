@@ -23,8 +23,18 @@ static SIZE_T CompletedBytes;
 static MTK_MUSB_FUNCTION_RESULT ReadStatus;
 static UCHAR Buffer[512];
 
-static VOID ProbeAcquire(WDFSPINLOCK Lock) { UNREFERENCED_PARAMETER(Lock); }
-static VOID ProbeRelease(WDFSPINLOCK Lock) { UNREFERENCED_PARAMETER(Lock); }
+typedef enum {
+  ConfirmUnchanged, ConfirmDuplicate, ConfirmRevoke, ConfirmChangeToken,
+  ConfirmCloseD0, ConfirmShutdown
+} CONFIRM_ACTION;
+static CONFIRM_ACTION ConfirmAction;
+static ULONG LockDepth, Confirms, Connects, HostEvents, Detaches;
+static BOOLEAN InvalidHostCall;
+static NTSTATUS ConfirmStatus, HostStatus;
+static MTK_MUSB_FUNCTION_RESULT ConnectResult;
+
+static VOID ProbeAcquire(WDFSPINLOCK Lock) { UNREFERENCED_PARAMETER(Lock); ++LockDepth; }
+static VOID ProbeRelease(WDFSPINLOCK Lock) { UNREFERENCED_PARAMETER(Lock); --LockDepth; }
 static VOID ProbeKick(WDFWORKITEM Item) { UNREFERENCED_PARAMETER(Item); ++Kicks; }
 static NTSTATUS ProbeUnmark(WDFREQUEST R) { UNREFERENCED_PARAMETER(R); return Unmark; }
 static WDFQUEUE ProbeQueue(WDFREQUEST R) { UNREFERENCED_PARAMETER(R); return (WDFQUEUE)1; }
@@ -39,7 +49,7 @@ static VOID ProbeComplete(WDFREQUEST R, NTSTATUS Status) { ProbeCompleteInfo(R, 
 static ULONG NTAPI ProbeReady(PVOID C, ULONGLONG Token)
 {
   UNREFERENCED_PARAMETER(C);
-  return Token == 7 ? Ready : 0;
+  return Token == 7 || Token == 8 ? Ready : 0;
 }
 static VOID NTAPI ProbeRearm(PVOID C, ULONGLONG Token)
 {
@@ -47,6 +57,54 @@ static VOID NTAPI ProbeRearm(PVOID C, ULONGLONG Token)
   UNREFERENCED_PARAMETER(Token);
 }
 static VOID ProbeBus(UFXDEVICE U) { UNREFERENCED_PARAMETER(U); }
+static VOID ProbeDetach(UFXDEVICE U) { UNREFERENCED_PARAMETER(U); ++Detaches; }
+static WDFOBJECT ProbeWorkParent(WDFWORKITEM Item) { UNREFERENCED_PARAMETER(Item); return Device.Device; }
+static FN_DEVICE *ProbeDeviceContext(WDFOBJECT Object) { UNREFERENCED_PARAMETER(Object); return &Device; }
+static VOID ProbeEventComplete(UFXDEVICE U, NTSTATUS Status)
+{
+  if (LockDepth || U != Device.Ufx) InvalidHostCall = TRUE;
+  ++HostEvents;
+  HostStatus = Status;
+}
+static NTSTATUS NTAPI ProbeConfirm(PVOID Context, ULONGLONG Token)
+{
+  if (LockDepth || !Device.Working || Context != &Device || Token != 7) InvalidHostCall = TRUE;
+  ++Confirms;
+  switch (ConfirmAction) {
+  case ConfirmDuplicate:
+    FnQueueHostConnect(&Device);
+    break;
+  case ConfirmRevoke:
+    Ready &= ~MtkUsbFnExternalVbus;
+    FnKick(&Device);
+    break;
+  case ConfirmChangeToken:
+    ProbeAcquire(Device.Lock);
+    Device.Lease.Token = 8;
+    ProbeRelease(Device.Lock);
+    break;
+  case ConfirmCloseD0:
+  case ConfirmShutdown: {
+    BOOLEAN Complete = FALSE;
+    ProbeAcquire(Device.Lock);
+    Device.Online = FALSE;
+    if (ConfirmAction == ConfirmShutdown) Complete = FnTakeHostConnectLocked(&Device);
+    ProbeRelease(Device.Lock);
+    if (Complete) ProbeEventComplete(Device.Ufx, STATUS_DEVICE_NOT_READY);
+    break;
+  }
+  default:
+    break;
+  }
+  return ConfirmStatus;
+}
+static MTK_MUSB_FUNCTION_RESULT ProbeConnect(MTK_MUSB_FUNCTION *Core, uint32_t Prerequisites)
+{
+  if (LockDepth != 1 || !Confirms || Core != &Device.Core ||
+      Prerequisites != MtkMusbFunctionConnectReady) InvalidHostCall = TRUE;
+  ++Connects;
+  return ConnectResult;
+}
 static VOID ProbeReset(UFXDEVICE U, USB_DEVICE_SPEED Speed)
 {
   UNREFERENCED_PARAMETER(U);
@@ -157,18 +215,22 @@ static MTK_MUSB_FUNCTION_RESULT ProbeOut(MTK_MUSB_FUNCTION *Core, uint64_t Token
 #define WdfSpinLockAcquire ProbeAcquire
 #define WdfSpinLockRelease ProbeRelease
 #define WdfWorkItemEnqueue ProbeKick
+#define WdfWorkItemGetParentObject ProbeWorkParent
+#define FnDeviceContext ProbeDeviceContext
 #define WdfRequestUnmarkCancelable ProbeUnmark
 #define WdfRequestGetIoQueue ProbeQueue
 #define FnEndpointContext ProbeContext
 #define WdfRequestComplete ProbeComplete
 #define WdfRequestCompleteWithInformation ProbeCompleteInfo
 #define UfxDeviceNotifyReset ProbeReset
-#define UfxDeviceNotifyDetach ProbeBus
+#define UfxDeviceNotifyDetach ProbeDetach
+#define UfxDeviceEventComplete ProbeEventComplete
 #define UfxDeviceNotifySuspend ProbeBus
 #define UfxDeviceNotifyResume ProbeBus
 #define UfxEndpointNotifySetup ProbeSetup
 #define MtkMusbFunctionService ProbeService
 #define MtkMusbFunctionDisconnect ProbeDisconnect
+#define MtkMusbFunctionConnect ProbeConnect
 #define MtkMusbFunctionStallControl ProbeStall
 #define MtkMusbFunctionAcceptControlOut ProbeArmOut
 #define MtkMusbFunctionArmStatusIn ProbeArmStatus
@@ -179,6 +241,21 @@ static MTK_MUSB_FUNCTION_RESULT ProbeOut(MTK_MUSB_FUNCTION *Core, uint64_t Token
 #define MtkMusbFunctionWriteInterruptIn ProbeInterruptIn
 #define MtkMusbFunctionReadControlOut ProbeOut
 #define MtkMusbFunctionReadBulkOut ProbeOut
+VOID FnMaskInterruptLocked(FN_DEVICE *D, BOOLEAN Close)
+{
+  UNREFERENCED_PARAMETER(D);
+  UNREFERENCED_PARAMETER(Close);
+}
+BOOLEAN FnInterruptUsable(FN_DEVICE *D)
+{
+  return D->IrqLive && !D->IrqFault;
+}
+BOOLEAN FnArmInterruptLocked(FN_DEVICE *D, LONG Epoch)
+{
+  UNREFERENCED_PARAMETER(D);
+  UNREFERENCED_PARAMETER(Epoch);
+  return TRUE;
+}
 #include "Transfer.c"
 
 #define CHECK(X) do { if (!(X)) return __LINE__; } while (0)
@@ -290,6 +367,99 @@ static ULONG TestInterruptIn(void)
   return 0;
 }
 
+static VOID StartHostConnectTest(CONFIRM_ACTION Action, NTSTATUS Status)
+{
+  RtlZeroMemory(&Device, sizeof(Device));
+  Device.Ufx = (UFXDEVICE)1;
+  Device.Work = (WDFWORKITEM)2;
+  Device.Peer.Header.Context = &Device;
+  Device.Peer.Ready = ProbeReady;
+  Device.Peer.ConfirmAttach = ProbeConfirm;
+  Device.Lease.Token = 7;
+  Device.Online = Device.Attached = Device.Clean = TRUE;
+  Device.Pipe[FnControl].Endpoint = (UFXENDPOINT)1;
+  Device.IrqLive = 1;
+  Ready = MtkUsbFnReady;
+  Confirms = Connects = HostEvents = Detaches = Kicks = 0;
+  ConfirmAction = Action;
+  ConfirmStatus = Status;
+  ConnectResult = MtkMusbFunctionOk;
+  InvalidHostCall = FALSE;
+}
+
+static ULONG TestHostConnect(void)
+{
+  StartHostConnectTest(ConfirmDuplicate, STATUS_SUCCESS);
+  Device.PublishingAttach = TRUE;
+  FnQueueHostConnect(&Device);
+  FnQueueHostConnect(&Device);
+  CHECK(Device.HostConnectPending && Kicks == 1 && !Confirms && !Connects && !HostEvents);
+  FnWork(Device.Work);
+  CHECK(Device.HostConnectPending && !Confirms && !Connects && !HostEvents);
+  Device.PublishingAttach = FALSE;
+  FnKick(&Device);
+  FnWork(Device.Work);
+  CHECK(Device.Connected && !Device.HostConnectPending && !Device.HostConnectToken &&
+        Confirms == 1 && Connects == 1 && HostEvents == 1 && HostStatus == STATUS_SUCCESS);
+  FnWork(Device.Work);
+  CHECK(HostEvents == 1 && !InvalidHostCall && !LockDepth);
+
+  /* A later event for an already-connected bus needs no new pull-up. */
+  FnQueueHostConnect(&Device);
+  FnWork(Device.Work);
+  CHECK(Confirms == 1 && Connects == 1 && HostEvents == 2 && HostStatus == STATUS_SUCCESS);
+
+  StartHostConnectTest(ConfirmUnchanged, STATUS_ACCESS_DENIED);
+  FnQueueHostConnect(&Device);
+  FnWork(Device.Work);
+  CHECK(!Device.Connected && !Device.HostConnectPending && Confirms == 1 && !Connects &&
+        HostEvents == 1 && HostStatus == STATUS_ACCESS_DENIED && !InvalidHostCall);
+  ConfirmStatus = STATUS_SUCCESS;
+  FnQueueHostConnect(&Device);
+  FnWork(Device.Work);
+  CHECK(Device.Connected && Confirms == 2 && Connects == 1 && HostEvents == 2);
+
+  StartHostConnectTest(ConfirmUnchanged, STATUS_PENDING);
+  FnQueueHostConnect(&Device);
+  FnWork(Device.Work);
+  CHECK(Confirms == 1 && !Connects && HostEvents == 1 && HostStatus == STATUS_DEVICE_NOT_READY);
+
+  StartHostConnectTest(ConfirmRevoke, STATUS_SUCCESS);
+  FnQueueHostConnect(&Device);
+  FnWork(Device.Work);
+  CHECK(!Device.Connected && !Device.Attached && Device.Blocked && !Device.HostConnectPending &&
+        Confirms == 1 && !Connects && HostEvents == 1 && Detaches == 1 &&
+        HostStatus == STATUS_DEVICE_NOT_READY && !InvalidHostCall);
+  FnWork(Device.Work);
+  CHECK(HostEvents == 1 && Detaches == 1);
+
+  StartHostConnectTest(ConfirmChangeToken, STATUS_SUCCESS);
+  FnQueueHostConnect(&Device);
+  FnWork(Device.Work);
+  CHECK(Confirms == 1 && !Connects && HostEvents == 1 && HostStatus == STATUS_DEVICE_NOT_READY);
+
+  StartHostConnectTest(ConfirmUnchanged, STATUS_SUCCESS);
+  ConnectResult = MtkMusbFunctionIoError;
+  FnQueueHostConnect(&Device);
+  FnWork(Device.Work);
+  CHECK(!Device.Connected && Device.Blocked && Confirms == 1 && Connects == 1 &&
+        HostEvents == 1 && Detaches == 1 && HostStatus == STATUS_IO_DEVICE_ERROR);
+
+  for (CONFIRM_ACTION Action = ConfirmCloseD0; Action <= ConfirmShutdown; ++Action) {
+    StartHostConnectTest(Action, STATUS_SUCCESS);
+    FnQueueHostConnect(&Device);
+    FnWork(Device.Work);
+    CHECK(!Device.Online && !Device.Connected && !Device.HostConnectPending && Confirms == 1 &&
+          !Connects && HostEvents == 1 && HostStatus == STATUS_DEVICE_NOT_READY && !InvalidHostCall);
+    FnWork(Device.Work);
+    CHECK(HostEvents == 1 && !FnTakeHostConnectLocked(&Device));
+    FnQueueHostConnect(&Device);
+    CHECK(HostEvents == 2 && HostStatus == STATUS_DEVICE_NOT_READY && Confirms == 1 && Kicks == 1);
+  }
+  CHECK(!InvalidHostCall && !LockDepth);
+  return 0;
+}
+
 ULONG TestMain(void)
 {
   Ready = MtkUsbFnReady;
@@ -373,5 +543,6 @@ ULONG TestMain(void)
   Stop = 1;
   FnPump(&Device);
   CHECK(Device.Blocked && !Device.Connected && !Device.Attached && !Device.Clean && Disconnected == 1);
-  return TestInterruptIn();
+  ULONG Result = TestInterruptIn();
+  return Result ? Result : TestHostConnect();
 }

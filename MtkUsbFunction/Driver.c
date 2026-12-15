@@ -6,6 +6,8 @@ static EVT_WDF_DRIVER_DEVICE_ADD FnAdd;
 static EVT_WDF_DEVICE_PREPARE_HARDWARE FnPrepare;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE FnRelease;
 static EVT_WDF_DEVICE_D0_ENTRY FnD0Entry;
+static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED FnD0PostInterrupts;
+static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED FnD0PreInterrupts;
 static EVT_WDF_DEVICE_D0_EXIT FnD0Exit;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL FnUfxIo;
 static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL FnUfxInternalIo;
@@ -249,23 +251,7 @@ static NTSTATUS FnEpAdd(UFXDEVICE Device, const PUSB_ENDPOINT_DESCRIPTOR Descrip
 
 static VOID FnHostConnect(UFXDEVICE Device)
 {
-  FN_DEVICE *D = FnFromUfx(Device);
-  NTSTATUS Status = STATUS_DEVICE_NOT_READY;
-  WdfSpinLockAcquire(D->Lock);
-  if (D->Online && D->Attached && !D->Blocked && D->Pipe[FnControl].Endpoint && FnPeerReadyLocked(D)) {
-    if (D->Connected) Status = STATUS_SUCCESS;
-    else {
-      MTK_MUSB_FUNCTION_RESULT Result = MtkMusbFunctionConnect(&D->Core, MtkMusbFunctionConnectReady);
-      Status = FnCoreStatus(Result);
-      if (NT_SUCCESS(Status)) {
-        D->Connected = TRUE;
-        D->Peer.Rearm(D->Peer.Header.Context, D->Lease.Token);
-      } else if (Result == MtkMusbFunctionIoError) FnFailLocked(D);
-    }
-  }
-  WdfSpinLockRelease(D->Lock);
-  UfxDeviceEventComplete(Device, Status);
-  FnKick(D);
+  FnQueueHostConnect(FnFromUfx(Device));
 }
 
 static VOID FnHostDisconnect(UFXDEVICE Device)
@@ -347,20 +333,24 @@ static NTSTATUS FnPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Trans
 {
   FN_DEVICE *D = FnDeviceContext(Device);
   NTSTATUS Status;
-  UNREFERENCED_PARAMETER(Raw);
-  UNREFERENCED_PARAMETER(Translated);
   RtlZeroMemory(&D->Peer, sizeof(D->Peer));
   Status = WdfFdoQueryForInterface(Device, &GUID_MTK_USB_FUNCTION_PEER_V1, &D->Peer.Header,
                                   sizeof(D->Peer), MTK_USB_FUNCTION_PEER_VERSION, NULL);
   if (!NT_SUCCESS(Status)) return Status;
   if (D->Peer.Header.Size < sizeof(D->Peer) || D->Peer.Header.Version != MTK_USB_FUNCTION_PEER_VERSION ||
       !D->Peer.Header.InterfaceReference || !D->Peer.Header.InterfaceDereference ||
-      !D->Peer.Acquire || !D->Peer.Ready || !D->Peer.Rearm || !D->Peer.Release) {
+      !D->Peer.Acquire || !D->Peer.Ready || !D->Peer.Release || !D->Peer.ReadL1 || !D->Peer.WriteL1 ||
+      !D->Peer.ConfirmAttach) {
     if (D->Peer.Header.InterfaceDereference) D->Peer.Header.InterfaceDereference(D->Peer.Header.Context);
     RtlZeroMemory(&D->Peer, sizeof(D->Peer));
     return STATUS_NOINTERFACE;
   }
-  return STATUS_SUCCESS;
+  Status = FnPrepareInterrupt(D, Raw, Translated);
+  if (!NT_SUCCESS(Status)) {
+    D->Peer.Header.InterfaceDereference(D->Peer.Header.Context);
+    RtlZeroMemory(&D->Peer, sizeof(D->Peer));
+  }
+  return Status;
 }
 
 static NTSTATUS FnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
@@ -387,12 +377,19 @@ static NTSTATUS FnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
   D->Clean = TRUE;
   D->Blocked = FALSE;
   WdfSpinLockRelease(D->Lock);
-  if (!D->HardwareReady) {
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS FnD0PostInterrupts(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
+{
+  FN_DEVICE *D = FnDeviceContext(Device);
+  UNREFERENCED_PARAMETER(Previous);
+  if (!D->HardwareReady && FnInterruptUsable(D)) {
     D->HardwareReady = TRUE;
     UfxDeviceNotifyHardwareReady(D->Ufx);
   }
   WdfSpinLockAcquire(D->Lock);
-  BOOLEAN Attached = FnPeerReadyLocked(D);
+  BOOLEAN Attached = D->Online && FnPeerReadyLocked(D) && FnInterruptUsable(D);
   D->Attached = Attached;
   WdfSpinLockRelease(D->Lock);
   if (Attached) UfxDeviceNotifyAttach(D->Ufx);
@@ -407,16 +404,44 @@ static NTSTATUS FnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS FnD0PreInterrupts(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
+{
+  FN_DEVICE *D = FnDeviceContext(Device);
+  UNREFERENCED_PARAMETER(Target);
+  WdfSpinLockAcquire(D->Lock);
+  D->Online = FALSE;
+  FnMaskInterruptLocked(D, TRUE);
+  WdfSpinLockRelease(D->Lock);
+  return STATUS_SUCCESS;
+}
+
 static VOID FnShutdown(FN_DEVICE *D)
 {
   FN_COMPLETIONS Done = {0};
   ULONGLONG Token;
-  BOOLEAN Clean, Detach;
+  BOOLEAN Clean, Detach, Disable, CompleteConnect;
+  WdfSpinLockAcquire(D->Lock);
+  D->Online = FALSE;
+  D->PublishingAttach = FALSE;
+  CompleteConnect = FnTakeHostConnectLocked(D);
+  FnMaskInterruptLocked(D, TRUE);
+  Disable = InterlockedCompareExchange(&D->IrqEnabled, 0, 0) != 0;
+  WdfSpinLockRelease(D->Lock);
+
+  /* Normal D0Exit follows EvtInterruptDisable. Post-interrupt D0 entry
+   * failure can reach shutdown while the framework interrupt is enabled. */
+  if (Disable) (VOID)WdfInterruptDisable(D->Irq);
+  (VOID)WdfDpcCancel(D->IrqDpc, TRUE);
+
+  if (CompleteConnect) UfxDeviceEventComplete(D->Ufx, STATUS_DEVICE_NOT_READY);
+  /* ConfirmAttach can still be returning on the worker. Keep the provider
+   * and its token valid until the call (and any worker completion) drains. */
+  WdfWorkItemFlush(D->Work);
+
   WdfSpinLockAcquire(D->Lock);
   Token = D->Lease.Token;
-  D->Online = FALSE;
   (VOID)FnPullDownLocked(D);
-  Clean = D->Clean;
+  Clean = D->Clean && !InterlockedCompareExchange(&D->IrqFault, 0, 0);
   RtlZeroMemory(&D->Lease, sizeof(D->Lease));
   Detach = D->Attached || D->ReportDetach;
   D->Attached = FALSE;
@@ -446,6 +471,10 @@ static NTSTATUS FnRelease(WDFDEVICE Device, WDFCMRESLIST Translated)
   FN_DEVICE *D = FnDeviceContext(Device);
   UNREFERENCED_PARAMETER(Translated);
   FnShutdown(D);
+  if (D->Irq) {
+    WdfObjectDelete(D->Irq);
+    D->Irq = NULL;
+  }
   if (D->Peer.Header.InterfaceDereference) D->Peer.Header.InterfaceDereference(D->Peer.Header.Context);
   RtlZeroMemory(&D->Peer, sizeof(D->Peer));
   return STATUS_SUCCESS;
@@ -459,6 +488,7 @@ static NTSTATUS FnAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
   WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
   WDF_IO_QUEUE_CONFIG Queue;
   WDF_WORKITEM_CONFIG Work;
+  WDF_DPC_CONFIG Dpc;
   UFX_DEVICE_CALLBACKS Callbacks;
   UFX_DEVICE_CAPABILITIES Caps;
   NTSTATUS Status;
@@ -467,6 +497,8 @@ static NTSTATUS FnAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
   Pnp.EvtDevicePrepareHardware = FnPrepare;
   Pnp.EvtDeviceReleaseHardware = FnRelease;
   Pnp.EvtDeviceD0Entry = FnD0Entry;
+  Pnp.EvtDeviceD0EntryPostInterruptsEnabled = FnD0PostInterrupts;
+  Pnp.EvtDeviceD0ExitPreInterruptsDisabled = FnD0PreInterrupts;
   Pnp.EvtDeviceD0Exit = FnD0Exit;
   WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Pnp);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, FN_DEVICE);
@@ -484,6 +516,10 @@ static NTSTATUS FnAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
   WDF_WORKITEM_CONFIG_INIT(&Work, FnWork);
   Work.AutomaticSerialization = FALSE;
   Status = WdfWorkItemCreate(&Work, &Child, &D->Work);
+  if (!NT_SUCCESS(Status)) return Status;
+  WDF_DPC_CONFIG_INIT(&Dpc, FnInterruptDpc);
+  Dpc.AutomaticSerialization = FALSE;
+  Status = WdfDpcCreate(&Dpc, &Child, &D->IrqDpc);
   if (!NT_SUCCESS(Status)) return Status;
 
   UFX_DEVICE_CALLBACKS_INIT(&Callbacks);

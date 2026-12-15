@@ -1,0 +1,47 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Render only for the full-Windows URS ACPI profile.
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGuid={36fc9e60-c465-11cf-8056-444553540000}
+Provider=%Provider%
+DriverVer=12/16/2026,0.1.0.0
+CatalogFile=MtkUsbRole.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+%Description%=Install,ACPI\HANA67B3
+
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+MtkUsbRole.sys=1
+[DriverCopy]
+MtkUsbRole.sys
+[Install.NT]
+CopyFiles=DriverCopy
+
+[Install.NT.Services]
+AddService=MtkUsbRole,0x00000002,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\MtkUsbRole.sys
+LoadOrderGroup=Base
+Dependencies=urscx01000
+
+[Install.NT.Wdf]
+KmdfService=MtkUsbRole,Wdf
+[Wdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="MT6789 Port Project"
+Description="MediaTek MT6789 USB role controller"
+Disk="MT6789 ARM64 USB role controller driver"

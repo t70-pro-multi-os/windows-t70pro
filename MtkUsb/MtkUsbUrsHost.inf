@@ -1,0 +1,40 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGuid={36fc9e60-c465-11cf-8056-444553540000}
+Provider=%Provider%
+DriverVer=12/16/2026,0.3.14.8
+CatalogFile=MtkUsbUrsHost.cat
+PnpLockdown=1
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...22621
+[Models.NTarm64.10.0...22621]
+%Description%=Install,URS\HANA67B3&HOST
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+MtkUsb.sys=1
+[Install.NT]
+CopyFiles=DriverCopy
+[DriverCopy]
+MtkUsb.sys
+[Install.NT.Services]
+AddService=MtkUsbUrsHost,0x00000002,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\MtkUsb.sys
+Dependencies=ucx01000
+[Install.NT.Wdf]
+KmdfService=MtkUsbUrsHost,Wdf
+[Wdf]
+KmdfLibraryVersion=1.33
+[Strings]
+Provider="MT6789 Port Project"
+Description="MediaTek MT6789 USB 2.0 URS host controller"
+Disk="MT6789 ARM64 USB controller driver"

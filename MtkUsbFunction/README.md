@@ -2,16 +2,17 @@
 
 The KMDF driver is a UFX 1.1 client for EP0, the EP1 bulk IN/OUT pair,
 and EP2 interrupt IN. It links the MUSB FunctionCore for PIO transfers
-and endpoint halt. The role child needs the V1 interface in Peer.h
+and endpoint halt. The role child requests the V2 Peer.h interface
 from the board owner before D0.
 
 The board owner must lease sole function-mode access, drain the prior
 owner/DMA/QMU, retain the MMIO mapping and clocks through release, and
 qualify the direct mux, sink/UFP, external VBUS, boost off, and data-line
 release. Ready returns the provider's current evidence at DISPATCH_LEVEL.
-The provider masks/dispatches the PIO L1 interrupt and rearms it on request.
-It isolates the route before handing the controller to a new owner if
-pull-up removal or teardown could not be verified.
+The function child owns GSIV160 and masks the PIO L1 groups until its
+worker drains the TX, RX and common interrupts. The worker repeats the
+connector and BAT0 check before requesting the pull-up. The provider
+serializes the SOFTCONN write with lease revocation.
 
 EP0 status and IN transfers retire on the core's bus events. The bulk
 queues use the USBFN transfer MDL and move at most one packet per pipe per

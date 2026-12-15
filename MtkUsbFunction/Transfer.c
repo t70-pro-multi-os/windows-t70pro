@@ -69,8 +69,11 @@ VOID FnClearControlLocked(FN_DEVICE *D)
 NTSTATUS FnPullDownLocked(FN_DEVICE *D)
 {
   NTSTATUS Status = STATUS_SUCCESS;
+  D->HostConnectToken = 0; /* Invalidate a connect confirmation in flight. */
+  FnMaskInterruptLocked(D, FALSE);
   if (D->Lease.Token)
     Status = FnCoreStatus(MtkMusbFunctionDisconnect(&D->Core));
+  if (D->IrqFault && NT_SUCCESS(Status)) Status = STATUS_IO_DEVICE_ERROR;
   if (!NT_SUCCESS(Status)) D->Clean = FALSE;
   D->Connected = FALSE;
   D->Configured = FALSE;
@@ -461,6 +464,65 @@ static VOID FnReportSetup(FN_DEVICE *D, const MTK_MUSB_FUNCTION_EVENTS *E)
   }
 }
 
+VOID FnQueueHostConnect(FN_DEVICE *D)
+{
+  WdfSpinLockAcquire(D->Lock);
+  if (D->HostConnectPending) {
+    WdfSpinLockRelease(D->Lock);
+    return;
+  }
+  if (D->Online) {
+    D->HostConnectPending = TRUE;
+    D->HostConnectToken = D->Lease.Token;
+    FnKick(D);
+    WdfSpinLockRelease(D->Lock);
+    return;
+  }
+  WdfSpinLockRelease(D->Lock);
+  UfxDeviceEventComplete(D->Ufx, STATUS_DEVICE_NOT_READY);
+}
+
+BOOLEAN FnTakeHostConnectLocked(FN_DEVICE *D)
+{
+  BOOLEAN Pending = D->HostConnectPending;
+  D->HostConnectPending = FALSE;
+  D->HostConnectToken = 0;
+  return Pending;
+}
+
+static BOOLEAN FnCanHostConnectLocked(FN_DEVICE *D, ULONGLONG Token)
+{
+  return Token && Token == D->HostConnectToken && Token == D->Lease.Token &&
+         D->Online && D->Attached && !D->Blocked && D->Pipe[FnControl].Endpoint &&
+         FnInterruptUsable(D) && FnPeerReadyLocked(D);
+}
+
+/* Called by the passive worker with the transfer lock held and returns with
+ * it held. Shutdown closes the gate and waits for the provider call to drain. */
+static NTSTATUS FnConnectLocked(FN_DEVICE *D)
+{
+  ULONGLONG Token = D->HostConnectToken;
+  if (!FnCanHostConnectLocked(D, Token)) return STATUS_DEVICE_NOT_READY;
+  if (D->Connected) return STATUS_SUCCESS;
+
+  WdfSpinLockRelease(D->Lock);
+  NTSTATUS Status = D->Peer.ConfirmAttach(D->Peer.Header.Context, Token);
+  WdfSpinLockAcquire(D->Lock);
+
+  if (!FnCanHostConnectLocked(D, Token)) return STATUS_DEVICE_NOT_READY;
+  if (Status != STATUS_SUCCESS) return NT_SUCCESS(Status) ? STATUS_DEVICE_NOT_READY : Status;
+
+  MTK_MUSB_FUNCTION_RESULT Result = MtkMusbFunctionConnect(&D->Core, MtkMusbFunctionConnectReady);
+  if (Result == MtkMusbFunctionOk) {
+    D->Connected = TRUE;
+    if (!FnArmInterruptLocked(D, InterlockedCompareExchange(&D->IrqEpoch, 0, 0))) {
+      FnFailLocked(D);
+      return STATUS_IO_DEVICE_ERROR;
+    }
+  } else if (Result == MtkMusbFunctionIoError) FnFailLocked(D);
+  return FnCoreStatus(Result);
+}
+
 static VOID FnPump(FN_DEVICE *D)
 {
   FN_COMPLETIONS Done = {0};
@@ -471,7 +533,17 @@ static VOID FnPump(FN_DEVICE *D)
     WdfSpinLockRelease(D->Lock);
     return;
   }
-  if (D->Online && D->Attached && !FnPeerReadyLocked(D)) FnFailLocked(D);
+  if (D->HostConnectPending) {
+    NTSTATUS Status = FnConnectLocked(D);
+    if (FnTakeHostConnectLocked(D)) {
+      WdfSpinLockRelease(D->Lock);
+      UfxDeviceEventComplete(D->Ufx, Status);
+      WdfSpinLockAcquire(D->Lock);
+    }
+  }
+  LONG Epoch = InterlockedCompareExchange(&D->IrqEpoch, 0, 0);
+  if (D->Online && !D->Blocked && (D->IrqFault || (D->Attached && !FnPeerReadyLocked(D))))
+    FnFailLocked(D);
   if (D->Online && D->Connected && !D->Blocked) {
     MTK_MUSB_FUNCTION_RESULT R = MtkMusbFunctionService(&D->Core, true, &E);
     if (R != MtkMusbFunctionOk || (E.Flags & MtkMusbFunctionEventDetach)) {
@@ -486,7 +558,8 @@ static VOID FnPump(FN_DEVICE *D)
           if (D->InterruptPacket) FnDrivePipeLocked(D, FnInterruptIn, &Done);
         }
       }
-      if (!D->Blocked) D->Peer.Rearm(D->Peer.Header.Context, D->Lease.Token);
+      if (!D->Blocked && (!FnPeerReadyLocked(D) || !FnArmInterruptLocked(D, Epoch)))
+        FnFailLocked(D);
     }
   }
   if (D->Blocked) FnRetireAllLocked(D, STATUS_DEVICE_NOT_CONNECTED, &Done);
