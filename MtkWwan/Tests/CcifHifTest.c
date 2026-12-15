@@ -223,12 +223,61 @@ static void Sram(void) {
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 420, 1) == MtkCcifHifOk);
 }
 
+static void CoolingPath(void) {
+  MTK_MD_COOLING Cooling = {0};
+  memset(&ApBlock, 0, sizeof(ApBlock));
+  CHECK(MtkCcifHifInitialize(&Hif, NormalMemory, NORMAL_BYTES, ExceptionMemory, EXCEPTION_BYTES) == MtkCcifHifOk);
+  CHECK(MtkCcifThermalUpdate(&Hif, &Ap, &Cooling, 0) == MtkCcifHifOk && !Hif.TxPackets);
+  CHECK(MtkCcifThermalUpdate(&Hif, &Ap, &Cooling, 101) == MtkCcifHifInvalid && !Hif.TxPackets);
+  Hif.UseException = 1;
+  CHECK(MtkCcifThermalUpdate(&Hif, &Ap, &Cooling, 100) == MtkCcifHifInvalid && !Hif.TxPackets);
+  Hif.UseException = 0;
+  const uint8_t *Tx = Hif.Normal.View[0].Shared->Buffer + 80 * 1024;
+  for (unsigned Reduction = 1; Reduction <= 100; ++Reduction) {
+    unsigned Old = Cooling.SentState;
+    unsigned Count = Hif.TxPackets;
+    ApBlock.Regs[1] = 0;
+    CHECK(MtkCcifThermalUpdate(&Hif, &Ap, &Cooling, Reduction) == MtkCcifHifOk);
+    CHECK(Cooling.SentState >= Old && Cooling.SentState <= 7);
+    if (Cooling.SentState == Old) {
+      CHECK(Count == Hif.TxPackets);
+      continue;
+    }
+    const uint8_t *P = Tx + Count * 32;
+    CHECK(Hif.TxPackets == Count + 1 && ApBlock.LastChannel == 0);
+    CHECK(Le32(P) == MTK_CCIF_PACKET_HEADER && Le32(P + 4) == 16);
+    CHECK(Le32(P + 8) == 0xffffffffU && Le32(P + 12) == 0x112);
+    CHECK(Le32(P + 16) == (0x80000003U | (Count << 16)));
+    CHECK(Le32(P + 20) == (3U | (Count << 16)));
+    CHECK(Le32(P + 24) == MTK_CCIF_PACKET_FOOTER);
+  }
+  CHECK(Cooling.SentState == 7 && Hif.TxPackets == 7 && Hif.TxSequence[3] == 7);
+  /* Once the packet reached the ring, retry only the failed notification. */
+  ApBlock.Fail = 1;
+  CHECK(MtkCcifThermalUpdate(&Hif, &Ap, &Cooling, 0) == MtkCcifHifIoError);
+  CHECK(!Cooling.SentState && Cooling.NotifyPending && Hif.TxPackets == 8);
+  CHECK(Le32(Tx + 7 * 32 + 20) == 0x103U);
+  CHECK(MtkCcifThermalUpdate(&Hif, &Ap, &Cooling, 0) == MtkCcifHifIoError && Hif.TxPackets == 8);
+  ApBlock.Fail = 0;
+  ApBlock.Regs[1] = 0;
+  CHECK(MtkCcifThermalUpdate(&Hif, &Ap, &Cooling, 0) == MtkCcifHifOk);
+  CHECK(!Cooling.NotifyPending && Hif.TxPackets == 8 && ApBlock.Regs[1] == 1U);
+  /* No free frame, no state change. The latest request can replace it. */
+  Hif.Normal.View[0].Shared->Transmit.Read = Hif.Normal.View[0].Shared->Transmit.Write + 4;
+  CHECK(MtkCcifThermalUpdate(&Hif, &Ap, &Cooling, 100) == MtkCcifHifFull);
+  CHECK(!Cooling.SentState && Hif.TxPackets == 8);
+  Hif.Normal.View[0].Shared->Transmit.Read = Hif.Normal.View[0].Shared->Transmit.Write;
+  CHECK(MtkCcifThermalUpdate(&Hif, &Ap, &Cooling, 1) == MtkCcifHifOk);
+  CHECK(Cooling.SentState == 1 && Hif.TxPackets == 9 && !Cooling.NotifyPending);
+}
+
 int main(void) {
   Layout();
   SendPath();
   ReceivePath();
   ResetAndException();
   Sram();
+  CoolingPath();
   printf("CcifHifTest: %u checks, %u failures\n", Checks, Failures);
   return Failures ? 1 : 0;
 }

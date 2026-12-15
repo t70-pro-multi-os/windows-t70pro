@@ -39,10 +39,38 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def test_cooling(path):
+    import pefile
+    from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
+    from unicorn.arm64_const import UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_X0
+
+    pe = pefile.PE(str(path), fast_load=True)
+    assert pe.FILE_HEADER.Machine == 0xaa64
+    assert not pe.OPTIONAL_HEADER.DATA_DIRECTORY[1].VirtualAddress
+    base = pe.OPTIONAL_HEADER.ImageBase
+    runner = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    runner.mem_map(base, (pe.OPTIONAL_HEADER.SizeOfImage + 4095) & ~4095)
+    runner.mem_write(base, pe.get_memory_mapped_image())
+    stack, stop = 0x70000000, 0x60000000
+    runner.mem_map(stack, 65536)
+    runner.mem_map(stop, 4096)
+    runner.reg_write(UC_ARM64_REG_SP, stack + 65536 - 16)
+    runner.reg_write(UC_ARM64_REG_LR, stop)
+    runner.emu_start(base + pe.OPTIONAL_HEADER.AddressOfEntryPoint, stop,
+                     timeout=10000000, count=50000000)
+    assert runner.reg_read(UC_ARM64_REG_PC) == stop
+    line = runner.reg_read(UC_ARM64_REG_X0)
+    assert line == 0, f"MdmCoolingTest.c:{line}"
+    print("ARM64 modem cooling callback and CCIF queue tests passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True, help="new output directory")
-    out = parser.parse_args().output_dir.expanduser().resolve()
+    parser.add_argument("--test-cooling", action="store_true",
+                        help="execute modem cooling callbacks in ARM64 emulation before packaging")
+    args = parser.parse_args()
+    out = args.output_dir.expanduser().resolve()
     if out.exists():
         parser.error("output directory must not already exist")
     includes = [KM_INCLUDE, WDK / f"Include/{VERSION}/shared", SDK / f"Include/{VERSION}/shared",
@@ -61,6 +89,8 @@ def main():
     inputs = [*sources, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
               *[PLATFORM / "Library" / f"Mtk{name}.h" for name in
                 ("MdPrm", "CcciMemoryHandoff", "CcciRuntimeHandoff")], inf, Path(__file__).resolve(), *libs]
+    if args.test_cooling:
+        inputs.append(PORT / "Tests/MdmCoolingTest.c")
     hashes = {str(path.relative_to(ROOT)): sha(path) for path in inputs}
     with tempfile.TemporaryDirectory(prefix="mtk-mdm-") as temporary:
         work = Path(temporary)
@@ -84,6 +114,18 @@ def main():
             run(*flags, "/Tc" + str(source), "/Fo" + str(obj))
             objects.append(obj)
 
+        if args.test_cooling:
+            test = work / "MdmCoolingTest.exe"
+            test_objects = []
+            for path in [PORT / "Tests/MdmCoolingTest.c", PORT / "CcifHif.c",
+                         PORT / "CcciRing.c", PORT / "CcciCcifCore.c"]:
+                obj = work / ("test-" + path.stem + ".obj")
+                run(*flags, "/GS-", "/Gw", "/Tc" + str(path), "/Fo" + str(obj))
+                test_objects.append(obj)
+            run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
+                "/entry:TestMain", "/opt:ref", "/out:" + str(test), *test_objects, KM/"libcntpr.lib")
+            test_cooling(test)
+
         package = work / "package"
         package.mkdir()
         image = package / "MtkMdm.sys"
@@ -100,7 +142,7 @@ def main():
             raise ValueError("Missing PE fields or imports " + ", ".join(missing))
         symbols = linkmap.read_text()
         for name in ("MbbDriverGlobals", "NetDriverGlobals", "MbimCoreAtReceive",
-                     "MtkCcifHifWriteHandshake2", "MtkDpmaifV1ServiceInterrupt"):
+                     "MtkCcifHifWriteHandshake2", "MtkCcifThermalUpdate", "MtkDpmaifV1ServiceInterrupt"):
             if name not in symbols:
                 raise ValueError(f"Missing runtime path in PE link map: {name}")
         if hashes != {str(path.relative_to(ROOT)): sha(path) for path in inputs}:
@@ -109,6 +151,9 @@ def main():
         version = {"hardware_id": r"ACPI\HANA67B8", "signed": False,
                    "frameworks": {"KMDF": "1.33", "MBBCx": MBBCX, "NetAdapterCx": NETCX},
                    "inputs": hashes, "output": {path.name: sha(path) for path in package.iterdir()}}
+        if args.test_cooling:
+            version["thermal_test"] = {"status": "pass", "scope": "ARM64 callbacks, simulated CCIF",
+                                       "sha256": sha(test)}
         (package / "verification.json").write_text(json.dumps(version, indent=2) + "\n")
         shutil.copytree(package, out)
     print(f"MtkMdm ARM64 MBBCx driver linked: {out}")

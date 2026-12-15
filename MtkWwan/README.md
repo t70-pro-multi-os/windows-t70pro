@@ -7,7 +7,7 @@ python3 Windows/MtkWwan/build-mdm.py --output-dir /path/to/new/output
 python3 Windows/MtkWwan/test-ring.py
 ```
 
-`MtkMdm` 0.1.5.1 binds to the combined modem device `ACPI\HANA67B8`. Use
+`MtkMdm` 0.1.5.4 binds to the combined modem device `ACPI\HANA67B8`. Use
 the matching UEFI MDM0 SSDT, CCCI runtime handoff and modem PRM, together
 with `MtkSpm` 0.1.2.2. The CCCI transport verifies the reserved LK tag and
 shared-memory ranges before programming the modem. It performs the HS1 and
@@ -21,6 +21,28 @@ The qualification here is the ARM64 package build, ACPI resource comparison,
 and host exercises with synthetic modem traffic. Hardware qualification
 covers cold boot, SIM and carrier registration, data in both directions, and
 restart after a Windows power transition.
+
+## LTE amplifier temperature
+
+The T70 device tree supplies a passive trip at 113500 m°C in ltepa_ntc
+and a single MUTT cooler in md-cooler/pa1. It has no cooling map for
+that zone. The Windows port binds MDM0 to LTPA in the modem SSDT. TPA1
+uses MtkThermal 0.1.5.0 or later to sample AUXADC channel 1 via NTC0.
+The 5 s control period and coefficients follow the existing board policy.
+
+The passive callback records the Windows performance percentage. The
+modem service worker applies it only after the modem is running, using
+the existing queue and sequence numbers. At 100 percent, a prior limit
+is released. At lower percentages the reduction is mapped to the first
+seven throughput limits. The last two stock levels restrict IMS service
+and are excluded. This mapping is a Windows policy choice.
+
+The optional --test-cooling switch on build-mdm.py runs an ARM64 test
+of the callbacks and memory-backed queues. Run the platform test
+Tests/test-modem-cooling.py with the merged DTB, vendor_dlkm directory
+and kernel reference checkout to compare the messages to the stock
+module calculations. Successful enqueue does not demonstrate that the
+physical modem accepted a request or changed its throughput.
 
 ## Legacy NDIS transport and portable cores
 

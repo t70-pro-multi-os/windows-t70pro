@@ -372,6 +372,20 @@ with tempfile.TemporaryDirectory() as tmp:
     report = make_kit.paired_driver_report(src, packages, paired_ids | radio_ids)
     winpe_order = make_kit.winpe_packages(src, packages)
     target_radios = report['windows_target_radio_drivers']
+    assert make_kit.uses_modem_cooling(b'\x08_TZD\x12\x0c\x01\\._SB_MDM0')
+    assert not make_kit.uses_modem_cooling(b'\x08_TZD\x12\x0c\x01\\._SB_GPU0')
+    cooling = {'modem_cooling'}
+    linked = dict(packages, MtkThermal=thermal.name)
+    try:
+        make_kit.paired_driver_report(src, linked, trial_ids | radio_ids, features=cooling)
+        raise AssertionError('accepted MDM0 without modem thermal support')
+    except SystemExit as error:
+        assert 'requires MtkMdm 0.1.5.4' in str(error), error
+    mdm = src / 'MtkMdm' / packages['MtkMdm']
+    original_mdm = mdm.read_bytes()
+    mdm.write_text(original_mdm.decode('utf-16').replace('0.1.5.1', '0.1.5.4'), encoding='utf-16')
+    make_kit.paired_driver_report(src, linked, trial_ids | radio_ids, features=cooling)
+    mdm.write_bytes(original_mdm)
     assert target_radios == [name for name, _, _ in radios]
     assert not set(target_radios) & set(winpe_order)
     manifest = make_kit.driver_versions(src, packages, winpe_order + target_radios).decode('ascii')

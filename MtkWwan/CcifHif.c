@@ -170,6 +170,39 @@ MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap
   return Notify == MtkCcciCcifSuccess ? MtkCcifHifOk : MtkCcifHifIoError;
 }
 
+/* /md-cooler/pa1/mutt-pa1 is the first and only amplifier (index 0).
+ * Stock MD_THROTTLING uses CCCI_SYSTEM_TX, queue zero. Only select the
+ * seven ordinary throughput states. States 8 and 9 restrict IMS service.
+ * An unchanged request must not add packets on every 10-ms poll. */
+MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap,
+                                         MTK_MD_COOLING *Cooling, unsigned Reduction)
+{
+  if (!Hif || !Hif->Ready || Hif->UseException || !Ap || !Cooling || Reduction > 100U)
+    return MtkCcifHifInvalid;
+  if (Cooling->NotifyPending) {
+    MTK_CCCI_CCIF_STATUS Notify = MtkCcciCcifSend(Ap, 0);
+    if (Notify != MtkCcciCcifSuccess && Notify != MtkCcciCcifBusy)
+      return MtkCcifHifIoError;
+    Cooling->NotifyPending = 0;
+  }
+  uint8_t State = (uint8_t)((Reduction * 7U + 99U) / 100U);
+  if (State == Cooling->SentState) return MtkCcifHifOk;
+  uint8_t Packet[16];
+  Store32(Packet, 0xffffffffU);
+  Store32(Packet + 4, 0x112U);
+  Store32(Packet + 8, 3U);
+  Store32(Packet + 12, State ? 3U | ((State - 1U) << 16) : 0x103U);
+  uint32_t Before = Hif->TxPackets;
+  MTK_CCIF_HIF_STATUS Status = MtkCcifHifSend(Hif, Ap, 0, Packet, sizeof(Packet), 0);
+  if (Hif->TxPackets != Before) {
+    /* A failed doorbell follows a successful enqueue. Retry the doorbell
+     * only. A full ring, in contrast, has not consumed the request. */
+    Cooling->SentState = State;
+    Cooling->NotifyPending = Status == MtkCcifHifIoError;
+  }
+  return Status;
+}
+
 static MTK_CCIF_HIF_STATUS CheckSequence(MTK_CCIF_HIF *Hif, MTK_CCIF_PACKET *Packet) {
   uint16_t Previous;
   if (Packet->Channel >= MTK_CCIF_CHANNELS) return MtkCcifHifOk;

@@ -160,6 +160,11 @@ def uses_charger_cooling(dsdt):
     return b'\x08_TZD\x12\x16\x02\\._SB_GPU0\\._SB_BAT0' in dsdt
 
 
+def uses_modem_cooling(ssdt):
+    # The T70MDM SSDT places MDM0 in the LTE PA thermal zone.
+    return b'\x08_TZD\x12\x0c\x01\\._SB_MDM0' in ssdt
+
+
 def paired_firmware(path, gpu_accelerated=False, features=None):
     """Read the ACPI hardware IDs from the exact ARM64 image shipped with Setup."""
     if not path.is_file() or path.stat().st_size != 64 << 20:
@@ -207,6 +212,8 @@ def paired_firmware(path, gpu_accelerated=False, features=None):
         tables[table_id] = hashlib.sha256(data[:size]).hexdigest()
         if features is not None and signature == 'DSDT' and uses_charger_cooling(data[:size]):
             features.add('charger_cooling')
+        if features is not None and table_id == 'T70MDM' and uses_modem_cooling(data[:size]):
+            features.add('modem_cooling')
         if signature in ('DSDT', 'SSDT'):
             # Each project HID is an AML NameOp for _HID with a literal string.
             ids.update(match.decode('ascii') for match in
@@ -261,10 +268,14 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
     revisions = {}
     if 'HANA67AE' in firmware_ids:
         revisions.update(MtkBattery=(0, 1, 5, 4), MtkUsb=(0, 3, 11, 4), MtkGpio=(0, 1, 7, 2))
-    if 'charger_cooling' in features:
+    if {'charger_cooling', 'modem_cooling'}.intersection(features):
         if any(providers.get(hid) != 'MtkThermal' for hid in ('HANA6794', 'HANA679C')):
-            die('SKN0 charger cooling requires MtkThermal for NTC0 and TSKN')
-        revisions.update(MtkBattery=(0, 1, 6, 0), MtkThermal=(0, 1, 5, 0))
+            die('board cooling requires MtkThermal for NTC0 and the thermistors')
+        revisions['MtkThermal'] = (0, 1, 5, 0)
+    if 'charger_cooling' in features:
+        revisions['MtkBattery'] = (0, 1, 6, 0)
+    if 'modem_cooling' in features and providers.get('HANA67B8') != 'MtkMdm':
+        die('LTPA cooling requires MtkMdm for MDM0')
     if 'HANA67C8' in firmware_ids:
         gpu_version = (1, 0, 60, 0) if gpu_accelerated else (1, 0, 59, 0)
         revisions.update(maliwddm=gpu_version, mtkvcu=gpu_version, MtkSpm=(0, 1, 2, 0))
@@ -284,7 +295,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
             ('HANA6796', 'MtkConn', (0, 1, 9, 2)),
             ('HANA6795', 'MtkBtif', (1, 0, 7, 0)),
             ('HANA67B0', 'MtkWlan', (0, 1, 0, 2)),
-            ('HANA67B8', 'MtkMdm', (0, 1, 5, 1)),
+            ('HANA67B8', 'MtkMdm', (0, 1, 5, 4) if 'modem_cooling' in features else (0, 1, 5, 1)),
         )
         for device, name, minimum in radios:
             if providers.get(device) != name:
@@ -432,8 +443,10 @@ def main():
         pairing = paired_driver_report(src, packages, ids, gpu_accelerated=a.gpu_accelerated, features=features)
         if 'charger_cooling' in features:
             pairing['skin_cooling_drivers'] = ['MtkThermal', 'MtkBattery']
-            if 'MtkThermal' not in required:
-                required.append('MtkThermal')
+        if 'modem_cooling' in features:
+            pairing['ltepa_cooling_drivers'] = ['MtkThermal', 'MtkMdm']
+        if features.intersection({'modem_cooling', 'charger_cooling'}) and 'MtkThermal' not in required:
+            required.append('MtkThermal')
         pairing.update(boot_b_sha256=hashlib.sha256(boot).hexdigest(),
                        acpi_tables=tables, windows_setup_drivers=order)
         required.extend(name for name in pairing['windows_target_radio_drivers'] if name not in required)

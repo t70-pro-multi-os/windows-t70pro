@@ -108,6 +108,16 @@ void MtkCcifHifUseException(MTK_CCIF_HIF *Hif, int Exception);
  * error: the packet is already in the ring (md_ccif_send only logs). */
 MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue,
                                    void *Message, uint32_t Bytes, int WaitingForHs2);
+/* Thermal requests are serialized with the other queue-0 producers.
+ * SentState tracks publication to the ring, not firmware acknowledgement. */
+typedef struct {
+  uint8_t SentState;
+  uint8_t NotifyPending;
+} MTK_MD_COOLING;
+
+MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap,
+                                         MTK_MD_COOLING *Cooling, unsigned Reduction);
+
 uint32_t MtkCcifHifWriteRoom(const MTK_CCIF_HIF *Hif, uint32_t Queue);
 /* One packet from a queue's receive ring; consumes it. */
 MTK_CCIF_HIF_STATUS MtkCcifHifReceive(MTK_CCIF_HIF *Hif, uint32_t Queue, void *Buffer,

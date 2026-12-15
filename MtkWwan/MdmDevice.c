@@ -1,34 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#define NDIS630 1
-#include <ntddk.h>
-#include <wdf.h>
-#include <netadaptercx.h>
-#include <net/virtualaddress.h>
-#include <mbbcx.h>
-#include "MdmControl.h"
-#include "MdmData.h"
-#include "MbimCore.h"
-
-#define MDM_POLL_MS 10U
-#define MDM_CONTROL_MTU 4096U
-
-typedef struct {
-    WDFDEVICE Device;
-    WDFWAITLOCK ControlLock;
-    WDFWORKITEM BootWork, ServiceWork;
-    WDFTIMER Timer;
-    WDFINTERRUPT Irqs[4];
-    PDEVICE_OBJECT PowerPdo;
-    MDM_VIEW Views[9];
-    MDM_CONTROL Control;
-    MDM_DATA Data;
-    MBIM_CORE Mbim;
-    KSPIN_LOCK ObjectLock;
-    NETADAPTER Adapters[MDM_MAX_SESSIONS];
-    NETPACKETQUEUE RxQueues[MDM_MAX_SESSIONS], TxQueues[MDM_MAX_SESSIONS];
-    volatile LONG Active, Ready, Removed, Response, SessionMask, LinkChanged;
-    volatile LONG RxArmed[MDM_MAX_SESSIONS], TxArmed[MDM_MAX_SESSIONS];
-} MDM_DEVICE;
+#include "MdmDeviceContext.h"
 
 typedef struct {
     MDM_DEVICE *Device;
@@ -642,7 +613,9 @@ static VOID ServiceWork(WDFWORKITEM Item)
         InterlockedExchange(&D->Ready, 0);
         MbimCoreSetModemState(&D->Mbim, MbimModemFailed, NowMs());
     } else {
-        MbimCoreTick(&D->Mbim, NowMs());
+        ULONGLONG Now = NowMs();
+        MbimCoreTick(&D->Mbim, Now);
+        ServiceCooling(D, Now);
     }
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);
@@ -661,6 +634,8 @@ static NTSTATUS StartDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     InterlockedExchange(&D->Control.Stopping, 0);
     InterlockedExchange(&D->Active, 1);
     WdfWaitLockAcquire(D->ControlLock, NULL);
+    RtlZeroMemory(&D->Cooling, sizeof(D->Cooling));
+    D->CoolingRetryMs = 0;
     MbimCoreSetModemState(&D->Mbim, MbimModemBooting, NowMs());
     WdfWaitLockRelease(D->ControlLock);
     WdfWorkItemEnqueue(D->BootWork);
@@ -803,6 +778,19 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Attr.ExecutionLevel = WdfExecutionLevelDispatch;
     if (NT_SUCCESS(Status))
         Status = WdfTimerCreate(&Timer, &Attr, &D->Timer);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    THERMAL_COOLING_INTERFACE Cooling = {0};
+    WDF_QUERY_INTERFACE_CONFIG Query;
+    Cooling.Size = sizeof(Cooling);
+    Cooling.Version = THERMAL_COOLING_INTERFACE_VERSION;
+    Cooling.Context = D;
+    Cooling.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
+    Cooling.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
+    Cooling.PassiveCooling = MdmPassiveCooling;
+    WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, (PINTERFACE)&Cooling, &GUID_THERMAL_COOLING_INTERFACE, NULL);
+    Status = WdfDeviceAddQueryInterface(Device, &Query);
     if (!NT_SUCCESS(Status))
         return Status;
 
