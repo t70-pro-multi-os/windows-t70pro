@@ -16,9 +16,11 @@ It is not disabled. The root interrupt parent is the GICv3 with four interrupt c
 The stock `vendor_dlkm_a/mtk-btcvsd.ko` (SHA-256
 `95367cbe5b48ee4258159a6862a4432042d3120f2b18f3645432826cc9b960ab`)
 exports the matching OF alias and contains the SCO IRQ handler, TX/RX
-operations, and ASoC component registration. The Windows ISR uses the status
-clear mask from the linked Android common source below; that mask has not been
-binary-matched against the exact MT6789 module. This is an independent path:
+operations, and ASoC component registration. The exact MT6789 ISR performs
+a read-modify-write with the keep mask 0x7E9FFFFF at text offset 0xC90 in
+active service and at offsets 0xE60–0xE80 on the idle/error path. This
+clears control bits 31, 24, 22 and 21. The separate TX underflow bit is
+0x00800000. This is an independent path:
 the stock AFE's `CONNSYS_I2S` DAI is capture-only, and its bidirectional
 `PCM 2` routes are `PCM 2 Playback -> AFE_TO_MD1` and
 `MD1_TO_AFE -> PCM 2 Capture`.
@@ -43,11 +45,12 @@ binding, firmware handshakes, or simultaneous capture/playback.
 The Windows `WCN0` ACPI resource `0x18000000 / 0x100000` already contains
 both SCO MMIO ranges. Do not assign those same addresses to a second
 ACPI resource owner. The WCN0 ACPI owner now carries both WLAN GSIV 441 and the distinct SCO
-GSIV 439, and MtkConn registers a WDF ISR for 439 that acknowledges stock
-status bits while the source remains masked. Streaming still needs coordinated
-CONN lifetime/ownership, stock SRAM/voice-channel transfer, and a verified
-Windows audio endpoint. A literal SCO capability value alone is not proof
-that any of these exists. See the
+GSIV 439. Its WDF ISR services a lease for the encoded CVSD/mSBC sideband
+under CONN ownership, using the 32-bit firmware RX and TX pointers at
+0x18050140 and 0x18050144 and the 64 KiB SRAM at 0x18080000. The provider
+masks GSIV 439 on stream release and stops access before D0 exit or loss
+of the BTIF owner. Live SCO link routing, the PCM codec bridge and Windows
+HFP audio endpoints require follow-up. See the
 [Microsoft BTHX capability contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthxddi/ns-bthxddi-_bthx_capabilities)
 and the
 [MediaTek Linux SCO PCM driver](https://android.googlesource.com/kernel/common/+/68fdd204428bfe38c87390956faf10b560db71a7/sound/soc/mediatek/common/mtk-btcvsd.c)

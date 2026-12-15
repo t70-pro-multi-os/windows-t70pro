@@ -53,6 +53,8 @@ static ULONG ScoStickyBits;
 static BOOLEAN InfraWriteIgnored;
 static KINTERRUPT WlanInterruptObject;
 static MTK_CONN_WLAN_INTERFACE WlanInterface;
+static MTK_CONN_SCO_INTERFACE ScoInterface;
+static unsigned ScoSramReads16, ScoSramReads32, ScoSramWrites16, ScoSramWrites32;
 static unsigned WlanInterruptCreates, WlanMmioReads, WlanMmioWrites;
 static BOOLEAN FailWlanInterruptCreate, WlanConnected;
 #define WLAN_STATUS ((volatile ULONG *)(Aperture + CONN_WLAN_INT_STATUS_OFFSET / sizeof(ULONG)))
@@ -141,6 +143,28 @@ VOID MmUnmapIoSpace(PVOID Address, SIZE_T Bytes)
     ++InfraUnmaps;
 }
 
+static BOOLEAN IsScoSram(const volatile void *Address, SIZE_T Width)
+{
+    uintptr_t Offset = (uintptr_t)Address - (uintptr_t)Aperture;
+    return Offset >= CONN_SCO_SRAM_START && Offset <= CONN_SCO_SRAM_END - Width;
+}
+
+USHORT READ_REGISTER_USHORT(volatile USHORT *Address)
+{
+    assert(RaisedIrql > DISPATCH_LEVEL && IsScoSram(Address, sizeof(*Address)));
+    ScoSramReads16++;
+    USHORT Value;
+    memcpy(&Value, (const void *)Address, sizeof(Value));
+    return Value;
+}
+
+VOID WRITE_REGISTER_USHORT(volatile USHORT *Address, USHORT Value)
+{
+    assert(RaisedIrql > DISPATCH_LEVEL && IsScoSram(Address, sizeof(*Address)));
+    ScoSramWrites16++;
+    memcpy((void *)Address, &Value, sizeof(Value));
+}
+
 ULONG READ_REGISTER_ULONG(volatile ULONG *Address)
 {
     if (Address == WLAN_STATUS) {
@@ -153,7 +177,13 @@ ULONG READ_REGISTER_ULONG(volatile ULONG *Address)
         InfraReads++;
         return *Address;
     }
-    assert(Address == (volatile ULONG *)(Aperture + CONN_SCO_CONTROL_OFFSET / sizeof(ULONG)));
+    if (IsScoSram(Address, sizeof(*Address))) {
+        assert(RaisedIrql > DISPATCH_LEVEL);
+        ScoSramReads32++;
+        return *Address;
+    }
+    assert(Address >= (volatile ULONG *)(Aperture + CONN_SCO_REGISTER_FIRST / sizeof(ULONG)) &&
+           Address <= (volatile ULONG *)(Aperture + CONN_SCO_CONTROL_OFFSET / sizeof(ULONG)));
     ScoMmioReads++;
     return *Address;
 }
@@ -175,6 +205,12 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *Address, ULONG Value)
     if (Address == (volatile ULONG *)(Aperture + CONN_BGF_WAKE_ACK_OFFSET / sizeof(ULONG))) {
         assert(RaisedIrql > DISPATCH_LEVEL && Value == 1);
         WakeMmioWrites++;
+        *Address = Value;
+        return;
+    }
+    if (IsScoSram(Address, sizeof(*Address))) {
+        assert(RaisedIrql > DISPATCH_LEVEL);
+        ScoSramWrites32++;
         *Address = Value;
         return;
     }
@@ -373,6 +409,13 @@ NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE Device, WDF_QUERY_INTERFACE_CONFIG
         assert(GetAdie && Query->Interface->Size == sizeof(WlanInterface) &&
                Query->Interface->Version == MTK_CONN_WLAN_INTERFACE_VERSION);
         memcpy(&WlanInterface, Query->Interface, sizeof(WlanInterface));
+        return STATUS_SUCCESS;
+    }
+    if (!memcmp(Query->InterfaceType, &GUID_MTK_CONN_SCO_INTERFACE_V1, sizeof(GUID))) {
+        assert(WlanInterface.Acquire && Query->Interface->Size == sizeof(ScoInterface) &&
+               Query->Interface->Version == MTK_CONN_SCO_INTERFACE_VERSION);
+        memcpy(&ScoInterface, Query->Interface, sizeof(ScoInterface));
+        assert(ScoInterface.Acquire && ScoInterface.QueueTx && ScoInterface.ReadRx && ScoInterface.Release);
         return STATUS_SUCCESS;
     }
     assert(BtifV1Registered && !BtifInterface.ClaimSession);
@@ -999,7 +1042,9 @@ static NTSTATUS Enter(VOID)
 
 static NTSTATUS Exit(VOID)
 {
-    // KMDF disconnects the SCO interrupt before D0Exit.
+    // KMDF calls the pre-interrupt callback before disconnecting any IRQ.
+    NTSTATUS Status = PowerCallbacks.EvtDeviceD0ExitPreInterruptsDisabled(&DeviceState[0], WdfPowerDeviceD3);
+    if (Status != STATUS_SUCCESS) return Status;
     return PowerCallbacks.EvtDeviceD0Exit(&DeviceState[0], WdfPowerDeviceD3);
 }
 
@@ -1543,6 +1588,110 @@ static void TestStartAttempt(void)
     StartStop();
 }
 
+static BOOLEAN FireScoInterrupt(VOID)
+{
+    assert(RaisedIrql == PASSIVE_LEVEL);
+    RaisedIrql = DISPATCH_LEVEL + 1;
+    BOOLEAN Claimed = ScoInterruptConfig.EvtInterruptIsr(ScoInterruptHandle, 0);
+    RaisedIrql = PASSIVE_LEVEL;
+    return Claimed;
+}
+
+static VOID CheckScoStreamInterface(VOID)
+{
+    const ULONG RxOffset = 0x0120U, TxOffset = 0x0420U;
+    UCHAR *Sram = (UCHAR *)Aperture + CONN_SCO_SRAM_START;
+    volatile ULONG *Pointers = (volatile ULONG *)((UCHAR *)Aperture + CONN_SCO_REGISTER_FIRST);
+    volatile ULONG *Control = (volatile ULONG *)((UCHAR *)Aperture + CONN_SCO_CONTROL_OFFSET);
+    UCHAR Tx[3 * MTK_SCO_TX_BYTES];
+    MTK_SCO_RX_BLOCK Rx[6];
+    ULONG Count = 8;
+    ULONGLONG Token, Next, Btif;
+    for (ULONG Index = 0; Index < sizeof(Tx); Index++) Tx[Index] = (UCHAR)(Index + 1);
+
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
+    PVOID Device = ScoInterface.Header.Context;
+    ScoInterface.Header.InterfaceReference(Device);
+    assert(ScoInterface.Acquire(Device, MTK_SCO_RX | MTK_SCO_TX, MTK_SCO_CVSD, &Token) ==
+           STATUS_DEVICE_NOT_READY && !Token);
+    assert(BtifInterface.Acquire(BtifInterface.Header.Context, &Btif) == STATUS_SUCCESS && Btif);
+
+    InfraScoMask = MTK_CONN_SCO_IRQ_MASK | 0x400U;
+    *Control = CONN_SCO_CONTROL_INTERRUPT;
+    InfraWriteIgnored = TRUE;
+    assert(ScoInterface.Acquire(Device, MTK_SCO_RX | MTK_SCO_TX, MTK_SCO_CVSD, &Token) ==
+           STATUS_IO_DEVICE_ERROR && !Token && !DeviceState[0].ScoToken);
+    InfraWriteIgnored = FALSE;
+    *Control = CONN_SCO_CONTROL_INTERRUPT;
+    assert(ScoInterface.Acquire(Device, MTK_SCO_RX | MTK_SCO_TX, MTK_SCO_CVSD, &Token) ==
+           STATUS_SUCCESS && Token && InfraScoMask == 0x400U && !(*Control & CONN_SCO_CONTROL_INTERRUPT));
+    assert(ScoInterface.Acquire(Device, MTK_SCO_TX, MTK_SCO_CVSD, &Next) == STATUS_DEVICE_BUSY && !Next);
+    assert(!FireScoInterrupt() && DeviceState[0].ScoToken == Token && InfraScoMask == 0x400U);
+
+    Pointers[0] = 0x18080000U | RxOffset;
+    Pointers[1] = 0x18080000U | TxOffset;
+    memset(Sram + RxOffset, 0x55, sizeof(Tx));
+    memset(Sram + TxOffset, 0, sizeof(Tx));
+    assert(ScoInterface.QueueTx(Device, Token, Tx, 3) == STATUS_SUCCESS);
+    *Control = CONN_SCO_CONTROL_INTERRUPT | (1U << 25) | (1U << 18) | 7U; // 3 contiguous 60-byte slots.
+    unsigned PriorWrites = ScoSramWrites32;
+    assert(FireScoInterrupt() && !(*Control & (CONN_SCO_CONTROL_INTERRUPT | CONN_SCO_CONTROL_TX_UNDERFLOW)));
+    assert(InfraScoMask == 0x400U && ScoSramWrites32 == PriorWrites + sizeof(Tx)/4);
+    assert(!memcmp(Sram + TxOffset, Tx, sizeof(Tx)));
+    // The initial IRQ can contain a stale packet left by the firmware.
+    assert(ScoInterface.ReadRx(Device, Token, Rx, RTL_NUMBER_OF(Rx), &Count) == STATUS_SUCCESS && !Count);
+
+    memset(Sram + RxOffset, 0xcc, 6 * 32);
+    memset(Sram + TxOffset, 0xa5, 6 * 32);
+    for (ULONG Slot = 0; Slot < 6; Slot++) memset(Sram + RxOffset + Slot * 32, (int)(Slot + 0x31), 30);
+    assert(ScoInterface.QueueTx(Device, Token, Tx, 3) == STATUS_SUCCESS);
+    *Control = CONN_SCO_CONTROL_INTERRUPT | (1U << 25) | 0x00600015U; // 6 padded 30-byte slots.
+    PriorWrites = ScoSramWrites16;
+    unsigned PriorReads = ScoSramReads16;
+    assert(FireScoInterrupt() && InfraScoMask == 0x400U);
+    assert(!(*Control & CONN_SCO_CONTROL_CLEAR_MASK));
+    assert(ScoSramReads16 == PriorReads + 90 && ScoSramWrites16 == PriorWrites + 90);
+    for (ULONG Slot = 0; Slot < 6; Slot++) {
+        assert(!memcmp(Sram + TxOffset + Slot * 32, Tx + Slot * 30, 30));
+        assert(Sram[TxOffset + Slot * 32 + 30] == 0xa5 && Sram[TxOffset + Slot * 32 + 31] == 0xa5);
+    }
+    assert(ScoInterface.ReadRx(Device, Token, Rx, RTL_NUMBER_OF(Rx), &Count) == STATUS_SUCCESS && Count == 6);
+    for (ULONG Slot = 0; Slot < Count; Slot++) {
+        assert(Rx[Slot].Data[0] == Slot + 0x31 && Rx[Slot].Data[29] == Slot + 0x31);
+        assert(Rx[Slot].Valid == ((Slot & 1U) ? 0 : 1));
+    }
+
+    // A firmware ACK that does not take must close the always-on gate before
+    // the level interrupt can repeat at DIRQL. The old token is withdrawn.
+    ScoStickyBits = CONN_SCO_CONTROL_INTERRUPT;
+    *Control = CONN_SCO_CONTROL_INTERRUPT | (1U << 25) | 7U;
+    assert(FireScoInterrupt() && InfraScoMask == (MTK_CONN_SCO_IRQ_MASK | 0x400U));
+    assert(!DeviceState[0].ScoToken &&
+           ScoInterface.QueueTx(Device, Token, Tx, 3) == STATUS_INVALID_PARAMETER);
+    ScoStickyBits = 0;
+    *Control = 0;
+    assert(ScoInterface.Acquire(Device, MTK_SCO_RX, MTK_SCO_MSBC, &Next) == STATUS_SUCCESS && Next > Token);
+    assert(ScoInterface.Release(Device, Next) == STATUS_SUCCESS &&
+           InfraScoMask == (MTK_CONN_SCO_IRQ_MASK | 0x400U));
+    assert(ScoInterface.Acquire(Device, MTK_SCO_RX, MTK_SCO_MSBC, &Next) == STATUS_SUCCESS);
+    InfraWriteIgnored = TRUE;
+    assert(ScoInterface.Release(Device, Next) == STATUS_IO_DEVICE_ERROR &&
+           !DeviceState[0].ScoToken && InfraScoMask == 0x400U);
+    InfraWriteIgnored = FALSE;
+    assert(FireScoInterrupt() && InfraScoMask == (MTK_CONN_SCO_IRQ_MASK | 0x400U));
+
+    assert(ScoInterface.Acquire(Device, MTK_SCO_RX, MTK_SCO_CVSD, &Next) == STATUS_SUCCESS);
+    unsigned WindowWrites = ScoMmioWrites;
+    assert(PowerCallbacks.EvtDeviceD0ExitPreInterruptsDisabled(&DeviceState[0], WdfPowerDeviceD3) == STATUS_SUCCESS);
+    assert(!DeviceState[0].ScoToken && !DeviceState[0].ScoInterruptReady &&
+           InfraScoMask == (MTK_CONN_SCO_IRQ_MASK | 0x400U) && ScoMmioWrites == WindowWrites);
+    assert(ScoInterface.Acquire(Device, MTK_SCO_RX, MTK_SCO_CVSD, &Token) == STATUS_DEVICE_NOT_READY && !Token);
+    assert(BtifInterface.Release(BtifInterface.Header.Context, Btif, TRUE) == STATUS_SUCCESS);
+    assert(Exit() == STATUS_SUCCESS);
+    ScoInterface.Header.InterfaceDereference(Device);
+    Release(STATUS_SUCCESS);
+}
+
 int main(void)
 {
     UNICODE_STRING Path;
@@ -1745,6 +1894,7 @@ int main(void)
     Release(STATUS_SUCCESS);
     Raw.Count = 6;
     NoMarker();
+    CheckScoStreamInterface();
     DriverCallbacks.EvtDriverUnload(&DriverState);
     puts("Windows WCN0 KMDF: PnP, power, BTIF rundown, SCO GSIV 439, WLAN GSIV 441, BGF wake GSIV 442 "
          "resource/ISR and start attempt marker checks passed");

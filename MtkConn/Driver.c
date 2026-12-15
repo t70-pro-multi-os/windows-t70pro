@@ -6,10 +6,15 @@
 #include "BtifInterface.h"
 #include "Firmware.h"
 #include "WlanInterface.h"
+#include "ScoInterface.h"
 #include "RadioPdo.h"
 
 #define CONN_RELATIONS_TAG 'rCnC'
+#define CONN_SCO_REGISTER_FIRST 0x50140U
 #define CONN_SCO_CONTROL_OFFSET 0x50148U
+#define CONN_SCO_SRAM_START 0x80000U
+#define CONN_SCO_SRAM_END 0x90000U
+#define CONN_SCO_BUS_ASLEEP 0xdeadfeedU
 /* Stock mtk-btcvsd BT_CVSD_CLEAR: TX_NREADY, RX_READY, RX_OVERFLOW and the
  * interrupt flag. TX_UNDERFLOW (bit 23) is raised, not cleared, while no TX
  * stream runs. */
@@ -30,6 +35,7 @@ typedef struct {
     WDFDEVICE Owner;
     ULONGLONG BtifToken, LastBtifToken;
     ULONGLONG LastWlanToken;
+    ULONGLONG LastScoToken;
     MTK_CONN_BOOTSTRAP Hardware;
 } CONN_DRIVER;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONN_DRIVER, ConnDriver)
@@ -52,6 +58,9 @@ typedef struct {
     BOOLEAN SurpriseRemoved;
     WDFINTERRUPT ScoInterrupt;
     volatile LONG ScoInterruptReady;
+    // Queue, token and the physical gate are protected by ScoInterrupt's lock.
+    ULONGLONG ScoToken;
+    MTK_SCO_STREAM ScoStream;
     WDFINTERRUPT WakeInterrupt;
     volatile LONG WakeInterruptReady;
     // Read by the DIRQL ISR: cached at PrepareHardware, never looked up there.
@@ -80,6 +89,7 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE ConnPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE ConnReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY ConnD0Entry;
 EVT_WDF_DEVICE_D0_EXIT ConnD0Exit;
+EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED ConnD0ExitPreInterruptsDisabled;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL ConnSurpriseRemoval;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED ConnD0EntryPostInterruptsEnabled;
 EVT_WDF_INTERRUPT_ISR ConnScoInterrupt;
@@ -104,9 +114,32 @@ static VOID ConnPublishInterruptReady(WDFINTERRUPT Interrupt, volatile LONG *Rea
     }
 }
 
-static VOID ConnSetScoInterruptReady(CONN_DEVICE *Context,BOOLEAN Ready)
+static BOOLEAN ConnSetScoGate(const CONN_DEVICE *Context, BOOLEAN Open, BOOLEAN *Changed);
+
+static NTSTATUS ConnStopScoLocked(CONN_DEVICE *Context, BOOLEAN Mask)
 {
-    ConnPublishInterruptReady(Context->ScoInterrupt, &Context->ScoInterruptReady, Ready);
+    BOOLEAN Changed;
+    NTSTATUS Status = STATUS_SUCCESS;
+    if (Context->ScoToken && Mask && !ConnSetScoGate(Context, FALSE, &Changed))
+        Status = STATUS_IO_DEVICE_ERROR;
+    Context->ScoToken = 0;
+    MtkScoStreamStop(&Context->ScoStream);
+    return Status;
+}
+
+static NTSTATUS ConnQuiesceSco(CONN_DEVICE *Context, BOOLEAN Mask)
+{
+    if (Context->ScoInterrupt) WdfInterruptAcquireLock(Context->ScoInterrupt);
+    InterlockedExchange(&Context->ScoInterruptReady, 0);
+    NTSTATUS Status = ConnStopScoLocked(Context, Mask);
+    if (Context->ScoInterrupt) WdfInterruptReleaseLock(Context->ScoInterrupt);
+    return Status;
+}
+
+static VOID ConnSetScoInterruptReady(CONN_DEVICE *Context, BOOLEAN Ready)
+{
+    if (Ready) ConnPublishInterruptReady(Context->ScoInterrupt, &Context->ScoInterruptReady, TRUE);
+    else (void)ConnQuiesceSco(Context, FALSE);
 }
 
 static VOID ConnSetWakeInterruptReady(CONN_DEVICE *Context,BOOLEAN Ready)
@@ -486,12 +519,20 @@ static NTSTATUS NTAPI BtifRelease(PVOID InterfaceContext, ULONGLONG Token, BOOLE
         ConnRadioDetach(Context);
         Driver->BtifToken = 0;
         Status = BtifAvailable(Device, Driver, Context);
+        BOOLEAN Accessible = Status == STATUS_SUCCESS;
+        if (Context->ScoInterrupt) {
+            WdfInterruptAcquireLock(Context->ScoInterrupt);
+            NTSTATUS ScoStatus = ConnStopScoLocked(Context, Accessible);
+            WdfInterruptReleaseLock(Context->ScoInterrupt);
+            if (Status == STATUS_SUCCESS && ScoStatus != STATUS_SUCCESS) Status = ScoStatus;
+        }
         if (!Quiesced) {
             Context->Ready = FALSE;
             ConnSetScoInterruptReady(Context, FALSE);
             ConnSetWakeInterruptReady(Context, FALSE);
-        } else if (Status == STATUS_SUCCESS) {
-            Status = MtkConnRestoreBtifClock(&Driver->Hardware);
+        } else if (Accessible) {
+            NTSTATUS ClockStatus = MtkConnRestoreBtifClock(&Driver->Hardware);
+            if (Status == STATUS_SUCCESS) Status = ClockStatus;
         }
     } else if (Context->SurpriseRemoved || Context->ProviderLost || Context->Closing) {
         Status = STATUS_DEVICE_REMOVED;
@@ -895,64 +936,207 @@ static NTSTATUS MapHardware(MTK_CONN_BOOTSTRAP *Hardware, WDFCMRESLIST Raw, WDFC
     return Status == STATUS_SUCCESS ? MtkConnReadEmiHandoff(Hardware, RawRecord, Record) : Status;
 }
 
-/* Close the BTCVSD gate at always-on INFRACFG_AO, as stock irq_disable does.
- * TRUE only when this call closed it: open on entry, set on readback. Besides
- * this ISR only CONN start and stop write the register (capture/mask and
- * restore through the SoC lease); a restore that opens the gate on an
- * asserted line brings it back here. */
-static BOOLEAN ConnCloseScoGate(const CONN_DEVICE *Context)
+/* The gate register is in INFRACFG_AO, outside the switchable CONN island.
+ * Preserve all other bits and verify the requested state. */
+static BOOLEAN ConnSetScoGate(const CONN_DEVICE *Context, BOOLEAN Open, BOOLEAN *Changed)
 {
+    *Changed = FALSE;
     if (!Context->ScoIrqMask) return FALSE;
-    ULONG Mask = READ_REGISTER_ULONG(Context->ScoIrqMask);
-    if (Mask == MAXULONG || (Mask & MTK_CONN_SCO_IRQ_MASK)) return FALSE;
-    WRITE_REGISTER_ULONG(Context->ScoIrqMask, Mask | MTK_CONN_SCO_IRQ_MASK);
+    ULONG Previous = READ_REGISTER_ULONG(Context->ScoIrqMask);
+    if (Previous == MAXULONG) return FALSE;
+    ULONG Target = Open ? Previous & ~MTK_CONN_SCO_IRQ_MASK : Previous | MTK_CONN_SCO_IRQ_MASK;
+    if (Target == Previous) return TRUE;
+    WRITE_REGISTER_ULONG(Context->ScoIrqMask, Target);
     KeMemoryBarrier();
-    Mask = READ_REGISTER_ULONG(Context->ScoIrqMask);
-    return Mask != MAXULONG && (Mask & MTK_CONN_SCO_IRQ_MASK) != 0;
+    ULONG Actual = READ_REGISTER_ULONG(Context->ScoIrqMask);
+    if (Actual == MAXULONG || ((Actual ^ Target) & MTK_CONN_SCO_IRQ_MASK)) return FALSE;
+    *Changed = TRUE;
+    return TRUE;
 }
 
-/*
- * GSIV 439 is a level line, so an entry claims it only after releasing it:
- * a claim that releases nothing repeats at DIRQL without end. An entry that
- * finds nothing to release is left unclaimed, so a line that stays asserted
- * reaches the kernel's interrupt storm check with this ISR named instead of
- * hanging silently.
- */
+static BOOLEAN ConnCloseScoGate(const CONN_DEVICE *Context)
+{
+    BOOLEAN Changed;
+    return ConnSetScoGate(Context, FALSE, &Changed) && Changed;
+}
+
+static BOOLEAN ConnIdleScoAcknowledge(volatile ULONG *Control, ULONG Sample)
+{
+    if (Sample == MAXULONG || Sample == CONN_SCO_BUS_ASLEEP) return FALSE;
+    // Stock idle sequence raises TX_UNDERFLOW before clearing the IRQ.
+    WRITE_REGISTER_ULONG(Control, Sample | CONN_SCO_CONTROL_TX_UNDERFLOW);
+    KeMemoryBarrier();
+    ULONG After = READ_REGISTER_ULONG(Control);
+    if (After == MAXULONG || After == CONN_SCO_BUS_ASLEEP) return FALSE;
+    WRITE_REGISTER_ULONG(Control, After & ~CONN_SCO_CONTROL_CLEAR_MASK);
+    KeMemoryBarrier();
+    if (!(Sample & CONN_SCO_CONTROL_INTERRUPT)) return FALSE;
+    After = READ_REGISTER_ULONG(Control);
+    return After != MAXULONG && After != CONN_SCO_BUS_ASLEEP &&
+           !(After & CONN_SCO_CONTROL_INTERRUPT);
+}
+
+static bool ConnScoOffset(uint32_t Offset, unsigned Width)
+{
+    if ((Width != 2 && Width != 4) || (Offset & (Width - 1))) return false;
+    return (Width == 4 && Offset >= CONN_SCO_REGISTER_FIRST && Offset <= CONN_SCO_CONTROL_OFFSET) ||
+           (Offset >= CONN_SCO_SRAM_START && Offset <= CONN_SCO_SRAM_END - Width);
+}
+
+static bool ConnScoRead(void *Window, uint32_t Offset, unsigned Width, uint32_t *Value)
+{
+    if (!ConnScoOffset(Offset, Width)) return false;
+    volatile UCHAR *Address = (volatile UCHAR *)Window + Offset;
+    *Value = Width == 4 ? READ_REGISTER_ULONG((volatile ULONG *)Address)
+                        : READ_REGISTER_USHORT((volatile USHORT *)Address);
+    return true;
+}
+
+static bool ConnScoWrite(void *Window, uint32_t Offset, unsigned Width, uint32_t Value)
+{
+    if (!ConnScoOffset(Offset, Width) ||
+        (Offset != CONN_SCO_CONTROL_OFFSET && Offset < CONN_SCO_SRAM_START)) return false;
+    volatile UCHAR *Address = (volatile UCHAR *)Window + Offset;
+    if (Width == 4) WRITE_REGISTER_ULONG((volatile ULONG *)Address, Value);
+    else WRITE_REGISTER_USHORT((volatile USHORT *)Address, (USHORT)Value);
+    return true;
+}
+
+/* GSIV 439 is level-triggered. Claim only a verified ACK or gate closure. */
 BOOLEAN ConnScoInterrupt(WDFINTERRUPT Interrupt, ULONG MessageId)
 {
     UNREFERENCED_PARAMETER(MessageId);
     CONN_DEVICE *Context = ConnDevice(WdfInterruptGetDevice(Interrupt));
     MTK_CONN_BOOTSTRAP *Hardware = Context->Hardware;
     BOOLEAN Released = FALSE;
-    // Ready is published under this interrupt's lock only while CONN start
-    // succeeded and its window is mapped, so the packet indicator is safe.
     if (InterlockedCompareExchange(&Context->ScoInterruptReady, 0, 0) != 0 && Hardware && Hardware->Window) {
-        volatile ULONG *Control = (volatile ULONG *)(Hardware->Window + CONN_SCO_CONTROL_OFFSET);
-        ULONG Sample = READ_REGISTER_ULONG(Control);
-        if (Sample != MAXULONG) {
-            // With no stream running every stock mtk_btcvsd entry takes its
-            // irq_handler_exit path: raise TX_UNDERFLOW, then clear the status
-            // bits and the flag, each a read-modify-write of its own. Only a
-            // raised flag that reads back clear released the line.
-            WRITE_REGISTER_ULONG(Control, Sample | CONN_SCO_CONTROL_TX_UNDERFLOW);
-            KeMemoryBarrier();
-            ULONG After = READ_REGISTER_ULONG(Control);
-            if (After != MAXULONG) {
-                WRITE_REGISTER_ULONG(Control, After & ~CONN_SCO_CONTROL_CLEAR_MASK);
-                KeMemoryBarrier();
-                if (Sample & CONN_SCO_CONTROL_INTERRUPT) {
-                    After = READ_REGISTER_ULONG(Control);
-                    Released = After != MAXULONG && !(After & CONN_SCO_CONTROL_INTERRUPT);
-                }
-            }
+        if (Context->ScoToken) {
+            MTK_SCO_STREAM_IO Io = {(PVOID)Hardware->Window, ConnScoRead, ConnScoWrite};
+            MTK_SCO_INTERRUPT_RESULT Result = MtkScoStreamInterrupt(&Context->ScoStream, &Io);
+            if (Result == MtkScoInterruptReleased) return TRUE;
+            if (Result == MtkScoInterruptNone) return FALSE;
+            (void)ConnStopScoLocked(Context, FALSE);
+        } else {
+            volatile ULONG *Control = (volatile ULONG *)(Hardware->Window + CONN_SCO_CONTROL_OFFSET);
+            Released = ConnIdleScoAcknowledge(Control, READ_REGISTER_ULONG(Control));
         }
     }
-    // No SCO client exists, so as stock does with no stream running, the
-    // source stays gated at INFRACFG_AO; CONN start closed the gate already.
-    // Before CONN is proven powered, or with an absent window, the gate is
-    // the only release and CONN itself is not touched.
-    if (ConnCloseScoGate(Context)) Released = TRUE;
-    return Released;
+    return ConnCloseScoGate(Context) || Released;
+}
+
+static NTSTATUS ScoAvailable(WDFDEVICE Device, const CONN_DRIVER *Driver, const CONN_DEVICE *Context)
+{
+    NTSTATUS Status = BtifAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS && (!Context->ScoInterrupt || !Driver->BtifToken || !Driver->Hardware.Window))
+        return STATUS_DEVICE_NOT_READY;
+    return Status;
+}
+
+// Called with the driver and SCO interrupt locks held.
+static NTSTATUS ConnOpenScoLocked(CONN_DRIVER *Driver, CONN_DEVICE *Context,
+                                  ULONG Directions, ULONG Codec, PULONGLONG Token)
+{
+    if (!Context->ScoInterruptReady) return STATUS_DEVICE_NOT_READY;
+    if (Context->ScoToken) return STATUS_DEVICE_BUSY;
+    if (Driver->LastScoToken == (ULONGLONG)-1) return STATUS_INSUFFICIENT_RESOURCES;
+
+    // Drain a stale epoch with the source gated before publishing a stream.
+    BOOLEAN Changed;
+    if (!ConnSetScoGate(Context, FALSE, &Changed)) return STATUS_IO_DEVICE_ERROR;
+    volatile ULONG *Control = (volatile ULONG *)(Driver->Hardware.Window + CONN_SCO_CONTROL_OFFSET);
+    ULONG Sample = READ_REGISTER_ULONG(Control);
+    if (Sample == MAXULONG || Sample == CONN_SCO_BUS_ASLEEP ||
+        ((Sample & CONN_SCO_CONTROL_INTERRUPT) && !ConnIdleScoAcknowledge(Control, Sample)))
+        return STATUS_DEVICE_NOT_READY;
+    if (!MtkScoStreamStart(&Context->ScoStream, Directions, Codec))
+        return STATUS_INVALID_PARAMETER;
+
+    Context->ScoToken = ++Driver->LastScoToken;
+    if (!ConnSetScoGate(Context, TRUE, &Changed)) {
+        (void)ConnStopScoLocked(Context, TRUE);
+        return STATUS_IO_DEVICE_ERROR;
+    }
+    *Token = Context->ScoToken;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI ScoAcquire(PVOID InterfaceContext, ULONG Directions, ULONG Codec, PULONGLONG Token)
+{
+    if (!Token || !Directions || (Directions & ~(MTK_SCO_RX | MTK_SCO_TX)) ||
+        (Codec != MTK_SCO_CVSD && Codec != MTK_SCO_MSBC) || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    *Token = 0;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS Status = ScoAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) {
+        WdfInterruptAcquireLock(Context->ScoInterrupt);
+        Status = ConnOpenScoLocked(Driver, Context, Directions, Codec, Token);
+        WdfInterruptReleaseLock(Context->ScoInterrupt);
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+static NTSTATUS NTAPI ScoQueueTx(PVOID InterfaceContext, ULONGLONG Token, const UCHAR *Blocks, ULONG Count)
+{
+    if (!Token || !Blocks || !Count || Count > MTK_SCO_TX_QUEUE || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS Status = ScoAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) {
+        WdfInterruptAcquireLock(Context->ScoInterrupt);
+        if (Token != Context->ScoToken) Status = STATUS_INVALID_PARAMETER;
+        else if (!(Context->ScoStream.Directions & MTK_SCO_TX)) Status = STATUS_INVALID_DEVICE_STATE;
+        else if (!MtkScoStreamQueueTx(&Context->ScoStream, Blocks, Count)) Status = STATUS_DEVICE_BUSY;
+        WdfInterruptReleaseLock(Context->ScoInterrupt);
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+static NTSTATUS NTAPI ScoReadRx(PVOID InterfaceContext, ULONGLONG Token, MTK_SCO_RX_BLOCK *Blocks,
+                              ULONG Capacity, PULONG Count)
+{
+    if (!Token || !Blocks || !Capacity || !Count || Capacity > MTK_SCO_RX_QUEUE ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+    *Count = 0;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS Status = ScoAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) {
+        WdfInterruptAcquireLock(Context->ScoInterrupt);
+        if (Token != Context->ScoToken) Status = STATUS_INVALID_PARAMETER;
+        else if (!(Context->ScoStream.Directions & MTK_SCO_RX)) Status = STATUS_INVALID_DEVICE_STATE;
+        else *Count = MtkScoStreamReadRx(&Context->ScoStream, Blocks, Capacity);
+        WdfInterruptReleaseLock(Context->ScoInterrupt);
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+static NTSTATUS NTAPI ScoRelease(PVOID InterfaceContext, ULONGLONG Token)
+{
+    if (!Token || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS Status = ScoAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) {
+        WdfInterruptAcquireLock(Context->ScoInterrupt);
+        Status = Token == Context->ScoToken ? ConnStopScoLocked(Context, TRUE) : STATUS_INVALID_PARAMETER;
+        WdfInterruptReleaseLock(Context->ScoInterrupt);
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
 }
 
 /* The stock MT6789 BGF handler deasserts GSIV 442 at 0x180a2064 and
@@ -1041,6 +1225,8 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     Context->ProviderLost = Context->Closing = Context->SurpriseRemoved = FALSE;
     Context->ScoInterrupt = NULL;
     Context->ScoInterruptReady = 0;
+    Context->ScoToken = 0;
+    MtkScoStreamStop(&Context->ScoStream);
     Context->WakeInterrupt = NULL;
     Context->WakeInterruptReady = 0;
     Context->Hardware = &Driver->Hardware;
@@ -1243,6 +1429,12 @@ NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
     return Status;
 }
 
+NTSTATUS ConnD0ExitPreInterruptsDisabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
+{
+    UNREFERENCED_PARAMETER(Target);
+    return ConnQuiesceSco(ConnDevice(Device), TRUE);
+}
+
 NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
     CONN_DRIVER *Driver = DriverFor(Device);
@@ -1251,9 +1443,10 @@ NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     // ConnD0EntryPostInterruptsEnabled never ran.
     ConnAttemptClose(Device, STATUS_REQUEST_ABORTED, (ULONG)Target, FALSE);
     RevokeWlanClient(Device, TRUE);
-    ConnSetScoInterruptReady(Context, FALSE);
     ConnSetWakeInterruptReady(Context, FALSE);
     WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS ScoStatus = ConnQuiesceSco(Context,
+        Target != WdfPowerDevicePrepareForHibernation && ProvidersAvailable(Context));
     // A failed start whose unwinding stops failed leaves CONN holding its
     // leases. Retrying the stop here touches the island, rails and pins with
     // the same polls, so it is marked like those stops.
@@ -1271,6 +1464,7 @@ NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     KeFlushQueuedDpcs();
     // The stop returned: delete the marker and keep the start's record.
     ConnAttemptClose(Device, STATUS_SUCCESS, 0, FALSE);
+    if (Status == STATUS_SUCCESS) Status = ScoStatus;
     if (Status != STATUS_SUCCESS) {
         WdfDeviceSetFailed(Device, WdfDeviceFailedNoRestart);
     }
@@ -1431,6 +1625,7 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Callbacks.EvtDeviceD0Entry = ConnD0Entry;
     Callbacks.EvtDeviceD0EntryPostInterruptsEnabled = ConnD0EntryPostInterruptsEnabled;
     Callbacks.EvtDeviceD0Exit = ConnD0Exit;
+    Callbacks.EvtDeviceD0ExitPreInterruptsDisabled = ConnD0ExitPreInterruptsDisabled;
     Callbacks.EvtDeviceSurpriseRemoval = ConnSurpriseRemoval;
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Callbacks);
 
@@ -1493,6 +1688,15 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
             WlanAcquire, WlanEmiWrite, WlanSetInterrupt, WlanRelease
         };
         WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Wlan.Header, &GUID_MTK_CONN_WLAN_INTERFACE_V2, NULL);
+        Status = WdfDeviceAddQueryInterface(Device, &Query);
+    }
+    if (Status == STATUS_SUCCESS) {
+        MTK_CONN_SCO_INTERFACE Sco = {
+            {sizeof(Sco), MTK_CONN_SCO_INTERFACE_VERSION, Device,
+             BtifInterfaceReference, BtifInterfaceDereference},
+            ScoAcquire, ScoQueueTx, ScoReadRx, ScoRelease
+        };
+        WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Sco.Header, &GUID_MTK_CONN_SCO_INTERFACE_V1, NULL);
         Status = WdfDeviceAddQueryInterface(Device, &Query);
     }
     if (Status == STATUS_SUCCESS)

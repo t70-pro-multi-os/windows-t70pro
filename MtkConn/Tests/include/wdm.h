@@ -97,6 +97,8 @@ VOID KeStallExecutionProcessor(ULONG);
 NTSTATUS KeDelayExecutionThread(int, BOOLEAN, const LARGE_INTEGER *);
 VOID KeMemoryBarrier(VOID);
 ULONG READ_REGISTER_ULONG(volatile ULONG *);
+USHORT READ_REGISTER_USHORT(volatile USHORT *);
+VOID WRITE_REGISTER_USHORT(volatile USHORT *, USHORT);
 VOID WRITE_REGISTER_ULONG(volatile ULONG *, ULONG);
 VOID RtlCopyMemory(PVOID, const void *, SIZE_T);
 PVOID RtlSecureZeroMemory(PVOID, SIZE_T);

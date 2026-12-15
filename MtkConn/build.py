@@ -32,6 +32,8 @@ WLAN_COMMAND = PORT / "WlanCommand.c"
 WLAN_FIRMWARE = PORT / "WlanFirmware.c"
 RADIO_CHANNELS = PORT / "RadioChannels.c"
 RADIO_PDO = PORT / "RadioPdo.c"
+SCO_PACKET = PORT / "ScoPacket.c"
+SCO_STREAM = PORT / "ScoStream.c"
 PMIC = WINDOWS / "MtkBtif/ConnPmic.c"
 CONN_CORE = [CORE / f"MtkConn{name}.c" for name in ("Boot", "Power", "Rails", "Rom")]
 CONN_CORE.append(CORE / "MtkVcn28Core.c")
@@ -77,6 +79,7 @@ def verify_driver(image, link_map):
     if (symbols["FxDriverEntry"] != hex_field("ImageBase") + hex_field("AddressOfEntryPoint")
             or symbols["DriverEntry"] == symbols["FxDriverEntry"]
             or "ConnScoInterrupt" not in symbols or "ConnWlanInterrupt" not in symbols
+            or "MtkScoStreamInterrupt" not in symbols or "MtkScoDecodePacket" not in symbols
             or "MtkConnStageWlanEmi" not in symbols or "MtkWlanRamPlan" not in symbols
             or "ConnD0EntryPostInterruptsEnabled" not in symbols):
         raise ValueError("Invalid KMDF framework entry")
@@ -115,12 +118,14 @@ def main():
             *CONN_CORE, "-lcrypto", "-o", bootstrap_test)
         run(bootstrap_test, package)
         driver_test = work / "driver-test"
-        run(*test_flags, PORT / "Tests/DriverTest.c", RADIO_CHANNELS, "-o", driver_test)
+        run(*test_flags, PORT / "Tests/DriverTest.c", RADIO_CHANNELS, SCO_PACKET, SCO_STREAM, "-o", driver_test)
         run(driver_test)
         sco_packet_test = work / "sco-packet-test"
-        run(*test_flags, PORT / "ScoPacket.c", PORT / "Tests/ScoPacketTest.c",
-            "-o", sco_packet_test)
+        run(*test_flags, SCO_PACKET, PORT / "Tests/ScoPacketTest.c", "-o", sco_packet_test)
         run(sco_packet_test)
+        sco_stream_test = work / "sco-stream-test"
+        run(*test_flags, SCO_PACKET, SCO_STREAM, PORT / "Tests/ScoStreamTest.c", "-o", sco_stream_test)
+        run(sco_stream_test)
         radio_test = work / "radio-channels-test"
         run(*test_flags, RADIO_CHANNELS, CORE / "MtkStpFull.c",
             PORT / "Tests/RadioChannelsTest.c", "-o", radio_test)
@@ -158,11 +163,11 @@ def main():
                  "/clang:-Wno-nonportable-include-path", "/clang:-Wno-ignored-attributes",
                  "/clang:-ivfsoverlay", "/clang:" + str(overlay), "/I" + str(SILICON / "Include"),
                  *["/imsvc" + str(folder) for folder in includes]]
-        sco_packet_object = work / "ScoPacket.obj"
-        run(*flags, "/Tc" + str(PORT / "ScoPacket.c"), "/Fo" + str(sco_packet_object))
         run(*flags, "/Tc" + str(WLAN_COMMAND), "/Fo" + str(work / "WlanCommand.obj"))
+        sources = (DRIVER, BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS,
+                   RADIO_PDO, SCO_PACKET, SCO_STREAM, PMIC, *CONN_CORE)
         objects = []
-        for source in (DRIVER, BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS, RADIO_PDO, PMIC, *CONN_CORE):
+        for source in sources:
             obj = work / (source.stem + ".obj")
             run(*flags, "/Tc" + str(source), "/Fo" + str(obj))
             objects.append(obj)
@@ -182,18 +187,26 @@ def main():
                 "files_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                                  for path in sorted(package.iterdir())},
                 "sco_packet_core": {
-                    "arm64_coff_bytes": sco_packet_object.stat().st_size,
-                    "sha256": hashlib.sha256((PORT / "ScoPacket.c").read_bytes()).hexdigest(),
-                    "runtime_linked": False,
-                    "scope": "SCO packet snapshot/SRAM batch-copy object; WCN binds GSIV 439 and ACKs status only while masked, but packet transfer and audio endpoint are not connected",
+                    "arm64_coff_bytes": (work / "ScoPacket.obj").stat().st_size,
+                    "sha256": hashlib.sha256(SCO_PACKET.read_bytes()).hexdigest(),
+                    "runtime_linked": True,
+                    "scope": "SCO packet geometry and validity checks used for encoded SRAM transfer",
                 },
                 "sco_irq": {
                     "gsiv": 439,
                     "wdf_isr_linked": True,
                     "handler": "ConnScoInterrupt",
-                    "acknowledges_status_only": True,
-                    "packet_transfer_linked": False,
+                    "acknowledges_status_only": False,
+                    "packet_transfer_linked": True,
                     "hfp_audio_endpoint": False,
+                },
+                "sco_source_sha256": {
+                    str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (DRIVER, BOOTSTRAP, SCO_PACKET, SCO_STREAM, PORT / "ScoInterface.h",
+                                 PORT / "ScoPacket.h", PORT / "ScoStream.h", PORT / "Tests/DriverTest.c",
+                                 PORT / "Tests/ScoPacketTest.c", PORT / "Tests/ScoStreamTest.c",
+                                 PORT / "Tests/include/wdf.h", PORT / "Tests/include/wdm.h",
+                                 Path(__file__).resolve())
                 },
                 "wlan_irq": {
                     "gsiv": 441,
