@@ -111,7 +111,8 @@ typedef struct {
   volatile LONG PowerTransition,ActiveDirql;
   BOOLEAN SeenStart,ReleaseFaulted;
   MG_INTERFACE_CONTEXT *Interfaces;
-  ULONGLONG LnaToken[2],ConnPinsToken,HeadsetToken,PmicGateToken;
+  ULONGLONG LnaToken[2],ConnPinsToken,HeadsetToken;
+  ULONGLONG PmicGateToken; /* Bank 5 lock, or exclusive controller rundown. */
   /* GpioClx writes the first output level before ConnectIoPins. Keep it
    * per physical pin until connect (0 absent, 1 low, 2 high). */
   CHAR InitialOutput[MG_PINS];
@@ -120,16 +121,19 @@ typedef struct {
 typedef struct { MG_DEVICE *Controller; } MG_DIAG_TIMER_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MG_DIAG_TIMER_CONTEXT,MgGetDiagTimerContext)
 EVT_WDF_TIMER MgDiagTimer;
-/* This WDF context outlives GpioClx resource preparation. Its gate serializes
- * calls with resource release; ConfigurationLock also serializes ordinary GPIO. */
+/* This WDF context outlives GpioClx resource preparation. Gate serializes
+ * the other interfaces with release. ReferenceLock also protects Controller
+ * publication and PMIC rundown admission. */
 struct MG_INTERFACE_CONTEXT {
   WDFDEVICE Device;
   MG_DEVICE *Controller;
   KMUTEX Gate;
   KSPIN_LOCK ReferenceLock;
+  EX_RUNDOWN_REF PmicGateRundown;
   ULONGLONG NextToken;
+  ULONGLONG PmicGateGeneration; /* Bank 5 lock across one attachment at a time. */
   ULONG References;
-  BOOLEAN SurpriseRemoved;
+  volatile LONG SurpriseRemoved;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MG_INTERFACE_CONTEXT,MgGetInterfaceContext)
 static VOID MgAcquireInterfaceLock(MG_INTERFACE_CONTEXT *Q) {
@@ -342,45 +346,68 @@ static NTSTATUS MgConnWrite(PVOID Context,ULONGLONG Token,MTK_CONN_PIN_SPACE Spa
 static NTSTATUS MgConnRelease(PVOID Context,ULONGLONG Token) {
   return MgConnOperation(Context,ConnRelease,&Token,0,0,NULL);
 }
+/* Capture the GpioClx context and pin its lifetime before releasing the short
+ * publication lock. Gate callers can be preempted at PASSIVE_LEVEL, so power
+ * transitions wait on this reference independently of the DIRQL drain. */
+static NTSTATUS MgPinPmicController(MG_INTERFACE_CONTEXT *Q,MG_DEVICE **Controller) {
+  MG_DEVICE *D;
+  KIRQL Irql;
+  NTSTATUS Status=STATUS_DEVICE_NOT_READY;
+  KeAcquireSpinLock(&Q->ReferenceLock,&Irql);
+  D=Q->Controller;
+  if (Q->SurpriseRemoved) Status=STATUS_DEVICE_REMOVED;
+  else if (D && !InterlockedCompareExchange(&D->PowerTransition,0,0) &&
+      ExAcquireRundownProtection(&Q->PmicGateRundown)) {
+    *Controller=D;
+    Status=STATUS_SUCCESS;
+  }
+  KeReleaseSpinLock(&Q->ReferenceLock,Irql);
+  return Status;
+}
+
 static NTSTATUS MgPmicGateOperation(PVOID Context,BOOLEAN Acquire,PULONGLONG Token) {
   MG_INTERFACE_CONTEXT *Q=Context;
-  LARGE_INTEGER NoWait={0};
   MG_DEVICE *D;
+  ULONGLONG Lease;
   NTSTATUS Status;
   if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
-  if (!Q || !Token || (!Acquire && !*Token)) return STATUS_INVALID_PARAMETER;
-  if (Acquire) *Token=0;
-  /* GPIO_CLX_AcquireInterruptLock needs PASSIVE_LEVEL. Both mutexes
-   * retain it, and a passive consumer ISR cannot wait for teardown. */
-  Status=KeWaitForSingleObject(&Q->Gate,Executive,KernelMode,FALSE,&NoWait);
-  if (Status!=STATUS_SUCCESS) return Status==STATUS_TIMEOUT?STATUS_DEVICE_BUSY:Status;
-  D=Q->Controller;
-  if (Q->SurpriseRemoved || !D) {
-    Status=Q->SurpriseRemoved?STATUS_DEVICE_REMOVED:STATUS_DEVICE_NOT_READY;
-    (void)KeReleaseMutex(&Q->Gate,FALSE);
+  if (!Q || !Token) return STATUS_INVALID_PARAMETER;
+  if (Acquire) {
+    *Token=0;
+    Lease=0;
+  } else {
+    Lease=*Token;
+    if (!Lease) return STATUS_INVALID_PARAMETER;
+  }
+
+  KeEnterCriticalRegion();
+  Status=MgPinPmicController(Q,&D);
+  if (!NT_SUCCESS(Status)) {
+    KeLeaveCriticalRegion();
     return Status;
   }
-  Status=KeWaitForSingleObject(&D->ConfigurationLock,Executive,KernelMode,FALSE,&NoWait);
-  if (Status!=STATUS_SUCCESS) {
-    (void)KeReleaseMutex(&Q->Gate,FALSE);
-    return Status==STATUS_TIMEOUT?STATUS_DEVICE_BUSY:Status;
-  }
-  if (!D->SeenStart || D->PowerTransition || !D->Core.Active ||
-      !D->Core.PmicInterrupt.Saved) Status=STATUS_DEVICE_NOT_READY;
+
+  /* GpioClx takes its interrupt lock from PASSIVE_LEVEL. Serialize the
+   * route state and token with enable, disable, and the bank ISR. */
+  GPIO_CLX_AcquireInterruptLock(D,MG_PMIC_IRQ_BANK);
+  if (InterlockedCompareExchange(&Q->SurpriseRemoved,0,0)) Status=STATUS_DEVICE_REMOVED;
+  else if (InterlockedCompareExchange(&D->PowerTransition,0,0) ||
+      !D->SeenStart || !D->Core.Active || !D->Core.PmicInterrupt.Saved)
+    Status=STATUS_DEVICE_NOT_READY;
   else if (Acquire && D->PmicGateToken) Status=STATUS_DEVICE_BUSY;
-  else if (Acquire && Q->NextToken==MAXULONGLONG) Status=STATUS_INSUFFICIENT_RESOURCES;
-  else if (!Acquire && D->PmicGateToken!=*Token) Status=STATUS_INVALID_PARAMETER;
+  else if (Acquire && Q->PmicGateGeneration==MAXULONGLONG) Status=STATUS_INSUFFICIENT_RESOURCES;
+  else if (!Acquire && D->PmicGateToken!=Lease) Status=STATUS_INVALID_PARAMETER;
   else {
-    GPIO_CLX_AcquireInterruptLock(D,MG_PMIC_IRQ_BANK);
     Status=Convert(MgPmicQuarantine(&D->Core,Acquire));
-    GPIO_CLX_ReleaseInterruptLock(D,MG_PMIC_IRQ_BANK);
     if (NT_SUCCESS(Status)) {
-      if (Acquire) *Token=D->PmicGateToken=++Q->NextToken;
+      if (Acquire) Lease=D->PmicGateToken=++Q->PmicGateGeneration;
       else D->PmicGateToken=0;
     }
   }
-  MgReleaseConfigurationLock(D);
-  (void)KeReleaseMutex(&Q->Gate,FALSE);
+  GPIO_CLX_ReleaseInterruptLock(D,MG_PMIC_IRQ_BANK);
+  ExReleaseRundownProtection(&Q->PmicGateRundown);
+  KeLeaveCriticalRegion();
+  if (Acquire && NT_SUCCESS(Status)) *Token=Lease;
   return Status;
 }
 static NTSTATUS NTAPI MgPmicGateAcquire(PVOID Context,PULONGLONG Token) {
@@ -454,7 +481,14 @@ static BOOLEAN EnterDirql(MG_DEVICE *D) {
 }
 static VOID LeaveDirql(MG_DEVICE *D) { InterlockedDecrement(&D->ActiveDirql); }
 static VOID BeginTransition(MG_DEVICE *D) {
+  MG_INTERFACE_CONTEXT *Q=D->Interfaces;
+  KIRQL Irql;
+  KeAcquireSpinLock(&Q->ReferenceLock,&Irql);
   InterlockedExchange(&D->PowerTransition,1);
+  KeReleaseSpinLock(&Q->ReferenceLock,Irql);
+  ExWaitForRundownProtectionRelease(&Q->PmicGateRundown);
+  /* PowerTransition keeps admission closed until the controller is ready. */
+  ExReInitializeRundownProtection(&Q->PmicGateRundown);
   while (InterlockedCompareExchange(&D->ActiveDirql,0,0))
     KeStallExecutionProcessor(1);
   RtlZeroMemory(D->InitialOutput,sizeof(D->InitialOutput));
@@ -592,11 +626,15 @@ static const WDF_DEVICE_PNP_STATE MgSurpriseRemovalStates[]={
   WdfDevStatePnpQueriedSurpriseRemove,WdfDevStatePnpSurpriseRemoveIoStarted,
   WdfDevStatePnpFailedSurpriseRemoved};
 VOID MgPnpStateChange(WDFDEVICE Device,PCWDF_DEVICE_PNP_NOTIFICATION_DATA Data) {
-  MG_INTERFACE_CONTEXT *Q; MG_DEVICE *D; unsigned Drop=0,I;
+  MG_INTERFACE_CONTEXT *Q; MG_DEVICE *D; unsigned Drop=0,I; KIRQL Irql;
   if (!Data || Data->Type!=StateNotificationEnterState) return;
   Q=MgGetInterfaceContext(Device);
   if (!Q) return;
-  MgAcquireInterfaceLock(Q); Q->SurpriseRemoved=TRUE; D=Q->Controller;
+  MgAcquireInterfaceLock(Q);
+  KeAcquireSpinLock(&Q->ReferenceLock,&Irql);
+  InterlockedExchange(&Q->SurpriseRemoved,TRUE);
+  D=Q->Controller;
+  KeReleaseSpinLock(&Q->ReferenceLock,Irql);
   if (D) {
     MgAcquireConfigurationLock(D); BeginTransition(D);
     D->Core.Active=0; D->SeenStart=FALSE; D->PmicGateToken=0;
@@ -651,10 +689,17 @@ NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST 
   {
     NTSTATUS S=Convert(MgInitialize(&D->Core,&Io));
     if (NT_SUCCESS(S)) {
-      MgAcquireInterfaceLock(D->Interfaces);
+      MG_INTERFACE_CONTEXT *Q=D->Interfaces;
+      KIRQL Irql;
+      MgAcquireInterfaceLock(Q);
       D->LnaToken[0]=D->LnaToken[1]=0;
-      D->HeadsetToken=D->ConnPinsToken=D->PmicGateToken=0; D->Interfaces->Controller=D;
-      (void)KeReleaseMutex(&D->Interfaces->Gate,FALSE);
+      D->HeadsetToken=D->ConnPinsToken=D->PmicGateToken=0;
+      KeAcquireSpinLock(&Q->ReferenceLock,&Irql);
+      if (Q->SurpriseRemoved) S=STATUS_DEVICE_REMOVED;
+      else Q->Controller=D;
+      KeReleaseSpinLock(&Q->ReferenceLock,Irql);
+      (void)KeReleaseMutex(&Q->Gate,FALSE);
+      if (!NT_SUCCESS(S)) Unmap(D);
     }
     return S;
   }
@@ -672,7 +717,7 @@ static BOOLEAN HasOwnedState(const MG_DEVICE *D) {
   return FALSE;
 }
 NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
-  MG_DEVICE *D=Context; MG_INTERFACE_CONTEXT *Q; unsigned I,Drop=0; NTSTATUS S;
+  MG_DEVICE *D=Context; MG_INTERFACE_CONTEXT *Q; unsigned I,Drop=0; NTSTATUS S; KIRQL Irql;
   UNREFERENCED_PARAMETER(Device);
   if (!D || !D->Interfaces) return STATUS_INVALID_PARAMETER;
   MgDiagDisarm(D);
@@ -684,7 +729,10 @@ NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
    * Preserve the complete core journal and block resource reuse if ownership
    * was unresolved; retaining an old mapping cannot extend powered access. */
   if (!Q->SurpriseRemoved && HasOwnedState(D)) D->ReleaseFaulted=TRUE;
-  D->Core.Active=0; D->SeenStart=FALSE; D->PmicGateToken=0; Q->Controller=NULL;
+  D->Core.Active=0; D->SeenStart=FALSE; D->PmicGateToken=0;
+  KeAcquireSpinLock(&Q->ReferenceLock,&Irql);
+  Q->Controller=NULL;
+  KeReleaseSpinLock(&Q->ReferenceLock,Irql);
   for (I=0;I<2;I++) if (D->LnaToken[I]) {
     D->LnaToken[I]=0; Drop++;
   }
@@ -742,6 +790,8 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
   if (!D) return STATUS_INVALID_PARAMETER;
   MgAcquireConfigurationLock(D);
   if (D->Interfaces->SurpriseRemoved) {
+    /* The removal flag can be published before its handler takes this lock. */
+    BeginTransition(D);
     MgReleaseConfigurationLock(D); return STATUS_SUCCESS;
   }
   if (D->ConnPinsToken) {
@@ -787,6 +837,8 @@ NTSTATUS MgInformation(PVOID Context,PCLIENT_CONTROLLER_BASIC_INFORMATION Info) 
   Info->Size=sizeof(*Info); Info->TotalPins=MG_TOTAL_PINS; Info->NumberOfPinsPerBank=32;
   Info->Flags.MemoryMappedController=TRUE; Info->Flags.FormatIoRequestsAsMasks=TRUE;
   Info->Flags.EmulateDebouncing=TRUE; Info->Flags.EmulateActiveBoth=TRUE;
+  /* EINT stays in D0 during system S0 idle. GpioClx must keep both device
+   * and bank idle power management disabled while GPIO wake is armed. */
   return STATUS_SUCCESS;
 }
 static NTSTATUS Pin(unsigned Bank,unsigned Number,unsigned *Global) {
@@ -1075,6 +1127,7 @@ NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,MG_INTERFACE_CONTEXT);
   S=WdfObjectAllocateContext(Device,&A,(PVOID *)&Q); if (!NT_SUCCESS(S)) return S;
   Q->Device=Device; KeInitializeMutex(&Q->Gate,0); KeInitializeSpinLock(&Q->ReferenceLock);
+  ExInitializeRundownProtection(&Q->PmicGateRundown);
   S=GPIO_CLX_ProcessAddDevicePostDeviceCreate(Driver,Device); if (!NT_SUCCESS(S)) return S;
   Interface.Header.Size=sizeof(Interface); Interface.Header.Version=MTK_GPS_LNA_INTERFACE_VERSION;
   Interface.Header.Context=Q; Interface.Header.InterfaceReference=MgInterfaceReference;

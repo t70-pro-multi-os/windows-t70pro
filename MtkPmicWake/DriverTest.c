@@ -1,0 +1,536 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Exercise the actual ARM64 KMDF owner and dispatch with mocked providers. */
+#include <ntddk.h>
+#include <wdf.h>
+#include <acpiioct.h>
+
+static NTSTATUS TestLinks(const GUID *,PDEVICE_OBJECT,ULONG,PWSTR *);
+static void TestFree(PVOID);
+static void TestUnicode(PUNICODE_STRING,PCWSTR);
+static NTSTATUS TestDelay(KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
+#undef IoGetDeviceInterfaces
+#undef ExFreePool
+#undef RtlInitUnicodeString
+#undef KeDelayExecutionThread
+#define IoGetDeviceInterfaces TestLinks
+#define ExFreePool TestFree
+#define RtlInitUnicodeString TestUnicode
+#define KeDelayExecutionThread TestDelay
+#include "Driver.c"
+
+#define DEV ((WDFDEVICE)0x10)
+#define DRIVER ((WDFDRIVER)0x11)
+#define INIT ((PWDFDEVICE_INIT)0x12)
+#define RAW ((WDFCMRESLIST)0x15)
+#define TRANS ((WDFCMRESLIST)0x16)
+#define LOCK ((WDFWAITLOCK)0x20)
+#define TIMER ((WDFTIMER)0x21)
+#define IRQ ((WDFINTERRUPT)0x22)
+#define GATE ((WDFIOTARGET)0x25)
+#define KEYS ((WDFIOTARGET)0x26)
+#define PDO ((WDFIOTARGET)0x27)
+#define ROUTE ((uint32_t)(MTK_RTC_ROUTE_TOKEN|123U))
+#define CHECK(C) do { ++MtkPmicWakeAssertionCount; if (!(C) && !Failure) Failure=__LINE__; } while (0)
+
+static PMIC_WAKE_DEVICE Device;
+static WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
+static WDF_POWER_POLICY_EVENT_CALLBACKS Policy;
+static WDF_INTERRUPT_CONFIG Interrupt;
+static CM_PARTIAL_RESOURCE_DESCRIPTOR Raw,Translated;
+static WDFFUNC Functions[WdfFunctionTableNumEntries];
+const WDFFUNC *WdfFunctions=Functions;
+PWDF_DRIVER_GLOBALS WdfDriverGlobals;
+BOOLEAN WdfClientVersionHigherThanFramework;
+ULONG WdfStructureCount;
+WDF_STRUCT_INFO WdfStructures;
+__declspec(dllexport) volatile ULONG MtkPmicWakeAssertionCount;
+
+static unsigned Failure,TargetCalls,OpenCalls,CloseCalls,Deletes,References,ReadCalls,ServiceCalls;
+static unsigned AcquireCalls,ReleaseCalls,DelayCalls,KeyCalls,HoldCalls,UnholdCalls,NotifyCalls;
+static unsigned TimerStarts,TimerStops,RouteBusy,ReleaseBusy,NotifyBusy,TranslatedCount;
+static uint32_t Root,LatchedAlarm,NextAlarm;
+static uint32_t LastNotification;
+static uint16_t Keys;
+static BOOLEAN Locked,TimerQueued,LineAsserted,MultipleGate,NoKey,KeyBusy,MaskHeld;
+static BOOLEAN MalformedNotify;
+static MALI_RESULT ReadResult;
+
+static NTSTATUS TestLinks(const GUID *Guid,PDEVICE_OBJECT Pdo,ULONG Flags,PWSTR *Links)
+{
+  static const GUID KeyDevice=GUID_DEVINTERFACE_MTK_BUTTONS_POWER_KEY;
+  static WCHAR GateLinks[]={L'G',0,0};
+  static WCHAR TwoGates[]={L'G',0,L'g',0,0};
+  static WCHAR KeyLinks[]={L'K',0,0};
+  static WCHAR NoKeys[]={0};
+  CHECK(!Pdo && !Flags);
+  if (Guid->Data1==GUID_DEVINTERFACE_MTK_PMIC_IRQ_GATE.Data1)
+    *Links=MultipleGate?TwoGates:GateLinks;
+  else {
+    CHECK(Guid->Data1==KeyDevice.Data1);
+    *Links=NoKey?NoKeys:KeyLinks;
+  }
+  return STATUS_SUCCESS;
+}
+
+static void TestFree(PVOID Buffer) { CHECK(Buffer!=NULL); }
+
+static void TestUnicode(PUNICODE_STRING Link,PCWSTR Buffer)
+{
+  USHORT Length=0;
+  while (Buffer[Length]) ++Length;
+  Link->Length=Length*sizeof(WCHAR);
+  Link->MaximumLength=Link->Length+sizeof(WCHAR);
+  Link->Buffer=(PWSTR)Buffer;
+}
+
+static NTSTATUS TestDelay(KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Delay)
+{
+  CHECK(Mode==KernelMode && !Alertable && Delay->QuadPart==WDF_REL_TIMEOUT_IN_MS(5));
+  ++DelayCalls;
+  return STATUS_SUCCESS;
+}
+
+MALI_RESULT MtkSpmRtcReadPmicEvents(MTK_RTC_PMIC_EVENTS *Events)
+{
+  ++ReadCalls;
+  if (ReadResult!=MaliOk) return ReadResult;
+  *Events=(MTK_RTC_PMIC_EVENTS){.Summary=Root,.KeyStatus=Keys,.Generation=LatchedAlarm};
+  return MaliOk;
+}
+
+MALI_RESULT MtkSpmRtcAcquireEventRoute(MTK_RTC_PMIC_EVENTS *Events)
+{
+  CHECK(Locked);
+  ++AcquireCalls;
+  if (RouteBusy) { --RouteBusy; return MaliBusy; }
+  *Events=(MTK_RTC_PMIC_EVENTS){.Generation=ROUTE};
+  return MaliOk;
+}
+
+MALI_RESULT MtkSpmRtcReleaseEventRoute(uint32_t Token,MTK_RTC_PMIC_EVENTS *Events)
+{
+  CHECK(Token==ROUTE && !Locked && !Device.Online && !TimerQueued);
+  ++ReleaseCalls;
+  if (ReleaseBusy) { --ReleaseBusy; return MaliBusy; }
+  *Events=(MTK_RTC_PMIC_EVENTS){.Generation=ROUTE};
+  return MaliOk;
+}
+
+MALI_RESULT MtkSpmRtcServicePmicAlarm(uint32_t Token,MTK_RTC_PMIC_EVENTS *Events)
+{
+  CHECK(Token==ROUTE && Locked && MaskHeld);
+  ++ServiceCalls;
+  if (NextAlarm) {
+    LatchedAlarm=NextAlarm;
+    NextAlarm=0;
+  }
+  *Events=(MTK_RTC_PMIC_EVENTS){.Summary=Root,.KeyStatus=Keys,.Generation=LatchedAlarm};
+  return MaliOk;
+}
+
+static NTSTATUS NTAPI HoldGate(PVOID Context,PULONGLONG Token)
+{
+  CHECK(Context==(PVOID)GATE && Locked && !MaskHeld);
+  *Token=++HoldCalls;
+  MaskHeld=TRUE;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI UnholdGate(PVOID Context,ULONGLONG Token)
+{
+  CHECK(Context==(PVOID)GATE && Locked && MaskHeld && Token==HoldCalls);
+  ++UnholdCalls;
+  if (LineAsserted) return STATUS_DEVICE_BUSY;
+  MaskHeld=FALSE;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI DrainKey(PVOID Context)
+{
+  CHECK(Context==(PVOID)KEYS && MaskHeld && Locked && Keys==5);
+  ++KeyCalls;
+  if (KeyBusy) return STATUS_DEVICE_BUSY;
+  Keys=0;
+  Root&=~PMIC_PSC_PENDING;
+  return STATUS_SUCCESS;
+}
+
+static void DropReference(PVOID Context)
+{
+  CHECK((Context==(PVOID)GATE || Context==(PVOID)KEYS) && References && !Locked);
+  --References;
+}
+
+static PVOID Context(PWDF_DRIVER_GLOBALS G,WDFOBJECT Object,PCWDF_OBJECT_CONTEXT_TYPE_INFO Type)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Object==(WDFOBJECT)DEV && Type->ContextSize==sizeof(Device));
+  return &Device;
+}
+
+static void RegisterPnp(PWDF_DRIVER_GLOBALS G,PWDFDEVICE_INIT Init,PWDF_PNPPOWER_EVENT_CALLBACKS C)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Init==INIT);
+  Pnp=*C;
+}
+
+static void RegisterPolicy(PWDF_DRIVER_GLOBALS G,PWDFDEVICE_INIT Init,PWDF_POWER_POLICY_EVENT_CALLBACKS C)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Init==INIT);
+  Policy=*C;
+}
+
+static NTSTATUS CreateDevice(PWDF_DRIVER_GLOBALS G,PWDFDEVICE_INIT *Init,
+    PWDF_OBJECT_ATTRIBUTES Attributes,WDFDEVICE *Output)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(*Init==INIT && Attributes->ContextTypeInfo->ContextSize==sizeof(Device));
+  *Output=DEV;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS IdleSettings(PWDF_DRIVER_GLOBALS G,WDFDEVICE WdfDevice,
+    PWDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Settings)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(WdfDevice==DEV && Settings->IdleCaps==IdleCanWakeFromS0 &&
+        Settings->DxState==PowerDeviceD3 && Settings->ExcludeD3Cold==WdfTrue);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS CreateLock(PWDF_DRIVER_GLOBALS G,PWDF_OBJECT_ATTRIBUTES Attr,WDFWAITLOCK *Out)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Attr->ParentObject==(WDFOBJECT)DEV);
+  *Out=LOCK;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS TakeLock(PWDF_DRIVER_GLOBALS G,WDFWAITLOCK Handle,LONGLONG *Timeout)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Handle==LOCK && !Timeout && !Locked);
+  Locked=TRUE;
+  return STATUS_SUCCESS;
+}
+
+static VOID DropLock(PWDF_DRIVER_GLOBALS G,WDFWAITLOCK Handle)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Handle==LOCK && Locked);
+  Locked=FALSE;
+}
+
+static NTSTATUS CreateTimer(PWDF_DRIVER_GLOBALS G,PWDF_TIMER_CONFIG Config,
+                            PWDF_OBJECT_ATTRIBUTES Attr,WDFTIMER *Out)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Config->EvtTimerFunc==PmicWakeRecover && !Config->Period && !Config->AutomaticSerialization);
+  CHECK(Attr->ExecutionLevel==WdfExecutionLevelPassive && Attr->ParentObject==(WDFOBJECT)DEV);
+  *Out=TIMER;
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN StartTimer(PWDF_DRIVER_GLOBALS G,WDFTIMER Handle,LONGLONG Delay)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Handle==TIMER && Locked && Delay<0 && Delay>=WDF_REL_TIMEOUT_IN_MS(PMIC_RETRY_MAX_MS));
+  CHECK(Device.WorkerEnabled && Device.Online);
+  ++TimerStarts;
+  TimerQueued=TRUE;
+  return FALSE;
+}
+
+static BOOLEAN StopTimer(PWDF_DRIVER_GLOBALS G,WDFTIMER Handle,BOOLEAN Wait)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Handle==TIMER && Wait && !Locked && !Device.Online && !Device.WorkerEnabled);
+  ++TimerStops;
+  TimerQueued=FALSE;
+  return TRUE;
+}
+
+static WDFOBJECT TimerParent(PWDF_DRIVER_GLOBALS G,WDFTIMER Handle)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Handle==TIMER);
+  return (WDFOBJECT)DEV;
+}
+
+static ULONG Count(PWDF_DRIVER_GLOBALS G,WDFCMRESLIST List)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(List==RAW || List==TRANS);
+  return List==RAW?1:TranslatedCount;
+}
+
+static PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor(PWDF_DRIVER_GLOBALS G,WDFCMRESLIST List,ULONG Index)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(!Index && (List==RAW || List==TRANS));
+  return List==RAW?&Raw:&Translated;
+}
+
+static NTSTATUS CreateInterrupt(PWDF_DRIVER_GLOBALS G,WDFDEVICE WdfDevice,
+    PWDF_INTERRUPT_CONFIG Config,PWDF_OBJECT_ATTRIBUTES Attr,WDFINTERRUPT *Out)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(WdfDevice==DEV && !Attr && References==2 && ReadCalls);
+  CHECK(Config->PassiveHandling && Config->CanWakeDevice && !Config->AutomaticSerialization);
+  CHECK(Config->InterruptRaw==&Raw && Config->InterruptTranslated==&Translated && Config->WaitLock==LOCK);
+  Interrupt=*Config;
+  *Out=IRQ;
+  return STATUS_SUCCESS;
+}
+
+static WDFDEVICE InterruptDevice(PWDF_DRIVER_GLOBALS G,WDFINTERRUPT Handle)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Handle==IRQ);
+  return DEV;
+}
+
+static NTSTATUS CreateTarget(PWDF_DRIVER_GLOBALS G,WDFDEVICE WdfDevice,
+    PWDF_OBJECT_ATTRIBUTES Attr,WDFIOTARGET *Out)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(WdfDevice==DEV && !Attr && TargetCalls<2);
+  *Out=TargetCalls++?KEYS:GATE;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS OpenTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T,PWDF_IO_TARGET_OPEN_PARAMS Params)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Params->Type==WdfIoTargetOpenByName && Params->TargetDeviceName.Length==sizeof(WCHAR));
+  CHECK((T==GATE && Params->TargetDeviceName.Buffer[0]==L'G') ||
+        (T==KEYS && Params->TargetDeviceName.Buffer[0]==L'K'));
+  ++OpenCalls;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS QueryTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T,const GUID *Query,
+    PINTERFACE Header,USHORT Size,USHORT Version,PVOID Data)
+{
+  static const GUID KeyQuery=GUID_MTK_BUTTONS_POWER_KEY_QUERY_V1;
+  UNREFERENCED_PARAMETER(G);
+  CHECK(!Data && Version==1 && (T==GATE || T==KEYS));
+  Header->Size=Size;
+  Header->Version=Version;
+  Header->Context=(PVOID)T;
+  Header->InterfaceDereference=DropReference;
+  if (T==GATE) {
+    MTK_PMIC_IRQ_GATE_INTERFACE *Interface=(MTK_PMIC_IRQ_GATE_INTERFACE *)Header;
+    CHECK(Query->Data1==GUID_MTK_PMIC_IRQ_GATE_INTERFACE_V1.Data1 && Size==sizeof(*Interface));
+    Interface->Acquire=HoldGate;
+    Interface->Release=UnholdGate;
+  } else {
+    MTK_BUTTONS_POWER_KEY_INTERFACE *Interface=(MTK_BUTTONS_POWER_KEY_INTERFACE *)Header;
+    CHECK(Query->Data1==KeyQuery.Data1 && Size==sizeof(*Interface));
+    Interface->DrainCapturedPowerKey=DrainKey;
+  }
+  ++References;
+  return STATUS_SUCCESS;
+}
+
+static void CloseTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(T==GATE || T==KEYS);
+  ++CloseCalls;
+}
+
+static void DeleteObject(PWDF_DRIVER_GLOBALS G,WDFOBJECT T)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(T==(WDFOBJECT)GATE || T==(WDFOBJECT)KEYS);
+  ++Deletes;
+}
+
+static WDFIOTARGET LocalTarget(PWDF_DRIVER_GLOBALS G,WDFDEVICE WdfDevice)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(WdfDevice==DEV && !Locked);
+  return PDO;
+}
+
+static NTSTATUS Notify(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target,WDFREQUEST Request,ULONG Code,
+    PWDF_MEMORY_DESCRIPTOR Input,PWDF_MEMORY_DESCRIPTOR Output,
+    PWDF_REQUEST_SEND_OPTIONS Options,PULONG_PTR Returned)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Target==PDO && !Request && Code==IOCTL_ACPI_EVAL_METHOD && !Locked && Device.Notifying);
+  CHECK(Input->Type==WdfMemoryDescriptorTypeBuffer && Output->Type==WdfMemoryDescriptorTypeBuffer);
+  ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER *In=Input->u.BufferType.Buffer;
+  PACPI_EVAL_OUTPUT_BUFFER Out=Output->u.BufferType.Buffer;
+  CHECK(In->Signature==ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER_SIGNATURE);
+  CHECK(In->MethodName[0]=='P' && In->MethodName[1]=='N' && In->MethodName[2]=='T' && In->MethodName[3]=='F');
+  CHECK(In->IntegerArgument==LatchedAlarm && Input->u.BufferType.Length==sizeof(*In));
+  CHECK(Options->Timeout==WDF_REL_TIMEOUT_IN_MS(200) && (Options->Flags&WDF_REQUEST_SEND_OPTION_TIMEOUT));
+  ++NotifyCalls;
+  if (NotifyBusy) { --NotifyBusy; return STATUS_IO_TIMEOUT; }
+  LastNotification=In->IntegerArgument;
+  Out->Signature=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+  Out->Length=sizeof(*Out);
+  Out->Count=1;
+  Out->Argument[0].Type=ACPI_METHOD_ARGUMENT_INTEGER;
+  Out->Argument[0].DataLength=MalformedNotify?5:sizeof(ULONG);
+  Out->Argument[0].Argument=0;
+  *Returned=Out->Length;
+  return STATUS_SUCCESS;
+}
+
+static void SetupFunctions(void)
+{
+  Functions[WdfObjectGetTypedContextWorkerTableIndex]=(WDFFUNC)Context;
+  Functions[WdfDeviceInitSetPnpPowerEventCallbacksTableIndex]=(WDFFUNC)RegisterPnp;
+  Functions[WdfDeviceInitSetPowerPolicyEventCallbacksTableIndex]=(WDFFUNC)RegisterPolicy;
+  Functions[WdfDeviceCreateTableIndex]=(WDFFUNC)CreateDevice;
+  Functions[WdfDeviceAssignS0IdleSettingsTableIndex]=(WDFFUNC)IdleSettings;
+  Functions[WdfWaitLockCreateTableIndex]=(WDFFUNC)CreateLock;
+  Functions[WdfWaitLockAcquireTableIndex]=(WDFFUNC)TakeLock;
+  Functions[WdfWaitLockReleaseTableIndex]=(WDFFUNC)DropLock;
+  Functions[WdfTimerCreateTableIndex]=(WDFFUNC)CreateTimer;
+  Functions[WdfTimerStartTableIndex]=(WDFFUNC)StartTimer;
+  Functions[WdfTimerStopTableIndex]=(WDFFUNC)StopTimer;
+  Functions[WdfTimerGetParentObjectTableIndex]=(WDFFUNC)TimerParent;
+  Functions[WdfCmResourceListGetCountTableIndex]=(WDFFUNC)Count;
+  Functions[WdfCmResourceListGetDescriptorTableIndex]=(WDFFUNC)Descriptor;
+  Functions[WdfInterruptCreateTableIndex]=(WDFFUNC)CreateInterrupt;
+  Functions[WdfInterruptGetDeviceTableIndex]=(WDFFUNC)InterruptDevice;
+  Functions[WdfIoTargetCreateTableIndex]=(WDFFUNC)CreateTarget;
+  Functions[WdfIoTargetOpenTableIndex]=(WDFFUNC)OpenTarget;
+  Functions[WdfIoTargetQueryForInterfaceTableIndex]=(WDFFUNC)QueryTarget;
+  Functions[WdfIoTargetCloseTableIndex]=(WDFFUNC)CloseTarget;
+  Functions[WdfObjectDeleteTableIndex]=(WDFFUNC)DeleteObject;
+  Functions[WdfDeviceGetIoTargetTableIndex]=(WDFFUNC)LocalTarget;
+  Functions[WdfIoTargetSendIoctlSynchronouslyTableIndex]=(WDFFUNC)Notify;
+}
+
+static void RunTimer(void)
+{
+  CHECK(TimerQueued);
+  TimerQueued=FALSE;
+  PmicWakeRecover(TIMER);
+}
+
+static BOOLEAN RunIsr(void)
+{
+  CHECK(!Locked);
+  Locked=TRUE;
+  BOOLEAN Claimed=Interrupt.EvtInterruptIsr(IRQ,0);
+  Locked=FALSE;
+  return Claimed;
+}
+
+int TestMain(void)
+{
+  SetupFunctions();
+  Raw.Type=Translated.Type=CmResourceTypeInterrupt;
+  Raw.ShareDisposition=CmResourceShareDeviceExclusive;
+  Translated.ShareDisposition=CmResourceShareDriverExclusive;
+  CHECK(PmicWakeAdd(DRIVER,INIT)==STATUS_SUCCESS && Pnp.EvtDevicePrepareHardware &&
+        Policy.EvtDeviceArmWakeFromS0==PmicWakeArm && !Policy.EvtDeviceArmWakeFromSx);
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_DEVICE_CONFIGURATION_ERROR);
+  TranslatedCount=1;
+  Raw.Flags=CM_RESOURCE_INTERRUPT_LATCHED;
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_DEVICE_CONFIGURATION_ERROR && !ReadCalls);
+  Raw.Flags=0;
+  Translated.Flags=CM_RESOURCE_INTERRUPT_MESSAGE;
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_DEVICE_CONFIGURATION_ERROR && !TargetCalls);
+  Translated.Flags=CM_RESOURCE_INTERRUPT_WAKE_HINT;
+
+  ReadResult=MaliUnsupported;
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_NOT_SUPPORTED && !TargetCalls);
+  ReadResult=MaliOk;
+  MultipleGate=TRUE;
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_DEVICE_CONFIGURATION_ERROR && !TargetCalls);
+  MultipleGate=FALSE;
+  NoKey=TRUE;
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_DEVICE_CONFIGURATION_ERROR &&
+        TargetCalls==1 && CloseCalls==1 && Deletes==1 && !References);
+  TargetCalls=0;
+  NoKey=FALSE;
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_SUCCESS && TargetCalls==2 && Device.Interrupt==IRQ);
+  CHECK(!RunIsr() && !ServiceCalls);
+
+  RouteBusy=1;
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2 &&
+        DelayCalls==1 && Device.RouteToken==ROUTE && Device.Online);
+  Locked=TRUE;
+  CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && Device.Connected);
+  Locked=FALSE;
+  CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_DEVICE_BUSY);
+  CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  RunTimer();
+  CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_SUCCESS && !MaskHeld && !TimerQueued &&
+        HoldCalls==1 && UnholdCalls==1 && !NotifyCalls);
+
+  Root=PMIC_PSC_PENDING;
+  Keys=5;
+  KeyBusy=TRUE;
+  NotifyBusy=1;
+  NextAlarm=42;
+  CHECK(RunIsr() && KeyCalls==1 && Device.RetryDispatch && Device.GateToken && MaskHeld && TimerQueued);
+  CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_DEVICE_BUSY && !NotifyCalls && Device.PendingAlarm==42);
+  RunTimer();
+  CHECK(NotifyCalls==1 && Device.PendingAlarm==42 && MaskHeld && TimerQueued && Keys==5);
+  KeyBusy=FALSE;
+  LineAsserted=TRUE;
+  RunTimer();
+  CHECK(NotifyCalls==2 && LastNotification==42 && !Device.PendingAlarm &&
+        Device.RetryDispatch && Device.GateToken && MaskHeld && !Keys && TimerQueued);
+  LineAsserted=FALSE;
+  RunTimer();
+  CHECK(!MaskHeld && !Device.GateToken && !Device.RetryDispatch && !TimerQueued && NotifyCalls==2);
+  CHECK(RunIsr() && !TimerQueued && NotifyCalls==2);
+
+  NextAlarm=43;
+  MalformedNotify=TRUE;
+  CHECK(RunIsr() && TimerQueued);
+  RunTimer();
+  CHECK(Device.PendingAlarm==43 && TimerQueued && Device.NotifiedAlarm==42);
+  MalformedNotify=FALSE;
+  RunTimer();
+  CHECK(Device.NotifiedAlarm==43 && !Device.PendingAlarm && !TimerQueued && NotifyCalls==4);
+
+  CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && !Device.Online);
+  unsigned Before=TimerStarts;
+  NextAlarm=44;
+  CHECK(RunIsr() && TimerStarts==Before && Device.PendingAlarm==44);
+  Locked=TRUE;
+  CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS && !Device.Connected);
+  Locked=FALSE;
+  CHECK(!RunIsr() && TimerStarts==Before);
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2);
+  Locked=TRUE;
+  CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS);
+  Locked=FALSE;
+  CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  RunTimer();
+  CHECK(Device.NotifiedAlarm==44 && NotifyCalls==5 && !TimerQueued);
+
+  /* A wake-capable interrupt stays connected during S0 idle. WDF restores
+     D0 before invoking the wake ISR, and runs D0Ready afterwards. */
+  CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_SUCCESS);
+  CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && Device.Connected);
+  Before=TimerStarts;
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2);
+  NextAlarm=45;
+  CHECK(RunIsr() && TimerStarts==Before && Device.PendingAlarm==45);
+  CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  RunTimer();
+  CHECK(Device.NotifiedAlarm==45 && NotifyCalls==6 && !TimerQueued);
+
+  CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Locked=TRUE;
+  CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS);
+  Locked=FALSE;
+  ReleaseBusy=1;
+  CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS && ReleaseCalls==2 &&
+        DelayCalls==2 && !Device.RouteToken && !Device.Interrupt && !References);
+  CHECK(OpenCalls==3 && CloseCalls==3 && Deletes==3 && TimerStops==4 && !Locked);
+  return (int)Failure;
+}

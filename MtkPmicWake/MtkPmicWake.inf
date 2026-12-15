@@ -1,0 +1,39 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=12/15/2026,0.1.0.0
+CatalogFile=MtkPmicWake.cat
+PnpLockdown=1
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+%Description%=Install,ACPI\HANA67C9
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+MtkPmicWake.sys=1
+[Install.NT]
+CopyFiles=DriverCopy
+[DriverCopy]
+MtkPmicWake.sys
+[Install.NT.Services]
+AddService=MtkPmicWake,0x00000002,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\MtkPmicWake.sys
+[Install.NT.Wdf]
+KmdfService=MtkPmicWake,Wdf
+[Wdf]
+KmdfLibraryVersion=1.33
+[Strings]
+Provider="MT6789 Port Project"
+Description="MediaTek MT6789 PMIC interrupt and wake"
+Disk="MT6789 ARM64 PMIC wake driver"

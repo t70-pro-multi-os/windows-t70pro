@@ -8,7 +8,7 @@ root=Path(__file__).resolve().parent.parent
 if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
     print(
         "usage: Windows/build.py [TARGET] [--test] [--output-dir PATH]\n"
-        "Targets: --sd, --sd-power-test, --pmic-prm-test, --cpu, --thermal, --buttons, --battery,\n"
+        "Targets: --sd, --sd-power-test, --pmic-prm-test, --pmic-wake, --cpu, --thermal, --buttons, --battery,\n"
         "         --usb, --gpio, --himax, --ufs, --ufs-power, --display, --spm, --wwan-driver, --wwan-ring-test (CCCI/CCIF and DPMAIF cores)\n"
         "         --mali (MtkMali, MtkMaliBoard and MtkMaliSoc packages via Windows/MtkMali/package.py)\n"
         "         --systimer (always-on timer HAL extension via Windows/MtkSystTimer/build.py)\n"
@@ -22,7 +22,7 @@ except ValueError as error:
     raise SystemExit(str(error))
 if '--locked' not in sys.argv:
     os.execv(root/'Resources/Scripts/with-build-lock',[
-        str(root/'Resources/Scripts/with-build-lock'),'MT6789','Compile Windows ARM64 '+('firmware TPM NV store' if '--tpm-nv' in sys.argv else 'Mali GPU packages' if '--mali' in sys.argv else 'always-on timer HAL extension' if '--systimer' in sys.argv else 'NDIS WWAN miniport' if '--wwan-driver' in sys.argv else 'CCCI/CCIF, DPMAIF and WDM DMA cores with host checks' if '--wwan-ring-test' in sys.argv else 'PMIC PRM host client test' if '--pmic-prm-test' in sys.argv else 'SD power client' if '--sd-power-test' in sys.argv else 'SoC power and clock controller' if '--spm' in sys.argv else 'MSDC SD host' if '--sd' in sys.argv else 'MediaTek CPU performance domains' if '--cpu' in sys.argv else 'MediaTek thermal sensors' if '--thermal' in sys.argv else 'Windows battery and gauge miniport' if '--battery' in sys.argv else 'physical power/volume button provider' if '--buttons' in sys.argv else 'MUSB UCX USB2 host controller' if '--usb' in sys.argv else 'GpioClx controller' if '--gpio' in sys.argv else 'Himax VHF touch driver' if '--himax' in sys.argv else 'UFS PRM power filter' if '--ufs-power' in sys.argv else 'UFS Storport miniport' if '--ufs' in sys.argv else 'display-only driver' if '--display' in sys.argv else 'SpbCx driver'),'--',
+        str(root/'Resources/Scripts/with-build-lock'),'MT6789','Compile Windows ARM64 '+('firmware TPM NV store' if '--tpm-nv' in sys.argv else 'Mali GPU packages' if '--mali' in sys.argv else 'always-on timer HAL extension' if '--systimer' in sys.argv else 'NDIS WWAN miniport' if '--wwan-driver' in sys.argv else 'CCCI/CCIF, DPMAIF and WDM DMA cores with host checks' if '--wwan-ring-test' in sys.argv else 'PMIC PRM host client test' if '--pmic-prm-test' in sys.argv else 'PMIC GPIO interrupt and wake' if '--pmic-wake' in sys.argv else 'SD power client' if '--sd-power-test' in sys.argv else 'SoC power and clock controller' if '--spm' in sys.argv else 'MSDC SD host' if '--sd' in sys.argv else 'MediaTek CPU performance domains' if '--cpu' in sys.argv else 'MediaTek thermal sensors' if '--thermal' in sys.argv else 'Windows battery and gauge miniport' if '--battery' in sys.argv else 'physical power/volume button provider' if '--buttons' in sys.argv else 'MUSB UCX USB2 host controller' if '--usb' in sys.argv else 'GpioClx controller' if '--gpio' in sys.argv else 'Himax VHF touch driver' if '--himax' in sys.argv else 'UFS PRM power filter' if '--ufs-power' in sys.argv else 'UFS Storport miniport' if '--ufs' in sys.argv else 'display-only driver' if '--display' in sys.argv else 'SpbCx driver'),'--',
         sys.executable,__file__,'--locked',*sys.argv[1:]])
 os.chdir(root)
 if '--systimer' in sys.argv:
@@ -42,6 +42,7 @@ wwan_driver='--wwan-driver' in sys.argv
 thermal='--thermal' in sys.argv
 cpu='--cpu' in sys.argv
 buttons='--buttons' in sys.argv
+pmic_wake='--pmic-wake' in sys.argv
 battery='--battery' in sys.argv
 tpm_nv='--tpm-nv' in sys.argv
 crt=next((t/'msvc-crt-headers').rglob('excpt.h')).parent
@@ -74,8 +75,8 @@ spm='--spm' in sys.argv
 display='--display' in sys.argv
 sd='--sd' in sys.argv
 wwan_ring_test='--wwan-ring-test' in sys.argv
-i2c=not any((battery,buttons,display,sd,ufs_power,spm,ufs,gpio,himax,cpu,thermal,usb,wwan_ring_test,wwan_driver,tpm_nv))
-if sum((buttons,battery,usb,gpio,himax,ufs,ufs_power,spm,display,thermal,cpu,sd,wwan_ring_test,wwan_driver,tpm_nv))>1: raise SystemExit('Choose one target')
+i2c=not any((battery,buttons,pmic_wake,display,sd,ufs_power,spm,ufs,gpio,himax,cpu,thermal,usb,wwan_ring_test,wwan_driver,tpm_nv))
+if sum((buttons,pmic_wake,battery,usb,gpio,himax,ufs,ufs_power,spm,display,thermal,cpu,sd,wwan_ring_test,wwan_driver,tpm_nv))>1: raise SystemExit('Choose one target')
 framework_driver=not (display or ufs or ufs_power or spm or sd or wwan_driver)
 wdm_image=True
 driver_entry='DriverEntry' if wwan_driver else 'FxDriverEntry' if framework_driver else 'GsDriverEntry'
@@ -91,6 +92,10 @@ elif wwan_driver:
              w/'MtkWwan/DpmaifSgCore.c']
     driver_name='MtkWwan'
     inf_source=w/'MtkWwan/MtkWwan.inf'
+elif pmic_wake:
+    sources=[w/'MtkPmicWake/Driver.c',w/'MtkSpm/PmicWakeDispatch.c',w/'MtkSpm/RtcEventsPrm.c']
+    driver_name='MtkPmicWake'
+    inf_source=w/'MtkPmicWake/MtkPmicWake.inf'
 elif spm:
     sources=[w/'MtkSpm/Entry.c',w/'MtkSpm/Host.c',w/'MtkSpm/Spm.c',w/'MtkSpm/PmicPrm.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c',
@@ -406,6 +411,22 @@ if '--test' in sys.argv and sd:
     subprocess.run([str(Python),str(w/'test-request.py'),str(exe),
         '--test-name','MtkSd','--report',str(b/'MtkSd-tests.json'),
         '--production-source',str(sources[0]),'--test-source',str(test_source)],check=True)
+    raise SystemExit(0)
+if '--test' in sys.argv and pmic_wake:
+    test_source=w/'MtkPmicWake/DriverTest.c'
+    objects=[]
+    for source in (test_source,w/'MtkSpm/PmicWakeDispatch.c'):
+        obj=b/(source.stem+'-pmic-wake-test.obj')
+        run(flags+['/Gy','/GS-','/D_NTOSKRNL_',str(source),'/Fo'+str(obj)],obj.stem)
+        objects.append(str(obj))
+    exe=b/'MtkPmicWakeDriverTests.exe'
+    run(['lld-link','/nologo','/machine:arm64','/subsystem:native','/entry:TestMain',
+         '/nodefaultlib','/opt:ref','/out:'+str(exe),*objects,
+         str(wdk/'Lib/10.0.26100.0/km/ARM64/ntoskrnl.lib')],'MtkPmicWake-tests-link')
+    subprocess.run([str(Python),str(w/'test-request.py'),str(exe),
+        '--test-name','MtkPmicWake','--report',str(b/'MtkPmicWake-driver-tests.json'),
+        '--production-source',str(w/'MtkPmicWake/Driver.c'),
+        '--production-source',str(w/'MtkSpm/PmicWakeDispatch.c'),'--test-source',str(test_source)],check=True)
     raise SystemExit(0)
 if '--test' in sys.argv and buttons:
     decoder=root/'Platforms/Teclast/t70proPkg/Tools/decode-buttons-diag.py'
@@ -964,6 +985,12 @@ if battery: source_files += [w/'MtkBattery'/name for name in ('BatteryCore.h','B
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in ('MtkPmicBroker.h','MtkGaugeCore.h',
     'MtkSc8989xOtgCore.h','StockPowerCore.h','MtkMusbPlatformCore.h')]
 if buttons: source_files += [w/'MtkButtons/PowerKeyInterface.h',w/'MtkButtons/HeadsetRouteInterface.h',w/'MtkGpio/HeadsetPinsInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/HeadsetInterface.h',w/'MtkButtons/ButtonsDiag.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
+elif pmic_wake:
+    if 'ExGetPrmInterface' not in info:
+        raise SystemExit('MtkPmicWake is missing the RTC PRM client')
+    source_files += [w/'MtkButtons/PowerKeyInterface.h',w/'MtkGpio/PmicGateInterface.h',
+                     w/'MtkSpm/RtcEventsPrm.h',w/'MtkSpm/PmicWakeDispatch.h',w/'MtkSpm/Result.h',
+                     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkRtcEventWire.h']
 elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/BacklightPwm.h',w/'MtkDisplay/bdd.hxx',w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx']
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]
 elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h']

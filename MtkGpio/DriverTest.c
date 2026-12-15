@@ -19,6 +19,13 @@ KIRQL TestCurrentIrql(void);
 VOID TestInitializeSpinLock(PKSPIN_LOCK Lock);
 VOID TestAcquireSpinLock(PKSPIN_LOCK Lock,PKIRQL OldIrql);
 VOID TestReleaseSpinLock(PKSPIN_LOCK Lock,KIRQL OldIrql);
+VOID TestEnterCriticalRegion(VOID);
+VOID TestLeaveCriticalRegion(VOID);
+VOID TestInitializeRundownProtection(PEX_RUNDOWN_REF Ref);
+BOOLEAN TestAcquireRundownProtection(PEX_RUNDOWN_REF Ref);
+VOID TestReleaseRundownProtection(PEX_RUNDOWN_REF Ref);
+VOID TestWaitForRundownProtectionRelease(PEX_RUNDOWN_REF Ref);
+VOID TestReInitializeRundownProtection(PEX_RUNDOWN_REF Ref);
 NTSTATUS TestWriteRegistry(ULONG RelativeTo,PCWSTR Path,PCWSTR ValueName,ULONG ValueType,PVOID ValueData,ULONG ValueLength);
 #undef RtlWriteRegistryValue
 #define RtlWriteRegistryValue TestWriteRegistry
@@ -30,6 +37,13 @@ NTSTATUS TestWriteRegistry(ULONG RelativeTo,PCWSTR Path,PCWSTR ValueName,ULONG V
 #define KeInitializeSpinLock TestInitializeSpinLock
 #define KeAcquireSpinLock TestAcquireSpinLock
 #define KeReleaseSpinLock TestReleaseSpinLock
+#define KeEnterCriticalRegion TestEnterCriticalRegion
+#define KeLeaveCriticalRegion TestLeaveCriticalRegion
+#define ExInitializeRundownProtection TestInitializeRundownProtection
+#define ExAcquireRundownProtection TestAcquireRundownProtection
+#define ExReleaseRundownProtection TestReleaseRundownProtection
+#define ExWaitForRundownProtectionRelease TestWaitForRundownProtectionRelease
+#define ExReInitializeRundownProtection TestReInitializeRundownProtection
 #undef InterlockedCompareExchange
 #undef InterlockedExchange
 #undef InterlockedIncrement
@@ -69,7 +83,14 @@ static MTK_GPS_LNA_INTERFACE LnaInterface;
 static MTK_HEADSET_PINS_INTERFACE HeadsetInterface;
 static MTK_CONN_PINS_INTERFACE ConnPinsInterface;
 static MTK_PMIC_IRQ_GATE_INTERFACE PmicGateInterface;
-static BOOLEAN InterfaceMutexBusy,ConfigurationMutexBusy,ConfigurationMutexTry;
+static MG_DEVICE *PublishedController;
+static LONG PublishedRemoval;
+static unsigned CriticalDepth,PmicRundownRefs,PmicDrainsWithCaller;
+static BOOLEAN PmicRundownInitialized,PmicRundownClosed;
+static BOOLEAN DetachOnPmicRelease,CompletePmicCallOnDrain;
+static enum { PmicNoRace, PmicDisableBeforeBank, PmicCloseBeforeBank } PmicBankRace;
+static unsigned PmicBankRaceOperations;
+static ULONGLONG PmicTokenAtUnlock,PmicGenerationAtUnlock;
 static unsigned RawCount,TranslatedCount;
 static NTSTATUS AcpiStatus;
 static MG_DEVICE Device;
@@ -171,7 +192,8 @@ PVOID TestMap(PHYSICAL_ADDRESS Address,SIZE_T Length,ULONG Flags) {
 }
 VOID TestUnmap(PVOID Base,SIZE_T Length) {
   unsigned I;
-  CHECK(Length==MG_MMIO_LENGTH);
+  CHECK(Length==MG_MMIO_LENGTH && !Lna.Controller && !PublishedController &&
+        !PmicRundownRefs && !SpinDepth);
   for (I=0;I<MG_SPACES;I++) if (Base==Registers[I]) break;
   CHECK(I<MG_SPACES); Unmaps++;
 }
@@ -188,18 +210,13 @@ VOID TestInitializeMutex(PKMUTEX Mutex,ULONG Level) {
 NTSTATUS TestWaitForSingleObject(PVOID Object,KWAIT_REASON Reason,KPROCESSOR_MODE Mode,
     BOOLEAN Alertable,PLARGE_INTEGER Timeout) {
   CHECK(Reason==Executive && Mode==KernelMode && !Alertable && CurrentIrql==PASSIVE_LEVEL);
-  CHECK(!Timeout || Timeout->QuadPart==0);
+  CHECK(!Timeout && !CriticalDepth && !SpinDepth);
+  if (Timeout) return STATUS_TIMEOUT;
   if (Object==&Lna.Gate) {
     CHECK((MutexInitialized&1U) && !InterfaceMutexDepth && !ConfigurationMutexDepth);
-    if (Timeout && InterfaceMutexBusy) return STATUS_TIMEOUT;
     InterfaceMutexDepth=1;
   } else {
     CHECK(Object==&Device.ConfigurationLock && (MutexInitialized&2U) && !ConfigurationMutexDepth);
-    if (Timeout) {
-      CHECK(InterfaceMutexDepth==1);
-      if (ConfigurationMutexBusy) return STATUS_TIMEOUT;
-    }
-    ConfigurationMutexTry=Timeout!=NULL;
     ConfigurationMutexDepth=1;
     ConfigurationMutexAcquires++;
   }
@@ -213,19 +230,94 @@ LONG TestReleaseMutex(PKMUTEX Mutex,BOOLEAN Wait) {
   } else {
     CHECK(Mutex==&Device.ConfigurationLock && ConfigurationMutexDepth==1);
     ConfigurationMutexDepth=0;
-    ConfigurationMutexTry=FALSE;
   }
   return 0;
 }
 KIRQL TestCurrentIrql(void) { return CurrentIrql; }
-VOID TestInitializeSpinLock(PKSPIN_LOCK Lock) { CHECK(Lock==&Lna.ReferenceLock); SpinDepth=0; }
+VOID TestInitializeSpinLock(PKSPIN_LOCK Lock) {
+  CHECK(Lock==&Lna.ReferenceLock && !SpinDepth);
+  PublishedController=Lna.Controller;
+  PublishedRemoval=Lna.SurpriseRemoved;
+}
 VOID TestAcquireSpinLock(PKSPIN_LOCK Lock,PKIRQL OldIrql) {
   CHECK(Lock==&Lna.ReferenceLock && !SpinDepth && CurrentIrql<=DISPATCH_LEVEL);
+  CHECK(Lna.Controller==PublishedController && Lna.SurpriseRemoved==PublishedRemoval);
   *OldIrql=CurrentIrql; CurrentIrql=DISPATCH_LEVEL; SpinDepth++;
 }
 VOID TestReleaseSpinLock(PKSPIN_LOCK Lock,KIRQL OldIrql) {
   CHECK(Lock==&Lna.ReferenceLock && SpinDepth==1 && CurrentIrql==DISPATCH_LEVEL);
+  if (Lna.Controller!=PublishedController)
+    CHECK(InterfaceMutexDepth==1 && Device.PowerTransition && !PmicRundownRefs);
+  PublishedController=Lna.Controller;
+  PublishedRemoval=Lna.SurpriseRemoved;
   SpinDepth--; CurrentIrql=OldIrql;
+}
+VOID TestEnterCriticalRegion(VOID) {
+  CHECK(CurrentIrql==PASSIVE_LEVEL && !SpinDepth && !LockDepth && !CriticalDepth);
+  CriticalDepth++;
+}
+VOID TestLeaveCriticalRegion(VOID) {
+  CHECK(CurrentIrql==PASSIVE_LEVEL && !SpinDepth && !LockDepth && CriticalDepth==1);
+  CriticalDepth--;
+}
+VOID TestInitializeRundownProtection(PEX_RUNDOWN_REF Ref) {
+  CHECK(Ref==&Lna.PmicGateRundown && CurrentIrql==PASSIVE_LEVEL && !PmicRundownRefs);
+  PmicRundownInitialized=TRUE;
+  PmicRundownClosed=FALSE;
+}
+BOOLEAN TestAcquireRundownProtection(PEX_RUNDOWN_REF Ref) {
+  CHECK(Ref==&Lna.PmicGateRundown && PmicRundownInitialized &&
+        CurrentIrql==DISPATCH_LEVEL && SpinDepth==1 && CriticalDepth==1);
+  CHECK(Lna.Controller==&Device && Device.Registers[1] &&
+        !Device.PowerTransition && !Lna.SurpriseRemoved);
+  if (PmicRundownClosed) return FALSE;
+  PmicRundownRefs++;
+  return TRUE;
+}
+VOID TestReleaseRundownProtection(PEX_RUNDOWN_REF Ref) {
+  CHECK(Ref==&Lna.PmicGateRundown && PmicRundownRefs==1 &&
+        CurrentIrql==PASSIVE_LEVEL && CriticalDepth==1 && !SpinDepth && !LockDepth);
+  CHECK(Device.Registers[1] && Device.PmicGateToken==PmicTokenAtUnlock &&
+        Lna.PmicGateGeneration==PmicGenerationAtUnlock);
+  if (DetachOnPmicRelease) {
+    unsigned Before=Operations;
+    NTSTATUS Status;
+    /* Switch to teardown just after the gate handler drops the bank lock.
+     * The handler's reference stays live until the mock wait schedules it. */
+    DetachOnPmicRelease=FALSE;
+    CompletePmicCallOnDrain=TRUE;
+    CriticalDepth=0;
+    HardwareAccessible=FALSE;
+    Status=MgRelease((WDFDEVICE)7,&Device);
+    CHECK(Status==STATUS_IO_DEVICE_ERROR && !CompletePmicCallOnDrain &&
+          !PmicRundownRefs && !Lna.Controller && Unmaps==MG_SPACES && Operations==Before);
+    CriticalDepth=1;
+    return;
+  }
+  PmicRundownRefs--;
+}
+VOID TestWaitForRundownProtectionRelease(PEX_RUNDOWN_REF Ref) {
+  CHECK(Ref==&Lna.PmicGateRundown && PmicRundownInitialized && !PmicRundownClosed &&
+        CurrentIrql==PASSIVE_LEVEL && !SpinDepth && !LockDepth && !CriticalDepth &&
+        ConfigurationMutexDepth==1 && Device.PowerTransition);
+  PmicRundownClosed=TRUE;
+  if (CompletePmicCallOnDrain) {
+    ULONGLONG Token=MAXULONGLONG;
+    unsigned Before=Operations,Locks=LockCalls;
+    CHECK(PmicRundownRefs==1 && Lna.Controller==&Device && Device.Registers[1] && !Unmaps);
+    CHECK(PmicGateInterface.Acquire(&Lna,&Token)==STATUS_DEVICE_NOT_READY && !Token &&
+          Operations==Before && LockCalls==Locks && PmicRundownRefs==1);
+    /* Resume the admitted caller's ExRelease before teardown can unmap. */
+    PmicRundownRefs--;
+    CompletePmicCallOnDrain=FALSE;
+    PmicDrainsWithCaller++;
+  }
+  CHECK(!PmicRundownRefs);
+}
+VOID TestReInitializeRundownProtection(PEX_RUNDOWN_REF Ref) {
+  CHECK(Ref==&Lna.PmicGateRundown && PmicRundownClosed && !PmicRundownRefs &&
+        CurrentIrql==PASSIVE_LEVEL && !SpinDepth && Device.PowerTransition);
+  PmicRundownClosed=FALSE;
 }
 LONG TestInterlockedCompareExchange(volatile LONG *Target,LONG Exchange,LONG Compare) {
   LONG Old=*Target; if (Old==Compare) *Target=Exchange; return Old;
@@ -244,13 +336,37 @@ VOID TestStallProcessor(ULONG Microseconds) {
 }
 static VOID Acquire(PVOID Context,BANK_ID Bank) {
   CHECK(Context==&Device && Bank<MG_BANKS && !(LockMask&(1U<<Bank)));
-  CHECK(CurrentIrql==PASSIVE_LEVEL);
-  if (ConfigurationMutexTry) CHECK(Bank==MG_PMIC_IRQ_BANK && InterfaceMutexDepth==1);
+  CHECK(CurrentIrql==PASSIVE_LEVEL && !SpinDepth);
+  if (CriticalDepth) {
+    CHECK(Bank==MG_PMIC_IRQ_BANK && PmicRundownRefs==1 && Device.Registers[1]);
+    if (PmicBankRace==PmicDisableBeforeBank) {
+      GPIO_DISABLE_INTERRUPT_PARAMETERS Params={0};
+      PmicBankRace=PmicNoRace;
+      Params.BankId=MG_PMIC_IRQ_BANK;
+      Params.PinNumber=MG_PMIC_IRQ_NUMBER;
+      /* On the other CPU, disable takes bank 5 before the gate operation. */
+      CriticalDepth=0;
+      CHECK(MgInterruptDisable(&Device,&Params)==STATUS_SUCCESS);
+      CriticalDepth=1;
+      PmicBankRaceOperations=Operations;
+    } else if (PmicBankRace==PmicCloseBeforeBank) {
+      KIRQL Irql;
+      PmicBankRace=PmicNoRace;
+      /* Model a power transition closing admission before its rundown wait. */
+      KeAcquireSpinLock(&Lna.ReferenceLock,&Irql);
+      InterlockedExchange(&Device.PowerTransition,1);
+      KeReleaseSpinLock(&Lna.ReferenceLock,Irql);
+    }
+  }
   BankIrql[Bank]=CurrentIrql; CurrentIrql=5;
   LockMask|=1U<<Bank; LockDepth++; LockCalls++;
 }
 static VOID Release(PVOID Context,BANK_ID Bank) {
   CHECK(Context==&Device && Bank<MG_BANKS && (LockMask&(1U<<Bank)) && LockDepth);
+  if (Bank==MG_PMIC_IRQ_BANK) {
+    PmicTokenAtUnlock=Device.PmicGateToken;
+    PmicGenerationAtUnlock=Lna.PmicGateGeneration;
+  }
   LockMask&=~(1U<<Bank); LockDepth--; CurrentIrql=BankIrql[Bank];
 }
 static ULONG ResourceCount(PWDF_DRIVER_GLOBALS G,WDFCMRESLIST List) {
@@ -447,7 +563,10 @@ static void Init(void) {
   unsigned I;
   CurrentIrql=PASSIVE_LEVEL; MutexInitialized=ConfigurationMutexDepth=SpinDepth=FrameworkReferences=StopRemoveCalls=AddFailure=QueryCalls=0;
   DeviceInterfaceCalls=0;
-  InterfaceMutexBusy=ConfigurationMutexBusy=ConfigurationMutexTry=FALSE;
+  CriticalDepth=PmicRundownRefs=PmicDrainsWithCaller=0;
+  PmicRundownInitialized=PmicRundownClosed=DetachOnPmicRelease=CompletePmicCallOnDrain=FALSE;
+  PmicBankRace=PmicNoRace; PmicBankRaceOperations=0;
+  PmicTokenAtUnlock=PmicGenerationAtUnlock=0;
   TimerCreates=TimerStarts=TimerStops=DiagWrites=0; TimerDue=0; TimerArmed=InTimerCallback=FALSE;
   TimerCallback=NULL; TimerCreateStatus=STATUS_SUCCESS; memset(&LastDiag,0,sizeof(LastDiag));
   memset(&TimerContext,0,sizeof(TimerContext));
@@ -1050,7 +1169,6 @@ static void VirtualPmicRouteMachineCode(void) {
 static void PmicGateMachineCode(void) {
   MTK_PMIC_IRQ_GATE_INTERFACE *Interface=&PmicGateInterface;
   GPIO_ENABLE_INTERRUPT_PARAMETERS Enable={0};
-  GPIO_DISABLE_INTERRUPT_PARAMETERS Disable={0};
   GPIO_MASK_INTERRUPT_PARAMETERS Mask={0};
   const unsigned Bank=MG_PMIC_EINT_BANK;
   const uint32_t Bit=MG_PMIC_EINT_BIT;
@@ -1065,8 +1183,8 @@ static void PmicGateMachineCode(void) {
   CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_NOT_READY && !Token && !Operations);
   Prepare();
   CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
-  Enable.BankId=Disable.BankId=Mask.BankId=MG_PMIC_IRQ_BANK;
-  Enable.PinNumber=Disable.PinNumber=MG_PMIC_IRQ_NUMBER;
+  Enable.BankId=Mask.BankId=MG_PMIC_IRQ_BANK;
+  Enable.PinNumber=MG_PMIC_IRQ_NUMBER;
   Enable.InterruptMode=LevelSensitive; Enable.Polarity=InterruptActiveHigh;
   Mask.PinMask=1UL<<MG_PMIC_IRQ_NUMBER;
   Before=Operations;
@@ -1077,14 +1195,19 @@ static void PmicGateMachineCode(void) {
   CurrentIrql=APC_LEVEL;
   CHECK(Interface->Acquire(Context,&Token)==STATUS_INVALID_DEVICE_STATE && Operations==Before);
   CurrentIrql=PASSIVE_LEVEL;
-  InterfaceMutexBusy=TRUE;
-  CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_BUSY && !Token && Operations==Before);
-  InterfaceMutexBusy=FALSE;
-  ConfigurationMutexBusy=TRUE;
-  CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_BUSY && !Token && Operations==Before);
-  ConfigurationMutexBusy=FALSE;
-  CHECK(!LockDepth && !InterfaceMutexDepth && !ConfigurationMutexDepth);
+  /* Another thread holds both unrelated mutexes. Neither is on the gate path,
+   * and exhausting the other interfaces' token space cannot block this one. */
+  MgAcquireInterfaceLock(&Lna);
+  MgAcquireConfigurationLock(&Device);
+  Lna.NextToken=MAXULONGLONG;
   CHECK(Interface->Acquire(Context,&Token)==STATUS_SUCCESS && Token && Device.PmicGateToken==Token);
+  CHECK(Interface->Release(Context,Token)==STATUS_SUCCESS && !Device.PmicGateToken);
+  CHECK(InterfaceMutexDepth==1 && ConfigurationMutexDepth==1 && Lna.NextToken==MAXULONGLONG);
+  MgReleaseConfigurationLock(&Device);
+  KeReleaseMutex(&Lna.Gate,FALSE);
+  CHECK(!LockDepth && !InterfaceMutexDepth && !ConfigurationMutexDepth);
+  Previous=Token;
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_SUCCESS && Token>Previous && Device.PmicGateToken==Token);
   CHECK((Registers[1][0x80/4+Bank]&(Bit|NeighborBit))==Bit && !Device.Core.Pin[137].Saved);
   Before=Operations;
   CHECK(Interface->Acquire(Context,&Other)==STATUS_DEVICE_BUSY && !Other && Operations==Before);
@@ -1106,17 +1229,70 @@ static void PmicGateMachineCode(void) {
   CHECK(Interface->Release(Context,Token)==STATUS_DEVICE_NOT_READY && Operations==Before);
   CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS);
   CHECK(MgInterruptUnmask(&Device,&Enable)==STATUS_SUCCESS && (Registers[1][0x80/4+Bank]&Bit));
-  CHECK(MgInterruptDisable(&Device,&Disable)==STATUS_SUCCESS && !Device.PmicGateToken);
+  PmicBankRace=PmicDisableBeforeBank;
+  CHECK(Interface->Release(Context,Token)==STATUS_DEVICE_NOT_READY && PmicBankRace==PmicNoRace &&
+        !Device.PmicGateToken && !Device.Core.PmicInterrupt.Saved && Operations==PmicBankRaceOperations);
   CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
   CHECK(Interface->Acquire(Context,&Other)==STATUS_SUCCESS && Other>Token);
   Before=Operations;
   CHECK(Interface->Release(Context,Token)==STATUS_INVALID_PARAMETER && Operations==Before);
   CHECK(Interface->Release(Context,Other)==STATUS_SUCCESS);
+  Before=Operations;
+  PmicBankRace=PmicCloseBeforeBank;
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_NOT_READY && PmicBankRace==PmicNoRace &&
+        !Token && !Device.PmicGateToken && Lna.PmicGateGeneration==Other && Operations==Before);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
   Before=Operations;
   CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_NOT_READY && !Token && Operations==Before);
+
+  Maps=Unmaps=0;
+  ResetRegisters();
+  Prepare();
+  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_SUCCESS && Token>Other);
+  Before=Operations;
+  CHECK(Interface->Release(Context,Other)==STATUS_INVALID_PARAMETER && Operations==Before);
+  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !Device.PmicGateToken);
+  CHECK(ReleaseController()==STATUS_SUCCESS);
   Interface->Header.InterfaceDereference(Context);
   CHECK(!FrameworkReferences && !Lna.References && !ConfigurationMutexDepth && CurrentIrql==PASSIVE_LEVEL);
+}
+static void PmicGateDetachFence(void) {
+  MTK_PMIC_IRQ_GATE_INTERFACE *Interface=&PmicGateInterface;
+  GPIO_ENABLE_INTERRUPT_PARAMETERS Enable={0};
+  PVOID Context;
+  ULONGLONG Token,Other;
+  unsigned Before,Locks;
+  Enable.BankId=MG_PMIC_IRQ_BANK;
+  Enable.PinNumber=MG_PMIC_IRQ_NUMBER;
+  Enable.InterruptMode=LevelSensitive;
+  Enable.Polarity=InterruptActiveHigh;
+
+  Start();
+  Context=Interface->Header.Context;
+  Interface->Header.InterfaceReference(Context);
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  DetachOnPmicRelease=TRUE;
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_SUCCESS && Token && PmicDrainsWithCaller==1 &&
+        !PmicRundownRefs && !Lna.Controller && !Device.PmicGateToken && Unmaps==MG_SPACES);
+  Before=Operations; Locks=LockCalls;
+  CHECK(Interface->Release(Context,Token)==STATUS_DEVICE_NOT_READY &&
+        Operations==Before && LockCalls==Locks);
+  Interface->Header.InterfaceDereference(Context);
+
+  Start();
+  Context=Interface->Header.Context;
+  Interface->Header.InterfaceReference(Context);
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_SUCCESS);
+  Before=Operations; Locks=LockCalls;
+  RemoveUnexpectedly();
+  CHECK(!Device.PmicGateToken && Interface->Release(Context,Token)==STATUS_DEVICE_REMOVED &&
+        Interface->Acquire(Context,&Other)==STATUS_DEVICE_REMOVED && !Other &&
+        Operations==Before && LockCalls==Locks);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS);
+  Interface->Header.InterfaceDereference(Context);
 }
 /* Every successful start arms the timer; stop and release disarm it with a
  * waiting WdfTimerStop outside the callback, and a late callback never re-arms. */
@@ -1718,14 +1894,15 @@ int TestMain(void) {
   Connect.PinNumberTable=Pins; Connect.PinCount=1; Connect.ConnectMode=ConnectModeInput; Connect.PullConfiguration=4;
   Before=Writes; CHECK(MgConnectIo(&Device,&Connect)==STATUS_NOT_SUPPORTED && Writes==Before);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS);
-  WakeMachineCode(); VirtualPmicRouteMachineCode(); PmicGateMachineCode(); LnaMachineCode(); LnaInterfaceMachineCode();
+  WakeMachineCode(); VirtualPmicRouteMachineCode(); PmicGateMachineCode(); PmicGateDetachFence();
+  LnaMachineCode(); LnaInterfaceMachineCode();
   HeadsetMachineCode();
   ConnPinsMachineCode(); DiagTimerLifecycle(); CoverLine(); FunctionConfigMachineCode();
   FirstOutputMachineCode(); InterleavedFirstOutputs();
   CHECK(LockDepth==0 && LockMask==0 && InterfaceMutexDepth==0);
   CHECK(ConfigurationMutexDepth==0);
   CHECK(ConfigurationMutexAcquires>0);
-  CHECK(SpinDepth==0);
+  CHECK(!SpinDepth && !CriticalDepth && !PmicRundownRefs);
   CHECK(CurrentIrql==PASSIVE_LEVEL);
   return Failure;
 }

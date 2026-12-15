@@ -1,0 +1,507 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include <ntddk.h>
+#include <wdf.h>
+#include <acpiioct.h>
+#include "../MtkButtons/PowerKeyInterface.h"
+#include "../MtkGpio/PmicGateInterface.h"
+#include "../MtkSpm/PmicWakeDispatch.h"
+
+#define PMIC_RETRY_MIN_MS 20U
+#define PMIC_RETRY_MAX_MS 1000U
+
+DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_DRIVER_DEVICE_ADD PmicWakeAdd;
+EVT_WDF_DEVICE_PREPARE_HARDWARE PmicWakePrepare;
+EVT_WDF_DEVICE_RELEASE_HARDWARE PmicWakeRelease;
+EVT_WDF_DEVICE_D0_ENTRY PmicWakeD0Entry;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED PmicWakeD0Ready;
+EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED PmicWakeD0Quiesce;
+EVT_WDF_DEVICE_ARM_WAKE_FROM_S0 PmicWakeArm;
+EVT_WDF_INTERRUPT_ISR PmicWakeIsr;
+EVT_WDF_INTERRUPT_ENABLE PmicWakeEnable;
+EVT_WDF_INTERRUPT_DISABLE PmicWakeDisable;
+EVT_WDF_TIMER PmicWakeRecover;
+
+typedef struct {
+  WDFDEVICE Device;
+  WDFINTERRUPT Interrupt;
+  WDFTIMER RecoveryTimer;
+  WDFWAITLOCK InterruptLock;
+  WDFIOTARGET GpioTarget, KeyTarget;
+  MTK_PMIC_IRQ_GATE_INTERFACE Gate;
+  MTK_BUTTONS_POWER_KEY_INTERFACE Key;
+  ULONGLONG GateToken;
+  uint32_t RouteToken, PendingAlarm, NotifiedAlarm;
+  unsigned RetryDelay;
+  BOOLEAN Online, Connected, WorkerEnabled, RetryDispatch, Notifying;
+} PMIC_WAKE_DEVICE;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PMIC_WAKE_DEVICE,PmicWakeGetDevice)
+
+static NTSTATUS ToNtStatus(MALI_RESULT Result)
+{
+  switch (Result) {
+  case MaliOk: return STATUS_SUCCESS;
+  case MaliInvalid: return STATUS_DEVICE_PROTOCOL_ERROR;
+  case MaliUnsupported: return STATUS_NOT_SUPPORTED;
+  case MaliBusy: return STATUS_DEVICE_BUSY;
+  case MaliTimeout: return STATUS_IO_TIMEOUT;
+  case MaliOffline: return STATUS_DEVICE_NOT_READY;
+  default: return STATUS_IO_DEVICE_ERROR;
+  }
+}
+
+static MALI_RESULT FromNtStatus(NTSTATUS Status)
+{
+  switch (Status) {
+  case STATUS_SUCCESS: return MaliOk;
+  case STATUS_DEVICE_BUSY: return MaliBusy;
+  case STATUS_NOT_SUPPORTED: return MaliUnsupported;
+  case STATUS_DEVICE_NOT_READY:
+  case STATUS_DEVICE_REMOVED: return MaliOffline;
+  case STATUS_IO_TIMEOUT: return MaliTimeout;
+  default: return MaliFault;
+  }
+}
+
+static void CloseProvider(WDFIOTARGET *Target,PINTERFACE Interface)
+{
+  if (Interface->InterfaceDereference)
+    Interface->InterfaceDereference(Interface->Context);
+  if (*Target) {
+    WdfIoTargetClose(*Target);
+    WdfObjectDelete(*Target);
+    *Target=NULL;
+  }
+}
+
+static NTSTATUS OpenProvider(WDFDEVICE Device,const GUID *DeviceId,const GUID *QueryId,
+                             PINTERFACE Interface,USHORT Size,WDFIOTARGET *Target)
+{
+  WDF_IO_TARGET_OPEN_PARAMS Open;
+  WCHAR *Links=NULL;
+  UNICODE_STRING Link;
+  WDFIOTARGET Candidate;
+  NTSTATUS Status=IoGetDeviceInterfaces(DeviceId,NULL,0,&Links);
+  if (!NT_SUCCESS(Status)) {
+    if (Links) ExFreePool(Links);
+    return Status;
+  }
+  if (!Links) return STATUS_DEVICE_NOT_READY;
+  RtlInitUnicodeString(&Link,Links);
+  if (!Link.Length || Links[Link.Length/sizeof(WCHAR)] ||
+      Links[Link.Length/sizeof(WCHAR)+1]) {
+    ExFreePool(Links);
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  }
+  Status=WdfIoTargetCreate(Device,WDF_NO_OBJECT_ATTRIBUTES,&Candidate);
+  if (!NT_SUCCESS(Status)) {
+    ExFreePool(Links);
+    return Status;
+  }
+  WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&Open,&Link,FILE_READ_DATA);
+  Open.ShareAccess=FILE_SHARE_READ|FILE_SHARE_WRITE;
+  Status=WdfIoTargetOpen(Candidate,&Open);
+  ExFreePool(Links);
+  if (!NT_SUCCESS(Status)) {
+    WdfObjectDelete(Candidate);
+    return Status;
+  }
+  Status=WdfIoTargetQueryForInterface(Candidate,QueryId,Interface,Size,1,NULL);
+  if (!NT_SUCCESS(Status)) {
+    WdfIoTargetClose(Candidate);
+    WdfObjectDelete(Candidate);
+    RtlZeroMemory(Interface,Size);
+    return Status;
+  }
+  *Target=Candidate;
+  return STATUS_SUCCESS;
+}
+
+static void CloseProviders(PMIC_WAKE_DEVICE *D)
+{
+  CloseProvider(&D->KeyTarget,&D->Key.Header);
+  CloseProvider(&D->GpioTarget,&D->Gate.Header);
+  RtlZeroMemory(&D->Key,sizeof(D->Key));
+  RtlZeroMemory(&D->Gate,sizeof(D->Gate));
+}
+
+static NTSTATUS OpenProviders(PMIC_WAKE_DEVICE *D)
+{
+  static const GUID KeysDevice=GUID_DEVINTERFACE_MTK_BUTTONS_POWER_KEY;
+  static const GUID KeysQuery=GUID_MTK_BUTTONS_POWER_KEY_QUERY_V1;
+  NTSTATUS Status;
+
+  Status=OpenProvider(D->Device,&GUID_DEVINTERFACE_MTK_PMIC_IRQ_GATE,
+                    &GUID_MTK_PMIC_IRQ_GATE_INTERFACE_V1,&D->Gate.Header,
+                    sizeof(D->Gate),&D->GpioTarget);
+  if (!NT_SUCCESS(Status)) return Status;
+  if (D->Gate.Header.Size!=sizeof(D->Gate) || D->Gate.Header.Version!=1 ||
+      !D->Gate.Header.InterfaceDereference || !D->Gate.Acquire || !D->Gate.Release) {
+    CloseProviders(D);
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  }
+
+  Status=OpenProvider(D->Device,&KeysDevice,&KeysQuery,&D->Key.Header,
+                    sizeof(D->Key),&D->KeyTarget);
+  if (!NT_SUCCESS(Status)) {
+    CloseProviders(D);
+    return Status;
+  }
+  if (D->Key.Header.Size!=sizeof(D->Key) ||
+      D->Key.Header.Version!=MTK_BUTTONS_POWER_KEY_INTERFACE_VERSION ||
+      !D->Key.Header.InterfaceDereference || !D->Key.DrainCapturedPowerKey) {
+    CloseProviders(D);
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  }
+  return STATUS_SUCCESS;
+}
+
+static BOOLEAN IsLevelInterrupt(PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource)
+{
+  return Resource && Resource->Type==CmResourceTypeInterrupt &&
+         (Resource->ShareDisposition==CmResourceShareDeviceExclusive ||
+          Resource->ShareDisposition==CmResourceShareDriverExclusive) &&
+         !(Resource->Flags&(CM_RESOURCE_INTERRUPT_LATCHED|CM_RESOURCE_INTERRUPT_MESSAGE));
+}
+
+NTSTATUS PmicWakePrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated)
+{
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
+  PCM_PARTIAL_RESOURCE_DESCRIPTOR RawIrq,Irq;
+  MTK_RTC_PMIC_EVENTS Events;
+  WDF_INTERRUPT_CONFIG Config;
+  NTSTATUS Status;
+
+  if (!Raw || !Translated || WdfCmResourceListGetCount(Raw)!=1 ||
+      WdfCmResourceListGetCount(Translated)!=1)
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  RawIrq=WdfCmResourceListGetDescriptor(Raw,0);
+  Irq=WdfCmResourceListGetDescriptor(Translated,0);
+  if (!IsLevelInterrupt(RawIrq) || !IsLevelInterrupt(Irq))
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  if (D->Interrupt || D->GpioTarget || D->KeyTarget)
+    return STATUS_INVALID_DEVICE_STATE;
+
+  Status=ToNtStatus(MtkSpmRtcReadPmicEvents(&Events));
+  if (!NT_SUCCESS(Status) && Status!=STATUS_DEVICE_BUSY) return Status;
+  Status=OpenProviders(D);
+  if (!NT_SUCCESS(Status)) return Status;
+
+  /* The GPIO connection is translated by Windows. Its assigned vector is
+     separate from the EINT controller's parent GSIV. */
+  WDF_INTERRUPT_CONFIG_INIT(&Config,PmicWakeIsr,NULL);
+  Config.PassiveHandling=TRUE;
+  Config.CanWakeDevice=TRUE;
+  Config.WaitLock=D->InterruptLock;
+  Config.AutomaticSerialization=FALSE;
+  Config.InterruptRaw=RawIrq;
+  Config.InterruptTranslated=Irq;
+  Config.EvtInterruptEnable=PmicWakeEnable;
+  Config.EvtInterruptDisable=PmicWakeDisable;
+  Status=WdfInterruptCreate(Device,&Config,WDF_NO_OBJECT_ATTRIBUTES,&D->Interrupt);
+  if (!NT_SUCCESS(Status)) CloseProviders(D);
+  return Status;
+}
+
+static MALI_RESULT ServicePowerKeys(void *Context)
+{
+  PMIC_WAKE_DEVICE *D=Context;
+  return FromNtStatus(D->Key.DrainCapturedPowerKey(D->Key.Header.Context));
+}
+
+static MALI_RESULT SetQuarantine(void *Context,uint8_t Hold)
+{
+  PMIC_WAKE_DEVICE *D=Context;
+  NTSTATUS Status;
+  if (Hold) {
+    ULONGLONG Token=0;
+    Status=D->Gate.Acquire(D->Gate.Header.Context,&Token);
+    if (NT_SUCCESS(Status)) {
+      if (!Token) return MaliFault;
+      D->GateToken=Token;
+    }
+  } else {
+    Status=D->Gate.Release(D->Gate.Header.Context,D->GateToken);
+    if (NT_SUCCESS(Status)) D->GateToken=0;
+  }
+  return FromNtStatus(Status);
+}
+
+/* WDF holds this same passive lock for the ISR and enable/disable callbacks. */
+static void DispatchLocked(PMIC_WAKE_DEVICE *D)
+{
+  MTK_PMIC_WAKE_REPORT Report={0};
+  const MTK_PMIC_WAKE_OPERATIONS Ops={
+    .Context=D,
+    .RouteToken=D->RouteToken,
+    .ServicePowerKeys=ServicePowerKeys,
+    .SetQuarantine=SetQuarantine,
+  };
+  /* Hold the physical line before reading the PMIC. When the summary is
+     quiet, release also verifies that EINT137 itself has deasserted. */
+  MALI_RESULT GateResult=D->GateToken?MaliOk:SetQuarantine(D,1);
+  MALI_RESULT DispatchResult=MtkSpmDispatchPmicWake(&Ops,D->GateToken!=0,&Report);
+  D->RetryDispatch=GateResult!=MaliOk || DispatchResult!=MaliOk;
+  if (Report.AlarmGeneration && Report.AlarmGeneration!=D->NotifiedAlarm)
+    D->PendingAlarm=Report.AlarmGeneration;
+}
+
+static void ScheduleLocked(PMIC_WAKE_DEVICE *D,unsigned Delay)
+{
+  if (D->WorkerEnabled)
+    WdfTimerStart(D->RecoveryTimer,WDF_REL_TIMEOUT_IN_MS(Delay));
+}
+
+BOOLEAN PmicWakeIsr(WDFINTERRUPT Interrupt,ULONG Message)
+{
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(WdfInterruptGetDevice(Interrupt));
+  /* An interrupt already delivered before disconnect can still be drained
+     while the D0 worker is quiescing. The PMIC is on the retained bus. */
+  if (Message || !D->RouteToken || (!D->Online && !D->Connected)) return FALSE;
+
+  DispatchLocked(D);
+  if (D->RetryDispatch || D->PendingAlarm)
+    ScheduleLocked(D,1);
+  return TRUE;
+}
+
+NTSTATUS PmicWakeEnable(WDFINTERRUPT Interrupt,WDFDEVICE Device)
+{
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
+  UNREFERENCED_PARAMETER(Interrupt);
+  D->Connected=D->Online && D->RouteToken;
+  return D->Connected?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+}
+
+NTSTATUS PmicWakeDisable(WDFINTERRUPT Interrupt,WDFDEVICE Device)
+{
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
+  UNREFERENCED_PARAMETER(Interrupt);
+  /* GpioClx revokes the gate lease when it disables the connection. An
+     armed S0 interrupt stays connected and does not call this callback. */
+  D->Connected=FALSE;
+  D->GateToken=0;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NotifyAlarm(WDFDEVICE Device,uint32_t Generation)
+{
+  ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER In={0};
+  union {
+    ACPI_EVAL_OUTPUT_BUFFER Output;
+    UCHAR Bytes[sizeof(ACPI_EVAL_OUTPUT_BUFFER)+sizeof(ULONGLONG)];
+  } Reply={0};
+  PACPI_EVAL_OUTPUT_BUFFER Out=&Reply.Output;
+  WDF_MEMORY_DESCRIPTOR Input,Output;
+  WDF_REQUEST_SEND_OPTIONS Options;
+  ULONG_PTR Returned=0;
+  const ULONG Start=FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data);
+  ULONGLONG Result=0;
+  NTSTATUS Status;
+
+  In.Signature=ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER_SIGNATURE;
+  RtlCopyMemory(In.MethodName,"PNTF",4);
+  In.IntegerArgument=Generation;
+  WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input,&In,sizeof(In));
+  WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output,&Reply,sizeof(Reply));
+  WDF_REQUEST_SEND_OPTIONS_INIT(&Options,WDF_REQUEST_SEND_OPTION_TIMEOUT);
+  WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options,WDF_REL_TIMEOUT_IN_MS(200));
+  Status=WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device),NULL,
+      IOCTL_ACPI_EVAL_METHOD,&Input,&Output,&Options,&Returned);
+  if (!NT_SUCCESS(Status)) return Status;
+  if (Returned<sizeof(*Out) || Returned>sizeof(Reply) ||
+      Out->Signature!=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || Out->Count!=1 ||
+      Out->Length>Returned || Out->Length<Start ||
+      Out->Argument[0].Type!=ACPI_METHOD_ARGUMENT_INTEGER ||
+      (Out->Argument[0].DataLength!=sizeof(ULONG) && Out->Argument[0].DataLength!=sizeof(ULONGLONG)) ||
+      Out->Argument[0].DataLength>Out->Length-Start)
+    return STATUS_DEVICE_PROTOCOL_ERROR;
+
+  for (unsigned Index=0;Index<Out->Argument[0].DataLength;Index++)
+    Result|=(ULONGLONG)Out->Argument[0].Data[Index]<<(8*Index);
+  return Result==0?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+}
+
+VOID PmicWakeRecover(WDFTIMER Timer)
+{
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice((WDFDEVICE)WdfTimerGetParentObject(Timer));
+  uint32_t Generation=0;
+  NTSTATUS Status;
+
+  WdfWaitLockAcquire(D->InterruptLock,NULL);
+  if (!D->WorkerEnabled || !D->Online || !D->RouteToken) {
+    WdfWaitLockRelease(D->InterruptLock);
+    return;
+  }
+  if (D->RetryDispatch) DispatchLocked(D);
+  if (D->PendingAlarm && !D->Notifying) {
+    Generation=D->PendingAlarm;
+    D->Notifying=TRUE;
+  }
+  WdfWaitLockRelease(D->InterruptLock);
+
+  /* AML evaluation is deferred and never holds the passive interrupt lock.
+     The firmware retains the status until an explicit clear/reprogram. */
+  Status=Generation?NotifyAlarm(D->Device,Generation):STATUS_SUCCESS;
+
+  WdfWaitLockAcquire(D->InterruptLock,NULL);
+  if (Generation) {
+    D->Notifying=FALSE;
+    if (NT_SUCCESS(Status)) {
+      D->NotifiedAlarm=Generation;
+      if (D->PendingAlarm==Generation) D->PendingAlarm=0;
+    }
+  }
+  if (D->RetryDispatch || D->PendingAlarm) {
+    ScheduleLocked(D,D->RetryDelay);
+    D->RetryDelay=min(D->RetryDelay*2U,PMIC_RETRY_MAX_MS);
+  } else {
+    D->RetryDelay=PMIC_RETRY_MIN_MS;
+  }
+  WdfWaitLockRelease(D->InterruptLock);
+}
+
+/* Firmware takes and releases the same tagged lease across retryable
+   failures. Keep its token until the original enable bit has been restored. */
+static NTSTATUS UpdateRoute(PMIC_WAKE_DEVICE *D,BOOLEAN Acquire)
+{
+  NTSTATUS Status=STATUS_DEVICE_BUSY;
+  for (unsigned Attempt=0;Attempt<4;Attempt++) {
+    MTK_RTC_PMIC_EVENTS Events;
+    MALI_RESULT Result=Acquire?MtkSpmRtcAcquireEventRoute(&Events):
+                              MtkSpmRtcReleaseEventRoute(D->RouteToken,&Events);
+    Status=ToNtStatus(Result);
+    if (NT_SUCCESS(Status)) {
+      D->RouteToken=Acquire?Events.Generation:0;
+      return STATUS_SUCCESS;
+    }
+    if ((Status!=STATUS_DEVICE_BUSY && Status!=STATUS_IO_TIMEOUT) || Attempt==3) break;
+    LARGE_INTEGER Delay;
+    Delay.QuadPart=WDF_REL_TIMEOUT_IN_MS(5);
+    KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+  }
+  return Status;
+}
+
+NTSTATUS PmicWakeD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
+{
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
+  NTSTATUS Status;
+  UNREFERENCED_PARAMETER(Previous);
+
+  WdfWaitLockAcquire(D->InterruptLock,NULL);
+  Status=D->RouteToken?STATUS_SUCCESS:UpdateRoute(D,TRUE);
+  if (NT_SUCCESS(Status)) {
+    D->Online=TRUE;
+    D->RetryDelay=PMIC_RETRY_MIN_MS;
+    D->RetryDispatch=TRUE;
+  }
+  WdfWaitLockRelease(D->InterruptLock);
+  return Status;
+}
+
+NTSTATUS PmicWakeD0Ready(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
+{
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
+  UNREFERENCED_PARAMETER(Previous);
+  WdfWaitLockAcquire(D->InterruptLock,NULL);
+  D->WorkerEnabled=TRUE;
+  ScheduleLocked(D,1);
+  WdfWaitLockRelease(D->InterruptLock);
+  return STATUS_SUCCESS;
+}
+
+static void QuiesceWorker(PMIC_WAKE_DEVICE *D)
+{
+  WdfWaitLockAcquire(D->InterruptLock,NULL);
+  D->WorkerEnabled=D->Online=FALSE;
+  WdfWaitLockRelease(D->InterruptLock);
+  WdfTimerStop(D->RecoveryTimer,TRUE);
+}
+
+NTSTATUS PmicWakeD0Quiesce(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target)
+{
+  UNREFERENCED_PARAMETER(Target);
+  QuiesceWorker(PmicWakeGetDevice(Device));
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS PmicWakeArm(WDFDEVICE Device)
+{
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
+  NTSTATUS Status;
+  WdfWaitLockAcquire(D->InterruptLock,NULL);
+  Status=D->Online && D->Connected && D->RouteToken && !D->GateToken && !D->RetryDispatch
+      ?STATUS_SUCCESS:STATUS_DEVICE_BUSY;
+  WdfWaitLockRelease(D->InterruptLock);
+  return Status;
+}
+
+NTSTATUS PmicWakeRelease(WDFDEVICE Device,WDFCMRESLIST Translated)
+{
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
+  NTSTATUS Status=STATUS_SUCCESS;
+  UNREFERENCED_PARAMETER(Translated);
+  QuiesceWorker(D);
+  if (D->RouteToken) Status=UpdateRoute(D,FALSE);
+  D->Connected=FALSE;
+  D->GateToken=0;
+  D->Interrupt=NULL; /* WDF deletes the interrupt created in PrepareHardware. */
+  CloseProviders(D);
+  return Status;
+}
+
+NTSTATUS PmicWakeAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init)
+{
+  WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
+  WDF_POWER_POLICY_EVENT_CALLBACKS Policy;
+  WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Idle;
+  WDF_OBJECT_ATTRIBUTES Attr;
+  WDF_TIMER_CONFIG Timer;
+  WDFDEVICE Device;
+  PMIC_WAKE_DEVICE *D;
+  NTSTATUS Status;
+  UNREFERENCED_PARAMETER(Driver);
+
+  WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
+  Pnp.EvtDevicePrepareHardware=PmicWakePrepare;
+  Pnp.EvtDeviceReleaseHardware=PmicWakeRelease;
+  Pnp.EvtDeviceD0Entry=PmicWakeD0Entry;
+  Pnp.EvtDeviceD0EntryPostInterruptsEnabled=PmicWakeD0Ready;
+  Pnp.EvtDeviceD0ExitPreInterruptsDisabled=PmicWakeD0Quiesce;
+  WdfDeviceInitSetPnpPowerEventCallbacks(Init,&Pnp);
+
+  WDF_POWER_POLICY_EVENT_CALLBACKS_INIT(&Policy);
+  Policy.EvtDeviceArmWakeFromS0=PmicWakeArm;
+  WdfDeviceInitSetPowerPolicyEventCallbacks(Init,&Policy);
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr,PMIC_WAKE_DEVICE);
+  Status=WdfDeviceCreate(&Init,&Attr,&Device);
+  if (!NT_SUCCESS(Status)) return Status;
+  D=PmicWakeGetDevice(Device);
+  D->Device=Device;
+
+  WDF_OBJECT_ATTRIBUTES_INIT(&Attr);
+  Attr.ParentObject=Device;
+  Status=WdfWaitLockCreate(&Attr,&D->InterruptLock);
+  if (!NT_SUCCESS(Status)) return Status;
+
+  WDF_TIMER_CONFIG_INIT(&Timer,PmicWakeRecover);
+  Timer.AutomaticSerialization=FALSE;
+  WDF_OBJECT_ATTRIBUTES_INIT(&Attr);
+  Attr.ParentObject=Device;
+  Attr.ExecutionLevel=WdfExecutionLevelPassive;
+  Status=WdfTimerCreate(&Timer,&Attr,&D->RecoveryTimer);
+  if (!NT_SUCCESS(Status)) return Status;
+
+  WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&Idle,IdleCanWakeFromS0);
+  Idle.DxState=PowerDeviceD3;
+  Idle.ExcludeD3Cold=WdfTrue;
+  return WdfDeviceAssignS0IdleSettings(Device,&Idle);
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath)
+{
+  WDF_DRIVER_CONFIG Config;
+  WDF_DRIVER_CONFIG_INIT(&Config,PmicWakeAdd);
+  return WdfDriverCreate(DriverObject,RegistryPath,WDF_NO_OBJECT_ATTRIBUTES,&Config,WDF_NO_HANDLE);
+}
