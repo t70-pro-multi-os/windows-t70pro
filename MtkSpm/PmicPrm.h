@@ -72,6 +72,10 @@ MALI_RESULT MtkSpmPmicPrmReadThermalSite(uint32_t Site,uint16_t *Raw,uint16_t *T
    changes only after a READY sample and confirmed restoration/release. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryAdcRaw(
     MTK_PMIC_BATTERY_ADC_CHANNEL Channel,uint16_t *Sample);
+/* ACCDET channel 9 (hardware ADC5), processed millivolts before the
+   jack-specific eFuse correction. Only for a prepared ACCDET owner.
+   No microphone bias, route or button state is changed by this read. */
+MALI_RESULT MtkSpmPmicPrmReadAccdetMv(uint16_t *Millivolts);
 /* Stock temperature result in signed tenths of a degree Celsius. All three
    PMIC samples use one exclusive gauge lease; output commits after release. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius);

@@ -37,7 +37,7 @@ ACPI `CPFM`과 `MtkCpu`는 순정 DTB의 A55 6코어와 A76 2코어가 각각 �
 
 ## 전원·볼륨 버튼과 프레임워크 진입
 
-MtkButtons 0.1.5.3은 HeadsetInterface.h를 통해 ACCDET 공급자의 보정된 버튼 표본을 받는다. 공급자가 마이크 연결을 확인하고 Begin을 호출하면 VHF 미디어 장치를 만든다. 유휴 상태를 확인하고 같은 키가 10ms 이상 간격으로 두 번 감지되면 입력을 전달한다. 음량은 본체와 합쳐 기존 GPIO 버튼 인터페이스로 전달한다. 가운데 버튼은 HID Consumer Play/Pause(0x0C, 0xCD)로 전달한다. 분리와 절전 이탈은 기존 연결을 무효화한다. VHF에 전달하지 못한 해제는 다음 폴링 또는 복귀 시 재시도한다. 실제 PMIC 표본 공급자는 아직 연결되지 않았다.
+MtkButtons 0.1.5.4는 HeadsetInterface.h를 통해 ACCDET 공급자의 보정된 버튼 표본을 받는다. 공급자가 마이크 연결을 확인하고 Begin을 호출하면 VHF 미디어 장치를 만든다. 유휴 상태를 확인하고 같은 키가 10ms 이상 간격으로 두 번 감지되면 입력을 전달한다. 음량은 본체와 합쳐 기존 GPIO 버튼 인터페이스로 전달한다. 가운데 버튼은 HID Consumer Play/Pause(0x0C, 0xCD)로 전달한다. 분리와 절전 이탈은 기존 연결을 무효화한다. VHF에 전달하지 못한 해제는 다음 폴링 또는 복귀 시 재시도한다. HeadsetInterface v2의 ReadMillivolts는 기존 게이지 잠금과 PMIC 중개 규약 v7으로 ADC5를 읽고 공급자가 확인한 eFuse 보정값을 적용한다. 이전 펌웨어는 이 요청을 지원하지 않는다. 연결과 AB·EINT를 다시 확인한 후에만 Report로 전달해야 한다. 스위치 제어, eFuse 읽기와 이 절차를 실행하는 헤드셋 공급자는 아직 연결되지 않았다.
 
 MtkButtons는 ACPI HANA6790(KPD0)의 KPD 행렬로 볼륨 키를, 공용 PMIC PRM 클라이언트로 전원 키를 읽는다. 순정 `mtk_kpd`처럼 D0 진입 때 `KP_DEBOUNCE`=1024와 `KP_EN`=1을 쓰고 `KP_STA`는 읽지 않는다. `KP_MEM1` 비트 0·1이 0이면 각각 볼륨 올림·내림이 눌린 상태다. KPD 인터럽트(GSIV 138)와 20ms 타이머가 PASSIVE_LEVEL 작업을 예약한다. 인터럽트가 1초에 500번을 넘으면 끄고 폴링만 쓴다. D0 중에 설정이 풀리면 1초에 한 번까지 다시 쓰며, 그동안에도 키를 읽는다. 전원 키는 TOPSTATUS 비트 1(0이면 눌림)로 읽는다. PMIC v2 키 사용권이 있으면 캡처한 press로 폴링 사이의 짧은 누름도 잡는다. 다른 PSC 원인 때문에 확인 응답이 거절되면 다시 시도하면서 TOPSTATUS로 읽고, v2가 없으면 TOPSTATUS만 읽는다.
 

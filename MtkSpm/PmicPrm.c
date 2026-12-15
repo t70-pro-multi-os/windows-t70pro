@@ -576,7 +576,7 @@ static MALI_RESULT PmicV2RunJobLocked(
         Request.Version=Version;
         Request.Operation=Operation;
         Request.Generation=InputToken;
-        if(Version==MTK_PMIC_BROKER_VERSION_GAUGE &&
+        if((Version==MTK_PMIC_BROKER_VERSION_GAUGE || Version==MTK_PMIC_BROKER_VERSION_ACCDET) &&
            (Operation==MtkPmicBrokerBeginGaugeRead ||
             Operation==MtkPmicBrokerBeginGaugeWrite)) {
             Request.Address=ResponseAddress;
@@ -1546,6 +1546,78 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryAdcRaw(
     }
     if(Result==MaliOk)*Sample=Raw;
 ExitRaw:
+    InterlockedExchange(&PmicBatteryCurrentBusy,0);
+    return Result;
+}
+
+/* V7 can only trigger ADC5 or read its result while the caller owns the
+ * v5 gauge lease. Older firmware must reject the query before any trigger. */
+static MALI_RESULT PmicAccdetJob(uint64_t Lease, BOOLEAN Trigger, uint16_t *Output) {
+    PRM_INTERFACE Interface;
+    BOOLEAN Locked=FALSE,Pinned=FALSE;
+    const uint16_t Version=MTK_PMIC_BROKER_VERSION_ACCDET;
+    uint64_t Job=0;
+    uint32_t Value=0,Terminal=0;
+    uint32_t Input=Trigger?MTK_PMIC_ACCDET_REQUEST_BIT:0;
+    MALI_RESULT Result=PmicKeyClientEnter();
+    if(Result!=MaliOk)return Result;
+    Result=PmicKeyOpen(&Interface,&Locked);
+    if(Result!=MaliOk)return Result;
+    Result=PmicV2QueryLocked(&Interface,Version,MTK_PMIC_BROKER_CAP_ACCDET_ADC,&Pinned);
+    if(Result==MaliOk) {
+        Result=PmicV2RunJobLocked(&Interface,Version,
+            Trigger?MtkPmicBrokerBeginGaugeWrite:MtkPmicBrokerBeginGaugeRead,Lease,
+            Trigger?MTK_PMIC_ACCDET_REQUEST_ADDRESS:MTK_PMIC_ACCDET_ADC_ADDRESS,
+            Input,Input,Trigger,&Pinned,&Job,&Value,&Terminal);
+        if(Result==MaliOk && (Terminal!=MtkPmicBrokerResultSuccess || Value>0xFFFFU)) {
+            Pinned=TRUE;
+            Result=MaliFault;
+        }
+    }
+    Result=PmicKeyClose(&Interface,&Locked,Pinned,Result);
+    if(Result==MaliOk && !Trigger)*Output=(uint16_t)Value;
+    PmicKeyClientLeave();
+    return Result;
+}
+
+MALI_RESULT MtkSpmPmicPrmReadAccdetMv(uint16_t *Millivolts) {
+    uint64_t Lease=0;
+    uint16_t Sample=0;
+    ULONGLONG Start,Now;
+    MALI_RESULT Result;
+    if(!Millivolts || KeGetCurrentIrql()!=PASSIVE_LEVEL)return MaliInvalid;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
+       InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
+       PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
+        Result=MaliFault;goto Exit;
+    }
+    Result=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
+    if(Result!=MaliOk)goto Exit;
+    Result=PmicAccdetJob(Lease,TRUE,NULL);
+    /* Stock mt635x-auxadc: eight conversions, ten microseconds each. */
+    Start=PmicNow();
+    if(Result==MaliOk && !PmicBatteryAdcDelay(80U))Result=MaliFault;
+    for(ULONG Poll=0;Result==MaliOk;++Poll) {
+        Now=PmicNow();
+        if(Poll>=PMIC_PRM_MAX_POLLS || Now<Start || Now-Start>=PMIC_AUXADC_POLL_TIMEOUT_100NS) {
+            Result=MaliTimeout;break;
+        }
+        Result=PmicAccdetJob(Lease,FALSE,&Sample);
+        if(Result!=MaliOk)break;
+        Now=PmicNow();
+        if(Now<Start || Now-Start>=PMIC_AUXADC_POLL_TIMEOUT_100NS) {
+            Result=MaliTimeout;break;
+        }
+        if(Sample&PMIC_AUXADC_READY)break;
+        if(!PmicBatteryAdcDelay(PMIC_AUXADC_POLL_DELAY_US))Result=MaliFault;
+    }
+    if(MtkSpmPmicPrmReleaseGaugeLease(Lease)!=MaliOk) {
+        PmicBatteryQuarantineGauge();
+        Result=MaliFault;
+    }
+    if(Result==MaliOk)*Millivolts=(uint16_t)(((Sample&0x0FFFU)*1800U)>>12);
+Exit:
     InterlockedExchange(&PmicBatteryCurrentBusy,0);
     return Result;
 }

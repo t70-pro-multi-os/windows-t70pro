@@ -64,6 +64,8 @@ static MALI_RESULT TestPmicAckKeyIrqSnapshot(
 #define ZwSetValueKey TestSetValueKey
 #define ZwFlushKey TestFlushKey
 #define ZwClose TestClose
+static MALI_RESULT TestAccdetMv(uint16_t *Mv);
+#define MtkSpmPmicPrmReadAccdetMv TestAccdetMv
 #define MtkSpmPmicPrmRead16 TestPmicRead16
 #define MtkSpmPmicPrmQueryKeyIrq TestPmicQueryKeyIrq
 #define MtkSpmPmicPrmAcquireKeyIrqLease TestPmicAcquireKeyIrqLease
@@ -1245,6 +1247,64 @@ static void TestHeadsetVolumeThroughDriver(void) {
   Release();
 }
 
+static USHORT AccdetSample;
+static unsigned AccdetReads;
+static MALI_RESULT AccdetResult;
+static MALI_RESULT TestAccdetMv(uint16_t *Mv) {
+  CHECK(mIrql==PASSIVE_LEVEL && mLockHeld);
+  ++AccdetReads;
+  if (AccdetResult==MaliOk) *Mv=AccdetSample;
+  return AccdetResult;
+}
+
+static void TestHeadsetMeasurement(void) {
+  Start(FALSE,MaliUnsupported);
+  PVOID C=Headset.Header.Context;
+  ULONGLONG Token=0;
+  USHORT Mv=0xdead;
+  CHECK(Headset.ReadMillivolts && Headset.Begin(C,&Token)==STATUS_SUCCESS);
+  AccdetReads=0;
+  CHECK(Headset.ReadMillivolts(C,Token+1,0,&Mv)==STATUS_INVALID_PARAMETER);
+  CHECK(Headset.ReadMillivolts(C,Token,256,&Mv)==STATUS_INVALID_PARAMETER);
+  mIrql=DISPATCH_LEVEL;
+  CHECK(Headset.ReadMillivolts(C,Token,0,&Mv)==STATUS_INVALID_DEVICE_STATE);
+  mIrql=PASSIVE_LEVEL;
+  CHECK(!AccdetReads && Mv==0xdead);
+  AccdetResult=MaliUnsupported;
+  CHECK(Headset.ReadMillivolts(C,Token,0,&Mv)==STATUS_NOT_SUPPORTED && Mv==0xdead);
+  AccdetResult=MaliBusy;
+  CHECK(Headset.ReadMillivolts(C,Token,0,&Mv)==STATUS_DEVICE_BUSY && Mv==0xdead);
+  AccdetResult=MaliTimeout;
+  CHECK(Headset.ReadMillivolts(C,Token,0,&Mv)==STATUS_IO_TIMEOUT && Mv==0xdead);
+  AccdetResult=MaliOk;
+  AccdetSample=100;
+  for (USHORT T=0; T<256; ++T) {
+    LONG Signed=T>128 ? (LONG)T-256 : T;
+    LONG Offset=Signed>=0 ? Signed/2 : -((-Signed+1)/2);
+    CHECK(Headset.ReadMillivolts(C,Token,T,&Mv)==STATUS_SUCCESS && Mv==100-Offset);
+  }
+  AccdetSample=12;
+  CHECK(Headset.ReadMillivolts(C,Token,128,&Mv)==STATUS_SUCCESS && !Mv);
+  UCHAR Key=0;
+  MTK_HEADSET_SAMPLE S={1,1,0,0,0};
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS);
+  S.Ab=0; S.VoltageValid=1;
+  AccdetSample=85;
+  for(unsigned I=0;I<2;++I) {
+    CHECK(Headset.ReadMillivolts(C,Token,10,&Mv)==STATUS_SUCCESS && Mv==80);
+    S.Millivolts=Mv;
+    CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS);
+    Tick();
+  }
+  CHECK(mInbox[MtkButtonVolumeUp] && Key==MtkHeadsetUp);
+  CHECK(Headset.End(C,Token)==STATUS_SUCCESS);
+  Tick();
+  CHECK(!mInbox[MtkButtonVolumeUp] && Headset.ReadMillivolts(C,Token,10,&Mv)==STATUS_INVALID_PARAMETER);
+  ExitD0();
+  CHECK(Headset.ReadMillivolts(C,Token,0,&Mv)==STATUS_DEVICE_NOT_READY);
+  Release();
+}
+
 static void TestHeadsetMedia(void) {
   MTK_HEADSET_SAMPLE S = {1,1,0,1,79};
   UCHAR Key=0;
@@ -1999,6 +2059,7 @@ int TestMain(void) {
   TestVolumeKeysThroughDriver();
   TestHeadsetVolumeThroughDriver();
   TestHeadsetMedia();
+  TestHeadsetMeasurement();
   TestPowerLevelOneWritePerPress();
   TestPowerSnapshotPaths();
   TestTargetLifecycle();

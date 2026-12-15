@@ -1292,6 +1292,35 @@ static NTSTATUS NTAPI HeadsetEnd(PVOID Context, ULONGLONG Session) {
   return HeadsetReport(Context, Session, &Detached, &Key);
 }
 
+static NTSTATUS NTAPI HeadsetReadMillivolts(PVOID Context, ULONGLONG Session,
+                                           USHORT Trim, PUSHORT Millivolts) {
+  BUTTONS_DEVICE *D = Context;
+  NTSTATUS Status;
+  uint16_t RawMv = 0;
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if (!D || !Session || !Millivolts || Trim > 255U) return STATUS_INVALID_PARAMETER;
+  WdfWaitLockAcquire(D->Lock, NULL);
+  if (!D->InD0 || !D->Active) Status = STATUS_DEVICE_NOT_READY;
+  else if (D->HeadsetSession != Session) Status = STATUS_INVALID_PARAMETER;
+  else {
+    MALI_RESULT R = MtkSpmPmicPrmReadAccdetMv(&RawMv);
+    if (!D->Active) Status = STATUS_DEVICE_NOT_READY;
+    else if (R == MaliOk) {
+      /* Stock accdet_get_efuse special-cases 0x80 as +64. For the
+       * negative half reproduce arithmetic shift without signed shifts. */
+      LONG Offset = (LONG)(Trim >> 1) - (Trim > 128U ? 128 : 0);
+      *Millivolts = RawMv < Offset ? 0 : (USHORT)(RawMv - Offset);
+      Status = STATUS_SUCCESS;
+    } else if (R == MaliUnsupported) Status = STATUS_NOT_SUPPORTED;
+    else if (R == MaliBusy) Status = STATUS_DEVICE_BUSY;
+    else if (R == MaliTimeout) Status = STATUS_IO_TIMEOUT;
+    else if (R == MaliOffline) Status = STATUS_DEVICE_NOT_READY;
+    else Status = STATUS_DEVICE_HARDWARE_ERROR;
+  }
+  WdfWaitLockRelease(D->Lock);
+  return Status;
+}
+
 static NTSTATUS HeadsetExpose(BUTTONS_DEVICE *D) {
   static const GUID DeviceGuid = MTK_HEADSET_KEYS_DEVICE_GUID;
   static const GUID QueryGuid = MTK_HEADSET_KEYS_QUERY_GUID;
@@ -1306,6 +1335,7 @@ static NTSTATUS HeadsetExpose(BUTTONS_DEVICE *D) {
   I.Begin = HeadsetBegin;
   I.Report = HeadsetReport;
   I.End = HeadsetEnd;
+  I.ReadMillivolts = HeadsetReadMillivolts;
   WDF_QUERY_INTERFACE_CONFIG_INIT(&Config, (PINTERFACE)&I, &QueryGuid, NULL);
   Status = WdfDeviceAddQueryInterface(D->Device, &Config);
   if (!NT_SUCCESS(Status)) return Status;

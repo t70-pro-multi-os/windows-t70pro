@@ -53,7 +53,8 @@ static PRM_INTERFACE MockInterface;
 static uint16_t PmicRegisters[32768];
 static ULONG Fsm,WriteData,Response,OtherOwned,CurrentIrql,ReadAddressCount,WriteCommandCount;
 static ULONG AdcAutoReady,AdcRequestWrites,LastAdcRequest;
-static uint16_t ThermistorAdcRaw;
+static uint16_t ThermistorAdcRaw,AccdetRaw;
+static ULONG RejectAccdet,AccdetDelay,AccdetAckDelay;
 static ULONG OtpStuckBusy,OtpTriggerCount,OtpRowCount,FailWriteCommandValue;
 static uint16_t OtpFuseWords[4],OtpRows[6];
 static uint32_t ReadAddresses[64],WriteCommandAddresses[64],WriteCommandValues[64];
@@ -130,6 +131,7 @@ static MTK_PMIC_BROKER_IO_STATUS TestPmicWrite32(void *Context,uint32_t Offset,u
             LastAdcRequest=WriteData;++AdcRequestWrites;
             uint32_t Output=WriteData==1U?0x1088U:(WriteData==8U?0x108EU:(WriteData==16U?0x1090U:0x109EU));
             uint16_t Raw=WriteData==1U?0x1234U:(WriteData==8U?ThermistorAdcRaw:(WriteData==16U?0x09CDU:0x0B00U));
+            if(WriteData==32U) {Output=0x1092U;Raw=AccdetRaw;}
             PmicRegisters[Output/2]=(uint16_t)(Raw|(AdcAutoReady?0x8000U:0U));
             PmicRegisters[Address/2]=(uint16_t)WriteData;
         }
@@ -244,6 +246,15 @@ static NTSTATUS TestInvokeHandler(LPGUID HandlerGuid,PVOID ParameterBuffer,ULONG
         if(Input.Operation<32U)LastResponse[Input.Operation]=*Request;
         return STATUS_SUCCESS;
     }
+    if(Input.Version==MTK_PMIC_BROKER_VERSION_ACCDET) {
+        if(RejectAccdet && Input.Operation==MtkPmicBrokerQuery) {
+            Request->State=Core.State;
+            Request->Generation=Core.Generation;
+            Request->Result=MtkPmicBrokerResultInvalid;
+            return STATUS_SUCCESS;
+        }
+        if(Input.Operation==MtkPmicBrokerBeginGaugeRead)Time100ns+=AccdetDelay;
+    }
     if(RejectLegacyKeyOpcode && Input.Operation==MtkPmicBrokerBeginKeySnapshot) {
         RejectLegacyKeyOpcode=0;
         /* Emulate an earlier v1 broker's generic unsupported-op response. Its
@@ -264,6 +275,9 @@ static NTSTATUS TestInvokeHandler(LPGUID HandlerGuid,PVOID ParameterBuffer,ULONG
         return STATUS_SUCCESS;
     }
     MTK_PMIC_BROKER_RESULT Result=MtkPmicBrokerHandle(&Core,&BrokerIo,(int)OtherOwned,Request);
+    if(Input.Version==MTK_PMIC_BROKER_VERSION_ACCDET && Input.Operation==MtkPmicBrokerAck &&
+       Request->Address==0x1092U && Result==MtkPmicBrokerResultSuccess)
+        Time100ns+=AccdetAckDelay;
     if(Result==MtkPmicBrokerResultBusy) {
         *Request=Input;Request->Result=MtkPmicBrokerResultBusy;
     }
@@ -362,6 +376,7 @@ static void Reset(void) {
     RtlZeroMemory(PmicRegisters,sizeof(PmicRegisters));Fsm=WriteData=Response=OtherOwned=0;
     Time100ns=0;TimeUs=0;GetCalls=LockCalls=UnlockCalls=QueryCalls=InvokeCalls=Stalls=0;
     ReadAddressCount=WriteCommandCount=RejectLegacyKeyOpcode=RejectV2QueryOnce=0;
+    RejectAccdet=AccdetDelay=AccdetAckDelay=AccdetRaw=0;
     AdcAutoReady=1;AdcRequestWrites=LastAdcRequest=0;PmicBatteryBifRestoreFault=0;
     ThermistorAdcRaw=0x05ABU;
     PmicBatteryTrimRestoreFault=0;PmicBatteryVoltageTrimValid=FALSE;
@@ -1126,6 +1141,48 @@ static void BatteryTemperatureTransaction(void) {
           Temperature==0x12345678 && PmicBatteryCurrentBusy==1);
 }
 
+static void AccdetAdcSnapshots(void) {
+    uint16_t Mv=0xA55A;
+    uint64_t Lease=0;
+    Reset();
+    CHECK(MtkSpmPmicPrmReadAccdetMv(NULL)==MaliInvalid && !AdcRequestWrites);
+    CurrentIrql=DISPATCH_LEVEL;
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliInvalid && Mv==0xA55A && !AdcRequestWrites);
+    Reset();RejectAccdet=1;
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliUnsupported && Mv==0xA55A &&
+          !Core.GaugeLeaseToken && !AdcRequestWrites && !LockHeld && !PmicClientState);
+    Reset();PmicBatteryCurrentBusy=1;
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliBusy && !AdcRequestWrites && PmicBatteryCurrentBusy);
+    Reset();
+    CHECK(MtkSpmPmicPrmAcquireGaugeLease(&Lease)==MaliOk);
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliBusy && !AdcRequestWrites &&
+          Core.GaugeLeaseToken==Lease && !PmicBatteryCurrentBusy);
+    CHECK(MtkSpmPmicPrmReleaseGaugeLease(Lease)==MaliOk);
+    Reset();AdcAutoReady=0;
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliTimeout && Mv==0xA55A &&
+          !Core.GaugeLeaseToken && !LockHeld && !PmicClientState && AdcRequestWrites==1);
+    /* A timeout during an accepted WACS job retains the uncertain lease.
+     * A late but acknowledged completion can release it and discard data. */
+    Reset();AccdetDelay=PMIC_AUXADC_POLL_TIMEOUT_100NS;
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliFault && Mv==0xA55A &&
+          Core.GaugeLeaseToken && PmicBatteryGaugeCore.Quarantined);
+    Reset();AccdetAckDelay=PMIC_AUXADC_POLL_TIMEOUT_100NS;
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliTimeout && Mv==0xA55A &&
+          !Core.GaugeLeaseToken && !PmicClientState && !PmicBatteryCurrentBusy);
+    Reset();InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliFault && Mv==0xA55A &&
+          PmicBatteryGaugeCore.Quarantined && !PmicBatteryCurrentBusy);
+    for(unsigned I=0;I<4096;++I) {
+        Reset();AccdetRaw=(uint16_t)I;
+        CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliOk && Mv==(I*1800U>>12));
+        CHECK(AdcRequestWrites==1 && LastAdcRequest==32 && WriteCommandCount==1 &&
+              WriteCommandAddresses[0]==0x1108U && ReadAddresses[ReadAddressCount-1]==0x1092U);
+        CHECK(!Core.GaugeLeaseToken && !MtkPmicBrokerBlocksUfs(&Core) && !LockHeld && !PmicClientState);
+    }
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Mv)==MaliOk &&
+          LastAdcRequest==1U && Mv==0x1234U);
+}
+
 static void BatteryAdcSnapshots(void) {
     static const struct {MTK_PMIC_BATTERY_ADC_CHANNEL Channel;uint16_t Request,Expected;} Cases[]={
         {MtkPmicBatteryAdcVoltage,1U,0x1234U},
@@ -1299,6 +1356,7 @@ int TestMain(void) {
     ThermalSiteTransaction();if(Failure)return (int)Failure;
     BatteryVoltageTransaction();if(Failure)return (int)Failure;
     BatterySnapshotTransaction();if(Failure)return (int)Failure;
+    AccdetAdcSnapshots();if(Failure)return (int)Failure;
     BatteryAdcSnapshots();if(Failure)return (int)Failure;
     GaugeCurrentSnapshot();if(Failure)return (int)Failure;
     SuccessfulTransfers();if(Failure)return (int)Failure;
