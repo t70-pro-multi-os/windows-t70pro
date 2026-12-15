@@ -79,6 +79,7 @@ assert usb_service.get("dependencies") == "ucx01000"
 
 assert has_id(usb_connector, "HANA67B2") and not has_id(usb_connector, "HANA67AC")
 assert section(usb_connector, "Version").get("class") == "UCM"
+assert section(usb_connector, "Version").get("driverver") == "12/16/2026,0.1.0.1"
 connector_service = section(usb_connector, "Service")
 assert connector_service.get("starttype") == "3"
 assert connector_service.get("dependencies") == "UcmCx0101"

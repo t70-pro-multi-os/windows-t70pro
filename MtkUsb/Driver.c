@@ -18,6 +18,7 @@
 #include <gpio.h>
 #if defined(MTK_USB_CONNECTOR_DRIVER) || defined(MTK_USB_CONNECTOR_TEST)
 #include <UcmCx.h>
+#include <MtkTypecRolePortInterface.h>
 #define USB_CONNECTOR_CODE 1
 #endif
 #include <Library/MtkHusb311TypecCore.h>
@@ -101,9 +102,9 @@
  * outside these masks. The slew field precedes eye/receiver tuning in the
  * stock host path; the exact device-specific values come from live D0. */
 static const struct { ULONG Offset,Mask; } UsbPhyTuningFields[]={
-  {USB_PHY_ACR5,0x00007000U},
-  {MTK_MUSB_PLATFORM_PHY_ACR1,0x00f87700U},
-  {MTK_MUSB_PLATFORM_PHY_ACR6,0xd01000ffU}
+  {USB_PHY_ACR5,MTK_USB_TPHY_RESUME_ACR5_MASK},
+  {MTK_MUSB_PLATFORM_PHY_ACR1,MTK_USB_TPHY_RESUME_ACR1_MASK},
+  {MTK_MUSB_PLATFORM_PHY_ACR6,MTK_USB_TPHY_RESUME_ACR6_MASK}
 };
 typedef struct { ULONG Values[ARRAYSIZE(UsbPhyTuningFields)]; } USB_PHY_TUNING;
 #define USB_DEVCTL_REGISTER 0x60U
@@ -336,6 +337,11 @@ struct USB_CONTROLLER {
 #ifdef USB_CONNECTOR_CODE
   UCMCONNECTOR Connector;
   USB_CONNECTOR_STATE ConnectorPublished;
+  KSPIN_LOCK RoleLock;
+  MTK_TYPEC_ROLE_PORT_STATE RoleState;
+  MTK_TYPEC_ROLE_PORT_CHANGED *RoleChanged;
+  PVOID RoleClient;
+  ULONGLONG RoleToken,RoleTokens;
 #endif
   UCXCONTROLLER Ucx;
   UCXROOTHUB RootHub;
@@ -3338,6 +3344,10 @@ static void UsbChargerDropLocked(USB_CHARGER *C) {
   C->Supply.SinkSuspended=0;
 }
 
+#ifdef USB_CONNECTOR_CODE
+static void UsbConnectorRoleReset(USB_CONTROLLER *D);
+#endif
+
 static void UsbChargerRemoving(WDFIOTARGET Target) {
   USB_CHARGER_TARGET *T=UsbChargerTarget(Target);
   USB_CHARGER *C=&T->Controller->Charger;
@@ -3345,6 +3355,9 @@ static void UsbChargerRemoving(WDFIOTARGET Target) {
   T->Gone=TRUE;
   if(C->Target==Target) {
     T->Controller->Tc.Stopping=1;
+#ifdef USB_CONNECTOR_CODE
+    UsbConnectorRoleReset(T->Controller);
+#endif
     UsbTcStopPd(&T->Controller->Tc);
     UsbChargerDropLocked(C);
     T->Dispose=TRUE;
@@ -3494,17 +3507,11 @@ static void UsbChargerInputRequired(USB_CHARGER *C) {
   C->Reported=FALSE;
 }
 
-/* Charger gate held. Re-read the charger and both TCPC samples. A report
- * from an earlier worker poll cannot authorize a device connection. */
-static NTSTATUS UsbDevicePortSample(USB_CONTROLLER *D,MTK_TYPEC_DEVICE_PORT_STATE *State,
-                                    MTK_CHARGER_INPUT *Input) {
+/* The charger gate protects the Type-C engine and its BAT0 binding. */
+static NTSTATUS UsbDevicePortPrerequisites(USB_CONTROLLER *D) {
   USB_CHARGER *C=&D->Charger;
   USB_TC *Tc=&D->Tc;
   const USB_PD *Pd=&Tc->Pd;
-  MTK_CHARGER_VBUS_RESULT R={sizeof(R)};
-  UCHAR PortType,Partner;
-  NTSTATUS Status;
-
   if(!InterlockedCompareExchange(&D->TcRunning,1,1) || Tc->Supply!=&C->Supply ||
      !D->TcTargets[USB_TC_TCPC] || !C->Token || !C->Reported || Tc->Stopping ||
      Tc->State!=UsbTcSinking || !Tc->Husb.Sink || !Tc->Token || !Tc->PdOn ||
@@ -3513,25 +3520,21 @@ static NTSTATUS UsbDevicePortSample(USB_CONTROLLER *D,MTK_TYPEC_DEVICE_PORT_STAT
      Pd->PowerRole!=USB_PD_ROLE_SINK || Pd->DataRole!=USB_PD_ROLE_UFP ||
      Pd->Reply!=UsbPdReplyNone || C->Supply.Sample.State!=MtkChargerVbusOff)
     return STATUS_DEVICE_NOT_READY;
-  if(!(C->Supply.Sink.Features&MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES))
-    return STATUS_NOT_SUPPORTED;
+  return C->Supply.Sink.Features&MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES?
+      STATUS_SUCCESS:STATUS_NOT_SUPPORTED;
+}
 
-  Status=C->Api.QueryVbusSource(C->Api.Header.Context,C->Token,&R);
-  if(Status!=STATUS_SUCCESS || R.Size!=sizeof(R) || R.Status!=STATUS_SUCCESS) {
-    UsbChargerInputRequired(C);
-    return Status!=STATUS_SUCCESS?Status:STATUS_DEVICE_PROTOCOL_ERROR;
-  }
-  if(R.InputRequired) {
-    UsbChargerInputRequired(C);
+static NTSTATUS UsbDevicePortIdentify(USB_CONTROLLER *D,const MTK_CHARGER_VBUS_RESULT *Result,
+                                       const MTK_CHARGER_INPUT *Input,MTK_TYPEC_DEVICE_PORT_STATE *State) {
+  USB_TC *Tc=&D->Tc;
+  const USB_PD *Pd=&Tc->Pd;
+  UCHAR PortType,Partner;
+  if(Result->State!=MtkChargerVbusOff || (Result->ScReg03&MTK_SC8989X_OTG_REG03_BOOST_MASK) ||
+     Result->Gpio86!=2U || !(Result->ScReg0B&USB_CHG_POWER_GOOD))
     return STATUS_DEVICE_NOT_READY;
-  }
-  if(R.State!=MtkChargerVbusOff || (R.ScReg03&MTK_SC8989X_OTG_REG03_BOOST_MASK) ||
-     R.Gpio86!=2U || !(R.ScReg0B&USB_CHG_POWER_GOOD))
-    return STATUS_DEVICE_NOT_READY;
-  PortType=(UCHAR)(R.ScReg0B>>USB_CHG_STATUS_TYPE_SHIFT);
+  PortType=(UCHAR)(Result->ScReg0B>>USB_CHG_STATUS_TYPE_SHIFT);
   if(PortType==USB_CHG_STATUS_DCP || PortType==USB_CHG_STATUS_HVDCP || PortType==USB_CHG_STATUS_OTG)
     return STATUS_DEVICE_NOT_READY;
-  UsbTcInput(Tc,Input);
   if(Input->Flags&(MTK_CHARGER_INPUT_SOURCING|MTK_CHARGER_INPUT_SUSPEND_SINK|
                    MTK_CHARGER_INPUT_HARD_RESET|MTK_CHARGER_INPUT_REQUESTING))
     return STATUS_DEVICE_NOT_READY;
@@ -3550,13 +3553,34 @@ static NTSTATUS UsbDevicePortSample(USB_CONTROLLER *D,MTK_TYPEC_DEVICE_PORT_STAT
   State->Size=sizeof(*State);
   State->Orientation=Tc->Husb.AttachedCcPin==MTK_HUSB311_TYPEC_CC_PIN_1?1:2;
   State->Partner=Partner;
-  State->ChargerEpoch=C->PortEpoch;
+  State->ChargerEpoch=D->Charger.PortEpoch;
   State->Attachment=Tc->Token;
   State->Contracts=Pd->Contracts;
   State->RoleChanges=Pd->Swaps;
   State->HardResetsSent=Pd->HardResetsSent;
   State->HardResetsReceived=Pd->HardResetsReceived;
   return STATUS_SUCCESS;
+}
+
+/* Re-read BAT0 and both TCPC samples. The role notification can use the
+ * worker snapshot for scheduling, but it never authorizes the pull-up. */
+static NTSTATUS UsbDevicePortSample(USB_CONTROLLER *D,MTK_TYPEC_DEVICE_PORT_STATE *State,
+                                    MTK_CHARGER_INPUT *Input) {
+  USB_CHARGER *C=&D->Charger;
+  MTK_CHARGER_VBUS_RESULT Result={sizeof(Result)};
+  NTSTATUS Status=UsbDevicePortPrerequisites(D);
+  if(Status!=STATUS_SUCCESS) return Status;
+  Status=C->Api.QueryVbusSource(C->Api.Header.Context,C->Token,&Result);
+  if(Status!=STATUS_SUCCESS || Result.Size!=sizeof(Result) || Result.Status!=STATUS_SUCCESS) {
+    UsbChargerInputRequired(C);
+    return Status!=STATUS_SUCCESS?Status:STATUS_DEVICE_PROTOCOL_ERROR;
+  }
+  if(Result.InputRequired) {
+    UsbChargerInputRequired(C);
+    return STATUS_DEVICE_NOT_READY;
+  }
+  UsbTcInput(&D->Tc,Input);
+  return UsbDevicePortIdentify(D,&Result,Input,State);
 }
 
 static NTSTATUS NTAPI UsbDevicePortQuery(PVOID Context,MTK_TYPEC_DEVICE_PORT_STATE *State) {
@@ -3612,6 +3636,175 @@ static NTSTATUS UsbDevicePortExpose(USB_CONTROLLER *D) {
   if(!NT_SUCCESS(Status)) return Status;
   return WdfDeviceCreateDeviceInterface(D->Device,&GUID_DEVINTERFACE_MTK_TYPEC_DEVICE_PORT,NULL);
 }
+#ifdef USB_CONNECTOR_CODE
+static void UsbConnectorRolePublish(USB_CONTROLLER *D,MTK_TYPEC_ROLE_PORT_STATE *Now) {
+  KIRQL Old;
+  if(!D->RoleState.Size) return; /* the legacy host has no role publisher */
+  KeAcquireSpinLock(&D->RoleLock,&Old);
+  if(!InterlockedCompareExchange(&D->TcRunning,1,1)) RtlZeroMemory(Now,sizeof(*Now));
+  Now->Size=sizeof(*Now);
+  Now->Generation=D->RoleState.Generation;
+  if(!RtlEqualMemory(Now,&D->RoleState,sizeof(*Now))) {
+    if(!++Now->Generation) Now->Generation=1;
+    D->RoleState=*Now;
+    if(D->RoleChanged) D->RoleChanged(D->RoleClient,&D->RoleState);
+  }
+  KeReleaseSpinLock(&D->RoleLock,Old);
+}
+
+static void UsbConnectorRoleReset(USB_CONTROLLER *D) {
+  MTK_TYPEC_ROLE_PORT_STATE Now={0};
+  UsbConnectorRolePublish(D,&Now);
+}
+
+static ULONG UsbConnectorHostSample(USB_CONTROLLER *D) {
+  MTK_CHARGER_TCPC_EVIDENCE Evidence;
+  const UCHAR PowerMask=MTK_MUSB_PLATFORM_HUSB311_TCPC_INITIALIZING|
+                       MTK_MUSB_PLATFORM_HUSB311_VBUS_DETECTION_ENABLED|
+                       MTK_MUSB_PLATFORM_HUSB311_VBUS_PRESENT;
+  const MTK_CHARGER_VBUS_RESULT *Sample=&D->Charger.Supply.Sample;
+  const USB_TC *Tc=&D->Tc;
+  ULONG Value;
+  if(Tc->State!=UsbTcSourcing || Tc->Husb.Sink || !Tc->Token ||
+     Sample->State!=MtkChargerVbusOn || !(Sample->ScReg03&MTK_SC8989X_OTG_REG03_BOOST_MASK) ||
+     (Sample->Gpio86&0xf3U)!=3U || !(D->Charger.Last.Flags&MTK_CHARGER_INPUT_SOURCING) ||
+     (Tc->PdOn && (Tc->PdRecover || Tc->Pd.DataRole!=USB_PD_ROLE_DFP ||
+       Tc->Pd.PowerRole!=USB_PD_ROLE_SOURCE || Tc->Pd.Reply!=UsbPdReplyNone ||
+       UsbPdHoldsVbus(&Tc->Pd))))
+    return 0;
+  if(UsbTcEvidence(&D->Tc,&Evidence)!=STATUS_SUCCESS ||
+     Evidence.VendorId!=0x2e99U || Evidence.DeviceId!=0x0311U ||
+     (Evidence.PowerStatus&PowerMask)!=(PowerMask&~MTK_MUSB_PLATFORM_HUSB311_TCPC_INITIALIZING) ||
+     (Evidence.VendorStatus97&MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) ||
+     !MtkMusbPlatformHusb311VconnSourceAttached(Evidence.CcStatus,Evidence.RoleControl,
+                                              Evidence.TcpcControl,Evidence.PowerControl))
+    return 0;
+  Value=USB_TYPEC_POWER_SAMPLE|((ULONG)Evidence.RoleControl<<16)|
+       ((ULONG)Evidence.CcStatus<<8)|Evidence.PowerStatus;
+  if(Evidence.PowerControl&MTK_MUSB_PLATFORM_HUSB311_POWER_VCONN) {
+    Value|=USB_TYPEC_SAMPLE_VCONN;
+    if(Evidence.TcpcControl&MTK_MUSB_PLATFORM_HUSB311_TCPC_ORIENT) Value|=USB_TYPEC_SAMPLE_ORIENT;
+    if(Evidence.TcpcControl&MTK_MUSB_PLATFORM_HUSB311_TCPC_BIST) Value|=USB_TYPEC_SAMPLE_BIST;
+  }
+  return Value;
+}
+
+/* Called under the charger gate after a successful worker observation and
+ * input report. The cached function state schedules URS; only ConfirmFunction
+ * can authorize a new pull-up. Publish loss of evidence on any failed pass. */
+static void UsbConnectorRoleUpdate(USB_CONTROLLER *D,BOOLEAN Valid) {
+  MTK_TYPEC_ROLE_PORT_STATE Now={0};
+  USB_CHARGER *C=&D->Charger;
+  USB_TC *Tc=&D->Tc;
+  if(!D->RoleState.Size) return;
+  if(Valid && C->Token && C->Reported && !Tc->Stopping) {
+    if(UsbDevicePortPrerequisites(D)==STATUS_SUCCESS &&
+       UsbDevicePortIdentify(D,&C->Supply.Sample,&C->Last,&Now.Device)==STATUS_SUCCESS) {
+      Now.Role=MtkTypecRoleFunction;
+      Now.Attachment=Now.Device.Attachment;
+    } else if((Now.HostPowerSample=UsbConnectorHostSample(D))!=0) {
+      Now.Role=MtkTypecRoleHost;
+      Now.Attachment=Tc->Token;
+    } else if(Tc->State==UsbTcIdle && C->Last.Kind==MtkChargerInputNone &&
+       !(C->Last.Flags&(MTK_CHARGER_INPUT_SOURCING|MTK_CHARGER_INPUT_HARD_RESET|
+                        MTK_CHARGER_INPUT_SUSPEND_SINK)) && C->Supply.Sample.State==MtkChargerVbusOff) {
+      Now.Role=MtkTypecRoleDetached;
+    }
+  }
+  UsbConnectorRolePublish(D,&Now);
+}
+
+static NTSTATUS NTAPI UsbRolePortGetState(PVOID Context,MTK_TYPEC_ROLE_PORT_STATE *State) {
+  USB_CONTROLLER *D=Context;
+  KIRQL Old;
+  if(!State || State->Size!=sizeof(*State)) return STATUS_INVALID_PARAMETER;
+  KeAcquireSpinLock(&D->RoleLock,&Old);
+  *State=D->RoleState;
+  KeReleaseSpinLock(&D->RoleLock,Old);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI UsbRolePortSubscribe(PVOID Context,MTK_TYPEC_ROLE_PORT_CHANGED *Changed,
+                                           PVOID Client,PULONGLONG Token,
+                                           MTK_TYPEC_ROLE_PORT_STATE *State) {
+  USB_CONTROLLER *D=Context;
+  NTSTATUS Status=STATUS_DEVICE_BUSY;
+  KIRQL Old;
+  if(!Changed || !Token || !State || State->Size!=sizeof(*State) ||
+     KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+  *Token=0;
+  KeAcquireSpinLock(&D->RoleLock,&Old);
+  if(!D->RoleChanged) {
+    if(!++D->RoleTokens) D->RoleTokens=1;
+    D->RoleToken=D->RoleTokens;
+    D->RoleClient=Client;
+    D->RoleChanged=Changed;
+    *Token=D->RoleToken;
+    *State=D->RoleState;
+    Status=STATUS_SUCCESS;
+  }
+  KeReleaseSpinLock(&D->RoleLock,Old);
+  return Status;
+}
+
+static NTSTATUS NTAPI UsbRolePortUnsubscribe(PVOID Context,ULONGLONG Token) {
+  USB_CONTROLLER *D=Context;
+  NTSTATUS Status=STATUS_INVALID_PARAMETER;
+  KIRQL Old;
+  if(!Token || KeGetCurrentIrql()!=PASSIVE_LEVEL) return Status;
+  KeAcquireSpinLock(&D->RoleLock,&Old);
+  if(D->RoleToken==Token) {
+    D->RoleChanged=NULL;
+    D->RoleClient=NULL;
+    D->RoleToken=0;
+    Status=STATUS_SUCCESS;
+  }
+  KeReleaseSpinLock(&D->RoleLock,Old);
+  return Status;
+}
+
+static NTSTATUS NTAPI UsbRolePortConfirmFunction(PVOID Context,
+                                                const MTK_TYPEC_ROLE_PORT_STATE *Expected) {
+  MTK_TYPEC_ROLE_PORT_STATE Current={sizeof(Current)};
+  NTSTATUS Status;
+  if(!Expected || Expected->Size!=sizeof(*Expected) || Expected->Role!=MtkTypecRoleFunction ||
+     KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+  Status=UsbRolePortGetState(Context,&Current);
+  if(Status!=STATUS_SUCCESS || !RtlEqualMemory(&Current,Expected,sizeof(Current)))
+    return STATUS_DEVICE_NOT_READY;
+  Status=UsbDevicePortConfirm(Context,&Expected->Device);
+  if(Status!=STATUS_SUCCESS) {
+    UsbConnectorRoleReset(Context);
+    return Status;
+  }
+  Status=UsbRolePortGetState(Context,&Current);
+  return Status==STATUS_SUCCESS && RtlEqualMemory(&Current,Expected,sizeof(Current))?
+      STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+}
+
+static NTSTATUS UsbRolePortExpose(USB_CONTROLLER *D) {
+  MTK_TYPEC_ROLE_PORT_INTERFACE Interface={0};
+  WDF_QUERY_INTERFACE_CONFIG Query;
+  NTSTATUS Status;
+  KeInitializeSpinLock(&D->RoleLock);
+  D->RoleState.Size=sizeof(D->RoleState);
+  D->RoleState.Generation=1;
+  Interface.Header.Size=sizeof(Interface);
+  Interface.Header.Version=MTK_TYPEC_ROLE_PORT_VERSION;
+  Interface.Header.Context=D;
+  Interface.Header.InterfaceReference=UsbInterfaceReference;
+  Interface.Header.InterfaceDereference=UsbInterfaceDereference;
+  Interface.Subscribe=UsbRolePortSubscribe;
+  Interface.Unsubscribe=UsbRolePortUnsubscribe;
+  Interface.GetState=UsbRolePortGetState;
+  Interface.ConfirmFunction=UsbRolePortConfirmFunction;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Query,(PINTERFACE)&Interface,&GUID_MTK_TYPEC_ROLE_PORT_INTERFACE,NULL);
+  Status=WdfDeviceAddQueryInterface(D->Device,&Query);
+  if(!NT_SUCCESS(Status)) return Status;
+  return WdfDeviceCreateDeviceInterface(D->Device,&GUID_DEVINTERFACE_MTK_TYPEC_ROLE_PORT,NULL);
+}
+#endif
+
 static ULONG UsbTcPortStep(USB_CONTROLLER *D) {
   USB_TC *Tc=&D->Tc;
   D->TcPinBlocked=FALSE;
@@ -3661,6 +3854,9 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
           D->Tc.Stopping=1;
           Delay=0;
         }
+#ifdef USB_CONNECTOR_CODE
+        UsbConnectorRoleUpdate(D,TRUE);
+#endif
         UsbChargerUnlock(C);
         return Delay;
       }
@@ -3675,6 +3871,9 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
     D->Tc.Stopping=1;
     Delay=UsbTcStep(&D->Tc);
   }
+#ifdef USB_CONNECTOR_CODE
+  UsbConnectorRoleUpdate(D,FALSE);
+#endif
   UsbChargerUnlock(C);
   return Delay;
 }
@@ -3824,7 +4023,11 @@ static void UsbTcPowerUp(USB_CONTROLLER *D) {
 static void UsbTcPowerDown(USB_CONTROLLER *D) {
   ULONG Pass;
   if(!D->TcEnabled) return;
-  if(InterlockedExchange(&D->TcRunning,0)) {
+  BOOLEAN WasRunning=(BOOLEAN)InterlockedExchange(&D->TcRunning,0);
+#ifdef USB_CONNECTOR_CODE
+  UsbConnectorRoleReset(D);
+#endif
+  if(WasRunning) {
     // A worker that was already running may re-arm the timer once.
     for(Pass=0;Pass<2;Pass++) {
       WdfTimerStop(D->TcTimer,TRUE);
@@ -5824,7 +6027,9 @@ NTSTATUS UsbConnectorAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   if(!NT_SUCCESS(Status)) return Status;
   UsbObject(D->TcTimer)->Controller=D;
   Status=UsbAccExpose(D);
-  return NT_SUCCESS(Status)?UsbDevicePortExpose(D):Status;
+  if(NT_SUCCESS(Status)) Status=UsbDevicePortExpose(D);
+  if(NT_SUCCESS(Status)) Status=UsbRolePortExpose(D);
+  return Status;
 }
 #endif
 

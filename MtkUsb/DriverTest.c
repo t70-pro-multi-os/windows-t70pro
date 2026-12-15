@@ -305,6 +305,9 @@ static MTK_TYPEC_ACCESSORY_INTERFACE UsbTestAccInterface;
 static MTK_TYPEC_DEVICE_PORT_INTERFACE UsbTestDevicePortInterface;
 static ULONG UsbTestDevicePortQueries;
 static NTSTATUS UsbTestDevicePortQueryStatus;
+static MTK_TYPEC_ROLE_PORT_INTERFACE UsbTestRolePort;
+static MTK_TYPEC_ROLE_PORT_STATE UsbTestRolePublished;
+static ULONG UsbTestRolePortQueries,UsbTestRoleUpdates;
 static ULONG UsbTestAccQueries,UsbTestAccWaits,UsbTestAccCallbacks;
 static NTSTATUS UsbTestAccQueryStatus;
 static LONGLONG UsbTestAccWaitedTimeout;
@@ -775,6 +778,9 @@ static VOID UsbTestInitController(VOID) {
   UsbTestAccQueries=UsbTestAccWaits=UsbTestAccCallbacks=UsbTestAccCallbackUs=0;
   UsbTestAccQueryStatus=STATUS_SUCCESS;UsbTestAccWaitedTimeout=0;
   UsbTestDevicePortQueryStatus=STATUS_SUCCESS;UsbTestDevicePortQueries=0;
+  UsbTestRolePortQueries=UsbTestRoleUpdates=0;
+  memset(&UsbTestRolePort,0,sizeof(UsbTestRolePort));
+  memset(&UsbTestRolePublished,0,sizeof(UsbTestRolePublished));
   memset(&UsbTestUcm,0,sizeof(UsbTestUcm));memset(&UsbTestUcmObject,0,sizeof(UsbTestUcmObject));
   memset(&UsbTestDevicePortInterface,0,sizeof(UsbTestDevicePortInterface));
   memset(&UsbTestAccInterface,0,sizeof(UsbTestAccInterface));memset(&UsbTestAccSeen,0,sizeof(UsbTestAccSeen));UsbTestIoctlCalls=0;UsbTestIoctlHandled=FALSE;
@@ -2384,6 +2390,11 @@ static NTSTATUS UsbTestCreateInterface(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE Dev
     CHECK(UsbTestInterfaceCalls==1&&UsbTestDevicePortQueries==1);
     UsbTestInterfaceCalls++;return UsbTestInterfaceStatus;
   }
+  if(!memcmp(Guid,&GUID_DEVINTERFACE_MTK_TYPEC_ROLE_PORT,sizeof(*Guid))) {
+    CHECK(UsbTestAddActive==2&&UsbTestInterfaceCalls==2&&UsbTestRolePortQueries==1);
+    UsbTestInterfaceCalls++;
+    return UsbTestInterfaceStatus;
+  }
   CHECK(Guid->Data1==0x3abf6f2d&&Guid->Data2==0x71c4&&Guid->Data3==0x462a);
   for(I=0;I<8;I++)CHECK(Guid->Data4[I]==Tail[I]);
   UsbTestInterfaceCalls++;return UsbTestInterfaceStatus;
@@ -2476,6 +2487,15 @@ static NTSTATUS UsbTestAddQueryInterface(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE D
     CHECK(P->Query&&P->Confirm);
     UsbTestDevicePortInterface=*P;UsbTestDevicePortQueries++;
     return UsbTestDevicePortQueryStatus;
+  }
+  if(!memcmp(Config->InterfaceType,&GUID_MTK_TYPEC_ROLE_PORT_INTERFACE,sizeof(GUID))) {
+    const MTK_TYPEC_ROLE_PORT_INTERFACE *P=(const MTK_TYPEC_ROLE_PORT_INTERFACE *)Config->Interface;
+    CHECK(UsbTestAddActive==2&&P->Header.Size==sizeof(*P)&&P->Header.Version==MTK_TYPEC_ROLE_PORT_VERSION&&
+          P->Header.Context==&UsbTestController&&P->Header.InterfaceReference&&P->Header.InterfaceDereference);
+    CHECK(P->Subscribe&&P->Unsubscribe&&P->GetState&&P->ConfirmFunction);
+    UsbTestRolePort=*P;
+    UsbTestRolePortQueries++;
+    return STATUS_SUCCESS;
   }
   CHECK(!memcmp(Config->InterfaceType,&GUID_MTK_TYPEC_ACCESSORY_INTERFACE,sizeof(GUID)));
   I=(MTK_TYPEC_ACCESSORY_INTERFACE *)Config->Interface;
@@ -6368,9 +6388,52 @@ static VOID UsbTestFunctionPort(USB_CONTROLLER *D,MTK_BATTERY_CHARGER *B) {
   Pd->SourcePdos[0]=Source;
   UsbTestBoard.Sc[0x0b]=SavedStatus;
 }
+static VOID NTAPI UsbTestRoleChanged(PVOID Context,const MTK_TYPEC_ROLE_PORT_STATE *State) {
+  CHECK(Context==&UsbTestRolePublished&&UsbTestIrql==DISPATCH_LEVEL);
+  CHECK(State->Size==sizeof(*State)&&State->Generation>UsbTestRolePublished.Generation);
+  UsbTestRolePublished=*State;
+  UsbTestRoleUpdates++;
+}
+
+static VOID UsbTestRoleData(USB_CONTROLLER *D) {
+  MTK_TYPEC_ROLE_PORT_STATE Old={sizeof(Old)},Next={sizeof(Next)};
+  ULONG Pdo=D->Tc.Pd.SourcePdos[0];
+  UCHAR Charger=UsbTestBoard.Sc[0x0b];
+
+  CHECK(UsbTestRolePort.GetState(D,&Old)==STATUS_SUCCESS&&Old.Role!=MtkTypecRoleFunction);
+  D->Tc.Pd.SourcePdos[0]=Pdo|USB_PD_SOURCE_USB_COMMUNICATIONS_CAPABLE;
+  UsbTestBoard.Sc[0x0b]=0x34;
+  UsbTestTcTick(D);
+  CHECK(UsbTestRolePort.GetState(D,&Old)==STATUS_SUCCESS&&Old.Role==MtkTypecRoleFunction);
+  CHECK(Old.Attachment&&Old.Device.Attachment==Old.Attachment&&Old.Device.Partner==MtkTypecDevicePartnerPd);
+  CHECK(!memcmp(&Old,&UsbTestRolePublished,sizeof(Old)));
+  CHECK(UsbTestRolePort.ConfirmFunction(D,&Old)==STATUS_SUCCESS);
+  ULONG Updates=UsbTestRoleUpdates;
+  UsbTestTcTick(D);
+  CHECK(UsbTestRoleUpdates==Updates);
+  UsbTestBoard.Sc[0x0b]=0x74;
+  UsbTestTcTick(D);
+  CHECK(UsbTestRolePort.GetState(D,&Next)==STATUS_SUCCESS&&Next.Role==MtkTypecRoleUnavailable);
+  CHECK(Next.Generation>Old.Generation&&UsbTestRolePort.ConfirmFunction(D,&Old)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Sc[0x0b]=0x34;
+  UsbTestTcTick(D);
+  CHECK(UsbTestRolePort.GetState(D,&Next)==STATUS_SUCCESS&&Next.Role==MtkTypecRoleFunction);
+  CHECK(Next.Generation>Old.Generation&&Next.Attachment==Old.Attachment);
+  UsbTestBoard.Sc[1]=0xfd;
+  UsbTestBoard.DetachOnDpdmWrite=TRUE;
+  CHECK(UsbTestRolePort.ConfirmFunction(D,&Next)==STATUS_DEVICE_NOT_READY);
+  CHECK(!UsbTestBoard.DetachOnDpdmWrite&&UsbTestBoard.Partner==BoardNone);
+  CHECK(UsbTestRolePort.GetState(D,&Next)==STATUS_SUCCESS&&Next.Role==MtkTypecRoleUnavailable);
+  CHECK(UsbTestRolePublished.Role==MtkTypecRoleUnavailable);
+  UsbTestBoard.Partner=BoardCharger1;
+  UsbTestBoard.Sc[0x0b]=Charger;
+  D->Tc.Pd.SourcePdos[0]=Pdo;
+}
+
 static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   USB_CONTROLLER *D=&UsbTestController;
   MTK_BATTERY_CHARGER *B=&UsbTestBat;
+  ULONGLONG RoleToken=0;
   UsbTestInitController();UsbTestFillResources();UsbTestBoardReset();
   memset(&UsbTestCharger,0,sizeof(UsbTestCharger));
   memset(B,0,sizeof(*B));
@@ -6384,6 +6447,12 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
     CHECK(UsbTestPowerCallbacks.EvtDevicePrepareHardware(TEST_DEVICE,TEST_RAW_RESOURCES,
           TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
     CHECK(!D->Ucx&&!D->Registers&&UsbTestUcm.Initializes==1&&UsbTestUcm.Creates==1);
+    MTK_TYPEC_ROLE_PORT_STATE Initial={sizeof(Initial)};
+    ULONGLONG Duplicate=0;
+    CHECK(UsbTestRolePort.Subscribe(D,UsbTestRoleChanged,&UsbTestRolePublished,&RoleToken,&Initial)==STATUS_SUCCESS);
+    CHECK(RoleToken&&Initial.Role==MtkTypecRoleUnavailable&&Initial.Generation==1);
+    CHECK(UsbTestRolePort.Subscribe(D,UsbTestRoleChanged,&UsbTestRolePublished,&Duplicate,&Initial)==STATUS_DEVICE_BUSY);
+    CHECK(!Duplicate&&UsbTestRolePort.Unsubscribe(D,RoleToken+1)==STATUS_INVALID_PARAMETER);
   } else {
     UsbTestTcAddConnections(1,0);
     CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
@@ -6417,6 +6486,8 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
           UsbTestUcm.Current==UcmTypeCCurrentDefaultUsb);
     CHECK(UsbConnectorSetDataRole(TEST_UCM_CONNECTOR,UcmDataRoleUfp)==STATUS_NOT_SUPPORTED);
     CHECK(UsbConnectorSetDataRole(TEST_UCM_CONNECTOR,UcmDataRoleDfp)==STATUS_SUCCESS);
+    CHECK(UsbTestRolePublished.Role==MtkTypecRoleHost&&UsbTestRolePublished.Attachment);
+    CHECK((UsbTestRolePublished.HostPowerSample&USB_TYPEC_SAMPLE_MARKER_MASK)==USB_TYPEC_POWER_SAMPLE);
   }
   MTK_CHARGER_INPUT Suspend={0};
   Suspend.Size=sizeof(Suspend);
@@ -6551,6 +6622,7 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   UsbTestBoard.Sc[0x11]=0xc0;
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(B->Core.Target.InputMa==2000 && B->Core.Target.VindpmMv==7800);
+  if(Connector) UsbTestRoleData(D);
   UsbTestFunctionPort(D,B);
   MTK_CHARGER_INPUT Contract=D->Charger.Last;
   MTK_CHARGER_INPUT Confirm=Contract;
@@ -6664,6 +6736,10 @@ Cleanup:
     CHECK(UsbTestPowerCallbacks.EvtDeviceD0Exit(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
     CHECK(UsbTestPowerCallbacks.EvtDeviceReleaseHardware(TEST_DEVICE,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
     CHECK(!UsbTestUcm.Created&&UsbTestUcm.Detaches==UsbTestUcm.Attaches&&!D->TcEnabled);
+    MTK_TYPEC_ROLE_PORT_STATE State={sizeof(State)};
+    CHECK(UsbTestRolePort.GetState(D,&State)==STATUS_SUCCESS&&State.Role==MtkTypecRoleUnavailable);
+    CHECK(UsbTestRolePort.Unsubscribe(D,RoleToken)==STATUS_SUCCESS);
+    CHECK(UsbTestRolePort.Unsubscribe(D,RoleToken)==STATUS_INVALID_PARAMETER);
   } else UsbUnmap(D);
   for(ULONG J=0;J<4;J++) CHECK(UsbTestBoard.Opens[J]==UsbTestBoard.Closes[J]);
   UsbTestBoard.Active=FALSE;

@@ -622,6 +622,7 @@ elif args.test_name=='MtkUsbCharger':
               'synchronous charger D+/D- release, reject dedicated charger, active detection and boost',
               'device role readiness from PD communications capability or BC1.2 SDP/CDP, reject stale attachment, reset, swap and loss of VBUS evidence',
               'persistent TCPC connector PnP and D0 lifecycle with mocked UcmCx; Type-C attach/detach, PD source capabilities and negotiated contract across host and sink roles',
+              'role subscription, source and sink publication, DCP revocation, stale generation, D+/D- confirmation and detach during confirmation',
               'GPIO first-output gate, source validation, charge input, discharge and detach']
 elif args.test_name=='MtkUsb':
     coverage=['accessory STOPPED on failed D0 teardown, duplicate suppression and sequence wrap',
