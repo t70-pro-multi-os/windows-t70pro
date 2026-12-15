@@ -93,11 +93,12 @@ typedef enum {
   MtkCameraHubEventClose = 5,     /* Value frames still held, released here */
   MtkCameraHubEventFlash = 6,     /* Detail on, Value timeout ms, Status NTSTATUS */
   MtkCameraHubEventLease = 7,     /* Detail 1 query, 2 acquire; Status NTSTATUS */
-  MtkCameraHubEventTarget = 8,    /* Detail resource index (I2C 0-4, GPIO 16-24,
+  MtkCameraHubEventTarget = 8,    /* Detail resource index (I2C 0-6, GPIO 16-24,
                                      clock 32-33), Status NTSTATUS.
                                      GPIO Value 0 open, 1 initial low write. */
   MtkCameraHubEventExposure = 9,  /* Status NTSTATUS, Value lines */
-  MtkCameraHubEventBuffers = 10   /* Status NTSTATUS, Value bytes each */
+  MtkCameraHubEventBuffers = 10,  /* Status NTSTATUS, Value bytes each */
+  MtkCameraHubEventFocus = 11     /* Detail actuator address, Value focus code */
 } MTK_CAMERA_HUB_EVENT_KIND;
 
 typedef struct {

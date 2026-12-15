@@ -24,6 +24,28 @@ sensor come from the stock 3A tuning libraries (`vendor/lib64/tuning`);
 `flashlights-cp2155.ko` drives with one enable line, GPIO154; the LM3643
 node in the device tree has no stock driver.
 
+## Rear autofocus
+
+The rear stream runs a single contrast sweep from the PASSIVE_LEVEL capture
+worker. It compares same-colour RAW10 sites in the centre of the frame, waits
+two captured frames after each move, then selects the best of seven positions.
+A missing focus target or failed transfer leaves image capture available.
+The hub parks a used lens at code 128 before the sensor powers down.
+MtkCameraHubDiag event 11 records the selected code or the failed move.
+
+The vendor HAL's LensList_main maps sensor 0x560d42 to DW9714AF and 0xd855
+to CN3969PAF. The stock mainaf.ko selects I2C8 addresses 0x0c and 0x0e
+respectively. The stock image sensor power sequence owns AFVDD on GPIO156.
+The board-specific identities come from these inputs:
+
+- libcameracustom.lens.so SHA256 dc9858ca96a684c56020e5c3da191569cfc44f040b0998632f2cbd28acf9c870
+- mainaf.ko SHA256 388d5a9dd4ea6fe08cb24ebec5dc1749c93b4a208567e53473f1c64b290ba254
+
+Stage MtkCameraHub 0.1.1.2 before the seven-connection CAMS firmware.
+The hub also accepts the five original connections for fixed-focus use.
+Actuator population, mechanical range, settling time and optical results
+require board validation.
+
 ## Drivers
 
 Microsoft's camera driver model for a device without its own ISP driver is
@@ -96,7 +118,7 @@ hang leaves the stage it hung in:
 
 ## Not done
 
-Autofocus (rear AF actuator), the third `cam2` slot of the stock device
+Continuous autofocus, the third `cam2` slot of the stock device
 tree (GC6153 and GC030A candidates, absent from the stock HAL metadata),
 OTP calibration, lens shading, full-resolution still modes, and the
 MediaTek hardware ISP and JPEG paths.

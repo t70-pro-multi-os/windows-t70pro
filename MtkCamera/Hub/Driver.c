@@ -11,6 +11,7 @@
  *                  (matched by base address)
  *   Interrupt      CAMSV2
  *   I2cSerialBusV2 rear 0x36, rear 0x10, front 0x21, front 0x36, front 0x10
+ *   New firmware appends I2C8 lens connections 0x0c and 0x0e after the clocks.
  *   GpioIo         AVDD, DVDD, DOVDD, AFVDD, rear PDN, rear RST, front PDN,
  *                  front RST, flash enable (MTK_HUB_LINE order)
  *   MsftFunctionConfig  rear MCLK pin, front MCLK pin
@@ -25,15 +26,18 @@
 #include "../../MtkSpm/CamPowerInterface.h"
 #include "HubDiag.h"
 
-#define HUB_I2C 5u
+#define HUB_SENSOR_I2C 5u
+#define HUB_I2C 7u
+#define HUB_DW9714 0x0cu
+#define HUB_CN3969 0x0eu
 #define HUB_GPIO 9u
 #define HUB_FUNCTION 2u
 #define HUB_BUFFERS 5u
 #define HUB_FLASH_MAX_MS 1000u
 #define HUB_TARGET_TIMEOUT_MS 50
 
-static const uint8_t HubI2cSlot[HUB_I2C] = {0, 0, 1, 1, 1};
-static const uint8_t HubI2cAddress[HUB_I2C] = {0x36, 0x10, 0x21, 0x36, 0x10};
+static const uint8_t HubI2cSlot[HUB_I2C] = {0, 0, 1, 1, 1, 0, 0};
+static const uint8_t HubI2cAddress[HUB_I2C] = {0x36, 0x10, 0x21, 0x36, 0x10, HUB_DW9714, HUB_CN3969};
 
 struct _HUB_DEVICE;
 struct _MTK_CAMERA_CLIENT {
@@ -61,6 +65,11 @@ typedef struct _HUB_DEVICE {
   ULONGLONG Token;
   MTK_HUB Hub;
   BOOLEAN CoreReady;
+  /* Rear lens state belongs to one powered stream, under Control. */
+  UCHAR Lens;
+  BOOLEAN LensMoved;
+  ULONG FocusPosition, FocusBest, FocusScore, FocusWait;
+  BOOLEAN FocusDone;
   PUCHAR BufferVa[MTK_HUB_BUFFERS_MAX];
   PHYSICAL_ADDRESS BufferPa[MTK_HUB_BUFFERS_MAX];
   ULONG BufferCount, BufferBytes;
@@ -626,6 +635,97 @@ static NTSTATUS NTAPI HubOpen(PVOID Context, ULONG Slot, MTK_CAMERA_FRAME_READY 
   return Status;
 }
 
+/* LensList_main of the T70 Pro vendor HAL selects a single actuator per
+ * sensor. The DT's camera_main_af address belongs to the Linux dispatcher.
+ * Only the selected lens receives traffic while the rear slot owns AFVDD. */
+static UCHAR HubLensAddress(ULONG SensorId) {
+  switch (SensorId) {
+    case OV13B10_SENSOR_ID: return HUB_DW9714;
+    case OV13855_SENSOR_ID: return HUB_CN3969;
+    default: return 0;
+  }
+}
+
+static int HubLensMove(HUB_DEVICE *D, ULONG Position) {
+  UCHAR Data[3];
+  ULONG Bytes;
+  if (D->Hub.Active != MTK_CAMERA_SLOT_REAR || !D->Hub.Sensor[0].Powered ||
+      !D->Hub.Sensor[0].Desc || !D->Lens ||
+      HubLensAddress(D->Hub.Sensor[0].Desc->Id) != D->Lens || Position > 1023) return 1;
+  if (D->Lens == HUB_DW9714) {
+    Data[0] = (UCHAR)(Position >> 4);
+    Data[1] = (UCHAR)(Position << 4);
+    Bytes = 2;
+  } else {
+    /* CN3969PAF_SetI2Cclient_Main and CN3969PAF_Ioctl_Main in mainaf.ko. */
+    static const UCHAR Init[][2] = {{2, 2}, {6, 0x81}, {7, 0x39}};
+    if (!D->LensMoved) {
+      for (ULONG I = 0; I < sizeof(Init) / sizeof(Init[0]); ++I)
+        if (HubTransfer(D, 0, D->Lens, Init[I], 2, NULL, 0)) return 1;
+    }
+    Data[0] = 3;
+    Data[1] = (UCHAR)(Position >> 8);
+    Data[2] = (UCHAR)Position;
+    Bytes = 3;
+  }
+  if (HubTransfer(D, 0, D->Lens, Data, Bytes, NULL, 0)) return 1;
+  D->LensMoved = TRUE;
+  D->FocusPosition = Position;
+  return 0;
+}
+
+/* Compare the same Bayer sites two pixels apart in the central half.
+ * The hub hands the capture driver a little-endian packed RAW10 stream.
+ * Use the ratio of absolute differences to brightness to limit AE drift. */
+static ULONG HubFocusContrast(const UCHAR *Data, ULONG Width, ULONG Height, ULONG Stride) {
+  ULONG Difference = 0, Brightness = 0;
+  if (!Data || Width < 32 || Height < 32 || Width > 8192 || Height > 8192 ||
+      Stride < (Width * 10 + 7) / 8) return 0;
+  for (ULONG Y = Height / 4; Y < 3 * Height / 4; Y += 8) {
+    const UCHAR *Row = Data + (SIZE_T)Y * Stride;
+    for (ULONG X = (Width / 4) & ~3U; X < 3 * Width / 4; X += 8) {
+      const UCHAR *Group = Row + (X / 4) * 5;
+      ULONG A = Group[0] | ((Group[1] & 3U) << 8);
+      ULONG B = (Group[2] >> 4) | ((Group[3] & 63U) << 4);
+      Difference += A > B ? A - B : B - A;
+      Brightness += A + B;
+    }
+  }
+  return Brightness ? (ULONG)(((ULONGLONG)Difference << 16) / Brightness) : 0;
+}
+
+static void HubFocusFrame(HUB_DEVICE *D, const UCHAR *Data) {
+  ULONG Score, Next;
+  if (!D->Lens || D->FocusDone || !D->InD0 || D->Hub.Active != MTK_CAMERA_SLOT_REAR) return;
+  if (D->FocusWait) {
+    --D->FocusWait;
+    return;
+  }
+  Score = HubFocusContrast(Data, D->Hub.Stream.Width, D->Hub.Stream.Height, D->Hub.Stream.Stride);
+  if (!D->LensMoved) {
+    if (!Score) return;
+    Next = 128;
+  } else {
+    if (Score > D->FocusScore) {
+      D->FocusScore = Score;
+      D->FocusBest = D->FocusPosition;
+    }
+    if (D->FocusPosition < 896) {
+      Next = D->FocusPosition + 128;
+    } else {
+      Next = D->FocusBest;
+      D->FocusDone = TRUE;
+    }
+  }
+  if (Next != D->FocusPosition && HubLensMove(D, Next)) {
+    HubDiagEvent(D, MtkCameraHubEventFocus, 0, D->Lens, STATUS_DEVICE_HARDWARE_ERROR, Next);
+    D->FocusDone = TRUE;
+  } else if (D->FocusDone) {
+    HubDiagEvent(D, MtkCameraHubEventFocus, 0, D->Lens, STATUS_SUCCESS, Next);
+  }
+  D->FocusWait = 2;
+}
+
 /* Under Control. */
 static NTSTATUS HubStopLocked(HUB_DEVICE *D) {
   NTSTATUS Status;
@@ -634,6 +734,10 @@ static NTSTATUS HubStopLocked(HUB_DEVICE *D) {
   if (Slot < 0) return STATUS_SUCCESS;
   HubFlashLocked(D, FALSE, 0);
   InterlockedExchange(&D->ActiveSlot, -1);
+  if (D->LensMoved && HubLensMove(D, 128))
+    HubDiagEvent(D, MtkCameraHubEventFocus, 0, D->Lens, STATUS_DEVICE_HARDWARE_ERROR, 128);
+  D->Lens = 0;
+  D->LensMoved = FALSE;
   Status = HubStatus(MtkCamHubStop(&D->Hub));
   /* A DPC that saw the slot active may still be calling the client's
    * ready callback; the client may free its context once Stop returns. */
@@ -663,6 +767,12 @@ static NTSTATUS NTAPI HubStart(PMTK_CAMERA_CLIENT Client) {
     R = MtkCamHubStart(&D->Hub, Client->Slot);
     Status = HubStatus(R);
     if (R == MtkHubOk) {
+      D->Lens = Client->Slot == MTK_CAMERA_SLOT_REAR && D->I2cCount == HUB_I2C ?
+          HubLensAddress(D->Hub.Sensor[0].Desc->Id) : 0;
+      D->LensMoved = D->FocusDone = FALSE;
+      D->FocusPosition = D->FocusScore = 0;
+      D->FocusBest = 128;
+      D->FocusWait = 2;
       InterlockedExchange(&D->ActiveSlot, (LONG)Client->Slot);
       D->Streamed = TRUE;
       /* Calibration accepted a frame written by the camera DMA. */
@@ -693,6 +803,11 @@ static NTSTATUS NTAPI HubAcquireFrame(PMTK_CAMERA_CLIENT Client, MTK_CAMERA_FRAM
   if (R != MtkHubOk) return HubStatus(R);
   Frame->Data = D->BufferVa[Index];
   Frame->Bytes = D->Hub.Stream.Stride * D->Hub.Stream.Height;
+  if (Client->Slot == MTK_CAMERA_SLOT_REAR && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+    WdfWaitLockAcquire(D->Control, NULL);
+    HubFocusFrame(D, Frame->Data);
+    WdfWaitLockRelease(D->Control);
+  }
   Frame->Index = Index;
   Frame->Sequence = Sequence;
   Frame->Qpc = Time;
@@ -884,7 +999,8 @@ static NTSTATUS HubResources(HUB_DEVICE *D, WDFCMRESLIST Raw, WDFCMRESLIST Trans
     }
   }
   HubDiagStage(D, MtkCameraHubStageResources);
-  if (D->MemoryCount != MtkCamRegions || !IrqTranslated || D->I2cCount != HUB_I2C || D->GpioCount != HUB_GPIO ||
+  if (D->MemoryCount != MtkCamRegions || !IrqTranslated ||
+      (D->I2cCount != HUB_SENSOR_I2C && D->I2cCount != HUB_I2C) || D->GpioCount != HUB_GPIO ||
       D->FunctionCount != HUB_FUNCTION)
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   HubDiagStage(D, MtkCameraHubStageMapped);
@@ -915,12 +1031,12 @@ static NTSTATUS HubOpenTargets(HUB_DEVICE *D) {
       return NT_SUCCESS(Status) ? STATUS_DEVICE_HARDWARE_ERROR : Status;
     }
   }
-  for (I = 0; I < HUB_I2C; ++I) {
+  for (I = 0; I < D->I2cCount; ++I) {
     Status = HubOpenConnection(D, D->I2cId[I], GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, &D->I2c[I]);
     if (!NT_SUCCESS(Status)) {
       HubDiagEvent(D, MtkCameraHubEventTarget, 0xFF, (UCHAR)I, Status, 0);
-      return Status;
+      if (I < HUB_SENSOR_I2C) return Status;
     }
   }
   return STATUS_SUCCESS;
