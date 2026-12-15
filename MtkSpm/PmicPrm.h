@@ -63,6 +63,10 @@ typedef enum {
     MtkPmicBatteryAdcBifVoltage
 } MTK_PMIC_BATTERY_ADC_CHANNEL;
 
+/* Site 0..3 in /mt6366_temp order. Fetch the six calibration words
+ * once per provider, then pass NULL for Trim. Outputs commit after release. */
+MALI_RESULT MtkSpmPmicPrmReadThermalSite(uint32_t Site,uint16_t *Raw,uint16_t *Trim);
+
 /* Reads one stock AUXADC raw sample under the shared gauge/WACS lease.
    BIF conversion restores its original disable bit before lease release. Output
    changes only after a READY sample and confirmed restoration/release. */

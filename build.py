@@ -152,7 +152,9 @@ elif cpu:
     driver_name='MtkCpu'
     inf_source=w/'MtkCpu/MtkCpu.inf'
 elif thermal:
-    sources=[w/'MtkThermal/Driver.c', root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkThermalCore.c']
+    power_cores=root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib'
+    sources=[w/'MtkThermal/Driver.c',power_cores/'MtkThermalCore.c',
+             w/'MtkSpm/PmicPrm.c',power_cores/'MtkGaugeCore.c']
     driver_name='MtkThermal'
     inf_source=w/'MtkThermal/MtkThermal.inf'
 elif usb:
@@ -509,6 +511,10 @@ if '--test' in sys.argv and (usb or thermal or cpu):
         scope='actual MtkThermal ARM64 callbacks and NTC/LVTS conversion with KMDF, ACPI, time and MMIO mocks'
     test_source=w/driver_name/'DriverTest.c'
     test_sources=[test_source,*sources[1:]]
+    if thermal:
+        # Model the PRM boundary here. --pmic-prm-test executes the real client and broker.
+        test_sources=[test_source,sources[1]]
+        test_headers += [w/'MtkSpm/PmicPrm.h', w/'MtkSpm/Result.h']
     if usb:
         test_sources.append(w/'MtkBattery/ChargerCore.c')
         test_headers += [w/'MtkBattery'/name for name in
@@ -957,7 +963,12 @@ elif cpu: source_files += [w/'MtkCpu/decode-idle-record.py',w/'MtkCpu/DeepIdleCo
     w/'MtkCpu/MtkCpu.inf']
 elif tpm_nv: source_files += [w/'EmuTpmNv'/name for name in ('NvStoreCore.h','NvStoreCoreTest.c','test-core.py')]+[
     root/'Platforms/Teclast/t70proPkg/EmuTpmPkg/Include/EmuTpm'/name for name in ('NvImage.h','Layout.h')]
-elif thermal: source_files += [w/'MtkThermal/ThermalIo.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkThermalCore.h']
+elif thermal:
+    if 'ExGetPrmInterface' not in info:
+        raise SystemExit('MtkThermal is missing the PMIC PRM client import')
+    source_files += [w/'MtkThermal/ThermalIo.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h']
+    source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in
+                     ('MtkThermalCore.h','MtkGaugeCore.h','MtkPmicBroker.h')]
 elif wwan_driver: source_files += [w/'MtkWwan/MtkWwan.inf',w/'MtkWwan/test-package.py',w/'MtkWwan/test-ring.py',w/'MtkWwan/test-oid.py',w/'MtkWwan/NdisOidCallbackHarness.c',w/'MtkWwan/CcciMemoryHandoffTest.c',w/'MtkWwan/NdisCallbackCore.h',w/'MtkWwan/NdisCallbackCoreTest.c',w/'MtkWwan/DpmaifResources.h',w/'MtkWwan/DpmaifLayout.h',w/'MtkWwan/DpmaifLayoutTest.c',w/'MtkWwan/DpmaifHwCore.h',w/'MtkWwan/DpmaifHwCoreTest.c',w/'MtkWwan/DpmaifDma.h',w/'MtkWwan/DpmaifWdmDma.h',w/'MtkWwan/DpmaifSgCore.h',w/'MtkWwan/DpmaifTxPacket.h',w/'MtkWwan/DpmaifDescriptor.h',w/'MtkWwan/DpmaifRing.h',w/'MtkWwan/DpmaifBatCore.h',w/'MtkWwan/DpmaifBatCoreTest.c',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkCcciMemoryHandoff.h',root/'Platforms/Teclast/t70proPkg/Library/MemoryMapLib/MemoryMapLib.c',root/'Platforms/Teclast/t70proPkg/Tests/RuntimeMemoryTest.c',root/'Platforms/Teclast/t70proPkg/verify-acpi.py',root/'Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl']
 elif himax: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/HimaxCore.h',
     w/'HimaxTouch/InputReport.h',w/'HimaxTouch/ReportDescriptor.h']

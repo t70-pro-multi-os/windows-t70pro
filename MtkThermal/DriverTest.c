@@ -29,6 +29,21 @@ static VOID TestFreePool(PVOID Buffer);
 #undef ExFreePool
 #define IoGetDeviceInterfaces TestGetInterfaces
 #define ExFreePool TestFreePool
+#include "../MtkSpm/PmicPrm.h"
+static ULONG PmicSite, PmicLoads;
+static USHORT PmicRaw;
+static MALI_RESULT PmicResult;
+static MALI_RESULT TestPmicSite(uint32_t Site, uint16_t *Raw, uint16_t *Trim) {
+    PmicSite = Site;
+    if (PmicResult != MaliOk) return PmicResult;
+    if (Trim) {
+        ++PmicLoads;
+        for (ULONG I = 0; I < 6; I++) Trim[I] = 0;
+    }
+    *Raw = PmicRaw;
+    return MaliOk;
+}
+#define MtkSpmPmicPrmReadThermalSite TestPmicSite
 #include "Driver.c"
 
 #define HANDLE_OF(Type, Number) ((Type)(ULONG_PTR)(Number))
@@ -1006,6 +1021,26 @@ static VOID CheckSensor(VOID) {
     CHECK(Completed == STATUS_IO_TIMEOUT && Information == 0 && !PendingThermal && !NextPoll);
     ProviderStatus = STATUS_SUCCESS;
 
+    /* MT6366 samples bypass NTC0 and keep the calibration only on success. */
+    PmicLoads = 0;
+    for (ULONG Site = 0; Site < 4; Site++) {
+        ChanValue = 0x200 + Site;
+        CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+        PmicResult = MaliBusy;
+        SensorThermalRead(STATUS_DEVICE_NOT_READY);
+        PmicResult = MaliTimeout;
+        SensorThermalRead(STATUS_IO_TIMEOUT);
+        PmicResult = MaliOk;
+        PmicRaw = 1600;
+        CHECK(SensorThermalRead(STATUS_SUCCESS) == 2982 && PmicSite == Site);
+        CHECK(SensorThermalRead(STATUS_SUCCESS) == 2982 && PmicLoads == Site + 1);
+        PmicRaw = 4095;
+        SensorThermalRead(STATUS_DEVICE_DATA_ERROR);
+        PmicRaw = 0;
+        SensorThermalRead(STATUS_DEVICE_DATA_ERROR);
+    }
+    ChanValue = 0x204;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR);
     /* Every per-site ACPI channel must select its own ID, never the maximum. */
     for (ULONG Id = 1; Id <= 13; ++Id) {
         ChanValue = 0x100 + Id;

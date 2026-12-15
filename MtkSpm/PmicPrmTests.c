@@ -55,7 +55,7 @@ static ULONG Fsm,WriteData,Response,OtherOwned,CurrentIrql,ReadAddressCount,Writ
 static ULONG AdcAutoReady,AdcRequestWrites,LastAdcRequest;
 static uint16_t ThermistorAdcRaw;
 static ULONG OtpStuckBusy,OtpTriggerCount,OtpRowCount,FailWriteCommandValue;
-static uint16_t OtpFuseWords[4],OtpRows[4];
+static uint16_t OtpFuseWords[4],OtpRows[6];
 static uint32_t ReadAddresses[64],WriteCommandAddresses[64],WriteCommandValues[64];
 static MTK_PMIC_BROKER_REQUEST LastInput[32],LastResponse[32];
 static ULONG OperationCalls[32];
@@ -120,6 +120,12 @@ static MTK_PMIC_BROKER_IO_STATUS TestPmicWrite32(void *Context,uint32_t Offset,u
         ++WriteCommandCount;
         if(Address==0x91cU)
             PmicRegisters[Address/2]&=(uint16_t)~WriteData;
+        else if(Address==0x110aU) {
+            uint32_t Site=WriteData==0x100U?1U:(WriteData==0x200U?2U:3U);
+            PmicRegisters[(0x10d2U+Site*2U)/2U]=(uint16_t)(0x600U+Site+(AdcAutoReady?0x8000U:0U));
+            LastAdcRequest=WriteData;
+            ++AdcRequestWrites;
+        }
         else if(Address==0x1108U) {
             LastAdcRequest=WriteData;++AdcRequestWrites;
             uint32_t Output=WriteData==1U?0x1088U:(WriteData==8U?0x108EU:(WriteData==16U?0x1090U:0x109EU));
@@ -147,7 +153,7 @@ static MTK_PMIC_BROKER_IO_STATUS TestPmicWrite32(void *Context,uint32_t Offset,u
             if(!OtpStuckBusy) {
                 uint16_t Row=PmicRegisters[0x038aU/2];
                 uint32_t Index=Row>=0x50U?(Row-0x50U)/2U:RTL_NUMBER_OF(OtpFuseWords);
-                PmicRegisters[0x03a2U/2]=Index<RTL_NUMBER_OF(OtpFuseWords)?OtpFuseWords[Index]:0U;
+                PmicRegisters[0x03a2U/2]=Index<RTL_NUMBER_OF(OtpFuseWords)?OtpFuseWords[Index]:Row;
             }
         }
         else if(Address==0x0d0aU && WriteData==1U)
@@ -928,6 +934,34 @@ static void BatteryCurrentStockUnitsApi(void) {
           Stock==0x12345678 && GetCalls==Gets);
 }
 
+static void ThermalSiteTransaction(void) {
+    uint16_t Raw=0,Trim[6]={0};
+    Reset();
+    CHECK(MtkSpmPmicPrmReadThermalSite(4,&Raw,Trim)==MaliInvalid &&
+          MtkSpmPmicPrmReadThermalSite(1,NULL,Trim)==MaliInvalid && !InvokeCalls);
+    for(ULONG Site=0;Site<4;Site++) {
+        Reset();
+        PmicRegisters[0x012aU/2U]=0x14U;
+        PmicRegisters[0x010cU/2U]=0xb0U;
+        CHECK(MtkSpmPmicPrmReadThermalSite(Site,&Raw,Trim)==MaliOk);
+        CHECK(Raw==(Site?0x600U+Site:0x9CDU) && LastAdcRequest==(Site?0x80U<<Site:16U));
+        CHECK(OtpRowCount==6 && OtpTriggerCount==6 && !Core.GaugeLeaseToken);
+        for(ULONG I=0;I<6;I++)CHECK(Trim[I]==0x40U+2*I && Trim[I]==OtpRows[I]);
+        CHECK(!PmicRegisters[PMIC_OTP_READ_ENABLE/2U] && PmicRegisters[0x012aU/2U]==0x14U &&
+              PmicRegisters[0x010cU/2U]==0xb0U);
+        CHECK(MtkSpmPmicPrmReadThermalSite(Site,&Raw,NULL)==MaliOk && OtpRowCount==6);
+    }
+    Reset();Raw=0xaaaaU;Trim[0]=0x5555U;AdcAutoReady=0;
+    CHECK(MtkSpmPmicPrmReadThermalSite(2,&Raw,Trim)==MaliTimeout && !Core.GaugeLeaseToken &&
+          Raw==0xaaaaU && Trim[0]==0x5555U);
+    Reset();OtpStuckBusy=1U;
+    CHECK(MtkSpmPmicPrmReadThermalSite(3,&Raw,Trim)==MaliTimeout && !Core.GaugeLeaseToken &&
+          !AdcRequestWrites && Raw==0xaaaaU && Trim[0]==0x5555U);
+    Reset();FailWriteCommandAddress=PMIC_OTP_READ_ENABLE;FailWriteCommandValue=0U;
+    CHECK(MtkSpmPmicPrmReadThermalSite(1,&Raw,Trim)==MaliFault && Core.GaugeLeaseToken &&
+          !AdcRequestWrites && PmicBatteryGaugeCore.Quarantined && Raw==0xaaaaU && Trim[0]==0x5555U);
+}
+
 static void BatteryVoltageTransaction(void) {
     MTK_GAUGE_VOLTAGE_TRIM ExpectedTrim={0};
     uint16_t Voltage=0xA55AU,Expected=0;
@@ -1262,6 +1296,7 @@ int TestMain(void) {
     BatteryCurrentPrmApi();if(Failure)return (int)Failure;
     BatteryCurrentStockUnitsApi();if(Failure)return (int)Failure;
     BatteryTemperatureTransaction();if(Failure)return (int)Failure;
+    ThermalSiteTransaction();if(Failure)return (int)Failure;
     BatteryVoltageTransaction();if(Failure)return (int)Failure;
     BatterySnapshotTransaction();if(Failure)return (int)Failure;
     BatteryAdcSnapshots();if(Failure)return (int)Failure;

@@ -6,6 +6,7 @@
 #include <initguid.h>
 #include <Library/MtkThermalCore.h>
 #include "ThermalIo.h"
+#include "../MtkSpm/PmicPrm.h"
 
 #define AUXADC_TRIGGER_SET 0x08
 #define AUXADC_TRIGGER_CLEAR 0x0c
@@ -30,6 +31,7 @@
 // CHAN 0 and 1 are AUXADC. 0x101..0x10D encode stock LVTS IDs 1..13.
 // Keep 0x100 invalid. Only NTC0 itself represents the maximum.
 #define LVTS_CHANNEL_BASE 0x100u
+#define PMIC_CHANNEL_BASE 0x200u
 #define SENSOR_PATH_CHARS 1024u
 C_ASSERT(MTK_SOC_SENSOR_COUNT == MTK_LVTS_SENSOR_COUNT);
 
@@ -69,7 +71,9 @@ typedef struct {
     WDFSPINLOCK ThermalTimerLock;
     BOOLEAN ThermalStopping;
     ULONGLONG ThermalPollDue;
-    /* Each HANA679C reads one site through NTC0, the sole MMIO owner. */
+    /* HANA679C uses the NTC0 provider for SoC sites and PRM for MT6366. */
+    USHORT PmicTrim[6];
+    BOOLEAN PmicTrimValid;
     BOOLEAN Sensor;
     ULONG SensorChannel;
     WDFWAITLOCK ProviderLock;
@@ -213,9 +217,11 @@ static NTSTATUS SensorPrepare(NTC_DEVICE *Device, WDFDEVICE Handle, WDFCMRESLIST
     Device->Handle = Handle;
     Status = NtcEvalInteger(Device, "CHAN", &Channel);
     if (!NT_SUCCESS(Status)) return Status;
-    if (Channel > 1 && (Channel <= LVTS_CHANNEL_BASE ||
-        Channel > LVTS_CHANNEL_BASE + MTK_SOC_SENSOR_COUNT))
+    if (Channel > 1 &&
+        !(Channel > LVTS_CHANNEL_BASE && Channel <= LVTS_CHANNEL_BASE + MTK_SOC_SENSOR_COUNT) &&
+        !(Channel >= PMIC_CHANNEL_BASE && Channel < PMIC_CHANNEL_BASE + MTK_PMIC_THERMAL_SITES))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Device->PmicTrimValid = FALSE;
     Device->SensorChannel = Channel;
     return STATUS_SUCCESS;
 }
@@ -560,6 +566,31 @@ static NTSTATUS SensorOpenProvider(NTC_DEVICE *Device) {
     return Status;
 }
 
+/* MT6366 never maps a second PMIC window. PRM serializes access with
+ * the gauge. Publish the calibration only after a complete transaction. */
+static NTSTATUS PmicSensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
+    ULONG Site = Device->SensorChannel - PMIC_CHANNEL_BASE;
+    USHORT Raw = 0;
+    int Temperature;
+    unsigned int Kelvin;
+    MALI_RESULT Result;
+    NTSTATUS Status = STATUS_DEVICE_DATA_ERROR;
+    WdfWaitLockAcquire(Device->ProviderLock, NULL);
+    Result = MtkSpmPmicPrmReadThermalSite(Site, &Raw,
+        Device->PmicTrimValid ? NULL : Device->PmicTrim);
+    if (Result != MaliOk) {
+        Status = Result == MaliTimeout ? STATUS_IO_TIMEOUT : STATUS_DEVICE_NOT_READY;
+    } else if (Raw && Raw <= 0xfffu &&
+               MtkThermalPmicConvert(Device->PmicTrim, Site, (Raw * 1800u) >> 12, &Temperature) &&
+               MtkThermalToAcpi(Temperature, &Kelvin)) {
+        Device->PmicTrimValid = TRUE;
+        *Reading = (MTK_NTC_READING){Raw, Temperature, Kelvin};
+        Status = STATUS_SUCCESS;
+    }
+    WdfWaitLockRelease(Device->ProviderLock);
+    return Status;
+}
+
 static NTSTATUS SensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
     BOOLEAN Lvts = Device->SensorChannel > LVTS_CHANNEL_BASE;
     ULONG Channel = Lvts ? Device->SensorChannel - LVTS_CHANNEL_BASE : Device->SensorChannel;
@@ -573,6 +604,7 @@ static NTSTATUS SensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
 
     if (!Device->Online) return STATUS_DEVICE_NOT_READY;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (Device->SensorChannel >= PMIC_CHANNEL_BASE) return PmicSensorRead(Device, Reading);
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input, &Channel, sizeof(Channel));
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output, &Sample, sizeof(Sample));
     WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
