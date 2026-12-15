@@ -475,6 +475,22 @@ static NTSTATUS CxSensorInit(PSENSORSCX_DRIVER_GLOBALS Gl, SENSOROBJECT S, PSENS
     EnumCount[Index] = C->pEnumerationList->Count;
     CHECK(SnsKeyEqual(&C->pEnumerationList->List[0].Key, &DEVPKEY_Sensor_Type) && C->pEnumerationList->List[0].Value.vt == VT_CLSID);
     CreatedType[Index] = *C->pEnumerationList->List[0].Value.puuid;
+    if (SnsGuidEqual(&CreatedType[Index], &GUID_SensorType_Custom)) {
+        BOOLEAN FoundName = FALSE, FoundSubType = FALSE;
+        CHECK(EnumCount[Index] == 8);
+        for (ULONG Property = 0; Property < EnumCount[Index]; ++Property) {
+            const SENSOR_VALUE_PAIR *Pair = &C->pEnumerationList->List[Property];
+            if (SnsKeyEqual(&Pair->Key, &DEVPKEY_Sensor_Name)) {
+                CHECK(Pair->Value.vt == VT_LPWSTR && Pair->Value.pwszVal && Pair->Value.pwszVal[0]);
+                FoundName = TRUE;
+            }
+            if (SnsKeyEqual(&Pair->Key, &DEVPKEY_Sensor_VendorDefinedSubType)) {
+                CHECK(Pair->Value.vt == VT_CLSID && Pair->Value.puuid);
+                FoundSubType = TRUE;
+            }
+        }
+        CHECK(FoundName && FoundSubType);
+    }
     return STATUS_SUCCESS;
 }
 static VOID CxDataReady(PSENSORSCX_DRIVER_GLOBALS Gl, SENSOROBJECT S, PSENSOR_COLLECTION_LIST Data)

@@ -36,7 +36,7 @@
 #define SNS_QUEUE 24U
 #define SNS_MAX_DATA 7U
 #define SNS_MAX_PROPERTIES 5U
-#define SNS_MAX_ENUM 7U
+#define SNS_MAX_ENUM 8U
 #define SNS_MAX_THRESHOLDS 3U
 #define SNS_MAX_FIELD_PROPERTIES 3U
 #define SNS_CAL_MAX 48U
@@ -241,6 +241,17 @@ static const SNS_KIND SnsKinds[MtkWinSensorCount] = {
     [MtkWinRawAccel] = { MtkHubAccelerometerUncalibrated, &GUID_SensorType_Custom, &GUID_SensorCategory_Other, 7,
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_CustomValue0, &PKEY_SensorData_CustomValue1, &PKEY_SensorData_CustomValue2, &PKEY_SensorData_CustomValue3, &PKEY_SensorData_CustomValue4, &PKEY_SensorData_CustomValue5 },
         { NULL }, 0.0f, 0.0f },
+};
+
+static const WCHAR *const SnsCustomNames[MtkWinSensorCount] = {
+    [MtkWinEuler] = L"Euler orientation",
+    [MtkWinRawMag] = L"Uncalibrated magnetometer",
+    [MtkWinRawGyro] = L"Uncalibrated gyroscope",
+    [MtkWinSignificantMotion] = L"Significant motion",
+    [MtkWinStepDetector] = L"Step detector",
+    [MtkWinTilt] = L"Tilt detector",
+    [MtkWinWakeGesture] = L"Wake gesture",
+    [MtkWinRawAccel] = L"Uncalibrated accelerometer",
 };
 
 /* Fixed persistent ids: {5C1E0D3A-8F42-4B6E-9A71-3D2C6B8E40xx}, xx = MTK_WIN_SENSOR. */
@@ -1050,6 +1061,9 @@ static VOID SnsDescribe(SNS_DEVICE *D, SNS_SENSOR *S)
     if (S->Kind == MtkWinAmbientLight) { SnsSetKey(&P[Count], &DEVPKEY_LightSensor_AutoBrightnessPreferred); SnsSetBool(&P[Count++], TRUE); }
     if (S->Kind == MtkWinProximity) { SnsSetKey(&P[Count], &DEVPKEY_Sensor_ProximityType); SnsSetUlong(&P[Count++], ProximityType_ObjectProximity); }
     if (S->Kind >= MtkWinEuler) {
+        SnsSetKey(&P[Count], &DEVPKEY_Sensor_Name);
+        P[Count].Value.vt = VT_LPWSTR;
+        P[Count++].Value.pwszVal = (PWSTR)SnsCustomNames[S->Kind];
         S->SubTypeGuid = SnsUniqueBase;
         S->SubTypeGuid.Data4[6] = 0x41;
         S->SubTypeGuid.Data4[7] = S->HubType;
