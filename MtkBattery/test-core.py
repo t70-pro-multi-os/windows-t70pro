@@ -3,7 +3,7 @@
 """Check the stock battery profile against the stock device tree and run the
 battery and charger cores under ASan/UBSan."""
 from pathlib import Path
-import argparse, hashlib, json, os, subprocess, tempfile
+import argparse, hashlib, json, os, runpy, struct, subprocess, tempfile
 
 # analysis/stock-fdt/effective.dtb, the device tree the stock kernel boots
 # with (as in Platforms/Teclast/t70proPkg/Tests/verify-stock-power-binary.py).
@@ -18,6 +18,26 @@ def run_test(compiler, directory, name, sources, includes):
         *[f'-I{path}' for path in includes], *[str(path) for path in sources],
         '-o', str(executable)], check=True)
     return subprocess.check_output([str(executable)], text=True).strip()
+
+
+def check_power_tables(battery, blob):
+    profile = runpy.run_path(str(battery / 'generate-profile.py'))
+    gauge, = (props for _, props in profile['fdt_nodes'](blob)
+              if props.get('compatible', b'').startswith(b'mediatek,mt6358-gauge'))
+    read = profile['warm_battery0']
+    for key, expected in [('g-pmic-min-vol', 34500), ('g-pon-sys-iboot', 5000)]:
+        assert read(gauge, key) == expected
+        assert read({**gauge, key: struct.pack('>I', expected + 1) + gauge[key][4:]}, key) == expected + 1
+        for change in ({key: gauge[key][4:]}, {key + '-row': struct.pack('>I', 1)},
+                       {key + '-col': struct.pack('>I', 5)}, {key: bytes(4) + gauge[key][4:]}):
+            try:
+                read({**gauge, **change}, key)
+            except SystemExit as exc:
+                assert str(exc) == f'invalid {key} matrix'
+            else:
+                raise AssertionError(f'accepted malformed {key}')
+    return {'pmic_min_tenth_mv': read(gauge, 'g-pmic-min-vol'),
+            'power_on_tenth_ma': read(gauge, 'g-pon-sys-iboot')}
 
 
 def main():
@@ -44,7 +64,8 @@ def main():
             if generated.read_bytes() != (battery / 'StockProfile.h').read_bytes():
                 raise SystemExit('checked-in stock profile does not match the stock device tree')
             profile = {'status': 'passed', 'dtb': 'analysis/stock-fdt/effective.dtb',
-                       'sha256': digest, 'generator': generator}
+                       'sha256': digest, 'generator': generator,
+                       'boot_profile': check_power_tables(battery, dtb.read_bytes())}
         else:
             profile = {'status': 'skipped', 'reason': f'{dtb} not present'}
         battery_output = run_test(compiler, temp, 'MtkBatteryCoreTest',

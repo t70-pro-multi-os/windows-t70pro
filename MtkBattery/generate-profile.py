@@ -18,8 +18,8 @@ import hashlib, struct, sys
 EXPECTED_TABLES_SHA256 = '5da7005f046f2f7234867ef35c8dbb2d4e0b72611d6a497ea3bb3f693b907eb3'
 TABLE_COUNT = 6
 POINTS = 100
-# Stock fg_cust_data default that the T70 tree does not override.
-PMIC_MIN_VOLTAGE_T0_TENTH_MV = 34500
+# mt6358_battery uses table * TOTAL_BATTERY_NUMBER + battery_id.
+BATTERY_VARIANTS = 4
 
 
 def fdt_nodes(blob: bytes):
@@ -53,6 +53,17 @@ def fdt_nodes(blob: bytes):
 
 def cells(value: bytes):
     return list(struct.unpack(f'>{len(value) // 4}i', value))
+
+
+def warm_battery0(gauge, key):
+    """Read the T0 entry for battery 0 from the stock per-profile matrix."""
+    rows = cells(gauge[key + '-row'])
+    cols = cells(gauge[key + '-col'])
+    values = cells(gauge[key])
+    if (rows != [BATTERY_VARIANTS] or len(cols) != 1 or cols[0] < TABLE_COUNT
+            or len(values) != rows[0] * cols[0] or values[0] <= 0):
+        raise SystemExit(f'invalid {key} matrix')
+    return values[0]
 
 
 def depth_at(table, predicate):
@@ -104,10 +115,13 @@ def main():
             raise SystemExit(f'profile t{index} is not monotonic')
         tables.append(table)
     iboot_ma = cells(gauge['poweron-system-iboot'])[0]
+    if warm_battery0(gauge, 'g-pon-sys-iboot') != iboot_ma * 10:
+        raise SystemExit('inconsistent battery-0 T0 power-on current')
+    min_tenth_mv = warm_battery0(gauge, 'g-pmic-min-vol')
     warm = tables[0]
     # V = OCV - I*R: the OCV at which the battery under iboot sits at the minimum.
     q_mah_tenth = round(depth_at(warm, lambda ocv, res:
-                                 ocv - iboot_ma * res / 1000 - PMIC_MIN_VOLTAGE_T0_TENTH_MV))
+                                 ocv - iboot_ma * res / 1000 - min_tenth_mv))
     cutoff_tenth_mv = round(interpolate_ocv(warm, q_mah_tenth))
     # Mean OCV over the usable depth: energy / charge.
     energy, steps = 0.0, 2000
