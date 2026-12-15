@@ -72,6 +72,8 @@ MALI_RESULT MtkSpmPmicPrmReadThermalSite(uint32_t Site,uint16_t *Raw,uint16_t *T
    changes only after a READY sample and confirmed restoration/release. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryAdcRaw(
     MTK_PMIC_BATTERY_ADC_CHANNEL Channel,uint16_t *Sample);
+/* MT6366 headset trim only. Output commits after clock and lease restoration. */
+MALI_RESULT MtkSpmPmicPrmReadAccdetTrim(uint8_t *Trim);
 /* ACCDET channel 9 (hardware ADC5), processed millivolts before the
    jack-specific eFuse correction. Only for a prepared ACCDET owner.
    No microphone bias, route or button state is changed by this read. */

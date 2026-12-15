@@ -53,7 +53,8 @@ static PRM_INTERFACE MockInterface;
 static uint16_t PmicRegisters[32768];
 static ULONG Fsm,WriteData,Response,OtherOwned,CurrentIrql,ReadAddressCount,WriteCommandCount;
 static ULONG AdcAutoReady,AdcRequestWrites,LastAdcRequest;
-static uint16_t ThermistorAdcRaw,AccdetRaw;
+static uint16_t ThermistorAdcRaw,AccdetRaw,AccdetWord;
+static ULONG RejectAccdetTrim;
 static ULONG RejectAccdet,AccdetDelay,AccdetAckDelay;
 static ULONG OtpStuckBusy,OtpTriggerCount,OtpRowCount,FailWriteCommandValue;
 static uint16_t OtpFuseWords[4],OtpRows[6];
@@ -155,7 +156,8 @@ static MTK_PMIC_BROKER_IO_STATUS TestPmicWrite32(void *Context,uint32_t Offset,u
             if(!OtpStuckBusy) {
                 uint16_t Row=PmicRegisters[0x038aU/2];
                 uint32_t Index=Row>=0x50U?(Row-0x50U)/2U:RTL_NUMBER_OF(OtpFuseWords);
-                PmicRegisters[0x03a2U/2]=Index<RTL_NUMBER_OF(OtpFuseWords)?OtpFuseWords[Index]:Row;
+                PmicRegisters[0x03a2U/2]=Row==230U?AccdetWord:
+                    (Index<RTL_NUMBER_OF(OtpFuseWords)?OtpFuseWords[Index]:Row);
             }
         }
         else if(Address==0x0d0aU && WriteData==1U)
@@ -244,6 +246,12 @@ static NTSTATUS TestInvokeHandler(LPGUID HandlerGuid,PVOID ParameterBuffer,ULONG
             CorruptBusyOnce=0;Request->Address^=2;
         }
         if(Input.Operation<32U)LastResponse[Input.Operation]=*Request;
+        return STATUS_SUCCESS;
+    }
+    if(RejectAccdetTrim && Input.Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM &&
+       Input.Operation==MtkPmicBrokerQuery) {
+        Request->State=Core.State;Request->Generation=Core.Generation;
+        Request->Result=MtkPmicBrokerResultInvalid;
         return STATUS_SUCCESS;
     }
     if(Input.Version==MTK_PMIC_BROKER_VERSION_ACCDET) {
@@ -377,6 +385,7 @@ static void Reset(void) {
     Time100ns=0;TimeUs=0;GetCalls=LockCalls=UnlockCalls=QueryCalls=InvokeCalls=Stalls=0;
     ReadAddressCount=WriteCommandCount=RejectLegacyKeyOpcode=RejectV2QueryOnce=0;
     RejectAccdet=AccdetDelay=AccdetAckDelay=AccdetRaw=0;
+    RejectAccdetTrim=AccdetWord=0;
     AdcAutoReady=1;AdcRequestWrites=LastAdcRequest=0;PmicBatteryBifRestoreFault=0;
     ThermistorAdcRaw=0x05ABU;
     PmicBatteryTrimRestoreFault=0;PmicBatteryVoltageTrimValid=FALSE;
@@ -1141,6 +1150,38 @@ static void BatteryTemperatureTransaction(void) {
           Temperature==0x12345678 && PmicBatteryCurrentBusy==1);
 }
 
+static void AccdetTrimSnapshots(void) {
+    uint8_t Trim=0x5a;
+    Reset();RejectAccdetTrim=1;
+    CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliUnsupported && Trim==0x5a &&
+          !Core.GaugeLeaseToken && !WriteCommandCount && !ReadAddressCount);
+    Reset();PmicBatteryCurrentBusy=1;
+    CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliBusy && Trim==0x5a && !GetCalls);
+    Reset();PmicRegisters[PMIC_OTP_READ_ENABLE/2]=1;
+    CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliBusy && Trim==0x5a &&
+          !OtpTriggerCount && !Core.GaugeLeaseToken && PmicRegisters[PMIC_OTP_READ_ENABLE/2]==1);
+    Reset();OtpStuckBusy=1;
+    CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliTimeout && Trim==0x5a &&
+          !Core.GaugeLeaseToken && !PmicRegisters[PMIC_OTP_READ_ENABLE/2]);
+    Reset();FailWriteCommandAddress=PMIC_OTP_READ_ENABLE;FailWriteCommandValue=0;
+    CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliFault && Trim==0x5a &&
+          Core.GaugeLeaseToken && PmicBatteryGaugeCore.Quarantined);
+    Reset();InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
+    CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliFault && Trim==0x5a &&
+          PmicBatteryGaugeCore.Quarantined && !PmicBatteryCurrentBusy);
+    for(unsigned I=0;I<256;++I) {
+        Reset();
+        PmicRegisters[0x012aU/2]=0x124U;
+        PmicRegisters[0x010cU/2]=0x411U;
+        AccdetWord=(uint16_t)(I|0xa500U);
+        CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliOk && Trim==I);
+        CHECK(OtpRowCount==1 && OtpRows[0]==230 && OtpTriggerCount==1);
+        CHECK(!Core.GaugeLeaseToken && !PmicBatteryCurrentBusy && !PmicClientState &&
+              !PmicRegisters[PMIC_OTP_READ_ENABLE/2] &&
+              PmicRegisters[0x012aU/2]==0x124U && PmicRegisters[0x010cU/2]==0x411U);
+    }
+}
+
 static void AccdetAdcSnapshots(void) {
     uint16_t Mv=0xA55A;
     uint64_t Lease=0;
@@ -1356,6 +1397,7 @@ int TestMain(void) {
     ThermalSiteTransaction();if(Failure)return (int)Failure;
     BatteryVoltageTransaction();if(Failure)return (int)Failure;
     BatterySnapshotTransaction();if(Failure)return (int)Failure;
+    AccdetTrimSnapshots();if(Failure)return (int)Failure;
     AccdetAdcSnapshots();if(Failure)return (int)Failure;
     BatteryAdcSnapshots();if(Failure)return (int)Failure;
     GaugeCurrentSnapshot();if(Failure)return (int)Failure;

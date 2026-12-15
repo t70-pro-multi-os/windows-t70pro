@@ -578,6 +578,7 @@ elif args.test_name=='MtkButtons':
               'inbox interface missing, several, open refused, write failure reopen and retry, age-out, query-remove cancel and complete',
               'interrupt coalescing, interrupt during PMIC read, storm disable with polling, hold limit and unreadable matrix',
               'D0 exit releases held keys with a short timeout and never fails; held keys ignored and undelivered releases resynchronized after D0 entry',
+              'automatic PMIC headset trim, unavailable owner, retry, cache lifetime and release',
               'ACCDET leased ADC interface, all 256 eFuse adjustments, lost session and voltage-to-volume mapping',
               'ACCDET Play/Pause VHF press, failed submission, detach, D0 retry and optional filter failure',
               'simulated ACCDET volume samples merged with keypad presses, detach and D0 release',

@@ -118,6 +118,8 @@ typedef struct {
   ULONGLONG HeadsetGeneration, HeadsetSession;
   VHFHANDLE Media;
   BOOLEAN MediaDown, MediaReleasePending;
+  BOOLEAN AccdetTrimValid;
+  uint8_t AccdetTrim;
   MTK_PMIC_KEY_IRQ_SNAPSHOT Snapshot;
   MTK_BUTTONS_DIAG_RECORD Diag;
 } BUTTONS_DEVICE;
@@ -1230,6 +1232,8 @@ NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
   VHFHANDLE Media = D->Media;
   D->Media = NULL;
   D->MediaDown = D->MediaReleasePending = FALSE;
+  D->AccdetTrimValid = FALSE;
+  D->AccdetTrim = 0;
   WdfWaitLockRelease(D->Lock);
   if (Media) VhfDelete(Media, TRUE);
   return STATUS_SUCCESS;
@@ -1298,12 +1302,27 @@ static NTSTATUS NTAPI HeadsetReadMillivolts(PVOID Context, ULONGLONG Session,
   NTSTATUS Status;
   uint16_t RawMv = 0;
   if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
-  if (!D || !Session || !Millivolts || Trim > 255U) return STATUS_INVALID_PARAMETER;
+  if (!D || !Session || !Millivolts || (Trim > 255U && Trim != MTK_HEADSET_TRIM_AUTO))
+    return STATUS_INVALID_PARAMETER;
   WdfWaitLockAcquire(D->Lock, NULL);
   if (!D->InD0 || !D->Active) Status = STATUS_DEVICE_NOT_READY;
   else if (D->HeadsetSession != Session) Status = STATUS_INVALID_PARAMETER;
   else {
-    MALI_RESULT R = MtkSpmPmicPrmReadAccdetMv(&RawMv);
+    MALI_RESULT R = MaliOk;
+    if (Trim == MTK_HEADSET_TRIM_AUTO) {
+      /* Calibration is immutable for this physical PMIC. Publish only
+       * after the client has restored clocks and returned the lease. */
+      if (!D->AccdetTrimValid) {
+        uint8_t Value = 0;
+        R = MtkSpmPmicPrmReadAccdetTrim(&Value);
+        if (R == MaliOk && D->Active) {
+          D->AccdetTrim = Value;
+          D->AccdetTrimValid = TRUE;
+        }
+      }
+      Trim = D->AccdetTrim;
+    }
+    if (R == MaliOk && D->Active) R = MtkSpmPmicPrmReadAccdetMv(&RawMv);
     if (!D->Active) Status = STATUS_DEVICE_NOT_READY;
     else if (R == MaliOk) {
       /* Stock accdet_get_efuse special-cases 0x80 as +64. For the

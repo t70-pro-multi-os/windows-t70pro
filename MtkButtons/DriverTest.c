@@ -64,6 +64,8 @@ static MALI_RESULT TestPmicAckKeyIrqSnapshot(
 #define ZwSetValueKey TestSetValueKey
 #define ZwFlushKey TestFlushKey
 #define ZwClose TestClose
+static MALI_RESULT TestAccdetTrim(uint8_t *Trim);
+#define MtkSpmPmicPrmReadAccdetTrim TestAccdetTrim
 static MALI_RESULT TestAccdetMv(uint16_t *Mv);
 #define MtkSpmPmicPrmReadAccdetMv TestAccdetMv
 #define MtkSpmPmicPrmRead16 TestPmicRead16
@@ -1247,6 +1249,14 @@ static void TestHeadsetVolumeThroughDriver(void) {
   Release();
 }
 
+static unsigned TrimReads;
+static MALI_RESULT TrimStatus;
+static MALI_RESULT TestAccdetTrim(uint8_t *Trim) {
+  CHECK(mIrql==PASSIVE_LEVEL && mLockHeld);
+  ++TrimReads;
+  if (TrimStatus==MaliOk) *Trim=10;
+  return TrimStatus;
+}
 static USHORT AccdetSample;
 static unsigned AccdetReads;
 static MALI_RESULT AccdetResult;
@@ -1290,8 +1300,16 @@ static void TestHeadsetMeasurement(void) {
   CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS);
   S.Ab=0; S.VoltageValid=1;
   AccdetSample=85;
+  TrimReads=AccdetReads=0; Mv=0xdead; TrimStatus=MaliUnsupported;
+  CHECK(Headset.ReadMillivolts(C,Token,MTK_HEADSET_TRIM_AUTO,&Mv)==STATUS_NOT_SUPPORTED &&
+        Mv==0xdead && !AccdetReads && !mDevice.AccdetTrimValid);
+  TrimStatus=MaliBusy;
+  CHECK(Headset.ReadMillivolts(C,Token,MTK_HEADSET_TRIM_AUTO,&Mv)==STATUS_DEVICE_BUSY &&
+        Mv==0xdead && !AccdetReads && !mDevice.AccdetTrimValid);
+  TrimStatus=MaliOk;
   for(unsigned I=0;I<2;++I) {
-    CHECK(Headset.ReadMillivolts(C,Token,10,&Mv)==STATUS_SUCCESS && Mv==80);
+    CHECK(Headset.ReadMillivolts(C,Token,MTK_HEADSET_TRIM_AUTO,&Mv)==STATUS_SUCCESS && Mv==80);
+    CHECK(TrimReads==3 && mDevice.AccdetTrimValid && mDevice.AccdetTrim==10);
     S.Millivolts=Mv;
     CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS);
     Tick();
@@ -1303,6 +1321,7 @@ static void TestHeadsetMeasurement(void) {
   ExitD0();
   CHECK(Headset.ReadMillivolts(C,Token,0,&Mv)==STATUS_DEVICE_NOT_READY);
   Release();
+  CHECK(!mDevice.AccdetTrimValid && !mDevice.AccdetTrim);
 }
 
 static void TestHeadsetMedia(void) {

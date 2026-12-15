@@ -576,7 +576,8 @@ static MALI_RESULT PmicV2RunJobLocked(
         Request.Version=Version;
         Request.Operation=Operation;
         Request.Generation=InputToken;
-        if((Version==MTK_PMIC_BROKER_VERSION_GAUGE || Version==MTK_PMIC_BROKER_VERSION_ACCDET) &&
+        if((Version==MTK_PMIC_BROKER_VERSION_GAUGE || Version==MTK_PMIC_BROKER_VERSION_ACCDET ||
+            Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) &&
            (Operation==MtkPmicBrokerBeginGaugeRead ||
             Operation==MtkPmicBrokerBeginGaugeWrite)) {
             Request.Address=ResponseAddress;
@@ -1182,14 +1183,22 @@ static void PmicBatteryQuarantineGauge(void) {
     PmicBatteryGaugeCore.Owned=1;
 }
 
+typedef enum {
+    AccdetCheckTrim, AccdetSelectTrim, AccdetTriggerAdc, AccdetReadAdc
+} PMIC_ACCDET_JOB;
+static MALI_RESULT PmicAccdetJob(uint64_t Lease, PMIC_ACCDET_JOB Operation, uint16_t *Output);
+
 static MALI_RESULT PmicBatteryReadFuseWordWithLease(
     uint64_t Lease,uint16_t Row,uint16_t *Trigger,uint16_t *FuseWord) {
     ULONGLONG Started;
     uint16_t Busy=0,Sample=0;
     MALI_RESULT Status;
-    if(!Lease || !Trigger || !FuseWord || !PmicFuseRowAllowed(Row))
-        return MaliInvalid;
-    Status=MtkSpmPmicPrmGaugeWrite16(Lease,PMIC_OTP_ROW,Row);
+    if(!Lease || !Trigger || !FuseWord)return MaliInvalid;
+    if(Row==MTK_PMIC_ACCDET_TRIM_ROW)
+        Status=PmicAccdetJob(Lease,AccdetSelectTrim,NULL);
+    else if(PmicFuseRowAllowed(Row))
+        Status=MtkSpmPmicPrmGaugeWrite16(Lease,PMIC_OTP_ROW,Row);
+    else return MaliInvalid;
     if(Status!=MaliOk)return Status;
     if(!PmicBatteryAdcDelay(40U))return MaliFault;
     *Trigger^=1U;
@@ -1197,7 +1206,7 @@ static MALI_RESULT PmicBatteryReadFuseWordWithLease(
     if(Status!=MaliOk)return Status;
     if(!PmicBatteryAdcDelay(50U))return MaliFault;
     Started=PmicNow();
-    for(;;) {
+    for(ULONG Poll=0;Poll<PMIC_PRM_MAX_POLLS;++Poll) {
         Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_OTP_READ_BUSY,&Busy);
         if(Status!=MaliOk)return Status;
         if((Busy&1U)==0U) {
@@ -1210,6 +1219,7 @@ static MALI_RESULT PmicBatteryReadFuseWordWithLease(
             return MaliTimeout;
         if(!PmicBatteryAdcDelay(PMIC_OTP_POLL_DELAY_US))return MaliFault;
     }
+    return MaliTimeout;
 }
 
 static MALI_RESULT PmicReadCellWithLease(
@@ -1550,33 +1560,65 @@ ExitRaw:
     return Result;
 }
 
-/* V7 can only trigger ADC5 or read its result while the caller owns the
- * v5 gauge lease. Older firmware must reject the query before any trigger. */
-static MALI_RESULT PmicAccdetJob(uint64_t Lease, BOOLEAN Trigger, uint16_t *Output) {
+/* Probe the exact capability before touching a selector or trigger.
+ * The v5 lease remains held through the entire read and restoration. */
+static MALI_RESULT PmicAccdetJob(uint64_t Lease, PMIC_ACCDET_JOB Operation, uint16_t *Output) {
     PRM_INTERFACE Interface;
     BOOLEAN Locked=FALSE,Pinned=FALSE;
-    const uint16_t Version=MTK_PMIC_BROKER_VERSION_ACCDET;
+    BOOLEAN Trim=Operation==AccdetCheckTrim || Operation==AccdetSelectTrim;
+    BOOLEAN Write=Operation!=AccdetReadAdc;
+    uint16_t Version=Trim?MTK_PMIC_BROKER_VERSION_ACCDET_TRIM:MTK_PMIC_BROKER_VERSION_ACCDET;
+    uint32_t Capability=Trim?MTK_PMIC_BROKER_CAP_ACCDET_TRIM:MTK_PMIC_BROKER_CAP_ACCDET_ADC;
+    uint32_t Address=Trim?PMIC_OTP_ROW:(Write?MTK_PMIC_ACCDET_REQUEST_ADDRESS:MTK_PMIC_ACCDET_ADC_ADDRESS);
     uint64_t Job=0;
     uint32_t Value=0,Terminal=0;
-    uint32_t Input=Trigger?MTK_PMIC_ACCDET_REQUEST_BIT:0;
+    uint32_t Input=Trim?MTK_PMIC_ACCDET_TRIM_ROW:(Write?MTK_PMIC_ACCDET_REQUEST_BIT:0);
+    if(!Lease || (!Write && !Output) || (unsigned)Operation>AccdetReadAdc)return MaliInvalid;
     MALI_RESULT Result=PmicKeyClientEnter();
     if(Result!=MaliOk)return Result;
     Result=PmicKeyOpen(&Interface,&Locked);
     if(Result!=MaliOk)return Result;
-    Result=PmicV2QueryLocked(&Interface,Version,MTK_PMIC_BROKER_CAP_ACCDET_ADC,&Pinned);
-    if(Result==MaliOk) {
+    Result=PmicV2QueryLocked(&Interface,Version,Capability,&Pinned);
+    if(Result==MaliOk && Operation!=AccdetCheckTrim) {
         Result=PmicV2RunJobLocked(&Interface,Version,
-            Trigger?MtkPmicBrokerBeginGaugeWrite:MtkPmicBrokerBeginGaugeRead,Lease,
-            Trigger?MTK_PMIC_ACCDET_REQUEST_ADDRESS:MTK_PMIC_ACCDET_ADC_ADDRESS,
-            Input,Input,Trigger,&Pinned,&Job,&Value,&Terminal);
+            Write?MtkPmicBrokerBeginGaugeWrite:MtkPmicBrokerBeginGaugeRead,Lease,
+            Address,Input,Input,Write,&Pinned,&Job,&Value,&Terminal);
         if(Result==MaliOk && (Terminal!=MtkPmicBrokerResultSuccess || Value>0xFFFFU)) {
             Pinned=TRUE;
             Result=MaliFault;
         }
     }
     Result=PmicKeyClose(&Interface,&Locked,Pinned,Result);
-    if(Result==MaliOk && !Trigger)*Output=(uint16_t)Value;
+    if(Result==MaliOk && !Write)*Output=(uint16_t)Value;
     PmicKeyClientLeave();
+    return Result;
+}
+
+MALI_RESULT MtkSpmPmicPrmReadAccdetTrim(uint8_t *Trim) {
+    uint64_t Lease=0;
+    uint16_t Word=0;
+    BOOLEAN Retain=FALSE;
+    MALI_RESULT Result;
+    if(!Trim || KeGetCurrentIrql()!=PASSIVE_LEVEL)return MaliInvalid;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
+       InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
+       PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
+        Result=MaliFault;goto Exit;
+    }
+    Result=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
+    if(Result!=MaliOk)goto Exit;
+    Result=PmicAccdetJob(Lease,AccdetCheckTrim,NULL);
+    if(Result==MaliOk)
+        Result=PmicReadCellWithLease(Lease,MTK_PMIC_ACCDET_TRIM_ROW,&Word,1,&Retain);
+    if(Retain)goto Exit;
+    if(MtkSpmPmicPrmReleaseGaugeLease(Lease)!=MaliOk) {
+        PmicBatteryQuarantineGauge();
+        Result=MaliFault;
+    }
+    if(Result==MaliOk)*Trim=(uint8_t)Word;
+Exit:
+    InterlockedExchange(&PmicBatteryCurrentBusy,0);
     return Result;
 }
 
@@ -1594,7 +1636,7 @@ MALI_RESULT MtkSpmPmicPrmReadAccdetMv(uint16_t *Millivolts) {
     }
     Result=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
     if(Result!=MaliOk)goto Exit;
-    Result=PmicAccdetJob(Lease,TRUE,NULL);
+    Result=PmicAccdetJob(Lease,AccdetTriggerAdc,NULL);
     /* Stock mt635x-auxadc: eight conversions, ten microseconds each. */
     Start=PmicNow();
     if(Result==MaliOk && !PmicBatteryAdcDelay(80U))Result=MaliFault;
@@ -1603,7 +1645,7 @@ MALI_RESULT MtkSpmPmicPrmReadAccdetMv(uint16_t *Millivolts) {
         if(Poll>=PMIC_PRM_MAX_POLLS || Now<Start || Now-Start>=PMIC_AUXADC_POLL_TIMEOUT_100NS) {
             Result=MaliTimeout;break;
         }
-        Result=PmicAccdetJob(Lease,FALSE,&Sample);
+        Result=PmicAccdetJob(Lease,AccdetReadAdc,&Sample);
         if(Result!=MaliOk)break;
         Now=PmicNow();
         if(Now<Start || Now-Start>=PMIC_AUXADC_POLL_TIMEOUT_100NS) {
