@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     unsigned Directions, Codec;
     unsigned TxHead, TxCount, RxHead, RxCount;
+    uint32_t RxEpoch, RxBlockEpoch[MTK_SCO_RX_QUEUE];
     bool FirstRx;
     uint8_t Tx[MTK_SCO_TX_QUEUE][MTK_SCO_TX_BYTES];
     MTK_SCO_RX_BLOCK Rx[MTK_SCO_RX_QUEUE];
@@ -44,7 +45,9 @@ typedef enum {
 bool MtkScoStreamStart(MTK_SCO_STREAM *Stream, unsigned Directions, unsigned Codec);
 void MtkScoStreamStop(MTK_SCO_STREAM *Stream);
 bool MtkScoStreamQueueTx(MTK_SCO_STREAM *Stream, const uint8_t *Blocks, unsigned Count);
-unsigned MtkScoStreamReadRx(MTK_SCO_STREAM *Stream, MTK_SCO_RX_BLOCK *Blocks, unsigned Capacity);
+/* Optional Epochs distinguish continuity after a dropped hardware batch. */
+unsigned MtkScoStreamReadRx(MTK_SCO_STREAM *Stream, MTK_SCO_RX_BLOCK *Blocks,
+                            uint32_t *Epochs, unsigned Capacity);
 
 /* Use ordered volatile accesses in the I/O callbacks. The owner closes the
  * gate and retires the stream on MtkScoInterruptFault. */

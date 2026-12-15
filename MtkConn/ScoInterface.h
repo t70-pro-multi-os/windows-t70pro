@@ -28,4 +28,27 @@ typedef struct {
     NTSTATUS (NTAPI *Release)(PVOID Context, ULONGLONG Token);
 } MTK_CONN_SCO_INTERFACE;
 
+/* Same WCN0 interface discovery, with signed 16-bit mono PCM at 8 kHz.
+ * The caller already has an established CVSD SCO link and owns one lease.
+ * QueueTx consumes whole 60-frame blocks or returns busy. ReadRx delivers
+ * whole 30-frame blocks and conceals invalid controller packets. The
+ * caller supplies Count/Capacity times the corresponding number of frames.
+ * Both functions run at PASSIVE_LEVEL and use the encoded queue limits.
+ * The Windows HFP client owns link setup and audio endpoint publication. */
+static const GUID GUID_MTK_CONN_SCO_PCM_INTERFACE_V1 =
+    {0xc6096692,0xe757,0x4ef8,{0x9d,0x27,0xaf,0x28,0x74,0xc4,0x83,0x92}};
+#define MTK_CONN_SCO_PCM_INTERFACE_VERSION 1U
+#define MTK_CONN_SCO_PCM_RATE 8000U
+#define MTK_CONN_SCO_PCM_TX_FRAMES MTK_SCO_TX_BYTES
+#define MTK_CONN_SCO_PCM_RX_FRAMES MTK_SCO_RX_BYTES
+
+typedef struct {
+    INTERFACE Header;
+    NTSTATUS (NTAPI *Acquire)(PVOID Context, ULONG Directions, PULONGLONG Token);
+    NTSTATUS (NTAPI *QueueTx)(PVOID Context, ULONGLONG Token, const int16_t *Samples, ULONG Count);
+    NTSTATUS (NTAPI *ReadRx)(PVOID Context, ULONGLONG Token, int16_t *Samples,
+                            ULONG Capacity, PULONG Count);
+    NTSTATUS (NTAPI *Release)(PVOID Context, ULONGLONG Token);
+} MTK_CONN_SCO_PCM_INTERFACE;
+
 #endif

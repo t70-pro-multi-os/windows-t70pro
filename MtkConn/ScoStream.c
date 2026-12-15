@@ -22,6 +22,7 @@ bool MtkScoStreamStart(MTK_SCO_STREAM *Stream, unsigned Directions, unsigned Cod
     Stream->Directions = Directions;
     Stream->Codec = Codec;
     Stream->TxHead = Stream->TxCount = Stream->RxHead = Stream->RxCount = 0;
+    Stream->RxEpoch = 0;
     Stream->FirstRx = true;
     return true;
 }
@@ -48,13 +49,17 @@ bool MtkScoStreamQueueTx(MTK_SCO_STREAM *Stream, const uint8_t *Blocks, unsigned
     return true;
 }
 
-unsigned MtkScoStreamReadRx(MTK_SCO_STREAM *Stream, MTK_SCO_RX_BLOCK *Blocks, unsigned Capacity)
+unsigned MtkScoStreamReadRx(MTK_SCO_STREAM *Stream, MTK_SCO_RX_BLOCK *Blocks,
+                            uint32_t *Epochs, unsigned Capacity)
 {
     if (!Stream || !(Stream->Directions & MTK_SCO_RX) || !Blocks) return 0;
 
     unsigned Count = Capacity < Stream->RxCount ? Capacity : Stream->RxCount;
-    for (unsigned Index = 0; Index < Count; ++Index)
-        Blocks[Index] = Stream->Rx[(Stream->RxHead + Index) % MTK_SCO_RX_QUEUE];
+    for (unsigned Index = 0; Index < Count; ++Index) {
+        unsigned Slot = (Stream->RxHead + Index) % MTK_SCO_RX_QUEUE;
+        Blocks[Index] = Stream->Rx[Slot];
+        if (Epochs) Epochs[Index] = Stream->RxBlockEpoch[Slot];
+    }
     Stream->RxHead = (Stream->RxHead + Count) % MTK_SCO_RX_QUEUE;
     Stream->RxCount -= Count;
     return Count;
@@ -110,9 +115,15 @@ static bool Receive(MTK_SCO_STREAM *Stream, const MTK_SCO_STREAM_IO *Io,
         Stream->FirstRx = false;
         return true;
     }
-    if (Packet->RxBlocks > MTK_SCO_RX_QUEUE - Stream->RxCount) return true;
+    if (Packet->RxBlocks > MTK_SCO_RX_QUEUE - Stream->RxCount) {
+        ++Stream->RxEpoch;
+        return true;
+    }
     if (!Io->Read(Io->Context, SCO_RX_POINTER, 4, &Pointer)) return false;
-    if (!MtkScoSramOffset(Control, Pointer, &Offset)) return true;
+    if (!MtkScoSramOffset(Control, Pointer, &Offset)) {
+        ++Stream->RxEpoch;
+        return true;
+    }
     if (!Transfer(Io, Packet, Offset, Batch, false)) return false;
 
     for (unsigned Index = 0; Index < Packet->RxBlocks; ++Index) {
@@ -120,6 +131,7 @@ static bool Receive(MTK_SCO_STREAM *Stream, const MTK_SCO_STREAM_IO *Io,
         MTK_SCO_RX_BLOCK *Block = &Stream->Rx[Slot];
         memcpy(Block->Data, Batch + Index * MTK_SCO_RX_BYTES, MTK_SCO_RX_BYTES);
         Block->Valid = (uint16_t)((Packet->ValidRxBlocks >> Index) & 1U);
+        Stream->RxBlockEpoch[Slot] = Stream->RxEpoch;
     }
     Stream->RxCount += Packet->RxBlocks;
     return true;
@@ -179,6 +191,8 @@ MTK_SCO_INTERRUPT_RESULT MtkScoStreamInterrupt(MTK_SCO_STREAM *Stream, const MTK
             !Receive(Stream, Io, &Packet, Control, Batch) ||
             !Transmit(Stream, Io, &Packet, Control, Batch, &Written))
             return MtkScoInterruptFault;
+    } else if ((Stream->Directions & MTK_SCO_RX) && !Stream->FirstRx) {
+        ++Stream->RxEpoch;
     }
     return Acknowledge(Io, Control, Valid, Written) ? MtkScoInterruptReleased : MtkScoInterruptFault;
 }

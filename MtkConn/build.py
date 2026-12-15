@@ -34,6 +34,7 @@ RADIO_CHANNELS = PORT / "RadioChannels.c"
 RADIO_PDO = PORT / "RadioPdo.c"
 SCO_PACKET = PORT / "ScoPacket.c"
 SCO_STREAM = PORT / "ScoStream.c"
+SCO_CVSD = PORT / "ScoCvsd.c"
 PMIC = WINDOWS / "MtkBtif/ConnPmic.c"
 CONN_CORE = [CORE / f"MtkConn{name}.c" for name in ("Boot", "Power", "Rails", "Rom")]
 CONN_CORE.append(CORE / "MtkVcn28Core.c")
@@ -80,6 +81,7 @@ def verify_driver(image, link_map):
             or symbols["DriverEntry"] == symbols["FxDriverEntry"]
             or "ConnScoInterrupt" not in symbols or "ConnWlanInterrupt" not in symbols
             or "MtkScoStreamInterrupt" not in symbols or "MtkScoDecodePacket" not in symbols
+            or "MtkHfpCvsdEncode" not in symbols or "MtkHfpCvsdDecode" not in symbols
             or "MtkConnStageWlanEmi" not in symbols or "MtkWlanRamPlan" not in symbols
             or "ConnD0EntryPostInterruptsEnabled" not in symbols):
         raise ValueError("Invalid KMDF framework entry")
@@ -118,7 +120,8 @@ def main():
             *CONN_CORE, "-lcrypto", "-o", bootstrap_test)
         run(bootstrap_test, package)
         driver_test = work / "driver-test"
-        run(*test_flags, PORT / "Tests/DriverTest.c", RADIO_CHANNELS, SCO_PACKET, SCO_STREAM, "-o", driver_test)
+        run(*test_flags, PORT / "Tests/DriverTest.c", RADIO_CHANNELS, SCO_PACKET, SCO_STREAM, SCO_CVSD,
+            "-o", driver_test)
         run(driver_test)
         sco_packet_test = work / "sco-packet-test"
         run(*test_flags, SCO_PACKET, PORT / "Tests/ScoPacketTest.c", "-o", sco_packet_test)
@@ -126,6 +129,9 @@ def main():
         sco_stream_test = work / "sco-stream-test"
         run(*test_flags, SCO_PACKET, SCO_STREAM, PORT / "Tests/ScoStreamTest.c", "-o", sco_stream_test)
         run(sco_stream_test)
+        sco_cvsd_test = work / "sco-cvsd-test"
+        run(*test_flags, SCO_CVSD, PORT / "Tests/ScoCvsdTest.c", "-lm", "-o", sco_cvsd_test)
+        run(sco_cvsd_test)
         radio_test = work / "radio-channels-test"
         run(*test_flags, RADIO_CHANNELS, CORE / "MtkStpFull.c",
             PORT / "Tests/RadioChannelsTest.c", "-o", radio_test)
@@ -165,7 +171,7 @@ def main():
                  *["/imsvc" + str(folder) for folder in includes]]
         run(*flags, "/Tc" + str(WLAN_COMMAND), "/Fo" + str(work / "WlanCommand.obj"))
         sources = (DRIVER, BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS,
-                   RADIO_PDO, SCO_PACKET, SCO_STREAM, PMIC, *CONN_CORE)
+                   RADIO_PDO, SCO_PACKET, SCO_STREAM, SCO_CVSD, PMIC, *CONN_CORE)
         objects = []
         for source in sources:
             obj = work / (source.stem + ".obj")
@@ -200,11 +206,21 @@ def main():
                     "packet_transfer_linked": True,
                     "hfp_audio_endpoint": False,
                 },
+                "sco_pcm": {
+                    "runtime_linked": True,
+                    "codec": "CVSD",
+                    "rate_hz": 8000,
+                    "channels": 1,
+                    "bits_per_sample": 16,
+                    "tx_block_frames": 60,
+                    "rx_block_frames": 30,
+                },
                 "sco_source_sha256": {
                     str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
-                    for path in (DRIVER, BOOTSTRAP, SCO_PACKET, SCO_STREAM, PORT / "ScoInterface.h",
-                                 PORT / "ScoPacket.h", PORT / "ScoStream.h", PORT / "Tests/DriverTest.c",
-                                 PORT / "Tests/ScoPacketTest.c", PORT / "Tests/ScoStreamTest.c",
+                    for path in (DRIVER, BOOTSTRAP, SCO_PACKET, SCO_STREAM, SCO_CVSD,
+                                 PORT / "ScoInterface.h", PORT / "ScoPacket.h", PORT / "ScoStream.h",
+                                 PORT / "ScoCvsd.h", PORT / "Tests/DriverTest.c",
+                                 PORT / "Tests/ScoPacketTest.c", PORT / "Tests/ScoStreamTest.c", PORT / "Tests/ScoCvsdTest.c",
                                  PORT / "Tests/include/wdf.h", PORT / "Tests/include/wdm.h",
                                  Path(__file__).resolve())
                 },

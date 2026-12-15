@@ -111,7 +111,7 @@ static void TestProfiles(void)
         CHECK(MtkScoStreamInterrupt(&Stream, &Io) == MtkScoInterruptReleased);
         CHECK(!Hw.Reads && Hw.Writes == Size / Width && Hw.CommandCount == 1);
         CHECK(Hw.Control == 0x0203ffffU + (Profile << 18));
-        CHECK(MtkScoStreamReadRx(&Stream, Rx, 6) == 0);
+        CHECK(MtkScoStreamReadRx(&Stream, Rx, NULL, 6) == 0);
         for (unsigned Slot = 0; Slot < SlotCount; Slot++) {
             CHECK(!memcmp(Hw.Sram + TX_BUFFER + Slot * Stride, Tx + Slot * Payload, Payload));
             for (unsigned Pad = Payload; Pad < Stride; Pad++)
@@ -122,7 +122,7 @@ static void TestProfiles(void)
         CHECK(MtkScoStreamInterrupt(&Stream, &Io) == MtkScoInterruptReleased);
         CHECK(Hw.Reads == Size / Width && Hw.Writes == Size / Width && Hw.CommandCount == 2);
         CHECK(!(Hw.Commands[0] & (IRQ | UNDERFLOW)) && (Hw.Commands[1] & UNDERFLOW));
-        CHECK(MtkScoStreamReadRx(&Stream, Rx, 6) == Size / MTK_SCO_RX_BYTES);
+        CHECK(MtkScoStreamReadRx(&Stream, Rx, NULL, 6) == Size / MTK_SCO_RX_BYTES);
         for (unsigned Index = 0; Index < Size; Index++) {
             CHECK(Rx[Index / MTK_SCO_RX_BYTES].Valid == 1);
             CHECK(Rx[Index / MTK_SCO_RX_BYTES].Data[Index % MTK_SCO_RX_BYTES] == (uint8_t)(Index + 0x21));
@@ -165,7 +165,7 @@ static void TestInvalidAndSleeping(void)
     Packet(1, (1U << 25) | 3U);
     CHECK(MtkScoStreamInterrupt(&Stream, &Io) == MtkScoInterruptReleased &&
           Hw.Reads == 45 && Hw.Writes == 45 && Stream.TxCount == 3);
-    CHECK(MtkScoStreamReadRx(&Stream, Rx, 6) == 6);
+    CHECK(MtkScoStreamReadRx(&Stream, Rx, NULL, 6) == 6);
     CHECK(Rx[0].Valid && Rx[1].Valid && Rx[2].Valid && Rx[3].Valid && !Rx[4].Valid && !Rx[5].Valid);
 
     Packet(1, 1U << 25);
@@ -176,7 +176,7 @@ static void TestInvalidAndSleeping(void)
     Packet(1, 1U << 25);
     CHECK(MtkScoStreamInterrupt(&Stream, &Io) == MtkScoInterruptFault && Hw.CommandCount == 1);
     MtkScoStreamStop(&Stream); // owner masks the source and withdraws the lease
-    CHECK(MtkScoStreamReadRx(&Stream, Rx, 6) == 0);
+    CHECK(MtkScoStreamReadRx(&Stream, Rx, NULL, 6) == 0);
     CHECK(!MtkScoStreamQueueTx(&Stream, Tx, 3));
 }
 
@@ -203,11 +203,14 @@ static void TestQueueWrap(void)
         CHECK(MtkScoStreamInterrupt(&Stream, &Io) == MtkScoInterruptReleased);
     }
     CHECK(Stream.RxCount == 60);
-    CHECK(MtkScoStreamReadRx(&Stream, Rx, 18) == 18);
+    CHECK(MtkScoStreamReadRx(&Stream, Rx, NULL, 18) == 18);
     Packet(1, (2U << 25) | 7U);
     CHECK(MtkScoStreamInterrupt(&Stream, &Io) == MtkScoInterruptReleased);
-    CHECK(MtkScoStreamReadRx(&Stream, Rx, MTK_SCO_RX_QUEUE) == 48);
-    CHECK(MtkScoStreamReadRx(&Stream, Rx, 1) == 0);
+    uint32_t Epochs[MTK_SCO_RX_QUEUE];
+    CHECK(MtkScoStreamReadRx(&Stream, Rx, Epochs, MTK_SCO_RX_QUEUE) == 48);
+    for (unsigned Index = 0; Index < 48; ++Index)
+        CHECK(Epochs[Index] == (Index < 42 ? 0U : 1U));
+    CHECK(MtkScoStreamReadRx(&Stream, Rx, NULL, 1) == 0);
 }
 
 int main(void)

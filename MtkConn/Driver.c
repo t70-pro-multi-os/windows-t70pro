@@ -7,6 +7,7 @@
 #include "Firmware.h"
 #include "WlanInterface.h"
 #include "ScoInterface.h"
+#include "ScoCvsd.h"
 #include "RadioPdo.h"
 
 #define CONN_RELATIONS_TAG 'rCnC'
@@ -60,7 +61,16 @@ typedef struct {
     volatile LONG ScoInterruptReady;
     // Queue, token and the physical gate are protected by ScoInterrupt's lock.
     ULONGLONG ScoToken;
+    BOOLEAN ScoPcmMode;
     MTK_SCO_STREAM ScoStream;
+    // Staging and codec state belong to passive callers under Driver->Lock.
+    UCHAR ScoTxStaging[MTK_SCO_TX_QUEUE * MTK_SCO_TX_BYTES];
+    MTK_SCO_RX_BLOCK ScoRxStaging[MTK_SCO_RX_QUEUE];
+    uint32_t ScoRxEpochs[MTK_SCO_RX_QUEUE];
+    MTK_HFP_CVSD_ENCODER ScoEncoder;
+    MTK_HFP_CVSD_DECODER ScoDecoder;
+    uint32_t ScoDecoderEpoch;
+    BOOLEAN ScoDecoderSynchronized;
     WDFINTERRUPT WakeInterrupt;
     volatile LONG WakeInterruptReady;
     // Read by the DIRQL ISR: cached at PrepareHardware, never looked up there.
@@ -123,6 +133,7 @@ static NTSTATUS ConnStopScoLocked(CONN_DEVICE *Context, BOOLEAN Mask)
     if (Context->ScoToken && Mask && !ConnSetScoGate(Context, FALSE, &Changed))
         Status = STATUS_IO_DEVICE_ERROR;
     Context->ScoToken = 0;
+    Context->ScoPcmMode = FALSE;
     MtkScoStreamStop(&Context->ScoStream);
     return Status;
 }
@@ -1034,7 +1045,7 @@ static NTSTATUS ScoAvailable(WDFDEVICE Device, const CONN_DRIVER *Driver, const 
 
 // Called with the driver and SCO interrupt locks held.
 static NTSTATUS ConnOpenScoLocked(CONN_DRIVER *Driver, CONN_DEVICE *Context,
-                                  ULONG Directions, ULONG Codec, PULONGLONG Token)
+                                  ULONG Directions, ULONG Codec, BOOLEAN Pcm, PULONGLONG Token)
 {
     if (!Context->ScoInterruptReady) return STATUS_DEVICE_NOT_READY;
     if (Context->ScoToken) return STATUS_DEVICE_BUSY;
@@ -1052,6 +1063,7 @@ static NTSTATUS ConnOpenScoLocked(CONN_DRIVER *Driver, CONN_DEVICE *Context,
         return STATUS_INVALID_PARAMETER;
 
     Context->ScoToken = ++Driver->LastScoToken;
+    Context->ScoPcmMode = Pcm;
     if (!ConnSetScoGate(Context, TRUE, &Changed)) {
         (void)ConnStopScoLocked(Context, TRUE);
         return STATUS_IO_DEVICE_ERROR;
@@ -1060,7 +1072,8 @@ static NTSTATUS ConnOpenScoLocked(CONN_DRIVER *Driver, CONN_DEVICE *Context,
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI ScoAcquire(PVOID InterfaceContext, ULONG Directions, ULONG Codec, PULONGLONG Token)
+static NTSTATUS ScoAcquireMode(PVOID InterfaceContext, ULONG Directions, ULONG Codec,
+                               BOOLEAN Pcm, PULONGLONG Token)
 {
     if (!Token || !Directions || (Directions & ~(MTK_SCO_RX | MTK_SCO_TX)) ||
         (Codec != MTK_SCO_CVSD && Codec != MTK_SCO_MSBC) || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -1073,10 +1086,70 @@ static NTSTATUS NTAPI ScoAcquire(PVOID InterfaceContext, ULONG Directions, ULONG
     NTSTATUS Status = ScoAvailable(Device, Driver, Context);
     if (Status == STATUS_SUCCESS) {
         WdfInterruptAcquireLock(Context->ScoInterrupt);
-        Status = ConnOpenScoLocked(Driver, Context, Directions, Codec, Token);
+        Status = ConnOpenScoLocked(Driver, Context, Directions, Codec, Pcm, Token);
         WdfInterruptReleaseLock(Context->ScoInterrupt);
+        if (Status == STATUS_SUCCESS && Pcm) {
+            MtkHfpCvsdResetEncoder(&Context->ScoEncoder);
+            MtkHfpCvsdResetDecoder(&Context->ScoDecoder);
+            Context->ScoDecoderSynchronized = FALSE;
+        }
     }
     WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+static NTSTATUS NTAPI ScoAcquire(PVOID Context, ULONG Directions, ULONG Codec, PULONGLONG Token)
+{
+    return ScoAcquireMode(Context, Directions, Codec, FALSE, Token);
+}
+
+static NTSTATUS NTAPI ScoPcmAcquire(PVOID Context, ULONG Directions, PULONGLONG Token)
+{
+    return ScoAcquireMode(Context, Directions, MTK_SCO_CVSD, TRUE, Token);
+}
+
+// Called with the SCO interrupt lock held.
+static NTSTATUS ScoValidateLease(const CONN_DEVICE *Context, ULONGLONG Token, BOOLEAN Pcm, ULONG Direction)
+{
+    if (Token != Context->ScoToken || Pcm != Context->ScoPcmMode)
+        return STATUS_INVALID_PARAMETER;
+    if (Direction && !(Context->ScoStream.Directions & Direction))
+        return STATUS_INVALID_DEVICE_STATE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ScoCheckTxCapacity(CONN_DEVICE *Context, ULONGLONG Token, BOOLEAN Pcm, ULONG Count)
+{
+    WdfInterruptAcquireLock(Context->ScoInterrupt);
+    NTSTATUS Status = ScoValidateLease(Context, Token, Pcm, MTK_SCO_TX);
+    if (Status == STATUS_SUCCESS && Count > MTK_SCO_TX_QUEUE - Context->ScoStream.TxCount)
+        Status = STATUS_DEVICE_BUSY;
+    WdfInterruptReleaseLock(Context->ScoInterrupt);
+    return Status;
+}
+
+// Called with Driver->Lock held; only the resident staging array is read at DIRQL.
+static NTSTATUS ScoQueueStagedTx(CONN_DEVICE *Context, ULONGLONG Token, BOOLEAN Pcm, ULONG Count)
+{
+    WdfInterruptAcquireLock(Context->ScoInterrupt);
+    NTSTATUS Status = ScoValidateLease(Context, Token, Pcm, MTK_SCO_TX);
+    if (Status == STATUS_SUCCESS &&
+        !MtkScoStreamQueueTx(&Context->ScoStream, Context->ScoTxStaging, Count))
+        Status = STATUS_DEVICE_BUSY;
+    WdfInterruptReleaseLock(Context->ScoInterrupt);
+    return Status;
+}
+
+// Called with Driver->Lock held. Dequeue at DIRQL, then consume the snapshot at PASSIVE_LEVEL.
+static NTSTATUS ScoReadStagedRx(CONN_DEVICE *Context, ULONGLONG Token, BOOLEAN Pcm,
+                                ULONG Capacity, PULONG Count)
+{
+    WdfInterruptAcquireLock(Context->ScoInterrupt);
+    NTSTATUS Status = ScoValidateLease(Context, Token, Pcm, MTK_SCO_RX);
+    if (Status == STATUS_SUCCESS)
+        *Count = MtkScoStreamReadRx(&Context->ScoStream, Context->ScoRxStaging,
+                                    Pcm ? Context->ScoRxEpochs : NULL, Capacity);
+    WdfInterruptReleaseLock(Context->ScoInterrupt);
     return Status;
 }
 
@@ -1089,12 +1162,31 @@ static NTSTATUS NTAPI ScoQueueTx(PVOID InterfaceContext, ULONGLONG Token, const 
     CONN_DEVICE *Context = ConnDevice(Device);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     NTSTATUS Status = ScoAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) Status = ScoCheckTxCapacity(Context, Token, FALSE, Count);
     if (Status == STATUS_SUCCESS) {
-        WdfInterruptAcquireLock(Context->ScoInterrupt);
-        if (Token != Context->ScoToken) Status = STATUS_INVALID_PARAMETER;
-        else if (!(Context->ScoStream.Directions & MTK_SCO_TX)) Status = STATUS_INVALID_DEVICE_STATE;
-        else if (!MtkScoStreamQueueTx(&Context->ScoStream, Blocks, Count)) Status = STATUS_DEVICE_BUSY;
-        WdfInterruptReleaseLock(Context->ScoInterrupt);
+        RtlCopyMemory(Context->ScoTxStaging, Blocks, Count * MTK_SCO_TX_BYTES);
+        Status = ScoQueueStagedTx(Context, Token, FALSE, Count);
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+static NTSTATUS NTAPI ScoPcmQueueTx(PVOID InterfaceContext, ULONGLONG Token, const int16_t *Samples, ULONG Count)
+{
+    if (!Token || !Samples || !Count || Count > MTK_SCO_TX_QUEUE || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS Status = ScoAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) Status = ScoCheckTxCapacity(Context, Token, TRUE, Count);
+    if (Status == STATUS_SUCCESS) {
+        // Commit predictor history only with the packet queue operation.
+        MTK_HFP_CVSD_ENCODER Encoder = Context->ScoEncoder;
+        MtkHfpCvsdEncode(&Encoder, Samples, Context->ScoTxStaging, Count * MTK_CONN_SCO_PCM_TX_FRAMES);
+        Status = ScoQueueStagedTx(Context, Token, TRUE, Count);
+        if (Status == STATUS_SUCCESS) Context->ScoEncoder = Encoder;
     }
     WdfWaitLockRelease(Driver->Lock);
     return Status;
@@ -1112,17 +1204,55 @@ static NTSTATUS NTAPI ScoReadRx(PVOID InterfaceContext, ULONGLONG Token, MTK_SCO
     WdfWaitLockAcquire(Driver->Lock, NULL);
     NTSTATUS Status = ScoAvailable(Device, Driver, Context);
     if (Status == STATUS_SUCCESS) {
-        WdfInterruptAcquireLock(Context->ScoInterrupt);
-        if (Token != Context->ScoToken) Status = STATUS_INVALID_PARAMETER;
-        else if (!(Context->ScoStream.Directions & MTK_SCO_RX)) Status = STATUS_INVALID_DEVICE_STATE;
-        else *Count = MtkScoStreamReadRx(&Context->ScoStream, Blocks, Capacity);
-        WdfInterruptReleaseLock(Context->ScoInterrupt);
+        ULONG Received = 0;
+        Status = ScoReadStagedRx(Context, Token, FALSE, Capacity, &Received);
+        if (Status == STATUS_SUCCESS) {
+            RtlCopyMemory(Blocks, Context->ScoRxStaging, Received * sizeof(*Blocks));
+            *Count = Received;
+        }
     }
     WdfWaitLockRelease(Driver->Lock);
     return Status;
 }
 
-static NTSTATUS NTAPI ScoRelease(PVOID InterfaceContext, ULONGLONG Token)
+static NTSTATUS NTAPI ScoPcmReadRx(PVOID InterfaceContext, ULONGLONG Token, int16_t *Samples,
+                                  ULONG Capacity, PULONG Count)
+{
+    if (!Token || !Samples || !Capacity || !Count || Capacity > MTK_SCO_RX_QUEUE ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+    *Count = 0;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    NTSTATUS Status = ScoAvailable(Device, Driver, Context);
+    if (Status == STATUS_SUCCESS) {
+        ULONG Received = 0;
+        Status = ScoReadStagedRx(Context, Token, TRUE, Capacity, &Received);
+        if (Status == STATUS_SUCCESS) {
+            for (ULONG Index = 0; Index < Received; ++Index) {
+                const MTK_SCO_RX_BLOCK *Block = &Context->ScoRxStaging[Index];
+                const uint32_t Epoch = Context->ScoRxEpochs[Index];
+                if (!Context->ScoDecoderSynchronized || Epoch != Context->ScoDecoderEpoch) {
+                    // An unqueued packet breaks CVSD predictor continuity.
+                    MtkHfpCvsdResetDecoder(&Context->ScoDecoder);
+                    Context->ScoDecoderEpoch = Epoch;
+                    Context->ScoDecoderSynchronized = TRUE;
+                }
+                if (Block->Valid)
+                    MtkHfpCvsdDecode(&Context->ScoDecoder, Block->Data, Samples, MTK_CONN_SCO_PCM_RX_FRAMES);
+                else
+                    MtkHfpCvsdConceal(&Context->ScoDecoder, Samples, MTK_CONN_SCO_PCM_RX_FRAMES);
+                Samples += MTK_CONN_SCO_PCM_RX_FRAMES;
+            }
+            *Count = Received;
+        }
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+static NTSTATUS ScoReleaseMode(PVOID InterfaceContext, ULONGLONG Token, BOOLEAN Pcm)
 {
     if (!Token || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
     WDFDEVICE Device = InterfaceContext;
@@ -1132,11 +1262,22 @@ static NTSTATUS NTAPI ScoRelease(PVOID InterfaceContext, ULONGLONG Token)
     NTSTATUS Status = ScoAvailable(Device, Driver, Context);
     if (Status == STATUS_SUCCESS) {
         WdfInterruptAcquireLock(Context->ScoInterrupt);
-        Status = Token == Context->ScoToken ? ConnStopScoLocked(Context, TRUE) : STATUS_INVALID_PARAMETER;
+        Status = ScoValidateLease(Context, Token, Pcm, 0);
+        if (Status == STATUS_SUCCESS) Status = ConnStopScoLocked(Context, TRUE);
         WdfInterruptReleaseLock(Context->ScoInterrupt);
     }
     WdfWaitLockRelease(Driver->Lock);
     return Status;
+}
+
+static NTSTATUS NTAPI ScoRelease(PVOID Context, ULONGLONG Token)
+{
+    return ScoReleaseMode(Context, Token, FALSE);
+}
+
+static NTSTATUS NTAPI ScoPcmRelease(PVOID Context, ULONGLONG Token)
+{
+    return ScoReleaseMode(Context, Token, TRUE);
 }
 
 /* The stock MT6789 BGF handler deasserts GSIV 442 at 0x180a2064 and
@@ -1226,6 +1367,7 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     Context->ScoInterrupt = NULL;
     Context->ScoInterruptReady = 0;
     Context->ScoToken = 0;
+    Context->ScoPcmMode = FALSE;
     MtkScoStreamStop(&Context->ScoStream);
     Context->WakeInterrupt = NULL;
     Context->WakeInterruptReady = 0;
@@ -1697,6 +1839,15 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
             ScoAcquire, ScoQueueTx, ScoReadRx, ScoRelease
         };
         WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Sco.Header, &GUID_MTK_CONN_SCO_INTERFACE_V1, NULL);
+        Status = WdfDeviceAddQueryInterface(Device, &Query);
+    }
+    if (Status == STATUS_SUCCESS) {
+        MTK_CONN_SCO_PCM_INTERFACE Pcm = {
+            {sizeof(Pcm), MTK_CONN_SCO_PCM_INTERFACE_VERSION, Device,
+             BtifInterfaceReference, BtifInterfaceDereference},
+            ScoPcmAcquire, ScoPcmQueueTx, ScoPcmReadRx, ScoPcmRelease
+        };
+        WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Pcm.Header, &GUID_MTK_CONN_SCO_PCM_INTERFACE_V1, NULL);
         Status = WdfDeviceAddQueryInterface(Device, &Query);
     }
     if (Status == STATUS_SUCCESS)

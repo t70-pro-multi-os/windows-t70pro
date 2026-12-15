@@ -49,8 +49,11 @@ GSIV 439. Its WDF ISR services a lease for the encoded CVSD/mSBC sideband
 under CONN ownership, using the 32-bit firmware RX and TX pointers at
 0x18050140 and 0x18050144 and the 64 KiB SRAM at 0x18080000. The provider
 masks GSIV 439 on stream release and stops access before D0 exit or loss
-of the BTIF owner. Live SCO link routing, the PCM codec bridge and Windows
-HFP audio endpoints require follow-up. See the
+of the BTIF owner. The CVSD PCM interface provides 8 kHz mono audio. It uses
+LSB-first Bluetooth packing, with zero for an upward decision and one for a
+downward decision. The stock module preserves SRAM byte order. A live
+headset trace is needed to verify the SRAM-to-air bit mapping. Windows HFP
+WaveRT endpoints and mSBC PCM conversion remain pending. See the
 [Microsoft BTHX capability contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthxddi/ns-bthxddi-_bthx_capabilities)
 and the
 [MediaTek Linux SCO PCM driver](https://android.googlesource.com/kernel/common/+/68fdd204428bfe38c87390956faf10b560db71a7/sound/soc/mediatek/common/mtk-btcvsd.c)
