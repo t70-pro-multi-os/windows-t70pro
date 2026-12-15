@@ -327,6 +327,9 @@ if '--pmic-prm-test' in sys.argv:
     sources_to_hash=[
         w/'MtkSpm/PmicPrmTests.c',w/'MtkSpm/PmicPrmHostShim.h',
         w/'MtkSpm/PmicPrm.c',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',
+        w/'MtkSpm/RtcEventsPrm.c',w/'MtkSpm/RtcEventsPrm.h',w/'MtkSpm/RtcEventsPrmTests.c',
+        w/'MtkSpm/PmicWakeDispatch.c',w/'MtkSpm/PmicWakeDispatch.h',w/'MtkSpm/PmicWakeDispatchTests.c',
+        root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkRtcEventWire.h',
         root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c',
         root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h',
         root/'Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkPmicBroker.c',
@@ -340,6 +343,18 @@ if '--pmic-prm-test' in sys.argv:
         '-DMTK_PMIC_PRM_HOST_TEST','-I'+str(root/'Silicon/MediaTek/MediaTekPkg/Include'),
         str(w/'MtkSpm/PmicPrmTests.c'),'-o',str(exe)],check=True)
     native_result=subprocess.check_output([str(exe)],text=True).strip()
+    rtc_event_exe=b/'MtkRtcEventsPrmHostTests'
+    subprocess.run([cc,'-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
+        '-fsanitize=address,undefined','-fno-sanitize-recover=all',
+        '-I'+str(root/'Silicon/MediaTek/MediaTekPkg/Include'),
+        str(w/'MtkSpm/RtcEventsPrmTests.c'),'-o',str(rtc_event_exe)],check=True)
+    rtc_event_result=subprocess.check_output([str(rtc_event_exe)],text=True).strip()
+    wake_dispatch_exe=b/'MtkPmicWakeDispatchHostTests'
+    subprocess.run([cc,'-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
+        '-fsanitize=address,undefined','-fno-sanitize-recover=all',
+        '-I'+str(root/'Silicon/MediaTek/MediaTekPkg/Include'),
+        str(w/'MtkSpm/PmicWakeDispatchTests.c'),'-o',str(wake_dispatch_exe)],check=True)
+    wake_dispatch_result=subprocess.check_output([str(wake_dispatch_exe)],text=True).strip()
     broker_exe=b/'MtkPmicBrokerHostTests'
     subprocess.run([cc,'-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
         '-fsanitize=address,undefined','-fno-sanitize-recover=all',
@@ -348,12 +363,15 @@ if '--pmic-prm-test' in sys.argv:
         str(root/'Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkPmicBroker.c'),
         '-o',str(broker_exe)],check=True)
     broker_result=subprocess.check_output([str(broker_exe)],text=True).strip()
-    report={'status':'passed','native_test':native_result,'broker_test':broker_result,
-        'scope':'actual Windows PMIC PRM client, firmware PMIC broker and stock gauge transaction core under ASan/UBSan; PRM/WACS and hardware responses modeled; no Windows or tablet execution',
+    report={'status':'passed','native_test':native_result,'rtc_events_test':rtc_event_result,
+        'wake_dispatch_test':wake_dispatch_result,'broker_test':broker_result,
+        'scope':'Windows PRM clients and wake dispatcher, firmware PMIC broker and gauge core under ASan/UBSan with synthetic hardware',
         'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sources_to_hash}}
     (b/'MtkSpmPmicPrm-tests.json').write_text(json.dumps(report,indent=2)+'\n')
     print(native_result)
+    print(rtc_event_result)
+    print(wake_dispatch_result)
     print(broker_result)
     raise SystemExit(0)
 if '--sd-power-test' in sys.argv:
