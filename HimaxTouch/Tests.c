@@ -67,6 +67,7 @@ static void TestPen(void) {
   P=Pen(0xffff,0xffff,0,0,0,0); P.Present=0;
   assert(HmBuildPenReport(&P,HmOrientationPortrait,&S,&R,&N));
   assert(R.ReportId==3 && R.Flags==0 && R.X==100 && R.Y==200 && R.Pressure==0 && !R.TiltX && !R.TiltY);
+  assert(!N.BatteryValid && !N.Battery);
   assert(R.Serial==0x01234567u && !N.InRange && !N.Tip && !N.Serial && !N.Serial2 && !N.IdParts);
   S=N; memset(&R,0xa5,sizeof(R)); Before=R;
   assert(!HmBuildPenReport(&P,HmOrientationPortrait,&S,&R,&N) && !memcmp(&R,&Before,sizeof(R)));

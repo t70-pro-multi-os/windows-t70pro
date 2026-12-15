@@ -256,18 +256,40 @@ static void HmClearFrames(DEVICE_CONTEXT *D) {
   KeReleaseSpinLock(&D->FrameLock,OldIrql);
 }
 
-/* Pen samples. Only a sample that changes what the work item will report is
- * queued: an absent pen is queued once after a sample in range, so finger
- * traffic without a pen adds nothing. A full queue drops its oldest sample. */
+/* FrameLock held. Prefer an older move followed by the same button state.
+ * Dropping the only leave would join strokes and carry a serial number into
+ * a new pen session. At saturation sacrifice a contact before its release. */
+static void HmMakePenRoom(DEVICE_CONTEXT *D,const HM_PEN *Incoming) {
+  unsigned Drop=0,Best=4;
+  for (unsigned I=0;I<HM_PEN_QUEUE_DEPTH;I++) {
+    const HM_PEN *P=&D->Pens[(D->PenHead+I)%HM_PEN_QUEUE_DEPTH];
+    const HM_PEN *Next=I+1==HM_PEN_QUEUE_DEPTH?Incoming:
+      &D->Pens[(D->PenHead+I+1)%HM_PEN_QUEUE_DEPTH];
+    unsigned Rank;
+    if (!P->Present) Rank=Next->Present?4:0;
+    else if (Next->Present && P->Hover==Next->Hover &&
+             P->Barrel==Next->Barrel && P->Barrel2==Next->Barrel2)
+      Rank=P->IdFrame?1:0;
+    else Rank=P->Hover?3:2;
+    if (Rank<Best) { Drop=I; Best=Rank; }
+    if (!Best) break;
+  }
+  /* Shift only the prefix. The newest sample always takes the tail. */
+  for (unsigned I=Drop;I;I--)
+    D->Pens[(D->PenHead+I)%HM_PEN_QUEUE_DEPTH]=D->Pens[(D->PenHead+I-1)%HM_PEN_QUEUE_DEPTH];
+  D->PenHead=(UCHAR)((D->PenHead+1)%HM_PEN_QUEUE_DEPTH);
+  D->PenCount--;
+  InterlockedIncrement(&D->Diag.PenDropped);
+}
+
+/* An absent pen is queued once after a sample in range, so finger
+ * traffic without a pen adds nothing. */
 static BOOLEAN HmQueuePen(DEVICE_CONTEXT *D,const HM_PEN *Pen) {
   KIRQL OldIrql; HM_PEN Sample={0}; BOOLEAN Queued=FALSE;
   if (Pen && Pen->Present) Sample=*Pen;
   KeAcquireSpinLock(&D->FrameLock,&OldIrql);
   if (Sample.Present || D->PenQueuedInRange) {
-    if (D->PenCount==HM_PEN_QUEUE_DEPTH) {
-      D->PenHead=(UCHAR)((D->PenHead+1)%HM_PEN_QUEUE_DEPTH); D->PenCount--;
-      InterlockedIncrement(&D->Diag.PenDropped);
-    }
+    if (D->PenCount==HM_PEN_QUEUE_DEPTH) HmMakePenRoom(D,&Sample);
     D->Pens[(D->PenHead+D->PenCount)%HM_PEN_QUEUE_DEPTH]=Sample; D->PenCount++;
     D->PenQueuedInRange=Sample.Present; Queued=TRUE;
   }

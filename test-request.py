@@ -688,6 +688,7 @@ elif args.test_name=='HimaxTouch':
               'actual HmReadWork VHF ready-token race and failed-submit recovery',
               'actual three-error all-up and interrupt-disable path',
               'actual queue-overflow all-up resynchronization',
+              'pen leave and serial boundary preserved through a blocked VHF reader and ring wrap',
               'actual delayed-ready FIFO preserves down/lift/new-down and avoids requeue while waiting',
               'actual release generation compare-exchange preserves a newer overflow during lift submit',
               'actual HmD0Exit lift path with and without a ready token',

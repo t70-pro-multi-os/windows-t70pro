@@ -128,6 +128,7 @@ int HmBuildPenReport(const HM_PEN *Sample,HM_ORIENTATION Orientation,
     R.X=Previous->X; R.Y=Previous->Y;
     R.Serial=Previous->Serial; R.Serial2=Previous->Serial2;
     N.InRange=0; N.Tip=0; N.IdParts=0; N.Serial=N.Serial2=0;
+    N.BatteryValid=0; N.Battery=0;
     *Report=R; *Next=N; return 1;
   }
   HmPenIdentity(Sample,&N);

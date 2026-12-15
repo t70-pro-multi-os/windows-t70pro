@@ -915,6 +915,57 @@ int TestMain(void) {
   D.VhfReady=1; D.WorkQueued=1; HmReadWork((WDFWORKITEM)3);
   CHECK(SubmitCalls==1 && PenReports[0].X==12 && PenReports[0].Flags==HM_PEN_IN_RANGE);
 
+  /* If a leave precedes a new stroke and VHF has no token, a full queue
+   * must not carry the previous pen's ID into the new stroke. */
+  Init();
+  {
+    HM_PEN P={0}; P.Present=1; P.Y=400; P.Pressure=300;
+    D.PenState.InRange=D.PenState.Tip=D.PenQueuedInRange=1;
+    D.PenState.X=111; D.PenState.Y=222; D.PenState.Serial=0x12345678;
+    D.PenHead=HM_PEN_QUEUE_DEPTH-2;
+    CHECK(HmQueuePen(&D,NULL));
+    for (unsigned I=0;I<2*HM_PEN_QUEUE_DEPTH;I++) {
+      P.X=(unsigned short)(300+I); CHECK(HmQueuePen(&D,&P));
+    }
+    CHECK(D.PenCount==HM_PEN_QUEUE_DEPTH && D.Diag.PenDropped==HM_PEN_QUEUE_DEPTH+1);
+    SubmitStatus=STATUS_UNSUCCESSFUL;
+    D.VhfReady=1; D.WorkQueued=1; HmReadWork((WDFWORKITEM)3);
+    CHECK(SubmitCalls==1 && PenReports[0].Flags==0 && PenReports[0].X==111 && PenReports[0].Serial==0x12345678);
+    CHECK(!AcceptedReports && D.HasPendingPen && D.PenState.InRange && D.PenState.Serial==0x12345678);
+    SubmitStatus=STATUS_SUCCESS;
+    HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+    CHECK(SubmitCalls==2 && !memcmp(&PenReports[0],&PenReports[1],sizeof(PenReports[0])) && !D.PenState.InRange);
+    HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+    CHECK(SubmitCalls==3 && PenReports[2].Flags==(HM_PEN_IN_RANGE|HM_PEN_TIP) &&
+          PenReports[2].X>=300 && !PenReports[2].Serial);
+  }
+
+  /* Vary the ring start and the position of a single release. Repeated
+   * contacts can be coalesced without losing the release or reordering. */
+  Init();
+  for (unsigned Head=0;Head<HM_PEN_QUEUE_DEPTH;Head++) {
+    for (unsigned Edge=0;Edge<HM_PEN_QUEUE_DEPTH;Edge++) {
+      for (unsigned Hover=0;Hover<=1;Hover++) {
+        HM_PEN P={0},Out={0}; unsigned LastX=0,Seen=0;
+        D.PenHead=(UCHAR)Head; D.PenQueuedInRange=1;
+        for (unsigned I=0;I<=HM_PEN_QUEUE_DEPTH;I++) {
+          P.X=(unsigned short)(100+I); P.Present=(UCHAR)(I!=Edge || Hover);
+          P.Hover=(UCHAR)(I==Edge && Hover);
+          CHECK(HmQueuePen(&D,&P));
+        }
+        CHECK(D.PenCount==HM_PEN_QUEUE_DEPTH);
+        while (HmDequeuePen(&D,&Out)) {
+          if (!Out.Present || Out.Hover) {
+            CHECK(Out.Hover==Hover && Out.Present==Hover); Seen++;
+          } else {
+            CHECK(Out.X>LastX && ((Out.X>100+Edge)==(Seen!=0))); LastX=Out.X;
+          }
+        }
+        CHECK(Seen==1 && LastX==100+HM_PEN_QUEUE_DEPTH);
+      }
+    }
+  }
+
   /* Power exit takes the pen out of range with the token it has; when the
    * finger lift used the token, the next D0 entry reports it first. */
   Init(); D.VhfReady=1; D.PenState.InRange=1; D.PenState.X=31; D.PenState.Y=32;
