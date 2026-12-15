@@ -133,7 +133,8 @@ before('reg.exe import "%PAYLOAD%\\trust-os.reg"', 'reg.exe unload HKLM\\WOAOS',
 settings = section(service, 'SystemSettings', 'Log')
 assert 'HKLM\\WOASYS\\Setup\\LabConfig /v Bypass%%CCheck' in settings
 assert all(c in settings for c in ('TPM', 'SecureBoot', 'CPU', 'RAM', 'Storage'))
-assert '"%CS%\\Control\\CrashControl" /v DisplayParameters /t REG_DWORD /d 1' in settings
+assert '"%CS%\\Control\\CrashControl" /v DisplayParameters /t REG_DWORD /d 0' in settings
+assert 'CrashDumpEnabled' not in settings
 assert '"%CS%\\Control\\TimeZoneInformation" /v RealTimeIsUniversal /t REG_DWORD /d 1' in settings
 assert 'set "CS=HKLM\\WOASYS\\ControlSet00%controlSet%"' in settings
 before('reg.exe query HKLM\\WOASYS\\Select /v Current', 'call :SystemSettings', service)

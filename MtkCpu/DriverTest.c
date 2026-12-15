@@ -422,14 +422,16 @@ static VOID TestPpm(VOID) {
     Registers[1][CPU_STATUS / 4] = 1; // A76 CPUFREQ is on, SVS initializing.
     CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(EnableWrites == 2 && TimerStarts == 1 && Writes == 0);
-    Started.DeviceHandle = Register.DeviceHandle;
-    CHECK(CpuDpmNotify(PEP_DPM_DEVICE_STARTED, &Started));
-    CHECK(WorkerRequests == 0);
+    /* A ready performance table exists before PEP announces the processor.
+     * DEVICE_STARTED must not queue a PoFx worker from inside that callback. */
     Registers[1][CPU_STATUS / 4] = CPU_READY_MASK;
     CpuDvfsTimer(TEST_TIMER);
     CHECK(TimerStarts == 2 && EnableWrites == 2);
     CHECK(Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
     CHECK(CpuDvfsDomains[0].Table.Count == 0 && CpuDvfsDomains[1].Table.Count == 2);
+    Started.DeviceHandle = Register.DeviceHandle;
+    CHECK(CpuDpmNotify(PEP_DPM_DEVICE_STARTED, &Started));
+    CHECK(WorkerRequests == 0);
     Power.DeviceHandle = Register.DeviceHandle;
     Power.PowerState = PowerDeviceD0;
     Power.Complete = TRUE;
@@ -458,6 +460,11 @@ static VOID TestPpm(VOID) {
         WorkComplete.PowerControlCode = &Copy;
         CHECK(CpuDpmNotify(PEP_DPM_POWER_CONTROL_COMPLETE, &WorkComplete));
     }
+    CHECK(WorkerRequests == 1);
+    Registers[0][CPU_STATUS / 4] = CPU_READY_MASK;
+    CpuDvfsTimer(TEST_TIMER);
+    CHECK(TimerStarts == 2 && EnableWrites == 2 && Writes == 1);
+    CHECK(CpuDvfsDomains[0].Table.Count == 2 && CpuDvfsDomains[1].Table.Count == 2);
     CHECK(WorkerRequests == 1);
     CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps));
     CHECK(Caps.PerformanceStatesSupported && !Caps.DiscretePerformanceStateCount);
