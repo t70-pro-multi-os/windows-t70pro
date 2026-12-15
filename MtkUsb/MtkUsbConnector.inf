@@ -1,0 +1,43 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature="$WINDOWS NT$"
+Class=UCM
+ClassGuid={e6f1aa1c-7f3b-4473-b2e8-c97d8ac71d53}
+Provider=%Provider%
+DriverVer=12/16/2026,0.1.0.0
+CatalogFile=MtkUsbConnector.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+%Description%=Install,ACPI\HANA67B2
+
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+MtkUsbConnector.sys=1
+[Install.NT]
+CopyFiles=DriverCopy
+[DriverCopy]
+MtkUsbConnector.sys
+[Install.NT.Services]
+AddService=MtkUsbConnector,0x00000002,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\MtkUsbConnector.sys
+Dependencies=UcmCx0101
+
+[Install.NT.Wdf]
+KmdfService=MtkUsbConnector,Wdf
+[Wdf]
+KmdfLibraryVersion=1.33
+[Strings]
+Provider="MT6789 Port Project"
+Description="MediaTek MT6789 USB Type-C connector"
+Disk="MT6789 ARM64 USB Type-C connector driver"

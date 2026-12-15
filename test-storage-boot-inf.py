@@ -8,6 +8,7 @@ ufs = (root / "MtkUfs/MtkUfs.inf").read_text()
 power = (root / "MtkUfsPower/MtkUfsPower.inf").read_text()
 sd = (root / "MtkSd/MtkSd.inf").read_text()
 usb = (root / "MtkUsb/MtkUsb.inf").read_text()
+usb_connector = (root / "MtkUsb/MtkUsbConnector.inf").read_text()
 i2c = (root / "MtkI2c/MtkI2c.inf").read_text()
 gpio = (root / "MtkGpio/MtkGpio.inf").read_text()
 
@@ -75,6 +76,13 @@ assert usb_service.get("servicetype") == "1"
 assert usb_service.get("starttype") == "3"
 assert usb_service.get("bootflags") == "0x80"
 assert usb_service.get("dependencies") == "ucx01000"
+
+assert has_id(usb_connector, "HANA67B2") and not has_id(usb_connector, "HANA67AC")
+assert section(usb_connector, "Version").get("class") == "UCM"
+connector_service = section(usb_connector, "Service")
+assert connector_service.get("starttype") == "3"
+assert connector_service.get("dependencies") == "UcmCx0101"
+assert "bootflags" not in connector_service
 
 assert has_id(i2c, "HANA6789")
 assert section(i2c, "Version").get("driverver") == "12/15/2026,0.1.4.4"

@@ -1,0 +1,50 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Render with the board's URS parent HID after its exclusive peer exists.
+[Version]
+Signature="$WINDOWS NT$"
+Class=USBFunctionController
+ClassGuid={bbbe8734-08fa-4966-b6a6-4e5ad010cdd7}
+Provider=%Provider%
+DriverVer=12/16/2026,0.1.0.0
+CatalogFile=MtkUsbFunction.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+[Models.NTarm64.10.0...26100]
+%Description%=Install,URS\@URS_PARENT_HID@&FUNCTION
+
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+MtkUsbFunction.sys=1
+[DriverCopy]
+MtkUsbFunction.sys
+
+[Install.NT]
+CopyFiles=DriverCopy
+[Install.NT.HW]
+AddReg=ControllerCharacteristics
+[ControllerCharacteristics]
+HKR,,DeviceCharacteristics,0x10001,0x100
+[Install.NT.Services]
+AddService=MtkUsbFunction,0x00000002,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\MtkUsbFunction.sys
+LoadOrderGroup=Base
+Dependencies=ufx01000
+[Install.NT.Wdf]
+KmdfService=MtkUsbFunction,Wdf
+[Wdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="MT6789 Port Project"
+Description="MediaTek MT6789 USB function controller"
+Disk="MT6789 ARM64 USB function controller"
