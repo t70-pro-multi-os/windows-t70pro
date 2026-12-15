@@ -1,4 +1,26 @@
-# MT6789 audio: AW88261 configuration component
+# MT6789 audio
+
+## Windows endpoint registration in 0.3.2.1
+
+The speaker, built-in microphone and FM receiver each register a Wave
+and a Topology filter. The adapter reserves six subdevices because
+[PcAddAdapterDevice](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/portcls/nf-portcls-pcaddadapterdevice)
+limits the total number of PcRegisterSubdevice calls. The duplex test
+accounts for the two render filters before registering the four capture
+filters. With the previous limit of four, MtkTopologyFm was refused.
+
+When I2T1 is unavailable, AFE0 returns the memory and interrupt resources
+without either amplifier connection. The driver still verifies platform
+power, clocks, pin configuration and IRQ ownership. It opens the internal
+Wave port for interrupt service, skips speaker publication and requires
+at least one capture endpoint to open. MtkStartValue bit 0x200 records
+this mode. One connection, malformed connections, or an unsuccessful
+amplifier probe on a declared pair still fail startup. A new device start
+is required to publish the speakers when both connections return.
+
+The following sections include historical component and test notes.
+
+## AW88261 configuration component
 
 `AwAcf.c` is an allocation-free C component intended for a future Windows audio
 amplifier driver. It validates the actual MT6789 AW88261 ACF v1 envelope, every

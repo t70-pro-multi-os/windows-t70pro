@@ -54,6 +54,7 @@ NTSTATUS MtkAudioPlatformVerify(MTK_AUDIO_PLATFORM_RESULT *Result);
  * interface (location = that status): audio then stays silent after a power
  * loss until the device restarts. */
 #define MTK_AUDIO_START_NO_POWER_RESTORE 0x100u
+#define MTK_AUDIO_START_CAPTURE_ONLY 0x200u /* AFE0 without amplifier connections */
 /* Creates the framework parent, opens both Resource Hub I2C targets (sound
  * channel 0 = 0x34, 1 = 0x35 on I2C1), verifies AW88261 IDs and soft-resets
  * both (0x55aa to register 0x00, ID read back; failure = stage AmpIdentify,

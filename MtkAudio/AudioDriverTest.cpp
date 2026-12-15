@@ -552,8 +552,10 @@ static PCPFNSTARTDEVICE InstalledStart;static unsigned Added,Unloaded;
 extern "C" NTSTATUS MtkPortClsInitialize(MTK_PORTCLS_OWNER *O,PDRIVER_OBJECT D,PUNICODE_STRING,
  PDRIVER_ADD_DEVICE A,PDRIVER_UNLOAD U){O->Driver=D;InstalledAdd=A;InstalledUnload=U;return 0;}
 extern "C" NTSTATUS MtkPortClsFinishUnload(MTK_PORTCLS_OWNER *O){C(O->Driver!=nullptr);O->Driver=nullptr;Unloaded++;return 0;}
+static ULONG PortClsMaxObjects;
 NTSTATUS PcAddAdapterDevice(PDRIVER_OBJECT D,PDEVICE_OBJECT P,PCPFNSTARTDEVICE S,ULONG N,ULONG Bytes){
- C(D&&P&&S&&N==4&&Bytes==PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));InstalledStart=S;Added++;return 0;
+ PortClsMaxObjects=N;
+ C(D&&P&&S&&N==6&&Bytes==PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));InstalledStart=S;Added++;return 0;
 }
 NTSTATUS PcDispatchIrp(PDEVICE_OBJECT D,PIRP I){
  Forwarded++;if(PoisonRemove&&I->Stack.MinorFunction==IRP_MN_REMOVE_DEVICE)D->DeviceExtension=nullptr;
@@ -588,6 +590,10 @@ int main(){
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==AmplifierStartStatus);
  RunThreads();C(AmplifierReads==Reads&&AmplifierOpens==Opens&&!FrameworkLive);
  R.RawConnections[1].u.Connection.IdHighPart--;
+ R.Connections[1].u.Connection.Type=0xff;
+ C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_DATA_ERROR);
+ RunThreads();C(AmplifierReads==Reads&&AmplifierOpens==Opens&&!FrameworkLive);
+ R.Connections[1]=R.RawConnections[1];
  // Platform not ready: amplifiers are never touched.
  AmplifierStartStatus=STATUS_DEVICE_NOT_READY;auto Platforms=PlatformCalls;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY);
@@ -632,6 +638,24 @@ int main(){
   C(!FmLive&&FmCloses==FmClosed+(Profiled?0u:1u));
   RunThreads();C(AmplifierCloses==AmplifierOpens&&!FrameworkLive&&!PdoRefs);
  }
+ // The valid no-AMPS resource template must not publish a speaker.
+ // Either capture pair is enough. If neither opened, fail and unwind.
+ R.ConnectionCount=0;EndpointOpens=false;Opens=AmplifierOpens;
+ for(unsigned Missing=0;Missing<4;++Missing){
+  CaptureOpenStatus=(Missing&1)?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
+  FmOpenStatus=(Missing&2)?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
+  const NTSTATUS Status=InstalledStart(ExpectedDevice,&StartIrp,&R);
+  C(AmplifierOpens==Opens && !FrameworkLive);
+  if(Missing==3){
+   C(Status==STATUS_DEVICE_NOT_READY && !DeviceState(ExpectedDevice)->Runtime);
+  }else{
+   C(Status==STATUS_SUCCESS && LastStage==MtkAudioStageStarted);
+   C((LastValue&MTK_AUDIO_START_CAPTURE_ONLY) && CaptureLive==!(Missing&1) && FmLive==!(Missing&2));
+   C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS);
+  }
+  RunThreads();C(!CaptureLive&&!FmLive&&!PdoRefs&&!AttemptMarker);
+ }
+ R.ConnectionCount=2;EndpointOpens=true;
  CaptureOpenStatus=0;FmOpenStatus=0;
  // A marker left by an interrupted attempt refuses the start before any
  // runtime, board or hardware step once its retry budget is used up; within

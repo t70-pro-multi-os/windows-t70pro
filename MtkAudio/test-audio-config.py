@@ -75,7 +75,7 @@ assert not any('aw882xx_acf.bin' in line for line in active)
 assert [line.strip() for line in inf.splitlines() if line.startswith(';optional-acf ')] == [
     ';optional-acf aw882xx_acf.bin=1', ';optional-acf aw882xx_acf.bin']
 driver_ver = [line.split('=', 1)[1].strip() for line in inf.splitlines() if line.startswith('DriverVer=')]
-assert driver_ver == ['12/14/2026,0.3.2.0']
+assert driver_ver == ['12/15/2026,0.3.2.1']
 assert [line for line in active if 'acpi\\' in line] == [r'%description%=install,acpi\hana67ad']
 # Core PortCls/KS registration belongs to the model's actual DDInstall.
 install = inf.split('[Install.NT]', 1)[1].split('[', 1)[0]
@@ -100,7 +100,12 @@ assert 'MediaCategories="MediaCategories"' in inf and 'FmName="FM \uB77C\uB514\u
 assert 'HKLM' not in inf
 # Only that name is outside ASCII; the staged INF is UTF-16 (stage-audio-package.py).
 assert [line for line in inf.splitlines() if not line.isascii()] == ['FmName="FM \uB77C\uB514\uC624"']
-assert 'StartDevice,4,' in (root/'AudioDriver.cpp').read_text()
+# Each filter has two interface classes. The duplex harness enforces the
+# actual PortCls limit received at AddDevice, including both render filters.
+filters = {line.split(',')[1] for line in active if line.startswith('addinterface=')}
+assert len(filters) == 6
+assert sum((root/source).read_text().count('PcRegisterSubdevice(') for source in
+           ('AudioEndpoint.cpp', 'WaveCyclicPortOwner.cpp', 'AudioCapture.cpp', 'FmCapture.cpp')) == len(filters)
 with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
     for name, sources in (
         ('MtkTopologyMiniportTest', ('MtkTopologyMiniport', 'MtkTopologyMiniportTest')),

@@ -22,6 +22,8 @@
  *  AFE power (7): AFE offset, value read/written there;
  *  amplifier stages (3-6, 9): DT sound channel (2 = both), detail
  *                ((AW start code << 24) | (register << 16) | value);
+ *  Started value bit 0x200: capture only. No I2C amplifier resources,
+ *                no speaker endpoint published. Bit 0 also set.
  *  Started value bit 0x100 (MTK_AUDIO_START_NO_POWER_RESTORE): PortCls
  *                refused the adapter power interface, location = status;
  *  resume (12 platform, 13 AFE power): a D0 after Fast Startup/hibernate

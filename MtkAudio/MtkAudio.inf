@@ -12,8 +12,10 @@
 ; StartDevice verifies read-only that the audio MTCMOS, infra/topckgen audio
 ; clocks, APLL2 and the I2S3 pinmux are in the stock state (those blocks belong
 ; to MtkMali/MtkGpio; no write provider exists), identifies both amplifiers,
-; powers the AFE and connects GSIV 266. Any unmet step fails Start (Code 10)
-; and is recorded under Device Parameters (MtkStart*).
+; powers the AFE and connects GSIV 266. With both I2C connections absent
+; (AFE0 without AMPS), skip amplifier access and speaker publication. At
+; least one capture endpoint must then start (MtkStartValue bit 0x200).
+; Malformed connections and platform failures still fail Start (Code 10).
 ; aw882xx_acf.bin (stock /vendor/firmware/aw882xx_acf.bin, SHA256 4bb53041...bd5)
 ; is optional and not in this repository. With it, both amplifiers get its
 ; register profile 0 and play. Without it Start still succeeds, both amplifiers
@@ -30,7 +32,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/14/2026,0.3.2.0
+DriverVer=12/15/2026,0.3.2.1
 CatalogFile=MtkAudio.cat
 PnpLockdown=1
 [Manufacturer]

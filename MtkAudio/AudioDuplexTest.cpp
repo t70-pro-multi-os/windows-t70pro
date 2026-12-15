@@ -175,10 +175,13 @@ struct TopoPort final:IPortTopology {
 };
 // One topology/wave pair per endpoint, told apart by the subdevice names.
 struct Endpoint {WavePort *Wave=nullptr;TopoPort *Topo=nullptr;bool Linked=false;};
+// AudioDriverTest mocks the render Wave and Topology registrations.
+ULONG RenderObjects;
+ULONG CaptureObjects;
 Endpoint MicEp,FmEp;WavePort *NewWave;TopoPort *NewTopo;
 Endpoint &ByTopology(PUNKNOWN P){return P==static_cast<IPort *>(MicEp.Topo)?MicEp:FmEp;}
 NTSTATUS Unregister::UnregisterSubdevice(PDEVICE_OBJECT D,PUNKNOWN P){
- C(D==ExpectedDevice);
+ C(D==ExpectedDevice && CaptureObjects);--CaptureObjects;
  WavePort *W=P==static_cast<IPort *>(MicEp.Wave)?MicEp.Wave:P==static_cast<IPort *>(FmEp.Wave)?FmEp.Wave:nullptr;
  if(W){C(W->Registered);W->Registered=false;}
  else {auto &E=ByTopology(P);C(P==static_cast<IPort *>(E.Topo)&&E.Topo->Registered);E.Topo->Registered=false;}
@@ -278,7 +281,12 @@ NTSTATUS PcNewPort(PPORT *Out,const GUID &Id){
 }
 NTSTATUS PcRegisterSubdevice(PDEVICE_OBJECT D,WCHAR *N,PUNKNOWN P){
  using namespace duplex;
- C(D==ExpectedDevice);std::string S;while(*N)S.push_back((char)*N++);P->AddRef();
+ C(D==ExpectedDevice);std::string S;while(*N)S.push_back((char)*N++);
+ if(RenderObjects+CaptureObjects>=PortClsMaxObjects){
+  fprintf(stderr,"PortCls limit %u reached at %s\n",(unsigned)PortClsMaxObjects,S.c_str());
+  return STATUS_INSUFFICIENT_RESOURCES;
+ }
+ ++CaptureObjects;P->AddRef();
  if(S=="MtkWaveIn"||S=="MtkWaveFm"){
   C(P==static_cast<IPort *>(NewWave));auto &E=S=="MtkWaveIn"?MicEp:FmEp;
   E.Wave=NewWave;NewWave->Registered=true;NewWave->Kind=S=="MtkWaveIn"?1:2;
@@ -460,7 +468,10 @@ void StartAdapter(Resources &R,_IRP &Irp){
  // The ASRC clock gate starts set (AUDIO_TOP_CON1 bit 12), as at boot.
  std::memset(AfeRegs,0,sizeof AfeRegs);Reg(0x004)=0x1000u;
  const int Ports=LivePorts;MicEp=FmEp=Endpoint{};
+ RenderObjects=R.ConnectionCount?2:0;
+ C(!CaptureObjects);
  C(InstalledStart(ExpectedDevice,&Irp,&R)==STATUS_SUCCESS);
+ C(CaptureObjects==4 && RenderObjects+CaptureObjects<=PortClsMaxObjects);
  // The microphone and then FM opened last in Start: all four filters
  // registered, each pair connected.
  for(auto E:{&MicEp,&FmEp})C(E->Wave&&E->Topo&&E->Wave->Registered&&E->Topo->Registered&&E->Linked&&E->Wave->Mini);
@@ -479,7 +490,7 @@ void DropFilters(){Mic->Release();Mic=nullptr;Tuner->Release();Tuner=nullptr;}
 // The runtime and every capture object are gone, the worker has exited.
 void CheckReleased(){
  RunThreads();
- C(!ThreadPins&&!PdoRefs&&!FrameworkLive&&!LivePorts&&!LiveChannels&&!LiveGroups);
+ C(!CaptureObjects&&!ThreadPins&&!PdoRefs&&!FrameworkLive&&!LivePorts&&!LiveChannels&&!LiveGroups);
  C(!LiveWithTag(RuntimeTag)&&!LiveWithTag(CaptureTag)&&!LiveWithTag(FmTag)&&!CaptureMarker&&!FmMarker&&!AttemptMarker);
 }
 } // namespace duplex
@@ -775,6 +786,28 @@ int main(){
    return D.Reason==MtkRenderDiagFm&&(D.Flags&MTK_RENDER_DIAG_IRQ_FAULTED)&&D.IrqLastError==(uint32_t)STATUS_DEVICE_DATA_ERROR;});});
   DropFilters();
   C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS);CheckReleased();
+ }
+
+ // AFE0._CRS contains no SPB connections when I2T1 is not ready. The
+ // two independent capture paths must still work, including across D3.
+ {
+  auto Opens=AmplifierOpens,Reads=AmplifierReads,Enables=SpeakerEnables;
+  R.ConnectionCount=0;EndpointOpens=false;
+  StartAdapter(R,StartIrp);
+  CapturePin CP,FP;
+  C(CaptureOpen(CP)==STATUS_SUCCESS && CaptureRun(CP)==STATUS_SUCCESS);
+  C(FmOpen(FP)==STATUS_SUCCESS && CaptureRun(FP)==STATUS_SUCCESS);
+  C(MicOn()&&FmOn());
+  Power->PowerChangeState(State(PowerDeviceD3));
+  C(!MicOn()&&!FmOn());
+  Power->PowerChangeState(State(PowerDeviceD0));
+  CaptureStop(CP);CaptureStop(FP);
+  C(CaptureRun(CP)==STATUS_SUCCESS && CaptureRun(FP)==STATUS_SUCCESS);
+  CaptureClose(CP);CaptureClose(FP);
+  C(AmplifierOpens==Opens && AmplifierReads==Reads && SpeakerEnables==Enables);
+  DropFilters();
+  C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS);CheckReleased();
+  R.ConnectionCount=2;EndpointOpens=true;
  }
 
  // Lock graph over everything above.

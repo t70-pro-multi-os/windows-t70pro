@@ -70,7 +70,10 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
 }
 static NTSTATUS AddDevice(PDRIVER_OBJECT D,PDEVICE_OBJECT Pdo){
  if(!D||!Pdo||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- return PcAddAdapterDevice(D,Pdo,StartDevice,4,PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));
+ // PortCls counts each PcRegisterSubdevice, including both filters of
+ // each capture endpoint. Reserve Wave + Topology for speaker, mic and FM.
+ constexpr ULONG MaxSubdevices=2+2+2;
+ return PcAddAdapterDevice(D,Pdo,StartDevice,MaxSubdevices,PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));
 }
 static void Unload(PDRIVER_OBJECT D){
  if(D==DriverOwner.Driver)(void)MtkPortClsFinishUnload(&DriverOwner);

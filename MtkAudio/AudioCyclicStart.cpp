@@ -56,6 +56,7 @@ public:
  // Attempt marker state (MtkAudioAttempt*): set while Start runs, and while
  // the first playback of this boot has not yet stopped cleanly.
  bool Starting=false,StreamMarked=false,StreamProven=false;
+ bool CaptureOnly=false; // AFE0 returned AFRS alone, without AMPS
  ULONG Found=0;                      // MTK_AUDIO_ATTEMPT_FOUND of this start
  NTSTATUS StopNoted=STATUS_SUCCESS;  // last I2S3 stop failure recorded
  void StartMark(ULONG Stage){if(Starting)MtkAudioAttemptStage(Pdo,Stage);}
@@ -425,6 +426,7 @@ public:
    PMINIPORTWAVECYCLICSTREAM *S,PDMACHANNEL *D,PSERVICEGROUP *G){
   auto O=static_cast<Runtime *>(C);
   if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+  if(O->CaptureOnly)return STATUS_DEVICE_NOT_READY;
   Acquire(&O->StreamLock);NTSTATUS R=O->Inner.Create(O->Inner.Context,P,F,S,D,G);Drop(&O->StreamLock);
   return R;
  }
@@ -557,17 +559,22 @@ public:
   auto O=static_cast<Runtime *>(C);
   O->StartMark(MtkAudioStagePlatform);
   auto R=O->Board.Resources;
-  if(!R||R->NumberOfEntriesOfType(CmResourceTypeConnection)!=2){
+  // ACPI deliberately omits both amplifier connections if I2T1 is
+  // unavailable. Do not accept a partial or malformed pair as that case.
+  const ULONG Count=R?R->NumberOfEntriesOfType(CmResourceTypeConnection):0;
+  if(!R||(Count!=0&&Count!=2)){
    O->Record(MtkAudioStageResources,STATUS_DEVICE_NOT_READY,0,0);return STATUS_DEVICE_NOT_READY;
   }
   const CM_PARTIAL_RESOURCE_DESCRIPTOR *Connections[2]={};
-  for(unsigned Channel=0;Channel<2;Channel++){
+  for(unsigned Channel=0;Channel<Count;Channel++){
    auto Raw=R->FindUntranslatedEntry(CmResourceTypeConnection,Channel);
    auto Translated=R->FindTranslatedEntry(CmResourceTypeConnection,Channel);
    if(!Raw||!Translated||Raw->Type!=CmResourceTypeConnection||
       Translated->Type!=CmResourceTypeConnection||
       Raw->u.Connection.Class!=CM_RESOURCE_CONNECTION_CLASS_SERIAL||
       Raw->u.Connection.Type!=CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C||
+      Translated->u.Connection.Class!=CM_RESOURCE_CONNECTION_CLASS_SERIAL||
+      Translated->u.Connection.Type!=CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C||
       Raw->u.Connection.IdLowPart!=Translated->u.Connection.IdLowPart||
       Raw->u.Connection.IdHighPart!=Translated->u.Connection.IdHighPart){
     O->Record(MtkAudioStageResources,STATUS_DEVICE_DATA_ERROR,Channel,0);return STATUS_DEVICE_DATA_ERROR;
@@ -584,6 +591,8 @@ public:
    return S;
   }
   if(O->Amplifiers){O->Record(MtkAudioStageAmpOpen,STATUS_INVALID_DEVICE_STATE,2,0);return STATUS_INVALID_DEVICE_STATE;}
+  O->CaptureOnly=Count==0;
+  if(O->CaptureOnly)return STATUS_SUCCESS;
   O->StartMark(MtkAudioStageAmpOpen);
   MTK_AUDIO_AMP_RESULT Amp={};
   S=MtkAudioAmplifiersOpen(O->Device,O->Pdo,Connections[0],Connections[1],&O->Amplifiers,&Amp);
@@ -690,28 +699,28 @@ public:
   }
   return STATUS_SUCCESS;
  }
- // The microphone and the FM endpoint never fail Start: refusals are
+ // With a speaker, microphone and FM refusals never fail Start. Errors are
  // recorded as MtkCapture* and MtkFmCapture*.
  static NTSTATUS CaptureAccess(void *C){
   auto O=static_cast<Runtime *>(C);auto &B=O->Board;
   return B.Started&&B.Powered&&B.Lease&&!InterlockedCompareExchange(&O->PlatformLost,0,0)?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
  }
- void OpenCapture(PIRP I,PRESOURCELIST R){
+ NTSTATUS OpenCapture(PIRP I,PRESOURCELIST R){
   MTK_AUDIO_CAPTURE_PLATFORM C={Device,Pdo,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
    &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,CaptureAccess,this};
-  MtkAudioCapture *M=nullptr;(void)MtkAudioCaptureOpen(&M,I,static_cast<IAdapterPowerManagement *>(this),R,C);
-  Capture=M;
+  MtkAudioCapture *M=nullptr;NTSTATUS S=MtkAudioCaptureOpen(&M,I,static_cast<IAdapterPowerManagement *>(this),R,C);
+  Capture=M;return S;
  }
  // The FM owner asks for a record (reason 8) after its RUN, stop or failed
  // start, under its own mutex: interlocked bits and the worker's event only.
  static void FmChanged(void *C){static_cast<Runtime *>(C)->DiagKickThread(KickFm);}
- void OpenFm(PIRP I,PRESOURCELIST R){
+ NTSTATUS OpenFm(PIRP I,PRESOURCELIST R){
   MTK_AUDIO_CAPTURE_PLATFORM C={Device,Pdo,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
    &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,CaptureAccess,this};
   MtkFmCapture *M=nullptr;
   NTSTATUS S=MtkFmCaptureOpen(&M,I,static_cast<IAdapterPowerManagement *>(this),R,C,FmChanged);
   Fm=M;
-  Acquire(&DiagLock);DiagFm=M;FmOpened=true;FmOpenStatus=S;Drop(&DiagLock);
+  Acquire(&DiagLock);DiagFm=M;FmOpened=true;FmOpenStatus=S;Drop(&DiagLock);return S;
  }
  static NTSTATUS StreamPrepare(void *C){
   auto O=static_cast<Runtime *>(C);
@@ -886,9 +895,17 @@ NTSTATUS MtkAudioCyclicStart(MTK_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP
  if(S!=STATUS_SUCCESS&&!O->Recorded)O->Record(MtkAudioStageBoard,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
  if(S==STATUS_SUCCESS){
   O->StartMark(MtkAudioStageEndpoint);
-  S=MtkAudioEndpointOpen(&O->Endpoint,D,I,O,R,&O->Board.Port);
+  if(O->CaptureOnly){
+   // The shared IRQ needs the internal Wave port. Leave its render filter
+   // unpublished and require at least one usable capture endpoint.
+   const NTSTATUS Mic=O->OpenCapture(I,R);
+   const NTSTATUS Fm=O->OpenFm(I,R);
+   if(Mic!=STATUS_SUCCESS&&Fm!=STATUS_SUCCESS)S=NT_SUCCESS(Mic)?STATUS_DEVICE_NOT_READY:Mic;
+  }else S=MtkAudioEndpointOpen(&O->Endpoint,D,I,O,R,&O->Board.Port);
   if(S==STATUS_SUCCESS){ // slot owns runtime
-   ULONG Value=(MtkAudioAmplifiersProfiled(O->Amplifiers)?MTK_AUDIO_AMP_PROFILE_APPLIED:MTK_AUDIO_AMP_PROFILE_ABSENT)|O->Found;
+   ULONG Value=O->Found;
+   if(O->CaptureOnly)Value|=MTK_AUDIO_START_CAPTURE_ONLY|MTK_AUDIO_AMP_PROFILE_ABSENT;
+   else if(!MtkAudioAmplifiersProfiled(O->Amplifiers))Value|=MTK_AUDIO_AMP_PROFILE_ABSENT;
    // Adapter power callbacks restore the hardware after Fast Startup or
    // hibernate. A refusal is recorded but does not fail a working Start.
    NTSTATUS Power=PcRegisterAdapterPowerManagement(static_cast<IAdapterPowerManagement *>(O),D);
@@ -896,8 +913,10 @@ NTSTATUS MtkAudioCyclicStart(MTK_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP
    O->Record(MtkAudioStageStarted,STATUS_SUCCESS,Power==STATUS_SUCCESS?0:(ULONG)Power,Value);
    O->Starting=false;MtkAudioAttemptEnd(P);
    O->DiagStart(!(Value&MTK_AUDIO_AMP_PROFILE_ABSENT));
-   O->OpenCapture(I,R);
-   O->OpenFm(I,R);
+   if(!O->CaptureOnly){
+    (void)O->OpenCapture(I,R);
+    (void)O->OpenFm(I,R);
+   }
    return STATUS_SUCCESS;
   }
   O->Record(MtkAudioStageEndpoint,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
