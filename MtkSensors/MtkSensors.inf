@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=Sensor
 ClassGuid={5175D334-C371-4806-B3BA-71FD53C9258D}
 Provider=%Provider%
-DriverVer=12/15/2026,0.2.2.1
+DriverVer=12/15/2026,0.2.3.1
 CatalogFile=MtkSensors.cat
 PnpLockdown=1
 

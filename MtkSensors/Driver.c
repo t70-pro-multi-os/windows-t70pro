@@ -186,8 +186,8 @@ static const SNS_KIND SnsKinds[MtkWinSensorCount] = {
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_LightLevel_Lux },
         { &PKEY_SensorData_LightLevel_Lux, &PKEY_SensorData_LightLevel_Lux_Threshold_AbsoluteDifference },
         65535.0f, 1.0f },
-    [MtkWinProximity] = { MtkHubProximity, &GUID_SensorType_Proximity, &GUID_SensorCategory_Biometric, 3,
-        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_ProximityDetection, &PKEY_SensorData_ProximityDistanceMillimeters },
+    [MtkWinProximity] = { MtkHubProximity, &GUID_SensorType_Proximity, &GUID_SensorCategory_Biometric, 2,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_ProximityDetection },
         { NULL }, 0.0f, 0.0f },
     [MtkWinPedometer] = { MtkHubStepCounter, &GUID_SensorType_Pedometer, &GUID_SensorCategory_Motion, 5,
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_PedometerReset, &PKEY_SensorData_PedometerStepType,
@@ -451,12 +451,14 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
         if (!MtkWinConvertVector(S->Kind, Scaled, Values)) return FALSE;
         break;
     case MtkWinAmbientLight:
-        Values[0] = Scaled[0] < 0.0f ? 0.0f : Scaled[0];
+        if (Item->Value[0] < 0) return FALSE;
+        Values[0] = Scaled[0];
         break;
     case MtkWinProximity:
-        /* Android distance in cm, 0 near and 1 far (stock maxRange 1). */
-        Values[0] = Scaled[0] < 1.0f ? 1.0f : 0.0f;
-        Values[1] = Scaled[0] < 0.0f ? 0.0f : Scaled[0] * 10.0f;
+        /* The STK3x1x oneshot word is 0 (near) or 1 (far).
+         * Its second word is a raw count without a distance scale. */
+        if ((uint32_t)Item->Value[0] > 1U) return FALSE;
+        Values[0] = Item->Value[0] == 0 ? 1.0f : 0.0f;
         break;
     case MtkWinSimpleOrientation: {
         /* Android quadrants are counterclockwise. Android state 1 puts
@@ -500,7 +502,6 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
         break;
     case MtkWinProximity:
         SnsSetBool(&Pairs[1], Values[0] != 0.0f);
-        SnsSetUlong(&Pairs[2], (ULONG)Values[1]);
         break;
     case MtkWinSimpleOrientation:
         SnsSetUlong(&Pairs[1], (ULONG)Values[0]);

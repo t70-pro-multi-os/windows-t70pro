@@ -56,7 +56,7 @@ stock HAL's.
 | Gyrometer3D | 4 |
 | Magnetometer3D | 2 |
 | AmbientLight (auto-brightness preferred) | 5 |
-| Proximity (object) | 8 |
+| Proximity (near/far object detection) | 8 |
 | Pedometer | 19 |
 | Orientation, RelativeOrientation, GeomagneticOrientation | 11, 15, 20 |
 | SimpleDeviceOrientation (display auto-rotation) | 27 |

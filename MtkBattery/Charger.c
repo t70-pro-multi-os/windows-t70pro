@@ -627,6 +627,24 @@ ChgBind (PVOID Context, const MTK_CHARGER_CLIENT *Client, PULONGLONG Token)
   return STATUS_SUCCESS;
 }
 
+/* The port worker and BAT0 shutdown serialize on C->Lock. Recheck the
+ * physical boost pin even when the last recorded OTG state was idle. */
+static NTSTATUS
+ChgRestoreSinkLocked (MTK_BATTERY_CHARGER *C)
+{
+  MTK_CHARGER_CORE_IO Io = { C, ChgRead, ChgWrite, NULL, NULL, NULL };
+  ULONG Pins;
+
+  if (!C->Core.SinkIsolationOwned) return STATUS_SUCCESS;
+  if (!C->Resources || !C->OtgReady || C->Otg.State != MtkSc8989xOtgStateIdle ||
+      C->VbusState != MtkChargerVbusOff || ChgReadPins(C, &Pins) ||
+      ((Pins >> 8) & 0xFFU) != 2U) { /* GPIO86 output, latch and level low */
+    return STATUS_DEVICE_NOT_READY;
+  }
+  C->LastResult = MtkChargerCoreRestoreInput(&C->Core, &Io);
+  return C->LastResult == MtkChargerCoreOk ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+}
+
 static NTSTATUS NTAPI
 ChgUnbind (PVOID Context, ULONGLONG Token, ULONG BudgetMs)
 {
@@ -650,6 +668,9 @@ ChgUnbind (PVOID Context, ULONGLONG Token, ULONG BudgetMs)
       (C->OtgReady && (MtkSc8989xOtgIsOutputEnabled(&C->Otg) ||
                        MtkSc8989xOtgIsQuarantined(&C->Otg)))) {
     Status = ChgStopBoostLocked(C, MtkChargerVbusReasonUnbind, FALSE);
+  }
+  if (NT_SUCCESS(Status) && InterlockedCompareExchange(&C->Active, 0, 0)) {
+    Status = ChgRestoreSinkLocked(C);
   }
   /* Detach even if hardware cleanup failed; Status reports that failure. */
   WdfSpinLockAcquire(C->InputLock);
@@ -1068,11 +1089,14 @@ BatteryChargerStop (MTK_BATTERY_CHARGER *C)
   NTSTATUS Status = STATUS_SUCCESS;
 
   WdfWaitLockAcquire(C->Lock, NULL);
-  InterlockedExchange(&C->Active, 0);
+  LONG WasActive = InterlockedExchange(&C->Active, 0);
   if (C->Resources && C->OtgReady &&
       (MtkSc8989xOtgIsOutputEnabled(&C->Otg) || MtkSc8989xOtgIsQuarantined(&C->Otg))) {
     C->ClientAskedBoost = (BOOLEAN)(C->ClientAskedBoost || C->ClientBound);
     Status = ChgStopBoostLocked(C, MtkChargerVbusReasonOwnerStop, TRUE);
+  }
+  if (WasActive && NT_SUCCESS(Status)) {
+    Status = ChgRestoreSinkLocked(C);
   }
   WdfWaitLockRelease(C->Lock);
   return Status;

@@ -354,6 +354,12 @@ static BOOLEAN UsbTestChgLocked,UsbTestChgInputLocked;
 #define WdfSpinLockAcquire(L) do { (void)(L);CHECK(!UsbTestChgInputLocked);UsbTestChgInputLocked=TRUE; } while(0)
 #define WdfSpinLockRelease(L) do { CHECK(UsbTestChgInputLocked);UsbTestChgInputLocked=FALSE; } while(0)
 #include "../MtkBattery/Charger.c"
+static NTSTATUS UsbTestRestoreSink(MTK_BATTERY_CHARGER *Battery) {
+  WdfWaitLockAcquire(Battery->Lock,NULL);
+  NTSTATUS Status=ChgRestoreSinkLocked(Battery);
+  WdfWaitLockRelease(Battery->Lock);
+  return Status;
+}
 #undef WdfSpinLockRelease
 #undef WdfSpinLockAcquire
 #undef WdfWaitLockRelease
@@ -5650,7 +5656,7 @@ static VOID UsbTestChargerOwner(VOID) {
   CHECK(UsbTestCharger.Binds==UsbTestCharger.Unbinds);
   UsbTestBoard.Active=FALSE;
 }
-static VOID UsbTestBatteryAndUsb(VOID) {
+static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
   USB_CONTROLLER *D=&UsbTestController;
   MTK_BATTERY_CHARGER *B=&UsbTestBat;
   UsbTestInitController();UsbTestFillResources();UsbTestBoardReset();
@@ -5747,6 +5753,22 @@ static VOID UsbTestBatteryAndUsb(VOID) {
   UsbTestBoard.Sc[0]&=0x7f; // Even after the chip drops Hi-Z, a poll holds the isolation.
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK((UsbTestBoard.Sc[0]&0x80) && UsbTestBoard.PinWrites==Pins && !B->Core.Bc12Runs);
+  // Unknown or high boost pin: keep isolation until a fresh low sample.
+  ULONG BeforeRestore=UsbTestBoard.ChargerWrites;
+  UsbTestBoard.FailMotp=1;
+  CHECK(UsbTestRestoreSink(B)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Pin86=1;
+  CHECK(UsbTestRestoreSink(B)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Pin86=0;
+  CHECK(UsbTestBoard.ChargerWrites==BeforeRestore && B->Core.SinkIsolationOwned);
+  if (UsbFirst) {
+    // USB exits while the PD swap is still holding the charger input isolated.
+    UsbTcPowerDown(D);
+    CHECK(!(UsbTestBoard.Sc[0]&0x80) && !B->Core.SinkIsolationOwned);
+    CHECK((UsbTestBoard.Sc[0]&0x3f)<=8 && !B->ClientBound && !B->InputValid);
+    CHECK(BatteryChargerStop(B)==STATUS_SUCCESS);
+    goto Cleanup;
+  }
   CHECK(ChgReportInput(B,B->Token,&Contract)==STATUS_SUCCESS);
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(!(UsbTestBoard.Sc[0]&0x80) && B->Core.Target.InputMa==2000);
@@ -5763,12 +5785,20 @@ static VOID UsbTestBatteryAndUsb(VOID) {
   UsbTestBoard.FailCharger=1;
   CHECK(ChgQueryVbusSource(B,B->Token,&Result)!=STATUS_SUCCESS);
   CHECK(ChgQueryVbusSource(B,B->Token,&Result)==STATUS_SUCCESS);
-  BatteryChargerStop(B);
+  // A normal poll relinquished the previous isolation. Stop before the next poll.
+  CHECK(!B->Core.SinkIsolationOwned);
+  UsbTestBoard.Partner=BoardCharger1;
+  UsbTestBoard.Sc[0x0b]=0x14;
+  UsbTestBoard.Sc[0x11]=0xc0;
+  CHECK(ChgReportInput(B,B->Token,&Suspend)==STATUS_SUCCESS && (UsbTestBoard.Sc[0]&0x80));
+  CHECK(BatteryChargerStop(B)==STATUS_SUCCESS);
+  CHECK(!(UsbTestBoard.Sc[0]&0x80) && !B->Core.SinkIsolationOwned);
   ULONG Transfers=UsbTestBoard.Transfers;
   CHECK(ChgQueryVbusSource(B,B->Token,&Result)==STATUS_DEVICE_NOT_READY);
   CHECK(UsbTestBoard.Transfers==Transfers);
   UsbTcPowerDown(D);
   CHECK(!B->ClientBound && !B->InputValid && !UsbTestCharger.References && !UsbTestCharger.Created);
+Cleanup:
   CHECK(!UsbTestChgLocked && !UsbTestChgInputLocked);
   ChgClose(&B->Pin[1]);ChgClose(&B->Pin[0]);ChgClose(&B->I2c);
   UsbUnmap(D);
@@ -6277,7 +6307,8 @@ static VOID UsbTestTypecSourceLatchedAlert(VOID) {
 int TestChargerPair(void) {
   UsbTestFailure=UsbTestChecks=0;UsbTestInstallMocks();
   UsbTestChargerOwner();
-  UsbTestBatteryAndUsb();
+  UsbTestBatteryAndUsb(FALSE);
+  UsbTestBatteryAndUsb(TRUE);
   CHECK(!UsbTestGpioList && UsbTestChecks>100);
   return (int)UsbTestFailure;
 }
