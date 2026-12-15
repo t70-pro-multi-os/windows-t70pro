@@ -141,6 +141,38 @@ static void PmicInterrupts(void) {
   CHECK((Registers[1][0x80/4+H]&Bit) && Registers[1][0x140/4+H]==BaseSensitivity);
   CHECK(Registers[1][0x300/4+H]==BasePolarity && !Core.Pin[137].Saved);
 }
+static void PmicGate(void) {
+  const unsigned Bank=MG_PMIC_EINT_BANK;
+  const uint32_t Bit=MG_PMIC_EINT_BIT,Neighbor=1U<<8;
+  const uint32_t PinBit=1U<<MG_PMIC_IRQ_NUMBER;
+  uint32_t Active,Enabled;
+  Start();
+  CHECK(MgPmicQuarantine(&Core,1)==MgInvalid);
+  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
+  CHECK(MgPmicQuarantine(&Core,2)==MgInvalid);
+  GpioOperations=0;
+  Registers[1][0x80/4+Bank]&=~Neighbor;
+  CHECK(MgPmicQuarantine(&Core,1)==MgOk && Core.PmicInterrupt.Quarantined);
+  CHECK((Registers[1][0x80/4+Bank]&(Bit|Neighbor))==Bit);
+  CHECK(MgUnmask(&Core,MG_PMIC_IRQ_PIN)==MgOk && (Registers[1][0x80/4+Bank]&Bit));
+  Registers[1][Bank]=Bit|Neighbor;
+  Registers[1][0xa00/4+Bank]=Bit|Neighbor;
+  CHECK(MgQuery(&Core,MG_PMIC_IRQ_BANK,PinBit,&Active,&Enabled)==MgOk && !Active && !Enabled);
+  CHECK(MgPmicQuarantine(&Core,0)==MgBusy && Core.PmicInterrupt.Quarantined);
+  CHECK(MgAck(&Core,MG_PMIC_IRQ_BANK,PinBit)==MgOk && Registers[1][Bank]==Neighbor);
+  CHECK(MgPmicQuarantine(&Core,0)==MgBusy && Core.PmicInterrupt.Quarantined);
+  Registers[1][0xa00/4+Bank]=Neighbor;
+  CHECK(MgMask(&Core,MG_PMIC_IRQ_BANK,PinBit)==MgOk);
+  CHECK(MgPmicQuarantine(&Core,0)==MgOk && !Core.PmicInterrupt.Quarantined &&
+        (Registers[1][0x80/4+Bank]&(Bit|Neighbor))==Bit);
+  CHECK(MgUnmask(&Core,MG_PMIC_IRQ_PIN)==MgOk && !(Registers[1][0x80/4+Bank]&(Bit|Neighbor)));
+  CHECK(MgPmicQuarantine(&Core,1)==MgOk && MgSuspend(&Core)==MgOk);
+  CHECK(MgPmicQuarantine(&Core,0)==MgNotReady && MgResume(&Core)==MgOk);
+  CHECK(Core.PmicInterrupt.Quarantined && (Registers[1][0x80/4+Bank]&(Bit|Neighbor))==Bit);
+  CHECK(MgPmicQuarantine(&Core,0)==MgOk && !(Registers[1][0x80/4+Bank]&(Bit|Neighbor)));
+  CHECK(!Core.Pin[137].Saved && GpioOperations==0);
+  CHECK(MgStop(&Core)==MgOk && !Core.PmicInterrupt.Quarantined);
+}
 static void PmicFailures(void) {
   const unsigned H=MG_PMIC_EINT_BANK; const uint32_t Bit=MG_PMIC_EINT_BIT;
   unsigned N,Count; uint32_t A=0x1234,E=0x5678,Before,Domain;
@@ -985,6 +1017,6 @@ static void FunctionMux(void) {
   CHECK(MgStop(&Core)==MgOk);
 }
 int main(void) {
-  Pins(); Interrupts(); PmicInterrupts(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); InputInterruptSharing(); GpsLna(); FaultQuietsLines(); Debounce(); Snapshot(); FunctionMux();
+  Pins(); Interrupts(); PmicInterrupts(); PmicGate(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); InputInterruptSharing(); GpsLna(); FaultQuietsLines(); Debounce(); Snapshot(); FunctionMux();
   printf("GPIO/EINT hardware: %u checks passed (188 physical GPIOs, 126 pad interrupt routes, logical PMIC EINT137 route, inherited EINT restoration, suspend/resume, pad isolation, aliases, ownership failures, EINT debounce ownership, read-only diagnostic snapshot, function-config pin muxing)\n",Checks); return 0;
 }

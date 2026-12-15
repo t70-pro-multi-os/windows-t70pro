@@ -44,6 +44,7 @@ typedef struct {
 typedef struct {
   uint8_t Saved,Sensitivity,Polarity,Masked;
   uint8_t ContextValid,ContextSensitivity,ContextPolarity,ContextUnmasked;
+  uint8_t FrameworkMasked,Quarantined;
 } MG_VIRTUAL_IRQ;
 typedef struct {
   MG_IO Io;
@@ -102,6 +103,7 @@ MG_STATUS MgConfigureInterrupt(MG_CORE *,unsigned,int,int);
 MG_STATUS MgMask(MG_CORE *,unsigned,uint32_t);
 MG_STATUS MgAck(MG_CORE *,unsigned,uint32_t);
 MG_STATUS MgUnmask(MG_CORE *,unsigned);
+MG_STATUS MgPmicQuarantine(MG_CORE *,int Hold);
 MG_STATUS MgQuery(MG_CORE *,unsigned,uint32_t,uint32_t *,uint32_t *);
 MG_STATUS MgRead(MG_CORE *,unsigned,int,uint32_t *);
 MG_STATUS MgWrite(MG_CORE *,unsigned,uint32_t,uint32_t);

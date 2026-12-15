@@ -157,6 +157,7 @@ static void PmicClearState(MG_CORE *C) {
   C->PmicInterrupt.Sensitivity=C->PmicInterrupt.Polarity=C->PmicInterrupt.Masked=0;
   C->PmicInterrupt.ContextValid=C->PmicInterrupt.ContextSensitivity=0;
   C->PmicInterrupt.ContextPolarity=C->PmicInterrupt.ContextUnmasked=0;
+  C->PmicInterrupt.FrameworkMasked=C->PmicInterrupt.Quarantined=0;
 }
 static MG_STATUS PmicRestore(MG_CORE *C) {
   MG_VIRTUAL_IRQ *P=&C->PmicInterrupt; MG_STATUS S;
@@ -180,6 +181,7 @@ static MG_STATUS PmicEnable(MG_CORE *C,MG_PULL Pull) {
   if (!Masked) return Fault(C,MgNotReady);
   P->Sensitivity=Sensitivity; P->Polarity=Polarity; P->Masked=Masked;
   P->ContextValid=P->ContextSensitivity=P->ContextPolarity=P->ContextUnmasked=0;
+  P->FrameworkMasked=P->Quarantined=0;
   P->Saved=1;
   S=PmicSetMasked(C,1);
   /* Drop a firmware soft trigger: ACK does not clear it and it would refire. */
@@ -932,6 +934,7 @@ MG_STATUS MgMask(MG_CORE *C,unsigned Bank,uint32_t Bits) {
     if (!Bits) return MgOk;
     if (!C->PmicInterrupt.Saved) return MgInvalid;
     S=PmicVerifyTrigger(C); if (S!=MgOk) return Fault(C,S);
+    C->PmicInterrupt.FrameworkMasked=1;
     return Fault(C,PmicSetMasked(C,1));
   }
   if (Bank>=MG_BANKS || (Bits&~C->Owned[Bank])) return MgInvalid;
@@ -957,12 +960,29 @@ MG_STATUS MgUnmask(MG_CORE *C,unsigned Pin) {
     MG_STATUS S;
     if (!C->PmicInterrupt.Saved) return MgInvalid;
     S=PmicVerifyTrigger(C); if (S!=MgOk) return Fault(C,S);
-    return Fault(C,PmicSetMasked(C,0));
+    C->PmicInterrupt.FrameworkMasked=0;
+    return Fault(C,PmicSetMasked(C,C->PmicInterrupt.Quarantined));
   }
   if (Pin>=MG_IRQ_PINS) return MgInvalid;
   B=Pin/32U; Bit=1U<<(Pin%32U);
   if (!(C->Owned[B]&Bit) || C->Pin[Pin].Kind!=3) return MgInvalid;
   return Fault(C,BankWrite(C,MASK_CLR,B,Bit));
+}
+MG_STATUS MgPmicQuarantine(MG_CORE *C,int Hold) {
+  MG_STATUS S;
+  uint32_t Raw;
+  if (!Ready(C)) return MgNotReady;
+  if ((Hold!=0 && Hold!=1) || !C->PmicInterrupt.Saved) return MgInvalid;
+  if (Hold==C->PmicInterrupt.Quarantined) return MgOk;
+  S=PmicVerifyTrigger(C); if (S!=MgOk) return Fault(C,S);
+  if (!Hold) {
+    S=Read(C,EINT,RAW_STAT+MG_PMIC_EINT_BANK*4U,&Raw);
+    if (S!=MgOk) return Fault(C,S);
+    if (Raw&MG_PMIC_EINT_BIT) return MgBusy;
+  }
+  S=PmicSetMasked(C,Hold || C->PmicInterrupt.FrameworkMasked);
+  if (S==MgOk) C->PmicInterrupt.Quarantined=(uint8_t)Hold;
+  return Fault(C,S);
 }
 /* Faulted: mask every owned line still live and report the pending ones, so
  * the GpioClx bank ISR claims the level parent rather than leaving it high. */

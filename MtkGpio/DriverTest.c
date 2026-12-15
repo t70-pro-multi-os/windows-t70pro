@@ -6,9 +6,6 @@ ULONG TestReadRegister(PULONG Address);
 VOID TestWriteRegister(PULONG Address,ULONG Value);
 PVOID TestMap(PHYSICAL_ADDRESS Address,SIZE_T Length,ULONG Flags);
 VOID TestUnmap(PVOID Base,SIZE_T Length);
-VOID TestInitializeFastMutex(PFAST_MUTEX Mutex);
-VOID TestAcquireFastMutex(PFAST_MUTEX Mutex);
-VOID TestReleaseFastMutex(PFAST_MUTEX Mutex);
 VOID TestInitializeMutex(PKMUTEX Mutex,ULONG Level);
 NTSTATUS TestWaitForSingleObject(PVOID Object,KWAIT_REASON Reason,KPROCESSOR_MODE Mode,
     BOOLEAN Alertable,PLARGE_INTEGER Timeout);
@@ -43,12 +40,6 @@ NTSTATUS TestWriteRegistry(ULONG RelativeTo,PCWSTR Path,PCWSTR ValueName,ULONG V
 #define InterlockedIncrement TestInterlockedIncrement
 #define InterlockedDecrement TestInterlockedDecrement
 #define KeStallExecutionProcessor TestStallProcessor
-#undef ExInitializeFastMutex
-#undef ExAcquireFastMutex
-#undef ExReleaseFastMutex
-#define ExInitializeFastMutex TestInitializeFastMutex
-#define ExAcquireFastMutex TestAcquireFastMutex
-#define ExReleaseFastMutex TestReleaseFastMutex
 #undef KeInitializeMutex
 #undef KeWaitForSingleObject
 #undef KeReleaseMutex
@@ -62,7 +53,7 @@ NTSTATUS TestWriteRegistry(ULONG RelativeTo,PCWSTR Path,PCWSTR ValueName,ULONG V
 #define MmMapIoSpaceEx TestMap
 #define MmUnmapIoSpace TestUnmap
 #include "Driver.c"
-static unsigned Failure,Checks,LockDepth,LockMask,LockCalls,FastMutexDepth,Maps,Unmaps,MapFailure,AcpiVariant,Ioctls;
+static unsigned Failure,Checks,LockDepth,LockMask,LockCalls,InterfaceMutexDepth,Maps,Unmaps,MapFailure,AcpiVariant,Ioctls;
 static unsigned MutexInitialized,ConfigurationMutexDepth,ConfigurationMutexAcquires;
 static unsigned SpinDepth,FrameworkReferences,StopRemoveCalls,AddFailure,QueryCalls,DeviceInterfaceCalls;
 static BOOLEAN Stoppable,HardwareAccessible;
@@ -72,12 +63,13 @@ static ULONG PreprocessMinorCount[IRP_MJ_MAXIMUM_FUNCTION+1];
 static UCHAR PreprocessMinor[IRP_MJ_MAXIMUM_FUNCTION+1];
 static unsigned PreprocessCalls,DispatchCalls,DrainDirqlOnStall,Stalls,PnpStateMask,PnpStateCalls;
 static PFN_WDF_DEVICE_PNP_STATE_CHANGE_NOTIFICATION PnpStateCallback;
-static KIRQL CurrentIrql,MutexIrql[4],ConfigurationMutexIrql,BankIrql[MG_BANKS];
-static FAST_MUTEX *MutexStack[4];
+static KIRQL CurrentIrql,BankIrql[MG_BANKS];
 static MG_INTERFACE_CONTEXT Lna;
 static MTK_GPS_LNA_INTERFACE LnaInterface;
 static MTK_HEADSET_PINS_INTERFACE HeadsetInterface;
 static MTK_CONN_PINS_INTERFACE ConnPinsInterface;
+static MTK_PMIC_IRQ_GATE_INTERFACE PmicGateInterface;
+static BOOLEAN InterfaceMutexBusy,ConfigurationMutexBusy,ConfigurationMutexTry;
 static unsigned RawCount,TranslatedCount;
 static NTSTATUS AcpiStatus;
 static MG_DEVICE Device;
@@ -114,7 +106,7 @@ static BOOLEAN SameText(PCWSTR A,PCWSTR B) {
 NTSTATUS TestWriteRegistry(ULONG RelativeTo,PCWSTR Path,PCWSTR ValueName,ULONG ValueType,PVOID ValueData,ULONG ValueLength) {
   CHECK(RelativeTo==RTL_REGISTRY_SERVICES && SameText(Path,L"MtkGpio") && SameText(ValueName,L"MtkGpioDiag"));
   CHECK(ValueType==REG_BINARY && ValueData && ValueLength==sizeof(MG_DIAG_RECORD) && CurrentIrql==PASSIVE_LEVEL);
-  CHECK(!LockDepth && !SpinDepth && !FastMutexDepth && !ConfigurationMutexDepth && !Device.ActiveDirql);
+  CHECK(!LockDepth && !SpinDepth && !InterfaceMutexDepth && !ConfigurationMutexDepth && !Device.ActiveDirql);
   if (ValueData && ValueLength==sizeof(LastDiag)) memcpy(&LastDiag,ValueData,sizeof(LastDiag));
   DiagWrites++;
   return STATUS_SUCCESS;
@@ -139,7 +131,7 @@ static BOOLEAN TimerStop(PWDF_DRIVER_GLOBALS G,WDFTIMER Timer,BOOLEAN Wait) {
   BOOLEAN Was=TimerArmed; UNREFERENCED_PARAMETER(G);
   /* Waiting stop: PASSIVE_LEVEL, never from the callback, no spin lock or fast mutex held. */
   CHECK(Timer==(WDFTIMER)11 && Wait && CurrentIrql==PASSIVE_LEVEL && !InTimerCallback &&
-        !LockDepth && !SpinDepth && !FastMutexDepth);
+        !LockDepth && !SpinDepth && !InterfaceMutexDepth);
   TimerStops++; TimerArmed=FALSE; return Was;
 }
 static void FireTimer(void) {
@@ -183,37 +175,46 @@ VOID TestUnmap(PVOID Base,SIZE_T Length) {
   for (I=0;I<MG_SPACES;I++) if (Base==Registers[I]) break;
   CHECK(I<MG_SPACES); Unmaps++;
 }
-VOID TestInitializeFastMutex(PFAST_MUTEX Mutex) {
-  CHECK(!FastMutexDepth && Mutex==&Lna.Gate);
-  MutexInitialized|=1U;
-}
-VOID TestAcquireFastMutex(PFAST_MUTEX Mutex) {
-  unsigned I;
-  CHECK(Mutex==&Lna.Gate && (MutexInitialized&1U));
-  CHECK(CurrentIrql<=APC_LEVEL && FastMutexDepth<4);
-  for (I=0;I<FastMutexDepth;I++) CHECK(MutexStack[I]!=Mutex);
-  MutexStack[FastMutexDepth]=Mutex; MutexIrql[FastMutexDepth++]=CurrentIrql; CurrentIrql=APC_LEVEL;
-}
-VOID TestReleaseFastMutex(PFAST_MUTEX Mutex) {
-  CHECK(Mutex==&Lna.Gate && FastMutexDepth && MutexStack[FastMutexDepth-1]==Mutex && CurrentIrql==APC_LEVEL);
-  CurrentIrql=MutexIrql[--FastMutexDepth];
-}
 VOID TestInitializeMutex(PKMUTEX Mutex,ULONG Level) {
-  CHECK(Mutex==&Device.ConfigurationLock && Level==0 && !ConfigurationMutexDepth);
-  MutexInitialized|=2U;
+  CHECK(Level==0 && CurrentIrql==PASSIVE_LEVEL);
+  if (Mutex==&Lna.Gate) {
+    CHECK(!InterfaceMutexDepth);
+    MutexInitialized|=1U;
+  } else {
+    CHECK(Mutex==&Device.ConfigurationLock && !ConfigurationMutexDepth);
+    MutexInitialized|=2U;
+  }
 }
 NTSTATUS TestWaitForSingleObject(PVOID Object,KWAIT_REASON Reason,KPROCESSOR_MODE Mode,
     BOOLEAN Alertable,PLARGE_INTEGER Timeout) {
-  CHECK(Object==&Device.ConfigurationLock && (MutexInitialized&2U));
-  CHECK(Reason==Executive && Mode==KernelMode && !Alertable && Timeout==NULL);
-  CHECK(CurrentIrql<=APC_LEVEL && !ConfigurationMutexDepth);
-  ConfigurationMutexDepth=1; ConfigurationMutexIrql=CurrentIrql; ConfigurationMutexAcquires++;
+  CHECK(Reason==Executive && Mode==KernelMode && !Alertable && CurrentIrql==PASSIVE_LEVEL);
+  CHECK(!Timeout || Timeout->QuadPart==0);
+  if (Object==&Lna.Gate) {
+    CHECK((MutexInitialized&1U) && !InterfaceMutexDepth && !ConfigurationMutexDepth);
+    if (Timeout && InterfaceMutexBusy) return STATUS_TIMEOUT;
+    InterfaceMutexDepth=1;
+  } else {
+    CHECK(Object==&Device.ConfigurationLock && (MutexInitialized&2U) && !ConfigurationMutexDepth);
+    if (Timeout) {
+      CHECK(InterfaceMutexDepth==1);
+      if (ConfigurationMutexBusy) return STATUS_TIMEOUT;
+    }
+    ConfigurationMutexTry=Timeout!=NULL;
+    ConfigurationMutexDepth=1;
+    ConfigurationMutexAcquires++;
+  }
   return STATUS_SUCCESS;
 }
 LONG TestReleaseMutex(PKMUTEX Mutex,BOOLEAN Wait) {
-  CHECK(Mutex==&Device.ConfigurationLock && !Wait && ConfigurationMutexDepth==1 &&
-        CurrentIrql==ConfigurationMutexIrql);
-  ConfigurationMutexDepth=0;
+  CHECK(!Wait && CurrentIrql==PASSIVE_LEVEL);
+  if (Mutex==&Lna.Gate) {
+    CHECK(InterfaceMutexDepth==1 && !ConfigurationMutexDepth);
+    InterfaceMutexDepth=0;
+  } else {
+    CHECK(Mutex==&Device.ConfigurationLock && ConfigurationMutexDepth==1);
+    ConfigurationMutexDepth=0;
+    ConfigurationMutexTry=FALSE;
+  }
   return 0;
 }
 KIRQL TestCurrentIrql(void) { return CurrentIrql; }
@@ -243,6 +244,8 @@ VOID TestStallProcessor(ULONG Microseconds) {
 }
 static VOID Acquire(PVOID Context,BANK_ID Bank) {
   CHECK(Context==&Device && Bank<MG_BANKS && !(LockMask&(1U<<Bank)));
+  CHECK(CurrentIrql==PASSIVE_LEVEL);
+  if (ConfigurationMutexTry) CHECK(Bank==MG_PMIC_IRQ_BANK && InterfaceMutexDepth==1);
   BankIrql[Bank]=CurrentIrql; CurrentIrql=5;
   LockMask|=1U<<Bank; LockDepth++; LockCalls++;
 }
@@ -371,6 +374,14 @@ static NTSTATUS AddPost(WDFDRIVER Driver,WDFDEVICE D) {
 static NTSTATUS AddQuery(PWDF_DRIVER_GLOBALS G,WDFDEVICE D,PWDF_QUERY_INTERFACE_CONFIG Q) {
   UNREFERENCED_PARAMETER(G); QueryCalls++;
   CHECK(D==(WDFDEVICE)7 && Q->Size==sizeof(*Q) && !Q->ImportInterface && !Q->SendQueryToParentStack);
+  if (QueryCalls==4) {
+    MTK_PMIC_IRQ_GATE_INTERFACE *I=(MTK_PMIC_IRQ_GATE_INTERFACE *)Q->Interface;
+    CHECK(!memcmp(Q->InterfaceType,&GUID_MTK_PMIC_IRQ_GATE_INTERFACE_V1,sizeof(GUID)) &&
+          I->Header.Size==sizeof(*I) && I->Header.Version==1 && I->Header.Context==&Lna &&
+          I->Header.InterfaceReference && I->Header.InterfaceDereference && I->Acquire && I->Release);
+    PmicGateInterface=*I;
+    return AddFailure==12?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
+  }
   if (QueryCalls==3) {
     MTK_HEADSET_PINS_INTERFACE *I=(MTK_HEADSET_PINS_INTERFACE *)Q->Interface;
     CHECK(Q->InterfaceType->Data1==GUID_MTK_HEADSET_PINS_V1.Data1 && I->Header.Size==sizeof(*I) &&
@@ -402,7 +413,8 @@ static NTSTATUS AddDeviceInterface(PWDF_DRIVER_GLOBALS G,WDFDEVICE D,const GUID 
     PCUNICODE_STRING Reference) {
   static const GUID OutputReady={0x0cb3bc82,0xca82,0x4684,{0xab,0x31,0xdd,0xca,0x49,0x82,0x4e,0x63}};
   UNREFERENCED_PARAMETER(G); DeviceInterfaceCalls++;
-  CHECK(D==(WDFDEVICE)7 && QueryCalls==(DeviceInterfaceCalls==1?2U:3U) && Reference==NULL && CurrentIrql==PASSIVE_LEVEL);
+  CHECK(D==(WDFDEVICE)7 && QueryCalls==(DeviceInterfaceCalls<3?DeviceInterfaceCalls+1:4U) &&
+        Reference==NULL && CurrentIrql==PASSIVE_LEVEL);
   if (DeviceInterfaceCalls==1) {
     CHECK(Id && !memcmp(Id,&GUID_DEVINTERFACE_MTK_CONN_PINS,sizeof(*Id)));
     return AddFailure==8?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
@@ -411,7 +423,11 @@ static NTSTATUS AddDeviceInterface(PWDF_DRIVER_GLOBALS G,WDFDEVICE D,const GUID 
     CHECK(Id && !memcmp(Id,&GUID_DEVINTERFACE_MTK_HEADSET_PINS,sizeof(*Id)));
     return AddFailure==11?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
   }
-  CHECK(DeviceInterfaceCalls==3 && Id && !memcmp(Id,&OutputReady,sizeof(*Id)));
+  if (Id && !memcmp(Id,&GUID_DEVINTERFACE_MTK_PMIC_IRQ_GATE,sizeof(*Id))) {
+    CHECK(DeviceInterfaceCalls==3);
+    return AddFailure==13?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
+  }
+  CHECK(DeviceInterfaceCalls==(AddFailure==12?3U:4U) && Id && !memcmp(Id,&OutputReady,sizeof(*Id)));
   return AddFailure==9?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
 }
 static VOID ObjectReference(PWDF_DRIVER_GLOBALS G,WDFOBJECT Object,PVOID Tag,LONG Line,PCCH File) {
@@ -431,6 +447,7 @@ static void Init(void) {
   unsigned I;
   CurrentIrql=PASSIVE_LEVEL; MutexInitialized=ConfigurationMutexDepth=SpinDepth=FrameworkReferences=StopRemoveCalls=AddFailure=QueryCalls=0;
   DeviceInterfaceCalls=0;
+  InterfaceMutexBusy=ConfigurationMutexBusy=ConfigurationMutexTry=FALSE;
   TimerCreates=TimerStarts=TimerStops=DiagWrites=0; TimerDue=0; TimerArmed=InTimerCallback=FALSE;
   TimerCallback=NULL; TimerCreateStatus=STATUS_SUCCESS; memset(&LastDiag,0,sizeof(LastDiag));
   memset(&TimerContext,0,sizeof(TimerContext));
@@ -440,7 +457,7 @@ static void Init(void) {
   memset(&Device,0,sizeof(Device)); memset(RawResources,0,sizeof(RawResources));
   memset(TranslatedResources,0,sizeof(TranslatedResources)); ResetRegisters();
   for (I=0;I<24;I++) Registers[0][0x300/4+I*4]=0;
-  Maps=Unmaps=MapFailure=LockCalls=LockDepth=LockMask=FastMutexDepth=Ioctls=AcpiVariant=0; RawCount=TranslatedCount=MG_SPACES+MG_BANKS; AcpiStatus=STATUS_SUCCESS;
+  Maps=Unmaps=MapFailure=LockCalls=LockDepth=LockMask=InterfaceMutexDepth=Ioctls=AcpiVariant=0; RawCount=TranslatedCount=MG_SPACES+MG_BANKS; AcpiStatus=STATUS_SUCCESS;
   const ULONGLONG Bases[MG_SPACES]={0x10005000,0x1000B000,0x11C30000,0x11D10000,0x11D40000,0x11E20000,0x11E60000,0x11EA0000};
   for (I=0;I<MG_SPACES;I++) {
     RawResources[I].Type=CmResourceTypeMemory; RawResources[I].u.Memory.Start.QuadPart=Bases[I];
@@ -451,7 +468,7 @@ static void Init(void) {
     RawResources[I].ShareDisposition=CmResourceShareShared;
   }
   CHECK(MgDeviceAdd((WDFDRIVER)9,(PWDFDEVICE_INIT)10)==STATUS_SUCCESS &&
-        QueryCalls==3 && DeviceInterfaceCalls==3 && !Maps && !Ioctls && !Operations);
+        QueryCalls==4 && DeviceInterfaceCalls==4 && !Maps && !Ioctls && !Operations);
   /* GpioClx keeps its PnP/power preprocess slots; the driver adds only the
    * five surprise-removal state-entry notifications. */
   CHECK(PreprocessCalls==2 && PreprocessSlot[IRP_MJ_PNP]==ClxPreprocess &&
@@ -762,11 +779,18 @@ static void LnaInterfaceMachineCode(void) {
   CHECK(MgPrepare((WDFDEVICE)7,&Device,(WDFCMRESLIST)1,(WDFCMRESLIST)2)==STATUS_DEVICE_REMOVED);
   CHECK((MutexInitialized&2U) && ReleaseController()==STATUS_SUCCESS);
   CHECK(!Maps && !Unmaps && Operations==Before && !ConfigurationMutexDepth);
-  for (I=1;I<=11;I++) {
+  const unsigned FailureQueryCalls[]={0,0,0,0,0,1,0,2,2,4,3,3};
+  const unsigned FailureInterfaceCalls[]={0,0,0,0,0,0,0,0,1,4,1,2};
+  for (I=1;I<RTL_NUMBER_OF(FailureQueryCalls);I++) {
     Init(); AddFailure=I; QueryCalls=DeviceInterfaceCalls=0;
     CHECK(MgDeviceAdd((WDFDRIVER)9,(PWDFDEVICE_INIT)10)==(I==6?STATUS_INVALID_DEVICE_REQUEST:STATUS_INSUFFICIENT_RESOURCES));
-    CHECK(QueryCalls==(I>=9?3U:I>=7?2U:I==5?1U:0U) && DeviceInterfaceCalls==(I==9?3U:I==11?2U:I>=8?1U:0U) &&
+    CHECK(QueryCalls==FailureQueryCalls[I] && DeviceInterfaceCalls==FailureInterfaceCalls[I] &&
           Operations==0 && !FrameworkReferences);
+  }
+  for (I=12;I<=13;I++) {
+    Init(); AddFailure=I; QueryCalls=DeviceInterfaceCalls=0;
+    CHECK(MgDeviceAdd((WDFDRIVER)9,(PWDFDEVICE_INIT)10)==STATUS_SUCCESS && QueryCalls==4 &&
+          DeviceInterfaceCalls==(I==12?3U:4U) && !Operations);
   }
   Init(); Prepare(); AcpiVariant=9;
   CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS && Device.SeenStart && Device.Core.Active);
@@ -1022,6 +1046,77 @@ static void VirtualPmicRouteMachineCode(void) {
         !Device.Core.PmicInterrupt.Saved && !Device.SeenStart &&
         (Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT));
   CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
+}
+static void PmicGateMachineCode(void) {
+  MTK_PMIC_IRQ_GATE_INTERFACE *Interface=&PmicGateInterface;
+  GPIO_ENABLE_INTERRUPT_PARAMETERS Enable={0};
+  GPIO_DISABLE_INTERRUPT_PARAMETERS Disable={0};
+  GPIO_MASK_INTERRUPT_PARAMETERS Mask={0};
+  const unsigned Bank=MG_PMIC_EINT_BANK;
+  const uint32_t Bit=MG_PMIC_EINT_BIT;
+  const uint32_t NeighborBit=1U<<8;
+  ULONGLONG Token=0,Other=0,Previous;
+  unsigned Before;
+  PVOID Context;
+
+  Init();
+  Context=Interface->Header.Context;
+  Interface->Header.InterfaceReference(Context);
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_NOT_READY && !Token && !Operations);
+  Prepare();
+  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Enable.BankId=Disable.BankId=Mask.BankId=MG_PMIC_IRQ_BANK;
+  Enable.PinNumber=Disable.PinNumber=MG_PMIC_IRQ_NUMBER;
+  Enable.InterruptMode=LevelSensitive; Enable.Polarity=InterruptActiveHigh;
+  Mask.PinMask=1UL<<MG_PMIC_IRQ_NUMBER;
+  Before=Operations;
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_NOT_READY && !Token && Operations==Before);
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Registers[1][0x80/4+Bank]&=~NeighborBit;
+  Before=Operations;
+  CurrentIrql=APC_LEVEL;
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_INVALID_DEVICE_STATE && Operations==Before);
+  CurrentIrql=PASSIVE_LEVEL;
+  InterfaceMutexBusy=TRUE;
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_BUSY && !Token && Operations==Before);
+  InterfaceMutexBusy=FALSE;
+  ConfigurationMutexBusy=TRUE;
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_BUSY && !Token && Operations==Before);
+  ConfigurationMutexBusy=FALSE;
+  CHECK(!LockDepth && !InterfaceMutexDepth && !ConfigurationMutexDepth);
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_SUCCESS && Token && Device.PmicGateToken==Token);
+  CHECK((Registers[1][0x80/4+Bank]&(Bit|NeighborBit))==Bit && !Device.Core.Pin[137].Saved);
+  Before=Operations;
+  CHECK(Interface->Acquire(Context,&Other)==STATUS_DEVICE_BUSY && !Other && Operations==Before);
+  CHECK(Interface->Release(Context,Token+1)==STATUS_INVALID_PARAMETER && Operations==Before);
+  CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS);
+  Registers[1][0xa00/4+Bank]=Bit|NeighborBit;
+  CHECK(Interface->Release(Context,Token)==STATUS_DEVICE_BUSY && Device.PmicGateToken==Token);
+  CHECK(MgInterruptUnmask(&Device,&Enable)==STATUS_SUCCESS && (Registers[1][0x80/4+Bank]&Bit));
+  CHECK(Interface->Release(Context,Token)==STATUS_DEVICE_BUSY && Device.PmicGateToken==Token);
+  Registers[1][0xa00/4+Bank]=NeighborBit;
+  CHECK(Interface->Release(Context,Token)==STATUS_SUCCESS && !Device.PmicGateToken);
+  CHECK(!(Registers[1][0x80/4+Bank]&(Bit|NeighborBit)));
+  Registers[1][0x80/4+Bank]|=NeighborBit;
+
+  Previous=Token;
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_SUCCESS && Token>Previous);
+  CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && Device.PmicGateToken==Token);
+  Before=Operations;
+  CHECK(Interface->Release(Context,Token)==STATUS_DEVICE_NOT_READY && Operations==Before);
+  CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(MgInterruptUnmask(&Device,&Enable)==STATUS_SUCCESS && (Registers[1][0x80/4+Bank]&Bit));
+  CHECK(MgInterruptDisable(&Device,&Disable)==STATUS_SUCCESS && !Device.PmicGateToken);
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  CHECK(Interface->Acquire(Context,&Other)==STATUS_SUCCESS && Other>Token);
+  Before=Operations;
+  CHECK(Interface->Release(Context,Token)==STATUS_INVALID_PARAMETER && Operations==Before);
+  CHECK(Interface->Release(Context,Other)==STATUS_SUCCESS);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
+  Before=Operations;
+  CHECK(Interface->Acquire(Context,&Token)==STATUS_DEVICE_NOT_READY && !Token && Operations==Before);
+  Interface->Header.InterfaceDereference(Context);
+  CHECK(!FrameworkReferences && !Lna.References && !ConfigurationMutexDepth && CurrentIrql==PASSIVE_LEVEL);
 }
 /* Every successful start arms the timer; stop and release disarm it with a
  * waiting WdfTimerStop outside the callback, and a late callback never re-arms. */
@@ -1506,7 +1601,7 @@ int TestMain(void) {
   CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !Device.Core.Active);
   Before=Writes; CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_NOT_SUPPORTED && Writes==Before);
   CHECK(MgReadPins(&Device,&Read)==STATUS_DEVICE_NOT_READY && MgWritePins(&Device,&Write)==STATUS_DEVICE_NOT_READY);
-  CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES && LockDepth==0 && FastMutexDepth==0);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES && LockDepth==0 && InterfaceMutexDepth==0);
   {
     static const ULONG Strengths[]={1,12,13,25,50,100,MAXULONG};
     ULONG I; unsigned BaselineEh;
@@ -1576,7 +1671,7 @@ int TestMain(void) {
           GpioOperations>GpioBefore && !Device.Core.Pin[6].ContextValid);
     CHECK(MgReadPins(&Device,&Read)==STATUS_SUCCESS);
     CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
-    CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES && FastMutexDepth==0);
+    CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES && InterfaceMutexDepth==0);
   }
   for (I=0;I<4;I++) {
     Start(); memset(&Enable,0,sizeof(Enable));
@@ -1623,11 +1718,11 @@ int TestMain(void) {
   Connect.PinNumberTable=Pins; Connect.PinCount=1; Connect.ConnectMode=ConnectModeInput; Connect.PullConfiguration=4;
   Before=Writes; CHECK(MgConnectIo(&Device,&Connect)==STATUS_NOT_SUPPORTED && Writes==Before);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS);
-  WakeMachineCode(); VirtualPmicRouteMachineCode(); LnaMachineCode(); LnaInterfaceMachineCode();
+  WakeMachineCode(); VirtualPmicRouteMachineCode(); PmicGateMachineCode(); LnaMachineCode(); LnaInterfaceMachineCode();
   HeadsetMachineCode();
   ConnPinsMachineCode(); DiagTimerLifecycle(); CoverLine(); FunctionConfigMachineCode();
   FirstOutputMachineCode(); InterleavedFirstOutputs();
-  CHECK(LockDepth==0 && LockMask==0 && FastMutexDepth==0);
+  CHECK(LockDepth==0 && LockMask==0 && InterfaceMutexDepth==0);
   CHECK(ConfigurationMutexDepth==0);
   CHECK(ConfigurationMutexAcquires>0);
   CHECK(SpinDepth==0);

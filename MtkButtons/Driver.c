@@ -4,6 +4,7 @@
 #include <vhf.h>
 #include "ButtonsCore.h"
 #include "HeadsetInterface.h"
+#include "PowerKeyInterface.h"
 #include "HeadsetRouteInterface.h"
 #include <MtkTypecAccessoryInterface.h>
 #include "../MtkGpio/HeadsetPinsInterface.h"
@@ -665,7 +666,7 @@ static VOID ButtonsPowerSample(BUTTONS_DEVICE *D, uint32_t Now, uint16_t TopStat
   }
 }
 
-static VOID ButtonsAckSnapshot(BUTTONS_DEVICE *D, uint32_t Now) {
+static MALI_RESULT ButtonsAckSnapshot(BUTTONS_DEVICE *D, uint32_t Now) {
   MALI_RESULT Result = MtkSpmPmicPrmAckKeyIrqSnapshot(&D->Snapshot);
   BOOLEAN Changed = (BOOLEAN)(Result != D->LastAckResult);
   D->LastAckResult = Result;
@@ -676,7 +677,7 @@ static VOID ButtonsAckSnapshot(BUTTONS_DEVICE *D, uint32_t Now) {
     D->EventsClean = (BOOLEAN)!D->LevelSinceCapture;
     ++D->Diag.SnapshotAcks;
     if (Changed) ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_ACK, Result); /* recovered */
-    return;
+    return Result;
   }
   D->EventsClean = FALSE;
   D->AckRetryAtMs = Now + BUTTONS_ACK_RETRY_MS;
@@ -685,7 +686,7 @@ static VOID ButtonsAckSnapshot(BUTTONS_DEVICE *D, uint32_t Now) {
        shared register alone. Power falls back to TOPSTATUS reads. */
     ++D->Diag.SnapshotAckBusy;
     if (Changed) ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_ACK, Result);
-    return;
+    return Result;
   }
   ++D->Diag.SnapshotAckFailures;
   ButtonsPmicFailure(D, MTK_BUTTONS_PMIC_ACK, Result);
@@ -695,6 +696,36 @@ static VOID ButtonsAckSnapshot(BUTTONS_DEVICE *D, uint32_t Now) {
     D->SnapshotPending = FALSE;
     RtlZeroMemory(&D->Snapshot, sizeof(D->Snapshot));
   }
+  return Result;
+}
+
+static MALI_RESULT ButtonsCapturePowerKey(BUTTONS_DEVICE *D, uint32_t Now) {
+  MTK_PMIC_KEY_IRQ_SNAPSHOT Snapshot = {0};
+  MALI_RESULT Result = MtkSpmPmicPrmReadKeyIrqSnapshot(D->LeaseToken, &Snapshot);
+  if (Result == MaliOk && Snapshot.Generation == 0) Result = MaliInvalid;
+  if (Result != MaliOk) {
+    BOOLEAN Changed = (BOOLEAN)(Result != D->LastSnapshotResult);
+    D->LastSnapshotResult = Result;
+    if (Result != MaliBusy && Result != MaliOffline)
+      ButtonsPmicFailure(D, MTK_BUTTONS_PMIC_SNAPSHOT, Result);
+    if (Changed) ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_SNAPSHOT, Result);
+    return Result;
+  }
+
+  BOOLEAN Trusted = D->EventsClean;
+  D->LastSnapshotResult = MaliOk;
+  D->Snapshot = Snapshot;
+  D->SnapshotPending = TRUE;
+  D->LevelSinceCapture = FALSE;
+  D->Diag.PmicLatest.Result = (uint32_t)Result;
+  D->Diag.PmicLatest.TopStatus = Snapshot.TopStatus;
+  D->Diag.PmicLatest.GroupStatus = Snapshot.GroupStatus;
+  D->Diag.PmicLatest.Generation = (uint32_t)Snapshot.Generation;
+  D->Diag.PmicLatest.Source = MTK_BUTTONS_PMIC_SOURCE_SNAPSHOT |
+                              (Trusted ? MTK_BUTTONS_PMIC_SOURCE_TRUSTED : 0U);
+  ButtonsPowerSample(D, Now, Snapshot.TopStatus,
+                     (uint8_t)(Snapshot.GroupStatus & MTK_BUTTON_POWER_EVENT_MASK), Trusted);
+  return MaliOk;
 }
 
 static VOID ButtonsSamplePmic(BUTTONS_DEVICE *D, uint32_t Now) {
@@ -751,36 +782,10 @@ static VOID ButtonsSamplePmic(BUTTONS_DEVICE *D, uint32_t Now) {
     if (D->SnapshotPending && ButtonsDue(Now, D->AckRetryAtMs)) {
       ButtonsAckSnapshot(D, Now);
     }
-    if (!D->SnapshotPending) {
-      MTK_PMIC_KEY_IRQ_SNAPSHOT Snapshot;
-      RtlZeroMemory(&Snapshot, sizeof(Snapshot));
-      Result = MtkSpmPmicPrmReadKeyIrqSnapshot(D->LeaseToken, &Snapshot);
-      if (Result == MaliOk && Snapshot.Generation == 0) Result = MaliInvalid;
-      if (Result == MaliOk) {
-        BOOLEAN Trusted = D->EventsClean;
-        D->LastSnapshotResult = MaliOk;
-        D->Snapshot = Snapshot;
-        D->SnapshotPending = TRUE;
-        D->LevelSinceCapture = FALSE;
-        D->Diag.PmicLatest.Result = (uint32_t)Result;
-        D->Diag.PmicLatest.TopStatus = Snapshot.TopStatus;
-        D->Diag.PmicLatest.GroupStatus = Snapshot.GroupStatus;
-        D->Diag.PmicLatest.Generation = (uint32_t)Snapshot.Generation;
-        D->Diag.PmicLatest.Source = MTK_BUTTONS_PMIC_SOURCE_SNAPSHOT |
-                                    (Trusted ? MTK_BUTTONS_PMIC_SOURCE_TRUSTED : 0U);
-        ButtonsPowerSample(D, Now, Snapshot.TopStatus,
-                           (uint8_t)(Snapshot.GroupStatus & MTK_BUTTON_POWER_EVENT_MASK),
-                           Trusted);
-        /* The press is in the core queue: clear the captured status now. */
-        ButtonsAckSnapshot(D, Now);
-        return;
-      }
-      Changed = (BOOLEAN)(Result != D->LastSnapshotResult);
-      D->LastSnapshotResult = Result;
-      if (Result != MaliBusy && Result != MaliOffline) {
-        ButtonsPmicFailure(D, MTK_BUTTONS_PMIC_SNAPSHOT, Result);
-      }
-      if (Changed) ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_SNAPSHOT, Result);
+    if (!D->SnapshotPending && ButtonsCapturePowerKey(D, Now) == MaliOk) {
+      /* The press is in the core queue: clear the captured status now. */
+      (void)ButtonsAckSnapshot(D, Now);
+      return;
     }
     /* Status bits now also cover what the level read below sees. */
     D->EventsClean = FALSE;
@@ -809,6 +814,82 @@ static VOID ButtonsSamplePmic(BUTTONS_DEVICE *D, uint32_t Now) {
     ButtonsDiagFail(D, MtkButtonsStagePmicSample, STATUS_DEVICE_NOT_READY);
     ButtonsPmicEvent(D, MTK_BUTTONS_PMIC_LEVEL, Result);
   }
+}
+
+static NTSTATUS ButtonsPmicStatusToNtStatus(MALI_RESULT Result) {
+  switch (Result) {
+    case MaliOk: return STATUS_SUCCESS;
+    case MaliInvalid: return STATUS_DATA_ERROR;
+    case MaliUnsupported: return STATUS_NOT_SUPPORTED;
+    case MaliBusy: return STATUS_DEVICE_BUSY;
+    case MaliTimeout: return STATUS_IO_TIMEOUT;
+    case MaliOffline: return STATUS_DEVICE_NOT_READY;
+    case MaliFault:
+    default: return STATUS_IO_DEVICE_ERROR;
+  }
+}
+
+static NTSTATUS NTAPI ButtonsDrainCapturedPowerKey(PVOID Context) {
+  BUTTONS_DEVICE *D = (BUTTONS_DEVICE *)Context;
+  LONGLONG LockTimeout = 0;
+  NTSTATUS Status;
+  MALI_RESULT Result;
+  BOOLEAN QueueWork = FALSE;
+  uint32_t Now;
+
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if (D == NULL || D->Lock == NULL) return STATUS_INVALID_PARAMETER;
+  if (InterlockedCompareExchange(&D->Active, 0, 0) == 0)
+    return STATUS_DEVICE_NOT_READY;
+
+  /* The caller owns a PASSIVE_LEVEL source ISR. Never wait behind polling or
+     PnP work; the parent can resample and quarantine this source on BUSY. */
+  Status = WdfWaitLockAcquire(D->Lock, &LockTimeout);
+  if (Status == STATUS_TIMEOUT) return STATUS_DEVICE_BUSY;
+  if (!NT_SUCCESS(Status)) return Status;
+
+  Now = ButtonsNowMs();
+  if (!D->InD0 || InterlockedCompareExchange(&D->Active, 0, 0) == 0) {
+    Status = STATUS_DEVICE_NOT_READY;
+    goto Exit;
+  }
+  if (D->PmicMode != ButtonsPmicSnapshot || !D->LeaseHeld ||
+      D->LeaseToken == 0) {
+    Status = STATUS_DEVICE_NOT_READY;
+    goto Exit;
+  }
+
+  /* A prior snapshot may already have reached the key queue but be waiting
+     for its ACK. Clear only that owner's retained snapshot before taking one
+     new snapshot for this request. */
+  if (D->SnapshotPending) {
+    Result = ButtonsAckSnapshot(D, Now);
+    if (Result != MaliOk) {
+      QueueWork = (BOOLEAN)(D->Core.Count != 0 || D->Core.ResyncPending);
+      Status = ButtonsPmicStatusToNtStatus(Result);
+      goto Exit;
+    }
+  }
+
+  Result = ButtonsCapturePowerKey(D, Now);
+  if (Result != MaliOk) {
+    D->EventsClean = FALSE;
+    D->LevelSinceCapture = TRUE;
+    QueueWork = (BOOLEAN)(D->Core.Count != 0 || D->Core.ResyncPending);
+    Status = ButtonsPmicStatusToNtStatus(Result);
+    goto Exit;
+  }
+
+  /* The normal worker owns VHF/inbox delivery. This callback only publishes
+     the captured key transition and ACKs its exact lease snapshot. */
+  Result = ButtonsAckSnapshot(D, Now);
+  QueueWork = TRUE;
+  Status = ButtonsPmicStatusToNtStatus(Result);
+
+Exit:
+  WdfWaitLockRelease(D->Lock);
+  if (QueueWork) ButtonsQueueWork(D);
+  return Status;
 }
 
 static VOID ButtonsStormCheck(BUTTONS_DEVICE *D, uint32_t Now) {
@@ -1731,6 +1812,25 @@ static NTSTATUS NTAPI HeadsetReadMillivolts(PVOID Context, ULONGLONG Session,
   return Status;
 }
 
+static NTSTATUS ButtonsPowerKeyExpose(BUTTONS_DEVICE *D) {
+  static const GUID DeviceGuid = GUID_DEVINTERFACE_MTK_BUTTONS_POWER_KEY;
+  static const GUID QueryGuid = GUID_MTK_BUTTONS_POWER_KEY_QUERY_V1;
+  MTK_BUTTONS_POWER_KEY_INTERFACE Interface = {0};
+  WDF_QUERY_INTERFACE_CONFIG Config;
+  NTSTATUS Status;
+
+  Interface.Header.Size = sizeof(Interface);
+  Interface.Header.Version = MTK_BUTTONS_POWER_KEY_INTERFACE_VERSION;
+  Interface.Header.Context = D;
+  Interface.Header.InterfaceReference = HeadsetReference;
+  Interface.Header.InterfaceDereference = HeadsetDereference;
+  Interface.DrainCapturedPowerKey = ButtonsDrainCapturedPowerKey;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Config, (PINTERFACE)&Interface, &QueryGuid, NULL);
+  Status = WdfDeviceAddQueryInterface(D->Device, &Config);
+  if (!NT_SUCCESS(Status)) return Status;
+  return WdfDeviceCreateDeviceInterface(D->Device, &DeviceGuid, NULL);
+}
+
 static NTSTATUS HeadsetExpose(BUTTONS_DEVICE *D) {
   static const GUID DeviceGuid = MTK_HEADSET_KEYS_DEVICE_GUID;
   static const GUID QueryGuid = MTK_HEADSET_KEYS_QUERY_GUID;
@@ -1824,6 +1924,9 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   Attributes.ParentObject = Device;
   Status = WdfTimerCreate(&TimerConfig, &Attributes, &D->Timer);
   if (!NT_SUCCESS(Status)) return Status;
+
+  /* Keep the keypad available if a companion interface cannot be published. */
+  (void)ButtonsPowerKeyExpose(D);
 
   /* The physical keypad remains usable without the optional provider. */
   (void)HeadsetExpose(D);

@@ -565,6 +565,7 @@ elif args.test_name=='MtkGpio':
               'all four pull configurations through actual I/O and IRQ callbacks',
               'physical and interrupt pin range validation before writes',
               'mask/query/ACK/reconfigure and original pin restoration',
+              'GPIO188 quarantine query ABI, try-lock contention, framework unmask, asserted-line refusal, suspend retention and stale token denial',
               'bank interrupt lock calling rules for passive and DIRQL callbacks']
 elif args.test_name=='MtkButtons':
     coverage=['actual WDF DeviceAdd, PnP/D0 timer/work, KPD ISR/DPC and target removal callbacks from Driver.c with the production button core',
@@ -575,6 +576,7 @@ elif args.test_name=='MtkButtons':
               'read-only keypad mapping without programming or retry writes',
               'power key: one inbox write per press, none on release, by TOPSTATUS or captured PMIC events, sibling-pending acknowledgement fallback',
               'PMIC query/lease/snapshot/acknowledge Busy, Offline, Invalid and Fault paths, lease release and retry at D0 exit and release',
+              'power-key query interface, immediate contention refusal, acknowledged snapshots, sibling bit preservation and deferred key delivery',
               'inbox interface missing, several, open refused, write failure reopen and retry, age-out, query-remove cancel and complete',
               'interrupt coalescing, interrupt during PMIC read, storm disable with polling, hold limit and unreadable matrix',
               'D0 exit releases held keys with a short timeout and never fails; held keys ignored and undelivered releases resynchronized after D0 entry',

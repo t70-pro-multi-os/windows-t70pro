@@ -124,6 +124,7 @@ ULONG WdfStructureCount;
 WDF_STRUCT_INFO WdfStructures;
 
 static BUTTONS_DEVICE mDevice;
+static MTK_BUTTONS_POWER_KEY_INTERFACE PowerKey;
 static UCHAR mRegisterBytes[TEST_REG_BYTES];
 static CM_PARTIAL_RESOURCE_DESCRIPTOR mRawDescriptors[3];
 static CM_PARTIAL_RESOURCE_DESCRIPTOR mTranslatedDescriptors[3];
@@ -138,6 +139,8 @@ static KIRQL mIrql;
 static BOOLEAN mLockHeld, mWorkPending, mInterruptAlive, mTimerRunning;
 static BOOLEAN mKpdIgnoreWrites, mMapFailure, mInterruptNoHandle;
 static NTSTATUS mDeviceCreateStatus, mLockCreateStatus, mTargetCreateStatus;
+static NTSTATUS PowerKeyQueryStatus, PowerKeyPublishStatus;
+static ULONG PowerKeyPublications;
 static NTSTATUS mWorkCreateStatus, mTimerCreateStatus, mInterruptCreateStatus;
 static ULONG mMapCalls, mUnmapCalls, mInterruptCreates, mInterruptDisables, mDpcQueues;
 static ULONG mWorkEnqueues, mWorkFlushes, mTimerStarts, mTimerWaitStops;
@@ -271,7 +274,13 @@ static NTSTATUS TestLockCreate(PWDF_DRIVER_GLOBALS Globals,
 static NTSTATUS TestLockAcquire(PWDF_DRIVER_GLOBALS Globals, WDFWAITLOCK Lock,
                                 PLONGLONG Timeout) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Lock == TEST_LOCK && Timeout == NULL && mIrql == PASSIVE_LEVEL && !mLockHeld);
+  CHECK(Lock == TEST_LOCK && mIrql == PASSIVE_LEVEL);
+  if (Timeout != NULL) {
+    CHECK(*Timeout == 0);
+    if (mLockHeld) return STATUS_TIMEOUT;
+  } else {
+    CHECK(!mLockHeld);
+  }
   mLockHeld = TRUE;
   return STATUS_SUCCESS;
 }
@@ -849,9 +858,19 @@ static NTSTATUS NTAPI TestPortInterface(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target
 static NTSTATUS TestHeadsetQuery(PWDF_DRIVER_GLOBALS G, WDFDEVICE Device, PWDF_QUERY_INTERFACE_CONFIG Q) {
   static const GUID KeysGuid = MTK_HEADSET_KEYS_QUERY_GUID;
   static const GUID RouteGuid = MTK_HEADSET_ROUTE_QUERY_GUID;
+  static const GUID PowerKeyGuid = GUID_MTK_BUTTONS_POWER_KEY_QUERY_V1;
   UNREFERENCED_PARAMETER(G);
   CHECK(Device==TEST_DEVICE && Q && Q->Interface && Q->InterfaceType && !Q->ImportInterface);
   if (!Q || !Q->Interface || !Q->InterfaceType) return STATUS_INVALID_PARAMETER;
+  if (Q->InterfaceType->Data1==PowerKeyGuid.Data1) {
+    if (PowerKeyQueryStatus != STATUS_SUCCESS) return PowerKeyQueryStatus;
+    PowerKey = *(MTK_BUTTONS_POWER_KEY_INTERFACE *)Q->Interface;
+    CHECK(PowerKey.Header.Size==sizeof(PowerKey) &&
+          PowerKey.Header.Version==MTK_BUTTONS_POWER_KEY_INTERFACE_VERSION);
+    CHECK(PowerKey.Header.Context==&mDevice && PowerKey.DrainCapturedPowerKey &&
+          PowerKey.Header.InterfaceReference && PowerKey.Header.InterfaceDereference);
+    return STATUS_SUCCESS;
+  }
   if (Q->InterfaceType->Data1==KeysGuid.Data1) {
     if (HeadsetQueryStatus != STATUS_SUCCESS) return HeadsetQueryStatus;
     Headset = *(MTK_HEADSET_KEYS_INTERFACE *)Q->Interface;
@@ -873,8 +892,13 @@ static NTSTATUS TestHeadsetQuery(PWDF_DRIVER_GLOBALS G, WDFDEVICE Device, PWDF_Q
 static NTSTATUS TestHeadsetPublish(PWDF_DRIVER_GLOBALS G, WDFDEVICE Device, CONST GUID *Id, PCUNICODE_STRING Name) {
   static const GUID KeysGuid = MTK_HEADSET_KEYS_DEVICE_GUID;
   static const GUID RouteGuid = MTK_HEADSET_ROUTE_DEVICE_GUID;
+  static const GUID PowerKeyGuid = GUID_DEVINTERFACE_MTK_BUTTONS_POWER_KEY;
   UNREFERENCED_PARAMETER(G);
   CHECK(Device==TEST_DEVICE && Id && !Name);
+  if (Id && Id->Data1==PowerKeyGuid.Data1) {
+    ++PowerKeyPublications;
+    return PowerKeyPublishStatus;
+  }
   if (Id && Id->Data1==RouteGuid.Data1) {
     HeadsetRoutePublications++;
     return STATUS_SUCCESS;
@@ -964,6 +988,7 @@ static void SetResources(BOOLEAN WithInterrupt) {
 
 static void TestReset(void) {
   TestZeroMemory(&mDevice, sizeof(mDevice));
+  TestZeroMemory(&PowerKey, sizeof(PowerKey));
   TestZeroMemory(&HeadsetRoute, sizeof(HeadsetRoute));
   TestZeroMemory(mRegisterBytes, sizeof(mRegisterBytes));
   TestZeroMemory(&mInterruptConfig, sizeof(mInterruptConfig));
@@ -980,6 +1005,8 @@ static void TestReset(void) {
   mLockHeld = mWorkPending = mInterruptAlive = mTimerRunning = FALSE;
   mKpdIgnoreWrites = mMapFailure = mInterruptNoHandle = FALSE;
   mDeviceCreateStatus = mLockCreateStatus = mTargetCreateStatus = STATUS_SUCCESS;
+  PowerKeyQueryStatus = PowerKeyPublishStatus = STATUS_SUCCESS;
+  PowerKeyPublications = 0;
   mWorkCreateStatus = mTimerCreateStatus = mInterruptCreateStatus = STATUS_SUCCESS;
   mMapCalls = mUnmapCalls = mInterruptCreates = mInterruptDisables = mDpcQueues = 0;
   mWorkEnqueues = mWorkFlushes = mTimerStarts = mTimerWaitStops = 0;
@@ -1099,6 +1126,9 @@ static void TestDeviceAddAndFailures(void) {
   CHECK(mDevice.Device == TEST_DEVICE && mDevice.Lock == TEST_LOCK &&
         mDevice.Target == TEST_TARGET && mDevice.Work == TEST_WORK &&
         mDevice.Timer == TEST_TIMER && mDevice.Core.Signature != 0);
+  CHECK(PowerKeyPublications == 1 &&
+        PowerKey.Header.Version == MTK_BUTTONS_POWER_KEY_INTERFACE_VERSION &&
+        PowerKey.DrainCapturedPowerKey != NULL);
   CHECK(mPnpCallbacks.EvtDevicePrepareHardware == ButtonsPrepareHardware &&
         mPnpCallbacks.EvtDeviceReleaseHardware == ButtonsReleaseHardware &&
         mPnpCallbacks.EvtDeviceD0Entry == ButtonsD0Entry &&
@@ -1120,6 +1150,10 @@ static void TestDeviceAddAndFailures(void) {
   CHECK(CreateDevice() == STATUS_INSUFFICIENT_RESOURCES);
   TestReset(); mTimerCreateStatus = STATUS_INSUFFICIENT_RESOURCES;
   CHECK(CreateDevice() == STATUS_INSUFFICIENT_RESOURCES);
+  TestReset(); PowerKeyQueryStatus = STATUS_INSUFFICIENT_RESOURCES;
+  CHECK(CreateDevice() == STATUS_SUCCESS && PowerKeyPublications == 0);
+  TestReset(); PowerKeyPublishStatus = STATUS_INSUFFICIENT_RESOURCES;
+  CHECK(CreateDevice() == STATUS_SUCCESS && PowerKeyPublications == 1);
 }
 
 static void ExpectPrepareRejected(ULONG Line) {
@@ -1901,6 +1935,87 @@ static void TestPowerSnapshotPaths(void) {
   Release();
 }
 
+static void TestPowerKeyDrainInterface(void) {
+  ULONG Reads, Acks, Enqueues, Writes, Reports;
+  NTSTATUS Status;
+
+  /* Active lease: capture/ACK stays in the owner; normal delivery is queued. */
+  Start(FALSE, MaliOk);
+  CHECK(PowerKeyPublications == 1 && PowerKey.DrainCapturedPowerKey != NULL &&
+        mDevice.InD0 && mDevice.LeaseHeld);
+  Reads = mSnapshotReads; Acks = mAcks; Enqueues = mWorkEnqueues;
+  mIrql = DISPATCH_LEVEL;
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  mIrql = PASSIVE_LEVEL;
+  CHECK(Status == STATUS_INVALID_DEVICE_STATE && mSnapshotReads == Reads &&
+        mAcks == Acks && mWorkEnqueues == Enqueues);
+  Writes = mWrites; Reports = mPowerReports;
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  CHECK(Status == STATUS_SUCCESS && mSnapshotReads == Reads + 1U &&
+        mAcks == Acks + 1U && mGroupStatus == 0 && !mDevice.SnapshotPending);
+  CHECK(mDevice.Core.PowerTaps == 1 && mWrites == Writes &&
+        mPowerReports == Reports && mWorkPending &&
+        mWorkEnqueues == Enqueues + 1U && !mLockHeld);
+  RunPendingWork();
+  CHECK(mPowerReports == Reports + 1U && !mWorkPending && !mLockHeld);
+  ExitD0();
+  Release();
+
+  /* Inactive D0 state refuses before touching the retained PMIC client. */
+  Start(FALSE, MaliOk);
+  ExitD0();
+  Reads = mSnapshotReads; Acks = mAcks; Enqueues = mWorkEnqueues;
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  CHECK(Status == STATUS_DEVICE_NOT_READY && mSnapshotReads == Reads &&
+        mAcks == Acks && mWorkEnqueues == Enqueues && !mWorkPending);
+  Release();
+
+  /* Active device without the existing key lease refuses without sampling. */
+  TestReset();
+  mQueryStatus = MaliOk;
+  mAcquireStatus = MaliOffline;
+  SetResources(FALSE);
+  CHECK(CreateDevice() == STATUS_SUCCESS && Prepare() == STATUS_SUCCESS);
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mDevice.Active && mDevice.InD0 && !mDevice.LeaseHeld &&
+        mDevice.PmicMode == ButtonsPmicSnapshot);
+  Reads = mSnapshotReads; Acks = mAcks; Enqueues = mWorkEnqueues;
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  CHECK(Status == STATUS_DEVICE_NOT_READY && mSnapshotReads == Reads &&
+        mAcks == Acks && mWorkEnqueues == Enqueues && !mWorkPending);
+  ExitD0();
+  Release();
+
+  /* A zero-timeout wait-lock attempt reports busy and makes no PMIC calls. */
+  Start(FALSE, MaliOk);
+  Reads = mSnapshotReads; Acks = mAcks; Enqueues = mWorkEnqueues;
+  mLockHeld = TRUE;
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  CHECK(Status == STATUS_DEVICE_BUSY && mLockHeld &&
+        mSnapshotReads == Reads && mAcks == Acks &&
+        mWorkEnqueues == Enqueues && !mWorkPending);
+  mLockHeld = FALSE;
+  ExitD0();
+  Release();
+
+  /* A sibling status makes ACK busy; the owner's retry clears only its bits. */
+  Start(FALSE, MaliOk);
+  mGroupStatus = (uint16_t)(0x0002U | MTK_BUTTON_POWER_EVENT_PRESSED);
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  CHECK(Status == STATUS_DEVICE_BUSY && mDevice.SnapshotPending &&
+        mClientSnapshotValid &&
+        mGroupStatus == (uint16_t)(0x0002U | MTK_BUTTON_POWER_EVENT_PRESSED));
+  mGroupStatus &= (uint16_t)~0x0002U; /* sibling owner handled its cause */
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  CHECK(Status == STATUS_SUCCESS && !mDevice.SnapshotPending &&
+        !mClientSnapshotValid && mGroupStatus == 0);
+  RunPendingWork();
+  ExitD0();
+  Release();
+}
+
 static void TestTargetLifecycle(void) {
   uint32_t Queries;
   /* Interface missing at start: queries are throttled, presses wait. */
@@ -2427,6 +2542,7 @@ int TestMain(void) {
   TestHeadsetMeasurement();
   TestPowerLevelOneWritePerPress();
   TestPowerSnapshotPaths();
+  TestPowerKeyDrainInterface();
   TestTargetLifecycle();
   TestTargetRemoval();
   TestKeypadRace();

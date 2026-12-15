@@ -7,6 +7,7 @@
 #include "GpsLnaInterface.h"
 #include "HeadsetPinsInterface.h"
 #include "ConnPinsInterface.h"
+#include "PmicGateInterface.h"
 #include <initguid.h>
 #include "OutputReadyInterface.h"
 DRIVER_INITIALIZE DriverEntry;
@@ -110,7 +111,7 @@ typedef struct {
   volatile LONG PowerTransition,ActiveDirql;
   BOOLEAN SeenStart,ReleaseFaulted;
   MG_INTERFACE_CONTEXT *Interfaces;
-  ULONGLONG LnaToken[2],ConnPinsToken,HeadsetToken;
+  ULONGLONG LnaToken[2],ConnPinsToken,HeadsetToken,PmicGateToken;
   /* GpioClx writes the first output level before ConnectIoPins. Keep it
    * per physical pin until connect (0 absent, 1 low, 2 high). */
   CHAR InitialOutput[MG_PINS];
@@ -124,13 +125,16 @@ EVT_WDF_TIMER MgDiagTimer;
 struct MG_INTERFACE_CONTEXT {
   WDFDEVICE Device;
   MG_DEVICE *Controller;
-  FAST_MUTEX Gate;
+  KMUTEX Gate;
   KSPIN_LOCK ReferenceLock;
   ULONGLONG NextToken;
   ULONG References;
   BOOLEAN SurpriseRemoved;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MG_INTERFACE_CONTEXT,MgGetInterfaceContext)
+static VOID MgAcquireInterfaceLock(MG_INTERFACE_CONTEXT *Q) {
+  (void)KeWaitForSingleObject(&Q->Gate,Executive,KernelMode,FALSE,NULL);
+}
 static VOID MgAcquireConfigurationLock(MG_DEVICE *D) {
   (void)KeWaitForSingleObject(&D->ConfigurationLock,Executive,KernelMode,FALSE,NULL);
 }
@@ -176,9 +180,9 @@ static NTSTATUS MgLnaOperation(PVOID Context,ULONG Pin,ULONGLONG *Token,
     if (Pin!=MTK_GPS_LNA_L1_PIN && Pin!=MTK_GPS_LNA_L5_PIN) return STATUS_INVALID_PARAMETER;
     Index=Pin-MTK_GPS_LNA_L1_PIN;
   } else if (!*Token || (Operation==1 && (unsigned)State>MtkGpsLnaOn)) return STATUS_INVALID_PARAMETER;
-  ExAcquireFastMutex(&Q->Gate); D=Q->Controller;
+  MgAcquireInterfaceLock(Q); D=Q->Controller;
   if (Q->SurpriseRemoved || !D) {
-    ExReleaseFastMutex(&Q->Gate); return Q->SurpriseRemoved?STATUS_DEVICE_REMOVED:STATUS_DEVICE_NOT_READY;
+    (void)KeReleaseMutex(&Q->Gate,FALSE); return Q->SurpriseRemoved?STATUS_DEVICE_REMOVED:STATUS_DEVICE_NOT_READY;
   }
   MgAcquireConfigurationLock(D);
   if (!D->SeenStart || D->Core.Suspended || D->PowerTransition || !D->Registers[0] || !D->Registers[1]) {
@@ -208,7 +212,7 @@ static NTSTATUS MgLnaOperation(PVOID Context,ULONG Pin,ULONGLONG *Token,
     }
   }
 Done:
-  MgReleaseConfigurationLock(D); ExReleaseFastMutex(&Q->Gate);
+  MgReleaseConfigurationLock(D); (void)KeReleaseMutex(&Q->Gate,FALSE);
   if (DropReference) MgInterfaceDereference(Q);
   return S;
 }
@@ -227,10 +231,10 @@ static NTSTATUS MgHeadsetRoute(PVOID Context,PULONGLONG Token,unsigned Operation
   if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
   if (!Q || !Token || (Operation && !*Token)) return STATUS_INVALID_PARAMETER;
   if (!Operation) *Token=0;
-  ExAcquireFastMutex(&Q->Gate);
+  MgAcquireInterfaceLock(Q);
   MG_DEVICE *D=Q->Controller;
   if (Q->SurpriseRemoved || !D) {
-    ExReleaseFastMutex(&Q->Gate);
+    (void)KeReleaseMutex(&Q->Gate,FALSE);
     return Q->SurpriseRemoved?STATUS_DEVICE_REMOVED:STATUS_DEVICE_NOT_READY;
   }
   MgAcquireConfigurationLock(D);
@@ -256,7 +260,7 @@ static NTSTATUS MgHeadsetRoute(PVOID Context,PULONGLONG Token,unsigned Operation
     GPIO_CLX_ReleaseInterruptLock(D,1);
   }
   MgReleaseConfigurationLock(D);
-  ExReleaseFastMutex(&Q->Gate);
+  (void)KeReleaseMutex(&Q->Gate,FALSE);
   return Status;
 }
 static NTSTATUS MgHeadsetAcquire(PVOID Context,PULONGLONG Token) {
@@ -282,11 +286,11 @@ static NTSTATUS MgConnOperation(PVOID Context,MG_CONN_OPERATION Operation,PULONG
   if (Operation==ConnAcquire) *Token=0;
   else if (!*Token || (Operation==ConnRead && !Value)) return STATUS_INVALID_PARAMETER;
 
-  ExAcquireFastMutex(&Q->Gate);
+  MgAcquireInterfaceLock(Q);
   MG_DEVICE *D=Q->Controller;
   if (Q->SurpriseRemoved || !D) {
     Status=Q->SurpriseRemoved?STATUS_DEVICE_REMOVED:STATUS_DEVICE_NOT_READY;
-    ExReleaseFastMutex(&Q->Gate);
+    (void)KeReleaseMutex(&Q->Gate,FALSE);
     return Status;
   }
   MgAcquireConfigurationLock(D);
@@ -320,7 +324,7 @@ static NTSTATUS MgConnOperation(PVOID Context,MG_CONN_OPERATION Operation,PULONG
     }
   }
   MgReleaseConfigurationLock(D);
-  ExReleaseFastMutex(&Q->Gate);
+  (void)KeReleaseMutex(&Q->Gate,FALSE);
   if (DropReference) MgInterfaceDereference(Q);
   return Status;
 }
@@ -337,6 +341,53 @@ static NTSTATUS MgConnWrite(PVOID Context,ULONGLONG Token,MTK_CONN_PIN_SPACE Spa
 }
 static NTSTATUS MgConnRelease(PVOID Context,ULONGLONG Token) {
   return MgConnOperation(Context,ConnRelease,&Token,0,0,NULL);
+}
+static NTSTATUS MgPmicGateOperation(PVOID Context,BOOLEAN Acquire,PULONGLONG Token) {
+  MG_INTERFACE_CONTEXT *Q=Context;
+  LARGE_INTEGER NoWait={0};
+  MG_DEVICE *D;
+  NTSTATUS Status;
+  if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if (!Q || !Token || (!Acquire && !*Token)) return STATUS_INVALID_PARAMETER;
+  if (Acquire) *Token=0;
+  /* GPIO_CLX_AcquireInterruptLock needs PASSIVE_LEVEL. Both mutexes
+   * retain it, and a passive consumer ISR cannot wait for teardown. */
+  Status=KeWaitForSingleObject(&Q->Gate,Executive,KernelMode,FALSE,&NoWait);
+  if (Status!=STATUS_SUCCESS) return Status==STATUS_TIMEOUT?STATUS_DEVICE_BUSY:Status;
+  D=Q->Controller;
+  if (Q->SurpriseRemoved || !D) {
+    Status=Q->SurpriseRemoved?STATUS_DEVICE_REMOVED:STATUS_DEVICE_NOT_READY;
+    (void)KeReleaseMutex(&Q->Gate,FALSE);
+    return Status;
+  }
+  Status=KeWaitForSingleObject(&D->ConfigurationLock,Executive,KernelMode,FALSE,&NoWait);
+  if (Status!=STATUS_SUCCESS) {
+    (void)KeReleaseMutex(&Q->Gate,FALSE);
+    return Status==STATUS_TIMEOUT?STATUS_DEVICE_BUSY:Status;
+  }
+  if (!D->SeenStart || D->PowerTransition || !D->Core.Active ||
+      !D->Core.PmicInterrupt.Saved) Status=STATUS_DEVICE_NOT_READY;
+  else if (Acquire && D->PmicGateToken) Status=STATUS_DEVICE_BUSY;
+  else if (Acquire && Q->NextToken==MAXULONGLONG) Status=STATUS_INSUFFICIENT_RESOURCES;
+  else if (!Acquire && D->PmicGateToken!=*Token) Status=STATUS_INVALID_PARAMETER;
+  else {
+    GPIO_CLX_AcquireInterruptLock(D,MG_PMIC_IRQ_BANK);
+    Status=Convert(MgPmicQuarantine(&D->Core,Acquire));
+    GPIO_CLX_ReleaseInterruptLock(D,MG_PMIC_IRQ_BANK);
+    if (NT_SUCCESS(Status)) {
+      if (Acquire) *Token=D->PmicGateToken=++Q->NextToken;
+      else D->PmicGateToken=0;
+    }
+  }
+  MgReleaseConfigurationLock(D);
+  (void)KeReleaseMutex(&Q->Gate,FALSE);
+  return Status;
+}
+static NTSTATUS NTAPI MgPmicGateAcquire(PVOID Context,PULONGLONG Token) {
+  return MgPmicGateOperation(Context,TRUE,Token);
+}
+static NTSTATUS NTAPI MgPmicGateRelease(PVOID Context,ULONGLONG Token) {
+  return MgPmicGateOperation(Context,FALSE,&Token);
 }
 static MG_STATUS RegisterRead(void *Context,unsigned Space,unsigned Offset,uint32_t *Value) {
   MG_DEVICE *D=Context;
@@ -545,15 +596,15 @@ VOID MgPnpStateChange(WDFDEVICE Device,PCWDF_DEVICE_PNP_NOTIFICATION_DATA Data) 
   if (!Data || Data->Type!=StateNotificationEnterState) return;
   Q=MgGetInterfaceContext(Device);
   if (!Q) return;
-  ExAcquireFastMutex(&Q->Gate); Q->SurpriseRemoved=TRUE; D=Q->Controller;
+  MgAcquireInterfaceLock(Q); Q->SurpriseRemoved=TRUE; D=Q->Controller;
   if (D) {
     MgAcquireConfigurationLock(D); BeginTransition(D);
-    D->Core.Active=0; D->SeenStart=FALSE;
+    D->Core.Active=0; D->SeenStart=FALSE; D->PmicGateToken=0;
     for (I=0;I<2;I++) if (D->LnaToken[I]) { D->LnaToken[I]=0; Drop++; }
     if (D->ConnPinsToken) { D->ConnPinsToken=0; Drop++; }
     MgReleaseConfigurationLock(D);
   }
-  ExReleaseFastMutex(&Q->Gate);
+  (void)KeReleaseMutex(&Q->Gate,FALSE);
   /* The hardware no longer exists. Do not attempt a pin restore or any MMIO. */
   while (Drop) { Drop--; MgInterfaceDereference(Q); }
 }
@@ -600,10 +651,10 @@ NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST 
   {
     NTSTATUS S=Convert(MgInitialize(&D->Core,&Io));
     if (NT_SUCCESS(S)) {
-      ExAcquireFastMutex(&D->Interfaces->Gate);
+      MgAcquireInterfaceLock(D->Interfaces);
       D->LnaToken[0]=D->LnaToken[1]=0;
-      D->HeadsetToken=D->ConnPinsToken=0; D->Interfaces->Controller=D;
-      ExReleaseFastMutex(&D->Interfaces->Gate);
+      D->HeadsetToken=D->ConnPinsToken=D->PmicGateToken=0; D->Interfaces->Controller=D;
+      (void)KeReleaseMutex(&D->Interfaces->Gate,FALSE);
     }
     return S;
   }
@@ -625,7 +676,7 @@ NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
   UNREFERENCED_PARAMETER(Device);
   if (!D || !D->Interfaces) return STATUS_INVALID_PARAMETER;
   MgDiagDisarm(D);
-  Q=D->Interfaces; ExAcquireFastMutex(&Q->Gate);
+  Q=D->Interfaces; MgAcquireInterfaceLock(Q);
   MgAcquireConfigurationLock(D); BeginTransition(D);
   /* GpioClx calls CLIENT_ReleaseController after hardware becomes inaccessible.
    * Pin/IRQ restoration belongs in CLIENT_StopController while D0 is valid.
@@ -633,14 +684,14 @@ NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
    * Preserve the complete core journal and block resource reuse if ownership
    * was unresolved; retaining an old mapping cannot extend powered access. */
   if (!Q->SurpriseRemoved && HasOwnedState(D)) D->ReleaseFaulted=TRUE;
-  D->Core.Active=0; D->SeenStart=FALSE; Q->Controller=NULL;
+  D->Core.Active=0; D->SeenStart=FALSE; D->PmicGateToken=0; Q->Controller=NULL;
   for (I=0;I<2;I++) if (D->LnaToken[I]) {
     D->LnaToken[I]=0; Drop++;
   }
   if (D->ConnPinsToken) { D->ConnPinsToken=0; Drop++; }
   Unmap(D);
   S=D->ReleaseFaulted?STATUS_IO_DEVICE_ERROR:STATUS_SUCCESS;
-  MgReleaseConfigurationLock(D); ExReleaseFastMutex(&Q->Gate);
+  MgReleaseConfigurationLock(D); (void)KeReleaseMutex(&Q->Gate,FALSE);
   /* Revoke only the detached lease references. Saved pin state remains above,
    * and a retained query-interface reference continues to protect its object. */
   while (Drop) { Drop--; MgInterfaceDereference(Q); }
@@ -721,7 +772,10 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
     if (!D->Core.Suspended && D->Core.Active) EndTransition(D);
   } else {
     S=Convert(MgStop(&D->Core));
-    if (NT_SUCCESS(S)) D->SeenStart=FALSE;
+    if (NT_SUCCESS(S)) {
+      D->SeenStart=FALSE;
+      D->PmicGateToken=0;
+    }
   }
   MgReleaseConfigurationLock(D);
   return S;
@@ -789,6 +843,7 @@ NTSTATUS MgInterruptDisable(PVOID Context,PGPIO_DISABLE_INTERRUPT_PARAMETERS P) 
   }
   GPIO_CLX_AcquireInterruptLock(D,P->BankId);
   S=Convert(MgDisableInterrupt(&D->Core,N));
+  if (N==MG_PMIC_IRQ_PIN && NT_SUCCESS(S)) D->PmicGateToken=0;
   GPIO_CLX_ReleaseInterruptLock(D,P->BankId);
   MgReleaseConfigurationLock(D); return S;
 }
@@ -1009,7 +1064,7 @@ NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_OBJECT_ATTRIBUTES A; WDFDEVICE Device; NTSTATUS S;
   MG_INTERFACE_CONTEXT *Q; MTK_GPS_LNA_INTERFACE Interface={0}; WDF_QUERY_INTERFACE_CONFIG Query;
   MTK_HEADSET_PINS_INTERFACE Headset={0};
-  MTK_CONN_PINS_INTERFACE ConnPins={0}; ULONG I;
+  MTK_CONN_PINS_INTERFACE ConnPins={0}; MTK_PMIC_IRQ_GATE_INTERFACE PmicGate={0}; ULONG I;
   S=GPIO_CLX_ProcessAddDevicePreDeviceCreate(Driver,Init,&A); if (!NT_SUCCESS(S)) return S;
   for (I=0;I<RTL_NUMBER_OF(MgSurpriseRemovalStates);I++) {
     S=WdfDeviceInitRegisterPnpStateChangeCallback(Init,MgSurpriseRemovalStates[I],
@@ -1019,7 +1074,7 @@ NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return S;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,MG_INTERFACE_CONTEXT);
   S=WdfObjectAllocateContext(Device,&A,(PVOID *)&Q); if (!NT_SUCCESS(S)) return S;
-  Q->Device=Device; ExInitializeFastMutex(&Q->Gate); KeInitializeSpinLock(&Q->ReferenceLock);
+  Q->Device=Device; KeInitializeMutex(&Q->Gate,0); KeInitializeSpinLock(&Q->ReferenceLock);
   S=GPIO_CLX_ProcessAddDevicePostDeviceCreate(Driver,Device); if (!NT_SUCCESS(S)) return S;
   Interface.Header.Size=sizeof(Interface); Interface.Header.Version=MTK_GPS_LNA_INTERFACE_VERSION;
   Interface.Header.Context=Q; Interface.Header.InterfaceReference=MgInterfaceReference;
@@ -1043,6 +1098,12 @@ NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return S;
   S=WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_HEADSET_PINS,NULL);
   if (!NT_SUCCESS(S)) return S;
+  PmicGate.Header=Interface.Header;
+  PmicGate.Header.Size=sizeof(PmicGate); PmicGate.Header.Version=1;
+  PmicGate.Acquire=MgPmicGateAcquire; PmicGate.Release=MgPmicGateRelease;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Query,(PINTERFACE)&PmicGate,&GUID_MTK_PMIC_IRQ_GATE_INTERFACE_V1,NULL);
+  if (NT_SUCCESS(WdfDeviceAddQueryInterface(Device,&Query)))
+    (void)WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_PMIC_IRQ_GATE,NULL);
   /* In DeviceAdd, WDF enables the marker on PnP start and disables it on stop. */
   return WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_GPIO_OUTPUT_READY,NULL);
 }
