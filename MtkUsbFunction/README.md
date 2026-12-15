@@ -17,8 +17,9 @@ serializes the SOFTCONN write with lease revocation.
 EP0 status and IN transfers retire on the core's bus events. The bulk
 queues use the USBFN transfer MDL and move at most one packet per pipe per
 pump. Cancel retires an active control transfer with a STALL where safe.
-Without an endpoint abort operation, cancel of an active bulk request
-disconnects the session before its storage can be reused. Bulk
+Bulk and interrupt cancellation drain the affected FIFO and interrupt
+receipt while preserving the link and data toggle. If the FIFO cannot be
+verified idle, the client disconnects before reusing transfer storage.
 SET/GET_PIPE_STATE uses the backend's persistent halt and DATA0 reset.
 EP2 (0x82) sends one notification packet per request, up to the
 descriptor's 1–64 byte limit. The host sets the poll rate with the

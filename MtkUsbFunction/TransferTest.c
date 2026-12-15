@@ -20,7 +20,11 @@ static UCHAR LastAddress;
 static BOOLEAN LastIn;
 static NTSTATUS CompletedStatus, Unmark;
 static SIZE_T CompletedBytes;
-static MTK_MUSB_FUNCTION_RESULT ReadStatus;
+static MTK_MUSB_FUNCTION_RESULT ReadStatus, AbortStatus;
+static ULONG Aborts;
+static UCHAR AbortedAddress;
+static ULONGLONG AbortedToken;
+static BOOLEAN AbortedUnderLock;
 static UCHAR Buffer[512];
 
 typedef enum {
@@ -132,6 +136,14 @@ static MTK_MUSB_FUNCTION_RESULT ProbeDisconnect(MTK_MUSB_FUNCTION *Core)
   ++Disconnected;
   return Stop ? MtkMusbFunctionIoError : MtkMusbFunctionOk;
 }
+static MTK_MUSB_FUNCTION_RESULT ProbeAbort(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address)
+{
+  ++Aborts;
+  AbortedAddress = Address;
+  AbortedToken = Token;
+  AbortedUnderLock = Core == &Device.Core && LockDepth == 1;
+  return AbortStatus;
+}
 static MTK_MUSB_FUNCTION_RESULT ProbeStall(MTK_MUSB_FUNCTION *Core, uint64_t Token)
 {
   UNREFERENCED_PARAMETER(Core);
@@ -230,6 +242,7 @@ static MTK_MUSB_FUNCTION_RESULT ProbeOut(MTK_MUSB_FUNCTION *Core, uint64_t Token
 #define UfxEndpointNotifySetup ProbeSetup
 #define MtkMusbFunctionService ProbeService
 #define MtkMusbFunctionDisconnect ProbeDisconnect
+#define MtkMusbFunctionAbortEndpoint ProbeAbort
 #define MtkMusbFunctionConnect ProbeConnect
 #define MtkMusbFunctionStallControl ProbeStall
 #define MtkMusbFunctionAcceptControlOut ProbeArmOut
@@ -331,7 +344,7 @@ static ULONG TestInterruptIn(void)
   Submit(FnInterruptIn, IOCTL_INTERNAL_USBFN_TRANSFER_IN, 8, FALSE);
   FnCancel((WDFREQUEST)1);
   CHECK(Completed == Before+2 && CompletedStatus == STATUS_CANCELLED && Device.Connected);
-  CHECK(Disconnected == Disconnects && InterruptWrites == 1);
+  CHECK(Disconnected == Disconnects && InterruptWrites == 1 && !Aborts);
   Submit(FnInterruptIn, IOCTL_INTERNAL_USBFN_TRANSFER_IN, 0, TRUE);
   FnPump(&Device);
   CHECK(InterruptWrites == 2 && !InterruptLength && Completed == Before+2);
@@ -362,8 +375,72 @@ static ULONG TestInterruptIn(void)
   FnPump(&Device);
   CHECK(Device.Pipe[FnInterruptIn].Transfer.Waiting);
   FnCancel((WDFREQUEST)1);
-  CHECK(Completed == Before+6 && CompletedStatus == STATUS_CANCELLED &&
-        !Device.Connected && Device.Blocked && Disconnected == Disconnects+1 && Kicks == 1);
+  CHECK(Completed == Before+6 && CompletedStatus == STATUS_CANCELLED && !CompletedBytes &&
+        Device.Connected && !Device.Blocked && Disconnected == Disconnects && Kicks == 1);
+  CHECK(Aborts == 1 && AbortedAddress == MTK_MUSB_FUNCTION_INTERRUPT_IN &&
+        AbortedToken == 2 && AbortedUnderLock);
+  return 0;
+}
+
+static ULONG TestBulkCancellation(void)
+{
+  const ULONG Before = Completed, Disconnects = Disconnected, AbortsBefore = Aborts;
+  RtlZeroMemory(&Device, sizeof(Device));
+  Device.Peer.Ready = ProbeReady;
+  Device.Lease.Token = 7;
+  Device.BusToken = 1;
+  Device.Online = Device.Attached = Device.Connected = Device.Clean = Device.Configured = TRUE;
+  Device.Speed = MtkMusbFunctionHighSpeed;
+  Device.SetupToken = 13;
+  Device.SetupVisible = TRUE;
+  Device.Pipe[FnBulkIn].Packet = Device.Pipe[FnBulkOut].Packet = 512;
+  Device.Pipe[FnInterruptIn].Packet = Device.InterruptPacket = InterruptPacket = 28;
+  Queue.Device = &Device;
+  Queue.Index = FnBulkOut;
+  ReadStatus = MtkMusbFunctionBusy;
+  Submit(FnBulkOut, IOCTL_INTERNAL_USBFN_TRANSFER_OUT, 512, FALSE);
+  Submit(FnBulkIn, IOCTL_INTERNAL_USBFN_TRANSFER_IN, 32, FALSE);
+  Submit(FnInterruptIn, IOCTL_INTERNAL_USBFN_TRANSFER_IN, 8, FALSE);
+  FnPump(&Device);
+  CHECK(Device.Pipe[FnBulkIn].Transfer.Waiting && Device.Pipe[FnInterruptIn].Transfer.Waiting);
+  FnCancel((WDFREQUEST)1);
+  CHECK(Completed == Before+1 && CompletedStatus == STATUS_CANCELLED && !CompletedBytes &&
+        !Device.Pipe[FnBulkOut].Transfer.Request && !Device.Blocked && Device.Connected && Device.Configured);
+  CHECK(Aborts == AbortsBefore+1 && AbortedAddress == MTK_MUSB_FUNCTION_BULK_OUT &&
+        AbortedToken == 1 && AbortedUnderLock && Device.SetupVisible && Device.SetupToken == 13);
+  CHECK(Device.Pipe[FnBulkIn].Transfer.Waiting && Device.Pipe[FnInterruptIn].Transfer.Waiting);
+
+  Queue.Index = FnBulkIn;
+  FnCancel((WDFREQUEST)1);
+  CHECK(Completed == Before+2 && CompletedStatus == STATUS_CANCELLED && !Device.Pipe[FnBulkIn].Transfer.Request);
+  CHECK(Aborts == AbortsBefore+2 && AbortedAddress == MTK_MUSB_FUNCTION_BULK_IN &&
+        AbortedToken == 1 && AbortedUnderLock && Device.SetupVisible && Device.Connected);
+  CHECK(Device.Pipe[FnInterruptIn].Transfer.Waiting && Disconnected == Disconnects);
+  Submit(FnBulkIn, IOCTL_INTERNAL_USBFN_TRANSFER_IN, 64, FALSE);
+  Inject(MtkMusbFunctionEventBulkIn | MtkMusbFunctionEventInterruptIn, 0, 0);
+  CHECK(Completed == Before+3 && CompletedStatus == STATUS_SUCCESS && CompletedBytes == 8);
+  CHECK(Device.Pipe[FnBulkIn].Transfer.Waiting && !Device.Pipe[FnInterruptIn].Transfer.Request);
+  Inject(MtkMusbFunctionEventBulkIn, 0, 0);
+  CHECK(Completed == Before+4 && CompletedStatus == STATUS_SUCCESS && CompletedBytes == 64);
+
+  Queue.Index = FnBulkOut;
+  ReadStatus = MtkMusbFunctionOk;
+  Submit(FnBulkOut, IOCTL_INTERNAL_USBFN_TRANSFER_OUT, 512, FALSE);
+  FnPump(&Device);
+  CHECK(Completed == Before+5 && CompletedStatus == STATUS_SUCCESS && CompletedBytes == 17);
+
+  /* A bus reset is serviced by the worker; an actual MMIO failure uses
+   * the existing fail-closed disconnect. */
+  AbortStatus = MtkMusbFunctionBusy;
+  Submit(FnBulkOut, IOCTL_INTERNAL_USBFN_TRANSFER_OUT, 512, FALSE);
+  FnCancel((WDFREQUEST)1);
+  CHECK(Completed == Before+6 && Device.Connected && !Device.Blocked && Disconnected == Disconnects);
+  AbortStatus = MtkMusbFunctionIoError;
+  Submit(FnBulkOut, IOCTL_INTERNAL_USBFN_TRANSFER_OUT, 512, FALSE);
+  FnCancel((WDFREQUEST)1);
+  CHECK(Completed == Before+7 && CompletedStatus == STATUS_CANCELLED && !Device.Connected &&
+        Device.Blocked && Disconnected == Disconnects+1);
+  AbortStatus = MtkMusbFunctionOk;
   return 0;
 }
 
@@ -544,5 +621,7 @@ ULONG TestMain(void)
   FnPump(&Device);
   CHECK(Device.Blocked && !Device.Connected && !Device.Attached && !Device.Clean && Disconnected == 1);
   ULONG Result = TestInterruptIn();
+  if (Result) return Result;
+  Result = TestBulkCancellation();
   return Result ? Result : TestHostConnect();
 }

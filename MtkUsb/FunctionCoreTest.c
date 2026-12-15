@@ -23,7 +23,9 @@ typedef struct {
   unsigned Reads, Writes, Pullups, AddressWrites, PayloadReads;
   uint16_t LastEp0, LastTx, LastRx, TxInjectOnWrite, RxInjectOnWrite;
   uint8_t ResetWhileReadingTx;
-  bool FailPullupAfterWrite;
+  unsigned TxFlushes[3], RxFlushes;
+  uint16_t TxEnabledAtFlush, RxEnabledAtFlush;
+  bool FailPullupAfterWrite, StuckTxFlush;
 } MOCK;
 
 typedef struct {
@@ -146,6 +148,7 @@ Write16(void *Context, uint32_t Offset, uint16_t Value)
     }
     *Csr = (uint16_t)((*Csr & ~0x0020U) | (Value & 0x002a));
   } else if (Offset == TxCsr) {
+    uint16_t Before = *Csr;
     Hw->LastTx = Value;
     Hw->LastTxEndpoint = Endpoint;
     *Csr |= Hw->TxInjectOnWrite;
@@ -153,8 +156,13 @@ Write16(void *Context, uint32_t Offset, uint16_t Value)
     *Csr = (uint16_t)((*Csr & Value & 0x00a6) | (Value & 0x2011));
     if (Value & 0x0040) Hw->TxToggle[Endpoint] = 0;
     if (Value & 0x0008) {
-      *Csr &= (uint16_t)~3U;
-      Hw->TransmitLength[Endpoint] = 0;
+      ++Hw->TxFlushes[Endpoint];
+      Hw->TxEnabledAtFlush = Hw->Words[TxEnable / 2];
+      if (Hw->StuckTxFlush) *Csr |= Before & 3U;
+      else {
+        *Csr &= (uint16_t)~3U;
+        Hw->TransmitLength[Endpoint] = 0;
+      }
     } else if ((Value & 1) && Hw->TransmitLength[Endpoint]) {
       *Csr |= 2;
     }
@@ -169,8 +177,12 @@ Write16(void *Context, uint32_t Offset, uint16_t Value)
     Hw->RxInjectOnWrite = 0;
     *Csr = (uint16_t)((*Csr & Value & 0x0045) | (Value & 0x0020));
     if (Value & 0x0080) Hw->RxToggle = 0;
+    if (Value & 0x0010) {
+      ++Hw->RxFlushes;
+      Hw->RxEnabledAtFlush = Hw->Words[RxEnable / 2];
+    }
     if ((Value & 0x0010) || !(*Csr & 1)) {
-      *Csr &= (uint16_t)~1U;
+      *Csr &= (uint16_t)~3U;
       ReleaseRx(Hw, 1);
     }
   } else if (Offset == TxFifoAdd || Offset == RxFifoAdd ||
@@ -625,6 +637,112 @@ TestHalt(void)
   CHECK(MtkMusbFunctionGetHalt(&F.Core, Bus, 0x82, &Halted) == MtkMusbFunctionOk && !Halted);
 }
 
+static void
+TestEndpointAbort(void)
+{
+  FIXTURE F;
+  const uint8_t Old[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  const uint8_t New[8] = {8, 7, 6, 5, 4, 3, 2, 1};
+  uint8_t Out[8];
+  uint16_t Length;
+  bool Halted;
+  ConnectAndReset(&F, true);
+  uint64_t Bus = F.Events.BusToken;
+  CHECK(MtkMusbFunctionConfigureBulk(&F.Core, Bus, true) == MtkMusbFunctionOk);
+  CHECK(MtkMusbFunctionConfigureInterruptIn(&F.Core, Bus, 28) == MtkMusbFunctionOk);
+  unsigned Writes = F.Hw.Writes;
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus + 1, 0x01) == MtkMusbFunctionStale);
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus, 0x00) == MtkMusbFunctionInvalid);
+  CHECK(F.Hw.Writes == Writes);
+
+  uint64_t Control = Setup(&F, SetAddress);
+  CHECK(MtkMusbFunctionArmStatusIn(&F.Core, Control, 37) == MtkMusbFunctionOk);
+  const uint16_t ControlCsr = F.Hw.Indexed16[0][TxCsr / 2];
+  F.Hw.Words[IntrRx / 2] = 0x12;
+  F.Hw.Words[IntrTx / 2] = 0x17;
+  F.Hw.Words[RxEnable / 2] |= 0x10;
+  F.Hw.Words[TxEnable / 2] |= 0x10;
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus, 0x01) == MtkMusbFunctionOk);
+  CHECK(F.Hw.RxFlushes == 0 && F.Hw.Words[IntrRx / 2] == 0x10 && F.Hw.Words[IntrTx / 2] == 0x17);
+  CHECK(F.Hw.Words[RxEnable / 2] == 0x12 && F.Hw.Words[TxEnable / 2] == 0x17);
+  CHECK(F.Hw.Indexed16[0][TxCsr / 2] == ControlCsr && F.Core.SetupToken == Control);
+
+  CHECK(MtkMusbFunctionWriteBulkIn(&F.Core, Bus, Old, sizeof(Old)) == MtkMusbFunctionOk);
+  CHECK(MtkMusbFunctionWriteInterruptIn(&F.Core, Bus, Old, sizeof(Old)) == MtkMusbFunctionOk);
+  Receive(&F.Hw, 1, Old, sizeof(Old));
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus, 0x01) == MtkMusbFunctionOk);
+  CHECK(F.Hw.RxFlushes == 2 && F.Hw.RxEnabledAtFlush == 0x10 && F.Hw.RxToggle == 1);
+  CHECK(F.Core.BulkInPending && F.Core.InterruptInPending && !F.Hw.ReceiveLength[1]);
+  CHECK(F.Hw.LastRx == 0x55 && F.Hw.Words[IntrTx / 2] == 0x17 && F.Hw.Words[IntrRx / 2] == 0x10);
+  Receive(&F.Hw, 1, New, sizeof(New));
+
+  F.Hw.TxToggle[1] = 1;
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus, 0x81) == MtkMusbFunctionOk);
+  CHECK(F.Hw.TxFlushes[1] == 2 && F.Hw.TxEnabledAtFlush == 0x15 && F.Hw.TxToggle[1] == 1);
+  CHECK(F.Hw.LastTx == 0x20ae && F.Hw.LastTxEndpoint == 1 && F.Hw.Words[IntrTx / 2] == 0x15);
+  CHECK(!F.Core.BulkInPending && !F.Hw.TransmitLength[1] && F.Core.InterruptInPending);
+  CHECK(F.Hw.ReceiveLength[1] == sizeof(New) && F.Hw.Words[IntrRx / 2] == 0x12);
+  CHECK(MtkMusbFunctionWriteBulkIn(&F.Core, Bus, New, sizeof(New)) == MtkMusbFunctionOk);
+
+  F.Hw.TxToggle[2] = 1;
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus, 0x82) == MtkMusbFunctionOk);
+  CHECK(F.Hw.TxFlushes[2] == 2 && F.Hw.TxEnabledAtFlush == 0x13 && F.Hw.TxToggle[2] == 1);
+  CHECK(F.Hw.Words[IntrTx / 2] == 0x11 && F.Hw.Words[TxEnable / 2] == 0x17);
+  CHECK(!F.Core.InterruptInPending && F.Core.BulkInPending);
+  CHECK(F.Hw.TransmitLength[1] == sizeof(New) && !memcmp(F.Hw.Transmit[1], New, sizeof(New)));
+  CHECK(MtkMusbFunctionWriteInterruptIn(&F.Core, Bus, NULL, 0) == MtkMusbFunctionOk);
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus, 0x82) == MtkMusbFunctionOk);
+  CHECK(F.Hw.TxFlushes[2] == 4 && !(F.Hw.Indexed16[2][TxCsr / 2] & 3U));
+  CHECK(MtkMusbFunctionWriteInterruptIn(&F.Core, Bus, New, sizeof(New)) == MtkMusbFunctionOk);
+
+  /* An IRQ can be delivered late. The new packets are still in their FIFOs. */
+  F.Hw.Words[IntrTx / 2] |= 6;
+  CompleteStatus(&F.Hw);
+  CHECK(Service(&F, true) == (MtkMusbFunctionEventControlStatus | MtkMusbFunctionEventBulkOutReady));
+  CHECK(F.Events.ControlToken == Control && F.Hw.Registers[Address] == 37);
+  CHECK(F.Core.BulkInPending && F.Core.InterruptInPending);
+  CHECK(MtkMusbFunctionReadBulkOut(&F.Core, Bus, Out, sizeof(Out), &Length) == MtkMusbFunctionOk &&
+        Length == sizeof(New) && !memcmp(Out, New, Length));
+  CompleteIn(&F.Hw, 1);
+  CompleteIn(&F.Hw, 2);
+  CHECK(Service(&F, true) == (MtkMusbFunctionEventBulkIn | MtkMusbFunctionEventInterruptIn));
+
+  /* Suspend owns the same FIFO and lease. Cancel retains the halt state. */
+  CHECK(MtkMusbFunctionSetHalt(&F.Core, Bus, 0x01, true) == MtkMusbFunctionOk);
+  Receive(&F.Hw, 1, Old, sizeof(Old)); /* OUT races the halt. */
+  F.Hw.Registers[IntrUsb] = 1;
+  CHECK(Service(&F, true) == MtkMusbFunctionEventSuspend);
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus, 0x01) == MtkMusbFunctionOk);
+  CHECK(F.Core.Suspended && !F.Hw.ReceiveLength[1] && (F.Hw.LastRx & 0xa0) == 0x20);
+  CHECK(F.Core.Connected && !F.Core.Faulted && F.Core.BusToken == Bus &&
+        F.Hw.Pullups == 1 && (F.Hw.Registers[Power] & 0x40));
+  F.Hw.Registers[IntrUsb] = 2;
+  CHECK(Service(&F, true) == MtkMusbFunctionEventResume);
+  CHECK(MtkMusbFunctionGetHalt(&F.Core, Bus, 0x01, &Halted) == MtkMusbFunctionOk && Halted);
+
+  /* A real reset remains pending for the normal service. */
+  F.Hw.Registers[IntrUsb] = 4;
+  Writes = F.Hw.Writes;
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus, 0x81) == MtkMusbFunctionBusy);
+  CHECK(F.Hw.Writes == Writes && F.Hw.Registers[IntrUsb] == 4);
+  CHECK(Service(&F, true) == MtkMusbFunctionEventReset);
+}
+
+static void
+TestEndpointAbortFault(void)
+{
+  FIXTURE F;
+  const uint8_t Data[] = {1, 2, 3, 4};
+  ConnectAndReset(&F, true);
+  uint64_t Bus = F.Events.BusToken;
+  CHECK(MtkMusbFunctionConfigureBulk(&F.Core, Bus, true) == MtkMusbFunctionOk);
+  CHECK(MtkMusbFunctionWriteBulkIn(&F.Core, Bus, Data, sizeof(Data)) == MtkMusbFunctionOk);
+  F.Hw.StuckTxFlush = true;
+  CHECK(MtkMusbFunctionAbortEndpoint(&F.Core, Bus, 0x81) == MtkMusbFunctionIoError);
+  CHECK(F.Hw.TxFlushes[1] == 4 && F.Core.Faulted && !F.Core.Connected &&
+        !(F.Hw.Registers[Power] & 0x40));
+}
+
 int
 main(void)
 {
@@ -636,6 +754,8 @@ main(void)
   TestBulk();
   TestInterruptIn();
   TestHalt();
-  printf("MUSB function core: eight native scenarios, %u checks passed\n", Checks);
+  TestEndpointAbort();
+  TestEndpointAbortFault();
+  printf("MUSB function core: ten native scenarios, %u checks passed\n", Checks);
   return 0;
 }

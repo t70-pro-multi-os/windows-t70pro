@@ -177,16 +177,23 @@ static VOID FnCancel(WDFREQUEST Request)
   FN_TRANSFER *X = &D->Pipe[Q->Index].Transfer;
   NT_ASSERT(X->Request == Request);
   if (X->Request == Request) {
-    if (!X->Retiring && D->Online && D->Connected &&
-        (Q->Index != FnInterruptIn || X->Waiting)) {
-      /* No per-pipe abort in the baseline core. A stale PIO packet cannot
-       * be handed to the next request. Use a clean disconnect in that case. */
-      if (Q->Index == FnControl && D->SetupVisible &&
-          MtkMusbFunctionStallControl(&D->Core, X->Token) == MtkMusbFunctionOk) {
-        FnClearControlLocked(D);
-        D->Stalled = TRUE;
-      } else {
-        FnFailLocked(D);
+    if (!X->Retiring && D->Online && D->Connected) {
+      if (Q->Index == FnControl) {
+        if (D->SetupVisible && MtkMusbFunctionStallControl(&D->Core, X->Token) == MtkMusbFunctionOk) {
+          FnClearControlLocked(D);
+          D->Stalled = TRUE;
+        } else {
+          FnFailLocked(D);
+          Kick = TRUE;
+        }
+      } else if (Q->Index == FnBulkOut || X->Waiting) {
+        /* OUT can have a buffered packet before the worker has moved data.
+         * An IN request only owns its FIFO after it has armed a packet. */
+        const UCHAR Addresses[FnPipeCount] = {
+          0, MTK_MUSB_FUNCTION_BULK_IN, MTK_MUSB_FUNCTION_BULK_OUT, MTK_MUSB_FUNCTION_INTERRUPT_IN
+        };
+        MTK_MUSB_FUNCTION_RESULT R = MtkMusbFunctionAbortEndpoint(&D->Core, X->Token, Addresses[Q->Index]);
+        if (R == MtkMusbFunctionIoError || R == MtkMusbFunctionProtocolError) FnFailLocked(D);
         Kick = TRUE;
       }
     }

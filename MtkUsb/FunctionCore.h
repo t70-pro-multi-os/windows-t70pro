@@ -196,6 +196,14 @@ MTK_MUSB_FUNCTION_RESULT
 MtkMusbFunctionWriteInterruptIn(MTK_MUSB_FUNCTION *Core, uint64_t BusToken,
                                 const uint8_t *Data, uint16_t Length);
 
+/* Cancel a configured EP1 OUT, EP1 IN or EP2 IN transfer under the
+ * caller's endpoint/INDEX serialization, including during link suspend.
+ * Success drains that FIFO and its interrupt receipt, retaining the link,
+ * endpoint configuration, halt and data toggle. Busy leaves a pending
+ * reset/detach to Service. An unprovable FIFO state faults the core. */
+MTK_MUSB_FUNCTION_RESULT
+MtkMusbFunctionAbortEndpoint(MTK_MUSB_FUNCTION *Core, uint64_t BusToken, uint8_t EndpointAddress);
+
 /* Addresses: bulk IN/OUT and interrupt IN. SENDSTALL is the halt state;
  * EP0 uses StallControl. Setting halt on an active IN packet or buffered
  * OUT data returns Busy. Drain these before retrying. Clearing resets

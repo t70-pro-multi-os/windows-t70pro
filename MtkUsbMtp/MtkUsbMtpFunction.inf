@@ -1,0 +1,67 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=USB
+ClassGuid={36FC9E60-C465-11CF-8056-444553540000}
+Provider=%Provider%
+DriverVer=12/16/2026,0.1.0.0
+CatalogFile=MtkUsbMtpFunction.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...19041
+
+[Models.NTarm64.10.0...19041]
+%DeviceName%=Install,USBFN\MTKUSBMTP
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+T70UsbMtp.exe=1
+
+[DestinationDirs]
+ResponderFiles=13
+
+[Install.NT]
+Include=genericusbfn.inf
+Needs=genericusbfn.Install.NT
+CopyFiles=ResponderFiles
+
+[ResponderFiles]
+T70UsbMtp.exe
+
+[Install.NT.HW]
+AddReg=DeviceSecurity
+
+[DeviceSecurity]
+; FILE_DEVICE_SECURE_OPEN applies the device ACL to opens within its namespace.
+HKR,,DeviceCharacteristics,0x00010001,0x100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GRGW;;;S-1-5-80-1219649311-3551544549-2997892932-493782532-1975023645)"
+
+[Install.NT.Services]
+Include=genericusbfn.inf
+Needs=genericusbfn.Install.NT.Services
+AddService=T70UsbMtp,0,ServiceSection
+
+[ServiceSection]
+DisplayName=%ServiceName%
+ServiceType=0x10
+StartType=3
+ErrorControl=1
+StartName="NT AUTHORITY\LocalService"
+ServiceSidType=1
+ServiceBinary=%13%\T70UsbMtp.exe
+AddTrigger=InterfaceArrival
+
+[InterfaceArrival]
+TriggerType=1
+Action=1
+SubType={970AF48D-8898-412F-A0CF-AADF96F4363A}
+
+[Strings]
+Provider="MT6789 Port Project"
+DeviceName="Teclast T70 Pro USB MTP Function"
+ServiceName="Teclast T70 Pro MTP Responder"
+DiskName="T70 Pro USB MTP driver package"

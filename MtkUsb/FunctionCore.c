@@ -353,15 +353,15 @@ MtkMusbFunctionDisconnect(MTK_MUSB_FUNCTION *Core)
 }
 
 static MTK_MUSB_FUNCTION_RESULT
-CheckTransfer(MTK_MUSB_FUNCTION *Core)
+CheckTransfer(MTK_MUSB_FUNCTION *Core, bool Aborting)
 {
   uint8_t Usb, Devctl;
-  if (!Core || !Core->Connected || Core->Suspended ||
+  if (!Core || !Core->Connected || (!Aborting && Core->Suspended) ||
       Core->Speed == MtkMusbFunctionSpeedUnknown) return MtkMusbFunctionNotReady;
   if (!Read8(Core, RegIntrUsb, &Usb) || Usb == UINT8_MAX ||
       !Read8(Core, RegDevctl, &Devctl) || Devctl == UINT8_MAX) return IoError(Core);
-  if ((Usb & (IntrDetach | IntrReset | IntrSuspend)) || !BDeviceWithVbus(Devctl))
-    return MtkMusbFunctionBusy;
+  uint8_t Stop = IntrDetach | IntrReset | (Aborting ? 0 : IntrSuspend);
+  if ((Usb & Stop) || !BDeviceWithVbus(Devctl)) return MtkMusbFunctionBusy;
   return MtkMusbFunctionOk;
 }
 
@@ -599,7 +599,7 @@ ControlAccess(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint16_t *Csr)
   if (!Core || !Token) return MtkMusbFunctionInvalid;
   if (Token != Core->SetupToken || Core->ControlPhase == MtkMusbFunctionAwaitSetup)
     return MtkMusbFunctionStale;
-  Result = CheckTransfer(Core);
+  Result = CheckTransfer(Core, false);
   if (Result != MtkMusbFunctionOk) return Result;
   if (!Write8(Core, RegIndex, 0) || !ReadCsr(Core, RegTxCsr, Csr)) return IoError(Core);
   return (*Csr & Csr0Aborted) ? MtkMusbFunctionBusy : MtkMusbFunctionOk;
@@ -719,7 +719,7 @@ MtkMusbFunctionConfigureBulk(MTK_MUSB_FUNCTION *Core, uint64_t Token, bool Enabl
   uint16_t Packet = 0;
   if (!Core || !Token) return MtkMusbFunctionInvalid;
   if (Token != Core->BusToken) return MtkMusbFunctionStale;
-  Result = CheckTransfer(Core);
+  Result = CheckTransfer(Core, false);
   if (Result != MtkMusbFunctionOk) return Result;
   if (Enable) Packet = Core->Speed == MtkMusbFunctionHighSpeed ? BulkFifoBytes : 64;
   if (Packet == Core->BulkPacket) return MtkMusbFunctionOk;
@@ -727,7 +727,7 @@ MtkMusbFunctionConfigureBulk(MTK_MUSB_FUNCTION *Core, uint64_t Token, bool Enabl
 }
 
 static MTK_MUSB_FUNCTION_RESULT
-EndpointAccess(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address, uint16_t *Csr)
+EndpointAccess(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address, bool Aborting, uint16_t *Csr)
 {
   MTK_MUSB_FUNCTION_RESULT Result;
   uint16_t Packet;
@@ -749,12 +749,71 @@ EndpointAccess(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address, uint16_
   }
   if (Token != Core->BusToken) return MtkMusbFunctionStale;
   if (!Packet) return MtkMusbFunctionNotReady;
-  Result = CheckTransfer(Core);
+  Result = CheckTransfer(Core, Aborting);
   if (Result != MtkMusbFunctionOk) return Result;
   if (!Write8(Core, RegIndex, Ep) || !ReadCsr(Core, In ? RegTxCsr : RegRxCsr, Csr))
     return IoError(Core);
   if (In ? !TxPioMode(*Csr) : (*Csr & RxForeign) != 0) return MtkMusbFunctionProtocolError;
   return MtkMusbFunctionOk;
+}
+
+MTK_MUSB_FUNCTION_RESULT
+MtkMusbFunctionAbortEndpoint(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address)
+{
+  uint16_t Csr, Enabled, Readback, Pending;
+  bool In = (Address & 0x80U) != 0;
+  uint16_t Irq = Address == MTK_MUSB_FUNCTION_INTERRUPT_IN ? IntrInterrupt : IntrBulk;
+  uint32_t EnableReg = In ? RegIntrTxEnable : RegIntrRxEnable;
+  uint32_t StatusReg = In ? RegIntrTx : RegIntrRx;
+  uint32_t CsrReg = In ? RegTxCsr : RegRxCsr;
+  uint16_t Occupied = In ? TxReady | TxNotEmpty : RxReady | RxFull;
+  uint16_t Settings = In ? TxForeign | TxMode | TxSendStall : RxForeign | RxSendStall;
+  MTK_MUSB_FUNCTION_RESULT Result = EndpointAccess(Core, Token, Address, true, &Csr);
+  if (Result == MtkMusbFunctionProtocolError) {
+    Result = CheckTransfer(Core, true);
+    return Result == MtkMusbFunctionOk ? IoError(Core) : Result;
+  }
+  if (Result != MtkMusbFunctionOk) return Result;
+
+  uint16_t Saved = Csr & Settings;
+  uint16_t Flush = Saved | (In ? TxFlush | TxWzc : RxFlush | RxWzc);
+  if (!ReadCsr(Core, EnableReg, &Enabled)) return IoError(Core);
+  uint16_t Masked = Enabled & (uint16_t)~Irq;
+  if (Enabled != Masked &&
+      (!Write16(Core, EnableReg, Masked) || !ReadCsr(Core, EnableReg, &Readback) ||
+       Readback != Masked)) return IoError(Core);
+
+  /* Stock peripheral FIFO flush uses two pulses and clears TXPKTRDY in
+   * the command. Neither direction writes CLRDATATOG. A second pass covers
+   * an OUT packet arriving during the first flush or interrupt acknowledge. */
+  for (unsigned Attempt = 0; Attempt < 2; ++Attempt) {
+    if (!ReadCsr(Core, CsrReg, &Csr)) return IoError(Core);
+    Result = CheckTransfer(Core, true);
+    if (Result != MtkMusbFunctionOk) break;
+    if ((Csr & Settings) != Saved) return IoError(Core);
+    if ((Csr & Occupied) &&
+        (!Write16(Core, CsrReg, Flush) || !Write16(Core, CsrReg, Flush))) return IoError(Core);
+    if (!ReadCsr(Core, StatusReg, &Pending) ||
+        ((Pending & Irq) && !Write16(Core, StatusReg, Pending & Irq)) ||
+        !ReadCsr(Core, CsrReg, &Csr)) return IoError(Core);
+    Result = CheckTransfer(Core, true);
+    if (Result != MtkMusbFunctionOk) break;
+    if ((Csr & Settings) != Saved) return IoError(Core);
+    if (!(Csr & Occupied)) break;
+  }
+  if (Result == MtkMusbFunctionIoError || (Result == MtkMusbFunctionOk && (Csr & Occupied)))
+    return IoError(Core);
+  if (Enabled != Masked &&
+      (!Write16(Core, EnableReg, Enabled) || !ReadCsr(Core, EnableReg, &Readback) ||
+       Readback != Enabled)) return IoError(Core);
+
+  /* Service observes CSR readiness for the currently armed packet. An IRQ
+   * latched after the acknowledge cannot complete an unarmed transfer. */
+  if (Result == MtkMusbFunctionOk) {
+    if (Address == MTK_MUSB_FUNCTION_BULK_IN) Core->BulkInPending = false;
+    if (Address == MTK_MUSB_FUNCTION_INTERRUPT_IN) Core->InterruptInPending = false;
+  }
+  return Result;
 }
 
 static MTK_MUSB_FUNCTION_RESULT
@@ -765,7 +824,7 @@ WriteInPacket(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address,
   bool *Pending, Interrupt = Address == MTK_MUSB_FUNCTION_INTERRUPT_IN;
   MTK_MUSB_FUNCTION_RESULT Result;
   if (Length && !Data) return MtkMusbFunctionInvalid;
-  Result = EndpointAccess(Core, Token, Address, &Csr);
+  Result = EndpointAccess(Core, Token, Address, false, &Csr);
   if (Result != MtkMusbFunctionOk) return Result;
   MaxPacket = Interrupt ? Core->InterruptPacket : Core->BulkPacket;
   Pending = Interrupt ? &Core->InterruptInPending : &Core->BulkInPending;
@@ -794,7 +853,7 @@ MtkMusbFunctionReadBulkOut(MTK_MUSB_FUNCTION *Core, uint64_t Token,
   MTK_MUSB_FUNCTION_RESULT Result;
   if (!Length || (Capacity && !Data)) return MtkMusbFunctionInvalid;
   *Length = 0;
-  Result = EndpointAccess(Core, Token, MTK_MUSB_FUNCTION_BULK_OUT, &Csr);
+  Result = EndpointAccess(Core, Token, MTK_MUSB_FUNCTION_BULK_OUT, false, &Csr);
   if (Result != MtkMusbFunctionOk) return Result;
   if (Csr & RxSendStall) return MtkMusbFunctionHalted;
   if (Csr & (RxSentStall | RxOverrun | RxDataError | RxIncomplete))
@@ -823,7 +882,7 @@ MtkMusbFunctionConfigureInterruptIn(MTK_MUSB_FUNCTION *Core, uint64_t Token,
   if (!Core || !Token || MaxPacket > MTK_MUSB_FUNCTION_INTERRUPT_MAX_PACKET)
     return MtkMusbFunctionInvalid;
   if (Token != Core->BusToken) return MtkMusbFunctionStale;
-  Result = CheckTransfer(Core);
+  Result = CheckTransfer(Core, false);
   if (Result != MtkMusbFunctionOk) return Result;
   if (MaxPacket == Core->InterruptPacket) return MtkMusbFunctionOk;
   if (Core->InterruptPacket && MaxPacket) return MtkMusbFunctionBusy;
@@ -843,7 +902,7 @@ MtkMusbFunctionGetHalt(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address,
   uint16_t Csr;
   MTK_MUSB_FUNCTION_RESULT Result;
   if (!Halted) return MtkMusbFunctionInvalid;
-  Result = EndpointAccess(Core, Token, Address, &Csr);
+  Result = EndpointAccess(Core, Token, Address, false, &Csr);
   if (Result != MtkMusbFunctionOk) return Result;
   *Halted = (Csr & ((Address & 0x80U) ? TxSendStall : RxSendStall)) != 0;
   return MtkMusbFunctionOk;
@@ -854,7 +913,7 @@ MtkMusbFunctionSetHalt(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address,
 {
   uint16_t Csr, Command, Stall, Offset;
   bool In = (Address & 0x80U) != 0, WasHalted;
-  MTK_MUSB_FUNCTION_RESULT Result = EndpointAccess(Core, Token, Address, &Csr);
+  MTK_MUSB_FUNCTION_RESULT Result = EndpointAccess(Core, Token, Address, false, &Csr);
   if (Result != MtkMusbFunctionOk) return Result;
 
   Stall = In ? TxSendStall : RxSendStall;
