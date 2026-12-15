@@ -176,6 +176,7 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 #define MusbHostDataTransferRouted UsbTestMusbHostDataTransferRouted
 #define MusbHostIsoOpen UsbTestMusbHostIsoOpen
 #define MusbHostIsoArm UsbTestMusbHostIsoArm
+#define MusbHostIsoArmTimed UsbTestMusbHostIsoArmTimed
 #define MusbHostIsoResult UsbTestMusbHostIsoResult
 #define MusbHostIsoStop UsbTestMusbHostIsoStop
 #define MtkUsbPhyCoreSetUsbMode UsbTestMtkUsbPhyCoreSetUsbMode
@@ -183,6 +184,7 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 #include "Driver.c"
 
 int UsbIsochronousTestMain(void);
+int UsbIsoSofTestMain(void);
 
 #undef MusbHostGetPortStatus
 #undef MusbHostSetPortFeature
@@ -1428,7 +1430,8 @@ static NTSTATUS UsbTestRequestRequeue(PWDF_DRIVER_GLOBALS Globals,WDFREQUEST Req
   if(!R||!R->OriginQueue)return STATUS_INVALID_DEVICE_STATE;
   Q=UsbTestFindQueue(R->OriginQueue);CHECK(Q&&Q->Count<TEST_QUEUE_DEPTH);
   if(!Q||Q->Count>=TEST_QUEUE_DEPTH)return STATUS_INSUFFICIENT_RESOURCES;
-  Q->Requests[Q->Count++]=Request;return STATUS_SUCCESS;
+  for(ULONG I=Q->Count;I;--I)Q->Requests[I]=Q->Requests[I-1];
+  Q->Requests[0]=Request;Q->Count++;return STATUS_SUCCESS;
 }
 static VOID UsbTestObjectReference(PWDF_DRIVER_GLOBALS Globals,WDFOBJECT Object,PVOID Tag,LONG Line,PCCH File) {
   TEST_REQUEST_SLOT *R;
@@ -2619,6 +2622,13 @@ MUSB_STATUS UsbTestMusbHostIsoArm(MUSB_HOST *Host,const MUSB_HOST_ISO_PIPE *Pipe
   return MusbOk;
 }
 
+MUSB_STATUS UsbTestMusbHostIsoArmTimed(MUSB_HOST *Host,const MUSB_HOST_ISO_PIPE *Pipe,
+    const void *Tx,uint16_t Length,uint16_t RawFrame,uint64_t DeadlineUs) {
+  CHECK(UsbTestIrql==DISPATCH_LEVEL && UsbTestEndpointLockHeld && UsbTestClock<DeadlineUs);
+  CHECK(RawFrame==(*(PUSHORT)(UsbTestRegisters+0x0c)&0x7ff));
+  return UsbTestMusbHostIsoArm(Host,Pipe,Tx,Length);
+}
+
 MUSB_STATUS UsbTestMusbHostIsoResult(MUSB_HOST *Host,const MUSB_HOST_ISO_PIPE *Pipe,
                                   void *Rx,uint16_t Capacity,uint16_t *Actual) {
   CHECK(Host==&UsbTestController.Core && Pipe==UsbTestIso.Pipe && UsbTestIso.Armed && Actual);
@@ -2644,11 +2654,12 @@ static void UsbTestIsoFrame(USHORT Frame,ULONG ElapsedUs) {
   UsbWork(TEST_WORKER);
 }
 
-static void UsbTestIsoEndpoint(UCHAR Address) {
+static void UsbTestIsoEndpoint(UCHAR Address,USB_DEVICE_SPEED Speed,UCHAR Interval) {
   USB_ENDPOINT_DESCRIPTOR Desc={0};
   PUCXENDPOINT_INIT Init=(PUCXENDPOINT_INIT)(ULONG_PTR)0x937;
   UsbTestInitController();
-  UsbTestInitEndpoint(USB_ENDPOINT_TYPE_ISOCHRONOUS,Address,8,1);
+  UsbTestInitEndpoint(USB_ENDPOINT_TYPE_ISOCHRONOUS,Address,8,Interval);
+  UsbTestDevice.Speed=Speed;
   UsbTestController.Registers=UsbTestRegisters;
   UsbTestRegisters[USB_DEVCTL_REGISTER]=USB_DEVCTL_HOST_READY_VALUE;
   UsbTestController.Core.Initialized=1;
@@ -2658,7 +2669,7 @@ static void UsbTestIsoEndpoint(UCHAR Address) {
   UsbTestDevice.Address=7;
   Desc.bLength=sizeof(Desc);Desc.bDescriptorType=USB_ENDPOINT_DESCRIPTOR_TYPE;
   Desc.bEndpointAddress=Address;Desc.bmAttributes=USB_ENDPOINT_TYPE_ISOCHRONOUS;
-  Desc.wMaxPacketSize=8;Desc.bInterval=1;
+  Desc.wMaxPacketSize=8;Desc.bInterval=Interval;
   CHECK(UsbEndpointAdd(TEST_UCX,TEST_USBDEVICE,&Desc,sizeof(Desc),NULL,Init)==STATUS_SUCCESS);
   UsbEndpointStart(TEST_UCX,TEST_ENDPOINT);
 }
@@ -2672,7 +2683,7 @@ static void UsbTestIsoDataPath(void) {
   WDFREQUEST Request;
   TEST_REQUEST_SLOT *Slot;
   UCHAR Data[16]={1,2,3,4,5,6,7};
-  UsbTestIsoEndpoint(0x02);
+  UsbTestIsoEndpoint(0x02,UsbFullSpeed,1);
   memset(&Store,0,sizeof(Store));
   Iso->Hdr.Function=URB_FUNCTION_ISOCH_TRANSFER;
   Iso->Hdr.Length=FIELD_OFFSET(struct _URB_ISOCH_TRANSFER,IsoPacket)+3*sizeof(*Packets);
@@ -2701,7 +2712,7 @@ static void UsbTestIsoDataPath(void) {
   UsbTestIsoFrame(4,1000);
   CHECK(!UsbTestIso.Pipe && !UsbTestEndpointReferences);
 
-  UsbTestIsoEndpoint(0x82);
+  UsbTestIsoEndpoint(0x82,UsbFullSpeed,1);
   memset(&Store,0,sizeof(Store));memset(Data,0,sizeof(Data));
   Iso->Hdr.Function=URB_FUNCTION_ISOCH_TRANSFER;
   Iso->Hdr.Length=FIELD_OFFSET(struct _URB_ISOCH_TRANSFER,IsoPacket)+2*sizeof(*Packets);
@@ -2761,6 +2772,151 @@ static VOID UsbTestIsoSofInterrupt(VOID) {
         UsbTestRegisters[USB_REG_INTRUSB]==MUSB_HOST_CONNECT_DISCONNECT_MASK &&
         !UsbTestRegisters[USB_REG_INTRUSBE]);
   UsbTestRunPortDpc();
+}
+
+static void UsbTestFastSof(USHORT Frame) {
+  UsbTestClock+=USB_ISO_SOF_PERIOD_US;
+  *(PUSHORT)(UsbTestRegisters+0x0c)=Frame;
+  UsbTestRegisters[USB_REG_INTRUSB]|=USB_SOF_IRQ;
+  CHECK(UsbTestRunPortIsr() && UsbTestInterrupt.Pending);
+  if(UsbTestInterrupt.Pending) UsbTestRunPortDpc();
+}
+
+static void UsbTestFastIsoPath(BOOLEAN Cancel,BOOLEAN Gap) {
+  union { URB Aligned; UCHAR Bytes[sizeof(URB)+8*sizeof(USBD_ISO_PACKET_DESCRIPTOR)]; } Store;
+  PURB Urb=&Store.Aligned;
+  struct _URB_ISOCH_TRANSFER *Iso=&Urb->UrbIsochronousTransfer;
+  PUSBD_ISO_PACKET_DESCRIPTOR Packets=(PUSBD_ISO_PACKET_DESCRIPTOR)
+      (Store.Bytes+FIELD_OFFSET(struct _URB_ISOCH_TRANSFER,IsoPacket));
+  UCHAR Data[64]={0};
+  WDFREQUEST Request;
+  TEST_REQUEST_SLOT *Slot;
+  UsbTestIsoEndpoint(0x82,UsbHighSpeed,1);
+  UsbTestController.Interrupt=TEST_INTERRUPT;
+  UsbTestController.InterruptReady=TRUE;
+  UsbTestInterrupt.Connected=TRUE;
+  UsbTestInterrupt.LiveCommon=TRUE;
+  UsbTestInterrupt.Config.EvtInterruptIsr=UsbPortIsr;
+  UsbTestInterrupt.Config.EvtInterruptDpc=UsbPortDpc;
+  memset(&Store,0,sizeof(Store));
+  Iso->Hdr.Function=URB_FUNCTION_ISOCH_TRANSFER;
+  Iso->Hdr.Length=FIELD_OFFSET(struct _URB_ISOCH_TRANSFER,IsoPacket)+8*sizeof(*Packets);
+  Iso->TransferFlags=USBD_TRANSFER_DIRECTION_IN|USBD_START_ISO_TRANSFER_ASAP;
+  Iso->TransferBuffer=Data;Iso->TransferBufferLength=sizeof(Data);Iso->NumberOfPackets=8;
+  for(ULONG I=0;I<8;++I) Packets[I].Offset=I*8U;
+  Request=UsbTestNewRequest(0,Urb);Slot=UsbTestFindRequest(Request);
+  UsbSubmit(UsbTestEndpoint.Incoming,Request,0,0,IOCTL_INTERNAL_USB_SUBMIT_URB);
+  UsbTestIsoFrame(100,0);
+  CHECK(UsbTestIso.Pipe && !UsbTestIso.Arms && Slot->References==1 &&
+        (UsbTestRegisters[USB_REG_INTRUSBE]&USB_SOF_IRQ));
+
+  for(USHORT Frame=100;Frame<103;++Frame)
+    for(ULONG Phase=0;Phase<8;++Phase) UsbTestFastSof(Frame);
+  CHECK(!UsbTestIso.Arms);
+  UsbTestFastSof(103);
+  CHECK(UsbTestIso.Arms==1);
+  if(Cancel) {
+    UsbEndpointAbort(TEST_UCX,TEST_ENDPOINT);
+    UsbTestFireQueueStop(UsbTestEndpoint.Incoming);
+    UsbTestFireQueueStop(UsbTestEndpoint.Pending);
+    UsbTestRunDpc();
+    CHECK(Slot->CompletionCount==1 && Slot->CompletionStatus==STATUS_CANCELLED &&
+          !UsbTestUcxAbortDoneCount && Slot->References==1);
+    UsbTestIso.Ready=TRUE;
+    UsbTestFastSof(103);
+    CHECK(UsbTestIso.Arms==1);
+    UsbTestIsoFrame(104,875);
+    CHECK(!Slot->References && !UsbTestIso.Pipe && UsbTestUcxAbortDoneCount==1);
+    return;
+  }
+  if(Gap) {
+    UsbTestIso.Ready=TRUE;UsbTestIso.Reply=3;
+    UsbTestClock+=125; // No observation for phase 1.
+    for(ULONG Phase=2;Phase<8;++Phase) UsbTestFastSof(103);
+    CHECK(UsbTestIso.Arms==1 && !Slot->CompletionCount);
+    UsbTestFastSof(104);
+    UsbTestIsoFrame(104,0);
+    UsbTestRunDpc();
+    CHECK(Slot->CompletionCount==1 && Slot->CompletionStatus==STATUS_SUCCESS && !Slot->References);
+    CHECK(Iso->ErrorCount==7 && Iso->TransferBufferLength==3 && Packets[0].Status==USBD_STATUS_SUCCESS);
+    for(ULONG I=1;I<8;++I) CHECK(Packets[I].Status==USBD_STATUS_ISO_NOT_ACCESSED_LATE);
+    return;
+  }
+  for(ULONG Phase=1;Phase<8;++Phase) {
+    UsbTestIso.Ready=TRUE;UsbTestIso.Reply=3;
+    UsbTestFastSof(103);
+    CHECK(UsbTestIso.Arms==Phase+1 && !Slot->CompletionCount);
+  }
+  UsbTestIso.Ready=TRUE;
+  UsbTestFastSof(104);
+  CHECK(UsbTestIso.Arms==8 && !Slot->CompletionCount);
+  UsbTestIsoFrame(104,0);
+  UsbTestRunDpc();
+  CHECK(Slot->CompletionCount==1 && Slot->CompletionStatus==STATUS_SUCCESS && !Slot->References);
+  CHECK(Iso->Hdr.Status==USBD_STATUS_SUCCESS && Iso->StartFrame==103 &&
+        Iso->TransferBufferLength==24 && !Iso->ErrorCount);
+  for(ULONG I=0;I<8;++I) {
+    CHECK(Packets[I].Status==USBD_STATUS_SUCCESS && Packets[I].Length==3);
+    CHECK(Data[I*8]==0x74 && Data[I*8+2]==0x74 && !Data[I*8+3]);
+  }
+}
+
+static void UsbTestFastIsoContinuity(void) {
+  union { URB Aligned; UCHAR Bytes[sizeof(URB)+24*sizeof(USBD_ISO_PACKET_DESCRIPTOR)]; } Store[2];
+  UCHAR Data[2][192]={0};
+  TEST_REQUEST_SLOT *Slots[2];
+  const ULONG Counts[2]={24,8};
+
+  UsbTestIsoEndpoint(0x02,UsbHighSpeed,1);
+  UsbTestController.Interrupt=TEST_INTERRUPT;
+  UsbTestController.InterruptReady=TRUE;
+  UsbTestInterrupt.Connected=TRUE;
+  UsbTestInterrupt.LiveCommon=TRUE;
+  UsbTestInterrupt.Config.EvtInterruptIsr=UsbPortIsr;
+  UsbTestInterrupt.Config.EvtInterruptDpc=UsbPortDpc;
+  memset(Store,0,sizeof(Store));
+  for(ULONG N=0;N<2;++N) {
+    PURB Urb=&Store[N].Aligned;
+    struct _URB_ISOCH_TRANSFER *Iso=&Urb->UrbIsochronousTransfer;
+    PUSBD_ISO_PACKET_DESCRIPTOR Packets=(PUSBD_ISO_PACKET_DESCRIPTOR)
+        (Store[N].Bytes+FIELD_OFFSET(struct _URB_ISOCH_TRANSFER,IsoPacket));
+    Iso->Hdr.Function=URB_FUNCTION_ISOCH_TRANSFER;
+    Iso->Hdr.Length=FIELD_OFFSET(struct _URB_ISOCH_TRANSFER,IsoPacket)+Counts[N]*sizeof(*Packets);
+    Iso->TransferFlags=USBD_START_ISO_TRANSFER_ASAP;
+    Iso->TransferBuffer=Data[N];Iso->TransferBufferLength=Counts[N]*8U;Iso->NumberOfPackets=Counts[N];
+    for(ULONG I=0;I<Counts[N];++I) {
+      Packets[I].Offset=I*8U;
+      Data[N][I*8U]=(UCHAR)(N*24U+I+1U);
+    }
+    WDFREQUEST Request=UsbTestNewRequest(N,Urb);
+    Slots[N]=UsbTestFindRequest(Request);
+    UsbSubmit(UsbTestEndpoint.Incoming,Request,0,0,IOCTL_INTERNAL_USB_SUBMIT_URB);
+  }
+
+  UsbTestIsoFrame(100,0);
+  for(USHORT Frame=100;Frame<103;++Frame)
+    for(ULONG Phase=0;Phase<8;++Phase) UsbTestFastSof(Frame);
+  CHECK(!UsbTestIso.Arms);
+  for(ULONG I=0;I<32;++I) {
+    if(UsbTestIso.Armed) UsbTestIso.Ready=TRUE;
+    UsbTestFastSof((USHORT)(103U+I/8U));
+    CHECK(UsbTestIso.Arms==I+1 && UsbTestIso.Length==8 && UsbTestIso.Out[0]==I+1);
+    // Collect one full batch while later packets continue in the DPC.
+    if(I==16 || I==24) {
+      UsbTestIsoFrame((USHORT)(103U+I/8U),0);
+      UsbTestRunDpc();
+    }
+  }
+  UsbTestIso.Ready=TRUE;
+  UsbTestFastSof(107);
+  UsbTestIsoFrame(107,0);
+  UsbTestRunDpc();
+  for(ULONG N=0;N<2;++N) {
+    struct _URB_ISOCH_TRANSFER *Iso=&Store[N].Aligned.UrbIsochronousTransfer;
+    CHECK(Slots[N]->CompletionCount==1 && Slots[N]->CompletionStatus==STATUS_SUCCESS &&
+          !Slots[N]->References && !Iso->ErrorCount && Iso->TransferBufferLength==Counts[N]*8U &&
+          Iso->StartFrame==103U+N*3U);
+  }
 }
 
 static VOID UsbTestEndpointDescriptorRouteAndMdl(VOID) {
@@ -6616,6 +6772,7 @@ int TestChargerPair(void) {
 int TestMain(void) {
   UsbTestFailure=UsbTestChecks=0;UsbTestInstallMocks();
   CHECK(UsbIsochronousTestMain()==0);
+  CHECK(UsbIsoSofTestMain()==0);
   {
     UCHAR Storage[sizeof(ACPI_METHOD_ARGUMENT)+sizeof(ULONGLONG)]={0};
     PACPI_METHOD_ARGUMENT A=(PACPI_METHOD_ARGUMENT)Storage;
@@ -6648,6 +6805,10 @@ int TestMain(void) {
   UsbTestActualMusbHostCoreBulkOut();
   UsbTestIsoDataPath();
   UsbTestIsoSofInterrupt();
+  UsbTestFastIsoPath(FALSE,FALSE);
+  UsbTestFastIsoPath(TRUE,FALSE);
+  UsbTestFastIsoPath(FALSE,TRUE);
+  UsbTestFastIsoContinuity();
   UsbTestEndpointDescriptorRouteAndMdl();
   UsbTestNakRetryAndCancel();
   UsbTestInterruptOutTimeoutAndBulkZlp();

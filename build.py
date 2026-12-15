@@ -533,6 +533,7 @@ if '--test' in sys.argv and (usb or thermal or cpu):
                       w/'MtkUsb/TypecSourceTest.c',w/'MtkGpio/OutputReadyInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',
                       w/'MtkUsb/UsbPd.h',w/'MtkUsb/UsbPdTest.c',
                       w/'MtkUsb/UsbIsochronous.h',w/'MtkUsb/UsbIsochronousTest.c',
+                      w/'MtkUsb/UsbIsoSof.h',w/'MtkUsb/UsbIsoSofTest.c',
                       root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',
                       library_headers/'MtkHusb311TypecCore.h',library_headers/'MtkSc8989xOtgCore.h',library_headers/'StockPowerCore.h']
         test_libraries=[str(wdk/'Lib/10.0.26100.0/km/ARM64/ucx/1.6/ucxstub.lib')]
@@ -557,15 +558,17 @@ if '--test' in sys.argv and (usb or thermal or cpu):
         test_sources=[test_source,sources[1]]
         test_headers += [w/'MtkSpm/PmicPrm.h', w/'MtkSpm/Result.h', w/'MtkBtif/Thermal.h']
     iso_test=w/'MtkUsb/UsbIsochronousTest.c'
+    sof_test=w/'MtkUsb/UsbIsoSofTest.c'
     if usb:
-        test_sources.extend([iso_test,w/'MtkBattery/ChargerCore.c'])
+        test_sources.extend([iso_test,sof_test,w/'MtkBattery/ChargerCore.c'])
         test_headers += [w/'MtkBattery'/name for name in
                          ('Charger.c','Charger.h','ChargerCore.h','BatteryCore.h','BatteryDiag.h')]
     test_objects=[]
     for src in test_sources:
         name=src.stem+'-'+test_kind+'-test'
         obj=b/(name+'.obj')
-        entry=['/DTestMain=UsbIsochronousTestMain'] if src==iso_test else []
+        entry=(['/DTestMain=UsbIsochronousTestMain'] if src==iso_test else
+               ['/DTestMain=UsbIsoSofTestMain'] if src==sof_test else [])
         run(flags+['/Gy','/GS-','/D_NTOSKRNL_',*entry,str(src),'/Fo'+str(obj)],name)
         test_objects.append(str(obj))
     test_exe=b/(driver_name+'DriverTests.exe')
@@ -1010,7 +1013,7 @@ elif gpio: source_files += [w/'MtkGpio'/name for name in ('PinMap.h','Hardware.h
 elif usb: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in
     ('MusbHostCore.h','MtkMusbPlatformCore.h','MtkUsbPhyCore.h','MtkHusb311TypecCore.h','MtkSc8989xOtgCore.h','StockPowerCore.h')]+[
     w/'MtkUsb/TypecSource.h',w/'MtkUsb/TypecSourceTest.c',w/'MtkGpio/OutputReadyInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',
-    w/'MtkUsb/UsbPd.h',w/'MtkUsb/UsbPdTest.c',w/'MtkUsb/UsbIsochronous.h',
+    w/'MtkUsb/UsbPd.h',w/'MtkUsb/UsbPdTest.c',w/'MtkUsb/UsbIsochronous.h',w/'MtkUsb/UsbIsoSof.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',w/'test-request.py']
 elif cpu: source_files += [w/'MtkCpu/decode-idle-record.py',w/'MtkCpu/DeepIdleCore.h',w/'MtkSystTimer/SystTimerCore.h',w/'MtkCpu/CpuIo.h',w/'MtkCpu/CpuPpmCore.h',
     w/'MtkCpu/CpuPpmCoreTest.c',w/'MtkCpu/DriverTest.c',w/'MtkCpu/test-package.py',
