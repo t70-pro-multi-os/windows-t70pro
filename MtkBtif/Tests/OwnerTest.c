@@ -56,6 +56,17 @@ typedef struct {
 static unsigned Checks;
 static ULONGLONG TimerDue;
 static BTIF_OWNER Owner;
+static void Settle(void);
+static UCHAR TempCommands[16], TempCount, TempValue, TempSilent, TempInvalid;
+static int RequestMode;
+static unsigned DataDuringThermal;
+int WdfRequestGetRequestorMode(WDFREQUEST Request) { return RequestMode; }
+
+NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE Device, const GUID *Class, const UNICODE_STRING *Ref)
+{
+    CHECK(Device == DEVICE && Class == &MtkBtifTemperatureInterface && !Ref);
+    return STATUS_SUCCESS;
+}
 static MTK_STP_FULL_LINK TestPeer;
 static BOOLEAN TestPeerStarted;
 static struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR R[6]; } Lists[2];
@@ -548,7 +559,15 @@ static void PeerByte(UCHAR Value)
             CHECK(MtkStpFullReceive(&TestPeer, S.Tx, S.TxUsed, &Consumed, &Frame) == MtkStpFrameReady &&
                   Frame.Channel == Channel);
             CHECK(MtkStpFullAccept(&TestPeer) == MtkStpOk && MtkStpFullService(&TestPeer, S.NowMs) == MtkStpOk);
-            if (Channel == MTK_STP_WMT_CHANNEL) {
+            if (Channel == MTK_STP_WMT_CHANNEL && Frame.Length == 5 && Frame.Data[1] == 0x11) {
+                UCHAR Op = Frame.Data[4];
+                CHECK(!memcmp(Frame.Data,(const UCHAR[]){1,0x11,1,0},4) && Op >= 1 && Op <= 3);
+                CHECK(TempCount < sizeof(TempCommands));
+                TempCommands[TempCount++] = Op;
+                UCHAR Response[] = {2,0x11,Op == 2 ? 2 : 1,0,Op == TempInvalid,TempValue};
+                if (TempSilent != Op)
+                    CHECK(MtkStpFullTransmit(&TestPeer, Channel, Response, Op == 2 ? 6 : 5, S.NowMs) == MtkStpOk);
+            } else if (Channel == MTK_STP_WMT_CHANNEL) {
                 const UCHAR Reply[] = {2, 6, 1, 0, 0};
                 CHECK(Frame.Length == 6 && Frame.Data[0] == 1 && Frame.Data[1] == 6 &&
                       (S.RadioCaps & (1U << Frame.Data[4])));
@@ -560,6 +579,7 @@ static void PeerByte(UCHAR Value)
             } else {
                 CHECK((S.RadioCaps & (1U << Channel)) && Frame.Length > 0);
                 ++S.ClientDataFrames;
+                if (Owner.ThermalActive) ++DataDuringThermal;
             }
         } else if (Channel == MTK_BT_STP_CHANNEL) {
             S.DataFrames++;
@@ -604,6 +624,13 @@ NTSTATUS KeDelayExecutionThread(int Mode, BOOLEAN Alertable, const LARGE_INTEGER
 {
     CHECK(!S.Lock && !S.Guard && Mode == KernelMode && !Alertable && Delay->QuadPart == -10000);
     ++S.NowMs;
+    if (Owner.ThermalActive) {
+        if (TimerDue && TimerDue <= S.NowMs) {
+            TimerDue = 0;
+            BtifRetryTimeout(TIMER);
+        }
+        Settle();
+    }
     if (S.AckAt && S.NowMs == S.AckAt) {
         static const UCHAR Ack[] = {0x80,0,0,0x80};
         CHECK(S.TxFrames == 4 && !Owner.ModeSession && Owner.Mode.Link.TxLength);
@@ -2060,6 +2087,47 @@ static void RunRadioWork(void)
     Settle();
 }
 
+static void TestThermal(void)
+{
+    for (unsigned Test = 0; Test < 7; ++Test) {
+        Fresh();
+        S.VendorAdie = 0x6635U;
+        S.RadioCaps = (1U << MTK_CONN_RADIO_FM);
+        TempCount = 0;
+        TempValue = Test == 1 ? 0x87 : Test == 2 ? 0xff : 42;
+        TempSilent = Test == 3 ? 2 : Test == 4 ? 1 : Test == 5 ? 3 : 0;
+        TempInvalid = Test == 6 ? 2 : 0;
+        LONG Degrees = 333;
+        CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
+        Settle();
+        WDFREQUEST Request = (WDFREQUEST)(uintptr_t)935;
+        MapRequestBuffers(Request, NULL, 0, &Degrees, sizeof(Degrees));
+        RequestMode = 1;
+        BtifParentIoctl(PARENT_QUEUE, Request, sizeof(Degrees), 0, IOCTL_MTK_BTIF_TEMPERATURE);
+        CHECK(S.CompletionStatuses[S.Completions-1] == STATUS_INVALID_DEVICE_REQUEST && !TempCount);
+        RequestMode = KernelMode;
+        BtifParentIoctl(PARENT_QUEUE, Request, 1, 0, IOCTL_MTK_BTIF_TEMPERATURE);
+        CHECK(S.CompletionStatuses[S.Completions-1] == STATUS_INVALID_DEVICE_REQUEST && !TempCount);
+        Owner.ThermalActive = TRUE;
+        CHECK(BtifReadTemperature(&Owner, &Degrees) == STATUS_DEVICE_BUSY && !TempCount);
+        Owner.ThermalActive = FALSE;
+        BtifParentIoctl(PARENT_QUEUE, Request, sizeof(Degrees), 0, IOCTL_MTK_BTIF_TEMPERATURE);
+        NTSTATUS Status = S.CompletionStatuses[S.Completions-1];
+        CHECK(S.CompletionInfo[S.Completions-1] == (Test < 2 ? sizeof(Degrees) : 0));
+        CHECK(!S.Lock && !Owner.ThermalActive && !Owner.Faulted);
+        CHECK(TempCount == (Test == 4 ? 2 : 3) && TempCommands[0] == 1 &&
+              TempCommands[TempCount-1] == 3 && (Test == 4 || TempCommands[1] == 2));
+        if (Test < 2) CHECK(Status == STATUS_SUCCESS && Degrees == (Test ? -7 : 42));
+        else CHECK(Degrees == 333 && Status == (TempSilent ? STATUS_IO_TIMEOUT : STATUS_DEVICE_DATA_ERROR));
+        if (TempSilent || TempInvalid)
+            CHECK(BtifReadTemperature(&Owner, &Degrees) == STATUS_DEVICE_NOT_CONNECTED);
+        Settle();
+        CHECK(Stop() == STATUS_SUCCESS);
+        CHECK(BtifReadTemperature(&Owner, &Degrees) == STATUS_DEVICE_NOT_CONNECTED);
+        Release();
+    }
+}
+
 static void TestSharedRadio(void)
 {
     Fresh();
@@ -2076,18 +2144,35 @@ static void TestSharedRadio(void)
     CHECK(MtkRadioGetResult(&S.Channels, &FmFile, &Fm, FmTicket) == MtkRadioOk);
     CHECK(MtkRadioGetResult(&S.Channels, &GpsFile, &Gps, GpsTicket) == MtkRadioOk);
     CHECK(S.ClientControlFrames == 2 && !Owner.SharedTicket);
+    TempCount = TempSilent = TempInvalid = 0;
+    TempValue = 35;
+    LONG Degrees = 0;
+    CHECK(BtifReadTemperature(&Owner, &Degrees) == STATUS_SUCCESS && Degrees == 35);
+    CHECK(TempCount == 3 && !Owner.SharedTicket && !Owner.SharedUncertain);
+
+    // The WMT read reply is lost, but the concurrent GPS payload must be
+    // transmitted before the temperature request times out.
+    const UCHAR During[] = {0x42, 0x35};
+    CHECK(MtkRadioBeginWrite(&S.Channels, &GpsFile, &Gps, During, sizeof(During), &GpsTicket) == MtkRadioPending);
+    DataDuringThermal = TempCount = 0;
+    TempSilent = 2;
+    CHECK(BtifReadTemperature(&Owner, &Degrees) == STATUS_IO_TIMEOUT);
+    CHECK(DataDuringThermal == 1 && TempCount == 3 && TempCommands[2] == 3);
+    CHECK(MtkRadioGetResult(&S.Channels, &GpsFile, &Gps, GpsTicket) == MtkRadioOk);
+    CHECK(!Owner.Faulted && !Owner.SharedUncertain);
+    TempSilent = 0;
 
     const UCHAR Payload[] = {0x1a, 0x2b, 0x3c};
     CHECK(MtkRadioBeginWrite(&S.Channels, &GpsFile, &Gps, Payload, sizeof(Payload), &GpsTicket) == MtkRadioPending);
     CHECK(MtkRadioBeginWrite(&S.Channels, &FmFile, &Fm, Payload, sizeof(Payload), &FmTicket) == MtkRadioPending);
     S.RadioWake(S.RadioWakeContext);
     FireAckTimer();
-    CHECK(Owner.Mode.Link.TxLength && S.ClientDataFrames == 1);
+    CHECK(Owner.Mode.Link.TxLength && S.ClientDataFrames == 2);
     ULONG First = S.SharedTxCount - 1;
     ULONG Written = 0;
     WriteCommand((WDFREQUEST)(uintptr_t)657, &Written);
     Settle();
-    CHECK(Written == 3 && S.DataFrames == 1 && S.ClientDataFrames == 2);
+    CHECK(Written == 3 && S.DataFrames == 1 && S.ClientDataFrames == 3);
     CHECK(S.SharedTxChannels[First] == 1 && S.SharedTxChannels[First + 1] == 0 &&
           S.SharedTxChannels[First + 2] == 2);
     CHECK(MtkRadioGetResult(&S.Channels, &GpsFile, &Gps, GpsTicket) == MtkRadioOk &&
@@ -2532,11 +2617,12 @@ int main(void)
     TestDmaRepeats();
     TestQuietPeer();
     TestVendorStart();
+    TestThermal();
     TestSharedRadio();
     TestBackpressure();
     TestModeFailure();
     TestRemoval();
     TestStartAttempt();
-    printf("BTIF owner: %u checks passed (PnP, WCN0 access, WMT mode/radio gate, APDMA TX/RX IRQs, teardown, start attempt marker)\n", Checks);
+    printf("BTIF owner: %u checks passed (PnP, WCN0 access, WMT mode/radio gate and temperature, APDMA TX/RX IRQs, teardown, start attempt marker)\n", Checks);
     return 0;
 }

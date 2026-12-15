@@ -514,7 +514,7 @@ if '--test' in sys.argv and (usb or thermal or cpu):
     if thermal:
         # Model the PRM boundary here. --pmic-prm-test executes the real client and broker.
         test_sources=[test_source,sources[1]]
-        test_headers += [w/'MtkSpm/PmicPrm.h', w/'MtkSpm/Result.h']
+        test_headers += [w/'MtkSpm/PmicPrm.h', w/'MtkSpm/Result.h', w/'MtkBtif/Thermal.h']
     if usb:
         test_sources.append(w/'MtkBattery/ChargerCore.c')
         test_headers += [w/'MtkBattery'/name for name in
@@ -966,7 +966,7 @@ elif tpm_nv: source_files += [w/'EmuTpmNv'/name for name in ('NvStoreCore.h','Nv
 elif thermal:
     if 'ExGetPrmInterface' not in info:
         raise SystemExit('MtkThermal is missing the PMIC PRM client import')
-    source_files += [w/'MtkThermal/ThermalIo.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h']
+    source_files += [w/'MtkThermal/ThermalIo.h',w/'MtkBtif/Thermal.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h']
     source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in
                      ('MtkThermalCore.h','MtkGaugeCore.h','MtkPmicBroker.h')]
 elif wwan_driver: source_files += [w/'MtkWwan/MtkWwan.inf',w/'MtkWwan/test-package.py',w/'MtkWwan/test-ring.py',w/'MtkWwan/test-oid.py',w/'MtkWwan/NdisOidCallbackHarness.c',w/'MtkWwan/CcciMemoryHandoffTest.c',w/'MtkWwan/NdisCallbackCore.h',w/'MtkWwan/NdisCallbackCoreTest.c',w/'MtkWwan/DpmaifResources.h',w/'MtkWwan/DpmaifLayout.h',w/'MtkWwan/DpmaifLayoutTest.c',w/'MtkWwan/DpmaifHwCore.h',w/'MtkWwan/DpmaifHwCoreTest.c',w/'MtkWwan/DpmaifDma.h',w/'MtkWwan/DpmaifWdmDma.h',w/'MtkWwan/DpmaifSgCore.h',w/'MtkWwan/DpmaifTxPacket.h',w/'MtkWwan/DpmaifDescriptor.h',w/'MtkWwan/DpmaifRing.h',w/'MtkWwan/DpmaifBatCore.h',w/'MtkWwan/DpmaifBatCoreTest.c',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkCcciMemoryHandoff.h',root/'Platforms/Teclast/t70proPkg/Library/MemoryMapLib/MemoryMapLib.c',root/'Platforms/Teclast/t70proPkg/Tests/RuntimeMemoryTest.c',root/'Platforms/Teclast/t70proPkg/verify-acpi.py',root/'Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl']

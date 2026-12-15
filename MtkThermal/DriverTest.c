@@ -110,7 +110,8 @@ static size_t HardwareIdBytes;
 static ULONG MemoryDeletes, DeviceCreates, QueueCreates, InterfaceCreates, WaitLockCreates;
 
 static NTSTATUS TestGetInterfaces(const GUID *Guid, PDEVICE_OBJECT Physical, ULONG Flags, PZZWSTR *List) {
-    CHECK(Guid == &GUID_DEVINTERFACE_MTK_NTC && !Physical && !Flags && List && WaitLocked);
+    CHECK(Guid == (Device.SensorChannel == 0x300 ? &MtkBtifTemperatureInterface : &GUID_DEVINTERFACE_MTK_NTC));
+    CHECK(!Physical && !Flags && List && WaitLocked);
     InterfaceLookups++;
     if (!NT_SUCCESS(InterfaceStatus)) {
         *List = NULL;
@@ -237,6 +238,15 @@ static NTSTATUS TestAcpi(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target, WDFREQ
     CHECK(CurrentIrql == PASSIVE_LEVEL);
     CHECK(Options->Flags == WDF_REQUEST_SEND_OPTION_TIMEOUT && Options->Timeout == WDF_REL_TIMEOUT_IN_SEC(1));
     if (Target == TEST_PROVIDER) {
+        if (Device.SensorChannel == 0x300) {
+            CHECK(!Input && Output && Bytes && !Request && WaitLocked && Code == IOCTL_MTK_BTIF_TEMPERATURE);
+            CHECK(Output->u.BufferType.Length == sizeof(LONG));
+            ProviderReads++;
+            if (ProviderStatus != STATUS_SUCCESS) return ProviderStatus;
+            *(LONG *)Output->u.BufferType.Buffer = ProviderReading.MilliCelsius / 1000;
+            *Bytes = ProviderBytes;
+            return STATUS_SUCCESS;
+        }
         /* NTC0's buffered channel read, sent only on the open target. */
         CHECK(!Request && WaitLocked && Device.Provider == TEST_PROVIDER);
         CHECK(Code == (Device.SensorChannel > 0x100 ? IOCTL_MTK_READ_SOC_TEMP : IOCTL_MTK_READ_NTC));
@@ -891,6 +901,38 @@ static ULONG SensorThermalRead(NTSTATUS Expected) {
     return ThermalIo[1].Output;
 }
 
+static VOID CheckConnSensor(VOID) {
+    SensorFixture();
+    ChanValue = 0x301;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    ChanValue = 0x300;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    Device.ThermalWaitQueue = TEST_WAIT_QUEUE;
+    Device.ThermalTimer = TEST_TIMER;
+    Device.ThermalTimerLock = TEST_LOCK;
+    Device.ThermalStopping = TRUE;
+    SensorThermalRead(STATUS_DEVICE_NOT_READY);
+    CHECK(!InterfaceLookups);
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    ProviderBytes = sizeof(LONG);
+    ProviderReading.MilliCelsius = 42000;
+    CHECK(SensorThermalRead(STATUS_SUCCESS) == 3152);
+    ProviderReading.MilliCelsius = -7000;
+    CHECK(SensorThermalRead(STATUS_SUCCESS) == 2662);
+    ProviderReading.MilliCelsius = 126000;
+    SensorThermalRead(STATUS_DEVICE_DATA_ERROR);
+    ProviderReading.MilliCelsius = 37000;
+    ProviderBytes = sizeof(LONG) - 1;
+    SensorThermalRead(STATUS_DEVICE_DATA_ERROR);
+    ProviderStatus = STATUS_IO_TIMEOUT;
+    SensorThermalRead(STATUS_IO_TIMEOUT);
+    CHECK(ProviderReads == 5 && InterfaceLookups == 1 && TargetOpens == 1);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    SensorThermalRead(STATUS_DEVICE_NOT_READY);
+    CHECK(ProviderReads == 5 && !Maps && !CkstCalls);
+    CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS && ProviderDeletes == 1);
+}
+
 static VOID CheckSensor(VOID) {
     /* Prepare: no resources, CHAN from ACPI, never any MMIO. */
     SensorFixture();
@@ -1237,5 +1279,6 @@ int TestMain(VOID) {
     CheckThermalWait();
     CheckRole();
     CheckSensor();
+    CheckConnSensor();
     return Failure;
 }

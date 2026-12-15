@@ -95,6 +95,7 @@ NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST, WDFQUEUE);
 NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE, WDFREQUEST *);
 NTSTATUS WdfRequestMarkCancelableEx(WDFREQUEST, EVT_WDF_REQUEST_CANCEL *);
 NTSTATUS WdfRequestUnmarkCancelable(WDFREQUEST);
+int WdfRequestGetRequestorMode(WDFREQUEST);
 NTSTATUS WdfRequestRetrieveInputBuffer(WDFREQUEST, size_t, PVOID *, size_t *);
 NTSTATUS WdfRequestRetrieveOutputBuffer(WDFREQUEST, size_t, PVOID *, size_t *);
 VOID WdfRequestComplete(WDFREQUEST, NTSTATUS);

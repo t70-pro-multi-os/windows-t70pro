@@ -6,6 +6,7 @@
 #include <initguid.h>
 #include <Library/MtkThermalCore.h>
 #include "ThermalIo.h"
+#include "../MtkBtif/Thermal.h"
 #include "../MtkSpm/PmicPrm.h"
 
 #define AUXADC_TRIGGER_SET 0x08
@@ -32,6 +33,7 @@
 // Keep 0x100 invalid. Only NTC0 itself represents the maximum.
 #define LVTS_CHANNEL_BASE 0x100u
 #define PMIC_CHANNEL_BASE 0x200u
+#define CONSYS_CHANNEL 0x300u
 #define SENSOR_PATH_CHARS 1024u
 C_ASSERT(MTK_SOC_SENSOR_COUNT == MTK_LVTS_SENSOR_COUNT);
 
@@ -217,7 +219,7 @@ static NTSTATUS SensorPrepare(NTC_DEVICE *Device, WDFDEVICE Handle, WDFCMRESLIST
     Device->Handle = Handle;
     Status = NtcEvalInteger(Device, "CHAN", &Channel);
     if (!NT_SUCCESS(Status)) return Status;
-    if (Channel > 1 &&
+    if (Channel > 1 && Channel != CONSYS_CHANNEL &&
         !(Channel > LVTS_CHANNEL_BASE && Channel <= LVTS_CHANNEL_BASE + MTK_SOC_SENSOR_COUNT) &&
         !(Channel >= PMIC_CHANNEL_BASE && Channel < PMIC_CHANNEL_BASE + MTK_PMIC_THERMAL_SITES))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -517,7 +519,7 @@ static NTSTATUS LvtsRead(NTC_DEVICE *Device, ULONG SensorId, MTK_NTC_READING *Re
     return STATUS_SUCCESS;
 }
 
-/* Open NTC0's interface; the caller holds ProviderLock. The framework closes
+/* Open the selected NTC0 or BTIF interface; the caller holds ProviderLock. The framework closes
  * the target when NTC0 is query-removed and reopens it if the removal is
  * canceled. After a completed removal the target is closed, and this opens
  * whichever NTC0 instance has registered since. */
@@ -537,7 +539,9 @@ static NTSTATUS SensorOpenProvider(NTC_DEVICE *Device) {
         Device->Provider = NULL;
     }
 
-    Status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_MTK_NTC, NULL, 0, &Paths);
+    const GUID *Class = Device->SensorChannel == CONSYS_CHANNEL ?
+        &MtkBtifTemperatureInterface : &GUID_DEVINTERFACE_MTK_NTC;
+    Status = IoGetDeviceInterfaces(Class, NULL, 0, &Paths);
     if (Status != STATUS_SUCCESS) {
         if (Paths) ExFreePool(Paths);
         return NT_SUCCESS(Status) ? STATUS_DEVICE_NOT_READY : Status;
@@ -547,7 +551,7 @@ static NTSTATUS SensorOpenProvider(NTC_DEVICE *Device) {
     if (!Length) {
         Status = STATUS_DEVICE_NOT_READY;
     } else if (Length >= SENSOR_PATH_CHARS || Paths[Length + 1]) {
-        // Exactly one NTC0 is described; never guess among several.
+        // Each channel has a unique provider. Never guess among several.
         Status = STATUS_DEVICE_CONFIGURATION_ERROR;
     } else {
         Name.Buffer = Paths;
@@ -591,6 +595,31 @@ static NTSTATUS PmicSensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
     return Status;
 }
 
+/* Query the one active BTIF owner. Do not acquire a second radio lease
+ * or publish the vendor thermal fallback while the radio is unavailable. */
+static NTSTATUS ConnSensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
+    LONG Celsius = 0;
+    unsigned int Kelvin;
+    ULONG_PTR Bytes = 0;
+    WDF_MEMORY_DESCRIPTOR Output;
+    WDF_REQUEST_SEND_OPTIONS Options;
+    NTSTATUS Status;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output, &Celsius, sizeof(Celsius));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options, WDF_REL_TIMEOUT_IN_SEC(1));
+    WdfWaitLockAcquire(Device->ProviderLock, NULL);
+    Status = SensorOpenProvider(Device);
+    if (Status == STATUS_SUCCESS)
+        Status = WdfIoTargetSendIoctlSynchronously(Device->Provider, NULL, IOCTL_MTK_BTIF_TEMPERATURE,
+                                                   NULL, &Output, &Options, &Bytes);
+    WdfWaitLockRelease(Device->ProviderLock);
+    if (Status != STATUS_SUCCESS) return NT_SUCCESS(Status) ? STATUS_DEVICE_NOT_READY : Status;
+    if (Bytes != sizeof(Celsius) || Celsius < -40 || Celsius > 125 ||
+        !MtkThermalToAcpi(Celsius * 1000, &Kelvin)) return STATUS_DEVICE_DATA_ERROR;
+    *Reading = (MTK_NTC_READING){0, Celsius * 1000, Kelvin};
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS SensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
     BOOLEAN Lvts = Device->SensorChannel > LVTS_CHANNEL_BASE;
     ULONG Channel = Lvts ? Device->SensorChannel - LVTS_CHANNEL_BASE : Device->SensorChannel;
@@ -604,6 +633,7 @@ static NTSTATUS SensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
 
     if (!Device->Online) return STATUS_DEVICE_NOT_READY;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (Device->SensorChannel == CONSYS_CHANNEL) return ConnSensorRead(Device, Reading);
     if (Device->SensorChannel >= PMIC_CHANNEL_BASE) return PmicSensorRead(Device, Reading);
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input, &Channel, sizeof(Channel));
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output, &Sample, sizeof(Sample));

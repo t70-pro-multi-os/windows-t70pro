@@ -184,3 +184,23 @@ PMIC registers on the builder.
 ```sh
 ../.venv/bin/python Windows/MtkBtif/test-pmic.py
 ```
+
+## Connectivity temperature
+
+Version 1.0.9.0 publishes a kernel-only temperature request to MtkThermal
+0.1.5.0. The stock consys zone uses CNTS (HANA679C channel 0x300) and
+TCNS in RadioBtif.asl. Only a running shared BTIF session can supply a
+sample. A request cannot power on Bluetooth or claim a second DMA queue.
+
+The BTIF owner sends WMT opcode 0x11 on the existing STP channel. It enables
+measurement, reads a signed-magnitude Celsius byte, then disables measurement
+before reporting success. Each step is bounded to 150 ms. The sequence
+excludes other WMT function controls while HCI and shared data can proceed.
+After an ambiguous transaction the driver blocks more temperature requests
+on that MCU session because late replies have no transaction ID.
+
+Run test-owner.py for transport and client concurrency checks. The platform
+test Tests/test-stock-radio-thermal.py takes the extracted vendor_dlkm
+directory and effective DTB. It checks the original command and event bytes,
+the three calls and all 256 temperature byte conversions. The tests model
+radio traffic. Physical radio and temperature readings remain unverified.

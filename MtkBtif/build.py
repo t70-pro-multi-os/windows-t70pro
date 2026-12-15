@@ -123,7 +123,7 @@ def main():
     silicon = root / 'Silicon/MediaTek/MediaTekPkg'
     cores = [silicon/'Library/MtkStpCoreLib'/f'{name}.c'
              for name in ('MtkBtifCore', 'MtkStpCore', 'MtkStpFull', 'MtkWmtMode')]
-    inputs = [here/'Driver.c', here/'HciTransport.c', here/'HciTransport.h',
+    inputs = [here/'Thermal.h', here/'Driver.c', here/'HciTransport.c', here/'HciTransport.h',
               here/'BtifDma.c', here/'BtifDma.h', here/'VendorInit.c', here/'VendorInit.h',
               here/'MtkBtif.inf', here/'check-wdk.py', here.parent/'MtkConn/BtifInterface.h',
               here.parent/'kmdf_bind.py', Path(__file__).resolve(), *libraries, *cores]

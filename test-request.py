@@ -628,6 +628,7 @@ elif args.test_name=='MtkThermal':
               'per-site CHAN evaluation, resource rejection and no MMIO, mapping or clock method use',
               '13 LVTS zone channels to individual NTC0 IDs, reserved channel and invalid 16-bit sample rejection',
               'four MT6366 thermal zones, calibration reuse, PRM busy and timeout, invalid ADC values',
+              'connectivity temperature through the BTIF target, signed degrees, truncated and out-of-range replies, timeouts and D0 exit',
               'single-provider NTC0 lookup, remote target reuse, query-remove, cancel and completed removal',
               'skin temperature from NTC0 only when complete and self-consistent, threshold waits at the thermistor interval']
 elif args.test_name=='MtkGnss':

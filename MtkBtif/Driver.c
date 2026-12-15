@@ -7,6 +7,7 @@
 #include "VendorInit.h"
 #include <bcrypt.h>
 #include "BtifDma.h"
+#include "Thermal.h"
 #include "../MtkConn/BtifInterface.h"
 
 DRIVER_INITIALIZE DriverEntry;
@@ -39,6 +40,11 @@ typedef struct {
     MTK_CONN_BTIF_RADIO SharedRadio;
     MTK_WMT_FULL_CONTROL SharedControl;
     ULONGLONG SharedTicket;
+    // Owner->Lock protects all thermal state. No caller buffer crosses a wait.
+    ULONGLONG ThermalSession, ThermalToken, ThermalBlockedSession;
+    UCHAR ThermalCommand, ThermalRaw;
+    BOOLEAN ThermalActive, ThermalSent;
+    NTSTATUS ThermalStatus;
     BOOLEAN SharedUncertain, LastTxWasShared;
     MTK_BT_VENDOR_INIT Vendor;
     ULONG VendorAttempts;
@@ -849,7 +855,9 @@ static VOID BtifArmRetry(BTIF_OWNER *Owner, BOOLEAN SharedRetry)
     const MTK_STP_FULL_LINK *Link = &Owner->Mode.Link;
     if (!Owner->RadioReady || Owner->Faulted) return;
     ULONGLONG Now = BtifNowMs();
-    ULONGLONG Next = SharedRetry ? Now + 1U : (ULONGLONG)-1;
+    BOOLEAN ThermalRetry = Owner->ThermalActive && !Owner->ThermalSent &&
+                           Owner->ThermalStatus == STATUS_PENDING && !Owner->RxPaused;
+    ULONGLONG Next = (SharedRetry || ThermalRetry) ? Now + 1U : (ULONGLONG)-1;
     if (Link->TxLength && !Owner->RxPaused) {
         ULONGLONG Retry = Link->LastSendMs + MTK_STP_FULL_ACK_MS;
         ULONGLONG Limit = Link->FirstSendMs + MTK_STP_FULL_ACK_MS * (MTK_STP_FULL_RETRIES + 1U);
@@ -1144,14 +1152,56 @@ static VOID BtifExpireSharedRadio(BTIF_OWNER *Owner, ULONGLONG Now)
     }
 }
 
+/* Stock wmt_drv.ko WMT_THERM_CMD and WMT_THERM_{CTRL,READ}_EVT.
+ * Serialize the three commands with the normal WMT function controls.
+ * The STP owner remains responsible for ACKs, retries and DMA. */
+static BOOLEAN BtifThermalLive(const BTIF_OWNER *Owner)
+{
+    return Owner->Prepared && !Owner->Faulted && !Owner->Removed &&
+           Owner->Token && Owner->Token == Owner->ThermalToken &&
+           Owner->ModeSession && Owner->ModeSession == Owner->ThermalSession &&
+           Owner->HciEpoch && Owner->RadioReady && Owner->VendorReady &&
+           Owner->SharedRadio.Context && !Owner->SharedTicket && !Owner->SharedUncertain;
+}
+
+static VOID BtifThermalEvent(BTIF_OWNER *Owner, const MTK_STP_FRAME *Frame)
+{
+    if (!Owner->ThermalActive || !Owner->ThermalSent || !BtifThermalLive(Owner) ||
+        Owner->ThermalStatus != STATUS_PENDING) return;
+    unsigned Length = Owner->ThermalCommand == 2 ? 6U : 5U;
+    if (Frame->Length != Length || Frame->Data[0] != 2 ||
+        Frame->Data[2] != Length - 4 || Frame->Data[3] != 0 || Frame->Data[4] != 0) {
+        Owner->ThermalStatus = STATUS_DEVICE_DATA_ERROR;
+        return;
+    }
+    if (Length == 6) Owner->ThermalRaw = Frame->Data[5];
+    Owner->ThermalStatus = STATUS_SUCCESS;
+}
+
+static VOID BtifThermalTx(BTIF_OWNER *Owner)
+{
+    if (!BtifThermalLive(Owner) || Owner->ThermalSent ||
+        Owner->ThermalStatus != STATUS_PENDING || Owner->Mode.Link.TxLength) return;
+    UCHAR Command[] = {1, 0x11, 1, 0, Owner->ThermalCommand};
+    MTK_STP_STATUS Sent = MtkStpFullTransmit(&Owner->Mode.Link, MTK_STP_WMT_CHANNEL,
+                                            Command, sizeof(Command), Owner->Hci.NowMs);
+    if (Sent == MtkStpOk) Owner->ThermalSent = TRUE;
+    else if (Sent != MtkStpFull) Owner->ThermalStatus = STATUS_IO_DEVICE_ERROR;
+}
+
 static NTSTATUS BtifSharedTx(BTIF_OWNER *Owner, BOOLEAN *Repeat)
 {
     MTK_CONN_BTIF_RADIO *Shared = &Owner->SharedRadio;
     MTK_STP_FULL_LINK *Link = &Owner->Mode.Link;
     MTK_RADIO_TX_VIEW View;
+    BOOLEAN Thermal = Owner->ThermalActive && BtifThermalLive(Owner);
+    if (Thermal) BtifThermalTx(Owner);
     if (!Shared->Context || Link->TxLength || Owner->SharedUncertain ||
         !Shared->Next(Shared->Context, &View)) return STATUS_SUCCESS;
 
+    // A pending temperature reply serializes WMT controls only. Normal
+    // FM/GPS data can still occupy an available STP transmission slot.
+    if (Thermal && View.Operation != MtkRadioData) return STATUS_SUCCESS;
     const ULONGLONG Now = Owner->Hci.NowMs;
     if (View.Operation == MtkRadioData) {
         MTK_STP_STATUS Sent = MtkStpFullTransmit(Link, View.Function, View.Data, (unsigned)View.Bytes, Now);
@@ -1253,6 +1303,9 @@ static NTSTATUS BtifProcessFullBytes(BTIF_OWNER *Owner, const UCHAR *Bytes,
                     Io->EventsAvailable = Owner->Hci.Events.Count != 0;
                     Io->AclAvailable = Owner->Hci.Acl.Count != 0;
                 }
+            } else if (Frame.Channel == MTK_STP_WMT_CHANNEL && Frame.Length >= 2 &&
+                       Frame.Data[1] == 0x11) {
+                BtifThermalEvent(Owner, &Frame);
             } else if (Frame.Channel == MTK_STP_WMT_CHANNEL && Owner->SharedRadio.Context &&
                        (Owner->SharedTicket || (Owner->SharedUncertain && Frame.Length >= 2 && Frame.Data[1] == 6))) {
                 if (Owner->SharedTicket) BtifSharedEvent(Owner, &Frame);
@@ -1909,6 +1962,70 @@ static VOID BtifCompleteWrite(WDFREQUEST Request, ULONG Written, NTSTATUS Transf
     WdfRequestCompleteWithInformation(Request, Status, NT_SUCCESS(Status) ? sizeof(ULONG) : 0);
 }
 
+/* Called at PASSIVE_LEVEL with the lock held. Never sleep under it.
+ * Wake the normal service timer. Backpressure or a suspended radio can
+ * make the sample unavailable without resetting the shared transport. */
+static NTSTATUS BtifThermalStep(BTIF_OWNER *Owner, UCHAR Command)
+{
+    Owner->ThermalCommand = Command;
+    Owner->ThermalSent = FALSE;
+    Owner->ThermalStatus = STATUS_PENDING;
+    BOOLEAN Kicked = FALSE;
+    ULONGLONG Started = BtifNowMs();
+    for (;;) {
+        if (!BtifThermalLive(Owner)) return STATUS_DEVICE_NOT_CONNECTED;
+        if (Owner->ThermalStatus != STATUS_PENDING) return Owner->ThermalStatus;
+        if (BtifNowMs() - Started >= 150U) return STATUS_IO_TIMEOUT;
+        // Do not keep pushing the same pending timer back one millisecond.
+        if (!Owner->ThermalSent && !Owner->RxPaused && !Kicked) {
+            BtifWakeSharedRadio(Owner->RetryTimer);
+            Kicked = TRUE;
+        }
+        WdfWaitLockRelease(Owner->Lock);
+        LARGE_INTEGER Delay = { .QuadPart = -10000 };
+        NTSTATUS Wait = KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+        WdfWaitLockAcquire(Owner->Lock, NULL);
+        if (Wait != STATUS_SUCCESS) return ExactStatus(Wait);
+    }
+}
+
+static NTSTATUS BtifReadTemperature(BTIF_OWNER *Owner, LONG *Celsius)
+{
+    NTSTATUS Status = STATUS_DEVICE_NOT_CONNECTED;
+    WdfWaitLockAcquire(Owner->Lock, NULL);
+    if (Owner->ThermalActive) {
+        Status = STATUS_DEVICE_BUSY;
+    } else if (Owner->ModeSession && Owner->ThermalBlockedSession != Owner->ModeSession) {
+        Owner->ThermalSession = Owner->ModeSession;
+        Owner->ThermalToken = Owner->Token;
+        if (BtifThermalLive(Owner) && !Owner->RxPaused) {
+            Owner->ThermalActive = TRUE;
+            Status = BtifThermalStep(Owner, 1);
+            BOOLEAN Started = Owner->ThermalSent;
+            if (Status == STATUS_SUCCESS) Status = BtifThermalStep(Owner, 2);
+            // An enable may have reached firmware even when its reply was lost.
+            if (Started) {
+                NTSTATUS Off = BtifThermalStep(Owner, 3);
+                if (Off != STATUS_SUCCESS || Status != STATUS_SUCCESS) {
+                    // The protocol has no sequence field for late control replies.
+                    Owner->ThermalBlockedSession = Owner->ThermalSession;
+                    if (Status == STATUS_SUCCESS) Status = Off;
+                }
+            }
+            if (Status == STATUS_SUCCESS) {
+                UCHAR Raw = Owner->ThermalRaw;
+                LONG Value = (Raw & 0x80U) ? -(LONG)(Raw & 0x7fU) : (LONG)Raw;
+                if (Value < -40 || Value > 125) Status = STATUS_DEVICE_DATA_ERROR;
+                else *Celsius = Value;
+            }
+            Owner->ThermalActive = FALSE;
+            if (BtifThermalLive(Owner)) BtifWakeSharedRadio(Owner->RetryTimer);
+        }
+    }
+    WdfWaitLockRelease(Owner->Lock);
+    return Status;
+}
+
 VOID BtifParentIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
                      size_t InputLength, ULONG Code)
 {
@@ -1918,6 +2035,16 @@ VOID BtifParentIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
     SIZE_T InputBytes = 0, OutputBytes = 0, Returned = 0;
     NTSTATUS Status;
     BOOLEAN Forwarded = FALSE;
+    if (Code == IOCTL_MTK_BTIF_TEMPERATURE) {
+        Status = STATUS_INVALID_DEVICE_REQUEST;
+        if (!InputLength && OutputLength == sizeof(LONG) &&
+            WdfRequestGetRequestorMode(Request) == KernelMode && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(LONG), &Output, &OutputBytes);
+            if (Status == STATUS_SUCCESS) Status = BtifReadTemperature(Owner, Output);
+        }
+        WdfRequestCompleteWithInformation(Request, Status, Status == STATUS_SUCCESS ? sizeof(LONG) : 0);
+        return;
+    }
     if (!BtifIsBthxIoctl(Code)) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
         return;
@@ -2095,6 +2222,8 @@ NTSTATUS BtifDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_IO_QUEUE_CONFIG Queue;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&Queue, WdfIoQueueDispatchParallel);
     Queue.PowerManaged = WdfFalse;
+    Status = WdfDeviceCreateDeviceInterface(Device, &MtkBtifTemperatureInterface, NULL);
+    if (!NT_SUCCESS(Status)) return ExactStatus(Status);
     Queue.EvtIoDeviceControl = BtifParentIoctl;
     Status = WdfIoQueueCreate(Device, &Queue, WDF_NO_OBJECT_ATTRIBUTES, &Owner->ParentQueue);
     if (!NT_SUCCESS(Status)) return ExactStatus(Status);
