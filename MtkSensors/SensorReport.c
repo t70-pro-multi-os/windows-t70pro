@@ -22,6 +22,14 @@ static const MTK_WIN_SENSOR_LIMITS Limits[MtkWinSensorCount] = {
     [MtkWinGravityVector] = { 10U, 100U, 200U, { 0.02f, 0.02f, 0.02f } },
     [MtkWinLinearAccelerometer] = { 10U, 100U, 200U, { 0.02f, 0.02f, 0.02f } },
     [MtkWinSimpleOrientation] = { 120U, 120U, 120U, { 0.0f, 0.0f, 0.0f } },
+    [MtkWinEuler] = { 5U, 50U, 200U, { 0 } },
+    [MtkWinRawMag] = { 20U, 50U, 200U, { 0 } },
+    [MtkWinRawGyro] = { 3U, 50U, 80U, { 0 } },
+    [MtkWinSignificantMotion] = { 1U, 50U, 100U, { 0 } },
+    [MtkWinStepDetector] = { 1U, 50U, 100U, { 0 } },
+    [MtkWinTilt] = { 1U, 50U, 100U, { 0 } },
+    [MtkWinWakeGesture] = { 1U, 50U, 100U, { 0 } },
+    [MtkWinRawAccel] = { 3U, 50U, 80U, { 0 } },
 };
 
 unsigned MtkWinThresholdCount(MTK_WIN_SENSOR Sensor)

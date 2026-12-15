@@ -61,6 +61,27 @@ stock HAL's.
 | Orientation, RelativeOrientation, GeomagneticOrientation | 11, 15, 20 |
 | SimpleDeviceOrientation (display auto-rotation) | 27 |
 
+## Additional SCP reports
+
+The following SensorsCx custom sensors use the vendor subtype
+`{5C1E0D3A-8F42-4B6E-9A71-3D2C6B8E41xx}`, with the hub type in the
+last byte (hexadecimal). Read the timestamp and the indicated
+`PKEY_SensorData_CustomValue0` through `CustomValue5` fields as applicable.
+Each field is VT_R4, scaled by the gain from the hub list, in the original
+SCP frame. This preserves the uncalibrated axes and their bias values.
+
+| Report | Hub type | Number of values |
+| --- | --- | --- |
+| Euler angles | 3 | 3 |
+| Uncalibrated magnetic field, gyroscope, acceleration | 14, 16, 35 | 6 |
+| Significant motion, step detector, tilt, wake gesture | 17, 18, 22, 23 | 1 |
+
+Events are available during D0. System wake requires a separate verified
+wake interrupt path. A repeated trigger with the same value is still
+delivered. Enumeration uses up to three list requests, keeps the most
+complete usable reply and fails if no recognized sensor responds. An SCP
+restart refreshes the list and registers newly available sensor types.
+
 ## Diagnostics
 
 `MtkSensorsDiag` (REG_BINARY, `Diagnostics.h`) records the stage reached,

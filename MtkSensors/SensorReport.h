@@ -39,6 +39,14 @@ typedef enum {
     MtkWinGravityVector,
     MtkWinLinearAccelerometer,
     MtkWinSimpleOrientation,
+    MtkWinEuler,
+    MtkWinRawMag,
+    MtkWinRawGyro,
+    MtkWinSignificantMotion,
+    MtkWinStepDetector,
+    MtkWinTilt,
+    MtkWinWakeGesture,
+    MtkWinRawAccel,
     MtkWinSensorCount
 } MTK_WIN_SENSOR;
 

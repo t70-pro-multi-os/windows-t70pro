@@ -34,7 +34,7 @@
 #define SNS_LIST_MS 1000U
 #define SNS_LIST_ATTEMPTS 3U
 #define SNS_QUEUE 24U
-#define SNS_MAX_DATA 6U
+#define SNS_MAX_DATA 7U
 #define SNS_MAX_PROPERTIES 5U
 #define SNS_MAX_ENUM 7U
 #define SNS_MAX_THRESHOLDS 3U
@@ -71,6 +71,7 @@ typedef struct {
     uint64_t StepTimeNs;
     int64_t StepDurationMs;
     GUID TypeGuid;
+    GUID SubTypeGuid;
     GUID CategoryGuid;
     GUID UniqueId;
     WCHAR Manufacturer[17];
@@ -102,6 +103,8 @@ struct _SNS_DEVICE {
     MTK_HUB_LINK Link;
     MTK_HUB_RING Rings[MtkHubPayloadCount];
     MTK_HUB_LIST List;
+    MTK_HUB_LIST CandidateList;
+    uint8_t ListBytes[0x1000];
     BOOLEAN HubUp;          /* bring-up completed */
     BOOLEAN Running;        /* READY handling restarts the hub */
     BOOLEAN ReadySeen;
@@ -213,6 +216,30 @@ static const SNS_KIND SnsKinds[MtkWinSensorCount] = {
         4.0f, 0.0012f / MTK_STANDARD_GRAVITY },
     [MtkWinSimpleOrientation] = { MtkHubDeviceOrientation, &GUID_SensorType_SimpleDeviceOrientation, &GUID_SensorCategory_Orientation, 2,
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_SimpleDeviceOrientation },
+        { NULL }, 0.0f, 0.0f },
+    [MtkWinEuler] = { MtkHubOrientation, &GUID_SensorType_Custom, &GUID_SensorCategory_Other, 4,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_CustomValue0, &PKEY_SensorData_CustomValue1, &PKEY_SensorData_CustomValue2 },
+        { NULL }, 0.0f, 0.0f },
+    [MtkWinRawMag] = { MtkHubMagnetometerUncalibrated, &GUID_SensorType_Custom, &GUID_SensorCategory_Other, 7,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_CustomValue0, &PKEY_SensorData_CustomValue1, &PKEY_SensorData_CustomValue2, &PKEY_SensorData_CustomValue3, &PKEY_SensorData_CustomValue4, &PKEY_SensorData_CustomValue5 },
+        { NULL }, 0.0f, 0.0f },
+    [MtkWinRawGyro] = { MtkHubGyroscopeUncalibrated, &GUID_SensorType_Custom, &GUID_SensorCategory_Other, 7,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_CustomValue0, &PKEY_SensorData_CustomValue1, &PKEY_SensorData_CustomValue2, &PKEY_SensorData_CustomValue3, &PKEY_SensorData_CustomValue4, &PKEY_SensorData_CustomValue5 },
+        { NULL }, 0.0f, 0.0f },
+    [MtkWinSignificantMotion] = { MtkHubSignificantMotion, &GUID_SensorType_Custom, &GUID_SensorCategory_Other, 2,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_CustomValue0 },
+        { NULL }, 0.0f, 0.0f },
+    [MtkWinStepDetector] = { MtkHubStepDetector, &GUID_SensorType_Custom, &GUID_SensorCategory_Other, 2,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_CustomValue0 },
+        { NULL }, 0.0f, 0.0f },
+    [MtkWinTilt] = { MtkHubTilt, &GUID_SensorType_Custom, &GUID_SensorCategory_Other, 2,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_CustomValue0 },
+        { NULL }, 0.0f, 0.0f },
+    [MtkWinWakeGesture] = { MtkHubWakeGesture, &GUID_SensorType_Custom, &GUID_SensorCategory_Other, 2,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_CustomValue0 },
+        { NULL }, 0.0f, 0.0f },
+    [MtkWinRawAccel] = { MtkHubAccelerometerUncalibrated, &GUID_SensorType_Custom, &GUID_SensorCategory_Other, 7,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_CustomValue0, &PKEY_SensorData_CustomValue1, &PKEY_SensorData_CustomValue2, &PKEY_SensorData_CustomValue3, &PKEY_SensorData_CustomValue4, &PKEY_SensorData_CustomValue5 },
         { NULL }, 0.0f, 0.0f },
 };
 
@@ -404,6 +431,19 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
     BOOLEAN Reset = FALSE;
     uint32_t Steps = 0;
 
+    if (S->Kind >= MtkWinEuler) {
+        /* Keep the hub coordinate frame and all six components including bias.
+         * Deliver every trigger, even when consecutive payloads are identical. */
+        unsigned Count = SnsKinds[S->Kind].DataCount - 1U;
+        if (!MtkHubScale(&D->List, Item, Scaled, Count)) return FALSE;
+        if (Count > 1 && !MtkReportDue(&S->Report, S->Kind, Scaled, TimeNs)) return FALSE;
+        MtkReportCommit(&S->Report, S->Kind, Scaled, TimeNs);
+        for (unsigned Index = 0; Index < Count; ++Index) SnsSetFloat(&Pairs[1 + Index], Scaled[Index]);
+        Pairs[0].Value.vt = VT_FILETIME;
+        Pairs[0].Value.filetime.dwLowDateTime = (DWORD)FileTime;
+        Pairs[0].Value.filetime.dwHighDateTime = (DWORD)((ULONGLONG)FileTime >> 32);
+        return TRUE;
+    }
     if (!MtkHubScale(&D->List, Item, Scaled, 4)) return FALSE;
     switch (S->Kind) {
     case MtkWinAccelerometer: case MtkWinGyrometer: case MtkWinMagnetometer:
@@ -555,6 +595,7 @@ static NTSTATUS SnsEnable(SNS_DEVICE *D, SNS_SENSOR *S)
 {
     uint8_t Payload[16];
     uint8_t Bytes = MtkHubEnablePayload(Payload, MtkReportHubPeriodNs(S->Kind, S->Report.IntervalMs), 0);
+    if (!MtkHubListHas(&D->List, S->HubType)) return STATUS_DEVICE_NOT_READY;
     NTSTATUS Status = SnsControl(D, S->HubType, MtkHubEnable, Payload, Bytes);
     if (NT_SUCCESS(Status)) { S->Enabled = TRUE; D->Diag.EnabledMask |= SnsBit(S->Kind); }
     return Status;
@@ -631,6 +672,7 @@ static VOID SnsLoadCalibration(SNS_DEVICE *D)
 // ---- Notification handling ------------------------------------------------
 
 static NTSTATUS SnsRestartHub(SNS_DEVICE *D);
+static NTSTATUS SnsCreateSensors(SNS_DEVICE *D);
 
 /* Read the data ring up to the notified position; returns TRUE if items are
  * left because the report queue is full. */
@@ -825,11 +867,10 @@ static BOOLEAN SnsWaitFlag(SNS_DEVICE *D, BOOLEAN *Flag, ULONG Ms)
 {
     ULONGLONG Start = GetTickCount64();
     for (;;) {
-        while (SnsPoll(D)) {
-        }
+        BOOLEAN Received = SnsPoll(D);
         if (*Flag) return TRUE;
         if (GetTickCount64() - Start >= Ms) return FALSE;
-        Sleep(1);
+        if (!Received) Sleep(1);
     }
 }
 
@@ -839,23 +880,39 @@ static NTSTATUS SnsReadList(SNS_DEVICE *D)
 {
     MTK_HUB_RING *Ring = &D->Rings[MtkHubPayloadList];
     const uint32_t Base = SnsShare[MtkHubPayloadList].Offset + MTK_HUB_RING_HEADER;
-    static uint8_t Bytes[0x1000];
+    unsigned Best = 0;
+    uint8_t *Bytes = D->ListBytes;
     for (unsigned Attempt = 0; Attempt < SNS_LIST_ATTEMPTS; ++Attempt) {
         uint32_t Total = 0, Offset = 0, Span = 0;
         Ring->Read = 0;
         SnsRingStoreRead(D, MtkHubPayloadList);
         D->ListSeen = FALSE;
         if (!NT_SUCCESS(SnsNotify(D, MtkHubNotifyList)) || !SnsWaitFlag(D, &D->ListSeen, SNS_LIST_MS)) continue;
-        while (MtkHubRingSpan(Ring, D->ListWrite, &Offset, &Span) == MtkHubOk && Total + Span <= sizeof(Bytes)) {
+        while (MtkHubRingSpan(Ring, D->ListWrite, &Offset, &Span) == MtkHubOk && Total + Span <= sizeof(D->ListBytes)) {
             SnsReadWords(D, SnsAux, Base + Offset, Bytes + Total, Span);
             Total += Span;
             MtkHubRingAdvance(Ring, Span);
         }
         SnsRingStoreRead(D, MtkHubPayloadList);
-        MtkHubListReset(&D->List);
-        if (MtkHubListParse(&D->List, Bytes, Total) == MtkHubOk) return STATUS_SUCCESS;
+        MtkHubListReset(&D->CandidateList);
+        if (MtkHubListParse(&D->CandidateList, Bytes, Total) != MtkHubOk) continue;
+        unsigned Available = 0;
+        for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
+            if (MtkHubListHas(&D->CandidateList, SnsKinds[Kind].HubType)) ++Available;
+        }
+        if (Available > Best) {
+            D->List = D->CandidateList;
+            Best = Available;
+        }
+        if (Best == MtkWinSensorCount) break;
+        if (Attempt + 1 < SNS_LIST_ATTEMPTS) Sleep(10);
     }
-    return STATUS_DEVICE_NOT_READY;
+    if (!Best) return STATUS_DEVICE_NOT_READY;
+    D->Diag.ListCount = D->List.Count;
+    SnsZero(D->Diag.ListMask, sizeof(D->Diag.ListMask));
+    for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type)
+        if (MtkHubListHas(&D->List, Type)) D->Diag.ListMask[Type / 32U] |= 1U << (Type % 32U);
+    return STATUS_SUCCESS;
 }
 
 /* READY handshake, shared memory, time base, list; caller holds the lock. */
@@ -869,7 +926,12 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D)
     D->Link.Sequence = 0;
     MtkHubCancelPending(&D->Link);
     /* Discard what an earlier driver instance left pending. */
+    Start = GetTickCount64();
     while (SnsPoll(D)) {
+        if (GetTickCount64() - Start >= SNS_READY_MS) {
+            SnsStage(D, MtkSnsStageReady, STATUS_IO_TIMEOUT);
+            return STATUS_IO_TIMEOUT;
+        }
     }
     D->ReadySeen = FALSE;
     Start = GetTickCount64();
@@ -888,10 +950,6 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D)
     if (!NT_SUCCESS(Status)) return Status;
 
     Status = SnsReadList(D);
-    D->Diag.ListCount = D->List.Count;
-    SnsZero(D->Diag.ListMask, sizeof(D->Diag.ListMask));
-    for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type)
-        if (MtkHubListHas(&D->List, Type)) D->Diag.ListMask[Type / 32U] |= 1U << (Type % 32U);
     SnsStage(D, MtkSnsStageList, Status);
     if (!NT_SUCCESS(Status)) return Status;
 
@@ -936,6 +994,12 @@ static NTSTATUS SnsRestartHub(SNS_DEVICE *D)
     Status = SnsShareMemory(D);
     if (NT_SUCCESS(Status)) Status = SnsTimeSync(D);
     if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageShare, Status); return Status; }
+    D->Running = FALSE;
+    Status = SnsReadList(D);
+    D->Running = TRUE;
+    if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageList, Status); return Status; }
+    Status = SnsCreateSensors(D);
+    if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageSensors, Status); return Status; }
     D->RestartPending = FALSE;
     SnsRestoreConfig(D);
     Status = SnsResume(D);
@@ -984,6 +1048,14 @@ static VOID SnsDescribe(SNS_DEVICE *D, SNS_SENSOR *S)
     }
     if (S->Kind == MtkWinAmbientLight) { SnsSetKey(&P[Count], &DEVPKEY_LightSensor_AutoBrightnessPreferred); SnsSetBool(&P[Count++], TRUE); }
     if (S->Kind == MtkWinProximity) { SnsSetKey(&P[Count], &DEVPKEY_Sensor_ProximityType); SnsSetUlong(&P[Count++], ProximityType_ObjectProximity); }
+    if (S->Kind >= MtkWinEuler) {
+        S->SubTypeGuid = SnsUniqueBase;
+        S->SubTypeGuid.Data4[6] = 0x41;
+        S->SubTypeGuid.Data4[7] = S->HubType;
+        SnsSetKey(&P[Count], &DEVPKEY_Sensor_VendorDefinedSubType);
+        P[Count].Value.vt = VT_CLSID;
+        P[Count++].Value.puuid = &S->SubTypeGuid;
+    }
     S->Enumeration.List.Count = Count;
 
     SENSOR_COLLECTION_LIST_INIT(&S->Properties.List, sizeof(S->Properties));
@@ -1067,7 +1139,7 @@ NTSTATUS SnsStart(SENSOROBJECT Object)
     if (!S) return STATUS_INVALID_PARAMETER;
     D = S->Device;
     WdfWaitLockAcquire(D->Lock, NULL);
-    if (!D->HubUp) Status = STATUS_DEVICE_NOT_READY;
+    if (!D->HubUp || D->RestartPending) Status = STATUS_DEVICE_NOT_READY;
     else {
         MtkReportRestart(&S->Report);
         Status = SnsEnable(D, S);
