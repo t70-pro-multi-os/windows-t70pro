@@ -251,6 +251,7 @@ static BOOLEAN UfsDumpRecover(UFS_DEVICE *D);
 static BOOLEAN UfsDumpStartIo(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S);
 HW_FIND_ADAPTER UfsFind;
 HW_INITIALIZE UfsInitialize;
+HW_BUILDIO UfsBuildIo;
 HW_STARTIO UfsStartIo;
 HW_INTERRUPT UfsInterrupt;
 HW_TIMER UfsTimer;
@@ -2118,8 +2119,83 @@ static BOOLEAN UfsDumpStartIo(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
 #ifndef UFS_DIRECT_TRANSFERS
 #define UFS_DIRECT_TRANSFERS 0
 #endif
+/* Storport's power SRB is a notification. The retained Stop/Restart path
+ * or the filter's completed private operations own the actual transition. */
+static UCHAR UfsPowerSrbStatus(const UFS_DEVICE *D,const SCSI_POWER_REQUEST_BLOCK *S) {
+  BOOLEAN D0,Ready,Retained;
+  if(S->Length!=sizeof(*S) ||
+     (S->SrbPowerFlags&~SRB_POWER_FLAGS_ADAPTER_REQUEST) ||
+     (S->DevicePowerState!=StorPowerDeviceD0 && S->DevicePowerState!=StorPowerDeviceD3))
+    return SRB_STATUS_INVALID_REQUEST;
+  if(!(S->SrbPowerFlags&SRB_POWER_FLAGS_ADAPTER_REQUEST) && (S->PathId || S->TargetId || S->Lun))
+    return SRB_STATUS_NO_DEVICE;
+  if(!D->Registers || !D->Dma || D->StopRequested || D->StopPermanent ||
+     D->DmaQuarantined || D->IrqMaskUnverified) return SRB_STATUS_ERROR;
+  if(D->MiniPowerActive || D->Pending || D->Transport.Active || D->Transport.UicPending ||
+     D->Transport.Hibernate8CommandDone || D->Transport.StopInProgress) return SRB_STATUS_BUSY;
+
+  D0=(BOOLEAN)(S->DevicePowerState==StorPowerDeviceD0);
+  Ready=(BOOLEAN)(D->Stage==UfsReady && D->Transport.Attached && !D->Transport.Faulted);
+  Retained=(BOOLEAN)(D->Stage==UfsStopped && D->Restartable && !D->Transport.Attached &&
+                     !D->Transport.Faulted);
+  if(!D->MiniPowerAdmissionClosed) {
+    /* This includes a filter which forwarded D3 after a read-only preflight
+     * refusal. Storport can keep the link live and detach the idle lists. */
+    if(!D->MiniPowerState) return SRB_STATUS_BUSY;
+    if(D->MiniPowerState!=MtkUfsMiniPowerActive || D->MiniPowerFlags) return SRB_STATUS_ERROR;
+    if(D0 && D->Stage==UfsStarting && D->RestartPending &&
+       !D->Transport.Attached && !D->Transport.Faulted) return SRB_STATUS_SUCCESS;
+    if(!Ready && !Retained) return SRB_STATUS_ERROR;
+    if(!D0 && Ready && (D->DpcRunning || D->DpcScheduled || D->WorkFlags)) return SRB_STATUS_BUSY;
+    return SRB_STATUS_SUCCESS;
+  }
+
+  if(D->MiniPowerResult!=MtkUfsPowerSuccess || D->MiniPowerOperation!=UfsPowerOpNone ||
+     !D->MiniPowerGeneration || D->MiniPowerOperationGeneration!=D->MiniPowerGeneration ||
+     D->MiniPowerFlags!=MTK_UFS_POWER_DEVICE_DOWN_ACKED) return SRB_STATUS_ERROR;
+  /* StopHost retires HCE and the DMA lists. An explicit S4 needs the retained
+   * host for dump I/O. D0 leaves I/O closed until the filter's RestartHost. */
+  if(D->MiniPowerState==MtkUfsMiniPowerHostStopped && D->MiniPowerLastOperation==UfsPowerOpStopHost &&
+     D->Stage==UfsStopped && !D->Transport.Attached && !D->Restartable)
+    return (D0 || S->PowerAction!=StorPowerActionHibernate)?SRB_STATUS_SUCCESS:SRB_STATUS_ERROR;
+
+  if(D->MiniPowerState!=MtkUfsMiniPowerDevicePrepared ||
+     D->MiniPowerLastOperation!=UfsPowerOpPrepareDevice || (!Ready && !Retained))
+    return SRB_STATUS_ERROR;
+  /* DevicePrepared without StopHost is the filter's retained S4 path.
+   * Storport may omit the system action on a device power notification. */
+  if(D0) return SRB_STATUS_SUCCESS;
+  if(S->PowerAction!=StorPowerActionHibernate && S->PowerAction!=StorPowerActionNone)
+    return SRB_STATUS_ERROR;
+  if(Ready && (D->DpcRunning || D->DpcScheduled || D->WorkFlags)) return SRB_STATUS_BUSY;
+  return SRB_STATUS_SUCCESS;
+}
+
+static BOOLEAN UfsCompletePowerSrbLocked(PVOID Extension,PVOID Context) {
+  UFS_DEVICE *D=Extension;
+  PSCSI_POWER_REQUEST_BLOCK S=Context;
+  S->SrbStatus=UfsPowerSrbStatus(D,S);
+  StorPortNotification(RequestComplete,D,(PSCSI_REQUEST_BLOCK)S);
+  return TRUE;
+}
+
+BOOLEAN UfsBuildIo(PVOID Extension,PSCSI_REQUEST_BLOCK S) {
+  if(!S || S->Function!=SRB_FUNCTION_POWER) return TRUE;
+  /* Complete at first delivery so a paused queue cannot defer the SRB to
+   * StartIo. Synchronize with Stop/Restart and private power operations. */
+  (void)UfsStartIo(Extension,S);
+  return FALSE;
+}
+
 BOOLEAN UfsStartIo(PVOID Extension,PSCSI_REQUEST_BLOCK S) {
+  UFS_DEVICE *D=Extension;
   UFS_START Start;
+  if(D && S && S->Function==SRB_FUNCTION_POWER) {
+    if(!D->DumpMode && StorPortSynchronizeAccess(D,UfsCompletePowerSrbLocked,S)) return TRUE;
+    S->SrbStatus=D->DumpMode?SRB_STATUS_INVALID_REQUEST:SRB_STATUS_ERROR;
+    StorPortNotification(RequestComplete,D,S);
+    return TRUE;
+  }
   if(Extension && S && ((UFS_DEVICE *)Extension)->DumpMode) return UfsDumpStartIo(Extension,S);
   Start.Request=S; Start.List=NULL;
   if(!UFS_DIRECT_TRANSFERS) return StorPortSynchronizeAccess(Extension,UfsStartLocked,&Start);
@@ -2207,6 +2283,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath) {
   H.HwInitializationDataSize=sizeof(H); H.AdapterInterfaceType=ACPIBus;
   H.HwFindAdapter=UfsFind; H.HwInitialize=UfsInitialize; H.HwStartIo=UfsStartIo;
   H.HwInterrupt=UfsInterrupt; H.HwResetBus=UfsReset; H.HwAdapterControl=UfsControl;
+  if(DriverObject) H.HwBuildIo=UfsBuildIo;
   H.DeviceExtensionSize=DriverObject?sizeof(UFS_DEVICE):UFS_DUMP_EXTENSION_BYTES;
   H.SrbExtensionSize=16; H.NumberOfAccessRanges=2;
   H.MapBuffers=STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE; H.NeedPhysicalAddresses=TRUE;

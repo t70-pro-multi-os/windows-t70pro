@@ -31,8 +31,8 @@ def section(text, name):
 def has_id(text, hardware_id):
     return "%Description%=Install,ACPI" + chr(92) + hardware_id in text
 
-for label, text, version in (("MtkUfs", ufs, "12/12/2026,0.3.4.3"),
-                             ("MtkUfsPower", power, "12/12/2026,0.2.6.1")):
+for label, text, version in (("MtkUfs", ufs, "12/12/2026,0.3.4.4"),
+                             ("MtkUfsPower", power, "12/12/2026,0.2.6.2")):
     assert has_id(text, "HANA678B"), label
     service = section(text, "Service")
     assert service.get("servicetype") == "1", label
@@ -51,7 +51,7 @@ assert section(power, "Install.NT.Filters").get("addfilter") == "MtkUfsPower,,Uf
 assert section(power, "UfsPowerFilter").get("filterposition") == "Upper"
 
 assert has_id(sd, "HANA6792")
-assert section(sd, "Version").get("driverver") == "12/12/2026,0.2.15.0"
+assert section(sd, "Version").get("driverver") == "12/12/2026,0.2.15.1"
 sd_service = section(sd, "Service")
 assert sd_service.get("servicetype") == "1"
 assert sd_service.get("starttype") == "3"

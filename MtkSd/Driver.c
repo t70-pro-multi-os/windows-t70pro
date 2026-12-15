@@ -2,6 +2,8 @@
 #include <ntifs.h>
 #include <acpiioct.h>
 #include <sdport.h>
+#include <initguid.h>
+#include <wdmguid.h>
 #include "SdCommand.h"
 #include "SdHost.h"
 #include "SdPower.h"
@@ -85,6 +87,10 @@
 #define SD_DUMP_PIO_BYTES 512U
 #define MSDC_CFG_PIO (1U << 3)
 #define SD_FIFO_CLEAR_US 1000U
+#define SD_MEDIA_ABSENT_NOTIFY  0x80U
+#define SD_MEDIA_PRESENT_NOTIFY 0x81U
+#define SD_MEDIA_CHECK_PENDING  0x01U
+#define SD_MEDIA_LOSS_PENDING   0x02U
 
 C_ASSERT(MTK_SD_DMA_TABLE_BYTES <= SD_BUFFER_OFFSET);
 C_ASSERT(SD_DMA_MAX_SEGMENTS <= MTK_SD_DMA_MAX_DESCRIPTORS);
@@ -221,6 +227,14 @@ typedef struct {
     NTSTATUS DumpStatus;
     PUCHAR Bounce;          /* PIO data: the common buffer, or DumpPio */
     DECLSPEC_ALIGN(8) UCHAR DumpPio[SD_DUMP_PIO_BYTES];
+    ACPI_INTERFACE_STANDARD2 CardNotify;
+    PIO_WORKITEM CardDetectWork;
+    KEVENT CardDetectIdle;
+    // Protected by Lock. A removal stays latched even if the pin is high
+    // again by the time the worker runs.
+    ULONG CardDetectPending;
+    BOOLEAN CardDetectQueued;
+    BOOLEAN CardDetectClosing;
     PIO_WORKITEM RecordWork;
     volatile LONG RecordState;
     volatile LONG RecordDirty;
@@ -1683,26 +1697,12 @@ Quiesce(MTK_SD_SLOT *Slot, PSDPORT_REQUEST *Aborted)
     return false;
 }
 
-/*
- * Samples GPIO7 through SDCD. The caller holds Slot->Control at PASSIVE or
- * APC level. SDPORT has no card-detect interrupt for this slot while the host
- * is in D0: without a GpioIo it arms the ACPI GpioInt only while the host is
- * powered down, and an MSDC1 interrupt cannot see GPIO7. A host reset, which
- * SDPORT issues after a failed request, therefore samples the pin again so a
- * card removed during I/O fails later requests at once with no media.
- */
-static BOOLEAN
-SampleCardDetect(MTK_SD_SLOT *Slot)
+/* Lock held. A confirmed removal invalidates any retained card context.
+ * Finding a card again updates presence; a bus reset clears the removal. */
+static void
+ObserveCardPresenceLocked(MTK_SD_SLOT *Slot, BOOLEAN Present, BOOLEAN Removal)
 {
-    ULONGLONG State = 0;
-    BOOLEAN Present, Known;
-    KIRQL Irql;
-
-    Known = Slot->Removing || (AcpiInteger(Slot, "SDCD", false, 0, &State) && State <= 1);
-    KeAcquireSpinLock(&Slot->Lock, &Irql);
-    // SDPORT takes a Boolean. Keep the last observation until SDCD can prove a change.
-    Present = Known ? State == 1 : Slot->CardPresent;
-    if (!Present && Slot->CardPresent) {
+    if (!Present && (Slot->CardPresent || Removal)) {
         Slot->CardRemoved = TRUE;
         if (Slot->ContextValid) {
             Slot->ContextValid = FALSE;
@@ -1713,9 +1713,167 @@ SampleCardDetect(MTK_SD_SLOT *Slot)
         }
     }
     Slot->CardPresent = Present;
+}
+
+/* The caller holds Control at PASSIVE or APC level. SDCD reads the stock
+ * GPIO7 input independently of the MSDC1 clock. Resets also sample it for
+ * firmware and Windows images that do not deliver ACPI notifications. */
+static BOOLEAN
+SampleCardDetect(MTK_SD_SLOT *Slot)
+{
+    ULONGLONG State = 0;
+    BOOLEAN Present, Known;
+    KIRQL Irql;
+
+    Known = Slot->Removing || (AcpiInteger(Slot, "SDCD", false, 0, &State) && State <= 1);
+    KeAcquireSpinLock(&Slot->Lock, &Irql);
+    Present = Known ? State == 1 : Slot->CardPresent;
+    if (Known) {
+        ObserveCardPresenceLocked(Slot, Present, FALSE);
+    }
     KeReleaseSpinLock(&Slot->Lock, Irql);
     SdNote(Slot, Known ? (ULONG)State : 0xffffffffU, Present);
     return Present;
+}
+
+static VOID
+CardDetectWorker(PDEVICE_OBJECT Device, PVOID Context)
+{
+    MTK_SD_SLOT *Slot = Context;
+    ULONG Pending;
+    KIRQL Irql;
+
+    UNREFERENCED_PARAMETER(Device);
+    for (;;) {
+        KeAcquireSpinLock(&Slot->Lock, &Irql);
+        Pending = Slot->CardDetectPending;
+        Slot->CardDetectPending = 0;
+        if (Slot->CardDetectClosing || !Pending) {
+            Slot->CardDetectQueued = FALSE;
+            KeSetEvent(&Slot->CardDetectIdle, IO_NO_INCREMENT, FALSE);
+            KeReleaseSpinLock(&Slot->Lock, Irql);
+            return;
+        }
+        KeReleaseSpinLock(&Slot->Lock, Irql);
+
+        KeWaitForSingleObject(&Slot->Control, Executive, KernelMode, FALSE, NULL);
+        if (!Slot->Removing) {
+            if (Pending & SD_MEDIA_LOSS_PENDING) {
+                KeAcquireSpinLock(&Slot->Lock, &Irql);
+                ObserveCardPresenceLocked(Slot, FALSE, TRUE);
+                KeReleaseSpinLock(&Slot->Lock, Irql);
+            }
+            (void)SampleCardDetect(Slot);
+        }
+        KeReleaseMutex(&Slot->Control, FALSE);
+    }
+}
+
+static VOID
+CardDetectNotify(PVOID Context, ULONG Code)
+{
+    MTK_SD_SLOT *Slot = Context;
+    BOOLEAN Queue = FALSE;
+    KIRQL Irql;
+
+    if (Code != SD_MEDIA_ABSENT_NOTIFY && Code != SD_MEDIA_PRESENT_NOTIFY) {
+        return;
+    }
+    // Run SDCD on our worker, outside the ACPI notification callback.
+    KeAcquireSpinLock(&Slot->Lock, &Irql);
+    if (!Slot->CardDetectClosing) {
+        if (Code == SD_MEDIA_ABSENT_NOTIFY) {
+            // AML observed the loss. Block old I/O before waiting for PASSIVE work.
+            ObserveCardPresenceLocked(Slot, FALSE, TRUE);
+            Slot->CardDetectPending |= SD_MEDIA_LOSS_PENDING;
+        } else {
+            Slot->CardDetectPending |= SD_MEDIA_CHECK_PENDING;
+        }
+        if (!Slot->CardDetectQueued) {
+            Slot->CardDetectQueued = TRUE;
+            KeClearEvent(&Slot->CardDetectIdle);
+            Queue = TRUE;
+        }
+    }
+    KeReleaseSpinLock(&Slot->Lock, Irql);
+    if (Queue) {
+        IoQueueWorkItem(Slot->CardDetectWork, CardDetectWorker, DelayedWorkQueue, Slot);
+    }
+}
+
+/* SD remains bootable before GpioClx/GPO0 starts. This interface belongs to
+ * ACPI on the existing device stack; no GPIO I/O target is opened by SD. */
+static void
+OpenCardDetect(MTK_SD_SLOT *Slot, PDEVICE_OBJECT Fdo)
+{
+    ACPI_INTERFACE_STANDARD2 *Notify = &Slot->CardNotify;
+    KEVENT Event;
+    PIO_STACK_LOCATION Stack;
+    NTSTATUS Status;
+    PIRP Irp = IoAllocateIrp(Slot->AcpiDevice->StackSize, FALSE);
+
+    if (Irp == NULL) {
+        return;
+    }
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    Irp->RequestorMode = KernelMode;
+    Stack = IoGetNextIrpStackLocation(Irp);
+    Stack->MajorFunction = IRP_MJ_PNP;
+    Stack->MinorFunction = IRP_MN_QUERY_INTERFACE;
+    Stack->Parameters.QueryInterface.InterfaceType = &GUID_ACPI_INTERFACE_STANDARD2;
+    Stack->Parameters.QueryInterface.Size = sizeof(*Notify);
+    Stack->Parameters.QueryInterface.Version = 1;
+    Stack->Parameters.QueryInterface.Interface = (PINTERFACE)Notify;
+    Stack->Parameters.QueryInterface.InterfaceSpecificData = NULL;
+    IoSetCompletionRoutine(Irp, AcpiComplete, &Event, TRUE, TRUE, TRUE);
+    Status = IoCallDriver(Slot->AcpiDevice, Irp);
+    if (Status == STATUS_PENDING) {
+        KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+        Status = Irp->IoStatus.Status;
+    }
+    IoFreeIrp(Irp);
+    if (Status != STATUS_SUCCESS) {
+        return;
+    }
+    if (Notify->Size >= sizeof(*Notify) && Notify->Version == 1 &&
+        Notify->InterfaceDereference && Notify->RegisterForDeviceNotifications &&
+        Notify->UnregisterForDeviceNotifications) {
+        Slot->CardDetectWork = IoAllocateWorkItem(Fdo);
+        if (Slot->CardDetectWork != NULL) {
+            KeInitializeEvent(&Slot->CardDetectIdle, NotificationEvent, TRUE);
+            Status = Notify->RegisterForDeviceNotifications(Notify->Context, CardDetectNotify, Slot);
+            if (NT_SUCCESS(Status)) {
+                return;
+            }
+            IoFreeWorkItem(Slot->CardDetectWork);
+            Slot->CardDetectWork = NULL;
+        }
+    }
+    if (Notify->InterfaceDereference) {
+        Notify->InterfaceDereference(Notify->Context);
+    }
+}
+
+static void
+CloseCardDetect(MTK_SD_SLOT *Slot)
+{
+    KIRQL Irql;
+
+    if (Slot->CardDetectWork == NULL) {
+        return;
+    }
+    KeAcquireSpinLock(&Slot->Lock, &Irql);
+    Slot->CardDetectClosing = TRUE;
+    KeReleaseSpinLock(&Slot->Lock, Irql);
+    Slot->CardNotify.UnregisterForDeviceNotifications(Slot->CardNotify.Context);
+    KeWaitForSingleObject(&Slot->CardDetectIdle, Executive, KernelMode, FALSE, NULL);
+    /* A worker signals idle while holding Lock and releases it before return. */
+    KeAcquireSpinLock(&Slot->Lock, &Irql);
+    KeReleaseSpinLock(&Slot->Lock, Irql);
+    Slot->CardNotify.InterfaceDereference(Slot->CardNotify.Context);
+    IoFreeWorkItem(Slot->CardDetectWork);
+    Slot->CardDetectWork = NULL;
 }
 
 /* What MtkSdPowerSet did to the rails, when it did anything (SD_POWER_NOTE). */
@@ -1978,8 +2136,8 @@ SlotRestoreContext(PVOID PrivateExtension)
     KeReleaseSpinLock(&Slot->Lock, Irql);
 }
 
-/* SDPORT calls this from its card-detect work item when the GPIO7 GpioInt
- * fires, and at start, because the ACPI _CRS has no GpioIo for SDPORT. */
+/* The boot slot uses SDCD when SDPORT requests a presence sample. The
+ * GPIO controller's ACPI event is independent of this SDPORT callback. */
 static BOOLEAN
 SlotCardPresent(PVOID PrivateExtension)
 {
@@ -2156,10 +2314,13 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
         Slot->AcpiDevice = NULL;
         return Status;
     }
+    KeWaitForSingleObject(&Slot->Control, Executive, KernelMode, FALSE, NULL);
+    OpenCardDetect(Slot, Fdo);
     SdMark(L"MtkSlotInit", 0x81U);
     Slot->CardPresent = AcpiResult(Slot, "SDCD", false, 0, 1);
     SdNote(Slot, STATUS_SUCCESS, Slot->CardPresent);
     SdMark(L"MtkSlotInit", 0x100U | (Slot->CardPresent ? 1U : 0U));
+    KeReleaseMutex(&Slot->Control, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -2179,6 +2340,7 @@ Cleanup(PSD_MINIPORT Miniport)
     if (Slot->AcpiDevice == NULL) {
         return;
     }
+    CloseCardDetect(Slot);
     KeWaitForSingleObject(&Slot->Control, Executive, KernelMode, FALSE, NULL);
     KeAcquireSpinLock(&Slot->Lock, &Irql);
     Slot->Busy = TRUE;
@@ -2240,9 +2402,9 @@ SlotInterrupt(PVOID PrivateExtension, PULONG Events, PULONG Errors,
 
     /*
      * SDPORT calls this only from its ISR for the MSDC1 line (GSIV 167,
-     * level). The ACPI GpioInt for GPIO7 has SDPORT's own ISR, which queues
-     * SDPORT's card-detect work and then GetCardDetectState; it never reaches
-     * this callback. The slot arms only SD_WAKE_SOURCES, in the phase that
+     * level). The GPIO controller delivers card changes through an ACPI
+     * notification and a separate passive worker. The slot arms only
+     * SD_WAKE_SOURCES, in the phase that
      * consumes them (ArmWake). Mask the line and wake the slot DPC; leave the
      * status bits to the engines, which read and clear them there and re-arm
      * the next phase. A source this driver never arms can only be one

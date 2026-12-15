@@ -528,6 +528,7 @@ elif args.test_name=='MtkSd':
               'command responses, R1b DAT0 wait, CRC precedence and write protection',
               '64 KiB MSDC DMA read with AutoCMD12 and per-block SDPORT PIO completions',
               'short reads, card response errors, removal/reinsertion, timeout and recovery',
+              'ACPI notification registration and cleanup, active I/O removal, and a coalesced removal/reinsertion retaining the loss',
               'power-off cancels once; surprise removal retains DMA buffers if the engine stays active']
 elif args.test_name=='MtkSdPower':
     coverage=['actual ARM64 Windows SD power client and firmware broker through the PRM wire',

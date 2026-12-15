@@ -126,6 +126,7 @@ static __declspec(align(4096)) UCHAR Dma[MTK_UFS_DMA_BYTES+4096];
 static PORT_CONFIGURATION_INFORMATION Config;
 static ACCESS_RANGE Ranges[2];
 static SCSI_REQUEST_BLOCK S,Second;
+static SCSI_POWER_REQUEST_BLOCK StorPowerSrb;
 static UCHAR Data[MTK_UFS_DATA_BYTES],Sense[32];
 typedef struct {
   SRB_IO_CONTROL Header;
@@ -156,6 +157,7 @@ static ULONG DumpWriteBytes,DumpWriteSum,DmeSetArg1,DmeSetValue,UicCount,UtrlCle
 static UCHAR DumpOps[64],DumpLuns[64],DumpPower[64],DumpCheckKey,DumpCheckAsc,UicLog[8];
 static void DumpRespond(void);
 static HW_INITIALIZATION_DATA Registered;
+static PHW_BUILDIO RegisteredBuildIo;
 static PHW_PASSIVE_INITIALIZE_ROUTINE SavedPassiveInitialize;
 static PHW_DPC_ROUTINE SavedDpcRoutine;
 static PHW_STARTIO NativeStartIo=UfsStartIo;
@@ -348,7 +350,8 @@ VOID TestNotify(SCSI_NOTIFICATION_TYPE Type,PVOID E,...) {
   va_list A; CHECK(E==&D && LockDepth<=1 && DpcDepth<=1); va_start(A,E);
   if(Type==RequestComplete) {
     PSCSI_REQUEST_BLOCK Request=va_arg(A,PSCSI_REQUEST_BLOCK);
-    CHECK((Request==&S || Request==&Second) && ((LockDepth==1 && !DpcDepth) || (!LockDepth && DpcDepth==1) ||
+    CHECK((Request==&S || Request==&Second || Request==(PSCSI_REQUEST_BLOCK)&StorPowerSrb) &&
+          ((LockDepth==1 && !DpcDepth) || (!LockDepth && DpcDepth==1) ||
           (D.DumpMode && !LockDepth && !DpcDepth))); Completes++;
     CompletedStatus=Request->SrbStatus; CompletedBytes=Request->DataTransferLength;
     if(TimerOnComplete && Request==&S) {
@@ -984,7 +987,8 @@ static void CheckDump(void) {
   /* dumpstorport loads the copy with no driver object; its extension
    * (from a 64 KiB block) leaves out the GPT write copy. */
   Reset(); CHECK(DriverEntry(NULL,(PUNICODE_STRING)&S)==0 && Registered.DeviceExtensionSize==UFS_DUMP_EXTENSION_BYTES);
-  CHECK(Registered.HwInitializationDataSize==0xd0 && !(Registered.FeatureSupport&STOR_FEATURE_VIRTUAL_MINIPORT) &&
+  CHECK(Registered.HwInitializationDataSize==0xd0 && !Registered.HwBuildIo &&
+        !(Registered.FeatureSupport&STOR_FEATURE_VIRTUAL_MINIPORT) &&
         Registered.HwFindAdapter && Registered.HwInitialize && Registered.HwResetBus &&
         UFS_DUMP_EXTENSION_BYTES<=0x8000 && Registered.MapBuffers==STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE);
   CHECK(DriverEntry((PDRIVER_OBJECT)&D,(PUNICODE_STRING)&S)==0 && Registered.DeviceExtensionSize==sizeof(UFS_DEVICE));
@@ -1260,6 +1264,122 @@ static void PrepareDevice(void) {
   CHECK(!D.MiniPowerActive && D.MiniPowerState==MtkUfsMiniPowerDevicePrepared &&
         D.MiniPowerFlags==MTK_UFS_POWER_DEVICE_DOWN_ACKED && D.Stage==UfsReady && D.Transport.Attached);
 }
+
+static void InitStorPowerSrb(STOR_DEVICE_POWER_STATE State,STOR_POWER_ACTION Action) {
+  RtlFillMemory(&StorPowerSrb,sizeof(StorPowerSrb),0xa5);
+  StorPowerSrb.Length=sizeof(StorPowerSrb);
+  StorPowerSrb.Function=SRB_FUNCTION_POWER;
+  StorPowerSrb.SrbPowerFlags=SRB_POWER_FLAGS_ADAPTER_REQUEST;
+  StorPowerSrb.DevicePowerState=State;
+  StorPowerSrb.PowerAction=Action;
+  StorPowerSrb.DataBuffer=Data;
+  StorPowerSrb.SenseInfoBuffer=Sense;
+}
+
+static void CheckStorPowerSrb(UCHAR Status,BOOLEAN AtBuild) {
+  SCSI_POWER_REQUEST_BLOCK Expected;
+  PSCSI_REQUEST_BLOCK Srb=(PSCSI_REQUEST_BLOCK)&StorPowerSrb;
+  ULONG I,Reads=ReadCount,Writes=WriteCount,Before=Completes,Sync=SyncCalls,Work=DpcIssueCount;
+  ULONGLONG Generation=D.MiniPowerGeneration;
+  UFS_STAGE Stage=D.Stage;
+  ULONG State=D.MiniPowerState;
+  ULONG Attached=D.Transport.Attached;
+  BOOLEAN Closed=D.MiniPowerAdmissionClosed;
+
+  RtlCopyMemory(&Expected,&StorPowerSrb,sizeof(Expected));
+  Expected.SrbStatus=Status;
+  if(AtBuild) CHECK(!RegisteredBuildIo(&D,Srb));
+  else CHECK(NativeStartIo(&D,Srb));
+  CHECK(CompletedStatus==Status && Completes==Before+1 && SyncCalls==Sync+1);
+  for(I=0;I<sizeof(Expected) && ((PUCHAR)&Expected)[I]==((PUCHAR)&StorPowerSrb)[I];I++) {}
+  CHECK(I==sizeof(Expected));
+  for(I=0;I<sizeof(Sense) && Sense[I]==0x7b;I++) {}
+  CHECK(I==sizeof(Sense));
+  CHECK(ReadCount==Reads && WriteCount==Writes && DpcIssueCount==Work);
+  CHECK(D.Stage==Stage && D.Transport.Attached==Attached && D.MiniPowerState==State &&
+        D.MiniPowerGeneration==Generation && D.MiniPowerAdmissionClosed==Closed);
+}
+
+static void CheckStorportPowerRequests(void) {
+  ULONGLONG Generation;
+  ULONG Before;
+
+  Reset(); Ready(); ReadRequest();
+  CHECK(Config.SrbType==SRB_TYPE_SCSI_REQUEST_BLOCK && Config.AddressType==STORAGE_ADDRESS_TYPE_BTL8);
+  Before=Completes;
+  CHECK(RegisteredBuildIo(&D,&S) && Completes==Before && !D.Pending);
+  InitStorPowerSrb(StorPowerDeviceD0,StorPowerActionNone);
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE); /* Nonzero BTL is ignored for the adapter. */
+  StorPowerSrb.Length--;
+  CheckStorPowerSrb(SRB_STATUS_INVALID_REQUEST,TRUE);
+  StorPowerSrb.Length++;
+  StorPowerSrb.SrbPowerFlags=2U;
+  CheckStorPowerSrb(SRB_STATUS_INVALID_REQUEST,TRUE);
+  StorPowerSrb.SrbPowerFlags=0;
+  CheckStorPowerSrb(SRB_STATUS_NO_DEVICE,TRUE);
+  StorPowerSrb.PathId=StorPowerSrb.TargetId=StorPowerSrb.Lun=0;
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE);
+  StorPowerSrb.DevicePowerState=StorPowerDeviceD2;
+  CheckStorPowerSrb(SRB_STATUS_INVALID_REQUEST,TRUE);
+
+  /* The filter's read-only preflight can leave this cycle unmanaged. */
+  Generation=D.MiniPowerGeneration;
+  InitPowerRequest(MtkUfsMiniPowerQuery,0);
+  CHECK(SubmitPowerRequest() && PowerRequest.State==MtkUfsMiniPowerActive &&
+        D.MiniPowerGeneration==Generation && !D.MiniPowerAdmissionClosed);
+  ReadRequest(); CHECK(UfsStartIo(&D,&S) && D.Pending==&S);
+  InitStorPowerSrb(StorPowerDeviceD3,StorPowerActionSleep);
+  CheckStorPowerSrb(SRB_STATUS_BUSY,TRUE);
+  Finish(FALSE); CHECK(Interrupt() && !D.Pending);
+  D.DmaQuarantined=TRUE;
+  CheckStorPowerSrb(SRB_STATUS_ERROR,TRUE);
+  D.DmaQuarantined=FALSE;
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,FALSE); /* Direct delivery to StartIo. */
+  CHECK(Control(ScsiStopAdapter,NULL)==ScsiAdapterControlSuccess && D.Restartable &&
+        !D.Transport.Attached && Reg[0x34/4]==1);
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE); /* Repeated D3 after idle detach. */
+  InitStorPowerSrb(StorPowerDeviceD0,StorPowerActionNone);
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE);
+  CHECK(ControlOnly(ScsiRestartAdapter,NULL)==ScsiAdapterControlSuccess && D.RestartPending);
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE);
+  RunDpcs();
+  Finish(TRUE); CHECK(Interrupt()); Capacity(); Finish(FALSE);
+  CHECK(Interrupt() && D.Stage==UfsReady && D.Transport.Attached &&
+        D.MiniPowerGeneration==Generation && !D.MiniPowerAdmissionClosed);
+
+  Reset(); Ready(); PrepareDevice();
+  InitStorPowerSrb(StorPowerDeviceD3,StorPowerActionSleep);
+  CheckStorPowerSrb(SRB_STATUS_ERROR,TRUE); /* Ordinary D3 requires StopHost. */
+  InitPowerRequest(MtkUfsMiniPowerStopHost,D.MiniPowerGeneration);
+  CHECK(SubmitPowerRequest() && D.MiniPowerActive);
+  CheckStorPowerSrb(SRB_STATUS_BUSY,TRUE);
+  RunDpcs();
+  for(ULONG I=0;I<4 && D.MiniPowerActive;I++) UfsTimer(&D);
+  CHECK(D.MiniPowerState==MtkUfsMiniPowerHostStopped && !Reg[0x34/4] && !D.Transport.Attached);
+  Generation=D.MiniPowerOperationGeneration;
+  D.MiniPowerOperationGeneration--;
+  CheckStorPowerSrb(SRB_STATUS_ERROR,TRUE);
+  D.MiniPowerOperationGeneration=Generation;
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE);
+  StorPowerSrb.PowerAction=StorPowerActionHibernate;
+  CheckStorPowerSrb(SRB_STATUS_ERROR,TRUE); /* A released host cannot write the S4 image. */
+  CHECK(Control(ScsiStopAdapter,NULL)==ScsiAdapterControlSuccess);
+  Reg[0x34/4]=1; Reg[0x30/4]=0xf; Reg[0x20/4]=0; /* PRM Restore fixture. */
+  InitStorPowerSrb(StorPowerDeviceD0,StorPowerActionNone);
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE);
+  CHECK(Control(ScsiRestartAdapter,NULL)==ScsiAdapterControlSuccess && !D.RestartPending &&
+        !D.Transport.Attached && D.MiniPowerAdmissionClosed);
+
+  InitPowerRequest(MtkUfsMiniPowerRestartHost,D.MiniPowerGeneration);
+  CHECK(SubmitPowerRequest() && D.MiniPowerActive && D.MiniPowerAdmissionClosed);
+  RunDpcs();
+  Finish(TRUE); CHECK(Interrupt() && D.MiniPowerAdmissionClosed);
+  Finish(FALSE); CHECK(Interrupt() && D.MiniPowerAdmissionClosed);
+  Capacity(); Finish(FALSE);
+  CHECK(Interrupt() && D.Stage==UfsReady && D.Transport.Attached &&
+        D.MiniPowerState==MtkUfsMiniPowerActive && !D.MiniPowerAdmissionClosed);
+}
+
 /* The S4 D3 of MtkUfsPower: PrepareDevice, then storport's ScsiStopAdapter.
  * The dump copy takes that host over; on the D0 ScsiRestartAdapter leaves
  * it to the filter, whose StopHost turns off the detached host whatever ran
@@ -1269,6 +1389,10 @@ static void CheckHibernationHost(void) {
   MTK_UFS_POWER_REQUEST *R=&PowerRequest;
   ULONG I,Writes;
   Reset(); Ready(); PrepareDevice();
+  InitStorPowerSrb(StorPowerDeviceD3,StorPowerActionHibernate);
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE);
+  StorPowerSrb.PowerAction=StorPowerActionNone;
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE);
   CHECK(Control(ScsiStopAdapter,NULL)==ScsiAdapterControlSuccess && D.Restartable && D.Stage==UfsStopped &&
         !D.Transport.Attached && Reg[0x34/4]==1 && !Reg[0x50/4] && !Reg[0x60/4] && !Reg[0x24/4] &&
         UfsDumpLiveUsable(&D));
@@ -1288,6 +1412,8 @@ static void CheckHibernationHost(void) {
   /* Back in the live driver at D0: the host as the dump copy left it. */
   Reset(); Ready(); PrepareDevice();
   CHECK(Control(ScsiStopAdapter,NULL)==ScsiAdapterControlSuccess && D.Restartable);
+  InitStorPowerSrb(StorPowerDeviceD0,StorPowerActionNone);
+  CheckStorPowerSrb(SRB_STATUS_SUCCESS,TRUE);
   Writes=WriteCount;
   CHECK(Control(ScsiRestartAdapter,NULL)==ScsiAdapterControlSuccess && WriteCount==Writes &&
         !D.RestartPending && !D.WorkFlags && D.Stage==UfsStopped && !D.Transport.Attached &&
@@ -1405,7 +1531,10 @@ ULONG TestMain(void) {
   CHECK(Registered.HwFindAdapter==(PVOID)UfsFind && Registered.HwStartIo==NativeStartIo);
   CHECK(Registered.HwInitialize==UfsInitialize && Registered.HwInterrupt==UfsInterrupt && Registered.HwResetBus==UfsReset);
   CHECK(Registered.AdapterInterfaceType==ACPIBus && Registered.SrbExtensionSize==16 && Registered.NumberOfAccessRanges==2);
-  CHECK(Registered.SrbTypeFlags==1 && !Registered.HwBuildIo && !Registered.HwFreeAdapterResources);
+  CHECK(Registered.SrbTypeFlags==SRB_TYPE_FLAG_SCSI_REQUEST_BLOCK && Registered.HwBuildIo==UfsBuildIo &&
+        !Registered.HwFreeAdapterResources);
+  RegisteredBuildIo=Registered.HwBuildIo;
+  CheckStorportPowerRequests();
   for(I=0;I<13;I++) {
     static const ULONG Reason[13]={UfsFindConfig,UfsFindNoHandoff,UfsFindRanges,UfsFindRanges,UfsFindNoHandoff,
       UfsFindNotMemory,UfsFindUnknownRange,UfsFindUnknownRange,UfsFindUnknownRange,UfsFindUnknownRange,

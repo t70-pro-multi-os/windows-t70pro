@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Run the tablet SD clock, pad and detect methods under ACPICA."""
+"""Run the tablet SD clock, pad and card-detect paths under ACPICA."""
 import argparse
 from pathlib import Path
 import re
@@ -27,6 +27,14 @@ def fixture(path, fields):
     asl = path / "SDT.asl"
     asl.write_text("\n".join(src) + "\n")
     return compile_asl(asl, path / "SDT")
+
+
+def evaluate(dsdt, mock, fields, registers, *steps):
+    inputs = [f"evaluate STRG {index} {registers[name]:#x}"
+              for index, name in enumerate(fields)]
+    result = subprocess.run(["acpiexec", "-vr", "-b", ";".join([*inputs, *steps]),
+                             str(dsdt), str(mock)], capture_output=True, text=True, check=True)
+    return result.stdout + result.stderr
 
 
 good = {
@@ -123,6 +131,18 @@ cases = [
     ("card child not removable", "SDMM._RMV", {}, 0, []),
 ]
 
+# GPIO7: edge, active both, exclusive, PullDefault and zero debounce.
+sd_irq = bytes.fromhex("8c2000010001000500000000000017000019002300000007005c5f53422e47504f3000")
+end_tag = b"\x79\x00"
+gpio_events = [
+    ("card inserted", 7, {}, True, 0x81, 1),
+    ("card removed", 7, {"SDIN": 0x1200}, True, 0x80, 1),
+    ("input unavailable", 7, {"SDIN": 0xFFFFFFFF}, True, None, 1),
+    ("pin is output", 7, {"SDD0": 0x80}, True, None, 0),
+    ("unrelated GPIO", 6, {}, True, None, 0),
+    ("GPIO not ready", 7, {"GRAD": 0}, False, None, 0),
+]
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--dsdt", type=Path, default=Path(__file__).resolve().parents[2] /
                     "Silicium-ACPI/Platforms/Teclast/t70pro/DSDT.asl")
@@ -134,15 +154,39 @@ with tempfile.TemporaryDirectory(prefix="woa-sd-acpi-") as temp:
     dsdt = compile_asl(args.dsdt, path / "DSDT")
     mock = fixture(path, fields)
     for case, method, updates, value, writes in cases:
-        registers = good | updates
-        inputs = [f"evaluate STRG {index} {registers[name]:#x}" for index, name in enumerate(fields)]
-        inputs.append(f"evaluate \\_SB.SDC1.{method}")
-        result = subprocess.run(["acpiexec", "-vr", "-b", ";".join(inputs), str(dsdt), str(mock)],
-                                capture_output=True, text=True, check=True)
-        trace = (result.stdout + result.stderr).split(r"Evaluating \_SB.SDC1.", 1)[1]
+        output = evaluate(dsdt, mock, fields, good | updates, rf"evaluate \_SB.SDC1.{method}")
+        trace = output.split(r"Evaluating \_SB.SDC1.", 1)[1]
         readback = [int(v, 16) for v in re.findall(r"\[Integer\] = ([0-9A-F]+)", trace)]
         actual_writes = [(int(address, 16), int(v, 16)) for v, address in re.findall(
             r"SystemMemory Write:\s+Val ([0-9A-F]+) Addr ([0-9A-F]+) BitWidth 20", trace)]
         assert readback == [value] and actual_writes == writes, (case, readback, actual_writes, trace)
         assert not re.search(r"\bAE_[A-Z_]+\b", trace), (case, trace)
-print(f"SD ACPI checks passed: {len(cases)}")
+
+    for case, pin, updates, gpio_ready, code, samples in gpio_events:
+        output = evaluate(dsdt, mock, fields, good | updates,
+                          r"evaluate \_SB.GPO0._AEI", rf"evaluate \_SB.GPO0._EVT {pin}")
+        trace = output.split(r"Evaluating \_SB.GPO0._AEI", 1)[1]
+        resource_trace, event_trace = trace.split(r"Evaluating \_SB.GPO0._EVT", 1)
+        rows = re.findall(r"^\s*[0-9A-F]{4}: ((?:[0-9A-F]{2} )+)", resource_trace, re.M)
+        inline = re.findall(r"\[Buffer\] Length [0-9A-F]+ =\s*(?:0000:\s*)?((?:[0-9A-F]{2} ?)+)",
+                            resource_trace)
+        resource = bytes.fromhex("".join(rows or inline))
+        assert resource == (sd_irq if gpio_ready else b"") + end_tag, (case, resource.hex(), trace)
+        observed = [(name, int(value, 16)) for name, value in re.findall(
+            r"Received a Device Notify on \[([^]]+)\].*Value (0x[0-9A-Fa-f]+)", event_trace)]
+        expected = [("SDC1", code)] if code is not None else []
+        assert observed == expected, (case, observed, trace)
+        reads = re.findall(r"SystemMemory\s+Read\s*:\s+Val [0-9A-F]+ Addr 0*10005200 BitWidth 20",
+                           event_trace)
+        assert len(reads) == samples, (case, reads, trace)
+        assert not re.search(r"\bAE_[A-Z_]+\b", trace), (case, trace)
+
+    sd_input = list(fields).index("SDIN")
+    output = evaluate(dsdt, mock, fields, good | {"SDIN": 0},
+                      r"evaluate \_SB.GPO0._EVT 7", f"evaluate STRG {sd_input} 0x80",
+                      r"evaluate \_SB.GPO0._EVT 7")
+    codes = re.findall(r"Received a Device Notify on \[SDC1\].*Value (0x[0-9A-Fa-f]+)", output)
+    assert codes == ["0x80", "0x81"], output
+    assert not re.search(r"\bAE_[A-Z_]+\b", output), output
+
+print(f"SD ACPI checks passed: {len(cases)} methods and {len(gpio_events) + 1} GPIO event cases")

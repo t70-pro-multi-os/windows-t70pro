@@ -45,6 +45,8 @@ static NTSTATUS WaitForIo(PVOID, KWAIT_REASON, KPROCESSOR_MODE, BOOLEAN, PLARGE_
 #define KeInitializeTimer InitializeTimer
 #define KeInitializeDpc InitializeDpc
 #define KeInitializeEvent InitializeEvent
+static VOID ClearEvent(PKEVENT);
+#define KeClearEvent ClearEvent
 #define KeSetTimer SetTimer
 #define KeCancelTimer CancelTimer
 #define KeInsertQueueDpc QueueDpc
@@ -148,11 +150,33 @@ static UCHAR WorkToken;
 static ULONG WorkAllocs, WorkFrees, WorkQueues, RecordWrites, SdIoWrites;
 static SD_RECORD LastSlotRecord;
 static SD_IO_RECORD LastSdIo;
+static UCHAR CardWorkToken;
+static ULONG CardWorkAllocs, CardWorkFrees, CardWorkQueues;
+static PIO_WORKITEM_ROUTINE PendingCardWork;
+static BOOLEAN CardIdle, OfferCardNotify, RefuseCardNotify;
+static ULONG CardNotifyRefs, CardNotifyRegistrations, CardNotifyUnregistrations;
+static PDEVICE_NOTIFY_CALLBACK2 NotifyCard;
+static UCHAR CardNotifyToken;
+
+static void
+RunCardWorker(void)
+{
+    PIO_WORKITEM_ROUTINE Routine = PendingCardWork;
+    CHECK(Routine != NULL && Irql == PASSIVE_LEVEL && !Locked && !ControlHeld);
+    PendingCardWork = NULL;
+    if (Routine != NULL) {
+        Routine(&Fdo, Slot);
+    }
+}
 
 static PIO_WORKITEM
 AllocateWork(PDEVICE_OBJECT Device)
 {
     CHECK(Device == &Fdo && Irql == PASSIVE_LEVEL && !Slot->CrashdumpMode);
+    if (Slot->RecordWork != NULL) {
+        ++CardWorkAllocs;
+        return (PIO_WORKITEM)&CardWorkToken;
+    }
     ++WorkAllocs;
     return (PIO_WORKITEM)&WorkToken;
 }
@@ -162,6 +186,13 @@ QueueWork(PIO_WORKITEM Item, PIO_WORKITEM_ROUTINE Routine, WORK_QUEUE_TYPE Queue
 {
     KIRQL Saved = Irql;
     CHECK(!Slot->CrashdumpMode);
+    if (Item == (PIO_WORKITEM)&CardWorkToken) {
+        CHECK(Routine == CardDetectWorker && Queue == DelayedWorkQueue && Context == Slot &&
+              Irql <= DISPATCH_LEVEL && !Locked && Slot->CardDetectQueued && !PendingCardWork);
+        ++CardWorkQueues;
+        PendingCardWork = Routine;
+        return;
+    }
     CHECK(Item == (PIO_WORKITEM)&WorkToken && Routine == RecordWorker && Queue == DelayedWorkQueue &&
           Context == Slot && Irql <= DISPATCH_LEVEL && !Locked && Slot->RecordState == 1);
     ++WorkQueues;
@@ -173,6 +204,11 @@ QueueWork(PIO_WORKITEM Item, PIO_WORKITEM_ROUTINE Routine, WORK_QUEUE_TYPE Queue
 static void
 FreeWork(PIO_WORKITEM Item)
 {
+    if (Item == (PIO_WORKITEM)&CardWorkToken) {
+        CHECK(Irql == PASSIVE_LEVEL && CardIdle && !PendingCardWork && !NotifyCard);
+        ++CardWorkFrees;
+        return;
+    }
     CHECK(Item == (PIO_WORKITEM)&WorkToken && Irql == PASSIVE_LEVEL && Slot->RecordState == 2);
     ++WorkFrees;
 }
@@ -260,7 +296,19 @@ static void InitializeControl(PKMUTEX Address, ULONG Level) { CHECK(Address == &
 static void InitializeTimer(PKTIMER TimerObject) { CHECK(TimerObject == &Slot->Timer && Irql == PASSIVE_LEVEL); }
 static void InitializeEvent(PRKEVENT Event, EVENT_TYPE Type, BOOLEAN Signaled)
 {
-    CHECK(Event != NULL && Type == NotificationEvent && !Signaled && Irql <= APC_LEVEL);
+    CHECK(Event != NULL && Type == NotificationEvent && Irql <= APC_LEVEL);
+    if (Event == &Slot->CardDetectIdle) {
+        CHECK(Signaled && Irql == PASSIVE_LEVEL);
+        CardIdle = Signaled;
+    } else {
+        CHECK(!Signaled);
+    }
+}
+
+static VOID ClearEvent(PKEVENT Event)
+{
+    CHECK(Event == &Slot->CardDetectIdle && Locked && CardIdle);
+    CardIdle = FALSE;
 }
 
 static void
@@ -433,6 +481,11 @@ FreeIrp(PIRP Irp)
 static LONG
 SignalIo(PKEVENT Event, KPRIORITY Increment, BOOLEAN Wait)
 {
+    if (Event == &Slot->CardDetectIdle) {
+        CHECK(Increment == IO_NO_INCREMENT && !Wait && Locked && !CardIdle);
+        CardIdle = TRUE;
+        return 0;
+    }
     CHECK(Event == IoctlStack.Context && Increment == IO_NO_INCREMENT && !Wait && IoctlOwned && !IoctlDone);
     IoctlDone = TRUE;
     return 0;
@@ -445,6 +498,33 @@ CompleteIo(void)
     CHECK(IoctlStack.CompletionRoutine(&Pdo, &IoctlIrp, IoctlStack.Context) == STATUS_MORE_PROCESSING_REQUIRED);
 }
 
+static VOID TestCardNotifyDereference(PVOID Context)
+{
+    CHECK(Context == &CardNotifyToken && CardNotifyRefs == 1 && !NotifyCard);
+    --CardNotifyRefs;
+}
+
+static NTSTATUS
+TestRegisterCardNotify(PVOID Context, PDEVICE_NOTIFY_CALLBACK2 Callback, PVOID CallbackContext)
+{
+    CHECK(Context == &CardNotifyToken && Callback && CallbackContext == Slot &&
+          CardNotifyRefs == 1 && !NotifyCard && Irql == PASSIVE_LEVEL);
+    if (RefuseCardNotify) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    NotifyCard = Callback;
+    ++CardNotifyRegistrations;
+    return STATUS_SUCCESS;
+}
+
+static VOID TestUnregisterCardNotify(PVOID Context)
+{
+    CHECK(Context == &CardNotifyToken && CardNotifyRefs == 1 && NotifyCard &&
+          Slot->CardDetectClosing && !Locked && !ControlHeld);
+    NotifyCard = NULL;
+    ++CardNotifyUnregistrations;
+}
+
 static NTSTATUS
 CallLower(PDEVICE_OBJECT Device, PIRP Irp)
 {
@@ -454,6 +534,31 @@ CallLower(PDEVICE_OBJECT Device, PIRP Irp)
     ULONG InBytes = Stack->Parameters.DeviceIoControl.InputBufferLength;
     ULONG Value = 1;
     CHECK(Device == &Pdo && Irp == &IoctlIrp && IoctlOwned && !Irp->Tail.Overlay.Thread && !Slot->CrashdumpMode);
+    if (Stack->MajorFunction == IRP_MJ_PNP) {
+        ACPI_INTERFACE_STANDARD2 *Notify = (ACPI_INTERFACE_STANDARD2 *)Stack->Parameters.QueryInterface.Interface;
+        CHECK(Stack->MinorFunction == IRP_MN_QUERY_INTERFACE && Irql == PASSIVE_LEVEL && !Locked &&
+              Stack->Parameters.QueryInterface.InterfaceType == &GUID_ACPI_INTERFACE_STANDARD2 &&
+              Stack->Parameters.QueryInterface.Size == sizeof(*Notify) &&
+              Stack->Parameters.QueryInterface.Version == 1 &&
+              Stack->Parameters.QueryInterface.InterfaceSpecificData == NULL &&
+              Irp->IoStatus.Status == STATUS_NOT_SUPPORTED && Notify == &Slot->CardNotify);
+        if (OfferCardNotify) {
+            CHECK(!CardNotifyRefs);
+            ++CardNotifyRefs;
+            Notify->Size = sizeof(*Notify);
+            Notify->Version = 1;
+            Notify->Context = &CardNotifyToken;
+            Notify->InterfaceDereference = TestCardNotifyDereference;
+            Notify->RegisterForDeviceNotifications = TestRegisterCardNotify;
+            Notify->UnregisterForDeviceNotifications = TestUnregisterCardNotify;
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            if (PendingIo) {
+                return STATUS_PENDING;
+            }
+        }
+        CompleteIo();
+        return Irp->IoStatus.Status;
+    }
     CHECK(Stack->MajorFunction == IRP_MJ_DEVICE_CONTROL && Stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_ACPI_EVAL_METHOD);
     CHECK(!Locked && Irql <= APC_LEVEL && Stack->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(*IoOutput));
     if (Input->MethodNameAsUlong == 'POCS') {
@@ -511,6 +616,13 @@ WaitForIo(PVOID Event, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alerta
     if (Event == &Slot->Control) {
         CHECK(!ControlHeld);
         ControlHeld = TRUE;
+        return STATUS_SUCCESS;
+    }
+    if (Event == &Slot->CardDetectIdle) {
+        if (PendingCardWork != NULL) {
+            RunCardWorker();
+        }
+        CHECK(CardIdle && !PendingCardWork && !Slot->CardDetectQueued);
         return STATUS_SUCCESS;
     }
     CHECK(Event == IoctlStack.Context && PendingIo && !IoctlDone);
@@ -2022,9 +2134,9 @@ TimeoutAndRemoval(void)
     CHECK(IssueRejected(&Request, STATUS_DEVICE_NOT_READY) && Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 
     /*
-     * Removal while the host is in D0: SDPORT keeps GPIO7 disarmed, so the
-     * request times out. The host reset that follows samples SDCD, and later
-     * requests fail at once with no media until a reset sees the card again.
+     * On older firmware without ACPI card events the request can time out.
+     * The recovery reset samples SDCD, then later requests fail with no media
+     * until a reset sees the card again.
      */
     Before = Completions;
     Command(13, SdResponseTypeR1);
@@ -2088,6 +2200,82 @@ TimeoutAndRemoval(void)
     CHECK(Slot->ActiveRequest == NULL && Completions == Before);
     CHECK(Slot->Power.Settled && Hclk && Source && References == 0);
     CHECK(Frees == 2 && AdapterPuts == 3 && ReadBuffer[1] == 0xCC && !Timer && !Queued);
+}
+
+static void
+CardNotifications(void)
+{
+    ULONG Before, Mark, Opens, Closed;
+    OfferCardNotify = TRUE;
+    RefuseCardNotify = TRUE;
+    // Start a new controller fixture after the preceding stuck-DMA teardown test.
+    StopStuck = FALSE;
+    Registers[TEST_DMA_CONTROL / 4] &= ~2U;
+    Registers[MSDC_DMA_CFG / 4] &= ~1U;
+    Registers[MSDC_CFG / 4] &= ~MSDC_CARD_CLOCK;
+    Registers[MSDC_INT / 4] = 0;
+    Registers[MSDC_INTEN / 4] = 0;
+    Hclk = Source = FALSE;
+    // Release the prior test's quarantined allocation only after the fixture reset.
+    ReleaseDma(Slot);
+    Card = TRUE;
+    PendingIo = TRUE;
+    CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_SUCCESS);
+    CHECK(CardWorkAllocs == 1 && CardWorkFrees == 1 && !NotifyCard && !CardNotifyRefs);
+    Api.Cleanup(&Miniport);
+
+    RefuseCardNotify = FALSE;
+    CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_SUCCESS);
+    CHECK(CardWorkAllocs == 2 && CardWorkFrees == 1 && NotifyCard && CardNotifyRefs == 1 &&
+          CardNotifyRegistrations == 1 && CardIdle);
+    CHECK(Bus(SdSetClock, 25000) == STATUS_SUCCESS && Bus(SdSetPower, TRUE) == STATUS_SUCCESS);
+    Before = Completions;
+    Command(13, SdResponseTypeR1);
+    CHECK(Issue() == STATUS_PENDING);
+    Card = FALSE;
+    Mark = IoctlAllocations;
+    Opens = CardWorkQueues;
+    NotifyCard(Slot, 0x82);
+    CHECK(CardWorkQueues == Opens && !PendingCardWork);
+    NotifyCard(Slot, SD_MEDIA_ABSENT_NOTIFY);
+    CHECK(PendingCardWork && !CardIdle && IoctlAllocations == Mark && Completions == Before);
+    CHECK(Queued && !Slot->CardPresent && Slot->CardRemoved);
+    CHECK(IssueRejected(&Other, STATUS_NO_MEDIA_IN_DEVICE));
+    Before = Completions;
+    RunCardWorker();
+    CHECK(!Slot->CardPresent && Slot->CardRemoved && CardIdle);
+    Tick(0);
+    CheckCompletion(Before, STATUS_NO_MEDIA_IN_DEVICE);
+    CHECK(IssueRejected(&Request, STATUS_NO_MEDIA_IN_DEVICE));
+
+    Card = TRUE;
+    NotifyCard(Slot, SD_MEDIA_PRESENT_NOTIFY);
+    RunCardWorker();
+    CHECK(Slot->CardPresent && Slot->CardRemoved);
+    CHECK(Bus(SdResetHost, SdResetTypeAll) == STATUS_SUCCESS && !Slot->CardRemoved);
+    CHECK(Bus(SdSetClock, 25000) == STATUS_SUCCESS);
+
+    BeginRead(512, 1, FALSE);
+    Before = Completions;
+    Opens = CardWorkQueues;
+    // Both notifications arrive before the PASSIVE worker can sample SDCD.
+    // An already-present replacement cannot keep an earlier request alive.
+    NotifyCard(Slot, SD_MEDIA_ABSENT_NOTIFY);
+    NotifyCard(Slot, SD_MEDIA_PRESENT_NOTIFY);
+    CHECK(CardWorkQueues == Opens + 1 && Slot->ActiveRequest && Completions == Before);
+    RunCardWorker();
+    CHECK(Slot->CardPresent && Slot->CardRemoved);
+    Tick(0);
+    CheckCompletion(Before, STATUS_NO_MEDIA_IN_DEVICE);
+    CHECK(ReadBuffer[1] == 0xCC && IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
+
+    NotifyCard(Slot, SD_MEDIA_PRESENT_NOTIFY);
+    CHECK(PendingCardWork);
+    Closed = CardWorkFrees;
+    Api.Cleanup(&Miniport);
+    CHECK(!NotifyCard && !PendingCardWork && !CardNotifyRefs && CardIdle &&
+          CardNotifyUnregistrations == 1 && CardWorkFrees == Closed + 1);
+    OfferCardNotify = FALSE;
 }
 
 /*
@@ -2457,13 +2645,13 @@ TestMain(void)
     ResetAfterCardRemoval();
     TimeoutAndRemoval();
     DumpMode();
-    /* Every initialize allocated one record worker and every cleanup freed it;
-     * the newest record names the last event and its line. */
+    /* The newest record names the last event and its line. */
     CHECK(WorkAllocs > 0 && WorkQueues > 0 && RecordWrites > 0 && LastSlotRecord.Version == 1);
     CHECK(LastSlotRecord.Count > 0 && LastSlotRecord.Writes > 0 && LastSlotRecord.Writes <= SD_RECORD_WRITES);
     CHECK(LastSlotRecord.Notes[(ULONG)(LastSlotRecord.Count - 1) % SD_NOTE_SLOTS].Line != 0);
     CHECK(SdIoWrites > 0 && LastSdIo.Version == 2 && LastSdIo.ReadCommands > 0);
     /* Each slot allocated a high-resolution poll timer and cleanup deleted it. */
     CHECK(HrAllocs > 0 && HrDeletes > 0 && LastSdIo.PollWakes > 0 && LastSdIo.Interrupts > 0);
+    CardNotifications();
     return (int)Failure;
 }

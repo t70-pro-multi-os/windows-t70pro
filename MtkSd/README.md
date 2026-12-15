@@ -159,15 +159,19 @@ with its NTSTATUS. Successful block reads and writes, CMD12 and CMD13 only
 increment the counter in the record header (bytes 12 to 15), so card setup
 and failures are kept.
 
-`GetCardDetectState` reads card presence from the board's GPIO7 through
-`SDCD` at PASSIVE_LEVEL. The `SDC1` `_CRS` has the GPIO7 both-edge `GpioInt`
-but no `GpioIo`: inbox `sdport.sys` reads a `GpioIo` card-detect pin itself
-and treats a low level as present, while MT6789 GPIO7 is active high. Without
-the `GpioIo`, SDPORT asks the miniport through `GetCardDetectState` at start
-and from its card-detect work item. SDPORT connects the `GpioInt` to its own
-ISR, which never calls the miniport, and arms it only while the host is
-powered down (D3); in D0 it keeps the line inactive. The miniport interrupt
-callback runs only for the MSDC1 line (GSIV 167). The slot arms
+`GetCardDetectState` reads active-high GPIO7 through `SDCD`. The host
+`SDC1` `_CRS` describes the MSDC1 interrupt and its two MMIO ranges; this
+keeps SD boot independent of GPIOClx. When GPO0 starts, its `_AEI` enables
+both edges on GPIO7. `_EVT` reports the observed absence or presence to
+`SDC1` as ACPI notification `0x80` or `0x81`.
+
+Version 0.2.15.1 subscribes through the standard ACPI device interface.
+A removal notification immediately latches the loss and queues the slot DPC.
+A passive worker re-reads the input and preserves the removal, so rapid
+reinsertion still retires old command or DMA work with no media.
+A reset must identify the replacement
+before the miniport accepts further I/O. The miniport interrupt callback
+handles MSDC1 (GSIV 167). The slot arms
 `MSDC_INTEN` only with the status bits the current phase consumes (Linux
 `mtk-sd` command and data masks): CMDRDY, CMDTMO and RSPCRCERR while it waits
 for a response; XFER_COMPL, DATTMO, DATCRCERR and the DMA checksum and protect
@@ -189,17 +193,14 @@ the hardware command is issued. A command waiting for the bus holds no
 DMA transfer. Card removal, reset and suspend retire it through the same
 request completion paths.
 
-A card removed while the host is in D0 is not signalled. Its requests fail by
-the hardware or software timeout, and the host reset that SDPORT issues after
-a failure samples `SDCD` after its bounded DMA stop attempt. If that sample
-confirms absence, the aborted request completes with `STATUS_NO_MEDIA_IN_DEVICE`
-and the DMA mapping is kept until the engine stops. Removal marks active requests as removed,
-stops further commands, and advertises write protection; later requests fail
-at once with no media until a host reset finds the card again. When SDPORT
-next powers the idle host down, the armed `GpioInt` lets it query the slot.
-All of these paths are bounded; none waits at DISPATCH_LEVEL. The ARM64 mock
-covers the controller callback, removal during I/O and reinsertion after a
-reset. OS interrupt routing and re-enumeration still need runtime observation.
+A host reset samples `SDCD` after its bounded DMA stop attempt. This
+also handles removal on older firmware or before the notification path is
+available. A confirmed loss completes active requests with
+`STATUS_NO_MEDIA_IN_DEVICE` and retains the DMA mapping until the engine
+stops. The ARM64 test covers removal during I/O, rapid replacement,
+subscription refusal and cleanup. The tested WinPE SDPORT enumerates cached
+slot state on a bus-relations query. Automatic SD child re-enumeration
+still needs a supported port event path and runtime verification.
 
 It currently reports up to four-bit, 3.3 V operation using the 26 MHz
 oscillator. SDPORT's save and restore callbacks pause the card clock and

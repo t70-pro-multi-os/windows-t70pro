@@ -175,6 +175,8 @@ static ULONG PrmCallCount,PrmPrepareCount,PrmReleaseCount,PrmRestoreCount;
 static ULONG PrmGetCount,PrmLockCount,PrmQueryHandlerCount,PrmUnlockCount,PrmUpdateCount;
 static LONG PrmModuleLockDepth;
 static ULONG WorkQueued,WorkFreed,CompleteCount,RemoveAcquires,RemoveReleases;
+static ULONG LowerSetPowerCalls,PowerPublishCalls;
+static DEVICE_POWER_STATE PublishedPower,PowerAtLowerCall;
 static ULONG TraceCount,Trace[512],MalformedMiniResponse;
 #define TRACE_PUSH(Event) do { if(TraceCount<RTL_NUMBER_OF(Trace)) Trace[TraceCount++]=(Event); } while(0)
 static LONG CurrentIrql=PASSIVE_LEVEL;
@@ -276,6 +278,8 @@ static VOID ResetModel(VOID) {
   PrmGetCount=PrmLockCount=PrmQueryHandlerCount=PrmUnlockCount=PrmUpdateCount=0;
   PrmModuleLockDepth=0;
   WorkQueued=WorkFreed=CompleteCount=RemoveAcquires=RemoveReleases=0;
+  LowerSetPowerCalls=PowerPublishCalls=0;
+  PublishedPower=PowerDeviceD0; PowerAtLowerCall=PowerDeviceUnspecified;
   TraceCount=0; RtlZeroMemory(Trace,sizeof(Trace)); MalformedMiniResponse=0;
   QueuedWorkRoutine=NULL; QueuedWorkContext=NULL; QueuedWorkDevice=NULL;
   SavedCompletion=NULL; SavedCompletionContext=NULL;
@@ -670,8 +674,83 @@ static VOID TestPrmBusyRetried(VOID) {
     CHECK(FakeTime-Before>=UFS_POWER_BUSY_RETRY_100NS &&
           FakeTime-Before<UFS_POWER_BUSY_RETRY_100NS*4);
   }
-  CHECK(!Device->PowerFaulted && Device->PowerState==PowerDeviceD0 &&
-        PrmState==MtkUfsPowerActive && MiniState==MtkUfsMiniPowerActive && !PrmPrepareCount);
+  CHECK(!Device->PowerFaulted && Device->PowerState==PowerDeviceD0 && !Device->PassThroughD3 &&
+        PrmState==MtkUfsPowerActive && MiniState==MtkUfsMiniPowerActive && !PrmPrepareCount &&
+        MiniPrepareCount==1 && !LowerSetPowerCalls);
+}
+
+static VOID TestD3PassThrough(VOID) {
+  MTK_UFS_POWER_DEVICE *Device;
+  for(ULONG Case=0;Case<3;Case++) {
+    ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+    if(Case==0) {
+      PrmRefuseLock=1;
+    } else if(Case==1) {
+      SystemIrp(PowerSystemHibernate);
+      PrmFound=FALSE;
+      LowerPowerReturnStatus=STATUS_PENDING;
+    } else {
+      PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
+      PrmRefuseLock=MAXULONG;
+    }
+
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(Device->PowerState==PowerDeviceD3 && Device->PassThroughD3 &&
+          !Device->HibernateD3 && !Device->PowerFaulted);
+    CHECK(LowerSetPowerCalls==1 && PowerPublishCalls==1 &&
+          PowerAtLowerCall==PowerDeviceD3 && PublishedPower==PowerDeviceD3);
+    CHECK(MiniCallCount==1 && !PrmCallCount && MiniGeneration==1 && PrmGeneration==1 &&
+          MiniState==MtkUfsMiniPowerActive && !MiniFlags && MiniHceLive &&
+          PrmState==MtkUfsPowerActive && PrmModuleLockDepth==0);
+
+    /* PRM is available again, but Storport already owns this D3 cycle. */
+    PrmFound=TRUE; PrmRefuseLock=0;
+    if(Case==1) {
+      LowerPowerReturnStatus=STATUS_SUCCESS;
+      SystemIrp(PowerSystemWorking);
+      LowerPowerReturnStatus=STATUS_PENDING;
+    }
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(Device->PassThroughD3 && LowerSetPowerCalls==2 && PowerPublishCalls==1);
+    LowerPowerStatus=STATUS_IO_DEVICE_ERROR;
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_IO_DEVICE_ERROR);
+    CHECK(Device->PowerState==PowerDeviceD3 && Device->PassThroughD3 && !Device->PowerFaulted &&
+          LowerSetPowerCalls==3 && PowerPublishCalls==1 && PublishedPower==PowerDeviceD3);
+
+    LowerPowerStatus=STATUS_SUCCESS;
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_SUCCESS);
+    CHECK(Device->PowerState==PowerDeviceD0 && !Device->PassThroughD3 && !Device->PowerFaulted &&
+          LowerSetPowerCalls==4 && PowerPublishCalls==2 &&
+          PowerAtLowerCall==PowerDeviceD3 && PublishedPower==PowerDeviceD0);
+    CHECK(MiniCallCount==1 && !PrmCallCount && MiniGeneration==1 && PrmGeneration==1 &&
+          RemoveAcquires==RemoveReleases && !WorkPending);
+
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(Device->PowerState==PowerDeviceD3 && !Device->PassThroughD3 &&
+          LowerSetPowerCalls==5 && MiniPrepareCount==1 && PrmReleaseCount==1);
+  }
+
+  ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+  PrmRefuseLock=1;
+  LowerPowerStatus=LowerPowerReturnStatus=STATUS_UNSUCCESSFUL;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_UNSUCCESSFUL);
+  CHECK(Device->PowerState==PowerDeviceD0 && !Device->PassThroughD3 && !Device->PowerFaulted &&
+        LowerSetPowerCalls==1 && PowerPublishCalls==2 &&
+        PowerAtLowerCall==PowerDeviceD3 && PublishedPower==PowerDeviceD0 &&
+        MiniCallCount==1 && !PrmCallCount && RemoveAcquires==RemoveReleases);
+  LowerPowerStatus=LowerPowerReturnStatus=STATUS_SUCCESS;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(Device->PowerState==PowerDeviceD3 && !Device->PassThroughD3 &&
+        LowerSetPowerCalls==2 && MiniPrepareCount==1 && PrmReleaseCount==1);
+
+  /* A firmware report that the clocks are already released is a hard state
+   * mismatch, before PrepareDevice can safely start. */
+  ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension;
+  PrmState=MtkUfsPowerReleased;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_INVALID_DEVICE_STATE);
+  CHECK(Device->PowerState==PowerDeviceD0 && !Device->PassThroughD3 &&
+        MiniCallCount==1 && PrmCallCount==1 && !MiniPrepareCount &&
+        !LowerSetPowerCalls && !PowerPublishCalls);
 }
 
 /* STATUS_PRM_INTERFACE_INACCESSIBLE (the PRM interface not open, during
@@ -686,7 +765,6 @@ static VOID PrmQueryRequest(MTK_UFS_POWER_REQUEST *Request) {
 }
 static VOID TestPrmNotRun(VOID) {
   MTK_UFS_POWER_REQUEST Request;
-  MTK_UFS_POWER_DEVICE *Device;
   ULONGLONG Since=MAXULONGLONG,Before;
 
   /* The interface closed: LockModule not run, not ready at once. */
@@ -763,17 +841,6 @@ static VOID TestPrmNotRun(VOID) {
         PrmModuleLockDepth==0 && Delays==50 && PrmCallCount==1 && Request.Operation==MtkUfsPowerQuery);
   PrmRefuseInvoke=0; PrmQueryRequest(&Request);
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && PrmCallCount==2 && PrmModuleLockDepth==0);
-
-  /* A D3 whose first PRM call finds the interface closed fails without a
-     power fault; the next D3 goes through. */
-  ResetModel(); AddFilter(); Device=FilterDevice.DeviceExtension; Delays=0;
-  PrmRefuseLock=1;
-  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_DEVICE_NOT_READY);
-  CHECK(Device->PowerState==PowerDeviceD0 && !Device->PowerFaulted && PrmState==MtkUfsPowerActive &&
-        mClientState==MtkUfsPrmClientReady && PrmModuleLockDepth==0 && !Delays);
-  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
-  CHECK(Device->PowerState==PowerDeviceD3 && !Device->PowerFaulted && PrmState==MtkUfsPowerReleased &&
-        PrmModuleLockDepth==0);
 
   /* No pause above PASSIVE_LEVEL, after 50 ms or for another status. */
   ResetModel(); Delays=0;
@@ -1091,6 +1158,7 @@ ULONG TestMain(VOID) {
   TestHibernation();
   ResetModel(); TestPrmBusyRetried();
   ResetModel(); TestPrmNotRun();
+  TestD3PassThrough();
   ResetModel(); TestPowerWorkAdmission();
   ResetModel(); TestPowerWorkAllocationFailures();
   ResetModel(); TestMalformedEndpointReplies();
@@ -1376,8 +1444,13 @@ static BOOLEAN TestIoCancelIrp(PIRP Irp) {
 }
 
 static NTSTATUS TestPoCallDriver(PDEVICE_OBJECT Device,PIRP Irp) {
+  PIO_STACK_LOCATION Stack=TestGetStack(Irp);
   CHECK(Device==&LowerDevice && !RemoveForwarded);
-  if(TestGetStack(Irp)->MinorFunction==IRP_MN_WAIT_WAKE) {
+  if(Stack->MinorFunction==IRP_MN_SET_POWER && Stack->Parameters.Power.Type==DevicePowerState) {
+    LowerSetPowerCalls++;
+    PowerAtLowerCall=PublishedPower;
+  }
+  if(Stack->MinorFunction==IRP_MN_WAIT_WAKE) {
     WaitWakeIrp=Irp; WaitWakeCompletion=SavedCompletion; WaitWakeContext=SavedCompletionContext;
     SavedCompletion=NULL; SavedCompletionContext=NULL;
     Irp->PendingReturned=TRUE;
@@ -1521,8 +1594,12 @@ static VOID TestIoCompleteRequest(PIRP Irp,CCHAR PriorityBoost) {
 }
 static VOID TestIoMarkIrpPending(PIRP Irp) { CHECK(Irp!=NULL); Irp->PendingReturned=TRUE; }
 static POWER_STATE TestPoSetPowerState(PDEVICE_OBJECT Device,POWER_STATE_TYPE Type,POWER_STATE State) {
-  POWER_STATE Previous; UNREFERENCED_PARAMETER(Device); UNREFERENCED_PARAMETER(Type); Previous.DeviceState=PowerDeviceD0;
-  UNREFERENCED_PARAMETER(State); return Previous;
+  POWER_STATE Previous;
+  CHECK(Device==&FilterDevice && Type==DevicePowerState);
+  Previous.DeviceState=PublishedPower;
+  PublishedPower=State.DeviceState;
+  PowerPublishCalls++;
+  return Previous;
 }
 
 static BOOLEAN PrmRefuse(ULONG *Count) {

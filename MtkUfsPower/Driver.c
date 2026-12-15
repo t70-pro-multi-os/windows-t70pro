@@ -46,6 +46,8 @@ typedef struct {
   volatile LONG SystemHibernation;
   /* PowerState D3 came from such a D3, which kept the host powered. */
   BOOLEAN HibernateD3;
+  /* Storport accepted D3 without a private miniport or PRM transition. */
+  BOOLEAN PassThroughD3;
 } MTK_UFS_POWER_DEVICE;
 
 static NTSTATUS MtkUfsForwardCompletion(PDEVICE_OBJECT Device,PIRP Irp,PVOID Context);
@@ -303,7 +305,8 @@ static NTSTATUS MtkUfsPrmSteps(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE *Pau
                                      MTK_UFS_POWER_OPERATION Operation,
                                      ULONG Flags,ULONGLONG InputGeneration,
                                      ULONG ExpectedState,
-                                     ULONGLONG *OutputGeneration) {
+                                     ULONGLONG *OutputGeneration,
+                                     PBOOLEAN PreflightDeclined) {
   MTK_UFS_POWER_REQUEST Request;
   ULONGLONG Started=KeQueryInterruptTime(),Generation=InputGeneration,BusySince=0;
   BOOLEAN Busy=FALSE;
@@ -317,7 +320,14 @@ static NTSTATUS MtkUfsPrmSteps(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE *Pau
     Request.Operation=(USHORT)Operation; Request.Flags=Flags;
     Request.Generation=(Operation==MtkUfsPowerQuery)?0:Generation;
     Status=MtkUfsPrmInvoke(&Request);
-    if(!NT_SUCCESS(Status)) return Status;
+    if(!NT_SUCCESS(Status)) {
+      /* Only the D3 preflight can decline ownership. Firmware replies below
+       * may describe a stop/restore in progress or a faulted controller. */
+      if(PreflightDeclined)
+        *PreflightDeclined=(BOOLEAN)(Status==STATUS_DEVICE_NOT_READY ||
+          Status==STATUS_DEVICE_BUSY || Status==STATUS_NOT_SUPPORTED);
+      return Status;
+    }
     Status=MtkUfsPowerLive(Device);
     if(!NT_SUCCESS(Status)) return Status;
     if(Request.Size!=sizeof(Request) || Request.Version!=MTK_UFS_POWER_VERSION ||
@@ -367,7 +377,7 @@ static NTSTATUS MtkUfsPrmTransaction(MTK_UFS_POWER_DEVICE *Device,
   UFS_POWER_PAUSE Pause;
   NTSTATUS Status;
   MtkUfsPauseOpen(&Pause);
-  Status=MtkUfsPrmSteps(Device,&Pause,Operation,Flags,InputGeneration,ExpectedState,OutputGeneration);
+  Status=MtkUfsPrmSteps(Device,&Pause,Operation,Flags,InputGeneration,ExpectedState,OutputGeneration,NULL);
   MtkUfsPauseClose(&Pause);
   return Status;
 }
@@ -400,6 +410,43 @@ static NTSTATUS MtkUfsPrmQuery(MTK_UFS_POWER_DEVICE *Device,
                                ULONG Expected,
                                ULONGLONG *Generation) {
   return MtkUfsPrmTransaction(Device,MtkUfsPowerQuery,0,0,Expected,Generation);
+}
+
+/* Before PrepareDevice, a miniport in Active with no device-down ACK can
+ * follow the ordinary Storport power path if PRM cannot take the request. */
+static NTSTATUS MtkUfsD3Preflight(MTK_UFS_POWER_DEVICE *Device,
+                                  MTK_UFS_POWER_REQUEST *Mini,
+                                  ULONGLONG *PrmGeneration,PBOOLEAN Declined) {
+  UFS_POWER_PAUSE Pause;
+  NTSTATUS Status;
+  *Declined=FALSE;
+  Status=MtkUfsMiniQuery(Device,Mini);
+  if(!NT_SUCCESS(Status)) return Status;
+  if(Mini->State!=MtkUfsMiniPowerActive) return STATUS_INVALID_DEVICE_STATE;
+  MtkUfsPauseOpen(&Pause);
+  Status=MtkUfsPrmSteps(Device,&Pause,MtkUfsPowerQuery,0,0,MtkUfsPowerActive,
+                        PrmGeneration,Mini->Flags==0?Declined:NULL);
+  MtkUfsPauseClose(&Pause);
+  return Status;
+}
+
+static NTSTATUS MtkUfsForwardUnmanagedPower(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
+  POWER_STATE State=IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State;
+  POWER_STATE Previous;
+  BOOLEAN GoingDown=(BOOLEAN)(State.DeviceState==PowerDeviceD3);
+  NTSTATUS Status;
+
+  Previous.DeviceState=Device->PowerState;
+  if(GoingDown) Previous=PoSetPowerState(Device->Device,DevicePowerState,State);
+  Status=MtkUfsForwardPowerSync(Device,Irp);
+  if(!NT_SUCCESS(Status)) {
+    if(GoingDown) (void)PoSetPowerState(Device->Device,DevicePowerState,Previous);
+    return Status;
+  }
+  Device->PowerState=State.DeviceState;
+  Device->PassThroughD3=GoingDown;
+  if(!GoingDown) (void)PoSetPowerState(Device->Device,DevicePowerState,State);
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS MtkUfsRestorePrmAndMini(MTK_UFS_POWER_DEVICE *Device,
@@ -455,17 +502,15 @@ static NTSTATUS MtkUfsRollbackD3(MTK_UFS_POWER_DEVICE *Device,
 
 static NTSTATUS MtkUfsHandleD3(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
   MTK_UFS_POWER_REQUEST Mini;
-  ULONGLONG MiniGeneration=0,PrmGeneration=0;
+  ULONGLONG PrmGeneration=0;
   NTSTATUS Status,OriginalStatus;
+  BOOLEAN Declined;
   if(Device->PowerFaulted) return STATUS_DEVICE_NOT_READY;
   if(Device->PowerState==PowerDeviceD3) return MtkUfsForwardPowerSync(Device,Irp);
-  Status=MtkUfsMiniQuery(Device,&Mini);
+  Status=MtkUfsD3Preflight(Device,&Mini,&PrmGeneration,&Declined);
+  if(Declined) return MtkUfsForwardUnmanagedPower(Device,Irp);
   if(!NT_SUCCESS(Status)) return Status;
-  if(Mini.State!=MtkUfsMiniPowerActive) return STATUS_INVALID_DEVICE_STATE;
-  MiniGeneration=Mini.Generation;
-  Status=MtkUfsPrmQuery(Device,MtkUfsPowerActive,&PrmGeneration);
-  if(!NT_SUCCESS(Status)) return Status;
-  Status=MtkUfsMiniOperation(Device,&Mini,MtkUfsMiniPowerPrepareDevice,MiniGeneration,
+  Status=MtkUfsMiniOperation(Device,&Mini,MtkUfsMiniPowerPrepareDevice,Mini.Generation,
     MtkUfsMiniPowerDevicePrepared,MTK_UFS_POWER_DEVICE_DOWN_ACKED);
   if(!NT_SUCCESS(Status)) {
     if(MtkUfsMiniQuery(Device,&Mini)==STATUS_SUCCESS && Mini.State==MtkUfsMiniPowerActive) return Status;
@@ -510,6 +555,7 @@ static NTSTATUS MtkUfsHandleD0(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
   NTSTATUS Status,OriginalStatus;
   if(Device->PowerFaulted) return STATUS_DEVICE_NOT_READY;
   if(Device->PowerState==PowerDeviceD0) return MtkUfsForwardPowerSync(Device,Irp);
+  if(Device->PassThroughD3) return MtkUfsForwardUnmanagedPower(Device,Irp);
   Status=MtkUfsPrmQuery(Device,MtkUfsPowerReleased,&PrmGeneration);
   if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
   Status=MtkUfsPrmTransaction(Device,MtkUfsPowerRestore,0,PrmGeneration,
@@ -587,12 +633,11 @@ static NTSTATUS MtkUfsHandleHibernateD3(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
   MTK_UFS_POWER_REQUEST Mini;
   ULONGLONG PrmGeneration=0;
   NTSTATUS Status,OriginalStatus;
+  BOOLEAN Declined;
   if(Device->PowerFaulted) return STATUS_DEVICE_NOT_READY;
   if(Device->PowerState==PowerDeviceD3) return MtkUfsForwardPowerSync(Device,Irp);
-  Status=MtkUfsMiniQuery(Device,&Mini);
-  if(!NT_SUCCESS(Status)) return Status;
-  if(Mini.State!=MtkUfsMiniPowerActive) return STATUS_INVALID_DEVICE_STATE;
-  Status=MtkUfsPrmQuery(Device,MtkUfsPowerActive,&PrmGeneration);
+  Status=MtkUfsD3Preflight(Device,&Mini,&PrmGeneration,&Declined);
+  if(Declined) return MtkUfsForwardUnmanagedPower(Device,Irp);
   if(!NT_SUCCESS(Status)) return Status;
   Status=MtkUfsMiniOperation(Device,&Mini,MtkUfsMiniPowerPrepareDevice,Mini.Generation,
     MtkUfsMiniPowerDevicePrepared,MTK_UFS_POWER_DEVICE_DOWN_ACKED);
