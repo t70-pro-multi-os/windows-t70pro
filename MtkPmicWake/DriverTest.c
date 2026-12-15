@@ -61,12 +61,16 @@ __declspec(dllexport) volatile ULONG MtkPmicWakeAssertionCount;
 static unsigned Failure,TargetCalls,OpenCalls,CloseCalls,Deletes,References,ReadCalls,ServiceCalls;
 static unsigned AcquireCalls,ReleaseCalls,DelayCalls,KeyCalls,HoldCalls,UnholdCalls,NotifyCalls;
 static unsigned TimerStarts,TimerStops,RouteBusy,ReleaseBusy,NotifyBusy,TranslatedCount;
+static unsigned DeviceFailureCalls;
+static ULONG DeviceFailureAction;
+static MALI_RESULT RouteResult=MaliOk;
 static uint32_t Root,LatchedAlarm,NextAlarm;
 static uint32_t LastNotification,LastMarked;
 static unsigned MarkCalls,MarkBusy;
 static MALI_RESULT MarkResult=MaliOk;
 static uint16_t Keys;
 static BOOLEAN Locked,TimerQueued,LineAsserted,MultipleGate,NoKey,KeyBusy,MaskHeld;
+static unsigned GateNotReady;
 static BOOLEAN MalformedNotify;
 static MALI_RESULT ReadResult;
 static BOOLEAN BatterySupported,BatteryAvailable,BatteryEnabled,BatteryIrq;
@@ -166,6 +170,7 @@ MALI_RESULT MtkSpmRtcAcquireEventRoute(MTK_RTC_PMIC_EVENTS *Events)
 {
   CHECK(Locked);
   ++AcquireCalls;
+  if (RouteResult!=MaliOk) return RouteResult;
   if (RouteBusy) { --RouteBusy; return MaliBusy; }
   *Events=(MTK_RTC_PMIC_EVENTS){.Generation=ROUTE};
   return MaliOk;
@@ -199,6 +204,7 @@ MALI_RESULT MtkSpmRtcServicePmicAlarm(uint32_t Token,MTK_RTC_PMIC_EVENTS *Events
 static NTSTATUS NTAPI HoldGate(PVOID Context,PULONGLONG Token)
 {
   CHECK(Context==(PVOID)GATE && Locked && !MaskHeld);
+  if (GateNotReady) { --GateNotReady; return STATUS_DEVICE_NOT_READY; }
   *Token=++HoldCalls;
   MaskHeld=TRUE;
   return STATUS_SUCCESS;
@@ -523,6 +529,14 @@ static NTSTATUS Notify(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target,WDFREQUEST Reque
   return STATUS_SUCCESS;
 }
 
+static VOID FailDevice(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE Handle,ULONG Action)
+{
+  UNREFERENCED_PARAMETER(Globals);
+  CHECK(Handle==DEV && Action==WdfDeviceFailedNoRestart && !Locked);
+  ++DeviceFailureCalls;
+  DeviceFailureAction=Action;
+}
+
 static void SetupFunctions(void)
 {
   Functions[WdfObjectGetTypedContextWorkerTableIndex]=(WDFFUNC)Context;
@@ -530,6 +544,7 @@ static void SetupFunctions(void)
   Functions[WdfDeviceInitSetPowerPolicyEventCallbacksTableIndex]=(WDFFUNC)RegisterPolicy;
   Functions[WdfDeviceCreateTableIndex]=(WDFFUNC)CreateDevice;
   Functions[WdfDeviceAssignS0IdleSettingsTableIndex]=(WDFFUNC)IdleSettings;
+  Functions[WdfDeviceSetFailedTableIndex]=(WDFFUNC)FailDevice;
   Functions[WdfWaitLockCreateTableIndex]=(WDFFUNC)CreateLock;
   Functions[WdfWaitLockAcquireTableIndex]=(WDFFUNC)TakeLock;
   Functions[WdfWaitLockReleaseTableIndex]=(WDFFUNC)DropLock;
@@ -668,14 +683,17 @@ int TestMain(void)
   CHECK(!RunIsr() && !ServiceCalls);
 
   RouteBusy=1;
-  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2 &&
-        DelayCalls==1 && Device.RouteToken==ROUTE && Device.Online);
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==0 &&
+        !Device.RouteToken && Device.Online);
   Locked=TRUE;
-  CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && Device.Connected);
+  CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && Device.Connected &&
+        Device.GateToken && MaskHeld);
   Locked=FALSE;
   CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_DEVICE_BUSY);
   CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
   RunTimer();
+  CHECK(AcquireCalls==2 && DelayCalls==1 && Device.RouteToken==ROUTE &&
+        !Device.GateToken && !MaskHeld);
   CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_SUCCESS && !MaskHeld && !TimerQueued &&
         HoldCalls==1 && UnholdCalls==1 && !NotifyCalls);
 
@@ -794,5 +812,55 @@ int TestMain(void)
   Locked=FALSE;
   CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS &&
         !BatteryEnabled && BatteryCloses==1 && !References && !BatteryPnp);
+
+  /* The boot-start PRM interface may not exist during PrepareHardware or
+     the first D0 entry. The device still starts with GPIO188 quarantined,
+     retries from the passive worker and resumes delivery when PRM appears. */
+  Root=PMIC_PSC_PENDING; LatchedAlarm=NextAlarm=0; Keys=5;
+  BatterySupported=FALSE; BatteryAvailable=FALSE; TargetCalls=0;
+  ReadResult=MaliOffline; RouteResult=MaliOffline;
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_SUCCESS);
+  ReadResult=MaliOk;
+  unsigned BeforeAcquire=AcquireCalls,BeforeFailed=DeviceFailureCalls,BeforeDeferredKeys=KeyCalls;
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS &&
+        Device.Online && !Device.RouteToken && AcquireCalls==BeforeAcquire);
+  unsigned BeforeGateDelay=DelayCalls;
+  GateNotReady=1;
+  Locked=TRUE;
+  CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && Device.Connected &&
+        Device.GateToken && MaskHeld);
+  Locked=FALSE;
+  CHECK(DelayCalls==BeforeGateDelay+1);
+  CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS &&
+        TimerQueued);
+  RunTimer();
+  CHECK(AcquireCalls==BeforeAcquire+1 && !Device.RouteToken && Device.GateToken &&
+        MaskHeld && TimerQueued && DeviceFailureCalls==BeforeFailed &&
+        Root==PMIC_PSC_PENDING && Keys==5 && KeyCalls==BeforeDeferredKeys);
+  RouteResult=MaliOk;
+  RunTimer();
+  CHECK(Device.RouteToken==ROUTE && !Device.GateToken && !MaskHeld && !TimerQueued &&
+        DeviceFailureCalls==BeforeFailed && Root==0 && Keys==0 && KeyCalls==BeforeDeferredKeys+1);
+  CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Locked=TRUE; CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS); Locked=FALSE;
+  MaskHeld=FALSE; /* GpioClx revokes the gate lease on disable. */
+  CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS && !Device.RouteToken &&
+        !Device.Interrupt && !References);
+
+  /* A handler that remains unsupported after the deferred probe is terminal. */
+  TargetCalls=0; ReadResult=MaliOffline; RouteResult=MaliOffline;
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_SUCCESS);
+  ReadResult=MaliOk;
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Locked=TRUE; CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && MaskHeld); Locked=FALSE;
+  CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  RouteResult=MaliUnsupported; RunTimer();
+  CHECK(DeviceFailureCalls==BeforeFailed+1 && DeviceFailureAction==WdfDeviceFailedNoRestart &&
+        !Device.Online && !Device.WorkerEnabled && !TimerQueued && MaskHeld);
+  CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Locked=TRUE; CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS); Locked=FALSE;
+  MaskHeld=FALSE;
+  CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS && !Device.RouteToken &&
+        !Device.Interrupt && !References);
   return (int)Failure;
 }

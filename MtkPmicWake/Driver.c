@@ -166,6 +166,7 @@ static NTSTATUS OpenProviders(PMIC_WAKE_DEVICE *D)
 }
 
 static void ScheduleLocked(PMIC_WAKE_DEVICE *D,unsigned Delay);
+static NTSTATUS UpdateRoute(PMIC_WAKE_DEVICE *D,BOOLEAN Acquire);
 
 static NTSTATUS NTAPI BatteryInterfaceChanged(PVOID Payload,PVOID Context)
 {
@@ -202,7 +203,8 @@ static void ProbeBattery(PMIC_WAKE_DEVICE *D)
   NTSTATUS Status=STATUS_DEVICE_NOT_READY;
 
   WdfWaitLockAcquire(D->InterruptLock,NULL);
-  if (!D->WorkerEnabled || !D->BatteryProbePending || D->BatteryProbing || D->TripNotifying) {
+  if (!D->WorkerEnabled || !D->BatteryProbePending || D->BatteryProbing ||
+      D->TripNotifying || !D->RouteToken) {
     WdfWaitLockRelease(D->InterruptLock);
     return;
   }
@@ -275,7 +277,9 @@ NTSTATUS PmicWakePrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translat
     return STATUS_INVALID_DEVICE_STATE;
 
   Status=ToNtStatus(MtkSpmRtcReadPmicEvents(&Events));
-  if (!NT_SUCCESS(Status) && Status!=STATUS_DEVICE_BUSY) return Status;
+  /* PRM may become available only after Windows has started the other boot devices. */
+  if (!NT_SUCCESS(Status) && Status!=STATUS_DEVICE_BUSY &&
+      Status!=STATUS_DEVICE_NOT_READY) return Status;
   Status=OpenProviders(D);
   if (!NT_SUCCESS(Status)) return Status;
 
@@ -383,7 +387,13 @@ BOOLEAN PmicWakeIsr(WDFINTERRUPT Interrupt,ULONG Message)
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(WdfInterruptGetDevice(Interrupt));
   /* An interrupt already delivered before disconnect can still be drained
      while the D0 worker is quiescing. The PMIC is on the retained bus. */
-  if (Message || !D->RouteToken || (!D->Online && !D->Connected)) return FALSE;
+  if (Message || (!D->Online && !D->Connected)) return FALSE;
+  if (!D->RouteToken) {
+    if (!D->GateToken) return FALSE;
+    D->RetryDispatch=TRUE;
+    ScheduleLocked(D,1);
+    return TRUE;
+  }
 
   DispatchLocked(D,FALSE);
   if (D->RetryDispatch || D->PendingAlarm || (D->BatteryTarget && D->PendingTrip.Event.Generation))
@@ -394,9 +404,30 @@ BOOLEAN PmicWakeIsr(WDFINTERRUPT Interrupt,ULONG Message)
 NTSTATUS PmicWakeEnable(WDFINTERRUPT Interrupt,WDFDEVICE Device)
 {
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
+  NTSTATUS Status;
   UNREFERENCED_PARAMETER(Interrupt);
-  D->Connected=D->Online && D->RouteToken;
-  return D->Connected?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+  if (!D->Online) {
+    D->Connected=FALSE;
+    return STATUS_DEVICE_NOT_READY;
+  }
+  if (!D->RouteToken && !D->GateToken) {
+    for (unsigned Attempt=0;Attempt<4;Attempt++) {
+      Status=ToNtStatus(SetQuarantine(D,1));
+      if (NT_SUCCESS(Status) ||
+          (Status!=STATUS_DEVICE_BUSY && Status!=STATUS_DEVICE_NOT_READY) ||
+          Attempt==3) break;
+      LARGE_INTEGER Delay;
+      Delay.QuadPart=WDF_REL_TIMEOUT_IN_MS(5);
+      KeDelayExecutionThread(KernelMode,FALSE,&Delay);
+    }
+    if (!NT_SUCCESS(Status)) {
+      D->Connected=FALSE;
+      return Status;
+    }
+  }
+  /* Keep GPIO188 masked until the passive D0 worker obtains the route. */
+  D->Connected=TRUE;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS PmicWakeDisable(WDFINTERRUPT Interrupt,WDFDEVICE Device)
@@ -456,6 +487,30 @@ VOID PmicWakeRecover(WDFTIMER Timer)
   BOOLEAN AlreadyNotified=FALSE;
   NTSTATUS Status,TripStatus=STATUS_SUCCESS;
 
+  WdfWaitLockAcquire(D->InterruptLock,NULL);
+  if (!D->WorkerEnabled || !D->Online) {
+    WdfWaitLockRelease(D->InterruptLock);
+    return;
+  }
+  if (!D->RouteToken) {
+    Status=UpdateRoute(D,TRUE);
+    if (!NT_SUCCESS(Status)) {
+      if (Status==STATUS_DEVICE_NOT_READY || Status==STATUS_DEVICE_BUSY ||
+          Status==STATUS_IO_TIMEOUT) {
+        D->RetryDispatch=TRUE;
+        ScheduleLocked(D,D->RetryDelay);
+        D->RetryDelay=min(D->RetryDelay*2U,PMIC_RETRY_MAX_MS);
+        WdfWaitLockRelease(D->InterruptLock);
+        return;
+      }
+      D->WorkerEnabled=D->Online=FALSE;
+      WdfWaitLockRelease(D->InterruptLock);
+      WdfDeviceSetFailed(D->Device,WdfDeviceFailedNoRestart);
+      return;
+    }
+    D->RetryDispatch=TRUE;
+  }
+  WdfWaitLockRelease(D->InterruptLock);
   ProbeBattery(D);
   WdfWaitLockAcquire(D->InterruptLock,NULL);
   if (!D->WorkerEnabled || !D->Online || !D->RouteToken) {
@@ -542,29 +597,27 @@ static NTSTATUS UpdateRoute(PMIC_WAKE_DEVICE *D,BOOLEAN Acquire)
 NTSTATUS PmicWakeD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
 {
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
-  NTSTATUS Status;
 
   WdfWaitLockAcquire(D->InterruptLock,NULL);
   BOOLEAN ArmedResume=D->AlarmWakeArmed && !D->Online && D->Connected &&
                        D->RouteToken && Previous==WdfPowerDeviceD3;
   D->AlarmWakeArmed=FALSE;
   D->WakeAlarm=0;
-  Status=D->RouteToken?STATUS_SUCCESS:UpdateRoute(D,TRUE);
-  if (NT_SUCCESS(Status)) {
-    D->Online=TRUE;
-    D->RetryDelay=PMIC_RETRY_MIN_MS;
-    D->RetryDispatch=TRUE;
-    if (ArmedResume) {
-      MTK_RTC_PMIC_EVENTS Events;
-      /* The wake callback and ISR can arrive in either order after D0Entry.
-         Capture the cause here, then await the framework's wake indication. */
-      if (MtkSpmRtcReadPmicEvents(&Events)==MaliOk && Events.Summary==PMIC_SCK_PENDING &&
-          Events.Flags==MTK_RTC_EVENT_PENDING && !Events.Generation)
-        DispatchLocked(D,TRUE);
-    }
+  /* Defer the first PRM route acquisition to the passive D0-ready timer.
+     A not-yet-initialized system PRM interface must not fail device start. */
+  D->Online=TRUE;
+  D->RetryDelay=PMIC_RETRY_MIN_MS;
+  D->RetryDispatch=TRUE;
+  if (ArmedResume) {
+    MTK_RTC_PMIC_EVENTS Events;
+    /* The wake callback and ISR can arrive in either order after D0Entry.
+       Capture the cause here, then await the framework's wake indication. */
+    if (MtkSpmRtcReadPmicEvents(&Events)==MaliOk && Events.Summary==PMIC_SCK_PENDING &&
+        Events.Flags==MTK_RTC_EVENT_PENDING && !Events.Generation)
+      DispatchLocked(D,TRUE);
   }
   WdfWaitLockRelease(D->InterruptLock);
-  return Status;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS PmicWakeD0Ready(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
