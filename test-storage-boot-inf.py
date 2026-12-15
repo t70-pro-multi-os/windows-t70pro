@@ -77,7 +77,7 @@ assert usb_service.get("bootflags") == "0x80"
 assert usb_service.get("dependencies") == "ucx01000"
 
 assert has_id(i2c, "HANA6789")
-assert section(i2c, "Version").get("driverver") == "12/12/2026,0.1.4.2"
+assert section(i2c, "Version").get("driverver") == "12/15/2026,0.1.4.4"
 i2c_service = section(i2c, "Service")
 assert i2c_service.get("servicetype") == "1"
 assert i2c_service.get("starttype") == "3"

@@ -44,7 +44,7 @@ static ULONG_PTR Information;
 static int CancelDuringTransfer,CancelOnUnmark;
 static PFN_WDF_REQUEST_CANCEL CancelCallback;
 static UCHAR Registers[0x1000],DmaRegisters[0x80];
-static CM_PARTIAL_RESOURCE_DESCRIPTOR RawResources[3],TranslatedResources[3];
+static CM_PARTIAL_RESOURCE_DESCRIPTOR RawResources[4],TranslatedResources[4];
 static unsigned RawCount,TranslatedCount,Maps,Unmaps,MapFailure,Deleted,IrqDepth,IrqCreates;
 static unsigned AcpiVariant,AcpiCalls,InitializeCalls,StopCalls,Waits,WakeSignals,CancelSignals;
 static ULONG LiveClock, ResumeClock;
@@ -157,7 +157,14 @@ MI_STATUS MiStop(MI_CONTROLLER *C) { StopCalls++; C->Ready=0; C->DmaSafe=StopRes
 MI_STATUS MiSetFrequency(MI_CONTROLLER *C,MI_U32 Hz,MI_U32 *Actual) { *Actual=Hz; return MiOk; }
 MI_STATUS MiTransfer(MI_CONTROLLER *C,unsigned Address,const MI_U8 *TxData,MI_U32 TxLen,MI_U64 TxDma,
                     MI_U8 *RxData,MI_U32 RxLen,MI_U64 RxDma) {
-  Transfers++; CHECK(Address==0x48&&TxLen==2&&RxLen==3);
+  Transfers++;
+  if (Address==0x58) {
+    CHECK(TxLen==2 && RxLen==2 && TxDma==0x10000 && RxDma==0x20000);
+    CHECK(TxData[0]==0xff && (TxData[1]==0x3c || TxData[1]==0x3e));
+    RxData[0]=0x12; RxData[1]=TxData[1];
+    return EngineResult;
+  }
+  CHECK(Address==0x48&&TxLen==2&&RxLen==3);
   CHECK(TxData[0]==0x12&&TxData[1]==0x34&&TxDma==0x10000&&RxDma==0x20000);
   RxData[0]=0xa1; RxData[1]=0xb2; RxData[2]=0xc3;
   if (UseWait) {
@@ -214,7 +221,7 @@ static void Init(void) {
 }
 static ULONG ResourceCount(PWDF_DRIVER_GLOBALS G,WDFCMRESLIST List) { return List==(WDFCMRESLIST)10?RawCount:TranslatedCount; }
 static PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource(PWDF_DRIVER_GLOBALS G,WDFCMRESLIST List,ULONG I) {
-  CHECK(I<3); if (NullDescriptor && I==1) return NULL;
+  CHECK(I<RTL_NUMBER_OF(RawResources)); if (NullDescriptor && I==1) return NULL;
   return List==(WDFCMRESLIST)10?&RawResources[I]:&TranslatedResources[I];
 }
 static NTSTATUS CreateEnabler(PWDF_DRIVER_GLOBALS G,WDFDEVICE Device,PWDF_DMA_ENABLER_CONFIG Config,PWDF_OBJECT_ATTRIBUTES A,WDFDMAENABLER *E) {
@@ -300,6 +307,7 @@ static void ConnectionInit(void) {
   I->Address=0x48; I->Speed=400000; memcpy(I+1,Source,sizeof(Source));
   T.Address=0x55; T.Speed=100000;
 }
+enum { TouchBus, ChargerBus, SpeakerBus, AuxBus, FrontBus, RearBus, DisplayBus, BusCount };
 static void HardwareInit(unsigned Instance) {
   unsigned I; Init(); InterruptObjectAlive=FALSE; D.Active=FALSE; D.IrqOnline=0; D.Buffer=NULL; D.Enabler=NULL;
   D.Core.Ready=D.Core.DmaSafe=0; memset(Registers,0,sizeof(Registers)); memset(DmaRegisters,0,sizeof(DmaRegisters));
@@ -308,9 +316,10 @@ static void HardwareInit(unsigned Instance) {
   LiveClock=136000000; LiveClockCalls=AcpiFaultMethod=0;
   ResumeClock=ResumeCalls=0; ResumeStatus=STATUS_SUCCESS;
   NullDescriptor=0; EnablerStatus=BufferStatus=IrqStatus=AcpiStatus=STATUS_SUCCESS; InitializeResult=StopResult=MiOk;
-  const ULONGLONG Controller[]={0x11e00000,0x1101a000,0x11e01000};
-  const ULONGLONG Dma[]={0x10217080,0x10217480,0x10217100};
-  const ULONG Irq[]={176,182,177};
+  const ULONGLONG Controller[]={0x11e00000,0x1101a000,0x11e01000,0x11eb0000,0x11eb1000,0x11eb2000,0x11017000};
+  const ULONGLONG Dma[]={0x10217080,0x10217480,0x10217100,0x10217180,0x10217300,0x10217600,0x10217400};
+  const ULONG Irq[]={176,182,177,178,180,184,181};
+  CHECK(RTL_NUMBER_OF(Controller)==BusCount && RTL_NUMBER_OF(Dma)==BusCount && RTL_NUMBER_OF(Irq)==BusCount);
   CHECK(Instance<RTL_NUMBER_OF(Controller));
   for (I=0;I<2;I++) {
     RawResources[I].Type=CmResourceTypeMemory;
@@ -319,6 +328,12 @@ static void HardwareInit(unsigned Instance) {
   }
   RawResources[2].Type=CmResourceTypeInterrupt; RawResources[2].ShareDisposition=CmResourceShareDeviceExclusive;
   RawResources[2].u.Interrupt.Vector=Irq[Instance];
+  if (Instance>=AuxBus) {
+    RawCount=TranslatedCount=4;
+    RawResources[3].Type=CmResourceTypeConnection;
+    RawResources[3].u.Connection.Class=CM_RESOURCE_CONNECTION_CLASS_FUNCTION_CONFIG;
+    RawResources[3].u.Connection.Type=CM_RESOURCE_CONNECTION_TYPE_FUNCTION_CONFIG;
+  }
   memcpy(TranslatedResources,RawResources,sizeof(RawResources));
   TranslatedResources[2].u.Interrupt.Vector=0x1234; TranslatedResources[2].u.Interrupt.Level=0x55;
 }
@@ -392,7 +407,7 @@ int TestMain(void) {
   CHECK(Result==STATUS_CANCELLED && Waits==1 && WakeSignals==2 && CancelSignals==2 && !Information && !R.Wake);
   /* The mock Unmark invokes the callback again: exercise idempotent wake-up. */
   Init(); KeSetEvent(&D.TransferEvent,0,FALSE); CALL(2); CHECK(!D.TransferEvent.Header.SignalState);
-  for (I=0;I<2;I++) {
+  for (I=0;I<BusCount;I++) {
     HardwareInit(I); CHECK(PREPARE()==STATUS_SUCCESS && Maps==2 && IrqCreates==1 && !D.Core.Io.Read);
     CHECK(PREPARE()==STATUS_INVALID_DEVICE_STATE && Maps==2);
     CHECK(RELEASE()==STATUS_SUCCESS && Unmaps==2 && Deleted==3 && !D.Interrupt && !InterruptObjectAlive);
@@ -522,9 +537,10 @@ int TestMain(void) {
   CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && InitializeCalls==2 && LiveClockCalls==2);
   CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && StopCalls==2);
   CHECK(RELEASE()==STATUS_SUCCESS && Deleted==3 && Unmaps==4 && !D.Interrupt);
-  for (I=0;I<2;I++) {
+  for (I=0;I<BusCount;I++) {
     unsigned J;
     HardwareInit(I); Start();
+    CHECK(D.I2c6==(I==ChargerBus));
     for (J=0;J<8;J++) {
       IrqDepth++; CHECK(InterruptDisable((WDFINTERRUPT)7,(WDFDEVICE)1)==STATUS_SUCCESS); IrqDepth--;
       CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS && !D.Active && D.Core.DmaSafe);
@@ -548,7 +564,7 @@ int TestMain(void) {
     CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_DEVICE_NOT_READY && !InitializeCalls && !D.Active);
     CHECK(ResumeCalls==(I==0) && RELEASE()==STATUS_SUCCESS && Deleted==3);
   }
-  for (I=0;I<3;I++) {
+  for (I=0;I<BusCount;I++) {
     HardwareInit(I);
     LiveClock=0; ResumeClock=26000000;
     Start();
@@ -620,6 +636,24 @@ int TestMain(void) {
     NTSTATUS S=TargetConnect((WDFDEVICE)1,(SPBTARGET)2);
     if (!I) CHECK(S==STATUS_SUCCESS && T.Address==0x48 && T.Speed==400000);
     else CHECK(!NT_SUCCESS(S) && T.Address==0x55 && T.Speed==100000);
+  }
+  /* Stock get_edpic_info issues two independent write/read pairs. The
+   * bridge and its replies are simulated; no update command is sent. */
+  for (I=0;I<4;I++) {
+    HardwareInit(DisplayBus); Start(); ConnectionInit();
+    I2C_DESCRIPTOR *C=(I2C_DESCRIPTOR *)Connection->ConnectionProperties;
+    memcpy(C+1,"\\_SB.I2C5",sizeof("\\_SB.I2C5"));
+    C->Address=0x58;
+    CHECK(TargetConnect((WDFDEVICE)1,(SPBTARGET)2)==STATUS_SUCCESS && T.Address==0x58 && T.Speed==400000);
+    Descriptors[1].TransferLength=RxMdl.ByteCount=2;
+    Tx[0]=0xff; Tx[1]=(I&1)?0x3e:0x3c;
+    if (I>=2) EngineResult=MiNack;
+    CALL(2);
+    CHECK(Transfers==1 && !SequenceCalls && Completions==1);
+    if (I<2) CHECK(Result==STATUS_SUCCESS && Information==4 && Rx[0]==0x12 && Rx[1]==Tx[1] && !Rx[2]);
+    else CHECK(Result==STATUS_NO_SUCH_DEVICE && !Information && !Rx[0] && !Rx[1]);
+    IrqDepth++; InterruptDisable((WDFINTERRUPT)7,(WDFDEVICE)1); IrqDepth--;
+    CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && RELEASE()==STATUS_SUCCESS);
   }
   enum { Tcpc, Charger, WrongController, Unprepared, Released, WrongPath,
          WrongAddress, WrongTcpcRate, WrongChargerRate, PeripheralInitiated, WrongPathLength, PaddedPath };

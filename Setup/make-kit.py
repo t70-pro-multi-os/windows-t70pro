@@ -172,6 +172,8 @@ def peripheral_features(table_id, data):
         found.add('scp_sensors')
     if table_id == 'DSDT' and b'HXT0\x08_HID\x0dHANA8313\0' in data:
         found.add('himax_pen')
+    if table_id == 'DSDT' and b'I2C5\x08_HID\x0dHANA6789\0' in data:
+        found.add('display_i2c5')
     if table_id == 'T70CAM':
         if b'I2C2\x08_HID\x0dHANA6789\0' in data:
             found.add('camera_i2c2')
@@ -266,6 +268,15 @@ def driver_version(inf):
     return tuple(map(int, values[0].split('.')))
 
 
+def check_arm64(image):
+    data = image.read_bytes()
+    if len(data) < 64 or data[:2] != b'MZ':
+        die(f'{image.name} is not a PE driver')
+    offset = struct.unpack_from('<I', data, 0x3c)[0]
+    if data[offset:offset+6] != b'PE\0\0\x64\xaa':
+        die(f'{image.name} is not an ARM64 driver')
+
+
 def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, features=()):
     missing = set(WINPE) - packages.keys()
     if missing:
@@ -289,12 +300,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
                     die(f'{device} has two base driver packages: {providers[device]} and {name}')
                 providers[device] = name
         for driver in folder.glob('*.sys'):
-            data = driver.read_bytes()
-            if len(data) < 64 or data[:2] != b'MZ':
-                die(f'{driver.name} is not a PE driver')
-            offset = struct.unpack_from('<I', data, 0x3c)[0]
-            if data[offset:offset + 6] != b'PE\0\0\x64\xaa':
-                die(f'{driver.name} is not an ARM64 kernel driver')
+            check_arm64(driver)
     if 'HANA67AE' in firmware_ids and providers.get('HANA67AE') != 'MtkBattery':
         die('boot_b assigns the charger to BAT0, so its corresponding battery driver is required')
     revisions = {}
@@ -376,6 +382,25 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
             revisions[name] = minimum
             child_bindings[name] = device
             target_radios.append(name)
+    # These anchors have their own Windows providers. They can be absent
+    # from older firmware. If present, verify the actual destination files
+    # even when producing an update without running the WinPE kit builder.
+    platform_packages = []
+    for hid, name, binary in (
+        ('HANA6799', 'MtkCpu', 'MtkCpu.sys'),
+        ('HANA67D0', 'MtkSystTimer', 'HalExtMtkSyst.dll'),
+        ('HANA67C0', 'EmuTpmNv', 'EmuTpmNv.sys'),
+    ):
+        if hid not in firmware_ids:
+            continue
+        if providers.get(hid) != name:
+            die(f'boot_b requires {name} for {hid}')
+        image = src / name / binary
+        if not image.is_file():
+            die(f'{name} is missing {binary}')
+        if image.suffix.lower() == '.dll':
+            check_arm64(image)
+        platform_packages.append(name)
     # A device can retain its ID while the expected report format, child
     # endpoints or cooling callbacks change. Check the boot image in hand.
     peripheral_packages = []
@@ -383,6 +408,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         ('scp_sensors', 'HANA67A0', 'MtkSensors', (0, 2, 4, 2), 'MtkSensors.dll'),
         ('himax_pen', 'HANA8313', 'HimaxTouch', (0, 1, 12, 1), 'HimaxTouch.sys'),
         ('physical_buttons', 'HANA6790', 'MtkButtons', (0, 1, 5, 0), 'MtkButtons.sys'),
+        ('display_i2c5', 'HANA6789', 'MtkI2c', (0, 1, 4, 4), 'MtkI2c.sys'),
         ('camera_i2c2', 'HANA6789', 'MtkI2c', (0, 1, 4, 3), 'MtkI2c.sys'),
         ('rear_focus', 'HANA67AB', 'MtkCameraHub', (0, 1, 1, 2), 'MtkCameraHub.sys'),
         ('rear_focus', 'HANA67A9', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
@@ -408,12 +434,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
                        for key in hw_lists for line in sections.get(key, [])):
                 die('HimaxTouch requires the VHF lower filter for pen and touch')
         if image.suffix.lower() == '.dll':
-            content = image.read_bytes()
-            if len(content) < 64 or content[:2] != b'MZ':
-                die(f'{binary} is not a PE driver')
-            offset = struct.unpack_from('<I', content, 0x3c)[0]
-            if content[offset:offset+6] != b'PE\0\0\x64\xaa':
-                die(f'{binary} is not an ARM64 UMDF driver')
+            check_arm64(image)
         if name not in peripheral_packages:
             peripheral_packages.append(name)
     for name, minimum in revisions.items():
@@ -421,6 +442,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
             version = '.'.join(map(str, minimum))
             die(f'boot_b requires {name} {version} or newer')
     return {'driver_bindings': bindings,
+            'windows_target_platform': platform_packages,
             'windows_target_peripherals': peripheral_packages,
             'firmware_ids_without_a_package': sorted(firmware_ids - providers.keys()),
             'windows_radio_children': child_bindings,
@@ -524,11 +546,8 @@ def main():
                        acpi_tables=tables, windows_setup_drivers=order)
         required.extend(name for name in pairing['windows_target_radio_drivers'] if name not in required)
         required.extend(name for name in pairing['windows_target_peripherals'] if name not in required)
-        # CPU performance and its wake timer are installed into the destination
-        # Windows. WinPE itself uses the Setup-only driver list.
-        cpu_packages = ('MtkCpu', 'MtkSystTimer')
-        if {'HANA6799', 'HANA67D0'} <= ids and set(cpu_packages) <= packages.keys():
-            required.extend(cpu_packages)
+        # Destination Windows only. Do not add platform packages to WinPE.
+        required.extend(name for name in pairing['windows_target_platform'] if name not in required)
     if a.require_all:
         required.extend(sorted(packages.keys() - set(required)))
     versions = driver_versions(src, packages, required)

@@ -32,6 +32,9 @@ def test(release):
     assert hashlib.sha256(boot).hexdigest() == original['boot_b.img']
     assert not kit['peripheral_features']('T70CAM', b'GPU0')
     bus = b'I2C2\x08_HID\x0dHANA6789\0'
+    display_bus = bus.replace(b'I2C2', b'I2C5')
+    assert kit['peripheral_features']('DSDT', display_bus) == {'display_i2c5'}
+    assert not kit['peripheral_features']('T70CAM', display_bus)
     assert kit['peripheral_features']('T70CAM', bus) == {'camera_i2c2'}
     assert not kit['peripheral_features']('T70CAM', bus.replace(b'I2C2', b'I2C4'))
     reject(lambda: kit['peripheral_features']('T70CAM', b'\x0c\0\\_SB.I2C8\0'), 'only one')
@@ -44,7 +47,11 @@ def test(release):
         assert report['versions'] == versions
         assert set(report['windows_target_peripherals']) == {
             'MtkSensors', 'HimaxTouch', 'MtkButtons', 'MtkBtif', 'MtkThermal', 'MtkCamera', 'MtkCameraHub'} | (
-                {'MtkI2c'} if 'camera_i2c2' in features else set())
+                {'MtkI2c'} if {'camera_i2c2', 'display_i2c5'} & features else set())
+        platform = {'HANA6799': ('MtkCpu', 'MtkCpu.sys'),
+                    'HANA67D0': ('MtkSystTimer', 'HalExtMtkSyst.dll'),
+                    'HANA67C0': ('EmuTpmNv', 'EmuTpmNv.sys')}
+        assert set(report['windows_target_platform']) == {platform[hid][0] for hid in platform.keys() & ids}
         index, count = update['INDEX']['build_index'](output)
         assert count == len(packages) and index == (output/'Files.sha256').read_bytes()
         for path in source.rglob('*'):
@@ -63,13 +70,18 @@ def test(release):
         encoding = 'utf-16' if saved.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
         current = versions['MtkI2c\\'+packages['MtkI2c']]
 
-        def check_bus():
-            return kit['paired_driver_report'](drivers, packages, ids, features=features | {'camera_i2c2'})
+        def check_bus(bus_features):
+            other = features - {'camera_i2c2', 'display_i2c5'}
+            return kit['paired_driver_report'](drivers, packages, ids, features=other | bus_features)
 
-        i2c.write_bytes(saved.decode(encoding).replace(current, '0.1.4.2').encode(encoding))
-        reject(check_bus, 'MtkI2c 0.1.4.3')
-        i2c.write_bytes(saved.decode(encoding).replace(current, '0.1.4.3').encode(encoding))
-        assert 'MtkI2c' in check_bus()['windows_target_peripherals']
+        for buses, previous, required in [
+                ({'camera_i2c2'}, '0.1.4.2', '0.1.4.3'),
+                ({'display_i2c5'}, '0.1.4.3', '0.1.4.4'),
+                ({'camera_i2c2', 'display_i2c5'}, '0.1.4.3', '0.1.4.4')]:
+            i2c.write_bytes(saved.decode(encoding).replace(current, previous).encode(encoding))
+            reject(lambda: check_bus(buses), 'MtkI2c ' + required)
+            i2c.write_bytes(saved.decode(encoding).replace(current, required).encode(encoding))
+            assert 'MtkI2c' in check_bus(buses)['windows_target_peripherals']
         i2c.write_bytes(saved)
         for name, old in (('MtkSensors', '0.2.1.0'), ('HimaxTouch', '0.1.10.0'),
                           ('MtkCameraHub', '0.1.1.1'), ('MtkBtif', '1.0.8.0'),
@@ -93,6 +105,23 @@ def test(release):
             inf = packages.pop(name)
             reject(verify, name)
             packages[name] = inf
+        for hid in sorted(platform.keys() & ids):
+            name, binary = platform[hid]
+            inf = packages.pop(name)
+            reject(verify, name)
+            packages[name] = inf
+            target = drivers/name/binary
+            saved = target.read_bytes()
+            target.unlink()
+            reject(verify, 'missing ' + binary)
+            target.write_bytes(b'MZ')
+            reject(verify, 'PE driver')
+            wrong_arch = bytearray(saved)
+            pe = int.from_bytes(saved[60:64], 'little')
+            wrong_arch[pe+4:pe+6] = b'\x64\x86'
+            target.write_bytes(wrong_arch)
+            reject(verify, 'ARM64 driver')
+            target.write_bytes(saved)
         dll = drivers/'MtkSensors/MtkSensors.dll'
         image = dll.read_bytes()
         dll.write_bytes(b'MZ')

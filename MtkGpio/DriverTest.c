@@ -1048,7 +1048,8 @@ static void SetTestRawField(const MG_FIELD *F,unsigned V) {
 }
 static unsigned TestMode(unsigned Pin) { return (Registers[0][0x300/4+(Pin/8)*4]>>((Pin%8)*4))&7U; }
 /* MsftFunctionConfig through the actual GpioClx callbacks: GPIO128/129 camera
- * MCLK with a vendor drive byte, GPIO134/135 I2C2, GPIO138/139 I2C4, validation before MMIO,
+ * MCLK with a vendor drive byte, GPIO134/135 I2C2, GPIO138/139 I2C4, GPIO140/141 I2C5,
+ * validation before MMIO,
  * ownership conflicts, rollback at every injected failure and stop restore. */
 static void FunctionConfigMachineCode(void) {
   UCHAR Vendor=0x81; unsigned I,N,Count,Before,Calls; NTSTATUS S;
@@ -1092,6 +1093,13 @@ static void FunctionConfigMachineCode(void) {
   I2c[0]=6; I2c[1]=7;
   CHECK(MgConnectFunctionConfig(&Device,&Connect)==STATUS_SUCCESS && TestMode(134)==1 && TestMode(135)==1);
   CHECK(!Device.Core.Pin[134].SavedDrive && !Device.Core.Pin[135].SavedDrive);
+  CHECK(MgDisconnectFunctionConfig(&Device,&Disconnect)==STATUS_SUCCESS && !memcmp(Registers,FunctionOriginal,sizeof(Registers)));
+  /* Display bridge on I2C5, bank 4 pins 12/13. I2C6 stays untouched. */
+  unsigned Scl6=TestMode(142),Sda6=TestMode(143);
+  I2c[0]=12; I2c[1]=13;
+  CHECK(MgConnectFunctionConfig(&Device,&Connect)==STATUS_SUCCESS && TestMode(140)==1 && TestMode(141)==1);
+  CHECK(!Device.Core.Pin[140].SavedDrive && !Device.Core.Pin[141].SavedDrive);
+  CHECK(TestMode(142)==Scl6 && TestMode(143)==Sda6);
   CHECK(MgDisconnectFunctionConfig(&Device,&Disconnect)==STATUS_SUCCESS && !memcmp(Registers,FunctionOriginal,sizeof(Registers)));
   /* Every malformed request fails before MMIO. */
   Before=Operations; Calls=LockCalls;
