@@ -39,8 +39,14 @@ the device only when that record is complete.
 - D0 exit disables enabled sensors, sends `MASK_NOTIFY` and stores the
   calibration; D0 entry unmasks and re-enables started sensors. Only an
   acknowledged unmask or enable counts: a refused or unanswered one, or a
-  restart whose `SHARE_MEMORY`/`TIMESYNC` failed, is retried at the next D0
-  entry or SCP restart, and its status is kept in the diagnostic record.
+  restart whose `SHARE_MEMORY`/`TIMESYNC` failed, schedules up to four one-shot
+  retries in D0 after 250 ms, 1 s, 5 s and 15 s. Subsequent D0 entry or
+  READY events renew that budget. Exit and release stop the timer before
+  the hardware is unmapped.
+- If a partial restart list omits a started sensor, a retry requests the
+  list asynchronously. The interrupt accepts a returning sensor without
+  replacing healthy streams or restarting a sensor stopped by the client.
+  A physical sensor absent from all replies remains unavailable.
 - Every control waits at most four 100 ms attempts, whatever else arrives on
   the acknowledgement pin meanwhile.
 - Calibration (bias/cali/temperature items) is kept as `CalNN` REG_BINARY

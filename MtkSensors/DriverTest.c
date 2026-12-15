@@ -75,6 +75,24 @@ void __cdecl __security_init_cookie(void) {}
 #define RAW ((WDFCMRESLIST)(ULONG_PTR)0x6000)
 #define TRANSLATED ((WDFCMRESLIST)(ULONG_PTR)0x7000)
 #define HKEY_FAKE ((HANDLE)(ULONG_PTR)0x5555)
+#define RETRY_TIMER ((WDFTIMER)(ULONG_PTR)0x8000)
+static LONGLONG RetryDue;
+static NTSTATUS MockTimerCreate(PWDF_DRIVER_GLOBALS G1, PWDF_TIMER_CONFIG Config,
+                                PWDF_OBJECT_ATTRIBUTES A, WDFTIMER *Out)
+{
+    (void)G1;
+    CHECK(A->ParentObject == DEV && A->ExecutionLevel == WdfExecutionLevelPassive);
+    CHECK(Config->EvtTimerFunc == SnsRetry && !Config->Period && !Config->AutomaticSerialization);
+    *Out = RETRY_TIMER;
+    RetryDue = 0;
+    return STATUS_SUCCESS;
+}
+static WDFOBJECT MockTimerParent(PWDF_DRIVER_GLOBALS G1, WDFTIMER Timer)
+{
+    (void)G1;
+    CHECK(Timer == RETRY_TIMER);
+    return DEV;
+}
 #define SENSOR_BASE 0x9000U
 #define CFG_PHYS 0x10724000LL
 #define MBOX_PHYS 0x107FD000LL
@@ -373,6 +391,23 @@ static PVOID MockContext(PWDF_DRIVER_GLOBALS Gl, WDFOBJECT O, PCWDF_OBJECT_CONTE
     }
     CHECK(0);
     return NULL;
+}
+static BOOLEAN MockTimerStart(PWDF_DRIVER_GLOBALS Gl, WDFTIMER Timer, LONGLONG Due)
+{
+    (void)Gl;
+    CHECK(Timer == RETRY_TIMER && Depth == 1 && Due < 0 && DeviceContext.InD0);
+    BOOLEAN Pending = RetryDue != 0;
+    RetryDue = Due;
+    return Pending;
+}
+static BOOLEAN MockTimerStop(PWDF_DRIVER_GLOBALS Gl, WDFTIMER Timer, BOOLEAN Wait)
+{
+    (void)Gl;
+    CHECK(Timer == RETRY_TIMER);
+    CHECK(Wait ? (!Depth && !DeviceContext.InD0) : (Depth == 1 && DeviceContext.InD0));
+    BOOLEAN Pending = RetryDue != 0;
+    RetryDue = 0;
+    return Pending;
 }
 static NTSTATUS MockLock(PWDF_DRIVER_GLOBALS Gl, WDFWAITLOCK L, PLONGLONG T) { (void)Gl; CHECK(L == LOCK && !T && !Depth); Depth++; return STATUS_SUCCESS; }
 static VOID MockUnlock(PWDF_DRIVER_GLOBALS Gl, WDFWAITLOCK L) { (void)Gl; CHECK(L == LOCK && Depth == 1); Depth--; }
@@ -1091,12 +1126,99 @@ static void RestartEnableRefusedTest(void)
     CHECK(Depth == 0 && BadAccess == 0);
 }
 
+static void RetryAfter(ULONG Ms)
+{
+    CHECK(RetryDue == WDF_REL_TIMEOUT_IN_MS(Ms));
+    Tick += Ms;
+    RetryDue = 0;
+    SnsRetry(RETRY_TIMER);
+}
+
+static void RecoveryTimerTest(void)
+{
+    Running();
+    CHECK(SnsStart(Object(MtkWinPickup)) == STATUS_SUCCESS);
+    Scp.LegacyList = TRUE;
+    ReadyAgain();
+    CHECK(!Scp.Enabled[25] && Scp.Enabled[1] && Scp.Enabled[5]);
+    Scp.LegacyList = FALSE;
+    Scp.LogCount = 0;
+    RetryAfter(250);
+    CHECK(DeviceContext.RefreshPending);
+    Fire();
+    CHECK(!DeviceContext.RefreshPending && !DeviceContext.RetryStep && !RetryDue && Scp.Enabled[25]);
+    CHECK(Logged((25U << 8) | MtkHubEnable) == 1 && !Logged((1U << 8) | MtkHubEnable));
+    CHECK(DeviceContext.Diag.ListCount == 21 && (Diag()->ListMask[0] & (1U << 25)));
+    /* A late response must not restart a sensor the client has stopped. */
+    Scp.LegacyList = TRUE;
+    ReadyAgain();
+    Scp.LegacyList = FALSE;
+    RetryAfter(250);
+    CHECK(DeviceContext.RefreshPending);
+    CHECK(SnsStop(Object(MtkWinPickup)) == STATUS_SUCCESS);
+    Fire();
+    CHECK(!Scp.Enabled[25] && !RetryDue && !DeviceContext.RefreshPending);
+    Scp.RefuseCommand = MtkHubShareMemory;
+    Scp.RefuseStatus = -5;
+    ReadyAgain();
+    CHECK(DeviceContext.RestartPending);
+    unsigned Before = Scp.Controls;
+    CHECK(SnsSetInterval(Object(MtkWinAccelerometer), 50) == STATUS_SUCCESS && Scp.Controls == Before);
+    Scp.RefuseCommand = -1;
+    RetryAfter(250);
+    CHECK(!RetryDue && Scp.Enabled[1] && Scp.Enabled[5] && !DeviceContext.RestartPending);
+    CHECK(Scp.Period[1] == 50000000ULL && Diag()->StageStatus == STATUS_SUCCESS);
+    Scp.RefuseCommand = MtkHubEnable;
+    Scp.RefuseType = MtkHubLight;
+    ReadyAgain();
+    CHECK(Scp.Enabled[1] && !Scp.Enabled[5]);
+    Scp.LogCount = 0;
+    RetryAfter(250);
+    CHECK(Scp.LogCount == 1 && Logged((5U << 8) | MtkHubEnable) == 1);
+    Scp.RefuseCommand = -1;
+    RetryAfter(1000);
+    CHECK(Scp.Enabled[5] && Scp.LogCount == 2 && !RetryDue);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    Scp.RefuseType = -1;
+    Scp.RefuseCommand = MtkHubUnmaskNotify;
+    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinGyrometer)) == STATUS_DEVICE_NOT_READY);
+    RetryAfter(250);
+    RetryAfter(1000);
+    RetryAfter(5000);
+    RetryAfter(15000);
+    CHECK(!RetryDue && DeviceContext.Masked && !Scp.Enabled[1]);
+    Scp.RefuseCommand = -1;
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(Scp.Enabled[1] && Scp.Enabled[5] && !RetryDue);
+    Scp.RefuseCommand = MtkHubTimeSync;
+    ReadyAgain();
+    CHECK(RetryDue && DeviceContext.RestartPending && Diag()->Stage == MtkSnsStageTimeSync);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !RetryDue);
+    Before = Scp.Controls;
+    SnsRetry(RETRY_TIMER);
+    CHECK(Before == Scp.Controls && !RetryDue);
+    Scp.RefuseCommand = -1;
+    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Scp.Enabled[1]);
+    Scp.RefuseCommand = MtkHubEnable;
+    ReadyAgain();
+    CHECK(RetryDue && SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !RetryDue);
+    Before = Scp.Controls;
+    SnsRetry(RETRY_TIMER);
+    CHECK(Scp.Controls == Before && !BadAccess && !Depth);
+}
+
 int TestMain(void)
 {
     Table[WdfDeviceInitSetPnpPowerEventCallbacksTableIndex] = (WDFFUNC)MockPnp;
     Table[WdfDeviceCreateTableIndex] = (WDFFUNC)MockDeviceCreate;
     Table[WdfObjectGetTypedContextWorkerTableIndex] = (WDFFUNC)MockContext;
     Table[WdfWaitLockCreateTableIndex] = (WDFFUNC)MockLockCreate;
+    Table[WdfTimerCreateTableIndex] = (WDFFUNC)MockTimerCreate;
+    Table[WdfTimerStartTableIndex] = (WDFFUNC)MockTimerStart;
+    Table[WdfTimerStopTableIndex] = (WDFFUNC)MockTimerStop;
+    Table[WdfTimerGetParentObjectTableIndex] = (WDFFUNC)MockTimerParent;
     Table[WdfWaitLockAcquireTableIndex] = (WDFFUNC)MockLock;
     Table[WdfWaitLockReleaseTableIndex] = (WDFFUNC)MockUnlock;
     Table[WdfCmResourceListGetCountTableIndex] = (WDFFUNC)MockResCount;
@@ -1130,6 +1252,7 @@ int TestMain(void)
     D0EnableRefusedTest();
     RestartShareFailureTest();
     RestartEnableRefusedTest();
+    RecoveryTimerTest();
     NoDeviceOrientationTest();
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);

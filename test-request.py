@@ -651,6 +651,7 @@ elif args.test_name=='MtkSensors':
               '36-byte and 76-byte ring drain, wrap and corrupt cursors, 29 simultaneous sensor reports',
               'frame and unit conversion, quaternion mapping, item timestamps and pedometer reset',
               'D0 exit masking and calibration save, D0 entry re-enable and SCP restart recovery',
+              'bounded in-D0 retries, late sensor list response, client stop, timer cancellation before teardown',
               'acknowledgement timeout, retry, stale and refused acknowledgements, busy mailbox and corrupt ring',
               'aligned 32-bit register access and report dispatch outside the device lock',
               'WDF, SensorsCx, registry, clock and the SCP firmware are modelled; no Windows load or hardware access']
