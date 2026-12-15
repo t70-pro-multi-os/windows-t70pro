@@ -521,6 +521,9 @@ BatteryReadAndUpdate (
 
   /* The charger owner knows more than ACAD; ask ACPI only without it. */
   Sample.ChargerState = Device->ChargerState;
+  /* Only BatteryChargerPoll commits Target, under this same SampleLock. */
+  if (Sample.ChargerState == MtkBatteryChargerDone)
+    Sample.ChargeCvMv = (uint16_t)Device->Charger.Core.Target.CvMv;
   Sample.SystemVoltageMv = Device->SystemMv;
   Sample.AcState = Sample.ChargerState == MtkBatteryChargerUnknown ?
     BatteryReadAcState(Device->Device) : MtkBatteryAcUnknown;

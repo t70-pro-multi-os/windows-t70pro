@@ -297,7 +297,7 @@ MtkBatteryCoreUpdate (
   uint8_t TemperatureValid;
   uint8_t ChargerKnown;
   uint8_t Online;
-  uint8_t Done;
+  uint8_t Done, DoneConflict;
   uint8_t Anchored = 0;
   uint8_t Low;
   int32_t Temperature;
@@ -333,6 +333,14 @@ MtkBatteryCoreUpdate (
   ChargingCurrent = (uint8_t)(CurrentValid && CurrentMa > MTK_BATTERY_CURRENT_DEADBAND_MA);
   ChargerKnown = (uint8_t)(Sample->ChargerState != MtkBatteryChargerUnknown);
   Done = (uint8_t)(Sample->ChargerState == MtkBatteryChargerDone);
+  /* A latched CHG_STAT can outlive its power source. REG06 selects
+   * recharge 100 mV below the target (4400 or JEITA 4288 mV). Never
+   * replace the gauge with full while below that window or draining.
+   * With no verified target use the lower of the two supported CVs. */
+  int32_t Cv = Sample->ChargeCvMv == 4400U ? 4400 : 4288;
+  DoneConflict = (uint8_t)(Done && (Sample->VoltageMv < Cv - 100 ||
+    (CurrentValid && CurrentMa < -MTK_BATTERY_CURRENT_DEADBAND_MA)));
+  if (DoneConflict) Done = 0;
   Next.AcState = Sample->AcState;
   /* The charger is the preferred source. Cache its confirmed AC state too,
    * since an I2C failure can make both the charger and ACST unreadable. */
@@ -396,6 +404,9 @@ MtkBatteryCoreUpdate (
   Next.LastCurrentStockUnits = Sample->CurrentStockUnits;
   Next.LastCurrentValid = CurrentValid;
   Next.ReanchorOnNextSample = 0;
+  /* The suspend-time source belongs to exactly one gap. A subsequent
+   * missed poll while unplugged must not inherit it as charging evidence. */
+  Next.OnlineAtSuspend = 0;
   Next.LastOnline = Online;
 
   SystemMv = Sample->SystemVoltageMv != 0U ? Sample->SystemVoltageMv : Sample->VoltageMv;
@@ -472,7 +483,8 @@ MtkBatteryCoreUpdate (
   Out.Flags = (CurrentValid ? 0U : MTK_BATTERY_STATE_DEGRADED) |
     (TemperatureValid ? MTK_BATTERY_STATE_TEMPERATURE_VALID : 0U) |
     (Low ? MTK_BATTERY_STATE_LOW_VOLTAGE : 0U) |
-    (Anchored ? MTK_BATTERY_STATE_ANCHORED : 0U);
+    (Anchored ? MTK_BATTERY_STATE_ANCHORED : 0U) |
+    (DoneConflict ? MTK_BATTERY_STATE_DONE_CONFLICT : 0U);
   Out.CycleCount = (uint32_t)(1U + Next.DischargedMahTenth /
                               (uint64_t)MTK_BATTERY_PROFILE_Q_MAH_TENTH);
 
@@ -487,7 +499,7 @@ MtkBatteryCoreUpdate (
       Out.PowerState = MTK_BATTERY_POWER_ONLINE;
       if (CurrentValid && CurrentMa < -MTK_BATTERY_CURRENT_DEADBAND_MA) {
         Out.PowerState |= MTK_BATTERY_POWER_DISCHARGING;
-      } else if (!Low && (!Done || Next.UiPercent < 100)) {
+      } else if (!Low && (!DoneConflict || ChargingCurrent) && (!Done || Next.UiPercent < 100)) {
         /* A charger phase alone cannot mask a low system voltage when
          * net charging current is absent or unavailable. */
         Out.PowerState |= MTK_BATTERY_POWER_CHARGING;

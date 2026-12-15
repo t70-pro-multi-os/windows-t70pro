@@ -161,6 +161,43 @@ main (
   CHECK(Run(&Core, Sample(4400, 0, Time, MtkBatteryChargerDone), &State));
   CHECK(State.UiPercent == Previous + 1);
 
+  /* A stale completion cannot take a low battery to 100%, even when
+   * the current sample is missing. The external supply can be present. */
+  for (unsigned Valid = 0; Valid <= 1; ++Valid) {
+    MTK_BATTERY_SAMPLE Input = Sample(3300, -10000, 100 * SECOND, MtkBatteryChargerDone);
+    if (!Valid) Input.Flags &= ~MTK_BATTERY_SAMPLE_CURRENT_VALID;
+    MtkBatteryCoreInitialize(&Core);
+    CHECK(Run(&Core, Input, &State));
+    CHECK(State.UiPercent == 0 && State.StateOfCharge10000 == 0);
+    CHECK((State.Flags & MTK_BATTERY_STATE_DONE_CONFLICT) != 0);
+    CHECK(State.PowerState == (MTK_BATTERY_POWER_ONLINE | (Valid ? MTK_BATTERY_POWER_DISCHARGING : 0)));
+    Input.Time100ns += 40 * SECOND;
+    CHECK(Run(&Core, Input, &State));
+    CHECK((State.PowerState & MTK_BATTERY_POWER_CRITICAL) && State.UiPercent == 0);
+  }
+  for (unsigned Which = 0; Which < 2; ++Which) {
+    uint16_t Cv = Which ? 4400 : 4288;
+    MTK_BATTERY_SAMPLE Input = Sample((uint16_t)(Cv - 101), 0, 100 * SECOND, MtkBatteryChargerDone);
+    Input.ChargeCvMv = Cv;
+    MtkBatteryCoreInitialize(&Core);
+    CHECK(Run(&Core, Input, &State));
+    CHECK((State.Flags & MTK_BATTERY_STATE_DONE_CONFLICT) && State.UiPercent < 100);
+    Input.VoltageMv++;
+    Input.Time100ns += 10 * SECOND;
+    CHECK(Run(&Core, Input, &State));
+    CHECK(!(State.Flags & MTK_BATTERY_STATE_DONE_CONFLICT) && State.StateOfCharge10000 == 10000);
+    Input.CurrentStockUnits = -10000;
+    Input.Time100ns += 10 * SECOND;
+    CHECK(Run(&Core, Input, &State));
+    CHECK(State.StateOfCharge10000 < 10000 && (State.Flags & MTK_BATTERY_STATE_DONE_CONFLICT));
+    CHECK(State.PowerState == (MTK_BATTERY_POWER_ONLINE | MTK_BATTERY_POWER_DISCHARGING));
+    Input.VoltageMv = 3700;
+    Input.CurrentStockUnits = 10000;
+    Input.Time100ns += 10 * SECOND;
+    CHECK(Run(&Core, Input, &State));
+    CHECK((State.Flags & MTK_BATTERY_STATE_DONE_CONFLICT) && (State.PowerState & MTK_BATTERY_POWER_CHARGING));
+  }
+
   /* 1 % is held while the voltage is fine. */
   MtkBatteryCoreInitialize(&Core);
   Time = 100 * SECOND;
@@ -321,6 +358,28 @@ main (
   CHECK(Run(&Core, Sample(3700, 0, Time, MtkBatteryChargerCharging), &State));
   CHECK((State.Flags & MTK_BATTERY_STATE_ANCHORED) != 0U &&
         State.RemainingMahTenth < Before.RemainingMahTenth);
+
+  /* Resume unplugged after suspending on AC. A later independent gap
+   * must not promote a higher unloaded voltage to additional charge. */
+  MtkBatteryCoreInitialize(&Core);
+  Time = 100 * SECOND;
+  CHECK(Run(&Core, Sample(3800, 0, Time, MtkBatteryChargerCharging), &State));
+  MtkBatteryCoreSuspend(&Core);
+  CHECK(Core.OnlineAtSuspend && Core.ReanchorOnNextSample);
+  Time += 300 * SECOND;
+  CHECK(!Run(&Core, Sample(0, 0, Time, MtkBatteryChargerOffline), &State));
+  CHECK(Core.OnlineAtSuspend && Core.ReanchorOnNextSample);
+  CHECK(Run(&Core, Sample(3800, 0, Time, MtkBatteryChargerOffline), &State));
+  CHECK(!Core.OnlineAtSuspend && !Core.ReanchorOnNextSample && !Core.LastOnline);
+  BeforeState = State;
+  Time += 301 * SECOND;
+  CHECK(Run(&Core, Sample(3950, 0, Time, MtkBatteryChargerOffline), &State));
+  CHECK((State.Flags & MTK_BATTERY_STATE_ANCHORED) &&
+        State.RemainingMahTenth == BeforeState.RemainingMahTenth &&
+        State.UiPercent == BeforeState.UiPercent);
+  Time += 301 * SECOND;
+  CHECK(Run(&Core, Sample(3950, 0, Time, MtkBatteryChargerCharging), &State));
+  CHECK(State.RemainingMahTenth > BeforeState.RemainingMahTenth);
 
   /* Bad samples change nothing. */
   Before = Core;

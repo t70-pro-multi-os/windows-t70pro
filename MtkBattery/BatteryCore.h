@@ -47,6 +47,7 @@ typedef enum {
 typedef struct {
   uint16_t VoltageMv;
   uint16_t SystemVoltageMv;     /* charger VSYS ADC, 0 when unknown */
+  uint16_t ChargeCvMv;          /* programmed terminal voltage, 0 when unknown */
   int32_t CurrentStockUnits;    /* MT6789 stock gauge unit: 0.1 mA, + charging */
   int32_t TemperatureDeciC;
   uint64_t Time100ns;
@@ -60,6 +61,7 @@ typedef struct {
 #define MTK_BATTERY_STATE_TEMPERATURE_VALID   0x02U
 #define MTK_BATTERY_STATE_LOW_VOLTAGE         0x04U
 #define MTK_BATTERY_STATE_ANCHORED            0x08U
+#define MTK_BATTERY_STATE_DONE_CONFLICT       0x10U
 
 typedef struct {
   int32_t FullMahTenth;

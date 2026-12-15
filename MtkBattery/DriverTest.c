@@ -608,6 +608,21 @@ int TestMain(void) {
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY &&
         !Device.StateValid && VoltageCalls == 2 && ClassNotifications == 0);
   ResetDevice();
+  /* Exercise the class path with the actual CV copied from the owner. */
+  SnapshotResult = MaliOk;
+  Pmic.BatteryTemperatureDeciC = 250;
+  Pmic.BatteryVoltageMv = 4230;
+  Pmic.BatteryCurrentStockUnits = 0;
+  Device.ChargerState = MtkBatteryChargerDone;
+  Device.Charger.Core.Target.CvMv = 4400;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS);
+  CHECK(After.UiPercent < 100 && (After.Flags & MTK_BATTERY_STATE_DONE_CONFLICT));
+  CHECK(After.PowerState == BATTERY_POWER_ON_LINE);
+  Device.Charger.Core.Target.CvMv = 4288;
+  TestTime += 100000000U;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS);
+  CHECK(After.StateOfCharge10000 == 10000 && !(After.Flags & MTK_BATTERY_STATE_DONE_CONFLICT));
+  ResetDevice();
   StopResult = STATUS_DEVICE_HARDWARE_ERROR;
   CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == StopResult);
   CHECK(!Device.Active && !HeldState && !HeldSample && OpenKeys == 0);

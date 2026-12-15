@@ -584,6 +584,7 @@ elif args.test_name=='MtkBattery':
     coverage=['battery class tag, capacity, alert ordering and status callbacks',
               'ACST fallback and power-change notification, stale samples and D0 exit',
               'coalesced thermal changes, same-cycle hot, missing and recovered gauge temperature',
+              'charge completion checked against normal and JEITA terminal voltage targets',
               'gauge and charger are mocks here; the USB charger harness runs the owner separately']
 elif args.test_name=='MtkUsbCharger':
     coverage=['BAT0 passive cooling callback, 50/0/100 percent, retained stop through resume and preserved PD input budget',
