@@ -200,6 +200,17 @@ uint64_t MtkReportHubPeriodNs(MTK_WIN_SENSOR Sensor, uint32_t IntervalMs)
     return (uint64_t)Ms * 1000000ULL;
 }
 
+uint64_t MtkReportBatchLatencyNs(MTK_WIN_SENSOR Sensor, uint32_t IntervalMs,
+                                 uint32_t LatencyMs, uint32_t FifoSamples)
+{
+    if (FifoSamples < 2U || LatencyMs < MtkReportClampInterval(Sensor, IntervalMs)) return 0;
+    uint64_t Request = (uint64_t)LatencyMs * 1000000ULL;
+    /* Keep room for the sample that ends the batching interval. Use the
+     * actual hub period, which can be shorter than the report interval. */
+    uint64_t Limit = MtkReportHubPeriodNs(Sensor, IntervalMs) * (FifoSamples - 1U);
+    return Request < Limit ? Request : Limit;
+}
+
 int MtkReportSetThresholds(MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
                            const float Threshold[3])
 {

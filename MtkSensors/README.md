@@ -31,7 +31,15 @@ the device only when that record is complete.
   stock), `TIMESYNC`, sensor list, stored calibration (`CONFIG`), then one
   SensorsCx sensor per listed hub type.
 - Start/stop: `ENABLE` with the report interval (decimated above the
-  hub's slowest useful rate) and no batching; `DISABLE`.
+  hub's slowest useful rate); `DISABLE`.
+- Accelerometer batching is opt-in via SensorsCx. The stock ENABLE frame
+  carries the sample period and batch latency as two little-endian 64-bit
+  nanosecond values. The driver advertises at most 861 samples, bounded
+  by the smaller shared event ring and the stock accelerometer FIFO
+  declaration. It reports zero reserved samples. Accelerometer batching runs in D0.
+  Live changes preserve the stream and request a best-effort flush
+  when a batch may be buffered. Batches keep sample timestamps. D0
+  resume and SCP restart restore the selected policy.
 - Interrupt: drains both the 36-byte ordinary and 76-byte extended rings
   to their own notified write positions. The mapped sensor fields consume
   at most the first six value words of each record. The driver skips the

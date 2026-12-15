@@ -35,13 +35,15 @@
 #define SNS_LIST_ATTEMPTS 3U
 #define SNS_QUEUE 24U
 #define SNS_MAX_DATA 7U
-#define SNS_MAX_PROPERTIES 5U
+#define SNS_MAX_PROPERTIES 7U
 #define SNS_MAX_ENUM 8U
 #define SNS_MBOX_GSIV 502U
 #define SNS_MAX_THRESHOLDS 3U
 #define SNS_MAX_FIELD_PROPERTIES 3U
 #define SNS_CAL_MAX 48U
 #define SNS_MAX_ITEM_LAG_NS 2000000000LL
+/* All accelerometer variants in the stock T70 SensorListV2 advertise this maximum. */
+#define SNS_STOCK_ACCEL_FIFO_SAMPLES 4500U
 
 #define SNS_LIST_BYTES(Count) (FIELD_OFFSET(SENSOR_COLLECTION_LIST, List) + (Count) * sizeof(SENSOR_VALUE_PAIR))
 #define SNS_KEYS_BYTES(Count) (FIELD_OFFSET(SENSOR_PROPERTY_LIST, List) + (Count) * sizeof(PROPERTYKEY))
@@ -72,11 +74,15 @@ typedef struct {
     BOOLEAN ZtsPressure;
     BOOLEAN Started;
     BOOLEAN Enabled;
+    BOOLEAN TimingPending;
     BOOLEAN WakeRequested;
     BOOLEAN DisablePending;
     BOOLEAN IdleReference;
     SENSOROBJECT Object;
     MTK_REPORT_STATE Report;
+    ULONG BatchLatencyMs; /* Requested SensorsCx policy, including across D0. */
+    ULONG BatchFifoSamples;
+    uint64_t MaxBatchLatencyNs; /* Include previously enabled batches still in flight. */
     /* Pedometer: last hub count and accumulated walking time. */
     BOOLEAN StepHave;
     uint32_t StepLast;
@@ -170,6 +176,7 @@ EVT_SENSOR_DRIVER_GET_DATA_FIELD_PROPERTIES SnsGetFieldProperties;
 EVT_SENSOR_DRIVER_GET_PROPERTIES SnsGetProperties;
 EVT_SENSOR_DRIVER_GET_DATA_INTERVAL SnsGetInterval;
 EVT_SENSOR_DRIVER_SET_DATA_INTERVAL SnsSetInterval;
+EVT_SENSOR_DRIVER_SET_BATCH_LATENCY SnsSetBatchLatency;
 EVT_SENSOR_DRIVER_GET_DATA_THRESHOLDS SnsGetThresholds;
 EVT_SENSOR_DRIVER_SET_DATA_THRESHOLDS SnsSetThresholds;
 EVT_SENSOR_DRIVER_DEVICE_IO_CONTROL SnsIoControl;
@@ -704,15 +711,23 @@ static VOID SnsRestoreConfig(SNS_DEVICE *D)
     }
 }
 
+static uint64_t SnsBatchLatency(const SNS_SENSOR *S)
+{
+    return MtkReportBatchLatencyNs(S->Kind, S->Report.IntervalMs, S->BatchLatencyMs, S->BatchFifoSamples);
+}
+
 static NTSTATUS SnsEnable(SNS_DEVICE *D, SNS_SENSOR *S)
 {
     uint8_t Payload[16];
-    uint8_t Bytes = MtkHubEnablePayload(Payload, MtkReportHubPeriodNs(S->Kind, S->Report.IntervalMs), 0);
     if (!SnsSupported(&D->List, S->HubType)) return STATUS_DEVICE_NOT_READY;
+    const uint64_t Latency = SnsBatchLatency(S);
+    uint8_t Bytes = MtkHubEnablePayload(Payload, MtkReportHubPeriodNs(S->Kind, S->Report.IntervalMs), Latency);
     NTSTATUS Status = SnsControl(D, S->HubType, MtkHubEnable, Payload, Bytes);
     if (NT_SUCCESS(Status)) {
         S->Enabled = TRUE;
+        S->TimingPending = FALSE;
         S->DisablePending = FALSE;
+        if (Latency > S->MaxBatchLatencyNs) S->MaxBatchLatencyNs = Latency;
         D->Diag.EnabledMask |= SnsBit(S->Kind);
     }
     return Status;
@@ -724,6 +739,7 @@ static NTSTATUS SnsDisable(SNS_DEVICE *D, SNS_SENSOR *S)
     /* Without an acknowledgement the hub may keep sending; samples of a
      * stopped sensor are dropped either way. */
     S->Enabled = FALSE;
+    S->TimingPending = FALSE;
     S->DisablePending = !NT_SUCCESS(Status);
     D->Diag.EnabledMask &= ~SnsBit(S->Kind);
     return Status;
@@ -889,11 +905,13 @@ static BOOLEAN SnsDrainRing(SNS_DEVICE *D, SNS_QUEUE_LIST *Queue, MTK_HUB_PAYLOA
             if (!S || !SnsWanted(S) || !S->Enabled || !D->InD0 || D->RestartPending ||
                 (D->Masked && !S->WakeRequested)) continue;
             {
-                /* Item time relative to the notification, at most 2 s back. */
+                /* The notification anchors the clock. Include the latency of
+                 * older batches that can still arrive after a policy change. */
+                const int64_t MaxLag = SNS_MAX_ITEM_LAG_NS + (int64_t)S->MaxBatchLatencyNs;
                 int64_t Lag = 0;
                 if (Item.Timestamp >= 0 && Event->ScpNs > Item.Timestamp)
                     Lag = Event->ScpNs - Item.Timestamp;
-                if (Lag > SNS_MAX_ITEM_LAG_NS) Lag = SNS_MAX_ITEM_LAG_NS;
+                if (Lag > MaxLag) Lag = MaxLag;
                 if (SnsConvert(D, S, &Item, Event->FileTime - Lag / 100)) {
                     Queue->Entry[Queue->Count].Object = S->Object;
                     RtlCopyMemory(&Queue->Entry[Queue->Count].Data, &S->Data, sizeof(S->Data));
@@ -1175,9 +1193,8 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D)
     return STATUS_SUCCESS;
 }
 
-/* In D0: unmask notifications if that is still owed, then enable every
- * started sensor the hub has not acknowledged. Only acknowledged steps
- * change the state, so recovery never double-enables healthy streams. */
+/* In D0: unmask notifications if owed, then restore missing enables and
+ * timing changes whose acknowledgements were lost. */
 static NTSTATUS SnsResume(SNS_DEVICE *D)
 {
     NTSTATUS Status = STATUS_SUCCESS;
@@ -1190,8 +1207,8 @@ static NTSTATUS SnsResume(SNS_DEVICE *D)
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
         SNS_SENSOR *S = &D->Sensors[Kind];
         NTSTATUS Operation;
-        if (SnsWanted(S) && !S->Enabled) {
-            MtkReportRestart(&S->Report);
+        if (SnsWanted(S) && (!S->Enabled || S->TimingPending)) {
+            if (!S->Enabled) MtkReportRestart(&S->Report);
             Operation = SnsEnable(D, S);
         } else if (!SnsWanted(S) && (S->Enabled || S->DisablePending)) {
             /* A stop or wake-disable may have arrived while unmask was owed. */
@@ -1210,7 +1227,9 @@ static NTSTATUS SnsRestartHub(SNS_DEVICE *D)
     /* Whatever was enabled went away with the old SCP instance. */
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
         D->Sensors[Kind].Enabled = FALSE;
+        D->Sensors[Kind].TimingPending = FALSE;
         D->Sensors[Kind].DisablePending = FALSE;
+        D->Sensors[Kind].MaxBatchLatencyNs = 0;
         D->Diag.EnabledMask &= ~SnsBit((MTK_WIN_SENSOR)Kind);
     }
     D->RefreshPending = FALSE;
@@ -1246,6 +1265,19 @@ static VOID SnsAscii(WCHAR Out[17], const char In[16], const WCHAR *Fallback)
     Out[Count] = 0;
 }
 
+static ULONG SnsAccelerometerBatchCapacity(const SNS_DEVICE *D)
+{
+    ULONG Capacity = SNS_STOCK_ACCEL_FIFO_SAMPLES;
+    /* Either shared event ring can carry samples. Leave its empty slot and
+     * use the smaller usable capacity as an upper bound for batching. */
+    for (unsigned Payload = MtkHubPayloadData; Payload <= MtkHubPayloadSuper; ++Payload) {
+        const MTK_HUB_RING *Ring = &D->Rings[Payload];
+        const ULONG Slots = Ring->BufferBytes / Ring->ItemBytes;
+        if (Capacity >= Slots) Capacity = Slots - 1U;
+    }
+    return Capacity;
+}
+
 static VOID SnsDescribe(SNS_DEVICE *D, SNS_SENSOR *S)
 {
     const SNS_KIND *K = &SnsKinds[S->Kind];
@@ -1253,6 +1285,7 @@ static VOID SnsDescribe(SNS_DEVICE *D, SNS_SENSOR *S)
     unsigned Count = 0;
 
     S->ZtsPressure = S->Kind == MtkWinBarometer && SnsNameIs(D->List.Name[S->HubType], "zts8032");
+    if (S->Kind == MtkWinAccelerometer) S->BatchFifoSamples = SnsAccelerometerBatchCapacity(D);
     S->TypeGuid = *K->Type;
     S->CategoryGuid = *K->Category;
     S->UniqueId = SnsUniqueBase;
@@ -1302,11 +1335,18 @@ static VOID SnsDescribe(SNS_DEVICE *D, SNS_SENSOR *S)
         SnsSetKey(&P[Count], &PKEY_SensorData_SupportedStepTypes);
         SnsSetUlong(&P[Count++], PedometerStepType_Unknown);
     }
+    if (S->BatchFifoSamples) {
+        SnsSetKey(&P[Count], &PKEY_Sensor_FifoReservedSize_Samples);
+        SnsSetUlong(&P[Count++], 0); /* The shared rings reserve no per-sensor slots. */
+        SnsSetKey(&P[Count], &PKEY_Sensor_FifoMaxSize_Samples);
+        SnsSetUlong(&P[Count++], S->BatchFifoSamples);
+    }
     /* This capability is for S0 idle; the enumeration property describes
      * wake from system sleep states. */
-    if (SnsWakeCapable(S)) {
+    const BOOLEAN Wake = SnsWakeCapable(S);
+    if (Wake || S->BatchFifoSamples) {
         SnsSetKey(&P[Count], &PKEY_Sensor_WakeCapable);
-        SnsSetBool(&P[Count++], TRUE);
+        SnsSetBool(&P[Count++], Wake);
     }
     S->Properties.List.Count = Count;
 
@@ -1396,7 +1436,7 @@ NTSTATUS SnsStart(SENSOROBJECT Object)
     if (!SnsCanConfigure(D)) Status = STATUS_DEVICE_NOT_READY;
     else {
         if (!S->Started) MtkReportRestart(&S->Report);
-        if (!S->Enabled) Status = SnsEnable(D, S);
+        if (!S->Enabled || S->TimingPending) Status = SnsEnable(D, S);
         if (NT_SUCCESS(Status)) {
             S->Started = TRUE;
             if (Reference && !S->WakeRequested && !S->IdleReference) {
@@ -1568,14 +1608,71 @@ NTSTATUS SnsGetInterval(SENSOROBJECT Object, PULONG Ms)
     return STATUS_SUCCESS;
 }
 
+/* Called with the device lock. An active ENABLE replaces the timing while
+ * keeping the sample ring and report history intact. */
+static NTSTATUS SnsSetAccelTiming(SNS_SENSOR *S, ULONG IntervalMs, ULONG BatchLatencyMs)
+{
+    SNS_DEVICE *D = S->Device;
+    const ULONG OldInterval = S->Report.IntervalMs;
+    const ULONG OldBatch = S->BatchLatencyMs;
+    const uint64_t OldLatency = SnsBatchLatency(S);
+    const BOOLEAN WasEnabled = S->Enabled;
+
+    S->Report.IntervalMs = IntervalMs;
+    S->BatchLatencyMs = BatchLatencyMs;
+    const BOOLEAN WireChanged = OldLatency != SnsBatchLatency(S) ||
+        MtkReportHubPeriodNs(S->Kind, OldInterval) != MtkReportHubPeriodNs(S->Kind, IntervalMs);
+    if (!SnsWanted(S) || (WasEnabled && !WireChanged && !S->TimingPending)) return STATUS_SUCCESS;
+    if (!SnsCanConfigure(D)) {
+        if (WasEnabled) S->TimingPending = TRUE;
+        return STATUS_SUCCESS;
+    }
+
+    NTSTATUS Status = SnsEnable(D, S);
+    if (!NT_SUCCESS(Status)) {
+        S->Report.IntervalMs = OldInterval;
+        S->BatchLatencyMs = OldBatch;
+        /* If the hub applied the change but the reply was lost, put back
+         * the last accepted policy on the next recovery attempt. */
+        S->TimingPending = WasEnabled;
+        SnsScheduleRecovery(D, Status);
+    }
+    (VOID)SnsPoll(D);
+    if (NT_SUCCESS(Status) && WasEnabled && OldLatency && WireChanged && !D->RestartPending) {
+        /* Release buffered samples. Capture the notification if clearing the
+         * command ACK also cleared the shared SPM interrupt latch. */
+        (VOID)SnsControl(D, S->HubType, MtkHubFlush, NULL, 0);
+        (VOID)SnsPoll(D);
+    }
+    SnsQueueService(D);
+    return Status;
+}
+
 NTSTATUS SnsSetInterval(SENSOROBJECT Object, ULONG Ms)
 {
     SNS_SENSOR *S = SnsFromObject(Object);
     NTSTATUS Status = STATUS_SUCCESS;
     if (!S) return STATUS_INVALID_PARAMETER;
     WdfWaitLockAcquire(S->Device->Lock, NULL);
-    S->Report.IntervalMs = MtkReportClampInterval(S->Kind, Ms);
-    if (SnsWanted(S) && SnsCanConfigure(S->Device)) Status = SnsEnable(S->Device, S);
+    Ms = MtkReportClampInterval(S->Kind, Ms);
+    if (S->BatchFifoSamples) {
+        Status = SnsSetAccelTiming(S, Ms, S->BatchLatencyMs);
+    } else {
+        S->Report.IntervalMs = Ms;
+        if (SnsWanted(S) && SnsCanConfigure(S->Device)) Status = SnsEnable(S->Device, S);
+    }
+    WdfWaitLockRelease(S->Device->Lock);
+    return Status;
+}
+
+NTSTATUS SnsSetBatchLatency(SENSOROBJECT Object, ULONG Ms)
+{
+    SNS_SENSOR *S = SnsFromObject(Object);
+    if (!S) return STATUS_INVALID_PARAMETER;
+    if (!S->BatchFifoSamples) return Ms ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+
+    WdfWaitLockAcquire(S->Device->Lock, NULL);
+    NTSTATUS Status = SnsSetAccelTiming(S, S->Report.IntervalMs, Ms);
     WdfWaitLockRelease(S->Device->Lock);
     return Status;
 }
@@ -2069,6 +2166,7 @@ NTSTATUS SnsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Config.EvtSensorGetDataFieldProperties = SnsGetFieldProperties;
     Config.EvtSensorGetDataInterval = SnsGetInterval;
     Config.EvtSensorSetDataInterval = SnsSetInterval;
+    Config.EvtSensorSetBatchLatency = SnsSetBatchLatency;
     Config.EvtSensorGetDataThresholds = SnsGetThresholds;
     Config.EvtSensorSetDataThresholds = SnsSetThresholds;
     Config.EvtSensorGetProperties = SnsGetProperties;

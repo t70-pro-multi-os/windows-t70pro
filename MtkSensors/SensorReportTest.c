@@ -240,6 +240,18 @@ static void Intervals(void)
     CHECK(MtkWinSensorLimits(MtkWinSensorCount) == NULL);
 }
 
+static void BatchLatency(void)
+{
+    CHECK(MtkReportBatchLatencyNs(MtkWinAccelerometer, 16, 0, 861) == 0);
+    CHECK(MtkReportBatchLatencyNs(MtkWinAccelerometer, 16, 15, 861) == 0);
+    CHECK(MtkReportBatchLatencyNs(MtkWinAccelerometer, 16, 250, 0) == 0);
+    CHECK(MtkReportBatchLatencyNs(MtkWinAccelerometer, 16, 250, 1) == 0);
+    CHECK(MtkReportBatchLatencyNs(MtkWinSensorCount, 16, 250, 861) == 0);
+    CHECK(MtkReportBatchLatencyNs(MtkWinAccelerometer, 16, 250, 861) == MS(250));
+    CHECK(MtkReportBatchLatencyNs(MtkWinAccelerometer, 5, UINT32_MAX, 861) == MS(4300));
+    CHECK(MtkReportBatchLatencyNs(MtkWinAccelerometer, 5000, UINT32_MAX, 861) == MS(172000));
+}
+
 int main(void)
 {
     Frames();
@@ -249,6 +261,7 @@ int main(void)
     Pedometer();
     Quaternions();
     Intervals();
+    BatchLatency();
     printf("SensorReport: %u checks passed\n", Checks);
     return 0;
 }

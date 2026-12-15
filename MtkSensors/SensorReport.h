@@ -118,6 +118,9 @@ uint32_t MtkReportClampInterval(MTK_WIN_SENSOR Sensor, uint32_t RequestedMs);
 
 /* Hub sampling period for a report interval (ns). */
 uint64_t MtkReportHubPeriodNs(MTK_WIN_SENSOR Sensor, uint32_t IntervalMs);
+/* Requested Windows latency in ms, bounded by the samples the hub can retain. */
+uint64_t MtkReportBatchLatencyNs(MTK_WIN_SENSOR Sensor, uint32_t IntervalMs,
+                                 uint32_t LatencyMs, uint32_t FifoSamples);
 
 /* Validate and store thresholds; returns 0 if any is negative or not finite. */
 int MtkReportSetThresholds(MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,

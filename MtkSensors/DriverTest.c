@@ -127,6 +127,10 @@ static SENSOROBJECT Objects[MtkWinSensorCount];
 static GUID CreatedType[MtkWinSensorCount];
 static ULONG EnumCount[MtkWinSensorCount];
 static SNS_DATA_LIST LastData[MtkWinSensorCount];
+static BOOLEAN CaptureBatch;
+static unsigned BatchCount;
+static ULONGLONG BatchStamps[SNS_QUEUE + 12];
+static float BatchX[ARRAYSIZE(BatchStamps)];
 
 /* SCP model. */
 static struct {
@@ -149,7 +153,8 @@ static struct {
     unsigned Shares;
     ULONG ShareBase[MtkHubPayloadCount];
     BOOLEAN Enabled[MTK_HUB_TYPE_LIMIT];
-    ULONGLONG Period[MTK_HUB_TYPE_LIMIT];
+    ULONGLONG Period[MTK_HUB_TYPE_LIMIT], Latency[MTK_HUB_TYPE_LIMIT];
+    BOOLEAN NotifyOnFlush;
     UCHAR Config[MTK_HUB_TYPE_LIMIT][SNS_CAL_MAX];
     unsigned ConfigLength[MTK_HUB_TYPE_LIMIT];
     BOOLEAN Masked;
@@ -276,6 +281,8 @@ static void AnswerList(void)
     }
 }
 
+static void Notify(LONG Write);
+
 static void Control(void)
 {
     UCHAR F[MTK_HUB_CONTROL_MAX];
@@ -298,7 +305,19 @@ static void Control(void)
         for (unsigned I = 0; I < F[8] && I < 4; ++I) Scp.ShareBase[F[9 + I * 8]] = Get(F + 13 + I * 8);
         Scp.Shares++;
         break;
-    case MtkHubEnable: Scp.Enabled[Type] = TRUE; Scp.Period[Type] = Get(F + 8) | ((ULONGLONG)Get(F + 12) << 32); break;
+    case MtkHubEnable:
+        CHECK(Len == 16);
+        Scp.Enabled[Type] = TRUE;
+        Scp.Period[Type] = Get(F + 8) | ((ULONGLONG)Get(F + 12) << 32);
+        Scp.Latency[Type] = Get(F + 16) | ((ULONGLONG)Get(F + 20) << 32);
+        break;
+    case MtkHubFlush:
+        CHECK(Len == 0 && Scp.Enabled[Type]);
+        if (Scp.NotifyOnFlush) {
+            Scp.NotifyOnFlush = FALSE;
+            Notify((LONG)Scp.DataWrite);
+        }
+        break;
     case MtkHubDisable: Scp.Enabled[Type] = FALSE; break;
     case MtkHubConfig: memcpy(Scp.Config[Type], F + 8, Len); Scp.ConfigLength[Type] = Len; break;
     case MtkHubMaskNotify: Scp.Masked = TRUE; break;
@@ -636,6 +655,14 @@ static VOID CxDataReady(PSENSORSCX_DRIVER_GLOBALS Gl, SENSOROBJECT S, PSENSOR_CO
     CHECK(Depth == 0 && Index < MtkWinSensorCount && Data->Count <= SNS_MAX_DATA);
     if (Index >= MtkWinSensorCount) return;
     Reports[Index]++;
+    if (CaptureBatch && SensorContexts[Index].Kind == MtkWinAccelerometer) {
+        const FILETIME *Stamp = &Data->List[0].Value.filetime;
+        CHECK(BatchCount < ARRAYSIZE(BatchStamps));
+        if (BatchCount < ARRAYSIZE(BatchStamps)) {
+            BatchStamps[BatchCount] = (ULONGLONG)Stamp->dwHighDateTime << 32 | Stamp->dwLowDateTime;
+            BatchX[BatchCount++] = Data->List[1].Value.fltVal;
+        }
+    }
     memcpy(&LastData[Index], Data, SNS_LIST_BYTES(Data->Count));
 }
 
@@ -664,7 +691,8 @@ static void Fresh(void)
     memset(AuxMem, 0x5A, sizeof(AuxMem)); memset(DataMem, 0x5A, sizeof(DataMem));
     memset(SensorContexts, 0, sizeof(SensorContexts)); memset(Reports, 0, sizeof(Reports));
     memset(DiagStore, 0, sizeof(DiagStore)); memset(Objects, 0, sizeof(Objects));
-    SensorCount = CreateFailAt = 0;
+    SensorCount = CreateFailAt = BatchCount = 0;
+    CaptureBatch = FALSE;
     InterruptCreates = IdleAssignments = IdleReferences = 0;
     IdleAssigned = CanWake = WorkEnqueued = FALSE;
     Depth = Unmaps = Flushes = Closes = SpmClears = BadAccess = 0;
@@ -742,11 +770,11 @@ static void PropertyTest(void)
     PSENSOR_COLLECTION_LIST L = &Buffer.List;
     PSENSOR_PROPERTY_LIST K = &Buffer.Keys;
     ULONG Size = 0;
-    CHECK(SnsGetProperties(Object(MtkWinAccelerometer), NULL, &Size) == STATUS_SUCCESS && Size == SNS_LIST_BYTES(4));
-    L->AllocatedSizeInBytes = SNS_LIST_BYTES(3);
+    CHECK(SnsGetProperties(Object(MtkWinAccelerometer), NULL, &Size) == STATUS_SUCCESS && Size == SNS_LIST_BYTES(7));
+    L->AllocatedSizeInBytes = SNS_LIST_BYTES(6);
     CHECK(SnsGetProperties(Object(MtkWinAccelerometer), L, &Size) == STATUS_INSUFFICIENT_RESOURCES);
     L->AllocatedSizeInBytes = sizeof(Buffer);
-    CHECK(SnsGetProperties(Object(MtkWinAccelerometer), L, &Size) == STATUS_SUCCESS && L->Count == 4);
+    CHECK(SnsGetProperties(Object(MtkWinAccelerometer), L, &Size) == STATUS_SUCCESS && L->Count == 7);
     CHECK(SnsKeyEqual(&L->List[1].Key, &PKEY_Sensor_State) && L->List[1].Value.ulVal == SensorState_Idle);
     CHECK(L->List[2].Value.ulVal == 5 && L->List[3].Value.ulVal == SNS_LIST_BYTES(4));
     CHECK(SnsGetProperties(Object(MtkWinOrientation), L, &Size) == STATUS_SUCCESS && L->Count == 5 && L->List[4].Value.boolVal == VARIANT_TRUE);
@@ -1522,6 +1550,108 @@ static void WakeLifecycleTest(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !IdleReferences);
 }
 
+static void AccelerometerBatchTest(void)
+{
+    SENSOROBJECT Acc;
+    SNS_PROPERTY_LIST Properties;
+    ULONG Size;
+    BOOLEAN Reserved = FALSE, Maximum = FALSE, Wake = FALSE;
+    const ULONGLONG BeforeBatchNs = 3500000000ULL;
+
+    Fresh();
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    Acc = Object(MtkWinAccelerometer);
+    CHECK(Controller.EvtSensorSetBatchLatency == SnsSetBatchLatency);
+    SENSOR_COLLECTION_LIST_INIT(&Properties.List, sizeof(Properties));
+    CHECK(SnsGetProperties(Acc, &Properties.List, &Size) == STATUS_SUCCESS);
+    for (ULONG I = 0; I < Properties.List.Count; ++I) {
+        const SENSOR_VALUE_PAIR *Pair = &Properties.List.List[I];
+        if (SnsKeyEqual(&Pair->Key, &PKEY_Sensor_FifoReservedSize_Samples)) {
+            CHECK(Pair->Value.vt == VT_UI4 && Pair->Value.ulVal == 0);
+            Reserved = TRUE;
+        } else if (SnsKeyEqual(&Pair->Key, &PKEY_Sensor_FifoMaxSize_Samples)) {
+            CHECK(Pair->Value.vt == VT_UI4 && Pair->Value.ulVal == 861);
+            Maximum = TRUE;
+        } else if (SnsKeyEqual(&Pair->Key, &PKEY_Sensor_WakeCapable)) {
+            CHECK(Pair->Value.vt == VT_BOOL && Pair->Value.boolVal == VARIANT_FALSE);
+            Wake = TRUE;
+        }
+    }
+    CHECK(Reserved && Maximum && Wake);
+    CHECK(Controller.EvtSensorSetBatchLatency(Object(MtkWinGyrometer), 100) == STATUS_NOT_SUPPORTED);
+    unsigned Controls = Scp.Controls;
+    CHECK(Controller.EvtSensorSetBatchLatency(Acc, 3500) == STATUS_SUCCESS && Scp.Controls == Controls);
+    CHECK(SnsStart(Acc) == STATUS_SUCCESS && Scp.Enabled[1] && Scp.Period[1] == 100000000ULL &&
+          Scp.Latency[1] == BeforeBatchNs && Scp.LastLength == 16);
+
+    // One firmware notification covers more samples than the worker queue.
+    // A long batch must retain distinct timestamps beyond the old 2 s cap.
+    CaptureBatch = TRUE;
+    for (unsigned I = 0; I < ARRAYSIZE(BatchStamps); ++I)
+        Item(MtkHubAccelerometer, MtkHubActionData, 3, Scp.ScpNs + I * 100000000LL, 0, (LONG)I * 1100, 0);
+    Scp.ScpNs += BeforeBatchNs;
+    Tick += 3500;
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CaptureBatch = FALSE;
+    CHECK(BatchCount == ARRAYSIZE(BatchStamps) && Reports[Slot(MtkWinAccelerometer)] == BatchCount);
+    const ULONGLONG Arrival = 0x01DB000000000000ULL + Tick * 10000ULL;
+    for (unsigned I = 0; I < BatchCount; ++I) {
+        CHECK(BatchStamps[I] == Arrival - BeforeBatchNs / 100U + I * 1000000ULL);
+        CHECK(Near(BatchX[I], (float)I * 1.1f / G));
+    }
+    CHECK(DataMem[0] == Scp.DataWrite && !DeviceContext.Events[MtkHubPayloadData].Pending);
+
+    // Shortening latency on a live stream flushes the previous batch. No
+    // new interrupt is required to consume its notification alongside the ACK.
+    Item(MtkHubAccelerometer, MtkHubActionData, 3, Scp.ScpNs + 100000000, 0, 0, 0);
+    Scp.ScpNs += 3600000000LL;
+    Tick += 3600;
+    Scp.NotifyOnFlush = TRUE;
+    CHECK(Controller.EvtSensorSetBatchLatency(Acc, 250) == STATUS_SUCCESS &&
+          Scp.Latency[1] == 250000000ULL && Scp.Enabled[1] && WorkEnqueued);
+    CHECK(Logged(0x100U | MtkHubFlush) == 1 && !Logged(0x100U | MtkHubDisable));
+    RunService();
+    CHECK(Reports[Slot(MtkWinAccelerometer)] == BatchCount + 1 && DataMem[0] == Scp.DataWrite);
+    const FILETIME Stamp = Last(MtkWinAccelerometer)->List[0].Value.filetime;
+    CHECK(((ULONGLONG)Stamp.dwHighDateTime << 32 | Stamp.dwLowDateTime) ==
+          0x01DB000000000000ULL + Tick * 10000ULL - BeforeBatchNs / 100U);
+
+    // A rejected change leaves the accepted policy intact. Recovery resends
+    // the old timing in case the hub applied a command whose reply was lost.
+    Scp.RefuseType = MtkHubAccelerometer;
+    Scp.RefuseCommand = MtkHubEnable;
+    Scp.RefuseStatus = -1;
+    CHECK(Controller.EvtSensorSetBatchLatency(Acc, 1000) == STATUS_DEVICE_PROTOCOL_ERROR &&
+          DeviceContext.Sensors[MtkWinAccelerometer].BatchLatencyMs == 250 &&
+          DeviceContext.Sensors[MtkWinAccelerometer].TimingPending && RetryDue);
+    Scp.RefuseCommand = -1;
+    Controls = Scp.Controls;
+    SnsRetry(RETRY_TIMER);
+    CHECK(Scp.Controls == Controls + 1 && Scp.Latency[1] == 250000000ULL &&
+          !DeviceContext.Sensors[MtkWinAccelerometer].TimingPending);
+
+    CHECK(SnsSetInterval(Acc, 10) == STATUS_SUCCESS && Scp.Period[1] == 10000000ULL &&
+          Scp.Latency[1] == 250000000ULL && Scp.Enabled[1]);
+    CHECK(Controller.EvtSensorSetBatchLatency(Acc, UINT32_MAX) == STATUS_SUCCESS &&
+          Scp.Latency[1] == 8600000000ULL);
+    CHECK(SnsSetInterval(Acc, 5) == STATUS_SUCCESS && Scp.Period[1] == 5000000ULL &&
+          Scp.Latency[1] == 4300000000ULL);
+
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !Scp.Enabled[1]);
+    Scp.Latency[1] = 0;
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Scp.Enabled[1] &&
+          Scp.Period[1] == 5000000ULL && Scp.Latency[1] == 4300000000ULL);
+    Scp.Latency[1] = 0;
+    ReadyAgain();
+    CHECK(Scp.Enabled[1] && Scp.Period[1] == 5000000ULL && Scp.Latency[1] == 4300000000ULL);
+    CHECK(Controller.EvtSensorSetBatchLatency(Acc, 0) == STATUS_SUCCESS &&
+          Scp.Enabled[1] && Scp.Latency[1] == 0);
+
+    CHECK(SnsStop(Acc) == STATUS_SUCCESS && !Scp.Enabled[1]);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+}
+
 int TestMain(void)
 {
     Table[WdfDeviceInitSetPnpPowerEventCallbacksTableIndex] = (WDFFUNC)MockPnp;
@@ -1729,6 +1859,7 @@ int TestMain(void)
     CHECK(SensorCount == MtkWinSensorCount && Object(MtkWinSimpleOrientation) != NULL);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     WakeLifecycleTest();
+    AccelerometerBatchTest();
     CHECK(Depth == 0);
     return (int)Failure;
 }

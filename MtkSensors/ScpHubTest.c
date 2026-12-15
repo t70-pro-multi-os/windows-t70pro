@@ -41,6 +41,9 @@ static void Control(void)
     CHECK(MtkHubBuildControl(&Link, 69, MtkHubEnable, NULL, 0, Frame) == 0);
     CHECK(MtkHubBuildControl(&Link, 1, MtkHubConfig, NULL, 4, Frame) == 0);
     CHECK(!MtkHubEnablePayload(Payload, 0, 0));
+    CHECK(MtkHubEnablePayload(Payload, 5000000ULL, 5000000000ULL) == 16 &&
+          Get32(Payload) == 5000000U && Get32(Payload + 4) == 0 &&
+          Get32(Payload + 8) == (uint32_t)5000000000ULL && Get32(Payload + 12) == 1);
     /* Sequence wraps through 255. */
     Link.Sequence = 255;
     CHECK(MtkHubBuildControl(&Link, 1, MtkHubFlush, NULL, 0, Frame) && Frame[0] == 255 && Link.Sequence == 0);
