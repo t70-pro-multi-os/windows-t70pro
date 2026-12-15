@@ -18,6 +18,8 @@
 #define BUTTONS_KPD_GSIV     138U
 #define BUTTONS_PMIC_TOPSTATUS 0x28U
 #define BUTTONS_POLL_MS      20U
+#define BUTTONS_EDGE_SLOTS   16U
+
 #define BUTTONS_WRITE_TIMEOUT_MS 1000U
 #define BUTTONS_EXIT_WRITE_TIMEOUT_MS 250U
 #define BUTTONS_OPEN_RETRY_MS 500U
@@ -31,6 +33,11 @@
 #define BUTTONS_DIAG_SLOW_MS 60000U
 #define BUTTONS_DIAG_FLUSH_MS 1000U
 #define BUTTONS_INTERFACE_CHARS 4096U
+
+typedef struct {
+  MTK_BUTTON_KPD_SAMPLE Sample;
+  uint32_t AtMs;
+} BUTTONS_EDGE;
 
 EVT_WDF_DRIVER_DEVICE_ADD ButtonsDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE ButtonsPrepareHardware;
@@ -64,11 +71,16 @@ typedef struct {
   volatile LONG Active;
   volatile LONG WorkQueued;
   volatile LONG SamplePending;
+  /* Single producer (exclusive keypad ISR), single consumer (locked
+     worker). Interlocked publication protects the snapshot on ARM64. */
+  volatile LONG EdgeRead, EdgeWrite, EdgeOverflow;
+  BUTTONS_EDGE Edges[BUTTONS_EDGE_SLOTS];
   volatile LONG IsrCalls;
   volatile LONG DpcCalls;
   volatile LONG TimerTicks;
   ULONG TranslatedVector;
   BOOLEAN InterruptPresent;
+  BOOLEAN KpdWritable;
   BOOLEAN Prepared;
   BOOLEAN InD0;
   BOOLEAN TargetOpen;
@@ -262,10 +274,23 @@ static VOID ButtonsQueueWork(BUTTONS_DEVICE *D) {
 BOOLEAN ButtonsInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageId) {
   BUTTONS_DEVICE *D = ButtonsContext(WdfInterruptGetDevice(Interrupt));
   UNREFERENCED_PARAMETER(MessageId);
-  /* Exclusive edge interrupt; the KPD has no acknowledge register. The work
-     item reads the whole matrix, as the stock tasklet does. */
+  /* The KPD reports levels. A tap can end before the worker sees either
+     edge. Capture only MEM1..5 and time here. PMIC, reprogramming, class
+     delivery and diagnostics remain in the passive worker. */
   InterlockedIncrement(&D->IsrCalls);
   if (InterlockedCompareExchange(&D->Active, 0, 0) != 0) {
+    LONG Write = InterlockedCompareExchange(&D->EdgeWrite, 0, 0);
+    LONG Next = (Write + 1) % BUTTONS_EDGE_SLOTS;
+    if (Next == InterlockedCompareExchange(&D->EdgeRead, 0, 0)) {
+      InterlockedExchange(&D->EdgeOverflow, 1);
+    } else {
+      BUTTONS_EDGE *Edge = &D->Edges[Write];
+      for (ULONG Index = 0; Index < 5; ++Index)
+        Edge->Sample.Mem[Index] = READ_REGISTER_USHORT(
+          (PUSHORT)(D->Registers + BUTTONS_KPD_MEM1 + Index * 4U));
+      Edge->AtMs = ButtonsNowMs();
+      InterlockedExchange(&D->EdgeWrite, Next);
+    }
     InterlockedExchange(&D->SamplePending, 1);
     (void)WdfInterruptQueueDpcForIsr(Interrupt);
   }
@@ -498,34 +523,11 @@ static VOID ButtonsKeyEvents(BUTTONS_DEVICE *D, UCHAR Button, uint8_t Bit,
                    (UCHAR)((Ignored & Bit) != 0), 0);
 }
 
-static VOID ButtonsSampleKpd(BUTTONS_DEVICE *D, uint32_t Now) {
-  MTK_BUTTON_KPD_SAMPLE Sample;
-  MTK_BUTTONS_DIAG_KPD *S = &D->Diag.KpdLatest;
+static VOID ButtonsApplyKpd(BUTTONS_DEVICE *D, const MTK_BUTTON_KPD_SAMPLE *Sample, uint32_t Now) {
   uint8_t Before = D->Core.VolumePhysical;
   uint8_t HadBaseline = D->Core.VolumeBaselineValid;
   uint32_t HoldReleases = D->Core.HoldLimitReleases;
-  uint32_t Seen;
-  ULONG Index;
-
-  ButtonsReadKpd(D, S);
-  ++D->Diag.KpdSamples;
-  ButtonsDiagStage(D, MtkButtonsStageKpdSample);
-  if (((S->Enable & 1U) == 0 ||
-       (S->Debounce & BUTTONS_KPD_DEBOUNCE_MASK) != BUTTONS_KPD_DEBOUNCE_VALUE) &&
-      ButtonsDue(Now, D->KpdReprogramAtMs)) {
-    /* Something reset the block after D0Entry: program it again, at most
-       once a second. Sampling continues either way. */
-    ButtonsProgramKpd(D);
-    D->KpdReprogramAtMs = Now + BUTTONS_KPD_REPROGRAM_MS;
-    ++D->Diag.KpdReprograms;
-    Seen = (uint32_t)S->Enable | ((uint32_t)S->Debounce << 16);
-    if (Seen != D->LastKpdProgramSeen) {
-      D->LastKpdProgramSeen = Seen;
-      ButtonsDiagEvent(D, MtkButtonsEventKpdProgram, 0xff, 0, 0, Seen);
-    }
-  }
-  for (Index = 0; Index < 5U; ++Index) Sample.Mem[Index] = S->Mem[Index];
-  if (MtkButtonsCoreSampleVolume(&D->Core, &Sample, Now) != MtkButtonsCoreSuccess) {
+  if (MtkButtonsCoreSampleVolume(&D->Core, Sample, Now) != MtkButtonsCoreSuccess) {
     if (!D->KpdInvalid) {
       D->KpdInvalid = TRUE;
       ButtonsDiagFail(D, MtkButtonsStageKpdSample, STATUS_DEVICE_DATA_ERROR);
@@ -544,6 +546,60 @@ static VOID ButtonsSampleKpd(BUTTONS_DEVICE *D, uint32_t Now) {
     ButtonsDiagEvent(D, MtkButtonsEventHoldLimit, 0xff, 0,
                      (UCHAR)(D->Core.VolumeSuppressed & MTK_BUTTON_STATE_VOLUME), 0);
   }
+}
+
+static VOID ButtonsDrainEdges(BUTTONS_DEVICE *D) {
+  LONG Read = InterlockedCompareExchange(&D->EdgeRead, 0, 0);
+  LONG End = InterlockedCompareExchange(&D->EdgeWrite, 0, 0);
+  if (InterlockedExchange(&D->EdgeOverflow, 0)) {
+    /* A gap makes queued toggles ambiguous. Reconcile from the level
+       below rather than replaying a partial sequence of presses. */
+    InterlockedExchange(&D->EdgeRead, End);
+    ++D->Core.QueueOverflows;
+    return;
+  }
+  while (Read != End) {
+    BUTTONS_EDGE *Edge = &D->Edges[Read];
+    for (ULONG I = 0; I < 5; ++I) D->Diag.KpdLatest.Mem[I] = Edge->Sample.Mem[I];
+    ++D->Diag.KpdSamples;
+    ButtonsApplyKpd(D, &Edge->Sample, Edge->AtMs);
+    Read = (Read + 1) % BUTTONS_EDGE_SLOTS;
+    InterlockedExchange(&D->EdgeRead, Read);
+  }
+}
+
+static VOID ButtonsSampleKpd(BUTTONS_DEVICE *D) {
+  uint32_t Now;
+  MTK_BUTTON_KPD_SAMPLE Sample;
+  MTK_BUTTONS_DIAG_KPD *S = &D->Diag.KpdLatest;
+  uint32_t Seen;
+  ULONG Index;
+
+  ButtonsDrainEdges(D);
+  ButtonsReadKpd(D, S);
+  /* If an edge raced the poll, process that ordered history on the next
+     pending pass. Do not apply the newer level ahead of an older edge. */
+  if (InterlockedCompareExchange(&D->EdgeRead, 0, 0) !=
+      InterlockedCompareExchange(&D->EdgeWrite, 0, 0)) return;
+  Now = ButtonsNowMs();
+  ++D->Diag.KpdSamples;
+  ButtonsDiagStage(D, MtkButtonsStageKpdSample);
+  if (D->KpdWritable && ((S->Enable & 1U) == 0 ||
+       (S->Debounce & BUTTONS_KPD_DEBOUNCE_MASK) != BUTTONS_KPD_DEBOUNCE_VALUE) &&
+      ButtonsDue(Now, D->KpdReprogramAtMs)) {
+    /* Something reset the block after D0Entry: program it again, at most
+       once a second. Sampling continues either way. */
+    ButtonsProgramKpd(D);
+    D->KpdReprogramAtMs = Now + BUTTONS_KPD_REPROGRAM_MS;
+    ++D->Diag.KpdReprograms;
+    Seen = (uint32_t)S->Enable | ((uint32_t)S->Debounce << 16);
+    if (Seen != D->LastKpdProgramSeen) {
+      D->LastKpdProgramSeen = Seen;
+      ButtonsDiagEvent(D, MtkButtonsEventKpdProgram, 0xff, 0, 0, Seen);
+    }
+  }
+  for (Index = 0; Index < 5U; ++Index) Sample.Mem[Index] = S->Mem[Index];
+  ButtonsApplyKpd(D, &Sample, Now);
 }
 
 static VOID ButtonsPmicEvent(BUTTONS_DEVICE *D, UCHAR Detail, MALI_RESULT Result) {
@@ -783,7 +839,7 @@ VOID ButtonsWork(WDFWORKITEM Work) {
     uint32_t Now = ButtonsNowMs();
     ++D->Diag.WorkRuns;
     ButtonsStormCheck(D, Now);
-    ButtonsSampleKpd(D, Now);
+    ButtonsSampleKpd(D);
     ButtonsSamplePmic(D, Now);
     if (!D->TargetOpen) (void)ButtonsOpenTarget(D, Now, FALSE);
     ButtonsDeliver(D, ButtonsNowMs(), BUTTONS_WRITE_TIMEOUT_MS, FALSE);
@@ -908,9 +964,12 @@ NTSTATUS ButtonsPrepareHardware(
   ButtonsDiagStage(D, MtkButtonsStageResources);
 
   Stage = MtkButtonsStageMapped;
+  /* Respect the more restrictive of the two resource descriptors. */
+  D->KpdWritable = (BOOLEAN)(((D->Diag.MemoryFlags | TranslatedMemory->Flags) &
+                               CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == CM_RESOURCE_MEMORY_READ_WRITE);
   D->Registers = (PUCHAR)MmMapIoSpaceEx(TranslatedMemory->u.Memory.Start,
                                         BUTTONS_KPD_LENGTH,
-                                        PAGE_READWRITE | PAGE_NOCACHE);
+                                        (D->KpdWritable ? PAGE_READWRITE : PAGE_READONLY) | PAGE_NOCACHE);
   if (D->Registers == NULL) {
     Status = STATUS_INSUFFICIENT_RESOURCES;
     goto Exit;
@@ -981,13 +1040,21 @@ NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
   }
 
   ButtonsReadKpd(D, &D->Diag.KpdFound);
-  ButtonsProgramKpd(D);
+  if (D->KpdWritable) ButtonsProgramKpd(D);
   ButtonsReadKpd(D, &D->Diag.KpdProgrammed);
   D->Diag.KpdLatest = D->Diag.KpdProgrammed;
   ButtonsDiagStage(D, MtkButtonsStageKpdProgrammed);
   D->KpdReprogramAtMs = Now + BUTTONS_KPD_REPROGRAM_MS;
 
   (void)MtkButtonsCoreResetBaseline(&D->Core);
+  InterlockedExchange(&D->EdgeRead, 0);
+  InterlockedExchange(&D->EdgeWrite, 0);
+  InterlockedExchange(&D->EdgeOverflow, 0);
+  /* Seed before enabling interrupts. A key already held at resume must
+     stay suppressed; the first new edge after entry must not be lost. */
+  MTK_BUTTON_KPD_SAMPLE Initial;
+  for (ULONG I = 0; I < 5; ++I) Initial.Mem[I] = D->Diag.KpdProgrammed.Mem[I];
+  (void)MtkButtonsCoreSampleVolume(&D->Core, &Initial, Now);
   D->StormWindowMs = Now;
   D->StormWindowBase = InterlockedCompareExchange(&D->IsrCalls, 0, 0);
   D->EventsClean = FALSE;

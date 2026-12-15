@@ -513,7 +513,7 @@ static NTSTATUS TestTargetWrite(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target,
 static PVOID TestMapIoSpace(PHYSICAL_ADDRESS Address, SIZE_T Length, ULONG Protect) {
   ++mMapCalls;
   CHECK(Address.QuadPart == BUTTONS_KPD_PHYSICAL && Length == BUTTONS_KPD_LENGTH &&
-        Protect == (PAGE_READWRITE | PAGE_NOCACHE));
+        Protect == ((mDevice.KpdWritable ? PAGE_READWRITE : PAGE_READONLY) | PAGE_NOCACHE));
   return mMapFailure ? NULL : mRegisterBytes;
 }
 
@@ -530,14 +530,31 @@ static ULONG RegOffset(volatile USHORT *Address) {
   return (ULONG)(Current - Base);
 }
 
+static BOOLEAN mTapDuringRead;
+static void Interrupt(void);
+static void SetKeys(uint8_t Pressed);
+
 static USHORT TestReadRegisterUshort(volatile USHORT *Address) {
   ULONG Offset = RegOffset(Address);
   /* The stock driver never reads KP_STA; only MEM1-5, DEBOUNCE, SEL, EN. */
   CHECK(Offset == 0x04U || Offset == 0x08U || Offset == 0x0cU || Offset == 0x10U ||
         Offset == 0x14U || Offset == 0x18U || Offset == 0x20U || Offset == 0x24U);
-  CHECK(mDevice.Registers == mRegisterBytes && mLockHeld && mIrql == PASSIVE_LEVEL);
+  CHECK(mDevice.Registers == mRegisterBytes);
+  if (mIrql == HIGH_LEVEL) {
+    CHECK(mDevice.Active && mInterruptAlive && Offset >= 4U && Offset <= 0x14U && !(Offset & 3U));
+  } else {
+    CHECK(mLockHeld && mIrql == PASSIVE_LEVEL);
+  }
   mKpdReadOffsets[Offset / 2U] = TRUE;
   ++mKpdReads;
+  if (mTapDuringRead && mIrql == PASSIVE_LEVEL && Offset == 0x08U) {
+    mTapDuringRead = FALSE;
+    SetKeys(MTK_BUTTON_STATE_VOLUME_DOWN);
+    Interrupt();
+    mNowMs += 50;
+    SetKeys(0);
+    Interrupt();
+  }
   return REG(Offset);
 }
 
@@ -627,8 +644,6 @@ static NTSTATUS TestClose(HANDLE Handle) {
 }
 
 /* ---- PMIC client ------------------------------------------------------- */
-
-static void Interrupt(void);
 
 static MALI_RESULT TestPmicRead16(uint32_t Address, uint16_t *Value) {
   CHECK(Address == 0x28U && Value != NULL && mLockHeld);
@@ -968,6 +983,14 @@ static void TestResourceValidation(void) {
         (mLastRecord.Flags & MTK_BUTTONS_DIAG_PREPARED) != 0 &&
         mLastRecord.MemoryStart == 0x10010000U && mLastRecord.MemoryLength == 0x1000U);
   CHECK(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR); /* already prepared */
+  CHECK(!mDevice.KpdWritable);
+  REG(0x18U) = 0;
+  REG(0x24U) = 0;
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  Run(BUTTONS_KPD_REPROGRAM_MS + BUTTONS_POLL_MS);
+  CHECK(!mKpdWrites && !mDevice.Diag.KpdReprograms && !REG(0x24U));
+  ExitD0();
   Release();
   CHECK(!mDevice.Prepared && mDevice.Registers == NULL && mUnmapCalls == 3 &&
         mLastRecord.Reason == MtkButtonsDiagRelease);
@@ -1387,6 +1410,108 @@ static void TestTargetRemoval(void) {
   Release();
 }
 
+static void TestKeypadRace(void) {
+  Start(TRUE, MaliUnsupported);
+  mTapDuringRead = TRUE;
+  Tick();
+  CHECK(!mTapDuringRead && mWrites == 2 && !mInbox[MtkButtonVolumeDown]);
+  CHECK(mWriteLog[0] == MtkButtonVolumeDown && mWriteLog[1] == MtkButtonVolumeDown);
+  Tick();
+  CHECK(mWrites == 2 && mDevice.EdgeRead == mDevice.EdgeWrite);
+  ExitD0();
+  Release();
+  for (unsigned Which = 0; Which < 2; ++Which) {
+    TestReset();
+    mQueryStatus = MaliUnsupported;
+    SetResources(TRUE);
+    if (Which) mRawDescriptors[0].Flags = CM_RESOURCE_MEMORY_READ_ONLY;
+    else mTranslatedDescriptors[0].Flags = CM_RESOURCE_MEMORY_READ_ONLY;
+    CHECK(CreateDevice() == STATUS_SUCCESS && Prepare() == STATUS_SUCCESS && !mDevice.KpdWritable);
+    CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    RunPendingWork();
+    SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
+    Interrupt();
+    mNowMs += 60;
+    SetKeys(0);
+    Interrupt();
+    RunPendingWork();
+    CHECK(!mKpdWrites && mWrites == 2 && !mInbox[MtkButtonVolumeUp]);
+    ExitD0();
+    Release();
+  }
+}
+
+static void TestShortVolumeTap(void) {
+  Start(TRUE, MaliUnsupported);
+  SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
+  Interrupt();
+  mNowMs += 60;
+  SetKeys(0);
+  Interrupt();
+  CHECK(mWorkPending && !mWrites);
+  RunPendingWork();
+  CHECK(mWrites == 2 && mWriteLog[0] == MtkButtonVolumeUp &&
+        mWriteLog[1] == MtkButtonVolumeUp && !mInbox[MtkButtonVolumeUp]);
+  ExitD0();
+  Release();
+}
+
+static void TestBufferedKeyEdges(void) {
+  Start(TRUE, MaliUnsupported);
+  /* Exercise ring wrap and identical edges within a single worker pass. */
+  for (unsigned Tap = 0; Tap < 20; ++Tap) {
+    SetKeys(MTK_BUTTON_STATE_VOLUME_DOWN);
+    Interrupt(); Interrupt();
+    mNowMs += 55;
+    SetKeys(0);
+    Interrupt();
+    RunPendingWork();
+    CHECK(mWrites == (Tap+1)*2 && !mInbox[MtkButtonVolumeDown]);
+  }
+  /* During overflow a previously delivered press must still be released. */
+  SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
+  Interrupt();
+  RunPendingWork();
+  CHECK(mInbox[MtkButtonVolumeUp]);
+  SetKeys(0);
+  for (unsigned I = 0; I < BUTTONS_EDGE_SLOTS + 3; ++I) Interrupt();
+  RunPendingWork();
+  CHECK(!mInbox[MtkButtonVolumeUp] && mWrites == 42 && mDevice.Core.QueueOverflows == 1);
+  /* Never replay taps after the driver's age limit. */
+  SetKeys(MTK_BUTTON_STATE_VOLUME_DOWN);
+  Interrupt();
+  SetKeys(0);
+  Interrupt();
+  mNowMs += MTK_BUTTON_ACTION_MAX_AGE_MS + 1;
+  RunPendingWork();
+  CHECK(mWrites == 42 && !mInbox[MtkButtonVolumeDown] && mDevice.Core.StaleDropped >= 2);
+  ExitD0();
+  Release();
+
+  /* A tap after D0 entry but before the first worker is real input. */
+  TestReset();
+  mQueryStatus = MaliUnsupported;
+  SetResources(TRUE);
+  CHECK(CreateDevice() == STATUS_SUCCESS && Prepare() == STATUS_SUCCESS);
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
+  Interrupt();
+  mNowMs += 60;
+  SetKeys(0);
+  Interrupt();
+  RunPendingWork();
+  CHECK(mWrites == 2 && !mInbox[MtkButtonVolumeUp]);
+  SetKeys(MTK_BUTTON_STATE_VOLUME_DOWN);
+  Interrupt();
+  ExitD0();
+  SetKeys(0);
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mWrites == 2 && !mInbox[MtkButtonVolumeDown]);
+  ExitD0();
+  Release();
+}
+
 static void TestInterruptCoalescingAndStorm(void) {
   uint32_t Runs, Enqueues;
   Start(TRUE, MaliUnsupported);
@@ -1680,6 +1805,9 @@ int TestMain(void) {
   TestPowerSnapshotPaths();
   TestTargetLifecycle();
   TestTargetRemoval();
+  TestKeypadRace();
+  TestShortVolumeTap();
+  TestBufferedKeyEdges();
   TestInterruptCoalescingAndStorm();
   TestStuckAndDeadKeys();
   TestD0ExitAndReentry();

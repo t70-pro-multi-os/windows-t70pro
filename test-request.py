@@ -571,6 +571,8 @@ elif args.test_name=='MtkButtons':
               'exact KPD window (read-write or read-only) and optional raw GSIV138 exclusive edge IRQ; every rejection and partial-setup unwind',
               'D0Entry programs KP_DEBOUNCE=1024 then KP_EN=1 like the stock probe; KP_STA never read; lost programming rewritten at most once a second',
               'volume up/down decode with active-low matrix bits, press/release order and unmapped bits ignored',
+              'short taps before dispatch, IRQ history wrap, overflow reconciliation, stale tap discard and D0 fencing',
+              'read-only keypad mapping without programming or retry writes',
               'power key: one inbox write per press, none on release, by TOPSTATUS or captured PMIC events, sibling-pending acknowledgement fallback',
               'PMIC query/lease/snapshot/acknowledge Busy, Offline, Invalid and Fault paths, lease release and retry at D0 exit and release',
               'inbox interface missing, several, open refused, write failure reopen and retry, age-out, query-remove cancel and complete',
