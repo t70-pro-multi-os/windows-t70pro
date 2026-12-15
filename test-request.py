@@ -572,7 +572,8 @@ elif args.test_name=='MtkPmicWake':
               'exclusive level GPIO resource, passive interrupt, and the framework S0 wake policy',
               'provider discovery and resource failures disconnect before touching the shared IRQ',
               'simultaneous RTC and key causes, key-owner contention and persistent quarantine even if only EINT remains high',
-              'deferred and retried ACPI generation notification, late IRQ fencing, S0 idle ordering and RTC lease cleanup']
+              'deferred and retried ACPI generation notification, late IRQ fencing, S0 idle ordering and RTC lease cleanup',
+              'late BAT0 discovery, simultaneous BM/key service, deferred BAT0 handoff and lost acknowledgement retry']
 elif args.test_name=='MtkButtons':
     coverage=['actual WDF DeviceAdd, PnP/D0 timer/work, KPD ISR/DPC and target removal callbacks from Driver.c with the production button core',
               'exact KPD window (read-write or read-only) and optional raw GSIV138 exclusive edge IRQ; every rejection and partial-setup unwind',
@@ -595,6 +596,7 @@ elif args.test_name=='MtkButtons':
 elif args.test_name=='MtkBattery':
     coverage=['battery class tag, capacity, alert ordering and status callbacks',
               'ACST fallback and power-change notification, stale samples and D0 exit',
+              'capacity window and reserve trip programming, retained low event with fresh notification, comparator lease recovery',
               'VSYS invalidation before the first resumed class query, charger age boundary and busy PMIC',
               'delayed charger-only worker discards old temperature and refreshes in the same cycle',
               'coalesced thermal changes, same-cycle hot, missing and recovered gauge temperature',

@@ -8,7 +8,9 @@
 #include "BatteryCore.h"
 #include "BatteryDiag.h"
 #include "Charger.h"
+#include "PmicTripInterface.h"
 #include "../MtkSpm/PmicPrm.h"
+#include "../MtkSpm/RtcEventsPrm.h"
 
 #define MTK_BATTERY_TAG 1U
 #define MTK_BATTERY_POLL_TICKS_NORMAL 5L
@@ -66,12 +68,15 @@ typedef struct {
   volatile LONG StateValidFlag;
   volatile LONG FaultBackoffFlag;
   volatile LONG PollTicks;
+  volatile LONG TripReady;
   BOOLEAN StateValid;
   BOOLEAN WmiRegistered;
   BOOLEAN NotifyArmed;
   BOOLEAN NotifyNeedsInitialCheck;
   BATTERY_NOTIFY Notify;
   /* SampleLock */
+  uint32_t TripToken;
+  BOOLEAN TripMayExist;
   MTK_BATTERY_CHARGER_STATE ChargerState;
   USHORT SystemMv;
   uint64_t ChargerTime100ns;
@@ -92,6 +97,140 @@ static const uint32_t mProbeAddresses[MTK_BATTERY_DIAG_PROBE_READS] = {
   0x0FA8, /* AUXADC BIF control */
   0x012A
 };
+
+static VOID BatteryQueueSample(MTK_BATTERY_DEVICE *Device);
+
+static MALI_RESULT
+BatteryReleaseTripLocked (MTK_BATTERY_DEVICE *Device, BOOLEAN Closing)
+{
+  MALI_RESULT Status;
+  if (!Device->TripToken && Device->TripMayExist) {
+    MTK_PMIC_BATTERY_TRIP Trip;
+    Status = MtkSpmBatteryTripRead(&Trip);
+    if (Status != MaliOk) return Status;
+    Device->TripToken = Trip.Event.Token;
+  }
+  Status = Device->TripToken ? MtkSpmBatteryTripRelease(Device->TripToken) : MaliOk;
+  if (Closing && Status == MaliBusy && Device->TripToken) {
+    MTK_PMIC_BATTERY_TRIP Trip;
+    /* The GPIO interrupt may already be disconnected during teardown.
+     * Retire a captured event from our lease before trying release again. */
+    MALI_RESULT Service = MtkSpmBatteryTripService(&Trip);
+    if (Service == MaliOk && Trip.Event.Token == Device->TripToken && Trip.Event.Generation &&
+        MtkSpmBatteryTripAcknowledge(Trip.Event.Token, Trip.Event.Generation) == MaliOk)
+      Status = MtkSpmBatteryTripRelease(Device->TripToken);
+  }
+  if (Status == MaliOk) {
+    Device->TripToken = 0;
+    Device->TripMayExist = FALSE;
+  }
+  return Status;
+}
+
+/* Program only from the committed sample. Hardware wakes the system near
+ * the threshold; BatteryReadAndUpdate verifies the actual class condition. */
+static VOID
+BatteryRefreshTripLocked (MTK_BATTERY_DEVICE *Device, uint64_t Now)
+{
+  MTK_BATTERY_STATE State;
+  uint32_t Low, High, LowDelta, HighDelta;
+  BOOLEAN Fresh;
+
+  if (!InterlockedCompareExchange(&Device->TripReady, 0, 0)) return;
+  WdfWaitLockAcquire(Device->StateLock, NULL);
+  Fresh = (BOOLEAN)(Device->StateValid && !Device->ConsecutiveFailures &&
+      !Device->Core.ReanchorOnNextSample && Device->CacheTime100ns &&
+      Now >= Device->CacheTime100ns &&
+      Now - Device->CacheTime100ns <= MTK_BATTERY_CACHE_MAX_AGE_100NS);
+  State = Device->State;
+  Low = Device->NotifyArmed ? Device->Notify.LowCapacity : 0;
+  High = Device->NotifyArmed ? Device->Notify.HighCapacity : 0;
+  WdfWaitLockRelease(Device->StateLock);
+
+  if (!Fresh) return;
+  MtkBatteryCoreTripDistances(&State, Low, High, &LowDelta, &HighDelta);
+  if (LowDelta || HighDelta) {
+    /* A lost PRM reply may leave the comparator programmed. Read its
+     * token before replacing the earlier arm or accepting new limits. */
+    if (!Device->TripToken && Device->TripMayExist) {
+      MTK_PMIC_BATTERY_TRIP Trip;
+      if (MtkSpmBatteryTripRead(&Trip) != MaliOk) return;
+      Device->TripToken = Trip.Event.Token;
+    }
+    Device->TripMayExist = TRUE;
+    (void)MtkSpmBatteryTripProgram(&Device->TripToken, LowDelta, HighDelta);
+  } else {
+    (void)BatteryReleaseTripLocked(Device, FALSE);
+  }
+}
+
+static NTSTATUS NTAPI
+BatterySetTripReady (PVOID Context, BOOLEAN Ready)
+{
+  MTK_BATTERY_DEVICE *Device = Context;
+  MALI_RESULT Status = MaliOk;
+  if (!Device) return STATUS_INVALID_PARAMETER;
+
+  WdfWaitLockAcquire(Device->SampleLock, NULL);
+  InterlockedExchange(&Device->TripReady, Ready != FALSE);
+  if (!Ready) {
+    for (ULONG Attempt = 0; Attempt < 4; ++Attempt) {
+      Status = BatteryReleaseTripLocked(Device, TRUE);
+      if ((Status != MaliBusy && Status != MaliTimeout) || Attempt == 3) break;
+      LARGE_INTEGER Delay;
+      Delay.QuadPart = WDF_REL_TIMEOUT_IN_MS(5);
+      (void)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+    }
+  }
+  WdfWaitLockRelease(Device->SampleLock);
+  if (Ready) BatteryQueueSample(Device);
+  if (Status == MaliOk || Status == MaliUnsupported) return STATUS_SUCCESS;
+  return Status == MaliBusy ? STATUS_DEVICE_BUSY : STATUS_IO_DEVICE_ERROR;
+}
+
+static NTSTATUS NTAPI
+BatteryTripNotify (PVOID Context, ULONG Causes)
+{
+  MTK_BATTERY_DEVICE *Device = Context;
+  if (!Device || !Causes || (Causes & ~(MTK_BATTERY_TRIP_LOW | MTK_BATTERY_TRIP_HIGH)))
+    return STATUS_INVALID_PARAMETER;
+  if (!InterlockedCompareExchange(&Device->TripReady, 0, 0)) return STATUS_DEVICE_NOT_READY;
+  /* D0 entry always queues a fresh reading if the device is still resuming. */
+  BatteryQueueSample(Device);
+  return STATUS_SUCCESS;
+}
+
+static VOID
+BatteryTripReference (PVOID Context)
+{
+  MTK_BATTERY_DEVICE *Device = Context;
+  WdfObjectReference(Device->Device);
+}
+
+static VOID
+BatteryTripDereference (PVOID Context)
+{
+  MTK_BATTERY_DEVICE *Device = Context;
+  WdfObjectDereference(Device->Device);
+}
+
+static VOID
+BatteryPublishTrip (MTK_BATTERY_DEVICE *Device)
+{
+  MTK_BATTERY_PMIC_TRIP_INTERFACE Interface = {0};
+  WDF_QUERY_INTERFACE_CONFIG Config;
+  Interface.Header.Size = sizeof(Interface);
+  Interface.Header.Version = 1;
+  Interface.Header.Context = Device;
+  Interface.Header.InterfaceReference = BatteryTripReference;
+  Interface.Header.InterfaceDereference = BatteryTripDereference;
+  Interface.SetReady = BatterySetTripReady;
+  Interface.NotifyTrip = BatteryTripNotify;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Config, (PINTERFACE)&Interface,
+      &GUID_MTK_BATTERY_PMIC_TRIP_INTERFACE_V1, NULL);
+  if (NT_SUCCESS(WdfDeviceAddQueryInterface(Device->Device, &Config)))
+    (void)WdfDeviceCreateDeviceInterface(Device->Device, &GUID_DEVINTERFACE_MTK_BATTERY_PMIC_TRIP, NULL);
+}
 
 static BOOLEAN
 BatteryNotifySatisfied (
@@ -623,6 +762,7 @@ BatteryReadAndUpdate (
   WdfWaitLockRelease(Device->StateLock);
 
   if (NotifyClass) {
+    BatteryRefreshTripLocked(Device, Now);
     Device->Diag.SamplesOk++;
     if (!WasValid) {
       BatteryDiagCommit(Device, MtkBatteryDiagValid, TRUE);
@@ -833,13 +973,16 @@ BatteryD0Exit (
   )
 {
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
-  UNREFERENCED_PARAMETER(TargetState);
 
   InterlockedExchange(&Context->Active, 0);
   WdfTimerStop(Context->PollTimer, TRUE);
   WdfWorkItemFlush(Context->SampleWorkItem);
   NTSTATUS StopStatus = BatteryChargerStop(&Context->Charger);
   WdfWaitLockAcquire(Context->SampleLock, NULL);
+  if (TargetState == WdfPowerDeviceD3Final)
+    (void)BatteryReleaseTripLocked(Context, TRUE);
+  else
+    BatteryRefreshTripLocked(Context, KeQueryInterruptTime());
   BatteryForgetChargerSample(Context);
   BatterySaveDischarged(Context, TRUE);
   BatteryDiagCommit(Context, MtkBatteryDiagD0Exit, TRUE);
@@ -941,6 +1084,7 @@ BatteryReleaseHardware (
   InterlockedExchange(&Context->Active, 0);
   WdfTimerStop(Context->PollTimer, TRUE);
   WdfWorkItemFlush(Context->SampleWorkItem);
+  Status = BatterySetTripReady(Context, FALSE);
   BatteryChargerRelease(&Context->Charger);
   WdfWaitLockAcquire(Context->SampleLock, NULL);
   BatteryForgetChargerSample(Context);
@@ -1070,6 +1214,7 @@ BatteryDeviceAdd (
   WDF_OBJECT_ATTRIBUTES_INIT(&ChildAttributes);
   ChildAttributes.ParentObject = Device;
   Status = WdfIoQueueCreate(Device, &QueueConfig, &ChildAttributes, &Queue);
+  if (NT_SUCCESS(Status)) BatteryPublishTrip(Context);
   return Status;
 }
 
@@ -1506,6 +1651,7 @@ BatteryDisableStatusNotify (
   Device->NotifyNeedsInitialCheck = FALSE;
   RtlZeroMemory(&Device->Notify, sizeof(Device->Notify));
   WdfWaitLockRelease(Device->StateLock);
+  if (InterlockedCompareExchange(&Device->TripReady, 0, 0)) BatteryQueueSample(Device);
   return STATUS_SUCCESS;
 }
 

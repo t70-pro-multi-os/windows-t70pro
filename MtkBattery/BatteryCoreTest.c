@@ -405,6 +405,36 @@ main (
     CHECK(MtkBatteryCoreNotificationSatisfied(&Transition, 0, 0, UINT32_MAX));
   }
 
+  /* Hardware wakes around a capacity crossing. Windows is notified
+   * using the fresh estimate, including the strict boundary and UI rounding. */
+  {
+    MTK_BATTERY_STATE Transition = {
+      .FullMahTenth = 20000, .RemainingMahTenth = 10000,
+      .FullCapacityMwh = 6600, .RemainingCapacityMwh = 3300,
+      .PowerState = MTK_BATTERY_POWER_ONLINE
+    };
+    uint32_t Low, High;
+    MtkBatteryCoreTripDistances(&Transition, 3300, 3300, &Low, &High);
+    CHECK(Low == 101 && High == 100);
+    MtkBatteryCoreTripDistances(&Transition, 0, UINT32_MAX, &Low, &High);
+    CHECK(Low == 0 && High == 0);
+    Transition.PowerState = MTK_BATTERY_POWER_DISCHARGING;
+    MtkBatteryCoreTripDistances(&Transition, 0, UINT32_MAX, &Low, &High);
+    CHECK(Low == 9101 && High == 0);
+    MtkBatteryCoreTripDistances(&Transition, 3500, 6600, &Low, &High);
+    CHECK(Low == 9101 && High == 0);
+    Transition.RemainingMahTenth = 9700; /* software UI is still at 50 % */
+    MtkBatteryCoreTripDistances(&Transition, 3300, 0, &Low, &High);
+    CHECK(Low == 1 && High == 0);
+    Transition.RemainingCapacityMwh = 264;
+    Transition.RemainingMahTenth = 800;
+    MtkBatteryCoreTripDistances(&Transition, 0, UINT32_MAX, &Low, &High);
+    CHECK(Low == 101 && High == 0);
+    Transition.PowerState |= MTK_BATTERY_POWER_CRITICAL;
+    MtkBatteryCoreTripDistances(&Transition, 0, UINT32_MAX, &Low, &High);
+    CHECK(Low == 0 && High == 0);
+  }
+
   printf("MtkBatteryCoreTest passed, checks=%u\n", Checks);
   return 0;
 }

@@ -32,22 +32,14 @@ static MALI_RESULT RtcTransportResult(NTSTATUS Status)
     }
 }
 
-static MALI_RESULT RtcEventsCall(MTK_RTC_ACPI_COMMAND Command, uint32_t Generation,
-                                 MTK_RTC_PMIC_EVENTS *Events)
+static MALI_RESULT InvokeRtcHandler(void *Request,MTK_RTC_ACPI_COMMAND Command)
 {
     GUID HandlerGuid = MTK_RTC_ACPI_PRM_HANDLER_GUID;
     PRM_INTERFACE Interface;
     BOOLEAN Found = FALSE;
     ULONG64 EfiStatus = EFI_ERROR_STATUS(7);
-    MTK_RTC_EVENT_REQUEST Request = {
-        MTK_RTC_ACPI_BUFFER_SIGNATURE, sizeof(Request), Command, 0,
-        {0, 0, 0, 0, Generation}
-    };
     NTSTATUS Status;
 
-    if (Events == NULL ||
-        ((Command == MtkRtcAcpiClearEvent || Command == MtkRtcAcpiReleaseEventRoute) && Generation == 0))
-        return MaliInvalid;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return MaliBusy;
 
@@ -63,16 +55,15 @@ static MALI_RESULT RtcEventsCall(MTK_RTC_ACPI_COMMAND Command, uint32_t Generati
     if (!Found)
         return MaliUnsupported;
 
-    /* The handler completes under one firmware lock. The generation in the
-       reply protects a later clear across independent driver calls. */
-    Status = Interface.InvokeHandler(&HandlerGuid, &Request, 0, &EfiStatus);
+    Status = Interface.InvokeHandler(&HandlerGuid, Request, 0, &EfiStatus);
     if (Status != STATUS_SUCCESS)
         return RtcTransportResult(Status);
     switch (EfiStatus) {
     case 0:
-        break;
-    case EFI_ERROR_STATUS(2):  /* Invalid parameter, or an older clock-only PRM. */
-        return Command == MtkRtcAcpiReadPmicEvents ? MaliUnsupported : MaliInvalid;
+        return MaliOk;
+    case EFI_ERROR_STATUS(2):  /* Invalid parameter, or an older handler. */
+        return Command == MtkRtcAcpiReadPmicEvents || Command == MtkPmicBatteryTripRead
+                   ? MaliUnsupported : MaliInvalid;
     case EFI_ERROR_STATUS(3):  /* Unsupported. */
         return MaliUnsupported;
     case EFI_ERROR_STATUS(6):  /* Not ready. */
@@ -84,6 +75,23 @@ static MALI_RESULT RtcEventsCall(MTK_RTC_ACPI_COMMAND Command, uint32_t Generati
     default:
         return MaliFault;
     }
+}
+
+static MALI_RESULT RtcEventsCall(MTK_RTC_ACPI_COMMAND Command, uint32_t Generation,
+                                 MTK_RTC_PMIC_EVENTS *Events)
+{
+    MTK_RTC_EVENT_REQUEST Request = {
+        MTK_RTC_ACPI_BUFFER_SIGNATURE, sizeof(Request), Command, 0,
+        {0, 0, 0, 0, Generation}
+    };
+    MALI_RESULT Status;
+
+    if (Events == NULL ||
+        ((Command == MtkRtcAcpiClearEvent || Command == MtkRtcAcpiReleaseEventRoute) && Generation == 0))
+        return MaliInvalid;
+    Status = InvokeRtcHandler(&Request, Command);
+    if (Status != MaliOk)
+        return Status;
 
     if (Request.Signature != MTK_RTC_ACPI_BUFFER_SIGNATURE || Request.Length != sizeof(Request) ||
         Request.Command != Command || Request.Reserved ||
@@ -128,4 +136,80 @@ MALI_RESULT MtkSpmRtcReleaseEventRoute(uint32_t Token, MTK_RTC_PMIC_EVENTS *Even
     if (!(Token & MTK_RTC_ROUTE_TOKEN))
         return MaliInvalid;
     return RtcEventsCall(MtkRtcAcpiReleaseEventRoute, Token, Events);
+}
+
+static MALI_RESULT BatteryTripCall(MTK_RTC_ACPI_COMMAND Command,MTK_PMIC_BATTERY_TRIP *Trip)
+{
+    MTK_PMIC_BATTERY_TRIP_REQUEST Request = {
+        .Signature = MTK_RTC_ACPI_BUFFER_SIGNATURE,
+        .Length = sizeof(Request),
+        .Command = Command,
+        .Data = *Trip,
+    };
+    MALI_RESULT Status = InvokeRtcHandler(&Request, Command);
+    if (Status != MaliOk)
+        return Status;
+    if (Request.Signature != MTK_RTC_ACPI_BUFFER_SIGNATURE || Request.Length != sizeof(Request) ||
+        Request.Command != Command || Request.Reserved)
+        return MaliFault;
+    if (Command == MtkPmicBatteryTripProgram && !Request.Data.Program.Token)
+        return MaliFault;
+    if (Command == MtkPmicBatteryTripRead || Command == MtkPmicBatteryTripService) {
+        if ((Request.Data.Event.Causes & ~(MTK_BATTERY_TRIP_LOW | MTK_BATTERY_TRIP_HIGH)) ||
+            (!!Request.Data.Event.Causes != !!Request.Data.Event.Generation) ||
+            (Request.Data.Event.Causes && !Request.Data.Event.Token) ||
+            Request.Data.Event.Summary > UINT16_MAX)
+            return MaliFault;
+    }
+    *Trip = Request.Data;
+    return MaliOk;
+}
+
+MALI_RESULT MtkSpmBatteryTripProgram(uint32_t *Token,uint32_t LowMahTenth,uint32_t HighMahTenth)
+{
+    MTK_PMIC_BATTERY_TRIP Trip;
+    MALI_RESULT Status;
+    if (!Token || (!LowMahTenth && !HighMahTenth) ||
+        LowMahTenth > MTK_BATTERY_TRIP_MAX_MAH_TENTH ||
+        HighMahTenth > MTK_BATTERY_TRIP_MAX_MAH_TENTH)
+        return MaliInvalid;
+    Trip = (MTK_PMIC_BATTERY_TRIP){.Program={*Token,LowMahTenth,HighMahTenth,0}};
+    Status = BatteryTripCall(MtkPmicBatteryTripProgram, &Trip);
+    if (Status == MaliOk)
+        *Token = Trip.Program.Token;
+    return Status;
+}
+
+MALI_RESULT MtkSpmBatteryTripRelease(uint32_t Token)
+{
+    MTK_PMIC_BATTERY_TRIP Trip = {.Program={.Token=Token}};
+    return Token ? BatteryTripCall(MtkPmicBatteryTripRelease, &Trip) : MaliInvalid;
+}
+
+static MALI_RESULT GetBatteryTrip(MTK_RTC_ACPI_COMMAND Command,MTK_PMIC_BATTERY_TRIP *Trip)
+{
+    MTK_PMIC_BATTERY_TRIP Result = {0};
+    MALI_RESULT Status;
+    if (!Trip)
+        return MaliInvalid;
+    Status = BatteryTripCall(Command, &Result);
+    if (Status == MaliOk)
+        *Trip = Result;
+    return Status;
+}
+
+MALI_RESULT MtkSpmBatteryTripRead(MTK_PMIC_BATTERY_TRIP *Trip)
+{
+    return GetBatteryTrip(MtkPmicBatteryTripRead, Trip);
+}
+
+MALI_RESULT MtkSpmBatteryTripService(MTK_PMIC_BATTERY_TRIP *Trip)
+{
+    return GetBatteryTrip(MtkPmicBatteryTripService, Trip);
+}
+
+MALI_RESULT MtkSpmBatteryTripAcknowledge(uint32_t Token,uint32_t Generation)
+{
+    MTK_PMIC_BATTERY_TRIP Trip = {.Event={.Token=Token,.Generation=Generation}};
+    return Token && Generation ? BatteryTripCall(MtkPmicBatteryTripAcknowledge, &Trip) : MaliInvalid;
 }

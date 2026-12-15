@@ -117,6 +117,16 @@ int32_t MtkBatteryCoreFullMahTenth(void);
 /* Gauge state of charge (0..10000) for an OCV; for tests and diagnostics. */
 int32_t MtkBatteryCoreOcvSoc(int32_t VoltageMv, int32_t CurrentStockUnits,
                              int32_t TemperatureDeciC, uint8_t CurrentValid);
+/* The BAT1 comparators are programmed relative to the raw CAR snapshot.
+ * Convert Windows' strict mWh bounds into distances in tenths of a mAh.
+ * The measured Windows status, not the comparator, decides notification. */
+void MtkBatteryCoreTripDistances(
+  const MTK_BATTERY_STATE *State,
+  uint32_t LowCapacityMwh,
+  uint32_t HighCapacityMwh,
+  uint32_t *LowMahTenth,
+  uint32_t *HighMahTenth
+  );
 int MtkBatteryCoreNotificationSatisfied(
   const MTK_BATTERY_STATE *State,
   uint32_t PowerStateMask,

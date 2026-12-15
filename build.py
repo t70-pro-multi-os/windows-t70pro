@@ -108,7 +108,7 @@ elif battery:
     # The charger owner shares the SC8989x boost core (and what it calls in
     # the USB platform and stock power cores) with the firmware.
     sources=[w/'MtkBattery/Driver.c',w/'MtkBattery/BatteryCore.c',w/'MtkBattery/Charger.c',
-             w/'MtkBattery/ChargerCore.c',w/'MtkSpm/PmicPrm.c',power_cores/'MtkGaugeCore.c',
+             w/'MtkBattery/ChargerCore.c',w/'MtkSpm/PmicPrm.c',w/'MtkSpm/RtcEventsPrm.c',power_cores/'MtkGaugeCore.c',
              power_cores/'MtkSc8989xOtgCore.c',power_cores/'StockPowerCore.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkMusbPlatformCore.c']
     driver_name='MtkBattery'
@@ -978,18 +978,18 @@ if tpm_nv:
         raise SystemExit('EmuTpmNv imports more than KMDF and the kernel')
 (b/(driver_name+'.inf')).write_bytes(inf_source.read_bytes())
 source_files=list(sources)
-if battery: source_files += [w/'MtkBattery'/name for name in ('BatteryCore.h','BatteryCoreTest.c','BatteryDiag.h','Charger.h','ChargerCore.h',
+if battery: source_files += [w/'MtkBattery'/name for name in ('BatteryCore.h','BatteryCoreTest.c','BatteryDiag.h','PmicTripInterface.h','Charger.h','ChargerCore.h',
     'ChargerCoreTest.c','StockProfile.h','MtkBattery.inf','generate-profile.py','test-core.py','test-package.py','DriverTest.c')]+[
     w/'MtkGpio/OutputReadyInterface.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Platforms/Teclast/t70proPkg/Tools/decode-battery-diag.py',
-    root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h']+[
+    root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',w/'MtkSpm/RtcEventsPrm.h']+[
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in ('MtkPmicBroker.h','MtkGaugeCore.h',
-    'MtkSc8989xOtgCore.h','StockPowerCore.h','MtkMusbPlatformCore.h')]
+    'MtkRtcEventWire.h','MtkSc8989xOtgCore.h','StockPowerCore.h','MtkMusbPlatformCore.h')]
 if buttons: source_files += [w/'MtkButtons/PowerKeyInterface.h',w/'MtkButtons/HeadsetRouteInterface.h',w/'MtkGpio/HeadsetPinsInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/HeadsetInterface.h',w/'MtkButtons/ButtonsDiag.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
 elif pmic_wake:
     if 'ExGetPrmInterface' not in info:
         raise SystemExit('MtkPmicWake is missing the RTC PRM client')
     source_files += [w/'MtkButtons/PowerKeyInterface.h',w/'MtkGpio/PmicGateInterface.h',
-                     w/'MtkSpm/RtcEventsPrm.h',w/'MtkSpm/PmicWakeDispatch.h',w/'MtkSpm/Result.h',
+                     w/'MtkBattery/PmicTripInterface.h',w/'MtkSpm/RtcEventsPrm.h',w/'MtkSpm/PmicWakeDispatch.h',w/'MtkSpm/Result.h',
                      root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkRtcEventWire.h']
 elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/BacklightPwm.h',w/'MtkDisplay/bdd.hxx',w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx']
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]

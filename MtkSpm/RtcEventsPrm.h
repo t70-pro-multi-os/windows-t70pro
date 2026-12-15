@@ -15,4 +15,12 @@ MALI_RESULT MtkSpmRtcClearPmicAlarm(uint32_t Generation, MTK_RTC_PMIC_EVENTS *Ev
 MALI_RESULT MtkSpmRtcAcquireEventRoute(MTK_RTC_PMIC_EVENTS *Events);
 MALI_RESULT MtkSpmRtcReleaseEventRoute(uint32_t Token, MTK_RTC_PMIC_EVENTS *Events);
 
+/* BAT1 trip bounds are relative to the latched hardware coulomb counter in
+   tenths of a mAh. The caller retains the returned token until release. */
+MALI_RESULT MtkSpmBatteryTripProgram(uint32_t *Token,uint32_t LowMahTenth,uint32_t HighMahTenth);
+MALI_RESULT MtkSpmBatteryTripRelease(uint32_t Token);
+MALI_RESULT MtkSpmBatteryTripRead(MTK_PMIC_BATTERY_TRIP *Trip);
+MALI_RESULT MtkSpmBatteryTripService(MTK_PMIC_BATTERY_TRIP *Trip);
+MALI_RESULT MtkSpmBatteryTripAcknowledge(uint32_t Token,uint32_t Generation);
+
 #endif

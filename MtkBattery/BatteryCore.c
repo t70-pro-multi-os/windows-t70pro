@@ -537,6 +537,58 @@ MtkBatteryCoreUpdate (
   return MtkBatteryCoreSuccess;
 }
 
+/* The UI rounds remaining charge to an integer percent, then truncates
+ * that percentage's capacity in mWh. Invert those two rounding steps. */
+static int64_t
+FirstChargeForCapacity (const MTK_BATTERY_STATE *State, uint32_t CapacityMwh)
+{
+  const int64_t Energy = State->FullCapacityMwh;
+  const int64_t Charge = State->FullMahTenth;
+  const int64_t Percent = ((int64_t)CapacityMwh * 100 + Energy - 1) / Energy;
+  return (Percent * Charge - Charge / 2 + 99) / 100;
+}
+
+void
+MtkBatteryCoreTripDistances (
+  const MTK_BATTERY_STATE *State,
+  uint32_t LowCapacityMwh,
+  uint32_t HighCapacityMwh,
+  uint32_t *LowMahTenth,
+  uint32_t *HighMahTenth
+  )
+{
+  *LowMahTenth = *HighMahTenth = 0;
+  if (State == NULL || State->FullMahTenth <= 0 || State->FullCapacityMwh <= 0 ||
+      State->RemainingMahTenth < 0 || State->RemainingMahTenth > State->FullMahTenth ||
+      State->RemainingCapacityMwh < 0 || State->RemainingCapacityMwh > State->FullCapacityMwh)
+    return;
+
+  const uint32_t Capacity = (uint32_t)State->RemainingCapacityMwh;
+  const uint32_t FullCapacity = (uint32_t)State->FullCapacityMwh;
+  const uint32_t Reserve = FullCapacity / 20U; /* BatteryInformation.DefaultAlert1 */
+  /* The critical policy is watched even when the class has no wait armed. */
+  if (LowCapacityMwh > Capacity)
+    LowCapacityMwh = 0;
+  if (((State->PowerState & MTK_BATTERY_POWER_ONLINE) == 0 ||
+       (State->PowerState & MTK_BATTERY_POWER_DISCHARGING) != 0) &&
+      (State->PowerState & MTK_BATTERY_POWER_CRITICAL) == 0) {
+    uint32_t Guard = Capacity < Reserve ? Capacity : Reserve;
+    if (LowCapacityMwh < Guard)
+      LowCapacityMwh = Guard;
+  }
+
+  if (LowCapacityMwh) {
+    int64_t Boundary = FirstChargeForCapacity(State, LowCapacityMwh) - 1;
+    int64_t Distance = State->RemainingMahTenth - Boundary;
+    *LowMahTenth = Distance > 0 ? (uint32_t)Distance : 1U;
+  }
+  if (HighCapacityMwh && HighCapacityMwh < FullCapacity && Capacity <= HighCapacityMwh) {
+    int64_t Boundary = FirstChargeForCapacity(State, HighCapacityMwh + 1U);
+    int64_t Distance = Boundary - State->RemainingMahTenth;
+    *HighMahTenth = Distance > 0 ? (uint32_t)Distance : 1U;
+  }
+}
+
 int
 MtkBatteryCoreNotificationSatisfied (
   const MTK_BATTERY_STATE *State,

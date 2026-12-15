@@ -18,6 +18,7 @@ static MALI_RESULT TestGaugeRead(uint64_t Lease, uint32_t Address, uint16_t *Val
 static MALI_RESULT TestRelease(uint64_t Lease);
 static ULONGLONG TestQueryInterruptTime(void);
 static KIRQL TestGetCurrentIrql(void);
+static NTSTATUS TestTripDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Delay);
 static NTSTATUS TestOpenKey(PDEVICE_OBJECT Pdo, ULONG Type, ACCESS_MASK Access, PHANDLE Key);
 static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG TitleIndex,
                                 ULONG Type, PVOID Data, ULONG Size);
@@ -49,6 +50,8 @@ static LONG TestInterlockedCompareExchange(volatile LONG *Target, LONG Value, LO
 #define KeQueryInterruptTime TestQueryInterruptTime
 #undef KeGetCurrentIrql
 #define KeGetCurrentIrql TestGetCurrentIrql
+#undef KeDelayExecutionThread
+#define KeDelayExecutionThread TestTripDelay
 #define IoOpenDeviceRegistryKey TestOpenKey
 #define ZwSetValueKey TestSetValueKey
 #define ZwFlushKey TestFlushKey
@@ -77,6 +80,9 @@ static NTSTATUS AcStatus;
 static NTSTATUS DiagWriteStatus;
 static MALI_RESULT SnapshotResult = MaliOk, VoltageResult = MaliOk, TemperatureResult = MaliOk;
 static MALI_RESULT CurrentResult = MaliOk;
+static unsigned TripPrograms, TripReads, TripReleases, TripReadBusy, TripBackoffs;
+static uint32_t TripHardwareToken, TripLow, TripHigh;
+static BOOLEAN DropTripReply, TripFirmwarePending;
 static uint8_t SnapshotTemperatureInvalid;
 static MTK_PMIC_BATTERY_SNAPSHOT Pmic;
 static uint16_t VoltageMv = 3900;
@@ -315,6 +321,71 @@ VOID TestChargerDiag(MTK_BATTERY_CHARGER *C, MTK_BATTERY_DIAG *R) {
   IO_LOCKS(); CHECK(C == &Device.Charger); R->ChargerState = 0xC0DE;
 }
 
+MALI_RESULT MtkSpmBatteryTripProgram(uint32_t *Token, uint32_t Low, uint32_t High) {
+  IO_LOCKS();
+  CHECK(Token && (Low || High) && (!*Token || *Token == TripHardwareToken));
+  TripPrograms++;
+  TripHardwareToken = 17;
+  TripLow = Low;
+  TripHigh = High;
+  if (DropTripReply) {
+    DropTripReply = FALSE;
+    return MaliTimeout;
+  }
+  *Token = TripHardwareToken;
+  return MaliOk;
+}
+
+MALI_RESULT MtkSpmBatteryTripRead(MTK_PMIC_BATTERY_TRIP *Trip) {
+  IO_LOCKS();
+  TripReads++;
+  if (TripReadBusy) {
+    --TripReadBusy;
+    return MaliBusy;
+  }
+  *Trip = (MTK_PMIC_BATTERY_TRIP){.Event = {.Token = TripHardwareToken}};
+  return MaliOk;
+}
+
+static NTSTATUS TestTripDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Delay) {
+  IO_LOCKS();
+  CHECK(Mode == KernelMode && !Alertable && Delay->QuadPart == WDF_REL_TIMEOUT_IN_MS(5));
+  TripBackoffs++;
+  return STATUS_SUCCESS;
+}
+
+MALI_RESULT MtkSpmBatteryTripService(MTK_PMIC_BATTERY_TRIP *Trip) {
+  IO_LOCKS();
+  CHECK(TripFirmwarePending && TripHardwareToken);
+  *Trip = (MTK_PMIC_BATTERY_TRIP){.Event = {
+    .Token = TripHardwareToken, .Generation = 90, .Causes = MTK_BATTERY_TRIP_LOW
+  }};
+  return MaliOk;
+}
+
+MALI_RESULT MtkSpmBatteryTripAcknowledge(uint32_t Token, uint32_t Generation) {
+  IO_LOCKS();
+  CHECK(TripFirmwarePending && Token == TripHardwareToken && Generation == 90);
+  TripFirmwarePending = FALSE;
+  return MaliOk;
+}
+
+MALI_RESULT MtkSpmBatteryTripRelease(uint32_t Token) {
+  IO_LOCKS();
+  CHECK(Token && Token == TripHardwareToken);
+  if (TripFirmwarePending) return MaliBusy;
+  TripReleases++;
+  TripHardwareToken = TripLow = TripHigh = 0;
+  return MaliOk;
+}
+
+static BOOLEAN TestTimerStart(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, LONGLONG Due) {
+  UNREFERENCED_PARAMETER(Globals);
+  CHECK(Timer == TEST_TIMER && Due == WDF_REL_TIMEOUT_IN_MS(MTK_BATTERY_TIMER_TICK_MS));
+  CHECK(Device.Active && !HeldState && !HeldSample);
+  return TRUE;
+}
+
 static VOID ResetDevice(void) {
   RtlZeroMemory(&Device, sizeof(Device)); MtkBatteryCoreInitialize(&Device.Core);
   Device.Device = TEST_DEVICE; Device.StateLock = TEST_STATE_LOCK;
@@ -322,6 +393,71 @@ static VOID ResetDevice(void) {
   Device.PollTimer = TEST_TIMER; Device.SampleWorkItem = TEST_WORK;
   Device.ClassHandle = (PVOID)(ULONG_PTR)0x2001; Device.Active = 1;
   Device.ChargerState = MtkBatteryChargerUnknown;
+}
+
+static void TestTripWake(void) {
+  ResetDevice();
+  StopResult = STATUS_SUCCESS;
+  TripPrograms = TripReads = TripReleases = TripHardwareToken = TripLow = TripHigh = 0;
+  AcState = 0;
+  AcStatus = STATUS_SUCCESS;
+  SnapshotResult = MaliOk;
+  Pmic.BatteryVoltageMv = 3900;
+  Pmic.BatteryCurrentStockUnits = -10000;
+  Pmic.BatteryTemperatureDeciC = 250;
+  TestTime += 100000000U;
+  CHECK(BatterySetTripReady(&Device, TRUE) == STATUS_SUCCESS && Device.BatteryDue);
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(Device.TripToken == 17 && TripPrograms == 1 && TripLow && !TripHigh);
+
+  BATTERY_NOTIFY Request = {
+    .PowerState = Device.State.PowerState,
+    .LowCapacity = (ULONG)Device.State.RemainingCapacityMwh - 1000U,
+    .HighCapacity = (ULONG)Device.State.RemainingCapacityMwh + 1000U,
+  };
+  CHECK(BatterySetStatusNotify(&Device, Device.BatteryTag, &Request) == STATUS_SUCCESS);
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(Device.NotifyArmed && TripPrograms == 2 && TripLow && TripHigh);
+
+  unsigned Notified = ClassNotifications;
+  CHECK(BatteryTripNotify(&Device, 4U) == STATUS_INVALID_PARAMETER);
+  CHECK(BatteryTripNotify(&Device, MTK_BATTERY_TRIP_LOW) == STATUS_SUCCESS);
+  CHECK(ClassNotifications == Notified && Device.BatteryDue);
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(ClassNotifications == Notified && Device.NotifyArmed);
+  CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && !Device.Active && Device.TripToken);
+  unsigned Before = TripPrograms;
+  CHECK(BatteryTripNotify(&Device, MTK_BATTERY_TRIP_LOW) == STATUS_SUCCESS && TripPrograms == Before);
+  CHECK(BatteryD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && Device.BatteryDue);
+  TestTime += 100000000U;
+  Device.Core.UiPercent = 1; /* Authoritative new sample crosses the class range. */
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(ClassNotifications == Notified + 1 && !Device.NotifyArmed && !TripHigh && TripPrograms > Before);
+  CHECK(BatterySetTripReady(&Device, FALSE) == STATUS_SUCCESS && TripReleases == 1 &&
+        !Device.TripToken && !TripHardwareToken);
+  CHECK(BatteryTripNotify(&Device, MTK_BATTERY_TRIP_LOW) == STATUS_DEVICE_NOT_READY);
+
+  ResetDevice();
+  TripReads = TripReleases = 0;
+  DropTripReply = TRUE;
+  CHECK(BatterySetTripReady(&Device, TRUE) == STATUS_SUCCESS);
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(!Device.TripToken && Device.TripMayExist && TripHardwareToken);
+  TripReadBusy = 1;
+  CHECK(BatterySetTripReady(&Device, FALSE) == STATUS_SUCCESS);
+  CHECK(!Device.TripMayExist && !TripHardwareToken && TripReads == 2 &&
+        TripBackoffs == 1 && TripReleases == 1);
+
+  CHECK(BatterySetTripReady(&Device, TRUE) == STATUS_SUCCESS);
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(Device.TripToken && TripHardwareToken);
+  /* A crossing concurrent with final power-down must not leave a PMIC
+   * interrupt owned by an operating system that is shutting down. */
+  TripFirmwarePending = TRUE;
+  unsigned BeforeRelease = TripReleases;
+  CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+  CHECK(!TripFirmwarePending && !Device.TripToken && !TripHardwareToken &&
+        TripReleases == BeforeRelease + 1);
 }
 
 int TestMain(void) {
@@ -335,6 +471,7 @@ int TestMain(void) {
   WdfTable[WdfWaitLockAcquireTableIndex] = (WDFFUNC)TestLockAcquire;
   WdfTable[WdfWaitLockReleaseTableIndex] = (WDFFUNC)TestLockRelease;
   WdfTable[WdfTimerStopTableIndex] = (WDFFUNC)TestTimerStop;
+  WdfTable[WdfTimerStartTableIndex] = (WDFFUNC)TestTimerStart;
   WdfTable[WdfWorkItemEnqueueTableIndex] = (WDFFUNC)TestWorkEnqueue;
   WdfTable[WdfWorkItemFlushTableIndex] = (WDFFUNC)TestWorkFlush;
   WdfTable[WdfWorkItemGetParentObjectTableIndex] = (WDFFUNC)TestWorkParent;
@@ -685,5 +822,6 @@ int TestMain(void) {
   StopResult = STATUS_DEVICE_HARDWARE_ERROR;
   CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == StopResult);
   CHECK(!Device.Active && !HeldState && !HeldSample && OpenKeys == 0);
+  TestTripWake();
   return (int)Failure;
 }

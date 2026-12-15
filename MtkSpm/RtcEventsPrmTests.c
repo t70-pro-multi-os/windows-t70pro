@@ -11,6 +11,7 @@ static BOOLEAN BadReply;
 static NTSTATUS InvokeStatus;
 static ULONG64 EfiResult;
 static uint32_t ExpectedCommand, ExpectedGeneration;
+static MTK_PMIC_BATTERY_TRIP ExpectedTrip, ReplyTrip;
 static const GUID RtcGuid = MTK_RTC_ACPI_PRM_HANDLER_GUID;
 
 #define CHECK(Expr) do { ++Checks; if (!(Expr)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #Expr); abort(); } } while (0)
@@ -30,8 +31,19 @@ static NTSTATUS QueryHandler(LPGUID Handler, PBOOLEAN IsFound)
 
 static NTSTATUS InvokeHandler(LPGUID Handler, PVOID Parameter, ULONG Reserved, PULONG64 Result)
 {
-    MTK_RTC_EVENT_REQUEST *Request = Parameter;
     CHECK(memcmp(Handler, &RtcGuid, sizeof(RtcGuid)) == 0 && Reserved == 0);
+    if (ExpectedCommand >= MtkPmicBatteryTripProgram) {
+        MTK_PMIC_BATTERY_TRIP_REQUEST *Request = Parameter;
+        CHECK(Request->Signature == MTK_RTC_ACPI_BUFFER_SIGNATURE && Request->Length == 32);
+        CHECK(Request->Command == ExpectedCommand && !Request->Reserved);
+        CHECK(memcmp(&Request->Data, &ExpectedTrip, sizeof(ExpectedTrip)) == 0);
+        ++Invokes;
+        *Result = EfiResult;
+        Request->Data = ReplyTrip;
+        if (BadReply) ++Request->Length;
+        return InvokeStatus;
+    }
+    MTK_RTC_EVENT_REQUEST *Request = Parameter;
     CHECK(Request->Signature == MTK_RTC_ACPI_BUFFER_SIGNATURE && Request->Length == 32);
     CHECK(Request->Command == ExpectedCommand && Request->Reserved == 0);
     CHECK(Request->Events.Generation == ExpectedGeneration && !Request->Events.Summary &&
@@ -113,6 +125,41 @@ int main(void)
     ExpectedGeneration = Events.Generation;
     CHECK(MtkSpmRtcReleaseEventRoute(ExpectedGeneration, &Events) == MaliOk);
     CHECK(Events.Generation == ExpectedGeneration && !Events.Flags);
-    printf("Windows RTC PRM: %u checks passed (passive entry, exact request, errors and retained event)\n", Checks);
+    uint32_t Token = 0;
+    MTK_PMIC_BATTERY_TRIP Trip = {0};
+    ExpectedCommand = MtkPmicBatteryTripRead;
+    EfiResult = UINT64_C(0x8000000000000002);
+    CHECK(MtkSpmBatteryTripRead(&Trip) == MaliUnsupported);
+    EfiResult = 0;
+    CHECK(MtkSpmBatteryTripProgram(NULL, 0, 5) == MaliInvalid);
+    CHECK(MtkSpmBatteryTripProgram(&Token, MTK_BATTERY_TRIP_MAX_MAH_TENTH + 1U, 0) == MaliInvalid);
+    CHECK(MtkSpmBatteryTripProgram(&Token, 0, 0) == MaliInvalid);
+    ExpectedCommand = MtkPmicBatteryTripProgram;
+    ExpectedTrip = (MTK_PMIC_BATTERY_TRIP){.Program={0, 900, 1800, 0}};
+    ReplyTrip = (MTK_PMIC_BATTERY_TRIP){.Program={27, 900, 1800, 0}};
+    CHECK(MtkSpmBatteryTripProgram(&Token, 900, 1800) == MaliOk && Token == 27);
+
+    ExpectedCommand = MtkPmicBatteryTripService;
+    ExpectedTrip = (MTK_PMIC_BATTERY_TRIP){0};
+    ReplyTrip = (MTK_PMIC_BATTERY_TRIP){.Event={27, 55, MTK_BATTERY_TRIP_LOW, PMIC_PSC_PENDING}};
+    CHECK(MtkSpmBatteryTripService(&Trip) == MaliOk && Trip.Event.Generation == 55 &&
+          Trip.Event.Token == 27 && Trip.Event.Causes == MTK_BATTERY_TRIP_LOW);
+    ReplyTrip.Event.Causes = 4;
+    CHECK(MtkSpmBatteryTripService(&Trip) == MaliFault && Trip.Event.Causes == MTK_BATTERY_TRIP_LOW);
+    ReplyTrip = (MTK_PMIC_BATTERY_TRIP){.Event={27, 55, MTK_BATTERY_TRIP_LOW, UINT32_MAX}};
+    CHECK(MtkSpmBatteryTripService(&Trip) == MaliFault && Trip.Event.Summary == PMIC_PSC_PENDING);
+
+    ExpectedCommand = MtkPmicBatteryTripAcknowledge;
+    ExpectedTrip = (MTK_PMIC_BATTERY_TRIP){.Event={27, 55, 0, 0}};
+    ReplyTrip = (MTK_PMIC_BATTERY_TRIP){0};
+    EfiResult = UINT64_C(0x800000000000000E);
+    CHECK(MtkSpmBatteryTripAcknowledge(27, 55) == MaliInvalid);
+    EfiResult = 0;
+    CHECK(MtkSpmBatteryTripAcknowledge(27, 55) == MaliOk);
+    CHECK(MtkSpmBatteryTripAcknowledge(27, 0) == MaliInvalid);
+    ExpectedCommand = MtkPmicBatteryTripRelease;
+    ExpectedTrip = (MTK_PMIC_BATTERY_TRIP){.Program={.Token=27}};
+    CHECK(MtkSpmBatteryTripRelease(27) == MaliOk);
+    printf("Windows RTC and battery trip PRM: %u checks passed (typed frames, errors and retained events)\n", Checks);
     return 0;
 }

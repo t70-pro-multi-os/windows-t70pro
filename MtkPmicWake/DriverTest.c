@@ -8,6 +8,16 @@ static NTSTATUS TestLinks(const GUID *,PDEVICE_OBJECT,ULONG,PWSTR *);
 static void TestFree(PVOID);
 static void TestUnicode(PUNICODE_STRING,PCWSTR);
 static NTSTATUS TestDelay(KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
+static NTSTATUS TestRegisterNotify(IO_NOTIFICATION_EVENT_CATEGORY,ULONG,PVOID,PDRIVER_OBJECT,
+    PDRIVER_NOTIFICATION_CALLBACK_ROUTINE,PVOID,PVOID *);
+static NTSTATUS TestUnregisterNotify(PVOID);
+static SIZE_T TestCompareMemory(const VOID *,const VOID *,SIZE_T);
+#undef IoRegisterPlugPlayNotification
+#undef IoUnregisterPlugPlayNotificationEx
+#undef RtlCompareMemory
+#define IoRegisterPlugPlayNotification TestRegisterNotify
+#define IoUnregisterPlugPlayNotificationEx TestUnregisterNotify
+#define RtlCompareMemory TestCompareMemory
 #undef IoGetDeviceInterfaces
 #undef ExFreePool
 #undef RtlInitUnicodeString
@@ -29,6 +39,9 @@ static NTSTATUS TestDelay(KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
 #define GATE ((WDFIOTARGET)0x25)
 #define KEYS ((WDFIOTARGET)0x26)
 #define PDO ((WDFIOTARGET)0x27)
+#define BAT ((WDFIOTARGET)0x28)
+#define DRIVER_OBJECT ((PDRIVER_OBJECT)0x2A)
+#define REGISTRATION ((PVOID)0x2B)
 #define ROUTE ((uint32_t)(MTK_RTC_ROUTE_TOKEN|123U))
 #define CHECK(C) do { ++MtkPmicWakeAssertionCount; if (!(C) && !Failure) Failure=__LINE__; } while (0)
 
@@ -54,6 +67,11 @@ static uint16_t Keys;
 static BOOLEAN Locked,TimerQueued,LineAsserted,MultipleGate,NoKey,KeyBusy,MaskHeld;
 static BOOLEAN MalformedNotify;
 static MALI_RESULT ReadResult;
+static BOOLEAN BatterySupported,BatteryAvailable,BatteryEnabled,BatteryIrq;
+static unsigned BatteryReadies,BatteryCloses,BatterySignals,BatteryAcks,BatteryAckBusy;
+static uint32_t BatteryGeneration;
+static PDRIVER_NOTIFICATION_CALLBACK_ROUTINE BatteryPnp;
+static PVOID BatteryPnpContext;
 
 static NTSTATUS TestLinks(const GUID *Guid,PDEVICE_OBJECT Pdo,ULONG Flags,PWSTR *Links)
 {
@@ -62,14 +80,46 @@ static NTSTATUS TestLinks(const GUID *Guid,PDEVICE_OBJECT Pdo,ULONG Flags,PWSTR 
   static WCHAR TwoGates[]={L'G',0,L'g',0,0};
   static WCHAR KeyLinks[]={L'K',0,0};
   static WCHAR NoKeys[]={0};
+  static WCHAR BatteryLinks[]={L'B',0,0};
   CHECK(!Pdo && !Flags);
   if (Guid->Data1==GUID_DEVINTERFACE_MTK_PMIC_IRQ_GATE.Data1)
     *Links=MultipleGate?TwoGates:GateLinks;
+  else if (Guid->Data1==GUID_DEVINTERFACE_MTK_BATTERY_PMIC_TRIP.Data1)
+    *Links=BatteryAvailable?BatteryLinks:NoKeys;
   else {
     CHECK(Guid->Data1==KeyDevice.Data1);
     *Links=NoKey?NoKeys:KeyLinks;
   }
   return STATUS_SUCCESS;
+}
+
+static NTSTATUS TestRegisterNotify(IO_NOTIFICATION_EVENT_CATEGORY Category,ULONG Flags,PVOID Data,
+    PDRIVER_OBJECT DriverObject,PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Callback,
+    PVOID CallbackContext,PVOID *Entry)
+{
+  CHECK(Category==EventCategoryDeviceInterfaceChange &&
+      Flags==PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES &&
+      Data==(PVOID)&GUID_DEVINTERFACE_MTK_BATTERY_PMIC_TRIP && DriverObject==DRIVER_OBJECT &&
+      Callback && CallbackContext==&Device && !BatteryPnp && !Locked);
+  BatteryPnp=Callback;
+  BatteryPnpContext=CallbackContext;
+  *Entry=REGISTRATION;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS TestUnregisterNotify(PVOID Entry)
+{
+  CHECK(Entry==REGISTRATION && BatteryPnp && !Locked && !Device.WorkerEnabled);
+  BatteryPnp=NULL;
+  return STATUS_SUCCESS;
+}
+
+static SIZE_T TestCompareMemory(const VOID *Left,const VOID *Right,SIZE_T Length)
+{
+  const UCHAR *A=Left,*B=Right;
+  SIZE_T Equal=0;
+  for (; Equal<Length && A[Equal]==B[Equal]; ++Equal) {}
+  return Equal;
 }
 
 static void TestFree(PVOID Buffer) { CHECK(Buffer!=NULL); }
@@ -155,9 +205,56 @@ static NTSTATUS NTAPI DrainKey(PVOID Context)
   return STATUS_SUCCESS;
 }
 
+MALI_RESULT MtkSpmBatteryTripRead(MTK_PMIC_BATTERY_TRIP *Trip)
+{
+  CHECK(!Locked);
+  if (!BatterySupported) return MaliUnsupported;
+  *Trip=(MTK_PMIC_BATTERY_TRIP){0};
+  return MaliOk;
+}
+
+MALI_RESULT MtkSpmBatteryTripService(MTK_PMIC_BATTERY_TRIP *Trip)
+{
+  CHECK(Locked && BatterySupported);
+  if (BatteryIrq) {
+    Root&=~PMIC_BM_PENDING;
+    BatteryIrq=FALSE;
+    BatteryGeneration=77;
+  }
+  *Trip=(MTK_PMIC_BATTERY_TRIP){.Event={.Token=12,.Generation=BatteryGeneration,
+    .Causes=BatteryGeneration?MTK_BATTERY_TRIP_LOW:0,.Summary=Root}};
+  return MaliOk;
+}
+
+MALI_RESULT MtkSpmBatteryTripAcknowledge(uint32_t Token,uint32_t Generation)
+{
+  CHECK(Locked && Token==12 && Generation==77 && BatteryGeneration==Generation &&
+        !BatteryIrq && BatterySignals==1);
+  ++BatteryAcks;
+  if (BatteryAckBusy) { --BatteryAckBusy; return MaliBusy; }
+  BatteryGeneration=0;
+  return MaliOk;
+}
+
+static NTSTATUS NTAPI EnableBattery(PVOID Context,BOOLEAN Ready)
+{
+  CHECK(Context==(PVOID)BAT && !Locked && BatteryEnabled!=Ready);
+  BatteryEnabled=Ready;
+  if (Ready) ++BatteryReadies;
+  else ++BatteryCloses;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI SignalBattery(PVOID Context,ULONG Causes)
+{
+  CHECK(Context==(PVOID)BAT && !Locked && BatteryEnabled && Causes==MTK_BATTERY_TRIP_LOW);
+  ++BatterySignals;
+  return STATUS_SUCCESS;
+}
+
 static void DropReference(PVOID Context)
 {
-  CHECK((Context==(PVOID)GATE || Context==(PVOID)KEYS) && References && !Locked);
+  CHECK((Context==(PVOID)GATE || Context==(PVOID)KEYS || Context==(PVOID)BAT) && References && !Locked);
   --References;
 }
 
@@ -292,12 +389,27 @@ static WDFDEVICE InterruptDevice(PWDF_DRIVER_GLOBALS G,WDFINTERRUPT Handle)
   return DEV;
 }
 
+static WDFDRIVER TestDeviceDriver(PWDF_DRIVER_GLOBALS G,WDFDEVICE WdfDevice)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(WdfDevice==DEV);
+  return DRIVER;
+}
+
+static PDRIVER_OBJECT TestDriverObject(PWDF_DRIVER_GLOBALS G,WDFDRIVER WdfDriver)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(WdfDriver==DRIVER);
+  return DRIVER_OBJECT;
+}
+
 static NTSTATUS CreateTarget(PWDF_DRIVER_GLOBALS G,WDFDEVICE WdfDevice,
     PWDF_OBJECT_ATTRIBUTES Attr,WDFIOTARGET *Out)
 {
   UNREFERENCED_PARAMETER(G);
-  CHECK(WdfDevice==DEV && !Attr && TargetCalls<2);
-  *Out=TargetCalls++?KEYS:GATE;
+  CHECK(WdfDevice==DEV && !Attr && TargetCalls<=2);
+  *Out=TargetCalls==0?GATE:(TargetCalls==1?KEYS:BAT);
+  ++TargetCalls;
   return STATUS_SUCCESS;
 }
 
@@ -306,7 +418,8 @@ static NTSTATUS OpenTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T,PWDF_IO_TARGET_OP
   UNREFERENCED_PARAMETER(G);
   CHECK(Params->Type==WdfIoTargetOpenByName && Params->TargetDeviceName.Length==sizeof(WCHAR));
   CHECK((T==GATE && Params->TargetDeviceName.Buffer[0]==L'G') ||
-        (T==KEYS && Params->TargetDeviceName.Buffer[0]==L'K'));
+        (T==KEYS && Params->TargetDeviceName.Buffer[0]==L'K') ||
+        (T==BAT && Params->TargetDeviceName.Buffer[0]==L'B'));
   ++OpenCalls;
   return STATUS_SUCCESS;
 }
@@ -316,7 +429,7 @@ static NTSTATUS QueryTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T,const GUID *Quer
 {
   static const GUID KeyQuery=GUID_MTK_BUTTONS_POWER_KEY_QUERY_V1;
   UNREFERENCED_PARAMETER(G);
-  CHECK(!Data && Version==1 && (T==GATE || T==KEYS));
+  CHECK(!Data && Version==1 && (T==GATE || T==KEYS || T==BAT));
   Header->Size=Size;
   Header->Version=Version;
   Header->Context=(PVOID)T;
@@ -326,6 +439,11 @@ static NTSTATUS QueryTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T,const GUID *Quer
     CHECK(Query->Data1==GUID_MTK_PMIC_IRQ_GATE_INTERFACE_V1.Data1 && Size==sizeof(*Interface));
     Interface->Acquire=HoldGate;
     Interface->Release=UnholdGate;
+  } else if (T==BAT) {
+    MTK_BATTERY_PMIC_TRIP_INTERFACE *Interface=(MTK_BATTERY_PMIC_TRIP_INTERFACE *)Header;
+    CHECK(Query->Data1==GUID_MTK_BATTERY_PMIC_TRIP_INTERFACE_V1.Data1 && Size==sizeof(*Interface));
+    Interface->SetReady=EnableBattery;
+    Interface->NotifyTrip=SignalBattery;
   } else {
     MTK_BUTTONS_POWER_KEY_INTERFACE *Interface=(MTK_BUTTONS_POWER_KEY_INTERFACE *)Header;
     CHECK(Query->Data1==KeyQuery.Data1 && Size==sizeof(*Interface));
@@ -338,14 +456,14 @@ static NTSTATUS QueryTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T,const GUID *Quer
 static void CloseTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T)
 {
   UNREFERENCED_PARAMETER(G);
-  CHECK(T==GATE || T==KEYS);
+  CHECK(T==GATE || T==KEYS || T==BAT);
   ++CloseCalls;
 }
 
 static void DeleteObject(PWDF_DRIVER_GLOBALS G,WDFOBJECT T)
 {
   UNREFERENCED_PARAMETER(G);
-  CHECK(T==(WDFOBJECT)GATE || T==(WDFOBJECT)KEYS);
+  CHECK(T==(WDFOBJECT)GATE || T==(WDFOBJECT)KEYS || T==(WDFOBJECT)BAT);
   ++Deletes;
 }
 
@@ -406,6 +524,8 @@ static void SetupFunctions(void)
   Functions[WdfIoTargetCloseTableIndex]=(WDFFUNC)CloseTarget;
   Functions[WdfObjectDeleteTableIndex]=(WDFFUNC)DeleteObject;
   Functions[WdfDeviceGetIoTargetTableIndex]=(WDFFUNC)LocalTarget;
+  Functions[WdfDeviceGetDriverTableIndex]=(WDFFUNC)TestDeviceDriver;
+  Functions[WdfDriverWdmGetDriverObjectTableIndex]=(WDFFUNC)TestDriverObject;
   Functions[WdfIoTargetSendIoctlSynchronouslyTableIndex]=(WDFFUNC)Notify;
 }
 
@@ -532,5 +652,42 @@ int TestMain(void)
   CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS && ReleaseCalls==2 &&
         DelayCalls==2 && !Device.RouteToken && !Device.Interrupt && !References);
   CHECK(OpenCalls==3 && CloseCalls==3 && Deletes==3 && TimerStops==4 && !Locked);
+
+  TargetCalls=0;
+  BatterySupported=TRUE;
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_SUCCESS);
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Locked=TRUE;
+  CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS);
+  Locked=FALSE;
+  CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  RunTimer();
+  CHECK(!BatteryEnabled && !BatterySignals && TargetCalls==2);
+
+  /* A later BAT0 start attaches without restarting or masking the other
+     users. A lost firmware acknowledgement does not submit the trip twice. */
+  BatteryAvailable=TRUE;
+  DEVICE_INTERFACE_CHANGE_NOTIFICATION Arrival={0};
+  Arrival.Event.Data1=0xcb3a4004;
+  CHECK(BatteryPnp(&Arrival,BatteryPnpContext)==STATUS_SUCCESS && TimerQueued);
+  RunTimer();
+  CHECK(BatteryEnabled && BatteryReadies==1 && TargetCalls==3 && References==3);
+  Root=PMIC_PSC_PENDING|PMIC_BM_PENDING;
+  Keys=5;
+  BatteryIrq=TRUE;
+  BatteryAckBusy=1;
+  unsigned BeforeKeys=KeyCalls;
+  CHECK(RunIsr() && KeyCalls==BeforeKeys+1 && !Root && !BatteryIrq && !BatterySignals && !MaskHeld);
+  RunTimer();
+  CHECK(BatterySignals==1 && BatteryAcks==1 && BatteryGeneration==77 && TimerQueued);
+  RunTimer();
+  CHECK(BatterySignals==1 && BatteryAcks==2 && !BatteryGeneration && !TimerQueued);
+
+  CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Locked=TRUE;
+  CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS);
+  Locked=FALSE;
+  CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS &&
+        !BatteryEnabled && BatteryCloses==1 && !References && !BatteryPnp);
   return (int)Failure;
 }
