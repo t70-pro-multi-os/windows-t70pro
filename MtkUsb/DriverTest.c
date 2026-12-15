@@ -299,6 +299,9 @@ static ULONG UsbTestAddActive,UsbTestInterfaceCalls,UsbTestUcxCreates,UsbTestRoo
 static NTSTATUS UsbTestInterfaceStatus;
 /* The accessory interface as UsbAdd exposed it, and its client calls. */
 static MTK_TYPEC_ACCESSORY_INTERFACE UsbTestAccInterface;
+static MTK_TYPEC_DEVICE_PORT_INTERFACE UsbTestDevicePortInterface;
+static ULONG UsbTestDevicePortQueries;
+static NTSTATUS UsbTestDevicePortQueryStatus;
 static ULONG UsbTestAccQueries,UsbTestAccWaits,UsbTestAccCallbacks;
 static NTSTATUS UsbTestAccQueryStatus;
 static LONGLONG UsbTestAccWaitedTimeout;
@@ -344,6 +347,7 @@ static struct {
   UCHAR Pin48,Pin86,Mode48,Mode86;
   ULONG Partner,NowMs,VbusOffAt,DischargeMs;
   ULONG FailTcpc,FailCharger,FailPin,FailMotp,FailRx;
+  BOOLEAN DetachOnDpdmWrite;
   ULONG Transfers,ChargerWrites,PinWrites,MotpCalls;
   /* PD: transmissions (no partner answers them) and the last transmit buffer. */
   ULONG PdTransmits,PdHardResets;
@@ -743,6 +747,7 @@ static ULONGLONG UsbTestModelArmedUs(ULONG Index) {
 
 static VOID UsbTestInitController(VOID) {
   memset(&UsbTestController,0,sizeof(UsbTestController));
+  KeInitializeEvent(&UsbTestController.Charger.Gate,SynchronizationEvent,TRUE);
   memset(&UsbTestDevice,0,sizeof(UsbTestDevice));memset(&UsbTestHub,0,sizeof(UsbTestHub));
   memset(&UsbTestEndpoint,0,sizeof(UsbTestEndpoint));memset(&UsbTestUcxObject,0,sizeof(UsbTestUcxObject));
   memset(&UsbTestRootObject,0,sizeof(UsbTestRootObject));memset(&UsbTestWorkObject,0,sizeof(UsbTestWorkObject));
@@ -756,6 +761,8 @@ static VOID UsbTestInitController(VOID) {
   UsbTestInterfaceStatus=STATUS_SUCCESS;
   UsbTestAccQueries=UsbTestAccWaits=UsbTestAccCallbacks=UsbTestAccCallbackUs=0;
   UsbTestAccQueryStatus=STATUS_SUCCESS;UsbTestAccWaitedTimeout=0;
+  UsbTestDevicePortQueryStatus=STATUS_SUCCESS;UsbTestDevicePortQueries=0;
+  memset(&UsbTestDevicePortInterface,0,sizeof(UsbTestDevicePortInterface));
   memset(&UsbTestAccInterface,0,sizeof(UsbTestAccInterface));memset(&UsbTestAccSeen,0,sizeof(UsbTestAccSeen));UsbTestIoctlCalls=0;UsbTestIoctlHandled=FALSE;
   UsbTestDeviceCreates=UsbTestDeviceCallbacks=0;UsbTestDeviceCreateStatus=STATUS_SUCCESS;
   memset(&UsbTestPowerCallbacks,0,sizeof(UsbTestPowerCallbacks));
@@ -1759,7 +1766,13 @@ static NTSTATUS UsbTestBoardI2c(ULONG Device,PWDF_MEMORY_DESCRIPTOR Input,ULONG_
     CHECK(Register==0x00 || Register==0x03 || Register==0x0a ||
           (UsbTestCharger.Real && UsbTestChgLocked && (Register==1 || Register==2 ||
            (Register>=4 && Register<=8) || Register==0x0d)));
-    if(Register==1) CHECK(Out[1]==(UsbTestBoard.Sc[1]&3U));
+    if(Register==1) {
+      CHECK(Out[1]==(UsbTestBoard.Sc[1]&3U));
+      if(UsbTestBoard.DetachOnDpdmWrite) {
+        UsbTestBoard.DetachOnDpdmWrite=FALSE;
+        UsbTestBoard.Partner=BoardNone;
+      }
+    }
     if(Register==0x03 && (Out[1]&0x20) && !(UsbTestBoard.Sc[3]&0x20)) {
       UsbTestTcStageAtBoost=0;(void)UsbTestDiskValue(L"TcStage",&UsbTestTcStageAtBoost);
     }
@@ -2342,6 +2355,10 @@ static NTSTATUS UsbTestCreateInterface(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE Dev
     CHECK(UsbTestAccQueries==1&&!memcmp(Guid,&GUID_DEVINTERFACE_MTK_TYPEC_ACCESSORY,sizeof(*Guid)));
     UsbTestInterfaceCalls++;return UsbTestInterfaceStatus;
   }
+  if(!memcmp(Guid,&GUID_DEVINTERFACE_MTK_TYPEC_DEVICE_PORT,sizeof(*Guid))) {
+    CHECK(UsbTestInterfaceCalls==1&&UsbTestDevicePortQueries==1);
+    UsbTestInterfaceCalls++;return UsbTestInterfaceStatus;
+  }
   CHECK(Guid->Data1==0x3abf6f2d&&Guid->Data2==0x71c4&&Guid->Data3==0x462a);
   for(I=0;I<8;I++)CHECK(Guid->Data4[I]==Tail[I]);
   UsbTestInterfaceCalls++;return UsbTestInterfaceStatus;
@@ -2364,6 +2381,14 @@ static NTSTATUS UsbTestAddQueryInterface(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE D
     CHECK(UsbTestCooling.InterfaceReference && UsbTestCooling.InterfaceDereference &&
           !UsbTestCooling.ActiveCooling && UsbTestCooling.PassiveCooling);
     return STATUS_SUCCESS;
+  }
+  if(!memcmp(Config->InterfaceType,&GUID_MTK_TYPEC_DEVICE_PORT_INTERFACE,sizeof(GUID))) {
+    const MTK_TYPEC_DEVICE_PORT_INTERFACE *P=(const MTK_TYPEC_DEVICE_PORT_INTERFACE *)Config->Interface;
+    CHECK(P->Header.Size==sizeof(*P)&&P->Header.Version==MTK_TYPEC_DEVICE_PORT_INTERFACE_VERSION&&
+          P->Header.Context==&UsbTestController&&P->Header.InterfaceReference&&P->Header.InterfaceDereference);
+    CHECK(P->Query&&P->Confirm);
+    UsbTestDevicePortInterface=*P;UsbTestDevicePortQueries++;
+    return UsbTestDevicePortQueryStatus;
   }
   CHECK(!memcmp(Config->InterfaceType,&GUID_MTK_TYPEC_ACCESSORY_INTERFACE,sizeof(GUID)));
   I=(MTK_TYPEC_ACCESSORY_INTERFACE *)Config->Interface;
@@ -5106,7 +5131,10 @@ static VOID UsbTestAddAndInterface(VOID) {
   NTSTATUS Status;ULONG Fail;
   UsbTestInitController();memset(&UsbTestController,0,sizeof(UsbTestController));UsbTestAddActive=1;
   Status=UsbAdd(NULL,(PWDFDEVICE_INIT)(ULONG_PTR)0x400);
-  CHECK(Status==STATUS_SUCCESS&&UsbTestInterfaceCalls==2&&UsbTestQueueCreates==3&&UsbTestAccQueries==1);
+  CHECK(Status==STATUS_SUCCESS&&UsbTestInterfaceCalls==3&&UsbTestQueueCreates==3&&UsbTestAccQueries==1&&
+        UsbTestDevicePortQueries==1);
+  MTK_TYPEC_DEVICE_PORT_STATE Port={sizeof(Port)};
+  CHECK(UsbTestDevicePortInterface.Query(UsbTestDevicePortInterface.Header.Context,&Port)==STATUS_DEVICE_NOT_READY);
   CHECK(UsbTestPowerCallbacks.EvtDevicePrepareHardware==UsbPrepare&&UsbTestPowerCallbacks.EvtDeviceReleaseHardware==UsbRelease);
   CHECK(UsbTestPowerCallbacks.EvtDeviceD0Entry==UsbD0Entry&&UsbTestPowerCallbacks.EvtDeviceD0Exit==UsbD0Exit);
   CHECK(UsbTestPowerCallbacks.EvtDeviceD0EntryPostInterruptsEnabled==UsbD0PostInterruptsEnabled &&
@@ -5118,6 +5146,10 @@ static VOID UsbTestAddAndInterface(VOID) {
   UsbTestAccQueryStatus=STATUS_INSUFFICIENT_RESOURCES;
   CHECK(UsbAdd(NULL,(PWDFDEVICE_INIT)(ULONG_PTR)0x400)==STATUS_INSUFFICIENT_RESOURCES&&
         UsbTestAccQueries==1&&UsbTestInterfaceCalls==0);
+  UsbTestInitController();memset(&UsbTestController,0,sizeof(UsbTestController));UsbTestAddActive=1;
+  UsbTestDevicePortQueryStatus=STATUS_INSUFFICIENT_RESOURCES;
+  CHECK(UsbAdd(NULL,(PWDFDEVICE_INIT)(ULONG_PTR)0x400)==STATUS_SUCCESS&&UsbTestDevicePortQueries==1&&
+        UsbTestInterfaceCalls==2);
   for(Fail=1;Fail<=3;Fail++) {
     UsbTestInitController();memset(&UsbTestController,0,sizeof(UsbTestController));UsbTestAddActive=1;UsbTestQueueCreateFailAt=Fail;
     CHECK(UsbAdd(NULL,(PWDFDEVICE_INIT)(ULONG_PTR)0x400)==STATUS_INSUFFICIENT_RESOURCES);
@@ -6166,6 +6198,79 @@ static VOID UsbTestChargerOwner(VOID) {
   CHECK(UsbTestCharger.Binds==UsbTestCharger.Unbinds);
   UsbTestBoard.Active=FALSE;
 }
+static VOID UsbTestFunctionPort(USB_CONTROLLER *D,MTK_BATTERY_CHARGER *B) {
+  MTK_TYPEC_DEVICE_PORT_STATE Offer={sizeof(Offer)}, Stale;
+  USB_PD *Pd=&D->Tc.Pd;
+  USB_PD_STATE SavedState=Pd->State;
+  ULONG Source=Pd->SourcePdos[0], Before=UsbTestBoard.ChargerWrites;
+  UCHAR SavedStatus=UsbTestBoard.Sc[0x0b], ContractValid=Pd->Contract.Valid;
+  CHECK(SavedState==UsbPdSnkReady && ContractValid && Pd->SourceCount);
+  Offer.Size=0;
+  CHECK(UsbDevicePortQuery(D,&Offer)==STATUS_INVALID_PARAMETER);
+  Offer.Size=sizeof(Offer);
+  CHECK(UsbDevicePortQuery(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  Pd->SourcePdos[0]|=USB_PD_SOURCE_USB_COMMUNICATIONS_CAPABLE;
+  UsbTestBoard.Sc[0x0b]=0x74; /* DCP classification cannot release the lines. */
+  CHECK(UsbDevicePortQuery(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Sc[0x0b]=0x34;
+  CHECK(UsbDevicePortQuery(D,&Offer)==STATUS_SUCCESS &&
+        Offer.Partner==MtkTypecDevicePartnerPd && Offer.Orientation==1 && Offer.Attachment!=0);
+  CHECK(UsbTestBoard.ChargerWrites==Before);
+  Stale=Offer;Stale.Attachment++;
+  CHECK(UsbDevicePortConfirm(D,&Stale)==STATUS_DEVICE_NOT_READY);
+  Pd->DataRole=USB_PD_ROLE_DFP;
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  Pd->DataRole=USB_PD_ROLE_UFP;
+  Pd->Reply=UsbPdReplyDrSwap;
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  Pd->Reply=UsbPdReplyNone;
+  ++Pd->HardResetsReceived;
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  --Pd->HardResetsReceived;
+  UsbTestBoard.FailTcpc=1;
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  CHECK(!UsbTestBoard.FailTcpc && !D->TcTargets[USB_TC_TCPC]);
+  UsbTestTcTick(D);
+  CHECK(D->TcTargets[USB_TC_TCPC]);
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  CHECK(UsbDevicePortQuery(D,&Offer)==STATUS_SUCCESS);
+  UsbTestBoard.Pin86=1;
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Pin86=0;
+  UsbTestBoard.Sc[2]|=0x02; /* No data release while a forced detection runs. */
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Sc[2]&=~0x02;
+  CHECK(UsbTestBoard.ChargerWrites==Before);
+
+  UsbTestBoard.Sc[1]=0xfd;
+  UsbTestBoard.Sc[2]|=0x89;
+  UsbTestBoard.Sc[3]|=0x80;
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_SUCCESS);
+  CHECK(UsbTestBoard.Sc[1]==1 && !(UsbTestBoard.Sc[2]&0x8b) && !(UsbTestBoard.Sc[3]&0xa0) &&
+        B->Input.Kind==MtkChargerInputPdFixed && B->Input.VoltageMv==9000);
+  CHECK((B->Input.Flags&MTK_CHARGER_INPUT_CONFIRM_DATA_LINES) &&
+        !(D->Charger.Last.Flags&MTK_CHARGER_INPUT_CONFIRM_DATA_LINES));
+  CHECK(UsbTestBoard.ChargerWrites==Before+3);
+
+  Pd->State=UsbPdSnkDisabled;Pd->Contract.Valid=0;
+  CHECK(UsbDevicePortQuery(D,&Offer)==STATUS_SUCCESS && Offer.Partner==MtkTypecDevicePartnerSdp);
+  UsbTestBoard.Sc[0x0b]=0x54;
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  CHECK(UsbDevicePortQuery(D,&Offer)==STATUS_SUCCESS && Offer.Partner==MtkTypecDevicePartnerCdp);
+  UsbTestBoard.Sc[0x0b]=0x04;
+  CHECK(UsbDevicePortQuery(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  Pd->State=SavedState;Pd->Contract.Valid=ContractValid;
+  UsbTestBoard.Sc[0x0b]=0x34;
+  CHECK(UsbDevicePortQuery(D,&Offer)==STATUS_SUCCESS);
+  UsbTestBoard.Sc[1]=0xfd;
+  UsbTestBoard.DetachOnDpdmWrite=TRUE;
+  CHECK(UsbDevicePortConfirm(D,&Offer)==STATUS_DEVICE_NOT_READY);
+  CHECK(!UsbTestBoard.DetachOnDpdmWrite && UsbTestBoard.Partner==BoardNone);
+  /* Restore the fixture for the existing power tests. */
+  UsbTestBoard.Partner=BoardCharger1;
+  Pd->SourcePdos[0]=Source;
+  UsbTestBoard.Sc[0x0b]=SavedStatus;
+}
 static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
   USB_CONTROLLER *D=&UsbTestController;
   MTK_BATTERY_CHARGER *B=&UsbTestBat;
@@ -6327,7 +6432,8 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
   UsbTestBoard.Sc[0x11]=0xc0;
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(B->Core.Target.InputMa==2000 && B->Core.Target.VindpmMv==7800);
-  MTK_CHARGER_INPUT Contract=B->Input;
+  UsbTestFunctionPort(D,B);
+  MTK_CHARGER_INPUT Contract=D->Charger.Last;
   MTK_CHARGER_INPUT Confirm=Contract;
   CHECK(D->Charger.Supply.Sink.Features&MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES);
   Confirm.Sequence++;
