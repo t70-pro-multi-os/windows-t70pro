@@ -131,6 +131,44 @@ def hardware_ids(inf):
     return ids
 
 
+def check_sd_boot_gpio(src, packages):
+    """Reject an SD boot kit that would promote MtkGpio before GPIOClx0101."""
+    if not {"MtkSd", "MtkGpio"} <= packages.keys():
+        return
+
+    sections = inf_sections(src / "MtkGpio" / packages["MtkGpio"])
+    strings = {}
+    for line in sections.get("strings", []):
+        key, _, value = line.partition("=")
+        strings[f"%{key.strip().casefold()}%"] = value.strip().strip('"')
+
+    def resolve(value):
+        value = value.strip().strip('"')
+        return strings.get(value.casefold(), value)
+
+    for name, entries in sections.items():
+        if not name.endswith(".services"):
+            continue
+        for entry in entries:
+            directive, _, value = entry.partition("=")
+            fields = [resolve(field).casefold() for field in value.split(",", 3)]
+            if directive.strip().casefold() != "addservice" or len(fields) < 3 or fields[0] != "mtkgpio":
+                continue
+            settings = {}
+            for line in sections.get(fields[2], []):
+                key, _, value = line.partition("=")
+                settings[key.strip().casefold()] = resolve(value)
+            start_type = settings.get("starttype", "3")
+            boot_flags = settings.get("bootflags", "0")
+            try:
+                start_type = int(start_type, 16 if start_type.lower().startswith("0x") else 10)
+                boot_flags = int(boot_flags, 16 if boot_flags.lower().startswith("0x") else 10)
+            except ValueError:
+                die("Could not read the MtkGpio INF boot settings for an SD boot kit")
+            if start_type == 0 or boot_flags & 0x08:
+                die("MtkGpio cannot boot-start on SD because inbox GPIOClx0101 is demand-start")
+
+
 def winpe_packages(src, packages, *, require_battery=True):
     """The WINPE packages, each preceded by the extension packages for its
     devices, for the Setup image's driver store."""
@@ -544,6 +582,7 @@ def main():
         features = set()
         boot, tables, ids = paired_firmware(a.boot_b, gpu_accelerated=a.gpu_accelerated, features=features)
         require_battery = 'HANA67AE' in ids
+    check_sd_boot_gpio(src, packages)
     order = winpe_packages(src, packages, require_battery=require_battery)
     required = order.copy()
     if a.boot_b:

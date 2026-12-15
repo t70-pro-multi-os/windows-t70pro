@@ -302,6 +302,25 @@ with tempfile.TemporaryDirectory() as tmp:
             pass
     pkg('MtkBattery', ['ACPI\\HANA67AE'])
     packages['MtkBattery'] = 'MtkBattery.inf'
+    gpio_inf = src / "MtkGpio" / packages["MtkGpio"]
+    original_gpio = gpio_inf.read_text(encoding="utf-16")
+    without_sd = {name: inf for name, inf in packages.items() if name != "MtkSd"}
+    for start, flags, acceptable in (("3", "0x80", True), ("3", "0x88", False),
+                                     ("3", "0136", False), ("0", "0x80", False),
+                                     ("%Demand%", "%WinPE%", True), ("%Demand%", "%SdAndWinPE%", False)):
+        gpio_inf.write_text(
+            original_gpio + "\n[Install.NT.Services]\nAddService=%GpioName%,0x2,%GpioSection%\n"
+            f"[GpioService]\nStartType={start}\nBootFlags={flags}\n"
+            "[Strings]\nGpioName=MtkGpio\nGpioSection=GpioService\n"
+            "Demand=3\nWinPE=0x80\nSdAndWinPE=0x88\n", encoding="utf-16")
+        try:
+            make_kit.check_sd_boot_gpio(src, packages)
+        except SystemExit as error:
+            assert not acceptable and "GPIOClx0101 is demand-start" in str(error), error
+        else:
+            assert acceptable, (start, flags)
+        make_kit.check_sd_boot_gpio(src, without_sd)
+    gpio_inf.write_text(original_gpio, encoding="utf-16")
     charger_order = make_kit.winpe_packages(src, packages)
     assert charger_order == [
         'MtkGpio', 'MtkI2c', 'MtkBattery', 'MtkUsb', 'MtkUfsPower', 'MtkUfs', 'MtkSd', 'HimaxTouch',
