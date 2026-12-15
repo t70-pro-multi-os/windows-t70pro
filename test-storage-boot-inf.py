@@ -59,7 +59,7 @@ assert sd_service.get("bootflags") == "0x88"
 assert sd_service.get("loadordergroup") == "System Bus Extender"
 
 assert has_id(gpio, "HANA678A")
-assert section(gpio, "Version").get("driverver") == "12/12/2026,0.1.7.2"
+assert section(gpio, "Version").get("driverver") == "12/15/2026,0.1.7.3"
 gpio_service = section(gpio, "Service")
 assert gpio_service.get("servicetype") == "1"
 assert gpio_service.get("starttype") == "3"
