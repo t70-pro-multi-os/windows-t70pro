@@ -89,6 +89,20 @@ typedef struct {
   uint16_t Mem[5];  /* KP_MEM1..KP_MEM5 raw reads */
 } MTK_BUTTON_KPD_SAMPLE;
 
+/* T70 ACCDET uses the three-key DT table. The centre key is a media
+ * control, never a GPIO power or Windows button. */
+typedef enum {
+  MtkHeadsetNone, MtkHeadsetPlayPause, MtkHeadsetUp, MtkHeadsetDown
+} MTK_HEADSET_KEY;
+
+typedef struct {
+  uint8_t Attached;       /* confirmed audio accessory with a microphone */
+  uint8_t Ab;             /* 1 idle, 0 pressed */
+  uint8_t PendingDetach;  /* EINT bits 2/3 or port removal in progress */
+  uint8_t VoltageValid;
+  int32_t Millivolts;     /* calibrated value, not the raw ADC code */
+} MTK_HEADSET_SAMPLE;
+
 typedef struct {
   uint32_t Signature;
   uint8_t VolumeBaselineValid;
@@ -103,6 +117,10 @@ typedef struct {
   uint8_t Head;
   uint8_t Count;
   uint8_t Reserved;
+  uint8_t HeadsetArmed;
+  uint8_t HeadsetCandidate;
+  uint8_t HeadsetKey;
+  uint32_t HeadsetSinceMs;
   uint32_t VolumeWantedSinceMs[2];
   MTK_BUTTON_ACTION Queue[MTK_BUTTON_QUEUE_CAPACITY];
   /* Statistics, modulo 2^32. */
@@ -152,6 +170,12 @@ MTK_BUTTONS_CORE_STATUS MtkButtonsCoreSamplePower(
   uint8_t EventMask,
   uint8_t EventsTrusted,
   uint32_t NowMs);
+
+/* Single serialized caller, also on detach and input loss. Requires an
+ * idle baseline and a matching sample after the 10 ms plug-out guard.
+ * Inspect HeadsetKey for the media state. Only volume goes to msgpiowin32. */
+MTK_BUTTONS_CORE_STATUS MtkButtonsCoreSampleHeadset(
+  MTK_BUTTONS_CORE *Core, const MTK_HEADSET_SAMPLE *Sample, uint32_t NowMs);
 
 /* Apply the volume hold limit at NowMs (also done by SampleVolume). */
 void MtkButtonsCoreCheckHoldLimit(MTK_BUTTONS_CORE *Core, uint32_t NowMs);

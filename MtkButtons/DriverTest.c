@@ -711,8 +711,40 @@ static MALI_RESULT TestPmicAckKeyIrqSnapshot(const MTK_PMIC_KEY_IRQ_SNAPSHOT *Sn
   return MaliOk;
 }
 
+static MTK_HEADSET_KEYS_INTERFACE Headset;
+static NTSTATUS HeadsetQueryStatus;
+static unsigned HeadsetPublications, HeadsetRefs;
+static NTSTATUS TestHeadsetQuery(PWDF_DRIVER_GLOBALS G, WDFDEVICE Device, PWDF_QUERY_INTERFACE_CONFIG Q) {
+  static const GUID Guid = MTK_HEADSET_KEYS_QUERY_GUID;
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Device==TEST_DEVICE && Q && Q->Interface && Q->InterfaceType &&
+        Q->InterfaceType->Data1==Guid.Data1 && !Q->ImportInterface);
+  if (HeadsetQueryStatus != STATUS_SUCCESS) return HeadsetQueryStatus;
+  Headset = *(MTK_HEADSET_KEYS_INTERFACE *)Q->Interface;
+  CHECK(Headset.Header.Size==sizeof(Headset) && Headset.Header.Version==MTK_HEADSET_KEYS_VERSION);
+  CHECK(Headset.Header.Context==&mDevice && Headset.Begin && Headset.Report && Headset.End);
+  return STATUS_SUCCESS;
+}
+static NTSTATUS TestHeadsetPublish(PWDF_DRIVER_GLOBALS G, WDFDEVICE Device, CONST GUID *Id, PCUNICODE_STRING Name) {
+  static const GUID Guid = MTK_HEADSET_KEYS_DEVICE_GUID;
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Device==TEST_DEVICE && Id && Id->Data1==Guid.Data1 && !Name);
+  HeadsetPublications++;
+  return STATUS_SUCCESS;
+}
+static VOID TestHeadsetRef(PWDF_DRIVER_GLOBALS G, WDFOBJECT Obj, PVOID Tag, LONG Line, PCCH File) {
+  (void)G; (void)Tag; (void)Line; (void)File; CHECK(Obj==(WDFOBJECT)TEST_DEVICE); ++HeadsetRefs;
+}
+static VOID TestHeadsetDeref(PWDF_DRIVER_GLOBALS G, WDFOBJECT Obj, PVOID Tag, LONG Line, PCCH File) {
+  (void)G; (void)Tag; (void)Line; (void)File; CHECK(Obj==(WDFOBJECT)TEST_DEVICE && HeadsetRefs); --HeadsetRefs;
+}
+
 static void TestInstallWdfFunctions(void) {
   TestZeroMemory(mWdfTable, sizeof(mWdfTable));
+  mWdfTable[WdfDeviceAddQueryInterfaceTableIndex] = (WDFFUNC)TestHeadsetQuery;
+  mWdfTable[WdfDeviceCreateDeviceInterfaceTableIndex] = (WDFFUNC)TestHeadsetPublish;
+  mWdfTable[WdfObjectReferenceActualTableIndex] = (WDFFUNC)TestHeadsetRef;
+  mWdfTable[WdfObjectDereferenceActualTableIndex] = (WDFFUNC)TestHeadsetDeref;
   mWdfTable[WdfDriverCreateTableIndex] = (WDFFUNC)TestDriverCreate;
   mWdfTable[WdfDeviceInitSetPnpPowerEventCallbacksTableIndex] = (WDFFUNC)TestSetPnpCallbacks;
   mWdfTable[WdfDeviceCreateTableIndex] = (WDFFUNC)TestDeviceCreate;
@@ -1110,6 +1142,68 @@ static void TestVolumeKeysThroughDriver(void) {
   Run(100);
   CHECK(mWrites == 8);
   ExitD0();
+  Release();
+}
+
+/* Modeled ACCDET samples enter the same queue the real worker drains.
+ * No PMIC/USB headset input provider is assumed by this fixture. */
+static void TestHeadsetVolumeThroughDriver(void) {
+  MTK_HEADSET_SAMPLE S = {1, 1, 0, 1, 100};
+  Start(FALSE, MaliUnsupported);
+  PVOID C = Headset.Header.Context;
+  ULONGLONG Token=0, Next=0;
+  UCHAR Key=0;
+  CHECK(HeadsetPublications && Headset.Header.Context==&mDevice);
+  Headset.Header.InterfaceReference(C);
+  CHECK(HeadsetRefs==1);
+  mIrql=DISPATCH_LEVEL;
+  CHECK(Headset.Begin(C,&Token)==STATUS_INVALID_DEVICE_STATE);
+  mIrql=PASSIVE_LEVEL;
+  CHECK(Headset.Begin(C,&Token)==STATUS_SUCCESS && Token);
+  CHECK(Headset.Begin(C,&Next)==STATUS_DEVICE_BUSY && !Next);
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS && !Key);
+  S.Ab=0;
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS && !Key);
+  Run(20);
+  CHECK(!mWrites && Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS && Key==MtkHeadsetUp);
+  RunPendingWork();
+  CHECK(mWrites==1 && mInbox[MtkButtonVolumeUp]);
+  SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
+  Tick();
+  CHECK(Headset.End(C,Token)==STATUS_SUCCESS);
+  Tick();
+  CHECK(mWrites==1 && mInbox[MtkButtonVolumeUp]);
+  SetKeys(0);
+  Tick();
+  CHECK(mWrites==2 && !mInbox[MtkButtonVolumeUp]);
+  CHECK(Headset.Begin(C,&Next)==STATUS_SUCCESS && Next!=Token);
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_INVALID_PARAMETER);
+  S.Ab=1; S.Millivolts=220;
+  CHECK(Headset.Report(C,Next,&S,&Key)==STATUS_SUCCESS);
+  S.Ab=0;
+  CHECK(Headset.Report(C,Next,&S,&Key)==STATUS_SUCCESS);
+  Run(20);
+  CHECK(Headset.Report(C,Next,&S,&Key)==STATUS_SUCCESS && Key==MtkHeadsetDown);
+  RunPendingWork();
+  CHECK(mInbox[MtkButtonVolumeDown] && !mPowerReports);
+  ExitD0();
+  CHECK(!mInbox[MtkButtonVolumeDown] && !mDevice.Core.HeadsetKey && !mDevice.Core.HeadsetArmed);
+  CHECK(Headset.Report(C,Next,&S,&Key)==STATUS_DEVICE_NOT_READY);
+  CHECK(ButtonsD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(Headset.Report(C,Next,&S,&Key)==STATUS_INVALID_PARAMETER);
+  Headset.Header.InterfaceDereference(C);
+  CHECK(!HeadsetRefs);
+  ExitD0();
+  Release();
+  unsigned Prior=HeadsetPublications;
+  HeadsetQueryStatus=STATUS_NOT_SUPPORTED;
+  Start(FALSE,MaliUnsupported);
+  CHECK(HeadsetPublications==Prior);
+  SetKeys(MTK_BUTTON_STATE_VOLUME_UP); Tick();
+  CHECK(mInbox[MtkButtonVolumeUp]);
+  ExitD0();
+  HeadsetQueryStatus=STATUS_SUCCESS;
   Release();
 }
 
@@ -1801,6 +1895,7 @@ int TestMain(void) {
   TestResourceValidation();
   TestD0ProgramsKpdLikeStock();
   TestVolumeKeysThroughDriver();
+  TestHeadsetVolumeThroughDriver();
   TestPowerLevelOneWritePerPress();
   TestPowerSnapshotPaths();
   TestTargetLifecycle();

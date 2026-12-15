@@ -2,6 +2,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include "ButtonsCore.h"
+#include "HeadsetInterface.h"
 #include "ButtonsDiag.h"
 #include "../MtkSpm/PmicPrm.h"
 
@@ -113,6 +114,7 @@ typedef struct {
   MALI_RESULT LastLeaseResult;
   uint32_t LastOpenOutcome;
   uint64_t LeaseToken;
+  ULONGLONG HeadsetGeneration, HeadsetSession;
   MTK_PMIC_KEY_IRQ_SNAPSHOT Snapshot;
   MTK_BUTTONS_DIAG_RECORD Diag;
 } BUTTONS_DEVICE;
@@ -1126,6 +1128,7 @@ static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
   }
   D->EventsClean = FALSE;
   ButtonsCloseTarget(D);
+  D->HeadsetSession = 0;
   D->InD0 = FALSE;
 }
 
@@ -1175,6 +1178,80 @@ NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
   ButtonsDiagWrite(D, MtkButtonsDiagRelease, TRUE);
   WdfWaitLockRelease(D->Lock);
   return STATUS_SUCCESS;
+}
+
+static VOID HeadsetReference(PVOID Context) {
+  WdfObjectReference(((BUTTONS_DEVICE *)Context)->Device);
+}
+static VOID HeadsetDereference(PVOID Context) {
+  WdfObjectDereference(((BUTTONS_DEVICE *)Context)->Device);
+}
+
+static NTSTATUS NTAPI HeadsetBegin(PVOID Context, PULONGLONG Session) {
+  BUTTONS_DEVICE *D = Context;
+  NTSTATUS Status = STATUS_SUCCESS;
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if (!D || !Session) return STATUS_INVALID_PARAMETER;
+  WdfWaitLockAcquire(D->Lock, NULL);
+  if (!D->InD0 || !D->Active || !D->Core.VolumeBaselineValid) Status = STATUS_DEVICE_NOT_READY;
+  else if (D->HeadsetSession) Status = STATUS_DEVICE_BUSY;
+  else {
+    if (!++D->HeadsetGeneration) ++D->HeadsetGeneration;
+    *Session = D->HeadsetSession = D->HeadsetGeneration;
+  }
+  WdfWaitLockRelease(D->Lock);
+  return Status;
+}
+
+static NTSTATUS NTAPI HeadsetReport(PVOID Context, ULONGLONG Session,
+                                     const MTK_HEADSET_SAMPLE *Sample, PUCHAR Key) {
+  BUTTONS_DEVICE *D = Context;
+  NTSTATUS Status = STATUS_SUCCESS;
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if (!D || !Session || !Sample || !Key) return STATUS_INVALID_PARAMETER;
+  WdfWaitLockAcquire(D->Lock, NULL);
+  if (!D->InD0 || !D->Active) Status = STATUS_DEVICE_NOT_READY;
+  else if (D->HeadsetSession != Session) Status = STATUS_INVALID_PARAMETER;
+  else {
+    /* Apply queued matrix edges before combining the two sources. Only
+     * the existing worker performs the actual GPIO button writes. */
+    ButtonsDrainEdges(D);
+    if (MtkButtonsCoreSampleHeadset(&D->Core, Sample, ButtonsNowMs()) != MtkButtonsCoreSuccess)
+      Status = STATUS_DEVICE_NOT_READY;
+    else {
+      *Key = D->Core.HeadsetKey;
+      if (Sample->Attached != 1 || Sample->PendingDetach) D->HeadsetSession = 0;
+      if (D->Core.Count || D->Core.ResyncPending) ButtonsQueueWork(D);
+    }
+  }
+  WdfWaitLockRelease(D->Lock);
+  return Status;
+}
+
+static NTSTATUS NTAPI HeadsetEnd(PVOID Context, ULONGLONG Session) {
+  const MTK_HEADSET_SAMPLE Detached = {0};
+  UCHAR Key;
+  return HeadsetReport(Context, Session, &Detached, &Key);
+}
+
+static NTSTATUS HeadsetExpose(BUTTONS_DEVICE *D) {
+  static const GUID DeviceGuid = MTK_HEADSET_KEYS_DEVICE_GUID;
+  static const GUID QueryGuid = MTK_HEADSET_KEYS_QUERY_GUID;
+  MTK_HEADSET_KEYS_INTERFACE I = {0};
+  WDF_QUERY_INTERFACE_CONFIG Config;
+  NTSTATUS Status;
+  I.Header.Size = sizeof(I);
+  I.Header.Version = MTK_HEADSET_KEYS_VERSION;
+  I.Header.Context = D;
+  I.Header.InterfaceReference = HeadsetReference;
+  I.Header.InterfaceDereference = HeadsetDereference;
+  I.Begin = HeadsetBegin;
+  I.Report = HeadsetReport;
+  I.End = HeadsetEnd;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Config, (PINTERFACE)&I, &QueryGuid, NULL);
+  Status = WdfDeviceAddQueryInterface(D->Device, &Config);
+  if (!NT_SUCCESS(Status)) return Status;
+  return WdfDeviceCreateDeviceInterface(D->Device, &DeviceGuid, NULL);
 }
 
 NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
@@ -1232,6 +1309,8 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   Status = WdfTimerCreate(&TimerConfig, &Attributes, &D->Timer);
   if (!NT_SUCCESS(Status)) return Status;
 
+  /* The physical keypad remains usable without the optional provider. */
+  (void)HeadsetExpose(D);
   /* A record exists even if the device is never started. */
   WdfWaitLockAcquire(D->Lock, NULL);
   ButtonsDiagWrite(D, MtkButtonsDiagDeviceAdd, TRUE);

@@ -578,6 +578,7 @@ elif args.test_name=='MtkButtons':
               'inbox interface missing, several, open refused, write failure reopen and retry, age-out, query-remove cancel and complete',
               'interrupt coalescing, interrupt during PMIC read, storm disable with polling, hold limit and unreadable matrix',
               'D0 exit releases held keys with a short timeout and never fails; held keys ignored and undelivered releases resynchronized after D0 entry',
+              'simulated ACCDET volume samples merged with keypad presses, detach and D0 release',
               'PASSIVE-only MtkButtonsDiag record: reasons, flush limit, heartbeat intervals, event ring and registry failures',
               'kernel/WDF/MMIO/PMIC entry and inbox interface are mocks; no Windows load, OS suspend or physical wake']
 elif args.test_name=='MtkBattery':

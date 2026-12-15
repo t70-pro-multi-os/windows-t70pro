@@ -587,7 +587,78 @@ static void TestRandomSequencesStayConsistent(void) {
   CHECK(Inbox.PowerReports == Core.Delivered[MTK_BUTTON_KEY_POWER]);
 }
 
+static void TestHeadsetButtons(void) {
+  MTK_BUTTONS_CORE Core;
+  INBOX Inbox;
+  MTK_HEADSET_SAMPLE S = {1, 1, 0, 1, 0};
+  for (int32_t V = -1; V <= 600; ++V) {
+    uint8_t Key = V < 0 || V >= 400 ? MtkHeadsetNone : V < 80 ? MtkHeadsetPlayPause :
+                  V < 220 ? MtkHeadsetUp : MtkHeadsetDown;
+    Start(&Core, &Inbox, 0, 0);
+    S.Ab = 1; S.Millivolts = V;
+    CHECK(MtkButtonsCoreSampleHeadset(&Core, &S, 0) == MtkButtonsCoreSuccess);
+    S.Ab = 0;
+    MtkButtonsCoreSampleHeadset(&Core, &S, 1);
+    MtkButtonsCoreSampleHeadset(&Core, &S, 10);
+    CHECK(!Core.HeadsetKey && !Pump(&Core, &Inbox, 10));
+    MtkButtonsCoreSampleHeadset(&Core, &S, 11);
+    MtkButtonsCoreSampleHeadset(&Core, &S, 12);
+    CHECK(Core.HeadsetKey == Key);
+    CHECK(Pump(&Core, &Inbox, 12) == (Key == MtkHeadsetUp || Key == MtkHeadsetDown));
+    CHECK(Inbox.State[MtkButtonVolumeUp] == (Key == MtkHeadsetUp));
+    CHECK(Inbox.State[MtkButtonVolumeDown] == (Key == MtkHeadsetDown));
+    S.Ab = 1;
+    MtkButtonsCoreSampleHeadset(&Core, &S, 13);
+    Pump(&Core, &Inbox, 13);
+    CHECK(!Core.HeadsetKey && !Core.VolumeDelivered && !Inbox.PowerReports);
+  }
+  /* An edge captured before a headset report cannot expire its hold.
+   * A disconnect during the guard must not generate a click. */
+  Start(&Core, &Inbox, 0, 0);
+  S = (MTK_HEADSET_SAMPLE){1, 1, 0, 1, 100};
+  MtkButtonsCoreSampleHeadset(&Core, &S, 100);
+  S.Ab = 0;
+  MtkButtonsCoreSampleHeadset(&Core, &S, 110);
+  S.PendingDetach = 1;
+  MtkButtonsCoreSampleHeadset(&Core, &S, 120);
+  CHECK(!Pump(&Core, &Inbox, 120) && !Core.HeadsetKey);
+  S.PendingDetach = 0; S.Ab = 1;
+  MtkButtonsCoreSampleHeadset(&Core, &S, 130);
+  S.Ab = 0;
+  MtkButtonsCoreSampleHeadset(&Core, &S, 140);
+  MtkButtonsCoreSampleHeadset(&Core, &S, 150);
+  Volume(&Core, 0, 135);
+  CHECK(Pump(&Core, &Inbox, 151)==1 && Inbox.State[MtkButtonVolumeUp]);
+  S.Attached = 0;
+  MtkButtonsCoreSampleHeadset(&Core, &S, 160);
+  CHECK(Pump(&Core, &Inbox, 160)==1 && !Inbox.State[MtkButtonVolumeUp]);
+  for (unsigned Loss = 0; Loss < 6; ++Loss) {
+    Start(&Core, &Inbox, 0, 0);
+    S = (MTK_HEADSET_SAMPLE){1, 0, 0, 1, 150};
+    /* Held at attach: wait for a real release. */
+    MtkButtonsCoreSampleHeadset(&Core, &S, 100);
+    MtkButtonsCoreSampleHeadset(&Core, &S, 130);
+    CHECK(!Core.HeadsetKey && !Core.Count);
+    S.Ab = 1;
+    MtkButtonsCoreSampleHeadset(&Core, &S, UINT32_MAX - 6);
+    S.Ab = 0;
+    MtkButtonsCoreSampleHeadset(&Core, &S, UINT32_MAX - 5);
+    MtkButtonsCoreSampleHeadset(&Core, &S, 4);
+    CHECK(Pump(&Core, &Inbox, 4) == 1 && Inbox.State[MtkButtonVolumeUp]);
+    if (Loss == 0) S.Attached = 0;
+    if (Loss == 1) S.PendingDetach = 1;
+    if (Loss == 2) S.VoltageValid = 0;
+    if (Loss == 3) S.Millivolts = 250;
+    if (Loss == 4) S.Ab = 3;
+    if (Loss == 5) MtkButtonsCoreCheckHoldLimit(&Core, 10010);
+    else MtkButtonsCoreSampleHeadset(&Core, &S, 6);
+    CHECK(Pump(&Core, &Inbox, Loss == 5 ? 10010 : 6) == 1);
+    CHECK(!Inbox.State[MtkButtonVolumeUp] && !Core.HeadsetKey && !Inbox.PowerReports);
+  }
+}
+
 int TestMain(void) {
+  TestHeadsetButtons();
   TestDecodeEveryKeyAndPolarity();
   TestVolumePressReleaseEachKey();
   TestSimultaneousOrdering();

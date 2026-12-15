@@ -118,6 +118,13 @@ static uint32_t MtkButtonsDropVolume(MTK_BUTTONS_CORE *Core) {
   return Dropped;
 }
 
+/* An ISR sample may have been captured just before a newer headset
+ * observation. It must not appear to be four billion milliseconds old. */
+static int MtkButtonsHeldTooLong(uint32_t NowMs, uint32_t SinceMs) {
+  uint32_t Age = NowMs - SinceMs;
+  return Age <= INT32_MAX && Age >= MTK_BUTTON_VOLUME_HOLD_LIMIT_MS;
+}
+
 /* Queue toggles that move the wanted volume state to NewWanted. Once a
    toggle could not be queued, later changes wait for the resynchronization so
    that press/release pairs never split. */
@@ -163,8 +170,7 @@ static uint8_t MtkButtonsHoldLimit(MTK_BUTTONS_CORE *Core, uint8_t Wanted,
   for (Index = 0; Index < 2U; ++Index) {
     uint8_t Bit = Bits[Index];
     if ((Wanted & Core->VolumeWanted & Bit) != 0 &&
-        (uint32_t)(NowMs - Core->VolumeWantedSinceMs[Index]) >=
-          MTK_BUTTON_VOLUME_HOLD_LIMIT_MS) {
+        MtkButtonsHeldTooLong(NowMs, Core->VolumeWantedSinceMs[Index])) {
       Core->VolumeSuppressed |= Bit;
       Wanted &= (uint8_t)~Bit;
       ++Core->HoldLimitReleases;
@@ -173,11 +179,55 @@ static uint8_t MtkButtonsHoldLimit(MTK_BUTTONS_CORE *Core, uint8_t Wanted,
   return Wanted;
 }
 
+static void MtkButtonsMergeVolume(MTK_BUTTONS_CORE *Core, uint32_t NowMs) {
+  uint8_t Down = Core->VolumePhysical;
+  if (Core->HeadsetKey == MtkHeadsetUp) Down |= MTK_BUTTON_STATE_VOLUME_UP;
+  if (Core->HeadsetKey == MtkHeadsetDown) Down |= MTK_BUTTON_STATE_VOLUME_DOWN;
+  Core->VolumeSuppressed &= Down;
+  Down &= (uint8_t)~Core->VolumeSuppressed;
+  MtkButtonsApplyVolume(Core, MtkButtonsHoldLimit(Core, Down, NowMs), NowMs);
+}
+
+static void MtkButtonsForgetHeadset(MTK_BUTTONS_CORE *Core) {
+  Core->HeadsetArmed = 0;
+  Core->HeadsetCandidate = Core->HeadsetKey = MtkHeadsetNone;
+  Core->HeadsetSinceMs = 0;
+}
+
+MTK_BUTTONS_CORE_STATUS MtkButtonsCoreSampleHeadset(
+  MTK_BUTTONS_CORE *Core, const MTK_HEADSET_SAMPLE *Sample, uint32_t NowMs) {
+  if (!MtkButtonsCoreValid(Core) || !Sample) return MtkButtonsCoreInvalid;
+  if (!Core->VolumeBaselineValid) return MtkButtonsCoreNotReady;
+  if (Sample->Attached != 1 || Sample->PendingDetach || Sample->Ab > 1) {
+    MtkButtonsForgetHeadset(Core);
+  } else if (Sample->Ab == 1) {
+    MtkButtonsForgetHeadset(Core);
+    Core->HeadsetArmed = 1;
+  } else if (Sample->VoltageValid != 1 || Sample->Millivolts < 0 || Sample->Millivolts >= 400) {
+    MtkButtonsForgetHeadset(Core);
+  } else if (Core->HeadsetArmed) {
+    uint8_t Key = Sample->Millivolts < 80 ? MtkHeadsetPlayPause :
+                  Sample->Millivolts < 220 ? MtkHeadsetUp : MtkHeadsetDown;
+    if (Core->HeadsetCandidate == MtkHeadsetNone) {
+      Core->HeadsetCandidate = Key;
+      Core->HeadsetSinceMs = NowMs;
+    } else if (Core->HeadsetCandidate != Key ||
+               (uint32_t)(NowMs - Core->HeadsetSinceMs) >= MTK_BUTTON_VOLUME_HOLD_LIMIT_MS) {
+      /* Do not switch keys on voltage drift within a single press. */
+      MtkButtonsForgetHeadset(Core);
+    } else if (NowMs - Core->HeadsetSinceMs >= 10U) {
+      Core->HeadsetKey = Key;
+    }
+  }
+  MtkButtonsMergeVolume(Core, NowMs);
+  return MtkButtonsCoreSuccess;
+}
+
 MTK_BUTTONS_CORE_STATUS MtkButtonsCoreSampleVolume(
   MTK_BUTTONS_CORE *Core,
   const MTK_BUTTON_KPD_SAMPLE *Sample,
   uint32_t NowMs) {
-  uint8_t Physical = 0, Changed, NewWanted;
+  uint8_t Physical = 0, Changed;
 
   if (!MtkButtonsCoreValid(Core) || Sample == 0) {
     return MtkButtonsCoreInvalid;
@@ -209,16 +259,20 @@ MTK_BUTTONS_CORE_STATUS MtkButtonsCoreSampleVolume(
     else ++Core->Releases[MTK_BUTTON_KEY_VOLUME_DOWN];
   }
   Core->VolumePhysical = Physical;
-  Core->VolumeSuppressed &= Physical;
-  NewWanted = (uint8_t)(Physical & (uint8_t)~Core->VolumeSuppressed);
-  NewWanted = MtkButtonsHoldLimit(Core, NewWanted, NowMs);
-  MtkButtonsApplyVolume(Core, NewWanted, NowMs);
+  if (Core->HeadsetCandidate && MtkButtonsHeldTooLong(NowMs, Core->HeadsetSinceMs))
+    MtkButtonsForgetHeadset(Core);
+  MtkButtonsMergeVolume(Core, NowMs);
   return MtkButtonsCoreSuccess;
 }
 
 void MtkButtonsCoreCheckHoldLimit(MTK_BUTTONS_CORE *Core, uint32_t NowMs) {
   uint8_t Wanted;
   if (!MtkButtonsCoreValid(Core) || !Core->VolumeBaselineValid) {
+    return;
+  }
+  if (Core->HeadsetCandidate && MtkButtonsHeldTooLong(NowMs, Core->HeadsetSinceMs)) {
+    MtkButtonsForgetHeadset(Core);
+    MtkButtonsMergeVolume(Core, NowMs);
     return;
   }
   Wanted = MtkButtonsHoldLimit(Core, Core->VolumeWanted, NowMs);
@@ -375,6 +429,7 @@ MTK_BUTTONS_CORE_STATUS MtkButtonsCoreQueueReleaseAll(MTK_BUTTONS_CORE *Core,
   if (Dropped != 0) {
     *Dropped = Count;
   }
+  MtkButtonsForgetHeadset(Core);
   Core->ResyncPending = 0;
   Core->VolumeWanted = 0;
   if (Core->VolumeDelivered & MTK_BUTTON_STATE_VOLUME_DOWN)
@@ -392,6 +447,7 @@ MTK_BUTTONS_CORE_STATUS MtkButtonsCoreResetBaseline(MTK_BUTTONS_CORE *Core) {
   MtkButtonsZero(Core->Queue, (uint32_t)sizeof(Core->Queue));
   Core->Head = 0;
   Core->Count = 0;
+  MtkButtonsForgetHeadset(Core);
   Core->VolumeBaselineValid = 0;
   Core->VolumePhysical = 0;
   Core->VolumeSuppressed = 0;
