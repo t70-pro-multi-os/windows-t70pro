@@ -211,8 +211,8 @@ static void QueueAck(UCHAR Seq, UCHAR Type, UCHAR Cmd, signed char Status)
 }
 
 static const struct { UCHAR Type; ULONG Gain; const char *Name, *Vendor; } ListEntries[] = {
-    { 1, 1000, "icm4n607", "invensense" }, { 2, 100, "qmc6308", "qst" }, { 3, 1000, "orientation", "mtk" },
-    { 4, 1000, "icm4n607", "invensense" }, { 5, 1, "stk3x1x", "sensortek" }, { 8, 1, "stk3x1x", "sensortek" },
+    { 1, 1000, "qmi8658_acc", "qst" }, { 2, 100, "qmc6308", "qst" }, { 3, 1000, "orientation", "mtk" },
+    { 4, 1000, "qmi8658_gyro", "qst" }, { 5, 1, "stk3x1x_als", "sensortek" }, { 8, 1, "stk3x1x_ps", "sensortek" },
     { 9, 1000, "gravity", "mtk" }, { 10, 1000, "linear", "mtk" }, { 11, 1000000, "rotvec", "mtk" },
     { 15, 1000000, "gamerotvec", "mtk" }, { 19, 1, "step_counter", "mtk" }, { 20, 1000000, "geomagrotvec", "mtk" },
     { MtkHubDeviceOrientation, 1, "devori", "mtk" }, { 35, 1000, "acc_uncal", "invensense" },
@@ -558,7 +558,9 @@ static void BringUpTest(void)
           SnsGuidEqual(&CreatedType[Slot(MtkWinRelativeOrientation)], &GUID_SensorType_RelativeOrientation));
     CHECK(EnumCount[Slot(MtkWinAccelerometer)] == 7 && EnumCount[Slot(MtkWinAmbientLight)] == 7 &&
           EnumCount[Slot(MtkWinProximity)] == 7 && EnumCount[Slot(MtkWinGyrometer)] == 6);
-    CHECK(DeviceContext.Sensors[MtkWinAccelerometer].Model[0] == L'i' && DeviceContext.Sensors[MtkWinMagnetometer].Manufacturer[0] == L'q');
+    CHECK(DeviceContext.Sensors[MtkWinAccelerometer].Model[0] == L'q' && DeviceContext.Sensors[MtkWinMagnetometer].Manufacturer[0] == L'q');
+    CHECK(DeviceContext.Sensors[MtkWinAmbientLight].Model[8] == L'a' &&
+          DeviceContext.Sensors[MtkWinProximity].Model[8] == L'p');
     /* Diagnostic record: magic, layout, last stage, list and flushed writes. */
     CHECK(Diag()->Magic == MTK_SENSORS_DIAG_MAGIC && Diag()->Version == 1 && Diag()->Bytes == MTK_SENSORS_DIAG_BYTES);
     CHECK(Diag()->Stage == MtkSnsStageSensors && Diag()->FailedStage == 0 && Diag()->ListCount == 14);
@@ -680,17 +682,31 @@ static void DataTest(void)
     Item(5, MtkHubActionData, 3, Scp.ScpNs, 250, 0, 0);
     Notify((LONG)Scp.DataWrite); Fire();
     CHECK(Near(Value(MtkWinAmbientLight, 1), 250.0f) && Last(MtkWinAmbientLight)->List[1].Value.vt == VT_R4);
-    /* Proximity: only state changes. */
+    {
+        unsigned Als = Slot(MtkWinAmbientLight);
+        unsigned Before = Reports[Als];
+        Scp.ScpNs += 1100000000LL;
+        Item(5, MtkHubActionData, 3, Scp.ScpNs, -1, 0, 0);
+        Notify((LONG)Scp.DataWrite); Fire();
+        CHECK(Reports[Als] == Before && Near(Value(MtkWinAmbientLight, 1), 250.0f));
+        Item(5, MtkHubActionData, 3, Scp.ScpNs + 1, 0, 0, 0);
+        Notify((LONG)Scp.DataWrite); Fire();
+        CHECK(Reports[Als] == Before + 1 && Near(Value(MtkWinAmbientLight, 1), 0.0f));
+    }
+    /* Proximity: only the stock near/far state, independent of the raw count. */
     CHECK(SnsStart(Object(MtkWinProximity)) == STATUS_SUCCESS);
-    Item(8, MtkHubActionData, 3, Scp.ScpNs, 0, 0, 0);
-    Item(8, MtkHubActionData, 3, Scp.ScpNs + 1, 0, 0, 0);
+    Item(8, MtkHubActionData, 3, Scp.ScpNs, 0, 6400, 0);
+    Item(8, MtkHubActionData, 3, Scp.ScpNs + 1, 0, 6800, 0);
     Notify((LONG)Scp.DataWrite); Fire();
-    CHECK(Reports[Slot(MtkWinProximity)] == 1 && Last(MtkWinProximity)->List[1].Value.boolVal == VARIANT_TRUE &&
-          Last(MtkWinProximity)->List[2].Value.ulVal == 0);
-    Item(8, MtkHubActionData, 3, Scp.ScpNs + 2, 5, 0, 0);
+    CHECK(Reports[Slot(MtkWinProximity)] == 1 && Last(MtkWinProximity)->Count == 2 &&
+          Last(MtkWinProximity)->List[1].Value.boolVal == VARIANT_TRUE);
+    Item(8, MtkHubActionData, 3, Scp.ScpNs + 2, -1, 0, 0);
+    Item(8, MtkHubActionData, 3, Scp.ScpNs + 3, 5, 0, 0);
     Notify((LONG)Scp.DataWrite); Fire();
-    CHECK(Reports[Slot(MtkWinProximity)] == 2 && Last(MtkWinProximity)->List[1].Value.boolVal == VARIANT_FALSE &&
-          Last(MtkWinProximity)->List[2].Value.ulVal == 50);
+    CHECK(Reports[Slot(MtkWinProximity)] == 1);
+    Item(8, MtkHubActionData, 3, Scp.ScpNs + 4, 1, 100, 0);
+    Notify((LONG)Scp.DataWrite); Fire();
+    CHECK(Reports[Slot(MtkWinProximity)] == 2 && Last(MtkWinProximity)->List[1].Value.boolVal == VARIANT_FALSE);
     /* Orientation: identity rotation vector -> Windows frame quaternion. */
     CHECK(SnsStart(Object(MtkWinOrientation)) == STATUS_SUCCESS && SnsStart(Object(MtkWinRelativeOrientation)) == STATUS_SUCCESS);
     Item(11, MtkHubActionData, 3, Scp.ScpNs, 0, 0, 0);
