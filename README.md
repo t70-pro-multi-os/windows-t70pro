@@ -275,7 +275,7 @@ python3 Windows/build.py --thermal
 ## MUSB USB2 호스트와 순정 키보드 경로
 
 `MtkUsb/Driver.c`는 KMDF 1.33/UCX 1.6 호스트 드라이버다. ACPI
-`USB0/HANA678D`의 컨트롤러 `0x11200000/0x10000`, 원본 GSIV 160과
+`USB0/HANA67AC`의 컨트롤러 `0x11200000/0x10000`, 원본 GSIV 160과
 PHY `0x11f40000/0x700`, 읽기 전용 인계 영역 `0x43f7f100/64`를 검사한다. 호스트 장치 인터페이스
 `GUID_DEVINTERFACE_USB_HOST_CONTROLLER`를 등록하고 사용자 IOCTL을 UCX로 전달한다.
 루트 허브·USB 장치·기본/일반 endpoint를 실제 UCX 객체로 만든다.
@@ -294,7 +294,7 @@ EDK2의 독립 ID-low 경로는 충전 중 GPIO48과 TCPC 상태를 보존하고
 - D1/D2/D3 복귀 때 `MCLK`가 0을 반환하면 `MGON`으로 USB 클록을 복구한다. 부모 PLL과 mux가 종료 직전과 같을 때 꺼진 USBPLL을 켜고 TOP과 IFRAO_SSUSB 게이트를 연다. USBPLL이 격리돼 있고 주파수 설정이 지워졌으면 순정 `clk-common.ko` 순서로 마지막 주파수를 되쓴다. 각 단계의 결과를 장치에서 읽어 확인한다.
 - Windows retained resume는 DEVCTL·PHY의 호스트 상태와 DMA/QMU 유휴를 확인한 뒤 유실된 고속 통신·절전 허용 설정과 FIFO 배치를 복구한다. PHY 전기 보정값은 호스트 신호가 살아 있고 보정이 진행 중이지 않을 때 달라진 필드만 되쓴다. 새 D0 복귀 경로는 보존 상태를 잃었을 때에도 저장해 둔 ACR1/ACR5/ACR6 튜닝값, 현재 MCLK와 ACPI MROU/MTCV 경로·역할 확인이 모두 맞으면 TPHY와 MUSB를 비동기 worker 순서로 다시 시작한다. USB 상위 IRQ는 재설정 전에 마스크하고 Host/VBUS 준비 상태가 확인된 뒤 다시 연다. 각 단계가 실패하면 소유한 PHY/SESSION/POWER 변경을 정리한 뒤 UCX 실패로 보고한다. 이 경로는 PE 코드 모의 검사와 SYS 링크까지 확인했으며, Windows 로드와 실제 전원 손실 복귀는 미실행이다.
 - PHY 보정 복구에는 새 ACPI와 이번 USB 드라이버가 함께 필요하다. 새 드라이버는 이전 ACPI의 읽기 전용 PHY 자원도 받으며 그 구성에서는 PHY 보정값을 읽기만 한다.
-- 데이터 전송은 USB IRQ를 마스킹한 PIO 폴링 경로다. isochronous·USB3·고속 대역폭 추가 거래와 새 시스템 부팅에서의 USB 단독 host 전원 기동은 남아 있다.
+- 등시 전송은 MUSB의 SOF와 프레임 카운터로 1 ms 간격의 IN·OUT 패킷을 처리한다. 전속 및 고속 bInterval 4 끝점의 기존 FIFO 범위는 패킷당 최대 512바이트다. 시작 프레임과 각 패킷의 상태·수신 길이를 UCX에 반환하고 지나간 프레임은 늦은 패킷으로 완료한다. 취소·장치 정지 때 진행 중인 PIO 거래를 정리한다. 더 짧은 고속 주기, 다중 거래와 실기 스트리밍은 확인이 남았다.
 
 `MusbHandoffDxe`는 DTB의 USB·전원·I²C 연결과 실제 클록/GPIO/PHY,
 SC8989x boost와 HUSB311 VBUS 값을 대조한다. 충전기·TCPC 버스 마커는 정확한

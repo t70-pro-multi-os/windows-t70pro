@@ -59,7 +59,7 @@ assert sd_service.get("bootflags") == "0x88"
 assert sd_service.get("loadordergroup") == "System Bus Extender"
 
 assert has_id(gpio, "HANA678A")
-assert section(gpio, "Version").get("driverver") == "12/15/2026,0.1.7.5"
+assert section(gpio, "Version").get("driverver") == "12/15/2026,0.1.7.6"
 gpio_service = section(gpio, "Service")
 assert gpio_service.get("servicetype") == "1"
 assert gpio_service.get("starttype") == "3"
@@ -69,7 +69,7 @@ assert gpio_service.get("bootflags") == "0x80"
 assert (int(gpio_service["bootflags"], 0) & 0x08) == 0
 
 assert has_id(usb, "HANA67AC") and not has_id(usb, "HANA678D")
-assert section(usb, "Version").get("driverver") == "12/15/2026,0.3.14.3"
+assert section(usb, "Version").get("driverver") == "12/15/2026,0.3.14.4"
 usb_service = section(usb, "Service")
 assert usb_service.get("servicetype") == "1"
 assert usb_service.get("starttype") == "3"
