@@ -654,10 +654,12 @@ elif args.test_name=='MtkSensors':
               'legacy 20-type list, additional sensors after SCP restart and stale private reports suppressed',
               'ENABLE/DISABLE payloads, report interval clamping and change sensitivity thresholds',
               '36-byte and 76-byte ring drain, wrap and corrupt cursors, 29 simultaneous sensor reports',
-              'frame and unit conversion, quaternion mapping, item timestamps and pedometer reset',
+              'frame and unit conversion, quaternion mapping, pedometer reset and invalid or stale step samples',
               'D0 exit masking and calibration save, D0 entry re-enable and SCP restart recovery',
               'lost initial READY and busy mailbox under one deadline, bounded in-D0 retries',
               'late sensor list response, client stop, timer cancellation before teardown',
+              'partial cold list, delayed orientation sample, sensor creation retry and private model validation',
+              'sleep during discovery, bounded optional sensor polling, no duplicate enables',
               'acknowledgement timeout, retry, stale and refused acknowledgements, busy mailbox and corrupt ring',
               'aligned 32-bit register access and report dispatch outside the device lock',
               'WDF, SensorsCx, registry, clock and the SCP firmware are modelled; no Windows load or hardware access']

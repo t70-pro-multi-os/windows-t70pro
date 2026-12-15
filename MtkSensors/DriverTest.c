@@ -505,7 +505,8 @@ static NTSTATUS CxCreate(PSENSORSCX_DRIVER_GLOBALS Gl, WDFDEVICE D, PWDF_OBJECT_
 {
     (void)Gl;
     CHECK(D == DEV && A->ContextTypeInfo == WDF_GET_CONTEXT_TYPE_INFO(SNS_SENSOR_CONTEXT) && SensorCount < MtkWinSensorCount);
-    if (++SensorCount == CreateFailAt) return STATUS_INSUFFICIENT_RESOURCES;
+    if (SensorCount + 1 == CreateFailAt) return STATUS_INSUFFICIENT_RESOURCES;
+    SensorCount++;
     *S = (SENSOROBJECT)(ULONG_PTR)(SENSOR_BASE + (SensorCount - 1U) * 0x10U);
     return STATUS_SUCCESS;
 }
@@ -796,10 +797,29 @@ static void DataTest(void)
     Item(19, MtkHubActionData, 3, Scp.ScpNs, 120, 0, 0);
     Notify((LONG)Scp.DataWrite); Fire();
     CHECK(Last(MtkWinPedometer)->List[3].Value.ulVal == 120 && Last(MtkWinPedometer)->List[4].Value.hVal.QuadPart == 10000);
+    /* A corrupt sample or delayed older ring entry must not look like
+     * a reset and must leave the duration and count intact. */
+    {
+        unsigned Before = Reports[Slot(MtkWinPedometer)];
+        Item(19, MtkHubActionData, 3, Scp.ScpNs + 1, -1, 0, 0);
+        Item(19, MtkHubActionData, 3, -1, 1, 0, 0);
+        Item(19, MtkHubActionData, 3, Scp.ScpNs - 1000000, 109, 0, 0);
+        Notify((LONG)Scp.DataWrite); Fire();
+        CHECK(Reports[Slot(MtkWinPedometer)] == Before);
+        CHECK(DeviceContext.Sensors[MtkWinPedometer].StepLast == 120 &&
+              DeviceContext.Sensors[MtkWinPedometer].StepDurationMs == 10000);
+    }
     Scp.ScpNs += 1000000;
     Item(19, MtkHubActionData, 3, Scp.ScpNs, 5, 0, 0);
     Notify((LONG)Scp.DataWrite); Fire();
     CHECK(Last(MtkWinPedometer)->List[1].Value.boolVal == VARIANT_TRUE && Last(MtkWinPedometer)->List[4].Value.hVal.QuadPart == 0);
+    /* A new session can legitimately have an earlier time base. */
+    CHECK(SnsStop(Object(MtkWinPedometer)) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinPedometer)) == STATUS_SUCCESS);
+    Item(19, MtkHubActionData, 3, 1000, 0, 0, 0);
+    Notify((LONG)Scp.DataWrite); Fire();
+    CHECK(Last(MtkWinPedometer)->List[1].Value.boolVal == VARIANT_TRUE &&
+          Last(MtkWinPedometer)->List[3].Value.ulVal == 0);
     /* Stopped sensors get no samples and the hub sensor is disabled. */
     CHECK(SnsStop(Object(MtkWinGyrometer)) == STATUS_SUCCESS && !Scp.Enabled[4] && Logged(0x400U | MtkHubDisable) == 1);
     Item(4, MtkHubActionData, 3, Scp.ScpNs, 0, 0, 1000);
@@ -1150,6 +1170,78 @@ static void RetryAfter(ULONG Ms)
     SnsRetry(RETRY_TIMER);
 }
 
+static void LateDiscoveryTest(void)
+{
+    /* A valid but incomplete cold list, then device orientation arrives
+     * without another READY. Keep the existing light stream running. */
+    Fresh();
+    Scp.NoDeviceOrientation = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1);
+    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinAmbientLight)) == STATUS_SUCCESS);
+    Scp.LogCount = 0;
+    CHECK(RetryDue == WDF_REL_TIMEOUT_IN_MS(250));
+    RetryAfter(250);
+    Fire();
+    CHECK(!Object(MtkWinSimpleOrientation) && Scp.Enabled[5]);
+    Scp.NoDeviceOrientation = FALSE;
+    RetryAfter(1000);
+    Fire();
+    CHECK(SensorCount == MtkWinSensorCount && Object(MtkWinSimpleOrientation) != NULL);
+    CHECK(!RetryDue && !DeviceContext.RefreshPending && !Scp.Enabled[MtkHubDeviceOrientation]);
+    CHECK(Scp.Enabled[5] && !Logged((5U << 8) | MtkHubEnable));
+    CHECK(SnsStart(Object(MtkWinSimpleOrientation)) == STATUS_SUCCESS);
+    Item(MtkHubDeviceOrientation, MtkHubActionData, 0, Scp.ScpNs, 1, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(Reports[Slot(MtkWinSimpleOrientation)] == 1);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !RetryDue);
+    /* A failed late creation and a private ID with an unrelated model must
+     * not be treated as successful discovery. Retry without duplicating
+     * already registered objects. */
+    Fresh();
+    Scp.LegacyList = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    Scp.LegacyList = FALSE;
+    Scp.WrongPrivateNames = TRUE;
+    CreateFailAt = 22;
+    RetryAfter(250); Fire();
+    CHECK(SensorCount == 21 && Diag()->FailedStage == MtkSnsStageSensors);
+    CreateFailAt = 0;
+    RetryAfter(1000); Fire();
+    CHECK(SensorCount == 26 && !Object(MtkWinSar) && !Object(MtkWinGyroTemperature));
+    Scp.WrongPrivateNames = FALSE;
+    RetryAfter(5000); Fire();
+    CHECK(SensorCount == MtkWinSensorCount && Object(MtkWinSar) && Object(MtkWinGyroTemperature));
+    CHECK(!RetryDue && !DeviceContext.Diag.EnabledMask);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    /* An outstanding list cannot register new sensors during sleep. */
+    Fresh();
+    Scp.LegacyList = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    Scp.LegacyList = FALSE;
+    RetryAfter(250);
+    CHECK(DeviceContext.RefreshPending);
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !RetryDue);
+    Fire();
+    CHECK(SensorCount == 20 && !DeviceContext.RefreshPending);
+    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    RetryAfter(250); Fire();
+    CHECK(SensorCount == MtkWinSensorCount && !RetryDue);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    /* Optional types need not exist. Do not keep polling a partial hub. */
+    Fresh();
+    Scp.LegacyList = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    RetryAfter(250); Fire();
+    RetryAfter(1000); Fire();
+    RetryAfter(5000); Fire();
+    RetryAfter(15000); Fire();
+    CHECK(!RetryDue && !DeviceContext.RefreshPending && SensorCount == 20);
+    CHECK(Scp.ListRequests == SNS_LIST_ATTEMPTS + 4);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !RetryDue);
+}
+
 static void RecoveryTimerTest(void)
 {
     Running();
@@ -1164,7 +1256,7 @@ static void RecoveryTimerTest(void)
     Fire();
     CHECK(!DeviceContext.RefreshPending && !DeviceContext.RetryStep && !RetryDue && Scp.Enabled[25]);
     CHECK(Logged((25U << 8) | MtkHubEnable) == 1 && !Logged((1U << 8) | MtkHubEnable));
-    CHECK(DeviceContext.Diag.ListCount == 21 && (Diag()->ListMask[0] & (1U << 25)));
+    CHECK(DeviceContext.Diag.ListCount == MtkWinSensorCount && (Diag()->ListMask[0] & (1U << 25)));
     /* A late response must not restart a sensor the client has stopped. */
     Scp.LegacyList = TRUE;
     ReadyAgain();
@@ -1268,6 +1360,7 @@ int TestMain(void)
     D0EnableRefusedTest();
     RestartShareFailureTest();
     RestartEnableRefusedTest();
+    LateDiscoveryTest();
     RecoveryTimerTest();
     NoDeviceOrientationTest();
     Fresh();

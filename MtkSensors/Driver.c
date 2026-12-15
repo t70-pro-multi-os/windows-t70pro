@@ -121,6 +121,7 @@ struct _SNS_DEVICE {
     BOOLEAN ReadySeen;
     BOOLEAN ListSeen;
     BOOLEAN RefreshPending;
+    BOOLEAN Discovering;    /* incomplete boot/restart catalog, bounded by RetryStep */
     BOOLEAN Masked;         /* masked, or the unmask is not acknowledged yet */
     BOOLEAN RestartPending; /* the SCP restarted and is not set up again yet */
     uint32_t ListWrite;
@@ -560,7 +561,11 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
         break;
     }
     case MtkWinPedometer:
-        Steps = Item->Value[0] < 0 ? 0U : (uint32_t)Item->Value[0];
+        /* Reject corrupt counts and older samples before touching the
+         * reset and duration history. A new session can restart its clock. */
+        if (Item->Value[0] < 0 || Item->Timestamp < 0 ||
+            (S->Report.HaveLast && TimeNs < S->StepTimeNs)) return FALSE;
+        Steps = (uint32_t)Item->Value[0];
         Values[0] = (float)Steps;
         break;
     default:
@@ -771,13 +776,18 @@ static VOID SnsRefreshReply(SNS_DEVICE *D);
 static VOID SnsScheduleRecovery(SNS_DEVICE *D, NTSTATUS Status)
 {
     static const ULONG DelayMs[] = {250, 1000, 5000, 15000};
-    if (NT_SUCCESS(Status) || !D->InD0 || !D->HubUp) {
+    if ((NT_SUCCESS(Status) && !D->Discovering) || !D->InD0 || !D->HubUp) {
         D->RetryStep = 0;
         return;
     }
     if (D->RetryStep < ARRAYSIZE(DelayMs)) {
         ULONG Delay = DelayMs[D->RetryStep++];
         WdfTimerStart(D->RetryTimer, WDF_REL_TIMEOUT_IN_MS(Delay));
+    } else {
+        /* A stable subset is normal. Still accept the last outstanding
+         * reply, but do not poll optional sensors for the rest of D0. */
+        D->Discovering = FALSE;
+        D->RetryStep = 0;
     }
 }
 static NTSTATUS SnsCreateSensors(SNS_DEVICE *D);
@@ -1030,6 +1040,7 @@ static NTSTATUS SnsReadList(SNS_DEVICE *D)
         if (Attempt + 1 < SNS_LIST_ATTEMPTS) Sleep(10);
     }
     if (!Best) return STATUS_DEVICE_NOT_READY;
+    D->Discovering = Best < MtkWinSensorCount;
     D->Diag.ListCount = D->List.Count;
     SnsZero(D->Diag.ListMask, sizeof(D->Diag.ListMask));
     for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type)
@@ -1534,15 +1545,12 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
     return Status;
 }
 
-/* A booting hub may return a partial list even after the initial three
- * requests. Refresh only for a started sensor that was lost. Leave the
- * ordinary notification pin to the ISR so other streams keep flowing. */
-static BOOLEAN SnsMissingStarted(SNS_DEVICE *D)
+/* A sensor absent at boot has no SensorsCx object and cannot be started
+ * by a client. Include such sensors in the bounded discovery window. */
+static BOOLEAN SnsIncompleteList(SNS_DEVICE *D)
 {
-    for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
-        SNS_SENSOR *S = &D->Sensors[Kind];
-        if (S->Started && !S->Enabled && !SnsSupported(&D->List, S->HubType)) return TRUE;
-    }
+    for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind)
+        if (!SnsSupported(&D->List, SnsKinds[Kind].HubType)) return TRUE;
     return FALSE;
 }
 
@@ -1562,7 +1570,7 @@ static VOID SnsRefreshReply(SNS_DEVICE *D)
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
         SNS_SENSOR *S = &D->Sensors[Kind];
         uint8_t Type = S->HubType;
-        if (!S->Started || S->Enabled || SnsSupported(&D->List, Type) ||
+        if (S->Enabled || SnsSupported(&D->List, Type) ||
             !SnsSupported(&D->CandidateList, Type)) continue;
         /* Do not replace a live sensor's scale or identity with a partial
          * reply. A returning sensor retains its SensorsCx object. */
@@ -1577,9 +1585,15 @@ static VOID SnsRefreshReply(SNS_DEVICE *D)
             (VOID)SnsControl(D, Type, MtkHubConfig, D->Cal[Type],
                              (uint8_t)(Layout.BiasBytes + Layout.CaliBytes + Layout.TempBytes));
     }
-    NTSTATUS Status = SnsResume(D);
+    NTSTATUS Status = SnsCreateSensors(D);
+    if (!NT_SUCCESS(Status)) {
+        SnsStage(D, MtkSnsStageSensors, Status);
+        return;
+    }
+    if (!SnsIncompleteList(D)) D->Discovering = FALSE;
+    Status = SnsResume(D);
     SnsStage(D, MtkSnsStageD0, Status);
-    if (NT_SUCCESS(Status)) {
+    if (NT_SUCCESS(Status) && !D->Discovering) {
         D->RetryStep = 0;
         WdfTimerStop(D->RetryTimer, FALSE);
     }
@@ -1595,7 +1609,7 @@ VOID SnsRetry(WDFTIMER Timer)
             Status = SnsRestartHub(D);
         } else {
             Status = SnsResume(D);
-            if (!D->Masked && SnsMissingStarted(D)) {
+            if (!D->Masked && (D->Discovering || SnsIncompleteList(D))) {
                 D->Rings[MtkHubPayloadList].Read = 0;
                 SnsRingStoreRead(D, MtkHubPayloadList);
                 D->RefreshPending = NT_SUCCESS(SnsNotify(D, MtkHubNotifyList));

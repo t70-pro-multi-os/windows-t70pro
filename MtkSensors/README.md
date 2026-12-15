@@ -44,10 +44,13 @@ the device only when that record is complete.
   retries in D0 after 250 ms, 1 s, 5 s and 15 s. Subsequent D0 entry or
   READY events renew that budget. Exit and release stop the timer before
   the hardware is unmapped.
-- If a partial restart list omits a started sensor, a retry requests the
-  list asynchronously. The interrupt accepts a returning sensor without
-  replacing healthy streams or restarting a sensor stopped by the client.
-  A physical sensor absent from all replies remains unavailable.
+- If the boot or restart list contains only a subset of supported sensors,
+  version 0.2.4.3 uses the same four bounded retries to request the list
+  asynchronously in D0. A later valid reply can register a new SensorsCx
+  object without a second READY. Only client-started streams are enabled.
+  Existing gains and active streams are preserved. A model rejected by the
+  vendor checks or a sensor missing from every reply stays unavailable.
+  A stable subset is valid and does not cause continuous polling.
 - Every control waits at most four 100 ms attempts, whatever else arrives on
   the acknowledgement pin meanwhile.
 - Calibration (bias/cali/temperature items) is kept as `CalNN` REG_BINARY
@@ -114,6 +117,10 @@ wake interrupt path. A repeated trigger with the same value is still
 delivered. Enumeration uses up to three list requests, keeps the most
 complete usable reply and fails if no recognized sensor responds. An SCP
 restart refreshes the list and registers newly available sensor types.
+
+The pedometer drops negative counts, negative timestamps and samples older
+than the last processed step record in the same session. These records leave
+the step duration untouched. A new stream can start on a new SCP time base.
 
 ## Diagnostics
 
