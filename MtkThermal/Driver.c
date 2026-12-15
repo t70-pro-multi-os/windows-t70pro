@@ -27,6 +27,9 @@
 #define LVTS_SAMPLE_VALID (1u << 16)
 #define THERMAL_POLL_100NS 1000000ULL
 #define SENSOR_POLL_100NS 10000000ULL
+// CHAN 0 and 1 are AUXADC. 0x101..0x10D encode stock LVTS IDs 1..13.
+// Keep 0x100 invalid. Only NTC0 itself represents the maximum.
+#define LVTS_CHANNEL_BASE 0x100u
 #define SENSOR_PATH_CHARS 1024u
 C_ASSERT(MTK_SOC_SENSOR_COUNT == MTK_LVTS_SENSOR_COUNT);
 
@@ -66,9 +69,7 @@ typedef struct {
     WDFSPINLOCK ThermalTimerLock;
     BOOLEAN ThermalStopping;
     ULONGLONG ThermalPollDue;
-    /* Skin sensor role (ACPI HANA679C): no resources of its own. It reads
-     * one NTC0 AUXADC channel through NTC0's interface, so NTC0 stays the
-     * only driver that triggers conversions. */
+    /* Each HANA679C reads one site through NTC0, the sole MMIO owner. */
     BOOLEAN Sensor;
     ULONG SensorChannel;
     WDFWAITLOCK ProviderLock;
@@ -212,8 +213,9 @@ static NTSTATUS SensorPrepare(NTC_DEVICE *Device, WDFDEVICE Handle, WDFCMRESLIST
     Device->Handle = Handle;
     Status = NtcEvalInteger(Device, "CHAN", &Channel);
     if (!NT_SUCCESS(Status)) return Status;
-    // NTC0 serves AUXADC channels 0 (board) and 1 (LTE PA).
-    if (Channel > 1) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (Channel > 1 && (Channel <= LVTS_CHANNEL_BASE ||
+        Channel > LVTS_CHANNEL_BASE + MTK_SOC_SENSOR_COUNT))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     Device->SensorChannel = Channel;
     return STATUS_SUCCESS;
 }
@@ -559,7 +561,9 @@ static NTSTATUS SensorOpenProvider(NTC_DEVICE *Device) {
 }
 
 static NTSTATUS SensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
-    ULONG Channel = Device->SensorChannel;
+    BOOLEAN Lvts = Device->SensorChannel > LVTS_CHANNEL_BASE;
+    ULONG Channel = Lvts ? Device->SensorChannel - LVTS_CHANNEL_BASE : Device->SensorChannel;
+    ULONG Code = Lvts ? IOCTL_MTK_READ_SOC_TEMP : IOCTL_MTK_READ_NTC;
     MTK_NTC_READING Sample = {0};
     WDF_MEMORY_DESCRIPTOR Input, Output;
     WDF_REQUEST_SEND_OPTIONS Options;
@@ -576,12 +580,13 @@ static NTSTATUS SensorRead(NTC_DEVICE *Device, MTK_NTC_READING *Reading) {
     WdfWaitLockAcquire(Device->ProviderLock, NULL);
     Status = SensorOpenProvider(Device);
     if (NT_SUCCESS(Status))
-        Status = WdfIoTargetSendIoctlSynchronously(Device->Provider, NULL, IOCTL_MTK_READ_NTC,
+        Status = WdfIoTargetSendIoctlSynchronously(Device->Provider, NULL, Code,
             &Input, &Output, &Options, &Returned);
     WdfWaitLockRelease(Device->ProviderLock);
     if (!NT_SUCCESS(Status)) return Status;
-    // NTC0 converts with the stock table; accept only a self-consistent sample.
-    if (Returned != sizeof(Sample) || Sample.RawCode > 0xfffu ||
+    // LVTS has a nonzero 16-bit sample. AUXADC has a 12-bit sample.
+    if (Returned != sizeof(Sample) ||
+        (Lvts ? (!Sample.RawCode || Sample.RawCode > 0xffffu) : Sample.RawCode > 0xfffu) ||
         !MtkThermalToAcpi(Sample.MilliCelsius, &DeciKelvin) || DeciKelvin != Sample.DeciKelvin)
         return STATUS_DEVICE_DATA_ERROR;
     *Reading = Sample;
@@ -735,7 +740,7 @@ VOID NtcIoControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_
     WdfRequestCompleteWithInformation(Request, Status, NT_SUCCESS(Status) ? sizeof(Reading) : 0);
 }
 
-/* True if a REG_MULTI_SZ hardware ID list names the skin sensor device. */
+/* True if a REG_MULTI_SZ hardware ID list names a per-site sensor device. */
 static BOOLEAN NtcIdsNameSensor(PCWSTR Ids, size_t Bytes) {
     static const WCHAR Sensor[] = L"ACPI\\HANA679C";
     size_t Count = Bytes / sizeof(WCHAR), Start = 0;

@@ -625,7 +625,8 @@ elif args.test_name=='MtkThermal':
               'standard thermal IOCTL immediate reads, threshold crossing, deadline and indefinite waits',
               'manual-queue cancellation, immediate reads during a wait, power-down purge and re-entry',
               'device creation for both hardware IDs: only NTC0 publishes the NTC interface, the skin sensor gets the provider lock',
-              'skin sensor CHAN evaluation, resource rejection and no MMIO, mapping or clock method use',
+              'per-site CHAN evaluation, resource rejection and no MMIO, mapping or clock method use',
+              '13 LVTS zone channels to individual NTC0 IDs, reserved channel and invalid 16-bit sample rejection',
               'single-provider NTC0 lookup, remote target reuse, query-remove, cancel and completed removal',
               'skin temperature from NTC0 only when complete and self-consistent, threshold waits at the thermistor interval']
 elif args.test_name=='MtkGnss':
