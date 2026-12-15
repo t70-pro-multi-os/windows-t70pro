@@ -157,6 +157,8 @@ typedef struct {
   uint32_t SinkMv, SinkMa; /* the last: 0 mV leaves the Type-C current */
   USB_PD Pd;
   uint32_t LostMs;
+  uint32_t AudioLostAt; /* first detached audio sample in the current debounce */
+  uint8_t AudioDebouncing;
   uint32_t WaitMs;
   uint32_t StableMs;
   uint32_t BackoffMs;

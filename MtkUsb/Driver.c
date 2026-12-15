@@ -2294,12 +2294,20 @@ static void UsbAccPublish(USB_CONTROLLER *D) {
   MTK_TYPEC_ACCESSORY_STATE Copy;
   MTK_TYPEC_ACCESSORY_CLIENT Client;
   KIRQL Old;BOOLEAN Call=FALSE;ULONGLONG Start;
-  UsbTcGetAccessory(&D->Tc,&Now);
+  if(InterlockedCompareExchange(&D->TcRunning,0,0)) {
+    UsbTcGetAccessory(&D->Tc,&Now);
+  } else {
+    /* STOPPED describes detection, not the success of bus cleanup. */
+    RtlZeroMemory(&Now,sizeof(Now));
+    Now.Kind=MtkTypecAccessoryNone;
+    Now.Orientation=MtkTypecOrientationUnknown;
+    Now.Flags=MTK_TYPEC_ACCESSORY_STOPPED;
+  }
   KeAcquireSpinLock(&D->AccLock,&Old);
   if(Now.Kind!=D->AccState.Kind||Now.Orientation!=D->AccState.Orientation||Now.Flags!=D->AccState.Flags) {
     D->AccState.Kind=Now.Kind;D->AccState.Orientation=Now.Orientation;
     D->AccState.Flags=Now.Flags;D->AccState.CcStatus=Now.CcStatus;
-    D->AccState.Sequence++;
+    if(!++D->AccState.Sequence) D->AccState.Sequence=1;
     if(D->AccLive) {
       Call=TRUE;D->AccBusy=TRUE;KeClearEvent(&D->AccIdle);
       Client=D->AccClient;Copy=D->AccState;
@@ -2325,7 +2333,8 @@ static NTSTATUS NTAPI UsbAccRegister(PVOID Context,const MTK_TYPEC_ACCESSORY_CLI
   if(D->AccToken) S=STATUS_DEVICE_BUSY;
   else {
     D->AccClient=*Client;D->AccClient.Size=sizeof(D->AccClient);
-    D->AccToken=++D->AccTokens;D->AccLive=TRUE;
+    if(!++D->AccTokens) D->AccTokens=1;
+    D->AccToken=D->AccTokens;D->AccLive=TRUE;
     *Token=D->AccToken;*State=D->AccState;
   }
   KeReleaseSpinLock(&D->AccLock,Old);
@@ -2628,6 +2637,9 @@ static void UsbTcPowerDown(USB_CONTROLLER *D) {
       WdfWorkItemFlush(D->TcWorker);
     }
   } else if(D->Tc.State==UsbTcStopped || D->TcPinBlocked) return;
+  /* The worker has drained. Tell the accessory owner before changing
+   * the port presentation, even if the subsequent stop times out. */
+  UsbAccPublish(D);
   D->TcPinBlocked=FALSE;
   if(D->Tc.Supply) UsbChargerLock(&D->Charger);
   if(UsbTcStop(&D->Tc,USB_TC_STOP_BUDGET_MS)!=0) UsbDiag(L"TcStopLate",D->Tc.State);
@@ -2635,7 +2647,6 @@ static void UsbTcPowerDown(USB_CONTROLLER *D) {
     UsbChargerUnlock(&D->Charger);
     UsbChargerClose(D);
   }
-  UsbAccPublish(D);
   UsbTcDiag(D);
   UsbCloseTarget(&D->TcTargets[USB_TC_TCPC]);
   UsbCloseTarget(&D->TcTargets[USB_TC_CHARGER]);

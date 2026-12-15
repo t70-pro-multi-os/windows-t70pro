@@ -597,7 +597,8 @@ elif args.test_name=='MtkUsbCharger':
               'real BAT0 charger and USB Type-C callbacks with modeled I2C, GPIO and CPIN samples',
               'GPIO first-output gate, source validation, charge input, discharge and detach']
 elif args.test_name=='MtkUsb':
-    coverage=['actual UCX endpoint callbacks, SET_ADDRESS on address zero and configure/disable request routing',
+    coverage=['accessory STOPPED on failed D0 teardown, duplicate suppression and sequence wrap',
+              'actual UCX endpoint callbacks, SET_ADDRESS on address zero and configure/disable request routing',
               'control, bulk and interrupt URB validation with MDL transfer-buffer staging',
               'manual endpoint queue NAK retry, unmark-cancel race and timer requeue',
               'cancel completion through a separate DPC and endpoint abort/purge accounting',

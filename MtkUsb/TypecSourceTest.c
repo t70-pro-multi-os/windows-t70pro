@@ -1404,6 +1404,38 @@ TestAccessories(void)
   CHECK(Tc.State == UsbTcAccessory && Accessory.Flags == 0U);
   CHECK(UsbTcStop(&Tc, 3000) == 0 && SinkPresentation() && !Tc.Faults);
 
+  /* Poll callbacks may bunch up or be delayed. Count elapsed time on
+   * boards with a clock, including a 32-bit millisecond wrap. */
+  Setup();
+  Tc.Io.NowMs = IoNowMs;
+  CHECK(RunUntil(UsbTcIdle, 3000));
+  Board.Partner = PartnerAudio;
+  CHECK(RunUntil(UsbTcAccessory, USB_TC_IDLE_PROBE_MS + 1000U));
+  Board.Partner = PartnerNone;
+  Start = Board.NowMs;
+  for (unsigned I = 0; I < 8; ++I) {
+    Board.NowMs = Start + I;
+    (void)UsbTcStep(&Tc);
+    CHECK(Tc.State == UsbTcAccessory && !Tc.Detaches);
+  }
+  Board.NowMs = Start - 1U;
+  (void)UsbTcStep(&Tc);
+  CHECK(Tc.State == UsbTcAccessory && Tc.AudioDebouncing && !Tc.LostMs);
+  Board.Partner = PartnerAudio;
+  (void)UsbTcStep(&Tc);
+  CHECK(Tc.State == UsbTcAccessory && !Tc.LostMs && !Tc.AudioDebouncing);
+  Board.Partner = PartnerNone;
+  Start = Board.NowMs = 0xffffffc0U;
+  (void)UsbTcStep(&Tc);
+  Board.NowMs = Start + USB_TC_ACCESSORY_DEBOUNCE_MS - 1U;
+  (void)UsbTcStep(&Tc);
+  CHECK(Tc.State == UsbTcAccessory && !Tc.Detaches);
+  Board.NowMs++;
+  (void)UsbTcStep(&Tc);
+  CHECK(Tc.State == UsbTcReleasing && Tc.Detaches == 1U);
+  CHECK(!Board.ChargerWrites && !Board.PinWrites && !Board.VconnOns);
+  CHECK(RunUntil(UsbTcIdle, 1500) && SinkPresentation());
+
   /* A charger shows Rp: the sink presentation stays and nothing probes. */
   Setup();
   CHECK(RunUntil(UsbTcIdle, 3000));

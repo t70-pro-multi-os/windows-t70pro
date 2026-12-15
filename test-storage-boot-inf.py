@@ -69,7 +69,7 @@ assert gpio_service.get("bootflags") == "0x80"
 assert (int(gpio_service["bootflags"], 0) & 0x08) == 0
 
 assert has_id(usb, "HANA67AC") and not has_id(usb, "HANA678D")
-assert section(usb, "Version").get("driverver") == "12/15/2026,0.3.14.2"
+assert section(usb, "Version").get("driverver") == "12/15/2026,0.3.14.3"
 usb_service = section(usb, "Service")
 assert usb_service.get("servicetype") == "1"
 assert usb_service.get("starttype") == "3"

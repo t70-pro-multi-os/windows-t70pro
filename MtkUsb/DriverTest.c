@@ -4676,7 +4676,7 @@ static VOID UsbTestAccessoryInterface(VOID) {
   UsbTestAccSeen=State;
   CHECK(I->Register(C,&Client,&Other,&State)==STATUS_DEVICE_BUSY&&Other==0);
   // The port starts: None without STOPPED.
-  D->Tc.State=UsbTcIdle;UsbAccPublish(D);
+  D->TcRunning=1;D->Tc.State=UsbTcIdle;UsbAccPublish(D);
   CHECK(UsbTestAccCallbacks==1&&UsbTestAccSeen.Sequence==2&&UsbTestAccSeen.Kind==MtkTypecAccessoryNone&&
         UsbTestAccSeen.Flags==0);
   CHECK(D->AccIdle.Header.SignalState==1&&!D->AccBusy&&D->AccCalls==1&&D->AccOverruns==0);
@@ -4703,7 +4703,7 @@ static VOID UsbTestAccessoryInterface(VOID) {
   D->AccBusy=TRUE;KeClearEvent(&D->AccIdle);
   CHECK(I->Unregister(C,Token,10)==STATUS_TIMEOUT&&UsbTestAccWaits==1&&UsbTestAccWaitedTimeout==-100000);
   // Nothing new starts meanwhile; the token stays taken until it is done.
-  D->Tc.State=UsbTcStopped;UsbAccPublish(D);CHECK(UsbTestAccCallbacks==5&&D->AccState.Sequence==7);
+  D->TcRunning=0;D->Tc.State=UsbTcStopped;UsbAccPublish(D);CHECK(UsbTestAccCallbacks==5&&D->AccState.Sequence==7);
   CHECK(I->Register(C,&Client,&Other,&State)==STATUS_DEVICE_BUSY);
   D->AccBusy=FALSE;KeSetEvent(&D->AccIdle,IO_NO_INCREMENT,FALSE);
   CHECK(I->Unregister(C,Token,10)==STATUS_SUCCESS&&UsbTestAccWaits==2);
@@ -4711,6 +4711,16 @@ static VOID UsbTestAccessoryInterface(VOID) {
   // A new client gets a new token and the state as it is now.
   CHECK(I->Register(C,&Client,&Other,&State)==STATUS_SUCCESS&&Other!=Token);
   CHECK(State.Sequence==7&&State.Kind==MtkTypecAccessoryNone&&State.Flags==MTK_TYPEC_ACCESSORY_STOPPED);
+  CHECK(I->Unregister(C,Other,10)==STATUS_SUCCESS);
+  // Sequence and registration token zero are reserved.
+  D->AccTokens=(ULONGLONG)-1;D->AccState.Sequence=(ULONG)-1;
+  D->TcRunning=1;D->Tc.State=UsbTcAccessory;D->Tc.AccessoryVbus=1;
+  UsbAccPublish(D);
+  CHECK(I->Register(C,&Client,&Other,&State)==STATUS_SUCCESS&&Other&&State.Sequence==1);
+  UsbTestAccSeen=State;D->TcRunning=0;
+  UsbAccPublish(D);UsbAccPublish(D);
+  CHECK(UsbTestAccCallbacks==6&&UsbTestAccSeen.Kind==MtkTypecAccessoryNone&&
+        UsbTestAccSeen.Flags==MTK_TYPEC_ACCESSORY_STOPPED&&!UsbTestAccSeen.CcStatus);
   CHECK(I->Unregister(C,Other,10)==STATUS_SUCCESS);
 }
 static VOID UsbTestControlFlags(VOID) {
@@ -5969,6 +5979,9 @@ static VOID UsbTestGpioProvider(VOID) {
     UsbTcPowerDown(D);UsbTcPowerDown(D);
     CHECK(!UsbTestBoardVbus() && !(UsbTestBoard.Sc[3]&0x20) && D->Tc.State==UsbTcFaulted);
     CHECK(D->Tc.Stopping && UsbTestDiagValue(L"TcStopLate",&Late) && Late==UsbTcFaulted);
+    /* The worker stopped even if electrical cleanup has to be retried. */
+    CHECK(!D->TcRunning && D->AccState.Kind==MtkTypecAccessoryNone &&
+          D->AccState.Flags==MTK_TYPEC_ACCESSORY_STOPPED && !D->AccState.CcStatus);
     CHECK(!UsbTestBoard.Opens[USB_TC_PIN48] && UsbTestBoard.Opens[USB_TC_PIN86]==(I==2?1U:0U) && !UsbTestBoard.PinWrites);
     CHECK(UsbTestGpioQueries==Queries+(I==1?0:1) && !UsbTestGpioList && UsbTestDelayCalls==Delays+1);
     UsbTestBoard.OpenStatus[USB_TC_PIN86]=STATUS_SUCCESS;
@@ -5977,6 +5990,7 @@ static VOID UsbTestGpioProvider(VOID) {
     CHECK(UsbTestGpioQueries==Queries);
     UsbTestNonSystem=FALSE;
     CHECK(UsbTestTcRunUntil(D,UsbTcIdle,1000) && UsbTestBoardCharging() && UsbTestBoardSinkPresentation());
+    CHECK(D->TcRunning && !(D->AccState.Flags&MTK_TYPEC_ACCESSORY_STOPPED));
     UsbTcPowerDown(D);UsbUnmap(D);
   }
 

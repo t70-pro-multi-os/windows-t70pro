@@ -1274,6 +1274,7 @@ TcProbing(USB_TC *Tc)
     if (Read) TcNote(Tc, UsbTcAtPort, MtkHusb311TypecIoError, 0U);
     Tc->Adopted = 0U;
     Tc->LostMs = 0U;
+    Tc->AudioDebouncing = 0U;
     Tc->AccessoryVbus = (uint8_t)((!Read && TcVbus(&Port)) ? 1U : 0U);
     Tc->Accessories++;
     Tc->State = UsbTcAccessory;
@@ -1507,13 +1508,28 @@ TcAccessoryStep(USB_TC *Tc)
   }
   if (Attached) {
     Tc->LostMs = 0U;
+    Tc->AudioDebouncing = 0U;
     return USB_TC_ACCESSORY_POLL_MS;
   }
-  /* Open on every sample for the whole debounce since the first one. */
-  if (Tc->LostMs < USB_TC_ACCESSORY_DEBOUNCE_MS) {
+  /* A worker invocation is not proof that a full poll period elapsed.
+   * Unsigned subtraction handles wrap; restart on a backward clock. */
+  if (Tc->Io.NowMs) {
+    uint32_t Now = TcNow(Tc);
+    if (!Tc->AudioDebouncing || (int32_t)(Now - Tc->AudioLostAt) < 0) {
+      Tc->AudioDebouncing = 1U;
+      Tc->AudioLostAt = Now;
+    }
+    Tc->LostMs = Now - Tc->AudioLostAt;
+    if (Tc->LostMs < USB_TC_ACCESSORY_DEBOUNCE_MS) {
+      uint32_t Left = USB_TC_ACCESSORY_DEBOUNCE_MS - Tc->LostMs;
+      return Left < USB_TC_ACCESSORY_POLL_MS ? Left : USB_TC_ACCESSORY_POLL_MS;
+    }
+  } else if (Tc->LostMs < USB_TC_ACCESSORY_DEBOUNCE_MS) {
+    /* Legacy transport without a clock: use the requested poll periods. */
     Tc->LostMs += USB_TC_ACCESSORY_POLL_MS;
     return USB_TC_ACCESSORY_POLL_MS;
   }
+  Tc->AudioDebouncing = 0U;
   Tc->AccessoryVbus = 0U;
   Tc->Detaches++;
   return TcEnterReleasing(Tc, 2U);
