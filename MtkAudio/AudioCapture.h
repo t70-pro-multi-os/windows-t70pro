@@ -40,6 +40,7 @@ struct MTK_AUDIO_CAPTURE_PLATFORM {
  void *AccessContext;
  MTK_AUDIO_CODEC_POWER *CodecPower=nullptr;
  NTSTATUS (*SelectInput)(void *, MTK_CAPTURE_INPUT *)=nullptr; /* at RUN, before power-up */
+ bool WithJack=false;                // publish the shared built-in/headset connector list
 };
 class MtkAudioCapture;
 /* PASSIVE. On success *Out holds the caller's reference. On failure *Out is
@@ -61,6 +62,8 @@ NTSTATUS MtkAudioCaptureClose(MtkAudioCapture *);
 /* Surprise removal: no further register access; the uplink is powered down
  * through the PMIC lease only. */
 void MtkAudioCaptureSeal(MtkAudioCapture *);
+/* Update the published microphone jack. The adapter stops notifications before Quiesce. */
+void MtkAudioCaptureJackConnected(MtkAudioCapture *,bool);
 /* Anything that still needs Quiesce/Close (registration, stream, lease). */
 bool MtkAudioCaptureActive(MtkAudioCapture *);
 #endif

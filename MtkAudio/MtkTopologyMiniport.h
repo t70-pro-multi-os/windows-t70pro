@@ -3,10 +3,11 @@
 #define MTK_TOPOLOGY_MINIPORT_H
 #include <portcls.h>
 #include <stddef.h>
+#include "AnalogJack.h"
 /* Logical render topology: wave bridge input 0 -> speaker output 1. This is
  * metadata, not an assertion that clocks, amps or playback are ready. Create
  * remains control-free; only CreateWithVolume adds an explicitly bound volume
- * node. No mute, jack-presence or physical-speaker-direction claims.
+ * node. CreateWithJack adds wired connector metadata to the speaker path.
  * Parent/code remains retained through final COM Release. Non-COM methods and
  * Close are PASSIVE_LEVEL with internal exclusive nonblocking admission;
  * caller retains a reference through each method. Descriptor pointers are owned
@@ -23,6 +24,10 @@ struct MTK_TOPOLOGY_VOLUME_BINDING;
 class MtkTopologyMiniport final:public IMiniportTopology {
 public:
  static NTSTATUS Create(PUNKNOWN Parent,MtkTopologyMiniport **);
+ static NTSTATUS CreateWithJack(PUNKNOWN Parent,MtkTopologyMiniport **);
+ static NTSTATUS JackProperty(PPCPROPERTY_REQUEST);
+ static NTSTATUS JackEvent(PPCEVENT_REQUEST);
+ void JackConnected(bool Present){Jack.Connected(Present);}
  static NTSTATUS CreateWithVolume(PUNKNOWN,const MTK_TOPOLOGY_VOLUME_BINDING *,MtkTopologyMiniport **);
  static NTSTATUS VolumeProperty(PPCPROPERTY_REQUEST);
  NTSTATUS Close();
@@ -57,6 +62,7 @@ private:
  KSDATARANGE BridgeRange;PKSDATARANGE RangePointer;
  PCPIN_DESCRIPTOR Pins[2];PCCONNECTION_DESCRIPTOR Connection;
  PCFILTER_DESCRIPTOR Filter;
+ MtkAnalogJack Jack;
  struct {void *Owner;const void *Acf;size_t Bytes;unsigned short Profile;unsigned char Map[2];LONG Minimum[2];} Volume{};
  PCNODE_DESCRIPTOR VolumeNode{};
  PCCONNECTION_DESCRIPTOR VolumeConnections[2]{};

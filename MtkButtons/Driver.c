@@ -128,6 +128,10 @@ typedef struct {
   uint8_t AccdetRestorePending, PinsPowerFlags;
   BOOLEAN AccdetMicSeen, AccdetDormant;
   uint32_t HeadsetRouteSequence, HeadsetRouteFlags;
+  MTK_HEADSET_ROUTE_CHANGED HeadsetRouteChanged;
+  PVOID HeadsetRouteChangedContext;
+  ULONGLONG HeadsetRouteNotifyToken, HeadsetRouteNextToken;
+  uint32_t HeadsetRouteNotifiedFlags;
   MTK_TYPEC_ACCESSORY_INTERFACE Port;
   BOOLEAN PortRemoving, PortRetry, PortPolling;
   uint32_t PortRetryAt, PortSequence, PortBackoffSequence, PortBackoffUntil;
@@ -139,6 +143,9 @@ typedef struct {
   MTK_BUTTONS_DIAG_RECORD Diag;
 } BUTTONS_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BUTTONS_DEVICE, ButtonsContext)
+
+static VOID ButtonsHeadsetRouteNotifyLocked(BUTTONS_DEVICE *D);
+static VOID ButtonsHeadsetRouteRefreshLocked(BUTTONS_DEVICE *D);
 
 /* GPIO buttons inbox notify interface (msgpiowin32 raw child
    "{30ebfbf8-...}\GPIO_Buttons"). */
@@ -1206,6 +1213,56 @@ static BOOLEAN ButtonsRouteMatches(BUTTONS_DEVICE *D,uint32_t Sequence,uint8_t P
   return TRUE;
 }
 
+
+/* Keep route readiness identical for the v1 query and worker notifications. */
+static uint32_t ButtonsHeadsetRouteCurrentFlagsLocked(BUTTONS_DEVICE *D) {
+  uint32_t Flags=0,Sequence0=0,Sequence1=0;
+  uint8_t Power0=0,Power1=0;
+  NTSTATUS PinsStatus=STATUS_DEVICE_NOT_READY;
+  if (D->InD0 && InterlockedCompareExchange(&D->Active,0,0) &&
+      !D->PortRemoving && !D->PinsRemoving && D->PinsReady && D->PinsToken &&
+      D->Port.QueryState && D->Pins.Check) {
+    Sequence0=ButtonsAudioSequence(D,&Power0);
+    if (Sequence0 && ButtonsRouteSnapshotMatches(D,Sequence0,Power0)) {
+      PinsStatus=D->Pins.Check(D->Pins.Header.Context,D->PinsToken);
+      Sequence1=ButtonsAudioSequence(D,&Power1);
+      if (PinsStatus==STATUS_SUCCESS && Sequence1 &&
+          ButtonsRouteSnapshotMatches(D,Sequence1,Power1)) {
+        Flags=MTK_HEADSET_ROUTE_OUTPUT;
+        if (D->AccdetMicSeen) Flags|=MTK_HEADSET_ROUTE_MIC;
+      }
+    }
+  }
+  return Flags;
+}
+
+static VOID ButtonsHeadsetRouteSnapshotLocked(BUTTONS_DEVICE *D,
+                                               MTK_HEADSET_ROUTE_STATE *State) {
+  ButtonsHeadsetRoutePublish(D,ButtonsHeadsetRouteCurrentFlagsLocked(D));
+  State->Size=sizeof(*State);
+  State->Sequence=D->HeadsetRouteSequence;
+  State->Flags=D->HeadsetRouteFlags;
+  State->Reserved=0;
+}
+
+static VOID ButtonsHeadsetRouteNotifyLocked(BUTTONS_DEVICE *D) {
+  MTK_HEADSET_ROUTE_CHANGED Changed=D->HeadsetRouteChanged;
+  MTK_HEADSET_ROUTE_STATE State;
+  if (!Changed || D->HeadsetRouteNotifiedFlags==D->HeadsetRouteFlags) return;
+  State.Size=sizeof(State);
+  State.Sequence=D->HeadsetRouteSequence;
+  State.Flags=D->HeadsetRouteFlags;
+  State.Reserved=0;
+  D->HeadsetRouteNotifiedFlags=State.Flags;
+  Changed(D->HeadsetRouteChangedContext,&State);
+}
+
+static VOID ButtonsHeadsetRouteRefreshLocked(BUTTONS_DEVICE *D) {
+  MTK_HEADSET_ROUTE_STATE State;
+  ButtonsHeadsetRouteSnapshotLocked(D,&State);
+  ButtonsHeadsetRouteNotifyLocked(D);
+}
+
 /* GPIO46 first. Let the ordinary worker tick cover the stock >=2 ms
  * settle interval without sleeping on the keypad lock. GPIO47 uses the
  * calibrated voltage once per attachment, never a subsequent key press. */
@@ -1345,6 +1402,7 @@ VOID ButtonsWork(WDFWORKITEM Work) {
     ButtonsSampleKpd(D);
     ButtonsSamplePmic(D, Now);
     ButtonsPollHeadset(D, ButtonsNowMs());
+    ButtonsHeadsetRouteRefreshLocked(D);
     ButtonsSyncMedia(D, D->Core.HeadsetKey == MtkHeadsetPlayPause);
     if (!D->TargetOpen) (void)ButtonsOpenTarget(D, Now, FALSE);
     ButtonsDeliver(D, ButtonsNowMs(), BUTTONS_WRITE_TIMEOUT_MS, FALSE);
@@ -1609,6 +1667,7 @@ static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
   uint32_t Dropped = 0;
 
   ButtonsHeadsetRoutePublish(D,0);
+  ButtonsHeadsetRouteNotifyLocked(D);
   if (D->LeaseHeld && D->SnapshotPending) ButtonsAckSnapshot(D, Now);
   ButtonsSyncMedia(D, FALSE);
   (void)MtkButtonsCoreQueueReleaseAll(&D->Core, Now, &Dropped);
@@ -1668,6 +1727,10 @@ NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
   ButtonsStopWork(D);
   WdfWaitLockAcquire(D->Lock, NULL);
   if (D->InD0) ButtonsLeaveD0(D);
+  else {
+    ButtonsHeadsetRoutePublish(D,0);
+    ButtonsHeadsetRouteNotifyLocked(D);
+  }
   if (D->AccdetRestorePending) (void)ButtonsIsolate(D);
   if (D->LeaseHeld) {
     MALI_RESULT Result;
@@ -1711,34 +1774,54 @@ static VOID HeadsetDereference(PVOID Context) {
 
 static NTSTATUS NTAPI HeadsetRouteQuery(PVOID Context,MTK_HEADSET_ROUTE_STATE *State) {
   BUTTONS_DEVICE *D=Context;
-  uint32_t Flags=0,Sequence0=0,Sequence1=0;
-  uint8_t Power0=0,Power1=0;
-  NTSTATUS PinsStatus=STATUS_DEVICE_NOT_READY;
   if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
   if (!D || !State) return STATUS_INVALID_PARAMETER;
   if (State->Size!=sizeof(*State) || State->Reserved) return STATUS_INVALID_PARAMETER;
   WdfWaitLockAcquire(D->Lock,NULL);
-  if (D->InD0 && InterlockedCompareExchange(&D->Active,0,0) &&
-      !D->PortRemoving && !D->PinsRemoving && D->PinsReady && D->PinsToken &&
-      D->Port.QueryState && D->Pins.Check) {
-    Sequence0=ButtonsAudioSequence(D,&Power0);
-    if (Sequence0 && ButtonsRouteSnapshotMatches(D,Sequence0,Power0)) {
-      PinsStatus=D->Pins.Check(D->Pins.Header.Context,D->PinsToken);
-      Sequence1=ButtonsAudioSequence(D,&Power1);
-      if (PinsStatus==STATUS_SUCCESS && Sequence1 &&
-          ButtonsRouteSnapshotMatches(D,Sequence1,Power1)) {
-        Flags=MTK_HEADSET_ROUTE_OUTPUT;
-        if (D->AccdetMicSeen) Flags|=MTK_HEADSET_ROUTE_MIC;
-      }
-    }
-  }
-  ButtonsHeadsetRoutePublish(D,Flags);
-  State->Size=sizeof(*State);
-  State->Sequence=D->HeadsetRouteSequence;
-  State->Flags=D->HeadsetRouteFlags;
-  State->Reserved=0;
+  ButtonsHeadsetRouteSnapshotLocked(D,State);
   WdfWaitLockRelease(D->Lock);
   return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI HeadsetRouteSubscribe(
+    PVOID Context,MTK_HEADSET_ROUTE_CHANGED Changed,PVOID ChangedContext,
+    PULONGLONG Token,MTK_HEADSET_ROUTE_STATE *State) {
+  BUTTONS_DEVICE *D=Context;
+  NTSTATUS Status=STATUS_SUCCESS;
+  if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if (!D || !Changed || !Token || !State) return STATUS_INVALID_PARAMETER;
+  if (State->Size!=sizeof(*State) || State->Reserved) return STATUS_INVALID_PARAMETER;
+  WdfWaitLockAcquire(D->Lock,NULL);
+  if (D->HeadsetRouteChanged) {
+    Status=STATUS_DEVICE_BUSY;
+  } else {
+    ButtonsHeadsetRouteSnapshotLocked(D,State);
+    if (!++D->HeadsetRouteNextToken) ++D->HeadsetRouteNextToken;
+    D->HeadsetRouteNotifyToken=D->HeadsetRouteNextToken;
+    D->HeadsetRouteChanged=Changed;
+    D->HeadsetRouteChangedContext=ChangedContext;
+    D->HeadsetRouteNotifiedFlags=State->Flags;
+    *Token=D->HeadsetRouteNotifyToken;
+  }
+  WdfWaitLockRelease(D->Lock);
+  return Status;
+}
+
+static NTSTATUS NTAPI HeadsetRouteUnsubscribe(PVOID Context,ULONGLONG Token) {
+  BUTTONS_DEVICE *D=Context;
+  NTSTATUS Status=STATUS_SUCCESS;
+  if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if (!D || !Token) return STATUS_INVALID_PARAMETER;
+  WdfWaitLockAcquire(D->Lock,NULL);
+  if (!D->HeadsetRouteChanged || D->HeadsetRouteNotifyToken!=Token) {
+    Status=STATUS_INVALID_PARAMETER;
+  } else {
+    D->HeadsetRouteChanged=NULL;
+    D->HeadsetRouteChangedContext=NULL;
+    D->HeadsetRouteNotifyToken=0;
+  }
+  WdfWaitLockRelease(D->Lock);
+  return Status;
 }
 
 static NTSTATUS NTAPI HeadsetBegin(PVOID Context, PULONGLONG Session) {
@@ -1855,7 +1938,9 @@ static NTSTATUS HeadsetExpose(BUTTONS_DEVICE *D) {
 static NTSTATUS HeadsetRouteExpose(BUTTONS_DEVICE *D) {
   static const GUID DeviceGuid=MTK_HEADSET_ROUTE_DEVICE_GUID;
   static const GUID QueryGuid=MTK_HEADSET_ROUTE_QUERY_GUID;
+  static const GUID NotifyQueryGuid=MTK_HEADSET_ROUTE_NOTIFY_QUERY_GUID;
   MTK_HEADSET_ROUTE_INTERFACE I={0};
+  MTK_HEADSET_ROUTE_NOTIFY_INTERFACE Notify={0};
   WDF_QUERY_INTERFACE_CONFIG Config;
   NTSTATUS Status;
   I.Header.Size=sizeof(I);
@@ -1867,7 +1952,17 @@ static NTSTATUS HeadsetRouteExpose(BUTTONS_DEVICE *D) {
   WDF_QUERY_INTERFACE_CONFIG_INIT(&Config,(PINTERFACE)&I,&QueryGuid,NULL);
   Status=WdfDeviceAddQueryInterface(D->Device,&Config);
   if (!NT_SUCCESS(Status)) return Status;
-  return WdfDeviceCreateDeviceInterface(D->Device,&DeviceGuid,NULL);
+  Status=WdfDeviceCreateDeviceInterface(D->Device,&DeviceGuid,NULL);
+  if (!NT_SUCCESS(Status)) return Status;
+  Notify.Header.Size=sizeof(Notify);
+  Notify.Header.Version=MTK_HEADSET_ROUTE_NOTIFY_VERSION;
+  Notify.Header.Context=D;
+  Notify.Header.InterfaceReference=HeadsetReference;
+  Notify.Header.InterfaceDereference=HeadsetDereference;
+  Notify.Subscribe=HeadsetRouteSubscribe;
+  Notify.Unsubscribe=HeadsetRouteUnsubscribe;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Config,(PINTERFACE)&Notify,&NotifyQueryGuid,NULL);
+  return WdfDeviceAddQueryInterface(D->Device,&Config);
 }
 
 NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {

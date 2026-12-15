@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "MtkTopologyMiniport.h"
+#include <ksmedia.h>
 #include <stdint.h>
 #include <string.h>
 namespace {
@@ -12,6 +13,16 @@ const GUID Analog={0x6dba3190,0x67bd,0x11cf,{0xa0,0xf7,0,0x20,0xaf,0xd1,0x56,0xe
 const GUID NoSpecifier={0x0f6417d6,0xc318,0x11d0,{0xa4,0x3f,0,0xa0,0xc9,0x22,0x31,0x96}};
 const GUID AudioCategory={0x6994ad04,0x93ef,0x11d0,{0xa3,0xcc,0,0xa0,0xc9,0x22,0x31,0x96}};
 const GUID Speaker={0xdff21ce1,0xf70f,0x11d0,{0xb9,0x17,0,0xa0,0xc9,0x22,0x31,0x96}};
+const GUID JackSet={0x4509f757,0x2d46,0x4637,{0x8e,0x62,0xce,0x7d,0xb9,0x44,0xf5,0x7b}};
+const GUID JackChange={0xdd4f192e,0x3b78,0x49ad,{0xa5,0x34,0x2c,0x31,0x5b,0x82,0x20,0x00}};
+const PCPROPERTY_ITEM JackProperties[]={
+ {&JackSet,1,0x201,MtkTopologyMiniport::JackProperty},
+ {&JackSet,2,0x201,MtkTopologyMiniport::JackProperty}
+};
+const PCEVENT_ITEM JackEvent={&JackChange,KSEVENT_PINCAPS_JACKINFOCHANGE,
+ PCEVENT_ITEM_FLAG_ENABLE,MtkTopologyMiniport::JackEvent};
+const PCAUTOMATION_TABLE JackAutomation={sizeof JackProperties[0],2,JackProperties,
+ 0,0,nullptr,sizeof JackEvent,1,&JackEvent,0};
 }
 MtkTopologyMiniport::MtkTopologyMiniport(PUNKNOWN P):Refs(1),Parent(P),Initialized(false),Closed(false),BridgeRange{},RangePointer(&BridgeRange),Pins{},Connection{},Filter{}{
  BridgeRange.FormatSize=sizeof BridgeRange;BridgeRange.MajorFormat=AudioType;
@@ -31,6 +42,23 @@ NTSTATUS MtkTopologyMiniport::Create(PUNKNOWN P,MtkTopologyMiniport **Out){
  if(!M)return STATUS_INSUFFICIENT_RESOURCES;
  P->AddRef();*Out=new(M) MtkTopologyMiniport(P);return STATUS_SUCCESS;
 }
+NTSTATUS MtkTopologyMiniport::CreateWithJack(PUNKNOWN P,MtkTopologyMiniport **Out){
+ NTSTATUS S=Create(P,Out);
+ if(S==STATUS_SUCCESS){
+  (*Out)->Jack.Configure(1,false);
+  (*Out)->Filter.AutomationTable=&JackAutomation;
+ }
+ return S;
+}
+NTSTATUS MtkTopologyMiniport::JackProperty(PPCPROPERTY_REQUEST R){
+ if(!R||!R->MajorTarget)return STATUS_INVALID_PARAMETER;
+ auto M=static_cast<MtkTopologyMiniport *>(R->MajorTarget);
+ return M->Jack.Property(R,M,sizeof(*M));
+}
+NTSTATUS MtkTopologyMiniport::JackEvent(PPCEVENT_REQUEST R){
+ if(!R||!R->MajorTarget)return STATUS_INVALID_PARAMETER;
+ return static_cast<MtkTopologyMiniport *>(R->MajorTarget)->Jack.Event(R);
+}
 NTSTATUS MtkTopologyMiniport::QueryInterface(REFIID I,void **Out){
  if(!Out)return STATUS_INVALID_PARAMETER;*Out=nullptr;
  if(memcmp(&I,&Unknown,sizeof I)&&memcmp(&I,&Miniport,sizeof I)&&memcmp(&I,&Topology,sizeof I))return STATUS_NOINTERFACE;
@@ -45,12 +73,13 @@ NTSTATUS MtkTopologyMiniport::Init(PUNKNOWN Adapter,PRESOURCELIST Resources,PPOR
  if(!Adapter||!Port||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Call Guard(&Calls,Parent);if(!Guard.Entered)return STATUS_INVALID_DEVICE_STATE;
  if(Initialized||Closed)return STATUS_INVALID_DEVICE_STATE;
+ Jack.Init(Port);
  Initialized=true;return STATUS_SUCCESS;
 }
 NTSTATUS MtkTopologyMiniport::Close(){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(!BeginClose())return STATUS_DEVICE_NOT_READY;
- Closed=true;EndClose();return STATUS_SUCCESS;
+ Closed=true;NTSTATUS S=Jack.Close();EndClose();return S;
 }
 NTSTATUS MtkTopologyMiniport::GetDescription(PPCFILTER_DESCRIPTOR *Out){
  if(!Out||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;

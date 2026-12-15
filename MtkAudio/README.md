@@ -1341,6 +1341,19 @@ two never hold each other's locks:
   `MtkCaptureAttempt` to the microphone. Each marker covers only its own
   start and first stream.
 
+## USB-C analog headset
+
+MtkButtons 0.1.5.11 publishes the confirmed headset output and microphone
+state after the GPIO route and ACCDET checks. MtkAudio 0.3.3.1 supplies
+jack descriptions for the integrated and USB-C connectors on the shared
+render and capture endpoints. It sends the PortCls jack-info-change event
+for attach, microphone confirmation and detach. The adapter receives changes
+through the route subscription and releases it before PortCls teardown.
+Only the hardware routing path retains its existing active-stream checks.
+
+The existing playback stream follows the output route when the accessory
+changes. Capture selects the confirmed input when the pin enters RUN.
+
 ## FM receiver
 
 The FM receiver's 32 kHz I2S enters the AFE on CONNSYS I2S and reaches

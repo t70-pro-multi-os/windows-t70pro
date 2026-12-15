@@ -437,7 +437,9 @@ if '--test' in sys.argv and pmic_wake:
 if '--test' in sys.argv and buttons:
     decoder=root/'Platforms/Teclast/t70proPkg/Tools/decode-buttons-diag.py'
     checked=[*sources,w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/HeadsetInterface.h',w/'MtkButtons/ButtonsDiag.h',
-             w/'MtkButtons/PowerKeyInterface.h',w/'MtkButtons/ButtonsCoreTest.c',w/'MtkButtons/DriverTest.c',decoder,
+             w/'MtkButtons/PowerKeyInterface.h',w/'MtkButtons/HeadsetRouteInterface.h',w/'MtkGpio/HeadsetPinsInterface.h',
+             root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',
+             w/'MtkButtons/ButtonsCoreTest.c',w/'MtkButtons/DriverTest.c',decoder,
              w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',
              root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
              inf_source,Path(__file__).resolve(),w/'test-request.py']

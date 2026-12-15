@@ -30,6 +30,11 @@ NTSTATUS MtkAudioEndpointOpen(MTK_AUDIO_ENDPOINT *O,PDEVICE_OBJECT D,PIRP I,PUNK
  PRESOURCELIST Resources,MTK_WAVECYCLIC_PORT_OWNER *Wave){
  return MtkAudioEndpointOpenUsing(O,D,I,Parent,Resources,Wave,CreatePlain,nullptr);
 }
+static NTSTATUS CreateJack(PUNKNOWN P,const void *,MtkTopologyMiniport **M){return MtkTopologyMiniport::CreateWithJack(P,M);}
+NTSTATUS MtkAudioEndpointOpenWithJack(MTK_AUDIO_ENDPOINT *O,PDEVICE_OBJECT D,PIRP I,PUNKNOWN Parent,
+ PRESOURCELIST Resources,MTK_WAVECYCLIC_PORT_OWNER *Wave){
+ return MtkAudioEndpointOpenUsing(O,D,I,Parent,Resources,Wave,CreateJack,nullptr);
+}
 NTSTATUS MtkAudioEndpointOpenUsing(MTK_AUDIO_ENDPOINT *O,PDEVICE_OBJECT D,PIRP I,PUNKNOWN Parent,
  PRESOURCELIST Resources,MTK_WAVECYCLIC_PORT_OWNER *Wave,MTK_TOPOLOGY_CREATOR Creator,const void *Context){
  if(!O||!D||!I||!Parent||!Resources||!Wave||!Creator||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;

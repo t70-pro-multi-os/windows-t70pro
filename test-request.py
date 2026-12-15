@@ -596,6 +596,12 @@ elif args.test_name=='MtkButtons':
               'simulated ACCDET volume samples merged with keypad presses, detach and D0 release',
               'PASSIVE-only MtkButtonsDiag record: reasons, flush limit, heartbeat intervals, event ring and registry failures',
               'kernel/WDF/MMIO/PMIC entry and inbox interface are mocks; no Windows load, OS suspend or physical wake']
+elif args.test_name=='MtkAudioHeadset':
+    coverage=['PnP arrival queues a later discovery and the watcher subscribes to exactly one KPD0 route provider',
+              'packed headphone and microphone state, stale sequence rejection, and no requery on a state update',
+              'query-remove drops the interface, canceled removal reopens and resubscribes, and removal clears state',
+              'multitarget ambiguity, failed unsubscribe retains the interface, and close drains target storage',
+              'actual ARM64 MtkAudio watcher with WDF I/O targets, PnP notifications and the route provider mocked']
 elif args.test_name=='MtkBattery':
     coverage=['battery class tag, capacity, alert ordering and status callbacks',
               'ACST fallback and power-change notification, stale samples and D0 exit',

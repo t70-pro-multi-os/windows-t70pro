@@ -59,6 +59,11 @@ public:
  ULONGLONG OutputPollAt=0;
  MTK_HEADPHONE_CODEC *Headphone=nullptr;
  KMUTEX OutputLock;
+ // JackLock serializes worker notifications with subdevice withdrawal.
+ // The provider callback signals Changed and never enters this lock.
+ KMUTEX JackLock;
+ MTK_AUDIO_JACK_MONITOR *JackMonitor=nullptr;
+ bool JacksPublished=false;
  bool HeadphoneActive(){return InterlockedCompareExchange(&HeadphoneOwned,0,0)!=0;}
  bool Recorded=false;
  bool Speaker(){return InterlockedCompareExchange(&SpeakerOn,0,0)!=0;}
@@ -446,6 +451,7 @@ public:
   KeInitializeSpinLock(&O->RefLock);KeInitializeEvent(&O->Changed,NotificationEvent,FALSE);
   KeInitializeMutex(&O->AmpLock,0);KeInitializeMutex(&O->DiagOrder,0);KeInitializeMutex(&O->DiagLock,0);
   KeInitializeMutex(&O->StreamLock,0);KeInitializeMutex(&O->OutputLock,0);
+  KeInitializeMutex(&O->JackLock,0);
   KeInitializeSpinLock(&O->DiagSpin);
   NTSTATUS Codec=MtkAudioCodecPowerCreate(&O->CodecPower,CodecAdda,O);
   if(Codec!=STATUS_SUCCESS){O->~Runtime();ExFreePoolWithTag(O,Tag);return Codec;}
@@ -889,6 +895,40 @@ public:
  }
  NTSTATUS OutputPollStatus=STATUS_SUCCESS;
 
+ /* The notifier may wake the worker before both filters have registered.
+    The start path publishes their lifetime under JackLock once ready. */
+ static void JackSignal(void *C){static_cast<Runtime *>(C)->Wake();}
+ void OpenJackMonitor(){
+  Acquire(&JackLock);
+  if(Amplifiers)(void)MtkAudioJackMonitorOpen(Amplifiers,Device,JackSignal,this,&JackMonitor);
+  Drop(&JackLock);
+ }
+ void PublishJacks(){
+  Acquire(&JackLock);
+  JacksPublished=JackMonitor!=nullptr;
+  const bool Ready=JacksPublished;
+  Drop(&JackLock);
+  if(Ready)Wake();
+ }
+ void ServiceJacks(){
+  Acquire(&JackLock);
+  if(JacksPublished){
+   MTK_AUDIO_JACK_STATE Jack={};
+   MtkAudioJackMonitorRead(JackMonitor,&Jack);
+   if(Endpoint.Miniport)Endpoint.Miniport->JackConnected((Jack.Flags&MTK_AUDIO_JACK_OUTPUT)!=0);
+   MtkAudioCaptureJackConnected(Capture,(Jack.Flags&MTK_AUDIO_JACK_MIC)!=0);
+  }
+  Drop(&JackLock);
+ }
+ NTSTATUS CloseJackMonitor(){
+  Acquire(&JackLock);
+  JacksPublished=false;
+  NTSTATUS S=JackMonitor?MtkAudioJackMonitorClose(JackMonitor):STATUS_SUCCESS;
+  if(S==STATUS_SUCCESS)JackMonitor=nullptr;
+  Drop(&JackLock);
+  return S;
+ }
+
  // With a speaker, microphone and FM refusals never fail Start. Errors are
  // recorded as MtkCapture* and MtkFmCapture*.
  static NTSTATUS CaptureAccess(void *C){
@@ -908,7 +948,8 @@ public:
  }
  NTSTATUS OpenCapture(PIRP I,PRESOURCELIST R){
   MTK_AUDIO_CAPTURE_PLATFORM C={Device,Pdo,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
-   &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,CaptureAccess,this,CodecPower,CaptureInput};
+   &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,
+   CaptureAccess,this,CodecPower,CaptureInput,JackMonitor!=nullptr};
   MtkAudioCapture *M=nullptr;NTSTATUS S=MtkAudioCaptureOpen(&M,I,static_cast<IAdapterPowerManagement *>(this),R,C);
   Capture=M;return S;
  }
@@ -938,6 +979,8 @@ NTSTATUS MtkAudioCyclicRelease(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  if(!Slot||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  auto O=(Runtime *)Slot->Runtime;if(!O){Slot->CleanupStatus=STATUS_SUCCESS;return STATUS_SUCCESS;}
  InterlockedExchange(&O->OutputMonitor,0);
+ NTSTATUS S=O->CloseJackMonitor();
+ if(S!=STATUS_SUCCESS){Slot->CleanupStatus=S;return S;}
  // Final diagnostic record; no diagnostic I/O after this point.
  O->DiagClose(true);
  // The microphone is serialized by its own lock (then the IRQ executor and the
@@ -945,7 +988,7 @@ NTSTATUS MtkAudioCyclicRelease(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  // owner likewise (its lock, then the IRQ executor). Both are quiesced
  // (stopped, withdrawn) before and closed after the board teardown, all
  // outside StreamLock, so no path waits on another.
- NTSTATUS S=O->Capture?MtkAudioCaptureQuiesce(O->Capture):STATUS_SUCCESS;
+ S=O->Capture?MtkAudioCaptureQuiesce(O->Capture):STATUS_SUCCESS;
  if(S==STATUS_SUCCESS&&O->Fm)S=MtkFmCaptureQuiesce(O->Fm);
  if(S!=STATUS_SUCCESS){Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;return Slot->CleanupStatus;}
  // No NewStream or stream reclaim runs while the board is taken down.
@@ -989,7 +1032,7 @@ static bool ActiveRuntime(Runtime *O){
  auto &B=O->Board;
  return B.Started||B.Powered||O->Speaker()||O->HeadphoneActive()||B.Mapping.Mapping.VirtualBase||B.Lease||B.Irq.Initialized||
   O->Factory.Stream||O->Factory.Buffer.Channel||O->Factory.Published||
-  O->Endpoint.Registered||O->Endpoint.Connected||B.Port.Registered||MtkAudioCaptureActive(O->Capture)||
+  O->Endpoint.Registered||O->Endpoint.Connected||B.Port.Registered||O->JackMonitor||MtkAudioCaptureActive(O->Capture)||
   MtkFmCaptureActive(O->Fm);
 }
 NTSTATUS MtkAudioCyclicQueryRelease(MTK_AUDIO_CYCLIC_DEVICE *Slot){
@@ -1006,6 +1049,7 @@ NTSTATUS MtkAudioCyclicSurpriseRemove(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  if(!O)return STATUS_SUCCESS;
  O->DiagClose(false);
  InterlockedExchange(&O->OutputMonitor,0);
+ NTSTATUS JackStatus=O->CloseJackMonitor();
  InterlockedExchange(&O->PlatformLost,1);
  MtkAudioCodecSealAfe(O->CodecPower);
  (void)Runtime::StopOutput(O,true,false);
@@ -1018,6 +1062,7 @@ NTSTATUS MtkAudioCyclicSurpriseRemove(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  NTSTATUS Removed=O->Board.Irq.Initialized?MtkAfeIrqRecoverySurpriseRemove(&O->Board.Irq,Runtime::DrainService,O):STATUS_SUCCESS;
  Runtime::Drop(&O->StreamLock);
  if(Removed!=STATUS_SUCCESS){Slot->CleanupStatus=Removed;return Removed;}
+ if(JackStatus!=STATUS_SUCCESS){Slot->CleanupStatus=JackStatus;return JackStatus;}
  // Disconnect is not proof of DMA completion. Never use normal MMIO Close or
  // free a buffer still referenced by hardware. Production admission remains
  // sealed until bus quiescence plus final REMOVE/unload ownership is supplied.
@@ -1105,13 +1150,15 @@ NTSTATUS MtkAudioCyclicStart(MTK_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP
  if(S!=STATUS_SUCCESS&&!O->Recorded)O->Record(MtkAudioStageBoard,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
  if(S==STATUS_SUCCESS){
   O->StartMark(MtkAudioStageEndpoint);
+  O->OpenJackMonitor();
   if(O->CaptureOnly){
    // The shared IRQ needs the internal Wave port. Leave its render filter
    // unpublished and require at least one usable capture endpoint.
    const NTSTATUS Mic=O->OpenCapture(I,R);
    const NTSTATUS Fm=O->OpenFm(I,R);
    if(Mic!=STATUS_SUCCESS&&Fm!=STATUS_SUCCESS)S=NT_SUCCESS(Mic)?STATUS_DEVICE_NOT_READY:Mic;
-  }else S=MtkAudioEndpointOpen(&O->Endpoint,D,I,O,R,&O->Board.Port);
+  }else if(O->JackMonitor)S=MtkAudioEndpointOpenWithJack(&O->Endpoint,D,I,O,R,&O->Board.Port);
+  else S=MtkAudioEndpointOpen(&O->Endpoint,D,I,O,R,&O->Board.Port);
   if(S==STATUS_SUCCESS){ // slot owns runtime
    ULONG Value=O->Found;
    if(O->CaptureOnly)Value|=MTK_AUDIO_START_CAPTURE_ONLY|MTK_AUDIO_AMP_PROFILE_ABSENT;
@@ -1129,6 +1176,7 @@ NTSTATUS MtkAudioCyclicStart(MTK_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP
     InterlockedExchange(&O->OutputMonitor,1);
     O->Wake();
    }
+   O->PublishJacks();
    return STATUS_SUCCESS;
   }
   O->Record(MtkAudioStageEndpoint,NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S,0,0);
@@ -1190,6 +1238,7 @@ void Runtime::Thread(void *Context){
   // A pin PortCls closed: its stream is stopped and freed first.
   ULONG Retry=State==Live?O->ReclaimService():0;
   ULONG Wait=State==Live?O->DiagService():0;
+  if(State==Live)O->ServiceJacks();
   ULONG Route=State==Live?O->PollOutput():0;
   if(Route&&(!Wait||Route<Wait))Wait=Route;
   if(Retry&&(!Wait||Retry<Wait))Wait=Retry;
@@ -1204,19 +1253,21 @@ NTSTATUS Runtime::Retire(MTK_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  *Token=nullptr;auto O=static_cast<Runtime *>(Slot->Runtime);if(!O)return STATUS_SUCCESS;
  Slot->Removing=true;
  InterlockedExchange(&O->OutputMonitor,0);
+ NTSTATUS JackStatus=O->CloseJackMonitor();
+ if(JackStatus!=STATUS_SUCCESS)Slot->CleanupStatus=JackStatus;
  InterlockedExchange(&O->PlatformLost,1);
  O->DiagClose(false);
  MtkAudioCodecSealAfe(O->CodecPower);
  (void)StopOutput(O,true,false);
  Acquire(&O->StreamLock);
  if(O->PowerRegistered){(void)PcUnregisterAdapterPowerManagement(O->Device);O->PowerRegistered=false;}
- // Amplifier targets are children of a framework parent on this FDO. Delete
- // them before PortCls can delete the FDO; never defer this to the CPU worker.
- O->ReleaseAmplifiers();
+ // The subscription can still need the framework parent after a refused
+ // close. Once it drains, release the amplifier targets on this FDO.
+ if(JackStatus==STATUS_SUCCESS)O->ReleaseAmplifiers();
  auto &B=O->Board;
  NTSTATUS Calls=B.Port.Miniport?B.Port.Miniport->QuiesceCalls():STATUS_SUCCESS;
  if(Calls!=STATUS_SUCCESS)Slot->CleanupStatus=Calls;
- bool Eligible=Calls==STATUS_SUCCESS&&!Slot->SurpriseRemoved&&!O->Capture&&!O->Fm&&O->Factory.Closing&&!B.BeforeIrqClose&&!B.Started&&
+ bool Eligible=JackStatus==STATUS_SUCCESS&&Calls==STATUS_SUCCESS&&!Slot->SurpriseRemoved&&!O->Capture&&!O->Fm&&O->Factory.Closing&&!B.BeforeIrqClose&&!B.Started&&
   (!B.Irq.Initialized||B.Irq.Closed)&&!B.Irq.Owner.Interrupt&&!B.Irq.Work&&!B.Irq.Owner.ConnectionUnknown&&
   !O->Endpoint.Connected&&!O->Endpoint.Registered&&!B.Port.Registered&&
   O->Endpoint.Closing&&B.Port.PublicationClosed&&

@@ -159,7 +159,7 @@ typedef struct {KSDATAFORMAT DataRange;ULONG MaximumChannels,MinimumBitsPerSampl
 #define PCFILTER_NODE ((ULONG)-1)
 typedef struct {ULONG DataRangesCount;KSDATAFORMAT **DataRanges;ULONG DataFlow,Communication;const GUID *Category,*Name;} KSPIN_DESCRIPTOR;
 typedef struct {ULONG MaxGlobalInstanceCount,MaxFilterInstanceCount,MinFilterInstanceCount;const void *AutomationTable;KSPIN_DESCRIPTOR KsPinDescriptor;} PCPIN_DESCRIPTOR;
-typedef struct {ULONG Version;void *AutomationTable;ULONG PinSize,PinCount;const PCPIN_DESCRIPTOR *Pins;ULONG NodeSize,NodeCount;const void *Nodes;ULONG ConnectionCount;const void *Connections;ULONG CategoryCount;const GUID *Categories;} PCFILTER_DESCRIPTOR,*PPCFILTER_DESCRIPTOR;
+typedef struct {ULONG Version;const void *AutomationTable;ULONG PinSize,PinCount;const PCPIN_DESCRIPTOR *Pins;ULONG NodeSize,NodeCount;const void *Nodes;ULONG ConnectionCount;const void *Connections;ULONG CategoryCount;const GUID *Categories;} PCFILTER_DESCRIPTOR,*PPCFILTER_DESCRIPTOR;
 typedef KSDATAFORMAT KSDATARANGE,*PKSDATARANGE;
 typedef struct {ULONG FromNode,FromNodePin,ToNode,ToNodePin;} PCCONNECTION_DESCRIPTOR;
 typedef struct {ULONG Flags;const void *AutomationTable;const GUID *Type,*Name;} PCNODE_DESCRIPTOR;
@@ -168,6 +168,22 @@ typedef PCPROPERTY_REQUEST *PPCPROPERTY_REQUEST;
 typedef NTSTATUS (*PCPFNPROPERTY_HANDLER)(PPCPROPERTY_REQUEST);
 struct PCPROPERTY_ITEM {const GUID *Set;ULONG Id,Flags;PCPFNPROPERTY_HANDLER Handler;};
 struct PCPROPERTY_REQUEST {PUNKNOWN MajorTarget,MinorTarget;ULONG Node;const PCPROPERTY_ITEM *PropertyItem;ULONG Verb,InstanceSize;void *Instance;ULONG ValueSize;void *Value;PIRP Irp;};
+struct KSEVENT_ENTRY {};
+typedef KSEVENT_ENTRY *PKSEVENT_ENTRY;
+struct PCEVENT_REQUEST;
+typedef PCEVENT_REQUEST *PPCEVENT_REQUEST;
+typedef NTSTATUS (*PCPFNEVENT_HANDLER)(PPCEVENT_REQUEST);
+struct PCEVENT_ITEM {const GUID *Set;ULONG Id,Flags;PCPFNEVENT_HANDLER Handler;};
+struct PCEVENT_REQUEST {PUNKNOWN MajorTarget,MinorTarget;ULONG Node;const PCEVENT_ITEM *EventItem;PKSEVENT_ENTRY EventEntry;ULONG Verb;PIRP Irp;};
+#define PCEVENT_ITEM_FLAG_ENABLE 1U
+#define PCEVENT_VERB_ADD 1U
+#define PCEVENT_VERB_REMOVE 2U
+#define PCEVENT_VERB_SUPPORT 4U
+class IPortEvents:public IUnknown {
+public:
+ virtual void AddEventToEventList(PKSEVENT_ENTRY)=0;
+ virtual void GenerateEventList(GUID *,ULONG,BOOLEAN,ULONG,BOOLEAN,ULONG)=0;
+};
 struct PCAUTOMATION_TABLE {ULONG PropertyItemSize,PropertyCount;const PCPROPERTY_ITEM *Properties;ULONG MethodItemSize,MethodCount;const void *Methods;ULONG EventItemSize,EventCount;const void *Events;ULONG Reserved;};
 
 class IMiniportTopology:public IUnknown {public:

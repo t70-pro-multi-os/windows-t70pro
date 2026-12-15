@@ -570,9 +570,22 @@ int main(){
  Reset();
  {
   MTK_AUDIO_CAPTURE_PLATFORM Routed=Platform();
-  Routed.SelectInput=SelectInputFixture;InputFixture=MtkCaptureInputHeadset;
+  Routed.SelectInput=SelectInputFixture;Routed.WithJack=true;InputFixture=MtkCaptureInputHeadset;
   M=nullptr;
   C(MtkAudioCaptureOpen(&M,&Irp,&Adapter,&List,Routed)==STATUS_SUCCESS&&M);
+  PPCFILTER_DESCRIPTOR Desc=nullptr;
+  C(Topo->Mini->GetDescription(&Desc)==0&&Desc->AutomationTable);
+  const auto Props=static_cast<const PCAUTOMATION_TABLE *>(Desc->AutomationTable);
+  C(Props->PropertyCount==2);
+  ULONG Jack[16]={},PinId=0;
+  PCPROPERTY_REQUEST Read={};
+  Read.MajorTarget=Topo->Mini;Read.PropertyItem=&Props->Properties[0];Read.Verb=1;
+  Read.Instance=&PinId;Read.InstanceSize=sizeof(PinId);Read.Value=Jack;Read.ValueSize=sizeof(Jack);
+  C(Read.PropertyItem->Handler(&Read)==0&&Jack[1]==2&&Jack[2]==4&&Jack[8]==1&&Jack[9]==4&&Jack[15]==0);
+  MtkAudioCaptureJackConnected(M,true);
+  C(Read.PropertyItem->Handler(&Read)==0&&Jack[8]==1&&Jack[15]==1);
+  MtkAudioCaptureJackConnected(M,false);
+  C(Read.PropertyItem->Handler(&Read)==0&&Jack[8]==1&&Jack[15]==0);
   Pin P;C(OpenPin(P)==STATUS_SUCCESS);
   C(Run(P)==STATUS_NOT_SUPPORTED&&PoweredDown());
   SharedCodecFixture=TRUE;Pmic[0x239c]=0x0014;Afe[0x124]=1;

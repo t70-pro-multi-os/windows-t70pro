@@ -18,12 +18,21 @@ const GUID General={0x97e99ba0,0xbdea,0x11cf,{0xa5,0xd6,0x28,0xdb,4,0xc1,0,0}};
 constexpr ULONG Get=1,Basic=0x200,JackDescription=1;
 const PCPROPERTY_ITEM Property={&JackSet,JackDescription,Get|Basic,MtkMicTopologyMiniport::JackProperty};
 const PCAUTOMATION_TABLE Automation={sizeof Property,1,&Property,0,0,nullptr,0,0,nullptr,0};
+const GUID JackChange={0xdd4f192e,0x3b78,0x49ad,{0xa5,0x34,0x2c,0x31,0x5b,0x82,0x20,0x00}};
+const PCPROPERTY_ITEM SharedProperties[]={
+ {&JackSet,JackDescription,Get|Basic,MtkMicTopologyMiniport::SharedJackProperty},
+ {&JackSet,2,Get|Basic,MtkMicTopologyMiniport::SharedJackProperty}
+};
+const PCEVENT_ITEM SharedEvent={&JackChange,KSEVENT_PINCAPS_JACKINFOCHANGE,
+ PCEVENT_ITEM_FLAG_ENABLE,MtkMicTopologyMiniport::SharedJackEvent};
+const PCAUTOMATION_TABLE SharedAutomation={sizeof SharedProperties[0],2,SharedProperties,
+ 0,0,nullptr,sizeof SharedEvent,1,&SharedEvent,0};
 // KSMULTIPLE_ITEM followed by one KSJACK_DESCRIPTION.
-struct Jack {
+struct IntegratedJack {
  ULONG Size,Count;
  ULONG ChannelMapping,Color,ConnectionType,GeoLocation,GenLocation,PortConnection,IsConnected;
 };
-static_assert(sizeof(Jack)==36,"jack wire layout");
+static_assert(sizeof(IntegratedJack)==36,"jack wire layout");
 // KSPROPERTY_DESCRIPTION without members.
 struct Support {ULONG Access,Size;GUID Type;ULONG TypeId,TypeFlags,Lists,Reserved;};
 static_assert(sizeof(Support)==40,"KS support wire layout");
@@ -36,7 +45,7 @@ static_assert(KSAUDIO_SPEAKER_MONO==4&&eConnTypeUnknown==0&&eGeoLocNotApplicable
 #endif
 // One built-in microphone: mono, internal, integrated, always present. The
 // stock sources give no mounting position, so no geometric location claim.
-constexpr Jack Value={sizeof(Jack),1,4,0,0,14,1,1,1};
+constexpr IntegratedJack Value={sizeof(IntegratedJack),1,4,0,0,14,1,1,1};
 bool Overlap(const void *A,size_t N,const void *B,size_t M){
  uintptr_t X=(uintptr_t)A,Y=(uintptr_t)B;
  return N>UINTPTR_MAX-X||M>UINTPTR_MAX-Y||(N&&M&&X<Y+M&&Y<X+N);
@@ -56,11 +65,26 @@ MtkMicTopologyMiniport::MtkMicTopologyMiniport(PUNKNOWN P)
  Filter.PinSize=sizeof Pins[0];Filter.PinCount=2;Filter.Pins=Pins;
  Filter.NodeSize=sizeof(PCNODE_DESCRIPTOR);Filter.ConnectionCount=1;Filter.Connections=&Connection;
 }
-NTSTATUS MtkMicTopologyMiniport::Create(PUNKNOWN P,MtkMicTopologyMiniport **Out){
+NTSTATUS MtkMicTopologyMiniport::Create(PUNKNOWN P,MtkMicTopologyMiniport **Out,bool WithJack){
  if(!P||!Out||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  void *M=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(MtkMicTopologyMiniport),Tag);
  if(!M)return STATUS_INSUFFICIENT_RESOURCES;
- P->AddRef();*Out=new(M) MtkMicTopologyMiniport(P);return STATUS_SUCCESS;
+ P->AddRef();auto Topo=new(M) MtkMicTopologyMiniport(P);
+ if(WithJack){
+  Topo->Jack.Configure(0,true);
+  Topo->Pins[0].AutomationTable=nullptr;
+  Topo->Filter.AutomationTable=&SharedAutomation;
+ }
+ *Out=Topo;return STATUS_SUCCESS;
+}
+NTSTATUS MtkMicTopologyMiniport::SharedJackProperty(PPCPROPERTY_REQUEST R){
+ if(!R||!R->MajorTarget)return STATUS_INVALID_PARAMETER;
+ auto M=static_cast<MtkMicTopologyMiniport *>(R->MajorTarget);
+ return M->Jack.Property(R,M,sizeof(*M));
+}
+NTSTATUS MtkMicTopologyMiniport::SharedJackEvent(PPCEVENT_REQUEST R){
+ if(!R||!R->MajorTarget)return STATUS_INVALID_PARAMETER;
+ return static_cast<MtkMicTopologyMiniport *>(R->MajorTarget)->Jack.Event(R);
 }
 NTSTATUS MtkMicTopologyMiniport::QueryInterface(REFIID I,void **Out){
  if(!Out)return STATUS_INVALID_PARAMETER;*Out=nullptr;
@@ -77,11 +101,12 @@ NTSTATUS MtkMicTopologyMiniport::Init(PUNKNOWN Adapter,PRESOURCELIST Resources,P
  (void)Resources;
  if(!Adapter||!Port||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  if(Initialized||InterlockedCompareExchange(&Closed,0,0))return STATUS_INVALID_DEVICE_STATE;
+ Jack.Init(Port);
  Initialized=true;return STATUS_SUCCESS;
 }
 NTSTATUS MtkMicTopologyMiniport::Close(){
  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
- InterlockedExchange(&Closed,1);return STATUS_SUCCESS;
+ InterlockedExchange(&Closed,1);return Jack.Close();
 }
 NTSTATUS MtkMicTopologyMiniport::GetDescription(PPCFILTER_DESCRIPTOR *Out){
  if(!Out||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
@@ -110,10 +135,10 @@ NTSTATUS MtkMicTopologyMiniport::JackProperty(PPCPROPERTY_REQUEST R){
  if(PinId!=0)return STATUS_INVALID_PARAMETER;
  const ULONG Verb=R->Verb&~ULONG(0x10000000); // KSPROPERTY_TYPE_TOPOLOGY routing modifier
  if(Verb==Get){
-  if(!R->ValueSize){R->ValueSize=sizeof(Jack);return STATUS_BUFFER_OVERFLOW;}
-  if(R->ValueSize<sizeof(Jack))return STATUS_BUFFER_TOO_SMALL;
-  if(!R->Value||Overlap(R->Value,sizeof(Jack),R,sizeof(*R)))return STATUS_INVALID_PARAMETER;
-  memcpy(R->Value,&Value,sizeof Value);R->ValueSize=sizeof(Jack);return STATUS_SUCCESS;
+  if(!R->ValueSize){R->ValueSize=sizeof(Value);return STATUS_BUFFER_OVERFLOW;}
+  if(R->ValueSize<sizeof(Value))return STATUS_BUFFER_TOO_SMALL;
+  if(!R->Value||Overlap(R->Value,sizeof(Value),R,sizeof(*R)))return STATUS_INVALID_PARAMETER;
+  memcpy(R->Value,&Value,sizeof Value);R->ValueSize=sizeof(Value);return STATUS_SUCCESS;
  }
  if(Verb==Basic){
   if(!R->ValueSize){R->ValueSize=sizeof(Support);return STATUS_BUFFER_OVERFLOW;}

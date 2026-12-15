@@ -29,6 +29,7 @@ public:
  NTSTATUS Quiesce();
  NTSTATUS Close();
  void Seal();
+ void JackConnected(bool Present){if(Topo)Topo->JackConnected(Present);}
  bool Busy() const{return WaveRegistered||TopoRegistered||Connected||Active||Codec||WavePort||TopoPort;}
  STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID I,void **Out) override{
   if(!Out)return STATUS_INVALID_PARAMETER;*Out=nullptr;
@@ -363,7 +364,7 @@ NTSTATUS MtkAudioCapture::Open(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PR
  auto H=new(M) MtkAudioCapture(Parent,Platform);
  auto D=Platform.Device;ULONG Step=1;
  NTSTATUS R=MtkCaptureMiniport::Create(H,&H->Wave);
- if(R==STATUS_SUCCESS){Step=2;R=MtkMicTopologyMiniport::Create(static_cast<IUnknown *>(H),&H->Topo);}
+ if(R==STATUS_SUCCESS){Step=2;R=MtkMicTopologyMiniport::Create(static_cast<IUnknown *>(H),&H->Topo,Platform.WithJack);}
  if(R==STATUS_SUCCESS){Step=3;R=Exact(PcNewPort(&H->TopoPort,PortTopology));if(!R&&!H->TopoPort)R=STATUS_DEVICE_DATA_ERROR;}
  if(R==STATUS_SUCCESS){Step=4;R=Exact(H->TopoPort->Init(D,Irp,static_cast<IMiniportTopology *>(H->Topo),Parent,Resources));}
  if(R==STATUS_SUCCESS){Step=5;R=Exact(PcNewPort(&H->WavePort,PortWaveCyclic));if(!R&&!H->WavePort)R=STATUS_DEVICE_DATA_ERROR;}
@@ -443,4 +444,5 @@ NTSTATUS MtkAudioCaptureClose(MtkAudioCapture *C){
  return C->Close();
 }
 void MtkAudioCaptureSeal(MtkAudioCapture *C){if(C&&KeGetCurrentIrql()==PASSIVE_LEVEL)C->Seal();}
+void MtkAudioCaptureJackConnected(MtkAudioCapture *C,bool Present){if(C)C->JackConnected(Present);}
 bool MtkAudioCaptureActive(MtkAudioCapture *C){return C&&C->Busy();}
