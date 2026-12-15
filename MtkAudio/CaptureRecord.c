@@ -37,17 +37,24 @@ static int32_t GpioRead(void *Context,MTK_AUDIO_REGION Region,uint32_t Offset,ui
     return STATUS_INVALID_PARAMETER;
   *Value=READ_REGISTER_ULONG((volatile ULONG *)(Page+Offset));return 0;
 }
-NTSTATUS MtkCapturePinsVerify(MTK_CAPTURE_PINS_RESULT *Result){
+static NTSTATUS VerifyPins(MTK_CAPTURE_PINS_RESULT *Result,
+                            MTK_CAPTURE_PINS_RESULT (*Check)(const MTK_AUDIO_PLATFORM_IO *)){
   if(!Result||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
   RtlZeroMemory(Result,sizeof *Result);Result->Code=MtkCapturePinsInvalid;
   PHYSICAL_ADDRESS P;P.QuadPart=(LONGLONG)MTK_AUDIO_REGION_BASE(MtkAudioGpio);
   volatile UCHAR *Page=(volatile UCHAR *)MmMapIoSpaceEx(P,MTK_AUDIO_REGION_BYTES,PAGE_READONLY|PAGE_NOCACHE);
   if(!Page)return STATUS_INSUFFICIENT_RESOURCES;
   MTK_AUDIO_PLATFORM_IO Io={(void *)Page,GpioRead};
-  *Result=MtkCapturePinsCheck(&Io);
+  *Result=Check(&Io);
   MmUnmapIoSpace((void *)Page,MTK_AUDIO_REGION_BYTES);
   if(Result->Code==MtkCapturePinsReady)return STATUS_SUCCESS;
   return Result->Code==MtkCapturePinsReadFailed&&!NT_SUCCESS(Result->Status)?Result->Status:STATUS_DEVICE_NOT_READY;
+}
+NTSTATUS MtkCapturePinsVerify(MTK_CAPTURE_PINS_RESULT *Result){
+  return VerifyPins(Result,MtkCapturePinsCheck);
+}
+NTSTATUS MtkPlaybackPinsVerify(MTK_CAPTURE_PINS_RESULT *Result){
+  return VerifyPins(Result,MtkPlaybackPinsCheck);
 }
 void MtkCaptureSleep(void *Context,uint32_t Microseconds){
   LARGE_INTEGER Delay;(void)Context;

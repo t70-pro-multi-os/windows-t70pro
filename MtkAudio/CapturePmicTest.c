@@ -21,12 +21,13 @@ static NTSTATUS ModelGetInterface(ULONG Version,PPRM_INTERFACE Interface);
 #include "CapturePmic.c"
 static unsigned Allocations,Frees,FailAllocation;
 PVOID ExAllocatePool2(ULONGLONG Flags,size_t Bytes,ULONG Tag){
-  if(Flags!=POOL_FLAG_NON_PAGED||Tag!=0x43433754u||!Bytes)abort();
+  if(Flags!=POOL_FLAG_NON_PAGED||(Tag!=0x43433754u&&Tag!=0x70683754u)||!Bytes)abort();
   if(FailAllocation){--FailAllocation;return NULL;}
   ++Allocations;return calloc(1,Bytes);
 }
-VOID ExFreePoolWithTag(PVOID P,ULONG Tag){if(!P||Tag!=0x43433754u)abort();++Frees;free(P);}
+VOID ExFreePoolWithTag(PVOID P,ULONG Tag){if(!P||(Tag!=0x43433754u&&Tag!=0x70683754u))abort();++Frees;free(P);}
 #include "CaptureCodec.c"
+#include "HeadphoneCodec.c"
 #define CHECK(X) do{if(!(X)){fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#X);exit(1);}}while(0)
 
 /* The request ABI repeated in CapturePmic.h is the firmware's. */
@@ -38,6 +39,8 @@ SAME_FIELD(Generation);SAME_FIELD(Result);SAME_FIELD(Address);SAME_FIELD(Value);
 SAME_FIELD(Reserved0);SAME_FIELD(Reserved);
 _Static_assert(MTK_CAPTURE_PMIC_VERSION==MTK_PMIC_BROKER_VERSION_AUDIO,"version");
 _Static_assert(MTK_CAPTURE_PMIC_CAP_AUDIO==MTK_PMIC_BROKER_CAP_AUDIO_LEASE,"capability");
+_Static_assert(MTK_HEADPHONE_PMIC_VERSION==MTK_PMIC_BROKER_VERSION_HEADPHONE,"headphone version");
+_Static_assert(MTK_HEADPHONE_PMIC_CAP_AUDIO==MTK_PMIC_BROKER_CAP_HEADPHONE,"headphone capability");
 _Static_assert(MtkCapturePmicOpQuery==MtkPmicBrokerQuery&&MtkCapturePmicOpStep==MtkPmicBrokerStep&&
   MtkCapturePmicOpAck==MtkPmicBrokerAck&&MtkCapturePmicOpAcquire==MtkPmicBrokerAcquireAudioLease&&
   MtkCapturePmicOpRelease==MtkPmicBrokerReleaseAudioLease&&
@@ -83,7 +86,9 @@ static MTK_PMIC_BROKER_IO_STATUS WacsWrite(void *C,uint32_t Offset,uint32_t Valu
     unsigned Address=Value&0xFFFF;
     CHECK(Address<0x8000);
     if(Value&0x20000000U){
-      ++Writes;CHECK(MtkPmicBrokerAudioAddressAllowed(Address));
+      ++Writes;
+      CHECK(Broker.AudioLeaseVersion==MTK_PMIC_BROKER_VERSION_HEADPHONE?
+            MtkPmicBrokerHeadphoneAddressAllowed(Address):MtkPmicBrokerAudioAddressAllowed(Address));
       if(Address!=IgnoreWrite)Registers[Address]=(uint16_t)Data;
     }else{Channel=6;Response=Registers[Address];}
   }
@@ -158,7 +163,56 @@ static int32_t PmicRead(void *C,uint32_t A,uint32_t *V){
 static void UplinkSleep(void *C,uint32_t Us){CHECK(C==&Pmic);Time+=(ULONGLONG)Us*10U;}
 static const MTK_CAPTURE_UPLINK_IO Uplink={&Pmic,AfeUpdate,PmicUpdate,PmicRead,UplinkSleep};
 
+static void HeadphoneSessions(void){
+  MTK_HEADPHONE_CODEC *Headphone=NULL;
+  Reset();
+  Legacy=1;
+  CHECK(MtkHeadphoneCodecOpen(&Headphone)==STATUS_NOT_SUPPORTED);
+  CHECK(!Headphone&&!Broker.AudioLeaseToken&&!Writes&&Locks==Unlocks);
+  Legacy=0;
+  Broker.AudioLeaseToken=99;
+  ULONGLONG Before=Time;
+  CHECK(MtkHeadphoneCodecOpen(&Headphone)==STATUS_DEVICE_BUSY&&!Headphone&&Time==Before);
+  CHECK(Broker.AudioLeaseToken==99&&!Writes&&Locks==Unlocks);
+  Broker.AudioLeaseToken=0;
+  Registers[0x2408]=0x4000; /* Rest-of-word and protection policy are inherited. */
+  Registers[0x242a]=0x1055; /* Analog trim must survive. */
+  Registers[0x2394]=0x0060; /* v10 ACCDET analog discharge. */
+  Registers[0x22b4]=0x81f7; /* Force RX protocol 1 while preserving TX fields. */
+  Registers[0x220c]|=1;   /* v10 ACCDET clock is separate from audio clocks. */
+  CHECK(MtkHeadphoneCodecOpen(&Headphone)==STATUS_SUCCESS&&Headphone->Pmic.Lease);
+  CHECK(MtkCapturePmicUpdate(&Headphone->Pmic,0x2408,0x3000,0x3000)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkCapturePmicUpdate(&Headphone->Pmic,0x242a,0xffff,0)==STATUS_INVALID_PARAMETER);
+  CHECK(MtkHeadphoneCodecStart(Headphone)==STATUS_SUCCESS&&Headphone->Enabled&&Headphone->Touched);
+  CHECK(Registers[0x2408]==0x4aff&&Registers[0x242a]==0x1055&&Registers[0x2394]==0x0061);
+  CHECK((Registers[0x220c]&0x67)==1 && Registers[0x248c]==0x0912);
+  CHECK((Registers[0x00d8]&0x0fff)==0x0249 && Registers[0x223e]==0x002c && Registers[0x2240]==0);
+  CHECK(Registers[0x22b4]==0x14);
+  CHECK((Registers[0x228a]&1)==1 && (Registers[0x2288]&1)==1 && Pauses>=40);
+  CHECK(MtkHeadphoneCodecClose(Headphone)==STATUS_INVALID_DEVICE_STATE);
+  CHECK(MtkHeadphoneCodecStop(Headphone)==STATUS_SUCCESS&&!Headphone->Enabled&&!Headphone->Touched);
+  CHECK(Registers[0x2408]==0x4000&&Registers[0x242a]==0x1055&&Registers[0x2394]==0x0060);
+  CHECK((Registers[0x220c]&0x67)==0x67 && Registers[0x248c]==0x0f9f);
+  CHECK((Registers[0x228a]&1)==0 && (Registers[0x2288]&1)==0 && (Registers[0x2240]&1)==1);
+  CHECK(MtkHeadphoneCodecClose(Headphone)==STATUS_SUCCESS&&!Broker.AudioLeaseToken&&Locks==Unlocks);
+
+  Reset();Registers[0x2408]=0x800;
+  CHECK(MtkHeadphoneCodecOpen(&Headphone)==STATUS_SUCCESS);
+  CHECK(MtkHeadphoneCodecStart(Headphone)==STATUS_DEVICE_BUSY&&!Headphone->Touched&&!Writes);
+  CHECK(MtkHeadphoneCodecClose(Headphone)==STATUS_SUCCESS);
+
+  Reset();IgnoreWrite=0x223e;
+  CHECK(MtkHeadphoneCodecOpen(&Headphone)==STATUS_SUCCESS);
+  CHECK(MtkHeadphoneCodecStart(Headphone)==STATUS_IO_DEVICE_ERROR&&!Headphone->Enabled&&Headphone->Touched);
+  CHECK(!(Registers[0x2408]&0x0f00)&&!Headphone->Pmic.Uncertain);
+  IgnoreWrite=0;
+  CHECK(MtkHeadphoneCodecStop(Headphone)==STATUS_SUCCESS&&!Headphone->Touched);
+  CHECK(!(Registers[0x2408]&0x0fff)&&(Registers[0x2240]&1));
+  CHECK(MtkHeadphoneCodecClose(Headphone)==STATUS_SUCCESS);
+}
+
 int main(void){
+  HeadphoneSessions();
   /* A whole capture session: lease, stock power-up and power-down, release. */
   Reset();
   uint16_t Before[0x8000];memcpy(Before,Registers,sizeof Before);

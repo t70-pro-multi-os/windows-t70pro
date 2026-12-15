@@ -26,7 +26,19 @@
  *             0x434 + enable, HD_ENGEN 24M_ON), I2S3_HD_EN (CON3 bit 12),
  *             I2S3_EN (CON3 bit 0). MCLK is not enabled: the stock I2S3 pin
  *             group has no MCK pin and the topckgen divider is not ours.
- *  SpeakerDisable = reverse DAPM power-down order and mixer turnoff. */
+ *  SpeakerDisable = reverse DAPM power-down order and mixer turnoff.
+ *  HeadphoneEnable(48000) = require AFE_ON and shared ADDA_AFE_ON, ungate
+ *             AUDIO_TOP_CON0 DAC/pre-dis clocks (active-low bits 25/26),
+ *             stereo DL1 to ADDA_DL (AFE_CONN3 bit 5 left, AFE_CONN4 bit 6
+ *             right), and program ADDA_DL_SRC2_CON0 (0x108) rate code 8 /
+ *             output mode 3 plus stock gain/SDM. Set MTKAIF TX protocol 1
+ *             (AFE_ADDA_MTKAIF_CFG0 0xe00 bits 2/4/5 clear, preserving RX),
+ *             then start SRC2 and leave both channels muted. At 48 kHz stock
+ *             does not select aud_dac_hires_clk (threshold is >48 kHz).
+ *  HeadphoneSetMute verifies AFE/ADDA power, both DAC clocks, TX protocol,
+ *             SRC2 and both routes before changing the two mute-off bits.
+ *  HeadphoneDisable = mute, stop SRC2, disconnect DL1, then gate only the
+ *             DAC/pre-dis clocks. It is a successful no-op if ADDA is off. */
 typedef struct {
   uint32_t Step,Reads,Writes,Completed,TimedOut;
   int32_t Status;   /* transport error, or STATUS_DEVICE_NOT_READY on readback */
@@ -36,6 +48,12 @@ MTK_AFE_BRINGUP_RESULT MtkAfePowerOn(const MTK_AFE_FORMAT_IO *Io);
 /* Stall is a bounded busy wait (microseconds) safe at the caller's IRQL. */
 MTK_AFE_BRINGUP_RESULT MtkAfePowerOff(const MTK_AFE_FORMAT_IO *Io,
                                       void (*Stall)(void *,uint32_t),void *StallContext);
+/* Requires AFE_ON, shared ADDA_AFE_ON, and the regular 48 kHz DAC clock resources. */
+MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneEnable(const MTK_AFE_FORMAT_IO *Io,uint32_t Rate);
+/* Muted is 0 or 1; both values require all ADDA/SRC2/route prerequisites. */
+MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneSetMute(const MTK_AFE_FORMAT_IO *Io,int Muted);
+/* Call before the shared ADDA_AFE_ON resource is released; safe for rollback. */
+MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneDisable(const MTK_AFE_FORMAT_IO *Io);
 /* Only the 48 kHz rate matching both AW88261 board profiles is accepted. */
 MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerEnable(const MTK_AFE_FORMAT_IO *Io,uint32_t Rate);
 MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerDisable(const MTK_AFE_FORMAT_IO *Io);

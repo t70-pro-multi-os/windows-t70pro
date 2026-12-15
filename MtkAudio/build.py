@@ -166,7 +166,8 @@ def main():
     for path in includes + libraries:
         need(path.exists(), f'pinned toolchain input missing: {path} (run Windows/prepare-toolchain.py)')
     sources = sorted(p for p in [*here.glob('*.c'), *here.glob('*.cpp')] if not p.stem.endswith('Test'))
-    headers = sorted(here.glob('*.h'))
+    route_interface = root / 'Windows/MtkButtons/HeadsetRouteInterface.h'
+    headers = sorted(here.glob('*.h')) + [route_interface]
     inf_path = here / 'MtkAudio.inf'
     inputs = [*sources, *headers, inf_path, Path(__file__).resolve(), here/'stage-audio-package.py',
               here/'check-kmdf-minimum.py', toolchain/'manifest.json', *libraries]
@@ -205,7 +206,7 @@ def main():
             result = run(command, stage / (source.stem + '.log'))
             included = [Path(m.strip()).resolve() for m in
                         re.findall(r'^Note: including file:\s*(.+)$', result.stdout, re.M)]
-            foreign = sorted({str(p) for p in included if p.parent != here and
+            foreign = sorted({str(p) for p in included if p.parent != here and p != route_interface and
                               toolchain.resolve() not in p.parents and resource not in p.parents})
             warnings = len(re.findall(r'\bwarning:', result.stdout))
             components.append({'source': source.name, 'source_sha256': sha(source),

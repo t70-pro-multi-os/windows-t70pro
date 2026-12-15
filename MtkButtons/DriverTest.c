@@ -793,8 +793,9 @@ NTSTATUS VhfReadReportSubmit(VHFHANDLE Handle, PHID_XFER_PACKET Packet) {
 }
 
 static MTK_HEADSET_KEYS_INTERFACE Headset;
-static NTSTATUS HeadsetQueryStatus;
-static unsigned HeadsetPublications, HeadsetRefs;
+static MTK_HEADSET_ROUTE_INTERFACE HeadsetRoute;
+static NTSTATUS HeadsetQueryStatus, HeadsetRouteQueryStatus;
+static unsigned HeadsetPublications, HeadsetRoutePublications, HeadsetRefs;
 static VOID PortRef(PVOID C) { CHECK(C==&PortState); ++PortRefs; }
 static VOID PortDeref(PVOID C) { CHECK(C==&PortState && PortRefs==1); --PortRefs; }
 static NTSTATUS NTAPI PortQuery(PVOID C, MTK_TYPEC_ACCESSORY_STATE *S) {
@@ -846,20 +847,39 @@ static NTSTATUS NTAPI TestPortInterface(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target
   return STATUS_SUCCESS;
 }
 static NTSTATUS TestHeadsetQuery(PWDF_DRIVER_GLOBALS G, WDFDEVICE Device, PWDF_QUERY_INTERFACE_CONFIG Q) {
-  static const GUID Guid = MTK_HEADSET_KEYS_QUERY_GUID;
+  static const GUID KeysGuid = MTK_HEADSET_KEYS_QUERY_GUID;
+  static const GUID RouteGuid = MTK_HEADSET_ROUTE_QUERY_GUID;
   UNREFERENCED_PARAMETER(G);
-  CHECK(Device==TEST_DEVICE && Q && Q->Interface && Q->InterfaceType &&
-        Q->InterfaceType->Data1==Guid.Data1 && !Q->ImportInterface);
-  if (HeadsetQueryStatus != STATUS_SUCCESS) return HeadsetQueryStatus;
-  Headset = *(MTK_HEADSET_KEYS_INTERFACE *)Q->Interface;
-  CHECK(Headset.Header.Size==sizeof(Headset) && Headset.Header.Version==MTK_HEADSET_KEYS_VERSION);
-  CHECK(Headset.Header.Context==&mDevice && Headset.Begin && Headset.Report && Headset.End);
-  return STATUS_SUCCESS;
+  CHECK(Device==TEST_DEVICE && Q && Q->Interface && Q->InterfaceType && !Q->ImportInterface);
+  if (!Q || !Q->Interface || !Q->InterfaceType) return STATUS_INVALID_PARAMETER;
+  if (Q->InterfaceType->Data1==KeysGuid.Data1) {
+    if (HeadsetQueryStatus != STATUS_SUCCESS) return HeadsetQueryStatus;
+    Headset = *(MTK_HEADSET_KEYS_INTERFACE *)Q->Interface;
+    CHECK(Headset.Header.Size==sizeof(Headset) && Headset.Header.Version==MTK_HEADSET_KEYS_VERSION);
+    CHECK(Headset.Header.Context==&mDevice && Headset.Begin && Headset.Report && Headset.End);
+    return STATUS_SUCCESS;
+  }
+  if (Q->InterfaceType->Data1==RouteGuid.Data1) {
+    if (HeadsetRouteQueryStatus != STATUS_SUCCESS) return HeadsetRouteQueryStatus;
+    HeadsetRoute = *(MTK_HEADSET_ROUTE_INTERFACE *)Q->Interface;
+    CHECK(HeadsetRoute.Header.Size==sizeof(HeadsetRoute) &&
+          HeadsetRoute.Header.Version==MTK_HEADSET_ROUTE_VERSION);
+    CHECK(HeadsetRoute.Header.Context==&mDevice && HeadsetRoute.Query);
+    return STATUS_SUCCESS;
+  }
+  CHECK(FALSE);
+  return STATUS_NOT_SUPPORTED;
 }
 static NTSTATUS TestHeadsetPublish(PWDF_DRIVER_GLOBALS G, WDFDEVICE Device, CONST GUID *Id, PCUNICODE_STRING Name) {
-  static const GUID Guid = MTK_HEADSET_KEYS_DEVICE_GUID;
+  static const GUID KeysGuid = MTK_HEADSET_KEYS_DEVICE_GUID;
+  static const GUID RouteGuid = MTK_HEADSET_ROUTE_DEVICE_GUID;
   UNREFERENCED_PARAMETER(G);
-  CHECK(Device==TEST_DEVICE && Id && Id->Data1==Guid.Data1 && !Name);
+  CHECK(Device==TEST_DEVICE && Id && !Name);
+  if (Id && Id->Data1==RouteGuid.Data1) {
+    HeadsetRoutePublications++;
+    return STATUS_SUCCESS;
+  }
+  CHECK(Id && Id->Data1==KeysGuid.Data1);
   HeadsetPublications++;
   return STATUS_SUCCESS;
 }
@@ -944,6 +964,7 @@ static void SetResources(BOOLEAN WithInterrupt) {
 
 static void TestReset(void) {
   TestZeroMemory(&mDevice, sizeof(mDevice));
+  TestZeroMemory(&HeadsetRoute, sizeof(HeadsetRoute));
   TestZeroMemory(mRegisterBytes, sizeof(mRegisterBytes));
   TestZeroMemory(&mInterruptConfig, sizeof(mInterruptConfig));
   TestZeroMemory(&mPnpCallbacks, sizeof(mPnpCallbacks));
@@ -1046,6 +1067,18 @@ static void Start(BOOLEAN WithInterrupt, MALI_RESULT Query) {
   CHECK(Prepare() == STATUS_SUCCESS);
   CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
   RunPendingWork();
+}
+
+static MTK_HEADSET_ROUTE_STATE ReadHeadsetRoute(void) {
+  MTK_HEADSET_ROUTE_STATE State={sizeof(State),0,0,0};
+  CHECK(HeadsetRoute.Query!=NULL);
+  if (HeadsetRoute.Query) {
+    CHECK(HeadsetRoute.Query(HeadsetRoute.Header.Context,&State)==STATUS_SUCCESS);
+    CHECK(State.Size==sizeof(State) && State.Sequence && !State.Reserved &&
+          !(State.Flags&~(MTK_HEADSET_ROUTE_OUTPUT|MTK_HEADSET_ROUTE_MIC)) &&
+          (!(State.Flags&MTK_HEADSET_ROUTE_MIC) || (State.Flags&MTK_HEADSET_ROUTE_OUTPUT)));
+  }
+  return State;
 }
 
 static ULONG CountEvents(UCHAR Kind, UCHAR Detail, BOOLEAN AnyDetail) {
@@ -1338,6 +1371,16 @@ static void TestHeadsetVolumeThroughDriver(void) {
   ExitD0();
   HeadsetQueryStatus=STATUS_SUCCESS;
   Release();
+
+  unsigned PriorKeys=HeadsetPublications,PriorRoutes=HeadsetRoutePublications;
+  HeadsetRouteQueryStatus=STATUS_NOT_SUPPORTED;
+  Start(FALSE,MaliUnsupported);
+  CHECK(HeadsetPublications==PriorKeys+1 && HeadsetRoutePublications==PriorRoutes);
+  SetKeys(MTK_BUTTON_STATE_VOLUME_UP); Tick();
+  CHECK(mInbox[MtkButtonVolumeUp]);
+  ExitD0();
+  HeadsetRouteQueryStatus=STATUS_SUCCESS;
+  Release();
 }
 
 static MALI_RESULT TestAccdetConfigure(uint8_t Enable,uint8_t *RestorePending) {
@@ -1431,20 +1474,45 @@ static void TestPortPolling(void) {
 }
 
 static void TestPortRoute(void) {
+  MTK_HEADSET_ROUTE_STATE Route;
+  uint32_t RouteSequence;
+  PVOID RouteContext;
   PortPresent=PinsPresent=TRUE;
   PortState.Size=sizeof(PortState); PortState.Sequence=100;
   PortState.Kind=MtkTypecAccessoryAudio; PortState.Flags=0;
   PortAb=1; TrimStatus=AccdetResult=MaliOk; AccdetSample=404;
   PinsSelections=StateReads=StateFail=AccdetReads=0;
   Start(FALSE,MaliUnsupported);
+  CHECK(HeadsetRoutePublications && HeadsetRoute.Header.Version==MTK_HEADSET_ROUTE_VERSION);
+  RouteContext=HeadsetRoute.Header.Context;
+  HeadsetRoute.Header.InterfaceReference(RouteContext);
+  CHECK(HeadsetRefs==1);
+  MTK_HEADSET_ROUTE_STATE BadIrql={sizeof(BadIrql),0,0,0};
+  mIrql=DISPATCH_LEVEL;
+  CHECK(HeadsetRoute.Query(RouteContext,&BadIrql)==STATUS_INVALID_DEVICE_STATE);
+  mIrql=PASSIVE_LEVEL;
+  BadIrql.Reserved=1;
+  CHECK(HeadsetRoute.Query(RouteContext,&BadIrql)==STATUS_INVALID_PARAMETER);
+  BadIrql.Reserved=0; BadIrql.Size=0;
+  CHECK(HeadsetRoute.Query(RouteContext,&BadIrql)==STATUS_INVALID_PARAMETER);
   CHECK(PinsActive && !PinsSelections && !AccdetReads && !mDevice.Core.HeadsetArmed);
   Tick();
   CHECK(PinsActive && PinsSwap && PinsSelections==1 && !mDevice.Core.HeadsetArmed);
   Tick();
-  CHECK(mDevice.Core.HeadsetArmed);
+  CHECK(mDevice.Core.HeadsetArmed && mDevice.AccdetMicSeen);
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==(MTK_HEADSET_ROUTE_OUTPUT|MTK_HEADSET_ROUTE_MIC));
+  RouteSequence=Route.Sequence;
   AccdetSample=105; PortAb=0; Tick(); Tick();
   CHECK(PinsSelections==1 && mInbox[MtkButtonVolumeUp]);
-  PortState.Kind=MtkTypecAccessoryNone; ++PortState.Sequence; Tick();
+  PortState.Flags=MTK_TYPEC_ACCESSORY_VBUS; ++PortState.Sequence;
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==(MTK_HEADSET_ROUTE_OUTPUT|MTK_HEADSET_ROUTE_MIC) &&
+        Route.Sequence==RouteSequence);
+  PortState.Kind=MtkTypecAccessoryNone; ++PortState.Sequence;
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==0 && Route.Sequence>RouteSequence);
+  Tick();
   CHECK(!PinsActive && !PinsOpen && !PinsRefs && !mInbox[MtkButtonVolumeUp]);
   PortState.Kind=MtkTypecAccessoryAudio; ++PortState.Sequence; AccdetSample=405;
   PortAb=1; Tick(); Tick();
@@ -1455,34 +1523,60 @@ static void TestPortRoute(void) {
   CHECK(!PinsActive && PinsSelections==2);
   Tick(); Tick();
   CHECK(PinsActive && !PinsSwap && PinsSelections==3);
-  Tick(); CHECK(mDevice.Core.HeadsetArmed);
+  Tick(); CHECK(mDevice.Core.HeadsetArmed && mDevice.AccdetMicSeen);
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==(MTK_HEADSET_ROUTE_OUTPUT|MTK_HEADSET_ROUTE_MIC));
+  RouteSequence=Route.Sequence;
   PinsActive=FALSE; /* GPIO alone cycled through D3 and invalidated its lease. */
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==0 && Route.Sequence>RouteSequence);
   Tick();
   CHECK(!mDevice.PinsToken && !mDevice.Core.HeadsetArmed && !mDevice.PortPolling);
   Run(320);
   CHECK(PinsActive && !PinsSwap && PinsSelections==4);
+  HeadsetRoute.Header.InterfaceDereference(RouteContext);
+  CHECK(!HeadsetRefs);
   ExitD0(); Release();
   CHECK(!PinsActive && !PinsOpen && !PinsRefs && !PortRefs);
   PortPresent=PinsPresent=FALSE;
 }
 
 static void TestPortColdAccdet(void) {
+  MTK_HEADSET_ROUTE_STATE Route;
+  uint32_t OutputSequence,MicSequence;
+  PVOID RouteContext;
   PortPresent=PinsPresent=ColdAccdet=TRUE;
   PortState.Size=sizeof(PortState); PortState.Sequence=200;
   PortState.Kind=MtkTypecAccessoryAudio; PortState.Flags=0;
   TrimStatus=AccdetResult=ConfigResult=MaliOk; AccdetSample=600; PortAb=0;
   ConfigStarts=ConfigStops=ConfigStopBusy=StateFail=0;
   Start(FALSE,MaliUnsupported);
+  CHECK(HeadsetRoutePublications && HeadsetRoute.Query);
+  RouteContext=HeadsetRoute.Header.Context;
+  HeadsetRoute.Header.InterfaceReference(RouteContext);
+  CHECK(HeadsetRefs==1);
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==0);
   CHECK(AccdetRunning && PinsActive && ConfigStarts==1 && !ConfigStops);
   Tick(); Tick();
   CHECK(mDevice.PinsReady && !PinsSwap && !mDevice.Core.HeadsetArmed);
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==MTK_HEADSET_ROUTE_OUTPUT);
+  OutputSequence=Route.Sequence;
   Run(6100);
   CHECK(!AccdetRunning && PinsActive && mDevice.AccdetDormant && ConfigStops==1 && !mWrites);
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==MTK_HEADSET_ROUTE_OUTPUT && Route.Sequence==OutputSequence);
   PortState.Flags=MTK_TYPEC_ACCESSORY_VBUS; ++PortState.Sequence; Tick();
   CHECK(!AccdetRunning && PinsActive && mDevice.AccdetDormant && ConfigStops==1);
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==MTK_HEADSET_ROUTE_OUTPUT && Route.Sequence==OutputSequence);
   Run(100);
   CHECK(ConfigStarts==1);
-  PortState.Kind=MtkTypecAccessoryNone; ++PortState.Sequence; Tick();
+  PortState.Kind=MtkTypecAccessoryNone; ++PortState.Sequence;
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==0 && Route.Sequence>OutputSequence);
+  Tick();
   CHECK(!PinsActive && !mDevice.AccdetDormant && ConfigStops==1);
   PortState.Kind=MtkTypecAccessoryAudio; ++PortState.Sequence;
   ConfigDetach=TRUE; Tick(); ConfigDetach=FALSE;
@@ -1494,6 +1588,9 @@ static void TestPortColdAccdet(void) {
   ++PortState.Sequence; ConfigResult=MaliOk; PortAb=1; AccdetSample=105;
   Tick(); Tick(); Tick();
   CHECK(AccdetRunning && PinsActive && ConfigStarts==4 && mDevice.AccdetMicSeen);
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==(MTK_HEADSET_ROUTE_OUTPUT|MTK_HEADSET_ROUTE_MIC));
+  MicSequence=Route.Sequence;
   Run(6100);
   CHECK(AccdetRunning && PinsActive && ConfigStarts==4 && ConfigStops==2);
   PortState.Flags=0; ++PortState.Sequence; Tick();
@@ -1502,7 +1599,11 @@ static void TestPortColdAccdet(void) {
   CHECK(mInbox[MtkButtonVolumeUp]);
   ConfigStopBusy=4;
   ExitD0();
+  Route=ReadHeadsetRoute();
+  CHECK(Route.Flags==0 && Route.Sequence>MicSequence);
   CHECK(AccdetRunning && mDevice.AccdetRestorePending && !PinsActive && ConfigStops==2);
+  HeadsetRoute.Header.InterfaceDereference(RouteContext);
+  CHECK(!HeadsetRefs);
   Release();
   CHECK(!AccdetRunning && !PinsActive && !mDevice.AccdetRestorePending && ConfigStops==3 &&
         !mInbox[MtkButtonVolumeUp]);

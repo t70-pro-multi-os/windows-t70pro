@@ -38,6 +38,7 @@ enum {
 /* Maps the GPIO page PAGE_READONLY|PAGE_NOCACHE, runs MtkCapturePinsCheck
  * and unmaps. Success only for Ready. */
 NTSTATUS MtkCapturePinsVerify(MTK_CAPTURE_PINS_RESULT *Result);
+NTSTATUS MtkPlaybackPinsVerify(MTK_CAPTURE_PINS_RESULT *Result);
 /* REG_DWORD MtkCaptureStage/Status/Location/Value and MtkCaptureTime
  * (system clock, seconds since 1970) under Device Parameters, flushed, plus
  * DbgPrintEx. Best effort. */

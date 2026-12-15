@@ -49,12 +49,14 @@ static NTSTATUS PmicCall(MTK_CAPTURE_PMIC *Pmic, CAPTURE_PMIC_POLL *Poll, USHORT
                          ULONGLONG Generation, ULONG Address, ULONG Value,
                          MTK_CAPTURE_PMIC_REQUEST *Reply)
 {
+    const BOOLEAN HeadphoneAcquire=Pmic->Version==MTK_HEADPHONE_PMIC_VERSION &&
+                                     Operation==MtkCapturePmicOpAcquire;
     while (Poll->Calls < CAPTURE_PMIC_MAX_CALLS && PmicNow() - Poll->Start < CAPTURE_PMIC_JOB_100NS) {
         GUID Guid = PmicHandler;
         ULONGLONG EfiStatus = MAXULONGLONG;
         RtlZeroMemory(Reply, sizeof(*Reply));
         Reply->Size = sizeof(*Reply);
-        Reply->Version = MTK_CAPTURE_PMIC_VERSION;
+        Reply->Version = Pmic->Version;
         Reply->Operation = Operation;
         Reply->Generation = Generation;
         Reply->Address = Address;
@@ -65,13 +67,14 @@ static NTSTATUS PmicCall(MTK_CAPTURE_PMIC *Pmic, CAPTURE_PMIC_POLL *Poll, USHORT
             return Status;
         }
         if (Status == STATUS_PRM_CONCURRENT_OPERATION) {
+            if (HeadphoneAcquire) return STATUS_DEVICE_BUSY;
             KeStallExecutionProcessor(CAPTURE_PMIC_POLL_US);
             continue;
         }
         if (Status != STATUS_SUCCESS || EfiStatus) {
             return STATUS_IO_DEVICE_ERROR;
         }
-        if (Reply->Size != sizeof(*Reply) || Reply->Version != MTK_CAPTURE_PMIC_VERSION ||
+        if (Reply->Size != sizeof(*Reply) || Reply->Version != Pmic->Version ||
             Reply->Operation != Operation || Reply->Reserved0 || Reply->Reserved[0] ||
             Reply->Reserved[1] || Reply->Reserved[2] || Reply->State > MtkCapturePmicFault ||
             Reply->Result > MtkCapturePmicExhausted ||
@@ -85,6 +88,7 @@ static NTSTATUS PmicCall(MTK_CAPTURE_PMIC *Pmic, CAPTURE_PMIC_POLL *Poll, USHORT
             Reply->Address != Address || Reply->Value != Value) {
             return STATUS_DEVICE_DATA_ERROR;
         }
+        if (HeadphoneAcquire) return STATUS_DEVICE_BUSY;
         KeStallExecutionProcessor(CAPTURE_PMIC_POLL_US);
     }
     return STATUS_DEVICE_BUSY;
@@ -206,7 +210,7 @@ static NTSTATUS PmicUnlock(MTK_CAPTURE_PMIC *Pmic)
     return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
 }
 
-NTSTATUS MtkCapturePmicAcquire(MTK_CAPTURE_PMIC *Pmic)
+static NTSTATUS PmicAcquire(MTK_CAPTURE_PMIC *Pmic,USHORT Version,ULONG Capability)
 {
     if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
@@ -237,6 +241,7 @@ NTSTATUS MtkCapturePmicAcquire(MTK_CAPTURE_PMIC *Pmic)
         return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
     }
     Pmic->Interface = Interface;
+    Pmic->Version = Version;
     Pmic->ModuleLocked = TRUE;
 
     BOOLEAN Present = FALSE;
@@ -251,10 +256,10 @@ NTSTATUS MtkCapturePmicAcquire(MTK_CAPTURE_PMIC *Pmic)
         Status = PmicCall(Pmic, &Poll, MtkCapturePmicOpQuery, 0, 0, 0, &Reply);
         if (Status == STATUS_SUCCESS) {
             /* Older firmware answers an unknown version Invalid. */
-            if (Reply.Result == MtkCapturePmicInvalid || (Reply.Flags & MTK_CAPTURE_PMIC_CAP_AUDIO) == 0) {
+            if (Reply.Result == MtkCapturePmicInvalid || (Reply.Flags & Capability) == 0) {
                 Status = STATUS_NOT_SUPPORTED;
             } else if (Reply.State != MtkCapturePmicIdle || Reply.Result != MtkCapturePmicSuccess ||
-                       Reply.Flags != MTK_CAPTURE_PMIC_CAP_AUDIO ||
+                       Reply.Flags != Capability ||
                        Reply.Generation || Reply.Address || Reply.Value) {
                 Status = STATUS_DEVICE_DATA_ERROR;
             } else {
@@ -274,6 +279,16 @@ NTSTATUS MtkCapturePmicAcquire(MTK_CAPTURE_PMIC *Pmic)
        a startup probe. After taking the lock even a failed unlock or a
        missing Ack must remain a hard failure for this open. */
     return Status == STATUS_PRM_INTERFACE_INACCESSIBLE ? STATUS_DEVICE_NOT_READY : Status;
+}
+
+NTSTATUS MtkCapturePmicAcquire(MTK_CAPTURE_PMIC *Pmic)
+{
+    return PmicAcquire(Pmic, MTK_CAPTURE_PMIC_VERSION, MTK_CAPTURE_PMIC_CAP_AUDIO);
+}
+
+NTSTATUS MtkHeadphonePmicAcquire(MTK_CAPTURE_PMIC *Pmic)
+{
+    return PmicAcquire(Pmic, MTK_HEADPHONE_PMIC_VERSION, MTK_HEADPHONE_PMIC_CAP_AUDIO);
 }
 
 NTSTATUS MtkCapturePmicRelease(MTK_CAPTURE_PMIC *Pmic)

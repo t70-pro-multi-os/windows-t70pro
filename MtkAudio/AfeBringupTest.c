@@ -25,6 +25,18 @@ static void Stall(void *Ctx,uint32_t Us){C(Ctx==(void *)&Stalls&&Us==20);Stalls+
 static const MTK_AFE_FORMAT_IO Io={Regs,Rd,Wr};
 static void Reset(void){memset(Regs,0,sizeof Regs);Ops=FailAt=WriteCount=Stalls=DacMonPolls=0;Ignore=~0u;}
 #define R32(A) Regs[(A)/4]
+static void SeedHeadphone(void){
+  R32(0x010)=1u;R32(0x000)=0x87000080u;R32(0xe00)=0x00010134u;
+  R32(0x124)=0x80000001u;R32(0x108)=0xffffffffu;
+  R32(0x02c)=0xa5a5u;R32(0x030)=0x5a5au;R32(0x10c)=0x12345678u;
+  R32(0x260)=0xffffffffu;R32(0x264)=0xffffffffu;
+  R32(0xc50)=0x1f000077u;R32(0xc70)=0x5au;R32(0xc74)=0x80000005u;
+}
+static void AssertHeadphoneOff(void){
+  C((R32(0x108)&0x1801u)==0);
+  C((R32(0x02c)&(1u<<5))==0&&(R32(0x030)&(1u<<6))==0);
+  C(R32(0x124)==0x80000001u&&R32(0x000)==0x87000080u);
+}
 int main(void){
   /* PowerOn from a gated, never-enabled block. */
   Reset();R32(0x000)=0x0004u|0x00040200u;R32(0x8cc)=0x2u|0x8u;R32(0x3d4)=0x3u;R32(0x3b4)=0x2u;
@@ -110,6 +122,77 @@ int main(void){
     C(!R.Completed&&R.Status==FailStatus&&!WriteCount&&R.Step==At-1);
   }
   C(MtkAfeSpeakerReset(&Bad).Status==(int32_t)0xc000000d&&MtkAfeSpeakerReset(NULL).Status==(int32_t)0xc000000d);
+  /* Configure stereo DL1 while output is muted. The mute action is
+   * separate so a powered-down or unattached codec never gets signal. */
+  Reset();R=MtkAfeHeadphoneEnable(&Io,48000);
+  C(!R.Completed&&R.Status==(int32_t)0xc00000a3&&Ops==1&&!WriteCount);
+  C(MtkAfeHeadphoneDisable(&Io).Completed&&!WriteCount);
+  Reset();R32(0x010)=1;
+  C(!MtkAfeHeadphoneEnable(&Io,48000).Completed&&!WriteCount);
+  Reset();SeedHeadphone();R=MtkAfeHeadphoneEnable(&Io,48000);
+  C(R.Completed&&!R.Status&&R32(0x000)==0x81000080u&&R32(0xe00)==0x00010100u);
+  C(R32(0x108)==0x83000003u&&R32(0x10c)==0xf74f0000u);
+  C(R32(0x260)==0&&R32(0x264)==0&&R32(0xc50)==0x0f00005du);
+  C(R32(0xc70)==0x0010005au&&R32(0xc74)==0x80190000u);
+  C(R32(0x02c)==0xa5a5u&&R32(0x030)==0x5a5au&&R32(0x124)==0x80000001u);
+  static const uint32_t HpOnOrder[]={0x000,0x108,0x108,0x02c,0x030,0x108,0x10c,0x260,0x264,
+    0xc50,0xc70,0xc74,0xc74,0xe00,0x02c,0x030,0x108};
+  C(WriteCount==sizeof HpOnOrder/sizeof HpOnOrder[0]&&R.Writes==WriteCount);
+  for(unsigned I=0;I<WriteCount;I++)C(Writes[I][0]==HpOnOrder[I]);
+  unsigned EnableOps=Ops;
+  for(unsigned At=1;At<=EnableOps;At++){
+    Reset();SeedHeadphone();FailAt=At;FailStatus=(int32_t)(0xc0005000u+At);
+    R=MtkAfeHeadphoneEnable(&Io,48000);
+    C(!R.Completed&&R.Status==FailStatus&&Ops==At);
+    int ClockAlreadyGated=(R32(0x000)&0x06000000u)==0x06000000u;
+    FailAt=0;Ops=WriteCount=0;R=MtkAfeHeadphoneDisable(&Io);
+    C(R.Completed&&!R.Status);
+    if(ClockAlreadyGated)C(!WriteCount);
+    else AssertHeadphoneOff();
+  }
+  static const uint32_t BadHpRates[]={0,8000,44100,96000,192000};
+  for(unsigned I=0;I<sizeof BadHpRates/sizeof BadHpRates[0];I++){
+    Ops=0;R=MtkAfeHeadphoneEnable(&Io,BadHpRates[I]);
+    C(!R.Completed&&R.Status==(int32_t)0xc000000d&&!Ops);
+  }
+  C(MtkAfeHeadphoneEnable(&Bad,48000).Status==(int32_t)0xc000000d);
+  C(MtkAfeHeadphoneDisable(&Bad).Status==(int32_t)0xc000000d);
+  C(MtkAfeHeadphoneSetMute(&Io,2).Status==(int32_t)0xc000000d);
+  Reset();C(!MtkAfeHeadphoneSetMute(&Io,0).Completed&&!WriteCount);
+  Reset();SeedHeadphone();C(MtkAfeHeadphoneEnable(&Io,48000).Completed);
+  R32(0xe00)|=1u<<4;Ops=WriteCount=0;
+  C(!MtkAfeHeadphoneSetMute(&Io,0).Completed&&!WriteCount);
+  R32(0xe00)&=~(1u<<4);Ops=0;
+  R=MtkAfeHeadphoneSetMute(&Io,0);
+  C(R.Completed&&R32(0x108)==0x83001803u&&WriteCount==1);
+  const unsigned MuteOps=Ops;
+  C(MtkAfeHeadphoneSetMute(&Io,1).Completed&&R32(0x108)==0x83000003u);
+  for(unsigned At=1;At<=MuteOps;At++){
+    Reset();SeedHeadphone();C(MtkAfeHeadphoneEnable(&Io,48000).Completed);
+    Ops=WriteCount=0;FailAt=At;FailStatus=(int32_t)(0xc0007000u+At);
+    R=MtkAfeHeadphoneSetMute(&Io,0);
+    C(!R.Completed&&R.Status==FailStatus&&Ops==At);
+    FailAt=0;C(MtkAfeHeadphoneDisable(&Io).Completed);AssertHeadphoneOff();
+  }
+
+  /* Stop mutes the channels before switching the SRC and dedicated clocks off. */
+  Reset();SeedHeadphone();C(MtkAfeHeadphoneEnable(&Io,48000).Completed);
+  C(MtkAfeHeadphoneSetMute(&Io,0).Completed);
+  Ops=WriteCount=0;R=MtkAfeHeadphoneDisable(&Io);
+  C(R.Completed&&!R.Status&&WriteCount==5);
+  static const uint32_t HpOffOrder[]={0x108,0x108,0x02c,0x030,0x000};
+  for(unsigned I=0;I<WriteCount;I++)C(Writes[I][0]==HpOffOrder[I]);
+  AssertHeadphoneOff();
+  const unsigned DisableOps=Ops;
+  for(unsigned At=1;At<=DisableOps;At++){
+    Reset();SeedHeadphone();C(MtkAfeHeadphoneEnable(&Io,48000).Completed);
+    C(MtkAfeHeadphoneSetMute(&Io,0).Completed);
+    FailAt=At;FailStatus=(int32_t)(0xc0006000u+At);Ops=WriteCount=0;
+    R=MtkAfeHeadphoneDisable(&Io);
+    C(!R.Completed&&R.Status==FailStatus&&Ops==At);
+    FailAt=0;Ops=WriteCount=0;R=MtkAfeHeadphoneDisable(&Io);
+    C(R.Completed&&!R.Status);AssertHeadphoneOff();
+  }
   printf("AFE bring-up sequences: %u checks\n",Checks);
   return 0;
 }

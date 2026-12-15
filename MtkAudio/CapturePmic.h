@@ -13,6 +13,8 @@
 #define MTK_CAPTURE_PMIC_GUID {0x9f58ca73,0x6bc4,0x45b8,{0xb6,0x9c,0xf3,0x3c,0x62,0x61,0xd0,0x81}}
 #define MTK_CAPTURE_PMIC_VERSION 6u
 #define MTK_CAPTURE_PMIC_CAP_AUDIO (1u << 5)
+#define MTK_HEADPHONE_PMIC_VERSION 11u
+#define MTK_HEADPHONE_PMIC_CAP_AUDIO (1u << 10)
 enum {
   MtkCapturePmicOpQuery=0,MtkCapturePmicOpStep=3,MtkCapturePmicOpAck=4,
   MtkCapturePmicOpAcquire=19,MtkCapturePmicOpRelease=20,
@@ -35,6 +37,7 @@ typedef struct {
 typedef struct {
   PRM_INTERFACE Interface;
   ULONGLONG Lease;
+  USHORT Version;
   BOOLEAN ModuleLocked;
   BOOLEAN Uncertain;   /* a job was accepted but its outcome is unknown */
 } MTK_CAPTURE_PMIC;
@@ -42,6 +45,8 @@ typedef struct {
  * Acquire locks the PRM module, checks that Query advertises exactly the
  * audio lease and takes it. An uncertain job keeps the lease and module. */
 NTSTATUS MtkCapturePmicAcquire(MTK_CAPTURE_PMIC *Pmic);
+/* Same transaction protocol with the headphone-only allowlist. */
+NTSTATUS MtkHeadphonePmicAcquire(MTK_CAPTURE_PMIC *Pmic);
 NTSTATUS MtkCapturePmicRelease(MTK_CAPTURE_PMIC *Pmic);
 NTSTATUS MtkCapturePmicRead(MTK_CAPTURE_PMIC *Pmic,ULONG Address,ULONG *Value);
 /* regmap_update_bits on one codec register: Mask and Data are 16-bit,

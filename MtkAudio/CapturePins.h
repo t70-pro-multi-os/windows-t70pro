@@ -22,4 +22,5 @@ typedef struct {
   uint32_t Pin,Offset,Value;
 } MTK_CAPTURE_PINS_RESULT;
 MTK_CAPTURE_PINS_RESULT MtkCapturePinsCheck(const MTK_AUDIO_PLATFORM_IO *Io);
+MTK_CAPTURE_PINS_RESULT MtkPlaybackPinsCheck(const MTK_AUDIO_PLATFORM_IO *Io);
 #endif

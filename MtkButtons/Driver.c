@@ -4,6 +4,7 @@
 #include <vhf.h>
 #include "ButtonsCore.h"
 #include "HeadsetInterface.h"
+#include "HeadsetRouteInterface.h"
 #include <MtkTypecAccessoryInterface.h>
 #include "../MtkGpio/HeadsetPinsInterface.h"
 #include "ButtonsDiag.h"
@@ -125,6 +126,7 @@ typedef struct {
   BOOLEAN PinsReady, PinsRetry, PinsRemoving;
   uint8_t AccdetRestorePending, PinsPowerFlags;
   BOOLEAN AccdetMicSeen, AccdetDormant;
+  uint32_t HeadsetRouteSequence, HeadsetRouteFlags;
   MTK_TYPEC_ACCESSORY_INTERFACE Port;
   BOOLEAN PortRemoving, PortRetry, PortPolling;
   uint32_t PortRetryAt, PortSequence, PortBackoffSequence, PortBackoffUntil;
@@ -928,6 +930,15 @@ static NTSTATUS HeadsetMeasureLocked(BUTTONS_DEVICE *D, USHORT Trim, PUSHORT Mil
   return Status;
 }
 
+static VOID ButtonsHeadsetRoutePublish(BUTTONS_DEVICE *D,uint32_t Flags) {
+  if (Flags & MTK_HEADSET_ROUTE_MIC) Flags |= MTK_HEADSET_ROUTE_OUTPUT;
+  if (!D->HeadsetRouteSequence) D->HeadsetRouteSequence=1;
+  else if (D->HeadsetRouteFlags!=Flags) {
+    if (!++D->HeadsetRouteSequence) ++D->HeadsetRouteSequence;
+  }
+  D->HeadsetRouteFlags=Flags;
+}
+
 /* Use the published snapshot, leaving the callback slot for the codec.
  * All port references and headset state are serialized by D->Lock. */
 static VOID ButtonsPortForget(BUTTONS_DEVICE *D) {
@@ -940,6 +951,7 @@ static VOID ButtonsPortForget(BUTTONS_DEVICE *D) {
 }
 
 static BOOLEAN ButtonsIsolate(BUTTONS_DEVICE *D) {
+  ButtonsHeadsetRoutePublish(D,0);
   D->PinsReady = D->AccdetMicSeen = D->AccdetDormant = FALSE;
   D->PinsSequence = 0;
   if (D->PinsToken) {
@@ -1093,16 +1105,23 @@ static uint32_t ButtonsAudioSequence(BUTTONS_DEVICE *D,uint8_t *PowerFlags) {
   return S.Sequence;
 }
 
-static BOOLEAN ButtonsRouteMatches(BUTTONS_DEVICE *D,uint32_t Sequence,uint8_t PowerFlags) {
+static BOOLEAN ButtonsRouteSnapshotMatches(const BUTTONS_DEVICE *D,uint32_t Sequence,
+                                             uint8_t PowerFlags) {
   if (!D->PinsToken || !Sequence || !D->PinsSequence) return FALSE;
   if (Sequence == D->PinsSequence) return TRUE;
   uint32_t Next=D->PinsSequence==UINT32_MAX?1:D->PinsSequence+1;
   /* A single change in a still-attached state can be charge-through VBUS.
    * Missing two or more states could conceal unplug/replug. */
-  if (!D->PinsReady || Sequence!=Next ||
-      (D->PinsPowerFlags^PowerFlags)!=MTK_TYPEC_ACCESSORY_VBUS) return FALSE;
-  D->PinsSequence=Sequence;
-  D->PinsPowerFlags=PowerFlags;
+  return D->PinsReady && Sequence==Next &&
+         (D->PinsPowerFlags^PowerFlags)==MTK_TYPEC_ACCESSORY_VBUS;
+}
+
+static BOOLEAN ButtonsRouteMatches(BUTTONS_DEVICE *D,uint32_t Sequence,uint8_t PowerFlags) {
+  if (!ButtonsRouteSnapshotMatches(D,Sequence,PowerFlags)) return FALSE;
+  if (Sequence!=D->PinsSequence) {
+    D->PinsSequence=Sequence;
+    D->PinsPowerFlags=PowerFlags;
+  }
   return TRUE;
 }
 
@@ -1508,6 +1527,7 @@ static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
   uint32_t Now = ButtonsNowMs();
   uint32_t Dropped = 0;
 
+  ButtonsHeadsetRoutePublish(D,0);
   if (D->LeaseHeld && D->SnapshotPending) ButtonsAckSnapshot(D, Now);
   ButtonsSyncMedia(D, FALSE);
   (void)MtkButtonsCoreQueueReleaseAll(&D->Core, Now, &Dropped);
@@ -1608,6 +1628,38 @@ static VOID HeadsetDereference(PVOID Context) {
   WdfObjectDereference(((BUTTONS_DEVICE *)Context)->Device);
 }
 
+static NTSTATUS NTAPI HeadsetRouteQuery(PVOID Context,MTK_HEADSET_ROUTE_STATE *State) {
+  BUTTONS_DEVICE *D=Context;
+  uint32_t Flags=0,Sequence0=0,Sequence1=0;
+  uint8_t Power0=0,Power1=0;
+  NTSTATUS PinsStatus=STATUS_DEVICE_NOT_READY;
+  if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if (!D || !State) return STATUS_INVALID_PARAMETER;
+  if (State->Size!=sizeof(*State) || State->Reserved) return STATUS_INVALID_PARAMETER;
+  WdfWaitLockAcquire(D->Lock,NULL);
+  if (D->InD0 && InterlockedCompareExchange(&D->Active,0,0) &&
+      !D->PortRemoving && !D->PinsRemoving && D->PinsReady && D->PinsToken &&
+      D->Port.QueryState && D->Pins.Check) {
+    Sequence0=ButtonsAudioSequence(D,&Power0);
+    if (Sequence0 && ButtonsRouteSnapshotMatches(D,Sequence0,Power0)) {
+      PinsStatus=D->Pins.Check(D->Pins.Header.Context,D->PinsToken);
+      Sequence1=ButtonsAudioSequence(D,&Power1);
+      if (PinsStatus==STATUS_SUCCESS && Sequence1 &&
+          ButtonsRouteSnapshotMatches(D,Sequence1,Power1)) {
+        Flags=MTK_HEADSET_ROUTE_OUTPUT;
+        if (D->AccdetMicSeen) Flags|=MTK_HEADSET_ROUTE_MIC;
+      }
+    }
+  }
+  ButtonsHeadsetRoutePublish(D,Flags);
+  State->Size=sizeof(*State);
+  State->Sequence=D->HeadsetRouteSequence;
+  State->Flags=D->HeadsetRouteFlags;
+  State->Reserved=0;
+  WdfWaitLockRelease(D->Lock);
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS NTAPI HeadsetBegin(PVOID Context, PULONGLONG Session) {
   BUTTONS_DEVICE *D = Context;
   NTSTATUS Status = STATUS_SUCCESS;
@@ -1700,6 +1752,24 @@ static NTSTATUS HeadsetExpose(BUTTONS_DEVICE *D) {
   return WdfDeviceCreateDeviceInterface(D->Device, &DeviceGuid, NULL);
 }
 
+static NTSTATUS HeadsetRouteExpose(BUTTONS_DEVICE *D) {
+  static const GUID DeviceGuid=MTK_HEADSET_ROUTE_DEVICE_GUID;
+  static const GUID QueryGuid=MTK_HEADSET_ROUTE_QUERY_GUID;
+  MTK_HEADSET_ROUTE_INTERFACE I={0};
+  WDF_QUERY_INTERFACE_CONFIG Config;
+  NTSTATUS Status;
+  I.Header.Size=sizeof(I);
+  I.Header.Version=MTK_HEADSET_ROUTE_VERSION;
+  I.Header.Context=D;
+  I.Header.InterfaceReference=HeadsetReference;
+  I.Header.InterfaceDereference=HeadsetDereference;
+  I.Query=HeadsetRouteQuery;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Config,(PINTERFACE)&I,&QueryGuid,NULL);
+  Status=WdfDeviceAddQueryInterface(D->Device,&Config);
+  if (!NT_SUCCESS(Status)) return Status;
+  return WdfDeviceCreateDeviceInterface(D->Device,&DeviceGuid,NULL);
+}
+
 NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   WDFDEVICE Device;
   BUTTONS_DEVICE *D;
@@ -1757,6 +1827,7 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
 
   /* The physical keypad remains usable without the optional provider. */
   (void)HeadsetExpose(D);
+  (void)HeadsetRouteExpose(D);
   /* A record exists even if the device is never started. */
   WdfWaitLockAcquire(D->Lock, NULL);
   ButtonsDiagWrite(D, MtkButtonsDiagDeviceAdd, TRUE);

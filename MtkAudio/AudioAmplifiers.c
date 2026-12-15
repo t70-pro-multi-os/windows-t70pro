@@ -202,6 +202,7 @@ NTSTATUS MtkAudioAmplifiersOpen(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo,
   Note(Result,STATUS_SUCCESS,MtkAudioStageAmpProfile,2,MTK_AUDIO_AMP_PROFILE_APPLIED);
   *Out=A;return STATUS_SUCCESS;
 }
+void *MtkAudioAmplifiersFrameworkDevice(MTK_AUDIO_AMPLIFIERS *A){return A?A->Device:NULL;}
 BOOLEAN MtkAudioAmplifiersProfiled(const MTK_AUDIO_AMPLIFIERS *A){return A&&A->Profiled;}
 void MtkAudioAmplifiersDescribe(const MTK_AUDIO_AMPLIFIERS *A,MTK_RENDER_DIAG_AMP_INFO *Info,MTK_RENDER_DIAG_AMP *Found){
   for(unsigned C=0;C<2;C++){

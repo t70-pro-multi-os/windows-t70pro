@@ -59,6 +59,90 @@ MTK_AFE_BRINGUP_RESULT MtkAfePowerOff(const MTK_AFE_FORMAT_IO *Io,void (*Stall)(
   (void)Run(Io,Rest,sizeof Rest/sizeof Rest[0],&Tail);
   Tail.Step+=1;return Tail;
 }
+MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneEnable(const MTK_AFE_FORMAT_IO *Io,uint32_t Rate){
+  static const MTK_AFE_OP Ops[]={
+    {Check,0x010,1u,1u},                         /* AFE_ON from the shared owner */
+    {Check,0x124,1u,1u},                         /* shared ADDA_AFE_ON prerequisite */
+    {Rmw,0x000,(1u<<25)|(1u<<26),0},             /* ungate DAC and pre-dist clocks */
+    {Check,0x000,(1u<<25)|(1u<<26),0},
+    {Rmw,0x108,(1u<<12)|(1u<<11),0},             /* mute before disturbing a live path */
+    {Check,0x108,(1u<<12)|(1u<<11),0},
+    {Rmw,0x108,1u,0},                            /* stop an earlier SRC2 session */
+    {Check,0x108,1u,0},
+    {Rmw,0x02c,1u<<5,0},                         /* disconnect stale DL1 left */
+    {Rmw,0x030,1u<<6,0},                         /* disconnect stale DL1 right */
+    {Rmw,0x108,~1u,0x83000002u},                 /* 48K, x8 output, gain on; remain muted */
+    {Set,0x10c,0,0xf74f0000u},                   /* stock normal gain = -0.3 dB */
+    {Set,0x260,0,0},                             /* clear downlink predistortion */
+    {Set,0x264,0,0},
+    {Rmw,0xc50,(1u<<28)|0x3fu,0x1du},            /* 2nd SDM, stock attenuation 0x1d */
+    {Rmw,0xc70,1u<<20,1u<<20},                   /* stock 64-tap SDM dither */
+    {Set,0xc74,0,0x00190000u},                   /* stock SDM auto-reset threshold */
+    {Rmw,0xc74,1u<<31,1u<<31},                   /* SDM auto-reset enable */
+    {Rmw,0xe00,(1u<<5)|(1u<<4)|(1u<<2),0},       /* MTKAIF TX protocol 1, SRC, 8to5 */
+    {Check,0xe00,(1u<<5)|(1u<<4)|(1u<<2),0},
+    {Rmw,0x02c,1u<<5,1u<<5},                     /* ADDA_DL_CH1 <- DL1_CH1 */
+    {Rmw,0x030,1u<<6,1u<<6},                     /* ADDA_DL_CH2 <- DL1_CH2 */
+    {Check,0x02c,1u<<5,1u<<5},
+    {Check,0x030,1u<<6,1u<<6},
+    {Rmw,0x108,1u,1u},                           /* start SRC2; leave both channels muted */
+    {Check,0x108,1u,1u},
+  };
+  MTK_AFE_BRINGUP_RESULT R={0};R.Status=MTK_BAD_PARAMETER;
+  if(!Valid(Io)||Rate!=48000)return R;R.Status=0;
+  (void)Run(Io,Ops,sizeof Ops/sizeof Ops[0],&R);return R;
+}
+MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneSetMute(const MTK_AFE_FORMAT_IO *Io,int Muted){
+  uint32_t MuteOff=(1u<<12)|(1u<<11);
+  uint32_t DacClockMask=(1u<<25)|(1u<<26);
+  uint32_t TxProtocolMask=(1u<<5)|(1u<<4)|(1u<<2);
+  MTK_AFE_OP Ops[]={
+    {Check,0x010,1u,1u},                         /* AFE_ON */
+    {Check,0x124,1u,1u},                         /* shared ADDA_AFE_ON */
+    {Check,0x000,DacClockMask,0},                /* DAC and pre-dist clocks ungated */
+    {Check,0xe00,TxProtocolMask,0},             /* MTKAIF TX protocol 1 */
+    {Check,0x108,1u,1u},                         /* ADDA Playback Enable */
+    {Check,0x02c,1u<<5,1u<<5},                   /* DL1 left route */
+    {Check,0x030,1u<<6,1u<<6},                   /* DL1 right route */
+    {Rmw,0x108,MuteOff,0},
+    {Check,0x108,MuteOff,0},
+  };
+  MTK_AFE_BRINGUP_RESULT R={0};R.Status=MTK_BAD_PARAMETER;
+  if(!Valid(Io)||(Muted!=0&&Muted!=1))return R;
+  if(!Muted){Ops[7].Value=MuteOff;Ops[8].Value=MuteOff;}
+  R.Status=0;(void)Run(Io,Ops,sizeof Ops/sizeof Ops[0],&R);return R;
+}
+MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneDisable(const MTK_AFE_FORMAT_IO *Io){
+  static const MTK_AFE_OP Ops[]={
+    {Rmw,0x000,(1u<<25)|(1u<<26),0},             /* open only DAC/pre-dist clocks to stop */
+    {Check,0x000,(1u<<25)|(1u<<26),0},
+    {Rmw,0x108,(1u<<12)|(1u<<11),0},             /* mute before SRC stop */
+    {Check,0x108,(1u<<12)|(1u<<11),0},
+    {Rmw,0x108,1u,0},                            /* ADDA Playback Enable off */
+    {Check,0x108,1u,0},
+    {Rmw,0x02c,1u<<5,0},                         /* DL1 to ADDA left off */
+    {Rmw,0x030,1u<<6,0},                         /* DL1 to ADDA right off */
+    {Rmw,0x000,(1u<<25)|(1u<<26),(1u<<25)|(1u<<26)}, /* gate only DAC/pre-dist clocks */
+    {Check,0x000,(1u<<25)|(1u<<26),(1u<<25)|(1u<<26)},
+  };
+  MTK_AFE_BRINGUP_RESULT R={0};uint32_t Shared=0,Clocks=0,Afe=0;
+  R.Status=MTK_BAD_PARAMETER;if(!Valid(Io))return R;
+  R.Status=0;R.Reads++;R.Offset=0x124;
+  R.Status=Io->Read32(Io->Context,0x124,&Shared);if(R.Status)return R;
+  R.Value=Shared;
+  if(!(Shared&1u)){R.Completed=1;return R;} /* shared ADDA was not acquired */
+  R.Reads++;R.Offset=0x000;
+  R.Status=Io->Read32(Io->Context,0x000,&Clocks);if(R.Status)return R;
+  R.Value=Clocks;
+  if((Clocks&((1u<<25)|(1u<<26)))==((1u<<25)|(1u<<26))){
+    R.Completed=1;return R;                    /* both downlink clocks are already gated */
+  }
+  R.Reads++;R.Offset=0x010;
+  R.Status=Io->Read32(Io->Context,0x010,&Afe);if(R.Status)return R;
+  R.Value=Afe;
+  if(!(Afe&1u)){R.Completed=1;return R;}
+  R.Status=0;(void)Run(Io,Ops,sizeof Ops/sizeof Ops[0],&R);return R;
+}
 MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerEnable(const MTK_AFE_FORMAT_IO *Io,uint32_t Rate){
   static const MTK_AFE_OP Ops[]={
     {Rmw,0x020,1u<<5,1u<<5},                     /* I2S3_CH1 <- DL1_CH1 */

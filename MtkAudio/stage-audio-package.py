@@ -170,7 +170,8 @@ def stage(report_path, inf_path, output, acf_path=None):
     recorded_sources = {x.get('source'): x.get('source_sha256') for x in components}
     need(len(recorded_sources) == len(components) and recorded_sources == current_sources,
          'stale/incomplete production source hashes')
-    current_headers = {p.name: sha(p.read_bytes()) for p in root.glob('*.h')}
+    headers = [*root.glob('*.h'), root.parent/'MtkButtons/HeadsetRouteInterface.h']
+    current_headers = {p.name: sha(p.read_bytes()) for p in headers}
     need(report.get('project_headers_sha256') == current_headers, 'stale/incomplete header hashes')
     kmdf = report.get('kmdf', {})
     need(kmdf.get('headers') == kmdf.get('libraries') and kmdf.get('libraries') in ('1.33',), 'KMDF build version not recorded')

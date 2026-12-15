@@ -49,6 +49,18 @@ int main(void){
   }
   MTK_AUDIO_PLATFORM_IO Bad={&Ctx,NULL};Reset();
   CHECK(MtkCapturePinsCheck(&Bad).Code==MtkCapturePinsInvalid&&MtkCapturePinsCheck(NULL).Code==MtkCapturePinsInvalid&&!Reads);
+  /* Stock aud_dat_mosi_on is GPIO171/172 in function 1. The shared
+   * clock at GPIO169 and both data pins still use the GPIO input direction. */
+  Reset();Gpio[0x450/4]=0x11111211u;
+  Gpio[0x050/4]=~((1u<<9)|(1u<<11)|(1u<<12));
+  R=MtkPlaybackPinsCheck(&Io);
+  CHECK(R.Code==MtkCapturePinsReady&&Reads==4);
+  Gpio[0x450/4]&=~(7u<<16);
+  R=MtkPlaybackPinsCheck(&Io);
+  CHECK(R.Code==MtkCapturePinsMode&&R.Pin==172&&R.Offset==0x450);
+  Gpio[0x450/4]|=1u<<16;Gpio[0x050/4]|=1u<<11;
+  R=MtkPlaybackPinsCheck(&Io);
+  CHECK(R.Code==MtkCapturePinsDirection&&R.Pin==171&&R.Offset==0x050);
   puts("CapturePinsTest passed");
   return 0;
 }

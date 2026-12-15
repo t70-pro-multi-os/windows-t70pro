@@ -21,6 +21,9 @@
 #include <cstring>
 extern "C" {
 #include "AfeBringup.h"
+#include "HeadphoneCodec.h"
+#include "HeadsetPresence.h"
+#include "CaptureKernel.h"
 }
 static thread_local unsigned Irql;
 static std::atomic<unsigned> Checks;
@@ -142,11 +145,56 @@ static MTK_AFE_BRINGUP_RESULT Bringup(bool Ok){MTK_AFE_BRINGUP_RESULT R={};R.Com
 // AFE registers exist only for the read-only render diagnostics; every AFE
 // sequence that writes is a fake below with its own real-code test.
 static uint32_t AfeRegs[0x800];static std::atomic<unsigned> AfeDiagReads{0};static NTSTATUS AfeReadStatus;
+struct _MTK_HEADPHONE_CODEC {bool Open,Enabled;};
+static _MTK_HEADPHONE_CODEC HeadphoneObject;
+static std::atomic<ULONG> JackFlags{0},JackEpoch{1};
+static std::atomic<unsigned> HeadphoneOns{0},HeadphoneOffs{0},HeadphoneStarts{0};
+static std::atomic<unsigned> HeadphoneUnmutes{0},HeadphoneCloses{0};
+static NTSTATUS HeadphoneStartStatus=STATUS_SUCCESS;
+extern "C" NTSTATUS MtkAudioHeadsetQuery(MTK_AUDIO_AMPLIFIERS *A,MTK_AUDIO_JACK_STATE *Route){
+ C(A==&AmpObject&&Route&&Irql==PASSIVE_LEVEL);
+ Route->Sequence=JackEpoch;Route->Flags=JackFlags;return STATUS_SUCCESS;
+}
+extern "C" NTSTATUS MtkHeadphoneCodecOpen(MTK_HEADPHONE_CODEC **Codec){
+ C(Codec&&!HeadphoneObject.Open);HeadphoneObject.Open=true;*Codec=&HeadphoneObject;
+ return STATUS_SUCCESS;
+}
+extern "C" NTSTATUS MtkHeadphoneCodecStart(MTK_HEADPHONE_CODEC *Codec){
+ C(Codec==&HeadphoneObject&&Codec->Open&&!Codec->Enabled&&Irql==PASSIVE_LEVEL);
+ C(AfeRegs[0x124/4]&1);HeadphoneStarts++;
+ if(HeadphoneStartStatus==STATUS_SUCCESS)Codec->Enabled=true;
+ return HeadphoneStartStatus;
+}
+extern "C" NTSTATUS MtkHeadphoneCodecStop(MTK_HEADPHONE_CODEC *Codec){
+ if(Codec){C(Codec==&HeadphoneObject&&Codec->Open);Codec->Enabled=false;}return STATUS_SUCCESS;
+}
+extern "C" NTSTATUS MtkHeadphoneCodecClose(MTK_HEADPHONE_CODEC *Codec){
+ if(Codec){C(Codec==&HeadphoneObject&&Codec->Open&&!Codec->Enabled);Codec->Open=false;HeadphoneCloses++;}
+ return STATUS_SUCCESS;
+}
+extern "C" BOOLEAN MtkHeadphoneCodecEnabled(const MTK_HEADPHONE_CODEC *Codec){return Codec&&Codec->Enabled;}
+extern "C" BOOLEAN MtkHeadphoneCodecQuiet(const MTK_HEADPHONE_CODEC *Codec){return !Codec||!Codec->Enabled;}
+extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneEnable(const MTK_AFE_FORMAT_IO *Io,uint32_t Rate){
+ C(Io&&Rate==48000&&HeadphoneObject.Open&&(AfeRegs[0x124/4]&1));HeadphoneOns++;return Bringup(true);
+}
+extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneSetMute(const MTK_AFE_FORMAT_IO *Io,int Muted){
+ C(Io&&HeadphoneObject.Enabled&&(Muted==0||Muted==1));
+ if(!Muted)HeadphoneUnmutes++;
+ return Bringup(true);
+}
+extern "C" NTSTATUS MtkPlaybackPinsVerify(MTK_CAPTURE_PINS_RESULT *Result){
+ C(Result&&Irql==PASSIVE_LEVEL);memset(Result,0,sizeof(*Result));return STATUS_SUCCESS;
+}
+extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeHeadphoneDisable(const MTK_AFE_FORMAT_IO *Io){
+ C(Io&&!HeadphoneObject.Enabled);HeadphoneOffs++;return Bringup(true);
+}
 extern "C" int32_t MtkAfeMappedRead32(void *,uint32_t A,uint32_t *V){
  C(V&&A<sizeof AfeRegs&&!(A&3));AfeDiagReads++;if(AfeReadStatus)return AfeReadStatus;*V=AfeRegs[A/4];return 0;
 }
 #ifndef MTK_AUDIO_DUPLEX_TEST
-extern "C" int32_t MtkAfeMappedWrite32(void *,uint32_t,uint32_t){assert(false);return STATUS_DEVICE_NOT_READY;}
+extern "C" int32_t MtkAfeMappedWrite32(void *,uint32_t Offset,uint32_t Value){
+ C(Offset==0x124&&HeadphoneObject.Open);AfeRegs[Offset/4]=Value;return STATUS_SUCCESS;
+}
 #endif
 extern "C" MTK_AFE_BRINGUP_RESULT MtkAfePowerOn(const MTK_AFE_FORMAT_IO *Io){C(Io&&Io->Read32==MtkAfeMappedRead32&&Io->Write32==MtkAfeMappedWrite32);AfeOns++;return Bringup(!AfeOnFail);}
 extern "C" MTK_AFE_BRINGUP_RESULT MtkAfePowerOff(const MTK_AFE_FORMAT_IO *Io,void (*Stall)(void *,uint32_t),void *){C(Io&&Stall);AfeOffs++;return Bringup(true);}
@@ -473,6 +521,19 @@ static void ExerciseContracts(MTK_WAVECYCLIC_BOARD *O,const MTK_WAVECYCLIC_BOARD
  {auto N=Records;C(S.Stopped(S.Context)==STATUS_DEVICE_NOT_READY&&Records==N);}
  ExecuteStatus=0;
  C(S.Remove(S.Context)==0&&S.Prepare(S.Context)==0);
+
+ // This is the render lifecycle's actual route selection. The provider and
+ // codec transport are mocked here; CapturePmicTest runs the real codec.
+ const auto AmpStarts=AmpUps;
+ const auto HpStarts=HeadphoneStarts.load(),HpOns=HeadphoneOns.load(),HpOffs=HeadphoneOffs.load();
+ JackFlags=MTK_AUDIO_JACK_OUTPUT;
+ C(S.Ready(S.Context)==0&&AmpUps==AmpStarts&&HeadphoneObject.Enabled);
+ C(HeadphoneStarts==HpStarts+1&&HeadphoneOns==HpOns+1&&(AfeRegs[0x124/4]&1));
+ C(S.Stopped(S.Context)==0&&HeadphoneOffs==HpOffs+1&&!HeadphoneObject.Open&&!(AfeRegs[0x124/4]&1));
+ HeadphoneStartStatus=STATUS_IO_TIMEOUT;
+ C(S.Ready(S.Context)==STATUS_IO_TIMEOUT&&!HeadphoneObject.Open&&AmpUps==AmpStarts);
+ C(HeadphoneOffs==HpOffs+2&&!(AfeRegs[0x124/4]&1)&&S.Prepare(S.Context)==0);
+ HeadphoneStartStatus=STATUS_SUCCESS;JackFlags=0;JackEpoch++;
  C(K.PowerOff(K.Context,&M)==0&&AfeOffs==1);
  O->Powered=false;O->Lease=false;F->Rate=F->Channels=0;
  // An AFE power-on failure is recorded as the start stage.
@@ -813,10 +874,20 @@ int main(){
   C(D.Reason==MtkRenderDiagTimer&&D.Sequence==3&&D.MsSinceRun==2000&&D.AfeLatest.Ms==2000&&D.AmpLatest[0].Ms==2000);
   C(D.AfeLatest.Status==0&&D.AfeLatest.Value[13]==0x1234c0&&D.AfeLatest.LaterCur==0x1234c0&&D.AfeLatest.LaterUs==2000);
   C(D.AmpLatest[1].Status==0&&D.AmpLatest[1].Valid==0xffff);
-  for(unsigned I=0;I<20000&&LastTimeout!=-20000000LL;I++)std::this_thread::sleep_for(std::chrono::microseconds(500));
-  C(LastTimeout==-20000000LL); // next write 2 s later
+  auto PollWait=[](){const auto Timeout=LastTimeout.load();return Timeout<0&&Timeout>=-2500000LL;};
+  for(unsigned I=0;I<20000&&!PollWait();I++)std::this_thread::sleep_for(std::chrono::microseconds(500));
+  C(PollWait()); // hotplug polls every 250 ms; diagnostic writes are still 2 s apart
   At(3999);Settle();C(RenderCount()==3);
   At(4000);Await(4);C(RenderLast().MsSinceRun==4000);
+  // A live route change keeps the existing render stream and DL1 positions.
+  // Wait for the same worker that owns passive output polling on Windows.
+  const auto Unmutes=HeadphoneUnmutes.load(),Closures=HeadphoneCloses.load();
+  JackFlags=MTK_AUDIO_JACK_OUTPUT;JackEpoch++;At(4500);
+  for(unsigned I=0;I<12000&&HeadphoneUnmutes==Unmutes;I++)std::this_thread::sleep_for(std::chrono::microseconds(500));
+  C(HeadphoneUnmutes==Unmutes+1&&RenderCount()==4);
+  JackFlags=0;JackEpoch++;At(4800);
+  for(unsigned I=0;I<12000&&HeadphoneCloses==Closures;I++)std::this_thread::sleep_for(std::chrono::microseconds(500));
+  C(HeadphoneCloses==Closures+1&&RenderCount()==4);
   At(25000);Await(5);D=RenderLast();C(D.Reason==MtkRenderDiagTimer&&D.MsSinceRun==25000);
   Settle();C(RenderCount()==5); // one write for the missed steps, next at 50 s
   At(49999);Settle();C(RenderCount()==5);
