@@ -26,10 +26,15 @@ node in the device tree has no stock driver.
 
 ## Rear autofocus
 
-The rear stream runs a single contrast sweep from the PASSIVE_LEVEL capture
+MtkCameraHub 0.1.2.0 monitors rear focus from the PASSIVE_LEVEL capture
 worker. It compares same-colour RAW10 sites in the centre of the frame, waits
 two captured frames after each move, then selects the best of seven positions.
-A missing focus target or failed transfer leaves image capture available.
+After a 30-frame hold, eight consecutive nonzero scores below 75% of the
+reference trigger another scan. The original position is restored unless
+the best score improves by more than 10%. A timed flash pauses movement.
+A missing target or a failed move leaves image capture available and stops
+further scanning for that stream. This is contrast-based reacquisition.
+The thresholds are software choices pending optical tests on both modules.
 The hub parks a used lens at code 128 before the sensor powers down.
 MtkCameraHubDiag event 11 records the selected code or the failed move.
 
@@ -118,7 +123,7 @@ hang leaves the stage it hung in:
 
 ## Not done
 
-Continuous autofocus, the third `cam2` slot of the stock device
+User-selectable focus controls, the third `cam2` slot of the stock device
 tree (GC6153 and GC030A candidates, absent from the stock HAL metadata),
 OTP calibration, lens shading, full-resolution still modes, and the
 MediaTek hardware ISP and JPEG paths.

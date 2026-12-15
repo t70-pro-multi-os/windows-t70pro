@@ -60,6 +60,7 @@ static int ItfAdded, DevInterface;
 static uint8_t Line[HUB_GPIO], Muxed[HUB_FUNCTION];
 static unsigned GpioWrites, GpioOpens, I2cOpens, ClockPins;
 static unsigned LensWrites, LensPosition, LensInit, FailLens;
+static unsigned SceneFocus, SceneHigh, SceneLow;
 static int FailFirstWrite;
 static uint8_t Regs[HUB_I2C][0x10000];
 static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait, NoDma;
@@ -674,6 +675,17 @@ static int SimulateFrame(void)
     B = BufferByPa(Pa);
     CHECK(B >= 0);
     if (B >= 0 && !NoDma) memset(Buffers[B].Va, 0x3C, Buffers[B].Bytes);
+    if (B >= 0 && !NoDma && SceneFocus) {
+        for (ULONG Y = Ctx->Hub.Stream.Height / 4; Y < 3 * Ctx->Hub.Stream.Height / 4; Y += 8) {
+            UCHAR *Row = Buffers[B].Va + (SIZE_T)Y * Ctx->Hub.Stream.Stride;
+            for (ULONG X = (Ctx->Hub.Stream.Width / 4) & ~3U; X < 3 * Ctx->Hub.Stream.Width / 4; X += 8) {
+                UCHAR *Pair = Row + (X / 4) * 5;
+                Pair[0] = (UCHAR)(LensPosition == SceneFocus ? SceneHigh : SceneLow);
+                Pair[1] = Pair[2] = 0;
+                Pair[3] = 4; /* second same-colour pixel is 64 */
+            }
+        }
+    }
     Raise(1u << 11);
     ++Frames;
     return 1;
@@ -730,6 +742,7 @@ static void Fresh(void)
     RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; NoDma = 0; FailOpenId = 0;
     GpioOpens = GpioWrites = I2cOpens = ClockPins = 0;
     LensWrites = LensPosition = LensInit = FailLens = 0;
+    SceneFocus = SceneHigh = SceneLow = 0;
     FailFirstWrite = -1;
     Writes = Flushes = 0; memset(Flushed, 0, sizeof(Flushed)); memset(Written, 0, sizeof(Written));
     ItfAdded = DevInterface = 0; ReadyCalls = Frames = Dpcs = 0;
@@ -937,6 +950,63 @@ static void TestGpioStartupFailures(void)
     }
 }
 
+static void FocusFrames(PMTK_CAMERA_CLIENT Rear, unsigned Count)
+{
+    for (unsigned I = 0; I < Count; ++I) {
+        MTK_CAMERA_FRAME Frame;
+        CHECK(SimulateFrame());
+        CHECK(Itf.AcquireFrame(Rear, &Frame) == STATUS_SUCCESS);
+        Itf.ReleaseFrame(Rear, Frame.Index);
+    }
+}
+
+static void TestRefocus(void)
+{
+    PMTK_CAMERA_CLIENT Rear;
+    Fresh();
+    Resources(HUB_GPIO, 0, 0);
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+    CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
+    SceneFocus = 512; SceneHigh = 200; SceneLow = 100;
+    FocusFrames(Rear, 60);
+    CHECK(Ctx->FocusDone && LensPosition == 512 && LensWrites == 8);
+    SceneFocus = 768;
+    FocusFrames(Rear, 7);
+    CHECK(LensPosition == 512 && LensWrites == 8);
+    SceneFocus = 512;
+    FocusFrames(Rear, 3);
+    SceneFocus = 768;
+    CHECK(Itf.SetFlash(Rear, 1, 50) == STATUS_SUCCESS);
+    FocusFrames(Rear, 10);
+    CHECK(LensWrites == 8);
+    CHECK(Itf.SetFlash(Rear, 0, 0) == STATUS_SUCCESS);
+    FocusFrames(Rear, 65);
+    CHECK(Ctx->FocusDone && LensPosition == 768 && LensWrites == 16);
+    /* Dimming and a flat scene must not cause repeated sweeps. */
+    SceneHigh = SceneLow = 64;
+    FocusFrames(Rear, 12);
+    CHECK(LensWrites == 16);
+    SceneHigh = SceneLow = 100;
+    FocusFrames(Rear, 100);
+    CHECK(Ctx->FocusDone && LensPosition == 768 && LensWrites == 24);
+    /* A failed move after a successful lock is not retried every frame. */
+    SceneHigh = 210;
+    FocusFrames(Rear, 60);
+    SceneFocus = 384;
+    FailLens = 1;
+    FocusFrames(Rear, 48);
+    CHECK(Ctx->FocusFailed && LensWrites == 25 && LensPosition == 768);
+    FailLens = 0;
+    CHECK(Itf.Stop(Rear) == STATUS_SUCCESS && LensPosition == 128);
+    CHECK(Itf.Start(Rear) == STATUS_SUCCESS && !Ctx->FocusFailed);
+    FocusFrames(Rear, 35);
+    CHECK(Ctx->FocusDone && LensPosition == 384);
+    Itf.Close(Rear);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+}
+
 static void TestLensCompatibility(void)
 {
     PMTK_CAMERA_CLIENT Rear;
@@ -984,11 +1054,20 @@ static void TestLensCompatibility(void)
     CHECK(Ctx->Lens == HUB_CN3969 && !HubLensAddress(0));
     CHECK(HubLensMove(Ctx, 683) == 0 && LensInit == 3 && LensWrites == 4 && LensPosition == 683);
     CHECK(HubLensMove(Ctx, 511) == 0 && LensWrites == 5 && LensPosition == 511);
+    WdfWaitLockRelease(Ctx->Control);
+    /* Reacquire on the other stock actuator without repeating its setup. */
+    Ctx->FocusDone = TRUE;
+    Ctx->FocusReference = 32000;
+    Ctx->FocusCooldown = Ctx->FocusWait = 0;
+    SceneFocus = 256; SceneHigh = 210; SceneLow = 100;
+    FocusFrames(Rear, 65);
+    CHECK(Ctx->FocusDone && LensPosition == 256 && LensInit == 3 && LensWrites == 13);
+    WdfWaitLockAcquire(Ctx->Control, NULL);
     Ctx->Hub.Sensor[0].Desc = Saved;
-    CHECK(HubLensMove(Ctx, 255) != 0 && LensWrites == 5);
+    CHECK(HubLensMove(Ctx, 255) != 0 && LensWrites == 13);
     Ctx->Lens = HUB_DW9714;
     FailLens = 1;
-    CHECK(HubLensMove(Ctx, 256) != 0 && LensPosition == 511);
+    CHECK(HubLensMove(Ctx, 512) != 0 && LensPosition == 256);
     WdfWaitLockRelease(Ctx->Control);
     CHECK(Itf.Stop(Rear) == STATUS_SUCCESS && AllLow());
     Itf.Close(Rear);
@@ -1258,6 +1337,7 @@ int main(void)
     (void)Io;
     TestHappyPath();
     TestGpioStartupFailures();
+    TestRefocus();
     TestLensCompatibility();
     TestPrepareFailures();
     TestNoFrames();

@@ -69,7 +69,8 @@ typedef struct _HUB_DEVICE {
   UCHAR Lens;
   BOOLEAN LensMoved;
   ULONG FocusPosition, FocusBest, FocusScore, FocusWait;
-  BOOLEAN FocusDone;
+  BOOLEAN FocusDone, FocusFailed;
+  ULONG FocusDropFrames, FocusReference, FocusFloor, FocusHome, FocusCooldown;
   PUCHAR BufferVa[MTK_HUB_BUFFERS_MAX];
   PHYSICAL_ADDRESS BufferPa[MTK_HUB_BUFFERS_MAX];
   ULONG BufferCount, BufferBytes;
@@ -696,13 +697,47 @@ static ULONG HubFocusContrast(const UCHAR *Data, ULONG Width, ULONG Height, ULON
 
 static void HubFocusFrame(HUB_DEVICE *D, const UCHAR *Data) {
   ULONG Score, Next;
-  if (!D->Lens || D->FocusDone || !D->InD0 || D->Hub.Active != MTK_CAMERA_SLOT_REAR) return;
+  if (!D->Lens || D->FocusFailed || !D->InD0 || D->Hub.Active != MTK_CAMERA_SLOT_REAR) return;
+  /* A timed flash changes the contrast measurement and may be exposing a
+   * still. Hold position until the pulse and two subsequent frames pass. */
+  if (D->FlashTimed) {
+    D->FocusWait = 2;
+    D->FocusDropFrames = 0;
+    return;
+  }
   if (D->FocusWait) {
     --D->FocusWait;
     return;
   }
   Score = HubFocusContrast(Data, D->Hub.Stream.Width, D->Hub.Stream.Height, D->Hub.Stream.Stride);
-  if (!D->LensMoved) {
+  if (D->FocusDone) {
+    /* Track the settled image instead of a transient peak during the
+     * sweep. Reject black/flat frames and short disturbances. */
+    if (!Score) {
+      D->FocusDropFrames = 0;
+      return;
+    }
+    if (!D->FocusReference) D->FocusReference = Score;
+    if (D->FocusCooldown) {
+      --D->FocusCooldown;
+      D->FocusDropFrames = 0;
+      return;
+    }
+    if (Score * 4U >= D->FocusReference * 3U) {
+      D->FocusDropFrames = 0;
+      if (Score > D->FocusReference)
+        D->FocusReference += (Score - D->FocusReference) / 8U;
+      return;
+    }
+    if (++D->FocusDropFrames < 8U) return;
+    D->FocusDropFrames = 0;
+    D->FocusHome = D->FocusPosition;
+    D->FocusFloor = Score;
+    D->FocusBest = D->FocusHome;
+    D->FocusScore = Score;
+    D->FocusDone = FALSE;
+    Next = 128;
+  } else if (!D->LensMoved) {
     if (!Score) return;
     Next = 128;
   } else {
@@ -713,13 +748,19 @@ static void HubFocusFrame(HUB_DEVICE *D, const UCHAR *Data) {
     if (D->FocusPosition < 896) {
       Next = D->FocusPosition + 128;
     } else {
-      Next = D->FocusBest;
+      /* A change of scene can lower contrast everywhere. Return to the
+       * last lock unless the new position improves the score by 10%. */
+      Next = D->FocusHome && D->FocusScore * 10U <= D->FocusFloor * 11U ?
+          D->FocusHome : D->FocusBest;
+      D->FocusBest = Next;
+      D->FocusReference = 0;
+      D->FocusCooldown = 30;
       D->FocusDone = TRUE;
     }
   }
   if (Next != D->FocusPosition && HubLensMove(D, Next)) {
     HubDiagEvent(D, MtkCameraHubEventFocus, 0, D->Lens, STATUS_DEVICE_HARDWARE_ERROR, Next);
-    D->FocusDone = TRUE;
+    D->FocusDone = D->FocusFailed = TRUE;
   } else if (D->FocusDone) {
     HubDiagEvent(D, MtkCameraHubEventFocus, 0, D->Lens, STATUS_SUCCESS, Next);
   }
@@ -769,7 +810,9 @@ static NTSTATUS NTAPI HubStart(PMTK_CAMERA_CLIENT Client) {
     if (R == MtkHubOk) {
       D->Lens = Client->Slot == MTK_CAMERA_SLOT_REAR && D->I2cCount == HUB_I2C ?
           HubLensAddress(D->Hub.Sensor[0].Desc->Id) : 0;
-      D->LensMoved = D->FocusDone = FALSE;
+      D->LensMoved = D->FocusDone = D->FocusFailed = FALSE;
+      D->FocusDropFrames = D->FocusReference = D->FocusCooldown = 0;
+      D->FocusFloor = D->FocusHome = 0;
       D->FocusPosition = D->FocusScore = 0;
       D->FocusBest = 128;
       D->FocusWait = 2;
