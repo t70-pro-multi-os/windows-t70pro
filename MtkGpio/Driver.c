@@ -5,6 +5,7 @@
 #include <acpiioct.h>
 #include "Hardware.h"
 #include "GpsLnaInterface.h"
+#include "HeadsetPinsInterface.h"
 #include "ConnPinsInterface.h"
 #include <initguid.h>
 #include "OutputReadyInterface.h"
@@ -109,7 +110,7 @@ typedef struct {
   volatile LONG PowerTransition,ActiveDirql;
   BOOLEAN SeenStart,ReleaseFaulted;
   MG_INTERFACE_CONTEXT *Interfaces;
-  ULONGLONG LnaToken[2],ConnPinsToken;
+  ULONGLONG LnaToken[2],ConnPinsToken,HeadsetToken;
   /* GpioClx writes the first output level before ConnectIoPins. Keep it
    * per physical pin until connect (0 absent, 1 low, 2 high). */
   CHAR InitialOutput[MG_PINS];
@@ -219,6 +220,56 @@ static NTSTATUS MgLnaSet(PVOID Context,ULONGLONG Token,MTK_GPS_LNA_STATE State) 
 }
 static NTSTATUS MgLnaRelease(PVOID Context,ULONGLONG Token) {
   return MgLnaOperation(Context,0,&Token,MtkGpsLnaOff,2);
+}
+static NTSTATUS MgHeadsetRoute(PVOID Context,PULONGLONG Token,unsigned Operation) {
+  MG_INTERFACE_CONTEXT *Q=Context;
+  NTSTATUS Status;
+  if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+  if (!Q || !Token || (Operation && !*Token)) return STATUS_INVALID_PARAMETER;
+  if (!Operation) *Token=0;
+  ExAcquireFastMutex(&Q->Gate);
+  MG_DEVICE *D=Q->Controller;
+  if (Q->SurpriseRemoved || !D) {
+    ExReleaseFastMutex(&Q->Gate);
+    return Q->SurpriseRemoved?STATUS_DEVICE_REMOVED:STATUS_DEVICE_NOT_READY;
+  }
+  MgAcquireConfigurationLock(D);
+  if (!D->SeenStart || D->PowerTransition || D->Core.Suspended || !D->Registers[0])
+    Status=STATUS_DEVICE_NOT_READY;
+  else if (Operation && *Token!=D->HeadsetToken) Status=STATUS_INVALID_PARAMETER;
+  else if (Operation==4) Status=D->Core.Active?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+  else if (!Operation && (D->HeadsetToken || Q->NextToken==MAXULONGLONG)) Status=STATUS_DEVICE_BUSY;
+  else {
+    GPIO_CLX_AcquireInterruptLock(D,1);
+    if (!Operation) {
+      if (D->InitialOutput[46] || D->InitialOutput[47]) Status=STATUS_DEVICE_BUSY;
+      else {
+        /* Retry isolation if an earlier failed start could not roll back. */
+        Status=D->Core.Pin[46].Kind==MG_HEADSET_KIND?Convert(MgHeadsetEnd(&D->Core)):STATUS_SUCCESS;
+        if (NT_SUCCESS(Status)) Status=Convert(MgHeadsetBegin(&D->Core));
+        if (NT_SUCCESS(Status)) *Token=D->HeadsetToken=++Q->NextToken;
+      }
+    } else if (Operation==3) {
+      Status=Convert(MgHeadsetEnd(&D->Core));
+      if (NT_SUCCESS(Status)) D->HeadsetToken=0;
+    } else Status=Convert(MgHeadsetMic(&D->Core,Operation-1));
+    GPIO_CLX_ReleaseInterruptLock(D,1);
+  }
+  MgReleaseConfigurationLock(D);
+  ExReleaseFastMutex(&Q->Gate);
+  return Status;
+}
+static NTSTATUS MgHeadsetAcquire(PVOID Context,PULONGLONG Token) {
+  return MgHeadsetRoute(Context,Token,0);
+}
+static NTSTATUS MgHeadsetSelect(PVOID Context,ULONGLONG Token,BOOLEAN Swap) {
+  return Swap>1?STATUS_INVALID_PARAMETER:MgHeadsetRoute(Context,&Token,1U+Swap);
+}
+static NTSTATUS MgHeadsetCheck(PVOID Context,ULONGLONG Token) {
+  return MgHeadsetRoute(Context,&Token,4);
+}
+static NTSTATUS MgHeadsetRelease(PVOID Context,ULONGLONG Token) {
+  return MgHeadsetRoute(Context,&Token,3);
 }
 typedef enum { ConnAcquire, ConnRead, ConnWrite, ConnRelease } MG_CONN_OPERATION;
 static NTSTATUS MgConnOperation(PVOID Context,MG_CONN_OPERATION Operation,PULONGLONG Token,
@@ -551,7 +602,7 @@ NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST 
     if (NT_SUCCESS(S)) {
       ExAcquireFastMutex(&D->Interfaces->Gate);
       D->LnaToken[0]=D->LnaToken[1]=0;
-      D->ConnPinsToken=0; D->Interfaces->Controller=D;
+      D->HeadsetToken=D->ConnPinsToken=0; D->Interfaces->Controller=D;
       ExReleaseFastMutex(&D->Interfaces->Gate);
     }
     return S;
@@ -562,7 +613,7 @@ static BOOLEAN HasOwnedState(const MG_DEVICE *D) {
   if (D->SeenStart || D->Core.Active || D->Core.Suspended ||
       D->Core.SharedCount || D->Core.PmicInterrupt.Saved ||
       D->Core.PmicInterrupt.ContextValid || D->LnaToken[0] || D->LnaToken[1] ||
-      D->Core.ConnPinsOwned || D->ConnPinsToken)
+      D->Core.ConnPinsOwned || D->ConnPinsToken || D->Core.Pin[46].Kind==MG_HEADSET_KIND)
     return TRUE;
   for (I=0;I<MG_BANKS;I++) if (D->Core.Owned[I]) return TRUE;
   for (I=0;I<MG_PINS;I++)
@@ -654,6 +705,13 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
   }
   if (D->LnaToken[0] || D->LnaToken[1]) {
     MgReleaseConfigurationLock(D); return STATUS_DEVICE_BUSY;
+  }
+  if (D->Core.Pin[46].Kind==MG_HEADSET_KIND) {
+    GPIO_CLX_AcquireInterruptLock(D,1);
+    S=Convert(MgHeadsetEnd(&D->Core));
+    GPIO_CLX_ReleaseInterruptLock(D,1);
+    if (!NT_SUCCESS(S)) { MgReleaseConfigurationLock(D); return S; }
+    D->HeadsetToken=0;
   }
   MgDiagDisarm(D);
   BeginTransition(D);
@@ -950,6 +1008,7 @@ NTSTATUS MgWritePins(PVOID Context,PGPIO_WRITE_PINS_MASK_PARAMETERS P) {
 NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_OBJECT_ATTRIBUTES A; WDFDEVICE Device; NTSTATUS S;
   MG_INTERFACE_CONTEXT *Q; MTK_GPS_LNA_INTERFACE Interface={0}; WDF_QUERY_INTERFACE_CONFIG Query;
+  MTK_HEADSET_PINS_INTERFACE Headset={0};
   MTK_CONN_PINS_INTERFACE ConnPins={0}; ULONG I;
   S=GPIO_CLX_ProcessAddDevicePreDeviceCreate(Driver,Init,&A); if (!NT_SUCCESS(S)) return S;
   for (I=0;I<RTL_NUMBER_OF(MgSurpriseRemovalStates);I++) {
@@ -976,6 +1035,13 @@ NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_QUERY_INTERFACE_CONFIG_INIT(&Query,(PINTERFACE)&ConnPins,&GUID_MTK_CONN_PINS_INTERFACE_V1,NULL);
   S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return S;
   S=WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_CONN_PINS,NULL);
+  if (!NT_SUCCESS(S)) return S;
+  Headset.Header=Interface.Header; Headset.Header.Size=sizeof(Headset); Headset.Header.Version=1;
+  Headset.Check=MgHeadsetCheck;
+  Headset.Begin=MgHeadsetAcquire; Headset.SelectMic=MgHeadsetSelect; Headset.End=MgHeadsetRelease;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Query,(PINTERFACE)&Headset,&GUID_MTK_HEADSET_PINS_V1,NULL);
+  S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return S;
+  S=WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_HEADSET_PINS,NULL);
   if (!NT_SUCCESS(S)) return S;
   /* In DeviceAdd, WDF enables the marker on PnP start and disables it on stop. */
   return WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_GPIO_OUTPUT_READY,NULL);

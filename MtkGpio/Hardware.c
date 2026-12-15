@@ -244,6 +244,49 @@ static MG_STATUS Output(MG_CORE *C,unsigned Pin,unsigned Value) {
   if (S==MgOk) S=Read(C,GPIO,Offset,&V);
   return S!=MgOk?S:((V>>Shift)&1U)==Value?MgOk:MgIoError;
 }
+/* The board DT assigns these active-high switch controls to ACCDET.
+ * Only take GPIO-mode pads. Keep the switch isolated (both outputs low)
+ * across detach instead of restoring a potentially connected boot route.
+ * The caller holds the configuration and bank 1 interrupt locks. */
+#define HS_LR 46U
+#define HS_MIC 47U
+MG_STATUS MgHeadsetEnd(MG_CORE *C) {
+  if (!Valid(C) || C->Suspended) return MgNotReady;
+  if (C->Pin[HS_LR].Kind!=MG_HEADSET_KIND || C->Pin[HS_MIC].Kind!=MG_HEADSET_KIND) return MgInvalid;
+  MG_STATUS L=Output(C,HS_LR,0);
+  MG_STATUS M=Output(C,HS_MIC,0);
+  /* An idempotent low write can be retried on a lost bus transaction.
+   * Keep ownership on persistent failure so stop can retry isolation. */
+  if (L!=MgOk) L=Output(C,HS_LR,0);
+  if (M!=MgOk) M=Output(C,HS_MIC,0);
+  if (L!=MgOk || M!=MgOk) return L!=MgOk?L:M;
+  C->Pin[HS_LR].Kind=C->Pin[HS_MIC].Kind=0;
+  return MgOk;
+}
+MG_STATUS MgHeadsetBegin(MG_CORE *C) {
+  uint32_t M;
+  if (!Ready(C)) return MgNotReady;
+  for (unsigned N=HS_LR;N<=HS_MIC;N++)
+    if (C->Pin[N].Kind || C->Pin[N].Saved || MgConnPinsOwns(C,N) ||
+        (C->Owned[1]&(1U<<(N-32)))) return MgBusy;
+  MG_STATUS S=Read(C,GPIO,0x350U,&M);
+  if (S!=MgOk) return S;
+  if (M&0x77000000U) return MgBusy;
+  C->Pin[HS_LR].Kind=C->Pin[HS_MIC].Kind=MG_HEADSET_KIND;
+  S=Output(C,HS_LR,0);
+  if (S==MgOk) S=Output(C,HS_MIC,0);
+  if (S==MgOk) S=Direction(C,HS_MIC,1);
+  if (S==MgOk) S=Direction(C,HS_LR,1);
+  if (S==MgOk) S=Output(C,HS_LR,1);
+  if (S!=MgOk) (void)MgHeadsetEnd(C);
+  return S;
+}
+MG_STATUS MgHeadsetMic(MG_CORE *C,unsigned Swap) {
+  if (!Ready(C)) return MgNotReady;
+  if (Swap>1 || C->Pin[HS_LR].Kind!=MG_HEADSET_KIND ||
+      C->Pin[HS_MIC].Kind!=MG_HEADSET_KIND) return MgInvalid;
+  return Output(C,HS_MIC,Swap);
+}
 /* SET/CLR aliases preserve unrelated IOCFG bits. Schmitt fields are shared
  * descriptors and are tracked with one baseline and a compatible-user count. */
 static uint32_t FieldMask(const MG_FIELD *F) {
@@ -1023,6 +1066,9 @@ MG_STATUS MgWrite(MG_CORE *C,unsigned Bank,uint32_t Set,uint32_t Clear) {
 MG_STATUS MgStop(MG_CORE *C) {
   unsigned B,P; MG_STATUS S=MgOk,T;
   if (!Valid(C)) return MgInvalid;
+  if (C->Pin[HS_LR].Kind==MG_HEADSET_KIND) {
+    S=MgHeadsetEnd(C); if (S!=MgOk) return S;
+  }
   if (C->ConnPinsOwned) return MgBusy;
   if (C->Suspended) return MgNotReady;
   C->Active=0;
@@ -1096,6 +1142,7 @@ MG_STATUS MgSuspendWake(MG_CORE *C,const uint32_t WakeMask[MG_BANKS]) {
   if (C->Suspended || C->ConnPinsOwned) return MgBusy;
   if (!C->Active) return MgNotReady;
   /* GPIO snapshots cannot hand off DSP/RF power ownership across suspend. */
+  if (C->Pin[HS_LR].Kind==MG_HEADSET_KIND) return MgBusy;
   for (P=0;P<MG_PINS;P++) if (C->Pin[P].Kind==GPS_LNA_KIND) return MgUnsupported;
   for (B=0;B<MG_BANKS;B++) {
     Wake[B]=WakeMask?WakeMask[B]:0;

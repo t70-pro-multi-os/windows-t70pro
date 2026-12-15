@@ -86,6 +86,9 @@ __declspec(dllexport) MTK_BUTTONS_DIAG_RECORD MtkButtonsDiagCapture;
 
 #define TEST_DEVICE ((WDFDEVICE)(ULONG_PTR)0x1001)
 #define TEST_DRIVER ((WDFDRIVER)(ULONG_PTR)0x1002)
+#define TEST_PINS ((WDFIOTARGET)(ULONG_PTR)0x1031)
+static BOOLEAN PinsPresent, PinsOpen, PinsSwap, PinsActive;
+static ULONG PinsRefs, PinsSelections;
 #define TEST_PORT ((WDFIOTARGET)(ULONG_PTR)0x1029)
 static WCHAR PortPath[] = L"USB0\0";
 static BOOLEAN PortPresent, PortOpen, PortRace;
@@ -279,7 +282,7 @@ static NTSTATUS TestTargetCreate(PWDF_DRIVER_GLOBALS Globals, WDFDEVICE Device,
   UNREFERENCED_PARAMETER(Globals);
   CHECK(Device == TEST_DEVICE && Attributes != NULL &&
         Attributes->ParentObject == TEST_DEVICE);
-  if (NT_SUCCESS(mTargetCreateStatus) && Target != NULL) *Target = mDevice.Target ? TEST_PORT : TEST_TARGET;
+  if (NT_SUCCESS(mTargetCreateStatus) && Target != NULL) *Target = Target==&mDevice.PinsTarget ? TEST_PINS : mDevice.Target ? TEST_PORT : TEST_TARGET;
   return mTargetCreateStatus;
 }
 
@@ -431,6 +434,11 @@ static BOOLEAN TestTimerStop(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, BOOLEA
 static NTSTATUS TestTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target,
                                PWDF_IO_TARGET_OPEN_PARAMS Open) {
   UNREFERENCED_PARAMETER(Globals);
+  if (Target == TEST_PINS) {
+    CHECK(!PinsOpen && Open->DesiredAccess==FILE_READ_ATTRIBUTES);
+    PinsOpen=TRUE;
+    return STATUS_SUCCESS;
+  }
   if (Target == TEST_PORT) {
     CHECK(!PortOpen && Open->DesiredAccess==FILE_READ_ATTRIBUTES &&
           Open->EvtIoTargetQueryRemove==ButtonsPortQueryRemove && Open->EvtIoTargetRemoveComplete==ButtonsPortRemoved);
@@ -458,6 +466,7 @@ static NTSTATUS TestTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target,
 
 static VOID TestTargetClose(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
   UNREFERENCED_PARAMETER(Globals);
+  if (Target==TEST_PINS) { CHECK(!PinsRefs && !PinsActive); PinsOpen=FALSE; return; }
   if (Target==TEST_PORT) { CHECK(!PortRefs); PortOpen=FALSE; return; }
   CHECK(Target == TEST_TARGET);
   ++mTargetCloses;
@@ -466,6 +475,7 @@ static VOID TestTargetClose(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
 
 static VOID TestTargetCloseForQueryRemove(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
   UNREFERENCED_PARAMETER(Globals);
+  if (Target==TEST_PINS) { CHECK(!PinsRefs && PinsOpen); PinsOpen=FALSE; return; }
   if (Target==TEST_PORT) { CHECK(!PortRefs && PortOpen); PortOpen=FALSE; return; }
   CHECK(Target == TEST_TARGET && mTargetOpen);
   ++mTargetQueryRemoveCloses;
@@ -474,7 +484,7 @@ static VOID TestTargetCloseForQueryRemove(PWDF_DRIVER_GLOBALS Globals, WDFIOTARG
 
 static WDFDEVICE TestTargetGetDevice(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Target == TEST_TARGET || Target==TEST_PORT);
+  CHECK(Target == TEST_TARGET || Target==TEST_PORT || Target==TEST_PINS);
   return TEST_DEVICE;
 }
 
@@ -596,6 +606,10 @@ static NTSTATUS TestGetDeviceInterfaces(LPGUID Guid, PDEVICE_OBJECT Physical,
   static const WCHAR Name[] = L"\\??\\GPIOBUTTONS#BTN0";
   static const UCHAR Data4[8] = { 0x9f, 0xc5, 0xa2, 0x6c, 0x7f, 0xd1, 0xdf, 0x4a };
   ULONG Index, Position = 0, Entry;
+  if (Guid && Guid->Data1==0x14380749) {
+    *List=PinsPresent?PortPath:NULL;
+    return PinsPresent?STATUS_SUCCESS:STATUS_NOT_FOUND;
+  }
   if (Guid && Guid->Data1==0x0fe983f9) {
     *List=PortPresent?PortPath:NULL;
     return PortPresent?STATUS_SUCCESS:STATUS_NOT_FOUND;
@@ -783,10 +797,42 @@ static NTSTATUS NTAPI PortQuery(PVOID C, MTK_TYPEC_ACCESSORY_STATE *S) {
   *S=PortState;
   return STATUS_SUCCESS;
 }
+static VOID PinsRef(PVOID C) { CHECK(C==&PinsActive); ++PinsRefs; }
+static VOID PinsDeref(PVOID C) { CHECK(C==&PinsActive && PinsRefs==1); --PinsRefs; }
+static NTSTATUS NTAPI PinsBegin(PVOID C, PULONGLONG T) {
+  CHECK(C==&PinsActive && PinsRefs && !PinsActive && mLockHeld && PortState.Kind==MtkTypecAccessoryAudio);
+  PinsActive=TRUE; PinsSwap=FALSE; *T=11;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI PinsSelect(PVOID C, ULONGLONG T, BOOLEAN Swap) {
+  CHECK(C==&PinsActive && PinsRefs && PinsActive && T==11 && mLockHeld);
+  PinsSwap=Swap;
+  ++PinsSelections;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI PinsCheck(PVOID C, ULONGLONG T) {
+  CHECK(C==&PinsActive && PinsRefs && T==11 && mLockHeld);
+  return PinsActive?STATUS_SUCCESS:STATUS_INVALID_PARAMETER;
+}
+static NTSTATUS NTAPI PinsEnd(PVOID C, ULONGLONG T) {
+  CHECK(C==&PinsActive && PinsRefs && T==11 && mLockHeld);
+  if (!PinsActive) return STATUS_INVALID_PARAMETER;
+  PinsActive=PinsSwap=FALSE;
+  return STATUS_SUCCESS;
+}
 static NTSTATUS NTAPI TestPortInterface(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target,
     LPCGUID Id,PINTERFACE Header,USHORT Size,USHORT Version,PVOID Extra) {
   UNREFERENCED_PARAMETER(G);
   MTK_TYPEC_ACCESSORY_INTERFACE *I=(MTK_TYPEC_ACCESSORY_INTERFACE *)Header;
+  if (Target==TEST_PINS) {
+    MTK_HEADSET_PINS_INTERFACE *P=(MTK_HEADSET_PINS_INTERFACE *)Header;
+    CHECK(PinsOpen && Id->Data1==0x4574fe87 && Size==sizeof(*P) && Version==1 && !Extra);
+    Header->Size=Size; Header->Version=Version; Header->Context=&PinsActive;
+    Header->InterfaceReference=PinsRef; Header->InterfaceDereference=PinsDeref;
+    PinsRef(&PinsActive);
+    P->Begin=PinsBegin; P->End=PinsEnd; P->Check=PinsCheck; P->SelectMic=PinsSelect;
+    return STATUS_SUCCESS;
+  }
   CHECK(PortOpen && Target==TEST_PORT && Id->Data1==0x17fb2b52 && Size==sizeof(*I) && Version==1 && !Extra);
   Header->Size=Size; Header->Version=Version; Header->Context=&PortState;
   Header->InterfaceReference=PortRef; Header->InterfaceDereference=PortDeref;
@@ -1355,6 +1401,42 @@ static void TestPortPolling(void) {
   ExitD0(); Release();
   CHECK(!PortRefs && !PortOpen);
   PortPresent=FALSE;
+}
+
+static void TestPortRoute(void) {
+  PortPresent=PinsPresent=TRUE;
+  PortState.Size=sizeof(PortState); PortState.Sequence=100;
+  PortState.Kind=MtkTypecAccessoryAudio; PortState.Flags=0;
+  PortAb=1; TrimStatus=AccdetResult=MaliOk; AccdetSample=404;
+  PinsSelections=StateReads=StateFail=AccdetReads=0;
+  Start(FALSE,MaliUnsupported);
+  CHECK(PinsActive && !PinsSelections && !AccdetReads && !mDevice.Core.HeadsetArmed);
+  Tick();
+  CHECK(PinsActive && PinsSwap && PinsSelections==1 && !mDevice.Core.HeadsetArmed);
+  Tick();
+  CHECK(mDevice.Core.HeadsetArmed);
+  AccdetSample=105; PortAb=0; Tick(); Tick();
+  CHECK(PinsSelections==1 && mInbox[MtkButtonVolumeUp]);
+  PortState.Kind=MtkTypecAccessoryNone; ++PortState.Sequence; Tick();
+  CHECK(!PinsActive && !PinsOpen && !PinsRefs && !mInbox[MtkButtonVolumeUp]);
+  PortState.Kind=MtkTypecAccessoryAudio; ++PortState.Sequence; AccdetSample=405;
+  PortAb=1; Tick(); Tick();
+  CHECK(PinsActive && !PinsSwap && PinsSelections==2);
+  CHECK(ButtonsPortQueryRemove(TEST_PINS)==STATUS_SUCCESS && !PinsActive && !PinsRefs);
+  ButtonsPortRemoved(TEST_PINS);
+  ++PortState.Sequence; Tick(); PortRace=TRUE; Tick(); PortRace=FALSE;
+  CHECK(!PinsActive && PinsSelections==2);
+  Tick(); Tick();
+  CHECK(PinsActive && !PinsSwap && PinsSelections==3);
+  Tick(); CHECK(mDevice.Core.HeadsetArmed);
+  PinsActive=FALSE; /* GPIO alone cycled through D3 and invalidated its lease. */
+  Tick();
+  CHECK(!mDevice.PinsToken && !mDevice.Core.HeadsetArmed && !mDevice.PortPolling);
+  Run(320);
+  CHECK(PinsActive && !PinsSwap && PinsSelections==4);
+  ExitD0(); Release();
+  CHECK(!PinsActive && !PinsOpen && !PinsRefs && !PortRefs);
+  PortPresent=PinsPresent=FALSE;
 }
 
 static void TestHeadsetMeasurement(void) {
@@ -2168,6 +2250,7 @@ int TestMain(void) {
   TestVolumeKeysThroughDriver();
   TestHeadsetVolumeThroughDriver();
   TestHeadsetMedia();
+  TestPortRoute();
   TestPortPolling();
   TestHeadsetMeasurement();
   TestPowerLevelOneWritePerPress();

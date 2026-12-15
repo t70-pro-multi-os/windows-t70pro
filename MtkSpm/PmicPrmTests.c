@@ -1157,6 +1157,11 @@ static void AccdetStateSnapshots(void) {
     uint8_t Ab=99;
     Reset();
     CHECK(MtkSpmPmicPrmReadAccdetState(NULL)==MaliInvalid);
+    for(unsigned I=2;I<8;++I) {
+        Reset();PmicRegisters[0x250a/2]=I;
+        CHECK(MtkSpmPmicPrmReadAccdetState(&Ab)==MaliOffline && Ab==99 && !WriteCommandCount);
+    }
+    Reset();
     CHECK(MtkSpmPmicPrmReadAccdetState(&Ab)==MaliOffline && Ab==99 && !Core.GaugeLeaseToken);
     for(unsigned I=0;I<4;++I) {
         Reset();PmicRegisters[0x250a/2]=1;PmicRegisters[0x2524/2]=0x813fU|(I<<6);

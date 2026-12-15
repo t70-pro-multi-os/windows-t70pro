@@ -1644,7 +1644,9 @@ MALI_RESULT MtkSpmPmicPrmReadAccdetState(uint8_t *Ab) {
     if(Result!=MaliOk)goto Exit;
     /* CON12 EINT0/1 bracket CON14. Do not acknowledge another owner's IRQ. */
     Result=PmicAccdetJob(Lease,AccdetEnable,&Enable);
-    if(Result==MaliOk && (Enable==0xffffU || !(Enable&1U)))Result=MaliOffline;
+    /* Type-C stock clears EINT0_EN before orientation measurement.
+     * Leave an active EINT0 owner or sequence initialization untouched. */
+    if(Result==MaliOk && (Enable&7U)!=1U)Result=MaliOffline;
     if(Result==MaliOk)Result=PmicAccdetJob(Lease,AccdetIrq,&Before);
     if(Result==MaliOk && (Before&12U))Result=MaliOffline;
     if(Result==MaliOk)Result=PmicAccdetJob(Lease,AccdetAb,&Memory);

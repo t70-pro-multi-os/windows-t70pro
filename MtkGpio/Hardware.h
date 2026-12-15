@@ -82,6 +82,10 @@ MG_STATUS MgConnPinsRelease(MG_CORE *);
  * else raw 0..7, accepted only for a drive field no other pin shares. The pad
  * is configured while still a GPIO input, then muxed. Disconnect, Stop and a
  * failed connect restore the inherited mux, pad, latch and drive. */
+#define MG_HEADSET_KIND 6U
+MG_STATUS MgHeadsetBegin(MG_CORE *);
+MG_STATUS MgHeadsetMic(MG_CORE *,unsigned);
+MG_STATUS MgHeadsetEnd(MG_CORE *);
 #define MG_FUNCTION_KIND 5U
 MG_STATUS MgConnectFunction(MG_CORE *,unsigned,unsigned,MG_PULL,int);
 MG_STATUS MgDisconnectFunction(MG_CORE *,unsigned);

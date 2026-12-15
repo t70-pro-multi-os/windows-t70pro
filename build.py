@@ -945,7 +945,7 @@ if battery: source_files += [w/'MtkBattery'/name for name in ('BatteryCore.h','B
     root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h']+[
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in ('MtkPmicBroker.h','MtkGaugeCore.h',
     'MtkSc8989xOtgCore.h','StockPowerCore.h','MtkMusbPlatformCore.h')]
-if buttons: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/HeadsetInterface.h',w/'MtkButtons/ButtonsDiag.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
+if buttons: source_files += [w/'MtkGpio/HeadsetPinsInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/HeadsetInterface.h',w/'MtkButtons/ButtonsDiag.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
 elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/BacklightPwm.h',w/'MtkDisplay/bdd.hxx',w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx']
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]
 elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h']
@@ -954,7 +954,7 @@ elif spm: source_files += [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h']
 elif ufs: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsCore.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsTransport.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h',*list((w/'MtkUfs').glob('*.h'))]
-elif gpio: source_files += [w/'MtkGpio'/name for name in ('PinMap.h','Hardware.h','GpsLnaInterface.h','ConnPinsInterface.h','OutputReadyInterface.h')]
+elif gpio: source_files += [w/'MtkGpio'/name for name in ('PinMap.h','Hardware.h','GpsLnaInterface.h','ConnPinsInterface.h','HeadsetPinsInterface.h','OutputReadyInterface.h')]
 elif usb: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in
     ('MusbHostCore.h','MtkMusbPlatformCore.h','MtkUsbPhyCore.h','MtkHusb311TypecCore.h','MtkSc8989xOtgCore.h','StockPowerCore.h')]+[
     w/'MtkUsb/TypecSource.h',w/'MtkUsb/TypecSourceTest.c',w/'MtkGpio/OutputReadyInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h',

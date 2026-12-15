@@ -76,6 +76,7 @@ static KIRQL CurrentIrql,MutexIrql[4],ConfigurationMutexIrql,BankIrql[MG_BANKS];
 static FAST_MUTEX *MutexStack[4];
 static MG_INTERFACE_CONTEXT Lna;
 static MTK_GPS_LNA_INTERFACE LnaInterface;
+static MTK_HEADSET_PINS_INTERFACE HeadsetInterface;
 static MTK_CONN_PINS_INTERFACE ConnPinsInterface;
 static unsigned RawCount,TranslatedCount;
 static NTSTATUS AcpiStatus;
@@ -370,6 +371,14 @@ static NTSTATUS AddPost(WDFDRIVER Driver,WDFDEVICE D) {
 static NTSTATUS AddQuery(PWDF_DRIVER_GLOBALS G,WDFDEVICE D,PWDF_QUERY_INTERFACE_CONFIG Q) {
   UNREFERENCED_PARAMETER(G); QueryCalls++;
   CHECK(D==(WDFDEVICE)7 && Q->Size==sizeof(*Q) && !Q->ImportInterface && !Q->SendQueryToParentStack);
+  if (QueryCalls==3) {
+    MTK_HEADSET_PINS_INTERFACE *I=(MTK_HEADSET_PINS_INTERFACE *)Q->Interface;
+    CHECK(Q->InterfaceType->Data1==GUID_MTK_HEADSET_PINS_V1.Data1 && I->Header.Size==sizeof(*I) &&
+          I->Header.Version==1 && I->Header.Context==&Lna && I->Header.InterfaceReference &&
+          I->Header.InterfaceDereference && I->Begin && I->SelectMic && I->Check && I->End);
+    HeadsetInterface=*I;
+    return AddFailure==10?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
+  }
   if (QueryCalls==2) {
     MTK_CONN_PINS_INTERFACE *I=(MTK_CONN_PINS_INTERFACE *)Q->Interface;
     CHECK(Q->InterfaceType->Data1==GUID_MTK_CONN_PINS_INTERFACE_V1.Data1 &&
@@ -393,12 +402,16 @@ static NTSTATUS AddDeviceInterface(PWDF_DRIVER_GLOBALS G,WDFDEVICE D,const GUID 
     PCUNICODE_STRING Reference) {
   static const GUID OutputReady={0x0cb3bc82,0xca82,0x4684,{0xab,0x31,0xdd,0xca,0x49,0x82,0x4e,0x63}};
   UNREFERENCED_PARAMETER(G); DeviceInterfaceCalls++;
-  CHECK(D==(WDFDEVICE)7 && QueryCalls==2 && Reference==NULL && CurrentIrql==PASSIVE_LEVEL);
+  CHECK(D==(WDFDEVICE)7 && QueryCalls==(DeviceInterfaceCalls==1?2U:3U) && Reference==NULL && CurrentIrql==PASSIVE_LEVEL);
   if (DeviceInterfaceCalls==1) {
     CHECK(Id && !memcmp(Id,&GUID_DEVINTERFACE_MTK_CONN_PINS,sizeof(*Id)));
     return AddFailure==8?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
   }
-  CHECK(DeviceInterfaceCalls==2 && Id && !memcmp(Id,&OutputReady,sizeof(*Id)));
+  if (DeviceInterfaceCalls==2) {
+    CHECK(Id && !memcmp(Id,&GUID_DEVINTERFACE_MTK_HEADSET_PINS,sizeof(*Id)));
+    return AddFailure==11?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
+  }
+  CHECK(DeviceInterfaceCalls==3 && Id && !memcmp(Id,&OutputReady,sizeof(*Id)));
   return AddFailure==9?STATUS_INSUFFICIENT_RESOURCES:STATUS_SUCCESS;
 }
 static VOID ObjectReference(PWDF_DRIVER_GLOBALS G,WDFOBJECT Object,PVOID Tag,LONG Line,PCCH File) {
@@ -438,7 +451,7 @@ static void Init(void) {
     RawResources[I].ShareDisposition=CmResourceShareShared;
   }
   CHECK(MgDeviceAdd((WDFDRIVER)9,(PWDFDEVICE_INIT)10)==STATUS_SUCCESS &&
-        QueryCalls==2 && DeviceInterfaceCalls==2 && !Maps && !Ioctls && !Operations);
+        QueryCalls==3 && DeviceInterfaceCalls==3 && !Maps && !Ioctls && !Operations);
   /* GpioClx keeps its PnP/power preprocess slots; the driver adds only the
    * five surprise-removal state-entry notifications. */
   CHECK(PreprocessCalls==2 && PreprocessSlot[IRP_MJ_PNP]==ClxPreprocess &&
@@ -749,16 +762,61 @@ static void LnaInterfaceMachineCode(void) {
   CHECK(MgPrepare((WDFDEVICE)7,&Device,(WDFCMRESLIST)1,(WDFCMRESLIST)2)==STATUS_DEVICE_REMOVED);
   CHECK((MutexInitialized&2U) && ReleaseController()==STATUS_SUCCESS);
   CHECK(!Maps && !Unmaps && Operations==Before && !ConfigurationMutexDepth);
-  for (I=1;I<=9;I++) {
+  for (I=1;I<=11;I++) {
     Init(); AddFailure=I; QueryCalls=DeviceInterfaceCalls=0;
     CHECK(MgDeviceAdd((WDFDRIVER)9,(PWDFDEVICE_INIT)10)==(I==6?STATUS_INVALID_DEVICE_REQUEST:STATUS_INSUFFICIENT_RESOURCES));
-    CHECK(QueryCalls==(I>=7?2U:I==5?1U:0U) && DeviceInterfaceCalls==(I>=8?I-7:0) &&
+    CHECK(QueryCalls==(I>=9?3U:I>=7?2U:I==5?1U:0U) && DeviceInterfaceCalls==(I==9?3U:I==11?2U:I>=8?1U:0U) &&
           Operations==0 && !FrameworkReferences);
   }
   Init(); Prepare(); AcpiVariant=9;
   CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS && Device.SeenStart && Device.Core.Active);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
 }
+static void HeadsetMachineCode(void) {
+  MTK_HEADSET_PINS_INTERFACE *P=&HeadsetInterface;
+  ULONGLONG Token=0,Other=0;
+  Init();
+  PVOID Q=P->Header.Context;
+  P->Header.InterfaceReference(Q);
+  CHECK(P->Begin(Q,&Token)==STATUS_DEVICE_NOT_READY && !Token);
+  Prepare();
+  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  CurrentIrql=DISPATCH_LEVEL;
+  CHECK(P->Begin(Q,&Token)==STATUS_INVALID_DEVICE_STATE);
+  CurrentIrql=PASSIVE_LEVEL;
+  Registers[0][0x350/4]=1U<<28;
+  CHECK(P->Begin(Q,&Token)==STATUS_DEVICE_BUSY && !Token);
+  Registers[0][0x350/4]=0;
+  Device.InitialOutput[46]=2;
+  CHECK(P->Begin(Q,&Token)==STATUS_DEVICE_BUSY && !Token);
+  Device.InitialOutput[46]=0;
+  CHECK(MgConnect(&Device.Core,47,2)==MgOk);
+  CHECK(P->Begin(Q,&Token)==STATUS_DEVICE_BUSY && !Token);
+  CHECK(MgDisconnect(&Device.Core,47,0)==MgOk);
+  ULONG Base=Registers[0][0x110/4]&~0xc000U;
+  DropGpioWrite=5; /* lost LR enable */
+  CHECK(P->Begin(Q,&Token)==STATUS_IO_DEVICE_ERROR && !Token && !Device.Core.Pin[46].Kind &&
+        !Device.Core.Pin[47].Kind && Registers[0][0x110/4]==Base && Device.Core.Active);
+  CHECK(P->Begin(Q,&Token)==STATUS_SUCCESS && Token);
+  CHECK(Registers[0][0x110/4]==(Base|0x4000U) && (Registers[0][0x10/4]&0xc000U)==0xc000U);
+  CHECK(P->Check(Q,Token)==STATUS_SUCCESS);
+  CHECK(P->Begin(Q,&Other)==STATUS_DEVICE_BUSY && !Other);
+  CHECK(MgConnect(&Device.Core,46,2)==MgBusy && MgWrite(&Device.Core,1,0,0x4000)==MgInvalid);
+  CHECK(P->SelectMic(Q,Token+1,TRUE)==STATUS_INVALID_PARAMETER);
+  CHECK(P->SelectMic(Q,Token,2)==STATUS_INVALID_PARAMETER);
+  CHECK(P->SelectMic(Q,Token,TRUE)==STATUS_SUCCESS && Registers[0][0x110/4]==(Base|0xc000U));
+  DropGpioWrite=1; /* lost first isolation write */
+  CHECK(P->End(Q,Token)==STATUS_SUCCESS && Registers[0][0x110/4]==Base);
+  CHECK(P->Begin(Q,&Other)==STATUS_SUCCESS && Other!=Token);
+  CHECK(P->End(Q,Token)==STATUS_INVALID_PARAMETER);
+  CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && Registers[0][0x110/4]==Base);
+  CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(P->Check(Q,Other)==STATUS_INVALID_PARAMETER);
+  CHECK(P->SelectMic(Q,Other,TRUE)==STATUS_INVALID_PARAMETER);
+  P->Header.InterfaceDereference(Q);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS && !FrameworkReferences);
+}
+
 static void ConnPinsMachineCode(void) {
   static const struct {
     MTK_CONN_PIN_SPACE Space;
@@ -1566,6 +1624,7 @@ int TestMain(void) {
   Before=Writes; CHECK(MgConnectIo(&Device,&Connect)==STATUS_NOT_SUPPORTED && Writes==Before);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS);
   WakeMachineCode(); VirtualPmicRouteMachineCode(); LnaMachineCode(); LnaInterfaceMachineCode();
+  HeadsetMachineCode();
   ConnPinsMachineCode(); DiagTimerLifecycle(); CoverLine(); FunctionConfigMachineCode();
   FirstOutputMachineCode(); InterleavedFirstOutputs();
   CHECK(LockDepth==0 && LockMask==0 && FastMutexDepth==0);

@@ -5,6 +5,7 @@
 #include "ButtonsCore.h"
 #include "HeadsetInterface.h"
 #include <MtkTypecAccessoryInterface.h>
+#include "../MtkGpio/HeadsetPinsInterface.h"
 #include "ButtonsDiag.h"
 #include "../MtkSpm/PmicPrm.h"
 
@@ -117,7 +118,11 @@ typedef struct {
   uint32_t LastOpenOutcome;
   uint64_t LeaseToken;
   ULONGLONG HeadsetGeneration, HeadsetSession;
-  WDFIOTARGET PortTarget;
+  WDFIOTARGET PortTarget, PinsTarget;
+  MTK_HEADSET_PINS_INTERFACE Pins;
+  ULONGLONG PinsToken;
+  uint32_t PinsSequence, PinsSince, PinsRetryAt;
+  BOOLEAN PinsReady, PinsRetry, PinsRemoving;
   MTK_TYPEC_ACCESSORY_INTERFACE Port;
   BOOLEAN PortRemoving, PortRetry, PortPolling;
   uint32_t PortRetryAt, PortSequence, PortBackoffSequence, PortBackoffUntil;
@@ -932,7 +937,31 @@ static VOID ButtonsPortForget(BUTTONS_DEVICE *D) {
   }
 }
 
+static BOOLEAN ButtonsIsolate(BUTTONS_DEVICE *D) {
+  D->PinsReady = FALSE;
+  D->PinsSequence = 0;
+  if (D->PinsToken) {
+    NTSTATUS S = D->Pins.End(D->Pins.Header.Context, D->PinsToken);
+    /* Controller stop revokes outstanding tokens after isolating the pair. */
+    if (S != STATUS_SUCCESS && S != STATUS_INVALID_PARAMETER && S != STATUS_DEVICE_REMOVED) return FALSE;
+    D->PinsToken = 0;
+  }
+  return TRUE;
+}
+
+static VOID ButtonsPinsDrop(BUTTONS_DEVICE *D) {
+  ButtonsPortForget(D);
+  if (!ButtonsIsolate(D)) (void)ButtonsIsolate(D);
+  if (D->Pins.Header.InterfaceDereference) {
+    D->Pins.Header.InterfaceDereference(D->Pins.Header.Context);
+    RtlZeroMemory(&D->Pins, sizeof(D->Pins));
+  }
+  D->PinsToken = 0;
+  D->PinsRetry = FALSE;
+}
+
 static VOID ButtonsPortDrop(BUTTONS_DEVICE *D) {
+  (void)ButtonsIsolate(D);
   ButtonsPortForget(D);
   D->PortBackoffSequence = 0;
   if (D->Port.Header.InterfaceDereference) {
@@ -944,8 +973,13 @@ static VOID ButtonsPortDrop(BUTTONS_DEVICE *D) {
 static NTSTATUS ButtonsPortQueryRemove(WDFIOTARGET Target) {
   BUTTONS_DEVICE *D = ButtonsContext(WdfIoTargetGetDevice(Target));
   WdfWaitLockAcquire(D->Lock, NULL);
-  ButtonsPortDrop(D);
-  D->PortRemoving = TRUE;
+  if (Target == D->PinsTarget) {
+    ButtonsPinsDrop(D);
+    D->PinsRemoving = TRUE;
+  } else {
+    ButtonsPortDrop(D);
+    D->PortRemoving = TRUE;
+  }
   WdfIoTargetCloseForQueryRemove(Target);
   WdfWaitLockRelease(D->Lock);
   return STATUS_SUCCESS;
@@ -954,24 +988,24 @@ static NTSTATUS ButtonsPortQueryRemove(WDFIOTARGET Target) {
 static VOID ButtonsPortRemoved(WDFIOTARGET Target) {
   BUTTONS_DEVICE *D = ButtonsContext(WdfIoTargetGetDevice(Target));
   WdfWaitLockAcquire(D->Lock, NULL);
-  ButtonsPortDrop(D);
+  if (Target == D->PinsTarget) {
+    ButtonsPinsDrop(D);
+    D->PinsRemoving = FALSE;
+  } else {
+    ButtonsPortDrop(D);
+    D->PortRemoving = D->PortRetry = FALSE;
+  }
   WdfIoTargetClose(Target);
-  D->PortRemoving = D->PortRetry = FALSE;
   WdfWaitLockRelease(D->Lock);
 }
 
-static BOOLEAN ButtonsPortConnect(BUTTONS_DEVICE *D, uint32_t Now) {
+static BOOLEAN ButtonsOpenProvider(BUTTONS_DEVICE *D, WDFIOTARGET *Target, const GUID *Id) {
   PWSTR Paths = NULL;
   UNICODE_STRING Name;
   WDF_IO_TARGET_OPEN_PARAMS Open;
   WDF_OBJECT_ATTRIBUTES Attributes;
-  MTK_TYPEC_ACCESSORY_INTERFACE Api = {0};
   NTSTATUS Status;
-  if (D->Port.QueryState) return TRUE;
-  if (D->PortRemoving || (D->PortRetry && !ButtonsDue(Now, D->PortRetryAt))) return FALSE;
-  D->PortRetry = TRUE;
-  D->PortRetryAt = Now + 3000U;
-  Status = IoGetDeviceInterfaces((LPGUID)&GUID_DEVINTERFACE_MTK_TYPEC_ACCESSORY, NULL, 0, &Paths);
+  Status = IoGetDeviceInterfaces((LPGUID)Id, NULL, 0, &Paths);
   if (Status != STATUS_SUCCESS || !Paths) return FALSE;
   ULONG N = 0;
   while (N < BUTTONS_INTERFACE_CHARS && Paths[N]) ++N;
@@ -982,10 +1016,10 @@ static BOOLEAN ButtonsPortConnect(BUTTONS_DEVICE *D, uint32_t Now) {
   Name.Buffer = Paths;
   Name.Length = (USHORT)(N * sizeof(WCHAR));
   Name.MaximumLength = Name.Length + sizeof(WCHAR);
-  if (!D->PortTarget) {
+  if (!*Target) {
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = D->Device;
-    Status = WdfIoTargetCreate(D->Device, &Attributes, &D->PortTarget);
+    Status = WdfIoTargetCreate(D->Device, &Attributes, Target);
     if (Status != STATUS_SUCCESS) {
       ExFreePool(Paths);
       return FALSE;
@@ -996,9 +1030,20 @@ static BOOLEAN ButtonsPortConnect(BUTTONS_DEVICE *D, uint32_t Now) {
   Open.EvtIoTargetQueryRemove = ButtonsPortQueryRemove;
   Open.EvtIoTargetRemoveComplete = ButtonsPortRemoved;
   Open.EvtIoTargetRemoveCanceled = ButtonsPortRemoved;
-  Status = WdfIoTargetOpen(D->PortTarget, &Open);
+  Status = WdfIoTargetOpen(*Target, &Open);
   ExFreePool(Paths);
   if (Status != STATUS_SUCCESS) return FALSE;
+  return TRUE;
+}
+
+static BOOLEAN ButtonsPortConnect(BUTTONS_DEVICE *D, uint32_t Now) {
+  MTK_TYPEC_ACCESSORY_INTERFACE Api = {0};
+  NTSTATUS Status;
+  if (D->Port.QueryState) return TRUE;
+  if (D->PortRemoving || (D->PortRetry && !ButtonsDue(Now, D->PortRetryAt))) return FALSE;
+  D->PortRetry = TRUE;
+  D->PortRetryAt = Now + 3000U;
+  if (!ButtonsOpenProvider(D, &D->PortTarget, &GUID_DEVINTERFACE_MTK_TYPEC_ACCESSORY)) return FALSE;
   Status = WdfIoTargetQueryForInterface(D->PortTarget, &GUID_MTK_TYPEC_ACCESSORY_INTERFACE,
       &Api.Header, sizeof(Api), MTK_TYPEC_ACCESSORY_INTERFACE_VERSION, NULL);
   if (Status == STATUS_SUCCESS) {
@@ -1013,6 +1058,27 @@ static BOOLEAN ButtonsPortConnect(BUTTONS_DEVICE *D, uint32_t Now) {
   return FALSE;
 }
 
+static BOOLEAN ButtonsPinsConnect(BUTTONS_DEVICE *D, uint32_t Now) {
+  MTK_HEADSET_PINS_INTERFACE Api = {0};
+  if (D->Pins.Begin) return TRUE;
+  if (D->PinsRemoving || (D->PinsRetry && !ButtonsDue(Now, D->PinsRetryAt))) return FALSE;
+  D->PinsRetry = TRUE;
+  D->PinsRetryAt = Now + 3000U;
+  if (!ButtonsOpenProvider(D, &D->PinsTarget, &GUID_DEVINTERFACE_MTK_HEADSET_PINS)) return FALSE;
+  if (WdfIoTargetQueryForInterface(D->PinsTarget, &GUID_MTK_HEADSET_PINS_V1,
+      &Api.Header, sizeof(Api), 1, NULL) == STATUS_SUCCESS) {
+    if (Api.Header.Size == sizeof(Api) && Api.Header.Version == 1 && Api.Header.Context &&
+        Api.Header.InterfaceReference && Api.Header.InterfaceDereference &&
+        Api.Begin && Api.SelectMic && Api.Check && Api.End) {
+      D->Pins = Api;
+      return TRUE;
+    }
+    if (Api.Header.InterfaceDereference) Api.Header.InterfaceDereference(Api.Header.Context);
+  }
+  WdfIoTargetClose(D->PinsTarget);
+  return FALSE;
+}
+
 static uint32_t ButtonsAudioSequence(BUTTONS_DEVICE *D) {
   MTK_TYPEC_ACCESSORY_STATE S = {0};
   S.Size = sizeof(S);
@@ -1022,18 +1088,71 @@ static uint32_t ButtonsAudioSequence(BUTTONS_DEVICE *D) {
   return S.Sequence;
 }
 
+/* GPIO46 first. Let the ordinary worker tick cover the stock >=2 ms
+ * settle interval without sleeping on the keypad lock. GPIO47 uses the
+ * calibrated voltage once per attachment, never a subsequent key press. */
+static BOOLEAN ButtonsPrepareRoute(BUTTONS_DEVICE *D, uint32_t Sequence, uint32_t Now) {
+  USHORT Mv;
+  uint8_t Ab;
+  if (D->PinsReady) {
+    if (D->Pins.Check(D->Pins.Header.Context, D->PinsToken) == STATUS_SUCCESS) return TRUE;
+    goto Failed;
+  }
+  if (!D->PinsToken) {
+    /* End any passive sampling session before moving the microphone. */
+    ButtonsPortForget(D);
+    if (!D->Active || ButtonsAudioSequence(D) != Sequence ||
+        D->Pins.Begin(D->Pins.Header.Context, &D->PinsToken) != STATUS_SUCCESS || !D->PinsToken)
+      goto Failed;
+    D->PinsSequence = Sequence;
+    D->PinsSince = ButtonsNowMs();
+    if (!D->Active || ButtonsAudioSequence(D) != Sequence) goto Failed;
+    return FALSE;
+  }
+  if ((uint32_t)(Now - D->PinsSince) < 2U) return FALSE;
+  if (HeadsetMeasureLocked(D, MTK_HEADSET_TRIM_AUTO, &Mv) != STATUS_SUCCESS ||
+      MtkSpmPmicPrmReadAccdetState(&Ab) != MaliOk ||
+      !D->Active || ButtonsAudioSequence(D) != Sequence ||
+      D->Pins.SelectMic(D->Pins.Header.Context, D->PinsToken, (BOOLEAN)(Mv < 400U)) != STATUS_SUCCESS ||
+      !D->Active || ButtonsAudioSequence(D) != Sequence) goto Failed;
+  D->PinsReady = TRUE;
+  return FALSE; /* Require a fresh AB baseline after switching the mic. */
+Failed:
+  (void)ButtonsIsolate(D);
+  D->PortBackoffSequence = Sequence;
+  D->PortBackoffUntil = Now + 250U;
+  return FALSE;
+}
+
 static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now) {
   MTK_HEADSET_SAMPLE Sample = {0};
   uint32_t Sequence;
   if (D->HeadsetSession || !D->Core.VolumeBaselineValid || !ButtonsPortConnect(D, Now)) return;
   Sequence = ButtonsAudioSequence(D);
   if (Sequence != D->PortSequence) ButtonsPortForget(D);
-  if (!Sequence) return;
+  if (D->PinsToken && (!D->PinsSequence || D->PinsSequence != Sequence) && !ButtonsIsolate(D)) {
+    ButtonsPortForget(D);
+    return;
+  }
+  if (!Sequence) {
+    if (D->Pins.Begin && ButtonsIsolate(D)) {
+      ButtonsPinsDrop(D);
+      WdfIoTargetClose(D->PinsTarget);
+    }
+    return;
+  }
   if (Sequence == D->PortBackoffSequence && !ButtonsDue(Now, D->PortBackoffUntil)) return;
   D->PortBackoffSequence = 0;
   /* Avoid contending with the battery on older firmware, a disabled
    * detector or a pending detach. A new attachment bypasses the delay. */
   MALI_RESULT Result = MtkSpmPmicPrmReadAccdetState(&Sample.Ab);
+  if (Result == MaliOk && (D->PinsRemoving ||
+      (ButtonsPinsConnect(D, Now) && !ButtonsPrepareRoute(D, Sequence, Now)))) {
+    ButtonsPortForget(D);
+    return;
+  }
+  if (Result != MaliOk && D->PinsToken && (!D->PinsReady || Result == MaliOffline))
+    (void)ButtonsIsolate(D);
   if (Result != MaliOk || Sample.Ab > 1 || (!D->PortPolling && !Sample.Ab)) {
     if (Result != MaliOk || Sample.Ab > 1) {
       D->PortBackoffSequence = Sequence;
@@ -1048,13 +1167,16 @@ static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now) {
     uint8_t After;
     if (HeadsetMeasureLocked(D, MTK_HEADSET_TRIM_AUTO, &Mv) != STATUS_SUCCESS ||
         MtkSpmPmicPrmReadAccdetState(&After) != MaliOk || After != 0) {
+      if (ButtonsAudioSequence(D) != Sequence) (void)ButtonsIsolate(D);
       ButtonsPortForget(D);
       return;
     }
     Sample.Millivolts = Mv;
     Sample.VoltageValid = 1;
   }
-  if (!D->Active || ButtonsAudioSequence(D) != Sequence) {
+  if (!D->Active || ButtonsAudioSequence(D) != Sequence ||
+      (D->PinsToken && D->Pins.Check(D->Pins.Header.Context, D->PinsToken) != STATUS_SUCCESS)) {
+    (void)ButtonsIsolate(D);
     ButtonsPortForget(D);
     return;
   }
@@ -1363,6 +1485,10 @@ static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
   }
   D->EventsClean = FALSE;
   ButtonsCloseTarget(D);
+  if (D->Pins.Begin) {
+    ButtonsPinsDrop(D);
+    WdfIoTargetClose(D->PinsTarget);
+  }
   if (D->Port.QueryState) {
     ButtonsPortDrop(D);
     WdfIoTargetClose(D->PortTarget);
@@ -1440,7 +1566,7 @@ static NTSTATUS NTAPI HeadsetBegin(PVOID Context, PULONGLONG Session) {
   if (!D || !Session) return STATUS_INVALID_PARAMETER;
   WdfWaitLockAcquire(D->Lock, NULL);
   if (!D->InD0 || !D->Active || !D->Core.VolumeBaselineValid) Status = STATUS_DEVICE_NOT_READY;
-  else if (D->HeadsetSession) Status = STATUS_DEVICE_BUSY;
+  else if (D->HeadsetSession || !ButtonsIsolate(D)) Status = STATUS_DEVICE_BUSY;
   else {
     if (D->PortPolling) {
       ButtonsPortForget(D);
