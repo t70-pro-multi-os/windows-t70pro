@@ -120,6 +120,38 @@ static inline BOOLEAN UsbIsoValidateUrb(PURB Urb, UCHAR EndpointAddress,
     return TRUE;
 }
 
+// Decode an active USB 2.0 ISO endpoint descriptor. The three output
+// locations are required and distinct. Windows URB interval and packet-count
+// limits are checked separately by UsbIsoValidatePacketCount.
+static inline BOOLEAN UsbIsoDecodePayload(USB_DEVICE_SPEED Speed, UCHAR Interval,
+                                          USHORT wMaxPacketSize, PUSHORT TransactionBytes,
+                                          PUCHAR Transactions, PUSHORT IntervalBytes)
+{
+    if (!TransactionBytes || !Transactions || !IntervalBytes || (wMaxPacketSize & 0xe000U))
+        return FALSE;
+
+    const USHORT Bytes = (USHORT)(wMaxPacketSize & 0x07ffU);
+    const UCHAR Count = (UCHAR)(((wMaxPacketSize >> 11) & 3U) + 1U);
+    if (!Bytes || Count > 3U) return FALSE;
+
+    if (Speed == UsbFullSpeed) {
+        if (Interval != 1U || Count != 1U || Bytes > 1023U) return FALSE;
+    } else {
+        if (Speed != UsbHighSpeed || !Interval || Interval > 16U || Bytes > 1024U)
+            return FALSE;
+
+        // USB 2.0 section 5.6.4 and Table 9-14: high-bandwidth ISO
+        // runs every microframe, with minimum payloads of 513 or 683 bytes.
+        if (Count > 1U && (Interval != 1U || Bytes < (Count == 2U ? 513U : 683U)))
+            return FALSE;
+    }
+
+    *TransactionBytes = Bytes;
+    *Transactions = Count;
+    *IntervalBytes = (USHORT)(Bytes * Count);
+    return TRUE;
+}
+
 // Windows treats full-speed ISO as one packet per frame. High-speed ISO
 // accepts polling periods up to eight microframes (bInterval 1 through 4).
 static inline UCHAR UsbIsoPacketsPerFrame(USB_DEVICE_SPEED Speed, UCHAR Interval)

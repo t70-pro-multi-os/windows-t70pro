@@ -39,6 +39,68 @@ static PUSBD_ISO_PACKET_DESCRIPTOR Packet(PURB Urb, ULONG Index)
         offsetof(struct _URB_ISOCH_TRANSFER, IsoPacket)) + Index;
 }
 
+static int TestDescriptorPayload(void)
+{
+    static const struct {
+        USB_DEVICE_SPEED Speed;
+        UCHAR Interval;
+        USHORT MaxPacket;
+        USHORT Bytes;
+        UCHAR Count;
+        USHORT Total;
+    } Cases[] = {
+        { UsbFullSpeed, 1, 1, 1, 1, 1 },
+        { UsbFullSpeed, 1, 1023, 1023, 1, 1023 },
+        { UsbFullSpeed, 1, 1024, 0, 0, 0 },
+        { UsbFullSpeed, 0, 512, 0, 0, 0 },
+        { UsbFullSpeed, 2, 512, 0, 0, 0 },
+        { UsbFullSpeed, 1, 0, 0, 0, 0 },
+        { UsbFullSpeed, 1, (1U << 11) | 513U, 0, 0, 0 },
+        { UsbHighSpeed, 1, 1, 1, 1, 1 },
+        { UsbHighSpeed, 4, 1024, 1024, 1, 1024 },
+        { UsbHighSpeed, 16, 64, 64, 1, 64 },
+        { UsbHighSpeed, 0, 1024, 0, 0, 0 },
+        { UsbHighSpeed, 17, 1024, 0, 0, 0 },
+        { UsbHighSpeed, 1, 0, 0, 0, 0 },
+        { UsbHighSpeed, 1, 1025, 0, 0, 0 },
+        { UsbHighSpeed, 1, (1U << 11) | 512U, 0, 0, 0 },
+        { UsbHighSpeed, 1, (1U << 11) | 513U, 513, 2, 1026 },
+        { UsbHighSpeed, 1, (1U << 11) | 1024U, 1024, 2, 2048 },
+        { UsbHighSpeed, 2, (1U << 11) | 1024U, 0, 0, 0 },
+        { UsbHighSpeed, 1, (2U << 11) | 682U, 0, 0, 0 },
+        { UsbHighSpeed, 1, (2U << 11) | 683U, 683, 3, 2049 },
+        { UsbHighSpeed, 1, (2U << 11) | 1024U, 1024, 3, 3072 },
+        { UsbHighSpeed, 1, (2U << 11) | 1025U, 0, 0, 0 },
+        { UsbHighSpeed, 4, (2U << 11) | 1024U, 0, 0, 0 },
+        { UsbHighSpeed, 1, (3U << 11) | 1024U, 0, 0, 0 },
+        { UsbHighSpeed, 1, (1U << 13) | 1024U, 0, 0, 0 },
+        { UsbHighSpeed, 1, (1U << 14) | 1024U, 0, 0, 0 },
+        { UsbHighSpeed, 1, (1U << 15) | 1024U, 0, 0, 0 },
+        { UsbLowSpeed, 1, 8, 0, 0, 0 },
+        { UsbSuperSpeed, 1, 1024, 0, 0, 0 },
+    };
+    for (SIZE_T Index = 0; Index < sizeof(Cases) / sizeof(Cases[0]); ++Index) {
+        USHORT Bytes = 0xaaaa, Total = 0xbbbb;
+        UCHAR Count = 0xcc;
+        const BOOLEAN Valid = UsbIsoDecodePayload(Cases[Index].Speed, Cases[Index].Interval,
+                                                   Cases[Index].MaxPacket, &Bytes, &Count, &Total);
+        CHECK(Valid == (Cases[Index].Count != 0));
+        if (Valid) {
+            CHECK(Bytes == Cases[Index].Bytes && Count == Cases[Index].Count && Total == Cases[Index].Total);
+        } else {
+            CHECK(Bytes == 0xaaaa && Count == 0xcc && Total == 0xbbbb);
+        }
+    }
+
+    USHORT Bytes = 0xaaaa, Total = 0xbbbb;
+    UCHAR Count = 0xcc;
+    CHECK(!UsbIsoDecodePayload(UsbHighSpeed, 1, 1024, NULL, &Count, &Total));
+    CHECK(!UsbIsoDecodePayload(UsbHighSpeed, 1, 1024, &Bytes, NULL, &Total));
+    CHECK(!UsbIsoDecodePayload(UsbHighSpeed, 1, 1024, &Bytes, &Count, NULL));
+    CHECK(Bytes == 0xaaaa && Count == 0xcc && Total == 0xbbbb);
+    return 0;
+}
+
 static int TestValidation(void)
 {
     ULONG Offset, Length;
@@ -222,7 +284,9 @@ static int TestCompletion(void)
 
 int TestMain(void)
 {
-    int Line = TestValidation();
+    int Line = TestDescriptorPayload();
+    if (Line) return Line;
+    Line = TestValidation();
     if (Line) return Line;
     Line = TestScheduling();
     if (Line) return Line;

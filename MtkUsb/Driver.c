@@ -22,6 +22,7 @@
 #include <Library/MtkUsbPhyCore.h>
 #include "TypecSource.h"
 #include "UsbIsochronous.h"
+#include "UsbIsoFifo.h"
 #include "UsbIsoSof.h"
 #include "../MtkGpio/OutputReadyInterface.h"
 
@@ -55,17 +56,23 @@
 #define USB_TC_TARGETS 4U
 #define USB_TC_STOP_BUDGET_MS 3000U
 #define USB_REG_POWER 0x01U
+#define USB_REG_INTRTX  0x02U
+#define USB_REG_INTRRX  0x04U
+#define USB_REG_INTRTXE 0x06U
+#define USB_REG_INTRRXE 0x08U
 #define USB_REG_INTRUSB 0x0aU
 #define USB_REG_INTRUSBE 0x0bU
 #define USB_REG_L1INTS 0xa0U
 #define USB_REG_L1INTM 0xa4U
 #define USB_L1_IRQ_GROUPS 0x0fU
+#define USB_L1_TX 0x01U
+#define USB_L1_RX 0x02U
 #define USB_L1_COMMON 0x04U
 #define USB_PORT_IRQ_MASK (MUSB_HOST_CONNECT_DISCONNECT_MASK|MUSB_HOST_RESUME_MASK)
 #define USB_SOF_IRQ 0x08U
 #define USB_ISO_BATCH_PACKETS 16U
 #define USB_ISO_BATCH_COUNT 2U
-#define USB_ISO_ARM_WINDOW_US 75U
+#define USB_ISO_ARM_WINDOW_US USB_ISO_SOF_FRESH_US
 #define USB_ISO_DPC_BUDGET_US 80U
 /* Interrupt bounds: unclaimed interrupts in a row before every source is
  * masked, and how long the worker leaves the port interrupt masked after the
@@ -104,7 +111,9 @@ typedef struct { ULONG Values[ARRAYSIZE(UsbPhyTuningFields)]; } USB_PHY_TUNING;
 #define USB_DEVCTL_VBUS_VALID 0x18U
 #define USB_GSIV 160U
 #define USB_MAX_TRANSFER (256U*1024U)
-#define USB_MAX_ISO_TRANSFER (USB_ISO_HS_MAX_PACKETS*MUSB_HOST_DATA_FIFO_BYTES)
+#define USB_ISO_MAX_PACKET_BYTES 1024U
+#define USB_ISO_MAX_INTERVAL_BYTES (3U*USB_ISO_MAX_PACKET_BYTES)
+#define USB_MAX_ISO_TRANSFER (USB_ISO_HS_MAX_PACKETS*USB_ISO_MAX_INTERVAL_BYTES)
 #define USB_INTERRUPT_POLL_TIMEOUT_MAX_MS 100U
 /* One hardware poll of an idle interrupt IN endpoint. Software paces each
  * endpoint by bInterval (NextPoll); the controller polls every (micro)frame
@@ -228,8 +237,8 @@ struct USB_ENDPOINT {
   // of them already finished and waiting for that DPC.
   volatile LONG Dead,Stopped,StopKind,Purges,Inflight,Completing;
   UCHAR Address,Type,Interval,Toggle;
-  UCHAR IsoPacketsPerFrame;
-  USHORT MaximumPacket;
+  UCHAR IsoPacketsPerFrame,IsoTransactions;
+  USHORT MaximumPacket,IsoIntervalBytes;
   ULONGLONG PollUs,NextPoll;
   ULONG IsoNextFrame,IsoTimelineEpoch,IsoTimelineGeneration;
   BOOLEAN IsoTimelineValid;
@@ -251,7 +260,6 @@ typedef struct {
 typedef struct {
   USBD_STATUS Status;
   USHORT Length,Actual;
-  UCHAR Data[MUSB_HOST_DATA_FIFO_BYTES];
 } USB_ISO_BATCH_PACKET;
 typedef struct {
   // The DPC owns completion fields under EndpointLock. Its reference keeps
@@ -264,7 +272,9 @@ typedef struct {
 } USB_ISO_BATCH;
 typedef struct {
   USB_ISO_BATCH Batches[USB_ISO_BATCH_COUNT];
+  USHORT IntervalBytes;
   UCHAR Head,Used;
+  UCHAR Data[];
 } USB_FAST_ISO_PIPE;
 typedef struct {
   ULONG Frame;
@@ -275,6 +285,7 @@ typedef struct {
 typedef struct {
   USB_ENDPOINT *Owner;
   MUSB_HOST_ISO_PIPE Pipe;
+  USB_ISO_FIFO_LEASE Fifo;
   USB_FAST_ISO_PIPE *Fast;
   ULONG Epoch,Generation;
   ULONGLONG ArmedId,RetryAt;
@@ -363,8 +374,10 @@ struct USB_CONTROLLER {
   USB_ISO_FRAME_CLOCK FrameClock; // EndpointLock serializes UCX and worker samples.
   ULONGLONG IsoRequestIds;
   volatile LONG IsoPipeCount,IsoFastCount;
+  ULONG IsoFifoMask; // owned by the passive controller worker
   USB_ISO_SOF_CLOCK IsoSofClock; // interrupt lock
   ULONGLONG IsoSofUs;
+  USHORT IsoTxInterrupts,IsoRxInterrupts;
   USHORT IsoLastSofFrame,IsoLastDpcFrame;
   UCHAR IsoFastCursor;
   BOOLEAN IsoSofSeen,IsoDpcFrameSeen;
@@ -456,7 +469,7 @@ EVT_UCX_ROOTHUB_GET_20PORT_INFO UsbRoot20Info;
 EVT_UCX_ROOTHUB_GET_30PORT_INFO UsbRoot30Info;
 
 static void UsbMaybeStopComplete(USB_ENDPOINT *E);
-static NTSTATUS UsbQuiesce(USB_CONTROLLER *D);
+static NTSTATUS UsbQuiesce(USB_CONTROLLER *D,BOOLEAN Hardware);
 static BOOLEAN UsbUnmark(USB_REQUEST *R);
 static BOOLEAN UsbFastIsoDpcLocked(USB_CONTROLLER *D,WDFINTERRUPT Interrupt);
 static PVOID UsbArgument(WDFREQUEST R) {
@@ -644,12 +657,32 @@ static void UsbScheduleLocked(USB_CONTROLLER *D) {
 /* The interrupt lock protects the masks. The passive worker owns status
  * acknowledgement and indexed registers, including PIO endpoint status. */
 
+// Called with the interrupt synchronized. Only the fast ISO endpoints use
+// data-completion interrupts; the other endpoints continue to use polling.
+static BOOLEAN UsbProgramIsoInterrupts(USB_CONTROLLER *D,USHORT Tx,USHORT Rx) {
+  PUSHORT TxEnable=(PUSHORT)(D->Registers+USB_REG_INTRTXE);
+  PUSHORT RxEnable=(PUSHORT)(D->Registers+USB_REG_INTRRXE);
+  D->IsoTxInterrupts=READ_REGISTER_USHORT(TxEnable);
+  D->IsoRxInterrupts=READ_REGISTER_USHORT(RxEnable);
+  if(D->IsoTxInterrupts!=Tx) {
+    WRITE_REGISTER_USHORT(TxEnable,Tx);
+    D->IsoTxInterrupts=READ_REGISTER_USHORT(TxEnable);
+  }
+  if(D->IsoRxInterrupts!=Rx) {
+    WRITE_REGISTER_USHORT(RxEnable,Rx);
+    D->IsoRxInterrupts=READ_REGISTER_USHORT(RxEnable);
+  }
+  return D->IsoTxInterrupts==Tx && D->IsoRxInterrupts==Rx;
+}
+
 static BOOLEAN UsbMaskAllInterrupts(USB_CONTROLLER *D) {
   PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
   WRITE_REGISTER_ULONG(Mask,0);
   WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,0);
-  D->InterruptUnmasked=FALSE;
-  if(!READ_REGISTER_ULONG(Mask) &&
+  D->InterruptUnmasked=FALSE;D->IsoSofSeen=FALSE;
+  UsbIsoSofReset(&D->IsoSofClock);
+  BOOLEAN IsoMasked=UsbProgramIsoInterrupts(D,0,0);
+  if(IsoMasked && !READ_REGISTER_ULONG(Mask) &&
       !READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)) return TRUE;
   D->IsrMaskFailures++;
   D->InterruptMaskFault=TRUE;
@@ -666,9 +699,10 @@ static BOOLEAN UsbDropInterruptGroups(USB_CONTROLLER *D,ULONG Groups) {
 static BOOLEAN UsbMaskPortInterrupt(USB_CONTROLLER *D) {
   WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,0);
   D->InterruptUnmasked=FALSE;D->IsoSofSeen=FALSE;
-  RtlZeroMemory(&D->IsoSofClock,sizeof(D->IsoSofClock));
-  if(!READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)) return TRUE;
-  (void)UsbDropInterruptGroups(D,USB_L1_COMMON);
+  UsbIsoSofReset(&D->IsoSofClock);
+  BOOLEAN IsoMasked=UsbProgramIsoInterrupts(D,0,0);
+  if(IsoMasked && !READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)) return TRUE;
+  (void)UsbDropInterruptGroups(D,USB_L1_COMMON|USB_L1_TX|USB_L1_RX);
   return FALSE;
 }
 
@@ -704,7 +738,8 @@ static BOOLEAN UsbMaskResetInterrupt(WDFINTERRUPT Interrupt,WDFCONTEXT Context) 
 static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
   USB_CONTROLLER *D=UsbControllerContext(WdfInterruptGetDevice(Interrupt));
   PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
-  ULONG Groups;
+  ULONG Groups,DesiredGroups=USB_L1_COMMON;
+  USHORT Tx=0,Rx=0;
   UCHAR Desired=USB_PORT_IRQ_MASK, Current;
 
   if(D->InterruptMaskFault) return FALSE;
@@ -721,19 +756,31 @@ static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
     D->IsrHoldoff=FALSE;
     D->IsrHoldoffUntil=UsbNow(NULL)+USB_ISR_HOLDOFF_US;
   }
-  if(D->IsoPipeCount && !(D->Core.PortStatus&MUSB_PORT_SUSPEND)) Desired|=USB_SOF_IRQ;
+  if(D->IsoPipeCount && !(D->Core.PortStatus&MUSB_PORT_SUSPEND)) {
+    Desired|=USB_SOF_IRQ;
+    for(ULONG N=MUSB_HOST_PIPE_FIRST_ENDPOINT;N<=MUSB_HOST_PIPE_LAST_ENDPOINT;++N) {
+      USB_ISO_PIPE *Pipe=&D->IsoPipes[N];
+      if(!Pipe->Fast) continue;
+      if(Pipe->Pipe.EndpointAddress&USB_ENDPOINT_DIRECTION_MASK) Rx|=(USHORT)(1U<<N);
+      else Tx|=(USHORT)(1U<<N);
+    }
+  }
+  if(Tx) DesiredGroups|=USB_L1_TX;
+  if(Rx) DesiredGroups|=USB_L1_RX;
   Current=READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE);
-  if((D->InterruptUnmasked && Current==Desired) || UsbNow(NULL)<D->IsrHoldoffUntil) return TRUE;
-  // The L1 fallback may have gated a common source whose leaf mask failed.
-  if(Current && !UsbMaskPortInterrupt(D)) return FALSE;
   Groups=READ_REGISTER_ULONG(Mask);
+  if((D->InterruptUnmasked && Current==Desired && Groups==DesiredGroups &&
+      D->IsoTxInterrupts==Tx && D->IsoRxInterrupts==Rx) ||
+      UsbNow(NULL)<D->IsrHoldoffUntil) return TRUE;
+  // Preserve the observed SOF phase when only data interrupt masks change.
+  if(Current && (!D->InterruptUnmasked || Current!=Desired) && !UsbMaskPortInterrupt(D)) return FALSE;
   if(!D->InterruptOwned) {
     D->SavedInterruptGroups=(UCHAR)(Groups&USB_L1_IRQ_GROUPS);
     D->InterruptOwned=TRUE;
   }
-  WRITE_REGISTER_ULONG(Mask,USB_L1_COMMON);
-  if(READ_REGISTER_ULONG(Mask)==USB_L1_COMMON) {
-    WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,Desired);
+  if(UsbProgramIsoInterrupts(D,Tx,Rx)) WRITE_REGISTER_ULONG(Mask,DesiredGroups);
+  if(READ_REGISTER_ULONG(Mask)==DesiredGroups && D->IsoTxInterrupts==Tx && D->IsoRxInterrupts==Rx) {
+    if(Current!=Desired || !D->InterruptUnmasked) WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,Desired);
     if(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)==Desired) {
       D->InterruptUnmasked=TRUE;
       return TRUE;
@@ -769,7 +816,7 @@ static BOOLEAN UsbMaskInterruptsBeforeConnect(USB_CONTROLLER *D) {
  * The line can stay asserted when the hardware ignores the mask writes.
  * - Boot firmware can leave other level-1 sources enabled that nothing here
  *   acknowledges: the stock LK USB init writes L1INTM=0x2f, adding the QMU
- *   group. An asserting group other than USB common is dropped for good.
+ *   group. Only USB common and the enabled ISO data groups are owned.
  * - The USB common group asserts for INTRUSB & INTRUSBE (stock
  *   generic_interrupt services exactly that). An armed port event masks
  *   INTRUSBE and queues the DPC. SOF is acknowledged independently while
@@ -781,7 +828,9 @@ static BOOLEAN UsbMaskInterruptsBeforeConnect(USB_CONTROLLER *D) {
  *   and the USB common enables, in case the source hides behind them. */
 static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   USB_CONTROLLER *D=UsbControllerContext(WdfInterruptGetDevice(Interrupt));
-  ULONG Status,Enabled,Active,Foreign;UCHAR Pending;BOOLEAN Port,Sof=FALSE;
+  ULONG Status,Enabled,Active,Foreign,Owned=USB_L1_COMMON;
+  UCHAR Pending;
+  BOOLEAN Port=FALSE,Sof=FALSE,Data=FALSE;
   UNREFERENCED_PARAMETER(MessageId);
   if(!D->Registers) return FALSE;
   Status=READ_REGISTER_ULONG((PULONG)(D->Registers+USB_REG_L1INTS));
@@ -804,13 +853,36 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
     (void)UsbMaskAllInterrupts(D);
     return TRUE;
   }
-  Foreign=Active&~USB_L1_COMMON;
+  if(D->IsoTxInterrupts) Owned|=USB_L1_TX;
+  if(D->IsoRxInterrupts) Owned|=USB_L1_RX;
+  Foreign=Active&~Owned;
   if(Foreign) {
     D->IsrForeign++;
     if(D->InterruptOwned) D->SavedInterruptGroups&=(UCHAR)~Foreign;
     if(!UsbDropInterruptGroups(D,Foreign)) return TRUE;
   }
-  if(!(Active&USB_L1_COMMON)) return TRUE;
+  if(Active&Owned&USB_L1_TX) {
+    PUSHORT Register=(PUSHORT)(D->Registers+USB_REG_INTRTX);
+    USHORT Tx=READ_REGISTER_USHORT(Register)&D->IsoTxInterrupts;
+    if(Tx) {WRITE_REGISTER_USHORT(Register,Tx);Data=TRUE;}
+    if(!Tx || (READ_REGISTER_USHORT(Register)&Tx)) {
+      (void)UsbDropInterruptGroups(D,USB_L1_TX);
+      D->IsrHoldoff=TRUE;
+    }
+  }
+  if(Active&Owned&USB_L1_RX) {
+    PUSHORT Register=(PUSHORT)(D->Registers+USB_REG_INTRRX);
+    USHORT Rx=READ_REGISTER_USHORT(Register)&D->IsoRxInterrupts;
+    if(Rx) {WRITE_REGISTER_USHORT(Register,Rx);Data=TRUE;}
+    if(!Rx || (READ_REGISTER_USHORT(Register)&Rx)) {
+      (void)UsbDropInterruptGroups(D,USB_L1_RX);
+      D->IsrHoldoff=TRUE;
+    }
+  }
+  if(!(Active&USB_L1_COMMON)) {
+    if(Data && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
+    return TRUE;
+  }
   Pending=(UCHAR)(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSB)&
                   READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE));
   Port=(BOOLEAN)(D->InterruptUnmasked && (Pending&USB_PORT_IRQ_MASK));
@@ -836,7 +908,7 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
       Pending=(UCHAR)(Pending&~USB_SOF_IRQ);
     }
     if(Pending) (void)UsbMaskPortInterrupt(D);
-    if((Port || Sof) && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
+    if((Port || Sof || Data) && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
   }
   D->IsrSpurious++;
@@ -1147,14 +1219,19 @@ static void UsbReleasePipe(USB_CONTROLLER *D,USB_PIPE *P,BOOLEAN Hardware) {
   WdfObjectDereference(E->Handle);
 }
 static BOOLEAN UsbRetireIsoPipe(USB_CONTROLLER *D,USB_ISO_PIPE *P,BOOLEAN Hardware) {
+  ULONG Mask=P->Fifo.Mask;
   if(Hardware && D->Registers && D->Core.Initialized &&
-      MusbHostIsoStop(&D->Core,&P->Pipe)!=MusbOk) {
-    P->Faulted=TRUE;P->RetryAt=UsbNow(NULL)+20000U;
-    D->Stats.PipeFaults++;
-    return FALSE;
-  }
+      MusbHostIsoStop(&D->Core,&P->Pipe)!=MusbOk) goto Retry;
+  if(Hardware && P->Fifo.Dirty &&
+      (!D->Registers || !D->Core.Initialized ||
+       UsbIsoFifoRestore(&D->Core.Io,&P->Fifo)!=MusbOk)) goto Retry;
+  D->IsoFifoMask&=~Mask;
   RtlZeroMemory(P,sizeof(*P));
   return TRUE;
+Retry:
+  P->Faulted=TRUE;P->RetryAt=UsbNow(NULL)+20000U;
+  D->Stats.PipeFaults++;
+  return FALSE;
 }
 static void UsbReleaseIsoPipe(USB_CONTROLLER *D,USB_ISO_PIPE *P,BOOLEAN Hardware) {
   USB_ENDPOINT *E=P->Owner;
@@ -1235,7 +1312,8 @@ static USB_PIPE *UsbPipeFor(USB_CONTROLLER *D,USB_ENDPOINT *E) {
     N=E->MaximumPacket<=MUSB_HOST_PIPE_SMALL_FIFO_BYTES?
         MUSB_HOST_PIPE_LAST_ENDPOINT-I:MUSB_HOST_PIPE_FIRST_ENDPOINT+I;
     if(N==MUSB_HOST_PIPE_SMALL_ENDPOINT && E->MaximumPacket>MUSB_HOST_PIPE_SMALL_FIFO_BYTES) continue;
-    if(!D->Pipes[N].Owner && !D->IsoPipes[N].Owner && !D->IsoPipes[N].Faulted)
+    if(!(D->IsoFifoMask&(1UL<<N)) &&
+        !D->Pipes[N].Owner && !D->IsoPipes[N].Owner && !D->IsoPipes[N].Faulted)
       P=&D->Pipes[N];
   }
   if(!P) {
@@ -1363,24 +1441,62 @@ static void UsbServicePipe(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_PIPE *P) {
   // A packet without a URB stays in the FIFO; the controller sends no
   // further IN token until it is read.
 }
-static BOOLEAN UsbIsoSlotAvailable(USB_CONTROLLER *D,ULONG Slot,BOOLEAN Reclaim) {
+static BOOLEAN UsbIsoSlotIdle(USB_CONTROLLER *D,ULONG Slot,BOOLEAN Reclaim) {
   USB_PIPE *In=&D->Pipes[Slot];
   USB_ISO_PIPE *Iso=&D->IsoPipes[Slot];
   uint8_t State=MUSB_PIPE_IDLE;
 
-  if(Iso->Owner || Iso->Faulted) return FALSE;
+  if((D->IsoFifoMask&(1UL<<Slot)) || Iso->Owner || Iso->Faulted) return FALSE;
   if(!In->Owner) return TRUE;
   if(!Reclaim || UsbWaiting(In->Owner)) return FALSE;
-  // An idle reservation can fall back to EP1. A transaction or an
-  // acknowledged packet in the FIFO must stay with the ordinary pipe.
-  if(In->Open && (MusbHostInPipeState(&D->Core,&In->Pipe,&State)!=MusbOk ||
-      State!=MUSB_PIPE_IDLE)) return FALSE;
-  UsbReleasePipe(D,In,TRUE);
+  // A transaction or an acknowledged packet in the FIFO must stay with
+  // the ordinary pipe. An idle owner can fall back to EP1.
+  return !In->Open ||
+         (MusbHostInPipeState(&D->Core,&In->Pipe,&State)==MusbOk && State==MUSB_PIPE_IDLE);
+}
+
+static BOOLEAN UsbIsoSlotAvailable(USB_CONTROLLER *D,ULONG Slot,BOOLEAN Reclaim) {
+  if(!UsbIsoSlotIdle(D,Slot,Reclaim)) return FALSE;
+  if(D->Pipes[Slot].Owner) UsbReleasePipe(D,&D->Pipes[Slot],TRUE);
   return TRUE;
+}
+
+static MUSB_STATUS UsbSelectIsoSlot(USB_CONTROLLER *D,USB_ENDPOINT *E,ULONG *Slot,
+                                    USB_ISO_FIFO_LEASE *Lease) {
+  BOOLEAN Input=(E->Address&USB_ENDPOINT_DIRECTION_MASK)!=0;
+  RtlZeroMemory(Lease,sizeof(*Lease));
+  for(ULONG Pass=0;Pass<2;++Pass) {
+    if(E->IsoIntervalBytes<=MUSB_HOST_DATA_FIFO_BYTES) {
+      ULONG First=Input && E->IsoIntervalBytes>MUSB_HOST_PIPE_SMALL_FIFO_BYTES?
+          MUSB_HOST_PIPE_LAST_ENDPOINT-1U:MUSB_HOST_PIPE_LAST_ENDPOINT;
+      for(ULONG N=First;N>=MUSB_HOST_PIPE_FIRST_ENDPOINT;--N) {
+        if(UsbIsoSlotAvailable(D,N,Pass!=0)) {
+          *Slot=N;
+          return MusbOk;
+        }
+      }
+    } else {
+      ULONG Idle=0;
+      for(ULONG N=MUSB_HOST_PIPE_FIRST_ENDPOINT;N<=MUSB_HOST_PIPE_LAST_ENDPOINT;++N)
+        if(UsbIsoSlotIdle(D,N,Pass!=0)) Idle|=1UL<<N;
+      if(!UsbIsoFifoPlan(Idle,E->IsoIntervalBytes,Input,Lease)) continue;
+      for(ULONG N=MUSB_HOST_PIPE_FIRST_ENDPOINT;N<=MUSB_HOST_PIPE_LAST_ENDPOINT;++N)
+        if((Lease->Mask&(1UL<<N)) && !UsbIsoSlotAvailable(D,N,Pass!=0))
+          return MusbBusy;
+      *Slot=Lease->Slot;
+      return MusbOk;
+    }
+  }
+  return MusbUnsupported;
 }
 
 static MUSB_STATUS UsbOpenIsoPipe(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_ISO_PIPE **Out) {
   MUSB_HOST_ROUTE Route;
+  USB_ISO_FIFO_LEASE Lease;
+  USB_ISO_PIPE *P;
+  USB_FAST_ISO_PIPE *Fast=NULL;
+  MUSB_STATUS Status;
+  ULONG N;
   if(E->Pipe) {
     *Out=&D->IsoPipes[E->Pipe];
     return (*Out)->Faulted?MusbBusy:MusbOk;
@@ -1388,48 +1504,58 @@ static MUSB_STATUS UsbOpenIsoPipe(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_ISO_PIPE
   if(!UsbPipesLive(D) || !E->Device->Address || !NT_SUCCESS(UsbRoute(E->Device,&Route)))
     return MusbNotReady;
 
-  // This profile reserves the small EP8 FIFO for short periodic samples.
-  ULONG First=E->MaximumPacket<=MUSB_HOST_PIPE_SMALL_FIFO_BYTES?
-      MUSB_HOST_PIPE_LAST_ENDPOINT:MUSB_HOST_PIPE_LAST_ENDPOINT-1U;
-  for(ULONG Pass=0;Pass<2;++Pass) {
-    ULONG N;
-    for(N=First;N>=MUSB_HOST_PIPE_FIRST_ENDPOINT;--N)
-      if(UsbIsoSlotAvailable(D,N,Pass!=0)) break;
-    if(N<MUSB_HOST_PIPE_FIRST_ENDPOINT) continue;
+  Status=UsbSelectIsoSlot(D,E,&N,&Lease);
+  if(Status!=MusbOk) return Status;
+  if(E->IsoPacketsPerFrame>1) {
+    SIZE_T Size=sizeof(*Fast)+USB_ISO_BATCH_COUNT*USB_ISO_BATCH_PACKETS*E->IsoIntervalBytes;
+    Fast=ExAllocatePool2(POOL_FLAG_NON_PAGED,Size,USB_TAG);
+    if(!Fast) return MusbUnsupported;
+    Fast->IntervalBytes=E->IsoIntervalBytes;
+  }
+  P=&D->IsoPipes[N];
+  RtlZeroMemory(P,sizeof(*P));
+  P->Generation=D->PipeGeneration;
+  P->Pipe.HardwareEndpoint=(uint8_t)N;
+  P->Pipe.DeviceAddress=E->Device->Address;
+  P->Pipe.DeviceSpeed=(uint8_t)UsbSpeed(E->Device);
+  P->Pipe.EndpointAddress=E->Address;
+  P->Pipe.MaximumPacket=E->MaximumPacket;
+  P->Pipe.Transactions=E->IsoTransactions;
+  P->Pipe.FifoBytes=Lease.FifoBytes;
+  P->Pipe.Interval=E->Interval;
+  P->Pipe.Route=Route;
+  WdfSpinLockAcquire(D->EndpointLock);P->Epoch=E->PipeEpoch;WdfSpinLockRelease(D->EndpointLock);
 
-    USB_ISO_PIPE *P=&D->IsoPipes[N];
-    USB_FAST_ISO_PIPE *Fast=NULL;
-    MUSB_STATUS Status;
-    if(E->IsoPacketsPerFrame>1) {
-      Fast=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*Fast),USB_TAG);
-      if(!Fast) return MusbUnsupported;
-    }
-    RtlZeroMemory(P,sizeof(*P));
-    P->Generation=D->PipeGeneration;
-    P->Pipe.HardwareEndpoint=(uint8_t)N;
-    P->Pipe.DeviceAddress=E->Device->Address;
-    P->Pipe.DeviceSpeed=(uint8_t)UsbSpeed(E->Device);
-    P->Pipe.EndpointAddress=E->Address;
-    P->Pipe.MaximumPacket=E->MaximumPacket;
-    P->Pipe.Interval=E->Interval;
-    P->Pipe.Route=Route;
-    WdfSpinLockAcquire(D->EndpointLock);P->Epoch=E->PipeEpoch;WdfSpinLockRelease(D->EndpointLock);
-    Status=MusbHostIsoOpen(&D->Core,&P->Pipe);
+  if(Lease.Mask) {
+    P->Fifo=Lease;
+    D->IsoFifoMask|=Lease.Mask;
+    Status=UsbIsoFifoApply(&D->Core.Io,&P->Fifo);
     if(Status!=MusbOk) {
+      if(P->Fifo.Dirty) {
+        P->Faulted=TRUE;P->RetryAt=UsbNow(NULL)+20000U;
+      } else {
+        D->IsoFifoMask&=~Lease.Mask;
+        RtlZeroMemory(P,sizeof(*P));
+      }
       if(Fast) ExFreePoolWithTag(Fast,USB_TAG);
-      if(Status==MusbIoError || Status==MusbTimeout) UsbRetireIsoPipe(D,P,TRUE);
       return Status;
     }
-    WdfObjectReference(E->Handle);
-    WdfSpinLockAcquire(D->EndpointLock);
-    P->Owner=E;P->Fast=Fast;E->Pipe=(UCHAR)N;
-    InterlockedIncrement(&D->IsoPipeCount);
-    if(Fast) InterlockedIncrement(&D->IsoFastCount);
-    WdfSpinLockRelease(D->EndpointLock);
-    *Out=P;
-    return MusbOk;
   }
-  return MusbUnsupported;
+
+  Status=MusbHostIsoOpen(&D->Core,&P->Pipe);
+  if(Status!=MusbOk) {
+    if(Fast) ExFreePoolWithTag(Fast,USB_TAG);
+    if(P->Fifo.Mask || Status==MusbIoError || Status==MusbTimeout) UsbRetireIsoPipe(D,P,TRUE);
+    return Status;
+  }
+  WdfObjectReference(E->Handle);
+  WdfSpinLockAcquire(D->EndpointLock);
+  P->Owner=E;P->Fast=Fast;E->Pipe=(UCHAR)N;
+  InterlockedIncrement(&D->IsoPipeCount);
+  if(Fast) InterlockedIncrement(&D->IsoFastCount);
+  *Out=P;
+  WdfSpinLockRelease(D->EndpointLock);
+  return MusbOk;
 }
 
 static BOOLEAN UsbPlanIso(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R,
@@ -1437,7 +1563,7 @@ static BOOLEAN UsbPlanIso(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R,
   struct _URB_ISOCH_TRANSFER *Iso=&R->Urb->UrbIsochronousTransfer;
   ULONG Start;
   const ULONG *Next=NULL;
-  if(!UsbIsoValidateUrb(R->Urb,E->Address,E->MaximumPacket,USB_MAX_ISO_TRANSFER) ||
+  if(!UsbIsoValidateUrb(R->Urb,E->Address,E->IsoIntervalBytes,USB_MAX_ISO_TRANSFER) ||
       !UsbIsoValidatePacketCount(Iso->NumberOfPackets,E->Device->Speed,E->Interval))
     return FALSE;
   if(Iso->TransferBufferMDL && Iso->TransferBufferLength &&
@@ -1480,6 +1606,11 @@ static NTSTATUS UsbIsoCopy(struct _URB_ISOCH_TRANSFER *Iso,ULONG Offset,
 
 static BOOLEAN UsbBeginOperation(USB_CONTROLLER *D,USB_REQUEST *R);
 
+static PUCHAR UsbFastIsoBuffer(USB_FAST_ISO_PIPE *Fast,const USB_ISO_BATCH *Batch,UCHAR Index) {
+  SIZE_T Slot=(SIZE_T)(Batch-Fast->Batches)*USB_ISO_BATCH_PACKETS+Index;
+  return Fast->Data+Slot*Fast->IntervalBytes;
+}
+
 static BOOLEAN UsbFastSlotPast(const USB_ISO_SLOT *Slot,const USB_ISO_TICK *Tick) {
   return UsbIsoFrameBefore(Slot->Frame,Tick->Frame) ||
       (Slot->Frame==Tick->Frame && Tick->PhaseValid && Slot->Microframe<Tick->Phase);
@@ -1502,11 +1633,15 @@ static BOOLEAN UsbFastIsoStep(USB_CONTROLLER *D,USB_ISO_PIPE *P,USB_ISO_BATCH *B
     USB_ISO_SLOT Slot=UsbIsoPacketSlot(Batch->StartFrame,Batch->FirstPacket+Batch->Done,
                                        Batch->PacketsPerFrame);
     BOOLEAN Past=UsbFastSlotPast(&Slot,Tick);
+    PUCHAR Data=UsbFastIsoBuffer(P->Fast,Batch,Batch->Done);
     MUSB_STATUS Result;
 
     if(Batch->Armed) {
       uint16_t Actual=0;
-      Result=MusbHostIsoResult(&D->Core,&P->Pipe,Batch->Input?Packet->Data:NULL,
+      if(UsbIsoFrameBefore(Tick->Frame,Slot.Frame) ||
+          (Tick->PhaseValid && Tick->Frame==Slot.Frame && Tick->Phase<Slot.Microframe))
+        return FALSE;
+      Result=MusbHostIsoResult(&D->Core,&P->Pipe,Batch->Input?Data:NULL,
                               Batch->Input?Packet->Length:0,&Actual);
       if(Result==MusbBusy && !Past) return FALSE;
       Batch->Armed=FALSE;
@@ -1524,18 +1659,22 @@ static BOOLEAN UsbFastIsoStep(USB_CONTROLLER *D,USB_ISO_PIPE *P,USB_ISO_BATCH *B
       continue;
     }
 
-    if(Past) {
+    if(Past || (Tick->PhaseValid && Slot.Frame==Tick->Frame && Slot.Microframe==Tick->Phase)) {
       Packet->Status=USBD_STATUS_ISO_NOT_ACCESSED_LATE;
       ++Batch->Done;
       continue;
     }
-    if(!Tick->PhaseValid || Slot.Frame!=Tick->Frame || Slot.Microframe!=Tick->Phase ||
+    // The MUSB scheduler samples periodic endpoints at the start of a
+    // microframe. Prepare the next slot while the current one is still live.
+    ULONG NextFrame=Tick->Frame+(Tick->Phase==USB_ISO_SOF_PER_FRAME-1U);
+    UCHAR NextPhase=(UCHAR)((Tick->Phase+1U)%USB_ISO_SOF_PER_FRAME);
+    if(!Tick->PhaseValid || Slot.Frame!=NextFrame || Slot.Microframe!=NextPhase ||
         UsbNow(NULL)>=Tick->DeadlineUs ||
-        (READ_REGISTER_USHORT((PUSHORT)(D->Registers+0x0c))&0x7ff)!=(Slot.Frame&0x7ff) ||
+        (READ_REGISTER_USHORT((PUSHORT)(D->Registers+0x0c))&0x7ff)!=(Tick->Frame&0x7ff) ||
         ReadAcquire(&R->Cancelled) || ReadAcquire(&R->Completed)) return FALSE;
 
-    Result=MusbHostIsoArmTimed(&D->Core,&P->Pipe,Batch->Input?NULL:Packet->Data,
-                              Batch->Input?0:Packet->Length,(uint16_t)(Slot.Frame&0x7ff),
+    Result=MusbHostIsoArmTimed(&D->Core,&P->Pipe,Batch->Input?NULL:Data,
+                              Batch->Input?0:Packet->Length,(uint16_t)(Tick->Frame&0x7ff),
                               Tick->DeadlineUs);
     if(Result==MusbBusy) return FALSE;
     if(Result==MusbOk) {
@@ -1608,10 +1747,11 @@ static BOOLEAN UsbStageIsoBatch(USB_CONTROLLER *D,USB_FAST_ISO_PIPE *Fast,USB_RE
   for(ULONG I=0;I<Count;++I) {
     ULONG Offset,Length;
     USB_ISO_BATCH_PACKET *Packet=&Batch->Packets[I];
-    if(!UsbIsoPacketSpan(R->Urb,First+I,&Offset,&Length) || Length>sizeof(Packet->Data))
+    if(!UsbIsoPacketSpan(R->Urb,First+I,&Offset,&Length) || Length>Fast->IntervalBytes)
       return FALSE;
     Packet->Length=(USHORT)Length;Packet->Actual=0;
-    if(!Input && !NT_SUCCESS(UsbIsoCopy(Iso,Offset,Packet->Data,Length,FALSE))) return FALSE;
+    if(!Input && !NT_SUCCESS(UsbIsoCopy(Iso,Offset,UsbFastIsoBuffer(Fast,Batch,(UCHAR)I),Length,FALSE)))
+      return FALSE;
   }
 
   WdfObjectReference(R->Request);
@@ -1672,13 +1812,15 @@ static BOOLEAN UsbCollectIsoBatches(USB_CONTROLLER *D,USB_ISO_PIPE *P,USB_REQUES
     WdfSpinLockRelease(D->EndpointLock);
 
     while(R->Iso.NextPacket<Last) {
-      USB_ISO_BATCH_PACKET *Packet=&Batch->Packets[R->Iso.NextPacket-Batch->FirstPacket];
+      UCHAR Index=(UCHAR)(R->Iso.NextPacket-Batch->FirstPacket);
+      USB_ISO_BATCH_PACKET *Packet=&Batch->Packets[Index];
       ULONG Offset,Length,Actual=Packet->Actual;
       USBD_STATUS Status=Packet->Status;
       if(!UsbIsoPacketSpan(R->Urb,R->Iso.NextPacket,&Offset,&Length)) return FALSE;
       if(Status==USBD_STATUS_SUCCESS && Actual>Length) Status=USBD_STATUS_DATA_OVERRUN;
       if(Status==USBD_STATUS_SUCCESS && Batch->Input &&
-          !NT_SUCCESS(UsbIsoCopy(&R->Urb->UrbIsochronousTransfer,Offset,Packet->Data,Actual,TRUE)))
+          !NT_SUCCESS(UsbIsoCopy(&R->Urb->UrbIsochronousTransfer,Offset,
+              UsbFastIsoBuffer(Fast,Batch,Index),Actual,TRUE)))
         Status=USBD_STATUS_INSUFFICIENT_RESOURCES;
       if(!UsbIsoRecordPacket(R->Urb,&R->Iso,R->Iso.NextPacket,Status,Actual)) return FALSE;
     }
@@ -1786,7 +1928,7 @@ static void UsbServiceFastIso(USB_CONTROLLER *D,USB_ENDPOINT *E) {
 }
 
 static void UsbRunIso(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R) {
-  UCHAR Packet[MUSB_HOST_DATA_FIFO_BYTES];
+  UCHAR Packet[USB_ISO_MAX_PACKET_BYTES];
   USB_ISO_PIPE *P=NULL;
   ULONG Frame,Offset,Length;
   NTSTATUS S=STATUS_INVALID_PARAMETER;
@@ -1941,6 +2083,7 @@ static MUSB_STATUS UsbRootPortFeature(USB_CONTROLLER *D,BOOLEAN Set,UCHAR Featur
   if(!D->WaitingForVbus) {
     if(Set && Feature==MUSB_PORT_FEATURE_RESET) {
       UsbReleasePipes(D,TRUE);
+      if(D->IsoFifoMask) return MusbBusy;
       D->PipeGeneration++;
     }
     Status=Set?MusbHostSetPortFeature(&D->Core,0,Feature):
@@ -2067,10 +2210,12 @@ static void UsbRunAddress(USB_CONTROLLER *D,USB_REQUEST *R) {
 }
 static void UsbRunConfigure(USB_CONTROLLER *D,USB_REQUEST *R) {
   PENDPOINTS_CONFIGURE P=UsbArgument(R->Request);ULONG I;NTSTATUS S=STATUS_INVALID_PARAMETER;
+  uint8_t IsoRequired=0,IsoCaps=0;
   if(!UsbBeginOperation(D,R)) return;
   if(!P || P->Size<sizeof(*P) || !P->UsbDevice || P->EndpointsToEnableCount>256 || P->EndpointsToDisableCount>256 ||
       (P->EndpointsToEnableCount && !P->EndpointsToEnable) ||
       (P->EndpointsToDisableCount && !P->EndpointsToDisable)) goto Done;
+  P->FailureFlags=(ENDPOINTS_CONFIGURE_FAILURE_FLAGS){0};
   for(I=0;I<P->EndpointsToDisableCount;I++) {
     USB_ENDPOINT *E=UsbEndpoint(P->EndpointsToDisable[I]);
     if(E->Device->Handle!=P->UsbDevice) goto Done;
@@ -2078,6 +2223,19 @@ static void UsbRunConfigure(USB_CONTROLLER *D,USB_REQUEST *R) {
   for(I=0;I<P->EndpointsToEnableCount;I++) {
     USB_ENDPOINT *E=UsbEndpoint(P->EndpointsToEnable[I]);
     if(E->Device->Handle!=P->UsbDevice || E->Dead) goto Done;
+    if(E->Type!=USB_ENDPOINT_TYPE_ISOCHRONOUS) continue;
+    if(E->IsoIntervalBytes>MUSB_HOST_DATA_FIFO_BYTES) IsoRequired|=MUSB_HOST_ISO_CAP_DYNAMIC_FIFO;
+    if(E->IsoTransactions>1) IsoRequired|=(E->Address&USB_ENDPOINT_DIRECTION_MASK)?
+        MUSB_HOST_ISO_CAP_HB_IN:MUSB_HOST_ISO_CAP_HB_OUT;
+  }
+  if(IsoRequired) {
+    S=UsbStatus(MusbHostIsoCapabilities(&D->Core,&IsoCaps),&(USBD_STATUS){0});
+    if(!NT_SUCCESS(S)) goto Done;
+    if((IsoCaps&IsoRequired)!=IsoRequired) {
+      P->FailureFlags.InsufficientHardwareResourcesForEndpoints=1;
+      S=STATUS_INSUFFICIENT_RESOURCES;
+      goto Done;
+    }
   }
   for(I=0;I<P->EndpointsToDisableCount;I++) {
     USB_ENDPOINT *E=UsbEndpoint(P->EndpointsToDisable[I]);
@@ -2262,7 +2420,8 @@ static NTSTATUS UsbManualQueue(USB_CONTROLLER *D,WDFOBJECT Parent,WDFQUEUE *Q) {
   if(NT_SUCCESS(S)) UsbQueue(*Q)->Controller=D;
   return S;
 }
-static NTSTATUS UsbCreateEndpoint(USB_DEVICE *U,PUCXENDPOINT_INIT Init,UCHAR Address,UCHAR Type,USHORT Packet,UCHAR Interval) {
+static NTSTATUS UsbCreateEndpoint(USB_DEVICE *U,PUCXENDPOINT_INIT Init,UCHAR Address,UCHAR Type,
+                                  USHORT Packet,UCHAR Interval,UCHAR Transactions) {
   USB_CONTROLLER *D=U->Controller; USB_ENDPOINT *E; UCXENDPOINT Handle;NTSTATUS S;
   UCX_ENDPOINT_EVENT_CALLBACKS Events; UCX_DEFAULT_ENDPOINT_EVENT_CALLBACKS Default;
   WDF_OBJECT_ATTRIBUTES A;WDF_IO_QUEUE_CONFIG Q;
@@ -2277,8 +2436,11 @@ static NTSTATUS UsbCreateEndpoint(USB_DEVICE *U,PUCXENDPOINT_INIT Init,UCHAR Add
   S=UcxEndpointCreate(U->Handle,&Init,&A,&Handle);if(!NT_SUCCESS(S)) return S;
   E=UsbEndpoint(Handle);E->Controller=D;E->Device=U;E->Handle=Handle;
   E->Address=Address;E->Type=Type;E->MaximumPacket=Packet;E->Interval=Interval;E->Stopped=1;
-  if(Type==USB_ENDPOINT_TYPE_ISOCHRONOUS)
+  if(Type==USB_ENDPOINT_TYPE_ISOCHRONOUS) {
     E->IsoPacketsPerFrame=UsbIsoPacketsPerFrame(U->Speed,Interval);
+    E->IsoTransactions=Transactions;
+    E->IsoIntervalBytes=(USHORT)(Packet*Transactions);
+  }
   InitializeListHead(&E->StartLink);
   if(Type==USB_ENDPOINT_TYPE_INTERRUPT) {
     E->PollUs=U->Speed==UsbHighSpeed?(125ULL<<(Interval-1)):(ULONGLONG)Interval*1000;
@@ -2302,7 +2464,7 @@ NTSTATUS UsbDefaultEndpointAdd(UCXCONTROLLER C,UCXUSBDEVICE Device,ULONG Packet,
   USB_DEVICE *U=UsbDeviceContext(Device);UNREFERENCED_PARAMETER(C);
   if((Packet!=8 && Packet!=16 && Packet!=32 && Packet!=64) || (U->Speed==UsbLowSpeed && Packet!=8) ||
       (U->Speed==UsbHighSpeed && Packet!=64)) return STATUS_INVALID_PARAMETER;
-  return UsbCreateEndpoint(U,Init,0,USB_ENDPOINT_TYPE_CONTROL,(USHORT)Packet,0);
+  return UsbCreateEndpoint(U,Init,0,USB_ENDPOINT_TYPE_CONTROL,(USHORT)Packet,0,0);
 }
 NTSTATUS UsbEndpointAdd(UCXCONTROLLER C,UCXUSBDEVICE Device,PUSB_ENDPOINT_DESCRIPTOR Desc,ULONG Bytes,
     PUSB_SUPERSPEED_ENDPOINT_COMPANION_DESCRIPTOR Super,PUCXENDPOINT_INIT Init) {
@@ -2311,19 +2473,19 @@ NTSTATUS UsbEndpointAdd(UCXCONTROLLER C,UCXUSBDEVICE Device,PUSB_ENDPOINT_DESCRI
       Desc->bDescriptorType!=USB_ENDPOINT_DESCRIPTOR_TYPE || !(Desc->bEndpointAddress&15) || (Desc->bEndpointAddress&0x70)) return STATUS_INVALID_PARAMETER;
   Type=Desc->bmAttributes&USB_ENDPOINT_TYPE_MASK;Packet=Desc->wMaxPacketSize;
   if(Type==USB_ENDPOINT_TYPE_ISOCHRONOUS) {
-    // The retained PIO FIFO profile supports one transaction per service
-    // interval. The Windows USB stack uses one packet per full-speed frame.
-    if(!UsbIsoPacketsPerFrame(U->Speed,Desc->bInterval) || !Packet || Packet>MUSB_HOST_DATA_FIFO_BYTES ||
-        (U->Speed==UsbFullSpeed && Desc->bInterval!=1U))
+    USHORT Payload,IntervalBytes;
+    UCHAR Transactions;
+    if(!UsbIsoPacketsPerFrame(U->Speed,Desc->bInterval) ||
+        !UsbIsoDecodePayload(U->Speed,Desc->bInterval,Packet,&Payload,&Transactions,&IntervalBytes))
       return STATUS_NOT_SUPPORTED;
-    return UsbCreateEndpoint(U,Init,Desc->bEndpointAddress,Type,Packet,Desc->bInterval);
+    return UsbCreateEndpoint(U,Init,Desc->bEndpointAddress,Type,Payload,Desc->bInterval,Transactions);
   }
   if((Type!=USB_ENDPOINT_TYPE_BULK && Type!=USB_ENDPOINT_TYPE_INTERRUPT) || !Packet || Packet>512 ||
       (U->Speed==UsbLowSpeed && (Type!=USB_ENDPOINT_TYPE_INTERRUPT || Packet>8)) ||
       (U->Speed==UsbFullSpeed && Packet>64) ||
       (Type==USB_ENDPOINT_TYPE_INTERRUPT && (!Desc->bInterval || (U->Speed==UsbHighSpeed && Desc->bInterval>16))))
     return STATUS_NOT_SUPPORTED;
-  return UsbCreateEndpoint(U,Init,Desc->bEndpointAddress,Type,Packet,Desc->bInterval);
+  return UsbCreateEndpoint(U,Init,Desc->bEndpointAddress,Type,Packet,Desc->bInterval,0);
 }
 void UsbEndpointCleanup(WDFOBJECT Object) {
   USB_ENDPOINT *E=UsbEndpoint(Object);USB_CONTROLLER *D=E->Controller;
@@ -4279,6 +4441,10 @@ static ULONG UsbRestoreHostSteps(USB_CONTROLLER *D,UCHAR PowerMode,
   MTK_MUSB_PLATFORM_STATUS Fifo;
   USHORT Status,Change;
   if(!UsbResumeSignalsReady(D)) return 1;
+  if(D->IsoFifoMask) {
+    UsbReleasePipes(D,TRUE);
+    if(D->IsoFifoMask) return 2;
+  }
 
   /* PIO completion flags can remain after draining software requests.
    * Retire them only while endpoints/DMA are idle. Keep the common USB
@@ -4545,7 +4711,7 @@ void UsbControllerReset(UCXCONTROLLER C) {
   }
   WdfSpinLockRelease(D->EndpointLock);
 
-  if(Started && UsbQuiesce(D)==STATUS_SUCCESS && UsbResetRetainedHost(D)) {
+  if(Started && UsbQuiesce(D,TRUE)==STATUS_SUCCESS && UsbResetRetainedHost(D)) {
     // Old endpoint queues remain purged until UCX re-enumerates.
     WdfSpinLockAcquire(D->EndpointLock);
     for(PLIST_ENTRY Link=D->Endpoints.Flink;Link!=&D->Endpoints;Link=Link->Flink) {
@@ -4733,7 +4899,10 @@ static void UsbAdvanceSessionRestart(USB_CONTROLLER *D) {
     if(D->ResumeClock) {
       NTSTATUS Status=UsbRestoreHostD0(D,D->ResumePowerMode,&D->ResumeTuning);
       if(Status!=STATUS_SUCCESS) {UsbD0Failed(D,Status);return;}
-    } else if(MusbHostSetState(&D->Core,MUSB_HOST_STATE_OPERATIONAL)!=MusbOk) return;
+    } else {
+      if(D->IsoFifoMask) UsbReleasePipes(D,TRUE);
+      if(D->IsoFifoMask || MusbHostSetState(&D->Core,MUSB_HOST_STATE_OPERATIONAL)!=MusbOk) return;
+    }
     D->Core.PortStatus&=(USHORT)~MUSB_PORT_OVERCURRENT;
     D->SessionOvercurrent=FALSE;
     WdfSpinLockAcquire(D->EndpointLock);
@@ -5014,14 +5183,15 @@ static void UsbPowerQueues(USB_CONTROLLER *D,BOOLEAN Start) {
     WdfObjectDereference(E->Handle);
   }
 }
-static NTSTATUS UsbQuiesce(USB_CONTROLLER *D) {
+static NTSTATUS UsbQuiesce(USB_CONTROLLER *D,BOOLEAN Hardware) {
   NTSTATUS S=UsbWaitForQueueStarts(D);
   if(S!=STATUS_SUCCESS) return S;
   WdfTimerStop(D->Timer,TRUE);WdfWorkItemFlush(D->Worker);
   /* With the worker drained nothing else touches the endpoints. Leave every
    * RX endpoint idle and empty, as the platform idle checks of D0 exit,
-   * resume and controller reset require. */
-  UsbReleasePipes(D,TRUE);
+   * resume and controller reset require. ReleaseHardware only drains
+   * software state after PnP has powered down and disconnected the device. */
+  UsbReleasePipes(D,Hardware);
   D->PipeGeneration++;
   WdfSpinLockAcquire(D->EndpointLock);
   D->FrameClock.Valid=FALSE;
@@ -5029,7 +5199,7 @@ static NTSTATUS UsbQuiesce(USB_CONTROLLER *D) {
   UsbPowerQueues(D,FALSE);
   WdfIoQueuePurgeSynchronously(D->Management);WdfIoQueuePurgeSynchronously(D->RootInterrupt);
   KeFlushQueuedDpcs();
-  return STATUS_SUCCESS;
+  return D->IsoFifoMask?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
 }
 static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
   NTSTATUS S;ULONG Clock=0;
@@ -5038,7 +5208,7 @@ static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
   BOOLEAN PowerLost=FALSE;
   BOOLEAN CanResume=Target==WdfPowerDeviceD1 || Target==WdfPowerDeviceD2 || Target==WdfPowerDeviceD3;
   S=UsbStopBeforePowerDown(D);if(S!=STATUS_SUCCESS)return S;
-  S=UsbQuiesce(D);if(S!=STATUS_SUCCESS)return S;
+  S=UsbQuiesce(D,TRUE);if(S!=STATUS_SUCCESS)return S;
   UsbTcPowerDown(D);
   if(D->SessionRestart) {
     // Preserve the pending restart and a snapshot across a resumable D-state.
@@ -5115,7 +5285,7 @@ NTSTATUS UsbD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
 NTSTATUS UsbRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
   USB_CONTROLLER *D=UsbControllerContext(Device);NTSTATUS S;UNREFERENCED_PARAMETER(Resources);
   S=UsbStopBeforePowerDown(D);if(S!=STATUS_SUCCESS)return S;
-  S=UsbQuiesce(D);if(S!=STATUS_SUCCESS)return S;
+  S=UsbQuiesce(D,FALSE);if(S!=STATUS_SUCCESS)return S;
   UsbTcPowerDown(D);
   if(D->ColdStartPending||D->ColdStartOwned||D->ColdPhyBound) {
     if(D->Core.Initialized&&D->Core.State==MUSB_HOST_STATE_OPERATIONAL&&
