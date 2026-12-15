@@ -34,6 +34,7 @@
 
 #define REG_INPUT     0x00U
 #define REG00_EN_HIZ  0x80U
+#define REG_DPDM      0x01U
 #define REG_CONTROL2  0x02U
 #define REG_CONTROL3  0x03U
 #define REG_CHARGE    0x04U
@@ -50,10 +51,15 @@
 #define REG_ICHG_ADC  0x12U
 #define REG_PART      0x14U
 
+#define REG01_DAC_MASK   0xFCU /* DP_DAC and DM_DAC */
+#define REG02_AUTO_DPDM  0x01U
 #define REG02_FORCE_DPDM 0x02U
-#define REG02_OWNED      0x59U /* CONV_RATE, ICO_EN, HVDCP_EN, AUTO_DPDM */
+#define REG02_HVDCP_EN   0x08U
 #define REG02_CONTINUOUS 0x40U
+#define REG02_CONV_START 0x80U
+#define REG02_OWNED      0x59U /* CONV_RATE, ICO_EN, HVDCP_EN, AUTO_DPDM */
 #define REG02_VALUE      REG02_CONTINUOUS /* continuous ADC, the rest off */
+#define REG03_FORCE_DSEL 0x80U
 #define REG03_WD_RST     0x40U
 #define REG03_OTG_CFG    0x20U
 #define REG03_CHG_CFG    0x10U
@@ -403,10 +409,17 @@ WriteMasked (
   uint8_t *Changed
   )
 {
-  uint8_t Next = (uint8_t)((Core->Regs[Register] & (uint8_t)~Mask) | (Value & Mask));
+  uint8_t Before = Core->Regs[Register];
+  uint8_t Next = (uint8_t)((Before & (uint8_t)~Mask) | (Value & Mask));
 
-  if (Next == Core->Regs[Register]) {
+  if (Next == Before) {
     return 0;
+  }
+  /* A sampled command bit is not part of the next register write. */
+  if (Register == REG_CONTROL2) {
+    Next &= (uint8_t)~((REG02_CONV_START | REG02_FORCE_DPDM) & (uint8_t)~Mask);
+  } else if (Register == REG_CONTROL3) {
+    Next &= (uint8_t)~(REG03_WD_RST & (uint8_t)~Mask);
   }
   int Failed = Io->Write(Io->Context, Register, Next);
   if (Register == REG_CONTROL2 && !(Core->Regs[Register] & REG02_CONTINUOUS) &&
@@ -423,6 +436,75 @@ WriteMasked (
   Core->Regs[Register] = Next;
   *Changed = 1;
   return 0;
+}
+
+static int
+DataSourceReady (uint8_t Status)
+{
+  uint8_t Source = (uint8_t)(Status >> 5);
+
+  /* PG_STAT follows source detection. DSEL can stay high for DCP/HVDCP
+   * after detection, even with FORCE_DSEL clear. 7 denotes local OTG. */
+  return (Status & REG0B_PG) && Source != 3U && Source != 4U && Source != 7U;
+}
+
+MTK_CHARGER_CORE_RESULT
+MtkChargerCorePrepareDataLines (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io
+  )
+{
+  static const uint8_t Registers[] = { REG_CONTROL2, REG_DPDM, REG_CONTROL3 };
+  static const uint8_t ClearMasks[] = {
+    REG02_AUTO_DPDM | REG02_HVDCP_EN, REG01_DAC_MASK, REG03_FORCE_DSEL
+  };
+  uint8_t Part, Status, Index, Value;
+  uint8_t Changed = 0;
+
+  if (Core == NULL || Io == NULL || Io->Read == NULL || Io->Write == NULL)
+    return MtkChargerCoreInvalid;
+  if (Io->Read(Io->Context, REG_PART, &Part) != 0 ||
+      Io->Read(Io->Context, REG_STATUS, &Status) != 0) {
+    Core->ReadFailures++;
+    return MtkChargerCoreIoError;
+  }
+  if (!MtkChargerCorePartSupported(Part)) return MtkChargerCoreUnsupported;
+  if (!DataSourceReady(Status)) return MtkChargerCoreDataNotReady;
+  for (Index = 0; Index < sizeof(Registers); ++Index) {
+    if (Io->Read(Io->Context, Registers[Index], &Value) != 0) {
+      Core->ReadFailures++;
+      return MtkChargerCoreIoError;
+    }
+    Core->Regs[Registers[Index]] = Value;
+  }
+  if ((Core->Regs[REG_CONTROL2] & REG02_FORCE_DPDM) ||
+      (Core->Regs[REG_CONTROL3] & REG03_OTG_CFG))
+    return MtkChargerCoreDataNotReady;
+
+  for (Index = 0; Index < sizeof(Registers); ++Index) {
+    if (WriteMasked(Core, Io, Registers[Index], ClearMasks[Index], 0, &Changed))
+      return MtkChargerCoreIoError;
+  }
+  for (Index = 0; Index < sizeof(Registers); ++Index) {
+    uint8_t Register = Registers[Index];
+    if (Io->Read(Io->Context, Register, &Value) != 0) {
+      Core->ReadFailures++;
+      return MtkChargerCoreIoError;
+    }
+    Core->Regs[Register] = Value;
+    if ((Register == REG_CONTROL2 && (Value & REG02_FORCE_DPDM)) ||
+        (Register == REG_CONTROL3 && (Value & REG03_OTG_CFG)))
+      return MtkChargerCoreDataNotReady;
+    if (Value & ClearMasks[Index]) {
+      Core->VerifyFailures++;
+      return MtkChargerCoreVerifyError;
+    }
+  }
+  if (Io->Read(Io->Context, REG_STATUS, &Status) != 0) {
+    Core->ReadFailures++;
+    return MtkChargerCoreIoError;
+  }
+  return DataSourceReady(Status) ? MtkChargerCoreOk : MtkChargerCoreDataNotReady;
 }
 
 /* Stock force detection: FORCE_DPDM with the input voltage limit raised to

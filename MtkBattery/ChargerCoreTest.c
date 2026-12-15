@@ -27,6 +27,8 @@ typedef struct {
   int Bc12Polls;         /* reads of REG02 until detection completes */
   uint8_t Bc12Result;    /* VBUS_STAT the detection reports */
   unsigned Bc12Starts;
+  unsigned AdcStarts;
+  int DetachOnWrite;
   uint64_t Now;
 } CHIP;
 
@@ -48,10 +50,19 @@ static int ChipWrite(void *Context, uint8_t Register, uint8_t Value) {
   CHIP *C = Context;
   C->Writes++;
   if ((int)Register == C->StuckRegister) return 0;
+  if (C->DetachOnWrite) {
+    C->Regs[0x0B] = 0;
+    C->Regs[0x11] = 0;
+  }
   if (Register == 0x03U && (Value & 0x40U)) { C->Kicks++; Value &= (uint8_t)~0x40U; }
-  if (Register == 0x02U && (Value & 0x02U) && !(C->Regs[2] & 0x02U)) {
-    C->Bc12Starts++;
-    C->Bc12Polls = C->TimeoutDetection ? 0 : 4;
+  if (Register == 0x02U) {
+    if (Value & 0x02U) {
+      C->Bc12Starts++;
+      C->Bc12Polls = C->TimeoutDetection ? 0 : 4;
+    }
+    if (Value & 0x80U) C->AdcStarts++;
+    /* An in-flight detection only clears as a hardware completion. */
+    Value |= C->Regs[2] & 0x02U;
   }
   C->Regs[Register] = Value;
   return 0;
@@ -104,6 +115,66 @@ static MTK_CHARGER_CORE_INPUTS Typec(uint8_t Kind, uint8_t Rp, uint8_t Flags) {
   return I;
 }
 
+static int TestDataLines(void) {
+  MTK_CHARGER_CORE Core;
+  CHIP Chip;
+  MTK_CHARGER_CORE_IO Io = {&Chip, ChipRead, ChipWrite, ChipPin, ChipDelay, ChipNow};
+
+  ChipReset(&Chip);
+  MtkChargerCoreInitialize(&Core);
+  Plug(&Chip, 5000);
+  Chip.Regs[0x0B] |= 0x20U; /* SDP, source detection completed */
+  Chip.Regs[1] = 0xA9U;
+  Chip.Regs[2] = 0xBDU;
+  Chip.Regs[3] = 0xDAU;
+  CHECK(MtkChargerCorePrepareDataLines(&Core, &Io) == MtkChargerCoreOk);
+  CHECK(Chip.Regs[1] == 1 && Chip.Regs[2] == 0x34U && Chip.Regs[3] == 0x1AU);
+  CHECK(Chip.Writes == 3 && !Chip.PinWrites && !Chip.Kicks && !Chip.Bc12Starts && !Chip.AdcStarts);
+  CHECK(MtkChargerCorePrepareDataLines(&Core, &Io) == MtkChargerCoreOk && Chip.Writes == 3);
+
+  for (unsigned Case = 0; Case < 6; ++Case) {
+    ChipReset(&Chip);
+    MtkChargerCoreInitialize(&Core);
+    Plug(&Chip, 5000);
+    switch (Case) {
+    case 0: Chip.Regs[0x0B] = 0; break;          /* VBUS comparator only */
+    case 1: Chip.Regs[0x0B] |= 3U << 5; break;  /* DCP owns DSEL */
+    case 2: Chip.Regs[0x0B] |= 4U << 5; break;  /* HVDCP owns DSEL */
+    case 3: Chip.Regs[0x0B] |= 7U << 5; break;  /* source mode */
+    case 4: Chip.Regs[3] |= 0x20U; break;       /* boost request */
+    case 5: Chip.Regs[2] |= 0x02U; break;       /* ongoing forced detection */
+    }
+    CHECK(MtkChargerCorePrepareDataLines(&Core, &Io) == MtkChargerCoreDataNotReady);
+    CHECK(!Chip.Writes && !Chip.PinWrites);
+  }
+
+  ChipReset(&Chip);
+  Plug(&Chip, 5000);
+  Chip.Regs[0x14] = 0;
+  CHECK(MtkChargerCorePrepareDataLines(&Core, &Io) == MtkChargerCoreUnsupported && !Chip.Writes);
+  Chip.Regs[0x14] = 0x20;
+  Chip.FailReads = 1;
+  CHECK(MtkChargerCorePrepareDataLines(&Core, &Io) == MtkChargerCoreIoError && !Chip.Writes);
+  Chip.FailReads = 0;
+  Chip.StuckRegister = 2;
+  CHECK(MtkChargerCorePrepareDataLines(&Core, &Io) == MtkChargerCoreVerifyError);
+  Chip.StuckRegister = -1;
+  Chip.DetachOnWrite = 1;
+  CHECK(MtkChargerCorePrepareDataLines(&Core, &Io) == MtkChargerCoreDataNotReady);
+
+  /* Normal charge programming cannot retrigger sampled REG02 commands. */
+  ChipReset(&Chip);
+  MtkChargerCoreInitialize(&Core);
+  Plug(&Chip, 5000);
+  Chip.Regs[2] |= 0x82U;
+  MTK_CHARGER_CORE_INPUTS In =
+    Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(!Chip.Bc12Starts && !Chip.AdcStarts && (Chip.Regs[2] & 0x5BU) == 0x42U);
+  CHECK(InputMa(&Chip) == 500 && !Core.Bc12Runs);
+  return 0;
+}
+
 int main(void) {
   MTK_CHARGER_CORE Core;
   MTK_CHARGER_CORE_INPUTS In;
@@ -111,6 +182,8 @@ int main(void) {
   CHIP Chip;
   MTK_CHARGER_CORE_IO Io = {&Chip, ChipRead, ChipWrite, ChipPin, ChipDelay, ChipNow};
   unsigned Writes;
+
+  CHECK(TestDataLines() == 0);
 
   /* The first poll can enable continuous conversion. It must not use
    * the value left in REG0F before that write as a current VSYS sample. */

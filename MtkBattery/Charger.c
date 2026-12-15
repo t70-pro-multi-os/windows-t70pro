@@ -706,6 +706,27 @@ ChgReportInput (PVOID Context, ULONGLONG Token, const MTK_CHARGER_INPUT *Input)
     Status = STATUS_INVALID_PARAMETER;
   } else if (!InterlockedCompareExchange(&C->Active, 0, 0) || C->AwaitPortQuery) {
     Status = STATUS_DEVICE_NOT_READY;
+  } else if (Input->Flags & MTK_CHARGER_INPUT_CONFIRM_DATA_LINES) {
+    MTK_CHARGER_CORE_IO Io = { C, ChgRead, ChgWrite, NULL, NULL, ChgNow };
+    ULONG Pins;
+
+    if (!(Input->Flags & MTK_CHARGER_INPUT_DATA_ACTIVE) ||
+        (Input->Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_HARD_RESET |
+                         MTK_CHARGER_INPUT_REQUESTING | MTK_CHARGER_INPUT_SUSPEND_SINK)) ||
+        (Input->Kind != MtkChargerInputTypec && Input->Kind != MtkChargerInputPdFixed)) {
+      Status = STATUS_INVALID_PARAMETER;
+    } else if (!C->Resources || !C->OtgReady || C->Otg.State != MtkSc8989xOtgStateIdle ||
+               C->VbusState != MtkChargerVbusOff || C->Core.SinkIsolationOwned ||
+               ChgReadPins(C, &Pins) || ((Pins >> 8) & 0xFFU) != 2U) {
+      Status = STATUS_DEVICE_NOT_READY;
+    } else {
+      switch (MtkChargerCorePrepareDataLines(&C->Core, &Io)) {
+      case MtkChargerCoreOk: break;
+      case MtkChargerCoreDataNotReady: Status = STATUS_DEVICE_NOT_READY; break;
+      case MtkChargerCoreUnsupported: Status = STATUS_NOT_SUPPORTED; break;
+      default: Status = STATUS_DEVICE_HARDWARE_ERROR; break;
+      }
+    }
   } else if (Input->Flags & MTK_CHARGER_INPUT_SUSPEND_SINK) {
     MTK_CHARGER_CORE_IO Io = { C, ChgRead, ChgWrite, NULL, NULL, NULL };
     UCHAR Reg14;
@@ -930,7 +951,7 @@ ChgQuerySinkPolicy (PVOID Context, MTK_CHARGER_SINK_POLICY *Policy)
   Policy->MaxCurrentMa = 2000;
   Policy->MaxPowerMw = 18000;
   Policy->AllowPps = 0;
-  Policy->Features = MTK_CHARGER_SINK_POLICY_SUSPEND;
+  Policy->Features = MTK_CHARGER_SINK_POLICY_SUSPEND | MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES;
   return STATUS_SUCCESS;
 }
 

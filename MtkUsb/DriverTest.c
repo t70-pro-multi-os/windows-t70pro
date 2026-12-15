@@ -1757,8 +1757,9 @@ static NTSTATUS UsbTestBoardI2c(ULONG Device,PWDF_MEMORY_DESCRIPTOR Input,ULONG_
     }
   } else {
     CHECK(Register==0x00 || Register==0x03 || Register==0x0a ||
-          (UsbTestCharger.Real && UsbTestChgLocked && (Register==2 ||
+          (UsbTestCharger.Real && UsbTestChgLocked && (Register==1 || Register==2 ||
            (Register>=4 && Register<=8) || Register==0x0d)));
+    if(Register==1) CHECK(Out[1]==(UsbTestBoard.Sc[1]&3U));
     if(Register==0x03 && (Out[1]&0x20) && !(UsbTestBoard.Sc[3]&0x20)) {
       UsbTestTcStageAtBoost=0;(void)UsbTestDiskValue(L"TcStage",&UsbTestTcStageAtBoost);
     }
@@ -6327,6 +6328,34 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(B->Core.Target.InputMa==2000 && B->Core.Target.VindpmMv==7800);
   MTK_CHARGER_INPUT Contract=B->Input;
+  MTK_CHARGER_INPUT Confirm=Contract;
+  CHECK(D->Charger.Supply.Sink.Features&MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES);
+  Confirm.Sequence++;
+  Confirm.Flags|=MTK_CHARGER_INPUT_CONFIRM_DATA_LINES;
+  ULONG BeforeDataPins=UsbTestBoard.PinWrites;
+  ULONG BeforeDataWrites=UsbTestBoard.ChargerWrites;
+  UsbTestBoard.Sc[0x0b]=0x74; /* DCP: DSEL may still select the charger. */
+  CHECK(D->Charger.Api.ReportInput(B,B->Token,&Confirm)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Sc[0x0b]=0x34;
+  UsbTestBoard.Sc[2]|=0x02;
+  CHECK(D->Charger.Api.ReportInput(B,B->Token,&Confirm)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Sc[2]&=~0x02;
+  Confirm.Flags&=~MTK_CHARGER_INPUT_DATA_ACTIVE;
+  CHECK(D->Charger.Api.ReportInput(B,B->Token,&Confirm)==STATUS_INVALID_PARAMETER);
+  Confirm.Flags|=MTK_CHARGER_INPUT_DATA_ACTIVE;
+  UsbTestBoard.Pin86=1;
+  CHECK(D->Charger.Api.ReportInput(B,B->Token,&Confirm)==STATUS_DEVICE_NOT_READY);
+  UsbTestBoard.Pin86=0;
+  CHECK(B->Input.Sequence==Contract.Sequence && UsbTestBoard.ChargerWrites==BeforeDataWrites);
+  UsbTestBoard.Sc[1]=0xfd;
+  UsbTestBoard.Sc[2]|=0x89;
+  UsbTestBoard.Sc[3]|=0x80;
+  CHECK(D->Charger.Api.ReportInput(B,B->Token,&Confirm)==STATUS_SUCCESS);
+  CHECK(B->Input.Sequence==Confirm.Sequence && UsbTestBoard.Sc[1]==1 &&
+        !(UsbTestBoard.Sc[2]&0x8b) && !(UsbTestBoard.Sc[3]&0xa0));
+  CHECK(UsbTestBoard.PinWrites==BeforeDataPins && UsbTestBoard.ChargerWrites==BeforeDataWrites+3);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.InputMa==2000 && !B->Core.Bc12Runs);
   /* The worker may miss the entire detach between two charger polls.
    * Keep the SC sample high to exercise the port report path alone. */
   MTK_CHARGER_INPUT Detach={0}, Pending=Contract;

@@ -110,7 +110,8 @@ typedef enum {
   MtkChargerCoreInvalid,
   MtkChargerCoreIoError,      /* register read failed: nothing written, no kick */
   MtkChargerCoreUnsupported,  /* not an SC89890H */
-  MtkChargerCoreVerifyError   /* written values did not read back: no kick */
+  MtkChargerCoreVerifyError,  /* written values did not read back: no kick */
+  MtkChargerCoreDataNotReady  /* charger can still own the USB data pins */
 } MTK_CHARGER_CORE_RESULT;
 
 void MtkChargerCoreInitialize(MTK_CHARGER_CORE *Core);
@@ -125,6 +126,10 @@ MTK_CHARGER_CORE_RESULT MtkChargerCorePoll(MTK_CHARGER_CORE *Core, const MTK_CHA
                                            const MTK_CHARGER_CORE_INPUTS *Inputs);
 /* Read REG00-REG14 into Core->Regs (no writes). */
 MTK_CHARGER_CORE_RESULT MtkChargerCoreSample(MTK_CHARGER_CORE *Core, const MTK_CHARGER_CORE_IO *Io);
+/* Disable DP/DM detection and programmed DAC drive on a qualified sink.
+ * Serialize with polling and require a fresh read-back before USB connect. */
+MTK_CHARGER_CORE_RESULT MtkChargerCorePrepareDataLines(MTK_CHARGER_CORE *Core,
+                                                     const MTK_CHARGER_CORE_IO *Io);
 /* Assert and verify SC89890H input Hi-Z while BAT0 owns a non-sourcing port. */
 MTK_CHARGER_CORE_RESULT MtkChargerCoreSuspendInput(MTK_CHARGER_CORE *Core,
                                                  const MTK_CHARGER_CORE_IO *Io);
