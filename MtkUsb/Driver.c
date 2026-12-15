@@ -303,6 +303,7 @@ struct USB_CONTROLLER {
   ULONG IsrClaims,IsrUnclaimed,IsrUnclaimedRun,IsrForeign,IsrSpurious,IsrMaskFailures,IsrQuiesces;
   ULONG IsrLastStatus,IsrLastMask;
   BOOLEAN IsrHoldoff;
+  BOOLEAN InterruptMaskFault; /* Cleared after a verified mask before D0 interrupt delivery. */
   ULONGLONG IsrHoldoffUntil;
   BOOLEAN SessionRestart,SessionOvercurrent;
   ULONGLONG SessionDeadline;
@@ -571,16 +572,24 @@ static void UsbScheduleLocked(USB_CONTROLLER *D) {
 /* The interrupt lock protects the masks. The passive worker owns status
  * acknowledgement and indexed registers, including PIO endpoint status. */
 
-/* Drop Groups from L1INTM and read it back; if one stays, mask every group.
- * FALSE when even that does not hold (counted in IsrMaskFailures). */
+static BOOLEAN UsbMaskAllInterrupts(USB_CONTROLLER *D) {
+  PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
+  WRITE_REGISTER_ULONG(Mask,0);
+  WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,0);
+  D->InterruptUnmasked=FALSE;
+  if(!READ_REGISTER_ULONG(Mask) &&
+      !READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)) return TRUE;
+  D->IsrMaskFailures++;
+  D->InterruptMaskFault=TRUE;
+  D->SavedInterruptGroups=0;
+  return FALSE;
+}
+
 static BOOLEAN UsbDropInterruptGroups(USB_CONTROLLER *D,ULONG Groups) {
   PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
   WRITE_REGISTER_ULONG(Mask,READ_REGISTER_ULONG(Mask)&~Groups);
   if(!(READ_REGISTER_ULONG(Mask)&Groups)) return TRUE;
-  WRITE_REGISTER_ULONG(Mask,0);
-  if(!(READ_REGISTER_ULONG(Mask)&Groups)) return TRUE;
-  D->IsrMaskFailures++;
-  return FALSE;
+  return UsbMaskAllInterrupts(D);
 }
 static BOOLEAN UsbMaskPortInterrupt(USB_CONTROLLER *D) {
   WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,0);
@@ -594,6 +603,10 @@ static BOOLEAN UsbMaskPortInterrupt(USB_CONTROLLER *D) {
  * IDDIG, DRVVBUS, ...) have no owner in this driver. Boot firmware can leave
  * them enabled (stock LK: L1INTM=0x2f), so every owned write drops them. */
 static void UsbReleasePortInterrupt(USB_CONTROLLER *D) {
+  if(D->InterruptMaskFault) {
+    if(UsbMaskAllInterrupts(D)) D->InterruptOwned=FALSE;
+    return;
+  }
   if(!D->InterruptOwned) return;
   if(UsbMaskPortInterrupt(D)) {
     PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
@@ -602,21 +615,26 @@ static void UsbReleasePortInterrupt(USB_CONTROLLER *D) {
   }
 }
 
+static BOOLEAN UsbMaskResetInterrupt(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
+  USB_CONTROLLER *D=Context;
+  PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
+  UNREFERENCED_PARAMETER(Interrupt);
+  if(!D->InterruptOwned) {
+    D->SavedInterruptGroups=D->InterruptMaskFault?0:
+        (UCHAR)(READ_REGISTER_ULONG(Mask)&USB_L1_IRQ_GROUPS);
+    D->InterruptOwned=TRUE;
+  }
+  /* SWRST can re-enable the controller sources before they are remasked. */
+  return UsbMaskAllInterrupts(D);
+}
+
 static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
   USB_CONTROLLER *D=UsbControllerContext(WdfInterruptGetDevice(Interrupt));
   PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
   ULONG Groups;
 
-  if(Context && D->ColdStartPending) {
-    Groups=READ_REGISTER_ULONG(Mask);
-    if(!D->InterruptOwned) {
-      D->SavedInterruptGroups=(UCHAR)(Groups&USB_L1_IRQ_GROUPS);
-      D->InterruptOwned=TRUE;
-    }
-    WRITE_REGISTER_ULONG(Mask,0);
-    return UsbMaskPortInterrupt(D) &&
-        !(READ_REGISTER_ULONG(Mask)&USB_L1_IRQ_GROUPS);
-  }
+  if(D->InterruptMaskFault) return FALSE;
+  if(Context && D->ColdStartPending) return UsbMaskResetInterrupt(Interrupt,D);
   if(!Context || !D->Online || D->Stopping || D->WaitingForVbus ||
       !D->Core.Initialized || D->Core.State!=MUSB_HOST_STATE_OPERATIONAL ||
       !(D->Core.PortStatus&MUSB_PORT_POWER)) {
@@ -630,20 +648,23 @@ static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
     D->IsrHoldoffUntil=UsbNow(NULL)+USB_ISR_HOLDOFF_US;
   }
   if(D->InterruptUnmasked || UsbNow(NULL)<D->IsrHoldoffUntil) return TRUE;
+  // The L1 fallback may have gated a common source whose leaf mask failed.
+  if(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE) &&
+      !UsbMaskPortInterrupt(D)) return FALSE;
   Groups=READ_REGISTER_ULONG(Mask);
   if(!D->InterruptOwned) {
     D->SavedInterruptGroups=(UCHAR)(Groups&USB_L1_IRQ_GROUPS);
     D->InterruptOwned=TRUE;
   }
   WRITE_REGISTER_ULONG(Mask,USB_L1_COMMON);
-  if((READ_REGISTER_ULONG(Mask)&USB_L1_IRQ_GROUPS)==USB_L1_COMMON) {
+  if(READ_REGISTER_ULONG(Mask)==USB_L1_COMMON) {
     WRITE_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE,USB_PORT_IRQ_MASK);
     if(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE)==USB_PORT_IRQ_MASK) {
       D->InterruptUnmasked=TRUE;
       return TRUE;
     }
   }
-  UsbReleasePortInterrupt(D);
+  (void)UsbMaskAllInterrupts(D);
   return FALSE;
 }
 
@@ -652,20 +673,6 @@ static BOOLEAN UsbPortInterruptSync(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
 static void UsbUpdatePortInterruptLocked(USB_CONTROLLER *D,BOOLEAN Enable) {
   if(D->InterruptReady)
     WdfInterruptSynchronize(D->Interrupt,UsbPortInterruptSync,Enable?D:NULL);
-}
-
-static BOOLEAN UsbMaskResetInterrupt(WDFINTERRUPT Interrupt,WDFCONTEXT Context) {
-  USB_CONTROLLER *D=Context;
-  PULONG Mask=(PULONG)(D->Registers+USB_REG_L1INTM);
-  ULONG Groups=READ_REGISTER_ULONG(Mask);
-  UNREFERENCED_PARAMETER(Interrupt);
-  if(!D->InterruptOwned) {
-    D->SavedInterruptGroups=(UCHAR)(Groups&USB_L1_IRQ_GROUPS);
-    D->InterruptOwned=TRUE;
-  }
-  /* SWRST can re-enable the controller sources before they are remasked. */
-  WRITE_REGISTER_ULONG(Mask,0);
-  return UsbMaskPortInterrupt(D) && !(READ_REGISTER_ULONG(Mask)&USB_L1_IRQ_GROUPS);
 }
 
 static BOOLEAN UsbMaskInterruptsBeforeConnect(USB_CONTROLLER *D) {
@@ -682,10 +689,9 @@ static BOOLEAN UsbMaskInterruptsBeforeConnect(USB_CONTROLLER *D) {
   return Masked;
 }
 
-/* The line is level-triggered and exclusive, so every invocation either
- * masks the source it finds asserting, verified by read-back, and claims the
- * interrupt, or finds none and does not claim it; the line can never stay
- * asserted by a source this driver enabled without being masked.
+/* The line is level-triggered. Claim an enabled source that is asserting
+ * and try to mask it. If read-back fails, keep polling without rearming.
+ * The line can stay asserted when the hardware ignores the mask writes.
  * - Boot firmware can leave other level-1 sources enabled that nothing here
  *   acknowledges: the stock LK USB init writes L1INTM=0x2f, adding the QMU
  *   group. An asserting group other than USB common is dropped for good.
@@ -708,21 +714,25 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   D->IsrLastStatus=Status;D->IsrLastMask=Enabled;
   if(!Active) {
     D->IsrUnclaimed++;
-    if(++D->IsrUnclaimedRun>=USB_ISR_UNCLAIMED_LIMIT) {
+    if(!D->InterruptMaskFault && ++D->IsrUnclaimedRun>=USB_ISR_UNCLAIMED_LIMIT) {
       D->IsrUnclaimedRun=0;D->IsrQuiesces++;
-      WRITE_REGISTER_ULONG((PULONG)(D->Registers+USB_REG_L1INTM),0);
-      (void)UsbMaskPortInterrupt(D);
+      (void)UsbMaskAllInterrupts(D);
       D->IsrHoldoff=TRUE;
     }
     return FALSE;
   }
   D->IsrUnclaimedRun=0;
   D->IsrClaims++;
+  if(D->InterruptMaskFault) {
+    // Retry a bounded mask if the hardware recovers. Keep the latch for D0.
+    (void)UsbMaskAllInterrupts(D);
+    return TRUE;
+  }
   Foreign=Active&~USB_L1_COMMON;
   if(Foreign) {
     D->IsrForeign++;
-    (void)UsbDropInterruptGroups(D,Foreign);
     if(D->InterruptOwned) D->SavedInterruptGroups&=(UCHAR)~Foreign;
+    if(!UsbDropInterruptGroups(D,Foreign)) return TRUE;
   }
   if(!(Active&USB_L1_COMMON)) return TRUE;
   Pending=(UCHAR)(READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSB)&
@@ -730,7 +740,7 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   Port=(BOOLEAN)(D->InterruptUnmasked && (Pending&USB_PORT_IRQ_MASK));
   if(Pending) {
     (void)UsbMaskPortInterrupt(D);
-    if(Port) WdfInterruptQueueDpcForIsr(Interrupt);
+    if(Port && !D->InterruptMaskFault) WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
   }
   D->IsrSpurious++;
@@ -3168,6 +3178,7 @@ static void UsbUnmap(USB_CONTROLLER *D) {
   // KMDF disconnects the ISR before ReleaseHardware and disposes of the
   // interrupt created in PrepareHardware after this callback returns.
   D->Interrupt=NULL;D->InterruptReady=D->InterruptOwned=D->InterruptUnmasked=FALSE;
+  D->InterruptMaskFault=FALSE;
   UsbCloseTcpc(D);
   if(D->Tc.Supply) {
     UsbChargerClose(D);
@@ -4177,22 +4188,24 @@ NTSTATUS UsbD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   }
   if(!NT_SUCCESS(S)) return UsbD0Failed(D,S);
   WdfSpinLockAcquire(D->EndpointLock);
-  D->SeenD0=TRUE;D->LeavingD0=FALSE;D->LastPortChange=0;D->Stopping=0;D->Online=1;
+  D->LeavingD0=FALSE;D->LastPortChange=0;D->Stopping=0;D->Online=1;
   WdfSpinLockRelease(D->EndpointLock);
   D->IsrHoldoff=FALSE;D->IsrHoldoffUntil=0;D->IsrUnclaimedRun=0;
   /* Whatever boot firmware (or a cold start) left enabled, level-1 groups or
    * USB common events, cannot assert the line when the framework connects
-   * it; the worker arms the port interrupt. A retained resume finds the
-   * masks this driver left at D0 exit. */
-  if(First || D->ColdStartPending) {
+   * it; the worker arms the port interrupt. A normal retained resume finds
+   * the masks left at D0 exit. After a fault, verify them before delivery. */
+  if(First || D->ColdStartPending || D->InterruptMaskFault) {
     Found=((READ_REGISTER_ULONG((PULONG)(D->Registers+USB_REG_L1INTM))&0xffffU)<<8)|
         READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE);
     if(!UsbMaskInterruptsBeforeConnect(D)) {
-      if(D->ColdStartPending) return UsbD0Failed(D,STATUS_DEVICE_NOT_READY);
-      D->IsrMaskFailures++;
+      UsbDiagIsr(D,UsbNow(NULL));
+      return UsbD0Failed(D,STATUS_DEVICE_NOT_READY);
     }
+    D->InterruptMaskFault=FALSE;
     UsbStage(D,UsbStageMasked,Found);
   }
+  D->SeenD0=TRUE;
   UsbPowerQueues(D,TRUE);WdfIoQueueStart(D->Management);WdfIoQueueStart(D->RootInterrupt);
   WdfTimerStart(D->Timer,WDF_REL_TIMEOUT_IN_MS(1));
   UsbTcPowerUp(D);

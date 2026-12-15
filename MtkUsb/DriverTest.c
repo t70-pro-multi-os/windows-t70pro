@@ -3603,8 +3603,11 @@ static VOID UsbTestPortInterruptLifecycle(VOID) {
   UsbTestRegisters[0x60]=0x1d; // Power stays available while the device disconnects.
   UsbTestInterrupt.DropMaskWrite=TRUE;
   CHECK(UsbTestRunPortIsr() && UsbTestRegisters[0x0a]==0x20 && *L1Mask==0x0000);
-  UsbTestInterrupt.DropMaskWrite=FALSE;
   UsbTestRunPortDpc();
+  UsbWork(TEST_WORKER);
+  CHECK(UsbTestRegisters[0x0a]==0 && *L1Mask==0 && !D->InterruptUnmasked);
+  CHECK(D->Core.PortStatus==MUSB_PORT_POWER && UsbTestUcxRootChanged==2);
+  UsbTestInterrupt.DropMaskWrite=FALSE;
   UsbWork(TEST_WORKER);
   CHECK(UsbTestRegisters[0x0a]==0 && UsbTestRegisters[0x0b]==0x32 && *L1Mask==0x0004);
   CHECK(D->Core.PortStatus==MUSB_PORT_POWER && UsbTestUcxRootChanged==2);
@@ -3670,13 +3673,8 @@ static ULONG UsbTestDrainLine(VOID) {
   CHECK(!UsbTestLineAsserted());
   return Calls;
 }
-/* The interrupt bounds for the adopted boot state (dock enumerated by the
- * firmware, its enables left on) and for a controller that misbehaves. */
-static VOID UsbTestIsrBounds(VOID) {
+static VOID UsbTestPreparePortInterrupt(VOID) {
   USB_CONTROLLER *D=&UsbTestController;
-  PULONG L1Status=(PULONG)(UsbTestRegisters+USB_REG_L1INTS);
-  PULONG L1Mask=(PULONG)(UsbTestRegisters+USB_REG_L1INTM);
-  ULONG I,Claims,Calls,Unclaimed;
   UsbTestInitController();UsbTestFillResources();
   CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
   D->Phy=(PUCHAR)UsbTestPhy;D->PhyBytes=MTK_MUSB_PLATFORM_PHY_BYTES;
@@ -3688,6 +3686,31 @@ static VOID UsbTestIsrBounds(VOID) {
   UsbTestHandoff[12]=UsbTestExpectedAdoptStatus=MUSB_PORT_POWER|MUSB_PORT_ENABLE|MUSB_PORT_CONNECTION;
   UsbTestRegisters[USB_DEVCTL_REGISTER]=0x5d;UsbTestRegisters[USB_REG_POWER]=0x21;
   UsbTestUseRealPort=TRUE;UsbTestInterrupt.LiveCommon=TRUE;
+}
+
+static VOID UsbTestStartMaskFailure(VOID) {
+  USB_CONTROLLER *D=&UsbTestController;
+  ULONG Failures;
+  UsbTestPreparePortInterrupt();
+  *(PULONG)(UsbTestRegisters+USB_REG_L1INTM)=0x20;
+  *(PULONG)(UsbTestRegisters+USB_REG_L1INTS)=0x20;
+  UsbTestInterrupt.DropL1Write=TRUE;
+  CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_DEVICE_NOT_READY);
+  CHECK(D->InterruptMaskFault && D->IsrMaskFailures==1 &&
+        !D->InterruptReady && !D->SeenD0 && !UsbTestInterrupt.Connected);
+  CHECK(UsbTestLineAsserted() && !UsbTestWorkEnqueues);
+  CHECK(UsbTestDiskValue(L"IsrMaskFailures",&Failures) && Failures==1);
+  UsbTestPnpRelease();
+}
+
+/* The interrupt bounds for the adopted boot state (dock enumerated by the
+ * firmware, its enables left on) and for a controller that misbehaves. */
+static VOID UsbTestIsrBounds(VOID) {
+  USB_CONTROLLER *D=&UsbTestController;
+  PULONG L1Status=(PULONG)(UsbTestRegisters+USB_REG_L1INTS);
+  PULONG L1Mask=(PULONG)(UsbTestRegisters+USB_REG_L1INTM);
+  ULONG I,Claims,Calls,Unclaimed,Writes;
+  UsbTestPreparePortInterrupt();
   /* The firmware ran the dock: QMU and TX groups enabled and asserting, a
    * connect event latched. Masked before the line is connected. */
   *L1Mask=0x2f;*L1Status=0x21;UsbTestRegisters[USB_REG_INTRUSB]=0x10;
@@ -3735,15 +3758,46 @@ static VOID UsbTestIsrBounds(VOID) {
   UsbWork(TEST_WORKER);
   CHECK(!UsbTestRegisters[USB_REG_INTRUSB] && D->InterruptUnmasked);
 
-  /* A level-1 mask the controller ignores: claimed, both writes tried and
-   * the failure counted for the record; nothing else is touched. */
+  /* A foreign source with stuck L1 enables can keep the model line high.
+   * Each retry is bounded, and the worker must not rearm the port IRQ. */
   UsbTestInterrupt.DropL1Write=TRUE;
   *L1Mask|=0x20;*L1Status=0x20;
-  CHECK(UsbTestRunPortIsr() && D->IsrMaskFailures==1 && D->InterruptUnmasked);
+  CHECK(UsbTestRunPortIsr() && D->IsrMaskFailures==1 &&
+        D->InterruptMaskFault && !D->InterruptUnmasked);
+  Writes=UsbTestMmioWrites;
+  CHECK(UsbTestRunPortIsr() && UsbTestLineAsserted() &&
+        UsbTestMmioWrites-Writes==2 && !UsbTestInterrupt.Pending);
   UsbTestInterrupt.DropL1Write=FALSE;
-  CHECK(UsbTestRunPortIsr() && !(*L1Mask&0x20) && D->IsrMaskFailures==1);
-  CHECK(!UsbTestRunPortIsr());
+  UsbTestClock+=USB_ISR_HOLDOFF_US;
+  UsbWork(TEST_WORKER);
+  CHECK((*L1Mask&0x20) && !D->InterruptUnmasked);
+  CHECK(UsbTestRunPortIsr() && !UsbTestLineAsserted() && D->InterruptMaskFault);
+  UsbWork(TEST_WORKER);
+  CHECK(*L1Mask==0 && !UsbTestRegisters[USB_REG_INTRUSBE] && !D->InterruptUnmasked);
+
+  UsbTestStopPortInterrupt(WdfPowerDeviceD3);
+  CHECK(*L1Mask==0 && D->InterruptMaskFault); // Do not restore saved enables.
+  CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
   *L1Status=0;
+  CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(*L1Mask==0 && !D->InterruptMaskFault && !D->InterruptUnmasked);
+  UsbTestStartPortInterrupt(WdfPowerDeviceD3);
+  UsbWork(TEST_WORKER);
+  CHECK(D->InterruptUnmasked && *L1Mask==USB_L1_COMMON);
+
+  /* Both masks can fail for a pending common event. Keep the event for
+   * polling, even when a write later succeeds and the level drops. */
+  UsbTestInterrupt.DropL1Write=TRUE;
+  UsbTestInterrupt.DropMaskWrite=TRUE;
+  UsbTestRegisters[USB_REG_INTRUSB]=0x20;
+  CHECK(UsbTestRunPortIsr() && UsbTestLineAsserted() &&
+        D->InterruptMaskFault && !UsbTestInterrupt.Pending);
+  UsbTestInterrupt.DropL1Write=FALSE;
+  UsbTestInterrupt.DropMaskWrite=FALSE;
+  CHECK(UsbTestRunPortIsr() && !UsbTestLineAsserted() &&
+        UsbTestRegisters[USB_REG_INTRUSB]==0x20);
+  UsbWork(TEST_WORKER);
+  CHECK(!UsbTestRegisters[USB_REG_INTRUSB] && !D->InterruptUnmasked);
   UsbTestHostFirstFinish();
 }
 
@@ -6290,6 +6344,7 @@ int TestMain(void) {
   UsbTestNativeTcpcDetachAndResume();
   UsbTestAttachedRouteReadFailure();
   UsbTestPortInterruptLifecycle();
+  UsbTestStartMaskFailure();
   UsbTestIsrBounds();
   UsbTestRootPortSleep(TRUE);
   UsbTestRootPortSleep(FALSE);
