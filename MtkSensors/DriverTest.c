@@ -112,7 +112,7 @@ static struct {
     unsigned NotifyCount;
     UCHAR Ack[4][MTK_HUB_ACK_BYTES];
     unsigned AckCount;
-    BOOLEAN OnlyUnsupported, PartialFirst, NoReady, EmptyList, StaleOnce, NoDeviceOrientation;
+    BOOLEAN Zts, LegacyList, WrongPrivateNames, OnlyUnsupported, PartialFirst, NoReady, EmptyList, StaleOnce, NoDeviceOrientation;
     unsigned DropAcks;
     unsigned Flood;          /* unusable acknowledgements still to send, one per ms */
     int RefuseCommand, RefuseType; /* RefuseType -1: any hub type */
@@ -219,6 +219,11 @@ static const struct { UCHAR Type; ULONG Gain; const char *Name, *Vendor; } ListE
     { 14, 100, "uncali_mag", "mtk" }, { 16, 1000, "uncali_gyro", "mtk" },
     { 17, 1, "significant", "mtk" }, { 18, 1, "step_detect", "mtk" },
     { 22, 1, "tilt", "mtk" }, { 23, 1, "wake", "mtk" },
+    { 24, 1, "glance", "mtk" }, { 25, 1, "pickup", "mtk" },
+    { 29, 1, "stationary", "mtk" }, { 30, 1, "motion", "mtk" },
+    { 55, 1, "vc36658_rgb", "vishay" }, { 56, 100, "icm4263x_temp", "invensense" },
+    { 57, 1, "sx9310", "semtech" }, { 6, 100, "bmp280", "bosch" },
+    { 36, 1, "hinge_angle", "mtk" },
 };
 
 static void AnswerList(void)
@@ -227,15 +232,18 @@ static void AnswerList(void)
     ULONG Bytes = 0;
     Scp.ListRequests++;
     for (unsigned I = 0; I < sizeof(ListEntries) / sizeof(ListEntries[0]); ++I) {
+        if (Scp.LegacyList && I >= 20) continue;
         if (Scp.OnlyUnsupported && I != 0) continue;
         if (Scp.PartialFirst && Scp.ListRequests == 1 && I != 0) continue;
         if (Scp.NoDeviceOrientation && ListEntries[I].Type == MtkHubDeviceOrientation) continue;
         UCHAR *E = Ring + MTK_HUB_RING_HEADER + Bytes;
         memset(E, 0, MTK_HUB_LIST_ENTRY_BYTES);
-        E[0] = Scp.OnlyUnsupported ? 6 : ListEntries[I].Type;
+        E[0] = Scp.OnlyUnsupported ? 34 : ListEntries[I].Type;
         Put(E + 4, Scp.EmptyList ? 0 : ListEntries[I].Gain);
         for (unsigned C = 0; C < 15 && ListEntries[I].Name[C]; ++C) E[8 + C] = (UCHAR)ListEntries[I].Name[C];
         for (unsigned C = 0; C < 15 && ListEntries[I].Vendor[C]; ++C) E[24 + C] = (UCHAR)ListEntries[I].Vendor[C];
+        if (Scp.Zts && E[0] == 6) memcpy(E + 8, "zts8032", 8);
+        if (Scp.WrongPrivateNames && E[0] >= 55 && E[0] <= 57) E[8] = '!';
         Bytes += MTK_HUB_LIST_ENTRY_BYTES;
     }
     Put(Ring + 4, Bytes);
@@ -497,7 +505,7 @@ static VOID CxDataReady(PSENSORSCX_DRIVER_GLOBALS Gl, SENSOROBJECT S, PSENSOR_CO
 {
     unsigned Index = (unsigned)(((ULONG_PTR)S - SENSOR_BASE) / 0x10U);
     (void)Gl;
-    /* SensorsCx is never called with the driver lock held. */
+    /* DataReady must run outside the driver lock. */
     CHECK(Depth == 0 && Index < MtkWinSensorCount && Data->Count <= SNS_MAX_DATA);
     if (Index >= MtkWinSensorCount) return;
     Reports[Index]++;
@@ -570,7 +578,7 @@ static void BringUpTest(void)
     /* Ring headers {rp, wp, buffer, item} as stock lays them out. */
     CHECK(DataMem[0] == 0 && DataMem[1] == 0 && DataMem[2] == 1048536 && DataMem[3] == 36);
     CHECK(AuxMem[2] == ((0x10000U - 16U) / 76U) * 76U && AuxMem[3] == 76);
-    CHECK(AuxMem[0x10000 / 4 + 2] == 4080 && AuxMem[0x10000 / 4 + 3] == 40 && AuxMem[0x10000 / 4] == 20U * 40U);
+    CHECK(AuxMem[0x10000 / 4 + 2] == 4080 && AuxMem[0x10000 / 4 + 3] == 40 && AuxMem[0x10000 / 4] == 29U * 40U);
     CHECK(AuxMem[0x11000 / 4 + 2] == 8080 && AuxMem[0x13000 / 4 + 2] == 192 && AuxMem[0x13100 / 4 + 3] == 64);
     /* Every listed type with a Windows sensor, nothing else. */
     CHECK(SensorCount == MtkWinSensorCount && DeviceContext.Diag.CreatedMask == (1U << MtkWinSensorCount) - 1U);
@@ -584,10 +592,11 @@ static void BringUpTest(void)
           DeviceContext.Sensors[MtkWinProximity].Model[8] == L'p');
     /* Diagnostic record: magic, layout, last stage, list and flushed writes. */
     CHECK(Diag()->Magic == MTK_SENSORS_DIAG_MAGIC && Diag()->Version == 1 && Diag()->Bytes == MTK_SENSORS_DIAG_BYTES);
-    CHECK(Diag()->Stage == MtkSnsStageSensors && Diag()->FailedStage == 0 && Diag()->ListCount == 20);
+    CHECK(Diag()->Stage == MtkSnsStageSensors && Diag()->FailedStage == 0 && Diag()->ListCount == 29);
     CHECK(Diag()->ListMask[0] == ((1U << 1) | (1U << 2) | (1U << 3) | (1U << 4) | (1U << 5) | (1U << 8) | (1U << 9) | (1U << 10) |
-                                  (1U << 11) | (1U << 14) | (1U << 16) | (1U << 17) | (1U << 18) | (1U << 22) | (1U << 23) | (1U << 15) | (1U << 19) | (1U << 20) | (1U << MtkHubDeviceOrientation)) &&
-          Diag()->ListMask[1] == (1U << 3));
+                                  (1U << 11) | (1U << 14) | (1U << 16) | (1U << 17) | (1U << 18) | (1U << 22) | (1U << 23) | (1U << 15) | (1U << 19) | (1U << 20) | (1U << MtkHubDeviceOrientation) |
+                                  (1U << 6) | (1U << 24) | (1U << 25) | (1U << 29) | (1U << 30)) &&
+          Diag()->ListMask[1] == ((1U << 3) | (1U << 4) | (1U << 23) | (1U << 24) | (1U << 25)));
     CHECK(Diag()->DataPhys == (uint64_t)DATA_PHYS && Diag()->AuxPhys == (uint64_t)AUX_PHYS && Flushes >= 8);
     CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && Scp.LogCount == 5);
 }
@@ -621,6 +630,12 @@ static void PropertyTest(void)
           L->List[1].Value.fltVal == 0.0f && Near(L->List[2].Value.fltVal, 65535.0f));
     CHECK(SnsGetFieldProperties(Object(MtkWinAccelerometer), &PKEY_SensorData_Timestamp, L, &Size) == STATUS_NOT_SUPPORTED);
     CHECK(SnsGetFieldProperties(Object(MtkWinProximity), &PKEY_SensorData_ProximityDetection, L, &Size) == STATUS_NOT_SUPPORTED);
+    CHECK(SnsGetFieldProperties(Object(MtkWinBarometer), &PKEY_SensorData_AtmosphericPressure_Bars, L, &Size) == STATUS_SUCCESS &&
+          L->List[1].Value.fltVal == 0.0f && Near(L->List[2].Value.fltVal, 1.57286f));
+    CHECK(SnsGetFieldProperties(Object(MtkWinHinge), &PKEY_SensorData_HingeAngle, L, &Size) == STATUS_SUCCESS &&
+          L->List[1].Value.fltVal == 0.0f && Near(L->List[2].Value.fltVal, 360.0f));
+    CHECK(SnsGetThresholds(Object(MtkWinHinge), L, &Size) == STATUS_SUCCESS && L->Count == 1 &&
+          SnsKeyEqual(&L->List[0].Key, &PKEY_SensorData_HingeAngle) && Near(L->List[0].Value.fltVal, 10.0f));
     /* Thresholds: defaults, replacement, rejection. */
     CHECK(SnsGetThresholds(Object(MtkWinAmbientLight), L, &Size) == STATUS_SUCCESS && L->Count == 2 &&
           SnsKeyEqual(&L->List[1].Key, &PKEY_SensorData_LightLevel_Lux_Threshold_AbsoluteDifference));
@@ -849,7 +864,7 @@ static void RobustnessTest(void)
     /* An impossible write position resynchronises without reporting. */
     Notify(37);
     Fire();
-    CHECK(DeviceContext.Diag.RingCorrupt == 1 && Reports[Slot(MtkWinAccelerometer)] == Before && !DeviceContext.DataPending);
+    CHECK(DeviceContext.Diag.RingCorrupt == 1 && Reports[Slot(MtkWinAccelerometer)] == Before && !DeviceContext.Events[MtkHubPayloadData].Pending);
     /* A foreign pin and an undecodable item are cleared and counted. */
     Scp.Pending |= 1U << MTK_HUB_PIN_SPEAKER_IN;
     Item(0, MtkHubActionData, 0, Scp.ScpNs, 0, 0, 0);
@@ -1118,7 +1133,25 @@ int TestMain(void)
     NoDeviceOrientationTest();
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
-    for (unsigned Kind = MtkWinEuler; Kind < MtkWinSensorCount; ++Kind) {
+    CHECK(SnsGuidEqual(&CreatedType[Slot(MtkWinBarometer)], &GUID_SensorType_Barometer));
+    CHECK(SnsGuidEqual(&CreatedType[Slot(MtkWinHinge)], &GUID_SensorType_HingeAngle));
+    CHECK(SnsStart(Object(MtkWinBarometer)) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinHinge)) == STATUS_SUCCESS);
+    const LONG Pressure[] = {101325, 0, -1, 157287};
+    const LONG Angles[] = {90, 99, 100, 361};
+    for (unsigned I = 0; I < 4; ++I) {
+        Scp.ScpNs += 1000000000LL;
+        Item(6, MtkHubActionData, 3, Scp.ScpNs, Pressure[I], 0, 0);
+        Item(36, MtkHubActionData, 3, Scp.ScpNs, Angles[I], 0, 0);
+        Notify((LONG)Scp.DataWrite);
+        Fire();
+        CHECK(Reports[Slot(MtkWinBarometer)] == 1 && Near(Value(MtkWinBarometer, 1), 1.01325f));
+        CHECK(Reports[Slot(MtkWinHinge)] == (I < 2 ? 1U : 2U) &&
+              Near(Value(MtkWinHinge, 1), I < 2 ? 90.0f : 100.0f));
+    }
+    CHECK(SnsStop(Object(MtkWinBarometer)) == STATUS_SUCCESS);
+    CHECK(SnsStop(Object(MtkWinHinge)) == STATUS_SUCCESS);
+    for (unsigned Kind = MtkWinEuler; Kind < MtkWinBarometer; ++Kind) {
         SNS_SENSOR *S = &DeviceContext.Sensors[Kind];
         unsigned SlotIndex = Slot(S->Kind);
         CHECK(SnsGuidEqual(&CreatedType[SlotIndex], &GUID_SensorType_Custom));
@@ -1134,6 +1167,105 @@ int TestMain(void)
         }
         CHECK(SnsStop(S->Object) == STATUS_SUCCESS);
     }
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    Fresh();
+    /* A full list is now larger than the 24-report staging queue.
+     * A single notification must drain all items without another IRQ. */
+    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    for (unsigned Kind = 0; Kind < MtkWinSensorCount; Kind++) {
+        SNS_SENSOR *S = &DeviceContext.Sensors[Kind];
+        CHECK(SnsStart(S->Object) == STATUS_SUCCESS);
+        LONG V = (LONG)DeviceContext.List.Gain[S->HubType];
+        if (S->Kind == MtkWinBarometer) V = 100000;
+        if (S->Kind == MtkWinProximity || S->Kind == MtkWinSimpleOrientation) V = 1;
+        Item(S->HubType, MtkHubActionData, 3, Scp.ScpNs, V, 0, 0);
+    }
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(!DeviceContext.Events[MtkHubPayloadData].Pending && DeviceContext.Diag.Reports == MtkWinSensorCount);
+    for (unsigned Kind = 0; Kind < MtkWinSensorCount; Kind++)
+        CHECK(Reports[Slot((MTK_WIN_SENSOR)Kind)] == 1);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    Fresh();
+    /* Extended records use a 76-byte stride. Exercise the wrap, both
+     * notification kinds, a full dispatch queue and independent data IRQs. */
+    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinPickup)) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinBarometer)) == STATUS_SUCCESS);
+    {
+        MTK_HUB_RING *Ring = &DeviceContext.Rings[MtkHubPayloadSuper];
+        CHECK(Ring->ItemBytes == 76U);
+        Ring->Read = Ring->BufferBytes - 76U;
+        for (unsigned I = 0; I < 27; I++) {
+            ULONG Offset = (Ring->Read + 76U * I) % Ring->BufferBytes;
+            UCHAR *Raw = (UCHAR *)AuxMem + MTK_HUB_RING_HEADER + Offset;
+            memset(Raw, 0, 76);
+            Raw[0] = MtkHubPickup;
+            Put(Raw + 4, (ULONG)Scp.ScpNs);
+            Put(Raw + 8, (ULONG)((ULONGLONG)Scp.ScpNs >> 32));
+            Put(Raw + 12, 1);
+            memset(Raw + 36, 0xaa, 40);
+        }
+        LONG Args[5] = { 25 * 76, (LONG)(ULONG)Scp.ScpNs, (LONG)((ULONGLONG)Scp.ScpNs >> 32), 0, 0 };
+        QueueNotify(0, MtkHubNotifySuperFull, Args);
+        Item(6, MtkHubActionData, 3, Scp.ScpNs, 101325, 0, 0);
+        Notify((LONG)Scp.DataWrite);
+        Fire();
+        CHECK(Reports[Slot(MtkWinPickup)] == 26 && Reports[Slot(MtkWinBarometer)] == 1);
+        CHECK(AuxMem[0] == 25U * 76U && DataMem[0] == 36U);
+        Args[0] += 76;
+        QueueNotify(0, MtkHubNotifySuperData, Args);
+        Fire();
+        CHECK(Reports[Slot(MtkWinPickup)] == 27 && Near(Value(MtkWinPickup, 1), 1.0f));
+        CHECK(AuxMem[0] == 26U * 76U && !DeviceContext.Events[MtkHubPayloadSuper].Pending);
+        Args[0] += 1;
+        QueueNotify(0, MtkHubNotifySuperData, Args);
+        Fire();
+        CHECK(DeviceContext.Diag.RingCorrupt == 1 && AuxMem[0] == 0 && DataMem[0] == 36U);
+        CHECK(Reports[Slot(MtkWinPickup)] == 27 && DeviceContext.Diag.OtherDropped == 0);
+    }
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    Fresh();
+    Scp.LegacyList = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == 20 && DeviceContext.Diag.CreatedMask == 0xfffffU);
+    CHECK(Object(MtkWinBarometer) == NULL && Object(MtkWinPickup) == NULL);
+    CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    Scp.LegacyList = FALSE;
+    ReadyAgain();
+    CHECK(SensorCount == 29 && Object(MtkWinPickup) != NULL && Object(MtkWinBarometer) != NULL);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    Fresh();
+    Scp.WrongPrivateNames = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == 26 && Object(MtkWinRgbw) == NULL &&
+          Object(MtkWinGyroTemperature) == NULL && Object(MtkWinSar) == NULL);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    Fresh();
+    Scp.Zts = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinBarometer)) == STATUS_SUCCESS);
+    Item(6, MtkHubActionData, 3, Scp.ScpNs, 120001, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(Reports[Slot(MtkWinBarometer)] == 0);
+    Item(6, MtkHubActionData, 3, Scp.ScpNs, 120000, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(Reports[Slot(MtkWinBarometer)] == 1 && Near(Value(MtkWinBarometer, 1), 1.2f));
+    CHECK(SnsStart(Object(MtkWinSar)) == STATUS_SUCCESS);
+    Scp.WrongPrivateNames = TRUE;
+    ReadyAgain();
+    CHECK(!Scp.Enabled[57] && Scp.Enabled[6]);
+    Item(57, MtkHubActionData, 3, Scp.ScpNs, 1, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(!Reports[Slot(MtkWinSar)]);
+    Scp.WrongPrivateNames = FALSE;
+    ReadyAgain();
+    CHECK(Scp.Enabled[57]);
+    Item(57, MtkHubActionData, 3, Scp.ScpNs, 1, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(Reports[Slot(MtkWinSar)] == 1);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.OnlyUnsupported = TRUE;

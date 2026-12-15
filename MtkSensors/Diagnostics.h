@@ -49,7 +49,7 @@ typedef struct {
     uint32_t AckTimeouts;        /* 0x3C */
     uint32_t Refused;            /* 0x40 negative firmware status */
     uint32_t Notifies;           /* 0x44 */
-    uint32_t DataNotifies;       /* 0x48 DATA and FULL */
+    uint32_t DataNotifies;       /* 0x48 DATA, FULL and both SUPER variants */
     uint32_t Items;              /* 0x4C data-ring items read */
     uint32_t ItemsSkipped;       /* 0x50 undecodable or unknown */
     uint32_t RingCorrupt;        /* 0x54 impossible write position */

@@ -93,6 +93,17 @@ typedef enum {
     MtkHubWakeGesture = 23,
     MtkHubDeviceOrientation = 27,
     MtkHubAccelerometerUncalibrated = 35,
+    /* Shipping T70 Pro SensorListV2 handles. The vendor IDs 55..57
+     * differ from some generic hf_sensor_type.h versions. */
+    MtkHubGlance = 24,
+    MtkHubPickup = 25,
+    MtkHubStationary = 29,
+    MtkHubMotion = 30,
+    MtkHubRgbw = 55,
+    MtkHubGyroTemperature = 56,
+    MtkHubSar = 57,
+    MtkHubBarometer = 6,
+    MtkHubHinge = 36,
 } MTK_HUB_TYPE;
 
 /* Shared-memory payload types for SHARE_MEMORY and their regions. */

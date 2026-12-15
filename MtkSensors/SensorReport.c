@@ -30,6 +30,15 @@ static const MTK_WIN_SENSOR_LIMITS Limits[MtkWinSensorCount] = {
     [MtkWinTilt] = { 1U, 50U, 100U, { 0 } },
     [MtkWinWakeGesture] = { 1U, 50U, 100U, { 0 } },
     [MtkWinRawAccel] = { 3U, 50U, 80U, { 0 } },
+    [MtkWinGlance] = { 1U, 50U, 100U, { 0 } },
+    [MtkWinPickup] = { 1U, 50U, 100U, { 0 } },
+    [MtkWinStationary] = { 1U, 50U, 100U, { 0 } },
+    [MtkWinMotion] = { 1U, 50U, 100U, { 0 } },
+    [MtkWinRgbw] = { 1U, 100U, 1000U, { 0 } },
+    [MtkWinGyroTemperature] = { 5U, 100U, 200U, { 0 } },
+    [MtkWinSar] = { 1U, 50U, 100U, { 0 } },
+    [MtkWinBarometer] = { 100U, 200U, 1000U, { 0 } },
+    [MtkWinHinge] = { 1U, 50U, 1000U, { 10.0f, 0, 0 } },
 };
 
 unsigned MtkWinThresholdCount(MTK_WIN_SENSOR Sensor)
@@ -39,6 +48,7 @@ unsigned MtkWinThresholdCount(MTK_WIN_SENSOR Sensor)
     case MtkWinGravityVector: case MtkWinLinearAccelerometer: return 3;
     case MtkWinAmbientLight: return 2;
     case MtkWinPedometer: case MtkWinOrientation: case MtkWinRelativeOrientation:
+    case MtkWinBarometer: case MtkWinHinge:
     case MtkWinGeomagneticOrientation: return 1;
     default: return 0; /* discrete sensors report changes without thresholds */
     }

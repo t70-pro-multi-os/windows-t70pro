@@ -29,7 +29,10 @@ the device only when that record is complete.
   SensorsCx sensor per listed hub type.
 - Start/stop: `ENABLE` with the report interval (decimated above the
   hub's slowest useful rate) and no batching; `DISABLE`.
-- Interrupt: drains the data ring up to the notified write position,
+- Interrupt: drains both the 36-byte ordinary and 76-byte extended rings
+  to their own notified write positions. The mapped sensor fields consume
+  at most the first six value words of each record. The driver skips the
+  remaining ten extended words when advancing. It then
   converts and filters samples (interval and change sensitivity) and hands
   them to SensorsCx outside the device lock. A READY while running means
   the SCP restarted: memory, time, calibration and enables are restored.
@@ -60,6 +63,16 @@ stock HAL's.
 | Pedometer | 19 |
 | Orientation, RelativeOrientation, GeomagneticOrientation | 11, 15, 20 |
 | SimpleDeviceOrientation (display auto-rotation) | 27 |
+| Barometer (hPa converted to bars) | 6 |
+| HingeAngle (degrees, default threshold 10 degrees) | 36 |
+
+These are conditional capabilities. The stock sensor HAL contains 69
+candidate records, including multiple component variants and an Android
+wake-up step detector alias (218). Its 29 distinct in-range hub types are
+mapped only when the running SCP lists them with nonzero gain. The list
+does not establish whether a particular tablet contains a pressure or
+hinge sensor. The hall cover switch is separate from the hinge sensor.
+
 
 ## Additional SCP reports
 
@@ -75,8 +88,21 @@ SCP frame. This preserves the uncalibrated axes and their bias values.
 | Euler angles | 3 | 3 |
 | Uncalibrated magnetic field, gyroscope, acceleration | 14, 16, 35 | 6 |
 | Significant motion, step detector, tilt, wake gesture | 17, 18, 22, 23 | 1 |
+| Glance, pick-up, stationary detection, motion detection | 24, 25, 29, 30 | 1 |
+| RGBW, gyroscope temperature report, SAR proximity report | 55, 56, 57 | 6 |
 
-Events are available during D0. System wake requires a separate verified
+For vendor types 55 through 57 the driver also checks the reported model
+against the shipping HAL. The public kernel reference assigns other uses
+to those numbers. All six vendor values are preserved with hub scaling.
+No specific interpretation is assumed for the extra words.
+
+The offline platform test Tests/test-stock-sensor-catalog.py accepts a
+vendor lib64 directory and sensorhub.ko. It runs the two pinned ARM64
+libraries with simulated inputs, compares their catalog with the driver
+and checks the diagnostic mask order. No Android services are started.
+
+
+Reports require an acknowledged enable in the current session. Events are available during D0. System wake requires a separate verified
 wake interrupt path. A repeated trigger with the same value is still
 delivered. Enumeration uses up to three list requests, keeps the most
 complete usable reply and fails if no recognized sensor responds. An SCP

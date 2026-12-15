@@ -645,12 +645,14 @@ elif args.test_name=='MtkGnss':
 elif args.test_name=='MtkSensors':
     coverage=['actual UMDF2 SensorsCx device creation, resource validation and mailbox interrupt registration',
               'stock sensorhub bring-up order: READY, ring headers, SHARE_MEMORY, TIMESYNC, LIST and stored CONFIG',
-              'one SensorsCx sensor per listed hub type with enumeration, properties, data fields and field ranges',
+              '29 conditional SensorsCx types, standard barometer and hinge angle, T70 vendor model checks',
+              'legacy 20-type list, additional sensors after SCP restart and stale private reports suppressed',
               'ENABLE/DISABLE payloads, report interval clamping and change sensitivity thresholds',
-              'data ring drain, frame and unit conversion, quaternion mapping, item timestamps and pedometer reset',
+              '36-byte and 76-byte ring drain, wrap and corrupt cursors, 29 simultaneous sensor reports',
+              'frame and unit conversion, quaternion mapping, item timestamps and pedometer reset',
               'D0 exit masking and calibration save, D0 entry re-enable and SCP restart recovery',
               'acknowledgement timeout, retry, stale and refused acknowledgements, busy mailbox and corrupt ring',
-              'aligned 32-bit register access only; SensorsCx is never called with the device lock held',
+              'aligned 32-bit register access and report dispatch outside the device lock',
               'WDF, SensorsCx, registry, clock and the SCP firmware are modelled; no Windows load or hardware access']
 elif args.test_name=='FmRadioApp':
     coverage=['band, raster, step, snap, frequency text and direct entry',

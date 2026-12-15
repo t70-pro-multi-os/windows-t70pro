@@ -47,6 +47,15 @@ typedef enum {
     MtkWinTilt,
     MtkWinWakeGesture,
     MtkWinRawAccel,
+    MtkWinGlance,
+    MtkWinPickup,
+    MtkWinStationary,
+    MtkWinMotion,
+    MtkWinRgbw,
+    MtkWinGyroTemperature,
+    MtkWinSar,
+    MtkWinBarometer,
+    MtkWinHinge,
     MtkWinSensorCount
 } MTK_WIN_SENSOR;
 
