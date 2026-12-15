@@ -502,7 +502,8 @@ VOID PmicWakeRecover(WDFTIMER Timer)
       if (Ack==MaliOk || Ack==MaliInvalid) {
         D->PendingTrip=(MTK_PMIC_BATTERY_TRIP){0};
         D->TripNotified=FALSE;
-        if (Ack==MaliInvalid) D->RetryDispatch=TRUE;
+        /* An acknowledgement can expose a second, already drained trip. */
+        D->RetryDispatch=TRUE;
       }
     }
   }

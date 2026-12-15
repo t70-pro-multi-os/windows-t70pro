@@ -111,14 +111,14 @@ BatteryReleaseTripLocked (MTK_BATTERY_DEVICE *Device, BOOLEAN Closing)
     Device->TripToken = Trip.Event.Token;
   }
   Status = Device->TripToken ? MtkSpmBatteryTripRelease(Device->TripToken) : MaliOk;
-  if (Closing && Status == MaliBusy && Device->TripToken) {
+  for (unsigned Retry = 0; Closing && Status == MaliBusy && Device->TripToken && Retry < 2; ++Retry) {
     MTK_PMIC_BATTERY_TRIP Trip;
-    /* The GPIO interrupt may already be disconnected during teardown.
-     * Retire a captured event from our lease before trying release again. */
-    MALI_RESULT Service = MtkSpmBatteryTripService(&Trip);
-    if (Service == MaliOk && Trip.Event.Token == Device->TripToken && Trip.Event.Generation &&
-        MtkSpmBatteryTripAcknowledge(Trip.Event.Token, Trip.Event.Generation) == MaliOk)
-      Status = MtkSpmBatteryTripRelease(Device->TripToken);
+    /* The GPIO interrupt may already be disconnected. Drain the two BAT1
+     * comparators before dropping the lease. */
+    if (MtkSpmBatteryTripService(&Trip) != MaliOk || Trip.Event.Token != Device->TripToken ||
+        !Trip.Event.Generation || MtkSpmBatteryTripAcknowledge(Trip.Event.Token, Trip.Event.Generation) != MaliOk)
+      break;
+    Status = MtkSpmBatteryTripRelease(Device->TripToken);
   }
   if (Status == MaliOk) {
     Device->TripToken = 0;

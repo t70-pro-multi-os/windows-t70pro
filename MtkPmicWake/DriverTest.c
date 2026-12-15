@@ -71,6 +71,7 @@ static BOOLEAN MalformedNotify;
 static MALI_RESULT ReadResult;
 static BOOLEAN BatterySupported,BatteryAvailable,BatteryEnabled,BatteryIrq;
 static unsigned BatteryReadies,BatteryCloses,BatterySignals,BatteryAcks,BatteryAckBusy;
+static BOOLEAN BatteryFollowUp;
 static uint32_t BatteryGeneration;
 static PDRIVER_NOTIFICATION_CALLBACK_ROUTINE BatteryPnp;
 static PVOID BatteryPnpContext;
@@ -238,18 +239,23 @@ MALI_RESULT MtkSpmBatteryTripService(MTK_PMIC_BATTERY_TRIP *Trip)
     BatteryIrq=FALSE;
     BatteryGeneration=77;
   }
+  ULONG Causes=0;
+  if (BatteryGeneration==77) Causes=MTK_BATTERY_TRIP_LOW;
+  if (BatteryGeneration==78) Causes=MTK_BATTERY_TRIP_HIGH;
   *Trip=(MTK_PMIC_BATTERY_TRIP){.Event={.Token=12,.Generation=BatteryGeneration,
-    .Causes=BatteryGeneration?MTK_BATTERY_TRIP_LOW:0,.Summary=Root}};
+    .Causes=Causes,.Summary=Root}};
   return MaliOk;
 }
 
 MALI_RESULT MtkSpmBatteryTripAcknowledge(uint32_t Token,uint32_t Generation)
 {
-  CHECK(Locked && Token==12 && Generation==77 && BatteryGeneration==Generation &&
-        !BatteryIrq && BatterySignals==1);
+  CHECK(Locked && Token==12 && (Generation==77 || Generation==78) &&
+        BatteryGeneration==Generation && !BatteryIrq &&
+        BatterySignals==(Generation==78?2U:1U));
   ++BatteryAcks;
   if (BatteryAckBusy) { --BatteryAckBusy; return MaliBusy; }
-  BatteryGeneration=0;
+  BatteryGeneration=BatteryFollowUp?78:0;
+  BatteryFollowUp=FALSE;
   return MaliOk;
 }
 
@@ -264,7 +270,7 @@ static NTSTATUS NTAPI EnableBattery(PVOID Context,BOOLEAN Ready)
 
 static NTSTATUS NTAPI SignalBattery(PVOID Context,ULONG Causes)
 {
-  CHECK(Context==(PVOID)BAT && !Locked && BatteryEnabled && Causes==MTK_BATTERY_TRIP_LOW);
+  CHECK(Context==(PVOID)BAT && !Locked && BatteryEnabled && Causes==(BatteryGeneration==78?MTK_BATTERY_TRIP_HIGH:MTK_BATTERY_TRIP_LOW));
   ++BatterySignals;
   return STATUS_SUCCESS;
 }
@@ -620,6 +626,7 @@ static void CheckAlarmWakeAttribution(void)
       CHECK(MarkCalls==BeforeMark+1 && NotifyCalls==BeforeNotify && TimerQueued);
     }
     RunTimer();
+    if (Cases[I].RootAtWake&PMIC_BM_PENDING) RunTimer();
     CHECK(MarkCalls==BeforeMark+!!Cases[I].ExpectedMark+Cases[I].BusyOnce);
     if (Cases[I].ExpectedMark) CHECK(LastMarked==Cases[I].ExpectedMark);
     CHECK(NotifyCalls==BeforeNotify+!!ExpectedAlarm && !Device.PendingAlarm && !TimerQueued);
@@ -765,12 +772,19 @@ int TestMain(void)
   Keys=5;
   BatteryIrq=TRUE;
   BatteryAckBusy=1;
+  BatteryFollowUp=TRUE;
   unsigned BeforeKeys=KeyCalls;
   CHECK(RunIsr() && KeyCalls==BeforeKeys+1 && !Root && !BatteryIrq && !BatterySignals && !MaskHeld);
   RunTimer();
   CHECK(BatterySignals==1 && BatteryAcks==1 && BatteryGeneration==77 && TimerQueued);
   RunTimer();
-  CHECK(BatterySignals==1 && BatteryAcks==2 && !BatteryGeneration && !TimerQueued);
+  CHECK(BatterySignals==1 && BatteryAcks==2 && BatteryGeneration==78 && TimerQueued);
+  /* The firmware has drained the second IRQ; only the deferred read sees it. */
+  CHECK(!Root && !BatteryIrq);
+  RunTimer();
+  CHECK(BatterySignals==2 && BatteryAcks==3 && !BatteryGeneration && TimerQueued);
+  RunTimer();
+  CHECK(BatterySignals==2 && BatteryAcks==3 && !TimerQueued);
 
   CheckAlarmWakeAttribution();
 
