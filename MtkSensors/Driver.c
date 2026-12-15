@@ -1057,8 +1057,22 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D)
     }
     D->ReadySeen = FALSE;
     Start = GetTickCount64();
-    Status = SnsNotify(D, MtkHubNotifyReady);
-    if (NT_SUCCESS(Status) && !SnsWaitFlag(D, &D->ReadySeen, SNS_READY_MS)) Status = STATUS_DEVICE_NOT_READY;
+    /* One lost host notification used to strand the whole device. Keep
+     * the original five-second deadline across all sends. A busy outbound
+     * mailbox can still have a delayed reply on the inbound pin. */
+    Status = STATUS_DEVICE_NOT_READY;
+    for (unsigned Attempt = 0; Attempt < 3; ++Attempt) {
+        const ULONG Until = Attempt == 0 ? 500U : Attempt == 1 ? 1500U : SNS_READY_MS;
+        if (GetTickCount64() - Start >= SNS_READY_MS) break;
+        Status = SnsNotify(D, MtkHubNotifyReady);
+        if (!NT_SUCCESS(Status) && Status != STATUS_DEVICE_BUSY) break;
+        ULONGLONG Elapsed = GetTickCount64() - Start;
+        if (Elapsed < Until && SnsWaitFlag(D, &D->ReadySeen, Until - (ULONG)Elapsed)) {
+            Status = STATUS_SUCCESS;
+            break;
+        }
+        if (NT_SUCCESS(Status)) Status = STATUS_DEVICE_NOT_READY;
+    }
     D->Diag.ReadyWaitMs = (uint32_t)(GetTickCount64() - Start);
     SnsStage(D, MtkSnsStageReady, Status);
     if (!NT_SUCCESS(Status)) return Status;

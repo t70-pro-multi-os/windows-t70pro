@@ -131,7 +131,7 @@ static struct {
     UCHAR Ack[4][MTK_HUB_ACK_BYTES];
     unsigned AckCount;
     BOOLEAN Zts, LegacyList, WrongPrivateNames, OnlyUnsupported, PartialFirst, NoReady, EmptyList, StaleOnce, NoDeviceOrientation;
-    unsigned DropAcks;
+    unsigned DropReady, DropAcks;
     unsigned Flood;          /* unusable acknowledgements still to send, one per ms */
     int RefuseCommand, RefuseType; /* RefuseType -1: any hub type */
     signed char RefuseStatus;
@@ -311,7 +311,7 @@ static void Doorbell(ULONG Bits)
         UCHAR F[MTK_HUB_NOTIFY_BYTES];
         for (unsigned W = 0; W < 7; ++W) Put(F + W * 4, MboxMem[MTK_HUB_PIN_NOTIFY_OUT * 2 + W]);
         CHECK(F[4] == MtkHubCrc8(F, 4) && F[1] == 0);
-        if (F[2] == MtkHubNotifyReady) { Scp.Readies++; if (!Scp.NoReady) QueueNotify(0, MtkHubNotifyReady, NULL); }
+        if (F[2] == MtkHubNotifyReady) { Scp.Readies++; if (!Scp.NoReady && Scp.Readies > Scp.DropReady) QueueNotify(0, MtkHubNotifyReady, NULL); }
         else if (F[2] == MtkHubNotifyList) AnswerList();
         else CHECK(0);
     }
@@ -938,11 +938,27 @@ static void RobustnessTest(void)
 static void FailureTest(void)
 {
     ULONGLONG Start;
+    /* Lost requests are retried without extending the total deadline. */
+    for (unsigned Lost = 1; Lost <= 2; ++Lost) {
+        Fresh();
+        Scp.DropReady = Lost;
+        Start = Tick;
+        CHECK(Prepare() == STATUS_SUCCESS && Scp.Readies == Lost + 1 && SensorCount == MtkWinSensorCount);
+        CHECK(Tick - Start >= (Lost == 1 ? 500U : 1500U) && Tick - Start < 5000);
+        CHECK(Scp.Shares == 2 && !Diag()->FailedStage);
+        CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    }
+    Fresh();
+    Scp.Busy = 1U << MTK_HUB_PIN_NOTIFY_OUT;
+    Start = Tick;
+    CHECK(Prepare() == STATUS_DEVICE_BUSY && !Scp.Readies && !Scp.Controls && Unmaps == 4);
+    CHECK(Tick - Start >= 5000 && Tick - Start < 5100);
     /* No READY: 5 s bound, recorded, mappings released. */
     Fresh();
     Scp.NoReady = TRUE;
     Start = Tick;
     CHECK(Prepare() == STATUS_DEVICE_NOT_READY && Tick - Start >= 5000 && Tick - Start < 5100);
+    CHECK(Scp.Readies == 3);
     CHECK(Diag()->FailedStage == MtkSnsStageReady && Diag()->FailedStatus == STATUS_DEVICE_NOT_READY && Diag()->ReadyWaitMs >= 5000);
     CHECK(Unmaps == 4 && SensorCount == 0 && Scp.Controls == 0 && !DeviceContext.HubUp);
     /* Firmware refuses SHARE_MEMORY. */

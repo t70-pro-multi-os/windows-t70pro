@@ -24,7 +24,8 @@ the device only when that record is complete.
 
 ## Operation
 
-- Prepare: READY handshake, ring headers, `SHARE_MEMORY` (two frames, as
+- Prepare: READY handshake (up to three sends within one five-second
+  window, without resetting the shared SCP), ring headers, `SHARE_MEMORY` (two frames, as
   stock), `TIMESYNC`, sensor list, stored calibration (`CONFIG`), then one
   SensorsCx sensor per listed hub type.
 - Start/stop: `ENABLE` with the report interval (decimated above the
