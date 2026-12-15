@@ -57,12 +57,15 @@ static MTK_CONN_BOOTSTRAP Hardware = {.Adie = 0x6635U};
 static UCHAR GpsMemory[MTK_CONN_EMI_SIZE];
 static BOOLEAN FailPrep;
 static ULONG LnaCalls;
+static ULONG SuspendCalls;
+static BOOLEAN FailSuspend;
 
 NTSTATUS MtkConnPrepareRadioFunction(MTK_CONN_BOOTSTRAP *Given, ULONG Function)
 {
     assert(Lock && Given == &Hardware && !(Given->RadioUsers & (1U << Function)));
     if (FailPrep) return STATUS_IO_DEVICE_ERROR;
     Given->RadioUsers |= 1U << Function;
+    Given->RadioSuspended &= ~(1U << Function);
     return STATUS_SUCCESS;
 }
 
@@ -70,6 +73,19 @@ NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Given, ULONG Function)
 {
     assert(Lock && Given == &Hardware && (Given->RadioUsers & (1U << Function)));
     Given->RadioUsers &= ~(1U << Function);
+    Given->RadioSuspended &= ~(1U << Function);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MtkConnSuspendRadioFunction(MTK_CONN_BOOTSTRAP *Given, ULONG Function, BOOLEAN Suspend)
+{
+    assert(Lock && Given == &Hardware &&
+           (Function == MTK_RADIO_FUNCTION_GPS || Function == MTK_RADIO_FUNCTION_GPS_L5) &&
+           (Given->RadioUsers & (1U << Function)));
+    ++SuspendCalls;
+    if (FailSuspend) return STATUS_IO_DEVICE_ERROR;
+    if (Suspend) Given->RadioSuspended |= 1U << Function;
+    else Given->RadioSuspended &= ~(1U << Function);
     return STATUS_SUCCESS;
 }
 
@@ -320,6 +336,31 @@ int main(void)
     ++EmiRead.Length;
     Io(&Req, &Owner, IOCTL_MTK_RADIO_EMI_READ, &EmiRead, sizeof(EmiRead), 2);
     Complete(&Req, STATUS_INVALID_PARAMETER, 0);
+    MTK_RADIO_SUSPEND_PARAM Suspend = {Session.Handle, 1, 0};
+    Io(&Req, &Other, IOCTL_MTK_RADIO_SET_SUSPEND, &Suspend, sizeof(Suspend), 0);
+    Complete(&Req, STATUS_INVALID_HANDLE, 0);
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_SET_SUSPEND, &Suspend, sizeof(Suspend) - 1, 0);
+    Complete(&Req, STATUS_INVALID_PARAMETER, 0);
+    Suspend.Suspend = 2;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_SET_SUSPEND, &Suspend, sizeof(Suspend), 0);
+    Complete(&Req, STATUS_INVALID_PARAMETER, 0);
+    Suspend.Suspend = 1;
+    Suspend.Reserved = 1;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_SET_SUSPEND, &Suspend, sizeof(Suspend), 0);
+    Complete(&Req, STATUS_INVALID_PARAMETER, 0);
+    Suspend.Reserved = 0;
+    FailSuspend = TRUE;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_SET_SUSPEND, &Suspend, sizeof(Suspend), 0);
+    Complete(&Req, STATUS_IO_DEVICE_ERROR, 0);
+    assert(!Hardware.RadioSuspended);
+    FailSuspend = FALSE;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_SET_SUSPEND, &Suspend, sizeof(Suspend), 0);
+    Complete(&Req, STATUS_SUCCESS, 0);
+    assert(Hardware.RadioSuspended == 1U << MTK_RADIO_FUNCTION_GPS);
+    Suspend.Suspend = 0;
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_SET_SUSPEND, &Suspend, sizeof(Suspend), 0);
+    Complete(&Req, STATUS_SUCCESS, 0);
+    assert(!Hardware.RadioSuspended && SuspendCalls == 3);
     Io(&Req, &Owner, IOCTL_MTK_RADIO_CLOSE, &Session.Handle, sizeof(Session.Handle), 0);
     Complete(&Req, STATUS_SUCCESS, 0);
     Wrong.Function = MTK_RADIO_FUNCTION_GPS_L5;
@@ -330,8 +371,12 @@ int main(void)
     Io(&Req, &Owner, IOCTL_MTK_RADIO_SET_LNA, &Lna, sizeof(Lna), 0);
     Complete(&Req, STATUS_SUCCESS, 0);
     assert(LnaCalls == 1);
+    Suspend = (MTK_RADIO_SUSPEND_PARAM){Session.Handle, 1, 0};
+    Io(&Req, &Owner, IOCTL_MTK_RADIO_SET_SUSPEND, &Suspend, sizeof(Suspend), 0);
+    Complete(&Req, STATUS_SUCCESS, 0);
+    assert(Hardware.RadioSuspended == 1U << MTK_RADIO_FUNCTION_GPS_L5 && SuspendCalls == 4);
     RadioFileCleanup(&Owner);
-    assert(!Hardware.RadioUsers);
+    assert(!Hardware.RadioUsers && !Hardware.RadioSuspended);
     RadioPdoCleanup(&Child);
     assert(!Pdos.Children[0]);
     RadioServiceIo(&Work);

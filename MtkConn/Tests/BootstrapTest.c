@@ -34,7 +34,7 @@ static BOOLEAN FailBtifEnable, FailBtifRestore, RestoreAfterPowerOff;
 static BOOLEAN FailScoMaskWriteOnce, FailScoRestoreOnce;
 static BOOLEAN DeadIsland;
 static BOOLEAN Vcn28Available, FailLnaSet;
-static ULONG LnaRefs, ActiveLna;
+static ULONG LnaRefs, ActiveLna, ActiveLnaOn;
 static unsigned Vcn28Writes;
 static ULONGLONG Now100ns;
 
@@ -911,7 +911,10 @@ static NTSTATUS NTAPI LnaSet(PVOID Context, ULONGLONG Token, MTK_GPS_LNA_STATE S
 {
     CHECK(Context == &LnaRefs && LnaRefs == 1 && (Token == 25 || Token == 26) &&
           (ActiveLna & (1U << Token)) && (State == MtkGpsLnaOn || State == MtkGpsLnaOff));
-    return FailLnaSet ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+    if (FailLnaSet) return STATUS_IO_DEVICE_ERROR;
+    if (State == MtkGpsLnaOn) ActiveLnaOn |= 1U << Token;
+    else ActiveLnaOn &= ~(1U << Token);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI LnaRelease(PVOID Context, ULONGLONG Token)
@@ -919,6 +922,7 @@ static NTSTATUS NTAPI LnaRelease(PVOID Context, ULONGLONG Token)
     CHECK(Context == &LnaRefs && LnaRefs == 1 && (Token == 25 || Token == 26) &&
           (ActiveLna & (1U << Token)));
     ActiveLna &= ~(1U << Token);
+    ActiveLnaOn &= ~(1U << Token);
     return STATUS_SUCCESS;
 }
 
@@ -946,10 +950,40 @@ static void TestRadioHardware(const MTK_CONN_ROM_SET Images[2])
         CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_GPS) == STATUS_SUCCESS &&
               ActiveLna == 1U << 25);
         CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_GPS_L5) == STATUS_SUCCESS &&
-              ActiveLna == ((1U << 25) | (1U << 26)));
+              ActiveLna == ((1U << 25) | (1U << 26)) && ActiveLnaOn == ActiveLna);
         CHECK(Device.Vcn28.Users == (MTK_VCN28_FM | MTK_VCN28_GPS));
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_FM, TRUE) == STATUS_INVALID_PARAMETER);
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS, TRUE) == STATUS_SUCCESS &&
+              Device.RadioSuspended == Gps && ActiveLnaOn == 1U << 26 &&
+              Device.Vcn28.Users == (MTK_VCN28_FM | MTK_VCN28_GPS));
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS_L5, TRUE) == STATUS_SUCCESS &&
+              Device.RadioSuspended == (Gps | L5) && !ActiveLnaOn &&
+              Device.Vcn28.Users == MTK_VCN28_FM);
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS_L5, TRUE) == STATUS_SUCCESS &&
+              Device.Vcn28.Users == MTK_VCN28_FM);
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS, FALSE) == STATUS_SUCCESS &&
+              Device.RadioSuspended == L5 && ActiveLnaOn == 1U << 25 &&
+              Device.Vcn28.Users == (MTK_VCN28_FM | MTK_VCN28_GPS));
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS_L5, FALSE) == STATUS_SUCCESS &&
+              !Device.RadioSuspended && ActiveLnaOn == ActiveLna);
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS_L5, TRUE) == STATUS_SUCCESS &&
+              Device.RadioSuspended == L5);
         CHECK(MtkConnReleaseRadioFunction(&Device, MTK_CONN_RADIO_GPS) == STATUS_SUCCESS &&
-              ActiveLna == 1U << 26 && Device.Vcn28.Users == (MTK_VCN28_FM | MTK_VCN28_GPS));
+              Device.Vcn28.Users == MTK_VCN28_FM && Device.RadioSuspended == L5);
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS_L5, FALSE) == STATUS_SUCCESS &&
+              Device.Vcn28.Users == (MTK_VCN28_FM | MTK_VCN28_GPS) && !Device.RadioSuspended);
+        CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_GPS) == STATUS_SUCCESS &&
+              ActiveLnaOn == ActiveLna);
+        FailLnaSet = TRUE;
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS, TRUE) == STATUS_IO_DEVICE_ERROR &&
+              !Device.RadioSuspended && ActiveLnaOn == ActiveLna &&
+              Device.Vcn28.Users == (MTK_VCN28_FM | MTK_VCN28_GPS));
+        FailLnaSet = FALSE;
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS, TRUE) == STATUS_SUCCESS &&
+              Device.RadioSuspended == Gps && ActiveLnaOn == 1U << 26);
+        CHECK(MtkConnReleaseRadioFunction(&Device, MTK_CONN_RADIO_GPS) == STATUS_SUCCESS &&
+              ActiveLna == 1U << 26 && ActiveLnaOn == ActiveLna && !Device.RadioSuspended &&
+              Device.Vcn28.Users == (MTK_VCN28_FM | MTK_VCN28_GPS));
         CHECK(MtkConnSetGpsLna(&Device, MTK_CONN_RADIO_GPS_L5, FALSE) == STATUS_SUCCESS);
         FailLnaSet = TRUE;
         CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_GPS) == STATUS_IO_DEVICE_ERROR &&
@@ -957,7 +991,10 @@ static void TestRadioHardware(const MTK_CONN_ROM_SET Images[2])
         FailLnaSet = FALSE;
         CHECK(MtkConnReleaseRadioFunction(&Device, MTK_CONN_RADIO_FM) == STATUS_SUCCESS &&
               Device.Vcn28.Users == MTK_VCN28_GPS);
-        CHECK(MtkConnStop(&Device) == STATUS_SUCCESS && !LnaRefs && !ActiveLna && !Device.RadioUsers);
+        CHECK(MtkConnSuspendRadioFunction(&Device, MTK_CONN_RADIO_GPS_L5, TRUE) == STATUS_SUCCESS &&
+              Device.RadioSuspended == L5 && !Device.Vcn28.Users);
+        CHECK(MtkConnStop(&Device) == STATUS_SUCCESS && !LnaRefs && !ActiveLna &&
+              !ActiveLnaOn && !Device.RadioUsers && !Device.RadioSuspended);
         CHECK(PMIC(&Board, MTK_VCN28_OP_ENABLE) == 0x100 && PMIC(&Board, MTK_VCN28_OP_CONFIG) == 0x203);
         CHECK(PMIC(&Board, MTK_VCN28_ENABLE) == (Variant ? 0x102 : 0x103));
         CHECK(Variant ? Vcn28Writes == 0 : Vcn28Writes >= 5);

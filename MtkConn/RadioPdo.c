@@ -275,6 +275,7 @@ VOID RadioIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutBytes, size_t InBy
     MTK_RADIO_OPEN_PARAM Open = {0};
     MTK_RADIO_WRITE_HEADER Write = {0};
     MTK_RADIO_LNA_PARAM Lna = {0};
+    MTK_RADIO_SUSPEND_PARAM SuspendParam = {0};
     MTK_RADIO_EMI_READ_PARAM Emi = {0};
     PVOID In, Out = NULL;
     ULONG Timeout = 0;
@@ -307,6 +308,15 @@ VOID RadioIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutBytes, size_t InBy
         RtlCopyMemory(&Lna, In, sizeof(Lna));
         if (Lna.Reserved || Lna.On > 1 || Lna.Handle.Function != MTK_RADIO_FUNCTION_GPS_L5) goto Complete;
         RtlCopyMemory(&Handle, &Lna.Handle, sizeof(Handle));
+    } else if (Code == IOCTL_MTK_RADIO_SET_SUSPEND) {
+        if (InBytes != sizeof(SuspendParam) || OutBytes ||
+            WdfRequestRetrieveInputBuffer(Request, sizeof(SuspendParam), &In, NULL) != STATUS_SUCCESS)
+            goto Complete;
+        RtlCopyMemory(&SuspendParam, In, sizeof(SuspendParam));
+        if (SuspendParam.Reserved || SuspendParam.Suspend > 1 ||
+            (SuspendParam.Handle.Function != MTK_RADIO_FUNCTION_GPS &&
+             SuspendParam.Handle.Function != MTK_RADIO_FUNCTION_GPS_L5)) goto Complete;
+        RtlCopyMemory(&Handle, &SuspendParam.Handle, sizeof(Handle));
     } else if (Code == IOCTL_MTK_RADIO_EMI_READ) {
         if (InBytes != sizeof(Emi) ||
             WdfRequestRetrieveInputBuffer(Request, sizeof(Emi), &In, NULL) != STATUS_SUCCESS)
@@ -350,9 +360,13 @@ VOID RadioIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutBytes, size_t InBy
                 return;
             }
         }
-    } else if (Code == IOCTL_MTK_RADIO_SET_LNA || Code == IOCTL_MTK_RADIO_EMI_READ) {
+    } else if (Code == IOCTL_MTK_RADIO_SET_LNA || Code == IOCTL_MTK_RADIO_SET_SUSPEND ||
+               Code == IOCTL_MTK_RADIO_EMI_READ) {
         Status = RadioStatus(MtkRadioSessionStatus(Pdos->Channels, File, &Handle));
-        if (Status == STATUS_SUCCESS && Code == IOCTL_MTK_RADIO_SET_LNA) {
+        if (Status == STATUS_SUCCESS && Code == IOCTL_MTK_RADIO_SET_SUSPEND) {
+            Status = MtkConnSuspendRadioFunction(Pdos->Hardware, Handle.Function,
+                                                 SuspendParam.Suspend != 0);
+        } else if (Status == STATUS_SUCCESS && Code == IOCTL_MTK_RADIO_SET_LNA) {
             Status = MtkConnSetGpsLna(Pdos->Hardware, Handle.Function, Lna.On != 0);
         } else if (Status == STATUS_SUCCESS) {
             if (!Pdos->Hardware->GpsEmiProtected || !Pdos->Hardware->Emi) {

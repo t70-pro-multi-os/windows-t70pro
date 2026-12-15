@@ -472,6 +472,37 @@ NTSTATUS MtkConnSetGpsLna(MTK_CONN_BOOTSTRAP *Owner, ULONG Function, BOOLEAN On)
                                          On ? MtkGpsLnaOn : MtkGpsLnaOff));
 }
 
+NTSTATUS MtkConnSuspendRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function, BOOLEAN Suspend)
+{
+    if (Function != MTK_CONN_RADIO_GPS && Function != MTK_CONN_RADIO_GPS_L5)
+        return STATUS_INVALID_PARAMETER;
+    const ULONG Bit = 1UL << Function;
+    if (!(Owner->RadioUsers & Bit)) return STATUS_DEVICE_NOT_READY;
+    if (Owner->Vcn28.Faulted) return STATUS_IO_DEVICE_ERROR;
+    if (Suspend) {
+        /* Keep the session and WMT function running. Stock GPS suspend only
+         * moves the host LNA and its shared VCN28 vote. */
+        if (!(Owner->RadioSuspended & Bit)) {
+            NTSTATUS Status = MtkConnSetGpsLna(Owner, Function, FALSE);
+            if (Status != STATUS_SUCCESS) return Status;
+            Owner->RadioSuspended |= Bit;
+        }
+        const ULONG OtherActive = Owner->RadioUsers & GpsFunctions &
+                                  ~Owner->RadioSuspended;
+        if (!OtherActive && (Owner->Vcn28.Users & MTK_VCN28_GPS) &&
+            MtkVcn28Set(&Owner->Vcn28, MTK_VCN28_GPS, 0) != MtkVcn28Ok)
+            return STATUS_IO_DEVICE_ERROR;
+        return STATUS_SUCCESS;
+    }
+    if (!(Owner->RadioSuspended & Bit)) return STATUS_SUCCESS;
+    if (!(Owner->Vcn28.Users & MTK_VCN28_GPS) &&
+        MtkVcn28Set(&Owner->Vcn28, MTK_VCN28_GPS, 1) != MtkVcn28Ok)
+        return STATUS_IO_DEVICE_ERROR;
+    NTSTATUS Status = MtkConnSetGpsLna(Owner, Function, TRUE);
+    if (Status == STATUS_SUCCESS) Owner->RadioSuspended &= ~Bit;
+    return Status;
+}
+
 NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function)
 {
     if (Function != MTK_CONN_RADIO_FM && Function != MTK_CONN_RADIO_GPS &&
@@ -487,11 +518,13 @@ NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function)
         }
     }
     const ULONG Rail = (Bit & GpsFunctions) ? MTK_VCN28_GPS : MTK_VCN28_FM;
-    const BOOLEAN Last = Rail == MTK_VCN28_FM || !(Owner->RadioUsers & GpsFunctions & ~Bit);
+    const BOOLEAN Last = Rail == MTK_VCN28_FM ||
+                         !(Owner->RadioUsers & GpsFunctions & ~Owner->RadioSuspended & ~Bit);
     if (Last && (Owner->Vcn28.Users & Rail) &&
         MtkVcn28Set(&Owner->Vcn28, Rail, 0) != MtkVcn28Ok)
         return STATUS_IO_DEVICE_ERROR;
     Owner->RadioUsers &= ~Bit;
+    Owner->RadioSuspended &= ~Bit;
     return STATUS_SUCCESS;
 }
 
@@ -502,6 +535,7 @@ NTSTATUS MtkConnPrepareRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function)
     const ULONG Bit = 1UL << Function;
     if (Owner->RadioUsers & Bit) return STATUS_DEVICE_BUSY;
     Owner->RadioUsers |= Bit;
+    Owner->RadioSuspended &= ~Bit;
 
     const BOOLEAN Gps = (Bit & GpsFunctions) != 0;
     NTSTATUS Status = STATUS_IO_DEVICE_ERROR;
@@ -529,6 +563,7 @@ static NTSTATUS StopRadioHardware(MTK_CONN_BOOTSTRAP *Owner)
         NTSTATUS Status = MtkConnReleaseRadioFunction(Owner, Functions[Index]);
         if (Status != STATUS_SUCCESS) return Status;
     }
+    Owner->RadioSuspended = 0;
     if (Owner->GpsLna.Header.InterfaceDereference)
         Owner->GpsLna.Header.InterfaceDereference(Owner->GpsLna.Header.Context);
     RtlZeroMemory(&Owner->GpsLna, sizeof(Owner->GpsLna));

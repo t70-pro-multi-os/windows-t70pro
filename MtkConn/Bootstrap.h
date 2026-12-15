@@ -66,7 +66,7 @@ typedef struct {
     MTK_GPS_LNA_INTERFACE GpsLna;
     ULONGLONG GpsLnaTokens[2];
     MTK_VCN28 Vcn28;
-    ULONG RadioAvailable, RadioUsers;
+    ULONG RadioAvailable, RadioUsers, RadioSuspended;
     BOOLEAN GpsEmiProtected;
     ULONGLONG PowerToken;
     ULONGLONG PinsToken;
@@ -138,6 +138,7 @@ VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTER
 NTSTATUS MtkConnPrepareRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function);
 NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function);
 NTSTATUS MtkConnSetGpsLna(MTK_CONN_BOOTSTRAP *Owner, ULONG Function, BOOLEAN On);
+NTSTATUS MtkConnSuspendRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function, BOOLEAN Suspend);
 
 /* Clock operations are serialized with the sole client's access and Stop. */
 _IRQL_requires_(PASSIVE_LEVEL)
