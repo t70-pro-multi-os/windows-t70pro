@@ -6,12 +6,24 @@
 #include <string.h>
 
 static MBIM_CORE Core;
-static struct { unsigned Writes, Urcs, Completions; AT_RESULT Result; } Port;
+static struct {
+  unsigned Writes, Urcs, Completions, LinkDown;
+  AT_RESULT Result;
+  char LastAt[128];
+} Port;
 
 static bool Write(void *Context, const uint8_t *Data, size_t Bytes) {
-  assert(Context == &Port && Bytes > 1 && Data[Bytes - 1] == '\r');
+  assert(Context == &Port && Bytes > 1 && Bytes < sizeof(Port.LastAt) && Data[Bytes - 1] == '\r');
+  memcpy(Port.LastAt, Data, Bytes - 1);
+  Port.LastAt[Bytes - 1] = 0;
   ++Port.Writes;
   return true;
+}
+
+static void Session(void *Context, uint32_t Id, bool Up, const MBIM_CORE_IP_INFO *Ip) {
+  (void)Ip;
+  assert(Context == &Port && Id == 0 && !Up);
+  ++Port.LinkDown;
 }
 
 static void Urc(void *Context, const char *Line, size_t Length, const char *Pdu, size_t PduBytes) {
@@ -106,9 +118,71 @@ static void CheckFragments(void) {
   assert(Index == Total && Offset == Full);
 }
 
+static void CheckPacketDetach(void) {
+  static const uint8_t Service[] = MBIM_UUID_BASIC_CONNECT_BYTES;
+  const MBIM_CORE_IO Io = {.Context = &Port, .AtWrite = Write, .DataSessionChanged = Session};
+  uint8_t Request[MBIM_COMMAND_MSG_HEADER_SIZE + 4] = {0};
+  uint8_t Reply[256];
+  size_t Bytes;
+  bool More;
+
+  memset(&Port, 0, sizeof(Port));
+  MbimCoreInitialize(&Core, NULL, &Io);
+  Core.Opened = Core.InitDone = Core.SwRadioOn = true;
+  Core.ModemState = MbimModemReady;
+  Core.AttachState = 1;
+  Core.Sessions[0].State = MBIM_ACTIVATION_STATE_ACTIVATED;
+  Core.Sessions[0].Ip.V4.Present = true;
+
+  Put32(Request, MBIM_COMMAND_MSG);
+  Put32(Request + 4, sizeof(Request));
+  Put32(Request + 8, 3);
+  Put32(Request + 12, 1);
+  memcpy(Request + 20, Service, sizeof(Service));
+  Put32(Request + 36, MBIM_CID_PACKET_SERVICE);
+  Put32(Request + 40, MBIM_COMMAND_TYPE_SET);
+  Put32(Request + 44, 4);
+  Put32(Request + MBIM_COMMAND_MSG_HEADER_SIZE, MBIM_PACKET_SERVICE_ACTION_DETACH);
+  assert(MbimCoreSubmitFragment(&Core, Request, sizeof(Request), 10) == MbimCoreOk);
+  assert(strcmp(Port.LastAt, "AT+CGATT=0") == 0);
+  MbimCoreAtReceive(&Core, "OK\r\n", 4, 11);
+  assert(Core.AttachState == 0 && Core.Sessions[0].State == MBIM_ACTIVATION_STATE_DEACTIVATED);
+  assert(!Core.Sessions[0].Ip.V4.Present && Port.LinkDown == 1);
+
+  const char Query[] = "+CGATT: 0\r\nOK\r\n";
+  MbimCoreAtReceive(&Core, Query, sizeof(Query) - 1, 12);
+  MbimCoreAtReceive(&Core, "OK\r\n", 4, 13);
+  MbimCoreAtReceive(&Core, "OK\r\n", 4, 14);
+  bool Done = false;
+  for (unsigned Index = 0; Index < 4; ++Index) {
+    assert(MbimCoreFetchResponse(&Core, Reply, sizeof(Reply), &Bytes, &More) == MbimCoreOk);
+    if (Get32(Reply) == MBIM_COMMAND_DONE) {
+      assert(Get32(Reply + 40) == MBIM_STATUS_SUCCESS);
+      Done = true;
+      break;
+    }
+  }
+  assert(Done);
+
+  uint8_t Connect[MBIM_COMMAND_MSG_HEADER_SIZE + MBIM_SET_CONNECT_FIXED_SIZE] = {0};
+  Put32(Connect, MBIM_COMMAND_MSG);
+  Put32(Connect + 4, sizeof(Connect));
+  Put32(Connect + 8, 4);
+  Put32(Connect + 12, 1);
+  memcpy(Connect + 20, Service, sizeof(Service));
+  Put32(Connect + 36, MBIM_CID_CONNECT);
+  Put32(Connect + 40, MBIM_COMMAND_TYPE_SET);
+  Put32(Connect + 44, MBIM_SET_CONNECT_FIXED_SIZE);
+  Put32(Connect + MBIM_COMMAND_MSG_HEADER_SIZE + 4, MBIM_ACTIVATION_COMMAND_ACTIVATE);
+  unsigned Before = Port.Writes;
+  assert(MbimCoreSubmitFragment(&Core, Connect, sizeof(Connect), 15) == MbimCoreOk);
+  assert(Core.Sessions[0].State == MBIM_ACTIVATION_STATE_ACTIVATING && Port.Writes > Before);
+}
+
 int main(void) {
   CheckAt();
   CheckFragments();
+  CheckPacketDetach();
   puts("MBIM: AT transport context, asynchronous call end and lossless multi-buffer responses passed");
   return 0;
 }

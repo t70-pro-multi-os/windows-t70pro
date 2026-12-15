@@ -75,6 +75,8 @@ typedef struct {
     uint16_t BeaconInterval, Capability;
     uint16_t IeBytes;
     uint8_t Ies[STATION_MAX_IES];
+    bool HavePmkid;
+    uint8_t Pmkid[16];
 } STATION_CANDIDATE;
 
 typedef struct {
@@ -113,6 +115,8 @@ typedef struct {
     bool CancelConnect;
     bool TryNextCandidate;
     bool RequestSae;
+    bool PmkidAttempt;
+    bool HavePreviousBssid;
     uint32_t BssBatchCount;
     uint32_t BssBatchBytes;
     uint8_t BssBatch[STATION_BSS_BATCH_BYTES];
@@ -129,6 +133,7 @@ typedef struct {
     uint16_t AssocIeBytes;
     uint8_t AssocIes[STATION_MAX_IES];
     uint8_t Bssid[MTK_WLAN_ETH_ALEN];       /* attempt or association */
+    uint8_t PreviousBssid[MTK_WLAN_ETH_ALEN];
     MTK_WLAN_CHANNEL Channel;
     bool Secured;                   /* cipher in use: unprotected data is dropped */
     bool PortOpen;

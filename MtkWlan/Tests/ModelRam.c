@@ -127,9 +127,10 @@ static void TransmitManagement(CONN_MODEL *Model, const uint8_t *Frame, uint32_t
         break;
     }
     case 0x00:
+    case 0x20:
         ++Model->AssocFrames;
         if (!Model->ApSilent) {
-            ApFrame(Model, Response, 0x10);
+            ApFrame(Model, Response, Frame[0] == 0x20 ? 0x30 : 0x10);
             ModelPut16(Response + 24, 0x421);
             ModelPut16(Response + 26, Model->AssocStatus);
             ModelPut16(Response + 28, 0xc002);

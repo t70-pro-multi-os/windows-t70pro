@@ -7,6 +7,7 @@
 
 typedef struct {
     unsigned Bss, Scans, Joins, Left, Rx, Tx, Faults, Sae;
+    bool PmkidSeen, ExpectPmkid;
     uint8_t Ies[256];
     MTK_WLAN_BSS_REPORT Ap;
     MTK_WLAN_STATUS ScanStatus, JoinStatus;
@@ -47,8 +48,21 @@ static void Joined(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
     Seen->JoinPhase = Result->FailedPhase;
     Seen->Aid = Result->AssociationId;
     if (Result->Status == MtkWlanOk) {
-        assert(Result->RequestBytes >= 28 && Result->RequestFrame[0] == 0);
-        assert(Result->ResponseBytes >= 30 && Result->ResponseFrame[0] == 0x10);
+        assert(Result->RequestBytes >= 28 && Result->RequestFrame[0] == (Seen->ExpectPmkid ? 0x20 : 0));
+        assert(Result->ResponseBytes >= 30 && Result->ResponseFrame[0] == (Seen->ExpectPmkid ? 0x30 : 0x10));
+        if (Seen->ExpectPmkid)
+            assert(!memcmp(Result->RequestFrame + 28, Seen->Ap.Bssid, MTK_WLAN_ETH_ALEN));
+        for (uint16_t Offset = Seen->ExpectPmkid ? 34 : 28; Offset + 2 <= Result->RequestBytes;) {
+            const uint8_t *Ie = Result->RequestFrame + Offset;
+            uint16_t Next = (uint16_t)(2U + Ie[1]);
+            if (Next > Result->RequestBytes - Offset) break;
+            if (Ie[0] == 48 && Ie[1] == 42 && Ie[22] == 1 && Ie[23] == 0) {
+                uint8_t Expected[16];
+                memset(Expected, 0x5a, sizeof(Expected));
+                Seen->PmkidSeen = !memcmp(Ie + 24, Expected, sizeof(Expected));
+            }
+            Offset += Next;
+        }
     }
     ++Seen->Joins;
 }
@@ -232,6 +246,19 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     Service(Model, Core);
     assert(Seen.Left == 2 && Seen.Reason == 3 && Model->DeauthFrames == 1);
     assert(!Model->Keys[0] && !Model->Keys[1]);
+
+    /* A cached SAE PMKID uses Open authentication and carries the identifier
+     * in RSN, while retaining the SAE AKM and protected-management policy. */
+    Connect.AuthAlgorithm = MTK_WLAN_AUTH_OPEN;
+    Connect.HavePmkid = true;
+    Seen.ExpectPmkid = true;
+    memset(Connect.Pmkid, 0x5a, sizeof(Connect.Pmkid));
+    assert(MtkWlanConnect(Core, &Connect) == MtkWlanPending);
+    Service(Model, Core);
+    assert(Seen.Joins == 4 && Seen.JoinStatus == MtkWlanOk && Seen.PmkidSeen);
+    assert(Model->LastAuth[24] == 0 && Model->LastAuth[25] == 0);
+    assert(MtkWlanDisconnect(Core, 3) == MtkWlanOk);
+    Service(Model, Core);
 
     assert(MtkWlanCoreStop(Core) == MtkWlanOk && MtkWlanCoreDmaQuiesced(Core));
     assert(!Model->InterruptEnabled && !Model->DownloadErrors && !Model->OwnViolations &&

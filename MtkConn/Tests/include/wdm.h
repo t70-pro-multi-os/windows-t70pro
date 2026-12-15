@@ -20,6 +20,7 @@ typedef enum { MmNonCached } MEMORY_CACHING_TYPE;
 typedef void (*PINTERFACE_REFERENCE)(PVOID);
 typedef void (*PINTERFACE_DEREFERENCE)(PVOID);
 typedef UCHAR KIRQL;
+typedef uintptr_t KSPIN_LOCK;
 typedef struct { unsigned Id; } KINTERRUPT, *PKINTERRUPT;
 typedef struct _KDPC *PKDPC;
 typedef VOID KDEFERRED_ROUTINE(PKDPC, PVOID, PVOID, PVOID);
@@ -53,6 +54,9 @@ typedef struct {
 VOID KeInitializeDpc(PKDPC, KDEFERRED_ROUTINE *, PVOID);
 BOOLEAN KeInsertQueueDpc(PKDPC, PVOID, PVOID);
 VOID KeFlushQueuedDpcs(VOID);
+VOID KeInitializeSpinLock(KSPIN_LOCK *);
+VOID KeAcquireSpinLock(KSPIN_LOCK *, KIRQL *);
+VOID KeReleaseSpinLock(KSPIN_LOCK *, KIRQL);
 LONG InterlockedOr(volatile LONG *, LONG);
 NTSTATUS IoConnectInterruptEx(IO_CONNECT_INTERRUPT_PARAMETERS *);
 VOID IoDisconnectInterruptEx(IO_DISCONNECT_INTERRUPT_PARAMETERS *);

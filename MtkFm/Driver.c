@@ -904,6 +904,7 @@ NTSTATUS FmD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     UNREFERENCED_PARAMETER(Previous);
     WdfWaitLockAcquire(D->Gate, NULL);
     D->Started = TRUE;
+    FmArm(D);
     WdfWaitLockRelease(D->Gate);
     return STATUS_SUCCESS;
 }
@@ -912,18 +913,20 @@ NTSTATUS FmD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
     FM_DEVICE *D = FmContext(Device);
     BOOLEAN WasOn;
-    UNREFERENCED_PARAMETER(Target);
+    NTSTATUS Status = STATUS_SUCCESS;
     InterlockedIncrement(&D->Abort);
     WdfWaitLockAcquire(D->Gate, NULL);
     WasOn = D->Core.Powered;
-    (VOID)FmPowerOff(D);
+    if (Target != WdfPowerDevicePrepareForHibernation)
+        Status = FmPowerOff(D);
     D->Started = FALSE;
-    if (WasOn) FmQueueEvent(D, MTK_FM_EVENT_STOPPED);
+    if (WasOn && NT_SUCCESS(Status) && Target != WdfPowerDevicePrepareForHibernation)
+        FmQueueEvent(D, MTK_FM_EVENT_STOPPED);
     WdfWaitLockRelease(D->Gate);
     InterlockedDecrement(&D->Abort);
     WdfTimerStop(D->Timer, TRUE);
     FmDeliver(D);
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 VOID FmFileCreate(WDFDEVICE Device, WDFREQUEST R, WDFFILEOBJECT File)

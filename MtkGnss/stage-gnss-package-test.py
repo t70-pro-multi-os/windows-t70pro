@@ -129,7 +129,7 @@ class StagingTests(unittest.TestCase):
         self.assertEqual((self.output / 'MtkGnss.inf').read_bytes(), self.inf.read_bytes())
         self.assertEqual(manifest['files']['libmnl.so'], EXPECTED[m.LIBMNL])
         self.assertEqual(manifest['umdf_library_version'], '2.33')
-        self.assertTrue(manifest['driver_ver'].startswith('12/12/2026,'))
+        self.assertTrue(manifest['driver_ver'].startswith('12/15/2026,'))
         with self.assertRaisesRegex(ValueError, 'output already exists'):
             self.stage()
 
@@ -174,7 +174,7 @@ class StagingTests(unittest.TestCase):
         self.fails('not a Windows GUI subsystem DLL')
 
     def test_inf(self):
-        self.inf.write_bytes(self.inf.read_bytes().replace(b'0.2.0.0', b'0.2.0.1'))
+        self.inf.write_bytes(self.inf.read_bytes().replace(b'0.2.0.1', b'0.2.0.2'))
         self.fails('INF differs from the one built')
         for old, new, text in ((b'UmdfLibraryVersion=2.33', b'UmdfLibraryVersion=2.31', 'UMDF library version'),
                                (b'MNL_Config.xml=1\r\n', b'\r\n', 'unexpected source files'),

@@ -156,6 +156,9 @@ typedef struct {
     const uint8_t *AssocIes;                /* RSN/RSNXE/extended capabilities/vendor IEs */
     uint16_t AssocIeBytes;
     uint16_t ListenInterval;
+    bool HavePmkid;
+    uint8_t Pmkid[16];
+    uint8_t CurrentAp[MTK_WLAN_ETH_ALEN]; /* previous AP for reassociation */
 } MTK_WLAN_CONNECT_REQUEST;
 
 typedef enum {

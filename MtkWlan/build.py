@@ -57,7 +57,7 @@ def check_inf():
     install = inf["Install.NT"]
     expected = {
         "Class": inf["Version"]["Class"] == "Net",
-        "DriverVer": inf["Version"]["DriverVer"] == "12/14/2026,0.1.0.2",
+        "DriverVer": inf["Version"]["DriverVer"] == "12/15/2026,0.1.0.3",
         "PnpLockdown": inf["Version"]["PnpLockdown"] == "1",
         "Models": inf["Models.NTarm64.10.0...26100"]["%Description%"] == r"Install,ACPI\HANA67B0",
         "SourceDisksFiles": set(inf["SourceDisksFiles"]) == files,
@@ -183,6 +183,7 @@ def main():
                  "/clang:-Wno-invalid-token-paste", "/clang:-Wno-nonportable-include-path",
                  "/clang:-Wno-ignored-attributes", "/clang:-Werror=incompatible-pointer-types",
                  "/clang:-ivfsoverlay", "/clang:" + str(overlay), "/I" + str(PORT),
+                 "/I" + str(ROOT / "Silicon/MediaTek/MediaTekPkg/Include"),
                  *["/imsvc" + str(folder) for folder in includes]]
         objects = []
         commands = []

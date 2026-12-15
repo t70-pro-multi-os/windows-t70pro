@@ -21,6 +21,7 @@
  * reads HIF_DEADFEED_VALUE (kalIsChipDead). */
 #define CONN_WLAN_INT_STATUS_OFFSET 0x4200U
 #define CONN_WLAN_DEAD_SAMPLE 0xdeadfeedU
+#define CONN_BGF_WAKE_ACK_OFFSET 0x000a2064U
 
 typedef enum { ConnSoc, ConnGpio, ConnProviderCount } CONN_PROVIDER;
 
@@ -42,6 +43,8 @@ typedef struct {
     MTK_CONN_RADIO_PDOS RadioPdos;
     MTK_CONN_BTIF_RADIO_WAKE *RadioWake;
     PVOID RadioWakeContext;
+    KSPIN_LOCK RadioWakeLock;
+    KDPC RadioWakeDpc;
     BOOLEAN OwnsHardware;
     BOOLEAN Ready;
     BOOLEAN ProviderLost;
@@ -49,6 +52,8 @@ typedef struct {
     BOOLEAN SurpriseRemoved;
     WDFINTERRUPT ScoInterrupt;
     volatile LONG ScoInterruptReady;
+    WDFINTERRUPT WakeInterrupt;
+    volatile LONG WakeInterruptReady;
     // Read by the DIRQL ISR: cached at PrepareHardware, never looked up there.
     MTK_CONN_BOOTSTRAP *Hardware;
     // Always-on INFRACFG_AO+0xF00 (BTCVSD IRQ mask), mapped for the ISR only.
@@ -78,8 +83,10 @@ EVT_WDF_DEVICE_D0_EXIT ConnD0Exit;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL ConnSurpriseRemoval;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED ConnD0EntryPostInterruptsEnabled;
 EVT_WDF_INTERRUPT_ISR ConnScoInterrupt;
+EVT_WDF_INTERRUPT_ISR ConnWakeInterrupt;
 KSERVICE_ROUTINE ConnWlanInterrupt;
 static KDEFERRED_ROUTINE ConnWlanDpc;
+static KDEFERRED_ROUTINE ConnRadioWakeDpc;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS ConnQueryRelations;
 EVT_WDF_IO_TARGET_QUERY_REMOVE ConnProviderQueryRemove;
 EVT_WDF_IO_TARGET_REMOVE_COMPLETE ConnProviderRemoved;
@@ -100,6 +107,12 @@ static VOID ConnPublishInterruptReady(WDFINTERRUPT Interrupt, volatile LONG *Rea
 static VOID ConnSetScoInterruptReady(CONN_DEVICE *Context,BOOLEAN Ready)
 {
     ConnPublishInterruptReady(Context->ScoInterrupt, &Context->ScoInterruptReady, Ready);
+}
+
+static VOID ConnSetWakeInterruptReady(CONN_DEVICE *Context,BOOLEAN Ready)
+{
+    ConnPublishInterruptReady(Context->WakeInterrupt, &Context->WakeInterruptReady,
+                              Context->WakeInterrupt ? Ready : FALSE);
 }
 
 static NTSTATUS ExactStatus(NTSTATUS Status)
@@ -372,10 +385,28 @@ static void ConnRadioFault(MTK_CONN_RADIO_CHANNELS *Channels)
 /* Driver lock held, following the same lifetime as the BTIF lease. */
 static VOID ConnRadioDetach(CONN_DEVICE *Context)
 {
+    MTK_CONN_RADIO_CHANNELS *Channels = &Context->RadioChannels;
+    BOOLEAN ReleaseFailed = FALSE;
+    KIRQL Irql;
+    KeAcquireSpinLock(&Context->RadioWakeLock, &Irql);
     Context->RadioWake = NULL;
     Context->RadioWakeContext = NULL;
-    if (Context->RadioChannels.Online) {
-        MtkRadioStop(&Context->RadioChannels);
+    KeReleaseSpinLock(&Context->RadioWakeLock, Irql);
+    if (Channels->Online) {
+        /* A queued function-on never reached WMT. Undo its board preparation
+         * before Stop turns it into an ambiguous reset result. Posted and
+         * acknowledged functions retain their resources until CONN stops. */
+        for (ULONG Index = 0; Index < MTK_CONN_RADIO_COUNT; ++Index) {
+            MTK_RADIO_CHANNEL *Lane = &Channels->Lanes[Index];
+            if (Lane->Job != MtkRadioQueued || Lane->Operation != MtkRadioFunctionOn ||
+                !Lane->File) continue;
+            MTK_CONN_RADIO_HANDLE Handle = Lane->Handle;
+            if (MtkRadioCancel(Channels, Lane->File, &Handle, Lane->Ticket) == MtkRadioBusy &&
+                MtkConnReleaseRadioFunction(Context->Hardware, Handle.Function) != STATUS_SUCCESS)
+                ReleaseFailed = TRUE;
+        }
+        MtkRadioStop(Channels);
+        if (ReleaseFailed) Channels->NeedsReset = TRUE;
         MtkConnSignalRadioPdos(&Context->RadioPdos, MTK_RADIO_EVENT_STOPPING);
     }
 }
@@ -426,8 +457,11 @@ static NTSTATUS NTAPI BtifBindRadio(PVOID InterfaceContext, ULONGLONG Token,
                 Status = STATUS_INSUFFICIENT_RESOURCES;
             } else {
                 Context->RadioMcuSession = Context->BtifSession;
+                KIRQL Irql;
+                KeAcquireSpinLock(&Context->RadioWakeLock, &Irql);
                 Context->RadioWake = Wake;
                 Context->RadioWakeContext = WakeContext;
+                KeReleaseSpinLock(&Context->RadioWakeLock, Irql);
                 *Radio = (MTK_CONN_BTIF_RADIO){Channels, MtkRadioNextTx, MtkRadioTxPosted,
                                                ConnRadioReply, ConnRadioReceive, ConnRadioFault};
                 MtkConnSignalRadioPdos(&Context->RadioPdos, MTK_RADIO_EVENT_RESET_END);
@@ -454,6 +488,8 @@ static NTSTATUS NTAPI BtifRelease(PVOID InterfaceContext, ULONGLONG Token, BOOLE
         Status = BtifAvailable(Device, Driver, Context);
         if (!Quiesced) {
             Context->Ready = FALSE;
+            ConnSetScoInterruptReady(Context, FALSE);
+            ConnSetWakeInterruptReady(Context, FALSE);
         } else if (Status == STATUS_SUCCESS) {
             Status = MtkConnRestoreBtifClock(&Driver->Hardware);
         }
@@ -710,6 +746,7 @@ VOID ConnProviderRemoved(WDFIOTARGET Target)
     if (Active) {
         Context->Ready = FALSE;
         ConnSetScoInterruptReady(Context, FALSE);
+        ConnSetWakeInterruptReady(Context, FALSE);
         Context->ProviderLost = TRUE;
         ConnRadioDetach(Context);
     }
@@ -794,7 +831,9 @@ static NTSTATUS MapHardware(MTK_CONN_BOOTSTRAP *Hardware, WDFCMRESLIST Raw, WDFC
                             const CM_PARTIAL_RESOURCE_DESCRIPTOR **ScoRaw,
                             const CM_PARTIAL_RESOURCE_DESCRIPTOR **ScoTranslated,
                             const CM_PARTIAL_RESOURCE_DESCRIPTOR **WlanRaw,
-                            const CM_PARTIAL_RESOURCE_DESCRIPTOR **WlanTranslated)
+                            const CM_PARTIAL_RESOURCE_DESCRIPTOR **WlanTranslated,
+                            const CM_PARTIAL_RESOURCE_DESCRIPTOR **WakeRaw,
+                            const CM_PARTIAL_RESOURCE_DESCRIPTOR **WakeTranslated)
 {
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawWindow = NULL, *RawReset = NULL;
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *Window = NULL, *Reset = NULL;
@@ -804,8 +843,10 @@ static NTSTATUS MapHardware(MTK_CONN_BOOTSTRAP *Hardware, WDFCMRESLIST Raw, WDFC
     if (ScoTranslated) *ScoTranslated = NULL;
     if (WlanRaw) *WlanRaw = NULL;
     if (WlanTranslated) *WlanTranslated = NULL;
-    if (!ScoRaw || !ScoTranslated || !WlanRaw || !WlanTranslated ||
-        Count != 5 || Count != WdfCmResourceListGetCount(Translated)) {
+    if (WakeRaw) *WakeRaw = NULL;
+    if (WakeTranslated) *WakeTranslated = NULL;
+    if (!ScoRaw || !ScoTranslated || !WlanRaw || !WlanTranslated || !WakeRaw || !WakeTranslated ||
+        (Count != 5 && Count != 6) || Count != WdfCmResourceListGetCount(Translated)) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     for (ULONG Index = 0; Index < Count; ++Index) {
@@ -838,11 +879,16 @@ static NTSTATUS MapHardware(MTK_CONN_BOOTSTRAP *Hardware, WDFCMRESLIST Raw, WDFC
         } else if (R->u.Interrupt.Vector == 441 && !*WlanRaw) {
             *WlanRaw = R;
             *WlanTranslated = T;
+        } else if (R->u.Interrupt.Vector == 442 && !*WakeRaw) {
+            *WakeRaw = R;
+            *WakeTranslated = T;
         } else {
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
     }
-    if (!*ScoRaw || !*WlanRaw) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    // Firmware with five resources exposes SCO and WLAN but has no BGF wake.
+    if (!*ScoRaw || !*WlanRaw || (Count == 6 && !*WakeRaw) || (Count == 5 && *WakeRaw))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     NTSTATUS Status = MtkConnPrepareHardware(Hardware, RawWindow, Window, RawReset, Reset);
     // Without the firmware-validated LK consys EMI there is nothing CONN may
     // DMA into: fail start here rather than power the island at all.
@@ -909,6 +955,36 @@ BOOLEAN ConnScoInterrupt(WDFINTERRUPT Interrupt, ULONG MessageId)
     return Released;
 }
 
+/* The stock MT6789 BGF handler deasserts GSIV 442 at 0x180a2064 and
+ * schedules its transport worker after clearing the level. */
+BOOLEAN ConnWakeInterrupt(WDFINTERRUPT Interrupt, ULONG MessageId)
+{
+    UNREFERENCED_PARAMETER(MessageId);
+    CONN_DEVICE *Context = ConnDevice(WdfInterruptGetDevice(Interrupt));
+    MTK_CONN_BOOTSTRAP *Hardware = Context->Hardware;
+    if (!InterlockedCompareExchange(&Context->WakeInterruptReady, 0, 0) ||
+        !Hardware || !Hardware->Window)
+        return FALSE;
+    volatile ULONG *Ack = (volatile ULONG *)(Hardware->Window + CONN_BGF_WAKE_ACK_OFFSET);
+    WRITE_REGISTER_ULONG(Ack, 1);
+    KeMemoryBarrier();
+    KeInsertQueueDpc(&Context->RadioWakeDpc, NULL, NULL);
+    return TRUE;
+}
+
+static VOID ConnRadioWakeDpc(PKDPC Dpc, PVOID ServiceContext, PVOID Argument1, PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Argument1);
+    UNREFERENCED_PARAMETER(Argument2);
+    CONN_DEVICE *Context = ServiceContext;
+    KIRQL Irql;
+    KeAcquireSpinLock(&Context->RadioWakeLock, &Irql);
+    if (Context->RadioWake)
+        Context->RadioWake(Context->RadioWakeContext);
+    KeReleaseSpinLock(&Context->RadioWakeLock, Irql);
+}
+
 BOOLEAN ConnWlanInterrupt(PKINTERRUPT Interrupt, PVOID ServiceContext)
 {
     UNREFERENCED_PARAMETER(Interrupt);
@@ -965,6 +1041,8 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     Context->ProviderLost = Context->Closing = Context->SurpriseRemoved = FALSE;
     Context->ScoInterrupt = NULL;
     Context->ScoInterruptReady = 0;
+    Context->WakeInterrupt = NULL;
+    Context->WakeInterruptReady = 0;
     Context->Hardware = &Driver->Hardware;
     Context->ScoIrqMask = NULL;
     Context->WlanInterrupt = NULL;
@@ -975,10 +1053,11 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
 
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *ScoRaw = NULL, *ScoTranslated = NULL;
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *WlanRaw = NULL, *WlanTranslated = NULL;
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR *WakeRaw = NULL, *WakeTranslated = NULL;
     // Detail: resource count, failing GSIV (0: SCO mask map), provider index.
     ULONG Detail = WdfCmResourceListGetCount(Raw);
     Status = MapHardware(&Driver->Hardware, Raw, Translated, &ScoRaw, &ScoTranslated,
-                         &WlanRaw, &WlanTranslated);
+                         &WlanRaw, &WlanTranslated, &WakeRaw, &WakeTranslated);
     if (Status == STATUS_SUCCESS) {
         ConnMark(Device, MtkConnStageInterrupts);
         Detail = 0;
@@ -999,6 +1078,16 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
         WDFINTERRUPT Handle = NULL;
         Status = WdfInterruptCreate(Device, &Interrupt, WDF_NO_OBJECT_ATTRIBUTES, &Handle);
         if (Status == STATUS_SUCCESS) Context->ScoInterrupt = Handle;
+    }
+    if (Status == STATUS_SUCCESS && WakeRaw) {
+        Detail = WakeRaw->u.Interrupt.Vector;
+        WDF_INTERRUPT_CONFIG Interrupt;
+        WDF_INTERRUPT_CONFIG_INIT(&Interrupt, ConnWakeInterrupt, NULL);
+        Interrupt.InterruptRaw = (PCM_PARTIAL_RESOURCE_DESCRIPTOR)WakeRaw;
+        Interrupt.InterruptTranslated = (PCM_PARTIAL_RESOURCE_DESCRIPTOR)WakeTranslated;
+        WDFINTERRUPT Handle = NULL;
+        Status = WdfInterruptCreate(Device, &Interrupt, WDF_NO_OBJECT_ATTRIBUTES, &Handle);
+        if (Status == STATUS_SUCCESS) Context->WakeInterrupt = Handle;
     }
     if (Status == STATUS_SUCCESS) {
         Context->WlanIrqResource = *WlanTranslated;
@@ -1111,6 +1200,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
             }
             Context->Ready = Status == STATUS_SUCCESS;
             ConnSetScoInterruptReady(Context, Context->Ready);
+            ConnSetWakeInterruptReady(Context, Context->Ready);
             if (Context->Ready) {
                 Context->BtifSession = 0;
                 Context->WlanUnsafe = FALSE;
@@ -1162,6 +1252,7 @@ NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     ConnAttemptClose(Device, STATUS_REQUEST_ABORTED, (ULONG)Target, FALSE);
     RevokeWlanClient(Device, TRUE);
     ConnSetScoInterruptReady(Context, FALSE);
+    ConnSetWakeInterruptReady(Context, FALSE);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     // A failed start whose unwinding stops failed leaves CONN holding its
     // leases. Retrying the stop here touches the island, rails and pins with
@@ -1177,6 +1268,7 @@ NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
         Status = Driver->BtifToken ? STATUS_DEVICE_BUSY : MtkConnStop(&Driver->Hardware);
     }
     WdfWaitLockRelease(Driver->Lock);
+    KeFlushQueuedDpcs();
     // The stop returned: delete the marker and keep the start's record.
     ConnAttemptClose(Device, STATUS_SUCCESS, 0, FALSE);
     if (Status != STATUS_SUCCESS) {
@@ -1190,6 +1282,7 @@ VOID ConnSurpriseRemoval(WDFDEVICE Device)
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
     ConnSetScoInterruptReady(Context, FALSE);
+    ConnSetWakeInterruptReady(Context, FALSE);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->Ready = FALSE;
     Context->SurpriseRemoved = TRUE;
@@ -1210,6 +1303,7 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     CONN_DRIVER *Driver = DriverFor(Device);
     RevokeWlanClient(Device, FALSE);
     ConnSetScoInterruptReady(Context, FALSE);
+    ConnSetWakeInterruptReady(Context, FALSE);
     WDFIOTARGET Targets[ConnProviderCount];
     PDEVICE_OBJECT Providers[ConnProviderCount];
     WdfWaitLockAcquire(Driver->Lock, NULL);
@@ -1226,6 +1320,7 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     Context->ScoIrqMask = NULL;
     NTSTATUS Status = MtkConnReleaseHardware(&Driver->Hardware);
     WdfWaitLockRelease(Driver->Lock);
+    KeFlushQueuedDpcs();
     if (ScoIrqMask) {
         MmUnmapIoSpace(ScoIrqMask, sizeof(ULONG));
     }
@@ -1245,6 +1340,7 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->OwnsHardware = FALSE;
     Context->ScoInterrupt = NULL;
+    Context->WakeInterrupt = NULL;
     RtlZeroMemory(&Context->WlanIrqResource, sizeof(Context->WlanIrqResource));
     Context->Hardware = NULL;
     Driver->Owner = NULL;
@@ -1360,6 +1456,8 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         return ExactStatus(Status);
     }
     KeInitializeDpc(&Context->WlanDpc, ConnWlanDpc, Context);
+    KeInitializeDpc(&Context->RadioWakeDpc, ConnRadioWakeDpc, Context);
+    KeInitializeSpinLock(&Context->RadioWakeLock);
     MTK_CONN_BTIF_INTERFACE Btif = {
         {FIELD_OFFSET(MTK_CONN_BTIF_INTERFACE, ClaimSession), 1, Device,
          BtifInterfaceReference, BtifInterfaceDereference},

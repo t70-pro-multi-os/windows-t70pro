@@ -147,7 +147,7 @@ static MTK_WLAN_STATUS UpdateBss(MTK_WLAN_CORE *Core, bool Connected)
     Payload[48] = Connected ? STA_INDEX : 0xffU;
     WlanPut16(Payload + 50, Core->BasicRate);
     Payload[52] = NonHtPhy(Core);
-    Payload[53] = Join->AuthAlgorithm == MTK_WLAN_AUTH_SAE ? 11 : Join->PairwiseCipher ? 7 : 0;
+    Payload[53] = Join->Akm == MTK_WLAN_AKM_SAE ? 11 : Join->PairwiseCipher ? 7 : 0;
     Payload[54] = Join->PairwiseCipher ? (Core->PairwiseKey ? 6 : 7) : 1;
     Payload[55] = (uint8_t)(1U << NonHtPhy(Core));
     Payload[58] = BROADCAST_WTBL;
@@ -220,7 +220,6 @@ static void PutSuite(uint8_t *Buffer, uint32_t Value)
 static uint16_t WriteRsn(const MTK_WLAN_CONNECT_REQUEST *Join, uint8_t *Out)
 {
     Out[0] = 48;
-    Out[1] = Join->ManagementFrameProtection ? 26 : 20;
     WlanPut16(Out + 2, 1);
     PutSuite(Out + 4, Join->GroupCipher);
     WlanPut16(Out + 8, 1);
@@ -228,12 +227,23 @@ static uint16_t WriteRsn(const MTK_WLAN_CONNECT_REQUEST *Join, uint8_t *Out)
     WlanPut16(Out + 14, 1);
     PutSuite(Out + 16, Join->Akm);
     WlanPut16(Out + 20, Join->ManagementFrameProtection ?
-              (Join->AuthAlgorithm == MTK_WLAN_AUTH_SAE ? 0xc0U : 0x80U) : 0);
-    if (Join->ManagementFrameProtection) {
-        WlanPut16(Out + 22, 0); // PMKID count
-        PutSuite(Out + 24, Join->GroupManagementCipher ? Join->GroupManagementCipher : MTK_WLAN_CIPHER_BIP_CMAC);
+              (Join->Akm == MTK_WLAN_AKM_SAE ? 0xc0U : 0x80U) : 0);
+    uint16_t Length = 20;
+    if (Join->HavePmkid || Join->ManagementFrameProtection) {
+        WlanPut16(Out + 2 + Length, Join->HavePmkid ? 1 : 0);
+        Length += 2;
+        if (Join->HavePmkid) {
+            memcpy(Out + 2 + Length, Join->Pmkid, sizeof(Join->Pmkid));
+            Length += sizeof(Join->Pmkid);
+        }
     }
-    return (uint16_t)(2U + Out[1]);
+    if (Join->ManagementFrameProtection) {
+        PutSuite(Out + 2 + Length,
+                 Join->GroupManagementCipher ? Join->GroupManagementCipher : MTK_WLAN_CIPHER_BIP_CMAC);
+        Length += 4;
+    }
+    Out[1] = (uint8_t)Length;
+    return (uint16_t)(2U + Length);
 }
 
 static uint16_t WriteRates(const MTK_WLAN_CORE *Core, uint8_t *Out)
@@ -307,11 +317,16 @@ MTK_WLAN_STATUS MtkWlanConnect(MTK_WLAN_CORE *Core, const MTK_WLAN_CONNECT_REQUE
     if (Core->Link != WlanLinkIdle || Core->Scanning)
         return MtkWlanBusy;
     if ((Join->AuthAlgorithm != MTK_WLAN_AUTH_OPEN && Join->AuthAlgorithm != MTK_WLAN_AUTH_SAE) ||
+        (Join->Akm == MTK_WLAN_AKM_SAE &&
+         (!Core->Caps.Sae || !Join->ManagementFrameProtection ||
+          (Join->AuthAlgorithm == MTK_WLAN_AUTH_OPEN && !Join->HavePmkid))) ||
         (Join->AuthAlgorithm == MTK_WLAN_AUTH_SAE &&
-         (!Core->Caps.Sae || Join->Akm != MTK_WLAN_AKM_SAE || !Join->ManagementFrameProtection)) ||
-        (Join->AuthAlgorithm == MTK_WLAN_AUTH_OPEN && Join->PairwiseCipher && Join->Akm != MTK_WLAN_AKM_PSK) ||
+         (Join->Akm != MTK_WLAN_AKM_SAE || Join->HavePmkid)) ||
+        (Join->AuthAlgorithm == MTK_WLAN_AUTH_OPEN && Join->PairwiseCipher &&
+         Join->Akm != MTK_WLAN_AKM_PSK && Join->Akm != MTK_WLAN_AKM_SAE) ||
         (Join->PairwiseCipher && (!Cipher(Join->PairwiseCipher) || !Cipher(Join->GroupCipher))) ||
-        (!Join->PairwiseCipher && (Join->Akm || Join->GroupCipher || Join->ManagementFrameProtection)))
+        (!Join->PairwiseCipher && (Join->Akm || Join->GroupCipher ||
+                                  Join->ManagementFrameProtection || Join->HavePmkid)))
         return MtkWlanUnsupported;
 
     Core->Connect = *Join;
@@ -357,16 +372,23 @@ MTK_WLAN_STATUS MtkWlanAssociate(MTK_WLAN_CORE *Core)
         return MtkWlanNotReady;
     uint8_t *Frame = Core->AssocRequest;
     const MTK_WLAN_CONNECT_REQUEST *Join = &Core->Connect;
-    FrameHeader(Core, 0, Frame);
+    FrameHeader(Core, Join->HavePmkid ? 0x20 : 0, Frame);
     uint16_t Capability = 1U | (Join->Capability & 0x0420U);
     if (Join->PairwiseCipher)
         Capability |= 0x0010U;
     WlanPut16(Frame + 24, Capability);
     WlanPut16(Frame + 26, Join->ListenInterval ? Join->ListenInterval : 10);
-    Frame[28] = 0;
-    Frame[29] = Join->Ssid.Length;
-    memcpy(Frame + 30, Join->Ssid.Bytes, Join->Ssid.Length);
-    uint16_t Bytes = (uint16_t)(30 + Join->Ssid.Length);
+    uint16_t SsidOffset = 28;
+    if (Join->HavePmkid) {
+        memcpy(Frame + SsidOffset,
+               AddressValid(Join->CurrentAp) ? Join->CurrentAp : Join->Bssid,
+               MTK_WLAN_ETH_ALEN);
+        SsidOffset += MTK_WLAN_ETH_ALEN;
+    }
+    Frame[SsidOffset] = 0;
+    Frame[SsidOffset + 1] = Join->Ssid.Length;
+    memcpy(Frame + SsidOffset + 2, Join->Ssid.Bytes, Join->Ssid.Length);
+    uint16_t Bytes = (uint16_t)(SsidOffset + 2 + Join->Ssid.Length);
     Bytes = (uint16_t)(Bytes + WriteRates(Core, Frame + Bytes));
     if (Join->PairwiseCipher)
         Bytes = (uint16_t)(Bytes + WriteRsn(Join, Frame + Bytes));
@@ -630,7 +652,8 @@ void WlanMlmeRxManagement(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t By
             if (Status != MtkWlanPending)
                 FinishJoin(Core, Status, MtkWlanPhaseAuthentication, Code, NULL, 0);
         }
-    } else if (Subtype == 0x10 && Bytes >= 30 && Core->Link == WlanLinkAssociating && !Core->WaitingSta) {
+    } else if (Subtype == (Core->Connect.HavePmkid ? 0x30 : 0x10) &&
+               Bytes >= 30 && Core->Link == WlanLinkAssociating && !Core->WaitingSta) {
         const uint16_t Code = WlanGet16(Frame + 26);
         Core->Aid = (uint16_t)(WlanGet16(Frame + 28) & 0x3fffU);
         if (Code || !Core->Aid || Core->Aid > 2007 || Bytes > sizeof(Core->AssocResponse) ||

@@ -1106,6 +1106,10 @@ static VOID CleanupTest(void)
     CHECK(AppOpen(T_FILE1, 7) == STATUS_SUCCESS);
     CHECK(Power(1, 0, 90100) == STATUS_SUCCESS);
     DrainEvents();
+    CHECK(FmD0Exit(T_DEV, WdfPowerDevicePrepareForHibernation) == STATUS_SUCCESS &&
+          !Device.Started && Device.Core.Powered && Sup.Open && !Armed);
+    CHECK(FmD0Entry(T_DEV, WdfPowerDeviceD3) == STATUS_SUCCESS &&
+          Device.Started && Device.Core.Powered && Armed);
     W = Issue(4, IOCTL_MTK_FM_WAIT_EVENT, NULL, 0, sizeof(E));
     CHECK(FmD0Exit(T_DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !Device.Started && !Device.Core.Powered && !Sup.Open &&
           !Device.Abort && !Armed);
@@ -1115,6 +1119,10 @@ static VOID CleanupTest(void)
     /* D0 exit with the receiver off sends no event */
     CHECK(FmD0Exit(T_DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !Device.EventCount);
     CHECK(FmD0Entry(T_DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Power(1, 0, 90100) == STATUS_SUCCESS);
+    Sup.CloseStatus = STATUS_IO_TIMEOUT;
+    CHECK(FmD0Exit(T_DEV, WdfPowerDeviceD3) == STATUS_IO_TIMEOUT &&
+          !Device.Started && Device.SessionOpen && Sup.Open);
+    CHECK(FmD0Entry(T_DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Device.Started);
     /* removal: D0 exit, then release closes the target */
     CHECK(FmD0Exit(T_DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(FmReleaseHardware(T_DEV, NULL) == STATUS_SUCCESS && !Device.TargetOpen && TargetCloses == 1);

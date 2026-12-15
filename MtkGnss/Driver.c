@@ -496,7 +496,7 @@ static int GnEngineCreate(GN_DEVICE *D,BOOLEAN L5) {
 }
 static VOID GnAfterStop(GN_DEVICE *D,int R) {
   D->Running=FALSE;
-  if (R==MNL_E_POISONED) { GnPoison(D); return; }
+  if (R==MNL_E_POISONED || R==MNL_E_TIMEOUT) { GnPoison(D); return; }
   GnLowerCloseAll(&D->Lower);
   if (D->Host) D->EngineState=GN_ENGINE_IDLE;
   if (R==MNL_OK && D->PoisonCount) { D->PoisonCount=0; GN_SET(D,GnNamePoison,0); }
@@ -1053,7 +1053,11 @@ NTSTATUS GnD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   WdfWaitLockRelease(D->Gate);
   WdfTimerStop(D->Timer,TRUE);
   WdfWorkItemFlush(D->Work);
-  if (!GnEngineAcquire(D)) { GnDrainPending(D); return STATUS_SUCCESS; }
+  if (!GnEngineAcquire(D)) {
+    GnDrainPending(D);
+    WdfDeviceSetFailed(D->Device,WdfDeviceFailedAttemptRestart);
+    return STATUS_IO_TIMEOUT;
+  }
   GnAttempt(D,GN_STAGE_D0_EXIT);
   if (D->Host && !D->Poisoned) {
     if (D->Running) R=GnEngineStop(D);
@@ -1064,7 +1068,7 @@ NTSTATUS GnD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   GnRecord(D,GN_STAGE_D0_EXIT,GnMnlStatus(R),R);
   WdfWaitLockRelease(D->EngineLock);
   GnDrainPending(D);
-  return STATUS_SUCCESS;
+  return GnMnlStatus(R);
 }
 VOID GnRemoved(WDFDEVICE Device) {
   GN_DEVICE *D=GnContext(Device);

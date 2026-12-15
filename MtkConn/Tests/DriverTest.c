@@ -7,7 +7,7 @@
 
 typedef struct {
     ULONG Count;
-    CM_PARTIAL_RESOURCE_DESCRIPTOR Descriptors[5];
+    CM_PARTIAL_RESOURCE_DESCRIPTOR Descriptors[6];
 } RESOURCE_LIST;
 
 typedef struct {
@@ -40,7 +40,11 @@ static ULONG Aperture[0x100000U / sizeof(ULONG)];
 static UCHAR Emi[MTK_CONN_EMI_SIZE], Rom;
 static WDF_INTERRUPT_CONFIG ScoInterruptConfig;
 static WDFINTERRUPT ScoInterruptHandle;
+static WDF_INTERRUPT_CONFIG WakeInterruptConfig;
+static WDFINTERRUPT WakeInterruptHandle;
 static unsigned ScoInterruptCreates,ScoMmioReads,ScoMmioWrites;
+static unsigned WakeInterruptCreates,WakeMmioWrites,WakeCalls,WakeSpinDepth;
+static BOOLEAN FailWakeInterruptCreate;
 static ULONG InfraScoMask;
 static unsigned InfraMaps,InfraUnmaps,InfraReads,InfraWrites;
 static BOOLEAN FailInfraMap;
@@ -53,7 +57,7 @@ static unsigned WlanInterruptCreates, WlanMmioReads, WlanMmioWrites;
 static BOOLEAN FailWlanInterruptCreate, WlanConnected;
 #define WLAN_STATUS ((volatile ULONG *)(Aperture + CONN_WLAN_INT_STATUS_OFFSET / sizeof(ULONG)))
 
-static RESOURCE_LIST Raw = {5, {
+static RESOURCE_LIST Raw = {6, {
     {.Type = CmResourceTypeMemory, .u.Memory = {{0x18000000}, 0x100000}},
     {.Type = CmResourceTypeMemory, .u.Memory = {{0x10007018}, 4}},
     {.Type = CmResourceTypeInterrupt, .ShareDisposition = CmResourceShareDeviceExclusive,
@@ -61,7 +65,9 @@ static RESOURCE_LIST Raw = {5, {
     {.Type = CmResourceTypeInterrupt, .ShareDisposition = CmResourceShareDeviceExclusive,
      .u.Interrupt = {.Level = 5, .Vector = 441, .Affinity = 1}},
     {.Type = CmResourceTypeMemory, .Flags = CM_RESOURCE_MEMORY_READ_ONLY,
-     .u.Memory = {{0x43f7f1c0}, 0x40}}
+     .u.Memory = {{0x43f7f1c0}, 0x40}},
+    {.Type = CmResourceTypeInterrupt, .ShareDisposition = CmResourceShareDeviceExclusive,
+     .u.Interrupt = {.Level = 5, .Vector = 442, .Affinity = 1}}
 }};
 static BOOLEAN FailEmiHandoff;
 static unsigned EmiHandoffReads;
@@ -166,6 +172,12 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *Address, ULONG Value)
         if (!InfraWriteIgnored) *Address = Value;
         return;
     }
+    if (Address == (volatile ULONG *)(Aperture + CONN_BGF_WAKE_ACK_OFFSET / sizeof(ULONG))) {
+        assert(RaisedIrql > DISPATCH_LEVEL && Value == 1);
+        WakeMmioWrites++;
+        *Address = Value;
+        return;
+    }
     assert(Address == (volatile ULONG *)(Aperture + CONN_SCO_CONTROL_OFFSET / sizeof(ULONG)));
     ScoMmioWrites++;
     *Address = Value | ScoStickyBits;
@@ -175,25 +187,49 @@ VOID KeMemoryBarrier(VOID) { }
 
 VOID WdfInterruptAcquireLock(WDFINTERRUPT Interrupt)
 {
-    assert(Interrupt == ScoInterruptHandle && !ScoInterruptLockDepth);
+    assert((Interrupt == ScoInterruptHandle || Interrupt == WakeInterruptHandle) && !ScoInterruptLockDepth);
     ++ScoInterruptLockDepth;
 }
 
 VOID WdfInterruptReleaseLock(WDFINTERRUPT Interrupt)
 {
-    assert(Interrupt == ScoInterruptHandle && ScoInterruptLockDepth == 1);
+    assert((Interrupt == ScoInterruptHandle || Interrupt == WakeInterruptHandle) && ScoInterruptLockDepth == 1);
     --ScoInterruptLockDepth;
 }
 
 VOID KeInitializeDpc(PKDPC Dpc, KDEFERRED_ROUTINE *Callback, PVOID Context)
 {
-    assert(Dpc == &DeviceState[0].WlanDpc && Callback == ConnWlanDpc && Context == &DeviceState[0]);
+    assert(Context == &DeviceState[0] &&
+           ((Dpc == &DeviceState[0].WlanDpc && Callback == ConnWlanDpc) ||
+            (Dpc == &DeviceState[0].RadioWakeDpc && Callback == ConnRadioWakeDpc)));
     *Dpc = (KDPC){Callback, Context, FALSE};
+}
+
+VOID KeInitializeSpinLock(KSPIN_LOCK *Spin)
+{
+    assert(Spin == &DeviceState[0].RadioWakeLock);
+    *Spin = 0;
+}
+
+VOID KeAcquireSpinLock(KSPIN_LOCK *Spin, KIRQL *Old)
+{
+    assert(Spin == &DeviceState[0].RadioWakeLock && Old && !WakeSpinDepth);
+    *Old = RaisedIrql;
+    RaisedIrql = DISPATCH_LEVEL;
+    WakeSpinDepth = 1;
+}
+
+VOID KeReleaseSpinLock(KSPIN_LOCK *Spin, KIRQL Old)
+{
+    assert(Spin == &DeviceState[0].RadioWakeLock && WakeSpinDepth);
+    WakeSpinDepth = 0;
+    RaisedIrql = Old;
 }
 
 BOOLEAN KeInsertQueueDpc(PKDPC Dpc, PVOID Argument1, PVOID Argument2)
 {
-    assert(Dpc == &DeviceState[0].WlanDpc && RaisedIrql > DISPATCH_LEVEL &&
+    assert((Dpc == &DeviceState[0].WlanDpc || Dpc == &DeviceState[0].RadioWakeDpc) &&
+           RaisedIrql > DISPATCH_LEVEL &&
            !Argument1 && !Argument2);
     BOOLEAN NewlyQueued = !Dpc->Queued;
     Dpc->Queued = TRUE;
@@ -211,10 +247,22 @@ static VOID RunWlanDpc(VOID)
     }
 }
 
+static VOID RunWakeDpc(VOID)
+{
+    PKDPC Dpc = &DeviceState[0].RadioWakeDpc;
+    if (Dpc->Queued) {
+        Dpc->Queued = FALSE;
+        RaisedIrql = DISPATCH_LEVEL;
+        Dpc->Callback(Dpc, Dpc->Context, NULL, NULL);
+        RaisedIrql = PASSIVE_LEVEL;
+    }
+}
+
 VOID KeFlushQueuedDpcs(VOID)
 {
     assert(!RaisedIrql && !WlanConnected);
     RunWlanDpc();
+    RunWakeDpc();
 }
 
 NTSTATUS IoConnectInterruptEx(IO_CONNECT_INTERRUPT_PARAMETERS *Connect)
@@ -251,7 +299,7 @@ VOID IoCompleteRequest(PIRP Irp, KPRIORITY PriorityBoost)
 
 WDFDEVICE WdfInterruptGetDevice(WDFINTERRUPT Interrupt)
 {
-    assert(Interrupt && Interrupt == ScoInterruptHandle);
+    assert(Interrupt && (Interrupt == ScoInterruptHandle || Interrupt == WakeInterruptHandle));
     return &DeviceState[0];
 }
 
@@ -260,6 +308,16 @@ NTSTATUS WdfInterruptCreate(WDFDEVICE Device, WDF_INTERRUPT_CONFIG *Config,
 {
     assert(Device == &DeviceState[0] && !Attributes && Config && Result && !Lock);
     assert(Config->InterruptRaw && Config->InterruptTranslated && !Config->PassiveHandling);
+    if (Config->InterruptRaw->u.Interrupt.Vector == 442) {
+        assert(Config->EvtInterruptIsr == ConnWakeInterrupt &&
+               Config->InterruptTranslated->u.Interrupt.Vector == 442);
+        ++WakeInterruptCreates;
+        if (FailWakeInterruptCreate) return STATUS_INSUFFICIENT_RESOURCES;
+        WakeInterruptConfig = *Config;
+        WakeInterruptHandle = &WakeInterruptConfig;
+        *Result = WakeInterruptHandle;
+        return STATUS_SUCCESS;
+    }
     Observe();
     assert(Config->EvtInterruptIsr == ConnScoInterrupt);
     assert(Config->InterruptRaw->u.Interrupt.Vector == 439 &&
@@ -859,7 +917,8 @@ VOID MtkConnSignalRadioPdos(MTK_CONN_RADIO_PDOS *Pdos, ULONG Event)
 
 static VOID RadioWake(PVOID Context)
 {
-    assert(Context == &DeviceState[0] && Lock);
+    assert(Context == &DeviceState[0] && (Lock || WakeSpinDepth));
+    ++WakeCalls;
 }
 
 static VOID CheckScoInterrupt(VOID)
@@ -950,13 +1009,15 @@ static VOID Release(NTSTATUS Expected)
     assert(!Targets[ConnSoc].Created && !Targets[ConnGpio].Created);
     assert(!DriverState.Owner && !DriverState.Hardware.Window && !DriverState.Hardware.Reset);
     assert(!DeviceState[0].OwnsHardware && !DeviceState[0].ScoInterrupt &&
+           !DeviceState[0].WakeInterrupt && !DeviceState[0].RadioWakeDpc.Queued &&
            !DeviceState[0].WlanInterrupt && !DeviceState[0].WlanToken &&
            !DeviceState[0].Firmware.Images[0].Image[0].Data);
     assert(!PdoRefs[1] && !PdoRefs[2]);
     assert(InterfaceRefs[ConnSoc] == (Expected == STATUS_DEVICE_BUSY));
     assert(InterfaceRefs[ConnGpio] == InterfaceRefs[ConnSoc]);
-    assert(!ScoInterruptLockDepth && !WlanConnected && !WlanStopLock);
+    assert(!ScoInterruptLockDepth && !WakeSpinDepth && !WlanConnected && !WlanStopLock);
     ScoInterruptHandle = NULL;
+    WakeInterruptHandle = NULL;
 }
 
 static VOID Relations(BOOLEAN Ready)
@@ -1029,6 +1090,28 @@ static void TestBtifLifetime(void)
     assert(BindRadio(Context, Token, RadioWake, &DeviceState[0], &Radio) == STATUS_SUCCESS);
     assert(Radio.Context->Online && Radio.Context->Supported == (1UL << MTK_RADIO_FUNCTION_FM) &&
            !Radio.Context->NeedsReset);
+    unsigned WakeBefore = WakeMmioWrites;
+    RaisedIrql = DISPATCH_LEVEL + 1;
+    assert(WakeInterruptConfig.EvtInterruptIsr(WakeInterruptHandle, 0));
+    RaisedIrql = PASSIVE_LEVEL;
+    assert(WakeMmioWrites == WakeBefore + 1 && DeviceState[0].RadioWakeDpc.Queued);
+    RunWakeDpc();
+    assert(WakeCalls == 1 && !WakeSpinDepth);
+    /* BTIF can leave D0 after a PDO has prepared FM but before it posts WMT.
+     * That unposted OPEN must not consume the next radio bind's FM mask. */
+    MTK_CONN_RADIO_HANDLE QueuedHandle;
+    uint64_t QueuedTicket;
+    WdfWaitLockAcquire(DriverState.Lock, NULL);
+    assert(MtkRadioBeginOpen(Radio.Context, &Radio, MTK_RADIO_FUNCTION_FM,
+                             &QueuedHandle, &QueuedTicket) == MtkRadioPending);
+    DriverState.Hardware.RadioUsers |= 1UL << MTK_RADIO_FUNCTION_FM;
+    WdfWaitLockRelease(DriverState.Lock);
+    assert(BindRadio(Context, Token, NULL, NULL, NULL) == STATUS_SUCCESS);
+    assert(!DriverState.Hardware.RadioUsers && !Radio.Context->NeedsReset);
+    assert(MtkRadioGetResult(Radio.Context, &Radio, &QueuedHandle, QueuedTicket) ==
+           MtkRadioInvalidHandle);
+    assert(BindRadio(Context, Token, RadioWake, &DeviceState[0], &Radio) == STATUS_SUCCESS);
+    assert(Radio.Context->Supported == (1UL << MTK_RADIO_FUNCTION_FM));
     assert(BindRadio(Context, Token, NULL, NULL, NULL) == STATUS_SUCCESS);
     assert(!Radio.Context->Online && !DeviceState[0].RadioWake);
     FailBtifRestore = TRUE;
@@ -1469,7 +1552,7 @@ int main(void)
 
     Raw.Descriptors[0].Type = 0;
     assert(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR);
-    Recorded(MtkConnStageResources, STATUS_DEVICE_CONFIGURATION_ERROR, 5);
+    Recorded(MtkConnStageResources, STATUS_DEVICE_CONFIGURATION_ERROR, 6);
     NoMarker();
     Release(STATUS_SUCCESS);
     Raw.Descriptors[0].Type = CmResourceTypeMemory;
@@ -1484,6 +1567,11 @@ int main(void)
     assert(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR);
     Release(STATUS_SUCCESS);
     Raw.Descriptors[3].u.Interrupt.Vector = SavedWlanVector;
+    ULONG SavedWakeVector = Raw.Descriptors[5].u.Interrupt.Vector;
+    Raw.Descriptors[5].u.Interrupt.Vector = 441;
+    assert(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR);
+    Release(STATUS_SUCCESS);
+    Raw.Descriptors[5].u.Interrupt.Vector = SavedWakeVector;
     UCHAR SavedShare = Raw.Descriptors[2].ShareDisposition;
     Raw.Descriptors[2].ShareDisposition = CmResourceShareShared;
     assert(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR);
@@ -1494,6 +1582,11 @@ int main(void)
     Recorded(MtkConnStageInterrupts, STATUS_INSUFFICIENT_RESOURCES, 439);
     Release(STATUS_SUCCESS);
     FailScoInterruptCreate = FALSE;
+    FailWakeInterruptCreate = TRUE;
+    assert(Prepare() == STATUS_INSUFFICIENT_RESOURCES);
+    Recorded(MtkConnStageInterrupts, STATUS_INSUFFICIENT_RESOURCES, 442);
+    Release(STATUS_SUCCESS);
+    FailWakeInterruptCreate = FALSE;
 
     DuplicateSoc = TRUE;
     assert(Prepare() == STATUS_DEVICE_CONFIGURATION_ERROR);
@@ -1515,8 +1608,15 @@ int main(void)
     FailFirmware = FALSE;
 
     unsigned InterruptsBeforeReadyPrepare = ScoInterruptCreates;
+    unsigned WakeCreatesBeforeReadyPrepare = WakeInterruptCreates;
     assert(Prepare() == STATUS_SUCCESS);
     assert(ScoInterruptCreates == InterruptsBeforeReadyPrepare + 1 && ScoInterruptHandle);
+    assert(WakeInterruptCreates == WakeCreatesBeforeReadyPrepare + 1 && WakeInterruptHandle);
+    unsigned WakeWritesBeforeStart = WakeMmioWrites;
+    RaisedIrql = DISPATCH_LEVEL + 1;
+    assert(!WakeInterruptConfig.EvtInterruptIsr(WakeInterruptHandle, 0));
+    RaisedIrql = PASSIVE_LEVEL;
+    assert(WakeMmioWrites == WakeWritesBeforeStart);
     // Before CONN start the window is never touched; the infra mask quiets it.
     unsigned ReadsBeforeStart = ScoMmioReads, WritesBeforeStart = ScoMmioWrites;
     InfraScoMask = 0;
@@ -1596,7 +1696,7 @@ int main(void)
     assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);
 
-    assert(Failures == 1 && Loads == 5 && Frees == 4 && Invalidations == 18);
+    assert(Failures == 1 && Loads == 5 && Frees == 4 && Invalidations == 20);
     TestBtifLifetime();
     assert(InfraMaps && InfraMaps == InfraUnmaps);
     // A failed INFRACFG mapping fails PrepareHardware before the ISR exists.
@@ -1612,7 +1712,7 @@ int main(void)
     FailEmiHandoff = TRUE;
     assert(Prepare() == STATUS_DEVICE_NOT_READY && EmiHandoffReads == ReadsBeforeMissingRecord + 1 &&
            ScoInterruptCreates == CreatesBeforeMissingRecord && !DriverState.Hardware.EmiHandoffValid);
-    Recorded(MtkConnStageResources, STATUS_DEVICE_NOT_READY, 5);
+    Recorded(MtkConnStageResources, STATUS_DEVICE_NOT_READY, 6);
     Release(STATUS_SUCCESS);
     FailEmiHandoff = FALSE;
     TestWlanInterrupt();
@@ -1630,9 +1730,23 @@ int main(void)
     assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);
     TestStartAttempt();
+
+    // New drivers can start on the preceding five-resource firmware before
+    // GSIV 442 is installed. The SCO and WLAN interrupts are still required.
+    assert(Raw.Count == 6 && Raw.Descriptors[5].u.Interrupt.Vector == 442);
+    Raw.Count = 5;
+    unsigned PriorWakeCreates = WakeInterruptCreates;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
+    assert(DeviceState[0].Ready && DeviceState[0].ScoInterruptReady &&
+           DeviceState[0].WlanIrqResource.u.Interrupt.Vector == 441);
+    assert(!DeviceState[0].WakeInterrupt && !DeviceState[0].WakeInterruptReady &&
+           WakeInterruptCreates == PriorWakeCreates);
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+    Raw.Count = 6;
     NoMarker();
     DriverCallbacks.EvtDriverUnload(&DriverState);
-    puts("Windows WCN0 KMDF: PnP, power, BTIF rundown, SCO GSIV 439, WLAN GSIV 441 "
+    puts("Windows WCN0 KMDF: PnP, power, BTIF rundown, SCO GSIV 439, WLAN GSIV 441, BGF wake GSIV 442 "
          "resource/ISR and start attempt marker checks passed");
     return 0;
 }

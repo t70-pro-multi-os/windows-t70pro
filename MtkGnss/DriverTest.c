@@ -1253,6 +1253,21 @@ static VOID PowerTest(void) {
   Advance(0); CHECK(!Me.Running && Me.Stops==1);
 }
 
+static VOID PowerFailureTest(void) {
+  Running(0x04,FALSE);
+  Me.StopResult=MNL_E_TIMEOUT;
+  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3)==STATUS_IO_TIMEOUT);
+  CHECK(Device.Poisoned && Device.Faulted && FailedCalls==1 &&
+        FailedAction==WdfDeviceFailedAttemptRestart &&
+        Reg.Stage==GN_STAGE_D0_EXIT && Reg.Status==STATUS_IO_TIMEOUT);
+
+  Running(0x04,FALSE);
+  EngineBusy=TRUE;
+  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3)==STATUS_IO_TIMEOUT &&
+        !Device.Ready && FailedCalls==1 && FailedAction==WdfDeviceFailedAttemptRestart);
+  EngineBusy=FALSE;
+}
+
 /* Leaves a known record in MtkGnssDiagCapture for DiagDecodeTest.py:
  * L1 only after OPEN(6) timed out, one final fix, one time injection,
  * then D0 exit. */
@@ -1295,6 +1310,7 @@ int TestMain(void) {
   AidingTest();
   LowerTest();
   PowerTest();
+  PowerFailureTest();
   DecoderSample();
   return (int)Failure;
 }

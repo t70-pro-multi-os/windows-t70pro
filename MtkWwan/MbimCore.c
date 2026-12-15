@@ -3431,6 +3431,9 @@ static void RunPacket(MBIM_CORE *C, bool Set) {
                                MBIM_PACKET_SERVICE_ACTION_ATTACH
                            ? 1U
                            : 0U;
+      if (C->AttachState == 0U) {
+        AllSessionsDown(C);
+      }
     }
     OpGoto(C, STEP_PACKET_TAIL);
     return;

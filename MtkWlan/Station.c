@@ -318,6 +318,11 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
         Candidate->Capability = WdiGet16(Frame->pElements + 10);
         Candidate->IeBytes = (uint16_t)(Frame->ElementCount - 12);
         memcpy(Candidate->Ies, Frame->pElements + 12, Candidate->IeBytes);
+        Candidate->HavePmkid = Entry->Optional.PMKID_IsPresent &&
+                               Entry->PMKID.ElementCount == sizeof(Candidate->Pmkid) &&
+                               Entry->PMKID.pElements != NULL;
+        if (Candidate->HavePmkid)
+            memcpy(Candidate->Pmkid, Entry->PMKID.pElements, sizeof(Candidate->Pmkid));
         ++Station->CandidateCount;
     }
     return Station->CandidateCount != 0;
@@ -355,19 +360,27 @@ static MTK_WLAN_STATUS TryCandidates(STATION *Station)
         MTK_WLAN_CONNECT_REQUEST Request = {
             .Channel = Bss->Channel, .Ssid = Station->Ssid, .BeaconInterval = Bss->BeaconInterval,
             .Capability = Bss->Capability, .BssIes = Bss->Ies, .BssIeBytes = Bss->IeBytes,
-            .AuthAlgorithm = Station->AuthAlgorithm, .PairwiseCipher = Station->PairwiseCipher,
+            .AuthAlgorithm = Station->AuthAlgorithm == MTK_WLAN_AUTH_SAE && Bss->HavePmkid ?
+                             MTK_WLAN_AUTH_OPEN : Station->AuthAlgorithm,
+            .PairwiseCipher = Station->PairwiseCipher,
             .GroupCipher = Station->GroupCipher, .GroupManagementCipher = Station->GroupManagementCipher,
             .Akm = Station->Akm, .ManagementFrameProtection = Station->Mfp,
             .AssocIes = Station->AssocIes, .AssocIeBytes = Station->AssocIeBytes,
             .ListenInterval = 10,
+            .HavePmkid = Bss->HavePmkid,
         };
+        if (Bss->HavePmkid)
+            memcpy(Request.Pmkid, Bss->Pmkid, sizeof(Request.Pmkid));
+        if (Station->HavePreviousBssid)
+            MacCopy(Request.CurrentAp, Station->PreviousBssid);
         MacCopy(Request.Bssid, Bss->Bssid);
         MTK_WLAN_STATUS Status = MtkWlanConnect(Station->Core, &Request);
         if (Status == MtkWlanPending) {
-            Station->Link = Station->AuthAlgorithm == MTK_WLAN_AUTH_SAE ? StationLinkSaeCommit : StationLinkJoining;
+            Station->Link = Request.AuthAlgorithm == MTK_WLAN_AUTH_SAE ? StationLinkSaeCommit : StationLinkJoining;
+            Station->PmkidAttempt = Bss->HavePmkid;
             MacCopy(Station->Bssid, Bss->Bssid);
             Station->Channel = Bss->Channel;
-            if (Station->AuthAlgorithm == MTK_WLAN_AUTH_SAE)
+            if (Request.AuthAlgorithm == MTK_WLAN_AUTH_SAE)
                 Station->RequestSae = true;
             return Status;
         }
@@ -437,6 +450,12 @@ static void Association(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
         Station->PairwiseKey = false;
         LinkStatus(Station, true);
         CompleteTask(Station, &Station->Connect, STATUS_SUCCESS);
+    } else if (!Station->CancelConnect && Station->PmkidAttempt && Station->CandidateIndex) {
+        /* A rejected cached PMKID falls back to a full authentication with
+         * this BSS before moving to another candidate. */
+        Station->Candidates[--Station->CandidateIndex].HavePmkid = false;
+        Station->Link = StationLinkIdle;
+        Station->TryNextCandidate = true;
     } else if (!Station->CancelConnect && Station->CandidateIndex < Station->CandidateCount) {
         Station->Link = StationLinkIdle;
         Station->TryNextCandidate = true;
@@ -444,6 +463,7 @@ static void Association(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
         Station->Link = StationLinkIdle;
         CompleteTask(Station, &Station->Connect, (uint32_t)StatusOf(Result->Status));
     }
+    Station->PmkidAttempt = false;
     Station->Os->Record(Station->Os->Context);
 }
 
@@ -593,7 +613,8 @@ void StationStopped(STATION *Station)
     Station->Core = NULL;
     Station->Link = StationLinkIdle;
     Station->TryNextCandidate = Station->ScanAgain = Station->CancelConnect = false;
-    Station->SaePending = Station->RequestSae = false;
+    Station->SaePending = Station->RequestSae = Station->PmkidAttempt =
+        Station->HavePreviousBssid = false;
     Station->PortOpen = Station->PairwiseKey = false;
 }
 
@@ -698,8 +719,11 @@ static int32_t ConnectCommand(STATION *Station, STATION_TASK Task, const uint8_t
     }
     if (Status != NDIS_STATUS_SUCCESS)
         return Status;
-    if (Station->Link == StationLinkConnected)
+    Station->HavePreviousBssid = Station->Link == StationLinkConnected;
+    if (Station->HavePreviousBssid) {
+        MacCopy(Station->PreviousBssid, Station->Bssid);
         (void)MtkWlanDisconnect(Station->Core, 3);
+    }
     if (Station->Scan.Active)
         (void)MtkWlanScanAbort(Station->Core);
     ++Station->Diag->Connects;
