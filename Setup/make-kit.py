@@ -173,6 +173,8 @@ def peripheral_features(table_id, data):
     if table_id == 'DSDT' and b'HXT0\x08_HID\x0dHANA8313\0' in data:
         found.add('himax_pen')
     if table_id == 'T70CAM':
+        if b'I2C2\x08_HID\x0dHANA6789\0' in data:
+            found.add('camera_i2c2')
         endpoints = {addr for addr in (12, 14)
                      if bytes([addr, 0]) + b'\\_SB.I2C8\0' in data}
         if len(endpoints) == 1:
@@ -381,6 +383,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         ('scp_sensors', 'HANA67A0', 'MtkSensors', (0, 2, 4, 2), 'MtkSensors.dll'),
         ('himax_pen', 'HANA8313', 'HimaxTouch', (0, 1, 12, 1), 'HimaxTouch.sys'),
         ('physical_buttons', 'HANA6790', 'MtkButtons', (0, 1, 5, 0), 'MtkButtons.sys'),
+        ('camera_i2c2', 'HANA6789', 'MtkI2c', (0, 1, 4, 3), 'MtkI2c.sys'),
         ('rear_focus', 'HANA67AB', 'MtkCameraHub', (0, 1, 1, 2), 'MtkCameraHub.sys'),
         ('rear_focus', 'HANA67A9', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
         ('rear_focus', 'HANA67AA', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),

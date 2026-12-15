@@ -12,6 +12,11 @@ them into NV12 or YUY2 for the Windows camera stack.
 | rear (`cam0`) | OV13B10 (`0x36`, `0x10`), OV13855 (`0x10`, `0x36`) | bus at `0x11eb2000` | 4 lanes | MCLK on GPIO128, CAMTG3 |
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | 2 lanes | MCLK on GPIO126, CAMTG1 |
 
+The auxiliary slot in the stock tree uses I2C2 at `0x11eb0000`. MtkI2c
+0.1.4.3 supports its controller and GPIO134/135. The DT lists GC6153
+and GC030A candidates. Sensor population and CSI routing remain unverified,
+so CAMS leaves the slot unpowered and exposes only the two endpoints above.
+
 The supplies (AVDD, DVDD, DOVDD, AFVDD) are GPIO-switched and shared by
 both slots; each slot has its own PDN and RST. The power, identification,
 init, mode and stream sequences come from the stock imgsensor driver

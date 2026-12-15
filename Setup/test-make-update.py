@@ -31,6 +31,9 @@ def test(release):
     assert set(tables) == set(installed) and installed['DSDT'] == tables['DSDT']
     assert hashlib.sha256(boot).hexdigest() == original['boot_b.img']
     assert not kit['peripheral_features']('T70CAM', b'GPU0')
+    bus = b'I2C2\x08_HID\x0dHANA6789\0'
+    assert kit['peripheral_features']('T70CAM', bus) == {'camera_i2c2'}
+    assert not kit['peripheral_features']('T70CAM', bus.replace(b'I2C2', b'I2C4'))
     reject(lambda: kit['peripheral_features']('T70CAM', b'\x0c\0\\_SB.I2C8\0'), 'only one')
     assert not kit['peripheral_features']('DSDT', b'SNS0\x08_HID\x0dHANA67A0\0')
     with tempfile.TemporaryDirectory() as tmp:
@@ -40,7 +43,8 @@ def test(release):
         assert report['packages'] == len(packages) == len(versions)
         assert report['versions'] == versions
         assert set(report['windows_target_peripherals']) == {
-            'MtkSensors', 'HimaxTouch', 'MtkButtons', 'MtkBtif', 'MtkThermal', 'MtkCamera', 'MtkCameraHub'}
+            'MtkSensors', 'HimaxTouch', 'MtkButtons', 'MtkBtif', 'MtkThermal', 'MtkCamera', 'MtkCameraHub'} | (
+                {'MtkI2c'} if 'camera_i2c2' in features else set())
         index, count = update['INDEX']['build_index'](output)
         assert count == len(packages) and index == (output/'Files.sha256').read_bytes()
         for path in source.rglob('*'):
@@ -54,6 +58,19 @@ def test(release):
             return kit['paired_driver_report'](drivers, packages, ids, features=features)
 
         verify()
+        i2c = drivers/'MtkI2c'/packages['MtkI2c']
+        saved = i2c.read_bytes()
+        encoding = 'utf-16' if saved.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+        current = versions['MtkI2c\\'+packages['MtkI2c']]
+
+        def check_bus():
+            return kit['paired_driver_report'](drivers, packages, ids, features=features | {'camera_i2c2'})
+
+        i2c.write_bytes(saved.decode(encoding).replace(current, '0.1.4.2').encode(encoding))
+        reject(check_bus, 'MtkI2c 0.1.4.3')
+        i2c.write_bytes(saved.decode(encoding).replace(current, '0.1.4.3').encode(encoding))
+        assert 'MtkI2c' in check_bus()['windows_target_peripherals']
+        i2c.write_bytes(saved)
         for name, old in (('MtkSensors', '0.2.1.0'), ('HimaxTouch', '0.1.10.0'),
                           ('MtkCameraHub', '0.1.1.1'), ('MtkBtif', '1.0.8.0'),
                           ('MtkThermal', '0.1.2.0'), ('MtkBattery', '0.1.5.9')):

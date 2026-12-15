@@ -48,11 +48,11 @@ static PCM_PARTIAL_RESOURCE_DESCRIPTOR WdfCmResourceListGetDescriptor(WDFCMRESLI
 #define CHECK(X) do {Checks++;if(!(X)){fprintf(stderr,"line %d: %s\n",__LINE__,#X);abort();}}while(0)
 '''
 tests=r'''
-#define INSTANCES 5
+#define INSTANCES 6
 static void Setup(unsigned Instance) {
- const ULONGLONG Bases[INSTANCES]={0x11e00000,0x11e01000,0x1101a000,0x11eb1000,0x11eb2000};
- const ULONGLONG Dmas[INSTANCES]={0x10217080,0x10217100,0x10217480,0x10217300,0x10217600};
- const ULONG Gsis[INSTANCES]={176,177,182,180,184};
+ const ULONGLONG Bases[INSTANCES]={0x11e00000,0x11e01000,0x1101a000,0x11eb1000,0x11eb2000,0x11eb0000};
+ const ULONGLONG Dmas[INSTANCES]={0x10217080,0x10217100,0x10217480,0x10217300,0x10217600,0x10217180};
+ const ULONG Gsis[INSTANCES]={176,177,182,180,184,178};
  memset(R,0,sizeof(R)); Count[0]=Count[1]=3; Missing=0;
  for(unsigned P=0;P<2;P++) {
   R[P][0].Type=R[P][1].Type=CmResourceTypeMemory;
@@ -79,8 +79,8 @@ int main(void) {
   }
   /* Each controller accepts only its own APDMA channel and GSI. */
   for(unsigned J=0;J<INSTANCES;J++) if(J!=I) {
-   const ULONGLONG Dmas[INSTANCES]={0x10217080,0x10217100,0x10217480,0x10217300,0x10217600};
-   const ULONG Gsis[INSTANCES]={176,177,182,180,184};
+   const ULONGLONG Dmas[INSTANCES]={0x10217080,0x10217100,0x10217480,0x10217300,0x10217600,0x10217180};
+   const ULONG Gsis[INSTANCES]={176,177,182,180,184,178};
    Setup(I);R[0][1].u.Memory.Start.QuadPart=R[1][1].u.Memory.Start.QuadPart=Dmas[J];CHECK(ResourcesValid((void*)1,(void*)2)!=0);
    Setup(I);R[0][2].u.Interrupt.Vector=Gsis[J];CHECK(ResourcesValid((void*)1,(void*)2)!=0);
   }

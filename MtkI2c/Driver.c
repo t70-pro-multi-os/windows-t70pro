@@ -374,7 +374,8 @@ static NTSTATUS ResourcesValid(WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
   if (Base==0x11e00000) { Dma=0x10217080; Gsi=176; }
   else if (Base==0x11e01000) { Dma=0x10217100; Gsi=177; }
   else if (Base==I2C6_BASE) { Dma=0x10217480; Gsi=182; }
-  /* Camera buses on the IMP_IIC_WRAP_EN wrapper: I2C4 and I2C8. */
+  /* Camera buses on the IMP_IIC_WRAP_EN wrapper: I2C2, I2C4 and I2C8. */
+  else if (Base==0x11eb0000) { Dma=0x10217180; Gsi=178; }
   else if (Base==0x11eb1000) { Dma=0x10217300; Gsi=180; }
   else if (Base==0x11eb2000) { Dma=0x10217600; Gsi=184; }
   else return STATUS_DEVICE_CONFIGURATION_ERROR;
