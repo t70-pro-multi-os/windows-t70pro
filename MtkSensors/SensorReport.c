@@ -21,6 +21,7 @@ static const MTK_WIN_SENSOR_LIMITS Limits[MtkWinSensorCount] = {
     [MtkWinGeomagneticOrientation] = { 20U, 100U, 200U, { 10.0f, 0.0f, 0.0f } },
     [MtkWinGravityVector] = { 10U, 100U, 200U, { 0.02f, 0.02f, 0.02f } },
     [MtkWinLinearAccelerometer] = { 10U, 100U, 200U, { 0.02f, 0.02f, 0.02f } },
+    [MtkWinSimpleOrientation] = { 120U, 120U, 120U, { 0.0f, 0.0f, 0.0f } },
 };
 
 unsigned MtkWinThresholdCount(MTK_WIN_SENSOR Sensor)
@@ -31,7 +32,7 @@ unsigned MtkWinThresholdCount(MTK_WIN_SENSOR Sensor)
     case MtkWinAmbientLight: return 2;
     case MtkWinPedometer: case MtkWinOrientation: case MtkWinRelativeOrientation:
     case MtkWinGeomagneticOrientation: return 1;
-    default: return 0; /* proximity has none; it reports changes only */
+    default: return 0; /* discrete sensors report changes without thresholds */
     }
 }
 
@@ -207,6 +208,8 @@ int MtkReportDue(const MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
     switch (Sensor) {
     case MtkWinProximity:
         return (Values[0] != 0.0f) != (State->LastCount != 0U);
+    case MtkWinSimpleOrientation:
+        return Values[0] != State->Last[0];
     case MtkWinPedometer: {
         if (!IntervalElapsed(State, TimeNs) || !Finite(Values[0]) || Values[0] < 0.0f) return 0;
         const float Grown = Values[0] - (float)State->LastCount;

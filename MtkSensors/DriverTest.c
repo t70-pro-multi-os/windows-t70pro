@@ -112,7 +112,7 @@ static struct {
     unsigned NotifyCount;
     UCHAR Ack[4][MTK_HUB_ACK_BYTES];
     unsigned AckCount;
-    BOOLEAN NoReady, EmptyList, StaleOnce;
+    BOOLEAN NoReady, EmptyList, StaleOnce, NoDeviceOrientation;
     unsigned DropAcks;
     unsigned Flood;          /* unusable acknowledgements still to send, one per ms */
     int RefuseCommand, RefuseType; /* RefuseType -1: any hub type */
@@ -215,7 +215,7 @@ static const struct { UCHAR Type; ULONG Gain; const char *Name, *Vendor; } ListE
     { 4, 1000, "icm4n607", "invensense" }, { 5, 1, "stk3x1x", "sensortek" }, { 8, 1, "stk3x1x", "sensortek" },
     { 9, 1000, "gravity", "mtk" }, { 10, 1000, "linear", "mtk" }, { 11, 1000000, "rotvec", "mtk" },
     { 15, 1000000, "gamerotvec", "mtk" }, { 19, 1, "step_counter", "mtk" }, { 20, 1000000, "geomagrotvec", "mtk" },
-    { 35, 1000, "acc_uncal", "invensense" },
+    { MtkHubDeviceOrientation, 1, "devori", "mtk" }, { 35, 1000, "acc_uncal", "invensense" },
 };
 
 static void AnswerList(void)
@@ -224,6 +224,7 @@ static void AnswerList(void)
     ULONG Bytes = 0;
     Scp.ListRequests++;
     for (unsigned I = 0; I < sizeof(ListEntries) / sizeof(ListEntries[0]); ++I) {
+        if (Scp.NoDeviceOrientation && ListEntries[I].Type == MtkHubDeviceOrientation) continue;
         UCHAR *E = Ring + MTK_HUB_RING_HEADER + Bytes;
         memset(E, 0, MTK_HUB_LIST_ENTRY_BYTES);
         E[0] = ListEntries[I].Type;
@@ -548,7 +549,7 @@ static void BringUpTest(void)
     /* Ring headers {rp, wp, buffer, item} as stock lays them out. */
     CHECK(DataMem[0] == 0 && DataMem[1] == 0 && DataMem[2] == 1048536 && DataMem[3] == 36);
     CHECK(AuxMem[2] == ((0x10000U - 16U) / 76U) * 76U && AuxMem[3] == 76);
-    CHECK(AuxMem[0x10000 / 4 + 2] == 4080 && AuxMem[0x10000 / 4 + 3] == 40 && AuxMem[0x10000 / 4] == 13U * 40U);
+    CHECK(AuxMem[0x10000 / 4 + 2] == 4080 && AuxMem[0x10000 / 4 + 3] == 40 && AuxMem[0x10000 / 4] == 14U * 40U);
     CHECK(AuxMem[0x11000 / 4 + 2] == 8080 && AuxMem[0x13000 / 4 + 2] == 192 && AuxMem[0x13100 / 4 + 3] == 64);
     /* Every listed type with a Windows sensor, nothing else. */
     CHECK(SensorCount == MtkWinSensorCount && DeviceContext.Diag.CreatedMask == (1U << MtkWinSensorCount) - 1U);
@@ -560,9 +561,10 @@ static void BringUpTest(void)
     CHECK(DeviceContext.Sensors[MtkWinAccelerometer].Model[0] == L'i' && DeviceContext.Sensors[MtkWinMagnetometer].Manufacturer[0] == L'q');
     /* Diagnostic record: magic, layout, last stage, list and flushed writes. */
     CHECK(Diag()->Magic == MTK_SENSORS_DIAG_MAGIC && Diag()->Version == 1 && Diag()->Bytes == MTK_SENSORS_DIAG_BYTES);
-    CHECK(Diag()->Stage == MtkSnsStageSensors && Diag()->FailedStage == 0 && Diag()->ListCount == 13);
+    CHECK(Diag()->Stage == MtkSnsStageSensors && Diag()->FailedStage == 0 && Diag()->ListCount == 14);
     CHECK(Diag()->ListMask[0] == ((1U << 1) | (1U << 2) | (1U << 3) | (1U << 4) | (1U << 5) | (1U << 8) | (1U << 9) | (1U << 10) |
-                                  (1U << 11) | (1U << 15) | (1U << 19) | (1U << 20)) && Diag()->ListMask[1] == (1U << 3));
+                                  (1U << 11) | (1U << 15) | (1U << 19) | (1U << 20) | (1U << MtkHubDeviceOrientation)) &&
+          Diag()->ListMask[1] == (1U << 3));
     CHECK(Diag()->DataPhys == (uint64_t)DATA_PHYS && Diag()->AuxPhys == (uint64_t)AUX_PHYS && Flushes >= 8);
     CHECK(SnsD0Entry(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && Scp.LogCount == 5);
 }
@@ -727,6 +729,48 @@ static void DataTest(void)
         CHECK(Reports[Acc] == Before + 40 && DataMem[0] == Scp.DataWrite);
     }
     CHECK(Depth == 0 && BadAccess == 0 && Diag()->Reports >= 16);
+}
+
+static void SimpleOrientationTest(void)
+{
+    const ULONG PanelOrientation[] = {
+        SimpleDeviceOrientation_Rotated270DegreesCounterclockwise,
+        SimpleDeviceOrientation_NotRotated,
+        SimpleDeviceOrientation_Rotated90DegreesCounterclockwise,
+        SimpleDeviceOrientation_Rotated180DegreesCounterclockwise,
+    };
+    const unsigned Index = Slot(MtkWinSimpleOrientation);
+    const SENSOROBJECT Sensor = Object(MtkWinSimpleOrientation);
+    const SENSOR_COLLECTION_LIST *Description = &DeviceContext.Sensors[MtkWinSimpleOrientation].Enumeration.List;
+    CHECK(SnsGuidEqual(&CreatedType[Index], &GUID_SensorType_SimpleDeviceOrientation));
+    CHECK(Description->Count == 7 && SnsKeyEqual(&Description->List[6].Key, &DEVPKEY_Sensor_IsPrimary) &&
+          Description->List[6].Value.boolVal == VARIANT_TRUE);
+    CHECK(SnsStart(Sensor) == STATUS_SUCCESS && Scp.Enabled[MtkHubDeviceOrientation] &&
+          Scp.Period[MtkHubDeviceOrientation] == 120000000ULL);
+    for (unsigned Quadrant = 0; Quadrant < sizeof(PanelOrientation) / sizeof(PanelOrientation[0]); ++Quadrant) {
+        Item(MtkHubDeviceOrientation, MtkHubActionData, 0, Scp.ScpNs, (LONG)Quadrant, 0, 0);
+        Item(MtkHubDeviceOrientation, MtkHubActionData, 0, Scp.ScpNs, (LONG)Quadrant, 0, 0);
+        Notify((LONG)Scp.DataWrite); Fire();
+        const SENSOR_COLLECTION_LIST *Data = Last(MtkWinSimpleOrientation);
+        CHECK(Reports[Index] == Quadrant + 1 && Data->Count == 2);
+        CHECK(SnsKeyEqual(&Data->List[0].Key, &PKEY_SensorData_Timestamp) && Data->List[0].Value.vt == VT_FILETIME);
+        CHECK(SnsKeyEqual(&Data->List[1].Key, &PKEY_SensorData_SimpleDeviceOrientation) &&
+              Data->List[1].Value.vt == VT_UI4 && Data->List[1].Value.ulVal == PanelOrientation[Quadrant]);
+    }
+    Item(MtkHubDeviceOrientation, MtkHubActionData, 0, Scp.ScpNs, -1, 0, 0);
+    Item(MtkHubDeviceOrientation, MtkHubActionData, 0, Scp.ScpNs, 4, 0, 0);
+    Notify((LONG)Scp.DataWrite); Fire();
+    CHECK(Reports[Index] == 4);
+    CHECK(SnsStop(Sensor) == STATUS_SUCCESS && !Scp.Enabled[MtkHubDeviceOrientation]);
+}
+
+static void NoDeviceOrientationTest(void)
+{
+    Fresh();
+    Scp.NoDeviceOrientation = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount - 1);
+    CHECK(Object(MtkWinAccelerometer) != NULL && Object(MtkWinSimpleOrientation) == NULL);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
 static void PowerTest(void)
@@ -1024,6 +1068,7 @@ int TestMain(void)
     BringUpTest();
     PropertyTest();
     DataTest();
+    SimpleOrientationTest();
     PowerTest();
     RobustnessTest();
     FailureTest();
@@ -1033,6 +1078,7 @@ int TestMain(void)
     D0EnableRefusedTest();
     RestartShareFailureTest();
     RestartEnableRefusedTest();
+    NoDeviceOrientationTest();
     CHECK(Depth == 0);
     return (int)Failure;
 }

@@ -59,6 +59,7 @@ stock HAL's.
 | Proximity (object) | 8 |
 | Pedometer | 19 |
 | Orientation, RelativeOrientation, GeomagneticOrientation | 11, 15, 20 |
+| SimpleDeviceOrientation (display auto-rotation) | 27 |
 
 ## Diagnostics
 

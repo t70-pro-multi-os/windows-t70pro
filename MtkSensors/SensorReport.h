@@ -38,6 +38,7 @@ typedef enum {
     MtkWinGeomagneticOrientation,  /* geomagnetic rotation vector */
     MtkWinGravityVector,
     MtkWinLinearAccelerometer,
+    MtkWinSimpleOrientation,
     MtkWinSensorCount
 } MTK_WIN_SENSOR;
 
@@ -47,8 +48,8 @@ typedef enum {
 #define MTK_WIN_MAG_HIGH 3U
 
 /*
- * Values are four floats: vectors use [0..2]; light, proximity (0/1) and the
- * step count use [0]; quaternions are X, Y, Z, W.
+ * Values are four floats: vectors use [0..2]; light, proximity (0/1),
+ * step count and simple orientation use [0]; quaternions are X, Y, Z, W.
  */
 #define MTK_REPORT_VALUES 4
 
@@ -112,7 +113,7 @@ int MtkReportSetThresholds(MTK_REPORT_STATE *State, MTK_WIN_SENSOR Sensor,
  *  - vectors: any axis changed by at least its threshold; all zero streams;
  *  - light: both the relative and the absolute change are met; both zero
  *    streams;
- *  - proximity: only a change of the detection state, interval ignored;
+ *  - proximity and simple orientation: report state changes immediately;
  *  - pedometer: the step count grew by at least the threshold;
  *  - orientations: the rotation since the last report reached the angle.
  */

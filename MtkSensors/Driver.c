@@ -211,6 +211,9 @@ static const SNS_KIND SnsKinds[MtkWinSensorCount] = {
         { &PKEY_SensorData_Timestamp, &PKEY_SensorData_AccelerationX_Gs, &PKEY_SensorData_AccelerationY_Gs, &PKEY_SensorData_AccelerationZ_Gs },
         { &PKEY_SensorData_AccelerationX_Gs, &PKEY_SensorData_AccelerationY_Gs, &PKEY_SensorData_AccelerationZ_Gs },
         4.0f, 0.0012f / MTK_STANDARD_GRAVITY },
+    [MtkWinSimpleOrientation] = { MtkHubDeviceOrientation, &GUID_SensorType_SimpleDeviceOrientation, &GUID_SensorCategory_Orientation, 2,
+        { &PKEY_SensorData_Timestamp, &PKEY_SensorData_SimpleDeviceOrientation },
+        { NULL }, 0.0f, 0.0f },
 };
 
 /* Fixed persistent ids: {5C1E0D3A-8F42-4B6E-9A71-3D2C6B8E40xx}, xx = MTK_WIN_SENSOR. */
@@ -415,6 +418,14 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
         Values[0] = Scaled[0] < 1.0f ? 1.0f : 0.0f;
         Values[1] = Scaled[0] < 0.0f ? 0.0f : Scaled[0] * 10.0f;
         break;
+    case MtkWinSimpleOrientation: {
+        /* Android quadrants are counterclockwise. Android state 1 puts
+         * +Xa up, which is +Yw and therefore upright on this panel. */
+        uint32_t Quadrant = (uint32_t)Item->Value[0];
+        if (Quadrant > 3U) return FALSE;
+        Values[0] = (float)((Quadrant + 3U) % 4U);
+        break;
+    }
     case MtkWinPedometer:
         Steps = Item->Value[0] < 0 ? 0U : (uint32_t)Item->Value[0];
         Values[0] = (float)Steps;
@@ -450,6 +461,9 @@ static BOOLEAN SnsConvert(SNS_DEVICE *D, SNS_SENSOR *S, const MTK_HUB_ITEM *Item
     case MtkWinProximity:
         SnsSetBool(&Pairs[1], Values[0] != 0.0f);
         SnsSetUlong(&Pairs[2], (ULONG)Values[1]);
+        break;
+    case MtkWinSimpleOrientation:
+        SnsSetUlong(&Pairs[1], (ULONG)Values[0]);
         break;
     case MtkWinPedometer:
         SnsSetBool(&Pairs[1], Reset);
@@ -964,7 +978,10 @@ static VOID SnsDescribe(SNS_DEVICE *D, SNS_SENSOR *S)
     SnsSetKey(&P[Count], &DEVPKEY_Sensor_Model); P[Count].Value.vt = VT_LPWSTR; P[Count++].Value.pwszVal = S->Model;
     SnsSetKey(&P[Count], &DEVPKEY_Sensor_ConnectionType); SnsSetUlong(&P[Count++], SensorConnectionType_Integrated);
     SnsSetKey(&P[Count], &DEVPKEY_Sensor_PersistentUniqueId); P[Count].Value.vt = VT_CLSID; P[Count++].Value.puuid = &S->UniqueId;
-    if (S->Kind == MtkWinAccelerometer) { SnsSetKey(&P[Count], &DEVPKEY_Sensor_IsPrimary); SnsSetBool(&P[Count++], TRUE); }
+    if (S->Kind == MtkWinAccelerometer || S->Kind == MtkWinSimpleOrientation) {
+        SnsSetKey(&P[Count], &DEVPKEY_Sensor_IsPrimary);
+        SnsSetBool(&P[Count++], TRUE);
+    }
     if (S->Kind == MtkWinAmbientLight) { SnsSetKey(&P[Count], &DEVPKEY_LightSensor_AutoBrightnessPreferred); SnsSetBool(&P[Count++], TRUE); }
     if (S->Kind == MtkWinProximity) { SnsSetKey(&P[Count], &DEVPKEY_Sensor_ProximityType); SnsSetUlong(&P[Count++], ProximityType_ObjectProximity); }
     S->Enumeration.List.Count = Count;
