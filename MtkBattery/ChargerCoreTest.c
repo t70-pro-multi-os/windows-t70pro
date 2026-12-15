@@ -22,7 +22,8 @@ typedef struct {
   int FailPin;
   int FailReads;
   int StuckRegister;     /* writes to it are ignored, -1 none */
-  int FailDetection, TimeoutDetection;
+  int FailDetection, TimeoutDetection, FrozenClock;
+  unsigned DetectionDelays, LastStatusLag;
   int Bc12Polls;         /* reads of REG02 until detection completes */
   uint8_t Bc12Result;    /* VBUS_STAT the detection reports */
   unsigned Bc12Starts;
@@ -35,6 +36,10 @@ static int ChipRead(void *Context, uint8_t Register, uint8_t *Value) {
   if (Register == 0x02U && (C->Regs[2] & 0x02U) && C->Bc12Polls > 0 && --C->Bc12Polls == 0) {
     C->Regs[2] &= (uint8_t)~0x02U;
     C->Regs[0x0B] = (uint8_t)((C->Bc12Result << 5) | 0x04U | (C->Regs[0x0B] & 0x18U));
+  }
+  if (Register == 0x0BU && C->Bc12Starts && !C->Bc12Polls) {
+    C->Now += C->LastStatusLag;
+    C->LastStatusLag = 0;
   }
   *Value = C->Regs[Register];
   return 0;
@@ -58,7 +63,9 @@ static int ChipPin(void *Context, uint8_t Value) {
 }
 static int ChipDelay(void *Context, uint32_t Ms) {
   CHIP *C = Context;
-  C->Now += Ms;
+  /* Guard a broken implementation so the frozen-clock test also terminates. */
+  if (Ms == 50 && ++C->DetectionDelays > 40 && C->FrozenClock) return 1;
+  if (!C->FrozenClock) C->Now += Ms;
   return C->FailDetection;
 }
 static uint64_t ChipNow(void *Context) { return ((CHIP *)Context)->Now; }
@@ -105,6 +112,33 @@ int main(void) {
   MTK_CHARGER_CORE_IO Io = {&Chip, ChipRead, ChipWrite, ChipPin, ChipDelay, ChipNow};
   unsigned Writes;
 
+  /* Four 50 ms polls plus the last status transfer. Accept the deadline
+   * itself, but never classify a result delivered one millisecond late. */
+  for (unsigned Lag = 700; Lag <= 701; Lag++) {
+    ChipReset(&Chip);
+    MtkChargerCoreInitialize(&Core);
+    Plug(&Chip, 5000);
+    In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
+    Chip.Bc12Result = 3;
+    Chip.LastStatusLag = Lag;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    CHECK(Chip.DetectionDelays == 4 && !Chip.LastStatusLag);
+    CHECK(Core.Bc12Done == (Lag == 700));
+    CHECK(InputMa(&Chip) == (Lag == 700 ? 2050U : 500U));
+    if (Lag == 701) {
+      CHECK(!Core.Bc12UnknownResults && Core.Bc12 == MtkChargerBc12Unknown);
+      CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+      CHECK(Core.Bc12Done && Chip.Bc12Starts == 2);
+    }
+  }
+  ChipReset(&Chip);
+  MtkChargerCoreInitialize(&Core);
+  Plug(&Chip, 5000);
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
+  Chip.FrozenClock = Chip.TimeoutDetection = 1;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.DetectionDelays == 18 && !Core.Bc12Done && !Core.Bc12UnknownResults);
+  CHECK(Chip.Bc12Starts == 1 && InputMa(&Chip) == 500);
   /* Detection errors must not become the stock completed-unknown fallback. */
   for (unsigned Failure = 0; Failure < 5; ++Failure) {
     ChipReset(&Chip);

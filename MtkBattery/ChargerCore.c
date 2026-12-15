@@ -71,6 +71,7 @@
 #define BC12_VINDPM_MV 5000U
 #define BC12_TIMEOUT_MS 900U
 #define BC12_POLL_MS 50U
+#define BC12_MAX_POLLS ((BC12_TIMEOUT_MS + BC12_POLL_MS - 1U) / BC12_POLL_MS)
 /* Limit disruptive detection bursts on a persistently unreadable charger. */
 #define BC12_RETRY_MS 30000U
 
@@ -426,17 +427,23 @@ RunBc12 (
     return;
   }
   Start = Io->NowMs(Io->Context);
-  for (;;) {
+  /* A delayed wake or a slow SPB transaction may cross the conversion
+   * deadline. Bound the loop even when the time source stops advancing. */
+  for (uint32_t Poll = 0; Poll < BC12_MAX_POLLS; ++Poll) {
     if (Io->DelayMs(Io->Context, BC12_POLL_MS) != 0 ||
+        Io->NowMs(Io->Context) - Start > BC12_TIMEOUT_MS ||
         Io->Read(Io->Context, REG_CONTROL2, &Value) != 0) {
       break;
     }
     Core->Regs[REG_CONTROL2] = Value;
+    if (Io->NowMs(Io->Context) - Start > BC12_TIMEOUT_MS) break;
     if ((Value & REG02_FORCE_DPDM) == 0U &&
         Io->Read(Io->Context, REG_STATUS, &Value) == 0) {
       Core->Regs[REG_STATUS] = Value;
       Decode(Core);
-      if (!Core->VbusPresent) break;
+      /* Retain fresh offline evidence, but never raise a source limit
+       * from a late completion. */
+      if (!Core->VbusPresent || Io->NowMs(Io->Context) - Start > BC12_TIMEOUT_MS) break;
       if ((Value & REG0B_PG) != 0U) {
         Stat = (uint8_t)(Value >> 5);
         break;
