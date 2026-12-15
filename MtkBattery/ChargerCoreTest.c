@@ -330,6 +330,38 @@ int main(void) {
   MtkChargerCorePolicy(&Core, &In, &T);
   CHECK(T.InputMa == 100 && (T.Limits & MTK_CHARGER_LIMIT_NO_INPUT));
 
+  /* Leave inherited isolation alone. Restore only our own verified changes. */
+  ChipReset(&Chip);
+  MtkChargerCoreInitialize(&Core);
+  Chip.Regs[0] = 0xC2;
+  CHECK(MtkChargerCoreSuspendInput(&Core, &Io) == MtkChargerCoreOk);
+  CHECK(MtkChargerCoreRestoreInput(&Core, &Io) == MtkChargerCoreOk && Chip.Writes == 0);
+  Chip.Regs[0] = 0x42;
+  CHECK(MtkChargerCoreSuspendInput(&Core, &Io) == MtkChargerCoreOk && Core.SinkIsolationOwned);
+  Writes = Chip.Writes;
+  Chip.FailReads = 1;
+  CHECK(MtkChargerCoreRestoreInput(&Core, &Io) == MtkChargerCoreIoError);
+  Chip.FailReads = 0;
+  Chip.Regs[0x14] = 0;
+  CHECK(MtkChargerCoreRestoreInput(&Core, &Io) == MtkChargerCoreUnsupported);
+  Chip.Regs[0x14] = 0x20;
+  Chip.Regs[3] |= 0x20;
+  CHECK(MtkChargerCoreRestoreInput(&Core, &Io) == MtkChargerCoreInvalid);
+  Chip.Regs[3] &= ~0x20;
+  Chip.Regs[0x0B] = 0xE0;
+  CHECK(MtkChargerCoreRestoreInput(&Core, &Io) == MtkChargerCoreInvalid);
+  CHECK(Chip.Writes == Writes && Core.SinkIsolationOwned);
+  Chip.Regs[0x0B] = 4;
+  Chip.StuckRegister = 0;
+  CHECK(MtkChargerCoreRestoreInput(&Core, &Io) == MtkChargerCoreVerifyError);
+  CHECK(Core.SinkIsolationOwned && Chip.Regs[0] == 0xC2);
+  Chip.StuckRegister = -1;
+  CHECK(MtkChargerCoreRestoreInput(&Core, &Io) == MtkChargerCoreOk);
+  CHECK(!Core.SinkIsolationOwned && Chip.Regs[0] == 0x42 && Chip.PinWrites == 0);
+  Chip.Regs[0] = 0x26;
+  CHECK(MtkChargerCoreSuspendInput(&Core, &Io) == MtkChargerCoreOk);
+  CHECK(MtkChargerCoreRestoreInput(&Core, &Io) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+
   printf("MtkChargerCoreTest passed, checks=%u\n", Checks);
   return 0;
 }

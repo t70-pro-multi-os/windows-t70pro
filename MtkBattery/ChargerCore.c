@@ -501,6 +501,8 @@ MtkChargerCoreSuspendInput (
   }
   After = Before;
   if (!(Before & REG00_EN_HIZ)) {
+    /* A failed bus completion may still have changed the device. */
+    Core->SinkIsolationOwned = 1;
     if (Io->Write(Io->Context, REG_INPUT, (uint8_t)(Before | REG00_EN_HIZ)) != 0) {
       Core->WriteFailures++;
       return MtkChargerCoreIoError;
@@ -511,6 +513,45 @@ MtkChargerCoreSuspendInput (
     }
   }
   Core->Regs[REG_INPUT] = After;
+  return MtkChargerCoreOk;
+}
+
+/* Called only after the owner has excluded an active boost. Never restore
+ * a negotiated current after the port has relinquished its contract. */
+MTK_CHARGER_CORE_RESULT
+MtkChargerCoreRestoreInput (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_IO *Io
+  )
+{
+  uint8_t Part, Control, Status, Input, After;
+  if (!Core || !Io || !Io->Read || !Io->Write) return MtkChargerCoreInvalid;
+  if (!Core->SinkIsolationOwned) return MtkChargerCoreOk;
+  if (Io->Read(Io->Context, REG_PART, &Part) ||
+      Io->Read(Io->Context, REG_CONTROL3, &Control) ||
+      Io->Read(Io->Context, REG_STATUS, &Status) ||
+      Io->Read(Io->Context, REG_INPUT, &Input)) {
+    Core->ReadFailures++;
+    return MtkChargerCoreIoError;
+  }
+  if (!MtkChargerCorePartSupported(Part)) return MtkChargerCoreUnsupported;
+  if ((Control & REG03_OTG_CFG) || (Status >> 5) == 7U) return MtkChargerCoreInvalid;
+  if (Input & REG00_EN_HIZ) {
+    /* Keep EN_ILIM and any lower limit. Leave charge and thermal controls alone. */
+    uint8_t Target = (uint8_t)((Input & 0x40U) | Min32(Input & 0x3FU, InputCode(USB_DEFAULT_MA)));
+    if (Io->Write(Io->Context, REG_INPUT, Target)) {
+      Core->WriteFailures++;
+      return MtkChargerCoreIoError;
+    }
+    if (Io->Read(Io->Context, REG_INPUT, &After) || After != Target) {
+      Core->VerifyFailures++;
+      return MtkChargerCoreVerifyError;
+    }
+    Input = After;
+  }
+  Core->Regs[REG_INPUT] = Input;
+  Core->SinkIsolationOwned = 0;
+  Core->HaveTarget = 0;
   return MtkChargerCoreOk;
 }
 
@@ -599,6 +640,7 @@ MtkChargerCorePoll (
     Core->State = MtkChargerCoreFault;
     return MtkChargerCoreVerifyError;
   }
+  Core->SinkIsolationOwned = 0;
   Core->Target = Target;
   Core->HaveTarget = 1;
   if (Kick(Core, Io) != 0) {

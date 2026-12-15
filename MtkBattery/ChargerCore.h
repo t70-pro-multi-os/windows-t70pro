@@ -81,7 +81,8 @@ typedef struct {
   uint8_t State;              /* MTK_CHARGER_CORE_STATE */
   uint8_t PinLevel;           /* GPIO48 level last written, 0xFF unknown */
   uint8_t HaveTarget;
-  uint8_t Reserved[2];
+  uint8_t SinkIsolationOwned;  /* BAT0 set Hi-Z during a role transition */
+  uint8_t Reserved;
   MTK_CHARGER_CORE_TARGET Target;
   uint32_t VbusMv;
   uint32_t VsysMv;
@@ -116,6 +117,8 @@ MTK_CHARGER_CORE_RESULT MtkChargerCorePoll(MTK_CHARGER_CORE *Core, const MTK_CHA
 MTK_CHARGER_CORE_RESULT MtkChargerCoreSample(MTK_CHARGER_CORE *Core, const MTK_CHARGER_CORE_IO *Io);
 /* Assert and verify SC89890H input Hi-Z while BAT0 owns a non-sourcing port. */
 MTK_CHARGER_CORE_RESULT MtkChargerCoreSuspendInput(MTK_CHARGER_CORE *Core,
+                                                 const MTK_CHARGER_CORE_IO *Io);
+MTK_CHARGER_CORE_RESULT MtkChargerCoreRestoreInput(MTK_CHARGER_CORE *Core,
                                                  const MTK_CHARGER_CORE_IO *Io);
 uint8_t MtkChargerCorePartSupported(uint8_t Reg14);
 
