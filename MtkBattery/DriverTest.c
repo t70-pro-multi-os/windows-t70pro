@@ -68,7 +68,8 @@ static unsigned HeldState, HeldSample, HeldClass;
 static unsigned SnapshotCalls, VoltageCalls, TemperatureCalls, CurrentCalls;
 static unsigned LeaseCalls, ReadCalls, ReleaseCalls, AcpiCalls;
 static unsigned DiagWrites, DischargedWrites, Flushes, OpenKeys, ChargerPolls, ChargerStops;
-static unsigned ChargerReasonWrites;
+static unsigned ChargerReasonWrites, FollowupQueued, InjectCooling;
+static LONG LastChargerTemp;
 static ULONGLONG DischargedValue;
 static ULONGLONG TestTime = 100000000U;
 static ULONG AcState;
@@ -126,6 +127,11 @@ static BOOLEAN TestTimerStop(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, BOOLEA
   UNREFERENCED_PARAMETER(Globals);
   CHECK(Timer == TEST_TIMER && Wait && !HeldState && !HeldSample && Device.Active == 0);
   TimerStops++; return TRUE;
+}
+static VOID TestWorkEnqueue(PWDF_DRIVER_GLOBALS Globals, WDFWORKITEM Work) {
+  UNREFERENCED_PARAMETER(Globals);
+  CHECK(Work == TEST_WORK && Device.Active && Device.WorkQueued && !HeldSample);
+  FollowupQueued++;
 }
 static VOID TestWorkFlush(PWDF_DRIVER_GLOBALS Globals, WDFWORKITEM Work) {
   UNREFERENCED_PARAMETER(Globals);
@@ -289,7 +295,13 @@ NTSTATUS TestChargerStop(MTK_BATTERY_CHARGER *C) {
 BOOLEAN TestChargerPoll(MTK_BATTERY_CHARGER *C, const MTK_BATTERY_STATE *Battery,
                         MTK_BATTERY_CHARGER_STATE *State, USHORT *SystemMv) {
   IO_LOCKS(); CHECK(C == &Device.Charger);
-  CHECK((Device.StateValid && !Device.Core.ReanchorOnNextSample) == (Battery != NULL));
+  CHECK((Device.StateValid && !Device.Core.ReanchorOnNextSample && !Device.ConsecutiveFailures) == (Battery != NULL));
+  LastChargerTemp = Battery ? Battery->TemperatureDeciC : -999;
+  if (InjectCooling) {
+    InjectCooling = 0;
+    BatteryChargerRequestPoll(&Device);
+    BatteryChargerRequestPoll(&Device);
+  }
   ChargerPolls++; *State = ChargerReport; *SystemMv = ChargerSystemMv; return ChargerChanged;
 }
 BOOLEAN TestChargerWantsFastPoll(MTK_BATTERY_CHARGER *C) { UNREFERENCED_PARAMETER(C); return FALSE; }
@@ -317,6 +329,7 @@ int TestMain(void) {
   WdfTable[WdfWaitLockAcquireTableIndex] = (WDFFUNC)TestLockAcquire;
   WdfTable[WdfWaitLockReleaseTableIndex] = (WDFFUNC)TestLockRelease;
   WdfTable[WdfTimerStopTableIndex] = (WDFFUNC)TestTimerStop;
+  WdfTable[WdfWorkItemEnqueueTableIndex] = (WDFFUNC)TestWorkEnqueue;
   WdfTable[WdfWorkItemFlushTableIndex] = (WDFFUNC)TestWorkFlush;
   WdfTable[WdfWorkItemGetParentObjectTableIndex] = (WDFFUNC)TestWorkParent;
   WdfTable[WdfDeviceGetIoTargetTableIndex] = (WDFFUNC)TestIoTarget;
@@ -449,16 +462,42 @@ int TestMain(void) {
   ClassNotifications = 0; SnapshotCalls = 0; AcpiCalls = 0;
   BatterySampleWorkItem(TEST_WORK);
   CHECK(AcpiCalls == 1);
-  CHECK(ChargerPolls == 1 && Device.ChargerState == MtkBatteryChargerCharging && Device.SystemMv == 3950);
+  CHECK(ChargerPolls == 2 && Device.ChargerState == MtkBatteryChargerCharging && Device.SystemMv == 3950);
   CHECK(SnapshotCalls == 1 && Device.StateValid && Device.BatteryTag == MTK_BATTERY_TAG + 1 &&
         ClassNotifications == 1 && Device.WorkQueued == 0 && ChargerReasonWrites == 1);
   /* Nothing changed and the battery is not due: the charger cycle only. */
   ChargerChanged = FALSE; Device.WorkQueued = 1;
   BatterySampleWorkItem(TEST_WORK);
-  CHECK(ChargerPolls == 2 && SnapshotCalls == 1 && Device.WorkQueued == 0 && AcpiCalls == 1);
+  CHECK(ChargerPolls == 3 && SnapshotCalls == 1 && Device.WorkQueued == 0 && AcpiCalls == 1);
   Device.BatteryDue = 1; Device.WorkQueued = 1;
   BatterySampleWorkItem(TEST_WORK);
-  CHECK(ChargerPolls == 3 && SnapshotCalls == 2 && Device.BatteryDue == 0);
+  CHECK(ChargerPolls == 4 && SnapshotCalls == 2 && Device.BatteryDue == 0);
+
+  /* A new cap during the I/O must queue one follow-up, even if several
+   * requests coalesced while the charger worker was already running. */
+  Device.WorkQueued = 1;
+  FollowupQueued = 0;
+  InjectCooling = 1;
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(ChargerPolls == 5 && FollowupQueued == 1 && Device.ChargerDue && Device.WorkQueued);
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(ChargerPolls == 6 && FollowupQueued == 1 && !Device.ChargerDue && !Device.WorkQueued);
+
+  /* No extra timer tick to apply a new temperature or drop a stale one. */
+  Pmic.BatteryTemperatureDeciC = 605;
+  Device.WorkQueued = Device.BatteryDue = 1;
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(LastChargerTemp == 605 && ChargerPolls == 8 && !Device.WorkQueued);
+  SnapshotResult = MaliBusy;
+  VoltageResult = MaliBusy;
+  Device.WorkQueued = Device.BatteryDue = 1;
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(LastChargerTemp == -999 && Device.ConsecutiveFailures == 1 && Device.StateValid);
+  SnapshotResult = VoltageResult = MaliOk;
+  Pmic.BatteryTemperatureDeciC = 250;
+  Device.WorkQueued = Device.BatteryDue = 1;
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(LastChargerTemp == 250 && !Device.ConsecutiveFailures && !Device.WorkQueued);
 
   /* D0 exit: stop sampling, stop the charger, save the discharge count and
    * the record, and re-anchor on the next sample. */

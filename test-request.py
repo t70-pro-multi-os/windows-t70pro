@@ -581,9 +581,11 @@ elif args.test_name=='MtkButtons':
 elif args.test_name=='MtkBattery':
     coverage=['battery class tag, capacity, alert ordering and status callbacks',
               'ACST fallback and power-change notification, stale samples and D0 exit',
+              'coalesced thermal changes, same-cycle hot, missing and recovered gauge temperature',
               'gauge and charger are mocks here; the USB charger harness runs the owner separately']
 elif args.test_name=='MtkUsbCharger':
-    coverage=['TCPC-only USB0 with late or missing charger, rejected interface version and provider removal',
+    coverage=['BAT0 passive cooling callback, 50/0/100 percent, retained stop through resume and preserved PD input budget',
+              'TCPC-only USB0 with late or missing charger, rejected interface version and provider removal',
               'real BAT0 charger and USB Type-C callbacks with modeled I2C, GPIO and CPIN samples',
               'GPIO first-output gate, source validation, charge input, discharge and detach']
 elif args.test_name=='MtkUsb':

@@ -29,6 +29,7 @@ typedef struct {
   uint8_t BatteryVoltageValid;
   uint8_t InputValid;         /* a port client reported Input */
   uint8_t OtgActive;          /* boost core not idle: kick the watchdog only */
+  uint8_t CoolingReduction;    /* 100 minus the Windows passive performance percentage */
   MTK_CHARGER_INPUT Input;
 } MTK_CHARGER_CORE_INPUTS;
 
@@ -54,6 +55,7 @@ typedef enum {
 #define MTK_CHARGER_LIMIT_RP              0x0200U
 #define MTK_CHARGER_LIMIT_BC12            0x0400U
 #define MTK_CHARGER_LIMIT_FALLBACK        0x0800U
+#define MTK_CHARGER_LIMIT_SKIN            0x2000U /* SKN0 passive cooling */
 #define MTK_CHARGER_LIMIT_HELD            0x1000U /* PD request pending */
 
 typedef struct {
@@ -84,6 +86,7 @@ typedef struct {
   uint8_t SinkIsolationOwned;  /* BAT0 set Hi-Z during a role transition */
   uint8_t Bc12UnknownResults; /* completed VBUS_STAT=5, excluding transport failures */
   MTK_CHARGER_CORE_TARGET Target;
+  MTK_CHARGER_CORE_TARGET Contract; /* accepted PD target before transient thermal limits */
   uint32_t VbusMv;
   uint32_t VsysMv;
   uint32_t VbatMv;

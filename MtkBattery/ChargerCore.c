@@ -143,6 +143,24 @@ VindpmCode (uint32_t Mv)
   return (uint8_t)((Mv - 2600U) / 100U);
 }
 
+/* T70 vendor charger_cooling.ko .rodata.str4.4, primary charger.
+ * State zero is unrestricted. Map the Windows performance request onto
+ * the thirteen nonzero operating states, reserving state 14 for stop.
+ * Also bound the result by the requested fraction of this source's
+ * charge budget. The input remains available to run the system. */
+static uint32_t
+SkinChargeLimit (uint32_t ChargeMa, uint8_t Reduction)
+{
+  static const uint16_t CeilingMa[15] = {
+    0, 2600, 2500, 2500, 2500, 2500, 2500, 2500, 2500,
+    1800, 1800, 1800, 1800, 1800, 0
+  };
+  if (Reduction == 0U) return ChargeMa;
+  if (Reduction >= 100U) return 0;
+  uint32_t State = (Reduction * 13U + 99U) / 100U;
+  return Min32(CeilingMa[State], ChargeMa * (100U - Reduction) / 100U);
+}
+
 static void
 ApplyProtection (
   MTK_CHARGER_CORE *Core,
@@ -195,6 +213,10 @@ ApplyProtection (
     T->ChargeEnable = 0;
     T->Limits |= MTK_CHARGER_LIMIT_VBUS_OVP;
   }
+  if (Inputs->CoolingReduction) {
+    T->ChargeMa = SkinChargeLimit(T->ChargeMa, Inputs->CoolingReduction);
+    T->Limits |= MTK_CHARGER_LIMIT_SKIN;
+  }
   if (T->ChargeMa < 60U) {
     T->ChargeEnable = 0;
   }
@@ -219,7 +241,7 @@ MtkChargerCorePolicy (
       (Core->Target.Limits & MTK_CHARGER_LIMIT_PD) &&
       !(Core->Target.Limits & MTK_CHARGER_LIMIT_FALLBACK) &&
       !(In->Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_HARD_RESET))) {
-    *Target = Core->Target;
+    *Target = Core->Contract;
     Target->Limits |= MTK_CHARGER_LIMIT_HELD;
     ApplyProtection(Core, Inputs, Target);
     return;
@@ -306,6 +328,7 @@ MtkChargerCorePolicy (
     T.VindpmMv = Vbat < 3900U ? 4200U : Vbat < 4100U ? 4400U : 4600U;
   }
 
+  if (Pd) Core->Contract = T;
   ApplyProtection(Core, Inputs, &T);
   *Target = T;
 }
@@ -648,6 +671,22 @@ MtkChargerCorePoll (
   if (Core->PinLevel != (uint8_t)(Target.ChargeEnable ? 0U : 1U)) {
     if (Io->WriteEnablePin(Io->Context, (uint8_t)(Target.ChargeEnable ? 0U : 1U)) != 0) {
       Core->WriteFailures++;
+      /* A lost GPIO target must not prevent a stop through the other
+       * control path. Only clear CHG_CFG on a confirmed sink; never set
+       * any other control or kick the watchdog after a failed pin write. */
+      if (!Target.ChargeEnable && Core->VbusPresent &&
+          !(Core->Regs[REG_CONTROL3] & REG03_OTG_CFG) &&
+          (Core->Regs[REG_CONTROL3] & REG03_CHG_CFG)) {
+        uint8_t Control;
+        if (!WriteMasked(Core, Io, REG_CONTROL3, REG03_CHG_CFG | REG03_WD_RST, 0U, &Changed)) {
+          if (Io->Read(Io->Context, REG_CONTROL3, &Control)) Core->ReadFailures++;
+          else {
+            Core->Regs[REG_CONTROL3] = Control;
+            if (Control & REG03_CHG_CFG) Core->VerifyFailures++;
+          }
+        }
+      }
+      Core->HaveTarget = 0;
       Core->PinLevel = 0xFF;
       Core->State = MtkChargerCoreFault;
       return MtkChargerCoreIoError;

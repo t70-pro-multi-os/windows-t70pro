@@ -11,6 +11,8 @@
 #include <wdf.h>
 #include <initguid.h>
 #include <acpiioct.h>
+#include <poclass.h>
+#include <wdmguid.h>
 #include <spb.h>
 #include <gpio.h>
 #include "Charger.h"
@@ -951,6 +953,35 @@ ChgWorkItem (WDFWORKITEM WorkItem)
   }
 }
 
+/* Windows can call at DISPATCH_LEVEL. Only publish the limit and ask
+ * the existing passive worker to re-evaluate the current source. */
+static DEVICE_PASSIVE_COOLING ChgPassiveCooling;
+static VOID
+ChgPassiveCooling (PVOID Context, ULONG Percentage)
+{
+  MTK_BATTERY_CHARGER *C = Context;
+  if (C == NULL || Percentage > 100U) return;
+  LONG Reduction = (LONG)(100U - Percentage);
+  if (InterlockedExchange(&C->CoolingReduction, Reduction) == Reduction) return;
+  InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+  if (C->RequestPoll) C->RequestPoll(C->RequestContext);
+}
+
+static NTSTATUS
+ChgRegisterCooling (WDFDEVICE Device, MTK_BATTERY_CHARGER *C)
+{
+  THERMAL_COOLING_INTERFACE Interface = {0};
+  WDF_QUERY_INTERFACE_CONFIG Query;
+  Interface.Size = sizeof(Interface);
+  Interface.Version = THERMAL_COOLING_INTERFACE_VERSION;
+  Interface.Context = C;
+  Interface.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
+  Interface.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
+  Interface.PassiveCooling = ChgPassiveCooling;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, (PINTERFACE)&Interface, &GUID_THERMAL_COOLING_INTERFACE, NULL);
+  return WdfDeviceAddQueryInterface(Device, &Query);
+}
+
 NTSTATUS
 BatteryChargerCreate (
   WDFDEVICE Device,
@@ -1004,6 +1035,8 @@ BatteryChargerCreate (
   if (!NT_SUCCESS(Status)) {
     return Status;
   }
+  Status = ChgRegisterCooling(Device, C);
+  if (!NT_SUCCESS(Status)) return Status;
   return WdfDeviceCreateDeviceInterface(Device, &GUID_DEVINTERFACE_MTK_CHARGER, NULL);
 }
 
@@ -1055,6 +1088,21 @@ BatteryChargerPrepare (
   return STATUS_SUCCESS;
 }
 
+/* A deliberate thermal stop also leaves GPIO48 high. Do not hand
+ * that state to boost cleanup on resume: it would pulse charge-enable
+ * before a fresh battery temperature is available. */
+static BOOLEAN
+ChgRetainedStop (MTK_BATTERY_CHARGER *C)
+{
+  UCHAR Reg03;
+  ULONG Pins;
+  return C->Core.PinLevel == 1 && C->Core.HaveTarget && !C->Core.Target.ChargeEnable &&
+    C->Otg.State == MtkSc8989xOtgStateIdle && C->VbusState == MtkChargerVbusOff &&
+    !ChgRead(C, MTK_SC8989X_OTG_REG_BOOST_CONTROL, &Reg03) &&
+    !(Reg03 & (MTK_SC8989X_OTG_REG03_BOOST_MASK | MTK_SC8989X_OTG_REG03_CLEAR_MASK)) &&
+    !ChgReadPins(C, &Pins) && (Pins & 0xffffU) == 0x0207U;
+}
+
 VOID
 BatteryChargerStart (MTK_BATTERY_CHARGER *C)
 {
@@ -1063,7 +1111,7 @@ BatteryChargerStart (MTK_BATTERY_CHARGER *C)
   WdfWaitLockAcquire(C->Lock, NULL);
   InterlockedExchange(&C->Active, 1);
   if (C->Resources && C->OtgReady && !MtkSc8989xOtgIsOutputEnabled(&C->Otg) &&
-      !MtkSc8989xOtgIsQuarantined(&C->Otg)) {
+      !MtkSc8989xOtgIsQuarantined(&C->Otg) && !ChgRetainedStop(C)) {
     /* A boost left on by an earlier stage stays on, owned, until the
      * client keeps it or turns it off. */
     C->Cleaning = TRUE;
@@ -1087,6 +1135,8 @@ BatteryChargerStart (MTK_BATTERY_CHARGER *C)
       }
     }
   }
+  /* Never trust the cached pin level across a power transition. */
+  C->Core.PinLevel = 0xFF;
   InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
   WdfWaitLockRelease(C->Lock);
 }
@@ -1182,6 +1232,7 @@ BatteryChargerPoll (
   }
   In.OtgActive = (uint8_t)(C->OtgReady && C->Otg.State != MtkSc8989xOtgStateIdle &&
                            C->Otg.State != MtkSc8989xOtgStateUninitialized);
+  In.CoolingReduction = (uint8_t)InterlockedCompareExchange(&C->CoolingReduction, 0, 0);
   WasPresent = C->Core.VbusPresent;
   C->LastResult = MtkChargerCorePoll(&C->Core, &Io, &In);
   if (C->Core.Valid && In.OtgActive) {

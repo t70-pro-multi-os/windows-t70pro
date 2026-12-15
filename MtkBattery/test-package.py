@@ -28,6 +28,8 @@ usb0 = device('USB0')
 resources = re.search(r'Name\s*\(_CRS,\s*ResourceTemplate\s*\(\)\s*\{(.*?)\}\)', bat0, re.S)
 charger_owner = resources is not None
 checks = {
+    'skin_cooling': re.search(r'ThermalZone\s*\(SKN0\).*?Name\s*\(_TZD,\s*Package\s*\(\)\s*\{\s*\\_SB\.GPU0,\s*\\_SB\.BAT0\s*\}', asl, re.S) is not None and
+        'GUID_THERMAL_COOLING_INTERFACE' in charger and 'Interface.PassiveCooling = ChgPassiveCooling;' in charger,
     'exclusive_charger_owner': charger_owner and 'HANA679B' not in inf.upper() and '_CID' not in bat0,
     'battery_setup_class': 'Class=Battery' in inf and
         'ClassGuid={72631E54-78A4-11D0-BCF7-00AA00B7B32A}' in inf,

@@ -19,6 +19,7 @@ typedef struct {
   unsigned Writes;
   unsigned Kicks;
   unsigned PinWrites;
+  int FailPin;
   int FailReads;
   int StuckRegister;     /* writes to it are ignored, -1 none */
   int FailDetection, TimeoutDetection;
@@ -51,7 +52,9 @@ static int ChipWrite(void *Context, uint8_t Register, uint8_t Value) {
   return 0;
 }
 static int ChipPin(void *Context, uint8_t Value) {
-  CHIP *C = Context; C->Pin = Value; C->PinWrites++; return 0;
+  CHIP *C = Context;
+  if (C->FailPin) return 1;
+  C->Pin = Value; C->PinWrites++; return 0;
 }
 static int ChipDelay(void *Context, uint32_t Ms) {
   CHIP *C = Context;
@@ -171,6 +174,61 @@ int main(void) {
   Chip.FailReads = 0;
   In.Input.Flags = MTK_CHARGER_INPUT_DATA_ACTIVE;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+
+  /* SKN0 performance limits apply to battery current only. During a
+   * contract transition use the original baseline, never a scaled result. */
+  ChipReset(&Chip);
+  MtkChargerCoreInitialize(&Core);
+  Plug(&Chip, 9000);
+  In = Typec(MtkChargerInputPdFixed, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  In.Input.VoltageMv = 9000;
+  In.Input.CurrentMa = 2000;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && ChargeMa(&Chip) == 3600);
+  In.Input.Flags |= MTK_CHARGER_INPUT_REQUESTING;
+  for (unsigned R = 0; R <= 100; ++R) {
+    unsigned Previous = ChargeMa(&Chip);
+    In.CoolingReduction = (uint8_t)R;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    CHECK(InputMa(&Chip) == 2000 && VindpmMv(&Chip) == 7800 && ChargeMa(&Chip) <= Previous);
+    CHECK(ChargeMa(&Chip) <= 36U * (100U - R));
+    CHECK(!!(Core.Target.Limits & MTK_CHARGER_LIMIT_SKIN) == !!R);
+    CHECK(!R || ChargeMa(&Chip) <= 2600U);
+    CHECK(Chip.Pin == (ChargeMa(&Chip) == 0U));
+  }
+  CHECK(Chip.Pin == 1 && !(Chip.Regs[3] & 0x10U) && !ChargeMa(&Chip));
+  In.CoolingReduction = 50;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && ChargeMa(&Chip) == 1800 && !Chip.Pin);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && ChargeMa(&Chip) == 1800);
+  In.TemperatureDeciC = 600;
+  In.CoolingReduction = 0;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin && Core.TemperatureStop);
+  In.TemperatureDeciC = 250;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Chip.Pin && ChargeMa(&Chip) == 3600);
+  In.TemperatureValid = 0;
+  In.CoolingReduction = 50;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && ChargeMa(&Chip) == 240 && InputMa(&Chip) == 500);
+  In.Input.Flags = MTK_CHARGER_INPUT_HARD_RESET;
+  In.CoolingReduction = 100;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin && InputMa(&Chip) == 500);
+
+  /* GPIO failure while the chip still permits charging: try the
+   * independent CHG_CFG stop and surface a failed readback. */
+  for (unsigned Stuck = 0; Stuck < 2; ++Stuck) {
+    ChipReset(&Chip);
+    MtkChargerCoreInitialize(&Core);
+    Plug(&Chip, 5000);
+    In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+    In.CoolingReduction = 100;
+    Chip.FailPin = 1;
+    Chip.StuckRegister = Stuck ? 3 : -1;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreIoError);
+    CHECK(Chip.Writes == 1 && Chip.Kicks == 0 && !Core.HaveTarget);
+    CHECK(Chip.Regs[3] == (Stuck ? 0x1a : 0x0a) && Core.VerifyFailures == Stuck);
+    Chip.StuckRegister = -1;
+    Chip.FailPin = 0;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
+    CHECK(!ChargeMa(&Chip) && !Core.Target.ChargeEnable);
+  }
 
   /* A part that is not an SC89890H is never written. */
   ChipReset(&Chip); Chip.Regs[0x14] = 0x08;

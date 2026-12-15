@@ -63,6 +63,7 @@ typedef struct {
   volatile LONG Active;
   volatile LONG WorkQueued;
   volatile LONG BatteryDue;
+  volatile LONG ChargerDue;
   volatile LONG StateValidFlag;
   volatile LONG FaultBackoffFlag;
   volatile LONG PollTicks;
@@ -641,13 +642,15 @@ BatteryQueueSample (
   BatteryQueueWork(Device, TRUE);
 }
 
-/* The charger asks for a cycle (a new port report). */
+/* A port report or passive cooling change may arrive during a cycle. */
 static VOID
 BatteryChargerRequestPoll (
   PVOID Context
   )
 {
-  BatteryQueueWork((MTK_BATTERY_DEVICE *)Context, FALSE);
+  MTK_BATTERY_DEVICE *Device = Context;
+  InterlockedExchange(&Device->ChargerDue, 1);
+  BatteryQueueWork(Device, FALSE);
 }
 
 VOID
@@ -685,6 +688,37 @@ BatteryPollTimer (
   }
 }
 
+/* Poll the charger under its existing serialization. No caller holds the
+ * state lock while the charger uses the bus. */
+static BOOLEAN
+BatteryApplyCharger (
+  MTK_BATTERY_DEVICE *Context,
+  const MTK_BATTERY_STATE *Sample
+  )
+{
+  WDFDEVICE Device = Context->Device;
+  MTK_BATTERY_CHARGER_STATE ChargerState;
+  USHORT SystemMv;
+  BOOLEAN Changed;
+
+  WdfWaitLockAcquire(Context->SampleLock, NULL);
+  Changed = BatteryChargerPoll(&Context->Charger, Sample,
+                               &ChargerState, &SystemMv);
+  // ACAD relies on ACST polling if the optional GPIO wake pin is absent.
+  // A successful charger read otherwise bypasses ACST in BatteryReadAndUpdate.
+  if (ChargerState != Context->ChargerState && ChargerState != MtkBatteryChargerUnknown) {
+    (void)BatteryReadAcState(Device);
+  }
+  Changed = (BOOLEAN)(Changed || ChargerState != Context->ChargerState);
+  Context->ChargerState = ChargerState;
+  Context->SystemMv = SystemMv;
+  if (Changed) {
+    BatteryDiagCommit(Context, MtkBatteryDiagCharger, FALSE);
+  }
+  WdfWaitLockRelease(Context->SampleLock);
+  return Changed;
+}
+
 /* The charging cycle first (with the battery as last committed), then the
  * battery when it is due or the charger state changed. */
 VOID
@@ -694,39 +728,45 @@ BatterySampleWorkItem (
 {
   WDFDEVICE Device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
-  MTK_BATTERY_CHARGER_STATE ChargerState;
   MTK_BATTERY_STATE State;
   BOOLEAN BatteryValid;
   BOOLEAN Changed = FALSE;
-  USHORT SystemMv;
 
   if (InterlockedCompareExchange(&Context->Active, 0, 0) != 0) {
     BOOLEAN Due = InterlockedExchange(&Context->BatteryDue, 0) != 0;
+    InterlockedExchange(&Context->ChargerDue, 0);
     WdfWaitLockAcquire(Context->StateLock, NULL);
     // A pre-suspend temperature cannot authorize charging after resume.
-    BatteryValid = (BOOLEAN)(Context->StateValid && !Context->Core.ReanchorOnNextSample);
+    BatteryValid = (BOOLEAN)(Context->StateValid && !Context->Core.ReanchorOnNextSample &&
+                             !Context->ConsecutiveFailures);
     State = Context->State;
     WdfWaitLockRelease(Context->StateLock);
-    WdfWaitLockAcquire(Context->SampleLock, NULL);
-    Changed = BatteryChargerPoll(&Context->Charger, BatteryValid ? &State : NULL,
-                                 &ChargerState, &SystemMv);
-    // ACAD relies on ACST polling if the optional GPIO wake pin is absent.
-    // A successful charger read otherwise bypasses ACST in BatteryReadAndUpdate.
-    if (ChargerState != Context->ChargerState && ChargerState != MtkBatteryChargerUnknown) {
-      (void)BatteryReadAcState(Device);
-    }
-    Changed = (BOOLEAN)(Changed || ChargerState != Context->ChargerState);
-    Context->ChargerState = ChargerState;
-    Context->SystemMv = SystemMv;
-    if (Changed) {
-      BatteryDiagCommit(Context, MtkBatteryDiagCharger, FALSE);
-    }
-    WdfWaitLockRelease(Context->SampleLock);
+    Changed = BatteryApplyCharger(Context, BatteryValid ? &State : NULL);
     if (Due || Changed) {
-      (void)BatteryReadAndUpdate(Context, TRUE, TRUE, &State);
+      MTK_BATTERY_STATE Fresh;
+      NTSTATUS Status = BatteryReadAndUpdate(Context, TRUE, TRUE, &Fresh);
+      /* A newly hot battery or a lost temperature must affect this cycle,
+       * including when the previous cached reading is still valid for UI.
+       * Reapply at most once. Do not recursively resample the gauge. */
+      if (InterlockedCompareExchange(&Context->Active, 0, 0) != 0) {
+        if (!NT_SUCCESS(Status)) {
+          if (BatteryValid) (void)BatteryApplyCharger(Context, NULL);
+        } else if (!BatteryValid ||
+                   ((Fresh.Flags ^ State.Flags) & MTK_BATTERY_STATE_TEMPERATURE_VALID) ||
+                   Fresh.TemperatureDeciC != State.TemperatureDeciC ||
+                   (Fresh.UiPercent >= 90) != (State.UiPercent >= 90)) {
+          (void)BatteryApplyCharger(Context, &Fresh);
+        }
+      }
     }
   }
   InterlockedExchange(&Context->WorkQueued, 0);
+  /* Recheck after dropping ownership. A concurrent callback either queues
+   * its own pass or leaves this flag for us. Never poll in the callback. */
+  if (InterlockedCompareExchange(&Context->ChargerDue, 0, 0) != 0 ||
+      InterlockedCompareExchange(&Context->BatteryDue, 0, 0) != 0) {
+    BatteryQueueWork(Context, FALSE);
+  }
 }
 
 NTSTATUS

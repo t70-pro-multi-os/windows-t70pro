@@ -16,6 +16,7 @@ typedef struct {
   WDFSPINLOCK InputLock;         /* the last port report */
   WDFWORKITEM Work;
   volatile LONG WorkQueued;
+  volatile LONG CoolingReduction;
   volatile LONG Active;
   volatile LONG Fast;            /* poll every timer tick */
   BOOLEAN Resources;

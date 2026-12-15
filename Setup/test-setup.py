@@ -311,6 +311,30 @@ with tempfile.TemporaryDirectory() as tmp:
         inf = src / name / packages[name]
         inf.write_text(inf.read_text(encoding='utf-16').replace('00.2.03.0', version), encoding='utf-16')
     make_kit.paired_driver_report(src, packages, paired_ids)
+    # The old image remains compatible with the original BAT0 package.
+    assert not make_kit.uses_charger_cooling(b'\x08_TZD\x12\x0c\x01\\._SB_GPU0')
+    assert make_kit.uses_charger_cooling(b'\x08_TZD\x12\x16\x02\\._SB_GPU0\\._SB_BAT0')
+    features = {'charger_cooling'}
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids, features=features)
+        raise AssertionError('missing board thermistor accepted')
+    except SystemExit as error:
+        assert 'requires MtkThermal' in str(error), error
+    pkg('MtkThermal', [r'ACPI\HANA6794', r'ACPI\HANA679C'])
+    thermal = src / 'MtkThermal' / 'MtkThermal.inf'
+    thermal.write_text(thermal.read_text(encoding='utf-16').replace('00.2.03.0', '0.1.5.0'), encoding='utf-16')
+    trial_packages = dict(packages, MtkThermal=thermal.name)
+    trial_ids = paired_ids | {'HANA6794', 'HANA679C'}
+    try:
+        make_kit.paired_driver_report(src, trial_packages, trial_ids, features=features)
+        raise AssertionError('accepted charger without passive cooling')
+    except SystemExit as error:
+        assert 'requires MtkBattery 0.1.6.0' in str(error), error
+    trial_battery = src / 'MtkBattery' / packages['MtkBattery']
+    original = trial_battery.read_bytes()
+    trial_battery.write_text(original.decode('utf-16').replace('0.1.5.4', '0.1.6.0'), encoding='utf-16')
+    make_kit.paired_driver_report(src, trial_packages, trial_ids, features=features)
+    trial_battery.write_bytes(original)
     battery_inf = src / 'MtkBattery' / packages['MtkBattery']
     current_battery = battery_inf.read_text(encoding='utf-16')
     battery_inf.write_text(current_battery.replace('0.1.5.4', '0.1.5.3'), encoding='utf-16')

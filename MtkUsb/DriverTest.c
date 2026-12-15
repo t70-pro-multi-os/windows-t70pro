@@ -2293,11 +2293,25 @@ static NTSTATUS UsbTestCreateInterface(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE Dev
   for(I=0;I<8;I++)CHECK(Guid->Data4[I]==Tail[I]);
   UsbTestInterfaceCalls++;return UsbTestInterfaceStatus;
 }
+static THERMAL_COOLING_INTERFACE UsbTestCooling;
+static ULONG UsbTestCoolingPolls;
+static VOID UsbTestCoolingPoll(PVOID Context) {
+  CHECK(Context == &UsbTestBat && !UsbTestChgLocked);
+  ++UsbTestCoolingPolls;
+}
 static NTSTATUS UsbTestAddQueryInterface(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE Device,PWDF_QUERY_INTERFACE_CONFIG Config) {
   MTK_TYPEC_ACCESSORY_INTERFACE *I;
   UNREFERENCED_PARAMETER(Globals);
   CHECK(Device==TEST_DEVICE&&Config&&Config->Size==sizeof(*Config)&&Config->Interface&&Config->InterfaceType);
   CHECK(!Config->ImportInterface&&!Config->SendQueryToParentStack&&!Config->EvtDeviceProcessQueryInterfaceRequest);
+  if (!memcmp(Config->InterfaceType,&GUID_THERMAL_COOLING_INTERFACE,sizeof(GUID))) {
+    UsbTestCooling=*(THERMAL_COOLING_INTERFACE *)Config->Interface;
+    CHECK(UsbTestCooling.Size==sizeof(UsbTestCooling) && UsbTestCooling.Version==1);
+    CHECK(!UsbTestCooling.Flags && UsbTestCooling.Context==&UsbTestBat);
+    CHECK(UsbTestCooling.InterfaceReference && UsbTestCooling.InterfaceDereference &&
+          !UsbTestCooling.ActiveCooling && UsbTestCooling.PassiveCooling);
+    return STATUS_SUCCESS;
+  }
   CHECK(!memcmp(Config->InterfaceType,&GUID_MTK_TYPEC_ACCESSORY_INTERFACE,sizeof(GUID)));
   I=(MTK_TYPEC_ACCESSORY_INTERFACE *)Config->Interface;
   CHECK(I->Header.Size==sizeof(*I)&&I->Header.Version==MTK_TYPEC_ACCESSORY_INTERFACE_VERSION);
@@ -5746,6 +5760,32 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
   Battery.UiPercent=42;
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(B->Core.Target.InputMa==2000 && !B->Core.Bc12Runs && !B->ClientAskedBoost);
+  CHECK(ChgRegisterCooling(TEST_DEVICE,B)==STATUS_SUCCESS);
+  B->RequestPoll=UsbTestCoolingPoll;
+  B->RequestContext=B;
+  UsbTestCoolingPolls=0;
+  ULONG BeforeThermal=UsbTestBoard.ChargerWrites;
+  UsbTestCooling.PassiveCooling(B,50);
+  UsbTestCooling.PassiveCooling(B,50);
+  UsbTestCooling.PassiveCooling(B,101);
+  CHECK(UsbTestCoolingPolls==1 && UsbTestBoard.ChargerWrites==BeforeThermal);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.ChargeMa==1800 && B->Core.Target.InputMa==2000 && (UsbTestBoard.Sc[4]&127)==30);
+  UsbTestCooling.PassiveCooling(B,0);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(!B->Core.Target.ChargeEnable && !(UsbTestBoard.Sc[3]&0x10) && B->Core.Target.InputMa==2000);
+  CHECK(UsbTestBoard.Pin48 && !UsbTestBoard.Pin86);
+  ULONG StopPins=UsbTestBoard.PinWrites;
+  CHECK(BatteryChargerStop(B)==STATUS_SUCCESS);
+  BatteryChargerStart(B);
+  CHECK(UsbTestBoard.Pin48 && UsbTestBoard.PinWrites==StopPins && B->VbusState==MtkChargerVbusOff);
+  (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
+  CHECK(UsbTestBoard.Pin48 && !B->Core.Target.ChargeEnable && !B->Core.Target.ChargeMa);
+  UsbTestCooling.PassiveCooling(B,100);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.ChargeEnable && B->Core.Target.ChargeMa==3600 && UsbTestCoolingPolls==3);
+  B->RequestPoll=NULL;
+  B->RequestContext=NULL;
   MTK_CHARGER_INPUT Contract=B->Input;
   /* The worker may miss the entire detach between two charger polls.
    * Keep the SC sample high to exercise the port report path alone. */

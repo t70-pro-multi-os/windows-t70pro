@@ -154,7 +154,13 @@ def winpe_packages(src, packages):
     return order
 
 
-def paired_firmware(path, gpu_accelerated=False):
+def uses_charger_cooling(dsdt):
+    # T70 iASL output for Name (_TZD, Package () { \_SB.GPU0, \_SB.BAT0 }).
+    # Older tables have the same HIDs but only the backlight in the zone.
+    return b'\x08_TZD\x12\x16\x02\\._SB_GPU0\\._SB_BAT0' in dsdt
+
+
+def paired_firmware(path, gpu_accelerated=False, features=None):
     """Read the ACPI hardware IDs from the exact ARM64 image shipped with Setup."""
     if not path.is_file() or path.stat().st_size != 64 << 20:
         die('boot_b must be a regular 64 MiB image')
@@ -199,6 +205,8 @@ def paired_firmware(path, gpu_accelerated=False):
         if table_id in tables:
             die(f'duplicate ACPI table {table_id}')
         tables[table_id] = hashlib.sha256(data[:size]).hexdigest()
+        if features is not None and signature == 'DSDT' and uses_charger_cooling(data[:size]):
+            features.add('charger_cooling')
         if signature in ('DSDT', 'SSDT'):
             # Each project HID is an AML NameOp for _HID with a literal string.
             ids.update(match.decode('ascii') for match in
@@ -219,7 +227,7 @@ def driver_version(inf):
     return tuple(map(int, values[0].split('.')))
 
 
-def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False):
+def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, features=()):
     missing = set(WINPE) - packages.keys()
     if missing:
         die('missing Setup drivers: ' + ', '.join(sorted(missing)))
@@ -253,6 +261,10 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False):
     revisions = {}
     if 'HANA67AE' in firmware_ids:
         revisions.update(MtkBattery=(0, 1, 5, 4), MtkUsb=(0, 3, 11, 4), MtkGpio=(0, 1, 7, 2))
+    if 'charger_cooling' in features:
+        if any(providers.get(hid) != 'MtkThermal' for hid in ('HANA6794', 'HANA679C')):
+            die('SKN0 charger cooling requires MtkThermal for NTC0 and TSKN')
+        revisions.update(MtkBattery=(0, 1, 6, 0), MtkThermal=(0, 1, 5, 0))
     if 'HANA67C8' in firmware_ids:
         gpu_version = (1, 0, 60, 0) if gpu_accelerated else (1, 0, 59, 0)
         revisions.update(maliwddm=gpu_version, mtkvcu=gpu_version, MtkSpm=(0, 1, 2, 0))
@@ -415,8 +427,13 @@ def main():
     order = winpe_packages(src, packages)
     required = order.copy()
     if a.boot_b:
-        boot, tables, ids = paired_firmware(a.boot_b, gpu_accelerated=a.gpu_accelerated)
-        pairing = paired_driver_report(src, packages, ids, gpu_accelerated=a.gpu_accelerated)
+        features = set()
+        boot, tables, ids = paired_firmware(a.boot_b, gpu_accelerated=a.gpu_accelerated, features=features)
+        pairing = paired_driver_report(src, packages, ids, gpu_accelerated=a.gpu_accelerated, features=features)
+        if 'charger_cooling' in features:
+            pairing['skin_cooling_drivers'] = ['MtkThermal', 'MtkBattery']
+            if 'MtkThermal' not in required:
+                required.append('MtkThermal')
         pairing.update(boot_b_sha256=hashlib.sha256(boot).hexdigest(),
                        acpi_tables=tables, windows_setup_drivers=order)
         required.extend(name for name in pairing['windows_target_radio_drivers'] if name not in required)
