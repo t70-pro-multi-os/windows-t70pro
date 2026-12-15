@@ -5796,12 +5796,15 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
   CHECK(ChgReportInput(B,B->Token,&Prior)==STATUS_DEVICE_NOT_READY && !B->InputValid);
   CHECK(ChgSetVbusSource(B,B->Token,TRUE,1000,NULL)==STATUS_DEVICE_NOT_READY);
   CHECK(UsbTestBoard.PinWrites==StopPins && !UsbTestBoard.Pin86);
+  UsbTestBoard.Sc[0x0f]=0x50; /* old 3904 mV VSYS */
   (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
+  CHECK(SystemMv==0 && B->Core.VsysWaiting);
   CHECK(UsbTestBoard.Pin48 && !B->Core.Target.ChargeEnable && !B->Core.Target.ChargeMa);
   UsbTestCooling.PassiveCooling(B,100);
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(B->Core.Target.ChargeEnable && B->Core.Target.InputMa==500 && B->Core.Target.VindpmMv<=4600);
   CHECK(!(B->Core.Target.Limits&MTK_CHARGER_LIMIT_PD) && UsbTestCoolingPolls==3);
+  CHECK(!SystemMv); /* the immediate thermal recheck cannot bypass the wait */
   /* USB stayed awake. Even an unchanged contract must be sampled and
    * published once after BAT0 resumes, then duplicate suppression resumes. */
   UsbTestTcTick(D);
@@ -5864,6 +5867,10 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
     UsbTcPowerDown(D);
     CHECK(!(UsbTestBoard.Sc[0]&0x80) && !B->Core.SinkIsolationOwned);
     CHECK((UsbTestBoard.Sc[0]&0x3f)<=8 && !B->ClientBound && !B->InputValid);
+    UsbTestClock+=MTK_BATTERY_TIMER_TICK_MS*1000U;
+    UsbTestBoard.Sc[0x0f]=0x40;
+    (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+    CHECK(SystemMv==3584 && !B->Core.VsysWaiting);
     CHECK(BatteryChargerStop(B)==STATUS_SUCCESS);
     goto Cleanup;
   }

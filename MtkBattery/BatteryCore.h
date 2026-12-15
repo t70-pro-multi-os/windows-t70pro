@@ -4,6 +4,8 @@
 
 #include <stdint.h>
 
+/* Charger/AC evidence expires after two normal 10-second polls. */
+#define MTK_BATTERY_AC_CACHE_MAX_AGE_100NS UINT64_C(200000000)
 #define MTK_BATTERY_PROFILE_COUNT 6U
 #define MTK_BATTERY_PROFILE_POINTS 100U
 #define MTK_BATTERY_POWER_CHARGING 0x04U

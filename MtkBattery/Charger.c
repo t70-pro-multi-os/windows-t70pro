@@ -1151,6 +1151,9 @@ BatteryChargerStart (MTK_BATTERY_CHARGER *C)
   /* Only the freshly verified high inhibit survives. A second D0 cycle
    * before the first poll must check it again instead of undoing it. */
   C->Core.PinLevel = RetainedStop ? 1U : 0xFFU;
+  C->Core.VsysMv = 0;
+  C->Core.VsysWaiting = 1;
+  C->Core.VsysWaitStartMs = ChgNowMs();
   InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
   WdfWaitLockRelease(C->Lock);
 }

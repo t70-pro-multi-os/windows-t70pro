@@ -83,6 +83,7 @@ static uint16_t VoltageMv = 3900;
 static BOOLEAN ChargerChanged;
 static MTK_BATTERY_CHARGER_STATE ChargerReport = MtkBatteryChargerUnknown;
 static USHORT ChargerSystemMv;
+static unsigned CheckColdPoll;
 static MTK_BATTERY_DEVICE Device;
 static WDFFUNC WdfTable[WdfFunctionTableNumEntries];
 const WDFFUNC *WdfFunctions = WdfTable;
@@ -295,7 +296,12 @@ NTSTATUS TestChargerStop(MTK_BATTERY_CHARGER *C) {
 BOOLEAN TestChargerPoll(MTK_BATTERY_CHARGER *C, const MTK_BATTERY_STATE *Battery,
                         MTK_BATTERY_CHARGER_STATE *State, USHORT *SystemMv) {
   IO_LOCKS(); CHECK(C == &Device.Charger);
-  CHECK((Device.StateValid && !Device.Core.ReanchorOnNextSample && !Device.ConsecutiveFailures) == (Battery != NULL));
+  if (CheckColdPoll) {
+    CHECK(Battery == NULL);
+    CheckColdPoll = 0;
+  } else {
+    CHECK((Device.StateValid && !Device.Core.ReanchorOnNextSample && !Device.ConsecutiveFailures) == (Battery != NULL));
+  }
   LastChargerTemp = Battery ? Battery->TemperatureDeciC : -999;
   if (InjectCooling) {
     InjectCooling = 0;
@@ -429,6 +435,7 @@ int TestMain(void) {
   AcStatus = STATUS_IO_TIMEOUT;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS && AcpiCalls == 3);
   AcStatus = STATUS_SUCCESS;
+  Device.ChargerTime100ns = TestTime;
   Device.ChargerState = MtkBatteryChargerCharging; Pmic.BatteryCurrentStockUnits = 10000;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS && AcpiCalls == 3 &&
         After.PowerState == (BATTERY_POWER_ON_LINE | BATTERY_CHARGING));
@@ -512,12 +519,63 @@ int TestMain(void) {
         (MtkBatteryDiagCapture.Flags & MTK_BATTERY_DIAG_IN_D0) == 0);
   CHECK(!HeldState && !HeldSample && !HeldClass && OpenKeys == 0);
 
-  /* The first resumed charger poll must wait for a new temperature. */
+  /* A class query can beat the first charger poll after D0 entry. The
+   * pre-sleep 3950 mV VSYS must not conceal a low live PMIC voltage. */
   Device.Active = 1;
+  Pmic.BatteryVoltageMv = 3280;
+  Pmic.BatteryCurrentStockUnits = -5000;
+  AcState = 0;
+  CHECK(BatteryReadAndUpdate(&Device, FALSE, FALSE, &After) == STATUS_SUCCESS);
+  CHECK(After.Flags & MTK_BATTERY_STATE_LOW_VOLTAGE);
+  CHECK(!Device.SystemMv);
+  CHECK(Device.Core.ReanchorOnNextSample && !Device.CacheTime100ns);
+  Pmic.BatteryVoltageMv = 3900;
+  Pmic.BatteryCurrentStockUnits = 10000;
+  /* The first resumed charger poll must wait for a new temperature. */
   Device.BatteryDue = 1;
   TestTime += 100000000U;
   BatterySampleWorkItem(TEST_WORK);
   CHECK(!Device.Core.ReanchorOnNextSample && Device.CacheTime100ns == TestTime);
+
+  /* Re-reading the same charger sample must not give it a new lifetime.
+   * After two normal polls the PMIC and ACST are authoritative again. */
+  {
+    ULONGLONG Stamp = TestTime;
+    ULONG Calls = AcpiCalls;
+    TestTime += 200000000U;
+    CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS);
+    CHECK(AcpiCalls == Calls && Device.Core.LastKnownAcTime100ns == Stamp);
+    CHECK(Device.Core.AverageVoltageMv == 3950);
+    TestTime++;
+    Pmic.BatteryVoltageMv = 3750;
+    Pmic.BatteryCurrentStockUnits = 0;
+    AcStatus = STATUS_IO_TIMEOUT;
+    SnapshotResult = VoltageResult = MaliBusy;
+    CHECK(BatteryReadAndUpdate(&Device, FALSE, FALSE, &After) == STATUS_DEVICE_NOT_READY);
+    SnapshotResult = VoltageResult = MaliOk;
+    CHECK(BatteryReadAndUpdate(&Device, FALSE, FALSE, &After) == STATUS_SUCCESS);
+    CHECK(AcpiCalls == Calls + 1 && !(After.PowerState & BATTERY_POWER_ON_LINE));
+    CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS);
+    CHECK(AcpiCalls == Calls + 2 && !(After.PowerState & BATTERY_POWER_ON_LINE));
+    CHECK(Device.Core.AverageVoltageMv == 3850 && !Device.Core.LastKnownAcTime100ns);
+    /* This new offline sample is reusable until the ordinary cache expires. */
+    CHECK(BatteryReadAndUpdate(&Device, FALSE, FALSE, &After) == STATUS_SUCCESS);
+    CHECK(AcpiCalls == Calls + 2);
+    AcStatus = STATUS_SUCCESS;
+    Pmic.BatteryVoltageMv = 3900;
+  }
+
+  /* If the worker was delayed, never authorize the first poll from an
+   * old temperature. Refresh once even on a charger-only wake. */
+  TestTime += 200000001U;
+  CheckColdPoll = 1;
+  SnapshotCalls = 0;
+  Device.WorkQueued = Device.ChargerDue = 1;
+  Device.BatteryDue = 0;
+  Pmic.BatteryTemperatureDeciC = 605;
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(!CheckColdPoll && SnapshotCalls == 1 && LastChargerTemp == 605 && !Device.WorkQueued);
+  Pmic.BatteryTemperatureDeciC = 250;
 
   /* No pending threshold request: a power change still wakes the class and
    * records the returned ACST value. */
@@ -613,6 +671,7 @@ int TestMain(void) {
   Pmic.BatteryTemperatureDeciC = 250;
   Pmic.BatteryVoltageMv = 4230;
   Pmic.BatteryCurrentStockUnits = 0;
+  Device.ChargerTime100ns = TestTime;
   Device.ChargerState = MtkBatteryChargerDone;
   Device.Charger.Core.Target.CvMv = 4400;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS);

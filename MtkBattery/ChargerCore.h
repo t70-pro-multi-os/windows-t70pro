@@ -10,6 +10,8 @@
 #include <MtkChargerInterface.h>
 
 #define MTK_CHARGER_CORE_REGISTERS 0x15U
+/* Defer VSYS to a later polling tick after D0 or an ADC restart. */
+#define MTK_BATTERY_TIMER_TICK_MS 2000U
 
 typedef struct {
   void *Context;
@@ -99,6 +101,8 @@ typedef struct {
   uint32_t Bc12Runs;
   uint64_t InsertedMs;
   uint64_t Bc12LastAttemptMs;
+  uint64_t VsysWaitStartMs;
+  uint8_t VsysWaiting;
 } MTK_CHARGER_CORE;
 
 typedef enum {

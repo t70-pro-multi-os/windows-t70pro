@@ -23,8 +23,6 @@
 #define MTK_BATTERY_MAX_SAMPLE_GAP_100NS UINT64_C(3000000000)
 #define MTK_BATTERY_COULOMB_DIVISOR INT64_C(72000000000) /* 2 x 3600 s in 100 ns */
 #define MTK_BATTERY_CURRENT_DEADBAND_MA 20
-/* Bridge at most two normal polls without an ACST reading. */
-#define MTK_BATTERY_AC_CACHE_MAX_AGE_100NS UINT64_C(200000000)
 #define MTK_BATTERY_UI_STEP_100NS UINT64_C(100000000)
 #define MTK_BATTERY_ZERO_HOLD_100NS UINT64_C(400000000)
 /* Stock low-battery sequence: armed below 3.45 V, the shown percentage then
@@ -345,6 +343,10 @@ MtkBatteryCoreUpdate (
   /* The charger is the preferred source. Cache its confirmed AC state too,
    * since an I2C failure can make both the charger and ACST unreadable. */
   AcState = Sample->AcState;
+  if (Next.LastKnownAcTime100ns && (Now < Next.LastKnownAcTime100ns ||
+      Now - Next.LastKnownAcTime100ns > MTK_BATTERY_AC_CACHE_MAX_AGE_100NS)) {
+    Next.LastKnownAcTime100ns = 0;
+  }
   if (ChargerKnown) {
     AcState = Sample->ChargerState == MtkBatteryChargerOffline ?
       MtkBatteryAcOffline : MtkBatteryAcOnline;
@@ -357,8 +359,7 @@ MtkBatteryCoreUpdate (
     if (Next.LastKnownAcState == MtkBatteryAcOffline) {
       Next.LastKnownAcTime100ns = 0;
     }
-  } else if (Next.LastKnownAcTime100ns != 0 &&
-             Now - Next.LastKnownAcTime100ns <= MTK_BATTERY_AC_CACHE_MAX_AGE_100NS) {
+  } else if (Next.LastKnownAcTime100ns != 0) {
     AcState = Next.LastKnownAcState;
   }
   Online = (uint8_t)(AcState == MtkBatteryAcOnline);

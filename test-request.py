@@ -583,6 +583,8 @@ elif args.test_name=='MtkButtons':
 elif args.test_name=='MtkBattery':
     coverage=['battery class tag, capacity, alert ordering and status callbacks',
               'ACST fallback and power-change notification, stale samples and D0 exit',
+              'VSYS invalidation before the first resumed class query, charger age boundary and busy PMIC',
+              'delayed charger-only worker discards old temperature and refreshes in the same cycle',
               'coalesced thermal changes, same-cycle hot, missing and recovered gauge temperature',
               'charge completion checked against normal and JEITA terminal voltage targets',
               'gauge and charger are mocks here; the USB charger harness runs the owner separately']
@@ -590,6 +592,7 @@ elif args.test_name=='MtkUsbCharger':
     coverage=['BAT0 passive cooling callback, 50/0/100 percent, retained stop through resume',
               'BAT0-only power cycle, stale offer rejection and one fresh unchanged PD report',
               'lost BAT0 snapshot, rapid reattach and 5 V input with a stale high-voltage PD contract',
+              'VSYS ignored after owner resume and on immediate thermal recheck, accepted on a later tick',
               'TCPC-only USB0 with late or missing charger, rejected interface version and provider removal',
               'real BAT0 charger and USB Type-C callbacks with modeled I2C, GPIO and CPIN samples',
               'GPIO first-output gate, source validation, charge input, discharge and detach']
@@ -734,7 +737,7 @@ if args.test_name=='MtkFm':
     report['scope']='Windows ARM64 UMDF2 FM callbacks and protocol in Unicorn with a modeled CONN supplier, receiver and clock'
 if args.test_name=='FmRadioApp':
     report['scope']='Windows ARM64 FM application logic in Unicorn against a fake tuner and audio endpoint'
-if args.test_name in ('MtkButtons','MtkGnss','MtkUfsPower','HimaxTouch','MtkI2c','MtkCpu','MtkSdPower','MtkSd','MtkSensors','MtkFm','FmRadioApp'):
+if args.test_name in ('MtkBattery','MtkButtons','MtkGnss','MtkUfsPower','HimaxTouch','MtkI2c','MtkCpu','MtkSdPower','MtkSd','MtkSensors','MtkFm','FmRadioApp'):
     export_rva,export_size=struct.unpack_from('<II',data,optional+112)
     assert export_rva and export_size and export_rva+40<=size
     exports=bytes(u.mem_read(base+export_rva,40))

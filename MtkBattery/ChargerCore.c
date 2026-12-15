@@ -52,7 +52,8 @@
 
 #define REG02_FORCE_DPDM 0x02U
 #define REG02_OWNED      0x59U /* CONV_RATE, ICO_EN, HVDCP_EN, AUTO_DPDM */
-#define REG02_VALUE      0x40U /* continuous ADC, the rest off */
+#define REG02_CONTINUOUS 0x40U
+#define REG02_VALUE      REG02_CONTINUOUS /* continuous ADC, the rest off */
 #define REG03_WD_RST     0x40U
 #define REG03_OTG_CFG    0x20U
 #define REG03_CHG_CFG    0x10U
@@ -345,7 +346,10 @@ Decode (MTK_CHARGER_CORE *Core)
   uint8_t VbusStat = (uint8_t)(R[REG_STATUS] >> 5);
 
   Core->VbusMv = (R[REG_VBUS_ADC] & 0x7FU) ? 2600U + 100U * (R[REG_VBUS_ADC] & 0x7FU) : 0U;
-  Core->VsysMv = 2304U + 20U * (R[REG_VSYS_ADC] & 0x7FU);
+  /* REG0F can still contain a pre-suspend result. Report zero (unknown)
+   * until continuous conversions are running and a later tick samples it. */
+  Core->VsysMv = !Core->VsysWaiting && (R[REG_CONTROL2] & REG02_CONTINUOUS) ?
+    2304U + 20U * (R[REG_VSYS_ADC] & 0x7FU) : 0U;
   Core->VbatMv = 2304U + 20U * (R[REG_VBAT_ADC] & 0x7FU);
   Core->ChargeCurrentMa = 50U * (R[REG_ICHG_ADC] & 0x7FU);
   Core->Fault0C = R[REG_FAULT];
@@ -365,6 +369,11 @@ MtkChargerCoreSample (
 
   if (Core == NULL || Io == NULL || Io->Read == NULL) {
     return MtkChargerCoreInvalid;
+  }
+  if (Core->VsysWaiting && Io->NowMs) {
+    uint64_t Now = Io->NowMs(Io->Context);
+    if (Now < Core->VsysWaitStartMs) Core->VsysWaitStartMs = Now;
+    if (Now - Core->VsysWaitStartMs >= MTK_BATTERY_TIMER_TICK_MS) Core->VsysWaiting = 0;
   }
   for (Index = 0; Index < MTK_CHARGER_CORE_REGISTERS; ++Index) {
     if (Io->Read(Io->Context, Index, &Regs[Index]) != 0) {
@@ -399,7 +408,15 @@ WriteMasked (
   if (Next == Core->Regs[Register]) {
     return 0;
   }
-  if (Io->Write(Io->Context, Register, Next) != 0) {
+  int Failed = Io->Write(Io->Context, Register, Next);
+  if (Register == REG_CONTROL2 && !(Core->Regs[Register] & REG02_CONTINUOUS) &&
+      (Next & REG02_CONTINUOUS)) {
+    /* Even a failed completion may have reached the charger. */
+    Core->VsysWaiting = 1;
+    Core->VsysWaitStartMs = Io->NowMs(Io->Context);
+    Core->VsysMv = 0;
+  }
+  if (Failed) {
     Core->WriteFailures++;
     return 1;
   }

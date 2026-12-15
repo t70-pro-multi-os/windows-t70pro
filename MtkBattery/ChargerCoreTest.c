@@ -112,6 +112,28 @@ int main(void) {
   MTK_CHARGER_CORE_IO Io = {&Chip, ChipRead, ChipWrite, ChipPin, ChipDelay, ChipNow};
   unsigned Writes;
 
+  /* The first poll can enable continuous conversion. It must not use
+   * the value left in REG0F before that write as a current VSYS sample. */
+  ChipReset(&Chip);
+  MtkChargerCoreInitialize(&Core);
+  Plug(&Chip, 5000);
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  CHECK(!(Chip.Regs[2] & 0x40) && Chip.Regs[0x0f] == 0x50);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK((Chip.Regs[2] & 0x40) && Core.VsysMv == 0);
+  Chip.Regs[0x0f] = 0x40;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.VsysMv == 0);
+  Chip.Now += MTK_BATTERY_TIMER_TICK_MS - 1;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.VsysMv == 0);
+  Chip.Now++;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.VsysMv == 3584);
+  Chip.Regs[2] &= (uint8_t)~0x40U;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.VsysMv == 0);
+  Chip.Now = 1; /* a backward clock cannot expire the hold */
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.VsysMv == 0);
+  Chip.Now += MTK_BATTERY_TIMER_TICK_MS;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.VsysMv == 3584);
+
   /* Four 50 ms polls plus the last status transfer. Accept the deadline
    * itself, but never classify a result delivered one millisecond late. */
   for (unsigned Lag = 700; Lag <= 701; Lag++) {

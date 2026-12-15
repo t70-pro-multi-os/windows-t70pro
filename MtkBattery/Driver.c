@@ -11,7 +11,6 @@
 #include "../MtkSpm/PmicPrm.h"
 
 #define MTK_BATTERY_TAG 1U
-#define MTK_BATTERY_TIMER_TICK_MS 2000U
 #define MTK_BATTERY_POLL_TICKS_NORMAL 5L
 #define MTK_BATTERY_POLL_TICKS_FAULT 15L
 #define MTK_BATTERY_FAILURE_LIMIT 3U
@@ -75,6 +74,7 @@ typedef struct {
   /* SampleLock */
   MTK_BATTERY_CHARGER_STATE ChargerState;
   USHORT SystemMv;
+  uint64_t ChargerTime100ns;
   BOOLEAN FailureSeen;
   ULONG DiagPending;
   uint64_t DiagTime100ns;
@@ -437,6 +437,22 @@ BatteryDropTagLocked (
   return TRUE;
 }
 
+static BOOLEAN
+BatteryPowerFresh (ULONGLONG Now, ULONGLONG Stamp)
+{
+  return (BOOLEAN)(Stamp != 0 && Now >= Stamp &&
+                   Now - Stamp <= MTK_BATTERY_AC_CACHE_MAX_AGE_100NS);
+}
+
+/* SampleLock held. A class query can arrive before the first D0 poll. */
+static VOID
+BatteryForgetChargerSample (MTK_BATTERY_DEVICE *Device)
+{
+  Device->ChargerState = MtkBatteryChargerUnknown;
+  Device->SystemMv = 0;
+  Device->ChargerTime100ns = 0;
+}
+
 static NTSTATUS
 BatteryReadAndUpdate (
   MTK_BATTERY_DEVICE *Device,
@@ -465,6 +481,7 @@ BatteryReadAndUpdate (
   if (InterlockedCompareExchange(&Device->Active, 0, 0) == 0 ||
       (!Force && Device->StateValid && Device->CacheTime100ns != 0 &&
        Now >= Device->CacheTime100ns &&
+       (!Device->Core.LastKnownAcTime100ns || BatteryPowerFresh(Now, Device->Core.LastKnownAcTime100ns)) &&
        Now - Device->CacheTime100ns <= MTK_BATTERY_CACHE_MAX_AGE_100NS)) {
     Status = Device->StateValid ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
     if (Device->StateValid) {
@@ -480,6 +497,8 @@ BatteryReadAndUpdate (
     WdfWaitLockRelease(Device->SampleLock);
     return BatteryReadAndUpdate(Device, FALSE, FALSE, State);
   }
+  /* Do not timestamp a sample before waiting for a concurrent charger poll. */
+  Now = KeQueryInterruptTime();
   PmicStatus = BatterySample(Device, Now, NotifyClass, &Sample);
   if (PmicStatus != MaliOk) {
     WdfWaitLockAcquire(Device->StateLock, NULL);
@@ -487,6 +506,7 @@ BatteryReadAndUpdate (
     if (!Force && Device->StateValid &&
         (PmicStatus == MaliBusy || PmicStatus == MaliTimeout) &&
         Device->CacheTime100ns != 0 && Now >= Device->CacheTime100ns &&
+        (!Device->Core.LastKnownAcTime100ns || BatteryPowerFresh(Now, Device->Core.LastKnownAcTime100ns)) &&
         Now - Device->CacheTime100ns <= MTK_BATTERY_STALE_FALLBACK_100NS) {
       *State = Device->State;
       WdfWaitLockRelease(Device->StateLock);
@@ -520,6 +540,9 @@ BatteryReadAndUpdate (
   }
 
   /* The charger owner knows more than ACAD; ask ACPI only without it. */
+  if (!BatteryPowerFresh(Now, Device->ChargerTime100ns)) {
+    BatteryForgetChargerSample(Device);
+  }
   Sample.ChargerState = Device->ChargerState;
   /* Only BatteryChargerPoll commits Target, under this same SampleLock. */
   if (Sample.ChargerState == MtkBatteryChargerDone)
@@ -556,6 +579,11 @@ BatteryReadAndUpdate (
     return Status;
   }
 
+  /* Reusing a charger reading for another PMIC sample does not make
+   * the AC evidence any younger. Keep the owner's actual acquisition time. */
+  if (Sample.ChargerState != MtkBatteryChargerUnknown) {
+    NextCore.LastKnownAcTime100ns = Device->ChargerTime100ns;
+  }
   WasValid = Device->StateValid;
   PowerChanged = WasValid && Device->State.PowerState != Next.PowerState;
   AcChanged = WasValid && Device->Core.AcState != NextCore.AcState;
@@ -705,6 +733,7 @@ BatteryApplyCharger (
   BOOLEAN Changed;
 
   WdfWaitLockAcquire(Context->SampleLock, NULL);
+  Context->ChargerTime100ns = KeQueryInterruptTime();
   Changed = BatteryChargerPoll(&Context->Charger, Sample,
                                &ChargerState, &SystemMv);
   // ACAD relies on ACST polling if the optional GPIO wake pin is absent.
@@ -739,9 +768,14 @@ BatterySampleWorkItem (
     BOOLEAN Due = InterlockedExchange(&Context->BatteryDue, 0) != 0;
     InterlockedExchange(&Context->ChargerDue, 0);
     WdfWaitLockAcquire(Context->StateLock, NULL);
-    // A pre-suspend temperature cannot authorize charging after resume.
+    // A delayed worker must not authorize charging from an old temperature.
+    // Keep the existing fault backoff when a previous sample failed.
     BatteryValid = (BOOLEAN)(Context->StateValid && !Context->Core.ReanchorOnNextSample &&
                              !Context->ConsecutiveFailures);
+    if (BatteryValid && !BatteryPowerFresh(KeQueryInterruptTime(), Context->CacheTime100ns)) {
+      BatteryValid = FALSE;
+      Due = TRUE;
+    }
     State = Context->State;
     WdfWaitLockRelease(Context->StateLock);
     Changed = BatteryApplyCharger(Context, BatteryValid ? &State : NULL);
@@ -806,7 +840,7 @@ BatteryD0Exit (
   WdfWorkItemFlush(Context->SampleWorkItem);
   NTSTATUS StopStatus = BatteryChargerStop(&Context->Charger);
   WdfWaitLockAcquire(Context->SampleLock, NULL);
-  Context->ChargerState = MtkBatteryChargerUnknown;
+  BatteryForgetChargerSample(Context);
   BatterySaveDischarged(Context, TRUE);
   BatteryDiagCommit(Context, MtkBatteryDiagD0Exit, TRUE);
   WdfWaitLockRelease(Context->SampleLock);
@@ -909,6 +943,7 @@ BatteryReleaseHardware (
   WdfWorkItemFlush(Context->SampleWorkItem);
   BatteryChargerRelease(&Context->Charger);
   WdfWaitLockAcquire(Context->SampleLock, NULL);
+  BatteryForgetChargerSample(Context);
   BatteryDiagCommit(Context, MtkBatteryDiagRelease, TRUE);
   WdfWaitLockRelease(Context->SampleLock);
   WdfWaitLockAcquire(Context->StateLock, NULL);
