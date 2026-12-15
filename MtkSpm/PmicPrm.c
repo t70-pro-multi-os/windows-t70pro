@@ -896,8 +896,14 @@ Exit:
     return Result;
 }
 
+static BOOLEAN PmicFuseRowAllowed(uint16_t Row) {
+    return !(Row&1U) && ((Row>=0x40U && Row<=0x4AU) ||
+        (Row>=PMIC_OTP_FUSE_ROW_FIRST && Row<=PMIC_OTP_FUSE_ROW_LAST));
+}
+
 static BOOLEAN PmicGaugeReadAddressAllowed(uint32_t Address) {
     return Address==0x0D0AU || Address==0x0D8AU || Address==0x1108U ||
+           Address==0x110AU || Address==0x10D4U || Address==0x10D6U || Address==0x10D8U ||
            Address==0x1088U || Address==0x108EU || Address==0x1090U ||
            Address==PMIC_AUXADC_BIF_VOLTAGE_ADDRESS ||
            Address==PMIC_AUXADC_BIF_CONTROL_ADDRESS ||
@@ -914,8 +920,9 @@ static uint16_t PmicGaugeWriteMask(uint32_t Address,uint16_t Value) {
        (Value&~0x0819U)==0U && (Value&(Value-1U))==0U)
         return 0xFFFFU;
     if(Address==PMIC_AUXADC_BIF_CONTROL_ADDRESS)return PMIC_AUXADC_BIF_DISABLE;
-    if(Address==PMIC_OTP_ROW && Value>=PMIC_OTP_FUSE_ROW_FIRST &&
-       Value<=PMIC_OTP_FUSE_ROW_LAST && ((Value-PMIC_OTP_FUSE_ROW_FIRST)&1U)==0U)
+    if(Address==0x110AU && (Value==0x100U || Value==0x200U || Value==0x400U))
+        return 0xFFFFU;
+    if(Address==PMIC_OTP_ROW && PmicFuseRowAllowed(Value))
         return 0xFFFFU;
     if((Address==PMIC_OTP_READ_TRIGGER || Address==PMIC_OTP_READ_ENABLE) && Value<=1U)
         return 0xFFFFU;
@@ -1180,8 +1187,7 @@ static MALI_RESULT PmicBatteryReadFuseWordWithLease(
     ULONGLONG Started;
     uint16_t Busy=0,Sample=0;
     MALI_RESULT Status;
-    if(!Lease || !Trigger || !FuseWord || Row<PMIC_OTP_FUSE_ROW_FIRST ||
-       Row>PMIC_OTP_FUSE_ROW_LAST || ((Row-PMIC_OTP_FUSE_ROW_FIRST)&1U))
+    if(!Lease || !Trigger || !FuseWord || !PmicFuseRowAllowed(Row))
         return MaliInvalid;
     Status=MtkSpmPmicPrmGaugeWrite16(Lease,PMIC_OTP_ROW,Row);
     if(Status!=MaliOk)return Status;
@@ -1206,32 +1212,22 @@ static MALI_RESULT PmicBatteryReadFuseWordWithLease(
     }
 }
 
-static MALI_RESULT PmicBatteryReadVoltageTrimWithLease(
-    uint64_t Lease,MTK_GAUGE_VOLTAGE_TRIM *Trim,BOOLEAN *LeaseMustBeRetained) {
+static MALI_RESULT PmicReadCellWithLease(
+    uint64_t Lease,uint16_t First,uint16_t *Words,ULONG Count,BOOLEAN *LeaseMustBeRetained) {
     static const struct {uint16_t Base,Mask,SetAlias,ClearAlias;} ClockGates[]={
         {0x012AU,0x0004U,0x012CU,0x012EU},
         {0x010CU,0x0010U,0x010EU,0x0110U}
     };
-    MTK_GAUGE_VOLTAGE_TRIM Sample={0};
     uint16_t GateBits[RTL_NUMBER_OF(ClockGates)]={0};
     uint16_t Value=0,Trigger=0;
     BOOLEAN RestoreReadEnable=FALSE,RestoreFailed=FALSE;
     MALI_RESULT Status=MaliOk,WriteStatus,VerifyStatus;
     ULONG Index;
-    if(!Lease || !Trim || !LeaseMustBeRetained)return MaliInvalid;
+    if(!Lease || !Words || !LeaseMustBeRetained)return MaliInvalid;
     *LeaseMustBeRetained=FALSE;
     if(InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0)
         return MaliFault;
 
-    /* The stock driver samples AUXADC temperature trims before gating clocks for OTP. */
-    Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_AUXADC_DIE_TEMP_TRIM,&Sample.DieTemperature);
-    if(Status!=MaliOk)goto Restore;
-    if((Sample.DieTemperature&0x0100U)!=0U) {
-        Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_AUXADC_TEMP_REF_TRIM,&Sample.TemperatureReference);
-        if(Status==MaliOk)
-            Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_AUXADC_TEMP_SLOPE_TRIM,&Sample.TemperatureSlope);
-    }
-    if(Status!=MaliOk)return Status;
     for(Index=0;Index<RTL_NUMBER_OF(ClockGates);Index++) {
         Status=MtkSpmPmicPrmGaugeRead16(Lease,ClockGates[Index].Base,&Value);
         if(Status!=MaliOk)goto Restore;
@@ -1266,9 +1262,9 @@ static MALI_RESULT PmicBatteryReadVoltageTrimWithLease(
         if(Status==MaliOk)Status=MaliFault;
         goto Restore;
     }
-    for(Index=0;Index<RTL_NUMBER_OF(Sample.Fuse);Index++) {
+    for(Index=0;Index<Count;Index++) {
         Status=PmicBatteryReadFuseWordWithLease(Lease,
-            (uint16_t)(PMIC_OTP_FUSE_ROW_FIRST+2U*Index),&Trigger,&Sample.Fuse[Index]);
+            (uint16_t)(First+2U*Index),&Trigger,&Words[Index]);
         if(Status!=MaliOk)goto Restore;
     }
 
@@ -1292,7 +1288,80 @@ Restore:
         *LeaseMustBeRetained=TRUE;
         return MaliFault;
     }
+    return Status;
+}
+
+static MALI_RESULT PmicBatteryReadVoltageTrimWithLease(
+    uint64_t Lease,MTK_GAUGE_VOLTAGE_TRIM *Trim,BOOLEAN *LeaseMustBeRetained) {
+    MTK_GAUGE_VOLTAGE_TRIM Sample={0};
+    MALI_RESULT Status;
+    if(!Lease || !Trim || !LeaseMustBeRetained)return MaliInvalid;
+    *LeaseMustBeRetained=FALSE;
+    if(InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0)
+        return MaliFault;
+
+    /* The stock driver samples AUXADC temperature trims before gating clocks for OTP. */
+    Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_AUXADC_DIE_TEMP_TRIM,&Sample.DieTemperature);
+    if(Status!=MaliOk)return Status;
+    if((Sample.DieTemperature&0x0100U)!=0U) {
+        Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_AUXADC_TEMP_REF_TRIM,&Sample.TemperatureReference);
+        if(Status==MaliOk)
+            Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_AUXADC_TEMP_SLOPE_TRIM,&Sample.TemperatureSlope);
+    }
+    if(Status!=MaliOk)return Status;
+    Status=PmicReadCellWithLease(Lease,PMIC_OTP_FUSE_ROW_FIRST,Sample.Fuse,
+                                RTL_NUMBER_OF(Sample.Fuse),LeaseMustBeRetained);
     if(Status==MaliOk)*Trim=Sample;
+    return Status;
+}
+
+MALI_RESULT MtkSpmPmicPrmReadThermalSite(uint32_t Site,uint16_t *Raw,uint16_t *Trim) {
+    static const uint16_t Outputs[]={0x1090U,0x10D4U,0x10D6U,0x10D8U};
+    uint64_t Lease=0;
+    uint16_t Words[6]={0},Value=0;
+    BOOLEAN Retain=FALSE;
+    MALI_RESULT Status;
+    ULONGLONG Started;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Raw || Site>=RTL_NUMBER_OF(Outputs))
+        return MaliInvalid;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned ||
+       InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0) {
+        Status=MaliFault;
+        goto Exit;
+    }
+    Status=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
+    if(Status!=MaliOk)goto Exit;
+    if(Trim) {
+        Status=PmicReadCellWithLease(Lease,0x40U,Words,RTL_NUMBER_OF(Words),&Retain);
+        if(Status!=MaliOk)goto Release;
+    }
+    if(!Site) {
+        Status=PmicBatteryAdcReadWithLease(Lease,MtkPmicBatteryAdcChipTemperature,&Value,&Retain);
+    } else {
+        Status=MtkSpmPmicPrmGaugeWrite16(Lease,0x110AU,(uint16_t)(0x80U<<Site));
+        if(Status!=MaliOk)goto Release;
+        if(!PmicBatteryAdcDelay(80U)) {Status=MaliFault;goto Release;}
+        Started=PmicNow();
+        for(;;) {
+            Status=MtkSpmPmicPrmGaugeRead16(Lease,Outputs[Site],&Value);
+            if(Status!=MaliOk)break;
+            if(Value&PMIC_AUXADC_READY) {Value&=0x0FFFU;break;}
+            if(PmicNow()-Started>=PMIC_AUXADC_POLL_TIMEOUT_100NS) {Status=MaliTimeout;break;}
+            if(!PmicBatteryAdcDelay(PMIC_AUXADC_POLL_DELAY_US)) {Status=MaliFault;break;}
+        }
+    }
+Release:
+    if(!Retain && MtkSpmPmicPrmReleaseGaugeLease(Lease)!=MaliOk) {
+        PmicBatteryQuarantineGauge();
+        Status=MaliFault;
+    }
+    if(Status==MaliOk) {
+        *Raw=Value;
+        if(Trim)for(ULONG Index=0;Index<RTL_NUMBER_OF(Words);Index++)Trim[Index]=Words[Index];
+    }
+Exit:
+    InterlockedExchange(&PmicBatteryCurrentBusy,0);
     return Status;
 }
 

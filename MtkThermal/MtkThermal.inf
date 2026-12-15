@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/12/2026,0.1.2.0
+DriverVer=12/15/2026,0.1.4.0
 CatalogFile=MtkThermal.cat
 PnpLockdown=1
 
@@ -46,5 +46,5 @@ KmdfLibraryVersion=1.33
 [Strings]
 Provider="MT6789 Port Project"
 Description="MediaTek MT6789 temperature sensors"
-SkinDescription="MediaTek MT6789 skin temperature sensor"
+SkinDescription="MediaTek MT6789 board or junction temperature sensor"
 Disk="MT6789 ARM64 temperature driver"

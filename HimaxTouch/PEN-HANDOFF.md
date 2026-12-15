@@ -89,3 +89,22 @@ unprefixed flag. A disposable, RAM-only dtc/fdtoverlay comparison confirmed
 that it adds exactly that property and changes no other DT field. This
 is a DT merge check only. It did not boot a modified image or prove any
 pen events, and the stock DT file was unchanged.
+
+## Firmware and DT integration
+
+HimaxTouchDxe consumes the full 68-byte event as well. A pen in range
+owns the single EFI pointer until it leaves. Hover releases contact.
+The tip uses the portrait panel coordinates and pressure scaled to 0..255.
+Windows continues to expose the independent full-resolution pen collection.
+
+For the stock hxchipset_i2c driver, run the following from the package
+directory with the original T70 Pro effective tree and touch firmware.
+
+```sh
+python3 Tools/build-himax-pen.py effective.dtb Himax_firmware.bin pen.dtbo
+```
+
+The tool checks both input hashes, compiles the overlay and validates a
+temporary merge against every node and property before writing the DTBO.
+It leaves the original DTB and the tablet untouched. Windows uses ACPI
+and does not need this overlay.
