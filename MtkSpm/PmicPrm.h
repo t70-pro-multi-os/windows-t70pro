@@ -72,6 +72,9 @@ MALI_RESULT MtkSpmPmicPrmReadThermalSite(uint32_t Site,uint16_t *Raw,uint16_t *T
    changes only after a READY sample and confirmed restoration/release. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryAdcRaw(
     MTK_PMIC_BATTERY_ADC_CHANNEL Channel,uint16_t *Sample);
+/* Begin with RestorePending=0. A retained 1 requires a successful stop
+   before reattachment, including after a partially completed setup. */
+MALI_RESULT MtkSpmPmicPrmConfigureAccdet(uint8_t Enable,uint8_t *RestorePending);
 /* v9 read-only. Returns the two AB bits only when enabled and no EINT is pending. */
 MALI_RESULT MtkSpmPmicPrmReadAccdetState(uint8_t *Ab);
 /* MT6366 headset trim only. Output commits after clock and lease restoration. */

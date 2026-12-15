@@ -64,6 +64,8 @@ static MALI_RESULT TestPmicAckKeyIrqSnapshot(
 #define ZwSetValueKey TestSetValueKey
 #define ZwFlushKey TestFlushKey
 #define ZwClose TestClose
+static MALI_RESULT TestAccdetConfigure(uint8_t Enable,uint8_t *RestorePending);
+#define MtkSpmPmicPrmConfigureAccdet TestAccdetConfigure
 static MALI_RESULT TestAccdetState(uint8_t *Ab);
 #define MtkSpmPmicPrmReadAccdetState TestAccdetState
 static MALI_RESULT TestAccdetTrim(uint8_t *Trim);
@@ -88,6 +90,9 @@ __declspec(dllexport) MTK_BUTTONS_DIAG_RECORD MtkButtonsDiagCapture;
 #define TEST_DRIVER ((WDFDRIVER)(ULONG_PTR)0x1002)
 #define TEST_PINS ((WDFIOTARGET)(ULONG_PTR)0x1031)
 static BOOLEAN PinsPresent, PinsOpen, PinsSwap, PinsActive;
+static BOOLEAN ColdAccdet, AccdetRunning, ConfigDetach;
+static ULONG ConfigStarts, ConfigStops, ConfigStopBusy;
+static MALI_RESULT ConfigResult;
 static ULONG PinsRefs, PinsSelections;
 #define TEST_PORT ((WDFIOTARGET)(ULONG_PTR)0x1029)
 static WCHAR PortPath[] = L"USB0\0";
@@ -1335,9 +1340,31 @@ static void TestHeadsetVolumeThroughDriver(void) {
   Release();
 }
 
+static MALI_RESULT TestAccdetConfigure(uint8_t Enable,uint8_t *RestorePending) {
+  CHECK(mIrql==PASSIVE_LEVEL && mLockHeld && ColdAccdet && RestorePending);
+  if (Enable) {
+    CHECK(!AccdetRunning && !*RestorePending && !PinsActive && PortOpen);
+    ++ConfigStarts;
+    if (ConfigResult != MaliOk) return ConfigResult;
+    AccdetRunning=TRUE;
+    *RestorePending=1;
+    if (ConfigDetach) { PortState.Kind=MtkTypecAccessoryNone; ++PortState.Sequence; }
+  } else {
+    CHECK(AccdetRunning && *RestorePending);
+    if (ConfigStopBusy) {
+      --ConfigStopBusy;
+      return MaliBusy;
+    }
+    ++ConfigStops;
+    AccdetRunning=FALSE;
+    *RestorePending=0;
+  }
+  return MaliOk;
+}
+
 static MALI_RESULT TestAccdetState(uint8_t *Ab) {
   CHECK(mIrql==PASSIVE_LEVEL && mLockHeld && PortOpen);
-  if (++StateReads==StateFail) return MaliOffline;
+  if (++StateReads==StateFail || (ColdAccdet && !AccdetRunning)) return MaliOffline;
   *Ab=PortAb;
   return MaliOk;
 }
@@ -1437,6 +1464,49 @@ static void TestPortRoute(void) {
   ExitD0(); Release();
   CHECK(!PinsActive && !PinsOpen && !PinsRefs && !PortRefs);
   PortPresent=PinsPresent=FALSE;
+}
+
+static void TestPortColdAccdet(void) {
+  PortPresent=PinsPresent=ColdAccdet=TRUE;
+  PortState.Size=sizeof(PortState); PortState.Sequence=200;
+  PortState.Kind=MtkTypecAccessoryAudio; PortState.Flags=0;
+  TrimStatus=AccdetResult=ConfigResult=MaliOk; AccdetSample=600; PortAb=0;
+  ConfigStarts=ConfigStops=ConfigStopBusy=StateFail=0;
+  Start(FALSE,MaliUnsupported);
+  CHECK(AccdetRunning && PinsActive && ConfigStarts==1 && !ConfigStops);
+  Tick(); Tick();
+  CHECK(mDevice.PinsReady && !PinsSwap && !mDevice.Core.HeadsetArmed);
+  Run(6100);
+  CHECK(!AccdetRunning && PinsActive && mDevice.AccdetDormant && ConfigStops==1 && !mWrites);
+  PortState.Flags=MTK_TYPEC_ACCESSORY_VBUS; ++PortState.Sequence; Tick();
+  CHECK(!AccdetRunning && PinsActive && mDevice.AccdetDormant && ConfigStops==1);
+  Run(100);
+  CHECK(ConfigStarts==1);
+  PortState.Kind=MtkTypecAccessoryNone; ++PortState.Sequence; Tick();
+  CHECK(!PinsActive && !mDevice.AccdetDormant && ConfigStops==1);
+  PortState.Kind=MtkTypecAccessoryAudio; ++PortState.Sequence;
+  ConfigDetach=TRUE; Tick(); ConfigDetach=FALSE;
+  CHECK(!AccdetRunning && !PinsActive && ConfigStarts==2 && ConfigStops==2 && !mWrites);
+  PortState.Kind=MtkTypecAccessoryAudio; ++PortState.Sequence; ConfigResult=MaliUnsupported;
+  Tick();
+  CHECK(!AccdetRunning && !PinsActive && ConfigStarts==3 && ConfigStops==2);
+  Tick(); CHECK(ConfigStarts==3);
+  ++PortState.Sequence; ConfigResult=MaliOk; PortAb=1; AccdetSample=105;
+  Tick(); Tick(); Tick();
+  CHECK(AccdetRunning && PinsActive && ConfigStarts==4 && mDevice.AccdetMicSeen);
+  Run(6100);
+  CHECK(AccdetRunning && PinsActive && ConfigStarts==4 && ConfigStops==2);
+  PortState.Flags=0; ++PortState.Sequence; Tick();
+  CHECK(AccdetRunning && PinsActive && ConfigStarts==4 && ConfigStops==2 && mDevice.Core.HeadsetArmed);
+  PortAb=0; Tick(); Tick();
+  CHECK(mInbox[MtkButtonVolumeUp]);
+  ConfigStopBusy=4;
+  ExitD0();
+  CHECK(AccdetRunning && mDevice.AccdetRestorePending && !PinsActive && ConfigStops==2);
+  Release();
+  CHECK(!AccdetRunning && !PinsActive && !mDevice.AccdetRestorePending && ConfigStops==3 &&
+        !mInbox[MtkButtonVolumeUp]);
+  PortPresent=PinsPresent=ColdAccdet=FALSE;
 }
 
 static void TestHeadsetMeasurement(void) {
@@ -2250,6 +2320,7 @@ int TestMain(void) {
   TestVolumeKeysThroughDriver();
   TestHeadsetVolumeThroughDriver();
   TestHeadsetMedia();
+  TestPortColdAccdet();
   TestPortRoute();
   TestPortPolling();
   TestHeadsetMeasurement();

@@ -577,7 +577,9 @@ static MALI_RESULT PmicV2RunJobLocked(
         Request.Operation=Operation;
         Request.Generation=InputToken;
         if((Version==MTK_PMIC_BROKER_VERSION_GAUGE || Version==MTK_PMIC_BROKER_VERSION_ACCDET ||
-            Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM || Version==MTK_PMIC_BROKER_VERSION_ACCDET_STATE) &&
+            Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM ||
+            Version==MTK_PMIC_BROKER_VERSION_ACCDET_STATE ||
+            Version==MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG) &&
            (Operation==MtkPmicBrokerBeginGaugeRead ||
             Operation==MtkPmicBrokerBeginGaugeWrite)) {
             Request.Address=ResponseAddress;
@@ -666,7 +668,11 @@ static MALI_RESULT PmicV2RunJobLocked(
         if(Request.State!=MtkPmicBrokerStateDone ||
            (Request.Result!=MtkPmicBrokerResultSuccess &&
             !(Operation==MtkPmicBrokerAckKeySnapshot &&
-              Request.Result==MtkPmicBrokerResultSiblingPending)) ||
+              Request.Result==MtkPmicBrokerResultSiblingPending) &&
+            !(Version==MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG &&
+              Operation==MtkPmicBrokerBeginGaugeWrite &&
+              (Request.Result==MtkPmicBrokerResultInvalid ||
+               Request.Result==MtkPmicBrokerResultIoError))) ||
            Request.Generation!=Generation || Request.Address!=ResponseAddress ||
            (FinalValueIsInput && Request.Value!=FixedFinalValue) ||
            ((Operation==MtkPmicBrokerAcquireKeyLease ||
@@ -1625,6 +1631,95 @@ MALI_RESULT MtkSpmPmicPrmReadAccdetTrim(uint8_t *Trim) {
     }
     if(Result==MaliOk)*Trim=(uint8_t)Word;
 Exit:
+    InterlockedExchange(&PmicBatteryCurrentBusy,0);
+    return Result;
+}
+
+static MALI_RESULT PmicAccdetConfigStep(PRM_INTERFACE *Interface,uint64_t Lease,
+    unsigned Index,MTK_PMIC_ACCDET_ACTION Action,BOOLEAN *Pinned) {
+    uint64_t Job;
+    uint32_t Value,Terminal;
+    MALI_RESULT Result=PmicV2RunJobLocked(Interface,MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG,
+        MtkPmicBrokerBeginGaugeWrite,Lease,MtkPmicAccdetProfile()[Index].Address,
+        Action,Action,TRUE,Pinned,&Job,&Value,&Terminal);
+    return Result==MaliOk ? PmicBrokerResult(Terminal) : Result;
+}
+
+static MALI_RESULT PmicAccdetRestoreLocked(PRM_INTERFACE *Interface,uint64_t Lease,BOOLEAN *Pinned) {
+    MALI_RESULT Result=PmicAccdetConfigStep(Interface,Lease,MtkAccdetControlIndex,MtkAccdetDisable,Pinned);
+    /* Stop the comparator before restoring clocks and bias. Restore CON1
+       last, after all other fields are back to their inherited state. */
+    if(Result!=MaliOk)return Result;
+    MALI_RESULT FirstFailure=MaliOk;
+    for(unsigned Index=MtkAccdetRegisterCount;Index!=0 && !*Pinned;) {
+        --Index;
+        /* Keep the detector clock running and its interrupts disabled
+           while a dependent field still needs to be restored. */
+        if(FirstFailure!=MaliOk && Index<=MtkAccdetClockIndex)break;
+        Result=PmicAccdetConfigStep(Interface,Lease,Index,MtkAccdetRestore,Pinned);
+        if(FirstFailure==MaliOk && Result!=MaliOk)FirstFailure=Result;
+    }
+    return FirstFailure;
+}
+
+static MALI_RESULT PmicAccdetEnableLocked(PRM_INTERFACE *Interface,uint64_t Lease,
+                                         BOOLEAN *Pinned,uint8_t *RestorePending) {
+    MALI_RESULT Result=PmicAccdetConfigStep(Interface,Lease,MtkAccdetControlIndex,MtkAccdetApply,Pinned);
+    if(Result==MaliOk || Result==MaliFault || *Pinned)*RestorePending=1;
+    for(unsigned Index=1;Result==MaliOk && Index<MtkAccdetBeforeInitCount;++Index)
+        Result=PmicAccdetConfigStep(Interface,Lease,Index,MtkAccdetApply,Pinned);
+    if(Result==MaliOk)
+        Result=PmicAccdetConfigStep(Interface,Lease,MtkAccdetControlIndex,MtkAccdetAssertInit,Pinned);
+    if(Result==MaliOk && !PmicBatteryAdcDelay(2000))Result=MaliFault;
+    if(Result==MaliOk)
+        Result=PmicAccdetConfigStep(Interface,Lease,MtkAccdetControlIndex,MtkAccdetClearInit,Pinned);
+    if(Result==MaliOk && !PmicBatteryAdcDelay(1000))Result=MaliFault;
+    for(unsigned Index=MtkAccdetBeforeInitCount;Result==MaliOk && Index<MtkAccdetRegisterCount;++Index)
+        Result=PmicAccdetConfigStep(Interface,Lease,Index,MtkAccdetApply,Pinned);
+    if(Result==MaliOk)
+        Result=PmicAccdetConfigStep(Interface,Lease,MtkAccdetControlIndex,MtkAccdetEnable,Pinned);
+    return Result;
+}
+
+MALI_RESULT MtkSpmPmicPrmConfigureAccdet(uint8_t Enable,uint8_t *RestorePending) {
+    PRM_INTERFACE Interface;
+    uint64_t Lease=0;
+    BOOLEAN Locked=FALSE,Pinned=FALSE;
+    MALI_RESULT Result;
+    if(!RestorePending || Enable>1 || *RestorePending>1 ||
+       KeGetCurrentIrql()!=PASSIVE_LEVEL)return MaliInvalid;
+    if(Enable && *RestorePending)return MaliBusy;
+    if(!Enable && !*RestorePending)return MaliOk;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
+       InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
+       PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
+        Result=MaliFault;
+        goto ExitAccdet;
+    }
+    Result=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
+    if(Result!=MaliOk)goto ExitAccdet;
+    Result=PmicKeyClientEnter();
+    if(Result==MaliOk)Result=PmicKeyOpen(&Interface,&Locked);
+    if(Result==MaliOk) {
+        Result=PmicV2QueryLocked(&Interface,MTK_PMIC_BROKER_VERSION_ACCDET_CONFIG,
+                                MTK_PMIC_BROKER_CAP_ACCDET_CONFIG,&Pinned);
+        if(Result==MaliOk) {
+            if(Enable)Result=PmicAccdetEnableLocked(&Interface,Lease,&Pinned,RestorePending);
+            if(*RestorePending && !Pinned && (!Enable || Result!=MaliOk)) {
+                MALI_RESULT Restore=PmicAccdetRestoreLocked(&Interface,Lease,&Pinned);
+                if(Restore==MaliOk)*RestorePending=0;
+                else Result=Restore;
+            }
+        }
+        Result=PmicKeyClose(&Interface,&Locked,Pinned,Result);
+        PmicKeyClientLeave();
+    }
+    if(MtkSpmPmicPrmReleaseGaugeLease(Lease)!=MaliOk) {
+        PmicBatteryQuarantineGauge();
+        Result=MaliFault;
+    }
+ExitAccdet:
     InterlockedExchange(&PmicBatteryCurrentBusy,0);
     return Result;
 }

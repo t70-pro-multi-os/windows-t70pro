@@ -123,6 +123,8 @@ typedef struct {
   ULONGLONG PinsToken;
   uint32_t PinsSequence, PinsSince, PinsRetryAt;
   BOOLEAN PinsReady, PinsRetry, PinsRemoving;
+  uint8_t AccdetRestorePending, PinsPowerFlags;
+  BOOLEAN AccdetMicSeen, AccdetDormant;
   MTK_TYPEC_ACCESSORY_INTERFACE Port;
   BOOLEAN PortRemoving, PortRetry, PortPolling;
   uint32_t PortRetryAt, PortSequence, PortBackoffSequence, PortBackoffUntil;
@@ -938,15 +940,17 @@ static VOID ButtonsPortForget(BUTTONS_DEVICE *D) {
 }
 
 static BOOLEAN ButtonsIsolate(BUTTONS_DEVICE *D) {
-  D->PinsReady = FALSE;
+  D->PinsReady = D->AccdetMicSeen = D->AccdetDormant = FALSE;
   D->PinsSequence = 0;
   if (D->PinsToken) {
     NTSTATUS S = D->Pins.End(D->Pins.Header.Context, D->PinsToken);
     /* Controller stop revokes outstanding tokens after isolating the pair. */
-    if (S != STATUS_SUCCESS && S != STATUS_INVALID_PARAMETER && S != STATUS_DEVICE_REMOVED) return FALSE;
-    D->PinsToken = 0;
+    if (S == STATUS_SUCCESS || S == STATUS_INVALID_PARAMETER || S == STATUS_DEVICE_REMOVED)
+      D->PinsToken = 0;
   }
-  return TRUE;
+  if (D->AccdetRestorePending)
+    (void)MtkSpmPmicPrmConfigureAccdet(0, &D->AccdetRestorePending);
+  return !D->PinsToken && !D->AccdetRestorePending;
 }
 
 static VOID ButtonsPinsDrop(BUTTONS_DEVICE *D) {
@@ -1079,19 +1083,34 @@ static BOOLEAN ButtonsPinsConnect(BUTTONS_DEVICE *D, uint32_t Now) {
   return FALSE;
 }
 
-static uint32_t ButtonsAudioSequence(BUTTONS_DEVICE *D) {
+static uint32_t ButtonsAudioSequence(BUTTONS_DEVICE *D,uint8_t *PowerFlags) {
   MTK_TYPEC_ACCESSORY_STATE S = {0};
   S.Size = sizeof(S);
   if (D->Port.QueryState(D->Port.Header.Context, &S) != STATUS_SUCCESS ||
       S.Size != sizeof(S) || S.Kind != MtkTypecAccessoryAudio || S.Reserved ||
       S.Orientation != MtkTypecOrientationUnknown || (S.Flags & ~MTK_TYPEC_ACCESSORY_VBUS)) return 0;
+  if (PowerFlags) *PowerFlags = S.Flags;
   return S.Sequence;
+}
+
+static BOOLEAN ButtonsRouteMatches(BUTTONS_DEVICE *D,uint32_t Sequence,uint8_t PowerFlags) {
+  if (!D->PinsToken || !Sequence || !D->PinsSequence) return FALSE;
+  if (Sequence == D->PinsSequence) return TRUE;
+  uint32_t Next=D->PinsSequence==UINT32_MAX?1:D->PinsSequence+1;
+  /* A single change in a still-attached state can be charge-through VBUS.
+   * Missing two or more states could conceal unplug/replug. */
+  if (!D->PinsReady || Sequence!=Next ||
+      (D->PinsPowerFlags^PowerFlags)!=MTK_TYPEC_ACCESSORY_VBUS) return FALSE;
+  D->PinsSequence=Sequence;
+  D->PinsPowerFlags=PowerFlags;
+  return TRUE;
 }
 
 /* GPIO46 first. Let the ordinary worker tick cover the stock >=2 ms
  * settle interval without sleeping on the keypad lock. GPIO47 uses the
  * calibrated voltage once per attachment, never a subsequent key press. */
-static BOOLEAN ButtonsPrepareRoute(BUTTONS_DEVICE *D, uint32_t Sequence, uint32_t Now) {
+static BOOLEAN ButtonsPrepareRoute(BUTTONS_DEVICE *D, uint32_t Sequence, uint32_t Now,
+                                   MALI_RESULT DetectorState,uint8_t PowerFlags) {
   USHORT Mv;
   uint8_t Ab;
   if (D->PinsReady) {
@@ -1101,36 +1120,45 @@ static BOOLEAN ButtonsPrepareRoute(BUTTONS_DEVICE *D, uint32_t Sequence, uint32_
   if (!D->PinsToken) {
     /* End any passive sampling session before moving the microphone. */
     ButtonsPortForget(D);
-    if (!D->Active || ButtonsAudioSequence(D) != Sequence ||
+    if (!D->Active || ButtonsAudioSequence(D,NULL) != Sequence) goto Failed;
+    if (DetectorState == MaliOffline) {
+      DetectorState = MtkSpmPmicPrmConfigureAccdet(1, &D->AccdetRestorePending);
+      if (DetectorState != MaliOk) goto Failed;
+    }
+    if (!D->Active || ButtonsAudioSequence(D,NULL) != Sequence ||
         D->Pins.Begin(D->Pins.Header.Context, &D->PinsToken) != STATUS_SUCCESS || !D->PinsToken)
       goto Failed;
     D->PinsSequence = Sequence;
+    D->PinsPowerFlags = PowerFlags;
     D->PinsSince = ButtonsNowMs();
-    if (!D->Active || ButtonsAudioSequence(D) != Sequence) goto Failed;
+    if (!D->Active || ButtonsAudioSequence(D,NULL) != Sequence) goto Failed;
     return FALSE;
   }
   if ((uint32_t)(Now - D->PinsSince) < 2U) return FALSE;
   if (HeadsetMeasureLocked(D, MTK_HEADSET_TRIM_AUTO, &Mv) != STATUS_SUCCESS ||
       MtkSpmPmicPrmReadAccdetState(&Ab) != MaliOk ||
-      !D->Active || ButtonsAudioSequence(D) != Sequence ||
+      !D->Active || ButtonsAudioSequence(D,NULL) != Sequence ||
       D->Pins.SelectMic(D->Pins.Header.Context, D->PinsToken, (BOOLEAN)(Mv < 400U)) != STATUS_SUCCESS ||
-      !D->Active || ButtonsAudioSequence(D) != Sequence) goto Failed;
+      !D->Active || ButtonsAudioSequence(D,NULL) != Sequence) goto Failed;
   D->PinsReady = TRUE;
   return FALSE; /* Require a fresh AB baseline after switching the mic. */
 Failed:
   (void)ButtonsIsolate(D);
   D->PortBackoffSequence = Sequence;
-  D->PortBackoffUntil = Now + 250U;
+  D->PortBackoffUntil = Now + (DetectorState == MaliUnsupported ? 3000U : 250U);
   return FALSE;
 }
 
 static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now) {
   MTK_HEADSET_SAMPLE Sample = {0};
   uint32_t Sequence;
+  uint8_t PowerFlags=0;
+  if (D->AccdetRestorePending && !D->PinsSequence && !ButtonsIsolate(D)) return;
   if (D->HeadsetSession || !D->Core.VolumeBaselineValid || !ButtonsPortConnect(D, Now)) return;
-  Sequence = ButtonsAudioSequence(D);
+  Sequence = ButtonsAudioSequence(D,&PowerFlags);
   if (Sequence != D->PortSequence) ButtonsPortForget(D);
-  if (D->PinsToken && (!D->PinsSequence || D->PinsSequence != Sequence) && !ButtonsIsolate(D)) {
+  if ((D->PinsToken || D->AccdetRestorePending) &&
+      !ButtonsRouteMatches(D,Sequence,PowerFlags) && !ButtonsIsolate(D)) {
     ButtonsPortForget(D);
     return;
   }
@@ -1143,11 +1171,25 @@ static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now) {
   }
   if (Sequence == D->PortBackoffSequence && !ButtonsDue(Now, D->PortBackoffUntil)) return;
   D->PortBackoffSequence = 0;
+  if (D->AccdetDormant) {
+    if (D->Pins.Check(D->Pins.Header.Context, D->PinsToken) != STATUS_SUCCESS) (void)ButtonsIsolate(D);
+    return;
+  }
   /* Avoid contending with the battery on older firmware, a disabled
    * detector or a pending detach. A new attachment bypasses the delay. */
   MALI_RESULT Result = MtkSpmPmicPrmReadAccdetState(&Sample.Ab);
-  if (Result == MaliOk && (D->PinsRemoving ||
-      (ButtonsPinsConnect(D, Now) && !ButtonsPrepareRoute(D, Sequence, Now)))) {
+  if ((Result == MaliOk || (Result == MaliOffline && !D->PinsToken)) &&
+      (D->PinsRemoving ||
+       (ButtonsPinsConnect(D, Now) && !ButtonsPrepareRoute(D, Sequence, Now, Result, PowerFlags)))) {
+    ButtonsPortForget(D);
+    return;
+  }
+  /* The stock no-mic timeout removes bias from a plain headphone. Keep
+   * its Type-C audio switch connected while the same GPIO lease is live. */
+  if (D->AccdetRestorePending && D->PinsReady && !D->AccdetMicSeen &&
+      (uint32_t)(Now-D->PinsSince) >= 6000U && (Result != MaliOk || Sample.Ab != 1)) {
+    if (MtkSpmPmicPrmConfigureAccdet(0, &D->AccdetRestorePending) == MaliOk)
+      D->AccdetDormant = TRUE;
     ButtonsPortForget(D);
     return;
   }
@@ -1167,19 +1209,24 @@ static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now) {
     uint8_t After;
     if (HeadsetMeasureLocked(D, MTK_HEADSET_TRIM_AUTO, &Mv) != STATUS_SUCCESS ||
         MtkSpmPmicPrmReadAccdetState(&After) != MaliOk || After != 0) {
-      if (ButtonsAudioSequence(D) != Sequence) (void)ButtonsIsolate(D);
+      uint32_t AfterSequence=ButtonsAudioSequence(D,&PowerFlags);
+      if (AfterSequence!=Sequence && !ButtonsRouteMatches(D,AfterSequence,PowerFlags))
+        (void)ButtonsIsolate(D);
       ButtonsPortForget(D);
       return;
     }
     Sample.Millivolts = Mv;
     Sample.VoltageValid = 1;
   }
-  if (!D->Active || ButtonsAudioSequence(D) != Sequence ||
+  uint32_t AfterSequence=ButtonsAudioSequence(D,&PowerFlags);
+  if (!D->Active || AfterSequence!=Sequence ||
       (D->PinsToken && D->Pins.Check(D->Pins.Header.Context, D->PinsToken) != STATUS_SUCCESS)) {
-    (void)ButtonsIsolate(D);
+    if (!D->Active || AfterSequence==Sequence || !ButtonsRouteMatches(D,AfterSequence,PowerFlags))
+      (void)ButtonsIsolate(D);
     ButtonsPortForget(D);
     return;
   }
+  if (Sample.Ab == 1) D->AccdetMicSeen = TRUE;
   if (!D->PortPolling) ButtonsOpenMedia(D);
   D->PortPolling = TRUE;
   D->PortSequence = Sequence;
@@ -1493,6 +1540,7 @@ static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
     ButtonsPortDrop(D);
     WdfIoTargetClose(D->PortTarget);
   }
+  if (D->AccdetRestorePending) (void)ButtonsIsolate(D);
   D->PortRetry = FALSE;
   D->HeadsetSession = 0;
   D->InD0 = FALSE;
@@ -1519,6 +1567,7 @@ NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
   ButtonsStopWork(D);
   WdfWaitLockAcquire(D->Lock, NULL);
   if (D->InD0) ButtonsLeaveD0(D);
+  if (D->AccdetRestorePending) (void)ButtonsIsolate(D);
   if (D->LeaseHeld) {
     MALI_RESULT Result;
     if (D->SnapshotPending) ButtonsAckSnapshot(D, ButtonsNowMs());
