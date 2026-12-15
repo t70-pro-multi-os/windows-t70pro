@@ -711,6 +711,43 @@ static MALI_RESULT TestPmicAckKeyIrqSnapshot(const MTK_PMIC_KEY_IRQ_SNAPSHOT *Sn
   return MaliOk;
 }
 
+static unsigned MediaCreates, MediaStarts, MediaDeletes, MediaAccepted, MediaAttempts;
+static BOOLEAN FailMediaCreate, FailMediaStart, FailMediaSubmit;
+static UCHAR MediaReports[32];
+#define TEST_MEDIA ((VHFHANDLE)(ULONG_PTR)0x8123)
+NTSTATUS VhfCreate(PVHF_CONFIG Config, VHFHANDLE *Handle) {
+  static const UCHAR Expected[] = {
+    5,12,9,1,0xa1,1,0x85,1,0x15,0,0x25,1,0x75,1,0x95,1,
+    9,0xcd,0x81,2,0x95,7,0x81,3,0xc0
+  };
+  CHECK(mIrql==PASSIVE_LEVEL && Config->DeviceObject==TEST_PDO &&
+        Config->ReportDescriptorLength==sizeof(Expected) && !Config->EvtVhfReadyForNextReadReport);
+  for (unsigned I=0; I<sizeof(Expected); I++) CHECK(Config->ReportDescriptor[I]==Expected[I]);
+  ++MediaCreates;
+  if (FailMediaCreate) return STATUS_NOT_SUPPORTED;
+  *Handle=TEST_MEDIA;
+  return STATUS_SUCCESS;
+}
+NTSTATUS VhfStart(VHFHANDLE Handle) {
+  CHECK(Handle==TEST_MEDIA && mIrql==PASSIVE_LEVEL);
+  ++MediaStarts;
+  return FailMediaStart ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+}
+VOID VhfDelete(VHFHANDLE Handle, BOOLEAN Wait) {
+  CHECK(Handle==TEST_MEDIA && Wait && mIrql==PASSIVE_LEVEL);
+  ++MediaDeletes;
+}
+NTSTATUS VhfReadReportSubmit(VHFHANDLE Handle, PHID_XFER_PACKET Packet) {
+  CHECK(Handle==TEST_MEDIA && mLockHeld && mIrql==PASSIVE_LEVEL);
+  CHECK(Packet && Packet->reportId==1 && Packet->reportBufferLen==2 &&
+        Packet->reportBuffer[0]==1 && Packet->reportBuffer[1]<=1);
+  ++MediaAttempts;
+  if (FailMediaSubmit) return STATUS_UNSUCCESSFUL;
+  CHECK(MediaAccepted<sizeof(MediaReports));
+  if (MediaAccepted<sizeof(MediaReports)) MediaReports[MediaAccepted++]=Packet->reportBuffer[1];
+  return STATUS_SUCCESS;
+}
+
 static MTK_HEADSET_KEYS_INTERFACE Headset;
 static NTSTATUS HeadsetQueryStatus;
 static unsigned HeadsetPublications, HeadsetRefs;
@@ -758,6 +795,7 @@ static void TestInstallWdfFunctions(void) {
   mWdfTable[WdfIoTargetCloseForQueryRemoveTableIndex] = (WDFFUNC)TestTargetCloseForQueryRemove;
   mWdfTable[WdfIoTargetGetDeviceTableIndex] = (WDFFUNC)TestTargetGetDevice;
   mWdfTable[WdfIoTargetSendWriteSynchronouslyTableIndex] = (WDFFUNC)TestTargetWrite;
+  mWdfTable[WdfDeviceWdmGetDeviceObjectTableIndex] = (WDFFUNC)TestGetPdo;
   mWdfTable[WdfDeviceWdmGetPhysicalDeviceTableIndex] = (WDFFUNC)TestGetPdo;
   mWdfTable[WdfWorkItemCreateTableIndex] = (WDFFUNC)TestWorkCreate;
   mWdfTable[WdfWorkItemGetParentObjectTableIndex] = (WDFFUNC)TestWorkParent;
@@ -1205,6 +1243,70 @@ static void TestHeadsetVolumeThroughDriver(void) {
   ExitD0();
   HeadsetQueryStatus=STATUS_SUCCESS;
   Release();
+}
+
+static void TestHeadsetMedia(void) {
+  MTK_HEADSET_SAMPLE S = {1,1,0,1,79};
+  UCHAR Key=0;
+  ULONGLONG Token=0;
+  MediaCreates=MediaStarts=MediaDeletes=MediaAccepted=MediaAttempts=0;
+  Start(FALSE,MaliUnsupported);
+  CHECK(!MediaCreates);
+  PVOID C=Headset.Header.Context;
+  CHECK(Headset.Begin(C,&Token)==STATUS_SUCCESS && MediaCreates==1 && MediaStarts==1);
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS && !Key);
+  S.Ab=0;
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS && !MediaAttempts);
+  Run(20);
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS && Key==MtkHeadsetPlayPause);
+  Run(100);
+  CHECK(MediaAccepted==1 && MediaReports[0]==1 && !mWrites && !mPowerReports);
+  FailMediaSubmit=TRUE;
+  CHECK(Headset.End(C,Token)==STATUS_SUCCESS && mDevice.MediaReleasePending);
+  CHECK(MediaAccepted==1 && mDevice.MediaDown);
+  FailMediaSubmit=FALSE;
+  Tick();
+  CHECK(MediaAccepted==2 && !MediaReports[1] && !mDevice.MediaDown && !mDevice.MediaReleasePending);
+  CHECK(Headset.Begin(C,&Token)==STATUS_SUCCESS && MediaCreates==1);
+  S.Ab=1;
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS);
+  S.Ab=0;
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS);
+  Run(20);
+  FailMediaSubmit=TRUE;
+  CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS && !mDevice.MediaDown);
+  FailMediaSubmit=FALSE;
+  Tick();
+  CHECK(MediaAccepted==3 && MediaReports[2]);
+  FailMediaSubmit=TRUE;
+  ExitD0();
+  CHECK(mDevice.MediaReleasePending);
+  FailMediaSubmit=FALSE;
+  CHECK(ButtonsD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(MediaAccepted==4 && !MediaReports[3] && !mWrites && !mPowerReports);
+  ExitD0();Release();
+  CHECK(MediaDeletes==1 && !mDevice.Media);
+
+  /* With VHF unavailable, headset volume and physical keys still work. */
+  for (unsigned I=0; I<2; I++) {
+    Start(FALSE,MaliUnsupported);
+    C=Headset.Header.Context;
+    FailMediaCreate=I==0; FailMediaStart=I==1;
+    CHECK(Headset.Begin(C,&Token)==STATUS_SUCCESS && !mDevice.Media);
+    S.Ab=1; S.Millivolts=80;
+    CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS);
+    S.Ab=0;
+    CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS);
+    Run(20);
+    CHECK(Headset.Report(C,Token,&S,&Key)==STATUS_SUCCESS);
+    RunPendingWork();
+    CHECK(mInbox[MtkButtonVolumeUp] && !mPowerReports);
+    ExitD0();Release();
+    CHECK(!mInbox[MtkButtonVolumeUp]);
+  }
+  FailMediaCreate=FailMediaStart=FALSE;
+  CHECK(MediaCreates==3 && MediaStarts==2 && MediaDeletes==2 && MediaAccepted==4);
 }
 
 static void TestPowerLevelOneWritePerPress(void) {
@@ -1896,6 +1998,7 @@ int TestMain(void) {
   TestD0ProgramsKpdLikeStock();
   TestVolumeKeysThroughDriver();
   TestHeadsetVolumeThroughDriver();
+  TestHeadsetMedia();
   TestPowerLevelOneWritePerPress();
   TestPowerSnapshotPaths();
   TestTargetLifecycle();

@@ -849,7 +849,7 @@ run(['lld-link','/nologo','/driver:wdm' if wdm_image else '/driver',*(['/release
        ([str(lib/'battc.lib'),str(lib/'wmilib.lib'),str(wdf/'wdfdriverentry.lib'),str(wdf/'wdfldr.lib')] if battery else [str(lib/'ndis.lib')] if wwan_driver else [str(wdf/'wdfdriverentry.lib'),str(wdf/'wdfldr.lib')])),str(lib/'ntoskrnl.lib'),str(lib/'hal.lib'),
      *([str(lib/'msgpioclxstub.lib')] if gpio else [str(lib/'spb/1.1/spbcxstubs.lib')] if i2c else []),
      *([str(lib/'ucx/1.6/ucxstub.lib')] if usb else []),
-     *([str(lib/'vhfkm.lib'),str(lib/'libcntpr.lib')] if himax else [str(lib/'libcntpr.lib')] if display else []),str(lib/'bufferoverflowfastfailk.lib')],'link')
+     *([str(lib/'vhfkm.lib'),str(lib/'libcntpr.lib')] if himax or buttons else [str(lib/'libcntpr.lib')] if display else []),str(lib/'bufferoverflowfastfailk.lib')],'link')
 pe=b/(driver_name+'.sys')
 if Darwin:
     info=subprocess.check_output(['xcrun','llvm-objdump','--file-headers','--private-headers',str(pe)],text=True)
@@ -907,8 +907,10 @@ if battery:
         raise SystemExit('MtkBattery is missing the shared PMIC PRM client import')
 if buttons:
     if 'ExGetPrmInterface' not in info: raise SystemExit('Buttons driver is missing its shared PRM client import')
-    if any(n in info.lower() for n in ('spbcx.sys','ucx01000.sys','vhf.sys')):
-        raise SystemExit('Buttons provider must use the inbox button interface, without USB/SPB/VHF')
+    if any(n in info.lower() for n in ('spbcx.sys','ucx01000.sys')):
+        raise SystemExit('Buttons provider must not access USB or SPB directly')
+    if 'HKR,,"LowerFilters",0x00010008,"vhf"' not in inf_source.read_text().splitlines():
+        raise SystemExit('MtkButtons.inf must register the VHF media lower filter')
 if ufs and 'ExGetPrmInterface' in info:
     raise SystemExit('Physical Storport miniport must not call the PRM WDM interface')
 if spm:

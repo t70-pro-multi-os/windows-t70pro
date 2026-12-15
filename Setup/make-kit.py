@@ -428,7 +428,8 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         image = src / name / binary
         if not image.is_file():
             die(f'{name} is missing {binary}')
-        if name == 'HimaxTouch':
+        if name == 'HimaxTouch' or (name == 'MtkButtons' and
+                                   driver_version(src / name / packages[name]) >= (0, 1, 5, 3)):
             sections = inf_sections(src / name / packages[name])
             hw_lists = [ref.strip().lower() for line in sections.get('install.nt.hw', [])
                         if line.partition('=')[0].strip().lower() == 'addreg'
@@ -436,7 +437,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
             if not any(re.fullmatch(r'HKR\s*,\s*,\s*"?LowerFilters"?\s*,\s*0x00010008\s*,\s*"?vhf"?',
                                     line, re.I)
                        for key in hw_lists for line in sections.get(key, [])):
-                die('HimaxTouch requires the VHF lower filter for pen and touch')
+                die(f'{name} requires the VHF lower filter')
         if image.suffix.lower() == '.dll':
             check_arm64(image)
         if name not in peripheral_packages:

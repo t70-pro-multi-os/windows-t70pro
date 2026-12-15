@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntddk.h>
 #include <wdf.h>
+#include <vhf.h>
 #include "ButtonsCore.h"
 #include "HeadsetInterface.h"
 #include "ButtonsDiag.h"
@@ -115,6 +116,8 @@ typedef struct {
   uint32_t LastOpenOutcome;
   uint64_t LeaseToken;
   ULONGLONG HeadsetGeneration, HeadsetSession;
+  VHFHANDLE Media;
+  BOOLEAN MediaDown, MediaReleasePending;
   MTK_PMIC_KEY_IRQ_SNAPSHOT Snapshot;
   MTK_BUTTONS_DIAG_RECORD Diag;
 } BUTTONS_DEVICE;
@@ -832,6 +835,52 @@ static VOID ButtonsDiagMaybeWrite(BUTTONS_DEVICE *D, uint32_t Now) {
   }
 }
 
+/* A single Consumer Control bit, Play/Pause (0x0c:0xcd). No keyboard,
+ * power or volume usages. The report ID is part of the two-byte report. */
+static UCHAR MediaDescriptor[] = {
+  0x05,0x0c, 0x09,0x01, 0xa1,0x01, 0x85,0x01,
+  0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x01,
+  0x09,0xcd, 0x81,0x02, 0x95,0x07, 0x81,0x03, 0xc0
+};
+
+/* All media operations run under the device wait lock at PASSIVE_LEVEL.
+ * With VHF default buffering the packet is reusable when Submit returns. */
+static BOOLEAN ButtonsSendMedia(BUTTONS_DEVICE *D, BOOLEAN Down) {
+  UCHAR Report[2] = {1, Down ? 1 : 0};
+  HID_XFER_PACKET Packet = {0};
+  Packet.reportId = 1;
+  Packet.reportBuffer = Report;
+  Packet.reportBufferLen = sizeof(Report);
+  if (VhfReadReportSubmit(D->Media, &Packet) != STATUS_SUCCESS) return FALSE;
+  D->MediaDown = Down;
+  return TRUE;
+}
+
+static void ButtonsSyncMedia(BUTTONS_DEVICE *D, BOOLEAN Wanted) {
+  if (!D->Media) return;
+  if (D->MediaDown && (!Wanted || D->MediaReleasePending)) {
+    D->MediaReleasePending = !ButtonsSendMedia(D, FALSE);
+    if (D->MediaReleasePending) return;
+  }
+  if (Wanted && !D->MediaDown) (void)ButtonsSendMedia(D, TRUE);
+}
+
+static void ButtonsOpenMedia(BUTTONS_DEVICE *D) {
+  VHF_CONFIG Config;
+  VHFHANDLE Handle = NULL;
+  if (D->Media) return;
+  VHF_CONFIG_INIT(&Config, WdfDeviceWdmGetDeviceObject(D->Device),
+                  sizeof(MediaDescriptor), MediaDescriptor);
+  Config.ProductID = 0x6790;
+  Config.VersionNumber = 1;
+  if (VhfCreate(&Config, &Handle) != STATUS_SUCCESS || !Handle) return;
+  if (VhfStart(Handle) != STATUS_SUCCESS) {
+    VhfDelete(Handle, TRUE);
+    return;
+  }
+  D->Media = Handle;
+}
+
 VOID ButtonsWork(WDFWORKITEM Work) {
   BUTTONS_DEVICE *D = ButtonsContext(WdfWorkItemGetParentObject(Work));
 
@@ -842,6 +891,7 @@ VOID ButtonsWork(WDFWORKITEM Work) {
     ++D->Diag.WorkRuns;
     ButtonsStormCheck(D, Now);
     ButtonsSampleKpd(D);
+    ButtonsSyncMedia(D, D->Core.HeadsetKey == MtkHeadsetPlayPause);
     ButtonsSamplePmic(D, Now);
     if (!D->TargetOpen) (void)ButtonsOpenTarget(D, Now, FALSE);
     ButtonsDeliver(D, ButtonsNowMs(), BUTTONS_WRITE_TIMEOUT_MS, FALSE);
@@ -1106,6 +1156,7 @@ static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
   uint32_t Dropped = 0;
 
   if (D->LeaseHeld && D->SnapshotPending) ButtonsAckSnapshot(D, Now);
+  ButtonsSyncMedia(D, FALSE);
   (void)MtkButtonsCoreQueueReleaseAll(&D->Core, Now, &Dropped);
   if (Dropped != 0) {
     ButtonsDiagEvent(D, MtkButtonsEventDropped, 0xff, 0, (UCHAR)min(Dropped, 0xffU), 0);
@@ -1176,7 +1227,11 @@ NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
   D->TranslatedVector = 0U;
   ++D->Diag.Releases;
   ButtonsDiagWrite(D, MtkButtonsDiagRelease, TRUE);
+  VHFHANDLE Media = D->Media;
+  D->Media = NULL;
+  D->MediaDown = D->MediaReleasePending = FALSE;
   WdfWaitLockRelease(D->Lock);
+  if (Media) VhfDelete(Media, TRUE);
   return STATUS_SUCCESS;
 }
 
@@ -1197,6 +1252,8 @@ static NTSTATUS NTAPI HeadsetBegin(PVOID Context, PULONGLONG Session) {
   else if (D->HeadsetSession) Status = STATUS_DEVICE_BUSY;
   else {
     if (!++D->HeadsetGeneration) ++D->HeadsetGeneration;
+    /* A missing media transport must never disable the keypad or volume. */
+    ButtonsOpenMedia(D);
     *Session = D->HeadsetSession = D->HeadsetGeneration;
   }
   WdfWaitLockRelease(D->Lock);
@@ -1220,6 +1277,7 @@ static NTSTATUS NTAPI HeadsetReport(PVOID Context, ULONGLONG Session,
       Status = STATUS_DEVICE_NOT_READY;
     else {
       *Key = D->Core.HeadsetKey;
+      ButtonsSyncMedia(D, *Key == MtkHeadsetPlayPause);
       if (Sample->Attached != 1 || Sample->PendingDetach) D->HeadsetSession = 0;
       if (D->Core.Count || D->Core.ResyncPending) ButtonsQueueWork(D);
     }

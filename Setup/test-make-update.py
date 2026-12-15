@@ -93,6 +93,17 @@ def test(release):
             inf.write_bytes(saved.decode(encoding).replace(current, old).encode(encoding))
             reject(verify, name)
             inf.write_bytes(saved)
+        buttons = drivers/'MtkButtons'/packages['MtkButtons']
+        original_buttons = buttons.read_bytes()
+        new_inf = (HERE.parent/'MtkButtons/MtkButtons.inf').read_text()
+        for encoding in ('utf-16', 'utf-8'):
+            buttons.write_bytes(new_inf.encode(encoding))
+            verify()
+            for field in ('AddReg=', 'LowerFilters', '0x00010008'):
+                assert field in new_inf
+                buttons.write_bytes(new_inf.replace(field, 'Unused').encode(encoding))
+                reject(verify, 'MtkButtons requires the VHF lower filter')
+        buttons.write_bytes(original_buttons)
         touch = drivers/'HimaxTouch/HimaxTouch.inf'
         saved = touch.read_bytes()
         encoding = 'utf-16' if saved.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
