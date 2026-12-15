@@ -131,18 +131,22 @@ def hardware_ids(inf):
     return ids
 
 
-def winpe_packages(src, packages):
+def winpe_packages(src, packages, *, require_battery=True):
     """The WINPE packages, each preceded by the extension packages for its
     devices, for the Setup image's driver store."""
     extensions = {n for n in packages if is_extension(src / n / packages[n])}
     bases = [n for n in packages if n not in extensions]
     required = WINPE
-    if 'MtkBattery' in packages and 'ACPI\\HANA67AE' in hardware_ids(
-            src / 'MtkBattery' / packages['MtkBattery']):
+    if require_battery:
         # BAT0 owns the charger and supplies the USB-C host in Setup.
-        required = ['MtkGpio', 'MtkI2c', 'MtkBattery'] + [
-            name for name in WINPE if name not in ('MtkGpio', 'MtkI2c')
-        ]
+        power_drivers = ['MtkGpio', 'MtkI2c', 'MtkBattery', 'MtkUsb']
+        missing = [name for name in power_drivers if name not in bases]
+        if missing:
+            die(f'WinPE BAT0 requires base driver packages for {", ".join(missing)}')
+        battery_inf = src / 'MtkBattery' / packages['MtkBattery']
+        if r'ACPI\HANA67AE' not in hardware_ids(battery_inf):
+            die(r'WinPE BAT0 requires MtkBattery to match ACPI\HANA67AE')
+        required = power_drivers + [name for name in WINPE if name not in power_drivers]
     order = [n for n in required if n in bases]
     for ext in sorted(extensions):
         ids = hardware_ids(src / ext / packages[ext])
@@ -535,11 +539,14 @@ def main():
         packages[d.name] = infs[0].name
     if 'MtkUsb' not in packages:
         die('no MtkUsb package; the stick cannot be read without it')
-    order = winpe_packages(src, packages)
-    required = order.copy()
+    require_battery = True
     if a.boot_b:
         features = set()
         boot, tables, ids = paired_firmware(a.boot_b, gpu_accelerated=a.gpu_accelerated, features=features)
+        require_battery = 'HANA67AE' in ids
+    order = winpe_packages(src, packages, require_battery=require_battery)
+    required = order.copy()
+    if a.boot_b:
         pairing = paired_driver_report(src, packages, ids, gpu_accelerated=a.gpu_accelerated, features=features)
         if 'charger_cooling' in features:
             pairing['skin_cooling_drivers'] = ['MtkThermal', 'MtkBattery']

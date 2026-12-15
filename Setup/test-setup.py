@@ -286,7 +286,7 @@ with tempfile.TemporaryDirectory() as tmp:
     pkg('MtkAudio', ['ACPI\\HANA67AD'])                    # new Windows only
     pkg('MtkAudioExt', ['ACPI\\HANA67AD'], extension=True)  # its base is not in Windows PE
     packages = {d.name: f'{d.name}.inf' for d in src.iterdir()}
-    order = make_kit.winpe_packages(src, packages)
+    order = make_kit.winpe_packages(src, packages, require_battery=False)
     assert order == ['MtkUsb', 'MtkUfsPower', 'MtkUfs', 'MtkGpio', 'MtkI2c', 'MtkSd', 'HimaxTouch'], order
     manifest = make_kit.driver_versions(src, packages, order).decode('ascii').splitlines()
     assert manifest[1:] == [
@@ -303,7 +303,29 @@ with tempfile.TemporaryDirectory() as tmp:
     pkg('MtkBattery', ['ACPI\\HANA67AE'])
     packages['MtkBattery'] = 'MtkBattery.inf'
     charger_order = make_kit.winpe_packages(src, packages)
-    assert charger_order[:4] == ['MtkGpio', 'MtkI2c', 'MtkBattery', 'MtkUsb'], charger_order
+    assert charger_order == [
+        'MtkGpio', 'MtkI2c', 'MtkBattery', 'MtkUsb', 'MtkUfsPower', 'MtkUfs', 'MtkSd', 'HimaxTouch',
+    ], charger_order
+    for omitted in ('MtkBattery', 'MtkGpio', 'MtkI2c', 'MtkUsb'):
+        incomplete = {name: inf for name, inf in packages.items() if name != omitted}
+        try:
+            make_kit.winpe_packages(src, incomplete)
+            raise AssertionError(f'accepted WinPE BAT0 without {omitted}')
+        except SystemExit as error:
+            assert f'WinPE BAT0 requires base driver packages for {omitted}' in str(error), error
+    battery_inf = src / 'MtkBattery' / packages['MtkBattery']
+    battery_inf_text = battery_inf.read_text(encoding='utf-16')
+    for old, replacement, diagnostic in (
+        ('HANA67AE', 'HANA67A1', r'requires MtkBattery to match ACPI\HANA67AE'),
+        ('Class=SCSIAdapter', 'Class=Extension', 'requires base driver packages for MtkBattery'),
+    ):
+        battery_inf.write_text(battery_inf_text.replace(old, replacement), encoding='utf-16')
+        try:
+            make_kit.winpe_packages(src, packages)
+            raise AssertionError(f'accepted WinPE battery INF with {replacement}')
+        except SystemExit as error:
+            assert diagnostic in str(error), error
+    battery_inf.write_text(battery_inf_text, encoding='utf-16')
     paired_ids = {value[5:] for name, inf in packages.items()
                   for value in make_kit.hardware_ids(src / name / inf)}
     battery_contract = {'MtkBattery': '0.1.5.4', 'MtkUsb': '0.3.11.4', 'MtkGpio': '0.1.7.2'}
