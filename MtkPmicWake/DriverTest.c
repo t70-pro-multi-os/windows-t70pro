@@ -62,7 +62,9 @@ static unsigned Failure,TargetCalls,OpenCalls,CloseCalls,Deletes,References,Read
 static unsigned AcquireCalls,ReleaseCalls,DelayCalls,KeyCalls,HoldCalls,UnholdCalls,NotifyCalls;
 static unsigned TimerStarts,TimerStops,RouteBusy,ReleaseBusy,NotifyBusy,TranslatedCount;
 static uint32_t Root,LatchedAlarm,NextAlarm;
-static uint32_t LastNotification;
+static uint32_t LastNotification,LastMarked;
+static unsigned MarkCalls,MarkBusy;
+static MALI_RESULT MarkResult=MaliOk;
 static uint16_t Keys;
 static BOOLEAN Locked,TimerQueued,LineAsserted,MultipleGate,NoKey,KeyBusy,MaskHeld;
 static BOOLEAN MalformedNotify;
@@ -144,8 +146,19 @@ MALI_RESULT MtkSpmRtcReadPmicEvents(MTK_RTC_PMIC_EVENTS *Events)
 {
   ++ReadCalls;
   if (ReadResult!=MaliOk) return ReadResult;
-  *Events=(MTK_RTC_PMIC_EVENTS){.Summary=Root,.KeyStatus=Keys,.Generation=LatchedAlarm};
+  BOOLEAN Pending=(Root&PMIC_SCK_PENDING) && NextAlarm;
+  *Events=(MTK_RTC_PMIC_EVENTS){.Summary=Root,.RtcStatus=Pending?1:0,.KeyStatus=Keys,
+    .Flags=(Pending || LatchedAlarm)?MTK_RTC_EVENT_PENDING:0,.Generation=LatchedAlarm};
   return MaliOk;
+}
+
+MALI_RESULT MtkSpmRtcMarkAlarmWake(uint32_t Generation)
+{
+  CHECK(Locked && Device.Online && Generation && !Device.Notifying);
+  ++MarkCalls;
+  LastMarked=Generation;
+  if (MarkBusy) { --MarkBusy; return MaliBusy; }
+  return Generation==LatchedAlarm?MarkResult:MaliInvalid;
 }
 
 MALI_RESULT MtkSpmRtcAcquireEventRoute(MTK_RTC_PMIC_EVENTS *Events)
@@ -170,11 +183,15 @@ MALI_RESULT MtkSpmRtcServicePmicAlarm(uint32_t Token,MTK_RTC_PMIC_EVENTS *Events
 {
   CHECK(Token==ROUTE && Locked && MaskHeld);
   ++ServiceCalls;
+  uint32_t Flags=0;
   if (NextAlarm) {
     LatchedAlarm=NextAlarm;
     NextAlarm=0;
+    Root&=~PMIC_SCK_PENDING;
+    Flags=MTK_RTC_EVENT_SERVICED;
   }
-  *Events=(MTK_RTC_PMIC_EVENTS){.Summary=Root,.KeyStatus=Keys,.Generation=LatchedAlarm};
+  if (LatchedAlarm) Flags|=MTK_RTC_EVENT_PENDING;
+  *Events=(MTK_RTC_PMIC_EVENTS){.Summary=Root,.KeyStatus=Keys,.Flags=Flags,.Generation=LatchedAlarm};
   return MaliOk;
 }
 
@@ -545,6 +562,71 @@ static BOOLEAN RunIsr(void)
   return Claimed;
 }
 
+static void CheckAlarmWakeAttribution(void)
+{
+  static const struct {
+    uint32_t RootAtWake, AlarmAtWake, LaterAlarm;
+    BOOLEAN Triggered, ReadyFirst, CallbackFirst, BusyOnce;
+    MALI_RESULT Result;
+    uint32_t ExpectedMark;
+  } Cases[]={
+    {PMIC_SCK_PENDING,46,0,TRUE,TRUE,FALSE,FALSE,MaliUnsupported,46},
+    {PMIC_SCK_PENDING,47,0,FALSE,TRUE,FALSE,FALSE,MaliOk,0},
+    {PMIC_PSC_PENDING,0,48,TRUE,FALSE,FALSE,FALSE,MaliOk,0},
+    {PMIC_BM_PENDING,0,0,TRUE,FALSE,FALSE,FALSE,MaliOk,0},
+    {PMIC_PSC_PENDING|PMIC_SCK_PENDING,49,0,TRUE,FALSE,FALSE,FALSE,MaliOk,0},
+    {0,0,50,TRUE,FALSE,FALSE,FALSE,MaliOk,0},
+    {PMIC_SCK_PENDING,51,52,TRUE,FALSE,FALSE,FALSE,MaliOk,0},
+    {PMIC_SCK_PENDING,53,0,TRUE,FALSE,TRUE,TRUE,MaliOk,53},
+  };
+
+  for (unsigned I=0;I<RTL_NUMBER_OF(Cases);I++) {
+    unsigned BeforeMark=MarkCalls, BeforeNotify=NotifyCalls;
+    uint32_t ExpectedAlarm=Cases[I].LaterAlarm?Cases[I].LaterAlarm:Cases[I].AlarmAtWake;
+    LatchedAlarm=0; /* Clearing/reprogramming through AML ends retention. */
+    MarkResult=Cases[I].Result;
+    MarkBusy=Cases[I].BusyOnce;
+    CHECK(!Root && !Device.PendingAlarm && !TimerQueued);
+    CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    Root=Cases[I].RootAtWake;
+    NextAlarm=Cases[I].AlarmAtWake;
+    if (Root&PMIC_PSC_PENDING) Keys=5;
+    if (Root&PMIC_BM_PENDING) {
+      BatteryIrq=TRUE;
+      BatterySignals=BatteryAcks=0;
+    }
+    CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    if (Cases[I].RootAtWake && !Cases[I].CallbackFirst) CHECK(RunIsr());
+    if (Cases[I].LaterAlarm) {
+      LatchedAlarm=0;
+      NextAlarm=Cases[I].LaterAlarm;
+      Root=PMIC_SCK_PENDING;
+      CHECK(RunIsr());
+    }
+    if (Cases[I].ReadyFirst) {
+      CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+      RunTimer();
+      CHECK(NotifyCalls==BeforeNotify && !TimerQueued && Device.PendingAlarm==ExpectedAlarm);
+    }
+    if (Cases[I].Triggered) Policy.EvtDeviceWakeFromS0Triggered(DEV);
+    if (Cases[I].CallbackFirst) CHECK(RunIsr());
+    Policy.EvtDeviceDisarmWakeFromS0(DEV);
+    CHECK(MarkCalls==BeforeMark && NotifyCalls==BeforeNotify);
+    if (!Cases[I].ReadyFirst)
+      CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    if (Cases[I].BusyOnce) {
+      RunTimer();
+      CHECK(MarkCalls==BeforeMark+1 && NotifyCalls==BeforeNotify && TimerQueued);
+    }
+    RunTimer();
+    CHECK(MarkCalls==BeforeMark+!!Cases[I].ExpectedMark+Cases[I].BusyOnce);
+    if (Cases[I].ExpectedMark) CHECK(LastMarked==Cases[I].ExpectedMark);
+    CHECK(NotifyCalls==BeforeNotify+!!ExpectedAlarm && !Device.PendingAlarm && !TimerQueued);
+    if (ExpectedAlarm) CHECK(LastNotification==ExpectedAlarm);
+  }
+}
+
 int TestMain(void)
 {
   SetupFunctions();
@@ -552,7 +634,9 @@ int TestMain(void)
   Raw.ShareDisposition=CmResourceShareDeviceExclusive;
   Translated.ShareDisposition=CmResourceShareDriverExclusive;
   CHECK(PmicWakeAdd(DRIVER,INIT)==STATUS_SUCCESS && Pnp.EvtDevicePrepareHardware &&
-        Policy.EvtDeviceArmWakeFromS0==PmicWakeArm && !Policy.EvtDeviceArmWakeFromSx);
+        Policy.EvtDeviceArmWakeFromS0==PmicWakeArm && !Policy.EvtDeviceArmWakeFromSx &&
+        Policy.EvtDeviceWakeFromS0Triggered==PmicWakeS0Triggered &&
+        Policy.EvtDeviceDisarmWakeFromS0==PmicWakeDisarm);
   CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_DEVICE_CONFIGURATION_ERROR);
   TranslatedCount=1;
   Raw.Flags=CM_RESOURCE_INTERRUPT_LATCHED;
@@ -634,15 +718,20 @@ int TestMain(void)
 
   /* A wake-capable interrupt stays connected during S0 idle. WDF restores
      D0 before invoking the wake ISR, and runs D0Ready afterwards. */
+  LatchedAlarm=0;
   CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_SUCCESS);
   CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && Device.Connected);
   Before=TimerStarts;
-  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2);
   NextAlarm=45;
-  CHECK(RunIsr() && TimerStarts==Before && Device.PendingAlarm==45);
+  Root=PMIC_SCK_PENDING;
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2);
+  CHECK(RunIsr() && TimerStarts==Before && Device.PendingAlarm==45 && !MarkCalls);
+  Policy.EvtDeviceWakeFromS0Triggered(DEV);
+  CHECK(!MarkCalls && Device.WakeMarkPending==45 && NotifyCalls==5);
+  Policy.EvtDeviceDisarmWakeFromS0(DEV);
   CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
   RunTimer();
-  CHECK(Device.NotifiedAlarm==45 && NotifyCalls==6 && !TimerQueued);
+  CHECK(Device.NotifiedAlarm==45 && NotifyCalls==6 && !TimerQueued && MarkCalls==1 && LastMarked==45);
 
   CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   Locked=TRUE;
@@ -682,6 +771,8 @@ int TestMain(void)
   CHECK(BatterySignals==1 && BatteryAcks==1 && BatteryGeneration==77 && TimerQueued);
   RunTimer();
   CHECK(BatterySignals==1 && BatteryAcks==2 && !BatteryGeneration && !TimerQueued);
+
+  CheckAlarmWakeAttribution();
 
   CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   Locked=TRUE;

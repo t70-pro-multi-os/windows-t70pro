@@ -11,6 +11,8 @@
 MALI_RESULT MtkSpmRtcReadPmicEvents(MTK_RTC_PMIC_EVENTS *Events);
 MALI_RESULT MtkSpmRtcServicePmicAlarm(uint32_t RouteToken, MTK_RTC_PMIC_EVENTS *Events);
 MALI_RESULT MtkSpmRtcClearPmicAlarm(uint32_t Generation, MTK_RTC_PMIC_EVENTS *Events);
+/* Associate a possible S0 wake with this exact retained alarm generation. */
+MALI_RESULT MtkSpmRtcMarkAlarmWake(uint32_t Generation);
 /* Use after claiming GPIO188. Keep the token until the enable bit is restored. */
 MALI_RESULT MtkSpmRtcAcquireEventRoute(MTK_RTC_PMIC_EVENTS *Events);
 MALI_RESULT MtkSpmRtcReleaseEventRoute(uint32_t Token, MTK_RTC_PMIC_EVENTS *Events);

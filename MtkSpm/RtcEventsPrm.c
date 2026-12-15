@@ -62,8 +62,8 @@ static MALI_RESULT InvokeRtcHandler(void *Request,MTK_RTC_ACPI_COMMAND Command)
     case 0:
         return MaliOk;
     case EFI_ERROR_STATUS(2):  /* Invalid parameter, or an older handler. */
-        return Command == MtkRtcAcpiReadPmicEvents || Command == MtkPmicBatteryTripRead
-                   ? MaliUnsupported : MaliInvalid;
+        return Command == MtkRtcAcpiReadPmicEvents || Command == MtkPmicBatteryTripRead ||
+               Command == MtkRtcTadMarkWake ? MaliUnsupported : MaliInvalid;
     case EFI_ERROR_STATUS(3):  /* Unsupported. */
         return MaliUnsupported;
     case EFI_ERROR_STATUS(6):  /* Not ready. */
@@ -124,6 +124,20 @@ MALI_RESULT MtkSpmRtcServicePmicAlarm(uint32_t RouteToken, MTK_RTC_PMIC_EVENTS *
 MALI_RESULT MtkSpmRtcClearPmicAlarm(uint32_t Generation, MTK_RTC_PMIC_EVENTS *Events)
 {
     return RtcEventsCall(MtkRtcAcpiClearEvent, Generation, Events);
+}
+
+MALI_RESULT MtkSpmRtcMarkAlarmWake(uint32_t Generation)
+{
+    if (!Generation || (Generation & MTK_RTC_ROUTE_TOKEN))
+        return MaliInvalid;
+    /* MarkWake takes the generation in the first DWORD of the payload. */
+    MTK_RTC_EVENT_REQUEST Request = {
+        .Signature = MTK_RTC_ACPI_BUFFER_SIGNATURE,
+        .Length = sizeof(Request),
+        .Command = MtkRtcTadMarkWake,
+        .Events = {.Summary = Generation},
+    };
+    return InvokeRtcHandler(&Request, MtkRtcTadMarkWake);
 }
 
 MALI_RESULT MtkSpmRtcAcquireEventRoute(MTK_RTC_PMIC_EVENTS *Events)

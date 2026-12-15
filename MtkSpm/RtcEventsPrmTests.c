@@ -32,6 +32,16 @@ static NTSTATUS QueryHandler(LPGUID Handler, PBOOLEAN IsFound)
 static NTSTATUS InvokeHandler(LPGUID Handler, PVOID Parameter, ULONG Reserved, PULONG64 Result)
 {
     CHECK(memcmp(Handler, &RtcGuid, sizeof(RtcGuid)) == 0 && Reserved == 0);
+    if (ExpectedCommand == MtkRtcTadMarkWake) {
+        uint32_t Words[8];
+        memcpy(Words, Parameter, sizeof(Words));
+        CHECK(Words[0] == MTK_RTC_ACPI_BUFFER_SIGNATURE && Words[1] == 32);
+        CHECK(Words[2] == 19 && Words[3] == 0);
+        CHECK(Words[4] == ExpectedGeneration && !Words[5] && !Words[6] && !Words[7]);
+        ++Invokes;
+        *Result = EfiResult;
+        return InvokeStatus;
+    }
     if (ExpectedCommand >= MtkPmicBatteryTripProgram) {
         MTK_PMIC_BATTERY_TRIP_REQUEST *Request = Parameter;
         CHECK(Request->Signature == MTK_RTC_ACPI_BUFFER_SIGNATURE && Request->Length == 32);
@@ -160,6 +170,21 @@ int main(void)
     ExpectedCommand = MtkPmicBatteryTripRelease;
     ExpectedTrip = (MTK_PMIC_BATTERY_TRIP){.Program={.Token=27}};
     CHECK(MtkSpmBatteryTripRelease(27) == MaliOk);
+    ExpectedCommand = MtkRtcTadMarkWake;
+    ExpectedGeneration = 41;
+    unsigned BeforeMark = Invokes;
+    CHECK(MtkSpmRtcMarkAlarmWake(0) == MaliInvalid);
+    CHECK(MtkSpmRtcMarkAlarmWake(MTK_RTC_ROUTE_TOKEN | 1U) == MaliInvalid);
+    Irql = DISPATCH_LEVEL;
+    CHECK(MtkSpmRtcMarkAlarmWake(41) == MaliBusy && Invokes == BeforeMark);
+    Irql = PASSIVE_LEVEL;
+    CHECK(MtkSpmRtcMarkAlarmWake(41) == MaliOk && Invokes == BeforeMark + 1);
+    EfiResult = UINT64_C(0x800000000000000E);
+    CHECK(MtkSpmRtcMarkAlarmWake(41) == MaliInvalid);
+    EfiResult = UINT64_C(0x8000000000000002);
+    CHECK(MtkSpmRtcMarkAlarmWake(41) == MaliUnsupported);
+    EfiResult = UINT64_C(0x8000000000000003);
+    CHECK(MtkSpmRtcMarkAlarmWake(41) == MaliUnsupported);
     printf("Windows RTC and battery trip PRM: %u checks passed (typed frames, errors and retained events)\n", Checks);
     return 0;
 }
