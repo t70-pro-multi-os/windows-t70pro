@@ -176,12 +176,12 @@ assert 'set "RC=%errorlevel%"' in update and 'exit /b %RC%' in update
 for text in (update, stage, remove):
     for option in ('/install', '/uninstall', '/restart-device', '/reboot'):
         assert option not in text.lower(), option
-# When the display is held, add the signed package to the Driver Store
-# without requesting a live driver install or adding it to the restart set.
+# A held display package is omitted from the restart set without staging it
+# separately into Windows' Driver Store.
 assert '/add-driver' not in update.lower() and '/add-driver' not in remove.lower()
-assert stage.lower().count('/add-driver') == 1
-before('if ($hold) {', '/add-driver ($gpu[0].File.FullName)', stage)
-before('/add-driver ($gpu[0].File.FullName)', '[IO.File]::Delete', stage)
+assert '/add-driver' not in stage.lower()
+before('if ($hold) {', 'Mali 업데이트를 설치 예약에서 제외함', stage)
+before('Mali 업데이트를 설치 예약에서 제외함', '[IO.File]::Delete', stage)
 assert 'const uint DIIRFLAG_INSTALL_AS_SET = 0x40;' in stage
 assert stage.count('DiInstallDriverW(IntPtr.Zero, path, DIIRFLAG_INSTALL_AS_SET, out reboot)') == 1
 assert stage.count('[T70DriverSet]::Stage($flat, [ref]$reboot)') == 1
@@ -191,7 +191,14 @@ before('::Copy(', 'certutil.exe', stage)
 before('certutil.exe', '::Stage($flat', stage)
 assert not any("PSScriptRoot 'Remove-Old.ps1'" in line for line in stage.splitlines())
 assert '/enum-devices' not in stage.lower()
-assert stage.count('Get-WindowsDriver -Online') == 1
+assert 'Get-WindowsDriver -Online' not in stage
+assert 'Get-CimInstance -ClassName Win32_PnPEntity' not in stage
+assert r'SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E' in stage
+assert 'Get-PnpDevice -InstanceId $id -PresentOnly' in stage
+assert 'Get-PnpDeviceProperty -InstanceId $device.InstanceId' in stage
+assert 'DEVPKEY_Device_Service' in stage and 'DEVPKEY_Device_DriverVersion' in stage
+assert 'maliwddm $version' in stage
+assert "$infs = @($infs | Where-Object { $_.File.Name -ne 'maliwddm.inf' })" in stage
 before('::Stage($flat', 'Remove-Item -LiteralPath $flat', stage)
 assert 'finally {' in stage and 'if ($LASTEXITCODE -ne 0)' in stage
 assert '[IO.File]::Copy($item.File.FullName, $copy, $false)' in stage
@@ -199,7 +206,9 @@ assert 'Get-FileHash -LiteralPath $copy' in stage
 assert 'if ($names.ContainsKey($entry.Name))' in stage
 assert 'if ($VerifyOnly)' in stage and 'exit $result' in stage
 assert 'RealTimeIsUniversal' in stage
-before('$store = @(Get-WindowsDriver -Online)', '$hold = Get-DisplayConflict $store $gpuVersion', stage)
+before('Get-DisplayState $gpuVersion', '$hold = $display.Conflict', stage)
+before('$hold = $display.Conflict', 'Initialize-GpuTrial $key (-not $display.Bound)', stage)
+before('Initialize-GpuTrial $key (-not $display.Bound)', '::Stage($flat', stage)
 before('Initialize-GpuTrial $key', '::Stage($flat', stage)
 assert "SetValue('Mt6789Probation', 3, $dword)" in stage and '$Key.Flush()' in stage
 assert 'DeleteValue(' not in stage and "SetValue('Mt6789GuardOverride'" not in stage

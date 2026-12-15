@@ -10,10 +10,10 @@ The driver set uses the directory form of
 with DIIRFLAG_INSTALL_AS_SET. There is no immediate rebind, forced replacement
 or automatic restart. An error stops the run. There is no live-install fallback.
 
-With maliwddm, the installer checks the driver store and bound services.
-If another display driver owns the screen or the check fails, the same run
-stages the remaining packages and logs why it held the display update. Only the temporary API directory is filtered. A new graphics trial
-sets Mt6789Probation to 3 before staging, without resetting earlier attempts.
+With maliwddm, the installer checks the present ACPI HANA678E instance and
+its bound service and version. If the binding is unknown or conflicts, the run
+omits Mali from the restart set and logs why. A new graphics trial sets
+Mt6789Probation to 3 before staging, without resetting earlier attempts.
 
 The HANA67AC USB host reports the Type-C input to HANA67AE (BAT0).
 BAT0 owns the SC89890H and both output pins. Source power requires the
