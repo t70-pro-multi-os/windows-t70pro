@@ -15,6 +15,14 @@ static BOOLEAN PoolFail,MapFail,WcRefused,MdlFail,MdlMapFail;
 static ULONG AcpiBad,AcpiCalls,AcquireFail,AcquireMismatch,AcquireCalls,ResumeDiagnostics;
 static SIZE_T MappedLength;
 static MTK_FB_HANDOFF H;
+static __declspec(align(4096)) ULONG Pwm[0x1000/sizeof(ULONG)];
+static __declspec(align(8)) UCHAR ResourceBytes[
+    FIELD_OFFSET(CM_RESOURCE_LIST,List[0].PartialResourceList.PartialDescriptors)+2*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR)];
+static BOOLEAN PwmAssigned,PwmClockReady,PwmMapFail,PwmMapped;
+static ULONG PwmMaps,PwmUnmaps,PwmAcpiCalls,RampDelays;
+static ULONGLONG RampTime,RampExtraDelay;
+static PVOID SuspendDuringRamp;
+static DXGK_BRIGHTNESS_INTERFACE_2 *ReplaceDuringRamp;
 static UCHAR Fb[4096],Source[4096],Before[4096];
 static MDL Mdl;
 static MTK_DISPLAY_START_RECORD LastStart;
@@ -33,6 +41,10 @@ static void Reset() {
     AcpiBad=AcpiCalls=AcquireFail=AcquireMismatch=AcquireCalls=ResumeDiagnostics=0;MappedLength=0;
     H={1,1,0x80000000,4096,16,8,80,1,0};
     memset(Fb,0xa5,sizeof(Fb));memset(Source,0x37,sizeof(Source));
+    memset(Pwm,0,sizeof(Pwm));memset(ResourceBytes,0,sizeof(ResourceBytes));
+    PwmAssigned=PwmClockReady=PwmMapFail=PwmMapped=FALSE;
+    PwmMaps=PwmUnmaps=PwmAcpiCalls=RampDelays=0; RampTime=RampExtraDelay=0;
+    SuspendDuringRamp=NULL; ReplaceDuringRamp=NULL;
 }
 extern "C" {
 ULONG FakeDebugPrintEx(ULONG component,ULONG level,PCSTR format,...) {
@@ -66,6 +78,29 @@ NTSTATUS KeWaitForSingleObject(PVOID object,KWAIT_REASON reason,KPROCESSOR_MODE 
     CHECK(object && reason==Executive && mode==KernelMode && !alert && !timeout);MutexDepth++;return STATUS_SUCCESS;
 }
 LONG KeReleaseMutex(PRKMUTEX mutex,BOOLEAN wait) { CHECK(mutex && !wait && MutexDepth>0);MutexDepth--;return 0; }
+ULONGLONG KeQueryInterruptTimePrecise(PULONGLONG Counter) {
+    CHECK(Counter); *Counter=RampTime; return RampTime;
+}
+NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Delay) {
+    CHECK(Mode==KernelMode && !Alertable && Delay->QuadPart==-80000 && !MutexDepth);
+    RampTime+=static_cast<ULONGLONG>(-Delay->QuadPart)+RampExtraDelay;
+    RampExtraDelay=0;
+    RampDelays++;
+    if (SuspendDuringRamp) {
+        PVOID Context=SuspendDuringRamp;
+        SuspendDuringRamp=NULL;
+        CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD3,PowerActionSleep)==STATUS_SUCCESS);
+        CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    }
+    if (ReplaceDuringRamp) {
+        DXGK_BRIGHTNESS_INTERFACE_2 *Interface=ReplaceDuringRamp;
+        ReplaceDuringRamp=NULL;
+        DXGK_BRIGHTNESS_STATE State={};
+        CHECK(Interface->SetBrightnessState(Interface->Context,&State)==STATUS_SUCCESS);
+        CHECK(Interface->SetBrightness(Interface->Context,25)==STATUS_SUCCESS);
+    }
+    return STATUS_SUCCESS;
+}
 const ULONG64 MmUserProbeAddress=0x7fffffffffffULL;
 PVOID ExAllocatePool2(POOL_FLAGS flags,SIZE_T bytes,ULONG tag) {
     CHECK((flags==POOL_FLAG_PAGED || flags==POOL_FLAG_NON_PAGED) && tag==BDDTAG);
@@ -76,6 +111,14 @@ VOID ExFreePoolWithTag(PVOID p,ULONG tag) { CHECK(p>=Pool && p<Pool+sizeof(Pool)
 /* Write-combined first; Device memory (PAGE_NOCACHE) only after a refusal.
  * Maps counts map sequences (each starts write-combined). */
 PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS a,SIZE_T n,ULONG protect) {
+    if (a.QuadPart==MTK_BACKLIGHT_PWM_BASE) {
+        CHECK(n==MTK_BACKLIGHT_PWM_BYTES && protect==(PAGE_READWRITE|PAGE_NOCACHE) &&
+              !PwmMapped && PwmClockReady && PwmAssigned);
+        PwmMaps++;
+        if (PwmMapFail) return NULL;
+        PwmMapped=TRUE;
+        return Pwm;
+    }
     CHECK(a.QuadPart==H.Base && n==H.Pitch*H.Height);
     if (protect==(PAGE_READWRITE|PAGE_WRITECOMBINE)) {
         Maps++;if(MapFail || WcRefused)return NULL;
@@ -85,7 +128,14 @@ PVOID MmMapIoSpaceEx(PHYSICAL_ADDRESS a,SIZE_T n,ULONG protect) {
     }
     MappedLength=n;return Fb;
 }
-VOID MmUnmapIoSpace(PVOID p,SIZE_T n) { CHECK(p==Fb && n==MappedLength);Unmaps++;MappedLength=0; }
+VOID MmUnmapIoSpace(PVOID p,SIZE_T n) {
+    if (p==Pwm) {
+        CHECK(PwmMapped && n==MTK_BACKLIGHT_PWM_BYTES);
+        PwmMapped=FALSE; PwmUnmaps++;
+        return;
+    }
+    CHECK(p==Fb && n==MappedLength);Unmaps++;MappedLength=0;
+}
 PMDL IoAllocateMdl(PVOID p,ULONG n,BOOLEAN secondary,BOOLEAN quota,PIRP irp) {
     CHECK(p==Source && n>=16*4*8 && !secondary && !quota && !irp);
     if (MdlFail) return NULL;
@@ -109,12 +159,26 @@ NTSTATUS DxgkInitializeDisplayOnlyDriver(PDRIVER_OBJECT o,PUNICODE_STRING path,P
 }
 }
 static NTSTATUS APIENTRY DeviceInfo(HANDLE handle,PDXGK_DEVICE_INFO info) {
-    CHECK(handle==(HANDLE)0x1234);memset(info,0,sizeof(*info));return STATUS_SUCCESS;
+    CHECK(handle==(HANDLE)0x1234);memset(info,0,sizeof(*info));
+    info->PhysicalDeviceObject=reinterpret_cast<PDEVICE_OBJECT>(0x123);
+    if (PwmAssigned) info->TranslatedResourceList=reinterpret_cast<PCM_RESOURCE_LIST>(ResourceBytes);
+    return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY Acpi(HANDLE handle,ULONG uid,PACPI_EVAL_INPUT_BUFFER_COMPLEX input,
     ULONG inSize,PACPI_EVAL_OUTPUT_BUFFER output,ULONG outSize) {
     CHECK(handle==(HANDLE)0x1234 && uid==DISPLAY_ADAPTER_HW_ID && inSize==sizeof(*input));
     CHECK(input->Signature==ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE && !input->ArgumentCount);
+    if (input->MethodNameAsUlong=='DRLB') {
+        CHECK(PwmAssigned);
+        PwmAcpiCalls++;
+        memset(output,0,outSize);
+        output->Signature=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE; output->Count=1;
+        output->Length=FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+sizeof(ULONG);
+        output->Argument[0].Type=ACPI_METHOD_ARGUMENT_INTEGER;
+        output->Argument[0].DataLength=sizeof(ULONG);
+        output->Argument[0].Argument=PwmClockReady ? 1 : 0;
+        return STATUS_SUCCESS;
+    }
     AcpiCalls++;
     if (AcpiBad==1) return STATUS_IO_DEVICE_ERROR;
     memset(output,0,outSize);output->Signature=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;output->Count=1;
@@ -176,6 +240,132 @@ static void CheckStart(ULONG step,NTSTATUS status,ULONG check) {
     CHECK(LastStart.Size==sizeof(LastStart) && LastStart.Size==108 && LastStart.Starts==1);
     CHECK(LastStart.Step==step && LastStart.Status==status && LastStart.CheckStep==check);
 }
+static void AssignPwm() {
+    PwmAssigned=TRUE;
+    PwmClockReady=TRUE;
+    auto *Resources=reinterpret_cast<PCM_RESOURCE_LIST>(ResourceBytes);
+    Resources->Count=1;
+    auto& List=Resources->List[0].PartialResourceList;
+    List.Count=2;
+    List.PartialDescriptors[0].Type=CmResourceTypeMemory;
+    List.PartialDescriptors[0].Flags=CM_RESOURCE_MEMORY_READ_ONLY;
+    List.PartialDescriptors[0].u.Memory.Start.QuadPart=0x43f7f0c0;
+    List.PartialDescriptors[0].u.Memory.Length=0x30;
+    auto& Descriptor=List.PartialDescriptors[1];
+    Descriptor.Type=CmResourceTypeMemory;
+    Descriptor.Flags=CM_RESOURCE_MEMORY_READ_WRITE;
+    Descriptor.ShareDisposition=CmResourceShareDeviceExclusive;
+    Descriptor.u.Memory.Start.QuadPart=MTK_BACKLIGHT_PWM_BASE;
+    Descriptor.u.Memory.Length=MTK_BACKLIGHT_PWM_BYTES;
+    Pwm[0]=1;                              // Inherited PWM is enabled.
+    Pwm[0x1c/4]=(2048U<<16)|0x0fffU;       // 50 percent on a 4096 tick period.
+}
+
+static void BacklightControl() {
+    DXGK_BRIGHTNESS_INTERFACE_2 Brightness={};
+    QUERY_INTERFACE Query={};
+    Query.InterfaceType=&GUID_DEVINTERFACE_BRIGHTNESS_2;
+    Query.Version=DXGK_BRIGHTNESS_INTERFACE_VERSION_2;
+    Query.Size=sizeof(Brightness);
+    Query.Interface=reinterpret_cast<PINTERFACE>(&Brightness);
+
+    Reset();
+    PVOID Context=Add();
+    CHECK(Start(Context)==STATUS_SUCCESS);
+    CHECK(Registered.DxgkDdiQueryInterface(Context,&Query)==STATUS_NOT_SUPPORTED &&
+          !PwmMaps && !PwmAcpiCalls);
+    CHECK(Registered.DxgkDdiRemoveDevice(Context)==STATUS_SUCCESS);
+
+    Reset(); AssignPwm();
+    auto *Resources=reinterpret_cast<PCM_RESOURCE_LIST>(ResourceBytes);
+    Resources->List[0].PartialResourceList.PartialDescriptors[1].Flags=CM_RESOURCE_MEMORY_READ_ONLY;
+    Context=Add();
+    CHECK(Start(Context)==STATUS_SUCCESS);
+    CHECK(Registered.DxgkDdiQueryInterface(Context,&Query)==STATUS_NOT_SUPPORTED &&
+          !PwmMaps && !PwmAcpiCalls);
+    CHECK(Registered.DxgkDdiRemoveDevice(Context)==STATUS_SUCCESS);
+
+    Reset(); AssignPwm();
+    Context=Add();
+    CHECK(Start(Context)==STATUS_SUCCESS);
+    PwmClockReady=FALSE;
+    CHECK(Registered.DxgkDdiQueryInterface(Context,&Query)==STATUS_DEVICE_NOT_READY &&
+          PwmAcpiCalls==1 && !PwmMaps && !Brightness.Context);
+    PwmClockReady=TRUE; PwmMapFail=TRUE;
+    CHECK(Registered.DxgkDdiQueryInterface(Context,&Query)==STATUS_INSUFFICIENT_RESOURCES &&
+          PwmMaps==1 && !PwmUnmaps && !Brightness.Context);
+    PwmMapFail=FALSE;
+
+    Query.Size=sizeof(DXGK_BRIGHTNESS_INTERFACE);
+    CHECK(Registered.DxgkDdiQueryInterface(Context,&Query)==STATUS_BUFFER_TOO_SMALL && PwmMaps==1);
+    Query.Size=sizeof(Brightness);
+    CHECK(Registered.DxgkDdiQueryInterface(Context,&Query)==STATUS_SUCCESS &&
+          PwmMaps==2 && Pwm[0x1c/4]==((2048U<<16)|0x0fffU));
+    CHECK(Brightness.Context==Context && Brightness.Size==sizeof(Brightness) &&
+          Brightness.Version==DXGK_BRIGHTNESS_INTERFACE_VERSION_2 &&
+          Brightness.InterfaceReference && Brightness.InterfaceDereference);
+    DXGK_BRIGHTNESS_CAPS Caps={};
+    CHECK(Brightness.GetBrightnessCaps(Brightness.Context,&Caps)==STATUS_SUCCESS &&
+          Caps.SmoothBrightness && !Caps.AdaptiveBrightness && !Caps.NitsBrightness);
+    CHECK(Brightness.SetBacklightOptimization(Brightness.Context,DxgkBacklightOptimizationDisable)==STATUS_SUCCESS &&
+          Brightness.SetBacklightOptimization(Brightness.Context,DxgkBacklightOptimizationDynamic)==STATUS_NOT_SUPPORTED);
+
+    UCHAR Levels[104],Count=0,Level=255;
+    memset(Levels,0xff,sizeof(Levels));
+    CHECK(Brightness.GetPossibleBrightness(Brightness.Context,102,&Count,Levels)==STATUS_BUFFER_TOO_SMALL &&
+          Count==0 && Levels[0]==0xff);
+    CHECK(Brightness.GetPossibleBrightness(Brightness.Context,sizeof(Levels),&Count,Levels)==STATUS_SUCCESS &&
+          Count==103 && Levels[0]==50 && Levels[1]==50 && Levels[103]==0xff);
+    for (ULONG Index=0;Index<101;Index++) CHECK(Levels[2+Index]==Index);
+    CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_SUCCESS && Level==50);
+    CHECK(Brightness.SetBrightness(Brightness.Context,101)==STATUS_INVALID_PARAMETER && !RampDelays);
+    CHECK(Brightness.SetBrightness(Brightness.Context,90)==STATUS_SUCCESS &&
+          RampDelays==15 && Pwm[0x1c/4]==((3686U<<16)|0x0fffU) && !Pwm[0x0c/4]);
+    RampExtraDelay=2200000;
+    CHECK(Brightness.SetBrightness(Brightness.Context,70)==STATUS_SUCCESS &&
+          RampDelays==16 && Pwm[0x1c/4]==((2867U<<16)|0x0fffU));
+
+    SuspendDuringRamp=Context;
+    CHECK(Brightness.SetBrightness(Brightness.Context,10)==STATUS_CANCELLED);
+    CHECK(!SuspendDuringRamp && Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_SUCCESS &&
+          Level>10 && Level<70);
+
+    ReplaceDuringRamp=&Brightness;
+    CHECK(Brightness.SetBrightness(Brightness.Context,95)==STATUS_CANCELLED && !ReplaceDuringRamp);
+    CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_SUCCESS && Level==25);
+    ULONG BeforeDelays=RampDelays;
+    CHECK(Brightness.SetBrightness(Brightness.Context,80)==STATUS_SUCCESS && RampDelays==BeforeDelays);
+    CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_SUCCESS && Level==80);
+
+    ULONG BeforeWave=Pwm[0x1c/4],BeforeAcpi=PwmAcpiCalls;
+    CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD3,PowerActionSleep)==STATUS_SUCCESS);
+    CHECK(Brightness.SetBrightness(Brightness.Context,18)==STATUS_DEVICE_NOT_READY &&
+          Pwm[0x1c/4]==BeforeWave && PwmAcpiCalls==BeforeAcpi);
+    CHECK(Brightness.GetPossibleBrightness(Brightness.Context,sizeof(Levels),&Count,Levels)==STATUS_SUCCESS &&
+          Count==103 && PwmAcpiCalls==BeforeAcpi);
+    CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
+    PwmClockReady=FALSE;
+    CHECK(Brightness.SetBrightness(Brightness.Context,18)==STATUS_DEVICE_NOT_READY &&
+          Pwm[0x1c/4]==BeforeWave);
+    PwmClockReady=TRUE;
+
+    DXGK_BRIGHTNESS_INTERFACE Legacy={};
+    Query.InterfaceType=&GUID_DEVINTERFACE_BRIGHTNESS;
+    Query.Version=DXGK_BRIGHTNESS_INTERFACE_VERSION_1;
+    Query.Size=sizeof(Legacy);
+    Query.Interface=reinterpret_cast<PINTERFACE>(&Legacy);
+    CHECK(Registered.DxgkDdiQueryInterface(Context,&Query)==STATUS_SUCCESS &&
+          Legacy.Size==sizeof(Legacy) && PwmMaps==2);
+
+    CHECK(Registered.DxgkDdiRemoveDevice(Context)==STATUS_SUCCESS &&
+          !PwmMapped && PwmUnmaps==1 && Frees==1);
+    CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_DEVICE_NOT_READY);
+    Legacy.InterfaceDereference(Legacy.Context);
+    CHECK(Frees==1);
+    Brightness.InterfaceDereference(Brightness.Context);
+    CHECK(Frees==2 && !MutexDepth);
+}
+
 static D3DKMDT_VIDPN_SOURCE_MODE Mode(unsigned w,unsigned h) {
     D3DKMDT_VIDPN_SOURCE_MODE s={};s.Type=D3DKMDT_RMT_GRAPHICS;
     s.Format.Graphics.PrimSurfSize.cx=w;s.Format.Graphics.PrimSurfSize.cy=h;
@@ -637,5 +827,6 @@ extern "C" ULONG TestMain() {
     TestPowerLifecycle();
     TestResumeFrame();
     TestNoShadow();
+    BacklightControl();
     return Failure;
 }

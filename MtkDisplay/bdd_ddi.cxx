@@ -42,6 +42,7 @@ DriverEntry(
     InitialData.DxgkDdiQueryChildStatus             = BddDdiQueryChildStatus;
     InitialData.DxgkDdiQueryDeviceDescriptor        = BddDdiQueryDeviceDescriptor;
     InitialData.DxgkDdiSetPowerState                = BddDdiSetPowerState;
+    InitialData.DxgkDdiQueryInterface               = BddDdiQueryInterface;
     InitialData.DxgkDdiUnload                       = BddDdiUnload;
     InitialData.DxgkDdiQueryAdapterInfo             = BddDdiQueryAdapterInfo;
     InitialData.DxgkDdiSetPointerPosition           = BddDdiSetPointerPosition;
@@ -121,13 +122,10 @@ BddDdiRemoveDevice(
 
     BASIC_DISPLAY_DRIVER* pBDD = reinterpret_cast<BASIC_DISPLAY_DRIVER*>(pDeviceContext);
 
-    if (pBDD)
-    {
-        delete pBDD;
-        pBDD = NULL;
-    }
-
-    return STATUS_SUCCESS;
+    if (!pBDD) return STATUS_SUCCESS;
+    NTSTATUS Status = pBDD->StopDevice();
+    if (NT_SUCCESS(Status)) pBDD->Dereference();
+    return Status;
 }
 
 NTSTATUS

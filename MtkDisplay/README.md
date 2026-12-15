@@ -53,8 +53,14 @@ without a child D0 notification brings the scanout back. A failed reacquisition
 stays unmapped and reports the actual status. A later D0 or visibility-on
 request can retry the check without reusing the rejected geometry. Native
 geometry changes are rejected until mode rebuilding is supported.
-These callbacks do not switch panel/DSI power or prove recovery from power loss.
-Panel/DSI cold start, backlight control and Mali WDDM rendering remain absent.
+The driver can operate the panel backlight when its ACPI device owns the
+DISP_PWM0 window and firmware leaves the PWM clocks and waveform active.
+It exposes the WDDM version 1 and 2 brightness interfaces for the internal
+target. Both firmware defaults use the inherited startup duty. Version 2
+provides timed percentage ramps for Windows ambient-light brightness.
+A new brightness request or display power transition cancels an older ramp.
+Adapter stop releases the PWM mapping. The platform boot path supplies the
+panel and DSI initialization.
 
 Build: `../.venv/bin/python Windows/build.py --display` from the repository root
 (use `/home/builder/teclast-t70pro/.venv/bin/python` for this workspace).
@@ -62,7 +68,10 @@ Tests: the same command with `--test`; the runner acquires the shared build lock
 The portable copy engine is run with ASan/UBSan. Actual ARM64 production DOD
 callbacks run under Unicorn with kernel/Dxgk/ACPI/MDL mocks, including mode
 creation, commit, four rotations, bad ACPI/layouts, pool/MDL/map failures,
-crash output, and lifecycle cleanup. Golden pixel matrices anchor rotation to
+crash output, and lifecycle cleanup. The PWM suite exercises inherited timing,
+commit and rollback. The ARM64 test also exercises both brightness interfaces,
+smooth transitions, power-state and clock guards, and interface lifetime.
+Golden pixel matrices anchor rotation to
 the documented Windows direction. Exception dispatch itself is not emulated;
 Windows SEH and real concurrent scheduling require Windows validation.
 

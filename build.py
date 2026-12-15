@@ -125,7 +125,8 @@ elif buttons:
     inf_source=w/'MtkButtons/MtkButtons.inf'
 elif display:
     flags += ['/std:c++17','/GR-','/EHs-c-','/Gy']
-    sources=[w/'MtkDisplay'/n for n in ('bdd.cxx','bdd_ddi.cxx','bdd_dmm.cxx','bdd_util.cxx','blthw.cxx','memory.cxx','Framebuffer.c','BacklightPwm.c')]
+    sources=[w/'MtkDisplay'/n for n in ('bdd.cxx','bdd_ddi.cxx','bdd_dmm.cxx','bdd_util.cxx','blthw.cxx','memory.cxx',
+                                       'Backlight.cxx','Framebuffer.c','BacklightPwm.c')]
     driver_name='MtkDisplay'
     inf_source=w/'MtkDisplay/MtkDisplay.inf'
 elif sd:
@@ -617,11 +618,13 @@ if '--test' in sys.argv and display:
     subprocess.run([str(Python),str(w/'test-request.py'),str(exe),
         '--test-name','MtkDisplay','--report',str(b/'MtkDisplay-driver-tests.json'),
         '--production-source',str(w/'MtkDisplay/bdd.cxx'),
+        '--production-source',str(w/'MtkDisplay/Backlight.cxx'),
         '--test-source',str(w/'MtkDisplay/DriverTest.cxx')],check=True)
     report={'status':'passed','native_framebuffer':native,'native_backlight':native_backlight,
         'scope':'actual DOD ARM64 production callbacks and software present under kernel/Dxgk/ACPI/MDL mocks; portable framebuffer ASan/UBSan; no Windows load or tablet access',
         'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in list((w/'MtkDisplay').glob('*'))+[Path(__file__).resolve(),w/'test-request.py'] if p.is_file()}}
+            for p in list((w/'MtkDisplay').glob('*'))+[Path(__file__).resolve(),w/'test-request.py',
+                                                       w/'MtkSpm/ResourceList.h'] if p.is_file()}}
     (b/'MtkDisplay-tests.json').write_text(json.dumps(report,indent=2)+'\n')
     print(native)
     print(native_backlight)
@@ -991,7 +994,8 @@ elif pmic_wake:
     source_files += [w/'MtkButtons/PowerKeyInterface.h',w/'MtkGpio/PmicGateInterface.h',
                      w/'MtkBattery/PmicTripInterface.h',w/'MtkSpm/RtcEventsPrm.h',w/'MtkSpm/PmicWakeDispatch.h',w/'MtkSpm/Result.h',
                      root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkRtcEventWire.h']
-elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/BacklightPwm.h',w/'MtkDisplay/bdd.hxx',w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx']
+elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/BacklightPwm.h',w/'MtkDisplay/bdd.hxx',
+                               w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx',w/'MtkSpm/ResourceList.h']
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]
 elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h']
 elif spm: source_files += [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','PmicPrm.h','PmicPrmHostShim.h')]+[

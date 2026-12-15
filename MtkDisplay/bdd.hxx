@@ -51,6 +51,7 @@ extern "C"
 };
 
 #include "Framebuffer.h"
+#include "BacklightPwm.h"
 
 #define EDID_V1_BLOCK_SIZE 128
 
@@ -284,6 +285,13 @@ private:
     DXGK_DEVICE_INFO m_DeviceInfo;
     MTK_FB_HANDOFF m_Handoff;
     KMUTEX m_PresentMutex;
+    volatile LONG m_References;
+    PVOID m_Backlight;
+    UCHAR m_BacklightLevels;
+    UCHAR m_BacklightDefault;
+    BOOLEAN m_SmoothBrightness;
+    ULONGLONG m_BrightnessGeneration;
+    MTK_BACKLIGHT_PWM_STATE m_BacklightState;
     volatile LONG m_PowerTransition;
     NTSTATUS m_LastResumeStatus;
     // Tightly packed, in physical display orientation. Only the passive-level
@@ -294,6 +302,9 @@ private:
     ULONG m_Deferred, m_Dropped, m_Restored, m_Presents;
     VOID FreeShadow();
     VOID RestoreVisibleFrame();
+    NTSTATUS BacklightClockReady() const;
+    NTSTATUS OpenBacklight();
+    VOID CloseBacklight();
     // Start diagnostics: last CheckHardware step/status and raw DFBI.
     ULONG m_CheckStep;
     NTSTATUS m_CheckStatus;
@@ -314,7 +325,15 @@ private:
 
 public:
     BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceObject);
-    ~BASIC_DISPLAY_DRIVER();
+    ~BASIC_DISPLAY_DRIVER() = default;
+    VOID Reference();
+    VOID Dereference();
+    NTSTATUS QueryBrightnessInterface(IN_PQUERY_INTERFACE Request);
+    NTSTATUS GetPossibleBrightness(ULONG BufferSize,PUCHAR LevelCount,PUCHAR Levels);
+    NTSTATUS GetBrightness(PUCHAR Level);
+    NTSTATUS SetBrightness(UCHAR Level);
+    NTSTATUS GetBrightnessCaps(DXGK_BRIGHTNESS_CAPS *Caps);
+    NTSTATUS SetBrightnessState(const DXGK_BRIGHTNESS_STATE *State);
 
 #pragma code_seg(push)
 #pragma code_seg()
@@ -568,6 +587,8 @@ VOID
 BddDdiResetDevice(
     _In_  VOID* pDeviceContext);
 
+
+DXGKDDI_QUERY_INTERFACE BddDdiQueryInterface;
 
 NTSTATUS
 BddDdiDispatchIoRequest(

@@ -514,6 +514,8 @@ if args.test_name=='MtkDisplay':
               'actual software present, four rotations, full repaint and bounds-before-write',
               'actual pool/MDL/map failure cleanup and synchronous completion',
               'actual D1-D3 display gating and D0 POST/ACPI revalidation, map failure quarantine, child/crash-display/POST release callbacks',
+              'WDDM brightness interfaces 1 and 2, DISP PWM ownership and live ACPI clock qualification',
+              'smooth percentage PWM transitions, power and newer request cancellation, and outstanding interface references through removal',
               'Windows SEH exception dispatch is not emulated; only nonexception cleanup paths run']
 elif args.test_name=='MtkUfsPower':
     coverage=['actual WDM power filter and fixed GUID PRM client callbacks under mocks',

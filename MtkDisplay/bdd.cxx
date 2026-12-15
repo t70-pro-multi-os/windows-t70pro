@@ -48,6 +48,12 @@ BASIC_DISPLAY_DRIVER::BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceOb
     m_ShadowValid = m_PathBound = FALSE;
     m_Deferred = m_Dropped = m_Restored = m_Presents = 0;
     KeInitializeMutex(&m_PresentMutex,0);
+    m_References = 1;
+    m_Backlight = NULL;
+    m_BacklightLevels = m_BacklightDefault = 0;
+    m_SmoothBrightness = TRUE;
+    m_BrightnessGeneration = 0;
+    m_BacklightState = {};
     m_SystemDisplaySourceId = D3DDDI_ID_UNINITIALIZED;
     m_PowerTransition = 1;
     m_LastResumeStatus = STATUS_DEVICE_NOT_READY;
@@ -58,16 +64,6 @@ BASIC_DISPLAY_DRIVER::BASIC_DISPLAY_DRIVER(_In_ DEVICE_OBJECT* pPhysicalDeviceOb
         m_HardwareBlt[i].Initialize(this,i);
     }
 }
-
-BASIC_DISPLAY_DRIVER::~BASIC_DISPLAY_DRIVER()
-{
-    PAGED_CODE();
-
-
-    CleanUp();
-    FreeShadow();
-}
-
 
 NTSTATUS BASIC_DISPLAY_DRIVER::StartDevice(_In_  DXGK_START_INFO*   pDxgkStartInfo,
                                            _In_  DXGKRNL_INTERFACE* pDxgkInterface,
@@ -196,6 +192,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StopDevice(VOID)
     InterlockedExchange(&m_PowerTransition,1);
     CleanUp();
     FreeShadow();
+    CloseBacklight();
     m_LastResumeStatus = STATUS_DEVICE_NOT_READY;
     m_Flags.DriverStarted = FALSE;
 
@@ -369,6 +366,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetPowerState(_In_ ULONG HardwareUid,
     // CPU access; panel/clock rail management remains the platform's job.
     if (DevicePowerState!=PowerDeviceD0 && IsScanoutReady()) BlackOutScreen(0);
     InterlockedExchange(&m_PowerTransition,1);
+    ++m_BrightnessGeneration;
     if (HardwareUid==DISPLAY_ADAPTER_HW_ID) m_AdapterPowerState=DevicePowerState;
     else m_MonitorPowerState=DevicePowerState;
     CleanUp(TRUE);
