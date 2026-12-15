@@ -50,7 +50,8 @@ def test(release):
                 {'MtkI2c'} if {'camera_i2c2', 'display_i2c5'} & features else set())
         platform = {'HANA6799': ('MtkCpu', 'MtkCpu.sys'),
                     'HANA67D0': ('MtkSystTimer', 'HalExtMtkSyst.dll'),
-                    'HANA67C0': ('EmuTpmNv', 'EmuTpmNv.sys')}
+                    'HANA67C0': ('EmuTpmNv', 'EmuTpmNv.sys'),
+                    'HANA67C9': ('MtkPmicWake', 'MtkPmicWake.sys')}
         assert set(report['windows_target_platform']) == {platform[hid][0] for hid in platform.keys() & ids}
         index, count = update['INDEX']['build_index'](output)
         assert count == len(packages) and index == (output/'Files.sha256').read_bytes()

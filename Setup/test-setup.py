@@ -475,6 +475,31 @@ with tempfile.TemporaryDirectory() as tmp:
     reject_camera(new_camera_ids, new_features, 'IDs absent from boot_b: HANA67A8')
     i2c_inf.write_text(original_i2c, encoding='utf-16')
 
+    wake_ids = paired_ids | {'HANA67C9'}
+    try:
+        make_kit.paired_driver_report(src, packages, wake_ids)
+        raise AssertionError('boot_b with a PMIC wake device accepted no wake driver')
+    except SystemExit as error:
+        assert 'requires MtkPmicWake for HANA67C9' in str(error), error
+    pkg('MtkPmicWake', [r'ACPI\HANA67C9'])
+    wake_packages = dict(packages, MtkPmicWake='MtkPmicWake.inf')
+    wake_image = bytearray(70)
+    wake_image[:2], wake_image[64:70] = b'MZ', b'PE\0\0\x64\xaa'
+    struct.pack_into('<I', wake_image, 0x3c, 64)
+    (src / 'MtkPmicWake/MtkPmicWake.sys').write_bytes(wake_image)
+    report = make_kit.paired_driver_report(src, wake_packages, wake_ids)
+    assert 'MtkPmicWake' in report['windows_target_platform']
+    assert 'MtkPmicWake' not in make_kit.winpe_packages(src, wake_packages)
+    (src / 'MtkPmicWake/MtkPmicWake.sys').unlink()
+    try:
+        make_kit.paired_driver_report(src, wake_packages, wake_ids)
+        raise AssertionError('PMIC wake INF accepted without its driver image')
+    except SystemExit as error:
+        assert 'MtkPmicWake is missing MtkPmicWake.sys' in str(error), error
+    for file in (src / 'MtkPmicWake').iterdir():
+        file.unlink()
+    (src / 'MtkPmicWake').rmdir()
+
     radios = (
         ('MtkSpm', 'HANA679A', '0.1.2.2'), ('MtkConn', 'HANA6796', '0.1.9.2'),
         ('MtkBtif', 'HANA6795', '1.0.7.0'), ('MtkWlan', 'HANA67B0', '0.1.0.2'),

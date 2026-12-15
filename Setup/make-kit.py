@@ -459,6 +459,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         ('HANA6799', 'MtkCpu', 'MtkCpu.sys'),
         ('HANA67D0', 'MtkSystTimer', 'HalExtMtkSyst.dll'),
         ('HANA67C0', 'EmuTpmNv', 'EmuTpmNv.sys'),
+        ('HANA67C9', 'MtkPmicWake', 'MtkPmicWake.sys'),
     ):
         if hid not in firmware_ids:
             continue
