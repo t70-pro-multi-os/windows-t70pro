@@ -5,10 +5,9 @@
 #include <wdm.h>
 #include "CameraIsp.h"
 
-/* Kernel interface of the camera hub (MtkCameraHub.sys on ACPI\HANA67AB,
- * CAMS) for the camera capture driver (MtkCamera.sys, one AVStream filter
- * on each of ACPI\HANA67A9 CAM0 rear and ACPI\HANA67AA CAM1 front, so
- * Windows reads each camera's own _PLD).
+/* Kernel interface of the camera hub (MtkCameraHub.sys on CAMS) for the
+ * capture driver (MtkCamera.sys). Each enumerated camera has its own
+ * AVStream filter and ACPI _PLD.
  *
  * The hub is the one owner of the camera SoC block (SENINF, CAMSV, camsys
  * clocks and larb), the CAM power lease from SPM0, the sensor I2C targets,
@@ -32,9 +31,10 @@ static const GUID GUID_MTK_CAMERA_HUB_INTERFACE_V1 =
     {0x1d93b7e4,0x75c2,0x4a08,{0xb6,0x0f,0xe2,0x34,0x9a,0x51,0xc8,0x07}};
 #define MTK_CAMERA_HUB_INTERFACE_VERSION 1u
 
-#define MTK_CAMERA_SLOTS 2u
+#define MTK_CAMERA_SLOTS 3u
 #define MTK_CAMERA_SLOT_REAR 0u   /* stock cam0 MAIN, rear, mounted at 90 degrees */
 #define MTK_CAMERA_SLOT_FRONT 1u  /* stock cam1 SUB, front, mounted at 270 degrees */
+#define MTK_CAMERA_SLOT_AUX_REAR 2u /* stock cam2 MAIN2, rear auxiliary */
 
 typedef struct {
     ULONG SensorId;              /* stock SENSOR_ID constant */

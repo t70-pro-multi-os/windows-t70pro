@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "CameraHubCore.h"
 
+#include <stddef.h>
+
 #define NONE MTK_HUB_NO_BUFFER
 
 /* CAMSV2 sits behind one of the camera muxes 3..12 (0..2 feed the raw
@@ -30,7 +32,20 @@ static int Line(MTK_HUB *H, MTK_HUB_LINE L, int High)
     return 0;
 }
 
-unsigned MtkCamHubClockTg(unsigned Slot) { return Slot == MTK_SENSOR_SLOT_REAR ? 3u : 1u; }
+static const struct {
+    unsigned ClockTg;
+    MTK_HUB_LINE PowerDown, Reset, Avdd, Dvdd;
+    uint8_t PowerDownAsserted;
+} SlotConfig[MTK_SENSOR_SLOTS] = {
+    [MTK_SENSOR_SLOT_REAR] = {3, MtkHubLineRearPdn, MtkHubLineRearRst, MtkHubLineAvdd, MtkHubLineDvdd, 0},
+    [MTK_SENSOR_SLOT_FRONT] = {1, MtkHubLineFrontPdn, MtkHubLineFrontRst, MtkHubLineAvdd, MtkHubLineDvdd, 0},
+    [MTK_SENSOR_SLOT_AUX_REAR] = {4, MtkHubLineAuxPdn, MtkHubLineAuxRst, MtkHubLineAuxAvdd, MtkHubLineAuxDvdd, 1}
+};
+
+unsigned MtkCamHubClockTg(unsigned Slot)
+{
+    return Slot < MTK_SENSOR_SLOTS ? SlotConfig[Slot].ClockTg : 0;
+}
 
 static int Clock(MTK_HUB *H, unsigned Slot, int On)
 {
@@ -50,19 +65,19 @@ static int Clock(MTK_HUB *H, unsigned Slot, int On)
     return Failed;
 }
 
-/* Sensor lines of a slot: supplies are shared, reset and power-down are the
- * slot's own. */
 static int SlotPin(void *Context, MTK_SENSOR_PIN Pin, int High)
 {
-    MTK_HUB_SLOT_IO *S = Context; MTK_HUB *H = S->Hub; int Rear = S->Slot == MTK_SENSOR_SLOT_REAR;
+    MTK_HUB_SLOT_IO *S = Context;
+    MTK_HUB *H = S->Hub;
+    unsigned Slot = S->Slot;
     switch (Pin) {
-    case MtkSensorPinMclk: return Clock(H, S->Slot, High);
-    case MtkSensorPinPdn: return Line(H, Rear ? MtkHubLineRearPdn : MtkHubLineFrontPdn, High);
-    case MtkSensorPinRst: return Line(H, Rear ? MtkHubLineRearRst : MtkHubLineFrontRst, High);
+    case MtkSensorPinMclk: return Clock(H, Slot, High);
+    case MtkSensorPinPdn: return Line(H, SlotConfig[Slot].PowerDown, High);
+    case MtkSensorPinRst: return Line(H, SlotConfig[Slot].Reset, High);
     case MtkSensorPinDovdd: return Line(H, MtkHubLineDovdd, High);
-    case MtkSensorPinAvdd: return Line(H, MtkHubLineAvdd, High);
-    case MtkSensorPinDvdd: return Line(H, MtkHubLineDvdd, High);
-    case MtkSensorPinAfvdd: return Line(H, MtkHubLineAfvdd, High);
+    case MtkSensorPinAvdd: return Line(H, SlotConfig[Slot].Avdd, High);
+    case MtkSensorPinDvdd: return Line(H, SlotConfig[Slot].Dvdd, High);
+    case MtkSensorPinAfvdd: return Slot == MTK_SENSOR_SLOT_AUX_REAR ? 1 : Line(H, MtkHubLineAfvdd, High);
     default: return 1;
     }
 }
@@ -82,13 +97,17 @@ static void SensorIo(MTK_HUB *H, unsigned Slot, MTK_SENSOR_IO *Io)
     Io->Context = &H->SlotIo[Slot]; Io->Transfer = SlotTransfer; Io->SetPin = SlotPin; Io->DelayUs = SlotDelay;
 }
 
-/* The other slot's sensor shares the supplies: it stays in reset and
- * power-down whenever a slot is powered. */
+/* DOVDD is common to all fitted cameras. Keep every inactive sensor
+ * in power-down while another sensor owns the common rail. */
 static int HoldOther(MTK_HUB *H, unsigned Slot)
 {
-    int Rear = Slot != MTK_SENSOR_SLOT_REAR;
-    if (Line(H, Rear ? MtkHubLineRearRst : MtkHubLineFrontRst, 0)) return 1;
-    return Line(H, Rear ? MtkHubLineRearPdn : MtkHubLineFrontPdn, 0);
+    for (unsigned Other = 0; Other < H->SlotCount; ++Other) {
+        if (Other != Slot &&
+            (Line(H, SlotConfig[Other].Reset, 0) ||
+             Line(H, SlotConfig[Other].PowerDown, SlotConfig[Other].PowerDownAsserted)))
+            return 1;
+    }
+    return 0;
 }
 
 static void ResetRing(MTK_HUB *H)
@@ -104,16 +123,19 @@ static void ResetRing(MTK_HUB *H)
     H->Discarded = H->Resyncs = H->NoBuffer = H->ArmFailures = 0;
 }
 
-MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io)
+MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount)
 {
     unsigned S;
-    if (!H || !Io || !Io->Transfer || !Io->SetLine || !Io->ClockPin || !Io->DelayUs || !Io->WaitFrame ||
+    if (!H || !Io || (SlotCount != MTK_SENSOR_SLOT_AUX_REAR && SlotCount != MTK_SENSOR_SLOTS) ||
+        !Io->Transfer || !Io->SetLine || !Io->ClockPin || !Io->DelayUs || !Io->WaitFrame ||
         !Io->CacheClean || !Io->CacheInvalidate || !Io->Lock || !Io->Unlock) return MtkHubInvalid;
     for (S = 0; S < sizeof(*H); S++) ((uint8_t *)H)[S] = 0;
     if (MtkCamSocInitialize(&H->Soc, &Io->Soc) != MtkCamOk) return MtkHubInvalid;
     H->Io = *Io;
-    for (S = 0; S < MTK_SENSOR_SLOTS; S++) { H->SlotIo[S].Hub = H; H->SlotIo[S].Slot = S; }
+    H->SlotCount = SlotCount;
+    for (S = 0; S < SlotCount; S++) { H->SlotIo[S].Hub = H; H->SlotIo[S].Slot = S; }
     H->Active = -1;
+    H->RingSlot = NONE;
     H->ArmedBuffer = H->ActiveBuffer = H->ReadyBuffer = NONE;
     return MtkHubOk;
 }
@@ -142,29 +164,36 @@ MTK_HUB_STATUS MtkCamHubSetBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBy
 
 MTK_HUB_STATUS MtkCamHubQuiesce(MTK_HUB *H)
 {
-    unsigned L, S; int Failed = 0;
+    unsigned L, S, LineCount; int Failed = 0;
     if (!Ready(H) || H->Active >= 0) return MtkHubInvalid;
     Mark(H, MtkHubStageQuiesce);
-    for (S = 0; S < MTK_SENSOR_SLOTS; S++) if (H->ClockOn[S] && Clock(H, S, 0)) Failed = 1;
-    for (L = 0; L < MtkHubLines; L++) if (Line(H, (MTK_HUB_LINE)L, 0)) Failed = 1;
+    LineCount = H->SlotCount == MTK_SENSOR_SLOTS ? MtkHubLines : MtkHubLineAuxPdn;
+    for (S = 0; S < H->SlotCount; S++) if (H->ClockOn[S] && Clock(H, S, 0)) Failed = 1;
+    for (L = 0; L < LineCount; L++) if (Line(H, (MTK_HUB_LINE)L, 0)) Failed = 1;
     return Fail(H, Failed ? MtkHubLineFailed : MtkHubOk);
 }
 
 MTK_HUB_STATUS MtkCamHubProbe(MTK_HUB *H)
 {
-    unsigned S; MTK_SENSOR_IO Io; MTK_SENSOR_STATUS R;
+    MTK_HUB_STATUS Result = MtkHubNoSensor;
     if (!Ready(H) || H->Active >= 0) return MtkHubInvalid;
     Mark(H, MtkHubStageProbe);
-    for (S = 0; S < MTK_SENSOR_SLOTS; S++) {
+    for (unsigned S = 0; S < H->SlotCount; S++) {
+        MTK_SENSOR_IO Io;
+        MTK_SENSOR_STATUS Status;
         H->Present[S] = 0;
+        H->RouteFound[S] = 0;
+        H->Sensor[S] = (MTK_SENSOR){0};
         if (HoldOther(H, S)) { H->ProbeStatus[S] = MtkSensorIoError; continue; }
         SensorIo(H, S, &Io);
-        R = MtkSensorProbe(&H->Sensor[S], &Io, S);
-        H->ProbeStatus[S] = (uint8_t)R;
-        H->Present[S] = R == MtkSensorOk;
-        H->RouteFound[S] = 0;
+        Status = MtkSensorProbe(&H->Sensor[S], &Io, S);
+        H->ProbeStatus[S] = (uint8_t)Status;
+        if (Status == MtkSensorOk) {
+            H->Present[S] = 1;
+            Result = MtkHubOk;
+        }
     }
-    return Fail(H, H->Present[0] || H->Present[1] ? MtkHubOk : MtkHubNoSensor);
+    return Fail(H, Result);
 }
 
 MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, uint32_t *Height,
@@ -172,7 +201,8 @@ MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, u
 {
     const MTK_SENSOR_DESC *D;
     if (!Ready(H) || Slot >= MTK_SENSOR_SLOTS) return MtkHubInvalid;
-    if (!H->Present[Slot] || !(D = H->Sensor[Slot].Desc)) return MtkHubNoSensor;
+    if (!H->Present[Slot] || !(D = H->Sensor[Slot].Desc) || D->CsiDataType != MTK_SENSOR_CSI_RAW10)
+        return MtkHubNoSensor;
     if (!D->Width || !D->Height || (D->Width * 10u) % 8u) return MtkHubInvalid;
     *Width = D->Width; *Height = D->Height;
     *Stride = (D->Width * 10u / 8u + 15u) & ~15u;
@@ -180,19 +210,31 @@ MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, u
     return MtkHubOk;
 }
 
+MTK_HUB_STATUS MtkCamHubBufferBytes(const MTK_HUB *H, unsigned Slot, uint32_t *Bytes)
+{
+    uint32_t Width, Height, Stride, Extent;
+    MTK_HUB_STATUS Status = MtkCamHubMode(H, Slot, &Width, &Height, &Stride, Bytes);
+    if (Status != MtkHubOk) return Status;
+
+    /* With the base layout on a shifted IMGO block the FIFO value is
+     * interpreted as a 256-byte stride and there are Stride + 1 rows of
+     * Height bytes. That layout can exceed a small sensor's raw frame. */
+    Extent = Stride * 256u + Height;
+    if (*Bytes < Extent) *Bytes = Extent;
+    return MtkHubOk;
+}
+
 unsigned MtkCamHubRoutes(unsigned Slot, unsigned Lanes, MTK_CAM_ROUTE *Routes, unsigned Max)
 {
-    unsigned Order[3], N = 0, P, H;
-    if (Lanes != 1 && Lanes != 2 && Lanes != 4) return 0;
-    Order[0] = Slot == MTK_SENSOR_SLOT_REAR ? 1u : 0u;
-    Order[1] = Order[0] == 0 ? 1u : 0u;
-    Order[2] = 2u;
+    static const uint8_t Order[MTK_SENSOR_SLOTS][3] = {{1, 0, 2}, {0, 1, 2}, {2, 1, 0}};
+    unsigned N = 0, P, H;
+    if (Slot >= MTK_SENSOR_SLOTS || (Lanes != 1 && Lanes != 2 && Lanes != 4)) return 0;
     /* Four lanes take a whole port (4D1C); one or two lanes the A half
      * (data lanes 0 and 1), then the B half. */
     for (P = 0; P < 3; P++)
         for (H = Lanes == 4 ? 0u : 1u; H <= (Lanes == 4 ? 0u : 2u); H++) {
             if (N >= Max) return N;
-            Routes[N].Port = (uint8_t)Order[P]; Routes[N].Half = (uint8_t)H;
+            Routes[N].Port = Order[Slot][P]; Routes[N].Half = (uint8_t)H;
             Routes[N].Lanes = (uint8_t)Lanes; Routes[N].PixelMode = 0;
             N++;
         }
@@ -216,7 +258,7 @@ static void Describe(MTK_HUB *H, unsigned Slot, const MTK_CAM_ROUTE *R, uint8_t 
     Mpix = R->Lanes * D->LaneMbps / 10u;
     T->Route.PixelMode = Mpix * 4u > (MTK_CAM_SENINF_HZ / 1000000u) * 3u ? 1u : 0u;
     T->Width = W; T->Height = Hh; T->Stride = Stride;
-    T->LaneMbps = D->LaneMbps; T->DataType = 0x2B;
+    T->LaneMbps = D->LaneMbps; T->DataType = D->CsiDataType;
     T->CamMux = Mux; T->Camsv = 0; T->ImgoLayout = Layout;
 }
 
@@ -244,15 +286,36 @@ static MTK_HUB_STATUS FindRoute(MTK_HUB *H, unsigned Slot, uint8_t Mux, uint8_t 
     return Fail(H, MtkHubNoSignal);
 }
 
-/* A frame counts as written when most bytes of its first and last line no
- * longer hold the sentinel the hub wrote before the capture started. */
+/* When a shifted IMGO block receives the base-layout writes, it skips
+ * bytes Height..255 of the first 256-byte DMA row. A small sensor can
+ * otherwise pass the first/last-line test with rows at the wrong pitch. */
+static uint32_t ProbeGapEnd(const MTK_CAM_STREAM *T, uint32_t Row)
+{
+    if (T->ImgoLayout || T->Height >= 256u || T->Height >= Row) return T->Height;
+    return Row < 256u ? Row : 256u;
+}
+
+static uint8_t GapSentinel(uint32_t Offset)
+{
+    return (uint8_t)(Offset * 73u + MTK_HUB_SENTINEL);
+}
+
 static int Written(const MTK_HUB *H, const uint8_t *Va)
 {
     uint32_t Row = H->Stream.Width * 10u / 8u, L, I, Changed;
+    uint32_t GapEnd = ProbeGapEnd(&H->Stream, Row);
     for (L = 0; L < 2; L++) {
         const uint8_t *P = Va + (L ? (uint64_t)H->Stream.Stride * (H->Stream.Height - 1u) : 0u);
-        for (I = 0, Changed = 0; I < Row; I++) Changed += P[I] != MTK_HUB_SENTINEL;
+        for (I = 0, Changed = 0; I < Row; I++) {
+            uint8_t Sentinel = !L && I >= H->Stream.Height && I < GapEnd ? GapSentinel(I) : MTK_HUB_SENTINEL;
+            Changed += P[I] != Sentinel;
+        }
         if (Changed * 2u <= Row) return 0;
+    }
+    if (GapEnd > H->Stream.Height) {
+        for (I = H->Stream.Height; I < GapEnd; I++)
+            if (Va[I] != GapSentinel(I)) return 1;
+        return 0;
     }
     return 1;
 }
@@ -262,8 +325,9 @@ static int Written(const MTK_HUB *H, const uint8_t *Va)
  * good frame arrived. */
 static MTK_HUB_STATUS TryCapture(MTK_HUB *H, unsigned Slot, int *Seen)
 {
-    uint32_t I, K, Index, Dropped, Lines, Gain, Row = H->Stream.Width * 10u / 8u, WaitUs;
-    uint64_t Sequence, Last = (uint64_t)H->Stream.Stride * (H->Stream.Height - 1u); int64_t Time;
+    uint32_t I, K, Index, Row = H->Stream.Width * 10u / 8u, WaitUs;
+    uint32_t GapEnd = ProbeGapEnd(&H->Stream, Row);
+    uint64_t Last = (uint64_t)H->Stream.Stride * (H->Stream.Height - 1u);
     uint8_t First = NONE; unsigned Try;
     Mark(H, MtkHubStageCapture);
     *Seen = 0;
@@ -274,9 +338,11 @@ static MTK_HUB_STATUS TryCapture(MTK_HUB *H, unsigned Slot, int *Seen)
         if (B->State != MtkHubBufferFree) continue;
         if (First == NONE) First = (uint8_t)I;
         for (K = 0; K < Row; K++) B->Va[K] = B->Va[Last + K] = MTK_HUB_SENTINEL;
+        for (K = H->Stream.Height; K < GapEnd; K++) B->Va[K] = GapSentinel(K);
     }
     if (First != NONE) {
         H->Buffer[First].State = MtkHubBufferArmed; H->ArmedBuffer = First;
+        H->RingSlot = (uint8_t)Slot;
         H->Streaming = 1;
     }
     H->Io.Unlock(H->Io.Context);
@@ -292,9 +358,10 @@ static MTK_HUB_STATUS TryCapture(MTK_HUB *H, unsigned Slot, int *Seen)
     WaitUs = 3u * FrameUs(H->Sensor[Slot].Desc) + 20000u;
     for (Try = 0; Try < 3; Try++) {
         if (H->Io.WaitFrame(H->Io.Context, WaitUs)) break;
-        if (MtkCamHubAcquire(H, &Index, &Sequence, &Time, &Dropped, &Lines, &Gain) != MtkHubOk) continue;
+        if (MtkCamHubAcquire(H, Slot, &Index, NULL, NULL, NULL, NULL, NULL, NULL) != MtkHubOk)
+            continue;
         K = (uint32_t)Written(H, H->Buffer[Index].Va);
-        MtkCamHubRelease(H, Index);
+        MtkCamHubRelease(H, Slot, Index);
         if (K) return MtkHubOk;
     }
     H->Io.Lock(H->Io.Context);
@@ -345,21 +412,29 @@ static MTK_HUB_STATUS FindCapture(MTK_HUB *H, unsigned Slot)
     return Fail(H, MtkHubNoFrame);
 }
 
+static int ReleaseAuxPdn(MTK_HUB *H)
+{
+    if (H->SlotCount == MTK_SENSOR_SLOTS && H->Lines[MtkHubLineAuxPdn] && !H->Lines[MtkHubLineDovdd])
+        return Line(H, MtkHubLineAuxPdn, 0);
+    return 0;
+}
+
 static void PowerDown(MTK_HUB *H, unsigned Slot)
 {
     H->Io.Lock(H->Io.Context); H->Streaming = 0; H->Io.Unlock(H->Io.Context);
     MtkCamSocStop(&H->Soc);
     MtkSensorClose(&H->Sensor[Slot]);
+    ReleaseAuxPdn(H);
     MtkCamSocPowerOff(&H->Soc);
     H->Io.Lock(H->Io.Context); ResetRing(H); H->Io.Unlock(H->Io.Context);
 }
 
 MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot)
 {
-    uint32_t W, Hh, Stride, Bytes, I, Free = 0, Lines, Gain; MTK_HUB_STATUS R; MTK_SENSOR *S;
-    if (!Ready(H) || Slot >= MTK_SENSOR_SLOTS) return MtkHubInvalid;
+    uint32_t Bytes, I, Free = 0, Lines, Gain; MTK_HUB_STATUS R; MTK_SENSOR *S;
+    if (!Ready(H) || Slot >= H->SlotCount) return MtkHubInvalid;
     if (H->Active >= 0) return MtkHubBusy;
-    R = MtkCamHubMode(H, Slot, &W, &Hh, &Stride, &Bytes);
+    R = MtkCamHubBufferBytes(H, Slot, &Bytes);
     if (R != MtkHubOk) return R;
     if (H->BufferCount < MTK_HUB_BUFFERS_MIN || H->BufferBytes < Bytes) return MtkHubInvalid;
     H->Io.Lock(H->Io.Context);
@@ -408,6 +483,7 @@ MTK_HUB_STATUS MtkCamHubStop(MTK_HUB *H)
      * still streams. */
     if (MtkCamSocStop(&H->Soc) != MtkCamOk) R = MtkHubSocFailed;
     if (MtkSensorClose(&H->Sensor[Slot]) != MtkSensorOk && R == MtkHubOk) R = MtkHubSensorFailed;
+    if (ReleaseAuxPdn(H) && R == MtkHubOk) R = MtkHubLineFailed;
     if (H->Lines[MtkHubLineFlash] && Line(H, MtkHubLineFlash, 0) && R == MtkHubOk) R = MtkHubLineFailed;
     if (MtkCamSocPowerOff(&H->Soc) != MtkCamOk && R == MtkHubOk) R = MtkHubSocFailed;
     H->Io.Lock(H->Io.Context); ResetRing(H); H->Io.Unlock(H->Io.Context);
@@ -523,18 +599,23 @@ int MtkCamHubEvent(MTK_HUB *H, uint32_t Flags, uint32_t Sofs, uint32_t Dones, in
     return Published;
 }
 
-MTK_HUB_STATUS MtkCamHubAcquire(MTK_HUB *H, uint32_t *Index, uint64_t *Sequence, int64_t *Time,
-    uint32_t *Dropped, uint32_t *Lines, uint32_t *Gain)
+MTK_HUB_STATUS MtkCamHubAcquire(MTK_HUB *H, unsigned Slot, uint32_t *Index, uint32_t *Bytes,
+    uint64_t *Sequence, int64_t *Time, uint32_t *Dropped, uint32_t *Lines, uint32_t *Gain)
 {
     uint8_t B; MTK_HUB_BUFFER *P;
-    if (!Ready(H) || !Index) return MtkHubInvalid;
+    if (!Ready(H) || Slot >= MTK_SENSOR_SLOTS || !Index) return MtkHubInvalid;
     H->Io.Lock(H->Io.Context);
     B = H->ReadyBuffer;
-    if (B == NONE) { H->Io.Unlock(H->Io.Context); return MtkHubNoEntries; }
+    if (!H->Streaming || H->RingSlot != Slot || B == NONE) {
+        H->Io.Unlock(H->Io.Context);
+        return MtkHubNoEntries;
+    }
     H->ReadyBuffer = NONE;
     P = &H->Buffer[B];
     P->State = MtkHubBufferClient;
+    P->OwnerSlot = (uint8_t)Slot;
     *Index = B;
+    if (Bytes) *Bytes = H->Stream.Stride * H->Stream.Height;
     if (Sequence) *Sequence = P->Sequence;
     if (Time) *Time = P->Time;
     if (Dropped) *Dropped = H->Dropped;
@@ -546,12 +627,13 @@ MTK_HUB_STATUS MtkCamHubAcquire(MTK_HUB *H, uint32_t *Index, uint64_t *Sequence,
     return MtkHubOk;
 }
 
-MTK_HUB_STATUS MtkCamHubRelease(MTK_HUB *H, uint32_t Index)
+MTK_HUB_STATUS MtkCamHubRelease(MTK_HUB *H, unsigned Slot, uint32_t Index)
 {
     MTK_HUB_STATUS R = MtkHubOk;
-    if (!Ready(H)) return MtkHubInvalid;
+    if (!Ready(H) || Slot >= MTK_SENSOR_SLOTS) return MtkHubInvalid;
     H->Io.Lock(H->Io.Context);
-    if (Index >= H->BufferCount || H->Buffer[Index].State != MtkHubBufferClient) R = MtkHubInvalid;
+    if (Index >= H->BufferCount || H->Buffer[Index].State != MtkHubBufferClient ||
+        H->Buffer[Index].OwnerSlot != Slot) R = MtkHubInvalid;
     else H->Buffer[Index].State = MtkHubBufferFree;
     H->Io.Unlock(H->Io.Context);
     return R;

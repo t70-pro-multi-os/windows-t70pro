@@ -409,6 +409,72 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError('accepted an ARM64 driver for a different BAT0')
     except SystemExit as error:
         assert 'HANA67AE' in str(error), error
+    # Setup stages the appropriate camera packages on both firmware revisions.
+    pkg('MtkCameraHub', [r'ACPI\HANA67AB'])
+    pkg('MtkCamera', [r'ACPI\HANA67A9', r'ACPI\HANA67AA'])
+    camera_packages = dict(packages, MtkCameraHub='MtkCameraHub.inf', MtkCamera='MtkCamera.inf')
+    for driver in ('MtkCameraHub', 'MtkCamera', 'MtkI2c'):
+        pe = bytearray(70)
+        pe[:2] = b'MZ'
+        struct.pack_into('<I', pe, 0x3c, 64)
+        pe[64:] = b'PE\0\0\x64\xaa'
+        (src / driver / f'{driver}.sys').write_bytes(pe)
+    i2c_inf = src / 'MtkI2c' / camera_packages['MtkI2c']
+    original_i2c = i2c_inf.read_text(encoding='utf-16')
+    i2c_inf.write_text(original_i2c.replace('HANA6782', 'HANA6789'), encoding='utf-16')
+    old_camera_ids = (paired_ids - {'HANA6782'}) | {'HANA6789', 'HANA67AB', 'HANA67A9', 'HANA67AA'}
+    new_camera_ids = (old_camera_ids - {'HANA67AB'}) | {'HANA67AF', 'HANA67B1'}
+    hub_aml = b'CAMS\x08_HID\x0dHANA67AF\0'
+    aux_aml = b'CAM2\x08_HID\x0dHANA67B1\0'
+    lens_aml = b'\x0c\0\\_SB.I2C8\0\x0e\0\\_SB.I2C8\0'
+    bus_aml = b'I2C2\x08_HID\x0dHANA6789\0'
+    old_features = make_kit.peripheral_features('T70CAM', lens_aml + bus_aml)
+    new_features = make_kit.peripheral_features('T70CAM', hub_aml + aux_aml + lens_aml + bus_aml)
+    assert new_features == old_features | {'rear_aux'}
+    for partial in (hub_aml, aux_aml):
+        try:
+            make_kit.peripheral_features('T70CAM', partial)
+        except SystemExit as error:
+            assert 'must appear together' in str(error), error
+        else:
+            raise AssertionError('accepted a partial auxiliary camera contract')
+
+    def pair_camera(ids, features):
+        return make_kit.paired_driver_report(src, camera_packages, ids, features=features)
+
+    def reject_camera(ids, features, diagnostic):
+        try:
+            pair_camera(ids, features)
+        except SystemExit as error:
+            assert diagnostic in str(error), error
+        else:
+            raise AssertionError(diagnostic)
+
+    assert pair_camera(old_camera_ids, old_features)['driver_bindings']['MtkCameraHub'] == ['HANA67AB']
+    reject_camera(new_camera_ids, new_features, 'MtkCameraHub')
+    hub_inf = src / 'MtkCameraHub' / camera_packages['MtkCameraHub']
+    hub_inf.write_text(hub_inf.read_text(encoding='utf-16') + r'%AuxHub%=Install,ACPI\HANA67AF' + '\n',
+                       encoding='utf-16')
+    reject_camera(new_camera_ids, new_features, 'MtkCamera for HANA67B1')
+    capture_inf = src / 'MtkCamera' / camera_packages['MtkCamera']
+    capture_inf.write_text(capture_inf.read_text(encoding='utf-16') + r'%Aux%=Aux,ACPI\HANA67B1' + '\n',
+                           encoding='utf-16')
+    old_camera = pair_camera(old_camera_ids, old_features)
+    new_camera = pair_camera(new_camera_ids, new_features)
+    assert old_camera['driver_bindings']['MtkCameraHub'] == ['HANA67AB']
+    assert old_camera['driver_bindings']['MtkCamera'] == ['HANA67A9', 'HANA67AA']
+    assert new_camera['driver_bindings']['MtkCameraHub'] == ['HANA67AF']
+    assert new_camera['driver_bindings']['MtkCamera'] == ['HANA67A9', 'HANA67AA', 'HANA67B1']
+    assert {'MtkI2c', 'MtkCameraHub', 'MtkCamera'} <= set(new_camera['windows_target_peripherals'])
+    assert not {'MtkCameraHub', 'MtkCamera'} & set(make_kit.winpe_packages(src, camera_packages))
+    hub_models = hub_inf.read_text(encoding='utf-16')
+    hub_inf.write_text(hub_models.replace(r'%D%=Install,ACPI\HANA67AB', r'%D%=Install,ACPI\HANA67A8'),
+                       encoding='utf-16')
+    reject_camera(new_camera_ids, new_features, 'must also bind HANA67AB')
+    hub_inf.write_text(hub_models + r'%Other%=Install,ACPI\HANA67A8' + '\n', encoding='utf-16')
+    reject_camera(new_camera_ids, new_features, 'IDs absent from boot_b: HANA67A8')
+    i2c_inf.write_text(original_i2c, encoding='utf-16')
+
     radios = (
         ('MtkSpm', 'HANA679A', '0.1.2.2'), ('MtkConn', 'HANA6796', '0.1.9.2'),
         ('MtkBtif', 'HANA6795', '1.0.7.0'), ('MtkWlan', 'HANA67B0', '0.1.0.2'),

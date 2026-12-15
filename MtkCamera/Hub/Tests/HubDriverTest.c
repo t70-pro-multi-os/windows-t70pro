@@ -58,7 +58,9 @@ static WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
 static MTK_CAMERA_HUB_INTERFACE Itf;
 static int ItfAdded, DevInterface;
 static uint8_t Line[HUB_GPIO], Muxed[HUB_FUNCTION];
-static unsigned GpioWrites, GpioOpens, I2cOpens, ClockPins;
+static unsigned GpioWrites, GpioOpens, I2cOpens, ClockPins, SetupGpios;
+static unsigned AcpiCalls, AuxPresence, AuxReadFailures;
+static int AuxSensor, FailPresence;
 static unsigned LensWrites, LensPosition, LensInit, FailLens;
 static unsigned SceneFocus, SceneHigh, SceneLow;
 static int FailFirstWrite;
@@ -282,6 +284,7 @@ NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE D, const GUID *G, PUNICODE_STR
     return STATUS_SUCCESS;
 }
 PDEVICE_OBJECT WdfDeviceWdmGetPhysicalDevice(WDFDEVICE D) { CHECK(D == Dev); return (PDEVICE_OBJECT)&RegistryKey; }
+WDFIOTARGET WdfDeviceGetIoTarget(WDFDEVICE D) { CHECK(D == Dev); return D; }
 NTSTATUS WdfWaitLockCreate(WDF_OBJECT_ATTRIBUTES *A, WDFWAITLOCK *Out)
 {
     CHECK(A && A->ParentObject == Dev);
@@ -416,7 +419,11 @@ NTSTATUS WdfIoTargetOpen(WDFIOTARGET T, WDF_IO_TARGET_OPEN_PARAMS *P)
     if (Id >= 0x100 && Id < 0x100 + HUB_I2C) {
         ULONG ExpectedId = 0x100 + I2cOpens;
         if (ExpectedId == FailOpenId) ++ExpectedId;
-        CHECK(GpioWrites == HUB_GPIO && Id == ExpectedId);
+        unsigned Outputs = SetupGpios;
+        if (FailFirstWrite >= HUB_BASE_GPIO) Outputs = (unsigned)FailFirstWrite;
+        if (FailOpenId >= 0x200 + HUB_BASE_GPIO && FailOpenId < 0x200 + SetupGpios)
+            Outputs = (unsigned)(FailOpenId - 0x200);
+        CHECK(GpioWrites >= Outputs && Id == ExpectedId);
         ++I2cOpens;
         O->TargetKind = TI2c; O->Index = (int)(Id - 0x100);
     } else if (Id >= 0x200 && Id < 0x200 + HUB_GPIO) {
@@ -461,11 +468,32 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET T, WDFREQUEST R, ULONG Co
                                            PULONG_PTR Bytes)
 {
     TOBJ *O = T;
-    CHECK(O->Kind == KTarget && O->Open && !R && Irql == PASSIVE_LEVEL);
+    CHECK(!R && Irql == PASSIVE_LEVEL);
     CHECK(Options && (Options->Flags & WDF_REQUEST_SEND_OPTION_TIMEOUT) && Options->Timeout < 0);
+    if (O == Dev) {
+        const ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER *A = In->BufferType.Buffer;
+        ACPI_EVAL_OUTPUT_BUFFER *Reply = Out->BufferType.Buffer;
+        CHECK(Code == IOCTL_ACPI_EVAL_METHOD && Bytes && !((TOBJ *)Ctx->Control)->Held);
+        CHECK(In->BufferType.Length == sizeof(*A) && Out->BufferType.Length >= sizeof(*Reply));
+        CHECK(A->Signature == ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER_SIGNATURE &&
+              !memcmp(A->MethodName, "C2PR", 4) && A->IntegerArgument <= 1);
+        ++AcpiCalls;
+        if (FailPresence) return STATUS_IO_TIMEOUT;
+        if (A->IntegerArgument) CHECK(Ctx->Prepared && Ctx->InD0 && Ctx->Hub.Present[MTK_CAMERA_SLOT_AUX_REAR]);
+        AuxPresence = A->IntegerArgument;
+        Reply->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+        Reply->Length = sizeof(*Reply);
+        Reply->Count = 1;
+        Reply->Argument[0].Type = ACPI_METHOD_ARGUMENT_INTEGER;
+        Reply->Argument[0].DataLength = sizeof(ULONG);
+        Reply->Argument[0].Argument = AuxPresence;
+        *Bytes = sizeof(*Reply);
+        return STATUS_SUCCESS;
+    }
+    CHECK(O->Kind == KTarget && O->Open);
     if (O->TargetKind == TGpio) {
         CHECK(Code == IOCTL_GPIO_WRITE_PINS && In && Out && In->BufferType.Length == 1 && Out->BufferType.Length == 1);
-        if (GpioWrites < HUB_GPIO) {
+        if (GpioWrites < SetupGpios && !SpmLeased) {
             CHECK((unsigned)O->Index == GpioWrites && GpioOpens == GpioWrites + 1);
             CHECK(*(UCHAR *)In->BufferType.Buffer == 0 && !I2cOpens && !SpmLeased);
             if (O->Index == FailFirstWrite) return STATUS_IO_TIMEOUT;
@@ -500,6 +528,24 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET T, WDFREQUEST R, ULONG Co
                 LensPosition = ((unsigned)W[1] << 8) | W[2];
             }
             *Bytes = Wn;
+            return STATUS_SUCCESS;
+        }
+        if ((unsigned)O->Index >= HUB_LENS_I2C) {
+            CHECK(Line[MtkHubLineAuxAvdd] && Line[MtkHubLineAuxDvdd] && Line[MtkHubLineDovdd] &&
+                  !Line[MtkHubLineAuxPdn] && Muxed[MTK_CAMERA_SLOT_AUX_REAR] && !Line[MtkHubLineRearRst]);
+            if (AuxSensor != O->Index) { ++AuxReadFailures; return STATUS_IO_TIMEOUT; }
+            W = L->Transfers[0].Buffer.Simple.Buffer;
+            Wn = L->Transfers[0].Buffer.Simple.BufferCb;
+            if (L->TransferCount == 2) {
+                SPB_TRANSFER_LIST_ENTRY *E = &L->Transfers[1];
+                CHECK(Wn == 1 && E->Direction == SpbTransferDirectionFromDevice);
+                memset(E->Buffer.Simple.Buffer, Regs[O->Index][W[0]], E->Buffer.Simple.BufferCb);
+                *Bytes = Wn + E->Buffer.Simple.BufferCb;
+            } else {
+                CHECK(Wn == 2);
+                Regs[O->Index][W[0]] = W[1];
+                *Bytes = Wn;
+            }
             return STATUS_SUCCESS;
         }
         if (!(O->Index == 0 && RearSensor && RearPowered())) return STATUS_IO_TIMEOUT;
@@ -709,6 +755,7 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, int Reason, int Mode, BOOLEAN Alert
 static RESLIST Res;
 static void Add(UCHAR Type, ULONGLONG A, ULONG B, UCHAR Class, UCHAR Kind)
 {
+    CHECK(Res.Count < ARRAYSIZE(Res.D));
     CM_PARTIAL_RESOURCE_DESCRIPTOR *D = &Res.D[Res.Count++];
     memset(D, 0, sizeof(*D));
     D->Type = Type;
@@ -721,13 +768,23 @@ static void Resources(unsigned Gpios, int BadBase, int TwoInterrupts)
 {
     unsigned I;
     memset(&Res, 0, sizeof(Res));
+    SetupGpios = Gpios;
     for (I = 0; I < Gpios; I++) Add(CmResourceTypeConnection, 0x200 + I, 0, CM_RESOURCE_CONNECTION_CLASS_GPIO, CM_RESOURCE_CONNECTION_TYPE_GPIO_IO);
     for (I = 0; I < MtkCamRegions; I++)
         Add(CmResourceTypeMemory, MtkCamRegionBase[I] + (BadBase && I == 2 ? 0x1000u : 0u), MtkCamRegionLength[I], 0, 0);
     Add(CmResourceTypeInterrupt, 391, 0, 0, 0);
     if (TwoInterrupts) Add(CmResourceTypeInterrupt, 392, 0, 0, 0);
-    for (I = 0; I < HUB_I2C; I++) Add(CmResourceTypeConnection, 0x100 + I, 0, CM_RESOURCE_CONNECTION_CLASS_SERIAL, CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C);
-    for (I = 0; I < HUB_FUNCTION; I++) Add(CmResourceTypeConnection, 0x300 + I, 0, CM_RESOURCE_CONNECTION_CLASS_FUNCTION_CONFIG, CM_RESOURCE_CONNECTION_TYPE_FUNCTION_CONFIG);
+    for (I = 0; I < HUB_LENS_I2C; I++) Add(CmResourceTypeConnection, 0x100 + I, 0, CM_RESOURCE_CONNECTION_CLASS_SERIAL, CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C);
+    for (I = 0; I < HUB_BASE_FUNCTION; I++) Add(CmResourceTypeConnection, 0x300 + I, 0, CM_RESOURCE_CONNECTION_CLASS_FUNCTION_CONFIG, CM_RESOURCE_CONNECTION_TYPE_FUNCTION_CONFIG);
+}
+
+static void AuxResources(void)
+{
+    Resources(HUB_GPIO, 0, 0);
+    for (unsigned I = HUB_LENS_I2C; I < HUB_I2C; ++I)
+        Add(CmResourceTypeConnection, 0x100 + I, 0, CM_RESOURCE_CONNECTION_CLASS_SERIAL, CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C);
+    Add(CmResourceTypeConnection, 0x300 + MTK_CAMERA_SLOT_AUX_REAR, 0,
+        CM_RESOURCE_CONNECTION_CLASS_FUNCTION_CONFIG, CM_RESOURCE_CONNECTION_TYPE_FUNCTION_CONFIG);
 }
 
 static void Fresh(void)
@@ -739,6 +796,7 @@ static void Fresh(void)
     M.SensorPort = 1; M.SensorHalf = 0;
     memset(Line, 0, sizeof(Line)); memset(Muxed, 0, sizeof(Muxed)); memset(Regs, 0, sizeof(Regs));
     Regs[0][0x300A] = 0x56; Regs[0][0x300B] = 0x0D; Regs[0][0x300C] = 0x42;
+    AuxSensor = -1; FailPresence = 0; AcpiCalls = AuxPresence = AuxReadFailures = 0;
     RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; NoDma = 0; FailOpenId = 0;
     GpioOpens = GpioWrites = I2cOpens = ClockPins = 0;
     LensWrites = LensPosition = LensInit = FailLens = 0;
@@ -767,7 +825,7 @@ static int AllLow(void)
 {
     unsigned I;
     for (I = 0; I < HUB_GPIO; I++) if (Line[I]) return 0;
-    return !Muxed[0] && !Muxed[1];
+    return !Muxed[0] && !Muxed[1] && !Muxed[2];
 }
 
 static void TestHappyPath(void)
@@ -779,17 +837,17 @@ static void TestHappyPath(void)
     NTSTATUS S;
 
     Fresh();
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
     CHECK(Mapped == 0x3F && SpmLeased && SpmRefs == 1 && !SpmEntered && SpmEnters > 0);
-    CHECK(AllLow() && GpioWrites >= HUB_GPIO);
-    CHECK(GpioOpens == HUB_GPIO && I2cOpens == HUB_I2C && ClockPins == (1u << HUB_FUNCTION) - 1u);
+    CHECK(AllLow() && GpioWrites >= HUB_BASE_GPIO);
+    CHECK(GpioOpens == HUB_BASE_GPIO && I2cOpens == HUB_LENS_I2C && ClockPins == (1u << HUB_BASE_FUNCTION) - 1u);
     CHECK(Ctx->BufferCount == HUB_BUFFERS && Ctx->BufferBytes == ((Bytes + 4095u) & ~4095u) && BufferLive == HUB_BUFFERS);
     CHECK(Record()->Reason == MtkCameraHubDiagPrepare && (Record()->Flags & MTK_CAMERA_HUB_DIAG_LEASE));
     CHECK((Record()->StageMask & 0x3FF) == 0x3FF);
     CHECK(Record()->Slots[0].SensorId == OV13B10_SENSOR_ID && (Record()->Slots[0].Probe & 0xFF) == 1);
     CHECK((Record()->Slots[1].Probe & 0xFF) == 0 && Record()->Slots[1].SensorId == 0);
-    CHECK(Record()->MemoryCount == 6 && Record()->I2cCount == HUB_I2C && Record()->GpioCount == 9 && Record()->FunctionCount == 2);
+    CHECK(Record()->MemoryCount == 6 && Record()->I2cCount == HUB_LENS_I2C && Record()->GpioCount == 9 && Record()->FunctionCount == 2);
     CHECK(Record()->InterruptVector == 391 && Record()->BufferCount == HUB_BUFFERS);
     CHECK(!M.Hang && !CamDomainOn());
 
@@ -800,7 +858,8 @@ static void TestHappyPath(void)
     CHECK(Info.Layout == MtkIspRawPacked10 && Info.Order == MtkIspBayerBggr && Info.BlackLevel == 64 && Info.WhiteLevel == 1023);
     CHECK(Info.HasFlash && Info.FlashMaxMs == HUB_FLASH_MAX_MS && Info.FrameInterval100ns > 0 && Info.InitialLines > 0);
     CHECK(Itf.Query(Ctx, MTK_CAMERA_SLOT_FRONT, &Info) == STATUS_NO_SUCH_DEVICE);
-    CHECK(Itf.Query(Ctx, 2, &Info) == STATUS_INVALID_PARAMETER);
+    CHECK(Itf.Query(Ctx, MTK_CAMERA_SLOT_AUX_REAR, &Info) == STATUS_NO_SUCH_DEVICE);
+    CHECK(Itf.Query(Ctx, MTK_CAMERA_SLOTS, &Info) == STATUS_INVALID_PARAMETER);
     CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_FRONT, ReadyCb, &ReadyCalls, &Front) == STATUS_NO_SUCH_DEVICE && !Front);
     CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS && Rear);
     CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Again) == STATUS_DEVICE_BUSY && !Again);
@@ -929,9 +988,9 @@ static void TestHappyPath(void)
 
 static void TestGpioStartupFailures(void)
 {
-    for (unsigned I = 0; I < HUB_GPIO; ++I) {
+    for (unsigned I = 0; I < HUB_BASE_GPIO; ++I) {
         Fresh();
-        Resources(HUB_GPIO, 0, 0);
+        Resources(HUB_BASE_GPIO, 0, 0);
         FailOpenId = 0x200 + I;
         CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_OBJECT_NAME_NOT_FOUND);
         CHECK(GpioOpens == I && GpioWrites == I && !I2cOpens && !ClockPins && !Leaks());
@@ -939,7 +998,7 @@ static void TestGpioStartupFailures(void)
         CHECK(Record()->Events[0].Kind == MtkCameraHubEventTarget && Record()->Events[0].Detail == 16 + I);
 
         Fresh();
-        Resources(HUB_GPIO, 0, 0);
+        Resources(HUB_BASE_GPIO, 0, 0);
         FailFirstWrite = (int)I;
         CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_IO_TIMEOUT);
         CHECK(GpioOpens == I + 1 && GpioWrites == I && !I2cOpens && !ClockPins && !Leaks());
@@ -964,7 +1023,7 @@ static void TestRefocus(void)
 {
     PMTK_CAMERA_CLIENT Rear;
     Fresh();
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
     CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
@@ -1011,7 +1070,7 @@ static void TestLensCompatibility(void)
 {
     PMTK_CAMERA_CLIENT Rear;
     Fresh();
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     /* Optional lens targets cannot prevent streaming. */
     FailOpenId = 0x105;
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
@@ -1029,7 +1088,7 @@ static void TestLensCompatibility(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 
     Fresh();
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     /* Original five-connection firmware still supports imaging. */
     Res.D[Res.Count - 4] = Res.D[Res.Count - 2];
     Res.D[Res.Count - 3] = Res.D[Res.Count - 1];
@@ -1039,7 +1098,7 @@ static void TestLensCompatibility(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 
     Fresh();
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
     CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
@@ -1081,7 +1140,7 @@ static void TestPrepareFailures(void)
 
     /* A memory window at an unknown base. */
     Fresh();
-    Resources(HUB_GPIO, 1, 0);
+    Resources(HUB_BASE_GPIO, 1, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_CONFIGURATION_ERROR);
     CHECK(Record()->Reason == MtkCameraHubDiagPrepareFailed && Record()->FailStatus == (uint32_t)STATUS_DEVICE_CONFIGURATION_ERROR);
     CHECK(!Leaks());
@@ -1091,33 +1150,33 @@ static void TestPrepareFailures(void)
 
     /* One GPIO line missing, and two interrupts. */
     Fresh();
-    Resources(HUB_GPIO - 1, 0, 0);
+    Resources(HUB_BASE_GPIO - 1, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_CONFIGURATION_ERROR && !Leaks());
-    CHECK(Record()->GpioCount == HUB_GPIO - 1);
+    CHECK(Record()->GpioCount == HUB_BASE_GPIO - 1);
     Fresh();
-    Resources(HUB_GPIO, 0, 1);
+    Resources(HUB_BASE_GPIO, 0, 1);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_CONFIGURATION_ERROR && !Leaks());
 
     /* No SPM provider: lines already driven low, everything closed. */
     Fresh();
     NoSpm = 1;
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_DEVICE_NOT_READY);
-    CHECK(Line[0] == 0 && Line[HUB_GPIO - 1] == 0 && !Leaks());
+    CHECK(Line[0] == 0 && Line[HUB_BASE_GPIO - 1] == 0 && !Leaks());
     CHECK(Record()->Reason == MtkCameraHubDiagPrepareFailed && Record()->FailStage == MtkCameraHubStageLease);
     CHECK(Record()->LeaseStatus == (uint32_t)STATUS_DEVICE_NOT_READY);
 
     /* The provider refuses the interface. */
     Fresh();
     SpmQueryFails = 1;
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_NOT_SUPPORTED && !Leaks());
     CHECK(Record()->Events[0].Kind == MtkCameraHubEventLease || Record()->EventCount >= 1);
 
     /* An I2C target that will not open. */
     Fresh();
     FailOpenId = 0x102;
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_OBJECT_NAME_NOT_FOUND && !Leaks());
     CHECK(Record()->EventCount == 1 && Record()->Events[0].Kind == MtkCameraHubEventTarget &&
           Record()->Events[0].Detail == 2);
@@ -1125,7 +1184,7 @@ static void TestPrepareFailures(void)
     /* No sensor answers: the hub still starts; Query reports the slots empty. */
     Fresh();
     RearSensor = 0;
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
     CHECK(Ctx->BufferCount == 0 && BufferLive == 0 && AllLow() && !CamDomainOn());
     CHECK(Itf.Query(Ctx, 0, &Info) == STATUS_NO_SUCH_DEVICE && Itf.Query(Ctx, 1, &Info) == STATUS_NO_SUCH_DEVICE);
@@ -1140,7 +1199,7 @@ static void TestNoFrames(void)
     /* Packets arrive but the DMA never writes: every mux and layout fails. */
     Fresh();
     NoDma = 1;
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
     CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
@@ -1198,7 +1257,7 @@ static int Interleave(int Kind, int At)
     int Slipped;
 
     Fresh();
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
     CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Streamer) == STATUS_SUCCESS);
@@ -1281,7 +1340,7 @@ static void TestFlashPulses(void)
 {
     PMTK_CAMERA_CLIENT Rear = NULL;
     Fresh();
-    Resources(HUB_GPIO, 0, 0);
+    Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
     CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
@@ -1332,10 +1391,77 @@ static void TestFlashPulses(void)
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
 }
 
+static void TestAuxiliary(void)
+{
+    const ULONG Slot = MTK_CAMERA_SLOT_AUX_REAR;
+    MTK_CAMERA_SENSOR_INFO Info;
+    PMTK_CAMERA_CLIENT Aux, Rear;
+    MTK_CAMERA_FRAME Frame;
+
+    Fresh();
+    AuxResources();
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(AcpiCalls == 0 && AuxReadFailures >= 2 && Record()->AuxSlot.SensorId == 0);
+    CHECK(Itf.Query(Ctx, Slot, &Info) == STATUS_NO_SUCH_DEVICE);
+    CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS && !AuxPresence && AcpiCalls == 1);
+    CHECK(Pnp.EvtDeviceD0Exit(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+
+    Fresh();
+    AuxResources();
+    AuxSensor = 7;
+    Regs[7][0xF0] = 0x61; Regs[7][0xF1] = 0x53;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(Record()->AuxSlot.SensorId == 0x6153 && Itf.Query(Ctx, Slot, &Info) == STATUS_NO_SUCH_DEVICE);
+    CHECK(Itf.Open(Ctx, Slot, ReadyCb, &ReadyCalls, &Aux) == STATUS_NO_SUCH_DEVICE && !Aux);
+    CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS && !AuxPresence && AcpiCalls == 1);
+    CHECK(Pnp.EvtDeviceD0Exit(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+
+    Fresh();
+    AuxResources();
+    FailOpenId = 0x200 + MtkHubLineAuxRst;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(Itf.Query(Ctx, MTK_CAMERA_SLOT_REAR, &Info) == STATUS_SUCCESS);
+    CHECK(Itf.Query(Ctx, Slot, &Info) == STATUS_NO_SUCH_DEVICE);
+    CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS && !AuxPresence);
+    CHECK(Pnp.EvtDeviceD0Exit(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
+
+    Fresh();
+    AuxResources();
+    AuxSensor = 8;
+    Regs[8][0xF0] = 0x03; Regs[8][0xF1] = 0x0A;
+    CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
+    CHECK(AllLow() && !AcpiCalls && Record()->AuxSlot.SensorId == 0x030A);
+    CHECK(Itf.Query(Ctx, Slot, &Info) == STATUS_SUCCESS && Info.Width == 640 && Info.Height == 480 &&
+          Info.Bytes == 384000 && !Info.HasFlash);
+    FailPresence = 1;
+    CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS && !AuxPresence && AcpiCalls == 1);
+    CHECK(Pnp.EvtDeviceD0Exit(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS && AcpiCalls == 1);
+    FailPresence = 0;
+    CHECK(Pnp.EvtDeviceD0Entry(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS && AuxPresence && AcpiCalls == 2);
+    CHECK(Itf.Open(Ctx, Slot, ReadyCb, &ReadyCalls, &Aux) == STATUS_SUCCESS);
+    CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
+    M.SensorPort = 2; M.SensorHalf = 1; M.SensorWc = 800;
+    CHECK(Itf.Start(Aux) == STATUS_SUCCESS);
+    CHECK(!LensWrites && Itf.SetFlash(Aux, TRUE, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(SimulateFrame() && Itf.AcquireFrame(Aux, &Frame) == STATUS_SUCCESS && Frame.Bytes == 384000);
+    Itf.ReleaseFrame(Rear, Frame.Index);
+    Itf.Close(Rear);
+    CHECK(MtkCamHubHeld(&Ctx->Hub) == 1 && Frame.Data[0] == 0x3C);
+    CHECK(Itf.Stop(Aux) == STATUS_SUCCESS && MtkCamHubHeld(&Ctx->Hub) == 1);
+    Itf.ReleaseFrame(Aux, Frame.Index);
+    Itf.Close(Aux);
+    CHECK(Pnp.EvtDeviceD0Exit(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS && AuxPresence && AcpiCalls == 2);
+    CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !AuxPresence && AcpiCalls == 3 && !Leaks());
+}
+
 int main(void)
 {
     (void)Io;
     TestHappyPath();
+    TestAuxiliary();
     TestGpioStartupFailures();
     TestRefocus();
     TestLensCompatibility();

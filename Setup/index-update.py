@@ -53,9 +53,12 @@ def build_index(root):
         if name in BINDINGS:
             device, minimum = BINDINGS[name]
             content = re.sub(r";[^\n]*", "", text)
-            ids = re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content)
-            match = re.search(r"(?im)^[ \t]*%[^%\n]+%[ \t]*=[ \t]*Install[ \t]*,[ \t]*ACPI\\([A-Z0-9]+)[ \t]*$", content)
-            if not match or [x.upper() for x in ids] != [device]:
+            ids = sorted(x.upper() for x in re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content))
+            model_ids = re.findall(
+                r"(?im)^[ \t]*%[^%\n]+%[ \t]*=[ \t]*Install[ \t]*,[ \t]*ACPI\\([A-Z0-9]+)[ \t]*$",
+                content)
+            allowed_ids = ([device], ["HANA67AB", "HANA67AF"]) if name == "mtkcamerahub.inf" else ([device],)
+            if ids not in allowed_ids or sorted(x.upper() for x in model_ids) != ids:
                 raise ValueError(f"Incompatible hardware ID for {inf.name}")
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", content)
             if not version or tuple(map(int, version[1].split("."))) < minimum:

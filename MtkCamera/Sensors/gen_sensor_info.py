@@ -6,14 +6,15 @@ gen_sensor_tables.py derives from the stock imgsensor driver sources.
 
 Usage: gen_sensor_info.py [DIR]   DIR holds sensors.json and
 power_sequences.json (default: this script's directory); prints the header.
-No value is typed in here.
+An unqualified packet format is emitted as zero.
 """
 import json
 import sys
 from pathlib import Path
 
 HERE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent
-SENSORS = ("ov13b10main_mipi_raw", "ov13855_mipi_raw", "ov8856_mipi_raw", "ov08d10_mipi_raw")
+SENSORS = ("ov13b10main_mipi_raw", "ov13855_mipi_raw", "ov8856_mipi_raw", "ov08d10_mipi_raw",
+           "gc6153_mipi_raw", "gc030a_mipi_raw")
 MODES = ("Preview", "Capture")
 PINS = {"SensorMCLK": "MCLK", "PDN": "PDN", "RST": "RST", "DOVDD": "DOVDD",
         "AVDD": "AVDD", "DVDD": "DVDD", "AFVDD": "AFVDD"}
@@ -39,7 +40,10 @@ def main():
         out.append(f"#define {p}_ADDRESS_COUNT {len(s['i2c']['addresses_7bit'])}u")
         out.append(f"#define {p}_LANES {s['mipi_lane_num']['lanes']}u")
         out.append(f"#define {p}_BAYER {BAYER[s['output_format']['bayer_order']]}u  /* {s['output_format']['bayer_order']} */")
-        out.append(f"#define {p}_RAW_BITS {s['raw_bits']}u")
+        # GC6153 declares QVGA, but the init table programs a 1600x1200
+        # window and supplies no qualified CSI packet format for this part.
+        raw_bits = 0 if name == "gc6153_mipi_raw" else s["raw_bits"]
+        out.append(f"#define {p}_RAW_BITS {raw_bits}u")
         out.append(f"#define {p}_MCLK_MHZ {s['mclk_mhz']}u")
         out.append(f"#define {p}_MARGIN {limits['margin']}u")
         out.append(f"#define {p}_MIN_SHUTTER {limits['min_shutter']}u")

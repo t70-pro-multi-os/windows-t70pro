@@ -25,7 +25,11 @@ import wdk  # noqa: E402
 INF = CAPTURE / "MtkCamera.inf"
 DRIVER_SOURCES = [CAPTURE / "Driver.c", CAPTURE / "Filter.c", CAPTURE / "CaptureCore.c", wdk.CAMERA / "CameraIsp.c"]
 TEST_SOURCES = [CAPTURE / "CaptureCoreTest.c", CAPTURE / "CaptureCore.c", wdk.CAMERA / "CameraIsp.c"]
-HARDWARE_IDS = {"Rear": r"ACPI\HANA67A9", "Front": r"ACPI\HANA67AA"}
+HARDWARE_IDS = {
+    "Rear": r"ACPI\HANA67A9",
+    "Front": r"ACPI\HANA67AA",
+    "AuxRear": r"ACPI\HANA67B1",
+}
 CATEGORIES = {
     "KSCATEGORY_CAPTURE": "{65E8773D-8F56-11D0-A3B9-00A0C9223196}",
     "KSCATEGORY_VIDEO": "{6994AD05-93EF-11D0-A3CC-00A0C9223196}",
@@ -43,7 +47,7 @@ REQUIRED_IMPORTS = (
 
 
 def check_inf():
-    """The INF must install both slots as cameras with the KS proxy."""
+    """The INF must install all three slots as cameras with the KS proxy."""
     text = INF.read_text()
     inf = configparser.ConfigParser(allow_no_value=True, interpolation=None, strict=False)
     inf.optionxform = str
@@ -53,7 +57,7 @@ def check_inf():
     strings = {key: value.strip('"') for key, value in inf["Strings"].items()}
     ok = (version["Class"] == "Camera"
           and version["ClassGuid"].lower() == "{ca3e7ab9-b4c3-4ae6-8251-579ef933890f}"
-          and version["DriverVer"] == "12/12/2026,0.1.0.0"
+          and version["DriverVer"] == "12/12/2026,0.1.0.1"
           and version["CatalogFile"] == "MtkCamera.cat"
           and set(inf["SourceDisksFiles"]) == {"MtkCamera.sys"}
           and inf["DestinationDirs"]["DriverCopy"] == "13"

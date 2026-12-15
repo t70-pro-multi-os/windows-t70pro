@@ -1,8 +1,7 @@
 # MT6789 cameras for Windows
 
-The rear and front cameras and the rear flash LED, without the vendor HAL
-or the MediaTek ISP: the sensors stream RAW10 over MIPI CSI-2, SENINF and a
-CAMSV engine write the raw frames into memory, and a software ISP turns
+The rear, front and GC030A auxiliary sensors stream RAW10 over MIPI CSI-2.
+SENINF and CAMSV write the raw frames into memory, and a software ISP turns
 them into NV12 or YUY2 for the Windows camera stack.
 
 ## Hardware (stock device tree, imgsensor sources and vendor HAL)
@@ -11,19 +10,25 @@ them into NV12 or YUY2 for the Windows camera stack.
 |---|---|---|---|---|
 | rear (`cam0`) | OV13B10 (`0x36`, `0x10`), OV13855 (`0x10`, `0x36`) | bus at `0x11eb2000` | 4 lanes | MCLK on GPIO128, CAMTG3 |
 | front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | 2 lanes | MCLK on GPIO126, CAMTG1 |
+| rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | one lane | GPIO129, CAMTG4 |
 
-The auxiliary slot in the stock tree uses I2C2 at `0x11eb0000`. MtkI2c
-0.1.4.3 supports its controller and GPIO134/135. The DT lists GC6153
-and GC030A candidates. Sensor population and CSI routing remain unverified,
-so CAMS leaves the slot unpowered and exposes only the two endpoints above.
+MtkCameraHub 0.1.3.0 binds the expanded CAMS resources under `ACPI\HANA67AF` and
+supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
+registers, powers the sensor down again, and publishes `ACPI\HANA67B1` by
+calling `C2PR` after a supported sensor and its frame buffers are ready.
+The shipping GC6153-labeled initialization programs a 1600×1200 window and
+leaves the MIPI data type and word count unspecified. The hub records the
+GC6153 chip ID in diagnostics. A verified GC6153 streaming mode is still needed.
 
-The supplies (AVDD, DVDD, DOVDD, AFVDD) are GPIO-switched and shared by
-both slots; each slot has its own PDN and RST. The power, identification,
-init, mode and stream sequences come from the stock imgsensor driver
-sources: `Sensors/gen_sensor_tables.py` writes `sensors.json`,
+The primary cameras share AVDD, DVDD, DOVDD and AFVDD. The auxiliary camera
+uses GPIO150 AVDD, GPIO151 DVDD and the common GPIO159 DOVDD. Each slot has
+its own PDN and RST. The hub holds inactive sensors in power-down.
+
+The power, identification, init, mode and stream sequences come from the
+stock imgsensor sources. `Sensors/gen_sensor_tables.py` writes `sensors.json`,
 `power_sequences.json` and `MtkSensorTables.c`, and `gen_sensor_info.py`
 writes `SensorInfo.h`. The D65 colour matrix and white balance gain of each
-sensor come from the stock 3A tuning libraries (`vendor/lib64/tuning`);
+streaming sensor come from the stock 3A tuning libraries in `vendor/lib64/mt6789`.
 `Sensors/gen_tuning.py` prints them and with `--check` compares them with
 `CameraSensor.c`. The flash is the CP2155 that stock
 `flashlights-cp2155.ko` drives with one enable line, GPIO154; the LM3643
@@ -64,17 +69,17 @@ MFT. The MIPI camera model (separate sensor and ISP drivers joined by the
 platform's ISP framework) needs the vendor ISP stack, which Windows does not
 have here, so processing happens in the capture driver.
 
-`MtkCameraHub.sys` (`Hub/`, KMDF, `ACPI\HANA67AB`, device `CAMS`) owns all
+`MtkCameraHub.sys` (`Hub/`, KMDF, device `CAMS`) owns all
 camera hardware. It maps camsys, larb13, SENINF, the cam sub-common, the
 CSI PHY and CAMSV2..4, holds the SPM0 CAM power lease
 (`Windows/MtkSpm/CamPowerInterface.h`), opens the sensor I2C targets, the
-slot GPIO lines and the MCLK pin-mux connections, probes both slots and
+slot GPIO lines and the MCLK pin-mux connections, probes the fitted slots and
 keeps a ring of raw buffers. It publishes `GUID_DEVINTERFACE_MTK_CAMERA_HUB`
 and serves `GUID_MTK_CAMERA_HUB_INTERFACE_V1` (`CameraHub.h`). One slot
 streams at a time.
 
-`MtkCamera.sys` (`Capture/`, AVStream, `ACPI\HANA67A9` rear and
-`ACPI\HANA67AA` front) is the camera the Windows Camera app sees. It opens
+`MtkCamera.sys` (`Capture/`, AVStream) exposes the rear, front and auxiliary
+endpoints to Windows Camera. It opens
 its slot on the hub, converts each raw frame with the ISP core, runs auto
 exposure and auto white balance, and drives the rear flash as torch and as
 photo flash. The panel and rotation of each camera come from its ACPI
@@ -114,10 +119,12 @@ The hub writes REG_BINARY `MtkCameraHubDiag` under the CAMS device's
 Device Parameters key, flushed before each start stage is entered, so a
 hang leaves the stage it hung in:
 
-    reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67AB\0\Device Parameters" /v MtkCameraHubDiag > camera.txt
+    reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67AF\0\Device Parameters" /v MtkCameraHubDiag > camera.txt
     Platforms/Teclast/t70proPkg/Tools/decode-camera-diag.py camera.txt
 
-## Confirmed only on the device
+The decoder accepts the original two-slot records from HANA67AB as well.
+
+## Physical checks
 
 - which sensor each slot carries, and the front CSI half;
 - the camera mux feeding CAMSV2 and the IMGO layout (found by the first
@@ -128,7 +135,6 @@ hang leaves the stage it hung in:
 
 ## Not done
 
-User-selectable focus controls, the third `cam2` slot of the stock device
-tree (GC6153 and GC030A candidates, absent from the stock HAL metadata),
-OTP calibration, lens shading, full-resolution still modes, and the
-MediaTek hardware ISP and JPEG paths.
+GC6153 stream format, auxiliary module population and rotation, user-selectable
+focus controls, OTP calibration, lens shading, full-resolution still modes,
+and the MediaTek hardware ISP and JPEG paths require further work.

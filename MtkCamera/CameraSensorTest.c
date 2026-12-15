@@ -14,19 +14,20 @@ typedef struct { int Kind; unsigned A, B; } EVENT; /* 0 pin(A,B) 1 write(addr,re
 static struct {
     const MTK_SENSOR_DESC *Fitted; uint8_t Address;   /* the emulated chip */
     uint8_t Regs[0x10000];
-    uint8_t Page;                 /* OV08D10 0xfd */
+    uint8_t Page;                 /* OV08D10 0xfd, GalaxyCore 0xfe */
     int Pins[MtkSensorPins];
-    unsigned Transfers, FailAt, FailPinAt, PinCalls;
+    unsigned Transfers, FailAt, FailPinAt, PinCalls, Reads40, Reads21;
+    int FailIdLow;
     EVENT Log[20000]; unsigned Count;
     uint64_t DelayUs;
-    int NackWhileUnpowered;
 } E;
 
 static void Log(int K, unsigned A, unsigned B) { if (E.Count < 20000) E.Log[E.Count++] = (EVENT){K, A, B}; }
 static int ChipPowered(void)
 {
+    int Aux = E.Fitted->Slot == MTK_SENSOR_SLOT_AUX_REAR;
     return E.Pins[MtkSensorPinMclk] && E.Pins[MtkSensorPinDovdd] && E.Pins[MtkSensorPinAvdd] &&
-        E.Pins[MtkSensorPinDvdd] && E.Pins[MtkSensorPinPdn] && E.Pins[MtkSensorPinRst];
+        E.Pins[MtkSensorPinDvdd] && E.Pins[MtkSensorPinPdn] == !Aux && E.Pins[MtkSensorPinRst] == !Aux;
 }
 static unsigned Key(const uint8_t *W, unsigned N, unsigned *Len)
 {
@@ -40,17 +41,24 @@ static int Transfer(void *C, uint8_t Address, const uint8_t *W, uint32_t Wn, uin
     unsigned L, Reg;
     (void)C;
     E.Transfers++;
+    if (Rn && Address == 0x40) E.Reads40++;
+    if (Rn && Address == 0x21) E.Reads21++;
     if (E.FailAt && E.Transfers == E.FailAt) return 1;
     if (!E.Fitted || Address != E.Address || !ChipPowered()) return 1;
     Reg = Key(W, Wn, &L);
     if (Rn) {
         CHECK(Wn == L && Rn == 1);
+        if (E.FailIdLow && Reg == 0xF1) return 1;
         R[0] = E.Regs[Reg];
         Log(2, Address, Reg | ((unsigned)R[0] << 16));
         return 0;
     }
     CHECK(Wn == L + 1);
-    if (E.Fitted->RegisterBytes == 1 && W[0] == 0xFD) { E.Page = W[1]; Reg = 0xFD; }
+    if ((E.Fitted->IdKind == MtkSensorIdPaged16 && W[0] == 0xFD) ||
+        (E.Fitted->IdKind == MtkSensorIdGalaxyCore16 && W[0] == 0xFE)) {
+        E.Page = W[0] == 0xFE ? W[1] & 7u : W[1];
+        Reg = W[0];
+    }
     E.Regs[Reg] = W[L];
     Log(1, Address, Reg | ((unsigned)W[L] << 16));
     return 0;
@@ -60,6 +68,8 @@ static int SetPin(void *C, MTK_SENSOR_PIN Pin, int High)
     (void)C; CHECK(Pin < MtkSensorPins);
     if (E.FailPinAt && ++E.PinCalls == E.FailPinAt) return 1;
     E.Pins[Pin] = High;
+    if (Pin == MtkSensorPinMclk && !High && E.Fitted && E.Fitted->IdKind == MtkSensorIdGalaxyCore16)
+        E.Page = 0;
     Log(0, Pin, (unsigned)High);
     return 0;
 }
@@ -73,6 +83,7 @@ static void Fit(const MTK_SENSOR_DESC *D, uint8_t Address)
     if (!D) return;
     if (D->IdKind == MtkSensorIdOmni24) { E.Regs[0x300A] = (uint8_t)(D->Id >> 16); E.Regs[0x300B] = (uint8_t)(D->Id >> 8); E.Regs[0x300C] = (uint8_t)D->Id; }
     else if (D->IdKind == MtkSensorIdOmni16) { E.Regs[0x300B] = (uint8_t)(D->Id >> 8); E.Regs[0x300C] = (uint8_t)D->Id; }
+    else if (D->IdKind == MtkSensorIdGalaxyCore16) { E.Regs[0xF0] = (uint8_t)(D->Id >> 8); E.Regs[0xF1] = (uint8_t)D->Id; }
     else { E.Regs[0x0000] = (uint8_t)(D->Id >> 8); E.Regs[0x0001] = (uint8_t)D->Id; E.Page = 0x55; }
 }
 static int AllLow(void) { for (int I = 0; I < MtkSensorPins; I++) if (E.Pins[I]) return 0; return 1; }
@@ -94,7 +105,7 @@ static void TestDescriptors(void)
 {
     const MTK_SENSOR_DESC *R0 = MtkSensorCandidate(0, 0), *R1 = MtkSensorCandidate(0, 1);
     const MTK_SENSOR_DESC *F0 = MtkSensorCandidate(1, 0), *F1 = MtkSensorCandidate(1, 1);
-    CHECK(R0 && R1 && F0 && F1 && !MtkSensorCandidate(0, 2) && !MtkSensorCandidate(2, 0));
+    CHECK(R0 && R1 && F0 && F1 && !MtkSensorCandidate(0, 2) && !MtkSensorCandidate(MTK_SENSOR_SLOTS, 0));
     CHECK(!strcmp(R0->Name, "ov13b10") && !strcmp(R1->Name, "ov13855") && !strcmp(F0->Name, "ov8856") && !strcmp(F1->Name, "ov08d10"));
     CHECK(R0->Id == 0x560D42 && R1->Id == 0xD855 && F0->Id == 0x885A && F1->Id == 0x5608);
     CHECK(R0->Addresses[0] == 0x36 && R0->Addresses[1] == 0x10 && R1->Addresses[0] == 0x10 && F0->Addresses[0] == 0x21);
@@ -163,7 +174,7 @@ static void TestProbe(void)
     Fit(0, 0); E.FailPinAt = 3;
     CHECK(MtkSensorProbe(&S, &Io, 0) == MtkSensorIoError && AllLow());
     CHECK(MtkSensorProbe(0, &Io, 0) == MtkSensorInvalid && MtkSensorProbe(&S, 0, 0) == MtkSensorInvalid);
-    CHECK(MtkSensorProbe(&S, &Io, 2) == MtkSensorInvalid);
+    CHECK(MtkSensorProbe(&S, &Io, MTK_SENSOR_SLOTS) == MtkSensorInvalid);
 }
 
 static unsigned TableWrites(const MTK_SENSOR_TABLE *T)
@@ -312,6 +323,132 @@ static void TestExposure(void)
     CHECK(MtkSensorClose(&S) == MtkSensorIoError && !S.Powered && AllLow());
 }
 
+static void TestAuxProbe(void)
+{
+    const MTK_SENSOR_DESC *QVGA = MtkSensorCandidate(MTK_SENSOR_SLOT_AUX_REAR, 0);
+    const MTK_SENSOR_DESC *VGA = MtkSensorCandidate(MTK_SENSOR_SLOT_AUX_REAR, 1);
+    MTK_SENSOR S;
+
+    CHECK(MTK_SENSOR_SLOTS == 3 && MTK_SENSOR_SLOT_AUX_REAR == 2);
+    CHECK(QVGA && VGA && !strcmp(QVGA->Name, "gc6153") && !strcmp(VGA->Name, "gc030a"));
+    CHECK(QVGA->Id == 0x6153 && QVGA->Addresses[0] == 0x40 && QVGA->AddressCount == 1);
+    CHECK(VGA->Id == 0x030A && VGA->Addresses[0] == 0x21 && VGA->AddressCount == 1);
+    CHECK(!QVGA->CsiDataType && !QVGA->Width && !QVGA->Height && !QVGA->LaneMbps);
+    CHECK(VGA->CsiDataType == 0x2b && VGA->Width == 640 && VGA->Height == 480 &&
+          VGA->Lanes == 1 && VGA->LaneMbps == 144 && VGA->Bayer == MtkIspBayerBggr);
+
+    Fit(QVGA, 0x40);
+    CHECK(MtkSensorProbe(&S, &Io, MTK_SENSOR_SLOT_AUX_REAR) == MtkSensorOk &&
+          S.Desc == QVGA && S.ProbedIds[0] == 0x6153 && E.Reads40 == 2 && !E.Reads21 && AllLow());
+    CheckPowerOn(QVGA, 0);
+    CHECK(E.Transfers == 2);
+    unsigned Before = E.Count;
+    CHECK(MtkSensorOpen(&S) == MtkSensorUnsupported && S.FailedStep == MtkSensorStepMode &&
+          E.Count == Before && AllLow());
+    CHECK(MtkSensorStream(&S, 1) == MtkSensorState && MtkSensorFrameInterval(QVGA) == 0);
+
+    Fit(QVGA, 0x40);
+    E.Regs[0xF1] = 0x52;
+    CHECK(MtkSensorProbe(&S, &Io, MTK_SENSOR_SLOT_AUX_REAR) == MtkSensorNotFound &&
+          !S.Desc && S.ProbedIds[0] == 0x6152 && S.ProbedIds[1] == 0xFFFFFFFFu && AllLow());
+    CHECK(E.Reads40 == 4 && E.Reads21 == 2 && E.Transfers == 6);
+
+    Fit(QVGA, 0x40);
+    E.FailIdLow = 1;
+    CHECK(MtkSensorProbe(&S, &Io, MTK_SENSOR_SLOT_AUX_REAR) == MtkSensorNotFound &&
+          !S.Desc && S.ProbedIds[0] == 0xFFFFFFFFu && E.Reads40 == 4 && AllLow());
+
+    Fit(VGA, 0x21);
+    CHECK(MtkSensorProbe(&S, &Io, MTK_SENSOR_SLOT_AUX_REAR) == MtkSensorOk &&
+          S.Desc == VGA && S.ProbedIds[0] == 0xFFFFFFFFu && S.ProbedIds[1] == 0x030A &&
+          E.Reads40 == 2 && E.Reads21 == 2 && AllLow());
+    unsigned SlotStart = 0, ClockOns = 0;
+    for (; SlotStart < E.Count; ++SlotStart) {
+        if (E.Log[SlotStart].Kind == 0 && E.Log[SlotStart].A == MtkSensorPinMclk &&
+            E.Log[SlotStart].B && ++ClockOns == 2) break;
+    }
+    CHECK(ClockOns == 2);
+    CheckPowerOn(VGA, SlotStart);
+
+    /* A failed shared-rail enable cannot enter the candidate ID path. */
+    Fit(QVGA, 0x40);
+    E.FailPinAt = 3;
+    CHECK(MtkSensorProbe(&S, &Io, MTK_SENSOR_SLOT_AUX_REAR) == MtkSensorIoError &&
+          !S.Desc && !E.Reads40 && E.Reads21 == 2 && AllLow());
+    Fit(0, 0);
+    E.FailPinAt = QVGA->PowerSteps + 1u;
+    CHECK(MtkSensorProbe(&S, &Io, MTK_SENSOR_SLOT_AUX_REAR) == MtkSensorIoError &&
+          !S.Desc && E.Reads40 == 2 && !E.Reads21);
+}
+
+static void TestAuxVga(void)
+{
+    const MTK_SENSOR_DESC *D = MtkSensorCandidate(MTK_SENSOR_SLOT_AUX_REAR, 1);
+    MTK_SENSOR S;
+    MTK_ISP_AE_LIMITS Limits;
+
+    Fit(D, 0x21);
+    CHECK(MtkSensorAttach(&S, &Io, D, 0x21) == MtkSensorOk);
+    CHECK(MtkSensorOpen(&S) == MtkSensorOk && !S.Streaming && E.Reads21 == 2);
+    CheckPowerOn(D, 0);
+    CHECK(Reg(0x0310) == 0 && Reg(0x0311) == 0x2B &&
+          (Reg(0x0312) | (Reg(0x0313) << 8)) == D->Width * 10u / 8u);
+    CHECK((Reg(0x95) << 8 | Reg(0x96)) == D->Height &&
+          (Reg(0x97) << 8 | Reg(0x98)) == D->Width);
+    CHECK(E.DelayUs == 130000u && E.Transfers == 2 + TableWrites(D->Init) + TableWrites(D->StreamOff));
+    for (unsigned I = 0; I < E.Count; ++I)
+        CHECK(E.Log[I].Kind != 1 || E.Log[I].B != 0x900310u);
+    CHECK(MtkSensorStream(&S, 1) == MtkSensorOk && S.Streaming && Reg(0x0310) == 0x90 && E.Page == 0);
+
+    /* Shutter low then high, and the stock five-step analog gain encoding. */
+    static const unsigned Gain[] = {64, 90, 91, 125, 126, 177, 178, 241, 242, 4096};
+    static const unsigned Step[] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4};
+    static const unsigned PreGain[] = {64, 90, 64, 87, 64, 89, 64, 86, 64, 1083};
+    for (unsigned I = 0; I < sizeof(Gain) / sizeof(Gain[0]); ++I) {
+        unsigned From = E.Count;
+        CHECK(MtkSensorSetExposure(&S, 301, Gain[I] * 16u) == MtkSensorOk);
+        CHECK(S.FrameLength == 506 && S.Lines == 301 && S.Gain == Gain[I]);
+        CHECK(E.Count == From + 6 && E.Log[From + 1].B == 0x2D0004u && E.Log[From + 2].B == 0x010003u);
+        CHECK(Reg(0xB6) == Step[I] && Reg(0xB1) == (PreGain[I] >> 6) &&
+              Reg(0xB2) == ((PreGain[I] << 2) & 0xFC));
+    }
+    CHECK(MtkSensorSetExposure(&S, 0, 0) == MtkSensorOk && S.Lines == 6 && S.Gain == 64);
+    CHECK(MtkSensorSetExposure(&S, UINT32_MAX, UINT32_MAX) == MtkSensorOk &&
+          S.Lines == 490 && S.Gain == 4096 && S.FrameLength == 506);
+    CHECK(Reg(0x07) == 0 && Reg(0x08) == 6 && Reg(0x03) == 1 && Reg(0x04) == 0xEA);
+    MtkSensorAeLimits(D, &Limits);
+    CHECK(Limits.MinLines == 6 && Limits.MaxLines == 490 && Limits.MaxLinesSlow == 490);
+    CHECK(MtkSensorStream(&S, 0) == MtkSensorOk && !S.Streaming && !Reg(0x0310) && E.Page == 0);
+    CHECK(MtkSensorClose(&S) == MtkSensorOk && AllLow());
+
+    Fit(D, 0x21);
+    CHECK(MtkSensorAttach(&S, &Io, D, 0x21) == MtkSensorOk);
+    E.Regs[0xF0] = 0x04;
+    CHECK(MtkSensorOpen(&S) == MtkSensorNotFound && !S.Opened && S.FailedStep == MtkSensorStepIdentify &&
+          E.Transfers == 4 && AllLow());
+    E.Regs[0xF0] = 0x03;
+    E.FailIdLow = 1;
+    CHECK(MtkSensorOpen(&S) == MtkSensorIoError && !S.Opened && S.FailedStep == MtkSensorStepIdentify &&
+          E.Transfers == 8 && AllLow());
+
+    Fit(D, 0x21);
+    CHECK(MtkSensorAttach(&S, &Io, D, 0x21) == MtkSensorOk);
+    E.FailPinAt = 5;
+    CHECK(MtkSensorOpen(&S) == MtkSensorIoError && S.FailedStep == MtkSensorStepPowerOn &&
+          S.FailedRegister == (0x100u | MtkSensorPinAvdd) && !E.Transfers && AllLow());
+
+    Fit(D, 0x21);
+    CHECK(MtkSensorAttach(&S, &Io, D, 0x21) == MtkSensorOk);
+    E.FailAt = 3;
+    CHECK(MtkSensorOpen(&S) == MtkSensorIoError && S.FailedStep == MtkSensorStepInit &&
+          !S.Opened && AllLow());
+    E.FailAt = 0;
+    CHECK(MtkSensorOpen(&S) == MtkSensorOk);
+    E.FailAt = E.Transfers + 2;
+    CHECK(MtkSensorStream(&S, 1) == MtkSensorIoError && !S.Streaming);
+    CHECK(MtkSensorClose(&S) == MtkSensorOk && AllLow());
+}
+
 static void TestLimits(void)
 {
     for (unsigned Slot = 0; Slot < 2; Slot++) for (unsigned C = 0; C < 2; C++) {
@@ -328,6 +465,7 @@ static void TestLimits(void)
 int main(void)
 {
     TestDescriptors(); TestProbe(); TestOpen(); TestExposure(); TestLimits();
+    TestAuxProbe(); TestAuxVga();
     printf("camera sensors: %u checks passed\n", Checks);
     return 0;
 }

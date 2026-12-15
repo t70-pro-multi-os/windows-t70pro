@@ -450,10 +450,16 @@ static void TestSizes(void)
     ExpectSize(&Sizes[2], 1280, 720, 1632, 918, 1632, 1224);
     ExpectSize(&Sizes[3], 640, 480, 1632, 1224, 1632, 1224);
     ExpectSize(&Sizes[4], 640, 360, 1632, 918, 1632, 1224);
-    /* A VGA raw: the full size duplicates 640x480 and appears once. */
+    /* GC030A: the hub supplies VGA in CAMSV's packed RAW10 layout. */
     S = MakeSensor(640, 480, 0, 0);
+    S.Layout = MtkIspRawPacked10;
+    CHECK(S.Stride == 800 && S.Bytes == 384000);
     CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 2);
-    CHECK(Sizes[0].Width == 640 && Sizes[0].Height == 480 && Sizes[1].Height == 360);
+    ExpectSize(&Sizes[0], 640, 480, 640, 480, 640, 480);
+    ExpectSize(&Sizes[1], 640, 360, 640, 360, 640, 480);
+    /* A physical ID without a usable streaming mode has no output sizes. */
+    S.Width = S.Height = S.Stride = S.Bytes = 0;
+    CHECK(MtkCaptureSizes(&S, Sizes, MTK_CAPTURE_MAX_SIZES) == 0);
     /* Capacity is honoured. */
     S = MakeSensor(2104, 1560, 1, 600);
     CHECK(MtkCaptureSizes(&S, Sizes, 2) == 2);

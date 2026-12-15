@@ -4,13 +4,14 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/15/2026,0.1.2.0
+DriverVer=12/16/2026,0.1.3.0
 CatalogFile=MtkCameraHub.cat
 PnpLockdown=1
 [Manufacturer]
 %Provider%=Models,NTarm64.10.0...26100
 [Models.NTarm64.10.0...26100]
 %Description%=Install,ACPI\HANA67AB
+%Aux.Description%=Install,ACPI\HANA67AF
 [DestinationDirs]
 DriverCopy=13
 [SourceDisksNames]
@@ -36,4 +37,5 @@ KmdfLibraryVersion=1.33
 [Strings]
 Provider="MT6789 Port Project"
 Description="MediaTek MT6789 camera subsystem"
+Aux.Description="MediaTek MT6789 camera subsystem with auxiliary camera"
 Disk="MT6789 ARM64 camera subsystem"

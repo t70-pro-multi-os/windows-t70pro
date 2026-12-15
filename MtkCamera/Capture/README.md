@@ -1,13 +1,10 @@
 # MtkCamera.sys: camera capture driver
 
-`MtkCamera.sys` is the AVStream capture driver for the two camera slots,
-`ACPI\HANA67A9` (CAM0, rear) and `ACPI\HANA67AA` (CAM1, front). Each slot is
-its own device with its own filter, so Windows reads each camera's own
-`_PLD` for panel and rotation. The driver owns no hardware: it is a client
-of the camera hub (`MtkCameraHub.sys` on `ACPI\HANA67AB`, see
-`../CameraHub.h`), which hands out raw MIPI10 frames and owns the sensors,
-the SoC capture path and the flash LED. All image processing happens here,
-in software, through the ISP core in `../CameraIsp.c`.
+`MtkCamera.sys` is the AVStream capture driver for `ACPI\HANA67A9` (CAM0,
+rear), `ACPI\HANA67AA` (CAM1, front), and `ACPI\HANA67B1` (CAM2, rear
+auxiliary). Windows reads each endpoint's `_PLD` for panel and rotation.
+The camera hub provides RAW10 frames and owns the sensors, capture path and
+flash. `../CameraIsp.c` processes those frames in software.
 
 | File | Role |
 | --- | --- |
@@ -16,7 +13,7 @@ in software, through the ISP core in `../CameraIsp.c`.
 | `Capture.h` | Private declarations shared by the KS glue. |
 | `Driver.c` | Device: hub discovery and attach, PnP notifications, frame worker thread, hub side of the core's ops. |
 | `Filter.c` | KS objects: descriptors, format parsing and intersection, properties, pin queues. |
-| `MtkCamera.inf` | Camera-class package for both hardware IDs. |
+| `MtkCamera.inf` | Camera-class package for the three hardware IDs. |
 | `build.py` | Host test, kernel compile and link, image and INF checks, package output. |
 
 ## Build
@@ -42,7 +39,8 @@ Formats come from the slot's streaming mode as the hub reports it
 first successful hub query. Sizes, in order:
 
 * the largest centred 4:3 window, a multiple of 8 wide, read 1:1 (2080x1560
-  from a 2104x1560 mode, 1632x1224 from 1632x1224);
+  from a 2104x1560 mode, 1632x1224 from 1632x1224, and 640x480 from the
+  GC030A mode);
 * 1920x1080 when the centred 16:9 window holds it (rear only);
 * 1280x960, 1280x720, 640x480, 640x360 scaled down from the centred 4:3 or
   16:9 window.

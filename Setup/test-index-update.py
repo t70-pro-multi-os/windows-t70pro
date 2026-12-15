@@ -63,6 +63,21 @@ class SetTests(unittest.TestCase):
                     index(self.root)
             inf.write_bytes(valid)
 
+    def test_camera_hub_binds_both_firmware_generations(self):
+        self.add_driver('MtkCameraHub')
+        inf = self.root / 'Drivers' / 'MtkCameraHub' / 'MtkCameraHub.inf'
+        old_inf = inf.read_bytes()
+        new_model = b'%Aux%=Install,ACPI\\HANA67AF\r\n'
+        self.assertEqual(index(self.root)[1], 4)
+        inf.write_bytes(old_inf + new_model)
+        self.assertEqual(index(self.root)[1], 4)
+        inf.write_bytes(old_inf.replace(b'HANA67AB', b'HANA67AF'))
+        with self.assertRaisesRegex(ValueError, 'hardware ID'):
+            index(self.root)
+        inf.write_bytes(old_inf + new_model + b'%Obsolete%=Install,ACPI\\HANA67A8\r\n')
+        with self.assertRaisesRegex(ValueError, 'hardware ID'):
+            index(self.root)
+
     def test_usb_requires_output_provider(self):
         import shutil
         folder = self.root / 'Drivers/MtkGpio'

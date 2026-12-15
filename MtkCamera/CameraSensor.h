@@ -6,16 +6,18 @@
 #include "CameraIsp.h"
 #include "Sensors/MtkSensorTables.h"
 
-/* Sensor sequencer for the rear (MAIN, I2C8) and front (SUB, I2C4) camera
- * sensors fitted with the stock build: OV13B10 or OV13855 at the rear,
- * OV8856 or OV08D10 at the front. Power sequences, register tables, mode
+/* Sensor sequencer for MAIN (rear, I2C8), SUB (front, I2C4) and MAIN2
+ * (rear auxiliary, I2C2). Power sequences, register tables, mode
  * timing and exposure/gain encodings follow the stock imgsensor drivers
  * (Sensors/, generated from their sources). Portable C; the caller supplies
  * the I2C transfers, the GPIO lines and the delays. */
 
 #define MTK_SENSOR_SLOT_REAR 0u
 #define MTK_SENSOR_SLOT_FRONT 1u
-#define MTK_SENSOR_SLOTS 2u
+#define MTK_SENSOR_SLOT_AUX_REAR 2u
+#define MTK_SENSOR_SLOTS 3u
+
+#define MTK_SENSOR_CSI_RAW10 0x2bu
 #define MTK_SENSOR_CANDIDATES 2u
 #define MTK_SENSOR_ID_ATTEMPTS 2u
 
@@ -41,20 +43,24 @@ typedef enum {
     MtkSensorInvalid,
     MtkSensorIoError,
     MtkSensorNotFound,
-    MtkSensorState
+    MtkSensorState,
+    MtkSensorUnsupported
 } MTK_SENSOR_STATUS;
 
 typedef enum {
     MtkSensorIdOmni24 = 0,   /* 0x300a..0x300c */
     MtkSensorIdOmni16,       /* 0x300b, 0x300c */
-    MtkSensorIdPaged16       /* page 0x00 via 0xfd, then 0x00, 0x01 */
+    MtkSensorIdPaged16,     /* page 0x00 via 0xfd, then 0x00, 0x01 */
+    MtkSensorIdGalaxyCore16  /* power-on ID registers 0xf0, 0xf1 */
 } MTK_SENSOR_ID_KIND;
 
 typedef enum {
     MtkSensorExposureOv13b10 = 0,
     MtkSensorExposureOv13855,
     MtkSensorExposureOv8856,
-    MtkSensorExposureOv08d10
+    MtkSensorExposureOv08d10,
+    MtkSensorExposureGc030a,
+    MtkSensorExposureUnsupported
 } MTK_SENSOR_EXPOSURE_KIND;
 
 typedef struct {
@@ -88,6 +94,7 @@ typedef struct {
      * in Q8 relative to green, from the sensor's NVRAM defaults. */
     int16_t Ccm[9];
     uint16_t D65GainR, D65GainB;
+    uint8_t CsiDataType;     /* Zero for a detection-only candidate. */
 } MTK_SENSOR_DESC;
 
 typedef struct {
@@ -137,19 +144,21 @@ const MTK_SENSOR_DESC *MtkSensorCandidate(unsigned Slot, unsigned Index);
 
 /* Powers each candidate of the slot in turn with its own sequence, reads
  * its ID at each of its addresses, and powers it off again. On success the
- * sensor is identified (Desc, Address) and off. */
+ * sensor is identified (Desc, Address) and off. Capture requires a
+ * nonzero Desc->CsiDataType in addition to physical presence. */
 MTK_SENSOR_STATUS MtkSensorProbe(MTK_SENSOR *S, const MTK_SENSOR_IO *Io, unsigned Slot);
 /* Prepare an already identified sensor (e.g. from an earlier probe). */
 MTK_SENSOR_STATUS MtkSensorAttach(MTK_SENSOR *S, const MTK_SENSOR_IO *Io,
     const MTK_SENSOR_DESC *Desc, uint8_t Address);
 
 /* Power sequence, init table, preview mode, then stream off: the sensor is
- * configured and in standby. A failure powers the sensor off again. */
+ * configured and in standby. AUX checks the ID again after power-on.
+ * A failed open unwinds power; detection-only candidates return Unsupported. */
 MTK_SENSOR_STATUS MtkSensorOpen(MTK_SENSOR *S);
 MTK_SENSOR_STATUS MtkSensorStream(MTK_SENSOR *S, int On);
 /* Exposure in lines and analog gain in Q10 (1024 = 1x), clamped and
- * encoded as the stock set_shutter()/set_gain() do; the frame length is
- * stretched when the exposure needs it. */
+ * encoded as the stock set_shutter()/set_gain() do. Sensors with frame
+ * length control can stretch it; GC030A uses the nominal frame budget. */
 MTK_SENSOR_STATUS MtkSensorSetExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t GainQ10);
 /* Stream off if needed, then the power sequence backwards. Always leaves
  * Powered clear; returns the first failure. */

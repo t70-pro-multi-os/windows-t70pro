@@ -26,6 +26,7 @@ SENSORS = (
     ("ov13855", "ov13855", "CCM_SHARED"),
     ("ov8856", "ov8856", "CCM_SHARED"),
     ("ov08d10", "ov08d10", "CCM_OV08D10"),
+    ("gc030a", "gc030a", "CCM_SHARED"),
 )
 CCM_ENTRY_WORDS = 94   # 4 header words, 5 matrices of 6 words, gains
 CCM_ENTRY = 1
@@ -117,7 +118,7 @@ def check(source, values):
         if listed != ccm:
             print("%s: %s is %s, stock %s" % (name, macro, listed, ccm))
             errors += 1
-        entry = re.search(r'\{"%s",.*?%s, (\d+)u, (\d+)u\}' % (name, macro), text, re.S)
+        entry = re.search(r'\{"%s",.*?%s, (\d+)u, (\d+)u, MTK_SENSOR_CSI_RAW10\}' % (name, macro), text, re.S)
         gains = (int(entry.group(1)), int(entry.group(2))) if entry else None
         if gains != (red, blue):
             print("%s: D65 gain is %s, stock %s" % (name, gains, (red, blue)))

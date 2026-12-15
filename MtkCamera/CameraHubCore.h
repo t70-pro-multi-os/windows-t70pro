@@ -6,8 +6,8 @@
 #include "CameraSoc.h"
 #include "CameraSensor.h"
 
-/* Portable core of the camera hub: one SoC capture path shared by the rear
- * and front slots, their sensors, the shared supply lines, the sensor
+/* Portable core of the camera hub: one SoC capture path shared by the
+ * rear, front and auxiliary slots, their sensors, supplies and sensor
  * clocks, the flash LED and a ring of raw frame buffers fed by CAMSV IMGO.
  *
  * Control calls (Probe, Start, Stop, SetExposure, Flash, Quiesce) are
@@ -39,6 +39,10 @@ typedef enum {
     MtkHubLineFrontPdn,
     MtkHubLineFrontRst,
     MtkHubLineFlash,
+    MtkHubLineAuxPdn,
+    MtkHubLineAuxRst,
+    MtkHubLineAuxAvdd,
+    MtkHubLineAuxDvdd,
     MtkHubLines
 } MTK_HUB_LINE;
 
@@ -94,6 +98,7 @@ typedef struct {
     uint32_t Physical;       /* below 4 GiB, 16-byte aligned */
     uint8_t State;           /* MTK_HUB_BUFFER_STATE */
     uint8_t Bad;             /* error or overrun while written, or written twice */
+    uint8_t OwnerSlot;       /* slot that acquired this buffer */
     uint64_t Sequence;
     int64_t Time;
     uint32_t Lines, Gain;    /* exposure in effect, gain in Q10 */
@@ -119,6 +124,7 @@ typedef struct _MTK_HUB {
     MTK_HUB_SLOT_IO SlotIo[MTK_SENSOR_SLOTS];
     uint8_t Present[MTK_SENSOR_SLOTS];
     uint8_t ProbeStatus[MTK_SENSOR_SLOTS];   /* MTK_SENSOR_STATUS */
+    unsigned SlotCount;      /* two for the original CAMS resource layout */
     int Active;              /* streaming slot or -1 */
     int Streaming;           /* the ring accepts events */
     uint8_t Lines[MtkHubLines];
@@ -133,6 +139,7 @@ typedef struct _MTK_HUB {
     MTK_HUB_BUFFER Buffer[MTK_HUB_BUFFERS_MAX];
     uint32_t BufferCount, BufferBytes;
     uint8_t ArmedBuffer, ActiveBuffer, ReadyBuffer;
+    uint8_t RingSlot;        /* current DMA stream, protected by the ring lock */
     uint64_t Sequence;       /* starts of frame since Start */
     uint32_t Dropped;        /* finished frames lost since the last acquire */
     uint32_t CurLines, CurGain, PendLines, PendGain;
@@ -144,18 +151,20 @@ typedef struct _MTK_HUB {
     uint8_t Stage, FailedStage, FailedStatus, FailedSlot;
 } MTK_HUB;
 
-MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io);
+MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount);
 /* Frame buffers, BufferBytes each, physically contiguous below 4 GiB. */
 MTK_HUB_STATUS MtkCamHubSetBuffers(MTK_HUB *H, uint32_t Count, uint32_t BufferBytes,
     uint8_t *const *Va, const uint32_t *Physical);
 /* Drives every line low (sensors in reset, supplies and flash off). */
 MTK_HUB_STATUS MtkCamHubQuiesce(MTK_HUB *H);
 /* Identifies the sensor of each slot in the stock probe order and powers
- * it off again. MtkHubNoSensor when neither slot answered. */
+ * it off again. MtkHubNoSensor if no slot answered. */
 MTK_HUB_STATUS MtkCamHubProbe(MTK_HUB *H);
 /* Raw stream geometry of a probed slot. */
 MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, uint32_t *Height,
     uint32_t *Stride, uint32_t *Bytes);
+/* Capacity needed for a raw frame and the alternate CAMSV DMA layout. */
+MTK_HUB_STATUS MtkCamHubBufferBytes(const MTK_HUB *H, unsigned Slot, uint32_t *Bytes);
 /* Power, sensor, receiver and capture; finds the CSI port and the CAMSV
  * feed on first use and checks that a frame reaches memory. On failure
  * everything is off again. */
@@ -172,9 +181,9 @@ MTK_HUB_STATUS MtkCamHubFlash(MTK_HUB *H, int On);
  * Flags are ignored. Returns nonzero when a frame was published. */
 int MtkCamHubEvent(MTK_HUB *H, uint32_t Flags, uint32_t Sofs, uint32_t Dones, int64_t Time);
 /* Newest ready frame to the client (invalidated for CPU reads). */
-MTK_HUB_STATUS MtkCamHubAcquire(MTK_HUB *H, uint32_t *Index, uint64_t *Sequence, int64_t *Time,
-    uint32_t *Dropped, uint32_t *Lines, uint32_t *Gain);
-MTK_HUB_STATUS MtkCamHubRelease(MTK_HUB *H, uint32_t Index);
+MTK_HUB_STATUS MtkCamHubAcquire(MTK_HUB *H, unsigned Slot, uint32_t *Index, uint32_t *Bytes,
+    uint64_t *Sequence, int64_t *Time, uint32_t *Dropped, uint32_t *Lines, uint32_t *Gain);
+MTK_HUB_STATUS MtkCamHubRelease(MTK_HUB *H, unsigned Slot, uint32_t Index);
 /* Frames held by the client. */
 uint32_t MtkCamHubHeld(MTK_HUB *H);
 

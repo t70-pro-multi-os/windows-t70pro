@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Host test of the camera hub core: emulated sensors on two I2C buses and
+/* Host test of the camera hub core: emulated sensors on their I2C buses and
  * the slot lines, the SoC register model of CameraSocModel.h, and a CAMSV
  * frame engine that latches the IMGO address at each start of frame and
  * writes numbered frames with the geometry the registers really hold. */
@@ -19,11 +19,11 @@ static unsigned Checks;
 #define PHYS_STEP 0x00800000u
 
 static struct {
-    const MTK_SENSOR_DESC *Fitted[2]; uint8_t Address[2];
-    uint8_t Regs[2][0x10000]; uint8_t Page[2];
-    int Streaming[2];
-    int TruePort[2], TrueHalf[2];
-    int Lines[MtkHubLines]; int ClockPin[2];
+    const MTK_SENSOR_DESC *Fitted[MTK_SENSOR_SLOTS]; uint8_t Address[MTK_SENSOR_SLOTS];
+    uint8_t Regs[MTK_SENSOR_SLOTS][0x10000]; uint8_t Page[MTK_SENSOR_SLOTS];
+    int Streaming[MTK_SENSOR_SLOTS];
+    int TruePort[MTK_SENSOR_SLOTS], TrueHalf[MTK_SENSOR_SLOTS];
+    int Lines[MtkHubLines]; int ClockPin[MTK_SENSOR_SLOTS];
     unsigned FailTransferAt, Transfers, FailLineAt, LineCalls, FailClockPin, FailStreamOn, NoWrite;
     /* CAMSV engine */
     int TrueMux, TrueLayout;
@@ -34,6 +34,7 @@ static struct {
     unsigned EngineDisabled;
     unsigned Locked, Cleans, Invalidates, Waits;
     unsigned BadDma;        /* DMA outside a buffer */
+    uint64_t DmaExtent;
     uint8_t Marks[64]; unsigned MarkCount;
 } E;
 static uint8_t *Mem[BUFFERS];
@@ -49,12 +50,19 @@ static void UnlockFn(void *C) { (void)C; CHECK(E.Locked); E.Locked = 0; }
 
 static int MclkOpen(unsigned Slot)
 {
-    /* CAMTG3 gate: TOPCKGEN 0x060 bit 15; CAMTG1: 0x050 bit 31 */
+    /* CAMTG4 gate: TOPCKGEN 0x060 bit 23, parent bit 16. */
+    if (Slot == MTK_SENSOR_SLOT_AUX_REAR) {
+        uint32_t V = *L(MtkCamLeaseTopckgen, 0x060);
+        return !(V & (1u << 23)) && ((V >> 16) & 7u) == 1u;
+    }
     return Slot == 0 ? !(*L(MtkCamLeaseTopckgen, 0x060) & (1u << 15)) && ((*L(MtkCamLeaseTopckgen, 0x060) >> 8) & 7) == 1
                      : !(*L(MtkCamLeaseTopckgen, 0x050) & (1u << 31)) && ((*L(MtkCamLeaseTopckgen, 0x050) >> 24) & 7) == 1;
 }
 static int Powered(unsigned Slot)
 {
+    if (Slot == MTK_SENSOR_SLOT_AUX_REAR)
+        return E.Lines[MtkHubLineDovdd] && E.Lines[MtkHubLineAuxAvdd] && E.Lines[MtkHubLineAuxDvdd] &&
+            !E.Lines[MtkHubLineAuxPdn] && E.ClockPin[Slot] && MclkOpen(Slot);
     return E.Lines[MtkHubLineDovdd] && E.Lines[MtkHubLineAvdd] && E.Lines[MtkHubLineDvdd] &&
         E.Lines[Slot ? MtkHubLineFrontPdn : MtkHubLineRearPdn] && E.Lines[Slot ? MtkHubLineFrontRst : MtkHubLineRearRst] &&
         E.ClockPin[Slot] && MclkOpen(Slot);
@@ -63,7 +71,7 @@ static void UpdateLink(void)
 {
     int S;
     M.SensorPort = -1;
-    for (S = 0; S < 2; S++)
+    for (S = 0; S < (int)MTK_SENSOR_SLOTS; S++)
         if (E.Streaming[S] && Powered((unsigned)S)) {
             M.SensorPort = E.TruePort[S]; M.SensorHalf = E.TrueHalf[S];
             M.SensorWc = E.Fitted[S]->Width * 10u / 8u;
@@ -80,18 +88,30 @@ static int LastWrite(const MTK_SENSOR_TABLE *T, uint16_t *Reg, uint8_t *Val)
 static int Transfer(void *C, unsigned Slot, uint8_t Address, const uint8_t *W, uint32_t Wn, uint8_t *R, uint32_t Rn)
 {
     const MTK_SENSOR_DESC *D; unsigned Reg, Raw, Len; uint16_t On, Off; uint8_t OnV, OffV;
-    (void)C; CHECK(Slot < 2); CHECK(!E.Locked);
+    (void)C; CHECK(Slot < MTK_SENSOR_SLOTS); CHECK(!E.Locked);
     E.Transfers++;
     if (E.FailTransferAt && E.Transfers == E.FailTransferAt) return 1;
     D = E.Fitted[Slot];
     if (!D || Address != E.Address[Slot] || !Powered(Slot)) return 1;
-    /* The other slot never has its reset released while this one talks. */
-    CHECK(!E.Lines[Slot ? MtkHubLineRearRst : MtkHubLineFrontRst]);
+    if (Slot != MTK_SENSOR_SLOT_REAR) CHECK(!E.Lines[MtkHubLineRearRst]);
+    if (Slot != MTK_SENSOR_SLOT_FRONT) CHECK(!E.Lines[MtkHubLineFrontRst]);
+    if (Slot != MTK_SENSOR_SLOT_AUX_REAR && Hub.SlotCount == MTK_SENSOR_SLOTS)
+        CHECK(E.Lines[MtkHubLineAuxPdn]);
     if (D->RegisterBytes == 2) { Raw = Reg = ((unsigned)W[0] << 8) | W[1]; Len = 2; }
     else { Raw = W[0]; Reg = W[0] | ((unsigned)E.Page[Slot] << 8); Len = 1; }
     /* Another chip's register width probing this one: no ID comes back. */
     if (Rn) { CHECK(Rn == 1); R[0] = Wn == Len ? E.Regs[Slot][Reg] : 0; return 0; }
     if (Wn != Len + 1) return 0;
+    if (Slot == MTK_SENSOR_SLOT_AUX_REAR) {
+        if (Raw == 0xFE) E.Page[Slot] = W[1];
+        if ((D->Id == GC6153_SENSOR_ID && Reg == 0x003E) ||
+            (D->Id == GC030A_SENSOR_ID && Reg == 0x0310)) {
+            E.Streaming[Slot] = W[1] == 0x90;
+        }
+        E.Regs[Slot][Reg] = W[Len];
+        UpdateLink();
+        return 0;
+    }
     if (D->RegisterBytes == 1 && W[0] == 0xFD) { E.Page[Slot] = W[1]; Reg = 0xFD; }
     if (LastWrite(D->StreamOn, &On, &OnV) && Raw == On && W[Len] == OnV) {
         if (E.FailStreamOn) return 1;
@@ -110,6 +130,9 @@ static int SetLine(void *C, MTK_HUB_LINE Line, int High)
     E.Lines[Line] = High;
     /* Never both sensors out of reset. */
     CHECK(!(E.Lines[MtkHubLineRearRst] && E.Lines[MtkHubLineFrontRst]));
+    if ((Line == MtkHubLineAuxPdn && High) ||
+        (!High && (Line == MtkHubLineAuxAvdd || Line == MtkHubLineAuxDvdd || Line == MtkHubLineDovdd)))
+        E.Streaming[MTK_SENSOR_SLOT_AUX_REAR] = 0;
     if (!High) {
         if (Line == MtkHubLineRearRst || Line == MtkHubLineRearPdn) E.Streaming[0] = 0;
         if (Line == MtkHubLineFrontRst || Line == MtkHubLineFrontPdn) E.Streaming[1] = 0;
@@ -120,7 +143,7 @@ static int SetLine(void *C, MTK_HUB_LINE Line, int High)
 }
 static int ClockPin(void *C, unsigned Slot, int On)
 {
-    (void)C; CHECK(Slot < 2);
+    (void)C; CHECK(Slot < MTK_SENSOR_SLOTS);
     if (E.FailClockPin && On) return 1;
     E.ClockPin[Slot] = On;
     if (!On) E.Streaming[Slot] = 0;
@@ -128,8 +151,8 @@ static int ClockPin(void *C, unsigned Slot, int On)
     return 0;
 }
 static void HubDelay(void *C, uint32_t Us) { Delay(C, Us); E.Now += Us; }
-static void CacheClean(void *C, void *A, uint32_t B) { (void)C; (void)A; CHECK(B == BUFFER_BYTES); E.Cleans++; }
-static void CacheInvalidate(void *C, void *A, uint32_t B) { (void)C; (void)A; CHECK(B == BUFFER_BYTES); CHECK(!E.Locked); E.Invalidates++; }
+static void CacheClean(void *C, void *A, uint32_t B) { (void)C; (void)A; CHECK(B == Hub.BufferBytes); E.Cleans++; }
+static void CacheInvalidate(void *C, void *A, uint32_t B) { (void)C; (void)A; CHECK(B == Hub.BufferBytes); CHECK(!E.Locked); E.Invalidates++; }
 
 static int BufferOf(uint32_t Physical)
 {
@@ -185,7 +208,8 @@ static void Dma(void)
     if (E.NoWrite) return;
     for (R = 0; R < Ys; R++) {
         uint64_t Off = (uint64_t)R * Pitch;
-        if (Off + Xs > BUFFER_BYTES) { E.BadDma++; return; }
+        if (Off + Xs > Hub.BufferBytes) { E.BadDma++; return; }
+        if (Off + Xs > E.DmaExtent) E.DmaExtent = Off + Xs;
         for (C = 0; C < Xs; C++) Mem[B][Off + C] = Pattern(E.Frame, R, C);
     }
 }
@@ -235,7 +259,10 @@ static void Fit(unsigned Slot, const MTK_SENSOR_DESC *D, uint8_t Address)
     if (!D) return;
     if (D->IdKind == MtkSensorIdOmni24) { E.Regs[Slot][0x300A] = (uint8_t)(D->Id >> 16); E.Regs[Slot][0x300B] = (uint8_t)(D->Id >> 8); E.Regs[Slot][0x300C] = (uint8_t)D->Id; }
     else if (D->IdKind == MtkSensorIdOmni16) { E.Regs[Slot][0x300B] = (uint8_t)(D->Id >> 8); E.Regs[Slot][0x300C] = (uint8_t)D->Id; }
-    else { E.Regs[Slot][0x0000] = (uint8_t)(D->Id >> 8); E.Regs[Slot][0x0001] = (uint8_t)D->Id; }
+    else if (Slot == MTK_SENSOR_SLOT_AUX_REAR) {
+        E.Regs[Slot][0xF0] = (uint8_t)(D->Id >> 8);
+        E.Regs[Slot][0xF1] = (uint8_t)D->Id;
+    } else { E.Regs[Slot][0x0000] = (uint8_t)(D->Id >> 8); E.Regs[Slot][0x0001] = (uint8_t)D->Id; }
 }
 
 /* A board: rear ov13b10 on CSI1 4D1C, front ov8856 on CSI0A. */
@@ -249,7 +276,7 @@ static void Board(void)
     E.TruePort[0] = 1; E.TrueHalf[0] = 0; E.TruePort[1] = 0; E.TrueHalf[1] = 1;
     E.TrueMux = 5; E.TrueLayout = 0; E.FrameUs = 33333;
     M.SensorPort = -1;
-    CHECK(MtkCamHubInitialize(&Hub, &Io) == MtkHubOk);
+    CHECK(MtkCamHubInitialize(&Hub, &Io, 2) == MtkHubOk);
     for (I = 0; I < BUFFERS; I++) { memset(Mem[I], 0, BUFFER_BYTES); Va[I] = Mem[I]; Pa[I] = PHYS0 + I * PHYS_STEP; }
     CHECK(MtkCamHubSetBuffers(&Hub, BUFFERS, BUFFER_BYTES, Va, Pa) == MtkHubOk);
     CHECK(MtkCamHubQuiesce(&Hub) == MtkHubOk);
@@ -257,7 +284,7 @@ static void Board(void)
 static int AllOff(void)
 {
     for (int L = 0; L < MtkHubLines; L++) if (E.Lines[L]) return 0;
-    return !E.ClockPin[0] && !E.ClockPin[1] && !(*L(MtkCamLeaseSpm, 0x16C) & (1u << 23)) &&
+    return !E.ClockPin[0] && !E.ClockPin[1] && !E.ClockPin[2] && !(*L(MtkCamLeaseSpm, 0x16C) & (1u << 23)) &&
         (*L(MtkCamLeaseTopckgen, 0x060) & (1u << 15)) && (*L(MtkCamLeaseTopckgen, 0x050) & (1u << 31));
 }
 /* The acquired frame holds the pattern of the frame it claims to be. */
@@ -273,10 +300,10 @@ static void CheckFrame(uint32_t Index, uint64_t Sequence, uint64_t Base)
 static void TestInitialize(void)
 {
     MTK_HUB_IO Io = HubIo(), Bad; uint8_t *Va[BUFFERS]; uint32_t Pa[BUFFERS]; unsigned I;
-    CHECK(MtkCamHubInitialize(NULL, &Io) == MtkHubInvalid);
-    Bad = Io; Bad.WaitFrame = NULL; CHECK(MtkCamHubInitialize(&Hub, &Bad) == MtkHubInvalid);
-    Bad = Io; Bad.Lock = NULL; CHECK(MtkCamHubInitialize(&Hub, &Bad) == MtkHubInvalid);
-    Bad = Io; Bad.Soc.LeaseWrite = NULL; CHECK(MtkCamHubInitialize(&Hub, &Bad) == MtkHubInvalid);
+    CHECK(MtkCamHubInitialize(NULL, &Io, 2) == MtkHubInvalid);
+    Bad = Io; Bad.WaitFrame = NULL; CHECK(MtkCamHubInitialize(&Hub, &Bad, 2) == MtkHubInvalid);
+    Bad = Io; Bad.Lock = NULL; CHECK(MtkCamHubInitialize(&Hub, &Bad, 2) == MtkHubInvalid);
+    Bad = Io; Bad.Soc.LeaseWrite = NULL; CHECK(MtkCamHubInitialize(&Hub, &Bad, 2) == MtkHubInvalid);
     Board();
     for (I = 0; I < BUFFERS; I++) { Va[I] = Mem[I]; Pa[I] = PHYS0 + I * PHYS_STEP; }
     CHECK(MtkCamHubSetBuffers(&Hub, 3, BUFFER_BYTES, Va, Pa) == MtkHubInvalid);
@@ -292,9 +319,9 @@ static void TestInitialize(void)
     CHECK(MtkCamHubStart(&Hub, 2) == MtkHubInvalid);
     CHECK(MtkCamHubSetExposure(&Hub, 100, 1024) == MtkHubInvalid);
     CHECK(MtkCamHubEvent(&Hub, MTK_CAM_IRQ_SOF, 1, 0, 0) == 0);
-    CHECK(MtkCamHubRelease(&Hub, 0) == MtkHubInvalid);
+    CHECK(MtkCamHubRelease(&Hub, 0, 0) == MtkHubInvalid);
     {
-        uint32_t Index; CHECK(MtkCamHubAcquire(&Hub, &Index, 0, 0, 0, 0, 0) == MtkHubNoEntries);
+        uint32_t Index; CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, 0, 0, 0, 0, 0) == MtkHubNoEntries);
     }
     CHECK(AllOff());
 }
@@ -369,23 +396,23 @@ static void TestStream(void)
     for (I = 0; I < 20; I++) {
         CHECK(EmitFrame() == 1);
         Before = E.Invalidates;
-        CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, &Time, &Dropped, &Lines, &Gain) == MtkHubOk);
+        CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, &Time, &Dropped, &Lines, &Gain) == MtkHubOk);
         CHECK(E.Invalidates == Before + 1);
         CHECK(Seq == E.Frame - 1 && Time == E.Now && Dropped == 0);
         CheckFrame(Index, Seq, Base);
-        CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
-        CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubInvalid);
+        CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+        CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubInvalid);
     }
     /* Unacquired frames are replaced by newer ones and counted. */
     for (I = 0; I < 5; I++) CHECK(EmitFrame() == 1);
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, &Dropped, 0, 0) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, &Dropped, 0, 0) == MtkHubOk);
     CHECK(Seq == E.Frame - 1 && Dropped == 4);
     CheckFrame(Index, Seq, 0);
     {
-        uint32_t None; CHECK(MtkCamHubAcquire(&Hub, &None, 0, 0, 0, 0, 0) == MtkHubNoEntries);
+        uint32_t None; CHECK(MtkCamHubAcquire(&Hub, 0, &None, NULL, 0, 0, 0, 0, 0) == MtkHubNoEntries);
     }
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
-    CHECK(MtkCamHubRelease(&Hub, 99) == MtkHubInvalid);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
+    CHECK(MtkCamHubRelease(&Hub, 0, 99) == MtkHubInvalid);
     CHECK(MtkCamHubHeld(&Hub) == 0);
     CHECK(E.BadDma == 0 && !M.Hang);
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk);
@@ -405,7 +432,7 @@ static void TestHeld(void)
     for (I = 0; I < 40; I++) {
         int P = EmitFrame();
         CHECK(P >= 0);
-        if (N < 4 && MtkCamHubAcquire(&Hub, &Held[N], &Seq, 0, 0, 0, 0) == MtkHubOk) { CheckFrame(Held[N], Seq, 0); N++; }
+        if (N < 4 && MtkCamHubAcquire(&Hub, 1, &Held[N], NULL, &Seq, 0, 0, 0, 0) == MtkHubOk) { CheckFrame(Held[N], Seq, 0); N++; }
     }
     CHECK(N == 4 && MtkCamHubHeld(&Hub) == 4);
     for (I = 0; I < N; I++) CheckFrame(Held[I], Hub.Buffer[Held[I]].Sequence, 0);  /* untouched */
@@ -419,15 +446,15 @@ static void TestHeld(void)
         for (I = 0; I < BUFFERS; I++) { Va[I] = Mem[I]; Pa[I] = PHYS0 + I * PHYS_STEP; }
         CHECK(MtkCamHubSetBuffers(&Hub, BUFFERS, BUFFER_BYTES, Va, Pa) == MtkHubInvalid);
     }
-    CHECK(MtkCamHubRelease(&Hub, Held[0]) == MtkHubOk);
+    CHECK(MtkCamHubRelease(&Hub, 1, Held[0]) == MtkHubOk);
     CHECK(MtkCamHubStart(&Hub, 0) == MtkHubOk);
     /* Found calibration is reused: one route try, one capture try. */
     CHECK(Hub.RouteTries == 2 && Hub.CaptureTries == 2);
     for (I = 0; I < 10; I++) CHECK(EmitFrame() >= 0);
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, &Dropped, 0, 0) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, &Dropped, 0, 0) == MtkHubOk);
     CheckFrame(Index, Seq, 0);
-    for (I = 1; I < N; I++) { CHECK(MtkCamHubRelease(&Hub, Held[I]) == MtkHubOk); CheckFrame(Index, Seq, 0); }
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    for (I = 1; I < N; I++) { CHECK(MtkCamHubRelease(&Hub, 1, Held[I]) == MtkHubOk); CheckFrame(Index, Seq, 0); }
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     for (I = 0; I < 10; I++) CHECK(EmitFrame() == 1);
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && E.BadDma == 0 && !M.Hang);
 }
@@ -440,48 +467,48 @@ static void TestEvents(void)
     CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && MtkCamHubStart(&Hub, 0) == MtkHubOk);
     /* Error while written: not published. */
     E.Now += 1000; Sof(); Raise(1u << 6, 0, 0, 0); Dma(); Raise(1u << 16, 0, 0, 0); Raise(1u << 11, 0, 0, 0); E.Frame++;
-    CHECK(Hub.Errors == 1 && MtkCamHubAcquire(&Hub, &Index, 0, 0, 0, 0, 0) == MtkHubNoEntries);
+    CHECK(Hub.Errors == 1 && MtkCamHubAcquire(&Hub, 0, &Index, NULL, 0, 0, 0, 0, 0) == MtkHubNoEntries);
     /* Overrun with DONE in one read. */
     Sof(); Raise(1u << 6, 0, 0, 0); Dma(); Raise((1u << 17) | (1u << 12), 0, 0, 0); E.Frame++;
-    CHECK(Hub.Overruns == 1 && MtkCamHubAcquire(&Hub, &Index, 0, 0, 0, 0, 0) == MtkHubNoEntries);
+    CHECK(Hub.Overruns == 1 && MtkCamHubAcquire(&Hub, 0, &Index, NULL, 0, 0, 0, 0, 0) == MtkHubNoEntries);
     /* Good frame. */
     CHECK(EmitFrame() == 1);
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     /* DONE and the next SOF folded into one DPC: the done frame first. */
     Sof(); Raise(1u << 6, 0, 0, 0); Dma(); E.Frame++;
     Sof(); Raise((1u << 11) | (1u << 6), 1, 1, 1);
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     Dma(); Raise(1u << 11, 0, 0, 1); E.Frame++;
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     /* SOF and DONE of one frame folded with no frame in flight. */
     Sof(); Dma(); Raise((1u << 6) | (1u << 11), 1, 1, 1); E.Frame++;
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     /* A late DPC: two starts and one done went by, both frames into the
      * armed buffer. Nothing is published; the stream recovers. */
     Resyncs = Hub.Resyncs;
     Sof(); Dma(); E.Frame++; Sof(); Raise((1u << 6) | (1u << 11), 2, 1, 0);
     CHECK(Hub.Resyncs == Resyncs + 1);
-    CHECK(MtkCamHubAcquire(&Hub, &Index, 0, 0, 0, 0, 0) == MtkHubNoEntries);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, 0, 0, 0, 0, 0) == MtkHubNoEntries);
     Dma(); Raise(1u << 11, 0, 0, 1); E.Frame++;
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     /* A missed DONE: the frame in flight is dropped at the next start. */
     Sof(); Raise(1u << 6, 0, 0, 0); Dma(); E.Frame++;
     Sof(); Raise(1u << 6, 0, 0, 0); Dma(); Raise(1u << 11, 0, 0, 1); E.Frame++;
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     /* A DONE without a start is ignored. */
     Raise(1u << 11, 0, 0, 0);
     /* Interrupt status that reads all ones marks the frame bad. */
     Sof(); Raise(1u << 6, 0, 0, 0); Dma(); Raise(0xFFFFFFFFu, 0, 0, 0); Raise(1u << 11, 0, 0, 0); E.Frame++;
-    CHECK(MtkCamHubAcquire(&Hub, &Index, 0, 0, 0, 0, 0) == MtkHubNoEntries);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, 0, 0, 0, 0, 0) == MtkHubNoEntries);
     for (int I = 0; I < 5; I++) CHECK(EmitFrame() == 1);
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     /* SOF and DONE bits without counts (interrupts another call counted)
      * start and end nothing, between frames and with one in flight. */
     {
@@ -494,10 +521,10 @@ static void TestEvents(void)
         Sequence = Hub.Sequence; Armed = Hub.ArmedBuffer; Active = Hub.ActiveBuffer;
         CHECK(MtkCamHubEvent(&Hub, MTK_CAM_IRQ_SOF | MTK_CAM_IRQ_DONE, 0, 0, E.Now) == 0);
         CHECK(Hub.Sequence == Sequence && Hub.ArmedBuffer == Armed && Hub.ActiveBuffer == Active);
-        CHECK(MtkCamHubAcquire(&Hub, &Index, 0, 0, 0, 0, 0) == MtkHubNoEntries);
+        CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, 0, 0, 0, 0, 0) == MtkHubNoEntries);
         Dma(); Raise(1u << 11, 0, 0, 1); E.Frame++;
-        CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
-        CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+        CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
+        CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
         CHECK(Hub.Sofs == Sofs + 1u && Hub.Dones == Dones + 1u);
     }
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && E.BadDma == 0 && !M.Hang);
@@ -513,27 +540,27 @@ static void TestExposure(void)
     CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && MtkCamHubStart(&Hub, 0) == MtkHubOk);
     MtkSensorInitialExposure(Hub.Sensor[0].Desc, &L0, &G0);
     CHECK(EmitFrame() == 1);
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, &Lines, &Gain) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, &Lines, &Gain) == MtkHubOk);
     CHECK(Lines == Hub.Sensor[0].Lines && Gain == 1024 && Lines <= L0 && Lines * 2u >= L0);
     L0 = Lines;
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     /* Written between frames: the next start begins frame Sequence. */
     CHECK(MtkCamHubSetExposure(&Hub, 1000, 2048) == MtkHubOk);
     From = Hub.Sequence + 1u;
     CHECK(Hub.Sensor[0].Lines == 1000 && Hub.Sensor[0].Gain == 128);
     for (int I = 0; I < 4; I++) {
         CHECK(EmitFrame() == 1);
-        CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, &Lines, &Gain) == MtkHubOk);
+        CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, &Lines, &Gain) == MtkHubOk);
         if (Seq >= From) CHECK(Lines == 1000 && Gain == 2048);
         else CHECK(Lines == L0 && Gain == 1024);
-        CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+        CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     }
     /* Clamped by the sensor; the reported value is what was written. */
     CHECK(MtkCamHubSetExposure(&Hub, 1, 1u << 20) == MtkHubOk);
     for (int I = 0; I < 3; I++) CHECK(EmitFrame() == 1);
-    CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, &Lines, &Gain) == MtkHubOk);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, &Lines, &Gain) == MtkHubOk);
     CHECK(Lines == Hub.Sensor[0].Lines && Gain == Hub.Sensor[0].Gain * 16u && Gain < (1u << 20));
-    CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+    CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     /* An I2C failure is reported and the stream keeps running. */
     E.FailTransferAt = E.Transfers + 1;
     CHECK(MtkCamHubSetExposure(&Hub, 500, 1024) == MtkHubSensorFailed);
@@ -563,8 +590,8 @@ static void TestCalibration(void)
     for (int I = 0; I < 3; I++) CHECK(EmitFrame() == 1);
     {
         uint32_t Index; uint64_t Seq;
-        CHECK(MtkCamHubAcquire(&Hub, &Index, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
-        CHECK(MtkCamHubRelease(&Hub, Index) == MtkHubOk);
+        CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, &Seq, 0, 0, 0, 0) == MtkHubOk); CheckFrame(Index, Seq, 0);
+        CHECK(MtkCamHubRelease(&Hub, 0, Index) == MtkHubOk);
     }
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff());
     /* A stale layout: the real one is found again, the wrong one stays
@@ -649,6 +676,50 @@ static void TestFlash(void)
     CHECK(MtkCamHubQuiesce(&Hub) == MtkHubOk && AllOff());
 }
 
+static void TestAuxiliary(void)
+{
+    const unsigned Slot = MTK_SENSOR_SLOT_AUX_REAR;
+    const MTK_SENSOR_DESC *Aux = MtkSensorCandidate(Slot, 0);
+    MTK_SENSOR_DESC Small;
+    MTK_HUB_IO Io = HubIo();
+    uint8_t *Va[BUFFERS];
+    uint32_t Pa[BUFFERS], Raw = 400u * 240u, Capacity, Index, Bytes;
+    uint64_t Sequence;
+
+    if (Aux->Id != GC030A_SENSOR_ID) Aux = MtkSensorCandidate(Slot, 1);
+    CHECK(Aux->Id == GC030A_SENSOR_ID);
+    Board();
+    Fit(MTK_SENSOR_SLOT_REAR, NULL, 0);
+    Fit(MTK_SENSOR_SLOT_FRONT, NULL, 0);
+    Fit(Slot, Aux, 0x21);
+    E.TruePort[Slot] = 2;
+    E.TrueHalf[Slot] = 2;
+    E.TrueLayout = 1;
+    CHECK(MtkCamHubInitialize(&Hub, &Io, MTK_SENSOR_SLOTS) == MtkHubOk);
+    CHECK(MtkCamHubProbe(&Hub) == MtkHubOk && Hub.Present[Slot]);
+    CHECK(!Hub.Present[0] && !Hub.Present[1] && AllOff());
+    CHECK(MtkCamHubBufferBytes(&Hub, Slot, &Capacity) == MtkHubOk && Capacity == 800u * 480u);
+    /* Use a synthetic QVGA stream to exercise the shifted DMA layout with
+     * a frame shorter than the alternate-layout write extent. */
+    Small = *Aux;
+    Small.Width = 320; Small.Height = 240;
+    E.Fitted[Slot] = Hub.Sensor[Slot].Desc = &Small;
+    CHECK(MtkCamHubBufferBytes(&Hub, Slot, &Capacity) == MtkHubOk && Capacity == 400u * 256u + 240u);
+    for (unsigned I = 0; I < BUFFERS; ++I) { Va[I] = Mem[I]; Pa[I] = PHYS0 + I * PHYS_STEP; }
+    CHECK(MtkCamHubSetBuffers(&Hub, BUFFERS, Raw, Va, Pa) == MtkHubOk);
+    CHECK(MtkCamHubStart(&Hub, Slot) == MtkHubInvalid && AllOff());
+    CHECK(MtkCamHubSetBuffers(&Hub, BUFFERS, Capacity, Va, Pa) == MtkHubOk);
+    CHECK(MtkCamHubStart(&Hub, Slot) == MtkHubOk);
+    CHECK(Hub.Route[Slot].Port == 2 && Hub.Route[Slot].Half == 2 && Hub.Stream.Route.Lanes == 1);
+    CHECK(Hub.Layout == 1 && Hub.CaptureTries == 2 && !E.BadDma && E.DmaExtent == Capacity);
+    CHECK(EmitFrame() == 1);
+    CHECK(MtkCamHubAcquire(&Hub, 0, &Index, NULL, NULL, NULL, NULL, NULL, NULL) == MtkHubNoEntries);
+    CHECK(MtkCamHubAcquire(&Hub, Slot, &Index, &Bytes, &Sequence, NULL, NULL, NULL, NULL) == MtkHubOk);
+    CHECK(Bytes == Raw && MtkCamHubRelease(&Hub, 0, Index) == MtkHubInvalid);
+    CHECK(MtkCamHubStop(&Hub) == MtkHubOk && AllOff() && MtkCamHubHeld(&Hub) == 1);
+    CHECK(MtkCamHubRelease(&Hub, Slot, Index) == MtkHubOk && !MtkCamHubHeld(&Hub));
+}
+
 int main(void)
 {
     for (unsigned I = 0; I < BUFFERS; I++) CHECK((Mem[I] = malloc(BUFFER_BYTES)) != NULL);
@@ -662,6 +733,7 @@ int main(void)
     TestCalibration();
     TestFailures();
     TestFlash();
+    TestAuxiliary();
     for (unsigned I = 0; I < BUFFERS; I++) free(Mem[I]);
     printf("camera hub: %u checks passed\n", Checks);
     return 0;

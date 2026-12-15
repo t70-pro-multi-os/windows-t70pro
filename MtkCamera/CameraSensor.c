@@ -3,22 +3,25 @@
 #include "Sensors/SensorInfo.h"
 
 #define LANE_MBPS(P) ((uint32_t)((uint64_t)((P##_PREVIEW_PIXEL_RATE) ? (P##_PREVIEW_PIXEL_RATE) : \
-    (P##_PREVIEW_PCLK)) * 10u / (P##_LANES) / 1000000u))
+    (P##_PREVIEW_PCLK)) * (P##_RAW_BITS) / (P##_LANES) / 1000000u))
 
 static const MTK_SENSOR_POWER_STEP Ov13b10Power[] = OV13B10_POWER_ON;
 static const MTK_SENSOR_POWER_STEP Ov13855Power[] = OV13855_POWER_ON;
 static const MTK_SENSOR_POWER_STEP Ov8856Power[] = OV8856_POWER_ON;
 static const MTK_SENSOR_POWER_STEP Ov08d10Power[] = OV08D10_POWER_ON;
+static const MTK_SENSOR_POWER_STEP Gc6153Power[] = GC6153_POWER_ON;
+static const MTK_SENSOR_POWER_STEP Gc030aPower[] = GC030A_POWER_ON;
 
 /* The D65 matrix (CCM4) and the D65 gain of the stock NVRAM tuning, which
- * count 512 as 1.0: doubled to Q10 and halved to Q8. OV13B10, OV13855 and
- * OV8856 use the shared matrix; OV08D10 has its own. Sensors/gen_tuning.py
+ * count 512 as 1.0: doubled to Q10 and halved to Q8. OV13B10, OV13855,
+ * OV8856 and GC030A use the shared matrix. Sensors/gen_tuning.py
  * reproduces them from the stock tuning libraries. */
 #define CCM_SHARED {1736, -726, 14, -50, 1248, -174, 194, -1028, 1858}
 #define CCM_OV08D10 {2416, -658, -734, -582, 2300, -694, -264, -722, 2010}
 
 /* Stock probe order: gimgsensor_sensor_list order filtered by the slot
- * enable lists (MAIN: ov13855 ov13b10main; SUB: ov08d10 ov8856). */
+ * enable lists (MAIN: ov13855 ov13b10main; SUB: ov08d10 ov8856;
+ * MAIN2: gc6153 gc030a). */
 static const MTK_SENSOR_DESC Sensors[] = {
     {"ov13b10", OV13B10_SENSOR_ID, MTK_SENSOR_SLOT_REAR, MtkSensorIdOmni24, MtkSensorExposureOv13b10, 2,
      OV13B10_ADDRESSES, OV13B10_ADDRESS_COUNT, OV13B10_LANES, OV13B10_BAYER,
@@ -27,7 +30,7 @@ static const MTK_SENSOR_DESC Sensors[] = {
      OV13B10_PREVIEW_WIDTH, OV13B10_PREVIEW_HEIGHT, OV13B10_PREVIEW_PCLK, OV13B10_PREVIEW_LINE_LENGTH,
      OV13B10_PREVIEW_FRAME_LENGTH, 0, LANE_MBPS(OV13B10),
      OV13B10_MARGIN, OV13B10_MIN_SHUTTER, OV13B10_MAX_FRAME_LENGTH, 64u, OV13B10_MAX_GAIN, OV13B10_PREVIEW_FPS10,
-     CCM_SHARED, 511u, 344u},
+     CCM_SHARED, 511u, 344u, MTK_SENSOR_CSI_RAW10},
     {"ov13855", OV13855_SENSOR_ID, MTK_SENSOR_SLOT_REAR, MtkSensorIdOmni16, MtkSensorExposureOv13855, 2,
      OV13855_ADDRESSES, OV13855_ADDRESS_COUNT, OV13855_LANES, OV13855_BAYER,
      OV13855_POWER_STEPS, Ov13855Power, 0, &Ov13855InitTable, &Ov13855PreviewTable, &Ov13855PreviewRmwTable, 0,
@@ -36,7 +39,7 @@ static const MTK_SENSOR_DESC Sensors[] = {
      OV13855_PREVIEW_FRAME_LENGTH, 0, LANE_MBPS(OV13855),
      /* gain2reg() caps the register at 0x7c0 (15.5x). */
      OV13855_MARGIN, OV13855_MIN_SHUTTER, OV13855_MAX_FRAME_LENGTH, 64u, 992u, OV13855_PREVIEW_FPS10,
-     CCM_SHARED, 641u, 381u},
+     CCM_SHARED, 641u, 381u, MTK_SENSOR_CSI_RAW10},
     {"ov8856", OV8856_SENSOR_ID, MTK_SENSOR_SLOT_FRONT, MtkSensorIdOmni16, MtkSensorExposureOv8856, 2,
      OV8856_ADDRESSES, OV8856_ADDRESS_COUNT, OV8856_LANES, OV8856_BAYER,
      OV8856_POWER_STEPS, Ov8856Power, 0, &Ov8856InitTable, &Ov8856PreviewTable, &Ov8856PreviewRmwTable,
@@ -45,7 +48,7 @@ static const MTK_SENSOR_DESC Sensors[] = {
      OV8856_PREVIEW_FRAME_LENGTH, 0, LANE_MBPS(OV8856),
      /* set_gain() clamps to BASEGAIN..16 * BASEGAIN. */
      OV8856_MARGIN, OV8856_MIN_SHUTTER, OV8856_MAX_FRAME_LENGTH, 64u, 1024u, OV8856_PREVIEW_FPS10,
-     CCM_SHARED, 483u, 408u},
+     CCM_SHARED, 483u, 408u, MTK_SENSOR_CSI_RAW10},
     {"ov08d10", OV08D10_SENSOR_ID, MTK_SENSOR_SLOT_FRONT, MtkSensorIdPaged16, MtkSensorExposureOv08d10, 1,
      OV08D10_ADDRESSES, OV08D10_ADDRESS_COUNT, OV08D10_LANES, OV08D10_BAYER,
      OV08D10_POWER_STEPS, Ov08d10Power, &Ov08d10OpenPreIdProbeTable, &Ov08d10InitTable, &Ov08d10PreviewTable, 0, 0,
@@ -53,9 +56,27 @@ static const MTK_SENSOR_DESC Sensors[] = {
      OV08D10_PREVIEW_WIDTH, OV08D10_PREVIEW_HEIGHT, OV08D10_PREVIEW_PCLK, OV08D10_PREVIEW_LINE_LENGTH,
      OV08D10_PREVIEW_FRAME_LENGTH, OV08D10_PREVIEW_VBLANK_CONVERT, LANE_MBPS(OV08D10),
      OV08D10_MARGIN, OV08D10_MIN_SHUTTER, OV08D10_MAX_FRAME_LENGTH, 64u, OV08D10_MAX_GAIN, OV08D10_PREVIEW_FPS10,
-     CCM_OV08D10, 491u, 350u},
+     CCM_OV08D10, 491u, 350u, MTK_SENSOR_CSI_RAW10},
+    /* The shipping GC6153 table sets a 1600x1200 window, while the part and
+     * mode declaration are QVGA. The stock ID branch also uses a constant.
+     * Keep physical detection available without applying the mode table. */
+    {.Name = "gc6153", .Id = GC6153_SENSOR_ID, .Slot = MTK_SENSOR_SLOT_AUX_REAR,
+     .IdKind = MtkSensorIdGalaxyCore16, .ExposureKind = MtkSensorExposureUnsupported,
+     .RegisterBytes = 1, .Addresses = GC6153_ADDRESSES, .AddressCount = GC6153_ADDRESS_COUNT,
+     .PowerSteps = GC6153_POWER_STEPS, .Power = Gc6153Power},
+    {"gc030a", GC030A_SENSOR_ID, MTK_SENSOR_SLOT_AUX_REAR, MtkSensorIdGalaxyCore16, MtkSensorExposureGc030a, 1,
+     GC030A_ADDRESSES, GC030A_ADDRESS_COUNT, GC030A_LANES, GC030A_BAYER,
+     /* Init sets VGA; the stock preview table only opens the CSI output. */
+     GC030A_POWER_STEPS, Gc030aPower, 0, &Gc030aInitTable, 0, 0, 0,
+     &Gc030aStreamOnDerivedTable, &Gc030aStreamOffDerivedTable,
+     GC030A_PREVIEW_WIDTH, GC030A_PREVIEW_HEIGHT, GC030A_PREVIEW_PCLK, GC030A_PREVIEW_LINE_LENGTH,
+     GC030A_PREVIEW_FRAME_LENGTH, 0, LANE_MBPS(GC030A),
+     /* set_shutter() floors at 6; set_dummy() never programs frame length.
+      * Keep exposure within the frame budget for the advertised VGA mode. */
+     GC030A_MARGIN, 6u, GC030A_PREVIEW_FRAME_LENGTH, 64u, GC030A_MAX_GAIN, GC030A_PREVIEW_FPS10,
+     CCM_SHARED, 641u, 381u, MTK_SENSOR_CSI_RAW10},
 };
-static const uint8_t ProbeOrder[MTK_SENSOR_SLOTS][MTK_SENSOR_CANDIDATES] = {{0, 1}, {2, 3}};
+static const uint8_t ProbeOrder[MTK_SENSOR_SLOTS][MTK_SENSOR_CANDIDATES] = {{0, 1}, {2, 3}, {4, 5}};
 
 const MTK_SENSOR_DESC *MtkSensorCandidate(unsigned Slot, unsigned Index)
 {
@@ -163,12 +184,18 @@ static int ReadId(MTK_SENSOR *S, uint32_t *Id)
         if (Read(S, 0x300B, &A) || Read(S, 0x300C, &B)) return 0;
         *Id = ((uint32_t)A << 8) | B;
         return 1;
-    default:
+    case MtkSensorIdPaged16:
         if (S->Io.Transfer(S->Io.Context, S->Address, (const uint8_t[]){0xFD, 0x00}, 2, 0, 0)) return 0;
         if (Read(S, 0x00, &A) || Read(S, 0x01, &B)) return 0;
-        *Id = ((uint32_t)A << 8) | B;
-        return 1;
+        break;
+    case MtkSensorIdGalaxyCore16:
+        if (Read(S, 0xF0, &A) || Read(S, 0xF1, &B)) return 0;
+        break;
+    default:
+        return 0;
     }
+    *Id = ((uint32_t)A << 8) | B;
+    return 1;
 }
 
 static int Ready(const MTK_SENSOR_IO *Io)
@@ -221,11 +248,29 @@ MTK_SENSOR_STATUS MtkSensorProbe(MTK_SENSOR *S, const MTK_SENSOR_IO *Io, unsigne
         } else if (First == MtkSensorOk) {
             First = S->FailedStatus;
         }
-        if (PowerOff(S) != MtkSensorOk && First == MtkSensorOk) First = MtkSensorIoError;
+        if (PowerOff(S) != MtkSensorOk) {
+            if (First == MtkSensorOk) First = MtkSensorIoError;
+            /* The AUX candidates share their switched rails. */
+            if (Slot == MTK_SENSOR_SLOT_AUX_REAR) break;
+        }
     }
     S->Desc = 0;
     for (C = 0; C < MTK_SENSOR_CANDIDATES; C++) S->ProbedIds[C] = Probed[C];
     return First == MtkSensorOk ? MtkSensorNotFound : First;
+}
+
+static MTK_SENSOR_STATUS VerifyAuxId(MTK_SENSOR *S)
+{
+    uint32_t Id;
+    unsigned Attempt;
+    int Answered = 0;
+    S->Step = MtkSensorStepIdentify;
+    for (Attempt = 0; Attempt < MTK_SENSOR_ID_ATTEMPTS; ++Attempt) {
+        if (!ReadId(S, &Id)) continue;
+        if (Id == S->Desc->Id) return MtkSensorOk;
+        Answered = 1;
+    }
+    return Fail(S, Answered ? MtkSensorNotFound : MtkSensorIoError, 0xF0);
 }
 
 MTK_SENSOR_STATUS MtkSensorOpen(MTK_SENSOR *S)
@@ -235,7 +280,12 @@ MTK_SENSOR_STATUS MtkSensorOpen(MTK_SENSOR *S)
     if (S->Powered) return MtkSensorState;
     D = S->Desc;
     S->FailedStatus = MtkSensorOk;
+    if (!D->CsiDataType) {
+        S->Step = MtkSensorStepMode;
+        return Fail(S, MtkSensorUnsupported, 0);
+    }
     R = PowerOn(S);
+    if (R == MtkSensorOk && D->Slot == MTK_SENSOR_SLOT_AUX_REAR) R = VerifyAuxId(S);
     if (R == MtkSensorOk) { S->Step = MtkSensorStepInit; R = RunTable(S, D->BeforeId); }
     if (R == MtkSensorOk) R = RunTable(S, D->Init);
     if (R == MtkSensorOk) { S->Step = MtkSensorStepMode; R = RunTable(S, D->Mode); }
@@ -262,6 +312,24 @@ MTK_SENSOR_STATUS MtkSensorStream(MTK_SENSOR *S, int On)
 
 static uint32_t Clamp(uint32_t V, uint32_t Low, uint32_t High) { return V < Low ? Low : V > High ? High : V; }
 
+static MTK_SENSOR_STATUS SetGc030aExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t Gain)
+{
+    static const uint16_t AnalogGain[] = {64, 91, 126, 178, 242};
+    unsigned Stage = sizeof(AnalogGain) / sizeof(AnalogGain[0]) - 1u;
+    uint32_t PreGain;
+    MTK_SENSOR_STATUS R;
+
+    while (Gain < AnalogGain[Stage]) --Stage;
+    PreGain = 64u * Gain / AnalogGain[Stage];
+    R = Write(S, 0xFE, 0x00);
+    if (!R) R = Write(S, 0x04, (uint8_t)Lines);
+    if (!R) R = Write(S, 0x03, (uint8_t)((Lines >> 8) & 0x0Fu));
+    if (!R) R = Write(S, 0xB6, (uint8_t)Stage);
+    if (!R) R = Write(S, 0xB1, (uint8_t)(PreGain >> 6));
+    if (!R) R = Write(S, 0xB2, (uint8_t)((PreGain << 2) & 0xFCu));
+    return R;
+}
+
 MTK_SENSOR_STATUS MtkSensorSetExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t GainQ10)
 {
     const MTK_SENSOR_DESC *D; uint32_t Fl, Gain, Reg, V; MTK_SENSOR_STATUS R = MtkSensorOk;
@@ -270,10 +338,9 @@ MTK_SENSOR_STATUS MtkSensorSetExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t G
     D = S->Desc;
     S->Step = MtkSensorStepExposure;
     /* write_shutter(): stretch the frame when the exposure needs it. */
-    Fl = Lines > D->FrameLength - D->Margin ? Lines + D->Margin : D->FrameLength;
-    if (Fl > D->MaxFrameLength) Fl = D->MaxFrameLength;
     Lines = Clamp(Lines, D->MinShutter, D->MaxFrameLength - D->Margin);
-    Gain = Clamp((GainQ10 + 8u) / 16u, D->MinGain, D->MaxGain);
+    Fl = Lines > D->FrameLength - D->Margin ? Lines + D->Margin : D->FrameLength;
+    Gain = Clamp(GainQ10 / 16u + (GainQ10 % 16u >= 8u), D->MinGain, D->MaxGain);
     switch (D->ExposureKind) {
     case MtkSensorExposureOv13b10:
     case MtkSensorExposureOv13855:
@@ -305,7 +372,7 @@ MTK_SENSOR_STATUS MtkSensorSetExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t G
         if (!R) R = Write(S, 0x3508, (uint8_t)(Reg >> 8));
         if (!R) R = Write(S, 0x3509, (uint8_t)Reg);
         break;
-    default:
+    case MtkSensorExposureOv08d10:
         /* The stock long-exposure branch (beyond max_frame_length) is never
          * reached: the exposure is clamped below it. */
         Fl &= ~1u;
@@ -324,6 +391,11 @@ MTK_SENSOR_STATUS MtkSensorSetExposure(MTK_SENSOR *S, uint32_t Lines, uint32_t G
         if (!R) R = Write(S, 0x24, (uint8_t)(Gain / 4u));
         if (!R) R = Write(S, 0x01, 0x01);
         break;
+    case MtkSensorExposureGc030a:
+        R = SetGc030aExposure(S, Lines, Gain);
+        break;
+    default:
+        return Fail(S, MtkSensorUnsupported, 0);
     }
     if (R == MtkSensorOk) { S->FrameLength = Fl; S->Lines = Lines; S->Gain = Gain; }
     return R;
@@ -341,6 +413,7 @@ MTK_SENSOR_STATUS MtkSensorClose(MTK_SENSOR *S)
 void MtkSensorAeLimits(const MTK_SENSOR_DESC *D, MTK_ISP_AE_LIMITS *L)
 {
     uint32_t Slow = D->FrameLength * 2u;
+    if (!D->CsiDataType) { *L = (MTK_ISP_AE_LIMITS){0}; return; }
     if (Slow > D->MaxFrameLength) Slow = D->MaxFrameLength;
     L->MinLines = D->MinShutter;
     L->MaxLines = D->FrameLength - D->Margin;
@@ -354,12 +427,14 @@ void MtkSensorAeLimits(const MTK_SENSOR_DESC *D, MTK_ISP_AE_LIMITS *L)
 
 void MtkSensorInitialExposure(const MTK_SENSOR_DESC *D, uint32_t *Lines, uint32_t *GainQ10)
 {
+    if (!D->CsiDataType) { *Lines = *GainQ10 = 0; return; }
     *Lines = (D->FrameLength - D->Margin) / 4u;
     *GainQ10 = 1024u;
 }
 
 uint64_t MtkSensorFrameIntervalFor(const MTK_SENSOR_DESC *D, uint32_t FrameLength)
 {
+    if (!D->CsiDataType) return 0;
     return (uint64_t)FrameLength * D->LineLength * 10000000u / D->Pclk;
 }
 

@@ -137,4 +137,70 @@
 #define OV08D10_POWER_ON {{MtkSensorPinMclk, 1, 0u}, {MtkSensorPinPdn, 0, 0u}, {MtkSensorPinRst, 0, 0u}, {MtkSensorPinDovdd, 1, 0u}, {MtkSensorPinAvdd, 1, 0u}, {MtkSensorPinDvdd, 1, 0u}, {MtkSensorPinAfvdd, 1, 2u}, {MtkSensorPinPdn, 0, 0u}, {MtkSensorPinPdn, 1, 0u}, {MtkSensorPinRst, 1, 5u}}
 #define OV08D10_POWER_STEPS 10u
 
+/* gc6153_mipi_raw: slot MAIN2 (cam2), I2C2 */
+#define GC6153_ADDRESSES {0x40}
+#define GC6153_ADDRESS_COUNT 1u
+#define GC6153_LANES 1u
+#define GC6153_BAYER 0u  /* RGGB */
+#define GC6153_RAW_BITS 0u
+#define GC6153_MCLK_MHZ 24u
+#define GC6153_MARGIN 16u
+#define GC6153_MIN_SHUTTER 4u
+#define GC6153_MAX_FRAME_LENGTH 16383u
+#define GC6153_MIN_GAIN 73u
+#define GC6153_MAX_GAIN 4096u
+#define GC6153_AE_SHUTTER_DELAY 0u
+#define GC6153_AE_GAIN_DELAY 0u
+#define GC6153_PREVIEW_WIDTH 320u
+#define GC6153_PREVIEW_HEIGHT 240u
+#define GC6153_PREVIEW_PCLK 24000000u
+#define GC6153_PREVIEW_LINE_LENGTH 1579u
+#define GC6153_PREVIEW_FRAME_LENGTH 506u
+#define GC6153_PREVIEW_PIXEL_RATE 14400000u
+#define GC6153_PREVIEW_FPS10 300u
+#define GC6153_PREVIEW_SETTLE 85u
+#define GC6153_CAPTURE_WIDTH 320u
+#define GC6153_CAPTURE_HEIGHT 240u
+#define GC6153_CAPTURE_PCLK 24000000u
+#define GC6153_CAPTURE_LINE_LENGTH 1579u
+#define GC6153_CAPTURE_FRAME_LENGTH 506u
+#define GC6153_CAPTURE_PIXEL_RATE 14400000u
+#define GC6153_CAPTURE_FPS10 300u
+#define GC6153_CAPTURE_SETTLE 85u
+#define GC6153_POWER_ON {{MtkSensorPinMclk, 1, 0u}, {MtkSensorPinPdn, 1, 0u}, {MtkSensorPinDovdd, 1, 0u}, {MtkSensorPinAvdd, 1, 0u}, {MtkSensorPinDvdd, 1, 0u}, {MtkSensorPinPdn, 0, 0u}}
+#define GC6153_POWER_STEPS 6u
+
+/* gc030a_mipi_raw: slot MAIN2 (cam2), I2C2 */
+#define GC030A_ADDRESSES {0x21}
+#define GC030A_ADDRESS_COUNT 1u
+#define GC030A_LANES 1u
+#define GC030A_BAYER 3u  /* BGGR */
+#define GC030A_RAW_BITS 10u
+#define GC030A_MCLK_MHZ 24u
+#define GC030A_MARGIN 16u
+#define GC030A_MIN_SHUTTER 4u
+#define GC030A_MAX_FRAME_LENGTH 4595u
+#define GC030A_MIN_GAIN 73u
+#define GC030A_MAX_GAIN 4096u
+#define GC030A_AE_SHUTTER_DELAY 0u
+#define GC030A_AE_GAIN_DELAY 0u
+#define GC030A_PREVIEW_WIDTH 640u
+#define GC030A_PREVIEW_HEIGHT 480u
+#define GC030A_PREVIEW_PCLK 24000000u
+#define GC030A_PREVIEW_LINE_LENGTH 1579u
+#define GC030A_PREVIEW_FRAME_LENGTH 506u
+#define GC030A_PREVIEW_PIXEL_RATE 14400000u
+#define GC030A_PREVIEW_FPS10 300u
+#define GC030A_PREVIEW_SETTLE 85u
+#define GC030A_CAPTURE_WIDTH 640u
+#define GC030A_CAPTURE_HEIGHT 480u
+#define GC030A_CAPTURE_PCLK 24000000u
+#define GC030A_CAPTURE_LINE_LENGTH 1579u
+#define GC030A_CAPTURE_FRAME_LENGTH 506u
+#define GC030A_CAPTURE_PIXEL_RATE 14400000u
+#define GC030A_CAPTURE_FPS10 300u
+#define GC030A_CAPTURE_SETTLE 85u
+#define GC030A_POWER_ON {{MtkSensorPinMclk, 1, 0u}, {MtkSensorPinPdn, 1, 5u}, {MtkSensorPinRst, 1, 5u}, {MtkSensorPinDovdd, 1, 0u}, {MtkSensorPinAvdd, 1, 0u}, {MtkSensorPinDvdd, 1, 0u}, {MtkSensorPinPdn, 0, 5u}, {MtkSensorPinRst, 0, 5u}, {MtkSensorPinPdn, 1, 5u}, {MtkSensorPinRst, 1, 5u}, {MtkSensorPinPdn, 0, 0u}, {MtkSensorPinRst, 0, 0u}}
+#define GC030A_POWER_STEPS 12u
+
 #endif

@@ -208,7 +208,7 @@ def uses_modem_cooling(ssdt):
 
 
 def peripheral_features(table_id, data):
-    """Distinguish revisions that share a hardware ID in the T70 tables."""
+    """Identify peripheral contracts in the T70 ACPI tables."""
     found = set()
     if table_id == 'T70SENS' and b'SNS0\x08_HID\x0dHANA67A0\0' in data:
         found.add('scp_sensors')
@@ -225,6 +225,12 @@ def peripheral_features(table_id, data):
             die('CAMS has only one of the two rear lens connections')
         if endpoints:
             found.add('rear_focus')
+        aux_hub = b'CAMS\x08_HID\x0dHANA67AF\0' in data
+        aux_endpoint = b'CAM2\x08_HID\x0dHANA67B1\0' in data
+        if aux_hub != aux_endpoint:
+            die('CAMS HANA67AF and CAM2 HANA67B1 must appear together')
+        if aux_hub:
+            found.add('rear_aux')
     if table_id == 'DSDT' and b'KPD0\x08_HID\x0dHANA6790\0' in data:
         found.add('physical_buttons')
     if table_id == 'T70BTIF' and b'CNTS\x08_HID\x0dHANA679C\0' in data:
@@ -327,13 +333,30 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
     conflicts = {'mtkdisplay.inf', 'mtkmali.inf', 'mtkmaliboard.inf', 'mtkmalisoc.inf', 'malikm.inf'}
     if 'maliwddm.inf' in names and (names & conflicts or 'mtkspm.inf' not in names):
         die('the Mali display driver needs MtkSpm and exclusive ownership of the display')
+    auxiliary_ids = {'HANA67AF', 'HANA67B1'}
+    auxiliary = bool(firmware_ids & auxiliary_ids) or 'rear_aux' in features
+    if auxiliary:
+        if not auxiliary_ids <= firmware_ids or 'HANA67AB' in firmware_ids:
+            die('CAM2 firmware requires CAMS HANA67AF and CAM2 HANA67B1')
+        features = set(features) | {'rear_aux', 'rear_focus', 'camera_i2c2'}
+    camera_hub_id = 'HANA67AF' if auxiliary else 'HANA67AB'
+    base_cameras = {'HANA67A9', 'HANA67AA'}
     bindings, providers = {}, {}
     for name, inf_name in packages.items():
         folder = src / name
         inf = folder / inf_name
         ids = {value[5:] for value in hardware_ids(inf) if re.fullmatch(r'ACPI\\HANA[0-9A-F]{4}', value)}
-        if ids - firmware_ids:
-            die(f'{name} advertises IDs absent from boot_b: {", ".join(sorted(ids - firmware_ids))}')
+        absent_ids = ids - firmware_ids
+        if name == 'MtkCameraHub':
+            if 'HANA67AF' in ids and 'HANA67AB' not in ids:
+                die('MtkCameraHub for HANA67AF must also bind HANA67AB')
+            if camera_hub_id in (ids & firmware_ids):
+                absent_ids -= {'HANA67AB', 'HANA67AF'}
+        elif name == 'MtkCamera' and base_cameras <= (ids & firmware_ids):
+            absent_ids.discard('HANA67B1')
+        if absent_ids:
+            die(f'{name} advertises IDs absent from boot_b: {", ".join(sorted(absent_ids))}')
+        ids &= firmware_ids
         if ids:
             bindings[name] = sorted(ids)
         if not is_extension(inf):
@@ -456,9 +479,10 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         ('physical_buttons', 'HANA6790', 'MtkButtons', (0, 1, 5, 0), 'MtkButtons.sys'),
         ('display_i2c5', 'HANA6789', 'MtkI2c', (0, 1, 4, 4), 'MtkI2c.sys'),
         ('camera_i2c2', 'HANA6789', 'MtkI2c', (0, 1, 4, 3), 'MtkI2c.sys'),
-        ('rear_focus', 'HANA67AB', 'MtkCameraHub', (0, 1, 1, 2), 'MtkCameraHub.sys'),
+        ('rear_focus', camera_hub_id, 'MtkCameraHub', (0, 1, 1, 2), 'MtkCameraHub.sys'),
         ('rear_focus', 'HANA67A9', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
         ('rear_focus', 'HANA67AA', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
+        ('rear_aux', 'HANA67B1', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
         ('radio_temperature', 'HANA6795', 'MtkBtif', (1, 0, 9, 0), 'MtkBtif.sys'),
         ('radio_temperature', 'HANA679C', 'MtkThermal', (0, 1, 5, 0), 'MtkThermal.sys'),
     ):

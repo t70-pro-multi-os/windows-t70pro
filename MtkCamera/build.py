@@ -14,6 +14,7 @@ import argparse
 import configparser
 import json
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,7 @@ HUB = CAMERA / "Hub"
 HUB_SOURCES = [HUB / "Driver.c", CAMERA / "CameraHubCore.c", CAMERA / "CameraSoc.c",
                CAMERA / "CameraSensor.c", SENSORS / "MtkSensorTables.c"]
 HUB_INF = HUB / "MtkCameraHub.inf"
-HUB_ID = r"ACPI\HANA67AB"
+HUB_IDS = (r"ACPI\HANA67AB", r"ACPI\HANA67AF")
 DECODER = wdk.ROOT / "Platforms/Teclast/t70proPkg/Tools/decode-camera-diag.py"
 
 
@@ -38,7 +39,8 @@ def check_inf():
     inf.read(HUB_INF)
     if (inf["Version"]["Class"] != "System"
             or dict(inf["Manufacturer"]) != {"%Provider%": "Models,NTarm64.10.0...26100"}
-            or dict(inf["Models.NTarm64.10.0...26100"]) != {"%Description%": f"Install,{HUB_ID}"}
+            or dict(inf["Models.NTarm64.10.0...26100"]) != {
+                "%Description%": f"Install,{HUB_IDS[0]}", "%Aux.Description%": f"Install,{HUB_IDS[1]}"}
             or set(inf["SourceDisksFiles"]) != {"MtkCameraHub.sys"}
             or inf["Install.NT.Wdf"]["KmdfService"] != "MtkCameraHub,Wdf"
             or inf["Wdf"]["KmdfLibraryVersion"] != "1.33"):
@@ -87,7 +89,12 @@ def check_decoder(work):
     report = wdk.run(sys.executable, "-I", DECODER, record)
     if "MtkCameraHub record" not in report or "events (21 logged, last 16)" not in report:
         raise SystemExit("decode-camera-diag.py: report")
-    return f"{len(expected)} record fields and the event ring decode as laid out"
+    legacy = bytearray.fromhex(record)[:0x230]
+    struct.pack_into("<II", legacy, 4, 1, len(legacy))
+    previous = json.loads(wdk.run(sys.executable, "-I", DECODER, "--json", legacy.hex()))
+    if previous["Slots"] != decoded["Slots"][:2] or previous["Events"] != events:
+        raise SystemExit("decode-camera-diag.py: legacy record")
+    return f"{len(expected)} record fields, the event ring, and the original two-slot record decode as laid out"
 
 
 def main():
@@ -113,7 +120,8 @@ def main():
             "MmMapIoSpaceEx", "IoGetDeviceInterfaces", "KeStallExecutionProcessor"))
         shutil.copyfile(HUB_INF, package / HUB_INF.name)
         report.update({
-            "hardware_id": HUB_ID,
+            "hardware_id": HUB_IDS[0],
+            "hardware_ids": HUB_IDS,
             "status": "ARM64 KMDF linked, unsigned",
             "files_sha256": {path.name: wdk.sha256(path) for path in sorted(package.iterdir())},
             "host_tests": tests,

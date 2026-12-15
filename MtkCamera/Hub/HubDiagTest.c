@@ -42,11 +42,12 @@ int main(void)
     FIELD(Acquired); FIELD(Starts); FIELD(StartFailures); FIELD(Stops); FIELD(FlashOns);
     FIELD(BufferCount); FIELD(BufferBytes); FIELD(InterfaceRefs); FIELD(Opens); FIELD(Closes);
     FIELD(EventCount);
-    for (I = 0; I < 2; I++) {
+    for (I = 0; I < 3; I++) {
+        const MTK_CAMERA_HUB_DIAG_SLOT *S = I < 2 ? &R.Slots[I] : &R.AuxSlot;
         printf("Slots.%u.Probe %u\nSlots.%u.SensorId %u\nSlots.%u.ProbedId0 %u\nSlots.%u.ProbedId1 %u\n"
                "Slots.%u.Failed %u\nSlots.%u.Size %u\nSlots.%u.Route %u\n",
-               I, R.Slots[I].Probe, I, R.Slots[I].SensorId, I, R.Slots[I].ProbedId[0], I,
-               R.Slots[I].ProbedId[1], I, R.Slots[I].Failed, I, R.Slots[I].Size, I, R.Slots[I].Route);
+               I, S->Probe, I, S->SensorId, I, S->ProbedId[0], I,
+               S->ProbedId[1], I, S->Failed, I, S->Size, I, S->Route);
     }
     for (I = 0; I < 6; I++) printf("BufferPhysical.%u %u\n", I, R.BufferPhysical[I]);
     return 0;

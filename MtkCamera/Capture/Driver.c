@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* MtkCamera.sys device side: one AVStream device per camera slot
- * (ACPI\HANA67A9 rear, ACPI\HANA67AA front). The filter factory is created
+ * (CAM0 rear, CAM1 front, CAM2 auxiliary rear). The filter factory is created
  * only once the camera hub has answered for the slot, because the formats
  * come from its streaming mode. The hub is found by its device interface,
  * opened through IRP_MN_QUERY_INTERFACE, and watched with target device
@@ -528,32 +528,37 @@ static void CaptureQueueWork(CAPTURE_DEVICE *Dev, ULONG Flags)
 
 /* ---- Device dispatch ---------------------------------------------------- */
 
-static BOOLEAN CaptureHasId(PCWSTR Ids, ULONG Chars, PCWSTR Id)
-{
-    for (ULONG I = 0; I < Chars; ++I) {
-        ULONG J = 0;
-        while (Id[J] && I + J < Chars && RtlUpcaseUnicodeChar(Ids[I + J]) == Id[J]) ++J;
-        if (!Id[J]) return TRUE;
-    }
-    return FALSE;
-}
-
 static NTSTATUS CaptureSlot(PDEVICE_OBJECT Pdo, ULONG *Slot)
 {
+    static const struct {
+        PCWSTR HardwareId;
+        ULONG Slot;
+    } Cameras[] = {
+        {L"ACPI\\HANA67A9", MTK_CAMERA_SLOT_REAR},
+        {L"ACPI\\HANA67AA", MTK_CAMERA_SLOT_FRONT},
+        {L"ACPI\\HANA67B1", MTK_CAMERA_SLOT_AUX_REAR},
+    };
     WCHAR Ids[256];
     ULONG Length = 0;
-    NTSTATUS Status;
-    RtlZeroMemory(Ids, sizeof(Ids));
-    Status = IoGetDeviceProperty(Pdo, DevicePropertyHardwareID, sizeof(Ids) - sizeof(WCHAR), Ids, &Length);
+    NTSTATUS Status = IoGetDeviceProperty(Pdo, DevicePropertyHardwareID, sizeof(Ids), Ids, &Length);
     if (!NT_SUCCESS(Status)) return Status;
-    Length /= sizeof(WCHAR);
-    if (CaptureHasId(Ids, Length, L"HANA67AA")) {
-        *Slot = MTK_CAMERA_SLOT_FRONT;
-        return STATUS_SUCCESS;
-    }
-    if (CaptureHasId(Ids, Length, L"HANA67A9")) {
-        *Slot = MTK_CAMERA_SLOT_REAR;
-        return STATUS_SUCCESS;
+    if (Length < 2 * sizeof(WCHAR) || Length > sizeof(Ids) || Length % sizeof(WCHAR))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    ULONG Chars = Length / sizeof(WCHAR);
+    if (Ids[Chars - 2] || Ids[Chars - 1]) return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    for (ULONG I = 0; I < Chars && Ids[I];) {
+        UNICODE_STRING Id;
+        RtlInitUnicodeString(&Id, &Ids[I]);
+        for (ULONG J = 0; J < RTL_NUMBER_OF(Cameras); ++J) {
+            UNICODE_STRING Expected;
+            RtlInitUnicodeString(&Expected, Cameras[J].HardwareId);
+            if (RtlEqualUnicodeString(&Id, &Expected, TRUE)) {
+                *Slot = Cameras[J].Slot;
+                return STATUS_SUCCESS;
+            }
+        }
+        I += Id.Length / sizeof(WCHAR) + 1;
     }
     return STATUS_DEVICE_CONFIGURATION_ERROR;
 }

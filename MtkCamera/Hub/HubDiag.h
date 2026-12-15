@@ -3,8 +3,8 @@
 #define MTK_CAMERA_HUB_DIAG_H_
 /*
  * Diagnostic record: REG_BINARY "MtkCameraHubDiag" under the CAMS device's
- * Device Parameters key (Enum\ACPI\HANA67AB\<instance>\Device Parameters),
- * rewritten whole at each write. Version 1, little-endian, naturally aligned
+ * Device Parameters key (Enum\ACPI\HANA67AB or HANA67AF).
+ * Version 2 appends the auxiliary slot to the original little-endian record,
  * with no padding; the offsets below are checked at compile time and
  * mirrored by Platforms/Teclast/t70proPkg/Tools/decode-camera-diag.py.
  *
@@ -31,12 +31,13 @@
  * Buffers (0x100): count, bytes each, physical addresses.
  * Interface (0x120): interface references, opens, closes, events logged.
  * Events (0x130): ring of the last 16 events, entry EventCount % 16 is next.
+ * Auxiliary slot (0x230): the probe and CSI route for cam2.
  */
 #include <stdint.h>
 #include <stddef.h>
 
 #define MTK_CAMERA_HUB_DIAG_MAGIC 0x4748434dU /* "MCHG" */
-#define MTK_CAMERA_HUB_DIAG_VERSION 1U
+#define MTK_CAMERA_HUB_DIAG_VERSION 2U
 #define MTK_CAMERA_HUB_DIAG_EVENTS 16U
 
 typedef enum {
@@ -65,6 +66,8 @@ typedef enum {
 #define MTK_CAMERA_HUB_DIAG_REAR_OPEN  0x0040U
 #define MTK_CAMERA_HUB_DIAG_FRONT_OPEN 0x0080U
 #define MTK_CAMERA_HUB_DIAG_STREAMED   0x0100U /* a stream ran since DeviceAdd */
+#define MTK_CAMERA_HUB_DIAG_AUX_LAYOUT 0x0200U
+#define MTK_CAMERA_HUB_DIAG_AUX_OPEN   0x0400U
 
 /* StageMask bits; hub core stages (MTK_HUB_STAGE) are 16 + stage. */
 typedef enum {
@@ -94,17 +97,18 @@ typedef enum {
   MtkCameraHubEventFlash = 6,     /* Detail on, Value timeout ms, Status NTSTATUS */
   MtkCameraHubEventLease = 7,     /* Detail 1 query, 2 acquire; Status NTSTATUS */
   MtkCameraHubEventTarget = 8,    /* Detail resource index (I2C 0-6, GPIO 16-24,
-                                     clock 32-33), Status NTSTATUS.
+                                     clock 32-34), Status NTSTATUS.
                                      GPIO Value 0 open, 1 initial low write. */
   MtkCameraHubEventExposure = 9,  /* Status NTSTATUS, Value lines */
   MtkCameraHubEventBuffers = 10,  /* Status NTSTATUS, Value bytes each */
-  MtkCameraHubEventFocus = 11     /* Detail actuator address, Value focus code */
+  MtkCameraHubEventFocus = 11,    /* Detail actuator address, Value focus code */
+  MtkCameraHubEventPresence = 12  /* Detail requested ACPI presence, Status NTSTATUS */
 } MTK_CAMERA_HUB_EVENT_KIND;
 
 typedef struct {
   uint32_t Ms;        /* ms since boot */
   uint8_t Kind;       /* MTK_CAMERA_HUB_EVENT_KIND */
-  uint8_t Slot;       /* 0 rear, 1 front, 0xff none */
+  uint8_t Slot;       /* 0 rear, 1 front, 2 rear auxiliary, 0xff none */
   uint8_t Stage;      /* hub core stage at the event */
   uint8_t Detail;
   uint32_t Status;
@@ -118,7 +122,7 @@ typedef struct {
   uint32_t Failed;    /* sensor step | status << 8 | register << 16 */
   uint32_t Size;      /* width | height << 16 */
   uint32_t Route;     /* port | half << 8 | lanes << 16 | found << 24 */
-  uint32_t Reserved;
+  uint32_t Reserved; /* version 2 CSI data type; zero when no stream mode is available */
 } MTK_CAMERA_HUB_DIAG_SLOT;
 
 typedef struct {
@@ -134,12 +138,13 @@ typedef struct {
   uint32_t CamsvStatus;
   uint32_t Capture;       /* found | mux << 8 | layout << 16 */
   uint32_t Tries;         /* route tries | capture tries << 16 */
-  uint32_t Lines;         /* MTK_HUB_LINE bit mask | clock on (rear, front) << 16 */
+  uint32_t Lines;         /* MTK_HUB_LINE bit mask | sensor clocks << 16 */
   uint32_t IsrCalls, DpcCalls, Sofs, Dones, Errors, Overruns, Published, Discarded;
   uint32_t Resyncs, NoBuffer, ArmFailures, Acquired, Starts, StartFailures, Stops, FlashOns;
   uint32_t BufferCount, BufferBytes, BufferPhysical[6];
   uint32_t InterfaceRefs, Opens, Closes, EventCount;
   MTK_CAMERA_HUB_DIAG_EVENT Events[MTK_CAMERA_HUB_DIAG_EVENTS];
+  MTK_CAMERA_HUB_DIAG_SLOT AuxSlot;
 } MTK_CAMERA_HUB_DIAG_RECORD;
 
 #define MTK_CAMERA_HUB_DIAG_ASSERT(X, M) _Static_assert(X, M)
@@ -153,6 +158,7 @@ MTK_CAMERA_HUB_DIAG_ASSERT(offsetof(MTK_CAMERA_HUB_DIAG_RECORD, IsrCalls) == 0x0
 MTK_CAMERA_HUB_DIAG_ASSERT(offsetof(MTK_CAMERA_HUB_DIAG_RECORD, BufferCount) == 0x100, "buffers");
 MTK_CAMERA_HUB_DIAG_ASSERT(offsetof(MTK_CAMERA_HUB_DIAG_RECORD, InterfaceRefs) == 0x120, "interface");
 MTK_CAMERA_HUB_DIAG_ASSERT(offsetof(MTK_CAMERA_HUB_DIAG_RECORD, Events) == 0x130, "events");
-MTK_CAMERA_HUB_DIAG_ASSERT(sizeof(MTK_CAMERA_HUB_DIAG_RECORD) == 0x230, "record size");
+MTK_CAMERA_HUB_DIAG_ASSERT(offsetof(MTK_CAMERA_HUB_DIAG_RECORD, AuxSlot) == 0x230, "aux slot");
+MTK_CAMERA_HUB_DIAG_ASSERT(sizeof(MTK_CAMERA_HUB_DIAG_RECORD) == 0x250, "record size");
 
 #endif
