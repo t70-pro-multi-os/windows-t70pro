@@ -19,14 +19,73 @@ LONG InterlockedCompareExchange(volatile LONG *P,LONG V,LONG C){__atomic_compare
 void *ExAllocatePool2(uint64_t,size_t N,ULONG){if(Fail)return nullptr;++Alloc;return calloc(1,N);}
 void ExFreePoolWithTag(void *P,ULONG){++Freed;free(P);}
 struct Parent:IUnknown {volatile LONG Refs=1;ULONG AddRef()override{return InterlockedIncrement(&Refs);}ULONG Release()override{return InterlockedDecrement(&Refs);}};
+struct EventSink:IPortEvents {
+ ULONG Refs=1,Adds=0,Signals=0;
+ MtkTopologyMiniport *CloseDuringSignal=nullptr;
+ ULONG AddRef()override{return ++Refs;}
+ ULONG Release()override{return --Refs;}
+ void AddEventToEventList(PKSEVENT_ENTRY E)override{C(E&&Refs==2);++Adds;}
+ void GenerateEventList(GUID *Set,ULONG Id,BOOLEAN PinEvent,ULONG Pin,BOOLEAN NodeEvent,ULONG Node)override{
+  C(Set&&Set->Data1==0xdd4f192e&&Id==1&&PinEvent&&Pin==1&&!NodeEvent&&Node==ULONG(-1)&&Refs==2);
+  ++Signals;
+  if(CloseDuringSignal)C(CloseDuringSignal->Close()==STATUS_DEVICE_NOT_READY);
+ }
+};
 struct Port:IPortTopology {
  ULONG Refs=1;ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
+ EventSink Events;
  NTSTATUS Init(void *,void *,PUNKNOWN,PUNKNOWN,PRESOURCELIST)override{assert(false);return STATUS_NOT_SUPPORTED;}
+ NTSTATUS QueryInterface(const GUID &Id,void **Out)override{
+  if(Id.Data1!=0xa80f29c4)return STATUS_NOT_SUPPORTED;
+  *Out=static_cast<IPortEvents *>(&Events);Events.AddRef();return STATUS_SUCCESS;
+ }
 };
 static MtkTopologyMiniport *GateObject;
 static void CloseDuringCall(){
  C(GateObject->Close()==STATUS_DEVICE_NOT_READY);
  PPCFILTER_DESCRIPTOR D=(PPCFILTER_DESCRIPTOR)1;C(GateObject->GetDescription(&D)==STATUS_DEVICE_NOT_READY&&D==(void*)1);
+}
+static void TestWiredJack(){
+ Parent P;Port Port;MtkTopologyMiniport *M=nullptr;
+ C(MtkTopologyMiniport::CreateWithJack(&P,&M)==0&&M);
+ C(M->Init(&P,nullptr,&Port)==0&&Port.Events.Refs==2);
+ PPCFILTER_DESCRIPTOR D=nullptr;
+ C(M->GetDescription(&D)==0&&D->AutomationTable&&D->PinCount==2&&D->ConnectionCount==1);
+ const auto A=static_cast<const PCAUTOMATION_TABLE *>(D->AutomationTable);
+ C(A->PropertyCount==2&&A->EventCount==1);
+ ULONG Pin=1,W[16]={};
+ PCPROPERTY_REQUEST R={};
+ R.MajorTarget=M;R.PropertyItem=&A->Properties[0];
+ R.Verb=1;R.Instance=&Pin;R.InstanceSize=sizeof(Pin);
+ C(R.PropertyItem->Handler(&R)==STATUS_BUFFER_OVERFLOW&&R.ValueSize==sizeof(W));
+ R.Value=W;R.ValueSize=sizeof(W)-1;
+ C(R.PropertyItem->Handler(&R)==STATUS_BUFFER_TOO_SMALL&&W[0]==0);
+ R.ValueSize=sizeof(W);
+ Pin=0;C(R.PropertyItem->Handler(&R)==STATUS_INVALID_PARAMETER);Pin=1;
+ C(R.PropertyItem->Handler(&R)==0&&W[0]==sizeof(W)&&W[1]==2);
+ C(W[2]==3&&W[7]==1&&W[8]==1&&W[9]==3&&W[11]==7&&W[14]==0&&W[15]==0);
+
+ const auto E=static_cast<const PCEVENT_ITEM *>(A->Events);
+ KSEVENT_ENTRY Entry;
+ PCEVENT_REQUEST Event={};
+ Event.MajorTarget=M;Event.EventItem=E;Event.EventEntry=&Entry;
+ Event.Verb=PCEVENT_VERB_SUPPORT;C(E->Handler(&Event)==0);
+ Event.Verb=PCEVENT_VERB_ADD;C(E->Handler(&Event)==0&&Port.Events.Adds==1);
+ M->JackConnected(true);M->JackConnected(true);
+ C(Port.Events.Signals==1&&R.PropertyItem->Handler(&R)==0&&W[8]==1&&W[15]==1);
+ M->JackConnected(false);
+ C(Port.Events.Signals==2&&R.PropertyItem->Handler(&R)==0&&W[8]==1&&W[15]==0);
+ R.PropertyItem=&A->Properties[1];R.ValueSize=sizeof(W);
+ C(R.PropertyItem->Handler(&R)==0&&R.ValueSize==24&&W[1]==2&&W[3]==0&&W[5]==1);
+ Event.Verb=PCEVENT_VERB_REMOVE;C(E->Handler(&Event)==0);
+
+ Port.Events.CloseDuringSignal=M;
+ M->JackConnected(true);
+ C(Port.Events.Signals==3&&Port.Events.Refs==2);
+ C(M->Close()==0&&Port.Events.Refs==1);
+ M->JackConnected(false);
+ C(Port.Events.Signals==3&&R.PropertyItem->Handler(&R)==STATUS_DEVICE_NOT_READY);
+ C(M->Release()==0&&P.Refs==1&&Alloc==Freed);
 }
 int main(){
  Parent P;Port Port;MtkTopologyMiniport *M=nullptr;
@@ -103,5 +162,6 @@ int main(){
  C(M->GetDescription(&Rejected)==STATUS_DEVICE_NOT_READY&&Rejected==(void*)1);
  CallContinue=true;Active.join();C(Racing&&P.Refs==2);C(M->Close()==0);
  C(M->Release()==0&&P.Refs==1&&Alloc==Freed);
- printf("MtkTopologyMiniport: %u checks and 80000 reference pairs; metadata only, no controls or hardware\n",Checks.load());
+ TestWiredJack();
+ printf("MtkTopologyMiniport: %u checks and 80000 reference pairs, including shared jack notifications\n",Checks.load());
 }
