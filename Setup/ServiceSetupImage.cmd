@@ -27,18 +27,18 @@ set "mounted="
 if not exist "%RESULT%" mkdir "%RESULT%"
 >"%RESULT%\completion.txt" echo RUNNING
 >"%LOG%" echo MT6789 Setup image servicing
-if not exist "%WIM%" call :Fail "%WIM% not found" & exit /b 1
-if not exist "%PAYLOAD%\winpe.txt" call :Fail "%PAYLOAD%\winpe.txt not found" & exit /b 1
-if not exist "%PAYLOAD%\driver-versions.txt" call :Fail "%PAYLOAD%\driver-versions.txt not found" & exit /b 1
+if not exist "%WIM%" (call :Fail "%WIM% not found" & exit /b 1)
+if not exist "%PAYLOAD%\winpe.txt" (call :Fail "%PAYLOAD%\winpe.txt not found" & exit /b 1)
+if not exist "%PAYLOAD%\driver-versions.txt" (call :Fail "%PAYLOAD%\driver-versions.txt not found" & exit /b 1)
 mkdir "%MOUNT%" "%SCRATCH%" >>"%LOG%" 2>&1
-if not exist "%MOUNT%" call :Fail "could not make %MOUNT%" & exit /b 1
+if not exist "%MOUNT%" (call :Fail "could not make %MOUNT%" & exit /b 1)
 
 call :Log "mounting image 2 of %WIM%"
 dism.exe /English /LogPath:"%DISMLOG%" /Mount-Image /ImageFile:"%WIM%" /Index:2 /MountDir:"%MOUNT%" /ScratchDir:"%SCRATCH%" >>"%LOG%" 2>&1
-if not "%errorlevel%"=="0" call :Fail "DISM could not mount image 2" & exit /b 1
+if not "%errorlevel%"=="0" (call :Fail "DISM could not mount image 2" & exit /b 1)
 set "mounted=1"
-if exist "%MOUNT%\Windows\System32\winpeshl.ini" call :Fail "image 2 already has a winpeshl.ini; use the unmodified official ISO" & exit /b 1
-if exist "%MOUNT%\WOA" call :Fail "image 2 already has \WOA; use the unmodified official ISO" & exit /b 1
+if exist "%MOUNT%\Windows\System32\winpeshl.ini" (call :Fail "image 2 already has a winpeshl.ini; use the unmodified official ISO" & exit /b 1)
+if exist "%MOUNT%\WOA" (call :Fail "image 2 already has \WOA; use the unmodified official ISO" & exit /b 1)
 
 rem The drivers Windows PE needs for Setup (winpe.txt, one INF per line):
 rem USB first in the list, as the stick sits behind the tablet USB controller.
@@ -55,21 +55,21 @@ dism.exe /English /LogPath:"%DISMLOG%" /Image:"%MOUNT%" /Get-Drivers /ScratchDir
 
 call :Log "trusting the driver certificates in the image"
 reg.exe load HKLM\WOAOS "%MOUNT%\Windows\System32\config\SOFTWARE" >>"%LOG%" 2>&1
-if errorlevel 1 call :Fail "could not open the image's SOFTWARE hive" & exit /b 1
+if errorlevel 1 (call :Fail "could not open the image's SOFTWARE hive" & exit /b 1)
 reg.exe import "%PAYLOAD%\trust-os.reg" >>"%LOG%" 2>&1
 set "regResult=%errorlevel%"
 reg.exe unload HKLM\WOAOS >>"%LOG%" 2>&1
-if not "%regResult%"=="0" call :Fail "could not add the certificates" & exit /b 1
+if not "%regResult%"=="0" (call :Fail "could not add the certificates" & exit /b 1)
 
 call :Log "Setup requirement checks and stop code parameters"
 reg.exe load HKLM\WOASYS "%MOUNT%\Windows\System32\config\SYSTEM" >>"%LOG%" 2>&1
-if errorlevel 1 call :Fail "could not open the image's SYSTEM hive" & exit /b 1
+if errorlevel 1 (call :Fail "could not open the image's SYSTEM hive" & exit /b 1)
 set "controlSet="
 for /f "tokens=3" %%V in ('reg.exe query HKLM\WOASYS\Select /v Current 2^>nul') do set /a "controlSet=%%V"
 set "regResult=1"
 if defined controlSet call :SystemSettings
 reg.exe unload HKLM\WOASYS >>"%LOG%" 2>&1
-if not "%regResult%"=="0" call :Fail "could not change the image's SYSTEM hive" & exit /b 1
+if not "%regResult%"=="0" (call :Fail "could not change the image's SYSTEM hive" & exit /b 1)
 
 call :Log "adding \WOA and winpeshl.ini"
 mkdir "%MOUNT%\WOA" >>"%LOG%" 2>&1
@@ -86,7 +86,7 @@ copy /y "%PAYLOAD%\winpeshl.ini" "%MOUNT%\Windows\System32\winpeshl.ini" >>"%LOG
 
 call :Log "saving image 2"
 dism.exe /English /LogPath:"%DISMLOG%" /Unmount-Image /MountDir:"%MOUNT%" /Commit /ScratchDir:"%SCRATCH%" >>"%LOG%" 2>&1
-if not "%errorlevel%"=="0" call :Fail "DISM could not save image 2" & exit /b 1
+if not "%errorlevel%"=="0" (call :Fail "DISM could not save image 2" & exit /b 1)
 set "mounted="
 call :Log "done"
 >"%RESULT%\completion.txt" echo COMPLETE

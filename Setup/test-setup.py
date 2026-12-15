@@ -153,7 +153,7 @@ assert '/Unmount-Image /MountDir:"%MOUNT%" /Discard' in fail and 'echo FAILED' i
 # Every failure path stops the script.
 for line in service.splitlines():
     if 'call :Fail' in line and not line.strip().startswith('call :Fail'):
-        assert 'exit /b 1' in line, line
+        assert '(call :Fail' in line and line.rstrip().endswith('& exit /b 1)'), line
 
 
 # DISM exits with an HRESULT, negative on failure, which "if errorlevel 1"
@@ -188,8 +188,10 @@ assert stage.count('[T70DriverSet]::Stage($flat, [ref]$reboot)') == 1
 assert 'Marshal.GetLastWin32Error()' in stage and 'if ($code -ne 0)' in stage
 before('$packages = @(Check-Files)', '::Copy(', stage)
 before('::Copy(', 'certutil.exe', stage)
-before('certutil.exe', "PSScriptRoot 'Remove-Old.ps1'", stage)
-before("PSScriptRoot 'Remove-Old.ps1'", '::Stage($flat', stage)
+before('certutil.exe', '::Stage($flat', stage)
+assert not any("PSScriptRoot 'Remove-Old.ps1'" in line for line in stage.splitlines())
+assert '/enum-devices' not in stage.lower()
+assert stage.count('Get-WindowsDriver -Online') == 1
 before('::Stage($flat', 'Remove-Item -LiteralPath $flat', stage)
 assert 'finally {' in stage and 'if ($LASTEXITCODE -ne 0)' in stage
 assert '[IO.File]::Copy($item.File.FullName, $copy, $false)' in stage
@@ -197,7 +199,7 @@ assert 'Get-FileHash -LiteralPath $copy' in stage
 assert 'if ($names.ContainsKey($entry.Name))' in stage
 assert 'if ($VerifyOnly)' in stage and 'exit $result' in stage
 assert 'RealTimeIsUniversal' in stage
-before("PSScriptRoot 'Remove-Old.ps1'", "$hold = Get-DisplayConflict", stage)
+before('$store = @(Get-WindowsDriver -Online)', '$hold = Get-DisplayConflict $store $gpuVersion', stage)
 before('Initialize-GpuTrial $key', '::Stage($flat', stage)
 assert "SetValue('Mt6789Probation', 3, $dword)" in stage and '$Key.Flush()' in stage
 assert 'DeleteValue(' not in stage and "SetValue('Mt6789GuardOverride'" not in stage

@@ -74,14 +74,13 @@ function Check-Files {
     return $files
 }
 # Never switch the running display. A failed device can still own its INF.
-function Get-DisplayConflict {
+function Get-DisplayConflict($Store, [version]$RequestedVersion) {
     $obsolete = @('MtkDisplay.inf','malikm.inf','mtkmali.inf','mtkmaliboard.inf','mtkmalisoc.inf')
-    $store = @(Get-WindowsDriver -Online)
-    if (-not $store.Count) { throw '설치된 드라이버 목록을 확인하지 못했습니다.' }
+    if (-not $Store.Count) { throw '설치된 드라이버 목록을 확인하지 못했습니다.' }
     foreach ($item in $store) {
         $file = [IO.Path]::GetFileName($item.OriginalFileName)
         if ($file -in $obsolete) { return "$file $($item.Driver)" }
-        if ($file -eq 'maliwddm.inf' -and [version]$item.Version -gt $gpuVersion) {
+        if ($file -eq 'maliwddm.inf' -and [version]$item.Version -gt $RequestedVersion) {
             return "maliwddm $($item.Version)"
         }
     }
@@ -181,20 +180,22 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "인증서 등록 실패 $filename" }
         }
         $gpu = @($infs | Where-Object { $_.File.Name -eq 'maliwddm.inf' })
-        Note '이전 그래픽 장치 등록 확인'
-        & (Join-Path $PSScriptRoot 'Remove-Old.ps1') -ListFile (Join-Path $PSScriptRoot 'Remove.txt') -Log (Join-Path $logs "remove-$stamp.log") -WithGraphics:($gpu.Count -gt 0)
-        if ($LASTEXITCODE -ne 0) { throw '이전 그래픽 장치 등록 정리 실패' }
         $hold = $null
         if ($gpu.Count) {
             $ver = Select-String -LiteralPath $gpu[0].File.FullName -Pattern '^\s*DriverVer\s*=\s*[^,]+,\s*([0-9.]+)\s*$'
             $gpuVersion = [version]$ver.Matches[0].Groups[1].Value
-            $hold = Get-DisplayConflict
-            if (-not $hold) {
-                $installed = @(Get-WindowsDriver -Online | Where-Object { [IO.Path]::GetFileName($_.OriginalFileName) -eq 'maliwddm.inf' })
-                $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters')
-                try { Initialize-GpuTrial $key ($installed.Count -eq 0) }
-                catch { $hold = $_.Exception.Message }
-                finally { $key.Close() }
+            try {
+                Note '현재 그래픽 드라이버 호환 확인'
+                $store = @(Get-WindowsDriver -Online)
+                $hold = Get-DisplayConflict $store $gpuVersion
+                if (-not $hold) {
+                    $installed = @($store | Where-Object { [IO.Path]::GetFileName($_.OriginalFileName) -eq 'maliwddm.inf' })
+                    $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters')
+                    try { Initialize-GpuTrial $key ($installed.Count -eq 0) }
+                    finally { $key.Close() }
+                }
+            } catch {
+                $hold = $_.Exception.Message
             }
             if ($hold) {
                 # Register the signed package in the store even if the
@@ -216,11 +217,6 @@ try {
         }
         & "$sys\reg.exe" add 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' /v RealTimeIsUniversal /t REG_DWORD /d 1 /f | Out-File -LiteralPath $script:log -Append -Encoding utf8
         if ($LASTEXITCODE -ne 0) { throw '시계 설정 실패' }
-        # Capture the prior state. The driver set takes effect on restart.
-        Note '=== devices with problems before restart ==='
-        & "$sys\pnputil.exe" /enum-devices /problem | Out-File -LiteralPath $script:log -Append -Encoding utf8
-        Note '=== board devices before restart ==='
-        & "$sys\pnputil.exe" /enum-devices /bus ACPI /drivers | Out-File -LiteralPath $script:log -Append -Encoding utf8
         Note "DiInstallDriverW INSTALL_AS_SET count=$($infs.Count)"
         [int]$reboot = 0
         $code = [T70DriverSet]::Stage($flat, [ref]$reboot)

@@ -10,10 +10,9 @@ The driver set uses the directory form of
 with DIIRFLAG_INSTALL_AS_SET. There is no immediate rebind, forced replacement
 or automatic restart. An error stops the run. There is no live-install fallback.
 
-With maliwddm, the installer checks the driver store and bound services
-after pruning unused graphics packages. If another display driver still owns
-the screen, the same run stages the remaining packages and reports the held
-adapter. Only the temporary API directory is filtered. A new graphics trial
+With maliwddm, the installer checks the driver store and bound services.
+If another display driver owns the screen or the check fails, the same run
+stages the remaining packages and logs why it held the display update. Only the temporary API directory is filtered. A new graphics trial
 sets Mt6789Probation to 3 before staging, without resetting earlier attempts.
 
 The HANA67AC USB host reports the Type-C input to HANA67AE (BAT0).
@@ -33,8 +32,9 @@ new device IDs, so Windows has an input driver available at first boot.
    bytes match. Each INF names its catalog. Use the test CA and publisher under
    `Certs`.
 3. Put the original INF names of obsolete, unused packages in `Remove.txt`,
-   one per line. Keep this file empty if no removals are needed. A package
-   in use cannot be removed. No device is forcibly uninstalled.
+   one per line. Keep this file empty if no removals are needed. Run the
+   cleanup helper separately after checking the replacement drivers. It
+   skips graphics packages that are still in use.
 4. Run `python3 -I Windows/Setup/index-update.py <folder>` to create
    `Files.sha256` and repeat with `--check` to verify it. Always replace the
    complete bundle. Do not mix previous driver packages into the folder.
@@ -42,6 +42,6 @@ new device IDs, so Windows has an input driver available at first boot.
 `Stage-Set.ps1 -VerifyOnly` verifies the input and the flat directory copied
 for the Windows API. It performs no registry, certificate or driver changes.
 The temporary directory is removed on exit. During a real install the log
-in `Logs` records the package versions, device state before restart and
-the result of the single submission. A failed update can have staged some
+in `Logs` records the package versions, any held graphics update and the
+result of the single submission. A failed update can have staged some
 packages. Review the setup log and the active device versions before retrying.

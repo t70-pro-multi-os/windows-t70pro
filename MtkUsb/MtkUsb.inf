@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=USB
 ClassGuid={36fc9e60-c465-11cf-8056-444553540000}
 Provider=%Provider%
-DriverVer=12/15/2026,0.3.14.0
+DriverVer=12/15/2026,0.3.14.1
 CatalogFile=MtkUsb.cat
 PnpLockdown=1
 [Manufacturer]
