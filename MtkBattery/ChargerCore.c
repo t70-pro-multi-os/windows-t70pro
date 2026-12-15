@@ -80,6 +80,7 @@
 #define USB_DEFAULT_MA 500U
 #define UNPLUGGED_INPUT_MA 100U
 #define VBUS_OVP_MV 10500U
+#define VBUS_5V_MAX_MV 5500U
 
 uint8_t
 MtkChargerCorePartSupported (
@@ -240,6 +241,7 @@ MtkChargerCorePolicy (
   if (Inputs->InputValid && (In->Flags & MTK_CHARGER_INPUT_REQUESTING) && Core->HaveTarget &&
       Core->VbusPresent && Kind == MtkChargerInputPdFixed &&
       (Core->Target.Limits & MTK_CHARGER_LIMIT_PD) &&
+      (Core->Contract.VindpmMv <= VBUS_5V_MAX_MV || Core->VbusMv > VBUS_5V_MAX_MV) &&
       !(Core->Target.Limits & MTK_CHARGER_LIMIT_FALLBACK) &&
       !(In->Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_HARD_RESET))) {
     *Target = Core->Contract;
@@ -285,8 +287,10 @@ MtkChargerCorePolicy (
     T.Limits = MTK_CHARGER_LIMIT_HARD_RESET;
   } else if (Inputs->InputValid && ((In->Flags & MTK_CHARGER_INPUT_REQUESTING) ||
       Kind == MtkChargerInputPdPps ||
-      (Kind == MtkChargerInputPdFixed && (In->VoltageMv < 5000U || In->CurrentMa == 0U)))) {
-    /* No verified fixed contract to hold, or no usable offer. */
+      (Kind == MtkChargerInputPdFixed && (In->VoltageMv < 5000U || In->CurrentMa == 0U ||
+       (In->VoltageMv > VBUS_5V_MAX_MV && Core->VbusMv <= VBUS_5V_MAX_MV))))) {
+    /* A port report can outlive its supply. Never program the high-voltage
+     * input floor against a 5 V sample or an unavailable ADC reading. */
     T.InputMa = USB_DEFAULT_MA; T.ChargeMa = USB_DEFAULT_MA;
     T.Limits = MTK_CHARGER_LIMIT_UNKNOWN_SOURCE;
   } else if (Kind == MtkChargerInputVbusOnly ||
@@ -309,7 +313,7 @@ MtkChargerCorePolicy (
       T.Limits = MTK_CHARGER_LIMIT_PD;
     }
     /* Inductor limits: 3 A at 5 V, 2.23 A at 9 V. */
-    T.InputMa = Min32(T.InputMa, In->VoltageMv > 5500U ? 2230U : 3000U);
+    T.InputMa = Min32(T.InputMa, In->VoltageMv > VBUS_5V_MAX_MV ? 2230U : 3000U);
   } else if (Kind == MtkChargerInputTypec && Bc12 != MtkChargerBc12Sdp &&
              Bc12 != MtkChargerBc12Cdp) {
     if (In->Rp == MtkChargerRp3000 && Core->VbusMv < 6500U) {

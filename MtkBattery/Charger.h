@@ -25,6 +25,7 @@ typedef struct {
   BOOLEAN ClientBound;
   BOOLEAN ClientAskedBoost;
   BOOLEAN InputValid;
+  BOOLEAN AwaitPortQuery;        /* reject a pre-suspend report until a new owner query */
   BOOLEAN StopPending;
   BOOLEAN Changed;
   ULONGLONG I2cConnection;

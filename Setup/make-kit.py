@@ -306,6 +306,10 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
     revisions = {}
     if 'HANA67AE' in firmware_ids:
         revisions.update(MtkBattery=(0, 1, 5, 4), MtkUsb=(0, 3, 11, 4), MtkGpio=(0, 1, 7, 2))
+        # BAT0 0.1.6.3 expires the port offer across owner-only D0 cycles.
+        # Older USB drivers suppress the identical report BAT0 needs again.
+        if driver_version(src / 'MtkBattery' / packages['MtkBattery']) >= (0, 1, 6, 3):
+            revisions['MtkUsb'] = (0, 3, 14, 2)
     if {'charger_cooling', 'modem_cooling'}.intersection(features):
         if any(providers.get(hid) != 'MtkThermal' for hid in ('HANA6794', 'HANA679C')):
             die('board cooling requires MtkThermal for NTC0 and the thermistors')

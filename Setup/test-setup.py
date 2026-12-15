@@ -352,6 +352,16 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError('accepted USB without the charger interface')
     except SystemExit as error:
         assert 'requires MtkUsb 0.3.11.4' in str(error), error
+    battery_inf.write_text(current_battery.replace('0.1.5.4', '0.1.6.3'), encoding='utf-16')
+    usb_inf.write_text(current_usb.replace('0.3.11.4', '0.3.14.1'), encoding='utf-16')
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids)
+        raise AssertionError('accepted USB without post-resume input refresh')
+    except SystemExit as error:
+        assert 'requires MtkUsb 0.3.14.2' in str(error), error
+    usb_inf.write_text(current_usb.replace('0.3.11.4', '0.3.14.2'), encoding='utf-16')
+    make_kit.paired_driver_report(src, packages, paired_ids)
+    battery_inf.write_text(current_battery, encoding='utf-16')
     usb_inf.write_text(current_usb, encoding='utf-16')
     try:
         make_kit.paired_driver_report(src, packages, (paired_ids - {'HANA67AE'}) | {'HANA679B'})

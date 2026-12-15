@@ -587,7 +587,9 @@ elif args.test_name=='MtkBattery':
               'charge completion checked against normal and JEITA terminal voltage targets',
               'gauge and charger are mocks here; the USB charger harness runs the owner separately']
 elif args.test_name=='MtkUsbCharger':
-    coverage=['BAT0 passive cooling callback, 50/0/100 percent, retained stop through resume and preserved PD input budget',
+    coverage=['BAT0 passive cooling callback, 50/0/100 percent, retained stop through resume',
+              'BAT0-only power cycle, stale offer rejection and one fresh unchanged PD report',
+              'lost BAT0 snapshot, rapid reattach and 5 V input with a stale high-voltage PD contract',
               'TCPC-only USB0 with late or missing charger, rejected interface version and provider removal',
               'real BAT0 charger and USB Type-C callbacks with modeled I2C, GPIO and CPIN samples',
               'GPIO first-output gate, source validation, charge input, discharge and detach']

@@ -367,6 +367,22 @@ int main(void) {
   Plug(&Chip, 9000);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(InputMa(&Chip) == 2000 && ChargeMa(&Chip) == 3600 && VindpmMv(&Chip) == 7800);
+  /* A stale high-voltage contract cannot set a 7.8 V floor on a 5 V
+   * input, including while a new PDO request is in progress. */
+  Plug(&Chip, 5000);
+  In.Input.Flags |= MTK_CHARGER_INPUT_REQUESTING;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(!(Core.Target.Limits & (MTK_CHARGER_LIMIT_PD | MTK_CHARGER_LIMIT_HELD)));
+  CHECK(InputMa(&Chip) == 500 && ChargeMa(&Chip) == 480 && VindpmMv(&Chip) == 4600);
+  In.Input.Flags = MTK_CHARGER_INPUT_DATA_ACTIVE;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 500 && VindpmMv(&Chip) == 4600);
+  Chip.Regs[0x11] = 0x80; /* Power good without a measured voltage. */
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 500 && VindpmMv(&Chip) == 4600);
+  Plug(&Chip, 9000);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 2000 && VindpmMv(&Chip) == 7800);
   In.Input.CurrentMa = 3000; In.Input.VoltageMv = 5000; Plug(&Chip, 5000);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(InputMa(&Chip) == 2100 && VindpmMv(&Chip) == 4600);

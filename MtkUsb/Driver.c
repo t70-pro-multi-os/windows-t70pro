@@ -2569,6 +2569,9 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
         D->Tc.Stopping=1;
       }
       C->Supply.Sample=R;
+      /* The battery owner can resume without USB ever leaving D0.
+       * Re-read the TCPC and publish once, even for an identical offer. */
+      if(R.InputRequired) C->Reported=FALSE;
       if(UsbChargerReport(D)) {
         USB_PD_STATE Previous=D->Tc.Pd.State;
         BOOLEAN WasSink=(BOOLEAN)D->Tc.Husb.Sink;

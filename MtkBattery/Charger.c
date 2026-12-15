@@ -678,6 +678,7 @@ ChgUnbind (PVOID Context, ULONGLONG Token, ULONG BudgetMs)
   /* Detach even if hardware cleanup failed; Status reports that failure. */
   WdfSpinLockAcquire(C->InputLock);
   C->ClientBound = FALSE;
+  C->AwaitPortQuery = FALSE;
   C->InputValid = FALSE;
   RtlZeroMemory(&C->Input, sizeof(C->Input));
   WdfSpinLockRelease(C->InputLock);
@@ -703,6 +704,8 @@ ChgReportInput (PVOID Context, ULONGLONG Token, const MTK_CHARGER_INPUT *Input)
   WdfWaitLockAcquire(C->Lock, NULL);
   if (!C->ClientBound || Token != C->Token) {
     Status = STATUS_INVALID_PARAMETER;
+  } else if (!InterlockedCompareExchange(&C->Active, 0, 0) || C->AwaitPortQuery) {
+    Status = STATUS_DEVICE_NOT_READY;
   } else if (Input->Flags & MTK_CHARGER_INPUT_SUSPEND_SINK) {
     MTK_CHARGER_CORE_IO Io = { C, ChgRead, ChgWrite, NULL, NULL, NULL };
     UCHAR Reg14;
@@ -771,6 +774,8 @@ ChgSetVbusSource (PVOID Context, ULONGLONG Token, BOOLEAN Enable, ULONG BudgetMs
   }
   if (!C->Resources || !C->OtgReady || InterlockedCompareExchange(&C->Active, 0, 0) == 0) {
     Status = C->Resources ? STATUS_DEVICE_NOT_READY : STATUS_NOT_SUPPORTED;
+  } else if (Enable && !C->InputValid) {
+    Status = STATUS_DEVICE_NOT_READY;
   } else if (Enable && ChgExternalInput(C)) {
     /* The port reports a source on VBUS (an audio accessory that supplies
      * VBUS among them): the boost never drives against it. The core's
@@ -898,6 +903,10 @@ ChgQueryVbusSource (PVOID Context, ULONGLONG Token, MTK_CHARGER_VBUS_RESULT *Res
     Status = C->VbusStatus;
     Result->Status = Status;
   } else {
+    /* Only a fresh successful query can precede the first post-D0 report.
+     * Leave InputRequired asserted until ReportInput actually succeeds. */
+    C->AwaitPortQuery = FALSE;
+    Result->InputRequired = (uint8_t)!C->InputValid;
     /* A prior command error does not make a fresh, healthy owner query fail. */
     Status = STATUS_SUCCESS;
     Result->Status = STATUS_SUCCESS;
@@ -1096,7 +1105,9 @@ ChgRetainedStop (MTK_BATTERY_CHARGER *C)
 {
   UCHAR Reg03;
   ULONG Pins;
-  return C->Core.PinLevel == 1 && C->Core.HaveTarget && !C->Core.Target.ChargeEnable &&
+  /* The old source contract expires at stop. Check the retained inhibit
+   * independently using the actual charger and both GPIOs. */
+  return C->Core.PinLevel == 1 && !C->Core.Target.ChargeEnable &&
     C->Otg.State == MtkSc8989xOtgStateIdle && C->VbusState == MtkChargerVbusOff &&
     !ChgRead(C, MTK_SC8989X_OTG_REG_BOOST_CONTROL, &Reg03) &&
     !(Reg03 & (MTK_SC8989X_OTG_REG03_BOOST_MASK | MTK_SC8989X_OTG_REG03_CLEAR_MASK)) &&
@@ -1107,11 +1118,13 @@ VOID
 BatteryChargerStart (MTK_BATTERY_CHARGER *C)
 {
   MTK_SC8989X_OTG_STATUS Status;
+  BOOLEAN RetainedStop;
 
   WdfWaitLockAcquire(C->Lock, NULL);
   InterlockedExchange(&C->Active, 1);
+  RetainedStop = (BOOLEAN)(C->Resources && C->OtgReady && ChgRetainedStop(C));
   if (C->Resources && C->OtgReady && !MtkSc8989xOtgIsOutputEnabled(&C->Otg) &&
-      !MtkSc8989xOtgIsQuarantined(&C->Otg) && !ChgRetainedStop(C)) {
+      !MtkSc8989xOtgIsQuarantined(&C->Otg) && !RetainedStop) {
     /* A boost left on by an earlier stage stays on, owned, until the
      * client keeps it or turns it off. */
     C->Cleaning = TRUE;
@@ -1135,10 +1148,24 @@ BatteryChargerStart (MTK_BATTERY_CHARGER *C)
       }
     }
   }
-  /* Never trust the cached pin level across a power transition. */
-  C->Core.PinLevel = 0xFF;
+  /* Only the freshly verified high inhibit survives. A second D0 cycle
+   * before the first poll must check it again instead of undoing it. */
+  C->Core.PinLevel = RetainedStop ? 1U : 0xFFU;
   InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
   WdfWaitLockRelease(C->Lock);
+}
+
+/* C->Lock serializes the port callback and polling. Discard both the
+ * cached offer and the policy's hold state, not the thermal hysteresis. */
+static VOID
+ChgForgetPortLocked (MTK_BATTERY_CHARGER *C)
+{
+  C->AwaitPortQuery = C->ClientBound;
+  WdfSpinLockAcquire(C->InputLock);
+  C->InputValid = FALSE;
+  RtlZeroMemory(&C->Input, sizeof(C->Input));
+  WdfSpinLockRelease(C->InputLock);
+  MtkChargerCoreForgetSource(&C->Core);
 }
 
 NTSTATUS
@@ -1153,6 +1180,7 @@ BatteryChargerStop (MTK_BATTERY_CHARGER *C)
     C->ClientAskedBoost = (BOOLEAN)(C->ClientAskedBoost || C->ClientBound);
     Status = ChgStopBoostLocked(C, MtkChargerVbusReasonOwnerStop, TRUE);
   }
+  if (WasActive) ChgForgetPortLocked(C);
   if (WasActive && NT_SUCCESS(Status)) {
     Status = ChgRestoreSinkLocked(C);
   }
@@ -1198,7 +1226,7 @@ BatteryChargerPoll (
   MTK_CHARGER_CORE_IO Io = IoTemplate;
   MTK_CHARGER_CORE_INPUTS In;
   BOOLEAN Changed;
-  BOOLEAN WasPresent;
+  BOOLEAN WasPresent, WasValid;
 
   *State = MtkBatteryChargerUnknown;
   *SystemMv = 0;
@@ -1234,7 +1262,17 @@ BatteryChargerPoll (
                            C->Otg.State != MtkSc8989xOtgStateUninitialized);
   In.CoolingReduction = (uint8_t)InterlockedCompareExchange(&C->CoolingReduction, 0, 0);
   WasPresent = C->Core.VbusPresent;
+  WasValid = C->Core.Valid;
   C->LastResult = MtkChargerCorePoll(&C->Core, &Io, &In);
+  /* A lost sample can conceal a disconnect. Retire an external offer on
+   * the falling edge only, so a persistent bus outage does not trigger
+   * an endless cycle of USB reports and immediate battery work. Keep
+   * source and sink-isolation commands under their own state machines. */
+  if (In.InputValid && !In.OtgActive && In.Input.Kind != MtkChargerInputNone &&
+      !(In.Input.Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_SUSPEND_SINK)) &&
+      ((WasValid && !C->Core.Valid) || (WasPresent && !C->Core.VbusPresent))) {
+    ChgForgetPortLocked(C);
+  }
   if (C->Core.Valid && In.OtgActive) {
     ChgCheckBoostLocked(C, C->Core.Regs[0x03], C->Core.Regs[0x0C]);
   }

@@ -15,6 +15,10 @@ python3 Windows/build.py --pmic-prm-test --output-dir Build/PmicPrmBatterySnapsh
 
 ### Windows 배터리 미니포트
 
+MtkBattery 0.1.6.3은 MtkUsb 0.3.14.2 이상과 함께 사용한다. BAT0가 절전에 들어가거나 외부 전원 연결 또는 충전기 측정의 유효성이 끊기면 이전 입력 정보를 폐기한다. USB 쪽은 다음 정상 조회에서 InputRequired를 확인하고 Type-C 포트를 다시 읽는다. 이전과 같은 공급 조건이라도 한 번 더 보고한다. 이 과정에서 온도에 따른 충전 중단 상태를 보존한다.
+
+9V 협상 기록이 있어도 충전기가 측정한 VBUS가 5.5V 이하이거나 측정값이 없으면 7.8V 입력 제한을 적용하지 않는다. 기존 USB 기본 전류와 동적 입력 전압 정책을 적용하고 다음 측정에서 다시 평가한다. 이 동작은 Windows 드라이버가 시작된 뒤에만 적용된다.
+
 Windows 배터리 클래스의 표준 인터페이스를 통해 설계 용량, 현재 잔량, 전압, 충·방전률, 온도와 예상 시간을 보고한다. 값은 Battery Class 규격의 mWh/mW로 바꾸며, PMIC 전류의 순정 정수 단위는 0.1mA로 읽어 mA로 환산한다. 배터리 셀의 동작은 고정된 PMIC PRM snapshot 하나에서 수집한다.
 
 SOC는 순정 커널의 기본 battery ID 0, 순정 표 T0~T4의 100점 프로필에서 OCV로 시작 값을 구하고, Windows가 살아 있는 동안 순정 전류값을 소프트웨어로 적산한다. 이 코드는 순정 하드웨어 Coulomb CAR 누적, GM30 학습/노화 보정과 같지 않다. 프로필은 kernel-reference 커밋 a71515dbaf0d539ffb36416f14186dad17eef743의 mtk_battery_table.h에서 재생성하며 SHA-256 5630de3582929dc5a8ac82be6ce36f07855359de6077a04da3874e7085d40489를 검사한다. 커널 빌드의 CONFIG_MTK_ADDITIONAL_BATTERY_TABLE 설정은 체크아웃에 없으므로 실제 stock active table 개수는 확정하지 않았다.

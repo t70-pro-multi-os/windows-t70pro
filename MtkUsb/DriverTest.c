@@ -5776,16 +5776,58 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
   CHECK(!B->Core.Target.ChargeEnable && !(UsbTestBoard.Sc[3]&0x10) && B->Core.Target.InputMa==2000);
   CHECK(UsbTestBoard.Pin48 && !UsbTestBoard.Pin86);
   ULONG StopPins=UsbTestBoard.PinWrites;
+  MTK_CHARGER_INPUT Prior=B->Input;
+  CHECK(Prior.Kind==MtkChargerInputPdFixed && Prior.VoltageMv==9000 && D->Charger.Reported);
+  CHECK(BatteryChargerStop(B)==STATUS_SUCCESS);
+  CHECK(!B->InputValid && !B->Core.HaveTarget && B->Input.VoltageMv==0);
+  CHECK(ChgReportInput(B,B->Token,&Prior)==STATUS_DEVICE_NOT_READY && !B->InputValid);
+  BatteryChargerStart(B);
+  /* A report prepared just before stop cannot cross the owner transition. */
+  CHECK(ChgReportInput(B,B->Token,&Prior)==STATUS_DEVICE_NOT_READY && !B->InputValid);
+  CHECK(UsbTestBoard.Pin48 && UsbTestBoard.PinWrites==StopPins && B->VbusState==MtkChargerVbusOff);
+  /* Another sleep before the first poll must not pulse charge enable. */
   CHECK(BatteryChargerStop(B)==STATUS_SUCCESS);
   BatteryChargerStart(B);
   CHECK(UsbTestBoard.Pin48 && UsbTestBoard.PinWrites==StopPins && B->VbusState==MtkChargerVbusOff);
+  MTK_CHARGER_VBUS_RESULT Refresh={0};
+  Refresh.Size=sizeof(Refresh);
+  UsbTestBoard.FailMotp=1;
+  CHECK(ChgQueryVbusSource(B,B->Token,&Refresh)!=STATUS_SUCCESS);
+  CHECK(ChgReportInput(B,B->Token,&Prior)==STATUS_DEVICE_NOT_READY && !B->InputValid);
+  CHECK(ChgSetVbusSource(B,B->Token,TRUE,1000,NULL)==STATUS_DEVICE_NOT_READY);
+  CHECK(UsbTestBoard.PinWrites==StopPins && !UsbTestBoard.Pin86);
   (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
   CHECK(UsbTestBoard.Pin48 && !B->Core.Target.ChargeEnable && !B->Core.Target.ChargeMa);
   UsbTestCooling.PassiveCooling(B,100);
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
-  CHECK(B->Core.Target.ChargeEnable && B->Core.Target.ChargeMa==3600 && UsbTestCoolingPolls==3);
+  CHECK(B->Core.Target.ChargeEnable && B->Core.Target.InputMa==500 && B->Core.Target.VindpmMv<=4600);
+  CHECK(!(B->Core.Target.Limits&MTK_CHARGER_LIMIT_PD) && UsbTestCoolingPolls==3);
+  /* USB stayed awake. Even an unchanged contract must be sampled and
+   * published once after BAT0 resumes, then duplicate suppression resumes. */
+  UsbTestTcTick(D);
+  CHECK(B->InputValid && B->Input.Sequence==Prior.Sequence+1 && B->Input.VoltageMv==9000);
+  CHECK(UsbTestCoolingPolls==4);
+  UsbTestTcTick(D);
+  CHECK(B->Input.Sequence==Prior.Sequence+1 && UsbTestCoolingPolls==4);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.ChargeEnable && B->Core.Target.ChargeMa==3600 && B->Core.Target.InputMa==2000);
   B->RequestPoll=NULL;
   B->RequestContext=NULL;
+  /* A failed BAT0 register snapshot can hide a cable change. A high VBUS
+   * on the next poll is insufficient to recover the old fixed contract. */
+  UsbTestBoard.FailCharger=1;
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(State==MtkBatteryChargerUnknown && !B->InputValid && !B->Core.HaveTarget);
+  UsbTestBoard.Sc[0x11]=0x98;
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.InputMa==500 && B->Core.Target.VindpmMv<=4600);
+  UsbTestTcTick(D);
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->InputValid && B->Input.VoltageMv==9000 && B->Input.Sequence==Prior.Sequence+2);
+  CHECK(B->Core.Target.InputMa==500 && B->Core.Target.VindpmMv<=4600);
+  UsbTestBoard.Sc[0x11]=0xc0;
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.InputMa==2000 && B->Core.Target.VindpmMv==7800);
   MTK_CHARGER_INPUT Contract=B->Input;
   /* The worker may miss the entire detach between two charger polls.
    * Keep the SC sample high to exercise the port report path alone. */
@@ -5831,7 +5873,12 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst) {
   UsbTestBoard.Partner=BoardNone;
   UsbTestBoard.Sc[0x0b]=0;UsbTestBoard.Sc[0x11]=0;
   (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
-  CHECK(State==MtkBatteryChargerOffline && !B->Core.VbusPresent);
+  CHECK(State==MtkBatteryChargerOffline && !B->Core.VbusPresent && !B->InputValid);
+  /* Reattach before the next USB tick. Do not reuse the old 9 V limit. */
+  UsbTestBoard.Sc[0x0b]=0x14; UsbTestBoard.Sc[0x11]=0x98;
+  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
+  CHECK(B->Core.Target.InputMa==500 && B->Core.Target.VindpmMv<=4600 && !B->InputValid);
+  UsbTestBoard.Sc[0x0b]=0; UsbTestBoard.Sc[0x11]=0;
   UsbTestBoard.FailMotp=1;
   MTK_CHARGER_VBUS_RESULT Result={0};Result.Size=sizeof(Result);
   CHECK(ChgQueryVbusSource(B,B->Token,&Result)!=STATUS_SUCCESS);
