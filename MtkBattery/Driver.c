@@ -703,12 +703,18 @@ BatterySampleWorkItem (
   if (InterlockedCompareExchange(&Context->Active, 0, 0) != 0) {
     BOOLEAN Due = InterlockedExchange(&Context->BatteryDue, 0) != 0;
     WdfWaitLockAcquire(Context->StateLock, NULL);
-    BatteryValid = Context->StateValid;
+    // A pre-suspend temperature cannot authorize charging after resume.
+    BatteryValid = (BOOLEAN)(Context->StateValid && !Context->Core.ReanchorOnNextSample);
     State = Context->State;
     WdfWaitLockRelease(Context->StateLock);
     WdfWaitLockAcquire(Context->SampleLock, NULL);
     Changed = BatteryChargerPoll(&Context->Charger, BatteryValid ? &State : NULL,
                                  &ChargerState, &SystemMv);
+    // ACAD relies on ACST polling if the optional GPIO wake pin is absent.
+    // A successful charger read otherwise bypasses ACST in BatteryReadAndUpdate.
+    if (ChargerState != Context->ChargerState && ChargerState != MtkBatteryChargerUnknown) {
+      (void)BatteryReadAcState(Device);
+    }
     Changed = (BOOLEAN)(Changed || ChargerState != Context->ChargerState);
     Context->ChargerState = ChargerState;
     Context->SystemMv = SystemMv;
@@ -755,16 +761,17 @@ BatteryD0Exit (
   InterlockedExchange(&Context->Active, 0);
   WdfTimerStop(Context->PollTimer, TRUE);
   WdfWorkItemFlush(Context->SampleWorkItem);
-  BatteryChargerStop(&Context->Charger);
+  NTSTATUS StopStatus = BatteryChargerStop(&Context->Charger);
   WdfWaitLockAcquire(Context->SampleLock, NULL);
   Context->ChargerState = MtkBatteryChargerUnknown;
   BatterySaveDischarged(Context, TRUE);
   BatteryDiagCommit(Context, MtkBatteryDiagD0Exit, TRUE);
   WdfWaitLockRelease(Context->SampleLock);
   WdfWaitLockAcquire(Context->StateLock, NULL);
+  Context->CacheTime100ns = 0;
   MtkBatteryCoreSuspend(&Context->Core);
   WdfWaitLockRelease(Context->StateLock);
-  return STATUS_SUCCESS;
+  return StopStatus;
 }
 
 NTSTATUS

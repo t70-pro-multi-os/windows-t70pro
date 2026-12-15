@@ -209,6 +209,11 @@ int main(void) {
   /* A request in flight holds the limits; a hard reset drops to 500 mA. */
   In.Input.Flags |= MTK_CHARGER_INPUT_REQUESTING; In.Input.CurrentMa = 500;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 2050);
+  /* Holding the PD contract must still apply new protection limits. */
+  Plug(&Chip, 10600);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Pin == 1 && (Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP));
+  Plug(&Chip, 5000);
   In.Input.Flags = MTK_CHARGER_INPUT_HARD_RESET;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(InputMa(&Chip) == 500 && ChargeMa(&Chip) == 480);
@@ -221,12 +226,21 @@ int main(void) {
   In.Input.VoltageMv = 9000; In.Input.CurrentMa = 0;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
 
+  /* Temperature protection also applies during fixed PD renegotiation. */
+  In = Typec(MtkChargerInputPdFixed, MtkChargerRpDefault, MTK_CHARGER_INPUT_REQUESTING);
+  In.TemperatureDeciC = 600;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Pin == 1 && (Core.Target.Limits & MTK_CHARGER_LIMIT_TEMPERATURE));
   /* Temperature window and the conservative CV. */
   In = Typec(MtkChargerInputTypec, MtkChargerRp3000, MTK_CHARGER_INPUT_DATA_ACTIVE);
   In.TemperatureDeciC = 600;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(Chip.Pin == 1 && (Chip.Regs[3] & 0x10U) == 0 && Core.State == MtkChargerCoreNotCharging);
   CHECK(CvMv(&Chip) == 4288);
+  In.TemperatureValid = 0;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Chip.Pin == 1 && !Core.Target.ChargeEnable && Core.TemperatureStop);
+  In.TemperatureValid = 1;
   In.TemperatureDeciC = 585;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
   In.TemperatureDeciC = 575;
@@ -236,6 +250,9 @@ int main(void) {
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && CvMv(&Chip) == 4400);
   In.TemperatureDeciC = -95;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
+  In.TemperatureValid = 0;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
+  In.TemperatureValid = 1;
   In.TemperatureDeciC = -75;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
   In.TemperatureDeciC = -65;

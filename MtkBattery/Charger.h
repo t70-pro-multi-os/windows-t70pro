@@ -56,7 +56,7 @@ NTSTATUS BatteryChargerCreate(WDFDEVICE Device, MTK_BATTERY_CHARGER *Charger,
 NTSTATUS BatteryChargerPrepare(MTK_BATTERY_CHARGER *Charger, WDFCMRESLIST Translated);
 VOID BatteryChargerRelease(MTK_BATTERY_CHARGER *Charger);
 VOID BatteryChargerStart(MTK_BATTERY_CHARGER *Charger);
-VOID BatteryChargerStop(MTK_BATTERY_CHARGER *Charger);
+NTSTATUS BatteryChargerStop(MTK_BATTERY_CHARGER *Charger);
 /* One charging cycle with the battery as last committed (NULL: unknown).
  * Returns the charger state for the battery and the VSYS reading (0 if none),
  * and TRUE when the state or the limits changed. */

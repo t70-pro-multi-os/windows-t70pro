@@ -191,6 +191,14 @@ main (
     CHECK(Run(&Core, Sample(3340, -10000, Time, MtkBatteryChargerOffline), &State));
   }
   CHECK(State.UiPercent == 0 && (State.PowerState & MTK_BATTERY_POWER_CRITICAL) != 0U);
+  /* A phase indication without measured recovery cannot clear critical. */
+  {
+    MTK_BATTERY_SAMPLE Input = Sample(3340, 0, Time + SECOND, MtkBatteryChargerCharging);
+    Input.Flags = 0;
+    CHECK(Run(&Core, Input, &State));
+    CHECK((State.Flags & MTK_BATTERY_STATE_LOW_VOLTAGE) != 0U);
+    CHECK(State.PowerState == (MTK_BATTERY_POWER_ONLINE | MTK_BATTERY_POWER_CRITICAL));
+  }
   /* Plugged in and charging clears it. */
   Time += 10 * SECOND;
   CHECK(Run(&Core, Sample(3600, 15000, Time, MtkBatteryChargerCharging), &State));

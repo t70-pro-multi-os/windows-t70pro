@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=Battery
 ClassGuid={72631E54-78A4-11D0-BCF7-00AA00B7B32A}
 Provider=%Provider%
-DriverVer=12/15/2026,0.1.5.6
+DriverVer=12/15/2026,0.1.5.7
 CatalogFile=MtkBattery.cat
 PnpLockdown=1
 

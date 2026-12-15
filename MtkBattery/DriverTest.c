@@ -281,13 +281,15 @@ NTSTATUS TestChargerPrepare(MTK_BATTERY_CHARGER *C, WDFCMRESLIST L) {
 }
 VOID TestChargerRelease(MTK_BATTERY_CHARGER *C) { UNREFERENCED_PARAMETER(C); }
 VOID TestChargerStart(MTK_BATTERY_CHARGER *C) { UNREFERENCED_PARAMETER(C); }
-VOID TestChargerStop(MTK_BATTERY_CHARGER *C) {
+static NTSTATUS StopResult = STATUS_SUCCESS;
+NTSTATUS TestChargerStop(MTK_BATTERY_CHARGER *C) {
   CHECK(C == &Device.Charger && !HeldState && !HeldSample && Device.Active == 0); ChargerStops++;
+  return StopResult;
 }
 BOOLEAN TestChargerPoll(MTK_BATTERY_CHARGER *C, const MTK_BATTERY_STATE *Battery,
                         MTK_BATTERY_CHARGER_STATE *State, USHORT *SystemMv) {
   IO_LOCKS(); CHECK(C == &Device.Charger);
-  CHECK(Device.StateValid ? Battery != NULL : Battery == NULL);
+  CHECK((Device.StateValid && !Device.Core.ReanchorOnNextSample) == (Battery != NULL));
   ChargerPolls++; *State = ChargerReport; *SystemMv = ChargerSystemMv; return ChargerChanged;
 }
 BOOLEAN TestChargerWantsFastPoll(MTK_BATTERY_CHARGER *C) { UNREFERENCED_PARAMETER(C); return FALSE; }
@@ -444,15 +446,16 @@ int TestMain(void) {
   TestTime += 200000000U;
   Device.WorkQueued = 1; Device.BatteryDue = 0;
   ChargerChanged = TRUE; ChargerReport = MtkBatteryChargerCharging; ChargerSystemMv = 3950;
-  ClassNotifications = 0; SnapshotCalls = 0;
+  ClassNotifications = 0; SnapshotCalls = 0; AcpiCalls = 0;
   BatterySampleWorkItem(TEST_WORK);
+  CHECK(AcpiCalls == 1);
   CHECK(ChargerPolls == 1 && Device.ChargerState == MtkBatteryChargerCharging && Device.SystemMv == 3950);
   CHECK(SnapshotCalls == 1 && Device.StateValid && Device.BatteryTag == MTK_BATTERY_TAG + 1 &&
         ClassNotifications == 1 && Device.WorkQueued == 0 && ChargerReasonWrites == 1);
   /* Nothing changed and the battery is not due: the charger cycle only. */
   ChargerChanged = FALSE; Device.WorkQueued = 1;
   BatterySampleWorkItem(TEST_WORK);
-  CHECK(ChargerPolls == 2 && SnapshotCalls == 1 && Device.WorkQueued == 0);
+  CHECK(ChargerPolls == 2 && SnapshotCalls == 1 && Device.WorkQueued == 0 && AcpiCalls == 1);
   Device.BatteryDue = 1; Device.WorkQueued = 1;
   BatterySampleWorkItem(TEST_WORK);
   CHECK(ChargerPolls == 3 && SnapshotCalls == 2 && Device.BatteryDue == 0);
@@ -463,12 +466,19 @@ int TestMain(void) {
   Device.WorkQueued = 1; DiagWrites = 0;
   CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
   CHECK(Device.Active == 0 && Device.WorkQueued == 0 && TimerStops == 1 && WorkFlushes == 1 &&
-        ChargerStops == 1 && Suspends == 1 && Device.Core.ReanchorOnNextSample &&
+        ChargerStops == 1 && Suspends == 1 && Device.Core.ReanchorOnNextSample && !Device.CacheTime100ns &&
         Device.ChargerState == MtkBatteryChargerUnknown);
   CHECK(DischargedWrites == 1 && DischargedValue == 1234 && Device.SavedDischarged == 1234 &&
         DiagWrites == 1 && MtkBatteryDiagCapture.Reason == MtkBatteryDiagD0Exit &&
         (MtkBatteryDiagCapture.Flags & MTK_BATTERY_DIAG_IN_D0) == 0);
   CHECK(!HeldState && !HeldSample && !HeldClass && OpenKeys == 0);
+
+  /* The first resumed charger poll must wait for a new temperature. */
+  Device.Active = 1;
+  Device.BatteryDue = 1;
+  TestTime += 100000000U;
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(!Device.Core.ReanchorOnNextSample && Device.CacheTime100ns == TestTime);
 
   /* No pending threshold request: a power change still wakes the class and
    * records the returned ACST value. */
@@ -558,5 +568,9 @@ int TestMain(void) {
   SnapshotResult = MaliBusy;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY &&
         !Device.StateValid && VoltageCalls == 2 && ClassNotifications == 0);
+  ResetDevice();
+  StopResult = STATUS_DEVICE_HARDWARE_ERROR;
+  CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == StopResult);
+  CHECK(!Device.Active && !HeldState && !HeldSample && OpenKeys == 0);
   return (int)Failure;
 }

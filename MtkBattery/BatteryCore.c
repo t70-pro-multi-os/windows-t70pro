@@ -487,8 +487,9 @@ MtkBatteryCoreUpdate (
       Out.PowerState = MTK_BATTERY_POWER_ONLINE;
       if (CurrentValid && CurrentMa < -MTK_BATTERY_CURRENT_DEADBAND_MA) {
         Out.PowerState |= MTK_BATTERY_POWER_DISCHARGING;
-      } else if (!Done || Next.UiPercent < 100) {
-        /* Stock reports Full only once the shown percentage reaches 100. */
+      } else if (!Low && (!Done || Next.UiPercent < 100)) {
+        /* A charger phase alone cannot mask a low system voltage when
+         * net charging current is absent or unavailable. */
         Out.PowerState |= MTK_BATTERY_POWER_CHARGING;
       }
       break;

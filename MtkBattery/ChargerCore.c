@@ -130,6 +130,63 @@ VindpmCode (uint32_t Mv)
   return (uint8_t)((Mv - 2600U) / 100U);
 }
 
+static void
+ApplyProtection (
+  MTK_CHARGER_CORE *Core,
+  const MTK_CHARGER_CORE_INPUTS *Inputs,
+  MTK_CHARGER_CORE_TARGET *T
+  )
+{
+  /* Battery temperature window, -9..60 C with the stock 2 C hysteresis. */
+  if (!Inputs->TemperatureValid) {
+    T->InputMa = Min32(T->InputMa, USB_DEFAULT_MA);
+    T->ChargeMa = Min32(T->ChargeMa, USB_DEFAULT_MA);
+    T->CvMv = CV_JEITA_MV;
+    T->Limits |= MTK_CHARGER_LIMIT_NO_TEMPERATURE;
+  } else {
+    int32_t Temp = Inputs->TemperatureDeciC;
+    if (Core->TemperatureStop) {
+      if (Temp >= -70 && Temp < 580) Core->TemperatureStop = 0;
+    } else if (Temp < -90 || Temp >= 600) {
+      Core->TemperatureStop = 1;
+    }
+    /* Device-tree JEITA: T4 50/47 C and T1 0/6 C. */
+    if (Core->HotCv) {
+      if (Temp < 470) Core->HotCv = 0;
+    } else if (Temp > 500) {
+      Core->HotCv = 1;
+    }
+    if (Core->ColdCv) {
+      if (Temp >= 60) Core->ColdCv = 0;
+    } else if (Temp < 0) {
+      Core->ColdCv = 1;
+    }
+    if (Core->HotCv || Core->ColdCv) {
+      T->CvMv = CV_JEITA_MV;
+      T->Limits |= MTK_CHARGER_LIMIT_JEITA_CV;
+    }
+  }
+  /* Only a valid in-range reading releases a temperature stop. */
+  if (Core->TemperatureStop) {
+    T->ChargeEnable = 0;
+    T->Limits |= MTK_CHARGER_LIMIT_TEMPERATURE;
+  }
+
+  /* Software VBUS over-voltage stop at 10.5 V. */
+  if (Core->OvpStop) {
+    if (Core->VbusMv <= VBUS_OVP_MV) Core->OvpStop = 0;
+  } else if (Core->VbusMv > VBUS_OVP_MV) {
+    Core->OvpStop = 1;
+  }
+  if (Core->OvpStop) {
+    T->ChargeEnable = 0;
+    T->Limits |= MTK_CHARGER_LIMIT_VBUS_OVP;
+  }
+  if (T->ChargeMa < 60U) {
+    T->ChargeEnable = 0;
+  }
+}
+
 void
 MtkChargerCorePolicy (
   MTK_CHARGER_CORE *Core,
@@ -145,9 +202,11 @@ MtkChargerCorePolicy (
 
   /* A PD request in flight keeps the limits of the contract it replaces. */
   if (Inputs->InputValid && (In->Flags & MTK_CHARGER_INPUT_REQUESTING) && Core->HaveTarget &&
-      Core->VbusPresent) {
+      Core->VbusPresent && Kind == MtkChargerInputPdFixed &&
+      !(In->Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_HARD_RESET))) {
     *Target = Core->Target;
     Target->Limits |= MTK_CHARGER_LIMIT_HELD;
+    ApplyProtection(Core, Inputs, Target);
     return;
   }
 
@@ -160,6 +219,7 @@ MtkChargerCorePolicy (
     T.ChargeMa = USB_DEFAULT_MA;
     T.VindpmMv = 4600U;
     T.Limits = MTK_CHARGER_LIMIT_NO_INPUT;
+    ApplyProtection(Core, Inputs, &T);
     *Target = T;
     return;
   }
@@ -230,53 +290,7 @@ MtkChargerCorePolicy (
     T.VindpmMv = Vbat < 3900U ? 4200U : Vbat < 4100U ? 4400U : 4600U;
   }
 
-  /* Battery temperature window, -9..60 C with the stock 2 C hysteresis. */
-  if (!Inputs->TemperatureValid) {
-    T.InputMa = Min32(T.InputMa, USB_DEFAULT_MA);
-    T.ChargeMa = Min32(T.ChargeMa, USB_DEFAULT_MA);
-    T.CvMv = CV_JEITA_MV;
-    T.Limits |= MTK_CHARGER_LIMIT_NO_TEMPERATURE;
-  } else {
-    int32_t Temp = Inputs->TemperatureDeciC;
-    if (Core->TemperatureStop) {
-      if (Temp >= -70 && Temp < 580) Core->TemperatureStop = 0;
-    } else if (Temp < -90 || Temp >= 600) {
-      Core->TemperatureStop = 1;
-    }
-    /* Device-tree JEITA: T4 50/47 C and T1 0/6 C. */
-    if (Core->HotCv) {
-      if (Temp < 470) Core->HotCv = 0;
-    } else if (Temp > 500) {
-      Core->HotCv = 1;
-    }
-    if (Core->ColdCv) {
-      if (Temp >= 60) Core->ColdCv = 0;
-    } else if (Temp < 0) {
-      Core->ColdCv = 1;
-    }
-    if (Core->HotCv || Core->ColdCv) {
-      T.CvMv = CV_JEITA_MV;
-      T.Limits |= MTK_CHARGER_LIMIT_JEITA_CV;
-    }
-    if (Core->TemperatureStop) {
-      T.ChargeEnable = 0;
-      T.Limits |= MTK_CHARGER_LIMIT_TEMPERATURE;
-    }
-  }
-
-  /* Software VBUS over-voltage stop at 10.5 V. */
-  if (Core->OvpStop) {
-    if (Core->VbusMv <= VBUS_OVP_MV) Core->OvpStop = 0;
-  } else if (Core->VbusMv > VBUS_OVP_MV) {
-    Core->OvpStop = 1;
-  }
-  if (Core->OvpStop) {
-    T.ChargeEnable = 0;
-    T.Limits |= MTK_CHARGER_LIMIT_VBUS_OVP;
-  }
-  if (T.ChargeMa < 60U) {
-    T.ChargeEnable = 0;
-  }
+  ApplyProtection(Core, Inputs, &T);
   *Target = T;
 }
 

@@ -1062,16 +1062,20 @@ BatteryChargerStart (MTK_BATTERY_CHARGER *C)
   WdfWaitLockRelease(C->Lock);
 }
 
-VOID
+NTSTATUS
 BatteryChargerStop (MTK_BATTERY_CHARGER *C)
 {
+  NTSTATUS Status = STATUS_SUCCESS;
+
   WdfWaitLockAcquire(C->Lock, NULL);
   InterlockedExchange(&C->Active, 0);
-  if (C->Resources && C->OtgReady && MtkSc8989xOtgIsOutputEnabled(&C->Otg)) {
+  if (C->Resources && C->OtgReady &&
+      (MtkSc8989xOtgIsOutputEnabled(&C->Otg) || MtkSc8989xOtgIsQuarantined(&C->Otg))) {
     C->ClientAskedBoost = (BOOLEAN)(C->ClientAskedBoost || C->ClientBound);
-    (void)ChgStopBoostLocked(C, MtkChargerVbusReasonOwnerStop, TRUE);
+    Status = ChgStopBoostLocked(C, MtkChargerVbusReasonOwnerStop, TRUE);
   }
   WdfWaitLockRelease(C->Lock);
+  return Status;
 }
 
 VOID
