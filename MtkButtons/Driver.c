@@ -4,6 +4,7 @@
 #include <vhf.h>
 #include "ButtonsCore.h"
 #include "HeadsetInterface.h"
+#include <MtkTypecAccessoryInterface.h>
 #include "ButtonsDiag.h"
 #include "../MtkSpm/PmicPrm.h"
 
@@ -116,6 +117,10 @@ typedef struct {
   uint32_t LastOpenOutcome;
   uint64_t LeaseToken;
   ULONGLONG HeadsetGeneration, HeadsetSession;
+  WDFIOTARGET PortTarget;
+  MTK_TYPEC_ACCESSORY_INTERFACE Port;
+  BOOLEAN PortRemoving, PortRetry, PortPolling;
+  uint32_t PortRetryAt, PortSequence, PortBackoffSequence, PortBackoffUntil;
   VHFHANDLE Media;
   BOOLEAN MediaDown, MediaReleasePending;
   BOOLEAN AccdetTrimValid;
@@ -883,6 +888,182 @@ static void ButtonsOpenMedia(BUTTONS_DEVICE *D) {
   D->Media = Handle;
 }
 
+static NTSTATUS HeadsetMeasureLocked(BUTTONS_DEVICE *D, USHORT Trim, PUSHORT Millivolts) {
+  NTSTATUS Status;
+  uint16_t RawMv = 0;
+  MALI_RESULT R = MaliOk;
+  if (Trim == MTK_HEADSET_TRIM_AUTO) {
+    /* Calibration is immutable for this physical PMIC. Publish only
+     * after the client has restored clocks and returned the lease. */
+    if (!D->AccdetTrimValid) {
+      uint8_t Value = 0;
+      R = MtkSpmPmicPrmReadAccdetTrim(&Value);
+      if (R == MaliOk && D->Active) {
+        D->AccdetTrim = Value;
+        D->AccdetTrimValid = TRUE;
+      }
+    }
+    Trim = D->AccdetTrim;
+  }
+  if (R == MaliOk && D->Active) R = MtkSpmPmicPrmReadAccdetMv(&RawMv);
+  if (!D->Active) Status = STATUS_DEVICE_NOT_READY;
+  else if (R == MaliOk) {
+    /* Stock accdet_get_efuse special-cases 0x80 as +64. For the
+     * negative half reproduce arithmetic shift without signed shifts. */
+    LONG Offset = (LONG)(Trim >> 1) - (Trim > 128U ? 128 : 0);
+    *Millivolts = RawMv < Offset ? 0 : (USHORT)(RawMv - Offset);
+    Status = STATUS_SUCCESS;
+  } else if (R == MaliUnsupported) Status = STATUS_NOT_SUPPORTED;
+  else if (R == MaliBusy) Status = STATUS_DEVICE_BUSY;
+  else if (R == MaliTimeout) Status = STATUS_IO_TIMEOUT;
+  else if (R == MaliOffline) Status = STATUS_DEVICE_NOT_READY;
+  else Status = STATUS_DEVICE_HARDWARE_ERROR;
+  return Status;
+}
+
+/* Use the published snapshot, leaving the callback slot for the codec.
+ * All port references and headset state are serialized by D->Lock. */
+static VOID ButtonsPortForget(BUTTONS_DEVICE *D) {
+  if (D->PortPolling) {
+    const MTK_HEADSET_SAMPLE Detached = {0};
+    (void)MtkButtonsCoreSampleHeadset(&D->Core, &Detached, ButtonsNowMs());
+    D->PortPolling = FALSE;
+    D->PortSequence = 0;
+  }
+}
+
+static VOID ButtonsPortDrop(BUTTONS_DEVICE *D) {
+  ButtonsPortForget(D);
+  D->PortBackoffSequence = 0;
+  if (D->Port.Header.InterfaceDereference) {
+    D->Port.Header.InterfaceDereference(D->Port.Header.Context);
+    RtlZeroMemory(&D->Port, sizeof(D->Port));
+  }
+}
+
+static NTSTATUS ButtonsPortQueryRemove(WDFIOTARGET Target) {
+  BUTTONS_DEVICE *D = ButtonsContext(WdfIoTargetGetDevice(Target));
+  WdfWaitLockAcquire(D->Lock, NULL);
+  ButtonsPortDrop(D);
+  D->PortRemoving = TRUE;
+  WdfIoTargetCloseForQueryRemove(Target);
+  WdfWaitLockRelease(D->Lock);
+  return STATUS_SUCCESS;
+}
+
+static VOID ButtonsPortRemoved(WDFIOTARGET Target) {
+  BUTTONS_DEVICE *D = ButtonsContext(WdfIoTargetGetDevice(Target));
+  WdfWaitLockAcquire(D->Lock, NULL);
+  ButtonsPortDrop(D);
+  WdfIoTargetClose(Target);
+  D->PortRemoving = D->PortRetry = FALSE;
+  WdfWaitLockRelease(D->Lock);
+}
+
+static BOOLEAN ButtonsPortConnect(BUTTONS_DEVICE *D, uint32_t Now) {
+  PWSTR Paths = NULL;
+  UNICODE_STRING Name;
+  WDF_IO_TARGET_OPEN_PARAMS Open;
+  WDF_OBJECT_ATTRIBUTES Attributes;
+  MTK_TYPEC_ACCESSORY_INTERFACE Api = {0};
+  NTSTATUS Status;
+  if (D->Port.QueryState) return TRUE;
+  if (D->PortRemoving || (D->PortRetry && !ButtonsDue(Now, D->PortRetryAt))) return FALSE;
+  D->PortRetry = TRUE;
+  D->PortRetryAt = Now + 3000U;
+  Status = IoGetDeviceInterfaces((LPGUID)&GUID_DEVINTERFACE_MTK_TYPEC_ACCESSORY, NULL, 0, &Paths);
+  if (Status != STATUS_SUCCESS || !Paths) return FALSE;
+  ULONG N = 0;
+  while (N < BUTTONS_INTERFACE_CHARS && Paths[N]) ++N;
+  if (!N || N >= BUTTONS_INTERFACE_CHARS || Paths[N+1] || N >= 32767U) {
+    ExFreePool(Paths);
+    return FALSE;
+  }
+  Name.Buffer = Paths;
+  Name.Length = (USHORT)(N * sizeof(WCHAR));
+  Name.MaximumLength = Name.Length + sizeof(WCHAR);
+  if (!D->PortTarget) {
+    WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
+    Attributes.ParentObject = D->Device;
+    Status = WdfIoTargetCreate(D->Device, &Attributes, &D->PortTarget);
+    if (Status != STATUS_SUCCESS) {
+      ExFreePool(Paths);
+      return FALSE;
+    }
+  }
+  WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&Open, &Name, FILE_READ_ATTRIBUTES);
+  Open.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+  Open.EvtIoTargetQueryRemove = ButtonsPortQueryRemove;
+  Open.EvtIoTargetRemoveComplete = ButtonsPortRemoved;
+  Open.EvtIoTargetRemoveCanceled = ButtonsPortRemoved;
+  Status = WdfIoTargetOpen(D->PortTarget, &Open);
+  ExFreePool(Paths);
+  if (Status != STATUS_SUCCESS) return FALSE;
+  Status = WdfIoTargetQueryForInterface(D->PortTarget, &GUID_MTK_TYPEC_ACCESSORY_INTERFACE,
+      &Api.Header, sizeof(Api), MTK_TYPEC_ACCESSORY_INTERFACE_VERSION, NULL);
+  if (Status == STATUS_SUCCESS) {
+    if (Api.Header.Size == sizeof(Api) && Api.Header.Version == MTK_TYPEC_ACCESSORY_INTERFACE_VERSION &&
+        Api.Header.Context && Api.Header.InterfaceReference && Api.Header.InterfaceDereference && Api.QueryState) {
+      D->Port = Api;
+      return TRUE;
+    }
+    if (Api.Header.InterfaceDereference) Api.Header.InterfaceDereference(Api.Header.Context);
+  }
+  WdfIoTargetClose(D->PortTarget);
+  return FALSE;
+}
+
+static uint32_t ButtonsAudioSequence(BUTTONS_DEVICE *D) {
+  MTK_TYPEC_ACCESSORY_STATE S = {0};
+  S.Size = sizeof(S);
+  if (D->Port.QueryState(D->Port.Header.Context, &S) != STATUS_SUCCESS ||
+      S.Size != sizeof(S) || S.Kind != MtkTypecAccessoryAudio || S.Reserved ||
+      S.Orientation != MtkTypecOrientationUnknown || (S.Flags & ~MTK_TYPEC_ACCESSORY_VBUS)) return 0;
+  return S.Sequence;
+}
+
+static VOID ButtonsPollHeadset(BUTTONS_DEVICE *D, uint32_t Now) {
+  MTK_HEADSET_SAMPLE Sample = {0};
+  uint32_t Sequence;
+  if (D->HeadsetSession || !D->Core.VolumeBaselineValid || !ButtonsPortConnect(D, Now)) return;
+  Sequence = ButtonsAudioSequence(D);
+  if (Sequence != D->PortSequence) ButtonsPortForget(D);
+  if (!Sequence) return;
+  if (Sequence == D->PortBackoffSequence && !ButtonsDue(Now, D->PortBackoffUntil)) return;
+  D->PortBackoffSequence = 0;
+  /* Avoid contending with the battery on older firmware, a disabled
+   * detector or a pending detach. A new attachment bypasses the delay. */
+  MALI_RESULT Result = MtkSpmPmicPrmReadAccdetState(&Sample.Ab);
+  if (Result != MaliOk || Sample.Ab > 1 || (!D->PortPolling && !Sample.Ab)) {
+    if (Result != MaliOk || Sample.Ab > 1) {
+      D->PortBackoffSequence = Sequence;
+      D->PortBackoffUntil = Now + (Result == MaliUnsupported ? 3000U : 250U);
+    }
+    ButtonsPortForget(D);
+    return;
+  }
+  Sample.Attached = 1;
+  if (!Sample.Ab && D->Core.HeadsetArmed) {
+    USHORT Mv;
+    uint8_t After;
+    if (HeadsetMeasureLocked(D, MTK_HEADSET_TRIM_AUTO, &Mv) != STATUS_SUCCESS ||
+        MtkSpmPmicPrmReadAccdetState(&After) != MaliOk || After != 0) {
+      ButtonsPortForget(D);
+      return;
+    }
+    Sample.Millivolts = Mv;
+    Sample.VoltageValid = 1;
+  }
+  if (!D->Active || ButtonsAudioSequence(D) != Sequence) {
+    ButtonsPortForget(D);
+    return;
+  }
+  if (!D->PortPolling) ButtonsOpenMedia(D);
+  D->PortPolling = TRUE;
+  D->PortSequence = Sequence;
+  (void)MtkButtonsCoreSampleHeadset(&D->Core, &Sample, ButtonsNowMs());
+}
+
 VOID ButtonsWork(WDFWORKITEM Work) {
   BUTTONS_DEVICE *D = ButtonsContext(WdfWorkItemGetParentObject(Work));
 
@@ -893,8 +1074,9 @@ VOID ButtonsWork(WDFWORKITEM Work) {
     ++D->Diag.WorkRuns;
     ButtonsStormCheck(D, Now);
     ButtonsSampleKpd(D);
-    ButtonsSyncMedia(D, D->Core.HeadsetKey == MtkHeadsetPlayPause);
     ButtonsSamplePmic(D, Now);
+    ButtonsPollHeadset(D, ButtonsNowMs());
+    ButtonsSyncMedia(D, D->Core.HeadsetKey == MtkHeadsetPlayPause);
     if (!D->TargetOpen) (void)ButtonsOpenTarget(D, Now, FALSE);
     ButtonsDeliver(D, ButtonsNowMs(), BUTTONS_WRITE_TIMEOUT_MS, FALSE);
     ButtonsDiagMaybeWrite(D, ButtonsNowMs());
@@ -1181,6 +1363,11 @@ static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
   }
   D->EventsClean = FALSE;
   ButtonsCloseTarget(D);
+  if (D->Port.QueryState) {
+    ButtonsPortDrop(D);
+    WdfIoTargetClose(D->PortTarget);
+  }
+  D->PortRetry = FALSE;
   D->HeadsetSession = 0;
   D->InD0 = FALSE;
 }
@@ -1255,6 +1442,10 @@ static NTSTATUS NTAPI HeadsetBegin(PVOID Context, PULONGLONG Session) {
   if (!D->InD0 || !D->Active || !D->Core.VolumeBaselineValid) Status = STATUS_DEVICE_NOT_READY;
   else if (D->HeadsetSession) Status = STATUS_DEVICE_BUSY;
   else {
+    if (D->PortPolling) {
+      ButtonsPortForget(D);
+      ButtonsSyncMedia(D, FALSE);
+    }
     if (!++D->HeadsetGeneration) ++D->HeadsetGeneration;
     /* A missing media transport must never disable the keypad or volume. */
     ButtonsOpenMedia(D);
@@ -1300,7 +1491,6 @@ static NTSTATUS NTAPI HeadsetReadMillivolts(PVOID Context, ULONGLONG Session,
                                            USHORT Trim, PUSHORT Millivolts) {
   BUTTONS_DEVICE *D = Context;
   NTSTATUS Status;
-  uint16_t RawMv = 0;
   if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
   if (!D || !Session || !Millivolts || (Trim > 255U && Trim != MTK_HEADSET_TRIM_AUTO))
     return STATUS_INVALID_PARAMETER;
@@ -1308,33 +1498,7 @@ static NTSTATUS NTAPI HeadsetReadMillivolts(PVOID Context, ULONGLONG Session,
   if (!D->InD0 || !D->Active) Status = STATUS_DEVICE_NOT_READY;
   else if (D->HeadsetSession != Session) Status = STATUS_INVALID_PARAMETER;
   else {
-    MALI_RESULT R = MaliOk;
-    if (Trim == MTK_HEADSET_TRIM_AUTO) {
-      /* Calibration is immutable for this physical PMIC. Publish only
-       * after the client has restored clocks and returned the lease. */
-      if (!D->AccdetTrimValid) {
-        uint8_t Value = 0;
-        R = MtkSpmPmicPrmReadAccdetTrim(&Value);
-        if (R == MaliOk && D->Active) {
-          D->AccdetTrim = Value;
-          D->AccdetTrimValid = TRUE;
-        }
-      }
-      Trim = D->AccdetTrim;
-    }
-    if (R == MaliOk && D->Active) R = MtkSpmPmicPrmReadAccdetMv(&RawMv);
-    if (!D->Active) Status = STATUS_DEVICE_NOT_READY;
-    else if (R == MaliOk) {
-      /* Stock accdet_get_efuse special-cases 0x80 as +64. For the
-       * negative half reproduce arithmetic shift without signed shifts. */
-      LONG Offset = (LONG)(Trim >> 1) - (Trim > 128U ? 128 : 0);
-      *Millivolts = RawMv < Offset ? 0 : (USHORT)(RawMv - Offset);
-      Status = STATUS_SUCCESS;
-    } else if (R == MaliUnsupported) Status = STATUS_NOT_SUPPORTED;
-    else if (R == MaliBusy) Status = STATUS_DEVICE_BUSY;
-    else if (R == MaliTimeout) Status = STATUS_IO_TIMEOUT;
-    else if (R == MaliOffline) Status = STATUS_DEVICE_NOT_READY;
-    else Status = STATUS_DEVICE_HARDWARE_ERROR;
+    Status = HeadsetMeasureLocked(D, Trim, Millivolts);
   }
   WdfWaitLockRelease(D->Lock);
   return Status;

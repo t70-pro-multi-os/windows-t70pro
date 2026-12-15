@@ -577,7 +577,7 @@ static MALI_RESULT PmicV2RunJobLocked(
         Request.Operation=Operation;
         Request.Generation=InputToken;
         if((Version==MTK_PMIC_BROKER_VERSION_GAUGE || Version==MTK_PMIC_BROKER_VERSION_ACCDET ||
-            Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM) &&
+            Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM || Version==MTK_PMIC_BROKER_VERSION_ACCDET_STATE) &&
            (Operation==MtkPmicBrokerBeginGaugeRead ||
             Operation==MtkPmicBrokerBeginGaugeWrite)) {
             Request.Address=ResponseAddress;
@@ -1184,7 +1184,8 @@ static void PmicBatteryQuarantineGauge(void) {
 }
 
 typedef enum {
-    AccdetCheckTrim, AccdetSelectTrim, AccdetTriggerAdc, AccdetReadAdc
+    AccdetCheckTrim, AccdetSelectTrim, AccdetTriggerAdc, AccdetReadAdc,
+    AccdetEnable, AccdetIrq, AccdetAb
 } PMIC_ACCDET_JOB;
 static MALI_RESULT PmicAccdetJob(uint64_t Lease, PMIC_ACCDET_JOB Operation, uint16_t *Output);
 
@@ -1566,14 +1567,20 @@ static MALI_RESULT PmicAccdetJob(uint64_t Lease, PMIC_ACCDET_JOB Operation, uint
     PRM_INTERFACE Interface;
     BOOLEAN Locked=FALSE,Pinned=FALSE;
     BOOLEAN Trim=Operation==AccdetCheckTrim || Operation==AccdetSelectTrim;
-    BOOLEAN Write=Operation!=AccdetReadAdc;
+    BOOLEAN Write=Trim || Operation==AccdetTriggerAdc;
     uint16_t Version=Trim?MTK_PMIC_BROKER_VERSION_ACCDET_TRIM:MTK_PMIC_BROKER_VERSION_ACCDET;
     uint32_t Capability=Trim?MTK_PMIC_BROKER_CAP_ACCDET_TRIM:MTK_PMIC_BROKER_CAP_ACCDET_ADC;
     uint32_t Address=Trim?PMIC_OTP_ROW:(Write?MTK_PMIC_ACCDET_REQUEST_ADDRESS:MTK_PMIC_ACCDET_ADC_ADDRESS);
     uint64_t Job=0;
     uint32_t Value=0,Terminal=0;
     uint32_t Input=Trim?MTK_PMIC_ACCDET_TRIM_ROW:(Write?MTK_PMIC_ACCDET_REQUEST_BIT:0);
-    if(!Lease || (!Write && !Output) || (unsigned)Operation>AccdetReadAdc)return MaliInvalid;
+    if(!Lease || (!Write && !Output) || (unsigned)Operation>AccdetAb)return MaliInvalid;
+    if(Operation>=AccdetEnable) {
+        Version=MTK_PMIC_BROKER_VERSION_ACCDET_STATE;
+        Capability=MTK_PMIC_BROKER_CAP_ACCDET_STATE;
+        Address=Operation==AccdetEnable?MTK_PMIC_ACCDET_ENABLE_ADDRESS:
+                Operation==AccdetIrq?MTK_PMIC_ACCDET_IRQ_ADDRESS:MTK_PMIC_ACCDET_AB_ADDRESS;
+    }
     MALI_RESULT Result=PmicKeyClientEnter();
     if(Result!=MaliOk)return Result;
     Result=PmicKeyOpen(&Interface,&Locked);
@@ -1617,6 +1624,37 @@ MALI_RESULT MtkSpmPmicPrmReadAccdetTrim(uint8_t *Trim) {
         Result=MaliFault;
     }
     if(Result==MaliOk)*Trim=(uint8_t)Word;
+Exit:
+    InterlockedExchange(&PmicBatteryCurrentBusy,0);
+    return Result;
+}
+
+MALI_RESULT MtkSpmPmicPrmReadAccdetState(uint8_t *Ab) {
+    uint64_t Lease=0;
+    uint16_t Enable=0,Before=0,Memory=0,After=0;
+    MALI_RESULT Result;
+    if(!Ab || KeGetCurrentIrql()!=PASSIVE_LEVEL)return MaliInvalid;
+    if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
+    if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
+       InterlockedCompareExchange(&PmicBatteryTrimRestoreFault,0,0)!=0 ||
+       PmicBatteryGaugeCore.Quarantined || PmicBatteryGaugeCore.Owned) {
+        Result=MaliFault;goto Exit;
+    }
+    Result=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
+    if(Result!=MaliOk)goto Exit;
+    /* CON12 EINT0/1 bracket CON14. Do not acknowledge another owner's IRQ. */
+    Result=PmicAccdetJob(Lease,AccdetEnable,&Enable);
+    if(Result==MaliOk && (Enable==0xffffU || !(Enable&1U)))Result=MaliOffline;
+    if(Result==MaliOk)Result=PmicAccdetJob(Lease,AccdetIrq,&Before);
+    if(Result==MaliOk && (Before&12U))Result=MaliOffline;
+    if(Result==MaliOk)Result=PmicAccdetJob(Lease,AccdetAb,&Memory);
+    if(Result==MaliOk)Result=PmicAccdetJob(Lease,AccdetIrq,&After);
+    if(Result==MaliOk && ((After&12U) || Memory==0xffffU))Result=MaliOffline;
+    if(MtkSpmPmicPrmReleaseGaugeLease(Lease)!=MaliOk) {
+        PmicBatteryQuarantineGauge();
+        Result=MaliFault;
+    }
+    if(Result==MaliOk)*Ab=(uint8_t)((Memory>>6)&3U);
 Exit:
     InterlockedExchange(&PmicBatteryCurrentBusy,0);
     return Result;

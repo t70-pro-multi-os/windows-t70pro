@@ -945,7 +945,7 @@ if battery: source_files += [w/'MtkBattery'/name for name in ('BatteryCore.h','B
     root/'Silicon/MediaTek/MediaTekPkg/Include/MtkChargerInterface.h']+[
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in ('MtkPmicBroker.h','MtkGaugeCore.h',
     'MtkSc8989xOtgCore.h','StockPowerCore.h','MtkMusbPlatformCore.h')]
-if buttons: source_files += [w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/HeadsetInterface.h',w/'MtkButtons/ButtonsDiag.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
+if buttons: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/HeadsetInterface.h',w/'MtkButtons/ButtonsDiag.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
 elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/BacklightPwm.h',w/'MtkDisplay/bdd.hxx',w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx']
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]
 elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h']

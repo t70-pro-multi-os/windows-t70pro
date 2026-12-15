@@ -64,6 +64,8 @@ static MALI_RESULT TestPmicAckKeyIrqSnapshot(
 #define ZwSetValueKey TestSetValueKey
 #define ZwFlushKey TestFlushKey
 #define ZwClose TestClose
+static MALI_RESULT TestAccdetState(uint8_t *Ab);
+#define MtkSpmPmicPrmReadAccdetState TestAccdetState
 static MALI_RESULT TestAccdetTrim(uint8_t *Trim);
 #define MtkSpmPmicPrmReadAccdetTrim TestAccdetTrim
 static MALI_RESULT TestAccdetMv(uint16_t *Mv);
@@ -84,6 +86,12 @@ __declspec(dllexport) MTK_BUTTONS_DIAG_RECORD MtkButtonsDiagCapture;
 
 #define TEST_DEVICE ((WDFDEVICE)(ULONG_PTR)0x1001)
 #define TEST_DRIVER ((WDFDRIVER)(ULONG_PTR)0x1002)
+#define TEST_PORT ((WDFIOTARGET)(ULONG_PTR)0x1029)
+static WCHAR PortPath[] = L"USB0\0";
+static BOOLEAN PortPresent, PortOpen, PortRace;
+static ULONG PortRefs, StateReads, StateFail;
+static uint8_t PortAb;
+static MTK_TYPEC_ACCESSORY_STATE PortState;
 #define TEST_TARGET ((WDFIOTARGET)(ULONG_PTR)0x1003)
 #define TEST_WORK ((WDFWORKITEM)(ULONG_PTR)0x1004)
 #define TEST_TIMER ((WDFTIMER)(ULONG_PTR)0x1005)
@@ -271,7 +279,7 @@ static NTSTATUS TestTargetCreate(PWDF_DRIVER_GLOBALS Globals, WDFDEVICE Device,
   UNREFERENCED_PARAMETER(Globals);
   CHECK(Device == TEST_DEVICE && Attributes != NULL &&
         Attributes->ParentObject == TEST_DEVICE);
-  if (NT_SUCCESS(mTargetCreateStatus) && Target != NULL) *Target = TEST_TARGET;
+  if (NT_SUCCESS(mTargetCreateStatus) && Target != NULL) *Target = mDevice.Target ? TEST_PORT : TEST_TARGET;
   return mTargetCreateStatus;
 }
 
@@ -423,6 +431,12 @@ static BOOLEAN TestTimerStop(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, BOOLEA
 static NTSTATUS TestTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target,
                                PWDF_IO_TARGET_OPEN_PARAMS Open) {
   UNREFERENCED_PARAMETER(Globals);
+  if (Target == TEST_PORT) {
+    CHECK(!PortOpen && Open->DesiredAccess==FILE_READ_ATTRIBUTES &&
+          Open->EvtIoTargetQueryRemove==ButtonsPortQueryRemove && Open->EvtIoTargetRemoveComplete==ButtonsPortRemoved);
+    PortOpen=TRUE;
+    return STATUS_SUCCESS;
+  }
   CHECK(Target == TEST_TARGET && Open != NULL && !mTargetOpen);
   if (Open == NULL) return STATUS_INVALID_PARAMETER;
   if (Open->Type == WdfIoTargetOpenReopen) {
@@ -444,6 +458,7 @@ static NTSTATUS TestTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target,
 
 static VOID TestTargetClose(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
   UNREFERENCED_PARAMETER(Globals);
+  if (Target==TEST_PORT) { CHECK(!PortRefs); PortOpen=FALSE; return; }
   CHECK(Target == TEST_TARGET);
   ++mTargetCloses;
   mTargetOpen = FALSE;
@@ -451,6 +466,7 @@ static VOID TestTargetClose(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
 
 static VOID TestTargetCloseForQueryRemove(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
   UNREFERENCED_PARAMETER(Globals);
+  if (Target==TEST_PORT) { CHECK(!PortRefs && PortOpen); PortOpen=FALSE; return; }
   CHECK(Target == TEST_TARGET && mTargetOpen);
   ++mTargetQueryRemoveCloses;
   mTargetOpen = FALSE;
@@ -458,7 +474,7 @@ static VOID TestTargetCloseForQueryRemove(PWDF_DRIVER_GLOBALS Globals, WDFIOTARG
 
 static WDFDEVICE TestTargetGetDevice(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Target == TEST_TARGET);
+  CHECK(Target == TEST_TARGET || Target==TEST_PORT);
   return TEST_DEVICE;
 }
 
@@ -580,6 +596,10 @@ static NTSTATUS TestGetDeviceInterfaces(LPGUID Guid, PDEVICE_OBJECT Physical,
   static const WCHAR Name[] = L"\\??\\GPIOBUTTONS#BTN0";
   static const UCHAR Data4[8] = { 0x9f, 0xc5, 0xa2, 0x6c, 0x7f, 0xd1, 0xdf, 0x4a };
   ULONG Index, Position = 0, Entry;
+  if (Guid && Guid->Data1==0x0fe983f9) {
+    *List=PortPresent?PortPath:NULL;
+    return PortPresent?STATUS_SUCCESS:STATUS_NOT_FOUND;
+  }
   CHECK(Guid != NULL && Guid->Data1 == 0x30ebfbf8U && Guid->Data2 == 0xdf5fU &&
         Guid->Data3 == 0x4d4dU && Physical == NULL && Flags == 0 && List != NULL);
   for (Index = 0; Guid != NULL && Index < 8U; ++Index) CHECK(Guid->Data4[Index] == Data4[Index]);
@@ -602,6 +622,7 @@ static NTSTATUS TestGetDeviceInterfaces(LPGUID Guid, PDEVICE_OBJECT Physical,
 }
 
 static VOID TestFreePool(PVOID Buffer) {
+  if (Buffer==PortPath) return;
   CHECK(Buffer == mNotifyList);
   ++mInterfaceFrees;
 }
@@ -755,6 +776,24 @@ NTSTATUS VhfReadReportSubmit(VHFHANDLE Handle, PHID_XFER_PACKET Packet) {
 static MTK_HEADSET_KEYS_INTERFACE Headset;
 static NTSTATUS HeadsetQueryStatus;
 static unsigned HeadsetPublications, HeadsetRefs;
+static VOID PortRef(PVOID C) { CHECK(C==&PortState); ++PortRefs; }
+static VOID PortDeref(PVOID C) { CHECK(C==&PortState && PortRefs==1); --PortRefs; }
+static NTSTATUS NTAPI PortQuery(PVOID C, MTK_TYPEC_ACCESSORY_STATE *S) {
+  CHECK(C==&PortState && PortRefs && PortOpen && S->Size==sizeof(*S));
+  *S=PortState;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS NTAPI TestPortInterface(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target,
+    LPCGUID Id,PINTERFACE Header,USHORT Size,USHORT Version,PVOID Extra) {
+  UNREFERENCED_PARAMETER(G);
+  MTK_TYPEC_ACCESSORY_INTERFACE *I=(MTK_TYPEC_ACCESSORY_INTERFACE *)Header;
+  CHECK(PortOpen && Target==TEST_PORT && Id->Data1==0x17fb2b52 && Size==sizeof(*I) && Version==1 && !Extra);
+  Header->Size=Size; Header->Version=Version; Header->Context=&PortState;
+  Header->InterfaceReference=PortRef; Header->InterfaceDereference=PortDeref;
+  PortRef(&PortState);
+  I->QueryState=PortQuery;
+  return STATUS_SUCCESS;
+}
 static NTSTATUS TestHeadsetQuery(PWDF_DRIVER_GLOBALS G, WDFDEVICE Device, PWDF_QUERY_INTERFACE_CONFIG Q) {
   static const GUID Guid = MTK_HEADSET_KEYS_QUERY_GUID;
   UNREFERENCED_PARAMETER(G);
@@ -793,6 +832,7 @@ static void TestInstallWdfFunctions(void) {
   mWdfTable[WdfWaitLockCreateTableIndex] = (WDFFUNC)TestLockCreate;
   mWdfTable[WdfWaitLockAcquireTableIndex] = (WDFFUNC)TestLockAcquire;
   mWdfTable[WdfWaitLockReleaseTableIndex] = (WDFFUNC)TestLockRelease;
+  mWdfTable[WdfIoTargetQueryForInterfaceTableIndex]=(WDFFUNC)TestPortInterface;
   mWdfTable[WdfIoTargetCreateTableIndex] = (WDFFUNC)TestTargetCreate;
   mWdfTable[WdfIoTargetOpenTableIndex] = (WDFFUNC)TestTargetOpen;
   mWdfTable[WdfIoTargetCloseTableIndex] = (WDFFUNC)TestTargetClose;
@@ -1249,6 +1289,12 @@ static void TestHeadsetVolumeThroughDriver(void) {
   Release();
 }
 
+static MALI_RESULT TestAccdetState(uint8_t *Ab) {
+  CHECK(mIrql==PASSIVE_LEVEL && mLockHeld && PortOpen);
+  if (++StateReads==StateFail) return MaliOffline;
+  *Ab=PortAb;
+  return MaliOk;
+}
 static unsigned TrimReads;
 static MALI_RESULT TrimStatus;
 static MALI_RESULT TestAccdetTrim(uint8_t *Trim) {
@@ -1262,9 +1308,53 @@ static unsigned AccdetReads;
 static MALI_RESULT AccdetResult;
 static MALI_RESULT TestAccdetMv(uint16_t *Mv) {
   CHECK(mIrql==PASSIVE_LEVEL && mLockHeld);
+  if (PortRace) ++PortState.Sequence;
   ++AccdetReads;
   if (AccdetResult==MaliOk) *Mv=AccdetSample;
   return AccdetResult;
+}
+
+static void TestPortPolling(void) {
+  PortPresent=TRUE;
+  PortState.Size=sizeof(PortState); PortState.Sequence=1;
+  PortState.Kind=MtkTypecAccessoryDebug;
+  TrimStatus=AccdetResult=MaliOk; AccdetSample=105;
+  StateReads=AccdetReads=0;
+  Start(FALSE,MaliUnsupported);
+  Tick();
+  CHECK(PortRefs==1 && !StateReads && !mWrites);
+  PortState.Kind=MtkTypecAccessoryAudio; ++PortState.Sequence;
+  StateFail=1; Tick(); Tick(); Tick();
+  CHECK(StateReads==1 && !mWrites && !mDevice.PortPolling);
+  PortState.Kind=MtkTypecAccessoryAudio; ++PortState.Sequence;
+  PortAb=0; Tick(); Tick();
+  CHECK(StateReads && !AccdetReads && !mWrites);
+  PortAb=1; Tick();
+  CHECK(mDevice.PortPolling && mDevice.Core.HeadsetArmed);
+  PortAb=0; Tick();
+  CHECK(AccdetReads==1 && !mWrites);
+  StateFail=StateReads+2;
+  Tick(); Tick();
+  CHECK(!mWrites && !mDevice.PortPolling);
+  PortAb=1; Tick();
+  PortAb=0; Tick(); PortRace=TRUE; Tick(); PortRace=FALSE;
+  CHECK(!mWrites && !mDevice.PortPolling);
+  PortAb=1; Tick(); PortAb=0; Tick(); Tick();
+  CHECK(mWrites==1 && mInbox[MtkButtonVolumeUp]);
+  PortState.Flags=MTK_TYPEC_ACCESSORY_STOPPED;
+  Tick();
+  CHECK(mWrites==2 && !mInbox[MtkButtonVolumeUp] && !mDevice.PortPolling);
+  PortState.Flags=MTK_TYPEC_ACCESSORY_VBUS; ++PortState.Sequence;
+  PortAb=1; Tick(); PortAb=0; Tick(); Tick();
+  CHECK(mWrites==3 && mInbox[MtkButtonVolumeUp]);
+  CHECK(ButtonsPortQueryRemove(TEST_PORT)==STATUS_SUCCESS && !PortRefs);
+  Tick();
+  CHECK(mWrites==4 && !mInbox[MtkButtonVolumeUp]);
+  ButtonsPortRemoved(TEST_PORT); Tick();
+  CHECK(PortRefs==1 && !mDevice.PortPolling);
+  ExitD0(); Release();
+  CHECK(!PortRefs && !PortOpen);
+  PortPresent=FALSE;
 }
 
 static void TestHeadsetMeasurement(void) {
@@ -2078,6 +2168,7 @@ int TestMain(void) {
   TestVolumeKeysThroughDriver();
   TestHeadsetVolumeThroughDriver();
   TestHeadsetMedia();
+  TestPortPolling();
   TestHeadsetMeasurement();
   TestPowerLevelOneWritePerPress();
   TestPowerSnapshotPaths();

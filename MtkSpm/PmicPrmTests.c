@@ -54,7 +54,7 @@ static uint16_t PmicRegisters[32768];
 static ULONG Fsm,WriteData,Response,OtherOwned,CurrentIrql,ReadAddressCount,WriteCommandCount;
 static ULONG AdcAutoReady,AdcRequestWrites,LastAdcRequest;
 static uint16_t ThermistorAdcRaw,AccdetRaw,AccdetWord;
-static ULONG RejectAccdetTrim;
+static ULONG RejectAccdetTrim,DetachDuringAb;
 static ULONG RejectAccdet,AccdetDelay,AccdetAckDelay;
 static ULONG OtpStuckBusy,OtpTriggerCount,OtpRowCount,FailWriteCommandValue;
 static uint16_t OtpFuseWords[4],OtpRows[6];
@@ -248,6 +248,9 @@ static NTSTATUS TestInvokeHandler(LPGUID HandlerGuid,PVOID ParameterBuffer,ULONG
         if(Input.Operation<32U)LastResponse[Input.Operation]=*Request;
         return STATUS_SUCCESS;
     }
+    if(DetachDuringAb && Input.Version==MTK_PMIC_BROKER_VERSION_ACCDET_STATE &&
+       Input.Operation==MtkPmicBrokerBeginGaugeRead && Input.Address==0x2524)
+        PmicRegisters[0x2520/2]|=4U;
     if(RejectAccdetTrim && Input.Version==MTK_PMIC_BROKER_VERSION_ACCDET_TRIM &&
        Input.Operation==MtkPmicBrokerQuery) {
         Request->State=Core.State;Request->Generation=Core.Generation;
@@ -385,7 +388,7 @@ static void Reset(void) {
     Time100ns=0;TimeUs=0;GetCalls=LockCalls=UnlockCalls=QueryCalls=InvokeCalls=Stalls=0;
     ReadAddressCount=WriteCommandCount=RejectLegacyKeyOpcode=RejectV2QueryOnce=0;
     RejectAccdet=AccdetDelay=AccdetAckDelay=AccdetRaw=0;
-    RejectAccdetTrim=AccdetWord=0;
+    DetachDuringAb=RejectAccdetTrim=AccdetWord=0;
     AdcAutoReady=1;AdcRequestWrites=LastAdcRequest=0;PmicBatteryBifRestoreFault=0;
     ThermistorAdcRaw=0x05ABU;
     PmicBatteryTrimRestoreFault=0;PmicBatteryVoltageTrimValid=FALSE;
@@ -1150,6 +1153,30 @@ static void BatteryTemperatureTransaction(void) {
           Temperature==0x12345678 && PmicBatteryCurrentBusy==1);
 }
 
+static void AccdetStateSnapshots(void) {
+    uint8_t Ab=99;
+    Reset();
+    CHECK(MtkSpmPmicPrmReadAccdetState(NULL)==MaliInvalid);
+    CHECK(MtkSpmPmicPrmReadAccdetState(&Ab)==MaliOffline && Ab==99 && !Core.GaugeLeaseToken);
+    for(unsigned I=0;I<4;++I) {
+        Reset();PmicRegisters[0x250a/2]=1;PmicRegisters[0x2524/2]=0x813fU|(I<<6);
+        CHECK(MtkSpmPmicPrmReadAccdetState(&Ab)==MaliOk && Ab==I &&
+              !WriteCommandCount && !Core.GaugeLeaseToken);
+    }
+    for(unsigned I=0;I<4;++I) {
+        Reset();PmicRegisters[0x250a/2]=1;Ab=99;
+        if(I<2)PmicRegisters[0x2520/2]=4U<<I;
+        if(I==2)DetachDuringAb=1;
+        if(I==3)PmicRegisters[0x2524/2]=0xffff;
+        CHECK(MtkSpmPmicPrmReadAccdetState(&Ab)==MaliOffline && Ab==99 &&
+              !WriteCommandCount && !Core.GaugeLeaseToken);
+    }
+    Reset();PmicRegisters[0x250a/2]=1;
+    InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
+    CHECK(MtkSpmPmicPrmReadAccdetState(&Ab)==MaliFault && Ab==99 &&
+          PmicBatteryGaugeCore.Quarantined && !PmicBatteryCurrentBusy);
+}
+
 static void AccdetTrimSnapshots(void) {
     uint8_t Trim=0x5a;
     Reset();RejectAccdetTrim=1;
@@ -1397,7 +1424,7 @@ int TestMain(void) {
     ThermalSiteTransaction();if(Failure)return (int)Failure;
     BatteryVoltageTransaction();if(Failure)return (int)Failure;
     BatterySnapshotTransaction();if(Failure)return (int)Failure;
-    AccdetTrimSnapshots();if(Failure)return (int)Failure;
+    AccdetStateSnapshots();AccdetTrimSnapshots();if(Failure)return (int)Failure;
     AccdetAdcSnapshots();if(Failure)return (int)Failure;
     BatteryAdcSnapshots();if(Failure)return (int)Failure;
     GaugeCurrentSnapshot();if(Failure)return (int)Failure;
