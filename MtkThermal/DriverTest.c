@@ -75,6 +75,8 @@ static CM_PARTIAL_RESOURCE_DESCRIPTOR Descriptors[2][ResourceCount];
 static ULONG Registers[0x1000 / sizeof(ULONG)], Clock, Fuse, RawCode, TriggerMask;
 static ULONG SocRegisters[0x1000 / sizeof(ULONG)], SocClock, SocReads, DescriptorCount;
 static ULONG SocFuse[MTK_LVTS_EFUSE_DATA1_WORDS], SocRcFuse[2];
+static ULONG SocWrites, LvtsResetCalls, LvtsResetResult;
+static BOOLEAN StallLvtsCommand, WrongLvtsId, DeferLvtsSample;
 static BOOLEAN LoseSocClockOnSample, ChangeCalibrationOnSample, RestoreSocClock;
 static NTSTATUS RestoreClockStatus, CkstStatus;
 static ULONG RestoreClockCalls, CkstCalls, CkstDataLength;
@@ -154,6 +156,34 @@ static ULONG TestRead(PULONG Address) {
 }
 
 static VOID TestWrite(PULONG Address, ULONG Value) {
+    if ((ULONG_PTR)Address >= (ULONG_PTR)SocRegisters &&
+        (ULONG_PTR)Address < (ULONG_PTR)(SocRegisters + ARRAYSIZE(SocRegisters))) {
+        ULONG Offset = (ULONG)(Address - SocRegisters) * sizeof(ULONG);
+        ULONG Bank = Offset / LVTS_BANK_BYTES;
+        ULONG Register = Offset % LVTS_BANK_BYTES;
+        PULONG Base = SocRegisters + Bank * (LVTS_BANK_BYTES / sizeof(ULONG));
+        CHECK(!(SocClock & LVTS_GATE) && Device.WritableLvts && LvtsResetCalls && Bank < 4);
+        SocWrites++;
+        *Address = Value;
+        if (Register == 0x50 && !StallLvtsCommand) {
+            CHECK(Base[LVTS_CLOCK_ENABLE / 4] == 1 && (Value & (1u << 24)));
+            *Address &= ~(1u << 24);
+            if ((Value & 0xff00) == 0xfc00) Base[0x4c / 4] = WrongLvtsId ? 0 : 0x81 + Bank;
+            if ((Value & 0x1ffff) == 0) Base[0xb0 / 4] = 2800;
+        }
+        if (Register == 0 && (Value & 0x0f)) {
+            // Only publish readings when the sensor starts from calibrated
+            // monitor mode with a hardware reset threshold already set.
+            CHECK((Value & 0x20f) == (Bank < 3 ? 0x20f : 0x201));
+            CHECK(Base[0xcc / 4] == 10921 && Base[0x0c / 4] == 0 && (Base[0xc0 / 4] & 0xffff) == 0x3fff);
+            for (ULONG Slot = 0; Slot < (Bank < 3 ? 4u : 1u); Slot++) {
+                CHECK(Base[LVTS_FIRST_CALIBRATION / 4 + Slot] == 5981);
+                if (!DeferLvtsSample)
+                    Base[LVTS_FIRST_SAMPLE / 4 + Slot] = LVTS_SAMPLE_VALID + 16384 - Bank * 4 - Slot;
+            }
+        }
+        return;
+    }
     CHECK(!(Clock & AUXADC_GATE));
     Writes++;
     if (Address == &Registers[AUXADC_MISC / 4]) {
@@ -175,7 +205,10 @@ static VOID TestWrite(PULONG Address, ULONG Value) {
 static PVOID TestMap(PHYSICAL_ADDRESS Address, SIZE_T Bytes, ULONG Protection) {
     ULONG Index = Maps++ % ResourceCount;
     CHECK(Address.QuadPart == NtcResources[Index].Address && Bytes == NtcResourceLength(Index, DescriptorCount == LvtsRcCalibration));
-    CHECK(Protection == (PAGE_NOCACHE | (Index == AdcRegisters ? PAGE_READWRITE : PAGE_READONLY)));
+    BOOLEAN Writable = Index == AdcRegisters ||
+        (Index == LvtsRegisters &&
+         (Descriptors[0][Index].Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == CM_RESOURCE_MEMORY_READ_WRITE);
+    CHECK(Protection == (PAGE_NOCACHE | (Writable ? PAGE_READWRITE : PAGE_READONLY)));
     if (Maps == MapFailure) return NULL;
     PVOID Regions[ResourceCount] = {Registers, &Fuse, SocRegisters, SocFuse, SocRcFuse};
     return Regions[Index];
@@ -198,7 +231,7 @@ static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGE
     return STATUS_SUCCESS;
 }
 static VOID TestStall(ULONG Microseconds) {
-    CHECK(Microseconds == 25);
+    CHECK(Microseconds == 25 || (Device.WritableLvts && Microseconds && Microseconds <= 50));
     Now += Microseconds * 10;
 }
 
@@ -303,6 +336,23 @@ static NTSTATUS TestAcpi(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target, WDFREQ
             Eval->Argument[0].Data[4 + Index] = (UCHAR)(SocClock >> (8 * Index));
         }
         *Bytes = Eval->Length;
+        return STATUS_SUCCESS;
+    }
+    if (Acpi->MethodName[0] == 'L' && Acpi->MethodName[1] == 'V' &&
+        Acpi->MethodName[2] == 'R' && Acpi->MethodName[3] == 'S') {
+        CHECK(Device.WritableLvts && !(SocClock & LVTS_GATE) && Output && Bytes);
+        CHECK(Output->Type == WdfMemoryDescriptorTypeBuffer &&
+              Output->u.BufferType.Length == FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + 8);
+        LvtsResetCalls++;
+        PACPI_EVAL_OUTPUT_BUFFER Eval = Output->u.BufferType.Buffer;
+        Eval->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+        Eval->Length = FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument[0].Data) + sizeof(ULONG);
+        Eval->Count = 1;
+        Eval->Argument[0].Type = ACPI_METHOD_ARGUMENT_INTEGER;
+        Eval->Argument[0].DataLength = sizeof(ULONG);
+        Eval->Argument[0].Data[0] = (UCHAR)LvtsResetResult;
+        *Bytes = Eval->Length;
+        if (LvtsResetResult == 1) RtlZeroMemory(SocRegisters, sizeof(SocRegisters));
         return STATUS_SUCCESS;
     }
     CHECK(!Output && !Bytes);
@@ -569,6 +619,9 @@ static VOID ResetFixture(VOID) {
     RestoreSocClock = FALSE;
     RestoreClockStatus = STATUS_OBJECT_NAME_NOT_FOUND;
     RestoreClockCalls = 0;
+    SocWrites = LvtsResetCalls = 0;
+    LvtsResetResult = 1;
+    StallLvtsCommand = WrongLvtsId = DeferLvtsSample = FALSE;
     CkstStatus = STATUS_SUCCESS;
     CkstCalls = 0;
     CkstDataLength = 8;
@@ -760,6 +813,96 @@ static VOID CheckLvtsClockResume(VOID) {
     ReadSoc(0, STATUS_DEVICE_NOT_READY);
     CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS && Unmaps == ResourceCount);
+}
+
+static VOID CheckLvtsColdStart(VOID) {
+    ResetFixture();
+    Descriptors[0][LvtsRegisters].Flags = Descriptors[1][LvtsRegisters].Flags = CM_RESOURCE_MEMORY_READ_WRITE;
+    SocFuse[0] = 60u << 24;
+    for (ULONG Index = 0; Index < MTK_SOC_SENSOR_COUNT; Index++)
+        SocFuse[1 + Index / 2] |= 35000u << (16 * (Index % 2));
+    for (ULONG Index = 8; Index < MTK_LVTS_EFUSE_DATA1_WORDS; Index++) SocFuse[Index] = 2750;
+    SocRcFuse[0] = 2750;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS && Device.WritableLvts);
+
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && !LvtsResetCalls && !SocWrites);
+    ReadSoc(0, STATUS_DEVICE_NOT_READY);
+    Read(0, STATUS_SUCCESS);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+    RestoreSocClock = TRUE;
+    RestoreClockStatus = STATUS_SUCCESS;
+    SocRcFuse[0] = 0;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && !LvtsResetCalls && !SocWrites);
+    ReadSoc(0, STATUS_DEVICE_NOT_READY);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+    SocRcFuse[0] = 2750;
+    LvtsResetResult = 0;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 1 && !SocWrites);
+    ReadSoc(0, STATUS_DEVICE_NOT_READY);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+    LvtsResetResult = 1;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 2);
+    CHECK(Device.LvtsStarted && SocWrites);
+    for (ULONG Bank = 0; Bank < 4; Bank++)
+        CHECK(!(SocRegisters[(Bank * LVTS_BANK_BYTES + 0xc0) / 4] & 0xffff));
+    ReadSoc(0, STATUS_SUCCESS);
+    CHECK(BufferedIo.Reading.RawCode == 16384 - 12);
+    for (ULONG Index = 0; Index < MTK_SOC_SENSOR_COUNT; Index++) {
+        ReadSoc(Index + 1, STATUS_SUCCESS);
+        CHECK(BufferedIo.Reading.RawCode == 16384 - Index);
+    }
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+    ULONG InitialWrites = SocWrites;
+    SocClock |= LVTS_GATE;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 2);
+    CHECK(SocWrites == InitialWrites);
+    ReadSoc(0, STATUS_SUCCESS);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+    RtlZeroMemory(SocRegisters, sizeof(SocRegisters));
+    SocClock |= LVTS_GATE;
+    DeferLvtsSample = TRUE;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 3);
+    CHECK(SocWrites == InitialWrites * 2);
+    for (ULONG Bank = 0; Bank < 4; Bank++)
+        CHECK(!(SocRegisters[(Bank * LVTS_BANK_BYTES + 0xc0) / 4] & 0xffff));
+    ReadSoc(0, STATUS_DEVICE_NOT_READY);
+    SocRegisters[LVTS_FIRST_SAMPLE / 4] = LVTS_SAMPLE_VALID + 16384;
+    ReadSoc(1, STATUS_SUCCESS); // A late valid sample needs no additional power transition.
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+    RtlZeroMemory(SocRegisters, sizeof(SocRegisters));
+    StallLvtsCommand = TRUE;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 4);
+    CHECK(!Device.LvtsStarted && !(SocRegisters[0] & 0x0f) && !SocRegisters[0xcc / 4]);
+    ReadSoc(0, STATUS_DEVICE_NOT_READY);
+    Read(0, STATUS_SUCCESS);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+    StallLvtsCommand = FALSE;
+    SocRegisters[0x50 / 4] &= ~(1u << 24); // The timed-out transaction finally cleared.
+    WrongLvtsId = TRUE;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 5);
+    CHECK(!Device.LvtsStarted && !(SocRegisters[0] & 0x0f) && !SocRegisters[0xcc / 4]);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
+
+    ResetFixture();
+    Descriptors[0][LvtsRegisters].Flags = Descriptors[1][LvtsRegisters].Flags = CM_RESOURCE_MEMORY_READ_WRITE;
+    SocClock = 0;
+    SocFuse[0] = 62u << 24;
+    PrimeLvts(FALSE);
+    SocRegisters[LVTS_BANK_BYTES / 4] = 0; // Incomplete handoff. Keep the live bank.
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && !LvtsResetCalls && !SocWrites);
+    ReadSoc(1, STATUS_SUCCESS);
+    ReadSoc(0, STATUS_DEVICE_NOT_READY);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
 }
 
 static VOID ThermalRequest(WDFREQUEST Request, ULONG Timeout, ULONG Low, ULONG High) {
@@ -1179,6 +1322,18 @@ int TestMain(VOID) {
     Descriptors[1][Calibration].Flags = CM_RESOURCE_MEMORY_READ_WRITE;
     CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR && !Maps);
 
+    ResetFixture();
+    Descriptors[0][LvtsRegisters].Flags = CM_RESOURCE_MEMORY_READ_WRITE;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR && !Maps);
+    Descriptors[1][LvtsRegisters].Flags = CM_RESOURCE_MEMORY_READ_WRITE;
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS && Device.WritableLvts);
+    CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS && !Device.WritableLvts);
+    ResetFixture();
+    DescriptorCount = LvtsRcCalibration;
+    Descriptors[0][LvtsRegisters].Flags = Descriptors[1][LvtsRegisters].Flags = CM_RESOURCE_MEMORY_READ_WRITE;
+    Descriptors[0][LvtsCalibration].u.Memory.Length = Descriptors[1][LvtsCalibration].u.Memory.Length = sizeof(ULONG);
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR && !Maps);
+
     /* A CKST failure of any kind is "clock gated": no AUXADC/LVTS MMIO. */
     ResetFixture();
     CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
@@ -1276,6 +1431,7 @@ int TestMain(VOID) {
 
     CheckLvts();
     CheckLvtsClockResume();
+    CheckLvtsColdStart();
     CheckThermalWait();
     CheckRole();
     CheckSensor();

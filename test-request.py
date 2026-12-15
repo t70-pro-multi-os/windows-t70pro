@@ -652,6 +652,7 @@ elif args.test_name=='MtkThermal':
               'device creation for both hardware IDs: only NTC0 publishes the NTC interface, the skin sensor gets the provider lock',
               'per-site CHAN evaluation, resource rejection and no MMIO, mapping or clock method use',
               '13 LVTS zone channels to individual NTC0 IDs, reserved channel and invalid 16-bit sample rejection',
+              'LVTS guarded cold reset, measured RCK and stock trip, retained and lost state on resume, and independent AUXADC on failure',
               'four MT6366 thermal zones, calibration reuse, PRM busy and timeout, invalid ADC values',
               'connectivity temperature through the BTIF target, signed degrees, truncated and out-of-range replies, timeouts and D0 exit',
               'single-provider NTC0 lookup, remote target reuse, query-remove, cancel and completed removal',

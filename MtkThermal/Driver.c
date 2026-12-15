@@ -68,6 +68,8 @@ typedef struct {
     BOOLEAN EnabledPower;
     BOOLEAN Online;
     BOOLEAN LegacyLvts;
+    BOOLEAN WritableLvts;
+    BOOLEAN LvtsStarted;
     WDFQUEUE ThermalWaitQueue;
     WDFTIMER ThermalTimer;
     WDFSPINLOCK ThermalTimerLock;
@@ -98,6 +100,9 @@ EVT_WDF_DEVICE_D0_ENTRY NtcD0Entry;
 EVT_WDF_DEVICE_D0_EXIT NtcD0Exit;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL NtcIoControl;
 EVT_WDF_TIMER NtcThermalPoll;
+
+static BOOLEAN LvtsClockReady(const NTC_DEVICE *Device);
+static BOOLEAN LvtsReadCalibration(const NTC_DEVICE *Device, MTK_LVTS_CALIBRATION *Trim);
 
 /* Evaluate CKST on this device's ACPI stack. Only callable at PASSIVE_LEVEL;
  * any IRQL, transport or format failure is reported as an error, which every
@@ -199,14 +204,17 @@ static VOID NtcUnmap(NTC_DEVICE *Device) {
         }
     }
     Device->LegacyLvts = FALSE;
+    Device->WritableLvts = FALSE;
+    Device->LvtsStarted = FALSE;
 }
 
-static BOOLEAN NtcResourceMatches(PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor, ULONG Index, ULONG Length) {
+static BOOLEAN NtcResourceMatches(PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor, ULONG Index,
+                                  ULONG Length, USHORT Access) {
     // Only the writability bits are contractual; ACPI may add other memory flags.
     return Descriptor && Descriptor->Type == CmResourceTypeMemory &&
         Descriptor->u.Memory.Start.QuadPart == NtcResources[Index].Address &&
         Descriptor->u.Memory.Length == Length &&
-        (Descriptor->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == NtcResources[Index].Access;
+        (Descriptor->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == Access;
 }
 
 static NTSTATUS SensorPrepare(NTC_DEVICE *Device, WDFDEVICE Handle, WDFCMRESLIST Raw,
@@ -241,18 +249,29 @@ NTSTATUS NtcPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
         WdfCmResourceListGetCount(Translated) != Count)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
+    BOOLEAN WritableLvts = FALSE;
     for (ULONG Index = 0; Index < Count; Index++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor = WdfCmResourceListGetDescriptor(Raw, Index);
         ULONG Length = NtcResourceLength(Index, LegacyLvts);
-        if (!NtcResourceMatches(WdfCmResourceListGetDescriptor(Raw, Index), Index, Length) ||
-            !NtcResourceMatches(WdfCmResourceListGetDescriptor(Translated, Index), Index, Length))
+        USHORT Access = NtcResources[Index].Access;
+        // Only a complete LVTS resource set may grant programming access.
+        if (Index == LvtsRegisters && Count == ResourceCount && Descriptor &&
+            (Descriptor->Flags & CM_RESOURCE_MEMORY_WRITEABILITY_MASK) == CM_RESOURCE_MEMORY_READ_WRITE) {
+            Access = CM_RESOURCE_MEMORY_READ_WRITE;
+            WritableLvts = TRUE;
+        }
+        if (!NtcResourceMatches(Descriptor, Index, Length, Access) ||
+            !NtcResourceMatches(WdfCmResourceListGetDescriptor(Translated, Index), Index, Length, Access))
             return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     Device->Handle = Handle;
     Device->LegacyLvts = LegacyLvts;
+    Device->WritableLvts = WritableLvts;
     for (ULONG Index = 0; Index < Count; Index++) {
         PHYSICAL_ADDRESS Address;
-        ULONG Protection = Index == AdcRegisters ? PAGE_READWRITE : PAGE_READONLY;
+        ULONG Protection = Index == AdcRegisters || (Index == LvtsRegisters && WritableLvts) ?
+            PAGE_READWRITE : PAGE_READONLY;
         Address.QuadPart = NtcResources[Index].Address;
         Device->Region[Index] = MmMapIoSpaceEx(Address, NtcResourceLength(Index, LegacyLvts), Protection | PAGE_NOCACHE);
         if (!Device->Region[Index]) {
@@ -265,6 +284,7 @@ NTSTATUS NtcPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 
 static VOID NtcPowerDown(NTC_DEVICE *Device) {
     Device->Online = FALSE;
+    Device->LvtsStarted = FALSE;
     if (Device->EnabledPower && NtcClockReady(Device)) {
         PULONG Misc = Device->Region[AdcRegisters] + AUXADC_MISC / sizeof(ULONG);
         ULONG Value = READ_REGISTER_ULONG(Misc);
@@ -312,6 +332,49 @@ static VOID LvtsRestoreClock(WDFDEVICE Handle, const NTC_DEVICE *Device) {
     // the live gate and sensor configuration before using this bank.
     (VOID)WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Handle), NULL,
         IOCTL_ACPI_EVAL_METHOD, &Buffer, NULL, &Options, NULL);
+}
+
+static unsigned int LvtsInitRead(void *Context, unsigned int Offset) {
+    const NTC_DEVICE *Device = Context;
+    return READ_REGISTER_ULONG(Device->Region[LvtsRegisters] + Offset / sizeof(ULONG));
+}
+
+static void LvtsInitWrite(void *Context, unsigned int Offset, unsigned int Value) {
+    const NTC_DEVICE *Device = Context;
+    WRITE_REGISTER_ULONG(Device->Region[LvtsRegisters] + Offset / sizeof(ULONG), Value);
+}
+
+static void LvtsInitDelay(void *Context, unsigned int Microseconds) {
+    UNREFERENCED_PARAMETER(Context);
+    if (Microseconds <= 50) {
+        KeStallExecutionProcessor(Microseconds);
+    } else {
+        LARGE_INTEGER Interval;
+        Interval.QuadPart = -10LL * Microseconds;
+        KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+    }
+}
+
+static int LvtsInitReset(void *Context) {
+    const NTC_DEVICE *Device = Context;
+    ULONG Reset;
+    return NT_SUCCESS(NtcEvalInteger(Device, "LVRS", &Reset)) && Reset == 1 && LvtsClockReady(Device);
+}
+
+static BOOLEAN LvtsStart(NTC_DEVICE *Device) {
+    MTK_LVTS_CALIBRATION Trim;
+    const MTK_LVTS_INIT_IO Io = {
+        .Context = Device,
+        .Read32 = LvtsInitRead,
+        .Write32 = LvtsInitWrite,
+        .DelayUs = LvtsInitDelay,
+        .Reset = LvtsInitReset,
+    };
+
+    // LVON leaves the domain clock enabled. D0Entry owns initialization
+    // while the device's power-managed queues are stopped.
+    return LvtsClockReady(Device) && LvtsReadCalibration(Device, &Trim) &&
+        MtkThermalLvtsInitialize(&Io, &Trim) != 0;
 }
 
 static VOID NtcResumeThermalWaits(NTC_DEVICE *Device) {
@@ -367,6 +430,7 @@ NTSTATUS NtcD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Previous) {
         }
     }
     LvtsRestoreClock(Handle, Device);
+    Device->LvtsStarted = Device->WritableLvts && LvtsStart(Device);
     Device->Online = TRUE;
     NtcResumeThermalWaits(Device);
     return STATUS_SUCCESS;
@@ -465,10 +529,11 @@ static NTSTATUS LvtsSample(NTC_DEVICE *Device, ULONG Index, const MTK_LVTS_CALIB
         READ_REGISTER_ULONG(Bank + LVTS_CALIBRATION_SCALE / 4) != 0x300)
         return STATUS_DEVICE_NOT_READY;
     CalibrationCode = READ_REGISTER_ULONG(CalibrationRegister);
-    // MT6789 uses the factory count_r for every active slot (feature bit 0
-    // in mt6789_lvts_data selects it in the stock set_calibration_data_v4).
+    // Accept the handoff's direct factory code or the stock manual RCK
+    // result for this same site.
     if (!CalibrationCode || CalibrationCode > 0xffffff ||
-        (!Device->LegacyLvts && CalibrationCode != Trim->CountR[Index]))
+        (!Device->LegacyLvts && CalibrationCode != Trim->CountR[Index] &&
+         !MtkThermalLvtsCalibrationMatches(Trim, Index, CalibrationCode)))
         return STATUS_DEVICE_DATA_ERROR;
     Sample = READ_REGISTER_ULONG(Bank + LVTS_FIRST_SAMPLE / 4 + Slot);
     if (!LvtsClockReady(Device) || READ_REGISTER_ULONG(Bank) != Monitor ||
@@ -509,6 +574,7 @@ static NTSTATUS LvtsRead(NTC_DEVICE *Device, ULONG SensorId, MTK_NTC_READING *Re
     if (!Device->Region[LvtsRegisters]) return STATUS_NOT_SUPPORTED;
     if (!LvtsClockReady(Device)) return STATUS_DEVICE_NOT_READY;
     if (!LvtsReadCalibration(Device, &Trim)) return STATUS_DEVICE_DATA_ERROR;
+    if (Device->WritableLvts && !Device->LvtsStarted) return STATUS_DEVICE_NOT_READY;
     for (ULONG Index = First; Index < End; Index++) {
         MTK_NTC_READING Sample;
         NTSTATUS Status = LvtsSample(Device, Index, &Trim, &Sample);
