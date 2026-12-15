@@ -11,6 +11,7 @@
 #define MG_PMIC_EINT_BANK 4U
 #define MG_PMIC_EINT_BIT (1U<<9)
 #define MG_BANKS 6U
+#define MG_EINT_BANKS 5U /* Physical ports; logical bank 5 uses port 4. */
 #define MG_MMIO_LENGTH 0x1000U
 #define MG_SPACES 8U
 #define MG_CONN_PIN_FIELDS 8U
@@ -53,6 +54,8 @@ typedef struct {
   MG_SHARED_FIELD Shared[MG_PINS];
   MG_VIRTUAL_IRQ PmicInterrupt;
   uint32_t ConnPinBaseline[MG_CONN_PIN_FIELDS];
+  uint32_t SleepMask[MG_EINT_BANKS];
+  uint8_t SleepMaskState;
   unsigned SharedCount;
   int Active,Suspended,ConnPinsOwned;
 } MG_CORE;
@@ -60,11 +63,15 @@ MG_STATUS MgInitialize(MG_CORE *,const MG_IO *);
 MG_STATUS MgStart(MG_CORE *);
 MG_STATUS MgStop(MG_CORE *);
 MG_STATUS MgSuspend(MG_CORE *);
-/* Caller supplies OS-armed wake pins and guarantees powered MMIO for both
- * transitions. NULL masks all owned IRQs. Unowned EINT lines are untouched. */
+/* Caller guarantees powered MMIO for both transitions. Explicit wake pins
+ * must be owned physical IRQs and are armed even if runtime masked.
+ * NULL masks all owned IRQs. Unowned EINT lines are untouched. */
 MG_STATUS MgSuspendWake(MG_CORE *,const uint32_t [MG_BANKS]);
+/* Select wake from permitted physical IRQs that are owned and unmasked in
+ * the runtime snapshot. Other permitted pins stay masked or unowned. */
+MG_STATUS MgSuspendRetainingWake(MG_CORE *,const uint32_t [MG_BANKS]);
 MG_STATUS MgResume(MG_CORE *);
-/* Restores only EINT masks after the retained domains and pads match. */
+/* Restore runtime EINT masks after retained domain, mask, and pad checks. */
 MG_STATUS MgResumeRetained(MG_CORE *);
 /* MT6789 board LNA pins 25/26 only. The caller owns GPS/RF power and serializes
  * this core. Acquire is read-only; release with MgDisconnect(...,0). Stop also

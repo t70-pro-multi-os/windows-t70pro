@@ -609,6 +609,155 @@ static void WakeSuspend(void) {
   }
 }
 
+/* Audit every write on the retained path. The fixture has only physical
+ * GPIO owners. Resume may change their masks, but may not ACK or touch pads. */
+static unsigned RetainedMaskWrites,RetainedWriteFailure,RetainedRecoveryFailure;
+static MG_STATUS RetainedMaskWrite(void *Context,unsigned Space,unsigned Offset,uint32_t Value) {
+  unsigned Bank;
+  CHECK(Space==1 && ((Offset>=0xC0U && Offset<0xC0U+4U*MG_EINT_BANKS) ||
+                    (Offset>=0x100U && Offset<0x100U+4U*MG_EINT_BANKS)));
+  Bank=(Offset&0x1FU)/4U;
+  CHECK(Value && !(Value&~Core.Owned[Bank]));
+  ++RetainedMaskWrites;
+  if (Offset==RetainedWriteFailure) {
+    RetainedWriteFailure=0;
+    return MgIoError;
+  }
+  if (!RetainedWriteFailure && Offset==RetainedRecoveryFailure) {
+    RetainedRecoveryFailure=0;
+    return MgIoError;
+  }
+  return FakeWrite(Context,Space,Offset,Value);
+}
+
+#define RETAINED_MASK(B) Registers[1][0x80U/4U+(B)]
+#define RETAINED_GPIO0   1U
+#define RETAINED_GPIO12  (1U<<12)
+#define RETAINED_GPIO33  (1U<<1)
+#define RETAINED_PEER    (1U<<10)
+
+static void RetainedFixture(void) {
+  Start();
+  CHECK(MgEnable(&Core,0,0,1)==MgOk && MgEnable(&Core,12,0,1)==MgOk);
+  CHECK(MgEnable(&Core,33,0,0)==MgOk);
+  CHECK(MgMask(&Core,0,RETAINED_GPIO12)==MgOk);
+  RETAINED_MASK(0)&=~RETAINED_PEER;
+  RETAINED_MASK(MG_PMIC_EINT_BANK)&=~RETAINED_PEER;
+  Registers[1][MG_PMIC_EINT_BANK]=RETAINED_PEER;
+  memcpy(PadOriginal,Registers,sizeof(Registers));
+  Core.Io.Write=RetainedMaskWrite;
+  RetainedMaskWrites=RetainedWriteFailure=RetainedRecoveryFailure=0;
+}
+
+static void RetainedStop(void) {
+  Core.Io.Write=FakeWrite;
+  CHECK(MgStop(&Core)==MgOk);
+}
+
+static void RetainedWake(void) {
+  const uint32_t Wake[MG_BANKS]={RETAINED_GPIO0|RETAINED_GPIO12,0,0,0,0,0};
+  const uint32_t Permit[MG_BANKS]={RETAINED_GPIO0|RETAINED_GPIO12|RETAINED_PEER,0,0,0,0,0};
+  unsigned Before;
+  uint32_t Active,Unmasked;
+
+  for (unsigned Retain=0;Retain<2;Retain++) {
+    RetainedFixture();
+    if (Retain) {
+      uint32_t Bad[MG_BANKS]={0};
+      Bad[MG_PMIC_IRQ_BANK]=1U<<MG_PMIC_IRQ_NUMBER;
+      Before=Operations;
+      CHECK(MgSuspendRetainingWake(&Core,Bad)==MgInvalid && Operations==Before);
+      CHECK(MgSuspendRetainingWake(&Core,Permit)==MgOk);
+    } else {
+      CHECK(MgSuspendWake(&Core,Wake)==MgOk);
+    }
+    CHECK(Core.Suspended && !Core.Active);
+    CHECK(!(RETAINED_MASK(0)&RETAINED_GPIO0));
+    CHECK(!!(RETAINED_MASK(0)&RETAINED_GPIO12)==Retain);
+    CHECK(!(RETAINED_MASK(0)&RETAINED_PEER));
+    CHECK(RETAINED_MASK(1)&RETAINED_GPIO33);
+    CHECK(RETAINED_MASK(MG_PMIC_EINT_BANK)==(UINT32_MAX&~RETAINED_PEER));
+    CHECK(Core.Pin[0].ContextUnmasked && !Core.Pin[12].ContextUnmasked &&
+          Core.Pin[33].ContextUnmasked);
+
+    /* A falling/rising edge latched in Dx is still pending after resume. */
+    Registers[1][0]|=RETAINED_GPIO0|RETAINED_GPIO12;
+    Registers[1][0xA00U/4U]|=RETAINED_GPIO0|RETAINED_GPIO12;
+    PadOriginal[1][0]=Registers[1][0];
+    PadOriginal[1][0xA00U/4U]=Registers[1][0xA00U/4U];
+
+    Before=RetainedMaskWrites;
+    RETAINED_MASK(0)^=RETAINED_GPIO0;
+    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before && Core.Suspended);
+    RETAINED_MASK(0)^=RETAINED_GPIO0;
+    RETAINED_MASK(0)^=RETAINED_PEER;
+    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before && Core.Suspended);
+    RETAINED_MASK(0)^=RETAINED_PEER;
+    Registers[1][0x400U/4U]^=RETAINED_GPIO0;
+    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before && Core.Suspended);
+    Registers[1][0x400U/4U]^=RETAINED_GPIO0;
+
+    CHECK(MgResumeRetained(&Core)==MgOk && Core.Active && !Core.Suspended);
+    CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
+    CHECK(MgQuery(&Core,0,RETAINED_GPIO0|RETAINED_GPIO12,&Active,&Unmasked)==MgOk &&
+          (Active&RETAINED_GPIO0) && Unmasked==RETAINED_GPIO0);
+    CHECK(!Core.Pin[0].ContextValid && !Core.Pin[12].ContextValid && !Core.Pin[33].ContextValid);
+    RetainedStop();
+  }
+}
+
+static void RetainedMaskRecovery(void) {
+  const uint32_t Permit[MG_BANKS]={RETAINED_GPIO0,0,0,0,0,0};
+  unsigned Before;
+
+  for (unsigned FailKeep=0;FailKeep<2;FailKeep++) {
+    RetainedFixture();
+    CHECK(MgSuspendRetainingWake(&Core,Permit)==MgOk);
+    Registers[1][0]|=RETAINED_GPIO0;
+    PadOriginal[1][0]=Registers[1][0];
+
+    /* Fail the runtime unmask on port 1, optionally with a second fault
+     * when attempting to mask all owned lines back on port 0. */
+    RetainedWriteFailure=0x104U;
+    RetainedRecoveryFailure=FailKeep?0xC0U:0U;
+    CHECK(MgResumeRetained(&Core)==MgIoError && Core.Suspended && !Core.Active);
+    CHECK(!RetainedWriteFailure && !RetainedRecoveryFailure);
+    CHECK(!!(RETAINED_MASK(0)&RETAINED_GPIO0)==!FailKeep);
+    CHECK(Core.Pin[0].ContextValid && Core.Pin[12].ContextValid && Core.Pin[33].ContextValid);
+
+    /* Failed rollback admits repair only of owned mask bits. It cannot
+     * excuse changes to another owner's mask or a retained IRQ trigger. */
+    Before=RetainedMaskWrites;
+    if (!FailKeep) {
+      RETAINED_MASK(0)^=RETAINED_GPIO0;
+      CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before);
+      RETAINED_MASK(0)^=RETAINED_GPIO0;
+    }
+    RETAINED_MASK(0)^=RETAINED_PEER;
+    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before);
+    RETAINED_MASK(0)^=RETAINED_PEER;
+    Registers[1][0x300U/4U]^=RETAINED_GPIO0;
+    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before);
+    Registers[1][0x300U/4U]^=RETAINED_GPIO0;
+
+    CHECK(MgResumeRetained(&Core)==MgOk && Core.Active && !Core.Suspended);
+    CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
+    RetainedStop();
+  }
+
+  /* Failure while entering Dx, followed by failure to restore the runtime
+   * masks, also leaves a snapshot that retained resume can recover. */
+  RetainedFixture();
+  RetainedWriteFailure=0xC4U;
+  RetainedRecoveryFailure=0x104U;
+  CHECK(MgSuspendRetainingWake(&Core,Permit)==MgIoError && Core.Suspended && !Core.Active);
+  CHECK(!RetainedWriteFailure && !RetainedRecoveryFailure);
+  CHECK((RETAINED_MASK(0)&RETAINED_GPIO0) && (RETAINED_MASK(1)&RETAINED_GPIO33));
+  CHECK(MgResumeRetained(&Core)==MgOk && Core.Active && !Core.Suspended);
+  CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
+  RetainedStop();
+}
+
 static void InputInterruptSharing(void) {
   unsigned Order,Release,Pull,N,Count,Before; uint32_t V,A,E;
   for (Order=0;Order<2;Order++) for (Release=0;Release<2;Release++) for (Pull=0;Pull<4;Pull++) {
@@ -1017,6 +1166,6 @@ static void FunctionMux(void) {
   CHECK(MgStop(&Core)==MgOk);
 }
 int main(void) {
-  Pins(); Interrupts(); PmicInterrupts(); PmicGate(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); InputInterruptSharing(); GpsLna(); FaultQuietsLines(); Debounce(); Snapshot(); FunctionMux();
+  Pins(); Interrupts(); PmicInterrupts(); PmicGate(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); RetainedWake(); RetainedMaskRecovery(); InputInterruptSharing(); GpsLna(); FaultQuietsLines(); Debounce(); Snapshot(); FunctionMux();
   printf("GPIO/EINT hardware: %u checks passed (188 physical GPIOs, 126 pad interrupt routes, logical PMIC EINT137 route, inherited EINT restoration, suspend/resume, pad isolation, aliases, ownership failures, EINT debounce ownership, read-only diagnostic snapshot, function-config pin muxing)\n",Checks); return 0;
 }

@@ -107,6 +107,7 @@ typedef struct {
   WDFDEVICE Device;
   PUCHAR Registers[MG_SPACES];
   MG_CORE Core;
+  uint32_t AeiWakePins[MG_BANKS];
   KMUTEX ConfigurationLock;
   volatile LONG PowerTransition,ActiveDirql;
   BOOLEAN SeenStart,ReleaseFaulted;
@@ -440,28 +441,91 @@ static BOOLEAN MgFirmwareInteger32(PACPI_METHOD_ARGUMENT Argument,PULONG Value) 
   if(Wide>MAXULONG) return FALSE;
   *Value=(ULONG)Wide; return TRUE;
 }
-static NTSTATUS ReadyMethod(WDFDEVICE Device) {
+static NTSTATUS MgEvaluateFirmware(WDFDEVICE Device,const char Name[4],PVOID Storage,ULONG Bytes) {
+  PACPI_EVAL_OUTPUT_BUFFER Out=Storage;
+  const ULONG ArgumentOffset=FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data);
   ACPI_EVAL_INPUT_BUFFER In={0};
-  UCHAR Storage[sizeof(ACPI_EVAL_OUTPUT_BUFFER)+sizeof(ULONGLONG)]={0};
-  PACPI_EVAL_OUTPUT_BUFFER Out=(PACPI_EVAL_OUTPUT_BUFFER)Storage;
   WDF_MEMORY_DESCRIPTOR Input,Output; WDF_REQUEST_SEND_OPTIONS Options;
-  ULONG_PTR Returned=0; ULONG Value; NTSTATUS S;
-  In.Signature=ACPI_EVAL_INPUT_BUFFER_SIGNATURE; RtlCopyMemory(In.MethodName,"GRDY",4);
+  ULONG_PTR Returned=0;
+  NTSTATUS S;
+  In.Signature=ACPI_EVAL_INPUT_BUFFER_SIGNATURE; RtlCopyMemory(In.MethodName,Name,4);
   WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input,&In,sizeof(In));
-  WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output,Storage,sizeof(Storage));
+  WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output,Storage,Bytes);
   WDF_REQUEST_SEND_OPTIONS_INIT(&Options,WDF_REQUEST_SEND_OPTION_TIMEOUT);
   WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options,WDF_REL_TIMEOUT_IN_SEC(2));
   S=WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device),NULL,
       IOCTL_ACPI_EVAL_METHOD,&Input,&Output,&Options,&Returned);
   if (!NT_SUCCESS(S)) return S;
-  if (Returned<sizeof(ACPI_EVAL_OUTPUT_BUFFER) || Returned>sizeof(Storage) ||
+  if (Returned<ArgumentOffset || Returned>Bytes ||
       Out->Signature!=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || Out->Count!=1 ||
-      Out->Length>Returned || Out->Length<sizeof(ACPI_EVAL_OUTPUT_BUFFER) ||
-      Out->Length<FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+Out->Argument[0].DataLength ||
-      Returned<FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+Out->Argument[0].DataLength ||
-      !MgFirmwareInteger32(&Out->Argument[0],&Value))
+      Out->Length>Returned || Out->Length<ArgumentOffset+Out->Argument[0].DataLength)
     return STATUS_DEVICE_CONFIGURATION_ERROR;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS ReadyMethod(WDFDEVICE Device) {
+  union {
+    ACPI_EVAL_OUTPUT_BUFFER Out;
+    UCHAR Bytes[FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+sizeof(ULONGLONG)];
+  } Storage={0};
+  ULONG Value;
+  NTSTATUS S=MgEvaluateFirmware(Device,"GRDY",Storage.Bytes,sizeof(Storage));
+  if (!NT_SUCCESS(S)) return S;
+  if (!MgFirmwareInteger32(&Storage.Out.Argument[0],&Value)) return STATUS_DEVICE_CONFIGURATION_ERROR;
   return Value==1?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+}
+
+static ULONG MgResourceWord(const UCHAR *Bytes) {
+  return (ULONG)Bytes[0] | ((ULONG)Bytes[1]<<8);
+}
+
+/* _AEI is a ResourceTemplate of GPIO interrupt connections. Honor only
+ * exclusive, wake-capable physical EINTs on this controller. A malformed
+ * template grants no wake pins, including connections before the error. */
+static BOOLEAN MgDecodeAeiWakePins(const UCHAR *Data,ULONG Bytes,uint32_t WakePins[MG_BANKS]) {
+  static const char Controller[]="\\_SB.GPO0";
+  uint32_t Candidate[MG_BANKS]={0};
+  while (Bytes>=2) {
+    ULONG Size,Pins,Source,Flags;
+    if (Data[0]==0x79) {
+      if (Bytes!=2) return FALSE;
+      RtlCopyMemory(WakePins,Candidate,sizeof(Candidate));
+      return TRUE;
+    }
+    if (Bytes<23 || Data[0]!=0x8c || Data[3]!=1 || Data[4]!=0 ||
+        (MgResourceWord(Data+5)&~1U)) return FALSE;
+    Size=3+MgResourceWord(Data+1);
+    Pins=MgResourceWord(Data+14);
+    Source=MgResourceWord(Data+17);
+    if (Size>Bytes || Pins<23 || Source>Size || Source<Pins+2 || ((Source-Pins)&1))
+      return FALSE;
+    if (Data[16]!=0 || Size-Source<sizeof(Controller) ||
+        !RtlEqualMemory(Data+Source,Controller,sizeof(Controller)))
+      return FALSE;
+    Flags=MgResourceWord(Data+7);
+    if ((Flags&~0x1fU) || (Flags&6U)==6U) return FALSE;
+    if ((Flags&0x18)==0x10) {
+      for (;Pins<Source;Pins+=2) {
+        ULONG Pin=MgResourceWord(Data+Pins);
+        if (Pin<MG_IRQ_PINS) Candidate[Pin/32U]|=1U<<(Pin%32U);
+      }
+    }
+    Data+=Size;
+    Bytes-=Size;
+  }
+  return FALSE;
+}
+
+static VOID MgReadAeiWakePins(MG_DEVICE *D) {
+  union {
+    ACPI_EVAL_OUTPUT_BUFFER Out;
+    UCHAR Bytes[256];
+  } Storage={0};
+  ACPI_METHOD_ARGUMENT *Argument=&Storage.Out.Argument[0];
+
+  RtlZeroMemory(D->AeiWakePins,sizeof(D->AeiWakePins));
+  if (NT_SUCCESS(MgEvaluateFirmware(D->Device,"_AEI",Storage.Bytes,sizeof(Storage))) &&
+      Argument->Type==ACPI_METHOD_ARGUMENT_BUFFER)
+    (void)MgDecodeAeiWakePins(Argument->Data,Argument->DataLength,D->AeiWakePins);
 }
 static VOID Unmap(MG_DEVICE *D) {
   unsigned I;
@@ -770,7 +834,11 @@ static NTSTATUS MgStartController(MG_DEVICE *D,BOOLEAN Restore,WDF_POWER_DEVICE_
   BeginTransition(D);
   S=ReadyMethod(D->Device);
   if (NT_SUCCESS(S)) S=Convert(MgStart(&D->Core));
-  if (NT_SUCCESS(S)) { D->SeenStart=TRUE; EndTransition(D); }
+  if (NT_SUCCESS(S)) {
+    MgReadAeiWakePins(D);
+    D->SeenStart=TRUE;
+    EndTransition(D);
+  }
   MgReleaseConfigurationLock(D);
   return S;
 }
@@ -817,8 +885,9 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
   MgDiagDisarm(D);
   BeginTransition(D);
   if (Save) {
-    // GpioClx supplies no wake selection here. Save and mask the owned lines.
-    S=Convert(MgSuspend(&D->Core));
+    /* GpioClx's live interrupt masks determine which firmware wake
+     * connections are armed. Preserve those bits through retained suspend. */
+    S=Convert(MgSuspendRetainingWake(&D->Core,D->AeiWakePins));
     if (!D->Core.Suspended && D->Core.Active) EndTransition(D);
   } else {
     S=Convert(MgStop(&D->Core));

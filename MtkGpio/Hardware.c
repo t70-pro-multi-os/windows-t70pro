@@ -2,6 +2,7 @@
 #include "Hardware.h"
 #include "PinMap.h"
 #define SIGNATURE 0x4D473031U
+enum { SleepMaskAbsent, SleepMaskKnown, SleepMaskNeedsRepair };
 #define GPIO 0U
 #define GPS_LNA_KIND 4U
 #define EINT 1U
@@ -524,8 +525,7 @@ static MG_STATUS Snapshot(MG_CORE *C,unsigned Pin,MG_PIN *P) {
     P->ContextSensitivity=(uint8_t)!!(V&Bit);
     S=Read(C,EINT,0x300U+Bank*4U,&V); if (S!=MgOk) return S;
     P->ContextPolarity=(uint8_t)!!(V&Bit);
-    S=Read(C,EINT,MASK+Bank*4U,&V); if (S!=MgOk) return S;
-    P->ContextUnmasked=(uint8_t)!(V&Bit);
+    /* Suspend saves the runtime mask once per EINT port. */
     P->ContextDebounce=0;
     if (Pin<MG_DEBOUNCE_EINTS) {
       S=Read(C,EINT,DBNC_CTRL+DebounceOffset(Pin),&V); if (S!=MgOk) return S;
@@ -571,6 +571,8 @@ MG_STATUS MgInitialize(MG_CORE *C,const MG_IO *Io) {
   unsigned I;
   if (!C || !Io || !Io->Read || !Io->Write) return MgInvalid;
   C->Io=*Io; C->Active=0; C->Suspended=0; C->SharedCount=0;
+  C->SleepMaskState=SleepMaskAbsent;
+  for (I=0;I<MG_EINT_BANKS;I++) C->SleepMask[I]=0;
   for (I=0;I<MG_BANKS;I++) C->Owned[I]=0;
   for (I=0;I<MG_PINS;I++) {
     C->Pin[I].Mode=C->Pin[I].Direction=C->Pin[I].Output=C->Pin[I].Kind=0;
@@ -1125,7 +1127,23 @@ static void ClearContext(MG_CORE *C) {
   unsigned P;
   for (P=0;P<MG_PINS;P++) C->Pin[P].ContextValid=0;
   C->PmicInterrupt.ContextValid=0;
+  C->SleepMaskState=SleepMaskAbsent;
 }
+
+static uint32_t PhysicalOwnedMask(const MG_CORE *C,unsigned Bank) {
+  uint32_t Mask=C->Owned[Bank];
+  if (Bank==MG_PMIC_EINT_BANK && C->PmicInterrupt.Saved) Mask|=MG_PMIC_EINT_BIT;
+  return Mask;
+}
+
+/* Owned masks are written and verified separately. Keep the observed
+ * runtime bits of other EINT owners as the reference for retained resume. */
+static void RecordSleepMask(MG_CORE *C,const uint32_t *Wake) {
+  for (unsigned Bank=0;Bank<MG_EINT_BANKS;Bank++)
+    C->SleepMask[Bank]=(C->SleepMask[Bank]|PhysicalOwnedMask(C,Bank))&~(Wake?Wake[Bank]:0);
+  C->SleepMaskState=SleepMaskKnown;
+}
+
 static MG_STATUS SetOwnedMask(MG_CORE *C,unsigned Bank,uint32_t Unmasked) {
   uint32_t Owned=C->Owned[Bank],Value; MG_STATUS S=MgOk;
   if (!Owned) return MgOk;
@@ -1140,6 +1158,10 @@ static MG_STATUS KeepOwnedMasked(MG_CORE *C) {
     T=SetOwnedMask(C,B,0); if (S==MgOk) S=T;
   }
   T=PmicKeepMasked(C); if (S==MgOk) S=T;
+  if (C->SleepMaskState!=SleepMaskAbsent) {
+    if (S==MgOk) RecordSleepMask(C,0);
+    else C->SleepMaskState=SleepMaskNeedsRepair;
+  }
   return S;
 }
 static MG_STATUS RestoreInterruptMasks(MG_CORE *C) {
@@ -1155,9 +1177,9 @@ static MG_STATUS RestoreInterruptMasks(MG_CORE *C) {
   if (S==MgOk) S=PmicRestoreContextMask(C);
   return S;
 }
-MG_STATUS MgSuspend(MG_CORE *C) { return MgSuspendWake(C,0); }
-MG_STATUS MgSuspendWake(MG_CORE *C,const uint32_t WakeMask[MG_BANKS]) {
-  unsigned P,B; uint32_t Wake[MG_BANKS]; MG_STATUS S;
+static MG_STATUS Suspend(MG_CORE *C,const uint32_t WakeMask[MG_BANKS],int RetainOnly) {
+  unsigned P,B; uint32_t Wake[MG_BANKS],RuntimeUnmasked[MG_BANKS]={0};
+  MG_STATUS S;
   if (!Valid(C)) return MgInvalid;
   if (C->Suspended || C->ConnPinsOwned) return MgBusy;
   if (!C->Active) return MgNotReady;
@@ -1166,16 +1188,30 @@ MG_STATUS MgSuspendWake(MG_CORE *C,const uint32_t WakeMask[MG_BANKS]) {
   for (P=0;P<MG_PINS;P++) if (C->Pin[P].Kind==GPS_LNA_KIND) return MgUnsupported;
   for (B=0;B<MG_BANKS;B++) {
     Wake[B]=WakeMask?WakeMask[B]:0;
-    if ((Wake[B]&~C->Owned[B]) || (Wake[B]&~IrqMask(B))) return MgInvalid;
+    if ((Wake[B]&~IrqMask(B)) || (!RetainOnly && (Wake[B]&~C->Owned[B]))) return MgInvalid;
   }
   ClearContext(C);
+  for (B=0;B<MG_EINT_BANKS;B++) {
+    S=Read(C,EINT,MASK+B*4U,&C->SleepMask[B]);
+    if (S!=MgOk) return S;
+  }
   for (P=0;P<MG_PINS;P++) if (C->Pin[P].Saved) {
-    S=Snapshot(C,P,&C->Pin[P]);
+    MG_PIN *Pin=&C->Pin[P];
+    S=Snapshot(C,P,Pin);
     if (S!=MgOk) { ClearContext(C); return S; }
-    if (C->Pin[P].SharedIndex && C->Pin[P].ContextSchmitt!=C->Pin[P].SharedTarget) {
+    if (Pin->SharedIndex && Pin->ContextSchmitt!=Pin->SharedTarget) {
       ClearContext(C); return MgBusy;
     }
+    if (Pin->Kind==3) {
+      uint32_t Bit=1U<<(P%32U);
+      B=P/32U;
+      if (P>=MG_IRQ_PINS) { ClearContext(C); return MgInvalid; }
+      Pin->ContextUnmasked=(uint8_t)!(C->SleepMask[B]&Bit);
+      if (Pin->ContextUnmasked) RuntimeUnmasked[B]|=Bit;
+    }
   }
+  if (RetainOnly)
+    for (B=0;B<MG_BANKS;B++) Wake[B]&=RuntimeUnmasked[B]&C->Owned[B];
   S=PmicSnapshot(C);
   if (S!=MgOk) {
     ClearContext(C);
@@ -1185,33 +1221,51 @@ MG_STATUS MgSuspendWake(MG_CORE *C,const uint32_t WakeMask[MG_BANKS]) {
    * cover edge pending while masked must still be delivered after resume. */
   for (B=0;B<MG_BANKS;B++) {
     S=SetOwnedMask(C,B,Wake[B]);
-    if (S!=MgOk) {
-      if (RestoreInterruptMasks(C)!=MgOk) { C->Active=0; C->Suspended=1; }
-      else ClearContext(C);
-      return S;
-    }
+    if (S!=MgOk) goto Rollback;
   }
   S=PmicKeepMasked(C);
-  if (S!=MgOk) {
-    if (RestoreInterruptMasks(C)!=MgOk) { C->Active=0; C->Suspended=1; }
-    else ClearContext(C);
-    return S;
+  if (S!=MgOk) goto Rollback;
+  RecordSleepMask(C,Wake);
+  C->Active=0; C->Suspended=1;
+  return MgOk;
+
+Rollback:
+  if (RestoreInterruptMasks(C)==MgOk) ClearContext(C);
+  else {
+    C->Active=0; C->Suspended=1;
+    C->SleepMaskState=SleepMaskNeedsRepair;
+    (void)KeepOwnedMasked(C);
   }
-  C->Active=0; C->Suspended=1; return MgOk;
+  return S;
 }
+
+MG_STATUS MgSuspend(MG_CORE *C) { return Suspend(C,0,0); }
+MG_STATUS MgSuspendWake(MG_CORE *C,const uint32_t WakeMask[MG_BANKS]) {
+  return Suspend(C,WakeMask,0);
+}
+MG_STATUS MgSuspendRetainingWake(MG_CORE *C,const uint32_t WakeMask[MG_BANKS]) {
+  return Suspend(C,WakeMask,1);
+}
+
 /* Stock pinctrl-mtk-v2 resumes this retained domain by restoring the EINT
  * masks. Check the retained GPIO/IOCFG settings before unmasking; do not
  * reprogram pad direction or drive merely because the OS entered D3. */
 MG_STATUS MgResumeRetained(MG_CORE *C) {
   MG_STATUS S;
+  int Repair;
   if (!Valid(C)) return MgInvalid;
-  if (!C->Suspended || C->Active) return MgNotReady;
-  for (unsigned Bank=0;Bank<5;Bank++) {
+  if (!C->Suspended || C->Active || C->SleepMaskState==SleepMaskAbsent) return MgNotReady;
+  Repair=C->SleepMaskState==SleepMaskNeedsRepair;
+  for (unsigned Bank=0;Bank<MG_EINT_BANKS;Bank++) {
     uint32_t Mask,Domain;
     uint32_t Required=Bank==MG_PMIC_EINT_BANK?MG_PMIC_EINT_BIT:IrqMask(Bank);
+    uint32_t RepairBits=Repair?PhysicalOwnedMask(C,Bank):0;
     S=Read(C,EINT,DOMAIN+Bank*4U,&Domain); if (S!=MgOk) return S;
     S=Read(C,EINT,MASK+Bank*4U,&Mask); if (S!=MgOk) return S;
-    if ((Domain&Required)!=Required || Mask!=UINT32_MAX) return MgNotReady;
+    if ((Domain&Required)!=Required || ((Mask^C->SleepMask[Bank])&~RepairBits))
+      return MgNotReady;
+    if (Bank==MG_PMIC_EINT_BANK && !(Mask&MG_PMIC_EINT_BIT) &&
+        !(RepairBits&MG_PMIC_EINT_BIT)) return MgNotReady;
   }
   for (unsigned Pin=0;Pin<MG_PINS;Pin++) {
     const MG_PIN *Saved=&C->Pin[Pin];
@@ -1225,7 +1279,7 @@ MG_STATUS MgResumeRetained(MG_CORE *C) {
         Live.ContextDrive!=Saved->ContextDrive || Live.ContextRsel!=Saved->ContextRsel ||
         Live.ContextEh!=Saved->ContextEh || Live.ContextPolarity!=Saved->ContextPolarity ||
         Live.ContextSensitivity!=Saved->ContextSensitivity ||
-        Live.ContextDebounce!=Saved->ContextDebounce || Live.ContextUnmasked)
+        Live.ContextDebounce!=Saved->ContextDebounce)
       return MgNotReady;
   }
   if (C->PmicInterrupt.Saved) {
@@ -1233,8 +1287,14 @@ MG_STATUS MgResumeRetained(MG_CORE *C) {
     uint8_t Sensitivity,Polarity,Masked;
     S=PmicReadState(C,&Sensitivity,&Polarity,&Masked); if (S!=MgOk) return S;
     if (!Saved->ContextValid || Sensitivity!=Saved->ContextSensitivity ||
-        Polarity!=Saved->ContextPolarity || !Masked)
+        Polarity!=Saved->ContextPolarity || (!Repair && !Masked))
       return MgNotReady;
+  }
+  /* Only an earlier failed mask write permits the owned bits to differ.
+   * Validate everything else before repairing those bits to all masked. */
+  if (Repair) {
+    S=KeepOwnedMasked(C);
+    if (S!=MgOk) return S;
   }
   S=RestoreInterruptMasks(C);
   if (S!=MgOk) { (void)KeepOwnedMasked(C); return S; }

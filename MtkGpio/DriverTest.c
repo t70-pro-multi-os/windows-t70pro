@@ -93,6 +93,9 @@ static unsigned PmicBankRaceOperations;
 static ULONGLONG PmicTokenAtUnlock,PmicGenerationAtUnlock;
 static unsigned RawCount,TranslatedCount;
 static NTSTATUS AcpiStatus;
+static const UCHAR *AeiResource;
+static USHORT AeiResourceBytes;
+static unsigned AeiIoctls;
 static MG_DEVICE Device;
 static MG_DIAG_TIMER_CONTEXT TimerContext;
 static PFN_WDF_TIMER TimerCallback;
@@ -381,12 +384,29 @@ static WDFIOTARGET IoTarget(PWDF_DRIVER_GLOBALS G,WDFDEVICE D) {
 static NTSTATUS Ioctl(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target,WDFREQUEST Request,ULONG Code,
     PWDF_MEMORY_DESCRIPTOR In,PWDF_MEMORY_DESCRIPTOR Out,PWDF_REQUEST_SEND_OPTIONS Options,ULONG_PTR *Returned) {
   PACPI_EVAL_INPUT_BUFFER Input; PACPI_EVAL_OUTPUT_BUFFER Output;
-  UNREFERENCED_PARAMETER(G); UNREFERENCED_PARAMETER(Request); CHECK(TestCurrentIrql()==PASSIVE_LEVEL); Ioctls++;
+  UNREFERENCED_PARAMETER(G); UNREFERENCED_PARAMETER(Request); CHECK(TestCurrentIrql()==PASSIVE_LEVEL);
   CHECK(Target==(WDFIOTARGET)8 && Code==IOCTL_ACPI_EVAL_METHOD && Options->Timeout==WDF_REL_TIMEOUT_IN_SEC(2));
   CHECK(In->Type==WdfMemoryDescriptorTypeBuffer && Out->Type==WdfMemoryDescriptorTypeBuffer);
   Input=In->u.BufferType.Buffer; Output=Out->u.BufferType.Buffer;
-  CHECK(Input->Signature==ACPI_EVAL_INPUT_BUFFER_SIGNATURE && Input->MethodName[0]=='G' &&
-        Input->MethodName[1]=='R' && Input->MethodName[2]=='D' && Input->MethodName[3]=='Y');
+  CHECK(Input->Signature==ACPI_EVAL_INPUT_BUFFER_SIGNATURE);
+  if (Input->MethodName[0]=='_' && Input->MethodName[1]=='A' &&
+      Input->MethodName[2]=='E' && Input->MethodName[3]=='I') {
+    AeiIoctls++;
+    if (!AeiResource) return STATUS_OBJECT_NAME_NOT_FOUND;
+    Output->Length=FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+AeiResourceBytes;
+    CHECK(Output->Length<=Out->u.BufferType.Length);
+    Output->Signature=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
+    Output->Count=1;
+    Output->Argument[0].Type=ACPI_METHOD_ARGUMENT_BUFFER;
+    Output->Argument[0].DataLength=AeiResourceBytes;
+    for (USHORT Index=0;Index<AeiResourceBytes;Index++)
+      Output->Argument[0].Data[Index]=AeiResource[Index];
+    *Returned=Output->Length;
+    return STATUS_SUCCESS;
+  }
+  Ioctls++;
+  CHECK(Input->MethodName[0]=='G' && Input->MethodName[1]=='R' &&
+        Input->MethodName[2]=='D' && Input->MethodName[3]=='Y');
   if (!NT_SUCCESS(AcpiStatus)) return AcpiStatus;
   Output->Signature=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE; Output->Count=1; Output->Length=sizeof(*Output);
   Output->Argument[0].Type=ACPI_METHOD_ARGUMENT_INTEGER;
@@ -577,6 +597,7 @@ static void Init(void) {
   memset(TranslatedResources,0,sizeof(TranslatedResources)); ResetRegisters();
   for (I=0;I<24;I++) Registers[0][0x300/4+I*4]=0;
   Maps=Unmaps=MapFailure=LockCalls=LockDepth=LockMask=InterfaceMutexDepth=Ioctls=AcpiVariant=0; RawCount=TranslatedCount=MG_SPACES+MG_BANKS; AcpiStatus=STATUS_SUCCESS;
+  AeiIoctls=AeiResourceBytes=0; AeiResource=NULL;
   const ULONGLONG Bases[MG_SPACES]={0x10005000,0x1000B000,0x11C30000,0x11D10000,0x11D40000,0x11E20000,0x11E60000,0x11EA0000};
   for (I=0;I<MG_SPACES;I++) {
     RawResources[I].Type=CmResourceTypeMemory; RawResources[I].u.Memory.Start.QuadPart=Bases[I];
@@ -695,8 +716,8 @@ static void ReleaseLifetimeMachineCode(void) {
 static unsigned TestRawField(const MG_FIELD *F) {
   return (Registers[F->Space][F->Offset/4U]>>F->Bit)&((1U<<F->Width)-1U);
 }
-/* Exercise the ARM64 core with mocked powered registers. This deliberately
- * bypasses CLIENT_StopController and does not simulate a real D3 transition. */
+/* Explicitly arm a wake line that was masked at runtime. The retained
+ * resume must restore the original runtime mask and preserve pending edges. */
 static void WakeMachineCode(void) {
   GPIO_ENABLE_INTERRUPT_PARAMETERS Enable={0};
   GPIO_MASK_INTERRUPT_PARAMETERS Mask={0};
@@ -716,13 +737,10 @@ static void WakeMachineCode(void) {
   CHECK(MgActiveInterrupts(&Device,&Query)==STATUS_DEVICE_NOT_READY && Operations==Before);
   {
     unsigned IoctlsBefore=Ioctls,WritesBefore=Writes;
-    CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_DEVICE_NOT_READY &&
-          Device.Core.Suspended && !Device.Core.Active && Device.PowerTransition &&
-          Ioctls==IoctlsBefore+1 && Writes==WritesBefore);
+    CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS &&
+          !Device.Core.Suspended && Device.Core.Active && !Device.PowerTransition &&
+          Ioctls==IoctlsBefore+1 && Writes==WritesBefore+2);
   }
-  MgAcquireConfigurationLock(&Device);
-  CHECK(MgResume(&Device.Core)==MgOk); EndTransition(&Device);
-  MgReleaseConfigurationLock(&Device);
   CHECK((Registers[1][0x80/4]&1) && !(Registers[1][0x80/4+1]&2));
   CHECK(Registers[1][0]==1 && Registers[1][1]==2);
   Query.BankId=1;
@@ -741,6 +759,80 @@ static void WakeMachineCode(void) {
   CHECK(!(Registers[1][0x80/4]&1) && !Device.Core.Pin[0].ContextValid);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS);
 }
+static void AeiWakeMachineCode(void) {
+  /* GPO0._AEI resource bytes for GPIO0 (lid) and GPIO12 (charger power). */
+  static const UCHAR Resources[]={
+    0x8c,0x20,0x00,0x01,0x00,0x01,0x00,0x15,0x00,0x00,0x00,0x00,
+    0xe8,0x03,0x17,0x00,0x00,0x19,0x00,0x23,0x00,0x00,0x00,0x00,
+    0x00,0x5c,0x5f,0x53,0x42,0x2e,0x47,0x50,0x4f,0x30,0x00,
+    0x8c,0x20,0x00,0x01,0x00,0x01,0x00,0x13,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x17,0x00,0x00,0x19,0x00,0x23,0x00,0x00,0x00,0x0c,
+    0x00,0x5c,0x5f,0x53,0x42,0x2e,0x47,0x50,0x4f,0x30,0x00,
+    0x79,0x00,
+  };
+  const uint32_t Hall=1U,Charger=1U<<12,Touch=1U<<9;
+  const uint32_t Lines=Hall|Charger|Touch;
+  GPIO_ENABLE_INTERRUPT_PARAMETERS Enable={0};
+  GPIO_MASK_INTERRUPT_PARAMETERS Mask={0};
+  GPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETERS Query={0};
+  uint32_t Parsed[MG_BANKS]={0};
+  UCHAR Modified[sizeof(Resources)];
+  unsigned Before;
+
+  CHECK(MgDecodeAeiWakePins(Resources,sizeof(Resources),Parsed) && Parsed[0]==(Hall|Charger));
+  memcpy(Modified,Resources,sizeof(Modified));
+  Modified[7]&=~0x10; // An exclusive GPIO interrupt without wake permission.
+  CHECK(MgDecodeAeiWakePins(Modified,sizeof(Modified),Parsed) && Parsed[0]==Charger);
+  Modified[7]|=0x18; // A shared connection does not arm ACPI wake.
+  CHECK(MgDecodeAeiWakePins(Modified,sizeof(Modified),Parsed) && Parsed[0]==Charger);
+  Modified[1]=0xff;
+  CHECK(!MgDecodeAeiWakePins(Modified,sizeof(Modified),Parsed) && Parsed[0]==Charger);
+
+  Init(); Prepare();
+  AeiResource=Resources; AeiResourceBytes=sizeof(Resources);
+  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS &&
+        AeiIoctls==1 && Device.AeiWakePins[0]==(Hall|Charger));
+  Enable.InterruptMode=Latched; Enable.Polarity=InterruptActiveLow;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Enable.PinNumber=12;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Enable.PinNumber=9;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+
+  CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS &&
+        (Registers[1][0x80/4]&Lines)==Touch && AeiIoctls==1);
+  Registers[1][0]=Hall|Touch; // Latch the lid edge and an unrelated edge while suspended.
+  CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS &&
+        (Registers[1][0x80/4]&Lines)==0 && AeiIoctls==1);
+  Query.BankId=0; Query.EnabledMask=Lines;
+  CHECK(MgActiveInterrupts(&Device,&Query)==STATUS_SUCCESS && Query.ActiveMask==(Hall|Touch));
+
+  Mask.PinMask=Charger;
+  CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && !Mask.FailedMask);
+  CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS &&
+        (Registers[1][0x80/4]&Lines)==(Touch|Charger));
+  Registers[1][0x80/4]&=~Touch; // Unexpected non-wake line enabled after suspend.
+  Before=Writes;
+  CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_DEVICE_NOT_READY &&
+        Device.Core.Suspended && Writes==Before);
+  Registers[1][0x80/4]|=Touch;
+  CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS &&
+        (Registers[1][0x80/4]&Lines)==Charger);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS);
+
+  Init(); Prepare();
+  AeiResource=Resources; AeiResourceBytes=sizeof(Resources)-1; // Truncated EndTag.
+  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS &&
+        AeiIoctls==1 && Device.AeiWakePins[0]==0);
+  Enable.PinNumber=0;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS &&
+        (Registers[1][0x80/4]&Hall));
+  CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS &&
+        !(Registers[1][0x80/4]&Hall));
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS);
+}
+
 /* Exhaust the portable LNA core independently of the WDF interface below. */
 static void LnaMachineCode(void) {
   static MG_CORE Core; static uint32_t Baseline[MG_SPACES][MG_MMIO_LENGTH/4];
@@ -1894,7 +1986,7 @@ int TestMain(void) {
   Connect.PinNumberTable=Pins; Connect.PinCount=1; Connect.ConnectMode=ConnectModeInput; Connect.PullConfiguration=4;
   Before=Writes; CHECK(MgConnectIo(&Device,&Connect)==STATUS_NOT_SUPPORTED && Writes==Before);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS);
-  WakeMachineCode(); VirtualPmicRouteMachineCode(); PmicGateMachineCode(); PmicGateDetachFence();
+  WakeMachineCode(); AeiWakeMachineCode(); VirtualPmicRouteMachineCode(); PmicGateMachineCode(); PmicGateDetachFence();
   LnaMachineCode(); LnaInterfaceMachineCode();
   HeadsetMachineCode();
   ConnPinsMachineCode(); DiagTimerLifecycle(); CoverLine(); FunctionConfigMachineCode();
