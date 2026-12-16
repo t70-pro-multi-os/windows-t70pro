@@ -18,6 +18,7 @@ typedef struct {
 typedef struct {
     BOOLEAN Created, Open;
     CONN_PROVIDER Index;
+    unsigned References;
     WDF_IO_TARGET_OPEN_PARAMS Callbacks;
 } TARGET;
 
@@ -31,6 +32,8 @@ static unsigned Pdos[5], PdoRefs[5], InterfaceRefs[ConnProviderCount];
 static unsigned DriverObject, Init, Lock, WlanStopLock;
 static unsigned Invalidations, Failures, Starts, Stops, Releases, Loads, Frees;
 static BOOLEAN NoGpio, DuplicateSoc, FailGpioQuery, FailFirmware, FailStop, FailScoInterruptCreate;
+static BOOLEAN LateLnaAvailable, LoseProviderDuringLnaQuery;
+static unsigned LateLnaQueries, LateLnaAttaches;
 static NTSTATUS StartStatus;
 static BOOLEAN FailRelationsAllocation;
 static unsigned ScoInterruptLockDepth;
@@ -376,12 +379,22 @@ NTSTATUS WdfInterruptCreate(WDFDEVICE Device, WDF_INTERRUPT_CONFIG *Config,
 
 VOID WdfObjectReference(WDFOBJECT Object)
 {
+    if (Object == &Targets[ConnGpio]) {
+        assert(Lock == 1 && Targets[ConnGpio].Open);
+        ++Targets[ConnGpio].References;
+        return;
+    }
     assert(Object == &DeviceState[0] && !Lock);
     ++BtifRefs;
 }
 
 VOID WdfObjectDereference(WDFOBJECT Object)
 {
+    if (Object == &Targets[ConnGpio]) {
+        assert(!Lock && Targets[ConnGpio].References);
+        --Targets[ConnGpio].References;
+        return;
+    }
     assert(Object == &DeviceState[0] && BtifRefs && !Lock);
     --BtifRefs;
 }
@@ -568,7 +581,18 @@ NTSTATUS WdfIoTargetQueryForInterface(WDFIOTARGET Handle, const GUID *Id, INTERF
     assert(Version == 1);
     if (memcmp(Id, &GUID_MTK_GPS_LNA_INTERFACE_V1, sizeof(*Id)) == 0) {
         assert(Target->Index == ConnGpio && Size == sizeof(MTK_GPS_LNA_INTERFACE));
-        return STATUS_NOT_SUPPORTED;
+        ++LateLnaQueries;
+        if (!LateLnaAvailable) return STATUS_DEVICE_NOT_READY;
+        assert(Target->References == 1);
+        if (LoseProviderDuringLnaQuery) {
+            WdfWaitLockAcquire(DriverState.Lock, NULL);
+            DeviceState[0].ProviderLost = TRUE;
+            WdfWaitLockRelease(DriverState.Lock);
+        }
+        *Interface = (INTERFACE){Size, Version, &InterfaceRefs[Target->Index],
+                                 ReferenceInterface, DereferenceInterface};
+        ReferenceInterface(Interface->Context);
+        return STATUS_SUCCESS;
     }
     Observe();
     if (Target->Index == ConnSoc) {
@@ -849,7 +873,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFA
     const MTK_CONN_PINS_INTERFACE *Pins, const MTK_CONN_ROM_SET Images[2])
 {
     assert(Lock == 1 && Hardware->Window == (PUCHAR)Aperture && Hardware->Reset == &Reset && !Hardware->Emi);
-    assert(InterfaceRefs[ConnSoc] == 1 && InterfaceRefs[ConnGpio] == 1);
+    assert(InterfaceRefs[ConnSoc] == 1 && InterfaceRefs[ConnGpio] == (LateLnaAvailable ? 2 : 1));
     assert(Images[0].Image[0].Data == &Rom && Images[1].Image[0].Data == &Rom);
     // The driver reports each start stage while it holds the lock.
     assert(Hardware->Progress == ConnProgress && Hardware->ProgressContext == &DeviceState[0]);
@@ -924,8 +948,18 @@ NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Hardware)
 
 VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Hardware, const MTK_GPS_LNA_INTERFACE *Lna)
 {
-    assert(Lock && Hardware == &DriverState.Hardware && !Lna);
+    assert(Lock && Hardware == &DriverState.Hardware);
     Hardware->RadioAvailable = 1U << MTK_CONN_RADIO_FM;
+    Hardware->GpsEmiProtected = TRUE;
+    if (Lna) MtkConnAttachGpsLna(Hardware, Lna);
+}
+
+VOID MtkConnAttachGpsLna(MTK_CONN_BOOTSTRAP *Hardware, const MTK_GPS_LNA_INTERFACE *Lna)
+{
+    const ULONG Gps = (1U << MTK_CONN_RADIO_GPS) | (1U << MTK_CONN_RADIO_GPS_L5);
+    assert(Lock && Hardware == &DriverState.Hardware && Lna);
+    if (!(Hardware->RadioAvailable & Gps)) ++LateLnaAttaches;
+    Hardware->RadioAvailable |= Gps;
 }
 
 NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Hardware, ULONG Function)
@@ -1154,13 +1188,29 @@ static void TestBtifLifetime(void)
     assert(GetAdie(Context, Token, &RealAdie) == STATUS_SUCCESS && RealAdie == START_ADIE);
     assert(GetAdie(Context, Token + 1, &RealAdie) == STATUS_INVALID_PARAMETER && !RealAdie);
     MTK_CONN_BTIF_RADIO Radio;
+    unsigned LnaQueriesBeforeInvalidBind = LateLnaQueries;
     assert(BindRadio(Context, Token + 1, RadioWake, &DeviceState[0], &Radio) == STATUS_INVALID_PARAMETER);
+    assert(LateLnaQueries == LnaQueriesBeforeInvalidBind);
     ULONGLONG RadioSession;
     BOOLEAN RadioFresh;
     assert(BtifInterface.ClaimSession(Context, Token, &RadioSession, &RadioFresh) == STATUS_SUCCESS &&
            RadioSession == Token && RadioFresh);
+    assert(DriverState.Hardware.RadioAvailable == (1UL << MTK_CONN_RADIO_FM));
+    unsigned LnaQueriesBeforeBind = LateLnaQueries;
+    LateLnaAvailable = TRUE;
+    LoseProviderDuringLnaQuery = TRUE;
+    assert(BindRadio(Context, Token, RadioWake, &DeviceState[0], &Radio) == STATUS_DEVICE_REMOVED);
+    assert(!LateLnaAttaches && !DeviceState[0].RadioChannels.Online &&
+           !Targets[ConnGpio].References && InterfaceRefs[ConnGpio] == 1);
+    LoseProviderDuringLnaQuery = FALSE;
+    DeviceState[0].ProviderLost = FALSE;
     assert(BindRadio(Context, Token, RadioWake, &DeviceState[0], &Radio) == STATUS_SUCCESS);
-    assert(Radio.Context->Online && Radio.Context->Supported == (1UL << MTK_RADIO_FUNCTION_FM) &&
+    assert(LateLnaQueries == LnaQueriesBeforeBind + 2 && LateLnaAttaches == 1 &&
+           !Targets[ConnGpio].References && InterfaceRefs[ConnGpio] == 1);
+    LateLnaAvailable = FALSE;
+    assert(Radio.Context->Online && Radio.Context->Supported ==
+           ((1UL << MTK_RADIO_FUNCTION_FM) | (1UL << MTK_RADIO_FUNCTION_GPS) |
+            (1UL << MTK_RADIO_FUNCTION_GPS_L5)) &&
            !Radio.Context->NeedsReset);
     unsigned WakeBefore = WakeMmioWrites;
     RaisedIrql = DISPATCH_LEVEL + 1;
@@ -1183,7 +1233,8 @@ static void TestBtifLifetime(void)
     assert(MtkRadioGetResult(Radio.Context, &Radio, &QueuedHandle, QueuedTicket) ==
            MtkRadioInvalidHandle);
     assert(BindRadio(Context, Token, RadioWake, &DeviceState[0], &Radio) == STATUS_SUCCESS);
-    assert(Radio.Context->Supported == (1UL << MTK_RADIO_FUNCTION_FM));
+    assert(Radio.Context->Supported == ((1UL << MTK_RADIO_FUNCTION_FM) |
+           (1UL << MTK_RADIO_FUNCTION_GPS) | (1UL << MTK_RADIO_FUNCTION_GPS_L5)));
     assert(BindRadio(Context, Token, NULL, NULL, NULL) == STATUS_SUCCESS);
     assert(!Radio.Context->Online && !DeviceState[0].RadioWake);
     FailBtifRestore = TRUE;

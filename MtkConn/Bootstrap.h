@@ -135,6 +135,8 @@ NTSTATUS MtkConnCheck(const MTK_CONN_BOOTSTRAP *Owner);
  * A prepared function keeps its resources through an uncertain WMT reply.
  * Complete release only after confirmed function-off or CONN shutdown. */
 VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTERFACE *Lna);
+/* Attach a GPIO GPS-LNA interface that appeared after radio hardware init. */
+VOID MtkConnAttachGpsLna(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTERFACE *Lna);
 NTSTATUS MtkConnPrepareRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function);
 NTSTATUS MtkConnReleaseRadioFunction(MTK_CONN_BOOTSTRAP *Owner, ULONG Function);
 NTSTATUS MtkConnSetGpsLna(MTK_CONN_BOOTSTRAP *Owner, ULONG Function, BOOLEAN On);
