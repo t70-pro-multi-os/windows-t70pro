@@ -38,6 +38,7 @@ typedef struct {
     LONG VcodecReferences;
     ULONGLONG VcodecGeneration,VcodecToken;
     ULONG VcodecQuarantined,VcodecEntered,VcodecParent;
+    ULONG VcodecGceSaved,VcodecGceActive;
     ULONG VcoreHeld,VcoreBaseline,VcoreVote;
     LONG MdReferences;
     ULONGLONG MdGeneration,MdToken;

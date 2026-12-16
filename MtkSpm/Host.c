@@ -130,9 +130,11 @@ static NTSTATUS ShQueryPower(MTK_SPM_HOST *H,PIO_STACK_LOCATION Stack,SH_LEASE L
     }
     if(Lease==ShVcodecLease) {
         USHORT Version=Stack->Parameters.QueryInterface.Version;
-        if(Version!=MTK_VCODEC_POWER_INTERFACE_VERSION && Version!=MTK_VCODEC_POWER_CLOCK_VERSION)
-            return STATUS_NOT_SUPPORTED;
-        if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_VCODEC_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
+        if(Version!=MTK_VCODEC_POWER_INTERFACE_VERSION && Version!=MTK_VCODEC_POWER_CLOCK_VERSION &&
+           Version!=MTK_VCODEC_POWER_GCE_VERSION)return STATUS_NOT_SUPPORTED;
+        ULONG Required=Version==MTK_VCODEC_POWER_GCE_VERSION?
+            sizeof(MTK_VCODEC_POWER_GCE_INTERFACE):sizeof(MTK_VCODEC_POWER_INTERFACE);
+        if(Stack->Parameters.QueryInterface.Size<Required)return STATUS_BUFFER_TOO_SMALL;
         return MtkSpmGetVcodecPower(&H->Spm,Version,
                                    (MTK_VCODEC_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
     }
