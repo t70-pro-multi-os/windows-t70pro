@@ -684,6 +684,18 @@ static NTSTATUS NTAPI SpmVcodecRead32(PVOID Context,ULONGLONG Token,MTK_VCODEC_P
     *Value=READ_REGISTER_ULONG(SpmVcodecRegister(S,Region,Offset));
     return *Value==MAXULONG?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;
 }
+static NTSTATUS NTAPI SpmVcodecClockRead32(PVOID Context,ULONGLONG Token,MTK_VCODEC_POWER_REGION Region,
+                                         ULONG Offset,PULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(Region!=MtkVcodecPowerApmixed)
+        return SpmVcodecRead32(Context,Token,Region,Offset,Value);
+    if(!SpmVcodecEntered(S,Token) || !S->VcodecParent ||
+       (Offset!=0x340 && Offset!=0x344 && Offset!=0x34c) ||
+       !SpmRange(Value,sizeof(*Value)) || SpmOverlap(S,sizeof(*S),Value,sizeof(*Value)))
+        return SpmVcodecDeny(S);
+    *Value=READ_REGISTER_ULONG(SpmVcodecRegister(S,Region,Offset));
+    return *Value==MAXULONG?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;
+}
 /* The active display owns DISP. Never toggle its domain under scanout.
    The two status registers and power control must agree. */
 static NTSTATUS NTAPI SpmVcodecParentGet(PVOID Context,ULONGLONG Token) {
@@ -830,6 +842,21 @@ static NTSTATUS NTAPI SpmVcodecWrite32(PVOID Context,ULONGLONG Token,MTK_VCODEC_
     WRITE_REGISTER_ULONG(SpmVcodecRegister(S,Region,Offset),Value);
     return STATUS_SUCCESS;
 }
+static NTSTATUS NTAPI SpmVcodecClockWrite32(PVOID Context,ULONGLONG Token,MTK_VCODEC_POWER_REGION Region,
+                                          ULONG Offset,ULONG Value) {
+    const ULONG Selectors=0x0f0fu;
+    MTK_SPM_PROVIDER *S=Context;
+    if(Region!=MtkVcodecPowerTopckgen || (Offset!=0xf4 && Offset!=0xf8) || !(Value&Selectors))
+        return SpmVcodecWrite32(Context,Token,Region,Offset,Value);
+    if(!SpmVcodecEntered(S,Token) || !S->VcodecParent || (Value&~Selectors))
+        return SpmVcodecDeny(S);
+    ULONG Mux=READ_REGISTER_ULONG(SpmVcodecRegister(S,Region,0xf0));
+    if(Mux==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    if(((Value&0x000fu) && !(Mux&0x0080u)) || ((Value&0x0f00u) && !(Mux&0x8000u)))
+        return STATUS_DEVICE_BUSY;
+    WRITE_REGISTER_ULONG(SpmVcodecRegister(S,Region,Offset),Value);
+    return STATUS_SUCCESS;
+}
 static VOID NTAPI SpmVcodecLeave(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine) {
     MTK_SPM_PROVIDER *S=Context;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !SpmRange(S,sizeof(*S)) || ((uintptr_t)S&7u) ||
@@ -879,16 +906,20 @@ static VOID NTAPI SpmVcodecDereference(PVOID Context) {
     SpmUnlock(S,STATUS_SUCCESS);
     Life.Dereference(Life.Context);
 }
-NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *S,MTK_VCODEC_POWER_INTERFACE *Out) {
+NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *S,USHORT Version,MTK_VCODEC_POWER_INTERFACE *Out) {
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(Version!=MTK_VCODEC_POWER_INTERFACE_VERSION && Version!=MTK_VCODEC_POWER_CLOCK_VERSION)
+        return SpmUnlock(S,STATUS_NOT_SUPPORTED);
     if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
         return SpmUnlock(S,STATUS_INVALID_PARAMETER);
     Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
     if(S->Quarantined || S->ReferenceFault || S->VcodecQuarantined)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
     if(S->VcodecReferences==MAXLONG)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
     MTK_VCODEC_POWER_INTERFACE Interface={
-        {sizeof(Interface),MTK_VCODEC_POWER_INTERFACE_VERSION,S,SpmVcodecReference,SpmVcodecDereference},
-        SpmVcodecAcquire,SpmVcodecEnter,SpmVcodecRead32,SpmVcodecWrite32,
+        {sizeof(Interface),Version,S,SpmVcodecReference,SpmVcodecDereference},
+        SpmVcodecAcquire,SpmVcodecEnter,
+        Version==MTK_VCODEC_POWER_CLOCK_VERSION?SpmVcodecClockRead32:SpmVcodecRead32,
+        Version==MTK_VCODEC_POWER_CLOCK_VERSION?SpmVcodecClockWrite32:SpmVcodecWrite32,
         SpmVcodecParentGet,SpmVcodecParentPut,SpmVcodecSetVcoreFloor,SpmVcodecLeave,SpmVcodecRelease
     };
     SpmVcodecHold(S);

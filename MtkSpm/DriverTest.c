@@ -1317,7 +1317,7 @@ static void VcodecLease(void) {
     ULONG Word=0;
     const GUID *Guid=&GUID_MTK_VCODEC_POWER_INTERFACE_V1;
     ResetAll();AddAndStart();
-    CHECK(Query(Guid,2,sizeof(V),(PINTERFACE)&V)==STATUS_NOT_SUPPORTED);
+    CHECK(Query(Guid,3,sizeof(V),(PINTERFACE)&V)==STATUS_NOT_SUPPORTED);
     CHECK(Query(Guid,1,sizeof(V)-1,(PINTERFACE)&V)==STATUS_BUFFER_TOO_SMALL);
     CHECK(Query(Guid,1,sizeof(V),(PINTERFACE)&V)==STATUS_SUCCESS && DeviceRefs==1);
     void *Context=V.Header.Context;
@@ -1365,6 +1365,37 @@ static void VcodecLease(void) {
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
     V.Header.InterfaceDereference(Context);
     RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
+}
+
+static void VcodecClockInterface(void) {
+    const GUID *Guid=&GUID_MTK_VCODEC_POWER_INTERFACE_V1;
+    MTK_VCODEC_POWER_INTERFACE V={0};
+    ULONGLONG Token=0;
+    ULONG Value=0, Writes=0;
+    ResetAll();AddAndStart();
+    CHECK(Query(Guid,2,sizeof(V),(PINTERFACE)&V)==STATUS_SUCCESS && V.Header.Version==2);
+    PVOID Context=V.Header.Context;
+    CHECK(V.Acquire(Context,&Token)==STATUS_SUCCESS && V.Enter(Context,Token)==STATUS_SUCCESS);
+    Regs[0][0x16c/4]=Regs[0][0x170/4]=1u<<21;
+    Regs[0][0x354/4]=0xd;
+    CHECK(V.ParentGet(Context,Token)==STATUS_SUCCESS);
+    Regs[3][0x340/4]=0xff800001;
+    Regs[3][0x344/4]=0x150000;
+    Regs[3][0x34c/4]=1;
+    CHECK(V.Read32(Context,Token,MtkVcodecPowerApmixed,0x340,&Value)==STATUS_SUCCESS && Value==0xff800001);
+    CHECK(V.Read32(Context,Token,MtkVcodecPowerApmixed,0x344,&Value)==STATUS_SUCCESS && Value==0x150000);
+    CHECK(V.Read32(Context,Token,MtkVcodecPowerApmixed,0x34c,&Value)==STATUS_SUCCESS && Value==1);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf4,0x400)==STATUS_DEVICE_BUSY && !HardwareWrites);
+    Regs[2][0xf0/4]=0x8000;
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf8,0xf00)==STATUS_SUCCESS);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf4,0x400)==STATUS_SUCCESS);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0x8,1u<<26)==STATUS_SUCCESS);
+    Writes=HardwareWrites;
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf4,2)==STATUS_DEVICE_BUSY && HardwareWrites==Writes);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerTopckgen,0xf8,0x8400)==STATUS_ACCESS_DENIED && HardwareWrites==Writes);
+    CHECK(V.Write32(Context,Token,MtkVcodecPowerApmixed,0x344,0)==STATUS_ACCESS_DENIED && HardwareWrites==Writes);
+    V.Leave(Context,Token,TRUE);
+    V.Header.InterfaceDereference(Context);
 }
 
 static void AddDvfsrcResource(void) {
@@ -1801,6 +1832,7 @@ int TestMain(void) {
     MfgLease();if(Failure)return (int)Failure;
     CamLease();if(Failure)return (int)Failure;
     VcodecLease();
+    VcodecClockInterface();
     VcodecVcoreLease();if(Failure)return (int)Failure;
     MdLease();return (int)Failure;
 }
