@@ -133,6 +133,8 @@ struct _SNS_DEVICE {
     MTK_HUB_LIST CandidateList;
     uint8_t ListBytes[0x1000];
     BOOLEAN HubUp;          /* bring-up completed */
+    BOOLEAN StartupPending; /* resources ready, firmware handshake incomplete */
+    BOOLEAN StartupReference; /* D0 reference held across the retry window */
     BOOLEAN Running;        /* READY handling restarts the hub */
     BOOLEAN ReadySeen;
     BOOLEAN ListSeen;
@@ -847,14 +849,31 @@ static VOID SnsLoadCalibration(SNS_DEVICE *D)
 // ---- Notification handling ------------------------------------------------
 
 static NTSTATUS SnsRestartHub(SNS_DEVICE *D);
+static NTSTATUS SnsContinueStartup(SNS_DEVICE *D);
 static VOID SnsRefreshReply(SNS_DEVICE *D);
+
+/* These run under Lock. ResumeIdle is called by the caller after unlocking. */
+static VOID SnsHoldStartupReference(SNS_DEVICE *D)
+{
+    if (D->IdleConfigured && !D->StartupReference)
+        D->StartupReference = NT_SUCCESS(WdfDeviceStopIdle(D->Device, FALSE));
+}
+
+static BOOLEAN SnsDropStartupReference(SNS_DEVICE *D)
+{
+    if (D->StartupPending && D->InD0 && D->RetryStep) return FALSE;
+    BOOLEAN Reference = D->StartupReference;
+    D->StartupReference = FALSE;
+    return Reference;
+}
 
 /* A dropped reply must not require another power transition. The timer
  * retries incomplete steps only and does not keep a sleeping hub awake. */
 static VOID SnsScheduleRecovery(SNS_DEVICE *D, NTSTATUS Status)
 {
     static const ULONG DelayMs[] = {250, 1000, 5000, 15000};
-    if ((NT_SUCCESS(Status) && !D->Discovering) || !D->InD0 || !D->HubUp) {
+    if (!D->InD0 || !(D->HubUp || D->StartupPending) ||
+        (NT_SUCCESS(Status) && !D->Discovering && !D->StartupPending)) {
         D->RetryStep = 0;
         return;
     }
@@ -1037,6 +1056,7 @@ static VOID SnsDispatch(SNS_DEVICE *D, SNS_QUEUE_LIST *Queue)
 
 static BOOLEAN SnsServicePending(SNS_DEVICE *D)
 {
+    if (D->StartupPending) return D->ReadySeen && !D->RetryStep;
     if (D->RestartPending) return !D->RetryStep;
     return D->Events[MtkHubPayloadData].Pending || D->Events[MtkHubPayloadSuper].Pending ||
            (D->RefreshPending && D->ListSeen);
@@ -1061,15 +1081,21 @@ VOID SnsServiceWork(WDFWORKITEM Work)
             WdfWaitLockRelease(D->Lock);
             return;
         }
-        if (D->RestartPending)
+        if (D->StartupPending) {
+            SnsHoldStartupReference(D);
+            SnsScheduleRecovery(D, SnsContinueStartup(D));
+        } else if (D->RestartPending) {
             SnsScheduleRecovery(D, SnsRestartHub(D));
+        }
         if (!D->RestartPending && D->RefreshPending && D->ListSeen)
             SnsRefreshReply(D);
         Queue->Count = 0;
-        if (!D->RestartPending) (VOID)SnsDrain(D, Queue);
+        if (D->HubUp && !D->RestartPending) (VOID)SnsDrain(D, Queue);
         uint32_t Reports = D->Diag.Reports;
+        BOOLEAN Release = SnsDropStartupReference(D);
         WdfWaitLockRelease(D->Lock);
 
+        if (Release) WdfDeviceResumeIdle(D->Device);
         SnsDispatch(D, Queue);
         if ((D->Diag.Reports ^ Reports) > Reports) {
             WdfWaitLockAcquire(D->Lock, NULL);
@@ -1165,7 +1191,6 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D)
     D->Running = FALSE;
     D->RestartPending = FALSE;
     D->ReadySeen = FALSE;
-    D->Link.Sequence = 0;
     MtkHubCancelPending(&D->Link);
     /* Discard what an earlier driver instance left pending. */
     Start = GetTickCount64();
@@ -1813,6 +1838,38 @@ static NTSTATUS SnsConnectInterrupt(SNS_DEVICE *D, PCM_PARTIAL_RESOURCE_DESCRIPT
     return Status;
 }
 
+/* Missing SCP replies can recover in D0. Resource, protocol and
+ * SensorsCx errors still fail start at the point that detected them. */
+static NTSTATUS SnsInitializeHub(SNS_DEVICE *D)
+{
+    D->StartupPending = FALSE;
+    NTSTATUS Status = SnsBringUp(D);
+    /* READY seen inside this attempt is consumed, even if a later step fails. */
+    D->ReadySeen = FALSE;
+    if (!NT_SUCCESS(Status)) {
+        D->StartupPending = Status == STATUS_DEVICE_BUSY || Status == STATUS_DEVICE_NOT_READY ||
+                            Status == STATUS_IO_TIMEOUT;
+        return Status;
+    }
+    Status = SnsCreateSensors(D);
+    SnsStage(D, MtkSnsStageSensors, Status);
+    if (NT_SUCCESS(Status)) {
+        D->HubUp = TRUE;
+        D->Running = TRUE;
+    }
+    return Status;
+}
+
+static NTSTATUS SnsContinueStartup(SNS_DEVICE *D)
+{
+    NTSTATUS Status = SnsInitializeHub(D);
+    if (!NT_SUCCESS(Status)) return Status;
+    D->RetryStep = 0;
+    Status = SnsResume(D);
+    SnsStage(D, MtkSnsStageD0, Status);
+    return Status;
+}
+
 NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
     SNS_DEVICE *D = SnsDeviceContext(Device);
@@ -1848,15 +1905,8 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
 
     if (NT_SUCCESS(Status)) {
         SnsLoadCalibration(D);
-        Status = SnsBringUp(D);
-    }
-    if (NT_SUCCESS(Status)) {
-        Status = SnsCreateSensors(D);
-        SnsStage(D, MtkSnsStageSensors, Status);
-    }
-    if (NT_SUCCESS(Status)) {
-        D->HubUp = TRUE;
-        D->Running = TRUE;
+        Status = SnsInitializeHub(D);
+        if (D->StartupPending) Status = STATUS_SUCCESS;
     }
     WdfWaitLockRelease(D->Lock);
     if (!NT_SUCCESS(Status)) SnsUnmap(D);
@@ -1916,9 +1966,11 @@ VOID SnsRetry(WDFTIMER Timer)
 {
     SNS_DEVICE *D = SnsDeviceContext((WDFDEVICE)WdfTimerGetParentObject(Timer));
     WdfWaitLockAcquire(D->Lock, NULL);
-    if (D->InD0 && D->HubUp && D->RetryStep) {
+    if (D->InD0 && (D->HubUp || D->StartupPending) && D->RetryStep) {
         NTSTATUS Status;
-        if (D->RestartPending) {
+        if (D->StartupPending) {
+            Status = SnsContinueStartup(D);
+        } else if (D->RestartPending) {
             Status = SnsRestartHub(D);
         } else {
             Status = SnsResume(D);
@@ -1933,7 +1985,9 @@ VOID SnsRetry(WDFTIMER Timer)
         SnsScheduleRecovery(D, Status);
         SnsQueueService(D);
     }
+    BOOLEAN Release = SnsDropStartupReference(D);
     WdfWaitLockRelease(D->Lock);
+    if (Release) WdfDeviceResumeIdle(D->Device);
 }
 
 /* Prevent rearming first. A queued callback may already be waiting for
@@ -1945,9 +1999,11 @@ static VOID SnsStopRecovery(SNS_DEVICE *D)
     D->ServiceReady = FALSE;
     D->RefreshPending = FALSE;
     D->RetryStep = 0;
+    BOOLEAN Release = SnsDropStartupReference(D);
     WdfWaitLockRelease(D->Lock);
     WdfTimerStop(D->RetryTimer, TRUE);
     WdfWorkItemFlush(D->ServiceWork);
+    if (Release) WdfDeviceResumeIdle(D->Device);
 }
 
 /* Stock leaves subscribed wake sensors enabled when it masks the normal
@@ -2041,6 +2097,7 @@ NTSTATUS SnsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     /* WDF deletes the PrepareHardware interrupt after ReleaseHardware. */
     D->Interrupt = NULL;
     D->HubUp = FALSE;
+    D->StartupPending = FALSE;
     D->Running = FALSE;
     SnsStage(D, MtkSnsStageReleased, STATUS_SUCCESS);
     if (D->Key) { WdfRegistryClose(D->Key); D->Key = NULL; }
@@ -2077,9 +2134,11 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         (VOID)SnsPoll(D);
         Status = D->RestartPending ? SnsRestartHub(D) : SnsResume(D);
     }
-    SnsScheduleRecovery(D, Status);
-    /* A lost acknowledgement must not keep the device out of D0. */
-    SnsStage(D, MtkSnsStageD0, Status);
+    /* Deferred bring-up begins once the D0 interrupt is enabled. */
+    if (!D->StartupPending) {
+        SnsScheduleRecovery(D, Status);
+        SnsStage(D, MtkSnsStageD0, Status);
+    }
     WdfWaitLockRelease(D->Lock);
     return STATUS_SUCCESS;
 }
@@ -2089,8 +2148,12 @@ NTSTATUS SnsD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     SNS_DEVICE *D = SnsDeviceContext(Device);
     UNREFERENCED_PARAMETER(Previous);
     WdfWaitLockAcquire(D->Lock, NULL);
-    D->ServiceReady = D->InD0 && D->HubUp;
+    D->ServiceReady = D->InD0 && (D->HubUp || D->StartupPending);
     if (D->ServiceReady) {
+        if (D->StartupPending) {
+            SnsHoldStartupReference(D);
+            SnsScheduleRecovery(D, STATUS_DEVICE_NOT_READY);
+        }
         (VOID)SnsPoll(D);
         SnsQueueService(D);
     }

@@ -1100,16 +1100,19 @@ static void FailureTest(void)
     Fresh();
     Scp.Busy = 1U << MTK_HUB_PIN_NOTIFY_OUT;
     Start = Tick;
-    CHECK(Prepare() == STATUS_DEVICE_BUSY && !Scp.Readies && !Scp.Controls && Unmaps == 4);
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending && !Scp.Readies && !Scp.Controls);
+    CHECK(Diag()->FailedStatus == STATUS_DEVICE_BUSY && !Unmaps);
     CHECK(Tick - Start >= 5000 && Tick - Start < 5100);
-    /* No READY: 5 s bound, recorded, mappings released. */
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
+    /* No READY: keep resources for D0 recovery after the bounded initial wait. */
     Fresh();
     Scp.NoReady = TRUE;
     Start = Tick;
-    CHECK(Prepare() == STATUS_DEVICE_NOT_READY && Tick - Start >= 5000 && Tick - Start < 5100);
+    CHECK(Prepare() == STATUS_SUCCESS && Tick - Start >= 5000 && Tick - Start < 5100);
     CHECK(Scp.Readies == 3);
     CHECK(Diag()->FailedStage == MtkSnsStageReady && Diag()->FailedStatus == STATUS_DEVICE_NOT_READY && Diag()->ReadyWaitMs >= 5000);
-    CHECK(Unmaps == 4 && SensorCount == 0 && Scp.Controls == 0 && !DeviceContext.HubUp);
+    CHECK(!Unmaps && !SensorCount && !Scp.Controls && !DeviceContext.HubUp && DeviceContext.StartupPending);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
     /* Firmware refuses SHARE_MEMORY. */
     Fresh();
     Scp.RefuseCommand = MtkHubShareMemory; Scp.RefuseStatus = -5;
@@ -1117,11 +1120,15 @@ static void FailureTest(void)
     /* Every acknowledgement lost. */
     Fresh();
     Scp.DropAcks = 100;
-    CHECK(Prepare() == STATUS_IO_TIMEOUT && Diag()->FailedStage == MtkSnsStageShare && Diag()->AckTimeouts >= 4);
-    /* A list without usable entries: three tries, then failure. */
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending && !SensorCount &&
+          Diag()->FailedStage == MtkSnsStageShare && Diag()->AckTimeouts >= 4);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
+    /* A list without usable entries must leave the hub active with zero sensors. */
     Fresh();
     Scp.EmptyList = TRUE;
-    CHECK(Prepare() == STATUS_DEVICE_NOT_READY && Scp.ListRequests == 3 && Diag()->FailedStage == MtkSnsStageList && SensorCount == 0);
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending &&
+          Scp.ListRequests == 3 && Diag()->FailedStage == MtkSnsStageList && !SensorCount);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
     /* Resource layout problems are refused before any mailbox access. */
     Fresh();
     ResCount = 4;
@@ -1298,6 +1305,55 @@ static void RetryAfter(ULONG Ms)
     RetryDue = 0;
     SnsRetry(RETRY_TIMER);
     RunService();
+}
+
+static void DelayedStartupTest(void)
+{
+    Fresh();
+    RawRes[4].Flags = CM_RESOURCE_INTERRUPT_WAKE_HINT;
+    Scp.NoReady = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && !SensorCount && !RetryDue && !IdleReferences);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && IdleReferences == 1);
+    CHECK(DeviceContext.StartupPending && DeviceContext.ServiceReady && !DeviceContext.HubUp);
+    Scp.NoReady = FALSE;
+    RetryAfter(250);
+    CHECK(DeviceContext.HubUp && !DeviceContext.StartupPending && !IdleReferences && !RetryDue);
+    CHECK(SensorCount == MtkWinSensorCount && Object(MtkWinAccelerometer) && Object(MtkWinMagnetometer));
+    CHECK(SnsStart(Object(MtkWinAccelerometer)) == STATUS_SUCCESS && IdleReferences == 1);
+    Item(MtkHubAccelerometer, MtkHubActionData, 3, Scp.ScpNs, 1000, 0, 0);
+    Notify((LONG)Scp.DataWrite);
+    Fire();
+    CHECK(Reports[Slot(MtkWinAccelerometer)] == 1);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !IdleReferences && Unmaps == 4);
+
+    /* All scheduled attempts have failed. A later READY can still recover. */
+    Fresh();
+    RawRes[4].Flags = CM_RESOURCE_INTERRUPT_WAKE_HINT;
+    Scp.EmptyList = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending && !SensorCount);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && IdleReferences == 1);
+    RetryAfter(250);
+    RetryAfter(1000);
+    RetryAfter(5000);
+    RetryAfter(15000);
+    CHECK(!RetryDue && !IdleReferences && !SensorCount && DeviceContext.StartupPending);
+    Scp.EmptyList = FALSE;
+    ReadyAgain();
+    CHECK(DeviceContext.HubUp && !DeviceContext.StartupPending && !IdleReferences && !RetryDue);
+    CHECK(Object(MtkWinAmbientLight) && SensorCount == MtkWinSensorCount);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
+
+    /* Release cancels an initial retry and drops the temporary idle reference. */
+    Fresh();
+    RawRes[4].Flags = CM_RESOURCE_INTERRUPT_WAKE_HINT;
+    Scp.NoReady = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(IdleReferences == 1 && RetryDue);
+    unsigned Requests = Scp.Readies;
+    CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS && !RetryDue && !IdleReferences);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
+    SnsRetry(RETRY_TIMER);
+    CHECK(!RetryDue && !SensorCount && Scp.Readies == Requests && !DeviceContext.StartupPending);
 }
 
 static void LateDiscoveryTest(void)
@@ -1705,6 +1761,7 @@ int TestMain(void)
     D0EnableRefusedTest();
     RestartShareFailureTest();
     RestartEnableRefusedTest();
+    DelayedStartupTest();
     LateDiscoveryTest();
     RecoveryTimerTest();
     NoDeviceOrientationTest();
@@ -1846,8 +1903,9 @@ int TestMain(void)
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.OnlyUnsupported = TRUE;
-    CHECK(Prepare() == STATUS_DEVICE_NOT_READY && !DeviceContext.HubUp && SensorCount == 0);
+    CHECK(Prepare() == STATUS_SUCCESS && DeviceContext.StartupPending && !DeviceContext.HubUp && !SensorCount);
     CHECK(Scp.ListRequests == SNS_LIST_ATTEMPTS);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.PartialFirst = TRUE;
     CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount && Scp.ListRequests == 2);
