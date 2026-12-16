@@ -635,6 +635,11 @@ NTSTATUS MtkSpmGetCamPower(MTK_SPM_PROVIDER *S,MTK_CAM_POWER_INTERFACE *Out) {
     return SpmUnlock(S,STATUS_SUCCESS);
 }
 
+/* IFRAO clock IDs 2 and 17 are gated by bits 8 and 27 in INFRA_AO +0x90.
+   The aliases at +0x80/+0x84 set/clear only those gated-when-1 bits. */
+#define SPM_VCODEC_GCE_GATE_MASK ((1u<<8)|(1u<<27))
+#define SPM_VCODEC_GCE_SET_ALIAS 0x80u
+#define SPM_VCODEC_GCE_CLEAR_ALIAS 0x84u
 /* VDEC and VENC share one power lease with independent lifetime and revocation. */
 static volatile ULONG *SpmVcodecRegister(MTK_SPM_PROVIDER *S,MTK_VCODEC_POWER_REGION Region,ULONG Offset) {
     return (volatile ULONG *)((UCHAR *)S->Mappings[Region]+Offset);
@@ -714,8 +719,76 @@ static NTSTATUS NTAPI SpmVcodecParentGet(PVOID Context,ULONGLONG Token) {
 static NTSTATUS NTAPI SpmVcodecParentPut(PVOID Context,ULONGLONG Token) {
     MTK_SPM_PROVIDER *S=Context;
     if(!SpmVcodecEntered(S,Token) || !S->VcodecParent)return SpmVcodecDeny(S);
-    if(S->VcoreHeld)return STATUS_DEVICE_BUSY;
+    if(S->VcoreHeld || S->VcodecGceActive || S->VcodecGceSaved)return STATUS_DEVICE_BUSY;
     S->VcodecParent=0;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS SpmVcodecGceDenied(MTK_SPM_PROVIDER *S) {
+    if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE &&
+       (InterlockedCompareExchange(&S->Closing,0,0) || InterlockedCompareExchange(&S->Removed,0,0)))
+        return STATUS_DEVICE_REMOVED;
+    return SpmVcodecDeny(S);
+}
+static NTSTATUS SpmVcodecGceReadState(MTK_SPM_PROVIDER *S,PULONG State) {
+    ULONG Live=READ_REGISTER_ULONG(SpmVcodecRegister(S,MtkVcodecPowerInfra,0x90));
+    if(Live==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    *State=Live&SPM_VCODEC_GCE_GATE_MASK;
+    return STATUS_SUCCESS;
+}
+static VOID SpmVcodecGceWrite(MTK_SPM_PROVIDER *S,ULONG Offset,ULONG Mask) {
+    if(Mask)WRITE_REGISTER_ULONG(SpmVcodecRegister(S,MtkVcodecPowerInfra,Offset),Mask);
+}
+static NTSTATUS NTAPI SpmVcodecSetGceClocks(PVOID Context,ULONGLONG Token,BOOLEAN Enable) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(!SpmVcodecEntered(S,Token))return SpmVcodecGceDenied(S);
+    if(!S->VcodecParent)return SpmVcodecDeny(S);
+    if(!S->VcodecGceActive && S->VcodecGceSaved) {
+        S->VcodecQuarantined=1;
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    if(!Enable && !S->VcodecGceActive)return STATUS_SUCCESS;
+
+    ULONG Live=0;
+    NTSTATUS Status=SpmVcodecGceReadState(S,&Live);
+    if(Status!=STATUS_SUCCESS) {
+        if(S->VcodecGceActive)S->VcodecQuarantined=1;
+        return Status;
+    }
+    if(Enable) {
+        if(S->VcodecGceActive) {
+            if(Live) {
+                S->VcodecQuarantined=1;
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
+            return STATUS_SUCCESS;
+        }
+        ULONG Snapshot=Live,After=0;
+        SpmVcodecGceWrite(S,SPM_VCODEC_GCE_CLEAR_ALIAS,Snapshot);
+        if(SpmVcodecGceReadState(S,&After)!=STATUS_SUCCESS || After) {
+            SpmVcodecGceWrite(S,SPM_VCODEC_GCE_SET_ALIAS,Snapshot);
+            if(SpmVcodecGceReadState(S,&After)!=STATUS_SUCCESS || After!=Snapshot)
+                S->VcodecQuarantined=1;
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
+        S->VcodecGceSaved=Snapshot;
+        S->VcodecGceActive=1;
+        return STATUS_SUCCESS;
+    }
+
+    ULONG Snapshot=S->VcodecGceSaved,After=0;
+    if(Live&~Snapshot) {
+        S->VcodecQuarantined=1;
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    SpmVcodecGceWrite(S,SPM_VCODEC_GCE_SET_ALIAS,Snapshot);
+    if(SpmVcodecGceReadState(S,&After)!=STATUS_SUCCESS || After!=Snapshot) {
+        SpmVcodecGceWrite(S,SPM_VCODEC_GCE_CLEAR_ALIAS,Snapshot);
+        if(SpmVcodecGceReadState(S,&After)!=STATUS_SUCCESS || After)
+            S->VcodecQuarantined=1;
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    S->VcodecGceSaved=0;
+    S->VcodecGceActive=0;
     return STATUS_SUCCESS;
 }
 
@@ -874,7 +947,8 @@ static NTSTATUS NTAPI SpmVcodecRelease(PVOID Context,ULONGLONG Token) {
     if(!Token || S->VcodecToken!=Token)return SpmUnlock(S,STATUS_ACCESS_DENIED);
     /* An entered bracket keeps the gate; a poisoned lease retains the token
        because the hardware journal is uncertain until the provider restarts. */
-    if(S->VcodecEntered || S->VcodecParent || S->VcoreHeld || S->VcodecQuarantined)
+    if(S->VcodecEntered || S->VcodecParent || S->VcoreHeld || S->VcodecGceActive ||
+       S->VcodecGceSaved || S->VcodecQuarantined)
         return SpmUnlock(S,STATUS_DEVICE_BUSY);
     MTK_SPM_LIFETIME Life=S->Lifetime;
     S->VcodecToken=0;
@@ -908,22 +982,28 @@ static VOID NTAPI SpmVcodecDereference(PVOID Context) {
 }
 NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *S,USHORT Version,MTK_VCODEC_POWER_INTERFACE *Out) {
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
-    if(Version!=MTK_VCODEC_POWER_INTERFACE_VERSION && Version!=MTK_VCODEC_POWER_CLOCK_VERSION)
-        return SpmUnlock(S,STATUS_NOT_SUPPORTED);
-    if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+    if(Version!=MTK_VCODEC_POWER_INTERFACE_VERSION && Version!=MTK_VCODEC_POWER_CLOCK_VERSION &&
+       Version!=MTK_VCODEC_POWER_GCE_VERSION)return SpmUnlock(S,STATUS_NOT_SUPPORTED);
+    ULONG OutSize=Version==MTK_VCODEC_POWER_GCE_VERSION?
+        sizeof(MTK_VCODEC_POWER_GCE_INTERFACE):sizeof(*Out);
+    if(!SpmRange(Out,OutSize) || SpmOverlap(S,sizeof(*S),Out,OutSize))
         return SpmUnlock(S,STATUS_INVALID_PARAMETER);
     Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
     if(S->Quarantined || S->ReferenceFault || S->VcodecQuarantined)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
     if(S->VcodecReferences==MAXLONG)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
     MTK_VCODEC_POWER_INTERFACE Interface={
-        {sizeof(Interface),Version,S,SpmVcodecReference,SpmVcodecDereference},
+        {Version==MTK_VCODEC_POWER_GCE_VERSION?sizeof(MTK_VCODEC_POWER_GCE_INTERFACE):sizeof(Interface),
+         Version,S,SpmVcodecReference,SpmVcodecDereference},
         SpmVcodecAcquire,SpmVcodecEnter,
-        Version==MTK_VCODEC_POWER_CLOCK_VERSION?SpmVcodecClockRead32:SpmVcodecRead32,
-        Version==MTK_VCODEC_POWER_CLOCK_VERSION?SpmVcodecClockWrite32:SpmVcodecWrite32,
+        Version>=MTK_VCODEC_POWER_CLOCK_VERSION?SpmVcodecClockRead32:SpmVcodecRead32,
+        Version>=MTK_VCODEC_POWER_CLOCK_VERSION?SpmVcodecClockWrite32:SpmVcodecWrite32,
         SpmVcodecParentGet,SpmVcodecParentPut,SpmVcodecSetVcoreFloor,SpmVcodecLeave,SpmVcodecRelease
     };
     SpmVcodecHold(S);
-    *Out=Interface;
+    if(Version==MTK_VCODEC_POWER_GCE_VERSION) {
+        MTK_VCODEC_POWER_GCE_INTERFACE GceInterface={Interface,SpmVcodecSetGceClocks};
+        RtlCopyMemory(Out,&GceInterface,sizeof(GceInterface));
+    } else *Out=Interface;
     return SpmUnlock(S,STATUS_SUCCESS);
 }
 
@@ -1105,6 +1185,7 @@ NTSTATUS MtkSpmInitialize(MTK_SPM_PROVIDER *S,const MTK_SPM_LIFETIME *Life) {
        S->ConnReferences || S->ConnToken || S->MfgReferences || S->MfgToken || S->AccessThread ||
        S->MdReferences || S->MdToken || S->CamReferences || S->CamToken || S->CamEntered ||
        S->VcodecReferences || S->VcodecToken || S->VcodecEntered || S->VcodecQuarantined || S->VcodecParent ||
+       S->VcodecGceSaved || S->VcodecGceActive ||
        S->Quarantined || S->ReferenceFault || S->MfgQuarantined || S->CamQuarantined)return STATUS_DEVICE_BUSY;
     S->Lifetime=*Life;KeInitializeMutex(&S->Mutex,0);S->Signature=SPM_SIGNATURE;return STATUS_SUCCESS;
 }
@@ -1114,7 +1195,7 @@ NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *S,const CM_RESOURCE_LIST *Raw,const CM_RE
     if(S->Started || S->ConnReferences || S->ConnToken || S->MfgReferences || S->MfgToken ||
        S->MdReferences || S->MdToken || S->CamReferences || S->CamToken || S->CamEntered ||
        S->VcodecReferences || S->VcodecToken || S->VcodecEntered || S->VcodecQuarantined || S->VcodecParent ||
-       S->AccessThread || S->MfgQuarantined || S->CamQuarantined)
+       S->VcodecGceSaved || S->VcodecGceActive || S->AccessThread || S->MfgQuarantined || S->CamQuarantined)
         return SpmUnlock(S,STATUS_DEVICE_BUSY);
     /* Content, not layout: Version/Revision and descriptors of other types or
        unrelated addresses do not decide START. Raw and translated lists stay
@@ -1155,6 +1236,7 @@ static int SpmIdle(const MTK_SPM_PROVIDER *S) {
     return !S->ConnReferences && !S->ConnToken && !S->MfgReferences && !S->MfgToken &&
         !S->MdReferences && !S->MdToken && !S->CamReferences && !S->CamToken && !S->CamEntered &&
         !S->VcodecReferences && !S->VcodecToken && !S->VcodecEntered && !S->VcodecParent && !S->VcodecQuarantined &&
+        !S->VcodecGceSaved && !S->VcodecGceActive &&
         !S->AccessThread && !S->VcoreHeld && !S->Quarantined && !S->ReferenceFault &&
         !S->MfgQuarantined && !S->CamQuarantined;
 }
@@ -1192,6 +1274,9 @@ NTSTATUS MtkSpmWithdraw(MTK_SPM_PROVIDER *S) {
     ULONG Revoked=(S->ConnToken?1u:0u)+(S->MfgToken?1u:0u)+(S->CamToken?1u:0u)+(S->VcodecToken?1u:0u)+(S->MdToken?1u:0u);
     MTK_SPM_LIFETIME Life=S->Lifetime;
     S->ConnToken=0;S->MfgToken=0;S->CamToken=0;S->VcodecToken=0;S->VcodecParent=0;S->MdToken=0;
+    /* Revoke without touching hardware after withdrawal; the mappings stay
+       until references drain, but no client may perform a late GCE restore. */
+    S->VcodecGceSaved=0;S->VcodecGceActive=0;
     /* The removed device no longer owns I/O. Do not lower a live rail
        while an interrupted codec transaction can still be using it. */
     S->VcoreHeld=S->VcoreBaseline=S->VcoreVote=0;
@@ -1212,7 +1297,9 @@ NTSTATUS MtkSpmSuspend(MTK_SPM_PROVIDER *S) {
     /* Clients may retain their software interfaces and the unentered MFG and
        CAM leases, but no active CONN or MD1 lease or entered hardware operation may
        cross the owner's power boundary. */
-    if(S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if(S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent ||
+       S->VcodecGceActive || S->VcodecGceSaved)
+        return SpmUnlock(S,STATUS_DEVICE_BUSY);
     S->Suspended=1;return SpmUnlock(S,STATUS_SUCCESS);
 }
 NTSTATUS MtkSpmResume(MTK_SPM_PROVIDER *S) {
@@ -1226,6 +1313,8 @@ NTSTATUS MtkSpmFencePower(MTK_SPM_PROVIDER *S) {
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
     if(!S->Started || S->Closing || S->Removed || S->Quarantined || S->ReferenceFault)
         return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
-    if(S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if(S->ConnToken || S->MdToken || S->AccessThread || S->VcodecParent ||
+       S->VcodecGceActive || S->VcodecGceSaved)
+        return SpmUnlock(S,STATUS_DEVICE_BUSY);
     S->Suspended=1;return SpmUnlock(S,STATUS_SUCCESS);
 }
