@@ -250,6 +250,7 @@ typedef struct {
 typedef struct {
   uint32_t TransactionId;
   uint32_t Routine;
+  uint32_t SimGeneration;
   uint32_t Service; /* 0 basic connect, 1 SMS */
   uint32_t Cid;
   uint32_t CommandType;
@@ -319,6 +320,7 @@ typedef struct {
 typedef struct {
   uint32_t Routine;
   uint32_t Step;
+  uint32_t SimGeneration;
   bool InFlight;
   bool HasCommand;
   MBIM_CORE_COMMAND Command;
@@ -430,6 +432,8 @@ typedef struct {
   bool DesiredRadioOn;
 
   /* SIM. */
+  bool SimAbsent;
+  uint32_t SimGeneration;
   uint32_t Cpin;
   uint32_t ReadyState;
   uint32_t IndicatedReadyState;
