@@ -140,6 +140,7 @@ static struct {
     UCHAR Ack[4][MTK_HUB_ACK_BYTES];
     unsigned AckCount;
     BOOLEAN Zts, LegacyList, WrongPrivateNames, OnlyUnsupported, PartialFirst, NoReady, EmptyList, StaleOnce, NoDeviceOrientation;
+    BOOLEAN SplitList;
     unsigned DropReady, DropAcks;
     unsigned Flood;          /* unusable acknowledgements still to send, one per ms */
     int RefuseCommand, RefuseType; /* RefuseType -1: any hub type */
@@ -263,6 +264,7 @@ static void AnswerList(void)
         if (Scp.LegacyList && I >= 20) continue;
         if (Scp.OnlyUnsupported && I != 0) continue;
         if (Scp.PartialFirst && Scp.ListRequests == 1 && I != 0) continue;
+        if (Scp.SplitList && I % 2 != (Scp.ListRequests - 1) % 2) continue;
         if (Scp.NoDeviceOrientation && ListEntries[I].Type == MtkHubDeviceOrientation) continue;
         UCHAR *E = Ring + MTK_HUB_RING_HEADER + Bytes;
         memset(E, 0, MTK_HUB_LIST_ENTRY_BYTES);
@@ -1849,6 +1851,20 @@ int TestMain(void)
     Fresh();
     Scp.PartialFirst = TRUE;
     CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount && Scp.ListRequests == 2);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+    Fresh();
+    Scp.SplitList = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == MtkWinSensorCount && Scp.ListRequests == 2);
+    CHECK(Object(MtkWinAccelerometer) && Object(MtkWinMagnetometer));
+    CHECK(Object(MtkWinHinge) && Object(MtkWinBarometer));
+    CHECK(Diag()->ListCount == MtkWinSensorCount);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    Scp.NoDeviceOrientation = TRUE;
+    ReadyAgain();
+    CHECK(SensorCount == MtkWinSensorCount && Diag()->ListCount == MtkWinSensorCount - 1);
+    CHECK(!MtkHubListHas(&DeviceContext.List, MtkHubDeviceOrientation));
+    CHECK(MtkHubListHas(&DeviceContext.List, MtkHubAccelerometer) &&
+          MtkHubListHas(&DeviceContext.List, MtkHubMagnetometer));
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
     Fresh();
     Scp.NoDeviceOrientation = TRUE;

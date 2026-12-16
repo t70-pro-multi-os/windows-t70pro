@@ -516,6 +516,22 @@ static BOOLEAN SnsSupported(const MTK_HUB_LIST *List, uint8_t Type)
     }
 }
 
+static unsigned SnsSupportedCount(const MTK_HUB_LIST *List)
+{
+    unsigned Count = 0;
+    for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind)
+        if (SnsSupported(List, SnsKinds[Kind].HubType)) ++Count;
+    return Count;
+}
+
+static VOID SnsCopyListEntry(MTK_HUB_LIST *List, const MTK_HUB_LIST *Source, uint8_t Type)
+{
+    if (!MtkHubListHas(List, Type)) ++List->Count;
+    List->Gain[Type] = Source->Gain[Type];
+    RtlCopyMemory(List->Name[Type], Source->Name[Type], sizeof(List->Name[Type]));
+    RtlCopyMemory(List->Vendor[Type], Source->Vendor[Type], sizeof(List->Vendor[Type]));
+}
+
 static SNS_SENSOR *SnsByHubType(SNS_DEVICE *D, uint8_t Type)
 {
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind)
@@ -1100,7 +1116,7 @@ static NTSTATUS SnsReadList(SNS_DEVICE *D)
 {
     MTK_HUB_RING *Ring = &D->Rings[MtkHubPayloadList];
     const uint32_t Base = SnsShare[MtkHubPayloadList].Offset + MTK_HUB_RING_HEADER;
-    unsigned Best = 0;
+    unsigned Available = 0;
     uint8_t *Bytes = D->ListBytes;
     for (unsigned Attempt = 0; Attempt < SNS_LIST_ATTEMPTS; ++Attempt) {
         uint32_t Total = 0, Offset = 0, Span = 0;
@@ -1116,19 +1132,24 @@ static NTSTATUS SnsReadList(SNS_DEVICE *D)
         SnsRingStoreRead(D, MtkHubPayloadList);
         MtkHubListReset(&D->CandidateList);
         if (MtkHubListParse(&D->CandidateList, Bytes, Total) != MtkHubOk) continue;
-        unsigned Available = 0;
-        for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
-            if (SnsSupported(&D->CandidateList, SnsKinds[Kind].HubType)) ++Available;
+        if (!Available) {
+            if (!SnsSupportedCount(&D->CandidateList)) continue;
+            /* Start a new inventory after a boot or SCP restart. */
+            MtkHubListReset(&D->List);
         }
-        if (Available > Best) {
-            D->List = D->CandidateList;
-            Best = Available;
+        /* A reply can omit types already discovered in this startup. */
+        for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
+            if (!MtkHubListHas(&D->CandidateList, Type)) continue;
+            if (!MtkHubListHas(&D->List, Type) ||
+                (!SnsSupported(&D->List, Type) && SnsSupported(&D->CandidateList, Type)))
+                SnsCopyListEntry(&D->List, &D->CandidateList, Type);
         }
-        if (Best == MtkWinSensorCount) break;
+        Available = SnsSupportedCount(&D->List);
+        if (Available == MtkWinSensorCount) break;
         if (Attempt + 1 < SNS_LIST_ATTEMPTS) Sleep(10);
     }
-    if (!Best) return STATUS_DEVICE_NOT_READY;
-    D->Discovering = Best < MtkWinSensorCount;
+    if (!Available) return STATUS_DEVICE_NOT_READY;
+    D->Discovering = Available < MtkWinSensorCount;
     D->Diag.ListCount = D->List.Count;
     SnsZero(D->Diag.ListMask, sizeof(D->Diag.ListMask));
     for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type)
@@ -1846,9 +1867,7 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
  * by a client. Include such sensors in the bounded discovery window. */
 static BOOLEAN SnsIncompleteList(SNS_DEVICE *D)
 {
-    for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind)
-        if (!SnsSupported(&D->List, SnsKinds[Kind].HubType)) return TRUE;
-    return FALSE;
+    return SnsSupportedCount(&D->List) < MtkWinSensorCount;
 }
 
 static VOID SnsRefreshReply(SNS_DEVICE *D)
@@ -1871,10 +1890,7 @@ static VOID SnsRefreshReply(SNS_DEVICE *D)
             !SnsSupported(&D->CandidateList, Type)) continue;
         /* Do not replace a live sensor's scale or identity with a partial
          * reply. A returning sensor retains its SensorsCx object. */
-        if (!MtkHubListHas(&D->List, Type)) ++D->List.Count;
-        D->List.Gain[Type] = D->CandidateList.Gain[Type];
-        RtlCopyMemory(D->List.Name[Type], D->CandidateList.Name[Type], sizeof(D->List.Name[Type]));
-        RtlCopyMemory(D->List.Vendor[Type], D->CandidateList.Vendor[Type], sizeof(D->List.Vendor[Type]));
+        SnsCopyListEntry(&D->List, &D->CandidateList, Type);
         D->Diag.ListCount = D->List.Count;
         D->Diag.ListMask[Type / 32U] |= 1U << (Type % 32U);
         MTK_HUB_CONFIG_LAYOUT Layout;
