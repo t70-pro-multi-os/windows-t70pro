@@ -48,6 +48,8 @@ MTP_FOLDERS = {'mtkusbmtp', 'mtkusbmtpfunction'}
 MTP_INF = 'mtkusbmtpfunction.inf'
 MTP_EXE = 't70usbmtp.exe'
 MTP_ID = r'USBFN\MTKUSBMTP'
+USB_PROFILE_FILE = 'T70USB.BIN'
+USB_PROFILE_MARKERS = {'auto-urs': b'T70URS1\n', 'auto-legacy': b'T70USB0\n'}
 
 
 def die(msg):
@@ -244,8 +246,11 @@ def peripheral_features(table_id, data):
         controller = aml_device_hid(data, 'URS0', 'HANA67B3')
         if connector != controller:
             die('USB roles require TCPC HANA67B2 and URS0 HANA67B3 together')
+        automatic = b'\x5b\x80UBHO\x00\x0c\xf0\xf8\xf7\x43\x0a\x04' in data
+        if automatic and not controller:
+            die('the automatic USB profile requires both role devices')
         if controller:
-            found.add('usb_urs')
+            found.add('usb_urs_auto' if automatic else 'usb_urs')
     if table_id == 'DSDT' and b'HXT0\x08_HID\x0dHANA8313\0' in data:
         found.add('himax_pen')
     if table_id == 'DSDT' and b'I2C5\x08_HID\x0dHANA6789\0' in data:
@@ -409,6 +414,11 @@ def usb_role_driver_report(src, packages, firmware_ids, features):
 
 
 def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, features=()):
+    automatic_usb = 'usb_urs_auto' in features
+    if automatic_usb and not (USB_ROLE_PACKAGES.keys() & packages.keys()
+                             or any(inf.casefold() == MTP_INF for inf in packages.values())):
+        # This kit will select USB0 on its installed boot volume.
+        firmware_ids = firmware_ids - USB_ROLE_IDS
     missing = set(WINPE) - packages.keys()
     if missing:
         die('missing Setup drivers: ' + ', '.join(sorted(missing)))
@@ -603,7 +613,12 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
             version = '.'.join(map(str, minimum))
             die(f'boot_b requires {name} {version} or newer')
     usb_required, usb_children = usb_role_driver_report(src, packages, firmware_ids, features)
+    if automatic_usb:
+        usb_profile = 'auto-urs' if usb_required else 'auto-legacy'
+    else:
+        usb_profile = 'urs' if usb_required else 'legacy'
     return {'driver_bindings': bindings,
+            'windows_usb_profile': usb_profile,
             'windows_target_usb_drivers': usb_required,
             'windows_usb_children': usb_children,
             'windows_target_platform': platform_packages,
@@ -751,6 +766,7 @@ def main():
     order = winpe_packages(src, packages, require_battery=require_battery)
     required = order.copy()
     mtp_payload = None
+    usb_profile_marker = None
     if a.boot_b:
         pairing = paired_driver_report(src, packages, ids, gpu_accelerated=a.gpu_accelerated, features=features)
         if 'charger_cooling' in features:
@@ -765,6 +781,7 @@ def main():
             pairing.update(windows_boot_b_sha256=hashlib.sha256(runtime_boot).hexdigest(),
                            windows_acpi_tables=runtime_tables)
         required.extend(name for name in pairing['windows_target_usb_drivers'] if name not in required)
+        usb_profile_marker = USB_PROFILE_MARKERS.get(pairing['windows_usb_profile'])
         for name, child_id in pairing['windows_usb_children'].items():
             if child_id == MTP_ID:
                 if driver_version(src / name / packages[name]) < (0, 1, 0, 1):
@@ -802,6 +819,8 @@ def main():
     (payload / 'trust-os.reg').write_bytes(reg_file('HKEY_LOCAL_MACHINE\\WOAOS', certs))
     for f in PAYLOAD_SCRIPTS:
         (payload / f).write_bytes(crlf(HERE / f))
+    if usb_profile_marker is not None:
+        (payload / USB_PROFILE_FILE).write_bytes(usb_profile_marker)
     if mtp_payload is not None:
         (payload / 'WoaUsbMtp.cmd').write_bytes(mtp_payload)
         (payload / 'WoaUsbMtp.acl').write_bytes(mtp_setup_acl())

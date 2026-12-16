@@ -35,7 +35,7 @@ main = setup[:setup.index('\n:NotInstalled\n')]
 for banned in ('drvload', 'pnputil.exe /add-driver', 'ping.exe', 'for /l', 'LabConfig'):
     assert banned not in setup.lower() if banned.islower() else banned not in setup, banned
 # The one registry value added after Setup: the hardware clock keeps UTC.
-clock = section(setup, 'UtcClock', 'NotInstalled')
+clock = section(setup, 'UtcClock', 'UsbBootProfile')
 assert setup.lower().count('reg.exe add') == 1 and clock.count('reg.exe add') == 1
 assert ('reg.exe add "HKLM\\WOASYS\\ControlSet00%controlSet%\\Control\\TimeZoneInformation" '
         '/v RealTimeIsUniversal /t REG_DWORD /d 1') in clock

@@ -63,6 +63,8 @@ USB나 이동식이 아닌 디스크, 또는 지금 시스템이 쓰는 디스�
 
 ### 전체 Windows에서 USB 역할 전환과 파일 전송 사용
 
+`T70_WINDOWS_URS_AUTO=1`로 빌드한 펌웨어는 `--boot-b`에 한 번 지정합니다. Setup은 USB0으로 시작합니다. 역할 드라이버가 포함된 경우 Setup은 설치된 Windows의 EFI 볼륨에 표식을 기록합니다. 기본 ARM64 EFI 로더가 없으면 Windows 부트 매니저를 그 경로에 복사합니다. 해당 볼륨에서 Windows 부트 매니저를 불러올 때 펌웨어가 URS를 선택합니다.
+
 설치 키트를 만들 때 '''+chr(96)+'''--boot-b'''+chr(96)+'''에는 Setup의 USB0 호스트 펌웨어를, '''+chr(96)+'''--windows-boot-b'''+chr(96)+'''에는 전체 Windows용 '''+chr(96)+'''T70_WINDOWS_URS=1'''+chr(96)+''' 펌웨어를 지정합니다. 키트에는 두 이미지의 해시와 ACPI 대조 결과가 들어갑니다. 전체 Windows 부팅에는 키트의 '''+chr(96)+'''windows-boot_b.img'''+chr(96)+''' 프로필이 필요합니다. 키트의 두 펌웨어 파일은 각 부팅 단계에 대응하는 자료입니다.
 
 전체 Windows 프로필을 선택한 키트에는 서명된 커넥터, 역할 컨트롤러와 두 역할 자식 드라이버가 필요합니다. USB 파일 전송을 포함하려면 서명된 '''+chr(96)+'''MtkUsbMtpFunction'''+chr(96)+''' 0.1.0.1 이상도 드라이버 집합에 넣습니다. Setup이 새 Windows의 SYSTEM 하이브에 MTP 구성을 넣고 '''+chr(96)+'''ProgramData\T70Transfer'''+chr(96)+''' 폴더를 준비합니다. 연결한 PC에서 보이는 파일은 이 전송 폴더에 넣어 관리합니다.

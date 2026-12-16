@@ -106,6 +106,13 @@ def build(kit, output):
             report['windows_usb_children'] != pair.get('windows_usb_children', {}) or
             report['windows_target_usb_drivers'] != pair.get('windows_target_usb_drivers', [])):
         raise ValueError('INF bindings differ from the release report')
+    profile = report['windows_usb_profile']
+    if pair.get('windows_usb_profile', profile) != profile:
+        raise ValueError('USB boot profile differs from the release report')
+    marker = payload / KIT['USB_PROFILE_FILE']
+    expected = KIT['USB_PROFILE_MARKERS'].get(profile)
+    if marker.is_file() != (expected is not None) or (expected is not None and marker.read_bytes() != expected):
+        raise ValueError('USB boot profile marker differs from the release report')
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp)/'WoaUpdate'

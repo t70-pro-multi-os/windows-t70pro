@@ -545,6 +545,8 @@ def check_boot_wim(boot_wim, src_wim, payload, result):
                  '/windows/system32/winpeshl.ini'):
         if need not in tree:
             die(f'{need} missing from image 2 of boot.wim')
+    if (payload / 'T70USB.BIN').is_file() and '/woa/t70usb.bin' not in tree:
+        die('USB boot profile marker missing from image 2 of boot.wim')
     if (payload / 'WoaUsbMtp.cmd').is_file():
         if '/woa/woausbmtp.cmd' not in tree or '/woa/woausbmtp.acl' not in tree or not any(
                 f'/woa/drivers/{name}/t70usbmtp.exe' in tree

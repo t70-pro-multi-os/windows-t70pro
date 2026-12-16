@@ -45,8 +45,10 @@ class UsbKitTests(unittest.TestCase):
         self.out = self.base / "kit"
         self.setup_boot = self.base / "legacy.img"
         self.windows_boot = self.base / "urs.img"
+        self.auto_boot = self.base / "auto.img"
         self.setup_boot.write_bytes(b"Setup boot fixture")
         self.windows_boot.write_bytes(b"full-Windows boot fixture")
+        self.auto_boot.write_bytes(b"automatic USB role fixture")
         for name, hid in SETUP_MODELS.items():
             self.package(name, "ACPI\\" + hid, name + ".sys")
         for name, (model, filename) in kit.USB_ROLE_PACKAGES.items():
@@ -80,11 +82,14 @@ DriverVer=12/16/2026,9.0.0.0
     def firmware(self, path, gpu_accelerated=False, features=None, installed_hashes=None):
         ids = set(SETUP_MODELS.values())
         data = path.read_bytes()
-        if data == self.windows_boot.read_bytes():
+        automatic = data == self.auto_boot.read_bytes()
+        if automatic or data == self.windows_boot.read_bytes():
             ids.update(kit.USB_ROLE_IDS)
+            aml = b'TCPC\x08_HID\x0dHANA67B2\0URS0\x08_HID\x0dHANA67B3\0'
+            if automatic:
+                aml += b'\x5b\x80UBHO\x00\x0c\xf0\xf8\xf7\x43\x0a\x04'
             if features is not None:
-                features.update(kit.peripheral_features(
-                    "DSDT", b'TCPC\x08_HID\x0dHANA67B2\0URS0\x08_HID\x0dHANA67B3\0'))
+                features.update(kit.peripheral_features("DSDT", aml))
         tables = {"DSDT": hashlib.sha256(data).hexdigest()}
         if installed_hashes is not None:
             installed_hashes.update(tables)
@@ -133,6 +138,40 @@ DriverVer=12/16/2026,9.0.0.0
         self.assertEqual(result["windows_usb_children"]["MtkUsbMtp"], kit.MTP_ID)
         self.assertEqual(result["windows_boot_sha256"], report["windows_boot_b_sha256"])
         self.assertIn("Drivers/MtkUsbMtp/T70UsbMtp.exe", (output / "Files.sha256").read_text())
+
+    def test_automatic_roles_use_a_single_firmware_and_installed_esp_marker(self):
+        self.make(["--boot-b", str(self.auto_boot)])
+        target = self.out / "payload"
+        report = json.loads((self.out / "firmware-driver-pair.json").read_text())
+        self.assertEqual(report["windows_usb_profile"], "auto-urs")
+        self.assertEqual(report["windows_usb_children"]["MtkUsbMtp"], kit.MTP_ID)
+        self.assertNotIn("windows_boot_b_sha256", report)
+        self.assertEqual((self.out / "boot_b.img").read_bytes(), self.auto_boot.read_bytes())
+        self.assertEqual((target / "T70USB.BIN").read_bytes(), b"T70URS1\n")
+        setup = (target / "WoaSetup.cmd").read_text()
+        copied = r'copy /b /y "%WOA%\T70USB.BIN" "%ESP%\EFI\Microsoft\Boot\T70USB.BIN"'
+        self.assertIn(copied, setup)
+        self.assertLess(setup.index("call :VerifyDrivers"), setup.index(copied))
+        self.assertLess(setup.index(r'call "%WOA%\WoaUsbMtp.cmd"'), setup.index("call :UsbBootProfile"))
+        missing_fallback = r'if not exist "%ESP%\EFI\Boot\BOOTAA64.EFI" ('
+        fallback_copy = r'copy /b /y "%ESP%\EFI\Microsoft\Boot\bootmgfw.efi" "%ESP%\EFI\Boot\BOOTAA64.EFI"'
+        self.assertLess(setup.index(missing_fallback), setup.index(fallback_copy))
+        self.assertLess(setup.index(fallback_copy), setup.index(copied))
+        self.assertNotIn("MtkUsbRole", (target / "winpe.txt").read_text())
+        with patch.dict(update["KIT"], {"paired_firmware": self.firmware}):
+            result = update["build"](self.out, self.base / "auto-update")
+        self.assertEqual(result["windows_usb_profile"], "auto-urs")
+
+    def test_automatic_firmware_can_still_install_a_legacy_driver_set(self):
+        for name in kit.USB_ROLE_PACKAGES:
+            shutil.rmtree(self.source / name)
+        shutil.rmtree(self.source / "MtkUsbMtp")
+        self.make(["--boot-b", str(self.auto_boot)])
+        report = json.loads((self.out / "firmware-driver-pair.json").read_text())
+        self.assertEqual(report["windows_usb_profile"], "auto-legacy")
+        self.assertEqual(report["windows_target_usb_drivers"], [])
+        self.assertEqual((self.out / "payload/T70USB.BIN").read_bytes(), b"T70USB0\n")
+        self.assertFalse((self.out / "payload/WoaUsbMtp.cmd").exists())
 
     def test_signing_recipe_includes_responder_and_reuses_host_binary(self):
         workspace = self.base / "signing"
