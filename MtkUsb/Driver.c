@@ -338,6 +338,9 @@ struct USB_CONTROLLER {
 #ifdef USB_CONNECTOR_CODE
   UCMCONNECTOR Connector;
   USB_CONNECTOR_STATE ConnectorPublished;
+  ULONGLONG ConnectorSwapAttachment;
+  UCM_DATA_ROLE ConnectorSwapFrom,ConnectorSwapTarget;
+  MTK_TYPEC_DEVICE_PORT_STATE HostSinkProof;
   KSPIN_LOCK RoleLock;
   MTK_TYPEC_ROLE_PORT_STATE RoleState;
   MTK_TYPEC_ROLE_PORT_CHANGED *RoleChanged;
@@ -3514,8 +3517,6 @@ static BOOLEAN UsbChargerReport(USB_CONTROLLER *D) {
 
 /* USB communications capable is in the first Fixed Source PDO. For a
  * Type-C-only connection, require an SDP or CDP measured by the charger. */
-#define USB_PD_SOURCE_USB_COMMUNICATIONS_CAPABLE (1U<<26)
-#define USB_PD_SOURCE_PDO_TYPE_MASK (3U<<30)
 #define USB_CHG_POWER_GOOD 0x04U
 #define USB_CHG_STATUS_TYPE_SHIFT 5U
 #define USB_CHG_STATUS_SDP 1U
@@ -3532,7 +3533,7 @@ static void UsbChargerInputRequired(USB_CHARGER *C) {
 }
 
 /* The charger gate protects the Type-C engine and its BAT0 binding. */
-static NTSTATUS UsbDevicePortPrerequisites(USB_CONTROLLER *D) {
+static NTSTATUS UsbSinkPortPrerequisites(USB_CONTROLLER *D) {
   USB_CHARGER *C=&D->Charger;
   USB_TC *Tc=&D->Tc;
   const USB_PD *Pd=&Tc->Pd;
@@ -3541,14 +3542,19 @@ static NTSTATUS UsbDevicePortPrerequisites(USB_CONTROLLER *D) {
      Tc->State!=UsbTcSinking || !Tc->Husb.Sink || !Tc->Token || !Tc->PdOn ||
      Tc->PdRecover || (Tc->Husb.AttachedCcPin!=MTK_HUSB311_TYPEC_CC_PIN_1 &&
                       Tc->Husb.AttachedCcPin!=MTK_HUSB311_TYPEC_CC_PIN_2) ||
-     Pd->PowerRole!=USB_PD_ROLE_SINK || Pd->DataRole!=USB_PD_ROLE_UFP ||
+     Pd->PowerRole!=USB_PD_ROLE_SINK ||
      Pd->Reply!=UsbPdReplyNone || C->Supply.Sample.State!=MtkChargerVbusOff)
     return STATUS_DEVICE_NOT_READY;
   return C->Supply.Sink.Features&MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES?
       STATUS_SUCCESS:STATUS_NOT_SUPPORTED;
 }
 
-static NTSTATUS UsbDevicePortIdentify(USB_CONTROLLER *D,const MTK_CHARGER_VBUS_RESULT *Result,
+static NTSTATUS UsbDevicePortPrerequisites(USB_CONTROLLER *D) {
+  if(D->Tc.Pd.DataRole!=USB_PD_ROLE_UFP) return STATUS_DEVICE_NOT_READY;
+  return UsbSinkPortPrerequisites(D);
+}
+
+static NTSTATUS UsbSinkPortIdentify(USB_CONTROLLER *D,const MTK_CHARGER_VBUS_RESULT *Result,
                                        const MTK_CHARGER_INPUT *Input,MTK_TYPEC_DEVICE_PORT_STATE *State) {
   USB_TC *Tc=&D->Tc;
   const USB_PD *Pd=&Tc->Pd;
@@ -3562,9 +3568,9 @@ static NTSTATUS UsbDevicePortIdentify(USB_CONTROLLER *D,const MTK_CHARGER_VBUS_R
   if(Input->Flags&(MTK_CHARGER_INPUT_SOURCING|MTK_CHARGER_INPUT_SUSPEND_SINK|
                    MTK_CHARGER_INPUT_HARD_RESET|MTK_CHARGER_INPUT_REQUESTING))
     return STATUS_DEVICE_NOT_READY;
-  if(Pd->State==UsbPdSnkReady && Input->Kind==MtkChargerInputPdFixed &&
-     Pd->SourceCount && (Pd->SourcePdos[0]&USB_PD_SOURCE_PDO_TYPE_MASK)==0 &&
-     (Pd->SourcePdos[0]&USB_PD_SOURCE_USB_COMMUNICATIONS_CAPABLE)) {
+  if(Input->Kind==MtkChargerInputPdFixed && UsbPdSinkHasData(Pd) &&
+     (Pd->State==UsbPdSnkReady || (Pd->DataRole==USB_PD_ROLE_DFP &&
+      (Pd->State==UsbPdDiscoverId || Pd->State==UsbPdDiscoverSvids)))) {
     Partner=MtkTypecDevicePartnerPd;
   } else if(Pd->State==UsbPdSnkDisabled && Input->Kind==MtkChargerInputTypec &&
             (PortType==USB_CHG_STATUS_SDP || PortType==USB_CHG_STATUS_CDP)) {
@@ -3604,7 +3610,7 @@ static NTSTATUS UsbDevicePortSample(USB_CONTROLLER *D,MTK_TYPEC_DEVICE_PORT_STAT
     return STATUS_DEVICE_NOT_READY;
   }
   UsbTcInput(&D->Tc,Input);
-  return UsbDevicePortIdentify(D,&Result,Input,State);
+  return UsbSinkPortIdentify(D,&Result,Input,State);
 }
 
 static NTSTATUS NTAPI UsbDevicePortQuery(PVOID Context,MTK_TYPEC_DEVICE_PORT_STATE *State) {
@@ -3713,6 +3719,27 @@ static ULONG UsbConnectorHostSample(USB_CONTROLLER *D) {
   return Value;
 }
 
+/* We keep the charger in sink mode while the port is a USB host. A fresh
+ * contract and stable CC are required, and BAT0 releases its DP/DM detection
+ * before the connector can publish a host lease. */
+static ULONG UsbConnectorSinkHostSample(USB_CONTROLLER *D) {
+  USB_CHARGER *C=&D->Charger;
+  MTK_TYPEC_DEVICE_PORT_STATE Proof,Confirmed;
+  MTK_CHARGER_INPUT Input;
+  if(D->Tc.Pd.DataRole!=USB_PD_ROLE_DFP || UsbSinkPortPrerequisites(D)!=STATUS_SUCCESS ||
+     UsbSinkPortIdentify(D,&C->Supply.Sample,&C->Last,&Proof)!=STATUS_SUCCESS ||
+     Proof.Partner!=MtkTypecDevicePartnerPd) return 0;
+  if(!RtlEqualMemory(&Proof,&D->HostSinkProof,sizeof(Proof))) {
+    Input=C->Last;
+    if(UsbChargerSendReport(C,&Input,TRUE)!=STATUS_SUCCESS) return 0;
+    UsbTcInput(&D->Tc,&Input);
+    if(UsbSinkPortIdentify(D,&C->Supply.Sample,&Input,&Confirmed)!=STATUS_SUCCESS ||
+       !RtlEqualMemory(&Proof,&Confirmed,sizeof(Proof))) return 0;
+    D->HostSinkProof=Confirmed;
+  }
+  return Proof.Orientation==1?MTK_USB_HOST_EXTERNAL_CC1:MTK_USB_HOST_EXTERNAL_CC2;
+}
+
 /* Called under the charger gate after a successful worker observation and
  * input report. The cached function state schedules URS; only ConfirmFunction
  * can authorize a new pull-up. Publish loss of evidence on any failed pass. */
@@ -3723,10 +3750,11 @@ static void UsbConnectorRoleUpdate(USB_CONTROLLER *D,BOOLEAN Valid) {
   if(!D->RoleState.Size) return;
   if(Valid && C->Token && C->Reported && !Tc->Stopping) {
     if(UsbDevicePortPrerequisites(D)==STATUS_SUCCESS &&
-       UsbDevicePortIdentify(D,&C->Supply.Sample,&C->Last,&Now.Device)==STATUS_SUCCESS) {
+       UsbSinkPortIdentify(D,&C->Supply.Sample,&C->Last,&Now.Device)==STATUS_SUCCESS) {
       Now.Role=MtkTypecRoleFunction;
       Now.Attachment=Now.Device.Attachment;
-    } else if((Now.HostPowerSample=UsbConnectorHostSample(D))!=0) {
+    } else if((Now.HostPowerSample=Tc->State==UsbTcSinking?
+               UsbConnectorSinkHostSample(D):UsbConnectorHostSample(D))!=0) {
       Now.Role=MtkTypecRoleHost;
       Now.Attachment=Tc->Token;
     } else if(Tc->State==UsbTcIdle && C->Last.Kind==MtkChargerInputNone &&
@@ -3735,6 +3763,8 @@ static void UsbConnectorRoleUpdate(USB_CONTROLLER *D,BOOLEAN Valid) {
       Now.Role=MtkTypecRoleDetached;
     }
   }
+  if(Now.Role!=MtkTypecRoleHost || Tc->State!=UsbTcSinking)
+    RtlZeroMemory(&D->HostSinkProof,sizeof(D->HostSinkProof));
   UsbConnectorRolePublish(D,&Now);
 }
 
@@ -3904,12 +3934,11 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
 #ifdef USB_CONNECTOR_CODE
 /* Snapshot while the connector's workers own the port, then release the gate
  * before calling UcmCx. The connector survives both URS role child stacks. */
-static void UsbConnectorSnapshot(USB_CONTROLLER *D,USB_CONNECTOR_STATE *State) {
+static void UsbConnectorSnapshotLocked(USB_CONTROLLER *D,USB_CONNECTOR_STATE *State) {
   USB_TC *Tc=&D->Tc;
   USB_PD *Pd=&Tc->Pd;
   UCHAR Rp=0;
   RtlZeroMemory(State,sizeof(*State));
-  UsbChargerLock(&D->Charger);
   if(InterlockedCompareExchange(&D->TcRunning,1,1) && !Tc->Stopping) {
     switch(Tc->State) {
     case UsbTcSinking:
@@ -3955,14 +3984,32 @@ static void UsbConnectorSnapshot(USB_CONTROLLER *D,USB_CONNECTOR_STATE *State) {
       }
     }
   }
-  UsbChargerUnlock(&D->Charger);
 }
+
 static void UsbConnectorPublish(USB_CONTROLLER *D) {
   USB_CONNECTOR_STATE Now,*Last=&D->ConnectorPublished;
   UCMCONNECTOR Connector=D->Connector;
+  UCM_DATA_ROLE Completed=UcmDataRoleInvalid;
+  BOOLEAN Success=FALSE;
   NTSTATUS Status;
   if(!Connector) return;
-  UsbConnectorSnapshot(D,&Now);
+  UsbChargerLock(&D->Charger);
+  UsbConnectorSnapshotLocked(D,&Now);
+  if(D->ConnectorSwapAttachment &&
+     (D->ConnectorSwapAttachment!=Now.Attachment || D->Tc.Pd.DataSwap!=UsbPdDataSwapPending)) {
+    if(D->ConnectorSwapAttachment==Now.Attachment && Now.DataRole!=UcmDataRoleInvalid) {
+      Completed=Now.DataRole;
+      Success=D->Tc.Pd.DataSwap==UsbPdDataSwapSucceeded && Completed==D->ConnectorSwapTarget;
+    } else {
+      Completed=D->ConnectorSwapFrom;
+    }
+    D->ConnectorSwapAttachment=0;
+  }
+  UsbChargerUnlock(&D->Charger);
+  if(Completed!=UcmDataRoleInvalid) {
+    UcmConnectorDataDirectionChanged(Connector,Success,Completed);
+    if(Success && Last->Attachment==Now.Attachment) Last->DataRole=Completed;
+  }
   if(Last->Attachment && Last->Attachment!=Now.Attachment) {
     Status=UcmConnectorTypeCDetach(Connector);
     if(!NT_SUCCESS(Status)) return;
@@ -4189,6 +4236,11 @@ static USB_SOURCE_STATE UsbReadPortSourceEx(USB_CONTROLLER *D,BOOLEAN Discover,
     MTK_USB_ROLE_HOST_LEASE Lease={0};
     if(!UsbHostReadLease(D,&Lease)) return UsbSourceAbsent;
     if(Lease.PowerPath==MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB) return UsbSourceReady;
+    if(Lease.TypecSample==MTK_USB_HOST_EXTERNAL_CC1 || Lease.TypecSample==MTK_USB_HOST_EXTERNAL_CC2) {
+      *Cc=Lease.TypecSample==MTK_USB_HOST_EXTERNAL_CC1?1:2;
+      if(SampleOut) *SampleOut=Lease.TypecSample;
+      return UsbSourceReady;
+    }
     return UsbDecodeTypecSource(Lease.TypecSample,Cc,SampleOut);
   }
 
@@ -6147,16 +6199,42 @@ static EVT_WDF_DEVICE_D0_EXIT UsbConnectorD0Exit;
 EVT_WDF_DRIVER_DEVICE_ADD UsbConnectorAdd;
 
 static NTSTATUS UsbConnectorSetDataRole(UCMCONNECTOR Connector,UCM_DATA_ROLE Role) {
+  USB_CONTROLLER *D=UsbObject(Connector)->Controller;
+  USB_CHARGER *C=&D->Charger;
   USB_CONNECTOR_STATE Now;
-  UsbConnectorSnapshot(UsbObject(Connector)->Controller,&Now);
-  if(!Now.Attachment || Role!=Now.DataRole) return STATUS_NOT_SUPPORTED;
-  UcmConnectorDataDirectionChanged(Connector,TRUE,Now.DataRole);
-  return STATUS_SUCCESS;
+  MTK_TYPEC_DEVICE_PORT_STATE Proof;
+  NTSTATUS Status=STATUS_NOT_SUPPORTED;
+  BOOLEAN Complete=FALSE;
+  if(Role!=UcmDataRoleDfp && Role!=UcmDataRoleUfp) return STATUS_INVALID_PARAMETER;
+
+  UsbChargerLock(C);
+  UsbConnectorSnapshotLocked(D,&Now);
+  if(D->ConnectorSwapAttachment) {
+    Status=STATUS_DEVICE_BUSY;
+  } else if(Now.Attachment && Now.DataRole==Role && D->Tc.Pd.Reply!=UsbPdReplyDrSwap) {
+    if(D->Tc.PdOn) D->Tc.Pd.DataRoleFixed=1;
+    Complete=TRUE;
+    Status=STATUS_SUCCESS;
+  } else if(Now.Attachment && UsbSinkPortPrerequisites(D)==STATUS_SUCCESS &&
+            UsbSinkPortIdentify(D,&C->Supply.Sample,&C->Last,&Proof)==STATUS_SUCCESS &&
+            Proof.Partner==MtkTypecDevicePartnerPd &&
+            UsbTcRequestDataRole(&D->Tc,Role==UcmDataRoleDfp?USB_PD_ROLE_DFP:USB_PD_ROLE_UFP)) {
+    D->ConnectorSwapAttachment=Now.Attachment;
+    D->ConnectorSwapFrom=Now.DataRole;
+    D->ConnectorSwapTarget=Role;
+    Status=STATUS_SUCCESS;
+  }
+  UsbChargerUnlock(C);
+  if(Complete) UcmConnectorDataDirectionChanged(Connector,TRUE,Role);
+  return Status;
 }
 
 static NTSTATUS UsbConnectorSetPowerRole(UCMCONNECTOR Connector,UCM_POWER_ROLE Role) {
+  USB_CONTROLLER *D=UsbObject(Connector)->Controller;
   USB_CONNECTOR_STATE Now;
-  UsbConnectorSnapshot(UsbObject(Connector)->Controller,&Now);
+  UsbChargerLock(&D->Charger);
+  UsbConnectorSnapshotLocked(D,&Now);
+  UsbChargerUnlock(&D->Charger);
   if(!Now.Attachment || Role!=Now.PowerRole) return STATUS_NOT_SUPPORTED;
   UcmConnectorPowerDirectionChanged(Connector,TRUE,Now.PowerRole);
   return STATUS_SUCCESS;
@@ -6205,6 +6283,7 @@ static NTSTATUS UsbConnectorPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLI
   D->TcConnections[USB_TC_TCPC]=Connection;
   D->Charger.Supply.Set=UsbChargerSet;
   D->Tc.Supply=&D->Charger.Supply;
+  D->Tc.UrsData=1;
   D->TcEnabled=TRUE;
   return STATUS_SUCCESS;
 }

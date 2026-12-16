@@ -4,7 +4,7 @@ The URS client owns the MT6789 MAC, USB2 PHY and the GPIO99/4/104 hub route. The
 
 On the prepared Windows 11 Pro ARM64 image, URS marks the old PDO missing before it creates the replacement. It can call the replacement's role callback before the old child finishes D0 exit. The role client first reports detach, waits for the child to return its lease, parks MUSB, and then reports the new role. The outgoing child's controller clocks stay live until release. A failed shutdown requires verified SESSION, SOFTCONN, interrupt and DMA/QMU idle state before recovery.
 
-The role client queries B2 for the current connector generation and asks BAT0 to confirm the charging circuit has released the USB data lines. The USB function child checks the same lease before connecting the pull-up. The direct route uses GPIO10 high and GPIO99/4/104 low. The pogo hub uses GPIO10 low and powers the hub in the stock order.
+The role client queries B2 for the current connector generation. The USB function child checks the lease and confirms that BAT0 has released the charger data lines before connecting the pull-up. A PD dock can supply VBUS while the tablet acts as USB host. MtkUsbConnector 0.1.0.3 handles Windows data-role requests for this connection, waits for the peer's DR_Swap response, and reports the result through UcmCx. B2 verifies the external power and BAT0 releases D+/D- before MtkUsbUrsHost 0.3.14.10 receives the host lease. The direct route uses GPIO10 high and GPIO99/4/104 low. The pogo hub uses GPIO10 low and powers the hub in the stock order.
 
 Set T70_WINDOWS_URS_AUTO=1 to use one firmware profile for Setup and installed Windows. The boot manager selects URS for the Windows loader on the EFI volume marked by the install kit after driver staging. Setup and unmarked loads use USB0. For the fallback EFI path, the firmware checks that the loader matches the Windows Boot Manager on the same volume.
 
@@ -18,4 +18,4 @@ Build the unsigned client and run the lease and hardware transition tests with t
     python3 Windows/MtkUsbRole/verify-acpi.py --output-dir ROLE_ACPI
     T70_WINDOWS_URS=1 bash Platforms/Teclast/t70proPkg/build.sh acpi
 
-A full-Windows install needs the B2/B3 packages, both URS role clients and a USB function composition. PC enumeration and physical role switching remain tablet tests.
+A full-Windows install needs the B2/B3 packages, both URS role clients and a USB function composition. The new dock path uses MtkUsbConnector 0.1.0.3 and MtkUsbUrsHost 0.3.14.10 together. PC enumeration, dock operation and charging while transferring data remain tablet tests.
