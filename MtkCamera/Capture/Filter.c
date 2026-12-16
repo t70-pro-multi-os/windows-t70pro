@@ -559,6 +559,7 @@ static NTSTATUS CapturePinSetDeviceState(PKSPIN Pin, KSSTATE To, KSSTATE From)
     } else {
         Status = CaptureNtStatus(MtkCaptureSetState(Dev->Engine, Pin->Id, (MTK_CAPTURE_PIN_STATE)To));
         if (NT_SUCCESS(Status)) {
+            CaptureWakeForStart(Dev);
             if (To != KSSTATE_RUN) CaptureDrain(P);
             if (To == KSSTATE_STOP) {
                 Old = P->Clock;

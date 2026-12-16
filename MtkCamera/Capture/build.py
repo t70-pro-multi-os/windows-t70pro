@@ -57,7 +57,7 @@ def check_inf():
     strings = {key: value.strip('"') for key, value in inf["Strings"].items()}
     ok = (version["Class"] == "Camera"
           and version["ClassGuid"].lower() == "{ca3e7ab9-b4c3-4ae6-8251-579ef933890f}"
-          and version["DriverVer"] == "12/12/2026,0.1.0.1"
+          and version["DriverVer"] == "12/16/2026,0.1.0.2"
           and version["CatalogFile"] == "MtkCamera.cat"
           and set(inf["SourceDisksFiles"]) == {"MtkCamera.sys"}
           and inf["DestinationDirs"]["DriverCopy"] == "13"

@@ -313,15 +313,16 @@ static void CancelStill(MTK_CAPTURE_ENGINE *E)
 static MTK_CAPTURE_STATUS EnsureStreaming(MTK_CAPTURE_ENGINE *E)
 {
     if (E->Removed) return MtkCaptureNoDevice;
+    if (E->Suspended) return MtkCaptureOk;
     if (!E->Open) {
         MTK_CAPTURE_STATUS Status = E->Ops->Open(E->Context);
         if (Status != MtkCaptureOk) return Status;
         E->Open = 1;
     }
-    if (!E->Started && !E->Suspended) {
+    if (!E->Started) {
         MTK_CAPTURE_STATUS Status = E->Ops->Start(E->Context);
         if (Status != MtkCaptureOk) {
-            E->Counters.StartErrors++;
+            if (Status != MtkCaptureNotReady) E->Counters.StartErrors++;
             return Status;
         }
         E->Started = 1;
@@ -334,8 +335,16 @@ static MTK_CAPTURE_STATUS EnsureStreaming(MTK_CAPTURE_ENGINE *E)
     return MtkCaptureOk;
 }
 
+static MTK_CAPTURE_STATUS RequestStreaming(MTK_CAPTURE_ENGINE *E)
+{
+    MTK_CAPTURE_STATUS Status = EnsureStreaming(E);
+    E->StartDeferred = Status == MtkCaptureNotReady;
+    return Status;
+}
+
 static void StopStreaming(MTK_CAPTURE_ENGINE *E)
 {
+    E->StartDeferred = 0;
     /* Stop turns the LED off; only the exposure needs restoring. */
     if (E->Still == MtkCaptureStillFlash) RestoreAfterFlash(E, 0);
     E->Still = MtkCaptureStillIdle;
@@ -356,8 +365,8 @@ MTK_CAPTURE_STATUS MtkCaptureSetState(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, 
     if (State == Old) return MtkCaptureOk;
     if (State != MtkCaptureStop && !P->Configured) return MtkCaptureWrongState;
     if (Old == MtkCaptureStop) {
-        MTK_CAPTURE_STATUS Status = EnsureStreaming(Engine);
-        if (Status != MtkCaptureOk) return Status;
+        MTK_CAPTURE_STATUS Status = RequestStreaming(Engine);
+        if (Status != MtkCaptureOk && Status != MtkCaptureNotReady) return Status;
     }
     P->State = State;
     if (State == MtkCaptureRun) {
@@ -398,7 +407,7 @@ void MtkCaptureAttach(MTK_CAPTURE_ENGINE *Engine)
 {
     if (!Engine) return;
     Engine->Removed = 0;
-    if (MtkCaptureActive(Engine)) (void)EnsureStreaming(Engine);
+    if (MtkCaptureActive(Engine)) (void)RequestStreaming(Engine);
 }
 
 void MtkCaptureSuspend(MTK_CAPTURE_ENGINE *Engine)
@@ -412,7 +421,7 @@ void MtkCaptureResume(MTK_CAPTURE_ENGINE *Engine)
 {
     if (!Engine) return;
     Engine->Suspended = 0;
-    if (MtkCaptureActive(Engine) && !Engine->Removed) (void)EnsureStreaming(Engine);
+    if (MtkCaptureActive(Engine) && !Engine->Removed) (void)RequestStreaming(Engine);
 }
 
 int MtkCaptureDark(const MTK_CAPTURE_ENGINE *Engine)
@@ -570,8 +579,10 @@ static MTK_CAPTURE_STATUS Deliver(MTK_CAPTURE_ENGINE *E, uint32_t Pin, const MTK
 
 void MtkCaptureProcess(MTK_CAPTURE_ENGINE *Engine)
 {
-    if (!Engine || !Engine->Started) return;
+    if (!Engine) return;
     MTK_CAPTURE_ENGINE *E = Engine;
+    if (E->StartDeferred) (void)RequestStreaming(E);
+    if (!E->Started) return;
     MTK_CAPTURE_FRAME F;
     memset(&F, 0, sizeof(F));
     MTK_CAPTURE_STATUS Status = E->Ops->Acquire(E->Context, &F);

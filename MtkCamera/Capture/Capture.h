@@ -105,6 +105,7 @@ typedef struct {
 CAPTURE_DEVICE *CaptureDevice(PKSDEVICE Device);
 void CaptureLock(CAPTURE_DEVICE *Dev);
 void CaptureUnlock(CAPTURE_DEVICE *Dev);
+void CaptureWakeForStart(CAPTURE_DEVICE *Dev); /* Lock held */
 NTSTATUS CaptureNtStatus(MTK_CAPTURE_STATUS Status);
 LONGLONG CaptureNow(const CAPTURE_DEVICE *Dev);
 
