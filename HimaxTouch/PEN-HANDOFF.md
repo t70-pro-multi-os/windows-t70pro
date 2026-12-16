@@ -47,8 +47,15 @@ written to the controller for the pen.
 
 ## Windows implementation
 
-The driver reads the whole 68-byte event and decodes the pen block as stock
-himax_parse_report_points format 2 (HmDecodeEvent in HimaxCore): big-endian
+Windows reads the live stylus-enable, format and ratio fields after the
+firmware reaches its running state. The stock enabled format 2 at ratio
+10 uses the full 68-byte event. Confirmed touch-only firmware uses the
+short touch report. If the format cannot be verified, the full read
+still supplies touch and pen delivery waits for a verified format on
+the next D0 entry. The driver verifies the running state after SenseOn
+at startup and after a failed retained-state check on resume.
+
+The driver decodes the pen block as stock himax_parse_report_points format 2 (HmDecodeEvent in HimaxCore): big-endian
 X, Y and pressure, signed X/Y tilt in degrees, a flag byte (bit0 hover,
 bit1 barrel, bit2 second button, bit3 ID frame, bits 4–7 ID part), then the
 battery byte or two ID bytes. The four ID parts form a 56-bit ID checked
@@ -74,7 +81,7 @@ pen blocks that fail the sum, so a lost pen cannot keep touch rejected.
 Only a tablet with a compatible pen can show: the pen block contents without
 a pen (all zero or out-of-range coordinates), which checksum the firmware
 writes (its own block sum or one 68-byte sum; HmDiag FramesWholeChecksum and
-LastTail tell them apart), the tilt sign and axes, whether the second button
+LastTail distinguish them), the tilt sign and axes, whether the second button
 is a secondary barrel or an eraser button, the battery scale, the pen ID
 format, and which pen protocol and pens the panel accepts.
 

@@ -16,6 +16,14 @@
 #define HM_FAILURE_LIMIT 3
 #define HM_RESUME_BOARD_READY 1UL
 #define HM_RESUME_SEQUENCE_MASK 0x00ffffffUL
+#define HM_FW_STYLUS_ENABLE 0x1000059cU
+#define HM_FW_STYLUS_FORMAT 0x100005fcU
+
+typedef enum {
+  HmPenModeUnverified,
+  HmPenModeTouchOnly,
+  HmPenModeFormat2
+} HM_PEN_MODE;
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD HmDeviceAdd;
@@ -109,6 +117,7 @@ typedef struct {
   VHFHANDLE Vhf;
   ULONG ConnectionIdLow,ConnectionIdHigh,Speed;
   HM_ORIENTATION Orientation;
+  HM_PEN_MODE PenMode;
   USHORT Address;
   BOOLEAN InitialEntryCompleted;
   ULONG D0Sequence;
@@ -571,19 +580,39 @@ static void HmTransportDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs
   (VOID)KeDelayExecutionThread(KernelMode,FALSE,&Interval);
 }
 
-/* One event read: the finger status is returned, the pen block's status is
- * in *PenStatus (HmIoError when the bus read failed). */
+/* The stock himax_mcu_tp_info_check reads these live fields separately
+ * from the AP's DT selector. Sample them before input is enabled in D0. */
+static HM_PEN_MODE HmReadPenMode(DEVICE_CONTEXT *D) {
+  UCHAR Value[4];
+  if (HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_ENABLE,Value,sizeof(Value))!=HmOk)
+    return HmPenModeUnverified;
+  if (!Value[3]) return HmPenModeTouchOnly;
+  if (Value[3]!=1 || HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_FORMAT,Value,sizeof(Value))!=HmOk ||
+      Value[2]!=1 || Value[3]!=HM_PEN_RATIO)
+    return HmPenModeUnverified;
+  return HmPenModeFormat2;
+}
+
+/* The finger status is returned separately from the pen status. Firmware
+ * with stylus disabled uses the short report. For an unverified format,
+ * read the existing full frame so touch can still use either checksum. */
 static HM_STATUS HmReadEvent(DEVICE_CONTEXT *D,HM_FRAME *Frame,HM_PEN *Pen,HM_STATUS *PenStatus) {
   UCHAR Raw[EVENT_BYTES]; ULONG I,Sum=0;
-  HM_STATUS S=HmBusRead(&D->HimaxIo,HM_EVENT_COMMAND,Raw,sizeof(Raw));
+  ULONG Length=D->PenMode==HmPenModeTouchOnly?HM_REPORT_BYTES:EVENT_BYTES;
+  HM_STATUS S=HmBusRead(&D->HimaxIo,HM_EVENT_COMMAND,Raw,Length);
   *PenStatus=HmIoError;
   if (S!=HmOk) return S;
-  S=HmDecodeEvent(Raw,EVENT_BYTES,HM_MAX_CONTACTS,HM_RAW_X_MAX,HM_RAW_Y_MAX,Frame,Pen,PenStatus);
+  if (Length==HM_REPORT_BYTES) {
+    *PenStatus=HmUnsupported;
+    return HmDecode(Raw,Length,HM_MAX_CONTACTS,HM_RAW_X_MAX,HM_RAW_Y_MAX,Frame);
+  }
+  S=HmDecodeEvent(Raw,Length,HM_MAX_CONTACTS,HM_RAW_X_MAX,HM_RAW_Y_MAX,Frame,Pen,PenStatus);
   if (S==HmOk) {
     for (I=0;I<HM_REPORT_BYTES;I++) Sum+=Raw[I];
     if (Sum&255U) InterlockedIncrement(&D->Diag.FramesWholeChecksum);
   }
   if (*PenStatus!=HmEmpty) RtlCopyMemory(D->Diag.LastTail,Raw+HM_REPORT_BYTES,HM_PEN_BYTES);
+  if (D->PenMode!=HmPenModeFormat2) *PenStatus=HmUnsupported;
   return S;
 }
 
@@ -816,6 +845,9 @@ static NTSTATUS HmD0EntryDone(DEVICE_CONTEXT *D,LONG Step,NTSTATUS StepStatus,NT
 
 static HM_STATUS HmEnterRecorded(DEVICE_CONTEXT *D,HM_ENTRY_REASON Reason) {
   HM_STATUS Status=HmEnter(&D->HimaxIo,Reason);
+  /* SenseOn can acknowledge writes even while the firmware stays idle. */
+  if (Status==HmOk && Reason==HmEntryInitialHandoff)
+    Status=HmEnter(&D->HimaxIo,HmEntryRetainedResume);
   InterlockedExchange(&D->Diag.LastEnterStatus,(LONG)Status);
   return Status;
 }
@@ -830,6 +862,7 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     return HmD0EntryDone(D,HM_D0_STEP_RESOURCES,STATUS_DEVICE_NOT_READY,STATUS_DEVICE_NOT_READY);
   if (HmIsActive(D))
     return HmD0EntryDone(D,HM_D0_STEP_ACTIVE,STATUS_INVALID_DEVICE_STATE,STATUS_INVALID_DEVICE_STATE);
+  D->PenMode=HmPenModeUnverified;
   if (!D->InitialEntryCompleted) {
     /* HMXR is sampled for every failed initial attempt; it is never reused as
      * evidence after a successful D0 entry. */
@@ -843,11 +876,9 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     if (!NT_SUCCESS(S)) return HmD0EntryDone(D,HM_D0_STEP_RESUME_READY,S,STATUS_DEVICE_NOT_READY);
     HimaxStatus=HmEnterRecorded(D,HmEntryRetainedResume);
     if (HimaxStatus!=HmOk) {
-      /* The board handoff is ready but the IC state does not match the
-       * retained expectations: another OS (Linux/Android) drove the touch
-       * IC. Run the full stock handoff bring-up instead of failing the
-       * device: it stops the running firmware and re-inits, bounded by the
-       * same failure reporting as a cold boot. */
+      /* Retry the stock no-reset SenseOn path. Its successful writes
+       * do not attest that the firmware resumed. Verify the running
+       * state again before enabling the snapshot or IRQ. */
       S=HmFirmwareReady(D);
       if (!NT_SUCCESS(S)) return HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY);
       HimaxStatus=HmEnterRecorded(D,HmEntryInitialHandoff);
@@ -857,6 +888,7 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     S=HimaxStatus==HmInvalid?STATUS_DEVICE_CONFIGURATION_ERROR:STATUS_DEVICE_NOT_READY;
     return HmD0EntryDone(D,HM_D0_STEP_ENTER,S,S);
   }
+  D->PenMode=HmReadPenMode(D);
   KeAcquireSpinLock(&D->FrameLock,&OldIrql);
   D->FrameHead=0; D->FrameCount=0;
   KeReleaseSpinLock(&D->FrameLock,OldIrql);

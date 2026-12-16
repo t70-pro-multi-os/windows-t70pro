@@ -207,11 +207,27 @@ def uses_modem_cooling(ssdt):
     return b'\x08_TZD\x12\x0c\x01\\._SB_MDM0' in ssdt
 
 
+def aml_device_hid(data, device, hid):
+    """Match a literal _HID on a named device in the selected ACPI table."""
+    return (device.encode('ascii') + b'\x08_HID\x0d' + hid.encode('ascii') + b'\0') in data
+
+
 def peripheral_features(table_id, data):
     """Identify peripheral contracts in the T70 ACPI tables."""
     found = set()
-    if table_id == 'T70SENS' and b'SNS0\x08_HID\x0dHANA67A0\0' in data:
+    if table_id == 'T70PWK' and aml_device_hid(data, 'PWK0', 'HANA67C9'):
+        found.add('pmic_wake')
+    if table_id == 'T70RTC' and aml_device_hid(data, 'RTC0', 'ACPI000E'):
+        if all(marker in data for marker in (b'RTMR', b'_STV', b'_CWS')):
+            found.add('rtc_timer')
+        elif b'\x08_GCP\x0a\x04' in data:
+            found.add('rtc_calendar')
+    if table_id == 'T70SENS' and aml_device_hid(data, 'SNS0', 'HANA67A0'):
         found.add('scp_sensors')
+        # This extended interrupt descriptor is SNS0._CRS in T70SENS:
+        # GSIV 502 with the wake bit. Do not classify matching IRQs elsewhere.
+        if b'\x89\x06\x00\x11\x01\xf6\x01\x00\x00' in data:
+            found.add('scp_sensor_wake')
     if table_id == 'DSDT' and b'HXT0\x08_HID\x0dHANA8313\0' in data:
         found.add('himax_pen')
     if table_id == 'DSDT' and b'I2C5\x08_HID\x0dHANA6789\0' in data:
@@ -369,6 +385,8 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
     if 'HANA67AE' in firmware_ids and providers.get('HANA67AE') != 'MtkBattery':
         die('boot_b assigns the charger to BAT0, so its corresponding battery driver is required')
     revisions = {}
+    if 'HANA67C9' in firmware_ids:
+        features = set(features) | {'pmic_wake'}
     if 'HANA67AE' in firmware_ids:
         revisions.update(MtkBattery=(0, 1, 5, 4), MtkUsb=(0, 3, 11, 4), MtkGpio=(0, 1, 7, 2))
         # BAT0 0.1.6.3 expires the port offer across owner-only D0 cycles.
@@ -473,8 +491,13 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
     # A device can retain its ID while the expected report format, child
     # endpoints or cooling callbacks change. Check the boot image in hand.
     peripheral_packages = []
+    # Wake-capable SNS0 requires the SensorsCx wake callbacks. Timer-capable
+    # RTC AML also requires the PMIC client's TAD wake-attribution command.
+    sensor_version = (0, 2, 4, 4) if 'scp_sensor_wake' in features else (0, 2, 4, 2)
+    pmic_wake_version = (0, 1, 0, 2) if 'rtc_timer' in features else (0, 1, 0, 0)
     for feature, device, name, minimum, binary in (
-        ('scp_sensors', 'HANA67A0', 'MtkSensors', (0, 2, 4, 2), 'MtkSensors.dll'),
+        ('pmic_wake', 'HANA67C9', 'MtkPmicWake', pmic_wake_version, 'MtkPmicWake.sys'),
+        ('scp_sensors', 'HANA67A0', 'MtkSensors', sensor_version, 'MtkSensors.dll'),
         ('himax_pen', 'HANA8313', 'HimaxTouch', (0, 1, 12, 1), 'HimaxTouch.sys'),
         ('physical_buttons', 'HANA6790', 'MtkButtons', (0, 1, 5, 0), 'MtkButtons.sys'),
         ('display_i2c5', 'HANA6789', 'MtkI2c', (0, 1, 4, 4), 'MtkI2c.sys'),

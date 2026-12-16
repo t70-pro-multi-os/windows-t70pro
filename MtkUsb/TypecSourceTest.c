@@ -30,6 +30,7 @@ typedef struct {
   uint8_t Pin48, Pin86, Mode48, Mode86;
   uint8_t VbusOn, BoostFault;
   unsigned Partner;
+  int SourcePowerReady;
   uint32_t NowMs, VbusOffAt, DischargeMs;
   unsigned FailTcpc, FailCharger, FailPin, FailPins;
   unsigned FailRx, WrongRx;
@@ -586,11 +587,17 @@ OwnerSet(void *Context, int Enable)
   return 0;
 }
 
+static int
+IoSourcePowerReady(void *Context)
+{
+  return Context == &Board && Board.SourcePowerReady;
+}
+
 static void
 Setup(void)
 {
   USB_TC_IO Io = {&Board, IoReadTcpc, IoWriteTcpc, IoReadCharger, IoWriteCharger,
-                  IoReadPins, IoWritePin, IoDelay, IoMark, 0, 0};
+                  IoReadPins, IoWritePin, IoDelay, IoMark, 0, 0, IoSourcePowerReady};
 
   if (PdIo) {
     Io.WriteTcpcBlock = IoWriteTcpcBlock;
@@ -982,7 +989,7 @@ TestFaults(void)
   /* Bad wiring is refused up front. */
   {
     USB_TC_IO Io = {&Board, IoReadTcpc, IoWriteTcpc, IoReadCharger, IoWriteCharger,
-                    IoReadPins, 0, IoDelay, 0, 0, 0};
+                    IoReadPins, 0, IoDelay, 0, 0, 0, 0};
     CHECK(UsbTcInitialize(&Tc, &Io) != 0);
     CHECK(UsbTcInitialize(&Tc, 0) != 0);
   }
@@ -1821,6 +1828,57 @@ TestPdSink(void)
 }
 
 static void
+TestEarlyPdSink(void)
+{
+  MTK_CHARGER_INPUT Input;
+  unsigned Accepts, RoleWrites, Requests;
+
+  PdIo = 1;
+  Setup();
+  Board.Partner = PartnerSink1;
+  CHECK(UsbTcTryEarlySink(&Tc) == USB_TC_IDLE_PROBE_MS);
+  CHECK(!Tc.Probes && !Tc.PdOn && !Board.TcpcWrites && !Board.ChargerWrites);
+
+  Board.Partner = PartnerCharger1;
+  Board.PdRev = 2U;
+  Board.ChargerRp = 3U;
+  Owner.Sample.Gpio86 = 6U; /* low sampled pad with the boost latch high */
+  CHECK(UsbTcTryEarlySink(&Tc) == USB_TC_IDLE_PROBE_MS && !Board.TcpcWrites);
+  Owner.Sample.Gpio86 = 2U;
+  Owner.Sink.MaxVoltageMv = 9000U;
+  Owner.Sink.MaxCurrentMa = 2000U;
+  Owner.Sink.MaxPowerMw = 18000U;
+  Owner.Sink.Features = MTK_CHARGER_SINK_POLICY_SUSPEND;
+  RoleWrites = Board.CcRoleWrites;
+  CHECK(UsbTcTryEarlySink(&Tc) == 0 && Tc.State == UsbTcSinking && Tc.EarlySink);
+  CHECK(Tc.PdOn && !Tc.Pd.Caps && Tc.Husb.Sink);
+  Run(1500U);
+  UsbTcInput(&Tc, &Input);
+  CHECK(Tc.Pd.Contract.Valid && Input.Kind == MtkChargerInputPdFixed &&
+        Input.VoltageMv == 9000U && Input.CurrentMa == 2000U);
+
+  Accepts = Board.PdAccepts;
+  PdQueue(1U, 0U, 9U, 0U, 0); /* DR_Swap */
+  Run(50U);
+  PdQueue(1U, 0U, 10U, 0U, 0); /* PR_Swap */
+  Run(50U);
+  PdQueue(1U, 0U, 11U, 0U, 0); /* VCONN_Swap */
+  Run(50U);
+  CHECK(Board.PdAccepts == Accepts && Tc.Pd.Contract.Valid && !Tc.Pd.Caps);
+  CHECK(Tc.Pd.DataRole == USB_PD_ROLE_UFP && Tc.Pd.PowerRole == USB_PD_ROLE_SINK);
+  CHECK(!Board.VconnOns && !Board.PinWrites && !Board.ChargerWrites &&
+        Board.CcRoleWrites == RoleWrites && Owner.Sample.State == MtkChargerVbusOff);
+
+  Requests = Board.PdRequests;
+  Board.SourcePowerReady = 1;
+  Run(USB_TC_SOURCE_CHECK_MS + 100U);
+  CHECK(!Tc.EarlySink && (Tc.Pd.Caps & USB_PD_CAN_DR_TO_DFP));
+  CHECK(Board.PdRequests == Requests && Tc.Pd.Contract.Valid && Vbus());
+  CHECK(UsbTcStop(&Tc, 3000U) == 0 && SinkPresentation() && Vbus());
+  PdIo = 0;
+}
+
+static void
 TestPdSinkSwaps(void)
 {
   PdIo = 1;
@@ -1902,9 +1960,10 @@ main(void)
   TestOwnedAccessories();
   TestPd();
   TestPdSink();
+  TestEarlyPdSink();
   TestPdSinkSwaps();
   printf("USB-C source host test: %u checks passed (hot-plug, inherited source, "
          "charger, boost overload, bus faults, TCPC start-up, VCONN partners, "
-         "late Rd, RX retry, audio and debug accessories, USB PD as source and sink)\n", Checks);
+         "late Rd, RX retry, audio and debug accessories, early PD sink, USB PD as source and sink)\n", Checks);
   return 0;
 }

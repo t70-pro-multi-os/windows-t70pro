@@ -516,6 +516,7 @@ if args.test_name=='MtkDisplay':
               'actual D1-D3 display gating and D0 POST/ACPI revalidation, map failure quarantine, child/crash-display/POST release callbacks',
               'WDDM brightness interfaces 1 and 2, DISP PWM ownership and live ACPI clock qualification',
               'smooth percentage PWM transitions, power and newer request cancellation, and outstanding interface references through removal',
+              'PWM off during source hide or D3; deferred brightness, failed clock revalidation and restore on visible D0 or POST handback',
               'Windows SEH exception dispatch is not emulated; only nonexception cleanup paths run']
 elif args.test_name=='MtkUfsPower':
     coverage=['actual WDM power filter and fixed GUID PRM client callbacks under mocks',
@@ -615,6 +616,7 @@ elif args.test_name=='MtkBattery':
 elif args.test_name=='MtkUsbCharger':
     coverage=['BAT0 passive cooling callback, 50/0/100 percent, retained stop through resume',
               'BAT0-only power cycle, stale offer rejection and one fresh unchanged PD report',
+              '9 V sink contract before GPIO output readiness without boost, followed by role policy promotion without renegotiation',
               'lost BAT0 snapshot, rapid reattach and 5 V input with a stale high-voltage PD contract',
               'VSYS ignored after owner resume and on immediate thermal recheck, accepted on a later tick',
               'TCPC-only USB0 with late or missing charger, rejected interface version and provider removal',
@@ -720,7 +722,8 @@ elif args.test_name=='MtkFm':
 elif args.test_name=='HimaxTouch':
     coverage=['actual HmInterruptIsr combined SPB command/read and 50 ms timeout shape',
               'actual HmPrepare through ResourceHub v2 exact controller/address/speed/general flags and all cleanup failures',
-              'actual HmD0Entry HMXR startup gate, fresh HMRD echo and live firmware-state read for retained resume',
+              'actual HmD0Entry HMXR startup gate, fresh HMRD echo and running-state verification after SenseOn',
+              'live HX83132 stylus mode and ratio, short touch-only frames, pen report and leave on resume',
               'actual HmReadWork VHF ready-token race and failed-submit recovery',
               'actual three-error all-up and interrupt-disable path',
               'actual queue-overflow all-up resynchronization',

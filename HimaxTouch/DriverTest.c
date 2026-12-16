@@ -41,8 +41,9 @@ static unsigned SyncReady, PacketValid, PacketX, PacketY, PacketPressure, AcpiRe
 static unsigned SelectedAddress, EventReads, SenseOnWrites, SystemResetWrites;
 static ULONG AcpiResumeFlags, AcpiResumeCalls, LastAcpiSequence;
 static BOOLEAN AcpiResumeEchoValid,AcpiWideInteger;
-static BOOLEAN ChipIdValid,InterfaceValid;
-static UCHAR FirmwareState;
+static BOOLEAN ChipIdValid,InterfaceValid,SenseOnRecovers;
+static UCHAR FirmwareState,FirmwareStylus,FirmwarePenFormat,FirmwarePenRatio;
+static ULONG PenRegisterFailure,PenRegisterReads,LastEventLength;
 static unsigned TargetCloses,TargetDeletes,InterruptCreates;
 static NTSTATUS TargetCreateStatus,TargetOpenStatus,InterruptCreateStatus;
 static CM_PARTIAL_RESOURCE_DESCRIPTOR RawResources[2],TranslatedResources[2];
@@ -302,11 +303,16 @@ static NTSTATUS SendIoctl(PWDF_DRIVER_GLOBALS Globals,WDFIOTARGET Target,
     }
     if (!Bytes || Length<1) return STATUS_INVALID_PARAMETER;
     if (Bytes[0]==HM_EVENT_COMMAND) {
-      CHECK(Length==1&&Read&&Read->Buffer.Simple.BufferCb==EVENT_BYTES);
-      if (!Read || Read->Buffer.Simple.BufferCb!=EVENT_BYTES) return STATUS_INVALID_PARAMETER;
+      UCHAR Packet[EVENT_BYTES];
+      CHECK(Length==1&&Read&&(Read->Buffer.Simple.BufferCb==EVENT_BYTES||
+                             Read->Buffer.Simple.BufferCb==HM_REPORT_BYTES));
+      if (!Read || (Read->Buffer.Simple.BufferCb!=EVENT_BYTES &&
+                    Read->Buffer.Simple.BufferCb!=HM_REPORT_BYTES)) return STATUS_INVALID_PARAMETER;
       EventReads++;
+      LastEventLength=Read->Buffer.Simple.BufferCb;
       if (!NT_SUCCESS(EventSpbStatus)) { SequenceCalls++; return EventSpbStatus; }
-      MakePacket((UCHAR *)Read->Buffer.Simple.Buffer);
+      MakePacket(Packet);
+      memcpy(Read->Buffer.Simple.Buffer,Packet,LastEventLength);
     } else if (Bytes[0]==0x13 || Bytes[0]==0x0d) {
       UCHAR Value=Bytes[0]==0x13?0x31:0x10;
       if (Read) {
@@ -328,12 +334,25 @@ static NTSTATUS SendIoctl(PWDF_DRIVER_GLOBALS Globals,WDFIOTARGET Target,
     else if (Bytes[0]==0x08) {
       CHECK(Length==1&&Read&&Read->Buffer.Simple.BufferCb==4);
       if (!Read || Read->Buffer.Simple.BufferCb!=4) return STATUS_INVALID_PARAMETER;
-      CHECK(SelectedAddress==0x900000a8 || SelectedAddress==0x900000d0);
-      ((UCHAR *)Read->Buffer.Simple.Buffer)[0]=SelectedAddress==0x900000a8?FirmwareState:0x55;
-      ((UCHAR *)Read->Buffer.Simple.Buffer)[1]=(UCHAR)(ChipIdValid?0x2c:0x2d);
-      ((UCHAR *)Read->Buffer.Simple.Buffer)[2]=0x13;
-      ((UCHAR *)Read->Buffer.Simple.Buffer)[3]=0x83;
-    } else if (Bytes[0]==0x31) { CHECK(Length==2&&Bytes[1]==0&&!Read); SenseOnWrites++; }
+      UCHAR *Value=(UCHAR *)Read->Buffer.Simple.Buffer;
+      if (SelectedAddress==0x1000059cU || SelectedAddress==0x100005fcU) {
+        PenRegisterReads++;
+        if (SelectedAddress==PenRegisterFailure) { SequenceCalls++; return STATUS_IO_DEVICE_ERROR; }
+        memset(Value,0,4);
+        if (SelectedAddress==0x1000059cU) Value[3]=FirmwareStylus;
+        else { Value[2]=FirmwarePenFormat; Value[3]=FirmwarePenRatio; }
+      } else {
+        CHECK(SelectedAddress==0x900000a8 || SelectedAddress==0x900000d0);
+        Value[0]=SelectedAddress==0x900000a8?FirmwareState:0x55;
+        Value[1]=(UCHAR)(ChipIdValid?0x2c:0x2d);
+        Value[2]=0x13;
+        Value[3]=0x83;
+      }
+    } else if (Bytes[0]==0x31) {
+      CHECK(Length==2&&Bytes[1]==0&&!Read);
+      SenseOnWrites++;
+      if (SenseOnRecovers) FirmwareState=5;
+    }
     else CHECK(0);
     ExpectedBytes=Length+(Read?Read->Buffer.Simple.BufferCb:0);
     SequenceCalls++;
@@ -373,8 +392,7 @@ static NTSTATUS SendIoctl(PWDF_DRIVER_GLOBALS Globals,WDFIOTARGET Target,
       CHECK(In->Signature==ACPI_EVAL_INPUT_BUFFER_SIGNATURE);
       CHECK(In->MethodName[0]=='H'&&In->MethodName[1]=='M'&&In->MethodName[2]=='X'&&In->MethodName[3]=='R');
       Out->Argument[0].Argument=AcpiReady?1:0;
-      /* HMXR gates board power: a successful evaluate revives the IC. */
-      if (AcpiReady) FirmwareState=5;
+      /* HMXR is a read-only board readiness query; it does not start firmware. */
     }
     ExpectedLength=Output->u.BufferType.Length;
     if (BytesReturned) *BytesReturned=ExpectedLength;
@@ -428,6 +446,7 @@ static void Init(void) {
   D.Device=(WDFDEVICE)1; D.Spb=(WDFIOTARGET)4;
   D.Interrupt=(WDFINTERRUPT)2; D.Work=(WDFWORKITEM)3; D.Vhf=(VHFHANDLE)5;
   D.Address=0x48; D.Speed=400000; D.Active=1; D.ReadyValidated=1;
+  D.PenMode=HmPenModeFormat2;
   D.HimaxIo.Context=&D; D.HimaxIo.Transfer=HmSpbTransfer; D.HimaxIo.Delay=HmTransportDelay;
   KeInitializeSpinLock(&D.FrameLock);
   IoctlCalls=SequenceCalls=DisableCalls=ZeroByteWriteFailures=0;
@@ -436,6 +455,8 @@ static void Init(void) {
   SelectedAddress=0; EventReads=SenseOnWrites=SystemResetWrites=0; ChipIdValid=TRUE;
   PacketValid=1; PacketX=321; PacketY=456; PacketPressure=55;
   AcpiReady=1; AcpiResumeFlags=HM_RESUME_BOARD_READY; AcpiResumeCalls=0; FirmwareState=5;
+  FirmwareStylus=1; FirmwarePenFormat=1; FirmwarePenRatio=10; SenseOnRecovers=FALSE;
+  PenRegisterFailure=PenRegisterReads=LastEventLength=0;
   AcpiWideInteger=FALSE;
   LastAcpiSequence=0; AcpiResumeEchoValid=TRUE; SubmitStatus=STATUS_SUCCESS;
   EventSpbStatus=STATUS_SUCCESS; TestInterruptTime=12345000ULL;
@@ -453,6 +474,64 @@ static void SetActiveState(unsigned X,unsigned Y) {
 static void QueuePending(unsigned X,unsigned Y) {
   D.PendingFrame=OneContact(X,Y,55); D.HasPendingFrame=1;
   D.VhfReady=1; D.WorkQueued=1;
+}
+
+static void TestFirmwarePenMode(void) {
+  Init(); D.Active=0; D.ReadyValidated=0; FirmwareState=0x0c;
+  CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_DEVICE_NOT_READY);
+  CHECK(!D.Active&&!D.ReadyValidated&&!D.InitialEntryCompleted);
+  CHECK(SenseOnWrites==1&&!EventReads&&!PenRegisterReads&&!SystemResetWrites);
+  CHECK(LastDiag.LastEnterStatus==HmStateError);
+  SenseOnRecovers=TRUE;
+  CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(D.ReadyValidated&&EventReads==1&&PenRegisterReads==2&&D.PenMode==HmPenModeFormat2);
+
+  /* A valid tail under the wrong live mode must not become a pen report.
+   * The unknown-format cases exercise a touch report with only the full
+   * event checksum. A known disabled firmware uses the short report. */
+  for (unsigned Mode=0;Mode<6;Mode++) {
+    Init(); D.Active=0; D.ReadyValidated=0;
+    if (Mode==1) FirmwareStylus=0;
+    if (Mode==2) FirmwarePenFormat=0;
+    if (Mode==3) FirmwarePenRatio=5;
+    if (Mode==4) PenRegisterFailure=0x1000059cU;
+    if (Mode==5) PenRegisterFailure=0x100005fcU;
+    SetPenTail(1000,2000,333,2,-5,6,52,0,Mode==1?1:2);
+    CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(D.Active&&D.ReadyValidated&&D.FrameCount==1&&D.PenCount==(Mode==0?1:0));
+    CHECK(D.PenMode==(Mode==0?HmPenModeFormat2:Mode==1?HmPenModeTouchOnly:HmPenModeUnverified));
+    CHECK(LastEventLength==(Mode==1?HM_REPORT_BYTES:EVENT_BYTES));
+    CHECK(PenRegisterReads==(Mode==1?1:Mode==4?3:Mode==5?4:2));
+    CHECK(!SystemResetWrites && D.Diag.PenPresent==(Mode==0?1:0));
+    HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+    CHECK(AcceptedReports==1&&SubmitIds[0]==1&&Reports[0].Contacts[0].X==PacketX);
+    HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+    CHECK(AcceptedReports==(Mode==0?2:1));
+    if (Mode==0)
+      CHECK(SubmitIds[1]==HM_PEN_REPORT_ID&&PenReports[1].Flags==
+            (HM_PEN_IN_RANGE|HM_PEN_TIP|HM_PEN_BARREL|HM_PEN_BARREL2));
+    CHECK(HmInterruptEnable((WDFINTERRUPT)2,(WDFDEVICE)1)==STATUS_SUCCESS);
+    CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
+    CHECK(LastEventLength==(Mode==1?HM_REPORT_BYTES:EVENT_BYTES)&&D.FrameCount==2);
+    CHECK(D.PenCount==(Mode==0?2:0));
+  }
+
+  /* Recheck after D0 exit. A previously reported pen must leave range even
+   * if resumed firmware no longer supplies the supported pen format. */
+  Init(); D.Active=0; D.ReadyValidated=0;
+  SetPenTail(1000,2000,333,2,-5,0,52,0,2);
+  CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+  HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+  CHECK(D.PenState.InRange&&AcceptedReports==2);
+  CHECK(HmD0Exit((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS&&D.PenLeavePending);
+  FirmwarePenRatio=5;
+  CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(D.PenMode==HmPenModeUnverified&&D.PenLeavePending&&!D.PenCount&&PenRegisterReads==4);
+  HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+  if (SubmitIds[2]!=HM_PEN_REPORT_ID) { HmVhfReady(&D); HmReadWork((WDFWORKITEM)3); }
+  unsigned Leave=SubmitIds[2]==HM_PEN_REPORT_ID?2:3;
+  CHECK(SubmitIds[Leave]==HM_PEN_REPORT_ID&&!PenReports[Leave].Flags&&!D.PenState.InRange);
 }
 
 static NTSTATUS FrameworkRelease(void) {
@@ -492,6 +571,7 @@ int TestMain(void) {
     A->Type=ACPI_METHOD_ARGUMENT_BUFFER;A->DataLength=sizeof(Small);CHECK(!HmFirmwareInteger32(A,&Parsed));
   }
   TestResources();
+  TestFirmwarePenMode();
 
   /* A successful SPB status with zero bytes is an incomplete write and retries. */
   Init();
@@ -584,8 +664,9 @@ int TestMain(void) {
   CHECK(LastDiag.LastEnterStatus==0xffffffffUL && LastDiag.IsrCalls==0 && LastDiag.ReportsSubmitted==0);
   AcpiReady=1; AcpiWideInteger=TRUE;
   CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
-  CHECK(D.Active==1 && D.InitialEntryCompleted && IoctlCalls==17);
-  CHECK(SequenceCalls==15&&EventReads==1&&SenseOnWrites==1&&SystemResetWrites==0&&DelayCalls==1);
+  CHECK(D.Active==1 && D.InitialEntryCompleted && IoctlCalls==37);
+  CHECK(SequenceCalls==35&&EventReads==1&&SenseOnWrites==1&&SystemResetWrites==0&&DelayCalls==1);
+  CHECK(D.PenMode==HmPenModeFormat2&&PenRegisterReads==2&&LastEventLength==EVENT_BYTES);
   CHECK(DiagWrites==2 && LastDiag.Writes==2 && LastDiag.D0Entries==2 && LastDiag.D0Step==HM_D0_STEP_DONE);
   CHECK(LastDiag.D0StepStatus==STATUS_SUCCESS && LastDiag.LastEnterStatus==HmOk && LastDiag.D0SnapshotFrames==1);
   CHECK(LastDiag.InterruptFaulted==0 && LastDiag.InterruptDisabled==0);
@@ -618,7 +699,7 @@ int TestMain(void) {
   CHECK(LastDiag.BusFailures==0 && SequenceCalls==0);
   Init(); D.Active=0; D.ReadyValidated=0; InterfaceValid=FALSE;
   CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
-  CHECK(D.Active&&D.ReadyValidated&&D.InitialEntryCompleted&&SequenceCalls==51&&SenseOnWrites==1&&SystemResetWrites==0&&DelayCalls==11);
+  CHECK(D.Active&&D.ReadyValidated&&D.InitialEntryCompleted&&SequenceCalls==71&&SenseOnWrites==1&&SystemResetWrites==0&&DelayCalls==11);
 
   /* Board evidence gates SPB access. The live firmware state gates input. */
   Init(); D.Active=0; D.ReadyValidated=0;
@@ -635,21 +716,26 @@ int TestMain(void) {
     CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_DEVICE_NOT_READY);
     CHECK(AcpiResumeCalls==2&&D.D0Sequence==2&&SequenceCalls==BeforeSpb&&IoctlCalls==BeforeIoctl+2);
     AcpiResumeEchoValid=TRUE; FirmwareState=0x0c;
-    /* The fallback re-runs the stock handoff when another OS left the IC in a
-     * different state: the retained verify (5 chip-id + 5 state transfers)
-     * fails, then the stock handoff (5 chip-id + 5 interface + 3 clear +
-     * 1 sense) re-inits and a frame snapshot is taken. The flash is never
-     * written by the driver. */
-    CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS&&D.Active);
-    CHECK(AcpiResumeCalls==3&&SequenceCalls==BeforeSpb+25&&D.ReadyValidated);
-    CHECK(LastDiag.D0Step==HM_D0_STEP_DONE && LastDiag.LastEnterStatus==HmOk && LastDiag.D0Entries==4);
-    FirmwareState=0x05; AcpiWideInteger=TRUE; PacketX=789;
+    /* SenseOn runs when the retained state fails. Its writes can succeed
+     * while the firmware stays idle. Do not probe the pen or read events
+     * until the second retained-state check succeeds. */
+    unsigned BeforeEvents=EventReads,BeforePenReads=PenRegisterReads;
+    CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_DEVICE_NOT_READY);
+    CHECK(AcpiResumeCalls==3&&SequenceCalls==BeforeSpb+34&&!D.Active&&!D.ReadyValidated);
+    CHECK(EventReads==BeforeEvents&&PenRegisterReads==BeforePenReads&&D.PenMode==HmPenModeUnverified);
+    CHECK(LastDiag.D0Step==HM_D0_STEP_ENTER && LastDiag.LastEnterStatus==HmStateError && LastDiag.D0Entries==4);
+    SenseOnRecovers=TRUE;
+    CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS&&D.Active&&D.ReadyValidated);
+    CHECK(AcpiResumeCalls==4&&SequenceCalls==BeforeSpb+79&&PenRegisterReads==BeforePenReads+2);
+    CHECK(EventReads==BeforeEvents+1&&D.PenMode==HmPenModeFormat2);
+    CHECK(LastDiag.D0Step==HM_D0_STEP_DONE && LastDiag.LastEnterStatus==HmOk && LastDiag.D0Entries==5);
+    AcpiWideInteger=TRUE; PacketX=789;
     CHECK(HmD0Exit((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
     CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
-    CHECK(AcpiResumeCalls==4&&D.D0Sequence==4&&LastAcpiSequence==4);
+    CHECK(AcpiResumeCalls==5&&D.D0Sequence==5&&LastAcpiSequence==5);
     AcpiWideInteger=FALSE;
-    CHECK(SequenceCalls==BeforeSpb+36&&IoctlCalls==BeforeIoctl+41);
-    CHECK(SenseOnWrites==BeforeSense+1&&DelayCalls==BeforeDelay+1&&SystemResetWrites==0);
+    CHECK(SequenceCalls==BeforeSpb+100&&IoctlCalls==BeforeIoctl+107);
+    CHECK(SenseOnWrites==BeforeSense+2&&DelayCalls==BeforeDelay+2&&SystemResetWrites==0);
     CHECK(D.Active&&D.ReadyValidated&&D.InitialEntryCompleted);
     HmVhfReady(&D);
     HmReadWork((WDFWORKITEM)3);

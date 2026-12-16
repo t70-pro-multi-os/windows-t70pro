@@ -3832,10 +3832,10 @@ static NTSTATUS UsbRolePortExpose(USB_CONTROLLER *D) {
 static ULONG UsbTcPortStep(USB_CONTROLLER *D) {
   USB_TC *Tc=&D->Tc;
   D->TcPinBlocked=FALSE;
-  // Wait before adopting firmware power or changing the TCPC presentation.
-  // Use the idle cadence, outside the host worker and the fast CC polls.
+  // Adopting or probing a source requires the GPIO output provider.
+  // BAT0 can take a verified external source as a sink while it starts.
   if(Tc->State==UsbTcInit || Tc->State==UsbTcIdle) {
-    if(!UsbTcOutputReady()) return USB_TC_IDLE_PROBE_MS;
+    if(!UsbTcOutputReady()) return UsbTcTryEarlySink(Tc);
     if(Tc->Stopping) UsbTcStart(Tc);
   } else if(Tc->State==UsbTcSourcing && !UsbTcOutputReady()) {
     // Step the normal release asynchronously. Only D0 exit may wait for it.
@@ -4076,12 +4076,17 @@ static void UsbTcClose(USB_CONTROLLER *D) {
   ULONG Index;
   for(Index=0;Index<USB_TC_TARGETS;Index++) UsbCloseTarget(&D->TcTargets[Index]);
 }
+static int UsbTcSourcePowerReady(void *Context) {
+  UNREFERENCED_PARAMETER(Context);
+  return UsbTcOutputReady();
+}
 static NTSTATUS UsbTcBind(USB_CONTROLLER *D, BOOLEAN ChargerOwned) {
   USB_TC_IO Io;
   Io.Context=D;Io.ReadTcpc=UsbTcReadTcpc;Io.WriteTcpc=UsbTcWriteTcpc;
   Io.ReadCharger=UsbTcReadCharger;Io.WriteCharger=UsbTcWriteCharger;
   Io.ReadPins=UsbTcReadPins;Io.WritePin=UsbTcWritePin;Io.DelayMs=UsbTcDelay;Io.Mark=UsbTcMark;
   Io.WriteTcpcBlock=ChargerOwned?UsbTcWriteTcpcBlock:NULL;Io.NowMs=UsbTcNowMs;
+  Io.SourcePowerReady=UsbTcSourcePowerReady;
   D->TcDiagState=MAXULONG;
   D->TcRxStatus=STATUS_SUCCESS;
   return UsbTcInitialize(&D->Tc,&Io)==0?STATUS_SUCCESS:STATUS_DEVICE_CONFIGURATION_ERROR;

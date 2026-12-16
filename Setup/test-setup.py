@@ -280,7 +280,7 @@ with tempfile.TemporaryDirectory() as tmp:
              f'%P%=Models,NTarm64.10.0...26100\r\n[Models.NTarm64.10.0...26100]\r\n{models}').encode('utf-16'))
     for n, ids in (('MtkGpio', ['ACPI\\HANA6781']), ('MtkI2c', ['ACPI\\HANA6782']),
                    ('MtkUfs', ['ACPI\\HANA678B']), ('MtkSd', ['ACPI\\HANA678C']),
-                   ('MtkUsb', ['ACPI\\HANA67AC']), ('HimaxTouch', ['ACPI\\HANA67A0'])):
+                   ('MtkUsb', ['ACPI\\HANA67AC']), ('HimaxTouch', ['ACPI\\HANA67A1'])):  # Synthetic HID distinct from SNS0 HANA67A0.
         pkg(n, ids)
     pkg('MtkUfsPower', ['ACPI\\hana678b'], extension=True)
     pkg('MtkAudio', ['ACPI\\HANA67AD'])                    # new Windows only
@@ -345,13 +345,107 @@ with tempfile.TemporaryDirectory() as tmp:
         except SystemExit as error:
             assert diagnostic in str(error), error
     battery_inf.write_text(battery_inf_text, encoding='utf-16')
+    pkg('MtkSensors', [r'ACPI\HANA67A0'])
+    packages['MtkSensors'] = 'MtkSensors.inf'
+    sensor_inf = src / 'MtkSensors' / packages['MtkSensors']
+    sensor_inf.write_text(sensor_inf.read_text(encoding='utf-16').replace('00.2.03.0', '0.2.4.2'),
+                          encoding='utf-16')
+    sensor_dll = bytearray(70)
+    sensor_dll[:2] = b'MZ'
+    struct.pack_into('<I', sensor_dll, 0x3c, 64)
+    sensor_dll[64:] = b'PE\0\0\x64\xaa'
+    (src / 'MtkSensors' / 'MtkSensors.dll').write_bytes(sensor_dll)
+    pkg('MtkPmicWake', [r'ACPI\HANA67C9'])
+    packages['MtkPmicWake'] = 'MtkPmicWake.inf'
+    wake_inf = src / 'MtkPmicWake' / packages['MtkPmicWake']
+    wake_inf.write_text(wake_inf.read_text(encoding='utf-16').replace('00.2.03.0', '0.1.0.0'),
+                        encoding='utf-16')
+    wake_sys = src / 'MtkPmicWake' / 'MtkPmicWake.sys'
+    wake_sys.write_bytes(sensor_dll)
     paired_ids = {value[5:] for name, inf in packages.items()
                   for value in make_kit.hardware_ids(src / name / inf)}
+
     battery_contract = {'MtkBattery': '0.1.5.4', 'MtkUsb': '0.3.11.4', 'MtkGpio': '0.1.7.2'}
     for name, version in battery_contract.items():
         inf = src / name / packages[name]
         inf.write_text(inf.read_text(encoding='utf-16').replace('00.2.03.0', version), encoding='utf-16')
     make_kit.paired_driver_report(src, packages, paired_ids)
+
+    # AML markers identify the devices and resources in their own tables.
+    rtc_hid = b'RTC0\x08_HID\x0dACPI000E\0'
+    calendar_aml = rtc_hid + b'\x08_GCP\x0a\x04'
+    timer_aml = rtc_hid + b'RTMR_STV_CWS'
+    calendar_features = make_kit.peripheral_features('T70RTC', calendar_aml)
+    timer_features = make_kit.peripheral_features('T70RTC', timer_aml)
+    assert calendar_features == {'rtc_calendar'}
+    assert timer_features == {'rtc_timer'}
+    assert make_kit.peripheral_features('DSDT', timer_aml) == set()
+    pmic_aml = b'PWK0\x08_HID\x0dHANA67C9\0'
+    pmic_features = make_kit.peripheral_features('T70PWK', pmic_aml)
+    assert pmic_features == {'pmic_wake'}
+    assert make_kit.peripheral_features('DSDT', pmic_aml) == set()
+    sensor_hid = b'SNS0\x08_HID\x0dHANA67A0\0'
+    legacy_irq = bytes.fromhex('89 06 00 01 01 f6 01 00 00')
+    wake_irq = bytes.fromhex('89 06 00 11 01 f6 01 00 00')
+    legacy_sensor_features = make_kit.peripheral_features('T70SENS', sensor_hid + legacy_irq)
+    wake_sensor_features = make_kit.peripheral_features('T70SENS', sensor_hid + wake_irq)
+    assert legacy_sensor_features == {'scp_sensors'}
+    assert wake_sensor_features == {'scp_sensors', 'scp_sensor_wake'}
+    assert make_kit.peripheral_features('DSDT', sensor_hid + wake_irq) == set()
+    assert make_kit.peripheral_features('T70SENS', b'OTHER' + wake_irq) == set()
+
+    calendar_features |= pmic_features
+    timer_features |= pmic_features
+    report = make_kit.paired_driver_report(src, packages, paired_ids,
+                                           features=calendar_features | legacy_sensor_features)
+    assert {'MtkPmicWake', 'MtkSensors'} <= set(report['windows_target_peripherals'])
+    assert 'MtkPmicWake' not in make_kit.winpe_packages(src, packages)
+    without_pmic = {name: inf for name, inf in packages.items() if name != 'MtkPmicWake'}
+    try:
+        make_kit.paired_driver_report(src, without_pmic, paired_ids,
+                                      features=calendar_features | legacy_sensor_features)
+        raise AssertionError('accepted PWK0 HANA67C9 without MtkPmicWake')
+    except SystemExit as error:
+        assert 'pmic_wake requires MtkPmicWake for HANA67C9' in str(error), error
+    wake_sys.unlink()
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids, features=calendar_features)
+        raise AssertionError('accepted an INF without the PMIC wake driver')
+    except SystemExit as error:
+        assert 'MtkPmicWake is missing MtkPmicWake.sys' in str(error), error
+    wake_sys.write_bytes(sensor_dll)
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids,
+                                      features=timer_features | legacy_sensor_features)
+        raise AssertionError('accepted an old MtkPmicWake for timer-capable RTC AML')
+    except SystemExit as error:
+        assert 'requires MtkPmicWake 0.1.0.2' in str(error), error
+    wake_inf_text = wake_inf.read_text(encoding='utf-16')
+    wake_inf.write_text(wake_inf_text.replace('0.1.0.0', '0.1.0.2'), encoding='utf-16')
+    make_kit.paired_driver_report(src, packages, paired_ids,
+                                  features=timer_features | legacy_sensor_features)
+
+    sensor_inf_text = sensor_inf.read_text(encoding='utf-16')
+    sensor_inf.write_text(sensor_inf_text.replace('0.2.4.2', '0.2.4.1'), encoding='utf-16')
+    try:
+        make_kit.paired_driver_report(src, packages, paired_ids,
+                                      features=calendar_features | legacy_sensor_features)
+        raise AssertionError('accepted MtkSensors below the existing non-wake floor')
+    except SystemExit as error:
+        assert 'requires MtkSensors 0.2.4.2' in str(error), error
+    sensor_inf.write_text(sensor_inf_text, encoding='utf-16')
+    for version in ('0.2.4.2', '0.2.4.3'):
+        sensor_inf.write_text(sensor_inf_text.replace('0.2.4.2', version), encoding='utf-16')
+        try:
+            make_kit.paired_driver_report(src, packages, paired_ids,
+                                          features=timer_features | wake_sensor_features)
+            raise AssertionError(f'accepted wake-capable SNS0 with MtkSensors {version}')
+        except SystemExit as error:
+            assert 'requires MtkSensors 0.2.4.4' in str(error), error
+    sensor_inf.write_text(sensor_inf_text.replace('0.2.4.2', '0.2.4.4'), encoding='utf-16')
+    make_kit.paired_driver_report(src, packages, paired_ids,
+                                  features=timer_features | wake_sensor_features)
+
     # The old image remains compatible with the original BAT0 package.
     assert not make_kit.uses_charger_cooling(b'\x08_TZD\x12\x0c\x01\\._SB_GPU0')
     assert make_kit.uses_charger_cooling(b'\x08_TZD\x12\x16\x02\\._SB_GPU0\\._SB_BAT0')
