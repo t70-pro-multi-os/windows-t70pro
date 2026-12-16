@@ -251,6 +251,14 @@ def peripheral_features(table_id, data):
             die('the automatic USB profile requires both role devices')
         if controller:
             found.add('usb_urs_auto' if automatic else 'usb_urs')
+        # The SPM0 resource template contains the DVFSRC Memory32Fixed range.
+        # Its _CRS adds this range only after the firmware writes DFS1.
+        dvfsrc_range = bytes.fromhex('86 09 00 01 00 20 01 10 00 10 00 00')
+        if dvfsrc_range in data:
+            ready_branch = b'\x93DVOK\x0cDFS1\xa4\x84SPMRDVRS\x00'
+            if not aml_device_hid(data, 'SPM0', 'HANA679A') or ready_branch not in data:
+                die('DVFSRC requires the readiness-gated HANA679A resource')
+            found.add('vcodec_dvfsrc')
     if table_id == 'DSDT' and b'HXT0\x08_HID\x0dHANA8313\0' in data:
         found.add('himax_pen')
     if table_id == 'DSDT' and b'I2C5\x08_HID\x0dHANA6789\0' in data:
@@ -574,6 +582,7 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
     sensor_version = (0, 2, 4, 4) if 'scp_sensor_wake' in features else (0, 2, 4, 2)
     pmic_wake_version = (0, 1, 0, 2) if 'rtc_timer' in features else (0, 1, 0, 0)
     for feature, device, name, minimum, binary in (
+        ('vcodec_dvfsrc', 'HANA679A', 'MtkSpm', (0, 1, 2, 3), 'MtkSpm.sys'),
         ('pmic_wake', 'HANA67C9', 'MtkPmicWake', pmic_wake_version, 'MtkPmicWake.sys'),
         ('scp_sensors', 'HANA67A0', 'MtkSensors', sensor_version, 'MtkSensors.dll'),
         ('himax_pen', 'HANA8313', 'HimaxTouch', (0, 1, 12, 1), 'HimaxTouch.sys'),

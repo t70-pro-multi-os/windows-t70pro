@@ -851,6 +851,7 @@ if '--test' in sys.argv and spm:
              root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h',
              root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
              root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h',
+             root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkDvfsrc.h',
              Path(__file__).resolve(),w/'test-request.py']
     report={'status':'passed',
             'scope':'actual ARM64 WDM SoC power provider, CONN, MFG, CAM, VCODEC and MD1 lease interfaces and PRM PMIC routing under I/O-manager, power, PRM and MMIO mocks; no Windows load or tablet access',
@@ -1028,7 +1029,8 @@ elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/Media
 elif spm: source_files += [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','PmicPrm.h','PmicPrmHostShim.h')]+[
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
-    root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h']
+    root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h',
+    root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkDvfsrc.h']
 elif ufs: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsCore.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsTransport.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h',*list((w/'MtkUfs').glob('*.h'))]
 elif gpio: source_files += [w/'MtkGpio'/name for name in ('PinMap.h','Hardware.h','GpsLnaInterface.h','ConnPinsInterface.h','HeadsetPinsInterface.h','PmicGateInterface.h','OutputReadyInterface.h')]
 elif usb: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in

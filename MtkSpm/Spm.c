@@ -2,8 +2,9 @@
 #include "Spm.h"
 #include "PmicPrm.h"
 #include "ResourceList.h"
+#include <Library/MtkDvfsrc.h>
 #define SPM_SIGNATURE 0x53504d30u
-static const uint64_t SpmBases[MTK_SPM_REGIONS]={0x10006000,0x10001000,0x10000000,0x1000c000};
+static const uint64_t SpmBases[MTK_SPM_REGIONS]={0x10006000,0x10001000,0x10000000,0x1000c000,MTK_DVFSRC_BASE};
 static NTSTATUS SpmExact(NTSTATUS S) {return S!=STATUS_SUCCESS && NT_SUCCESS(S)?STATUS_UNSUCCESSFUL:S;}
 static int SpmRange(const void *P,size_t N) {return P && N && (uintptr_t)P<=UINTPTR_MAX-N;}
 static int SpmOverlap(const void *A,size_t An,const void *B,size_t Bn) {
@@ -353,7 +354,7 @@ static NTSTATUS NTAPI SpmMfgEnter(PVOID Context,ULONGLONG Token) {
 }
 static NTSTATUS NTAPI SpmMfgRead32(PVOID Context,ULONGLONG Token,MTK_MFG_POWER_REGION Region,ULONG Offset,PULONG Value) {
     MTK_SPM_PROVIDER *S=Context;
-    if(!SpmMfgEntered(S,Token) || (ULONG)Region>=MTK_SPM_REGIONS || Offset>4092 || (Offset&3) ||
+    if(!SpmMfgEntered(S,Token) || (ULONG)Region>=MTK_MFG_POWER_REGIONS || Offset>4092 || (Offset&3) ||
        !SpmRange(Value,sizeof(*Value)) || SpmOverlap(S,sizeof(*S),Value,sizeof(*Value))) {
         if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->MfgQuarantined=1;
         return STATUS_ACCESS_DENIED;
@@ -363,7 +364,7 @@ static NTSTATUS NTAPI SpmMfgRead32(PVOID Context,ULONGLONG Token,MTK_MFG_POWER_R
 }
 static NTSTATUS NTAPI SpmMfgWrite32(PVOID Context,ULONGLONG Token,MTK_MFG_POWER_REGION Region,ULONG Offset,ULONG Value) {
     MTK_SPM_PROVIDER *S=Context;
-    if(!SpmMfgEntered(S,Token) || (ULONG)Region>=MTK_SPM_REGIONS || Offset>4092 || (Offset&3)) {
+    if(!SpmMfgEntered(S,Token) || (ULONG)Region>=MTK_MFG_POWER_REGIONS || Offset>4092 || (Offset&3)) {
         if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->MfgQuarantined=1;
         return STATUS_ACCESS_DENIED;
     }
@@ -533,7 +534,7 @@ static NTSTATUS NTAPI SpmCamEnter(PVOID Context,ULONGLONG Token) {
 }
 static NTSTATUS NTAPI SpmCamRead32(PVOID Context,ULONGLONG Token,MTK_CAM_POWER_REGION Region,ULONG Offset,PULONG Value) {
     MTK_SPM_PROVIDER *S=Context;
-    if(!SpmCamEntered(S,Token) || (ULONG)Region>=MTK_SPM_REGIONS || !SpmCamReadAllowed(Region,Offset) ||
+    if(!SpmCamEntered(S,Token) || (ULONG)Region>=MTK_CAM_POWER_REGIONS || !SpmCamReadAllowed(Region,Offset) ||
        !SpmRange(Value,sizeof(*Value)) || SpmOverlap(S,sizeof(*S),Value,sizeof(*Value)))
         return SpmCamDeny(S);
     *Value=READ_REGISTER_ULONG(SpmCamRegister(S,Region,Offset));
@@ -541,7 +542,7 @@ static NTSTATUS NTAPI SpmCamRead32(PVOID Context,ULONGLONG Token,MTK_CAM_POWER_R
 }
 static NTSTATUS NTAPI SpmCamWrite32(PVOID Context,ULONGLONG Token,MTK_CAM_POWER_REGION Region,ULONG Offset,ULONG Value) {
     MTK_SPM_PROVIDER *S=Context;
-    if(!SpmCamEntered(S,Token) || (ULONG)Region>=MTK_SPM_REGIONS)return SpmCamDeny(S);
+    if(!SpmCamEntered(S,Token) || (ULONG)Region>=MTK_CAM_POWER_REGIONS)return SpmCamDeny(S);
     if(Region==MtkCamPowerSpm && Offset==0) {
         /* The shared register-control key: only bit 0 may be set. */
         NTSTATUS Result=SpmConnEnableSpmClock(S,Value);
@@ -701,14 +702,107 @@ static NTSTATUS NTAPI SpmVcodecParentGet(PVOID Context,ULONGLONG Token) {
 static NTSTATUS NTAPI SpmVcodecParentPut(PVOID Context,ULONGLONG Token) {
     MTK_SPM_PROVIDER *S=Context;
     if(!SpmVcodecEntered(S,Token) || !S->VcodecParent)return SpmVcodecDeny(S);
+    if(S->VcoreHeld)return STATUS_DEVICE_BUSY;
     S->VcodecParent=0;
     return STATUS_SUCCESS;
 }
+
+static volatile ULONG *SpmDvfsrcRegister(MTK_SPM_PROVIDER *S,ULONG Offset) {
+    return (volatile ULONG *)((UCHAR *)S->Mappings[MTK_SPM_DVFSRC_REGION]+Offset);
+}
+
+static ULONG SpmVcoreSelector(ULONG Request) {
+    return (Request&MTK_DVFSRC_VCORE_MASK)>>MTK_DVFSRC_VCORE_SHIFT;
+}
+
+/* Stock MT6789 uses the MT6873 LP4 OPP ordering. The one-hot register
+   starts with the highest composite OPP; Vcore and DRAM vary independently. */
+static BOOLEAN SpmVcoreReached(ULONG Register,ULONG Selector) {
+    static const UCHAR Vcore[MTK_DVFSRC_OPP_COUNT]={
+        0,1,2,3, 0,1,2,3, 0,1,2,3, 1,2,3, 1,2,3, 2,3, 3
+    };
+    ULONG Bit=0;
+    if(!Register || (Register&(Register-1u)) || Register>=(1u<<MTK_DVFSRC_OPP_COUNT))
+        return FALSE;
+    for(;Register>1;Register>>=1)++Bit;
+    return (BOOLEAN)(Vcore[MTK_DVFSRC_OPP_COUNT-1u-Bit]>=Selector);
+}
+
+static NTSTATUS SpmDvfsrcReady(MTK_SPM_PROVIDER *S) {
+    ULONG Misc=READ_REGISTER_ULONG(SpmVcodecRegister(S,MtkVcodecPowerSpm,MTK_SPM_DVFS_MISC));
+    ULONG Control=READ_REGISTER_ULONG(SpmDvfsrcRegister(S,MTK_DVFSRC_BASIC_CONTROL));
+    if(Misc==MAXULONG || Control==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    if((Misc&(MTK_SPM_DVFSRC_ENABLED|MTK_SPM_DVFS_FORCED))!=MTK_SPM_DVFSRC_ENABLED ||
+       (Control&MTK_DVFSRC_FORCED))return STATUS_DEVICE_NOT_READY;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SpmWaitVcore(MTK_SPM_PROVIDER *S,ULONG Selector) {
+    /* Stock allows at least 1 us for request sampling and 1 ms to settle.
+       A higher OPP from another voter can satisfy this floor. */
+    KeStallExecutionProcessor(1);
+    for(ULONG Attempt=0;Attempt<1000;Attempt++) {
+        ULONG Target=READ_REGISTER_ULONG(SpmDvfsrcRegister(S,MTK_DVFSRC_TARGET));
+        ULONG Level=READ_REGISTER_ULONG(SpmDvfsrcRegister(S,MTK_DVFSRC_LEVEL));
+        if(Target==MAXULONG || Level==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+        if(!Target && SpmVcoreReached(Level,Selector)) {
+            ULONG Request=READ_REGISTER_ULONG(SpmDvfsrcRegister(S,MTK_DVFSRC_SW_REQ));
+            if(Request==MAXULONG || SpmVcoreSelector(Request)!=Selector)
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            return SpmDvfsrcReady(S);
+        }
+        KeStallExecutionProcessor(1);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static VOID SpmWriteVcore(MTK_SPM_PROVIDER *S,ULONG Live,ULONG Selector) {
+    WRITE_REGISTER_ULONG(SpmDvfsrcRegister(S,MTK_DVFSRC_SW_REQ),
+        (Live&~MTK_DVFSRC_VCORE_MASK)|(Selector<<MTK_DVFSRC_VCORE_SHIFT));
+}
+
+/* An error after a posted write may still have changed the AP vote. Revert
+   only a field we own, using the current value of all the other fields. */
+static VOID SpmRollbackVcore(MTK_SPM_PROVIDER *S,ULONG Previous,ULONG Attempted) {
+    ULONG Live=READ_REGISTER_ULONG(SpmDvfsrcRegister(S,MTK_DVFSRC_SW_REQ));
+    if(Live!=MAXULONG && SpmVcoreSelector(Live)==Previous)return;
+    if(Live!=MAXULONG && SpmVcoreSelector(Live)==Attempted && SpmDvfsrcReady(S)==STATUS_SUCCESS) {
+        SpmWriteVcore(S,Live,Previous);
+        if(SpmWaitVcore(S,Previous)==STATUS_SUCCESS)return;
+    }
+    S->VcodecQuarantined=1;
+}
+
 static NTSTATUS NTAPI SpmVcodecSetVcoreFloor(PVOID Context,ULONGLONG Token,ULONG Microvolts) {
+    static const ULONG Voltages[]={550000,600000,650000,725000};
     MTK_SPM_PROVIDER *S=Context;
     if(!SpmVcodecEntered(S,Token) || !S->VcodecParent)return SpmVcodecDeny(S);
-    /* SPM0 has no DVFSRC register resource. Never acknowledge an unmade vote. */
-    return Microvolts?STATUS_NOT_SUPPORTED:STATUS_SUCCESS;
+    if(!Microvolts && !S->VcoreHeld)return STATUS_SUCCESS;
+    if(!S->Mappings[MTK_SPM_DVFSRC_REGION])return STATUS_NOT_SUPPORTED;
+    ULONG Selector=0;
+    while(Selector<RTL_NUMBER_OF(Voltages) && Voltages[Selector]<Microvolts)++Selector;
+    if(Selector==RTL_NUMBER_OF(Voltages))return STATUS_NOT_SUPPORTED;
+
+    NTSTATUS Status=SpmDvfsrcReady(S);
+    if(Status!=STATUS_SUCCESS)return Status;
+    ULONG Live=READ_REGISTER_ULONG(SpmDvfsrcRegister(S,MTK_DVFSRC_SW_REQ));
+    if(Live==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    ULONG Previous=SpmVcoreSelector(Live);
+    if(Previous>=RTL_NUMBER_OF(Voltages))return STATUS_DEVICE_NOT_READY;
+    if(S->VcoreHeld && Previous!=S->VcoreVote)return SpmVcodecDeny(S);
+
+    ULONG Baseline=S->VcoreHeld?S->VcoreBaseline:Previous;
+    if(Selector<Baseline)Selector=Baseline;
+    if(Selector!=Previous)SpmWriteVcore(S,Live,Selector);
+    Status=SpmWaitVcore(S,Selector);
+    if(Status!=STATUS_SUCCESS) {
+        if(Selector!=Previous)SpmRollbackVcore(S,Previous,Selector);
+        return Status;
+    }
+    S->VcoreHeld=Microvolts!=0;
+    S->VcoreBaseline=S->VcoreHeld?Baseline:0;
+    S->VcoreVote=S->VcoreHeld?Selector:0;
+    return STATUS_SUCCESS;
 }
 static NTSTATUS NTAPI SpmVcodecWrite32(PVOID Context,ULONGLONG Token,MTK_VCODEC_POWER_REGION Region,ULONG Offset,ULONG Value) {
     MTK_SPM_PROVIDER *S=Context;
@@ -753,7 +847,8 @@ static NTSTATUS NTAPI SpmVcodecRelease(PVOID Context,ULONGLONG Token) {
     if(!Token || S->VcodecToken!=Token)return SpmUnlock(S,STATUS_ACCESS_DENIED);
     /* An entered bracket keeps the gate; a poisoned lease retains the token
        because the hardware journal is uncertain until the provider restarts. */
-    if(S->VcodecEntered || S->VcodecParent || S->VcodecQuarantined)return SpmUnlock(S,STATUS_DEVICE_BUSY);
+    if(S->VcodecEntered || S->VcodecParent || S->VcoreHeld || S->VcodecQuarantined)
+        return SpmUnlock(S,STATUS_DEVICE_BUSY);
     MTK_SPM_LIFETIME Life=S->Lifetime;
     S->VcodecToken=0;
     SpmUnlock(S,STATUS_SUCCESS);
@@ -992,7 +1087,7 @@ NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *S,const CM_RESOURCE_LIST *Raw,const CM_RE
         return SpmUnlock(S,STATUS_DEVICE_BUSY);
     /* Content, not layout: Version/Revision and descriptors of other types or
        unrelated addresses do not decide START. Raw and translated lists stay
-       parallel; each of the four DT regions must appear exactly once. */
+       parallel; the four base regions are required and the DVFSRC range is optional. */
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawItems[MALI_RESOURCE_MAX_PARTIAL],*TranslatedItems[MALI_RESOURCE_MAX_PARTIAL];
     ULONG Count=MaliResourceFlatten(Raw,RawItems,MALI_RESOURCE_MAX_PARTIAL);
     if(!Count || MaliResourceFlatten(Translated,TranslatedItems,MALI_RESOURCE_MAX_PARTIAL)!=Count)
@@ -1012,11 +1107,13 @@ NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *S,const CM_RESOURCE_LIST *Raw,const CM_RE
             return SpmUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
         Seen|=1u<<Index;S->Raw[Index]=*A;S->Translated[Index]=*B;
     }
-    if(Seen!=(1u<<MTK_SPM_REGIONS)-1u)return SpmUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
+    const ULONG Required=(1u<<MTK_SPM_REQUIRED_REGIONS)-1u;
+    if((Seen&Required)!=Required)return SpmUnlock(S,STATUS_DEVICE_CONFIGURATION_ERROR);
     for(ULONG I=0;I<MTK_SPM_REGIONS;I++) {
+        if(!(Seen&(1u<<I)))continue;
         S->Mappings[I]=MmMapIoSpaceEx(S->Translated[I].u.Memory.Start,4096,PAGE_READWRITE|PAGE_NOCACHE);
-        if(!S->Mappings[I]) {
-            for(ULONG J=I;J-->0;){MmUnmapIoSpace(S->Mappings[J],4096);S->Mappings[J]=0;}
+        if(!S->Mappings[I] && I<MTK_SPM_REQUIRED_REGIONS) {
+            for(ULONG J=I;J-->0;)if(S->Mappings[J]){MmUnmapIoSpace(S->Mappings[J],4096);S->Mappings[J]=0;}
             return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
         }
     }
@@ -1027,7 +1124,8 @@ static int SpmIdle(const MTK_SPM_PROVIDER *S) {
     return !S->ConnReferences && !S->ConnToken && !S->MfgReferences && !S->MfgToken &&
         !S->MdReferences && !S->MdToken && !S->CamReferences && !S->CamToken && !S->CamEntered &&
         !S->VcodecReferences && !S->VcodecToken && !S->VcodecEntered && !S->VcodecParent && !S->VcodecQuarantined &&
-        !S->AccessThread && !S->Quarantined && !S->ReferenceFault && !S->MfgQuarantined && !S->CamQuarantined;
+        !S->AccessThread && !S->VcoreHeld && !S->Quarantined && !S->ReferenceFault &&
+        !S->MfgQuarantined && !S->CamQuarantined;
 }
 NTSTATUS MtkSpmSetStopping(MTK_SPM_PROVIDER *S,ULONG Minor) {
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
@@ -1063,6 +1161,9 @@ NTSTATUS MtkSpmWithdraw(MTK_SPM_PROVIDER *S) {
     ULONG Revoked=(S->ConnToken?1u:0u)+(S->MfgToken?1u:0u)+(S->CamToken?1u:0u)+(S->VcodecToken?1u:0u)+(S->MdToken?1u:0u);
     MTK_SPM_LIFETIME Life=S->Lifetime;
     S->ConnToken=0;S->MfgToken=0;S->CamToken=0;S->VcodecToken=0;S->VcodecParent=0;S->MdToken=0;
+    /* The removed device no longer owns I/O. Do not lower a live rail
+       while an interrupted codec transaction can still be using it. */
+    S->VcoreHeld=S->VcoreBaseline=S->VcoreVote=0;
     SpmUnlock(S,STATUS_SUCCESS);
     while(Revoked--)Life.Dereference(Life.Context);
     return STATUS_SUCCESS;

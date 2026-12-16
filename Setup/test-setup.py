@@ -688,6 +688,31 @@ with tempfile.TemporaryDirectory() as tmp:
     gpio.write_text(gpio_original.replace('HANA6781', 'HANA678A'), encoding='utf-16')
     gpu_ids = (paired_ids - {'HANA6781'}) | radio_ids | {'HANA678A', 'HANA67C8', 'HANA678E'}
     make_kit.paired_driver_report(src, packages, gpu_ids, gpu_accelerated=True)
+    dvfsrc = bytes.fromhex('86 09 00 01 00 20 01 10 00 10 00 00')
+    spm_device = b'SPM0\x08_HID\x0dHANA679A\0'
+    try:
+        make_kit.peripheral_features('DSDT', spm_device + dvfsrc)
+        raise AssertionError('accepted a DVFSRC range without the firmware readiness check')
+    except SystemExit as error:
+        assert 'DVFSRC requires the readiness-gated HANA679A resource' in str(error), error
+    dsdt = spm_device + dvfsrc + b'\x93DVOK\x0cDFS1\xa4\x84SPMRDVRS\x00'
+    features = make_kit.peripheral_features('DSDT', dsdt)
+    assert features == {'vcodec_dvfsrc'}
+    spm_pe = bytearray(70)
+    spm_pe[:2], spm_pe[64:] = b'MZ', b'PE\0\0\x64\xaa'
+    struct.pack_into('<I', spm_pe, 0x3c, 64)
+    (src / 'MtkSpm/MtkSpm.sys').write_bytes(spm_pe)
+    try:
+        make_kit.paired_driver_report(src, packages, gpu_ids, gpu_accelerated=True, features=features)
+        raise AssertionError('accepted an old MtkSpm driver for the DVFSRC firmware')
+    except SystemExit as error:
+        assert 'requires MtkSpm 0.1.2.3' in str(error), error
+    spm_inf = src / 'MtkSpm' / packages['MtkSpm']
+    spm_original = spm_inf.read_text(encoding='utf-16')
+    spm_inf.write_text(spm_original.replace('0.1.2.2', '0.1.2.3'), encoding='utf-16')
+    report = make_kit.paired_driver_report(src, packages, gpu_ids, gpu_accelerated=True, features=features)
+    assert 'MtkSpm' in report['windows_target_peripherals']
+    spm_inf.write_text(spm_original, encoding='utf-16')
     gpu_inf = src / 'maliwddm' / packages['maliwddm']
     preferred = gpu_inf.read_text(encoding='utf-16')
     gpu_inf.write_text(preferred.replace('1.0.60.0', '1.0.59.0'), encoding='utf-16')

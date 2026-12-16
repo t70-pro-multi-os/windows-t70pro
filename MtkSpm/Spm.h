@@ -9,7 +9,9 @@
 #include "CamPowerInterface.h"
 #include "VcodecPowerInterface.h"
 #include "MdPowerInterface.h"
-#define MTK_SPM_REGIONS 4u
+#define MTK_SPM_REQUIRED_REGIONS 4u
+#define MTK_SPM_DVFSRC_REGION MTK_SPM_REQUIRED_REGIONS
+#define MTK_SPM_REGIONS 5u
 #define MTK_SPM_CONN_FIELDS 12u
 typedef struct {void *Context;void (*Reference)(void *);void (*Dereference)(void *);} MTK_SPM_LIFETIME;
 /* The one Windows owner of the shared MT6789 SPM, INFRACFG_AO, TOPCKGEN and
@@ -36,14 +38,15 @@ typedef struct {
     LONG VcodecReferences;
     ULONGLONG VcodecGeneration,VcodecToken;
     ULONG VcodecQuarantined,VcodecEntered,VcodecParent;
+    ULONG VcoreHeld,VcoreBaseline,VcoreVote;
     LONG MdReferences;
     ULONGLONG MdGeneration,MdToken;
     MTK_SPM_LIFETIME Lifetime;
     void *Mappings[MTK_SPM_REGIONS];
     CM_PARTIAL_RESOURCE_DESCRIPTOR Raw[MTK_SPM_REGIONS],Translated[MTK_SPM_REGIONS];
 } MTK_SPM_PROVIDER;
-/* OS-owned successful START resources only: four exact exclusive DT ranges in
-   any order. Map all or unwind all; initialization/START do no MMIO. */
+/* OS-owned START resources: four required DT windows and the optional
+   DVFSRC page reported after firmware validation. START performs no MMIO. */
 NTSTATUS MtkSpmInitialize(MTK_SPM_PROVIDER *,const MTK_SPM_LIFETIME *);
 NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *,const CM_RESOURCE_LIST *,const CM_RESOURCE_LIST *);
 NTSTATUS MtkSpmGetConnPower(MTK_SPM_PROVIDER *,MTK_CONN_POWER_INTERFACE *);
