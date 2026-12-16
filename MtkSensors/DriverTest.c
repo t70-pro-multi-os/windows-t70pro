@@ -122,7 +122,7 @@ static UCHAR CalStore[MTK_HUB_TYPE_LIMIT][SNS_CAL_MAX];
 static ULONG CalBytes[MTK_HUB_TYPE_LIMIT];
 
 /* SensorsCx. */
-static unsigned SensorCount, CreateFailAt, Reports[MtkWinSensorCount];
+static unsigned SensorCount, CreateFailAt, InitFailAt, DeletedSensorCount, Reports[MtkWinSensorCount];
 static SENSOROBJECT Objects[MtkWinSensorCount];
 static GUID CreatedType[MtkWinSensorCount];
 static ULONG EnumCount[MtkWinSensorCount];
@@ -615,16 +615,28 @@ static NTSTATUS CxCreate(PSENSORSCX_DRIVER_GLOBALS Gl, WDFDEVICE D, PWDF_OBJECT_
 {
     (void)Gl;
     CHECK(D == DEV && A->ContextTypeInfo == WDF_GET_CONTEXT_TYPE_INFO(SNS_SENSOR_CONTEXT) && SensorCount < MtkWinSensorCount);
-    if (SensorCount + 1 == CreateFailAt) return STATUS_INSUFFICIENT_RESOURCES;
+    if (SensorCount >= MtkWinSensorCount || SensorCount + 1 == CreateFailAt) return STATUS_INSUFFICIENT_RESOURCES;
     SensorCount++;
     *S = (SENSOROBJECT)(ULONG_PTR)(SENSOR_BASE + (SensorCount - 1U) * 0x10U);
     return STATUS_SUCCESS;
 }
+static VOID MockDeleteSensor(PWDF_DRIVER_GLOBALS Globals, WDFOBJECT Object)
+{
+    unsigned Index = (unsigned)(((ULONG_PTR)Object - SENSOR_BASE) / 0x10U);
+    (void)Globals;
+    CHECK(Index < MtkWinSensorCount && Index + 1 == SensorCount && !Objects[Index]);
+    if (Index >= MtkWinSensorCount || Index + 1 != SensorCount) return;
+    memset(&SensorContexts[Index], 0, sizeof(SensorContexts[Index]));
+    SensorCount--;
+    DeletedSensorCount++;
+}
+
 static NTSTATUS CxSensorInit(PSENSORSCX_DRIVER_GLOBALS Gl, SENSOROBJECT S, PSENSOR_CONFIG C)
 {
     unsigned Index = (unsigned)(((ULONG_PTR)S - SENSOR_BASE) / 0x10U);
     (void)Gl;
     CHECK(C->Size == sizeof(*C) && C->pEnumerationList && Index < MtkWinSensorCount);
+    if (Index >= MtkWinSensorCount || Index + 1 == InitFailAt) return STATUS_INSUFFICIENT_RESOURCES;
     Objects[Index] = S;
     EnumCount[Index] = C->pEnumerationList->Count;
     CHECK(SnsKeyEqual(&C->pEnumerationList->List[0].Key, &DEVPKEY_Sensor_Type) && C->pEnumerationList->List[0].Value.vt == VT_CLSID);
@@ -693,7 +705,7 @@ static void Fresh(void)
     memset(AuxMem, 0x5A, sizeof(AuxMem)); memset(DataMem, 0x5A, sizeof(DataMem));
     memset(SensorContexts, 0, sizeof(SensorContexts)); memset(Reports, 0, sizeof(Reports));
     memset(DiagStore, 0, sizeof(DiagStore)); memset(Objects, 0, sizeof(Objects));
-    SensorCount = CreateFailAt = BatchCount = 0;
+    SensorCount = CreateFailAt = InitFailAt = DeletedSensorCount = BatchCount = 0;
     CaptureBatch = FALSE;
     InterruptCreates = IdleAssignments = IdleReferences = 0;
     IdleAssigned = CanWake = WorkEnqueued = FALSE;
@@ -1104,9 +1116,10 @@ static void FailureTest(void)
     CHECK(Diag()->FailedStatus == STATUS_DEVICE_BUSY && !Unmaps);
     CHECK(Tick - Start >= 5000 && Tick - Start < 5100);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
-    /* No READY: keep resources for D0 recovery after the bounded initial wait. */
+    /* A buffered READY from before Prepare cannot start a new transport session. */
     Fresh();
     Scp.NoReady = TRUE;
+    QueueNotify(0, MtkHubNotifyReady, NULL);
     Start = Tick;
     CHECK(Prepare() == STATUS_SUCCESS && Tick - Start >= 5000 && Tick - Start < 5100);
     CHECK(Scp.Readies == 3);
@@ -1338,10 +1351,38 @@ static void DelayedStartupTest(void)
     RetryAfter(15000);
     CHECK(!RetryDue && !IdleReferences && !SensorCount && DeviceContext.StartupPending);
     Scp.EmptyList = FALSE;
+    Scp.NoReady = TRUE;
+    unsigned RequestsBeforeReady = Scp.Readies;
     ReadyAgain();
     CHECK(DeviceContext.HubUp && !DeviceContext.StartupPending && !IdleReferences && !RetryDue);
+    CHECK(Scp.Readies == RequestsBeforeReady && Logged(MtkHubShareMemory) == 2 && Logged(MtkHubTimeSync) == 1);
     CHECK(Object(MtkWinAmbientLight) && SensorCount == MtkWinSensorCount);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && Unmaps == 4);
+
+    /* The retry timer can consume a READY still pending on the mailbox. */
+    Fresh();
+    Scp.NoReady = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    RequestsBeforeReady = Scp.Readies;
+    QueueNotify(0, MtkHubNotifyReady, NULL);
+    RetryAfter(250);
+    CHECK(DeviceContext.HubUp && SensorCount == MtkWinSensorCount && !RetryDue);
+    CHECK(Scp.Readies == RequestsBeforeReady && Logged(MtkHubShareMemory) == 2);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
+
+    /* An accepted READY still requires the normal share acknowledgement. */
+    Fresh();
+    Scp.NoReady = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    RequestsBeforeReady = Scp.Readies;
+    Scp.RefuseCommand = MtkHubShareMemory;
+    Scp.RefuseStatus = -5;
+    QueueNotify(0, MtkHubNotifyReady, NULL);
+    RetryAfter(250);
+    CHECK(!DeviceContext.HubUp && !SensorCount && !RetryDue && Scp.Readies == RequestsBeforeReady);
+    CHECK(Diag()->Stage == MtkSnsStageShare && Diag()->StageStatus == STATUS_DEVICE_PROTOCOL_ERROR);
+    CHECK(Diag()->FailedStage == MtkSnsStageReady && Diag()->LastFirmwareStatus == -5);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 
     /* Release cancels an initial retry and drops the temporary idle reference. */
     Fresh();
@@ -1426,6 +1467,25 @@ static void LateDiscoveryTest(void)
     CHECK(!RetryDue && !DeviceContext.RefreshPending && SensorCount == 20);
     CHECK(Scp.ListRequests == SNS_LIST_ATTEMPTS + 4);
     CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS && !RetryDue);
+}
+
+static void LateSensorInitializationFailureTest(void)
+{
+    Fresh();
+    Scp.LegacyList = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && SensorCount == 20);
+    CHECK(EnterD0(DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(SnsStart(Object(MtkWinAmbientLight)) == STATUS_SUCCESS);
+    Scp.LegacyList = FALSE;
+    InitFailAt = 22;
+    RetryAfter(250); Fire();
+    CHECK(SensorCount == 21 && DeletedSensorCount == 1 && Diag()->FailedStage == MtkSnsStageSensors);
+    CHECK(Scp.Enabled[MtkHubLight] && RetryDue);
+    InitFailAt = 0;
+    RetryAfter(1000); Fire();
+    CHECK(SensorCount == MtkWinSensorCount && DeletedSensorCount == 1 && !RetryDue);
+    CHECK(Object(MtkWinAmbientLight) && Object(MtkWinRgbw) && Scp.Enabled[MtkHubLight]);
+    CHECK(SnsReleaseHardware(DEV, TRANSLATED) == STATUS_SUCCESS);
 }
 
 static void RecoveryTimerTest(void)
@@ -1719,6 +1779,7 @@ int TestMain(void)
     Table[WdfDeviceResumeIdleActualTableIndex] = (WDFFUNC)MockResumeIdle;
     Table[WdfDeviceCreateTableIndex] = (WDFFUNC)MockDeviceCreate;
     Table[WdfObjectGetTypedContextWorkerTableIndex] = (WDFFUNC)MockContext;
+    Table[WdfObjectDeleteTableIndex] = (WDFFUNC)MockDeleteSensor;
     Table[WdfWaitLockCreateTableIndex] = (WDFFUNC)MockLockCreate;
     Table[WdfTimerCreateTableIndex] = (WDFFUNC)MockTimerCreate;
     Table[WdfTimerStartTableIndex] = (WDFFUNC)MockTimerStart;
@@ -1763,6 +1824,7 @@ int TestMain(void)
     RestartEnableRefusedTest();
     DelayedStartupTest();
     LateDiscoveryTest();
+    LateSensorInitializationFailureTest();
     RecoveryTimerTest();
     NoDeviceOrientationTest();
     Fresh();

@@ -32,7 +32,7 @@ the device only when that record is complete.
   SensorsCx sensor per listed hub type. The driver combines partial list
   replies from the same boot or restart. It preserves the first accepted
   identity and gain for each type during that discovery window.
-- A busy or silent SCP during the first handshake leaves the mapped device ready for a bounded D0 retry. A later READY can restart discovery after those retries. Windows receives SensorsCx objects when a valid catalog arrives.
+- A busy or silent SCP during the first handshake leaves the mapped device ready for a bounded D0 retry. A READY received on that mapping during recovery satisfies the readiness stage. The driver still completes the shared-memory acknowledgements, time sync and catalog validation before registering SensorsCx objects. A READY arriving after the timer attempts can also trigger discovery. A catalog retry creates a fresh sensor object if SensorsCx initialization failed on the previous attempt.
 - Start/stop: `ENABLE` with the report interval (decimated above the
   hub's slowest useful rate); `DISABLE`.
 - Accelerometer batching is opt-in via SensorsCx. The stock ENABLE frame
