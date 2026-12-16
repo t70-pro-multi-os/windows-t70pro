@@ -289,6 +289,9 @@ private:
     PVOID m_Backlight;
     UCHAR m_BacklightLevels;
     UCHAR m_BacklightDefault;
+    UCHAR m_BacklightSavedLevel;
+    BOOLEAN m_BacklightLevelSaved;
+    BOOLEAN m_BacklightInhibited;
     BOOLEAN m_SmoothBrightness;
     ULONGLONG m_BrightnessGeneration;
     MTK_BACKLIGHT_PWM_STATE m_BacklightState;
@@ -304,6 +307,8 @@ private:
     VOID RestoreVisibleFrame();
     NTSTATUS BacklightClockReady() const;
     NTSTATUS OpenBacklight();
+    VOID BlankBacklight();
+    NTSTATUS RestoreBacklight();
     VOID CloseBacklight();
     // Start diagnostics: last CheckHardware step/status and raw DFBI.
     ULONG m_CheckStep;

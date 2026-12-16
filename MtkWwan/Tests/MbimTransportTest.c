@@ -179,10 +179,136 @@ static void CheckPacketDetach(void) {
   assert(Core.Sessions[0].State == MBIM_ACTIVATION_STATE_ACTIVATING && Port.Writes > Before);
 }
 
+static void SubmitSimTestCommand(uint8_t *Request, size_t Bytes, uint32_t Tid,
+                                 uint32_t Cid, uint32_t Type) {
+  static const uint8_t Service[] = MBIM_UUID_BASIC_CONNECT_BYTES;
+  Put32(Request, MBIM_COMMAND_MSG);
+  Put32(Request + 4, (uint32_t)Bytes);
+  Put32(Request + 8, Tid);
+  Put32(Request + 12, 1);
+  memcpy(Request + 20, Service, sizeof(Service));
+  Put32(Request + 36, Cid);
+  Put32(Request + 40, Type);
+  Put32(Request + 44, (uint32_t)Bytes - MBIM_COMMAND_MSG_HEADER_SIZE);
+  assert(MbimCoreSubmitFragment(&Core, Request, Bytes, 10) == MbimCoreOk);
+}
+
+static void SimTestReceive(const char *Text) {
+  MbimCoreAtReceive(&Core, Text, strlen(Text), Core.Now + 1);
+}
+
+static void StartSimTest(void) {
+  const MBIM_CORE_IO Io = {.Context = &Port, .AtWrite = Write, .DataSessionChanged = Session};
+  memset(&Port, 0, sizeof(Port));
+  MbimCoreInitialize(&Core, NULL, &Io);
+  Core.Opened = Core.InitDone = Core.SwRadioOn = true;
+  Core.ModemState = MbimModemReady;
+  Core.ReadyState = Core.IndicatedReadyState = MBIM_SUBSCRIBER_READY_INITIALIZED;
+  strcpy(Core.Imsi, "001010000000001");
+  strcpy(Core.Iccid, "8901000000000000001");
+}
+
+static void CheckSimRemoval(void) {
+  uint8_t Query[MBIM_COMMAND_MSG_HEADER_SIZE] = {0};
+  uint8_t Reply[512];
+  size_t Bytes;
+  bool More;
+  unsigned Removed = 0, Ready = 0, Done = 0;
+
+  StartSimTest();
+  Core.AttachState = 1;
+  Core.Sessions[0].State = MBIM_ACTIVATION_STATE_ACTIVATED;
+  Core.Sessions[0].Ip.V4.Present = true;
+  Core.SmsStorageKnown = true;
+  Core.MncLength = 3;
+  strcpy(Core.Spn, "Test Network");
+  SubmitSimTestCommand(Query, sizeof(Query), 5, MBIM_CID_SUBSCRIBER_READY_STATUS,
+                       MBIM_COMMAND_TYPE_QUERY);
+  assert(!strcmp(Port.LastAt, "AT+CPIN?"));
+  SimTestReceive("+CPIN: READY\r\nOK\r\n");
+  assert(!strcmp(Port.LastAt, "AT+CIMI"));
+  SimTestReceive("+CPIN: REMOVED\r\n");
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+  assert(Core.Sessions[0].State == MBIM_ACTIVATION_STATE_DEACTIVATED);
+  assert(!Core.Sessions[0].Ip.V4.Present && Port.LinkDown == 1);
+  assert(Core.AttachState == 0 && !Core.SmsStorageKnown &&
+         Core.MncLength == 0 && Core.Spn[0] == '\0');
+
+  SimTestReceive("001010000000001\r\nOK\r\n");
+  assert(Core.Imsi[0] == '\0' && Core.Iccid[0] == '\0');
+  assert(!strcmp(Port.LastAt, "AT+CPIN?"));
+  SimTestReceive("+CME ERROR: 10\r\n");
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+  assert(Port.LinkDown == 1);
+
+  SimTestReceive("+ESIMS: 1\r\n");
+  assert(!strcmp(Port.LastAt, "AT+CPIN?"));
+  SimTestReceive("+CPIN: READY\r\nOK\r\n");
+  SimTestReceive("001010000000002\r\nOK\r\n");
+  assert(!strcmp(Port.LastAt, "AT+ICCID?"));
+  SimTestReceive("+ICCID: 8901000000000000002\r\nOK\r\n");
+  assert(!strcmp(Port.LastAt, "AT+CNUM"));
+  SimTestReceive("OK\r\n");
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_INITIALIZED);
+  assert(!strcmp(Core.Imsi, "001010000000002"));
+
+  while (MbimCoreFetchResponse(&Core, Reply, sizeof(Reply), &Bytes, &More) ==
+         MbimCoreOk) {
+    if (Get32(Reply + 36) != MBIM_CID_SUBSCRIBER_READY_STATUS) continue;
+    if (Get32(Reply) == MBIM_COMMAND_DONE) {
+      assert(Get32(Reply + 8) == 5 && Get32(Reply + 40) == MBIM_STATUS_SUCCESS);
+      assert(Get32(Reply + 48) == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+      ++Done;
+    } else {
+      assert(Get32(Reply) == MBIM_INDICATE_STATUS_MSG);
+      if (Get32(Reply + 44) == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED) {
+        ++Removed;
+      } else {
+        assert(Get32(Reply + 44) == MBIM_SUBSCRIBER_READY_INITIALIZED);
+        ++Ready;
+      }
+    }
+  }
+  assert(Removed == 1 && Ready == 1 && Done == 1);
+}
+
+static void CheckSimRemovalDuringConnect(void) {
+  uint8_t Connect[MBIM_COMMAND_MSG_HEADER_SIZE + MBIM_SET_CONNECT_FIXED_SIZE] = {0};
+  uint8_t Reply[256];
+  size_t Bytes;
+  bool More;
+  unsigned Done = 0;
+
+  StartSimTest();
+  Put32(Connect + MBIM_COMMAND_MSG_HEADER_SIZE + 4, MBIM_ACTIVATION_COMMAND_ACTIVATE);
+  SubmitSimTestCommand(Connect, sizeof(Connect), 6, MBIM_CID_CONNECT, MBIM_COMMAND_TYPE_SET);
+  assert(Core.Sessions[0].State == MBIM_ACTIVATION_STATE_ACTIVATING);
+  SubmitSimTestCommand(Connect, sizeof(Connect), 7, MBIM_CID_CONNECT, MBIM_COMMAND_TYPE_SET);
+  SimTestReceive("+CPIN: REMOVED\r\nOK\r\n");
+  assert(Core.Sessions[0].State == MBIM_ACTIVATION_STATE_DEACTIVATED);
+  assert(!strcmp(Port.LastAt, "AT+CPIN?"));
+  SimTestReceive("+CPIN: NOT INSERTED\r\n+CPIN: READY\r\nOK\r\n");
+  assert(Core.ReadyState == MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED);
+  unsigned Before = Port.Writes;
+  SubmitSimTestCommand(Connect, sizeof(Connect), 8, MBIM_CID_CONNECT, MBIM_COMMAND_TYPE_SET);
+  assert(Port.Writes == Before);
+  while (MbimCoreFetchResponse(&Core, Reply, sizeof(Reply), &Bytes, &More) ==
+         MbimCoreOk) {
+    if (Get32(Reply) == MBIM_COMMAND_DONE) {
+      assert(Get32(Reply + 8) == 6 + Done);
+      assert(Get32(Reply + 40) == MBIM_STATUS_SIM_NOT_INSERTED);
+      ++Done;
+    }
+  }
+  assert(Done == 3);
+}
+
 int main(void) {
   CheckAt();
   CheckFragments();
   CheckPacketDetach();
-  puts("MBIM: AT transport context, asynchronous call end and lossless multi-buffer responses passed");
+  CheckSimRemoval();
+  CheckSimRemovalDuringConnect();
+  puts("MBIM: AT transport, packet detach, SIM removal/insertion and fragmented replies passed");
   return 0;
 }

@@ -45,9 +45,12 @@ def test(release):
         report = update['build'](release, output)
         assert report['packages'] == len(packages) == len(versions)
         assert report['versions'] == versions
-        assert set(report['windows_target_peripherals']) == {
-            'MtkSensors', 'HimaxTouch', 'MtkButtons', 'MtkBtif', 'MtkThermal', 'MtkCamera', 'MtkCameraHub'} | (
-                {'MtkI2c'} if {'camera_i2c2', 'display_i2c5'} & features else set())
+        peripherals = {'MtkSensors', 'HimaxTouch', 'MtkButtons', 'MtkBtif', 'MtkThermal', 'MtkCamera', 'MtkCameraHub'}
+        if {'camera_i2c2', 'display_i2c5'} & features:
+            peripherals.add('MtkI2c')
+        if 'pmic_wake' in features:
+            peripherals.add('MtkPmicWake')
+        assert set(report['windows_target_peripherals']) == peripherals
         platform = {'HANA6799': ('MtkCpu', 'MtkCpu.sys'),
                     'HANA67D0': ('MtkSystTimer', 'HalExtMtkSyst.dll'),
                     'HANA67C0': ('EmuTpmNv', 'EmuTpmNv.sys'),

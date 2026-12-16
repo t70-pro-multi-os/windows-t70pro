@@ -11,7 +11,7 @@ MtkMali/PmicPrm은 게이지 raw 전류, 태블릿 순정 정수 단위 전류, 
 
 MtkMaliPmicPrmReadBatteryTemperatureDeciC는 thermistor, current latch, BIF ADC를 한 gauge lease에서 읽고 순정 계산으로 0.1°C 단위 온도를 반환한다. MtkMaliPmicPrmReadBatteryVoltageMv는 순정 OTP/eFuse 순서로 보정값을 읽어 캐시하고, BATADC와 CHIP_TEMP를 같은 lease에서 보정해 mV로 반환한다. MtkMaliPmicPrmReadBatterySnapshot은 보정 전압·배터리 온도·전류와 원시 샘플을 한 gauge lease에서 함께 수집한다. OTP read-enable과 클록 게이트를 복구한 뒤 다시 읽어 확인하며, 복구나 lease 반환을 확인할 수 없으면 gauge를 격리한다. 세 API 모두 전체 읽기와 lease 반환이 성공한 뒤에만 출력값을 갱신한다.
 
-python3 Windows/build.py --pmic-prm-test --output-dir Build/PmicPrmBatterySnapshot-20261122의 client/broker/gauge ASan/UBSan 검사는 118,709개, 별도 broker 검사는 2,051개 확인을 통과했다. python3 Windows/build.py --buttons --test --output-dir Build/MtkButtonsBatterySnapshot-20261122는 버튼 드라이버 콜백 검사를 통과했고, 같은 출력 디렉터리의 MtkButtons.sys ARM64 unsigned 링크 크기는 31,744 bytes다. Windows/MtkBattery는 WDK Battery Class 미니포트로 등록된다. HANA679B ACPI 노드가 PnP ID를 제공하며, ACAD _PSR은 어댑터를 알리고, 배터리 드라이버는 같은 판독 경로의 ACST로 어댑터 상태를 배터리 전류와 함께 확인한다. BatteryInformation, QueryStatus, 온도, 예상시간, WMI와 BatteryMiniSetStatusNotify 전환 통지를 연결했다. _BIX/_BST AML은 추가하지 않았다.
+python3 Windows/build.py --pmic-prm-test --output-dir Build/PmicPrmBatterySnapshot-20261122의 client/broker/gauge ASan/UBSan 검사는 118,709개, 별도 broker 검사는 2,051개 확인을 통과했다. python3 Windows/build.py --buttons --test --output-dir Build/MtkButtonsBatterySnapshot-20261122는 버튼 드라이버 콜백 검사를 통과했고, 같은 출력 디렉터리의 MtkButtons.sys ARM64 unsigned 링크 크기는 31,744 bytes다. Windows/MtkBattery는 WDK Battery Class 미니포트로 등록된다. BAT0의 HANA67AE ACPI 노드가 PnP ID를 제공하며, ACAD _PSR은 어댑터를 알리고, 배터리 드라이버는 같은 판독 경로의 ACST로 어댑터 상태를 배터리 전류와 함께 확인한다. BatteryInformation, QueryStatus, 온도, 예상시간, WMI와 BatteryMiniSetStatusNotify 전환 통지를 연결했다. _BIX/_BST AML은 추가하지 않았다.
 
 ### Windows 배터리 미니포트
 
@@ -22,6 +22,8 @@ MtkBattery 0.1.6.4는 절전 진입과 장치 해제 때 충전기 상태와 시
 MtkBattery 0.1.6.3은 MtkUsb 0.3.14.2 이상과 함께 사용한다. BAT0가 절전에 들어가거나 외부 전원 연결 또는 충전기 측정의 유효성이 끊기면 이전 입력 정보를 폐기한다. USB 쪽은 다음 정상 조회에서 InputRequired를 확인하고 Type-C 포트를 다시 읽는다. 이전과 같은 공급 조건이라도 한 번 더 보고한다. 이 과정에서 온도에 따른 충전 중단 상태를 보존한다.
 
 9V 협상 기록이 있어도 충전기가 측정한 VBUS가 5.5V 이하이거나 측정값이 없으면 7.8V 입력 제한을 적용하지 않는다. 기존 USB 기본 전류와 동적 입력 전압 정책을 적용하고 다음 측정에서 다시 평가한다. 이 동작은 Windows 드라이버가 시작된 뒤에만 적용된다.
+
+MtkUsb 0.3.14.9와 MtkUsbConnector 0.1.0.2는 BAT0가 승압 출력의 정지를 읽어 확인하고 TCPC가 외부 충전기를 확인하면 GPIO 출력 공급자가 준비되기 전에도 수전 PD 협상을 시작한다. 이 상태에서는 포트 역할 전환 및 VCONN 요청을 수락하지 않는다. GPIO 출력이 준비되면 현재 충전 계약을 보존하며 역할 전환 정책을 정상 상태로 되돌린다.
 
 Windows 배터리 클래스의 표준 인터페이스를 통해 설계 용량, 현재 잔량, 전압, 충·방전률, 온도와 예상 시간을 보고한다. 값은 Battery Class 규격의 mWh/mW로 바꾸며, PMIC 전류의 순정 정수 단위는 0.1mA로 읽어 mA로 환산한다. 배터리 셀의 동작은 고정된 PMIC PRM snapshot 하나에서 수집한다.
 

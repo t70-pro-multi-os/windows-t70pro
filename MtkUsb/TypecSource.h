@@ -43,7 +43,7 @@
 #define USB_TC_ACCESSORY_POLL_MS 50U
 #define USB_TC_ACCESSORY_DEBOUNCE_MS 200U
 
-/* Board access. Every callback returns 0 on success. */
+/* Board access. Register and delay operations return 0 on success. */
 typedef struct {
   void *Context;
   int (*ReadTcpc)(void *Context, uint8_t Register, uint8_t Length, uint8_t *Bytes);
@@ -61,6 +61,9 @@ typedef struct {
    * a millisecond clock. Without them the port is Type-C only. */
   int (*WriteTcpcBlock)(void *Context, uint8_t Register, uint8_t Length, const uint8_t *Bytes);
   uint32_t (*NowMs)(void *Context);
+  /* Optional, nonzero after the board can safely take source power. An
+   * early sink rechecks this at its normal CC sampling interval. */
+  int (*SourcePowerReady)(void *Context);
 } USB_TC_IO;
 
 /* What the machine is about to do (USB_TC_IO.Mark, and Tc->LastMark). */
@@ -143,6 +146,7 @@ typedef struct {
   uint8_t PdCapable;    /* Io has the PD transmit path and the clock */
   uint8_t PdOn;         /* the PD engine serves the source being sourced */
   uint8_t PdRecover;    /* the engine asked for a Type-C error recovery */
+  uint8_t EarlySink;    /* charge as a sink while source power is unavailable */
   uint32_t RxRetries;
   uint32_t RxRecovered; /* successful transfers, independent of the value read */
   uint32_t RaWaits;     /* probes, not samples */
@@ -217,6 +221,11 @@ void UsbTcStart(USB_TC *Tc);
 
 /* Run one step at PASSIVE_LEVEL and return the delay before the next one. */
 uint32_t UsbTcStep(USB_TC *Tc);
+
+/* While the source power provider is unavailable, take only a verified
+ * sink on already powered TCPC hardware. BAT0 must own the charger and
+ * supply a fresh boost-off sample, as for the normal step. */
+uint32_t UsbTcTryEarlySink(USB_TC *Tc);
 
 /* Turn the source off and restore the sink presentation, waiting with
  * Io.DelayMs for at most BudgetMs. Returns 0 when nothing is left owned. */

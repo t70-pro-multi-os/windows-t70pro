@@ -1327,6 +1327,9 @@ static uint32_t ReadyStateNow(const MBIM_CORE *C) {
   if (C->ModemState != MbimModemReady || !C->InitDone) {
     return MBIM_SUBSCRIBER_READY_NOT_INITIALIZED;
   }
+  if (C->SimAbsent) {
+    return MBIM_SUBSCRIBER_READY_SIM_NOT_INSERTED;
+  }
   if (CpinSimUsable(C->Cpin)) {
     return C->Imsi[0] != '\0' ? MBIM_SUBSCRIBER_READY_INITIALIZED
                               : MBIM_SUBSCRIBER_READY_NOT_INITIALIZED;
@@ -2061,9 +2064,85 @@ static void AllSessionsDown(MBIM_CORE *C) {
   }
 }
 
+static void ClearSimCache(MBIM_CORE *C) {
+  uint32_t I;
+  C->Imsi[0] = '\0';
+  C->Iccid[0] = '\0';
+  C->NumberCount = 0;
+  C->Pin1Known = false;
+  C->MncLength = 0;
+  C->Spn[0] = '\0';
+  for (I = 0; I < 4U; I++) {
+    C->Retries[I] = MBIM_PIN_ATTEMPTS_UNKNOWN;
+  }
+  C->Smsc[0] = '\0';
+  C->SmsStorageKnown = false;
+  C->IndicatedSmsStorage = 0;
+  C->SmsRecordCount = 0;
+  C->NewSmsCount = 0;
+  C->SmsRetryAt = 0;
+  C->SmsRetries = 0;
+  C->SubscriberRetryAt = 0;
+  C->SubscriberRetries = 0;
+}
+
+static void ConfirmSimRemoval(MBIM_CORE *C) {
+  uint32_t I;
+  /* Outstanding AT commands can finish on the wire without publishing old SIM state. */
+  C->SimGeneration++;
+  C->SimAbsent = true;
+  C->Cpin = CpinNotInserted;
+  ClearSimCache(C);
+  C->Jobs &= ~(JOB_REGISTRATION | JOB_SMS_CONFIG | JOB_SMS_NEW);
+  for (I = 0; I < 3U; I++) {
+    C->RegStat[I] = 0;
+    C->RegAct[I] = VALUE_UNKNOWN;
+  }
+  C->RejectCause = 0;
+  C->ProviderId[0] = '\0';
+  C->ProviderName[0] = '\0';
+  C->AttachState = 0;
+  AllSessionsDown(C);
+  C->ReadyState = ReadyStateNow(C);
+  if (C->ReadyState != C->IndicatedReadyState) {
+    IndicateSubscriber(C);
+  }
+  IndicateNetworkChanges(C, false);
+}
+
 /* ------------------------------------------------------------------ */
 /* Operations                                                          */
 /* ------------------------------------------------------------------ */
+
+static bool OpUsesSim(uint32_t Routine) {
+  switch (Routine) {
+  case RtSubscriber:
+  case RtPinQuery:
+  case RtPinSet:
+  case RtPinList:
+  case RtHomeProvider:
+  case RtRegistration:
+  case RtRegisterSet:
+  case RtPacketQuery:
+  case RtPacketSet:
+  case RtConnect:
+  case RtDisconnect:
+  case RtSmsConfigQuery:
+  case RtSmsConfigSet:
+  case RtSmsRead:
+  case RtSmsSend:
+  case RtSmsDelete:
+  case RtSmsStoreStatus:
+  case RtSmsNew:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool OpLostSim(const MBIM_CORE *C) {
+  return OpUsesSim(C->Op.Routine) && C->Op.SimGeneration != C->SimGeneration;
+}
 
 static void OpGoto(MBIM_CORE *C, uint32_t Step) {
   C->Op.Step = Step;
@@ -2076,6 +2155,7 @@ static void OpStart(MBIM_CORE *C, uint32_t Routine,
                     const MBIM_CORE_COMMAND *Cmd) {
   memset(&C->Op, 0, sizeof(C->Op));
   C->Op.Routine = Routine;
+  C->Op.SimGeneration = Cmd != NULL ? Cmd->SimGeneration : C->SimGeneration;
   if (Cmd != NULL) {
     C->Op.Command = *Cmd;
     C->Op.HasCommand = true;
@@ -2537,6 +2617,9 @@ static void ParseAtLine(MBIM_CORE *C, const char *Line, size_t Len) {
   case MbimAtPinQuery:
     if (LineIs(Line, Len, "+CPIN")) {
       C->Cpin = CpinFromText(Body, BodyLen);
+      if (C->Cpin == CpinNotInserted) {
+        ConfirmSimRemoval(C);
+      }
     }
     break;
   case MbimAtPinRetriesMtk:
@@ -2722,8 +2805,10 @@ static void CoreAtLine(void *Context, uint32_t Tag, const char *Line,
     }
     return;
   }
-  ParseAtLine(C, Line, Length);
-  Op->GotLine = true;
+  if (!OpLostSim(C)) {
+    ParseAtLine(C, Line, Length);
+    Op->GotLine = true;
+  }
 }
 
 static void CoreAtComplete(void *Context, uint32_t Tag, AT_RESULT Result,
@@ -2744,6 +2829,10 @@ static void CoreAtComplete(void *Context, uint32_t Tag, AT_RESULT Result,
   }
   if (Result != AtResultOk && Result != AtResultConnect) {
     C->Stats.AtFailures++;
+    if (OpUsesSim(Op->Routine) && !OpLostSim(C) &&
+        StatusFromAt(Result, ErrorCode) == MBIM_STATUS_SIM_NOT_INSERTED) {
+      ConfirmSimRemoval(C);
+    }
   }
 }
 
@@ -2824,19 +2913,27 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
   }
   AtBody(Line, Length, &Body, &BodyLen);
   if (LineIs(Line, Length, "+CREG") || LineIs(Line, Length, "+EREG")) {
-    ParseRegistration(C, REG_CS, Body, BodyLen, false);
-    C->Jobs |= JOB_REGISTRATION;
+    if (!C->SimAbsent) {
+      ParseRegistration(C, REG_CS, Body, BodyLen, false);
+      C->Jobs |= JOB_REGISTRATION;
+    }
   } else if (LineIs(Line, Length, "+CGREG") ||
              LineIs(Line, Length, "+EGREG")) {
-    ParseRegistration(C, REG_PS, Body, BodyLen, false);
-    C->Jobs |= JOB_REGISTRATION;
+    if (!C->SimAbsent) {
+      ParseRegistration(C, REG_PS, Body, BodyLen, false);
+      C->Jobs |= JOB_REGISTRATION;
+    }
   } else if (LineIs(Line, Length, "+CEREG")) {
-    ParseRegistration(C, REG_EPS, Body, BodyLen, false);
-    C->Jobs |= JOB_REGISTRATION;
+    if (!C->SimAbsent) {
+      ParseRegistration(C, REG_EPS, Body, BodyLen, false);
+      C->Jobs |= JOB_REGISTRATION;
+    }
   } else if (LineIs(Line, Length, "+ERAT") || LineIs(Line, Length, "+EPSB")) {
     C->Jobs |= JOB_REGISTRATION;
   } else if (LineIs(Line, Length, "+CPIN")) {
-    C->Cpin = CpinFromText(Body, BodyLen);
+    if (CpinFromText(Body, BodyLen) == CpinNotInserted) {
+      ConfirmSimRemoval(C);
+    }
     C->SubscriberRetries = 0;
     C->Jobs |= JOB_SUBSCRIBER;
   } else if (LineIs(Line, Length, "+ESIMS") ||
@@ -2851,13 +2948,13 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
       SignalEvaluate(C);
     }
   } else if (LineIs(Line, Length, "+CMTI")) {
-    if (AtFields(Body, BodyLen, F, 2) >= 2U && FieldU32(&F[1], &V) &&
-        C->NewSmsCount < MBIM_CORE_NEW_SMS_QUEUE) {
+    if (!C->SimAbsent && AtFields(Body, BodyLen, F, 2) >= 2U &&
+        FieldU32(&F[1], &V) && C->NewSmsCount < MBIM_CORE_NEW_SMS_QUEUE) {
       C->NewSms[C->NewSmsCount++] = V;
       C->Jobs |= JOB_SMS_NEW;
     }
   } else if (LineIs(Line, Length, "+CMT")) {
-    if (Pdu != NULL) {
+    if (!C->SimAbsent && Pdu != NULL) {
       UrcNewMessage(C, Pdu, PduLength);
     }
   } else if (LineIs(Line, Length, "+CGEV")) {
@@ -2988,9 +3085,40 @@ static void RunDeviceCaps(MBIM_CORE *C) {
   }
 }
 
+static void FinishSubscriber(MBIM_CORE *C) {
+  uint32_t Previous = C->IndicatedReadyState;
+  uint32_t State;
+  MW W;
+  if (!OpLostSim(C) && (CpinSimUsable(C->Cpin) || CpinLocked(C->Cpin))) {
+    C->SimAbsent = false;
+  }
+  State = ReadyStateNow(C);
+  C->ReadyState = State;
+  if (C->Op.HasCommand) {
+    InfoBegin(C, &W, false);
+    BuildSubscriber(C, &W, State);
+    OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+    C->IndicatedReadyState = State;
+  } else if (State != Previous) {
+    IndicateSubscriber(C);
+  }
+  if (State == MBIM_SUBSCRIBER_READY_INITIALIZED) {
+    C->SubscriberRetries = 0;
+    C->SubscriberRetryAt = 0;
+    if (Previous != MBIM_SUBSCRIBER_READY_INITIALIZED) {
+      C->Jobs |= JOB_SMS_CONFIG | JOB_REGISTRATION;
+    }
+  } else if ((State == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED ||
+              (C->SimAbsent && C->Cpin != CpinNotInserted)) &&
+             C->SubscriberRetries < MBIM_CORE_SUBSCRIBER_RETRIES) {
+    C->SubscriberRetries++;
+    C->SubscriberRetryAt = C->Now + MBIM_CORE_SUBSCRIBER_RETRY_MS;
+  }
+  OpDone(C);
+}
+
 static void RunSubscriber(MBIM_CORE *C) {
   MBIM_CORE_OP *Op = &C->Op;
-  MW W;
   switch (Op->Step) {
   case 0:
     C->Cpin = CpinUnknown;
@@ -3051,32 +3179,9 @@ static void RunSubscriber(MBIM_CORE *C) {
   case 8:
     OpGoto(C, 9);
     return;
-  default: {
-    uint32_t Previous = C->IndicatedReadyState;
-    uint32_t State = ReadyStateNow(C);
-    C->ReadyState = State;
-    if (C->Op.HasCommand) {
-      InfoBegin(C, &W, false);
-      BuildSubscriber(C, &W, State);
-      OpRespond(C, MBIM_STATUS_SUCCESS, &W);
-      C->IndicatedReadyState = State;
-    } else if (State != Previous) {
-      IndicateSubscriber(C);
-    }
-    if (State == MBIM_SUBSCRIBER_READY_INITIALIZED) {
-      C->SubscriberRetries = 0;
-      C->SubscriberRetryAt = 0;
-      if (Previous != MBIM_SUBSCRIBER_READY_INITIALIZED) {
-        C->Jobs |= JOB_SMS_CONFIG | JOB_REGISTRATION;
-      }
-    } else if (State == MBIM_SUBSCRIBER_READY_NOT_INITIALIZED &&
-               C->SubscriberRetries < MBIM_CORE_SUBSCRIBER_RETRIES) {
-      C->SubscriberRetries++;
-      C->SubscriberRetryAt = C->Now + MBIM_CORE_SUBSCRIBER_RETRY_MS;
-    }
-    OpDone(C);
+  default:
+    FinishSubscriber(C);
     return;
-  }
   }
 }
 
@@ -3933,7 +4038,32 @@ static void RunSmsNew(MBIM_CORE *C) {
 }
 
 static void RunOp(MBIM_CORE *C) {
-  switch (C->Op.Routine) {
+  uint32_t Routine = C->Op.Routine;
+  MW W;
+  if (OpLostSim(C) ||
+      (C->SimAbsent && Routine != RtSubscriber && OpUsesSim(Routine))) {
+    switch (Routine) {
+    case RtSubscriber:
+      FinishSubscriber(C);
+      return;
+    case RtRegistration:
+      InfoBegin(C, &W, false);
+      BuildRegistration(C, &W, 0);
+      OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+      break;
+    case RtPacketQuery:
+      InfoBegin(C, &W, false);
+      BuildPacketService(C, &W, 0);
+      OpRespond(C, MBIM_STATUS_SUCCESS, &W);
+      break;
+    default:
+      OpRespondStatus(C, MBIM_STATUS_SIM_NOT_INSERTED);
+      break;
+    }
+    OpDone(C);
+    return;
+  }
+  switch (Routine) {
   case RtInit:
     RunInit(C);
     break;
@@ -4174,6 +4304,7 @@ static bool TidInUse(const MBIM_CORE *C, uint32_t Tid) {
 
 static void Queue(MBIM_CORE *C, MBIM_CORE_COMMAND *Cmd, uint32_t Routine) {
   Cmd->Routine = Routine;
+  Cmd->SimGeneration = C->SimGeneration;
   if (C->PendingCount >= MBIM_CORE_PENDING_COMMANDS) {
     SendDone(C, Cmd, MBIM_STATUS_BUSY, NULL);
     return;
@@ -5032,9 +5163,7 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
     Core->InitDone = false;
     AtEngineReset(&Core->At);
     Core->Jobs = 0;
-    Core->NewSmsCount = 0;
-    Core->SubscriberRetryAt = 0;
-    Core->SmsRetryAt = 0;
+    ClearSimCache(Core);
     for (I = 0; I < Core->Config.MaxSessions; I++) {
       if (!(Core->Op.Routine == RtConnect &&
             Core->Op.Command.P.Connect.SessionId == I)) {
@@ -5042,7 +5171,7 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
       }
     }
     Core->Cpin = CpinUnknown;
-    Core->Imsi[0] = '\0';
+    Core->SimAbsent = false;
     for (I = 0; I < 3U; I++) {
       Core->RegStat[I] = REG_UNKNOWN;
       Core->RegAct[I] = VALUE_UNKNOWN;
@@ -5050,7 +5179,6 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
     Core->AttachState = ATTACH_UNKNOWN;
     Core->CsqRssi = VALUE_UNKNOWN;
     Core->Rsrp = VALUE_UNKNOWN;
-    Core->SmsStorageKnown = false;
     if (Core->IndicatedReadyState != MBIM_SUBSCRIBER_READY_NOT_INITIALIZED) {
       IndicateSubscriber(Core);
     }

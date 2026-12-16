@@ -263,6 +263,7 @@ MTK_WLAN_STATUS MtkWlanCoreService(MTK_WLAN_CORE *Core, uint32_t InterruptStatus
 void MtkWlanCoreTick(MTK_WLAN_CORE *Core);
 
 MTK_WLAN_STATUS MtkWlanSetAddress(MTK_WLAN_CORE *Core, const uint8_t Address[MTK_WLAN_ETH_ALEN]);
+/* After a pending radio-off request, retry once the firmware scan drains. */
 MTK_WLAN_STATUS MtkWlanSetRadio(MTK_WLAN_CORE *Core, bool On);
 MTK_WLAN_STATUS MtkWlanSetPowerMode(MTK_WLAN_CORE *Core, MTK_WLAN_POWER_MODE Mode);
 /* Two-letter ISO 3166 code ("00" world) for the firmware channel plan. */

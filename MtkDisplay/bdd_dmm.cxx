@@ -540,7 +540,13 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetVidPnSourceVisibility(_In_ CONST DXGKARG_SETVI
         // Store current visibility so it can be dealt with during Present call
         m_CurrentModes[SourceId].Flags.SourceNotVisible = !(pSetVidPnSourceVisibility->Visible);
     }
-    if (pSetVidPnSourceVisibility->Visible && (wasHidden || retry)) RestoreVisibleFrame();
+    if (pSetVidPnSourceVisibility->Visible) {
+        if (wasHidden || retry) RestoreVisibleFrame();
+        (VOID)RestoreBacklight();
+    } else {
+        ++m_BrightnessGeneration;
+        BlankBacklight();
+    }
     WritePowerRecord(guard,r);
 
     return STATUS_SUCCESS;

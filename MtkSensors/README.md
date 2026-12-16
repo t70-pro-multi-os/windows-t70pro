@@ -29,7 +29,9 @@ the device only when that record is complete.
 - Prepare: READY handshake (up to three sends within one five-second
   window, without resetting the shared SCP), ring headers, `SHARE_MEMORY` (two frames, as
   stock), `TIMESYNC`, sensor list, stored calibration (`CONFIG`), then one
-  SensorsCx sensor per listed hub type.
+  SensorsCx sensor per listed hub type. The driver combines partial list
+  replies from the same boot or restart. It preserves the first accepted
+  identity and gain for each type during that discovery window.
 - Start/stop: `ENABLE` with the report interval (decimated above the
   hub's slowest useful rate); `DISABLE`.
 - Accelerometer batching is opt-in via SensorsCx. The stock ENABLE frame

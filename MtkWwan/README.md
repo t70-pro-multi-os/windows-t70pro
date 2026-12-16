@@ -7,13 +7,16 @@ python3 Windows/MtkWwan/build-mdm.py --output-dir /path/to/new/output
 python3 Windows/MtkWwan/test-ring.py
 ```
 
-`MtkMdm` 0.1.5.4 binds to the combined modem device `ACPI\HANA67B8`. Use
+`MtkMdm` 0.1.5.5 binds to the combined modem device `ACPI\HANA67B8`. Use
 the matching UEFI MDM0 SSDT, CCCI runtime handoff and modem PRM, together
 with `MtkSpm` 0.1.2.2. The CCCI transport verifies the reserved LK tag and
 shared-memory ranges before programming the modem. It performs the HS1 and
 HS2 startup, exposes MBIM over the modem's UART2 channel and transfers raw
 IPv4 and IPv6 over the DPMAIF v1 queues. Windows assigns the PDP sessions
-through MBBCx. The modem file service stores per-device files in the Windows
+through MBBCx. When the modem confirms SIM removal, the driver clears the
+subscriber and network state and drops active data sessions. It drains any AT
+command in progress before handling new requests. The SIM event notifications
+trigger a fresh subscriber query. The modem file service stores per-device files in the Windows
 device data directory, with drive roots named `MD-Z`, `MD-X`, etc. Device
 calibration and provisioning data must match the modem on the tablet.
 

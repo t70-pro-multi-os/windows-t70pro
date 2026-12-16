@@ -377,7 +377,7 @@ static struct {
   ULONG Partner,NowMs,VbusOffAt,DischargeMs;
   ULONG FailTcpc,FailCharger,FailPin,FailMotp,FailRx;
   BOOLEAN DetachOnDpdmWrite;
-  ULONG Transfers,ChargerWrites,PinWrites,MotpCalls;
+  ULONG Transfers,ChargerWrites,PinWrites,BoostPinWrites,MotpCalls;
   /* PD: transmissions (no partner answers them) and the last transmit buffer. */
   ULONG PdTransmits,PdHardResets;
   UCHAR PdTx[32];
@@ -1834,7 +1834,7 @@ static NTSTATUS UsbTestBoardGpio(ULONG Device,ULONG Code,PWDF_MEMORY_DESCRIPTOR 
   if(UsbTestBoard.FailPin) {UsbTestBoard.FailPin--;return STATUS_IO_TIMEOUT;}
   Data=Input->u.BufferType.Buffer;CHECK(*Data<=1);
   if(Device==USB_TC_PIN48) UsbTestBoard.Pin48=*Data;
-  else UsbTestBoard.Pin86=*Data;
+  else {UsbTestBoard.Pin86=*Data;UsbTestBoard.BoostPinWrites++;}
   UsbTestBoard.PinWrites++;UsbTestBoardLog(Device,0,*Data);
   (void)UsbTestBoardVbus();
   return STATUS_SUCCESS;
@@ -6735,8 +6735,11 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   UsbTestBoard.Partner=BoardNone;
   CHECK(UsbTestTcRunUntil(D,UsbTcIdle,3000));
   CHECK(!UsbTestBoardVbus() && UsbTestBoardSinkPresentation() && !B->ClientAskedBoost);
+  UsbTestGpioMode=GpioAbsent;
+  ULONG EarlyBoostWrites=UsbTestBoard.BoostPinWrites;
   UsbTestBoard.Partner=BoardCharger1;
   UsbTestTcTick(D);
+  CHECK(D->Tc.State==UsbTcSinking && D->Tc.EarlySink && !D->Tc.Pd.Caps);
   CHECK(B->Input.Kind==MtkChargerInputTypec && B->Input.Rp==MtkChargerRpDefault);
   UsbTestBoard.Sc[0x0b]=4;UsbTestBoard.Sc[0x11]=0x98;
   (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
@@ -6761,6 +6764,14 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   UsbTestTcRun(D,10);
   CHECK(D->Tc.Pd.Contract.Valid && B->Input.Kind==MtkChargerInputPdFixed);
   CHECK(B->Input.VoltageMv==9000 && B->Input.CurrentMa==2000);
+  CHECK(UsbTestGpioMode==GpioAbsent && D->Tc.EarlySink);
+  CHECK(UsbTestBoard.BoostPinWrites==EarlyBoostWrites && !UsbTestBoard.Pin86);
+  CHECK(B->VbusState==MtkChargerVbusOff && !(UsbTestBoard.Sc[3]&MTK_SC8989X_OTG_REG03_BOOST_MASK));
+  ULONG ContractCount=D->Tc.Pd.Contracts;
+  UsbTestGpioMode=GpioOne;
+  UsbTestTcRun(D,USB_TC_SOURCE_CHECK_MS+100);
+  CHECK(!D->Tc.EarlySink && D->Tc.Pd.Contract.Valid && D->Tc.Pd.Contracts==ContractCount &&
+        (D->Tc.Pd.Caps&USB_PD_CAN_DR_TO_DFP));
   if(Connector)
     CHECK(UsbTestUcm.Attaches==2&&UsbTestUcm.Detaches==1&&UsbTestUcm.Partner==UcmTypeCPartnerDfp&&
           UsbTestUcm.Contracts==1&&UsbTestUcm.SourceCaps==2&&UsbTestUcm.Rdo==D->Tc.Pd.Contract.Rdo);

@@ -318,6 +318,8 @@ static void BacklightControl() {
           Count==103 && Levels[0]==50 && Levels[1]==50 && Levels[103]==0xff);
     for (ULONG Index=0;Index<101;Index++) CHECK(Levels[2+Index]==Index);
     CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_SUCCESS && Level==50);
+    DXGKARG_SETVIDPNSOURCEVISIBILITY Visibility={0,TRUE};
+    CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(Context,&Visibility)==STATUS_SUCCESS);
     CHECK(Brightness.SetBrightness(Brightness.Context,101)==STATUS_INVALID_PARAMETER && !RampDelays);
     CHECK(Brightness.SetBrightness(Brightness.Context,90)==STATUS_SUCCESS &&
           RampDelays==15 && Pwm[0x1c/4]==((3686U<<16)|0x0fffU) && !Pwm[0x0c/4]);
@@ -337,17 +339,39 @@ static void BacklightControl() {
     CHECK(Brightness.SetBrightness(Brightness.Context,80)==STATUS_SUCCESS && RampDelays==BeforeDelays);
     CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_SUCCESS && Level==80);
 
-    ULONG BeforeWave=Pwm[0x1c/4],BeforeAcpi=PwmAcpiCalls;
+    ULONG BeforeAcpi=PwmAcpiCalls;
     CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD3,PowerActionSleep)==STATUS_SUCCESS);
-    CHECK(Brightness.SetBrightness(Brightness.Context,18)==STATUS_DEVICE_NOT_READY &&
-          Pwm[0x1c/4]==BeforeWave && PwmAcpiCalls==BeforeAcpi);
+    CHECK(Pwm[0x1c/4]==0x0fffU && PwmAcpiCalls==BeforeAcpi+1 && PwmMapped);
+    BeforeAcpi=PwmAcpiCalls;
+    CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_SUCCESS && Level==80);
+    CHECK(Brightness.SetBrightness(Brightness.Context,18)==STATUS_SUCCESS &&
+          Pwm[0x1c/4]==0x0fffU && PwmAcpiCalls==BeforeAcpi);
+    CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_SUCCESS && Level==18);
+    CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD3,PowerActionSleep)==STATUS_SUCCESS &&
+          PwmAcpiCalls==BeforeAcpi);
     CHECK(Brightness.GetPossibleBrightness(Brightness.Context,sizeof(Levels),&Count,Levels)==STATUS_SUCCESS &&
           Count==103 && PwmAcpiCalls==BeforeAcpi);
-    CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
     PwmClockReady=FALSE;
-    CHECK(Brightness.SetBrightness(Brightness.Context,18)==STATUS_DEVICE_NOT_READY &&
-          Pwm[0x1c/4]==BeforeWave);
+    CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS &&
+          Pwm[0x1c/4]==0x0fffU);
+    CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_SUCCESS && Level==18);
+    CHECK(Brightness.SetBrightness(Brightness.Context,20)==STATUS_DEVICE_NOT_READY &&
+          Pwm[0x1c/4]==0x0fffU);
     PwmClockReady=TRUE;
+    CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS &&
+          Pwm[0x1c/4]==((819U<<16)|0x0fffU));
+
+    Visibility.Visible=FALSE;
+    CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(Context,&Visibility)==STATUS_SUCCESS &&
+          Pwm[0x1c/4]==0x0fffU);
+    CHECK(Brightness.SetBrightness(Brightness.Context,32)==STATUS_SUCCESS &&
+          Pwm[0x1c/4]==0x0fffU);
+    CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD3,PowerActionSleep)==STATUS_SUCCESS);
+    CHECK(Registered.DxgkDdiSetPowerState(Context,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS &&
+          Pwm[0x1c/4]==0x0fffU);
+    Visibility.Visible=TRUE;
+    CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(Context,&Visibility)==STATUS_SUCCESS &&
+          Pwm[0x1c/4]==((1311U<<16)|0x0fffU));
 
     DXGK_BRIGHTNESS_INTERFACE Legacy={};
     Query.InterfaceType=&GUID_DEVINTERFACE_BRIGHTNESS;
@@ -357,6 +381,12 @@ static void BacklightControl() {
     CHECK(Registered.DxgkDdiQueryInterface(Context,&Query)==STATUS_SUCCESS &&
           Legacy.Size==sizeof(Legacy) && PwmMaps==2);
 
+    Visibility.Visible=FALSE;
+    CHECK(Registered.DxgkDdiSetVidPnSourceVisibility(Context,&Visibility)==STATUS_SUCCESS &&
+          Pwm[0x1c/4]==0x0fffU);
+    DXGK_DISPLAY_INFORMATION Handoff={};
+    CHECK(Registered.DxgkDdiStopDeviceAndReleasePostDisplayOwnership(Context,0,&Handoff)==STATUS_SUCCESS &&
+          Pwm[0x1c/4]==((1311U<<16)|0x0fffU));
     CHECK(Registered.DxgkDdiRemoveDevice(Context)==STATUS_SUCCESS &&
           !PwmMapped && PwmUnmaps==1 && Frees==1);
     CHECK(Brightness.GetBrightness(Brightness.Context,&Level)==STATUS_DEVICE_NOT_READY);

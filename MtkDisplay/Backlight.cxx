@@ -186,6 +186,42 @@ NTSTATUS BASIC_DISPLAY_DRIVER::OpenBacklight()
     return STATUS_SUCCESS;
 }
 
+// Called with the present mutex held. A repeated blank keeps the brightness
+// saved before the first blank, even if the earlier PWM write failed.
+VOID BASIC_DISPLAY_DRIVER::BlankBacklight()
+{
+    PAGED_CODE();
+    m_BacklightInhibited=TRUE;
+    if (!IsScanoutReady() || !NT_SUCCESS(OpenBacklight()) ||
+        !NT_SUCCESS(BacklightClockReady()))
+        return;
+
+    const MTK_BACKLIGHT_PWM_IO Io={m_Backlight,ReadPwm,WritePwm,&m_BacklightState};
+    if (!m_BacklightLevelSaved) {
+        uint32_t Level=0;
+        if (MtkBacklightRecover(&Io)!=MtkBacklightOk ||
+            MtkBacklightGetLevel(&Io,&Level)!=MtkBacklightOk)
+            return;
+        m_BacklightSavedLevel=static_cast<UCHAR>(Level);
+        m_BacklightLevelSaved=TRUE;
+    }
+    (VOID)MtkBacklightSetLevel(&Io,0);
+}
+
+NTSTATUS BASIC_DISPLAY_DRIVER::RestoreBacklight()
+{
+    PAGED_CODE();
+    m_BacklightInhibited=FALSE;
+    if (!m_BacklightLevelSaved) return STATUS_SUCCESS;
+    if (!m_Backlight || !IsScanoutReady()) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS Status=BacklightClockReady();
+    if (!NT_SUCCESS(Status)) return Status;
+    const MTK_BACKLIGHT_PWM_IO Io={m_Backlight,ReadPwm,WritePwm,&m_BacklightState};
+    Status=BacklightStatus(MtkBacklightSetLevel(&Io,m_BacklightSavedLevel));
+    if (NT_SUCCESS(Status)) m_BacklightLevelSaved=FALSE;
+    return Status;
+}
+
 VOID BASIC_DISPLAY_DRIVER::CloseBacklight()
 {
     PAGED_CODE();
@@ -194,7 +230,8 @@ VOID BASIC_DISPLAY_DRIVER::CloseBacklight()
         MmUnmapIoSpace(m_Backlight,MTK_BACKLIGHT_PWM_BYTES);
         m_Backlight=NULL;
     }
-    m_BacklightLevels=m_BacklightDefault=0;
+    m_BacklightLevels=m_BacklightDefault=m_BacklightSavedLevel=0;
+    m_BacklightLevelSaved=m_BacklightInhibited=FALSE;
     m_SmoothBrightness=TRUE;
 }
 
@@ -265,7 +302,12 @@ NTSTATUS BASIC_DISPLAY_DRIVER::GetBrightness(PUCHAR Level)
     if (!Level) return STATUS_INVALID_PARAMETER;
     MTK_DISPLAY_GUARD Guard(&m_PresentMutex);
     if (!Guard.Acquired) return STATUS_DEVICE_BUSY;
-    if (!m_Backlight || !IsScanoutReady()) return STATUS_DEVICE_NOT_READY;
+    if (!m_Backlight) return STATUS_DEVICE_NOT_READY;
+    if (m_BacklightLevelSaved) {
+        *Level=m_BacklightSavedLevel;
+        return STATUS_SUCCESS;
+    }
+    if (!IsScanoutReady()) return STATUS_DEVICE_NOT_READY;
     NTSTATUS Status=BacklightClockReady();
     if (!NT_SUCCESS(Status)) return Status;
     const MTK_BACKLIGHT_PWM_IO Io={m_Backlight,ReadPwm,WritePwm,&m_BacklightState};
@@ -286,10 +328,20 @@ NTSTATUS BASIC_DISPLAY_DRIVER::SetBrightness(UCHAR Level)
     {
         MTK_DISPLAY_GUARD Guard(&m_PresentMutex);
         if (!Guard.Acquired) return STATUS_DEVICE_BUSY;
-        if (!m_Backlight || !IsScanoutReady()) return STATUS_DEVICE_NOT_READY;
+        if (!m_Backlight || !IsDriverActive()) return STATUS_DEVICE_NOT_READY;
+        if (!IsScanoutReady() || m_BacklightInhibited) {
+            ++m_BrightnessGeneration;
+            m_BacklightSavedLevel=Level;
+            m_BacklightLevelSaved=TRUE;
+            return STATUS_SUCCESS;
+        }
+        Generation=++m_BrightnessGeneration;
+        if (m_BacklightLevelSaved) {
+            m_BacklightSavedLevel=Level;
+            return RestoreBacklight();
+        }
         NTSTATUS Status=BacklightClockReady();
         if (!NT_SUCCESS(Status)) return Status;
-        Generation=++m_BrightnessGeneration;
         const MTK_BACKLIGHT_PWM_IO Io={m_Backlight,ReadPwm,WritePwm,&m_BacklightState};
         if (!m_SmoothBrightness) return BacklightStatus(MtkBacklightSetLevel(&Io,Level));
         Status=BacklightStatus(MtkBacklightRecover(&Io));

@@ -59,8 +59,13 @@ It exposes the WDDM version 1 and 2 brightness interfaces for the internal
 target. Both firmware defaults use the inherited startup duty. Version 2
 provides timed percentage ramps for Windows ambient-light brightness.
 A new brightness request or display power transition cancels an older ramp.
-Adapter stop releases the PWM mapping. The platform boot path supplies the
-panel and DSI initialization.
+Source hide and monitor or adapter D1–D3 set the owned PWM duty to zero.
+Brightness changes received while dark update the saved level. The driver
+restores it after visible D0 scanout is ready, or on POST handback with the
+PWM clock available. A clock or readback failure leaves restoration pending
+for a later D0, visibility notification or brightness request. Adapter stop
+releases the PWM mapping. The platform boot path supplies panel and DSI
+initialization.
 
 Build: `../.venv/bin/python Windows/build.py --display` from the repository root
 (use `/home/builder/teclast-t70pro/.venv/bin/python` for this workspace).
