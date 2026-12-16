@@ -546,8 +546,18 @@ int main(void) {
   Plug(&Chip, 10600);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
   CHECK(Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP);
+  /* REG0B still sees input, but REG11 has no usable ADC value. */
+  Chip.Regs[0x11] = 0x80U;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.VbusPresent);
+  CHECK(Core.OvpStop && Chip.Pin == 1 &&
+        (Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP));
+  /* A stale low ADC result without VBUS_GD also cannot release the stop. */
+  Chip.Regs[0x11] = 24U;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Core.OvpStop && Chip.Pin == 1 && !Core.Target.ChargeEnable);
   Plug(&Chip, 5000);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 0);
+  CHECK(!Core.OvpStop && !(Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP));
 
   /* Boosting: the kick is the only write. */
   Writes = Chip.Writes;
