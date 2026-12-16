@@ -694,11 +694,12 @@ TcPdCaps(USB_TC *Tc, uint8_t PowerRole, uint8_t DataRole)
 }
 
 int
-UsbTcRequestDataRole(USB_TC *Tc, uint8_t Role)
+UsbTcRequestRoleSwap(USB_TC *Tc, USB_PD_SWAP_KIND Kind, uint8_t Role)
 {
-  if (!Tc->UrsData || !Tc->PdOn || Tc->State != UsbTcSinking) return 0;
+  if (!Tc->UrsData || !Tc->PdOn || !Tc->Token || Tc->Stopping || Tc->PdRecover ||
+      (Tc->State != UsbTcSinking && Tc->State != UsbTcSourcing)) return 0;
   Tc->Pd.Caps = TcPdCaps(Tc, Tc->Pd.PowerRole, Tc->Pd.DataRole);
-  return UsbPdRequestDataRole(&Tc->Pd, Role, TcNow(Tc));
+  return UsbPdRequestRoleSwap(&Tc->Pd, Kind, Role, TcNow(Tc));
 }
 
 static int
@@ -790,11 +791,15 @@ TcPdVbus(void *Context)
   USB_TC *Tc = (USB_TC *)Context;
   uint8_t Power, Vendor;
 
-  if (TcRead8(Tc, TC_REG_POWER, &Power) || TcRead8(Tc, TC_REG_VENDOR, &Vendor)) {
+  const uint8_t Detect = MTK_MUSB_PLATFORM_HUSB311_VBUS_DETECTION_ENABLED;
+
+  if (TcRead8(Tc, TC_REG_POWER, &Power) || TcRead8(Tc, TC_REG_VENDOR, &Vendor) ||
+      (Power & (MTK_MUSB_PLATFORM_HUSB311_TCPC_INITIALIZING | Detect)) != Detect) {
     return USB_PD_VBUS_BETWEEN;
   }
   if (SpHusb311VbusSafe0V(Power, Vendor)) return USB_PD_VBUS_SAFE0V;
-  return (Power & MTK_MUSB_PLATFORM_HUSB311_VBUS_PRESENT) != 0U ?
+  return (Power & MTK_MUSB_PLATFORM_HUSB311_VBUS_PRESENT) != 0U &&
+         !(Vendor & MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) ?
     USB_PD_VBUS_PRESENT : USB_PD_VBUS_BETWEEN;
 }
 
@@ -1467,7 +1472,14 @@ TcSinking(USB_TC *Tc)
 
   if (Tc->Stopping) return TcEnterReleasing(Tc, Tc->Husb.Sink ? 2U : 0U);
   if (Tc->PdOn) {
-    if (Tc->UrsData) Tc->Pd.Caps = TcPdCaps(Tc, Tc->Pd.PowerRole, Tc->Pd.DataRole);
+    if (Tc->UrsData) {
+      Tc->Pd.Caps = TcPdCaps(Tc, Tc->Pd.PowerRole, Tc->Pd.DataRole);
+      if (Tc->Pd.SwapResult == UsbPdSwapPending && Tc->Pd.SwapKind == UsbPdPowerRoleSwap &&
+          Tc->Pd.State == UsbPdSnkReady && Tc->Io.SourcePowerReady &&
+          !Tc->Io.SourcePowerReady(Tc->Io.Context)) {
+        Tc->Pd.Caps &= ~USB_PD_CAN_PR_SWAP;
+      }
+    }
     Now = TcNow(Tc);
     PdDelay = UsbPdStep(&Tc->Pd, Now);
     if (PdDelay > USB_TC_SOURCE_CHECK_MS) PdDelay = USB_TC_SOURCE_CHECK_MS;

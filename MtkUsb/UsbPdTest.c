@@ -1017,7 +1017,7 @@ StartDataSink(uint8_t Rev)
 static int
 DataSwapSent(void)
 {
-  return Pd.State == UsbPdDrSwapSend && Pd.Entered && (S.Last.Header & 0x1FU) == 9U;
+  return Pd.State == UsbPdSendRoleSwap && Pd.Entered && (S.Last.Header & 0x1FU) == 9U;
 }
 
 static void
@@ -1032,72 +1032,202 @@ TestLocalDataSwap(void)
   Transmits = S.Sent;
   Contract = Pd.Contract;
   S.SinkTxOk = 0;
-  CHECK(UsbPdRequestDataRole(&Pd, USB_PD_ROLE_DFP, S.Now));
-  CHECK(!UsbPdRequestDataRole(&Pd, USB_PD_ROLE_DFP, S.Now));
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_DFP, S.Now));
+  CHECK(!UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_DFP, S.Now));
   Run(100U);
-  CHECK(Pd.DataSwap == UsbPdDataSwapPending && S.Sent == Transmits && S.DataRole == USB_PD_ROLE_UFP);
+  CHECK(Pd.SwapResult == UsbPdSwapPending && S.Sent == Transmits && S.DataRole == USB_PD_ROLE_UFP);
   S.SinkTxOk = 1;
   RunUntil(DataSwapSent, 50U);
-  CHECK(S.DataRole == USB_PD_ROLE_UFP && Pd.DataSwap == UsbPdDataSwapPending);
+  CHECK(S.DataRole == USB_PD_ROLE_UFP && Pd.SwapResult == UsbPdSwapPending);
   Queue(1U, 3U, 0U, 0);
   Run(12U);
-  CHECK(Pd.DataSwap == UsbPdDataSwapSucceeded && Pd.State == UsbPdSnkReady &&
+  CHECK(Pd.SwapResult == UsbPdSwapSucceeded && Pd.State == UsbPdSnkReady &&
         Pd.DataRole == USB_PD_ROLE_DFP && S.DataRole == USB_PD_ROLE_DFP);
   CHECK(!memcmp(&Contract, &Pd.Contract, sizeof(Contract)) && S.Inputs == Inputs &&
         !S.PresentCalls && !S.Boost && S.PowerRole == USB_PD_ROLE_SINK);
   Queue(1U, 9U, 0U, 0); /* a partner may not undo the Windows-selected role */
   Run(12U);
   CHECK(S.Rejects == 1U && Pd.DataRole == USB_PD_ROLE_DFP);
-  CHECK(UsbPdRequestDataRole(&Pd, USB_PD_ROLE_UFP, S.Now));
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_UFP, S.Now));
   RunUntil(DataSwapSent, 50U);
   Queue(1U, 3U, 0U, 0);
   S.Queue[S.Queued - 1U].Header &= (uint16_t)~(1U << 5); /* peer is now UFP */
   Run(12U);
-  CHECK(Pd.DataSwap == UsbPdDataSwapSucceeded && Pd.DataRole == USB_PD_ROLE_UFP &&
+  CHECK(Pd.SwapResult == UsbPdSwapSucceeded && Pd.DataRole == USB_PD_ROLE_UFP &&
         Pd.Swaps == 2U && S.Inputs == Inputs && !S.Boost);
 
   for (I = 0U; I < sizeof(Refusals); ++I) {
     StartDataSink(I == 1U ? 1U : 2U);
     S.SinkTxOk = 1;
     Contract = Pd.Contract;
-    CHECK(UsbPdRequestDataRole(&Pd, USB_PD_ROLE_DFP, S.Now));
+    CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_DFP, S.Now));
     RunUntil(DataSwapSent, 50U);
     if (Refusals[I]) Queue(1U, Refusals[I], 0U, 0);
     Run(75U);
-    CHECK(Pd.DataSwap == UsbPdDataSwapFailed && Pd.DataRole == USB_PD_ROLE_UFP &&
+    CHECK(Pd.SwapResult == UsbPdSwapFailed && Pd.DataRole == USB_PD_ROLE_UFP &&
           Pd.State == UsbPdSnkReady && Pd.Swaps == 0U && !S.HardResets);
     CHECK(!memcmp(&Contract, &Pd.Contract, sizeof(Contract)));
   }
 
   StartDataSink(2U);
   Transmits = S.Sent;
-  CHECK(UsbPdRequestDataRole(&Pd, USB_PD_ROLE_DFP, S.Now));
-  Run(USB_PD_T_DATA_SWAP_QUEUE + 15U);
-  CHECK(Pd.DataSwap == UsbPdDataSwapFailed && S.Sent == Transmits && Pd.Contract.Valid);
-  CHECK(UsbPdRequestDataRole(&Pd, USB_PD_ROLE_DFP, S.Now));
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_DFP, S.Now));
+  Run(USB_PD_T_ROLE_SWAP_QUEUE + 15U);
+  CHECK(Pd.SwapResult == UsbPdSwapFailed && S.Sent == Transmits && Pd.Contract.Valid);
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_DFP, S.Now));
   UsbPdStop(&Pd);
-  CHECK(Pd.DataSwap == UsbPdDataSwapFailed && Pd.State == UsbPdOff);
+  CHECK(Pd.SwapResult == UsbPdSwapFailed && Pd.State == UsbPdOff);
   StartSink();
-  CHECK(Pd.DataSwap == UsbPdDataSwapIdle && !Pd.DataRoleFixed);
+  CHECK(Pd.SwapResult == UsbPdSwapIdle && !Pd.DataRoleFixed);
 
   StartDataSink(2U);
   S.SinkTxOk = 1;
-  CHECK(UsbPdRequestDataRole(&Pd, USB_PD_ROLE_DFP, S.Now));
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_DFP, S.Now));
   RunUntil(DataSwapSent, 50U);
   QueueHardReset(1U);
   Run(12U);
-  CHECK(Pd.DataSwap == UsbPdDataSwapFailed && Pd.State == UsbPdSnkToDefault &&
+  CHECK(Pd.SwapResult == UsbPdSwapFailed && Pd.State == UsbPdSnkToDefault &&
         Pd.DataRole == USB_PD_ROLE_UFP);
 
   StartDataSink(2U);
   S.SinkTxOk = 1;
-  CHECK(UsbPdRequestDataRole(&Pd, USB_PD_ROLE_DFP, S.Now));
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_DFP, S.Now));
   RunUntil(DataSwapSent, 50U);
   S.FailSetRoles = 1;
   Queue(1U, 3U, 0U, 0);
   Run(12U);
-  CHECK(Pd.DataSwap == UsbPdDataSwapFailed && Pd.State == UsbPdErrorRecovery &&
+  CHECK(Pd.SwapResult == UsbPdSwapFailed && Pd.State == UsbPdErrorRecovery &&
         Pd.DataRole == USB_PD_ROLE_UFP && S.ErrorRecoveries == 1);
+}
+
+static int
+PowerSwapSent(void)
+{
+  return Pd.State == UsbPdSendRoleSwap && Pd.Entered && (S.Last.Header & 0x1FU) == 10U;
+}
+
+static void
+StartPowerSource(void)
+{
+  Reset(PartnerSink, 2U, 1);
+  StartSource(0, USB_PD_CAN_PR_SWAP);
+  RunUntil(Discovered, 1500U);
+  CHECK(S.SinkTxShown == 1 && Pd.Contract.Valid && S.Boost);
+}
+
+static void
+TestLocalPowerSwap(void)
+{
+  static const uint8_t Refusals[] = {0, 4, 12, 16}; /* silence, Reject, Wait, Not_Supported */
+  unsigned PsRdys, InputChanges, Transmits, I;
+
+  StartDataSink(2U);
+  Pd.Caps |= USB_PD_CAN_PR_SWAP;
+  InputChanges = S.Inputs;
+  Transmits = S.Sent;
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdPowerRoleSwap, USB_PD_ROLE_SOURCE, S.Now));
+  CHECK(!UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_DFP, S.Now));
+  Run(25U);
+  CHECK(S.Sent == Transmits && Pd.SwapResult == UsbPdSwapPending && S.Inputs == InputChanges);
+  S.SinkTxOk = 1;
+  RunUntil(PowerSwapSent, 50U);
+  CHECK(!S.Boost && S.Inputs == InputChanges && Pd.Contract.Valid);
+  Queue(1U, 3U, 0U, 0);
+  Run(12U);
+  CHECK(Pd.State == UsbPdPrsSnkWaitOff && !Pd.Contract.Valid && S.InputMa == 0U &&
+        Pd.SwapResult == UsbPdSwapPending && !S.Boost);
+  PsRdys = S.PsRdys;
+  Queue(1U, 6U, 0U, 0); /* The old source says it is done while VBUS is still high. */
+  Run(20U);
+  CHECK(Pd.State == UsbPdPrsSnkOn && !S.Boost && !S.PresentCalls && S.PsRdys == PsRdys);
+  S.PartnerVbus = 0;
+  S.VbusOffAt = S.Now;
+  S.WaitForRd = 1;
+  Run(30U);
+  CHECK(!S.Boost && S.PresentCalls == 1U && S.PsRdys == PsRdys);
+  S.WaitForRd = 0;
+  Run(12U);
+  CHECK(Pd.SwapResult == UsbPdSwapSucceeded && S.Boost && !S.PartnerVbus &&
+        S.PowerRole == USB_PD_ROLE_SOURCE && S.DataRole == USB_PD_ROLE_UFP);
+  CHECK(S.PresentedAt - S.VbusOffAt >= 20U && S.PsRdys == PsRdys + 1U &&
+        S.LastPsRdyOrder > S.PresentOrder && Pd.Swaps == 1U);
+  S.Kind = PartnerSink;
+  S.NextId = 0U;
+  S.LastOurId = -1;
+  S.Rdo = 0x1300C832U;
+  RunUntil(SrcReady, 600U);
+  Queue(1U, 10U, 0U, 0); /* the OS-selected power role persists */
+  Run(18U);
+  CHECK(S.Rejects == 1U && S.Boost && Pd.PowerRoleFixed);
+
+  StartPowerSource();
+  uint32_t Queued = S.Now;
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdPowerRoleSwap, USB_PD_ROLE_SINK, S.Now));
+  RunUntil(PowerSwapSent, 80U);
+  CHECK(S.Last.At - Queued >= USB_PD_T_SINK_TX && !S.SinkTxShown && S.Boost);
+  Queue(1U, 3U, 0U, 0);
+  Run(72U);
+  CHECK(Pd.State == UsbPdPrsSrcOff && S.PresentCalls == 1U && !S.Boost &&
+        Pd.SwapResult == UsbPdSwapPending && S.DataRole == USB_PD_ROLE_DFP);
+  S.Kind = PartnerCharger;
+  Queue(1U, 6U, 0U, 0);
+  Run(20U);
+  CHECK(Pd.SwapResult == UsbPdSwapPending); /* PS_RDY alone is insufficient */
+  S.PartnerVbus = 1;
+  Run(12U);
+  CHECK(Pd.SwapResult == UsbPdSwapSucceeded && Pd.State == UsbPdSnkWaitCaps &&
+        Pd.Swaps == 1U && S.PowerRole == USB_PD_ROLE_SINK &&
+        S.DataRole == USB_PD_ROLE_DFP && !S.Boost);
+
+  for (I = 0; I < sizeof(Refusals); ++I) {
+    StartPowerSource();
+    PsRdys = S.PsRdys;
+    CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdPowerRoleSwap, USB_PD_ROLE_SINK, S.Now));
+    RunUntil(PowerSwapSent, 80U);
+    if (Refusals[I]) Queue(1U, Refusals[I], 0U, 0);
+    Run(65U);
+    CHECK(Pd.SwapResult == UsbPdSwapFailed && S.Boost && S.SinkTxShown &&
+          Pd.Contract.Valid && !S.PresentCalls && S.PsRdys == PsRdys &&
+          Pd.PowerRole == USB_PD_ROLE_SOURCE && Pd.Swaps == 0U);
+  }
+
+  StartPowerSource();
+  PsRdys = S.PsRdys;
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdPowerRoleSwap, USB_PD_ROLE_SINK, S.Now));
+  RunUntil(PowerSwapSent, 80U);
+  S.PartnerVbus = 1; /* a stuck rail after BAT0 disables its boost */
+  Queue(1U, 3U, 0U, 0);
+  Run(USB_PD_T_SRC_TRANSITION + USB_PD_T_SAFE0V + 20U);
+  CHECK(Pd.SwapResult == UsbPdSwapFailed && Pd.State == UsbPdErrorRecovery &&
+        !S.Boost && !S.PresentCalls && S.PsRdys == PsRdys);
+
+  StartPowerSource();
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdPowerRoleSwap, USB_PD_ROLE_SINK, S.Now));
+  RunUntil(PowerSwapSent, 80U);
+  Queue(1U, 3U, 0U, 0);
+  Run(72U);
+  S.Kind = PartnerCharger;
+  Queue(1U, 6U, 0U, 0); /* the new source never raises VBUS */
+  Run(USB_PD_T_PS_SOURCE_ON + 20U);
+  CHECK(Pd.SwapResult == UsbPdSwapFailed && Pd.State == UsbPdErrorRecovery && !S.Boost);
+
+  StartDataSink(2U);
+  Pd.Caps |= USB_PD_CAN_PR_SWAP;
+  S.SinkTxOk = 1;
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdPowerRoleSwap, USB_PD_ROLE_SOURCE, S.Now));
+  RunUntil(PowerSwapSent, 50U);
+  Queue(1U, 3U, 0U, 0);
+  Run(12U);
+  CHECK(Pd.State == UsbPdPrsSnkWaitOff);
+  S.FailReads = 2000U;
+  Run(USB_PD_T_PS_SOURCE_OFF + USB_PD_T_PS_SOURCE_ON + 40U);
+  CHECK(Pd.SwapResult == UsbPdSwapFailed && Pd.State == UsbPdErrorRecovery && !S.Boost);
+
+  StartDataSink(2U);
+  Pd.Caps |= USB_PD_CAN_PR_SWAP;
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdPowerRoleSwap, USB_PD_ROLE_SOURCE, S.Now));
+  UsbPdStop(&Pd);
+  CHECK(Pd.SwapResult == UsbPdSwapFailed && !S.Boost);
 }
 
 /* PD 3.0 requests answered from the stock data; PD 2.0 gets Reject. */
@@ -1207,6 +1337,7 @@ main(void)
   TestChargerSink();
   TestSwapsAndResets();
   TestLocalDataSwap();
+  TestLocalPowerSwap();
   TestPd3Requests();
   TestIoErrors();
   printf("USB PD engine: %u checks passed (alternate mode adapter, sinks without PD, "
