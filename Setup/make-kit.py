@@ -685,6 +685,11 @@ def main():
     if a.boot_b:
         (out / 'boot_b.img').write_bytes(boot)
         (out / 'firmware-driver-pair.json').write_text(json.dumps(pairing, indent=2) + '\n')
+        if a.require_all and {'HANA67AC', 'HANA67AE'} <= ids:
+            update = runpy.run_path(str(HERE / 'index-update.py'))
+            _, count = update['write_update_files'](payload)
+            if count != len(packages):
+                die('update index package count differs from the release')
 
     sums = []
     for p in sorted(out.rglob('*')):

@@ -5,6 +5,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import re
+import shutil
 
 
 BINDINGS = {
@@ -18,9 +19,12 @@ BINDINGS = {
 
 def build_index(root):
     base = root / "Drivers"
-    certs = root / "Certs"
-    if not base.is_dir() or base.is_symlink() or not certs.is_dir() or certs.is_symlink():
-        raise ValueError("Missing Drivers or Certs")
+    cert_dirs = [path for path in root.iterdir() if path.name.casefold() == "certs"]
+    if len(cert_dirs) != 1 or not base.is_dir() or base.is_symlink():
+        raise ValueError("Missing Drivers or unique Certs")
+    certs, = cert_dirs
+    if not certs.is_dir() or certs.is_symlink():
+        raise ValueError("Invalid Certs directory")
     files = [root / "Remove-Old.ps1", root / "Remove.txt"]
     expected = {"T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer"}
     if (base / "MtkSystTimer" / "MtkSystTimer.inf").is_file():
@@ -107,6 +111,17 @@ def build_index(root):
             raise ValueError(f"Not a regular input file: {p.name}")
         rows.append(hashlib.sha256(p.read_bytes()).hexdigest() + "  " + p.relative_to(root).as_posix())
     return ("\r\n".join(rows) + "\r\n").encode("ascii"), count
+
+
+def write_update_files(root):
+    """Add the existing-Windows launcher to a signed driver payload."""
+    templates = Path(__file__).resolve().parent / "WoaUpdate"
+    for name in ("Install.cmd", "Stage-Set.ps1", "Remove-Old.ps1", "README.md"):
+        shutil.copyfile(templates / name, root / name)
+    (root / "Remove.txt").write_bytes(b"# No automatic driver removal.\r\n")
+    data, count = build_index(root)
+    (root / "Files.sha256").write_bytes(data)
+    return data, count
 
 
 if __name__ == "__main__":

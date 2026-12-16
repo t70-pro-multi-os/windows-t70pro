@@ -97,9 +97,6 @@ def build(kit, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp)/'WoaUpdate'
         stage.mkdir()
-        for name in ('Install.cmd', 'Stage-Set.ps1', 'Remove-Old.ps1', 'README.md'):
-            shutil.copyfile(HERE/'WoaUpdate'/name, stage/name)
-        (stage/'Remove.txt').write_bytes(b'# No automatic driver removal.\r\n')
         for src, dest in [('Drivers', 'Drivers'), ('certs', 'Certs')]:
             shutil.copytree(payload/src, stage/dest, symlinks=True)
             for p in (stage/dest).rglob('*'):
@@ -109,10 +106,9 @@ def build(kit, output):
                     key = 'payload/' + src + '/' + p.relative_to(stage/dest).as_posix()
                     if digest(p) != hashes[key]:
                         raise ValueError(f'copy mismatch {key}')
-        data, count = INDEX['build_index'](stage)
+        data, count = INDEX['write_update_files'](stage)
         if count != len(packages):
             raise ValueError('package count changed while staging')
-        (stage/'Files.sha256').write_bytes(data)
         if verify_files(kit) != hashes:
             raise ValueError('source release changed during packaging')
         stage.rename(output)

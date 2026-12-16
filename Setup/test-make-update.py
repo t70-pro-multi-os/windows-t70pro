@@ -25,6 +25,12 @@ def test(release):
     original = update['verify_files'](release)
     source = release/'payload/Drivers'
     packages, versions = update['package_inventory'](release/'payload')
+    embedded = release/'payload/Files.sha256'
+    if embedded.is_file():
+        data, count = update['INDEX']['build_index'](release/'payload')
+        assert embedded.read_bytes() == data and count == len(packages)
+        assert (release/'payload/Install.cmd').is_file()
+        assert (release/'payload/Stage-Set.ps1').is_file()
     features, installed = set(), {}
     boot, tables, ids = kit['paired_firmware'](release/'boot_b.img', features=features, installed_hashes=installed)
     assert {'himax_pen', 'scp_sensors', 'rear_focus', 'radio_temperature'} <= features
