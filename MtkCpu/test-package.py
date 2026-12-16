@@ -8,6 +8,7 @@ here=Path(__file__).resolve().parent
 inf=(here/'MtkCpu.inf').read_text()
 driver=(here/'Driver.c').read_text()
 service=inf.split('[Service]',1)[1].split('[',1)[0]
+shutdown=driver.partition('VOID CpuIdleShutdown(WDFDEVICE Device) {')[2].partition('\n}')[0]
 checks={
     'boot_start_pep': 'StartType=0' in service and
         'LoadOrderGroup=System Bus Extender' in service,
@@ -58,8 +59,9 @@ checks={
     'deep_idle_needs_this_boots_timer':
         'MtkIdleTimerActive(CpuIdlePage)' in driver and 'CpuIdleStatesReported = Level != 0;' in driver,
     'clean_shutdown_disarms_first':
-        re.search(r'VOID CpuIdleShutdown\(WDFDEVICE Device\) \{.*?InterlockedExchange\(&CpuIdleAllowed, CPU_IDLE_STOPPED\);'
-                  r'.*?MtkIdleGuardClean\(.*?ZwFlushKey', driver, re.S) is not None and
+        re.search(r'InterlockedExchange\(&CpuIdleAllowed, CPU_IDLE_STOPPED\);'
+                  r'.*?MtkIdleGuardClean\(.*?CpuIdleWriteGuard\(Key\)', shutdown, re.S) is not None and
+        'ZwFlushKey' not in shutdown and
         'WdfControlDeviceInitSetShutdownNotification(Init, CpuIdleShutdown, WdfDeviceShutdown);' in driver,
     'ppm_requests_use_bounded_selector':
         'MtkCpuPpmSelect(&Dvfs->Table, Minimum,' in driver and

@@ -604,7 +604,8 @@ static BOOLEAN CpuDpmNotify(ULONG Notification, PVOID Data) {
         CPU_PPM_PROCESSOR *Processor = CpuPpmProcessorFromHandle(Started->DeviceHandle);
         if (Processor != NULL) Processor->Started = TRUE;
         KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-        if (Processor != NULL) CpuPpmRequestNextRefresh();
+        /* The D0 entry and power-state notifications schedule refreshes. Do
+         * not call RequestWorker while handling DEVICE_STARTED itself. */
         return Processor != NULL;
     }
     case PEP_DPM_DEVICE_POWER_STATE: {
@@ -1107,7 +1108,7 @@ VOID CpuIdleShutdown(WDFDEVICE Device) {
     if (NT_SUCCESS(CpuIdleOpenKey(&Key))) {
         CpuIdleWriteGuard(Key);
         CpuIdleWritePage(Key, L"DeepIdleSession");
-        (VOID)ZwFlushKey(Key);
+        /* Windows persists registry changes during normal shutdown. */
         ZwClose(Key);
     }
     KeReleaseMutex(&CpuIdleGuardLock, FALSE);

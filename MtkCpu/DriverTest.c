@@ -35,6 +35,12 @@ static ULONG TestWfiCalls, TestBarriers;
 static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG Title, ULONG Type,
                                PVOID Data, ULONG Bytes);
 static NTSTATUS TestFlushKey(HANDLE Key);
+static NTSTATUS TestCreateIdleKey(PHANDLE Key, ACCESS_MASK Access, POBJECT_ATTRIBUTES Attributes,
+                                  ULONG Title, PUNICODE_STRING Class, ULONG Options, PULONG Disposition);
+static NTSTATUS TestCloseIdleKey(HANDLE Key);
+static NTSTATUS TestWaitIdleGuard(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode,
+                                    BOOLEAN Alertable, PLARGE_INTEGER Timeout);
+static LONG TestReleaseIdleGuard(PRKMUTEX Mutex, BOOLEAN Wait);
 static VOID TestInitUnicodeString(PUNICODE_STRING Name, PCWSTR Source) {
     USHORT Characters = 0;
     while (Source && Source[Characters]) ++Characters;
@@ -45,6 +51,12 @@ static VOID TestInitUnicodeString(PUNICODE_STRING Name, PCWSTR Source) {
 #define RtlInitUnicodeString TestInitUnicodeString
 #define ZwSetValueKey TestSetValueKey
 #define ZwFlushKey TestFlushKey
+#define ZwCreateKey TestCreateIdleKey
+#define ZwClose TestCloseIdleKey
+#undef KeWaitForSingleObject
+#undef KeReleaseMutex
+#define KeWaitForSingleObject TestWaitIdleGuard
+#define KeReleaseMutex TestReleaseIdleGuard
 #include "Driver.c"
 
 #define TEST_DEVICE ((WDFDEVICE)(ULONG_PTR)0x100)
@@ -422,14 +434,16 @@ static VOID TestPpm(VOID) {
     Registers[1][CPU_STATUS / 4] = 1; // A76 CPUFREQ is on, SVS initializing.
     CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(EnableWrites == 2 && TimerStarts == 1 && Writes == 0);
-    Started.DeviceHandle = Register.DeviceHandle;
-    CHECK(CpuDpmNotify(PEP_DPM_DEVICE_STARTED, &Started));
-    CHECK(WorkerRequests == 0);
+    /* A ready performance table exists before PEP announces the processor.
+     * DEVICE_STARTED must not queue a PoFx worker from inside that callback. */
     Registers[1][CPU_STATUS / 4] = CPU_READY_MASK;
     CpuDvfsTimer(TEST_TIMER);
     CHECK(TimerStarts == 2 && EnableWrites == 2);
     CHECK(Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
     CHECK(CpuDvfsDomains[0].Table.Count == 0 && CpuDvfsDomains[1].Table.Count == 2);
+    Started.DeviceHandle = Register.DeviceHandle;
+    CHECK(CpuDpmNotify(PEP_DPM_DEVICE_STARTED, &Started));
+    CHECK(WorkerRequests == 0);
     Power.DeviceHandle = Register.DeviceHandle;
     Power.PowerState = PowerDeviceD0;
     Power.Complete = TRUE;
@@ -458,6 +472,11 @@ static VOID TestPpm(VOID) {
         WorkComplete.PowerControlCode = &Copy;
         CHECK(CpuDpmNotify(PEP_DPM_POWER_CONTROL_COMPLETE, &WorkComplete));
     }
+    CHECK(WorkerRequests == 1);
+    Registers[0][CPU_STATUS / 4] = CPU_READY_MASK;
+    CpuDvfsTimer(TEST_TIMER);
+    CHECK(TimerStarts == 2 && EnableWrites == 2 && Writes == 1);
+    CHECK(CpuDvfsDomains[0].Table.Count == 2 && CpuDvfsDomains[1].Table.Count == 2);
     CHECK(WorkerRequests == 1);
     CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps));
     CHECK(Caps.PerformanceStatesSupported && !Caps.DiscretePerformanceStateCount);
@@ -589,12 +608,48 @@ static __declspec(align(8)) UCHAR TestIdlePage[MTK_IDLE_PAGE_SIZE];
 static NTSTATUS TestMarkerStatus, TestFlushStatus;
 static BOOLEAN TestShutdownDuringFlush;
 static ULONG TestRunningMarker, TestMarkerWrites, TestFlushes;
+static ULONG TestShutdownPages, TestIdleKeyCloses;
+static BOOLEAN TestIdleGuardHeld;
+
+static NTSTATUS TestCreateIdleKey(PHANDLE Key, ACCESS_MASK Access, POBJECT_ATTRIBUTES Attributes,
+                                  ULONG Title, PUNICODE_STRING Class, ULONG Options, PULONG Disposition) {
+    CHECK(TestIdleGuardHeld && Access == (KEY_READ | KEY_WRITE) && Attributes != NULL &&
+        Title == 0 && Class == NULL && Options == REG_OPTION_NON_VOLATILE && Disposition == NULL);
+    *Key = (HANDLE)(ULONG_PTR)0x100;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS TestCloseIdleKey(HANDLE Key) {
+    CHECK(TestIdleGuardHeld && Key == (HANDLE)(ULONG_PTR)0x100);
+    ++TestIdleKeyCloses;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS TestWaitIdleGuard(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode,
+                                  BOOLEAN Alertable, PLARGE_INTEGER Timeout) {
+    CHECK(Object == &CpuIdleGuardLock && Reason == Executive && Mode == KernelMode &&
+        !Alertable && Timeout == NULL && !TestIdleGuardHeld && CpuIdleAllowed == CPU_IDLE_STOPPED);
+    TestIdleGuardHeld = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static LONG TestReleaseIdleGuard(PRKMUTEX Mutex, BOOLEAN Wait) {
+    CHECK(Mutex == &CpuIdleGuardLock && !Wait && TestIdleGuardHeld);
+    TestIdleGuardHeld = FALSE;
+    return 0;
+}
 
 static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG Title, ULONG Type,
                                PVOID Data, ULONG Bytes) {
     static const WCHAR MarkerName[] = L"DeepIdleRunning";
+    static const WCHAR PageName[] = L"DeepIdleSession";
     UNREFERENCED_PARAMETER(Key);
     UNREFERENCED_PARAMETER(Title);
+    if (Name->Length == sizeof(PageName) - sizeof(WCHAR) &&
+        RtlEqualMemory(Name->Buffer, PageName, Name->Length)) {
+        CHECK(TestIdleGuardHeld && Type == REG_BINARY && Bytes == sizeof(CpuIdlePageCopy));
+        ++TestShutdownPages;
+    }
     if (Name->Length == sizeof(MarkerName) - sizeof(WCHAR) &&
         RtlEqualMemory(Name->Buffer, MarkerName, Name->Length)) {
         if (Type != REG_DWORD || Bytes != sizeof(ULONG)) return STATUS_INVALID_PARAMETER;
@@ -745,6 +800,15 @@ static VOID TestDeepIdle(VOID) {
     /* Every request leaves its slot "not inside" and the stores fenced. */
     CHECK(MtkIdleInsideMask(Session) == 0 && TestBarriers == 2 * 4);
     CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE, &Execute) && Execute.Status == STATUS_SUCCESS);
+
+    ULONG Flushes = TestFlushes;
+    UNICODE_STRING OriginalParameters = CpuIdleParameters;
+    RtlInitUnicodeString(&CpuIdleParameters, L"\\Registry\\Machine\\System\\MtkCpuTest");
+    CpuIdleShutdown(TEST_DEVICE);
+    CpuIdleParameters = OriginalParameters;
+    CHECK(CpuIdleAllowed == CPU_IDLE_STOPPED && CpuIdleGuard.Running == 0 &&
+        TestRunningMarker == 0 && (Session->GuardFlags & MTK_IDLE_GUARD_SHUTDOWN) &&
+        TestFlushes == Flushes && TestShutdownPages == 1 && TestIdleKeyCloses == 1 && !TestIdleGuardHeld);
 
     CpuIdleStatesReported = FALSE;
     CpuIdleSession = NULL;
