@@ -86,8 +86,9 @@ typedef struct {
     ULONGLONG WlanToken;
     BOOLEAN WlanRevoking;
     BOOLEAN WlanUnsafe;
-    // Start attempt in progress (marker written) and its current stage.
+    // Start attempt in progress, whether its versioned marker is writable.
     BOOLEAN Attempt;
+    BOOLEAN AttemptVersioned;
     ULONG Stage;
 } CONN_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONN_DEVICE, ConnDevice)
@@ -173,6 +174,7 @@ static CONN_DRIVER *DriverFor(WDFDEVICE Device)
  * Start attempt marker and start record, all REG_DWORD values under the
  * device's "Device Parameters" key
  * (HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA6796\<instance>):
+ *   MtkConnAttemptVersion  packed DriverVer when this attempt starts
  *   MtkConnAttempt  0x100 | MTK_CONN_STAGE while a start stage runs
  *   MtkConnStage    stage where the last start ended (Started on success)
  *   MtkConnStatus   its NTSTATUS
@@ -182,13 +184,17 @@ static CONN_DRIVER *DriverFor(WDFDEVICE Device)
  * start is marked too, as 0x100 | MtkConnStageStop | failed stage << 16, in
  * MtkConnStart, in ConnStart and in the D0Exit that follows a start whose
  * stops failed. A marker that survives a reset
- * names a stage that never returned (hang or bugcheck): PrepareHardware then
- * refuses with STATUS_DEVICE_NOT_READY before touching any hardware and
- * records MtkConnStageInterrupted with the marker as detail. Deleting
- * MtkConnAttempt allows the next start. A device key that cannot be opened,
- * or a failed write, never blocks a start.
+ * names a stage that never returned (hang or bugcheck). A marker from this
+ * driver version refuses the start before hardware access. A valid marker
+ * from an older version gets one retry, but first its new version and the
+ * full original marker (including the unwinding stage in its upper bits)
+ * are both written and flushed. Another crash in the new version blocks it.
  */
+#ifndef MTK_CONN_ATTEMPT_VERSION
+#error MTK_CONN_ATTEMPT_VERSION must match the INF DriverVer
+#endif
 static const WCHAR ConnAttemptName[] = L"MtkConnAttempt";
+static const WCHAR ConnAttemptVersionName[] = L"MtkConnAttemptVersion";
 
 static NTSTATUS ConnRecordKey(PDEVICE_OBJECT Pdo, ULONG Access, HANDLE *Key)
 {
@@ -199,8 +205,9 @@ static NTSTATUS ConnRecordKey(PDEVICE_OBJECT Pdo, ULONG Access, HANDLE *Key)
     return IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, Access, Key);
 }
 
-/* An absent marker allows the start. Any other answer refuses it: a marker
- * that is not a REG_DWORD reads as MAXULONG. */
+/* A malformed marker always refuses. Only a valid older-version marker may
+ * be rearmed; the marker from this exact package still prevents a crash
+ * loop until an operator diagnoses it or another package is installed. */
 static NTSTATUS ConnAttemptBegin(PDEVICE_OBJECT Pdo, ULONG *Previous)
 {
     union {
@@ -216,13 +223,57 @@ static NTSTATUS ConnAttemptBegin(PDEVICE_OBJECT Pdo, ULONG *Previous)
     }
     RtlInitUnicodeString(&Name, ConnAttemptName);
     NTSTATUS Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, &Value, sizeof(Value), &Length);
-    ZwClose(Key);
     if (Status == STATUS_OBJECT_NAME_NOT_FOUND) {
+        ZwClose(Key);
         return STATUS_SUCCESS;
     }
     *Previous = NT_SUCCESS(Status) && Value.Info.Type == REG_DWORD && Value.Info.DataLength == sizeof(ULONG) ?
                 *(const ULONG *)Value.Info.Data : MAXULONG;
-    return *Previous ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    if (!*Previous) {
+        ZwClose(Key);
+        return STATUS_SUCCESS;
+    }
+    ULONG Stage = *Previous & 0xffU;
+    ULONG FailedStage = *Previous >> 16;
+    if ((*Previous & 0xff00ff00U) != 0x100U ||
+        Stage >= MtkConnStageCount || FailedStage >= MtkConnStageCount ||
+        (Stage != MtkConnStageStop && FailedStage != 0)) {
+        ZwClose(Key);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    RtlInitUnicodeString(&Name, ConnAttemptVersionName);
+    Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, &Value, sizeof(Value), &Length);
+    BOOLEAN Older = Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+                    (NT_SUCCESS(Status) && Value.Info.Type == REG_DWORD &&
+                     Value.Info.DataLength == sizeof(ULONG) &&
+                     *(const ULONG *)Value.Info.Data < MTK_CONN_ATTEMPT_VERSION);
+    ZwClose(Key);
+    if (!Older) return STATUS_DEVICE_NOT_READY;
+    if (!NT_SUCCESS(ConnRecordKey(Pdo, KEY_SET_VALUE, &Key))) return STATUS_DEVICE_NOT_READY;
+    ULONG Version = MTK_CONN_ATTEMPT_VERSION;
+    RtlInitUnicodeString(&Name, ConnAttemptVersionName);
+    Status = ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Version, sizeof(Version));
+    if (NT_SUCCESS(Status)) Status = ZwFlushKey(Key);
+    RtlInitUnicodeString(&Name, ConnAttemptName);
+    if (NT_SUCCESS(Status)) {
+        Status = ZwSetValueKey(Key, &Name, 0, REG_DWORD, Previous, sizeof(*Previous));
+        if (NT_SUCCESS(Status)) Status = ZwFlushKey(Key);
+    }
+    ZwClose(Key);
+    return NT_SUCCESS(Status) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+}
+
+static BOOLEAN ConnAttemptStamp(PDEVICE_OBJECT Pdo)
+{
+    UNICODE_STRING Name;
+    HANDLE Key;
+    ULONG Version = MTK_CONN_ATTEMPT_VERSION;
+    if (!NT_SUCCESS(ConnRecordKey(Pdo, KEY_SET_VALUE, &Key))) return FALSE;
+    RtlInitUnicodeString(&Name, ConnAttemptVersionName);
+    NTSTATUS Status = ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Version, sizeof(Version));
+    if (NT_SUCCESS(Status)) Status = ZwFlushKey(Key);
+    ZwClose(Key);
+    return NT_SUCCESS(Status);
 }
 
 static VOID ConnAttemptStage(PDEVICE_OBJECT Pdo, ULONG Stage)
@@ -282,7 +333,7 @@ static VOID ConnMark(WDFDEVICE Device, ULONG Stage)
     } else {
         Context->Stage = Stage;
     }
-    if (Context->Attempt) {
+    if (Context->Attempt && Context->AttemptVersioned) {
         ConnAttemptStage(WdfDeviceWdmGetPhysicalDevice(Device), Marker);
     }
 }
@@ -292,9 +343,11 @@ static VOID ConnProgress(PVOID Device, ULONG Stage)
     ConnMark((WDFDEVICE)Device, Stage);
 }
 
-static VOID ConnAttemptOpen(WDFDEVICE Device, ULONG Stage)
+static VOID ConnAttemptOpen(WDFDEVICE Device, ULONG Stage, BOOLEAN VersionFlushed)
 {
-    ConnDevice(Device)->Attempt = TRUE;
+    CONN_DEVICE *Context = ConnDevice(Device);
+    Context->Attempt = TRUE;
+    Context->AttemptVersioned = VersionFlushed || ConnAttemptStamp(WdfDeviceWdmGetPhysicalDevice(Device));
     ConnMark(Device, Stage);
 }
 
@@ -315,7 +368,8 @@ static VOID ConnAttemptClose(WDFDEVICE Device, NTSTATUS Status, ULONG Detail, BO
         Context->Stage = MtkConnStageStarted;
     }
     Context->Attempt = FALSE;
-    ConnAttemptEnd(Pdo);
+    if (Context->AttemptVersioned) ConnAttemptEnd(Pdo);
+    Context->AttemptVersioned = FALSE;
 }
 
 /* Called with the driver lock held. A resource or provider removal revokes
@@ -1450,12 +1504,11 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     ULONG Previous;
     NTSTATUS Status = ConnAttemptBegin(Pdo, &Previous);
     if (Status != STATUS_SUCCESS) {
-        // An earlier start stage never returned. Leave CONN untouched until
-        // the marker is deleted.
+        // Keep the hardware untouched when an interrupted start cannot be retried.
         ConnRecordStart(Pdo, MtkConnStageInterrupted, Status, Previous);
         return Status;
     }
-    ConnAttemptOpen(Device, MtkConnStageResources);
+    ConnAttemptOpen(Device, MtkConnStageResources, Previous != 0);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     if (Driver->Owner) {
         WdfWaitLockRelease(Driver->Lock);
@@ -1559,7 +1612,7 @@ NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
     // Every power-up is a start attempt. It ends in
     // ConnD0EntryPostInterruptsEnabled, or here or in D0Exit if KMDF does
     // not get that far.
-    ConnAttemptOpen(Device, MtkConnStageEntry);
+    ConnAttemptOpen(Device, MtkConnStageEntry, FALSE);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->Ready = FALSE;
     // A prior teardown could have left an unresolved hardware journal. CONN
@@ -1700,7 +1753,7 @@ NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     NTSTATUS Status = STATUS_SUCCESS;
     if (Target != WdfPowerDevicePrepareForHibernation && ProvidersAvailable(Context)) {
         if (Unwind && !Driver->BtifToken) {
-            ConnAttemptOpen(Device, MtkConnStageStop);
+            ConnAttemptOpen(Device, MtkConnStageStop, FALSE);
         }
         Status = Driver->BtifToken ? STATUS_DEVICE_BUSY : MtkConnStop(&Driver->Hardware);
     }

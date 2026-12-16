@@ -61,6 +61,16 @@ def firmware_names():
     return sorted(names)
 
 
+def attempt_version():
+    match = re.search(r"(?m)^DriverVer=[^,]+,([0-9]+(?:\.[0-9]+){3})\s*$", INF.read_text())
+    if not match:
+        raise ValueError("CONN INF DriverVer is not a four-component version")
+    components = [int(part) for part in match.group(1).split(".")]
+    if any(part > 255 for part in components):
+        raise ValueError("CONN INF DriverVer cannot fit the start-attempt cookie")
+    return "0x" + "".join(f"{part:02x}" for part in components) + "U"
+
+
 def verify_driver(image, link_map):
     info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
     required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER",
@@ -97,6 +107,7 @@ def main():
     parser.add_argument("--wlan-firmware-dir", type=Path, help="directory with both stock WLAN RAM images (defaults to --stock-firmware)")
     parser.add_argument("--output-dir", type=Path, help="new directory for the unsigned driver and stock ROM files")
     args = parser.parse_args()
+    version_flag = "MTK_CONN_ATTEMPT_VERSION=" + attempt_version()
     if args.output_dir and args.output_dir.exists():
         parser.error("output directory must not exist")
     includes = [WDK / f"Include/{VERSION}/km", WDK / f"Include/{VERSION}/shared",
@@ -113,6 +124,7 @@ def main():
         shutil.copyfile(INF, package / INF.name)
         test_flags = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
                       "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wno-multichar",
+                      "-D" + version_flag,
                       "-I", PORT / "Tests/include", "-I", WINDOWS / "MtkBtif/Tests/include",
                       "-I", SILICON / "Include"]
         bootstrap_test = work / "bootstrap-test"
@@ -161,7 +173,8 @@ def main():
                 for path in folder.rglob("*") if path.is_file()]} for folder in includes]}))
         flags = ["clang", "--driver-mode=cl", "--target=arm64-pc-windows-msvc",
                  "/nologo", "/c", "/kernel", "/O2", "/GS", "/Zl", "/W4", "/WX", "/Gy",
-                 "/D_ARM64_", "/DWIN64", "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00",
+                 "/D_ARM64_", "/DWIN64", "/D" + version_flag,
+                 "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00",
                  "/DNTDDI_VERSION=0x0A000010",
                  # wdffuncenum.h sets WdfMinimumVersionRequired from KMDF_VERSION_MINOR;
                  # without it the value is (ULONG)-1 and the framework refuses to bind.

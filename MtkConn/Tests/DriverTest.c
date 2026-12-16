@@ -90,12 +90,15 @@ static unsigned EmiHandoffReads;
 typedef struct {
     BOOLEAN Present, DurablePresent;
     ULONG Marker, DurableMarker, Type, Length;
+    BOOLEAN VersionPresent, DurableVersionPresent;
+    ULONG Version, DurableVersion, VersionType, VersionLength;
     BOOLEAN Recorded;
     ULONG Record[3], WlanEmiStatus;
     unsigned Writes, Flushes;
 } KEY_STATE;
 static KEY_STATE Keys[2];
 static unsigned KeyOpens, KeyCloses;
+static BOOLEAN ExpectRecoveryArm, RecoveryMarkerPending, RecoveryArmFlushed;
 static BOOLEAN KeyFail, SetFail;
 /* Simulated reset: the durable key state when the marker first reaches CrashAt. */
 static ULONG CrashAt;
@@ -116,6 +119,7 @@ static ULONG Durable(VOID) { return Keys[0].DurablePresent ? Keys[0].DurableMark
 
 static VOID Observe(VOID)
 {
+    if (ExpectRecoveryArm) assert(RecoveryArmFlushed);
     if (Track) {
         assert(SeenCount < RTL_NUMBER_OF(Seen));
         Seen[SeenCount++] = Durable();
@@ -742,16 +746,18 @@ NTSTATUS ZwQueryValueKey(HANDLE Handle, UNICODE_STRING *Name, KEY_VALUE_INFORMAT
                          PVOID Output, ULONG Length, ULONG *Result)
 {
     KEY_STATE *Key = KeyOf(Handle);
-    assert(NameIs(Name, L"MtkConnAttempt") && Class == KeyValuePartialInformation && Output && Result);
+    BOOLEAN Version = NameIs(Name, L"MtkConnAttemptVersion");
+    assert((Version || NameIs(Name, L"MtkConnAttempt")) &&
+           Class == KeyValuePartialInformation && Output && Result);
     assert(Length == sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG));
-    if (!Key->Present) {
+    if (Version ? !Key->VersionPresent : !Key->Present) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     KEY_VALUE_PARTIAL_INFORMATION *Info = Output;
     Info->TitleIndex = 0;
-    Info->Type = Key->Type;
-    Info->DataLength = Key->Length;
-    memcpy(Info->Data, &Key->Marker, sizeof(ULONG));
+    Info->Type = Version ? Key->VersionType : Key->Type;
+    Info->DataLength = Version ? Key->VersionLength : Key->Length;
+    memcpy(Info->Data, Version ? &Key->Version : &Key->Marker, sizeof(ULONG));
     *Result = Length;
     return STATUS_SUCCESS;
 }
@@ -770,10 +776,19 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
         return STATUS_SUCCESS;
     }
     if (NameIs(Name, L"MtkConnAttempt")) {
+        if (ExpectRecoveryArm && Key->Present && Key->Version == MTK_CONN_ATTEMPT_VERSION &&
+            *(const ULONG *)Data == Key->Marker) RecoveryMarkerPending = TRUE;
         Key->Present = TRUE;
         Key->Type = REG_DWORD;
         Key->Length = sizeof(ULONG);
         memcpy(&Key->Marker, Data, sizeof(ULONG));
+        return STATUS_SUCCESS;
+    }
+    if (NameIs(Name, L"MtkConnAttemptVersion")) {
+        Key->VersionPresent = TRUE;
+        Key->VersionType = REG_DWORD;
+        Key->VersionLength = sizeof(ULONG);
+        memcpy(&Key->Version, Data, sizeof(ULONG));
         return STATUS_SUCCESS;
     }
     for (unsigned Index = 0; Index < RTL_NUMBER_OF(Record); ++Index) {
@@ -804,6 +819,13 @@ NTSTATUS ZwFlushKey(HANDLE Handle)
     ++Key->Flushes;
     Key->DurablePresent = Key->Present;
     Key->DurableMarker = Key->Marker;
+    Key->DurableVersionPresent = Key->VersionPresent;
+    Key->DurableVersion = Key->Version;
+    if (RecoveryMarkerPending) {
+        assert(Key == &Keys[0] && Key->DurableVersion == MTK_CONN_ATTEMPT_VERSION);
+        RecoveryArmFlushed = TRUE;
+        RecoveryMarkerPending = FALSE;
+    }
     if (Key == &Keys[0] && CrashAt && !Crashed && Key->DurablePresent && Key->DurableMarker == CrashAt) {
         Crashed = TRUE;
         CrashImage = *Key;
@@ -819,6 +841,10 @@ static VOID Reboot(VOID)
     Keys[0].Marker = CrashImage.DurableMarker;
     Keys[0].Type = REG_DWORD;
     Keys[0].Length = sizeof(ULONG);
+    Keys[0].VersionPresent = CrashImage.DurableVersionPresent;
+    Keys[0].Version = CrashImage.DurableVersion;
+    Keys[0].VersionType = REG_DWORD;
+    Keys[0].VersionLength = sizeof(ULONG);
     CrashAt = 0;
     Crashed = FALSE;
 }
@@ -832,7 +858,8 @@ static VOID Recorded(ULONG Stage, NTSTATUS Status, ULONG Detail)
 /* No attempt is open and no marker is left behind. */
 static VOID NoMarker(VOID)
 {
-    assert(!DeviceState[0].Attempt && !Keys[0].Present && !Keys[0].DurablePresent);
+    assert(!DeviceState[0].Attempt && !DeviceState[0].AttemptVersioned &&
+           !Keys[0].Present && !Keys[0].DurablePresent);
     assert(KeyOpens == KeyCloses);
 }
 
@@ -1524,12 +1551,12 @@ static void TestStartAttempt(void)
     SeenCount = 0;
     assert(Prepare() == STATUS_SUCCESS);
     NoMarker();
-    assert(Keys[0].Flushes == Flushes + 4 + 1);
+    assert(Keys[0].Flushes == Flushes + 4 + 1 + 1);
     assert(Enter() == STATUS_SUCCESS);
     Track = FALSE;
     NoMarker();
     assert(SeenCount == RTL_NUMBER_OF(FullStart) && !memcmp(Seen, FullStart, sizeof(FullStart)));
-    assert(Keys[0].Flushes == Flushes + 4 + 1 + 3 + 10 + 1);
+    assert(Keys[0].Flushes == Flushes + 4 + 1 + 1 + 3 + 10 + 1 + 1);
     Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
     // Leaving D0 after a completed start writes nothing.
     unsigned Writes = Keys[0].Writes;
@@ -1624,6 +1651,77 @@ static void TestStartAttempt(void)
         StartStop();
     }
 
+    // A valid marker from the prior package is consumed once. A crash in
+    // this package must still refuse every subsequent start.
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Type = REG_DWORD;
+    Keys[0].Length = sizeof(ULONG);
+    Keys[0].Marker = Keys[0].DurableMarker = 0x10eU;
+    Keys[0].VersionPresent = Keys[0].DurableVersionPresent = FALSE;
+    ExpectRecoveryArm = TRUE;
+    RecoveryArmFlushed = FALSE;
+    CrashAt = 0x10eU;
+    Flushes = Keys[0].Flushes;
+    assert(Prepare() == STATUS_SUCCESS && !Keys[0].Present &&
+           Keys[0].Flushes == Flushes + 2 + 4 + 1 &&
+           Keys[0].VersionPresent && Keys[0].Version == MTK_CONN_ATTEMPT_VERSION &&
+           RecoveryArmFlushed && CrashImage.DurableVersion == MTK_CONN_ATTEMPT_VERSION);
+    ExpectRecoveryArm = FALSE;
+    assert(Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+    Reboot();
+    assert(Keys[0].Version == MTK_CONN_ATTEMPT_VERSION);
+    Refused(0x10eU);
+    DeleteMarker();
+    StartStop();
+
+    // A marker from a different version retains the failed unwinding stage
+    // in its high bits until the new start attempt takes over.
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Marker = Keys[0].DurableMarker = UnwindRomWifi;
+    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION - 1;
+    ExpectRecoveryArm = TRUE;
+    RecoveryArmFlushed = FALSE;
+    CrashAt = UnwindRomWifi;
+    assert(Prepare() == STATUS_SUCCESS && RecoveryArmFlushed &&
+           CrashImage.DurableMarker == UnwindRomWifi);
+    ExpectRecoveryArm = FALSE;
+    assert(Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+    Reboot();
+    Refused(UnwindRomWifi);
+    DeleteMarker();
+    StartStop();
+
+    // A known older version does not make a malformed marker safe to retry.
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Marker = Keys[0].DurableMarker = 0x8000010eU;
+    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION - 1;
+    Refused(0x8000010eU);
+    DeleteMarker();
+
+    // A marker left by another version is treated the same way. If its
+    // new version cannot be written, keep the hardware untouched.
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Marker = Keys[0].DurableMarker = 0x10eU;
+    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION - 1;
+    unsigned Reads = EmiHandoffReads, Maps = InfraMaps;
+    SetFail = TRUE;
+    assert(Prepare() == STATUS_DEVICE_NOT_READY && EmiHandoffReads == Reads && InfraMaps == Maps);
+    assert(Keys[0].Present && Keys[0].Marker == 0x10eU &&
+           Keys[0].Version == MTK_CONN_ATTEMPT_VERSION - 1);
+    Release(STATUS_SUCCESS);
+    SetFail = FALSE;
+    StartStop();
+
+    // A downgrade must not erase a marker written by a newer package.
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Marker = Keys[0].DurableMarker = 0x10eU;
+    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION + 1;
+    Refused(0x10eU);
+    DeleteMarker();
+    StartStop();
+
     // A marker that is not one REG_DWORD refuses too. A zero DWORD does not.
     Keys[0].Present = Keys[0].DurablePresent = TRUE;
     Keys[0].Type = REG_SZ;
@@ -1636,6 +1734,13 @@ static void TestStartAttempt(void)
     Keys[0].Length = sizeof(ULONG);
     Keys[0].Marker = 0;
     StartStop();
+
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Marker = Keys[0].DurableMarker = 0x10eU;
+    Keys[0].VersionType = REG_SZ;
+    Refused(0x10eU);
+    Keys[0].VersionType = REG_DWORD;
+    DeleteMarker();
 
     // Registry failures never block a start.
     Writes = Keys[0].Writes;
