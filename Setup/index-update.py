@@ -35,11 +35,20 @@ def build_index(root):
             raise ValueError(f"Invalid package folder {package.name}")
         group = list(package.iterdir())
         exts = [p.suffix.lower() for p in group]
-        if (exts.count(".inf") != 1 or exts.count(".cat") != 1 or
-                not {".sys", ".dll"}.intersection(exts)):
+        if exts.count(".inf") != 1 or exts.count(".cat") != 1:
             raise ValueError(f"Incomplete package {package.name}")
         inf = next(p for p in group if p.suffix.lower() == ".inf")
         cat = next(p for p in group if p.suffix.lower() == ".cat")
+        mtp = inf.name.casefold() == "mtkusbmtpfunction.inf"
+        if mtp:
+            import runpy
+            kit = runpy.run_path(str(Path(__file__).with_name("make-kit.py")))
+            try:
+                kit["check_mtp_package"](inf)
+            except SystemExit as error:
+                raise ValueError(str(error)) from None
+        elif not {".sys", ".dll"}.intersection(exts):
+            raise ValueError(f"Incomplete package {package.name}")
         raw_inf = inf.read_bytes()
         text = raw_inf.decode("utf-16" if raw_inf.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
         text = "\n".join(text.splitlines())
@@ -79,7 +88,8 @@ def build_index(root):
             suffixes = "inf|sys|cat|dll|bin" + ("|json|man" if graphics else "")
             engine_file = (inf.name.casefold() == "mtkgnss.inf" and package.name.casefold() == "mtkgnss"
                            and path.name.casefold() in {"libmnl.so", "mnl_config.xml"})
-            if not engine_file and not re.fullmatch(r"[a-zA-Z0-9_.-]+\.(" + suffixes + ")", path.name, re.I):
+            mtp_file = mtp and path.name.casefold() == "t70usbmtp.exe"
+            if not (engine_file or mtp_file) and not re.fullmatch(r"[a-zA-Z0-9_.-]+\.(" + suffixes + ")", path.name, re.I):
                 raise ValueError(f"Unexpected driver file {path.name}")
             if path.is_symlink() or not path.is_file():
                 raise ValueError(f"Not a regular input file: {path.name}")
@@ -87,8 +97,12 @@ def build_index(root):
             previous = seen.get(name)
             if previous is None:
                 seen[name] = path
-            elif path.suffix.lower() != ".bin" or path.read_bytes() != previous.read_bytes():
-                raise ValueError(f"Filename collision in a single set: {path.name}")
+            else:
+                paired_host = name == "mtkusb.sys" and {
+                    package.name.casefold(), previous.parent.name.casefold()
+                } == {"mtkusb", "mtkusburshost"}
+                if not (path.suffix.lower() == ".bin" or paired_host) or path.read_bytes() != previous.read_bytes():
+                    raise ValueError(f"Filename collision in a single set: {path.name}")
             files.append(path)
     if "mtkgpio.inf" not in seen:
         raise ValueError("USB power control requires MtkGpio 0.1.7.2 or later")

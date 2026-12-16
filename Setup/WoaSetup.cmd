@@ -61,6 +61,14 @@ if not "%trustResult%"=="0" (
     goto :Stop
 )
 call :UtcClock
+if exist "%WOA%\WoaUsbMtp.cmd" (
+    call :Log "configuring USB file transfer for the new Windows"
+    call "%WOA%\WoaUsbMtp.cmd" "%target%" >>"%LOG%" 2>&1
+    if errorlevel 1 (
+        call :Fail "Could not configure the full-Windows USB file transfer profile."
+        goto :Stop
+    )
+)
 call :Apps
 if defined espMounted mountvol.exe %ESP% /D >>"%LOG%" 2>&1
 call :Log "Done; restarting into the new Windows."

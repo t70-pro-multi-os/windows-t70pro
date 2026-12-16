@@ -20,11 +20,12 @@ def main():
         assert f"{name} SIGNED" in status, name
         pkg=out/name; pkg.mkdir()
         files=PREP["package_files"](name)
+        binaries=PREP["package_binaries"](files)
         inf,=[f for f in files if f.lower().endswith(".inf")]
         cat=PREP["catalog_name"](WORK/"share"/name/inf)
         for f in files+[cat]:
             value=data(f"Drivers/{name}/{f}")
-            if f.lower().endswith(PREP["BINARY"]):
+            if f in binaries:
                 pe,=struct.unpack_from("<I",value,0x3c)
                 assert value[pe:pe+6]==b"PE\0\0\x64\xAA", f
                 cert,size=struct.unpack_from("<II",value,pe+24+112+4*8)
@@ -32,8 +33,8 @@ def main():
             elif f!=cat:
                 assert value==(WORK/"share"/name/f).read_bytes(), f
             (pkg/f).write_bytes(value)
-    (out/"WOA-Setup-Test-CA.cer").write_bytes(data("WOAROOT.cer"))
-    (out/"WOA-Setup-Test-Publisher.cer").write_bytes(data("WOATEST.cer"))
+    (out/"T70Pro-Setup-Test-CA.cer").write_bytes(data("WOAROOT.cer"))
+    (out/"T70Pro-Setup-Test-Publisher.cer").write_bytes(data("WOATEST.cer"))
     print("signed:", ", ".join(PREP["NAMES"]))
 
 main()

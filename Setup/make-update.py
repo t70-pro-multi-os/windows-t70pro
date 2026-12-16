@@ -88,10 +88,23 @@ def build(kit, output):
     boot, tables, ids = KIT['paired_firmware'](kit/'boot_b.img', features=features, installed_hashes=installed)
     if pair['boot_b_sha256'] != hashlib.sha256(boot).hexdigest() or pair['acpi_tables'] not in (tables, installed):
         raise ValueError('boot image or ACPI tables differ from the release report')
+    runtime = kit/'windows-boot_b.img'
+    runtime_sha = pair.get('windows_boot_b_sha256')
+    if runtime.exists() != (runtime_sha is not None):
+        raise ValueError('full-Windows boot image differs from the release report')
+    if runtime_sha is not None:
+        features, installed = set(), {}
+        windows_boot, tables, ids = KIT['paired_firmware'](runtime, features=features, installed_hashes=installed)
+        if (runtime_sha != hashlib.sha256(windows_boot).hexdigest()
+                or pair.get('windows_acpi_tables') not in (tables, installed)
+                or 'usb_urs' not in features):
+            raise ValueError('full-Windows boot image or ACPI tables differ from the release report')
     payload = kit/'payload'
     packages, versions = package_inventory(payload)
     report = KIT['paired_driver_report'](payload/'Drivers', packages, ids, features=features)
-    if report['driver_bindings'] != pair['driver_bindings']:
+    if (report['driver_bindings'] != pair['driver_bindings'] or
+            report['windows_usb_children'] != pair.get('windows_usb_children', {}) or
+            report['windows_target_usb_drivers'] != pair.get('windows_target_usb_drivers', [])):
         raise ValueError('INF bindings differ from the release report')
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
@@ -116,7 +129,10 @@ def build(kit, output):
         if verify_files(kit) != hashes:
             raise ValueError('source release changed during packaging')
         stage.rename(output)
-    return dict(status='pass', packages=count, boot_sha256=pair['boot_b_sha256'],
+    image_hashes = {'boot_sha256': pair['boot_b_sha256']}
+    if runtime_sha is not None:
+        image_hashes['windows_boot_sha256'] = runtime_sha
+    return dict(status='pass', packages=count, **image_hashes,
                 acpi_tables=len(tables), acpi_features=sorted(features), versions=versions,
                 update_index_sha256=hashlib.sha256(data).hexdigest(),
                 scope='Offline package checks. No signature trust validation, installation or device I/O.',

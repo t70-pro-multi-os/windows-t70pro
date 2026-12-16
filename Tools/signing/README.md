@@ -32,4 +32,9 @@ bash sign.sh
 # 5. 확인: signed-drivers/<패키지>/*.inf 의 DriverVer 가 새 판인지
 ```
 
+USB 파일 전송을 포함할 때는 MtkUsbMtpFunction INF와 T70UsbMtp.exe를
+같은 share 패키지에 둡니다. Setup용 MtkUsb와 URS 호스트 패키지가
+함께 있으면 동일한 MtkUsb.sys 빌드를 두 패키지에 넣습니다. 서명기는 두
+카탈로그에서 같은 서명된 바이너리를 사용합니다.
+
 그다음 `python3 Windows/Setup/make-kit.py --drivers <작업 폴더>/signed-drivers --out <키트>`.
