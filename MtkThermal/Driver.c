@@ -70,6 +70,7 @@ typedef struct {
     BOOLEAN LegacyLvts;
     BOOLEAN WritableLvts;
     BOOLEAN LvtsStarted;
+    unsigned int LvtsResetPending;
     WDFQUEUE ThermalWaitQueue;
     WDFTIMER ThermalTimer;
     WDFSPINLOCK ThermalTimerLock;
@@ -206,6 +207,7 @@ static VOID NtcUnmap(NTC_DEVICE *Device) {
     Device->LegacyLvts = FALSE;
     Device->WritableLvts = FALSE;
     Device->LvtsStarted = FALSE;
+    Device->LvtsResetPending = FALSE;
 }
 
 static BOOLEAN NtcResourceMatches(PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor, ULONG Index,
@@ -268,6 +270,8 @@ NTSTATUS NtcPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
     Device->Handle = Handle;
     Device->LegacyLvts = LegacyLvts;
     Device->WritableLvts = WritableLvts;
+    Device->LvtsStarted = FALSE;
+    Device->LvtsResetPending = FALSE;
     for (ULONG Index = 0; Index < Count; Index++) {
         PHYSICAL_ADDRESS Address;
         ULONG Protection = Index == AdcRegisters || (Index == LvtsRegisters && WritableLvts) ?
@@ -369,6 +373,7 @@ static BOOLEAN LvtsStart(NTC_DEVICE *Device) {
         .Write32 = LvtsInitWrite,
         .DelayUs = LvtsInitDelay,
         .Reset = LvtsInitReset,
+        .OwnedResetPending = &Device->LvtsResetPending,
     };
 
     // LVON leaves the domain clock enabled. D0Entry owns initialization

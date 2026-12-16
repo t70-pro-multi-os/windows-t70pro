@@ -76,7 +76,8 @@ static ULONG Registers[0x1000 / sizeof(ULONG)], Clock, Fuse, RawCode, TriggerMas
 static ULONG SocRegisters[0x1000 / sizeof(ULONG)], SocClock, SocReads, DescriptorCount;
 static ULONG SocFuse[MTK_LVTS_EFUSE_DATA1_WORDS], SocRcFuse[2];
 static ULONG SocWrites, LvtsResetCalls, LvtsResetResult;
-static BOOLEAN StallLvtsCommand, WrongLvtsId, DeferLvtsSample;
+static BOOLEAN StallLvtsCommand, WrongLvtsId;
+static ULONG DeferLvtsSampleBank, DeferLvtsSampleValue;
 static BOOLEAN LoseSocClockOnSample, ChangeCalibrationOnSample, RestoreSocClock;
 static NTSTATUS RestoreClockStatus, CkstStatus;
 static ULONG RestoreClockCalls, CkstCalls, CkstDataLength;
@@ -178,8 +179,9 @@ static VOID TestWrite(PULONG Address, ULONG Value) {
             CHECK(Base[0xcc / 4] == 10921 && Base[0x0c / 4] == 0 && (Base[0xc0 / 4] & 0xffff) == 0x3fff);
             for (ULONG Slot = 0; Slot < (Bank < 3 ? 4u : 1u); Slot++) {
                 CHECK(Base[LVTS_FIRST_CALIBRATION / 4 + Slot] == 5981);
-                if (!DeferLvtsSample)
-                    Base[LVTS_FIRST_SAMPLE / 4 + Slot] = LVTS_SAMPLE_VALID + 16384 - Bank * 4 - Slot;
+                Base[LVTS_FIRST_SAMPLE / 4 + Slot] =
+                    Bank == DeferLvtsSampleBank ? DeferLvtsSampleValue :
+                    LVTS_SAMPLE_VALID + 16384 - Bank * 4 - Slot;
             }
         }
         return;
@@ -621,7 +623,9 @@ static VOID ResetFixture(VOID) {
     RestoreClockCalls = 0;
     SocWrites = LvtsResetCalls = 0;
     LvtsResetResult = 1;
-    StallLvtsCommand = WrongLvtsId = DeferLvtsSample = FALSE;
+    StallLvtsCommand = WrongLvtsId = FALSE;
+    DeferLvtsSampleBank = MAXULONG;
+    DeferLvtsSampleValue = 0;
     CkstStatus = STATUS_SUCCESS;
     CkstCalls = 0;
     CkstDataLength = 8;
@@ -840,12 +844,13 @@ static VOID CheckLvtsColdStart(VOID) {
     SocRcFuse[0] = 2750;
     LvtsResetResult = 0;
     CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 1 && !SocWrites);
+    CHECK(!Device.LvtsStarted && Device.LvtsResetPending);
     ReadSoc(0, STATUS_DEVICE_NOT_READY);
-    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && Device.LvtsResetPending);
 
     LvtsResetResult = 1;
     CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 2);
-    CHECK(Device.LvtsStarted && SocWrites);
+    CHECK(Device.LvtsStarted && !Device.LvtsResetPending && SocWrites);
     for (ULONG Bank = 0; Bank < 4; Bank++)
         CHECK(!(SocRegisters[(Bank * LVTS_BANK_BYTES + 0xc0) / 4] & 0xffff));
     ReadSoc(0, STATUS_SUCCESS);
@@ -865,20 +870,59 @@ static VOID CheckLvtsColdStart(VOID) {
 
     RtlZeroMemory(SocRegisters, sizeof(SocRegisters));
     SocClock |= LVTS_GATE;
-    DeferLvtsSample = TRUE;
+    DeferLvtsSampleBank = 1; // Bank 0 starts; bank 1 has no valid sample.
     CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 3);
-    CHECK(SocWrites == InitialWrites * 2);
+    CHECK(!Device.LvtsStarted && Device.LvtsResetPending && SocWrites > InitialWrites);
+    for (ULONG Bank = 0; Bank < 4; Bank++) {
+        ULONG *BankRegisters = SocRegisters + Bank * (LVTS_BANK_BYTES / sizeof(ULONG));
+        CHECK(BankRegisters[0xcc / 4] == 10921); // Retain the reboot trip in every bank.
+        CHECK((BankRegisters[0xc0 / 4] & 0xffff) == (Bank == 0 ? 0 : 0x3fff));
+        CHECK(((BankRegisters[0] & 0x0f) != 0) == (Bank <= 1));
+    }
+    ReadSoc(0, STATUS_DEVICE_NOT_READY);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && Device.LvtsResetPending);
+
+    DeferLvtsSampleBank = MAXULONG; // Retry the same device-owned reset on its next D0 entry.
+    ULONG PartialWrites = SocWrites;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 4);
+    CHECK(Device.LvtsStarted && !Device.LvtsResetPending && SocWrites > PartialWrites);
+    for (ULONG Bank = 0; Bank < 4; Bank++) {
+        ULONG *BankRegisters = SocRegisters + Bank * (LVTS_BANK_BYTES / sizeof(ULONG));
+        CHECK(BankRegisters[0xcc / 4] == 10921);
+        CHECK(!(BankRegisters[0xc0 / 4] & 0xffff));
+    }
+    for (ULONG Sensor = 0; Sensor <= MTK_SOC_SENSOR_COUNT; Sensor++)
+        ReadSoc(Sensor, STATUS_SUCCESS);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+    /* The valid flag alone is not enough when the raw temperature is zero. */
+    RtlZeroMemory(SocRegisters, sizeof(SocRegisters));
+    SocClock |= LVTS_GATE;
+    DeferLvtsSampleBank = 1;
+    DeferLvtsSampleValue = LVTS_SAMPLE_VALID;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 5);
+    CHECK(!Device.LvtsStarted && Device.LvtsResetPending);
+    ULONG *FailedBank = SocRegisters + LVTS_BANK_BYTES / sizeof(ULONG);
+    CHECK((FailedBank[LVTS_FIRST_SAMPLE / 4] & LVTS_SAMPLE_VALID) &&
+          !(FailedBank[LVTS_FIRST_SAMPLE / 4] & 0xffff));
+    CHECK((FailedBank[0xc0 / 4] & 0xffff) == 0x3fff &&
+          FailedBank[0xcc / 4] == 10921);
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+    DeferLvtsSampleBank = MAXULONG;
+    DeferLvtsSampleValue = 0;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 6);
+    CHECK(Device.LvtsStarted && !Device.LvtsResetPending);
     for (ULONG Bank = 0; Bank < 4; Bank++)
         CHECK(!(SocRegisters[(Bank * LVTS_BANK_BYTES + 0xc0) / 4] & 0xffff));
-    ReadSoc(0, STATUS_DEVICE_NOT_READY);
-    SocRegisters[LVTS_FIRST_SAMPLE / 4] = LVTS_SAMPLE_VALID + 16384;
-    ReadSoc(1, STATUS_SUCCESS); // A late valid sample needs no additional power transition.
     CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
 
     RtlZeroMemory(SocRegisters, sizeof(SocRegisters));
+    SocClock |= LVTS_GATE;
     StallLvtsCommand = TRUE;
-    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 4);
-    CHECK(!Device.LvtsStarted && !(SocRegisters[0] & 0x0f) && !SocRegisters[0xcc / 4]);
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 7);
+    CHECK(!Device.LvtsStarted && Device.LvtsResetPending &&
+          !(SocRegisters[0] & 0x0f) && !SocRegisters[0xcc / 4]);
     ReadSoc(0, STATUS_DEVICE_NOT_READY);
     Read(0, STATUS_SUCCESS);
     CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
@@ -886,8 +930,9 @@ static VOID CheckLvtsColdStart(VOID) {
     StallLvtsCommand = FALSE;
     SocRegisters[0x50 / 4] &= ~(1u << 24); // The timed-out transaction finally cleared.
     WrongLvtsId = TRUE;
-    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 5);
-    CHECK(!Device.LvtsStarted && !(SocRegisters[0] & 0x0f) && !SocRegisters[0xcc / 4]);
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && LvtsResetCalls == 8);
+    CHECK(!Device.LvtsStarted && Device.LvtsResetPending &&
+          !(SocRegisters[0] & 0x0f) && !SocRegisters[0xcc / 4]);
     CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
 
