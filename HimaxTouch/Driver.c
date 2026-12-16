@@ -18,11 +18,13 @@
 #define HM_RESUME_SEQUENCE_MASK 0x00ffffffUL
 #define HM_FW_STYLUS_ENABLE 0x1000059cU
 #define HM_FW_STYLUS_FORMAT 0x100005fcU
+#define HM_PEN_RETRY_INTERVAL_100NS 10000000ULL
 
 typedef enum {
   HmPenModeUnverified,
   HmPenModeTouchOnly,
-  HmPenModeFormat2
+  HmPenModeFormat2,
+  HmPenModeRetry
 } HM_PEN_MODE;
 
 DRIVER_INITIALIZE DriverEntry;
@@ -118,6 +120,7 @@ typedef struct {
   ULONG ConnectionIdLow,ConnectionIdHigh,Speed;
   HM_ORIENTATION Orientation;
   HM_PEN_MODE PenMode;
+  ULONGLONG PenModeRetryAfter;
   USHORT Address;
   BOOLEAN InitialEntryCompleted;
   ULONG D0Sequence;
@@ -581,25 +584,40 @@ static void HmTransportDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs
 }
 
 /* The stock himax_mcu_tp_info_check reads these live fields separately
- * from the AP's DT selector. Sample them before input is enabled in D0. */
+ * from the AP's DT selector. */
 static HM_PEN_MODE HmReadPenMode(DEVICE_CONTEXT *D) {
   UCHAR Value[4];
-  if (HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_ENABLE,Value,sizeof(Value))!=HmOk)
-    return HmPenModeUnverified;
-  if (!Value[3]) return HmPenModeTouchOnly;
-  if (Value[3]!=1 || HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_FORMAT,Value,sizeof(Value))!=HmOk ||
-      Value[2]!=1 || Value[3]!=HM_PEN_RATIO)
-    return HmPenModeUnverified;
-  return HmPenModeFormat2;
+  HM_STATUS Status=HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_ENABLE,Value,sizeof(Value));
+  if (Status==HmOk && !Value[3]) return HmPenModeTouchOnly;
+  if (Status==HmOk && Value[3]==1) {
+    Status=HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_FORMAT,Value,sizeof(Value));
+    if (Status==HmOk && Value[2]==1 && Value[3]==HM_PEN_RATIO) return HmPenModeFormat2;
+  }
+  return (Status==HmIoError || Status==HmTimeout)?HmPenModeRetry:HmPenModeUnverified;
+}
+
+static void HmProbePenMode(DEVICE_CONTEXT *D) {
+  D->PenMode=HmReadPenMode(D);
+  if (D->PenMode==HmPenModeRetry) {
+    ULONGLONG Qpc;
+    D->PenModeRetryAfter=KeQueryInterruptTimePrecise(&Qpc)+HM_PEN_RETRY_INTERVAL_100NS;
+  }
 }
 
 /* The finger status is returned separately from the pen status. Firmware
  * with stylus disabled uses the short report. For an unverified format,
  * read the existing full frame so touch can still use either checksum. */
 static HM_STATUS HmReadEvent(DEVICE_CONTEXT *D,HM_FRAME *Frame,HM_PEN *Pen,HM_STATUS *PenStatus) {
-  UCHAR Raw[EVENT_BYTES]; ULONG I,Sum=0;
-  ULONG Length=D->PenMode==HmPenModeTouchOnly?HM_REPORT_BYTES:EVENT_BYTES;
-  HM_STATUS S=HmBusRead(&D->HimaxIo,HM_EVENT_COMMAND,Raw,Length);
+  UCHAR Raw[EVENT_BYTES]; ULONG I,Sum=0,Length; ULONGLONG Qpc;
+  HM_STATUS S;
+
+  /* D0 takes its snapshot before interrupts are enabled. The passive
+   * interrupt callbacks serialize subsequent register and event reads. */
+  if (D->PenMode==HmPenModeRetry &&
+      KeQueryInterruptTimePrecise(&Qpc)>=D->PenModeRetryAfter)
+    HmProbePenMode(D);
+  Length=D->PenMode==HmPenModeTouchOnly?HM_REPORT_BYTES:EVENT_BYTES;
+  S=HmBusRead(&D->HimaxIo,HM_EVENT_COMMAND,Raw,Length);
   *PenStatus=HmIoError;
   if (S!=HmOk) return S;
   if (Length==HM_REPORT_BYTES) {
@@ -888,7 +906,7 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     S=HimaxStatus==HmInvalid?STATUS_DEVICE_CONFIGURATION_ERROR:STATUS_DEVICE_NOT_READY;
     return HmD0EntryDone(D,HM_D0_STEP_ENTER,S,S);
   }
-  D->PenMode=HmReadPenMode(D);
+  HmProbePenMode(D);
   KeAcquireSpinLock(&D->FrameLock,&OldIrql);
   D->FrameHead=0; D->FrameCount=0;
   KeReleaseSpinLock(&D->FrameLock,OldIrql);
