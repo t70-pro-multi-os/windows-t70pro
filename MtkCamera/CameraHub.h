@@ -76,7 +76,8 @@ typedef struct {
     NTSTATUS (NTAPI *Query)(PVOID Context, ULONG Slot, MTK_CAMERA_SENSOR_INFO *Info);
     NTSTATUS (NTAPI *Open)(PVOID Context, ULONG Slot, MTK_CAMERA_FRAME_READY *Ready, PVOID ReadyContext,
         PMTK_CAMERA_CLIENT *Client);
-    /* Powers the sensor and the SoC path and starts the frame stream. */
+    /* Powers the sensor and the SoC path and starts the frame stream.
+     * STATUS_DEVICE_NOT_READY while the open client is waiting for hub D0. */
     NTSTATUS (NTAPI *Start)(PMTK_CAMERA_CLIENT Client);
     /* Newest finished frame; older unread frames go back to the hardware.
      * STATUS_NO_MORE_ENTRIES when nothing new is ready. IRQL <= DISPATCH. */

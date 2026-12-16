@@ -39,7 +39,8 @@ typedef enum {
     MtkCaptureInvalid,
     MtkCaptureUnsupported,
     MtkCaptureWrongState,
-    MtkCaptureFailed
+    MtkCaptureFailed,
+    MtkCaptureNotReady     /* the open hub is still resuming */
 } MTK_CAPTURE_STATUS;
 
 /* Same order and values as KSSTATE. */
@@ -173,7 +174,7 @@ typedef struct {
     const MTK_CAPTURE_OPS *Ops;
     void *Context;
 
-    uint8_t Open, Started, Removed, Suspended;
+    uint8_t Open, Started, Removed, Suspended, StartDeferred;
     MTK_ISP_AE Ae;
     MTK_ISP_AWB Awb;
     MTK_ISP_STATS Stats;
@@ -217,8 +218,9 @@ MTK_CAPTURE_STATUS MtkCaptureInitialize(MTK_CAPTURE_ENGINE *Engine, const MTK_CA
 /* Only while the pin is stopped. Interval 0 picks the sensor rate. */
 MTK_CAPTURE_STATUS MtkCaptureSetFormat(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_ISP_PIXEL_FORMAT Format,
     uint32_t Width, uint32_t Height, uint32_t StrideWidth, uint64_t Interval);
-/* Leaving Stop opens and starts the hub client; the last pin to Stop stops
- * it. A failed transition leaves the pin in its old state. */
+/* Leaving Stop requests a stream. A temporarily unready hub defers the
+ * start to the worker; other failures leave the old state. The last pin
+ * to Stop stops the stream and clears any deferred start. */
 MTK_CAPTURE_STATUS MtkCaptureSetState(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_CAPTURE_PIN_STATE State);
 int MtkCaptureActive(const MTK_CAPTURE_ENGINE *Engine);
 /* Last filter closed: close the hub client and reset flash and torch. */
@@ -229,7 +231,7 @@ void MtkCaptureDetach(MTK_CAPTURE_ENGINE *Engine);
 void MtkCaptureAttach(MTK_CAPTURE_ENGINE *Engine);
 void MtkCaptureSuspend(MTK_CAPTURE_ENGINE *Engine);
 void MtkCaptureResume(MTK_CAPTURE_ENGINE *Engine);
-/* Consume the newest hub frame, if any. */
+/* Retry a deferred start or consume the newest hub frame. */
 void MtkCaptureProcess(MTK_CAPTURE_ENGINE *Engine);
 /* Latch one still; it is served on the still pin while it runs. */
 MTK_CAPTURE_STATUS MtkCaptureTrigger(MTK_CAPTURE_ENGINE *Engine);

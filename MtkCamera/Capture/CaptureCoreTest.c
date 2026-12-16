@@ -1136,6 +1136,70 @@ static void TestHubErrors(void)
     RigFree(&R);
 }
 
+static void TestResumeBeforeHub(void)
+{
+    for (unsigned RunFirst = 0; RunFirst < 2; ++RunFirst) {
+        RIG R = Rig(0, 0, 100, 0);
+        HUB *H = R.Hub;
+        MTK_CAPTURE_ENGINE *E = R.E;
+        CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureRun) == MtkCaptureOk);
+        CHECK(H->Starts == 1);
+        CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCapturePause) == MtkCaptureOk);
+        MtkCaptureSuspend(E);
+        CHECK(!E->Started && E->Open && H->Stops == 1);
+
+        /* AVStream can restore RUN before restoring the capture device's D0. */
+        if (RunFirst)
+            CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureRun) == MtkCaptureOk);
+        CHECK(!E->Started && H->Starts == 1);
+        H->StartStatus = MtkCaptureNotReady;
+        MtkCaptureResume(E);
+        if (!RunFirst)
+            CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureRun) == MtkCaptureOk);
+        CHECK(E->StartDeferred && !E->Started && H->Starts == 1);
+        MtkCaptureProcess(E);
+        CHECK(E->StartDeferred && !E->Started && !E->Counters.StartErrors);
+
+        /* The hub now reaches D0 and the worker receives a retry tick. */
+        H->StartStatus = MtkCaptureOk;
+        MtkCaptureProcess(E);
+        CHECK(E->Started && !E->StartDeferred && H->Starts == 2);
+        Queue(H, MTK_CAPTURE_PIN_VIDEO, R.VideoBytes, 1);
+        Step(H, E);
+        CHECK(H->DoneCount[MTK_CAPTURE_PIN_VIDEO] == 1);
+
+        /* A final STOP cancels recovery before the hub becomes available. */
+        MtkCaptureSuspend(E);
+        H->StartStatus = MtkCaptureNotReady;
+        MtkCaptureResume(E);
+        CHECK(E->StartDeferred && !E->Started);
+        CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureStop) == MtkCaptureOk);
+        H->StartStatus = MtkCaptureOk;
+        MtkCaptureProcess(E);
+        CHECK(!E->StartDeferred && !E->Started && H->Starts == 2);
+        RigFree(&R);
+    }
+
+    /* An initial ACQUIRE can also be deferred. A terminal error ends the
+     * automatic restart, leaving the ordinary STOP/ACQUIRE path available. */
+    RIG R = Rig(0, 0, 100, 0);
+    HUB *H = R.Hub;
+    MTK_CAPTURE_ENGINE *E = R.E;
+    H->StartStatus = MtkCaptureNotReady;
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureAcquire) == MtkCaptureOk);
+    CHECK(E->StartDeferred && E->Pins[MTK_CAPTURE_PIN_VIDEO].State == MtkCaptureAcquire);
+    H->StartStatus = MtkCaptureBusy;
+    MtkCaptureProcess(E);
+    CHECK(!E->StartDeferred && !E->Started && E->Counters.StartErrors == 1);
+    H->StartStatus = MtkCaptureOk;
+    MtkCaptureProcess(E);
+    CHECK(!H->Starts);
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureStop) == MtkCaptureOk);
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureAcquire) == MtkCaptureOk);
+    CHECK(H->Starts == 1);
+    RigFree(&R);
+}
+
 int main(void)
 {
     TestSizes();
@@ -1153,6 +1217,7 @@ int main(void)
     TestTorch();
     TestLifecycle();
     TestHubErrors();
+    TestResumeBeforeHub();
     printf("CaptureCoreTest: %u checks passed\n", Checks);
     return 0;
 }
