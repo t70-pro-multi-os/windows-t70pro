@@ -485,20 +485,34 @@ static DWORD WINAPI serviceControl(DWORD control, DWORD type, void *event, void 
 
 static bool readSerial(const WCHAR *value);
 
+static bool validLocalDirectory(const WCHAR *path)
+{
+    if (wcslen(path) < 3 ||
+        !(((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
+          path[1] == L':' && (path[2] == L'\\' || path[2] == L'/'))) return false;
+    for (size_t i = 0; path[i]; ++i) {
+        WCHAR ch = path[i];
+        if (ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|' ||
+            ch == L'?' || ch == L'*' || (i >= 2 && ch == L':')) return false;
+    }
+    return true;
+}
+
 static DWORD readServiceParameters(APP *app, WCHAR **directory)
 {
     HKEY key;
     DWORD status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, ParametersKey, 0, KEY_QUERY_VALUE, &key);
     if (status != ERROR_SUCCESS) return status;
     DWORD bytes = 0;
-    const DWORD flags = RRF_RT_REG_SZ | RRF_NOEXPAND;
+    DWORD valueType = 0;
+    const DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
     WCHAR serial[ARRAYSIZE(app->serial)] = {0};
     DWORD serialBytes = sizeof(serial);
     DWORD readOnly = 0;
     DWORD readOnlyBytes = sizeof(readOnly);
     WCHAR *path = NULL;
 
-    status = RegGetValueW(key, NULL, L"ExportDirectory", flags, NULL, NULL, &bytes);
+    status = RegGetValueW(key, NULL, L"ExportDirectory", flags, &valueType, NULL, &bytes);
     if (status != ERROR_SUCCESS) goto done;
     if (bytes < 4 * sizeof(WCHAR) || bytes > 32764 * sizeof(WCHAR) || bytes % sizeof(WCHAR)) {
         status = ERROR_BAD_PATHNAME;
@@ -509,9 +523,43 @@ static DWORD readServiceParameters(APP *app, WCHAR **directory)
         status = ERROR_NOT_ENOUGH_MEMORY;
         goto done;
     }
-    status = RegGetValueW(key, NULL, L"ExportDirectory", flags, NULL, path, &bytes);
+    DWORD actualType = 0;
+    DWORD allocatedBytes = bytes;
+    status = RegGetValueW(key, NULL, L"ExportDirectory", flags, &actualType, path, &bytes);
     if (status != ERROR_SUCCESS) goto done;
-    status = RegGetValueW(key, NULL, L"Serial", flags, NULL, serial, &serialBytes);
+    if ((actualType != REG_SZ && actualType != REG_EXPAND_SZ) ||
+        bytes == 0 || bytes > allocatedBytes || (bytes % sizeof(WCHAR)) != 0 ||
+        bytes < 2 * sizeof(WCHAR) || path[bytes / sizeof(WCHAR) - 1] != L'\0') {
+        status = ERROR_BAD_PATHNAME;
+        goto done;
+    }
+    if (actualType == REG_EXPAND_SZ) {
+        DWORD expandedChars = ExpandEnvironmentStringsW(path, NULL, 0);
+        if (!expandedChars || expandedChars > 32764) {
+            status = ERROR_BAD_PATHNAME;
+            goto done;
+        }
+        WCHAR *expanded = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                    (size_t)expandedChars * sizeof(WCHAR));
+        if (!expanded) {
+            status = ERROR_NOT_ENOUGH_MEMORY;
+            goto done;
+        }
+        DWORD written = ExpandEnvironmentStringsW(path, expanded, expandedChars);
+        if (!written || written > expandedChars) {
+            HeapFree(GetProcessHeap(), 0, expanded);
+            status = ERROR_BAD_PATHNAME;
+            goto done;
+        }
+        HeapFree(GetProcessHeap(), 0, path);
+        path = expanded;
+    }
+    if (!validLocalDirectory(path)) {
+        status = ERROR_BAD_PATHNAME;
+        goto done;
+    }
+    status = RegGetValueW(key, NULL, L"Serial", RRF_RT_REG_SZ | RRF_NOEXPAND,
+                          NULL, serial, &serialBytes);
     if (status != ERROR_SUCCESS) goto done;
     if (!readSerial(serial)) {
         status = ERROR_INVALID_DATA;

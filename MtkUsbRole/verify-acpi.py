@@ -7,12 +7,15 @@ import json
 import re
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PARENT = r"\_SB.URS0"
 LEGACY = r"\_SB.USB0"
+AUTO_REGION = b"\x5b\x80UBHO\x00\x0c\xf0\xf8\xf7\x43\x0a\x04"
+AUTO_URS = 0x31535255
 
 
 def run(*args):
@@ -82,12 +85,14 @@ def pin_byte(direction, pad, mode, pin, shift):
     return (((mode >> shift) & 15) << 4) | (((direction >> pin) & 1) << 1) | ((pad >> pin) & 1)
 
 
-def verify_active_profile(active, executable="acpiexec"):
-    snapshot = [LEGACY + "._STA", LEGACY + "._CRS"]
-    enabled = evaluate([active], snapshot + [
-        r"\_SB.TCPC._STA", PARENT + "._STA", PARENT + "._CRS",
-        PARENT + ".HST0._ADR", PARENT + ".HST0._CRS",
-        PARENT + ".UFN0._ADR", PARENT + ".UFN0._CRS", r"\_SB.TCPC._CRS"], executable)
+PROFILE_COMMANDS = [
+    LEGACY + "._STA", LEGACY + "._CRS", r"\_SB.TCPC._STA", PARENT + "._STA",
+    PARENT + "._CRS", PARENT + ".HST0._ADR", PARENT + ".HST0._CRS",
+    PARENT + ".UFN0._ADR", PARENT + ".UFN0._CRS", r"\_SB.TCPC._CRS",
+]
+
+
+def verify_urs_resources(enabled):
     assert integer(enabled[0]) == 0 and descriptors(resource_bytes(enabled[1])) == []
     assert integer(enabled[2]) == integer(enabled[3]) == 15
     parent = descriptors(resource_bytes(enabled[4]))
@@ -102,8 +107,52 @@ def verify_active_profile(active, executable="acpiexec"):
     bus = tcpc[0][1]
     assert bus[3] == 2 and struct.unpack_from("<IH", bus, 9) == (400000, 0x4E)
     assert bus[15:] == b"\\_SB.I2C6\0"
+
+
+def verify_active_profile(active, executable="acpiexec"):
+    verify_urs_resources(evaluate([active], PROFILE_COMMANDS, executable))
     missing = run(executable, "-b", r"evaluate \_SB.USB0.MTCV", active)
     assert "AE_NOT_FOUND" in missing, missing
+
+
+def verify_auto_profile(auto, executable="acpiexec", iasl="iasl"):
+    assert AUTO_REGION in auto.read_bytes(), auto
+    with tempfile.TemporaryDirectory(prefix="t70-usb-auto-") as temp:
+        root = Path(temp)
+        mock = root / "UsbProfileTest.asl"
+        mock.write_text(r"""
+DefinitionBlock ("", "SSDT", 2, "TECLST", "UROTEST", 1)
+{
+    External (\_SB.USBP, FieldUnitObj)
+    Method (\_SB.USET, 1, Serialized) {
+        Store (Arg0, \_SB.USBP)
+        Return (\_SB.USBP)
+    }
+}
+""")
+        run(iasl, "-p", root/"UsbProfileTest", mock)
+        tables = [auto, root/"UsbProfileTest.aml"]
+        reset = r"\_SB.USET 0"
+        select = fr"\_SB.USET 0x{AUTO_URS:x}"
+        before = evaluate(tables, [reset, *PROFILE_COMMANDS], executable)[1:]
+        after = evaluate(tables, [select, *PROFILE_COMMANDS, LEGACY + ".MTCV"], executable)[1:]
+        corrupt = evaluate(tables, [r"\_SB.USET 1", *PROFILE_COMMANDS], executable)[1:]
+        retry = evaluate(tables, [select, reset, *PROFILE_COMMANDS], executable)[2:]
+    def snapshot(results):
+        return tuple(integer(value) if index in (0, 2, 3, 5, 7) else resource_bytes(value)
+                     for index, value in enumerate(results))
+    assert snapshot(before) == snapshot(corrupt) == snapshot(retry)
+    assert [integer(before[index]) for index in (0, 2, 3)] == [15, 0, 0]
+    assert descriptors(resource_bytes(before[1]))[:3] == [
+        memory(0x11200000, 0x10000, 1),
+        memory(0x43F7F100, 0x40, 0),
+        memory(0x11F40000, 0x700, 1),
+    ]
+    for index in (4, 6, 8, 9):
+        assert descriptors(resource_bytes(before[index])) == []
+    verify_urs_resources(after[:-1])
+    assert integer(after[-1]) == 0
+    return resource_bytes(before[1])
 
 
 def main():
@@ -115,6 +164,7 @@ def main():
     source = ROOT / "Silicium-ACPI/Platforms/Teclast/t70pro/DSDT.asl"
     dsdt = compile_table(source, out / "DSDT")
     active = compile_table(source, out / "DSDT-Urs", "-D", "T70_WINDOWS_URS")
+    auto = compile_table(source, out / "DSDT-UsbAuto", "-D", "T70_WINDOWS_URS_AUTO")
     dry = compile_table(HERE / "T70-Urs-Dry.asl", out / "T70-Urs-Dry")
     legacy_mock = compile_table(ROOT / "Platforms/Teclast/t70proPkg/Tests/MusbAcpiTest.asl", out / "LegacyTest")
     field_names = ["RD00", "RD03", "RI00", "RI03", "RM00", "RM01", "RM12", "RM13"]
@@ -147,6 +197,7 @@ def main():
     assert descriptors(resource_bytes(inspected[8])) == [irq]
 
     verify_active_profile(active)
+    assert verify_auto_profile(auto) == resource_bytes(baseline[1])
 
     vectors = [
         ((0x10, 0x108, 0x400, 0), (0, 0, 0, 0)),
@@ -183,6 +234,8 @@ def main():
               "full_windows_sta": {"HANA67AC": 0, "HANA67B2": 15, "HANA67B3": 15},
               "full_windows_tcpc_connection": "exclusive I2C6 0x4E at 400 kHz",
               "full_windows_dsdt_sha256": hashlib.sha256(active.read_bytes()).hexdigest(),
+              "automatic_profile_dsdt_sha256": hashlib.sha256(auto.read_bytes()).hexdigest(),
+              "automatic_profile_cases": ["legacy", "URS", "invalid flag", "retry to legacy"],
               "role_gpios": gpio, "exclusive_child_irq": 160,
               "route_samples": routes, "clock_and_handoff_methods": "matched legacy",
               "fixture_sha256": hashlib.sha256(dry.read_bytes()).hexdigest()}

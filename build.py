@@ -553,7 +553,8 @@ if '--test' in sys.argv and (usb or thermal or cpu):
         test_libraries=[str(wdk/'Lib/10.0.26100.0/km/ARM64/ucx/1.6/ucxstub.lib'),
                         str(wdk/'Lib/10.0.26100.0/km/ARM64/ucm/1.0/UcmCxStub.lib')]
         test_kind='usb'
-        scope='actual MtkUsb ARM64 callbacks, core root-port suspend/resume and host PHY validation under WDF/UCX/kernel/MMIO mocks'
+        scope=('MtkUsbConnector and MtkUsb ARM64 callbacks, root-port suspend/resume and host PHY validation '
+               'under WDF/UCX/UcmCx/kernel/MMIO mocks')
     elif cpu:
         test_headers=[w/'MtkCpu/CpuIo.h',w/'MtkCpu/CpuPpmCore.h',w/'MtkCpu/CpuPpmCoreTest.c',
                       w/'MtkCpu/DeepIdleCore.h',w/'MtkCpu/DeepIdleCoreTest.c',w/'MtkSystTimer/SystTimerCore.h',
@@ -566,7 +567,7 @@ if '--test' in sys.argv and (usb or thermal or cpu):
         test_libraries=[]
         test_kind='thermal'
         scope='actual MtkThermal ARM64 callbacks and NTC/LVTS conversion with KMDF, ACPI, time and MMIO mocks'
-    test_source=w/driver_name/'DriverTest.c'
+    test_source=w/('MtkUsb' if usb else driver_name)/'DriverTest.c'
     test_sources=[test_source,*sources[1:]]
     if thermal:
         # Model the PRM boundary here. --pmic-prm-test executes the real client and broker.

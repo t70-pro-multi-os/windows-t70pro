@@ -3,6 +3,7 @@
 """Exercise the exact input checks of the integrated Windows driver set."""
 from pathlib import Path
 import runpy
+import struct
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -134,6 +135,43 @@ class SetTests(unittest.TestCase):
         self.assertEqual(digest, index(self.root)[0])
         self.file('Drivers/MtkUsb/MtkUsb.sys', b'changed')
         self.assertNotEqual(digest, index(self.root)[0])
+
+    def test_mtp_service_only_package(self):
+        source = Path(__file__).resolve().parents[1] / "MtkUsbMtp/MtkUsbMtpFunction.inf"
+        folder = "Drivers/MtkUsbMtp/"
+        self.file(folder + source.name, source.read_bytes())
+        self.file(folder + "MtkUsbMtpFunction.cat")
+        image = bytearray(128)
+        image[:2] = b"MZ"
+        struct.pack_into("<I", image, 0x3C, 0x40)
+        image[0x40:0x46] = b"PE\0\0\x64\xaa"
+        executable = self.file(folder + "T70UsbMtp.exe", image)
+        manifest, count = index(self.root)
+        self.assertEqual(count, 4)
+        self.assertIn(b"Drivers/MtkUsbMtp/T70UsbMtp.exe", manifest)
+
+        bogus = self.file(folder + "extra.exe", image)
+        with self.assertRaisesRegex(ValueError, "MTP payload"):
+            index(self.root)
+        bogus.unlink()
+        image[0x44:0x46] = b"\x64\x86"
+        executable.write_bytes(image)
+        with self.assertRaisesRegex(ValueError, "ARM64"):
+            index(self.root)
+
+    def test_urs_host_shares_controller_binary(self):
+        host = Path(__file__).resolve().parents[1] / "MtkUsb/MtkUsbUrsHost.inf"
+        folder = "Drivers/MtkUsbUrsHost/"
+        self.file(folder + host.name, host.read_bytes())
+        self.file(folder + "MtkUsbUrsHost.cat")
+        binary = self.file(folder + "MtkUsb.sys")
+        manifest, count = index(self.root)
+        self.assertEqual(count, 4)
+        self.assertIn(b"Drivers/MtkUsb/MtkUsb.sys", manifest)
+        self.assertIn(b"Drivers/MtkUsbUrsHost/MtkUsb.sys", manifest)
+        binary.write_bytes(b"different driver")
+        with self.assertRaisesRegex(ValueError, "collision"):
+            index(self.root)
 
     def test_missing_catalog(self):
         (self.root / 'Drivers/MtkUsb/MtkUsb.cat').unlink()

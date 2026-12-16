@@ -25,6 +25,9 @@ WIM = TOOLS / "bin/wimlib-imagex"
 # and any other files the INF copies.
 NAMES = tuple(sorted(d.name for d in (WORK / "share").iterdir() if d.is_dir()))
 BINARY = (".sys", ".dll")
+MTP_INF = "mtkusbmtpfunction.inf"
+MTP_EXE = "t70usbmtp.exe"
+USB_HOST_PACKAGES = {"MtkUsb", "MtkUsbUrsHost"}
 os.umask(0o077)
 
 def run(*command, env=None):
@@ -75,12 +78,64 @@ def original_infs(index, stage):
     batch(stage/f"replace-{index}.txt","\n".join(old))
     print(f"Index {index} packages to replace: {', '.join(old) or 'none'}",flush=True)
 
+def package_binaries(files):
+    names = {f.casefold() for f in files}
+    return [f for f in files if f.casefold().endswith(BINARY)
+            or (MTP_INF in names and f.casefold() == MTP_EXE)]
+
+
 def package_files(name):
-    files=sorted(f.name for f in (WORK/"share"/name).iterdir() if f.is_file())
-    infs=[f for f in files if f.lower().endswith(".inf")]
-    if len(infs)!=1 or not any(f.lower().endswith(BINARY) for f in files):
-        raise SystemExit(f"{name}: expected one .inf and at least one .sys or .dll")
+    folder = WORK / "share" / name
+    files = sorted(f.name for f in folder.iterdir() if f.is_file())
+    infs = [f for f in files if f.casefold().endswith(".inf")]
+    if len(infs) != 1 or not package_binaries(files):
+        raise SystemExit(f"{name}: expected one .inf and its driver binaries")
+    if infs[0].casefold() == MTP_INF:
+        if MTP_EXE not in {f.casefold() for f in files}:
+            raise SystemExit(f"{name}: missing the MTP responder")
+        raw = (folder / infs[0]).read_bytes()
+        text = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+        if not re.search(r"(?im)^\s*%[^%\n]+%\s*=\s*Install\s*,\s*USBFN\\MTKUSBMTP\s*$", text):
+            raise SystemExit(f"{name}: expected the USBFN MTP binding")
     return files
+
+
+def paired_usb_host():
+    if not USB_HOST_PACKAGES <= set(NAMES):
+        return False
+    images = [WORK / "share" / name / "MtkUsb.sys" for name in sorted(USB_HOST_PACKAGES)]
+    if not all(image.is_file() for image in images) or digest(images[0]) != digest(images[1]):
+        raise SystemExit("Setup and URS host packages require the same unsigned MtkUsb.sys")
+    return True
+
+
+def package_sign_commands(name, inf, cat, binaries, paired_usb):
+    tool = r'"%stage%\Tools\signtool.exe"'
+    sign = tool + r' sign /fd SHA256 /f "%disk%\WOATEST.pfx" /p "!pass!"'
+    required_log = ' >> "%log%" 2>&1 || exit /b 1'
+    lines = []
+    for binary in binaries:
+        sign_binary = f'{sign} "{binary}"' + required_log
+        if paired_usb and name in USB_HOST_PACKAGES and binary.casefold() == "mtkusb.sys":
+            # WinPE signs serially. Reuse the first signed image before
+            # generating either package's catalog for the shared payload.
+            shared = r'"%stage%\SharedMtkUsb.sys"'
+            lines += [f'if exist {shared} (',
+                      f'    copy /y {shared} "{binary}"' + required_log,
+                      ') else (', '    ' + sign_binary,
+                      f'    copy /y "{binary}" {shared}' + required_log, ')']
+        else:
+            lines.append(sign_binary)
+    lines += [r'"%stage%\Tools\Inf2Cat.exe" /driver:"%CD%" /os:10_GE_ARM64 /uselocaltime'
+              f' > "%out%\\{name}-inf2cat.log" 2>&1',
+              f'if not exist "{cat}" "%stage%\\Tools\\makecat.exe" package.cdf > "%out%\\{name}-makecat.log" 2>&1',
+              f'if not exist "{cat}" exit /b 1',
+              f'{sign} "{cat}"' + required_log]
+    for filename in [inf, *binaries]:
+        lines.append(f'{tool} verify /pa /c "{cat}" "{filename}"' + required_log)
+    for binary in binaries:
+        lines.append(f'{tool} verify /pa "{binary}"' + required_log)
+    return "\n".join(lines) + "\nexit /b 0"
 
 def catalog_name(inf):
     data=inf.read_bytes()
@@ -141,6 +196,7 @@ def prepare():
     private.mkdir()
     shutil.copytree(WDK,stage/"Tools")
     batch(stage/"WOASERV.TAG","isolated WinPE service")
+    paired_usb = paired_usb_host()
     for name in NAMES:
         package=stage/"Drivers"/name
         package.mkdir(parents=True)
@@ -149,25 +205,14 @@ def prepare():
             shutil.copyfile(WORK/"share"/name/f,package/f)
         inf,=[f for f in files if f.lower().endswith(".inf")]
         cat=catalog_name(WORK/"share"/name/inf)
-        binaries=[f for f in files if f.lower().endswith(BINARY)]
+        binaries=package_binaries(files)
         batch(package/"package.cdf",
               "[CatalogHeader]\n"
               f"Name={cat}\n"
               "PublicVersion=0x0000001\nEncodingType=0x00010001\nCatalogVersion=2\n"
               "HashAlgorithms=SHA256\nCATATTR1=0x10010001:OSAttr:2:10.0\n"
               "[CatalogFiles]\n"+"".join(f"<hash>File{i}={f}\n" for i,f in enumerate(files,1)))
-        sign='SIGN "%stage%\\Tools\\signtool.exe" sign /fd SHA256 /f "%disk%\\WOATEST.pfx" /p "!pass!"'
-        lines=[f'{sign} "{b}"' for b in binaries]
-        lines.append('"%stage%\\Tools\\Inf2Cat.exe" /driver:"%CD%" /os:10_GE_ARM64 /uselocaltime > "%out%\\'+name+'-inf2cat.log" 2>&1')
-        lines.append(f'if not exist "{cat}" "%stage%\\Tools\\makecat.exe" package.cdf > "%out%\\{name}-makecat.log" 2>&1')
-        lines.append(f'if not exist "{cat}" exit /b 1')
-        lines.append(f'{sign} "{cat}"')
-        for f in [inf]+binaries:
-            lines.append(f'SIGN "%stage%\\Tools\\signtool.exe" verify /pa /c "{cat}" "{f}"')
-        for b in binaries:
-            lines.append(f'SIGN "%stage%\\Tools\\signtool.exe" verify /pa "{b}"')
-        batch(package/"sign.cmd","\n".join(l.replace("SIGN ","",1)+' >> "%log%" 2>&1 || exit /b 1'
-                                           if l.startswith("SIGN ") else l for l in lines)+"\nexit /b 0")
+        batch(package/"sign.cmd", package_sign_commands(name, inf, cat, binaries, paired_usb))
     password,pfx=make_signing(stage,private)
 
     batch(stage/"service.cmd",SERVICE)

@@ -78,6 +78,13 @@ copy /y "%PAYLOAD%\trust-os.reg" "%MOUNT%\WOA\trust-os.reg" >>"%LOG%" 2>&1 || (c
 copy /y "%PAYLOAD%\winpe.txt" "%MOUNT%\WOA\winpe.txt" >>"%LOG%" 2>&1 || (call :Fail "could not copy winpe.txt" & exit /b 1)
 copy /y "%PAYLOAD%\driver-versions.txt" "%MOUNT%\WOA\driver-versions.txt" >>"%LOG%" 2>&1 || (call :Fail "could not copy driver-versions.txt" & exit /b 1)
 xcopy.exe "%PAYLOAD%\Drivers" "%MOUNT%\WOA\Drivers\" /e /i /y /q >>"%LOG%" 2>&1 || (call :Fail "could not copy the drivers" & exit /b 1)
+if exist "%PAYLOAD%\T70USB.BIN" (
+    copy /b /y "%PAYLOAD%\T70USB.BIN" "%MOUNT%\WOA\T70USB.BIN" >>"%LOG%" 2>&1 || (call :Fail "could not copy the USB boot profile marker" & exit /b 1)
+)
+if exist "%PAYLOAD%\WoaUsbMtp.cmd" (
+    copy /y "%PAYLOAD%\WoaUsbMtp.cmd" "%MOUNT%\WOA\WoaUsbMtp.cmd" >>"%LOG%" 2>&1 || (call :Fail "could not copy WoaUsbMtp.cmd" & exit /b 1)
+    copy /y "%PAYLOAD%\WoaUsbMtp.acl" "%MOUNT%\WOA\WoaUsbMtp.acl" >>"%LOG%" 2>&1 || (call :Fail "could not copy WoaUsbMtp.acl" & exit /b 1)
+)
 if exist "%PAYLOAD%\apps.txt" (
     call :AddApps
     if errorlevel 1 exit /b 1

@@ -19,7 +19,7 @@ function Check-Files {
     $names = @{}
     $files = @()
     foreach ($line in [IO.File]::ReadAllLines($index)) {
-        if ($line -notmatch '^([0-9a-f]{64})  ((?:Drivers/[a-z0-9_-]+/[a-z0-9_.-]+\.(?:inf|sys|cat|dll|bin|man|json)|Drivers/MtkGnss/(?:libmnl\.so|MNL_Config\.xml)|Certs/[a-z0-9_-]+\.cer|Remove-Old\.ps1|Remove\.txt))$') {
+        if ($line -notmatch '^([0-9a-f]{64})  ((?:Drivers/[a-z0-9_-]+/[a-z0-9_.-]+\.(?:inf|sys|cat|dll|bin|man|json)|Drivers/MtkGnss/(?:libmnl\.so|MNL_Config\.xml)|Drivers/MtkUsbMtp(?:Function)?/T70UsbMtp\.exe|Certs/[a-z0-9_-]+\.cer|Remove-Old\.ps1|Remove\.txt))$') {
             throw '파일 목록 형식이 잘못됐습니다.'
         }
         $digest = $Matches[1]
@@ -34,12 +34,17 @@ function Check-Files {
         }
         if ($relative.StartsWith('Drivers/')) {
             if ($names.ContainsKey($entry.Name)) {
-                if ($entry.Extension -ne '.bin' -or $names[$entry.Name] -ne $digest) {
+                $previous = $names[$entry.Name]
+                $pairedHost = ($relative -eq 'Drivers/MtkUsb/MtkUsb.sys' -and
+                               $previous.Relative -eq 'Drivers/MtkUsbUrsHost/MtkUsb.sys') -or
+                              ($relative -eq 'Drivers/MtkUsbUrsHost/MtkUsb.sys' -and
+                               $previous.Relative -eq 'Drivers/MtkUsb/MtkUsb.sys')
+                if (($entry.Extension -ne '.bin' -and -not $pairedHost) -or $previous.Digest -ne $digest) {
                     throw "파일명 충돌 $relative"
                 }
                 continue
             }
-            $names[$entry.Name] = $digest
+            $names[$entry.Name] = @{ Digest = $digest; Relative = $relative }
             $files += [PSCustomObject]@{File=$entry; Digest=$digest}
         }
     }
@@ -60,6 +65,14 @@ function Check-Files {
     }
     $infs = @($files | Where-Object { $_.File.Extension -eq '.inf' })
     if (-not $infs.Count -or -not $names.ContainsKey('MtkUsb.inf')) { throw '장치 설치 목록이 비어 있거나 허브가 빠졌습니다.' }
+    if ($names.ContainsKey('MtkUsbMtpFunction.inf') -or $names.ContainsKey('T70UsbMtp.exe')) {
+        $mtpInf = $names['MtkUsbMtpFunction.inf']
+        $mtpExe = $names['T70UsbMtp.exe']
+        if (-not $mtpInf -or -not $mtpExe -or
+            ($mtpInf.Relative -replace '/[^/]+$','') -ne ($mtpExe.Relative -replace '/[^/]+$','')) {
+            throw 'MTP 드라이버와 응답기가 같은 패키지에 필요합니다.'
+        }
+    }
     foreach ($inf in $infs) {
         if (-not $names.ContainsKey($inf.File.BaseName+'.cat')) { throw "서명 목록 누락 $($inf.File.Name)" }
     }

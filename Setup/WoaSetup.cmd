@@ -61,7 +61,17 @@ if not "%trustResult%"=="0" (
     goto :Stop
 )
 call :UtcClock
+if exist "%WOA%\WoaUsbMtp.cmd" (
+    call :Log "configuring USB file transfer for the new Windows"
+    call "%WOA%\WoaUsbMtp.cmd" "%target%" >>"%LOG%" 2>&1
+    if errorlevel 1 (
+        call :Fail "Could not configure the full-Windows USB file transfer profile."
+        goto :Stop
+    )
+)
 call :Apps
+call :UsbBootProfile
+if errorlevel 1 goto :Stop
 if defined espMounted mountvol.exe %ESP% /D >>"%LOG%" 2>&1
 call :Log "Done; restarting into the new Windows."
 call :SaveLog
@@ -84,6 +94,29 @@ set "clockResult=1"
 if defined controlSet reg.exe add "HKLM\WOASYS\ControlSet00%controlSet%\Control\TimeZoneInformation" /v RealTimeIsUniversal /t REG_DWORD /d 1 /f >>"%LOG%" 2>&1 && set "clockResult=0"
 reg.exe unload HKLM\WOASYS >>"%LOG%" 2>&1
 if not "%clockResult%"=="0" call :Log "Could not set RealTimeIsUniversal; the clock will read as local time."
+exit /b 0
+
+:UsbBootProfile
+if not exist "%WOA%\T70USB.BIN" exit /b 0
+if not exist "%ESP%\EFI\Microsoft\Boot\bootmgfw.efi" (
+    call :Fail "The EFI system partition does not contain the installed Windows boot manager."
+    exit /b 1
+)
+rem Firmware variables do not survive a reboot on this board. Supply the
+rem standard removable path when Setup did not leave a fallback loader.
+if not exist "%ESP%\EFI\Boot\BOOTAA64.EFI" (
+    if not exist "%ESP%\EFI\Boot\" mkdir "%ESP%\EFI\Boot" >>"%LOG%" 2>&1
+    copy /b /y "%ESP%\EFI\Microsoft\Boot\bootmgfw.efi" "%ESP%\EFI\Boot\BOOTAA64.EFI" >>"%LOG%" 2>&1
+    if errorlevel 1 (
+        call :Fail "Could not publish the ARM64 Windows fallback loader."
+        exit /b 1
+    )
+)
+copy /b /y "%WOA%\T70USB.BIN" "%ESP%\EFI\Microsoft\Boot\T70USB.BIN" >>"%LOG%" 2>&1
+if errorlevel 1 (
+    call :Fail "Could not publish the installed Windows USB boot profile."
+    exit /b 1
+)
 exit /b 0
 
 :NotInstalled

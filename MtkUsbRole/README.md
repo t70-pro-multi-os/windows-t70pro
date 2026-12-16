@@ -6,7 +6,9 @@ On the prepared Windows 11 Pro ARM64 image, URS marks the old PDO missing before
 
 The role client queries B2 for the current connector generation and asks BAT0 to confirm the charging circuit has released the USB data lines. The USB function child checks the same lease before connecting the pull-up. The direct route uses GPIO10 high and GPIO99/4/104 low. The pogo hub uses GPIO10 low and powers the hub in the stock order.
 
-Set T70_WINDOWS_URS=1 for the full-Windows ACPI profile. It activates the B2 connector, B3 controller and address-based host and function companions. USB0 then has zero status and an empty resource list. The HUSB311 GenericSerialBus region is omitted from the full-Windows profile so B2 has the sole I2C connection. The default build serves Setup WinPE through USB0.
+Set T70_WINDOWS_URS_AUTO=1 to use one firmware profile for Setup and installed Windows. The boot manager selects URS for the Windows loader on the EFI volume marked by the install kit after driver staging. Setup and unmarked loads use USB0. For the fallback EFI path, the firmware checks that the loader matches the Windows Boot Manager on the same volume.
+
+Set T70_WINDOWS_URS=1 for a fixed full-Windows ACPI profile. It activates the B2 connector, B3 controller and address-based host and function companions. USB0 then has zero status and an empty resource list. The HUSB311 GenericSerialBus region is omitted from the full-Windows profile so B2 has the sole I2C connection. The default build serves Setup WinPE through USB0.
 
 The ACPICA fixture uses the same B2 and B3 definitions with both devices absent. The verifier also compiles the full-Windows profile and checks its register interpretation, IRQ and GPIO resources, retained clock and firmware handoff methods.
 
