@@ -40,6 +40,7 @@ static void MockEvent(PRKEVENT,EVENT_TYPE,BOOLEAN);
 static LONG MockSetEvent(PRKEVENT,KPRIORITY,BOOLEAN);
 static NTSTATUS MockDelay(KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
 static ULONGLONG MockInterruptTime(PULONGLONG);
+static void MockStall(ULONG);
 static NTSTATUS MockRegister(PDEVICE_OBJECT,const GUID *,PUNICODE_STRING,PUNICODE_STRING);
 static NTSTATUS MockSetInterface(PUNICODE_STRING,BOOLEAN);
 static void MockFreeUnicode(PUNICODE_STRING);
@@ -90,6 +91,7 @@ static void MockFreeUnicode(PUNICODE_STRING);
 #define KeSetEvent MockSetEvent
 #define KeDelayExecutionThread MockDelay
 #define KeQueryInterruptTimePrecise MockInterruptTime
+#define KeStallExecutionProcessor MockStall
 #include "Spm.c"
 #include "Host.c"
 #include "../../Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c"
@@ -143,7 +145,8 @@ static ULONG Regs[MTK_SPM_REGIONS][1024];
 static IRP PnpIrp,PassIrp;
 static IO_STACK_LOCATION PnpStacks[2],PassStacks[2];
 #define SPM_LIST_BYTES (FIELD_OFFSET(CM_RESOURCE_LIST,List)+FIELD_OFFSET(CM_FULL_RESOURCE_DESCRIPTOR,PartialResourceList)+FIELD_OFFSET(CM_PARTIAL_RESOURCE_LIST,PartialDescriptors)+(MTK_SPM_REGIONS+2)*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR))
-#define SPM_MAP_ALL ((1u<<MTK_SPM_REGIONS)-1u)
+#define SPM_MAP_ALL ((1u<<MTK_SPM_REQUIRED_REGIONS)-1u)
+static ULONG DvfsStalls,DvfsSettles,DvfsStuckSelector;
 static union {CM_RESOURCE_LIST List;UCHAR Bytes[SPM_LIST_BYTES];} RawList,TranslatedList;
 
 static PKTHREAD MockThreadNow(void) {return (PKTHREAD)(uintptr_t)(0x7000u+MockThread*0x100u);}
@@ -189,6 +192,17 @@ static NTSTATUS MockDelay(KPROCESSOR_MODE Mode,BOOLEAN Alert,PLARGE_INTEGER Time
     else CHECK(ConnModel && ColdAckStuck && Store->Spm.Mutex.OwnerThread==MockThreadNow());
     MockTime+=10000;
     return STATUS_SUCCESS;
+}
+static void MockStall(ULONG Microseconds) {
+    CHECK(Microseconds==1 && Store && Store->Spm.Mutex.OwnerThread==MockThreadNow());
+    ++DvfsStalls;
+    if(DvfsSettles && --DvfsSettles==0) {
+        ULONG *D=Regs[MTK_SPM_DVFSRC_REGION];
+        ULONG Selector=SpmVcoreSelector(D[MTK_DVFSRC_SW_REQ/4]);
+        /* At the lowest DRAM OPP, bits 20 through 17 select Vcore 0 through 3. */
+        D[MTK_DVFSRC_LEVEL/4]=1u<<(20-Selector);
+        D[MTK_DVFSRC_TARGET/4]=0;
+    }
 }
 static void *MockMap(PHYSICAL_ADDRESS Address,SIZE_T Bytes,ULONG Protect) {
     CHECK(Bytes==4096 && Protect==(PAGE_READWRITE|PAGE_NOCACHE));
@@ -320,6 +334,16 @@ static void MockWrite(volatile ULONG *Address,ULONG Value) {
     uintptr_t A=(uintptr_t)Address;
     for(ULONG I=0;I<MTK_SPM_REGIONS;I++)if(A>=(uintptr_t)Regs[I] && A<(uintptr_t)Regs[I]+4096) {
         ULONG Offset=(ULONG)(A-(uintptr_t)Regs[I]);CHECK(MapMask&(1u<<I));++HardwareWrites;
+        if(I==MTK_SPM_DVFSRC_REGION) {
+            ULONG *D=Regs[I];
+            ULONG Selector=SpmVcoreSelector(Value);
+            CHECK(Offset==MTK_DVFSRC_SW_REQ && Selector<=3 &&
+                  ((D[Offset/4]^Value)&~MTK_DVFSRC_VCORE_MASK)==0);
+            D[Offset/4]=Value;
+            D[MTK_DVFSRC_TARGET/4]=1;
+            DvfsSettles=Selector==DvfsStuckSelector?0:2;
+            return;
+        }
         if(MdModel && MdModelWrite(I,Offset,Value))return;
         if(ConnModel && I<2)ConnModelWrite(I,Offset,Value);
         else if(MdModel)CHECK(0);
@@ -498,9 +522,9 @@ static void BuildLists(ULONG Rotation,BOOLEAN Reverse) {
     RtlZeroMemory(&RawList,sizeof(RawList));RtlZeroMemory(&TranslatedList,sizeof(TranslatedList));
     RawList.List.Count=TranslatedList.List.Count=1;
     CM_PARTIAL_RESOURCE_LIST *A=&RawList.List.List[0].PartialResourceList,*B=&TranslatedList.List.List[0].PartialResourceList;
-    A->Count=B->Count=MTK_SPM_REGIONS;A->Version=B->Version=A->Revision=B->Revision=1;
-    for(ULONG I=0;I<MTK_SPM_REGIONS;I++) {
-        ULONG Index=((Reverse?MTK_SPM_REGIONS-1-I:I)+Rotation)%MTK_SPM_REGIONS;
+    A->Count=B->Count=MTK_SPM_REQUIRED_REGIONS;A->Version=B->Version=A->Revision=B->Revision=1;
+    for(ULONG I=0;I<MTK_SPM_REQUIRED_REGIONS;I++) {
+        ULONG Index=((Reverse?MTK_SPM_REQUIRED_REGIONS-1-I:I)+Rotation)%MTK_SPM_REQUIRED_REGIONS;
         CM_PARTIAL_RESOURCE_DESCRIPTOR *R=Entry(TRUE,I);R->Type=CmResourceTypeMemory;
         R->ShareDisposition=CmResourceShareDeviceExclusive;R->Flags=CM_RESOURCE_MEMORY_READ_WRITE;
         R->u.Memory.Start.QuadPart=SpmBases[Index];R->u.Memory.Length=4096;*Entry(FALSE,I)=*R;
@@ -520,6 +544,7 @@ static void ResetAll(void) {
     LowerCalls=LowerPending=LowerOutstanding=InlineWork=ConnModel=BtifGateStuck=0;
     MdModel=MdAckStuck=MdResetPulses=0;
     MockTime=0;ColdAckStuck=FALSE;ColdProtectCount=0;
+    DvfsStalls=DvfsSettles=0;DvfsStuckSelector=MAXULONG;
     MockThread=1;LowerResult=STATUS_SUCCESS;OutstandingIrp=0;
     RtlZeroMemory(LockTags,sizeof(LockTags));QueuedRoutine=0;QueuedContext=0;CurrentEvent=0;
     RtlZeroMemory(Regs,sizeof(Regs));RtlZeroMemory(PmicRegs,sizeof(PmicRegs));
@@ -651,14 +676,14 @@ static void Validation(void) {
     InlineWork=1;CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Deleted);
 }
 static void ResourceCases(void) {
-    for(ULONG Reverse=0;Reverse<2;Reverse++)for(ULONG Rotation=0;Rotation<MTK_SPM_REGIONS;Rotation++) {
+    for(ULONG Reverse=0;Reverse<2;Reverse++)for(ULONG Rotation=0;Rotation<MTK_SPM_REQUIRED_REGIONS;Rotation++) {
         ResetAll();BuildLists(Rotation,(BOOLEAN)Reverse);
         CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
-        CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL && MapCalls==MTK_SPM_REGIONS);
-        CHECK(Pnp(IRP_MN_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask && UnmapCalls==MTK_SPM_REGIONS);
+        CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL && MapCalls==MTK_SPM_REQUIRED_REGIONS);
+        CHECK(Pnp(IRP_MN_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask && UnmapCalls==MTK_SPM_REQUIRED_REGIONS);
         InlineWork=1;CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Deleted);
     }
-    for(ULONG Fail=1;Fail<=MTK_SPM_REGIONS;Fail++) {
+    for(ULONG Fail=1;Fail<=MTK_SPM_REQUIRED_REGIONS;Fail++) {
         ResetAll();MapFail=Fail;
         CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
         CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_INSUFFICIENT_RESOURCES);
@@ -669,7 +694,7 @@ static void ResourceCases(void) {
         ResetAll();
         switch(Kind) {
         case 0:RawList.List.Count=0;break;
-        case 1:TranslatedList.List.List[0].PartialResourceList.Count=MTK_SPM_REGIONS+1;break;
+        case 1:TranslatedList.List.List[0].PartialResourceList.Count=MTK_SPM_REQUIRED_REGIONS+1;break;
         case 2:Entry(TRUE,0)->Type=CmResourceTypePort;break;
         case 3:Entry(FALSE,0)->Type=CmResourceTypeInterrupt;break;
         case 4:Entry(TRUE,1)->ShareDisposition=CmResourceShareShared;break;
@@ -677,12 +702,12 @@ static void ResourceCases(void) {
         case 6:Entry(TRUE,3)->Flags=CM_RESOURCE_MEMORY_READ_ONLY;break;
         case 7:Entry(FALSE,0)->Flags=CM_RESOURCE_MEMORY_WRITE_ONLY;break;
         case 8:Entry(TRUE,0)->u.Memory.Length=4095;break;
-        case 9:Entry(FALSE,MTK_SPM_REGIONS-1)->u.Memory.Length=8192;break;
+        case 9:Entry(FALSE,MTK_SPM_REQUIRED_REGIONS-1)->u.Memory.Length=8192;break;
         case 10:Entry(FALSE,2)->u.Memory.Start.QuadPart+=4096;break;
         case 11:Entry(TRUE,2)->u.Memory.Start.QuadPart=Entry(FALSE,2)->u.Memory.Start.QuadPart=0x1000d000;break;
         case 12:*Entry(TRUE,3)=*Entry(TRUE,1);*Entry(FALSE,3)=*Entry(FALSE,1);break;
         case 13:Entry(TRUE,0)->u.Memory.Start.QuadPart=Entry(FALSE,0)->u.Memory.Start.QuadPart=-4096;break;
-        case 14:RawList.List.List[0].PartialResourceList.Count=MTK_SPM_REGIONS-1;break;
+        case 14:RawList.List.List[0].PartialResourceList.Count=MTK_SPM_REQUIRED_REGIONS-1;break;
         case 15:Entry(TRUE,0)->Type=Entry(FALSE,0)->Type=CmResourceTypeDeviceSpecific;break;
         }
         CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
@@ -694,8 +719,8 @@ static void ResourceCases(void) {
     ResetAll();
     CM_PARTIAL_RESOURCE_LIST *A=&RawList.List.List[0].PartialResourceList,*B=&TranslatedList.List.List[0].PartialResourceList;
     A->Version=B->Version=0;A->Revision=B->Revision=3;
-    A->Count=B->Count=MTK_SPM_REGIONS+1;
-    Entry(TRUE,MTK_SPM_REGIONS)->Type=Entry(FALSE,MTK_SPM_REGIONS)->Type=CmResourceTypeDevicePrivate;
+    A->Count=B->Count=MTK_SPM_REQUIRED_REGIONS+1;
+    Entry(TRUE,MTK_SPM_REQUIRED_REGIONS)->Type=Entry(FALSE,MTK_SPM_REQUIRED_REGIONS)->Type=CmResourceTypeDevicePrivate;
     AddAndStart();
     InlineWork=1;
     CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
@@ -1342,6 +1367,100 @@ static void VcodecLease(void) {
     RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
 }
 
+static void AddDvfsrcResource(void) {
+    CM_PARTIAL_RESOURCE_LIST *A=&RawList.List.List[0].PartialResourceList;
+    CM_PARTIAL_RESOURCE_LIST *B=&TranslatedList.List.List[0].PartialResourceList;
+    A->Count=B->Count=MTK_SPM_REGIONS;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR *R=Entry(TRUE,MTK_SPM_DVFSRC_REGION);
+    R->Type=CmResourceTypeMemory;
+    R->ShareDisposition=CmResourceShareDeviceExclusive;
+    R->Flags=CM_RESOURCE_MEMORY_READ_WRITE;
+    R->u.Memory.Start.QuadPart=MTK_DVFSRC_BASE;
+    R->u.Memory.Length=MTK_DVFSRC_BYTES;
+    *Entry(FALSE,MTK_SPM_DVFSRC_REGION)=*R;
+}
+
+static void VcodecVcoreLease(void) {
+    MTK_VCODEC_POWER_INTERFACE V={0};
+    ULONGLONG Token=0;
+    ResetAll();
+    AddDvfsrcResource();
+    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(MapMask==(SPM_MAP_ALL|(1u<<MTK_SPM_DVFSRC_REGION)) && !HardwareReads && !HardwareWrites);
+    CHECK(Query(&GUID_MTK_VCODEC_POWER_INTERFACE_V1,1,sizeof(V),(PINTERFACE)&V)==STATUS_SUCCESS);
+    PVOID Context=V.Header.Context;
+    CHECK(V.Acquire(Context,&Token)==STATUS_SUCCESS && V.Enter(Context,Token)==STATUS_SUCCESS);
+    Regs[0][0x16c/4]=Regs[0][0x170/4]=1u<<21;
+    Regs[0][0x354/4]=0xd;
+    CHECK(V.ParentGet(Context,Token)==STATUS_SUCCESS);
+    ULONG *D=Regs[MTK_SPM_DVFSRC_REGION];
+    const ULONG Original=0x12345013;
+    D[MTK_DVFSRC_SW_REQ/4]=Original;
+    D[MTK_DVFSRC_LEVEL/4]=1u<<19;
+    CHECK(V.SetVcoreFloor(Context,Token,600000)==STATUS_DEVICE_NOT_READY && !HardwareWrites);
+    Regs[0][MTK_SPM_DVFS_MISC/4]=MTK_SPM_DVFSRC_ENABLED;
+    D[MTK_DVFSRC_BASIC_CONTROL/4]=MTK_DVFSRC_FORCED;
+    CHECK(V.SetVcoreFloor(Context,Token,600000)==STATUS_DEVICE_NOT_READY && !HardwareWrites);
+    D[MTK_DVFSRC_BASIC_CONTROL/4]=0;
+    CHECK(V.SetVcoreFloor(Context,Token,725001)==STATUS_NOT_SUPPORTED && !HardwareWrites);
+    CHECK(V.SetVcoreFloor(Context,Token,650001)==STATUS_SUCCESS && Store->Spm.VcoreHeld);
+    CHECK(DvfsStalls>=2 && D[MTK_DVFSRC_SW_REQ/4]==((Original&~MTK_DVFSRC_VCORE_MASK)|0x30u));
+    CHECK(V.ParentPut(Context,Token)==STATUS_DEVICE_BUSY);
+    /* Changing the floor cannot undercut the inherited AP vote. Preserve
+       a DRAM field change while restoring only the codec's vote. */
+    CHECK(V.SetVcoreFloor(Context,Token,550000)==STATUS_SUCCESS);
+    CHECK(D[MTK_DVFSRC_SW_REQ/4]==Original);
+    D[MTK_DVFSRC_SW_REQ/4]^=0x1000;
+    CHECK(V.SetVcoreFloor(Context,Token,0)==STATUS_SUCCESS && !Store->Spm.VcoreHeld);
+    CHECK(D[MTK_DVFSRC_SW_REQ/4]==(Original^0x1000));
+    DvfsStuckSelector=3;
+    CHECK(V.SetVcoreFloor(Context,Token,725000)==STATUS_IO_TIMEOUT &&
+          !Store->Spm.VcoreHeld && !Store->Spm.VcodecQuarantined);
+    CHECK(D[MTK_DVFSRC_SW_REQ/4]==(Original^0x1000) && DvfsStalls>=1000);
+    CHECK(V.ParentPut(Context,Token)==STATUS_SUCCESS);
+    V.Leave(Context,Token,FALSE);
+    CHECK(V.Release(Context,Token)==STATUS_SUCCESS);
+    V.Header.InterfaceDereference(Context);
+    CHECK(Pnp(IRP_MN_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask);
+
+    ResetAll();
+    AddDvfsrcResource();
+    MapFail=MTK_SPM_REGIONS;
+    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(Store->Spm.Started && MapMask==SPM_MAP_ALL && !UnmapCalls);
+    CHECK(Query(&GUID_MTK_VCODEC_POWER_INTERFACE_V1,1,sizeof(V),(PINTERFACE)&V)==STATUS_SUCCESS);
+    Context=V.Header.Context;
+    CHECK(V.Acquire(Context,&Token)==STATUS_SUCCESS && V.Enter(Context,Token)==STATUS_SUCCESS);
+    Regs[0][0x16c/4]=Regs[0][0x170/4]=1u<<21;
+    Regs[0][0x354/4]=0xd;
+    CHECK(V.ParentGet(Context,Token)==STATUS_SUCCESS);
+    CHECK(V.SetVcoreFloor(Context,Token,600000)==STATUS_NOT_SUPPORTED && !HardwareWrites);
+    CHECK(V.ParentPut(Context,Token)==STATUS_SUCCESS);
+    V.Leave(Context,Token,FALSE);
+    CHECK(V.Release(Context,Token)==STATUS_SUCCESS);
+    V.Header.InterfaceDereference(Context);
+    CHECK(Pnp(IRP_MN_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask);
+
+    /* An appended device-owned page must not expand the older MFG ABI. */
+    ResetAll();
+    AddDvfsrcResource();
+    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    MTK_MFG_POWER_INTERFACE Mfg={0};
+    CHECK(Query(&GUID_MTK_MFG_POWER_INTERFACE_V1,1,sizeof(Mfg),(PINTERFACE)&Mfg)==STATUS_SUCCESS);
+    CHECK(Mfg.Acquire(Mfg.Header.Context,&Token)==STATUS_SUCCESS);
+    CHECK(Mfg.Enter(Mfg.Header.Context,Token)==STATUS_SUCCESS);
+    ULONG Value=0;
+    CHECK(Mfg.Read32(Mfg.Header.Context,Token,(MTK_MFG_POWER_REGION)MTK_SPM_DVFSRC_REGION,
+                     MTK_DVFSRC_SW_REQ,&Value)==STATUS_ACCESS_DENIED);
+    CHECK(Mfg.Write32(Mfg.Header.Context,Token,(MTK_MFG_POWER_REGION)MTK_SPM_DVFSRC_REGION,
+                      MTK_DVFSRC_SW_REQ,0)==STATUS_ACCESS_DENIED);
+    CHECK(!HardwareReads && !HardwareWrites);
+    Mfg.Leave(Mfg.Header.Context,Token,FALSE);
+}
+
 typedef struct {MTK_MD_POWER_INTERFACE Interface;ULONGLONG Token;} MD_CLIENT;
 static NTSTATUS MdRead(MD_CLIENT *C,MTK_MD_POWER_REGION Region,ULONG Offset,ULONG *Value) {
     return C->Interface.Read(C->Interface.Header.Context,C->Token,Region,Offset,Value);
@@ -1681,6 +1800,7 @@ int TestMain(void) {
     ConnLifecycle();if(Failure)return (int)Failure;
     MfgLease();if(Failure)return (int)Failure;
     CamLease();if(Failure)return (int)Failure;
-    VcodecLease();if(Failure)return (int)Failure;
+    VcodecLease();
+    VcodecVcoreLease();if(Failure)return (int)Failure;
     MdLease();return (int)Failure;
 }
