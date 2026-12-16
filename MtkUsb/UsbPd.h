@@ -54,7 +54,7 @@
 #define USB_PD_T_HARD_RESET_SAFE0V 685U
 #define USB_PD_T_HARD_RESET_SAFE5V 1275U
 #define USB_PD_T_DFP_FLOW_DELAY    30U
-#define USB_PD_T_DATA_SWAP_QUEUE  500U /* local budget while waiting for a free AMS */
+#define USB_PD_T_ROLE_SWAP_QUEUE  500U /* local budget while waiting for a free AMS */
 #define USB_PD_T_TX_RESULT         15U  /* a TCPC that never reports a result */
 #define USB_PD_POLL_BUSY_MS        2U
 #define USB_PD_POLL_IDLE_MS        10U
@@ -99,7 +99,7 @@ typedef enum {
   UsbPdPrsSnkOn,           /* our VBUS on as the new source */
   UsbPdVconnSwap,          /* VCONN_Swap accepted */
   UsbPdBistTestData,
-  UsbPdDrSwapSend,         /* local DR_Swap sent, awaiting the partner */
+  UsbPdSendRoleSwap,       /* local DR_Swap or PR_Swap awaiting the partner */
   UsbPdStateCount
 } USB_PD_STATE;
 
@@ -180,11 +180,16 @@ enum { UsbPdReplyNone = 0, UsbPdReplyDrSwap, UsbPdReplyPrSwap, UsbPdReplyVconnSw
        UsbPdReplySoftReset };
 
 typedef enum {
-  UsbPdDataSwapIdle = 0,
-  UsbPdDataSwapPending,
-  UsbPdDataSwapSucceeded,
-  UsbPdDataSwapFailed
-} USB_PD_DATA_SWAP;
+  UsbPdDataRoleSwap = 1,
+  UsbPdPowerRoleSwap
+} USB_PD_SWAP_KIND;
+
+typedef enum {
+  UsbPdSwapIdle = 0,
+  UsbPdSwapPending,
+  UsbPdSwapSucceeded,
+  UsbPdSwapFailed
+} USB_PD_SWAP_RESULT;
 
 typedef struct {
   USB_PD_IO Io;
@@ -194,9 +199,9 @@ typedef struct {
   uint8_t Entered;          /* the state's entry ran */
   uint8_t Step;             /* sub-step of the current state */
   uint8_t Reply;            /* UsbPdReply* */
-  uint8_t DataSwap;         /* USB_PD_DATA_SWAP, retained until the next request */
-  uint8_t DataSwapRole;     /* requested data role */
-  uint8_t DataRoleFixed;    /* the OS owns the data role for this attachment */
+  uint8_t SwapResult;       /* USB_PD_SWAP_RESULT, retained until the next request */
+  uint8_t SwapKind, SwapRole; /* USB_PD_SWAP_KIND, requested role */
+  uint8_t DataRoleFixed, PowerRoleFixed; /* selected by the OS for this attachment */
   uint8_t PowerRole, DataRole, VconnOn, Revision;
   uint8_t Connected;        /* the partner spoke PD since attach */
   uint8_t TxPending, TxResult, TxSop;  /* result: 0 none, 1 ok, 2 failed, 3 discarded */
@@ -209,7 +214,7 @@ typedef struct {
   uint8_t VconnDefault;     /* VCONN goes back on after a Hard Reset */
   uint8_t CapMismatch;      /* stock cap_miss_match */
   uint32_t Deadline, NoResponseAt, TxSentAt, DiscoverAt, RetryAt, SinkTxAt;
-  uint32_t Now, DataSwapDeadline;
+  uint32_t Now, SwapQueueDeadline, PowerSwapDeadline;
   /* The message received this step, if any. */
   uint8_t RxValid, RxSop, RxCount;
   uint16_t RxHeader;
@@ -263,12 +268,13 @@ uint32_t UsbPdSelectSource(const USB_PD_SINK_LIMITS *Limits, const uint32_t *Pdo
 
 /* A Hard Reset or a power role swap moves VBUS without a detach. */
 int UsbPdHoldsVbus(const USB_PD *Pd);
+int UsbPdPowerSwapInProgress(const USB_PD *Pd);
 
 int UsbPdActive(const USB_PD *Pd);
 int UsbPdSinkHasData(const USB_PD *Pd);
 
 /* Queue an OS request under the Type-C worker's lock. This does no I/O.
- * UsbPdStep reports the result in DataSwap; detach also terminates a request. */
-int UsbPdRequestDataRole(USB_PD *Pd, uint8_t Role, uint32_t NowMs);
+ * UsbPdStep reports the result in SwapResult; detach also terminates it. */
+int UsbPdRequestRoleSwap(USB_PD *Pd, USB_PD_SWAP_KIND Kind, uint8_t Role, uint32_t NowMs);
 
 #endif

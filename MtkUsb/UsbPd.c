@@ -560,15 +560,15 @@ UsbPdSelectSource(const USB_PD_SINK_LIMITS *Limits, const uint32_t *Pdos, uint8_
 }
 
 static void
-FailDataSwap(USB_PD *Pd)
+FailRoleSwap(USB_PD *Pd)
 {
-  if (Pd->DataSwap == UsbPdDataSwapPending) Pd->DataSwap = UsbPdDataSwapFailed;
+  if (Pd->SwapResult == UsbPdSwapPending) Pd->SwapResult = UsbPdSwapFailed;
 }
 
 static void
 ErrorRecovery(USB_PD *Pd)
 {
-  FailDataSwap(Pd);
+  FailRoleSwap(Pd);
   Pd->Recoveries++;
   Pd->Contract.Valid = 0U;
   Enter(Pd, UsbPdErrorRecovery);
@@ -583,7 +583,7 @@ ErrorRecovery(USB_PD *Pd)
 static void
 StartHardReset(USB_PD *Pd)
 {
-  FailDataSwap(Pd);
+  FailRoleSwap(Pd);
   Pd->Contract.Valid = 0U;
   Pd->Reply = UsbPdReplyNone;
   if (Pd->HardResetCount > USB_PD_HARD_RESET_COUNT) {
@@ -603,7 +603,7 @@ StartHardReset(USB_PD *Pd)
 static void
 StartSoftReset(USB_PD *Pd, uint32_t Reason)
 {
-  FailDataSwap(Pd);
+  FailRoleSwap(Pd);
   Note(Pd, Reason, Pd->RxValid ? Pd->RxHeader : 0U);
   Pd->RxValid = 0U;
   Enter(Pd, UsbPdSoftReset);
@@ -641,18 +641,28 @@ CanDataRole(const USB_PD *Pd, uint8_t Role)
          Role == USB_PD_ROLE_UFP && (Pd->Caps & USB_PD_CAN_DR_TO_UFP) != 0;
 }
 
-int
-UsbPdRequestDataRole(USB_PD *Pd, uint8_t Role, uint32_t NowMs)
+static int
+CanRoleSwap(const USB_PD *Pd, USB_PD_SWAP_KIND Kind, uint8_t Role)
 {
-  if (!Pd->Contract.Valid || !UsbPdActive(Pd) || Role == Pd->DataRole ||
-      !CanDataRole(Pd, Role) || Pd->DataSwap == UsbPdDataSwapPending ||
-      Pd->Reply != UsbPdReplyNone || UsbPdHoldsVbus(Pd) ||
+  if (Kind == UsbPdPowerRoleSwap) {
+    return Role <= USB_PD_ROLE_SOURCE && Role != Pd->PowerRole && (Pd->Caps & USB_PD_CAN_PR_SWAP);
+  }
+  return Kind == UsbPdDataRoleSwap && Role != Pd->DataRole && CanDataRole(Pd, Role);
+}
+
+int
+UsbPdRequestRoleSwap(USB_PD *Pd, USB_PD_SWAP_KIND Kind, uint8_t Role, uint32_t NowMs)
+{
+  if (!Pd->Contract.Valid || !UsbPdActive(Pd) || !CanRoleSwap(Pd, Kind, Role) ||
+      Pd->SwapResult == UsbPdSwapPending || Pd->Reply != UsbPdReplyNone || UsbPdHoldsVbus(Pd) ||
       (Pd->Revision >= 2U && Source(Pd) && !Pd->Io.SetSinkTx)) return 0;
 
-  Pd->DataSwapDeadline = NowMs + USB_PD_T_DATA_SWAP_QUEUE;
-  Pd->DataSwapRole = Role;
-  Pd->DataSwap = UsbPdDataSwapPending;
-  Pd->DataRoleFixed = 1U;
+  Pd->SwapQueueDeadline = NowMs + USB_PD_T_ROLE_SWAP_QUEUE;
+  Pd->SwapRole = Role;
+  Pd->SwapKind = (uint8_t)Kind;
+  Pd->SwapResult = UsbPdSwapPending;
+  if (Kind == UsbPdPowerRoleSwap) Pd->PowerRoleFixed = 1U;
+  else Pd->DataRoleFixed = 1U;
   return 1;
 }
 
@@ -789,13 +799,15 @@ ReadyMessage(USB_PD *Pd)
         else SendNotSupported(Pd);
         return;
       case CtrlDrSwap:
-        Ok = (uint8_t)(!Pd->DataRoleFixed && CanDataRole(Pd, Pd->DataRole ^ 1U));
+        Ok = (uint8_t)(Pd->SwapResult != UsbPdSwapPending && !Pd->DataRoleFixed &&
+                       CanDataRole(Pd, Pd->DataRole ^ 1U));
         if ((SendControl(Pd, Ok ? CtrlAccept : CtrlReject) == 0) && Ok) {
           Pd->Reply = UsbPdReplyDrSwap;
         }
         return;
       case CtrlPrSwap:
-        Ok = (uint8_t)(Pd->Caps & USB_PD_CAN_PR_SWAP);
+        Ok = (uint8_t)(Pd->SwapResult != UsbPdSwapPending && !Pd->PowerRoleFixed &&
+                       Pd->Contract.Valid && (Pd->Caps & USB_PD_CAN_PR_SWAP));
         if ((SendControl(Pd, Ok ? CtrlAccept : CtrlReject) == 0) && Ok) {
           Pd->Reply = UsbPdReplyPrSwap;
         }
@@ -923,6 +935,25 @@ ChangeDataRole(USB_PD *Pd)
   return 1;
 }
 
+static void
+BeginPowerSwap(USB_PD *Pd)
+{
+  Pd->Contract.Valid = 0U;
+  Pd->PowerSwapDeadline = Pd->Now + USB_PD_T_PS_SOURCE_OFF + USB_PD_T_PS_SOURCE_ON + USB_PD_T_TX_RESULT;
+  Enter(Pd, Source(Pd) ? UsbPdPrsSrcOff : UsbPdPrsSnkWaitOff);
+}
+
+static void
+CompletePowerSwap(USB_PD *Pd)
+{
+  Pd->Swaps++;
+  Pd->SourceCount = 0U;
+  Pd->RetryRequest = 0U;
+  if (Pd->SwapResult == UsbPdSwapPending && Pd->SwapKind == UsbPdPowerRoleSwap)
+    Pd->SwapResult = UsbPdSwapSucceeded;
+  Enter(Pd, Source(Pd) ? UsbPdSrcStartup : UsbPdSnkStartup);
+}
+
 /* An Accept sent from Ready got its GoodCRC (or did not). */
 static void
 FinishReply(USB_PD *Pd)
@@ -942,10 +973,7 @@ FinishReply(USB_PD *Pd)
       (void)ChangeDataRole(Pd);
       return;
     case UsbPdReplyPrSwap:
-      FailDataSwap(Pd);
-      Pd->Swaps++;
-      Pd->Contract.Valid = 0U;
-      Enter(Pd, Source(Pd) ? UsbPdPrsSrcOff : UsbPdPrsSnkWaitOff);
+      BeginPowerSwap(Pd);
       return;
     case UsbPdReplyVconnSwap:
       Pd->Swaps++;
@@ -994,13 +1022,12 @@ ReadyStep(USB_PD *Pd)
   if (Pd->TxPending) {
     return;
   }
-  if (Pd->DataSwap == UsbPdDataSwapPending) {
-    if (!Pd->Contract.Valid || Pd->DataSwapRole == Pd->DataRole ||
-        !CanDataRole(Pd, Pd->DataSwapRole)) {
-      FailDataSwap(Pd);
+  if (Pd->SwapResult == UsbPdSwapPending) {
+    if (!Pd->Contract.Valid || !CanRoleSwap(Pd, (USB_PD_SWAP_KIND)Pd->SwapKind, Pd->SwapRole)) {
+      FailRoleSwap(Pd);
       EnterReady(Pd);
     } else if (MayStart(Pd)) {
-      Enter(Pd, UsbPdDrSwapSend);
+      Enter(Pd, UsbPdSendRoleSwap);
     }
     return;
   }
@@ -1025,12 +1052,14 @@ ReadyStep(USB_PD *Pd)
 }
 
 static void
-DrSwapStep(USB_PD *Pd)
+SendRoleSwapStep(USB_PD *Pd)
 {
+  uint8_t Message = Pd->SwapKind == UsbPdPowerRoleSwap ? CtrlPrSwap : CtrlDrSwap;
+
   if (!Pd->Entered) {
     Pd->Entered = 1U;
-    if (SendControl(Pd, CtrlDrSwap) != 0) {
-      FailDataSwap(Pd);
+    if (SendControl(Pd, Message) != 0) {
+      FailRoleSwap(Pd);
       EnterReady(Pd);
     }
     return;
@@ -1038,7 +1067,7 @@ DrSwapStep(USB_PD *Pd)
   if (Pd->TxPending) return;
   if (Pd->TxResult != 1U) {
     /* If the partner transmitted first, Ready processes its message. */
-    FailDataSwap(Pd);
+    FailRoleSwap(Pd);
     EnterReady(Pd);
     return;
   }
@@ -1048,18 +1077,27 @@ DrSwapStep(USB_PD *Pd)
   }
   if (IsControl(Pd, CtrlAccept)) {
     Pd->RxValid = 0U;
+    if (!CanRoleSwap(Pd, (USB_PD_SWAP_KIND)Pd->SwapKind, Pd->SwapRole)) {
+      Note(Pd, UsbPdErrPort, Message);
+      ErrorRecovery(Pd);
+      return;
+    }
+    if (Pd->SwapKind == UsbPdPowerRoleSwap) {
+      BeginPowerSwap(Pd);
+      return;
+    }
     if (!ChangeDataRole(Pd)) return;
-    Pd->DataSwap = UsbPdDataSwapSucceeded;
+    Pd->SwapResult = UsbPdSwapSucceeded;
   } else if (IsControl(Pd, CtrlWait) || IsControl(Pd, CtrlReject) ||
              IsControl(Pd, CtrlNotSupported)) {
     Pd->RxValid = 0U;
-    FailDataSwap(Pd);
+    FailRoleSwap(Pd);
   } else if (IsSop(Pd)) {
     StartSoftReset(Pd, UsbPdErrUnexpected);
     return;
   } else if (Due(Pd, Pd->Deadline)) {
-    Note(Pd, UsbPdErrTimeout, CtrlDrSwap);
-    FailDataSwap(Pd);
+    Note(Pd, UsbPdErrTimeout, Message);
+    FailRoleSwap(Pd);
   } else {
     return;
   }
@@ -1672,7 +1710,11 @@ SwapStep(USB_PD *Pd)
         Pd->Deadline = Pd->Now + USB_PD_T_SAFE0V;
       }
       if (Pd->Step == 1U) {
-        if (!VbusIs(Pd, USB_PD_VBUS_SAFE0V) && !Due(Pd, Pd->Deadline)) {
+        if (!VbusIs(Pd, USB_PD_VBUS_SAFE0V)) {
+          if (Due(Pd, Pd->Deadline)) {
+            Note(Pd, UsbPdErrTimeout, CtrlPrSwap);
+            ErrorRecovery(Pd);
+          }
           return;
         }
         if (Pd->Io.Present(Pd->Io.Context, USB_PD_ROLE_SINK)) {
@@ -1702,12 +1744,12 @@ SwapStep(USB_PD *Pd)
         Pd->Step = 3U;
         Pd->Deadline = Pd->Now + USB_PD_T_PS_SOURCE_ON;
       }
-      if (IsControl(Pd, CtrlPsRdy)) {
-        Pd->RxValid = 0U;
-        Enter(Pd, UsbPdSnkStartup);
+      if (IsControl(Pd, CtrlPsRdy)) Pd->Step = 4U;
+      Pd->RxValid = 0U;
+      if (Pd->Step == 4U && VbusIs(Pd, USB_PD_VBUS_PRESENT)) {
+        CompletePowerSwap(Pd);
         return;
       }
-      Pd->RxValid = 0U;
       if (Due(Pd, Pd->Deadline)) {
         Note(Pd, UsbPdErrTimeout, 0x50U);
         ErrorRecovery(Pd);
@@ -1785,7 +1827,7 @@ SwapStep(USB_PD *Pd)
       }
       Pd->HardResetCount = 0U;
       Pd->Connected = 1U;
-      Enter(Pd, UsbPdSrcStartup);
+      CompletePowerSwap(Pd);
       return;
     }
     case UsbPdVconnSwap:
@@ -1915,8 +1957,8 @@ UsbPdStart(USB_PD *Pd, uint8_t PowerRole, uint8_t VconnOn, uint32_t Caps, uint32
   Pd->Revision = 2U;
   Pd->Connected = 0U;
   Pd->Reply = UsbPdReplyNone;
-  Pd->DataSwap = UsbPdDataSwapIdle;
-  Pd->DataRoleFixed = 0U;
+  Pd->SwapResult = UsbPdSwapIdle;
+  Pd->DataRoleFixed = Pd->PowerRoleFixed = 0U;
   Pd->HardResetCount = Pd->CapsCount = Pd->DiscoverCount = 0U;
   Pd->CableDone = Pd->IdentityDone = Pd->SvidsDone = 0U;
   Pd->Svids = 0U;
@@ -1944,7 +1986,7 @@ UsbPdStart(USB_PD *Pd, uint8_t PowerRole, uint8_t VconnOn, uint32_t Caps, uint32
 void
 UsbPdStop(USB_PD *Pd)
 {
-  FailDataSwap(Pd);
+  FailRoleSwap(Pd);
   Pd->State = UsbPdOff;
   Pd->Entered = 0U;
   Pd->Step = 0U;
@@ -1967,18 +2009,21 @@ UsbPdSetSinkLimits(USB_PD *Pd, const USB_PD_SINK_LIMITS *Limits)
 }
 
 int
+UsbPdPowerSwapInProgress(const USB_PD *Pd)
+{
+  return Pd->State >= UsbPdPrsSrcOff && Pd->State <= UsbPdPrsSnkOn;
+}
+
+int
 UsbPdHoldsVbus(const USB_PD *Pd)
 {
   switch (Pd->State) {
     case UsbPdSrcHardReset:
     case UsbPdSrcToDefault:
     case UsbPdSnkToDefault:
-    case UsbPdPrsSrcOff:
-    case UsbPdPrsSnkWaitOff:
-    case UsbPdPrsSnkOn:
       return 1;
     default:
-      return 0;
+      return UsbPdPowerSwapInProgress(Pd);
   }
 }
 
@@ -2010,7 +2055,7 @@ TakesSoftReset(USB_PD_STATE State)
     case UsbPdSoftReset:
     case UsbPdDiscoverId:
     case UsbPdDiscoverSvids:
-    case UsbPdDrSwapSend:
+    case UsbPdSendRoleSwap:
     case UsbPdSrcDiscoverCable:
       return 1;
     default:
@@ -2030,14 +2075,22 @@ UsbPdStep(USB_PD *Pd, uint32_t NowMs)
   }
   if (Poll(Pd, &HardReset)) {
     Note(Pd, UsbPdErrIo, 0U);
-    if (Pd->DataSwap == UsbPdDataSwapPending && Due(Pd, Pd->DataSwapDeadline)) {
-      if (Pd->State == UsbPdDrSwapSend) ErrorRecovery(Pd);
-      else FailDataSwap(Pd);
+    if (UsbPdPowerSwapInProgress(Pd)) {
+      if (Due(Pd, Pd->PowerSwapDeadline)) ErrorRecovery(Pd);
+    } else if (Pd->SwapResult == UsbPdSwapPending && Due(Pd, Pd->SwapQueueDeadline)) {
+      if (Pd->State == UsbPdSendRoleSwap) ErrorRecovery(Pd);
+      else FailRoleSwap(Pd);
     }
     return USB_PD_POLL_BUSY_MS;
   }
+  if (UsbPdPowerSwapInProgress(Pd) &&
+      (HardReset || IsControl(Pd, CtrlSoftReset) || Due(Pd, Pd->PowerSwapDeadline))) {
+    Note(Pd, UsbPdErrPort, CtrlPrSwap);
+    ErrorRecovery(Pd);
+    return USB_PD_POLL_IDLE_MS;
+  }
   if (HardReset) {
-    FailDataSwap(Pd);
+    FailRoleSwap(Pd);
     Pd->Contract.Valid = 0U;
     Pd->Reply = UsbPdReplyNone;
     if (Source(Pd)) {
@@ -2047,13 +2100,13 @@ UsbPdStep(USB_PD *Pd, uint32_t NowMs)
     }
   } else if (IsControl(Pd, CtrlSoftReset) && TakesSoftReset(Pd->State)) {
     /* Soft_Reset from the partner: Ready accepts it. */
-    FailDataSwap(Pd);
+    FailRoleSwap(Pd);
     EnterReady(Pd);
     Pd->Entered = 1U;
   }
-  if (Pd->DataSwap == UsbPdDataSwapPending && Pd->State != UsbPdDrSwapSend &&
-      Due(Pd, Pd->DataSwapDeadline)) {
-    FailDataSwap(Pd);
+  if (Pd->SwapResult == UsbPdSwapPending && Pd->State != UsbPdSendRoleSwap &&
+      !UsbPdPowerSwapInProgress(Pd) && Due(Pd, Pd->SwapQueueDeadline)) {
+    FailRoleSwap(Pd);
     if ((Pd->State == UsbPdSrcReady) && !Pd->TxPending && Pd->Reply == UsbPdReplyNone)
       Pd->Entered = 0U; /* restore SinkTxOk before the next AMS */
   }
@@ -2066,8 +2119,8 @@ UsbPdStep(USB_PD *Pd, uint32_t NowMs)
     Before = Pd->State;
     if (Pd->State == UsbPdSoftReset) {
       SoftResetStep(Pd);
-    } else if (Pd->State == UsbPdDrSwapSend) {
-      DrSwapStep(Pd);
+    } else if (Pd->State == UsbPdSendRoleSwap) {
+      SendRoleSwapStep(Pd);
     } else if ((Pd->State == UsbPdDiscoverId) || (Pd->State == UsbPdDiscoverSvids)) {
       DiscoverStep(Pd);
     } else if ((Pd->State >= UsbPdPrsSrcOff) && (Pd->State <= UsbPdVconnSwap)) {
@@ -2087,7 +2140,7 @@ UsbPdStep(USB_PD *Pd, uint32_t NowMs)
     return USB_PD_POLL_IDLE_MS;
   }
   if (Pd->TxPending || (Pd->Reply != UsbPdReplyNone) ||
-      Pd->DataSwap == UsbPdDataSwapPending ||
+      Pd->SwapResult == UsbPdSwapPending ||
       ((Pd->State != UsbPdSrcReady) && (Pd->State != UsbPdSnkReady) &&
        (Pd->State != UsbPdSrcDisabled) && (Pd->State != UsbPdSnkDisabled))) {
     return USB_PD_POLL_BUSY_MS;

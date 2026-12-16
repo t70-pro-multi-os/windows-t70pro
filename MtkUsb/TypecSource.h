@@ -235,6 +235,6 @@ int UsbTcStop(USB_TC *Tc, uint32_t BudgetMs);
 /* Stop PD traffic on loss of the charger owner. CC and VBUS stay under the
  * Type-C release sequence. Call from the serialized worker or removal path. */
 void UsbTcStopPd(USB_TC *Tc);
-int UsbTcRequestDataRole(USB_TC *Tc, uint8_t Role);
+int UsbTcRequestRoleSwap(USB_TC *Tc, USB_PD_SWAP_KIND Kind, uint8_t Role);
 
 #endif
