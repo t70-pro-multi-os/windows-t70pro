@@ -30,6 +30,15 @@ directory and tests the backend with real local file handles.
 
 ## Provision a full-Windows test installation
 
+The T70 install kit can provision this function during Setup. Supply the
+legacy Setup boot image and the full-Windows URS boot image to the kit
+builder, and include the signed MTP function package. Setup configures
+the dedicated ProgramData transfer folder and records the USB composition
+in the new Windows registry. The full-Windows firmware profile is used
+when booting the installed Windows. [Install kit](../Setup/README.md)
+
+For a manually provisioned test image:
+
 1. Build the T70 full-Windows ACPI profile with T70_WINDOWS_URS=1 and stage
    the signed connector, role controller, host and function controller
    packages. The OEM function package also needs a signed catalog.

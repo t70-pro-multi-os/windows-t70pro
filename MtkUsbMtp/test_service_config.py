@@ -20,3 +20,15 @@ class ServiceConfigurationTest(unittest.TestCase):
         for serial in ("", "line\nbreak", "x" * 65, "한글"):
             with self.subTest(serial=serial), self.assertRaises(ValueError):
                 configure_service.render_service(r"D:\share", serial)
+
+    def test_programdata_transfer_is_expand_string(self):
+        result = configure_service.render_service(
+            r"%ProgramData%\T70Transfer", "sample-unique-id", expand=True
+        ).decode("utf-16")
+        encoded = ",".join(
+            f"{byte:02x}" for byte in
+            (r"%ProgramData%\T70Transfer" + "\0").encode("utf-16-le")
+        )
+        self.assertIn(f'"ExportDirectory"=hex(2):{encoded}\r\n', result)
+        with self.assertRaises(ValueError):
+            configure_service.render_service(r"\\server\share", "valid", expand=True)
