@@ -440,6 +440,20 @@ static unsigned Vcn28Authorized(void *Context)
     return Owner->Pmic.Lease && Owner->Pmic.ModuleLocked && !Owner->Pmic.Uncertain;
 }
 
+static const ULONG GpsFunctions = (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
+
+VOID MtkConnAttachGpsLna(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTERFACE *Lna)
+{
+    if (!Owner || !Lna || !(Owner->RadioAvailable & (1UL << MTK_CONN_RADIO_FM)) ||
+        !Owner->GpsEmiProtected || Owner->GpsLna.Header.InterfaceDereference ||
+        !ValidInterface(&Lna->Header, sizeof(*Lna), MTK_GPS_LNA_INTERFACE_VERSION) ||
+        !Lna->Acquire || !Lna->Set || !Lna->Release)
+        return;
+    Owner->GpsLna = *Lna;
+    Owner->GpsLna.Header.InterfaceReference(Owner->GpsLna.Header.Context);
+    Owner->RadioAvailable |= GpsFunctions;
+}
+
 VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTERFACE *Lna)
 {
     if (Owner->Adie != 0x6631U && Owner->Adie != 0x6635U) return;
@@ -451,16 +465,8 @@ VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTER
     const MTK_VCN28_IO Io = {Owner, Vcn28Read, Vcn28Write, Vcn28Delay, Vcn28Authorized};
     if (MtkVcn28Initialize(&Owner->Vcn28, &Io, Owner->Adie) != MtkVcn28Ok) return;
     Owner->RadioAvailable = 1UL << MTK_CONN_RADIO_FM;
-    if (Owner->GpsEmiProtected && Lna &&
-        ValidInterface(&Lna->Header, sizeof(*Lna), MTK_GPS_LNA_INTERFACE_VERSION) &&
-        Lna->Acquire && Lna->Set && Lna->Release) {
-        Owner->GpsLna = *Lna;
-        Owner->GpsLna.Header.InterfaceReference(Owner->GpsLna.Header.Context);
-        Owner->RadioAvailable |= (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
-    }
+    MtkConnAttachGpsLna(Owner, Lna);
 }
-
-static const ULONG GpsFunctions = (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
 
 NTSTATUS MtkConnSetGpsLna(MTK_CONN_BOOTSTRAP *Owner, ULONG Function, BOOLEAN On)
 {

@@ -474,6 +474,25 @@ static bool ConnRadioReply(MTK_CONN_RADIO_CHANNELS *Channels, uint64_t Ticket, b
     return true;
 }
 
+static VOID ReleaseInterface(INTERFACE *Interface);
+
+/* The caller holds the owner lock. */
+static NTSTATUS BtifRadioBindStatus(WDFDEVICE Device, CONN_DRIVER *Driver,
+                                   CONN_DEVICE *Context, ULONGLONG Token)
+{
+    if (Driver->Owner != Device || Driver->BtifToken != Token)
+        return STATUS_INVALID_PARAMETER;
+    NTSTATUS Status = BtifAvailable(Device, Driver, Context);
+    if (Status != STATUS_SUCCESS)
+        return Status;
+
+    const MTK_CONN_RADIO_CHANNELS *Channels = &Context->RadioChannels;
+    if (!Context->BtifSession ||
+        (Channels->NeedsReset && Context->RadioMcuSession == Context->BtifSession))
+        return STATUS_DEVICE_NOT_READY;
+    return Channels->Online ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+}
+
 static NTSTATUS NTAPI BtifBindRadio(PVOID InterfaceContext, ULONGLONG Token,
     MTK_CONN_BTIF_RADIO_WAKE *Wake, PVOID WakeContext, MTK_CONN_BTIF_RADIO *Radio)
 {
@@ -483,36 +502,61 @@ static NTSTATUS NTAPI BtifBindRadio(PVOID InterfaceContext, ULONGLONG Token,
     WDFDEVICE Device = InterfaceContext;
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
+    MTK_CONN_BOOTSTRAP *Hardware = &Driver->Hardware;
+    WDFIOTARGET Gpio = NULL;
+    MTK_GPS_LNA_INTERFACE Lna = {0};
+    NTSTATUS LnaStatus = STATUS_NOT_SUPPORTED;
+
     WdfWaitLockAcquire(Driver->Lock, NULL);
-    NTSTATUS Status = STATUS_INVALID_PARAMETER;
-    if (Driver->Owner == Device && Driver->BtifToken == Token) {
-        if (!Radio) {
-            ConnRadioDetach(Context);
-            Status = STATUS_SUCCESS;
-        } else if ((Status = BtifAvailable(Device, Driver, Context)) == STATUS_SUCCESS) {
-            MTK_CONN_RADIO_CHANNELS *Channels = &Context->RadioChannels;
-            if (!Context->BtifSession ||
-                (Channels->NeedsReset && Context->RadioMcuSession == Context->BtifSession)) {
-                Status = STATUS_DEVICE_NOT_READY;
-            } else if (Channels->Online) {
-                Status = STATUS_DEVICE_BUSY;
-            } else if (MtkRadioStart(Channels, Driver->Hardware.RadioAvailable &
-                                                  ~Driver->Hardware.RadioUsers) != MtkRadioOk) {
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-            } else {
-                Context->RadioMcuSession = Context->BtifSession;
-                KIRQL Irql;
-                KeAcquireSpinLock(&Context->RadioWakeLock, &Irql);
-                Context->RadioWake = Wake;
-                Context->RadioWakeContext = WakeContext;
-                KeReleaseSpinLock(&Context->RadioWakeLock, Irql);
-                *Radio = (MTK_CONN_BTIF_RADIO){Channels, MtkRadioNextTx, MtkRadioTxPosted,
-                                               ConnRadioReply, ConnRadioReceive, ConnRadioFault};
-                MtkConnSignalRadioPdos(&Context->RadioPdos, MTK_RADIO_EVENT_RESET_END);
-            }
+    if (!Radio) {
+        const BOOLEAN Owned = Driver->Owner == Device && Driver->BtifToken == Token;
+        if (Owned) ConnRadioDetach(Context);
+        WdfWaitLockRelease(Driver->Lock);
+        return Owned ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    }
+
+    NTSTATUS Status = BtifRadioBindStatus(Device, Driver, Context, Token);
+    const ULONG Gps = (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
+    if (Status == STATUS_SUCCESS && Hardware->GpsEmiProtected &&
+        (Hardware->RadioAvailable & (1UL << MTK_CONN_RADIO_FM)) &&
+        !(Hardware->RadioAvailable & Gps) && Context->Targets[ConnGpio]) {
+        // Retry a failed start-time query without holding the owner lock.
+        // Pin this target until the query and the post-query checks complete.
+        const ULONGLONG Session = Context->BtifSession;
+        Gpio = Context->Targets[ConnGpio];
+        WdfObjectReference(Gpio);
+        WdfWaitLockRelease(Driver->Lock);
+        LnaStatus = WdfIoTargetQueryForInterface(Gpio, &GUID_MTK_GPS_LNA_INTERFACE_V1,
+            &Lna.Header, sizeof(Lna), MTK_GPS_LNA_INTERFACE_VERSION, NULL);
+        WdfWaitLockAcquire(Driver->Lock, NULL);
+
+        Status = BtifRadioBindStatus(Device, Driver, Context, Token);
+        if (Status == STATUS_SUCCESS &&
+            (Context->BtifSession != Session || Context->Targets[ConnGpio] != Gpio))
+            Status = STATUS_DEVICE_NOT_READY;
+        if (Status == STATUS_SUCCESS && LnaStatus == STATUS_SUCCESS)
+            MtkConnAttachGpsLna(Hardware, &Lna);
+    }
+
+    if (Status == STATUS_SUCCESS) {
+        MTK_CONN_RADIO_CHANNELS *Channels = &Context->RadioChannels;
+        if (MtkRadioStart(Channels, Hardware->RadioAvailable & ~Hardware->RadioUsers) != MtkRadioOk) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+        } else {
+            Context->RadioMcuSession = Context->BtifSession;
+            KIRQL Irql;
+            KeAcquireSpinLock(&Context->RadioWakeLock, &Irql);
+            Context->RadioWake = Wake;
+            Context->RadioWakeContext = WakeContext;
+            KeReleaseSpinLock(&Context->RadioWakeLock, Irql);
+            *Radio = (MTK_CONN_BTIF_RADIO){Channels, MtkRadioNextTx, MtkRadioTxPosted,
+                                           ConnRadioReply, ConnRadioReceive, ConnRadioFault};
+            MtkConnSignalRadioPdos(&Context->RadioPdos, MTK_RADIO_EVENT_RESET_END);
         }
     }
     WdfWaitLockRelease(Driver->Lock);
+    if (LnaStatus == STATUS_SUCCESS) ReleaseInterface(&Lna.Header);
+    if (Gpio) WdfObjectDereference(Gpio);
     return Status;
 }
 

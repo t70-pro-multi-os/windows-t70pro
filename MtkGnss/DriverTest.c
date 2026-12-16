@@ -761,8 +761,8 @@ static VOID SessionTest(void) {
         Near(EventOf(G2)->FixData2.AccuracyData.HorizontalAccuracy,4.864386927019884,1e-9));
   CHECK(Get(6)->Status==STATUS_NO_MORE_ENTRIES && Device.Fixes==2 && Device.FinalFixes==1);
   /* The engine lingers for a following session, then stops. */
-  Advance(GN_ENGINE_LINGER_MS-5000); CHECK(Me.Running && !Me.Stops);
-  Advance(6000);
+  Advance(GN_ENGINE_LINGER_MS-1000); CHECK(Me.Running && !Me.Stops);
+  Advance(1400);
   CHECK(!Me.Running && Me.Stops==1 && !Mc.Fn[MTK_RADIO_FUNCTION_GPS].Open && !Mc.Fn[MTK_RADIO_FUNCTION_GPS_L5].Open && !Device.EngineUp);
   CHECK(Reg.Stage==GN_STAGE_ENGINE_STOP && !TimerArmed && !L3->Complete);
   CHECK(Stop(43)==STATUS_INVALID_PARAMETER && Stop(FIX_ID)==STATUS_SUCCESS && !Device.Active && Stop(FIX_ID)==STATUS_INVALID_PARAMETER);
@@ -813,6 +813,62 @@ static VOID DeadlineTest(void) {
   Epoch(41,"30.0"); CHECK(Modify(FIX_ID,0,0)==STATUS_SUCCESS);
   G1=Get(4); Epoch(42,"30.0"); Advance(500);
   CHECK(G1->Complete==1 && EventOf(G1)->FixData2.IsFinalFix);
+}
+
+static VOID NoFixDeadlineTest(void) {
+  REQUEST *GetFix, *Other;
+  const GNSS_FIXDATA_2 *Fix;
+  Bring(0x04);
+  CHECK(Platform(FALSE)==STATUS_SUCCESS && Enable(TRUE)==STATUS_SUCCESS &&
+        Start(5,95,2)==STATUS_SUCCESS);
+  GetFix=Get(4);
+  Other=Get(5);
+  Advance(1800);
+  CHECK(!GetFix->Complete && !Other->Complete && Me.Running);
+  Advance(400);
+  CHECK(GetFix->Complete==1 && GetFix->Status==STATUS_SUCCESS &&
+        GetFix->Bytes==sizeof(GNSS_EVENT_2));
+  Fix=&EventOf(GetFix)->FixData2;
+  CHECK(EventOf(GetFix)->EventType==GNSS_Event_FixAvailable_2 &&
+        Fix->FixSessionID==FIX_ID && Fix->IsFinalFix && Fix->FixStatus==STATUS_IO_TIMEOUT &&
+        !Fix->FixLevelOfDetails && !Fix->FixTimeStamp.dwLowDateTime &&
+        !Fix->FixTimeStamp.dwHighDateTime);
+  CHECK(Other->Complete==1 && Other->Status==STATUS_NO_MORE_ENTRIES && !Device.FinalFixes);
+  Advance(4000);
+  CHECK(Me.Running);
+  Advance(1200);
+  CHECK(!Me.Running && Me.Stops==1 && !TimerArmed);
+  CHECK(Stop(FIX_ID)==STATUS_SUCCESS);
+
+  /* A late supplier does not outlive the location request. */
+  Bring(0);
+  CHECK(Platform(FALSE)==STATUS_SUCCESS && Enable(TRUE)==STATUS_SUCCESS &&
+        Start(5,95,2)==STATUS_SUCCESS);
+  Advance(2500);
+  CHECK(!Device.WaitLower && !TimerArmed && !Me.Starts);
+  GetFix=Get(4);
+  CHECK(GetFix->Complete==1 && GetFix->Status==STATUS_SUCCESS &&
+        EventOf(GetFix)->FixData2.IsFinalFix &&
+        EventOf(GetFix)->FixData2.FixStatus==STATUS_IO_TIMEOUT);
+  McAttach(0x04);
+  Advance(1000);
+  CHECK(!Me.Creates && !Me.Running);
+
+  /* An older intermediate location must not be promoted to a new fix. */
+  Bring(0x04);
+  CHECK(Platform(FALSE)==STATUS_SUCCESS && Enable(TRUE)==STATUS_SUCCESS &&
+        Start(5,95,8)==STATUS_SUCCESS);
+  Advance(0);
+  GetFix=Get(4);
+  Epoch(19,"20.0");
+  Advance(500);
+  CHECK(GetFix->Complete==1 && !EventOf(GetFix)->FixData2.IsFinalFix);
+  GetFix=Get(5);
+  Advance(7800);
+  CHECK(GetFix->Complete==1 && GetFix->Status==STATUS_SUCCESS &&
+        EventOf(GetFix)->FixData2.IsFinalFix &&
+        EventOf(GetFix)->FixData2.FixStatus==STATUS_IO_TIMEOUT &&
+        !EventOf(GetFix)->FixData2.FixLevelOfDetails);
 }
 
 /* L5 only when enabled for the device, offered and opened; otherwise the
@@ -1301,6 +1357,7 @@ int TestMain(void) {
   NoReplayTest();
   SessionTest();
   DeadlineTest();
+  NoFixDeadlineTest();
   L1OnlyTest();
   NoGpsTest();
   WaitLowerTest();

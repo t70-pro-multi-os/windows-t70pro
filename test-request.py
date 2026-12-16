@@ -506,7 +506,13 @@ test_sources=list(map(Path,args.test_source)) if args.test_source else [windows_
 test_source=test_sources[-1]
 production_sources=list(map(Path,args.production_source)) if args.production_source else [windows_source/'MtkI2c/Driver.c']
 production_source=production_sources[-1]
-assert line==0, f'Windows ARM64 {args.test_name} execution failed at {test_source.name}:{line}'
+if line:
+    failure_source, failure_line = test_source, line
+    if args.test_name == 'MtkGnss':
+        file_index, check_line = divmod(line, 100000)
+        if file_index < len(test_sources):
+            failure_source, failure_line = test_sources[file_index], check_line
+    raise AssertionError(f'Windows ARM64 {args.test_name} execution failed at {failure_source.name}:{failure_line}')
 if args.test_name=='MtkDisplay':
     coverage=['actual Dxgk display-only callback registration; no fake ISR/VSync or worker threads',
               'actual ACPI HID and bounded 48-byte DFBI validation before and after POST ownership',

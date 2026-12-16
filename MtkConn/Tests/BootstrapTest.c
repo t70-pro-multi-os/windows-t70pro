@@ -943,8 +943,14 @@ static void TestRadioHardware(const MTK_CONN_ROM_SET Images[2])
         PMIC(&Board, MTK_VCN28_OP_ENABLE) = 0x100;
         PMIC(&Board, MTK_VCN28_OP_CONFIG) = 0x203;
         CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
+        MtkConnInitRadioHardware(&Device, NULL);
+        CHECK(Device.RadioAvailable == Fm && !LnaRefs);
+        MtkConnAttachGpsLna(&Device, &Lna);
+        CHECK(Device.RadioAvailable == Fm && !LnaRefs);
         Device.GpsEmiProtected = TRUE;
-        MtkConnInitRadioHardware(&Device, &Lna);
+        MtkConnAttachGpsLna(&Device, &Lna);
+        CHECK(Device.RadioAvailable == (Gps | L5 | Fm) && LnaRefs == 1);
+        MtkConnAttachGpsLna(&Device, &Lna);
         CHECK(Device.RadioAvailable == (Gps | L5 | Fm) && LnaRefs == 1);
         CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_FM) == STATUS_SUCCESS);
         CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_GPS) == STATUS_SUCCESS &&
