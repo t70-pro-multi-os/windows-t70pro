@@ -1,7 +1,7 @@
 ﻿# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Run from Install.cmd in an elevated, native Windows PowerShell session.
 [CmdletBinding()]
-param([switch]$VerifyOnly)
+param([switch]$VerifyOnly, [switch]$RepairRadios)
 $ErrorActionPreference = 'Stop'
 $script:log = $null
 $flat = $null
@@ -111,6 +111,71 @@ function Initialize-GpuTrial($Key, [bool]$NewDriver) {
         throw '이전 그래픽 시험의 시작 기록을 확인해 주세요.'
     }
 }
+function Get-RadioDevices([string]$HardwareId) {
+    $escaped = $HardwareId.Replace('\', '\\')
+    $filter = "Present = TRUE AND PNPDeviceID LIKE '$escaped\\%'"
+    Get-CimInstance -ClassName Win32_PnPEntity -Filter $filter -ErrorAction Stop
+}
+
+function Repair-RadioBindings($Infs, [string]$Flat, [string]$System32) {
+    $targets = @(
+        @{HardwareId='ACPI\HANA67B0'; Service='MtkWlan'; Inf='MtkWlan.inf'},
+        @{HardwareId='ACPI\HANA67B8'; Service='MtkMdm'; Inf='MtkMdm.inf'}
+    )
+    $incomplete = $false
+    foreach ($target in $targets) {
+        $devices = @(Get-RadioDevices $target.HardwareId)
+        if ($devices.Count -ne 1) {
+            Note "$($target.HardwareId) 개수 $($devices.Count) · 바인딩 상태 확인 필요"
+            $incomplete = $true
+            continue
+        }
+        $device = $devices[0]
+        $problem = $device.ConfigManagerErrorCode
+        if ($problem -eq 0 -and $device.Service -eq $target.Service) {
+            Note "$($target.HardwareId) · $($device.Service) 시작 확인"
+            continue
+        }
+        if ($problem -ne 28) {
+            Note "$($target.HardwareId) · 장치 코드 $problem · 서비스 $($device.Service)"
+            $incomplete = $true
+            continue
+        }
+        $package = @($Infs | Where-Object { $_.File.Name -eq $target.Inf })
+        if ($package.Count -ne 1) {
+            Note "$($target.HardwareId) · 서명된 $($target.Inf) 패키지 누락"
+            $incomplete = $true
+            continue
+        }
+
+        $infPath = Join-Path $Flat $target.Inf
+        Note "$($target.HardwareId) · 코드 28 · $($target.Inf) 장치 연결 시도"
+        & "$System32\pnputil.exe" /add-driver $infPath /install |
+            Out-File -LiteralPath $script:log -Append -Encoding utf8
+        $code = $LASTEXITCODE
+        if ($code -eq 3010) {
+            Note "$($target.HardwareId) · 재시작 요청 · 재시작 후 장치 상태 확인"
+            continue
+        }
+        if ($code -notin @(0, 259)) {
+            Note "$($target.HardwareId) · PnPUtil 종료 코드 $code"
+            $incomplete = $true
+            continue
+        }
+
+        $after = @(Get-RadioDevices $target.HardwareId |
+            Where-Object { $_.PNPDeviceID -eq $device.PNPDeviceID })
+        if ($after.Count -eq 1 -and $after[0].ConfigManagerErrorCode -eq 0 -and
+            $after[0].Service -eq $target.Service) {
+            Note "$($target.HardwareId) · $($after[0].Service) 시작 확인"
+        } else {
+            Note "$($target.HardwareId) · 바인딩 미완료 · 장치 코드 $($after.ConfigManagerErrorCode)"
+            $incomplete = $true
+        }
+    }
+    if ($incomplete) { throw '무선 장치 상태가 아직 정상으로 확인되지 않았습니다.' }
+}
+
 function Load-SetApi {
     Add-Type -TypeDefinition @'
 using System;
@@ -131,6 +196,7 @@ public static class T70DriverSet
 '@
 }
 try {
+    if ($VerifyOnly -and $RepairRadios) { throw '검증 모드와 무선 복구 모드는 함께 사용할 수 없습니다.' }
     if (-not $VerifyOnly) {
         $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
         if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -147,7 +213,8 @@ try {
     }
     $packages = @(Check-Files)
     $infs = @($packages | Where-Object { $_.File.Extension -eq '.inf' })
-    Note "T70 통합 설치 · 장치 $($infs.Count)개 · 재시작 때 적용"
+    if ($RepairRadios) { Note 'T70 무선 장치 상태 확인 및 복구' }
+    else { Note "T70 통합 설치 · 장치 $($infs.Count)개 · 재시작 때 적용" }
     foreach ($pkg in $infs) {
         $ver = Select-String -LiteralPath $pkg.File.FullName -Pattern '^\s*DriverVer\s*=' | Select-Object -First 1
         Note "$($pkg.File.BaseName) $($ver.Line)"
@@ -164,7 +231,7 @@ try {
             throw "복사 확인 실패 $($item.File.Name)"
         }
     }
-    Load-SetApi
+    if (-not $RepairRadios) { Load-SetApi }
     if ($VerifyOnly) {
         Note '파일 대조 완료'
     } else {
@@ -178,6 +245,11 @@ try {
             $cert = Join-Path $PSScriptRoot ("Certs/" + $filename)
             & "$sys\certutil.exe" -addstore -f $store $cert | Out-File -LiteralPath $script:log -Append -Encoding utf8
             if ($LASTEXITCODE -ne 0) { throw "인증서 등록 실패 $filename" }
+        }
+        if ($RepairRadios) {
+            Repair-RadioBindings $infs $flat $sys
+            $result = 0
+            exit $result
         }
         $gpu = @($infs | Where-Object { $_.File.Name -eq 'maliwddm.inf' })
         $hold = $null

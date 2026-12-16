@@ -173,13 +173,31 @@ assert '!' not in update and 'EnableDelayedExpansion' not in update
 assert 'set "HERE=%~dp0"' in update and 'DisableDelayedExpansion' in update
 assert update.count('-File "%HERE%Stage-Set.ps1"') == 1
 assert 'set "RC=%errorlevel%"' in update and 'exit /b %RC%' in update
-for text in (update, stage, remove):
+repair_start = stage.index('function Repair-RadioBindings')
+repair_end = stage.index('function Load-SetApi', repair_start)
+repair = stage[repair_start:repair_end]
+stage_only = stage[:repair_start] + stage[repair_end:]
+for text in (update, stage_only, remove):
     for option in ('/install', '/uninstall', '/restart-device', '/reboot'):
         assert option not in text.lower(), option
+# Only the explicit radio recovery path can request live binding, and it
+# does so for present Code 28 devices using Windows driver ranking.
+assert '"/repair-radios" set "T70INSTALLMODE=-RepairRadios"' in update
+assert stage.count('Repair-RadioBindings $infs $flat $sys') == 1
+before('certutil.exe', 'Repair-RadioBindings $infs $flat $sys', stage)
+assert "if ($RepairRadios) {\n            Repair-RadioBindings" in stage
+assert "HardwareId='ACPI\\HANA67B0'; Service='MtkWlan'; Inf='MtkWlan.inf'" in repair
+assert "HardwareId='ACPI\\HANA67B8'; Service='MtkMdm'; Inf='MtkMdm.inf'" in repair
+assert 'Present = TRUE AND PNPDeviceID LIKE' in stage
+before('$devices.Count -ne 1', 'pnputil.exe', repair)
+before('$problem -ne 28', 'pnputil.exe', repair)
+assert '/add-driver $infPath /install' in repair
+assert all(option not in repair.lower() for option in ('/force', '/remove-device', '/restart-device', '/reboot'))
+assert '$after[0].ConfigManagerErrorCode -eq 0' in repair and '$after[0].Service -eq $target.Service' in repair
 # When the display is held, add the signed package to the Driver Store
 # without requesting a live driver install or adding it to the restart set.
 assert '/add-driver' not in update.lower() and '/add-driver' not in remove.lower()
-assert stage.lower().count('/add-driver') == 1
+assert stage_only.lower().count('/add-driver') == 1
 before('if ($hold) {', '/add-driver ($gpu[0].File.FullName)', stage)
 before('/add-driver ($gpu[0].File.FullName)', '[IO.File]::Delete', stage)
 assert 'const uint DIIRFLAG_INSTALL_AS_SET = 0x40;' in stage
