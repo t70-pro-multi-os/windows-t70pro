@@ -552,6 +552,29 @@ ChgSetVbusState (MTK_BATTERY_CHARGER *C, UCHAR State, UCHAR Reason, NTSTATUS Sta
   C->Core.PinLevel = 0xFF;
 }
 
+/* C->Lock held and the OTG core idle. Take over a live source only when
+ * the charger reports OTG and the boost core can verify the source pins. */
+static NTSTATUS
+ChgReconcileSourceLocked (MTK_BATTERY_CHARGER *C, UCHAR Reg03, UCHAR Reg0B)
+{
+  if (!MtkChargerCoreMaySourceVbus(Reg03, Reg0B)) {
+    ULONG Pins;
+    return !ChgReadPins(C, &Pins) && ((Pins >> 8) & 0xFFU) == 2U ?
+      STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+  }
+  if (!(Reg03 & MTK_SC8989X_OTG_REG03_BOOST_MASK) || (Reg0B >> 5) != 7U)
+    return STATUS_DEVICE_NOT_READY;
+
+  C->Cleaning = TRUE;
+  MTK_SC8989X_OTG_STATUS Result = MtkSc8989xOtgAdoptLiveSource(&C->Otg);
+  C->Cleaning = FALSE;
+  if (Result != MtkSc8989xOtgSuccess) return ChgOtgStatus(Result);
+
+  ChgSetVbusState(C, MtkChargerVbusAdopted, MtkChargerVbusReasonNone, STATUS_SUCCESS);
+  InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+  return STATUS_SUCCESS;
+}
+
 /* Turn the boost off (Disable, then RetryCleanup once). */
 static NTSTATUS
 ChgStopBoostLocked (MTK_BATTERY_CHARGER *C, UCHAR Reason, BOOLEAN NotifyClient)
@@ -730,14 +753,18 @@ ChgReportInput (PVOID Context, ULONGLONG Token, const MTK_CHARGER_INPUT *Input)
   } else if (Input->Flags & MTK_CHARGER_INPUT_SUSPEND_SINK) {
     MTK_CHARGER_CORE_IO Io = { C, ChgRead, ChgWrite, NULL, NULL, NULL };
     UCHAR Reg14;
+    ULONG Pins;
     if (Input->Kind != MtkChargerInputNone || (Input->Flags & MTK_CHARGER_INPUT_SOURCING)) {
       Status = STATUS_INVALID_PARAMETER;
     } else if (!C->Resources || !C->OtgReady || C->Otg.State != MtkSc8989xOtgStateIdle ||
                InterlockedCompareExchange(&C->Active, 0, 0) == 0 ||
-               ChgRead(C, 0x14, &Reg14) || !MtkChargerCorePartSupported(Reg14)) {
+               ChgRead(C, 0x14, &Reg14) || !MtkChargerCorePartSupported(Reg14) ||
+               ChgReadPins(C, &Pins) || ((Pins >> 8) & 0xFFU) != 2U) {
       Status = STATUS_DEVICE_NOT_READY;
-    } else if (MtkChargerCoreSuspendInput(&C->Core, &Io) != MtkChargerCoreOk) {
-      Status = STATUS_DEVICE_HARDWARE_ERROR;
+    } else {
+      MTK_CHARGER_CORE_RESULT Result = MtkChargerCoreSuspendInput(&C->Core, &Io);
+      if (Result == MtkChargerCoreBoostUnowned) Status = STATUS_DEVICE_NOT_READY;
+      else if (Result != MtkChargerCoreOk) Status = STATUS_DEVICE_HARDWARE_ERROR;
     }
   }
   if (NT_SUCCESS(Status)) {
@@ -841,8 +868,19 @@ ChgSetVbusSource (PVOID Context, ULONGLONG Token, BOOLEAN Enable, ULONG BudgetMs
       }
     }
   } else {
-    C->ClientAskedBoost = TRUE;
-    Status = ChgStopBoostLocked(C, MtkChargerVbusReasonRequest, FALSE);
+    /* Idle software cannot attest that an inherited hardware source is off. */
+    if (C->Otg.State == MtkSc8989xOtgStateIdle) {
+      UCHAR Reg03, Reg0B;
+      if (ChgRead(C, 0x03, &Reg03) || ChgRead(C, 0x0B, &Reg0B)) {
+        Status = STATUS_IO_DEVICE_ERROR;
+      } else {
+        Status = ChgReconcileSourceLocked(C, Reg03, Reg0B);
+      }
+    }
+    if (NT_SUCCESS(Status)) {
+      C->ClientAskedBoost = TRUE;
+      Status = ChgStopBoostLocked(C, MtkChargerVbusReasonRequest, FALSE);
+    }
   }
   C->VbusStatus = Status;
   if (Result != NULL && Result->Size >= sizeof(*Result)) {
@@ -1288,6 +1326,10 @@ BatteryChargerPoll (
   WasPresent = C->Core.VbusPresent;
   WasValid = C->Core.Valid;
   C->LastResult = MtkChargerCorePoll(&C->Core, &Io, &In);
+  if (C->LastResult == MtkChargerCoreBoostUnowned && C->OtgReady &&
+      C->Otg.State == MtkSc8989xOtgStateIdle) {
+    (void)ChgReconcileSourceLocked(C, C->Core.Regs[0x03], C->Core.Regs[0x0B]);
+  }
   /* A lost sample can conceal a disconnect. Retire an external offer on
    * the falling edge only, so a persistent bus outage does not trigger
    * an endless cycle of USB reports and immediate battery work. Keep
@@ -1297,11 +1339,14 @@ BatteryChargerPoll (
       ((WasValid && !C->Core.Valid) || (WasPresent && !C->Core.VbusPresent))) {
     ChgForgetPortLocked(C);
   }
-  if (C->Core.Valid && In.OtgActive) {
+  if (C->Core.Valid && C->LastResult != MtkChargerCoreUnsupported) {
+    /* This poll may have adopted the source. Check its fault latch from
+     * the same sample, since reading REG0C can clear that evidence. */
     ChgCheckBoostLocked(C, C->Core.Regs[0x03], C->Core.Regs[0x0C]);
   }
   switch (!C->Core.Valid || C->LastResult == MtkChargerCoreIoError ||
-          C->LastResult == MtkChargerCoreUnsupported ? MtkChargerCoreFault : C->Core.State) {
+          C->LastResult == MtkChargerCoreUnsupported || C->LastResult == MtkChargerCoreBoostUnowned ?
+          MtkChargerCoreFault : C->Core.State) {
   case MtkChargerCoreBoosting: /* Our own VBUS is not an AC input. */
   case MtkChargerCoreOffline: *State = MtkBatteryChargerOffline; break;
   case MtkChargerCoreCharging: *State = MtkBatteryChargerCharging; break;
