@@ -212,9 +212,11 @@ ApplyProtection (
     T->Limits |= MTK_CHARGER_LIMIT_TEMPERATURE;
   }
 
-  /* Software VBUS over-voltage stop at 10.5 V. */
+  /* Clear a latched input overvoltage only with a valid safe measurement.
+   * A missing ADC result or an unqualified input cannot prove recovery. */
   if (Core->OvpStop) {
-    if (Core->VbusMv <= VBUS_OVP_MV) Core->OvpStop = 0;
+    if (Core->VbusPresent && (Core->Regs[REG_VBUS_ADC] & REG11_VBUS_GD) &&
+        Core->VbusMv != 0U && Core->VbusMv <= VBUS_OVP_MV) Core->OvpStop = 0;
   } else if (Core->VbusMv > VBUS_OVP_MV) {
     Core->OvpStop = 1;
   }
