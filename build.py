@@ -822,6 +822,7 @@ if '--test' in sys.argv and himax:
                       'actual HmInterruptIsr SPB command 0x30, two-transfer sequence, 56-byte read and 50 ms timeout',
                       'actual HMXR D0 readiness gate',
                       'actual pen mode recovery on a later event in the same D0 after a register I/O failure',
+                      'actual event-time pen probe shares a request deadline and stops physical retries on failure',
                       'actual HmReadWork synchronous VHF-ready callback token race',
                       'actual failed VHF submission consumes one token and preserves pending report until the next callback',
                       'actual three consecutive decode failures submit coordinate-preserving all-up and disable WDF interrupt',
