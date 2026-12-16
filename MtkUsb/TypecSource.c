@@ -683,8 +683,22 @@ TcPdCaps(USB_TC *Tc, uint8_t PowerRole, uint8_t DataRole)
       Caps |= USB_PD_CAN_VCONN_ON | USB_PD_CAN_VCONN_OFF;
     return Caps;
   }
-  return USB_PD_CAN_DR_TO_DFP | USB_PD_CAN_VCONN_ON | USB_PD_CAN_VCONN_OFF |
+  uint32_t Data = USB_PD_CAN_DR_TO_DFP;
+  if (Tc->UrsData) {
+    Data = UsbPdSinkHasData(&Tc->Pd) && TcPdSinkReady(Tc) &&
+           (Tc->Supply->Sink.Features & MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES) ?
+           (USB_PD_CAN_DR_TO_DFP | USB_PD_CAN_DR_TO_UFP) : 0U;
+  }
+  return Data | USB_PD_CAN_VCONN_ON | USB_PD_CAN_VCONN_OFF |
          ((TcCanSuspendSink(Tc) && DataRole == USB_PD_ROLE_DFP) ? USB_PD_CAN_PR_SWAP : 0U);
+}
+
+int
+UsbTcRequestDataRole(USB_TC *Tc, uint8_t Role)
+{
+  if (!Tc->UrsData || !Tc->PdOn || Tc->State != UsbTcSinking) return 0;
+  Tc->Pd.Caps = TcPdCaps(Tc, Tc->Pd.PowerRole, Tc->Pd.DataRole);
+  return UsbPdRequestDataRole(&Tc->Pd, Role, TcNow(Tc));
 }
 
 static int
@@ -1453,6 +1467,7 @@ TcSinking(USB_TC *Tc)
 
   if (Tc->Stopping) return TcEnterReleasing(Tc, Tc->Husb.Sink ? 2U : 0U);
   if (Tc->PdOn) {
+    if (Tc->UrsData) Tc->Pd.Caps = TcPdCaps(Tc, Tc->Pd.PowerRole, Tc->Pd.DataRole);
     Now = TcNow(Tc);
     PdDelay = UsbPdStep(&Tc->Pd, Now);
     if (PdDelay > USB_TC_SOURCE_CHECK_MS) PdDelay = USB_TC_SOURCE_CHECK_MS;

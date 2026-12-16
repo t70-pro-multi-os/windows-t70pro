@@ -7,10 +7,15 @@ static const GUID GUID_MTK_USB_ROLE_HOST_PEER =
 
 #define MTK_USB_ROLE_HOST_PEER_VERSION 1U
 
+/* The connector verified external PD power and released the charger's data pins.
+ * These values are distinct from a locally sourced MTCV sample. */
+#define MTK_USB_HOST_EXTERNAL_CC1 0x11000001U
+#define MTK_USB_HOST_EXTERNAL_CC2 0x11000002U
+
 typedef struct {
   ULONGLONG Token;
   ULONG PowerPath; /* MTK_MUSB_PLATFORM_POWER_PATH_ID_LOW_HUB or TYPEC_ONLY */
-  ULONG TypecSample; /* MTCV-compatible snapshot; zero for the pogo hub. */
+  ULONG TypecSample; /* MTCV, external PD evidence, or zero for the pogo hub. */
 } MTK_USB_ROLE_HOST_LEASE;
 
 /* Notification at DISPATCH_LEVEL. Stop admission and queue passive work.

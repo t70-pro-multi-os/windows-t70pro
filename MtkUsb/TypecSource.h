@@ -146,6 +146,7 @@ typedef struct {
   uint8_t PdCapable;    /* Io has the PD transmit path and the clock */
   uint8_t PdOn;         /* the PD engine serves the source being sourced */
   uint8_t PdRecover;    /* the engine asked for a Type-C error recovery */
+  uint8_t UrsData;      /* URS can use the direct Type-C route while sinking */
   uint8_t EarlySink;    /* charge as a sink while source power is unavailable */
   uint32_t RxRetries;
   uint32_t RxRecovered; /* successful transfers, independent of the value read */
@@ -234,5 +235,6 @@ int UsbTcStop(USB_TC *Tc, uint32_t BudgetMs);
 /* Stop PD traffic on loss of the charger owner. CC and VBUS stay under the
  * Type-C release sequence. Call from the serialized worker or removal path. */
 void UsbTcStopPd(USB_TC *Tc);
+int UsbTcRequestDataRole(USB_TC *Tc, uint8_t Role);
 
 #endif

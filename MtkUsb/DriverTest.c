@@ -347,7 +347,8 @@ static struct {
   UCM_TYPEC_PARTNER Partner;
   UCM_TYPEC_CURRENT Current;
   ULONG Initializes,Creates,Attaches,Detaches,Directions,Powers,Contracts;
-  ULONG SourceCaps,Rdo;
+  ULONG SourceCaps,Rdo,SwapFailures;
+  UCM_DATA_ROLE DataRole;
   BOOLEAN Created;
 } UsbTestUcm;
 
@@ -373,7 +374,7 @@ enum { BoardNone, BoardSink1, BoardSink2, BoardCharger1, BoardCable2, BoardAma1 
 static struct {
   BOOLEAN Active,VbusOn,BoostFault,LoseGpioBeforeBoost;
   UCHAR Tcpc[256],Sc[256];
-  UCHAR Pin48,Pin86,Mode48,Mode86;
+  UCHAR Pin48,Pin86,Mode48,Mode86,ChargerRp;
   ULONG Partner,NowMs,VbusOffAt,DischargeMs;
   ULONG FailTcpc,FailCharger,FailPin,FailMotp,FailRx;
   BOOLEAN DetachOnDpdmWrite;
@@ -1685,7 +1686,8 @@ static UCHAR UsbTestBoardTcpcRead(UCHAR Register) {
       return UsbTestBoard.Partner==BoardSink1?0x02:UsbTestBoard.Partner==BoardSink2?0x08:0;
     }
     if(Cc1==1 && Cc2==3 && UsbTestBoard.Partner==BoardAma1) return 0x02;
-    if(Cc1==2 && Cc2==2) return (UCHAR)(0x10|(UsbTestBoard.Partner==BoardCharger1?1:0));
+    if(Cc1==2 && Cc2==2) return (UCHAR)(0x10|(UsbTestBoard.Partner==BoardCharger1?
+        (UsbTestBoard.ChargerRp?UsbTestBoard.ChargerRp:1):0));
     return 0;
   }
   if(Register==0x1e) return (UCHAR)(0x08|(On?0x04:0));
@@ -2470,7 +2472,10 @@ static NTSTATUS UsbTestUcmContract(PUCM_DRIVER_GLOBALS Globals,UCMCONNECTOR Conn
 }
 static VOID UsbTestUcmDirection(PUCM_DRIVER_GLOBALS Globals,UCMCONNECTOR Connector,BOOLEAN Success,UCM_DATA_ROLE Role) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(Connector==TEST_UCM_CONNECTOR && Success && Role!=UcmDataRoleInvalid);
+  CHECK(Connector==TEST_UCM_CONNECTOR && UsbTestIrql==PASSIVE_LEVEL &&
+        UsbTestUcm.Partner!=UcmTypeCPartnerInvalid && Role!=UcmDataRoleInvalid);
+  UsbTestUcm.DataRole=Role;
+  if(!Success) UsbTestUcm.SwapFailures++;
   UsbTestUcm.Directions++;
 }
 static VOID UsbTestUcmPower(PUCM_DRIVER_GLOBALS Globals,UCMCONNECTOR Connector,BOOLEAN Success,UCM_POWER_ROLE Role) {
@@ -3859,7 +3864,7 @@ static VOID UsbTestUrsHost(VOID) {
   UsbTestPnpRelease();
   CHECK(!UsbTestHost.Refs);
 
-  for(ULONG Route=0;Route<2;Route++) {
+  for(ULONG Route=0;Route<3;Route++) {
     UsbTestInitController();
     D->UrsHost=TRUE;
     UsbTestUrsResources(Route!=0);
@@ -3871,7 +3876,7 @@ static VOID UsbTestUrsHost(VOID) {
             !UsbTestHost.Queries && !UsbTestMapCalls);
       UsbTestRawCount=UsbTestTranslatedCount=4;
       UsbTestHost.PowerPath=MTK_MUSB_PLATFORM_POWER_PATH_TYPEC_ONLY;
-      UsbTestHost.Sample=USB_TYPEC_POWER_SAMPLE|0x0005020cU;
+      UsbTestHost.Sample=Route==2?MTK_USB_HOST_EXTERNAL_CC2:USB_TYPEC_POWER_SAMPLE|0x0005020cU;
     } else UsbTestExpectedCoreFlags=MUSB_READY_ID_LOW_REQUIRED;
     CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS &&
           UsbTestMapCalls==2 && UsbTestHost.Refs==1 && !D->Handoff);
@@ -3881,10 +3886,10 @@ static VOID UsbTestUrsHost(VOID) {
     UsbTestPhy[MTK_MUSB_PLATFORM_PHY_DTM1/4]=0x00003f2d;
     UsbTestRegisters[USB_DEVCTL_REGISTER]=0x3d;
     CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS && D->Online &&
-          UsbTestCoreInitCalls==1 && !UsbTestCoreAdoptCalls && D->TypecCc==(Route?1:0));
+          UsbTestCoreInitCalls==1 && !UsbTestCoreAdoptCalls && D->TypecCc==Route);
     CHECK(!UsbTestAcpiCalls && !UsbTestTypecCalls && !UsbTestRouteCalls && !UsbTestTcpc.Open);
     UsbTestStartPortInterrupt(WdfPowerDeviceD3);
-    if(Route) {
+    if(Route==1) {
       // Keep the lease and recover from a real VBUS/CC loss using its sample.
       D->Core.PortStatus=MUSB_PORT_CONNECTION|MUSB_PORT_ENABLE|MUSB_PORT_POWER;
       UsbTestHost.Sample&=~MTK_MUSB_PLATFORM_HUSB311_VBUS_PRESENT;
@@ -6654,6 +6659,67 @@ static VOID UsbTestRoleData(USB_CONTROLLER *D) {
   D->Tc.Pd.SourcePdos[0]=Pdo;
 }
 
+static VOID UsbTestConnectorDataSwap(USB_CONTROLLER *D,MTK_BATTERY_CHARGER *B) {
+  ULONG Source=D->Tc.Pd.SourcePdos[0],Directions=UsbTestUcm.Directions;
+  ULONG Boosts=UsbTestBoard.BoostPinWrites,Contracts=D->Tc.Pd.Contracts;
+  UCHAR Charger=UsbTestBoard.Sc[0x0b];
+  MTK_TYPEC_ROLE_PORT_STATE Port={sizeof(Port)};
+  CHECK(UsbConnectorSetDataRole(TEST_UCM_CONNECTOR,UcmDataRoleDfp)==STATUS_NOT_SUPPORTED);
+  D->Tc.Pd.SourcePdos[0]|=USB_PD_SOURCE_USB_COMMUNICATIONS_CAPABLE;
+  UsbTestBoard.Sc[0x0b]=0x34;
+  UsbTestTcTick(D);
+  CHECK(UsbTestRolePublished.Role==MtkTypecRoleFunction);
+  CHECK(UsbConnectorSetDataRole(TEST_UCM_CONNECTOR,UcmDataRoleDfp)==STATUS_SUCCESS);
+  CHECK(UsbConnectorSetDataRole(TEST_UCM_CONNECTOR,UcmDataRoleDfp)==STATUS_DEVICE_BUSY);
+  ULONG Tx=UsbTestBoard.PdTransmits;
+  UsbTestTcTick(D);
+  CHECK(UsbTestBoard.PdTransmits==Tx && UsbTestUcm.Directions==Directions);
+  UsbTestBoard.ChargerRp=3;
+  UsbTestTcTick(D);
+  CHECK(UsbTestBoard.PdTransmits==Tx+1 && (UsbTestBoard.PdTx[1]&0x1f)==9 &&
+        UsbTestUcm.Directions==Directions && D->Tc.Pd.DataRole==USB_PD_ROLE_UFP);
+
+  // The peer accepts, but the host lease must wait until BAT0 releases DP/DM.
+  UsbTestBoard.Sc[2]|=0x02;
+  UsbTestBoardPdReceive(3,3,0,NULL);
+  UsbTestTcTick(D);
+  CHECK(UsbTestUcm.Directions==Directions+1 && UsbTestUcm.DataRole==UcmDataRoleDfp &&
+        !UsbTestUcm.SwapFailures && !D->ConnectorSwapAttachment);
+  CHECK(UsbTestRolePublished.Role==MtkTypecRoleUnavailable && D->Tc.Pd.PowerRole==USB_PD_ROLE_SINK);
+  UsbTestBoard.Sc[2]&=~0x02;
+  UsbTestTcTick(D);
+  CHECK(UsbTestRolePort.GetState(D,&Port)==STATUS_SUCCESS && Port.Role==MtkTypecRoleHost &&
+        Port.HostPowerSample==MTK_USB_HOST_EXTERNAL_CC1 && Port.Attachment==D->Tc.Token);
+  CHECK(B->Input.Kind==MtkChargerInputPdFixed && B->Input.VoltageMv==9000 &&
+        B->Input.CurrentMa==2000 && D->Tc.Pd.Contracts==Contracts &&
+        !B->ClientAskedBoost && UsbTestBoard.BoostPinWrites==Boosts &&
+        !UsbTestBoard.Pin86 && UsbTestUcm.Powers==0);
+
+  CHECK(UsbConnectorSetDataRole(TEST_UCM_CONNECTOR,UcmDataRoleUfp)==STATUS_SUCCESS);
+  UsbTestTcTick(D);
+  CHECK((UsbTestBoard.PdTx[1]&0x1f)==9);
+  UsbTestBoardPdReceive(4,4,0,NULL);
+  UsbTestBoard.Tcpc[0x32]&=(UCHAR)~0x20U; // the dock is UFP
+  UsbTestTcTick(D);
+  CHECK(UsbTestUcm.Directions==Directions+2 && UsbTestUcm.SwapFailures==1 &&
+        UsbTestUcm.DataRole==UcmDataRoleDfp && UsbTestRolePublished.Role==MtkTypecRoleHost);
+  CHECK(UsbConnectorSetDataRole(TEST_UCM_CONNECTOR,UcmDataRoleUfp)==STATUS_SUCCESS);
+  UsbTestTcTick(D);
+  CHECK((UsbTestBoard.PdTx[1]&0x1f)==9);
+  UsbTestBoardPdReceive(5,3,0,NULL);
+  UsbTestBoard.Tcpc[0x32]&=(UCHAR)~0x20U;
+  UsbTestTcTick(D);
+  CHECK(UsbTestUcm.Directions==Directions+3 && UsbTestUcm.SwapFailures==1 &&
+        UsbTestUcm.DataRole==UcmDataRoleUfp && UsbTestRolePublished.Role==MtkTypecRoleFunction);
+  CHECK(B->Input.Kind==MtkChargerInputPdFixed && B->Input.VoltageMv==9000 &&
+        B->Input.CurrentMa==2000 && UsbTestBoard.BoostPinWrites==Boosts);
+
+  UsbTestBoard.ChargerRp=0;
+  UsbTestBoard.Sc[0x0b]=Charger;
+  D->Tc.Pd.SourcePdos[0]=Source;
+  UsbTestTcTick(D);
+}
+
 static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   USB_CONTROLLER *D=&UsbTestController;
   MTK_BATTERY_CHARGER *B=&UsbTestBat;
@@ -6771,7 +6837,7 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   UsbTestGpioMode=GpioOne;
   UsbTestTcRun(D,USB_TC_SOURCE_CHECK_MS+100);
   CHECK(!D->Tc.EarlySink && D->Tc.Pd.Contract.Valid && D->Tc.Pd.Contracts==ContractCount &&
-        (D->Tc.Pd.Caps&USB_PD_CAN_DR_TO_DFP));
+        ((D->Tc.Pd.Caps&USB_PD_CAN_DR_TO_DFP)!=0)==!Connector);
   if(Connector)
     CHECK(UsbTestUcm.Attaches==2&&UsbTestUcm.Detaches==1&&UsbTestUcm.Partner==UcmTypeCPartnerDfp&&
           UsbTestUcm.Contracts==1&&UsbTestUcm.SourceCaps==2&&UsbTestUcm.Rdo==D->Tc.Pd.Contract.Rdo);
@@ -6859,6 +6925,7 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   CHECK(B->Core.Target.InputMa==2000 && B->Core.Target.VindpmMv==7800);
   if(Connector) UsbTestRoleData(D);
   UsbTestFunctionPort(D,B);
+  if(Connector) UsbTestConnectorDataSwap(D,B);
   MTK_CHARGER_INPUT Contract=D->Charger.Last;
   MTK_CHARGER_INPUT Confirm=Contract;
   CHECK(D->Charger.Supply.Sink.Features&MTK_CHARGER_SINK_POLICY_CONFIRM_DATA_LINES);
