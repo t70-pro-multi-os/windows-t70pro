@@ -53,7 +53,8 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP GnDeviceCleanup;
 #define GN_FIX_MAX_AGE_MS 5000U
 #define GN_MAX_PENDING_FIX_REQUESTS 8U
 #define GN_MAX_PENDING_LISTENERS 4U
-#define GN_ENGINE_LINGER_MS 30000U
+/* Keep the receiver warm for the adapter's repeated single-shot requests. */
+#define GN_ENGINE_LINGER_MS 5000U
 #define GN_ENGINE_START_MS 15000U
 #define GN_ENGINE_STOP_MS 5000U
 /* Longest EngineLock holder: an L1-only retry (start, destroy, create,
@@ -320,16 +321,29 @@ static NTSTATUS GnDeliver(GN_DEVICE *D,WDFREQUEST R,ULONG_PTR *Bytes) {
   GnDiscardEvent(D);
   return STATUS_SUCCESS;
 }
+static GNSS_FIXDATA_2 *GnInitFixEvent(GNSS_EVENT_2 *Event, ULONG SessionId, BOOLEAN Final)
+{
+  RtlZeroMemory(Event, sizeof(*Event));
+  Event->Size = sizeof(*Event);
+  Event->Version = GNSS_DRIVER_VERSION_6;
+  Event->EventType = GNSS_Event_FixAvailable_2;
+  Event->EventDataSize = sizeof(Event->FixData2);
+  GNSS_FIXDATA_2 *Fix = &Event->FixData2;
+  Fix->Size = sizeof(*Fix);
+  Fix->Version = GNSS_DRIVER_VERSION_6;
+  Fix->FixSessionID = SessionId;
+  Fix->IsFinalFix = Final;
+  return Fix;
+}
+
 /* GNSS_FIXDATA_ACCURACY_2.HorizontalAccuracy is a 95 % radius by
  * definition; its confidence fields are reserved and stay 0. */
 static VOID GnMapFix(const GN_FIX *X,const GNSS_FIXSESSION_PARAM *P,BOOLEAN Final,GNSS_EVENT_2 *E) {
-  GNSS_FIXDATA_2 *F=&E->FixData2; GNSS_FIXDATA_ACCURACY_2 *A=&F->AccuracyData; ULONGLONG Stamp=0; ULONG I;
-  RtlZeroMemory(E,sizeof(*E)); E->Size=sizeof(*E); E->Version=GNSS_DRIVER_VERSION_6;
-  E->EventType=GNSS_Event_FixAvailable_2; E->EventDataSize=sizeof(E->FixData2);
-  F->Size=sizeof(*F); F->Version=GNSS_DRIVER_VERSION_6; F->FixSessionID=P->FixSessionID;
+  GNSS_FIXDATA_2 *F=GnInitFixEvent(E,P->FixSessionID,Final);
+  GNSS_FIXDATA_ACCURACY_2 *A=&F->AccuracyData; ULONGLONG Stamp=0; ULONG I;
   (void)GnTimestamp(X->UtcMs,&Stamp);
   F->FixTimeStamp.dwLowDateTime=(DWORD)Stamp; F->FixTimeStamp.dwHighDateTime=(DWORD)(Stamp>>32);
-  F->IsFinalFix=Final; F->FixStatus=STATUS_SUCCESS; F->FixLevelOfDetails=GNSS_FIXDETAIL_BASIC;
+  F->FixStatus=STATUS_SUCCESS; F->FixLevelOfDetails=GNSS_FIXDETAIL_BASIC;
   F->BasicData.Size=sizeof(F->BasicData); F->BasicData.Version=GNSS_DRIVER_VERSION_6;
   F->BasicData.Latitude=X->Latitude; F->BasicData.Longitude=X->Longitude;
   if (X->Flags&GN_FIX_MSL) F->BasicData.Altitude=X->AltitudeMsl; else GnBits(&F->BasicData.Altitude,GN_NAN);
@@ -379,6 +393,15 @@ static VOID GnPublish(GN_DEVICE *D,BOOLEAN Final) {
   GnMapFix(&D->Fix,&D->Session,Final,&D->Event);
   D->HaveEvent=TRUE; D->EventClock=D->Fix.ArrivalMs; D->FinalSeen=Final;
   if (Final) D->FinalFixes++;
+}
+
+static VOID GnPublishTimeout(GN_DEVICE *D, ULONGLONG Now)
+{
+  GNSS_FIXDATA_2 *Fix = GnInitFixEvent(&D->Event, D->Session.FixSessionID, TRUE);
+  Fix->FixStatus = STATUS_IO_TIMEOUT;
+  D->HaveEvent = TRUE;
+  D->EventClock = Now;
+  D->FinalSeen = TRUE;
 }
 
 /* ---- AGNSS requests (Gate held) ---- */
@@ -687,8 +710,11 @@ VOID GnPoll(WDFTIMER Timer) {
     if (Took && D->Take.Tag==D->Lease && Now>=D->Take.ArrivalMs && Now-D->Take.ArrivalMs<=GN_FIX_MAX_AGE_MS) {
       RtlCopyMemory(&D->Fix,&D->Take,sizeof(D->Fix)); D->HaveFix=TRUE; D->Fixes++;
       GnPublish(D,GnFinalFix(D,&D->Fix,Now));
-    } else if (D->HaveFix && GnDeadline(D,Now) && Now>=D->Fix.ArrivalMs && Now-D->Fix.ArrivalMs<=GN_FIX_MAX_AGE_MS) {
-      GnPublish(D,TRUE);
+    } else if (GnDeadline(D,Now)) {
+      if (D->HaveFix && Now>=D->Fix.ArrivalMs && Now-D->Fix.ArrivalMs<=GN_FIX_MAX_AGE_MS)
+        GnPublish(D,TRUE);
+      else
+        GnPublishTimeout(D,Now);
     }
     if (D->HaveEvent && NT_SUCCESS(WdfIoQueueRetrieveNextRequest(D->Waiters,&Complete)))
       CompleteStatus=GnDeliver(D,Complete,&CompleteBytes);

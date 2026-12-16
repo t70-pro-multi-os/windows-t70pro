@@ -141,7 +141,10 @@ The CONN bus owner offers this as the radio channel interface
   - GET_FIXDATA with basic, accuracy and satellite data. HorizontalAccuracy
     is the 95 percent radius: the 68 percent value times 1.6214623 (circular
     normal); a fix is final once that radius meets the requested accuracy
-    at the requested confidence, or at the response time;
+    at the requested confidence, or at the response time. A deadline without
+    a fresh position yields a final event with STATUS_IO_TIMEOUT and no fix
+    details, including while waiting for CONN. The engine stays warm for five
+    seconds between single-shot requests;
   - SetLocationServiceEnabled (no engine until the platform enables
     location), ResetEngine (rebuilds the engine host) and ClearAgnssData
     (deletes the engine's aiding data; the next start is cold);
