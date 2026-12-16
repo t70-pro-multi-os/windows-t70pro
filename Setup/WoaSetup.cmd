@@ -16,6 +16,8 @@ setlocal EnableExtensions DisableDelayedExpansion
 set "WOA=%SystemDrive%\WOA"
 set "LOG=%WOA%\WoaSetup.log"
 set "stick="
+set "serviceOnly="
+if /i "%~1"=="/service-drivers" goto :ServiceOnly
 call :Log "Windows Setup"
 wpeinit.exe
 start "" /wait "%SystemDrive%\sources\setup.exe" /noreboot
@@ -39,6 +41,7 @@ if errorlevel 1 (
     call :Fail "Could not switch on test signing for the new Windows."
     goto :Stop
 )
+:ServiceDrivers
 rem Try all drivers in one pass, then verify which versions are staged.
 rem A directory add can skip a package even when DISM returns success.
 rem DISM exits with an HRESULT, negative on failure: compare with 0.
@@ -60,6 +63,7 @@ if not "%trustResult%"=="0" (
     call :Fail "Could not add the driver certificates to the new Windows."
     goto :Stop
 )
+if defined serviceOnly exit /b 0
 call :UtcClock
 if exist "%WOA%\WoaUsbMtp.cmd" (
     call :Log "configuring USB file transfer for the new Windows"
@@ -125,11 +129,22 @@ call :SaveLog
 exit /b 0
 
 :Stop
+if defined serviceOnly exit /b 1
 call :SaveLog
 echo.
 echo The new Windows is not ready to start; see WOA-setup.log on the stick.
 pause
 exit /b 1
+
+:ServiceOnly
+rem The recovery launcher has checked the on-disk request and hibernation.
+if /i not "%SystemDrive%"=="X:" exit /b 1
+if /i not "%~2"=="%T70_REPAIR_TARGET%" exit /b 1
+if /i "%~2"=="%SystemDrive%" exit /b 1
+if not exist "%~2\Windows\System32\config\SOFTWARE" exit /b 1
+set "target=%~2"
+set "serviceOnly=1"
+goto :ServiceDrivers
 
 :FindStick
 rem The stick: Setup's files and an install image, on a drive other than X:.
@@ -222,6 +237,10 @@ if /i "%~3"=="required" set "missingRequired=1"
 exit /b 0
 
 :AddRequiredWithoutInventory
+if defined serviceOnly (
+    call :Fail "Could not verify the repaired Windows driver store."
+    exit /b 1
+)
 call :Log "Driver inventory is unavailable; retrying the required drivers. Optional driver presence is unverified."
 set "addFailed="
 if exist "%driverVersions%" (
