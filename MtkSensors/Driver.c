@@ -1183,29 +1183,12 @@ static NTSTATUS SnsReadList(SNS_DEVICE *D)
     return STATUS_SUCCESS;
 }
 
-/* READY handshake, shared memory, time base, list; caller holds the lock. */
-static NTSTATUS SnsBringUp(SNS_DEVICE *D)
+static NTSTATUS SnsRequestReady(SNS_DEVICE *D)
 {
-    NTSTATUS Status;
-    ULONGLONG Start;
-    D->Running = FALSE;
-    D->RestartPending = FALSE;
-    D->ReadySeen = FALSE;
-    MtkHubCancelPending(&D->Link);
-    /* Discard what an earlier driver instance left pending. */
-    Start = GetTickCount64();
-    while (SnsPoll(D)) {
-        if (GetTickCount64() - Start >= SNS_READY_MS) {
-            SnsStage(D, MtkSnsStageReady, STATUS_IO_TIMEOUT);
-            return STATUS_IO_TIMEOUT;
-        }
-    }
-    D->ReadySeen = FALSE;
-    Start = GetTickCount64();
-    /* One lost host notification used to strand the whole device. Keep
-     * the original five-second deadline across all sends. A busy outbound
-     * mailbox can still have a delayed reply on the inbound pin. */
-    Status = STATUS_DEVICE_NOT_READY;
+    NTSTATUS Status = STATUS_DEVICE_NOT_READY;
+    ULONGLONG Start = GetTickCount64();
+    /* Keep the original five-second deadline across all sends. A busy
+     * outbound mailbox can still have a delayed reply on the inbound pin. */
     for (unsigned Attempt = 0; Attempt < 3; ++Attempt) {
         const ULONG Until = Attempt == 0 ? 500U : Attempt == 1 ? 1500U : SNS_READY_MS;
         if (GetTickCount64() - Start >= SNS_READY_MS) break;
@@ -1219,6 +1202,30 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D)
         if (NT_SUCCESS(Status)) Status = STATUS_DEVICE_NOT_READY;
     }
     D->Diag.ReadyWaitMs = (uint32_t)(GetTickCount64() - Start);
+    return Status;
+}
+
+/* READY handshake, shared memory, time base, list; caller holds the lock. */
+static NTSTATUS SnsBringUp(SNS_DEVICE *D, BOOLEAN Recovering)
+{
+    D->Running = FALSE;
+    D->RestartPending = FALSE;
+    D->ReadySeen = Recovering && D->ReadySeen;
+    D->Diag.ReadyWaitMs = 0;
+    MtkHubCancelPending(&D->Link);
+
+    /* Drain inbound pins. On a fresh mapping a buffered READY may belong
+     * to the previous owner. During D0 recovery keep the READY seen on
+     * this mapping, including one still pending on the inbound pin. */
+    ULONGLONG Start = GetTickCount64();
+    while (SnsPoll(D)) {
+        if (GetTickCount64() - Start >= SNS_READY_MS) {
+            SnsStage(D, MtkSnsStageReady, STATUS_IO_TIMEOUT);
+            return STATUS_IO_TIMEOUT;
+        }
+    }
+    if (!Recovering) D->ReadySeen = FALSE;
+    NTSTATUS Status = D->ReadySeen ? STATUS_SUCCESS : SnsRequestReady(D);
     SnsStage(D, MtkSnsStageReady, Status);
     if (!NT_SUCCESS(Status)) return Status;
 
@@ -1429,7 +1436,11 @@ static NTSTATUS SnsCreateSensors(SNS_DEVICE *D)
         SENSOR_CONFIG_INIT(&Config);
         Config.pEnumerationList = &S->Enumeration.List;
         Status = SensorsCxSensorInitialize(Object, &Config);
-        if (!NT_SUCCESS(Status)) break;
+        if (!NT_SUCCESS(Status)) {
+            S->Object = NULL;
+            WdfObjectDelete(Object);
+            break;
+        }
         S->Created = TRUE;
         D->Diag.CreatedMask |= SnsBit(S->Kind);
     }
@@ -1840,10 +1851,10 @@ static NTSTATUS SnsConnectInterrupt(SNS_DEVICE *D, PCM_PARTIAL_RESOURCE_DESCRIPT
 
 /* Missing SCP replies can recover in D0. Resource, protocol and
  * SensorsCx errors still fail start at the point that detected them. */
-static NTSTATUS SnsInitializeHub(SNS_DEVICE *D)
+static NTSTATUS SnsInitializeHub(SNS_DEVICE *D, BOOLEAN Recovering)
 {
     D->StartupPending = FALSE;
-    NTSTATUS Status = SnsBringUp(D);
+    NTSTATUS Status = SnsBringUp(D, Recovering);
     /* READY seen inside this attempt is consumed, even if a later step fails. */
     D->ReadySeen = FALSE;
     if (!NT_SUCCESS(Status)) {
@@ -1862,7 +1873,7 @@ static NTSTATUS SnsInitializeHub(SNS_DEVICE *D)
 
 static NTSTATUS SnsContinueStartup(SNS_DEVICE *D)
 {
-    NTSTATUS Status = SnsInitializeHub(D);
+    NTSTATUS Status = SnsInitializeHub(D, TRUE);
     if (!NT_SUCCESS(Status)) return Status;
     D->RetryStep = 0;
     Status = SnsResume(D);
@@ -1905,7 +1916,7 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
 
     if (NT_SUCCESS(Status)) {
         SnsLoadCalibration(D);
-        Status = SnsInitializeHub(D);
+        Status = SnsInitializeHub(D, FALSE);
         if (D->StartupPending) Status = STATUS_SUCCESS;
     }
     WdfWaitLockRelease(D->Lock);
