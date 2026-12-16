@@ -171,7 +171,8 @@ static void ScanDone(void *Context, MTK_WLAN_STATUS Status)
     FlushBss(Station);
     if (!Station->Scan.Active)
         return;
-    if (Status == MtkWlanOk && (Station->ScanRepeats == 0 || Station->ScanRepeats > 1)) {
+    if (!Station->Radio.Active && Status == MtkWlanOk &&
+        (Station->ScanRepeats == 0 || Station->ScanRepeats > 1)) {
         if (Station->ScanRepeats)
             --Station->ScanRepeats;
         Station->ScanAgain = true;
@@ -608,6 +609,7 @@ void StationStopped(STATION *Station)
     CompleteTask(Station, &Station->Scan, STATUS_REQUEST_ABORTED);
     CompleteTask(Station, &Station->Connect, STATUS_REQUEST_ABORTED);
     CompleteTask(Station, &Station->Disconnect, STATUS_REQUEST_ABORTED);
+    CompleteTask(Station, &Station->Radio, STATUS_REQUEST_ABORTED);
     if (Station->Link == StationLinkConnected)
         Disconnected(Station, 3, true);
     Station->Core = NULL;
@@ -670,7 +672,7 @@ static void RadioStatus(STATION *Station)
 
 static int32_t ScanCommand(STATION *Station, STATION_TASK Task, const uint8_t *Input, uint32_t Bytes)
 {
-    if (Station->Scan.Active || Station->Connect.Active)
+    if (Station->Scan.Active || Station->Connect.Active || Station->Radio.Active)
         return STATUS_DEVICE_BUSY;
     if (!Station->RadioOn)
         return STATUS_DEVICE_NOT_READY;
@@ -697,8 +699,10 @@ static int32_t ScanCommand(STATION *Station, STATION_TASK Task, const uint8_t *I
 
 static int32_t ConnectCommand(STATION *Station, STATION_TASK Task, const uint8_t *Input, uint32_t Bytes)
 {
-    if (Station->Connect.Active || !Station->RadioOn)
-        return Station->Connect.Active ? STATUS_DEVICE_BUSY : STATUS_DEVICE_NOT_READY;
+    if (Station->Connect.Active || Station->Radio.Active)
+        return STATUS_DEVICE_BUSY;
+    if (!Station->RadioOn)
+        return STATUS_DEVICE_NOT_READY;
     WDI_TASK_CONNECT_PARAMETERS Parameters = {0};
     NDIS_STATUS Status;
     if (Task.MessageId == WDI_TASK_ROAM) {
@@ -927,22 +931,40 @@ static void CompleteCommand(STATION *Station, void *Request, const STATION_TASK 
     Station->Os->Complete(Station->Os->Context, Request, Status, Bytes, 0);
 }
 
-static int32_t SetRadio(STATION *Station, const uint8_t *Input, uint32_t Bytes)
+static void SetRadioState(STATION *Station, bool On)
 {
+    Station->RadioOn = On;
+    Station->Diag->RadioOn = On;
+    if (!On) {
+        Station->TryNextCandidate = false;
+        Station->RequestSae = Station->SaePending = false;
+        CompleteTask(Station, &Station->Connect, STATUS_REQUEST_ABORTED);
+    }
+}
+
+static int32_t SetRadio(STATION *Station, const STATION_TASK *Task, const uint8_t *Input, uint32_t Bytes)
+{
+    if (Station->Radio.Active)
+        return STATUS_DEVICE_BUSY;
     WDI_SET_RADIO_STATE_PARAMETERS Parameters = {0};
     NDIS_STATUS Status = ParseWdiTaskSetRadioStateToIhv(Bytes, Input, &TlvContext, &Parameters);
     if (Status == NDIS_STATUS_SUCCESS) {
         bool On = Parameters.SoftwareRadioState != 0;
         if (!On)
             Station->CancelConnect = true;
-        Status = (NDIS_STATUS)StatusOf(MtkWlanSetRadio(Station->Core, On));
-        if (Status == NDIS_STATUS_SUCCESS) {
-            Station->RadioOn = On;
-            Station->Diag->RadioOn = On;
+        MTK_WLAN_STATUS Radio = MtkWlanSetRadio(Station->Core, On);
+        if (!On && (Radio == MtkWlanOk || Radio == MtkWlanPending) && Station->ScanAgain) {
+            Station->ScanAgain = false;
+            CompleteTask(Station, &Station->Scan, STATUS_REQUEST_ABORTED);
         }
+        if (Radio == MtkWlanPending)
+            Station->Radio = *Task;
+        else if (Radio == MtkWlanOk)
+            SetRadioState(Station, On);
+        Status = (NDIS_STATUS)StatusOf(Radio);
     }
     CleanupParsedWdiTaskSetRadioStateToIhv(&Parameters);
-    return Status;
+    return (int32_t)Status;
 }
 
 static void GetStatistics(STATION *Station, void *Request, STATION_TASK *Task,
@@ -1026,8 +1048,8 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
         ImmediateTask = true;
         break;
     case WDI_TASK_SET_RADIO_STATE:
-        Status = SetRadio(Station, Input, Bytes);
-        ImmediateTask = RadioChanged = Status == STATUS_SUCCESS;
+        Status = SetRadio(Station, &Task, Input, Bytes);
+        ImmediateTask = RadioChanged = Status == STATUS_SUCCESS && !Station->Radio.Active;
         break;
     case WDI_ABORT_TASK:
         Status = AbortCommand(Station, Input, Bytes);
@@ -1085,6 +1107,16 @@ void StationTick(STATION *Station, uint64_t NowUs)
         return;
     if (Station->BssBatchBytes && NowUs >= Station->ScanFlushUs)
         FlushBss(Station);
+    if (Station->Radio.Active) {
+        MTK_WLAN_STATUS Status = MtkWlanSetRadio(Station->Core, false);
+        if (Status == MtkWlanPending)
+            return;
+        if (Status == MtkWlanOk) {
+            SetRadioState(Station, false);
+            RadioStatus(Station);
+        }
+        CompleteTask(Station, &Station->Radio, (uint32_t)StatusOf(Status));
+    }
     if (Station->Scan.Active && Station->ScanAgain) {
         MTK_WLAN_STATUS Status = MtkWlanScan(Station->Core, &Station->ScanRequest);
         if (Status == MtkWlanPending)

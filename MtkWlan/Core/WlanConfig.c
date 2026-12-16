@@ -193,12 +193,26 @@ MTK_WLAN_STATUS MtkWlanSetRadio(MTK_WLAN_CORE *Core, bool On)
         Core->RadioOn = true;
         return MtkWlanOk;
     }
-    if (Core->Scanning)
-        (void)MtkWlanScanAbort(Core);
-    if (Core->Link != WlanLinkIdle)
-        (void)MtkWlanDisconnect(Core, 3);
+    if (Core->Scanning) {
+        // Keep the BSS available while the firmware drain is pending.
+        Status = MtkWlanScanAbort(Core);
+        if (Status != MtkWlanOk)
+            return Status;
+    }
+    if (Core->Link != WlanLinkIdle) {
+        Status = MtkWlanDisconnect(Core, 3);
+        if (Status != MtkWlanOk)
+            return Status;
+    }
+    if (Core->Faulted)
+        return MtkWlanDeviceError;
+    if (Core->BssActive) {
+        Status = WlanActivateBss(Core, false);
+        if (Status != MtkWlanOk)
+            return Status;
+    }
     Core->RadioOn = false;
-    return Core->BssActive && !Core->Faulted ? WlanActivateBss(Core, false) : MtkWlanOk;
+    return MtkWlanOk;
 }
 
 /* rlmDomainSendDomainInfoCmd: V2 (channel list) when the firmware reported

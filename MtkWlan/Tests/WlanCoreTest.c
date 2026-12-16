@@ -143,9 +143,17 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     ModelQueueEvent(Model, 0x0d, 0, &Old, 1);
     Service(Model, Core);
     assert(!Seen.Scans);
-    assert(MtkWlanScanAbort(Core) == MtkWlanPending);
+    // A WiFiCx radio-off task must stay pending until this scan abort drains;
+    // BSS teardown is part of the second, synchronous radio-off pass.
+    assert(MtkWlanSetRadio(Core, false) == MtkWlanPending);
+    assert(MtkWlanScanAbort(Core) == MtkWlanPending && Model->BssActive);
+    assert(MtkWlanScan(Core, &Search) == MtkWlanBusy);
     Service(Model, Core);
     assert(Seen.Scans == 1 && Seen.ScanStatus == MtkWlanRemoved && Model->ScanCancels == 1);
+    assert(MtkWlanScanAbort(Core) == MtkWlanOk && Model->BssActive);
+    assert(MtkWlanSetRadio(Core, false) == MtkWlanOk && !Model->BssActive);
+    assert(MtkWlanScan(Core, &Search) == MtkWlanNotReady);
+    assert(MtkWlanSetRadio(Core, true) == MtkWlanOk);
     Search.Channels[0].Number = 15;
     assert(MtkWlanScan(Core, &Search) == MtkWlanInvalid);
     Search.Channels[0].Number = 6;
@@ -283,6 +291,6 @@ int main(int Argc, char **Argv)
         Exercise(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         free(Image);
     }
-    puts("MtkWlan station: both firmware images, scan, WPA2/EAPOL, WPA3 SAE forwarding/PMF, key cleanup, and TX passed");
+    puts("MtkWlan station: both firmware images, radio-off scan drain, scan, WPA2/EAPOL, WPA3 SAE forwarding/PMF, key cleanup, and TX passed");
     return 0;
 }
