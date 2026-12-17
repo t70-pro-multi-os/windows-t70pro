@@ -16,6 +16,13 @@ BINDINGS = {
 }
 
 
+AUX_CAMERA_BINDINGS = {
+    "mtkcamerahub.inf": ({"HANA67AB", "HANA67AF"}, (0, 1, 3, 1)),
+    "mtkcamera.inf": ({"HANA67A9", "HANA67AA", "HANA67B1"}, (0, 1, 0, 2)),
+    "mtki2c.inf": ({"HANA6789"}, (0, 1, 4, 4)),
+}
+
+
 def build_index(root):
     base = root / "Drivers"
     certs = root / "Certs"
@@ -29,6 +36,7 @@ def build_index(root):
         raise ValueError("Unexpected certificate set")
     files.extend(certs.iterdir())
     seen = {}
+    camera_bindings = {}
     count = 0
     for package in sorted(base.iterdir()):
         if not package.is_dir() or package.is_symlink() or not re.fullmatch(r"[a-zA-Z0-9_-]+", package.name):
@@ -72,6 +80,11 @@ def build_index(root):
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", content)
             if not version or tuple(map(int, version[1].split("."))) < minimum:
                 raise ValueError(f"Unsupported driver version for {inf.name}")
+        if name in AUX_CAMERA_BINDINGS:
+            content = re.sub(r";[^\n]*", "", text)
+            ids = {x.upper() for x in re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content)}
+            version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", content)
+            camera_bindings[name] = (ids, tuple(map(int, version[1].split("."))) if version else ())
         graphics = inf.name.casefold() == "maliwddm.inf"
         if graphics:
             sources = re.search(r"^\[SourceDisksFiles\]\s*(.*?)(?=^\[|\Z)",
@@ -115,6 +128,12 @@ def build_index(root):
             raise ValueError("Conflicting display providers")
         if "mtkspm.inf" not in seen:
             raise ValueError("GPU package requires MtkSpm")
+    if any({"HANA67AF", "HANA67B1"} & ids for ids, _ in camera_bindings.values()):
+        for name, (required_ids, minimum) in AUX_CAMERA_BINDINGS.items():
+            ids, version = camera_bindings.get(name, (set(), ()))
+            if ids != required_ids or version < minimum:
+                raise ValueError(f"Aux camera ACPI requires matching {name} "
+                                 f"{'.'.join(map(str, minimum))} or later")
     rows = []
     for p in sorted(files):
         if p.is_symlink() or not p.is_file():

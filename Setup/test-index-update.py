@@ -71,13 +71,41 @@ class SetTests(unittest.TestCase):
         new_model = b'%Aux%=Install,ACPI\\HANA67AF\r\n'
         self.assertEqual(index(self.root)[1], 4)
         inf.write_bytes(old_inf + new_model)
-        self.assertEqual(index(self.root)[1], 4)
+        with self.assertRaisesRegex(ValueError, 'requires matching mtkcamerahub.inf'):
+            index(self.root)
         inf.write_bytes(old_inf.replace(b'HANA67AB', b'HANA67AF'))
         with self.assertRaisesRegex(ValueError, 'hardware ID'):
             index(self.root)
         inf.write_bytes(old_inf + new_model + b'%Obsolete%=Install,ACPI\\HANA67A8\r\n')
         with self.assertRaisesRegex(ValueError, 'hardware ID'):
             index(self.root)
+
+    def test_aux_camera_requires_matching_capture_hub_and_i2c(self):
+        hub = ("MtkCameraHub", "0.1.3.1", ("HANA67AB", "HANA67AF"))
+        capture = ("MtkCamera", "0.1.0.2", ("HANA67A9", "HANA67AA", "HANA67B1"))
+        i2c = ("MtkI2c", "0.1.4.4", ("HANA6789",))
+
+        def write(package, version=None):
+            name, minimum, ids = package
+            self.add_driver(name)
+            text = f"CatalogFile={name}.cat\nDriverVer=12/17/2026,{version or minimum}\n"
+            for n, device in enumerate(ids):
+                text += f"%Model{n}%=Install,ACPI\\{device}\n"
+            self.file(f"Drivers/{name}/{name}.inf", text.encode())
+
+        write(hub)
+        with self.assertRaisesRegex(ValueError, "requires matching mtkcamera.inf"):
+            index(self.root)
+        write(capture)
+        with self.assertRaisesRegex(ValueError, "requires matching mtki2c.inf"):
+            index(self.root)
+        write(i2c)
+        self.assertEqual(index(self.root)[1], 6)
+        for package, old in zip((hub, capture, i2c), ("0.1.3.0", "0.1.0.1", "0.1.4.3")):
+            write(package, old)
+            with self.assertRaisesRegex(ValueError, "requires matching"):
+                index(self.root)
+            write(package)
 
     def test_usb_requires_output_provider(self):
         import shutil
