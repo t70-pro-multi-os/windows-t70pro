@@ -80,7 +80,9 @@ typedef struct {
   MTK_BATTERY_CHARGER_STATE ChargerState;
   USHORT SystemMv;
   uint64_t ChargerTime100ns;
-  BOOLEAN FailureSeen;
+  uint64_t ConfirmedOfflineTime100ns;
+  BOOLEAN FirstFailureSeen;
+  BOOLEAN ProbeSeen;
   ULONG DiagPending;
   uint64_t DiagTime100ns;
   uint64_t ProbeTime100ns;
@@ -329,7 +331,7 @@ BatteryRegistryWrite (
   if (NT_SUCCESS(Status)) {
     Status = ZwSetValueKey(Key, Name, 0, Type, Data, Size);
     if (NT_SUCCESS(Status)) {
-      (void)ZwFlushKey(Key);
+      Status = ZwFlushKey(Key);
     }
     ZwClose(Key);
   }
@@ -381,7 +383,7 @@ BatteryDiagCommit (
   ULONGLONG Now = KeQueryInterruptTime();
   NTSTATUS Status;
 
-  if (!Force && Device->DiagTime100ns != 0 &&
+  if (!Force && R->Sequence != 0 && Now >= Device->DiagTime100ns &&
       Now - Device->DiagTime100ns < MTK_BATTERY_DIAG_INTERVAL_100NS) {
     if (Device->DiagPending == 0) {
       Device->DiagPending = Reason;
@@ -528,12 +530,16 @@ BatterySample (
   }
   /* For a known conversion failure, skip the probe and read only voltage. */
   if (Diagnose && !TemperatureInvalid) {
-    if (!Device->FailureSeen) {
-      Device->FailureSeen = TRUE;
-      Device->Diag.FirstFailureMs = (uint32_t)(Now / 10000U);
-      Device->Diag.FirstFailureResult = Snapshot;
+    if (!Device->ProbeSeen) {
+      BOOLEAN First = !Device->FirstFailureSeen;
+      Device->ProbeSeen = TRUE;
+      if (First) {
+        Device->FirstFailureSeen = TRUE;
+        Device->Diag.FirstFailureMs = (uint32_t)(Now / 10000U);
+        Device->Diag.FirstFailureResult = Snapshot;
+      }
       BatteryProbe(Device, Now);
-      BatteryDiagCommit(Device, MtkBatteryDiagFirstFailure, TRUE);
+      BatteryDiagCommit(Device, First ? MtkBatteryDiagFirstFailure : MtkBatteryDiagProbe, First);
     } else if (Now - Device->ProbeTime100ns >= MTK_BATTERY_PROBE_INTERVAL_100NS) {
       BatteryProbe(Device, Now);
       BatteryDiagCommit(Device, MtkBatteryDiagProbe, FALSE);
@@ -605,6 +611,7 @@ BatteryReadAndUpdate (
   MTK_BATTERY_STATE Next;
   MALI_RESULT PmicStatus;
   ULONGLONG Now;
+  ULONGLONG AcEvidenceStamp = 0;
   BOOLEAN NotifyClassDriver = FALSE;
   BOOLEAN DropTag = FALSE;
   BOOLEAN WasValid;
@@ -664,9 +671,24 @@ BatteryReadAndUpdate (
     WdfWaitLockRelease(Device->StateLock);
     if (NotifyClass) {
       Device->Diag.SamplesFailed++;
+      BOOLEAN FirstBlocked = !Device->FirstFailureSeen &&
+        (PmicStatus == MaliBusy || PmicStatus == MaliOffline);
+      if (FirstBlocked) {
+        Device->FirstFailureSeen = TRUE;
+        Device->Diag.FirstFailureMs = (uint32_t)(Now / 10000U);
+        Device->Diag.FirstFailureResult = PmicStatus;
+      }
       if (DropTag) {
         Device->Diag.TagDrops++;
-        BatteryDiagCommit(Device, MtkBatteryDiagTagDropped, TRUE);
+      }
+      if (FirstBlocked || DropTag) {
+        /* Record the result already obtained. Never open another PRM
+         * session merely to diagnose startup contention or a closed gate. */
+        BatteryDiagCommit(Device, FirstBlocked ? MtkBatteryDiagFirstFailure : MtkBatteryDiagTagDropped, TRUE);
+      } else if (Device->DiagPending != 0) {
+        BatteryDiagCommit(Device, Device->DiagPending, FALSE);
+      } else if (Now - Device->DiagTime100ns >= MTK_BATTERY_DIAG_HEARTBEAT_100NS) {
+        BatteryDiagCommit(Device, MtkBatteryDiagHeartbeat, FALSE);
       }
     }
     WdfWaitLockRelease(Device->SampleLock);
@@ -689,6 +711,17 @@ BatteryReadAndUpdate (
   Sample.SystemVoltageMv = Device->SystemMv;
   Sample.AcState = Sample.ChargerState == MtkBatteryChargerUnknown ?
     BatteryReadAcState(Device->Device) : MtkBatteryAcUnknown;
+  if (Sample.ChargerState == MtkBatteryChargerUnknown && Sample.AcState == MtkBatteryAcUnknown &&
+      BatteryPowerFresh(Now, Device->ConfirmedOfflineTime100ns)) {
+    /* A bus error cannot undo a confirmed detach because the gauge current
+     * is still positive. Preserve the evidence timestamp, not gauge time. */
+    Sample.AcState = MtkBatteryAcOffline;
+    AcEvidenceStamp = Device->ConfirmedOfflineTime100ns;
+  } else if (Sample.AcState == MtkBatteryAcOnline ||
+             (Sample.ChargerState != MtkBatteryChargerUnknown &&
+              Sample.ChargerState != MtkBatteryChargerOffline)) {
+    Device->ConfirmedOfflineTime100ns = 0;
+  }
 
   WdfWaitLockAcquire(Device->StateLock, NULL);
   NextCore = Device->Core;
@@ -722,6 +755,8 @@ BatteryReadAndUpdate (
    * the AC evidence any younger. Keep the owner's actual acquisition time. */
   if (Sample.ChargerState != MtkBatteryChargerUnknown) {
     NextCore.LastKnownAcTime100ns = Device->ChargerTime100ns;
+  } else if (AcEvidenceStamp != 0) {
+    NextCore.LastKnownAcTime100ns = AcEvidenceStamp;
   }
   WasValid = Device->StateValid;
   PowerChanged = WasValid && Device->State.PowerState != Next.PowerState;
@@ -859,6 +894,32 @@ BatteryPollTimer (
   }
 }
 
+/* An independent input reading can invalidate charging status, not refresh
+ * the age of, or create, a gauge sample. Preserve an already verified
+ * discharge/critical flag; do not manufacture discharge or current. */
+static BOOLEAN
+BatteryPublishOffline (MTK_BATTERY_DEVICE *Context, ULONGLONG Now, BOOLEAN FromAcpi)
+{
+  BOOLEAN Changed = FALSE;
+  WdfWaitLockAcquire(Context->StateLock, NULL);
+  Context->Core.LastKnownAcState = MtkBatteryAcOffline;
+  Context->Core.LastKnownAcTime100ns = Now;
+  if (FromAcpi) Context->Core.AcState = MtkBatteryAcOffline;
+  if (Context->StateValid) {
+    ULONG Old = Context->State.PowerState;
+    Context->State.PowerState &= ~(MTK_BATTERY_POWER_ONLINE | MTK_BATTERY_POWER_CHARGING);
+    if (Context->State.RateMw > 0) Context->State.RateMw = MTK_BATTERY_RATE_UNKNOWN;
+    Changed = (BOOLEAN)(Old != Context->State.PowerState);
+    if (Changed && Context->NotifyArmed &&
+        !BatteryNotifySatisfied(&Context->Notify, &Context->State)) {
+      Context->NotifyArmed = FALSE;
+      Context->NotifyNeedsInitialCheck = FALSE;
+    }
+  }
+  WdfWaitLockRelease(Context->StateLock);
+  return Changed;
+}
+
 /* Poll the charger under its existing serialization. No caller holds the
  * state lock while the charger uses the bus. */
 static BOOLEAN
@@ -871,23 +932,44 @@ BatteryApplyCharger (
   MTK_BATTERY_CHARGER_STATE ChargerState;
   USHORT SystemMv;
   BOOLEAN Changed;
+  BOOLEAN WasOnline;
+  BOOLEAN PowerChanged = FALSE;
+  MTK_BATTERY_AC_STATE Ac = MtkBatteryAcUnknown;
 
   WdfWaitLockAcquire(Context->SampleLock, NULL);
-  Context->ChargerTime100ns = KeQueryInterruptTime();
   Changed = BatteryChargerPoll(&Context->Charger, Sample,
                                &ChargerState, &SystemMv);
+  Context->ChargerTime100ns = KeQueryInterruptTime();
+  WdfWaitLockAcquire(Context->StateLock, NULL);
+  WasOnline = Context->StateValid && (Context->State.PowerState &
+               (MTK_BATTERY_POWER_ONLINE | MTK_BATTERY_POWER_CHARGING)) != 0;
+  WdfWaitLockRelease(Context->StateLock);
   // ACAD relies on ACST polling if the optional GPIO wake pin is absent.
   // A successful charger read otherwise bypasses ACST in BatteryReadAndUpdate.
-  if (ChargerState != Context->ChargerState && ChargerState != MtkBatteryChargerUnknown) {
-    (void)BatteryReadAcState(Device);
+  if ((ChargerState != MtkBatteryChargerUnknown && ChargerState != Context->ChargerState) ||
+      (ChargerState == MtkBatteryChargerUnknown && WasOnline)) {
+    Ac = BatteryReadAcState(Device);
+  }
+  /* A verified charger result is authoritative; ACST is an independent
+   * fallback only when the charger owner could not confirm input. */
+  if (ChargerState == MtkBatteryChargerOffline ||
+      (ChargerState == MtkBatteryChargerUnknown && Ac == MtkBatteryAcOffline)) {
+    Context->ConfirmedOfflineTime100ns = KeQueryInterruptTime();
+    PowerChanged = BatteryPublishOffline(Context, Context->ConfirmedOfflineTime100ns,
+                                         ChargerState == MtkBatteryChargerUnknown);
+  } else if (ChargerState != MtkBatteryChargerUnknown || Ac == MtkBatteryAcOnline) {
+    Context->ConfirmedOfflineTime100ns = 0;
   }
   Changed = (BOOLEAN)(Changed || ChargerState != Context->ChargerState);
   Context->ChargerState = ChargerState;
   Context->SystemMv = SystemMv;
-  if (Changed) {
+  if (PowerChanged) {
+    BatteryDiagCommit(Context, MtkBatteryDiagPowerChanged, FALSE);
+  } else if (Changed) {
     BatteryDiagCommit(Context, MtkBatteryDiagCharger, FALSE);
   }
   WdfWaitLockRelease(Context->SampleLock);
+  if (PowerChanged) BatteryNotifyClassDriver(Context);
   return Changed;
 }
 
@@ -984,6 +1066,7 @@ BatteryD0Exit (
   else
     BatteryRefreshTripLocked(Context, KeQueryInterruptTime());
   BatteryForgetChargerSample(Context);
+  Context->ConfirmedOfflineTime100ns = 0;
   BatterySaveDischarged(Context, TRUE);
   BatteryDiagCommit(Context, MtkBatteryDiagD0Exit, TRUE);
   WdfWaitLockRelease(Context->SampleLock);
