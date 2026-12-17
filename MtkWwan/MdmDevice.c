@@ -39,6 +39,50 @@ static EVT_WDF_INTERRUPT_DPC InterruptDpc;
 static EVT_WDF_INTERRUPT_SYNCHRONIZE FenceInterrupt;
 static EVT_WDFDEVICE_WDM_IRP_PREPROCESS QueryRelations;
 
+static void WriteRegDword(HANDLE Key, PCWSTR Name, uint32_t Value)
+{
+    UNICODE_STRING Entry;
+    RtlInitUnicodeString(&Entry, Name);
+    ULONG Data = Value;
+    (void)ZwSetValueKey(Key, &Entry, 0, REG_DWORD, &Data, sizeof(Data));
+}
+
+static void WriteRegQword(HANDLE Key, PCWSTR Name, uint64_t Value)
+{
+    UNICODE_STRING Entry;
+    RtlInitUnicodeString(&Entry, Name);
+    ULONGLONG Data = Value;
+    (void)ZwSetValueKey(Key, &Entry, 0, REG_QWORD, &Data, sizeof(Data));
+}
+
+static void MdmRecordDiag(PDEVICE_OBJECT Pdo, const MDM_DIAG *Diag)
+{
+    if (!Pdo || !Diag)
+        return;
+    HANDLE Key = NULL;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key)))
+        return;
+    WriteRegDword(Key, L"MtkMdmStage", Diag->Stage);
+    WriteRegDword(Key, L"MtkMdmStatus", Diag->Status);
+    WriteRegDword(Key, L"MtkMdmSubstep", Diag->Substep);
+    WriteRegDword(Key, L"MtkMdmPrmStatus", Diag->PrmStatus);
+    WriteRegQword(Key, L"MtkMdmPrmEfiStatus", Diag->PrmEfiStatus);
+    WriteRegDword(Key, L"MtkMdmPrmCompleted", Diag->PrmCompleted);
+    WriteRegDword(Key, L"MtkMdmPrmRequest", Diag->PrmRequest);
+    WriteRegDword(Key, L"MtkMdmPrmArgument", Diag->PrmArgument);
+    WriteRegDword(Key, L"MtkMdmAcquireStatus", Diag->AcquireStatus);
+    WriteRegDword(Key, L"MtkMdmBootResult", Diag->BootResult);
+    WriteRegDword(Key, L"MtkMdmBootState", Diag->BootState);
+    WriteRegDword(Key, L"MtkMdmBootDetail", Diag->BootDetail);
+    WriteRegDword(Key, L"MtkMdmPowerStep", Diag->PowerStep);
+    WriteRegDword(Key, L"MtkMdmPowerStatus", Diag->PowerStatus);
+    WriteRegDword(Key, L"MtkMdmLastValue", Diag->LastValue);
+    WriteRegDword(Key, L"MtkMdmBromResult", Diag->BromResult);
+    WriteRegDword(Key, L"MtkMdmBootStatus0", Diag->BootStatus0);
+    (void)ZwFlushKey(Key);
+    ZwClose(Key);
+}
+
 static uint64_t NowMs(void)
 {
     return KeQueryInterruptTime() / 10000U;
@@ -553,19 +597,34 @@ static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST
             SeenIrq |= 1U << Slot;
         }
     }
-    if (SeenMem != ((1U << RTL_NUMBER_OF(Addresses)) - 1U) || SeenIrq != 0xfU)
+    if (SeenMem != ((1U << RTL_NUMBER_OF(Addresses)) - 1U) || SeenIrq != 0xfU) {
+        MDM_DIAG Diag = {.Stage = MdmDiagStagePrepareResources,
+                         .Status = (uint32_t)STATUS_DEVICE_CONFIGURATION_ERROR,
+                         .Substep = (SeenIrq << 16) | SeenMem};
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(Device), &Diag);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     for (unsigned I = 0; I < RTL_NUMBER_OF(D->Data.Registers); ++I)
         D->Data.Registers[I] = (volatile ULONG *)D->Views[I + 2].Va;
     NTSTATUS Status = MdmControlPrepare(&D->Control, Device, D->Views[0], D->Views[1],
                                        &D->Views[7], &D->Views[8]);
-    if (NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status)) {
+        D->Control.Diag.Stage = MdmDiagStagePrepareData;
         Status = MdmDataPrepare(&D->Data, WdfDeviceWdmGetPhysicalDevice(Device));
-    if (!NT_SUCCESS(Status))
+        if (!NT_SUCCESS(Status))
+            D->Control.Diag.Status = (uint32_t)Status;
+    }
+    if (!NT_SUCCESS(Status)) {
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(Device), &D->Control.Diag);
         return Status;
+    }
     PDEVICE_OBJECT PowerPdo = WdfIoTargetWdmGetTargetPhysicalDevice(D->Control.PowerTarget);
-    if (!PowerPdo)
+    if (!PowerPdo) {
+        D->Control.Diag.Stage = MdmDiagStagePreparePowerPdo;
+        D->Control.Diag.Status = (uint32_t)STATUS_DEVICE_NOT_READY;
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(Device), &D->Control.Diag);
         return STATUS_DEVICE_NOT_READY;
+    }
     ObReferenceObject(PowerPdo);
     KIRQL Irql;
     KeAcquireSpinLock(&D->ObjectLock, &Irql);
@@ -587,6 +646,7 @@ static VOID BootWork(WDFWORKITEM Item)
     NTSTATUS Status = MdmControlStart(&D->Control);
     if (!D->Active)
         return;
+    MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control.Diag);
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MbimCoreSetModemState(&D->Mbim, NT_SUCCESS(Status) ? MbimModemReady : MbimModemFailed, NowMs());
     InterlockedExchange(&D->Ready, NT_SUCCESS(Status));
@@ -608,10 +668,17 @@ static VOID ServiceWork(WDFWORKITEM Item)
     BOOLEAN Tx;
     ULONG Rx = MdmDataService(&D->Data, &Tx);
     WdfWaitLockAcquire(D->ControlLock, NULL);
-    BOOLEAN Fault = D->Data.Failed || !MdmControlService(&D->Control);
+    BOOLEAN DataFailed = D->Data.Failed;
+    BOOLEAN Fault = DataFailed || !MdmControlService(&D->Control);
+    MDM_DIAG FaultDiag = {0};
     if (Fault) {
         InterlockedExchange(&D->Ready, 0);
         MbimCoreSetModemState(&D->Mbim, MbimModemFailed, NowMs());
+        FaultDiag = D->Control.Diag;
+        FaultDiag.Stage = MdmDiagStageServiceFault;
+        FaultDiag.Status = (uint32_t)STATUS_DEVICE_HARDWARE_ERROR;
+        FaultDiag.Substep = DataFailed ? MdmDiagSubServiceDataFailed : MdmDiagSubServiceControlFault;
+        FaultDiag.BootState = (uint32_t)D->Control.Boot.State;
     } else {
         ULONGLONG Now = NowMs();
         MbimCoreTick(&D->Mbim, Now);
@@ -621,16 +688,23 @@ static VOID ServiceWork(WDFWORKITEM Item)
     Publish(D);
     // Poll pending TX as a retry for a busy MMIO doorbell with no completion.
     NotifyQueues(D, Rx, Tx || !Fault);
-    if (Fault)
+    if (Fault) {
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &FaultDiag);
         WdfDeviceSetFailed(D->Device, WdfDeviceFailedNoRestart);
+    }
 }
 
 static NTSTATUS StartDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     UNREFERENCED_PARAMETER(PreviousState);
     MDM_DEVICE *D = ModemDevice(Device);
-    if (D->Data.Armed || D->Control.NeedsPowerOff)
+    if (D->Data.Armed || D->Control.NeedsPowerOff) {
+        MDM_DIAG Diag = {.Stage = MdmDiagStageStartDeviceBusy,
+                         .Status = (uint32_t)STATUS_DEVICE_HARDWARE_ERROR,
+                         .Substep = (D->Data.Armed ? 1U : 0U) | (D->Control.NeedsPowerOff ? 2U : 0U)};
+        MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(Device), &Diag);
         return STATUS_DEVICE_HARDWARE_ERROR;
+    }
     InterlockedExchange(&D->Control.Stopping, 0);
     InterlockedExchange(&D->Active, 1);
     WdfWaitLockAcquire(D->ControlLock, NULL);

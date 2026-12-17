@@ -136,7 +136,7 @@ def main():
             "/map:" + str(linkmap), *objects, *libs)
         info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
         required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "WdfVersionBind",
-                    "WdfVersionBindClass", "ExGetPrmInterface", "IoGetDeviceInterfaces", "IoGetDeviceDirectory", "IoGetDmaAdapter")
+                    "WdfVersionBindClass", "ExGetPrmInterface", "IoGetDeviceInterfaces", "IoGetDeviceDirectory", "IoGetDmaAdapter", "IoOpenDeviceRegistryKey", "ZwSetValueKey", "ZwFlushKey")
         missing = [symbol for symbol in required if symbol not in info]
         if missing:
             raise ValueError("Missing PE fields or imports " + ", ".join(missing))

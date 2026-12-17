@@ -12,6 +12,7 @@
 #include "MdBoot.h"
 #include "MdPower.h"
 #include "MdRuntime.h"
+#include "MdmDiag.h"
 #include "MdmFs.h"
 
 typedef struct {
@@ -26,6 +27,7 @@ typedef struct {
     PRM_INTERFACE Prm;
     MTK_MD_POWER_OPS Ops;
     MTK_MD_POWER_TRACE Trace;
+    MDM_DIAG Diag;
     MTK_MD_SMEM_LAYOUT Layout;
     MTK_CCCI_RUNTIME_HANDOFF Runtime;
     MTK_CCCI_CCIF_IO Ap, Md;
