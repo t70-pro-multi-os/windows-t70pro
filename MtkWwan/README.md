@@ -25,6 +25,21 @@ and host exercises with synthetic modem traffic. Hardware qualification
 covers cold boot, SIM and carrier registration, data in both directions, and
 restart after a Windows power transition.
 
+## PRM readiness and startup
+
+MtkMdm binds SPM during resource preparation and resolves modem PRM from
+the asynchronous D0 boot worker. It retries only explicitly inaccessible
+or contended PRM results (`0xC0EE020D`, `0xC0EE0202`, `0xC0EE0204`), with
+a 20-second wait budget and cancellation checked before and after discovery.
+Missing handlers and other failures do not retry. No modem power lease or
+CCIF startup occurs while waiting.
+
+Startup and runtime fault diagnostics are flushed to the device's
+`Device Parameters` key (`MtkMdmStage`, `MtkMdmStatus`, `MtkMdmSubstep`,
+`MtkMdmPrmStatus`, `MtkMdmPrmEfiStatus`, `MtkMdmAcquireStatus`,
+`MtkMdmBootResult`, `MtkMdmBootState`, `MtkMdmPowerStep`, `MtkMdmPowerStatus`,
+`MtkMdmLastValue`, `MtkMdmBromResult`, `MtkMdmBootStatus0`).
+
 ## LTE amplifier temperature
 
 The T70 device tree supplies a passive trip at 113500 m°C in ltepa_ntc

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "MdmControl.h"
+#include "MdmPrmStart.h"
 #include "MdRpc.h"
 #include <Library/MtkMdPrm.h>
 #include <bcrypt.h>
@@ -75,28 +76,54 @@ static int InvokeModem(void *Context, const uint64_t In[4], uint64_t Out[4])
     NTSTATUS Status;
     for (unsigned Attempt = 0;; ++Attempt) {
         Status = Control->Prm.InvokeHandler(&PrmHandler, &Request, 0, &EfiStatus);
-        if (Status != STATUS_PRM_CONCURRENT_OPERATION || Attempt == 49)
+        if ((Status != STATUS_PRM_CONCURRENT_OPERATION &&
+             Status != (NTSTATUS)MDM_PRM_MODULE_ALREADY_LOCKED) || Attempt == 49)
             break;
         DelayUs(Context, 1000);
     }
+    Control->Diag.PrmStatus = (uint32_t)Status;
+    Control->Diag.PrmEfiStatus = EfiStatus;
+    Control->Diag.PrmCompleted = Request.Completed;
+    Control->Diag.PrmRequest = (uint32_t)In[1];
+    Control->Diag.PrmArgument = (uint32_t)In[2];
     if (Status != STATUS_SUCCESS || EfiStatus != 0 || Request.Completed != 1)
         return -1;
     RtlCopyMemory(Out, Request.Reply, sizeof(Request.Reply));
     return 0;
 }
 
+static uint32_t DiscoverPrm(void *Context)
+{
+    MDM_CONTROL *Control = Context;
+    PRM_INTERFACE Interface = {0};
+    BOOLEAN Found = FALSE;
+    NTSTATUS Status = ExGetPrmInterface(PRM_INTERFACE_V1, &Interface);
+    if (Status != STATUS_SUCCESS) {
+        Control->Diag.PrmStatus = (uint32_t)Status;
+        return (uint32_t)Status;
+    }
+    if (Interface.Version != PRM_INTERFACE_V1 || !Interface.QueryHandler || !Interface.InvokeHandler) {
+        Control->Diag.PrmStatus = (uint32_t)STATUS_NOT_SUPPORTED;
+        return (uint32_t)STATUS_NOT_SUPPORTED;
+    }
+    Status = Interface.QueryHandler(&PrmHandler, &Found);
+    if (Status != STATUS_SUCCESS) {
+        Control->Diag.PrmStatus = (uint32_t)Status;
+        return (uint32_t)Status;
+    }
+    if (!Found) {
+        Control->Diag.PrmStatus = (uint32_t)STATUS_NOT_FOUND;
+        return (uint32_t)STATUS_NOT_FOUND;
+    }
+    Control->Prm = Interface;
+    Control->Diag.PrmStatus = (uint32_t)STATUS_SUCCESS;
+    return (uint32_t)STATUS_SUCCESS;
+}
+
 static NTSTATUS BindPower(MDM_CONTROL *Control, WDFDEVICE Device)
 {
     PWSTR Links = NULL;
-    BOOLEAN Found = FALSE;
-    NTSTATUS Status = ExGetPrmInterface(PRM_INTERFACE_V1, &Control->Prm);
-    if (!NT_SUCCESS(Status) || !Control->Prm.QueryHandler || !Control->Prm.InvokeHandler)
-        return STATUS_NOT_SUPPORTED;
-    Status = Control->Prm.QueryHandler(&PrmHandler, &Found);
-    if (!NT_SUCCESS(Status) || !Found)
-        return STATUS_NOT_SUPPORTED;
-
-    Status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_MTK_MD_POWER, NULL, 0, &Links);
+    NTSTATUS Status = IoGetDeviceInterfaces(&GUID_DEVINTERFACE_MTK_MD_POWER, NULL, 0, &Links);
     if (!NT_SUCCESS(Status))
         return Status;
     if (!Links || !Links[0]) {
@@ -211,13 +238,21 @@ static int32_t FsDispatch(void *Context, uint32_t Op, const MDM_FS_ARG *Args,
 NTSTATUS MdmControlPrepare(MDM_CONTROL *Control, WDFDEVICE Device, MDM_VIEW Ap, MDM_VIEW Md,
                            const MDM_VIEW *Handoff, const MDM_VIEW *Runtime)
 {
+    RtlZeroMemory(&Control->Diag, sizeof(Control->Diag));
+    Control->Diag.Stage = MdmDiagStagePrepareHandoff;
     NTSTATUS Status = ParseHandoff(Control, Handoff, Runtime);
-    if (NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status)) {
+        Control->Diag.Stage = MdmDiagStagePreparePowerBind;
         Status = BindPower(Control, Device);
-    if (NT_SUCCESS(Status))
+    }
+    if (NT_SUCCESS(Status)) {
+        Control->Diag.Stage = MdmDiagStagePrepareFs;
         Status = MdmFsInitialize(&Control->Files, WdfDeviceWdmGetPhysicalDevice(Device));
-    if (!NT_SUCCESS(Status))
+    }
+    if (!NT_SUCCESS(Status)) {
+        Control->Diag.Status = (uint32_t)Status;
         return Status;
+    }
     Control->Ap = (MTK_CCCI_CCIF_IO){Ap.Va, ReadCcif, WriteCcif};
     Control->Md = (MTK_CCCI_CCIF_IO){Md.Va, ReadCcif, WriteCcif};
     Control->Fs.Context = Control;
@@ -259,39 +294,71 @@ static void Release(MDM_CONTROL *Control)
     Control->PowerToken = 0;
 }
 
+static void SyncPowerTrace(MDM_CONTROL *C, MTK_MD_POWER_STATUS PowerStatus, BOOLEAN PreserveBrom)
+{
+    C->Diag.PowerStatus = (uint32_t)PowerStatus;
+    C->Diag.PowerStep = C->Trace.FailedStep ? C->Trace.FailedStep : C->Trace.Step;
+    C->Diag.LastValue = C->Trace.LastValue;
+    if (!PreserveBrom || C->Trace.BromPolls) {
+        C->Diag.BromResult = (uint32_t)C->Trace.BromResult;
+        C->Diag.BootStatus0 = C->Trace.BootStatus0;
+    }
+}
+
 static int StartHif(void *Context)
 {
     MDM_CONTROL *C = Context;
-    if (!NT_SUCCESS(Acquire(C)))
+    C->Diag.Substep = MdmDiagSubHifAcquire;
+    NTSTATUS Acq = Acquire(C);
+    C->Diag.AcquireStatus = (uint32_t)Acq;
+    if (!NT_SUCCESS(Acq))
         return -1;
     MTK_MD_POWER_STATUS Status = MtkMdPowerOk;
     if (C->Cold) {
+        C->Diag.Substep = MdmDiagSubHifStartPlatform;
         C->NeedsPowerOff = TRUE;
         Status = MtkMdPowerStartPlatform(&C->Ops, &C->Trace);
+        SyncPowerTrace(C, Status, FALSE);
         if (Status == MtkMdPowerOk) {
             C->NeedsPowerOff = FALSE;
             C->Cold = FALSE;
         }
     }
-    if (Status == MtkMdPowerOk)
+    if (Status == MtkMdPowerOk) {
+        C->Diag.Substep = MdmDiagSubHifCcifClocks;
         Status = MtkMdPowerCcifClocksOn(&C->Ops, &C->Trace);
-    if (Status == MtkMdPowerOk)
+    }
+    if (Status == MtkMdPowerOk) {
+        C->Diag.Substep = MdmDiagSubHifCcifReset;
         Status = MtkMdPowerCcifReset(&C->Ops, &C->Trace);
-    if (Status == MtkMdPowerOk)
+    }
+    if (Status == MtkMdPowerOk) {
+        C->Diag.Substep = MdmDiagSubHifDpmaifClocks;
         Status = MtkMdPowerDpmaifClocksOn(&C->Ops, &C->Trace);
-    if (Status == MtkMdPowerOk)
+    }
+    if (Status == MtkMdPowerOk) {
+        C->Diag.Substep = MdmDiagSubHifDpmaifReset;
         Status = MtkMdPowerDpmaifReset(&C->Ops, &C->Trace);
-    if (Status == MtkMdPowerOk)
+    }
+    if (Status == MtkMdPowerOk) {
+        C->Diag.Substep = MdmDiagSubHifDpmaifWakeup;
         Status = MtkMdPowerDpmaifWakeup(&C->Ops, &C->Trace);
+    }
+    SyncPowerTrace(C, Status, TRUE);
     Release(C);
     if (Status != MtkMdPowerOk)
         return -1;
 
+    C->Diag.Substep = MdmDiagSubHifSramReset;
     const MTK_MD_SMEM_REGION *Debug = MtkMdSmemFind(&C->Layout, MTK_SMEM_USER_RAW_MDSS_DBG);
     if (!Debug || MtkCcifHifResetSram(&C->Ap, &C->Md, Debug->MdView, Debug->Size) != MtkCcifHifOk)
         return -1;
     C->CcifReady = TRUE;
-    return C->StartData(C->Context);
+    C->Diag.Substep = MdmDiagSubHifStartData;
+    int DataRes = C->StartData(C->Context);
+    if (DataRes == 0)
+        C->Diag.Substep = MdmDiagSubNone;
+    return DataRes;
 }
 
 static int StartPower(void *Context, int FirstBoot)
@@ -299,6 +366,7 @@ static int StartPower(void *Context, int FirstBoot)
     MDM_CONTROL *C = Context;
     MTK_MD_SMEM_RANGE Ranges[MTK_MD_SMEM_NC_REGIONS + MTK_MD_SMEM_C_REGIONS];
     uint32_t Count = 0, NormalBytes = 0, ExceptionBytes = 0;
+    C->Diag.Substep = MdmDiagSubPowerSmemPlan;
     void *Normal = Region(C, MTK_SMEM_USER_CCISM_MCU, &NormalBytes);
     void *Exception = Region(C, MTK_SMEM_USER_CCISM_MCU_EXP, &ExceptionBytes);
     if (!Normal || !Exception || MtkMdSmemClearPlan(&C->Layout, FirstBoot, Ranges,
@@ -309,9 +377,11 @@ static int StartPower(void *Context, int FirstBoot)
             return -1;
     for (uint32_t Index = 0; Index < Count; ++Index)
         RtlZeroMemory(SharedAddress(C, Ranges[Index].ApPhys, Ranges[Index].Bytes), Ranges[Index].Bytes);
+    C->Diag.Substep = MdmDiagSubPowerCcifInit;
     if (MtkCcifHifInitialize(&C->Hif, Normal, NormalBytes, Exception, ExceptionBytes) != MtkCcifHifOk)
         return -1;
 
+    C->Diag.Substep = MdmDiagSubPowerDbm;
     uint64_t DbmPa = 0;
     uint8_t Dbm[MTK_MD_RT_DBM_BYTES];
     if (MtkMdRuntimeBuildDbm(&C->Layout, Dbm, sizeof(Dbm), &DbmPa) == MtkMdRtOk) {
@@ -320,16 +390,24 @@ static int StartPower(void *Context, int FirstBoot)
             return -1;
         RtlCopyMemory(DbmVa, Dbm, sizeof(Dbm));
     }
-    if (!NT_SUCCESS(Acquire(C)))
+    C->Diag.Substep = MdmDiagSubPowerAcquire;
+    NTSTATUS Acq = Acquire(C);
+    C->Diag.AcquireStatus = (uint32_t)Acq;
+    if (!NT_SUCCESS(Acq))
         return -1;
     C->NeedsPowerOff = TRUE;
+    C->Diag.Substep = MdmDiagSubPowerOn;
     MTK_MD_POWER_STATUS Status = MtkMdPowerOn(&C->Ops, &C->Trace);
     if (Status == MtkMdPowerOk) {
         KeMemoryBarrier();
         InterlockedExchange(&C->Interrupts, 1);
+        C->Diag.Substep = MdmDiagSubPowerLetGo;
         Status = MtkMdPowerLetGo(&C->Ops, &C->Trace);
     }
+    SyncPowerTrace(C, Status, TRUE);
     Release(C);
+    if (Status == MtkMdPowerOk)
+        C->Diag.Substep = MdmDiagSubNone;
     return Status == MtkMdPowerOk ? 0 : -1;
 }
 
@@ -477,19 +555,50 @@ static void DropEvents(void *Context)
 
 static void BootStage(void *Context, MTK_MD_BOOT_STATE State, uint32_t Detail)
 {
-    const MDM_CONTROL *C = Context;
+    MDM_CONTROL *C = Context;
+    uint32_t Mapped = MdmDiagStageFromBootState((uint32_t)State);
+    if (Mapped != MdmDiagStageNone)
+        C->Diag.Stage = Mapped;
+    C->Diag.BootState = (uint32_t)State;
+    C->Diag.BootDetail = Detail;
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                "MtkWwan: boot state %u detail %lu power step %lu\n",
                (unsigned)State, (ULONG)Detail, (ULONG)C->Trace.FailedStep);
 }
 
+static bool IsStopping(void *Context)
+{
+    MDM_CONTROL *C = Context;
+    return InterlockedCompareExchange(&C->Stopping, 0, 0) != 0;
+}
+
 NTSTATUS MdmControlStart(MDM_CONTROL *C)
 {
+    /* BootWork runs after StartDevice can return. Never wait for global
+       PRM readiness while synchronous PnP preparation owns this stack. */
+    RtlZeroMemory(&C->Prm, sizeof(C->Prm));
+    RtlZeroMemory(&C->Trace, sizeof(C->Trace));
+    RtlZeroMemory(&C->Diag, sizeof(C->Diag));
+    C->Diag.Stage = MdmDiagStageBootPrmWait;
+    NTSTATUS PrmStatus = (NTSTATUS)MdmWaitForPrm(C, DiscoverPrm, IsStopping, SleepMs);
+    C->Diag.PrmStatus = (uint32_t)PrmStatus;
+    if (PrmStatus != STATUS_SUCCESS) {
+        NTSTATUS Failed = NT_SUCCESS(PrmStatus) ? STATUS_UNSUCCESSFUL : PrmStatus;
+        C->Diag.Status = (uint32_t)Failed;
+        return Failed;
+    }
+
     MTK_MD_BOOT_OPS Ops = {C, StartHif, StartPower, NextEvent, DropEvents, NULL, SendRuntime,
                           SleepMs, BootStage};
     MTK_MD_BOOT_RESULT Result = MtkMdBootStart(&C->Boot, &Ops);
-    return Result == MtkMdBootOk ? STATUS_SUCCESS :
-           Result == MtkMdBootStopped ? STATUS_CANCELLED : STATUS_DEVICE_HARDWARE_ERROR;
+    NTSTATUS Status = Result == MtkMdBootOk ? STATUS_SUCCESS :
+                      Result == MtkMdBootStopped ? STATUS_CANCELLED : STATUS_DEVICE_HARDWARE_ERROR;
+    C->Diag.BootResult = (uint32_t)Result;
+    C->Diag.BootState = (uint32_t)C->Boot.State;
+    C->Diag.Status = (uint32_t)Status;
+    if (Result == MtkMdBootOk)
+        C->Diag.Stage = MdmDiagStageReady;
+    return Status;
 }
 
 NTSTATUS MdmControlResetData(MDM_CONTROL *C)

@@ -12,6 +12,14 @@
 #define CONN_RESET_FIELD 0x1000U
 #define CONN_RESET_PRESERVE 0x00ffefffU
 #define CONN_DRAM_BASE 0x40000000ULL
+/* Stock MT6789 consys_reset_emi_coredump() owns only this range. */
+#define CONN_COREDUMP_OFFSET 0x88000U
+#define CONN_COREDUMP_BYTES  0xc8000U
+#define CONN_EMI_IO_WORDS 64U
+_Static_assert(CONN_COREDUMP_OFFSET + CONN_COREDUMP_BYTES <= MTK_CONN_EMI_SIZE &&
+               CONN_COREDUMP_BYTES % (CONN_EMI_IO_WORDS * sizeof(ULONG)) == 0,
+               "stock coredump region fits aligned EMI transfers");
+
 /* Stock mtk-btcvsd-snd mediatek,offset: INFRACFG_AO +0xf00, bit 11. */
 #define CONN_SCO_IRQ_MASK_OFFSET MTK_CONN_SCO_IRQ_MASK_OFFSET
 #define CONN_SCO_IRQ_MASK MTK_CONN_SCO_IRQ_MASK
@@ -28,6 +36,8 @@ static NTSTATUS ExactSuccess(NTSTATUS Status);
 _Static_assert(MtkConnStageRomWifi == MtkConnStageRomBluetooth + MtkConnRomWifi &&
                MtkConnStageRomMcu == MtkConnStageRomBluetooth + MtkConnRomMcu &&
                MtkConnStageMcuBoot == MtkConnStageRomMcu + 1 &&
+               MtkConnStageReadbackWifi == MtkConnStageReadbackBluetooth + MtkConnRomWifi &&
+               MtkConnStageReadbackMcu == MtkConnStageReadbackBluetooth + MtkConnRomMcu &&
                MtkConnStageCount <= 0x100,
                "ROM stages follow the ROM part order and fit the attempt marker");
 
@@ -52,7 +62,7 @@ static VOID RomProgress(MTK_CONN_BOOTSTRAP *Owner, const unsigned char *Data)
         SIZE_T Start = (SIZE_T)Set->Image[Part].Data;
         if (At >= Start && At - Start < Set->Image[Part].Bytes) {
             ULONG Stage = MtkConnStageRomBluetooth + Part;
-            if (Stage > Owner->ProgressStage) {
+            if (Stage != Owner->ProgressStage) {
                 Progress(Owner, Stage);
             }
             return;
@@ -266,7 +276,7 @@ static int WriteRegister(void *Context, MTK_CONN_ROM_REGION Region, unsigned Off
         }
         // A start releases the MCU reset once, with the island on, after the
         // MCU RAM is loaded and the MCU configured. Report it before the write.
-        if (!(Value & CONN_RESET_FIELD) && Owner->ProgressStage == MtkConnStageRomMcu &&
+        if (!(Value & CONN_RESET_FIELD) && Owner->ProgressStage == MtkConnStageReadbackMcu &&
             Owner->Boot.Power.State == MtkConnOn) {
             Progress(Owner, MtkConnStageMcuBoot);
         }
@@ -365,23 +375,43 @@ static PUCHAR EmiRange(MTK_CONN_BOOTSTRAP *Owner, ULONGLONG Address, unsigned Si
 
 static int WriteEmi(void *Context, unsigned long long Address, const unsigned char *Data, unsigned Size)
 {
-    RomProgress(Context, Data);
     PUCHAR Target = EmiRange(Context, Address, Size);
-    if (!Target) {
+    if (!Data || !Target || ((Address | Size | (SIZE_T)Data) & (sizeof(ULONG) - 1U))) {
         return STATUS_INVALID_PARAMETER;
     }
-    RtlCopyMemory(Target, Data, Size);
+    RomProgress(Context, Data);
+    // Like stock memcpy_toio: explicit I/O instead of a generic memory copy.
+    // Retain the one WC mapping; never alias it with a conflicting attribute.
+    WRITE_REGISTER_BUFFER_ULONG((volatile ULONG *)Target, (PULONG)Data, Size / sizeof(ULONG));
     return STATUS_SUCCESS;
 }
 
 static int ReadEmi(void *Context, unsigned long long Address, unsigned char *Data, unsigned Size)
 {
     PUCHAR Source = EmiRange(Context, Address, Size);
-    if (!Source) {
+    ULONG Words[CONN_EMI_IO_WORDS];
+    if (!Data || !Source || Size > sizeof(Words) ||
+        ((Address | Size) & (sizeof(ULONG) - 1U))) {
         return STATUS_INVALID_PARAMETER;
     }
-    RtlCopyMemory(Data, Source, Size);
+    MTK_CONN_BOOTSTRAP *Owner = Context;
+    ULONG Stage = Owner->ProgressStage;
+    if (Owner->ProgressSet && Stage >= MtkConnStageRomBluetooth && Stage <= MtkConnStageRomMcu) {
+        Progress(Owner, MtkConnStageReadbackBluetooth + Stage - MtkConnStageRomBluetooth);
+    }
+    READ_REGISTER_BUFFER_ULONG((volatile ULONG *)Source, Words, Size / sizeof(ULONG));
+    RtlCopyMemory(Data, Words, Size);
     return STATUS_SUCCESS;
+}
+
+static void ResetCoredumpEmi(MTK_CONN_BOOTSTRAP *Owner)
+{
+    ULONG Zero[CONN_EMI_IO_WORDS] = {0};
+    for (SIZE_T Offset = 0; Offset < CONN_COREDUMP_BYTES; Offset += sizeof(Zero)) {
+        volatile ULONG *Target = (volatile ULONG *)(Owner->Emi + CONN_COREDUMP_OFFSET + Offset);
+        WRITE_REGISTER_BUFFER_ULONG(Target, Zero, RTL_NUMBER_OF(Zero));
+    }
+    KeMemoryBarrier();
 }
 
 static int ReadRail(void *Context, unsigned Address, unsigned *Value)
@@ -410,7 +440,7 @@ static int RailAuthorized(void *Context, MTK_CONN_RAIL Rail)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
     return (unsigned)Rail <= MtkConnRuntimeVcn33 && Owner->PinsToken && Owner->Pmic.Lease &&
-           Owner->Pmic.ModuleLocked && !Owner->Pmic.Uncertain;
+           !Owner->Pmic.Uncertain;
 }
 
 static BOOLEAN ValidInterface(const INTERFACE *Header, USHORT Size, USHORT Version)
@@ -437,7 +467,7 @@ static MTK_VCN28_STATUS_CODE Vcn28Delay(void *Context, unsigned Microseconds)
 static unsigned Vcn28Authorized(void *Context)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
-    return Owner->Pmic.Lease && Owner->Pmic.ModuleLocked && !Owner->Pmic.Uncertain;
+    return Owner->Pmic.Lease && !Owner->Pmic.Uncertain;
 }
 
 static const ULONG GpsFunctions = (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
@@ -609,6 +639,9 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         return STATUS_INVALID_DEVICE_STATE;
     }
     Owner->StartAdie = 0;
+    Owner->StartPmicFailed = Owner->StartPmicUnwound = Owner->StartPmicBusyNotRun = FALSE;
+    Owner->StartPmicStep = MtkConnPmicStepNone;
+    Owner->StartPmicStatus = Owner->StartPmicUnlockStatus = STATUS_SUCCESS;
     Owner->ProgressSet = NULL;
     Progress(Owner, MtkConnStageEmi);
     NTSTATUS Status = ReserveEmi(Owner);
@@ -628,10 +661,6 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     if (Status != STATUS_SUCCESS) {
         goto Fail;
     }
-    // The SoC lease now proves CONN is off and isolated. A refused start
-    // must not clear the EMI that a live CONN MCU could still be using.
-    RtlZeroMemory(Owner->Emi, MTK_CONN_EMI_SIZE);
-    KeMemoryBarrier();
     Progress(Owner, MtkConnStagePinLease);
     Status = Pins->Acquire(Pins->Header.Context, &Owner->PinsToken);
     if (Status != STATUS_SUCCESS || !Owner->PinsToken) {
@@ -639,6 +668,19 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     }
     Status = MtkConnPmicAcquire(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
+        Owner->StartPmicFailed = TRUE;
+        Owner->StartPmicStep = Owner->Pmic.LastAcquireStep;
+        Owner->StartPmicStatus = Owner->Pmic.LastAcquireFailure != STATUS_SUCCESS ?
+            Owner->Pmic.LastAcquireFailure : Status;
+        Owner->StartPmicUnlockStatus = Owner->Pmic.LastAcquireUnlock;
+        /* ConnPmic returns busy before accepting work; a lost accepted
+         * response becomes uncertain or times out instead. Do not infer
+         * that guarantee from the returned status or cleaned state alone. */
+        Owner->StartPmicBusyNotRun = Status == STATUS_DEVICE_BUSY &&
+            Owner->Pmic.LastAcquireFailure == STATUS_DEVICE_BUSY &&
+            Owner->StartPmicStep >= MtkConnPmicStepGetInterface &&
+            Owner->StartPmicStep <= MtkConnPmicStepAcquireRails &&
+            !Owner->Pmic.Lease && !Owner->Pmic.Uncertain;
         goto Fail;
     }
 
@@ -666,6 +708,9 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         Owner->StartAdie = Adie;
         Owner->ProgressSet = &Images[Adie == 0x6635U];
         Progress(Owner, MtkConnStagePowerOn);
+        // A successful probe returned with CONN off. Reset stock scratch
+        // before runtime power-up, with all leases still held.
+        ResetCoredumpEmi(Owner);
         Result = MtkConnBootStartPowered(&Owner->Boot, Owner->EmiBase, MTK_CONN_EMI_SIZE, Adie,
                                         &Images[Adie == 0x6635U], &Owner->Rails);
         Owner->ProgressSet = NULL;
@@ -688,6 +733,7 @@ Fail:
     // the same way; report it apart from the stage that failed.
     Progress(Owner, MtkConnStageStop);
     NTSTATUS Cleanup = MtkConnStop(Owner);
+    Owner->StartPmicUnwound = Owner->StartPmicFailed && Cleanup == STATUS_SUCCESS;
     return Cleanup == STATUS_SUCCESS ? Status : Cleanup;
 }
 

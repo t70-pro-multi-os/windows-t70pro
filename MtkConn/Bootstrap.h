@@ -49,6 +49,11 @@ typedef enum {
     MtkConnStageMcuBoot,        // release the MCU reset, wait for its idle state
     MtkConnStageCheck,          // post-start island and MCU check
     MtkConnStageStop,           // marker: stop unwinding a failed stage
+    // Preserve existing journal values. These follow a copy and its barrier.
+    MtkConnStageReadbackBluetooth,
+    MtkConnStageReadbackWifi,
+    MtkConnStageReadbackMcu,
+    MtkConnStagePrmWait,        // no hardware touched, waiting for Windows PRM
     MtkConnStageCount
 } MTK_CONN_STAGE;
 
@@ -90,6 +95,10 @@ typedef struct {
     ULONG ProgressStage;
     const MTK_CONN_ROM_SET *ProgressSet;
     ULONG StartAdie;
+    /* Saved before Stop clears the PMIC lease and its diagnostic state. */
+    BOOLEAN StartPmicFailed, StartPmicUnwound, StartPmicBusyNotRun;
+    MTK_CONN_PMIC_STEP StartPmicStep;
+    NTSTATUS StartPmicStatus, StartPmicUnlockStatus;
 } MTK_CONN_BOOTSTRAP;
 
 /*

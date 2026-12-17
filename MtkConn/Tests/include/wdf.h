@@ -28,6 +28,18 @@ typedef struct {
 typedef enum { WdfPowerDeviceD0, WdfPowerDeviceD3, WdfPowerDeviceD3Final,
                WdfPowerDevicePrepareForHibernation } WDF_POWER_DEVICE_STATE;
 typedef void *WDFWORKITEM;
+typedef void *WDFTIMER;
+typedef VOID EVT_WDF_TIMER(WDFTIMER);
+typedef struct {
+    EVT_WDF_TIMER *Callback;
+    BOOLEAN AutomaticSerialization;
+} WDF_TIMER_CONFIG;
+#define WDF_TIMER_CONFIG_INIT(Config, Func) (*(Config) = (WDF_TIMER_CONFIG){Func, TRUE})
+#define WDF_REL_TIMEOUT_IN_MS(Ms) (-((LONGLONG)(Ms) * 10000))
+BOOLEAN WdfTimerStart(WDFTIMER, LONGLONG);
+BOOLEAN WdfTimerStop(WDFTIMER, BOOLEAN);
+WDFOBJECT WdfTimerGetParentObject(WDFTIMER);
+
 typedef NTSTATUS EVT_WDF_DRIVER_DEVICE_ADD(WDFDRIVER, PWDFDEVICE_INIT);
 typedef VOID EVT_WDF_DRIVER_UNLOAD(WDFDRIVER);
 typedef NTSTATUS EVT_WDF_DEVICE_PREPARE_HARDWARE(WDFDEVICE, WDFCMRESLIST, WDFCMRESLIST);
@@ -61,6 +73,7 @@ typedef struct {
     WDFOBJECT ParentObject;
     VOID (*EvtCleanupCallback)(WDFOBJECT);
 } WDF_OBJECT_ATTRIBUTES;
+NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *, WDF_OBJECT_ATTRIBUTES *, WDFTIMER *);
 typedef struct {
     INTERFACE *Interface;
     const GUID *InterfaceType;
@@ -134,6 +147,7 @@ VOID WdfObjectReference(WDFOBJECT);
 VOID WdfObjectDereference(WDFOBJECT);
 NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE, WDF_QUERY_INTERFACE_CONFIG *);
 NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE, const GUID *, const UNICODE_STRING *);
+VOID WdfDeviceSetDeviceInterfaceStateEx(WDFDEVICE, const GUID *, const UNICODE_STRING *, BOOLEAN);
 NTSTATUS WdfDeviceWdmDispatchPreprocessedIrp(WDFDEVICE, PIRP);
 ULONG WdfCmResourceListGetCount(WDFCMRESLIST);
 PCM_PARTIAL_RESOURCE_DESCRIPTOR WdfCmResourceListGetDescriptor(WDFCMRESLIST, ULONG);

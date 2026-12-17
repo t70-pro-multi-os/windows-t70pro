@@ -5,19 +5,34 @@
 #include <ntddk.h>
 #include <prminterface.h>
 
+typedef enum {
+    MtkConnPmicStepNone,
+    MtkConnPmicStepGetInterface,
+    MtkConnPmicStepLockModule,
+    MtkConnPmicStepQueryHandler,
+    MtkConnPmicStepQueryBroker,
+    MtkConnPmicStepAcquireRails
+} MTK_CONN_PMIC_STEP;
+
 typedef struct {
     PRM_INTERFACE Interface;
     ULONGLONG Lease;
     BOOLEAN ModuleLocked;
     BOOLEAN Uncertain;
+    MTK_CONN_PMIC_STEP LastAcquireStep;
+    NTSTATUS LastAcquireFailure;
+    NTSTATUS LastAcquireUnlock;
 } MTK_CONN_PMIC;
 
 /* A passive-level board owner serializes calls and keeps this zero-initialized
  * context until Release succeeds. Stop CONN and restore its pin and rail
- * state before Release. An uncertain hardware job keeps the module pinned.
+ * state before Release. The firmware lease spans rail ownership; pin the OS
+ * module only during a complete job. Unknown completion keeps it pinned.
  * The client preserves STATUS_PRM_INTERFACE_INACCESSIBLE for PnP diagnostics. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS MtkConnPmicProbeReady(VOID);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic);
 

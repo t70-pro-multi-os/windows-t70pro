@@ -104,7 +104,8 @@ with tempfile.TemporaryDirectory(prefix='woa-ccci-ring-') as directory:
             ("LkCcciTagsTest", ["LkCcciTags.c"]),
             ("MdPowerTest", ["MdPower.c"]),
             ("CcifHifTest", ["CcifHif.c", "CcciRing.c", "CcciCcifCore.c"]),
-            ("MdBootTest", ["MdBoot.c", "CcifHif.c", "CcciRing.c", "CcciCcifCore.c"])):
+            ("MdBootTest", ["MdBoot.c", "CcifHif.c", "CcciRing.c", "CcciCcifCore.c"]),
+            ("MdmPrmStartTest", [])):
         binary = Path(directory) / name
         subprocess.run([cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DMTK_CCCI_HOST_TEST",
