@@ -298,6 +298,8 @@ MtkBatteryCoreUpdate (
   uint8_t Done, DoneConflict;
   uint8_t Anchored = 0;
   uint8_t Low;
+  uint8_t SocSeedValid;
+  uint8_t SocSeeded = 0;
   int32_t Temperature;
   int32_t Estimate;
   int32_t CurrentMa;
@@ -311,6 +313,7 @@ MtkBatteryCoreUpdate (
   }
   CurrentValid = (uint8_t)((Sample->Flags & MTK_BATTERY_SAMPLE_CURRENT_VALID) != 0U);
   TemperatureValid = (uint8_t)((Sample->Flags & MTK_BATTERY_SAMPLE_TEMPERATURE_VALID) != 0U);
+  SocSeedValid = (uint8_t)((Sample->Flags & MTK_BATTERY_SAMPLE_SOC_VALID) != 0U);
   Now = Sample->Time100ns;
   if (Sample->VoltageMv < 2500 || Sample->VoltageMv > 5000 || Now == 0 ||
       (CurrentValid && (Sample->CurrentStockUnits < -100000 ||
@@ -370,13 +373,21 @@ MtkBatteryCoreUpdate (
 
   if (!Next.Initialized) {
     Remaining = Estimate;
+    if (SocSeedValid) {
+      /* The stock driver seeds its estimate from the FG_AL SOC. */
+      Remaining = (int64_t)Sample->SocPercent * MTK_BATTERY_PROFILE_Q_MAH_TENTH / 100;
+      SocSeeded = 1;
+    }
     Anchored = 1;
   } else if (Next.ReanchorOnNextSample || Next.LastSampleTime100ns == 0 ||
              Now - Next.LastSampleTime100ns > MTK_BATTERY_MAX_SAMPLE_GAP_100NS) {
     /* Nothing was counted over the gap. Without a charger during it the
      * battery cannot have gained charge, whatever the voltage says. */
     Remaining = Estimate;
-    if (!Online && !Next.OnlineAtSuspend && !Next.LastOnline &&
+    if (SocSeedValid) {
+      Remaining = (int64_t)Sample->SocPercent * MTK_BATTERY_PROFILE_Q_MAH_TENTH / 100;
+      SocSeeded = 1;
+    } else if (!Online && !Next.OnlineAtSuspend && !Next.LastOnline &&
         Estimate > Next.RemainingMahTenth) {
       Remaining = Next.RemainingMahTenth;
     }
@@ -485,7 +496,8 @@ MtkBatteryCoreUpdate (
     (TemperatureValid ? MTK_BATTERY_STATE_TEMPERATURE_VALID : 0U) |
     (Low ? MTK_BATTERY_STATE_LOW_VOLTAGE : 0U) |
     (Anchored ? MTK_BATTERY_STATE_ANCHORED : 0U) |
-    (DoneConflict ? MTK_BATTERY_STATE_DONE_CONFLICT : 0U);
+    (DoneConflict ? MTK_BATTERY_STATE_DONE_CONFLICT : 0U) |
+    (SocSeeded ? MTK_BATTERY_STATE_SOC_SEED : 0U);
   Out.CycleCount = (uint32_t)(1U + Next.DischargedMahTenth /
                               (uint64_t)MTK_BATTERY_PROFILE_Q_MAH_TENTH);
 

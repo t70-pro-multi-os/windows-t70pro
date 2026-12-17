@@ -39,6 +39,7 @@ static ULONGLONG PmicNow(void)
 #define PMIC_AUXADC_BIF_CONTROL_ADDRESS 0x0FA8U
 #define PMIC_AUXADC_BIF_DISABLE 0x0002U
 #define PMIC_AUXADC_DIE_TEMP_TRIM 0x11CEU
+#define PMIC_FG_AL_SOC_ADDRESS 0x0D9AU
 #define PMIC_AUXADC_TEMP_REF_TRIM 0x11D0U
 #define PMIC_AUXADC_TEMP_SLOPE_TRIM 0x11D2U
 #define PMIC_OTP_ROW 0x038AU
@@ -912,7 +913,7 @@ static BOOLEAN PmicFuseRowAllowed(uint16_t Row) {
 }
 
 static BOOLEAN PmicGaugeReadAddressAllowed(uint32_t Address) {
-    return Address==0x0D0AU || Address==0x0D8AU || Address==0x1108U ||
+    return Address==0x0D0AU || Address==0x0D8AU || Address==0x0D9AU || Address==0x1108U ||
            Address==0x110AU || Address==0x10D4U || Address==0x10D6U || Address==0x10D8U ||
            Address==0x1088U || Address==0x108EU || Address==0x1090U ||
            Address==PMIC_AUXADC_BIF_VOLTAGE_ADDRESS ||
@@ -1393,6 +1394,26 @@ Release:
     }
 Exit:
     InterlockedExchange(&PmicBatteryCurrentBusy,0);
+    return Status;
+}
+
+/* The FG_AL hardware keeps the instantaneous SOC in REG 0x0D9A[15:9];
+ * the stock battery driver seeds its estimate from this register. */
+MALI_RESULT MtkSpmPmicPrmReadFuelGaugeSoc(uint8_t *Percent) {
+    uint64_t Lease=0;
+    uint16_t Value=0;
+    MALI_RESULT Status,ReleaseStatus;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Percent)return MaliInvalid;
+    Status=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
+    if(Status==MaliOk) {
+        Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_FG_AL_SOC_ADDRESS,&Value);
+        ReleaseStatus=MtkSpmPmicPrmReleaseGaugeLease(Lease);
+        if(Status==MaliOk) {
+            if(ReleaseStatus!=MaliOk)Status=ReleaseStatus;
+            else if((Value>>9)>100U)Status=MaliInvalid;
+            else *Percent=(uint8_t)(Value>>9);
+        }
+    }
     return Status;
 }
 

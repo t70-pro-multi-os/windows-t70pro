@@ -89,6 +89,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius);
 /* Stock OTP/eFuse-trimmed battery voltage in mV. Fuse state is cached only
    after verified restoration and gauge-lease release. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryVoltageMv(uint16_t *Millivolts);
+MALI_RESULT MtkSpmPmicPrmReadFuelGaugeSoc(uint8_t *Percent);
 /* Collects calibrated voltage, signed deci-Celsius and stock current units
    under one gauge lease. Current units are not ACPI mA. Snapshot commits only
    on success. The optional TemperatureInvalid output identifies MaliInvalid

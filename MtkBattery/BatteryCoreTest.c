@@ -435,6 +435,26 @@ main (
     CHECK(Low == 0 && High == 0);
   }
 
+  {
+    MTK_BATTERY_SAMPLE Input = Sample(3900, 0, SECOND, MtkBatteryChargerUnknown);
+    Input.Flags |= MTK_BATTERY_SAMPLE_SOC_VALID;
+    Input.SocPercent = 63;
+    MtkBatteryCoreInitialize(&Core);
+    CHECK(Run(&Core, Input, &State));
+    CHECK((State.Flags & MTK_BATTERY_STATE_SOC_SEED) != 0U);
+    CHECK(State.RemainingMahTenth ==
+          (int32_t)((int64_t)63 * MTK_BATTERY_PROFILE_Q_MAH_TENTH / 100));
+    CHECK(State.StateOfCharge10000 ==
+          (int32_t)((int64_t)State.RemainingMahTenth * 10000 /
+                    MTK_BATTERY_PROFILE_Q_MAH_TENTH));
+
+    MtkBatteryCoreInitialize(&Core);
+    Input.Flags &= ~MTK_BATTERY_SAMPLE_SOC_VALID;
+    CHECK(Run(&Core, Input, &State));
+    CHECK((State.Flags & MTK_BATTERY_STATE_SOC_SEED) == 0U);
+
+  }
+
   printf("MtkBatteryCoreTest passed, checks=%u\n", Checks);
   return 0;
 }

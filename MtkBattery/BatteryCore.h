@@ -45,6 +45,7 @@ typedef enum {
 
 #define MTK_BATTERY_SAMPLE_CURRENT_VALID     0x01U
 #define MTK_BATTERY_SAMPLE_TEMPERATURE_VALID 0x02U
+#define MTK_BATTERY_SAMPLE_SOC_VALID         0x04U
 
 typedef struct {
   uint16_t VoltageMv;
@@ -55,6 +56,7 @@ typedef struct {
   uint64_t Time100ns;
   MTK_BATTERY_AC_STATE AcState;
   MTK_BATTERY_CHARGER_STATE ChargerState;
+  uint8_t SocPercent;           /* FG_AL REG 0x0D9A[15:9], with SOC_VALID */
   uint32_t Flags;               /* MTK_BATTERY_SAMPLE_* */
 } MTK_BATTERY_SAMPLE;
 
@@ -64,6 +66,7 @@ typedef struct {
 #define MTK_BATTERY_STATE_LOW_VOLTAGE         0x04U
 #define MTK_BATTERY_STATE_ANCHORED            0x08U
 #define MTK_BATTERY_STATE_DONE_CONFLICT       0x10U
+#define MTK_BATTERY_STATE_SOC_SEED            0x20U
 
 typedef struct {
   int32_t FullMahTenth;

@@ -507,6 +507,7 @@ BatterySample (
   uint8_t TemperatureInvalid = 0;
   uint16_t VoltageMv = 0;
   int32_t Value = 0;
+  uint8_t SocPercent = 0;
 
   RtlZeroMemory(Sample, sizeof(*Sample));
   Sample->Time100ns = Now;
@@ -520,6 +521,10 @@ BatterySample (
     Sample->CurrentStockUnits = Pmic.BatteryCurrentStockUnits;
     Sample->TemperatureDeciC = Pmic.BatteryTemperatureDeciC;
     Sample->Flags = MTK_BATTERY_SAMPLE_CURRENT_VALID | MTK_BATTERY_SAMPLE_TEMPERATURE_VALID;
+    if (MtkSpmPmicPrmReadFuelGaugeSoc(&SocPercent) == MaliOk) {
+        Sample->SocPercent = SocPercent;
+        Sample->Flags |= MTK_BATTERY_SAMPLE_SOC_VALID;
+    }
     return MaliOk;
   }
   if (Snapshot == MaliOffline || Snapshot == MaliBusy ||
@@ -553,6 +558,10 @@ BatterySample (
       Sample->CurrentStockUnits = Value;
       Sample->Flags |= MTK_BATTERY_SAMPLE_CURRENT_VALID;
     }
+  }
+  if (MtkSpmPmicPrmReadFuelGaugeSoc(&SocPercent) == MaliOk) {
+    Sample->SocPercent = SocPercent;
+    Sample->Flags |= MTK_BATTERY_SAMPLE_SOC_VALID;
   }
   if (Diagnose) {
     Device->Diag.DegradedSamples++;
