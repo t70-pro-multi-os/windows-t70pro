@@ -24,6 +24,7 @@ static LONGLONG PhysicalBase;
 static unsigned Maps, Unmaps, Allocs, Frees, MapFailure, FailAllocation;
 static unsigned WlanAdie;
 static BOOLEAN CorruptWlan;
+static BOOLEAN CorruptFirstRomReadback;
 static unsigned PinLease, PowerLease, PowerRefs, PinRefs, PmicActive;
 static unsigned FailPins, FailPmic, FailUnlock, FailPowerRelease, RaisedIrql;
 static BOOLEAN FailPowerAcquire;
@@ -187,6 +188,10 @@ VOID READ_REGISTER_BUFFER_ULONG(volatile ULONG *Address, PULONG Buffer, ULONG Co
           Offset <= MTK_CONN_EMI_SIZE && Bytes <= MTK_CONN_EMI_SIZE - Offset &&
           BootOn(&Board) && BootReset(&Board) && Board.Writes == Board.Fences);
     memcpy(Buffer, (const void *)Address, Bytes);
+    if (CorruptFirstRomReadback && Board.Copies == 1) {
+        Buffer[0] ^= 1U;
+        CorruptFirstRomReadback = FALSE;
+    }
 }
 
 VOID RtlCopyMemory(PVOID To, const void *From, SIZE_T Bytes)
@@ -1087,6 +1092,28 @@ static void TestBtifClock(const MTK_CONN_ROM_SET Images[2])
     CHECK(BtifGate == MTK_CONN_BTIF_GATE_MASK && !Device.BtifRestore && BtifRestoreCalls == 4);
 }
 
+static void TestRomReadbackFailure(const MTK_CONN_ROM_SET Images[2])
+{
+    for (unsigned Variant = 0; Variant < 2; ++Variant) {
+        const unsigned Chip = Variant ? 0x6635U : 0x6631U;
+        Fresh(Chip);
+        Prepare();
+        TrackProgress();
+        CorruptFirstRomReadback = TRUE;
+        CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_IO_DEVICE_ERROR);
+        CHECK(!CorruptFirstRomReadback && Board.Copies == 1 && Board.Starts == 0);
+        CHECK(ReportCount >= 2 &&
+              Reports[ReportCount - 2].Stage == MtkConnStageReadbackBluetooth &&
+              Reports[ReportCount - 1].Stage == MtkConnStageStop);
+        CHECK(!Device.Adie && !Grant && !BootOn(&Board) && !PowerLease && !PinLease && !PmicActive);
+        CHECK(MtkConnCheck(&Device) == STATUS_DEVICE_NOT_READY);
+        Device.Progress = NULL;
+        Device.ProgressContext = NULL;
+        Closed();
+    }
+    puts("Both A-dies: first-ROM readback corruption was rejected with MCU held and leases released");
+}
+
 int main(int Argc, char **Argv)
 {
     CHECK(Argc == 2);
@@ -1099,6 +1126,7 @@ int main(int Argc, char **Argv)
     CHECK(RomIo.OpenFiles == 6 && RomIo.ClosedFiles == 6 && RomIo.ClosedDirectories == 1 && RomIo.Pools == 6);
     CHECK(MtkConnLoadFirmware(&TestDriver, &Firmware) == STATUS_INVALID_DEVICE_STATE);
     MTK_CONN_ROM_SET *Set = Firmware.Images;
+    TestRomReadbackFailure(Set);
     TestRadioHardware(Set);
     for (unsigned Variant = 0; Variant < 2; ++Variant) {
         unsigned Chip = Variant == 0 ? 0x6631U : 0x6635U;

@@ -106,6 +106,7 @@ def main():
                         default=ROOT.parent / "analysis/stock-binaries/vendor_a_firmware")
     parser.add_argument("--wlan-firmware-dir", type=Path, help="directory with both stock WLAN RAM images (defaults to --stock-firmware)")
     parser.add_argument("--output-dir", type=Path, help="new directory for the unsigned driver and stock ROM files")
+    parser.add_argument("--link-map", type=Path, help="save the production linker map for machine-code tests")
     args = parser.parse_args()
     version_flag = "MTK_CONN_ATTEMPT_VERSION=" + attempt_version()
     if args.output_dir and args.output_dir.exists():
@@ -199,6 +200,9 @@ def main():
             KM / "ntoskrnl.lib", KM / "hal.lib", KM / "cng.lib", KM / "libcntpr.lib",
             KM / "bufferoverflowfastfailk.lib")
         imports, bind = verify_driver(image, link_map)
+        if args.link_map:
+            with args.link_map.open("xb") as destination:
+                destination.write(link_map.read_bytes())
         if args.output_dir:
             report = {
                 "hardware_id": r"ACPI\HANA6796",
