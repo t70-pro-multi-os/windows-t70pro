@@ -128,6 +128,27 @@ DriverVer=12/16/2026,9.0.0.0
             self.make()
         self.assertFalse(self.out.exists())
 
+    def test_update_rechecks_charger_owner_in_setup_image(self):
+        self.make()
+        original = self.firmware
+        def firmware(path, **kwargs):
+            data, tables, ids = original(path, **kwargs)
+            if path.name == "boot_b.img":
+                ids = (ids - {"HANA67AE"}) | {"HANA679B"}
+            return data, tables, ids
+        output = self.base / "mismatched-update"
+        with patch.dict(update["KIT"], {"paired_firmware": firmware}):
+            with self.assertRaisesRegex(SystemExit, "charger ownership differs"):
+                update["build"](self.out, output)
+        self.assertFalse(output.exists())
+
+    def test_equal_host_versions_do_not_excuse_different_binaries(self):
+        other = self.source / "MtkUsbUrsHost/MtkUsb.sys"
+        other.write_bytes(other.read_bytes() + b"different build")
+        with self.assertRaisesRegex(SystemExit, "same MtkUsb.sys"):
+            self.make()
+        self.assertFalse(self.out.exists())
+
     def test_both_profiles_in_one_install_kit(self):
         self.make()
         target = self.out / "payload"

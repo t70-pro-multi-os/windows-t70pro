@@ -88,6 +88,7 @@ def build(kit, output):
     boot, tables, ids = KIT['paired_firmware'](kit/'boot_b.img', features=features, installed_hashes=installed)
     if pair['boot_b_sha256'] != hashlib.sha256(boot).hexdigest() or pair['acpi_tables'] not in (tables, installed):
         raise ValueError('boot image or ACPI tables differ from the release report')
+    setup_ids = ids
     runtime = kit/'windows-boot_b.img'
     runtime_sha = pair.get('windows_boot_b_sha256')
     if runtime.exists() != (runtime_sha is not None):
@@ -99,6 +100,9 @@ def build(kit, output):
                 or pair.get('windows_acpi_tables') not in (tables, installed)
                 or 'usb_urs' not in features):
             raise ValueError('full-Windows boot image or ACPI tables differ from the release report')
+    power_contract = KIT['usb_power_firmware_pair'](setup_ids, ids)
+    if pair.get('usb_power_acpi_contract', power_contract) != power_contract:
+        raise ValueError('USB power ACPI contract differs from the release report')
     payload = kit/'payload'
     packages, versions = package_inventory(payload)
     report = KIT['paired_driver_report'](payload/'Drivers', packages, ids, features=features)
