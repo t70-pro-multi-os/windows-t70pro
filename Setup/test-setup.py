@@ -554,6 +554,16 @@ with tempfile.TemporaryDirectory() as tmp:
     capture_inf.write_text(capture_inf.read_text(encoding='utf-16') + r'%Aux%=Aux,ACPI\HANA67B1' + '\n',
                            encoding='utf-16')
     old_camera = pair_camera(old_camera_ids, old_features)
+    # Use the exact CAM2-era package floor, not just matching HIDs.
+    for inf, name, minimum, stale in (
+        (hub_inf, 'MtkCameraHub', '0.1.3.1', '0.1.3.0'),
+        (capture_inf, 'MtkCamera', '0.1.0.2', '0.1.0.1'),
+        (i2c_inf, 'MtkI2c', '0.1.4.4', '0.1.4.3'),
+    ):
+        valid = inf.read_text(encoding='utf-16').replace('00.2.03.0', minimum)
+        inf.write_text(valid.replace(minimum, stale), encoding='utf-16')
+        reject_camera(new_camera_ids, new_features, f'requires {name} {minimum}')
+        inf.write_text(valid, encoding='utf-16')
     new_camera = pair_camera(new_camera_ids, new_features)
     assert old_camera['driver_bindings']['MtkCameraHub'] == ['HANA67AB']
     assert old_camera['driver_bindings']['MtkCamera'] == ['HANA67A9', 'HANA67AA']

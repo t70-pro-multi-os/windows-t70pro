@@ -596,7 +596,9 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         ('rear_focus', camera_hub_id, 'MtkCameraHub', (0, 1, 1, 2), 'MtkCameraHub.sys'),
         ('rear_focus', 'HANA67A9', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
         ('rear_focus', 'HANA67AA', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
-        ('rear_aux', 'HANA67B1', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
+        ('rear_aux', 'HANA67AF', 'MtkCameraHub', (0, 1, 3, 1), 'MtkCameraHub.sys'),
+        ('rear_aux', 'HANA67B1', 'MtkCamera', (0, 1, 0, 2), 'MtkCamera.sys'),
+        ('rear_aux', 'HANA6789', 'MtkI2c', (0, 1, 4, 4), 'MtkI2c.sys'),
         ('radio_temperature', 'HANA6795', 'MtkBtif', (1, 0, 9, 0), 'MtkBtif.sys'),
         ('radio_temperature', 'HANA679C', 'MtkThermal', (0, 1, 5, 0), 'MtkThermal.sys'),
     ):
