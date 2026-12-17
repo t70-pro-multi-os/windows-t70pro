@@ -275,19 +275,6 @@ static NTSTATUS ConnAttemptBegin(PDEVICE_OBJECT Pdo, ULONG *Previous)
     return NT_SUCCESS(Status) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
-static BOOLEAN ConnAttemptStamp(PDEVICE_OBJECT Pdo)
-{
-    UNICODE_STRING Name;
-    HANDLE Key;
-    ULONG Version = MTK_CONN_ATTEMPT_VERSION;
-    if (!NT_SUCCESS(ConnRecordKey(Pdo, KEY_SET_VALUE, &Key))) return FALSE;
-    RtlInitUnicodeString(&Name, ConnAttemptVersionName);
-    NTSTATUS Status = ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Version, sizeof(Version));
-    if (NT_SUCCESS(Status)) Status = ZwFlushKey(Key);
-    ZwClose(Key);
-    return NT_SUCCESS(Status);
-}
-
 static BOOLEAN ConnAttemptStage(PDEVICE_OBJECT Pdo, ULONG Stage)
 {
     UNICODE_STRING Name;
@@ -372,21 +359,58 @@ static VOID ConnProgress(PVOID Device, ULONG Stage)
     ConnMark((WDFDEVICE)Device, Stage);
 }
 
-static BOOLEAN ConnAttemptOpen(WDFDEVICE Device, ULONG Stage, BOOLEAN VersionFlushed)
+/* Stage 2 detail codes leave resource counts and GSIVs unambiguous. */
+enum {
+    ConnGuardOpen = 0x10001,
+    ConnGuardVersion,
+    ConnGuardMarker,
+    ConnGuardFlush
+};
+
+static NTSTATUS ConnAttemptArm(WDFDEVICE Device, ULONG Stage, BOOLEAN VersionFlushed, ULONG *Detail)
 {
     CONN_DEVICE *Context = ConnDevice(Device);
     PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
     Context->Attempt = FALSE;
     Context->AttemptVersioned = FALSE;
-    // The first marker must be durable before any hardware access. A failed
-    // subsequent progress update still leaves the earlier guard in place.
-    ULONG Marker = Stage == MtkConnStageStop ? Stage | (Context->Stage << 16) : Stage;
-    if ((!VersionFlushed && !ConnAttemptStamp(Pdo)) || !ConnAttemptStage(Pdo, Marker)) {
-        return FALSE;
+    ULONG Marker = 0x100U | (Stage == MtkConnStageStop ? Stage | (Context->Stage << 16) : Stage);
+    *Detail = ConnGuardOpen;
+    HANDLE Key;
+    NTSTATUS Status = ConnRecordKey(Pdo, KEY_SET_VALUE, &Key);
+    if (Status != STATUS_SUCCESS) return Status;
+
+    UNICODE_STRING Name;
+    if (!VersionFlushed) {
+        *Detail = ConnGuardVersion;
+        ULONG Version = MTK_CONN_ATTEMPT_VERSION;
+        RtlInitUnicodeString(&Name, ConnAttemptVersionName);
+        Status = ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Version, sizeof(Version));
     }
+    if (Status == STATUS_SUCCESS) {
+        *Detail = ConnGuardMarker;
+        RtlInitUnicodeString(&Name, ConnAttemptName);
+        Status = ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Marker, sizeof(Marker));
+    }
+    if (Status == STATUS_SUCCESS) {
+        /* Both writes use one handle and one synchronous hive flush. No
+           hardware access until the pair is durable. Prior-version rearm
+           still flushes its previous marker before it reaches this point. */
+        *Detail = ConnGuardFlush;
+        Status = ZwFlushKey(Key);
+    }
+    ZwClose(Key);
+    if (Status != STATUS_SUCCESS) return Status;
+
+    *Detail = 0;
     Context->Attempt = Context->AttemptVersioned = TRUE;
     if (Stage != MtkConnStageStop) Context->Stage = Stage;
-    return TRUE;
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN ConnAttemptOpen(WDFDEVICE Device, ULONG Stage, BOOLEAN VersionFlushed)
+{
+    ULONG Detail;
+    return ConnAttemptArm(Device, Stage, VersionFlushed, &Detail) == STATUS_SUCCESS;
 }
 
 /* Record how the attempt ended and delete its marker. A failure records the
@@ -1547,9 +1571,11 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
         ConnRecordStart(Pdo, MtkConnStageInterrupted, Status, Previous);
         return Status;
     }
-    if (!ConnAttemptOpen(Device, MtkConnStageResources, Previous != 0)) {
-        ConnRecordStart(Pdo, MtkConnStageResources, STATUS_DEVICE_NOT_READY, 0);
-        return STATUS_DEVICE_NOT_READY;
+    ULONG GuardDetail;
+    Status = ConnAttemptArm(Device, MtkConnStageResources, Previous != 0, &GuardDetail);
+    if (Status != STATUS_SUCCESS) {
+        ConnRecordStart(Pdo, MtkConnStageResources, Status, GuardDetail);
+        return Status < 0 ? Status : STATUS_DEVICE_NOT_READY;
     }
     WdfWaitLockAcquire(Driver->Lock, NULL);
     if (Driver->Owner) {

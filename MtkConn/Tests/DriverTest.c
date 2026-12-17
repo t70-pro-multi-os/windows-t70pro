@@ -100,7 +100,7 @@ typedef struct {
 static KEY_STATE Keys[2];
 static unsigned KeyOpens, KeyCloses;
 static BOOLEAN ExpectRecoveryArm, RecoveryMarkerPending, RecoveryArmFlushed;
-static BOOLEAN KeyFail, SetFail, FlushFail;
+static BOOLEAN KeyFail, SetFail, FlushFail, SetMarkerFail;
 /* Simulated reset: the durable key state when the marker first reaches CrashAt. */
 static ULONG CrashAt;
 static BOOLEAN Crashed;
@@ -827,6 +827,7 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
         return STATUS_SUCCESS;
     }
     if (NameIs(Name, L"MtkConnAttempt")) {
+        if (SetMarkerFail) return STATUS_INSUFFICIENT_RESOURCES;
         if (ExpectRecoveryArm && Key->Present && Key->Version == MTK_CONN_ATTEMPT_VERSION &&
             *(const ULONG *)Data == Key->Marker) RecoveryMarkerPending = TRUE;
         Key->Present = TRUE;
@@ -1624,12 +1625,12 @@ static void TestStartAttempt(void)
     SeenCount = 0;
     assert(Prepare() == STATUS_SUCCESS);
     NoMarker();
-    assert(Keys[0].Flushes == Flushes + 4 + 1 + 1);
+    assert(Keys[0].Flushes == Flushes + 4 + 1);
     assert(Enter() == STATUS_SUCCESS);
     Track = FALSE;
     NoMarker();
     assert(SeenCount == RTL_NUMBER_OF(FullStart) && !memcmp(Seen, FullStart, sizeof(FullStart)));
-    assert(Keys[0].Flushes == Flushes + 4 + 1 + 1 + 3 + 10 + 1 + 1);
+    assert(Keys[0].Flushes == Flushes + 4 + 1 + 3 + 10 + 1);
     Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
     // Leaving D0 after a completed start writes nothing.
     unsigned Writes = Keys[0].Writes;
@@ -1821,11 +1822,20 @@ static void TestStartAttempt(void)
     assert(Prepare() == STATUS_DEVICE_NOT_READY && !DeviceState[0].OwnsHardware);
     KeyFail = FALSE;
     SetFail = TRUE;
-    assert(Prepare() == STATUS_DEVICE_NOT_READY && !DeviceState[0].OwnsHardware);
+    assert(Prepare() == STATUS_INSUFFICIENT_RESOURCES && !DeviceState[0].OwnsHardware);
     SetFail = FALSE;
+    SetMarkerFail = TRUE;
+    assert(Prepare() == STATUS_INSUFFICIENT_RESOURCES && !DeviceState[0].OwnsHardware);
+    Recorded(MtkConnStageResources, STATUS_INSUFFICIENT_RESOURCES, ConnGuardMarker);
+    assert(!Keys[0].DurablePresent);
+    SetMarkerFail = FALSE;
     FlushFail = TRUE;
-    assert(Prepare() == STATUS_DEVICE_NOT_READY && !DeviceState[0].OwnsHardware);
+    assert(Prepare() == STATUS_INSUFFICIENT_RESOURCES && !DeviceState[0].OwnsHardware);
+    Recorded(MtkConnStageResources, STATUS_INSUFFICIENT_RESOURCES, ConnGuardFlush);
+    assert(!Keys[0].DurablePresent);
     FlushFail = FALSE;
+    // No hardware was touched. A real power cycle drops unflushed values.
+    Keys[0].Present = Keys[0].DurablePresent;
     assert(InfraMaps == GuardMaps && Starts == HardwareStarts);
     assert(Prepare() == STATUS_SUCCESS);
     SetFail = TRUE;
