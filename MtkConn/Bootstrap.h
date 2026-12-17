@@ -49,6 +49,10 @@ typedef enum {
     MtkConnStageMcuBoot,        // release the MCU reset, wait for its idle state
     MtkConnStageCheck,          // post-start island and MCU check
     MtkConnStageStop,           // marker: stop unwinding a failed stage
+    // Preserve existing journal values. These follow a copy and its barrier.
+    MtkConnStageReadbackBluetooth,
+    MtkConnStageReadbackWifi,
+    MtkConnStageReadbackMcu,
     MtkConnStageCount
 } MTK_CONN_STAGE;
 

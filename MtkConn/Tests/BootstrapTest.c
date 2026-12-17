@@ -789,15 +789,17 @@ static void CheckProgress(ULONG Last, unsigned Probes, BOOLEAN Failed)
 {
     Device.Progress = NULL;
     Device.ProgressContext = NULL;
-    CHECK(ReportCount == Last - MtkConnStageEmi + 1 + (Failed ? 1U : 0U) && !Device.ProgressSet);
+    unsigned Extra = Last >= MtkConnStageMcuBoot ? MtkConnRomPartCount : 0;
+    CHECK(ReportCount == Last - MtkConnStageEmi + 1 + Extra + (Failed ? 1U : 0U) && !Device.ProgressSet);
     if (Failed) {
         const PROGRESS *R = &Reports[--ReportCount];
         CHECK(R->Stage == MtkConnStageStop && Device.ProgressStage == MtkConnStageStop);
         CHECK(R->Emi && (Last < MtkConnStagePinLease || R->Power));
     }
-    for (unsigned Index = 0; Index < ReportCount; ++Index) {
+    ULONG Expected = MtkConnStageEmi;
+    for (unsigned Index = 0; Index < ReportCount; ++Index, ++Expected) {
         const PROGRESS *R = &Reports[Index];
-        CHECK(R->Stage == MtkConnStageEmi + Index);
+        CHECK(R->Stage == Expected);
         switch (R->Stage) {
         case MtkConnStageEmi:
             CHECK(!R->Emi && !R->Power && !R->Pins);
@@ -818,6 +820,10 @@ static void CheckProgress(ULONG Last, unsigned Probes, BOOLEAN Failed)
         case MtkConnStageRomWifi:
         case MtkConnStageRomMcu:
             CHECK(R->On && R->Held && R->Copies == R->Stage - MtkConnStageRomBluetooth && !R->Starts);
+            CHECK(Index + 1 < ReportCount);
+            const PROGRESS *Readback = &Reports[++Index];
+            CHECK(Readback->Stage == MtkConnStageReadbackBluetooth + R->Stage - MtkConnStageRomBluetooth);
+            CHECK(Readback->On && Readback->Held && Readback->Copies == R->Copies + 1 && !Readback->Starts);
             break;
         case MtkConnStageMcuBoot:
             CHECK(R->On && R->Held && R->Copies == 3 && !R->Starts);

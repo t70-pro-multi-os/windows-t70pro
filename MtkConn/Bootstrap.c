@@ -28,6 +28,8 @@ static NTSTATUS ExactSuccess(NTSTATUS Status);
 _Static_assert(MtkConnStageRomWifi == MtkConnStageRomBluetooth + MtkConnRomWifi &&
                MtkConnStageRomMcu == MtkConnStageRomBluetooth + MtkConnRomMcu &&
                MtkConnStageMcuBoot == MtkConnStageRomMcu + 1 &&
+               MtkConnStageReadbackWifi == MtkConnStageReadbackBluetooth + MtkConnRomWifi &&
+               MtkConnStageReadbackMcu == MtkConnStageReadbackBluetooth + MtkConnRomMcu &&
                MtkConnStageCount <= 0x100,
                "ROM stages follow the ROM part order and fit the attempt marker");
 
@@ -52,7 +54,7 @@ static VOID RomProgress(MTK_CONN_BOOTSTRAP *Owner, const unsigned char *Data)
         SIZE_T Start = (SIZE_T)Set->Image[Part].Data;
         if (At >= Start && At - Start < Set->Image[Part].Bytes) {
             ULONG Stage = MtkConnStageRomBluetooth + Part;
-            if (Stage > Owner->ProgressStage) {
+            if (Stage != Owner->ProgressStage) {
                 Progress(Owner, Stage);
             }
             return;
@@ -266,7 +268,7 @@ static int WriteRegister(void *Context, MTK_CONN_ROM_REGION Region, unsigned Off
         }
         // A start releases the MCU reset once, with the island on, after the
         // MCU RAM is loaded and the MCU configured. Report it before the write.
-        if (!(Value & CONN_RESET_FIELD) && Owner->ProgressStage == MtkConnStageRomMcu &&
+        if (!(Value & CONN_RESET_FIELD) && Owner->ProgressStage == MtkConnStageReadbackMcu &&
             Owner->Boot.Power.State == MtkConnOn) {
             Progress(Owner, MtkConnStageMcuBoot);
         }
@@ -379,6 +381,11 @@ static int ReadEmi(void *Context, unsigned long long Address, unsigned char *Dat
     PUCHAR Source = EmiRange(Context, Address, Size);
     if (!Source) {
         return STATUS_INVALID_PARAMETER;
+    }
+    MTK_CONN_BOOTSTRAP *Owner = Context;
+    ULONG Stage = Owner->ProgressStage;
+    if (Owner->ProgressSet && Stage >= MtkConnStageRomBluetooth && Stage <= MtkConnStageRomMcu) {
+        Progress(Owner, MtkConnStageReadbackBluetooth + Stage - MtkConnStageRomBluetooth);
     }
     RtlCopyMemory(Data, Source, Size);
     return STATUS_SUCCESS;
