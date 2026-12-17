@@ -79,8 +79,7 @@ static const GUID Handler=MTK_CAPTURE_PMIC_GUID;
 static MTK_PMIC_BROKER_IO_STATUS WacsRead(void *C,uint32_t Offset,uint32_t *Value){
   CHECK(C==&Broker);
   switch(Offset){
-  case 0:*Value=1;break;
-  case 0x8A8:if(FailStatusRead){--FailStatusRead;return MtkPmicBrokerIoFailed;}*Value=Channel<<1;break;
+  case 0x8A8:if(FailStatusRead){--FailStatusRead;return MtkPmicBrokerIoFailed;}*Value=0x8000U | (Channel<<1);break;
   case 0x894:*Value=Response;break;
   default:CHECK(0);return MtkPmicBrokerIoFailed;
   }

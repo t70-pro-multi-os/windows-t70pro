@@ -99,8 +99,7 @@ static BOOLEAN TestGuidMatch(LPGUID Guid) {
 static MTK_PMIC_BROKER_IO_STATUS TestPmicRead32(void *Context,uint32_t Offset,uint32_t *Value) {
     CHECK(Context==PmicRegisters && Value);
     if(!Value)return MtkPmicBrokerIoFailed;
-    if(Offset==0) {*Value=1;return MtkPmicBrokerIoOk;}
-    if(Offset==0x8a8) {*Value=Fsm<<1;return MtkPmicBrokerIoOk;}
+    if(Offset==0x8a8) {*Value=0x8000U | (Fsm<<1);return MtkPmicBrokerIoOk;}
     if(Offset==0x894) {*Value=Response;return MtkPmicBrokerIoOk;}
     return MtkPmicBrokerIoFailed;
 }

@@ -55,8 +55,7 @@ static MTK_PMIC_BROKER_IO_STATUS ModelRead(void *Context, uint32_t Offset, uint3
 {
     CHECK(Context == &Broker);
     switch (Offset) {
-    case 0: *Value = 1; break;
-    case 0x8A8: *Value = Channel << 1; break;
+    case 0x8A8: *Value = 0x8000U | (Channel << 1); break;
     case 0x894: *Value = Response; break;
     default: CHECK(FALSE); return MtkPmicBrokerIoFailed;
     }
