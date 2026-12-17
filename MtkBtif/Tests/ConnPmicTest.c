@@ -27,7 +27,7 @@ static MTK_CONN_RAILS Rails;
 static MTK_CONN_PMIC Pmic;
 static unsigned Registers[0x8000], Pins[0x400 / 4];
 static unsigned Channel, Data, Response, Writes, Reads, Invocations, Locks, Unlocks;
-static unsigned BusyCalls, IgnoreWrite, LoseOperation, FailUnlock;
+static unsigned BusyCalls, IgnoreWrite, LoseOperation, FailUnlock, OwnedSteps, ForeignOnBegin;
 static BOOLEAN Legacy, LoseWrite;
 static ULONGLONG Time;
 /* PRM answers that did not run, RefuseStatus (the PRM interface closed, or
@@ -55,6 +55,7 @@ static MTK_PMIC_BROKER_IO_STATUS ModelRead(void *Context, uint32_t Offset, uint3
 {
     CHECK(Context == &Broker);
     switch (Offset) {
+    case 0: *Value = 1U; break;
     case 0x8A8: *Value = 0x8000U | (Channel << 1); break;
     case 0x894: *Value = Response; break;
     default: CHECK(FALSE); return MtkPmicBrokerIoFailed;
@@ -153,9 +154,44 @@ static NTSTATUS ModelInvoke(LPGUID Guid, PVOID Buffer, ULONG Reserved, PULONG64 
     } else if (BusyCalls && Request->Operation == MtkPmicBrokerBeginConnWrite) {
         --BusyCalls;
         Request->Result = MtkPmicBrokerResultBusy;
-    } else if (MtkPmicBrokerHandle(&Broker, &Io, 0, Request) == MtkPmicBrokerResultBusy) {
-        *Request = Input;
-        Request->Result = MtkPmicBrokerResultBusy;
+    } else {
+        int OtherOwned = Request->Operation == MtkPmicBrokerStep && OwnedSteps != 0;
+        if (OtherOwned) --OwnedSteps;
+        /* Feed the real broker response to the Windows adapter unmodified. */
+        if (ForeignOnBegin && Request->Operation == MtkPmicBrokerBeginConnRead) {
+            --ForeignOnBegin;
+            MTK_PMIC_BROKER_REQUEST Foreign = {0};
+            Foreign.Size = sizeof(Foreign);
+            Foreign.Version = MTK_PMIC_BROKER_VERSION;
+            Foreign.Operation = MtkPmicBrokerBeginRead;
+            Foreign.Address = 0x1520U;
+            CHECK(MtkPmicBrokerHandle(&Broker, &Io, 0, &Foreign) == MtkPmicBrokerResultInProgress);
+            const uint64_t Job = Foreign.Generation;
+            const unsigned CommandsBefore = Reads + Writes;
+            CHECK(MtkPmicBrokerHandle(&Broker, &Io, 0, Request) == MtkPmicBrokerResultBusy);
+            CHECK(Reads + Writes == CommandsBefore && Broker.Generation == Job &&
+                  Broker.State == MtkPmicBrokerStatePending && Broker.Address == 0x1520U);
+            /* Complete the other owner before delivering the original Busy
+               reply. The Windows adapter, not the fixture, retries CONN. */
+            for (unsigned Index = 0; Index < 8 && Broker.State == MtkPmicBrokerStatePending; ++Index) {
+                Foreign = (MTK_PMIC_BROKER_REQUEST){0};
+                Foreign.Size = sizeof(Foreign);
+                Foreign.Version = MTK_PMIC_BROKER_VERSION;
+                Foreign.Operation = MtkPmicBrokerStep;
+                Foreign.Generation = Job;
+                (void)MtkPmicBrokerHandle(&Broker, &Io, 0, &Foreign);
+            }
+            CHECK(Broker.State == MtkPmicBrokerStateDone && Reads + Writes == CommandsBefore + 1 &&
+                  Foreign.Value == Registers[0x1520]);
+            Foreign = (MTK_PMIC_BROKER_REQUEST){0};
+            Foreign.Size = sizeof(Foreign);
+            Foreign.Version = MTK_PMIC_BROKER_VERSION;
+            Foreign.Operation = MtkPmicBrokerAck;
+            Foreign.Generation = Job;
+            CHECK(MtkPmicBrokerHandle(&Broker, &Io, 0, &Foreign) == MtkPmicBrokerResultSuccess);
+        } else {
+            (void)MtkPmicBrokerHandle(&Broker, &Io, OtherOwned, Request);
+        }
     }
     if ((LoseOperation && LoseOperation == Input.Operation) || (LoseWrite && Writes != Before)) {
         LoseOperation = 0;
@@ -240,7 +276,7 @@ static VOID Reset(VOID)
     RtlZeroMemory(Registers, sizeof(Registers));
     RtlZeroMemory(Pins, sizeof(Pins));
     Channel = Data = Response = Writes = Reads = Invocations = Locks = Unlocks = 0;
-    BusyCalls = IgnoreWrite = LoseOperation = FailUnlock = 0;
+    BusyCalls = IgnoreWrite = LoseOperation = FailUnlock = OwnedSteps = ForeignOnBegin = 0;
     Legacy = LoseWrite = FALSE;
     Time = 0;
     RefuseGet = RefuseLock = RefuseQuery = RefuseUnlock = RefuseInvoke = Refusals = Pauses = 0;
@@ -268,8 +304,9 @@ static VOID TestRails(unsigned Adie)
                                 WaitUs, Authorized};
     CHECK(MtkConnRailsInit(&Rails, &Io) == MtkConnPowerOk);
     BusyCalls = 3;
+    OwnedSteps = 2;
     CHECK(MtkConnRailsAcquireRuntime(&Rails, Adie, &Rails) == MtkConnPowerOk);
-    CHECK(!BusyCalls && Reads && Writes && Broker.ConnDirty);
+    CHECK(!BusyCalls && !OwnedSteps && Reads && Writes && Broker.ConnDirty && !Pmic.Uncertain);
     CHECK(MtkConnRailsCheckRuntime(&Rails, &Rails) == MtkConnPowerOk);
     CHECK(Registers[0x1C58] == 0x101 && Registers[0x1E8C] == 0xBC50);
     if (Adie == 0x6631) {
@@ -365,7 +402,10 @@ static VOID TestPrmNotRun(VOID)
     CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Value) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
           Value == 0 && Pmic.Lease && !Pmic.Uncertain);
     Registers[0x1C66] = 0x77;
-    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x77);
+    Registers[0x1520] = 0x1234;
+    ForeignOnBegin = 1;
+    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x77 &&
+          !ForeignOnBegin && !Pmic.Uncertain && !Pmic.ModuleLocked);
     /* Release not run: not ready, the lease kept; then released. */
     RefuseOperation = MtkPmicBrokerReleaseConnRails;
     RefuseInvoke = 1;
