@@ -8,6 +8,8 @@ here=Path(__file__).resolve().parent
 inf=(here/'MtkCpu.inf').read_text()
 driver=(here/'Driver.c').read_text()
 service=inf.split('[Service]',1)[1].split('[',1)[0]
+shutdown=driver.partition('VOID CpuIdleShutdown(WDFDEVICE Device) {')[2].partition('\n}')[0]
+started=driver.partition('case PEP_DPM_DEVICE_STARTED:')[2].partition('case PEP_DPM_DEVICE_POWER_STATE:')[0]
 checks={
     'boot_start_pep': 'StartType=0' in service and
         'LoadOrderGroup=System Bus Extender' in service,
@@ -60,9 +62,11 @@ checks={
     'release_never_enables_deep_idle_from_existing_policy':
         re.search(r'static ULONG CpuIdleStableBootLevel\(.*?return MTK_IDLE_STATE_WFI;', driver, re.S) is not None and
         'Level = CpuIdleStableBootLevel(&CpuIdleGuard, &Flags, TimerActive);' in driver,
+    'pep_device_started_does_not_request_worker': bool(started) and 'CpuPpmRequestNextRefresh(' not in started,
     'clean_shutdown_disarms_first':
-        re.search(r'VOID CpuIdleShutdown\(WDFDEVICE Device\) \{.*?InterlockedExchange\(&CpuIdleAllowed, CPU_IDLE_STOPPED\);'
-                  r'.*?MtkIdleGuardClean\(.*?ZwFlushKey', driver, re.S) is not None and
+        re.search(r'InterlockedExchange\(&CpuIdleAllowed, CPU_IDLE_STOPPED\);'
+                  r'.*?MtkIdleGuardClean\(.*?CpuIdleWriteGuard\(Key\)', shutdown, re.S) is not None and
+        'ZwFlushKey' not in shutdown and
         'WdfControlDeviceInitSetShutdownNotification(Init, CpuIdleShutdown, WdfDeviceShutdown);' in driver,
     'ppm_requests_use_bounded_selector':
         'MtkCpuPpmSelect(&Dvfs->Table, Minimum,' in driver and
