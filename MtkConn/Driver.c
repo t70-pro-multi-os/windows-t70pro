@@ -29,8 +29,9 @@
 #define CONN_WLAN_DEAD_SAMPLE 0xdeadfeedU
 #define CONN_BGF_WAKE_ACK_OFFSET 0x000a2064U
 #define CONN_PRM_RETRY_MS 100U
+#define CONN_PRM_ACQUIRE_BACKOFF_MAX_MS 500U
 #define CONN_PRM_RETRY_POLLS 200U
-#define CONN_ACPI_RETRY_POLLS 8U
+#define CONN_ACPI_RETRY_POLLS 20U
 #define CONN_RADIO_WLAN 1U
 #define CONN_RADIO_BT 2U
 NTSTATUS MtkConnAcpiPublishReady(WDFDEVICE Device, ULONG Mask);
@@ -65,7 +66,7 @@ typedef struct {
     BOOLEAN SurpriseRemoved;
     WDFTIMER PrmTimer;
     volatile LONG PrmPending;
-    ULONG PrmPolls, AcpiPolls;
+    ULONG PrmPolls, AcquireRetries, AcpiPolls;
     ULONG ReadyRadioMask;
     BOOLEAN PublishOnly, EverStarted, PrmAcquireRecorded, AcpiReadyConfirmed;
     WDFINTERRUPT ScoInterrupt;
@@ -1876,11 +1877,20 @@ static VOID ConnPublishAcpiTimer(WDFDEVICE Device, CONN_DEVICE *Context, WDFTIME
     InterlockedExchange(&Context->PrmPending, 0);
 }
 
-static BOOLEAN ConnRetryPrmPoll(CONN_DEVICE *Context, WDFTIMER Timer)
+static ULONG ConnAcquireRetryDelayMs(ULONG RetryCount)
+{
+    ULONG Shift = RetryCount > 3U ? 3U : RetryCount;
+    ULONG Delay = CONN_PRM_RETRY_MS << Shift;
+    return Delay > CONN_PRM_ACQUIRE_BACKOFF_MAX_MS ? CONN_PRM_ACQUIRE_BACKOFF_MAX_MS : Delay;
+}
+
+static BOOLEAN ConnRetryPrmPoll(CONN_DEVICE *Context, WDFTIMER Timer, BOOLEAN AcquireRetry)
 {
     if (++Context->PrmPolls >= CONN_PRM_RETRY_POLLS) return FALSE;
+    ULONG DelayMs = AcquireRetry ? ConnAcquireRetryDelayMs(++Context->AcquireRetries)
+                                 : CONN_PRM_RETRY_MS;
     if (InterlockedCompareExchange(&Context->PrmPending, 0, 0))
-        (void)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
+        (void)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(DelayMs));
     return TRUE;
 }
 
@@ -1894,7 +1904,7 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
         return;
     }
     NTSTATUS Status = MtkConnPmicProbeReady();
-    if (ConnPrmMayWait(Status) && ConnRetryPrmPoll(Context, Timer)) return;
+    if (ConnPrmMayWait(Status) && ConnRetryPrmPoll(Context, Timer, FALSE)) return;
     if (!InterlockedCompareExchange(&Context->PrmPending, 0, 0)) return;
     if (Status == STATUS_SUCCESS) {
         ULONG Detail = 0;
@@ -1904,7 +1914,7 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
             ConnAttemptClose(Device, Status, Detail, TRUE);
             if (RetryAcquire) {
                 Context->PrmAcquireRecorded = TRUE;
-                if (ConnRetryPrmPoll(Context, Timer)) return;
+                if (ConnRetryPrmPoll(Context, Timer, TRUE)) return;
             }
         } else {
             Status = STATUS_DEVICE_NOT_READY;
@@ -1947,6 +1957,7 @@ NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
         if (WaitForProbe || RetryAcquire) {
             ConnAttemptClose(Device, Status, Detail, FALSE);
             Context->PrmPolls = 0;
+            Context->AcquireRetries = 0;
             Context->PublishOnly = FALSE;
             Context->PrmAcquireRecorded = RetryAcquire;
             InterlockedExchange(&Context->PrmPending, 1);

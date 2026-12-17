@@ -472,6 +472,7 @@ NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE Device, WDF_QUERY_INTERFACE_CONFIG
 }
 
 static BOOLEAN ReadyTimerArmed, ReadyLink;
+static LONGLONG LastTimerDue;
 static ULONG AcpiReadyMask, AcpiAttempts, AcpiRegStatus;
 static NTSTATUS AcpiPublishStatus;
 static BOOLEAN CancelDuringAcpi;
@@ -488,6 +489,7 @@ BOOLEAN WdfTimerStart(WDFTIMER Timer, LONGLONG Due)
 {
     assert(Timer == &DeviceState[0] && Due < 0 && !Lock);
     BOOLEAN Old = ReadyTimerArmed;
+    LastTimerDue = Due;
     ReadyTimerArmed = TRUE;
     return Old;
 }
@@ -2402,7 +2404,8 @@ int main(void)
     Recorded(MtkConnStagePrmWait, STATUS_PRM_INTERFACE_INACCESSIBLE, 0);
     NoMarker();
     ConnPrmReadyTimer(DeviceState[0].PrmTimer);
-    assert(Starts == BeforePrmStart && !AcpiReadyMask && ReadyTimerArmed);
+    assert(Starts == BeforePrmStart && !AcpiReadyMask && ReadyTimerArmed &&
+           LastTimerDue == WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
     ProbePrm = STATUS_SUCCESS;
     ConnPrmReadyTimer(DeviceState[0].PrmTimer);
     assert(Starts == BeforePrmStart + 1 && DeviceState[0].Ready && ReadyLink &&
@@ -2492,20 +2495,37 @@ int main(void)
     StartStatus = STATUS_SUCCESS;
     NoMarker();
 
-    /* Busy is retryable only when the PMIC client proved nothing ran. */
+    /* Busy is retryable only when the PMIC client proved nothing ran.
+       Repeated acquire retries back off to 500 ms so PRM contention cannot
+       drive a 10 Hz registry flush storm, while probe waits stay at 100 ms. */
     assert(Prepare() == STATUS_SUCCESS);
     BeforePrmStart = Starts;
     StartLast = MtkConnStagePinLease;
     StartStatus = STATUS_DEVICE_BUSY;
     TestPmicAcquireFailure = TestPmicBusyNotRun = TRUE;
     assert(Enter() == STATUS_SUCCESS && Starts == BeforePrmStart + 1 && ReadyTimerArmed &&
+           LastTimerDue == WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS) &&
            !ReadyLink && !DriverState.Hardware.Emi);
     Recorded(MtkConnStagePinLease, STATUS_DEVICE_BUSY, 0);
+    const ULONG ExpectedBackoffMs[] = {200U, 400U, 500U, 500U};
+    for (unsigned I = 0; I < 4U; ++I) {
+        ReadyTimerArmed = FALSE;
+        ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+        assert(ReadyTimerArmed && !ReadyLink && !DriverState.Hardware.Emi &&
+               DeviceState[0].AcquireRetries == I + 1U &&
+               LastTimerDue == WDF_REL_TIMEOUT_IN_MS(ExpectedBackoffMs[I]));
+    }
+    ProbePrm = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(ReadyTimerArmed && LastTimerDue == WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS) &&
+           DeviceState[0].AcquireRetries == 4U);
+    ProbePrm = STATUS_SUCCESS;
     TestPmicAcquireFailure = TestPmicBusyNotRun = FALSE;
     StartStatus = STATUS_SUCCESS;
     StartLast = MtkConnStageCheck;
     ConnPrmReadyTimer(DeviceState[0].PrmTimer);
-    assert(Starts == BeforePrmStart + 2 && ReadyLink && DeviceState[0].Ready);
+    assert(Starts == BeforePrmStart + 6 && ReadyLink && DeviceState[0].Ready);
     assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);
 
