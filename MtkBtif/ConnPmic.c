@@ -2,6 +2,10 @@
 #include "ConnPmic.h"
 #include <Library/MtkPmicBroker.h>
 
+#ifndef STATUS_PRM_MODULE_ALREADY_LOCKED
+#define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)
+#endif
+
 #define CONN_PMIC_POLL_US 10U
 #define CONN_PMIC_JOB_100NS 400000ULL
 #define CONN_PMIC_MAX_CALLS 4096U
@@ -235,6 +239,11 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
     ULONGLONG Since = MAXULONGLONG;
     do {
         Status = Interface.LockModule(&Guid);
+        /* Another client can own the update lock. This call did not
+         * acquire it; never unlock or invoke on that client's behalf. */
+        if (Status == STATUS_PRM_MODULE_ALREADY_LOCKED) {
+            Status = STATUS_PRM_CONCURRENT_OPERATION;
+        }
     } while (PmicContended(Status, &Since));
     Status = PmicSessionStatus(Status);
     if (Status != STATUS_SUCCESS) {

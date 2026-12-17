@@ -399,6 +399,19 @@ static VOID TestPrmNotRun(VOID)
     RefuseLock = ~0U;
     CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_DEVICE_BUSY && !Pmic.ModuleLocked && !Pmic.Uncertain &&
           Pauses == 50 && Refusals == 51 && Time == CONN_PMIC_CONTENDED_LIMIT_100NS);
+    /* An already locked module is a lock-only retry, not an authorization
+     * to invoke or unlock on behalf of a different transaction. */
+    Reset();
+    RefuseStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
+    RefuseLock = 3;
+    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease &&
+          Pauses == 3 && Refusals == 3 && Locks == 1 && Unlocks == 0);
+    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
+    Reset();
+    RefuseStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
+    RefuseLock = ~0U;
+    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_DEVICE_BUSY && !Pmic.ModuleLocked &&
+          !Pmic.Uncertain && !Locks && !Unlocks && !Invocations && Pauses == 50);
     /* On an invocation it is a wire Busy: stalls, no pause, inside the job too. */
     Reset();
     CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS);
