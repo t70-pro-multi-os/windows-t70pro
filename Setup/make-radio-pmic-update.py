@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Package only the four tested T70 PRM/CONN drivers; no flash or driver I/O."""
 from __future__ import annotations
-import argparse, hashlib, json, re, runpy, shutil, tempfile, zipfile
+import argparse, hashlib, json, re, runpy, shutil, struct, tempfile, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -65,12 +65,33 @@ def installer_for_radio():
     assert len(PACKAGES)==4 and base.count(needle)==1
     return base.replace(needle, '\r\n'.join(body).encode('ascii'))
 
+def boot_partition_contract(boot):
+    # A zero-padded Android build artifact is not an installable boot_b image.
+    # Reuse the platform's independent AVB parser and payload hash verifier.
+    platform = HERE.parents[1] / 'Platforms/Teclast/t70proPkg'
+    verifier = runpy.run_path(str(platform / 'Tools/package-boot.py'))
+    data = boot.read_bytes()
+    meta = verifier['metadata'](data)
+    verifier['verify_hash'](data, meta)
+    kernel, ramdisk, _, header_size = struct.unpack_from('<4I', data, 8)
+    version, signature_size = (struct.unpack_from('<I', data, offset)[0]
+                               for offset in (40, 1580))
+    used = (4096 + kernel + 4095) & ~4095
+    if (data[:8] != b'ANDROID!' or version != 4 or header_size != 1584
+            or not kernel or ramdisk or signature_size or used != meta['original_bytes']
+            or any(data[4096 + kernel:used]) or meta['flags']):
+        raise ValueError('expected an intact T70 Android v4 kernel-only boot_b image')
+    return {'partition_bytes': len(data), 'android_payload_bytes': used,
+            'avb_footer_verified': True}
+
+
 def build(sign_dir, conn_dir, boot, expected_boot, output):
     # Refuse to pair an arbitrary boot image; caller uses the hash from the
     # new firmware's independently verified runtime/FV report.
     actual = sha(regular(boot))
     if actual != expected_boot:
         raise ValueError('paired EFI boot SHA-256 mismatch')
+    boot_contract = boot_partition_contract(boot)
     parser = runpy.run_path(str(HERE/'make-kit.py'))
     features, installed = set(), {}
     _, _, ids = parser['paired_firmware'](boot, features=features, installed_hashes=installed)
@@ -98,6 +119,7 @@ def build(sign_dir, conn_dir, boot, expected_boot, output):
             f'{sha(p)}  {p.relative_to(root).as_posix()}\r\n' for p in sorted(members)
         )).encode('ascii'))
         pair={'expected_boot_sha256':actual,'acpi_tables':installed,
+              'boot_partition':boot_contract,
               'required_existing_drivers':{'MtkBtif':'1.0.9.0','MtkWlan':'0.1.0.4'},
               'packages':{n:{'version':v,'hardware_id':h} for n,(v,h) in PACKAGES.items()},
               'contains_boot_image':False}
