@@ -89,13 +89,22 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius);
 /* Stock OTP/eFuse-trimmed battery voltage in mV. Fuse state is cached only
    after verified restoration and gauge-lease release. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryVoltageMv(uint16_t *Millivolts);
-MALI_RESULT MtkSpmPmicPrmReadFuelGaugeSoc(uint8_t *Percent);
 /* Collects calibrated voltage, signed deci-Celsius and stock current units
    under one gauge lease. Current units are not ACPI mA. Snapshot commits only
    on success. The optional TemperatureInvalid output identifies MaliInvalid
    caused solely by temperature conversion with a successful lease release. */
 MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid);
+/* Opt-in degraded sample: a foreign FG latch was observed, but already
+   sampled and calibrated voltage is valid after confirmed lease release.
+   When VoltageOnly is set, current and temperature are not measurements. */
+MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotEx(
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly);
+/* Optional cold anchor from stock-retained SOC; UINT8_MAX means absent.
+   A voltage-only sample never attempts this read. */
+MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotSeed(
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly,
+    uint8_t *StoredSocPercent);
 /* One stock FG_CURRENT latch transaction; the result remains a raw sample. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryCurrentRaw(uint16_t *Raw);
 /* Returns the stock gauge integer unit using MT6789 parser-scaled current calibration; not mA. */

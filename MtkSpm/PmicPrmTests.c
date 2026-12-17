@@ -1137,7 +1137,10 @@ static void BatterySnapshotTransaction(void) {
           &Expected.BatteryTemperatureDeciC)==MtkGaugeOk);
     CHECK(MtkGaugeConvertCurrent(0x3456U,MTK_GAUGE_CURRENT_SENSE_INTERNAL,
           MTK_GAUGE_CURRENT_TUNE_INTERNAL,&Expected.BatteryCurrentStockUnits)==MtkGaugeOk);
-    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,NULL)==MaliOk &&
+    uint8_t StoredSoc=UINT8_MAX;
+    PmicRegisters[PMIC_FG_AL_SOC_ADDRESS/2U]=(63U<<9)|1U;
+    CHECK(MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,&StoredSoc)==MaliOk &&
+          StoredSoc==63U &&
           Snapshot.BatteryVoltageMv==Expected.BatteryVoltageMv &&
           Snapshot.BatteryTemperatureDeciC==Expected.BatteryTemperatureDeciC &&
           Snapshot.BatteryCurrentStockUnits==Expected.BatteryCurrentStockUnits &&
@@ -1157,6 +1160,21 @@ static void BatterySnapshotTransaction(void) {
           OperationCalls[MtkPmicBrokerAcquireGaugeLease]==2U &&
           OperationCalls[MtkPmicBrokerReleaseGaugeLease]==2U);
 
+    /* Only an observed foreign FG latch permits same-lease voltage. */
+    uint8_t Partial = 0;
+    ULONG AdcBeforePartial = AdcRequestWrites;
+    MTK_PMIC_BATTERY_SNAPSHOT VoltageSnapshot={0};
+    PmicRegisters[0x0D0AU/2U]=0x0010U;
+    CHECK(MtkSpmPmicPrmReadBatterySnapshotEx(&VoltageSnapshot,NULL,&Partial)==MaliOk &&
+          Partial==1 && VoltageSnapshot.BatteryVoltageMv==Expected.BatteryVoltageMv &&
+          !VoltageSnapshot.CurrentRaw && !VoltageSnapshot.BifAdcRaw &&
+          !VoltageSnapshot.BatteryCurrentStockUnits && !VoltageSnapshot.BatteryTemperatureDeciC &&
+          !Core.GaugeLeaseToken && !PmicBatteryGaugeCore.Owned &&
+          PmicRegisters[0x0D0AU/2U]==0x0010U && AdcRequestWrites==AdcBeforePartial+3U);
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&VoltageSnapshot,NULL)==MaliBusy &&
+          PmicRegisters[0x0D0AU/2U]==0x0010U);
+    ULONG PriorReleases=OperationCalls[MtkPmicBrokerReleaseGaugeLease];
+    PmicRegisters[0x0D0AU/2U]=0;
     /* Only temperature conversion fails. The lease is returned and a fresh
        independent voltage read still works. */
     ThermistorAdcRaw=0;
@@ -1165,17 +1183,29 @@ static void BatterySnapshotTransaction(void) {
     CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,&TemperatureInvalid)==MaliInvalid &&
           TemperatureInvalid==1 && memcmp(&Snapshot,&BeforeTemperatureFailure,sizeof(Snapshot))==0 &&
           !Core.GaugeLeaseToken && !MtkPmicBrokerBlocksUfs(&Core) &&
-          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==3U);
+          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==PriorReleases+1U);
     uint16_t FallbackVoltage=0;
     CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&FallbackVoltage)==MaliOk &&
           FallbackVoltage==Expected.BatteryVoltageMv &&
-          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==4U);
+          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==PriorReleases+2U);
 
     /* Failed release cannot authorize the voltage-only fallback. */
     InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
     CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,&TemperatureInvalid)==MaliFault &&
           TemperatureInvalid==0 && memcmp(&Snapshot,&BeforeTemperatureFailure,sizeof(Snapshot))==0 &&
           PmicBatteryGaugeCore.Quarantined);
+    Reset();
+    PmicRegisters[0x0D0AU/2U]=0x0010U;
+    InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
+    Partial=1;
+    CHECK(MtkSpmPmicPrmReadBatterySnapshotEx(&Snapshot,NULL,&Partial)==MaliFault &&
+          !Partial && memcmp(&Snapshot,&BeforeTemperatureFailure,sizeof(Snapshot))==0 &&
+          PmicBatteryGaugeCore.Quarantined && PmicRegisters[0x0D0AU/2U]==0x0010U);
+    Reset();
+    PmicBatteryCurrentBusy=1;
+    Partial=1;
+    CHECK(MtkSpmPmicPrmReadBatterySnapshotEx(&Snapshot,NULL,&Partial)==MaliBusy &&
+          !Partial && GetCalls==0 && !memcmp(&Snapshot,&BeforeTemperatureFailure,sizeof(Snapshot)));
     Reset();AdcAutoReady=0;Snapshot.BatteryVoltageMv=0xA55AU;
     Snapshot.BatteryCurrentStockUnits=0x12345678;
     CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,NULL)==MaliTimeout &&

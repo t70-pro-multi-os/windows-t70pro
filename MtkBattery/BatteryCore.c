@@ -313,7 +313,8 @@ MtkBatteryCoreUpdate (
   }
   CurrentValid = (uint8_t)((Sample->Flags & MTK_BATTERY_SAMPLE_CURRENT_VALID) != 0U);
   TemperatureValid = (uint8_t)((Sample->Flags & MTK_BATTERY_SAMPLE_TEMPERATURE_VALID) != 0U);
-  SocSeedValid = (uint8_t)((Sample->Flags & MTK_BATTERY_SAMPLE_SOC_VALID) != 0U);
+  SocSeedValid = (uint8_t)((Sample->Flags & MTK_BATTERY_SAMPLE_SOC_VALID) != 0U &&
+                           Sample->SocPercent > 0U && Sample->SocPercent <= 100U);
   Now = Sample->Time100ns;
   if (Sample->VoltageMv < 2500 || Sample->VoltageMv > 5000 || Now == 0 ||
       (CurrentValid && (Sample->CurrentStockUnits < -100000 ||
@@ -374,7 +375,7 @@ MtkBatteryCoreUpdate (
   if (!Next.Initialized) {
     Remaining = Estimate;
     if (SocSeedValid) {
-      /* The stock driver seeds its estimate from the FG_AL SOC. */
+      /* Use the stock driver's retained SOC only for a cold anchor. */
       Remaining = (int64_t)Sample->SocPercent * MTK_BATTERY_PROFILE_Q_MAH_TENTH / 100;
       SocSeeded = 1;
     }
@@ -384,10 +385,7 @@ MtkBatteryCoreUpdate (
     /* Nothing was counted over the gap. Without a charger during it the
      * battery cannot have gained charge, whatever the voltage says. */
     Remaining = Estimate;
-    if (SocSeedValid) {
-      Remaining = (int64_t)Sample->SocPercent * MTK_BATTERY_PROFILE_Q_MAH_TENTH / 100;
-      SocSeeded = 1;
-    } else if (!Online && !Next.OnlineAtSuspend && !Next.LastOnline &&
+    if (!Online && !Next.OnlineAtSuspend && !Next.LastOnline &&
         Estimate > Next.RemainingMahTenth) {
       Remaining = Next.RemainingMahTenth;
     }

@@ -56,7 +56,7 @@ typedef struct {
   uint64_t Time100ns;
   MTK_BATTERY_AC_STATE AcState;
   MTK_BATTERY_CHARGER_STATE ChargerState;
-  uint8_t SocPercent;           /* FG_AL REG 0x0D9A[15:9], with SOC_VALID */
+  uint8_t SocPercent;           /* stock-retained SOC, not live, with SOC_VALID */
   uint32_t Flags;               /* MTK_BATTERY_SAMPLE_* */
 } MTK_BATTERY_SAMPLE;
 

@@ -1435,26 +1435,6 @@ Exit:
     return Status;
 }
 
-/* The FG_AL hardware keeps the instantaneous SOC in REG 0x0D9A[15:9];
- * the stock battery driver seeds its estimate from this register. */
-MALI_RESULT MtkSpmPmicPrmReadFuelGaugeSoc(uint8_t *Percent) {
-    uint64_t Lease=0;
-    uint16_t Value=0;
-    MALI_RESULT Status,ReleaseStatus;
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Percent)return MaliInvalid;
-    Status=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
-    if(Status==MaliOk) {
-        Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_FG_AL_SOC_ADDRESS,&Value);
-        ReleaseStatus=MtkSpmPmicPrmReleaseGaugeLease(Lease);
-        if(Status==MaliOk) {
-            if(ReleaseStatus!=MaliOk)Status=ReleaseStatus;
-            else if((Value>>9)>100U)Status=MaliInvalid;
-            else *Percent=(uint8_t)(Value>>9);
-        }
-    }
-    return Status;
-}
-
 MALI_RESULT MtkSpmPmicPrmReadBatteryVoltageMv(uint16_t *Millivolts) {
     uint64_t Lease=0;
     MTK_GAUGE_VOLTAGE_TRIM Trim;
@@ -1506,8 +1486,19 @@ Exit:
     return Status;
 }
 
+MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotEx(
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly) {
+    return MtkSpmPmicPrmReadBatterySnapshotSeed(Snapshot,TemperatureInvalid,VoltageOnly,NULL);
+}
+
 MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid) {
+    return MtkSpmPmicPrmReadBatterySnapshotEx(Snapshot,TemperatureInvalid,NULL);
+}
+
+MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotSeed(
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly,
+    uint8_t *StoredSocPercent) {
     static const MTK_GAUGE_IO Io={
         &PmicBatteryCurrentContext,NULL,NULL,PmicBatteryCurrentRead16,PmicBatteryCurrentWrite16
     };
@@ -1515,10 +1506,13 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     MTK_GAUGE_VOLTAGE_TRIM Trim;
     uint64_t Lease=0;
     BOOLEAN Retain=FALSE,TrimLoaded=FALSE;
-    BOOLEAN TemperatureConversionFailed=FALSE;
+    BOOLEAN TemperatureConversionFailed=FALSE,Partial=FALSE;
     MTK_GAUGE_RESULT GaugeStatus;
     MALI_RESULT Status,ReleaseStatus;
     if(TemperatureInvalid)*TemperatureInvalid=0;
+    if(VoltageOnly)*VoltageOnly=0;
+    if(StoredSocPercent)*StoredSocPercent=UINT8_MAX;
+    uint8_t Seed=UINT8_MAX;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Snapshot)return MaliInvalid;
     if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
@@ -1555,6 +1549,18 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
         Status=MaliFault;
     } else if(GaugeStatus==MtkGaugeBusy) {
         Status=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliBusy:PmicBatteryCurrentContext.LastStatus;
+        if(VoltageOnly && PmicBatteryCurrentContext.LastStatus==MaliOk &&
+           !PmicBatteryGaugeCore.Owned && !PmicBatteryGaugeCore.Quarantined &&
+           MtkGaugeCalibrateVoltage(Sample.BatteryAdcRaw,Sample.ChipTemperatureAdcRaw,
+                                    &Trim,&Sample.BatteryVoltageMv)==MtkGaugeOk) {
+            /* The successful FG control read saw a foreign latch. The
+               gauge core did not write it; do not acquire it or run BIF. */
+            Partial=TRUE;
+            Sample.ThermistorAdcRaw=0;
+            Sample.CurrentRaw=0;
+            Status=MaliOk;
+            goto Release;
+        }
     } else if(GaugeStatus==MtkGaugeTimeout) {
         Status=MaliTimeout;
     } else if(GaugeStatus==MtkGaugeInvalid) {
@@ -1585,6 +1591,15 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
         Status=MaliInvalid;
     }
 Release:
+    /* The stock mt6358_battery.ko writes its calculated SOC here. This
+       is retained state, not a hardware measurement. Only request it
+       for a cold anchor after an otherwise complete sample, and keep it
+       inside the existing gauge lease. Zero can also mean no seed. */
+    if(Status==MaliOk && !Retain && !Partial && StoredSocPercent) {
+        uint16_t Saved=0;
+        if(MtkSpmPmicPrmGaugeRead16(Lease,PMIC_FG_AL_SOC_ADDRESS,&Saved)==MaliOk &&
+           (Saved>>9)>0U && (Saved>>9)<=100U) Seed=(uint8_t)(Saved>>9);
+    }
     if(Retain) {
         InterlockedExchange(&PmicBatteryCurrentBusy,0);
         return Status;
@@ -1600,8 +1615,11 @@ Release:
         PmicBatteryVoltageTrim=Trim;
         PmicBatteryVoltageTrimValid=TRUE;
     }
-    if(Status==MaliOk)*Snapshot=Sample;
-    else if(TemperatureConversionFailed && TemperatureInvalid)*TemperatureInvalid=1;
+    if(Status==MaliOk) {
+        *Snapshot=Sample;
+        if(Partial && VoltageOnly)*VoltageOnly=1;
+        if(StoredSocPercent)*StoredSocPercent=Seed;
+    } else if(TemperatureConversionFailed && TemperatureInvalid)*TemperatureInvalid=1;
 Exit:
     InterlockedExchange(&PmicBatteryCurrentBusy,0);
     return Status;
