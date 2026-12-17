@@ -57,6 +57,9 @@ checks={
         'static KMUTEX CpuIdleGuardLock;' in driver and 'ExAcquireFastMutex' not in driver,
     'deep_idle_needs_this_boots_timer':
         'MtkIdleTimerActive(CpuIdlePage)' in driver and 'CpuIdleStatesReported = Level != 0;' in driver,
+    'release_never_enables_deep_idle_from_existing_policy':
+        re.search(r'static ULONG CpuIdleStableBootLevel\(.*?return MTK_IDLE_STATE_WFI;', driver, re.S) is not None and
+        'Level = CpuIdleStableBootLevel(&CpuIdleGuard, &Flags, TimerActive);' in driver,
     'clean_shutdown_disarms_first':
         re.search(r'VOID CpuIdleShutdown\(WDFDEVICE Device\) \{.*?InterlockedExchange\(&CpuIdleAllowed, CPU_IDLE_STOPPED\);'
                   r'.*?MtkIdleGuardClean\(.*?ZwFlushKey', driver, re.S) is not None and
