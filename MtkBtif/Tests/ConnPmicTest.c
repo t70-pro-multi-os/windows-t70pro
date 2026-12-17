@@ -442,8 +442,35 @@ static VOID TestPrmNotRun(VOID)
     CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks && !Pauses);
 }
 
+static void TestAcquireDiagnostics(VOID)
+{
+    Reset();
+    RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    RefuseGet = 1;
+    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Pmic.LastAcquireStep == MtkConnPmicStepGetInterface &&
+          Pmic.LastAcquireFailure == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Pmic.LastAcquireUnlock == STATUS_SUCCESS && !Locks && !Unlocks);
+    Reset();
+    RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    RefuseQuery = 1;
+    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Pmic.LastAcquireStep == MtkConnPmicStepQueryHandler && Locks == Unlocks);
+    Reset();
+    RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    RefuseOperation = MtkPmicBrokerQuery;
+    RefuseInvoke = 1;
+    FailUnlock = 1;
+    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_IO_DEVICE_ERROR &&
+          Pmic.LastAcquireStep == MtkConnPmicStepQueryBroker &&
+          Pmic.LastAcquireFailure == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Pmic.LastAcquireUnlock == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked);
+    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
+}
+
 ULONG TestMain(VOID)
 {
+    TestAcquireDiagnostics();
     TestRails(0x6631);
     TestRails(0x6635);
     TestFailures();

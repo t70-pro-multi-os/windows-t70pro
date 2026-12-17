@@ -220,21 +220,26 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
     if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
     }
+    Pmic->LastAcquireStep = MtkConnPmicStepNone;
+    Pmic->LastAcquireFailure = STATUS_SUCCESS;
+    Pmic->LastAcquireUnlock = STATUS_SUCCESS;
     if (Pmic->Uncertain) {
         return STATUS_DEVICE_NOT_READY;
     }
     if (Pmic->ModuleLocked) {
         return STATUS_DEVICE_BUSY;
     }
+    Pmic->LastAcquireStep = MtkConnPmicStepGetInterface;
     PRM_INTERFACE Interface = {0};
     NTSTATUS Status = PmicSessionStatus(ExGetPrmInterface(PRM_INTERFACE_V1, &Interface));
     if (Status != STATUS_SUCCESS) {
-        return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
+        return Pmic->LastAcquireFailure = NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
     }
     if (Interface.Version != PRM_INTERFACE_V1 || !Interface.LockModule || !Interface.UnlockModule ||
         !Interface.QueryHandler || !Interface.InvokeHandler) {
-        return STATUS_NOT_SUPPORTED;
+        return Pmic->LastAcquireFailure = STATUS_NOT_SUPPORTED;
     }
+    Pmic->LastAcquireStep = MtkConnPmicStepLockModule;
     GUID Guid = PmicHandler;
     ULONGLONG Since = MAXULONGLONG;
     do {
@@ -247,11 +252,12 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
     } while (PmicContended(Status, &Since));
     Status = PmicSessionStatus(Status);
     if (Status != STATUS_SUCCESS) {
-        return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
+        return Pmic->LastAcquireFailure = NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
     }
     Pmic->Interface = Interface;
     Pmic->ModuleLocked = TRUE;
 
+    Pmic->LastAcquireStep = MtkConnPmicStepQueryHandler;
     BOOLEAN Present = FALSE;
     Since = MAXULONGLONG;
     do {
@@ -259,6 +265,7 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
     } while (PmicContended(Status, &Since));
     Status = PmicSessionStatus(Status);
     if (Status == STATUS_SUCCESS && Present == TRUE) {
+        Pmic->LastAcquireStep = MtkConnPmicStepQueryBroker;
         CONN_PMIC_POLL Poll = {PmicNow(), 0};
         MTK_PMIC_BROKER_REQUEST Reply;
         Status = PmicCall(Pmic, &Poll, MtkPmicBrokerQuery, 0, 0, 0, &Reply);
@@ -271,14 +278,19 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
                        Reply.Generation || Reply.Address || Reply.Value) {
                 Status = STATUS_DEVICE_DATA_ERROR;
             } else {
+                Pmic->LastAcquireStep = MtkConnPmicStepAcquireRails;
                 Status = PmicJob(Pmic, MtkPmicBrokerAcquireConnRails, 0, 0, NULL);
             }
         }
     } else if (NT_SUCCESS(Status)) {
         Status = Status == STATUS_SUCCESS ? STATUS_NOT_SUPPORTED : STATUS_UNSUCCESSFUL;
     }
-    if (Status != STATUS_SUCCESS && !Pmic->Uncertain) {
+    Pmic->LastAcquireFailure = Status;
+    if (Status == STATUS_SUCCESS) {
+        Pmic->LastAcquireStep = MtkConnPmicStepNone;
+    } else if (!Pmic->Uncertain) {
         NTSTATUS Unlock = PmicUnlock(Pmic);
+        Pmic->LastAcquireUnlock = Unlock;
         if (Unlock != STATUS_SUCCESS) {
             return Unlock;
         }

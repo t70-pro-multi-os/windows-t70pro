@@ -1665,6 +1665,23 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
             Hardware->Progress = NULL;
             Hardware->ProgressContext = NULL;
             *Detail = Hardware->StartAdie;
+            if (Hardware->StartPmicFailed) {
+                /* Keep the original subcall and failure even when PRM
+                   unlock or the hardware unwind overrides the result. */
+                ULONG Diag[] = {Hardware->Pmic.LastAcquireStep,
+                               (ULONG)Hardware->Pmic.LastAcquireFailure,
+                               (ULONG)Hardware->Pmic.LastAcquireUnlock};
+                const WCHAR *Names[] = {L"MtkConnPmicStage", L"MtkConnPmicStatus", L"MtkConnPmicUnlockStatus"};
+                HANDLE Key;
+                if (NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
+                    for (size_t Index = 0; Index < sizeof(Diag) / sizeof(Diag[0]); ++Index) {
+                        UNICODE_STRING Name;
+                        RtlInitUnicodeString(&Name, Names[Index]);
+                        (void)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Diag[Index], sizeof(Diag[Index]));
+                    }
+                    ZwClose(Key);
+                }
+            }
             if (Status == STATUS_SUCCESS) {
                 MtkConnInitRadioHardware(Hardware, LnaStatus == STATUS_SUCCESS ? &Lna : NULL);
                 NTSTATUS WlanStatus = MtkConnStageWlanEmi(

@@ -94,6 +94,7 @@ typedef struct {
     ULONG ProgressStage;
     const MTK_CONN_ROM_SET *ProgressSet;
     ULONG StartAdie;
+    BOOLEAN StartPmicFailed;
 } MTK_CONN_BOOTSTRAP;
 
 /*

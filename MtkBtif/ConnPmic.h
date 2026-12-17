@@ -5,11 +5,23 @@
 #include <ntddk.h>
 #include <prminterface.h>
 
+typedef enum {
+    MtkConnPmicStepNone,
+    MtkConnPmicStepGetInterface,
+    MtkConnPmicStepLockModule,
+    MtkConnPmicStepQueryHandler,
+    MtkConnPmicStepQueryBroker,
+    MtkConnPmicStepAcquireRails
+} MTK_CONN_PMIC_STEP;
+
 typedef struct {
     PRM_INTERFACE Interface;
     ULONGLONG Lease;
     BOOLEAN ModuleLocked;
     BOOLEAN Uncertain;
+    MTK_CONN_PMIC_STEP LastAcquireStep;
+    NTSTATUS LastAcquireFailure;
+    NTSTATUS LastAcquireUnlock;
 } MTK_CONN_PMIC;
 
 /* A passive-level board owner serializes calls and keeps this zero-initialized

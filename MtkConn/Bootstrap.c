@@ -639,6 +639,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         return STATUS_INVALID_DEVICE_STATE;
     }
     Owner->StartAdie = 0;
+    Owner->StartPmicFailed = FALSE;
     Owner->ProgressSet = NULL;
     Progress(Owner, MtkConnStageEmi);
     NTSTATUS Status = ReserveEmi(Owner);
@@ -665,6 +666,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     }
     Status = MtkConnPmicAcquire(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
+        Owner->StartPmicFailed = TRUE;
         goto Fail;
     }
 
