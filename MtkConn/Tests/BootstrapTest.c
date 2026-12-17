@@ -436,12 +436,12 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
 {
     CHECK(PowerLease && PinLease && !PmicActive && !Pmic->Lease);
     if (FailPmic) {
-        Pmic->LastAcquireStep = MtkConnPmicStepAcquireRails;
-        Pmic->LastAcquireFailure = STATUS_PRM_INTERFACE_INACCESSIBLE;
-        return STATUS_PRM_INTERFACE_INACCESSIBLE;
+        Pmic->LastAcquireStep = FailPmic == 3 ? MtkConnPmicStepNone : MtkConnPmicStepAcquireRails;
+        Pmic->LastAcquireFailure = FailPmic == 1 ? STATUS_PRM_INTERFACE_INACCESSIBLE : STATUS_DEVICE_BUSY;
+        return Pmic->LastAcquireFailure;
     }
     PmicActive = Pmic->Lease = PMIC_TOKEN;
-    Pmic->ModuleLocked = TRUE;
+    CHECK(!Pmic->ModuleLocked); // PRM unlocks after the acquire call.
     return STATUS_SUCCESS;
 }
 
@@ -452,7 +452,7 @@ NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
         return STATUS_DEVICE_BUSY;
     }
     if (PmicActive) {
-        CHECK(PinLease && PowerLease && Pmic->ModuleLocked && !Board.Rails &&
+        CHECK(PinLease && PowerLease && !Pmic->ModuleLocked && !Board.Rails &&
               !(PMIC(&Board, 0x1c58) & 1));
         PmicActive = 0;
         Pmic->Lease = 0;
@@ -1198,8 +1198,15 @@ int main(int Argc, char **Argv)
     CHECK(Device.StartPmicStep == MtkConnPmicStepAcquireRails &&
           Device.StartPmicStatus == STATUS_PRM_INTERFACE_INACCESSIBLE &&
           Device.StartPmicUnlockStatus == STATUS_SUCCESS && Device.Pmic.LastAcquireStep == MtkConnPmicStepNone);
+    FailPmic = 2;
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
+    CHECK(Device.StartPmicUnwound && Device.StartPmicBusyNotRun && !Device.Emi &&
+          Device.StartPmicStatus == STATUS_DEVICE_BUSY);
+    FailPmic = 3;
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
+    CHECK(Device.StartPmicUnwound && !Device.StartPmicBusyNotRun && !Device.Emi);
     FailPmic = 0;
-    CHECK(!Grant && !Board.Writes && Allocs == 3 && Frees == 3);
+    CHECK(!Grant && !Board.Writes && Allocs == 5 && Frees == 5);
     Closed();
 
     Fresh(0x6635U);

@@ -440,7 +440,7 @@ static int RailAuthorized(void *Context, MTK_CONN_RAIL Rail)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
     return (unsigned)Rail <= MtkConnRuntimeVcn33 && Owner->PinsToken && Owner->Pmic.Lease &&
-           Owner->Pmic.ModuleLocked && !Owner->Pmic.Uncertain;
+           !Owner->Pmic.Uncertain;
 }
 
 static BOOLEAN ValidInterface(const INTERFACE *Header, USHORT Size, USHORT Version)
@@ -467,7 +467,7 @@ static MTK_VCN28_STATUS_CODE Vcn28Delay(void *Context, unsigned Microseconds)
 static unsigned Vcn28Authorized(void *Context)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
-    return Owner->Pmic.Lease && Owner->Pmic.ModuleLocked && !Owner->Pmic.Uncertain;
+    return Owner->Pmic.Lease && !Owner->Pmic.Uncertain;
 }
 
 static const ULONG GpsFunctions = (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
@@ -639,7 +639,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         return STATUS_INVALID_DEVICE_STATE;
     }
     Owner->StartAdie = 0;
-    Owner->StartPmicFailed = Owner->StartPmicUnwound = FALSE;
+    Owner->StartPmicFailed = Owner->StartPmicUnwound = Owner->StartPmicBusyNotRun = FALSE;
     Owner->StartPmicStep = MtkConnPmicStepNone;
     Owner->StartPmicStatus = Owner->StartPmicUnlockStatus = STATUS_SUCCESS;
     Owner->ProgressSet = NULL;
@@ -673,6 +673,14 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         Owner->StartPmicStatus = Owner->Pmic.LastAcquireFailure != STATUS_SUCCESS ?
             Owner->Pmic.LastAcquireFailure : Status;
         Owner->StartPmicUnlockStatus = Owner->Pmic.LastAcquireUnlock;
+        /* ConnPmic returns busy before accepting work; a lost accepted
+         * response becomes uncertain or times out instead. Do not infer
+         * that guarantee from the returned status or cleaned state alone. */
+        Owner->StartPmicBusyNotRun = Status == STATUS_DEVICE_BUSY &&
+            Owner->Pmic.LastAcquireFailure == STATUS_DEVICE_BUSY &&
+            Owner->StartPmicStep >= MtkConnPmicStepGetInterface &&
+            Owner->StartPmicStep <= MtkConnPmicStepAcquireRails &&
+            !Owner->Pmic.Lease && !Owner->Pmic.Uncertain;
         goto Fail;
     }
 

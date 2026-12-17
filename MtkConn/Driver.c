@@ -30,6 +30,7 @@
 #define CONN_BGF_WAKE_ACK_OFFSET 0x000a2064U
 #define CONN_PRM_RETRY_MS 100U
 #define CONN_PRM_RETRY_POLLS 200U
+#define CONN_ACPI_RETRY_POLLS 8U
 #define CONN_RADIO_WLAN 1U
 #define CONN_RADIO_BT 2U
 NTSTATUS MtkConnAcpiPublishReady(WDFDEVICE Device, ULONG Mask);
@@ -64,9 +65,9 @@ typedef struct {
     BOOLEAN SurpriseRemoved;
     WDFTIMER PrmTimer;
     volatile LONG PrmPending;
-    ULONG PrmPolls;
+    ULONG PrmPolls, AcpiPolls;
     ULONG ReadyRadioMask;
-    BOOLEAN PublishOnly, EverStarted, PrmAcquireRecorded;
+    BOOLEAN PublishOnly, EverStarted, PrmAcquireRecorded, AcpiReadyConfirmed;
     WDFINTERRUPT ScoInterrupt;
     volatile LONG ScoInterruptReady;
     // Queue, token and the physical gate are protected by ScoInterrupt's lock.
@@ -331,6 +332,23 @@ static VOID ConnRecordStart(PDEVICE_OBJECT Pdo, ULONG Stage, NTSTATUS Status, UL
     }
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
                "MtkConn: start stage %lu status 0x%08lx detail 0x%08lx\n", Stage, (ULONG)Status, Detail);
+}
+
+static VOID ConnRecordAcpiReady(WDFDEVICE Device, NTSTATUS Status)
+{
+    HANDLE Key;
+    if (NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
+        UNICODE_STRING Name;
+        RtlInitUnicodeString(&Name, L"MtkConnAcpiReadyStatus");
+        (void)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Status, sizeof(Status));
+        ZwClose(Key);
+    }
+}
+
+static VOID ConnInvalidateAcpiReadyLocked(WDFDEVICE Device, CONN_DEVICE *Context, BOOLEAN NewStart)
+{
+    if (NewStart || Context->AcpiReadyConfirmed) ConnRecordAcpiReady(Device, STATUS_DEVICE_NOT_READY);
+    Context->AcpiReadyConfirmed = FALSE;
 }
 
 static VOID ConnMark(WDFDEVICE Device, ULONG Stage)
@@ -918,6 +936,7 @@ VOID ConnProviderRemoved(WDFIOTARGET Target)
         ConnSetScoInterruptReady(Context, FALSE);
         ConnSetWakeInterruptReady(Context, FALSE);
         Context->ProviderLost = TRUE;
+        ConnInvalidateAcpiReadyLocked(Device, Context, FALSE);
         ConnRadioDetach(Context);
     }
     WdfWaitLockRelease(Driver->Lock);
@@ -1519,6 +1538,8 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
     PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
+    // No previous boot's ACPI success may survive a new prepare failure.
+    ConnRecordAcpiReady(Device, STATUS_DEVICE_NOT_READY);
     ULONG Previous;
     NTSTATUS Status = ConnAttemptBegin(Pdo, &Previous);
     if (Status != STATUS_SUCCESS) {
@@ -1641,6 +1662,7 @@ NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->Ready = FALSE;
     Context->ReadyRadioMask = 0;
+    ConnInvalidateAcpiReadyLocked(Device, Context, TRUE);
     // A prior teardown could have left an unresolved hardware journal. CONN
     // stays off here and starts in ConnD0EntryPostInterruptsEnabled, once
     // KMDF has connected GSIV 439, so its ISR can gate the SCO line before
@@ -1708,7 +1730,8 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
                 // unwind can re-enter the startup state machine. In
                 // particular, never retry an unlock failure or a retained lease.
                 *RetryAcquire = !Context->EverStarted && Hardware->StartPmicUnwound &&
-                    ConnPrmMayWait(Hardware->StartPmicStatus) && Status == Hardware->StartPmicStatus &&
+                    (ConnPrmMayWait(Hardware->StartPmicStatus) || Hardware->StartPmicBusyNotRun) &&
+                    Status == Hardware->StartPmicStatus &&
                     Hardware->StartPmicUnlockStatus == STATUS_SUCCESS &&
                     !Hardware->Emi && !Hardware->PowerToken && !Hardware->PinsToken &&
                     !Hardware->Pmic.Lease && !Hardware->Pmic.ModuleLocked &&
@@ -1780,26 +1803,51 @@ static VOID ConnCancelPrm(WDFDEVICE Device)
         (void)WdfTimerStop(Context->PrmTimer, TRUE);
         WdfDeviceSetDeviceInterfaceStateEx(Device, &GUID_DEVINTERFACE_MTK_CONN_BTIF, NULL, FALSE);
     }
+    CONN_DRIVER *Driver = DriverFor(Device);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    ConnInvalidateAcpiReadyLocked(Device, Context, FALSE);
+    WdfWaitLockRelease(Driver->Lock);
 }
 
-static VOID ConnExposeAcpiRadios(WDFDEVICE Device)
+static NTSTATUS ConnExposeAcpiRadios(WDFDEVICE Device)
 {
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     ULONG Mask = Context->Ready && ProvidersAvailable(Context) ? Context->ReadyRadioMask : 0;
     WdfWaitLockRelease(Driver->Lock);
-    if (!Mask || !InterlockedCompareExchange(&Context->PrmPending, 0, 0)) return;
+    if (!Mask || !InterlockedCompareExchange(&Context->PrmPending, 0, 0))
+        return STATUS_DEVICE_REMOVED;
     /* Never hold Driver->Lock while notifying ACPI: enumeration may open
        the already-enabled provider interface and call back into CONN. */
-    NTSTATUS Status = MtkConnAcpiPublishReady(Device, Mask);
-    HANDLE Key;
-    if (NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
-        UNICODE_STRING Name;
-        RtlInitUnicodeString(&Name, L"MtkConnAcpiReadyStatus");
-        (void)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Status, sizeof(Status));
-        ZwClose(Key);
+    NTSTATUS Status = ExactStatus(MtkConnAcpiPublishReady(Device, Mask));
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    if (!Context->Ready || !ProvidersAvailable(Context) || Context->ReadyRadioMask != Mask ||
+        !InterlockedCompareExchange(&Context->PrmPending, 0, 0)) {
+        Status = STATUS_DEVICE_REMOVED;
+    } else {
+        Context->AcpiReadyConfirmed = Status == STATUS_SUCCESS;
+        ConnRecordAcpiReady(Device, Status);
     }
+    WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+static BOOLEAN ConnRetryAcpiPublication(NTSTATUS Status)
+{
+    return Status == STATUS_DEVICE_BUSY || Status == STATUS_DEVICE_NOT_READY ||
+           Status == STATUS_IO_TIMEOUT;
+}
+
+static VOID ConnPublishAcpiTimer(WDFDEVICE Device, CONN_DEVICE *Context, WDFTIMER Timer)
+{
+    NTSTATUS Status = ConnExposeAcpiRadios(Device);
+    if (ConnRetryAcpiPublication(Status) && ++Context->AcpiPolls < CONN_ACPI_RETRY_POLLS &&
+        InterlockedCompareExchange(&Context->PrmPending, 0, 0)) {
+        (void)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
+        return;
+    }
+    InterlockedExchange(&Context->PrmPending, 0);
 }
 
 static BOOLEAN ConnRetryPrmPoll(CONN_DEVICE *Context, WDFTIMER Timer)
@@ -1816,8 +1864,7 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
     CONN_DEVICE *Context = ConnDevice(Device);
     if (!InterlockedCompareExchange(&Context->PrmPending, 0, 0)) return;
     if (Context->PublishOnly) {
-        ConnExposeAcpiRadios(Device);
-        InterlockedExchange(&Context->PrmPending, 0);
+        ConnPublishAcpiTimer(Device, Context, Timer);
         return;
     }
     NTSTATUS Status = MtkConnPmicProbeReady();
@@ -1840,7 +1887,10 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
         if (Status == STATUS_SUCCESS &&
             InterlockedCompareExchange(&Context->PrmPending, 0, 0)) {
             WdfDeviceSetDeviceInterfaceStateEx(Device, &GUID_DEVINTERFACE_MTK_CONN_BTIF, NULL, TRUE);
-            ConnExposeAcpiRadios(Device);
+            Context->PublishOnly = TRUE;
+            Context->AcpiPolls = 0;
+            ConnPublishAcpiTimer(Device, Context, Timer);
+            return;
         }
     } else if (!Context->PrmAcquireRecorded || !ConnPrmMayWait(Status)) {
         // Do not replace a real acquire-stage record with a transient
@@ -1884,6 +1934,7 @@ NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
     if (Status == STATUS_SUCCESS) {
         WdfDeviceSetDeviceInterfaceStateEx(Device, &GUID_DEVINTERFACE_MTK_CONN_BTIF, NULL, TRUE);
         Context->PublishOnly = TRUE;
+        Context->AcpiPolls = 0;
         InterlockedExchange(&Context->PrmPending, 1);
         (void)WdfTimerStart(Context->PrmTimer, WDF_REL_TIMEOUT_IN_MS(1));
     }
