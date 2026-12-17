@@ -26,7 +26,8 @@ typedef struct {
 
 /* A passive-level board owner serializes calls and keeps this zero-initialized
  * context until Release succeeds. Stop CONN and restore its pin and rail
- * state before Release. An uncertain hardware job keeps the module pinned.
+ * state before Release. The firmware lease spans rail ownership; pin the OS
+ * module only during a complete job. Unknown completion keeps it pinned.
  * The client preserves STATUS_PRM_INTERFACE_INACCESSIBLE for PnP diagnostics. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic);
