@@ -53,6 +53,7 @@ typedef enum {
     MtkConnStageReadbackBluetooth,
     MtkConnStageReadbackWifi,
     MtkConnStageReadbackMcu,
+    MtkConnStagePrmWait,        // no hardware touched, waiting for Windows PRM
     MtkConnStageCount
 } MTK_CONN_STAGE;
 

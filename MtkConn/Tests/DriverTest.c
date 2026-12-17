@@ -470,6 +470,47 @@ NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE Device, WDF_QUERY_INTERFACE_CONFIG
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN ReadyTimerArmed, ReadyLink;
+static ULONG AcpiReadyMask;
+static BOOLEAN TestWlanFirmwareReady;
+static NTSTATUS ProbePrm = STATUS_SUCCESS;
+NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *Conf, WDF_OBJECT_ATTRIBUTES *Attr, WDFTIMER *Timer)
+{
+    assert(Conf->Callback == ConnPrmReadyTimer && !Conf->AutomaticSerialization);
+    assert(Attr->ParentObject == &DeviceState[0] && Attr->ExecutionLevel == WdfExecutionLevelPassive);
+    *Timer = Attr->ParentObject;
+    return STATUS_SUCCESS;
+}
+BOOLEAN WdfTimerStart(WDFTIMER Timer, LONGLONG Due)
+{
+    assert(Timer == &DeviceState[0] && Due < 0 && !Lock);
+    BOOLEAN Old = ReadyTimerArmed;
+    ReadyTimerArmed = TRUE;
+    return Old;
+}
+BOOLEAN WdfTimerStop(WDFTIMER Timer, BOOLEAN Wait)
+{
+    assert(Timer == &DeviceState[0] && Wait && !Lock);
+    BOOLEAN Old = ReadyTimerArmed;
+    ReadyTimerArmed = FALSE;
+    return Old;
+}
+WDFOBJECT WdfTimerGetParentObject(WDFTIMER Timer) { return Timer; }
+VOID WdfDeviceSetDeviceInterfaceStateEx(WDFDEVICE Device, const GUID *Guid,
+    const UNICODE_STRING *Name, BOOLEAN Enable)
+{
+    assert(Device == &DeviceState[0] && !Name && !Lock &&
+           !memcmp(Guid, &GUID_DEVINTERFACE_MTK_CONN_BTIF, sizeof(GUID)));
+    ReadyLink = Enable;
+}
+NTSTATUS MtkConnAcpiPublishReady(WDFDEVICE Device, ULONG Mask)
+{
+    assert(Device == &DeviceState[0] && ReadyLink && !Lock && Mask && Mask <= 3);
+    AcpiReadyMask |= Mask;
+    return STATUS_SUCCESS;
+}
+NTSTATUS MtkConnPmicProbeReady(VOID) { assert(!Lock); return ProbePrm; }
+
 NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE Device, const GUID *Guid, const UNICODE_STRING *Name)
 {
     assert(Device == &DeviceState[0] && BtifInterface.ClaimSession && !BtifPublished && !Lock && !Name);
@@ -764,6 +805,10 @@ NTSTATUS ZwQueryValueKey(HANDLE Handle, UNICODE_STRING *Name, KEY_VALUE_INFORMAT
 
 NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, ULONG Type, PVOID Data, ULONG Size)
 {
+    if (NameIs(Name, L"MtkConnAcpiReadyStatus")) {
+        assert(Type == REG_DWORD && Size == sizeof(ULONG) && *(ULONG *)Data == STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
     static const wchar_t *const Record[] = {L"MtkConnStage", L"MtkConnStatus", L"MtkConnDetail"};
     KEY_STATE *Key = KeyOf(Handle);
     assert(!TitleIndex && Type == REG_DWORD && Data && Size == sizeof(ULONG));
@@ -1010,7 +1055,7 @@ NTSTATUS MtkConnStageWlanEmi(PDRIVER_OBJECT Object, ULONG Adie, PUCHAR Memory, S
     assert(Object == &DriverObject && Lock == 1 && Adie == START_ADIE && Memory == Emi);
     assert(Bytes == MTK_CONN_EMI_SIZE && !DeviceState[0].Ready && !DriverState.BtifToken);
     // An unavailable WLAN image must still allow the BT interface to start.
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+    return TestWlanFirmwareReady ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 NTSTATUS MtkConnLoadFirmware(PDRIVER_OBJECT Object, MTK_CONN_FIRMWARE *Firmware)
@@ -2306,6 +2351,50 @@ int main(void)
     assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);
     TestStartAttempt();
+
+    /* A closed PRM gate must not perform the hardware start. No durable
+       marker while waiting. Resume by a timer after PnP has completed. */
+    assert(Prepare() == STATUS_SUCCESS);
+    unsigned BeforePrmStart = Starts;
+    ProbePrm = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    assert(Enter() == STATUS_SUCCESS && Starts == BeforePrmStart &&
+           !ReadyLink && ReadyTimerArmed && !DeviceState[0].Ready);
+    Recorded(MtkConnStagePrmWait, STATUS_PRM_INTERFACE_INACCESSIBLE, 0);
+    NoMarker();
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(Starts == BeforePrmStart && !AcpiReadyMask && ReadyTimerArmed);
+    ProbePrm = STATUS_SUCCESS;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(Starts == BeforePrmStart + 1 && DeviceState[0].Ready && ReadyLink &&
+           AcpiReadyMask == CONN_RADIO_BT);
+    assert(Exit() == STATUS_SUCCESS && !ReadyLink && !ReadyTimerArmed);
+    Release(STATUS_SUCCESS);
+
+    TestWlanFirmwareReady = TRUE;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(AcpiReadyMask == (CONN_RADIO_WLAN | CONN_RADIO_BT));
+    TestWlanFirmwareReady = FALSE;
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+    BeforePrmStart = Starts - 1;
+
+    assert(Prepare() == STATUS_SUCCESS);
+    ProbePrm = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    assert(Enter() == STATUS_SUCCESS && ReadyTimerArmed);
+    DeviceState[0].PrmPolls = CONN_PRM_RETRY_POLLS - 1;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    Recorded(MtkConnStagePrmWait, STATUS_PRM_INTERFACE_INACCESSIBLE, CONN_PRM_RETRY_POLLS);
+    assert(!DeviceState[0].PrmPending && !ReadyLink && Starts == BeforePrmStart + 1);
+    assert(Exit() == STATUS_SUCCESS && !ReadyTimerArmed);
+    Release(STATUS_SUCCESS);
+
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && ReadyTimerArmed);
+    assert(Exit() == STATUS_SUCCESS);
+    ProbePrm = STATUS_SUCCESS;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(!DeviceState[0].PrmPending && !ReadyLink && Starts == BeforePrmStart + 1);
+    Release(STATUS_SUCCESS);
 
     // New drivers can start on the preceding five-resource firmware before
     // GSIV 442 is installed. The SCO and WLAN interrupts are still required.

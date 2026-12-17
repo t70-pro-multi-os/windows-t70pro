@@ -184,7 +184,7 @@ def main():
                  "/clang:-ivfsoverlay", "/clang:" + str(overlay), "/I" + str(SILICON / "Include"),
                  *["/imsvc" + str(folder) for folder in includes]]
         run(*flags, "/Tc" + str(WLAN_COMMAND), "/Fo" + str(work / "WlanCommand.obj"))
-        sources = (DRIVER, BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS,
+        sources = (DRIVER, PORT / "ConnAcpiReady.c", BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS,
                    RADIO_PDO, SCO_PACKET, SCO_STREAM, SCO_CVSD, PMIC, *CONN_CORE)
         objects = []
         for source in sources:

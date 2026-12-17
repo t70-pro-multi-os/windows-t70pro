@@ -215,6 +215,19 @@ static NTSTATUS PmicUnlock(MTK_CONN_PMIC *Pmic)
     return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
 }
 
+NTSTATUS MtkConnPmicProbeReady(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+    PRM_INTERFACE Interface = {0};
+    /* No module lock, firmware invocation or hardware access. Do not turn
+       on CONN's power/pins merely to discover Windows PRM is still closed. */
+    NTSTATUS Status = ExGetPrmInterface(PRM_INTERFACE_V1, &Interface);
+    if (Status != STATUS_SUCCESS) return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
+    return Interface.Version == PRM_INTERFACE_V1 && Interface.LockModule &&
+           Interface.UnlockModule && Interface.QueryHandler && Interface.InvokeHandler ?
+           STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+}
+
 NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
 {
     if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) {

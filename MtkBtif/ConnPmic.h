@@ -31,6 +31,8 @@ typedef struct {
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic);
 _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS MtkConnPmicProbeReady(VOID);
+_IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic);
 
 /* MTK_CONN_RAIL_IO PMIC callbacks. Context is the active MTK_CONN_PMIC. */
