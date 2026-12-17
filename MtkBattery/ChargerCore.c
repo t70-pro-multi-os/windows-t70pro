@@ -347,11 +347,16 @@ MtkChargerCorePolicy (
   *Target = T;
 }
 
+uint8_t
+MtkChargerCoreMaySourceVbus (uint8_t Reg03, uint8_t Reg0B)
+{
+  return (uint8_t)((Reg03 & REG03_OTG_CFG) != 0U || (Reg0B >> 5) == 7U);
+}
+
 static void
 Decode (MTK_CHARGER_CORE *Core)
 {
   const uint8_t *R = Core->Regs;
-  uint8_t VbusStat = (uint8_t)(R[REG_STATUS] >> 5);
 
   Core->VbusMv = (R[REG_VBUS_ADC] & 0x7FU) ? 2600U + 100U * (R[REG_VBUS_ADC] & 0x7FU) : 0U;
   /* REG0F can still contain a pre-suspend result. Report zero (unknown)
@@ -362,7 +367,7 @@ Decode (MTK_CHARGER_CORE *Core)
   Core->ChargeCurrentMa = 50U * (R[REG_ICHG_ADC] & 0x7FU);
   Core->Fault0C = R[REG_FAULT];
   /* Match ACAD.APST and ISON. A boost can make the VBUS ADC read good. */
-  Core->VbusPresent = (uint8_t)(!(R[REG_CONTROL3] & REG03_OTG_CFG) && VbusStat != 7U &&
+  Core->VbusPresent = (uint8_t)(!MtkChargerCoreMaySourceVbus(R[REG_CONTROL3], R[REG_STATUS]) &&
     ((R[REG_STATUS] & REG0B_PG) != 0U || (R[REG_VBUS_ADC] & REG11_VBUS_GD) != 0U));
 }
 
@@ -647,13 +652,20 @@ MtkChargerCoreSuspendInput (
   const MTK_CHARGER_CORE_IO *Io
   )
 {
-  uint8_t Before, After;
+  uint8_t Control, Status, Before, After;
 
   if (Core == NULL || Io == NULL || Io->Read == NULL || Io->Write == NULL)
     return MtkChargerCoreInvalid;
-  if (Io->Read(Io->Context, REG_INPUT, &Before) != 0) {
+  if (Io->Read(Io->Context, REG_CONTROL3, &Control) ||
+      Io->Read(Io->Context, REG_STATUS, &Status) ||
+      Io->Read(Io->Context, REG_INPUT, &Before)) {
     Core->ReadFailures++;
     return MtkChargerCoreIoError;
+  }
+  if (MtkChargerCoreMaySourceVbus(Control, Status)) {
+    Core->Regs[REG_CONTROL3] = Control;
+    Core->Regs[REG_STATUS] = Status;
+    return MtkChargerCoreBoostUnowned;
   }
   After = Before;
   if (!(Before & REG00_EN_HIZ)) {
@@ -691,7 +703,7 @@ MtkChargerCoreRestoreInput (
     return MtkChargerCoreIoError;
   }
   if (!MtkChargerCorePartSupported(Part)) return MtkChargerCoreUnsupported;
-  if ((Control & REG03_OTG_CFG) || (Status >> 5) == 7U) return MtkChargerCoreInvalid;
+  if (MtkChargerCoreMaySourceVbus(Control, Status)) return MtkChargerCoreInvalid;
   if (Input & REG00_EN_HIZ) {
     /* Keep EN_ILIM and any lower limit. Leave charge and thermal controls alone. */
     uint8_t Target = (uint8_t)((Input & 0x40U) | Min32(Input & 0x3FU, InputCode(USB_DEFAULT_MA)));
@@ -709,6 +721,19 @@ MtkChargerCoreRestoreInput (
   Core->SinkIsolationOwned = 0;
   Core->HaveTarget = 0;
   return MtkChargerCoreOk;
+}
+
+/* An inherited boost may still be running after a failed adoption. Its
+ * control and watchdog belong to the boost owner. */
+static MTK_CHARGER_CORE_RESULT
+DeferForBoost (MTK_CHARGER_CORE *Core)
+{
+  MtkChargerCoreForgetSource(Core);
+  Core->HaveTarget = 0;
+  Core->PinLevel = 0xFF;
+  Core->VbusPresent = 0;
+  Core->State = MtkChargerCoreBoosting;
+  return MtkChargerCoreBoostUnowned;
 }
 
 MTK_CHARGER_CORE_RESULT
@@ -748,8 +773,11 @@ MtkChargerCorePoll (
     Core->State = MtkChargerCoreBoosting;
     return Kick(Core, Io) ? MtkChargerCoreIoError : MtkChargerCoreOk;
   }
+  if (MtkChargerCoreMaySourceVbus(Core->Regs[REG_CONTROL3], Core->Regs[REG_STATUS]))
+    return DeferForBoost(Core);
   if (Inputs->InputValid && (Inputs->Input.Flags & MTK_CHARGER_INPUT_SUSPEND_SINK)) {
     Result = MtkChargerCoreSuspendInput(Core, Io);
+    if (Result == MtkChargerCoreBoostUnowned) return DeferForBoost(Core);
     if (Result != MtkChargerCoreOk) {
       Core->State = MtkChargerCoreFault;
       return Result;
@@ -775,7 +803,11 @@ MtkChargerCorePoll (
       Core->Bc12Attempts = 0;
       Core->Bc12UnknownResults = 0;
     }
-    if (Core->Bc12Attempts < 2U) RunBc12(Core, Io);
+    if (Core->Bc12Attempts < 2U) {
+      RunBc12(Core, Io);
+      if (MtkChargerCoreMaySourceVbus(Core->Regs[REG_CONTROL3], Core->Regs[REG_STATUS]))
+        return DeferForBoost(Core);
+    }
   }
 
   MtkChargerCorePolicy(Core, Inputs, &Target);

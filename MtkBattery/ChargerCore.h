@@ -111,7 +111,8 @@ typedef enum {
   MtkChargerCoreIoError,      /* register read failed: nothing written, no kick */
   MtkChargerCoreUnsupported,  /* not an SC89890H */
   MtkChargerCoreVerifyError,  /* written values did not read back: no kick */
-  MtkChargerCoreDataNotReady  /* charger can still own the USB data pins */
+  MtkChargerCoreDataNotReady, /* charger can still own the USB data pins */
+  MtkChargerCoreBoostUnowned  /* the hardware may source VBUS without an owner */
 } MTK_CHARGER_CORE_RESULT;
 
 void MtkChargerCoreInitialize(MTK_CHARGER_CORE *Core);
@@ -121,7 +122,8 @@ void MtkChargerCoreForgetSource(MTK_CHARGER_CORE *Core);
 void MtkChargerCorePolicy(MTK_CHARGER_CORE *Core, const MTK_CHARGER_CORE_INPUTS *Inputs,
                           MTK_CHARGER_CORE_TARGET *Target);
 /* One charging cycle: read, classify (BC1.2 when allowed), program, verify,
- * kick the watchdog. With OtgActive only the kick is written. */
+ * kick the watchdog. With OtgActive only the kick is written. A source
+ * indicated by the hardware without an owner defers charger writes. */
 MTK_CHARGER_CORE_RESULT MtkChargerCorePoll(MTK_CHARGER_CORE *Core, const MTK_CHARGER_CORE_IO *Io,
                                            const MTK_CHARGER_CORE_INPUTS *Inputs);
 /* Read REG00-REG14 into Core->Regs (no writes). */
@@ -136,5 +138,6 @@ MTK_CHARGER_CORE_RESULT MtkChargerCoreSuspendInput(MTK_CHARGER_CORE *Core,
 MTK_CHARGER_CORE_RESULT MtkChargerCoreRestoreInput(MTK_CHARGER_CORE *Core,
                                                  const MTK_CHARGER_CORE_IO *Io);
 uint8_t MtkChargerCorePartSupported(uint8_t Reg14);
+uint8_t MtkChargerCoreMaySourceVbus(uint8_t Reg03, uint8_t Reg0B);
 
 #endif

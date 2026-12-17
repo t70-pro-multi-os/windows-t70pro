@@ -175,6 +175,36 @@ static int TestDataLines(void) {
   return 0;
 }
 
+static int TestUnownedBoost(void)
+{
+  MTK_CHARGER_CORE Core;
+  CHIP Chip;
+  MTK_CHARGER_CORE_IO Io = {&Chip, ChipRead, ChipWrite, ChipPin, ChipDelay, ChipNow};
+  const MTK_CHARGER_CORE_INPUTS In =
+    Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+
+  for (unsigned SourceStatus = 0; SourceStatus < 2; ++SourceStatus) {
+    ChipReset(&Chip);
+    MtkChargerCoreInitialize(&Core);
+    Plug(&Chip, 5000);
+    Chip.Pin = 1;
+    if (SourceStatus) Chip.Regs[0x0B] = 0xE0U;
+    else Chip.Regs[0x03] |= 0x20U;
+
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreBoostUnowned);
+    CHECK(!Chip.Writes && !Chip.PinWrites && !Chip.Kicks && Chip.Pin == 1);
+    CHECK(Core.State == MtkChargerCoreBoosting && !Core.HaveTarget && !Core.VbusPresent);
+    CHECK(MtkChargerCoreSuspendInput(&Core, &Io) == MtkChargerCoreBoostUnowned);
+    CHECK(!Chip.Writes && !Core.SinkIsolationOwned);
+
+    Chip.Regs[0x03] &= (uint8_t)~0x20U;
+    Plug(&Chip, 5000);
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    CHECK(Core.VbusPresent && Chip.Pin == 0 && Chip.Kicks == 1);
+  }
+  return 0;
+}
+
 int main(void) {
   MTK_CHARGER_CORE Core;
   MTK_CHARGER_CORE_INPUTS In;
@@ -184,6 +214,7 @@ int main(void) {
   unsigned Writes;
 
   CHECK(TestDataLines() == 0);
+  CHECK(TestUnownedBoost() == 0);
 
   /* The first poll can enable continuous conversion. It must not use
    * the value left in REG0F before that write as a current VSYS sample. */
@@ -244,14 +275,24 @@ int main(void) {
     Chip.TimeoutDetection = Failure == 1;
     Chip.Bc12Result = Failure == 2 ? 0 : Failure == 3 ? 7 : 5;
     if (Failure == 4) Chip.FailDetection = 1;
+    if (Failure == 3) {
+      /* VBUS_STAT changed to OTG during BC1.2. No charger writes follow
+       * the two detection setup writes once source evidence arrives. */
+      CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreBoostUnowned);
+      CHECK(!Core.Bc12Done && Core.Bc12Runs == 1 && !Core.VbusPresent);
+      CHECK(Chip.Writes == 2 && !Chip.PinWrites && !Chip.Kicks);
+      CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreBoostUnowned);
+      CHECK(Chip.Writes == 2 && !Chip.PinWrites && !Chip.Kicks && Core.Bc12Runs == 1);
+      continue;
+    }
     for (unsigned Poll = 0; Poll < 4; ++Poll) {
       CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-      CHECK(!Core.Bc12Done && InputMa(&Chip) == (Failure == 3 ? 100U : 500U) && ChargeMa(&Chip) == 480);
-      CHECK(Core.VbusPresent == (Failure != 3));
+      CHECK(!Core.Bc12Done && InputMa(&Chip) == 500 && ChargeMa(&Chip) == 480);
+      CHECK(Core.VbusPresent);
       CHECK(VindpmMv(&Chip) == 4600 && Core.Bc12Attempts <= 2);
       if (Failure == 4) Chip.FailDetection = 0;
     }
-    CHECK(Core.Bc12Runs == ((Failure == 1 || Failure == 3) ? 1U : 2U));
+    CHECK(Core.Bc12Runs == (Failure == 1 ? 1U : 2U));
     Chip.Now = Core.Bc12LastAttemptMs + 29999;
     Chip.FailDetection = 0;
     Chip.Bc12Result = 2;
@@ -261,8 +302,8 @@ int main(void) {
     CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Core.Bc12Done);
     In.Input.Flags = 0;
     CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-    if (Failure == 1 || Failure == 3) {
-      /* A pending trigger or an OTG indication still forbids a new run. */
+    if (Failure == 1) {
+      /* A pending trigger still forbids a new run. */
       CHECK(!Core.Bc12Done && Core.Bc12Runs == 1);
     } else {
       CHECK(Core.Bc12Done && Core.Bc12 == MtkChargerBc12Cdp && InputMa(&Chip) == 1500);
