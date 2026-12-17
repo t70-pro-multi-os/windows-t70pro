@@ -1467,8 +1467,33 @@ static void PrmNotRun(void) {
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && LockCalls==1 && !Delays);
 }
 
+static void GaugeReleaseContention(void) {
+    uint64_t Lease=0;
+
+    Reset();
+    CHECK(MtkSpmPmicPrmAcquireGaugeLease(&Lease)==MaliOk && Lease);
+    ULONG InitialLocks=LockCalls, InitialUnlocks=UnlockCalls;
+    PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
+    PrmRefuseOperation=MtkPmicBrokerReleaseGaugeLease;
+    PrmRefuseInvoke=2;
+    CHECK(MtkSpmPmicPrmReleaseGaugeLease(Lease)==MaliOk);
+    CHECK(PrmRefusals==2 && Delays==2 && LockCalls==InitialLocks+3 &&
+          UnlockCalls==InitialUnlocks+3 && !Core.GaugeLeaseToken && !LockHeld && !PmicClientState);
+
+    Reset(); Lease=0;
+    CHECK(MtkSpmPmicPrmAcquireGaugeLease(&Lease)==MaliOk && Lease);
+    PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
+    PrmRefuseOperation=MtkPmicBrokerReleaseGaugeLease;
+    PrmRefuseInvoke=0xffffffffU;
+    CHECK(MtkSpmPmicPrmReleaseGaugeLease(Lease)==MaliBusy && Delays==50 &&
+          Core.GaugeLeaseToken==Lease && !LockHeld && !PmicClientState);
+    PrmRefuseInvoke=0;
+    CHECK(MtkSpmPmicPrmReleaseGaugeLease(Lease)==MaliOk && !Core.GaugeLeaseToken);
+}
+
 int TestMain(void) {
     PrmNotRun();if(Failure)return (int)Failure;
+    GaugeReleaseContention();if(Failure)return (int)Failure;
     BatteryCurrentPrmApi();if(Failure)return (int)Failure;
     BatteryCurrentStockUnitsApi();if(Failure)return (int)Failure;
     BatteryTemperatureTransaction();if(Failure)return (int)Failure;

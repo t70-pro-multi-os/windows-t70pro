@@ -105,16 +105,19 @@ static BOOLEAN PmicPrmIsBusy(NTSTATUS Status) {
 static BOOLEAN PmicPrmNotRun(NTSTATUS Status) {
     return Status==STATUS_PRM_INTERFACE_INACCESSIBLE || PmicPrmIsBusy(Status);
 }
-/* TRUE after a 1 ms pause, until 50 ms after the first (*Since, MAXULONGLONG before it). */
-static BOOLEAN PmicPrmContended(NTSTATUS Status,ULONGLONG *Since) {
+/* TRUE after a 1 ms pause, up to the retry budget measured from *Since. */
+static BOOLEAN PmicPrmRetryPause(ULONGLONG *Since) {
     LARGE_INTEGER Delay;
     ULONGLONG Now;
-    if(!PmicPrmIsBusy(Status) || KeGetCurrentIrql()!=PASSIVE_LEVEL)return FALSE;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return FALSE;
     Now=PmicNow();
     if(*Since==MAXULONGLONG)*Since=Now;
     if(Now<*Since || Now-*Since>=PMIC_PRM_CONTENDED_LIMIT_100NS)return FALSE;
     Delay.QuadPart=-PMIC_PRM_CONTENDED_PAUSE_100NS;
     return KeDelayExecutionThread(KernelMode,FALSE,&Delay)==STATUS_SUCCESS;
+}
+static BOOLEAN PmicPrmContended(NTSTATUS Status,ULONGLONG *Since) {
+    return PmicPrmIsBusy(Status) && PmicPrmRetryPause(Since);
 }
 static NTSTATUS PmicPrmSession(NTSTATUS Status) {
     return PmicPrmNotRun(Status)?Status:PmicPrmExact(Status);
@@ -974,13 +977,12 @@ Exit:
     return Result;
 }
 
-MALI_RESULT MtkSpmPmicPrmReleaseGaugeLease(uint64_t LeaseToken) {
+static MALI_RESULT PmicPrmReleaseGaugeOnce(uint64_t LeaseToken) {
     PRM_INTERFACE Interface;
     MTK_PMIC_BROKER_REQUEST Request;
     BOOLEAN Locked=FALSE,Pinned=FALSE,Invoked=FALSE;
     NTSTATUS Status;
     MALI_RESULT Result;
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !LeaseToken)return MaliInvalid;
     Result=PmicKeyClientEnter();
     if(Result!=MaliOk)return Result;
     Result=PmicKeyOpen(&Interface,&Locked);
@@ -1015,6 +1017,18 @@ MALI_RESULT MtkSpmPmicPrmReleaseGaugeLease(uint64_t LeaseToken) {
 Exit:
     Result=PmicKeyClose(&Interface,&Locked,Pinned,Result);
     PmicKeyClientLeave();
+    return Result;
+}
+
+MALI_RESULT MtkSpmPmicPrmReleaseGaugeLease(uint64_t LeaseToken) {
+    MALI_RESULT Result;
+    ULONGLONG Since;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !LeaseToken)return MaliInvalid;
+    Since=PmicNow();
+    /* Retry only an unexecuted release. Close the session between attempts
+       so a sibling client can finish its operation. */
+    do Result=PmicPrmReleaseGaugeOnce(LeaseToken);
+    while(Result==MaliBusy && PmicPrmRetryPause(&Since));
     return Result;
 }
 
