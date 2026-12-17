@@ -1449,6 +1449,11 @@ Exit:
 
 MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid) {
+    return MtkSpmPmicPrmReadBatterySnapshotEx(Snapshot,TemperatureInvalid,NULL);
+}
+
+MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotEx(
+    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly) {
     static const MTK_GAUGE_IO Io={
         &PmicBatteryCurrentContext,NULL,NULL,PmicBatteryCurrentRead16,PmicBatteryCurrentWrite16
     };
@@ -1456,10 +1461,11 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
     MTK_GAUGE_VOLTAGE_TRIM Trim;
     uint64_t Lease=0;
     BOOLEAN Retain=FALSE,TrimLoaded=FALSE;
-    BOOLEAN TemperatureConversionFailed=FALSE;
+    BOOLEAN TemperatureConversionFailed=FALSE,Partial=FALSE;
     MTK_GAUGE_RESULT GaugeStatus;
     MALI_RESULT Status,ReleaseStatus;
     if(TemperatureInvalid)*TemperatureInvalid=0;
+    if(VoltageOnly)*VoltageOnly=0;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Snapshot)return MaliInvalid;
     if(InterlockedCompareExchange(&PmicBatteryCurrentBusy,1,0)!=0)return MaliBusy;
     if(InterlockedCompareExchange(&PmicBatteryBifRestoreFault,0,0)!=0 ||
@@ -1496,6 +1502,18 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
         Status=MaliFault;
     } else if(GaugeStatus==MtkGaugeBusy) {
         Status=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliBusy:PmicBatteryCurrentContext.LastStatus;
+        if(VoltageOnly && PmicBatteryCurrentContext.LastStatus==MaliOk &&
+           !PmicBatteryGaugeCore.Owned && !PmicBatteryGaugeCore.Quarantined &&
+           MtkGaugeCalibrateVoltage(Sample.BatteryAdcRaw,Sample.ChipTemperatureAdcRaw,
+                                    &Trim,&Sample.BatteryVoltageMv)==MtkGaugeOk) {
+            /* The successful FG control read saw a foreign latch. The
+               gauge core did not write it; do not acquire it or run BIF. */
+            Partial=TRUE;
+            Sample.ThermistorAdcRaw=0;
+            Sample.CurrentRaw=0;
+            Status=MaliOk;
+            goto Release;
+        }
     } else if(GaugeStatus==MtkGaugeTimeout) {
         Status=MaliTimeout;
     } else if(GaugeStatus==MtkGaugeInvalid) {
@@ -1541,8 +1559,10 @@ Release:
         PmicBatteryVoltageTrim=Trim;
         PmicBatteryVoltageTrimValid=TRUE;
     }
-    if(Status==MaliOk)*Snapshot=Sample;
-    else if(TemperatureConversionFailed && TemperatureInvalid)*TemperatureInvalid=1;
+    if(Status==MaliOk) {
+        *Snapshot=Sample;
+        if(Partial && VoltageOnly)*VoltageOnly=1;
+    } else if(TemperatureConversionFailed && TemperatureInvalid)*TemperatureInvalid=1;
 Exit:
     InterlockedExchange(&PmicBatteryCurrentBusy,0);
     return Status;

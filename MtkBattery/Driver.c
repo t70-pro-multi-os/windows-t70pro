@@ -506,19 +506,23 @@ BatterySample (
 {
   MTK_PMIC_BATTERY_SNAPSHOT Pmic;
   MALI_RESULT Snapshot;
-  uint8_t TemperatureInvalid = 0;
+  uint8_t TemperatureInvalid = 0, VoltageOnly = 0;
   uint16_t VoltageMv = 0;
   int32_t Value = 0;
 
   RtlZeroMemory(Sample, sizeof(*Sample));
   Sample->Time100ns = Now;
   RtlZeroMemory(&Pmic, sizeof(Pmic));
-  Snapshot = MtkSpmPmicPrmReadBatterySnapshot(&Pmic, &TemperatureInvalid);
+  Snapshot = MtkSpmPmicPrmReadBatterySnapshotEx(&Pmic, &TemperatureInvalid, &VoltageOnly);
   if (Diagnose) {
     Device->Diag.SnapshotResult = Snapshot;
   }
   if (Snapshot == MaliOk) {
     Sample->VoltageMv = Pmic.BatteryVoltageMv;
+    if (VoltageOnly) {
+      if (Diagnose) Device->Diag.DegradedSamples++;
+      return MaliOk;
+    }
     Sample->CurrentStockUnits = Pmic.BatteryCurrentStockUnits;
     Sample->TemperatureDeciC = Pmic.BatteryTemperatureDeciC;
     Sample->Flags = MTK_BATTERY_SAMPLE_CURRENT_VALID | MTK_BATTERY_SAMPLE_TEMPERATURE_VALID;
