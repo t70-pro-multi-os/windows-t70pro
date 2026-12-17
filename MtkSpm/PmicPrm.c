@@ -27,6 +27,7 @@ static ULONGLONG PmicNow(void)
 #define PMIC_PRM_TIMEOUT_100NS 100000ULL
 #define PMIC_PRM_POLL_DELAY_US 10U
 #define PMIC_PRM_MAX_POLLS 1000U
+#define PMIC_PRM_MAX_RESUMES MTK_PMIC_BROKER_MAX_RESUMES
 #define PMIC_PRM_CONTENDED_PAUSE_100NS 10000LL
 #define PMIC_PRM_CONTENDED_LIMIT_100NS 500000ULL
 #define PMIC_KEY_STATUS_ADDRESS 0x91CU
@@ -234,6 +235,26 @@ static NTSTATUS PmicPrmCall(PRM_INTERFACE *Interface,
        Request->Result>MtkPmicBrokerResultExhausted)return STATUS_DATA_ERROR;
     return STATUS_SUCCESS;
 }
+/* Asks the firmware to re-arm the deadline of the unfinished job this
+ * driver owns. Nothing is replayed: the job continues from its journal on
+ * the next Step. Firmware without this operation answers Invalid, which
+ * keeps the previous behaviour. */
+static BOOLEAN PmicPrmResume(PRM_INTERFACE *Interface,uint64_t Generation)
+{
+    MTK_PMIC_BROKER_REQUEST Request;
+    BOOLEAN Invoked=FALSE;
+    NTSTATUS Status;
+
+    RtlZeroMemory(&Request,sizeof(Request));
+    Request.Size=sizeof(Request);Request.Version=MTK_PMIC_BROKER_VERSION;
+    Request.Operation=MtkPmicBrokerResume;Request.Generation=Generation;
+    Status=PmicPrmCall(Interface,&Request,MtkPmicBrokerResume,Generation,0,0,&Invoked);
+    return (BOOLEAN)(Status==STATUS_SUCCESS &&
+                     Request.Result==MtkPmicBrokerResultInProgress &&
+                     Request.State==MtkPmicBrokerStatePending &&
+                     Request.Generation==Generation);
+}
+
 static MALI_RESULT PmicBrokerTransaction(uint32_t Operation,uint32_t Address,
                                          uint16_t WriteValue,uint16_t *ReadValue,
                                          MTK_PMIC_KEY_SNAPSHOT *KeySnapshot) {
@@ -241,7 +262,7 @@ static MALI_RESULT PmicBrokerTransaction(uint32_t Operation,uint32_t Address,
     MTK_PMIC_BROKER_REQUEST Request;
     ULONGLONG Started;
     uint64_t Generation=0;
-    uint32_t Polls;
+    uint32_t Polls,Resumes=0;
     BOOLEAN IsRead=Operation==MtkPmicBrokerBeginRead;
     BOOLEAN IsWrite=Operation==MtkPmicBrokerBeginWrite;
     BOOLEAN IsKeySnapshot=Operation==MtkPmicBrokerBeginKeySnapshot;
@@ -308,23 +329,31 @@ static MALI_RESULT PmicBrokerTransaction(uint32_t Operation,uint32_t Address,
     }
     if(!Generation) {Result=MaliBusy;goto Exit;}
 
+StepAgain:
     for(;Polls<PMIC_PRM_MAX_POLLS;Polls++) {
         RtlZeroMemory(&Request,sizeof(Request));
         Request.Size=sizeof(Request);Request.Version=MTK_PMIC_BROKER_VERSION;
         Request.Operation=MtkPmicBrokerStep;Request.Generation=Generation;
         Status=PmicPrmCall(&Interface,&Request,MtkPmicBrokerStep,Generation,0,0,&Invoked);
         if(Status==STATUS_DEVICE_BUSY) {
-            if(PmicNow()-Started>=PMIC_PRM_TIMEOUT_100NS) {Result=MaliTimeout;goto Exit;}
+            if(PmicNow()-Started>=PMIC_PRM_TIMEOUT_100NS)goto StepExpired;
             KeStallExecutionProcessor(PMIC_PRM_POLL_DELAY_US);continue;
         }
         if(Status!=STATUS_SUCCESS) {Result=MaliFault;goto Exit;}
-        if(Request.State==MtkPmicBrokerStateFault) {Result=MaliFault;goto Exit;}
+        if(Request.State==MtkPmicBrokerStateFault) {
+            /* A deadline fault of the job this driver owns can be resumed. */
+            if(Request.Result==MtkPmicBrokerResultTimeout && Request.Generation==Generation &&
+               Resumes<PMIC_PRM_MAX_RESUMES && PmicPrmResume(&Interface,Generation)) {
+                Resumes++;Started=PmicNow();Polls=0;goto StepAgain;
+            }
+            Result=MaliFault;goto Exit;
+        }
         if(Request.Generation!=Generation || Request.Address!=ResponseAddress ||
            (IsWrite && Request.Value!=ExpectedValue)) {Result=MaliFault;goto Exit;}
         if(Request.Result==MtkPmicBrokerResultInProgress && Request.State==MtkPmicBrokerStatePending) {
             if(((IsRead || IsKeySnapshot) && Request.Value!=0) ||
                (IsWrite && Request.Value!=ExpectedValue)) {Result=MaliFault;goto Exit;}
-            if(PmicNow()-Started>=PMIC_PRM_TIMEOUT_100NS) {Result=MaliTimeout;goto Exit;}
+            if(PmicNow()-Started>=PMIC_PRM_TIMEOUT_100NS)goto StepExpired;
             KeStallExecutionProcessor(PMIC_PRM_POLL_DELAY_US);continue;
         }
         if(Request.State!=MtkPmicBrokerStateDone) {Result=MaliFault;goto Exit;}
@@ -347,7 +376,16 @@ static MALI_RESULT PmicBrokerTransaction(uint32_t Operation,uint32_t Address,
         }
         Done=TRUE;break;
     }
-    if(!Done) {Result=MaliTimeout;goto Exit;}
+    if(Done)goto StepDone;
+StepExpired:
+    /* The firmware job is still unfinished. Ask the firmware to re-arm its
+     * deadline and keep stepping, instead of abandoning the job and pinning
+     * the PRM module for the rest of the boot. Nothing is replayed. */
+    if(Resumes<PMIC_PRM_MAX_RESUMES && PmicPrmResume(&Interface,Generation)) {
+        Resumes++;Started=PmicNow();Polls=0;goto StepAgain;
+    }
+    Result=MaliTimeout;goto Exit;
+StepDone:
     OperationResult=Result;
 
     for(Polls=0;Polls<PMIC_PRM_MAX_POLLS;Polls++) {
