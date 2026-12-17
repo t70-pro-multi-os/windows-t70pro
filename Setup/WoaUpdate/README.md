@@ -24,6 +24,15 @@ state before dispatch. The index checks these drivers together. On an
 existing installation, stage this set and restart before switching to the
 new device IDs, so Windows has an input driver available at first boot.
 
+## Recovering unbound radio devices
+
+After restarting, run \`Install.cmd /repair-radios\` if Windows still shows
+Code 28 for the WLAN or modem. This mode uses the verified package for a
+present HANA67B0 or HANA67B8 device, lets Windows select the driver by rank,
+and checks the expected service and device status afterward. The log records
+a restart request or any device that still needs attention. Resolve a WCN0
+start error before retrying WLAN that remains absent.
+
 ## Rebuilding from the matching release
 
 With Python 3.11 or later and lz4 on the build host, run these commands

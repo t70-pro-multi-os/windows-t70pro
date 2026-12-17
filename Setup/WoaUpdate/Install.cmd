@@ -5,7 +5,9 @@ set "HERE=%~dp0"
 title T70 Pro - Install on restart
 set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-"%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HERE%Stage-Set.ps1"
+set "T70INSTALLMODE="
+if /i "%~1"=="/repair-radios" set "T70INSTALLMODE=-RepairRadios"
+"%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HERE%Stage-Set.ps1" %T70INSTALLMODE%
 set "RC=%errorlevel%"
 if not "%RC%"=="0" echo FAILED. Do not flash a new boot image.
 pause

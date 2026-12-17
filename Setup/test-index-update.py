@@ -219,6 +219,7 @@ class SetTests(unittest.TestCase):
         second = "Drivers/MtkWlan/wifi_ram_code_soc2_2_1d_1.BIN"
         self.file(first, b"same firmware")
         other = self.file(second, b"same firmware")
+        self.file("Drivers/MtkConn/WIFI_RAM_CODE_soc2_2_1e_1.bin", b"1e firmware")
         manifest, count = index(self.root)
         self.assertEqual(count, 5)
         self.assertIn(first.encode(), manifest)
@@ -226,6 +227,29 @@ class SetTests(unittest.TestCase):
         other.write_bytes(b"different firmware")
         with self.assertRaisesRegex(ValueError, "collision"):
             index(self.root)
+
+    def test_wlan_requires_conn_and_both_firmware_bins(self):
+        self.add_driver("MtkWlan")
+        with self.assertRaisesRegex(ValueError, "requires MtkConn"):
+            index(self.root)
+        self.add_driver("MtkConn")
+        with self.assertRaisesRegex(ValueError, r"WIFI_RAM_CODE_soc2_2_1d_1\.bin"):
+            index(self.root)
+        self.file("Drivers/MtkConn/WIFI_RAM_CODE_soc2_2_1d_1.bin", b"1d")
+        with self.assertRaisesRegex(ValueError, r"WIFI_RAM_CODE_soc2_2_1e_1\.bin"):
+            index(self.root)
+        # Shared staging in MtkConn satisfies MtkWlan without duplicating files in MtkWlan/.
+        self.file("Drivers/MtkConn/WIFI_RAM_CODE_soc2_2_1e_1.bin", b"1e")
+        self.assertEqual(index(self.root)[1], 5)
+        self.file("Drivers/MtkWlan/WIFI_RAM_CODE_soc2_2_1e_1.bin", b"1e")
+        self.assertEqual(index(self.root)[1], 5)
+
+    def test_modem_requires_spm(self):
+        self.add_driver("MtkMdm")
+        with self.assertRaisesRegex(ValueError, "requires MtkSpm"):
+            index(self.root)
+        self.add_driver("MtkSpm")
+        self.assertEqual(index(self.root)[1], 5)
 
     def test_gnss_engine_and_unicode_audio_inf(self):
         self.add_driver('MtkGnss')

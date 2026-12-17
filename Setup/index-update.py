@@ -128,6 +128,16 @@ def build_index(root):
             raise ValueError("Conflicting display providers")
         if "mtkspm.inf" not in seen:
             raise ValueError("GPU package requires MtkSpm")
+    if "mtkwlan.inf" in seen:
+        if "mtkconn.inf" not in seen:
+            raise ValueError("WLAN package requires MtkConn")
+        wlan_bins = {"wifi_ram_code_soc2_2_1d_1.bin", "wifi_ram_code_soc2_2_1e_1.bin"}
+        if not wlan_bins.issubset(seen):
+            raise ValueError(
+                "WLAN package requires both WIFI_RAM_CODE_soc2_2_1d_1.bin and WIFI_RAM_CODE_soc2_2_1e_1.bin"
+            )
+    if "mtkmdm.inf" in seen and "mtkspm.inf" not in seen:
+        raise ValueError("Modem package requires MtkSpm")
     if any({"HANA67AF", "HANA67B1"} & ids for ids, _ in camera_bindings.values()):
         for name, (required_ids, minimum) in AUX_CAMERA_BINDINGS.items():
             ids, version = camera_bindings.get(name, (set(), ()))
