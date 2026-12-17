@@ -44,8 +44,9 @@ typedef struct {
   BOOLEAN Uncertain;   /* a job was accepted but its outcome is unknown */
 } MTK_CAPTURE_PMIC;
 /* PASSIVE_LEVEL, serialized by the capture owner; zero-initialized context.
- * Acquire locks the PRM module, checks that Query advertises exactly the
- * audio lease and takes it. An uncertain job keeps the lease and module. */
+ * The firmware lease spans codec ownership; pin the OS PRM module only across
+ * each complete job so CONN, BAT0 and UFS can share the module between calls.
+ * An uncertain job or ambiguous unlock keeps the lease and module pinned. */
 NTSTATUS MtkCapturePmicAcquire(MTK_CAPTURE_PMIC *Pmic);
 /* Same transaction protocol with the headphone-only allowlist. */
 NTSTATUS MtkHeadphonePmicAcquire(MTK_CAPTURE_PMIC *Pmic);

@@ -69,7 +69,7 @@ static MTK_PMIC_BROKER Broker;
 static MTK_CAPTURE_PMIC Pmic;
 static uint16_t Registers[0x8000];
 static unsigned Channel,Data,Response,Writes,Invocations,Locks,Unlocks,Pauses;
-static unsigned IgnoreWrite,LoseOperation,OtherOwned,FailStatusRead,Legacy,RefuseLock,RefuseInvoke;
+static unsigned IgnoreWrite,LoseOperation,OtherOwned,FailStatusRead,FailStepStatusRead,Legacy,RefuseLock,RefuseInvoke;
 static unsigned RefuseOperation,BusyQuery,RejectDuplex;
 static NTSTATUS RefuseStatus,GetStatus,LockStatus,UnlockStatus;
 static ULONGLONG Time;
@@ -79,7 +79,7 @@ static const GUID Handler=MTK_CAPTURE_PMIC_GUID;
 static MTK_PMIC_BROKER_IO_STATUS WacsRead(void *C,uint32_t Offset,uint32_t *Value){
   CHECK(C==&Broker);
   switch(Offset){
-  case 0x8A8:if(FailStatusRead){--FailStatusRead;return MtkPmicBrokerIoFailed;}*Value=0x8000U | (Channel<<1);break;
+  case 0x8A8:if(FailStatusRead){--FailStatusRead;return MtkPmicBrokerIoFailed;}if(FailStepStatusRead&&Channel){--FailStepStatusRead;return MtkPmicBrokerIoFailed;}*Value=0x8000U | (Channel<<1);break;
   case 0x894:*Value=Response;break;
   default:CHECK(0);return MtkPmicBrokerIoFailed;
   }
@@ -161,7 +161,7 @@ static void Reset(void){
   Registers[0x0088]|=0x0FFF;Registers[0x07AC]|=0xDFFF;Registers[0x2292]|=0xFF00;Registers[0x22CC]|=0x00FF;
   Registers[0x2422]|=0xFFC0;Registers[0x2424]|=0xDAFF;Registers[0x220C]|=0xFFF9;
   Channel=Data=Response=Writes=Invocations=Locks=Unlocks=Pauses=0;
-  IgnoreWrite=LoseOperation=OtherOwned=FailStatusRead=Legacy=RefuseLock=RefuseInvoke=0;
+  IgnoreWrite=LoseOperation=OtherOwned=FailStatusRead=FailStepStatusRead=Legacy=RefuseLock=RefuseInvoke=0;
   RefuseOperation=BusyQuery=RejectDuplex=0;RefuseStatus=GetStatus=LockStatus=UnlockStatus=STATUS_SUCCESS;Irql=PASSIVE_LEVEL;
 }
 static int32_t AfeUpdate(void *C,uint32_t O,uint32_t M,uint32_t V,uint32_t Verify){
@@ -279,7 +279,7 @@ static void DuplexSessions(void){
         CHECK(MtkHeadphoneCodecStart(Hp)==STATUS_SUCCESS);
       }
       CHECK(Registers[0x2288]&1);
-      CHECK(M.Gate&&Locks==1&&!Unlocks&&Broker.AudioLeaseVersion==MTK_DUPLEX_PMIC_VERSION);
+      CHECK(M.Gate&&Locks>0&&Locks==Unlocks&&Broker.AudioLeaseVersion==MTK_DUPLEX_PMIC_VERSION);
     }
     CHECK(Registers[0x228e]==1 && (Registers[0x2408]&0x0fff)==0xaff);
     CHECK(Registers[0x239c]==(Input==MtkCaptureInputHeadset?0x0065:0x0064));
@@ -299,9 +299,9 @@ static void DuplexSessions(void){
           else CHECK(Registers[0x239a]==0x21);
         }
       }
-      if(!I)CHECK(M.Gate&&Locks==1&&!Unlocks&&(Registers[0x2288]&1));
+      if(!I)CHECK(M.Gate&&Locks>0&&Locks==Unlocks&&(Registers[0x2288]&1));
     }
-    CHECK(Locks==1&&Unlocks==1&&!Broker.AudioLeaseToken);
+    CHECK(Locks>0&&Locks==Unlocks&&!Broker.AudioLeaseToken);
     CHECK(M.Gate==((Order&3)==3)&&M.AddaSets==(unsigned)((Order&3)!=3)&&M.AddaClears==M.AddaSets);
     CHECK(Registers[0x239c]==0x0064);
     CHECK(Registers[0x2394]==Snapshot[0x2394]&&Registers[0x2288]==Snapshot[0x2288]&&
@@ -328,7 +328,7 @@ int main(void){
   /* A whole capture session: lease, stock power-up and power-down, release. */
   Reset();
   uint16_t Before[0x8000];memcpy(Before,Registers,sizeof Before);
-  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS&&Pmic.Lease&&Pmic.ModuleLocked&&Locks==1&&!Unlocks);
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS&&Pmic.Lease&&!Pmic.ModuleLocked&&Locks==1&&Unlocks==1);
   CHECK(Broker.AudioLeaseToken==Pmic.Lease);
   Registers[0x23A0]=0x0A0A;
   MTK_CAPTURE_UPLINK_RESULT U=MtkCaptureUplinkPowerUp(&Uplink);
@@ -342,9 +342,10 @@ int main(void){
   /* Every codec field is back where it started. */
   for(unsigned A=0;A<0x8000;A++)CHECK(Registers[A]==Before[A]||A==0x23A0);
   unsigned Lease=(unsigned)Pmic.Lease;
-  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS&&!Pmic.Lease&&!Pmic.ModuleLocked&&Unlocks==1);
+  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS&&!Pmic.Lease&&!Pmic.ModuleLocked&&Locks==Unlocks&&Unlocks>1);
   CHECK(!Broker.AudioLeaseToken&&Broker.State==MtkPmicBrokerStateIdle);
-  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS&&Unlocks==1);
+  unsigned U0=Unlocks;
+  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS&&Unlocks==U0);
   /* A later session gets a fresh lease. */
   CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS&&Pmic.Lease>Lease);
   CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_BUSY);
@@ -403,11 +404,15 @@ int main(void){
   CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0)==STATUS_DEVICE_NOT_READY);
   CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_DEVICE_NOT_READY&&Locks==Unlocks+1&&Pmic.Lease);
   CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_NOT_READY);
-  /* A broker fault (WACS status read failed) is uncertain too. */
+  /* An unready WACS status read before Begin takes the journal returns Busy
+   * and retries cleanly; a status read failure during Step faults the broker
+   * and keeps the lease and module pinned. */
   Reset();
   CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS);
   FailStatusRead=1;
-  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0001)!=STATUS_SUCCESS&&Pmic.Uncertain);
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0001)==STATUS_SUCCESS&&!Pmic.Uncertain&&!Pmic.ModuleLocked);
+  FailStepStatusRead=1;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0000)!=STATUS_SUCCESS&&Pmic.Uncertain&&Pmic.ModuleLocked&&Locks==Unlocks+1);
 
   /* Firmware without the audio lease. */
   Reset();Legacy=1;
@@ -463,21 +468,21 @@ int main(void){
   /* The opaque codec handle the capture stream holds for one RUN. */
   Reset();Allocations=Frees=0;
   MTK_CAPTURE_CODEC *Codec=(MTK_CAPTURE_CODEC *)1;
-  CHECK(MtkCaptureCodecOpen(NULL,&Codec)==STATUS_SUCCESS&&Codec&&Allocations==1&&Locks==1);
+  CHECK(MtkCaptureCodecOpen(NULL,&Codec)==STATUS_SUCCESS&&Codec&&Allocations==1&&Locks==1&&Unlocks==1&&!Codec->Pmic.ModuleLocked);
   uint32_t Read=0;
   CHECK(MtkCaptureCodecUpdate(Codec,0x2394,1,1)==STATUS_SUCCESS&&Registers[0x2394]==1);
   CHECK(MtkCaptureCodecRead(Codec,0x2394,&Read)==STATUS_SUCCESS&&Read==1);
   CHECK(MtkCaptureCodecUpdate(Codec,0x2394,1,0)==STATUS_SUCCESS);
   CHECK(MtkCaptureCodecUpdate(NULL,0x2394,1,1)==STATUS_INVALID_PARAMETER);
   CHECK(MtkCaptureCodecRead(Codec,0x2394,NULL)==STATUS_INVALID_PARAMETER);
-  CHECK(MtkCaptureCodecClose(Codec)==STATUS_SUCCESS&&Frees==1&&Unlocks==1&&!Broker.AudioLeaseToken);
+  CHECK(MtkCaptureCodecClose(Codec)==STATUS_SUCCESS&&Frees==1&&Locks==Unlocks&&!Broker.AudioLeaseToken);
   CHECK(MtkCaptureCodecClose(NULL)==STATUS_SUCCESS);
   /* Fifty RUN/PAUSE leases in a row, each fully released. */
   for(unsigned N=0;N<50;N++){
     CHECK(MtkCaptureCodecOpen(NULL,&Codec)==STATUS_SUCCESS);
     CHECK(MtkCaptureCodecClose(Codec)==STATUS_SUCCESS);
   }
-  CHECK(Allocations==51&&Frees==51&&Locks==51&&Unlocks==51);
+  CHECK(Allocations==51&&Frees==51&&Locks==Unlocks&&Locks>=102);
   /* Refusals free the handle; no allocation means nothing to free. */
   Broker.AudioLeaseToken=99;
   CHECK(MtkCaptureCodecOpen(NULL,&Codec)==STATUS_DEVICE_BUSY&&!Codec&&Frees==52);
@@ -492,6 +497,24 @@ int main(void){
   unsigned F=Frees;
   CHECK(MtkCaptureCodecClose(Codec)==STATUS_DEVICE_NOT_READY&&Frees==F&&Locks==Unlocks+1);
   free(Codec);
+  /* Foreign module lock (STATUS_PRM_MODULE_ALREADY_LOCKED) is retried as contention
+   * without unlocking on the foreign owner's behalf. */
+  Reset();LockStatus=STATUS_PRM_MODULE_ALREADY_LOCKED;
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_BUSY&&Pauses==50&&!Locks&&!Unlocks&&!Pmic.ModuleLocked&&!Pmic.Uncertain);
+  LockStatus=STATUS_SUCCESS;
+  /* Scoped pin stays unlocked between jobs; a foreign lock during Read returns
+   * busy cleanly and a later Read succeeds once the lock is free. */
+  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS&&!Pmic.ModuleLocked&&Locks==Unlocks);
+  LockStatus=STATUS_PRM_MODULE_ALREADY_LOCKED;Pauses=0;
+  CHECK(MtkCapturePmicRead(&Pmic,0x2388,&Value)==STATUS_DEVICE_BUSY&&Pauses==50&&!Pmic.Uncertain&&!Pmic.ModuleLocked&&Locks==Unlocks);
+  LockStatus=STATUS_SUCCESS;
+  CHECK(MtkCapturePmicRead(&Pmic,0x2388,&Value)==STATUS_SUCCESS&&!Pmic.ModuleLocked&&Locks==Unlocks);
+  /* An ambiguous unlock failure quarantines the context and keeps the module pinned. */
+  UnlockStatus=STATUS_IO_DEVICE_ERROR;
+  CHECK(MtkCapturePmicUpdate(&Pmic,0x2394,1,1)==STATUS_IO_DEVICE_ERROR&&Pmic.Uncertain&&Pmic.ModuleLocked&&Locks==Unlocks+1);
+  UnlockStatus=STATUS_SUCCESS;
+  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_DEVICE_NOT_READY&&Locks==Unlocks+1);
+
   puts("CapturePmicTest passed");
   return 0;
 }
