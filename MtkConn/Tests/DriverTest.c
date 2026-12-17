@@ -99,7 +99,7 @@ typedef struct {
 static KEY_STATE Keys[2];
 static unsigned KeyOpens, KeyCloses;
 static BOOLEAN ExpectRecoveryArm, RecoveryMarkerPending, RecoveryArmFlushed;
-static BOOLEAN KeyFail, SetFail;
+static BOOLEAN KeyFail, SetFail, FlushFail;
 /* Simulated reset: the durable key state when the marker first reaches CrashAt. */
 static ULONG CrashAt;
 static BOOLEAN Crashed;
@@ -861,6 +861,7 @@ NTSTATUS ZwDeleteValueKey(HANDLE Handle, UNICODE_STRING *Name)
 NTSTATUS ZwFlushKey(HANDLE Handle)
 {
     KEY_STATE *Key = KeyOf(Handle);
+    if (FlushFail) return STATUS_INSUFFICIENT_RESOURCES;
     ++Key->Flushes;
     Key->DurablePresent = Key->Present;
     Key->DurableMarker = Key->Marker;
@@ -1494,11 +1495,12 @@ static VOID TestWlanInterrupt(VOID)
     assert(WlanInterface.SetInterrupt(Context, Token, TRUE) == STATUS_SUCCESS && WlanInterruptCreates == Creates + 2);
     assert(WlanInterface.SetInterrupt(Context, Token + 1, FALSE) == STATUS_INVALID_PARAMETER && WlanConnected);
     unsigned Reads = WlanMmioReads, Writes = WlanMmioWrites;
+    assert(!WlanIsr(0) && !DeviceState[0].WlanDpc.Queued);
     assert(WlanIsr(0x1000U) && !*WLAN_STATUS);
     assert(WlanIsr(0x2000U) && !*WLAN_STATUS);
     assert(!WlanIsr(MAXULONG) && *WLAN_STATUS == MAXULONG);
     assert(!WlanIsr(CONN_WLAN_DEAD_SAMPLE) && *WLAN_STATUS == CONN_WLAN_DEAD_SAMPLE);
-    assert(WlanMmioReads == Reads + 4 && WlanMmioWrites == Writes + 2 &&
+    assert(WlanMmioReads == Reads + 5 && WlanMmioWrites == Writes + 2 &&
            !WlanCallbacks && DeviceState[0].WlanDpc.Queued);
 
     // Release drains pending delivery before it drops the client reference.
@@ -1787,30 +1789,32 @@ static void TestStartAttempt(void)
     Keys[0].VersionType = REG_DWORD;
     DeleteMarker();
 
-    // Registry failures never block a start.
-    Writes = Keys[0].Writes;
-    Flushes = Keys[0].Flushes;
+    // No reads, maps or power transitions without a durable restart guard.
+    unsigned GuardMaps = InfraMaps, HardwareStarts = Starts;
     KeyFail = TRUE;
-    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && DeviceState[0].Ready);
-    assert(Exit() == STATUS_SUCCESS);
-    Release(STATUS_SUCCESS);
-    assert(Keys[0].Writes == Writes && Keys[0].Flushes == Flushes);
+    assert(Prepare() == STATUS_DEVICE_NOT_READY && !DeviceState[0].OwnsHardware);
     KeyFail = FALSE;
     SetFail = TRUE;
-    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && DeviceState[0].Ready);
-    assert(Exit() == STATUS_SUCCESS);
-    Release(STATUS_SUCCESS);
-    assert(Keys[0].Writes == Writes && Keys[0].Flushes == Flushes);
+    assert(Prepare() == STATUS_DEVICE_NOT_READY && !DeviceState[0].OwnsHardware);
     SetFail = FALSE;
+    FlushFail = TRUE;
+    assert(Prepare() == STATUS_DEVICE_NOT_READY && !DeviceState[0].OwnsHardware);
+    FlushFail = FALSE;
+    assert(InfraMaps == GuardMaps && Starts == HardwareStarts);
+    assert(Prepare() == STATUS_SUCCESS);
+    SetFail = TRUE;
+    assert(Enter() == STATUS_DEVICE_NOT_READY && !DeviceState[0].Ready && Starts == HardwareStarts);
+    SetFail = FALSE;
+    Release(STATUS_SUCCESS);
     NoMarker();
-    // Above PASSIVE_LEVEL the registry is never opened and nothing is refused.
+    // Above PASSIVE_LEVEL the registry is never opened.
     unsigned Opens = KeyOpens;
     ULONG Previous = 1;
     RaisedIrql = 2;
     ConnAttemptStage(&Pdos[0], MtkConnStageEmi);
     ConnAttemptEnd(&Pdos[0]);
     ConnRecordStart(&Pdos[0], MtkConnStageEmi, STATUS_IO_TIMEOUT, 0);
-    assert(ConnAttemptBegin(&Pdos[0], &Previous) == STATUS_SUCCESS && !Previous);
+    assert(ConnAttemptBegin(&Pdos[0], &Previous) == STATUS_DEVICE_NOT_READY && !Previous);
     RaisedIrql = 0;
     assert(KeyOpens == Opens);
     StartStop();
