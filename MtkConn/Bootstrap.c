@@ -639,7 +639,9 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         return STATUS_INVALID_DEVICE_STATE;
     }
     Owner->StartAdie = 0;
-    Owner->StartPmicFailed = FALSE;
+    Owner->StartPmicFailed = Owner->StartPmicUnwound = FALSE;
+    Owner->StartPmicStep = MtkConnPmicStepNone;
+    Owner->StartPmicStatus = Owner->StartPmicUnlockStatus = STATUS_SUCCESS;
     Owner->ProgressSet = NULL;
     Progress(Owner, MtkConnStageEmi);
     NTSTATUS Status = ReserveEmi(Owner);
@@ -667,6 +669,10 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     Status = MtkConnPmicAcquire(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
         Owner->StartPmicFailed = TRUE;
+        Owner->StartPmicStep = Owner->Pmic.LastAcquireStep;
+        Owner->StartPmicStatus = Owner->Pmic.LastAcquireFailure != STATUS_SUCCESS ?
+            Owner->Pmic.LastAcquireFailure : Status;
+        Owner->StartPmicUnlockStatus = Owner->Pmic.LastAcquireUnlock;
         goto Fail;
     }
 
@@ -719,6 +725,7 @@ Fail:
     // the same way; report it apart from the stage that failed.
     Progress(Owner, MtkConnStageStop);
     NTSTATUS Cleanup = MtkConnStop(Owner);
+    Owner->StartPmicUnwound = Owner->StartPmicFailed && Cleanup == STATUS_SUCCESS;
     return Cleanup == STATUS_SUCCESS ? Status : Cleanup;
 }
 

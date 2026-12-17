@@ -66,7 +66,7 @@ typedef struct {
     volatile LONG PrmPending;
     ULONG PrmPolls;
     ULONG ReadyRadioMask;
-    BOOLEAN PublishOnly;
+    BOOLEAN PublishOnly, EverStarted, PrmAcquireRecorded;
     WDFINTERRUPT ScoInterrupt;
     volatile LONG ScoInterruptReady;
     // Queue, token and the physical gate are protected by ScoInterrupt's lock.
@@ -1538,7 +1538,7 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     }
     Driver->Owner = Device;
     Context->OwnsHardware = TRUE;
-    Context->Ready = FALSE;
+    Context->Ready = Context->EverStarted = FALSE;
     Context->ProviderLost = Context->Closing = Context->SurpriseRemoved = FALSE;
     Context->ScoInterrupt = NULL;
     Context->ScoInterruptReady = 0;
@@ -1658,12 +1658,19 @@ NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
     return Status;
 }
 
-static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
+static BOOLEAN ConnPrmMayWait(NTSTATUS Status)
+{
+    return Status == STATUS_PRM_INTERFACE_INACCESSIBLE ||
+           Status == STATUS_PRM_CONCURRENT_OPERATION;
+}
+
+static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire)
 {
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
     MTK_CONN_BOOTSTRAP *Hardware = &Driver->Hardware;
     NTSTATUS Status;
+    *RetryAcquire = FALSE;
     MTK_CONN_POWER_INTERFACE Power = {0};
     MTK_CONN_PINS_INTERFACE Pins = {0};
     MTK_GPS_LNA_INTERFACE Lna = {0};
@@ -1694,9 +1701,18 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
             if (Hardware->StartPmicFailed) {
                 /* Keep the original subcall and failure even when PRM
                    unlock or the hardware unwind overrides the result. */
-                ULONG Diag[] = {Hardware->Pmic.LastAcquireStep,
-                               (ULONG)Hardware->Pmic.LastAcquireFailure,
-                               (ULONG)Hardware->Pmic.LastAcquireUnlock};
+                ULONG Diag[] = {Hardware->StartPmicStep,
+                               (ULONG)Hardware->StartPmicStatus,
+                               (ULONG)Hardware->StartPmicUnlockStatus};
+                // Only a first-start timing refusal with a proven clean
+                // unwind can re-enter the startup state machine. In
+                // particular, never retry an unlock failure or a retained lease.
+                *RetryAcquire = !Context->EverStarted && Hardware->StartPmicUnwound &&
+                    ConnPrmMayWait(Hardware->StartPmicStatus) && Status == Hardware->StartPmicStatus &&
+                    Hardware->StartPmicUnlockStatus == STATUS_SUCCESS &&
+                    !Hardware->Emi && !Hardware->PowerToken && !Hardware->PinsToken &&
+                    !Hardware->Pmic.Lease && !Hardware->Pmic.ModuleLocked &&
+                    !Hardware->Pmic.Uncertain && !Hardware->ScoIrqMaskCaptured;
                 const WCHAR *Names[] = {L"MtkConnPmicStage", L"MtkConnPmicStatus", L"MtkConnPmicUnlockStatus"};
                 HANDLE Key;
                 if (NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
@@ -1730,6 +1746,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
             ConnSetScoInterruptReady(Context, Context->Ready);
             ConnSetWakeInterruptReady(Context, Context->Ready);
             if (Context->Ready) {
+                Context->EverStarted = TRUE;
                 Context->BtifSession = 0;
                 Context->WlanUnsafe = FALSE;
             }
@@ -1753,12 +1770,6 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail)
         return Cleanup;
     }
     return ExactStatus(Status);
-}
-
-static BOOLEAN ConnPrmMayWait(NTSTATUS Status)
-{
-    return Status == STATUS_PRM_INTERFACE_INACCESSIBLE ||
-           Status == STATUS_PRM_CONCURRENT_OPERATION;
 }
 
 static VOID ConnCancelPrm(WDFDEVICE Device)
@@ -1791,6 +1802,14 @@ static VOID ConnExposeAcpiRadios(WDFDEVICE Device)
     }
 }
 
+static BOOLEAN ConnRetryPrmPoll(CONN_DEVICE *Context, WDFTIMER Timer)
+{
+    if (++Context->PrmPolls >= CONN_PRM_RETRY_POLLS) return FALSE;
+    if (InterlockedCompareExchange(&Context->PrmPending, 0, 0))
+        (void)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
+    return TRUE;
+}
+
 VOID ConnPrmReadyTimer(WDFTIMER Timer)
 {
     WDFDEVICE Device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
@@ -1802,17 +1821,18 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
         return;
     }
     NTSTATUS Status = MtkConnPmicProbeReady();
-    if (ConnPrmMayWait(Status) && ++Context->PrmPolls < CONN_PRM_RETRY_POLLS) {
-        if (InterlockedCompareExchange(&Context->PrmPending, 0, 0))
-            (void)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
-        return;
-    }
+    if (ConnPrmMayWait(Status) && ConnRetryPrmPoll(Context, Timer)) return;
     if (!InterlockedCompareExchange(&Context->PrmPending, 0, 0)) return;
     if (Status == STATUS_SUCCESS) {
         ULONG Detail = 0;
         if (ConnAttemptOpen(Device, MtkConnStagePrmWait, FALSE)) {
-            Status = ConnStart(Device, &Detail);
+            BOOLEAN RetryAcquire;
+            Status = ConnStart(Device, &Detail, &RetryAcquire);
             ConnAttemptClose(Device, Status, Detail, TRUE);
+            if (RetryAcquire) {
+                Context->PrmAcquireRecorded = TRUE;
+                if (ConnRetryPrmPoll(Context, Timer)) return;
+            }
         } else {
             Status = STATUS_DEVICE_NOT_READY;
             ConnRecordStart(WdfDeviceWdmGetPhysicalDevice(Device), MtkConnStagePrmWait, Status, 0);
@@ -1822,7 +1842,9 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
             WdfDeviceSetDeviceInterfaceStateEx(Device, &GUID_DEVINTERFACE_MTK_CONN_BTIF, NULL, TRUE);
             ConnExposeAcpiRadios(Device);
         }
-    } else {
+    } else if (!Context->PrmAcquireRecorded || !ConnPrmMayWait(Status)) {
+        // Do not replace a real acquire-stage record with a transient
+        // probe result when the same retry budget expires.
         ConnRecordStart(WdfDeviceWdmGetPhysicalDevice(Device), MtkConnStagePrmWait,
                         Status, Context->PrmPolls);
     }
@@ -1841,20 +1863,22 @@ NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
     NTSTATUS Status = STATUS_SUCCESS;
     ULONG Detail = DriverFor(Device)->Hardware.Adie;
     if (!Context->Ready) {
+        BOOLEAN RetryAcquire = FALSE;
         Status = MtkConnPmicProbeReady();
-        if (ConnPrmMayWait(Status)) {
-            ConnMark(Device, MtkConnStagePrmWait);
-            ConnAttemptClose(Device, Status, 0, FALSE);
+        BOOLEAN WaitForProbe = ConnPrmMayWait(Status);
+        if (Status == STATUS_SUCCESS) Status = ConnStart(Device, &Detail, &RetryAcquire);
+        else ConnMark(Device, MtkConnStagePrmWait);
+        if (WaitForProbe || RetryAcquire) {
+            ConnAttemptClose(Device, Status, Detail, FALSE);
             Context->PrmPolls = 0;
             Context->PublishOnly = FALSE;
+            Context->PrmAcquireRecorded = RetryAcquire;
             InterlockedExchange(&Context->PrmPending, 1);
             (void)WdfTimerStart(Context->PrmTimer, WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
             /* Let Windows complete PnP so it can open global PRM. The
                device interface and ACPI children remain unavailable. */
             return STATUS_SUCCESS;
         }
-        if (Status == STATUS_SUCCESS) Status = ConnStart(Device, &Detail);
-        else ConnMark(Device, MtkConnStagePrmWait);
     }
     ConnAttemptClose(Device, Status, Detail, TRUE);
     if (Status == STATUS_SUCCESS) {

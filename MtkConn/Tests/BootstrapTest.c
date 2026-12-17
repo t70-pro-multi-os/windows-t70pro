@@ -436,6 +436,8 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
 {
     CHECK(PowerLease && PinLease && !PmicActive && !Pmic->Lease);
     if (FailPmic) {
+        Pmic->LastAcquireStep = MtkConnPmicStepAcquireRails;
+        Pmic->LastAcquireFailure = STATUS_PRM_INTERFACE_INACCESSIBLE;
         return STATUS_PRM_INTERFACE_INACCESSIBLE;
     }
     PmicActive = Pmic->Lease = PMIC_TOKEN;
@@ -1191,6 +1193,11 @@ int main(int Argc, char **Argv)
     FailPins = 0;
     FailPmic = 1;
     CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_PRM_INTERFACE_INACCESSIBLE);
+    CHECK(Device.StartPmicFailed && Device.StartPmicUnwound && !Device.Emi &&
+          !Device.PowerToken && !Device.PinsToken && !Device.Pmic.ModuleLocked && !Device.Pmic.Uncertain);
+    CHECK(Device.StartPmicStep == MtkConnPmicStepAcquireRails &&
+          Device.StartPmicStatus == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Device.StartPmicUnlockStatus == STATUS_SUCCESS && Device.Pmic.LastAcquireStep == MtkConnPmicStepNone);
     FailPmic = 0;
     CHECK(!Grant && !Board.Writes && Allocs == 3 && Frees == 3);
     Closed();

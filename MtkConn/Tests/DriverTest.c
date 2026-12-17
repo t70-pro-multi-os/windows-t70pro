@@ -35,6 +35,7 @@ static BOOLEAN NoGpio, DuplicateSoc, FailGpioQuery, FailFirmware, FailStop, Fail
 static BOOLEAN LateLnaAvailable, LoseProviderDuringLnaQuery;
 static unsigned LateLnaQueries, LateLnaAttaches;
 static NTSTATUS StartStatus;
+static BOOLEAN TestPmicAcquireFailure, TestDirtyPmic;
 static BOOLEAN FailRelationsAllocation;
 static unsigned ScoInterruptLockDepth;
 static ULONG Reset;
@@ -93,7 +94,7 @@ typedef struct {
     BOOLEAN VersionPresent, DurableVersionPresent;
     ULONG Version, DurableVersion, VersionType, VersionLength;
     BOOLEAN Recorded;
-    ULONG Record[3], WlanEmiStatus;
+    ULONG Record[3], PmicRecord[3], WlanEmiStatus;
     unsigned Writes, Flushes;
 } KEY_STATE;
 static KEY_STATE Keys[2];
@@ -843,6 +844,14 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
             return STATUS_SUCCESS;
         }
     }
+    static const wchar_t *const PmicNames[] = {
+        L"MtkConnPmicStage", L"MtkConnPmicStatus", L"MtkConnPmicUnlockStatus"};
+    for (unsigned Index = 0; Index < RTL_NUMBER_OF(PmicNames); ++Index) {
+        if (NameIs(Name, PmicNames[Index])) {
+            memcpy(&Key->PmicRecord[Index], Data, sizeof(ULONG));
+            return STATUS_SUCCESS;
+        }
+    }
     assert(0);
     return STATUS_INVALID_PARAMETER;
 }
@@ -952,6 +961,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFA
     assert(Hardware->Progress == ConnProgress && Hardware->ProgressContext == &DeviceState[0]);
     Observe();
     Hardware->StartAdie = 0;
+    Hardware->StartPmicFailed = Hardware->StartPmicUnwound = FALSE;
     Hardware->Power = *Power;
     Hardware->Pins = *Pins;
     ReferenceInterface(Power->Header.Context);
@@ -965,6 +975,16 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFA
         Hardware->Progress(Hardware->ProgressContext, Stage);
         assert(Lock == 1 && DeviceState[0].Stage == Stage);
         Observe();
+    }
+    if (TestPmicAcquireFailure) {
+        assert(StartLast == MtkConnStagePinLease && StartStatus != STATUS_SUCCESS);
+        Hardware->StartPmicFailed = TRUE;
+        Hardware->StartPmicStep = MtkConnPmicStepAcquireRails;
+        Hardware->StartPmicStatus = StartStatus;
+        Hardware->StartPmicUnlockStatus = STATUS_SUCCESS;
+        Hardware->Progress(Hardware->ProgressContext, MtkConnStageStop);
+        if (MtkConnStop(Hardware) == STATUS_SUCCESS) Hardware->StartPmicUnwound = TRUE;
+        if (TestDirtyPmic) Hardware->Pmic.Uncertain = TRUE;
     }
     if (StartStatus == STATUS_SUCCESS) {
         Hardware->Adie = Hardware->StartAdie;
@@ -2399,6 +2419,62 @@ int main(void)
     ConnPrmReadyTimer(DeviceState[0].PrmTimer);
     assert(!DeviceState[0].PrmPending && !ReadyLink && Starts == BeforePrmStart + 1);
     Release(STATUS_SUCCESS);
+
+    /* ExGet succeeded but reserving PMIC rails was not yet available.
+       Repeated clean refusals keep stage and original PRM return, and
+       eventually expose the radios only after a successful retry. */
+    assert(Prepare() == STATUS_SUCCESS);
+    BeforePrmStart = Starts;
+    StartLast = MtkConnStagePinLease;
+    StartStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    TestPmicAcquireFailure = TRUE;
+    assert(Enter() == STATUS_SUCCESS && Starts == BeforePrmStart + 1 &&
+           ReadyTimerArmed && !ReadyLink && !DriverState.Hardware.Emi);
+    Recorded(MtkConnStagePinLease, STATUS_PRM_INTERFACE_INACCESSIBLE, 0);
+    assert(Keys[0].PmicRecord[0] == MtkConnPmicStepAcquireRails &&
+           Keys[0].PmicRecord[1] == (ULONG)STATUS_PRM_INTERFACE_INACCESSIBLE &&
+           Keys[0].PmicRecord[2] == (ULONG)STATUS_SUCCESS);
+    NoMarker();
+    ReadyTimerArmed = FALSE; // The one-shot has fired.
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(ReadyTimerArmed && !ReadyLink && DeviceState[0].PrmPolls == 1U &&
+           Starts == BeforePrmStart + 2 && !DriverState.Hardware.Emi);
+    Recorded(MtkConnStagePinLease, STATUS_PRM_INTERFACE_INACCESSIBLE, 0);
+    TestPmicAcquireFailure = FALSE;
+    StartLast = MtkConnStageCheck;
+    StartStatus = STATUS_SUCCESS;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(Starts == BeforePrmStart + 3 && ReadyLink && DeviceState[0].Ready);
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+
+    /* A retained or uncertain PMIC must never re-enter initialization. */
+    assert(Prepare() == STATUS_SUCCESS);
+    BeforePrmStart = Starts;
+    TestPmicAcquireFailure = TestDirtyPmic = TRUE;
+    StartLast = MtkConnStagePinLease;
+    StartStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    assert(Enter() == STATUS_PRM_INTERFACE_INACCESSIBLE && !ReadyTimerArmed &&
+           !ReadyLink && Starts == BeforePrmStart + 1);
+    DeviceState[0].Hardware->Pmic.Uncertain = FALSE;
+    Release(STATUS_SUCCESS);
+    TestDirtyPmic = FALSE;
+
+    /* The original acquire record survives timeout of the same poll budget. */
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
+    DeviceState[0].PrmPolls = CONN_PRM_RETRY_POLLS - 1;
+    ProbePrm = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    Recorded(MtkConnStagePinLease, STATUS_PRM_INTERFACE_INACCESSIBLE, 0);
+    assert(!ReadyTimerArmed && !DeviceState[0].PrmPending && !ReadyLink);
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+    ProbePrm = STATUS_SUCCESS;
+    StartLast = MtkConnStageCheck;
+    TestPmicAcquireFailure = FALSE;
+    StartStatus = STATUS_SUCCESS;
+    NoMarker();
 
     // New drivers can start on the preceding five-resource firmware before
     // GSIV 442 is installed. The SCO and WLAN interrupts are still required.

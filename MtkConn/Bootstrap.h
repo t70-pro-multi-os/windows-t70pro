@@ -95,7 +95,10 @@ typedef struct {
     ULONG ProgressStage;
     const MTK_CONN_ROM_SET *ProgressSet;
     ULONG StartAdie;
-    BOOLEAN StartPmicFailed;
+    /* Saved before Stop clears the PMIC lease and its diagnostic state. */
+    BOOLEAN StartPmicFailed, StartPmicUnwound;
+    MTK_CONN_PMIC_STEP StartPmicStep;
+    NTSTATUS StartPmicStatus, StartPmicUnlockStatus;
 } MTK_CONN_BOOTSTRAP;
 
 /*
