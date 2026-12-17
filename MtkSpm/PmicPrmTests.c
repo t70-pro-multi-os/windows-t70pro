@@ -335,8 +335,10 @@ static NTSTATUS TestInvokeHandler(LPGUID HandlerGuid,PVOID ParameterBuffer,ULONG
 }
 static KIRQL TestCurrentIrql(void) {return (KIRQL)CurrentIrql;}
 static ULONGLONG TestQueryInterruptTime(void) {return Time100ns;}
+static ULONG FsmClearAfterStalls;
 static VOID TestStall(ULONG Microseconds) {
     CHECK(Microseconds==10 && LockHeld==1);++Stalls;
+    if(FsmClearAfterStalls && (ULONG)Stalls>=FsmClearAfterStalls) {FsmClearAfterStalls=0;Fsm=0;}
     if(ReenterOnStall) {
         uint16_t Value=0xa55a;ReenterOnStall=0;
         ReenterResult=MtkSpmPmicPrmRead16(0x1520,&Value);
@@ -571,7 +573,7 @@ static void KeySnapshotTransactions(void) {
 
     Reset();PmicRegisters[0x19e/2]=1U<<2;PmicRegisters[0x91c/2]=0x0102;
     PmicRegisters[0x28/2]=0x0304;
-    ForceBusy[MtkPmicBrokerStep]=PMIC_PRM_MAX_POLLS+1;
+    ForceBusy[MtkPmicBrokerStep]=(PMIC_PRM_MAX_POLLS+1)*(MTK_PMIC_BROKER_MAX_RESUMES+1);
     Snapshot.GroupStatus=0x1357;Snapshot.TopStatus=0x2468;
     CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliTimeout &&
           Snapshot.GroupStatus==0x1357 && Snapshot.TopStatus==0x2468 &&
@@ -650,6 +652,65 @@ static void InterfaceFailures(void) {
         CHECK(GetCalls==Gets && LockCalls==Locks && UnlockCalls==Unlocks && InvokeCalls==Invokes);
     }
 }
+static MTK_PMIC_BROKER_RESULT TestBrokerCall(uint16_t Operation,uint64_t Generation,
+                                             int Owned,MTK_PMIC_BROKER_REQUEST *Request) {
+    RtlZeroMemory(Request,sizeof(*Request));
+    Request->Size=sizeof(*Request);Request->Version=MTK_PMIC_BROKER_VERSION;
+    Request->Operation=Operation;Request->Generation=Generation;
+    return MtkPmicBrokerHandle(&Core,&BrokerIo,Owned,Request);
+}
+static void ResumeAfterSlowWrap(void) {
+    MTK_PMIC_BROKER_REQUEST Request;
+    MTK_PMIC_BROKER_RESULT Result=MtkPmicBrokerResultInProgress;
+    uint16_t Value=0xa55a;
+    unsigned Round;
+    /* A wrapper that stays busy past one deadline and then recovers: the
+       driver resumes its own job, finishes it and releases the module. */
+    Reset();PmicRegisters[0x1520/2]=0x1234;Fsm=2;
+    FsmClearAfterStalls=PMIC_PRM_MAX_POLLS+PMIC_PRM_MAX_POLLS/2;
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0x1234);
+    CHECK(OperationCalls[MtkPmicBrokerResume]==1 && FsmClearAfterStalls==0);
+    CHECK(Core.Generation==1 && Core.State==MtkPmicBrokerStateIdle);
+    CHECK(PmicClientState==0 && LockHeld==0 && UnlockCalls==1);
+    Value=0; /* The next transaction starts clean. */
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0x1234);
+    CHECK(Core.ResumeCount==0 && Core.Generation>1 && PmicClientState==0);
+    /* A wrapper that never recovers: the grants are bounded and the job
+       stays in the journal exactly as before. */
+    Reset();PmicRegisters[0x1520/2]=0x1234;Fsm=2;Value=0xa55a;
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliTimeout && Value==0xa55a);
+    CHECK(Core.State==MtkPmicBrokerStatePending &&
+          Core.ResumeCount==MTK_PMIC_BROKER_MAX_RESUMES);
+    CHECK(OperationCalls[MtkPmicBrokerResume]==8 && PmicClientState==2);
+    CHECK(TestBrokerCall(MtkPmicBrokerResume,0,0,&Request)==MtkPmicBrokerResultInvalid);
+    CHECK(TestBrokerCall(MtkPmicBrokerResume,Core.Generation+1,0,&Request)==
+          MtkPmicBrokerResultStaleGeneration);
+    CHECK(TestBrokerCall(MtkPmicBrokerResume,Core.Generation,1,&Request)==
+          MtkPmicBrokerResultBusy);
+    CHECK(TestBrokerCall(MtkPmicBrokerResume,Core.Generation,0,&Request)==
+          MtkPmicBrokerResultExhausted);
+    CHECK(Core.State==MtkPmicBrokerStatePending &&
+          Core.ResumeCount==MTK_PMIC_BROKER_MAX_RESUMES);
+    /* The firmware deadline fault is the only fault that resumes. */
+    TimeUs+=1;
+    CHECK(TestBrokerCall(MtkPmicBrokerStep,Core.Generation,0,&Request)==
+          MtkPmicBrokerResultTimeout);
+    CHECK(Core.State==MtkPmicBrokerStateFault &&
+          Core.FaultCause==(uint32_t)MtkPmicBrokerResultTimeout);
+    Core.FaultCause=(uint32_t)MtkPmicBrokerResultIoError;
+    CHECK(TestBrokerCall(MtkPmicBrokerResume,Core.Generation,0,&Request)==
+          MtkPmicBrokerResultWrongState);
+    Core.FaultCause=(uint32_t)MtkPmicBrokerResultTimeout;Core.ResumeCount=0;
+    CHECK(TestBrokerCall(MtkPmicBrokerResume,Core.Generation,0,&Request)==
+          MtkPmicBrokerResultInProgress);
+    CHECK(Core.State==MtkPmicBrokerStatePending && Core.FaultCause==0 &&
+          Core.ResumeCount==1);
+    Fsm=0;
+    for(Round=0;Round<256 && Result==MtkPmicBrokerResultInProgress;Round++)
+        Result=TestBrokerCall(MtkPmicBrokerStep,Core.Generation,0,&Request);
+    CHECK(Result!=MtkPmicBrokerResultInProgress &&
+          Request.State==MtkPmicBrokerStateDone && Request.Value==0x1234);
+}
 static void MalformedAndTimeout(void) {
     uint16_t Value;
     for(ULONG Field=CorruptSize;Field<=CorruptReserved;Field++) {
@@ -675,7 +736,8 @@ static void MalformedAndTimeout(void) {
     Value=0xa55a;
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliTimeout && Value==0xa55a);
     CHECK(Core.Generation==1 && Core.State==MtkPmicBrokerStatePending && !UnlockCalls);
-    CHECK(InvokeCalls<=PMIC_PRM_MAX_POLLS+2 && Stalls<=PMIC_PRM_MAX_POLLS);
+    CHECK(InvokeCalls<=(PMIC_PRM_MAX_POLLS+2)*(MTK_PMIC_BROKER_MAX_RESUMES+1) &&
+          Stalls<=PMIC_PRM_MAX_POLLS*(MTK_PMIC_BROKER_MAX_RESUMES+1));
     CHECK(PmicClientState==2 && LockHeld==1 && UnlockCalls==0);
 }
 
@@ -1536,6 +1598,7 @@ int TestMain(void) {
     SharedBusyAndAddressPolicy();if(Failure)return (int)Failure;
     InterfaceFailures();if(Failure)return (int)Failure;
     MalformedAndTimeout();if(Failure)return (int)Failure;
+    ResumeAfterSlowWrap();if(Failure)return (int)Failure;
     KeyIrqLeaseTransactions();if(Failure)return (int)Failure;
     KeyIrqSiblingAndLocalTokens();if(Failure)return (int)Failure;
     KeyIrqFailuresAndPublication();return (int)Failure;
