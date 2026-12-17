@@ -410,8 +410,10 @@ int main(void){
    * and keeps the lease and module pinned. */
   Reset();
   CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_SUCCESS);
+  uint64_t GenerationBeforeReadyRetry=Broker.Generation;
   FailStatusRead=1;
   CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0001)==STATUS_SUCCESS&&!Pmic.Uncertain&&!Pmic.ModuleLocked);
+  CHECK(Broker.Generation==GenerationBeforeReadyRetry+1U);
   FailStepStatusRead=1;
   CHECK(MtkCapturePmicUpdate(&Pmic,0x2388,0x0001,0x0000)!=STATUS_SUCCESS&&Pmic.Uncertain&&Pmic.ModuleLocked&&Locks==Unlocks+1);
 
