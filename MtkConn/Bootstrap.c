@@ -12,6 +12,14 @@
 #define CONN_RESET_FIELD 0x1000U
 #define CONN_RESET_PRESERVE 0x00ffefffU
 #define CONN_DRAM_BASE 0x40000000ULL
+/* Stock MT6789 consys_reset_emi_coredump() owns only this range. */
+#define CONN_COREDUMP_OFFSET 0x88000U
+#define CONN_COREDUMP_BYTES  0xc8000U
+#define CONN_EMI_IO_WORDS 64U
+_Static_assert(CONN_COREDUMP_OFFSET + CONN_COREDUMP_BYTES <= MTK_CONN_EMI_SIZE &&
+               CONN_COREDUMP_BYTES % (CONN_EMI_IO_WORDS * sizeof(ULONG)) == 0,
+               "stock coredump region fits aligned EMI transfers");
+
 /* Stock mtk-btcvsd-snd mediatek,offset: INFRACFG_AO +0xf00, bit 11. */
 #define CONN_SCO_IRQ_MASK_OFFSET MTK_CONN_SCO_IRQ_MASK_OFFSET
 #define CONN_SCO_IRQ_MASK MTK_CONN_SCO_IRQ_MASK
@@ -367,19 +375,23 @@ static PUCHAR EmiRange(MTK_CONN_BOOTSTRAP *Owner, ULONGLONG Address, unsigned Si
 
 static int WriteEmi(void *Context, unsigned long long Address, const unsigned char *Data, unsigned Size)
 {
-    RomProgress(Context, Data);
     PUCHAR Target = EmiRange(Context, Address, Size);
-    if (!Target) {
+    if (!Data || !Target || ((Address | Size | (SIZE_T)Data) & (sizeof(ULONG) - 1U))) {
         return STATUS_INVALID_PARAMETER;
     }
-    RtlCopyMemory(Target, Data, Size);
+    RomProgress(Context, Data);
+    // Like stock memcpy_toio: explicit I/O instead of a generic memory copy.
+    // Retain the one WC mapping; never alias it with a conflicting attribute.
+    WRITE_REGISTER_BUFFER_ULONG((volatile ULONG *)Target, (PULONG)Data, Size / sizeof(ULONG));
     return STATUS_SUCCESS;
 }
 
 static int ReadEmi(void *Context, unsigned long long Address, unsigned char *Data, unsigned Size)
 {
     PUCHAR Source = EmiRange(Context, Address, Size);
-    if (!Source) {
+    ULONG Words[CONN_EMI_IO_WORDS];
+    if (!Data || !Source || Size > sizeof(Words) ||
+        ((Address | Size) & (sizeof(ULONG) - 1U))) {
         return STATUS_INVALID_PARAMETER;
     }
     MTK_CONN_BOOTSTRAP *Owner = Context;
@@ -387,8 +399,19 @@ static int ReadEmi(void *Context, unsigned long long Address, unsigned char *Dat
     if (Owner->ProgressSet && Stage >= MtkConnStageRomBluetooth && Stage <= MtkConnStageRomMcu) {
         Progress(Owner, MtkConnStageReadbackBluetooth + Stage - MtkConnStageRomBluetooth);
     }
-    RtlCopyMemory(Data, Source, Size);
+    READ_REGISTER_BUFFER_ULONG((volatile ULONG *)Source, Words, Size / sizeof(ULONG));
+    RtlCopyMemory(Data, Words, Size);
     return STATUS_SUCCESS;
+}
+
+static void ResetCoredumpEmi(MTK_CONN_BOOTSTRAP *Owner)
+{
+    ULONG Zero[CONN_EMI_IO_WORDS] = {0};
+    for (SIZE_T Offset = 0; Offset < CONN_COREDUMP_BYTES; Offset += sizeof(Zero)) {
+        volatile ULONG *Target = (volatile ULONG *)(Owner->Emi + CONN_COREDUMP_OFFSET + Offset);
+        WRITE_REGISTER_BUFFER_ULONG(Target, Zero, RTL_NUMBER_OF(Zero));
+    }
+    KeMemoryBarrier();
 }
 
 static int ReadRail(void *Context, unsigned Address, unsigned *Value)
@@ -635,10 +658,6 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     if (Status != STATUS_SUCCESS) {
         goto Fail;
     }
-    // The SoC lease now proves CONN is off and isolated. A refused start
-    // must not clear the EMI that a live CONN MCU could still be using.
-    RtlZeroMemory(Owner->Emi, MTK_CONN_EMI_SIZE);
-    KeMemoryBarrier();
     Progress(Owner, MtkConnStagePinLease);
     Status = Pins->Acquire(Pins->Header.Context, &Owner->PinsToken);
     if (Status != STATUS_SUCCESS || !Owner->PinsToken) {
@@ -673,6 +692,9 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         Owner->StartAdie = Adie;
         Owner->ProgressSet = &Images[Adie == 0x6635U];
         Progress(Owner, MtkConnStagePowerOn);
+        // A successful probe returned with CONN off. Reset stock scratch
+        // before runtime power-up, with all leases still held.
+        ResetCoredumpEmi(Owner);
         Result = MtkConnBootStartPowered(&Owner->Boot, Owner->EmiBase, MTK_CONN_EMI_SIZE, Adie,
                                         &Images[Adie == 0x6635U], &Owner->Rails);
         Owner->ProgressSet = NULL;

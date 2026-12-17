@@ -162,14 +162,40 @@ VOID KeMemoryBarrier(VOID)
     }
 }
 
+VOID WRITE_REGISTER_BUFFER_ULONG(volatile ULONG *Address, PULONG Buffer, ULONG Count)
+{
+    uintptr_t Offset = (uintptr_t)Address - (uintptr_t)Grant;
+    SIZE_T Bytes = (SIZE_T)Count * sizeof(ULONG);
+    CHECK(Grant && Bytes && !((uintptr_t)Address & 3U) && !((uintptr_t)Buffer & 3U) &&
+          Offset <= MTK_CONN_EMI_SIZE && Bytes <= MTK_CONN_EMI_SIZE - Offset);
+    if (!BootOn(&Board)) {
+        CHECK(PowerLease && PinLease && PmicActive && Offset >= 0x88000U && Offset + Bytes <= 0x150000U);
+        for (ULONG I = 0; I < Count; ++I)
+            assert(Buffer[I] == 0);
+    } else {
+        CHECK(BootReset(&Board) && !BootWriteEmi(&Board, EMI_BASE + Offset,
+                                                (const unsigned char *)Buffer, (unsigned)Bytes));
+    }
+    memcpy((void *)Address, Buffer, Bytes);
+}
+
+VOID READ_REGISTER_BUFFER_ULONG(volatile ULONG *Address, PULONG Buffer, ULONG Count)
+{
+    uintptr_t Offset = (uintptr_t)Address - (uintptr_t)Grant;
+    SIZE_T Bytes = (SIZE_T)Count * sizeof(ULONG);
+    CHECK(Grant && Bytes && !((uintptr_t)Address & 3U) && !((uintptr_t)Buffer & 3U) &&
+          Offset <= MTK_CONN_EMI_SIZE && Bytes <= MTK_CONN_EMI_SIZE - Offset &&
+          BootOn(&Board) && BootReset(&Board) && Board.Writes == Board.Fences);
+    memcpy(Buffer, (const void *)Address, Bytes);
+}
+
 VOID RtlCopyMemory(PVOID To, const void *From, SIZE_T Bytes)
 {
     uintptr_t Destination = (uintptr_t)To, Source = (uintptr_t)From;
     if (Grant && Destination >= (uintptr_t)Grant && Destination < (uintptr_t)Grant + MTK_CONN_EMI_SIZE) {
-        CHECK(!BootWriteEmi(&Board, EMI_BASE + Destination - (uintptr_t)Grant, From, (unsigned)Bytes));
+        CHECK(0 && "ROM must use ordered register I/O");
     } else if (Grant && Source >= (uintptr_t)Grant && Source < (uintptr_t)Grant + MTK_CONN_EMI_SIZE) {
-        CHECK(BootOn(&Board) && BootReset(&Board) && Board.Writes == Board.Fences &&
-              Source - (uintptr_t)Grant + Bytes <= MTK_CONN_EMI_SIZE);
+        CHECK(0 && "ROM readback must use ordered register I/O");
     }
     memcpy(To, From, Bytes);
 }
@@ -337,7 +363,7 @@ static NTSTATUS AcquirePins(PVOID Context, PULONGLONG Token)
 {
     CHECK(Context == &PinRefs && PinRefs == 2 && !PinLease && PowerLease);
     for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index)
-        assert(Grant[Index] == 0);
+        assert(Grant[Index] == GUARD);
     if (FailPins) {
         return STATUS_DEVICE_BUSY;
     }
@@ -1083,6 +1109,11 @@ int main(int Argc, char **Argv)
         CheckProgress(MtkConnStageCheck, Variant + 1, FALSE);
         CHECK(Device.StartAdie == Chip);
         CHECK(Device.Adie == Chip && MtkConnCheck(&Device) == STATUS_SUCCESS);
+        /* The stock coredump clear is exactly [0x88000, 0x150000). */
+        CHECK(Grant[0x87fffU] == GUARD && Grant[0x150000U] == GUARD);
+        CHECK(Grant[0x400000U] == GUARD && Grant[MTK_CONN_EMI_SIZE - 1U] == GUARD);
+        for (SIZE_T I = 0x88000U; I < 0x150000U; ++I)
+            assert(Grant[I] == 0);
         unsigned Value;
         CHECK(Device.Boot.Io.Rom.Read32(&Device, MtkConnRomTop, 3, &Value) == STATUS_INVALID_PARAMETER);
         CHECK(Device.Boot.Io.Rom.Read32(&Device, MtkConnRomRgu, 0x24, &Value) == STATUS_INVALID_PARAMETER);
