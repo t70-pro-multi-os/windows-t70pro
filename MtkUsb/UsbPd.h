@@ -124,7 +124,9 @@ typedef enum {
 /* The new source is waiting for its partner's Rd after changing Rp. */
 #define USB_PD_PORT_PENDING 2
 
-/* Port actions. Every callback returns 0 on success. */
+/* Status-returning port actions use 0 for success, except SourceVbus can
+ * report USB_PD_PORT_PENDING as documented below. Vbus returns a USB_PD_VBUS_*
+ * level, SinkTxOk is a nonzero predicate, and the last two callbacks are void. */
 typedef struct {
   void *Context;
   int (*ReadTcpc)(void *Context, uint8_t Register, uint8_t Length, uint8_t *Bytes);
