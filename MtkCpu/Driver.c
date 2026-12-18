@@ -1140,6 +1140,16 @@ static NTSTATUS CpuIdleMapRecord(volatile UCHAR **Page) {
     return *Page != NULL ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
+/* This release does not override the firmware's WFI-only ACPI _LPI.
+ * Older packages stored Policy=3 automatically, so a registry value cannot
+ * be an opt-in to CPU_SUSPEND. Keep accounting for a previous armed boot
+ * for diagnostics, but never let it advertise or enable deep states. */
+static ULONG CpuIdleStableBootLevel(MTK_IDLE_GUARD *Guard, uint32_t *Flags, BOOLEAN TimerActive) {
+    (VOID)MtkIdleGuardBoot(Guard, Flags);
+    if (!TimerActive) *Flags |= MTK_IDLE_GUARD_NO_TIMER;
+    return MTK_IDLE_STATE_WFI;
+}
+
 /* PASSIVE_LEVEL, before the PEP registers: decides what this boot offers. */
 static VOID CpuIdleInitialize(PCUNICODE_STRING Path) {
     static const WCHAR Suffix[] = L"\\Parameters";
@@ -1173,11 +1183,7 @@ static VOID CpuIdleInitialize(PCUNICODE_STRING Path) {
         CpuIdleWritePage(Key, L"DeepIdlePrevious");
     }
     CpuIdleReadGuard(Key);
-    Level = MtkIdleGuardBoot(&CpuIdleGuard, &Flags);
-    if (!TimerActive) {
-        Flags |= MTK_IDLE_GUARD_NO_TIMER;
-        Level = 0;
-    }
+    Level = CpuIdleStableBootLevel(&CpuIdleGuard, &Flags, TimerActive);
     CpuIdleWriteGuard(Key);
     CpuIdleWriteValue(Key, L"DeepIdleBootFlags", REG_DWORD, &Flags, sizeof(Flags));
     CpuIdleWriteValue(Key, L"DeepIdleBootLevel", REG_DWORD, &Level, sizeof(Level));

@@ -47,11 +47,8 @@ ModelRead(void *Context, uint32_t Offset, uint32_t *Value)
 {
     CHECK(Context == Rails);
     switch (Offset) {
-    case 0:
-        *Value = 1;
-        return MtkPmicBrokerIoOk;
     case 0x8A8:
-        *Value = Fsm << 1;
+        *Value = 0x8000U | (Fsm << 1);
         return MtkPmicBrokerIoOk;
     case 0x894:
         *Value = Response;

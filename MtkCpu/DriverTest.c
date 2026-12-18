@@ -726,7 +726,34 @@ static VOID TestDeepIdle(VOID) {
     CHECK(!CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2, &Query));
     CHECK(!CpuPpmNotify(NULL, PEP_NOTIFY_PPM_QUERY_VETO_REASONS, &Reasons));
 
-    /* The state CpuIdleInitialize leaves for an armed-capable boot. */
+    /* A prior release's automatically persisted policy is not an opt-in.
+       Test an active always-on timer and both clean and interrupted upgrades. */
+    for (uint32_t Policy = 1; Policy <= MTK_IDLE_LEVEL_MAX; ++Policy) {
+        for (uint32_t Running = 0; Running <= MTK_IDLE_LEVEL_MAX; ++Running) {
+            MTK_IDLE_GUARD Existing = {0};
+            uint32_t Flags = 0;
+            MtkIdleGuardDefaults(&Existing);
+            Existing.Policy = Policy;
+            Existing.Confirmed = Policy;
+            Existing.Running = Running;
+            CpuIdleLevel = CpuIdleStableBootLevel(&Existing, &Flags, TRUE);
+            CpuIdleStatesReported = CpuIdleLevel != 0;
+            CHECK(CpuIdleLevel == MTK_IDLE_STATE_WFI && !CpuIdleStatesReported &&
+                Existing.Running == 0 && Existing.Boots == 1);
+            CHECK(((Flags & MTK_IDLE_GUARD_FALLBACK) != 0) == (Running != 0));
+            CpuPpmKernelInformation.ProcessorHalt = TestProcessorHalt;
+            CHECK(!CpuIdleArmLocked((HANDLE)(ULONG_PTR)0x100) && !TestMarkerWrites);
+            CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps) &&
+                Caps.IdleStateCount == 0 && Caps.PerformanceStatesSupported);
+            CHECK(!CpuPpmNotify(Big, PEP_NOTIFY_PPM_LPI_SUPPORTED, &Lpi) && !Lpi.OverrideLpiStates);
+            Execute.ProcessorState = Policy;
+            CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_IDLE_EXECUTE, &Execute) &&
+                Execute.Status == STATUS_NOT_SUPPORTED && HaltCalls == 0);
+        }
+    }
+
+    /* Exercise the retained lab machinery in isolation: this synthetic
+       state is not reachable through the stable boot path above. */
     CpuIdleCounterHz = 13000000;
     for (ULONG Cluster = 0; Cluster < 2; ++Cluster)
         for (ULONG State = 0; State < MTK_IDLE_STATES; ++State) {

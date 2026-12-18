@@ -335,6 +335,17 @@ static void SyncPowerTrace(MDM_CONTROL *C, MTK_MD_POWER_STATUS PowerStatus, BOOL
     }
 }
 
+static void SyncPowerTrace(MDM_CONTROL *C, MTK_MD_POWER_STATUS PowerStatus, BOOLEAN PreserveBrom)
+{
+    C->Diag.PowerStatus = (uint32_t)PowerStatus;
+    C->Diag.PowerStep = C->Trace.FailedStep ? C->Trace.FailedStep : C->Trace.Step;
+    C->Diag.LastValue = C->Trace.LastValue;
+    if (!PreserveBrom || C->Trace.BromPolls) {
+        C->Diag.BromResult = (uint32_t)C->Trace.BromResult;
+        C->Diag.BootStatus0 = C->Trace.BootStatus0;
+    }
+}
+
 static int StartHif(void *Context)
 {
     MDM_CONTROL *C = Context;

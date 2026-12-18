@@ -584,14 +584,20 @@ int TestMain(void) {
   Pmic.BatteryVoltageMv = 3900; Pmic.BatteryCurrentStockUnits = 10000;
   Pmic.BatteryTemperatureDeciC = 250;
 
-  /* PRM not reachable yet: no battery, no tag, and nothing to diagnose. */
+  /* Closed PRM records once without probing or manufacturing a battery. */
   SnapshotResult = MaliOffline;
   Tag = 99; RtlZeroMemory(&Status, sizeof(Status));
   CHECK(BatteryQueryTag(&Device, &Tag) == STATUS_NO_SUCH_DEVICE && Tag == BATTERY_TAG_INVALID);
   CHECK(BatteryQueryStatus(&Device, MTK_BATTERY_TAG, &Status) == STATUS_NO_SUCH_DEVICE);
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &Committed) == STATUS_DEVICE_NOT_READY);
   CHECK(!Device.StateValid && Device.BatteryTag == BATTERY_TAG_INVALID && ClassNotifications == 0);
-  CHECK(LeaseCalls == 0 && VoltageCalls == 0 && DiagWrites == 0 && Device.Diag.SamplesFailed == 1);
+  CHECK(LeaseCalls == 0 && VoltageCalls == 0 && DiagWrites == 1 && Device.Diag.SamplesFailed == 1 &&
+        Flushes == 1 && MtkBatteryDiagCapture.FirstFailureResult == MaliOffline &&
+        MtkBatteryDiagCapture.SnapshotResult == MaliOffline &&
+        MtkBatteryDiagCapture.Reason == MtkBatteryDiagFirstFailure);
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &Committed) == STATUS_DEVICE_NOT_READY &&
+        DiagWrites == 1 && LeaseCalls == 0 && VoltageCalls == 0);
+  TestTime += MTK_BATTERY_DIAG_INTERVAL_100NS;
 
   /* A failing snapshot is diagnosed once with each PRM call on its own, and
    * the voltage alone keeps the battery present (degraded). */
@@ -600,9 +606,9 @@ int TestMain(void) {
   CHECK((Committed.Flags & MTK_BATTERY_STATE_DEGRADED) != 0 &&
         (Committed.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID) == 0 && Committed.VoltageMv == 3900);
   CHECK(LeaseCalls == 1 && ReadCalls == MTK_BATTERY_DIAG_PROBE_READS && ReleaseCalls == 1);
-  CHECK(ClassNotifications == 1 && Device.BatteryTag == MTK_BATTERY_TAG && DiagWrites == 2);
-  CHECK(MtkBatteryDiagCapture.Reason == MtkBatteryDiagValid && MtkBatteryDiagCapture.Sequence == 2);
-  CHECK(MtkBatteryDiagCapture.FirstFailureResult == MaliFault &&
+  CHECK(ClassNotifications == 1 && Device.BatteryTag == MTK_BATTERY_TAG && DiagWrites == 3);
+  CHECK(MtkBatteryDiagCapture.Reason == MtkBatteryDiagValid && MtkBatteryDiagCapture.Sequence == 3);
+  CHECK(MtkBatteryDiagCapture.FirstFailureResult == MaliOffline &&
         MtkBatteryDiagCapture.SnapshotResult == MaliFault &&
         MtkBatteryDiagCapture.ProbeVoltageResult == MaliOk && MtkBatteryDiagCapture.ProbeVoltageMv == 3900 &&
         MtkBatteryDiagCapture.ProbeTemperatureResult == MaliFault &&
@@ -630,7 +636,7 @@ int TestMain(void) {
   TestTime += 500000000U;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS && LeaseCalls == 2);
   /* The probe record is written before the sample it belongs to counts. */
-  CHECK(DiagWrites == 3 && MtkBatteryDiagCapture.Reason == MtkBatteryDiagProbe &&
+  CHECK(DiagWrites == 4 && MtkBatteryDiagCapture.Reason == MtkBatteryDiagProbe &&
         MtkBatteryDiagCapture.DegradedSamples == 2 && Device.Diag.DegradedSamples == 3);
 
   /* The snapshot recovers: full sample with temperature. */
@@ -937,6 +943,91 @@ int TestMain(void) {
   TestTime += 100000000U;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS);
   CHECK(After.StateOfCharge10000 == 10000 && !(After.Flags & MTK_BATTERY_STATE_DONE_CONFLICT));
+  /* A verified unplug is published even when the gauge cannot run or
+   * the work item only polls the charger. Never renew the gauge age. */
+  ResetDevice();
+  AcState = 1;
+  AcStatus = STATUS_SUCCESS;
+  SnapshotResult = MaliOk;
+  Pmic.BatteryVoltageMv = 3850;
+  Pmic.BatteryCurrentStockUnits = 10000;
+  Device.ChargerState = MtkBatteryChargerCharging;
+  Device.ChargerTime100ns = ++TestTime;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS &&
+        (After.PowerState & BATTERY_CHARGING) && After.RateMw > 0);
+  ULONGLONG OldGaugeTime = Device.CacheTime100ns;
+  ULONG OldTag = Device.BatteryTag;
+  unsigned BeforeNotify = ClassNotifications;
+  unsigned BeforeLease = LeaseCalls, BeforeVoltage = VoltageCalls, BeforeDiag = DiagWrites;
+  SnapshotResult = MaliBusy;
+  ChargerReport = MtkBatteryChargerOffline;
+  ChargerChanged = TRUE;
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(BatteryQueryStatus(&Device, OldTag, &Status) == STATUS_SUCCESS &&
+        !(Status.PowerState & (BATTERY_POWER_ON_LINE | BATTERY_CHARGING | BATTERY_DISCHARGING)) &&
+        Status.Rate == BATTERY_UNKNOWN_RATE && Status.Voltage == 3850 &&
+        Device.State.CurrentMa == After.CurrentMa &&
+        Device.CacheTime100ns == OldGaugeTime && Device.Core.LastSampleTime100ns == OldGaugeTime &&
+        ClassNotifications == BeforeNotify + 1 && Device.BatteryTag == OldTag);
+  CHECK(LeaseCalls == BeforeLease && VoltageCalls == BeforeVoltage &&
+        DiagWrites == BeforeDiag + 1 && MtkBatteryDiagCapture.FirstFailureResult == MaliBusy);
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY &&
+        DiagWrites == BeforeDiag + 1 && LeaseCalls == BeforeLease && VoltageCalls == BeforeVoltage);
+
+  /* ACST, not an unknown charger status or old positive current, supplies
+   * the detach evidence on a gauge-only/failed-charger sample. */
+  ResetDevice();
+  SnapshotResult = MaliOk;
+  AcState = 1;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS &&
+        (After.PowerState & BATTERY_CHARGING));
+  BeforeNotify = ClassNotifications;
+  OldGaugeTime = Device.CacheTime100ns;
+  OldTag = Device.BatteryTag;
+  AcStatus = STATUS_IO_TIMEOUT;
+  ChargerChanged = FALSE;
+  ChargerReport = MtkBatteryChargerUnknown;
+  SnapshotResult = MaliOffline;
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK((Device.State.PowerState & BATTERY_CHARGING) &&
+        ClassNotifications == BeforeNotify && Device.CacheTime100ns == OldGaugeTime);
+  AcStatus = STATUS_SUCCESS;
+  AcState = 0;
+  BatterySampleWorkItem(TEST_WORK);
+  CHECK(BatteryQueryStatus(&Device, OldTag, &Status) == STATUS_SUCCESS &&
+        !(Status.PowerState & (BATTERY_POWER_ON_LINE | BATTERY_CHARGING)) &&
+        Status.Rate == BATTERY_UNKNOWN_RATE && Device.CacheTime100ns == OldGaugeTime &&
+        ClassNotifications == BeforeNotify + 1);
+  ULONGLONG OfflineEvidence = Device.ConfirmedOfflineTime100ns;
+  TestTime++;
+  SnapshotResult = MaliOk;
+  AcStatus = STATUS_IO_TIMEOUT;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS &&
+        !(After.PowerState & (BATTERY_POWER_ON_LINE | BATTERY_CHARGING)) &&
+        Device.Core.LastKnownAcTime100ns == OfflineEvidence);
+  AcStatus = STATUS_SUCCESS;
+  AcState = 1;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS &&
+        (After.PowerState & BATTERY_CHARGING) && !Device.ConfirmedOfflineTime100ns);
+
+  /* A failed hive flush is retried at the normal cadence without probing. */
+  ResetDevice();
+  SnapshotResult = MaliBusy;
+  BeforeDiag = DiagWrites;
+  BeforeLease = LeaseCalls;
+  FlushStatus = STATUS_UNSUCCESSFUL;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY &&
+        Device.Diag.WriteStatus == STATUS_UNSUCCESSFUL &&
+        Device.DiagPending == MtkBatteryDiagFirstFailure && DiagWrites == BeforeDiag + 1);
+  FlushStatus = STATUS_SUCCESS;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY &&
+        DiagWrites == BeforeDiag + 1 && !Device.StateValid);
+  TestTime += MTK_BATTERY_DIAG_INTERVAL_100NS;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY &&
+        DiagWrites == BeforeDiag + 2 && !Device.DiagPending && LeaseCalls == BeforeLease &&
+        MtkBatteryDiagCapture.WriteStatus == STATUS_UNSUCCESSFUL &&
+        MtkBatteryDiagCapture.FirstFailureResult == MaliBusy && !Device.StateValid);
+
   ResetDevice();
   StopResult = STATUS_DEVICE_HARDWARE_ERROR;
   CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == StopResult);
