@@ -35,7 +35,7 @@ function BoardValue([string]$name,$v) {
     return (Value $v)
 }
 function Note($err) { Line ('  Not available: ' + $err.Exception.Message) }
-Line 'T70 Pro Windows full device diagnostic v11'
+Line 'T70 Pro Windows full device diagnostic v12'
 Line ('CollectedUtc: ' + [datetime]::UtcNow.ToString('o'))
 $stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
 $unique = [guid]::NewGuid().ToString('N').Substring(0,6)
@@ -472,7 +472,93 @@ if ($null -eq $boot) {
     if (-not $found) { Line 'No matching record returned; this does not indicate a successful start.' }
 }
 Line ''
-Line 'End of report.'
+Stage 'crash and BAT0 installation evidence'
+Line '=== Crash evidence (last 24 hours; event time is not necessarily fault time) ==='
+$sinceCrash = (Get-Date).AddHours(-24)
+$crashFilters = @(
+    @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=41; StartTime=$sinceCrash},
+    @{LogName='System'; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; Id=1001; StartTime=$sinceCrash},
+    @{LogName='System'; ProviderName='volmgr'; Id=@(46,161); StartTime=$sinceCrash}
+)
+$crashEvents = @(
+    foreach ($filter in $crashFilters) {
+        try { Get-WinEvent -FilterHashtable $filter -MaxEvents 12 }
+        catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { Note $_ } }
+    }
+)
+foreach ($evt in ($crashEvents | Sort-Object TimeCreated)) {
+    Line ('  UTC={0} provider={1} id={2} record={3}' -f $evt.TimeCreated.ToUniversalTime().ToString('o'),$evt.ProviderName,$evt.Id,$evt.RecordId)
+    try {
+        $xml = [xml]$evt.ToXml()
+        $data = @{}
+        foreach ($node in $xml.SelectNodes("//*[local-name()='EventData']/*[local-name()='Data']")) {
+            $key = $node.GetAttribute('Name')
+            if ($key) { $data[$key] = $node.InnerText }
+        }
+        if ($evt.Id -eq 41) {
+            [uint32]$code = 0
+            if ([uint32]::TryParse([string]$data['BugcheckCode'],[ref]$code)) {
+                Line ('    BugcheckCode: {0} (0x{0:X8})' -f $code)
+                if ($code -eq 0) { Line '    No bugcheck code recorded; this does not establish the cause.' }
+            }
+            foreach ($key in @('BugcheckParameter1','BugcheckParameter2','BugcheckParameter3','BugcheckParameter4')) {
+                if ([string]$data[$key] -match '^0x[0-9a-f]{1,16}$') { Line ('    ' + $key + ': ' + $data[$key]) }
+            }
+        } elseif ($evt.Id -eq 1001) {
+            if ([string]$data['param1'] -match '^0x[0-9a-f]{8}(?: \(0x[0-9a-f]{1,16}(?:,\s*0x[0-9a-f]{1,16}){3}\))?$') {
+                Line ('    Bugcheck: ' + $data['param1'])
+            }
+            $dumpName = [IO.Path]::GetFileName([string]$data['param2'])
+            if ($dumpName -match '^(?:[0-9-]+|MEMORY)\.dmp$') { Line ('    Dump name: ' + $dumpName) }
+        }
+    } catch { Note $_ }
+}
+if (-not $crashEvents.Count) { Line 'No matching recent event was read; this does not rule out a crash.' }
+try {
+    $dumpDir = Join-Path $env:SystemRoot 'Minidump'
+    if (Test-Path -LiteralPath $dumpDir) {
+        Get-ChildItem -LiteralPath $dumpDir -File -Filter '*.dmp' |
+            Where-Object { $_.LastWriteTime -ge $sinceCrash } |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 12 |
+            ForEach-Object { Line ('  Dump metadata: {0} bytes={1} modifiedUtc={2}' -f $_.Name,$_.Length,$_.LastWriteTimeUtc.ToString('o')) }
+    }
+} catch { Note $_ }
+Line ''
+Line '=== BAT0 SetupAPI section status (recent log tail; not proof of runtime load) ==='
+try {
+    $setupLog = Join-Path $env:SystemRoot 'INF\setupapi.dev.log'
+    if (Test-Path -LiteralPath $setupLog) {
+        $head = $null
+        $last = New-Object 'System.Collections.Generic.List[string]'
+        $capture = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($entry in (Get-Content -LiteralPath $setupLog -Tail 16000)) {
+            if ($entry -match '^>>>\s+\[') {
+                if ($head) { $last.Add(($capture -join ' | ') + ' | no exit status in captured section') }
+                $capture.Clear()
+                $head = $null
+                if ($entry -match '(?i)\bACPI\\(?:HANA67AE|VEN_HANA&DEV_67AE)\\[0-9a-z&._-]+') {
+                    $head = $Matches[0]
+                    $capture.Add($head)
+                }
+                continue
+            }
+            if (-not $head) { continue }
+            if ($entry -match '^\s*(?:>>>\s+Section start|<<<\s+Section end)\s+[0-9/:. -]+$') {
+                $capture.Add($entry.Trim())
+            } elseif ($entry -match '(?i)\b(?:InfFile|Inf Name|Driver INF Path)\s*[-:=]\s*(?:[^\\\r\n]*\\)*(oem[0-9]+\.inf|MtkBattery\.inf)\b' -and $capture.Count -lt 8) {
+                $capture.Add('INF=' + $Matches[1])
+            } elseif ($entry -match '(?i)^<<<\s+\[Exit status:\s*(SUCCESS|FAILURE(?:\(0x[0-9a-f]{1,8}\))?|0x[0-9a-f]{1,8})\s*\]') {
+                $capture.Add('Exit=' + $Matches[1])
+                $last.Add($capture -join ' | ')
+                $head = $null
+            }
+        }
+        if ($head) { $last.Add(($capture -join ' | ') + ' | no exit status in captured section') }
+        if ($last.Count) { $last | Select-Object -Last 8 | ForEach-Object { Line ('  ' + $_) } }
+        else { Line 'No BAT0 device installation section was found in the captured tail.' }
+    } else { Line 'SetupAPI.dev.log unavailable.' }
+} catch { Note $_ }
+Line ''
 Line ''
 Stage 'sleep and wake events'
 Line '=== Sleep and wake timeline from this boot ==='
@@ -493,6 +579,7 @@ if ($null -ne $boot) {
     }
     if (-not $power.Count) { Line 'No matching records returned; this does not prove the platform entered low power.' }
 } else { Line 'Skipped: current boot time could not be established.' }
+Line 'End of report.'
 Save-Partial
 [IO.File]::Move($partial,$dest)
 Write-Host ('Saved: ' + $dest)
