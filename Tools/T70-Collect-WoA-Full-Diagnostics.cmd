@@ -35,7 +35,7 @@ function BoardValue([string]$name,$v) {
     return (Value $v)
 }
 function Note($err) { Line ('  Not available: ' + $err.Exception.Message) }
-Line 'T70 Pro Windows full device diagnostic v8'
+Line 'T70 Pro Windows full device diagnostic v11'
 Line ('CollectedUtc: ' + [datetime]::UtcNow.ToString('o'))
 $stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
 $unique = [guid]::NewGuid().ToString('N').Substring(0,6)
@@ -75,7 +75,30 @@ foreach ($id in $ids) {
                 Line ('ACPI\' + $id + '\' + $inst.PSChildName + ' [' + $suffix + ']')
                 foreach ($field in ($fields | Sort-Object Name)) {
                     $read[$id + ':' + $field.Name] = $field.Value
-                    if ($field.Name -match '^MtkI2cD0(?:Entry|Exit)(?:Fail)?Diag$' -and $field.Value -is [byte[]]) {
+                    if ($id -eq 'HANA67C9' -and $field.Name -eq 'MtkPmicWakeDiagV1' -and $field.Value -is [byte[]]) {
+                        $blob = $field.Value
+                        if ($blob.Length -eq 224 -and [BitConverter]::ToUInt32($blob,0) -eq 1 -and [BitConverter]::ToUInt32($blob,4) -eq 27) {
+                            $labels = @('prepare','rtc-snapshot','gpio-provider','key-provider','battery-notify-register','gpio-quarantine-acquire','gpio-quarantine-release','firmware-route-acquire','firmware-route-release','wake-dispatch','battery-trip-read','battery-trip-service','battery-provider','battery-trip-notify','battery-trip-ack','aml-alarm-notify','alarm-mark','rtc-wake-service','d0-entry-state','arm','d0-quiesce-state','battery-close','battery-notify-unregister','release','key-drain','dispatch-flags','remaining-mask')
+                            Line '  MtkPmicWakeDiagV1: last observed values, not timestamped'
+                            for ($i=0; $i -lt $labels.Count; $i++) {
+                                $off = 8 + 8*$i
+                                if ([BitConverter]::ToUInt32($blob,$off+4) -eq 1) {
+                                    Line ('    [{0}] {1}: 0x{2:X8}' -f $i,$labels[$i],[BitConverter]::ToUInt32($blob,$off))
+                                }
+                            }
+                            Line ('    raw: ' + ([BitConverter]::ToString($blob) -replace '-',''))
+                        } else { Line '  MtkPmicWakeDiagV1: <invalid record header>' }
+                    } elseif ($id -match '^HANA679[4C]$' -and $field.Name -match '^MtkThermalD0(?:Entry|Exit)(?:Fail)?Diag$' -and $field.Value -is [byte[]]) {
+                        $blob = $field.Value
+                        if ($blob.Length -eq 48 -and [BitConverter]::ToUInt32($blob,0) -eq 1 -and [BitConverter]::ToUInt32($blob,4) -eq 48) {
+                            $phase = [BitConverter]::ToUInt32($blob,8)
+                            $phases = @('unknown','proxy','resources','ACPI-clock','calibration','ADC-control','clock-lost','power-rejected','LVTS-init','ready','stop')
+                            $label = if ($phase -lt $phases.Count) { $phases[$phase] } else { 'unknown' }
+                            $time = '<invalid FILETIME>'
+                            try { $time = [DateTime]::FromFileTimeUtc([BitConverter]::ToInt64($blob,32)).ToString('o') } catch {}
+                            Line ('  {0}: phase={1}({2}) powerState={3} status=0x{4:X8} detailStatus=0x{5:X8} cleanupStatus=0x{6:X8} flags=0x{7:X} recordUtc={8} uptime100ns={9}' -f $field.Name,$label,$phase,[BitConverter]::ToUInt32($blob,12),[BitConverter]::ToUInt32($blob,16),[BitConverter]::ToUInt32($blob,20),[BitConverter]::ToUInt32($blob,24),[BitConverter]::ToUInt32($blob,28),$time,[BitConverter]::ToUInt64($blob,40))
+                        } else { Line ('  ' + $field.Name + ': <invalid record header>') }
+                    } elseif ($field.Name -match '^MtkI2cD0(?:Entry|Exit)(?:Fail)?Diag$' -and $field.Value -is [byte[]]) {
                         $blob = $field.Value
                         if ($blob.Length -eq 56 -and [BitConverter]::ToUInt32($blob,0) -eq 1 -and [BitConverter]::ToUInt32($blob,4) -eq 56) {
                             $phase = [BitConverter]::ToUInt32($blob,8)
@@ -136,7 +159,8 @@ $serviceDiagnostics = @(
     @{Path='MtkCpu\Parameters'; Fields='^DeepIdle(?:Policy|Cap|Confirmed|Running|Strikes|Fallbacks|LastFailure|Boots|BootFlags|BootLevel|RecordStatus)$'},
     @{Path='MtkSd'; Fields='^(?:MtkSdInit(?:Stage|Detail|Status)|MtkSlotInit|MtkSlot|MtkSdIo|MtkSdEntry|MtkSdSlots)$'},
     @{Path='MtkUsb\Parameters\Diag'; Fields=$usbDiagFields},
-    @{Path='MtkUsbConnector\Parameters\Diag'; Fields=$usbDiagFields}
+    @{Path='MtkUsbConnector\Parameters\Diag'; Fields=$usbDiagFields},
+    @{Path='MtkUsbRole\Parameters\Diag'; Fields='^(?:RoleSet|Park|Drain|D0Exit|Release)(?:Failure)?V1$'}
 )
 foreach ($entry in $serviceDiagnostics) {
     try {
@@ -153,6 +177,15 @@ foreach ($entry in $serviceDiagnostics) {
                 $display = Value $field.Value
             }
             Line ('    ' + $field.Name + ': ' + $display)
+            if ($entry.Path -eq 'MtkUsbRole\Parameters\Diag' -and $field.Value -is [byte[]]) {
+                $blob = $field.Value
+                if ($blob.Length -eq 64 -and [BitConverter]::ToUInt32($blob,0) -eq 1 -and [BitConverter]::ToUInt32($blob,4) -eq 64) {
+                    $phase = [BitConverter]::ToUInt32($blob,12)
+                    $phases = @('unknown','reported-role','lease-begin','power-up','recover','initialize','neutral','route','route-confirm','transition','stale','drain','power-down','release')
+                    $label = if ($phase -lt $phases.Count) { $phases[$phase] } else { 'unknown' }
+                    Line ('      phase={0}({1}) status=0x{2:X8} requested={3} assigned={4} reported={5} route={6} generation={7} flags=0x{8:X} platform=0x{9:X8} cleanupPlatform=0x{10:X8} cleanupRoute=0x{11:X8} uptime100ns={12}' -f $label,$phase,[BitConverter]::ToUInt32($blob,8),[BitConverter]::ToUInt32($blob,16),[BitConverter]::ToUInt32($blob,20),[BitConverter]::ToUInt32($blob,24),[BitConverter]::ToUInt32($blob,28),[BitConverter]::ToUInt64($blob,32),[BitConverter]::ToUInt32($blob,40),[BitConverter]::ToUInt32($blob,44),[BitConverter]::ToUInt32($blob,48),[BitConverter]::ToUInt32($blob,52),[BitConverter]::ToUInt64($blob,56))
+                } else { Line '      <invalid USB role record header>' }
+            }
             if ($field.Name -eq 'DeepIdleBootFlags' -and $field.Value -is [int] -and ($field.Value -band 2)) {
                 Line '      Always-on timer was not active in the recorded CPU boot; deep idle was withheld.'
             }
@@ -333,6 +366,46 @@ if ($null -ne $boot) {
             else { Note $_ }
         }
     }
+} else { Line 'Skipped: current boot time unavailable.' }
+Line ''
+Line '=== UFS power driver events from this boot ==='
+if ($null -ne $boot) {
+    $ufsEventFound = 0
+    try {
+        Get-WinEvent -FilterHashtable @{LogName='System'; Id=3952; StartTime=$boot} -MaxEvents 32 |
+            ForEach-Object {
+                $ev = $_
+                $xml = [xml]$ev.ToXml()
+                $node = $xml.SelectSingleNode("//*[local-name()='EventData']/*[local-name()='Binary']")
+                if ($null -eq $node) { return }
+                $hex = $node.InnerText -replace '\s',''
+                # Classic I/O error records may prefix the driver payload with packet fields.
+                if ($hex.Length -gt 2048 -or ($hex.Length % 2) -ne 0 -or $hex -notmatch '^[0-9a-f]+$') { return }
+                for ($off=0; $off+224 -le $hex.Length; $off+=2) {
+                    if ($hex.Substring($off,16) -ne '5550443101000000') { continue }
+                    $payload = $hex.Substring($off,224)
+                    $blob = New-Object byte[] 112
+                    for ($i=0; $i -lt 112; $i++) {
+                        $blob[$i] = [Convert]::ToByte($payload.Substring(2*$i,2),16)
+                    }
+                    $mask = [BitConverter]::ToUInt32($blob,20)
+                    if ($mask -eq 0 -or $mask -gt 127) { continue }
+                    $ufsEventFound++
+                    Line ('  UFS power Record={0} UTC={1} sequence={2} target={3} flags=0x{4:X} phases=0x{5:X} completion=0x{6:X8}' -f $ev.RecordId,$ev.TimeCreated.ToUniversalTime().ToString('o'),[BitConverter]::ToUInt32($blob,8),[BitConverter]::ToUInt32($blob,12),[BitConverter]::ToUInt32($blob,16),$mask,[BitConverter]::ToUInt32($blob,24))
+                    $phases = @('lower-power','miniport-query','miniport-operation','PRM','D3-preflight','D3-rollback','S4-cold-restore')
+                    for ($i=0; $i -lt $phases.Count; $i++) {
+                        if (($mask -band (1 -shl $i)) -eq 0) { continue }
+                        $pos = 28+12*$i
+                        Line ('    {0}: status=0x{1:X8} detail=0x{2:X8} raw=0x{3:X8}' -f $phases[$i],[BitConverter]::ToUInt32($blob,$pos),[BitConverter]::ToUInt32($blob,$pos+4),[BitConverter]::ToUInt32($blob,$pos+8))
+                    }
+                    Line ('    raw: ' + $payload)
+                    break
+                }
+            }
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { Note $_ }
+    }
+    if (-not $ufsEventFound) { Line 'No UFS power record found; does not prove successful power transition.' }
 } else { Line 'Skipped: current boot time unavailable.' }
 Line ''
 Stage 'installed driver services'

@@ -30,19 +30,19 @@ payloads. Keep storage boot paths and HAL initialization non-blocking.
 | MtkGpio | Service MtkGpioDiag counter record; validate boot timestamp, interrupt masking and resume path. |
 | MtkI2c | 0.1.4.5 separate per-instance D0 entry/exit success/failure records, including raw IRDY/IRCK/IRRS status and clock. Confirm on target. |
 | MtkMdm | Detailed DPMAIF/boot stage, SMEM reason only in new modem candidate; verify failed mapping versus modem boot. |
-| MtkPmicWake | Lifecycle trace; no verified offline arm/ack/quarantine failure record. |
+| MtkPmicWake | 0.1.0.4 bounded arm/ack/quarantine/provider records, including release and remaining mask; unobserved slots omitted, no timestamps. Confirm on target. |
 | MtkSd | Service init, slot and I/O records; verify failure during boot and restore with active storage. |
 | MtkSensors | UMDF debugger and sensor record; verify readiness, worker shutdown and preservation through suspend. |
 | MtkSpm | SoC power record; verify PRM acquisition, operation and cleanup status separately. |
 | MtkSystTimer | HAL extension registration and DLL; boot-sequenced SIDG raw timer evidence is not exported by ordinary service enumeration. |
-| MtkThermal | Lifecycle trace; no verified offline LVTS/NTC first failure and failed-sample path. |
+| MtkThermal | 0.1.6.2 AUXADC and LVTS D0 transitions, original ACPI failure and cleanup status; failed I/O sampling after successful D0 is separate and not captured here. |
 | MtkUfs | StorPort adapter MtkFindAdapter, MtkInit, MtkIo; confirm actual Windows path and decoding without extra I/O. |
-| MtkUfsPower | WDM lifecycle debugger; needs offline quiesce/PRM/lower-IRP/restore outcomes. |
+| MtkUfsPower | 0.2.6.3 System event preserves first failed lower IRP, miniport, PRM, preflight/rollback and restore phases per operation; verify event persistence on target. |
 | MtkUsb | MtkUsb service boot/power and bounded Type-C diagnostics; no payloads. Verify loaded host alias. |
 | MtkUsbConnector | Separately built SYS from host source; own service diagnostics and role state. |
 | MtkUsbFunction | UFX lifecycle debugger; needs offline lease, peer-ready mask, core init and release outcomes. |
 | MtkUsbMtp | T70UsbMtp Win32 service, not a kernel service; needs bounded offline open/setup/teardown without files or paths. |
-| MtkUsbRole | URS lifecycle trace; needs offline route, neutral/drain and transition/commit outcomes. |
+| MtkUsbRole | URS role records for route, park, drain, and D0 transition/cleanup with separate success/failure keys. Offline collector marks records potentially stale; verify Windows target. |
 | MtkUsbUrsHost | Same SYS as MtkUsb in archived kit; same diagnostic path, separate INF and service identity. |
 | MtkWlan | WLAN front stage/blob plus CONN acquire denial in .18; local early refusal remains distinct. |
 | maliwddm | External WDDM probe journal and 16 KiB Mt6789Record; archived SYS provenance is not proof of installed execution. |
