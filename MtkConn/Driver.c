@@ -291,17 +291,43 @@ static BOOLEAN ConnAttemptStage(PDEVICE_OBJECT Pdo, ULONG Stage)
     return NT_SUCCESS(Status);
 }
 
+static VOID ConnRecordDword(HANDLE Key, PCWSTR Name, ULONG Value)
+{
+    UNICODE_STRING ValueName;
+    RtlInitUnicodeString(&ValueName, Name);
+    NTSTATUS Status = ZwSetValueKey(Key, &ValueName, 0, REG_DWORD, &Value, sizeof(Value));
+    if (!NT_SUCCESS(Status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkConn: diagnostic registry write failed 0x%08lx\n", (ULONG)Status);
+    }
+}
+
 static VOID ConnAttemptEnd(PDEVICE_OBJECT Pdo)
 {
     UNICODE_STRING Name;
     HANDLE Key;
-    if (!NT_SUCCESS(ConnRecordKey(Pdo, KEY_SET_VALUE, &Key))) {
+    NTSTATUS Open = ConnRecordKey(Pdo, KEY_SET_VALUE, &Key);
+    if (!NT_SUCCESS(Open)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkConn: guard close registry open failed 0x%08lx\n", (ULONG)Open);
         return;
     }
     RtlInitUnicodeString(&Name, ConnAttemptName);
-    if (NT_SUCCESS(ZwDeleteValueKey(Key, &Name))) {
-        (void)ZwFlushKey(Key);
+    NTSTATUS Delete = ZwDeleteValueKey(Key, &Name);
+    ConnRecordDword(Key, L"MtkConnGuardDeleteStatus", (ULONG)Delete);
+    // Pending means the marker flush was not run or its result was not saved.
+    ConnRecordDword(Key, L"MtkConnGuardFlushStatus", (ULONG)STATUS_PENDING);
+    NTSTATUS Flush = NT_SUCCESS(Delete) ? ZwFlushKey(Key) : STATUS_PENDING;
+    if (NT_SUCCESS(Delete)) {
+        ConnRecordDword(Key, L"MtkConnGuardFlushStatus", (ULONG)Flush);
     }
+    // On failed delete the guard still exists, so persisting the error is
+    // safe. Never retry a failed marker flush from the diagnostic path.
+    NTSTATUS LogFlush = !NT_SUCCESS(Delete) ? ZwFlushKey(Key) : STATUS_PENDING;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+               Delete == STATUS_SUCCESS && Flush == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+               "MtkConn: guard close delete 0x%08lx flush 0x%08lx log-flush 0x%08lx\n",
+               (ULONG)Delete, (ULONG)Flush, (ULONG)LogFlush);
     ZwClose(Key);
 }
 
@@ -350,8 +376,12 @@ static VOID ConnMark(WDFDEVICE Device, ULONG Stage)
     } else {
         Context->Stage = Stage;
     }
-    if (Context->Attempt && Context->AttemptVersioned) {
-        ConnAttemptStage(WdfDeviceWdmGetPhysicalDevice(Device), Marker);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "MtkConn: step %lu current %lu guard 0x%08lx\n", Stage, Context->Stage, Marker);
+    if (Context->Attempt && Context->AttemptVersioned &&
+        !ConnAttemptStage(WdfDeviceWdmGetPhysicalDevice(Device), Marker)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkConn: guard step 0x%08lx persistence failed\n", Marker);
     }
 }
 
@@ -1764,6 +1794,9 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
                     !Hardware->Emi && !Hardware->PowerToken && !Hardware->PinsToken &&
                     !Hardware->Pmic.Lease && !Hardware->Pmic.ModuleLocked &&
                     !Hardware->Pmic.Uncertain && !Hardware->ScoIrqMaskCaptured;
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                           "MtkConn: PMIC step %lu status 0x%08lx raw-lock 0x%08lx unlock 0x%08lx retry %u\n",
+                           Diag[0], Diag[1], Diag[3], Diag[2], (unsigned)*RetryAcquire);
                 const WCHAR *Names[] = {L"MtkConnPmicStage", L"MtkConnPmicStatus", L"MtkConnPmicUnlockStatus",
                                        L"MtkConnPmicLockRawStatus"};
                 HANDLE Key;
@@ -1817,6 +1850,14 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
         ReleaseInterface(&Pins.Header);
     }
     ReleaseInterface(&Power.Header);
+    HANDLE Key;
+    if (NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
+        ConnRecordDword(Key, L"MtkConnStartOriginalStatus", (ULONG)Status);
+        ConnRecordDword(Key, L"MtkConnStartCleanupStatus", (ULONG)Cleanup);
+        ZwClose(Key);
+    }
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "MtkConn: start returned 0x%08lx cleanup 0x%08lx\n", (ULONG)Status, (ULONG)Cleanup);
     if (Cleanup != STATUS_SUCCESS) {
         WdfDeviceSetFailed(Device, WdfDeviceFailedNoRestart);
         return Cleanup;
@@ -1888,9 +1929,16 @@ static ULONG ConnAcquireRetryDelayMs(ULONG RetryCount)
 
 static BOOLEAN ConnRetryPrmPoll(CONN_DEVICE *Context, WDFTIMER Timer, BOOLEAN AcquireRetry)
 {
-    if (++Context->PrmPolls >= CONN_PRM_RETRY_POLLS) return FALSE;
+    if (++Context->PrmPolls >= CONN_PRM_RETRY_POLLS) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkConn: PRM retry budget exhausted at poll %lu\n", Context->PrmPolls);
+        return FALSE;
+    }
     ULONG DelayMs = AcquireRetry ? ConnAcquireRetryDelayMs(++Context->AcquireRetries)
                                  : CONN_PRM_RETRY_MS;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "MtkConn: PRM retry poll %lu acquire %lu delay %lu ms\n",
+               Context->PrmPolls, Context->AcquireRetries, DelayMs);
     if (InterlockedCompareExchange(&Context->PrmPending, 0, 0))
         (void)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(DelayMs));
     return TRUE;

@@ -1,0 +1,25 @@
+# CONN startup diagnostics
+
+Use the existing T70 WoA full diagnostic collector to retrieve the device
+registry entries. No new driver, install step, or registry configuration
+is required by the collector.
+
+- `MtkConnStage`, `MtkConnStatus`, and `MtkConnDetail` describe the last
+  recorded start outcome. `MtkConnAttempt` is the restart guard and not
+  proof that a reset occurred.
+- `MtkConnStartOriginalStatus` and `MtkConnStartCleanupStatus` split the
+  hardware start result from the subsequent stop result. These are a
+  snapshot of the last hardware-start path that reached this logging point;
+  an earlier resource or provider failure can leave the previous values.
+- `MtkConnPmicStage`, `MtkConnPmicStatus`, `MtkConnPmicLockRawStatus`,
+  and `MtkConnPmicUnlockStatus` capture the latest PMIC failure. A Windows
+  PRM lock conflict does not identify the holder.
+- `MtkConnGuardDeleteStatus` and `MtkConnGuardFlushStatus` report the
+  attempt-marker cleanup. Flush status 0x103 means not attempted or not
+  yet saved. Registry writes and flushes are best effort; missing fields
+  or an old marker are not evidence of a specific reset or owner.
+
+Verbose debugger output under IHVDRIVER records stage transitions, retry
+number/backoff/exhaustion, PMIC failure substep and raw status, and
+cleanup. This live stream does not persist across reboots. No extra PMIC
+transaction, ownership change, or retry is made just for logging.

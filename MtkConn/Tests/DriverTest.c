@@ -94,10 +94,11 @@ typedef struct {
     BOOLEAN VersionPresent, DurableVersionPresent;
     ULONG Version, DurableVersion, VersionType, VersionLength;
     BOOLEAN Recorded;
-    ULONG Record[3], PmicRecord[4], WlanEmiStatus;
+    ULONG Record[3], PmicRecord[4], FailureRecord[4], WlanEmiStatus;
     unsigned Writes, Flushes;
 } KEY_STATE;
 static KEY_STATE Keys[2];
+static BOOLEAN DeleteFail;
 static unsigned KeyOpens, KeyCloses;
 static BOOLEAN ExpectRecoveryArm, RecoveryMarkerPending, RecoveryArmFlushed;
 static BOOLEAN KeyFail, SetFail, FlushFail, SetMarkerFail;
@@ -860,6 +861,14 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
             return STATUS_SUCCESS;
         }
     }
+    static const wchar_t *const FailureNames[] = {L"MtkConnGuardDeleteStatus",
+        L"MtkConnGuardFlushStatus", L"MtkConnStartOriginalStatus", L"MtkConnStartCleanupStatus"};
+    for (unsigned Index = 0; Index < RTL_NUMBER_OF(FailureNames); ++Index) {
+        if (NameIs(Name, FailureNames[Index])) {
+            memcpy(&Key->FailureRecord[Index], Data, sizeof(ULONG));
+            return STATUS_SUCCESS;
+        }
+    }
     assert(0);
     return STATUS_INVALID_PARAMETER;
 }
@@ -868,6 +877,7 @@ NTSTATUS ZwDeleteValueKey(HANDLE Handle, UNICODE_STRING *Name)
 {
     KEY_STATE *Key = KeyOf(Handle);
     assert(NameIs(Name, L"MtkConnAttempt"));
+    if (DeleteFail) return STATUS_INSUFFICIENT_RESOURCES;
     if (!Key->Present) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
@@ -1866,6 +1876,24 @@ static void TestStartAttempt(void)
     SetFail = FALSE;
     Release(STATUS_SUCCESS);
     NoMarker();
+    assert(ConnAttemptStage(&Pdos[0], MtkConnStageEmi));
+    DeleteFail = TRUE;
+    ConnAttemptEnd(&Pdos[0]);
+    DeleteFail = FALSE;
+    assert(Keys[0].Present && Keys[0].DurablePresent);
+    assert(Keys[0].FailureRecord[0] == (ULONG)STATUS_INSUFFICIENT_RESOURCES &&
+           Keys[0].FailureRecord[1] == (ULONG)STATUS_PENDING);
+    FlushFail = TRUE;
+    ConnAttemptEnd(&Pdos[0]);
+    FlushFail = FALSE;
+    assert(!Keys[0].Present && Keys[0].DurablePresent);
+    assert(Keys[0].FailureRecord[0] == (ULONG)STATUS_SUCCESS &&
+           Keys[0].FailureRecord[1] == (ULONG)STATUS_INSUFFICIENT_RESOURCES);
+    assert(ConnAttemptStage(&Pdos[0], MtkConnStageEmi));
+    ConnAttemptEnd(&Pdos[0]);
+    assert(!Keys[0].Present && !Keys[0].DurablePresent);
+    assert(Keys[0].FailureRecord[0] == (ULONG)STATUS_SUCCESS &&
+           Keys[0].FailureRecord[1] == (ULONG)STATUS_SUCCESS);
     // Above PASSIVE_LEVEL the registry is never opened.
     unsigned Opens = KeyOpens;
     ULONG Previous = 1;
