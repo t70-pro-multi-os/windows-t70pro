@@ -8,8 +8,9 @@ pause
 exit /b %T70_RC%
 :T70_PS_PAYLOAD
 $ErrorActionPreference = 'Stop'
-$ids = @('HANA6789','HANA678A','HANA678B','HANA678C','HANA678E','HANA678F','HANA6790','HANA6792','HANA6794','HANA6795','HANA6796','HANA6797','HANA6798','HANA6799','HANA679A','HANA679C','HANA67A0','HANA67A9','HANA67AA','HANA67AB','HANA67AC','HANA67AD','HANA67AE','HANA67AF','HANA67B0','HANA67B1','HANA67B2','HANA67B8','HANA67C0','HANA67C9','HANA67D0','HANA8313','PNP0C0A')
-$names = @('MtkConn','MtkWlan','MtkBtif','MtkMdm','MtkBattery','MtkSpm','MtkSd','MtkUsb','MtkUsbConnector','MtkAudio')
+$ids = @('HANA6789','HANA678A','HANA678B','HANA678C','HANA678E','HANA678F','HANA6790','HANA6792','HANA6794','HANA6795','HANA6796','HANA6797','HANA6798','HANA6799','HANA679A','HANA679C','HANA67A0','HANA67A9','HANA67AA','HANA67AB','HANA67AC','HANA67AD','HANA67AE','HANA67AF','HANA67B0','HANA67B1','HANA67B2','HANA67B8','HANA67C0','HANA67C9','HANA67D0','HANA8313','PNP0C0A','HANA67B3','HANA67C8','MSFT0101')
+$names = @('EmuTpmNv','HimaxTouch','MtkAudio','MtkBattery','MtkBtif','MtkButtons','MtkCamera','MtkCameraHub','MtkConn','MtkCpu','MtkFm','MtkGnss','MtkGpio','MtkI2c','MtkMali','MtkMdm','MtkPmicWake','MtkSd','MtkSensors','MtkSpm','MtkSystTimer','MtkThermal','MtkUfs','MtkUfsPower','MtkUsb','MtkUsbConnector','MtkUsbFunction','T70UsbMtp','MtkUsbRole','MtkUsbUrsHost','MtkWlan','maliwddm','mtkvcu','TPM')
+$mtkIdRe = '^MTK\\(?:MT6789_FM|MT6789_GNSS)\\'
 $idRe = '^ACPI\\(?:' + ($ids -join '|') + ')\\'
 $prop = @('ProblemCode','ProblemStatus','DriverInfPath','DriverVersion','DriverDate','Service','DevNodeStatus','Parent')
 $regName = '^Mtk[A-Za-z0-9_]*(?:Diag|Stage|Status|Result|Detail|Attempt|AttemptVersion|Count|Owner|Lease|Busy|Unlock|Location|Sample|Reason|Flags|Step|Sequence|State|LastValue|Completed|Request|Argument|Substep|Guard)[A-Za-z0-9_]*$'
@@ -25,7 +26,7 @@ function Value($v) {
     return '<non-scalar omitted>'
 }
 function Note($err) { Line ('  Not available: ' + $err.Exception.Message) }
-Line 'T70 Pro Windows full device diagnostic v4'
+Line 'T70 Pro Windows full device diagnostic v5'
 Line ('CollectedUtc: ' + [datetime]::UtcNow.ToString('o'))
 $stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
 $unique = [guid]::NewGuid().ToString('N').Substring(0,6)
@@ -76,6 +77,23 @@ foreach ($id in $ids) {
                             $up = [BitConverter]::ToUInt32($blob,24)
                             Line ('  BatterySnapshot: result=' + $sample + ' ok=' + $ok + ' failed=' + $failed + ' millisecondsSinceBoot=' + $up)
                             if ($sample -eq 3) { $busyEvidence.Add($id + ': BAT0 snapshot Busy (source boundary only known if driver recorded it)') }
+                        }
+                    } elseif ($field.Name -eq 'MtkBatteryPmicBusy' -and $field.Value -is [byte[]] -and $field.Value.Length -le 4096) {
+                        $blob = $field.Value
+                        Line ('  MtkBatteryPmicBusy: ' + ([BitConverter]::ToString($blob) -replace '-',''))
+                        if ($blob.Length -ne 172 -and $blob.Length -ne 164) {
+                            Line ('  PmicBusyTrace: invalid length=' + $blob.Length + ' (expected 172 or 164); raw hex kept, boundary unknown, holder unknown')
+                        } else {
+                            $busyMagic = [BitConverter]::ToUInt32($blob,0)
+                            $busyVersion = [BitConverter]::ToUInt16($blob,4)
+                            $busySize = [BitConverter]::ToUInt16($blob,6)
+                            if ($busyMagic -ne 0x59534250 -or $busyVersion -ne 1 -or $busySize -ne 164) {
+                                Line ('  PmicBusyTrace: invalid header magic=0x' + ('{0:X8}' -f $busyMagic) + ' version=' + $busyVersion + ' size=' + $busySize + ' length=' + $blob.Length + '; raw hex kept, boundary unknown, holder unknown')
+                            } else {
+                                $busyTotal = [BitConverter]::ToUInt32($blob,8)
+                                Line ('  PmicBusyTrace: header ok version=1 size=164 length=' + $blob.Length + ' busyTotal=' + $busyTotal + '; boundary in raw hex (decode-pmic-busy.py), holder not recorded')
+                                if ($busyTotal -ne 0) { $busyEvidence.Add($id + ': BAT0 PMIC Busy trace total=' + $busyTotal + ' (answering boundary is in MtkBatteryPmicBusy; holder unknown)') }
+                            }
                         }
                     } else {
                         Line ('  ' + $field.Name + ': ' + (Value $field.Value))
@@ -191,7 +209,7 @@ Line ''
 Stage 'T70 driver bindings'
 Line '=== T70 ACPI nodes and selected drivers ==='
 try {
-    $nodes = @($all | Where-Object { $_.InstanceId -match $idRe })
+    $nodes = @($all | Where-Object { $_.InstanceId -match $idRe -or $_.InstanceId -match $mtkIdRe })
     foreach ($id in $ids) {
         if (-not ($nodes | Where-Object { $_.InstanceId -match ('^ACPI\\' + $id + '\\') })) {
             Line ('Not enumerated: ' + $id)
@@ -202,6 +220,58 @@ try {
         Print-DeviceProperties $n.InstanceId $prop
     }
 } catch { Note $_ }
+Line ''
+function Read-BoundedDiagnosticKey([string]$path, [int]$limit) {
+    if (-not (Test-Path -LiteralPath $path)) { Line ('Not present: ' + $path); return }
+    try {
+        $rootKey = Get-Item -LiteralPath $path
+        $keys = @($rootKey) + @(Get-ChildItem -LiteralPath $path -Recurse -Depth 2 | Select-Object -First $limit)
+        foreach ($key in $keys) {
+            Line ('Key: ' + $key.Name)
+            foreach ($name in ($key.GetValueNames() | Sort-Object | Select-Object -First 48)) {
+                $v = $key.GetValue($name)
+                if ($v -is [byte[]]) { Line ('  ' + $name + ': <binary ' + $v.Length + ' bytes>') }
+                else { Line ('  ' + $name + ': ' + (Value $v)) }
+            }
+        }
+        Line ('Registry snapshot: at most ' + $limit + ' child keys, depth 2; may persist across boots.')
+    } catch { Note $_ }
+}
+Stage 'Mali and TPM detailed diagnostics'
+Line '=== Mali existing per-device and current probe journal ==='
+$gpu = Join-Path $enum 'HANA678E'
+if (Test-Path -LiteralPath $gpu) {
+    foreach ($instance in Get-ChildItem -LiteralPath $gpu) {
+        Read-BoundedDiagnosticKey (Join-Path $instance.PSPath 'Device Parameters\maliwddm') 32
+    }
+}
+$probe = 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\maliwddm\Probe'
+try {
+    if (Test-Path -LiteralPath $probe) {
+        $last = (Get-Item -LiteralPath $probe).GetValue('LastBootKey')
+        Line ('Mali LastBootKey: ' + (Value $last))
+        if ($last -is [string] -and $last -match '^Boot[0-9]+$') {
+            Read-BoundedDiagnosticKey (Join-Path $probe $last) 48
+        } else { Line 'No valid current probe journal name; not reading other boots.' }
+    } else { Line 'Mali service probe journal absent.' }
+} catch { Note $_ }
+Line '=== TPM and TPM-WMI events from this boot ==='
+if ($null -ne $boot) {
+    foreach ($provider in @('Microsoft-Windows-TPM','Microsoft-Windows-TPM-WMI')) {
+        try {
+            Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName=$provider; StartTime=$boot} -MaxEvents 24 |
+                ForEach-Object {
+                    $msg = [string]$_.Message
+                    if ($msg.Length -gt 1400) { $msg = $msg.Substring(0,1400) + ' <truncated>' }
+                    Line ('  ' + $_.TimeCreated.ToUniversalTime().ToString('o') + ' ' + $provider +
+                          ' ID=' + $_.Id + ' Record=' + $_.RecordId + ': ' + (Value $msg))
+                }
+        } catch {
+            if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { Line ('No matching records: ' + $provider) }
+            else { Note $_ }
+        }
+    }
+} else { Line 'Skipped: current boot time unavailable.' }
 Line ''
 Stage 'installed driver services'
 Line '=== Installed driver services (presence is not proof of load) ==='
@@ -234,7 +304,7 @@ if ($null -eq $boot) {
                 $key = $field.GetAttribute('Name')
                 if ($key) { $data[$key] = $field.InnerText }
             }
-            if ([string]$data['DeviceInstanceId'] -match $idRe) {
+            if (([string]$data['DeviceInstanceId'] -match $idRe) -or ([string]$data['DeviceInstanceId'] -match $mtkIdRe)) {
                 $found++
                 Line ('Event ' + $ev.Id + ' Record ' + $ev.RecordId + ' UTC ' + $ev.TimeCreated.ToUniversalTime().ToString('o'))
                 foreach ($key in @('DeviceInstanceId','DriverName','DriverVersion','ServiceName','Problem','Status','DriverRank','MatchingDeviceId')) {
