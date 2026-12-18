@@ -1602,8 +1602,125 @@ static void GaugeReleaseContention(void) {
     CHECK(MtkSpmPmicPrmReleaseGaugeLease(Lease)==MaliOk && !Core.GaugeLeaseToken);
 }
 
+/* Busy boundary trace: which boundary answered Busy, and for the battery
+   snapshot which one made the call Busy. */
+static MTK_PMIC_BUSY_TRACE BusyT;
+static void BusyReset(void) {
+    Reset();RtlZeroMemory(&PmicBusyTrace,sizeof(PmicBusyTrace));
+}
+static void BusySnapshotSetup(void) {
+    PmicRegisters[0x0D0AU/2U]=0U;PmicRegisters[0x0D8AU/2U]=0x3456U;
+    PmicRegisters[0x0FA8U/2U]=0x0002U;
+    PmicRegisters[PMIC_AUXADC_DIE_TEMP_TRIM/2U]=0x0104U;
+    PmicRegisters[PMIC_AUXADC_TEMP_REF_TRIM/2U]=0x0640U;
+    PmicRegisters[PMIC_AUXADC_TEMP_SLOPE_TRIM/2U]=0x0002U;
+    PmicRegisters[0x012aU/2U]=0x0014U;PmicRegisters[0x010cU/2U]=0x00b0U;
+    PmicRegisters[PMIC_OTP_READ_TRIGGER/2U]=1U;
+    PmicRegisters[PMIC_FG_AL_SOC_ADDRESS/2U]=(63U<<9)|1U;
+}
+static void BusySeen(const char *Name,int Result) {
+    (void)Name;(void)Result;
+    MtkSpmPmicPrmReadBusyTrace(&BusyT);
+}
+static void BusyTraceBoundaries(void) {
+    MTK_PMIC_BATTERY_SNAPSHOT Snapshot;
+    uint16_t Value;uint64_t Lease;MALI_RESULT R;
+
+    RtlZeroMemory(&Snapshot,sizeof(Snapshot));
+    BusyReset();MtkSpmPmicPrmReadBusyTrace(NULL);BusySeen("empty",0);
+    CHECK(BusyT.Magic==MTK_PMIC_BUSY_TRACE_MAGIC && BusyT.Version==MTK_PMIC_BUSY_TRACE_VERSION &&
+          BusyT.Size==164U && !BusyT.Total && !BusyT.BatteryCalls && !BusyT.LockOk);
+
+    /* A sibling image keeps the module lock: a refusal, after its pauses, is one Lock event. */
+    BusyReset();Value=0xa55a;PrmRefuseStatus=STATUS_PRM_MODULE_ALREADY_LOCKED;PrmRefuseLock=0xffffffffU;
+    R=MtkSpmPmicPrmRead16(0x1520,&Value);BusySeen("lock",(int)R);
+    CHECK(R==MaliBusy && LockCalls==51U && BusyT.Total==1U && BusyT.BySource[MtkPmicBusySourcePrm]==1U &&
+          BusyT.ByPhase[MtkPmicBusyPhaseLock]==1U && BusyT.LockRefused==1U && !BusyT.LockOk &&
+          BusyT.LastLockStatus==(uint32_t)STATUS_PRM_MODULE_ALREADY_LOCKED &&
+          BusyT.Last.Source==MtkPmicBusySourcePrm && BusyT.Last.Phase==MtkPmicBusyPhaseLock &&
+          BusyT.Last.Detail==(uint32_t)STATUS_PRM_MODULE_ALREADY_LOCKED && !BusyT.BatteryCalls);
+
+    /* The same through the battery snapshot: the call is Busy at the lock. */
+    BusyReset();BusySnapshotSetup();PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;PrmRefuseLock=0xffffffffU;
+    R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-lock",(int)R);
+    CHECK(R==MaliBusy && BusyT.BatteryCalls==1U && BusyT.BatteryBusy==1U && !BusyT.BatteryBusyUnattributed &&
+          BusyT.BatteryLastResult==(uint32_t)MaliBusy && BusyT.BatteryLast.Source==MtkPmicBusySourcePrm &&
+          BusyT.BatteryLast.Phase==MtkPmicBusyPhaseLock &&
+          BusyT.BatteryLast.Detail==(uint32_t)STATUS_PRM_CONCURRENT_OPERATION);
+
+    /* prm.sys keeps a call out: the Query, then the Begin of a job. */
+    BusyReset();PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
+    PrmRefuseOperation=MtkPmicBrokerQuery;PrmRefuseInvoke=0xffffffffU;
+    R=MtkSpmPmicPrmQueryKeyIrq();BusySeen("invoke-query",(int)R);
+    CHECK(R==MaliBusy && BusyT.Total && BusyT.BySource[MtkPmicBusySourcePrm]==BusyT.Total &&
+          BusyT.ByPhase[MtkPmicBusyPhaseQuery]==BusyT.Total && BusyT.LockOk &&
+          BusyT.Last.Operation==MtkPmicBrokerQuery &&
+          BusyT.Last.Detail==(uint32_t)STATUS_PRM_CONCURRENT_OPERATION);
+    BusyReset();Value=0xa55a;PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
+    PrmRefuseOperation=MtkPmicBrokerBeginRead;PrmRefuseInvoke=0xffffffffU;
+    R=MtkSpmPmicPrmRead16(0x1520,&Value);BusySeen("invoke-begin",(int)R);
+    CHECK(R==MaliBusy && BusyT.Total && BusyT.First.Source==MtkPmicBusySourcePrm &&
+          BusyT.First.Phase==MtkPmicBusyPhaseOperation && BusyT.First.Operation==MtkPmicBrokerBeginRead);
+
+    /* The firmware broker answers Busy: at an acquire, at a Begin, at the Ack. */
+    BusyReset();Lease=0;ForceBusy[MtkPmicBrokerAcquireKeyLease]=PMIC_PRM_MAX_POLLS+1;
+    R=MtkSpmPmicPrmAcquireKeyIrqLease(&Lease);BusySeen("wire-acquire",(int)R);
+    CHECK(R==MaliBusy && BusyT.ByPhase[MtkPmicBusyPhaseAcquire] && BusyT.BySource[MtkPmicBusySourceWire] &&
+          BusyT.First.Source==MtkPmicBusySourceWire && BusyT.First.Phase==MtkPmicBusyPhaseAcquire &&
+          BusyT.First.Operation==MtkPmicBrokerAcquireKeyLease && !BusyT.First.Detail);
+    BusyReset();PmicRegisters[0x1520/2]=1;Value=0;ForceBusy[MtkPmicBrokerBeginRead]=1;
+    R=MtkSpmPmicPrmRead16(0x1520,&Value);BusySeen("wire-begin",(int)R);
+    CHECK(R==MaliOk && BusyT.Total==1U && BusyT.First.Source==MtkPmicBusySourceWire &&
+          BusyT.First.Phase==MtkPmicBusyPhaseOperation && BusyT.First.Operation==MtkPmicBrokerBeginRead);
+    BusyReset();PmicRegisters[0x1520/2]=1;Value=0;ForceBusy[MtkPmicBrokerAck]=1;
+    R=MtkSpmPmicPrmRead16(0x1520,&Value);BusySeen("wire-ack",(int)R);
+    CHECK(R==MaliOk && BusyT.Total==1U && BusyT.First.Source==MtkPmicBusySourceWire &&
+          BusyT.First.Phase==MtkPmicBusyPhaseAck && BusyT.First.Operation==MtkPmicBrokerAck);
+
+    /* Battery snapshot: a good one, the local gate, a gauge lease kept out, a stuck OTP register. */
+    BusyReset();BusySnapshotSetup();
+    R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-ok",(int)R);
+    CHECK(R==MaliOk && BusyT.BatteryCalls==1U && !BusyT.BatteryBusy && !BusyT.Total &&
+          BusyT.BatteryLastResult==(uint32_t)MaliOk && BusyT.LockOk);
+    BusyReset();BusySnapshotSetup();PmicBatteryCurrentBusy=1;
+    R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-local",(int)R);
+    CHECK(R==MaliBusy && BusyT.BatteryBusy==1U && !BusyT.BatteryBusyUnattributed &&
+          BusyT.BatteryLast.Source==MtkPmicBusySourceLocalBattery && !BusyT.LockOk && !BusyT.LockRefused);
+    PmicBatteryCurrentBusy=0;
+    BusyReset();BusySnapshotSetup();ForceBusy[MtkPmicBrokerAcquireGaugeLease]=PMIC_PRM_MAX_POLLS+1;
+    R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-acquire",(int)R);
+    CHECK(R==MaliBusy && BusyT.BatteryBusy==1U && !BusyT.BatteryBusyUnattributed &&
+          BusyT.BatteryLast.Source==MtkPmicBusySourceWire && BusyT.BatteryLast.Phase==MtkPmicBusyPhaseAcquire &&
+          BusyT.BatteryLast.Operation==MtkPmicBrokerAcquireGaugeLease);
+    /* OTP read left enabled, or its busy bit set, before the trim read: a Register event. */
+    BusyReset();BusySnapshotSetup();PmicRegisters[PMIC_OTP_READ_ENABLE/2U]=1U;
+    R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-otp-enable",(int)R);
+    CHECK(R==MaliBusy && BusyT.Total==1U && BusyT.BySource[MtkPmicBusySourceRegister]==1U &&
+          BusyT.BatteryBusy==1U && !BusyT.BatteryBusyUnattributed &&
+          BusyT.BatteryLast.Source==MtkPmicBusySourceRegister && BusyT.BatteryLast.Phase==MtkPmicBusyPhaseNone &&
+          BusyT.BatteryLast.Detail==0x10001U);
+    BusyReset();BusySnapshotSetup();PmicRegisters[PMIC_OTP_READ_BUSY/2U]=1U;
+    R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-otp-busy",(int)R);
+    CHECK(R==MaliBusy && BusyT.Total==1U && BusyT.BySource[MtkPmicBusySourceRegister]==1U &&
+          BusyT.BatteryBusy==1U && !BusyT.BatteryBusyUnattributed &&
+          BusyT.BatteryLast.Source==MtkPmicBusySourceRegister && BusyT.BatteryLast.Phase==MtkPmicBusyPhaseNone &&
+          BusyT.BatteryLast.Detail==0x20001U);
+    /* A busy bit that never clears after the trigger is a timeout, not a Busy answer. */
+    BusyReset();BusySnapshotSetup();OtpStuckBusy=1U;
+    R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-otp-stuck",(int)R);
+    CHECK(R==MaliTimeout && !BusyT.Total && BusyT.BatteryCalls==1U && !BusyT.BatteryBusy &&
+          BusyT.BatteryLastResult==(uint32_t)MaliTimeout);
+
+    /* An unlock that did not run is counted and is not a Busy event. */
+    BusyReset();PmicRegisters[0x1520/2]=7;Value=0;PrmRefuseUnlock=1;
+    R=MtkSpmPmicPrmRead16(0x1520,&Value);BusySeen("unlock-refused",(int)R);
+    CHECK(R==MaliOk && !BusyT.Total && BusyT.UnlockRefused==1U && BusyT.LockKept==1U &&
+          BusyT.LastUnlockStatus==(uint32_t)STATUS_PRM_INTERFACE_INACCESSIBLE);
+    Reset();
+}
 int TestMain(void) {
     PrmNotRun();if(Failure)return (int)Failure;
+    BusyTraceBoundaries();if(Failure)return (int)Failure;
     GaugeReleaseContention();if(Failure)return (int)Failure;
     BatteryCurrentPrmApi();if(Failure)return (int)Failure;
     BatteryCurrentStockUnitsApi();if(Failure)return (int)Failure;

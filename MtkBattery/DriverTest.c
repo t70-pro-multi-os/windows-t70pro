@@ -28,6 +28,7 @@ static NTSTATUS TestClose(HANDLE Key);
 static VOID TestCoreSuspend(MTK_BATTERY_CORE *Core);
 static LONG TestInterlockedExchange(volatile LONG *Target, LONG Value);
 static LONG TestInterlockedCompareExchange(volatile LONG *Target, LONG Value, LONG Compare);
+static void TestBusyTrace(MTK_PMIC_BUSY_TRACE *Trace);
 #define BATTERYCLASS
 #define MtkSpmPmicPrmReadBatterySnapshotSeed TestSnapshot
 #define MtkSpmPmicPrmReadBatteryVoltageMv TestVoltage
@@ -38,6 +39,7 @@ static LONG TestInterlockedCompareExchange(volatile LONG *Target, LONG Value, LO
 #define MtkSpmPmicPrmAcquireGaugeLease TestLease
 #define MtkSpmPmicPrmGaugeRead16 TestGaugeRead
 #define MtkSpmPmicPrmReleaseGaugeLease TestRelease
+#define MtkSpmPmicPrmReadBusyTrace TestBusyTrace
 #define MtkBatteryCoreSuspend TestCoreSuspend
 #define BatteryChargerCreate TestChargerCreate
 #define BatteryChargerPrepare TestChargerPrepare
@@ -226,6 +228,11 @@ static MALI_RESULT TestGaugeRead(uint64_t Lease, uint32_t Address, uint16_t *Val
 static MALI_RESULT TestRelease(uint64_t Lease) {
   IO_LOCKS(); CHECK(Lease == 0x55); ReleaseCalls++; return MaliOk;
 }
+static MTK_PMIC_BUSY_TRACE TestTrace;
+static MTK_BATTERY_BUSY_RECORD BusyCapture;
+static unsigned BusyWrites;
+static NTSTATUS BusyWriteStatus;
+static void TestBusyTrace(MTK_PMIC_BUSY_TRACE *Trace) { IO_LOCKS(); *Trace = TestTrace; }
 static ULONGLONG TestQueryInterruptTime(void) { return TestTime; }
 static KIRQL TestGetCurrentIrql(void) { return PASSIVE_LEVEL; }
 static BOOLEAN TestNameIs(PUNICODE_STRING Name, PCWSTR Text) {
@@ -251,6 +258,10 @@ static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG TitleInd
           MtkBatteryDiagCapture.Size == sizeof(MtkBatteryDiagCapture));
     DiagWrites++;
     if (MtkBatteryDiagCapture.Reason == MtkBatteryDiagCharger) ChargerReasonWrites++;
+  } else if (TestNameIs(Name, L"MtkBatteryPmicBusy")) {
+    CHECK(Type == REG_BINARY && Size == sizeof(BusyCapture));
+    if (BusyWriteStatus != STATUS_SUCCESS) return BusyWriteStatus;
+    memcpy(&BusyCapture, Data, sizeof(BusyCapture)); BusyWrites++;
   } else if (TestNameIs(Name, L"MtkBatteryDischarged")) {
     CHECK(Type == REG_QWORD && Size == sizeof(ULONGLONG));
     memcpy(&DischargedValue, Data, sizeof(DischargedValue)); DischargedWrites++;
@@ -405,12 +416,63 @@ static BOOLEAN TestTimerStart(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, LONGL
 }
 
 static VOID ResetDevice(void) {
+  RtlZeroMemory(&TestTrace, sizeof(TestTrace)); BusyWriteStatus = STATUS_SUCCESS;
+  mBusyBaselineDone = TRUE; mBusyWrites = mBusyTotal = mBusyBattery = 0; mBusyTime100ns = 0;
   RtlZeroMemory(&Device, sizeof(Device)); MtkBatteryCoreInitialize(&Device.Core);
   Device.Device = TEST_DEVICE; Device.StateLock = TEST_STATE_LOCK;
   Device.SampleLock = TEST_SAMPLE_LOCK; Device.ClassLock = TEST_CLASS_LOCK;
   Device.PollTimer = TEST_TIMER; Device.SampleWorkItem = TEST_WORK;
   Device.ClassHandle = (PVOID)(ULONG_PTR)0x2001; Device.Active = 1;
   Device.ChargerState = MtkBatteryChargerUnknown;
+}
+
+/* The PMIC busy trace is saved with no good sample: once when the driver
+ * first samples, at once on the first Busy, then rate limited. */
+static void TestBusyTraceRecord(void) {
+  MTK_BATTERY_STATE After;
+  ULONGLONG Start;
+
+  ResetDevice();
+  SnapshotResult = MaliBusy;
+  BusyWrites = 0;
+  mBusyBaselineDone = FALSE;
+  Start = TestTime;
+  (void)BatteryReadAndUpdate(&Device, TRUE, TRUE, &After);
+  CHECK(BusyWrites == 1 && BusyCapture.Writes == 1 &&
+        BusyCapture.Trace.Total == 0 &&
+        BusyCapture.MsSinceBoot == (uint32_t)(Start / 10000U) &&
+        !Device.StateValid && OpenKeys == 0);
+  /* Unchanged counters write nothing. */
+  TestTime += 100000000U;
+  (void)BatteryReadAndUpdate(&Device, TRUE, TRUE, &After);
+  CHECK(BusyWrites == 1);
+  /* The first Busy is saved at once. */
+  TestTrace.Total = 1; TestTrace.BatteryBusy = 1; TestTrace.BatteryCalls = 3;
+  TestTime += 10000U;
+  (void)BatteryReadAndUpdate(&Device, TRUE, TRUE, &After);
+  CHECK(BusyWrites == 2 && BusyCapture.Writes == 2 &&
+        BusyCapture.Trace.BatteryBusy == 1 &&
+        BusyCapture.Trace.BatteryCalls == 3);
+  /* More Busy waits for the interval, then gets one record. */
+  TestTrace.Total = 2; TestTrace.BatteryBusy = 2;
+  TestTime += 10000U;
+  (void)BatteryReadAndUpdate(&Device, TRUE, TRUE, &After);
+  CHECK(BusyWrites == 2);
+  TestTime += 100000000U;
+  (void)BatteryReadAndUpdate(&Device, TRUE, TRUE, &After);
+  CHECK(BusyWrites == 3 && BusyCapture.Trace.Total == 2);
+  /* A failed write is tried again on the next sample. */
+  TestTrace.Total = 3;
+  TestTime += 100000000U;
+  BusyWriteStatus = STATUS_UNSUCCESSFUL;
+  (void)BatteryReadAndUpdate(&Device, TRUE, TRUE, &After);
+  CHECK(BusyWrites == 3);
+  BusyWriteStatus = STATUS_SUCCESS;
+  (void)BatteryReadAndUpdate(&Device, TRUE, TRUE, &After);
+  CHECK(BusyWrites == 4 && BusyCapture.Writes == 4 &&
+        BusyCapture.Trace.Total == 3 && OpenKeys == 0);
+  SnapshotResult = MaliOk;
+  ResetDevice();
 }
 
 static void TestTripWake(void) {
@@ -875,6 +937,7 @@ int TestMain(void) {
         TraceValues[11] == MTK_BATTERY_RESULT_NOT_RUN);
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY);
   CHECK(DiagWrites == PriorWrites + 1 && LeaseCalls == PriorLeases && VoltageCalls == PriorVolts);
+  TestBusyTraceRecord();
   TestTripWake();
   return (int)Failure;
 }
