@@ -99,7 +99,7 @@ typedef struct {
     /* Saved before Stop clears the PMIC lease and its diagnostic state. */
     BOOLEAN StartPmicFailed, StartPmicUnwound, StartPmicBusyNotRun;
     MTK_CONN_PMIC_STEP StartPmicStep;
-    NTSTATUS StartPmicStatus, StartPmicUnlockStatus;
+    NTSTATUS StartPmicStatus, StartPmicUnlockStatus, StartPmicLockRawStatus;
 } MTK_CONN_BOOTSTRAP;
 
 /*

@@ -219,7 +219,7 @@ static NTSTATUS PmicUnlock(MTK_CONN_PMIC *Pmic)
     return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
 }
 
-static NTSTATUS PmicLock(MTK_CONN_PMIC *Pmic)
+static NTSTATUS PmicLock(MTK_CONN_PMIC *Pmic, BOOLEAN Wait, NTSTATUS *Raw)
 {
     if (Pmic->Uncertain) return STATUS_DEVICE_NOT_READY;
     if (Pmic->ModuleLocked) {
@@ -232,9 +232,10 @@ static NTSTATUS PmicLock(MTK_CONN_PMIC *Pmic)
     NTSTATUS Status;
     do {
         Status = Pmic->Interface.LockModule(&Guid);
+        if (Raw) *Raw = Status;
         if (Status == STATUS_PRM_MODULE_ALREADY_LOCKED)
             Status = STATUS_PRM_CONCURRENT_OPERATION;
-    } while (PmicContended(Status, &Since));
+    } while (Wait && PmicContended(Status, &Since));
     Status = PmicSessionStatus(Status);
     if (Status == STATUS_SUCCESS) Pmic->ModuleLocked = TRUE;
     return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
@@ -252,7 +253,7 @@ static NTSTATUS PmicEndWindow(MTK_CONN_PMIC *Pmic, NTSTATUS Status)
 static NTSTATUS PmicScopedJob(MTK_CONN_PMIC *Pmic, USHORT Op, ULONG Address,
                               ULONG Value, PULONG ReadValue)
 {
-    NTSTATUS Status = PmicLock(Pmic);
+    NTSTATUS Status = PmicLock(Pmic, TRUE, NULL);
     if (Status != STATUS_SUCCESS) return Status;
     /* Pin across Begin/Step/Ack only. Firmware keeps the rail lease
        and its snapshots, while BAT0 and UFS can acquire the OS pin
@@ -274,7 +275,7 @@ NTSTATUS MtkConnPmicProbeReady(VOID)
            STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
 }
 
-NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
+static NTSTATUS PmicAcquire(MTK_CONN_PMIC *Pmic, BOOLEAN WaitForLock)
 {
     if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
@@ -282,6 +283,7 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
     Pmic->LastAcquireStep = MtkConnPmicStepNone;
     Pmic->LastAcquireFailure = STATUS_SUCCESS;
     Pmic->LastAcquireUnlock = STATUS_SUCCESS;
+    Pmic->LastAcquireLockRaw = STATUS_SUCCESS;
     if (Pmic->Uncertain) {
         return STATUS_DEVICE_NOT_READY;
     }
@@ -300,7 +302,7 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
     }
     Pmic->LastAcquireStep = MtkConnPmicStepLockModule;
     Pmic->Interface = Interface;
-    Status = PmicLock(Pmic);
+    Status = PmicLock(Pmic, WaitForLock, &Pmic->LastAcquireLockRaw);
     if (Status != STATUS_SUCCESS) {
         return Pmic->LastAcquireFailure = Status;
     }
@@ -343,6 +345,18 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
     return Status;
 }
 
+NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
+{
+    return PmicAcquire(Pmic, TRUE);
+}
+
+NTSTATUS MtkConnPmicTryAcquire(MTK_CONN_PMIC *Pmic)
+{
+    /* The start timer waits without holding the CONN owner lock. Only the
+       initial OS lock is polled once; an accepted broker job still drains. */
+    return PmicAcquire(Pmic, FALSE);
+}
+
 NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
 {
     if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -353,7 +367,7 @@ NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
     }
     if (!Pmic->Lease) return PmicEndWindow(Pmic, STATUS_SUCCESS);
 
-    NTSTATUS Status = PmicLock(Pmic);
+    NTSTATUS Status = PmicLock(Pmic, TRUE, NULL);
     if (Status != STATUS_SUCCESS) return Status;
     CONN_PMIC_POLL Poll = {PmicNow(), 0};
     MTK_PMIC_BROKER_REQUEST Reply;

@@ -94,7 +94,7 @@ typedef struct {
     BOOLEAN VersionPresent, DurableVersionPresent;
     ULONG Version, DurableVersion, VersionType, VersionLength;
     BOOLEAN Recorded;
-    ULONG Record[3], PmicRecord[3], WlanEmiStatus;
+    ULONG Record[3], PmicRecord[4], WlanEmiStatus;
     unsigned Writes, Flushes;
 } KEY_STATE;
 static KEY_STATE Keys[2];
@@ -853,7 +853,7 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
         }
     }
     static const wchar_t *const PmicNames[] = {
-        L"MtkConnPmicStage", L"MtkConnPmicStatus", L"MtkConnPmicUnlockStatus"};
+        L"MtkConnPmicStage", L"MtkConnPmicStatus", L"MtkConnPmicUnlockStatus", L"MtkConnPmicLockRawStatus"};
     for (unsigned Index = 0; Index < RTL_NUMBER_OF(PmicNames); ++Index) {
         if (NameIs(Name, PmicNames[Index])) {
             memcpy(&Key->PmicRecord[Index], Data, sizeof(ULONG));
@@ -1738,7 +1738,7 @@ static void TestStartAttempt(void)
     Keys[0].Present = Keys[0].DurablePresent = TRUE;
     Keys[0].Marker = Keys[0].DurableMarker = 0x10bU;
     Keys[0].VersionPresent = Keys[0].DurableVersionPresent = TRUE;
-    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION - 1;
+    Keys[0].Version = Keys[0].DurableVersion = 0x0001100cU;
     CrashAt = 0x100U | MtkConnStagePmicAdmission;
     assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);

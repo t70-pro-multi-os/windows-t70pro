@@ -1752,7 +1752,8 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
                    unlock or the hardware unwind overrides the result. */
                 ULONG Diag[] = {Hardware->StartPmicStep,
                                (ULONG)Hardware->StartPmicStatus,
-                               (ULONG)Hardware->StartPmicUnlockStatus};
+                               (ULONG)Hardware->StartPmicUnlockStatus,
+                               (ULONG)Hardware->StartPmicLockRawStatus};
                 // Only a first-start timing refusal with a proven clean
                 // unwind can re-enter the startup state machine. In
                 // particular, never retry an unlock failure or a retained lease.
@@ -1763,7 +1764,8 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
                     !Hardware->Emi && !Hardware->PowerToken && !Hardware->PinsToken &&
                     !Hardware->Pmic.Lease && !Hardware->Pmic.ModuleLocked &&
                     !Hardware->Pmic.Uncertain && !Hardware->ScoIrqMaskCaptured;
-                const WCHAR *Names[] = {L"MtkConnPmicStage", L"MtkConnPmicStatus", L"MtkConnPmicUnlockStatus"};
+                const WCHAR *Names[] = {L"MtkConnPmicStage", L"MtkConnPmicStatus", L"MtkConnPmicUnlockStatus",
+                                       L"MtkConnPmicLockRawStatus"};
                 HANDLE Key;
                 if (NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
                     for (size_t Index = 0; Index < sizeof(Diag) / sizeof(Diag[0]); ++Index) {

@@ -435,12 +435,13 @@ static NTSTATUS PinsWrite(PVOID Context, ULONGLONG Token, MTK_CONN_PIN_SPACE Reg
     return Error ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
 }
 
-NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
+NTSTATUS MtkConnPmicTryAcquire(MTK_CONN_PMIC *Pmic)
 {
     CHECK(Grant && !PowerLease && !PinLease && !PmicActive && !Pmic->Lease);
     if (FailPmic) {
         Pmic->LastAcquireStep = FailPmic == 3 ? MtkConnPmicStepNone : FailPmic == 2 ? MtkConnPmicStepLockModule : MtkConnPmicStepAcquireRails;
         Pmic->LastAcquireFailure = FailPmic == 1 ? STATUS_PRM_INTERFACE_INACCESSIBLE : STATUS_DEVICE_BUSY;
+        if (FailPmic == 2) Pmic->LastAcquireLockRaw = STATUS_PRM_CONCURRENT_OPERATION;
         return Pmic->LastAcquireFailure;
     }
     PmicActive = Pmic->Lease = PMIC_TOKEN;
@@ -1210,6 +1211,7 @@ int main(int Argc, char **Argv)
     CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
     CHECK(Device.StartPmicUnwound && Device.StartPmicBusyNotRun && !Device.Emi &&
           Device.StartPmicStep == MtkConnPmicStepLockModule &&
+          Device.StartPmicLockRawStatus == STATUS_PRM_CONCURRENT_OPERATION &&
           Device.StartPmicStatus == STATUS_DEVICE_BUSY);
     CHECK(PowerAcquireCalls == PowerBefore && PinAcquireCalls == PinsBefore &&
           !Device.PowerToken && !Device.PinsToken && !Device.ScoIrqMaskCaptured && !Board.Writes);

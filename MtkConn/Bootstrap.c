@@ -641,7 +641,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     Owner->StartAdie = 0;
     Owner->StartPmicFailed = Owner->StartPmicUnwound = Owner->StartPmicBusyNotRun = FALSE;
     Owner->StartPmicStep = MtkConnPmicStepNone;
-    Owner->StartPmicStatus = Owner->StartPmicUnlockStatus = STATUS_SUCCESS;
+    Owner->StartPmicStatus = Owner->StartPmicUnlockStatus = Owner->StartPmicLockRawStatus = STATUS_SUCCESS;
     Owner->ProgressSet = NULL;
     Progress(Owner, MtkConnStageEmi);
     NTSTATUS Status = ReserveEmi(Owner);
@@ -657,13 +657,14 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
      * In particular a refused LockModule now leaves just the mapping and
      * interface references to unwind, not a partially started island. */
     Progress(Owner, MtkConnStagePmicAdmission);
-    Status = MtkConnPmicAcquire(&Owner->Pmic);
+    Status = MtkConnPmicTryAcquire(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
         Owner->StartPmicFailed = TRUE;
         Owner->StartPmicStep = Owner->Pmic.LastAcquireStep;
         Owner->StartPmicStatus = Owner->Pmic.LastAcquireFailure != STATUS_SUCCESS ?
             Owner->Pmic.LastAcquireFailure : Status;
         Owner->StartPmicUnlockStatus = Owner->Pmic.LastAcquireUnlock;
+        Owner->StartPmicLockRawStatus = Owner->Pmic.LastAcquireLockRaw;
         /* ConnPmic returns busy before accepting work; a lost accepted
          * response becomes uncertain or times out instead. Do not infer
          * that guarantee from the returned status or cleaned state alone. */

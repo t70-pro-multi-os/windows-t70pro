@@ -479,6 +479,24 @@ static VOID TestPrmNotRun(VOID)
     CHECK(MtkConnPmicRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1 && !Pauses);
 }
 
+static void TestDeferredAdmission(VOID)
+{
+    Reset();
+    RefuseStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
+    RefuseLock = 2;
+    for (unsigned Attempt = 0; Attempt < 2; ++Attempt) {
+        CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_DEVICE_BUSY &&
+              Pmic.LastAcquireLockRaw == STATUS_PRM_MODULE_ALREADY_LOCKED &&
+              Pmic.LastAcquireStep == MtkConnPmicStepLockModule &&
+              !Pmic.ModuleLocked && !Pmic.Uncertain && !Pmic.Lease &&
+              !Invocations && !Locks && !Unlocks && !Pauses);
+    }
+    CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_SUCCESS &&
+          Pmic.LastAcquireLockRaw == STATUS_SUCCESS && Pmic.Lease &&
+          Locks == Unlocks && !Pauses && !Reads && !Writes);
+    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && Locks == Unlocks);
+}
+
 static void TestAcquireDiagnostics(VOID)
 {
     Reset();
@@ -564,6 +582,7 @@ static VOID TestBatteryInterleave(VOID)
 ULONG TestMain(VOID)
 {
     TestAcquireDiagnostics();
+    TestDeferredAdmission();
     TestBatteryInterleave();
     TestRails(0x6631);
     TestRails(0x6635);

@@ -22,6 +22,7 @@ typedef struct {
     MTK_CONN_PMIC_STEP LastAcquireStep;
     NTSTATUS LastAcquireFailure;
     NTSTATUS LastAcquireUnlock;
+    NTSTATUS LastAcquireLockRaw;
 } MTK_CONN_PMIC;
 
 /* A passive-level board owner serializes calls and keeps this zero-initialized
@@ -31,6 +32,9 @@ typedef struct {
  * The client preserves STATUS_PRM_INTERFACE_INACCESSIBLE for PnP diagnostics. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic);
+/* Return a refused initial LockModule to the caller-owned passive retry timer. */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS MtkConnPmicTryAcquire(MTK_CONN_PMIC *Pmic);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicProbeReady(VOID);
 _IRQL_requires_(PASSIVE_LEVEL)
