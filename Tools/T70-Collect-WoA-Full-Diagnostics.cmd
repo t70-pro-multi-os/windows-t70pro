@@ -77,6 +77,23 @@ foreach ($id in $ids) {
                             Line ('  BatterySnapshot: result=' + $sample + ' ok=' + $ok + ' failed=' + $failed + ' millisecondsSinceBoot=' + $up)
                             if ($sample -eq 3) { $busyEvidence.Add($id + ': BAT0 snapshot Busy (source boundary only known if driver recorded it)') }
                         }
+                    } elseif ($field.Name -eq 'MtkBatteryPmicBusy' -and $field.Value -is [byte[]] -and $field.Value.Length -le 4096) {
+                        $blob = $field.Value
+                        Line ('  MtkBatteryPmicBusy: ' + ([BitConverter]::ToString($blob) -replace '-',''))
+                        if ($blob.Length -ne 172 -and $blob.Length -ne 164) {
+                            Line ('  PmicBusyTrace: invalid length=' + $blob.Length + ' (expected 172 or 164); raw hex kept, boundary unknown, holder unknown')
+                        } else {
+                            $busyMagic = [BitConverter]::ToUInt32($blob,0)
+                            $busyVersion = [BitConverter]::ToUInt16($blob,4)
+                            $busySize = [BitConverter]::ToUInt16($blob,6)
+                            if ($busyMagic -ne 0x59534250 -or $busyVersion -ne 1 -or $busySize -ne 164) {
+                                Line ('  PmicBusyTrace: invalid header magic=0x' + ('{0:X8}' -f $busyMagic) + ' version=' + $busyVersion + ' size=' + $busySize + ' length=' + $blob.Length + '; raw hex kept, boundary unknown, holder unknown')
+                            } else {
+                                $busyTotal = [BitConverter]::ToUInt32($blob,8)
+                                Line ('  PmicBusyTrace: header ok version=1 size=164 length=' + $blob.Length + ' busyTotal=' + $busyTotal + '; boundary in raw hex (decode-pmic-busy.py), holder not recorded')
+                                if ($busyTotal -ne 0) { $busyEvidence.Add($id + ': BAT0 PMIC Busy trace total=' + $busyTotal + ' (answering boundary is in MtkBatteryPmicBusy; holder unknown)') }
+                            }
+                        }
                     } else {
                         Line ('  ' + $field.Name + ': ' + (Value $field.Value))
                         if ($field.Name -match '(?:Status|Result)$' -and (Value $field.Value) -match '0x(?:80000011|C0EE0202|C0EE0204)\b') {
