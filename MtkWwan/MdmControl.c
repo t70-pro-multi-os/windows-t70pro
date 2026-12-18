@@ -395,6 +395,17 @@ static int StartHif(void *Context)
     return DataRes;
 }
 
+static void RecordSmemRingFailure(MDM_CONTROL *C, MDM_DIAG_SMEM_REASON Reason, uint32_t Id)
+{
+    const MTK_MD_SMEM_REGION *R = MtkMdSmemFind(&C->Layout, Id);
+    C->Diag.SmemReason = Reason;
+    C->Diag.SmemRegion = Id;
+    if (R) {
+        C->Diag.SmemBase = R->ApAccess ? R->ApAccess : R->ApPhys;
+        C->Diag.SmemBytes = R->Size;
+    }
+}
+
 static int StartPower(void *Context, int FirstBoot)
 {
     MDM_CONTROL *C = Context;
@@ -403,12 +414,34 @@ static int StartPower(void *Context, int FirstBoot)
     C->Diag.Substep = MdmDiagSubPowerSmemPlan;
     void *Normal = Region(C, MTK_SMEM_USER_CCISM_MCU, &NormalBytes);
     void *Exception = Region(C, MTK_SMEM_USER_CCISM_MCU_EXP, &ExceptionBytes);
-    if (!Normal || !Exception || MtkMdSmemClearPlan(&C->Layout, FirstBoot, Ranges,
-        RTL_NUMBER_OF(Ranges), &Count) != MtkMdSmemOk)
+    C->Diag.SmemIndex = UINT32_MAX;
+    C->Diag.SmemRegion = UINT32_MAX;
+    if (!Normal || !Exception) {
+        RecordSmemRingFailure(C, !Normal ? MdmDiagSmemNormal : MdmDiagSmemException,
+                              !Normal ? MTK_SMEM_USER_CCISM_MCU : MTK_SMEM_USER_CCISM_MCU_EXP);
         return -1;
-    for (uint32_t Index = 0; Index < Count; ++Index)
-        if (!SharedAddress(C, Ranges[Index].ApPhys, Ranges[Index].Bytes))
+    }
+    MTK_MD_SMEM_RANGE Failure;
+    MTK_MD_SMEM_STATUS Plan = MtkMdSmemClearPlanWithFailure(&C->Layout, FirstBoot, Ranges,
+        RTL_NUMBER_OF(Ranges), &Count, &Failure);
+    C->Diag.SmemPlanResult = (uint32_t)Plan;
+    if (Plan != MtkMdSmemOk) {
+        C->Diag.SmemReason = MdmDiagSmemPlan;
+        C->Diag.SmemRegion = Failure.Id;
+        C->Diag.SmemBase = Failure.ApPhys;
+        C->Diag.SmemBytes = Failure.Bytes;
+        return -1;
+    }
+    for (uint32_t Index = 0; Index < Count; ++Index) {
+        if (!SharedAddress(C, Ranges[Index].ApPhys, Ranges[Index].Bytes)) {
+            C->Diag.SmemReason = MdmDiagSmemSpan;
+            C->Diag.SmemIndex = Index;
+            C->Diag.SmemRegion = Ranges[Index].Id;
+            C->Diag.SmemBase = Ranges[Index].ApPhys;
+            C->Diag.SmemBytes = Ranges[Index].Bytes;
             return -1;
+        }
+    }
     for (uint32_t Index = 0; Index < Count; ++Index)
         RtlZeroMemory(SharedAddress(C, Ranges[Index].ApPhys, Ranges[Index].Bytes), Ranges[Index].Bytes);
     C->Diag.Substep = MdmDiagSubPowerCcifInit;

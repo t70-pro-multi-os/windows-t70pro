@@ -40,6 +40,17 @@ Startup and runtime fault diagnostics are flushed to the device's
 `MtkMdmBootResult`, `MtkMdmBootState`, `MtkMdmPowerStep`, `MtkMdmPowerStatus`,
 `MtkMdmLastValue`, `MtkMdmBromResult`, `MtkMdmBootStatus0`).
 
+MtkMdm 0.1.5.13 records the Stage 8 / Substep 11 failure reason in
+`MtkMdmSmemReason`: 1 normal CCISM ring, 2 exception CCISM ring,
+3 clear-plan failure, 4 planned span outside the mapped apertures.
+`MtkMdmSmemPlanResult` is the raw planner status (applicable to reason 3).
+`MtkMdmSmemRegion`, `MtkMdmSmemBase` (QWORD), and `MtkMdmSmemBytes`
+describe the rejected region when known. `MtkMdmSmemIndex` is the
+zero-based planned span index for reason 4; unknown region/index is
+`0xffffffff` on an SMEM failure. Missing or unmapped regions can have
+no accessible address; the backing address is reported when known.
+None of these diagnostics relax mapping validation or write SMEM on failure.
+
 ## LTE amplifier temperature
 
 The T70 device tree supplies a passive trip at 113500 m°C in ltepa_ntc

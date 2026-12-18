@@ -62,6 +62,12 @@ static void MdmRecordDiag(PDEVICE_OBJECT Pdo, const MDM_DIAG *Diag)
     if (!Pdo || !Diag)
         return;
     T70_TRACE_STAGE(Diag->Stage, Diag->Status, Diag->Substep);
+    if (Diag->SmemReason != MdmDiagSmemNone)
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkMdm: SMEM reason=%lu plan=%lu index=%lu region=%lu base=%I64x bytes=%lu\n",
+                   (ULONG)Diag->SmemReason, (ULONG)Diag->SmemPlanResult,
+                   (ULONG)Diag->SmemIndex, (ULONG)Diag->SmemRegion,
+                   (ULONGLONG)Diag->SmemBase, (ULONG)Diag->SmemBytes);
     HANDLE Key = NULL;
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key)))
         return;
@@ -86,6 +92,12 @@ static void MdmRecordDiag(PDEVICE_OBJECT Pdo, const MDM_DIAG *Diag)
     WriteRegDword(Key, L"MtkMdmLastValue", Diag->LastValue);
     WriteRegDword(Key, L"MtkMdmBromResult", Diag->BromResult);
     WriteRegDword(Key, L"MtkMdmBootStatus0", Diag->BootStatus0);
+    WriteRegDword(Key, L"MtkMdmSmemReason", Diag->SmemReason);
+    WriteRegDword(Key, L"MtkMdmSmemPlanResult", Diag->SmemPlanResult);
+    WriteRegDword(Key, L"MtkMdmSmemIndex", Diag->SmemIndex);
+    WriteRegDword(Key, L"MtkMdmSmemRegion", Diag->SmemRegion);
+    WriteRegQword(Key, L"MtkMdmSmemBase", Diag->SmemBase);
+    WriteRegDword(Key, L"MtkMdmSmemBytes", Diag->SmemBytes);
     (void)ZwFlushKey(Key);
     ZwClose(Key);
 }

@@ -45,6 +45,14 @@ typedef enum {
     MdmDiagSubServiceControlFault = 22
 } MDM_DIAG_SUBSTEP;
 
+typedef enum {
+    MdmDiagSmemNone = 0,
+    MdmDiagSmemNormal = 1,
+    MdmDiagSmemException = 2,
+    MdmDiagSmemPlan = 3,
+    MdmDiagSmemSpan = 4
+} MDM_DIAG_SMEM_REASON;
+
 typedef struct {
     uint32_t Stage;
     uint32_t Status;
@@ -67,6 +75,12 @@ typedef struct {
     uint32_t LastValue;
     uint32_t BromResult;
     uint32_t BootStatus0;
+    uint32_t SmemReason;
+    uint32_t SmemPlanResult;
+    uint32_t SmemIndex;
+    uint32_t SmemRegion;
+    uint64_t SmemBase;
+    uint32_t SmemBytes;
 } MDM_DIAG;
 
 static inline uint32_t MdmDiagStageFromBootState(uint32_t BootState)

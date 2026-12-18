@@ -279,4 +279,10 @@ MTK_MD_SMEM_STATUS MtkMdSmemClearPlan(const MTK_MD_SMEM_LAYOUT *Layout, int Firs
                                       MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity,
                                       uint32_t *Count);
 
+/* As above, optionally capture the first region that could not be emitted.
+ * On an unmapped region ApPhys is the known backing address, if any. */
+MTK_MD_SMEM_STATUS MtkMdSmemClearPlanWithFailure(const MTK_MD_SMEM_LAYOUT *Layout, int FirstBoot,
+                                      MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity,
+                                      uint32_t *Count, MTK_MD_SMEM_RANGE *Failure);
+
 #endif

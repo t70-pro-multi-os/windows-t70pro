@@ -88,6 +88,7 @@ def main():
     sources = [PORT / f"{name}.c" for name in SOURCES]
     inputs = [*sources, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
               WINDOWS / "Tools/T70DriverTrace.h", PORT / "Tests/MdmDataIoTest.c",
+              PORT / "Tests/MdSmemFailureTest.c",
               *[PLATFORM / "Library" / f"Mtk{name}.h" for name in
                 ("MdPrm", "CcciMemoryHandoff", "CcciRuntimeHandoff")], inf, Path(__file__).resolve(), *libs]
     if args.test_cooling:
@@ -137,6 +138,16 @@ def main():
             "/entry:TestMain", "/opt:ref", "/out:" + str(data_test), *data_objects, KM/"libcntpr.lib")
         test_arm64(data_test, "MdmDataIoTest.c", "MtkMdm DPMAIF I/O and power lease contracts")
 
+        smem_test = work / "MdSmemFailureTest.exe"
+        smem_objects = []
+        for path in [PORT / "Tests/MdSmemFailureTest.c", PORT / "MdSmem.c", PORT / "LkCcciTags.c"]:
+            obj = work / ("smem-test-" + path.stem + ".obj")
+            run(*flags, "/GS-", "/Gw", "/Tc" + str(path), "/Fo" + str(obj))
+            smem_objects.append(obj)
+        run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
+            "/entry:TestMain", "/opt:ref", "/out:" + str(smem_test), *smem_objects, KM/"libcntpr.lib")
+        test_arm64(smem_test, "MdSmemFailureTest.c", "MtkMdm shared-memory clear-plan diagnostics")
+
         package = work / "package"
         package.mkdir()
         image = package / "MtkMdm.sys"
@@ -164,6 +175,8 @@ def main():
                    "inputs": hashes, "output": {path.name: sha(path) for path in package.iterdir()}}
         version["dpmaif_io_test"] = {"status": "pass", "scope": "ARM64 queue plan, doorbell, TX consumers and power lease failure with simulated providers",
                                       "sha256": sha(data_test)}
+        version["smem_failure_test"] = {"status": "pass", "scope": "ARM64 clear-plan failure diagnostics",
+                                        "sha256": sha(smem_test)}
         if args.test_cooling:
             version["thermal_test"] = {"status": "pass", "scope": "ARM64 callbacks, simulated CCIF",
                                        "sha256": sha(test)}

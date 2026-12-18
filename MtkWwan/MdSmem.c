@@ -720,26 +720,39 @@ uint32_t MtkMdSmemUtilGet(const MTK_MD_SMEM_LAYOUT *Layout, uint32_t Id,
 }
 
 static MTK_MD_SMEM_STATUS Emit(const MTK_MD_SMEM_REGION *Region, uint32_t Bytes,
-                               MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity, uint32_t *Count)
+                               MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity, uint32_t *Count,
+                               MTK_MD_SMEM_RANGE *Failure)
 {
   uint32_t Index;
-  if (!Region->Mapped || Region->ApAccess == 0U) return MtkMdSmemUnmapped;
-  for (Index = 0U; Index < *Count; ++Index)
-    if (Region->ApAccess >= Ranges[Index].ApPhys &&
-        Region->ApAccess + Bytes <= Ranges[Index].ApPhys + Ranges[Index].Bytes)
+  MTK_MD_SMEM_STATUS Status;
+  if (!Region->Mapped || Region->ApAccess == 0U) {
+    Status = MtkMdSmemUnmapped;
+  } else {
+    for (Index = 0U; Index < *Count; ++Index)
+      if (Region->ApAccess >= Ranges[Index].ApPhys &&
+          Region->ApAccess + Bytes <= Ranges[Index].ApPhys + Ranges[Index].Bytes)
+        return MtkMdSmemOk;
+    if (*Count < Capacity) {
+      Ranges[*Count].ApPhys = Region->ApAccess;
+      Ranges[*Count].Bytes = Bytes;
+      Ranges[*Count].Id = Region->Id;
+      (*Count)++;
       return MtkMdSmemOk;
-  if (*Count >= Capacity) return MtkMdSmemTooSmall;
-  Ranges[*Count].ApPhys = Region->ApAccess;
-  Ranges[*Count].Bytes = Bytes;
-  Ranges[*Count].Id = Region->Id;
-  (*Count)++;
-  return MtkMdSmemOk;
+    }
+    Status = MtkMdSmemTooSmall;
+  }
+  if (Failure != NULL) {
+    Failure->Id = Region->Id;
+    Failure->ApPhys = Region->ApAccess ? Region->ApAccess : Region->ApPhys;
+    Failure->Bytes = Bytes;
+  }
+  return Status;
 }
 
 /* ap_md_mem.c:clear_smem_region over a table. */
 static MTK_MD_SMEM_STATUS ClearTable(const MTK_MD_SMEM_REGION *Regions, uint32_t RegionCount,
                                      int FirstBoot, MTK_MD_SMEM_RANGE *Ranges,
-                                     uint32_t Capacity, uint32_t *Count)
+                                     uint32_t Capacity, uint32_t *Count, MTK_MD_SMEM_RANGE *Failure)
 {
   uint32_t Index;
   MTK_MD_SMEM_STATUS Status;
@@ -747,7 +760,42 @@ static MTK_MD_SMEM_STATUS ClearTable(const MTK_MD_SMEM_REGION *Regions, uint32_t
     const MTK_MD_SMEM_REGION *Region = &Regions[Index];
     int Clear = FirstBoot ? !(Region->Flag & MTK_SMF_NCLR_FIRST) : (Region->Flag & MTK_SMF_CLR_RESET) != 0U;
     if (!Clear || Region->Size == 0U) continue;
-    if ((Status = Emit(Region, Region->Size, Ranges, Capacity, Count)) != MtkMdSmemOk) return Status;
+    if ((Status = Emit(Region, Region->Size, Ranges, Capacity, Count, Failure)) != MtkMdSmemOk) return Status;
+  }
+  return MtkMdSmemOk;
+}
+
+MTK_MD_SMEM_STATUS MtkMdSmemClearPlanWithFailure(const MTK_MD_SMEM_LAYOUT *Layout, int FirstBoot,
+                                      MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity,
+                                      uint32_t *Count, MTK_MD_SMEM_RANGE *Failure)
+{
+  const MTK_MD_SMEM_REGION *Region;
+  MTK_MD_SMEM_STATUS Status;
+
+  if (Failure != NULL) {
+    Failure->Id = UINT32_MAX;
+    Failure->ApPhys = 0U;
+    Failure->Bytes = 0U;
+  }
+  if (Layout == NULL || Count == NULL || (Ranges == NULL && Capacity != 0U)) return MtkMdSmemInvalid;
+  *Count = 0U;
+  if ((Status = ClearTable(Layout->NcRegions, MTK_MD_SMEM_NC_REGIONS, FirstBoot, Ranges, Capacity, Count, Failure)) !=
+      MtkMdSmemOk)
+    return Status;
+  if ((Status = ClearTable(Layout->CRegions, MTK_MD_SMEM_C_REGIONS, FirstBoot, Ranges, Capacity, Count, Failure)) !=
+      MtkMdSmemOk)
+    return Status;
+  if (FirstBoot) return MtkMdSmemOk;
+  /* "clear buffer ! first_boot": CCB data, then the DSP log head. */
+  Region = MtkMdSmemFind(Layout, MTK_SMEM_USER_CCB_DHL);
+  if (Region != NULL && Region->Size != 0U &&
+      (Status = Emit(Region, Region->Size, Ranges, Capacity, Count, Failure)) != MtkMdSmemOk)
+    return Status;
+  Region = MtkMdSmemFind(Layout, MTK_SMEM_USER_RAW_DHL);
+  if (Region != NULL && Region->Size != 0U) {
+    uint32_t Bytes = Region->Size > MTK_SMEM_RAW_DHL_RESET_CLEAR_BYTES ?
+        MTK_SMEM_RAW_DHL_RESET_CLEAR_BYTES : Region->Size;
+    if ((Status = Emit(Region, Bytes, Ranges, Capacity, Count, Failure)) != MtkMdSmemOk) return Status;
   }
   return MtkMdSmemOk;
 }
@@ -756,28 +804,5 @@ MTK_MD_SMEM_STATUS MtkMdSmemClearPlan(const MTK_MD_SMEM_LAYOUT *Layout, int Firs
                                       MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity,
                                       uint32_t *Count)
 {
-  const MTK_MD_SMEM_REGION *Region;
-  MTK_MD_SMEM_STATUS Status;
-
-  if (Layout == NULL || Count == NULL || (Ranges == NULL && Capacity != 0U)) return MtkMdSmemInvalid;
-  *Count = 0U;
-  if ((Status = ClearTable(Layout->NcRegions, MTK_MD_SMEM_NC_REGIONS, FirstBoot, Ranges, Capacity, Count)) !=
-      MtkMdSmemOk)
-    return Status;
-  if ((Status = ClearTable(Layout->CRegions, MTK_MD_SMEM_C_REGIONS, FirstBoot, Ranges, Capacity, Count)) !=
-      MtkMdSmemOk)
-    return Status;
-  if (FirstBoot) return MtkMdSmemOk;
-  /* "clear buffer ! first_boot": CCB data, then the DSP log head. */
-  Region = MtkMdSmemFind(Layout, MTK_SMEM_USER_CCB_DHL);
-  if (Region != NULL && Region->Size != 0U &&
-      (Status = Emit(Region, Region->Size, Ranges, Capacity, Count)) != MtkMdSmemOk)
-    return Status;
-  Region = MtkMdSmemFind(Layout, MTK_SMEM_USER_RAW_DHL);
-  if (Region != NULL && Region->Size != 0U) {
-    uint32_t Bytes = Region->Size > MTK_SMEM_RAW_DHL_RESET_CLEAR_BYTES ?
-        MTK_SMEM_RAW_DHL_RESET_CLEAR_BYTES : Region->Size;
-    if ((Status = Emit(Region, Bytes, Ranges, Capacity, Count)) != MtkMdSmemOk) return Status;
-  }
-  return MtkMdSmemOk;
+  return MtkMdSmemClearPlanWithFailure(Layout, FirstBoot, Ranges, Capacity, Count, NULL);
 }
