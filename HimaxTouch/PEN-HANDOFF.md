@@ -50,9 +50,13 @@ written to the controller for the pen.
 Windows reads the live stylus-enable, format and ratio fields after the
 firmware reaches its running state. The stock enabled format 2 at ratio
 10 uses the full 68-byte event. Confirmed touch-only firmware uses the
-short touch report. If the format cannot be verified, the full read
-still supplies touch and pen delivery waits for a verified format on
-the next D0 entry. The driver verifies the running state after SenseOn
+short touch report. After a transport error the driver checks the format
+again during event reads in the same D0 session, at least one second
+apart. Each event-time probe shares a 20 ms SPB request budget and stops
+sending transfers after the first error. Until the probe succeeds, the
+driver keeps reading the full frame for touch.
+An unsupported format from a successful register read is checked again
+at the next D0 entry. The driver verifies the running state after SenseOn
 at startup and after a failed retained-state check on resume.
 
 The driver decodes the pen block as stock himax_parse_report_points format 2 (HmDecodeEvent in HimaxCore): big-endian

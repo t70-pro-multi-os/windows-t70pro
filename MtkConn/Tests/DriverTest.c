@@ -1675,7 +1675,7 @@ static void TestStartAttempt(void)
     SeenCount = 0;
     assert(Prepare() == STATUS_SUCCESS);
     NoMarker();
-    assert(Keys[0].Flushes == Flushes + 4 + 1);
+    assert(Keys[0].Flushes == Flushes + 4 + 1 + 1);
     assert(Enter() == STATUS_SUCCESS);
     Track = FALSE;
     NoMarker();

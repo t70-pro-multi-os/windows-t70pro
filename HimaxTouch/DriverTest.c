@@ -44,6 +44,10 @@ static BOOLEAN AcpiResumeEchoValid,AcpiWideInteger;
 static BOOLEAN ChipIdValid,InterfaceValid,SenseOnRecovers;
 static UCHAR FirmwareState,FirmwareStylus,FirmwarePenFormat,FirmwarePenRatio;
 static ULONG PenRegisterFailure,PenRegisterReads,LastEventLength;
+static BOOLEAN AllowLimitedPenProbe;
+static unsigned PenProbeSequences;
+static ULONGLONG PenProbeElapsedPerTransfer;
+static LONGLONG LastPenProbeTimeout;
 static unsigned TargetCloses,TargetDeletes,InterruptCreates;
 static NTSTATUS TargetCreateStatus,TargetOpenStatus,InterruptCreateStatus;
 static CM_PARTIAL_RESOURCE_DESCRIPTOR RawResources[2],TranslatedResources[2];
@@ -284,7 +288,13 @@ static NTSTATUS SendIoctl(PWDF_DRIVER_GLOBALS Globals,WDFIOTARGET Target,
     UCHAR *Bytes; ULONG Length; ULONG_PTR ExpectedBytes;
     CHECK(Input && Input->Type==WdfMemoryDescriptorTypeBuffer);
     CHECK(Input->u.BufferType.Length==sizeof(HM_SPB_SEQUENCE));
-    CHECK(Options && Options->Timeout==WDF_REL_TIMEOUT_IN_MS(50));
+    CHECK(Options && Options->Timeout<0);
+    if (Options && Options->Timeout!=WDF_REL_TIMEOUT_IN_MS(50)) {
+      CHECK(AllowLimitedPenProbe&&Options->Timeout>=-(LONGLONG)HM_PEN_RETRY_BUDGET_100NS);
+      PenProbeSequences++;
+      LastPenProbeTimeout=Options->Timeout;
+      TestInterruptTime+=PenProbeElapsedPerTransfer;
+    }
     if (!Input || Input->Type!=WdfMemoryDescriptorTypeBuffer ||
         Input->u.BufferType.Length<sizeof(SPB_TRANSFER_LIST)) return STATUS_INVALID_PARAMETER;
     List=(HM_SPB_SEQUENCE *)Input->u.BufferType.Buffer;
@@ -457,6 +467,8 @@ static void Init(void) {
   AcpiReady=1; AcpiResumeFlags=HM_RESUME_BOARD_READY; AcpiResumeCalls=0; FirmwareState=5;
   FirmwareStylus=1; FirmwarePenFormat=1; FirmwarePenRatio=10; SenseOnRecovers=FALSE;
   PenRegisterFailure=PenRegisterReads=LastEventLength=0;
+  AllowLimitedPenProbe=FALSE; PenProbeSequences=0;
+  PenProbeElapsedPerTransfer=0; LastPenProbeTimeout=0;
   AcpiWideInteger=FALSE;
   LastAcpiSequence=0; AcpiResumeEchoValid=TRUE; SubmitStatus=STATUS_SUCCESS;
   EventSpbStatus=STATUS_SUCCESS; TestInterruptTime=12345000ULL;
@@ -499,7 +511,9 @@ static void TestFirmwarePenMode(void) {
     SetPenTail(1000,2000,333,2,-5,6,52,0,Mode==1?1:2);
     CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
     CHECK(D.Active&&D.ReadyValidated&&D.FrameCount==1&&D.PenCount==(Mode==0?1:0));
-    CHECK(D.PenMode==(Mode==0?HmPenModeFormat2:Mode==1?HmPenModeTouchOnly:HmPenModeUnverified));
+    static const HM_PEN_MODE Modes[]={HmPenModeFormat2,HmPenModeTouchOnly,
+      HmPenModeUnverified,HmPenModeUnverified,HmPenModeRetry,HmPenModeRetry};
+    CHECK(D.PenMode==Modes[Mode]);
     CHECK(LastEventLength==(Mode==1?HM_REPORT_BYTES:EVENT_BYTES));
     CHECK(PenRegisterReads==(Mode==1?1:Mode==4?3:Mode==5?4:2));
     CHECK(!SystemResetWrites && D.Diag.PenPresent==(Mode==0?1:0));
@@ -532,6 +546,90 @@ static void TestFirmwarePenMode(void) {
   if (SubmitIds[2]!=HM_PEN_REPORT_ID) { HmVhfReady(&D); HmReadWork((WDFWORKITEM)3); }
   unsigned Leave=SubmitIds[2]==HM_PEN_REPORT_ID?2:3;
   CHECK(SubmitIds[Leave]==HM_PEN_REPORT_ID&&!PenReports[Leave].Flags&&!D.PenState.InRange);
+}
+
+static void TestFirmwarePenModeRecoversInD0(void) {
+  Init(); D.Active=0; D.ReadyValidated=0;
+  PenRegisterFailure=HM_FW_STYLUS_FORMAT;
+  SetPenTail(1000,2000,333,2,-5,0,52,0,2);
+  CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(D.Active&&D.ReadyValidated&&D.FrameCount==1&&!D.PenCount&&D.PenMode==HmPenModeRetry);
+  CHECK(PenRegisterReads==4&&LastEventLength==EVENT_BYTES);
+  HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+  CHECK(AcceptedReports==1&&SubmitIds[0]==1);
+
+  PenRegisterFailure=0;
+  TestInterruptTime+=HM_PEN_RETRY_INTERVAL_100NS-1;
+  CHECK(HmInterruptEnable((WDFINTERRUPT)2,(WDFDEVICE)1)==STATUS_SUCCESS);
+  CHECK(D.PenMode==HmPenModeRetry&&D.FrameCount==1&&!D.PenCount&&PenRegisterReads==4);
+  HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+  CHECK(AcceptedReports==2&&SubmitIds[1]==1);
+
+  AllowLimitedPenProbe=TRUE; TestInterruptTime++;
+  CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
+  CHECK(D.PenMode==HmPenModeFormat2&&D.PenCount==1&&PenRegisterReads==6&&PenProbeSequences==10);
+  HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+  HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
+  CHECK(AcceptedReports==4&&SubmitIds[3]==HM_PEN_REPORT_ID&&
+        (PenReports[3].Flags&HM_PEN_IN_RANGE)&&D.PenState.InRange);
+  CHECK(D.Diag.D0Entries==1&&!D.Diag.D0Exits&&!D.InterruptFaulted&&!SystemResetWrites);
+
+  /* Another failed probe leaves touch running and restarts the interval.
+   * A completed probe for an unsupported ratio stops the retries. */
+  Init(); D.Active=0; D.ReadyValidated=0;
+  PenRegisterFailure=HM_FW_STYLUS_ENABLE;
+  SetPenTail(1000,2000,333,2,-5,0,52,0,2);
+  CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS&&PenRegisterReads==3);
+  AllowLimitedPenProbe=TRUE; TestInterruptTime+=HM_PEN_RETRY_INTERVAL_100NS;
+  unsigned DelaysBeforeProbe=DelayCalls;
+  CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
+  CHECK(D.PenMode==HmPenModeRetry&&D.FrameCount==2&&!D.PenCount&&PenRegisterReads==4);
+  CHECK(PenProbeSequences==5&&DelayCalls==DelaysBeforeProbe);
+  for (unsigned I=0;I<3;I++) CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
+  CHECK(PenRegisterReads==4&&PenProbeSequences==5&&!D.InterruptFaulted);
+  TestInterruptTime+=HM_PEN_RETRY_INTERVAL_100NS;
+  PenRegisterFailure=0; FirmwarePenRatio=5;
+  CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
+  CHECK(D.PenMode==HmPenModeUnverified&&!D.PenCount&&PenRegisterReads==6);
+  TestInterruptTime+=2*HM_PEN_RETRY_INTERVAL_100NS;
+  CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
+  CHECK(D.FrameCount&&!D.PenCount&&PenRegisterReads==6&&PenProbeSequences==15);
+
+  /* Firmware register steps share a deadline. Exhausting it must leave
+   * the regular event path available and allow another probe later. */
+  Init(); D.Active=0; D.ReadyValidated=0;
+  PenRegisterFailure=HM_FW_STYLUS_ENABLE;
+  SetPenTail(1000,2000,333,2,-5,0,52,0,2);
+  CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS&&PenRegisterReads==3);
+  AllowLimitedPenProbe=TRUE; PenRegisterFailure=0;
+  PenProbeElapsedPerTransfer=HM_PEN_RETRY_BUDGET_100NS/4;
+  TestInterruptTime+=HM_PEN_RETRY_INTERVAL_100NS;
+  CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
+  CHECK(PenProbeSequences==4&&LastPenProbeTimeout==-(LONGLONG)PenProbeElapsedPerTransfer);
+  CHECK(D.PenMode==HmPenModeRetry&&PenRegisterReads==3&&D.FrameCount==2&&!D.PenCount&&!D.InterruptFaulted);
+  PenProbeElapsedPerTransfer=0; TestInterruptTime+=HM_PEN_RETRY_INTERVAL_100NS;
+  CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
+  CHECK(D.PenMode==HmPenModeFormat2&&D.PenCount==1&&PenRegisterReads==5&&PenProbeSequences==14);
+
+  /* A recovered read may identify a touch-only controller. Choose the
+   * short packet before the interrupt-enable drain reads its event. */
+  Init(); D.Active=0; D.ReadyValidated=0;
+  PenRegisterFailure=HM_FW_STYLUS_ENABLE; FirmwareStylus=0;
+  CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(LastEventLength==EVENT_BYTES&&D.PenMode==HmPenModeRetry);
+  AllowLimitedPenProbe=TRUE; PenRegisterFailure=0;
+  TestInterruptTime+=HM_PEN_RETRY_INTERVAL_100NS;
+  CHECK(HmInterruptEnable((WDFINTERRUPT)2,(WDFDEVICE)1)==STATUS_SUCCESS);
+  CHECK(D.PenMode==HmPenModeTouchOnly&&LastEventLength==HM_REPORT_BYTES&&
+        PenRegisterReads==4&&PenProbeSequences==5);
+
+  Init(); D.Active=0; D.ReadyValidated=0;
+  PenRegisterFailure=HM_FW_STYLUS_ENABLE;
+  CHECK(HmD0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  CHECK(HmD0Exit((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  PenRegisterFailure=0; TestInterruptTime+=HM_PEN_RETRY_INTERVAL_100NS;
+  CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
+  CHECK(!D.Active&&PenRegisterReads==3&&EventReads==1);
 }
 
 static NTSTATUS FrameworkRelease(void) {
@@ -572,6 +670,7 @@ int TestMain(void) {
   }
   TestResources();
   TestFirmwarePenMode();
+  TestFirmwarePenModeRecoversInD0();
 
   /* A successful SPB status with zero bytes is an incomplete write and retries. */
   Init();

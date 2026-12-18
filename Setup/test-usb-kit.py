@@ -104,12 +104,59 @@ DriverVer=12/16/2026,9.0.0.0
                     (b"root", b"root") if data == b"root fixture" else (b"root", b"publisher"))):
                 kit.main()
 
+    def test_reject_setup_without_runtime_charger_owner(self):
+        original = self.firmware
+        def firmware(path, **kwargs):
+            data, tables, ids = original(path, **kwargs)
+            if path == self.setup_boot:
+                ids = (ids - {"HANA67AE"}) | {"HANA679B"}
+            return data, tables, ids
+        self.firmware = firmware
+        with self.assertRaisesRegex(SystemExit, "charger ownership differs"):
+            self.make()
+        self.assertFalse(self.out.exists())
+
+    def test_reject_missing_winpe_gpio_for_charger_owner(self):
+        original = self.firmware
+        def firmware(path, **kwargs):
+            data, tables, ids = original(path, **kwargs)
+            if path == self.setup_boot:
+                ids = ids - {"HANA678A"}
+            return data, tables, ids
+        self.firmware = firmware
+        with self.assertRaisesRegex(SystemExit, "WinPE.*HANA678A"):
+            self.make()
+        self.assertFalse(self.out.exists())
+
+    def test_update_rechecks_charger_owner_in_setup_image(self):
+        self.make()
+        original = self.firmware
+        def firmware(path, **kwargs):
+            data, tables, ids = original(path, **kwargs)
+            if path.name == "boot_b.img":
+                ids = (ids - {"HANA67AE"}) | {"HANA679B"}
+            return data, tables, ids
+        output = self.base / "mismatched-update"
+        with patch.dict(update["KIT"], {"paired_firmware": firmware}):
+            with self.assertRaisesRegex(SystemExit, "charger ownership differs"):
+                update["build"](self.out, output)
+        self.assertFalse(output.exists())
+
+    def test_equal_host_versions_do_not_excuse_different_binaries(self):
+        other = self.source / "MtkUsbUrsHost/MtkUsb.sys"
+        other.write_bytes(other.read_bytes() + b"different build")
+        with self.assertRaisesRegex(SystemExit, "same MtkUsb.sys"):
+            self.make()
+        self.assertFalse(self.out.exists())
+
     def test_both_profiles_in_one_install_kit(self):
         self.make()
         target = self.out / "payload"
         report = json.loads((self.out / "firmware-driver-pair.json").read_text())
         self.assertEqual((self.out / "boot_b.img").read_bytes(), self.setup_boot.read_bytes())
         self.assertEqual((self.out / "windows-boot_b.img").read_bytes(), self.windows_boot.read_bytes())
+        self.assertEqual(report["usb_power_acpi_contract"], {
+            "battery": "HANA67AE", "gpio": "HANA678A", "i2c": "HANA6789"})
         self.assertEqual(report["windows_boot_b_sha256"],
                          hashlib.sha256(self.windows_boot.read_bytes()).hexdigest())
         self.assertEqual(set(report["windows_target_usb_drivers"]),

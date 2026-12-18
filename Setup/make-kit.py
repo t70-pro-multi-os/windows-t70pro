@@ -421,6 +421,20 @@ def usb_role_driver_report(src, packages, firmware_ids, features):
     return required, children
 
 
+def usb_power_firmware_pair(setup_ids, windows_ids):
+    """Require the same charger owner when Setup hands off to Windows."""
+    owner = 'HANA67AE'
+    if (owner in setup_ids) != (owner in windows_ids):
+        die('WinPE and Windows EFI charger ownership differs (BAT0 HANA67AE)')
+    if owner not in setup_ids:
+        return None
+    required = {owner, 'HANA678A', 'HANA6789'}
+    for profile, ids in (('WinPE', setup_ids), ('Windows', windows_ids)):
+        if missing := required - ids:
+            die(f'{profile} EFI with BAT0 charger owner is missing {", ".join(sorted(missing))}')
+    return {'battery': owner, 'gpio': 'HANA678A', 'i2c': 'HANA6789'}
+
+
 def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, features=()):
     automatic_usb = 'usb_urs_auto' in features
     if automatic_usb and not (USB_ROLE_PACKAGES.keys() & packages.keys()
@@ -592,7 +606,9 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         ('rear_focus', camera_hub_id, 'MtkCameraHub', (0, 1, 1, 2), 'MtkCameraHub.sys'),
         ('rear_focus', 'HANA67A9', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
         ('rear_focus', 'HANA67AA', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
-        ('rear_aux', 'HANA67B1', 'MtkCamera', (0, 1, 0, 0), 'MtkCamera.sys'),
+        ('rear_aux', 'HANA67AF', 'MtkCameraHub', (0, 1, 3, 1), 'MtkCameraHub.sys'),
+        ('rear_aux', 'HANA67B1', 'MtkCamera', (0, 1, 0, 2), 'MtkCamera.sys'),
+        ('rear_aux', 'HANA6789', 'MtkI2c', (0, 1, 4, 4), 'MtkI2c.sys'),
         ('radio_temperature', 'HANA6795', 'MtkBtif', (1, 0, 9, 0), 'MtkBtif.sys'),
         ('radio_temperature', 'HANA679C', 'MtkThermal', (0, 1, 5, 0), 'MtkThermal.sys'),
     ):
@@ -759,19 +775,22 @@ def main():
         die('no MtkUsb package; the stick cannot be read without it')
     require_battery = True
     runtime_boot = None
+    power_contract = None
     if a.boot_b:
         features = set()
         boot, tables, ids = paired_firmware(
             a.boot_b, gpu_accelerated=a.gpu_accelerated and not a.windows_boot_b, features=features)
         if 'usb_urs' in features:
             die('Setup needs legacy USB0 firmware in --boot-b; pass the URS image as --windows-boot-b')
-        require_battery = 'HANA67AE' in ids
+        setup_ids = ids
+        require_battery = 'HANA67AE' in setup_ids
         if a.windows_boot_b:
             features = set()
             runtime_boot, runtime_tables, ids = paired_firmware(
                 a.windows_boot_b, gpu_accelerated=a.gpu_accelerated, features=features)
             if 'usb_urs' not in features:
                 die('--windows-boot-b must contain the full-Windows USB role profile')
+        power_contract = usb_power_firmware_pair(setup_ids, ids)
     check_sd_boot_gpio(src, packages)
     order = winpe_packages(src, packages, require_battery=require_battery)
     required = order.copy()
@@ -787,6 +806,8 @@ def main():
             required.append('MtkThermal')
         pairing.update(boot_b_sha256=hashlib.sha256(boot).hexdigest(),
                        acpi_tables=tables, windows_setup_drivers=order)
+        if power_contract is not None:
+            pairing['usb_power_acpi_contract'] = power_contract
         if runtime_boot is not None:
             pairing.update(windows_boot_b_sha256=hashlib.sha256(runtime_boot).hexdigest(),
                            windows_acpi_tables=runtime_tables)

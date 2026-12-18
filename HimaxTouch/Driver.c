@@ -20,11 +20,14 @@
 #define HM_RESUME_SEQUENCE_MASK 0x00ffffffUL
 #define HM_FW_STYLUS_ENABLE 0x1000059cU
 #define HM_FW_STYLUS_FORMAT 0x100005fcU
+#define HM_PEN_RETRY_INTERVAL_100NS 10000000ULL
+#define HM_PEN_RETRY_BUDGET_100NS 200000ULL
 
 typedef enum {
   HmPenModeUnverified,
   HmPenModeTouchOnly,
-  HmPenModeFormat2
+  HmPenModeFormat2,
+  HmPenModeRetry
 } HM_PEN_MODE;
 
 DRIVER_INITIALIZE DriverEntry;
@@ -120,6 +123,7 @@ typedef struct {
   ULONG ConnectionIdLow,ConnectionIdHigh,Speed;
   HM_ORIENTATION Orientation;
   HM_PEN_MODE PenMode;
+  ULONGLONG PenModeRetryAfter;
   USHORT Address;
   BOOLEAN InitialEntryCompleted;
   ULONG D0Sequence;
@@ -552,10 +556,9 @@ NTSTATUS HmRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
   HmCloseSpb(D); D->Address=0; D->Speed=0; return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
-static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
-                               unsigned WriteLength,unsigned char *ReadData,
-                               unsigned ReadLength) {
-  DEVICE_CONTEXT *D=(DEVICE_CONTEXT *)Context;
+static HM_STATUS HmSpbTransferTimed(DEVICE_CONTEXT *D,const unsigned char *WriteData,
+                                    unsigned WriteLength,unsigned char *ReadData,
+                                    unsigned ReadLength,LONGLONG Timeout) {
   SPB_TRANSFER_LIST_AND_ENTRIES(2) List={0};
   WDF_MEMORY_DESCRIPTOR Input; WDF_REQUEST_SEND_OPTIONS Options;
   ULONG_PTR Bytes=0; ULONG Count=ReadLength?2:1; NTSTATUS S;
@@ -570,12 +573,19 @@ static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
     SpbTransferDirectionFromDevice,0,ReadData,ReadLength);
   WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input,&List,sizeof(List));
   WDF_REQUEST_SEND_OPTIONS_INIT(&Options,WDF_REQUEST_SEND_OPTION_TIMEOUT);
-  WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options,WDF_REL_TIMEOUT_IN_MS(50));
+  WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options,Timeout);
   S=WdfIoTargetSendIoctlSynchronously(D->Spb,NULL,IOCTL_SPB_EXECUTE_SEQUENCE,
                                        &Input,NULL,&Options,&Bytes);
   if (!NT_SUCCESS(S) || Bytes!=(ULONG_PTR)(WriteLength+ReadLength))
     return HmIoError;
   return HmOk;
+}
+
+static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
+                               unsigned WriteLength,unsigned char *ReadData,
+                               unsigned ReadLength) {
+  return HmSpbTransferTimed(Context,WriteData,WriteLength,ReadData,ReadLength,
+                            WDF_REL_TIMEOUT_IN_MS(50));
 }
 
 static void HmTransportDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs) {
@@ -585,25 +595,74 @@ static void HmTransportDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs
 }
 
 /* The stock himax_mcu_tp_info_check reads these live fields separately
- * from the AP's DT selector. Sample them before input is enabled in D0. */
-static HM_PEN_MODE HmReadPenMode(DEVICE_CONTEXT *D) {
+ * from the AP's DT selector. */
+static HM_PEN_MODE HmReadPenMode(const HM_IO *Io) {
   UCHAR Value[4];
-  if (HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_ENABLE,Value,sizeof(Value))!=HmOk)
-    return HmPenModeUnverified;
-  if (!Value[3]) return HmPenModeTouchOnly;
-  if (Value[3]!=1 || HmRegisterRead(&D->HimaxIo,HM_FW_STYLUS_FORMAT,Value,sizeof(Value))!=HmOk ||
-      Value[2]!=1 || Value[3]!=HM_PEN_RATIO)
-    return HmPenModeUnverified;
-  return HmPenModeFormat2;
+  HM_STATUS Status=HmRegisterRead(Io,HM_FW_STYLUS_ENABLE,Value,sizeof(Value));
+  if (Status==HmOk && !Value[3]) return HmPenModeTouchOnly;
+  if (Status==HmOk && Value[3]==1) {
+    Status=HmRegisterRead(Io,HM_FW_STYLUS_FORMAT,Value,sizeof(Value));
+    if (Status==HmOk && Value[2]==1 && Value[3]==HM_PEN_RATIO) return HmPenModeFormat2;
+  }
+  return (Status==HmIoError || Status==HmTimeout)?HmPenModeRetry:HmPenModeUnverified;
+}
+
+static void HmProbePenMode(DEVICE_CONTEXT *D,const HM_IO *Io) {
+  D->PenMode=HmReadPenMode(Io);
+  if (D->PenMode==HmPenModeRetry) {
+    ULONGLONG Qpc;
+    D->PenModeRetryAfter=KeQueryInterruptTimePrecise(&Qpc)+HM_PEN_RETRY_INTERVAL_100NS;
+  }
+}
+
+typedef struct {
+  DEVICE_CONTEXT *Device;
+  ULONGLONG Deadline;
+} HM_PEN_PROBE;
+
+static HM_STATUS HmPenProbeTransfer(void *Context,const unsigned char *WriteData,
+                                    unsigned WriteLength,unsigned char *ReadData,
+                                    unsigned ReadLength) {
+  HM_PEN_PROBE *Probe=(HM_PEN_PROBE *)Context;
+  ULONGLONG Qpc,Now=KeQueryInterruptTimePrecise(&Qpc);
+  HM_STATUS Status;
+  if (Now>=Probe->Deadline) return HmTimeout;
+  Status=HmSpbTransferTimed(Probe->Device,WriteData,WriteLength,ReadData,ReadLength,
+                            -(LONGLONG)(Probe->Deadline-Now));
+  if (Status!=HmOk) Probe->Deadline=0;
+  return Status;
+}
+
+static void HmPenProbeDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs) {
+  UNREFERENCED_PARAMETER(Context);
+  UNREFERENCED_PARAMETER(MinimumUs);
+  UNREFERENCED_PARAMETER(MaximumUs);
+}
+
+/* A probe performed in an interrupt shares a short request-time budget.
+ * Its adapter stops physical transfers on the first error. The next
+ * event after the retry interval can start a new probe. */
+static void HmRetryPenMode(DEVICE_CONTEXT *D) {
+  ULONGLONG Qpc,Now=KeQueryInterruptTimePrecise(&Qpc);
+  if (Now>=D->PenModeRetryAfter) {
+    HM_PEN_PROBE Probe={D,Now+HM_PEN_RETRY_BUDGET_100NS};
+    const HM_IO Io={&Probe,HmPenProbeTransfer,HmPenProbeDelay};
+    HmProbePenMode(D,&Io);
+  }
 }
 
 /* The finger status is returned separately from the pen status. Firmware
  * with stylus disabled uses the short report. For an unverified format,
  * read the existing full frame so touch can still use either checksum. */
 static HM_STATUS HmReadEvent(DEVICE_CONTEXT *D,HM_FRAME *Frame,HM_PEN *Pen,HM_STATUS *PenStatus) {
-  UCHAR Raw[EVENT_BYTES]; ULONG I,Sum=0;
-  ULONG Length=D->PenMode==HmPenModeTouchOnly?HM_REPORT_BYTES:EVENT_BYTES;
-  HM_STATUS S=HmBusRead(&D->HimaxIo,HM_EVENT_COMMAND,Raw,Length);
+  UCHAR Raw[EVENT_BYTES]; ULONG I,Sum=0,Length;
+  HM_STATUS S;
+
+  /* D0 takes its snapshot before interrupts are enabled. The passive
+   * interrupt callbacks serialize subsequent register and event reads. */
+  if (D->PenMode==HmPenModeRetry) HmRetryPenMode(D);
+  Length=D->PenMode==HmPenModeTouchOnly?HM_REPORT_BYTES:EVENT_BYTES;
+  S=HmBusRead(&D->HimaxIo,HM_EVENT_COMMAND,Raw,Length);
   *PenStatus=HmIoError;
   if (S!=HmOk) return S;
   if (Length==HM_REPORT_BYTES) {
@@ -893,7 +952,7 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     S=HimaxStatus==HmInvalid?STATUS_DEVICE_CONFIGURATION_ERROR:STATUS_DEVICE_NOT_READY;
     return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_ENTER,S,S));
   }
-  D->PenMode=HmReadPenMode(D);
+  HmProbePenMode(D,&D->HimaxIo);
   KeAcquireSpinLock(&D->FrameLock,&OldIrql);
   D->FrameHead=0; D->FrameCount=0;
   KeReleaseSpinLock(&D->FrameLock,OldIrql);

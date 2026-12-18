@@ -11,7 +11,7 @@ KMDF/VHF 기반 ARM64 드라이버 소스와 미서명 SYS 파일을 만들었�
 - HID Touch Screen 컬렉션은 10개 접점, Contact Count, Contact Count Maximum, 입력 보고서 ID 1(ID 포함 74바이트, `HM_HID_REPORT`와 같은 배치), 기능 보고서 ID 2(ID 포함 2바이트)를 정의합니다. 보고서 기술자는 `ReportDescriptor.h`에 있고, `DescriptorTest.c`가 기술자를 해석해 필드 위치를 `HM_HID_REPORT`와 대조합니다.
 - 입력 Contact Count는 현재 접점과 올림 상태를 알리는 이전 접점을 모두 셉니다. 활성 접점과 올림 접점을 앞쪽으로 압축하고, 올림 보고서에는 직전 좌표와 압력 0을 넣습니다. 눌린 접점이 없을 때의 올림 프레임과 해제 요청은 보고서를 보내지 않습니다. Contact Count 0은 이전 프레임의 이어지는 보고서라는 뜻이기 때문입니다.
 - Resource Hub 연결 경로를 열면 Windows가 이를 MtkI2c의 SPB 타깃으로 다시 연결합니다. MtkI2c `TargetConnect`가 I²C V2 설명자를 확인하므로 Himax는 SPB 타깃에 Resource Hub 전용 조회 IOCTL을 다시 보내지 않습니다. Himax 쪽은 주소 0x48, 400 kHz, raw/translated 자원에 같은 연결 ID, 단독 edge IRQ 하나, DTB의 GPIO9/하강 에지를 확인합니다.
-- PassiveHandling ISR은 50 ms 제한으로 0x30 명령을 보내고 68바이트(손가락 보고서 56바이트와 펜 블록 12바이트)를 읽는 SPB 결합 전송만 수행합니다. 주기적 폴링은 없습니다.
+- PassiveHandling ISR은 50 ms 제한의 SPB 결합 전송으로 0x30 이벤트를 읽습니다. 손가락 보고서는 56바이트이고 펜 지원 펌웨어에는 12바이트가 더 붙습니다. 시작 시 펜 형식 조회가 I²C 오류로 실패하면 같은 D0에서 이벤트를 읽을 때 1초 이상의 간격으로 펜 형식을 다시 확인합니다. 재확인에 쓰는 SPB 요청은 20 ms 예산을 공유하고 첫 전송 오류에서 중단합니다.
 - 연속 3회 읽기·패킷 오류가 발생하면 오래된 대기 보고서를 버리고 접점 올림을 대기한 뒤 Windows IRQ를 비활성화합니다.
 - D0 진입은 HMXR 보드 준비 확인 뒤 간접 레지스터로 HX83132 ID를 직접 읽어 검증합니다. ID가 `[무시, 0x2a..0x2c, 0x13, 0x83]`와 맞지 않으면 입력 장치를 켜지 않습니다.
 - 최초 D0는 HMXR을 사용합니다. 이후 D0는 HMRD에서 GPIO152 리셋 해제와 GPIO9 입력 설정을 현재 값으로 확인합니다. 응답이 없거나 진입 번호가 일치하지 않으면 I²C에 접근하지 않습니다. 이어서 Resource Hub를 통해 칩 ID와 `0x900000a8`의 순정 실행 상태 `0x05`를 읽은 뒤에 입력을 다시 엽니다.
