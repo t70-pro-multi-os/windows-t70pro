@@ -494,6 +494,36 @@ static VOID NTAPI BtifInterfaceDereference(PVOID Context)
     WdfObjectDereference((WDFDEVICE)Context);
 }
 
+/* Stable collector reason values (not an interface status contract). */
+typedef enum {
+    ConnLeaseRemoved = 1, ConnLeaseOwner, ConnLeaseNotReady, ConnLeaseAlreadyHeld,
+    ConnLeaseExhausted, ConnLeaseBtClock, ConnLeaseWlanDmaUnsafe, ConnLeaseWlanWindow,
+    ConnLeaseWlanEmi, ConnLeaseWlanAdie, ConnLeaseWlanIrq
+} CONN_LEASE_REASON;
+
+/* Called with Driver->Lock held, only when BtifAvailable has failed. */
+static CONN_LEASE_REASON ConnLeaseAvailabilityReason(WDFDEVICE Device,
+    const CONN_DRIVER *Driver, const CONN_DEVICE *Context)
+{
+    if (Context->SurpriseRemoved || Context->ProviderLost || Context->Closing)
+        return ConnLeaseRemoved;
+    return Driver->Owner != Device ? ConnLeaseOwner : ConnLeaseNotReady;
+}
+
+/* Snapshot reason under the driver lock; registry I/O must be outside it.
+   Keep last failure even when a later Acquire succeeds. */
+static VOID ConnRecordLeaseFailure(WDFDEVICE Device, BOOLEAN Wlan,
+    CONN_LEASE_REASON Reason, NTSTATUS Status, ULONG Uptime)
+{
+    HANDLE Key;
+    if (ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key) != STATUS_SUCCESS)
+        return;
+    ConnRecordDword(Key, Wlan ? L"MtkConnWlanLeaseStatus" : L"MtkConnBtLeaseStatus", (ULONG)Status);
+    ConnRecordDword(Key, Wlan ? L"MtkConnWlanLeaseUptimeDetail" : L"MtkConnBtLeaseUptimeDetail", Uptime);
+    ConnRecordDword(Key, Wlan ? L"MtkConnWlanLeaseReason" : L"MtkConnBtLeaseReason", (ULONG)Reason);
+    ZwClose(Key);
+}
+
 static NTSTATUS NTAPI BtifAcquire(PVOID InterfaceContext, PULONGLONG Token)
 {
     if (!Token || KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -503,20 +533,25 @@ static NTSTATUS NTAPI BtifAcquire(PVOID InterfaceContext, PULONGLONG Token)
     WDFDEVICE Device = InterfaceContext;
     CONN_DRIVER *Driver = DriverFor(Device);
     WdfWaitLockAcquire(Driver->Lock, NULL);
-    NTSTATUS Status = BtifAvailable(Device, Driver, ConnDevice(Device));
-    if (Status == STATUS_SUCCESS) {
-        if (Driver->BtifToken) {
-            Status = STATUS_DEVICE_BUSY;
-        } else if (Driver->LastBtifToken == (ULONGLONG)-1) {
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-        } else {
-            Status = MtkConnEnableBtifClock(&Driver->Hardware);
-            if (Status == STATUS_SUCCESS) {
-                *Token = Driver->BtifToken = ++Driver->LastBtifToken;
-            }
-        }
+    CONN_DEVICE *Context = ConnDevice(Device);
+    NTSTATUS Status = BtifAvailable(Device, Driver, Context);
+    CONN_LEASE_REASON Reason = ConnLeaseBtClock;
+    if (Status != STATUS_SUCCESS) {
+        Reason = ConnLeaseAvailabilityReason(Device, Driver, Context);
+    } else if (Driver->BtifToken) {
+        Reason = ConnLeaseAlreadyHeld;
+        Status = STATUS_DEVICE_BUSY;
+    } else if (Driver->LastBtifToken == (ULONGLONG)-1) {
+        Reason = ConnLeaseExhausted;
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        Status = MtkConnEnableBtifClock(&Driver->Hardware);
+        if (Status == STATUS_SUCCESS) *Token = Driver->BtifToken = ++Driver->LastBtifToken;
     }
+    ULONGLONG Counter;
+    ULONG Uptime = Status == STATUS_SUCCESS ? 0 : (ULONG)(KeQueryInterruptTimePrecise(&Counter) / 10000U);
     WdfWaitLockRelease(Driver->Lock);
+    if (Status != STATUS_SUCCESS) ConnRecordLeaseFailure(Device, FALSE, Reason, Status, Uptime);
     return Status;
 }
 
@@ -802,16 +837,28 @@ static NTSTATUS NTAPI WlanAcquire(PVOID InterfaceContext, const MTK_CONN_WLAN_CL
     CONN_DRIVER *Driver = DriverFor(Device);
     Client->Reference(Client->Context);
     WdfWaitLockAcquire(Driver->Lock, NULL);
-    NTSTATUS Status = CheckWlanLease(Device, Driver, Context);
-    if (Status == STATUS_SUCCESS) {
+    NTSTATUS Status = BtifAvailable(Device, Driver, Context);
+    CONN_LEASE_REASON Reason = ConnLeaseNotReady;
+    if (Status != STATUS_SUCCESS) {
+        Reason = ConnLeaseAvailabilityReason(Device, Driver, Context);
+    } else if (Context->WlanUnsafe) {
+        Reason = ConnLeaseWlanDmaUnsafe;
+        Status = STATUS_DEVICE_NOT_READY;
+    } else {
         MTK_CONN_BOOTSTRAP *Hardware = &Driver->Hardware;
         if (Context->WlanToken) {
+            Reason = ConnLeaseAlreadyHeld;
             Status = STATUS_DEVICE_BUSY;
         } else if (Driver->LastWlanToken == (ULONGLONG)-1) {
+            Reason = ConnLeaseExhausted;
             Status = STATUS_INSUFFICIENT_RESOURCES;
         } else if (!Hardware->Window || !Hardware->Emi ||
                    (Hardware->Adie != 0x6631U && Hardware->Adie != 0x6635U) ||
                    Context->WlanIrqResource.Type != CmResourceTypeInterrupt) {
+            Reason = !Hardware->Window ? ConnLeaseWlanWindow :
+                !Hardware->Emi ? ConnLeaseWlanEmi :
+                (Hardware->Adie != 0x6631U && Hardware->Adie != 0x6635U) ?
+                    ConnLeaseWlanAdie : ConnLeaseWlanIrq;
             Status = STATUS_DEVICE_NOT_READY;
         } else {
             Context->WlanClient = *Client;
@@ -820,8 +867,11 @@ static NTSTATUS NTAPI WlanAcquire(PVOID InterfaceContext, const MTK_CONN_WLAN_CL
                 0x100000U, MTK_CONN_WLAN_EMI_FIRST, MTK_CONN_WLAN_EMI_END - MTK_CONN_WLAN_EMI_FIRST};
         }
     }
+    ULONGLONG Counter;
+    ULONG Uptime = Status == STATUS_SUCCESS ? 0 : (ULONG)(KeQueryInterruptTimePrecise(&Counter) / 10000U);
     WdfWaitLockRelease(Driver->Lock);
     if (Status != STATUS_SUCCESS) {
+        ConnRecordLeaseFailure(Device, TRUE, Reason, Status, Uptime);
         Client->Dereference(Client->Context);
     }
     return Status;

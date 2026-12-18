@@ -95,6 +95,7 @@ typedef struct {
     ULONG Version, DurableVersion, VersionType, VersionLength;
     BOOLEAN Recorded;
     ULONG Record[3], PmicRecord[4], FailureRecord[4], WlanEmiStatus;
+    ULONG LeaseRecord[6];
     unsigned Writes, Flushes;
 } KEY_STATE;
 static KEY_STATE Keys[2];
@@ -861,6 +862,16 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
             return STATUS_SUCCESS;
         }
     }
+    static const wchar_t *const LeaseNames[] = {L"MtkConnBtLeaseReason", L"MtkConnBtLeaseStatus",
+        L"MtkConnBtLeaseUptimeDetail", L"MtkConnWlanLeaseReason", L"MtkConnWlanLeaseStatus",
+        L"MtkConnWlanLeaseUptimeDetail"};
+    for (unsigned Index = 0; Index < RTL_NUMBER_OF(LeaseNames); ++Index) {
+        if (NameIs(Name, LeaseNames[Index])) {
+            assert(Lock == 0);
+            memcpy(&Key->LeaseRecord[Index], Data, sizeof(ULONG));
+            return STATUS_SUCCESS;
+        }
+    }
     static const wchar_t *const FailureNames[] = {L"MtkConnGuardDeleteStatus",
         L"MtkConnGuardFlushStatus", L"MtkConnStartOriginalStatus", L"MtkConnStartCleanupStatus"};
     for (unsigned Index = 0; Index < RTL_NUMBER_OF(FailureNames); ++Index) {
@@ -871,6 +882,12 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
     }
     assert(0);
     return STATUS_INVALID_PARAMETER;
+}
+
+ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *Counter)
+{
+    *Counter = 0;
+    return 12340000ULL;
 }
 
 NTSTATUS ZwDeleteValueKey(HANDLE Handle, UNICODE_STRING *Name)
@@ -1288,11 +1305,15 @@ static void TestBtifLifetime(void)
 
     assert(Prepare() == STATUS_SUCCESS);
     assert(BtifInterface.Acquire(Context, &Token) == STATUS_DEVICE_NOT_READY && !Token && !BtifEnables);
+    assert(Keys[0].LeaseRecord[0] == ConnLeaseNotReady &&
+           Keys[0].LeaseRecord[1] == (ULONG)STATUS_DEVICE_NOT_READY && Keys[0].LeaseRecord[2] == 1234);
     assert(Enter() == STATUS_SUCCESS);
     FailBtifEnable = TRUE;
     assert(BtifInterface.Acquire(Context, &Token) == STATUS_DEVICE_NOT_READY && !Token);
+    assert(Keys[0].LeaseRecord[0] == ConnLeaseBtClock);
     FailBtifEnable = FALSE;
     assert(BtifInterface.Acquire(Context, &Token) == STATUS_SUCCESS && Token && BtifEnables == 2);
+    assert(Keys[0].LeaseRecord[0] == ConnLeaseBtClock);
     assert(BtifInterface.Acquire(Context, &Other) == STATUS_DEVICE_BUSY && !Other && BtifEnables == 2);
     assert(BtifInterface.Access(Context, Token + 1, VisitBtif, &BtifVisits) == STATUS_INVALID_PARAMETER);
     RaisedIrql = 2;
@@ -1511,6 +1532,8 @@ static VOID TestWlanInterrupt(VOID)
     MTK_CONN_WLAN_LEASE Lease = {.Size = sizeof(Lease)};
     assert(WlanInterface.Acquire(Context, &TestClient, &Rejected, &Lease) == STATUS_DEVICE_NOT_READY &&
            !Rejected && !Lease.Window && !WlanRefs);
+    assert(Keys[0].LeaseRecord[3] == ConnLeaseNotReady &&
+           Keys[0].LeaseRecord[4] == (ULONG)STATUS_DEVICE_NOT_READY && Keys[0].LeaseRecord[5] == 1234);
     assert(Enter() == STATUS_SUCCESS && !WlanConnected && WlanInterruptCreates == Creates);
     CheckScoInterrupt();
 
@@ -1565,6 +1588,7 @@ static VOID TestWlanInterrupt(VOID)
     Lease.Size = sizeof(Lease);
     assert(WlanInterface.Acquire(Context, &TestClient, &Rejected, &Lease) == STATUS_DEVICE_NOT_READY &&
            !Rejected && !WlanRefs);
+    assert(Keys[0].LeaseRecord[3] == ConnLeaseWlanDmaUnsafe);
     assert(Exit() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
     Token = TestAcquireWlan();
     assert(WlanInterface.SetInterrupt(Context, Token, TRUE) == STATUS_SUCCESS && WlanIsr(1));
