@@ -1609,6 +1609,11 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     Status = ConnAttemptArm(Device, MtkConnStageResources, Previous != 0, &GuardDetail);
     if (Status != STATUS_SUCCESS) {
         ConnRecordStart(Pdo, MtkConnStageResources, Status, GuardDetail);
+        /* ZwSetValueKey succeeded before the failed flush. Roll back only
+           our newly created Resources marker: no mapping, provider or
+           hardware access for this attempt has taken place. Do not delete
+           a marker originating in an earlier start. Still fail this start. */
+        if (Previous == 0 && GuardDetail == ConnGuardFlush) ConnAttemptEnd(Pdo);
         return (NTSTATUS)T70_TRACE_RESULT(Status < 0 ? Status : STATUS_DEVICE_NOT_READY);
     }
     WdfWaitLockAcquire(Driver->Lock, NULL);

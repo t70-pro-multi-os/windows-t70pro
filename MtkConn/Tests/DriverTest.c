@@ -1865,10 +1865,9 @@ static void TestStartAttempt(void)
     FlushFail = TRUE;
     assert(Prepare() == STATUS_INSUFFICIENT_RESOURCES && !DeviceState[0].OwnsHardware);
     Recorded(MtkConnStageResources, STATUS_INSUFFICIENT_RESOURCES, ConnGuardFlush);
-    assert(!Keys[0].DurablePresent);
+    assert(!Keys[0].Present && !Keys[0].DurablePresent);
     FlushFail = FALSE;
-    // No hardware was touched. A real power cycle drops unflushed values.
-    Keys[0].Present = Keys[0].DurablePresent;
+    // Retry the same instance, no simulated reboot or manual marker clear.
     assert(InfraMaps == GuardMaps && Starts == HardwareStarts);
     assert(Prepare() == STATUS_SUCCESS);
     SetFail = TRUE;
