@@ -27,6 +27,23 @@ EVT_WDF_INTERRUPT_ENABLE PmicWakeEnable;
 EVT_WDF_INTERRUPT_DISABLE PmicWakeDisable;
 EVT_WDF_TIMER PmicWakeRecover;
 
+/* Persisted ABI: append phases only and update the version if layout changes. */
+typedef enum {
+  WakeDiagPrepareResult, WakeDiagPrepareRtc, WakeDiagGpioProvider, WakeDiagKeyProvider,
+  WakeDiagRegisterBattery, WakeDiagGateAcquire, WakeDiagGateRelease, WakeDiagRouteAcquire,
+  WakeDiagRouteRelease, WakeDiagDispatch, WakeDiagBatteryRead, WakeDiagBatteryService,
+  WakeDiagBatteryProvider, WakeDiagBatteryNotify, WakeDiagBatteryAck, WakeDiagAlarmNotify,
+  WakeDiagAlarmMark, WakeDiagWakeRtc, WakeDiagD0Entry, WakeDiagArm, WakeDiagQuiesce,
+  WakeDiagCloseBattery, WakeDiagUnregisterBattery, WakeDiagReleaseResult, WakeDiagKeyDrain, WakeDiagDispatchFlags,
+  WakeDiagDispatchSummary, WakeDiagCount
+} WAKE_DIAG_PHASE;
+typedef struct {
+  ULONG Version;
+  ULONG Count;
+  ULONGLONG Phase[WakeDiagCount]; /* bit 32 = observed, bits 31:0 = raw result */
+} WAKE_DIAG_RECORD;
+#define WAKE_DIAG_TIMER_LIMIT 16
+
 typedef struct {
   WDFDEVICE Device;
   WDFINTERRUPT Interrupt;
@@ -45,8 +62,51 @@ typedef struct {
   BOOLEAN Online, Connected, WorkerEnabled, RetryDispatch, Notifying;
   BOOLEAN BatteryWire, BatteryProbePending, BatteryProbing, BatteryRemoved;
   BOOLEAN TripNotifying, TripNotified;
+  volatile LONG64 DiagPhase[WakeDiagCount];
+  volatile LONG DiagPublishing, DiagTimerWrites;
+  WAKE_DIAG_RECORD DiagPublished;
 } PMIC_WAKE_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PMIC_WAKE_DEVICE,PmicWakeGetDevice)
+
+/* The ISR/locked paths only update fixed-size atomic slots, never the registry.
+ * Only lifecycle callbacks and the passive worker publish after dropping the
+ * wait lock. No lease tokens or input or battery event payloads are retained. */
+static void ObserveWake(PMIC_WAKE_DEVICE *D,WAKE_DIAG_PHASE Phase,ULONG Result)
+{
+  InterlockedExchange64(&D->DiagPhase[Phase],(LONG64)(0x100000000ULL|Result));
+}
+
+static void PublishWake(PMIC_WAKE_DEVICE *D,BOOLEAN Timer)
+{
+  WAKE_DIAG_RECORD Snapshot={1,WakeDiagCount,{0}};
+  HANDLE Key;
+  UNICODE_STRING Name;
+  if (KeGetCurrentIrql()!=PASSIVE_LEVEL ||
+      InterlockedCompareExchange(&D->DiagPublishing,1,0)!=0)
+    return;
+  if (!Timer || D->DiagTimerWrites<WAKE_DIAG_TIMER_LIMIT) {
+    for (unsigned Index=0;Index<WakeDiagCount;++Index)
+      Snapshot.Phase[Index]=(ULONGLONG)InterlockedCompareExchange64(&D->DiagPhase[Index],0,0);
+    if (RtlCompareMemory(&Snapshot,&D->DiagPublished,sizeof(Snapshot))!=sizeof(Snapshot)) {
+      if (Timer) InterlockedIncrement(&D->DiagTimerWrites);
+      if (NT_SUCCESS(IoOpenDeviceRegistryKey(WdfDeviceWdmGetPhysicalDevice(D->Device),
+                  PLUGPLAY_REGKEY_DEVICE,KEY_SET_VALUE,&Key))) {
+        RtlInitUnicodeString(&Name,L"MtkPmicWakeDiagV1");
+        if (NT_SUCCESS(ZwSetValueKey(Key,&Name,0,REG_BINARY,&Snapshot,sizeof(Snapshot))))
+          D->DiagPublished=Snapshot;
+        ZwClose(Key);
+      }
+    }
+  }
+  InterlockedExchange(&D->DiagPublishing,0);
+}
+
+static NTSTATUS WakeResult(PMIC_WAKE_DEVICE *D, WAKE_DIAG_PHASE Phase, NTSTATUS Status)
+{
+  ObserveWake(D,Phase,(ULONG)Status);
+  PublishWake(D,FALSE);
+  return Status;
+}
 
 static NTSTATUS ToNtStatus(MALI_RESULT Result)
 {
@@ -145,15 +205,18 @@ static NTSTATUS OpenProviders(PMIC_WAKE_DEVICE *D)
   Status=OpenProvider(D->Device,&GUID_DEVINTERFACE_MTK_PMIC_IRQ_GATE,
                     &GUID_MTK_PMIC_IRQ_GATE_INTERFACE_V1,&D->Gate.Header,
                     sizeof(D->Gate),&D->GpioTarget);
+  ObserveWake(D,WakeDiagGpioProvider,(ULONG)Status);
   if (!NT_SUCCESS(Status)) return Status;
   if (D->Gate.Header.Size!=sizeof(D->Gate) || D->Gate.Header.Version!=1 ||
       !D->Gate.Header.InterfaceDereference || !D->Gate.Acquire || !D->Gate.Release) {
+    ObserveWake(D,WakeDiagGpioProvider,(ULONG)STATUS_DEVICE_CONFIGURATION_ERROR);
     CloseProviders(D);
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
 
   Status=OpenProvider(D->Device,&KeysDevice,&KeysQuery,&D->Key.Header,
                     sizeof(D->Key),&D->KeyTarget);
+  ObserveWake(D,WakeDiagKeyProvider,(ULONG)Status);
   if (!NT_SUCCESS(Status)) {
     CloseProviders(D);
     return Status;
@@ -161,6 +224,7 @@ static NTSTATUS OpenProviders(PMIC_WAKE_DEVICE *D)
   if (D->Key.Header.Size!=sizeof(D->Key) ||
       D->Key.Header.Version!=MTK_BUTTONS_POWER_KEY_INTERFACE_VERSION ||
       !D->Key.Header.InterfaceDereference || !D->Key.DrainCapturedPowerKey) {
+    ObserveWake(D,WakeDiagKeyProvider,(ULONG)STATUS_DEVICE_CONFIGURATION_ERROR);
     CloseProviders(D);
     return STATUS_DEVICE_CONFIGURATION_ERROR;
   }
@@ -223,8 +287,11 @@ static void ProbeBattery(PMIC_WAKE_DEVICE *D)
   RtlZeroMemory(&D->Battery,sizeof(D->Battery));
   WdfWaitLockRelease(D->InterruptLock);
 
-  (void)CloseBatteryProvider(&OldTarget,&Old);
+  BOOLEAN HadOld=OldTarget!=NULL;
+  NTSTATUS CloseStatus=CloseBatteryProvider(&OldTarget,&Old);
+  if (HadOld) ObserveWake(D,WakeDiagCloseBattery,(ULONG)CloseStatus);
   Probe=MtkSpmBatteryTripRead(&Events);
+  ObserveWake(D,WakeDiagBatteryRead,(ULONG)Probe);
   if (Probe==MaliOk) {
     Status=OpenProvider(D->Device,&GUID_DEVINTERFACE_MTK_BATTERY_PMIC_TRIP,
         &GUID_MTK_BATTERY_PMIC_TRIP_INTERFACE_V1,&Battery.Header,sizeof(Battery),&Target);
@@ -238,6 +305,7 @@ static void ProbeBattery(PMIC_WAKE_DEVICE *D)
     }
   }
 
+  if (Probe==MaliOk) ObserveWake(D,WakeDiagBatteryProvider,(ULONG)Status);
   WdfWaitLockAcquire(D->InterruptLock,NULL);
   if (Probe==MaliOk) D->BatteryWire=TRUE;
   if (Probe==MaliBusy || Probe==MaliTimeout) D->BatteryProbePending=TRUE;
@@ -271,20 +339,22 @@ NTSTATUS PmicWakePrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translat
 
   if (!Raw || !Translated || WdfCmResourceListGetCount(Raw)!=1 ||
       WdfCmResourceListGetCount(Translated)!=1)
-    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
+    return (NTSTATUS)T70_TRACE_RESULT(WakeResult(D,WakeDiagPrepareResult,STATUS_DEVICE_CONFIGURATION_ERROR));
   RawIrq=WdfCmResourceListGetDescriptor(Raw,0);
   Irq=WdfCmResourceListGetDescriptor(Translated,0);
   if (!IsLevelInterrupt(RawIrq) || !IsLevelInterrupt(Irq))
-    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
+    return (NTSTATUS)T70_TRACE_RESULT(WakeResult(D,WakeDiagPrepareResult,STATUS_DEVICE_CONFIGURATION_ERROR));
   if (D->Interrupt || D->GpioTarget || D->KeyTarget)
-    return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
+    return (NTSTATUS)T70_TRACE_RESULT(WakeResult(D,WakeDiagPrepareResult,STATUS_INVALID_DEVICE_STATE));
 
-  Status=ToNtStatus(MtkSpmRtcReadPmicEvents(&Events));
+  MALI_RESULT Rtc=MtkSpmRtcReadPmicEvents(&Events);
+  ObserveWake(D,WakeDiagPrepareRtc,(ULONG)Rtc);
+  Status=ToNtStatus(Rtc);
   /* PRM may become available only after Windows has started the other boot devices. */
   if (!NT_SUCCESS(Status) && Status!=STATUS_DEVICE_BUSY &&
-      Status!=STATUS_DEVICE_NOT_READY) return (NTSTATUS)T70_TRACE_RESULT(Status);
+      Status!=STATUS_DEVICE_NOT_READY) return (NTSTATUS)T70_TRACE_RESULT(WakeResult(D,WakeDiagPrepareResult,Status));
   Status=OpenProviders(D);
-  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(WakeResult(D,WakeDiagPrepareResult,Status));
 
   /* The GPIO connection is translated by Windows. Its assigned vector is
      separate from the EINT controller's parent GSIV. */
@@ -300,22 +370,25 @@ NTSTATUS PmicWakePrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translat
   Status=WdfInterruptCreate(Device,&Config,WDF_NO_OBJECT_ATTRIBUTES,&D->Interrupt);
   if (!NT_SUCCESS(Status)) {
     CloseProviders(D);
-    return (NTSTATUS)T70_TRACE_RESULT(Status);
+    return (NTSTATUS)T70_TRACE_RESULT(WakeResult(D,WakeDiagPrepareResult,Status));
   }
   /* Existing firmware and packages still provide RTC/key wake. Discover
      BAT0 separately, including when Windows starts it later in boot. */
-  (void)IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
+  Status=IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
       PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
       (PVOID)&GUID_DEVINTERFACE_MTK_BATTERY_PMIC_TRIP,
       WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)),
       BatteryInterfaceChanged,D,&D->BatteryNotifications);
-  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+  ObserveWake(D,WakeDiagRegisterBattery,(ULONG)Status);
+  return (NTSTATUS)T70_TRACE_RESULT(WakeResult(D,WakeDiagPrepareResult,STATUS_SUCCESS));
 }
 
 static MALI_RESULT ServicePowerKeys(void *Context)
 {
   PMIC_WAKE_DEVICE *D=Context;
-  return FromNtStatus(D->Key.DrainCapturedPowerKey(D->Key.Header.Context));
+  NTSTATUS Status=D->Key.DrainCapturedPowerKey(D->Key.Header.Context);
+  ObserveWake(D,WakeDiagKeyDrain,(ULONG)Status);
+  return FromNtStatus(Status);
 }
 
 static MALI_RESULT SetQuarantine(void *Context,uint8_t Hold)
@@ -325,12 +398,14 @@ static MALI_RESULT SetQuarantine(void *Context,uint8_t Hold)
   if (Hold) {
     ULONGLONG Token=0;
     Status=D->Gate.Acquire(D->Gate.Header.Context,&Token);
+    ObserveWake(D,WakeDiagGateAcquire,(ULONG)(NT_SUCCESS(Status)&&!Token?STATUS_DEVICE_PROTOCOL_ERROR:Status));
     if (NT_SUCCESS(Status)) {
       if (!Token) return MaliFault;
       D->GateToken=Token;
     }
   } else {
     Status=D->Gate.Release(D->Gate.Header.Context,D->GateToken);
+    ObserveWake(D,WakeDiagGateRelease,(ULONG)Status);
     if (NT_SUCCESS(Status)) D->GateToken=0;
   }
   return FromNtStatus(Status);
@@ -353,7 +428,9 @@ static void DispatchLocked(PMIC_WAKE_DEVICE *D,BOOLEAN ConfirmWakeAlarm)
     /* Require a fresh, isolated RTC cause in the D0 resume snapshot.
        The ordinary dispatch below still drains peers and resamples the line. */
     MTK_RTC_PMIC_EVENTS Events;
-    if (MtkSpmRtcServicePmicAlarm(D->RouteToken,&Events)==MaliOk &&
+    MALI_RESULT WakeRtc=MtkSpmRtcServicePmicAlarm(D->RouteToken,&Events);
+    ObserveWake(D,WakeDiagWakeRtc,(ULONG)WakeRtc);
+    if (WakeRtc==MaliOk &&
         Events.Flags==(MTK_RTC_EVENT_PENDING|MTK_RTC_EVENT_SERVICED) &&
         !Events.Summary && Events.Generation && !(Events.Generation&MTK_RTC_ROUTE_TOKEN) &&
         Events.Generation!=D->NotifiedAlarm) {
@@ -364,6 +441,7 @@ static void DispatchLocked(PMIC_WAKE_DEVICE *D,BOOLEAN ConfirmWakeAlarm)
   if (D->BatteryWire) {
     MTK_PMIC_BATTERY_TRIP Trip;
     BatteryResult=MtkSpmBatteryTripService(&Trip);
+    ObserveWake(D,WakeDiagBatteryService,(ULONG)BatteryResult);
     if (BatteryResult==MaliOk && Trip.Event.Generation &&
         (Trip.Event.Token!=D->PendingTrip.Event.Token ||
          Trip.Event.Generation!=D->PendingTrip.Event.Generation)) {
@@ -372,6 +450,9 @@ static void DispatchLocked(PMIC_WAKE_DEVICE *D,BOOLEAN ConfirmWakeAlarm)
     }
   }
   MALI_RESULT DispatchResult=MtkSpmDispatchPmicWake(&Ops,D->GateToken!=0,&Report);
+  ObserveWake(D,WakeDiagDispatch,(ULONG)DispatchResult);
+  ObserveWake(D,WakeDiagDispatchFlags,(ULONG)((Report.SummaryKnown?1U:0U)|(Report.Quarantined?2U:0U)));
+  ObserveWake(D,WakeDiagDispatchSummary,Report.SummaryKnown?Report.RemainingSummary:0U);
   D->RetryDispatch=GateResult!=MaliOk || DispatchResult!=MaliOk || BatteryResult!=MaliOk;
   if (Report.AlarmGeneration && Report.AlarmGeneration!=D->NotifiedAlarm) {
     D->PendingAlarm=Report.AlarmGeneration;
@@ -504,10 +585,12 @@ VOID PmicWakeRecover(WDFTIMER Timer)
         ScheduleLocked(D,D->RetryDelay);
         D->RetryDelay=min(D->RetryDelay*2U,PMIC_RETRY_MAX_MS);
         WdfWaitLockRelease(D->InterruptLock);
+        PublishWake(D,TRUE);
         return;
       }
       D->WorkerEnabled=D->Online=FALSE;
       WdfWaitLockRelease(D->InterruptLock);
+      PublishWake(D,FALSE);
       WdfDeviceSetFailed(D->Device,WdfDeviceFailedNoRestart);
       return;
     }
@@ -525,6 +608,7 @@ VOID PmicWakeRecover(WDFTIMER Timer)
     Generation=D->PendingAlarm;
     if (D->WakeMarkPending==Generation) {
       MALI_RESULT Mark=MtkSpmRtcMarkAlarmWake(Generation);
+      ObserveWake(D,WakeDiagAlarmMark,(ULONG)Mark);
       if (Mark==MaliBusy || Mark==MaliTimeout) Generation=0;
       else D->WakeMarkPending=0;
     }
@@ -540,8 +624,11 @@ VOID PmicWakeRecover(WDFTIMER Timer)
   /* AML evaluation is deferred and never holds the passive interrupt lock.
      The firmware retains the status until an explicit clear/reprogram. */
   Status=Generation?NotifyAlarm(D->Device,Generation):STATUS_SUCCESS;
-  if (Trip.Event.Generation && !AlreadyNotified)
+  if (Generation) ObserveWake(D,WakeDiagAlarmNotify,(ULONG)Status);
+  if (Trip.Event.Generation && !AlreadyNotified) {
     TripStatus=D->Battery.NotifyTrip(D->Battery.Header.Context,Trip.Event.Causes);
+    ObserveWake(D,WakeDiagBatteryNotify,(ULONG)TripStatus);
+  }
 
   WdfWaitLockAcquire(D->InterruptLock,NULL);
   if (Generation) {
@@ -557,6 +644,7 @@ VOID PmicWakeRecover(WDFTIMER Timer)
         Trip.Event.Generation==D->PendingTrip.Event.Generation && NT_SUCCESS(TripStatus)) {
       D->TripNotified=TRUE;
       MALI_RESULT Ack=MtkSpmBatteryTripAcknowledge(Trip.Event.Token,Trip.Event.Generation);
+      ObserveWake(D,WakeDiagBatteryAck,(ULONG)Ack);
       if (Ack==MaliOk || Ack==MaliInvalid) {
         D->PendingTrip=(MTK_PMIC_BATTERY_TRIP){0};
         D->TripNotified=FALSE;
@@ -573,6 +661,7 @@ VOID PmicWakeRecover(WDFTIMER Timer)
     D->RetryDelay=PMIC_RETRY_MIN_MS;
   }
   WdfWaitLockRelease(D->InterruptLock);
+  PublishWake(D,TRUE);
 }
 
 /* Firmware takes and releases the same tagged lease across retryable
@@ -584,6 +673,7 @@ static NTSTATUS UpdateRoute(PMIC_WAKE_DEVICE *D,BOOLEAN Acquire)
     MTK_RTC_PMIC_EVENTS Events;
     MALI_RESULT Result=Acquire?MtkSpmRtcAcquireEventRoute(&Events):
                               MtkSpmRtcReleaseEventRoute(D->RouteToken,&Events);
+    ObserveWake(D,Acquire?WakeDiagRouteAcquire:WakeDiagRouteRelease,(ULONG)Result);
     Status=ToNtStatus(Result);
     if (NT_SUCCESS(Status)) {
       D->RouteToken=Acquire?Events.Generation:0;
@@ -602,6 +692,7 @@ NTSTATUS PmicWakeD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
     T70_TRACE_POWER(Previous);
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
 
+  InterlockedExchange(&D->DiagTimerWrites,0);
   WdfWaitLockAcquire(D->InterruptLock,NULL);
   BOOLEAN ArmedResume=D->AlarmWakeArmed && !D->Online && D->Connected &&
                        D->RouteToken && Previous==WdfPowerDeviceD3;
@@ -616,11 +707,15 @@ NTSTATUS PmicWakeD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
     MTK_RTC_PMIC_EVENTS Events;
     /* The wake callback and ISR can arrive in either order after D0Entry.
        Capture the cause here, then await the framework's wake indication. */
-    if (MtkSpmRtcReadPmicEvents(&Events)==MaliOk && Events.Summary==PMIC_SCK_PENDING &&
+    MALI_RESULT Rtc=MtkSpmRtcReadPmicEvents(&Events);
+    ObserveWake(D,WakeDiagWakeRtc,(ULONG)Rtc);
+    if (Rtc==MaliOk && Events.Summary==PMIC_SCK_PENDING &&
         Events.Flags==MTK_RTC_EVENT_PENDING && !Events.Generation)
       DispatchLocked(D,TRUE);
   }
   WdfWaitLockRelease(D->InterruptLock);
+  ObserveWake(D,WakeDiagD0Entry,(ULONG)Previous);
+  PublishWake(D,FALSE);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
@@ -650,7 +745,10 @@ static void QuiesceWorker(PMIC_WAKE_DEVICE *D,BOOLEAN RetainS0Arm)
 NTSTATUS PmicWakeD0Quiesce(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target)
 {
     T70_TRACE_POWER(Target);
-  QuiesceWorker(PmicWakeGetDevice(Device),Target==WdfPowerDeviceD3);
+  PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
+  QuiesceWorker(D,Target==WdfPowerDeviceD3);
+  ObserveWake(D,WakeDiagQuiesce,(ULONG)Target);
+  PublishWake(D,FALSE);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
@@ -672,7 +770,7 @@ NTSTATUS PmicWakeArm(WDFDEVICE Device)
         !Events.Summary && !Events.Flags && !Events.Generation;
   }
   WdfWaitLockRelease(D->InterruptLock);
-  return (NTSTATUS)T70_TRACE_RESULT(Status);
+  return (NTSTATUS)T70_TRACE_RESULT(WakeResult(D,WakeDiagArm,Status));
 }
 
 static void CompleteS0Wake(WDFDEVICE Device,BOOLEAN Triggered)
@@ -709,10 +807,12 @@ NTSTATUS PmicWakeRelease(WDFDEVICE Device,WDFCMRESLIST Translated)
   UNREFERENCED_PARAMETER(Translated);
   QuiesceWorker(D,FALSE);
   if (D->BatteryNotifications) {
-    (void)IoUnregisterPlugPlayNotificationEx(D->BatteryNotifications);
+    NTSTATUS Unregister=IoUnregisterPlugPlayNotificationEx(D->BatteryNotifications);
+    ObserveWake(D,WakeDiagUnregisterBattery,(ULONG)Unregister);
     D->BatteryNotifications=NULL;
   }
   Status=CloseBatteryProvider(&D->BatteryTarget,&D->Battery);
+  ObserveWake(D,WakeDiagCloseBattery,(ULONG)Status);
   if (D->RouteToken) {
     NTSTATUS RouteStatus=UpdateRoute(D,FALSE);
     if (NT_SUCCESS(Status)) Status=RouteStatus;
@@ -725,7 +825,7 @@ NTSTATUS PmicWakeRelease(WDFDEVICE Device,WDFCMRESLIST Translated)
   D->GateToken=0;
   D->Interrupt=NULL; /* WDF deletes the interrupt created in PrepareHardware. */
   CloseProviders(D);
-  return (NTSTATUS)T70_TRACE_RESULT(Status);
+  return (NTSTATUS)T70_TRACE_RESULT(WakeResult(D,WakeDiagReleaseResult,Status));
 }
 
 NTSTATUS PmicWakeAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init)

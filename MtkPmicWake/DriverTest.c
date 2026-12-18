@@ -12,6 +12,18 @@ static NTSTATUS TestRegisterNotify(IO_NOTIFICATION_EVENT_CATEGORY,ULONG,PVOID,PD
     PDRIVER_NOTIFICATION_CALLBACK_ROUTINE,PVOID,PVOID *);
 static NTSTATUS TestUnregisterNotify(PVOID);
 static SIZE_T TestCompareMemory(const VOID *,const VOID *,SIZE_T);
+static PDEVICE_OBJECT TestPhysicalDevice(WDFDEVICE);
+static NTSTATUS TestOpenKey(PDEVICE_OBJECT,ULONG,ACCESS_MASK,PHANDLE);
+static NTSTATUS TestSetKey(HANDLE,PUNICODE_STRING,ULONG,ULONG,PVOID,ULONG);
+static NTSTATUS TestCloseKey(HANDLE);
+#undef WdfDeviceWdmGetPhysicalDevice
+#undef IoOpenDeviceRegistryKey
+#undef ZwSetValueKey
+#undef ZwClose
+#define WdfDeviceWdmGetPhysicalDevice TestPhysicalDevice
+#define IoOpenDeviceRegistryKey TestOpenKey
+#define ZwSetValueKey TestSetKey
+#define ZwClose TestCloseKey
 #undef IoRegisterPlugPlayNotification
 #undef IoUnregisterPlugPlayNotificationEx
 #undef RtlCompareMemory
@@ -88,6 +100,41 @@ static BOOLEAN BatteryFollowUp;
 static uint32_t BatteryGeneration;
 static PDRIVER_NOTIFICATION_CALLBACK_ROUTINE BatteryPnp;
 static PVOID BatteryPnpContext;
+
+static WAKE_DIAG_RECORD PublishedWake;
+static unsigned WakeWrites;
+static PDEVICE_OBJECT TestPhysicalDevice(WDFDEVICE Dev)
+{
+  CHECK(Dev==DEV && !Locked);
+  return (PDEVICE_OBJECT)PDO;
+}
+static NTSTATUS TestOpenKey(PDEVICE_OBJECT Pdo,ULONG Type,ACCESS_MASK Access,PHANDLE Key)
+{
+  CHECK(Pdo==(PDEVICE_OBJECT)PDO && Type==PLUGPLAY_REGKEY_DEVICE && Access==KEY_SET_VALUE && !Locked);
+  *Key=(HANDLE)0x51;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS TestSetKey(HANDLE Key,PUNICODE_STRING Name,ULONG Index,ULONG Kind,PVOID Data,ULONG Bytes)
+{
+  const WCHAR Expected[]=L"MtkPmicWakeDiagV1";
+  const WAKE_DIAG_RECORD *Value=Data;
+  CHECK(Key==(HANDLE)0x51 && Index==0 && Kind==REG_BINARY && !Locked &&
+        Name->Length==sizeof(Expected)-sizeof(WCHAR) &&
+        TestCompareMemory(Name->Buffer,Expected,Name->Length)==Name->Length &&
+        Bytes==sizeof(PublishedWake) && Value->Version==1 && Value->Count==WakeDiagCount);
+  PublishedWake=*Value;
+  ++WakeWrites;
+  return STATUS_SUCCESS;
+}
+static NTSTATUS TestCloseKey(HANDLE Key)
+{
+  CHECK(Key==(HANDLE)0x51 && !Locked);
+  return STATUS_SUCCESS;
+}
+static BOOLEAN WakeObserved(WAKE_DIAG_PHASE Phase,ULONG Code)
+{
+  return PublishedWake.Phase[Phase]==(0x100000000ULL|Code);
+}
 
 static NTSTATUS TestLinks(const GUID *Guid,PDEVICE_OBJECT Pdo,ULONG Flags,PWSTR *Links)
 {
@@ -679,6 +726,8 @@ int TestMain(void)
 
   ReadResult=MaliUnsupported;
   CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_NOT_SUPPORTED && !TargetCalls);
+  CHECK(WakeObserved(WakeDiagPrepareRtc,MaliUnsupported) &&
+        WakeObserved(WakeDiagPrepareResult,(ULONG)STATUS_NOT_SUPPORTED));
   ReadResult=MaliOk;
   MultipleGate=TRUE;
   CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_DEVICE_CONFIGURATION_ERROR && !TargetCalls);
@@ -864,6 +913,7 @@ int TestMain(void)
   Locked=TRUE; CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && MaskHeld); Locked=FALSE;
   CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   RouteResult=MaliUnsupported; RunTimer();
+  CHECK(WakeObserved(WakeDiagRouteAcquire,MaliUnsupported));
   CHECK(DeviceFailureCalls==BeforeFailed+1 && DeviceFailureAction==WdfDeviceFailedNoRestart &&
         !Device.Online && !Device.WorkerEnabled && !TimerQueued && MaskHeld);
   CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
@@ -871,5 +921,20 @@ int TestMain(void)
   MaskHeld=FALSE;
   CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS && !Device.RouteToken &&
         !Device.Interrupt && !References);
+  CHECK(WakeObserved(WakeDiagUnregisterBattery,STATUS_SUCCESS) &&
+        WakeObserved(WakeDiagReleaseResult,STATUS_SUCCESS));
+  InterlockedExchange(&Device.DiagTimerWrites,0);
+  unsigned BeforeWrites=WakeWrites;
+  PublishWake(&Device,TRUE);
+  CHECK(WakeWrites==BeforeWrites); /* duplicate snapshot never writes */
+  for (unsigned N=1;N<=WAKE_DIAG_TIMER_LIMIT+2;++N) {
+    ObserveWake(&Device,WakeDiagAlarmNotify,N);
+    PublishWake(&Device,TRUE);
+  }
+  CHECK(WakeWrites==BeforeWrites+WAKE_DIAG_TIMER_LIMIT &&
+        WakeObserved(WakeDiagAlarmNotify,WAKE_DIAG_TIMER_LIMIT));
+  PublishWake(&Device,FALSE); /* final lifecycle publication is not suppressed */
+  CHECK(WakeWrites==BeforeWrites+WAKE_DIAG_TIMER_LIMIT+1 &&
+        WakeObserved(WakeDiagAlarmNotify,WAKE_DIAG_TIMER_LIMIT+2));
   return (int)Failure;
 }
