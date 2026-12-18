@@ -154,6 +154,12 @@ its first command, SEND_CID. `python3 Windows/build.py --sd --test` runs
 `--sdbus-inf` with an inbox `sdbus.inf` to compare the tables with it.
 
 The `MtkSlot` record under the service key keeps the last 32 slot events.
+A CMD12/CMD13 transport success with R1 error bits is recorded here with
+the command index and full response. SDPORT still receives the original
+transport result and interprets the response. `MtkSdIo.Errors` counts only
+block-transfer failures, not stop/status commands or requests that failed
+before a block transfer started. Zero does not prove the entire storage
+stack returned success.
 A successful command is recorded with its index as the status and its full
 32-bit response (R1 status, R3 OCR with CCS, R6 RCA). A failure is recorded
 with its NTSTATUS. Successful block reads and writes, CMD12 and CMD13 only

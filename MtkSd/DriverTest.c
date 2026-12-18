@@ -1851,6 +1851,24 @@ WriteAndStop(void)
     CHECK(!Slot->IoActive && Slot->IoRecord.WriteCommands == IoBefore.WriteCommands + 3 &&
           Slot->IoRecord.WriteBlocks == IoBefore.WriteBlocks + 131 &&
           Slot->IoRecord.ReadCommands == IoBefore.ReadCommands && Slot->IoRecord.Errors == IoBefore.Errors);
+
+    /* A good command transport does not mean the card reported success.
+     * Keep the full R1 error word for both a stop and a status query. */
+    for (ULONG Index = 12; Index <= 13; Index++) {
+        const ULONG R1 = 0x20000900U; // BLOCK_LEN_ERROR with ready/transfer state.
+        const LONG Count = Slot->Record.Count, Routine = Slot->Record.Routine;
+        Before = Completions;
+        Command(Index, Index == 12 ? SdResponseTypeR1B : SdResponseTypeR1);
+        CHECK(Issue() == STATUS_PENDING);
+        Registers[TEST_RESPONSE / 4] = R1;
+        Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+        Tick(1);
+        CheckCompletion(Before, STATUS_SUCCESS); // SDPORT still interprets R1.
+        CHECK(Slot->Record.Count == Count + 1 && Slot->Record.Routine == Routine);
+        const SD_NOTE *Note = &Slot->Record.Notes[(ULONG)Count % SD_NOTE_SLOTS];
+        CHECK(Note->Status == Index && Note->Value == R1);
+        CHECK(Slot->IoRecord.Errors == IoBefore.Errors);
+    }
 }
 
 static void

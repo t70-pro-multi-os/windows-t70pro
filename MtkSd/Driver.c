@@ -1277,6 +1277,18 @@ RecordCompletion(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS Stat
 
     RecordTransfer(Slot, Request, Status);
 
+    /* A valid transport response can still report a card-side failure.
+     * Do not change SDPORT's status/response contract for CMD12 or CMD13,
+     * but don't discard their full R1/R1b as routine traffic either. */
+    if (Status == STATUS_SUCCESS && Request->Type == SdRequestTypeCommandNoTransfer &&
+        (Index == 12 || Index == 13) &&
+        (Request->Command.ResponseType == SdResponseTypeR1 ||
+         Request->Command.ResponseType == SdResponseTypeR1B) &&
+        (Response & SD_R1_ERRORS) != 0) {
+        SdNote(Slot, Index, Response);
+        return;
+    }
+
     if (Status == STATUS_MORE_PROCESSING_REQUIRED ||
         (Status == STATUS_SUCCESS && (Request->Type == SdRequestTypeStartTransfer ||
          Index == 12 || Index == 13 || Index == 17 || Index == 18 || Index == 24 || Index == 25))) {
