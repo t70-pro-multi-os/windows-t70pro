@@ -9,8 +9,8 @@ exit /b %T70_RC%
 :T70_PS_PAYLOAD
 $ErrorActionPreference = 'Stop'
 $ids = @('HANA6789','HANA678A','HANA678B','HANA678C','HANA678E','HANA678F','HANA6790','HANA6792','HANA6794','HANA6795','HANA6796','HANA6797','HANA6798','HANA6799','HANA679A','HANA679C','HANA67A0','HANA67A9','HANA67AA','HANA67AB','HANA67AC','HANA67AD','HANA67AE','HANA67AF','HANA67B0','HANA67B1','HANA67B2','HANA67B8','HANA67C0','HANA67C9','HANA67D0','HANA8313','PNP0C0A','HANA67B3','HANA67C8','MSFT0101')
-$names = @('EmuTpmNv','HimaxTouch','MtkAudio','MtkBattery','MtkBtif','MtkButtons','MtkCamera','MtkCameraHub','MtkConn','MtkCpu','MtkFm','MtkGnss','MtkGpio','MtkI2c','MtkMali','MtkMdm','MtkPmicWake','MtkSd','MtkSensors','MtkSpm','MtkSystTimer','MtkThermal','MtkUfs','MtkUfsPower','MtkUsb','MtkUsbConnector','MtkUsbFunction','T70UsbMtp','MtkUsbRole','MtkUsbUrsHost','MtkWlan','maliwddm','mtkvcu','TPM')
-$mtkIdRe = '^MTK\\(?:MT6789_FM|MT6789_GNSS)\\'
+$names = @('EmuTpmNv','HimaxTouch','MtkAudio','MtkBattery','MtkBtif','MtkButtons','MtkCamera','MtkCameraHub','MtkConn','MtkCpu','MtkFm','MtkGnss','MtkGpio','MtkI2c','MtkMali','MtkMdm','MtkPmicWake','MtkSd','MtkSensors','MtkSpm','MtkThermal','MtkUfs','MtkUfsPower','MtkUsb','MtkUsbConnector','MtkUsbFunction','MtkUsbRole','MtkUsbUrsHost','MtkWlan','maliwddm','mtkvcu','TPM')
+$mtkIdRe = '^(?:MTK\\(?:MT6789_FM|MT6789_GNSS)|USBFN\\MTKUSBMTP)\\'
 $idRe = '^ACPI\\(?:' + ($ids -join '|') + ')\\'
 $prop = @('ProblemCode','ProblemStatus','DriverInfPath','DriverVersion','DriverDate','Service','DevNodeStatus','Parent')
 $regName = '^Mtk[A-Za-z0-9_]*(?:Diag|Stage|Status|Result|Detail|Attempt|AttemptVersion|Count|Owner|Lease|Busy|Unlock|Location|Sample|Reason|Flags|Step|Sequence|State|LastValue|Completed|Request|Argument|Substep|Guard)[A-Za-z0-9_]*$'
@@ -35,7 +35,7 @@ function BoardValue([string]$name,$v) {
     return (Value $v)
 }
 function Note($err) { Line ('  Not available: ' + $err.Exception.Message) }
-Line 'T70 Pro Windows full device diagnostic v6'
+Line 'T70 Pro Windows full device diagnostic v7'
 Line ('CollectedUtc: ' + [datetime]::UtcNow.ToString('o'))
 $stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
 $unique = [guid]::NewGuid().ToString('N').Substring(0,6)
@@ -69,7 +69,7 @@ foreach ($id in $ids) {
             foreach ($key in @($inst.PSPath, (Join-Path $inst.PSPath 'Device Parameters'))) {
                 if (-not (Test-Path -LiteralPath $key)) { continue }
                 $obj = Get-ItemProperty -LiteralPath $key
-                $fields = @($obj.PSObject.Properties | Where-Object { $_.Name -match $regName })
+                $fields = @($obj.PSObject.Properties | Where-Object { $_.Name -match $regName -or ($id -eq 'HANA67C0' -and $_.Name -match '^(?:Time|Result|Status|RamSequence|FileSequence|WrittenFile|Saves|Refusals|Errors)$') })
                 if (-not $fields) { continue }
                 $suffix = if ($key -eq $inst.PSPath) { 'Instance' } else { 'Device Parameters' }
                 Line ('ACPI\' + $id + '\' + $inst.PSChildName + ' [' + $suffix + ']')
@@ -121,6 +121,7 @@ $servicesRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
 $usbDiagFields = '^(?:MtkUsb(?:Prev)?(?:Prepare|Release|Resume)(?:Stage|Detail|Status)|(?:Prev)?(?:Stage|TcStage|D0Failed|D0FailedAt|D0ExitFailed)|TcPdLog[0-7]|Core|D0ExitFailed|D0FailedAt|Devctl|DevicePortInterface|InKiB|Initialize|MaxGapUs|MaxWorkUs|MtkUsbResumeStage|MtkUsbResumeStatus|OlderStage|OlderTcStage|Packets|Passes|PeakMaxGapUs|PeakMaxWorkUs|PeakSpinPermille|PeakWorkPermille|PhyDtm1|PipeFaults|PipeOpens|PipeRefusals|Pipes|Port|Power|Processors|Record|SpinPermille|Stage|Starts|Step|TakeOver|TcAccessories|TcAccessory|TcAccessoryCalls|TcAttach|TcDetach|TcFault|TcLast|TcPartner|TcPd|TcPdCounts|TcPdError|TcPdPdo|TcPdRdo|TcPdResets|TcPdTx|TcPins|TcPort|TcPowerUps|TcProbes|TcRaAttach|TcRaTimeout|TcRaWait|TcRxOk|TcRxRetry|TcRxStatus|TcSink|TcSinkInput|TcStage|TcState|TcStopLate|TcValue|TcVconn|WorkPermille|Works)$'
 $serviceDiagnostics = @(
     @{Path='MtkGpio'; Fields='^MtkGpioDiag$'},
+    @{Path='MtkUfs\Parameters\Device'; Fields='^(?:MtkFindAdapter|MtkInit|MtkIo)$'},
     @{Path='HimaxTouch'; Fields='^HmDiag$'},
     @{Path='MtkCpu\Parameters'; Fields='^DeepIdle(?:Policy|Cap|Confirmed|Running|Strikes|Fallbacks|LastFailure|Boots|BootFlags|BootLevel|RecordStatus)$'},
     @{Path='MtkSd'; Fields='^(?:MtkSdInit(?:Stage|Detail|Status)|MtkSlotInit|MtkSlot|MtkSdIo|MtkSdEntry|MtkSdSlots)$'},
@@ -271,6 +272,24 @@ function Read-BoundedDiagnosticKey([string]$path, [int]$limit) {
     } catch { Note $_ }
 }
 Stage 'Mali and TPM detailed diagnostics'
+Line '=== MediaTek GPU / VCU persisted power and start rings ==='
+foreach ($id in @('HANA678E','HANA67C8')) {
+    $root = Join-Path $enum $id
+    if (-not (Test-Path -LiteralPath $root)) { Line ('Not enumerated: ' + $id); continue }
+    try {
+        foreach ($instance in Get-ChildItem -LiteralPath $root) {
+            $parameters = Join-Path $instance.PSPath 'Device Parameters'
+            if (-not (Test-Path -LiteralPath $parameters)) { continue }
+            $ring = (Get-Item -LiteralPath $parameters).GetValue('Mt6789Record')
+            $label = $id + '\' + $instance.PSChildName + ' Mt6789Record'
+            if ($ring -is [byte[]] -and $ring.Length -eq 16384) {
+                Line ($label + ' (16384 bytes, raw for offline validation): ' + ([BitConverter]::ToString($ring) -replace '-',''))
+            } elseif ($null -eq $ring) { Line ($label + ': absent') }
+            elseif ($ring -is [byte[]]) { Line ($label + ': unexpected byte count ' + $ring.Length) }
+            else { Line ($label + ': unexpected registry value type') }
+        }
+    } catch { Note $_ }
+}
 Line '=== Mali existing per-device and current probe journal ==='
 $gpu = Join-Path $enum 'HANA678E'
 if (Test-Path -LiteralPath $gpu) {
@@ -318,6 +337,25 @@ try {
         if ($drv) { Line ($name + ': State=' + $drv.State + ' StartMode=' + $drv.StartMode) }
         else { Line ($name + ': not registered') }
     }
+} catch { Note $_ }
+Line ''
+Stage 'USB MTP user service and wake timer HAL registration'
+try {
+    $mtp = Get-CimInstance Win32_Service -Filter "Name='T70UsbMtp'" -OperationTimeoutSec 5
+    if ($mtp) {
+        Line ('T70UsbMtp: State=' + $mtp.State + ' StartMode=' + $mtp.StartMode +
+              ' ExitCode=' + $mtp.ExitCode + ' ServiceSpecificExitCode=' + $mtp.ServiceSpecificExitCode)
+    } else { Line 'T70UsbMtp user service not registered.' }
+} catch { Note $_ }
+try {
+    $hal = 'HKLM:\SYSTEM\CurrentControlSet\Control\OsExtensionDatabase\VEN_MTKS&DEV_0001&REV_0001'
+    if (Test-Path -LiteralPath $hal) {
+        $halDll = (Get-Item -LiteralPath $hal).GetValue('HALExtension')
+        Line ('MtkSystTimer HAL registration: ' + (Value $halDll) + ' (not proof of runtime execution)')
+        $file = Join-Path $env:SystemRoot 'System32\HalExtMtkSyst.dll'
+        if (Test-Path -LiteralPath $file) { Line ('MtkSystTimer DLL version: ' + (Get-Item -LiteralPath $file).VersionInfo.FileVersion) }
+        else { Line 'MtkSystTimer DLL absent from System32.' }
+    } else { Line 'MtkSystTimer HAL extension not registered.' }
 } catch { Note $_ }
 Line ''
 Stage 'Kernel-PnP events'
