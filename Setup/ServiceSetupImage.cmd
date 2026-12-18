@@ -121,9 +121,8 @@ set "CS=HKLM\WOASYS\ControlSet00%controlSet%"
 for %%C in (TPM SecureBoot CPU RAM Storage) do (
     reg.exe add HKLM\WOASYS\Setup\LabConfig /v Bypass%%CCheck /t REG_DWORD /d 1 /f >>"%LOG%" 2>&1 || exit /b 0
 )
-rem A stop code shows its four parameters on the blue screen; Windows PE
-rem keeps no crash dump, so they are all a stop leaves.
-reg.exe add "%CS%\Control\CrashControl" /v DisplayParameters /t REG_DWORD /d 1 /f >>"%LOG%" 2>&1 || exit /b 0
+rem Hide stop parameters on the blue screen. Keep the configured crash dump.
+reg.exe add "%CS%\Control\CrashControl" /v DisplayParameters /t REG_DWORD /d 0 /f >>"%LOG%" 2>&1 || exit /b 0
 rem The tablet's hardware clock keeps UTC; Windows reads it as local time
 rem unless RealTimeIsUniversal is 1.
 reg.exe add "%CS%\Control\TimeZoneInformation" /v RealTimeIsUniversal /t REG_DWORD /d 1 /f >>"%LOG%" 2>&1 || exit /b 0

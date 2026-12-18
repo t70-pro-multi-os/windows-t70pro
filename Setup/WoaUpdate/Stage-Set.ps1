@@ -86,24 +86,64 @@ function Check-Files {
     }
     return $files
 }
-# Never switch the running display. A failed device can still own its INF.
-function Get-DisplayConflict($Store, [version]$RequestedVersion) {
-    $obsolete = @('MtkDisplay.inf','malikm.inf','mtkmali.inf','mtkmaliboard.inf','mtkmalisoc.inf')
-    if (-not $Store.Count) { throw '설치된 드라이버 목록을 확인하지 못했습니다.' }
-    foreach ($item in $store) {
-        $file = [IO.Path]::GetFileName($item.OriginalFileName)
-        if ($file -in $obsolete) { return "$file $($item.Driver)" }
-        if ($file -eq 'maliwddm.inf' -and [version]$item.Version -gt $RequestedVersion) {
-            return "maliwddm $($item.Version)"
+# Check only the T70 GPU function and its currently bound driver.
+function Get-DisplayState([version]$RequestedVersion) {
+    $state = [PSCustomObject]@{
+        Bound = $false
+        Conflict = $null
+        Service = $null
+        Version = $null
+        InstanceId = $null
+    }
+    $path = 'SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E'
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($path)
+    if ($null -eq $key) { return $state }
+    try { $instances = @($key.GetSubKeyNames()) }
+    finally { $key.Close() }
+
+    foreach ($instance in $instances) {
+        $id = "ACPI\HANA678E\$instance"
+        $devices = @()
+        try {
+            $devices = @(Get-PnpDevice -InstanceId $id -PresentOnly -ErrorAction Stop)
+        } catch {
+            if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                throw
+            }
+        }
+        foreach ($device in $devices) {
+            $propertyNames = @('DEVPKEY_Device_Service', 'DEVPKEY_Device_DriverVersion')
+            $properties = @(Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName $propertyNames -ErrorAction Stop)
+            $serviceEntry = @($properties |
+                Where-Object { $_.KeyName -eq 'DEVPKEY_Device_Service' } |
+                Select-Object -First 1)
+            $versionEntry = @($properties |
+                Where-Object { $_.KeyName -eq 'DEVPKEY_Device_DriverVersion' } |
+                Select-Object -First 1)
+            if (-not $serviceEntry.Count -or -not $versionEntry.Count -or
+                [string]::IsNullOrWhiteSpace([string]$serviceEntry[0].Data) -or
+                [string]::IsNullOrWhiteSpace([string]$versionEntry[0].Data)) {
+                throw "현재 HANA678E 바인딩을 확인하지 못했습니다. $id"
+            }
+
+            $service = [string]$serviceEntry[0].Data
+            try { $version = [version]$versionEntry[0].Data }
+            catch { throw "현재 HANA678E 버전을 읽지 못했습니다. $id" }
+            $state.Bound = $true
+            $state.Service = $service
+            $state.Version = $version
+            $state.InstanceId = $id
+            if ($service -ne 'maliwddm') {
+                $state.Conflict = "$service $id"
+                return $state
+            }
+            if ($version -gt $RequestedVersion) {
+                $state.Conflict = "maliwddm $version"
+                return $state
+            }
         }
     }
-    $devices = @(Get-CimInstance -ClassName Win32_PnPEntity -ErrorAction Stop)
-    if (-not $devices.Count) { throw '장치 목록을 확인하지 못했습니다.' }
-    foreach ($dev in $devices) {
-        if ($dev.Service -in @('MtkDisplay','malikm','mtkmali','mtkmaliboard','mtkmalisoc')) {
-            return "$($dev.Service) $($dev.PNPDeviceID)"
-        }
-    }
+    return $state
 }
 function Initialize-GpuTrial($Key, [bool]$NewDriver) {
     # Do not reset a counter or turn a previous failure into another attempt.
@@ -270,28 +310,25 @@ try {
             $ver = Select-String -LiteralPath $gpu[0].File.FullName -Pattern '^\s*DriverVer\s*=\s*[^,]+,\s*([0-9.]+)\s*$'
             $gpuVersion = [version]$ver.Matches[0].Groups[1].Value
             try {
-                Note '현재 그래픽 드라이버 호환 확인'
-                $store = @(Get-WindowsDriver -Online)
-                $hold = Get-DisplayConflict $store $gpuVersion
+                Note '현재 ACPI HANA678E 그래픽 바인딩 확인'
+                $display = Get-DisplayState $gpuVersion
+                $hold = $display.Conflict
                 if (-not $hold) {
-                    $installed = @($store | Where-Object { [IO.Path]::GetFileName($_.OriginalFileName) -eq 'maliwddm.inf' })
+                    if ($display.Bound) {
+                        Note "HANA678E service=$($display.Service) version=$($display.Version)"
+                    } else {
+                        Note 'HANA678E 현재 인스턴스 없음 · 새 그래픽 시험'
+                    }
                     $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\maliwddm\Parameters')
-                    try { Initialize-GpuTrial $key ($installed.Count -eq 0) }
+                    try { Initialize-GpuTrial $key (-not $display.Bound) }
                     finally { $key.Close() }
                 }
             } catch {
                 $hold = $_.Exception.Message
             }
             if ($hold) {
-                # Register the signed package in the store even if the
-                # running display conflict prevents scheduling it as a set.
-                & "$sys\pnputil.exe" /add-driver ($gpu[0].File.FullName) |
-                    Out-File -LiteralPath $script:log -Append -Encoding utf8
-                if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
-                    throw "Mali 드라이버 저장소 등록 실패 $LASTEXITCODE"
-                }
-                Note "Mali 저장소 등록 완료 · 화면 전환 보류 사유 $hold"
-                # Keep the current display out of the restart set.
+                # Keep Mali out of the restart set until HANA678E is safe.
+                Note "Mali 업데이트를 설치 예약에서 제외함 · 화면 전환 보류 사유 $hold"
                 foreach ($f in $packages) {
                     if ($f.File.DirectoryName -eq $gpu[0].File.DirectoryName) {
                         [IO.File]::Delete((Join-Path $flat $f.File.Name))
