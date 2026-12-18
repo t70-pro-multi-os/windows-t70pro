@@ -33,12 +33,14 @@ typedef enum {
     MdmDiagSubHifDpmaifWakeup = 7,
     MdmDiagSubHifSramReset = 8,
     MdmDiagSubHifStartData = 9,
+    MdmDiagSubHifRelease = 10,
     MdmDiagSubPowerSmemPlan = 11,
     MdmDiagSubPowerCcifInit = 12,
     MdmDiagSubPowerDbm = 13,
     MdmDiagSubPowerAcquire = 14,
     MdmDiagSubPowerOn = 15,
     MdmDiagSubPowerLetGo = 16,
+    MdmDiagSubPowerRelease = 17,
     MdmDiagSubServiceDataFailed = 21,
     MdmDiagSubServiceControlFault = 22
 } MDM_DIAG_SUBSTEP;

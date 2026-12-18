@@ -135,7 +135,7 @@ def main():
             data_objects.append(obj)
         run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
             "/entry:TestMain", "/opt:ref", "/out:" + str(data_test), *data_objects, KM/"libcntpr.lib")
-        test_arm64(data_test, "MdmDataIoTest.c", "MtkMdm DPMAIF I/O contract")
+        test_arm64(data_test, "MdmDataIoTest.c", "MtkMdm DPMAIF I/O and power lease contracts")
 
         package = work / "package"
         package.mkdir()
@@ -162,7 +162,7 @@ def main():
         version = {"hardware_id": r"ACPI\HANA67B8", "signed": False,
                    "frameworks": {"KMDF": "1.33", "MBBCx": MBBCX, "NetAdapterCx": NETCX},
                    "inputs": hashes, "output": {path.name: sha(path) for path in package.iterdir()}}
-        version["dpmaif_io_test"] = {"status": "pass", "scope": "ARM64 queue plan, doorbell and TX consumers with simulated MMIO",
+        version["dpmaif_io_test"] = {"status": "pass", "scope": "ARM64 queue plan, doorbell, TX consumers and power lease failure with simulated providers",
                                       "sha256": sha(data_test)}
         if args.test_cooling:
             version["thermal_test"] = {"status": "pass", "scope": "ARM64 callbacks, simulated CCIF",

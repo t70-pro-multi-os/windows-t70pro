@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "MdmControl.h"
 #include "MdmPrmStart.h"
+#include "MdmPowerLease.h"
 #include "MdRpc.h"
 #include <Library/MtkMdPrm.h>
 #include <bcrypt.h>
@@ -263,8 +264,11 @@ NTSTATUS MdmControlPrepare(MDM_CONTROL *Control, WDFDEVICE Device, MDM_VIEW Ap, 
     return STATUS_SUCCESS;
 }
 
-void MdmControlRelease(MDM_CONTROL *Control)
+static NTSTATUS Release(MDM_CONTROL *Control);
+
+NTSTATUS MdmControlRelease(MDM_CONTROL *Control)
 {
+    NTSTATUS Lease = Release(Control);
     MdmFsRelease(&Control->Files);
     MdmFsReset(&Control->Fs);
     if (Control->Power.Header.InterfaceDereference)
@@ -279,19 +283,19 @@ void MdmControlRelease(MDM_CONTROL *Control)
     if (Control->Cached.Va)
         MmUnmapIoSpace(Control->Cached.Va, Control->Cached.Bytes);
     Control->Shared.Va = Control->Cached.Va = NULL;
+    return Lease;
 }
 
 static NTSTATUS Acquire(MDM_CONTROL *Control)
 {
-    if (!Control->Power.Acquire)
-        return STATUS_DEVICE_NOT_READY;
-    return Control->Power.Acquire(Control->Power.Header.Context, &Control->PowerToken);
+    return MdmLeaseAcquire(&Control->Power, &Control->PowerToken);
 }
 
-static void Release(MDM_CONTROL *Control)
+static NTSTATUS Release(MDM_CONTROL *Control)
 {
-    NTSTATUS Status = Control->Power.Release(Control->Power.Header.Context, Control->PowerToken);
-    Control->PowerToken = 0;
+    if (!Control->PowerToken)
+        return STATUS_SUCCESS;
+    NTSTATUS Status = MdmLeaseRelease(&Control->Power, &Control->PowerToken);
     ++Control->Diag.PowerReleaseCount;
     Control->Diag.PowerReleaseStatus = (uint32_t)Status;
     if (!NT_SUCCESS(Status) && !Control->Diag.FirstPowerReleaseFailureStatus)
@@ -300,6 +304,7 @@ static void Release(MDM_CONTROL *Control)
                "MtkMdm: power-provider release stage=%lu substep=%lu count=%lu status=%08lx\n",
                (ULONG)Control->Diag.Stage, (ULONG)Control->Diag.Substep,
                (ULONG)Control->Diag.PowerReleaseCount, (ULONG)Status);
+    return Status;
 }
 
 static void SyncPowerTrace(MDM_CONTROL *C, MTK_MD_POWER_STATUS PowerStatus, BOOLEAN PreserveBrom)
@@ -353,9 +358,13 @@ static int StartHif(void *Context)
         Status = MtkMdPowerDpmaifWakeup(&C->Ops, &C->Trace);
     }
     SyncPowerTrace(C, Status, TRUE);
-    Release(C);
+    NTSTATUS Lease = Release(C);
     if (Status != MtkMdPowerOk)
         return -1;
+    if (Lease != STATUS_SUCCESS) {
+        C->Diag.Substep = MdmDiagSubHifRelease;
+        return (int)Lease;
+    }
 
     C->Diag.Substep = MdmDiagSubHifSramReset;
     const MTK_MD_SMEM_REGION *Debug = MtkMdSmemFind(&C->Layout, MTK_SMEM_USER_RAW_MDSS_DBG);
@@ -413,10 +422,15 @@ static int StartPower(void *Context, int FirstBoot)
         Status = MtkMdPowerLetGo(&C->Ops, &C->Trace);
     }
     SyncPowerTrace(C, Status, TRUE);
-    Release(C);
-    if (Status == MtkMdPowerOk)
-        C->Diag.Substep = MdmDiagSubNone;
-    return Status == MtkMdPowerOk ? 0 : -1;
+    NTSTATUS Lease = Release(C);
+    if (Status != MtkMdPowerOk)
+        return -1;
+    if (Lease != STATUS_SUCCESS) {
+        C->Diag.Substep = MdmDiagSubPowerRelease;
+        return (int)Lease;
+    }
+    C->Diag.Substep = MdmDiagSubNone;
+    return 0;
 }
 
 BOOLEAN MdmControlInterrupt(MDM_CONTROL *C, unsigned Line)
@@ -626,8 +640,8 @@ NTSTATUS MdmControlResetData(MDM_CONTROL *C)
     if (!NT_SUCCESS(Status))
         return Status;
     MTK_MD_POWER_STATUS Reset = MtkMdPowerDpmaifReset(&C->Ops, &C->Trace);
-    Release(C);
-    return Reset == MtkMdPowerOk ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+    NTSTATUS Lease = Release(C);
+    return Reset == MtkMdPowerOk ? Lease : STATUS_DEVICE_HARDWARE_ERROR;
 }
 
 NTSTATUS MdmControlStop(MDM_CONTROL *C)
@@ -636,6 +650,10 @@ NTSTATUS MdmControlStop(MDM_CONTROL *C)
     C->CcifReady = FALSE;
     MdmFsCloseFiles(&C->Files);
     MdmFsReset(&C->Fs);
+    /* Recover a previous failed return before attempting a new lease. */
+    NTSTATUS Lease = Release(C);
+    if (Lease != STATUS_SUCCESS)
+        return Lease;
     if (!C->NeedsPowerOff) {
         MtkMdBootSetStopped(&C->Boot);
         return STATUS_SUCCESS;
@@ -644,10 +662,12 @@ NTSTATUS MdmControlStop(MDM_CONTROL *C)
     if (!NT_SUCCESS(Status))
         return Status;
     MTK_MD_POWER_STATUS Power = MtkMdPowerOff(&C->Ops, &C->Trace);
-    Release(C);
+    Lease = Release(C);
     if (Power != MtkMdPowerOk)
         return STATUS_DEVICE_HARDWARE_ERROR;
     C->NeedsPowerOff = FALSE;
+    if (Lease != STATUS_SUCCESS)
+        return Lease;
     MtkMdBootSetStopped(&C->Boot);
     return STATUS_SUCCESS;
 }

@@ -851,7 +851,7 @@ static NTSTATUS ReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
         IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(Device), PowerRelations);
     }
     MdmDataRelease(&D->Data);
-    MdmControlRelease(&D->Control);
+    NTSTATUS Lease = MdmControlRelease(&D->Control);
     for (unsigned I = 0; I < RTL_NUMBER_OF(D->Irqs); ++I) {
         if (D->Irqs[I])
             WdfObjectDelete(D->Irqs[I]);
@@ -863,7 +863,7 @@ static NTSTATUS ReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
         D->Views[I].Va = NULL;
         D->Views[I].Bytes = 0;
     }
-    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+    return (NTSTATUS)T70_TRACE_RESULT(Lease);
 }
 
 static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)

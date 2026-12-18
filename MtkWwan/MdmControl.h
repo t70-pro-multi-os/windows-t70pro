@@ -51,7 +51,7 @@ NTSTATUS MdmControlPrepare(MDM_CONTROL *Control, WDFDEVICE Device, MDM_VIEW Ap, 
 NTSTATUS MdmControlStart(MDM_CONTROL *Control);
 NTSTATUS MdmControlStop(MDM_CONTROL *Control);
 NTSTATUS MdmControlResetData(MDM_CONTROL *Control);
-void MdmControlRelease(MDM_CONTROL *Control);
+NTSTATUS MdmControlRelease(MDM_CONTROL *Control);
 BOOLEAN MdmControlInterrupt(MDM_CONTROL *Control, unsigned Line);
 BOOLEAN MdmControlService(MDM_CONTROL *Control);
 bool MdmControlSendAt(MDM_CONTROL *Control, const uint8_t *Data, size_t Length);
