@@ -23,3 +23,10 @@ Verbose debugger output under IHVDRIVER records stage transitions, retry
 number/backoff/exhaustion, PMIC failure substep and raw status, and
 cleanup. This live stream does not persist across reboots. No extra PMIC
 transaction, ownership change, or retry is made just for logging.
+
+In 0.1.16.19, PMIC acquisition stage 6 means draining a known retained
+Windows PRM module pin before a new acquisition. The unlock result is in
+the existing unlock-status field; the raw LockModule field still describes
+only a new LockModule call. Early CONN stop errors also attempt release of
+a known pin, without changing firmware rail ownership or the original stop
+result. An ambiguous pin is never unlocked.

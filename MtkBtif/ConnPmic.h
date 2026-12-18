@@ -11,7 +11,8 @@ typedef enum {
     MtkConnPmicStepLockModule,
     MtkConnPmicStepQueryHandler,
     MtkConnPmicStepQueryBroker,
-    MtkConnPmicStepAcquireRails
+    MtkConnPmicStepAcquireRails,
+    MtkConnPmicStepDrainModule
 } MTK_CONN_PMIC_STEP;
 
 typedef struct {
@@ -39,6 +40,9 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicProbeReady(VOID);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic);
+/* One non-waiting release of a known OS pin; no firmware calls or lease changes. */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS MtkConnPmicDrainModule(MTK_CONN_PMIC *Pmic);
 
 /* MTK_CONN_RAIL_IO PMIC callbacks. Context is the active MTK_CONN_PMIC. */
 _IRQL_requires_(PASSIVE_LEVEL)

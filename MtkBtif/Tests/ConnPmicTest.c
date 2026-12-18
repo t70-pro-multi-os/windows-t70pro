@@ -416,15 +416,33 @@ static VOID TestPrmNotRun(VOID)
     CHECK(MtkConnPmicRelease(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && Pmic.Lease && !Pmic.ModuleLocked &&
           !Pmic.Uncertain);
     CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && !Pmic.ModuleLocked && Locks == Unlocks);
-    /* An unlock not run leaves the module locked for Release to finish. */
+    /* A known retained module pin is drained before a fresh attempt.
+       The refused drain does not invoke or touch the hardware lease. */
     Reset();
     CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS);
-    RefuseUnlock = 1;
+    RefuseUnlock = 2;
     CHECK(MtkConnPmicRelease(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.Lease && Pmic.ModuleLocked &&
           !Pmic.Uncertain);
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_DEVICE_BUSY);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.ModuleLocked && Locks == Unlocks);
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease);
+    unsigned Before = Invocations, PriorLocks = Locks;
+    CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Pmic.LastAcquireStep == MtkConnPmicStepDrainModule &&
+          Pmic.LastAcquireUnlock == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Pmic.LastAcquireLockRaw == STATUS_SUCCESS &&
+          Invocations == Before && Locks == PriorLocks && !Pauses);
+    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease &&
+          !Pmic.ModuleLocked && !Pmic.Uncertain && Locks == Unlocks && Locks == PriorLocks + 1);
+
+    /* Release-only on stop keeps a completed acquire and its active rails. */
+    Reset();
+    RefuseUnlock = 1;
+    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && Pmic.Lease && Pmic.ModuleLocked);
+    ULONGLONG Lease = Pmic.Lease;
+    Before = Invocations;
+    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_DEVICE_BUSY && Invocations == Before &&
+          Pmic.Lease == Lease && Pmic.ModuleLocked);
+    CHECK(MtkConnPmicDrainModule(&Pmic) == STATUS_SUCCESS && Invocations == Before &&
+          Pmic.Lease == Lease && Broker.ConnLeaseToken == Lease && !Pmic.ModuleLocked && Locks == Unlocks);
+    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease);
 
     /* Contention on session calls: 1 ms pauses, then on. */
     Reset();
@@ -481,6 +499,7 @@ static VOID TestPrmNotRun(VOID)
     FailUnlock = 1;
     CHECK(MtkConnPmicRelease(&Pmic) == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked && Pmic.Uncertain && !Pauses);
     CHECK(MtkConnPmicRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1 && !Pauses);
+    CHECK(MtkConnPmicDrainModule(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1 && !Pauses);
 }
 
 static void TestDeferredAdmission(VOID)

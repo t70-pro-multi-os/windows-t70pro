@@ -27,7 +27,7 @@ static BOOLEAN CorruptWlan;
 static BOOLEAN CorruptFirstRomReadback;
 static unsigned PinLease, PowerLease, PowerRefs, PinRefs, PmicActive;
 static unsigned PowerAcquireCalls, PinAcquireCalls;
-static unsigned FailPins, FailPmic, FailUnlock, FailPowerRelease, RaisedIrql;
+static unsigned FailPins, FailPmic, FailUnlock, FailPowerRelease, RaisedIrql, DrainPins;
 static BOOLEAN FailPowerAcquire;
 static BOOLEAN ResourcesRevoked;
 static ULONG BtifGate;
@@ -446,6 +446,16 @@ NTSTATUS MtkConnPmicTryAcquire(MTK_CONN_PMIC *Pmic)
     }
     PmicActive = Pmic->Lease = PMIC_TOKEN;
     CHECK(!Pmic->ModuleLocked); // PRM unlocks after the acquire call.
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MtkConnPmicDrainModule(MTK_CONN_PMIC *Pmic)
+{
+    if (Pmic->Uncertain) return STATUS_DEVICE_NOT_READY;
+    if (Pmic->ModuleLocked) {
+        Pmic->ModuleLocked = FALSE;
+        ++DrainPins;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1123,8 +1133,25 @@ static void TestRomReadbackFailure(const MTK_CONN_ROM_SET Images[2])
     puts("Both A-dies: first-ROM readback corruption was rejected with MCU held and leases released");
 }
 
+static void TestStopPinDrain(void)
+{
+    MTK_CONN_BOOTSTRAP Owner = {0};
+    UCHAR Dummy;
+    Owner.Emi = &Dummy;
+    Owner.Pmic.Lease = PMIC_TOKEN;
+    Owner.Pmic.ModuleLocked = TRUE;
+    DrainPins = 0;
+    CHECK(MtkConnStop(&Owner) == STATUS_DEVICE_NOT_READY && DrainPins == 1 &&
+          !Owner.Pmic.ModuleLocked && Owner.Pmic.Lease == PMIC_TOKEN && Owner.Emi == &Dummy);
+    Owner.Pmic.Uncertain = TRUE;
+    Owner.Pmic.ModuleLocked = TRUE;
+    CHECK(MtkConnStop(&Owner) == STATUS_DEVICE_NOT_READY && DrainPins == 1 &&
+          Owner.Pmic.ModuleLocked && Owner.Pmic.Lease == PMIC_TOKEN);
+}
+
 int main(int Argc, char **Argv)
 {
+    TestStopPinDrain();
     CHECK(Argc == 2);
     CheckFirmwareFailures(Argv[1]);
     CheckWlanStaging(Argv[1]);

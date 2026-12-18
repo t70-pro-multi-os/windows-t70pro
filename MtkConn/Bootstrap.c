@@ -675,7 +675,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         Owner->StartPmicBusyNotRun = Status == STATUS_DEVICE_BUSY &&
             Owner->Pmic.LastAcquireFailure == STATUS_DEVICE_BUSY &&
             Owner->StartPmicStep >= MtkConnPmicStepGetInterface &&
-            Owner->StartPmicStep <= MtkConnPmicStepAcquireRails &&
+            Owner->StartPmicStep <= MtkConnPmicStepDrainModule &&
             !Owner->Pmic.Lease && !Owner->Pmic.Uncertain;
         goto Fail;
     }
@@ -809,15 +809,20 @@ NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Owner)
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     }
     if (!Owner->Emi) {
+        (void)MtkConnPmicDrainModule(&Owner->Pmic);
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
     }
+    /* Early stop failure must not strand a safely releasable OS pin.
+       Releasing that pin does not release the firmware rail lease. */
     if (!Owner->Window || !Owner->Reset) {
+        (void)MtkConnPmicDrainModule(&Owner->Pmic);
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
     }
     Owner->Adie = 0;
     if (Owner->Boot.Io.Write32) {
         NTSTATUS Status = ConnStatus(MtkConnBootStop(&Owner->Boot));
         if (Status != STATUS_SUCCESS) {
+            (void)MtkConnPmicDrainModule(&Owner->Pmic);
             return (NTSTATUS)T70_TRACE_RESULT(Status);
         }
         RtlZeroMemory(&Owner->Boot, sizeof(Owner->Boot));
@@ -827,16 +832,21 @@ NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Owner)
     // after CONN stops; retain the lease if the write/readback is uncertain.
     NTSTATUS Status = RestoreScoIrqMask(Owner);
     if (Status != STATUS_SUCCESS) {
+        (void)MtkConnPmicDrainModule(&Owner->Pmic);
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     // A lost BTIF client may have left the peer active. Isolate CONN before
     // restoring the peripheral gate when the client could not prove idle.
     Status = MtkConnRestoreBtifClock(Owner);
     if (Status != STATUS_SUCCESS) {
+        (void)MtkConnPmicDrainModule(&Owner->Pmic);
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     Status = StopRadioHardware(Owner);
-    if (Status != STATUS_SUCCESS) return (NTSTATUS)T70_TRACE_RESULT(Status);
+    if (Status != STATUS_SUCCESS) {
+        (void)MtkConnPmicDrainModule(&Owner->Pmic);
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
+    }
     Status = MtkConnPmicRelease(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
         return (NTSTATUS)T70_TRACE_RESULT(ExactSuccess(Status));
