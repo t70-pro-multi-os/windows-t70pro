@@ -36,7 +36,8 @@ typedef enum {
   MtkMdBootHs2Timeout,
   MtkMdBootEarlyException,
   MtkMdBootWatchdog,
-  MtkMdBootStopped
+  MtkMdBootStopped,
+  MtkMdBootRuntimeFailed
 } MTK_MD_BOOT_RESULT;
 
 typedef enum {
@@ -66,7 +67,8 @@ typedef struct {
   void (*DropEvents)(void *Context);
   int (*FsActive)(void *Context);
   /* ccci_md_prepare_runtime_data (when the HS1 length matches) followed by
-   * ccci_md_send_runtime_data. QueryValid is 0 for an old or malformed HS1. */
+   * ccci_md_send_runtime_data. QueryValid is 0 for an old or malformed HS1.
+   * Return zero only when the runtime response was accepted for transmission. */
   int (*SendRuntime)(void *Context, const uint8_t *Hs1, uint32_t Bytes, int QueryValid);
   void (*SleepMs)(void *Context, uint32_t Milliseconds);
   /* Flushed stage marker for the diagnostic record. */

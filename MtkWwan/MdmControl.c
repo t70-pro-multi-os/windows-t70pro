@@ -542,11 +542,21 @@ static int SendRuntime(void *Context, const uint8_t *Message, uint32_t Bytes, in
         RtlCopyMemory(Destination, C->FeatureRecords, Result.Bytes);
         KeMemoryBarrier();
     }
-    if (MtkMdRuntimeBuildHs2(&C->Layout, Result.MultiMdMpu, Payload, sizeof(Payload), &Hs2) != MtkMdRtOk ||
-        MtkCcifHifWriteHandshake2(&C->Hif, &C->Ap, MTK_MD_RT_MD_QUERY_BYTES, Payload,
-                                  Hs2.PayloadBytes, MTK_CCCI_CONTROL_TX) != MtkCcifHifOk)
+    if (MtkMdRuntimeBuildHs2(&C->Layout, Result.MultiMdMpu, Payload, sizeof(Payload), &Hs2) != MtkMdRtOk)
         return -1;
-    return 0;
+    /* Only the pre-write Busy result is safe to retry. Never respin a
+       partial SRAM write or a failed doorbell. */
+    for (unsigned Attempt = 0; Attempt < 20; ++Attempt) {
+        if (InterlockedCompareExchange(&C->Stopping, 0, 0))
+            return (int)STATUS_CANCELLED;
+        MTK_CCIF_HIF_STATUS Tx = MtkCcifHifWriteHandshake2(&C->Hif, &C->Ap,
+            MTK_MD_RT_MD_QUERY_BYTES, Payload, Hs2.PayloadBytes, MTK_CCCI_CONTROL_TX);
+        if (Tx != MtkCcifHifBusy)
+            return (int)Tx;
+        if (Attempt + 1 < 20)
+            DelayUs(C, 1000);
+    }
+    return (int)MtkCcifHifBusy;
 }
 
 static void SleepMs(void *Context, uint32_t Milliseconds)
@@ -602,6 +612,7 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
     NTSTATUS Status = Result == MtkMdBootOk ? STATUS_SUCCESS :
                       Result == MtkMdBootStopped ? STATUS_CANCELLED : STATUS_DEVICE_HARDWARE_ERROR;
     C->Diag.BootResult = (uint32_t)Result;
+    C->Diag.RuntimeStatus = (uint32_t)C->Boot.RuntimeStatus;
     C->Diag.BootState = (uint32_t)C->Boot.State;
     C->Diag.Status = (uint32_t)Status;
     if (Result == MtkMdBootOk)

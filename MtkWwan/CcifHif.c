@@ -270,12 +270,19 @@ MTK_CCIF_HIF_STATUS MtkCcifHifWriteHandshake2(MTK_CCIF_HIF *Hif, const MTK_CCCI_
                                               uint32_t QueryBytes, const void *Payload,
                                               uint32_t PayloadBytes, uint32_t TxChannel) {
   const uint8_t *In = (const uint8_t *)Payload;
-  uint32_t Up = MTK_CCIF_SRAM_OFFSET + HEADER_BYTES + QueryBytes, Offset;
+  uint32_t Up = MTK_CCIF_SRAM_OFFSET + HEADER_BYTES + QueryBytes, Offset, Busy;
   MTK_CCCI_CCIF_STATUS Notify;
-  if (!Hif || !Ap || !Ap->Write32 || !Payload || (QueryBytes & 3U) || (PayloadBytes & 3U) ||
+  if (!Hif || !Ap || !Ap->Read32 || !Ap->Write32 || !Payload || (QueryBytes & 3U) || (PayloadBytes & 3U) ||
       (uint64_t)2 * HEADER_BYTES + QueryBytes + PayloadBytes >
           MTK_CCIF_SRAM_BYTES - MTK_CCIF_SRAM_TRACE_BYTES)
     return MtkCcifHifInvalid;
+  /* The modem may still be consuming the previous SRAM payload. Do not
+   * overwrite it. This channel is only submitted by the boot worker. */
+  if (Ap->Read32(Ap->Context, 0x04U, &Busy)) return MtkCcifHifIoError;
+  if (Busy & (1U << MTK_CCIF_CH_SRAM)) {
+    Hif->BusySkips++;
+    return MtkCcifHifBusy;
+  }
   /* up_header: data[0] = 0, data[1] = packet size, the channel word holds
    * only tx_ch, reserved = MD_INIT_CHK_ID. */
   if (Ap->Write32(Ap->Context, Up, 0) ||
@@ -287,9 +294,7 @@ MTK_CCIF_HIF_STATUS MtkCcifHifWriteHandshake2(MTK_CCIF_HIF *Hif, const MTK_CCCI_
     if (Ap->Write32(Ap->Context, Up + HEADER_BYTES + Offset, Load32(In + Offset)))
       return MtkCcifHifIoError;
   Notify = MtkCcciCcifSend(Ap, MTK_CCIF_CH_SRAM);
-  if (Notify == MtkCcciCcifBusy) {
-    Hif->BusySkips++;
-    return MtkCcifHifOk;
-  }
+  /* Busy after a write has ambiguous ownership; do not auto-retry. */
+  if (Notify == MtkCcciCcifBusy) Hif->BusySkips++;
   return Notify == MtkCcciCcifSuccess ? MtkCcifHifOk : MtkCcifHifIoError;
 }

@@ -220,7 +220,12 @@ static void Sram(void) {
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Payload, 62, 1) == MtkCcifHifInvalid);
   static uint8_t Large[512];
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 432, 1) == MtkCcifHifInvalid);
+  ApBlock.LastChannel = 0;
+  CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 420, 1) == MtkCcifHifBusy);
+  CHECK(Up[1] == 16 + sizeof(Payload) && Up[4] == Le32(Payload) && !ApBlock.LastChannel);
+  ApBlock.Regs[1] &= ~(1U << MTK_CCIF_CH_SRAM);
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 420, 1) == MtkCcifHifOk);
+  CHECK(Up[1] == 16 + 420 && ApBlock.LastChannel == MTK_CCIF_CH_SRAM);
 }
 
 static void CoolingPath(void) {

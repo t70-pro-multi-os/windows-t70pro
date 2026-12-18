@@ -56,6 +56,10 @@ MTK_MD_BOOT_RESULT MtkMdBootStart(MTK_MD_BOOT *Boot, const MTK_MD_BOOT_OPS *Ops)
         Boot->Hs1Bytes = Event.Bytes;
         Enter(Boot, Ops, MtkMdBootWaitHs2, Event.Bytes);
         Boot->RuntimeStatus = Ops->SendRuntime(Ops->Context, Event.Data, Event.Bytes, Valid);
+        if (Boot->RuntimeStatus) {
+          Enter(Boot, Ops, MtkMdBootException, MtkMdBootRuntimeFailed);
+          return MtkMdBootRuntimeFailed;
+        }
         break;
       }
       case MtkMdEventHs2:

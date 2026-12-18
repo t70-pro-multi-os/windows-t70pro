@@ -18,7 +18,7 @@ typedef struct {
   unsigned Poll;
   int HifFail, PowerFail, FirstBoot, PowerCalls, HifCalls, Drops;
   int Hs1At, Hs2After, ExceptionAt, WdtAt, StopAt, Hs2EarlyAt, OldHs1;
-  int RuntimeSent, RuntimeValid, Hs1Delivered, Hs2Delivered;
+  int RuntimeSent, RuntimeValid, Hs1Delivered, Hs2Delivered, RuntimeFail;
   unsigned FsBusyUntil;
   unsigned Stages[16], StageCount;
   uint8_t Hs1[16 + QUERY_BYTES];
@@ -38,7 +38,7 @@ static int SendRuntime(void *C, const uint8_t *Hs1, uint32_t Bytes, int Valid) {
   CHECK(Hs1 == S->Hs1 && Bytes == (S->OldHs1 ? 16U : 16U + QUERY_BYTES));
   S->RuntimeSent = (int)S->Poll + 1;
   S->RuntimeValid = Valid;
-  return 0;
+  return S->RuntimeFail;
 }
 static int NextEvent(void *C, MTK_MD_EVENT *E) {
   SCRIPT *S = C;
@@ -126,6 +126,12 @@ static void Scripted(void) {
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
   Reset(&S); S.Hs1At = 1; S.Hs2After = 1; S.OldHs1 = 1;
   CHECK(Run(&Boot, &S) == MtkMdBootOk && !S.RuntimeValid && Boot.Hs1Bytes == 16);
+  /* A queued HS2 must not make a failed runtime dispatch look ready. */
+  MtkMdBootInitialize(&Boot, QUERY_BYTES);
+  Reset(&S); S.Hs1At = 1; S.Hs2After = 0; S.RuntimeFail = -4;
+  CHECK(Run(&Boot, &S) == MtkMdBootRuntimeFailed && Boot.RuntimeStatus == -4);
+  CHECK(Boot.State == MtkMdBootException && Boot.Hs1Got && !Boot.Hs2Got &&
+        !S.Hs2Delivered && Boot.Polls == 1);
   /* HIF and power failures. */
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
   Reset(&S); S.HifFail = -5;

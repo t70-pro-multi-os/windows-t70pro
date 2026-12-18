@@ -57,7 +57,8 @@ typedef enum {
   MtkCcifHifFull,
   MtkCcifHifCorrupt,    /* ring control or frame damaged */
   MtkCcifHifIoError,
-  MtkCcifHifSequenceGap /* packet delivered; stock force-asserts the modem */
+  MtkCcifHifSequenceGap, /* packet delivered; stock force-asserts the modem */
+  MtkCcifHifBusy         /* HS2 SRAM channel busy before we wrote anything */
 } MTK_CCIF_HIF_STATUS;
 
 typedef struct {

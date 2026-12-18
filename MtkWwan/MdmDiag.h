@@ -57,6 +57,7 @@ typedef struct {
     uint32_t PowerReleaseStatus;
     uint32_t FirstPowerReleaseFailureStatus;
     uint32_t BootResult;
+    uint32_t RuntimeStatus;
     uint32_t BootState;
     uint32_t BootDetail;
     uint32_t PowerStep;
