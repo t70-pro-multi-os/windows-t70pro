@@ -1050,6 +1050,22 @@ ChgRegisterCooling (WDFDEVICE Device, MTK_BATTERY_CHARGER *C)
   return WdfDeviceAddQueryInterface(Device, &Query);
 }
 
+/* MtkUsb queries this interface across device stacks. Its target-removal
+ * callbacks stop the consumer and release this reference before closing. */
+static VOID
+ChgInterfaceReference (PVOID Context)
+{
+  MTK_BATTERY_CHARGER *C = Context;
+  WdfObjectReference(C->Device);
+}
+
+static VOID
+ChgInterfaceDereference (PVOID Context)
+{
+  MTK_BATTERY_CHARGER *C = Context;
+  WdfObjectDereference(C->Device);
+}
+
 NTSTATUS
 BatteryChargerCreate (
   WDFDEVICE Device,
@@ -1090,8 +1106,8 @@ BatteryChargerCreate (
   Interface.Header.Size = sizeof(Interface);
   Interface.Header.Version = MTK_CHARGER_INTERFACE_VERSION;
   Interface.Header.Context = C;
-  Interface.Header.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
-  Interface.Header.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
+  Interface.Header.InterfaceReference = ChgInterfaceReference;
+  Interface.Header.InterfaceDereference = ChgInterfaceDereference;
   Interface.Bind = ChgBind;
   Interface.Unbind = ChgUnbind;
   Interface.ReportInput = ChgReportInput;
