@@ -25,13 +25,13 @@ static int ReadDword(HANDLE Key,PCWSTR Name,ULONG *Value){
   if(!NT_SUCCESS(S)||V.Info.Type!=REG_DWORD||V.Info.DataLength!=sizeof(ULONG))return -1;
   *Value=*(const ULONG *)V.Info.Data;return 1;
 }
-static BOOLEAN SetDword(HANDLE Key,PCWSTR Name,ULONG Value){
+static NTSTATUS SetDword(HANDLE Key,PCWSTR Name,ULONG Value){
   UNICODE_STRING N;RtlInitUnicodeString(&N,Name);
-  return NT_SUCCESS(ZwSetValueKey(Key,&N,0,REG_DWORD,&Value,sizeof Value));
+  return ZwSetValueKey(Key,&N,0,REG_DWORD,&Value,sizeof Value);
 }
-static BOOLEAN DeleteValue(HANDLE Key,PCWSTR Name){
+static NTSTATUS DeleteValue(HANDLE Key,PCWSTR Name){
   UNICODE_STRING N;RtlInitUnicodeString(&N,Name);
-  return NT_SUCCESS(ZwDeleteValueKey(Key,&N));
+  return ZwDeleteValueKey(Key,&N);
 }
 NTSTATUS MtkAudioAttemptOpen(PDEVICE_OBJECT Pdo,ULONG Owner,MTK_AUDIO_ATTEMPT *Out){
   HANDLE Key=NULL;ULONG Marker=0,Retry=0,Build=0;BOOLEAN Dirty=FALSE;
@@ -47,11 +47,14 @@ NTSTATUS MtkAudioAttemptOpen(PDEVICE_OBJECT Pdo,ULONG Owner,MTK_AUDIO_ATTEMPT *O
   if(ReadDword(Key,Names[Owner].Build,&Build)<0)Build=0;
   MtkAudioAttemptDecide(Marker,Retry,Build,MTK_AUDIO_DRIVER_BUILD,Out);
   /* The build owns every marker written from here on. */
-  if(Build!=MTK_AUDIO_DRIVER_BUILD&&SetDword(Key,Names[Owner].Build,MTK_AUDIO_DRIVER_BUILD))Dirty=TRUE;
-  if(Out->Result==MtkAudioAttemptRetried){if(SetDword(Key,Names[Owner].Retry,Out->Retry))Dirty=TRUE;}
-  else if(RetryFound&&DeleteValue(Key,Names[Owner].Retry))Dirty=TRUE;
-  if(Out->Result==MtkAudioAttemptDeferred&&DeleteValue(Key,Names[Owner].Marker))Dirty=TRUE;
-  if(Dirty)(void)ZwFlushKey(Key);
+  if(Build!=MTK_AUDIO_DRIVER_BUILD&&NT_SUCCESS(SetDword(Key,Names[Owner].Build,MTK_AUDIO_DRIVER_BUILD)))Dirty=TRUE;
+  if(Out->Result==MtkAudioAttemptRetried){if(NT_SUCCESS(SetDword(Key,Names[Owner].Retry,Out->Retry)))Dirty=TRUE;}
+  else if(RetryFound&&NT_SUCCESS(DeleteValue(Key,Names[Owner].Retry)))Dirty=TRUE;
+  if(Out->Result==MtkAudioAttemptDeferred&&NT_SUCCESS(DeleteValue(Key,Names[Owner].Marker)))Dirty=TRUE;
+  NTSTATUS Flush=Dirty?ZwFlushKey(Key):STATUS_SUCCESS;
+  DbgPrintEx(DPFLTR_IHVAUDIO_ID,NT_SUCCESS(Flush)?DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
+    "MtkAudio: guard owner %lu previous 0x%08lx decision %lu retries %lu flush 0x%08lx\n",
+    Owner,Out->Previous,Out->Result,Out->Retry,(ULONG)Flush);
   ZwClose(Key);
   return Out->Result==MtkAudioAttemptDeferred?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
 }
@@ -61,16 +64,27 @@ static NTSTATUS MarkerKey(PDEVICE_OBJECT Pdo,ULONG Owner,HANDLE *Key){
   return IoOpenDeviceRegistryKey(Pdo,PLUGPLAY_REGKEY_DEVICE,KEY_SET_VALUE,Key);
 }
 void MtkAudioAttemptMark(PDEVICE_OBJECT Pdo,ULONG Owner,ULONG Stage){
-  HANDLE Key;
-  if(!NT_SUCCESS(MarkerKey(Pdo,Owner,&Key)))return;
-  if(SetDword(Key,Names[Owner].Marker,0x100u|(Stage&0xffu)))(void)ZwFlushKey(Key);
-  ZwClose(Key);
+  HANDLE Key;NTSTATUS Open=MarkerKey(Pdo,Owner,&Key);
+  NTSTATUS Write=Open,Flush=STATUS_SUCCESS;
+  if(NT_SUCCESS(Open)){
+    Write=SetDword(Key,Names[Owner].Marker,0x100u|(Stage&0xffu));
+    if(NT_SUCCESS(Write))Flush=ZwFlushKey(Key);
+    ZwClose(Key);
+  }
+  DbgPrintEx(DPFLTR_IHVAUDIO_ID,NT_SUCCESS(Write)&&NT_SUCCESS(Flush)?DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
+    "MtkAudio: guard mark owner %lu stage %lu write 0x%08lx flush 0x%08lx\n",Owner,Stage,(ULONG)Write,(ULONG)Flush);
 }
 void MtkAudioAttemptClear(PDEVICE_OBJECT Pdo,ULONG Owner){
-  HANDLE Key;
-  if(!NT_SUCCESS(MarkerKey(Pdo,Owner,&Key)))return;
-  if(DeleteValue(Key,Names[Owner].Marker))(void)ZwFlushKey(Key);
-  ZwClose(Key);
+  HANDLE Key;NTSTATUS Open=MarkerKey(Pdo,Owner,&Key);
+  NTSTATUS Delete=Open,Flush=STATUS_SUCCESS;
+  if(NT_SUCCESS(Open)){
+    Delete=DeleteValue(Key,Names[Owner].Marker);
+    if(NT_SUCCESS(Delete))Flush=ZwFlushKey(Key);
+    ZwClose(Key);
+  }
+  DbgPrintEx(DPFLTR_IHVAUDIO_ID,(NT_SUCCESS(Delete)||Delete==STATUS_OBJECT_NAME_NOT_FOUND)&&NT_SUCCESS(Flush)?
+    DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
+    "MtkAudio: guard clear owner %lu delete 0x%08lx flush 0x%08lx\n",Owner,(ULONG)Delete,(ULONG)Flush);
 }
 /* The speaker's and the microphone's markers (AudioHardware.h, CaptureKernel.h). */
 NTSTATUS MtkAudioAttemptBegin(PDEVICE_OBJECT Pdo,MTK_AUDIO_ATTEMPT *Attempt){

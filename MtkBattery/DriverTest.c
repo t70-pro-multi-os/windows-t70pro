@@ -23,6 +23,7 @@ static NTSTATUS TestOpenKey(PDEVICE_OBJECT Pdo, ULONG Type, ACCESS_MASK Access, 
 static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG TitleIndex,
                                 ULONG Type, PVOID Data, ULONG Size);
 static NTSTATUS TestFlushKey(HANDLE Key);
+static ULONG TestDebugPrint(ULONG Component, ULONG Level, PCSTR Format, ...);
 static NTSTATUS TestClose(HANDLE Key);
 static VOID TestCoreSuspend(MTK_BATTERY_CORE *Core);
 static LONG TestInterlockedExchange(volatile LONG *Target, LONG Value);
@@ -56,6 +57,7 @@ static LONG TestInterlockedCompareExchange(volatile LONG *Target, LONG Value, LO
 #define ZwSetValueKey TestSetValueKey
 #define ZwFlushKey TestFlushKey
 #define ZwClose TestClose
+#define DbgPrintEx TestDebugPrint
 #undef InterlockedExchange
 #undef InterlockedCompareExchange
 #define InterlockedExchange TestInterlockedExchange
@@ -78,6 +80,7 @@ static ULONGLONG TestTime = 100000000U;
 static ULONG AcState;
 static NTSTATUS AcStatus;
 static NTSTATUS DiagWriteStatus;
+static ULONG TraceValues[RTL_NUMBER_OF(mTraceNames)];
 static MALI_RESULT SnapshotResult = MaliOk, VoltageResult = MaliOk, TemperatureResult = MaliOk;
 static MALI_RESULT CurrentResult = MaliOk;
 static unsigned TripPrograms, TripReads, TripReleases, TripReadBusy, TripBackoffs;
@@ -252,9 +255,22 @@ static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG TitleInd
     CHECK(Type == REG_QWORD && Size == sizeof(ULONGLONG));
     memcpy(&DischargedValue, Data, sizeof(DischargedValue)); DischargedWrites++;
   } else {
-    CHECK(0);
+    ULONG Index;
+    for (Index = 0; Index < RTL_NUMBER_OF(mTraceNames); ++Index) {
+      if (Name == &mTraceNames[Index]) {
+        CHECK(Type == REG_DWORD && Size == sizeof(ULONG));
+        memcpy(&TraceValues[Index], Data, sizeof(ULONG));
+        break;
+      }
+    }
+    CHECK(Index < RTL_NUMBER_OF(mTraceNames));
   }
   return STATUS_SUCCESS;
+}
+static ULONG TestDebugPrint(ULONG Component, ULONG Level, PCSTR Format, ...) {
+  CHECK(Component == DPFLTR_IHVDRIVER_ID &&
+        (Level == DPFLTR_ERROR_LEVEL || Level == DPFLTR_INFO_LEVEL) && Format != NULL);
+  return 0;
 }
 static NTSTATUS TestFlushKey(HANDLE Key) { CHECK(Key == TEST_KEY); Flushes++; return STATUS_SUCCESS; }
 static NTSTATUS TestClose(HANDLE Key) { CHECK(Key == TEST_KEY); OpenKeys--; return STATUS_SUCCESS; }
@@ -430,7 +446,9 @@ static void TestTripWake(void) {
   CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && !Device.Active && Device.TripToken);
   unsigned Before = TripPrograms;
   CHECK(BatteryTripNotify(&Device, MTK_BATTERY_TRIP_LOW) == STATUS_SUCCESS && TripPrograms == Before);
+  CHECK(TraceValues[13] == WdfPowerDeviceD3);
   CHECK(BatteryD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && Device.BatteryDue);
+  CHECK(TraceValues[12] == WdfPowerDeviceD3 && (TraceValues[8] & MTK_BATTERY_TRACE_D0_ENTRY));
   TestTime += 100000000U;
   Device.Core.UiPercent = 1; /* Authoritative new sample crosses the class range. */
   BatterySampleWorkItem(TEST_WORK);
@@ -458,6 +476,8 @@ static void TestTripWake(void) {
   TripFirmwarePending = TRUE;
   unsigned BeforeRelease = TripReleases;
   CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+  CHECK(TraceValues[13] == WdfPowerDeviceD3Final &&
+        (TraceValues[8] & MTK_BATTERY_TRACE_TRIP_RELEASE));
   CHECK(!TripFirmwarePending && !Device.TripToken && !TripHardwareToken &&
         TripReleases == BeforeRelease + 1);
 }
@@ -516,6 +536,8 @@ int TestMain(void) {
         MTK_BATTERY_DIAG_IN_D0)) == (MTK_BATTERY_DIAG_STATE_VALID | MTK_BATTERY_DIAG_DEGRADED |
         MTK_BATTERY_DIAG_IN_D0) && MtkBatteryDiagCapture.ChargerState == 0xC0DE &&
         MtkBatteryDiagCapture.DegradedSamples == 1 && MtkBatteryDiagCapture.SamplesOk == 1);
+  CHECK(TraceValues[0] == BatteryFailureSnapshot && TraceValues[1] == MaliOffline &&
+        TraceValues[3] == BatteryFailureSnapshot && TraceValues[4] == MaliOffline);
   CHECK(Flushes == DiagWrites && OpenKeys == 0);
   Tag = 0;
   CHECK(BatteryQueryTag(&Device, &Tag) == STATUS_SUCCESS && Tag == MTK_BATTERY_TAG);
@@ -840,6 +862,19 @@ int TestMain(void) {
   StopResult = STATUS_DEVICE_HARDWARE_ERROR;
   CHECK(BatteryD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == StopResult);
   CHECK(!Device.Active && !HeldState && !HeldSample && OpenKeys == 0);
+  CHECK(TraceValues[7] == (ULONG)StopResult && (TraceValues[8] & MTK_BATTERY_TRACE_CHARGER_STOP));
+  ResetDevice();
+  SnapshotResult = MaliBusy;
+  unsigned PriorWrites = DiagWrites, PriorLeases = LeaseCalls, PriorVolts = VoltageCalls;
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY);
+  CHECK(DiagWrites == PriorWrites + 1 && LeaseCalls == PriorLeases && VoltageCalls == PriorVolts);
+  CHECK(TraceValues[0] == BatteryFailureSnapshot && TraceValues[1] == MaliBusy &&
+        TraceValues[3] == BatteryFailureSnapshot && TraceValues[4] == MaliBusy);
+  CHECK(TraceValues[9] == MTK_BATTERY_RESULT_NOT_RUN &&
+        TraceValues[10] == MTK_BATTERY_RESULT_NOT_RUN &&
+        TraceValues[11] == MTK_BATTERY_RESULT_NOT_RUN);
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY);
+  CHECK(DiagWrites == PriorWrites + 1 && LeaseCalls == PriorLeases && VoltageCalls == PriorVolts);
   TestTripWake();
   return (int)Failure;
 }

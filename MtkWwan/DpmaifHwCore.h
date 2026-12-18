@@ -44,6 +44,12 @@ typedef enum {
   MtkDpmaifHwExecCancelled
 } MTK_DPMAIF_HW_EXEC_STATUS;
 
+/* Index is one-based; zero means no individual operation was identified.
+ * LastValueValid means the reported value came from an existing MMIO read. */
+typedef struct {
+  uint32_t Index, LastValue, LastValueValid;
+} MTK_DPMAIF_HW_EXEC_DIAG;
+
 typedef int (*MTK_DPMAIF_HW_READ32)(
   void *Context, uint8_t Region, uint32_t Offset, uint32_t *Value);
 typedef int (*MTK_DPMAIF_HW_WRITE32)(
@@ -93,6 +99,13 @@ MTK_DPMAIF_HW_EXEC_STATUS MtkDpmaifApplyQueueInitPlan(
   const MTK_DPMAIF_HW_OP *Operations,
   size_t OperationCount,
   const MTK_DPMAIF_HW_IO *Io
+  );
+
+MTK_DPMAIF_HW_EXEC_STATUS MtkDpmaifApplyQueueInitPlanDiag(
+  const MTK_DPMAIF_HW_OP *Operations,
+  size_t OperationCount,
+  const MTK_DPMAIF_HW_IO *Io,
+  MTK_DPMAIF_HW_EXEC_DIAG *Diag
   );
 
 /* Source-locked pre-queue stage. The eight remap registers cover up to

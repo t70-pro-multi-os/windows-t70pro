@@ -290,8 +290,16 @@ static NTSTATUS Acquire(MDM_CONTROL *Control)
 
 static void Release(MDM_CONTROL *Control)
 {
-    (void)Control->Power.Release(Control->Power.Header.Context, Control->PowerToken);
+    NTSTATUS Status = Control->Power.Release(Control->Power.Header.Context, Control->PowerToken);
     Control->PowerToken = 0;
+    ++Control->Diag.PowerReleaseCount;
+    Control->Diag.PowerReleaseStatus = (uint32_t)Status;
+    if (!NT_SUCCESS(Status) && !Control->Diag.FirstPowerReleaseFailureStatus)
+        Control->Diag.FirstPowerReleaseFailureStatus = (uint32_t)Status;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, NT_SUCCESS(Status) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+               "MtkMdm: power-provider release stage=%lu substep=%lu count=%lu status=%08lx\n",
+               (ULONG)Control->Diag.Stage, (ULONG)Control->Diag.Substep,
+               (ULONG)Control->Diag.PowerReleaseCount, (ULONG)Status);
 }
 
 static void SyncPowerTrace(MDM_CONTROL *C, MTK_MD_POWER_STATUS PowerStatus, BOOLEAN PreserveBrom)

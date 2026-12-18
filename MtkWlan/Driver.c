@@ -63,6 +63,7 @@ C_ASSERT(STATION_EXEMPT_NONE == DOT11_EXEMPT_NO_EXEMPTION);
 C_ASSERT(STATION_EXEMPT_ALWAYS == DOT11_EXEMPT_ALWAYS);
 C_ASSERT(STATION_EXEMPT_NO_PAIRWISE_KEY == DOT11_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE);
 C_ASSERT(STATION_HEADER_BYTES == sizeof(WDI_MESSAGE_HEADER));
+C_ASSERT(FRONT_STATUS_PENDING == STATUS_PENDING);
 C_ASSERT(FRONT_STATUS_DEVICE_NOT_READY == STATUS_DEVICE_NOT_READY);
 C_ASSERT(FRONT_STATUS_DEVICE_BUSY == STATUS_DEVICE_BUSY);
 C_ASSERT(FRONT_STATUS_REQUEST_ABORTED == STATUS_REQUEST_ABORTED);
@@ -276,6 +277,7 @@ static void OsMarkerWrite(void *Context, uint32_t Value)
     UNICODE_STRING Name;
     HANDLE Key;
     ULONG Data = Value;
+    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL, "MtkWlan: start guard step 0x%08lx\n", Data);
     if (!NT_SUCCESS(WlanRecordKey(Context, KEY_SET_VALUE, &Key))) {
         return;
     }
@@ -315,6 +317,20 @@ static void OsRecordStart(void *Context, uint32_t Stage, int32_t Status, uint32_
     }
     DbgPrintEx(DPFLTR_IHVNETWORK_ID, Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
                "MtkWlan: start stage %lu status 0x%08lx detail 0x%08lx\n", Stage, (ULONG)Status, Detail);
+}
+
+static VOID WlanRecordLifecycle(WLAN_DEVICE *Wlan, PCWSTR Name, const char *Phase, NTSTATUS Status)
+{
+    HANDLE Key;
+    DbgPrintEx(DPFLTR_IHVNETWORK_ID,
+               Status == STATUS_SUCCESS || Status == STATUS_PENDING ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+               "MtkWlan: %s status 0x%08lx\n", Phase, (ULONG)Status);
+    if (NT_SUCCESS(WlanRecordKey(Wlan, KEY_SET_VALUE, &Key))) {
+        UNICODE_STRING ValueName;
+        RtlInitUnicodeString(&ValueName, Name);
+        (void)ZwSetValueKey(Key, &ValueName, 0, REG_DWORD, &Status, sizeof(Status));
+        ZwClose(Key);
+    }
 }
 
 static VOID WlanWriteDiag(WLAN_DEVICE *Wlan)
@@ -570,7 +586,7 @@ static int32_t OsAcquire(void *Context, uint32_t *Adie)
          Lease.EmiOffset != MTK_CONN_WLAN_EMI_FIRST ||
          Lease.EmiBytes != MTK_CONN_WLAN_EMI_END - MTK_CONN_WLAN_EMI_FIRST)) {
         if (Token) {
-            (void)Wlan->Conn.Release(Wlan->Conn.Header.Context, Token, TRUE);
+            Wlan->LeaseReleaseStatus = Wlan->Conn.Release(Wlan->Conn.Header.Context, Token, TRUE);
         }
         Status = STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -600,7 +616,11 @@ static void OsReleaseLease(void *Context, bool Quiesced)
     Wlan->Platform.EmiBytes = 0;
 #endif
     if (Token && Wlan->ConnHeld) {
-        (void)Wlan->Conn.Release(Wlan->Conn.Header.Context, Token, Quiesced ? TRUE : FALSE);
+        NTSTATUS Status = Wlan->Conn.Release(Wlan->Conn.Header.Context, Token, Quiesced ? TRUE : FALSE);
+        Wlan->LeaseReleaseStatus = Status;
+        DbgPrintEx(DPFLTR_IHVNETWORK_ID, Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+                   "MtkWlan: WCN0 lease release quiesced %u status 0x%08lx\n",
+                   (unsigned)Quiesced, (ULONG)Status);
     }
 }
 
@@ -1101,8 +1121,16 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     UNREFERENCED_PARAMETER(Previous);
     WLAN_DEVICE *Wlan = WlanContext(Device);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
+    Wlan->LeaseReleaseStatus = STATUS_PENDING;
     NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontD0Entry(&Wlan->Front);
+    NTSTATUS Cleanup = Wlan->Removed ? STATUS_PENDING : Wlan->Front.StartCleanupStatus;
+    NTSTATUS Release = Wlan->LeaseReleaseStatus;
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
+    WlanRecordLifecycle(Wlan, L"MtkWlanD0EntryStatus", "D0 entry", Status);
+    if (Status != STATUS_SUCCESS) {
+        WlanRecordLifecycle(Wlan, L"MtkWlanStartCleanupStatus", "start unwind: core stop", Cleanup);
+        WlanRecordLifecycle(Wlan, L"MtkWlanStartLeaseReleaseStatus", "start unwind: WCN0 lease", Release);
+    }
     if (Status == STATUS_SUCCESS) {
         WdfTimerStart(Wlan->Tick, WDF_REL_TIMEOUT_IN_MS(WLAN_TICK_MS));
         WdfTimerStart(Wlan->RecordTimer, WDF_REL_TIMEOUT_IN_MS(WLAN_RECORD_MS));
@@ -1123,6 +1151,7 @@ NTSTATUS WlanD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
     // Capabilities come from the running firmware (first start only).
     NTSTATUS Status = WlanSetCapabilities(Wlan);
     Wlan->CapabilitiesSet = Status == STATUS_SUCCESS;
+    WlanRecordLifecycle(Wlan, L"MtkWlanCapabilitiesStatus", "WiFiCx capabilities", Status);
     return Status;
 }
 
@@ -1132,8 +1161,12 @@ NTSTATUS WlanD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     WdfTimerStop(Wlan->Tick, TRUE);
     WdfTimerStop(Wlan->RecordTimer, TRUE);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
+    Wlan->LeaseReleaseStatus = STATUS_PENDING;
     NTSTATUS Status = FrontD0Exit(&Wlan->Front, (uint32_t)Target);
+    NTSTATUS Release = Wlan->LeaseReleaseStatus;
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
+    WlanRecordLifecycle(Wlan, L"MtkWlanD0ExitStatus", "D0 exit core stop", Status);
+    WlanRecordLifecycle(Wlan, L"MtkWlanD0ExitLeaseReleaseStatus", "D0 exit WCN0 lease", Release);
     KeFlushQueuedDpcs();
     WlanWriteDiag(Wlan);
     return Status;

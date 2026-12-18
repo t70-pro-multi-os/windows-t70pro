@@ -548,14 +548,16 @@ ValidOperation (
 }
 
 MTK_DPMAIF_HW_EXEC_STATUS
-MtkDpmaifApplyQueueInitPlan (
+MtkDpmaifApplyQueueInitPlanDiag (
   const MTK_DPMAIF_HW_OP *Operations,
   size_t OperationCount,
-  const MTK_DPMAIF_HW_IO *Io
+  const MTK_DPMAIF_HW_IO *Io,
+  MTK_DPMAIF_HW_EXEC_DIAG *Diag
   )
 {
   size_t Index;
   int HasPoll = 0;
+  if (Diag != NULL) memset(Diag, 0, sizeof(*Diag));
 
   if (Operations == NULL || OperationCount == 0U ||
       OperationCount > MTK_DPMAIF_HW_MAX_PLAN_OPS ||
@@ -564,6 +566,7 @@ MtkDpmaifApplyQueueInitPlan (
   }
   for (Index = 0U; Index < OperationCount; ++Index) {
     if (!ValidOperation(&Operations[Index], &HasPoll)) {
+      if (Diag != NULL) Diag->Index = (uint32_t)Index + 1U;
       return MtkDpmaifHwExecInvalid;
     }
   }
@@ -574,15 +577,23 @@ MtkDpmaifApplyQueueInitPlan (
   for (Index = 0U; Index < OperationCount; ++Index) {
     const MTK_DPMAIF_HW_OP *Op = &Operations[Index];
     uint32_t Value;
+    if (Diag != NULL) {
+      *Diag = (MTK_DPMAIF_HW_EXEC_DIAG){.Index = (uint32_t)Index + 1U};
+    }
 
     if (Op->Kind == MtkDpmaifHwWrite) {
       if (!Io->Write32(Io->Context, Op->Region, Op->Offset, Op->Value)) {
         return MtkDpmaifHwExecIoError;
       }
     } else if (Op->Kind == MtkDpmaifHwUpdate) {
-      if (!Io->Read32(Io->Context, Op->Region, Op->Offset, &Value) ||
-          !Io->Write32(Io->Context, Op->Region, Op->Offset,
-              (Value & ~Op->Mask) | (Op->Value & Op->Mask))) {
+      if (!Io->Read32(Io->Context, Op->Region, Op->Offset, &Value))
+        return MtkDpmaifHwExecIoError;
+      if (Diag != NULL) {
+        Diag->LastValue = Value;
+        Diag->LastValueValid = 1;
+      }
+      if (!Io->Write32(Io->Context, Op->Region, Op->Offset,
+                       (Value & ~Op->Mask) | (Op->Value & Op->Mask))) {
         return MtkDpmaifHwExecIoError;
       }
     } else {
@@ -591,6 +602,10 @@ MtkDpmaifApplyQueueInitPlan (
         int Satisfied;
         if (!Io->Read32(Io->Context, Op->Region, Op->Offset, &Value)) {
           return MtkDpmaifHwExecIoError;
+        }
+        if (Diag != NULL) {
+          Diag->LastValue = Value;
+          Diag->LastValueValid = 1;
         }
         if (Op->Kind == MtkDpmaifHwPollClear) {
           Satisfied = ((Value & Op->Mask) == 0U);
@@ -612,6 +627,16 @@ MtkDpmaifApplyQueueInitPlan (
     }
   }
   return MtkDpmaifHwExecSuccess;
+}
+
+MTK_DPMAIF_HW_EXEC_STATUS
+MtkDpmaifApplyQueueInitPlan (
+  const MTK_DPMAIF_HW_OP *Operations,
+  size_t OperationCount,
+  const MTK_DPMAIF_HW_IO *Io
+  )
+{
+  return MtkDpmaifApplyQueueInitPlanDiag(Operations, OperationCount, Io, NULL);
 }
 
 MTK_DPMAIF_RING_STATUS

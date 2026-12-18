@@ -119,7 +119,7 @@ typedef struct {
     BOOLEAN Present, DurablePresent;
     ULONG Marker, DurableMarker, Type, Length;
     BOOLEAN Recorded;
-    ULONG Record[3];
+    ULONG Record[3], StartCleanupStatus;
     unsigned Writes, Flushes, Opens, Closes;
 } KEY_STATE;
 static KEY_STATE Reg;
@@ -1301,6 +1301,10 @@ NTSTATUS ZwSetValueKey(HANDLE Key, UNICODE_STRING *Name, ULONG TitleIndex, ULONG
     CHECK(Key == KEY && !TitleIndex && Type == REG_DWORD && Data && Size == sizeof(ULONG));
     if (SetFail) return STATUS_INSUFFICIENT_RESOURCES;
     ++Reg.Writes;
+    if (NameIs(Name, L"MtkBtifStartCleanupStatus")) {
+        memcpy(&Reg.StartCleanupStatus, Data, sizeof(ULONG));
+        return STATUS_SUCCESS;
+    }
     if (NameIs(Name, L"MtkBtifAttempt")) {
         Reg.Present = TRUE;
         Reg.Type = REG_DWORD;
@@ -2135,7 +2139,7 @@ static void TestSharedRadio(void)
     S.RadioCaps = (1U << MTK_CONN_RADIO_FM) | (1U << MTK_CONN_RADIO_GPS);
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS && S.Channels.Online);
     Settle();
-    char FmFile, GpsFile;
+    char FmFile = 0, GpsFile = 0;
     MTK_CONN_RADIO_HANDLE Fm, Gps;
     uint64_t FmTicket, GpsTicket;
     CHECK(MtkRadioBeginOpen(&S.Channels, &FmFile, 1, &Fm, &FmTicket) == MtkRadioPending);
@@ -2512,6 +2516,7 @@ static void TestStartAttempt(void)
     S.RadioSilent = 1;
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_IO_DEVICE_ERROR && Owner.Faulted);
     Recorded(MtkBtifStageRadio, STATUS_IO_DEVICE_ERROR, BtifRadioDetail(&Owner));
+    CHECK(Reg.StartCleanupStatus == (ULONG)STATUS_IO_DEVICE_ERROR);
     CHECK((Reg.Record[2] & (1UL << 16)) && !(Reg.Record[2] & (1UL << 18)) && !(Reg.Record[2] & (1UL << 19)));
     NoMarker();
     CHECK(Stop() == STATUS_SUCCESS);

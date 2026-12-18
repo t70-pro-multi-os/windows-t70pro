@@ -58,6 +58,7 @@ typedef struct {
     MTK_CONN_WLAN_INTERFACE Conn;
     BOOLEAN ConnHeld;
     ULONGLONG Token;
+    NTSTATUS LeaseReleaseStatus;
     MTK_CONN_WLAN_LEASE Lease;
     volatile UCHAR *Window;         // lease aperture while the core may use it
     BOOLEAN Removed;                // surprise removal or provider loss

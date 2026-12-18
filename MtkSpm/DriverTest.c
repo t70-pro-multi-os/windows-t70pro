@@ -92,6 +92,27 @@ static void MockFreeUnicode(PUNICODE_STRING);
 #define KeDelayExecutionThread MockDelay
 #define KeQueryInterruptTimePrecise MockInterruptTime
 #define KeStallExecutionProcessor MockStall
+static ULONG DiagData[4],DiagIndex;
+static BOOLEAN DiagFail;
+static NTSTATUS MockDiagOpen(PDEVICE_OBJECT Device,ULONG Type,ACCESS_MASK Access,PHANDLE Key) {
+    CHECK(Device && Type==PLUGPLAY_REGKEY_DEVICE && Access==KEY_SET_VALUE && MockIrql==PASSIVE_LEVEL);
+    DiagIndex=0;*Key=(HANDLE)DiagData;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS MockDiagSet(HANDLE Key,PUNICODE_STRING Name,ULONG Title,ULONG Type,PVOID Value,ULONG Size) {
+    CHECK(Key==(HANDLE)DiagData && Name && !Title && Type==REG_DWORD && Size==sizeof(ULONG) && DiagIndex<4);
+    if(!DiagFail && DiagIndex<4)DiagData[DiagIndex++]=*(ULONG *)Value;
+    return DiagFail?STATUS_ACCESS_DENIED:STATUS_SUCCESS;
+}
+static NTSTATUS MockDiagClose(HANDLE Key) {CHECK(Key==(HANDLE)DiagData);return STATUS_SUCCESS;}
+static ULONG MockDbgPrint(ULONG Component,ULONG Level,PCSTR Format,...) {
+    CHECK(Component==DPFLTR_IHVDRIVER_ID && Format && Level<=DPFLTR_INFO_LEVEL);
+    return 0;
+}
+#define IoOpenDeviceRegistryKey MockDiagOpen
+#define ZwSetValueKey MockDiagSet
+#define ZwClose MockDiagClose
+#define DbgPrintEx MockDbgPrint
 #include "Spm.c"
 #include "Host.c"
 #include "../../Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c"
@@ -601,6 +622,7 @@ static void AddAndStart(void) {
     CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS && Attached && RegistrationCount==5);
     CHECK((Device.Flags&(DO_BUFFERED_IO|DO_POWER_PAGABLE|DO_DEVICE_INITIALIZING))==(DO_BUFFERED_IO|DO_POWER_PAGABLE));
     CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL && Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4]);
+    CHECK(DiagIndex==4 && DiagData[0]==5 && DiagData[2]==STATUS_SUCCESS && DiagData[3]==STATUS_PENDING);
     CHECK(!HardwareReads && !HardwareWrites);
 }
 
@@ -616,8 +638,10 @@ static void HostLifecycle(void) {
             CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_DEVICE_BUSY);
             CHECK(Power(PowerDeviceD3,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && Store->Spm.Suspended);
             CHECK(Power(PowerDeviceD0,(BOOLEAN)Pending,STATUS_UNSUCCESSFUL)==STATUS_UNSUCCESSFUL && Store->Spm.Suspended);
+            CHECK(DiagIndex==3 && DiagData[0]==2 && DiagData[1]==(ULONG)STATUS_UNSUCCESSFUL && DiagData[2]==STATUS_PENDING);
             CHECK(Power(PowerDeviceD0,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && !Store->Spm.Suspended);
             CHECK(Power(PowerDeviceD3,(BOOLEAN)Pending,STATUS_UNSUCCESSFUL)==STATUS_UNSUCCESSFUL && !Store->Spm.Suspended);
+            CHECK(DiagIndex==3 && DiagData[0]==2 && DiagData[1]==(ULONG)STATUS_UNSUCCESSFUL && DiagData[2]==STATUS_SUCCESS);
             CHECK(Power(PowerDeviceD2,FALSE,STATUS_SUCCESS)==STATUS_NOT_SUPPORTED && LockCount==1);
             CHECK(Pnp(IRP_MN_QUERY_STOP_DEVICE,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && Store->Spm.Stopping==IRP_MN_QUERY_STOP_DEVICE);
             CHECK(Pnp(IRP_MN_CANCEL_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Store->Spm.Stopping);
@@ -625,6 +649,10 @@ static void HostLifecycle(void) {
             CHECK(Pnp(IRP_MN_CANCEL_STOP_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && !Store->Spm.Stopping);
             CHECK(Pnp(IRP_MN_STOP_DEVICE,(BOOLEAN)Pending,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask && !Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4]);
         }
+        DiagFail=TRUE;
+        CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MapMask==SPM_MAP_ALL);
+        DiagFail=FALSE;
+        CHECK(Pnp(IRP_MN_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !MapMask);
         CHECK(Pass(IRP_MJ_READ)==STATUS_SUCCESS && LockCount==1);
         InlineWork=Pending;
         CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Detached && LockDrained && !LockCount);
@@ -658,6 +686,8 @@ static void AddFailures(void) {
         ResetAll();EnableFailAt=FailAt;
         CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
         CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_INSUFFICIENT_RESOURCES);
+        CHECK(DiagIndex==4 && DiagData[0]==4 && DiagData[1]==FailAt &&
+              DiagData[2]==(ULONG)STATUS_INSUFFICIENT_RESOURCES && DiagData[3]==(ULONG)STATUS_SUCCESS);
         CHECK(!Enabled[0] && !Enabled[1] && !Enabled[2] && !Enabled[3] && !Enabled[4] && !MapMask && !Store->Spm.Started);
         EnableFailAt=0;
         CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Enabled[0] && Enabled[1] && Enabled[2] && Enabled[3] && Enabled[4]);

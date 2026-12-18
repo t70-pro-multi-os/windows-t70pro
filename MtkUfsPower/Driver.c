@@ -52,6 +52,12 @@ typedef struct {
 
 static NTSTATUS MtkUfsForwardCompletion(PDEVICE_OBJECT Device,PIRP Irp,PVOID Context);
 
+static NTSTATUS MtkUfsPowerTrace(PCSTR Phase,ULONG Detail,NTSTATUS Status) {
+  DbgPrintEx(DPFLTR_IHVDRIVER_ID,Status==STATUS_SUCCESS?DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
+             "MtkUfsPower: %s detail %lu status 0x%08lx\n",Phase,Detail,(ULONG)Status);
+  return Status;
+}
+
 static NTSTATUS MtkUfsPowerExactStatus(NTSTATUS Status) {
   return (Status!=STATUS_SUCCESS && NT_SUCCESS(Status))?STATUS_UNSUCCESSFUL:Status;
 }
@@ -298,7 +304,7 @@ static NTSTATUS MtkUfsMiniOperation(MTK_UFS_POWER_DEVICE *Device,
   MtkUfsPauseOpen(&Pause);
   Status=MtkUfsMiniSteps(Device,&Pause,Request,Operation,Generation,ExpectedState,ExpectedFlags);
   MtkUfsPauseClose(&Pause);
-  return Status;
+  return MtkUfsPowerTrace("miniport operation",(ULONG)Operation,Status);
 }
 
 static NTSTATUS MtkUfsPrmSteps(MTK_UFS_POWER_DEVICE *Device,UFS_POWER_PAUSE *Pause,
@@ -379,7 +385,7 @@ static NTSTATUS MtkUfsPrmTransaction(MTK_UFS_POWER_DEVICE *Device,
   MtkUfsPauseOpen(&Pause);
   Status=MtkUfsPrmSteps(Device,&Pause,Operation,Flags,InputGeneration,ExpectedState,OutputGeneration,NULL);
   MtkUfsPauseClose(&Pause);
-  return Status;
+  return MtkUfsPowerTrace("PRM transaction",(ULONG)Operation,Status);
 }
 
 static NTSTATUS MtkUfsForwardPowerSync(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
@@ -497,7 +503,7 @@ static NTSTATUS MtkUfsRestorePrmAndMini(MTK_UFS_POWER_DEVICE *Device,
 
 static NTSTATUS MtkUfsRollbackD3(MTK_UFS_POWER_DEVICE *Device,
                                 MTK_UFS_POWER_REQUEST *Mini) {
-  return MtkUfsRestorePrmAndMini(Device,Mini);
+  return MtkUfsPowerTrace("D3 rollback",0,MtkUfsRestorePrmAndMini(Device,Mini));
 }
 
 static NTSTATUS MtkUfsHandleD3(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
@@ -696,7 +702,7 @@ static VOID MtkUfsPowerWorker(PDEVICE_OBJECT DeviceObject,PVOID Context) {
     Status=(Device->HibernateD3 && Device->PowerState==PowerDeviceD3)?
       MtkUfsHandleHibernateD0(Device,Irp):MtkUfsHandleD0(Device,Irp);
   else Status=STATUS_NOT_SUPPORTED;
-  Irp->IoStatus.Status=MtkUfsPowerExactStatus(Status);
+  Irp->IoStatus.Status=MtkUfsPowerTrace("power worker complete",(ULONG)State,MtkUfsPowerExactStatus(Status));
   Irp->IoStatus.Information=0;
   Device->PowerWorkIrp=NULL;
   InterlockedExchange(&Device->PowerWorkActive,0);
@@ -824,7 +830,7 @@ static NTSTATUS MtkUfsUsageNotification(MTK_UFS_POWER_DEVICE *Device,PIRP Irp,
     Device->Device->Flags&=~DO_POWER_PAGABLE;
   }
   (void)KeReleaseMutex(&Device->UsageMutex,FALSE);
-  Irp->IoStatus.Status=Status;
+  Irp->IoStatus.Status=MtkUfsPowerTrace(InPath?"usage acquire":"usage release",(ULONG)Index,Status);
   IoCompleteRequest(Irp,IO_NO_INCREMENT);
   IoReleaseRemoveLock(&Device->RemoveLock,Irp);
   return Status;
@@ -921,9 +927,9 @@ static NTSTATUS MtkUfsPowerAddDevice(PDRIVER_OBJECT DriverObject,PDEVICE_OBJECT 
   NTSTATUS Status;
   if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !DriverObject || !Pdo) return STATUS_INVALID_PARAMETER;
   Status=MtkUfsCheckHardwareId(Pdo);
-  if(!NT_SUCCESS(Status)) return Status;
+  if(!NT_SUCCESS(Status)) return MtkUfsPowerTrace("hardware ID",0,Status);
   Status=IoCreateDevice(DriverObject,sizeof(*Device),NULL,Pdo->DeviceType,FILE_DEVICE_SECURE_OPEN,FALSE,&DeviceObject);
-  if(!NT_SUCCESS(Status)) return MtkUfsPowerExactStatus(Status);
+  if(!NT_SUCCESS(Status)) return MtkUfsPowerTrace("create device",0,MtkUfsPowerExactStatus(Status));
   Device=DeviceObject->DeviceExtension; RtlZeroMemory(Device,sizeof(*Device));
   Device->Signature=UFS_POWER_DEVICE_SIGNATURE; Device->Device=DeviceObject; Device->Pdo=Pdo;
   Device->PowerState=PowerDeviceD0;
@@ -933,9 +939,9 @@ static NTSTATUS MtkUfsPowerAddDevice(PDRIVER_OBJECT DriverObject,PDEVICE_OBJECT 
   KeInitializeEvent(&Device->MiniportDone,NotificationEvent,FALSE);
   KeInitializeEvent(&Device->RemovalStarted,NotificationEvent,FALSE);
   Device->PowerWorkItem=IoAllocateWorkItem(DeviceObject);
-  if(!Device->PowerWorkItem) { Status=STATUS_INSUFFICIENT_RESOURCES; goto Fail; }
+  if(!Device->PowerWorkItem) { Status=MtkUfsPowerTrace("allocate power work item",0,STATUS_INSUFFICIENT_RESOURCES); goto Fail; }
   Status=IoAttachDeviceToDeviceStackSafe(DeviceObject,Pdo,&Device->Lower);
-  if(!NT_SUCCESS(Status)) { Status=MtkUfsPowerExactStatus(Status); goto Fail; }
+  if(!NT_SUCCESS(Status)) { Status=MtkUfsPowerTrace("attach lower stack",0,MtkUfsPowerExactStatus(Status)); goto Fail; }
   DeviceObject->Flags|=Device->Lower->Flags&(DO_BUFFERED_IO|DO_DIRECT_IO|DO_POWER_INRUSH|DO_POWER_PAGABLE);
   if(DeviceObject->Flags&DO_POWER_INRUSH) DeviceObject->Flags&=~DO_POWER_PAGABLE;
   Device->LowerPowerPagable=(BOOLEAN)((Device->Lower->Flags&DO_POWER_PAGABLE)!=0 &&
@@ -943,7 +949,7 @@ static NTSTATUS MtkUfsPowerAddDevice(PDRIVER_OBJECT DriverObject,PDEVICE_OBJECT 
   if(DeviceObject->AlignmentRequirement<Device->Lower->AlignmentRequirement)
     DeviceObject->AlignmentRequirement=Device->Lower->AlignmentRequirement;
   DeviceObject->Flags&=~DO_DEVICE_INITIALIZING;
-  return STATUS_SUCCESS;
+  return MtkUfsPowerTrace("add device complete",0,STATUS_SUCCESS);
 Fail:
   if(Device->PowerWorkItem) {
     IoFreeWorkItem(Device->PowerWorkItem);

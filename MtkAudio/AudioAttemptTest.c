@@ -13,6 +13,7 @@ static unsigned Checks;
 static unsigned char Irql;
 unsigned char KeGetCurrentIrql(void){return Irql;}
 static struct _DEVICE_OBJECT Pdo;
+ULONG DbgPrintEx(ULONG A,ULONG B,const char *F,...){(void)A;(void)B;(void)F;return 0;}
 #define REG_SZ_TYPE 1u
 #define OLD_BUILD 0x00030005u /* 0.3.0.5 */
 /* ---- Device Parameters: named values ---- */

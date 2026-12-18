@@ -53,6 +53,9 @@ typedef struct {
     uint32_t PrmRequest;
     uint32_t PrmArgument;
     uint32_t AcquireStatus;
+    uint32_t PowerReleaseCount;
+    uint32_t PowerReleaseStatus;
+    uint32_t FirstPowerReleaseFailureStatus;
     uint32_t BootResult;
     uint32_t BootState;
     uint32_t BootDetail;

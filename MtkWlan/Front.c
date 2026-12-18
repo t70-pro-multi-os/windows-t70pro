@@ -220,6 +220,7 @@ int32_t FrontD0Entry(FRONT *Front)
     uint32_t Detail = 0, Adie = 0;
     const uint8_t *Image = NULL;
     size_t ImageBytes = 0;
+    Front->StartCleanupStatus = FRONT_STATUS_PENDING; /* no start unwind ran */
     AttemptOpen(Front, MtkWlanFrontLease);
     int32_t Status = !Front->Prepared || Front->Leased || Front->Running || !Front->DmaQuiesced ?
         FRONT_STATUS_INVALID_DEVICE_STATE : Os->Acquire(Os->Context, &Adie);
@@ -292,7 +293,7 @@ int32_t FrontD0Entry(FRONT *Front)
     Front->Diag.StartFailures++;
     Front->Diag.DState = 1;
     Front->Diag.DStatus = (uint32_t)Status;
-    (void)StopCore(Front, !Front->Revoked);
+    Front->StartCleanupStatus = StopCore(Front, !Front->Revoked);
     EndLease(Front);
     AttemptClose(Front, Status, Detail, false);
     return Status;

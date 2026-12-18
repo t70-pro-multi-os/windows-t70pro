@@ -313,6 +313,29 @@ SdMark(PCWSTR Name, ULONG Value)
     }
 }
 
+enum {
+    SdInitResources = 1,
+    SdInitAcpi,
+    SdInitPower,
+    SdInitDma,
+    SdInitCardDetect
+};
+
+static NTSTATUS
+SdInitResult(ULONG Stage, ULONG Detail, NTSTATUS Status)
+{
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        SdMark(L"MtkSdInitStage", Stage);
+        SdMark(L"MtkSdInitDetail", Detail);
+        SdMark(L"MtkSdInitStatus", (ULONG)Status);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+                   Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+                   "MtkSd: initialize stage %lu status 0x%08lx detail %lu\n",
+                   Stage, (ULONG)Status, Detail);
+    }
+    return Status;
+}
+
 static ULONG
 SdBootMs(void)
 {
@@ -2083,11 +2106,31 @@ Exit:
 
 /* SDPORT permits these callbacks at DISPATCH_LEVEL. The normal bus
  * operations own the ACPI clocks, pad setup and PMIC power lease. */
+/* Power callback messages reuse the bounded MtkSlot ring, consumed by the
+ * normal passive worker. Only actual suspend/resume transitions are noted. */
+enum {
+    SdSavedHost = 1, SdSaveBusy, SdSaveDma, SdSaveRejected, SdSaveNoHost,
+    SdRestoredHost, SdRestoreRejected, SdRestoreNoHost, SdRestoreNeedsReset
+};
+static VOID
+SdPowerTransition(MTK_SD_SLOT *Slot, ULONG Step, NTSTATUS Status)
+{
+    if (Step == 0) return;
+    SdNote(Slot, Status, 0x53500000U | Step);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+            Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+            "MtkSd: power context step %lu status 0x%08lx\n", Step, (ULONG)Status);
+    }
+}
+
 static VOID
 SlotSaveContext(PVOID PrivateExtension)
 {
     MTK_SD_SLOT *Slot = PrivateExtension;
     KIRQL Irql;
+    ULONG Step = 0;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     if (Slot->CrashdumpMode) {
         return;
@@ -2095,9 +2138,14 @@ SlotSaveContext(PVOID PrivateExtension)
     KeAcquireSpinLock(&Slot->Lock, &Irql);
     if (!Slot->Removing && !Slot->Suspended) {
         Slot->Suspended = TRUE;
+        Step = SdSaveNoHost;
         if (Slot->Busy) {
+            Step = SdSaveBusy;
+            Status = STATUS_DEVICE_BUSY;
             Slot->ResumeFailed = TRUE;
         } else if (Slot->ActiveRequest != NULL || Slot->DataBytes != 0 || Slot->Dma.Phase != MtkSdDmaIdle) {
+            Step = SdSaveDma;
+            Status = STATUS_DEVICE_BUSY;
             Slot->ResumeFailed = TRUE;
             CancelPoll(Slot);
             /* A draining DMA keeps its mapping until a bus reset or cleanup
@@ -2111,9 +2159,15 @@ SlotSaveContext(PVOID PrivateExtension)
             Slot->ContextValid = !Slot->Faulted &&
                 MtkSdSaveHostState(&Slot->Host, Slot->CardClockHz != 0, &Slot->SavedHost);
             Slot->ResumeFailed = !Slot->ContextValid;
+            Step = Slot->ContextValid ? SdSavedHost : SdSaveRejected;
+            Status = Slot->ContextValid ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+        } else if (Slot->ResumeFailed) {
+            Step = SdSaveRejected;
+            Status = STATUS_DEVICE_NOT_READY;
         }
     }
     KeReleaseSpinLock(&Slot->Lock, Irql);
+    SdPowerTransition(Slot, Step, Status);
 }
 
 static VOID
@@ -2121,6 +2175,8 @@ SlotRestoreContext(PVOID PrivateExtension)
 {
     MTK_SD_SLOT *Slot = PrivateExtension;
     KIRQL Irql;
+    ULONG Step = 0;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     if (Slot->CrashdumpMode) {
         return;
@@ -2129,11 +2185,17 @@ SlotRestoreContext(PVOID PrivateExtension)
     if (!Slot->Removing && Slot->Suspended) {
         if (Slot->ContextValid) {
             Slot->ResumeFailed = !MtkSdRestoreHostState(&Slot->Host, &Slot->SavedHost);
+            Step = Slot->ResumeFailed ? SdRestoreRejected : SdRestoredHost;
+            Status = Slot->ResumeFailed ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+        } else {
+            Step = Slot->ResumeFailed ? SdRestoreNeedsReset : SdRestoreNoHost;
+            Status = Slot->ResumeFailed ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
         }
         Slot->ContextValid = FALSE;
         Slot->Suspended = FALSE;
     }
     KeReleaseSpinLock(&Slot->Lock, Irql);
+    SdPowerTransition(Slot, Step, Status);
 }
 
 /* The boot slot uses SDCD when SDPORT requests a presence sample. The
@@ -2264,7 +2326,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     PSDPORT_SLOT_EXTENSION Extension;
     PDEVICE_OBJECT Fdo;
     NTSTATUS Status;
-    ULONG Refused;
+    ULONG Refused, Step = SdInitPower;
 
     if (CrashdumpMode) {
         return DumpInitialize(Slot, PhysicalBase, VirtualBase, Length);
@@ -2277,7 +2339,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
               Fdo == NULL ? 5U : 0U;
     if (Refused != 0) {
         SdMark(L"MtkSlotInit", Refused);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return SdInitResult(SdInitResources, Refused, STATUS_DEVICE_CONFIGURATION_ERROR);
     }
     RtlZeroMemory(Slot, sizeof(*Slot));
     Slot->Registers = VirtualBase;
@@ -2286,7 +2348,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     Slot->AcpiDevice = IoGetLowerDeviceObject(Fdo);
     if (Slot->AcpiDevice == NULL) {
         SdMark(L"MtkSlotInit", 6U);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return SdInitResult(SdInitAcpi, 6U, STATUS_DEVICE_CONFIGURATION_ERROR);
     }
     Slot->Record.Version = 1;
     Slot->RecordWork = IoAllocateWorkItem(Fdo);
@@ -2299,6 +2361,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     ResetDataState(Slot);
     Status = MtkSdPowerInitialize(&Slot->Power);
     if (Status == STATUS_SUCCESS) {
+        Step = SdInitDma;
         Status = AllocateDma(Slot, Fdo);
     }
     if (Status != STATUS_SUCCESS) {
@@ -2312,7 +2375,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
         }
         ObDereferenceObject(Slot->AcpiDevice);
         Slot->AcpiDevice = NULL;
-        return Status;
+        return SdInitResult(Step, 0, Status);
     }
     KeWaitForSingleObject(&Slot->Control, Executive, KernelMode, FALSE, NULL);
     OpenCardDetect(Slot, Fdo);
@@ -2320,8 +2383,9 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     Slot->CardPresent = AcpiResult(Slot, "SDCD", false, 0, 1);
     SdNote(Slot, STATUS_SUCCESS, Slot->CardPresent);
     SdMark(L"MtkSlotInit", 0x100U | (Slot->CardPresent ? 1U : 0U));
+    Refused = Slot->CardPresent ? 1U : 0U;
     KeReleaseMutex(&Slot->Control, FALSE);
-    return STATUS_SUCCESS;
+    return SdInitResult(SdInitCardDetect, Refused, STATUS_SUCCESS);
 }
 
 static VOID

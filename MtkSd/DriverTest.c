@@ -80,7 +80,15 @@ static BOOLEAN DeleteHrTimer(PEX_TIMER, BOOLEAN, BOOLEAN, PEXT_DELETE_PARAMETERS
 #define ExSetTimer SetHrTimer
 #define ExCancelTimer CancelHrTimer
 #define ExDeleteTimer DeleteHrTimer
+static ULONG SdTestDbgPrintEx(ULONG Component,ULONG Level,const char *Format,...) {
+  UNREFERENCED_PARAMETER(Component);
+  UNREFERENCED_PARAMETER(Level);
+  UNREFERENCED_PARAMETER(Format);
+  return 0;
+}
+#define DbgPrintEx SdTestDbgPrintEx
 #include "Driver.c"
+#undef DbgPrintEx
 
 #define TEST_COMMAND 0x034U
 #define TEST_ARGUMENT 0x038U
@@ -219,7 +227,7 @@ CurrentIrql(void)
     return Irql;
 }
 
-static ULONG Marks, LastSlotInit;
+static ULONG Marks, LastSlotInit, LastSdInitStage, LastSdInitDetail, LastSdInitStatus;
 
 static NTSTATUS
 WriteRegistry(ULONG Relative, PCWSTR Path, PCWSTR Name, ULONG Type, PVOID Data, ULONG Length)
@@ -231,6 +239,11 @@ WriteRegistry(ULONG Relative, PCWSTR Path, PCWSTR Name, ULONG Type, PVOID Data, 
               !Locked && Path[0] == L'M' && Path[5] == 0 && Name[0] == L'M' && Name[1] == L't');
         if (Name[2] == L'k' && Name[3] == L'S' && Name[4] == L'l') {
             LastSlotInit = *(const ULONG *)Data;
+        } else if (Name[3] == L'S' && Name[4] == L'd' && Name[5] == L'I') {
+            ULONG Value = *(const ULONG *)Data;
+            if (Name[9] == L'D') LastSdInitDetail = Value;
+            else if (Name[10] == L't' && Name[11] == L'a' && Name[12] == L'g') LastSdInitStage = Value;
+            else LastSdInitStatus = Value;
         }
         ++Marks;
         return STATUS_SUCCESS;
@@ -885,7 +898,10 @@ CheckResources(void)
           Capabilities.PioTransferMaxThreshold <= SD_DUMP_PIO_BYTES);
     CHECK(Api.GetWriteProtectState(Slot));
     CHECK(Initialize(0x11230000, MSDC1_REGISTER_BYTES, FALSE) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(LastSdInitStage == SdInitResources && LastSdInitDetail == 2 &&
+          LastSdInitStatus == (ULONG)STATUS_DEVICE_CONFIGURATION_ERROR);
     CHECK(Initialize(MSDC1_BASE, 0x800, FALSE) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(LastSdInitStage == SdInitResources && LastSdInitDetail == 4);
     /* A dump slot checks the same window, at HIGH_LEVEL, without ACPI. */
     MarksBefore = Marks;
     Irql = HIGH_LEVEL;
@@ -896,6 +912,7 @@ CheckResources(void)
     ShortMap = TRUE;
     CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_INSUFFICIENT_RESOURCES);
     CHECK(Allocations == 0 && Frees == 0 && AdapterPuts == 1 && References == 0);
+    CHECK(LastSdInitStage == SdInitDma && LastSdInitStatus == (ULONG)STATUS_INSUFFICIENT_RESOURCES);
     ShortMap = FALSE;
     BadAddress = TRUE;
     CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_DEVICE_CONFIGURATION_ERROR);
@@ -903,6 +920,8 @@ CheckResources(void)
     BadAddress = FALSE;
     CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_SUCCESS);
     CHECK(Slot->CardPresent && References == 1 && Waits == 1 && RailCalls == 0);
+    CHECK(LastSdInitStage == SdInitCardDetect && LastSdInitDetail == 1 &&
+          LastSdInitStatus == (ULONG)STATUS_SUCCESS);
     CHECK(!Api.GetWriteProtectState(Slot));
     BadOutput = TRUE;
     CHECK(Api.GetCardDetectState(Slot) && !Slot->CardRemoved);
@@ -2036,12 +2055,22 @@ PowerTransitions(void)
     SaveDuringReset = TRUE;
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !SaveDuringReset);
     Transition(Api.RestoreContext);
+    {
+        const SD_NOTE *Note = &Slot->Record.Notes[((ULONG)Slot->Record.Count - 1U) % SD_NOTE_SLOTS];
+        CHECK(Note->Value == (0x53500000U | SdRestoreNeedsReset) &&
+              Note->Status == (ULONG)STATUS_DEVICE_NOT_READY);
+    }
     CHECK(Slot->ResumeFailed && IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->ResumeFailed);
 
     Before = Completions;
     CHECK(Issue() == STATUS_PENDING);
     Transition(Api.SaveContext);
+    {
+        const SD_NOTE *Note = &Slot->Record.Notes[((ULONG)Slot->Record.Count - 1U) % SD_NOTE_SLOTS];
+        CHECK(Note->Value == (0x53500000U | SdSaveDma) &&
+              Note->Status == (ULONG)STATUS_DEVICE_BUSY);
+    }
     CHECK(Slot->ResumeFailed && !Timer && Queued && Completions == Before);
     Transition(Api.RestoreContext);
     Tick(0);

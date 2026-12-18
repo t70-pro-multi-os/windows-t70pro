@@ -194,3 +194,25 @@ cleanup pass 86 checks. Scatter/gather mapping is not yet used by the miniport. 
 DpmaifDescriptor.c decodes normal and message PIT entries, BAT entries, and uplink data/message descriptors as explicit little-endian words. It encodes BAT addresses plus the stock uplink message/data descriptors emitted by set_drb_msg/set_drb_payload. Field layouts come from MT6789 kernel-reference commit a71515dbaf0d539ffb36416f14186dad17eef743, header mindone/modules/include/drivers/misc/mediatek/eccci/hif/ccci_hif_dpmaif_v3.h (SHA-256 b3d8edac78acc50b77b3c7d5a212e05d378c5f76dab649317a90b99868f889b4). The decoder preserves reserved fields and combines buffer-ID extension bits. MtkDpmaifRxWalkStep carries message-PIT channel/checksum metadata across data PIT entries and marks c_bit=0 as packet completion. DpmaifRing ports stock RX PIT observation/consumption/credit release and TX DRB reserve/commit/completion/release index arithmetic, including the one-empty-slot producer rule. The WDM adapter wrapper requests the source-derived 36-bit DMA width, allocates and frees common buffers, maps MDLs to WDM scatter/gather lists, and retains its lifetime reference until PutScatterGatherList. DpmaifWdmNormalizeScatterGatherList converts and validates mapped ranges before the existing TX packet planner. CcciCcifCore ports the stock 24-channel AP CCIF send busy check/write order and normal/exception receive acknowledgement masks. Its host checks cover busy/no-space/invalid channels, write order, both IRQ masks, the per-line ISR service with its empty-interrupt guard, and the CCIF clock-gate check; the miniport's CCF0 adapter calls it from both ISRs. The HANA6798 resource mapper validates the two stock CCIF MMIO windows and both level/high IRQs for that adapter. DpmaifHwCore now plans the stock common SRAM clear and MD_SYS1 remap, interrupt masking, RX PIT/request+fragment BAT, four TX DRB queues, and final init-done writes. Its bounded callback executor is tested with fake MMIO for register updates, masked polls, timeout, cancellation, malformed plans, and I/O errors. The miniport applies the v1 plans described above instead; the v3 builders remain only as tested reference code. Host ASan/UBSan tests cover 73 descriptor/PIT/TX/BAT encode checks, 84 ring lifecycle checks, 71 BAT slot/ownership checks, 66 TX packet-plan checks and 15 WDM SG-list normalization checks, all including 36-bit DMA boundary cases where applicable, plus 22 HANA6797 ACPI resource-map checks, 13 CCCI memory-handoff checks, 32 separate-table layout checks, and 446 DPMAIF v3/v1 plan, ISR, stop and fake-MMIO executor checks, 113 CCCI CCIF send/ack/line-service checks, and 16 HANA6798 CCIF resource-map checks.
 
 python3 Windows/MtkWwan/test-ring.py runs the portable CCCI/CCIF send/ack, CCMNI, DPMAIF descriptor, ring, BAT, TX, DMA, HANA6797/HANA6798 resource-map, startup-plan, and fake-MMIO suites under ASan/UBSan. Windows/build.py --wwan-ring-test compiles those portable cores and the queue-layout helper as ARM64 objects and does not link NDIS. Windows/build.py --wwan-driver builds and links the unsigned NDIS miniport and runs source/INF package checks. The v1 interrupt-init, RX-init, BAT-start, TX-init, stop, ISR and mask helpers are checked against fake MMIO by DpmaifHwCoreTest.c, and the CCIF line service and clock helpers by CcciCcifCoreTest.c. Neither target loads the driver.
+
+
+### MtkMdm DPMAIF diagnostics
+
+For a PnP start failure at MtkMdm stage 7/substep 9, use the existing
+diagnostic collector on Device Parameters. MtkMdmDpmaifStartStep distinguishes
+not reached (0), already armed (1), BAT encoding (2), plan building (3),
+plan execution (4), and complete (5). BAT kinds are normal (0) and fragment
+(1), and BAT descriptor indices are zero-based. Result is the native
+descriptor, ring-plan, or execution result for that step. Execution records
+the one-based operation index, region, operation kind, offset, mask,
+expected value and last observed value (only when valid). These are existing
+reads; no additional hardware read or retry is issued.
+
+MtkMdmDpmaifStop* uses the same trace and includes not armed (6). The raw
+data-stop, reset, board power-off and both lease-return statuses are
+separate from the boot failure; 0x103 means a reset or release was not
+attempted. Start/stop uptime fields indicate when each snapshot was written.
+The boot power-provider release count, last result, and first failure are
+separate from acquire and PRM execution. Neither an unobserved release nor
+a Busy result identifies another owner. Live IHVDRIVER output includes
+boot state, execution and cleanup, with no network payloads or IMSI.

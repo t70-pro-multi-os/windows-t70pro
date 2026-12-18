@@ -183,7 +183,15 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 
 #define MTK_USB_CONNECTOR_TEST 1
 #define MTK_USB_CONNECTOR_TEST 1
+static ULONG UsbTestDbgPrintEx(ULONG Component,ULONG Level,const char *Format,...) {
+  UNREFERENCED_PARAMETER(Component);
+  UNREFERENCED_PARAMETER(Level);
+  UNREFERENCED_PARAMETER(Format);
+  return 0;
+}
+#define DbgPrintEx UsbTestDbgPrintEx
 #include "Driver.c"
+#undef DbgPrintEx
 
 int UsbIsochronousTestMain(void);
 int UsbIsoSofTestMain(void);
@@ -4391,22 +4399,28 @@ static VOID UsbTestPortInterruptLifecycle(VOID) {
   USB_CONTROLLER *D=&UsbTestController;
   PULONG L1Status=(PULONG)(UsbTestRegisters+0xa0);
   PULONG L1Mask=(PULONG)(UsbTestRegisters+0xa4);
-  ULONG Enqueues,Reads;
+  ULONG Enqueues,Reads,Value;
 
   UsbTestInitController();UsbTestFillResources();
   UsbTestInterrupt.CreateStatus=STATUS_INSUFFICIENT_RESOURCES;
   CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_INSUFFICIENT_RESOURCES);
   CHECK(UsbTestInterrupt.Create==1 && !UsbTestInterrupt.Delete && !D->Interrupt &&
         !D->Prepared && !D->Registers && !D->Handoff && UsbTestUnmapCalls==2);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStage",&Value) && Value==UsbPrepareInterruptCreate);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStatus",&Value) && Value==(ULONG)STATUS_INSUFFICIENT_RESOURCES);
 
   UsbTestInitController();UsbTestFillResources();
   UsbTestTranslated[2].Flags=CM_RESOURCE_INTERRUPT_LATCHED;
   CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_DEVICE_CONFIGURATION_ERROR);
   CHECK(!UsbTestInterrupt.Create && !UsbTestMapCalls);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStage",&Value) && Value==UsbPrepareInterrupt);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareDetail",&Value) && Value==2);
   UsbTestTranslated[2].Flags=CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
   UsbTestTranslated[2].u.Interrupt.Vector=0x90;
   CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
   CHECK(UsbTestInterrupt.Create==1 && D->Interrupt==TEST_INTERRUPT && !UsbTestMmioWrites);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStage",&Value) && Value==UsbPrepareReady);
+  CHECK(UsbTestDiagValue(L"MtkUsbPrepareStatus",&Value) && Value==(ULONG)STATUS_SUCCESS);
   D->Phy=(PUCHAR)UsbTestPhy;D->PhyBytes=MTK_MUSB_PLATFORM_PHY_BYTES;
   UsbTestPhy[MTK_MUSB_PLATFORM_PHY_ACR1/4]=0x009c4400;
   UsbTestPhy[MTK_MUSB_PLATFORM_PHY_ACR6/4]=0x50100475;
@@ -4804,6 +4818,9 @@ static VOID UsbTestRootPortSleep(BOOLEAN RemoteWake) {
   CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
   CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_NOT_SUPPORTED);
   CHECK(!D->Online&&D->Stopping);
+  ULONG ResumeDiag;
+  CHECK(UsbTestDiagValue(L"MtkUsbResumeStage",&ResumeDiag) && ResumeDiag==UsbResumeNoContext);
+  CHECK(UsbTestDiagValue(L"MtkUsbResumeStatus",&ResumeDiag) && ResumeDiag==(ULONG)STATUS_NOT_SUPPORTED);
 }
 
 static VOID UsbTestRetainedGateRecovery(VOID) {
@@ -7360,6 +7377,8 @@ static VOID UsbTestDiagRecords(VOID) {
   CHECK(UsbTestDiagValue(L"Starts",&Value) && Value==2 && !UsbTestDiagValue(L"OlderStage",&Value));
   UsbTestHostFirstFinish();
   CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==((ULONG)UsbStageReleased<<24));
+  CHECK(UsbTestDiskValue(L"MtkUsbReleaseStage",&Value) && Value==UsbReleaseDone);
+  CHECK(UsbTestDiskValue(L"MtkUsbReleaseStatus",&Value) && Value==(ULONG)STATUS_SUCCESS);
   UsbDiagBegin(D);
   CHECK(UsbTestDiagValue(L"PrevStage",&Value) && Value==((ULONG)UsbStageReleased<<24));
   CHECK(UsbTestDiagValue(L"OlderStage",&Value) && (Value>>24)==UsbStageRunning);

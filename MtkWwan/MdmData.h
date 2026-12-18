@@ -19,7 +19,21 @@ typedef struct {
     MDM_DATAGRAM Packets[MDM_RX_SLOTS];
 } MDM_RX_QUEUE;
 
+/* Registry identifiers: append, never renumber. */
+enum {
+    MdmDataDiagNone = 0, MdmDataDiagAlreadyArmed = 1, MdmDataDiagEncodeBat = 2,
+    MdmDataDiagBuildPlan = 3, MdmDataDiagApplyPlan = 4, MdmDataDiagComplete = 5,
+    MdmDataDiagNotArmed = 6
+};
+
 typedef struct {
+    uint32_t Step, Result, BatKind, BatIndex, PlanCount;
+    MTK_DPMAIF_HW_EXEC_DIAG Exec;
+    MTK_DPMAIF_HW_OP Operation;
+} MDM_DATA_DIAG;
+
+typedef struct {
+    MDM_DATA_DIAG StartDiag, StopDiag;
     MTK_DPMAIF_WDM_DMA Dma;
     MTK_DPMAIF_COMMON_BUFFER Pit, Bat[2], Rx[2], Drb[MTK_DPMAIF_HW_TX_QUEUES], Tx;
     MTK_DPMAIF_HW_IO Io;

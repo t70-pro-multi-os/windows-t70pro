@@ -200,6 +200,7 @@ static void TestApplyMaskedPoll(void)
 
 static void TestApplyPlanFailures(void)
 {
+  MTK_DPMAIF_HW_EXEC_DIAG Diag;
   MOCK_HW M;
   MTK_DPMAIF_HW_IO Io;
   MTK_DPMAIF_HW_OP Ops[2];
@@ -214,8 +215,8 @@ static void TestApplyPlanFailures(void)
   Ops[0].Value=7U;
   Ops[1]=Ops[0];
   Ops[1].Offset=0x1001U;
-  CHECK(MtkDpmaifApplyQueueInitPlan(Ops,2U,&Io)==MtkDpmaifHwExecInvalid);
-  CHECK(M.Writes==0U);
+  CHECK(MtkDpmaifApplyQueueInitPlanDiag(Ops,2U,&Io,&Diag)==MtkDpmaifHwExecInvalid);
+  CHECK(M.Writes==0U && Diag.Index==2U && !Diag.LastValueValid);
 
   memset(Ops,0,sizeof(Ops));
   Ops[0].Region=MtkDpmaifHwRegionPdUl;
@@ -226,12 +227,14 @@ static void TestApplyPlanFailures(void)
   CHECK(MtkDpmaifApplyQueueInitPlan(Ops,1U,&Io)==MtkDpmaifHwExecInvalid);
   CHECK(M.Reads==0U && M.PollSteps==0U);
   Ops[0].PollLimit=2U;
-  CHECK(MtkDpmaifApplyQueueInitPlan(Ops,1U,&Io)==MtkDpmaifHwExecTimeout);
+  CHECK(MtkDpmaifApplyQueueInitPlanDiag(Ops,1U,&Io,&Diag)==MtkDpmaifHwExecTimeout);
   CHECK(M.Reads==2U && M.PollSteps==1U);
+  CHECK(Diag.Index==1U && Diag.LastValueValid && Diag.LastValue==(1U<<31));
 
   M.Reads=0U; M.PollSteps=0U; M.CancelPoll=1;
-  CHECK(MtkDpmaifApplyQueueInitPlan(Ops,1U,&Io)==MtkDpmaifHwExecCancelled);
+  CHECK(MtkDpmaifApplyQueueInitPlanDiag(Ops,1U,&Io,&Diag)==MtkDpmaifHwExecCancelled);
   CHECK(M.Reads==1U && M.PollSteps==1U);
+  CHECK(Diag.Index==1U && Diag.LastValueValid && Diag.LastValue==(1U<<31));
 
   memset(Ops,0,sizeof(Ops));
   Ops[0].Region=MtkDpmaifHwRegionAoUl;
@@ -245,7 +248,8 @@ static void TestApplyPlanFailures(void)
   Ops[0].Kind=MtkDpmaifHwUpdate;
   Ops[0].Mask=1U;
   Ops[0].Value=1U;
-  CHECK(MtkDpmaifApplyQueueInitPlan(Ops,1U,&Io)==MtkDpmaifHwExecIoError);
+  CHECK(MtkDpmaifApplyQueueInitPlanDiag(Ops,1U,&Io,&Diag)==MtkDpmaifHwExecIoError);
+  CHECK(Diag.Index==1U && !Diag.LastValueValid);
 }
 
 static void TestRemapSizeClasses(void)

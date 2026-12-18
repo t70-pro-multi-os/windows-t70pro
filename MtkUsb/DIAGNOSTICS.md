@@ -1,0 +1,29 @@
+# MtkUsb lifecycle diagnostics
+
+Read DWORDs from HKLM\\SYSTEM\\CurrentControlSet\\Services\\MtkUsb\\Parameters\\Diag
+(or the MtkUsbConnector service for the standalone Type-C owner).
+Prepare, Release, and Resume fields are per device start and are copied
+to their matching MtkUsbPrev* fields when the next device start rolls
+the journal. Zero stage is unrecorded, not success. Existing Stage,
+D0FailedAt, D0Failed, TcStage and D0ExitFailed remain unchanged.
+
+* MtkUsbPrepareStage and MtkUsbPrepareStatus: resource-list count (1),
+  descriptor (2), URS memory (3), memory count/access/shape (4–7), IRQ
+  (8), connection and resource type (9–12), required apertures (13),
+  Type-C resources/bind (14–15), provider (16), MAC/handoff/PHY mappings
+  (17–19), interrupt creation (20), complete (21). MtkUsbPrepareDetail
+  identifies the descriptor index for 2–12, the resource mask/count for
+  13, or the original TCPC bind NTSTATUS for 15.
+* MtkUsbReleaseStage and MtkUsbReleaseStatus: stop worker (1), release
+  host lease (2), quiesce (3), halt (4), cold path stop (5), complete (6).
+* MtkUsbResumeStage and MtkUsbResumeStatus: absent retained context (1),
+  clock restore (2), session signals (3), session deferred to worker (4),
+  source or clock changed (5), session restart result (6), retained
+  signals (7), requested cold fallback (8), VBUS transition failure (9),
+  VBUS deferred to worker (10), host restore result (11). The retained
+  result is not the final cold fallback result; use Stage and D0Failed
+  to see the final path. Deferred does not mean the port is ready.
+
+Debugger IHVDRIVER messages record stages/status from passive paths.
+No additional USB transfers or register accesses are required. Diagnostic
+registry writes are best effort and retain the existing flush rate limit.

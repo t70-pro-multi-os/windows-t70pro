@@ -4772,22 +4772,57 @@ static void UsbUnmap(USB_CONTROLLER *D) {
     D->HostPeer.Header.InterfaceDereference(D->HostPeer.Header.Context);
   RtlZeroMemory(&D->HostPeer,sizeof(D->HostPeer));
 }
+enum {
+  UsbPrepareResourceCount = 1,
+  UsbPrepareDescriptor,
+  UsbPrepareUrsMemory,
+  UsbPrepareMemoryCount,
+  UsbPrepareRawAccess,
+  UsbPrepareAccess,
+  UsbPrepareMemoryShape,
+  UsbPrepareInterrupt,
+  UsbPrepareUnexpectedConnection,
+  UsbPrepareConnectionShape,
+  UsbPrepareConnectionType,
+  UsbPrepareResourceType,
+  UsbPrepareRequired,
+  UsbPrepareTypecResource,
+  UsbPrepareTypecBind,
+  UsbPreparePeer,
+  UsbPrepareMapMac,
+  UsbPrepareMapHandoff,
+  UsbPrepareMapPhy,
+  UsbPrepareInterruptCreate,
+  UsbPrepareReady
+};
+static NTSTATUS UsbLifecycleResult(USB_CONTROLLER *D,BOOLEAN Prepare,ULONG Step,ULONG Detail,NTSTATUS Status) {
+  if(KeGetCurrentIrql()==PASSIVE_LEVEL) {
+    UsbDiag(Prepare?L"MtkUsbPrepareStage":L"MtkUsbReleaseStage",Step);
+    UsbDiag(Prepare?L"MtkUsbPrepareDetail":L"MtkUsbReleaseDetail",Detail);
+    UsbDiag(Prepare?L"MtkUsbPrepareStatus":L"MtkUsbReleaseStatus",(ULONG)Status);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,NT_SUCCESS(Status)?DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
+        "MtkUsb: %s step %lu status 0x%08lx detail %lu\n",
+        Prepare?"prepare":"release",Step,(ULONG)Status,Detail);
+    if(!NT_SUCCESS(Status)) UsbDiagCommit(D,USB_DIAG_EDGE);
+  }
+  return Status;
+}
 static NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
   USB_CONTROLLER *D=UsbControllerContext(Device);ULONG I,Mem=0,PhyBytes=0;PHYSICAL_ADDRESS A;
   WDF_INTERRUPT_CONFIG InterruptConfig;
   PCM_PARTIAL_RESOURCE_DESCRIPTOR RawInterrupt=NULL,TranslatedInterrupt=NULL;
   NTSTATUS Status=STATUS_INSUFFICIENT_RESOURCES;
   ULONGLONG Connections[USB_TC_TARGETS]={0};
-  ULONG I2cCount=0,GpioCount=0,UrsMemory=0;
+  ULONG I2cCount=0,GpioCount=0,UrsMemory=0,Step=UsbPrepareMapMac;
   UsbStage(D,UsbStagePrepare,0);
   BOOLEAN TcEnabled;
-  if(D->Prepared || WdfCmResourceListGetCount(Raw)!=WdfCmResourceListGetCount(Translated)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  if(D->Prepared || WdfCmResourceListGetCount(Raw)!=WdfCmResourceListGetCount(Translated)) return UsbLifecycleResult(D,TRUE,UsbPrepareResourceCount,0,STATUS_DEVICE_CONFIGURATION_ERROR);
   for(I=0;I<WdfCmResourceListGetCount(Translated);I++) {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR R=WdfCmResourceListGetDescriptor(Raw,I),T=WdfCmResourceListGetDescriptor(Translated,I);
-    if(!R || !T || R->Type!=T->Type) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if(!R || !T || R->Type!=T->Type) return UsbLifecycleResult(D,TRUE,UsbPrepareDescriptor,I,STATUS_DEVICE_CONFIGURATION_ERROR);
     if(T->Type==CmResourceTypeMemory) {
       if(D->UrsHost) {
-        if(!UsbUrsMemory(R,T,&UrsMemory,&PhyBytes)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if(!UsbUrsMemory(R,T,&UrsMemory,&PhyBytes)) return UsbLifecycleResult(D,TRUE,UsbPrepareUrsMemory,I,STATUS_DEVICE_CONFIGURATION_ERROR);
         continue;
       }
       static const ULONGLONG Addresses[]={USB_BASE,USB_HANDOFF,MTK_MUSB_PLATFORM_PHY_BASE};
@@ -4795,32 +4830,32 @@ static NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Transl
       const USHORT AccessMask=CM_RESOURCE_MEMORY_READ_ONLY|CM_RESOURCE_MEMORY_WRITE_ONLY;
       ULONGLONG Address;ULONG Bytes;
       USHORT Access=T->Flags&AccessMask;
-      if(Mem>=ARRAYSIZE(Addresses)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+      if(Mem>=ARRAYSIZE(Addresses)) return UsbLifecycleResult(D,TRUE,UsbPrepareMemoryCount,I,STATUS_DEVICE_CONFIGURATION_ERROR);
       Address=Addresses[Mem];Bytes=Lengths[Mem];
       if(Mem==2 && Access==CM_RESOURCE_MEMORY_READ_WRITE) {
         /* Only the DT PHY child aperture has OS write ownership. */
-        if((R->Flags&AccessMask)!=CM_RESOURCE_MEMORY_READ_WRITE) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if((R->Flags&AccessMask)!=CM_RESOURCE_MEMORY_READ_WRITE) return UsbLifecycleResult(D,TRUE,UsbPrepareRawAccess,I,STATUS_DEVICE_CONFIGURATION_ERROR);
         Bytes=MTK_MUSB_PLATFORM_PHY_REG_BYTES;
       } else if(Access!=(Mem?CM_RESOURCE_MEMORY_READ_ONLY:CM_RESOURCE_MEMORY_READ_WRITE)) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return UsbLifecycleResult(D,TRUE,UsbPrepareAccess,I,STATUS_DEVICE_CONFIGURATION_ERROR);
       }
       if((ULONGLONG)R->u.Memory.Start.QuadPart!=Address || (ULONGLONG)T->u.Memory.Start.QuadPart!=Address ||
-          R->u.Memory.Length!=Bytes || T->u.Memory.Length!=Bytes) return STATUS_DEVICE_CONFIGURATION_ERROR;
+          R->u.Memory.Length!=Bytes || T->u.Memory.Length!=Bytes) return UsbLifecycleResult(D,TRUE,UsbPrepareMemoryShape,I,STATUS_DEVICE_CONFIGURATION_ERROR);
       if(Mem==2) PhyBytes=Bytes;
       Mem++;
     } else if(T->Type==CmResourceTypeInterrupt) {
       if(TranslatedInterrupt || (T->Flags&(CM_RESOURCE_INTERRUPT_MESSAGE|CM_RESOURCE_INTERRUPT_LATCHED)) ||
           (D->UrsHost && (R->Flags&(CM_RESOURCE_INTERRUPT_MESSAGE|CM_RESOURCE_INTERRUPT_LATCHED))) ||
-          R->u.Interrupt.Vector!=USB_GSIV) return STATUS_DEVICE_CONFIGURATION_ERROR;
+          R->u.Interrupt.Vector!=USB_GSIV) return UsbLifecycleResult(D,TRUE,UsbPrepareInterrupt,I,STATUS_DEVICE_CONFIGURATION_ERROR);
       RawInterrupt=R;
       TranslatedInterrupt=T;
     } else if(T->Type==CmResourceTypeConnection) {
-      if(D->UrsHost) return STATUS_DEVICE_CONFIGURATION_ERROR;
+      if(D->UrsHost) return UsbLifecycleResult(D,TRUE,UsbPrepareUnexpectedConnection,I,STATUS_DEVICE_CONFIGURATION_ERROR);
       ULONGLONG Id=((ULONGLONG)T->u.Connection.IdHighPart<<32)|T->u.Connection.IdLowPart;
       if(R->u.Connection.Class!=T->u.Connection.Class || R->u.Connection.Type!=T->u.Connection.Type ||
           R->u.Connection.IdLowPart!=T->u.Connection.IdLowPart || R->u.Connection.IdHighPart!=T->u.Connection.IdHighPart ||
           !Id)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return UsbLifecycleResult(D,TRUE,UsbPrepareConnectionShape,I,STATUS_DEVICE_CONFIGURATION_ERROR);
       // The TCPC, then the charger; the charge-enable pin, then the OTG pin.
       if(T->u.Connection.Class==CM_RESOURCE_CONNECTION_CLASS_SERIAL &&
           T->u.Connection.Type==CM_RESOURCE_CONNECTION_TYPE_SERIAL_I2C && I2cCount<2)
@@ -4828,36 +4863,41 @@ static NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Transl
       else if(T->u.Connection.Class==CM_RESOURCE_CONNECTION_CLASS_GPIO &&
           T->u.Connection.Type==CM_RESOURCE_CONNECTION_TYPE_GPIO_IO && GpioCount<2)
         Connections[USB_TC_PIN48+GpioCount++]=Id;
-      else return STATUS_DEVICE_CONFIGURATION_ERROR;
+      else return UsbLifecycleResult(D,TRUE,UsbPrepareConnectionType,I,STATUS_DEVICE_CONFIGURATION_ERROR);
     } else if(T->Type!=CmResourceTypeDevicePrivate)
-      return STATUS_DEVICE_CONFIGURATION_ERROR;
+      return UsbLifecycleResult(D,TRUE,UsbPrepareResourceType,I,STATUS_DEVICE_CONFIGURATION_ERROR);
   }
   const ULONG UrsRequired=UsbUrsMac|UsbUrsPhy;
   if(!TranslatedInterrupt || (D->UrsHost?(UrsMemory&UrsRequired)!=UrsRequired:Mem<2))
-    return STATUS_DEVICE_CONFIGURATION_ERROR;
+    return UsbLifecycleResult(D,TRUE,UsbPrepareRequired,D->UrsHost?UrsMemory:Mem,STATUS_DEVICE_CONFIGURATION_ERROR);
   // A lone TCPC uses the BAT0 interface from the Type-C worker only.
   // Firmware with the complete older resource set still owns its own pins.
   TcEnabled=(BOOLEAN)(I2cCount==2 && GpioCount==2);
-  if(!TcEnabled && (I2cCount>1 || GpioCount)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  if(!TcEnabled && (I2cCount>1 || GpioCount)) return UsbLifecycleResult(D,TRUE,UsbPrepareTypecResource,(I2cCount<<8)|GpioCount,STATUS_DEVICE_CONFIGURATION_ERROR);
   if(I2cCount==1) TcEnabled=TRUE;
-  if(TcEnabled && UsbTcBind(D,(BOOLEAN)(I2cCount==1))!=STATUS_SUCCESS)
-    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  if(TcEnabled) {
+    NTSTATUS TcStatus=UsbTcBind(D,(BOOLEAN)(I2cCount==1));
+    if(TcStatus!=STATUS_SUCCESS)
+      return UsbLifecycleResult(D,TRUE,UsbPrepareTypecBind,(ULONG)TcStatus,STATUS_DEVICE_CONFIGURATION_ERROR);
+  }
   if(D->UrsHost) {
     Status=UsbHostQueryPeer(D);
-    if(!NT_SUCCESS(Status)) return Status;
+    if(!NT_SUCCESS(Status)) return UsbLifecycleResult(D,TRUE,UsbPreparePeer,0,Status);
     Status=STATUS_INSUFFICIENT_RESOURCES;
   }
   A.QuadPart=USB_BASE;D->Registers=MmMapIoSpaceEx(A,USB_BYTES,PAGE_READWRITE|PAGE_NOCACHE);
   if(!D->Registers) {
-    if(!D->UrsHost) return STATUS_INSUFFICIENT_RESOURCES;
+    if(!D->UrsHost) return UsbLifecycleResult(D,TRUE,Step,0,STATUS_INSUFFICIENT_RESOURCES);
     goto Failed;
   }
   if(!D->UrsHost) {
+    Step=UsbPrepareMapHandoff;
     A.QuadPart=USB_HANDOFF;
     D->Handoff=MmMapIoSpaceEx(A,USB_HANDOFF_BYTES,PAGE_READONLY|PAGE_NOCACHE);
     if(!D->Handoff) goto Failed;
   }
   if(PhyBytes) {
+    Step=UsbPrepareMapPhy;
     A.QuadPart=MTK_MUSB_PLATFORM_PHY_BASE;
     D->PhyBytes=PhyBytes;
     D->Phy=MmMapIoSpaceEx(A,PhyBytes,PAGE_NOCACHE|
@@ -4868,6 +4908,7 @@ static NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Transl
   InterruptConfig.InterruptRaw=RawInterrupt;
   InterruptConfig.InterruptTranslated=TranslatedInterrupt;
   InterruptConfig.EvtInterruptDisable=UsbPortInterruptDisable;
+  Step=UsbPrepareInterruptCreate;
   Status=WdfInterruptCreate(Device,&InterruptConfig,WDF_NO_OBJECT_ATTRIBUTES,&D->Interrupt);
   if(!NT_SUCCESS(Status)) goto Failed;
   if(TcEnabled) RtlCopyMemory(D->TcConnections,Connections,sizeof(Connections));
@@ -4877,10 +4918,11 @@ static NTSTATUS UsbPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Transl
     D->Tc.Supply=&D->Charger.Supply;
   }
   D->TcEnabled=TcEnabled;
-  D->Prepared=TRUE;return STATUS_SUCCESS;
+  D->Prepared=TRUE;
+  return UsbLifecycleResult(D,TRUE,UsbPrepareReady,(I2cCount<<8)|GpioCount,STATUS_SUCCESS);
 Failed:
   UsbUnmap(D);
-  return Status;
+  return UsbLifecycleResult(D,TRUE,Step,0,Status);
 }
 static NTSTATUS UsbD0Failed(USB_CONTROLLER *D,NTSTATUS Status) {
   ULONG At=D->StageValue;
@@ -4971,6 +5013,9 @@ static void UsbStage(USB_CONTROLLER *D,USB_STAGE Stage,ULONG Detail) {
   if(Value==D->StageValue) return;
   D->StageValue=Value;
   UsbDiag(L"Stage",Value);
+  if(KeGetCurrentIrql()==PASSIVE_LEVEL)
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,DPFLTR_INFO_LEVEL,
+        "MtkUsb: state %lu detail 0x%06lx\n",(ULONG)Stage,Detail&0xffffffU);
   UsbDiagCommit(D,(Stage==UsbStageVbusWait||Stage==UsbStageSessionRestart||
                    Stage==UsbStageRouteHalt)?USB_DIAG_MARK:USB_DIAG_EDGE);
 }
@@ -4978,6 +5023,14 @@ static void UsbStage(USB_CONTROLLER *D,USB_STAGE Stage,ULONG Detail) {
  * stage before that to OlderStage/OlderTcStage); this start's begin at 0. */
 static const PCWSTR UsbDiagRecords[][2]={
   {L"Stage",L"PrevStage"},{L"TcStage",L"PrevTcStage"},
+  {L"MtkUsbPrepareStage",L"MtkUsbPrevPrepareStage"},
+  {L"MtkUsbPrepareDetail",L"MtkUsbPrevPrepareDetail"},
+  {L"MtkUsbPrepareStatus",L"MtkUsbPrevPrepareStatus"},
+  {L"MtkUsbReleaseStage",L"MtkUsbPrevReleaseStage"},
+  {L"MtkUsbReleaseDetail",L"MtkUsbPrevReleaseDetail"},
+  {L"MtkUsbReleaseStatus",L"MtkUsbPrevReleaseStatus"},
+  {L"MtkUsbResumeStage",L"MtkUsbPrevResumeStage"},
+  {L"MtkUsbResumeStatus",L"MtkUsbPrevResumeStatus"},
   {L"D0Failures",L"PrevD0Failures"},{L"D0Failed",L"PrevD0Failed"},{L"D0FailedAt",L"PrevD0FailedAt"},
   {L"UcxFailed",L"PrevUcxFailed"},{L"VbusWaits",L"PrevVbusWaits"},{L"VbusWait",L"PrevVbusWait"},
   {L"VbusLost",L"PrevVbusLost"},{L"VbusLostAt",L"PrevVbusLostAt"},
@@ -5748,6 +5801,21 @@ static void UsbPollVbus(USB_CONTROLLER *D) {
   UsbFinishVbusWait(D);
 }
 
+enum {
+  UsbResumeNoContext=1,UsbResumeClockFailed,UsbResumeSessionSignals,
+  UsbResumeSessionDeferred,UsbResumeSourceOrClock,UsbResumeSessionResult,
+  UsbResumeRetainedSignals,UsbResumeColdRequested,UsbResumeWaitVbusFailed,
+  UsbResumeWaitingForVbus,UsbResumeRestoreResult
+};
+static NTSTATUS UsbResumeResult(ULONG Step,NTSTATUS Status) {
+  if(KeGetCurrentIrql()==PASSIVE_LEVEL) {
+    UsbDiag(L"MtkUsbResumeStage",Step);
+    UsbDiag(L"MtkUsbResumeStatus",(ULONG)Status);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,NT_SUCCESS(Status)?DPFLTR_INFO_LEVEL:DPFLTR_ERROR_LEVEL,
+        "MtkUsb: retained resume step %lu status 0x%08lx\n",Step,(ULONG)Status);
+  }
+  return Status;
+}
 static NTSTATUS UsbResumeD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Previous) {
   ULONG Clock=Previous==D->ResumeState?D->ResumeClock:0;
   NTSTATUS Status;
@@ -5759,19 +5827,20 @@ static NTSTATUS UsbResumeD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Previous) {
   UsbStage(D,UsbStageResume,Previous);
   D->ColdResumeRequested=FALSE;
   if(!Clock || !D->Core.Initialized || D->Core.State!=MUSB_HOST_STATE_HALTED)
-    return STATUS_NOT_SUPPORTED;
-  if(!UsbRestoreResumeClock(D,Clock)) return STATUS_DEVICE_NOT_READY;
+    return UsbResumeResult(UsbResumeNoContext,STATUS_NOT_SUPPORTED);
+  if(!UsbRestoreResumeClock(D,Clock)) return UsbResumeResult(UsbResumeClockFailed,STATUS_DEVICE_NOT_READY);
   if(D->SessionRestart) {
-    if(!UsbRetainedSignalsReady(D)) return STATUS_DEVICE_NOT_READY;
+    if(!UsbRetainedSignalsReady(D)) return UsbResumeResult(UsbResumeSessionSignals,STATUS_DEVICE_NOT_READY);
     D->SessionDeadline=0;
-    return STATUS_SUCCESS; // Let the worker finish polling with the root hub online.
+    // Let the worker finish polling with the root hub online.
+    return UsbResumeResult(UsbResumeSessionDeferred,STATUS_SUCCESS);
   }
   SessionLost=D->RouteProbe && UsbRetainedSessionLost(D,&Devctl);
   if(SessionLost && UsbSessionVbusReady(Devctl)) {
     if(UsbReadPortSource(D,FALSE,&Cc,NULL)!=UsbSourceReady || UsbClockIdentity(D)!=Clock)
-      return STATUS_DEVICE_NOT_READY;
+      return UsbResumeResult(UsbResumeSourceOrClock,STATUS_DEVICE_NOT_READY);
     Status=UsbResumeLostSession(D,Cc);
-    if(Status!=STATUS_RETRY) return Status;
+    if(Status!=STATUS_RETRY) return UsbResumeResult(UsbResumeSessionResult,Status);
   }
   if(!SessionLost&&!UsbRetainedSignalsReady(D)) {
     Devctl=READ_REGISTER_UCHAR(D->Registers+USB_DEVCTL_REGISTER);
@@ -5783,7 +5852,8 @@ static NTSTATUS UsbResumeD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Previous) {
         MtkMusbPlatformCheckQuiescent(&Platform,0U)==MtkMusbPlatformSuccess) {
       D->ColdResumeRequested=TRUE;
     }
-    return STATUS_DEVICE_NOT_READY;
+    return UsbResumeResult(D->ColdResumeRequested?UsbResumeColdRequested:UsbResumeRetainedSignals,
+                           STATUS_DEVICE_NOT_READY);
   }
   {
     ULONG PreviousPath=D->PowerPath;
@@ -5795,11 +5865,11 @@ static NTSTATUS UsbResumeD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Previous) {
     if(SessionLost || !UsbHostDevctlReady(D) || Source==UsbSourceAbsent || CcChanged ||
         (Source==UsbSourceUnknown && (D->WaitingForVbus || D->Core.PortPowerLost))) {
       if((!SessionLost && !UsbRetainedSignalsReady(D)) || UsbMarkVbusLost(D,7)!=MusbOk)
-        return STATUS_DEVICE_NOT_READY;
+        return UsbResumeResult(UsbResumeWaitVbusFailed,STATUS_DEVICE_NOT_READY);
       // Keep the root hub available while the already-owned A-device waits
       // for its board-supplied VBUS. The worker is responsible for restoration.
       UsbWaitForVbus(D,UsbVbusWaitResume);
-      return STATUS_SUCCESS;
+      return UsbResumeResult(UsbResumeWaitingForVbus,STATUS_SUCCESS);
     }
   }
   Status=UsbRestoreHostD0(D,D->ResumePowerMode,&D->ResumeTuning);
@@ -5807,7 +5877,7 @@ static NTSTATUS UsbResumeD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Previous) {
     if(Source==UsbSourceReady) D->TypecCc=Cc;
     UsbFinishVbusWait(D);
   }
-  return Status;
+  return UsbResumeResult(UsbResumeRestoreResult,Status);
 }
 static NTSTATUS UsbHostAcquire(USB_CONTROLLER *D) {
   MTK_USB_ROLE_HOST_LEASE Lease={0};
@@ -6076,20 +6146,27 @@ static NTSTATUS UsbD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   UsbStage(D,UsbStageD0Off,(NT_SUCCESS(S)?0U:0x8000U)|(D->WaitingForVbus?0x100U:0U)|((ULONG)Target&0xffU));
   return S;
 }
+enum {
+  UsbReleaseStopWorker=1,UsbReleaseHostLease,UsbReleaseQuiesce,
+  UsbReleaseHalt,UsbReleaseCold,UsbReleaseDone
+};
 static NTSTATUS UsbRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
   USB_CONTROLLER *D=UsbControllerContext(Device);NTSTATUS S;UNREFERENCED_PARAMETER(Resources);
-  S=UsbStopBeforePowerDown(D);if(S!=STATUS_SUCCESS)return S;
+  S=UsbStopBeforePowerDown(D);
+  if(S!=STATUS_SUCCESS) return UsbLifecycleResult(D,FALSE,UsbReleaseStopWorker,0,S);
   if(D->UrsHost && D->HostLease.Token) {
     S=UsbHostLeaveD0(D);
-    if(D->HostLease.Token) return S;
+    if(D->HostLease.Token) return UsbLifecycleResult(D,FALSE,UsbReleaseHostLease,0,S);
   }
-  S=UsbQuiesce(D,FALSE,NULL);if(S!=STATUS_SUCCESS)return S;
+  S=UsbQuiesce(D,FALSE,NULL);
+  if(S!=STATUS_SUCCESS) return UsbLifecycleResult(D,FALSE,UsbReleaseQuiesce,0,S);
   UsbTcPowerDown(D);
   if(D->ColdStartPending||D->ColdStartOwned||D->ColdPhyBound) {
     if(D->Core.Initialized&&D->Core.State==MUSB_HOST_STATE_OPERATIONAL&&
         MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk)
-      return STATUS_IO_DEVICE_ERROR;
-    S=UsbStopColdResume(D);if(!NT_SUCCESS(S))return S;
+      return UsbLifecycleResult(D,FALSE,UsbReleaseHalt,0,STATUS_IO_DEVICE_ERROR);
+    S=UsbStopColdResume(D);
+    if(!NT_SUCCESS(S)) return UsbLifecycleResult(D,FALSE,UsbReleaseCold,0,S);
   }
   WdfSpinLockAcquire(D->EndpointLock);D->Online=0;WdfSpinLockRelease(D->EndpointLock);
   UsbUnmap(D);
@@ -6097,8 +6174,9 @@ static NTSTATUS UsbRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
   D->ResumeTuningValid=FALSE;
   D->SeenD0=FALSE;D->TypecProbe=FALSE;D->RouteProbe=FALSE;D->TypecCc=0;
   RtlZeroMemory(&D->Core,sizeof(D->Core));
+  S=UsbLifecycleResult(D,FALSE,UsbReleaseDone,0,STATUS_SUCCESS);
   UsbStage(D,UsbStageReleased,0);
-  return STATUS_SUCCESS;
+  return S;
 }
 static void UsbCleanup(WDFOBJECT Object) {
   USB_CONTROLLER *D=UsbControllerContext(Object);

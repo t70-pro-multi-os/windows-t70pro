@@ -1446,3 +1446,23 @@ register, APLL rate bounds, read failures), `AfeBringupTest`, `AwStartTest`
 `AudioHardwareTest` (real amplifier/platform/diagnostic code on fake OS edges),
 `AudioAttemptTest` (the attempt markers' retry budget on a registry model),
 plus the updated `WaveCyclicBoardTest` and `AudioDriverTest`.
+
+### Detailed startup tracing
+
+Under the IHV audio debugger category, attempt owners 0 (speaker) and 1
+(microphone) report stages, guard decisions, retries and registry
+write/delete/flush outcomes. A leftover marker is not proof of a reset.
+MtkAudioStartOriginalStatus and MtkAudioStartCleanupStatus record the last
+failed startup that reached cleanup. They do not replace the original
+MtkStartStage/MtkStartStatus record and can remain after a later success.
+They are best-effort registry diagnostics, with no writes in the audio
+service or interrupt path and no sample or payload collection.
+
+The same debugger category traces PortCls power changes: headphone stop,
+IRQ seal (location = tried IRQ gate; value = fell back to direct gate),
+and D0 skipped, platform failure, AFE failure, or AFE ready. For a D0
+skip, location bits 0 through 3 identify the missing started, powered,
+lease and mapping prerequisites. AFE ready does not certify that the
+amplifier has been restored: that still happens on the next stream RUN.
+The power callback does not write the registry; existing stream-time
+resume failure recording is unchanged.

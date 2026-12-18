@@ -89,6 +89,15 @@ void MtkAudioAmplifiersClose(MTK_AUDIO_AMPLIFIERS *);
  * Location/Value and MtkStartTime (system clock, seconds since 1970) under
  * the device's "Device Parameters" key, flushed. */
 void MtkAudioRecordStart(PDEVICE_OBJECT Pdo,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
+/* Failed-start cleanup results, separate from the original stage record. */
+void MtkAudioRecordStartCleanup(PDEVICE_OBJECT Pdo,NTSTATUS Original,NTSTATUS Cleanup);
+/* Debugger only: no registry I/O on a PortCls power callback. */
+enum {
+    MtkAudioPowerTraceHeadphoneOff, MtkAudioPowerTraceSeal,
+    MtkAudioPowerTraceResumeSkipped, MtkAudioPowerTraceResumePlatform,
+    MtkAudioPowerTraceResumeAfe, MtkAudioPowerTraceResumeReady
+};
+void MtkAudioTracePower(ULONG Previous,ULONG Next,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
 /* REG_BINARY MtkRenderDiag (AudioRenderDiag.h) under Device Parameters;
  * PASSIVE only, best effort, flushed. */
 void MtkAudioRecordRender(PDEVICE_OBJECT Pdo,const void *Record,ULONG Bytes);

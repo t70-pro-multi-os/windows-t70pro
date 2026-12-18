@@ -112,6 +112,7 @@ NTSTATUS ZwReadFile(HANDLE H,HANDLE E,void *A,void *Ctx,IO_STATUS_BLOCK *I,void 
 }
 static unsigned KeysOpened,KeyFail,Sets;static ULONG SetValues[4];static int NamesOk=1;
 static unsigned MarkerPresent,MarkerBadType,Flushes;static ULONG Marker;
+static unsigned CleanupSets;static ULONG CleanupValues[2];
 static unsigned RenderSets;static uint8_t RenderValue[sizeof(MTK_RENDER_DIAG_RECORD)];static NTSTATUS RenderSetStatus;
 NTSTATUS ZwClose(HANDLE H){C(H);Closed++;return 0;}
 int AwPairProfileView(const void *Acf,size_t Bytes,uint64_t Base,uint16_t A0,uint16_t A1,uint16_t Profile,MTK_AW_PAIR_PROFILE_VIEW *V){
@@ -135,6 +136,9 @@ NTSTATUS ZwSetValueKey(HANDLE K,UNICODE_STRING *N,ULONG Title,ULONG Type,void *D
     memcpy(RenderValue,Data,Size);RenderSets++;return 0;
   }
   C(Type==REG_DWORD&&Size==4);
+  if(NameIs(N,"MtkAudioStartOriginalStatus")||NameIs(N,"MtkAudioStartCleanupStatus")){
+    memcpy(&CleanupValues[NameIs(N,"MtkAudioStartCleanupStatus")],Data,4);CleanupSets++;return 0;
+  }
   if(NameIs(N,"MtkStartTime")){C(Sets==4);memcpy(&TimeValue,Data,4);TimeSets++;return 0;}
   if(NameIs(N,"MtkStartAttempt")){memcpy(&Marker,Data,4);MarkerPresent=1;return 0;}
   C(Sets<4);NamesOk&=NameIs(N,Names[Sets]);memcpy(&SetValues[Sets],Data,4);Sets++;return 0;
@@ -418,6 +422,11 @@ int main(void){
   Sets=0;Now=1;MtkAudioRecordStart(&Pdo,0,0,0,0);C(Sets==4&&TimeSets==2&&!TimeValue&&Flushes==2); /* clock before 1970 */
   Sets=0;KeyFail=1;MtkAudioRecordStart(&Pdo,0,0,0,0);C(!Sets);KeyFail=0;
   Irql=2;MtkAudioRecordStart(&Pdo,0,0,0,0);C(!Sets);Irql=0;MtkAudioRecordStart(NULL,0,0,0,0);C(!Sets&&TimeSets==2&&Flushes==2);
+  MtkAudioRecordStartCleanup(&Pdo,STATUS_IO_TIMEOUT,STATUS_DEVICE_NOT_READY);
+  C(CleanupSets==2&&CleanupValues[0]==(ULONG)STATUS_IO_TIMEOUT&&CleanupValues[1]==(ULONG)STATUS_DEVICE_NOT_READY&&
+    !Sets&&TimeSets==2&&Flushes==3&&Handles==Closed);
+  Irql=2;MtkAudioRecordStartCleanup(&Pdo,STATUS_IO_TIMEOUT,STATUS_DEVICE_NOT_READY);Irql=0;
+  C(CleanupSets==2&&Flushes==3);
   /* Render record: one REG_BINARY under Device Parameters, flushed, key
    * closed; nothing at DISPATCH, without a PDO or record, or without the key. */
   { MTK_RENDER_DIAG_RECORD D;memset(&D,0,sizeof D);D.Magic=MTK_RENDER_DIAG_MAGIC;D.Size=sizeof D;D.Sequence=9;

@@ -233,6 +233,7 @@ static VOID BtifMark(WDFDEVICE Device, ULONG Stage)
 {
     BTIF_OWNER *Owner = BtifContext(Device);
     Owner->Stage = Stage;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "MtkBtif: advancing to start stage %lu\n", Stage);
     if (Owner->Attempt) {
         BtifAttemptStage(WdfDeviceWdmGetPhysicalDevice(Device), Stage);
     }
@@ -828,6 +829,9 @@ static NTSTATUS BtifEndLease(BTIF_OWNER *Owner, BOOLEAN TryStop)
         (void)BtifHaltDmaLocked(Owner, Token);
     }
     NTSTATUS Release = ExactStatus(Conn->Release(Conn->Header.Context, Token, Status == STATUS_SUCCESS));
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, Status || Release ? DPFLTR_ERROR_LEVEL : DPFLTR_INFO_LEVEL,
+               "MtkBtif: WCN0 lease end try-stop %u stop-status 0x%08lx release-status 0x%08lx\n",
+               (unsigned)TryStop, (ULONG)Status, (ULONG)Release);
     if (Status == STATUS_SUCCESS) {
         Status = Release;
     }
@@ -901,6 +905,7 @@ NTSTATUS BtifD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     ULONGLONG Token = 0, Session = 0;
     BOOLEAN Fresh = FALSE;
     ULONG Detail = 0;
+    NTSTATUS Cleanup = STATUS_PENDING;
     // Every power-up is a start attempt. It ends in
     // BtifD0EntryPostInterruptsEnabled, or here or in D0Exit if KMDF does not
     // get that far.
@@ -933,7 +938,7 @@ NTSTATUS BtifD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
             }
             if (Status != STATUS_SUCCESS) {
                 // Only attempt the transactional restore if Start took ownership.
-                BtifEndLease(Owner, Owner->Fifo.Owned != 0);
+                Cleanup = BtifEndLease(Owner, Owner->Fifo.Owned != 0);
             }
         } else if (Status == STATUS_SUCCESS) {
             Status = STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1004,7 +1009,7 @@ NTSTATUS BtifD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
             Owner->RadioReady = FALSE;
             Owner->ModeSession = 0;
             Owner->Faulted = TRUE;
-            (void)BtifEndLease(Owner, FALSE);
+            Cleanup = BtifEndLease(Owner, FALSE);
         }
         WdfWaitLockRelease(Owner->Lock);
     }
@@ -1014,6 +1019,15 @@ NTSTATUS BtifD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
         Owner->StartDetail = Fresh ? 1U : 0U;
         BtifMark(Device, MtkBtifStageConnect);
     } else {
+        HANDLE Key;
+        if (NT_SUCCESS(BtifRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
+            UNICODE_STRING Name;
+            RtlInitUnicodeString(&Name, L"MtkBtifStartCleanupStatus");
+            (void)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Cleanup, sizeof(Cleanup));
+            ZwClose(Key);
+        }
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkBtif: D0 start status 0x%08lx cleanup 0x%08lx\n", (ULONG)Status, (ULONG)Cleanup);
         BtifAttemptClose(Device, Status, Detail, FALSE);
     }
     return Status;
@@ -1056,6 +1070,8 @@ NTSTATUS BtifD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     BtifClearPausedRx(Owner);
     NTSTATUS Status = BtifEndLease(Owner, TRUE);
     WdfWaitLockRelease(Owner->Lock);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, Status ? DPFLTR_ERROR_LEVEL : DPFLTR_INFO_LEVEL,
+               "MtkBtif: D0 exit target %lu status 0x%08lx\n", (ULONG)TargetState, (ULONG)Status);
     // The closed epoch prevents rearming. Wait outside the lock used by the timer.
     (void)WdfTimerStop(Owner->RetryTimer, TRUE);
     BtifFailQueuedRequests(Owner, STATUS_DEVICE_NOT_CONNECTED);

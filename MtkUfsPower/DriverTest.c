@@ -167,7 +167,13 @@ static BOOLEAN TestRtlEqualUnicodeString(PCUNICODE_STRING,PCUNICODE_STRING,BOOLE
 #define ExGetPrmInterface TestExGetPrmInterface
 #define RtlEqualUnicodeString TestRtlEqualUnicodeString
 
+static ULONG MockLifecycleDebug(ULONG Component,ULONG Level,PCSTR Format,...) {
+    (void)Component; (void)Level; (void)Format;
+    return 0;
+}
+#define DbgPrintEx MockLifecycleDebug
 #include "Driver.c"
+#undef DbgPrintEx
 #include "PrmClient.c"
 
 static ULONG FailureLine,Checks,MiniCallCount,MiniPrepareCount,MiniStopCount,MiniRestartCount,MiniNopCount,MiniLiveResumeCount;

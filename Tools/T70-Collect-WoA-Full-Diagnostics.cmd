@@ -1,0 +1,251 @@
+@echo off
+setlocal DisableDelayedExpansion
+set "T70_COLLECT_SELF=%~f0"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $src=[IO.File]::ReadAllText($env:T70_COLLECT_SELF); $parts=$src -split '(?m)^:T70_PS_PAYLOAD\r?$',2; if($parts.Count -ne 2){throw 'Collector payload missing'}; & ([scriptblock]::Create($parts[1]))"
+set "T70_RC=%ERRORLEVEL%"
+if not "%T70_RC%"=="0" echo Collection failed. No system settings were changed.
+pause
+exit /b %T70_RC%
+:T70_PS_PAYLOAD
+$ErrorActionPreference = 'Stop'
+$ids = @('HANA6789','HANA678A','HANA678B','HANA678C','HANA678E','HANA678F','HANA6790','HANA6792','HANA6794','HANA6795','HANA6796','HANA6797','HANA6798','HANA6799','HANA679A','HANA679C','HANA67A0','HANA67A9','HANA67AA','HANA67AB','HANA67AC','HANA67AD','HANA67AE','HANA67AF','HANA67B0','HANA67B1','HANA67B2','HANA67B8','HANA67C0','HANA67C9','HANA67D0','HANA8313','PNP0C0A')
+$names = @('MtkConn','MtkWlan','MtkBtif','MtkMdm','MtkBattery','MtkSpm','MtkSd','MtkUsb','MtkUsbConnector','MtkAudio')
+$idRe = '^ACPI\\(?:' + ($ids -join '|') + ')\\'
+$prop = @('ProblemCode','ProblemStatus','DriverInfPath','DriverVersion','DriverDate','Service','DevNodeStatus','Parent')
+$regName = '^Mtk[A-Za-z0-9_]*(?:Diag|Stage|Status|Result|Detail|Attempt|AttemptVersion|Count|Owner|Lease|Busy|Unlock|Location|Sample|Reason|Flags|Step|Sequence|State|LastValue|Completed|Request|Argument|Substep|Guard)[A-Za-z0-9_]*$'
+$report = New-Object 'System.Collections.Generic.List[string]'
+function Line([string]$s) { $report.Add($s) }
+function Value($v) {
+    if ($null -eq $v) { return '<unavailable>' }
+    if ($v -is [datetime]) { return $v.ToUniversalTime().ToString('o') }
+    if ($v -is [int] -or $v -is [uint32]) { return ('{0} (0x{0:X8})' -f $v) }
+    if ($v -is [string]) { return ($v -replace '[\r\n]',' ') }
+    if ($v -is [string[]]) { return ($v -join ', ') }
+    if ($v -is [long] -or $v -is [uint64]) { return ('{0} (0x{0:X16})' -f $v) }
+    return '<non-scalar omitted>'
+}
+function Note($err) { Line ('  Not available: ' + $err.Exception.Message) }
+Line 'T70 Pro Windows full device diagnostic v3'
+Line ('CollectedUtc: ' + [datetime]::UtcNow.ToString('o'))
+$boot = $null
+try {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $boot = [datetime]$os.LastBootUpTime
+    Line ('OS: ' + $os.Caption + ' ' + $os.Version + ' ' + $os.OSArchitecture)
+    Line ('BootUtc: ' + $boot.ToUniversalTime().ToString('o'))
+} catch { Note $_ }
+Line ''
+Line '=== All present Windows devices ==='
+$all = @()
+try {
+    $all = @(Get-PnpDevice -PresentOnly)
+    Line ('Present node count: ' + $all.Count)
+    foreach ($dev in ($all | Sort-Object Class,FriendlyName)) {
+        # Report hardware class and binding identifiers, not arbitrary peripheral serial suffixes.
+        $parts = $dev.InstanceId -split '\\',3
+        $key = ($parts | Select-Object -First 2) -join '\'
+        $label = if ($dev.InstanceId -match $idRe) { $dev.FriendlyName } else { $key }
+        $code = $dev.ConfigManagerErrorCode
+        Line ('  ' + $dev.Status + ' | ' + $dev.Class + ' | ' + $key + ' | ' + $label + ' | Code=' + (Value $code))
+        if ($dev.Status -ne 'OK' -and $dev.InstanceId -notmatch $idRe) {
+            foreach ($p in @('ProblemCode','ProblemStatus','DriverInfPath','DriverVersion','Service')) {
+                try {
+                    $entry = Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName ('DEVPKEY_Device_' + $p)
+                    Line ('    ' + $p + ': ' + (Value $entry.Data))
+                } catch {}
+            }
+        }
+    }
+} catch { Note $_ }
+Line ''
+Line '=== T70 ACPI nodes and selected drivers ==='
+try {
+    $nodes = @($all | Where-Object { $_.InstanceId -match $idRe })
+    foreach ($id in $ids) {
+        if (-not ($nodes | Where-Object { $_.InstanceId -match ('^ACPI\\' + $id + '\\') })) {
+            Line ('Not enumerated: ' + $id)
+        }
+    }
+    foreach ($n in $nodes) {
+        Line ('Device: ' + $n.InstanceId + ' | ' + $n.FriendlyName + ' | ' + $n.Status)
+        foreach ($p in $prop) {
+            try {
+                $val = Get-PnpDeviceProperty -InstanceId $n.InstanceId -KeyName ('DEVPKEY_Device_' + $p)
+                Line ('  ' + $p + ': ' + (Value $val.Data))
+            } catch { Line ('  ' + $p + ': <unavailable>') }
+        }
+    }
+} catch { Note $_ }
+Line ''
+Line '=== Installed driver services (presence is not proof of load) ==='
+$names = @($names + @('MtkAudio','MtkUsb','MtkUfsPower','MtkSd','MtkMali','MtkPmicWake') | Sort-Object -Unique)
+foreach ($name in $names) {
+    try {
+        $drv = Get-CimInstance Win32_SystemDriver -Filter ("Name='" + $name + "'")
+        if ($drv) { Line ($name + ': State=' + $drv.State + ' StartMode=' + $drv.StartMode) }
+        else { Line ($name + ': not registered') }
+    } catch { Note $_ }
+}
+Line ''
+Line '=== Device registry diagnostics (may persist across boots) ==='
+$read = @{}
+$busyEvidence = New-Object 'System.Collections.Generic.List[string]'
+$enum = 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\ACPI'
+foreach ($id in $ids) {
+    $root = Join-Path $enum $id
+    if (-not (Test-Path -LiteralPath $root)) { continue }
+    try {
+        foreach ($inst in Get-ChildItem -LiteralPath $root) {
+            foreach ($key in @($inst.PSPath, (Join-Path $inst.PSPath 'Device Parameters'))) {
+                if (-not (Test-Path -LiteralPath $key)) { continue }
+                $obj = Get-ItemProperty -LiteralPath $key
+                $fields = @($obj.PSObject.Properties | Where-Object { $_.Name -match $regName })
+                if (-not $fields) { continue }
+                $suffix = if ($key -eq $inst.PSPath) { 'Instance' } else { 'Device Parameters' }
+                Line ('ACPI\' + $id + '\' + $inst.PSChildName + ' [' + $suffix + ']')
+                foreach ($field in ($fields | Sort-Object Name)) {
+                    $read[$id + ':' + $field.Name] = $field.Value
+                    if ($field.Name -eq 'MtkBatteryDiag' -and $field.Value -is [byte[]] -and $field.Value.Length -le 4096) {
+                        Line ('  MtkBatteryDiag: ' + ([BitConverter]::ToString($field.Value) -replace '-',''))
+                        $blob = $field.Value
+                        if ($blob.Length -ge 52 -and [BitConverter]::ToUInt32($blob,0) -eq 0x4454424D -and
+                            [BitConverter]::ToUInt32($blob,4) -eq 1 -and [BitConverter]::ToUInt32($blob,8) -eq $blob.Length) {
+                            $sample = [BitConverter]::ToUInt32($blob,48)
+                            $ok = [BitConverter]::ToUInt32($blob,28)
+                            $failed = [BitConverter]::ToUInt32($blob,32)
+                            $up = [BitConverter]::ToUInt32($blob,24)
+                            Line ('  BatterySnapshot: result=' + $sample + ' ok=' + $ok + ' failed=' + $failed + ' millisecondsSinceBoot=' + $up)
+                            if ($sample -eq 3) { $busyEvidence.Add($id + ': BAT0 snapshot Busy (source boundary only known if driver recorded it)') }
+                        }
+                    } else {
+                        Line ('  ' + $field.Name + ': ' + (Value $field.Value))
+                        if ($field.Name -match '(?:Status|Result)$' -and (Value $field.Value) -match '0x(?:80000011|C0EE0202|C0EE0204)\b') {
+                            $busyEvidence.Add($id + ': ' + $field.Name + ' = ' + (Value $field.Value))
+                        }
+                    }
+                }
+            }
+        }
+    } catch { Note $_ }
+}
+Line ''
+Line '=== SD, USB and CPU service diagnostics ==='
+$servicesRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+$serviceDiagnostics = @(
+    @{Path='MtkCpu\Parameters'; Fields='^DeepIdle(?:Policy|Cap|Confirmed|Running|Strikes|Fallbacks|LastFailure|Boots|BootFlags|BootLevel|RecordStatus)$'},
+    @{Path='MtkSd'; Fields='^(?:MtkSdInit(?:Stage|Detail|Status)|MtkSlotInit|MtkSlot|MtkSdIo)$'},
+    @{Path='MtkUsb\Parameters\Diag'; Fields='^(?:MtkUsb(?:Prev)?(?:Prepare|Release|Resume)(?:Stage|Detail|Status)|(?:Prev)?(?:Stage|TcStage|D0Failed|D0FailedAt|D0ExitFailed))$'},
+    @{Path='MtkUsbConnector\Parameters\Diag'; Fields='^(?:MtkUsb(?:Prev)?(?:Prepare|Release|Resume)(?:Stage|Detail|Status)|(?:Prev)?(?:Stage|TcStage|D0Failed|D0FailedAt|D0ExitFailed))$'}
+)
+foreach ($entry in $serviceDiagnostics) {
+    try {
+        $key = Join-Path $servicesRoot $entry.Path
+        if (-not (Test-Path -LiteralPath $key)) { continue }
+        $fields = @((Get-ItemProperty -LiteralPath $key).PSObject.Properties |
+            Where-Object { $_.Name -match $entry.Fields } | Sort-Object Name)
+        if (-not $fields) { continue }
+        Line ('  ' + $entry.Path + ' (persisted; may be from an earlier boot)')
+        foreach ($field in $fields) {
+            if ($field.Value -is [byte[]] -and $field.Value.Length -le 1024) {
+                $display = [BitConverter]::ToString($field.Value) -replace '-',''
+            } else {
+                $display = Value $field.Value
+            }
+            Line ('    ' + $field.Name + ': ' + $display)
+            if ($field.Name -eq 'DeepIdleBootFlags' -and $field.Value -is [int] -and ($field.Value -band 2)) {
+                Line '      Always-on timer was not active in the recorded CPU boot; deep idle was withheld.'
+            }
+            if ($field.Name -eq 'MtkSlot' -and $field.Value -is [byte[]] -and
+                $field.Value.Length -eq 528 -and [BitConverter]::ToUInt32($field.Value,0) -eq 1) {
+                $ring = $field.Value
+                $sequence = [long][BitConverter]::ToUInt32($ring,4)
+                $first = [Math]::Max([long]0,([long]$sequence - 32))
+                $stepNames = @('','save complete','save busy','save DMA active','save rejected',
+                               'save without host','restore complete','restore rejected',
+                               'restore without host','restore requires reset')
+                for ($i = $first; $i -lt $sequence; $i++) {
+                    $offset = [int](16 + ($i % 32) * 16)
+                    $tag = [BitConverter]::ToUInt32($ring,$offset+8)
+                    if ($tag -lt 0x53500001 -or $tag -gt 0x53500009) { continue }
+                    $code = [BitConverter]::ToUInt32($ring,$offset+4)
+                    $ms = [BitConverter]::ToUInt32($ring,$offset+12)
+                    Line ('      SD {0}: 0x{1:X8} at {2} ms since recorded boot' -f $stepNames[$tag-0x53500000],$code,$ms)
+                }
+            }
+            if ($field.Name -match 'Status$' -and $display -match '0x(?:80000011|C0EE0202|C0EE0204)\b') {
+                $busyEvidence.Add($entry.Path + ': ' + $field.Name + ' = ' + $display)
+            }
+        }
+    } catch { Note $_ }
+}
+Line ''
+Line '=== Busy attribution ==='
+if ($busyEvidence.Count -eq 0) { Line 'No persisted Busy evidence found; no inference about current ownership.' }
+foreach ($e in $busyEvidence) { Line ('  ' + $e) }
+if ($read['HANA6796:MtkConnPmicStage'] -eq 2 -and
+    ((Value $read['HANA6796:MtkConnPmicStatus']) -match '0x(?:80000011|C0EE0204)\b')) {
+    Line '  CONN: Windows PRM LockModule refused before the broker request; owner identity is not in the PRM return value.'
+}
+Line '  Owner/lease fields above are reported only if a driver persisted them; a running service is not evidence it owns the lock.'
+Line '  Recent PnP events below are tied to this boot. Device registry values can outlive a boot.'
+Line ''
+Line '=== Kernel-PnP configuration events from this boot ==='
+if ($null -eq $boot) {
+    Line 'Skipped: current boot time could not be established.'
+} else {
+    $eventFilter = @{LogName='Microsoft-Windows-Kernel-PnP/Configuration'; StartTime=$boot; Id=@(400,410,411,420)}
+    $found = 0
+    try {
+        Get-WinEvent -FilterHashtable $eventFilter | ForEach-Object {
+            $ev = $_
+            $xml = [xml]$ev.ToXml()
+            $data = @{}
+            foreach ($field in $xml.Event.EventData.Data) {
+                $key = $field.GetAttribute('Name')
+                if ($key) { $data[$key] = $field.InnerText }
+            }
+            if ([string]$data['DeviceInstanceId'] -match $idRe) {
+                $found++
+                Line ('Event ' + $ev.Id + ' Record ' + $ev.RecordId + ' UTC ' + $ev.TimeCreated.ToUniversalTime().ToString('o'))
+                foreach ($key in @('DeviceInstanceId','DriverName','DriverVersion','ServiceName','Problem','Status','DriverRank','MatchingDeviceId')) {
+                    if ($data.ContainsKey($key)) { Line ('  ' + $key + ': ' + (Value $data[$key])) }
+                }
+            }
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { Note $_ }
+    }
+    if (-not $found) { Line 'No matching record returned; this does not indicate a successful start.' }
+}
+Line ''
+Line 'End of report.'
+Line ''
+Line '=== Sleep and wake timeline from this boot ==='
+if ($null -ne $boot) {
+    $events = @(
+        @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=@(42,107,506,507); StartTime=$boot},
+        @{LogName='System'; ProviderName='Microsoft-Windows-Power-Troubleshooter'; Id=1; StartTime=$boot}
+    )
+    $power = @(
+        foreach ($filter in $events) {
+            try { Get-WinEvent -FilterHashtable $filter -MaxEvents 48 }
+            catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { Note $_ } }
+        }
+    )
+    foreach ($evt in ($power | Sort-Object TimeCreated)) {
+        Line ('  ' + $evt.TimeCreated.ToUniversalTime().ToString('o') + ' ' + $evt.ProviderName +
+              ' ID=' + $evt.Id + ' record=' + $evt.RecordId)
+    }
+    if (-not $power.Count) { Line 'No matching records returned; this does not prove the platform entered low power.' }
+} else { Line 'Skipped: current boot time could not be established.' }
+$stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
+$unique = [guid]::NewGuid().ToString('N').Substring(0,6)
+$filename = 'T70-WoA-Full-Diag-' + $stamp + 'Z-' + $unique + '.txt'
+$dest = Join-Path (Split-Path -LiteralPath $env:T70_COLLECT_SELF) $filename
+try { [IO.File]::WriteAllLines($dest,$report,[Text.UTF8Encoding]::new($true)) }
+catch {
+    Write-Host ('Cannot write next to collector: ' + $_.Exception.Message)
+    $dest = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) $filename
+    [IO.File]::WriteAllLines($dest,$report,[Text.UTF8Encoding]::new($true))
+}
+Write-Host ('Saved: ' + $dest)

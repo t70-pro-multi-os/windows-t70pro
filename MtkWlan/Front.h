@@ -21,6 +21,7 @@
 
 /* NTSTATUS values the front end returns (ntstatus.h). */
 #define FRONT_STATUS_SUCCESS                0x00000000L
+#define FRONT_STATUS_PENDING                0x00000103L
 #define FRONT_STATUS_UNSUCCESSFUL           ((int32_t)0xC0000001L)
 #define FRONT_STATUS_INVALID_PARAMETER      ((int32_t)0xC000000DL)
 #define FRONT_STATUS_INSUFFICIENT_RESOURCES ((int32_t)0xC000009AL)
@@ -90,6 +91,7 @@ typedef struct {
     MTK_WLAN_DMA_REGION Dma;
     STATION Station;
     MTK_WLAN_DIAG Diag;
+    int32_t StartCleanupStatus;
     MTK_WLAN_CAPABILITIES Caps;
     uint8_t Address[MTK_WLAN_ETH_ALEN];
     uint32_t Adie;

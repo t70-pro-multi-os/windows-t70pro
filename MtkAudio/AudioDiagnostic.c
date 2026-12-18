@@ -54,6 +54,36 @@ void MtkAudioRecordStart(PDEVICE_OBJECT Pdo,ULONG Stage,NTSTATUS Status,ULONG Lo
   if(Written)(void)ZwFlushKey(Key);
   ZwClose(Key);
 }
+/* Keep both results when cleanup overrides the original startup error. */
+void MtkAudioRecordStartCleanup(PDEVICE_OBJECT Pdo,NTSTATUS Original,NTSTATUS Cleanup){
+  static const PCWSTR Names[]={L"MtkAudioStartOriginalStatus",L"MtkAudioStartCleanupStatus"};
+  ULONG Values[]={(ULONG)Original,(ULONG)Cleanup};
+  HANDLE Key=NULL;NTSTATUS Save=STATUS_SUCCESS;BOOLEAN Written=FALSE;
+  if(!Pdo||KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+  DbgPrintEx(DPFLTR_IHVAUDIO_ID,Cleanup?DPFLTR_ERROR_LEVEL:DPFLTR_INFO_LEVEL,
+    "MtkAudio: failed start original 0x%08lx cleanup 0x%08lx\n",(ULONG)Original,(ULONG)Cleanup);
+  NTSTATUS Open=IoOpenDeviceRegistryKey(Pdo,PLUGPLAY_REGKEY_DEVICE,KEY_SET_VALUE,&Key);
+  if(!NT_SUCCESS(Open)){
+    DbgPrintEx(DPFLTR_IHVAUDIO_ID,DPFLTR_ERROR_LEVEL,"MtkAudio: start cleanup log open 0x%08lx\n",(ULONG)Open);
+    return;
+  }
+  for(unsigned I=0;I<2;I++){
+    UNICODE_STRING Name;RtlInitUnicodeString(&Name,Names[I]);
+    NTSTATUS S=ZwSetValueKey(Key,&Name,0,REG_DWORD,&Values[I],sizeof Values[I]);
+    if(NT_SUCCESS(S))Written=TRUE;
+    else if(Save==STATUS_SUCCESS)Save=S;
+  }
+  NTSTATUS Flush=Written?ZwFlushKey(Key):STATUS_SUCCESS;
+  if(!NT_SUCCESS(Save)||!NT_SUCCESS(Flush))
+    DbgPrintEx(DPFLTR_IHVAUDIO_ID,DPFLTR_ERROR_LEVEL,
+      "MtkAudio: start cleanup log write 0x%08lx flush 0x%08lx\n",(ULONG)Save,(ULONG)Flush);
+  ZwClose(Key);
+}
+void MtkAudioTracePower(ULONG Previous,ULONG Next,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value){
+  DbgPrintEx(DPFLTR_IHVAUDIO_ID,Status?DPFLTR_ERROR_LEVEL:DPFLTR_INFO_LEVEL,
+    "MtkAudio: power %lu -> %lu stage %lu status 0x%08lx location 0x%08lx value 0x%08lx\n",
+    Previous,Next,Stage,(ULONG)Status,Location,Value);
+}
 /* MtkRenderDiag (AudioRenderDiag.h): one REG_BINARY, replaced whole and
  * flushed, so a later hang or reset still leaves the last record on disk. */
 void MtkAudioRecordRender(PDEVICE_OBJECT Pdo,const void *Record,ULONG Bytes){

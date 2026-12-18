@@ -71,6 +71,9 @@ static void MdmRecordDiag(PDEVICE_OBJECT Pdo, const MDM_DIAG *Diag)
     WriteRegDword(Key, L"MtkMdmPrmRequest", Diag->PrmRequest);
     WriteRegDword(Key, L"MtkMdmPrmArgument", Diag->PrmArgument);
     WriteRegDword(Key, L"MtkMdmAcquireStatus", Diag->AcquireStatus);
+    WriteRegDword(Key, L"MtkMdmPowerReleaseCount", Diag->PowerReleaseCount);
+    WriteRegDword(Key, L"MtkMdmPowerReleaseStatus", Diag->PowerReleaseStatus);
+    WriteRegDword(Key, L"MtkMdmFirstPowerReleaseFailureStatus", Diag->FirstPowerReleaseFailureStatus);
     WriteRegDword(Key, L"MtkMdmBootResult", Diag->BootResult);
     WriteRegDword(Key, L"MtkMdmBootState", Diag->BootState);
     WriteRegDword(Key, L"MtkMdmBootDetail", Diag->BootDetail);
@@ -80,6 +83,57 @@ static void MdmRecordDiag(PDEVICE_OBJECT Pdo, const MDM_DIAG *Diag)
     WriteRegDword(Key, L"MtkMdmBromResult", Diag->BromResult);
     WriteRegDword(Key, L"MtkMdmBootStatus0", Diag->BootStatus0);
     (void)ZwFlushKey(Key);
+    ZwClose(Key);
+}
+
+/* The only callers are the boot work item and the D0 exit callback;
+ * no registry access in MMIO callbacks, timers, or interrupt execution. */
+static void MdmRecordDpmaif(MDM_DEVICE *D, BOOLEAN Stop, uint64_t UptimeMs,
+                          NTSTATUS Data, NTSTATUS Reset, NTSTATUS Power,
+                          NTSTATUS ResetRelease, NTSTATUS PowerRelease)
+{
+    const MDM_DATA_DIAG *Trace = Stop ? &D->Data.StopDiag : &D->Data.StartDiag;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+               Trace->Step == MdmDataDiagApplyPlan ? DPFLTR_ERROR_LEVEL : DPFLTR_INFO_LEVEL,
+               "MtkMdm: DPMAIF %s step=%lu result=%lu BAT=%lu/%lu op=%lu/%lu region=%u kind=%u offset=%03lx value=%08lx valid=%lu\n",
+               Stop ? "stop" : "start", (ULONG)Trace->Step, (ULONG)Trace->Result,
+               (ULONG)Trace->BatKind, (ULONG)Trace->BatIndex, (ULONG)Trace->Exec.Index,
+               (ULONG)Trace->PlanCount, (unsigned)Trace->Operation.Region,
+               (unsigned)Trace->Operation.Kind, (ULONG)Trace->Operation.Offset,
+               (ULONG)Trace->Exec.LastValue, (ULONG)Trace->Exec.LastValueValid);
+    HANDLE Key;
+    PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(D->Device);
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key)))
+        return;
+#define FIELD(Name, Value) WriteRegDword(Key, Stop ? L"MtkMdmDpmaifStop" Name : L"MtkMdmDpmaifStart" Name, (uint32_t)(Value))
+    FIELD(L"Step", Trace->Step);
+    FIELD(L"Result", Trace->Result);
+    FIELD(L"BatKindDetail", Trace->BatKind);
+    FIELD(L"BatIndexDetail", Trace->BatIndex);
+    FIELD(L"OperationStep", Trace->Exec.Index);
+    FIELD(L"OperationCount", Trace->PlanCount);
+    FIELD(L"RegionDetail", Trace->Operation.Region);
+    FIELD(L"KindDetail", Trace->Operation.Kind);
+    FIELD(L"OffsetDetail", Trace->Operation.Offset);
+    FIELD(L"MaskDetail", Trace->Operation.Mask);
+    FIELD(L"ExpectedDetail", Trace->Operation.Value);
+    FIELD(L"LastValue", Trace->Exec.LastValue);
+    FIELD(L"LastValueValidState", Trace->Exec.LastValueValid);
+#undef FIELD
+    WriteRegQword(Key, Stop ? L"MtkMdmDpmaifStopUptimeDetail" : L"MtkMdmDpmaifStartUptimeDetail", UptimeMs);
+    if (Stop) {
+        WriteRegDword(Key, L"MtkMdmDataStopOriginalStatus", (uint32_t)Data);
+        WriteRegDword(Key, L"MtkMdmDataResetStatus", (uint32_t)Reset);
+        WriteRegDword(Key, L"MtkMdmPowerStopStatus", (uint32_t)Power);
+        WriteRegDword(Key, L"MtkMdmDataResetReleaseStatus", (uint32_t)ResetRelease);
+        WriteRegDword(Key, L"MtkMdmPowerStopReleaseStatus", (uint32_t)PowerRelease);
+        WriteRegDword(Key, L"MtkMdmDpmaifCleanupFinalArmedState", D->Data.Armed);
+        WriteRegDword(Key, L"MtkMdmCleanupNeedsPowerOffState", D->Control.NeedsPowerOff);
+    }
+    NTSTATUS Flush = ZwFlushKey(Key);
+    if (!NT_SUCCESS(Flush))
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkMdm: DPMAIF %s diagnostic flush=%08lx\n", Stop ? "stop" : "start", (ULONG)Flush);
     ZwClose(Key);
 }
 
@@ -643,9 +697,12 @@ static VOID BootWork(WDFWORKITEM Item)
     MDM_DEVICE *D = ModemDevice((WDFDEVICE)WdfWorkItemGetParentObject(Item));
     if (!D->Active)
         return;
+    RtlZeroMemory(&D->Data.StartDiag, sizeof(D->Data.StartDiag));
     NTSTATUS Status = MdmControlStart(&D->Control);
     if (!D->Active)
         return;
+    MdmRecordDpmaif(D, FALSE, NowMs(), STATUS_PENDING, STATUS_PENDING,
+                    STATUS_PENDING, STATUS_PENDING, STATUS_PENDING);
     MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control.Diag);
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MbimCoreSetModemState(&D->Mbim, NT_SUCCESS(Status) ? MbimModemReady : MbimModemFailed, NowMs());
@@ -738,8 +795,12 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
         return STATUS_SUCCESS;
     BOOLEAN Armed = D->Data.Armed;
     NTSTATUS Data = MdmDataStop(&D->Data);
+    NTSTATUS OriginalData = Data, Reset = STATUS_PENDING, ResetRelease = STATUS_PENDING;
+    ULONG Before = D->Control.Diag.PowerReleaseCount;
     if (Armed) {
-        NTSTATUS Reset = MdmControlResetData(&D->Control);
+        Reset = MdmControlResetData(&D->Control);
+        if (D->Control.Diag.PowerReleaseCount != Before)
+            ResetRelease = (NTSTATUS)D->Control.Diag.PowerReleaseStatus;
         if (NT_SUCCESS(Reset)) {
             D->Data.Armed = FALSE;
             Data = STATUS_SUCCESS;
@@ -747,7 +808,15 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
             Data = Reset;
         }
     }
+    Before = D->Control.Diag.PowerReleaseCount;
     NTSTATUS Power = MdmControlStop(&D->Control);
+    NTSTATUS PowerRelease = D->Control.Diag.PowerReleaseCount != Before ?
+                            (NTSTATUS)D->Control.Diag.PowerReleaseStatus : STATUS_PENDING;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "MtkMdm: cleanup data=%08lx reset=%08lx power=%08lx reset-release=%08lx power-release=%08lx armed=%u\n",
+               (ULONG)OriginalData, (ULONG)Reset, (ULONG)Power, (ULONG)ResetRelease,
+               (ULONG)PowerRelease, (unsigned)D->Data.Armed);
+    MdmRecordDpmaif(D, TRUE, NowMs(), OriginalData, Reset, Power, ResetRelease, PowerRelease);
     return NT_SUCCESS(Data) ? Power : Data;
 }
 

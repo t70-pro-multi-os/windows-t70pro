@@ -132,6 +132,15 @@ extern "C" void MtkAudioRecordStart(PDEVICE_OBJECT P,ULONG Stage,NTSTATUS S,ULON
  C(P==AssociatedPdo);Records++;LastStage=Stage;LastRecord=S;LastLocation=L;LastValue=V;
  if(Stage==MtkAudioStageInterrupted){Interrupts++;InterruptStatus=S;InterruptLocation=L;InterruptValue=V;}
 }
+static unsigned CleanupRecords;static NTSTATUS CleanupOriginal,CleanupResult;
+extern "C" void MtkAudioRecordStartCleanup(PDEVICE_OBJECT P,NTSTATUS Original,NTSTATUS Cleanup){
+ C(P==AssociatedPdo);CleanupRecords++;CleanupOriginal=Original;CleanupResult=Cleanup;
+}
+static unsigned PowerTraces;static ULONG PowerTraceStage,PowerTraceLocation;static NTSTATUS PowerTraceStatus;
+extern "C" void MtkAudioTracePower(ULONG Previous,ULONG Next,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value){
+ (void)Value;C(Irql==PASSIVE_LEVEL&&Previous!=Next);
+ ++PowerTraces;PowerTraceStage=Stage;PowerTraceLocation=Location;PowerTraceStatus=Status;
+}
 // MtkRenderDiag: a REG_BINARY on the PDO in the real driver; kept here in order.
 static std::mutex RenderLock;static std::vector<MTK_RENDER_DIAG_RECORD> Renders;
 extern "C" void MtkAudioRecordRender(PDEVICE_OBJECT P,const void *R,ULONG Bytes){
@@ -859,9 +868,10 @@ int main(){
   // D0 while already D0 and lower states: no platform or AFE access.
   auto Platforms=PlatformCalls;auto Ons=AfeOns;auto Execs=Executes;
   Power->PowerChangeState(D0);C(PlatformCalls==Platforms&&AfeOns==Ons);
-  auto Suspends=CaptureSuspends,FmSuspended=FmSuspends;
+  auto Suspends=CaptureSuspends,FmSuspended=FmSuspends;auto Traces=PowerTraces;
   Power->PowerChangeState(D3);C(PlatformCalls==Platforms&&AfeOns==Ons&&Executes==Execs+1&&CaptureSuspends==Suspends+1);
   C(FmSuspends==FmSuspended+1);
+  C(PowerTraces==Traces+2&&PowerTraceStage==MtkAudioPowerTraceSeal&&PowerTraceLocation==1&&PowerTraceStatus==0);
   C(B->Mapping.Mapping.AccessClosed&&K.Access(K.Context)==STATUS_DEVICE_NOT_READY);
   C(K.Ready(K.Context)==STATUS_DEVICE_NOT_READY&&!AmpRestores&&AfeOns==Ons);
   Execs=Executes;
@@ -873,6 +883,7 @@ int main(){
   C(PlatformCalls==Platforms+1&&AfeOns==Ons&&Executes==Execs&&B->Mapping.Mapping.AccessClosed==1&&!Records);
   C(K.Access(K.Context)==STATUS_DEVICE_NOT_READY&&Records==1&&LastStage==MtkAudioStageResumePlatform);
   C(LastRecord==STATUS_DEVICE_NOT_READY&&LastValue==0);
+  C(PowerTraceStage==MtkAudioPowerTraceResumePlatform&&PowerTraceStatus==STATUS_DEVICE_NOT_READY);
   C(K.Ready(K.Context)==STATUS_DEVICE_NOT_READY&&Records==1&&!AmpRestores&&Executes==Execs);
   // Only a playback prerequisite missing (pinmux): registers stay reachable,
   // streams are still refused, nothing is written.
@@ -884,6 +895,7 @@ int main(){
   Execs=Executes;PlatformStatus=0;
   auto Resets=AfeResets;Power->PowerChangeState(D0);
   C(!B->Mapping.Mapping.AccessClosed&&AfeOns==Ons+1&&Executes==Execs+1&&K.Access(K.Context)==0&&AfeResets==Resets);
+  C(PowerTraceStage==MtkAudioPowerTraceResumeReady&&PowerTraceStatus==0);
   // Next PAUSE->RUN: amplifier restore before the I2S3 clocks and power-up.
   auto Enables=SpeakerEnables;auto Ups=AmpUps;
   AmpRestoreStatus=STATUS_IO_TIMEOUT;
@@ -901,6 +913,7 @@ int main(){
   Power->PowerChangeState(D3);Power->PowerChangeState(D0);C(K.Access(K.Context)==0);
   // A stopped board (Started cleared) is never touched by a late callback.
   B->Started=false;Platforms=PlatformCalls;Power->PowerChangeState(D3);Power->PowerChangeState(D0);C(PlatformCalls==Platforms);
+  C(PowerTraceStage==MtkAudioPowerTraceResumeSkipped&&PowerTraceLocation==1);
   B->Powered=B->Lease=B->Irq.Initialized=false;B->Mapping.Mapping.VirtualBase=nullptr;F->Rate=F->Channels=0;ResumeVerify=false;
   C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS&&PowerUnregisters==Unregisters+1&&!PowerObject);
   RunThreads();C(AmplifierCloses==AmplifierOpens&&!FrameworkLive&&!PdoRefs);
@@ -1304,6 +1317,7 @@ int main(){
  C(Slot&&Dispatch);CloseStatus=STATUS_DEVICE_NOT_READY;unsigned Before=Frees;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY);
  C(Slot->Runtime&&Slot->CleanupStatus==CloseStatus&&Frees==Before&&PdoRefs==2);
+ C(CleanupRecords&&CleanupOriginal!=STATUS_SUCCESS&&CleanupResult==CloseStatus);
  auto Retained=Slot->Runtime;unsigned BeforeAlloc=Allocations;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY);
  C(Slot->Runtime==Retained&&Allocations==BeforeAlloc);

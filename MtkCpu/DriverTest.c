@@ -57,7 +57,13 @@ static VOID TestInitUnicodeString(PUNICODE_STRING Name, PCWSTR Source) {
 #undef KeReleaseMutex
 #define KeWaitForSingleObject TestWaitIdleGuard
 #define KeReleaseMutex TestReleaseIdleGuard
+static ULONG MockLifecycleDebug(ULONG Component,ULONG Level,PCSTR Format,...) {
+    (void)Component; (void)Level; (void)Format;
+    return 0;
+}
+#define DbgPrintEx MockLifecycleDebug
 #include "Driver.c"
+#undef DbgPrintEx
 
 #define TEST_DEVICE ((WDFDEVICE)(ULONG_PTR)0x100)
 #define TEST_QUEUE ((WDFQUEUE)(ULONG_PTR)0x101)

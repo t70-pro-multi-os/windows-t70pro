@@ -159,6 +159,21 @@ with its NTSTATUS. Successful block reads and writes, CMD12 and CMD13 only
 increment the counter in the record header (bytes 12 to 15), so card setup
 and failures are kept.
 
+Initialization keeps the last phase, detail, and full NTSTATUS in
+MtkSdInitStage, MtkSdInitDetail, and MtkSdInitStatus beside MtkSlot.
+Stage 1 validates resources (detail is the legacy rejection code), 2
+gets the ACPI PDO, 3 initializes PMIC state, 4 allocates DMA, and 5 reaches
+card detection (detail 1 means present). Stage 5 with detail 0 is not
+a failure. Debugger output at PASSIVE_LEVEL mirrors the result.
+
+Suspend/save and restore write bounded MtkSlot notes with value
+0x53500000 OR the context step: 1 saved, 2 bus operation busy, 3 DMA or
+request busy, 4 context rejected, 5 no host state needed, 6 restored, 7
+restore rejected, 8 no context needed, 9 requires reset. The note has the
+original decision status, boot-relative milliseconds, and existing
+host/power flags. DISPATCH_LEVEL uses the existing passive work item for
+storage; dump mode does not emit these events.
+
 `GetCardDetectState` reads active-high GPIO7 through `SDCD`. The host
 `SDC1` `_CRS` describes the MSDC1 interrupt and its two MMIO ranges; this
 keeps SD boot independent of GPIOClx. When GPO0 starts, its `_AEI` enables

@@ -77,20 +77,38 @@ NTSTATUS MdmDataPrepare(MDM_DATA *D, PDEVICE_OBJECT Pdo)
     return Status;
 }
 
-static int PostBat(MDM_DATA *D, unsigned Kind, uint32_t Index, uint32_t Buffer)
+static MTK_DPMAIF_STATUS PostBat(MDM_DATA *D, unsigned Kind, uint32_t Index, uint32_t Buffer)
 {
     MTK_DPMAIF_BAT Entry = {
         .BufferAddress = (uint64_t)D->Rx[Kind].LogicalAddress.QuadPart + Buffer * RxStride[Kind],
     };
     uint8_t *Table = D->Bat[Kind].VirtualAddress;
     return MtkDpmaifEncodeBat(&Entry, Table + Index * MTK_DPMAIF_V1_BAT_ENTRY_BYTES,
-                              MTK_DPMAIF_V1_BAT_ENTRY_BYTES) == MtkDpmaifSuccess ? 0 : -1;
+                              MTK_DPMAIF_V1_BAT_ENTRY_BYTES);
+}
+
+static MTK_DPMAIF_HW_EXEC_STATUS ApplyTrace(MDM_DATA *D, const MTK_DPMAIF_HW_OP *Plan,
+                                          size_t Count, MDM_DATA_DIAG *Diag)
+{
+    Diag->Step = MdmDataDiagApplyPlan;
+    Diag->PlanCount = (uint32_t)Count;
+    MTK_DPMAIF_HW_EXEC_STATUS Result = MtkDpmaifApplyQueueInitPlanDiag(Plan, Count, &D->Io, &Diag->Exec);
+    if (Diag->Exec.Index && Diag->Exec.Index <= Count)
+        Diag->Operation = Plan[Diag->Exec.Index - 1U];
+    Diag->Result = (uint32_t)Result;
+    if (Result == MtkDpmaifHwExecSuccess)
+        Diag->Step = MdmDataDiagComplete;
+    return Result;
 }
 
 int MdmDataStart(MDM_DATA *D)
 {
-    if (D->Armed)
+    MDM_DATA_DIAG *Diag = &D->StartDiag;
+    RtlZeroMemory(Diag, sizeof(*Diag));
+    if (D->Armed) {
+        Diag->Step = MdmDataDiagAlreadyArmed;
         return -1;
+    }
     MTK_DPMAIF_QUEUE_CONFIG Config = {
         .PitAddress = (uint64_t)D->Pit.LogicalAddress.QuadPart, .PitEntries = PIT_ENTRIES,
         .RequestBatAddress = (uint64_t)D->Bat[RX_NORMAL].LogicalAddress.QuadPart,
@@ -112,22 +130,31 @@ int MdmDataStart(MDM_DATA *D)
     for (unsigned I = 0; I < 2; ++I) {
         D->BatRead[I] = 0;
         D->BatWrite[I] = RX_ENTRIES - 1;
-        for (uint32_t Index = 0; Index < RX_ENTRIES; ++Index)
-            if (PostBat(D, I, Index, Index))
+        for (uint32_t Index = 0; Index < RX_ENTRIES; ++Index) {
+            MTK_DPMAIF_STATUS Result = PostBat(D, I, Index, Index);
+            if (Result != MtkDpmaifSuccess) {
+                Diag->Step = MdmDataDiagEncodeBat;
+                Diag->Result = (uint32_t)Result;
+                Diag->BatKind = I;
+                Diag->BatIndex = Index;
                 return -1;
+            }
+        }
     }
     for (unsigned I = 0; I < MTK_DPMAIF_HW_TX_QUEUES; ++I) {
         RtlZeroMemory(D->Drb[I].VirtualAddress, D->Drb[I].Length);
         Config.TxDrbAddress[I] = (uint64_t)D->Drb[I].LogicalAddress.QuadPart;
         Config.TxDrbEntries[I] = TX_ENTRIES;
     }
-    if (MtkDpmaifV1BuildStartupPlan(&Config, Plan, RTL_NUMBER_OF(Plan), &Count) != MtkDpmaifRingSuccess)
+    Diag->Step = MdmDataDiagBuildPlan;
+    Diag->Result = (uint32_t)MtkDpmaifV1BuildStartupPlan(&Config, Plan, RTL_NUMBER_OF(Plan), &Count);
+    if (Diag->Result != MtkDpmaifRingSuccess)
         return -1;
     KeMemoryBarrier();
     D->Polls = 0;
     D->Armed = TRUE;
     InterlockedExchange(&D->Online, 1);
-    if (MtkDpmaifApplyQueueInitPlan(Plan, Count, &D->Io) != MtkDpmaifHwExecSuccess) {
+    if (ApplyTrace(D, Plan, Count, Diag) != MtkDpmaifHwExecSuccess) {
         InterlockedExchange(&D->Online, 0);
         return -1;
     }
@@ -136,17 +163,23 @@ int MdmDataStart(MDM_DATA *D)
 
 NTSTATUS MdmDataStop(MDM_DATA *D)
 {
+    MDM_DATA_DIAG *Diag = &D->StopDiag;
+    RtlZeroMemory(Diag, sizeof(*Diag));
     KIRQL Irql;
     KeAcquireSpinLock(&D->Lock, &Irql);
     InterlockedExchange(&D->Online, 0);
     KeReleaseSpinLock(&D->Lock, Irql);
-    if (!D->Armed)
+    if (!D->Armed) {
+        Diag->Step = MdmDataDiagNotArmed;
         return STATUS_SUCCESS;
+    }
     MTK_DPMAIF_HW_OP Plan[MTK_DPMAIF_HW_MAX_PLAN_OPS];
     size_t Count;
     D->Polls = 0;
-    if (MtkDpmaifV1BuildStopPlan(Plan, RTL_NUMBER_OF(Plan), &Count) != MtkDpmaifRingSuccess ||
-        MtkDpmaifApplyQueueInitPlan(Plan, Count, &D->Io) != MtkDpmaifHwExecSuccess)
+    Diag->Step = MdmDataDiagBuildPlan;
+    Diag->Result = (uint32_t)MtkDpmaifV1BuildStopPlan(Plan, RTL_NUMBER_OF(Plan), &Count);
+    if (Diag->Result != MtkDpmaifRingSuccess ||
+        ApplyTrace(D, Plan, Count, Diag) != MtkDpmaifHwExecSuccess)
         return STATUS_DEVICE_HARDWARE_ERROR;
     D->Armed = FALSE;
     return STATUS_SUCCESS;
@@ -252,7 +285,7 @@ static BOOLEAN CollectPayload(MDM_DATA *D, const MTK_DPMAIF_DATA_PIT *Payload)
     }
     // Move this consumed buffer into the previous empty BAT slot.
     uint32_t Buffer = (uint32_t)((Entry.BufferAddress - Base) / RxStride[Kind]);
-    if (PostBat(D, Kind, D->BatWrite[Kind], Buffer))
+    if (PostBat(D, Kind, D->BatWrite[Kind], Buffer) != MtkDpmaifSuccess)
         return FALSE;
     D->BatRead[Kind] = (Id + 1) & (RX_ENTRIES - 1U);
     D->BatWrite[Kind] = (D->BatWrite[Kind] + 1) & (RX_ENTRIES - 1U);
