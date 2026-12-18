@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "AudioCodecPower.h"
-#include "CapturePmic.h"
+#include "../MtkSpm/PmicLease.h"
 
 #define MTK_CODEC_POOL_TAG 0x77633754U
 
@@ -23,7 +23,7 @@ static const MTK_CODEC_FIELD SharedFields[]={
 
 struct _MTK_AUDIO_CODEC_POWER {
   KMUTEX Lock;
-  MTK_CAPTURE_PMIC Pmic;
+  MTK_PMIC_LEASE Pmic;
   MTK_CODEC_ADDA_IO Adda;
   void *AddaContext;
   ULONG Roles,Restore;
@@ -57,17 +57,17 @@ static NTSTATUS PowerShared(MTK_AUDIO_CODEC_POWER *Owner)
     S=Owner->Adda(Owner->AddaContext,MtkCodecAddaOn,NULL);
     if (S!=STATUS_SUCCESS) return S;
   }
-  S=MtkCapturePmicUpdate(&Owner->Pmic,0x1AC4,1,1);
+  S=MtkPmicLeaseWrite(&Owner->Pmic,0x1AC4,1,1);
   for (ULONG I=0;S==STATUS_SUCCESS && I<RTL_NUMBER_OF(SharedFields);++I) {
     const MTK_CODEC_FIELD *F=&SharedFields[I];
     ULONG Before=0;
-    S=MtkCapturePmicRead(&Owner->Pmic,F->Address,&Before);
+    S=MtkPmicLeaseRead(&Owner->Pmic,F->Address,&Before);
     if (S!=STATUS_SUCCESS) break;
     Owner->Baseline[I]=(USHORT)(Before&F->Mask);
     if (Owner->Baseline[I]!=F->On) {
       /* A failed write or readback can still have changed the register. */
       Owner->Restore|=1UL<<I;
-      S=MtkCapturePmicUpdate(&Owner->Pmic,F->Address,F->Mask,F->On);
+      S=MtkPmicLeaseWrite(&Owner->Pmic,F->Address,F->Mask,F->On);
     }
     if (S==STATUS_SUCCESS) S=CodecSettle(F->SettleUs);
   }
@@ -82,7 +82,7 @@ static NTSTATUS RestoreShared(MTK_AUDIO_CODEC_POWER *Owner)
     const MTK_CODEC_FIELD *F=&SharedFields[I];
     NTSTATUS S=CodecSettle(F->SettleUs);
     if (S!=STATUS_SUCCESS) return S;
-    S=MtkCapturePmicUpdate(&Owner->Pmic,F->Address,F->Mask,Owner->Baseline[I]);
+    S=MtkPmicLeaseWrite(&Owner->Pmic,F->Address,F->Mask,Owner->Baseline[I]);
     if (S!=STATUS_SUCCESS) return S;
     Owner->Restore&=~(1UL<<I);
   }
@@ -98,7 +98,7 @@ static NTSTATUS ReleaseLast(MTK_AUDIO_CODEC_POWER *Owner)
 {
   Owner->Ready=FALSE;
   NTSTATUS S=Owner->Shared?RestoreShared(Owner):STATUS_SUCCESS;
-  if (S==STATUS_SUCCESS) S=MtkCapturePmicRelease(&Owner->Pmic);
+  if (S==STATUS_SUCCESS) S=MtkPmicLeaseRelease(&Owner->Pmic);
   if (S==STATUS_SUCCESS) {
     Owner->Roles=0;
     Owner->Shared=FALSE;
@@ -146,11 +146,12 @@ NTSTATUS MtkAudioCodecAcquire(MTK_AUDIO_CODEC_POWER *Owner,MTK_CODEC_ROLE Role,
       S=STATUS_SUCCESS;
     }
   } else {
-    S=MtkDuplexPmicAcquire(&Owner->Pmic);
+    S=MtkPmicLeaseAcquire(&Owner->Pmic,MtkPmicLeaseAudioDuplex,MTK_PMIC_LEASE_DEFER_BEFORE_LOCK);
     if (S==STATUS_SUCCESS) Owner->Shared=TRUE;
     else if (S==STATUS_NOT_SUPPORTED && !Owner->Pmic.ModuleLocked && !Owner->Pmic.Uncertain) {
       /* Earlier firmware may still run one full legacy direction. */
-      S=Role==MtkCodecCapture?MtkCapturePmicAcquire(&Owner->Pmic):MtkHeadphonePmicAcquire(&Owner->Pmic);
+      S=MtkPmicLeaseAcquire(&Owner->Pmic,Role==MtkCodecCapture?MtkPmicLeaseAudioCapture:MtkPmicLeaseAudioHeadphone,
+                            MTK_PMIC_LEASE_DEFER_BEFORE_LOCK);
     }
     if (Owner->Pmic.Lease || Owner->Pmic.ModuleLocked || Owner->Pmic.Uncertain) Owner->Roles=Bit;
     if (S==STATUS_SUCCESS && Owner->Shared) S=PowerShared(Owner);
@@ -194,7 +195,7 @@ NTSTATUS MtkAudioCodecUpdate(MTK_AUDIO_CODEC_POWER *Owner,MTK_CODEC_ROLE Role,
         if (SharedFields[I].Address==Address) Mask&=~(ULONG)SharedFields[I].Mask;
       }
     }
-    S=Mask?MtkCapturePmicUpdate(&Owner->Pmic,Address,Mask,Value&Mask):STATUS_SUCCESS;
+    S=Mask?MtkPmicLeaseWrite(&Owner->Pmic,Address,Mask,Value&Mask):STATUS_SUCCESS;
   }
   Unlock(Owner);
   return S;
@@ -207,7 +208,7 @@ NTSTATUS MtkAudioCodecRead(MTK_AUDIO_CODEC_POWER *Owner,MTK_CODEC_ROLE Role,
       KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
   Lock(Owner);
   NTSTATUS S=(Owner->Ready && !Owner->Pmic.Uncertain && (Owner->Roles&(1UL<<Role)))?
-    MtkCapturePmicRead(&Owner->Pmic,Address,Value):STATUS_DEVICE_NOT_READY;
+    MtkPmicLeaseRead(&Owner->Pmic,Address,Value):STATUS_DEVICE_NOT_READY;
   Unlock(Owner);
   return S;
 }

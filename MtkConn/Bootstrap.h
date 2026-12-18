@@ -7,7 +7,7 @@
 #include <Library/MtkConnEmiHandoff.h>
 #include <Library/MtkVcn28Core.h>
 #include "../MtkGpio/GpsLnaInterface.h"
-#include "../MtkBtif/ConnPmic.h"
+#include "../MtkSpm/PmicLease.h"
 #include "../MtkGpio/ConnPinsInterface.h"
 #include "../MtkSpm/ConnPowerInterface.h"
 
@@ -68,7 +68,7 @@ typedef struct {
     ULONGLONG EmiBase;
     MTK_CONN_POWER_INTERFACE Power;
     MTK_CONN_PINS_INTERFACE Pins;
-    MTK_CONN_PMIC Pmic;
+    MTK_PMIC_LEASE Pmic;
     MTK_GPS_LNA_INTERFACE GpsLna;
     ULONGLONG GpsLnaTokens[2];
     MTK_VCN28 Vcn28;
@@ -98,7 +98,7 @@ typedef struct {
     ULONG StartAdie;
     /* Saved before Stop clears the PMIC lease and its diagnostic state. */
     BOOLEAN StartPmicFailed, StartPmicUnwound, StartPmicBusyNotRun;
-    MTK_CONN_PMIC_STEP StartPmicStep;
+    MTK_PMIC_LEASE_STEP StartPmicStep;
     NTSTATUS StartPmicStatus, StartPmicUnlockStatus, StartPmicLockRawStatus;
 } MTK_CONN_BOOTSTRAP;
 

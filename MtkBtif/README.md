@@ -168,21 +168,22 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 
 ## CONN PMIC access from Windows
 
-`ConnPmic.c` implements the PMIC callbacks for `MtkConnRails` through the
-firmware PRM broker at `PASSIVE_LEVEL`. Windows 11 24H2 or later provides the
-PRM interface. The firmware accepts the CONN rail fields used by the stock
-MT6631 and MT6635 sequences and shares WACS arbitration with UFS, SD and keys.
-The lease stays held until the broker has observed each changed field restored.
-A lost response during a register operation keeps the module locked because
-the outcome of the accepted operation can be unknown.
+MtkConn reaches the CONN PMIC rails through the shared lease client in
+`Windows/MtkSpm/PmicLease.c` (the same client MtkAudio uses for its codec
+leases), at `PASSIVE_LEVEL` through the firmware PRM broker. Windows 11 24H2
+or later provides the PRM interface. The firmware accepts the CONN rail fields
+used by the stock MT6631 and MT6635 sequences and shares WACS arbitration with
+UFS, SD and keys. The lease stays held until the broker has observed each
+changed field restored. A lost response during a register operation keeps the
+module locked because the outcome of the accepted operation can be unknown.
 
 The board owner still needs to supply GPIO callbacks, coordinate CONN clock
 and firmware memory ownership, and attach the power sequence to the KMDF D0
-lifecycle. Run the ARM64 Windows adapter with the firmware broker and simulated
-PMIC registers on the builder.
+lifecycle. Run the ARM64 client with the firmware broker, the CONN rail
+sequencer and simulated PMIC registers on the builder:
 
 ```sh
-../.venv/bin/python Windows/MtkBtif/test-pmic.py
+../.venv/bin/python Windows/build.py --pmic-prm-test
 ```
 
 ## Connectivity temperature

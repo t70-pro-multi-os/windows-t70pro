@@ -24,6 +24,7 @@ typedef enum {KernelMode,UserMode} KPROCESSOR_MODE;
 #define MAXUSHORT 0xffffU
 #define MAXULONGLONG UINT64_MAX
 #define C_ASSERT(E) _Static_assert(E,#E)
+#define _IRQL_requires_(Level)
 #define NT_SUCCESS(S) ((NTSTATUS)(S)>=0)
 #define RtlZeroMemory(P,N) memset((P),0,(N))
 #define RtlEqualMemory(A,B,N) (!memcmp((A),(B),(N)))

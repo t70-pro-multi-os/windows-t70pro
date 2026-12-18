@@ -2012,7 +2012,7 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
         ConnPublishAcpiTimer(Device, Context, Timer);
         return;
     }
-    NTSTATUS Status = MtkConnPmicProbeReady();
+    NTSTATUS Status = MtkPmicLeaseProbeReady();
     if (ConnPrmMayWait(Status) && ConnRetryPrmPoll(Context, Timer, FALSE)) return;
     if (!InterlockedCompareExchange(&Context->PrmPending, 0, 0)) return;
     if (Status == STATUS_SUCCESS) {
@@ -2060,7 +2060,7 @@ NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
     ULONG Detail = DriverFor(Device)->Hardware.Adie;
     if (!Context->Ready) {
         BOOLEAN RetryAcquire = FALSE;
-        Status = MtkConnPmicProbeReady();
+        Status = MtkPmicLeaseProbeReady();
         BOOLEAN WaitForProbe = ConnPrmMayWait(Status);
         if (Status == STATUS_SUCCESS) Status = ConnStart(Device, &Detail, &RetryAcquire);
         else ConnMark(Device, MtkConnStagePrmWait);

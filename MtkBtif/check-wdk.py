@@ -15,8 +15,6 @@ target.add_argument("--hci-object", type=Path, help="compile the HCI packet adap
 target.add_argument("--vendor-object", type=Path, help="compile controller initialization")
 target.add_argument("--dma-object", type=Path, help="compile the BTIF APDMA channel code")
 target.add_argument("--hci-test-object", type=Path, help="compile the HCI test fixture")
-target.add_argument("--pmic-object", type=Path, help="compile the CONN PMIC lease adapter")
-target.add_argument("--pmic-test-object", type=Path, help="compile the CONN PMIC test fixture")
 args = parser.parse_args()
 here = Path(__file__).resolve().parent
 toolchain = here.parent / "Toolchain"
@@ -47,16 +45,13 @@ with tempfile.TemporaryDirectory(prefix="woa-btif-wdk-") as tmp:
     command += ["/imsvc" + str(p) for p in includes]
     source, obj = here / "Driver.c", args.object or Path(tmp) / "BtifOwner.obj"
     command += ["/I" + str(here.parents[1] / "Silicon/MediaTek/MediaTekPkg/Include")]
-    if args.hci_object or args.hci_test_object or args.pmic_object or args.pmic_test_object or args.dma_object or args.vendor_object:
+    if args.hci_object or args.hci_test_object or args.dma_object or args.vendor_object:
         mode = [(args.hci_object, "HciTransport.c"), (args.hci_test_object, "Tests/HciTransportTest.c"),
-                (args.dma_object, "BtifDma.c"), (args.vendor_object, "VendorInit.c"),
-                (args.pmic_object, "ConnPmic.c"), (args.pmic_test_object, "Tests/ConnPmicTest.c")]
+                (args.dma_object, "BtifDma.c"), (args.vendor_object, "VendorInit.c")]
         obj, name = next((path, name) for path, name in mode if path is not None)
         source = here / name
-        if args.hci_test_object or args.pmic_test_object:
+        if args.hci_test_object:
             command += ["/GS-"]
-        if args.pmic_object or args.pmic_test_object:
-            command += ["/W4", "/WX", "/DNTDDI_VERSION=0x0A000010"]
     if source in (here / "Driver.c", here / "BtifDma.c", here / "VendorInit.c"):
         command += ["/W4", "/WX", "/DNTDDI_VERSION=0x0A000010"]
     command += ["/Tc" + str(source), "/Fo" + str(obj.resolve())]

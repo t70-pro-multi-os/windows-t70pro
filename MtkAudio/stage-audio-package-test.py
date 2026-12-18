@@ -45,11 +45,8 @@ class StagingTests(unittest.TestCase):
             'audit_completed': True, 'driver_link_succeeded': True,
             'link': {'exit': 0}, 'unresolved_project_symbols': [],
             'components': [{'source': p.name, 'source_sha256': m.sha(p.read_bytes()), 'exit': 0, 'warnings': 0}
-                           for p in ROOT.iterdir() if p.suffix in ('.c', '.cpp') and not p.stem.endswith('Test')],
-            'project_headers_sha256': {p.name: m.sha(p.read_bytes()) for p in
-                                       [*ROOT.glob('*.h'), ROOT.parent/'MtkButtons/HeadsetRouteInterface.h',
-                                        *(ROOT.parent/'MtkConn'/n for n in ('BtifDeviceInterface.h', 'ScoInterface.h', 'ScoStream.h')),
-                                        ROOT.parent/'Tools/T70DriverTrace.h']},
+                           for p in m.production_sources(ROOT)],
+            'project_headers_sha256': {p.name: m.sha(p.read_bytes()) for p in m.project_headers(ROOT)},
             'kmdf': {'headers': '1.33', 'libraries': '1.33', 'KMDF_MINIMUM_VERSION_REQUIRED': 33},
             'kmdf_binary_minimum': {'linked_minimum': {'value': 33}},
             'driver_image': '/unrelated/build/MtkAudio.sys',

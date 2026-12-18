@@ -70,6 +70,8 @@ def main():
              '/DKMDF_MINIMUM_VERSION_REQUIRED=33',
              '/clang:-ivfsoverlay', '/clang:' + str(overlay), '/showIncludes']
     flags += ['/I' + str(x) for x in includes]
+    # The PMIC lease client is shared with MtkConn and speaks the firmware broker ABI.
+    flags += ['/I' + str(root.parents[1]/'Silicon/MediaTek/MediaTekPkg/Include')]
     report = {'components': [], 'compiler': subprocess.check_output(
         ['clang-cl', '--version'], text=True), 'overlay_sha256': hashlib.sha256(overlay.read_bytes()).hexdigest()}
     report['tools'] = {tool: subprocess.check_output([tool, '--version'], text=True) for tool in ('lld-link', 'llvm-nm')}
@@ -79,7 +81,7 @@ def main():
         [sys.executable, str(root/'check-kmdf-compat.py'), '--cache', str(cache)], text=True))
     report['project_headers_sha256'] = {x.name: hashlib.sha256(x.read_bytes()).hexdigest() for x in sorted(root.glob('*.h'))}
     objects = []
-    for source in sorted([*root.glob('*.c'), *root.glob('*.cpp')]):
+    for source in sorted([*root.glob('*.c'), *root.glob('*.cpp')]) + [root.parent/'MtkSpm/PmicLease.c']:
         if source.stem.endswith('Test'):
             continue
         obj = out/(source.stem+'.obj')

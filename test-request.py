@@ -777,7 +777,7 @@ if args.test_name=='MtkFm':
     report['scope']='Windows ARM64 UMDF2 FM callbacks and protocol in Unicorn with a modeled CONN supplier, receiver and clock'
 if args.test_name=='FmRadioApp':
     report['scope']='Windows ARM64 FM application logic in Unicorn against a fake tuner and audio endpoint'
-if args.test_name in ('MtkBattery','MtkButtons','MtkPmicWake','MtkGnss','MtkUfsPower','HimaxTouch','MtkI2c','MtkCpu','MtkSdPower','MtkSd','MtkSensors','MtkFm','FmRadioApp'):
+if args.test_name in ('MtkBattery','MtkButtons','MtkPmicWake','MtkGnss','MtkUfsPower','HimaxTouch','MtkI2c','MtkCpu','MtkSdPower','MtkPmicLease','MtkSd','MtkSensors','MtkFm','FmRadioApp'):
     export_rva,export_size=struct.unpack_from('<II',data,optional+112)
     assert export_rva and export_size and export_rva+40<=size
     exports=bytes(u.mem_read(base+export_rva,40))

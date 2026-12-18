@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "../ConnPmic.h"
+/* The PMIC lease client (PmicLease.c) with the CONN rail lease against the
+ * firmware broker core (MtkPmicBroker.c) and the CONN rail sequencer over a
+ * WACS model. Only the kernel entry points are mocked. The audio leases run
+ * the same client in Windows/MtkAudio/CapturePmicTest.c. */
+#include "PmicLease.h"
 #include <Library/MtkConnRails.h>
 #include <Library/MtkPmicBroker.h>
 
 static ULONG Failure;
-__declspec(dllexport) volatile ULONG MtkConnPmicAssertionCount;
+__declspec(dllexport) volatile ULONG MtkPmicLeaseAssertionCount;
 #define CHECK(X) do { \
-    ++MtkConnPmicAssertionCount; \
+    ++MtkPmicLeaseAssertionCount; \
     if (!(X) && !Failure) Failure = __LINE__; \
 } while (0)
 
@@ -20,11 +24,25 @@ static NTSTATUS ModelDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEG
 #define KeQueryInterruptTimePrecise ModelTime
 #define KeStallExecutionProcessor ModelStall
 #define KeDelayExecutionThread ModelDelay
-#include "../ConnPmic.c"
+#include "PmicLease.c"
+
+/* MTK_CONN_RAIL_IO callbacks, as MtkConn's Bootstrap.c adapts them. */
+static int RailRead(void *Context, unsigned Address, unsigned *Value)
+{
+    ULONG Read = 0;
+    NTSTATUS Status = Value ? MtkPmicLeaseRead(Context, Address, &Read) : STATUS_INVALID_PARAMETER;
+    if (Status == STATUS_SUCCESS) *Value = Read;
+    return Status;
+}
+
+static int RailWrite(void *Context, unsigned Address, unsigned Value)
+{
+    return MtkPmicLeaseWrite(Context, Address, MAXUSHORT, Value);
+}
 
 static MTK_PMIC_BROKER Broker;
 static MTK_CONN_RAILS Rails;
-static MTK_CONN_PMIC Pmic;
+static MTK_PMIC_LEASE Pmic;
 static unsigned Registers[0x8000], Pins[0x400 / 4];
 static unsigned Channel, Data, Response, Writes, Reads, Invocations, Locks, Unlocks;
 static unsigned BusyCalls, IgnoreWrite, LoseOperation, FailUnlock, OwnedSteps, ForeignOnBegin;
@@ -302,9 +320,9 @@ static VOID TestRails(unsigned Adie)
     Registers[0x172E] = 0x60;
     Registers[0x170A] = 0x40;
     Pins[0x380 / 4] = 0x30000;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease == Broker.ConnLeaseToken);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Pmic.Lease == Broker.ConnLeaseToken);
     CHECK(!Reads && !Writes && Locks == 1 && Unlocks == 1 && !Pmic.ModuleLocked);
-    const MTK_CONN_RAIL_IO Io = {&Pmic, MtkConnPmicRead, MtkConnPmicWrite, ReadPin, WritePin,
+    const MTK_CONN_RAIL_IO Io = {&Pmic, RailRead, RailWrite, ReadPin, WritePin,
                                 WaitUs, Authorized};
     CHECK(MtkConnRailsInit(&Rails, &Io) == MtkConnPowerOk);
     BusyCalls = 3;
@@ -318,7 +336,7 @@ static VOID TestRails(unsigned Adie)
     } else {
         CHECK(Registers[0x1724] == 0x30 && (Pins[0x120 / 4] & 0x10));
     }
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_INVALID_DEVICE_STATE && Pmic.Lease && !Pmic.ModuleLocked);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_INVALID_DEVICE_STATE && Pmic.Lease && !Pmic.ModuleLocked);
     IgnoreWrite = 0x1C58;
     CHECK(MtkConnRailsReleaseRuntime(&Rails, &Rails) == MtkConnPowerIoError && Broker.ConnDirty);
     CHECK(Pmic.Lease && !Pmic.Uncertain && !MtkPmicBrokerBlocksUfs(&Broker));
@@ -327,7 +345,7 @@ static VOID TestRails(unsigned Adie)
     CHECK(Registers[0x1C58] == 0x100 && Registers[0x1E8C] == 0xB352 && Registers[0x1E28] == 0x1840);
     CHECK(Registers[0x1724] == 0x20 && Registers[0x172A] == 0x30 && Registers[0x172E] == 0x60 &&
           Registers[0x170A] == 0x40 && Pins[0x380 / 4] == 0x30000 && !Pins[0x120 / 4]);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Broker.ConnLeaseToken);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Broker.ConnLeaseToken);
     CHECK(!Pmic.Lease && !Pmic.ModuleLocked && Unlocks == Locks && Locks > 1);
 }
 
@@ -335,28 +353,28 @@ static VOID TestFailures(VOID)
 {
     Reset();
     Legacy = TRUE;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_NOT_SUPPORTED && Locks == Unlocks && !Reads && !Writes);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_NOT_SUPPORTED && Locks == Unlocks && !Reads && !Writes);
     Legacy = FALSE;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Pmic.Lease);
     unsigned Value = 27;
-    CHECK(MtkConnPmicRead(&Pmic, 0x1CD8, &Value) == STATUS_INVALID_PARAMETER && Value == 27);
-    CHECK(MtkConnPmicWrite(&Pmic, 0x1D2A, 1) == STATUS_INVALID_PARAMETER && !Reads && !Writes);
+    CHECK(RailRead(&Pmic, 0x1CD8, &Value) == STATUS_INVALID_PARAMETER && Value == 27);
+    CHECK(RailWrite(&Pmic, 0x1D2A, 1) == STATUS_INVALID_PARAMETER && !Reads && !Writes);
     BusyCalls = 5000;
-    CHECK(MtkConnPmicWrite(&Pmic, 0x1C58, 1) == STATUS_DEVICE_BUSY && !Pmic.Uncertain);
+    CHECK(RailWrite(&Pmic, 0x1C58, 1) == STATUS_DEVICE_BUSY && !Pmic.Uncertain);
     CHECK(BusyCalls && !Reads && !Writes);
     LoseOperation = MtkPmicBrokerReleaseConnRails;
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_IO_DEVICE_ERROR);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_IO_DEVICE_ERROR);
     CHECK(!Broker.ConnLeaseToken && Pmic.Lease && !Pmic.ModuleLocked && Locks == Unlocks);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && Locks == Unlocks);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && Locks == Unlocks);
 
     Reset();
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Pmic.Lease);
     LoseWrite = TRUE;
-    CHECK(MtkConnPmicWrite(&Pmic, 0x1C58, 1) == STATUS_IO_DEVICE_ERROR);
+    CHECK(RailWrite(&Pmic, 0x1C58, 1) == STATUS_IO_DEVICE_ERROR);
     CHECK(Pmic.Uncertain && Pmic.Lease && Pmic.ModuleLocked && Registers[0x1C58] == 1U && Writes == 1U);
     unsigned Before = Invocations;
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1);
-    CHECK(MtkConnPmicWrite(&Pmic, 0x1C58, 0) == STATUS_DEVICE_NOT_READY && Invocations == Before);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1);
+    CHECK(RailWrite(&Pmic, 0x1C58, 0) == STATUS_DEVICE_NOT_READY && Invocations == Before);
 }
 
 /* A refusal before a job starts can be reported immediately. A refusal
@@ -369,120 +387,120 @@ static VOID TestPrmNotRun(VOID)
     /* Preserve the exact reason from GetInterface and LockModule. */
     Reset();
     RefuseGet = RefuseLock = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && Refusals == 1 &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE && Refusals == 1 &&
           !Pmic.ModuleLocked && !Pmic.Lease && !Pmic.Uncertain && !Locks && !Invocations && !Pauses && !Time);
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.ModuleLocked && !Pmic.Lease &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.ModuleLocked && !Pmic.Lease &&
           !Pmic.Uncertain && !Locks && !Pauses && !Time);
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease == Broker.ConnLeaseToken && Locks == 1);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Pmic.Lease == Broker.ConnLeaseToken && Locks == 1);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
     /* The query and the acquire job not run: unlocked again, not uncertain. */
     Reset();
     RefuseQuery = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.ModuleLocked &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.ModuleLocked &&
           !Pmic.Uncertain && Locks == 1 && Unlocks == 1 && !Invocations && !Pauses);
     Reset();
     RefuseOperation = MtkPmicBrokerQuery;
     RefuseInvoke = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.ModuleLocked &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.ModuleLocked &&
           !Pmic.Uncertain && Locks == 1 && Unlocks == 1 && !Invocations && !Pauses);
     Reset();
     RefuseOperation = MtkPmicBrokerAcquireConnRails;
     RefuseInvoke = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.ModuleLocked && !Pmic.Lease &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.ModuleLocked && !Pmic.Lease &&
           !Pmic.Uncertain && Unlocks == 1 && !Broker.ConnLeaseToken);
     /* The broker accepted the acquire, but the Ack did not run. */
     Reset();
     RefuseOperation = MtkPmicBrokerAck;
     RefuseInvoke = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && Pmic.ModuleLocked &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE && Pmic.ModuleLocked &&
           Pmic.Uncertain && !Pmic.Lease && Broker.ConnLeaseToken && !Unlocks && !Pauses);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_DEVICE_NOT_READY && !Unlocks);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_DEVICE_NOT_READY && !Unlocks);
 
     /* A job's Begin did not run. The caller keeps its lease. */
     Reset();
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS);
     RefuseOperation = MtkPmicBrokerBeginConnRead;
     RefuseInvoke = 1;
-    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Value) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
           Value == 0 && Pmic.Lease && !Pmic.Uncertain);
     Registers[0x1C66] = 0x77;
     Registers[0x1520] = 0x1234;
     ForeignOnBegin = 1;
-    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x77 &&
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x77 &&
           !ForeignOnBegin && !Pmic.Uncertain && !Pmic.ModuleLocked);
     /* Release not run: not ready, the lease kept; then released. */
     RefuseOperation = MtkPmicBrokerReleaseConnRails;
     RefuseInvoke = 1;
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && Pmic.Lease && !Pmic.ModuleLocked &&
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && Pmic.Lease && !Pmic.ModuleLocked &&
           !Pmic.Uncertain);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && !Pmic.ModuleLocked && Locks == Unlocks);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && !Pmic.ModuleLocked && Locks == Unlocks);
     /* A known retained module pin is drained before a fresh attempt.
        The refused drain does not invoke or touch the hardware lease. */
     Reset();
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS);
     RefuseUnlock = 2;
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.Lease && Pmic.ModuleLocked &&
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.Lease && Pmic.ModuleLocked &&
           !Pmic.Uncertain);
     unsigned Before = Invocations, PriorLocks = Locks;
-    CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
-          Pmic.LastAcquireStep == MtkConnPmicStepDrainModule &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, MTK_PMIC_LEASE_TRY) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Pmic.LastAcquireStep == MtkPmicLeaseStepDrainModule &&
           Pmic.LastAcquireUnlock == STATUS_PRM_INTERFACE_INACCESSIBLE &&
           Pmic.LastAcquireLockRaw == STATUS_SUCCESS &&
           Invocations == Before && Locks == PriorLocks && !Pauses);
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Pmic.Lease &&
           !Pmic.ModuleLocked && !Pmic.Uncertain && Locks == Unlocks && Locks == PriorLocks + 1);
 
     /* Release-only on stop keeps a completed acquire and its active rails. */
     Reset();
     RefuseUnlock = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE && Pmic.Lease && Pmic.ModuleLocked);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE && Pmic.Lease && Pmic.ModuleLocked);
     ULONGLONG Lease = Pmic.Lease;
     Before = Invocations;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_DEVICE_BUSY && Invocations == Before &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_DEVICE_BUSY && Invocations == Before &&
           Pmic.Lease == Lease && Pmic.ModuleLocked);
-    CHECK(MtkConnPmicDrainModule(&Pmic) == STATUS_SUCCESS && Invocations == Before &&
+    CHECK(MtkPmicLeaseDrainModule(&Pmic) == STATUS_SUCCESS && Invocations == Before &&
           Pmic.Lease == Lease && Broker.ConnLeaseToken == Lease && !Pmic.ModuleLocked && Locks == Unlocks);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease);
 
     /* Contention on session calls: 1 ms pauses, then on. */
     Reset();
     RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
     RefuseLock = RefuseQuery = 2;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease && Pauses == 4 &&
-          LastPause == -CONN_PMIC_CONTENDED_PAUSE_100NS);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Pmic.Lease && Pauses == 4 &&
+          LastPause == -PMIC_LEASE_CONTENDED_PAUSE_100NS);
     RefuseUnlock = 2;
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.ModuleLocked && Pauses == 6);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.ModuleLocked && Pauses == 6);
     /* Up to 50 ms, then busy: nothing held. */
     Reset();
     RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
     RefuseLock = ~0U;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_DEVICE_BUSY && !Pmic.ModuleLocked && !Pmic.Uncertain &&
-          Pauses == 50 && Refusals == 51 && Time == CONN_PMIC_CONTENDED_LIMIT_100NS);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_DEVICE_BUSY && !Pmic.ModuleLocked && !Pmic.Uncertain &&
+          Pauses == 50 && Refusals == 51 && Time == PMIC_LEASE_CONTENDED_LIMIT_100NS);
     /* An already locked module is a lock-only retry, not an authorization
      * to invoke or unlock on behalf of a different transaction. */
     Reset();
     RefuseStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
     RefuseLock = 3;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Pmic.Lease &&
           Pauses == 3 && Refusals == 3 && Locks == 1 && Unlocks == 1);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
     Reset();
     RefuseStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
     RefuseLock = ~0U;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_DEVICE_BUSY && !Pmic.ModuleLocked &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_DEVICE_BUSY && !Pmic.ModuleLocked &&
           !Pmic.Uncertain && !Locks && !Unlocks && !Invocations && Pauses == 50);
     /* On an invocation it is a wire Busy: stalls, no pause, inside the job too. */
     Reset();
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS);
     Registers[0x1C66] = 0x1234;
     RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
     RefuseOperation = MtkPmicBrokerStep;
     RefuseInvoke = 5;
-    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x1234 && !Pmic.Uncertain &&
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x1234 && !Pmic.Uncertain &&
           !Pauses);
     RefuseOperation = MtkPmicBrokerBeginConnRead;
     RefuseInvoke = ~0U;
-    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Value) == STATUS_DEVICE_BUSY && !Pmic.Uncertain && !Pauses);
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_DEVICE_BUSY && !Pmic.Uncertain && !Pauses);
 
     /* No pause above PASSIVE_LEVEL, after 50 ms or for another status. */
     Reset();
@@ -491,15 +509,15 @@ static VOID TestPrmNotRun(VOID)
     Irql = PASSIVE_LEVEL;
     CHECK(!PmicContended(STATUS_PRM_INTERFACE_INACCESSIBLE, &Since) &&
           !PmicContended(STATUS_DEVICE_BUSY, &Since) && !PmicContended(STATUS_SUCCESS, &Since));
-    Time = CONN_PMIC_CONTENDED_LIMIT_100NS + 1;
+    Time = PMIC_LEASE_CONTENDED_LIMIT_100NS + 1;
     Since = 1;
     CHECK(!PmicContended(STATUS_PRM_CONCURRENT_OPERATION, &Since) && !Pauses);
     Reset();
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS);
     FailUnlock = 1;
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked && Pmic.Uncertain && !Pauses);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1 && !Pauses);
-    CHECK(MtkConnPmicDrainModule(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1 && !Pauses);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked && Pmic.Uncertain && !Pauses);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1 && !Pauses);
+    CHECK(MtkPmicLeaseDrainModule(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1 && !Pauses);
 }
 
 static void TestDeferredAdmission(VOID)
@@ -508,21 +526,21 @@ static void TestDeferredAdmission(VOID)
     RefuseStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
     RefuseLock = 2;
     for (unsigned Attempt = 0; Attempt < 2; ++Attempt) {
-        CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_DEVICE_BUSY &&
+        CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, MTK_PMIC_LEASE_TRY) == STATUS_DEVICE_BUSY &&
               Pmic.LastAcquireLockRaw == STATUS_PRM_MODULE_ALREADY_LOCKED &&
-              Pmic.LastAcquireStep == MtkConnPmicStepLockModule &&
+              Pmic.LastAcquireStep == MtkPmicLeaseStepLockModule &&
               !Pmic.ModuleLocked && !Pmic.Uncertain && !Pmic.Lease &&
               !Invocations && !Locks && !Unlocks && !Pauses);
     }
-    CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_SUCCESS &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, MTK_PMIC_LEASE_TRY) == STATUS_SUCCESS &&
           Pmic.LastAcquireLockRaw == STATUS_SUCCESS && Pmic.Lease &&
           Locks == Unlocks && !Pauses && !Reads && !Writes);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && Locks == Unlocks);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && Locks == Unlocks);
     /* A blocked admission must give an independent owner a chance to
        advance while no CONN lease, WACS operation or PRM pin is held. */
-    static const MTK_CONN_PMIC_STEP Stages[] = {
-        MtkConnPmicStepQueryHandler, MtkConnPmicStepQueryBroker,
-        MtkConnPmicStepAcquireRails
+    static const MTK_PMIC_LEASE_STEP Stages[] = {
+        MtkPmicLeaseStepQueryHandler, MtkPmicLeaseStepQueryBroker,
+        MtkPmicLeaseStepAcquire
     };
     for (unsigned Case = 0; Case < sizeof(Stages) / sizeof(Stages[0]); ++Case) {
         Reset();
@@ -531,16 +549,16 @@ static void TestDeferredAdmission(VOID)
         if (Case == 1) { RefuseOperation = MtkPmicBrokerQuery; RefuseInvoke = 1; }
         if (Case == 2) BusyAdmission = 1;
         ULONGLONG Start = Time;
-        CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_DEVICE_BUSY &&
+        CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, MTK_PMIC_LEASE_TRY) == STATUS_DEVICE_BUSY &&
               Pmic.LastAcquireStep == Stages[Case] &&
               Pmic.LastAcquireFailure == STATUS_DEVICE_BUSY &&
               Pmic.LastAcquireUnlock == STATUS_SUCCESS &&
               !Pmic.ModuleLocked && !Pmic.Uncertain && !Pmic.Lease &&
               Locks == 1 && Unlocks == 1 && !Pauses && !Reads && !Writes);
-        CHECK(Time - Start < CONN_PMIC_JOB_100NS);
-        CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_SUCCESS &&
+        CHECK(Time - Start < PMIC_LEASE_JOB_100NS);
+        CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, MTK_PMIC_LEASE_TRY) == STATUS_SUCCESS &&
               Pmic.Lease && Locks == Unlocks && !Pauses);
-        CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS &&
+        CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS &&
               !Pmic.Lease && Locks == Unlocks);
     }
 }
@@ -550,25 +568,25 @@ static void TestAcquireDiagnostics(VOID)
     Reset();
     RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
     RefuseGet = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
-          Pmic.LastAcquireStep == MtkConnPmicStepGetInterface &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Pmic.LastAcquireStep == MtkPmicLeaseStepGetInterface &&
           Pmic.LastAcquireFailure == STATUS_PRM_INTERFACE_INACCESSIBLE &&
           Pmic.LastAcquireUnlock == STATUS_SUCCESS && !Locks && !Unlocks);
     Reset();
     RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
     RefuseQuery = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
-          Pmic.LastAcquireStep == MtkConnPmicStepQueryHandler && Locks == Unlocks);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
+          Pmic.LastAcquireStep == MtkPmicLeaseStepQueryHandler && Locks == Unlocks);
     Reset();
     RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
     RefuseOperation = MtkPmicBrokerQuery;
     RefuseInvoke = 1;
     FailUnlock = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_IO_DEVICE_ERROR &&
-          Pmic.LastAcquireStep == MtkConnPmicStepQueryBroker &&
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_IO_DEVICE_ERROR &&
+          Pmic.LastAcquireStep == MtkPmicLeaseStepQueryBroker &&
           Pmic.LastAcquireFailure == STATUS_PRM_INTERFACE_INACCESSIBLE &&
           Pmic.LastAcquireUnlock == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked && Pmic.Uncertain);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1);
 }
 
 static MTK_PMIC_BROKER_REQUEST GaugeWire(USHORT Operation, ULONGLONG Token, ULONG Address)
@@ -590,11 +608,11 @@ static VOID TestBatteryInterleave(VOID)
     Reset();
     Registers[0x1088] = 0xBEEF;
     Registers[0x1C66] = 0x42;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease && !Pmic.ModuleLocked);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Pmic.Lease && !Pmic.ModuleLocked);
     ULONGLONG ConnLease = Pmic.Lease;
     GUID Guid = PmicHandler;
     unsigned Conn = 0;
-    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Conn) == STATUS_SUCCESS && Conn == 0x42);
+    CHECK(RailRead(&Pmic, 0x1C66, &Conn) == STATUS_SUCCESS && Conn == 0x42);
 
     // A sibling can actually acquire the shared Windows module and complete
     // its first gauge sample while the CONN firmware rail token stays live.
@@ -614,43 +632,17 @@ static VOID TestBatteryInterleave(VOID)
     CHECK(GaugeWire(MtkPmicBrokerReleaseGaugeLease, GaugeLease, 0).Result == MtkPmicBrokerResultSuccess);
     CHECK(ModelUnlock(&Guid) == STATUS_SUCCESS && Locks == Unlocks);
     CHECK(Broker.ConnLeaseToken == ConnLease && !Broker.GaugeLeaseToken);
-    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Conn) == STATUS_SUCCESS && Conn == 0x42);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
+    CHECK(RailRead(&Pmic, 0x1C66, &Conn) == STATUS_SUCCESS && Conn == 0x42);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
 
     // A module with no surviving rail journal may not touch the old rails.
     Reset();
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS);
     ULONGLONG OldLease = Pmic.Lease;
     MtkPmicBrokerInitialize(&Broker);
-    CHECK(MtkConnPmicWrite(&Pmic, 0x1C58, 1) == STATUS_INVALID_DEVICE_STATE &&
+    CHECK(RailWrite(&Pmic, 0x1C58, 1) == STATUS_INVALID_DEVICE_STATE &&
           !Reads && !Writes && Pmic.Lease == OldLease && !Pmic.ModuleLocked &&
           Locks == Unlocks);
-}
-
-static void TestAcquireDiagnostics(VOID)
-{
-    Reset();
-    RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
-    RefuseGet = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
-          Pmic.LastAcquireStep == MtkConnPmicStepGetInterface &&
-          Pmic.LastAcquireFailure == STATUS_PRM_INTERFACE_INACCESSIBLE &&
-          Pmic.LastAcquireUnlock == STATUS_SUCCESS && !Locks && !Unlocks);
-    Reset();
-    RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
-    RefuseQuery = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_PRM_INTERFACE_INACCESSIBLE &&
-          Pmic.LastAcquireStep == MtkConnPmicStepQueryHandler && Locks == Unlocks);
-    Reset();
-    RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
-    RefuseOperation = MtkPmicBrokerQuery;
-    RefuseInvoke = 1;
-    FailUnlock = 1;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_IO_DEVICE_ERROR &&
-          Pmic.LastAcquireStep == MtkConnPmicStepQueryBroker &&
-          Pmic.LastAcquireFailure == STATUS_PRM_INTERFACE_INACCESSIBLE &&
-          Pmic.LastAcquireUnlock == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
 }
 
 ULONG TestMain(VOID)

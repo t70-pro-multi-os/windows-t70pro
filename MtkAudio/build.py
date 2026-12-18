@@ -16,6 +16,7 @@ Runs on the Linux builder under the shared build lock.
 from pathlib import Path
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -165,12 +166,13 @@ def main():
     libraries = [kmdf/x for x in KMDF_LIBRARIES] + [km/x for x in KM_LIBRARIES]
     for path in includes + libraries:
         need(path.exists(), f'pinned toolchain input missing: {path} (run Windows/prepare-toolchain.py)')
-    sources = sorted(p for p in [*here.glob('*.c'), *here.glob('*.cpp')] if not p.stem.endswith('Test'))
-    route_interface = root / 'Windows/MtkButtons/HeadsetRouteInterface.h'
-    wcn_headers = [root / 'Windows/MtkConn' / name for name in
-                   ('BtifDeviceInterface.h', 'ScoInterface.h', 'ScoStream.h')]
-    shared_headers = [route_interface, *wcn_headers, root / "Windows/Tools/T70DriverTrace.h"]
-    headers = sorted(here.glob('*.h')) + shared_headers
+    stage_spec = importlib.util.spec_from_file_location('stage_audio_package', here / 'stage-audio-package.py')
+    stage_module = importlib.util.module_from_spec(stage_spec)
+    stage_spec.loader.exec_module(stage_module)
+    sources = stage_module.production_sources(here)
+    silicon_include = root / 'Silicon/MediaTek/MediaTekPkg/Include'
+    shared_headers = stage_module.shared_headers(here)
+    headers = stage_module.project_headers(here)
     inf_path = here / 'MtkAudio.inf'
     inputs = [*sources, *headers, inf_path, Path(__file__).resolve(), here/'stage-audio-package.py',
               here/'check-kmdf-minimum.py', toolchain/'manifest.json', *libraries]
@@ -197,7 +199,7 @@ def main():
                  # WDK relies on MSVC accepting invalid ## token pastes and intrinsic annotations.
                  '/clang:-Wno-invalid-token-paste', '/clang:-Wno-nonportable-include-path',
                  '/clang:-Wno-ignored-attributes', '/clang:-Werror=incompatible-pointer-types',
-                 '/clang:-ivfsoverlay', '/clang:' + str(overlay), '/showIncludes']
+                 '/clang:-ivfsoverlay', '/clang:' + str(overlay), '/showIncludes', '/I' + str(silicon_include)]
         flags += ['/imsvc' + str(p) for p in includes]
         # Compiler builtin headers (stdint.h, intrin.h, ...) are the only other include root.
         resource = Path(subprocess.check_output(['clang-cl', '/clang:-print-resource-dir'], text=True).strip()).resolve()

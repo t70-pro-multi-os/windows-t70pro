@@ -35,7 +35,7 @@ RADIO_PDO = PORT / "RadioPdo.c"
 SCO_PACKET = PORT / "ScoPacket.c"
 SCO_STREAM = PORT / "ScoStream.c"
 SCO_CVSD = PORT / "ScoCvsd.c"
-PMIC = WINDOWS / "MtkBtif/ConnPmic.c"
+PMIC = WINDOWS / "MtkSpm/PmicLease.c"
 CONN_CORE = [CORE / f"MtkConn{name}.c" for name in ("Boot", "Power", "Rails", "Rom")]
 CONN_CORE.append(CORE / "MtkVcn28Core.c")
 

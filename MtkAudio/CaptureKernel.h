@@ -54,7 +54,7 @@ void MtkCaptureAttemptStage(PDEVICE_OBJECT Pdo,ULONG Stage);
 void MtkCaptureAttemptEnd(PDEVICE_OBJECT Pdo);
 /* Waits at least the given time without spinning. */
 void MtkCaptureSleep(void *Context,uint32_t Microseconds);
-/* The PMIC audio lease (CapturePmic) behind an opaque handle. Open returns
+/* The PMIC audio lease (Windows/MtkSpm/PmicLease.c) behind an opaque handle. Open returns
  * STATUS_PRM_INTERFACE_INACCESSIBLE only before acquiring the module lock.
  * A v12 owner can return a retained handle on failed activation so the
  * caller can finish rollback. A null owner selects the legacy probe path.

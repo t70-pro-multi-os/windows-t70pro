@@ -42,6 +42,26 @@ def need(ok, message):
         raise ValueError(message)
 
 
+def production_sources(here):
+    """Every source compiled into MtkAudio.sys; build.py and the staging check share this list."""
+    own = [p for p in [*here.glob('*.c'), *here.glob('*.cpp')] if not p.stem.endswith('Test')]
+    # The PMIC lease client is shared with MtkConn (one copy, in MtkSpm).
+    return sorted(own) + [here.parent / 'MtkSpm/PmicLease.c']
+
+
+def shared_headers(here):
+    """Headers outside this directory that the driver may include."""
+    windows = here.parent
+    return [windows / 'MtkButtons/HeadsetRouteInterface.h',
+            *[windows / 'MtkConn' / name for name in ('BtifDeviceInterface.h', 'ScoInterface.h', 'ScoStream.h')],
+            windows / 'Tools/T70DriverTrace.h', windows / 'MtkSpm/PmicLease.h',
+            windows.parent / 'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
+
+
+def project_headers(here):
+    return sorted(here.glob('*.h')) + shared_headers(here)
+
+
 def verify_pe(data):
     need(len(data) >= 64 and data[:2] == b'MZ', 'missing DOS header')
     pe = struct.unpack_from('<I', data, 60)[0]
@@ -165,16 +185,11 @@ def stage(report_path, inf_path, output, acf_path=None):
     components = report.get('components')
     need(isinstance(components, list) and components and
          all(x.get('exit') == 0 and x.get('warnings') == 0 for x in components), 'failed/missing components')
-    current_sources = {p.name: sha(p.read_bytes()) for p in root.iterdir()
-                       if p.suffix in ('.c', '.cpp') and not p.stem.endswith('Test')}
+    current_sources = {p.name: sha(p.read_bytes()) for p in production_sources(root)}
     recorded_sources = {x.get('source'): x.get('source_sha256') for x in components}
     need(len(recorded_sources) == len(components) and recorded_sources == current_sources,
          'stale/incomplete production source hashes')
-    wcn_headers = [root.parent / 'MtkConn' / name for name in
-                   ('BtifDeviceInterface.h', 'ScoInterface.h', 'ScoStream.h')]
-    headers = [*root.glob('*.h'), root.parent/'MtkButtons/HeadsetRouteInterface.h',
-               *wcn_headers, root.parent/'Tools/T70DriverTrace.h']
-    current_headers = {p.name: sha(p.read_bytes()) for p in headers}
+    current_headers = {p.name: sha(p.read_bytes()) for p in project_headers(root)}
     need(report.get('project_headers_sha256') == current_headers, 'stale/incomplete header hashes')
     kmdf = report.get('kmdf', {})
     need(kmdf.get('headers') == kmdf.get('libraries') and kmdf.get('libraries') in ('1.33',), 'KMDF build version not recorded')

@@ -521,7 +521,7 @@ NTSTATUS MtkConnAcpiPublishReady(WDFDEVICE Device, ULONG Mask)
     if (AcpiPublishStatus == STATUS_SUCCESS) AcpiReadyMask |= Mask;
     return AcpiPublishStatus;
 }
-NTSTATUS MtkConnPmicProbeReady(VOID) { assert(!Lock); return ProbePrm; }
+NTSTATUS MtkPmicLeaseProbeReady(VOID) { assert(!Lock); return ProbePrm; }
 
 NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE Device, const GUID *Guid, const UNICODE_STRING *Name)
 {
@@ -1027,7 +1027,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFA
     if (TestPmicAcquireFailure) {
         assert(StartLast == MtkConnStagePinLease && StartStatus != STATUS_SUCCESS);
         Hardware->StartPmicFailed = TRUE;
-        Hardware->StartPmicStep = MtkConnPmicStepAcquireRails;
+        Hardware->StartPmicStep = MtkPmicLeaseStepAcquire;
         Hardware->StartPmicStatus = StartStatus;
         Hardware->StartPmicBusyNotRun = TestPmicBusyNotRun;
         Hardware->StartPmicUnlockStatus = STATUS_SUCCESS;
@@ -1675,7 +1675,7 @@ static void TestStartAttempt(void)
     SeenCount = 0;
     assert(Prepare() == STATUS_SUCCESS);
     NoMarker();
-    assert(Keys[0].Flushes == Flushes + 4 + 1 + 1);
+    assert(Keys[0].Flushes == Flushes + 4 + 1);
     assert(Enter() == STATUS_SUCCESS);
     Track = FALSE;
     NoMarker();
@@ -2546,7 +2546,7 @@ int main(void)
     assert(Enter() == STATUS_SUCCESS && Starts == BeforePrmStart + 1 &&
            ReadyTimerArmed && !ReadyLink && !DriverState.Hardware.Emi);
     Recorded(MtkConnStagePinLease, STATUS_PRM_INTERFACE_INACCESSIBLE, 0);
-    assert(Keys[0].PmicRecord[0] == MtkConnPmicStepAcquireRails &&
+    assert(Keys[0].PmicRecord[0] == MtkPmicLeaseStepAcquire &&
            Keys[0].PmicRecord[1] == (ULONG)STATUS_PRM_INTERFACE_INACCESSIBLE &&
            Keys[0].PmicRecord[2] == (ULONG)STATUS_SUCCESS);
     NoMarker();

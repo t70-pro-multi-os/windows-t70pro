@@ -41,3 +41,8 @@ the existing unlock-status field; the raw LockModule field still describes
 only a new LockModule call. Early CONN stop errors also attempt release of
 a known pin, without changing firmware rail ownership or the original stop
 result. An ambiguous pin is never unlocked.
+
+From 0.1.16.20 the PMIC stage is `MTK_PMIC_LEASE_STEP` of the shared lease
+client (`Windows/MtkSpm/PmicLease.h`, also used by MtkAudio). The numbers
+are unchanged: 1 GetInterface, 2 LockModule, 3 QueryHandler, 4 QueryBroker,
+5 Acquire (the CONN rail lease), 6 DrainModule.

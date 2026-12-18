@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "HeadphoneCodec.h"
-#include "CapturePmic.h"
+#include "../MtkSpm/PmicLease.h"
 
 #define HP_POOL_TAG 0x70683754U
 struct _MTK_HEADPHONE_CODEC {
-  MTK_CAPTURE_PMIC Pmic;
+  MTK_PMIC_LEASE Pmic;
   MTK_AUDIO_CODEC_POWER *Power;
   BOOLEAN Touched,Enabled,Shared;
 };
@@ -29,7 +29,7 @@ static NTSTATUS Delay(USHORT Us)
 static NTSTATUS Set(MTK_HEADPHONE_CODEC *Codec,USHORT Address,USHORT Mask,USHORT Value)
 {
   return Codec->Power?MtkAudioCodecUpdate(Codec->Power,MtkCodecHeadphone,Address,Mask,Value):
-                      MtkCapturePmicUpdate(&Codec->Pmic,Address,Mask,Value);
+                      MtkPmicLeaseWrite(&Codec->Pmic,Address,Mask,Value);
 }
 static NTSTATUS Run(MTK_HEADPHONE_CODEC *Codec,const MTK_HP_STEP *Steps,
                     ULONG Count,BOOLEAN Continue)
@@ -181,7 +181,7 @@ NTSTATUS MtkHeadphoneCodecOpen(MTK_AUDIO_CODEC_POWER *Power,MTK_HEADPHONE_CODEC 
   Codec->Power=Power;
   BOOLEAN Retained=FALSE;
   NTSTATUS S=Power?MtkAudioCodecAcquire(Power,MtkCodecHeadphone,&Retained,&Codec->Shared):
-                   MtkHeadphonePmicAcquire(&Codec->Pmic);
+                   MtkPmicLeaseAcquire(&Codec->Pmic,MtkPmicLeaseAudioHeadphone,MTK_PMIC_LEASE_DEFER_BEFORE_LOCK);
   if (S==STATUS_SUCCESS || Retained || Codec->Pmic.ModuleLocked || Codec->Pmic.Lease || Codec->Pmic.Uncertain)
     *Out=Codec;
   else ExFreePoolWithTag(Codec,HP_POOL_TAG);
@@ -197,7 +197,7 @@ NTSTATUS MtkHeadphoneCodecStart(MTK_HEADPHONE_CODEC *Codec)
   ULONG Original;
   if (!Codec || Codec->Touched || Codec->Enabled) return STATUS_INVALID_DEVICE_STATE;
   NTSTATUS S=Codec->Power?MtkAudioCodecRead(Codec->Power,MtkCodecHeadphone,HP_OUT,&Original):
-                          MtkCapturePmicRead(&Codec->Pmic,HP_OUT,&Original);
+                          MtkPmicLeaseRead(&Codec->Pmic,HP_OUT,&Original);
   if (S!=STATUS_SUCCESS) return S;
   if (Original&0x0FFFU) return STATUS_DEVICE_BUSY;
   Codec->Touched=TRUE;
@@ -243,7 +243,7 @@ NTSTATUS MtkHeadphoneCodecClose(MTK_HEADPHONE_CODEC *Codec)
   if (!Codec) return STATUS_SUCCESS;
   if (!MtkHeadphoneCodecQuiet(Codec)) return STATUS_INVALID_DEVICE_STATE;
   NTSTATUS S=Codec->Power?MtkAudioCodecRelease(Codec->Power,MtkCodecHeadphone):
-                          MtkCapturePmicRelease(&Codec->Pmic);
+                          MtkPmicLeaseRelease(&Codec->Pmic);
   if (S==STATUS_SUCCESS) ExFreePoolWithTag(Codec,HP_POOL_TAG);
   return S;
 }

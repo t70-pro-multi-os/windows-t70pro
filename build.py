@@ -345,6 +345,9 @@ if '--pmic-prm-test' in sys.argv:
         w/'MtkSpm/PmicPrm.c',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',
         w/'MtkSpm/RtcEventsPrm.c',w/'MtkSpm/RtcEventsPrm.h',w/'MtkSpm/RtcEventsPrmTests.c',
         w/'MtkSpm/PmicWakeDispatch.c',w/'MtkSpm/PmicWakeDispatch.h',w/'MtkSpm/PmicWakeDispatchTests.c',
+        w/'MtkSpm/PmicLease.c',w/'MtkSpm/PmicLease.h',w/'MtkSpm/PmicLeaseTests.c',
+        root/'Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnRails.c',
+        root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnRails.h',
         root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkRtcEventWire.h',
         root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c',
         root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h',
@@ -379,9 +382,28 @@ if '--pmic-prm-test' in sys.argv:
         str(root/'Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkPmicBroker.c'),
         '-o',str(broker_exe)],check=True)
     broker_result=subprocess.check_output([str(broker_exe)],text=True).strip()
+    # The lease client (MtkConn, MtkAudio) with the CONN rail sequencer and the broker,
+    # compiled with the WDK and run on ARM64. MtkAudio's CapturePmicTest runs the audio leases.
+    lease_flags=[*flags,'/W4','/WX','/DNTDDI_VERSION=0x0A000010','/GS-']
+    lease_source=w/'MtkSpm/PmicLease.c'; lease_test=w/'MtkSpm/PmicLeaseTests.c'
+    run([*lease_flags,str(lease_source),'/Fo'+str(b/'PmicLease.obj')],'PmicLease')
+    lease_objects=[]
+    for source in (lease_test,root/'Silicon/MediaTek/MediaTekPkg/Drivers/MtkUfsPrm/MtkPmicBroker.c',
+                   root/'Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnRails.c'):
+        lease_objects.append(b/(source.stem+'-lease.obj'))
+        run([*lease_flags,'/Gy',str(source),'/Fo'+str(lease_objects[-1])],lease_objects[-1].stem)
+    lease_exe=b/'MtkPmicLeaseTests.exe'
+    run(['lld-link','/nologo','/machine:arm64','/subsystem:native','/entry:TestMain','/nodefaultlib','/opt:ref',
+         '/out:'+str(lease_exe),*[str(x) for x in lease_objects],str(wdk/'Lib/10.0.26100.0/km/ARM64/ntoskrnl.lib')],
+        'MtkPmicLease-tests-link')
+    subprocess.run([str(Python),str(w/'test-request.py'),str(lease_exe),'--test-name','MtkPmicLease',
+        '--report',str(b/'MtkPmicLease-tests.json'),'--production-source',str(lease_source),
+        '--test-source',str(lease_test)],check=True)
+    lease_result=json.loads((b/'MtkPmicLease-tests.json').read_text())
     report={'status':'passed','native_test':native_result,'rtc_events_test':rtc_event_result,
-        'wake_dispatch_test':wake_dispatch_result,'broker_test':broker_result,
-        'scope':'Windows PRM clients and wake dispatcher, firmware PMIC broker and gauge core under ASan/UBSan with synthetic hardware',
+        'wake_dispatch_test':wake_dispatch_result,'broker_test':broker_result,'lease_test':lease_result,
+        'scope':'Windows PRM clients and wake dispatcher, firmware PMIC broker and gauge core under ASan/UBSan with synthetic hardware; '
+                'the PMIC lease client with the CONN rails on ARM64 emulation',
         'source_sha256':{str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sources_to_hash}}
     (b/'MtkSpmPmicPrm-tests.json').write_text(json.dumps(report,indent=2)+'\n')

@@ -1293,8 +1293,9 @@ jack description) connected to the `MtkWaveIn` capture filter.
 - `CaptureUplink.c`: the stock codec and AFE uplink power-up and power-down
   order (supplies, ADC, PGA, bias, MTKAIF TX, ADDA UL, UL1 mixer).
 - `CaptureMemif.c`, `AfeCapture.c`: VUL12 window, format, memif and IRQ13.
-- `CapturePmic.c`, `CaptureCodec.c`: the MT6366 codec registers through the
-  firmware PMIC broker's audio lease (v6), held only while a stream runs.
+- `CaptureCodec.c`: the MT6366 codec registers through the firmware PMIC
+  broker's audio lease (v6), held only while a stream runs. The lease client
+  is the shared `Windows/MtkSpm/PmicLease.c`, the same one MtkConn uses.
 - `CapturePins.c`: the MTKAIF pins must be in their stock state (firmware).
 - `CaptureMiniport.cpp`, `MicTopology.cpp`, `AudioCapture.cpp`: filters,
   stream admission and the hardware owner. Power is on only between
