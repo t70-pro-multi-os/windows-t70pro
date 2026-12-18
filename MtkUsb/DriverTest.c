@@ -3632,6 +3632,35 @@ static VOID UsbTestInterruptOutTimeoutAndBulkZlp(VOID) {
   UsbTestRunDpc();
   CHECK(Slot->CompletionCount==1U && Slot->CompletionStatus==STATUS_SUCCESS && UsbTestRequeueCalls==1U);
 
+  /* At a 1 ms interval a NAKed slice waits for two polls (3 ms with the
+   * margin), less than a bulk slice, and the URB waits for the next poll. */
+  UsbTestInitController();
+  UsbTestInitEndpoint(USB_ENDPOINT_TYPE_INTERRUPT,0x01,8,1);
+  UsbTestEndpoint.Stopped=0;UsbTestDevice.Enabled=1;UsbTestDevice.Address=7;
+  UsbTestExpectedEndpointAddress=0x01;
+  UsbTestExpectedTransferLength=sizeof(Data);
+  UsbTestExpectedTimeout=3U;
+  CHECK(UsbTestExpectedTimeout<USB_DATA_OUT_SLICE_MS);
+  UsbTestCoreResult=MusbTimeout;UsbTestCoreDone=0;
+  memset(&Urb,0,sizeof(Urb));
+  Urb.UrbHeader.Function=URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER;
+  Urb.UrbHeader.Length=sizeof(struct _URB_BULK_OR_INTERRUPT_TRANSFER);
+  Urb.UrbBulkOrInterruptTransfer.TransferBuffer=Data;
+  Urb.UrbBulkOrInterruptTransfer.TransferBufferLength=sizeof(Data);
+  Request=UsbTestNewRequest(0,&Urb);Slot=UsbTestFindRequest(Request);
+  Transfer=NULL;
+  CHECK(UsbNewRequest(&UsbTestController,&UsbTestEndpoint,Request,
+      JobTransfer,&Urb,&Transfer)==STATUS_SUCCESS);
+  UsbTestEndpoint.Pending=TEST_ROOT_INTERRUPT;Slot->OriginQueue=TEST_ROOT_INTERRUPT;
+  UsbRunTransfer(&UsbTestController,&UsbTestEndpoint,Transfer);
+  CHECK(UsbTestDataCalls==1U && UsbTestLastTransferType==MUSB_TRANSFER_INTERRUPT);
+  CHECK(UsbTestRequeueCalls==1U && Slot->CompletionCount==0U && Transfer->Bytes==0U);
+  CHECK(UsbTestEndpoint.NextPoll==UsbTestClock+UsbTestEndpoint.PollUs);
+  UsbTestCoreResult=MusbOk;UsbTestCoreDone=sizeof(Data);
+  UsbRunTransfer(&UsbTestController,&UsbTestEndpoint,Transfer);
+  UsbTestRunDpc();
+  CHECK(Slot->CompletionCount==1U && Slot->CompletionStatus==STATUS_SUCCESS);
+
   UsbTestInitController();
   UsbTestInitEndpoint(USB_ENDPOINT_TYPE_BULK,0x01,64,0);
   UsbTestEndpoint.Stopped=0;UsbTestDevice.Enabled=1;UsbTestDevice.Address=7;

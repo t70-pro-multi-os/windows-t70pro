@@ -771,6 +771,12 @@ TestChargerSink(void)
   Run(25U);
   CHECK(Pd.State == UsbPdSnkToDefault && UsbPdHoldsVbus(&Pd));
   CHECK(S.InputMv == 5000U && S.InputMa == 500U && !Pd.Contract.Valid);
+  /* The reset keeps the state it came in and the messages before it. */
+  CHECK((Pd.HardResetAt & 0xFFFF8000U) == (((uint32_t)UsbPdSnkReady << 24) | 0x18000U));
+  CHECK(Pd.HardResetHistory[USB_PD_HISTORY - 1U] != 0U &&
+        ((Pd.HardResetHistory[USB_PD_HISTORY - 1U] >> 28) & 7U) != USB_PD_FRAME_HARD_RESET);
+  CHECK(((Pd.History[(Pd.HistoryCount - 1U) % USB_PD_HISTORY] >> 28) & 7U) ==
+        USB_PD_FRAME_HARD_RESET);
   Run(300U);
   S.PartnerVbus = 1;
   S.NextId = 0U;
@@ -785,6 +791,9 @@ TestChargerSink(void)
   Run(8000U);
   CHECK(Pd.State == UsbPdSnkDisabled && Pd.HardResetsSent == USB_PD_HARD_RESET_COUNT + 1U);
   CHECK(S.InputMv == 0U && S.InputMa == 0U && S.ErrorRecoveries == 0);
+  /* Later Hard Resets of the run keep the first one's cause. */
+  CHECK(Pd.HardResetAt == (((uint32_t)UsbPdSnkWaitCaps << 24) | 0x8001U));
+  CHECK(Pd.HardResetError == (((uint32_t)UsbPdSnkWaitCaps << 24) | ((uint32_t)UsbPdErrTimeout << 16)));
 
   /* PD 2.0 charger: the revision follows it and no SinkTxOk is needed. */
   Reset(PartnerCharger, 1U, 0);

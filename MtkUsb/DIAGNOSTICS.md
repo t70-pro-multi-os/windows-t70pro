@@ -27,3 +27,25 @@ D0FailedAt, D0Failed, TcStage and D0ExitFailed remain unchanged.
 Debugger IHVDRIVER messages record stages/status from passive paths.
 No additional USB transfers or register accesses are required. Diagnostic
 registry writes are best effort and retain the existing flush rate limit.
+
+## Worker and USB-C timing
+
+* MaxXferUs and MaxXferEp: the longest single PIO transfer in the
+  10-second window, and its endpoint (engine status << 24, device
+  address << 16, endpoint address << 8, type). PeakMaxXferUs and
+  PeakXferEp: the same since start. A NAKing OUT endpoint busy waits for
+  its whole slice (bulk 4 ms, interrupt two polls at most).
+* LastPipeFault: where the last of PipeFaults was (site << 28: 1 close,
+  2 isochronous retire, 3 receive, 4 open, 5 fault with no URB) and the
+  endpoint as above.
+* TcStepPeakUs: the longest USB-C step (charger query, Type-C and PD
+  step, accessory publication) since start; TcQueryPeakUs: the longest
+  charger VBUS query in it. A PD partner waits 24-30 ms for an answer.
+  While a PD sequence is in flight the record and its flush wait until
+  it ends, or one second at most.
+* TcPdHrAt, TcPdHrError, TcPdHrLog0-7: the Hard Reset that began the
+  last run of them, sent or received (state << 24, received << 16,
+  valid bit 15, Hard Reset count), LastError then, and the message log
+  before it, oldest first.
+
+`Platforms/Teclast/t70proPkg/Tools/decode-usb-diag.py` decodes them.

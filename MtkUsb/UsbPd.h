@@ -235,6 +235,14 @@ typedef struct {
   uint32_t LastError;       /* state << 24 | reason << 16 | detail */
   uint32_t History[USB_PD_HISTORY]; /* out << 31 | frame << 28 | header */
   uint32_t HistoryCount;
+  /* The Hard Reset that began the last run of them, sent or received:
+   * HardResetAt = the state it left << 24 | received << 16 | valid (bit 15)
+   * | the Hard Reset count then (a sent one counts itself);
+   * HardResetError = LastError then, and
+   * HardResetHistory = History then, oldest first. The reset and the
+   * recovery after it overwrite LastError and History. */
+  uint32_t HardResetAt, HardResetError;
+  uint32_t HardResetHistory[USB_PD_HISTORY];
 } USB_PD;
 
 /* Why LastError was set (bits 23:16). */

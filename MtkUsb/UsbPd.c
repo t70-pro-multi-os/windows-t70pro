@@ -104,6 +104,28 @@ Record(USB_PD *Pd, uint32_t Out, uint8_t Frame, uint16_t Header)
     (Out << 31) | ((uint32_t)(Frame & 7U) << 28) | (uint32_t)Header;
 }
 
+/* Before a Hard Reset is recorded: keep why it came, unless it follows
+ * another Hard Reset with no message between them. */
+static void
+NoteHardReset(USB_PD *Pd, uint32_t Received)
+{
+  unsigned I, Count;
+
+  if (Pd->HistoryCount != 0U &&
+      ((Pd->History[(Pd->HistoryCount - 1U) % USB_PD_HISTORY] >> 28) & 7U) ==
+        USB_PD_FRAME_HARD_RESET) {
+    return;
+  }
+  Pd->HardResetAt = ((uint32_t)Pd->State << 24) | (Received << 16) | 0x8000U |
+                    (Pd->HardResetCount & 0xFFU);
+  Pd->HardResetError = Pd->LastError;
+  Count = Pd->HistoryCount < USB_PD_HISTORY ? Pd->HistoryCount : USB_PD_HISTORY;
+  for (I = 0U; I < USB_PD_HISTORY; ++I) {
+    Pd->HardResetHistory[I] =
+      I < Count ? Pd->History[(Pd->HistoryCount - Count + I) % USB_PD_HISTORY] : 0U;
+  }
+}
+
 static void
 ResetProtocol(USB_PD *Pd)
 {
@@ -218,6 +240,7 @@ SendHardReset(USB_PD *Pd)
 {
   uint8_t Transmit = PD_TX_HARD_RESET;
 
+  NoteHardReset(Pd, 0U);
   Pd->HardResetsSent++;
   Record(Pd, 1U, USB_PD_FRAME_HARD_RESET, 0U);
   ResetProtocol(Pd);
@@ -292,6 +315,7 @@ Poll(USB_PD *Pd, int *HardReset)
   Clear = (uint16_t)(Alert & PD_ALERT_TX_ALL);
   if (Alert & PD_ALERT_HARD_RESET) {
     *HardReset = 1;
+    NoteHardReset(Pd, 1U);
     Pd->HardResetsReceived++;
     Record(Pd, 0U, USB_PD_FRAME_HARD_RESET, 0U);
     ResetProtocol(Pd);
