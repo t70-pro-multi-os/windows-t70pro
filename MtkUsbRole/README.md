@@ -19,3 +19,24 @@ Build the unsigned client and run the lease and hardware transition tests with t
     T70_WINDOWS_URS=1 bash Platforms/Teclast/t70proPkg/build.sh acpi
 
 A full-Windows install needs the B2/B3 packages, both URS role clients and a USB function composition. The new dock path uses MtkUsbConnector 0.1.0.4 and MtkUsbUrsHost 0.3.14.11 together. PC enumeration, dock operation and charging while transferring data remain tablet tests.
+
+## Offline role diagnostics
+
+The passive callbacks record transition evidence under
+`HKLM\SYSTEM\CurrentControlSet\Services\MtkUsbRole\Parameters\Diag`.
+`RoleSetV1`, `ParkV1`, `DrainV1`, `D0ExitV1` and `ReleaseV1`
+each have a separate `FailureV1` variant (for example, `RoleSetFailureV1`).
+These fixed slots retain the latest sampled result, not a chronological log,
+and limit writes to one per second per slot. Compare interrupt-time values
+only within one boot. Inspect PnP events alongside them to establish chronology.
+
+Each REG_BINARY value is 16 little-endian DWORDs: version (1), length (64),
+NTSTATUS, phase, requested role, assigned URS role, reported URS event,
+current route, connector generation (low/high), flags, platform transition
+result, cleanup platform result, cleanup route NTSTATUS, and interrupt time
+(low/high in 100-ns units). Requested role: 0 neutral, 1 host, 2 function.
+Flags bits 0–5: child holds lease, clock live, data lines released, detach
+required, lease online, lease faulted. A result of 0xffffffff was not taken.
+Phases 1–13: role event check, begin, power up, recover, core init, neutral,
+route, confirm function, target transition, stale completion, drain,
+power down, release. Registry errors do not affect the role result.

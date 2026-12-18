@@ -20,6 +20,25 @@
 static const GUID GUID_DEVINTERFACE_MTK_USB_ROLE_V1 =
   {0xc643b1da,0xc84e,0x432c,{0x96,0x15,0x25,0x3d,0x88,0x3c,0xe0,0x8c}};
 
+/* Offline diagnostic ABI: fixed little-endian DWORDs, never pointers or tokens. */
+enum { DiagRoleSet, DiagPark, DiagDrain, DiagD0Exit, DiagRelease, DiagCount };
+enum { PhaseReport=1, PhaseBegin, PhasePowerUp, PhaseRecover, PhaseInitialize,
+       PhaseNeutral, PhaseRoute, PhaseConfirm, PhaseTransition, PhaseStale,
+       PhaseDrain, PhasePowerDown, PhaseRelease };
+typedef struct {
+  ULONG Version, Bytes, Status, Phase, Requested, Assigned, Reported, Route;
+  ULONG GenerationLo, GenerationHi, Flags, Platform, CleanupPlatform, CleanupRoute;
+  ULONG TimeLo, TimeHi;
+} ROLE_DIAG;
+C_ASSERT(sizeof(ROLE_DIAG)==64);
+
+static ROLE_DIAG RoleDiagInit(void)
+{
+  ROLE_DIAG Record={0};
+  Record.Platform=Record.CleanupPlatform=Record.CleanupRoute=MAXULONG;
+  return Record;
+}
+
 typedef struct {
   ROLE_BOARD Board;
   WDFWAITLOCK Gate;
@@ -52,6 +71,7 @@ typedef struct {
   uint64_t ProgrammingToken;
   MTK_MUSB_ROLE_ROUTE ProgrammingRoute;
   BOOLEAN ClockLive, DataReleased;
+  DECLSPEC_ALIGN(8) volatile LONG64 DiagLast[DiagCount][2];
 } ROLE_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(ROLE_DEVICE, RoleDevice)
 
@@ -71,6 +91,48 @@ static EVT_WDF_WORKITEM RoleWorker;
 static EVT_WDF_TIMER RoleTimer;
 static EVT_URS_DEVICE_FILTER_RESOURCE_REQUIREMENTS RoleFilterResources;
 static EVT_URS_SET_ROLE RoleSet;
+
+/* Gate held at snapshot time; leave the controller completely untouched. */
+static void RoleDiagSnapshot(ROLE_DEVICE *D, ROLE_DIAG *Record, ULONG Requested, NTSTATUS Status)
+{
+  ULONGLONG Time=KeQueryInterruptTime();
+  Record->Version=1;
+  Record->Bytes=sizeof(*Record);
+  Record->Status=(ULONG)Status;
+  Record->Requested=Requested;
+  Record->Assigned=(ULONG)D->Assigned;
+  Record->Reported=(ULONG)D->Reported;
+  Record->TimeLo=(ULONG)Time;
+  Record->TimeHi=(ULONG)(Time>>32);
+  WdfSpinLockAcquire(D->Lock);
+  Record->Route=(ULONG)D->Route;
+  Record->GenerationLo=(ULONG)D->PortState.Generation;
+  Record->GenerationHi=(ULONG)(D->PortState.Generation>>32);
+  Record->Flags=(D->LeaseState.Lease?1U:0U)|(D->ClockLive?2U:0U)|(D->DataReleased?4U:0U)|
+      (D->DetachRequired?8U:0U)|(D->LeaseState.Online?16U:0U)|(D->LeaseState.Faulted?32U:0U);
+  WdfSpinLockRelease(D->Lock);
+}
+
+/* PASSIVE_LEVEL only, with no controller locks held. Separate failure budget
+ * preserves the first failed attempt even immediately after success. */
+static void RoleDiagPublish(ROLE_DEVICE *D, ULONG Lane, ROLE_DIAG *Record)
+{
+  static PCWSTR const Keys[DiagCount][2]={
+    {L"RoleSetV1",L"RoleSetFailureV1"},{L"ParkV1",L"ParkFailureV1"},
+    {L"DrainV1",L"DrainFailureV1"},{L"D0ExitV1",L"D0ExitFailureV1"},
+    {L"ReleaseV1",L"ReleaseFailureV1"}
+  };
+  ULONG Failure=NT_SUCCESS((NTSTATUS)Record->Status)?0U:1U;
+  volatile LONG64 *Last=&D->DiagLast[Lane][Failure];
+  LONG64 Now=(LONG64)(((ULONGLONG)Record->TimeHi<<32)|Record->TimeLo)+1;
+  LONG64 Prior=InterlockedCompareExchange64(Last,0,0);
+  if (Prior&&Now-Prior<10000000LL) return;
+  if (InterlockedCompareExchange64(Last,Now,Prior)!=Prior) return;
+  (void)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES,L"MtkUsbRole\\Parameters");
+  (void)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES,L"MtkUsbRole\\Parameters\\Diag");
+  (void)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,L"MtkUsbRole\\Parameters\\Diag",
+      (PWSTR)Keys[Lane][Failure],REG_BINARY,Record,sizeof(*Record));
+}
 
 static void RoleSignal(ROLE_DEVICE *D)
 {
@@ -302,11 +364,12 @@ static NTSTATUS RoleRecoverHardware(ROLE_DEVICE *D)
 
 /* Passive gate held. A transition cannot start until all prior child MMIO
  * and its interrupt have drained. The core checks that the engines agree. */
-static NTSTATUS RoleProgram(ROLE_DEVICE *D, MTK_USB_ROLE Role)
+static NTSTATUS RoleProgram(ROLE_DEVICE *D, MTK_USB_ROLE Role, ROLE_DIAG *Diag)
 {
   uint64_t Token;
   NTSTATUS Status;
   MTK_MUSB_PLATFORM_STATUS Result;
+  if (Diag) Diag->Phase=PhaseBegin;
   WdfSpinLockAcquire(D->Lock);
   Token=MtkUsbRoleBegin(&D->LeaseState,Role);
   D->ProgrammingRoute=D->Route;
@@ -316,10 +379,12 @@ static NTSTATUS RoleProgram(ROLE_DEVICE *D, MTK_USB_ROLE Role)
 
   D->ProgrammingToken=Token;
   D->DataReleased=FALSE;
+  if (Diag) Diag->Phase=PhasePowerUp;
   Status=RoleBoardPowerUp(&D->Board);
   D->ClockLive=NT_SUCCESS(Status);
   if (!D->ClockLive) goto Done;
   if (D->Hardware.Role==MtkMusbRoleFaulted) {
+    if (Diag) Diag->Phase=PhaseRecover;
     Status=RoleRecoverHardware(D);
     if (!NT_SUCCESS(Status)) goto Done;
   }
@@ -327,6 +392,7 @@ static NTSTATUS RoleProgram(ROLE_DEVICE *D, MTK_USB_ROLE Role)
     MTK_MUSB_ROLE_IO Io={D->Registers,MTK_MUSB_PLATFORM_CONTROLLER_BASE,&D->Board.PhyCore,
       D->Board.HostTuning,D,RoleProof,RoleBoardDelay};
     Result=MtkMusbRoleInitialize(&D->Hardware,&Io);
+    if (Diag) { Diag->Phase=PhaseInitialize; Diag->Platform=(ULONG)Result; }
     if (Result!=MtkMusbPlatformSuccess) {
       Status=STATUS_DEVICE_CONFIGURATION_ERROR;
       goto Done;
@@ -334,20 +400,24 @@ static NTSTATUS RoleProgram(ROLE_DEVICE *D, MTK_USB_ROLE Role)
   }
 
   Result=MtkMusbRoleTransition(&D->Hardware,Token,MtkMusbRoleNeutral,MtkMusbRoleNoRoute);
+  if (Diag) { Diag->Phase=PhaseNeutral; Diag->Platform=(ULONG)Result; }
   if (Result!=MtkMusbPlatformSuccess) {
     Status=STATUS_IO_DEVICE_ERROR;
     goto Done;
   }
+  if (Diag) Diag->Phase=PhaseRoute;
   Status=RoleBoardRoute(&D->Board,Role==MtkUsbRoleNone?MtkMusbRoleNoRoute:D->ProgrammingRoute);
   if (!NT_SUCCESS(Status)||Role==MtkUsbRoleNone) goto Done;
 
   if (Role==MtkUsbRoleFunction) {
+    if (Diag) Diag->Phase=PhaseConfirm;
     Status=D->Port?D->PortApi.ConfirmFunction(D->PortApi.Header.Context,&D->ProofPort):STATUS_DEVICE_NOT_READY;
     if (!NT_SUCCESS(Status)) goto Done;
     D->DataReleased=TRUE;
   }
   Result=MtkMusbRoleTransition(&D->Hardware,Token,
       Role==MtkUsbRoleHost?MtkMusbRoleHost:MtkMusbRoleDevice,D->ProgrammingRoute);
+  if (Diag) { Diag->Phase=PhaseTransition; Diag->Platform=(ULONG)Result; }
   if (Result!=MtkMusbPlatformSuccess)
     Status=Result==MtkMusbPlatformNotReady?STATUS_DEVICE_NOT_READY:STATUS_IO_DEVICE_ERROR;
 Done:
@@ -356,12 +426,17 @@ Done:
   WdfSpinLockRelease(D->Lock);
   if (!Current&&D->ClockLive) {
     /* Both stacks are out. Isolate a stale route before another attempt. */
-    if (D->Hardware.Role!=MtkMusbRoleFaulted&&D->Hardware.Io.Phy)
-      (void)MtkMusbRoleTransition(&D->Hardware,Token,MtkMusbRoleNeutral,MtkMusbRoleNoRoute);
-    (void)RoleBoardRoute(&D->Board,MtkMusbRoleNoRoute);
+    if (D->Hardware.Role!=MtkMusbRoleFaulted&&D->Hardware.Io.Phy) {
+      MTK_MUSB_PLATFORM_STATUS Cleanup=MtkMusbRoleTransition(
+          &D->Hardware,Token,MtkMusbRoleNeutral,MtkMusbRoleNoRoute);
+      if (Diag) Diag->CleanupPlatform=(ULONG)Cleanup;
+    }
+    NTSTATUS CleanupRoute=RoleBoardRoute(&D->Board,MtkMusbRoleNoRoute);
+    if (Diag) Diag->CleanupRoute=(ULONG)CleanupRoute;
     D->DataReleased=FALSE;
   }
   D->ProgrammingToken=0;
+  if (Diag&&NT_SUCCESS(Status)&&!Current) Diag->Phase=PhaseStale;
   return NT_SUCCESS(Status)&&!Current?STATUS_DEVICE_NOT_READY:Status;
 }
 
@@ -377,7 +452,9 @@ static NTSTATUS RoleSet(WDFDEVICE Device, URS_ROLE Requested)
   (void)WdfWaitLockAcquire(D->Gate,NULL);
   BOOLEAN Reported=Role==MtkUsbRoleNone||
       D->Reported==(Role==MtkUsbRoleHost?UrsHardwareEventPortTypeDfp:UrsHardwareEventPortTypeUfp);
-  NTSTATUS Status=Reported?RoleProgram(D,Role):STATUS_DEVICE_NOT_READY;
+  ROLE_DIAG Record=RoleDiagInit();
+  Record.Phase=PhaseReport;
+  NTSTATUS Status=Reported?RoleProgram(D,Role,&Record):STATUS_DEVICE_NOT_READY;
   if (NT_SUCCESS(Status)) {
     D->Assigned=Requested;
     D->RetryAfter=0;
@@ -387,8 +464,10 @@ static NTSTATUS RoleSet(WDFDEVICE Device, URS_ROLE Requested)
     D->DetachRequired=TRUE;
     WdfSpinLockRelease(D->Lock);
   }
+  RoleDiagSnapshot(D,&Record,(ULONG)Role,Status);
   WdfWaitLockRelease(D->Gate);
   RoleSignal(D);
+  RoleDiagPublish(D,DiagRoleSet,&Record);
   return Status;
 }
 
@@ -408,7 +487,12 @@ static VOID RoleWorker(WDFWORKITEM Work)
         D->Reported==UrsHardwareEventDetach,D->DetachRequired,
         D->Assigned!=UrsRoleNone||D->Hardware.Role==MtkMusbRoleFaulted||
         (D->Reported==UrsHardwareEventDetach&&D->Hardware.Role==MtkMusbRoleUnknown));
+    BOOLEAN Draining=D->LeaseState.Lease!=0&&
+        (D->Reported==UrsHardwareEventDetach||D->DetachRequired);
     WdfSpinLockRelease(D->Lock);
+    ROLE_DIAG Record=RoleDiagInit();
+    ULONG Lane=DiagCount;
+    NTSTATUS Status=STATUS_SUCCESS;
     URS_HARDWARE_EVENT Event=UrsHardwareEventNone;
 
     /* URS marks the old PDO missing without waiting for its D0Exit. Report
@@ -419,7 +503,9 @@ static VOID RoleWorker(WDFWORKITEM Work)
       Event=UrsHardwareEventDetach;
       break;
     case MtkUsbRoleParkController:
-      if (NT_SUCCESS(RoleProgram(D,MtkUsbRoleNone))) {
+      Lane=DiagPark;
+      Status=RoleProgram(D,MtkUsbRoleNone,&Record);
+      if (NT_SUCCESS(Status)) {
         D->Assigned=UrsRoleNone;
         WdfSpinLockAcquire(D->Lock);
         D->DetachRequired=FALSE;
@@ -433,11 +519,14 @@ static VOID RoleWorker(WDFWORKITEM Work)
         Event=Action==MtkUsbRoleReportHost?UrsHardwareEventPortTypeDfp:UrsHardwareEventPortTypeUfp;
       break;
     case MtkUsbRoleWait:
+      if (Draining) { Lane=DiagDrain; Record.Phase=PhaseDrain; Status=STATUS_DEVICE_BUSY; }
       break;
     }
     if (Event!=UrsHardwareEventNone) D->Reported=Event;
+    if (Lane!=DiagCount) RoleDiagSnapshot(D,&Record,MtkUsbRoleNone,Status);
     WdfWaitLockRelease(D->Gate);
     if (Event!=UrsHardwareEventNone) UrsReportHardwareEvent(D->Board.Device,Event);
+    if (Lane!=DiagCount) RoleDiagPublish(D,Lane,&Record);
   }
   InterlockedExchange(&D->Working,0);
   if (InterlockedCompareExchange(&D->Pending,0,0)) RoleSignal(D);
@@ -498,7 +587,7 @@ static NTSTATUS RolePrepareGrant(ROLE_DEVICE *D, MTK_USB_ROLE Role, URS_ROLE Ass
   *Observation=D->LeaseState.Observation;
   WdfSpinLockRelease(D->Lock);
   if (!Valid) return STATUS_DEVICE_NOT_READY;
-  return Reprogram?RoleProgram(D,Role):STATUS_SUCCESS;
+  return Reprogram?RoleProgram(D,Role,NULL):STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI RoleAcquireFunction(PVOID Context, MTK_USB_FN_KICK *Kick, PVOID KickContext,
@@ -756,9 +845,14 @@ static NTSTATUS RoleD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
   BOOLEAN Held=D->LeaseState.Lease!=0;
   WdfSpinLockRelease(D->Lock);
   NTSTATUS Status=Held?STATUS_DEVICE_BUSY:STATUS_SUCCESS;
+  ROLE_DIAG Record=RoleDiagInit();
+  Record.Phase=PhaseDrain;
   if (!Held&&D->ClockLive) {
-    Status=RoleProgram(D,MtkUsbRoleNone);
-    if (NT_SUCCESS(Status)) Status=RoleBoardPowerDown(&D->Board);
+    Status=RoleProgram(D,MtkUsbRoleNone,&Record);
+    if (NT_SUCCESS(Status)) {
+      Record.Phase=PhasePowerDown;
+      Status=RoleBoardPowerDown(&D->Board);
+    }
     if (NT_SUCCESS(Status)) {
       D->ClockLive=FALSE;
       RtlZeroMemory(&D->Hardware,sizeof(D->Hardware));
@@ -770,7 +864,9 @@ static NTSTATUS RoleD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     D->DetachRequired=FALSE;
     WdfSpinLockRelease(D->Lock);
   }
+  RoleDiagSnapshot(D,&Record,MtkUsbRoleNone,Status);
   WdfWaitLockRelease(D->Gate);
+  RoleDiagPublish(D,DiagD0Exit,&Record);
   return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
@@ -789,12 +885,17 @@ static NTSTATUS RoleReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     RoleUnbind(D);
   }
   if (!Held) RoleBoardRelease(&D->Board);
+  NTSTATUS Status=Held?STATUS_DEVICE_BUSY:STATUS_SUCCESS;
+  ROLE_DIAG Record=RoleDiagInit();
+  Record.Phase=Held?PhaseDrain:PhaseRelease;
+  RoleDiagSnapshot(D,&Record,MtkUsbRoleNone,Status);
   WdfWaitLockRelease(D->Gate);
   if (Target) {
     WdfIoTargetClose(Target);
     WdfObjectDelete(Target);
   }
-  return (NTSTATUS)T70_TRACE_RESULT(Held?STATUS_DEVICE_BUSY:STATUS_SUCCESS);
+  RoleDiagPublish(D,DiagRelease,&Record);
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static NTSTATUS RoleAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
