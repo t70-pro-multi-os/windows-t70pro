@@ -356,6 +356,22 @@ enum {
 };
 
 static UNICODE_STRING mDischargedValueName = MTK_BATTERY_VALUE_NAME(L"MtkBatteryDischarged");
+static UNICODE_STRING mBusyValueName = MTK_BATTERY_VALUE_NAME(L"MtkBatteryPmicBusy");
+
+/* MtkBatteryPmicBusy: the PMIC busy trace of this driver image and when it
+ * was saved. Decode it with
+ * Platforms/Teclast/t70proPkg/Tools/decode-pmic-busy.py. */
+#define MTK_BATTERY_BUSY_FAST_WRITES 8U
+typedef struct {
+  MTK_PMIC_BUSY_TRACE Trace;
+  uint32_t MsSinceBoot;
+  uint32_t Writes;
+} MTK_BATTERY_BUSY_RECORD;
+typedef char MTK_BATTERY_BUSY_RECORD_SIZE_IS_172[
+  (sizeof(MTK_BATTERY_BUSY_RECORD) == 172) ? 1 : -1];
+static BOOLEAN mBusyBaselineDone;
+static uint32_t mBusyWrites, mBusyTotal, mBusyBattery;
+static ULONGLONG mBusyTime100ns;
 
 static NTSTATUS
 BatteryRegistryWrite (
@@ -433,6 +449,46 @@ BatteryRegistryReadQword (
   }
   RtlCopyMemory(Value, Info->Data, sizeof(ULONGLONG));
   return STATUS_SUCCESS;
+}
+
+/* Caller holds SampleLock. Saves the PMIC busy trace with no need for a
+ * good sample: once when the driver first samples, at once when Busy is
+ * first counted, then while the counters grow at most every 10 s for the
+ * first records and every 10 minutes after that. */
+static VOID
+BatteryBusyTraceCommit (
+  MTK_BATTERY_DEVICE *Device,
+  ULONGLONG Now
+  )
+{
+  MTK_BATTERY_BUSY_RECORD Record;
+  ULONGLONG Interval;
+
+  MtkSpmPmicPrmReadBusyTrace(&Record.Trace);
+  if (mBusyBaselineDone) {
+    if (Record.Trace.Total == mBusyTotal &&
+        Record.Trace.BatteryBusy == mBusyBattery) {
+      return;
+    }
+    Interval = mBusyWrites <= MTK_BATTERY_BUSY_FAST_WRITES ?
+               MTK_BATTERY_DIAG_INTERVAL_100NS :
+               MTK_BATTERY_DIAG_HEARTBEAT_100NS;
+    if ((mBusyTotal != 0 || mBusyBattery != 0) &&
+        Now - mBusyTime100ns < Interval) {
+      return;
+    }
+  }
+  Record.MsSinceBoot = (uint32_t)(Now / 10000U);
+  Record.Writes = mBusyWrites + 1U;
+  if (!NT_SUCCESS(BatteryRegistryWrite(Device, &mBusyValueName, REG_BINARY,
+                                       &Record, sizeof(Record)))) {
+    return;
+  }
+  mBusyBaselineDone = TRUE;
+  mBusyWrites++;
+  mBusyTotal = Record.Trace.Total;
+  mBusyBattery = Record.Trace.BatteryBusy;
+  mBusyTime100ns = Now;
 }
 
 /* Caller holds SampleLock. */
@@ -612,6 +668,7 @@ BatterySample (
   WdfWaitLockRelease(Device->StateLock);
   Snapshot = MtkSpmPmicPrmReadBatterySnapshotSeed(
     &Pmic, &TemperatureInvalid, &VoltageOnly, ColdAnchor ? &SocPercent : NULL);
+  BatteryBusyTraceCommit(Device, Now);
   if (Diagnose) {
     Device->Diag.SnapshotResult = Snapshot;
     Device->TraceFlags |= MTK_BATTERY_TRACE_SNAPSHOT;
@@ -1123,6 +1180,10 @@ BatteryD0Exit (
   Context->CacheTime100ns = 0;
   MtkBatteryCoreSuspend(&Context->Core);
   WdfWaitLockRelease(Context->StateLock);
+  /* Polling was stopped and all device locks have been dropped. This only
+     retries a known, previously refused module release, never gauge I/O. */
+  MALI_RESULT Drain = MtkSpmPmicPrmDrainKnownLock();
+  T70_TRACE_STAGE(1, Drain, TargetState);
   DbgPrintEx(DPFLTR_IHVDRIVER_ID, NT_SUCCESS(StopStatus) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
              "MtkBattery: D0 exit to %lu charger stop 0x%08lx\n", (ULONG)TargetState, (ULONG)StopStatus);
   return (NTSTATUS)T70_TRACE_RESULT(StopStatus);
@@ -1248,6 +1309,8 @@ BatteryReleaseHardware (
     }
   }
   WdfWaitLockRelease(Context->ClassLock);
+  MALI_RESULT Drain = MtkSpmPmicPrmDrainKnownLock();
+  T70_TRACE_STAGE(2, Drain, 0);
   return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 

@@ -17,6 +17,10 @@ typedef struct {
     uint16_t TopStatus;
 } MTK_PMIC_KEY_IRQ_SNAPSHOT;
 
+/* Passive, non-replaying cleanup of this image's explicitly retained PRM
+   module pin. Does not recover a quarantined or in-flight transaction. */
+MALI_RESULT MtkSpmPmicPrmDrainKnownLock(void);
+
 MALI_RESULT MtkSpmPmicPrmRead16(uint32_t Address,uint16_t *Value);
 MALI_RESULT MtkSpmPmicPrmWrite16(uint32_t Address,uint16_t Value);
 /* Returns one brokered, read-only key-state snapshot. This does not W1C the
@@ -109,5 +113,70 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotSeed(
 MALI_RESULT MtkSpmPmicPrmReadBatteryCurrentRaw(uint16_t *Raw);
 /* Returns the stock gauge integer unit using MT6789 parser-scaled current calibration; not mA. */
 MALI_RESULT MtkSpmPmicPrmReadBatteryCurrentStockUnits(int32_t *StockUnits);
+
+/*
+ * Busy boundary trace (diagnostic only). It records where a MaliBusy answer
+ * came from, so that a held PRM module lock, a busy firmware broker and a
+ * busy PMIC register can be told apart on the device.
+ */
+#define MTK_PMIC_BUSY_TRACE_MAGIC 0x59534250u
+#define MTK_PMIC_BUSY_TRACE_VERSION 1u
+enum {
+    MtkPmicBusySourceOther=0,      /* no finer source; Detail is a site number or 0 */
+    MtkPmicBusySourceLocalClient,  /* this image's own client gate is in use */
+    MtkPmicBusySourceLocalBattery, /* this image's battery read gate is in use; Detail is the gate */
+    MtkPmicBusySourcePrm,          /* prm.sys did not run the call; Detail is the raw NTSTATUS */
+    MtkPmicBusySourceWire,         /* the firmware broker answered Busy */
+    MtkPmicBusySourceWireResult,   /* the final broker result maps to Busy */
+    MtkPmicBusySourceGauge,        /* gauge lease or gauge core in use; Detail is the site */
+    MtkPmicBusySourceRegister,     /* a PMIC register says busy; Detail is (site<<16)|value */
+    MtkPmicBusySourceCount
+};
+enum {
+    MtkPmicBusyPhaseNone=0,
+    MtkPmicBusyPhaseLock,      /* LockModule */
+    MtkPmicBusyPhaseQuery,
+    MtkPmicBusyPhaseAcquire,   /* Acquire lease and rail requests */
+    MtkPmicBusyPhaseOperation, /* Begin, Step and Resume */
+    MtkPmicBusyPhaseAck,
+    MtkPmicBusyPhaseRelease,
+    MtkPmicBusyPhaseUnlock,    /* UnlockModule */
+    MtkPmicBusyPhaseCount
+};
+typedef struct {
+    uint8_t Source;
+    uint8_t Phase;
+    uint8_t Operation; /* broker operation, 0xff when none */
+    uint8_t Wire;      /* (State<<4)|Result of the reply, 0xff when none */
+    uint32_t Detail;
+} MTK_PMIC_BUSY_EVENT;
+typedef struct {
+    uint32_t Magic;
+    uint16_t Version;
+    uint16_t Size;
+    uint32_t Total;
+    uint32_t BySource[MtkPmicBusySourceCount];
+    uint32_t ByPhase[MtkPmicBusyPhaseCount];
+    MTK_PMIC_BUSY_EVENT First;
+    MTK_PMIC_BUSY_EVENT Last;
+    uint32_t LockOk;
+    uint32_t LockRefused;
+    uint32_t LastLockStatus;
+    uint32_t UnlockOk;
+    uint32_t UnlockRefused;
+    uint32_t LastUnlockStatus;
+    uint32_t InvokeNotRun; /* handler not run for a reason other than Busy */
+    uint32_t LastInvokeStatus;
+    uint32_t ClientState;
+    uint32_t LockKept;
+    uint32_t BatteryCalls; /* battery snapshot calls */
+    uint32_t BatteryBusy;
+    uint32_t BatteryBusyUnattributed;
+    uint32_t BatteryLastResult;
+    MTK_PMIC_BUSY_EVENT BatteryFirst; /* cause of the first Busy snapshot */
+    MTK_PMIC_BUSY_EVENT BatteryLast;  /* cause of the latest Busy snapshot */
+} MTK_PMIC_BUSY_TRACE;
+typedef char MTK_PMIC_BUSY_TRACE_SIZE_IS_164[(sizeof(MTK_PMIC_BUSY_TRACE)==164)?1:-1];
+void MtkSpmPmicPrmReadBusyTrace(MTK_PMIC_BUSY_TRACE *Trace);
 
 #endif
