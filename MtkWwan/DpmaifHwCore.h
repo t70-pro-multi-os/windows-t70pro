@@ -50,6 +50,7 @@ typedef struct {
   uint32_t Index, LastValue, LastValueValid;
 } MTK_DPMAIF_HW_EXEC_DIAG;
 
+/* Read32 and Write32 are predicates: nonzero means success; zero means I/O failure. */
 typedef int (*MTK_DPMAIF_HW_READ32)(
   void *Context, uint8_t Region, uint32_t Offset, uint32_t *Value);
 typedef int (*MTK_DPMAIF_HW_WRITE32)(

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#include "MdmData.h"
+#include "MdmDataIo.h"
 #include "DpmaifDescriptor.h"
 
 #define MDM_DATA_TAG 'dDkM'
@@ -17,38 +17,9 @@
 #define AO_PIT_PRODUCER 0x428U
 #define PD_BAT_ADD 0x104U
 #define PD_PIT_ADD 0x124U
-#define PD_DRB_ADD 0x0b0U
-#define PD_DRB_CONSUMER 0x060U
-#define ADD_BUSY 0x80000000U
 #define ADD_FRAGMENT 0x00010000U
 
 static const ULONG RxStride[] = {MTK_DPMAIF_V1_PKT_BUFFER_BYTES, MTK_DPMAIF_V1_FRG_BUFFER_BYTES};
-
-static int Read(void *Context, uint8_t Region, uint32_t Offset, uint32_t *Value)
-{
-    MDM_DATA *D = Context;
-    if (Region >= RTL_NUMBER_OF(D->Registers) || !D->Registers[Region] ||
-        Offset >= PAGE_SIZE || (Offset & 3U))
-        return -1;
-    *Value = READ_REGISTER_ULONG(D->Registers[Region] + Offset / sizeof(ULONG));
-    return *Value == MAXULONG ? -1 : 0;
-}
-
-static int Write(void *Context, uint8_t Region, uint32_t Offset, uint32_t Value)
-{
-    MDM_DATA *D = Context;
-    if (Region >= RTL_NUMBER_OF(D->Registers) || !D->Registers[Region] ||
-        Offset >= PAGE_SIZE || (Offset & 3U))
-        return -1;
-    WRITE_REGISTER_ULONG(D->Registers[Region] + Offset / sizeof(ULONG), Value);
-    return 0;
-}
-
-static int PollStep(void *Context)
-{
-    MDM_DATA *D = Context;
-    return ++D->Polls < 100000U;
-}
 
 static NTSTATUS Allocate(MDM_DATA *D, ULONG Bytes, MTK_DPMAIF_COMMON_BUFFER *Buffer)
 {
@@ -58,7 +29,7 @@ static NTSTATUS Allocate(MDM_DATA *D, ULONG Bytes, MTK_DPMAIF_COMMON_BUFFER *Buf
 NTSTATUS MdmDataPrepare(MDM_DATA *D, PDEVICE_OBJECT Pdo)
 {
     KeInitializeSpinLock(&D->Lock);
-    D->Io = (MTK_DPMAIF_HW_IO){D, Read, Write, PollStep};
+    D->Io = (MTK_DPMAIF_HW_IO){D, DpmaifRead32, DpmaifWrite32, PollStep};
     D->Queues = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*D->Queues) * MDM_MAX_SESSIONS, MDM_DATA_TAG);
     if (!D->Queues)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -229,15 +200,6 @@ BOOLEAN MdmDataInterrupt(MDM_DATA *D)
     return Result.Claimed != 0;
 }
 
-static BOOLEAN Doorbell(MDM_DATA *D, uint32_t Offset, uint32_t Count, uint32_t Select)
-{
-    uint32_t Value;
-    if (Read(D, MtkDpmaifHwRegionPdUl, Offset, &Value) || (Value & ADD_BUSY))
-        return FALSE;
-    KeMemoryBarrier();
-    return Write(D, MtkDpmaifHwRegionPdUl, Offset, ADD_BUSY | Select | Count) == 0;
-}
-
 static void PublishCredits(MDM_DATA *D)
 {
     if (D->Credit[RX_FRAG] && Doorbell(D, PD_BAT_ADD, D->Credit[RX_FRAG], ADD_FRAGMENT))
@@ -317,23 +279,6 @@ static ULONG FinishPacket(MDM_DATA *D)
     return Ready;
 }
 
-static BOOLEAN ReclaimTx(MDM_DATA *D, BOOLEAN *Advanced)
-{
-    uint32_t Raw;
-    if (Read(D, MtkDpmaifHwRegionPdUl, PD_DRB_CONSUMER, &Raw))
-        return FALSE;
-    /* HW counts 32-bit words. Reclaim completed packet pairs only. */
-    uint32_t ReadAt = (Raw & 0xffffU) / 2U & ~1U;
-    if (ReadAt >= TX_ENTRIES)
-        return FALSE;
-    const uint32_t Mask = TX_ENTRIES - 1;
-    if (((ReadAt - D->TxRead) & Mask) > ((D->TxWrite - D->TxRead) & Mask))
-        return FALSE;
-    *Advanced = ReadAt != D->TxRead;
-    D->TxRead = ReadAt;
-    return TRUE;
-}
-
 ULONG MdmDataService(MDM_DATA *D, BOOLEAN *TxAvailable)
 {
     ULONG Notify = 0;
@@ -345,7 +290,7 @@ ULONG MdmDataService(MDM_DATA *D, BOOLEAN *TxAvailable)
 
     uint32_t Producer;
     if (!ReclaimTx(D, TxAvailable) ||
-        Read(D, MtkDpmaifHwRegionAoUl, AO_PIT_PRODUCER, &Producer) ||
+        !DpmaifRead32(D, MtkDpmaifHwRegionAoUl, AO_PIT_PRODUCER, &Producer) ||
         (Producer & 0xffffU) >= PIT_ENTRIES)
         goto Fault;
     Producer &= 0xffffU;
