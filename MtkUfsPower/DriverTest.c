@@ -167,6 +167,13 @@ static BOOLEAN TestRtlEqualUnicodeString(PCUNICODE_STRING,PCUNICODE_STRING,BOOLE
 #define ExGetPrmInterface TestExGetPrmInterface
 #define RtlEqualUnicodeString TestRtlEqualUnicodeString
 
+static PVOID TestAllocateError(PVOID,UCHAR);
+static VOID TestWriteError(PVOID);
+#undef IoAllocateErrorLogEntry
+#undef IoWriteErrorLogEntry
+#define IoAllocateErrorLogEntry TestAllocateError
+#define IoWriteErrorLogEntry TestWriteError
+
 static ULONG MockLifecycleDebug(ULONG Component,ULONG Level,PCSTR Format,...) {
     (void)Component; (void)Level; (void)Format;
     return 0;
@@ -246,6 +253,24 @@ static IO_STACK_LOCATION IoctlStack;
 
 #define CHECK(Expression) do { MtkUfsPowerAssertionCount++; Checks++; if(!(Expression) && !FailureLine) FailureLine=__LINE__; } while(0)
 
+static ULONG ErrorAttempts,ErrorWrites;
+static BOOLEAN ErrorAllocFail;
+__declspec(align(8)) static UCHAR ErrorBuffer[UFS_DIAG_ENTRY_SIZE];
+static UFS_DIAG_RECORD LastError;
+static PVOID TestAllocateError(PVOID Object,UCHAR Size) {
+  CHECK(Object==&FilterDevice && Size==sizeof(ErrorBuffer) && !MiniportLockHeld && !PrmModuleLockDepth);
+  ++ErrorAttempts;
+  return ErrorAllocFail?NULL:ErrorBuffer;
+}
+static VOID TestWriteError(PVOID Entry) {
+  PIO_ERROR_LOG_PACKET Packet=Entry;
+  CHECK(Entry==ErrorBuffer && !MiniportLockHeld && !PrmModuleLockDepth &&
+        Packet->ErrorCode==UFS_DIAG_EVENT && Packet->DumpDataSize==sizeof(LastError));
+  RtlCopyMemory(&LastError,Packet->DumpData,sizeof(LastError));
+  CHECK(LastError.Magic==UFS_DIAG_MAGIC && LastError.Version==1 &&
+        LastError.Sequence==Packet->SequenceNumber && LastError.Status==(ULONG)Packet->FinalStatus);
+  ++ErrorWrites;
+}
 static VOID ResetModel(VOID) {
   /* Test-only isolation; production has no PRM session reset or unlock path. */
   RtlZeroMemory(&mInterface,sizeof(mInterface));
@@ -265,6 +290,7 @@ static VOID ResetModel(VOID) {
   PhysicalDevice.DeviceType=FILE_DEVICE_DISK;
   LowerDevice.DeviceType=FILE_DEVICE_DISK;
   LowerDevice.StackSize=1;
+  ErrorAttempts=ErrorWrites=0; ErrorAllocFail=FALSE;
   CurrentIrql=PASSIVE_LEVEL; FakeTime=1; LowerPowerStatus=LowerPowerReturnStatus=STATUS_SUCCESS;
   PrmApiFailure=STATUS_SUCCESS; PrmFailureOperation=MAXULONG; MiniFailureOperation=MAXULONG;
   PrmLockFailure=PrmQueryFailure=PrmInvokeFailure=PrmUnlockFailure=STATUS_SUCCESS;
@@ -1145,8 +1171,33 @@ static VOID TestPnpLifecycle(VOID) {
         PrmModuleLockDepth==0 && PrmLockCount==PrmUnlockCount && TestPrmTryUpdate()==STATUS_SUCCESS);
 }
 
+static VOID TestOfflinePowerDiagnostics(VOID) {
+  ResetModel(); AddFilter();
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS && ErrorWrites==0);
+  LowerPowerStatus=STATUS_IO_DEVICE_ERROR;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_IO_DEVICE_ERROR && ErrorWrites==1 &&
+        LastError.Sequence==2 && LastError.TargetState==PowerDeviceD0 && (LastError.Flags&8) &&
+        (LastError.Seen&(1U<<UfsDiagLowerPower)) &&
+        LastError.Slot[UfsDiagLowerPower].Detail==3 &&
+        LastError.Slot[UfsDiagLowerPower].Raw==(ULONG)STATUS_IO_DEVICE_ERROR);
+  for(ULONG N=0;N<UFS_DIAG_BUDGET+2;++N)
+    CHECK(PowerIrp(&FilterDevice,PowerDeviceD0)==STATUS_DEVICE_NOT_READY);
+  CHECK(ErrorAttempts==UFS_DIAG_BUDGET && ErrorWrites==UFS_DIAG_BUDGET);
+  ResetModel(); AddFilter();
+  PrmEfiFailure=TRUE;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)!=STATUS_SUCCESS && ErrorWrites==1 &&
+        (LastError.Seen&(1U<<UfsDiagPrm)) &&
+        LastError.Slot[UfsDiagPrm].Raw==MAXULONG &&
+        LastError.Slot[UfsDiagPrm].Detail==MtkUfsPowerQuery);
+  ResetModel(); AddFilter();
+  ErrorAllocFail=TRUE;
+  LowerPowerStatus=STATUS_IO_DEVICE_ERROR;
+  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_IO_DEVICE_ERROR && ErrorAttempts==1 && !ErrorWrites);
+}
+
 ULONG TestMain(VOID) {
   MtkUfsPowerAssertionCount=0; Checks=0; FailureLine=0;
+  TestOfflinePowerDiagnostics();
   TestRemoveDrainsLower();
   TestRemoveQueuedPower();
   TestMiniportDeadline();
