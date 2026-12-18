@@ -9,9 +9,11 @@ here=Path(__file__).resolve().parent
 root=here.parents[1]
 inf=(here/'MtkWwan.inf').read_text()
 driver=(here/'Driver.c').read_text()
-asl=(root/'Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl').read_text()
+asl=(root/'Windows/MtkWwan/Tests/Fixtures/LegacyCellular.asl').read_text()
 memory_map=(root/'Platforms/Teclast/t70proPkg/Library/MemoryMapLib/MemoryMapLib.c').read_text()
 acpi_dir=root/'Silicium-ACPI/Platforms/Teclast/t70pro'
+modem_asl=(acpi_dir/'Modem.asl').read_text()
+mdm_inf=(here/'MtkMdm.inf').read_text()
 memory_ranges=[]
 for source_path in sorted(acpi_dir.glob('*.asl')):
     source_text=re.sub(r'//.*$', '', source_path.read_text(), flags=re.M)
@@ -54,6 +56,13 @@ memory_ranges_disjoint=all(
 usb_handoff=next((r for r in memory_ranges if r[0]==0x43F7F100),None)
 ccci_handoff=next((r for r in memory_ranges if r[0]==0x43F7F180),None)
 checks={
+ 'legacy_and_live_acpi_bindings_are_distinct':(
+     re.search(r'Device\s*\(MDM0\).*?Name\s*\(_HID,\s*"HANA67B8"\)',modem_asl,re.S) is not None
+     and r'ACPI\HANA67B8' in mdm_inf and r'ACPI\HANA67B8' not in inf
+     and not any(re.search(r'Name\s*\(_HID,\s*"HANA679[78]"\)',p.read_text())
+                 for p in acpi_dir.glob('*.asl'))
+     and 'Modem.asl' in (acpi_dir/'AcpiTables.inf').read_text()
+     and 'Cellular.asl' not in (acpi_dir/'AcpiTables.inf').read_text()),
  'net_setup_class':'Class=Net' in inf and 'ClassGuid={4D36E972-E325-11CE-BFC1-08002BE10318}' in inf,
  'acpi_hana6797_binding':'ACPI\\HANA6797' in inf and
      re.search(r'Device\s*\(DPM0\).*?Name\s*\(_HID,\s*\"HANA6797\"\)',asl,re.S) is not None,
@@ -89,7 +98,7 @@ checks={
      memory_ranges_disjoint and usb_handoff is not None and
      usb_handoff[1]-usb_handoff[0]==0x40 and
      ccci_handoff is not None and ccci_handoff[1]-ccci_handoff[0]==0x40 and
-     'Memory32Fixed (ReadOnly, 0x43F7F180, 0x40)' in asl and
+     'Memory32Fixed (ReadOnly, 0x43F7F180, 0x40)' in modem_asl and
      'Memory32Fixed (ReadOnly, 0x43F7F100, 0x40)' in
          (acpi_dir/'DSDT.asl').read_text()),
  'firmware_reserves_md1_handoff':(

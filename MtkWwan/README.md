@@ -87,6 +87,11 @@ mapping reference stays held until PutScatterGatherList, and adapter release
 returns busy while any mapping or common buffer remains outstanding. The raw
 descriptor codec continues to represent the full 40-bit wire field.
 
+**Legacy build only.** The build checks the pinned historical ACPI reference in
+`Tests/Fixtures/LegacyCellular.asl`; it is not compiled into the current firmware.
+Current EFI exposes MDM0/HANA67B8 to MtkMdm. Do not add the split devices
+alongside MDM0 or retarget this INF: the two designs claim the same modem resources.
+
 MtkWwan is an NDIS miniport INF/SYS bound to ACPI HANA6797 (DPM0) and
 HANA6798 (CCF0). The tablet stock DT (`mt6789-modem.dtsi`) sets
 `mediatek,dpmaif_ver = <1>`, so `ccci_hif_dpmaif_comm.c` runs

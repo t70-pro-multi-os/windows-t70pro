@@ -226,12 +226,12 @@ def verify_dpmaif_reference(root):
             'f41b4504be841dc8b70043316323f1b825eb32f5980b8379548e1b2343cbaf7b',
     }
     hashes={}
-    acpi_resource_path=root/'Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl'
+    acpi_resource_path=root/'Windows/MtkWwan/Tests/Fixtures/LegacyCellular.asl'
     acpi_resource_digest=hashlib.sha256(acpi_resource_path.read_bytes()).hexdigest()
     expected_acpi_resource_digest='8d38fe5c48adaafac2e4dcabe0fcf4e8275240692903dc56cc0e65f81a54b2f2'
     if acpi_resource_digest!=expected_acpi_resource_digest:
         raise SystemExit('HANA6797/HANA6798 ACPI resource map changed; review the WWAN map')
-    hashes['Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl']=acpi_resource_digest
+    hashes['Windows/MtkWwan/Tests/Fixtures/LegacyCellular.asl']=acpi_resource_digest
     for path,expected_digest in expected.items():
         source=subprocess.check_output(['git','-C',str(kernel),'show','HEAD:'+path])
         digest=hashlib.sha256(source).hexdigest()
@@ -317,7 +317,7 @@ if wwan_ring_test:
                          root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkCcciMemoryHandoff.h',
                          w/'MtkWwan/CcciMemoryHandoffTest.c',
                          w/'MtkWwan/CcciRingTest.c',w/'MtkWwan/test-ring.py',
-                         root/'Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl')}}
+                         root/'Windows/MtkWwan/Tests/Fixtures/LegacyCellular.asl')}}
     (b/'CcciRing-verification.json').write_text(json.dumps(report,indent=2)+'\n')
     print(host_result)
     print(f"ARM64 CCCI ring object: {ring_obj.stat().st_size} bytes")
@@ -1052,7 +1052,7 @@ elif thermal:
     source_files += [w/'MtkThermal/ThermalIo.h',w/'MtkBtif/Thermal.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h']
     source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in
                      ('MtkThermalCore.h','MtkGaugeCore.h','MtkPmicBroker.h')]
-elif wwan_driver: source_files += [w/'MtkWwan/MtkWwan.inf',w/'MtkWwan/test-package.py',w/'MtkWwan/test-ring.py',w/'MtkWwan/test-oid.py',w/'MtkWwan/NdisOidCallbackHarness.c',w/'MtkWwan/CcciMemoryHandoffTest.c',w/'MtkWwan/NdisCallbackCore.h',w/'MtkWwan/NdisCallbackCoreTest.c',w/'MtkWwan/DpmaifResources.h',w/'MtkWwan/DpmaifLayout.h',w/'MtkWwan/DpmaifLayoutTest.c',w/'MtkWwan/DpmaifHwCore.h',w/'MtkWwan/DpmaifHwCoreTest.c',w/'MtkWwan/DpmaifDma.h',w/'MtkWwan/DpmaifWdmDma.h',w/'MtkWwan/DpmaifSgCore.h',w/'MtkWwan/DpmaifTxPacket.h',w/'MtkWwan/DpmaifDescriptor.h',w/'MtkWwan/DpmaifRing.h',w/'MtkWwan/DpmaifBatCore.h',w/'MtkWwan/DpmaifBatCoreTest.c',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkCcciMemoryHandoff.h',root/'Platforms/Teclast/t70proPkg/Library/MemoryMapLib/MemoryMapLib.c',root/'Platforms/Teclast/t70proPkg/Tests/RuntimeMemoryTest.c',root/'Platforms/Teclast/t70proPkg/verify-acpi.py',root/'Silicium-ACPI/Platforms/Teclast/t70pro/Cellular.asl']
+elif wwan_driver: source_files += [w/'Tools/T70DriverTrace.h',w/'MtkWwan/MtkWwan.inf',w/'MtkWwan/test-package.py',w/'MtkWwan/test-ring.py',w/'MtkWwan/test-oid.py',w/'MtkWwan/NdisOidCallbackHarness.c',w/'MtkWwan/CcciMemoryHandoffTest.c',w/'MtkWwan/NdisCallbackCore.h',w/'MtkWwan/NdisCallbackCoreTest.c',w/'MtkWwan/DpmaifResources.h',w/'MtkWwan/DpmaifLayout.h',w/'MtkWwan/DpmaifLayoutTest.c',w/'MtkWwan/DpmaifHwCore.h',w/'MtkWwan/DpmaifHwCoreTest.c',w/'MtkWwan/DpmaifDma.h',w/'MtkWwan/DpmaifWdmDma.h',w/'MtkWwan/DpmaifSgCore.h',w/'MtkWwan/DpmaifTxPacket.h',w/'MtkWwan/DpmaifDescriptor.h',w/'MtkWwan/DpmaifRing.h',w/'MtkWwan/DpmaifBatCore.h',w/'MtkWwan/DpmaifBatCoreTest.c',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkCcciMemoryHandoff.h',root/'Platforms/Teclast/t70proPkg/Library/MemoryMapLib/MemoryMapLib.c',root/'Platforms/Teclast/t70proPkg/Tests/RuntimeMemoryTest.c',root/'Platforms/Teclast/t70proPkg/verify-acpi.py',root/'Windows/MtkWwan/Tests/Fixtures/LegacyCellular.asl']
 elif himax: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/HimaxCore.h',
     w/'HimaxTouch/InputReport.h',w/'HimaxTouch/ReportDescriptor.h']
 else: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkI2cCore.h']
@@ -1081,7 +1081,7 @@ if framework_entry_proof is not None: report['framework_entry_validation']=frame
 if boot_inf_validation is not None: report['boot_inf_source_check']={'status':'passed','output':boot_inf_validation}
 if wwan_driver:
     report['wwan_host_test']=wwan_host_result
-    report['wwan_package_binding_check']={'status':'passed','output':wwan_package_validation}
+    report['wwan_package_binding_check']={'status':'passed','scope':'legacy fixture only; current firmware binds MtkMdm, not MtkWwan','output':wwan_package_validation}
     report['kernel_reference']=dpmaif_reference
 if battery:
     report['battery_core_host_test']=battery_core_validation
