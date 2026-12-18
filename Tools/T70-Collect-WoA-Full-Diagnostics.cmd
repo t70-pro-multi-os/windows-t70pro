@@ -35,7 +35,7 @@ function BoardValue([string]$name,$v) {
     return (Value $v)
 }
 function Note($err) { Line ('  Not available: ' + $err.Exception.Message) }
-Line 'T70 Pro Windows full device diagnostic v7'
+Line 'T70 Pro Windows full device diagnostic v8'
 Line ('CollectedUtc: ' + [datetime]::UtcNow.ToString('o'))
 $stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
 $unique = [guid]::NewGuid().ToString('N').Substring(0,6)
@@ -75,7 +75,17 @@ foreach ($id in $ids) {
                 Line ('ACPI\' + $id + '\' + $inst.PSChildName + ' [' + $suffix + ']')
                 foreach ($field in ($fields | Sort-Object Name)) {
                     $read[$id + ':' + $field.Name] = $field.Value
-                    if ($field.Name -eq 'MtkBatteryDiag' -and $field.Value -is [byte[]] -and $field.Value.Length -le 4096) {
+                    if ($field.Name -match '^MtkI2cD0(?:Entry|Exit)(?:Fail)?Diag$' -and $field.Value -is [byte[]]) {
+                        $blob = $field.Value
+                        if ($blob.Length -eq 56 -and [BitConverter]::ToUInt32($blob,0) -eq 1 -and [BitConverter]::ToUInt32($blob,4) -eq 56) {
+                            $phase = [BitConverter]::ToUInt32($blob,8)
+                            $phases = @('unknown','active-guard','resources','IRDY','IRCK','IRRS','clock-range','controller-init','controller-stop')
+                            $label = if ($phase -lt $phases.Count) { $phases[$phase] } else { 'unknown' }
+                            $time = '<invalid FILETIME>'
+                            try { $time = [DateTime]::FromFileTimeUtc([BitConverter]::ToInt64($blob,40)).ToString('o') } catch {}
+                            Line ('  {0}: phase={1}({2}) powerState={3} status=0x{4:X8} rawStatus=0x{5:X8} IRDY={6} clockHz={7} flags=0x{8:X} recordUtc={9} uptime100ns={10}' -f $field.Name,$label,$phase,[BitConverter]::ToUInt32($blob,12),[BitConverter]::ToUInt32($blob,16),[BitConverter]::ToUInt32($blob,20),[BitConverter]::ToUInt32($blob,24),[BitConverter]::ToUInt32($blob,28),[BitConverter]::ToUInt32($blob,32),$time,[BitConverter]::ToUInt64($blob,48))
+                        } else { Line ('  ' + $field.Name + ': <invalid record header>') }
+                    } elseif ($field.Name -eq 'MtkBatteryDiag' -and $field.Value -is [byte[]] -and $field.Value.Length -le 4096) {
                         Line ('  MtkBatteryDiag: ' + ([BitConverter]::ToString($field.Value) -replace '-',''))
                         $blob = $field.Value
                         if ($blob.Length -ge 52 -and [BitConverter]::ToUInt32($blob,0) -eq 0x4454424D -and

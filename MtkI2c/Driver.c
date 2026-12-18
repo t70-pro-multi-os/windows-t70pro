@@ -451,36 +451,80 @@ NTSTATUS PrepareHardware(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resource
 Failed:
   ReleaseResources(D); return (NTSTATUS)T70_TRACE_RESULT(S);
 }
-NTSTATUS D0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
-    T70_TRACE_POWER(Previous);
-  DEVICE_CONTEXT *D=DeviceContext(Device); ULONG Clock,Ready; NTSTATUS S;
-  MI_IO Io={D,ReadRegister,WriteRegister,NowUs,DelayUs,Fence,IsCancelled,WaitForEvent};
-  UNREFERENCED_PARAMETER(Previous);
-  /* IRRS checks current pin, parent clock and idle DMA state before it
-   * restores this controller's wrapper clock. */
-  if (D->Active) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
-  if (D->Pinned || !D->Registers || !D->DmaRegisters || !D->Buffer || !D->Interrupt)
-    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
-  S=FirmwareInteger(D,"IRDY",&Ready); if (!NT_SUCCESS(S) || Ready!=1) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
-  S=FirmwareInteger(D,"IRCK",&Clock); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
-  if (!Clock && (!D->Core.Io.Read || (D->Core.DmaSafe && !D->Core.Ready))) {
-    S=FirmwareInteger(D,"IRRS",&Clock);
-    if (S==STATUS_OBJECT_NAME_NOT_FOUND) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
-    if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+/* Persist one fixed record per direction/outcome per controller. No bus payloads;
+ * registry errors must not change the power callback's status. */
+enum I2C_POWER_STAGE {
+  I2cAlreadyActive=1, I2cResourcesMissing, I2cProviderReady, I2cClockRead,
+  I2cClockRestore, I2cClockRange, I2cControllerInit, I2cControllerStop
+};
+typedef struct {
+  ULONG Version, Bytes, Stage, PowerState;
+  ULONG Status, RawStatus, Ready, Clock;
+  ULONG Flags, Reserved;
+  ULONGLONG SystemTime, InterruptTime;
+} I2C_POWER_RECORD;
+C_ASSERT(sizeof(I2C_POWER_RECORD)==56);
+static NTSTATUS RecordPower(DEVICE_CONTEXT *D,BOOLEAN Enter,ULONG Stage,
+    WDF_POWER_DEVICE_STATE State,NTSTATUS S,NTSTATUS Raw,ULONG Ready,ULONG Clock) {
+  WDFKEY Key; UNICODE_STRING Name; LARGE_INTEGER Time;
+  I2C_POWER_RECORD Record={0};
+  if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return (NTSTATUS)T70_TRACE_RESULT(S);
+  T70_TRACE_STAGE(Stage,S,Raw);
+  Record.Version=1; Record.Bytes=sizeof(Record); Record.Stage=Stage;
+  Record.PowerState=(ULONG)State; Record.Status=(ULONG)S; Record.RawStatus=(ULONG)Raw;
+  Record.Ready=Ready; Record.Clock=Clock;
+  Record.Flags=(D->Pinned?1U:0U)|(D->Core.DmaSafe?2U:0U)|(D->Active?4U:0U);
+  KeQuerySystemTime(&Time);
+  Record.SystemTime=(ULONGLONG)Time.QuadPart; Record.InterruptTime=KeQueryInterruptTime();
+  RtlInitUnicodeString(&Name,Enter
+    ? (NT_SUCCESS(S)?L"MtkI2cD0EntryDiag":L"MtkI2cD0EntryFailDiag")
+    : (NT_SUCCESS(S)?L"MtkI2cD0ExitDiag":L"MtkI2cD0ExitFailDiag"));
+  if (NT_SUCCESS(WdfDeviceOpenRegistryKey(D->Device,PLUGPLAY_REGKEY_DEVICE,KEY_SET_VALUE,
+                                        WDF_NO_OBJECT_ATTRIBUTES,&Key))) {
+    (VOID)WdfRegistryAssignValue(Key,&Name,REG_BINARY,sizeof(Record),&Record);
+    WdfRegistryClose(Key);
   }
-  if (Clock<1000000 || Clock>1000000000) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
-  S=Convert(MiInitialize(&D->Core,&Io,Clock,400000));
-  if (!D->Core.DmaSafe && D->Core.Io.Read) PinDma(D);
-  if (NT_SUCCESS(S)) D->Active=TRUE;
   return (NTSTATUS)T70_TRACE_RESULT(S);
 }
+NTSTATUS D0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
+  T70_TRACE_POWER(Previous);
+  DEVICE_CONTEXT *D=DeviceContext(Device);
+  ULONG Clock=MAXULONG,Ready=MAXULONG,Stage;
+  NTSTATUS S,Raw=STATUS_SUCCESS;
+  MI_IO Io={D,ReadRegister,WriteRegister,NowUs,DelayUs,Fence,IsCancelled,WaitForEvent};
+  /* IRRS checks current pin, parent clock and idle DMA state before it
+   * restores this controller's wrapper clock. */
+  Stage=I2cAlreadyActive; S=STATUS_INVALID_DEVICE_STATE;
+  if (D->Active) goto Done;
+  Stage=I2cResourcesMissing; S=STATUS_DEVICE_NOT_READY;
+  if (D->Pinned || !D->Registers || !D->DmaRegisters || !D->Buffer || !D->Interrupt) goto Done;
+  Stage=I2cProviderReady; Raw=FirmwareInteger(D,"IRDY",&Ready);
+  if (!NT_SUCCESS(Raw) || Ready!=1) goto Done;
+  Stage=I2cClockRead; Raw=S=FirmwareInteger(D,"IRCK",&Clock);
+  if (!NT_SUCCESS(S)) goto Done;
+  if (!Clock && (!D->Core.Io.Read || (D->Core.DmaSafe && !D->Core.Ready))) {
+    Stage=I2cClockRestore; Raw=S=FirmwareInteger(D,"IRRS",&Clock);
+    if (S==STATUS_OBJECT_NAME_NOT_FOUND) S=STATUS_DEVICE_NOT_READY;
+    if (!NT_SUCCESS(S)) goto Done;
+  }
+  Stage=I2cClockRange; S=STATUS_DEVICE_NOT_READY;
+  if (Clock<1000000 || Clock>1000000000) goto Done;
+  Stage=I2cControllerInit;
+  S=Convert(MiInitialize(&D->Core,&Io,Clock,400000));
+  Raw=S;
+  if (!D->Core.DmaSafe && D->Core.Io.Read) PinDma(D);
+  if (NT_SUCCESS(S)) D->Active=TRUE;
+Done:
+  return RecordPower(D,TRUE,Stage,Previous,S,Raw,Ready,Clock);
+}
 NTSTATUS D0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
-    T70_TRACE_POWER(Target);
+  T70_TRACE_POWER(Target);
   DEVICE_CONTEXT *D=DeviceContext(Device); NTSTATUS S=STATUS_SUCCESS;
-  UNREFERENCED_PARAMETER(Target); WdfWaitLockAcquire(D->Lock,NULL);
+  WdfWaitLockAcquire(D->Lock,NULL);
   D->Active=FALSE; if (D->Core.Io.Read) S=Convert(MiStop(&D->Core));
   if (!NT_SUCCESS(S)) PinDma(D);
-  WdfWaitLockRelease(D->Lock); return (NTSTATUS)T70_TRACE_RESULT(S);
+  WdfWaitLockRelease(D->Lock);
+  return RecordPower(D,FALSE,I2cControllerStop,Target,S,S,MAXULONG,MAXULONG);
 }
 NTSTATUS ReleaseHardware(WDFDEVICE Device,WDFCMRESLIST Resources) {
     T70_TRACE_ENTRY();
