@@ -25,8 +25,17 @@ function Value($v) {
     if ($v -is [long] -or $v -is [uint64]) { return ('{0} (0x{0:X16})' -f $v) }
     return '<non-scalar omitted>'
 }
+# Only known board-owned diagnostic blobs; do not export arbitrary binary registry content.
+$boardBinary = '^(?:MtkButtonsDiag|MtkCameraHubDiag|MtkRenderDiag|MtkSensorsDiag|MtkWlanDiag|MtkBtifVendorDiag|MtkFindAdapter|MtkInit|MtkIo)$'
+function BoardValue([string]$name,$v) {
+    if ($name -match $boardBinary -and $v -is [byte[]]) {
+        if ($v.Length -le 4096) { return ([BitConverter]::ToString($v) -replace '-','') }
+        return ('<board blob exceeds 4096 bytes: ' + $v.Length + '>')
+    }
+    return (Value $v)
+}
 function Note($err) { Line ('  Not available: ' + $err.Exception.Message) }
-Line 'T70 Pro Windows full device diagnostic v5'
+Line 'T70 Pro Windows full device diagnostic v6'
 Line ('CollectedUtc: ' + [datetime]::UtcNow.ToString('o'))
 $stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
 $unique = [guid]::NewGuid().ToString('N').Substring(0,6)
@@ -96,7 +105,7 @@ foreach ($id in $ids) {
                             }
                         }
                     } else {
-                        Line ('  ' + $field.Name + ': ' + (Value $field.Value))
+                        Line ('  ' + $field.Name + ': ' + (BoardValue $field.Name $field.Value))
                         if ($field.Name -match '(?:Status|Result)$' -and (Value $field.Value) -match '0x(?:80000011|C0EE0202|C0EE0204)\b') {
                             $busyEvidence.Add($id + ': ' + $field.Name + ' = ' + (Value $field.Value))
                         }
@@ -107,13 +116,16 @@ foreach ($id in $ids) {
     } catch { Note $_ }
 }
 Line ''
-Line '=== SD, USB and CPU service diagnostics ==='
+Line '=== Board service diagnostics ==='
 $servicesRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+$usbDiagFields = '^(?:MtkUsb(?:Prev)?(?:Prepare|Release|Resume)(?:Stage|Detail|Status)|(?:Prev)?(?:Stage|TcStage|D0Failed|D0FailedAt|D0ExitFailed)|TcPdLog[0-7]|Core|D0ExitFailed|D0FailedAt|Devctl|DevicePortInterface|InKiB|Initialize|MaxGapUs|MaxWorkUs|MtkUsbResumeStage|MtkUsbResumeStatus|OlderStage|OlderTcStage|Packets|Passes|PeakMaxGapUs|PeakMaxWorkUs|PeakSpinPermille|PeakWorkPermille|PhyDtm1|PipeFaults|PipeOpens|PipeRefusals|Pipes|Port|Power|Processors|Record|SpinPermille|Stage|Starts|Step|TakeOver|TcAccessories|TcAccessory|TcAccessoryCalls|TcAttach|TcDetach|TcFault|TcLast|TcPartner|TcPd|TcPdCounts|TcPdError|TcPdPdo|TcPdRdo|TcPdResets|TcPdTx|TcPins|TcPort|TcPowerUps|TcProbes|TcRaAttach|TcRaTimeout|TcRaWait|TcRxOk|TcRxRetry|TcRxStatus|TcSink|TcSinkInput|TcStage|TcState|TcStopLate|TcValue|TcVconn|WorkPermille|Works)$'
 $serviceDiagnostics = @(
+    @{Path='MtkGpio'; Fields='^MtkGpioDiag$'},
+    @{Path='HimaxTouch'; Fields='^HmDiag$'},
     @{Path='MtkCpu\Parameters'; Fields='^DeepIdle(?:Policy|Cap|Confirmed|Running|Strikes|Fallbacks|LastFailure|Boots|BootFlags|BootLevel|RecordStatus)$'},
-    @{Path='MtkSd'; Fields='^(?:MtkSdInit(?:Stage|Detail|Status)|MtkSlotInit|MtkSlot|MtkSdIo)$'},
-    @{Path='MtkUsb\Parameters\Diag'; Fields='^(?:MtkUsb(?:Prev)?(?:Prepare|Release|Resume)(?:Stage|Detail|Status)|(?:Prev)?(?:Stage|TcStage|D0Failed|D0FailedAt|D0ExitFailed))$'},
-    @{Path='MtkUsbConnector\Parameters\Diag'; Fields='^(?:MtkUsb(?:Prev)?(?:Prepare|Release|Resume)(?:Stage|Detail|Status)|(?:Prev)?(?:Stage|TcStage|D0Failed|D0FailedAt|D0ExitFailed))$'}
+    @{Path='MtkSd'; Fields='^(?:MtkSdInit(?:Stage|Detail|Status)|MtkSlotInit|MtkSlot|MtkSdIo|MtkSdEntry|MtkSdSlots)$'},
+    @{Path='MtkUsb\Parameters\Diag'; Fields=$usbDiagFields},
+    @{Path='MtkUsbConnector\Parameters\Diag'; Fields=$usbDiagFields}
 )
 foreach ($entry in $serviceDiagnostics) {
     try {
@@ -157,12 +169,33 @@ foreach ($entry in $serviceDiagnostics) {
     } catch { Note $_ }
 }
 Line ''
+Line '=== UFS exact StorPort diagnostic records ==='
+$ufs = Join-Path $enum 'HANA678B'
+if (Test-Path -LiteralPath $ufs) {
+    foreach ($instance in Get-ChildItem -LiteralPath $ufs) {
+        try {
+            $base = Join-Path $instance.PSPath 'Device Parameters'
+            if (-not (Test-Path -LiteralPath $base)) { continue }
+            $candidates = @(Get-Item -LiteralPath $base) + @(Get-ChildItem -LiteralPath $base -Recurse -Depth 2 | Select-Object -First 32)
+            foreach ($key in $candidates) {
+                foreach ($n in @('MtkFindAdapter','MtkInit','MtkIo')) {
+                    $v = $key.GetValue($n)
+                    if ($null -ne $v) {
+                        Line ('  ' + $key.Name + ' | ' + $n + ': ' + (BoardValue $n $v))
+                    }
+                }
+            }
+        } catch { Note $_ }
+    }
+}
+Line ''
 Line '=== Busy attribution ==='
+Line 'Registry Busy fields can be historical and need an independent timestamp.'
 if ($busyEvidence.Count -eq 0) { Line 'No persisted Busy evidence found; no inference about current ownership.' }
 foreach ($e in $busyEvidence) { Line ('  ' + $e) }
 if ($read['HANA6796:MtkConnPmicStage'] -eq 2 -and
     ((Value $read['HANA6796:MtkConnPmicStatus']) -match '0x(?:80000011|C0EE0204)\b')) {
-    Line '  CONN: Windows PRM LockModule refused before the broker request; owner identity is not in the PRM return value.'
+    Line '  CONN: the saved PRM record shows an earlier LockModule refusal; it does not identify the owner or prove this start reached PRM.'
 }
 Line '  Owner/lease fields above are reported only if a driver persisted them; a running service is not evidence it owns the lock.'
 Line '  Recent PnP events below are tied to this boot. Device registry values can outlive a boot.'
