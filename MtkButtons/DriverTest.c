@@ -78,6 +78,13 @@ static MALI_RESULT TestAccdetMv(uint16_t *Mv);
 #define MtkSpmPmicPrmReleaseKeyIrqLease TestPmicReleaseKeyIrqLease
 #define MtkSpmPmicPrmReadKeyIrqSnapshot TestPmicReadKeyIrqSnapshot
 #define MtkSpmPmicPrmAckKeyIrqSnapshot TestPmicAckKeyIrqSnapshot
+/* T70DriverTrace.h (fb4be06c) prints through DbgPrintEx; keep the emulated
+   run off the real kernel import, as the MtkThermal and MtkBattery tests do. */
+static ULONG TestButtonsDebug(ULONG Component, ULONG Level, PCSTR Format, ...) {
+  UNREFERENCED_PARAMETER(Component); UNREFERENCED_PARAMETER(Level); UNREFERENCED_PARAMETER(Format);
+  return 0;
+}
+#define DbgPrintEx TestButtonsDebug
 
 #include "Driver.c"
 

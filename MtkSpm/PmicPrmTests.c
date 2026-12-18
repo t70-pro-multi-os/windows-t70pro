@@ -1346,9 +1346,15 @@ static void AccdetTrimSnapshots(void) {
           !Core.GaugeLeaseToken && !WriteCommandCount && !ReadAddressCount);
     Reset();PmicBatteryCurrentBusy=1;
     CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliBusy && Trim==0x5a && !GetCalls);
-    Reset();PmicRegisters[PMIC_OTP_READ_ENABLE/2]=1;
+    /* The boot chain hands RG_OTP_RD_SW over as 1: read, then leave 0 like the stock driver. */
+    Reset();PmicRegisters[PMIC_OTP_READ_ENABLE/2]=1;AccdetWord=0xa53cU;
+    CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliOk && Trim==0x3c && OtpTriggerCount==1 &&
+          !Core.GaugeLeaseToken && !PmicBatteryCurrentBusy && !PmicRegisters[PMIC_OTP_READ_ENABLE/2]);
+    /* Bits outside RD_SW are unexplained: no OTP access, register untouched. */
+    Trim=0x5a;
+    Reset();PmicRegisters[PMIC_OTP_READ_ENABLE/2]=3;
     CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliBusy && Trim==0x5a &&
-          !OtpTriggerCount && !Core.GaugeLeaseToken && PmicRegisters[PMIC_OTP_READ_ENABLE/2]==1);
+          !OtpTriggerCount && !Core.GaugeLeaseToken && PmicRegisters[PMIC_OTP_READ_ENABLE/2]==3);
     Reset();OtpStuckBusy=1;
     CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliTimeout && Trim==0x5a &&
           !Core.GaugeLeaseToken && !PmicRegisters[PMIC_OTP_READ_ENABLE/2]);
@@ -1701,13 +1707,20 @@ static void BusyTraceBoundaries(void) {
     CHECK(R==MaliBusy && BusyT.BatteryBusy==1U && !BusyT.BatteryBusyUnattributed &&
           BusyT.BatteryLast.Source==MtkPmicBusySourceWire && BusyT.BatteryLast.Phase==MtkPmicBusyPhaseAcquire &&
           BusyT.BatteryLast.Operation==MtkPmicBrokerAcquireGaugeLease);
-    /* OTP read left enabled, or its busy bit set, before the trim read: a Register event. */
+    /* RD_SW handed over as 1 by the boot chain (every tablet boot so far):
+       not a Busy, the snapshot reads the trims and leaves RD_SW at 0. */
     BusyReset();BusySnapshotSetup();PmicRegisters[PMIC_OTP_READ_ENABLE/2U]=1U;
+    R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-otp-inherited",(int)R);
+    CHECK(R==MaliOk && !BusyT.Total && BusyT.BatteryCalls==1U && !BusyT.BatteryBusy &&
+          BusyT.BatteryLastResult==(uint32_t)MaliOk && OtpTriggerCount==4U &&
+          !PmicRegisters[PMIC_OTP_READ_ENABLE/2U] && !Core.GaugeLeaseToken);
+    /* Bits outside RD_SW, or the busy bit set, before the trim read: a Register event. */
+    BusyReset();BusySnapshotSetup();PmicRegisters[PMIC_OTP_READ_ENABLE/2U]=2U;
     R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-otp-enable",(int)R);
     CHECK(R==MaliBusy && BusyT.Total==1U && BusyT.BySource[MtkPmicBusySourceRegister]==1U &&
           BusyT.BatteryBusy==1U && !BusyT.BatteryBusyUnattributed &&
           BusyT.BatteryLast.Source==MtkPmicBusySourceRegister && BusyT.BatteryLast.Phase==MtkPmicBusyPhaseNone &&
-          BusyT.BatteryLast.Detail==0x10001U);
+          BusyT.BatteryLast.Detail==0x10002U && PmicRegisters[PMIC_OTP_READ_ENABLE/2U]==2U);
     BusyReset();BusySnapshotSetup();PmicRegisters[PMIC_OTP_READ_BUSY/2U]=1U;
     R=MtkSpmPmicPrmReadBatterySnapshotSeed(&Snapshot,NULL,NULL,NULL);BusySeen("bat-otp-busy",(int)R);
     CHECK(R==MaliBusy && BusyT.Total==1U && BusyT.BySource[MtkPmicBusySourceRegister]==1U &&

@@ -1433,7 +1433,15 @@ static MALI_RESULT PmicReadCellWithLease(
     }
     Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_OTP_READ_ENABLE,&Value);
     if(Status!=MaliOk)goto Restore;
-    if(Value!=0U) {Status=PmicBusyRegister(1U,Value);goto Restore;}
+    /* RG_OTP_RD_SW (bit 0) selects software reads; it is not an owner flag.
+       The stock mt635x-efuse driver sets it without looking and clears it
+       when done, and the boot chain leaves it at 1 on this tablet (every
+       Windows snapshot found 0x0001 before any OTP read of ours). The
+       gauge lease already keeps other PRM clients off the OTP engine, and
+       RD_BUSY below tells whether a read is still running. Treat 1 as the
+       inherited state and finish with 0, the state the stock driver leaves.
+       Only bits outside the field are unexplained. */
+    if((Value&~1U)!=0U) {Status=PmicBusyRegister(1U,Value);goto Restore;}
     Status=MtkSpmPmicPrmGaugeRead16(Lease,PMIC_OTP_READ_BUSY,&Value);
     if(Status!=MaliOk)goto Restore;
     if((Value&1U)!=0U) {Status=PmicBusyRegister(2U,Value);goto Restore;}
