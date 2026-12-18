@@ -33,6 +33,8 @@
  *                   when the firmware reports none
  */
 #include "Device.h"
+#define T70_TRACE_DRIVER "MtkWlan"
+#include "../Tools/T70DriverTrace.h"
 
 #define WLAN_FIRMWARE_MAX_BYTES (4U * 1024U * 1024U)
 
@@ -1105,6 +1107,7 @@ static NTSTATUS WlanSetCapabilities(WLAN_DEVICE *Wlan)
 
 NTSTATUS WlanPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Raw);
     UNREFERENCED_PARAMETER(Translated);
     WLAN_DEVICE *Wlan = WlanContext(Device);
@@ -1113,11 +1116,12 @@ NTSTATUS WlanPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
     WlanWriteDiag(Wlan);
     // KMDF calls ReleaseHardware after a failed PrepareHardware.
-    return ExactStatus(Status);
+    return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
 }
 
 NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
     UNREFERENCED_PARAMETER(Previous);
     WLAN_DEVICE *Wlan = WlanContext(Device);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
@@ -1138,25 +1142,27 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         KeInsertQueueDpc(&Wlan->ServiceDpc, NULL, NULL);
     }
     WlanWriteDiag(Wlan);
-    return ExactStatus(Status);
+    return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
 }
 
 NTSTATUS WlanD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
     UNREFERENCED_PARAMETER(Previous);
     WLAN_DEVICE *Wlan = WlanContext(Device);
     if (Wlan->CapabilitiesSet) {
-        return STATUS_SUCCESS;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
     }
     // Capabilities come from the running firmware (first start only).
     NTSTATUS Status = WlanSetCapabilities(Wlan);
     Wlan->CapabilitiesSet = Status == STATUS_SUCCESS;
     WlanRecordLifecycle(Wlan, L"MtkWlanCapabilitiesStatus", "WiFiCx capabilities", Status);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS WlanD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
+    T70_TRACE_POWER(Target);
     WLAN_DEVICE *Wlan = WlanContext(Device);
     WdfTimerStop(Wlan->Tick, TRUE);
     WdfTimerStop(Wlan->RecordTimer, TRUE);
@@ -1169,7 +1175,7 @@ NTSTATUS WlanD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     WlanRecordLifecycle(Wlan, L"MtkWlanD0ExitLeaseReleaseStatus", "D0 exit WCN0 lease", Release);
     KeFlushQueuedDpcs();
     WlanWriteDiag(Wlan);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 VOID WlanSurpriseRemoval(WDFDEVICE Device)
@@ -1182,6 +1188,7 @@ VOID WlanSurpriseRemoval(WDFDEVICE Device)
 
 NTSTATUS WlanReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Translated);
     WLAN_DEVICE *Wlan = WlanContext(Device);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
@@ -1214,7 +1221,7 @@ NTSTATUS WlanReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     if (Provider) {
         ObDereferenceObject(Provider);
     }
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS WlanQueryRelations(WDFDEVICE Device, PIRP Irp)
@@ -1356,13 +1363,14 @@ VOID WlanDeviceCleanup(WDFOBJECT Object)
 
 NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Driver);
     NTSTATUS Status = NetDeviceInitConfig(Init);
     if (Status == STATUS_SUCCESS) {
         Status = WifiDeviceInitConfig(Init);
     }
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
     WDF_PNPPOWER_EVENT_CALLBACKS Callbacks;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Callbacks);
@@ -1376,7 +1384,7 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     UCHAR Minor = IRP_MN_QUERY_DEVICE_RELATIONS;
     Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(Init, WlanQueryRelations, IRP_MJ_PNP, &Minor, 1);
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
 
     WDF_OBJECT_ATTRIBUTES Attributes;
@@ -1385,7 +1393,7 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDFDEVICE Device;
     Status = WdfDeviceCreate(&Init, &Attributes, &Device);
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
     WLAN_DEVICE *Wlan = WlanContext(Device);
     Wlan->Device = Device;
@@ -1422,7 +1430,7 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         Status = Wlan->Core ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
     }
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
     Wlan->Platform = (MTK_WLAN_PLATFORM){
         .Context = Wlan, .Read32 = PlatformRead32, .Write32 = PlatformWrite32, .Barrier = PlatformBarrier,
@@ -1443,13 +1451,16 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WIFI_DEVICE_CONFIG Config;
     WIFI_DEVICE_CONFIG_INIT(&Config, WDI_VERSION_LATEST, WlanSendCommand, WlanCreateAdapter,
                             WlanCreateWifiDirectDevice);
-    return ExactStatus(WifiDeviceInitialize(Device, &Config));
+    return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(WifiDeviceInitialize(Device, &Config)));
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Object, PUNICODE_STRING Path)
 {
+    T70_TRACE_ENTRY();
     WDF_DRIVER_CONFIG Config;
     WDF_DRIVER_CONFIG_INIT(&Config, WlanAddDevice);
     Config.DriverPoolTag = WLAN_POOL_TAG;
-    return ExactStatus(WdfDriverCreate(Object, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
+    return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(WdfDriverCreate(Object, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE)));
 }
+
+#undef T70_TRACE_DRIVER

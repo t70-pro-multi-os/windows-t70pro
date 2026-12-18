@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "RoleBoard.h"
+#define T70_TRACE_DRIVER "MtkUsbRole"
+#include "../Tools/T70DriverTrace.h"
 #include <UrsCx.h>
 #include <MtkTypecRolePortInterface.h>
 #include "../MtkUsbFunction/Peer.h"
@@ -718,14 +720,16 @@ static NTSTATUS RoleFilterResources(WDFDEVICE Device, WDFIORESREQLIST Requiremen
 
 static NTSTATUS RolePrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
   ROLE_DEVICE *D=RoleDevice(Device);
   NTSTATUS Status=RoleBoardPrepare(&D->Board,Raw,Translated);
   if (NT_SUCCESS(Status)) D->Registers=RoleBoardControllerIo(&D->Board);
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static NTSTATUS RoleD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
   ROLE_DEVICE *D=RoleDevice(Device);
   UNREFERENCED_PARAMETER(Previous);
   WdfSpinLockAcquire(D->Lock);
@@ -734,11 +738,12 @@ static NTSTATUS RoleD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
   InterlockedExchange(&D->Running,1);
   WdfTimerStart(D->Timer,WDF_REL_TIMEOUT_IN_MS(250));
   RoleSignal(D);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS RoleD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
+    T70_TRACE_POWER(Target);
   ROLE_DEVICE *D=RoleDevice(Device);
   UNREFERENCED_PARAMETER(Target);
   InterlockedExchange(&D->Running,0);
@@ -766,11 +771,12 @@ static NTSTATUS RoleD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     WdfSpinLockRelease(D->Lock);
   }
   WdfWaitLockRelease(D->Gate);
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static NTSTATUS RoleReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
   ROLE_DEVICE *D=RoleDevice(Device);
   UNREFERENCED_PARAMETER(Translated);
   (void)WdfWaitLockAcquire(D->Gate,NULL);
@@ -788,7 +794,7 @@ static NTSTATUS RoleReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     WdfIoTargetClose(Target);
     WdfObjectDelete(Target);
   }
-  return Held?STATUS_DEVICE_BUSY:STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(Held?STATUS_DEVICE_BUSY:STATUS_SUCCESS);
 }
 
 static NTSTATUS RoleAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
@@ -840,7 +846,10 @@ static NTSTATUS RoleAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
 {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config;
   WDF_DRIVER_CONFIG_INIT(&Config,RoleAdd);
-  return WdfDriverCreate(Driver,RegistryPath,WDF_NO_OBJECT_ATTRIBUTES,&Config,WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver,RegistryPath,WDF_NO_OBJECT_ATTRIBUTES,&Config,WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "UsbFunction.h"
+#define T70_TRACE_DRIVER "MtkUsbFunction"
+#include "../Tools/T70DriverTrace.h"
 
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD FnAdd;
@@ -331,43 +333,45 @@ static VOID FnUfxInternalIo(WDFQUEUE Queue, WDFREQUEST Request, size_t Out, size
 
 static NTSTATUS FnPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
   FN_DEVICE *D = FnDeviceContext(Device);
   NTSTATUS Status;
   RtlZeroMemory(&D->Peer, sizeof(D->Peer));
   Status = WdfFdoQueryForInterface(Device, &GUID_MTK_USB_FUNCTION_PEER_V1, &D->Peer.Header,
                                   sizeof(D->Peer), MTK_USB_FUNCTION_PEER_VERSION, NULL);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   if (D->Peer.Header.Size < sizeof(D->Peer) || D->Peer.Header.Version != MTK_USB_FUNCTION_PEER_VERSION ||
       !D->Peer.Header.InterfaceReference || !D->Peer.Header.InterfaceDereference ||
       !D->Peer.Acquire || !D->Peer.Ready || !D->Peer.Release || !D->Peer.ReadL1 || !D->Peer.WriteL1 ||
       !D->Peer.ConfirmAttach) {
     if (D->Peer.Header.InterfaceDereference) D->Peer.Header.InterfaceDereference(D->Peer.Header.Context);
     RtlZeroMemory(&D->Peer, sizeof(D->Peer));
-    return STATUS_NOINTERFACE;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_NOINTERFACE);
   }
   Status = FnPrepareInterrupt(D, Raw, Translated);
   if (!NT_SUCCESS(Status)) {
     D->Peer.Header.InterfaceDereference(D->Peer.Header.Context);
     RtlZeroMemory(&D->Peer, sizeof(D->Peer));
   }
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static NTSTATUS FnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
   FN_DEVICE *D = FnDeviceContext(Device);
   MTK_USB_FN_LEASE Lease = {0};
   NTSTATUS Status;
   UNREFERENCED_PARAMETER(Previous);
 
-  if (D->FinalExit) return STATUS_DEVICE_REMOVED;
+  if (D->FinalExit) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_REMOVED);
   Status = D->Peer.Acquire(D->Peer.Header.Context, FnKick, D, &Lease);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   if (!Lease.Token ||
       (D->Peer.Ready(D->Peer.Header.Context, Lease.Token) & MtkUsbFnReady) != MtkUsbFnReady ||
       MtkMusbFunctionInitialize(&D->Core, &Lease.Io) != MtkMusbFunctionOk) {
     D->Peer.Release(D->Peer.Header.Context, Lease.Token, TRUE);
-    return STATUS_DEVICE_NOT_READY;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   }
 
   WdfSpinLockAcquire(D->Lock);
@@ -377,11 +381,12 @@ static NTSTATUS FnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
   D->Clean = TRUE;
   D->Blocked = FALSE;
   WdfSpinLockRelease(D->Lock);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS FnD0PostInterrupts(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
   FN_DEVICE *D = FnDeviceContext(Device);
   UNREFERENCED_PARAMETER(Previous);
   if (!D->HardwareReady && FnInterruptUsable(D)) {
@@ -398,21 +403,22 @@ static NTSTATUS FnD0PostInterrupts(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prev
   WdfSpinLockRelease(D->Lock);
   if (!Attached) {
     FnShutdown(D);
-    return STATUS_DEVICE_NOT_READY;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   }
   FnKick(D);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS FnD0PreInterrupts(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
+    T70_TRACE_POWER(Target);
   FN_DEVICE *D = FnDeviceContext(Device);
   UNREFERENCED_PARAMETER(Target);
   WdfSpinLockAcquire(D->Lock);
   D->Online = FALSE;
   FnMaskInterruptLocked(D, TRUE);
   WdfSpinLockRelease(D->Lock);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static VOID FnShutdown(FN_DEVICE *D)
@@ -457,13 +463,14 @@ static VOID FnShutdown(FN_DEVICE *D)
 
 static NTSTATUS FnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
+    T70_TRACE_POWER(Target);
   FN_DEVICE *D = FnDeviceContext(Device);
   FnShutdown(D);
   if (Target == WdfPowerDeviceD3Final && D->HardwareReady && !D->FinalExit) {
     D->FinalExit = TRUE;
     UfxDeviceNotifyFinalExit(D->Ufx);
   }
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS FnRelease(WDFDEVICE Device, WDFCMRESLIST Translated)
@@ -548,7 +555,10 @@ static NTSTATUS FnAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
 {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config;
   WDF_DRIVER_CONFIG_INIT(&Config, FnAdd);
-  return WdfDriverCreate(Driver, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

@@ -8,6 +8,8 @@
  * before it goes. Frames are pulled on a system thread that the hub's
  * frame-ready callback wakes. */
 #include "Capture.h"
+#define T70_TRACE_DRIVER "MtkCameraCapture"
+#include "../../Tools/T70DriverTrace.h"
 
 DRIVER_INITIALIZE DriverEntry;
 
@@ -586,26 +588,27 @@ static NTSTATUS CaptureSlot(PDEVICE_OBJECT Pdo, ULONG *Slot)
 
 static NTSTATUS CaptureAdd(PKSDEVICE KsDevice)
 {
+    T70_TRACE_ENTRY();
     CAPTURE_DEVICE *Dev;
     LARGE_INTEGER Frequency;
     NTSTATUS Status;
     Dev = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Dev), CAPTURE_TAG);
-    if (!Dev) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!Dev) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     Status = KsAddItemToObjectBag(KsDevice->Bag, Dev, NULL);
     if (!NT_SUCCESS(Status)) {
         ExFreePoolWithTag(Dev, CAPTURE_TAG);
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     Dev->Engine = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Dev->Engine), CAPTURE_TAG);
-    if (!Dev->Engine) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!Dev->Engine) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     Status = KsAddItemToObjectBag(KsDevice->Bag, Dev->Engine, NULL);
     if (!NT_SUCCESS(Status)) {
         ExFreePoolWithTag(Dev->Engine, CAPTURE_TAG);
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     Dev->KsDevice = KsDevice;
     Status = CaptureSlot(KsDevice->PhysicalDeviceObject, &Dev->Slot);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
     (void)KeQueryPerformanceCounter(&Frequency);
     Dev->QpcFrequency = Frequency.QuadPart;
     KeInitializeMutex(&Dev->Lock, 0);
@@ -615,13 +618,14 @@ static NTSTATUS CaptureAdd(PKSDEVICE KsDevice)
     KeInitializeEvent(&Dev->ExitEvent, NotificationEvent, FALSE);
     for (ULONG I = 0; I < MTK_CAPTURE_PINS; ++I) KeInitializeSpinLock(&Dev->Pins[I].QueueLock);
     Dev->WorkItem = IoAllocateWorkItem(KsDevice->FunctionalDeviceObject);
-    if (!Dev->WorkItem) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!Dev->WorkItem) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     KsDevice->Context = Dev;
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS CapturePostStart(PKSDEVICE KsDevice)
 {
+    T70_TRACE_ENTRY();
     CAPTURE_DEVICE *Dev = CaptureDevice(KsDevice);
     KIRQL Irql;
     NTSTATUS Status;
@@ -629,7 +633,7 @@ static NTSTATUS CapturePostStart(PKSDEVICE KsDevice)
     Dev->ShuttingDown = FALSE;
     KeReleaseSpinLock(&Dev->WorkLock, Irql);
     Status = CaptureStartWorker(Dev);
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
     if (!Dev->InterfaceNotification) {
         /* Existing interfaces are reported at once, so an already started
          * hub is found here as well as one that arrives later. */
@@ -640,10 +644,10 @@ static NTSTATUS CapturePostStart(PKSDEVICE KsDevice)
         if (!NT_SUCCESS(Status)) {
             Dev->InterfaceNotification = NULL;
             CaptureStopWorker(Dev);
-            return Status;
+            return (NTSTATUS)T70_TRACE_RESULT(Status);
         }
     }
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 /* Stop listening, finish queued work, release the hub, stop the worker. */
@@ -668,8 +672,10 @@ static void CaptureTeardown(CAPTURE_DEVICE *Dev)
 
 static void CaptureStop(PKSDEVICE KsDevice, PIRP Irp)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Irp);
     if (KsDevice->Context) CaptureTeardown(CaptureDevice(KsDevice));
+    T70_TRACE_DONE();
 }
 
 static void CaptureSurpriseRemoval(PKSDEVICE KsDevice, PIRP Irp)
@@ -734,5 +740,8 @@ static const KSDEVICE_DESCRIPTOR CaptureDeviceDescriptor = {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
-    return KsInitializeDriver(DriverObject, RegistryPath, &CaptureDeviceDescriptor);
+    T70_TRACE_ENTRY();
+    return (NTSTATUS)T70_TRACE_RESULT(KsInitializeDriver(DriverObject, RegistryPath, &CaptureDeviceDescriptor));
 }
+
+#undef T70_TRACE_DRIVER

@@ -8,6 +8,8 @@
 \**************************************************************************/
 
 #include "bdd.hxx"
+#define T70_TRACE_DRIVER "MtkDisplay"
+#include "../Tools/T70DriverTrace.h"
 
 
 #pragma code_seg(push)
@@ -24,6 +26,7 @@ DriverEntry(
     _In_  DRIVER_OBJECT*  pDriverObject,
     _In_  UNICODE_STRING* pRegistryPath)
 {
+    T70_TRACE_ENTRY();
     PAGED_CODE();
 
 
@@ -64,11 +67,11 @@ DriverEntry(
     if (!NT_SUCCESS(Status))
     {
         BDD_LOG_ERROR1("DxgkInitializeDisplayOnlyDriver failed with Status: 0x%I64x", Status);
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
 
 
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 // END: Init Code
 #pragma code_seg(pop)
@@ -83,7 +86,9 @@ DriverEntry(
 VOID
 BddDdiUnload(VOID)
 {
+    T70_TRACE_ENTRY();
     PAGED_CODE();
+    T70_TRACE_DONE();
 }
 
 NTSTATUS
@@ -91,6 +96,7 @@ BddDdiAddDevice(
     _In_ DEVICE_OBJECT* pPhysicalDeviceObject,
     _Outptr_ PVOID*  ppDeviceContext)
 {
+    T70_TRACE_ENTRY();
     PAGED_CODE();
 
     if ((pPhysicalDeviceObject == NULL) ||
@@ -98,7 +104,7 @@ BddDdiAddDevice(
     {
         BDD_LOG_ERROR2("One of pPhysicalDeviceObject (0x%I64x), ppDeviceContext (0x%I64x) is NULL",
                         pPhysicalDeviceObject, ppDeviceContext);
-        return STATUS_INVALID_PARAMETER;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     }
     *ppDeviceContext = NULL;
 
@@ -106,12 +112,12 @@ BddDdiAddDevice(
     if (pBDD == NULL)
     {
         BDD_LOG_LOW_RESOURCE0("pBDD failed to be allocated");
-        return STATUS_NO_MEMORY;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_NO_MEMORY);
     }
 
     *ppDeviceContext = pBDD;
 
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS
@@ -136,22 +142,24 @@ BddDdiStartDevice(
     _Out_ ULONG*             pNumberOfViews,
     _Out_ ULONG*             pNumberOfChildren)
 {
+    T70_TRACE_ENTRY();
     PAGED_CODE();
     BDD_ASSERT_CHK(pDeviceContext != NULL);
 
     BASIC_DISPLAY_DRIVER* pBDD = reinterpret_cast<BASIC_DISPLAY_DRIVER*>(pDeviceContext);
-    return pBDD->StartDevice(pDxgkStartInfo, pDxgkInterface, pNumberOfViews, pNumberOfChildren);
+    return (NTSTATUS)T70_TRACE_RESULT(pBDD->StartDevice(pDxgkStartInfo, pDxgkInterface, pNumberOfViews, pNumberOfChildren));
 }
 
 NTSTATUS
 BddDdiStopDevice(
     _In_  VOID* pDeviceContext)
 {
+    T70_TRACE_ENTRY();
     PAGED_CODE();
     BDD_ASSERT_CHK(pDeviceContext != NULL);
 
     BASIC_DISPLAY_DRIVER* pBDD = reinterpret_cast<BASIC_DISPLAY_DRIVER*>(pDeviceContext);
-    return pBDD->StopDevice();
+    return (NTSTATUS)T70_TRACE_RESULT(pBDD->StopDevice());
 }
 
 
@@ -180,6 +188,7 @@ BddDdiSetPowerState(
     _In_  DEVICE_POWER_STATE DevicePowerState,
     _In_  POWER_ACTION       ActionType)
 {
+    T70_TRACE_POWER(DevicePowerState);
     PAGED_CODE();
     BDD_ASSERT_CHK(pDeviceContext != NULL);
 
@@ -190,9 +199,9 @@ BddDdiSetPowerState(
         // this shouldn't do anything, as it could for instance be called on BDD Fallback after
         // Fallback has been stopped and BDD PnP is being started. Fallback doesn't have control
         // of the hardware in this case.
-        return STATUS_SUCCESS;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
     }
-    return pBDD->SetPowerState(HardwareUid, DevicePowerState, ActionType);
+    return (NTSTATUS)T70_TRACE_RESULT(pBDD->SetPowerState(HardwareUid, DevicePowerState, ActionType));
 }
 
 NTSTATUS
@@ -323,11 +332,12 @@ BddDdiStopDeviceAndReleasePostDisplayOwnership(
     _In_  D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
     _Out_ DXGK_DISPLAY_INFORMATION*      DisplayInfo)
 {
+    T70_TRACE_ENTRY();
     PAGED_CODE();
     BDD_ASSERT_CHK(pDeviceContext != NULL);
 
     BASIC_DISPLAY_DRIVER* pBDD = reinterpret_cast<BASIC_DISPLAY_DRIVER*>(pDeviceContext);
-    return pBDD->StopDeviceAndReleasePostDisplayOwnership(TargetId, DisplayInfo);
+    return (NTSTATUS)T70_TRACE_RESULT(pBDD->StopDeviceAndReleasePostDisplayOwnership(TargetId, DisplayInfo));
 }
 
 NTSTATUS
@@ -573,3 +583,4 @@ BddDdiSystemDisplayWrite(
 // END: Non-Paged Code
 #pragma code_seg(pop)
 
+#undef T70_TRACE_DRIVER

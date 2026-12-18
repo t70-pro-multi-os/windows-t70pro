@@ -28,7 +28,11 @@ LSTATUS TestFlush(HKEY Key);
 #define ReadFile TestReadFile
 #define CloseHandle TestCloseHandle
 #define RegFlushKey TestFlush
+/* The emulated harness is deliberately import-free. */
+static VOID TestDebugString(LPCSTR Text) { (void)Text; }
+#define OutputDebugStringA TestDebugString
 #include "Driver.c"
+#undef OutputDebugStringA
 #include "FmMock.h"
 #include "FmCoreTest.h"
 

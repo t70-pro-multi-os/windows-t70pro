@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkPmicWake"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <acpiioct.h>
 #include "../MtkButtons/PowerKeyInterface.h"
@@ -260,6 +262,7 @@ static BOOLEAN IsLevelInterrupt(PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource)
 
 NTSTATUS PmicWakePrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
   PCM_PARTIAL_RESOURCE_DESCRIPTOR RawIrq,Irq;
   MTK_RTC_PMIC_EVENTS Events;
@@ -268,20 +271,20 @@ NTSTATUS PmicWakePrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translat
 
   if (!Raw || !Translated || WdfCmResourceListGetCount(Raw)!=1 ||
       WdfCmResourceListGetCount(Translated)!=1)
-    return STATUS_DEVICE_CONFIGURATION_ERROR;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
   RawIrq=WdfCmResourceListGetDescriptor(Raw,0);
   Irq=WdfCmResourceListGetDescriptor(Translated,0);
   if (!IsLevelInterrupt(RawIrq) || !IsLevelInterrupt(Irq))
-    return STATUS_DEVICE_CONFIGURATION_ERROR;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
   if (D->Interrupt || D->GpioTarget || D->KeyTarget)
-    return STATUS_INVALID_DEVICE_STATE;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
 
   Status=ToNtStatus(MtkSpmRtcReadPmicEvents(&Events));
   /* PRM may become available only after Windows has started the other boot devices. */
   if (!NT_SUCCESS(Status) && Status!=STATUS_DEVICE_BUSY &&
-      Status!=STATUS_DEVICE_NOT_READY) return Status;
+      Status!=STATUS_DEVICE_NOT_READY) return (NTSTATUS)T70_TRACE_RESULT(Status);
   Status=OpenProviders(D);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
   /* The GPIO connection is translated by Windows. Its assigned vector is
      separate from the EINT controller's parent GSIV. */
@@ -297,7 +300,7 @@ NTSTATUS PmicWakePrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translat
   Status=WdfInterruptCreate(Device,&Config,WDF_NO_OBJECT_ATTRIBUTES,&D->Interrupt);
   if (!NT_SUCCESS(Status)) {
     CloseProviders(D);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
   /* Existing firmware and packages still provide RTC/key wake. Discover
      BAT0 separately, including when Windows starts it later in boot. */
@@ -306,7 +309,7 @@ NTSTATUS PmicWakePrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translat
       (PVOID)&GUID_DEVINTERFACE_MTK_BATTERY_PMIC_TRIP,
       WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)),
       BatteryInterfaceChanged,D,&D->BatteryNotifications);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static MALI_RESULT ServicePowerKeys(void *Context)
@@ -596,6 +599,7 @@ static NTSTATUS UpdateRoute(PMIC_WAKE_DEVICE *D,BOOLEAN Acquire)
 
 NTSTATUS PmicWakeD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
 
   WdfWaitLockAcquire(D->InterruptLock,NULL);
@@ -617,11 +621,12 @@ NTSTATUS PmicWakeD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
       DispatchLocked(D,TRUE);
   }
   WdfWaitLockRelease(D->InterruptLock);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS PmicWakeD0Ready(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
   UNREFERENCED_PARAMETER(Previous);
   WdfWaitLockAcquire(D->InterruptLock,NULL);
@@ -629,7 +634,7 @@ NTSTATUS PmicWakeD0Ready(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous)
   if (!D->BatteryTarget) D->BatteryProbePending=TRUE;
   ScheduleLocked(D,1);
   WdfWaitLockRelease(D->InterruptLock);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static void QuiesceWorker(PMIC_WAKE_DEVICE *D,BOOLEAN RetainS0Arm)
@@ -644,12 +649,14 @@ static void QuiesceWorker(PMIC_WAKE_DEVICE *D,BOOLEAN RetainS0Arm)
 
 NTSTATUS PmicWakeD0Quiesce(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target)
 {
+    T70_TRACE_POWER(Target);
   QuiesceWorker(PmicWakeGetDevice(Device),Target==WdfPowerDeviceD3);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS PmicWakeArm(WDFDEVICE Device)
 {
+    T70_TRACE_ENTRY();
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
   NTSTATUS Status;
   WdfWaitLockAcquire(D->InterruptLock,NULL);
@@ -665,7 +672,7 @@ NTSTATUS PmicWakeArm(WDFDEVICE Device)
         !Events.Summary && !Events.Flags && !Events.Generation;
   }
   WdfWaitLockRelease(D->InterruptLock);
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static void CompleteS0Wake(WDFDEVICE Device,BOOLEAN Triggered)
@@ -696,6 +703,7 @@ VOID PmicWakeDisarm(WDFDEVICE Device)
 
 NTSTATUS PmicWakeRelease(WDFDEVICE Device,WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(Device);
   NTSTATUS Status=STATUS_SUCCESS;
   UNREFERENCED_PARAMETER(Translated);
@@ -717,11 +725,12 @@ NTSTATUS PmicWakeRelease(WDFDEVICE Device,WDFCMRESLIST Translated)
   D->GateToken=0;
   D->Interrupt=NULL; /* WDF deletes the interrupt created in PrepareHardware. */
   CloseProviders(D);
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS PmicWakeAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init)
 {
+    T70_TRACE_ENTRY();
   WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
   WDF_POWER_POLICY_EVENT_CALLBACKS Policy;
   WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS Idle;
@@ -747,14 +756,14 @@ NTSTATUS PmicWakeAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init)
   WdfDeviceInitSetPowerPolicyEventCallbacks(Init,&Policy);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr,PMIC_WAKE_DEVICE);
   Status=WdfDeviceCreate(&Init,&Attr,&Device);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   D=PmicWakeGetDevice(Device);
   D->Device=Device;
 
   WDF_OBJECT_ATTRIBUTES_INIT(&Attr);
   Attr.ParentObject=Device;
   Status=WdfWaitLockCreate(&Attr,&D->InterruptLock);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
   WDF_TIMER_CONFIG_INIT(&Timer,PmicWakeRecover);
   Timer.AutomaticSerialization=FALSE;
@@ -762,17 +771,20 @@ NTSTATUS PmicWakeAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init)
   Attr.ParentObject=Device;
   Attr.ExecutionLevel=WdfExecutionLevelPassive;
   Status=WdfTimerCreate(&Timer,&Attr,&D->RecoveryTimer);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
   WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&Idle,IdleCanWakeFromS0);
   Idle.DxState=PowerDeviceD3;
   Idle.ExcludeD3Cold=WdfTrue;
-  return WdfDeviceAssignS0IdleSettings(Device,&Idle);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDeviceAssignS0IdleSettings(Device,&Idle));
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath)
 {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config;
   WDF_DRIVER_CONFIG_INIT(&Config,PmicWakeAdd);
-  return WdfDriverCreate(DriverObject,RegistryPath,WDF_NO_OBJECT_ATTRIBUTES,&Config,WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(DriverObject,RegistryPath,WDF_NO_OBJECT_ATTRIBUTES,&Config,WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ndis.h>
+#define T70_TRACE_DRIVER "MtkWwan"
+#include "../Tools/T70DriverTrace.h"
 #include <ntddndis.h>
 #include "DpmaifResources.h"
 #include "DpmaifLayout.h"
@@ -1426,6 +1428,7 @@ WwInitialize (
   PNDIS_MINIPORT_INIT_PARAMETERS InitParameters
   )
 {
+    T70_TRACE_ENTRY();
   MTK_WWAN_ADAPTER *Adapter = NULL;
   PDEVICE_OBJECT Pdo = NULL;
   PCM_RESOURCE_LIST RawResources = NULL;
@@ -1435,12 +1438,12 @@ WwInitialize (
   UNREFERENCED_PARAMETER(MiniportDriverContext);
 
   if (InitParameters == NULL || InitParameters->AllocatedResources == NULL) {
-    return NDIS_STATUS_FAILURE;
+    return (NDIS_STATUS)T70_TRACE_RESULT(NDIS_STATUS_FAILURE);
   }
   Adapter = (MTK_WWAN_ADAPTER *)NdisAllocateMemoryWithTagPriority(
       NdisMiniportHandle, sizeof(*Adapter), MTK_WWAN_TAG, NormalPoolPriority);
   if (Adapter == NULL) {
-    return NDIS_STATUS_RESOURCES;
+    return (NDIS_STATUS)T70_TRACE_RESULT(NDIS_STATUS_RESOURCES);
   }
   NdisZeroMemory(Adapter, sizeof(*Adapter));
   Adapter->NdisHandle = NdisMiniportHandle;
@@ -1452,14 +1455,14 @@ WwInitialize (
   Status = WwSetAttributes(Adapter, NdisMiniportHandle);
   if (Status != NDIS_STATUS_SUCCESS) {
     WwReleaseAdapter(Adapter);
-    return Status;
+    return (NDIS_STATUS)T70_TRACE_RESULT(Status);
   }
   NdisMGetDeviceProperty(NdisMiniportHandle, &Pdo, NULL, NULL,
       &RawResources, &Translated);
   if (Pdo == NULL || RawResources == NULL || Translated == NULL ||
       RawResources->Count != 1U || RawResources->List[0].PartialResourceList.Count == 0U) {
     WwReleaseAdapter(Adapter);
-    return NDIS_STATUS_FAILURE;
+    return (NDIS_STATUS)T70_TRACE_RESULT(NDIS_STATUS_FAILURE);
   }
   Adapter->Pdo = Pdo;
   RawPartial = (PNDIS_RESOURCE_LIST)&RawResources->List[0].PartialResourceList;
@@ -1472,7 +1475,7 @@ WwInitialize (
     Status = WwInitializeCcif(Adapter, RawPartial, Translated);
   } else {
     WwReleaseAdapter(Adapter);
-    return NDIS_STATUS_FAILURE;
+    return (NDIS_STATUS)T70_TRACE_RESULT(NDIS_STATUS_FAILURE);
   }
   if (Status != NDIS_STATUS_SUCCESS) {
     DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL,
@@ -1480,9 +1483,9 @@ WwInitialize (
         Adapter->Role == MtkWwRoleDpmaif ? "DPMAIF" : "CCIF", (ULONG)Status);
     WwReleaseAdapter(Adapter);
     /* Any failure is a clean start failure (Code 10), never a bugcheck. */
-    return Status == NDIS_STATUS_RESOURCES ? Status : NDIS_STATUS_FAILURE;
+    return (NDIS_STATUS)T70_TRACE_RESULT(Status == NDIS_STATUS_RESOURCES ? Status : NDIS_STATUS_FAILURE);
   }
-  return NDIS_STATUS_SUCCESS;
+  return (NDIS_STATUS)T70_TRACE_RESULT(NDIS_STATUS_SUCCESS);
 }
 
 static VOID
@@ -1792,11 +1795,13 @@ WwUnload (
   PDRIVER_OBJECT DriverObject
   )
 {
+    T70_TRACE_ENTRY();
   UNREFERENCED_PARAMETER(DriverObject);
   if (gMiniportDriverHandle != NULL) {
     NdisMDeregisterMiniportDriver(gMiniportDriverHandle);
     gMiniportDriverHandle = NULL;
   }
+    T70_TRACE_DONE();
 }
 
 NTSTATUS
@@ -1805,6 +1810,7 @@ DriverEntry (
   PUNICODE_STRING RegistryPath
   )
 {
+    T70_TRACE_ENTRY();
   NDIS_MINIPORT_DRIVER_CHARACTERISTICS Characteristics;
   NDIS_STATUS Status;
 
@@ -1833,5 +1839,7 @@ DriverEntry (
   Characteristics.CancelOidRequestHandler = WwCancelOidRequest;
   Status = NdisMRegisterMiniportDriver(DriverObject, RegistryPath, NULL,
       &Characteristics, &gMiniportDriverHandle);
-  return (NTSTATUS)Status;
+  return (NTSTATUS)T70_TRACE_RESULT((NTSTATUS)Status);
 }
+
+#undef T70_TRACE_DRIVER

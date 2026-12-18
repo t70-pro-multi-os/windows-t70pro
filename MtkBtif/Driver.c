@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkBtif"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <Library/MtkBtifCore.h>
 #include <Library/MtkWmtMode.h>
@@ -618,6 +620,7 @@ static NTSTATUS BtifPrepareHardware(WDFDEVICE Device, BTIF_OWNER *Owner, WDFCMRE
 
 NTSTATUS BtifPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
     ULONG Previous, Detail;
     NTSTATUS Status = BtifAttemptBegin(Pdo, &Previous);
@@ -625,12 +628,12 @@ NTSTATUS BtifPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated
         // An earlier start stage never returned. Leave BTIF, APDMA and the
         // WCN0 lease untouched until the marker is deleted.
         BtifRecordStart(Pdo, MtkBtifStageInterrupted, Status, Previous);
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     BtifAttemptOpen(Device, MtkBtifStageResources);
     Status = BtifPrepareHardware(Device, BtifContext(Device), Raw, Translated, &Detail);
     BtifAttemptClose(Device, Status, Detail, FALSE);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static NTSTATUS BtifCoreStatus(MTK_BTIF_STATUS Status)
@@ -900,6 +903,7 @@ static ULONG BtifRadioDetail(const BTIF_OWNER *Owner)
 
 NTSTATUS BtifD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
+    T70_TRACE_POWER(PreviousState);
     UNREFERENCED_PARAMETER(PreviousState);
     BTIF_OWNER *Owner = BtifContext(Device);
     ULONGLONG Token = 0, Session = 0;
@@ -1030,11 +1034,12 @@ NTSTATUS BtifD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
                    "MtkBtif: D0 start status 0x%08lx cleanup 0x%08lx\n", (ULONG)Status, (ULONG)Cleanup);
         BtifAttemptClose(Device, Status, Detail, FALSE);
     }
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS BtifD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
+    T70_TRACE_POWER(PreviousState);
     UNREFERENCED_PARAMETER(PreviousState);
     BTIF_OWNER *Owner = BtifContext(Device);
     WdfWaitLockAcquire(Owner->Lock, NULL);
@@ -1052,11 +1057,12 @@ NTSTATUS BtifD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
     WdfWaitLockRelease(Owner->Lock);
     // KMDF connected the passive BTIF and APDMA interrupts: the start is done.
     BtifAttemptClose(Device, STATUS_SUCCESS, Owner->StartDetail, TRUE);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS BtifD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
+    T70_TRACE_POWER(TargetState);
     BTIF_OWNER *Owner = BtifContext(Device);
     // D0Entry succeeded but KMDF could not connect the interrupts, so
     // BtifD0EntryPostInterruptsEnabled never ran.
@@ -1075,7 +1081,7 @@ NTSTATUS BtifD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     // The closed epoch prevents rearming. Wait outside the lock used by the timer.
     (void)WdfTimerStop(Owner->RetryTimer, TRUE);
     BtifFailQueuedRequests(Owner, STATUS_DEVICE_NOT_CONNECTED);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 VOID BtifSurpriseRemoval(WDFDEVICE Device)
@@ -1094,6 +1100,7 @@ VOID BtifSurpriseRemoval(WDFDEVICE Device)
 
 NTSTATUS BtifRelease(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Translated);
     BTIF_OWNER *Owner = BtifContext(Device);
     BtifAttemptClose(Device, STATUS_REQUEST_ABORTED, 0, FALSE);
@@ -1143,7 +1150,7 @@ NTSTATUS BtifRelease(WDFDEVICE Device, WDFCMRESLIST Translated)
         WdfObjectDelete(Target);
     }
     BtifFailQueuedRequests(Owner, STATUS_DEVICE_NOT_CONNECTED);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 typedef struct {
@@ -2194,6 +2201,7 @@ static NTSTATUS BtifCreateBthxChild(WDFDEVICE Parent)
 
 NTSTATUS BtifDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Driver);
     WDF_PNPPOWER_EVENT_CALLBACKS Callbacks;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Callbacks);
@@ -2207,7 +2215,7 @@ NTSTATUS BtifDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     UCHAR Minor = IRP_MN_QUERY_DEVICE_RELATIONS;
     NTSTATUS Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(Init, BtifQueryRelations, IRP_MJ_PNP, &Minor, 1);
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
 
     WDF_OBJECT_ATTRIBUTES Attributes;
@@ -2217,47 +2225,50 @@ NTSTATUS BtifDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDFDEVICE Device;
     Status = WdfDeviceCreate(&Init, &Attributes, &Device);
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
     BTIF_OWNER *Owner = BtifContext(Device);
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
     Status = WdfWaitLockCreate(&Attributes, &Owner->Lock);
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
     WDF_TIMER_CONFIG Timer;
     WDF_TIMER_CONFIG_INIT(&Timer, BtifRetryTimeout);
     Timer.AutomaticSerialization = FALSE;
     Attributes.ExecutionLevel = WdfExecutionLevelPassive;
     Status = WdfTimerCreate(&Timer, &Attributes, &Owner->RetryTimer);
-    if (Status != STATUS_SUCCESS) return ExactStatus(Status);
+    if (Status != STATUS_SUCCESS) return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     const MTK_BTIF_IO Io = {Owner, BtifCoreRead, BtifCoreWrite, BtifBarrier};
     Status = BtifCoreStatus(MtkBtifInit(&Owner->Fifo, &Io));
-    if (!NT_SUCCESS(Status)) return Status;
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
     WDF_IO_QUEUE_CONFIG Queue;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&Queue, WdfIoQueueDispatchParallel);
     Queue.PowerManaged = WdfFalse;
     Status = WdfDeviceCreateDeviceInterface(Device, &MtkBtifTemperatureInterface, NULL);
-    if (!NT_SUCCESS(Status)) return ExactStatus(Status);
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     Queue.EvtIoDeviceControl = BtifParentIoctl;
     Status = WdfIoQueueCreate(Device, &Queue, WDF_NO_OBJECT_ATTRIBUTES, &Owner->ParentQueue);
-    if (!NT_SUCCESS(Status)) return ExactStatus(Status);
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     WDF_IO_QUEUE_CONFIG_INIT(&Queue, WdfIoQueueDispatchManual);
     Queue.PowerManaged = WdfFalse;
     Queue.EvtIoCanceledOnQueue = BtifReadCanceledOnQueue;
     Status = WdfIoQueueCreate(Device, &Queue, WDF_NO_OBJECT_ATTRIBUTES, &Owner->ReadEventQueue);
     if (NT_SUCCESS(Status)) Status = WdfIoQueueCreate(Device, &Queue, WDF_NO_OBJECT_ATTRIBUTES, &Owner->ReadAclQueue);
-    if (!NT_SUCCESS(Status)) return ExactStatus(Status);
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     Queue.EvtIoCanceledOnQueue = BtifWriteCanceled;
     Status = WdfIoQueueCreate(Device, &Queue, WDF_NO_OBJECT_ATTRIBUTES, &Owner->WriteQueue);
-    if (!NT_SUCCESS(Status)) return ExactStatus(Status);
-    return ExactStatus(BtifCreateBthxChild(Device));
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
+    return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(BtifCreateBthxChild(Device)));
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Path)
 {
+    T70_TRACE_ENTRY();
     WDF_DRIVER_CONFIG Config;
     WDF_DRIVER_CONFIG_INIT(&Config, BtifDeviceAdd);
-    return WdfDriverCreate(Driver, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
+    return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

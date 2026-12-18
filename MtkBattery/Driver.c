@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkBattery"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <batclass.h>
 #include <acpiioct.h>
@@ -1075,6 +1077,7 @@ BatteryD0Entry (
   WDF_POWER_DEVICE_STATE PreviousState
   )
 {
+    T70_TRACE_POWER(PreviousState);
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
   InterlockedExchange(&Context->PollTicks, 0);
   InterlockedExchange(&Context->Active, 1);
@@ -1088,7 +1091,7 @@ BatteryD0Entry (
   BatteryQueueSample(Context);
   DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
              "MtkBattery: D0 entry from %lu; poll armed and sample requested\n", (ULONG)PreviousState);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS
@@ -1097,6 +1100,7 @@ BatteryD0Exit (
   WDF_POWER_DEVICE_STATE TargetState
   )
 {
+    T70_TRACE_POWER(TargetState);
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
 
   InterlockedExchange(&Context->Active, 0);
@@ -1121,7 +1125,7 @@ BatteryD0Exit (
   WdfWaitLockRelease(Context->StateLock);
   DbgPrintEx(DPFLTR_IHVDRIVER_ID, NT_SUCCESS(StopStatus) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
              "MtkBattery: D0 exit to %lu charger stop 0x%08lx\n", (ULONG)TargetState, (ULONG)StopStatus);
-  return StopStatus;
+  return (NTSTATUS)T70_TRACE_RESULT(StopStatus);
 }
 
 NTSTATUS
@@ -1131,6 +1135,7 @@ BatteryPrepareHardware (
   WDFCMRESLIST ResourcesTranslated
   )
 {
+    T70_TRACE_ENTRY();
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
   BATTERY_MINIPORT_INFO_V1_1 Info;
   NTSTATUS Status;
@@ -1176,7 +1181,7 @@ BatteryPrepareHardware (
   BatteryDiagCommit(Context, MtkBatteryDiagPrepare, TRUE);
   WdfWaitLockRelease(Context->SampleLock);
   if (!NT_SUCCESS(Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   Context->Wmi.GuidCount = 0;
@@ -1195,7 +1200,7 @@ BatteryPrepareHardware (
     /* Battery IOCTLs and class registration remain usable without WMI. */
     Status = STATUS_SUCCESS;
   }
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS
@@ -1204,6 +1209,7 @@ BatteryReleaseHardware (
   WDFCMRESLIST ResourcesTranslated
   )
 {
+    T70_TRACE_ENTRY();
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
   NTSTATUS Status = STATUS_SUCCESS;
   NTSTATUS WmiStatus;
@@ -1242,7 +1248,7 @@ BatteryReleaseHardware (
     }
   }
   WdfWaitLockRelease(Context->ClassLock);
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS
@@ -1251,6 +1257,7 @@ BatteryDeviceAdd (
   PWDFDEVICE_INIT DeviceInit
   )
 {
+    T70_TRACE_ENTRY();
   WDF_OBJECT_ATTRIBUTES DeviceAttributes;
   WDF_OBJECT_ATTRIBUTES ChildAttributes;
   WDF_OBJECT_ATTRIBUTES LockAttributes;
@@ -1280,19 +1287,19 @@ BatteryDeviceAdd (
   Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
     DeviceInit, BatteryPreprocessDeviceControl, IRP_MJ_DEVICE_CONTROL, NULL, 0);
   if (!NT_SUCCESS(Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
   Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
     DeviceInit, BatteryPreprocessSystemControl, IRP_MJ_SYSTEM_CONTROL, NULL, 0);
   if (!NT_SUCCESS(Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   WDF_OBJECT_ATTRIBUTES_INIT(&DeviceAttributes);
   WDF_OBJECT_ATTRIBUTES_SET_CONTEXT_TYPE(&DeviceAttributes, MTK_BATTERY_DEVICE);
   Status = WdfDeviceCreate(&DeviceInit, &DeviceAttributes, &Device);
   if (!NT_SUCCESS(Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   Context = BatteryContext(Device);
@@ -1310,7 +1317,7 @@ BatteryDeviceAdd (
     Status = WdfWaitLockCreate(&LockAttributes, &Context->ClassLock);
   }
   if (!NT_SUCCESS(Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   WDF_WORKITEM_CONFIG_INIT(&WorkConfig, BatterySampleWorkItem);
@@ -1319,7 +1326,7 @@ BatteryDeviceAdd (
   Status = WdfWorkItemCreate(
     &WorkConfig, &WorkAttributes, &Context->SampleWorkItem);
   if (!NT_SUCCESS(Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   WDF_TIMER_CONFIG_INIT_PERIODIC(
@@ -1329,13 +1336,13 @@ BatteryDeviceAdd (
   Status = WdfTimerCreate(
     &TimerConfig, &TimerAttributes, &Context->PollTimer);
   if (!NT_SUCCESS(Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   /* The charger interface for MtkUsb (query interface and device interface). */
   Status = BatteryChargerCreate(Device, &Context->Charger, BatteryChargerRequestPoll, Context);
   if (!NT_SUCCESS(Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
@@ -1345,7 +1352,7 @@ BatteryDeviceAdd (
   ChildAttributes.ParentObject = Device;
   Status = WdfIoQueueCreate(Device, &QueueConfig, &ChildAttributes, &Queue);
   if (NT_SUCCESS(Status)) BatteryPublishTrip(Context);
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 VOID
@@ -1791,6 +1798,7 @@ DriverEntry (
   PUNICODE_STRING RegistryPath
   )
 {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config;
   WDF_OBJECT_ATTRIBUTES Attributes;
   WDFDRIVER Driver;
@@ -1805,5 +1813,7 @@ DriverEntry (
     RtlInitUnicodeString(
       &mBatteryRegistryPath, WdfDriverGetRegistryPath(Driver));
   }
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
+
+#undef T70_TRACE_DRIVER

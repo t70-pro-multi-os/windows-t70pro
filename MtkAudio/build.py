@@ -169,7 +169,7 @@ def main():
     route_interface = root / 'Windows/MtkButtons/HeadsetRouteInterface.h'
     wcn_headers = [root / 'Windows/MtkConn' / name for name in
                    ('BtifDeviceInterface.h', 'ScoInterface.h', 'ScoStream.h')]
-    shared_headers = [route_interface, *wcn_headers]
+    shared_headers = [route_interface, *wcn_headers, root / "Windows/Tools/T70DriverTrace.h"]
     headers = sorted(here.glob('*.h')) + shared_headers
     inf_path = here / 'MtkAudio.inf'
     inputs = [*sources, *headers, inf_path, Path(__file__).resolve(), here/'stage-audio-package.py',

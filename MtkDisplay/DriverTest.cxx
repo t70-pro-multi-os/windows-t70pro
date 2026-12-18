@@ -48,10 +48,16 @@ static void Reset() {
 }
 extern "C" {
 ULONG FakeDebugPrintEx(ULONG component,ULONG level,PCSTR format,...) {
+    if (component==DPFLTR_IHVDRIVER_ID && level==DPFLTR_TRACE_LEVEL) {
+        CHECK(format != nullptr);
+        return 0;
+    }
     CHECK(component==DPFLTR_IHVVIDEO_ID && level==DPFLTR_ERROR_LEVEL && format);
     ResumeDiagnostics++;return 0;
 }
 decltype(&DbgPrintEx) __imp_DbgPrintEx=FakeDebugPrintEx;
+static KIRQL NTAPI FakeCurrentIrql() { return PASSIVE_LEVEL; }
+decltype(&KeGetCurrentIrql) __imp_KeGetCurrentIrql=FakeCurrentIrql;
 static BOOLEAN SameText(PCWSTR a,PCWSTR b) {
     if (!a || !b) return FALSE;
     while (*a && *a==*b) { a++; b++; }

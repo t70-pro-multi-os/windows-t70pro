@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkButtons"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <vhf.h>
 #include "ButtonsCore.h"
@@ -1508,6 +1510,7 @@ NTSTATUS ButtonsPrepareHardware(
   WDFCMRESLIST Raw,
   WDFCMRESLIST Translated
   ) {
+    T70_TRACE_ENTRY();
   BUTTONS_DEVICE *D = ButtonsContext(Device);
   PCM_PARTIAL_RESOURCE_DESCRIPTOR TranslatedMemory = NULL;
   PCM_PARTIAL_RESOURCE_DESCRIPTOR RawInterrupt = NULL;
@@ -1573,10 +1576,11 @@ Exit:
   ButtonsDiagWrite(D, NT_SUCCESS(Status) ? MtkButtonsDiagPrepare
                                          : MtkButtonsDiagPrepareFailed, TRUE);
   WdfWaitLockRelease(D->Lock);
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
+    T70_TRACE_POWER(Previous);
   BUTTONS_DEVICE *D = ButtonsContext(Device);
   uint32_t Now = ButtonsNowMs();
   UNREFERENCED_PARAMETER(Previous);
@@ -1588,7 +1592,7 @@ NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     ButtonsDiagFail(D, MtkButtonsStageD0Entry, STATUS_DEVICE_NOT_READY);
     ButtonsDiagWrite(D, MtkButtonsDiagD0Entry, TRUE);
     WdfWaitLockRelease(D->Lock);
-    return STATUS_DEVICE_NOT_READY;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   }
   D->Diag.InterruptInfo = MTK_BUTTONS_DIAG_NO_TIME;
   if (D->InterruptPresent) {
@@ -1637,13 +1641,14 @@ NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
   ButtonsDiagWrite(D, MtkButtonsDiagD0Entry, TRUE);
   WdfWaitLockRelease(D->Lock);
   ButtonsQueueWork(D);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS ButtonsD0ExitPreInterruptsDisabled(
   WDFDEVICE Device,
   WDF_POWER_DEVICE_STATE Target
   ) {
+    T70_TRACE_POWER(Target);
   BUTTONS_DEVICE *D = ButtonsContext(Device);
   UNREFERENCED_PARAMETER(Target);
   /* Stop new interrupt and timer work before WDF disconnects the interrupt,
@@ -1651,7 +1656,7 @@ NTSTATUS ButtonsD0ExitPreInterruptsDisabled(
   InterlockedExchange(&D->Active, 0);
   WdfWaitLockAcquire(D->Lock, NULL);
   WdfWaitLockRelease(D->Lock);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static VOID ButtonsStopWork(BUTTONS_DEVICE *D) {
@@ -1707,6 +1712,7 @@ static VOID ButtonsLeaveD0(BUTTONS_DEVICE *D) {
 }
 
 NTSTATUS ButtonsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
+    T70_TRACE_POWER(Target);
   BUTTONS_DEVICE *D = ButtonsContext(Device);
   UNREFERENCED_PARAMETER(Target);
 
@@ -1717,10 +1723,11 @@ NTSTATUS ButtonsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
   ButtonsDiagWrite(D, MtkButtonsDiagD0Exit, TRUE);
   WdfWaitLockRelease(D->Lock);
   InterlockedExchange(&D->SamplePending, 0);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
+    T70_TRACE_ENTRY();
   BUTTONS_DEVICE *D = ButtonsContext(Device);
   UNREFERENCED_PARAMETER(Resources);
 
@@ -1762,7 +1769,7 @@ NTSTATUS ButtonsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
   D->AccdetTrim = 0;
   WdfWaitLockRelease(D->Lock);
   if (Media) VhfDelete(Media, TRUE);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static VOID HeadsetReference(PVOID Context) {
@@ -1966,6 +1973,7 @@ static NTSTATUS HeadsetRouteExpose(BUTTONS_DEVICE *D) {
 }
 
 NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
+    T70_TRACE_ENTRY();
   WDFDEVICE Device;
   BUTTONS_DEVICE *D;
   WDF_OBJECT_ATTRIBUTES Attributes;
@@ -1986,11 +1994,11 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, BUTTONS_DEVICE);
   Attributes.SynchronizationScope = WdfSynchronizationScopeNone;
   Status = WdfDeviceCreate(&Init, &Attributes, &Device);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   D = ButtonsContext(Device);
   D->Device = Device;
   if (MtkButtonsCoreInitialize(&D->Core) != MtkButtonsCoreSuccess) {
-    return STATUS_DEVICE_CONFIGURATION_ERROR;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
   }
   D->Diag.MsSinceD0 = MTK_BUTTONS_DIAG_NO_TIME;
   D->Diag.InterruptInfo = MTK_BUTTONS_DIAG_NO_TIME;
@@ -1999,26 +2007,26 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfWaitLockCreate(&Attributes, &D->Lock);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfIoTargetCreate(Device, &Attributes, &D->Target);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
   WDF_WORKITEM_CONFIG_INIT(&WorkConfig, ButtonsWork);
   WorkConfig.AutomaticSerialization = FALSE;
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfWorkItemCreate(&WorkConfig, &Attributes, &D->Work);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
   WDF_TIMER_CONFIG_INIT_PERIODIC(&TimerConfig, ButtonsTimer, BUTTONS_POLL_MS);
   TimerConfig.AutomaticSerialization = FALSE;
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfTimerCreate(&TimerConfig, &Attributes, &D->Timer);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
   /* Keep the keypad available if a companion interface cannot be published. */
   (void)ButtonsPowerKeyExpose(D);
@@ -2030,12 +2038,15 @@ NTSTATUS ButtonsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   WdfWaitLockAcquire(D->Lock, NULL);
   ButtonsDiagWrite(D, MtkButtonsDiagDeviceAdd, TRUE);
   WdfWaitLockRelease(D->Lock);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath) {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config;
   WDF_DRIVER_CONFIG_INIT(&Config, ButtonsDeviceAdd);
-  return WdfDriverCreate(Driver, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
-                         &Config, WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
+                         &Config, WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

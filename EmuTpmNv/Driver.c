@@ -23,6 +23,8 @@
  * emulated TPM is not isolated from the OS and is not a security boundary.
  */
 #include <ntifs.h>
+#define T70_TRACE_DRIVER "EmuTpmNv"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <initguid.h>
 #include <wdmguid.h>
@@ -373,27 +375,30 @@ static VOID Notified (PVOID NotificationContext, ULONG NotifyCode)
 
 NTSTATUS EvtShutdown (WDFDEVICE Device, PIRP Irp)
 {
+    T70_TRACE_ENTRY();
   SaveNow (Device);
   Irp->IoStatus.Status      = STATUS_SUCCESS;
   Irp->IoStatus.Information = 0;
   IoCompleteRequest (Irp, IO_NO_INCREMENT);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 /* ---- Power and resources ---------------------------------------------- */
 
 NTSTATUS EvtD0Entry (WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
+    T70_TRACE_POWER(PreviousState);
   DEVICE_CONTEXT  *Context = GetContext (Device);
 
   UNREFERENCED_PARAMETER (PreviousState);
   InterlockedExchange (&Context->Stopping, 0);
   WdfWorkItemEnqueue (Context->Work);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS EvtD0Exit (WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
+    T70_TRACE_POWER(TargetState);
   DEVICE_CONTEXT  *Context = GetContext (Device);
 
   UNREFERENCED_PARAMETER (TargetState);
@@ -405,11 +410,12 @@ NTSTATUS EvtD0Exit (WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     SaveNow (Device);
   }
 
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS EvtPrepareHardware (WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
   DEVICE_CONTEXT                   *Context = GetContext (Device);
   PCM_PARTIAL_RESOURCE_DESCRIPTOR  Memory   = NULL;
   ULONG                            Index;
@@ -420,7 +426,7 @@ NTSTATUS EvtPrepareHardware (WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     PCM_PARTIAL_RESOURCE_DESCRIPTOR  Descriptor = WdfCmResourceListGetDescriptor (Translated, Index);
     if ((Descriptor != NULL) && (Descriptor->Type == CmResourceTypeMemory)) {
       if (Memory != NULL) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
       }
 
       Memory = Descriptor;
@@ -432,12 +438,12 @@ NTSTATUS EvtPrepareHardware (WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
       ((ULONG64)Memory->u.Memory.Start.QuadPart != EMU_TPM_REGION_BASE + EMU_TPM_STORE_CRS_OFFSET) ||
       (Memory->u.Memory.Length != EMU_TPM_STORE_CRS_SIZE))
   {
-    return STATUS_DEVICE_CONFIGURATION_ERROR;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
   }
 
   Context->Slots = MmMapIoSpaceEx (Memory->u.Memory.Start, EMU_TPM_STORE_CRS_SIZE, PAGE_READONLY | PAGE_NOCACHE);
   if (Context->Slots == NULL) {
-    return STATUS_INSUFFICIENT_RESOURCES;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
   }
 
   Status = WdfFdoQueryForInterface (
@@ -454,11 +460,12 @@ NTSTATUS EvtPrepareHardware (WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     Context->AcpiNotify = NT_SUCCESS (Context->Acpi.RegisterForDeviceNotifications (Context->Acpi.Context, Notified, Device));
   }
 
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS EvtReleaseHardware (WDFDEVICE Device, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
   DEVICE_CONTEXT  *Context = GetContext (Device);
 
   UNREFERENCED_PARAMETER (Translated);
@@ -480,7 +487,7 @@ NTSTATUS EvtReleaseHardware (WDFDEVICE Device, WDFCMRESLIST Translated)
   }
 
   WdfWaitLockRelease (Context->Lock);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 VOID EvtDeviceCleanup (WDFOBJECT Object)
@@ -498,6 +505,7 @@ VOID EvtDeviceCleanup (WDFOBJECT Object)
 
 NTSTATUS EvtDeviceAdd (WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
+    T70_TRACE_ENTRY();
   WDF_PNPPOWER_EVENT_CALLBACKS  Pnp;
   WDF_OBJECT_ATTRIBUTES         Attributes;
   WDF_WORKITEM_CONFIG           WorkConfig;
@@ -515,25 +523,25 @@ NTSTATUS EvtDeviceAdd (WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   WdfDeviceInitSetPnpPowerEventCallbacks (DeviceInit, &Pnp);
   Status = WdfDeviceInitAssignWdmIrpPreprocessCallback (DeviceInit, EvtShutdown, IRP_MJ_SHUTDOWN, NULL, 0);
   if (!NT_SUCCESS (Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE (&Attributes, DEVICE_CONTEXT);
   Attributes.EvtCleanupCallback = EvtDeviceCleanup;
   Status                        = WdfDeviceCreate (&DeviceInit, &Attributes, &Device);
   if (!NT_SUCCESS (Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   Context         = GetContext (Device);
   Context->Buffer = ExAllocatePool2 (POOL_FLAG_NON_PAGED, EMU_TPM_NV_SYNC_WORK_SIZE, POOL_TAG);
   if (Context->Buffer == NULL) {
-    return STATUS_INSUFFICIENT_RESOURCES;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
   }
 
   Status = WdfWaitLockCreate (WDF_NO_OBJECT_ATTRIBUTES, &Context->Lock);
   if (!NT_SUCCESS (Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   WDF_WORKITEM_CONFIG_INIT (&WorkConfig, EvtWork);
@@ -541,7 +549,7 @@ NTSTATUS EvtDeviceAdd (WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   Attributes.ParentObject = Device;
   Status                  = WdfWorkItemCreate (&WorkConfig, &Attributes, &Context->Work);
   if (!NT_SUCCESS (Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   WDF_TIMER_CONFIG_INIT (&TimerConfig, EvtTimer);
@@ -549,18 +557,21 @@ NTSTATUS EvtDeviceAdd (WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   Attributes.ParentObject = Device;
   Status                  = WdfTimerCreate (&TimerConfig, &Attributes, &Context->Timer);
   if (!NT_SUCCESS (Status)) {
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
 
   Status = IoRegisterShutdownNotification (WdfDeviceWdmGetDeviceObject (Device));
   Context->Shutdown = NT_SUCCESS (Status);
-  return Status;
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS DriverEntry (PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG  Config;
 
   WDF_DRIVER_CONFIG_INIT (&Config, EvtDeviceAdd);
-  return WdfDriverCreate (DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate (DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

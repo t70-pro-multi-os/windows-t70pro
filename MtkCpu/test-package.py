@@ -17,7 +17,7 @@ checks={
     'irreversible_pep_registration_pins_image':
         re.search(r'static NTSTATUS CpuKeepResident\(WDFDRIVER Driver\).*?WdfControlDeviceInitAllocate\('
                   r'.*?WdfDeviceCreate\(&Init.*?WdfControlFinishInitializing\(Control\)', driver, re.S) is not None and
-        re.search(r'Status = CpuKeepResident\(WdfDriver\);\s*if \(!NT_SUCCESS\(Status\)\) return Status;'
+        re.search(r'Status = CpuKeepResident\(WdfDriver\);\s*if \(!NT_SUCCESS\(Status\)\) return (?:Status|\(NTSTATUS\)T70_TRACE_RESULT\(Status\));'
                   r'.*?PoFxRegisterPluginEx\(&PepInformation', driver, re.S) is not None and
         'WdfDeviceDelete' not in driver and 'DriverUnload' not in driver.split('NTSTATUS DriverEntry',1)[1],
     'capability_query_before_mmio_domain_read':

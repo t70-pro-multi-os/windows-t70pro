@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AudioDeviceStart.h"
+#define T70_TRACE_DRIVER "MtkAudio"
+#include "../Tools/T70DriverTrace.h"
 static NTSTATUS NoStream(void *,PPORTWAVERTSTREAM,ULONG,PKSDATAFORMAT,PMINIPORTWAVERTSTREAM *){
  return STATUS_DEVICE_NOT_READY;
 }
@@ -19,23 +21,26 @@ NTSTATUS MtkAudioDeviceRelease(MTK_AUDIO_DEVICE_START *O,NTSTATUS (*Confirm)(voi
 }
 NTSTATUS MtkAudioDevicePrepare(MTK_AUDIO_DEVICE_START *O,PDEVICE_OBJECT D,PIRP I,
  PDEVICE_OBJECT Pdo,PRESOURCELIST R,ULONG Index){
- if(!O||!D||!I||!Pdo||!R||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    T70_TRACE_ENTRY();
+ if(!O||!D||!I||!Pdo||!R||KeGetCurrentIrql()!=PASSIVE_LEVEL)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
  if(O->Resources||O->Miniport||O->Port||O->Prepared||O->Dma.Adapter||O->Dma.Miniport||
-    O->Dma.Pdo||O->Dma.Users||O->Dma.MapRegisters||O->Dma.Closing)return STATUS_INVALID_DEVICE_STATE;
+    O->Dma.Pdo||O->Dma.Users||O->Dma.MapRegisters||O->Dma.Closing)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
  // The caller supplies a real PortCls device, not an arbitrary DEVICE_OBJECT.
  // Query its existing relation; do not create/discover another device or infer
  // that two independently supplied pointers describe the same DMA endpoint.
  PDEVICE_OBJECT ActualPdo=nullptr;
  NTSTATUS S=PcGetPhysicalDeviceObject(D,&ActualPdo);
- if(S!=STATUS_SUCCESS)return NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
- if(!ActualPdo||ActualPdo!=Pdo)return STATUS_NO_SUCH_DEVICE;
+ if(S!=STATUS_SUCCESS)return (NTSTATUS)T70_TRACE_RESULT(NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S);
+ if(!ActualPdo||ActualPdo!=Pdo)return (NTSTATUS)T70_TRACE_RESULT(STATUS_NO_SUCH_DEVICE);
  S=MtkAudioResourceOwner::Create(Index,&O->Resources);
- if(S!=STATUS_SUCCESS)return S;
+ if(S!=STATUS_SUCCESS)return (NTSTATUS)T70_TRACE_RESULT(S);
  MTK_WAVERT_MINIPORT_PROVIDER Provider={O->Resources,MtkAudioResourceOwner::Initialize,NoStream};
  S=MtkWaveRtMiniport::Create(O->Resources,Provider,&O->Miniport);
  if(S==STATUS_SUCCESS)S=MtkWaveRtPortBind(D,I,O->Miniport,O->Resources,R,&O->Port);
  if(S==STATUS_SUCCESS)S=MtkDmaAdapterOpen(&O->Dma,O->Miniport,Pdo);
- if(S==STATUS_SUCCESS){O->Prepared=true;return S;}
+ if(S==STATUS_SUCCESS){O->Prepared=true;return (NTSTATUS)T70_TRACE_RESULT(S);}
  NTSTATUS Cleanup=MtkAudioDeviceRelease(O,Unpublished,nullptr);
- return Cleanup==STATUS_SUCCESS?S:Cleanup;
+ return (NTSTATUS)T70_TRACE_RESULT(Cleanup==STATUS_SUCCESS?S:Cleanup);
 }
+
+#undef T70_TRACE_DRIVER

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Bootstrap.h"
+#define T70_TRACE_DRIVER "MtkConn"
+#include "../Tools/T70DriverTrace.h"
 #include "RadioChannels.h"
 #include <bcrypt.h>
 
@@ -98,11 +100,12 @@ NTSTATUS MtkConnPrepareHardware(MTK_CONN_BOOTSTRAP *Owner,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *RawReset,
     const CM_PARTIAL_RESOURCE_DESCRIPTOR *TranslatedReset)
 {
+    T70_TRACE_ENTRY();
     if (!Owner || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_PARAMETER;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     }
     if (Owner->Window || Owner->Reset) {
-        return STATUS_INVALID_DEVICE_STATE;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
     }
     if (!ValidResource(RawWindow, CONN_WINDOW_SIZE) ||
         !ValidResource(TranslatedWindow, CONN_WINDOW_SIZE) ||
@@ -110,27 +113,27 @@ NTSTATUS MtkConnPrepareHardware(MTK_CONN_BOOTSTRAP *Owner,
         !ValidResource(TranslatedReset, sizeof(ULONG)) ||
         RawWindow->u.Memory.Start.QuadPart != CONN_WINDOW_BASE ||
         RawReset->u.Memory.Start.QuadPart != CONN_RESET_ADDRESS) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
     }
     LONGLONG Window = TranslatedWindow->u.Memory.Start.QuadPart;
     LONGLONG Reset = TranslatedReset->u.Memory.Start.QuadPart;
     if (Reset < Window + CONN_WINDOW_SIZE && Window < Reset + (LONGLONG)sizeof(ULONG)) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
     }
     PUCHAR Aperture = MmMapIoSpaceEx(TranslatedWindow->u.Memory.Start,
                                     CONN_WINDOW_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (!Aperture) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     }
     PULONG ResetRegister = MmMapIoSpaceEx(TranslatedReset->u.Memory.Start,
                                         sizeof(ULONG), PAGE_READWRITE | PAGE_NOCACHE);
     if (!ResetRegister) {
         MmUnmapIoSpace(Aperture, CONN_WINDOW_SIZE);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     }
     Owner->Window = Aperture;
     Owner->Reset = ResetRegister;
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 _Static_assert(MTK_CONN_EMI_HANDOFF_EMI_BYTES == MTK_CONN_EMI_SIZE &&
@@ -628,15 +631,16 @@ static NTSTATUS ExactSuccess(NTSTATUS Status)
 NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE *Power,
     const MTK_CONN_PINS_INTERFACE *Pins, const MTK_CONN_ROM_SET Images[2])
 {
+    T70_TRACE_ENTRY();
     if (!Owner || !Power || !Pins || !Images || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !ValidInterface(&Power->Header, sizeof(*Power), MTK_CONN_POWER_INTERFACE_VERSION) ||
         !ValidInterface(&Pins->Header, sizeof(*Pins), MTK_CONN_PINS_INTERFACE_VERSION) ||
         !Power->Acquire || !Power->Read || !Power->Write || !Power->Release ||
         !Pins->Acquire || !Pins->Read || !Pins->Write || !Pins->Release || !ValidImages(Images)) {
-        return STATUS_INVALID_PARAMETER;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     }
     if (!Owner->Window || !Owner->Reset || Owner->Emi) {
-        return STATUS_INVALID_DEVICE_STATE;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
     }
     Owner->StartAdie = 0;
     Owner->StartPmicFailed = Owner->StartPmicUnwound = Owner->StartPmicBusyNotRun = FALSE;
@@ -646,7 +650,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     Progress(Owner, MtkConnStageEmi);
     NTSTATUS Status = ReserveEmi(Owner);
     if (Status != STATUS_SUCCESS) {
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     Owner->Power = *Power;
     Owner->Pins = *Pins;
@@ -728,7 +732,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     Status = ConnStatus(Result);
     if (Status == STATUS_SUCCESS) {
         Owner->Adie = Adie;
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
 
 Fail:
@@ -740,7 +744,7 @@ Fail:
     Progress(Owner, MtkConnStageStop);
     NTSTATUS Cleanup = MtkConnStop(Owner);
     Owner->StartPmicUnwound = Owner->StartPmicFailed && Cleanup == STATUS_SUCCESS;
-    return Cleanup == STATUS_SUCCESS ? Status : Cleanup;
+    return (NTSTATUS)T70_TRACE_RESULT(Cleanup == STATUS_SUCCESS ? Status : Cleanup);
 }
 
 NTSTATUS MtkConnCheck(const MTK_CONN_BOOTSTRAP *Owner)
@@ -800,20 +804,21 @@ NTSTATUS MtkConnEnableBtifClock(MTK_CONN_BOOTSTRAP *Owner)
 
 NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Owner)
 {
+    T70_TRACE_ENTRY();
     if (!Owner || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_PARAMETER;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     }
     if (!Owner->Emi) {
-        return STATUS_SUCCESS;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
     }
     if (!Owner->Window || !Owner->Reset) {
-        return STATUS_DEVICE_NOT_READY;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
     }
     Owner->Adie = 0;
     if (Owner->Boot.Io.Write32) {
         NTSTATUS Status = ConnStatus(MtkConnBootStop(&Owner->Boot));
         if (Status != STATUS_SUCCESS) {
-            return Status;
+            return (NTSTATUS)T70_TRACE_RESULT(Status);
         }
         RtlZeroMemory(&Owner->Boot, sizeof(Owner->Boot));
         RtlZeroMemory(&Owner->Rails, sizeof(Owner->Rails));
@@ -822,31 +827,31 @@ NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Owner)
     // after CONN stops; retain the lease if the write/readback is uncertain.
     NTSTATUS Status = RestoreScoIrqMask(Owner);
     if (Status != STATUS_SUCCESS) {
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     // A lost BTIF client may have left the peer active. Isolate CONN before
     // restoring the peripheral gate when the client could not prove idle.
     Status = MtkConnRestoreBtifClock(Owner);
     if (Status != STATUS_SUCCESS) {
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     Status = StopRadioHardware(Owner);
-    if (Status != STATUS_SUCCESS) return Status;
+    if (Status != STATUS_SUCCESS) return (NTSTATUS)T70_TRACE_RESULT(Status);
     Status = MtkConnPmicRelease(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
-        return ExactSuccess(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactSuccess(Status));
     }
     if (Owner->PinsToken) {
         Status = Owner->Pins.Release(Owner->Pins.Header.Context, Owner->PinsToken);
         if (Status != STATUS_SUCCESS) {
-            return ExactSuccess(Status);
+            return (NTSTATUS)T70_TRACE_RESULT(ExactSuccess(Status));
         }
         Owner->PinsToken = 0;
     }
     if (Owner->PowerToken) {
         Status = Owner->Power.Release(Owner->Power.Header.Context, Owner->PowerToken);
         if (Status != STATUS_SUCCESS) {
-            return ExactSuccess(Status);
+            return (NTSTATUS)T70_TRACE_RESULT(ExactSuccess(Status));
         }
         Owner->PowerToken = 0;
     }
@@ -858,13 +863,14 @@ NTSTATUS MtkConnStop(MTK_CONN_BOOTSTRAP *Owner)
     MmUnmapIoSpace(Owner->Emi, MTK_CONN_EMI_SIZE);
     Owner->Emi = NULL;
     Owner->EmiBase = 0;
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS MtkConnReleaseHardware(MTK_CONN_BOOTSTRAP *Owner)
 {
+    T70_TRACE_ENTRY();
     if (!Owner || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_PARAMETER;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     }
     Owner->Adie = 0;
     Owner->Boot.Ready = 0;
@@ -879,5 +885,7 @@ NTSTATUS MtkConnReleaseHardware(MTK_CONN_BOOTSTRAP *Owner)
         MmUnmapIoSpace(Owner->Window, CONN_WINDOW_SIZE);
         Owner->Window = NULL;
     }
-    return Owner->Emi ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(Owner->Emi ? STATUS_DEVICE_BUSY : STATUS_SUCCESS);
 }
+
+#undef T70_TRACE_DRIVER

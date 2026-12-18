@@ -27,6 +27,10 @@
  */
 #define WIN32_NO_STATUS
 #include <windows.h>
+#define T70_TRACE_DRIVER "MtkGnss"
+#define T70_TRACE_UMDF
+#include "../Tools/T70DriverTrace.h"
+#undef T70_TRACE_UMDF
 #undef WIN32_NO_STATUS
 #include <winioctl.h>
 #include <wdf.h>
@@ -1039,9 +1043,10 @@ static NTSTATUS GnLoadImage(GN_DEVICE *D) {
   return STATUS_SUCCESS;
 }
 NTSTATUS GnD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
+    T70_TRACE_POWER(Previous);
   GN_DEVICE *D=GnContext(Device); NTSTATUS S; GN_LOWER_VIEW V;
   UNREFERENCED_PARAMETER(Previous);
-  if (!GnEngineAcquire(D)) return STATUS_IO_TIMEOUT;
+  if (!GnEngineAcquire(D)) return (NTSTATUS)T70_TRACE_RESULT(STATUS_IO_TIMEOUT);
   if (!D->Image) {
     /* Engines that did not stop in earlier host processes. */
     D->PoisonCount=GnGetULong(D,GnNamePoison,sizeof(GnNamePoison));
@@ -1069,9 +1074,10 @@ NTSTATUS GnD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   WdfWaitLockRelease(D->Gate);
 Done:
   WdfWaitLockRelease(D->EngineLock);
-  return S;
+  return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS GnD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
+    T70_TRACE_POWER(Target);
   GN_DEVICE *D=GnContext(Device); int R=MNL_OK;
   WdfWaitLockAcquire(D->Gate,NULL);
   D->Ready=FALSE; GnEndSession(D,STATUS_POWER_STATE_INVALID); D->IdleSince=0; D->WaitLower=FALSE;
@@ -1082,7 +1088,7 @@ NTSTATUS GnD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   if (!GnEngineAcquire(D)) {
     GnDrainPending(D);
     WdfDeviceSetFailed(D->Device,WdfDeviceFailedAttemptRestart);
-    return STATUS_IO_TIMEOUT;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_IO_TIMEOUT);
   }
   GnAttempt(D,GN_STAGE_D0_EXIT);
   if (D->Host && !D->Poisoned) {
@@ -1094,7 +1100,7 @@ NTSTATUS GnD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   GnRecord(D,GN_STAGE_D0_EXIT,GnMnlStatus(R),R);
   WdfWaitLockRelease(D->EngineLock);
   GnDrainPending(D);
-  return GnMnlStatus(R);
+  return (NTSTATUS)T70_TRACE_RESULT(GnMnlStatus(R));
 }
 VOID GnRemoved(WDFDEVICE Device) {
   GN_DEVICE *D=GnContext(Device);
@@ -1134,6 +1140,7 @@ VOID GnDeviceCleanup(WDFOBJECT Object) {
   if (D->Image && !D->Host) { HeapFree(GetProcessHeap(),0,D->Image); D->Image=NULL; }
 }
 NTSTATUS GnDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
+    T70_TRACE_ENTRY();
   WDFDEVICE Device; GN_DEVICE *D; NTSTATUS S; WDF_OBJECT_ATTRIBUTES A;
   WDF_PNPPOWER_EVENT_CALLBACKS P; WDF_FILEOBJECT_CONFIG F; WDF_IO_QUEUE_CONFIG Q; WDF_TIMER_CONFIG T; WDF_WORKITEM_CONFIG W;
   UNREFERENCED_PARAMETER(Driver);
@@ -1142,30 +1149,31 @@ NTSTATUS GnDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_FILEOBJECT_CONFIG_INIT(&F,GnFileCreate,NULL,GnFileCleanup); WdfDeviceInitSetFileObjectConfig(Init,&F,WDF_NO_OBJECT_ATTRIBUTES);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,GN_DEVICE); A.ExecutionLevel=WdfExecutionLevelPassive;
   A.SynchronizationScope=WdfSynchronizationScopeNone; A.EvtCleanupCallback=GnDeviceCleanup;
-  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return S;
+  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   D=GnContext(Device); D->Device=Device; D->SessionStatus=STATUS_SUCCESS;
   GnNmeaInit(&D->Nmea);
   WDF_OBJECT_ATTRIBUTES_INIT(&A); A.ParentObject=Device;
-  S=WdfWaitLockCreate(&A,&D->Gate); if (!NT_SUCCESS(S)) return S;
-  S=WdfWaitLockCreate(&A,&D->EngineLock); if (!NT_SUCCESS(S)) return S;
-  S=WdfSpinLockCreate(&A,&D->FixLock); if (!NT_SUCCESS(S)) return S;
-  S=GnLowerCreate(&D->Lower,Device,GnLowerChanged,D); if (!NT_SUCCESS(S)) return S;
+  S=WdfWaitLockCreate(&A,&D->Gate); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+  S=WdfWaitLockCreate(&A,&D->EngineLock); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+  S=WdfSpinLockCreate(&A,&D->FixLock); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+  S=GnLowerCreate(&D->Lower,Device,GnLowerChanged,D); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   WDF_IO_QUEUE_CONFIG_INIT(&Q,WdfIoQueueDispatchManual); Q.PowerManaged=WdfFalse;
-  S=WdfIoQueueCreate(Device,&Q,WDF_NO_OBJECT_ATTRIBUTES,&D->Waiters); if (!NT_SUCCESS(S)) return S;
-  S=WdfIoQueueCreate(Device,&Q,WDF_NO_OBJECT_ATTRIBUTES,&D->Listeners); if (!NT_SUCCESS(S)) return S;
+  S=WdfIoQueueCreate(Device,&Q,WDF_NO_OBJECT_ATTRIBUTES,&D->Waiters); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+  S=WdfIoQueueCreate(Device,&Q,WDF_NO_OBJECT_ATTRIBUTES,&D->Listeners); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   WDF_TIMER_CONFIG_INIT(&T,GnPoll); T.AutomaticSerialization=FALSE;
   WDF_OBJECT_ATTRIBUTES_INIT(&A); A.ParentObject=Device; A.ExecutionLevel=WdfExecutionLevelPassive;
-  S=WdfTimerCreate(&T,&A,&D->Timer); if (!NT_SUCCESS(S)) return S;
+  S=WdfTimerCreate(&T,&A,&D->Timer); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   WDF_WORKITEM_CONFIG_INIT(&W,GnWork); W.AutomaticSerialization=FALSE;
   WDF_OBJECT_ATTRIBUTES_INIT(&A); A.ParentObject=Device;
-  S=WdfWorkItemCreate(&W,&A,&D->Work); if (!NT_SUCCESS(S)) return S;
+  S=WdfWorkItemCreate(&W,&A,&D->Work); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&Q,WdfIoQueueDispatchSequential); Q.PowerManaged=WdfFalse; Q.EvtIoDeviceControl=GnIoctl;
-  S=WdfIoQueueCreate(Device,&Q,WDF_NO_OBJECT_ATTRIBUTES,NULL); if (!NT_SUCCESS(S)) return S;
-  return WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_GNSS,NULL);
+  S=WdfIoQueueCreate(Device,&Q,WDF_NO_OBJECT_ATTRIBUTES,NULL); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_GNSS,NULL));
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Path) {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config; WDF_DRIVER_CONFIG_INIT(&Config,GnDeviceAdd);
-  return WdfDriverCreate(Driver,Path,WDF_NO_OBJECT_ATTRIBUTES,&Config,WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver,Path,WDF_NO_OBJECT_ATTRIBUTES,&Config,WDF_NO_HANDLE));
 }
 
 void __cdecl __security_init_cookie(void);
@@ -1174,3 +1182,5 @@ BOOL WINAPI GnDllMain(HINSTANCE Instance,DWORD Reason,LPVOID Reserved) {
   if (Reason==DLL_PROCESS_ATTACH) __security_init_cookie();
   return TRUE;
 }
+
+#undef T70_TRACE_DRIVER

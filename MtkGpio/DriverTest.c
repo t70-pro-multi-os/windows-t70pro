@@ -66,7 +66,13 @@ NTSTATUS TestWriteRegistry(ULONG RelativeTo,PCWSTR Path,PCWSTR ValueName,ULONG V
 #define WRITE_REGISTER_ULONG TestWriteRegister
 #define MmMapIoSpaceEx TestMap
 #define MmUnmapIoSpace TestUnmap
+static ULONG MockT70Debug(ULONG Component, ULONG Level, PCSTR Format, ...) {
+    (void)Component; (void)Level; (void)Format;
+    return 0;
+}
+#define DbgPrintEx MockT70Debug
 #include "Driver.c"
+#undef DbgPrintEx
 static unsigned Failure,Checks,LockDepth,LockMask,LockCalls,InterfaceMutexDepth,Maps,Unmaps,MapFailure,AcpiVariant,Ioctls;
 static unsigned MutexInitialized,ConfigurationMutexDepth,ConfigurationMutexAcquires;
 static unsigned SpinDepth,FrameworkReferences,StopRemoveCalls,AddFailure,QueryCalls,DeviceInterfaceCalls;

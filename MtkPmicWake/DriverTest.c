@@ -26,7 +26,16 @@ static SIZE_T TestCompareMemory(const VOID *,const VOID *,SIZE_T);
 #define ExFreePool TestFree
 #define RtlInitUnicodeString TestUnicode
 #define KeDelayExecutionThread TestDelay
+#undef KeGetCurrentIrql
+#define KeGetCurrentIrql() (PASSIVE_LEVEL)
+static ULONG MockT70Debug(ULONG Component, ULONG Level, PCSTR Format, ...) {
+    (void)Component; (void)Level; (void)Format;
+    return 0;
+}
+#define DbgPrintEx MockT70Debug
 #include "Driver.c"
+#undef KeGetCurrentIrql
+#undef DbgPrintEx
 
 #define DEV ((WDFDEVICE)0x10)
 #define DRIVER ((WDFDRIVER)0x11)

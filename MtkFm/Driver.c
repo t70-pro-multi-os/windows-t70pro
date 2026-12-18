@@ -17,6 +17,10 @@
  */
 #define WIN32_NO_STATUS
 #include <windows.h>
+#define T70_TRACE_DRIVER "MtkFm"
+#define T70_TRACE_UMDF
+#include "../Tools/T70DriverTrace.h"
+#undef T70_TRACE_UMDF
 #undef WIN32_NO_STATUS
 #include <wdf.h>
 #include <initguid.h>
@@ -866,6 +870,7 @@ Done:
 
 NTSTATUS FmPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     FM_DEVICE *D = FmContext(Device);
     WDF_IO_TARGET_OPEN_PARAMS Open;
     NTSTATUS S;
@@ -879,11 +884,12 @@ NTSTATUS FmPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tran
     if (NT_SUCCESS(S)) D->TargetOpen = TRUE;
     FmFinish(D, FmDiagTarget, S, 0);
     WdfWaitLockRelease(D->Gate);
-    return S;
+    return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 
 NTSTATUS FmReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     FM_DEVICE *D = FmContext(Device);
     BOOLEAN Close;
     UNREFERENCED_PARAMETER(Translated);
@@ -895,22 +901,24 @@ NTSTATUS FmReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     FmCoreForget(&D->Core);
     WdfWaitLockRelease(D->Gate);
     if (Close) WdfIoTargetClose(D->Lower);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS FmD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
+    T70_TRACE_POWER(Previous);
     FM_DEVICE *D = FmContext(Device);
     UNREFERENCED_PARAMETER(Previous);
     WdfWaitLockAcquire(D->Gate, NULL);
     D->Started = TRUE;
     FmArm(D);
     WdfWaitLockRelease(D->Gate);
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS FmD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
+    T70_TRACE_POWER(Target);
     FM_DEVICE *D = FmContext(Device);
     BOOLEAN WasOn;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -926,7 +934,7 @@ NTSTATUS FmD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     InterlockedDecrement(&D->Abort);
     WdfTimerStop(D->Timer, TRUE);
     FmDeliver(D);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 VOID FmFileCreate(WDFDEVICE Device, WDFREQUEST R, WDFFILEOBJECT File)
@@ -961,6 +969,7 @@ VOID FmFileCleanup(WDFFILEOBJECT File)
 
 NTSTATUS FmDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
+    T70_TRACE_ENTRY();
     WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
     WDF_FILEOBJECT_CONFIG File;
     WDF_OBJECT_ATTRIBUTES A;
@@ -983,7 +992,7 @@ NTSTATUS FmDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     A.ExecutionLevel = WdfExecutionLevelPassive;
     A.SynchronizationScope = WdfSynchronizationScopeNone;
     S = WdfDeviceCreate(&Init, &A, &Device);
-    if (!NT_SUCCESS(S)) return S;
+    if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
     D = FmContext(Device);
     D->Device = Device;
     (VOID)WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE | WDF_REGKEY_DEVICE_SUBKEY,
@@ -1015,7 +1024,7 @@ NTSTATUS FmDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     }
     if (NT_SUCCESS(S)) S = WdfDeviceCreateDeviceInterface(Device, &GUID_DEVINTERFACE_MTK_FM_RADIO, NULL);
     FmFinish(D, FmDiagAdd, S, 0);
-    return S;
+    return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 
 static VOID FmFindFolder(VOID)
@@ -1029,10 +1038,11 @@ static VOID FmFindFolder(VOID)
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Path)
 {
+    T70_TRACE_ENTRY();
     WDF_DRIVER_CONFIG Config;
     FmFindFolder();
     WDF_DRIVER_CONFIG_INIT(&Config, FmDeviceAdd);
-    return WdfDriverCreate(Driver, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
+    return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Driver, Path, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
 }
 
 void __cdecl __security_init_cookie(void);
@@ -1045,3 +1055,5 @@ BOOL WINAPI FmDllMain(HINSTANCE Instance, DWORD Reason, LPVOID Reserved)
     }
     return TRUE;
 }
+
+#undef T70_TRACE_DRIVER

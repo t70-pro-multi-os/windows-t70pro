@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Host.h"
+#define T70_TRACE_DRIVER "MtkSpm"
+#include "../Tools/T70DriverTrace.h"
 #define SH_SIGNATURE 0x48533530u
 #define SH_TAG 0x30533530u
 typedef struct {
@@ -380,12 +382,13 @@ Forward:
     return IoCallDriver(H->Lower,Irp);
 }
 NTSTATUS MtkSpmHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Pdo)return STATUS_INVALID_PARAMETER;
+    T70_TRACE_ENTRY();
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Pdo)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     NTSTATUS S=ShHardwareId(Pdo);
-    if(S!=STATUS_SUCCESS)return S;
+    if(S!=STATUS_SUCCESS)return (NTSTATUS)T70_TRACE_RESULT(S);
     PDEVICE_OBJECT Device=0;
     S=IoCreateDevice(Object,sizeof(MTK_SPM_HOST),0,Pdo->DeviceType,FILE_DEVICE_SECURE_OPEN,FALSE,&Device);
-    if(S!=STATUS_SUCCESS)return ShExact(S);
+    if(S!=STATUS_SUCCESS)return (NTSTATUS)T70_TRACE_RESULT(ShExact(S));
     MTK_SPM_HOST *H=Device->DeviceExtension;RtlZeroMemory(H,sizeof(*H));
     H->Signature=SH_SIGNATURE;H->Device=Device;H->Pdo=Pdo;ObReferenceObject(Pdo);
     IoInitializeRemoveLock(&H->RemoveLock,SH_TAG,0,0);
@@ -408,20 +411,25 @@ NTSTATUS MtkSpmHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {
     Device->Flags|=H->Lower->Flags&(DO_BUFFERED_IO|DO_DIRECT_IO|DO_POWER_PAGABLE|DO_POWER_INRUSH);
     if(Device->AlignmentRequirement<H->Lower->AlignmentRequirement)Device->AlignmentRequirement=H->Lower->AlignmentRequirement;
     Device->Flags&=~DO_POWER_INRUSH;Device->Flags|=DO_POWER_PAGABLE;
-    Device->Flags&=~DO_DEVICE_INITIALIZING;return STATUS_SUCCESS;
+    Device->Flags&=~DO_DEVICE_INITIALIZING;return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 Fail:
     H->CleanupStatus=ShCleanup(H);
-    if(H->CleanupStatus!=STATUS_SUCCESS){H->Quarantined=1;InterlockedExchange(&H->Removing,1);return S;}
+    if(H->CleanupStatus!=STATUS_SUCCESS){H->Quarantined=1;InterlockedExchange(&H->Removing,1);return (NTSTATUS)T70_TRACE_RESULT(S);}
     if(H->Reap)IoFreeWorkItem(H->Reap);
     ShFreeLinks(H);
-    H->Signature=0;ObDereferenceObject(Pdo);IoDeleteDevice(Device);return S;
+    H->Signature=0;ObDereferenceObject(Pdo);IoDeleteDevice(Device);return (NTSTATUS)T70_TRACE_RESULT(S);
 }
-static void ShUnload(PDRIVER_OBJECT Object) {(void)Object; /* Device removal owns all storage. */}
+static void ShUnload(PDRIVER_OBJECT Object) {
+    T70_TRACE_ENTRY(); (void)Object; /* Device removal owns all storage. */    T70_TRACE_DONE();
+}
 NTSTATUS MtkSpmHostDriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
+    T70_TRACE_ENTRY();
     (void)Path;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Object->DriverExtension || Object->DeviceObject)
-        return STATUS_INVALID_PARAMETER;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     for(ULONG I=0;I<=IRP_MJ_MAXIMUM_FUNCTION;I++)Object->MajorFunction[I]=MtkSpmHostDispatch;
     Object->DriverExtension->AddDevice=MtkSpmHostAddDevice;Object->DriverUnload=ShUnload;
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
+
+#undef T70_TRACE_DRIVER

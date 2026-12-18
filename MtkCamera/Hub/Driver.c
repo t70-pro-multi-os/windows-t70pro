@@ -18,6 +18,8 @@
  *   MsftFunctionConfig  rear MCLK pin, front MCLK pin; then auxiliary MCLK.
  */
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkCameraHub"
+#include "../../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <reshub.h>
 #include <spb.h>
@@ -1176,6 +1178,7 @@ static VOID HubTeardown(HUB_DEVICE *D) {
 /* ---- PnP and power ------------------------------------------------------------ */
 
 static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated) {
+    T70_TRACE_ENTRY();
   HUB_DEVICE *D = HubDevice(Device);
   MTK_HUB_IO Io;
   NTSTATUS Status;
@@ -1223,12 +1226,12 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
     HubDiagFail(D, D->Diag.StageNow, Status);
     HubDiagWrite(D, MtkCameraHubDiagPrepareFailed, TRUE);
     HubTeardown(D);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
   D->Prepared = TRUE;
   HubDiagStage(D, MtkCameraHubStagePrepared);
   HubDiagWrite(D, MtkCameraHubDiagPrepare, TRUE);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 /* C2PR publishes the probed auxiliary slot before ACPI can enumerate its
@@ -1271,6 +1274,7 @@ static NTSTATUS HubSetAuxPresence(HUB_DEVICE *D, ULONG Present) {
 }
 
 static NTSTATUS HubReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated) {
+    T70_TRACE_ENTRY();
   HUB_DEVICE *D = HubDevice(Device);
   BOOLEAN AuxLayout = D->I2cCount == HUB_I2C;
   UNREFERENCED_PARAMETER(Translated);
@@ -1280,10 +1284,11 @@ static NTSTATUS HubReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated) {
   if (AuxLayout)
     HubDiagEvent(D, MtkCameraHubEventPresence, MTK_CAMERA_SLOT_AUX_REAR, 0, HubSetAuxPresence(D, 0), 0);
   HubDiagWrite(D, MtkCameraHubDiagRelease, TRUE);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS HubD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
+    T70_TRACE_POWER(Previous);
   HUB_DEVICE *D = HubDevice(Device);
   ULONG Present = 0;
   uint32_t AuxBytes;
@@ -1305,10 +1310,11 @@ static NTSTATUS HubD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
   HubDiagStage(D, MtkCameraHubStageD0Entry);
   HubDiagWrite(D, MtkCameraHubDiagD0Entry, TRUE);
   WdfWaitLockRelease(D->Control);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS HubD0Stopping(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
+    T70_TRACE_POWER(Target);
   HUB_DEVICE *D = HubDevice(Device);
   UNREFERENCED_PARAMETER(Target);
   ++D->Diag.D0Exits;
@@ -1321,7 +1327,7 @@ static NTSTATUS HubD0Stopping(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
   }
   HubDiagWrite(D, MtkCameraHubDiagD0Exit, TRUE);
   WdfWaitLockRelease(D->Control);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS HubQueryRemove(WDFDEVICE Device) {
@@ -1334,6 +1340,7 @@ static NTSTATUS HubQueryRemove(WDFDEVICE Device) {
 }
 
 static NTSTATUS HubDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
+    T70_TRACE_ENTRY();
   WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
   WDF_OBJECT_ATTRIBUTES Attributes;
   WDF_QUERY_INTERFACE_CONFIG Query;
@@ -1357,7 +1364,7 @@ static NTSTATUS HubDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Pnp);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, HUB_DEVICE);
   Status = WdfDeviceCreate(&Init, &Attributes, &Device);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   D = HubDevice(Device);
   D->Device = Device;
   D->ActiveSlot = -1;
@@ -1367,17 +1374,17 @@ static NTSTATUS HubDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfWaitLockCreate(&Attributes, &D->Control);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   WDF_TIMER_CONFIG_INIT(&TimerConfig, HubFlashTimer);
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfTimerCreate(&TimerConfig, &Attributes, &D->FlashTimer);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   WDF_WORKITEM_CONFIG_INIT(&WorkConfig, HubFlashWork);
   WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
   Attributes.ParentObject = Device;
   Status = WdfWorkItemCreate(&WorkConfig, &Attributes, &D->FlashWork);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
   RtlZeroMemory(&Interface, sizeof(Interface));
   Interface.Header.Size = sizeof(Interface);
@@ -1396,17 +1403,20 @@ static NTSTATUS HubDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
   Interface.Close = HubClose;
   WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, (PINTERFACE)&Interface, &GUID_MTK_CAMERA_HUB_INTERFACE_V1, NULL);
   Status = WdfDeviceAddQueryInterface(Device, &Query);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   Status = WdfDeviceCreateDeviceInterface(Device, &GUID_DEVINTERFACE_MTK_CAMERA_HUB, NULL);
-  if (!NT_SUCCESS(Status)) return Status;
+  if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   HubDiagStage(D, MtkCameraHubStageDeviceAdd);
   HubDiagWrite(D, MtkCameraHubDiagDeviceAdd, TRUE);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config;
   WDF_DRIVER_CONFIG_INIT(&Config, HubDeviceAdd);
   Config.DriverPoolTag = 'bHcM';
-  return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

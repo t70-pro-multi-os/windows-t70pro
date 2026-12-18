@@ -53,7 +53,11 @@ BOOL TestQpf(LARGE_INTEGER *Frequency);
 
 #include "Nmea.c"
 #include "Lower.c"
+/* The emulated harness is deliberately import-free. */
+static VOID TestDebugString(LPCSTR Text) { (void)Text; }
+#define OutputDebugStringA TestDebugString
 #include "Driver.c"
+#undef OutputDebugStringA
 
 static WDFFUNC Table[WdfFunctionTableNumEntries];
 const WDFFUNC *WdfFunctions=Table;

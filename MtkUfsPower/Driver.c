@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkUfsPower"
+#include "../Tools/T70DriverTrace.h"
 #include <ntddscsi.h>
 #include <Library/MtkUfsPower.h>
 #include "PrmClient.h"
@@ -507,86 +509,88 @@ static NTSTATUS MtkUfsRollbackD3(MTK_UFS_POWER_DEVICE *Device,
 }
 
 static NTSTATUS MtkUfsHandleD3(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
+    T70_TRACE_ENTRY();
   MTK_UFS_POWER_REQUEST Mini;
   ULONGLONG PrmGeneration=0;
   NTSTATUS Status,OriginalStatus;
   BOOLEAN Declined;
-  if(Device->PowerFaulted) return STATUS_DEVICE_NOT_READY;
-  if(Device->PowerState==PowerDeviceD3) return MtkUfsForwardPowerSync(Device,Irp);
+  if(Device->PowerFaulted) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+  if(Device->PowerState==PowerDeviceD3) return (NTSTATUS)T70_TRACE_RESULT(MtkUfsForwardPowerSync(Device,Irp));
   Status=MtkUfsD3Preflight(Device,&Mini,&PrmGeneration,&Declined);
-  if(Declined) return MtkUfsForwardUnmanagedPower(Device,Irp);
-  if(!NT_SUCCESS(Status)) return Status;
+  if(Declined) return (NTSTATUS)T70_TRACE_RESULT(MtkUfsForwardUnmanagedPower(Device,Irp));
+  if(!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   Status=MtkUfsMiniOperation(Device,&Mini,MtkUfsMiniPowerPrepareDevice,Mini.Generation,
     MtkUfsMiniPowerDevicePrepared,MTK_UFS_POWER_DEVICE_DOWN_ACKED);
   if(!NT_SUCCESS(Status)) {
-    if(MtkUfsMiniQuery(Device,&Mini)==STATUS_SUCCESS && Mini.State==MtkUfsMiniPowerActive) return Status;
-    Device->PowerFaulted=TRUE; return Status;
+    if(MtkUfsMiniQuery(Device,&Mini)==STATUS_SUCCESS && Mini.State==MtkUfsMiniPowerActive) return (NTSTATUS)T70_TRACE_RESULT(Status);
+    Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
   Status=MtkUfsPrmTransaction(Device,MtkUfsPowerPrepareStop,
     MTK_UFS_POWER_DEVICE_DOWN_ACKED,PrmGeneration,MtkUfsPowerStopPrepared,&PrmGeneration);
   if(!NT_SUCCESS(Status)) {
     OriginalStatus=Status;
     if(!NT_SUCCESS(MtkUfsPowerLive(Device)) || !NT_SUCCESS(MtkUfsRollbackD3(Device,&Mini))) Device->PowerFaulted=TRUE;
-    return OriginalStatus;
+    return (NTSTATUS)T70_TRACE_RESULT(OriginalStatus);
   }
   Status=MtkUfsPowerLive(Device);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsMiniQuery(Device,&Mini);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsMiniOperation(Device,&Mini,MtkUfsMiniPowerStopHost,Mini.Generation,
     MtkUfsMiniPowerHostStopped,MTK_UFS_POWER_DEVICE_DOWN_ACKED);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsPowerLive(Device);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsForwardPowerSync(Device,Irp);
   if(!NT_SUCCESS(Status)) {
     OriginalStatus=Status;
     if(!NT_SUCCESS(MtkUfsPowerLive(Device)) || !NT_SUCCESS(MtkUfsRollbackD3(Device,&Mini))) Device->PowerFaulted=TRUE;
-    return OriginalStatus;
+    return (NTSTATUS)T70_TRACE_RESULT(OriginalStatus);
   }
   Status=MtkUfsPowerLive(Device);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsPrmTransaction(Device,MtkUfsPowerRelease,0,PrmGeneration,
     MtkUfsPowerReleased,&PrmGeneration);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Device->PowerState=PowerDeviceD3;
   (void)PoSetPowerState(Device->Device,DevicePowerState,
     IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS MtkUfsHandleD0(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
+    T70_TRACE_ENTRY();
   MTK_UFS_POWER_REQUEST Mini;
   ULONGLONG PrmGeneration=0;
   NTSTATUS Status,OriginalStatus;
-  if(Device->PowerFaulted) return STATUS_DEVICE_NOT_READY;
-  if(Device->PowerState==PowerDeviceD0) return MtkUfsForwardPowerSync(Device,Irp);
-  if(Device->PassThroughD3) return MtkUfsForwardUnmanagedPower(Device,Irp);
+  if(Device->PowerFaulted) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+  if(Device->PowerState==PowerDeviceD0) return (NTSTATUS)T70_TRACE_RESULT(MtkUfsForwardPowerSync(Device,Irp));
+  if(Device->PassThroughD3) return (NTSTATUS)T70_TRACE_RESULT(MtkUfsForwardUnmanagedPower(Device,Irp));
   Status=MtkUfsPrmQuery(Device,MtkUfsPowerReleased,&PrmGeneration);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsPrmTransaction(Device,MtkUfsPowerRestore,0,PrmGeneration,
     MtkUfsPowerActive,&PrmGeneration);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsPowerLive(Device);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsForwardPowerSync(Device,Irp);
   if(!NT_SUCCESS(Status)) {
     OriginalStatus=Status;
     Device->PowerFaulted=TRUE;
-    return OriginalStatus;
+    return (NTSTATUS)T70_TRACE_RESULT(OriginalStatus);
   }
   Status=MtkUfsMiniQuery(Device,&Mini);
   if(!NT_SUCCESS(Status) || Mini.State!=MtkUfsMiniPowerHostStopped ||
      !(Mini.Flags&MTK_UFS_POWER_DEVICE_DOWN_ACKED)) {
-    Device->PowerFaulted=TRUE; return NT_SUCCESS(Status)?STATUS_INVALID_DEVICE_STATE:Status;
+    Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(NT_SUCCESS(Status)?STATUS_INVALID_DEVICE_STATE:Status);
   }
   Status=MtkUfsMiniOperation(Device,&Mini,MtkUfsMiniPowerRestartHost,Mini.Generation,
     MtkUfsMiniPowerActive,0);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Device->PowerState=PowerDeviceD0;
   (void)PoSetPowerState(Device->Device,DevicePowerState,
     IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 /* From DevicePrepared to Active through a cold host, whatever ran the
@@ -636,54 +640,56 @@ static NTSTATUS MtkUfsColdHost(MTK_UFS_POWER_DEVICE *Device,
  * powered and clocked. The device is powered down (PrepareDevice); PRM
  * PrepareStop, StopHost and Release are left out. */
 static NTSTATUS MtkUfsHandleHibernateD3(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
+    T70_TRACE_ENTRY();
   MTK_UFS_POWER_REQUEST Mini;
   ULONGLONG PrmGeneration=0;
   NTSTATUS Status,OriginalStatus;
   BOOLEAN Declined;
-  if(Device->PowerFaulted) return STATUS_DEVICE_NOT_READY;
-  if(Device->PowerState==PowerDeviceD3) return MtkUfsForwardPowerSync(Device,Irp);
+  if(Device->PowerFaulted) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+  if(Device->PowerState==PowerDeviceD3) return (NTSTATUS)T70_TRACE_RESULT(MtkUfsForwardPowerSync(Device,Irp));
   Status=MtkUfsD3Preflight(Device,&Mini,&PrmGeneration,&Declined);
-  if(Declined) return MtkUfsForwardUnmanagedPower(Device,Irp);
-  if(!NT_SUCCESS(Status)) return Status;
+  if(Declined) return (NTSTATUS)T70_TRACE_RESULT(MtkUfsForwardUnmanagedPower(Device,Irp));
+  if(!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
   Status=MtkUfsMiniOperation(Device,&Mini,MtkUfsMiniPowerPrepareDevice,Mini.Generation,
     MtkUfsMiniPowerDevicePrepared,MTK_UFS_POWER_DEVICE_DOWN_ACKED);
   if(!NT_SUCCESS(Status)) {
-    if(MtkUfsMiniQuery(Device,&Mini)==STATUS_SUCCESS && Mini.State==MtkUfsMiniPowerActive) return Status;
-    Device->PowerFaulted=TRUE; return Status;
+    if(MtkUfsMiniQuery(Device,&Mini)==STATUS_SUCCESS && Mini.State==MtkUfsMiniPowerActive) return (NTSTATUS)T70_TRACE_RESULT(Status);
+    Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
   Status=MtkUfsPowerLive(Device);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsForwardPowerSync(Device,Irp);
   if(!NT_SUCCESS(Status)) {
     OriginalStatus=Status;
     if(!NT_SUCCESS(MtkUfsPowerLive(Device)) || !NT_SUCCESS(MtkUfsColdHost(Device,&Mini))) Device->PowerFaulted=TRUE;
-    return OriginalStatus;
+    return (NTSTATUS)T70_TRACE_RESULT(OriginalStatus);
   }
   Device->HibernateD3=TRUE;
   Device->PowerState=PowerDeviceD3;
   (void)PoSetPowerState(Device->Device,DevicePowerState,
     IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 /* The D0 after a hibernation D3, on a resume or when the hibernation was
  * abandoned. Storport's ScsiRestartAdapter leaves the DevicePrepared host to
  * this filter, which brings it up cold once storport is in D0. */
 static NTSTATUS MtkUfsHandleHibernateD0(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
+    T70_TRACE_ENTRY();
   MTK_UFS_POWER_REQUEST Mini;
   NTSTATUS Status;
-  if(Device->PowerFaulted) return STATUS_DEVICE_NOT_READY;
+  if(Device->PowerFaulted) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   Status=MtkUfsForwardPowerSync(Device,Irp);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsPowerLive(Device);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Status=MtkUfsColdHost(Device,&Mini);
-  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return Status; }
+  if(!NT_SUCCESS(Status)) { Device->PowerFaulted=TRUE; return (NTSTATUS)T70_TRACE_RESULT(Status); }
   Device->HibernateD3=FALSE;
   Device->PowerState=PowerDeviceD0;
   (void)PoSetPowerState(Device->Device,DevicePowerState,
     IoGetCurrentIrpStackLocation(Irp)->Parameters.Power.State);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static VOID MtkUfsPowerWorker(PDEVICE_OBJECT DeviceObject,PVOID Context) {
@@ -922,14 +928,15 @@ Forward:
 }
 
 static NTSTATUS MtkUfsPowerAddDevice(PDRIVER_OBJECT DriverObject,PDEVICE_OBJECT Pdo) {
+    T70_TRACE_ENTRY();
   PDEVICE_OBJECT DeviceObject=NULL;
   MTK_UFS_POWER_DEVICE *Device;
   NTSTATUS Status;
-  if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !DriverObject || !Pdo) return STATUS_INVALID_PARAMETER;
+  if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !DriverObject || !Pdo) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
   Status=MtkUfsCheckHardwareId(Pdo);
-  if(!NT_SUCCESS(Status)) return MtkUfsPowerTrace("hardware ID",0,Status);
+  if(!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(MtkUfsPowerTrace("hardware ID",0,Status));
   Status=IoCreateDevice(DriverObject,sizeof(*Device),NULL,Pdo->DeviceType,FILE_DEVICE_SECURE_OPEN,FALSE,&DeviceObject);
-  if(!NT_SUCCESS(Status)) return MtkUfsPowerTrace("create device",0,MtkUfsPowerExactStatus(Status));
+  if(!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(MtkUfsPowerTrace("create device",0,MtkUfsPowerExactStatus(Status)));
   Device=DeviceObject->DeviceExtension; RtlZeroMemory(Device,sizeof(*Device));
   Device->Signature=UFS_POWER_DEVICE_SIGNATURE; Device->Device=DeviceObject; Device->Pdo=Pdo;
   Device->PowerState=PowerDeviceD0;
@@ -949,26 +956,31 @@ static NTSTATUS MtkUfsPowerAddDevice(PDRIVER_OBJECT DriverObject,PDEVICE_OBJECT 
   if(DeviceObject->AlignmentRequirement<Device->Lower->AlignmentRequirement)
     DeviceObject->AlignmentRequirement=Device->Lower->AlignmentRequirement;
   DeviceObject->Flags&=~DO_DEVICE_INITIALIZING;
-  return MtkUfsPowerTrace("add device complete",0,STATUS_SUCCESS);
+  return (NTSTATUS)T70_TRACE_RESULT(MtkUfsPowerTrace("add device complete",0,STATUS_SUCCESS));
 Fail:
   if(Device->PowerWorkItem) {
     IoFreeWorkItem(Device->PowerWorkItem);
     Device->PowerWorkItem=NULL;
   }
-  Device->Signature=0; IoDeleteDevice(DeviceObject); return Status;
+  Device->Signature=0; IoDeleteDevice(DeviceObject); return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static void MtkUfsPowerUnload(PDRIVER_OBJECT DriverObject) {
+    T70_TRACE_ENTRY();
   UNREFERENCED_PARAMETER(DriverObject);
+    T70_TRACE_DONE();
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath) {
+    T70_TRACE_ENTRY();
   ULONG I;
   UNREFERENCED_PARAMETER(RegistryPath);
   if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !DriverObject || !DriverObject->DriverExtension || DriverObject->DeviceObject)
-    return STATUS_INVALID_PARAMETER;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
   for(I=0;I<=IRP_MJ_MAXIMUM_FUNCTION;I++) DriverObject->MajorFunction[I]=MtkUfsPowerDispatch;
   DriverObject->DriverExtension->AddDevice=MtkUfsPowerAddDevice;
   DriverObject->DriverUnload=MtkUfsPowerUnload;
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
+
+#undef T70_TRACE_DRIVER

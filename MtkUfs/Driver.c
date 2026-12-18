@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkUfs"
+#include "../Tools/T70DriverTrace.h"
 #include <ntddscsi.h>
 #include <storport.h>
 #include <Library/MtkUfsTransport.h>
@@ -880,22 +882,23 @@ static void UfsMiniportControlRequest(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
   StorPortNotification(RequestComplete,D,S);
 }
 BOOLEAN UfsPassiveInitialize(PVOID Extension) {
+    T70_TRACE_ENTRY();
   UFS_DEVICE *D=Extension;
-  if(!D || !D->Registers || !D->Dma || D->DmaQuarantined || D->Stage!=UfsStarting) return FALSE;
+  if(!D || !D->Registers || !D->Dma || D->DmaQuarantined || D->Stage!=UfsStarting) return (BOOLEAN)T70_TRACE_RESULT(FALSE);
   if(!D->DpcInitialized) {
     StorPortInitializeDpc(D,&D->Dpc,UfsDpc);
     D->DpcInitialized=TRUE;
-  } else if(!D->Restartable) return FALSE;
+  } else if(!D->Restartable) return (BOOLEAN)T70_TRACE_RESULT(FALSE);
   if(!D->RecordWorker && StorPortInitializeWorker(D,&D->RecordWorker)!=STOR_STATUS_SUCCESS) D->RecordWorker=NULL;
   UfsNote(D,D->RecordWorker!=NULL,0);
   if(!StorPortSynchronizeAccess(D,UfsQueueInitialWorkLocked,NULL)) {
     (void)StorPortSynchronizeAccess(D,UfsMarkInitFailedLocked,NULL);
     UfsNote(D,0,0);
     UfsRecordFlush(D);
-    return FALSE;
+    return (BOOLEAN)T70_TRACE_RESULT(FALSE);
   }
   UfsRecordFlush(D);
-  return TRUE;
+  return (BOOLEAN)T70_TRACE_RESULT(TRUE);
 }
 /* Sense key, ASC and ASCQ of a fixed-format sense, for the event record. */
 static ULONG UfsSenseCode(const MTK_UFS_IO_RESULT *Result) {
@@ -2274,10 +2277,11 @@ SCSI_ADAPTER_CONTROL_STATUS UfsControl(PVOID Extension,SCSI_ADAPTER_CONTROL_TYPE
   return ScsiAdapterControlUnsuccessful;
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath) {
+    T70_TRACE_ENTRY();
   HW_INITIALIZATION_DATA H;
   /* The dump copy is entered with no driver object and dumpstorport's
    * initialization context in place of the registry path. */
-  if(!RegistryPath) return STATUS_NOT_SUPPORTED;
+  if(!RegistryPath) return (NTSTATUS)T70_TRACE_RESULT(STATUS_NOT_SUPPORTED);
   RtlZeroMemory(&H,sizeof(H));
   // The controller is enumerated by ACPI (HANA678B).
   H.HwInitializationDataSize=sizeof(H); H.AdapterInterfaceType=ACPIBus;
@@ -2290,5 +2294,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath) {
   H.AutoRequestSense=TRUE; H.SrbTypeFlags=SRB_TYPE_FLAG_SCSI_REQUEST_BLOCK;
   H.AddressTypeFlags=ADDRESS_TYPE_FLAG_BTL8;
   H.FeatureSupport=STOR_FEATURE_ADAPTER_NOT_REQUIRE_IO_PORT;
-  return (NTSTATUS)StorPortInitialize(DriverObject,RegistryPath,&H,NULL);
+  return (NTSTATUS)T70_TRACE_RESULT((NTSTATUS)StorPortInitialize(DriverObject,RegistryPath,&H,NULL));
 }
+
+#undef T70_TRACE_DRIVER

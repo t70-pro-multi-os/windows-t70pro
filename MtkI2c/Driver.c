@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkI2c"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <spbcx.h>
 #include <reshub.h>
@@ -418,12 +420,13 @@ static void ReleaseResources(DEVICE_CONTEXT *D) {
   }
 }
 NTSTATUS PrepareHardware(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
+    T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device); NTSTATUS S;
   WDF_DMA_ENABLER_CONFIG Config; WDF_INTERRUPT_CONFIG Irq; PHYSICAL_ADDRESS Logical;
-  if (D->Pinned) return STATUS_DEVICE_NOT_READY;
+  if (D->Pinned) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   if (D->Interrupt || D->Registers || D->DmaRegisters || D->Enabler || D->Buffer)
-    return STATUS_INVALID_DEVICE_STATE;
-  S=ResourcesValid(Raw,Resources); if (!NT_SUCCESS(S)) return S;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
+  S=ResourcesValid(Raw,Resources); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   KeInitializeEvent(&D->TransferEvent,SynchronizationEvent,FALSE);
   D->Registers=MmMapIoSpaceEx(WdfCmResourceListGetDescriptor(Resources,0)->u.Memory.Start,0x1000,PAGE_READWRITE|PAGE_NOCACHE);
   if (!D->Registers) { S=STATUS_INSUFFICIENT_RESOURCES; goto Failed; }
@@ -444,70 +447,77 @@ NTSTATUS PrepareHardware(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resource
   S=WdfInterruptCreate(Device,&Irq,WDF_NO_OBJECT_ATTRIBUTES,&D->Interrupt);
   if (!NT_SUCCESS(S)) goto Failed;
   D->I2c6=WdfCmResourceListGetDescriptor(Raw,0)->u.Memory.Start.QuadPart==I2C6_BASE;
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 Failed:
-  ReleaseResources(D); return S;
+  ReleaseResources(D); return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS D0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
+    T70_TRACE_POWER(Previous);
   DEVICE_CONTEXT *D=DeviceContext(Device); ULONG Clock,Ready; NTSTATUS S;
   MI_IO Io={D,ReadRegister,WriteRegister,NowUs,DelayUs,Fence,IsCancelled,WaitForEvent};
   UNREFERENCED_PARAMETER(Previous);
   /* IRRS checks current pin, parent clock and idle DMA state before it
    * restores this controller's wrapper clock. */
-  if (D->Active) return STATUS_INVALID_DEVICE_STATE;
+  if (D->Active) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
   if (D->Pinned || !D->Registers || !D->DmaRegisters || !D->Buffer || !D->Interrupt)
-    return STATUS_DEVICE_NOT_READY;
-  S=FirmwareInteger(D,"IRDY",&Ready); if (!NT_SUCCESS(S) || Ready!=1) return STATUS_DEVICE_NOT_READY;
-  S=FirmwareInteger(D,"IRCK",&Clock); if (!NT_SUCCESS(S)) return S;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+  S=FirmwareInteger(D,"IRDY",&Ready); if (!NT_SUCCESS(S) || Ready!=1) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+  S=FirmwareInteger(D,"IRCK",&Clock); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   if (!Clock && (!D->Core.Io.Read || (D->Core.DmaSafe && !D->Core.Ready))) {
     S=FirmwareInteger(D,"IRRS",&Clock);
-    if (S==STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_DEVICE_NOT_READY;
-    if (!NT_SUCCESS(S)) return S;
+    if (S==STATUS_OBJECT_NAME_NOT_FOUND) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+    if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   }
-  if (Clock<1000000 || Clock>1000000000) return STATUS_DEVICE_NOT_READY;
+  if (Clock<1000000 || Clock>1000000000) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   S=Convert(MiInitialize(&D->Core,&Io,Clock,400000));
   if (!D->Core.DmaSafe && D->Core.Io.Read) PinDma(D);
   if (NT_SUCCESS(S)) D->Active=TRUE;
-  return S;
+  return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS D0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
+    T70_TRACE_POWER(Target);
   DEVICE_CONTEXT *D=DeviceContext(Device); NTSTATUS S=STATUS_SUCCESS;
   UNREFERENCED_PARAMETER(Target); WdfWaitLockAcquire(D->Lock,NULL);
   D->Active=FALSE; if (D->Core.Io.Read) S=Convert(MiStop(&D->Core));
   if (!NT_SUCCESS(S)) PinDma(D);
-  WdfWaitLockRelease(D->Lock); return S;
+  WdfWaitLockRelease(D->Lock); return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS ReleaseHardware(WDFDEVICE Device,WDFCMRESLIST Resources) {
+    T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Resources);
   /* Hardware access ends at D0Exit; an unexpected active release retains DMA
    * allocations instead of trying to stop an inaccessible controller here. */
   if (D->Active || (D->Core.Io.Read && !D->Core.DmaSafe)) PinDma(D);
   D->Active=FALSE;
   ReleaseResources(D);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 NTSTATUS DeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
+    T70_TRACE_ENTRY();
   WDF_OBJECT_ATTRIBUTES A; WDF_PNPPOWER_EVENT_CALLBACKS P; SPB_CONTROLLER_CONFIG C;
   WDFDEVICE Device; DEVICE_CONTEXT *D; NTSTATUS S;
   UNREFERENCED_PARAMETER(Driver);
-  S=SpbDeviceInitConfig(Init); if (!NT_SUCCESS(S)) return S;
+  S=SpbDeviceInitConfig(Init); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&P); P.EvtDevicePrepareHardware=PrepareHardware;
   P.EvtDeviceReleaseHardware=ReleaseHardware; P.EvtDeviceD0Entry=D0Entry; P.EvtDeviceD0Exit=D0Exit;
   WdfDeviceInitSetPnpPowerEventCallbacks(Init,&P);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,DEVICE_CONTEXT);
   A.ExecutionLevel=WdfExecutionLevelPassive; A.SynchronizationScope=WdfSynchronizationScopeNone;
-  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return S;
+  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   D=DeviceContext(Device); D->Device=Device;
   WDF_OBJECT_ATTRIBUTES_INIT(&A); A.ParentObject=Device;
-  S=WdfWaitLockCreate(&A,&D->Lock); if (!NT_SUCCESS(S)) return S;
+  S=WdfWaitLockCreate(&A,&D->Lock); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   SPB_CONTROLLER_CONFIG_INIT(&C); C.EvtSpbTargetConnect=TargetConnect;
   C.EvtSpbIoRead=IoRead; C.EvtSpbIoWrite=IoWrite; C.EvtSpbIoSequence=IoSequence;
-  S=SpbDeviceInitialize(Device,&C); if (!NT_SUCCESS(S)) return S;
+  S=SpbDeviceInitialize(Device,&C); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,TARGET_CONTEXT); SpbControllerSetTargetAttributes(Device,&A);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,REQUEST_CONTEXT); SpbControllerSetRequestAttributes(Device,&A);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG C; WDF_DRIVER_CONFIG_INIT(&C,DeviceAdd);
-  return WdfDriverCreate(Object,Path,WDF_NO_OBJECT_ATTRIBUTES,&C,WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(Object,Path,WDF_NO_OBJECT_ATTRIBUTES,&C,WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

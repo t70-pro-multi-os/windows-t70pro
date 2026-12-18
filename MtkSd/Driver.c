@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntifs.h>
+#define T70_TRACE_DRIVER "MtkSd"
+#include "../Tools/T70DriverTrace.h"
 #include <acpiioct.h>
 #include <sdport.h>
 #include <initguid.h>
@@ -2331,6 +2333,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     if (CrashdumpMode) {
         return DumpInitialize(Slot, PhysicalBase, VirtualBase, Length);
     }
+    T70_TRACE_ENTRY();
     Extension = CONTAINING_RECORD(PrivateExtension, SDPORT_SLOT_EXTENSION, PrivateExtension);
     Fdo = Extension->Miniport->ConfigurationInfo.DeviceObject;
     SdMark(L"MtkSlotInit", 0x80U);
@@ -2339,7 +2342,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
               Fdo == NULL ? 5U : 0U;
     if (Refused != 0) {
         SdMark(L"MtkSlotInit", Refused);
-        return SdInitResult(SdInitResources, Refused, STATUS_DEVICE_CONFIGURATION_ERROR);
+        return (NTSTATUS)T70_TRACE_RESULT(SdInitResult(SdInitResources, Refused, STATUS_DEVICE_CONFIGURATION_ERROR));
     }
     RtlZeroMemory(Slot, sizeof(*Slot));
     Slot->Registers = VirtualBase;
@@ -2348,7 +2351,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     Slot->AcpiDevice = IoGetLowerDeviceObject(Fdo);
     if (Slot->AcpiDevice == NULL) {
         SdMark(L"MtkSlotInit", 6U);
-        return SdInitResult(SdInitAcpi, 6U, STATUS_DEVICE_CONFIGURATION_ERROR);
+        return (NTSTATUS)T70_TRACE_RESULT(SdInitResult(SdInitAcpi, 6U, STATUS_DEVICE_CONFIGURATION_ERROR));
     }
     Slot->Record.Version = 1;
     Slot->RecordWork = IoAllocateWorkItem(Fdo);
@@ -2375,7 +2378,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
         }
         ObDereferenceObject(Slot->AcpiDevice);
         Slot->AcpiDevice = NULL;
-        return SdInitResult(Step, 0, Status);
+        return (NTSTATUS)T70_TRACE_RESULT(SdInitResult(Step, 0, Status));
     }
     KeWaitForSingleObject(&Slot->Control, Executive, KernelMode, FALSE, NULL);
     OpenCardDetect(Slot, Fdo);
@@ -2385,7 +2388,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
     SdMark(L"MtkSlotInit", 0x100U | (Slot->CardPresent ? 1U : 0U));
     Refused = Slot->CardPresent ? 1U : 0U;
     KeReleaseMutex(&Slot->Control, FALSE);
-    return SdInitResult(SdInitCardDetect, Refused, STATUS_SUCCESS);
+    return (NTSTATUS)T70_TRACE_RESULT(SdInitResult(SdInitCardDetect, Refused, STATUS_SUCCESS));
 }
 
 static VOID
@@ -2572,6 +2575,7 @@ SlotRequestDpc(PVOID PrivateExtension, PSDPORT_REQUEST Request, ULONG Events, UL
 NTSTATUS
 DriverEntry(PVOID DriverObject, PVOID RegistryPath)
 {
+    T70_TRACE_ENTRY();
     SDPORT_INITIALIZATION_DATA Initialization = {0};
 
     // crashdmp loads the dump copy at HIGH_LEVEL with no driver object.
@@ -2596,5 +2600,7 @@ DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     Initialization.Cleanup = Cleanup;
     Initialization.PrivateExtensionSize = sizeof(MTK_SD_SLOT);
     Initialization.CrashdumpSupported = TRUE;
-    return SdPortInitialize(DriverObject, RegistryPath, &Initialization);
+    return (NTSTATUS)T70_TRACE_RESULT(SdPortInitialize(DriverObject, RegistryPath, &Initialization));
 }
+
+#undef T70_TRACE_DRIVER

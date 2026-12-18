@@ -62,7 +62,10 @@ static ULONG MockLifecycleDebug(ULONG Component,ULONG Level,PCSTR Format,...) {
     return 0;
 }
 #define DbgPrintEx MockLifecycleDebug
+#undef KeGetCurrentIrql
+#define KeGetCurrentIrql() (PASSIVE_LEVEL)
 #include "Driver.c"
+#undef KeGetCurrentIrql
 #undef DbgPrintEx
 
 #define TEST_DEVICE ((WDFDEVICE)(ULONG_PTR)0x100)

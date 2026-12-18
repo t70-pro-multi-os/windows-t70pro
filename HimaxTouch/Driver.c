@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "HimaxTouch"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <reshub.h>
 #include <spb.h>
@@ -515,14 +517,15 @@ static NTSTATUS HmResources(WDFCMRESLIST Raw,WDFCMRESLIST Translated,
 }
 
 NTSTATUS HmPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
+    T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device);
   PCM_PARTIAL_RESOURCE_DESCRIPTOR RawInterrupt=NULL,TranslatedInterrupt=NULL;
   ULONG Low,High; NTSTATUS S;
-  if (D->Spb || D->Interrupt) return STATUS_INVALID_DEVICE_STATE;
+  if (D->Spb || D->Interrupt) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
   S=HmResources(Raw,Resources,&Low,&High,&RawInterrupt,&TranslatedInterrupt);
-  if (!NT_SUCCESS(S)) return S;
+  if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   D->ConnectionIdLow=Low; D->ConnectionIdHigh=High;
-  S=HmOpenSpb(D); if (!NT_SUCCESS(S)) return S;
+  S=HmOpenSpb(D); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   {
     WDF_INTERRUPT_CONFIG Config;
     WDF_INTERRUPT_CONFIG_INIT(&Config,HmInterruptIsr,NULL);
@@ -535,17 +538,18 @@ NTSTATUS HmPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
      * not use. WDF deletes the interrupt after HmRelease. */
     S=WdfInterruptCreate(Device,&Config,WDF_NO_OBJECT_ATTRIBUTES,&D->Interrupt);
   }
-  if (!NT_SUCCESS(S)) { HmCloseSpb(D); return S; }
-  return STATUS_SUCCESS;
+  if (!NT_SUCCESS(S)) { HmCloseSpb(D); return (NTSTATUS)T70_TRACE_RESULT(S); }
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS HmRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
+    T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Resources);
   InterlockedExchange(&D->Active,0); InterlockedExchange(&D->ReadyValidated,0);
   WdfWorkItemFlush(D->Work);
   /* WDF deletes this PrepareHardware interrupt after release returns. */
   D->Interrupt=NULL;
-  HmCloseSpb(D); D->Address=0; D->Speed=0; return STATUS_SUCCESS;
+  HmCloseSpb(D); D->Address=0; D->Speed=0; return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
@@ -853,40 +857,41 @@ static HM_STATUS HmEnterRecorded(DEVICE_CONTEXT *D,HM_ENTRY_REASON Reason) {
 }
 
 NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
+    T70_TRACE_POWER(Previous);
   DEVICE_CONTEXT *D=DeviceContext(Device); KIRQL OldIrql; NTSTATUS S;
   HM_STATUS HimaxStatus,PenStatus; HM_FRAME Frame={0}; HM_PEN Pen={0};
   UNREFERENCED_PARAMETER(Previous);
   InterlockedIncrement(&D->Diag.D0Entries);
   InterlockedExchange(&D->Diag.LastEnterStatus,-1);
   if (!D->Spb || !D->Interrupt || D->Address!=0x48 || D->Speed!=400000)
-    return HmD0EntryDone(D,HM_D0_STEP_RESOURCES,STATUS_DEVICE_NOT_READY,STATUS_DEVICE_NOT_READY);
+    return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_RESOURCES,STATUS_DEVICE_NOT_READY,STATUS_DEVICE_NOT_READY));
   if (HmIsActive(D))
-    return HmD0EntryDone(D,HM_D0_STEP_ACTIVE,STATUS_INVALID_DEVICE_STATE,STATUS_INVALID_DEVICE_STATE);
+    return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_ACTIVE,STATUS_INVALID_DEVICE_STATE,STATUS_INVALID_DEVICE_STATE));
   D->PenMode=HmPenModeUnverified;
   if (!D->InitialEntryCompleted) {
     /* HMXR is sampled for every failed initial attempt; it is never reused as
      * evidence after a successful D0 entry. */
     S=HmFirmwareReady(D);
-    if (!NT_SUCCESS(S)) return HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY);
+    if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY));
     HimaxStatus=HmEnterRecorded(D,HmEntryInitialHandoff);
   } else {
     /* Check the pads, then verify the chip ID and running firmware over SPB.
      * The KMDF interrupt remains disabled until D0 entry succeeds. */
     S=HmResumeReady(D);
-    if (!NT_SUCCESS(S)) return HmD0EntryDone(D,HM_D0_STEP_RESUME_READY,S,STATUS_DEVICE_NOT_READY);
+    if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_RESUME_READY,S,STATUS_DEVICE_NOT_READY));
     HimaxStatus=HmEnterRecorded(D,HmEntryRetainedResume);
     if (HimaxStatus!=HmOk) {
       /* Retry the stock no-reset SenseOn path. Its successful writes
        * do not attest that the firmware resumed. Verify the running
        * state again before enabling the snapshot or IRQ. */
       S=HmFirmwareReady(D);
-      if (!NT_SUCCESS(S)) return HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY);
+      if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY));
       HimaxStatus=HmEnterRecorded(D,HmEntryInitialHandoff);
     }
   }
   if (HimaxStatus!=HmOk) {
     S=HimaxStatus==HmInvalid?STATUS_DEVICE_CONFIGURATION_ERROR:STATUS_DEVICE_NOT_READY;
-    return HmD0EntryDone(D,HM_D0_STEP_ENTER,S,S);
+    return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_ENTER,S,S));
   }
   D->PenMode=HmReadPenMode(D);
   KeAcquireSpinLock(&D->FrameLock,&OldIrql);
@@ -909,10 +914,11 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   InterlockedExchange(&D->ReadyValidated,1); InterlockedExchange(&D->Active,1);
   D->InitialEntryCompleted=TRUE;
   if (InterlockedCompareExchange(&D->VhfReady,0,0)) HmQueueWork(D);
-  return HmD0EntryDone(D,HM_D0_STEP_DONE,STATUS_SUCCESS,STATUS_SUCCESS);
+  return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_DONE,STATUS_SUCCESS,STATUS_SUCCESS));
 }
 
 NTSTATUS HmD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
+    T70_TRACE_POWER(Target);
   DEVICE_CONTEXT *D=DeviceContext(Device); KIRQL OldIrql; NTSTATUS S;
   HM_FRAME Empty={0}; HM_HID_REPORT Candidate; HM_HID_STATE NextState; LONG Epoch;
   HM_HID_PEN_REPORT PenCandidate; HM_PEN_STATE PenNext;
@@ -938,7 +944,7 @@ NTSTATUS HmD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
       HmSubmitPenReport(D,&PenCandidate,&PenNext)==STATUS_SUCCESS)
     InterlockedExchange(&D->PenLeavePending,0);
   HmDiagWrite(D);
-  return STATUS_SUCCESS;
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 /* May run at DISPATCH_LEVEL: count only, never write the record here. */
@@ -986,6 +992,7 @@ static HM_ORIENTATION HmReadOrientation(DEVICE_CONTEXT *D) {
 }
 
 NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
+    T70_TRACE_ENTRY();
   WDF_PNPPOWER_EVENT_CALLBACKS Pnp; WDF_OBJECT_ATTRIBUTES A; WDFDEVICE Device;
   DEVICE_CONTEXT *D; WDF_WORKITEM_CONFIG WorkConfig;
   VHF_CONFIG VhfConfig; NTSTATUS S;
@@ -996,13 +1003,13 @@ NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WdfDeviceInitSetPnpPowerEventCallbacks(Init,&Pnp);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,DEVICE_CONTEXT);
   A.EvtCleanupCallback=HmCleanup; A.ExecutionLevel=WdfExecutionLevelPassive;
-  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return S;
+  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   D=DeviceContext(Device); D->Device=Device; KeInitializeSpinLock(&D->FrameLock);
   D->HimaxIo.Context=D; D->HimaxIo.Transfer=HmSpbTransfer;
   D->HimaxIo.Delay=HmTransportDelay;
   WDF_WORKITEM_CONFIG_INIT(&WorkConfig,HmReadWork);
   WDF_OBJECT_ATTRIBUTES_INIT(&A); A.ParentObject=Device;
-  S=WdfWorkItemCreate(&WorkConfig,&A,&D->Work); if (!NT_SUCCESS(S)) return S;
+  S=WdfWorkItemCreate(&WorkConfig,&A,&D->Work); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   {
     const UCHAR *Descriptor; USHORT DescriptorLength;
     D->Orientation=HmReadOrientation(D);
@@ -1013,12 +1020,15 @@ NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   VhfConfig.VendorID=0x484d; VhfConfig.ProductID=0x8313; VhfConfig.VersionNumber=0x0001;
   VhfConfig.VhfClientContext=D; VhfConfig.EvtVhfReadyForNextReadReport=HmVhfReady;
   VhfConfig.EvtVhfAsyncOperationGetFeature=HmGetFeature;
-  S=VhfCreate(&VhfConfig,&D->Vhf); if (!NT_SUCCESS(S)) return S;
-  return VhfStart(D->Vhf);
+  S=VhfCreate(&VhfConfig,&D->Vhf); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+  return (NTSTATUS)T70_TRACE_RESULT(VhfStart(D->Vhf));
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,PUNICODE_STRING RegistryPath) {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config; WDF_OBJECT_ATTRIBUTES Attributes;
   WDF_DRIVER_CONFIG_INIT(&Config,HmDeviceAdd); WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
-  return WdfDriverCreate(DriverObject,RegistryPath,&Attributes,&Config,WDF_NO_HANDLE);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDriverCreate(DriverObject,RegistryPath,&Attributes,&Config,WDF_NO_HANDLE));
 }
+
+#undef T70_TRACE_DRIVER

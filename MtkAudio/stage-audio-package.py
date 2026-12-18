@@ -172,7 +172,8 @@ def stage(report_path, inf_path, output, acf_path=None):
          'stale/incomplete production source hashes')
     wcn_headers = [root.parent / 'MtkConn' / name for name in
                    ('BtifDeviceInterface.h', 'ScoInterface.h', 'ScoStream.h')]
-    headers = [*root.glob('*.h'), root.parent/'MtkButtons/HeadsetRouteInterface.h', *wcn_headers]
+    headers = [*root.glob('*.h'), root.parent/'MtkButtons/HeadsetRouteInterface.h',
+               *wcn_headers, root.parent/'Tools/T70DriverTrace.h']
     current_headers = {p.name: sha(p.read_bytes()) for p in headers}
     need(report.get('project_headers_sha256') == current_headers, 'stale/incomplete header hashes')
     kmdf = report.get('kmdf', {})

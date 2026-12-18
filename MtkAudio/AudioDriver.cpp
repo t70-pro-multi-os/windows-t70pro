@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "PortClsOwner.h"
+#define T70_TRACE_DRIVER "MtkAudio"
+#include "../Tools/T70DriverTrace.h"
 #include "AudioCyclicStart.h"
 #include "AudioHardware.h"
 
@@ -56,16 +58,17 @@ static NTSTATUS Refuse(PDEVICE_OBJECT D,ULONG Location,ULONG Value){
  return STATUS_DEVICE_DATA_ERROR;
 }
 static NTSTATUS StartDevice(PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
- if(!D||!I||!R||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    T70_TRACE_ENTRY();
+ if(!D||!I||!R||KeGetCurrentIrql()!=PASSIVE_LEVEL)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
  // The project SSDT declares exactly one AFE memory range; do not select a
  // coincidental range from another device's resources.
  const ULONG Memory=R->NumberOfEntriesOfType(CmResourceTypeMemory);
- if(Memory!=1)return Refuse(D,MTK_AUDIO_RESOURCE_MEMORY,Memory);
+ if(Memory!=1)return (NTSTATUS)T70_TRACE_RESULT(Refuse(D,MTK_AUDIO_RESOURCE_MEMORY,Memory));
  // Require the board's line interrupt before any allocation or mapping. Raw
  // Vector describes our ACPI GSI; translated Vector/Level are OS assignments,
  // not values to compare with that GSI or a guessed processor IRQL.
  const ULONG Interrupts=R->NumberOfEntriesOfType(CmResourceTypeInterrupt);
- if(Interrupts!=1)return Refuse(D,MTK_AUDIO_RESOURCE_INTERRUPT,Interrupts);
+ if(Interrupts!=1)return (NTSTATUS)T70_TRACE_RESULT(Refuse(D,MTK_AUDIO_RESOURCE_INTERRUPT,Interrupts));
  auto RawIrq=R->FindUntranslatedEntry(CmResourceTypeInterrupt,0);
  auto Irq=R->FindTranslatedEntry(CmResourceTypeInterrupt,0);
  if(!RawIrq||!Irq||RawIrq->Type!=CmResourceTypeInterrupt||Irq->Type!=CmResourceTypeInterrupt||
@@ -73,24 +76,30 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
     Irq->Flags!=CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE||
     RawIrq->ShareDisposition!=CmResourceShareDeviceExclusive||
     Irq->ShareDisposition!=CmResourceShareDeviceExclusive||RawIrq->u.Interrupt.Vector!=266)
-  return Refuse(D,MTK_AUDIO_RESOURCE_INTERRUPT_SHAPE,RawIrq&&RawIrq->Type==CmResourceTypeInterrupt?RawIrq->u.Interrupt.Vector:0);
+  return (NTSTATUS)T70_TRACE_RESULT(Refuse(D,MTK_AUDIO_RESOURCE_INTERRUPT_SHAPE,RawIrq&&RawIrq->Type==CmResourceTypeInterrupt?RawIrq->u.Interrupt.Vector:0));
  auto Slot=DeviceState(D);
  const auto Status=MtkAudioCyclicStart(Slot,D,I,R);
  if(Status==STATUS_SUCCESS)(void)MtkHfpAudioStart(&Slot->Hfp,D);
- return Status;
+ return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 static NTSTATUS AddDevice(PDRIVER_OBJECT D,PDEVICE_OBJECT Pdo){
- if(!D||!Pdo||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    T70_TRACE_ENTRY();
+ if(!D||!Pdo||KeGetCurrentIrql()!=PASSIVE_LEVEL)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
  // PortCls counts each PcRegisterSubdevice, including both filters of
  // each capture endpoint. Reserve Wave + Topology for speaker, mic and FM.
  constexpr ULONG MaxSubdevices=2+2+2+MTK_HFP_MAX_SUBDEVICES;
- return PcAddAdapterDevice(D,Pdo,StartDevice,MaxSubdevices,PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE));
+ return (NTSTATUS)T70_TRACE_RESULT(PcAddAdapterDevice(D,Pdo,StartDevice,MaxSubdevices,PORT_CLASS_DEVICE_EXTENSION_SIZE+sizeof(MTK_AUDIO_CYCLIC_DEVICE)));
 }
 static void Unload(PDRIVER_OBJECT D){
+    T70_TRACE_ENTRY();
  if(D==DriverOwner.Driver)(void)MtkPortClsFinishUnload(&DriverOwner);
+    T70_TRACE_DONE();
 }
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT D,PUNICODE_STRING R){
+    T70_TRACE_ENTRY();
  NTSTATUS S=MtkPortClsInitialize(&DriverOwner,D,R,AddDevice,Unload);
  if(S==STATUS_SUCCESS)D->MajorFunction[IRP_MJ_PNP]=DispatchPnp;
- return S;
+ return (NTSTATUS)T70_TRACE_RESULT(S);
 }
+
+#undef T70_TRACE_DRIVER

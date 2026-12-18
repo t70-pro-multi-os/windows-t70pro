@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Soc.h"
+#define T70_TRACE_DRIVER "MtkMaliBoard/Soc"
+#include "../Tools/T70DriverTrace.h"
 #define BH_SIGNATURE 0x48423730u
 #define BH_TAG 0x48303754u
 typedef struct {
@@ -387,15 +389,16 @@ NTSTATUS MtkMaliBoardHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
     return IoCallDriver(H->Lower,Irp);
 }
 NTSTATUS MtkMaliBoardHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Pdo)return STATUS_INVALID_PARAMETER;
+    T70_TRACE_ENTRY();
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Pdo)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     BOOLEAN Root=FALSE;
     NTSTATUS S=BhHardwareId(Pdo,TRUE);
     if(S==STATUS_SUCCESS)Root=TRUE;
     else if(S==STATUS_NO_SUCH_DEVICE)S=BhHardwareId(Pdo,FALSE);
-    if(S!=STATUS_SUCCESS)return S;
+    if(S!=STATUS_SUCCESS)return (NTSTATUS)T70_TRACE_RESULT(S);
     PDEVICE_OBJECT Device=0;
     S=IoCreateDevice(Object,sizeof(MALI_BOARD_HOST),0,Pdo->DeviceType,FILE_DEVICE_SECURE_OPEN,FALSE,&Device);
-    if(S!=STATUS_SUCCESS)return BhExact(S);
+    if(S!=STATUS_SUCCESS)return (NTSTATUS)T70_TRACE_RESULT(BhExact(S));
     MALI_BOARD_HOST *H=Device->DeviceExtension;RtlZeroMemory(H,sizeof(*H));
     H->Signature=BH_SIGNATURE;H->Role=Root;H->Device=Device;H->Pdo=Pdo;ObReferenceObject(Pdo);
     IoInitializeRemoveLock(&H->RemoveLock,BH_TAG,0,0);
@@ -417,20 +420,25 @@ NTSTATUS MtkMaliBoardHostAddDevice(PDRIVER_OBJECT Object,PDEVICE_OBJECT Pdo) {
     Device->Flags|=H->Lower->Flags&(DO_BUFFERED_IO|DO_DIRECT_IO|DO_POWER_PAGABLE|DO_POWER_INRUSH);
     if(Device->AlignmentRequirement<H->Lower->AlignmentRequirement)Device->AlignmentRequirement=H->Lower->AlignmentRequirement;
     if(Root){Device->Flags&=~DO_POWER_INRUSH;Device->Flags|=DO_POWER_PAGABLE;}
-    Device->Flags&=~DO_DEVICE_INITIALIZING;return STATUS_SUCCESS;
+    Device->Flags&=~DO_DEVICE_INITIALIZING;return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 Fail:
     H->CleanupStatus=BhCleanup(H);
-    if(H->CleanupStatus!=STATUS_SUCCESS){H->Quarantined=1;InterlockedExchange(&H->Removing,1);return S;}
+    if(H->CleanupStatus!=STATUS_SUCCESS){H->Quarantined=1;InterlockedExchange(&H->Removing,1);return (NTSTATUS)T70_TRACE_RESULT(S);}
     if(H->Reap)IoFreeWorkItem(H->Reap);
-    H->Signature=0;ObDereferenceObject(Pdo);IoDeleteDevice(Device);return S;
+    H->Signature=0;ObDereferenceObject(Pdo);IoDeleteDevice(Device);return (NTSTATUS)T70_TRACE_RESULT(S);
 }
-static void BhUnload(PDRIVER_OBJECT Object) {(void)Object; /* Device removal owns all storage. */}
+static void BhUnload(PDRIVER_OBJECT Object) {
+    T70_TRACE_ENTRY(); (void)Object; /* Device removal owns all storage. */    T70_TRACE_DONE();
+}
 NTSTATUS MtkMaliBoardHostDriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
+    T70_TRACE_ENTRY();
     (void)Path;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Object->DriverExtension || Object->DeviceObject)
-        return STATUS_INVALID_PARAMETER;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     KeInitializeMutex(&BhSocRegistry,0);BhSocOwner=0;
     for(ULONG I=0;I<=IRP_MJ_MAXIMUM_FUNCTION;I++)Object->MajorFunction[I]=MtkMaliBoardHostDispatch;
     Object->DriverExtension->AddDevice=MtkMaliBoardHostAddDevice;Object->DriverUnload=BhUnload;
-    return STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
+
+#undef T70_TRACE_DRIVER

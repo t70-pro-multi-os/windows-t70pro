@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkConn"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 
 #include "Bootstrap.h"
@@ -1590,6 +1592,7 @@ static VOID ConnWlanDpc(PKDPC Dpc, PVOID ServiceContext, PVOID Argument1, PVOID 
 
 NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
     PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
@@ -1600,19 +1603,19 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     if (Status != STATUS_SUCCESS) {
         // Keep the hardware untouched when an interrupted start cannot be retried.
         ConnRecordStart(Pdo, MtkConnStageInterrupted, Status, Previous);
-        return Status;
+        return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
     ULONG GuardDetail;
     Status = ConnAttemptArm(Device, MtkConnStageResources, Previous != 0, &GuardDetail);
     if (Status != STATUS_SUCCESS) {
         ConnRecordStart(Pdo, MtkConnStageResources, Status, GuardDetail);
-        return Status < 0 ? Status : STATUS_DEVICE_NOT_READY;
+        return (NTSTATUS)T70_TRACE_RESULT(Status < 0 ? Status : STATUS_DEVICE_NOT_READY);
     }
     WdfWaitLockAcquire(Driver->Lock, NULL);
     if (Driver->Owner) {
         WdfWaitLockRelease(Driver->Lock);
         ConnAttemptClose(Device, STATUS_DEVICE_BUSY, 0, FALSE);
-        return STATUS_DEVICE_BUSY;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_BUSY);
     }
     Driver->Owner = Device;
     Context->OwnsHardware = TRUE;
@@ -1693,7 +1696,7 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
                                      &Context->Firmware);
     }
     ConnAttemptClose(Device, Status, Detail, FALSE);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static VOID ReleaseInterface(INTERFACE *Interface)
@@ -1705,6 +1708,7 @@ static VOID ReleaseInterface(INTERFACE *Interface)
 
 NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
 {
+    T70_TRACE_POWER(Prior);
     UNREFERENCED_PARAMETER(Prior);
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
@@ -1714,7 +1718,7 @@ NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
     if (!ConnAttemptOpen(Device, MtkConnStageEntry, FALSE)) {
         ConnRecordStart(WdfDeviceWdmGetPhysicalDevice(Device), MtkConnStageEntry,
                         STATUS_DEVICE_NOT_READY, 0);
-        return STATUS_DEVICE_NOT_READY;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
     }
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->Ready = FALSE;
@@ -1734,7 +1738,7 @@ NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
     } else {
         ConnAttemptClose(Device, Status, 0, FALSE);
     }
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static BOOLEAN ConnPrmMayWait(NTSTATUS Status)
@@ -1991,6 +1995,7 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
 
 NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
 {
+    T70_TRACE_POWER(Prior);
     UNREFERENCED_PARAMETER(Prior);
     CONN_DEVICE *Context = ConnDevice(Device);
     // Power CONN only now, with GSIV 439 connected and 441 held. A failure
@@ -2014,7 +2019,7 @@ NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
             (void)WdfTimerStart(Context->PrmTimer, WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
             /* Let Windows complete PnP so it can open global PRM. The
                device interface and ACPI children remain unavailable. */
-            return STATUS_SUCCESS;
+            return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
         }
     }
     ConnAttemptClose(Device, Status, Detail, TRUE);
@@ -2025,18 +2030,20 @@ NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
         InterlockedExchange(&Context->PrmPending, 1);
         (void)WdfTimerStart(Context->PrmTimer, WDF_REL_TIMEOUT_IN_MS(1));
     }
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS ConnD0ExitPreInterruptsDisabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
+    T70_TRACE_POWER(Target);
     UNREFERENCED_PARAMETER(Target);
     ConnCancelPrm(Device);
-    return ConnQuiesceSco(ConnDevice(Device), TRUE);
+    return (NTSTATUS)T70_TRACE_RESULT(ConnQuiesceSco(ConnDevice(Device), TRUE));
 }
 
 NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
+    T70_TRACE_POWER(Target);
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
     ConnCancelPrm(Device);
@@ -2073,7 +2080,7 @@ NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     if (Status != STATUS_SUCCESS) {
         WdfDeviceSetFailed(Device, WdfDeviceFailedNoRestart);
     }
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 VOID ConnSurpriseRemoval(WDFDEVICE Device)
@@ -2093,12 +2100,13 @@ VOID ConnSurpriseRemoval(WDFDEVICE Device)
 
 NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
+    T70_TRACE_ENTRY();
     ConnCancelPrm(Device);
     UNREFERENCED_PARAMETER(Translated);
     CONN_DEVICE *Context = ConnDevice(Device);
     ConnAttemptClose(Device, STATUS_REQUEST_ABORTED, 0, FALSE);
     if (!Context->OwnsHardware) {
-        return STATUS_SUCCESS;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
     }
 
     CONN_DRIVER *Driver = DriverFor(Device);
@@ -2146,7 +2154,7 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     Context->Hardware = NULL;
     Driver->Owner = NULL;
     WdfWaitLockRelease(Driver->Lock);
-    return Status;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static BOOLEAN ContainsPdo(const DEVICE_RELATIONS *Relations, PDEVICE_OBJECT Pdo)
@@ -2224,6 +2232,7 @@ NTSTATUS ConnQueryRelations(WDFDEVICE Device, PIRP Irp)
 
 NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
 {
+    T70_TRACE_ENTRY();
     UNREFERENCED_PARAMETER(Driver);
     WDF_PNPPOWER_EVENT_CALLBACKS Callbacks;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Callbacks);
@@ -2239,7 +2248,7 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     UCHAR Minor = IRP_MN_QUERY_DEVICE_RELATIONS;
     NTSTATUS Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(Init, ConnQueryRelations, IRP_MJ_PNP, &Minor, 1);
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
     WDF_OBJECT_ATTRIBUTES Attributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, CONN_DEVICE);
@@ -2248,14 +2257,14 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDFDEVICE Device;
     Status = WdfDeviceCreate(&Init, &Attributes, &Device);
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
     CONN_DEVICE *Context = ConnDevice(Device);
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
     Status = WdfWaitLockCreate(&Attributes, &Context->WlanStopLock);
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
     KeInitializeDpc(&Context->WlanDpc, ConnWlanDpc, Context);
     KeInitializeDpc(&Context->RadioWakeDpc, ConnRadioWakeDpc, Context);
@@ -2347,11 +2356,12 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
             .Wake = &Context->RadioWake, .WakeContext = &Context->RadioWakeContext};
         Status = MtkConnCreateRadioPdos(Device, &Context->RadioPdos);
     }
-    return ExactStatus(Status);
+    return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
 }
 
 VOID ConnUnload(WDFDRIVER Driver)
 {
+    T70_TRACE_ENTRY();
     MTK_CONN_BOOTSTRAP *Hardware = &ConnDriver(Driver)->Hardware;
     if (Hardware->Emi) {
         // Resources are gone. Providers keep any outstanding lease alive.
@@ -2361,10 +2371,12 @@ VOID ConnUnload(WDFDRIVER Driver)
         ReleaseInterface(&Hardware->Power.Header);
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "MtkConn: DMA reservation still in use on unload\n");
     }
+    T70_TRACE_DONE();
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Object, PUNICODE_STRING Path)
 {
+    T70_TRACE_ENTRY();
     WDF_DRIVER_CONFIG Config;
     WDF_DRIVER_CONFIG_INIT(&Config, ConnAddDevice);
     Config.EvtDriverUnload = ConnUnload;
@@ -2373,9 +2385,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Object, PUNICODE_STRING Path)
     WDFDRIVER Driver;
     NTSTATUS Status = WdfDriverCreate(Object, Path, &Attributes, &Config, &Driver);
     if (Status != STATUS_SUCCESS) {
-        return ExactStatus(Status);
+        return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
     }
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Driver;
-    return WdfWaitLockCreate(&Attributes, &ConnDriver(Driver)->Lock);
+    return (NTSTATUS)T70_TRACE_RESULT(WdfWaitLockCreate(&Attributes, &ConnDriver(Driver)->Lock));
 }
+
+#undef T70_TRACE_DRIVER

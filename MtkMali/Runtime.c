@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Runtime.h"
+#define T70_TRACE_DRIVER "MtkMali"
+#include "../Tools/T70DriverTrace.h"
 #define RUNTIME_PREPARE 1u
 #define RUNTIME_DDI 2u
 #define RUNTIME_VM 4u
@@ -136,8 +138,9 @@ static NTSTATUS RuntimePowerCore(MALI_RUNTIME *R,BOOLEAN On) {
     RuntimeUngate(R);return S;
 }
 NTSTATUS MtkMaliRuntimeSuspend(MALI_RUNTIME *R) {
+    T70_TRACE_ENTRY();
     const uint32_t Required=RUNTIME_PREPARE|RUNTIME_DDI|RUNTIME_VM|RUNTIME_RESIDENCY;
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !R)return STATUS_INVALID_PARAMETER;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !R)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     NTSTATUS S=STATUS_DEVICE_NOT_READY;
     if((R->Stages&Required)!=Required)goto Done;
     S=MtkMaliDdiPowerPause(&R->Adapter);R->Suspended=R->Adapter.PowerPaused;
@@ -151,20 +154,21 @@ NTSTATUS MtkMaliRuntimeSuspend(MALI_RUNTIME *R) {
         R->Stages&=~RUNTIME_WORKER;
     }
     S=RuntimePowerCore(R,FALSE);
-Done:R->PowerStatus=S;return S;
+Done:R->PowerStatus=S;return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS MtkMaliRuntimeResume(MALI_RUNTIME *R) {
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !R)return STATUS_INVALID_PARAMETER;
+    T70_TRACE_ENTRY();
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !R)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     if(!R->Suspended) {
         const uint32_t Ready=RUNTIME_PREPARE|RUNTIME_DDI|RUNTIME_VM|RUNTIME_RESIDENCY|RUNTIME_WORKER;
         NTSTATUS S=STATUS_DEVICE_NOT_READY;
         if((R->Stages&Ready)==Ready && R->Worker.Thread &&
            (!R->Adapter.Queue.Core->ManagedInterrupts || (R->Stages&RUNTIME_INTERRUPTS)))
             S=MtkMaliDdiCheckRunning(&R->Adapter);
-        R->PowerStatus=S;return S;
+        R->PowerStatus=S;return (NTSTATUS)T70_TRACE_RESULT(S);
     }
     /* Finish retained partial software transitions before a fresh restart. */
-    NTSTATUS S=MtkMaliRuntimeSuspend(R);if(S!=STATUS_SUCCESS)return S;
+    NTSTATUS S=MtkMaliRuntimeSuspend(R);if(S!=STATUS_SUCCESS)return (NTSTATUS)T70_TRACE_RESULT(S);
     R->PowerCleanupStatus=STATUS_SUCCESS;
     S=RuntimePowerCore(R,TRUE);if(S!=STATUS_SUCCESS)goto Failed;
     S=MtkMaliWorkerStart(&R->Worker,&R->Adapter);if(S!=STATUS_SUCCESS)goto Failed;
@@ -174,6 +178,8 @@ NTSTATUS MtkMaliRuntimeResume(MALI_RUNTIME *R) {
         S=MtkMaliDdiConnectInterrupts(&R->Adapter);if(S!=STATUS_SUCCESS)goto Failed;
     }
     S=MtkMaliDdiPowerResume(&R->Adapter);if(S!=STATUS_SUCCESS)goto Failed;
-    R->Suspended=0;R->PowerStatus=STATUS_SUCCESS;return STATUS_SUCCESS;
-Failed:R->PowerCleanupStatus=MtkMaliRuntimeSuspend(R);R->PowerStatus=S;return S;
+    R->Suspended=0;R->PowerStatus=STATUS_SUCCESS;return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+Failed:R->PowerCleanupStatus=MtkMaliRuntimeSuspend(R);R->PowerStatus=S;return (NTSTATUS)T70_TRACE_RESULT(S);
 }
+
+#undef T70_TRACE_DRIVER

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Miniport.h"
+#define T70_TRACE_DRIVER "MtkMali"
+#include "../Tools/T70DriverTrace.h"
 #include "../MtkSpm/ResourceList.h"
 #define MP_SIGNATURE 0x4d503730u
 #define MP_INTERFACE 1u
@@ -199,14 +201,16 @@ Done:if(S!=STATUS_SUCCESS && NT_SUCCESS(S))S=STATUS_UNSUCCESSFUL;
     P->CleanupStatus=S;return S;
 }
 NTSTATUS MtkMaliMiniportAddDevice(PDEVICE_OBJECT Pdo,PVOID *Context) {
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Pdo || !Context)return STATUS_INVALID_PARAMETER;
+    T70_TRACE_ENTRY();
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Pdo || !Context)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     MALI_MINIPORT *P=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*P),MALI_MINIPORT_POOL_TAG);
-    if(!P)return STATUS_INSUFFICIENT_RESOURCES;
+    if(!P)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES);
     RtlZeroMemory(P,sizeof(*P));P->Signature=MP_SIGNATURE;P->Pdo=Pdo;P->Closing=1;
-    *Context=P;return STATUS_SUCCESS;
+    *Context=P;return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 NTSTATUS MtkMaliMiniportStartDevice(PVOID X,DXGK_START_INFO *Start,DXGKRNL_INTERFACE *K,ULONG *Views,ULONG *Children) {
-    MALI_MINIPORT *P=X;NTSTATUS S=MpEnter(P);if(S!=STATUS_SUCCESS)return S;
+    T70_TRACE_ENTRY();
+    MALI_MINIPORT *P=X;NTSTATUS S=MpEnter(P);if(S!=STATUS_SUCCESS)return (NTSTATUS)T70_TRACE_RESULT(S);
     P->StartStatus=STATUS_INVALID_PARAMETER;
     if(!Start || !K || !Views || !Children || K->Version<DXGKDDI_INTERFACE_VERSION_WDDM3_1 ||
        K->Size<FIELD_OFFSET(DXGKRNL_INTERFACE,DxgkCbQueryFeatureSupport)+sizeof(K->DxgkCbQueryFeatureSupport) ||
@@ -249,11 +253,12 @@ NTSTATUS MtkMaliMiniportStartDevice(PVOID X,DXGK_START_INFO *Start,DXGKRNL_INTER
     InterlockedExchange(&P->Started,1);P->PowerStatus=STATUS_SUCCESS;*Views=0;*Children=0;P->StartStatus=STATUS_SUCCESS;goto Exit;
 Failed:P->StartStatus=S;(void)MpCleanup(P);
 Exit:if(P->StartStatus!=STATUS_SUCCESS && NT_SUCCESS(P->StartStatus))P->StartStatus=STATUS_UNSUCCESSFUL;
-    InterlockedExchange(&P->PnpActive,0);return P->StartStatus;
+    InterlockedExchange(&P->PnpActive,0);return (NTSTATUS)T70_TRACE_RESULT(P->StartStatus);
 }
 NTSTATUS MtkMaliMiniportStopDevice(PVOID X) {
-    MALI_MINIPORT *P=X;NTSTATUS S=MpEnter(P);if(S!=STATUS_SUCCESS)return S;
-    S=MpCleanup(P);InterlockedExchange(&P->PnpActive,0);return S;
+    T70_TRACE_ENTRY();
+    MALI_MINIPORT *P=X;NTSTATUS S=MpEnter(P);if(S!=STATUS_SUCCESS)return (NTSTATUS)T70_TRACE_RESULT(S);
+    S=MpCleanup(P);InterlockedExchange(&P->PnpActive,0);return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS MtkMaliMiniportRemoveDevice(PVOID X) {
     MALI_MINIPORT *P=X;NTSTATUS S=MpEnter(P);if(S!=STATUS_SUCCESS)return S;
@@ -446,9 +451,12 @@ static NTSTATUS MpNotifyAcpiEvent(PVOID X,DXGK_EVENT_TYPE Type,ULONG Event,PVOID
 /* Bugcheck/shutdown display reset: a render-only adapter owns no scanout. */
 static VOID MpResetDevice(PVOID X) {(void)X;}
 static VOID MpControlEtwLogging(BOOLEAN Enable,ULONG Flags,UCHAR Level) {(void)Enable;(void)Flags;(void)Level;}
-static void MpUnload(void) { /* No global allocations; Remove owns each adapter. */ }
+static void MpUnload(void) {
+    T70_TRACE_ENTRY(); /* No global allocations; Remove owns each adapter. */     T70_TRACE_DONE();
+}
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Path) {
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Driver || !Path)return STATUS_INVALID_PARAMETER;
+    T70_TRACE_ENTRY();
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Driver || !Path)return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
     MpDriver=Driver;
     DRIVER_INITIALIZATION_DATA Init={0};Init.Version=DXGKDDI_INTERFACE_VERSION_WDDM3_1;
     Init.DxgkDdiAddDevice=MtkMaliMiniportAddDevice;Init.DxgkDdiStartDevice=MtkMaliMiniportStartDevice;
@@ -476,5 +484,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver,PUNICODE_STRING Path) {
     Init.DxgkDdiEscape=MpEscape;Init.DxgkDdiCalibrateGpuClock=MpCalibrateGpuClock;
     Init.DxgkDdiNotifyAcpiEvent=MpNotifyAcpiEvent;Init.DxgkDdiResetDevice=MpResetDevice;
     Init.DxgkDdiControlEtwLogging=MpControlEtwLogging;
-    return DxgkInitialize(Driver,Path,&Init);
+    return (NTSTATUS)T70_TRACE_RESULT(DxgkInitialize(Driver,Path,&Init));
 }
+
+#undef T70_TRACE_DRIVER

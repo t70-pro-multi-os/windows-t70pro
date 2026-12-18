@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntddk.h>
+#define T70_TRACE_DRIVER "MtkGpio"
+#include "../Tools/T70DriverTrace.h"
 #include <wdf.h>
 #include <gpioclx.h>
 #include <acpiioct.h>
@@ -711,43 +713,44 @@ VOID MgPnpStateChange(WDFDEVICE Device,PCWDF_DEVICE_PNP_NOTIFICATION_DATA Data) 
   while (Drop) { Drop--; MgInterfaceDereference(Q); }
 }
 NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
+    T70_TRACE_ENTRY();
   MG_DEVICE *D=Context; ULONG I,Mem=0,Irqs=0,Count; PHYSICAL_ADDRESS Bases[MG_SPACES]; MG_IO Io;
   const ULONGLONG Expected[MG_SPACES]={0x10005000ULL,0x1000B000ULL,0x11C30000ULL,0x11D10000ULL,0x11D40000ULL,0x11E20000ULL,0x11E60000ULL,0x11EA0000ULL};
-  if (!D) return STATUS_INVALID_DEVICE_STATE;
+  if (!D) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
   /* Never erase an unresolved pin/IRQ journal with MgInitialize after detach. */
-  if (D->ReleaseFaulted) return STATUS_DEVICE_NOT_READY;
-  for (I=0;I<MG_SPACES;I++) if (D->Registers[I]) return STATUS_INVALID_DEVICE_STATE;
+  if (D->ReleaseFaulted) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+  for (I=0;I<MG_SPACES;I++) if (D->Registers[I]) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
   Count=WdfCmResourceListGetCount(Translated);
-  if (WdfCmResourceListGetCount(Raw)!=Count) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  if (WdfCmResourceListGetCount(Raw)!=Count) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
   /* Validate the full _CRS before mapping: GPIO, EINT, all six IOCFG blocks, then one shared parent
    * interrupt resource for each of the six logical 32-pin banks. */
   for (I=0;I<Count;I++) {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR R=WdfCmResourceListGetDescriptor(Translated,I);
     PCM_PARTIAL_RESOURCE_DESCRIPTOR Q=WdfCmResourceListGetDescriptor(Raw,I);
-    if (!R || !Q || R->Type!=Q->Type) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (!R || !Q || R->Type!=Q->Type) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
     if (R->Type==CmResourceTypeMemory) {
       if (Mem>=MG_SPACES || Irqs || (ULONGLONG)Q->u.Memory.Start.QuadPart!=Expected[Mem] ||
           (ULONGLONG)R->u.Memory.Start.QuadPart!=Expected[Mem] || Q->u.Memory.Length!=MG_MMIO_LENGTH ||
-          R->u.Memory.Length!=MG_MMIO_LENGTH) return STATUS_DEVICE_CONFIGURATION_ERROR;
+          R->u.Memory.Length!=MG_MMIO_LENGTH) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
       Bases[Mem++]=R->u.Memory.Start;
     } else if (R->Type==CmResourceTypeInterrupt) {
       if (Mem!=MG_SPACES || ++Irqs>MG_BANKS || Q->u.Interrupt.Vector!=276 ||
           (Q->Flags&CM_RESOURCE_INTERRUPT_LATCHED) || (R->Flags&CM_RESOURCE_INTERRUPT_LATCHED) ||
           Q->ShareDisposition!=CmResourceShareShared || R->ShareDisposition!=CmResourceShareShared)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    } else if (R->Type!=CmResourceTypeDevicePrivate) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
+    } else if (R->Type!=CmResourceTypeDevicePrivate) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
   }
-  if (Mem!=MG_SPACES || Irqs!=MG_BANKS) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  if (Mem!=MG_SPACES || Irqs!=MG_BANKS) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
   KeInitializeMutex(&D->ConfigurationLock,0);
   D->Device=Device; D->Interfaces=MgGetInterfaceContext(Device);
-  if (!D->Interfaces) return STATUS_INVALID_DEVICE_STATE;
-  if (D->Interfaces->SurpriseRemoved) return STATUS_DEVICE_REMOVED;
+  if (!D->Interfaces) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
+  if (D->Interfaces->SurpriseRemoved) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_REMOVED);
   MgDiagPrepare(D,Device);
   InterlockedExchange(&D->PowerTransition,1);
   InterlockedExchange(&D->ActiveDirql,0); D->SeenStart=FALSE;
   for (I=0;I<MG_SPACES;I++) {
     D->Registers[I]=MmMapIoSpaceEx(Bases[I],MG_MMIO_LENGTH,PAGE_READWRITE|PAGE_NOCACHE);
-    if (!D->Registers[I]) { Unmap(D); return STATUS_INSUFFICIENT_RESOURCES; }
+    if (!D->Registers[I]) { Unmap(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_INSUFFICIENT_RESOURCES); }
   }
   Io.Context=D; Io.Read=RegisterRead; Io.Write=RegisterWrite;
   {
@@ -765,7 +768,7 @@ NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST 
       (void)KeReleaseMutex(&Q->Gate,FALSE);
       if (!NT_SUCCESS(S)) Unmap(D);
     }
-    return S;
+    return (NTSTATUS)T70_TRACE_RESULT(S);
   }
 }
 static BOOLEAN HasOwnedState(const MG_DEVICE *D) {
@@ -845,41 +848,43 @@ static NTSTATUS MgStartController(MG_DEVICE *D,BOOLEAN Restore,WDF_POWER_DEVICE_
 /* GpioClx starts the controller at PASSIVE_LEVEL. Every start is recorded;
  * a successful one also arms the diagnostic timer. */
 NTSTATUS MgControllerStart(PVOID Context,BOOLEAN Restore,WDF_POWER_DEVICE_STATE Previous) {
+    T70_TRACE_POWER(Previous);
   MG_DEVICE *D=Context; NTSTATUS S;
-  if (!D) return STATUS_DEVICE_NOT_READY;
+  if (!D) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   S=MgStartController(D,Restore,Previous);
   InterlockedIncrement(&D->Diag.Starts); InterlockedExchange(&D->Diag.LastStartStatus,S);
   if (NT_SUCCESS(S)) MgDiagArm(D);
   MgDiagWrite(D);
-  return S;
+  return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Target) {
+    T70_TRACE_POWER(Target);
   MG_DEVICE *D=Context; NTSTATUS S;
-  if (!D) return STATUS_INVALID_PARAMETER;
+  if (!D) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
   MgAcquireConfigurationLock(D);
   if (D->Interfaces->SurpriseRemoved) {
     /* The removal flag can be published before its handler takes this lock. */
     BeginTransition(D);
-    MgReleaseConfigurationLock(D); return STATUS_SUCCESS;
+    MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
   }
   if (D->ConnPinsToken) {
-    MgReleaseConfigurationLock(D); return STATUS_DEVICE_BUSY;
+    MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_BUSY);
   }
   if (D->ReleaseFaulted || !D->Registers[0] || !D->Registers[1]) {
-    MgReleaseConfigurationLock(D); return STATUS_DEVICE_NOT_READY;
+    MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   }
   if (Save && (Target!=WdfPowerDeviceD1 && Target!=WdfPowerDeviceD2 && Target!=WdfPowerDeviceD3)) {
     MgReleaseConfigurationLock(D);
-    return STATUS_NOT_SUPPORTED;
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_NOT_SUPPORTED);
   }
   if (D->LnaToken[0] || D->LnaToken[1]) {
-    MgReleaseConfigurationLock(D); return STATUS_DEVICE_BUSY;
+    MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_BUSY);
   }
   if (D->Core.Pin[46].Kind==MG_HEADSET_KIND) {
     GPIO_CLX_AcquireInterruptLock(D,1);
     S=Convert(MgHeadsetEnd(&D->Core));
     GPIO_CLX_ReleaseInterruptLock(D,1);
-    if (!NT_SUCCESS(S)) { MgReleaseConfigurationLock(D); return S; }
+    if (!NT_SUCCESS(S)) { MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(S); }
     D->HeadsetToken=0;
   }
   MgDiagDisarm(D);
@@ -897,7 +902,7 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
     }
   }
   MgReleaseConfigurationLock(D);
-  return S;
+  return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS MgInformation(PVOID Context,PCLIENT_CONTROLLER_BASIC_INFORMATION Info) {
   UNREFERENCED_PARAMETER(Context);
@@ -1182,44 +1187,45 @@ NTSTATUS MgWritePins(PVOID Context,PGPIO_WRITE_PINS_MASK_PARAMETERS P) {
   LeaveDirql(D); return S;
 }
 NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
+    T70_TRACE_ENTRY();
   WDF_OBJECT_ATTRIBUTES A; WDFDEVICE Device; NTSTATUS S;
   MG_INTERFACE_CONTEXT *Q; MTK_GPS_LNA_INTERFACE Interface={0}; WDF_QUERY_INTERFACE_CONFIG Query;
   MTK_HEADSET_PINS_INTERFACE Headset={0};
   MTK_CONN_PINS_INTERFACE ConnPins={0}; MTK_PMIC_IRQ_GATE_INTERFACE PmicGate={0}; ULONG I;
-  S=GPIO_CLX_ProcessAddDevicePreDeviceCreate(Driver,Init,&A); if (!NT_SUCCESS(S)) return S;
+  S=GPIO_CLX_ProcessAddDevicePreDeviceCreate(Driver,Init,&A); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   for (I=0;I<RTL_NUMBER_OF(MgSurpriseRemovalStates);I++) {
     S=WdfDeviceInitRegisterPnpStateChangeCallback(Init,MgSurpriseRemovalStates[I],
         MgPnpStateChange,StateNotificationEnterState);
-    if (!NT_SUCCESS(S)) return S;
+    if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   }
-  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return S;
+  S=WdfDeviceCreate(&Init,&A,&Device); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,MG_INTERFACE_CONTEXT);
-  S=WdfObjectAllocateContext(Device,&A,(PVOID *)&Q); if (!NT_SUCCESS(S)) return S;
+  S=WdfObjectAllocateContext(Device,&A,(PVOID *)&Q); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   Q->Device=Device; KeInitializeMutex(&Q->Gate,0); KeInitializeSpinLock(&Q->ReferenceLock);
   ExInitializeRundownProtection(&Q->PmicGateRundown);
-  S=GPIO_CLX_ProcessAddDevicePostDeviceCreate(Driver,Device); if (!NT_SUCCESS(S)) return S;
+  S=GPIO_CLX_ProcessAddDevicePostDeviceCreate(Driver,Device); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   Interface.Header.Size=sizeof(Interface); Interface.Header.Version=MTK_GPS_LNA_INTERFACE_VERSION;
   Interface.Header.Context=Q; Interface.Header.InterfaceReference=MgInterfaceReference;
   Interface.Header.InterfaceDereference=MgInterfaceDereference;
   Interface.Acquire=MgLnaAcquire; Interface.Set=MgLnaSet; Interface.Release=MgLnaRelease;
   WDF_QUERY_INTERFACE_CONFIG_INIT(&Query,(PINTERFACE)&Interface,&GUID_MTK_GPS_LNA_INTERFACE_V1,NULL);
-  S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return S;
+  S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   ConnPins.Header.Size=sizeof(ConnPins); ConnPins.Header.Version=MTK_CONN_PINS_INTERFACE_VERSION;
   ConnPins.Header.Context=Q; ConnPins.Header.InterfaceReference=MgInterfaceReference;
   ConnPins.Header.InterfaceDereference=MgInterfaceDereference;
   ConnPins.Acquire=MgConnAcquire; ConnPins.Read=MgConnRead;
   ConnPins.Write=MgConnWrite; ConnPins.Release=MgConnRelease;
   WDF_QUERY_INTERFACE_CONFIG_INIT(&Query,(PINTERFACE)&ConnPins,&GUID_MTK_CONN_PINS_INTERFACE_V1,NULL);
-  S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return S;
+  S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   S=WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_CONN_PINS,NULL);
-  if (!NT_SUCCESS(S)) return S;
+  if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   Headset.Header=Interface.Header; Headset.Header.Size=sizeof(Headset); Headset.Header.Version=1;
   Headset.Check=MgHeadsetCheck;
   Headset.Begin=MgHeadsetAcquire; Headset.SelectMic=MgHeadsetSelect; Headset.End=MgHeadsetRelease;
   WDF_QUERY_INTERFACE_CONFIG_INIT(&Query,(PINTERFACE)&Headset,&GUID_MTK_HEADSET_PINS_V1,NULL);
-  S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return S;
+  S=WdfDeviceAddQueryInterface(Device,&Query); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   S=WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_HEADSET_PINS,NULL);
-  if (!NT_SUCCESS(S)) return S;
+  if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   PmicGate.Header=Interface.Header;
   PmicGate.Header.Size=sizeof(PmicGate); PmicGate.Header.Version=1;
   PmicGate.Acquire=MgPmicGateAcquire; PmicGate.Release=MgPmicGateRelease;
@@ -1227,13 +1233,16 @@ NTSTATUS MgDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   if (NT_SUCCESS(WdfDeviceAddQueryInterface(Device,&Query)))
     (void)WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_PMIC_IRQ_GATE,NULL);
   /* In DeviceAdd, WDF enables the marker on PnP start and disables it on stop. */
-  return WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_GPIO_OUTPUT_READY,NULL);
+  return (NTSTATUS)T70_TRACE_RESULT(WdfDeviceCreateDeviceInterface(Device,&GUID_DEVINTERFACE_MTK_GPIO_OUTPUT_READY,NULL));
 }
-VOID MgDriverUnload(WDFDRIVER Driver) { (void)GPIO_CLX_UnregisterClient(Driver); }
+VOID MgDriverUnload(WDFDRIVER Driver) {
+    T70_TRACE_ENTRY(); (void)GPIO_CLX_UnregisterClient(Driver);     T70_TRACE_DONE();
+}
 NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
+    T70_TRACE_ENTRY();
   WDF_DRIVER_CONFIG Config; WDFDRIVER Driver; GPIO_CLIENT_REGISTRATION_PACKET R; NTSTATUS S;
   WDF_DRIVER_CONFIG_INIT(&Config,MgDeviceAdd); Config.EvtDriverUnload=MgDriverUnload;
-  S=WdfDriverCreate(Object,Path,WDF_NO_OBJECT_ATTRIBUTES,&Config,&Driver); if (!NT_SUCCESS(S)) return S;
+  S=WdfDriverCreate(Object,Path,WDF_NO_OBJECT_ATTRIBUTES,&Config,&Driver); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   RtlZeroMemory(&R,sizeof(R)); R.Version=GPIO_CLIENT_VERSION; R.Size=sizeof(R); R.ControllerContextSize=sizeof(MG_DEVICE);
   R.CLIENT_PrepareController=MgPrepare; R.CLIENT_ReleaseController=MgRelease;
   R.CLIENT_StartController=MgControllerStart; R.CLIENT_StopController=MgControllerStop;
@@ -1246,5 +1255,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
   R.CLIENT_ReadGpioPinsUsingMask=MgReadPins; R.CLIENT_WriteGpioPinsUsingMask=MgWritePins;
   R.CLIENT_ConnectFunctionConfigPins=MgConnectFunctionConfig;
   R.CLIENT_DisconnectFunctionConfigPins=MgDisconnectFunctionConfig;
-  return GPIO_CLX_RegisterClient(Driver,&R,Path);
+  return (NTSTATUS)T70_TRACE_RESULT(GPIO_CLX_RegisterClient(Driver,&R,Path));
 }
+
+#undef T70_TRACE_DRIVER
