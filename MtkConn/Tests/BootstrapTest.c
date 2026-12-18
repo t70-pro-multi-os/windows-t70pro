@@ -26,6 +26,7 @@ static unsigned WlanAdie;
 static BOOLEAN CorruptWlan;
 static BOOLEAN CorruptFirstRomReadback;
 static unsigned PinLease, PowerLease, PowerRefs, PinRefs, PmicActive;
+static unsigned PowerAcquireCalls, PinAcquireCalls;
 static unsigned FailPins, FailPmic, FailUnlock, FailPowerRelease, RaisedIrql;
 static BOOLEAN FailPowerAcquire;
 static BOOLEAN ResourcesRevoked;
@@ -263,7 +264,8 @@ static void DropReference(PVOID Context)
 
 static NTSTATUS AcquirePower(PVOID Context, ULONGLONG Base, PULONGLONG Token)
 {
-    CHECK(Context == &PowerRefs && PowerRefs == 2 && !PowerLease && Grant && Base == EMI_BASE);
+    ++PowerAcquireCalls;
+    CHECK(Context == &PowerRefs && PowerRefs == 2 && !PowerLease && Grant && Base == EMI_BASE && PmicActive);
     for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index)
         assert(Grant[Index] == GUARD);
     if (FailPowerAcquire) return STATUS_DEVICE_BUSY;
@@ -366,7 +368,8 @@ static NTSTATUS PowerWrite(PVOID Context, ULONGLONG Token, MTK_CONN_REGION Regio
 
 static NTSTATUS AcquirePins(PVOID Context, PULONGLONG Token)
 {
-    CHECK(Context == &PinRefs && PinRefs == 2 && !PinLease && PowerLease);
+    ++PinAcquireCalls;
+    CHECK(Context == &PinRefs && PinRefs == 2 && !PinLease && PowerLease && PmicActive);
     for (SIZE_T Index = 0; Index < MTK_CONN_EMI_SIZE; ++Index)
         assert(Grant[Index] == GUARD);
     if (FailPins) {
@@ -434,9 +437,9 @@ static NTSTATUS PinsWrite(PVOID Context, ULONGLONG Token, MTK_CONN_PIN_SPACE Reg
 
 NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
 {
-    CHECK(PowerLease && PinLease && !PmicActive && !Pmic->Lease);
+    CHECK(Grant && !PowerLease && !PinLease && !PmicActive && !Pmic->Lease);
     if (FailPmic) {
-        Pmic->LastAcquireStep = FailPmic == 3 ? MtkConnPmicStepNone : MtkConnPmicStepAcquireRails;
+        Pmic->LastAcquireStep = FailPmic == 3 ? MtkConnPmicStepNone : FailPmic == 2 ? MtkConnPmicStepLockModule : MtkConnPmicStepAcquireRails;
         Pmic->LastAcquireFailure = FailPmic == 1 ? STATUS_PRM_INTERFACE_INACCESSIBLE : STATUS_DEVICE_BUSY;
         return Pmic->LastAcquireFailure;
     }
@@ -452,7 +455,7 @@ NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
         return STATUS_DEVICE_BUSY;
     }
     if (PmicActive) {
-        CHECK(PinLease && PowerLease && !Pmic->ModuleLocked && !Board.Rails &&
+        CHECK(!Pmic->ModuleLocked && !Board.Rails &&
               !(PMIC(&Board, 0x1c58) & 1));
         PmicActive = 0;
         Pmic->Lease = 0;
@@ -823,7 +826,9 @@ static void CheckProgress(ULONG Last, unsigned Probes, BOOLEAN Failed)
     Device.Progress = NULL;
     Device.ProgressContext = NULL;
     unsigned Extra = Last >= MtkConnStageMcuBoot ? MtkConnRomPartCount : 0;
-    CHECK(ReportCount == Last - MtkConnStageEmi + 1 + Extra + (Failed ? 1U : 0U) && !Device.ProgressSet);
+    CHECK(ReportCount == Last - MtkConnStageEmi + 2 + Extra + (Failed ? 1U : 0U) && !Device.ProgressSet);
+    CHECK(Reports[1].Stage == MtkConnStagePmicAdmission && Reports[1].Emi &&
+          !Reports[1].Power && !Reports[1].Pins && !Reports[1].Pmic);
     if (Failed) {
         const PROGRESS *R = &Reports[--ReportCount];
         CHECK(R->Stage == MtkConnStageStop && Device.ProgressStage == MtkConnStageStop);
@@ -831,6 +836,7 @@ static void CheckProgress(ULONG Last, unsigned Probes, BOOLEAN Failed)
     }
     ULONG Expected = MtkConnStageEmi;
     for (unsigned Index = 0; Index < ReportCount; ++Index, ++Expected) {
+        if (Index == 1) ++Index; // Admission has a stable non-ordinal persisted ID.
         const PROGRESS *R = &Reports[Index];
         CHECK(R->Stage == Expected);
         switch (R->Stage) {
@@ -841,7 +847,7 @@ static void CheckProgress(ULONG Last, unsigned Probes, BOOLEAN Failed)
             CHECK(R->Emi && !R->Power && !R->Pins);
             break;
         case MtkConnStagePinLease:
-            CHECK(R->Power && !R->Pins && !R->Pmic);
+            CHECK(R->Power && !R->Pins && R->Pmic);
             break;
         case MtkConnStageAdieProbe:
             CHECK(R->Pins && R->Pmic && !R->Probes && !R->On);
@@ -1199,9 +1205,18 @@ int main(int Argc, char **Argv)
           Device.StartPmicStatus == STATUS_PRM_INTERFACE_INACCESSIBLE &&
           Device.StartPmicUnlockStatus == STATUS_SUCCESS && Device.Pmic.LastAcquireStep == MtkConnPmicStepNone);
     FailPmic = 2;
+    unsigned PowerBefore = PowerAcquireCalls, PinsBefore = PinAcquireCalls;
+    TrackProgress();
     CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
     CHECK(Device.StartPmicUnwound && Device.StartPmicBusyNotRun && !Device.Emi &&
+          Device.StartPmicStep == MtkConnPmicStepLockModule &&
           Device.StartPmicStatus == STATUS_DEVICE_BUSY);
+    CHECK(PowerAcquireCalls == PowerBefore && PinAcquireCalls == PinsBefore &&
+          !Device.PowerToken && !Device.PinsToken && !Device.ScoIrqMaskCaptured && !Board.Writes);
+    CHECK(ReportCount == 3 && Reports[0].Stage == MtkConnStageEmi &&
+          Reports[1].Stage == MtkConnStagePmicAdmission && Reports[2].Stage == MtkConnStageStop);
+    Device.Progress = NULL;
+    Device.ProgressContext = NULL;
     FailPmic = 3;
     CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_DEVICE_BUSY);
     CHECK(Device.StartPmicUnwound && !Device.StartPmicBusyNotRun && !Device.Emi);

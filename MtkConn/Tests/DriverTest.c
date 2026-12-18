@@ -977,6 +977,11 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFA
     Hardware->Emi = Emi;
     ++Starts;
     for (ULONG Stage = MtkConnStageEmi; Stage <= StartLast; ++Stage) {
+        if (Stage == MtkConnStageSocLease) {
+            Hardware->Progress(Hardware->ProgressContext, MtkConnStagePmicAdmission);
+            assert(Lock == 1 && DeviceState[0].Stage == MtkConnStagePmicAdmission);
+            Observe();
+        }
         if (Stage == MtkConnStagePowerOn) {
             Hardware->StartAdie = START_ADIE;
         }
@@ -1576,7 +1581,8 @@ static const ULONG FullStart[] = {
     0x105,                              // ROM images
     0x106,                              // D0Entry stop of a leftover journal
     0x108, 0x108, 0x108,                // provider interfaces, MtkConnStart entry
-    0x109, 0x10a, 0x10b, 0x10c, 0x10d,  // EMI, SoC lease, pin lease, A-die, power-on
+    0x109, 0x100U | MtkConnStagePmicAdmission,  // EMI, PRM admission
+    0x10a, 0x10b, 0x10c, 0x10d,            // SoC lease, pin lease, A-die, power-on
     0x10e, 0x10f, 0x110,                // BT, WIFI, MCU ROM
     0x111, 0x112                        // MCU reset release, check
 };
@@ -1632,7 +1638,7 @@ static void TestStartAttempt(void)
     Track = FALSE;
     NoMarker();
     assert(SeenCount == RTL_NUMBER_OF(FullStart) && !memcmp(Seen, FullStart, sizeof(FullStart)));
-    assert(Keys[0].Flushes == Flushes + 4 + 1 + 3 + 10 + 1);
+    assert(Keys[0].Flushes == Flushes + 4 + 1 + 3 + 11 + 1);
     Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
     // Leaving D0 after a completed start writes nothing.
     unsigned Writes = Keys[0].Writes;
@@ -1726,6 +1732,21 @@ static void TestStartAttempt(void)
         DeleteMarker();
         StartStop();
     }
+
+    // Replay the real .12 PinLease marker. The .13 start re-arms it just
+    // once; a reset in the new PRM admission stage still fails closed.
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Marker = Keys[0].DurableMarker = 0x10bU;
+    Keys[0].VersionPresent = Keys[0].DurableVersionPresent = TRUE;
+    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION - 1;
+    CrashAt = 0x100U | MtkConnStagePmicAdmission;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+    Reboot();
+    Refused(0x100U | MtkConnStagePmicAdmission);
+    Refused(0x100U | MtkConnStagePmicAdmission);
+    DeleteMarker();
+    StartStop();
 
     // A valid marker from the prior package is consumed once. A crash in
     // this package must still refuse every subsequent start.

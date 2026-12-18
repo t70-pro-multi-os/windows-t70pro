@@ -54,6 +54,7 @@ typedef enum {
     MtkConnStageReadbackWifi,
     MtkConnStageReadbackMcu,
     MtkConnStagePrmWait,        // no hardware touched, waiting for Windows PRM
+    MtkConnStagePmicAdmission,  // PRM admission before SoC and pin ownership
     MtkConnStageCount
 } MTK_CONN_STAGE;
 

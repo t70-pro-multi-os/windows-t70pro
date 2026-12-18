@@ -652,20 +652,11 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     Owner->Pins = *Pins;
     Power->Header.InterfaceReference(Power->Header.Context);
     Pins->Header.InterfaceReference(Pins->Header.Context);
-    Progress(Owner, MtkConnStageSocLease);
-    Status = Power->Acquire(Power->Header.Context, Owner->EmiBase, &Owner->PowerToken);
-    if (Status != STATUS_SUCCESS || !Owner->PowerToken) {
-        goto Fail;
-    }
-    Status = CaptureAndMaskScoIrq(Owner);
-    if (Status != STATUS_SUCCESS) {
-        goto Fail;
-    }
-    Progress(Owner, MtkConnStagePinLease);
-    Status = Pins->Acquire(Pins->Header.Context, &Owner->PinsToken);
-    if (Status != STATUS_SUCCESS || !Owner->PinsToken) {
-        goto Fail;
-    }
+    /* The paired broker's CONN lease is metadata only. Resolve PRM
+     * admission before touching SoC power, GPIO or the SCO IRQ mask.
+     * In particular a refused LockModule now leaves just the mapping and
+     * interface references to unwind, not a partially started island. */
+    Progress(Owner, MtkConnStagePmicAdmission);
     Status = MtkConnPmicAcquire(&Owner->Pmic);
     if (Status != STATUS_SUCCESS) {
         Owner->StartPmicFailed = TRUE;
@@ -684,6 +675,20 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         goto Fail;
     }
 
+    Progress(Owner, MtkConnStageSocLease);
+    Status = Power->Acquire(Power->Header.Context, Owner->EmiBase, &Owner->PowerToken);
+    if (Status != STATUS_SUCCESS || !Owner->PowerToken) {
+        goto Fail;
+    }
+    Status = CaptureAndMaskScoIrq(Owner);
+    if (Status != STATUS_SUCCESS) {
+        goto Fail;
+    }
+    Progress(Owner, MtkConnStagePinLease);
+    Status = Pins->Acquire(Pins->Header.Context, &Owner->PinsToken);
+    if (Status != STATUS_SUCCESS || !Owner->PinsToken) {
+        goto Fail;
+    }
     const MTK_CONN_POWER_IO PowerIo = {Owner, ReadPower, WritePower, WaitUs, OrderIo};
     const MTK_CONN_BOOT_IO BootIo = {
         {Owner, ReadRegister, Digest, WriteEmi, ReadEmi}, WriteRegister
