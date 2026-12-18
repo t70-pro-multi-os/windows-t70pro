@@ -138,6 +138,23 @@ uint32_t MtkCcifHifWriteRoom(const MTK_CCIF_HIF *Hif, uint32_t Queue) {
   return MtkCcciTransmitFreeBytes(&Set->View[Queue], &Free) == MtkCcciSuccess ? Free : 0;
 }
 
+static MTK_CCIF_HIF_STATUS NotifyRing(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue) {
+  MTK_CCCI_CCIF_STATUS Notify = MtkCcciCcifSend(Ap, Queue);
+  if (Notify == MtkCcciCcifBusy) {
+    Hif->BusySkips++;
+    return MtkCcifHifOk;
+  }
+  return Notify == MtkCcciCcifSuccess ? MtkCcifHifOk : MtkCcifHifPosted;
+}
+
+MTK_CCIF_HIF_STATUS MtkCcifHifRetryPosted(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue) {
+  if (!Hif || !Hif->Ready || !Ap || Queue >= MTK_CCIF_QUEUES || !ActiveSet(Hif)->TxBytes[Queue])
+    return MtkCcifHifInvalid;
+  for (unsigned Retry = 0; Retry < 2; ++Retry)
+    if (NotifyRing(Hif, Ap, Queue) == MtkCcifHifOk) return MtkCcifHifOk;
+  return MtkCcifHifPosted;
+}
+
 MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue,
                                    void *Message, uint32_t Bytes, int WaitingForHs2) {
   uint8_t *Header = (uint8_t *)Message;
@@ -145,7 +162,6 @@ MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap
   uint16_t Channel, Sequence;
   uint8_t Assert = 1;
   MTK_CCCI_STATUS Ring;
-  MTK_CCCI_CCIF_STATUS Notify;
   if (!Hif || !Hif->Ready || !Ap || Queue >= MTK_CCIF_QUEUES || !Message || Bytes < HEADER_BYTES)
     return MtkCcifHifInvalid;
   Set = ActiveSet(Hif);
@@ -162,12 +178,7 @@ MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap
   if (Ring != MtkCcciSuccess) return MtkCcifHifCorrupt;
   Hif->TxSequence[Channel] = (uint16_t)((Sequence + 1U) & 0x7FFFU);
   Hif->TxPackets++;
-  Notify = MtkCcciCcifSend(Ap, Queue);
-  if (Notify == MtkCcciCcifBusy) {
-    Hif->BusySkips++;
-    return MtkCcifHifOk;
-  }
-  return Notify == MtkCcciCcifSuccess ? MtkCcifHifOk : MtkCcifHifIoError;
+  return NotifyRing(Hif, Ap, Queue);
 }
 
 /* /md-cooler/pa1/mutt-pa1 is the first and only amplifier (index 0).
@@ -192,15 +203,14 @@ MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_
   Store32(Packet + 4, 0x112U);
   Store32(Packet + 8, 3U);
   Store32(Packet + 12, State ? 3U | ((State - 1U) << 16) : 0x103U);
-  uint32_t Before = Hif->TxPackets;
   MTK_CCIF_HIF_STATUS Status = MtkCcifHifSend(Hif, Ap, 0, Packet, sizeof(Packet), 0);
-  if (Hif->TxPackets != Before) {
+  if (Status == MtkCcifHifOk || Status == MtkCcifHifPosted) {
     /* A failed doorbell follows a successful enqueue. Retry the doorbell
      * only. A full ring, in contrast, has not consumed the request. */
     Cooling->SentState = State;
-    Cooling->NotifyPending = Status == MtkCcifHifIoError;
+    Cooling->NotifyPending = Status == MtkCcifHifPosted;
   }
-  return Status;
+  return Status == MtkCcifHifPosted ? MtkCcifHifIoError : Status;
 }
 
 static MTK_CCIF_HIF_STATUS CheckSequence(MTK_CCIF_HIF *Hif, MTK_CCIF_PACKET *Packet) {

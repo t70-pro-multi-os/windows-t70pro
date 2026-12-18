@@ -223,11 +223,28 @@ static NTSTATUS ParseHandoff(MDM_CONTROL *Control, const MDM_VIEW *Handoff, cons
            STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
+/* Return ownership of the caller buffer, not doorbell success. In
+ * particular FsTransport must advance ReplyOffset once the ring owns it. */
+static bool QueueCcif(MDM_CONTROL *C, uint32_t Queue, uint8_t *Packet,
+                      uint32_t Bytes, bool WaitingForHs2)
+{
+    MTK_CCIF_HIF_STATUS Status = MtkCcifHifSend(&C->Hif, &C->Ap, Queue,
+                                                Packet, Bytes, WaitingForHs2);
+    if (Status == MtkCcifHifPosted) {
+        MTK_CCIF_HIF_STATUS Notify = MtkCcifHifRetryPosted(&C->Hif, &C->Ap, Queue);
+        if (Notify != MtkCcifHifOk)
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                       "MtkMdm: CCIF ring owns frame; notification still failed queue=%lu status=%lu\n",
+                       (ULONG)Queue, (ULONG)Notify);
+        return true;
+    }
+    return Status == MtkCcifHifOk;
+}
+
 static bool FsSend(void *Context, uint8_t *Packet, uint32_t Bytes)
 {
     MDM_CONTROL *C = Context;
-    return MtkCcifHifSend(&C->Hif, &C->Ap, MDM_FS_QUEUE, Packet, Bytes,
-                          C->Boot.State == MtkMdBootWaitHs2) == MtkCcifHifOk;
+    return QueueCcif(C, MDM_FS_QUEUE, Packet, Bytes, C->Boot.State == MtkMdBootWaitHs2);
 }
 
 static int32_t FsDispatch(void *Context, uint32_t Op, const MDM_FS_ARG *Args,
@@ -462,8 +479,7 @@ static void ReplyRpc(MDM_CONTROL *C, const MTK_CCIF_PACKET *Pkt)
     uint8_t Reply[MDM_RPC_REPLY_BYTES];
     uint32_t Bytes = MdmRpcReply(C->CcifPacket, Pkt->Bytes, Reply, RpcRandom);
     if (Bytes)
-        (void)MtkCcifHifSend(&C->Hif, &C->Ap, 1, Reply, Bytes,
-                            C->Boot.State == MtkMdBootWaitHs2);
+        (void)QueueCcif(C, 1, Reply, Bytes, C->Boot.State == MtkMdBootWaitHs2);
 }
 
 static int NextEvent(void *Context, MTK_MD_EVENT *Event)
@@ -689,8 +705,7 @@ bool MdmControlSendAt(MDM_CONTROL *C, const uint8_t *Data, size_t Length)
     MdmFsPut32(Packet + 4, (uint32_t)Length + 16U);
     MdmFsPut32(Packet + 8, MDM_CCCI_AT_TX);
     RtlCopyMemory(Packet + 16, Data, Length);
-    bool Sent = MtkCcifHifSend(&C->Hif, &C->Ap, MDM_AT_QUEUE, Packet,
-                               (uint32_t)Length + 16, 0) == MtkCcifHifOk;
+    bool Sent = QueueCcif(C, MDM_AT_QUEUE, Packet, (uint32_t)Length + 16, false);
     RtlSecureZeroMemory(Packet, Length + 16);
     return Sent;
 }

@@ -58,7 +58,8 @@ typedef enum {
   MtkCcifHifCorrupt,    /* ring control or frame damaged */
   MtkCcifHifIoError,
   MtkCcifHifSequenceGap, /* packet delivered; stock force-asserts the modem */
-  MtkCcifHifBusy         /* HS2 SRAM channel busy before we wrote anything */
+  MtkCcifHifBusy,        /* HS2 SRAM channel busy before we wrote anything */
+  MtkCcifHifPosted       /* TX ring owns the frame; notification failed */
 } MTK_CCIF_HIF_STATUS;
 
 typedef struct {
@@ -119,6 +120,8 @@ typedef struct {
 MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap,
                                          MTK_MD_COOLING *Cooling, unsigned Reduction);
 
+/* Retry only the notification for a frame already owned by the ring. */
+MTK_CCIF_HIF_STATUS MtkCcifHifRetryPosted(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue);
 uint32_t MtkCcifHifWriteRoom(const MTK_CCIF_HIF *Hif, uint32_t Queue);
 /* One packet from a queue's receive ring; consumes it. */
 MTK_CCIF_HIF_STATUS MtkCcifHifReceive(MTK_CCIF_HIF *Hif, uint32_t Queue, void *Buffer,

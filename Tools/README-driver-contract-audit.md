@@ -26,6 +26,11 @@ tablet hardware validation.
 - **GNSS** (`a617163`): a rejected CLOSE keeps the old session for retry,
   blocks data I/O on it, and prevents another OPEN. Covered by ARM64 tests.
 
+- **MtkMdm CCIF ring**: after the ring accepts a frame, a failed doorbell
+  does not make it safe to post the frame again. Caller ownership advances
+  once; only the doorbell is retried twice. Test covers repeated faults and
+  later notification, not tablet recovery after a persistent failure.
+
 ## Confirmed, not yet patched
 
 - **Camera stop**: CameraSoc stop failure can still clear stream/port
