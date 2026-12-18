@@ -1,4 +1,4 @@
-# UFS power offline diagnostics (0.2.6.3)
+# UFS power offline diagnostics (0.2.6.4)
 
 Capture Windows System.evtx, including raw data for MtkUfsPower error
 records (status-coded event `0xE0EE0F70`, low event ID `0x0F70`).
@@ -30,3 +30,12 @@ the existing serialized power worker and after internal locks are released.
 The event uses the asynchronous kernel I/O error-log queue; the driver does
 not wait for the event to reach disk and queue allocation failure does not
 affect power results. Failure to boot or immediate reset can prevent persistence.
+
+
+A PRM unlock explicitly refused before execution retains known ownership.
+The next PRM entry first attempts cleanup (also if the client is quarantined).
+After removal drains outstanding IRPs, and again on driver unload, a bounded
+passive cleanup can release that known lock without calling the UFS handler.
+An ambiguous unlock quarantines the client and is never retried: a sibling
+may already own the module. A completed firmware reply is still passed
+through to the power state machine, avoiding false rollback or replay.

@@ -5,7 +5,10 @@
 #include <ntddk.h>
 #include <Library/MtkUfsPower.h>
 
-/* Pins the UFS PRM module until OS restart; runtime module updates are unsupported. */
+/* Serialize each UFS handler call against the shared PRM module. */
 NTSTATUS MtkUfsPrmInvoke(MTK_UFS_POWER_REQUEST *Request);
+
+/* Passive, best effort; only releases known retained ownership. */
+VOID MtkUfsPrmCleanup(VOID);
 
 #endif

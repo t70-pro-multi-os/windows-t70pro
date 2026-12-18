@@ -202,6 +202,7 @@ static BOOLEAN TimerAllocFail;
 static NTSTATUS LowerPowerStatus=STATUS_SUCCESS,LowerPowerReturnStatus=STATUS_SUCCESS;
 static NTSTATUS PrmApiFailure=STATUS_SUCCESS,PrmLockFailure=STATUS_SUCCESS;
 static NTSTATUS PrmQueryFailure=STATUS_SUCCESS,PrmInvokeFailure=STATUS_SUCCESS,PrmUnlockFailure=STATUS_SUCCESS;
+static BOOLEAN PrmUnlockDropped;
 static NTSTATUS IoctlReturnStatus=STATUS_SUCCESS,IoctlCompletionStatus=STATUS_SUCCESS;
 static ULONG PrmFailureOperation=MAXULONG,MiniFailureOperation=MAXULONG;
 static BOOLEAN PrmFound=TRUE,PrmEfiFailure,PrmMissingInvoke,PrmReenter,WorkPending,Deleted,Detached;
@@ -275,7 +276,8 @@ static VOID ResetModel(VOID) {
   /* Test-only isolation; production has no PRM session reset or unlock path. */
   RtlZeroMemory(&mInterface,sizeof(mInterface));
   mClientState=MtkUfsPrmClientUninitialized;
-  mLockKept=FALSE;
+  mLockState=MtkUfsPrmLockNone;
+  PrmUnlockDropped=FALSE;
   InterlockedExchange(&mClientBusy,0);
   RtlZeroMemory(&FilterDevice,sizeof(FilterDevice));
   RtlZeroMemory(&PhysicalDevice,sizeof(PhysicalDevice));
@@ -803,7 +805,7 @@ static VOID TestPrmNotRun(VOID) {
   PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
   PrmRefuseLock=1;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_NOT_READY && mClientState==MtkUfsPrmClientReady &&
-        PrmModuleLockDepth==0 && !mLockKept && !Delays && FakeTime==Before && PrmGetCount==1 && !PrmCallCount);
+        PrmModuleLockDepth==0 && mLockState==MtkUfsPrmLockNone && !Delays && FakeTime==Before && PrmGetCount==1 && !PrmCallCount);
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && mClientState==MtkUfsPrmClientReady &&
         Request.Result==MtkUfsPowerSuccess && PrmCallCount==1 && PrmModuleLockDepth==0 &&
         PrmLockCount==1 && PrmUnlockCount==1);
@@ -816,7 +818,7 @@ static VOID TestPrmNotRun(VOID) {
   ResetModel(); PrmQueryRequest(&Request);
   PrmRefuseQuery=1;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_DEVICE_NOT_READY && mClientState==MtkUfsPrmClientReady &&
-        PrmModuleLockDepth==0 && !mLockKept && PrmLockCount==1 && PrmUnlockCount==1 && !PrmCallCount);
+        PrmModuleLockDepth==0 && mLockState==MtkUfsPrmLockNone && PrmLockCount==1 && PrmUnlockCount==1 && !PrmCallCount);
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && mClientState==MtkUfsPrmClientReady &&
         PrmGetCount==1 && PrmLockCount==2 && PrmQueryHandlerCount==1 && PrmCallCount==1 &&
         PrmUnlockCount==2 && PrmModuleLockDepth==0);
@@ -828,15 +830,15 @@ static VOID TestPrmNotRun(VOID) {
         Request.Operation==MtkUfsPowerQuery && !Request.Generation);
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && PrmCallCount==1 &&
         Request.Result==MtkUfsPowerSuccess && PrmModuleLockDepth==0);
-  /* An unlock not run after a failed query: lock kept and reused by next call, not quarantined. */
+  /* An unlock not run after a failed query is released before fresh acquire. */
   ResetModel(); PrmQueryRequest(&Request);
   PrmQueryFailure=STATUS_TIMEOUT; PrmRefuseUnlock=1;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_UNSUCCESSFUL && mClientState==MtkUfsPrmClientReady &&
-        PrmModuleLockDepth==1 && mLockKept && !PrmUnlockCount);
+        PrmModuleLockDepth==1 && mLockState==MtkUfsPrmLockOwned && !PrmUnlockCount);
   PrmQueryFailure=STATUS_SUCCESS;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && mClientState==MtkUfsPrmClientReady &&
-        PrmLockCount==1 && PrmQueryHandlerCount==2 && PrmUnlockCount==1 &&
-        PrmModuleLockDepth==0 && !mLockKept);
+        PrmLockCount==2 && PrmQueryHandlerCount==2 && PrmUnlockCount==2 &&
+        PrmModuleLockDepth==0 && mLockState==MtkUfsPrmLockNone);
 
   /* Contention (STATUS_PRM_CONCURRENT_OPERATION): 1 ms pauses, then on and unlocked. */
   ResetModel(); PrmQueryRequest(&Request); Delays=0; Before=FakeTime;
@@ -844,7 +846,7 @@ static VOID TestPrmNotRun(VOID) {
   PrmRefuseLock=PrmRefuseQuery=PrmRefuseInvoke=PrmRefuseUnlock=2;
   CHECK(MtkUfsPrmInvoke(&Request)==STATUS_SUCCESS && Request.Result==MtkUfsPowerSuccess &&
         Request.State==PrmState && mClientState==MtkUfsPrmClientReady && PrmCallCount==1 &&
-        PrmModuleLockDepth==0 && !mLockKept);
+        PrmModuleLockDepth==0 && mLockState==MtkUfsPrmLockNone);
   CHECK(Delays==8 && LastDelay==-MTK_UFS_PRM_CONTENDED_PAUSE_100NS &&
         FakeTime-Before==8*MTK_UFS_PRM_CONTENDED_PAUSE_100NS);
   /* Contention (STATUS_PRM_MODULE_ALREADY_LOCKED from sibling driver): 1 ms pauses, then succeeds. */
@@ -1107,6 +1109,71 @@ static VOID TestRemoveDrainsLower(VOID) {
         Wake.IoStatus.Status==STATUS_CANCELLED && RemoveAcquires==RemoveReleases);
 }
 
+static VOID TestRetainedUnlockCleanup(VOID) {
+  MTK_UFS_POWER_REQUEST Req;
+  IRP Remove; IO_STACK_LOCATION Stack;
+  ULONG Before;
+
+  /* Known refusal after a completed operation: report its result, then
+   * fail a new entry without reusing the retained lock. */
+  ResetModel(); PrmQueryRequest(&Req); PrmRefuseUnlock=2;
+  CHECK(MtkUfsPrmInvoke(&Req)==STATUS_SUCCESS && Req.Result==MtkUfsPowerSuccess &&
+        mLockState==MtkUfsPrmLockOwned && PrmModuleLockDepth==1 && PrmCallCount==1);
+  PrmQueryRequest(&Req);
+  CHECK(MtkUfsPrmInvoke(&Req)==STATUS_DEVICE_NOT_READY &&
+        PrmLockCount==1 && PrmCallCount==1 && PrmModuleLockDepth==1);
+  CHECK(MtkUfsPrmInvoke(&Req)==STATUS_SUCCESS &&
+        PrmLockCount==2 && PrmCallCount==2 && PrmUnlockCount==2 && PrmModuleLockDepth==0);
+
+  /* Failed operation quarantines the client; a known retained lock still
+   * gets cleaned, not reused, even though no new invocation is allowed. */
+  ResetModel(); PrmQueryRequest(&Req);
+  PrmInvokeFailure=STATUS_TIMEOUT; PrmRefuseUnlock=1;
+  CHECK(MtkUfsPrmInvoke(&Req)==STATUS_UNSUCCESSFUL &&
+        mClientState==MtkUfsPrmClientQuarantined && mLockState==MtkUfsPrmLockOwned);
+  CHECK(MtkUfsPrmInvoke(&Req)==STATUS_DEVICE_NOT_READY &&
+        mLockState==MtkUfsPrmLockNone && !PrmModuleLockDepth &&
+        PrmLockCount==1 && PrmCallCount==1 && PrmUnlockCount==1);
+
+  /* REMOVE drains the per-device worker first, then releases only the known
+   * retained shared lock; an ordinary unload must not unlock again. */
+  ResetModel(); AddFilter(); PrmQueryRequest(&Req); PrmRefuseUnlock=1;
+  CHECK(MtkUfsPrmInvoke(&Req)==STATUS_SUCCESS && PrmModuleLockDepth==1);
+  InitIrp(&Remove,&Stack,IRP_MJ_PNP,IRP_MN_REMOVE_DEVICE);
+  CHECK(MtkUfsPowerDispatch(&FilterDevice,&Remove)==STATUS_SUCCESS &&
+        Detached && Deleted && !PrmModuleLockDepth && PrmCallCount==1 && PrmUnlockCount==1);
+  MtkUfsPowerUnload(&DriverObject);
+  CHECK(PrmUnlockCount==1);
+
+  /* Unload also drains when prior cleanup could not run. Busy cleanup is
+   * finite and must not advance the handler while a lock is retained. */
+  ResetModel(); PrmQueryRequest(&Req); PrmRefuseUnlock=1;
+  CHECK(MtkUfsPrmInvoke(&Req)==STATUS_SUCCESS && PrmModuleLockDepth==1);
+  PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION; PrmRefuseUnlock=MAXULONG;
+  Before=Delays;
+  MtkUfsPrmCleanup();
+  CHECK(Delays-Before==50 && PrmModuleLockDepth==1 && PrmCallCount==1 && !PrmUnlockCount);
+  PrmRefuseUnlock=0;
+  MtkUfsPowerUnload(&DriverObject);
+  CHECK(!PrmModuleLockDepth && PrmUnlockCount==1 && PrmCallCount==1);
+
+  /* The unlock may have run even though its status was set to failure.
+   * Original firmware reply survives; never unlock a later sibling owner. */
+  ResetModel(); AddFilter(); PrmQueryRequest(&Req);
+  PrmUnlockDropped=TRUE; PrmUnlockFailure=STATUS_TIMEOUT;
+  CHECK(MtkUfsPrmInvoke(&Req)==STATUS_SUCCESS && Req.Result==MtkUfsPowerSuccess &&
+        mClientState==MtkUfsPrmClientQuarantined && mLockState==MtkUfsPrmLockUnknown &&
+        !PrmModuleLockDepth && PrmUnlockCount==1);
+  PrmModuleLockDepth=1; /* sibling acquired after our ambiguous unlock */
+  PrmUnlockFailure=STATUS_SUCCESS;
+  CHECK(MtkUfsPrmInvoke(&Req)==STATUS_DEVICE_NOT_READY && PrmModuleLockDepth==1);
+  InitIrp(&Remove,&Stack,IRP_MJ_PNP,IRP_MN_REMOVE_DEVICE);
+  CHECK(MtkUfsPowerDispatch(&FilterDevice,&Remove)==STATUS_SUCCESS);
+  MtkUfsPowerUnload(&DriverObject);
+  CHECK(PrmModuleLockDepth==1 && PrmUnlockCount==1 && PrmCallCount==1);
+  ResetModel();
+}
+
 static VOID TestRemoveQueuedPower(VOID) {
   IRP Power,Remove;
   IO_STACK_LOCATION PowerStack,RemoveStack;
@@ -1200,6 +1267,7 @@ ULONG TestMain(VOID) {
   TestOfflinePowerDiagnostics();
   TestRemoveDrainsLower();
   TestRemoveQueuedPower();
+  TestRetainedUnlockCleanup();
   TestMiniportDeadline();
   TestRemoveDuringWait();
   ResetModel(); TestPrmClient();
@@ -1675,7 +1743,10 @@ static NTSTATUS TestPrmLock(LPGUID Guid) {
 static NTSTATUS TestPrmUnlock(LPGUID Guid) {
   if(PrmRefuse(&PrmRefuseUnlock)) return PrmRefuseStatus;
   UNREFERENCED_PARAMETER(Guid); TRACE_PUSH(4); PrmUnlockCount++;
-  if(PrmUnlockFailure!=STATUS_SUCCESS) return PrmUnlockFailure;
+  if(PrmUnlockFailure!=STATUS_SUCCESS) {
+    if(PrmUnlockDropped) PrmModuleLockDepth=0;
+    return PrmUnlockFailure;
+  }
   if(PrmModuleLockDepth!=1) return STATUS_INVALID_DEVICE_STATE;
   PrmModuleLockDepth=0; return STATUS_SUCCESS;
 }

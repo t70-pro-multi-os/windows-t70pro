@@ -951,6 +951,7 @@ static NTSTATUS MtkUfsPowerDispatch(PDEVICE_OBJECT DeviceObject,PIRP Irp) {
     IoSkipCurrentIrpStackLocation(Irp);
     Status=IoCallDriver(Device->Lower,Irp);
     IoReleaseRemoveLockAndWait(&Device->RemoveLock,Irp);
+    MtkUfsPrmCleanup();
     IoDetachDevice(Device->Lower);
     if(Device->PowerWorkItem) {
       IoFreeWorkItem(Device->PowerWorkItem);
@@ -1056,6 +1057,7 @@ Fail:
 static void MtkUfsPowerUnload(PDRIVER_OBJECT DriverObject) {
     T70_TRACE_ENTRY();
   UNREFERENCED_PARAMETER(DriverObject);
+  MtkUfsPrmCleanup();
     T70_TRACE_DONE();
 }
 
