@@ -19,6 +19,7 @@ static const GUID PmicHandler = MTK_PMIC_PRM_HANDLER_GUID;
 typedef struct {
     ULONGLONG Start;
     ULONG Calls;
+    BOOLEAN YieldOnBusy;
 } CONN_PMIC_POLL;
 
 static ULONGLONG PmicNow(VOID)
@@ -75,6 +76,7 @@ static NTSTATUS PmicCall(MTK_CONN_PMIC *Pmic, CONN_PMIC_POLL *Poll,
             return Status;
         }
         if (Status == STATUS_PRM_CONCURRENT_OPERATION) {
+            if (Poll->YieldOnBusy) return STATUS_DEVICE_BUSY;
             KeStallExecutionProcessor(CONN_PMIC_POLL_US);
             continue;
         }
@@ -95,6 +97,7 @@ static NTSTATUS PmicCall(MTK_CONN_PMIC *Pmic, CONN_PMIC_POLL *Poll,
             Reply->Address != Address || Reply->Value != Value) {
             return STATUS_DEVICE_DATA_ERROR;
         }
+        if (Poll->YieldOnBusy) return STATUS_DEVICE_BUSY;
         KeStallExecutionProcessor(CONN_PMIC_POLL_US);
     }
     return STATUS_DEVICE_BUSY;
@@ -123,10 +126,10 @@ static BOOLEAN BeginRejected(const MTK_PMIC_BROKER_REQUEST *Reply)
 }
 
 static NTSTATUS PmicJob(MTK_CONN_PMIC *Pmic, USHORT Operation, ULONG Address,
-                       ULONG Value, PULONG ReadValue)
+                       ULONG Value, PULONG ReadValue, BOOLEAN DeferredAdmission)
 {
     BOOLEAN Acquire = Operation == MtkPmicBrokerAcquireConnRails;
-    CONN_PMIC_POLL Poll = {PmicNow(), 0};
+    CONN_PMIC_POLL Poll = {PmicNow(), 0, DeferredAdmission};
     MTK_PMIC_BROKER_REQUEST Reply;
     NTSTATUS Status = PmicCall(Pmic, &Poll, Operation, Pmic->Lease, Address, Value, &Reply);
     if (Status == STATUS_DEVICE_BUSY || Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
@@ -146,6 +149,8 @@ static NTSTATUS PmicJob(MTK_CONN_PMIC *Pmic, USHORT Operation, ULONG Address,
         Status = STATUS_DEVICE_DATA_ERROR;
         goto Uncertain;
     }
+    /* A job was accepted. Never yield its PRM pin before Step/Ack finishes. */
+    Poll.YieldOnBusy = FALSE;
     while (Reply.State == MtkPmicBrokerStatePending) {
         KeStallExecutionProcessor(CONN_PMIC_POLL_US);
         Status = PmicCall(Pmic, &Poll, MtkPmicBrokerStep, Job, 0, 0, &Reply);
@@ -259,7 +264,7 @@ static NTSTATUS PmicScopedJob(MTK_CONN_PMIC *Pmic, USHORT Op, ULONG Address,
        and its snapshots, while BAT0 and UFS can acquire the OS pin
        between complete jobs. A module replacement without that lease
        returns stale/wrong-state; never silently reacquire or replay. */
-    return PmicEndWindow(Pmic, PmicJob(Pmic, Op, Address, Value, ReadValue));
+    return PmicEndWindow(Pmic, PmicJob(Pmic, Op, Address, Value, ReadValue, FALSE));
 }
 
 NTSTATUS MtkConnPmicProbeReady(VOID)
@@ -313,11 +318,11 @@ static NTSTATUS PmicAcquire(MTK_CONN_PMIC *Pmic, BOOLEAN WaitForLock)
     ULONGLONG Since = MAXULONGLONG;
     do {
         Status = Interface.QueryHandler(&Guid, &Present);
-    } while (PmicContended(Status, &Since));
+    } while (WaitForLock && PmicContended(Status, &Since));
     Status = PmicSessionStatus(Status);
     if (Status == STATUS_SUCCESS && Present == TRUE) {
         Pmic->LastAcquireStep = MtkConnPmicStepQueryBroker;
-        CONN_PMIC_POLL Poll = {PmicNow(), 0};
+        CONN_PMIC_POLL Poll = {PmicNow(), 0, !WaitForLock};
         MTK_PMIC_BROKER_REQUEST Reply;
         Status = PmicCall(Pmic, &Poll, MtkPmicBrokerQuery, 0, 0, 0, &Reply);
         if (Status == STATUS_SUCCESS) {
@@ -330,7 +335,7 @@ static NTSTATUS PmicAcquire(MTK_CONN_PMIC *Pmic, BOOLEAN WaitForLock)
                 Status = STATUS_DEVICE_DATA_ERROR;
             } else {
                 Pmic->LastAcquireStep = MtkConnPmicStepAcquireRails;
-                Status = PmicJob(Pmic, MtkPmicBrokerAcquireConnRails, 0, 0, NULL);
+                Status = PmicJob(Pmic, MtkPmicBrokerAcquireConnRails, 0, 0, NULL, !WaitForLock);
             }
         }
     } else if (NT_SUCCESS(Status)) {
@@ -353,7 +358,9 @@ NTSTATUS MtkConnPmicAcquire(MTK_CONN_PMIC *Pmic)
 NTSTATUS MtkConnPmicTryAcquire(MTK_CONN_PMIC *Pmic)
 {
     /* The start timer waits without holding the CONN owner lock. Only the
-       initial OS lock is polled once; an accepted broker job still drains. */
+       admission calls do not poll while holding the shared module pin.
+       A proven nonexecution is returned to the timer after unlock; an
+       accepted broker job still drains before handing the pin back. */
     return PmicAcquire(Pmic, FALSE);
 }
 
@@ -369,7 +376,7 @@ NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic)
 
     NTSTATUS Status = PmicLock(Pmic, TRUE, NULL);
     if (Status != STATUS_SUCCESS) return Status;
-    CONN_PMIC_POLL Poll = {PmicNow(), 0};
+    CONN_PMIC_POLL Poll = {PmicNow(), 0, FALSE};
     MTK_PMIC_BROKER_REQUEST Reply;
     Status = PmicCall(Pmic, &Poll, MtkPmicBrokerReleaseConnRails, Pmic->Lease, 0, 0, &Reply);
     if (Status == STATUS_SUCCESS) {

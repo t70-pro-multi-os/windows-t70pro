@@ -29,6 +29,7 @@ static unsigned Registers[0x8000], Pins[0x400 / 4];
 static unsigned Channel, Data, Response, Writes, Reads, Invocations, Locks, Unlocks;
 static unsigned BusyCalls, IgnoreWrite, LoseOperation, FailUnlock, OwnedSteps, ForeignOnBegin;
 static BOOLEAN Legacy, LoseWrite;
+static unsigned BusyAdmission;
 static ULONGLONG Time;
 /* PRM answers that did not run, RefuseStatus (the PRM interface closed, or
  * another caller in the module), before a call reaches the model (~0U:
@@ -151,6 +152,9 @@ static NTSTATUS ModelInvoke(LPGUID Guid, PVOID Buffer, ULONG Reserved, PULONG64 
     *EfiStatus = 0;
     if (Legacy) {
         Request->Result = MtkPmicBrokerResultInvalid;
+    } else if (BusyAdmission && Request->Operation == MtkPmicBrokerAcquireConnRails) {
+        --BusyAdmission;
+        Request->Result = MtkPmicBrokerResultBusy;
     } else if (BusyCalls && Request->Operation == MtkPmicBrokerBeginConnWrite) {
         --BusyCalls;
         Request->Result = MtkPmicBrokerResultBusy;
@@ -276,7 +280,7 @@ static VOID Reset(VOID)
     RtlZeroMemory(Registers, sizeof(Registers));
     RtlZeroMemory(Pins, sizeof(Pins));
     Channel = Data = Response = Writes = Reads = Invocations = Locks = Unlocks = 0;
-    BusyCalls = IgnoreWrite = LoseOperation = FailUnlock = OwnedSteps = ForeignOnBegin = 0;
+    BusyCalls = IgnoreWrite = LoseOperation = FailUnlock = OwnedSteps = ForeignOnBegin = BusyAdmission = 0;
     Legacy = LoseWrite = FALSE;
     Time = 0;
     RefuseGet = RefuseLock = RefuseQuery = RefuseUnlock = RefuseInvoke = Refusals = Pauses = 0;
@@ -495,6 +499,31 @@ static void TestDeferredAdmission(VOID)
           Pmic.LastAcquireLockRaw == STATUS_SUCCESS && Pmic.Lease &&
           Locks == Unlocks && !Pauses && !Reads && !Writes);
     CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && Locks == Unlocks);
+    /* A blocked admission must give an independent owner a chance to
+       advance while no CONN lease, WACS operation or PRM pin is held. */
+    static const MTK_CONN_PMIC_STEP Stages[] = {
+        MtkConnPmicStepQueryHandler, MtkConnPmicStepQueryBroker,
+        MtkConnPmicStepAcquireRails
+    };
+    for (unsigned Case = 0; Case < sizeof(Stages) / sizeof(Stages[0]); ++Case) {
+        Reset();
+        RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
+        if (Case == 0) RefuseQuery = 1;
+        if (Case == 1) { RefuseOperation = MtkPmicBrokerQuery; RefuseInvoke = 1; }
+        if (Case == 2) BusyAdmission = 1;
+        ULONGLONG Start = Time;
+        CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_DEVICE_BUSY &&
+              Pmic.LastAcquireStep == Stages[Case] &&
+              Pmic.LastAcquireFailure == STATUS_DEVICE_BUSY &&
+              Pmic.LastAcquireUnlock == STATUS_SUCCESS &&
+              !Pmic.ModuleLocked && !Pmic.Uncertain && !Pmic.Lease &&
+              Locks == 1 && Unlocks == 1 && !Pauses && !Reads && !Writes);
+        CHECK(Time - Start < CONN_PMIC_JOB_100NS);
+        CHECK(MtkConnPmicTryAcquire(&Pmic) == STATUS_SUCCESS &&
+              Pmic.Lease && Locks == Unlocks && !Pauses);
+        CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS &&
+              !Pmic.Lease && Locks == Unlocks);
+    }
 }
 
 static void TestAcquireDiagnostics(VOID)
