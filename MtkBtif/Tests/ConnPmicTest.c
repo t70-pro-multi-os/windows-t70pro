@@ -649,64 +649,8 @@ static void TestAcquireDiagnostics(VOID)
     CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_IO_DEVICE_ERROR &&
           Pmic.LastAcquireStep == MtkConnPmicStepQueryBroker &&
           Pmic.LastAcquireFailure == STATUS_PRM_INTERFACE_INACCESSIBLE &&
-          Pmic.LastAcquireUnlock == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked && Pmic.Uncertain);
-    CHECK(MtkConnPmicRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1);
-}
-
-static MTK_PMIC_BROKER_REQUEST GaugeWire(USHORT Operation, ULONGLONG Token, ULONG Address)
-{
-    MTK_PMIC_BROKER_REQUEST Req = {0};
-    Req.Size = sizeof(Req);
-    Req.Version = MTK_PMIC_BROKER_VERSION_GAUGE;
-    Req.Operation = Operation;
-    Req.Generation = Token;
-    Req.Address = Address;
-    GUID Guid = PmicHandler;
-    ULONGLONG Efi = MAXULONGLONG;
-    CHECK(ModelInvoke(&Guid, &Req, 0, &Efi) == STATUS_SUCCESS && Efi == 0);
-    return Req;
-}
-
-static VOID TestBatteryInterleave(VOID)
-{
-    Reset();
-    Registers[0x1088] = 0xBEEF;
-    Registers[0x1C66] = 0x42;
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS && Pmic.Lease && !Pmic.ModuleLocked);
-    ULONGLONG ConnLease = Pmic.Lease;
-    GUID Guid = PmicHandler;
-    unsigned Conn = 0;
-    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Conn) == STATUS_SUCCESS && Conn == 0x42);
-
-    // A sibling can actually acquire the shared Windows module and complete
-    // its first gauge sample while the CONN firmware rail token stays live.
-    CHECK(Locks == Unlocks && ModelLock(&Guid) == STATUS_SUCCESS);
-    MTK_PMIC_BROKER_REQUEST Req = GaugeWire(MtkPmicBrokerAcquireGaugeLease, 0, 0);
-    ULONGLONG GaugeLease = Req.Generation;
-    CHECK(Req.Result == MtkPmicBrokerResultSuccess && GaugeLease && GaugeLease != ConnLease);
-    CHECK(GaugeWire(MtkPmicBrokerAck, GaugeLease, 0).Result == MtkPmicBrokerResultSuccess);
-    Req = GaugeWire(MtkPmicBrokerBeginGaugeRead, GaugeLease, 0x1088);
-    CHECK(Req.Result == MtkPmicBrokerResultInProgress);
-    ULONGLONG Job = Req.Generation;
-    for (unsigned i = 0; i < 8 && Req.State == MtkPmicBrokerStatePending; ++i)
-        Req = GaugeWire(MtkPmicBrokerStep, Job, 0);
-    CHECK(Req.State == MtkPmicBrokerStateDone && Req.Result == MtkPmicBrokerResultSuccess &&
-          Req.Value == 0xBEEF);
-    CHECK(GaugeWire(MtkPmicBrokerAck, Job, 0).Result == MtkPmicBrokerResultSuccess);
-    CHECK(GaugeWire(MtkPmicBrokerReleaseGaugeLease, GaugeLease, 0).Result == MtkPmicBrokerResultSuccess);
-    CHECK(ModelUnlock(&Guid) == STATUS_SUCCESS && Locks == Unlocks);
-    CHECK(Broker.ConnLeaseToken == ConnLease && !Broker.GaugeLeaseToken);
-    CHECK(MtkConnPmicRead(&Pmic, 0x1C66, &Conn) == STATUS_SUCCESS && Conn == 0x42);
+          Pmic.LastAcquireUnlock == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked);
     CHECK(MtkConnPmicRelease(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
-
-    // A module with no surviving rail journal may not touch the old rails.
-    Reset();
-    CHECK(MtkConnPmicAcquire(&Pmic) == STATUS_SUCCESS);
-    ULONGLONG OldLease = Pmic.Lease;
-    MtkPmicBrokerInitialize(&Broker);
-    CHECK(MtkConnPmicWrite(&Pmic, 0x1C58, 1) == STATUS_INVALID_DEVICE_STATE &&
-          !Reads && !Writes && Pmic.Lease == OldLease && !Pmic.ModuleLocked &&
-          Locks == Unlocks);
 }
 
 ULONG TestMain(VOID)

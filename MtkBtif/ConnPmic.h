@@ -39,8 +39,6 @@ NTSTATUS MtkConnPmicTryAcquire(MTK_CONN_PMIC *Pmic);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicProbeReady(VOID);
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS MtkConnPmicProbeReady(VOID);
-_IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkConnPmicRelease(MTK_CONN_PMIC *Pmic);
 /* One non-waiting release of a known OS pin; no firmware calls or lease changes. */
 _IRQL_requires_(PASSIVE_LEVEL)
