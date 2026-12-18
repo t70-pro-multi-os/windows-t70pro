@@ -146,17 +146,18 @@ SdOpen(MTK_SD_POWER *Power)
     BOOLEAN Found = FALSE;
     SD_PRM_CONTENTION Contention = {0};
     NTSTATUS Status;
-    /* A lock whose unlock did not run is still this context's: use it. */
-    if (!Power->ModuleLocked) {
-        do {
-            Status = Power->Interface.LockModule(&Guid);
-        } while (SdPrmContended(&Contention, Status));
-        Status = SdPrmStatus(Status);
-        if (Status != STATUS_SUCCESS) {
-            return Status;
-        }
-        Power->ModuleLocked = TRUE;
+    /* Do not start a fresh job on top of an incomplete previous close. */
+    if (Power->ModuleLocked) {
+        return STATUS_DEVICE_BUSY;
     }
+    do {
+        Status = Power->Interface.LockModule(&Guid);
+    } while (SdPrmContended(&Contention, Status));
+    Status = SdPrmStatus(Status);
+    if (Status != STATUS_SUCCESS) {
+        return Status;
+    }
+    Power->ModuleLocked = TRUE;
     Contention.Started = FALSE;
     do {
         Status = Power->Interface.QueryHandler(&Guid, &Found);
@@ -183,17 +184,37 @@ SdOpen(MTK_SD_POWER *Power)
     return STATUS_SUCCESS;
 }
 
-/* An unlock that did not run leaves the module locked and the slot usable:
-   the next call uses the lock, or closes it again. */
+/* A documented refusal means the unlock did not run and we still own the
+ * OS pin; only then may we retry. Any other failure is ambiguous. */
 static NTSTATUS
 SdClose(MTK_SD_POWER *Power)
 {
     GUID Guid = SdPowerHandler;
     SD_PRM_CONTENTION Contention = {0};
     NTSTATUS Status;
-    do {
+    ULONG Attempts = 0;
+    BOOLEAN RetriedOffline = FALSE;
+    if (!Power->ModuleLocked) {
+        return STATUS_SUCCESS;
+    }
+    if (Power->UnlockUncertain) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    for (;;) {
         Status = Power->Interface.UnlockModule(&Guid);
-    } while (SdPrmContended(&Contention, Status));
+        Power->UnlockRawStatus = Status;
+        if (++Attempts >= 52U) {
+            break;
+        }
+        if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE && !RetriedOffline) {
+            /* No waiting for the PRM interface during boot admission. */
+            RetriedOffline = TRUE;
+            continue;
+        }
+        if (!SdPrmContended(&Contention, Status)) {
+            break;
+        }
+    }
     if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
         return STATUS_DEVICE_NOT_READY;
     }
@@ -204,6 +225,7 @@ SdClose(MTK_SD_POWER *Power)
     if (Status == STATUS_SUCCESS) {
         Power->ModuleLocked = FALSE;
     } else {
+        Power->UnlockUncertain = TRUE;
         Power->Faulted = TRUE;
     }
     return Status;
@@ -397,11 +419,16 @@ MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable)
     if (InterlockedCompareExchange(&Power->Busy, 1, 0)) {
         return STATUS_DEVICE_BUSY;
     }
-    BOOLEAN WasFaulted = Power->Faulted;
     NTSTATUS Status = STATUS_SUCCESS;
     Power->Event = MtkSdPowerNoChange;
     Power->Cause = STATUS_SUCCESS;
-    if (WasFaulted) {
+    if (Power->ModuleLocked) {
+        Status = SdClose(Power);
+        if (Status != STATUS_SUCCESS) {
+            goto Exit;
+        }
+    }
+    if (Power->Faulted) {
         Status = STATUS_DEVICE_NOT_READY;
     } else if (Power->Lease) {
         if (!Enable) {
@@ -417,21 +444,37 @@ MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable)
     } else if (Enable || Power->Firmware != MtkSdFirmwareNone) {
         Status = SdNoLease(Power, Enable);
     }
-    /* Always release the shared PRM module lock after each power call (unless
-     * already faulted before entry) so sibling drivers in MtkUfsPrm.dll
-     * (MtkBattery, MtkUfsPower) are never starved by an active SD lease. */
-    if (!WasFaulted && Power->ModuleLocked) {
+    /* Preserve an operation's failure; never mask a failed close as success.
+     * A known-retained pin is drained before retrying or during slot cleanup.
+     * Never replay accepted/uncertain power work to get another unlock. */
+    if (Power->ModuleLocked) {
         NTSTATUS CloseStatus = SdClose(Power);
-        if (Status == STATUS_SUCCESS && CloseStatus != STATUS_SUCCESS && Power->Faulted) {
+        if (Status == STATUS_SUCCESS && CloseStatus != STATUS_SUCCESS) {
             Status = CloseStatus;
         }
     }
     if (Status == STATUS_SUCCESS && Enable && !Power->Settled) {
         Status = SdWaitSettled(Power);
     }
+Exit:
     if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
         Status = STATUS_DEVICE_NOT_READY;
     }
+    InterlockedExchange(&Power->Busy, 0);
+    return Status;
+}
+
+NTSTATUS
+MtkSdPowerDrain(MTK_SD_POWER *Power)
+{
+    if (!Power || KeGetCurrentIrql() > APC_LEVEL ||
+        Power->Interface.Version != PRM_INTERFACE_V1) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterlockedCompareExchange(&Power->Busy, 1, 0)) {
+        return STATUS_DEVICE_BUSY;
+    }
+    NTSTATUS Status = SdClose(Power);
     InterlockedExchange(&Power->Busy, 0);
     return Status;
 }

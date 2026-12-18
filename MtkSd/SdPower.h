@@ -29,10 +29,12 @@ typedef struct {
     ULONGLONG Lease;
     volatile LONG Busy;
     BOOLEAN ModuleLocked;
+    BOOLEAN UnlockUncertain;   /* Cannot prove who owns the OS pin; do not retry. */
     BOOLEAN Settled;
     BOOLEAN Faulted;
     MTK_SD_FIRMWARE_POWER Firmware;
     MTK_SD_POWER_EVENT Event;
+    NTSTATUS UnlockRawStatus;
     NTSTATUS Cause;                 /* the PRM status behind an Adopted or OffDeferred event */
 } MTK_SD_POWER;
 
@@ -47,5 +49,10 @@ NTSTATUS MtkSdPowerInitialize(MTK_SD_POWER *Power);
  */
 _IRQL_requires_max_(APC_LEVEL)
 NTSTATUS MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable);
+
+/* Teardown only releases a known OS module pin; it never replays PRM work,
+ * changes rails, or speculatively unlocks after an ambiguous failure. */
+_IRQL_requires_max_(APC_LEVEL)
+NTSTATUS MtkSdPowerDrain(MTK_SD_POWER *Power);
 
 #endif

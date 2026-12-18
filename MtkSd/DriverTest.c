@@ -124,6 +124,7 @@ static BOOLEAN Card, UnknownCardState, PendingIo, BadOutput, StopStuck, BadAddre
 static BOOLEAN Hclk, Source, Timer, Queued, Locked, ControlHeld;
 static BOOLEAN MmioUnavailable, DropPatchWrite, SaveDuringReset;
 static BOOLEAN DropBusWidthWrite;
+static ULONG RailDrains;
 static ULONG MethodFault, RailCalls, References, Allocations, Frees, AdapterPuts, Commands, Starts, Stops, Completions;
 static ULONG Writes[4], PadWrites, Waits, MmioWrites, Failure;
 static ULONG Registers[MSDC1_REGISTER_BYTES / sizeof(ULONG)];
@@ -661,6 +662,16 @@ MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable)
     }
     ++RailCalls;
     Power->Settled = Enable;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+MtkSdPowerDrain(MTK_SD_POWER *Power)
+{
+    CHECK(Power == &Slot->Power && Power->ModuleLocked && Irql <= APC_LEVEL &&
+          !Locked && ControlHeld && !Slot->CrashdumpMode);
+    ++RailDrains;
+    Power->ModuleLocked = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -2212,10 +2223,16 @@ TimeoutAndRemoval(void)
 
     BeginRead(512, 1, FALSE);
     Before = Completions;
+    ULONG DrainsBefore = RailDrains, RailsBefore = RailCalls;
+    Slot->Power.ModuleLocked = TRUE;
     Api.Cleanup(&Miniport);
+    CHECK(RailDrains == DrainsBefore + 1 && RailCalls == RailsBefore && !Slot->Power.ModuleLocked);
     CHECK(Slot->ActiveRequest == NULL && Completions == Before);
     CHECK(!Slot->Power.Settled && !Hclk && !Source && Frees == 2 && AdapterPuts == 3 && References == 0);
+    ULONG DrainsBefore = RailDrains, RailsBefore = RailCalls;
+    Slot->Power.ModuleLocked = TRUE;
     Api.Cleanup(&Miniport);
+    CHECK(RailDrains == DrainsBefore + 1 && RailCalls == RailsBefore && !Slot->Power.ModuleLocked);
     CHECK(Frees == 2 && AdapterPuts == 3 && References == 0 && Completions == Before);
 
     CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_SUCCESS);
@@ -2225,7 +2242,10 @@ TimeoutAndRemoval(void)
     StopStuck = TRUE;
     Transition(Api.SaveContext);
     CHECK(Queued && !Timer && Completions == Before);
+    ULONG DrainsBefore = RailDrains, RailsBefore = RailCalls;
+    Slot->Power.ModuleLocked = TRUE;
     Api.Cleanup(&Miniport);
+    CHECK(RailDrains == DrainsBefore + 1 && RailCalls == RailsBefore && !Slot->Power.ModuleLocked);
     CHECK(Slot->ActiveRequest == NULL && Completions == Before);
     CHECK(Slot->Power.Settled && Hclk && Source && References == 0);
     CHECK(Frees == 2 && AdapterPuts == 3 && ReadBuffer[1] == 0xCC && !Timer && !Queued);

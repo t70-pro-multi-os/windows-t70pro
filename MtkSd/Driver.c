@@ -1910,6 +1910,16 @@ NotePower(MTK_SD_SLOT *Slot, BOOLEAN On)
     }
 }
 
+/* Separate raw Windows PRM unlock status from a firmware Busy/adoption note. */
+static VOID
+NotePowerClose(MTK_SD_SLOT *Slot)
+{
+    if (Slot->Power.ModuleLocked) {
+        SdNote(Slot, Slot->Power.UnlockRawStatus,
+               0x53504C00U | (Slot->Power.UnlockUncertain ? 2U : 1U));
+    }
+}
+
 /* In dump mode the rails stay as the live driver left them, on (the PMIC
  * broker's baseline for the card it booted from), so power is only the card
  * clock and a card stays in its state for CMD0 to reset. */
@@ -1924,6 +1934,7 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
         }
         Status = Slot->CrashdumpMode ? STATUS_SUCCESS : MtkSdPowerSet(&Slot->Power, TRUE);
         NotePower(Slot, TRUE);
+        if (!Slot->CrashdumpMode) NotePowerClose(Slot);
         if (Status != STATUS_SUCCESS) {
             return Status;
         }
@@ -1942,6 +1953,7 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
     }
     Status = MtkSdPowerSet(&Slot->Power, FALSE);
     NotePower(Slot, FALSE);
+    NotePowerClose(Slot);
     if (Status == STATUS_SUCCESS) {
         Slot->HostReady = FALSE;
     }
@@ -2417,6 +2429,12 @@ Cleanup(PSD_MINIPORT Miniport)
     if (Idle && SetCardPower(Slot, FALSE) == STATUS_SUCCESS && Slot->HostClockOpen &&
         AcpiResult(Slot, "SCOP", true, 3, 1)) {
         Slot->HostClockOpen = FALSE;
+    }
+    /* The OS module pin is separate from the rails. It must be closed even
+     * when stopping DMA or the SD clock prevented the rail-off request. */
+    if (!Slot->CrashdumpMode && Slot->Power.ModuleLocked) {
+        (void)MtkSdPowerDrain(&Slot->Power);
+        NotePowerClose(Slot);
     }
     KeReleaseMutex(&Slot->Control, FALSE);
     if (Slot->PollTimer != NULL) {

@@ -407,8 +407,10 @@ TestUncertainOutcomes(VOID)
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && !Locked && LockCount == 1 && UnlockCount == 1);
     FailUnlock = TRUE;
     CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_UNSUCCESSFUL);
-    CHECK(Power.Faulted && Locked && !Power.Lease && !Broker.SdPowerToken && !Power.Settled);
+    CHECK(Power.Faulted && Power.UnlockUncertain && Locked && !Power.Lease &&
+          !Broker.SdPowerToken && !Power.Settled && Power.UnlockRawStatus == STATUS_TIMEOUT);
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_NOT_READY && LockCount == 2 && UnlockCount == 2);
+    CHECK(MtkSdPowerDrain(&Power) == STATUS_DEVICE_NOT_READY && Locked && UnlockCount == 2);
 }
 
 /* Firmware rails at the handoff: UEFI MsdcDxe leaves VMCH and VMC on at
@@ -498,20 +500,45 @@ TestPrmNotRun(VOID)
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Event == MtkSdPowerAdopted &&
           !(Rails[3] & 1) && !(Rails[4] & 1) && !Writes);
 
-    /* An unlock that did not run: no fault; the next call uses the lock. */
+    /* A one-off inaccessible unlock receives one immediate close-only retry. */
     Reset();
     RefuseUnlock = 1;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Locked && Power.ModuleLocked &&
-          !Power.Faulted && LockCount == 1 && UnlockCount == 1);
-    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Locked && !Power.ModuleLocked &&
-          !Power.Faulted && Power.Event == MtkSdPowerReleased && LockCount == 1 && UnlockCount == 2);
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Locked && LockCount == 2 &&
-          UnlockCount == 3 && Power.Event == MtkSdPowerLeased);
-    RefuseUnlock = 1;
-    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && Locked && Power.ModuleLocked &&
-          LockCount == 3 && UnlockCount == 4);
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Locked && !Power.ModuleLocked &&
-          LockCount == 3 && UnlockCount == 5);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Locked &&
+          !Power.ModuleLocked && !Power.Faulted && LockCount == 1 && UnlockCount == 2 &&
+          Power.Settled && Power.UnlockRawStatus == STATUS_SUCCESS);
+
+    /* Both attempts refused: never report success with the global pin held.
+     * A close-only teardown releases it without any extra firmware request. */
+    Reset();
+    RefuseUnlock = MAXULONG;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_NOT_READY && Power.Lease && Locked &&
+          Power.ModuleLocked && !Power.Faulted && !Power.Settled && UnlockCount == 2 &&
+          Power.UnlockRawStatus == STATUS_PRM_INTERFACE_INACCESSIBLE);
+    ULONG Accepted = Invocations, RailWrites = Writes;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_DEVICE_NOT_READY && Power.Lease &&
+          Invocations == Accepted && Writes == RailWrites && UnlockCount == 4 && LockCount == 1);
+    RefuseUnlock = 0;
+    CHECK(MtkSdPowerDrain(&Power) == STATUS_SUCCESS && Power.Lease && !Locked &&
+          !Power.ModuleLocked && LockCount == 1 && UnlockCount == 5 &&
+          Invocations == Accepted && Writes == RailWrites);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Locked &&
+          LockCount == 2 && UnlockCount == 6);
+
+    /* Terminal contention and a subsequent drain do not repeat release. */
+    Reset();
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS);
+    RefuseStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
+    RefuseUnlock = MAXULONG;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_DEVICE_BUSY && !Power.Lease && Locked &&
+          !Power.Faulted && Power.ModuleLocked && UnlockCount == 52 &&
+          PrmPauses == 50 && Power.UnlockRawStatus == STATUS_PRM_MODULE_ALREADY_LOCKED);
+    Accepted = Invocations;
+    RefuseUnlock = 0;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Locked && !Power.ModuleLocked &&
+          Invocations == Accepted && LockCount == 2 && UnlockCount == 53);
+    Irql = DISPATCH_LEVEL;
+    CHECK(MtkSdPowerDrain(&Power) == STATUS_INVALID_PARAMETER && UnlockCount == 53);
+    Irql = PASSIVE_LEVEL;
 
     /* A release that did not run keeps the lease and unlocks cleanly: not ready, no fault. */
     Reset();
