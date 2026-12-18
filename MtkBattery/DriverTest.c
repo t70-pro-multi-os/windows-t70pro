@@ -278,9 +278,24 @@ static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG TitleInd
   }
   return STATUS_SUCCESS;
 }
+static BOOLEAN TestHasPrefix(PCSTR Text, PCSTR Prefix) {
+  if (Text == NULL) return FALSE;
+  while (*Prefix) { if (*Text++ == *Prefix++) continue; return FALSE; }
+  return TRUE;
+}
+static ULONG DebugMessages, LifecycleTraces;
+/* Two classes only: the driver's own lines at ERROR or INFO, and the
+   T70DriverTrace.h lifecycle lines, which that header emits at TRACE. */
 static ULONG TestDebugPrint(ULONG Component, ULONG Level, PCSTR Format, ...) {
-  CHECK(Component == DPFLTR_IHVDRIVER_ID &&
-        (Level == DPFLTR_ERROR_LEVEL || Level == DPFLTR_INFO_LEVEL) && Format != NULL);
+  CHECK(Component == DPFLTR_IHVDRIVER_ID && Format != NULL);
+  if (TestHasPrefix(Format, "[T70/%s] ")) {
+    CHECK(Level == DPFLTR_TRACE_LEVEL);
+    LifecycleTraces++;
+  } else {
+    CHECK((Level == DPFLTR_ERROR_LEVEL || Level == DPFLTR_INFO_LEVEL) &&
+          TestHasPrefix(Format, "MtkBattery: "));
+    DebugMessages++;
+  }
   return 0;
 }
 static NTSTATUS TestFlushKey(HANDLE Key) { CHECK(Key == TEST_KEY); Flushes++; return STATUS_SUCCESS; }
@@ -939,5 +954,6 @@ int TestMain(void) {
   CHECK(DiagWrites == PriorWrites + 1 && LeaseCalls == PriorLeases && VoltageCalls == PriorVolts);
   TestBusyTraceRecord();
   TestTripWake();
+  CHECK(DebugMessages != 0 && LifecycleTraces != 0);
   return (int)Failure;
 }
