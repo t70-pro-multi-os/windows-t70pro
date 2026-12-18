@@ -25,68 +25,28 @@ function Value($v) {
     return '<non-scalar omitted>'
 }
 function Note($err) { Line ('  Not available: ' + $err.Exception.Message) }
-Line 'T70 Pro Windows full device diagnostic v3'
+Line 'T70 Pro Windows full device diagnostic v4'
 Line ('CollectedUtc: ' + [datetime]::UtcNow.ToString('o'))
-$boot = $null
-try {
-    $os = Get-CimInstance Win32_OperatingSystem
-    $boot = [datetime]$os.LastBootUpTime
-    Line ('OS: ' + $os.Caption + ' ' + $os.Version + ' ' + $os.OSArchitecture)
-    Line ('BootUtc: ' + $boot.ToUniversalTime().ToString('o'))
-} catch { Note $_ }
-Line ''
-Line '=== All present Windows devices ==='
-$all = @()
-try {
-    $all = @(Get-PnpDevice -PresentOnly)
-    Line ('Present node count: ' + $all.Count)
-    foreach ($dev in ($all | Sort-Object Class,FriendlyName)) {
-        # Report hardware class and binding identifiers, not arbitrary peripheral serial suffixes.
-        $parts = $dev.InstanceId -split '\\',3
-        $key = ($parts | Select-Object -First 2) -join '\'
-        $label = if ($dev.InstanceId -match $idRe) { $dev.FriendlyName } else { $key }
-        $code = $dev.ConfigManagerErrorCode
-        Line ('  ' + $dev.Status + ' | ' + $dev.Class + ' | ' + $key + ' | ' + $label + ' | Code=' + (Value $code))
-        if ($dev.Status -ne 'OK' -and $dev.InstanceId -notmatch $idRe) {
-            foreach ($p in @('ProblemCode','ProblemStatus','DriverInfPath','DriverVersion','Service')) {
-                try {
-                    $entry = Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName ('DEVPKEY_Device_' + $p)
-                    Line ('    ' + $p + ': ' + (Value $entry.Data))
-                } catch {}
-            }
-        }
-    }
-} catch { Note $_ }
-Line ''
-Line '=== T70 ACPI nodes and selected drivers ==='
-try {
-    $nodes = @($all | Where-Object { $_.InstanceId -match $idRe })
-    foreach ($id in $ids) {
-        if (-not ($nodes | Where-Object { $_.InstanceId -match ('^ACPI\\' + $id + '\\') })) {
-            Line ('Not enumerated: ' + $id)
-        }
-    }
-    foreach ($n in $nodes) {
-        Line ('Device: ' + $n.InstanceId + ' | ' + $n.FriendlyName + ' | ' + $n.Status)
-        foreach ($p in $prop) {
-            try {
-                $val = Get-PnpDeviceProperty -InstanceId $n.InstanceId -KeyName ('DEVPKEY_Device_' + $p)
-                Line ('  ' + $p + ': ' + (Value $val.Data))
-            } catch { Line ('  ' + $p + ': <unavailable>') }
-        }
-    }
-} catch { Note $_ }
-Line ''
-Line '=== Installed driver services (presence is not proof of load) ==='
-$names = @($names + @('MtkAudio','MtkUsb','MtkUfsPower','MtkSd','MtkMali','MtkPmicWake') | Sort-Object -Unique)
-foreach ($name in $names) {
-    try {
-        $drv = Get-CimInstance Win32_SystemDriver -Filter ("Name='" + $name + "'")
-        if ($drv) { Line ($name + ': State=' + $drv.State + ' StartMode=' + $drv.StartMode) }
-        else { Line ($name + ': not registered') }
-    } catch { Note $_ }
+$stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
+$unique = [guid]::NewGuid().ToString('N').Substring(0,6)
+$filename = 'T70-WoA-Full-Diag-' + $stamp + 'Z-' + $unique + '.txt'
+$dest = Join-Path (Split-Path -LiteralPath $env:T70_COLLECT_SELF) $filename
+$encoding = [Text.UTF8Encoding]::new($true)
+$partial = $dest + '.partial'
+try { [IO.File]::WriteAllLines($partial,$report,$encoding) }
+catch {
+    $dest = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) $filename
+    $partial = $dest + '.partial'
+    [IO.File]::WriteAllLines($partial,$report,$encoding)
 }
-Line ''
+function Save-Partial { [IO.File]::WriteAllLines($partial,$report,$encoding) }
+function Stage([string]$label) {
+    Write-Host ('Collecting: ' + $label)
+    Line ('StageUtc: ' + [datetime]::UtcNow.ToString('o') + ' ' + $label)
+    Save-Partial
+}
+Write-Host ('Partial report: ' + $partial)
+Stage 'board registry and driver status'
 Line '=== Device registry diagnostics (may persist across boots) ==='
 $read = @{}
 $busyEvidence = New-Object 'System.Collections.Generic.List[string]'
@@ -189,14 +149,84 @@ if ($read['HANA6796:MtkConnPmicStage'] -eq 2 -and
 Line '  Owner/lease fields above are reported only if a driver persisted them; a running service is not evidence it owns the lock.'
 Line '  Recent PnP events below are tied to this boot. Device registry values can outlive a boot.'
 Line ''
+Stage 'Windows version and boot time'
+$boot = $null
+try {
+    $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5
+    $boot = [datetime]$os.LastBootUpTime
+    Line ('OS: ' + $os.Caption + ' ' + $os.Version + ' ' + $os.OSArchitecture)
+    Line ('BootUtc: ' + $boot.ToUniversalTime().ToString('o'))
+} catch { Note $_ }
+Line ''
+function Print-DeviceProperties([string]$instance, [string[]]$names) {
+    $keys = @($names | ForEach-Object { 'DEVPKEY_Device_' + $_ })
+    $props = @{}
+    try {
+        Get-PnpDeviceProperty -InstanceId $instance -KeyName $keys -ErrorAction SilentlyContinue |
+            ForEach-Object { if ($_.KeyName) { $props[$_.KeyName] = $_.Data } }
+    } catch { Note $_ }
+    foreach ($key in $keys) {
+        Line ('    ' + $key.Substring(15) + ': ' + (Value $props[$key]))
+    }
+}
+Stage 'present devices and problem properties'
+Line '=== All present Windows devices ==='
+$all = @()
+try {
+    $all = @(Get-PnpDevice -PresentOnly)
+    Line ('Present node count: ' + $all.Count)
+    foreach ($dev in ($all | Sort-Object Class,FriendlyName)) {
+        # Report hardware class and binding identifiers, not arbitrary peripheral serial suffixes.
+        $parts = $dev.InstanceId -split '\\',3
+        $key = ($parts | Select-Object -First 2) -join '\'
+        $label = if ($dev.InstanceId -match $idRe) { $dev.FriendlyName } else { $key }
+        $code = $dev.ConfigManagerErrorCode
+        Line ('  ' + $dev.Status + ' | ' + $dev.Class + ' | ' + $key + ' | ' + $label + ' | Code=' + (Value $code))
+        if ($dev.Status -ne 'OK' -and $dev.InstanceId -notmatch $idRe) {
+            Print-DeviceProperties $dev.InstanceId @('ProblemCode','ProblemStatus','DriverInfPath','DriverVersion','Service')
+        }
+    }
+} catch { Note $_ }
+Line ''
+Stage 'T70 driver bindings'
+Line '=== T70 ACPI nodes and selected drivers ==='
+try {
+    $nodes = @($all | Where-Object { $_.InstanceId -match $idRe })
+    foreach ($id in $ids) {
+        if (-not ($nodes | Where-Object { $_.InstanceId -match ('^ACPI\\' + $id + '\\') })) {
+            Line ('Not enumerated: ' + $id)
+        }
+    }
+    foreach ($n in $nodes) {
+        Line ('Device: ' + $n.InstanceId + ' | ' + $n.FriendlyName + ' | ' + $n.Status)
+        Print-DeviceProperties $n.InstanceId $prop
+    }
+} catch { Note $_ }
+Line ''
+Stage 'installed driver services'
+Line '=== Installed driver services (presence is not proof of load) ==='
+$names = @($names + @('MtkAudio','MtkUsb','MtkUfsPower','MtkSd','MtkMali','MtkPmicWake') | Sort-Object -Unique)
+try {
+    $drivers = @{}
+    Get-CimInstance Win32_SystemDriver -OperationTimeoutSec 5 -Property Name,State,StartMode |
+        ForEach-Object { if ($names -contains $_.Name) { $drivers[$_.Name] = $_ } }
+    foreach ($name in $names) {
+        $drv = $drivers[$name]
+        if ($drv) { Line ($name + ': State=' + $drv.State + ' StartMode=' + $drv.StartMode) }
+        else { Line ($name + ': not registered') }
+    }
+} catch { Note $_ }
+Line ''
+Stage 'Kernel-PnP events'
 Line '=== Kernel-PnP configuration events from this boot ==='
 if ($null -eq $boot) {
     Line 'Skipped: current boot time could not be established.'
 } else {
     $eventFilter = @{LogName='Microsoft-Windows-Kernel-PnP/Configuration'; StartTime=$boot; Id=@(400,410,411,420)}
+    Line 'Scope: newest 256 records matching event IDs, before board filtering.'
     $found = 0
     try {
-        Get-WinEvent -FilterHashtable $eventFilter | ForEach-Object {
+        Get-WinEvent -FilterHashtable $eventFilter -MaxEvents 256 | ForEach-Object {
             $ev = $_
             $xml = [xml]$ev.ToXml()
             $data = @{}
@@ -220,6 +250,7 @@ if ($null -eq $boot) {
 Line ''
 Line 'End of report.'
 Line ''
+Stage 'sleep and wake events'
 Line '=== Sleep and wake timeline from this boot ==='
 if ($null -ne $boot) {
     $events = @(
@@ -238,14 +269,6 @@ if ($null -ne $boot) {
     }
     if (-not $power.Count) { Line 'No matching records returned; this does not prove the platform entered low power.' }
 } else { Line 'Skipped: current boot time could not be established.' }
-$stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
-$unique = [guid]::NewGuid().ToString('N').Substring(0,6)
-$filename = 'T70-WoA-Full-Diag-' + $stamp + 'Z-' + $unique + '.txt'
-$dest = Join-Path (Split-Path -LiteralPath $env:T70_COLLECT_SELF) $filename
-try { [IO.File]::WriteAllLines($dest,$report,[Text.UTF8Encoding]::new($true)) }
-catch {
-    Write-Host ('Cannot write next to collector: ' + $_.Exception.Message)
-    $dest = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) $filename
-    [IO.File]::WriteAllLines($dest,$report,[Text.UTF8Encoding]::new($true))
-}
+Save-Partial
+[IO.File]::Move($partial,$dest)
 Write-Host ('Saved: ' + $dest)
