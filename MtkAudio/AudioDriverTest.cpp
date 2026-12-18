@@ -325,6 +325,7 @@ NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **O,PIRP I,PUNKNOWN Parent,PRESOURC
  CaptureOpens++;*O=nullptr;if(CaptureOpenStatus)return CaptureOpenStatus;
  CaptureLive=true;*O=CAPTURE;return STATUS_SUCCESS;
 }
+extern "C" NTSTATUS MtkCaptureCodecClose(MTK_CAPTURE_CODEC *){C(false);return STATUS_INVALID_DEVICE_STATE;}
 void MtkAudioCaptureSuspend(MtkAudioCapture *M){C(M==CAPTURE&&CaptureLive);CaptureSuspends++;}
 NTSTATUS MtkAudioCaptureQuiesce(MtkAudioCapture *M){C(M==CAPTURE&&CaptureLive);CaptureQuiesces++;CaptureQuiescedAt=Closes;return 0;}
 NTSTATUS MtkAudioCaptureClose(MtkAudioCapture *M){

@@ -461,12 +461,17 @@ int main(void){
 
   /* A failed rollback or a missing Ack must not look like early boot. */
   Reset();Legacy=1;UnlockStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
-  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_NOT_READY&&Pmic.ModuleLocked&&!Pmic.Lease);
+  Probe=NULL;
+  CHECK(MtkCaptureCodecOpen(NULL,&Probe)==STATUS_DEVICE_NOT_READY&&Probe&&Probe->Pmic.ModuleLocked&&!Probe->Pmic.Lease);
+  CHECK(Allocations==Frees+1&&Locks==1&&!Unlocks);
+  CHECK(MtkCaptureCodecReap(&Probe)==STATUS_PRM_INTERFACE_INACCESSIBLE&&Probe&&Allocations==Frees+1);
   UnlockStatus=STATUS_SUCCESS;
-  CHECK(MtkCapturePmicRelease(&Pmic)==STATUS_SUCCESS&&Locks==Unlocks);
+  CHECK(MtkCaptureCodecReap(&Probe)==STATUS_SUCCESS&&!Probe&&Locks==Unlocks&&Allocations==Frees);
   Reset();RefuseOperation=MtkPmicBrokerAck;RefuseInvoke=1;RefuseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
-  CHECK(MtkCapturePmicAcquire(&Pmic)==STATUS_DEVICE_NOT_READY&&Pmic.Uncertain&&Pmic.ModuleLocked);
-  CHECK(!Unlocks&&MtkCapturePmicRelease(&Pmic)==STATUS_DEVICE_NOT_READY&&!Unlocks);
+  CHECK(MtkCaptureCodecOpen(NULL,&Probe)==STATUS_DEVICE_NOT_READY&&Probe&&Probe->Pmic.Uncertain&&Probe->Pmic.ModuleLocked);
+  CHECK(!Unlocks&&MtkCaptureCodecReap(&Probe)==STATUS_DEVICE_NOT_READY&&Probe&&!Unlocks);
+  /* Fixture resets the entire simulated module, not a production cleanup path. */
+  ExFreePoolWithTag(Probe,CAPTURE_CODEC_TAG);Probe=NULL;
 
   /* The opaque codec handle the capture stream holds for one RUN. */
   Reset();Allocations=Frees=0;

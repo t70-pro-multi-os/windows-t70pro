@@ -5,6 +5,7 @@
 extern "C" {
 #include "AfeFormatUpdate.h"
 #include "AudioCodecPower.h"
+#include "CaptureKernel.h"
 #include "CaptureUplink.h"
 }
 /* Built-in microphone endpoint beside the speaker path: MtkTopologyMic
@@ -40,6 +41,7 @@ struct MTK_AUDIO_CAPTURE_PLATFORM {
  void *AccessContext;
  MTK_AUDIO_CODEC_POWER *CodecPower=nullptr;
  NTSTATUS (*SelectInput)(void *, MTK_CAPTURE_INPUT *)=nullptr; /* at RUN, before power-up */
+ MTK_CAPTURE_CODEC **ProbeCleanup=nullptr; // durable slot; Start/Stop serialized at PASSIVE
  bool WithJack=false;                // publish the shared built-in/headset connector list
 };
 class MtkAudioCapture;

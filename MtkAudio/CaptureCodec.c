@@ -17,9 +17,8 @@ NTSTATUS MtkCaptureCodecOpen(MTK_AUDIO_CODEC_POWER *Power,MTK_CAPTURE_CODEC **Co
   NTSTATUS S=Power?MtkAudioCodecAcquire(Power,MtkCodecCapture,&Retained,&C->Shared):
                    MtkCapturePmicAcquire(&C->Pmic);
   if(S!=STATUS_SUCCESS){
-    if(Retained){*Codec=C;return S;}
-    /* A lost Acquire answer keeps the module pinned: never free that state. */
-    if(C->Pmic.Uncertain)return S;
+    /* A refused unlock or lost reply can still own a pin/lease. */
+    if(Retained||C->Pmic.ModuleLocked||C->Pmic.Lease||C->Pmic.Uncertain){*Codec=C;return S;}
     ExFreePoolWithTag(C,CAPTURE_CODEC_TAG);return NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
   }
   *Codec=C;return STATUS_SUCCESS;

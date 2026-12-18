@@ -221,8 +221,10 @@ static Parent Adapter;static Resources List;static struct _IRP Irp;
 // ---- fixture ----
 static WavePort RenderPort;static MTK_WAVECYCLIC_SERVICE RenderService;
 static MTK_AFE_DL1_INTERRUPT Handler;
+static MTK_CAPTURE_CODEC *ProbeCleanup;
 static MTK_AUDIO_CAPTURE_PLATFORM Platform(){
- return {&Device,&Pdo,{&Afe,AfeRead,AfeWrite},&IrqToken,Execute,Observe,&Handler,Access,&AccessToken};
+ MTK_AUDIO_CAPTURE_PLATFORM P={&Device,&Pdo,{&Afe,AfeRead,AfeWrite},&IrqToken,Execute,Observe,&Handler,Access,&AccessToken};
+ P.ProbeCleanup=&ProbeCleanup;return P;
 }
 static void Reset(){
  SharedCodecFixture=FALSE;
@@ -539,7 +541,10 @@ int main(){
   CodecOpenStatus=0;CodecCloseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
   C(MtkAudioCaptureOpen(&N,&Irp,&Adapter,&List,Platform())==CodecCloseStatus&&!N&&Names.empty());
   C(Last.Stage==MtkCaptureStageCodec&&Last.Location==MtkCaptureCodecProbeClose&&CodecOpen&&!Marker);
-  CodecCloseStatus=0;C(MtkCaptureCodecClose((MTK_CAPTURE_CODEC *)&CodecToken)==0);
+  C(ProbeCleanup==(MTK_CAPTURE_CODEC *)&CodecToken);
+  const auto Tries=CodecTries;
+  C(MtkAudioCaptureOpen(&N,&Irp,&Adapter,&List,Platform())==CodecCloseStatus&&!N&&ProbeCleanup&&CodecTries==Tries);
+  CodecCloseStatus=0;C(MtkCaptureCodecReap(&ProbeCleanup)==0&&!ProbeCleanup&&!CodecOpen);
   for(int At=1;At<=2;At++){
    CodecOpenStatus=At==1?STATUS_PRM_INTERFACE_INACCESSIBLE:STATUS_SUCCESS;
    FailRegisterAt=At;FailRegister=STATUS_INSUFFICIENT_RESOURCES;Names.clear();

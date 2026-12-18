@@ -397,12 +397,14 @@ NTSTATUS MtkAudioCapture::Open(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PR
 NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PRESOURCELIST Resources,
  const MTK_AUDIO_CAPTURE_PLATFORM &P){
  if(!Out||!Irp||!Parent||!Resources||!P.Device||!P.Pdo||!P.Afe.Read32||!P.Afe.Write32||!P.Irq||
-    !P.Execute||!P.Observe||!P.Interrupt||!P.Access||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    !P.Execute||!P.Observe||!P.Interrupt||!P.Access||!P.ProbeCleanup||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  *Out=nullptr;
  // A microphone start or first capture that never returned is retried
  // within the bounded budget of AudioAttempt.h; a deferred open leaves only
  // the microphone off for this start (speaker unaffected).
- MTK_AUDIO_ATTEMPT Attempt={};NTSTATUS R=MtkCaptureAttemptBegin(P.Pdo,&Attempt);
+ NTSTATUS R=MtkCaptureCodecReap(P.ProbeCleanup);
+ if(R!=STATUS_SUCCESS)return Exact(R);
+ MTK_AUDIO_ATTEMPT Attempt={};R=MtkCaptureAttemptBegin(P.Pdo,&Attempt);
  if(Attempt.Previous||R!=STATUS_SUCCESS)
   MtkCaptureRecord(P.Pdo,MtkCaptureStageInterrupted,R,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
  if(R!=STATUS_SUCCESS)return R;
@@ -416,12 +418,14 @@ NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PRES
  // PRM may open only after StartDevice returns. A pre-lock refusal can
  // defer the probe to RUN, which always acquires and validates its own lease.
  MtkCaptureAttemptStage(P.Pdo,MtkCaptureStageCodec);
- MTK_CAPTURE_CODEC *Probe=nullptr;
- R=MtkCaptureCodecOpen(nullptr,&Probe);
- const bool Deferred=!Probe&&(R==STATUS_PRM_INTERFACE_INACCESSIBLE ||
+ R=MtkCaptureCodecOpen(nullptr,P.ProbeCleanup);
+ const bool Deferred=!*P.ProbeCleanup&&(R==STATUS_PRM_INTERFACE_INACCESSIBLE ||
                               (P.CodecPower&&R==STATUS_DEVICE_BUSY));
  const bool Opened=R==STATUS_SUCCESS;
- if(Opened)R=MtkCaptureCodecClose(Probe);
+ if(*P.ProbeCleanup){
+  const NTSTATUS Cleanup=MtkCaptureCodecReap(P.ProbeCleanup);
+  if(Opened)R=Cleanup;
+ }
  if(!Deferred&&R!=STATUS_SUCCESS){
   MtkCaptureRecord(P.Pdo,MtkCaptureStageCodec,Exact(R),
     Opened?MtkCaptureCodecProbeClose:MtkCaptureCodecProbeOpen,0);

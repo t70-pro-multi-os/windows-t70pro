@@ -46,6 +46,7 @@ public:
  // Built-in microphone (AudioCapture): borrows this board's AFE mapping and
  // interrupt; quiesced before the board closes and closed after it.
  MtkAudioCapture *Capture=nullptr;
+ MTK_CAPTURE_CODEC *CaptureProbe=nullptr;
  MTK_AUDIO_CODEC_POWER *CodecPower=nullptr;
  // FM receive endpoint (FmCapture): borrows the same board as the
  // microphone, opened after it; suspended, quiesced, closed and sealed next
@@ -966,7 +967,7 @@ public:
  NTSTATUS OpenCapture(PIRP I,PRESOURCELIST R){
   MTK_AUDIO_CAPTURE_PLATFORM C={Device,Pdo,{&Board.Mapping.Mapping,MtkAfeMappedRead32,MtkAfeMappedWrite32},
    &Board.Irq,MtkAfeIrqRecoveryExecute,MtkAfeIrqRecoveryObserve,&Board.Irq.Owner.Handler,
-   CaptureAccess,this,CodecPower,CaptureInput,JackMonitor!=nullptr};
+   CaptureAccess,this,CodecPower,CaptureInput,&CaptureProbe,JackMonitor!=nullptr};
   MtkAudioCapture *M=nullptr;NTSTATUS S=MtkAudioCaptureOpen(&M,I,static_cast<IAdapterPowerManagement *>(this),R,C);
   Capture=M;return S;
  }
@@ -1021,6 +1022,8 @@ NTSTATUS MtkAudioCyclicRelease(MTK_AUDIO_CYCLIC_DEVICE *Slot){
   if(S!=STATUS_SUCCESS){Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;return Slot->CleanupStatus;}
   O->Fm=nullptr;
  }
+ S=MtkCaptureCodecReap(&O->CaptureProbe);
+ if(S!=STATUS_SUCCESS){Slot->CleanupStatus=S;return S;}
  S=O->ReleaseCodecPower();
  if(S!=STATUS_SUCCESS){Slot->CleanupStatus=S;return S;}
  O->ReleaseAmplifiers();
@@ -1111,7 +1114,7 @@ NTSTATUS MtkAudioCyclicRemoveUnpublished(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  // AccessReady is sealed to reject. Confirm the exact absence of anything that
  // could need device access, notification drainage or asynchronous teardown.
  Runtime::Acquire(&O->StreamLock);
- const bool Busy=O->Capture||O->Fm||O->Endpoint.Port||O->Endpoint.Miniport||O->Endpoint.Registered||O->Endpoint.Connected||
+ const bool Busy=O->CaptureProbe||O->Capture||O->Fm||O->Endpoint.Port||O->Endpoint.Miniport||O->Endpoint.Registered||O->Endpoint.Connected||
     O->Endpoint.Unregister||O->Endpoint.Unlink||B.Mapping.Mapping.VirtualBase||B.Lease||B.Irq.Initialized||B.Port.Port||
     B.Port.Miniport||B.Port.Registered||B.Port.Unregister||B.BeforeIrqClose||O->Factory.Stream||O->Factory.Buffer.Channel||
     O->Factory.Published||MtkAudioExportDrain(&O->Exports)!=STATUS_SUCCESS;
@@ -1273,6 +1276,8 @@ NTSTATUS Runtime::Retire(MTK_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  InterlockedExchange(&O->OutputMonitor,0);
  NTSTATUS JackStatus=O->CloseJackMonitor();
  if(JackStatus!=STATUS_SUCCESS)Slot->CleanupStatus=JackStatus;
+ NTSTATUS ProbeStatus=MtkCaptureCodecReap(&O->CaptureProbe);
+ if(ProbeStatus!=STATUS_SUCCESS)Slot->CleanupStatus=ProbeStatus;
  InterlockedExchange(&O->PlatformLost,1);
  O->DiagClose(false);
  MtkAudioCodecSealAfe(O->CodecPower);
@@ -1285,7 +1290,7 @@ NTSTATUS Runtime::Retire(MTK_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
  auto &B=O->Board;
  NTSTATUS Calls=B.Port.Miniport?B.Port.Miniport->QuiesceCalls():STATUS_SUCCESS;
  if(Calls!=STATUS_SUCCESS)Slot->CleanupStatus=Calls;
- bool Eligible=JackStatus==STATUS_SUCCESS&&Calls==STATUS_SUCCESS&&!Slot->SurpriseRemoved&&!O->Capture&&!O->Fm&&O->Factory.Closing&&!B.BeforeIrqClose&&!B.Started&&
+ bool Eligible=ProbeStatus==STATUS_SUCCESS&&JackStatus==STATUS_SUCCESS&&Calls==STATUS_SUCCESS&&!Slot->SurpriseRemoved&&!O->Capture&&!O->Fm&&O->Factory.Closing&&!B.BeforeIrqClose&&!B.Started&&
   (!B.Irq.Initialized||B.Irq.Closed)&&!B.Irq.Owner.Interrupt&&!B.Irq.Work&&!B.Irq.Owner.ConnectionUnknown&&
   !O->Endpoint.Connected&&!O->Endpoint.Registered&&!B.Port.Registered&&
   O->Endpoint.Closing&&B.Port.PublicationClosed&&

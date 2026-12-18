@@ -66,6 +66,14 @@ typedef struct _MTK_CAPTURE_CODEC MTK_CAPTURE_CODEC;
 NTSTATUS MtkCaptureCodecOpen(MTK_AUDIO_CODEC_POWER *Power,MTK_CAPTURE_CODEC **Codec);
 BOOLEAN MtkCaptureCodecShared(const MTK_CAPTURE_CODEC *Codec);
 NTSTATUS MtkCaptureCodecClose(MTK_CAPTURE_CODEC *Codec);
+/* PASSIVE, caller serializes the slot. Close already bounds contention
+ * retries and refuses to touch a pin after an ambiguous accepted job. */
+static inline NTSTATUS MtkCaptureCodecReap(MTK_CAPTURE_CODEC **Slot){
+  if(!*Slot)return STATUS_SUCCESS;
+  NTSTATUS S=MtkCaptureCodecClose(*Slot);
+  if(S==STATUS_SUCCESS)*Slot=NULL;
+  return S;
+}
 int32_t MtkCaptureCodecUpdate(void *Codec,uint32_t Address,uint32_t Mask,uint32_t Value);
 int32_t MtkCaptureCodecRead(void *Codec,uint32_t Address,uint32_t *Value);
 #ifdef __cplusplus
