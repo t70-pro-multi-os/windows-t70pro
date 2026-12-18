@@ -103,6 +103,9 @@ static BOOLEAN DeleteFail;
 static unsigned KeyOpens, KeyCloses;
 static BOOLEAN ExpectRecoveryArm, RecoveryMarkerPending, RecoveryArmFlushed;
 static BOOLEAN KeyFail, SetFail, FlushFail, SetMarkerFail;
+/* The failed CONN start on the tablet reported this exact NTSTATUS. */
+#define TEST_STATUS_REGISTRY_IO_FAILED ((NTSTATUS)0xC000014DU)
+static BOOLEAN FailNextGuardFlush;
 /* Simulated reset: the durable key state when the marker first reaches CrashAt. */
 static ULONG CrashAt;
 static BOOLEAN Crashed;
@@ -905,6 +908,11 @@ NTSTATUS ZwDeleteValueKey(HANDLE Handle, UNICODE_STRING *Name)
 NTSTATUS ZwFlushKey(HANDLE Handle)
 {
     KEY_STATE *Key = KeyOf(Handle);
+    if (FailNextGuardFlush && Key == &Keys[0] && Key->Present &&
+        Key->Marker == (0x100U | MtkConnStageResources)) {
+        FailNextGuardFlush = FALSE;
+        return TEST_STATUS_REGISTRY_IO_FAILED;
+    }
     if (FlushFail) return STATUS_INSUFFICIENT_RESOURCES;
     ++Key->Flushes;
     Key->DurablePresent = Key->Present;
@@ -1891,6 +1899,22 @@ static void TestStartAttempt(void)
     Recorded(MtkConnStageResources, STATUS_INSUFFICIENT_RESOURCES, ConnGuardFlush);
     assert(!Keys[0].Present && !Keys[0].DurablePresent);
     FlushFail = FALSE;
+    // Match the tablet's Resources/GuardFlush failure. A successful cleanup
+    // flush must not mask the original error or leave a false crash marker.
+    unsigned GuardEmiReads = EmiHandoffReads;
+    FailNextGuardFlush = TRUE;
+    assert(Prepare() == TEST_STATUS_REGISTRY_IO_FAILED && !FailNextGuardFlush);
+    Recorded(MtkConnStageResources, TEST_STATUS_REGISTRY_IO_FAILED, ConnGuardFlush);
+    assert(Keys[0].FailureRecord[0] == (ULONG)STATUS_SUCCESS &&
+           Keys[0].FailureRecord[1] == (ULONG)STATUS_SUCCESS);
+    NoMarker();
+    assert(!DriverState.Owner && !DeviceState[0].OwnsHardware && !Lock &&
+           !Targets[ConnSoc].Created && !Targets[ConnGpio].Created &&
+           InfraMaps == GuardMaps && EmiHandoffReads == GuardEmiReads &&
+           Starts == HardwareStarts);
+    StartStop(); // Same instance can start after persistence recovers.
+    GuardMaps = InfraMaps;
+    HardwareStarts = Starts;
     // Retry the same instance, no simulated reboot or manual marker clear.
     assert(InfraMaps == GuardMaps && Starts == HardwareStarts);
     assert(Prepare() == STATUS_SUCCESS);
