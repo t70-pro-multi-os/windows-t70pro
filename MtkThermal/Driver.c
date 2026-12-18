@@ -289,15 +289,76 @@ NTSTATUS NtcPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
-static VOID NtcPowerDown(NTC_DEVICE *Device) {
+enum THERMAL_POWER_STAGE {
+    ThermalProxy=1, ThermalResources, ThermalClock, ThermalCalibration,
+    ThermalControl, ThermalClockLost, ThermalPowerRejected, ThermalLvts,
+    ThermalReady, ThermalStop
+};
+typedef struct {
+    ULONG Version, Bytes, Stage, PowerState, Status, DetailStatus, CleanupStatus, Flags;
+    ULONGLONG SystemTime, InterruptTime;
+} THERMAL_POWER_RECORD;
+C_ASSERT(sizeof(THERMAL_POWER_RECORD) == 48);
+
+static NTSTATUS NtcRecordPower(WDFDEVICE Handle, const NTC_DEVICE *Device,
+    BOOLEAN Enter, ULONG Stage, WDF_POWER_DEVICE_STATE State, NTSTATUS Status,
+    NTSTATUS DetailStatus, NTSTATUS CleanupStatus) {
+    LARGE_INTEGER Time;
+    THERMAL_POWER_RECORD Record = {0};
+    UNICODE_STRING Name;
+    WDFKEY Key;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return (NTSTATUS)T70_TRACE_RESULT(Status);
+    T70_TRACE_STAGE(Stage, Status, DetailStatus);
+    Record.Version = 1;
+    Record.Bytes = sizeof(Record);
+    Record.Stage = Stage;
+    Record.PowerState = State;
+    Record.Status = (ULONG)Status;
+    Record.DetailStatus = (ULONG)DetailStatus;
+    Record.CleanupStatus = (ULONG)CleanupStatus;
+    Record.Flags = (Device->Sensor ? 1u : 0u) | (Device->Online ? 2u : 0u) |
+        (Device->WritableLvts ? 4u : 0u) | (Device->LvtsStarted ? 8u : 0u) |
+        (Device->LvtsResetPending ? 16u : 0u) | (Device->EnabledPower ? 32u : 0u);
+    KeQuerySystemTime(&Time);
+    Record.SystemTime = (ULONGLONG)Time.QuadPart;
+    ULONGLONG Counter;
+    Record.InterruptTime = KeQueryInterruptTimePrecise(&Counter);
+    BOOLEAN Failed = !NT_SUCCESS(Status) || !NT_SUCCESS(DetailStatus) || !NT_SUCCESS(CleanupStatus);
+    static WCHAR EntryOkName[] = L"MtkThermalD0EntryDiag";
+    static const UNICODE_STRING EntryOk = {sizeof(EntryOkName) - sizeof(WCHAR), sizeof(EntryOkName), EntryOkName};
+    static WCHAR EntryFailName[] = L"MtkThermalD0EntryFailDiag";
+    static const UNICODE_STRING EntryFail = {sizeof(EntryFailName) - sizeof(WCHAR), sizeof(EntryFailName), EntryFailName};
+    static WCHAR ExitOkName[] = L"MtkThermalD0ExitDiag";
+    static const UNICODE_STRING ExitOk = {sizeof(ExitOkName) - sizeof(WCHAR), sizeof(ExitOkName), ExitOkName};
+    static WCHAR ExitFailName[] = L"MtkThermalD0ExitFailDiag";
+    static const UNICODE_STRING ExitFail = {sizeof(ExitFailName) - sizeof(WCHAR), sizeof(ExitFailName), ExitFailName};
+    Name = Enter ? (Failed ? EntryFail : EntryOk) : (Failed ? ExitFail : ExitOk);
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Handle, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+        WDF_NO_OBJECT_ATTRIBUTES, &Key))) {
+        (VOID)WdfRegistryAssignValue(Key, &Name, REG_BINARY, sizeof(Record), &Record);
+        WdfRegistryClose(Key);
+    }
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
+}
+
+static NTSTATUS NtcPowerDown(NTC_DEVICE *Device) {
+    NTSTATUS Cleanup = STATUS_SUCCESS;
     Device->Online = FALSE;
     Device->LvtsStarted = FALSE;
-    if (Device->EnabledPower && NtcClockReady(Device)) {
-        PULONG Misc = Device->Region[AdcRegisters] + AUXADC_MISC / sizeof(ULONG);
-        ULONG Value = READ_REGISTER_ULONG(Misc);
-        if (Value != MAXULONG) WRITE_REGISTER_ULONG(Misc, Value & ~AUXADC_POWER);
+    if (Device->EnabledPower) {
+        if (NtcClockReady(Device)) {
+            PULONG Misc = Device->Region[AdcRegisters] + AUXADC_MISC / sizeof(ULONG);
+            ULONG Value = READ_REGISTER_ULONG(Misc);
+            if (Value != MAXULONG) WRITE_REGISTER_ULONG(Misc, Value & ~AUXADC_POWER);
+            else Cleanup = STATUS_DEVICE_DATA_ERROR;
+        } else {
+            Cleanup = STATUS_DEVICE_POWER_FAILURE;
+        }
     }
     Device->EnabledPower = FALSE;
+    /* Success means no write was needed or the original write was issued,
+     * not that another MMIO read verified it. */
+    return Cleanup;
 }
 
 NTSTATUS NtcRelease(WDFDEVICE Handle, WDFCMRESLIST Translated) {
@@ -399,22 +460,32 @@ NTSTATUS NtcD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Previous) {
     T70_TRACE_POWER(Previous);
     NTC_DEVICE *Device = NtcDevice(Handle);
     PULONG Misc;
-    ULONG Fuse, Value;
-    UNREFERENCED_PARAMETER(Previous);
+    ULONG Fuse, Value, Auxadc, Lvts, Stage;
+    NTSTATUS Status = STATUS_SUCCESS, Detail = STATUS_SUCCESS, Cleanup = STATUS_SUCCESS;
 
     if (Device->Sensor) {
-        // No hardware of its own; NTC0 checks its clock on every read.
-        if (!Device->Handle) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+        Stage = ThermalProxy;
+        if (!Device->Handle) { Status = STATUS_DEVICE_NOT_READY; goto Done; }
         Device->Online = TRUE;
         NtcResumeThermalWaits(Device);
-        return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+        goto Done;
     }
 
-    /* ACPI owns the clock. Confirm it (CKST) before touching the ADC. */
-    if (!Device->Region[AdcRegisters] || !Device->Region[Calibration] || !NtcClockReady(Device))
-        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+    /* Same gate check, keeping the ACPI error separate from a closed gate. */
+    Stage = ThermalResources;
+    if (!Device->Region[AdcRegisters] || !Device->Region[Calibration]) {
+        Status = STATUS_DEVICE_NOT_READY; goto Done;
+    }
+    Stage = ThermalClock;
+    Detail = NtcReadGates(Device, &Auxadc, &Lvts);
+    if (!NT_SUCCESS(Detail) || Auxadc == MAXULONG || (Auxadc & AUXADC_GATE)) {
+        Status = STATUS_DEVICE_NOT_READY;
+        if (NT_SUCCESS(Detail)) Detail = Auxadc == MAXULONG ? STATUS_DEVICE_DATA_ERROR : STATUS_DEVICE_POWER_FAILURE;
+        goto Done;
+    }
+    Stage = ThermalCalibration;
     Fuse = READ_REGISTER_ULONG(Device->Region[Calibration]);
-    if (Fuse == MAXULONG) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_DATA_ERROR);
+    if (Fuse == MAXULONG) { Status = STATUS_DEVICE_DATA_ERROR; goto Done; }
     Device->Gain = 0;
     Device->Offset = 0;
     if (Fuse & (1u << 20)) {
@@ -422,33 +493,42 @@ NTSTATUS NtcD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Previous) {
         Device->Offset = (LONG)(Fuse & 0x3ffu) - 512;
     }
 
+    Stage = ThermalControl;
     Misc = Device->Region[AdcRegisters] + AUXADC_MISC / sizeof(ULONG);
     Value = READ_REGISTER_ULONG(Misc);
-    if (Value == MAXULONG) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_DATA_ERROR);
+    if (Value == MAXULONG) { Status = STATUS_DEVICE_DATA_ERROR; goto Done; }
     if (!(Value & AUXADC_POWER)) {
         WRITE_REGISTER_ULONG(Misc, Value | AUXADC_POWER);
         Device->EnabledPower = TRUE;
         NtcDelayMs();
         if (!NtcClockReady(Device)) {
-            NtcPowerDown(Device);
-            return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_POWER_FAILURE);
+            Stage = ThermalClockLost;
+            Cleanup = NtcPowerDown(Device);
+            Status = STATUS_DEVICE_POWER_FAILURE; goto Done;
         }
         Value = READ_REGISTER_ULONG(Misc);
         if (Value == MAXULONG || !(Value & AUXADC_POWER)) {
-            NtcPowerDown(Device);
-            return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_POWER_FAILURE);
+            Stage = ThermalPowerRejected;
+            Detail = Value == MAXULONG ? STATUS_DEVICE_DATA_ERROR : STATUS_DEVICE_POWER_FAILURE;
+            Cleanup = NtcPowerDown(Device);
+            Status = STATUS_DEVICE_POWER_FAILURE; goto Done;
         }
     }
     LvtsRestoreClock(Handle, Device);
     Device->LvtsStarted = Device->WritableLvts && LvtsStart(Device);
+    Stage = ThermalReady;
+    if (Device->WritableLvts && !Device->LvtsStarted) {
+        Stage = ThermalLvts;
+        Detail = STATUS_DEVICE_NOT_READY;
+    }
     Device->Online = TRUE;
     NtcResumeThermalWaits(Device);
-    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+Done:
+    return NtcRecordPower(Handle, Device, TRUE, Stage, Previous, Status, Detail, Cleanup);
 }
 
 NTSTATUS NtcD0Exit(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Target) {
     T70_TRACE_POWER(Target);
-    UNREFERENCED_PARAMETER(Target);
     NTC_DEVICE *Device = NtcDevice(Handle);
     if (Device->ThermalWaitQueue) {
         WdfSpinLockAcquire(Device->ThermalTimerLock);
@@ -458,8 +538,9 @@ NTSTATUS NtcD0Exit(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE Target) {
         WdfTimerStop(Device->ThermalTimer, TRUE);
         WdfIoQueuePurgeSynchronously(Device->ThermalWaitQueue);
     }
-    NtcPowerDown(Device);
-    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+    NTSTATUS Cleanup = NtcPowerDown(Device);
+    return NtcRecordPower(Handle, Device, FALSE, ThermalStop, Target,
+        STATUS_SUCCESS, STATUS_SUCCESS, Cleanup);
 }
 
 static NTSTATUS NtcWaitSample(NTC_DEVICE *Device, PULONG Register, BOOLEAN Ready, PULONG Value) {

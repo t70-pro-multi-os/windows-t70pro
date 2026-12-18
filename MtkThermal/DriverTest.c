@@ -43,6 +43,14 @@ static MALI_RESULT TestPmicSite(uint32_t Site, uint16_t *Raw, uint16_t *Trim) {
     *Raw = PmicRaw;
     return MaliOk;
 }
+static VOID TestSystemTime(PLARGE_INTEGER Time) { Time->QuadPart = 123456; }
+#undef KeQuerySystemTime
+#define KeQuerySystemTime TestSystemTime
+static ULONG TestThermalDebug(ULONG Component, ULONG Level, PCSTR Format, ...) {
+    UNREFERENCED_PARAMETER(Component); UNREFERENCED_PARAMETER(Level); UNREFERENCED_PARAMETER(Format);
+    return 0;
+}
+#define DbgPrintEx TestThermalDebug
 #define MtkSpmPmicPrmReadThermalSite TestPmicSite
 #include "Driver.c"
 
@@ -698,6 +706,51 @@ static VOID PrimeLvts(BOOLEAN BlankFuses) {
     }
 }
 
+static THERMAL_POWER_RECORD PowerRecord;
+static BOOLEAN PowerFailureRecord;
+static ULONG PowerRecordWrites, PowerKeyCloses;
+static NTSTATUS TestOpenPowerKey(PWDF_DRIVER_GLOBALS Globals, WDFDEVICE Handle,
+    ULONG Type, ACCESS_MASK Access, PWDF_OBJECT_ATTRIBUTES Attributes, WDFKEY *Key) {
+    UNREFERENCED_PARAMETER(Globals); UNREFERENCED_PARAMETER(Attributes);
+    CHECK(Handle == TEST_DEVICE && Type == PLUGPLAY_REGKEY_DEVICE && Access == KEY_SET_VALUE);
+    *Key = HANDLE_OF(WDFKEY, 0x200);
+    return STATUS_SUCCESS;
+}
+static NTSTATUS TestWritePower(PWDF_DRIVER_GLOBALS Globals, WDFKEY Key,
+    PCUNICODE_STRING Name, ULONG Type, ULONG Length, PVOID Value) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Key == HANDLE_OF(WDFKEY, 0x200) && Type == REG_BINARY && Length == sizeof(PowerRecord));
+    CHECK(Name->Length > 0 && !WaitLocked && CurrentIrql == PASSIVE_LEVEL);
+    PowerFailureRecord = Name->Length == sizeof(L"MtkThermalD0EntryFailDiag") - sizeof(WCHAR) ||
+        Name->Length == sizeof(L"MtkThermalD0ExitFailDiag") - sizeof(WCHAR);
+    RtlCopyMemory(&PowerRecord, Value, sizeof(PowerRecord));
+    ++PowerRecordWrites;
+    return STATUS_ACCESS_DENIED; /* Telemetry failure must not alter the callback. */
+}
+static VOID TestClosePowerKey(PWDF_DRIVER_GLOBALS Globals, WDFKEY Key) {
+    UNREFERENCED_PARAMETER(Globals);
+    CHECK(Key == HANDLE_OF(WDFKEY, 0x200));
+    ++PowerKeyCloses;
+}
+static VOID CheckPowerRecord(VOID) {
+    ResetFixture();
+    CHECK(NtcPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    ULONG WritesBefore = PowerRecordWrites;
+    CkstStatus = STATUS_IO_TIMEOUT;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_DEVICE_NOT_READY);
+    CHECK(PowerRecordWrites == WritesBefore + 1 && PowerKeyCloses == PowerRecordWrites);
+    CHECK(PowerFailureRecord && PowerRecord.Version == 1 && PowerRecord.Bytes == 48 &&
+          PowerRecord.Stage == ThermalClock && PowerRecord.Status == (ULONG)STATUS_DEVICE_NOT_READY &&
+          PowerRecord.DetailStatus == (ULONG)STATUS_IO_TIMEOUT && PowerRecord.SystemTime == 123456);
+    CkstStatus = STATUS_SUCCESS;
+    CHECK(NtcD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && Device.EnabledPower);
+    Clock = AUXADC_GATE;
+    CHECK(NtcD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS && !Device.EnabledPower);
+    CHECK(PowerFailureRecord && PowerRecord.Stage == ThermalStop && PowerRecord.Status == STATUS_SUCCESS &&
+          PowerRecord.CleanupStatus == (ULONG)STATUS_DEVICE_POWER_FAILURE && PowerKeyCloses == PowerRecordWrites);
+    CHECK(NtcRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
+}
+
 static VOID CheckLvts(VOID) {
     ResetFixture();
     DescriptorCount = NTC_RESOURCE_COUNT;
@@ -1345,6 +1398,10 @@ int TestMain(VOID) {
     TestWdf[WdfTimerCreateTableIndex] = (WDFFUNC)TestTimerCreate;
     TestWdf[WdfWaitLockCreateTableIndex] = (WDFFUNC)TestWaitLockCreate;
     TestWdf[WdfDeviceCreateDeviceInterfaceTableIndex] = (WDFFUNC)TestCreateInterface;
+    TestWdf[WdfDeviceOpenRegistryKeyTableIndex] = (WDFFUNC)TestOpenPowerKey;
+    TestWdf[WdfRegistryAssignValueTableIndex] = (WDFFUNC)TestWritePower;
+    TestWdf[WdfRegistryCloseTableIndex] = (WDFFUNC)TestClosePowerKey;
+    CheckPowerRecord();
 
     for (ULONG Index = 0; Index < ResourceCount; Index++) {
         ResetFixture();
