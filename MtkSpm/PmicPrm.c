@@ -74,7 +74,9 @@ static MTK_GAUGE_CORE PmicBatteryGaugeCore;
 static volatile LONG PmicBatteryCurrentBusy;
 typedef struct {
     uint64_t LeaseToken;
-    MALI_RESULT LastStatus;
+    /* A failing sample can be followed by successful cleanup I/O. Keep
+       the first transport error for result classification. */
+    MALI_RESULT FirstFailure;
 } PMIC_BATTERY_CURRENT_CONTEXT;
 static PMIC_BATTERY_CURRENT_CONTEXT PmicBatteryCurrentContext;
 static int PmicBatteryCurrentRead16(void *Context,uint16_t Address,uint16_t *Value);
@@ -1524,7 +1526,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotSeed(
     Status=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
     if(Status!=MaliOk)goto Exit;
     PmicBatteryCurrentContext.LeaseToken=Lease;
-    PmicBatteryCurrentContext.LastStatus=MaliOk;
+    PmicBatteryCurrentContext.FirstFailure=MaliOk;
     if(PmicBatteryVoltageTrimValid) {
         Trim=PmicBatteryVoltageTrim;
     } else {
@@ -1548,8 +1550,8 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotSeed(
         Retain=TRUE;
         Status=MaliFault;
     } else if(GaugeStatus==MtkGaugeBusy) {
-        Status=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliBusy:PmicBatteryCurrentContext.LastStatus;
-        if(VoltageOnly && PmicBatteryCurrentContext.LastStatus==MaliOk &&
+        Status=PmicBatteryCurrentContext.FirstFailure==MaliOk?MaliBusy:PmicBatteryCurrentContext.FirstFailure;
+        if(VoltageOnly && PmicBatteryCurrentContext.FirstFailure==MaliOk &&
            !PmicBatteryGaugeCore.Owned && !PmicBatteryGaugeCore.Quarantined &&
            MtkGaugeCalibrateVoltage(Sample.BatteryAdcRaw,Sample.ChipTemperatureAdcRaw,
                                     &Trim,&Sample.BatteryVoltageMv)==MtkGaugeOk) {
@@ -1566,7 +1568,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotSeed(
     } else if(GaugeStatus==MtkGaugeInvalid) {
         Status=MaliInvalid;
     } else if(GaugeStatus!=MtkGaugeOk) {
-        Status=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliFault:PmicBatteryCurrentContext.LastStatus;
+        Status=PmicBatteryCurrentContext.FirstFailure==MaliOk?MaliFault:PmicBatteryCurrentContext.FirstFailure;
     } else {
         Status=MaliOk;
     }
@@ -1893,42 +1895,38 @@ Exit:
 static int PmicBatteryCurrentAcquire(void *Context) {
     PMIC_BATTERY_CURRENT_CONTEXT *Battery=Context;
     if(!Battery || Battery->LeaseToken) {
-        if(Battery)Battery->LastStatus=MaliBusy;
+        if(Battery)Battery->FirstFailure=MaliBusy;
         return 0;
     }
-    Battery->LastStatus=MtkSpmPmicPrmAcquireGaugeLease(&Battery->LeaseToken);
-    return Battery->LastStatus==MaliOk;
+    Battery->FirstFailure=MtkSpmPmicPrmAcquireGaugeLease(&Battery->LeaseToken);
+    return Battery->FirstFailure==MaliOk;
 }
 
 static int PmicBatteryCurrentRelease(void *Context) {
     PMIC_BATTERY_CURRENT_CONTEXT *Battery=Context;
-    if(!Battery || !Battery->LeaseToken) {
-        if(Battery)Battery->LastStatus=MaliFault;
-        return 0;
-    }
-    Battery->LastStatus=MtkSpmPmicPrmReleaseGaugeLease(Battery->LeaseToken);
-    if(Battery->LastStatus==MaliOk)Battery->LeaseToken=0;
-    return Battery->LastStatus==MaliOk;
+    if(!Battery || !Battery->LeaseToken)return 0;
+    MALI_RESULT Status=MtkSpmPmicPrmReleaseGaugeLease(Battery->LeaseToken);
+    if(Status==MaliOk)Battery->LeaseToken=0;
+    /* The gauge core independently quarantines any failed release. */
+    return Status==MaliOk;
 }
 
 static int PmicBatteryCurrentRead16(void *Context,uint16_t Address,uint16_t *Value) {
     PMIC_BATTERY_CURRENT_CONTEXT *Battery=Context;
-    if(!Battery || !Battery->LeaseToken) {
-        if(Battery)Battery->LastStatus=MaliFault;
-        return 0;
-    }
-    Battery->LastStatus=MtkSpmPmicPrmGaugeRead16(Battery->LeaseToken,Address,Value);
-    return Battery->LastStatus==MaliOk;
+    if(!Battery)return 0;
+    MALI_RESULT Status=Battery->LeaseToken?
+        MtkSpmPmicPrmGaugeRead16(Battery->LeaseToken,Address,Value):MaliFault;
+    if(Battery->FirstFailure==MaliOk)Battery->FirstFailure=Status;
+    return Status==MaliOk;
 }
 
 static int PmicBatteryCurrentWrite16(void *Context,uint16_t Address,uint16_t Value) {
     PMIC_BATTERY_CURRENT_CONTEXT *Battery=Context;
-    if(!Battery || !Battery->LeaseToken) {
-        if(Battery)Battery->LastStatus=MaliFault;
-        return 0;
-    }
-    Battery->LastStatus=MtkSpmPmicPrmGaugeWrite16(Battery->LeaseToken,Address,Value);
-    return Battery->LastStatus==MaliOk;
+    if(!Battery)return 0;
+    MALI_RESULT Status=Battery->LeaseToken?
+        MtkSpmPmicPrmGaugeWrite16(Battery->LeaseToken,Address,Value):MaliFault;
+    if(Battery->FirstFailure==MaliOk)Battery->FirstFailure=Status;
+    return Status==MaliOk;
 }
 
 MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius) {
@@ -1951,7 +1949,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius) {
     Status=MtkSpmPmicPrmAcquireGaugeLease(&Lease);
     if(Status!=MaliOk)goto Exit;
     PmicBatteryCurrentContext.LeaseToken=Lease;
-    PmicBatteryCurrentContext.LastStatus=MaliOk;
+    PmicBatteryCurrentContext.FirstFailure=MaliOk;
 
     Status=PmicBatteryAdcReadWithLease(Lease,MtkPmicBatteryAdcTemperature,&Thermistor,&Retain);
     if(Status!=MaliOk)goto Release;
@@ -1965,7 +1963,7 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryTemperatureDeciC(int32_t *DeciCelsius) {
     else if(GaugeStatus==MtkGaugeTimeout)Status=MaliTimeout;
     else if(GaugeStatus==MtkGaugeInvalid)Status=MaliInvalid;
     else if(GaugeStatus!=MtkGaugeOk)
-        Status=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliFault:PmicBatteryCurrentContext.LastStatus;
+        Status=PmicBatteryCurrentContext.FirstFailure==MaliOk?MaliFault:PmicBatteryCurrentContext.FirstFailure;
     else Status=MaliOk;
     if(Status!=MaliOk)goto Release;
 
@@ -2009,12 +2007,12 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryCurrentRaw(uint16_t *Raw) {
     case MtkGaugeOk: Result=MaliOk;break;
     case MtkGaugeInvalid: Result=MaliInvalid;break;
     case MtkGaugeBusy:
-        Result=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliBusy:PmicBatteryCurrentContext.LastStatus;
+        Result=PmicBatteryCurrentContext.FirstFailure==MaliOk?MaliBusy:PmicBatteryCurrentContext.FirstFailure;
         break;
     case MtkGaugeTimeout: Result=MaliTimeout;break;
     case MtkGaugeQuarantined: Result=MaliFault;break;
     default:
-        Result=PmicBatteryCurrentContext.LastStatus==MaliOk?MaliFault:PmicBatteryCurrentContext.LastStatus;
+        Result=PmicBatteryCurrentContext.FirstFailure==MaliOk?MaliFault:PmicBatteryCurrentContext.FirstFailure;
         break;
     }
     if(Result==MaliOk)*Raw=Sample;

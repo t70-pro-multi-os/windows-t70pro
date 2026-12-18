@@ -65,6 +65,7 @@ static ULONGLONG Time100ns;
 static uint64_t TimeUs;
 static ULONG GetCalls,LockCalls,UnlockCalls,QueryCalls,InvokeCalls,Stalls;
 static ULONG LockHeld,Found,ForceBusy[32],OtherOwnedClearAfterStalls,ArmOtherOwnedAfterBegin;
+static uint32_t BusyGaugeReadAddress;
 static ULONG CorruptOperation,CorruptOnce,CorruptBusyOperation,CorruptBusyOnce;
 static ULONG CorruptField,CorruptSkip;
 static ULONG NonzeroEfiOperation,NonzeroEfiOnce;
@@ -241,8 +242,11 @@ static NTSTATUS TestInvokeHandler(LPGUID HandlerGuid,PVOID ParameterBuffer,ULONG
         ++OperationCalls[Input.Operation];
     }
     *EfiStatus=0;
-    if(ForceBusy[Input.Operation]) {
-        --ForceBusy[Input.Operation];Request->Result=MtkPmicBrokerResultBusy;
+    if(ForceBusy[Input.Operation] ||
+       (BusyGaugeReadAddress && Input.Operation==MtkPmicBrokerBeginGaugeRead &&
+        Input.Address==BusyGaugeReadAddress)) {
+        if(ForceBusy[Input.Operation])--ForceBusy[Input.Operation];
+        Request->Result=MtkPmicBrokerResultBusy;
         if(CorruptBusyOnce && Input.Operation==CorruptBusyOperation) {
             CorruptBusyOnce=0;Request->Address^=2;
         }
@@ -418,6 +422,7 @@ static void Reset(void) {
     RtlZeroMemory(LastResponse,sizeof(LastResponse));
     RtlZeroMemory(OperationCalls,sizeof(OperationCalls));
     LockHeld=0;Found=1;RtlZeroMemory(ForceBusy,sizeof(ForceBusy));
+    BusyGaugeReadAddress=0;
     OtherOwnedClearAfterStalls=ArmOtherOwnedAfterBegin=0;
     CorruptOperation=CorruptOnce=CorruptBusyOperation=CorruptBusyOnce=CorruptField=CorruptSkip=0;
     NonzeroEfiOperation=NonzeroEfiOnce=0;ReenterOnStall=0;ReenterResult=MaliFault;PmicClientState=0;
@@ -993,6 +998,20 @@ static void BatteryCurrentPrmApi(void) {
           PmicRegisters[0x0D0AU/2U]==1U && WriteCommandCount==0U &&
           !PmicBatteryCurrentContext.LeaseToken && PmicBatteryGaugeCore.Owned==0 &&
           !PmicBatteryGaugeCore.Quarantined && !Core.GaugeLeaseToken);
+    /* An unexecuted FG read may be busy even with a lease. Successful
+       unlatch and lease release must not rewrite that as a hard fault. */
+    Reset();BusyGaugeReadAddress=0x0D0AU;Raw=0xA55AU;
+    CHECK(MtkSpmPmicPrmReadBatteryCurrentRaw(&Raw)==MaliBusy && Raw==0xA55AU &&
+          !PmicBatteryCurrentContext.LeaseToken && !Core.GaugeLeaseToken &&
+          !PmicBatteryGaugeCore.Owned && !PmicBatteryGaugeCore.Quarantined &&
+          WriteCommandCount==0);
+    Reset();BusyGaugeReadAddress=0x0D8AU;Raw=0xA55AU;
+    CHECK(MtkSpmPmicPrmReadBatteryCurrentRaw(&Raw)==MaliBusy && Raw==0xA55AU &&
+          !PmicBatteryCurrentContext.LeaseToken && !Core.GaugeLeaseToken &&
+          !PmicBatteryGaugeCore.Owned && !PmicBatteryGaugeCore.Quarantined &&
+          PmicRegisters[0x0D0AU/2U]==0U && WriteCommandCount==3);
+    BusyGaugeReadAddress=0;PmicRegisters[0x0D8AU/2U]=0x4567U;
+    CHECK(MtkSpmPmicPrmReadBatteryCurrentRaw(&Raw)==MaliOk && Raw==0x4567U);
     CHECK(MtkSpmPmicPrmReadBatteryCurrentRaw(NULL)==MaliInvalid);
     Reset();CurrentIrql=DISPATCH_LEVEL;Raw=0xA55AU;ULONG Gets=GetCalls;
     CHECK(MtkSpmPmicPrmReadBatteryCurrentRaw(&Raw)==MaliInvalid &&
