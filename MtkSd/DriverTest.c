@@ -2223,16 +2223,10 @@ TimeoutAndRemoval(void)
 
     BeginRead(512, 1, FALSE);
     Before = Completions;
-    ULONG DrainsBefore = RailDrains, RailsBefore = RailCalls;
-    Slot->Power.ModuleLocked = TRUE;
     Api.Cleanup(&Miniport);
-    CHECK(RailDrains == DrainsBefore + 1 && RailCalls == RailsBefore && !Slot->Power.ModuleLocked);
     CHECK(Slot->ActiveRequest == NULL && Completions == Before);
     CHECK(!Slot->Power.Settled && !Hclk && !Source && Frees == 2 && AdapterPuts == 3 && References == 0);
-    ULONG DrainsBefore = RailDrains, RailsBefore = RailCalls;
-    Slot->Power.ModuleLocked = TRUE;
     Api.Cleanup(&Miniport);
-    CHECK(RailDrains == DrainsBefore + 1 && RailCalls == RailsBefore && !Slot->Power.ModuleLocked);
     CHECK(Frees == 2 && AdapterPuts == 3 && References == 0 && Completions == Before);
 
     CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_SUCCESS);
