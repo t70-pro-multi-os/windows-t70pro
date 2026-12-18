@@ -1146,6 +1146,34 @@ static VOID AidingTest(void) {
 }
 
 /* The MNL_HOST_LOWER implementation against the supplier model. */
+static VOID LowerCloseFailureTest(void) {
+  MNL_HOST_LOWER L; GN_LOWER *W=&Device.Lower;
+  Bring(0x44); GnLowerFill(W,&L);
+  CHECK(L.Open(W,MTK_RADIO_FUNCTION_GPS)==MNL_OK);
+  ULONG Session=W->Fn[0].Handle.Session, Opens=Mc.Calls[1], Closes=Mc.Calls[2];
+  Mc.Fn[2].CloseFail=STATUS_DEVICE_BUSY; Mc.Fn[2].CloseFailTimes=2;
+  CHECK(L.Close(W,MTK_RADIO_FUNCTION_GPS)==MNL_E_LOWER &&
+        W->Fn[0].Open && W->Fn[0].Broken && W->Fn[0].Handle.Session==Session && Mc.Fn[2].Open);
+  CHECK(L.Write(W,MTK_RADIO_FUNCTION_GPS,"x",1,100)==MNL_E_RESET && !Mc.Calls[3]);
+  CHECK(L.Open(W,MTK_RADIO_FUNCTION_GPS)==MNL_E_LOWER && Mc.Calls[1]==Opens &&
+        Mc.Calls[2]==Closes+2 && W->Fn[0].Handle.Session==Session && Mc.Fn[2].Open &&
+        W->Stats.CloseFailures==2 && W->Stats.LastStatus==STATUS_DEVICE_BUSY);
+  CHECK(L.Open(W,MTK_RADIO_FUNCTION_GPS)==MNL_OK && Mc.Calls[1]==Opens+1 &&
+        Mc.Calls[2]==Closes+3 && Mc.Closes[2]==1 && W->Fn[0].Open &&
+        !W->Fn[0].Broken && W->Fn[0].Handle.Session!=Session);
+  Session=W->Fn[0].Handle.Session; Opens=Mc.Calls[1];
+  /* STATUS_TIMEOUT is nonnegative, but is not a successful CLOSE. */
+  Mc.Fn[2].CloseFail=STATUS_TIMEOUT; Mc.Fn[2].CloseFailTimes=1;
+  CHECK(L.Open(W,MTK_RADIO_FUNCTION_GPS)==MNL_E_TIMEOUT && Mc.Calls[1]==Opens &&
+        W->Fn[0].Handle.Session==Session && W->Fn[0].Broken &&
+        W->Stats.LastStatus==STATUS_TIMEOUT);
+  Mc.Fn[2].CloseFail=STATUS_DEVICE_REMOVED; Mc.Fn[2].CloseFailTimes=1;
+  CHECK(L.Open(W,MTK_RADIO_FUNCTION_GPS)==MNL_E_LOWER && Mc.Calls[1]==Opens &&
+        !W->Fn[0].Open && !W->Fn[0].Handle.Session);
+  GnLowerCloseTarget(W);
+  CHECK(!W->TargetOpen && !Mc.Fn[2].Open && L.Open(W,MTK_RADIO_FUNCTION_GPS)==MNL_E_RESET);
+}
+
 static VOID LowerTest(void) {
   MNL_HOST_LOWER L; GN_LOWER *W=&Device.Lower; static UCHAR Data[6000],Back[64]; MTK_RADIO_INFO Info; MTK_RADIO_HANDLE Old;
   GN_LOWER_FUNCTION Saved; ULONG I; ULONGLONG T; uint32_t Rx,Address; ULONG_PTR Bytes;
@@ -1370,6 +1398,7 @@ int TestMain(void) {
   FailureTest();
   AidingTest();
   LowerTest();
+  LowerCloseFailureTest();
   PowerTest();
   PowerFailureTest();
   DecoderSample();

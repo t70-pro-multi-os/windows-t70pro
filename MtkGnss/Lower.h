@@ -16,9 +16,11 @@
  *   target closes or when GnLowerAbortReads was called.
  * - Writes are split at the MaxWrite the supplier reported and retried
  *   with bounded backoff while the supplier reports no STP window.
- * - A CLOSE only names the session this client opened; local state is
- *   cleared only while it still holds that session, so a late CLOSE can
- *   never drop a newer open.
+ * - A CLOSE only names the session this client opened. Do not reuse a
+ *   closing handle for I/O. Keep it for retry after an ambiguous result,
+ *   and do not send OPEN before the prior session has been resolved.
+ *   Confirmed release, stale handle, or terminal loss clears only the
+ *   matching session. Closing the target drops all local handles.
  * - Reset: STATUS_CONNECTION_RESET, STATUS_INVALID_HANDLE or, for data
  *   I/O, STATUS_DATA_OVERRUN (an exhausted receive buffer fails the channel
  *   until CLOSE and OPEN), and the RESET_START, RESET_FAIL and STOPPING

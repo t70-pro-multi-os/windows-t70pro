@@ -263,22 +263,35 @@ static int GnLowerMnlQuery(void *Context,void *Info,uint32_t Size) {
   return MNL_OK;
 }
 static int GnLowerCloseIndex(GN_LOWER *L,int Index) {
-  MTK_RADIO_HANDLE H; ULONG_PTR Bytes; NTSTATUS S; BOOLEAN Held;
+  MTK_RADIO_HANDLE H; ULONG_PTR Bytes; NTSTATUS S; BOOLEAN Held, Acknowledged, Gone;
   WdfSpinLockAcquire(L->Lock);
   Held=L->Fn[Index].Open; H=L->Fn[Index].Handle;
+  /* A CLOSE can fail without being posted. Keep the handle for cleanup,
+   * but don't let the engine use it for data again once closing starts. */
+  if (Held) L->Fn[Index].Broken=TRUE;
   WdfSpinLockRelease(L->Lock);
   if (!Held) return MNL_OK;
   S=GnLowerSend(L,IOCTL_MTK_RADIO_CLOSE,&H,sizeof(H),NULL,0,MTK_RADIO_CLOSE_TIMEOUT_MS+GN_LOWER_MARGIN_MS,&Bytes);
+  Acknowledged=S==STATUS_SUCCESS || S==STATUS_INVALID_HANDLE;
+  Gone=S==STATUS_CONNECTION_RESET || S==STATUS_FILE_CLOSED ||
+       S==STATUS_DEVICE_REMOVED || S==STATUS_DELETE_PENDING || S==STATUS_NO_SUCH_DEVICE;
   WdfSpinLockAcquire(L->Lock);
   L->Stats.Closes++;
   if (S==STATUS_INVALID_HANDLE) L->Stats.CloseStale++;
-  else if (!NT_SUCCESS(S)) L->Stats.CloseFailures++;
-  /* A session is never reused after its CLOSE, whatever the result. Only
-   * forget the session this CLOSE named. */
-  if (L->Fn[Index].Open && L->Fn[Index].Handle.Session==H.Session) RtlZeroMemory(&L->Fn[Index],sizeof(L->Fn[Index]));
+  else if (S!=STATUS_SUCCESS) {
+    L->Stats.CloseFailures++;
+    L->Stats.LastStatus=S;
+    L->Stats.LastIoctl=IOCTL_MTK_RADIO_CLOSE;
+  }
+  /* On BUSY, timeout or ambiguous failure, the supplier can still own
+   * this session. A successful retry or target file cleanup resolves it. */
+  if ((Acknowledged || Gone) && L->Fn[Index].Open && L->Fn[Index].Handle.Session==H.Session &&
+      L->Fn[Index].Handle.Generation==H.Generation)
+    RtlZeroMemory(&L->Fn[Index],sizeof(L->Fn[Index]));
   WdfSpinLockRelease(L->Lock);
-  if (NT_SUCCESS(S) || S==STATUS_INVALID_HANDLE) return MNL_OK;
-  return S==STATUS_IO_TIMEOUT?MNL_E_TIMEOUT:MNL_E_LOWER;
+  if (Acknowledged) return MNL_OK;
+  if (S==STATUS_CONNECTION_RESET) return MNL_E_RESET;
+  return (S==STATUS_IO_TIMEOUT || S==STATUS_TIMEOUT)?MNL_E_TIMEOUT:MNL_E_LOWER;
 }
 static int GnLowerMnlOpen(void *Context,uint32_t Function) {
   GN_LOWER *L=Context; int Index=GnLowerIndex(Function); MTK_RADIO_OPEN_PARAM P; MTK_RADIO_SESSION R;
@@ -294,14 +307,26 @@ static int GnLowerMnlOpen(void *Context,uint32_t Function) {
   WdfSpinLockRelease(L->Lock);
   if (!Ready) return MNL_E_RESET;
   if (!Offered) return MNL_E_INVALID;
-  if (Held) (void)GnLowerCloseIndex(L,Index);
+  if (Held) {
+    int Result=GnLowerCloseIndex(L,Index);
+    if (Result!=MNL_OK) return Result;
+  }
   RtlZeroMemory(&P,sizeof(P)); RtlZeroMemory(&R,sizeof(R));
   P.Size=sizeof(P); P.Version=MTK_RADIO_IO_VERSION; P.Function=Function;
   S=GnLowerSend(L,IOCTL_MTK_RADIO_OPEN,&P,sizeof(P),&R,sizeof(R),MTK_RADIO_OPEN_TIMEOUT_MS+GN_LOWER_MARGIN_MS,&Bytes);
   if (NT_SUCCESS(S) && (Bytes!=sizeof(R) || R.Handle.Function!=Function || !R.Handle.Session || !R.Handle.Generation ||
       !R.MaxWrite || R.MaxWrite>MTK_RADIO_MAX_WRITE || !R.MaxRead || R.MaxRead>MTK_RADIO_MAX_READ)) {
-    /* Malformed reply: give the session back if it looks like one. */
-    if (R.Handle.Function==Function && R.Handle.Session) { MTK_RADIO_HANDLE H=R.Handle; (void)GnLowerSend(L,IOCTL_MTK_RADIO_CLOSE,&H,sizeof(H),NULL,0,MTK_RADIO_CLOSE_TIMEOUT_MS+GN_LOWER_MARGIN_MS,&Bytes); }
+    /* A malformed reply may still name an allocated supplier session.
+     * Track a recognizable handle as cleanup-only if its CLOSE fails. */
+    if (Bytes>=sizeof(R.Handle) && R.Handle.Function==Function && R.Handle.Session) {
+      WdfSpinLockAcquire(L->Lock);
+      if (!L->Fn[Index].Open) {
+        L->Fn[Index].Handle=R.Handle;
+        L->Fn[Index].Open=L->Fn[Index].Broken=TRUE;
+      }
+      WdfSpinLockRelease(L->Lock);
+      (void)GnLowerCloseIndex(L,Index);
+    }
     S=STATUS_DEVICE_PROTOCOL_ERROR;
   }
   WdfSpinLockAcquire(L->Lock);

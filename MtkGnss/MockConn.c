@@ -32,6 +32,8 @@ typedef struct {
   ULONG RxLength;
   NTSTATUS OpenFail;
   ULONG OpenFailTimes;
+  NTSTATUS CloseFail;
+  ULONG CloseFailTimes;
 } MC_FUNCTION;
 
 typedef struct {
@@ -261,6 +263,10 @@ static NTSTATUS MockSendSync(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T,WDFREQUEST R,UL
       F=&Mc.Fn[H->Function];
       /* Function and Session; Generation is ignored. */
       if (!F->Open || F->Other || F->Session!=H->Session) { Mc.StaleCloses++; return STATUS_INVALID_HANDLE; }
+      if (F->CloseFailTimes) {
+        F->CloseFailTimes--;
+        return F->CloseFail;
+      }
       F->Open=FALSE; Mc.Closes[H->Function]++;
       return STATUS_SUCCESS;
     }
