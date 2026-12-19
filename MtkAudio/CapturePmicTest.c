@@ -195,6 +195,21 @@ static void HeadphoneSessions(void){
   CHECK(MtkHeadphoneCodecStop(Headphone)==STATUS_SUCCESS&&!Headphone->Touched);
   CHECK(!(Registers[0x2408]&0x0fff)&&(Registers[0x2240]&1));
   CHECK(MtkHeadphoneCodecClose(Headphone)==STATUS_SUCCESS);
+
+  /* A disable write whose reply is lost does not stop the hard disable: the
+   * next write settles it and every later step still runs. */
+  Reset();IgnoreWrite=0x223e;
+  CHECK(MtkHeadphoneCodecOpen(NULL,&Headphone)==STATUS_SUCCESS);
+  CHECK(MtkHeadphoneCodecStart(Headphone)==STATUS_IO_DEVICE_ERROR&&Headphone->Touched);
+  CHECK((Registers[0x07ac]&0x2000)&&!(Registers[0x2422]&0x10));
+  IgnoreWrite=0;
+  RefuseOperation=MtkPmicBrokerStep;RefuseInvoke=1;RefuseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  CHECK(MtkHeadphoneCodecStop(Headphone)==STATUS_IO_DEVICE_ERROR&&Headphone->Touched);
+  CHECK(!Headphone->Pmic.Uncertain&&!(Registers[0x07ac]&0x2000)&&(Registers[0x2422]&0x10)&&
+        (Registers[0x220c]&0x66)==0x66&&(Registers[0x2240]&1));
+  CHECK(MtkHeadphoneCodecStop(Headphone)==STATUS_SUCCESS&&!Headphone->Touched);
+  CHECK(!(Registers[0x2408]&0x0fff));
+  CHECK(MtkHeadphoneCodecClose(Headphone)==STATUS_SUCCESS&&!Broker.AudioLeaseToken&&Locks==Unlocks);
 }
 
 typedef struct {

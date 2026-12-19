@@ -39,7 +39,9 @@ static NTSTATUS Run(MTK_HEADPHONE_CODEC *Codec,const MTK_HP_STEP *Steps,
     const MTK_HP_STEP *S=&Steps[Index];
     NTSTATUS R=S->Address?Set(Codec,S->Address,S->Mask,S->Value):Delay(S->Value);
     if (First==STATUS_SUCCESS && R!=STATUS_SUCCESS) First=R;
-    if (R!=STATUS_SUCCESS && (!Continue || Codec->Pmic.Uncertain)) break;
+    /* A write whose reply was lost is settled by the next lease call, so a
+     * hard disable goes on through every later step. */
+    if (R!=STATUS_SUCCESS && !Continue) break;
   }
   return First;
 }
