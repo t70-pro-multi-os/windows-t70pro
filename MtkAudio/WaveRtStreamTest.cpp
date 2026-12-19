@@ -23,7 +23,7 @@ class Port:public IPortWaveRTStream{
 public:ULONG Refs=1;bool Allow=false;MDL M={};alignas(PAGE_SIZE) unsigned char Bytes[8192];ULONG PageFrees=0;
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  PMDL AllocateContiguousPagesForMdl(PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,size_t N)override{PageAttempts++;M.ByteCount=(ULONG)N;return Allow?&M:nullptr;}
- void *MapAllocatedPages(PMDL Mdl,MEMORY_CACHING_TYPE C)override{assert(Mdl==&M&&C==MmCached);return Bytes;}
+ void *MapAllocatedPages(PMDL Mdl,MEMORY_CACHING_TYPE C)override{assert(Mdl==&M&&C==MmWriteCombined);return Bytes;}
  void UnmapAllocatedPages(void *V,PMDL Mdl)override{assert(V==Bytes&&Mdl==&M);}
  void FreePagesFromMdl(PMDL Mdl)override{assert(Mdl==&M);PageFrees++;}
  ULONG GetPhysicalPagesCount(PMDL)override{return M.ByteCount/PAGE_SIZE;}

@@ -17,7 +17,7 @@ public:
   if(Fail==2)M.Next=&M;if(Fail==3)M.ByteOffset=1;if(Fail==4)--M.ByteCount;return &M;
  }
  ULONG GetPhysicalPagesCount(PMDL X)override{C(X==&M);return M.ByteCount/PAGE_SIZE+(Fail==5);}
- void *MapAllocatedPages(PMDL X,MEMORY_CACHING_TYPE T)override{C(X==&M&&T==MmCached);Map++;if(Fail==6)return nullptr;return Ram+(Fail==7);}
+ void *MapAllocatedPages(PMDL X,MEMORY_CACHING_TYPE T)override{C(X==&M&&T==MmWriteCombined);Map++;if(Fail==6)return nullptr;return Ram+(Fail==7);}
  void UnmapAllocatedPages(void *P,PMDL X)override{C(X==&M&&P==Ram+(Fail==7));C(Free<Alloc);Unmap++;}
  void FreePagesFromMdl(PMDL X)override{C(X==&M);Free++;}
 };
@@ -38,7 +38,7 @@ int main(){
   if(N<sizeof P.Ram)C(P.Ram[N]==0xa5);
   C(MtkWaveRtMdlAcquire(&O,&P,N)==STATUS_INVALID_DEVICE_STATE);
   C(MtkWaveRtMdlEnd(&O)==STATUS_INVALID_DEVICE_STATE);
-  C(MtkWaveRtMdlBegin(&O,&V)==0);C(V.Mdl==&P.M&&V.Cpu==P.Ram&&V.Bytes==N&&V.CpuCache==MmCached);
+  C(MtkWaveRtMdlBegin(&O,&V)==0);C(V.Mdl==&P.M&&V.Cpu==P.Ram&&V.Bytes==N&&V.CpuCache==MmWriteCombined);
   C(MtkWaveRtMdlRelease(&O)==STATUS_INVALID_DEVICE_STATE);C(P.Refs==2);
   C(MtkWaveRtMdlBegin(&O,&V)==0);C(O.Uses==2);C(MtkWaveRtMdlEnd(&O)==0);C(MtkWaveRtMdlEnd(&O)==0);
   C(MtkWaveRtMdlBegin(&O,reinterpret_cast<MTK_WAVERT_MDL_VIEW *>(&O))==STATUS_INVALID_PARAMETER);

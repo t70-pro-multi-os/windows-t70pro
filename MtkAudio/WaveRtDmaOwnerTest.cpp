@@ -15,7 +15,7 @@ static NTSTATUS Create(PDMA_ADAPTER A,PMDL M,DMA_COMMON_BUFFER_EXTENDED_CONFIGUR
  Creates++;Out->QuadPart=(int64_t)Address;if(RaiseOnCreate)Irql=2;return Result;
 }
 static void Free(PDMA_ADAPTER A,ULONG N,PHYSICAL_ADDRESS L,void *Cpu,BOOLEAN Cache){
- C(A==Expected&&N==Backing->Bytes&&(uint64_t)L.QuadPart==Address&&Cpu==Backing->Cpu&&Cache==TRUE);C(Backing->Uses>0);Frees++;if(RaiseOnFree)Irql=2;
+ C(A==Expected&&N==Backing->Bytes&&(uint64_t)L.QuadPart==Address&&Cpu==Backing->Cpu&&Cache==FALSE);C(Backing->Uses>0);Frees++;if(RaiseOnFree)Irql=2;
 }
 int main(){
  alignas(PAGE_SIZE) static uint8_t Ram[196608];MDL M={};M.ByteCount=4096;

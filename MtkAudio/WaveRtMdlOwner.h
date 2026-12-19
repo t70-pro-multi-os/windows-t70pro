@@ -6,8 +6,10 @@
 /* Explicit real PortStream provider, PASSIVE_LEVEL, externally serialized and non-reentrant.
  * Zero owner, nonpaged stable/disjoint storage. No destructor auto-release.
  * Dedicated whole pages only, <=196608 bytes, all zeroed before publication.
- * Cached CPU mapping is NOT a DMA/coherency promise. No logical DMA address is
- * produced; NEVER use MDL CPU physical addresses as DL1 device addresses.
+ * The CPU mapping is write-combined: the AFE memif DMA does not snoop CPU
+ * caches, and the stock AFE maps its DMA buffers pgprot_writecombine. No
+ * logical DMA address is produced; NEVER use MDL CPU physical addresses as
+ * DL1 device addresses.
  * View must be valid aligned ordinary output storage disjoint from Owner,
  * MDL/PFN storage, PortStream object and CPU mapping. Only owner/CPU overlap
  * is checked dynamically; opaque provider allocation sizes are not guessed.

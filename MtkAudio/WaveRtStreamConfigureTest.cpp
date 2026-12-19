@@ -30,7 +30,7 @@ class FakePort final:public IPortWaveRTStream{
 public:ULONG Refs=1,Frees=0;MDL M={};alignas(PAGE_SIZE) unsigned char Bytes[4096];
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  PMDL AllocateContiguousPagesForMdl(PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,size_t N)override{C(N==4096);M.ByteCount=4096;return &M;}
- void *MapAllocatedPages(PMDL,MEMORY_CACHING_TYPE T)override{C(T==MmCached);return Bytes;}
+ void *MapAllocatedPages(PMDL,MEMORY_CACHING_TYPE T)override{C(T==MmWriteCombined);return Bytes;}
  void UnmapAllocatedPages(void *V,PMDL P)override{C(V==Bytes&&P==&M);}
  void FreePagesFromMdl(PMDL P)override{C(P==&M);Frees++;}
  ULONG GetPhysicalPagesCount(PMDL)override{return 1;}

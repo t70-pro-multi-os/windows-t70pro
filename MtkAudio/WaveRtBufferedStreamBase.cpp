@@ -44,7 +44,9 @@ NTSTATUS MtkWaveRtBufferedStreamBase::AllocateAudioBuffer(ULONG N,PMDL *M,ULONG 
   return T->LastStatus; // Partial hardware application: explicit recovery only.
  }
  T->Published=T->Pages.Mdl;T->PublishedBytes=T->Pages.Bytes;
- *M=T->Published;*Size=T->PublishedBytes;*Offset=0;*Cache=MmCached;
+ // The client maps the buffer as the driver does: the AFE DMA does not snoop
+ // CPU caches, so a cached client view would leave samples in its cache.
+ *M=T->Published;*Size=T->PublishedBytes;*Offset=0;*Cache=MmWriteCombined;
  T->LastStatus=STATUS_SUCCESS;return STATUS_SUCCESS;
 }
 void MtkWaveRtBufferedStreamBase::FreeAudioBuffer(PMDL M,ULONG N){

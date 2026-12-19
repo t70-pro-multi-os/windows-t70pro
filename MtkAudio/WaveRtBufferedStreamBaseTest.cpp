@@ -26,7 +26,7 @@ class FakePort final:public IPortWaveRTStream{
 public:ULONG Refs=1,Frees=0;bool AllocFail=false,MapFail=false;MDL M={};alignas(PAGE_SIZE) unsigned char Bytes[196608];
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  PMDL AllocateContiguousPagesForMdl(PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,size_t N)override{C(N==ExpectedBytes);if(AllocFail)return nullptr;M.ByteCount=(ULONG)N;return &M;}
- void *MapAllocatedPages(PMDL,MEMORY_CACHING_TYPE T)override{C(T==MmCached);return MapFail?nullptr:Bytes;}
+ void *MapAllocatedPages(PMDL,MEMORY_CACHING_TYPE T)override{C(T==MmWriteCombined);return MapFail?nullptr:Bytes;}
  void UnmapAllocatedPages(void *V,PMDL P)override{C(V==Bytes&&P==&M);}
  void FreePagesFromMdl(PMDL P)override{C(P==&M);Frees++;}
  ULONG GetPhysicalPagesCount(PMDL)override{return M.ByteCount/PAGE_SIZE;}
@@ -68,7 +68,7 @@ int main(){
    C(S.Recover()==STATUS_NOT_SUPPORTED&&T.LifetimeHeld);
    S.RecoveryStatus=0;C(S.Recover()==0&&!T.LifetimeHeld&&Port.Refs==1&&!S.Pins);
   }else{
-   C(Status==0&&Out==T.Pages.Mdl&&Size==4096&&Offset==0&&Cache==MmCached&&Calls==12);
+   C(Status==0&&Out==T.Pages.Mdl&&Size==4096&&Offset==0&&Cache==MmWriteCombined&&Calls==12);
    C(S.Recover()==STATUS_INVALID_DEVICE_STATE&&S.RecoveryCalls==0&&T.LastStatus==STATUS_INVALID_DEVICE_STATE); // PortCls has not freed it.
    I->FreeAudioBuffer(Out,Size-1);C(T.LastStatus==STATUS_INVALID_PARAMETER&&T.LifetimeHeld&&!T.FreeRequested);
    I->FreeAudioBuffer(Out,Size);C(T.LastStatus==STATUS_NOT_SUPPORTED&&T.LifetimeHeld&&T.FreeRequested&&S.Pins==1);

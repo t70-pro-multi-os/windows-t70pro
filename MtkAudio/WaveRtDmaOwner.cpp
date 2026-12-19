@@ -10,8 +10,9 @@ NTSTATUS MtkWaveRtDmaRelease(MTK_WAVERT_DMA_OWNER *O){
  }
  if(!O->Backing||!O->Adapter||!O->Free)return STATUS_INVALID_DEVICE_STATE;
  if(O->Mapped){
-  /* Cached ordinary WaveRT page mapping; borrowed backing is not freed here. */
-  O->Free(O->Adapter,O->View.Bytes,O->Logical,O->View.Cpu,TRUE);
+  /* Write-combined (not cached) WaveRT page mapping; borrowed backing is not
+   * freed here. */
+  O->Free(O->Adapter,O->View.Bytes,O->Logical,O->View.Cpu,FALSE);
   O->Mapped=false;
  }
  NTSTATUS S=MtkWaveRtMdlEnd(O->Backing);
@@ -29,7 +30,7 @@ NTSTATUS MtkWaveRtDmaAcquire(MTK_WAVERT_DMA_OWNER *O,MTK_WAVERT_MDL_OWNER *B,PDM
  MTK_WAVERT_MDL_VIEW V={};NTSTATUS S=MtkWaveRtMdlBegin(B,&V);
  if(!NT_SUCCESS(S))return S;
  O->Backing=B;O->Adapter=A;O->Free=Ops->FreeCommonBuffer;O->View=V;O->LeaseHeld=true;
- if(!V.Mdl||!V.Cpu||V.CpuCache!=MmCached||!V.Bytes||V.Bytes%PAGE_SIZE||
+ if(!V.Mdl||!V.Cpu||V.CpuCache!=MmWriteCombined||!V.Bytes||V.Bytes%PAGE_SIZE||
     ((uintptr_t)V.Cpu)%PAGE_SIZE||V.Mdl->Next||MmGetMdlByteOffset(V.Mdl)||MmGetMdlByteCount(V.Mdl)!=V.Bytes){
   S=STATUS_INVALID_PARAMETER;
  }else{

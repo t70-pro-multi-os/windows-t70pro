@@ -14,14 +14,16 @@ NTSTATUS MtkWaveRtMdlAcquire(MTK_WAVERT_MDL_OWNER *O,IPortWaveRTStream *P,ULONG 
  if(M->Next||MmGetMdlByteOffset(M)||MmGetMdlByteCount(M)!=N||P->GetPhysicalPagesCount(M)!=N/PAGE_SIZE){
   P->FreePagesFromMdl(M);P->Release();return STATUS_DEVICE_DATA_ERROR;
  }
- void *Cpu=P->MapAllocatedPages(M,MmCached);
+ void *Cpu=P->MapAllocatedPages(M,MmWriteCombined);
  if(!Cpu){P->FreePagesFromMdl(M);P->Release();return STATUS_INSUFFICIENT_RESOURCES;}
  uintptr_t A=(uintptr_t)Cpu,B=(uintptr_t)O;
  if(A%PAGE_SIZE||N>UINTPTR_MAX-A||sizeof(*O)>UINTPTR_MAX-B||
     (A<B+sizeof(*O)&&B<A+N)){
   P->UnmapAllocatedPages(Cpu,M);P->FreePagesFromMdl(M);P->Release();return STATUS_DEVICE_DATA_ERROR;
  }
- /* Actual page allocation, cached ordinary RAM, not existing Device Memory. */
+ /* Actual page allocation: ordinary RAM mapped write-combined (Normal
+  * non-cacheable), not existing Device Memory. CPU stores reach RAM where the
+  * non-snooping AFE DMA reads them, with no cache maintenance. */
  memset(Cpu,0,N);
  O->Port=P;O->Mdl=M;O->Cpu=Cpu;O->Bytes=N;O->Uses=0;
  return STATUS_SUCCESS;
@@ -34,7 +36,7 @@ NTSTATUS MtkWaveRtMdlBegin(MTK_WAVERT_MDL_OWNER *O,MTK_WAVERT_MDL_VIEW *V){
  if(!Live(O)||O->Uses==UINT32_MAX)return STATUS_INVALID_DEVICE_STATE;
  uintptr_t Cpu=(uintptr_t)O->Cpu;
  if(O->Bytes>UINTPTR_MAX-Cpu||(B<Cpu+O->Bytes&&Cpu<B+sizeof(*V)))return STATUS_INVALID_PARAMETER;
- ++O->Uses;*V={O->Mdl,O->Cpu,O->Bytes,MmCached};return STATUS_SUCCESS;
+ ++O->Uses;*V={O->Mdl,O->Cpu,O->Bytes,MmWriteCombined};return STATUS_SUCCESS;
 }
 NTSTATUS MtkWaveRtMdlEnd(MTK_WAVERT_MDL_OWNER *O){
  if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;

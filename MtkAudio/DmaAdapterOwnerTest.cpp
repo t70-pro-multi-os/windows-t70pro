@@ -33,7 +33,7 @@ static NTSTATUS Map(PDMA_ADAPTER A,PMDL M,DMA_COMMON_BUFFER_EXTENDED_CONFIGURATI
  if(RaiseCreate)Irql=2;return MapResult;
 }
 static void Unmap(PDMA_ADAPTER A,ULONG N,PHYSICAL_ADDRESS L,void *Cpu,BOOLEAN Cache){
- C(A==&Adapter&&N==4096&&L.QuadPart==0x100000000LL&&Cpu==Backing->Cpu&&Cache==TRUE);
+ C(A==&Adapter&&N==4096&&L.QuadPart==0x100000000LL&&Cpu==Backing->Cpu&&Cache==FALSE);
  C(AdapterOwner->Users==1&&Backing->Uses==1);++Unmaps;if(RaiseFree)Irql=2;
 }
 int main(){

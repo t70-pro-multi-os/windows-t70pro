@@ -39,7 +39,7 @@ class PortStream:public IPortWaveRTStream{
 public:ULONG Refs=1,Frees=0;bool Mapped=false;MDL M={};alignas(PAGE_SIZE) unsigned char Bytes[4096];
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  PMDL AllocateContiguousPagesForMdl(PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,size_t N)override{C(N==4096);if(AdmissionCase==1)return nullptr;M.ByteCount=4096;return &M;}
- void *MapAllocatedPages(PMDL,MEMORY_CACHING_TYPE Caching)override{C(Caching==MmCached);if(AdmissionCase==2)return nullptr;Mapped=true;return Bytes;}
+ void *MapAllocatedPages(PMDL,MEMORY_CACHING_TYPE Caching)override{C(Caching==MmWriteCombined);if(AdmissionCase==2)return nullptr;Mapped=true;return Bytes;}
  void UnmapAllocatedPages(void *,PMDL)override{C(!DmaLive&&Mapped);Mapped=false;}
  void FreePagesFromMdl(PMDL)override{C(!DmaLive&&!Mapped);Frees++;}
  ULONG GetPhysicalPagesCount(PMDL)override{return 1;}
