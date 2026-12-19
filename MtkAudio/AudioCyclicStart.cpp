@@ -490,6 +490,24 @@ public:
   auto Mapping=static_cast<MTK_AFE_MAPPED_IO *>(C);
   InterlockedExchange(&Mapping->AccessClosed,1);return STATUS_SUCCESS;
  }
+ // GSIV 266 is an exclusive level line and a sealed ISR returns FALSE. Under
+ // the AFE interrupt lock, while the domain is still verified, turn the owned
+ // IRQ0/IRQ13/IRQ14 off (AFE_IRQ_MCU_CON0) and clear every enabled pending
+ // MCU status (AFE_IRQ_STATUS_BITS, as stock mt6789_afe_irq_handler) before
+ // closing access, so a stop that failed to clear an enable cannot leave the
+ // line asserted for an ISR that may no longer touch the AFE.
+ static NTSTATUS SealQuietAccess(void *C){
+  auto Mapping=static_cast<MTK_AFE_MAPPED_IO *>(C);
+  if(!InterlockedCompareExchange(&Mapping->AccessClosed,0,0)){
+   uint32_t On=0,Enabled=0,Status=0;
+   if(MtkAfeMappedRead32(Mapping,0x3a0,&On)==0&&(On&0x6001u))
+    (void)MtkAfeMappedWrite32(Mapping,0x3a0,On&~0x6001u);
+   if(MtkAfeMappedRead32(Mapping,0x3b4,&Enabled)==0&&MtkAfeMappedRead32(Mapping,0x3a4,&Status)==0&&
+      (Enabled&Status&0x87ffffffu))
+    (void)MtkAfeMappedWrite32(Mapping,0x3a8,Enabled&Status&0x87ffffffu);
+  }
+  return SealAccess(C);
+ }
  // PortCls has paused the streams before sleep. Close MMIO admission under
  // the interrupt lock so an already running DL1 ISR finishes before the seal.
  // A disconnected or faulted source still needs the ordinary access gate.
@@ -513,7 +531,7 @@ public:
    auto &B=Board;
    const bool IrqSealAttempted=B.Started&&B.Irq.Initialized;
    const NTSTATUS IrqSeal=IrqSealAttempted?
-    MtkAfeIrqRecoveryExecute(&B.Irq,SealAccess,&B.Mapping.Mapping):STATUS_SUCCESS;
+    MtkAfeIrqRecoveryExecute(&B.Irq,SealQuietAccess,&B.Mapping.Mapping):STATUS_SUCCESS;
    const bool Fallback=!IrqSealAttempted||IrqSeal!=STATUS_SUCCESS;
    if(Fallback)SealAccess(&B.Mapping.Mapping);
    MtkAudioTracePower(Previous,Next,MtkAudioPowerTraceSeal,IrqSeal,IrqSealAttempted,Fallback);
