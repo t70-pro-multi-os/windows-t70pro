@@ -619,6 +619,22 @@ MG_STATUS MgStart(MG_CORE *C) {
     S=Read(C,EINT,DOMAIN+B*4,&D); if (S!=MgOk) return S;
     if ((D&Required)!=Required) return MgNotReady;
   }
+  /* EINT126..159 other than EINT137 have no client here, yet GSIV 276 is the
+   * level parent of every AP-domain line. Stock mtk_eint_irq_handler services
+   * every pending line and handle_level_irq masks one nobody requested, so
+   * stock never holds the parent high. Lines in another domain cannot reach
+   * the AP parent; mask the AP-domain ones firmware left unmasked so they
+   * cannot either, and read the mask back. */
+  for (B=3;B<5;B++) {
+    uint32_t Foreign=~(B==MG_PMIC_EINT_BANK?IrqMask(B)|MG_PMIC_EINT_BIT:IrqMask(B));
+    S=Read(C,EINT,DOMAIN+B*4,&D); if (S!=MgOk) return S;
+    S=Read(C,EINT,MASK+B*4,&M); if (S!=MgOk) return S;
+    Foreign&=D&~M;
+    if (!Foreign) continue;
+    S=BankWrite(C,MASK_SET,B,Foreign); if (S!=MgOk) return S;
+    S=Read(C,EINT,MASK+B*4,&M); if (S!=MgOk) return S;
+    if ((M&Foreign)!=Foreign) return MgNotReady;
+  }
   C->Active=1; return MgOk;
 }
 MG_STATUS MgGpsLnaAcquire(MG_CORE *C,unsigned Pin) {

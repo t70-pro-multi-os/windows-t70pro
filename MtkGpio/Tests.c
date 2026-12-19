@@ -193,6 +193,17 @@ static void PmicFailures(void) {
   CHECK(MgInitialize(&Core,&Io)==MgOk);
   CHECK(MgStart(&Core)==MgNotReady && !Core.Active && !(Registers[1][0x80/4+H]&Bit));
 
+  /* An unused AP-domain line past EINT125 left unmasked is masked at start;
+   * the same line in another domain is left to its owner. */
+  ResetRegisters(); Registers[1][0x80/4+3]&=~(1U<<31); Registers[1][0x80/4+H]&=~((1U<<3)|(1U<<5));
+  Registers[1][0x400/4+H]&=~(1U<<5);
+  CHECK(MgInitialize(&Core,&Io)==MgOk);
+  CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==2 && (Registers[1][0x80/4+3]&(1U<<31)) &&
+        (Registers[1][0x80/4+H]&(1U<<3)) && !(Registers[1][0x80/4+H]&(1U<<5)));
+  CHECK(MgStop(&Core)==MgOk);
+  ResetRegisters(); Registers[1][0x80/4+H]&=~(1U<<3); DropEintWrite=1;
+  CHECK(MgInitialize(&Core,&Io)==MgOk);
+  CHECK(MgStart(&Core)==MgNotReady && !Core.Active);
   Start(); Domain=Registers[1][0x400/4+H];
   Registers[1][0x140/4+H]&=~Bit; Registers[1][0x300/4+H]&=~Bit;
   Operations=0; CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk); Count=Operations;
@@ -286,13 +297,14 @@ static void PmicFailures(void) {
 }
 static void Failures(void) {
   unsigned N,Count,P; uint32_t V=0x1234,A=0x1234,E=0x5678;
-  /* An unmasked AP line (EINT0..125) is masked at start, as stock does; a
-   * line of another owner (EINT128 here) is neither required nor touched. */
+  /* An unmasked AP-domain line is masked at start, as stock does: EINT0..125
+   * as a client line and an unused one (EINT128 here) so it cannot hold the
+   * shared parent. Another domain's line is covered in PmicFailures. */
   for (N=0;N<5;N++) {
     ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
     Registers[1][0x80/4+N]&=~1U;
-    CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==(N<4?1U:0U));
-    CHECK((Registers[1][0x80/4+N]&1U)==(N<4?1U:0U));
+    CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==1U);
+    CHECK((Registers[1][0x80/4+N]&1U)==1U);
     CHECK(MgStop(&Core)==MgOk);
     if (N<4) {
       ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
