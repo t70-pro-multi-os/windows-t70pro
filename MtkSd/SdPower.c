@@ -2,9 +2,19 @@
 #include "SdPower.h"
 #include <Library/MtkPmicBroker.h>
 
+/* Broker polls: about 1 ms of 10 us polls, then 1 ms sleeps (the callers run
+ * at or below APC_LEVEL). The firmware lock is also held by EFI runtime RTC
+ * calls and UFS power jobs, and the broker takes over a job whose owner has
+ * not called for MTK_PMIC_BROKER_STALE_US. A Begin waits up to 100 ms, past
+ * that takeover; an accepted job gets 250 ms, then the next call settles it. */
 #define SD_POWER_POLL_US 10U
+#define SD_POWER_SPIN_POLLS 100U
+#define SD_POWER_SLEEP_100NS 10000LL
 #define SD_POWER_MAX_CALLS 4096U
-#define SD_POWER_JOB_100NS 400000ULL
+#define SD_POWER_BEGIN_100NS 1000000ULL
+#define SD_POWER_JOB_100NS 2500000ULL
+/* Consecutive lost or malformed Step/Ack replies before giving up. */
+#define SD_POWER_MAX_LOST 8U
 #define SD_POWER_SETTLE_100NS 200000ULL
 #define SD_VMCH_VOLTAGE 0x1E48U
 #define SD_PRM_CONTENDED_PAUSE_100NS 10000LL
@@ -12,12 +22,20 @@
 #ifndef STATUS_PRM_MODULE_ALREADY_LOCKED
 #define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)
 #endif
+#ifndef STATUS_PRM_MODULE_UNLOCKED
+#define STATUS_PRM_MODULE_UNLOCKED ((NTSTATUS)0xC0EE020CL)
+#endif
+/* SdSettle/SdAck: the broker no longer holds the job as live. SdCall never
+ * returns this status. */
+#define SD_JOB_GONE STATUS_INVALID_DEVICE_STATE
 
 C_ASSERT(sizeof(MTK_PMIC_BROKER_REQUEST) == 64);
 
 typedef struct {
     ULONGLONG Start;
     ULONG Calls;
+    ULONGLONG Budget;
+    ULONG Waits;
 } SD_POWER_POLL;
 
 typedef struct {
@@ -38,6 +56,33 @@ static NTSTATUS
 SdExactStatus(NTSTATUS Status)
 {
     return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
+}
+
+static SD_POWER_POLL
+SdPoll(ULONGLONG Budget)
+{
+    SD_POWER_POLL Poll = {SdNow(), 0, Budget, 0};
+    return Poll;
+}
+
+static BOOLEAN
+SdPollExpired(const SD_POWER_POLL *Poll)
+{
+    ULONGLONG Now = SdNow();
+    return Poll->Calls >= SD_POWER_MAX_CALLS || Now < Poll->Start || Now - Poll->Start >= Poll->Budget;
+}
+
+/* Wait before asking the broker again. */
+static VOID
+SdPollWait(SD_POWER_POLL *Poll)
+{
+    if (Poll->Waits++ < SD_POWER_SPIN_POLLS || KeGetCurrentIrql() > APC_LEVEL) {
+        KeStallExecutionProcessor(SD_POWER_POLL_US);
+        return;
+    }
+    LARGE_INTEGER Delay;
+    Delay.QuadPart = -SD_POWER_SLEEP_100NS;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
 }
 
 /*
@@ -99,7 +144,7 @@ static NTSTATUS
 SdCall(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, USHORT Operation,
        ULONGLONG Generation, MTK_PMIC_BROKER_REQUEST *Request)
 {
-    while (Poll->Calls < SD_POWER_MAX_CALLS && SdNow() - Poll->Start < SD_POWER_JOB_100NS) {
+    while (!SdPollExpired(Poll)) {
         GUID Guid = SdPowerHandler;
         ULONGLONG EfiStatus = MAXULONGLONG;
         RtlZeroMemory(Request, sizeof(*Request));
@@ -113,7 +158,7 @@ SdCall(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, USHORT Operation,
             return Status;
         }
         if (SdPrmIsBusy(Status)) {
-            KeStallExecutionProcessor(SD_POWER_POLL_US);
+            SdPollWait(Poll);
             continue;
         }
         if (Status != STATUS_SUCCESS || EfiStatus) {
@@ -134,7 +179,7 @@ SdCall(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, USHORT Operation,
             Request->Address || Request->Value) {
             return STATUS_DEVICE_DATA_ERROR;
         }
-        KeStallExecutionProcessor(SD_POWER_POLL_US);
+        SdPollWait(Poll);
     }
     return STATUS_DEVICE_BUSY;
 }
@@ -167,7 +212,7 @@ SdOpen(MTK_SD_POWER *Power)
         return Status == STATUS_SUCCESS ? STATUS_NOT_SUPPORTED : Status;
     }
 
-    SD_POWER_POLL Poll = {SdNow(), 0};
+    SD_POWER_POLL Poll = SdPoll(SD_POWER_BEGIN_100NS);
     MTK_PMIC_BROKER_REQUEST Request;
     Status = SdCall(Power, &Poll, MtkPmicBrokerQuery, 0, &Request);
     if (Status != STATUS_SUCCESS) {
@@ -184,8 +229,10 @@ SdOpen(MTK_SD_POWER *Power)
     return STATUS_SUCCESS;
 }
 
-/* A documented refusal means the unlock did not run and we still own the
- * OS pin; only then may we retry. Any other failure is ambiguous. */
+/* Anything but success keeps ModuleLocked, and the next call unlocks again
+ * before it locks. The pin only keeps the PRM module from being replaced;
+ * the broker serializes jobs itself. A pin left held for the boot would
+ * refuse every other PRM client (STATUS_PRM_MODULE_ALREADY_LOCKED). */
 static NTSTATUS
 SdClose(MTK_SD_POWER *Power)
 {
@@ -196,9 +243,6 @@ SdClose(MTK_SD_POWER *Power)
     BOOLEAN RetriedOffline = FALSE;
     if (!Power->ModuleLocked) {
         return STATUS_SUCCESS;
-    }
-    if (Power->UnlockUncertain) {
-        return STATUS_DEVICE_NOT_READY;
     }
     for (;;) {
         Status = Power->Interface.UnlockModule(&Guid);
@@ -221,29 +265,178 @@ SdClose(MTK_SD_POWER *Power)
     if (SdPrmIsBusy(Status)) {
         return STATUS_DEVICE_BUSY;
     }
+    if (Status == STATUS_PRM_MODULE_UNLOCKED) {
+        Status = STATUS_SUCCESS;
+    }
     Status = SdExactStatus(Status);
+    Power->UnlockUncertain = Status != STATUS_SUCCESS;
     if (Status == STATUS_SUCCESS) {
         Power->ModuleLocked = FALSE;
-    } else {
-        Power->UnlockUncertain = TRUE;
-        Power->Faulted = TRUE;
     }
     return Status;
+}
+
+static VOID
+SdForget(MTK_SD_POWER *Power)
+{
+    Power->Outstanding = 0;
+    Power->OutstandingOutcome = MtkSdOutcomeUnknown;
+}
+
+/* Step an accepted job until it leaves Pending. SD_JOB_GONE: the broker no
+ * longer has it as live. A lost or malformed reply is asked again: Step
+ * never replays a finished phase. */
+static NTSTATUS
+SdSettle(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, ULONGLONG Job, MTK_PMIC_BROKER_REQUEST *Request)
+{
+    ULONG Lost = 0;
+    for (;;) {
+        NTSTATUS Status = SdCall(Power, Poll, MtkPmicBrokerStep, Job, Request);
+        if (Status == STATUS_DEVICE_BUSY || Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
+            return Status;
+        }
+        if (Status == STATUS_SUCCESS && Request->State == MtkPmicBrokerStateIdle &&
+            (Request->Result == MtkPmicBrokerResultStaleGeneration ||
+             Request->Result == MtkPmicBrokerResultWrongState)) {
+            return SD_JOB_GONE;
+        }
+        if (Status == STATUS_SUCCESS && Request->Generation != Job) {
+            Status = STATUS_DEVICE_DATA_ERROR;
+        }
+        if (Status == STATUS_SUCCESS) {
+            Lost = 0;
+            if (Request->State != MtkPmicBrokerStatePending ||
+                Request->Result != MtkPmicBrokerResultInProgress || Request->Value ||
+                !SdKnownRail(Request->Address)) {
+                return STATUS_SUCCESS;
+            }
+        } else if (++Lost >= SD_POWER_MAX_LOST) {
+            return Status;
+        }
+        if (SdPollExpired(Poll)) {
+            return STATUS_DEVICE_BUSY;
+        }
+        SdPollWait(Poll);
+    }
+}
+
+/* Acknowledge a terminal job: frees a Done journal and closes a Fault once
+ * the broker finds WACS2 idle (Busy until then). */
+static NTSTATUS
+SdAck(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, ULONGLONG Job, MTK_PMIC_BROKER_REQUEST *Request)
+{
+    ULONG Lost = 0;
+    for (;;) {
+        NTSTATUS Status = SdCall(Power, Poll, MtkPmicBrokerAck, Job, Request);
+        if (Status == STATUS_DEVICE_BUSY || Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
+            return Status;
+        }
+        if (Status == STATUS_SUCCESS) {
+            if (Request->State == MtkPmicBrokerStateIdle && Request->Generation == Job &&
+                Request->Result == MtkPmicBrokerResultSuccess) {
+                return STATUS_SUCCESS;
+            }
+            if (Request->State == MtkPmicBrokerStateIdle &&
+                (Request->Result == MtkPmicBrokerResultStaleGeneration ||
+                 Request->Result == MtkPmicBrokerResultWrongState)) {
+                return SD_JOB_GONE;
+            }
+            Status = STATUS_DEVICE_DATA_ERROR;
+        }
+        if (++Lost >= SD_POWER_MAX_LOST || SdPollExpired(Poll)) {
+            return Status;
+        }
+        SdPollWait(Poll);
+    }
+}
+
+/* Apply a terminal Step reply of this owner's job; Outcome records it. */
+static NTSTATUS
+SdOutcome(MTK_SD_POWER *Power, const MTK_PMIC_BROKER_REQUEST *Request, BOOLEAN Enable)
+{
+    if (Request->State == MtkPmicBrokerStateFault) {
+        /* Not a rail state: WACS2 failed or the job ran out of time. The
+           broker restarts the rail walk on the next request. */
+        Power->OutstandingOutcome = MtkSdOutcomeFailed;
+        return Request->Result == MtkPmicBrokerResultTimeout ? STATUS_IO_TIMEOUT : STATUS_IO_DEVICE_ERROR;
+    }
+    BOOLEAN Completed = Request->Result == MtkPmicBrokerResultSuccess &&
+                        !Request->Address && Request->Value == (Enable ? 1U : 0U);
+    BOOLEAN Rejected = (Request->Result == MtkPmicBrokerResultWrongState ||
+                        Request->Result == MtkPmicBrokerResultIoError) &&
+                       !Request->Value && SdKnownRail(Request->Address);
+    if (Request->State != MtkPmicBrokerStateDone || (!Completed && !Rejected)) {
+        Power->OutstandingOutcome = MtkSdOutcomeFailed;
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+    if (!Completed) {
+        /* The broker found rails it may not take, or a rail that did not
+           take its value (its SdPowerFault): a card slot fault, not PRM. */
+        Power->OutstandingOutcome = MtkSdOutcomeFailed;
+        Power->Faulted = !Enable || Request->Result == MtkPmicBrokerResultIoError;
+        return Request->Result == MtkPmicBrokerResultWrongState ? STATUS_INVALID_DEVICE_STATE : STATUS_IO_DEVICE_ERROR;
+    }
+    Power->OutstandingOutcome = MtkSdOutcomeCompleted;
+    return STATUS_SUCCESS;
+}
+
+static VOID
+SdCommit(MTK_SD_POWER *Power, ULONGLONG Job, BOOLEAN Enable)
+{
+    if (Power->OutstandingOutcome == MtkSdOutcomeCompleted) {
+        Power->Lease = Enable ? Job : 0;
+        Power->Settled = FALSE;
+    }
+    SdForget(Power);
+}
+
+/* Settle the job this owner left at an earlier call before any new job: the
+ * broker keeps it, or its result after a takeover, for its owner. */
+static NTSTATUS
+SdResolve(MTK_SD_POWER *Power)
+{
+    if (!Power->Outstanding) {
+        return STATUS_SUCCESS;
+    }
+    const ULONGLONG Job = Power->Outstanding;
+    const BOOLEAN Enable = Power->OutstandingEnable;
+    SD_POWER_POLL Poll = SdPoll(SD_POWER_JOB_100NS);
+    MTK_PMIC_BROKER_REQUEST Request;
+    NTSTATUS Status = STATUS_SUCCESS;
+    if (Power->OutstandingOutcome == MtkSdOutcomeUnknown) {
+        Status = SdSettle(Power, &Poll, Job, &Request);
+        if (Status == STATUS_SUCCESS) {
+            (VOID)SdOutcome(Power, &Request, Enable);
+        } else if (Status == SD_JOB_GONE) {
+            /* Neither live nor kept for us: the broker retired it among
+               more takeovers than it keeps. Its rails are unknown. */
+            SdForget(Power);
+            Power->Faulted = Enable;
+            return Enable ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+        } else {
+            return Status == STATUS_PRM_INTERFACE_INACCESSIBLE ? Status : STATUS_DEVICE_BUSY;
+        }
+    }
+    Status = SdAck(Power, &Poll, Job, &Request);
+    if (Status != STATUS_SUCCESS && Status != SD_JOB_GONE) {
+        return Status == STATUS_PRM_INTERFACE_INACCESSIBLE ? Status : STATUS_DEVICE_BUSY;
+    }
+    SdCommit(Power, Job, Enable);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 SdRunJob(MTK_SD_POWER *Power, BOOLEAN Enable)
 {
-    SD_POWER_POLL Poll = {SdNow(), 0};
+    SD_POWER_POLL Poll = SdPoll(SD_POWER_BEGIN_100NS);
     MTK_PMIC_BROKER_REQUEST Request;
     USHORT Operation = Enable ? MtkPmicBrokerAcquireSdPower : MtkPmicBrokerReleaseSdPower;
     NTSTATUS Status = SdCall(Power, &Poll, Operation, Power->Lease, &Request);
-    if (Status == STATUS_DEVICE_BUSY || Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
-        /* Not run: nothing was accepted. */
-        return Status;
-    }
     if (Status != STATUS_SUCCESS) {
-        goto Uncertain;
+        /* Busy or closed: nothing was accepted. A lost reply: the broker
+           finishes a job whose owner never calls. */
+        return Status == STATUS_PRM_INTERFACE_INACCESSIBLE || Status == STATUS_DEVICE_BUSY ?
+               Status : STATUS_IO_DEVICE_ERROR;
     }
     if (Request.State == MtkPmicBrokerStateIdle &&
         (Request.Result == MtkPmicBrokerResultInvalid || Request.Result == MtkPmicBrokerResultWrongState ||
@@ -251,75 +444,49 @@ SdRunJob(MTK_SD_POWER *Power, BOOLEAN Enable)
         Power->Faulted = !Enable;
         return STATUS_INVALID_DEVICE_STATE;
     }
-    if (!Enable && Request.State == MtkPmicBrokerStateIdle &&
-        Request.Result == MtkPmicBrokerResultSuccess && Request.Generation > Power->Lease &&
-        !Request.Address && !Request.Value) {
-        /* A validated replay of an already acknowledged release. */
-        Power->Lease = 0;
+    if (Request.State == MtkPmicBrokerStateIdle && Request.Result == MtkPmicBrokerResultSuccess &&
+        Request.Generation > Power->Lease && !Request.Address && Request.Value == (Enable ? 1U : 0U)) {
+        /* Release: a validated replay of an already acknowledged release.
+           Acquire: the rails of an earlier acquire that this owner never
+           saw accepted (its Begin reply was lost) and the broker finished. */
+        Power->Lease = Enable ? Request.Generation : 0;
         Power->Settled = FALSE;
         return STATUS_SUCCESS;
     }
     if (Request.State != MtkPmicBrokerStatePending || Request.Result != MtkPmicBrokerResultInProgress ||
         Request.Generation <= Power->Lease || Request.Address != SD_VMCH_VOLTAGE || Request.Value) {
-        Status = STATUS_DEVICE_DATA_ERROR;
-        goto Uncertain;
+        return STATUS_DEVICE_DATA_ERROR;
     }
 
+    /* Accepted: this owner's job until acknowledged, here or at the next call. */
     ULONGLONG Job = Request.Generation;
-    for (;;) {
-        KeStallExecutionProcessor(SD_POWER_POLL_US);
-        Status = SdCall(Power, &Poll, MtkPmicBrokerStep, Job, &Request);
-        if (Status != STATUS_SUCCESS) {
-            goto Uncertain;
-        }
-        if (Request.Generation != Job) {
-            Status = STATUS_DEVICE_DATA_ERROR;
-            goto Uncertain;
-        }
-        if (Request.State != MtkPmicBrokerStatePending ||
-            Request.Result != MtkPmicBrokerResultInProgress || Request.Value || !SdKnownRail(Request.Address)) {
-            break;
-        }
+    Power->Outstanding = Job;
+    Power->OutstandingEnable = Enable;
+    Power->OutstandingOutcome = MtkSdOutcomeUnknown;
+    Poll = SdPoll(SD_POWER_JOB_100NS);
+    Status = SdSettle(Power, &Poll, Job, &Request);
+    if (Status == SD_JOB_GONE) {
+        SdForget(Power);
+        return STATUS_DEVICE_DATA_ERROR;
     }
-    if (Request.State == MtkPmicBrokerStateFault) {
-        Status = Request.Result == MtkPmicBrokerResultTimeout ? STATUS_IO_TIMEOUT : STATUS_IO_DEVICE_ERROR;
-        goto Uncertain;
-    }
-    BOOLEAN Completed = Request.Result == MtkPmicBrokerResultSuccess &&
-                        !Request.Address && Request.Value == (Enable ? 1U : 0U);
-    BOOLEAN Rejected = (Request.Result == MtkPmicBrokerResultWrongState ||
-                        Request.Result == MtkPmicBrokerResultIoError) &&
-                       !Request.Value && SdKnownRail(Request.Address);
-    if (Request.State != MtkPmicBrokerStateDone || (!Completed && !Rejected)) {
-        Status = STATUS_DEVICE_DATA_ERROR;
-        goto Uncertain;
-    }
-    ULONG Address = Request.Address;
-    ULONG Value = Request.Value;
-    ULONG Result = Request.Result;
-    Status = SdCall(Power, &Poll, MtkPmicBrokerAck, Job, &Request);
     if (Status != STATUS_SUCCESS) {
-        goto Uncertain;
+        /* Left outstanding: the next call settles it. */
+        return Status == STATUS_DEVICE_BUSY ? STATUS_IO_TIMEOUT :
+               Status == STATUS_PRM_INTERFACE_INACCESSIBLE ? STATUS_IO_DEVICE_ERROR : Status;
     }
-    if (Request.State != MtkPmicBrokerStateIdle || Request.Result != MtkPmicBrokerResultSuccess ||
-        Request.Generation != Job || Request.Address != Address || Request.Value != Value) {
-        Status = STATUS_DEVICE_DATA_ERROR;
-        goto Uncertain;
+    NTSTATUS Outcome = SdOutcome(Power, &Request, Enable);
+    Status = SdAck(Power, &Poll, Job, &Request);
+    if (Status != STATUS_SUCCESS && Status != SD_JOB_GONE) {
+        /* Known outcome, Ack not delivered: the next call acknowledges it.
+           A lease counts only once acknowledged. */
+        if (Outcome != STATUS_SUCCESS) {
+            return Outcome;
+        }
+        return Status == STATUS_DEVICE_BUSY ? STATUS_IO_TIMEOUT :
+               Status == STATUS_PRM_INTERFACE_INACCESSIBLE ? STATUS_IO_DEVICE_ERROR : Status;
     }
-    if (!Completed) {
-        Power->Faulted = !Enable || Result == MtkPmicBrokerResultIoError;
-        return Result == MtkPmicBrokerResultWrongState ? STATUS_INVALID_DEVICE_STATE : STATUS_IO_DEVICE_ERROR;
-    }
-    Power->Lease = Enable ? Job : 0;
-    Power->Settled = FALSE;
-    return STATUS_SUCCESS;
-
-Uncertain:
-    /* An accepted job may still own WACS. Leave its module pinned and avoid
-       replaying any operation after losing its response or deadline. */
-    Power->Faulted = TRUE;
-    return Status == STATUS_DEVICE_BUSY ? STATUS_IO_TIMEOUT :
-           Status == STATUS_PRM_INTERFACE_INACCESSIBLE ? STATUS_IO_DEVICE_ERROR : Status;
+    SdCommit(Power, Job, Enable);
+    return Outcome;
 }
 
 /*
@@ -337,6 +504,13 @@ SdNoLease(MTK_SD_POWER *Power, BOOLEAN Enable)
     MTK_SD_FIRMWARE_POWER Firmware = Power->Firmware;
     NTSTATUS Status = SdOpen(Power);
     if (Status == STATUS_SUCCESS) {
+        /* An acquire left by an earlier call may turn out held. */
+        Status = SdResolve(Power);
+    }
+    if (Status == STATUS_SUCCESS && !Power->Lease) {
+        if (!Enable && Firmware == MtkSdFirmwareNone) {
+            return STATUS_SUCCESS;
+        }
         Status = SdRunJob(Power, TRUE);
     }
     if (Status == STATUS_SUCCESS) {
@@ -345,12 +519,12 @@ SdNoLease(MTK_SD_POWER *Power, BOOLEAN Enable)
         if (!Enable) {
             Status = SdRunJob(Power, FALSE);
             if (Status == STATUS_SUCCESS) {
-                Power->Event = MtkSdPowerAdoptionReleased;
+                Power->Event = Firmware == MtkSdFirmwareNone ? MtkSdPowerReleased : MtkSdPowerAdoptionReleased;
             }
         }
         return Status;
     }
-    if (Power->Faulted || Power->Lease ||
+    if (Power->Faulted || Power->Lease || Power->Outstanding ||
         (Status != STATUS_PRM_INTERFACE_INACCESSIBLE &&
          (Status != STATUS_DEVICE_BUSY || Firmware == MtkSdFirmwareNone))) {
         return Status;
@@ -434,19 +608,34 @@ MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable)
         if (!Enable) {
             Status = SdOpen(Power);
             if (Status == STATUS_SUCCESS) {
+                Status = SdResolve(Power);
+            }
+            if (Status == STATUS_SUCCESS && Power->Lease) {
                 Power->Settled = FALSE;
                 Status = SdRunJob(Power, FALSE);
                 if (Status == STATUS_SUCCESS) {
                     Power->Event = MtkSdPowerReleased;
                 }
             }
+        } else if (Power->Outstanding) {
+            /* A left release: settle it; the card stays powered if it did not run. */
+            Status = SdOpen(Power);
+            if (Status == STATUS_SUCCESS) {
+                Status = SdResolve(Power);
+            }
+            if (Status == STATUS_SUCCESS && !Power->Lease) {
+                Status = SdRunJob(Power, TRUE);
+                if (Status == STATUS_SUCCESS) {
+                    Power->Event = MtkSdPowerLeased;
+                }
+            }
         }
-    } else if (Enable || Power->Firmware != MtkSdFirmwareNone) {
+    } else if (Enable || Power->Firmware != MtkSdFirmwareNone || Power->Outstanding) {
         Status = SdNoLease(Power, Enable);
     }
     /* Preserve an operation's failure; never mask a failed close as success.
-     * A known-retained pin is drained before retrying or during slot cleanup.
-     * Never replay accepted/uncertain power work to get another unlock. */
+     * A pin still held is unlocked again at the next call or drain. A job
+     * left outstanding is settled, never replayed, at the next call. */
     if (Power->ModuleLocked) {
         NTSTATUS CloseStatus = SdClose(Power);
         if (Status == STATUS_SUCCESS && CloseStatus != STATUS_SUCCESS) {

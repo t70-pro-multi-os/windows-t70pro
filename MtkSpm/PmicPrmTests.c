@@ -17,7 +17,8 @@
 
 volatile ULONG MtkSpmPmicPrmAssertionCount;
 static ULONG Failure;
-#define CHECK(X) do {++MtkSpmPmicPrmAssertionCount;if(!(X)&&!Failure)Failure=__LINE__;} while(0)
+#define CHECK(X) do {++MtkSpmPmicPrmAssertionCount; \
+    if(!(X)) {TEST_TRACE("check failed at line %d\n",__LINE__);if(!Failure)Failure=__LINE__;}} while(0)
 
 static NTSTATUS TestGetPrmInterface(ULONG Version,PPRM_INTERFACE InterfaceOut);
 static KIRQL TestCurrentIrql(void);
@@ -57,6 +58,8 @@ static uint16_t ThermistorAdcRaw,AccdetRaw,AccdetWord;
 static ULONG RejectAccdetTrim,DetachDuringAb,RejectAccdetConfig,DropAccdetWrite;
 static ULONG RejectAccdet,AccdetDelay,AccdetAckDelay;
 static ULONG OtpStuckBusy,OtpTriggerCount,OtpRowCount,FailWriteCommandValue;
+/* A PMIC write that reports success without landing, DropWriteCount times. */
+static ULONG DropWriteAddress,DropWriteValue,DropWriteCount;
 static uint16_t OtpFuseWords[4],OtpRows[6];
 static uint32_t ReadAddresses[64],WriteCommandAddresses[64],WriteCommandValues[64];
 static MTK_PMIC_BROKER_REQUEST LastInput[32],LastResponse[32];
@@ -121,7 +124,9 @@ static MTK_PMIC_BROKER_IO_STATUS TestPmicWrite32(void *Context,uint32_t Offset,u
             WriteCommandValues[WriteCommandCount]=WriteData;
         }
         ++WriteCommandCount;
-        if(Address==0x91cU)
+        if(DropWriteCount && Address==DropWriteAddress && WriteData==DropWriteValue)
+            --DropWriteCount;
+        else if(Address==0x91cU)
             PmicRegisters[Address/2]&=(uint16_t)~WriteData;
         else if(Address==0x110aU) {
             uint32_t Site=WriteData==0x100U?1U:(WriteData==0x200U?2U:3U);
@@ -341,6 +346,11 @@ static NTSTATUS TestInvokeHandler(LPGUID HandlerGuid,PVOID ParameterBuffer,ULONG
 static KIRQL TestCurrentIrql(void) {return (KIRQL)CurrentIrql;}
 static ULONGLONG TestQueryInterruptTime(void) {return Time100ns;}
 static ULONG FsmClearAfterStalls;
+/* Clears a stuck WACS2 FSM once the model clock reaches this time. */
+static uint64_t FsmClearAtUs;
+static void TestClockAdvanced(void) {
+    if(FsmClearAtUs && TimeUs>=FsmClearAtUs) {FsmClearAtUs=0;Fsm=0;}
+}
 static VOID TestStall(ULONG Microseconds) {
     CHECK(Microseconds==10 && LockHeld==1);++Stalls;
     if(FsmClearAfterStalls && (ULONG)Stalls>=FsmClearAfterStalls) {FsmClearAfterStalls=0;Fsm=0;}
@@ -350,6 +360,7 @@ static VOID TestStall(ULONG Microseconds) {
         CHECK(ReenterResult==MaliBusy && Value==0xa55a);
     }
     TimeUs+=Microseconds;Time100ns+=(ULONGLONG)Microseconds*10;
+    TestClockAdvanced();
     if(OtherOwnedClearAfterStalls && Stalls>=OtherOwnedClearAfterStalls) {
         OtherOwned=0;OtherOwnedClearAfterStalls=0;
     }
@@ -360,6 +371,7 @@ static NTSTATUS TestDelayExecutionThread(KPROCESSOR_MODE WaitMode,BOOLEAN Alerta
     ++Delays;LastDelay=Interval->QuadPart;
     TimeUs+=(ULONGLONG)(-Interval->QuadPart)/10U;
     Time100ns+=(ULONGLONG)(-Interval->QuadPart);
+    TestClockAdvanced();
     return STATUS_SUCCESS;
 }
 static LONG TestInterlockedCompareExchange(volatile LONG *Target,LONG Exchange,LONG Comparand) {
@@ -427,7 +439,12 @@ static void Reset(void) {
     CorruptOperation=CorruptOnce=CorruptBusyOperation=CorruptBusyOnce=CorruptField=CorruptSkip=0;
     NonzeroEfiOperation=NonzeroEfiOnce=0;ReenterOnStall=0;ReenterResult=MaliFault;PmicClientState=0;
     PmicKeyLeaseToken=PmicKeySnapshotToken=PmicKeySnapshotLeaseToken=0;
-    PmicKeySnapshotPacked=0;
+    PmicKeySnapshotPacked=0;PmicKeyLeaseAdopted=PmicKeySnapshotAdopted=FALSE;
+    PmicKeyReleasedToken=PmicKeyAckedToken=0;PmicKeyAckedPacked=0;
+    RtlZeroMemory(&PmicOutstanding,sizeof(PmicOutstanding));
+    PmicBatteryBifSaved=0;PmicBatteryOtpRestore=FALSE;PmicBatteryRetainedLease=0;
+    RtlZeroMemory(PmicBatteryGateRestore,sizeof(PmicBatteryGateRestore));
+    FsmClearAtUs=0;DropWriteAddress=DropWriteValue=DropWriteCount=0;
     InvokeStatusOperation=InvokeStatusOnce=0;InvokeEfiStatus=0;
     FailWriteCommandAddress=RewriteAcceptedResultInvalid=0;
     ReenterOnUnlock=PublicationCheck=0;
@@ -534,10 +551,13 @@ static void KeySnapshotTransactions(void) {
     PmicRegisters[0x28/2]=0x0304;
     CorruptOperation=MtkPmicBrokerBeginKeySnapshot;CorruptOnce=1;CorruptField=CorruptAddress;
     Snapshot.GroupStatus=0x1357;Snapshot.TopStatus=0x2468;
+    /* An unreadable acceptance: the job is found in the journal, finished
+       and acknowledged; this call fails and leaves nothing behind. */
     CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliFault &&
           Snapshot.GroupStatus==0x1357 && Snapshot.TopStatus==0x2468 &&
-          Core.State==MtkPmicBrokerStatePending && !UnlockCalls && LockHeld &&
-          PmicClientState==2);
+          Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 && !LockHeld &&
+          PmicClientState==0 && !PmicOutstanding.Generation &&
+          OperationCalls[MtkPmicBrokerQuery]==1);
 
     /* Fail after the group register has been read but before TOPSTATUS
        completes. The caller must not observe a half-filled snapshot. */
@@ -548,8 +568,8 @@ static void KeySnapshotTransactions(void) {
     Snapshot.GroupStatus=0x1357;Snapshot.TopStatus=0x2468;
     CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliFault &&
           Snapshot.GroupStatus==0x1357 && Snapshot.TopStatus==0x2468 &&
-          Core.State==MtkPmicBrokerStatePending && Core.SnapshotGroupStatus==0x5566 &&
-          !UnlockCalls && LockHeld && PmicClientState==2);
+          Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 && !LockHeld &&
+          PmicClientState==0 && !PmicOutstanding.Generation);
 
     Reset();PmicRegisters[0x19e/2]=1U<<2;PmicRegisters[0x91c/2]=0x0102;
     PmicRegisters[0x28/2]=0x0304;
@@ -557,8 +577,8 @@ static void KeySnapshotTransactions(void) {
     Snapshot.GroupStatus=0x1357;Snapshot.TopStatus=0x2468;
     CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliFault &&
           Snapshot.GroupStatus==0x1357 && Snapshot.TopStatus==0x2468 &&
-          Core.State==MtkPmicBrokerStatePending && !UnlockCalls && LockHeld &&
-          PmicClientState==2);
+          Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 && !LockHeld &&
+          PmicClientState==0 && !PmicOutstanding.Generation);
 
     Reset();PmicRegisters[0x19e/2]=1U<<2;PmicRegisters[0x91c/2]=0x0102;
     PmicRegisters[0x28/2]=0x0304;
@@ -566,8 +586,8 @@ static void KeySnapshotTransactions(void) {
     Snapshot.GroupStatus=0x1357;Snapshot.TopStatus=0x2468;
     CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliFault &&
           Snapshot.GroupStatus==0x1357 && Snapshot.TopStatus==0x2468 &&
-          Core.State==MtkPmicBrokerStateIdle && !UnlockCalls && LockHeld &&
-          PmicClientState==2);
+          Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 && !LockHeld &&
+          PmicClientState==0 && !PmicOutstanding.Generation);
 
     Reset();
     ForceBusy[MtkPmicBrokerBeginKeySnapshot]=PMIC_PRM_MAX_POLLS+1;
@@ -581,10 +601,19 @@ static void KeySnapshotTransactions(void) {
     PmicRegisters[0x28/2]=0x0304;
     ForceBusy[MtkPmicBrokerStep]=(PMIC_PRM_MAX_POLLS+1)*(MTK_PMIC_BROKER_MAX_RESUMES+1);
     Snapshot.GroupStatus=0x1357;Snapshot.TopStatus=0x2468;
+    /* An accepted job not finished in 250 ms: recorded, the module unlocked. */
     CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliTimeout &&
           Snapshot.GroupStatus==0x1357 && Snapshot.TopStatus==0x2468 &&
-          Core.State==MtkPmicBrokerStatePending && !UnlockCalls && LockHeld &&
-          PmicClientState==2);
+          Core.State==MtkPmicBrokerStatePending && UnlockCalls==1 && !LockHeld &&
+          PmicClientState==0 && PmicOutstanding.Generation==Core.Generation &&
+          Stalls==PMIC_PRM_SPIN_POLLS && Delays>0 && LastDelay==-PMIC_PRM_SLEEP_100NS &&
+          Time100ns>=PMIC_PRM_JOB_LIMIT_100NS && Time100ns<2*PMIC_PRM_JOB_LIMIT_100NS);
+    /* The next call closes it first, then runs its own snapshot. */
+    ForceBusy[MtkPmicBrokerStep]=0;
+    CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliOk &&
+          Snapshot.GroupStatus==0x0102 && Snapshot.TopStatus==0x0304 &&
+          Core.State==MtkPmicBrokerStateIdle && !PmicOutstanding.Generation &&
+          UnlockCalls==2 && !LockHeld && PmicClientState==0);
 
     Reset();PmicRegisters[0x19e/2]=1U<<2;PmicRegisters[0x91c/2]=0x0102;
     PmicRegisters[0x28/2]=0x0304;
@@ -592,16 +621,25 @@ static void KeySnapshotTransactions(void) {
     Snapshot.GroupStatus=0x1357;Snapshot.TopStatus=0x2468;
     CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliTimeout &&
           Snapshot.GroupStatus==0x1357 && Snapshot.TopStatus==0x2468 &&
-          Core.State==MtkPmicBrokerStateDone && !UnlockCalls && LockHeld &&
-          PmicClientState==2);
+          Core.State==MtkPmicBrokerStateDone && UnlockCalls==1 && !LockHeld &&
+          PmicClientState==0 && PmicOutstanding.Generation==Core.Generation);
+    ForceBusy[MtkPmicBrokerAck]=0;
+    CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliOk &&
+          Snapshot.GroupStatus==0x0102 && Snapshot.TopStatus==0x0304 &&
+          Core.State==MtkPmicBrokerStateIdle && Core.Generation==2 &&
+          !PmicOutstanding.Generation && !LockHeld && PmicClientState==0);
 
     Reset();PmicRegisters[0x19e/2]=1U<<2;PmicRegisters[0x91c/2]=0x0102;
     PmicRegisters[0x28/2]=0x0304;UnlockStatus=STATUS_TIMEOUT;
     Snapshot.GroupStatus=0x1357;Snapshot.TopStatus=0x2468;
+    /* A failed Unlock fails this call only. */
     CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliFault &&
           Snapshot.GroupStatus==0x1357 && Snapshot.TopStatus==0x2468 &&
           Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 &&
-          PmicClientState==2);
+          PmicClientState==0 && !PmicPrmLockKept);
+    UnlockStatus=STATUS_SUCCESS;
+    CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliOk && Snapshot.TopStatus==0x0304 &&
+          UnlockCalls==2 && !LockHeld);
     Reset();CurrentIrql=DISPATCH_LEVEL;
     Snapshot.GroupStatus=0x1357;Snapshot.TopStatus=0x2468;
     CHECK(MtkSpmPmicPrmReadKeySnapshot(&Snapshot)==MaliInvalid &&
@@ -639,23 +677,27 @@ static void InterfaceFailures(void) {
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliUnsupported && Value==0xa55a && !LockCalls);
     Reset();UnlockStatus=STATUS_TIMEOUT;PmicRegisters[0x1520/2]=7;Value=0xa55a;
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && Value==0xa55a && UnlockCalls==1);
+    /* An ambiguous Begin is found in the journal and closed; only this
+       call fails. */
     Reset();NonzeroEfiOperation=MtkPmicBrokerBeginRead;NonzeroEfiOnce=1;Value=0xa55a;
+    PmicRegisters[0x1520/2]=0x31;
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && Value==0xa55a);
-    CHECK(Core.State==MtkPmicBrokerStatePending && InvokeCalls==1 && !UnlockCalls);
-    CHECK(PmicClientState==2 && LockHeld==1);
-    ULONG Gets=GetCalls,Locks=LockCalls,Invokes=InvokeCalls;
-    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && GetCalls==Gets && LockCalls==Locks && InvokeCalls==Invokes);
+    CHECK(Core.State==MtkPmicBrokerStateIdle && OperationCalls[MtkPmicBrokerQuery]==1 &&
+          UnlockCalls==1 && !PmicOutstanding.Generation);
+    CHECK(PmicClientState==0 && !LockHeld);
+    ULONG Locks=LockCalls;
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0x31 && LockCalls==Locks+1);
     static const NTSTATUS AmbiguousInvokeStatus[]={STATUS_DEVICE_BUSY,STATUS_RETRY,STATUS_TIMEOUT};
     for(ULONG I=0;I<sizeof(AmbiguousInvokeStatus)/sizeof(AmbiguousInvokeStatus[0]);I++) {
         Reset();InvokeStatusOperation=MtkPmicBrokerBeginRead;InvokeStatusOnce=1;
         InvokeStatus=AmbiguousInvokeStatus[I];Value=0xa55a;
+        PmicRegisters[0x1520/2]=0x32;
         CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && Value==0xa55a);
-        CHECK(Core.State==MtkPmicBrokerStatePending && InvokeCalls==1 && !UnlockCalls &&
-              LockHeld==1 && PmicClientState==2);
-        ULONG Gets=GetCalls,Locks=LockCalls,Unlocks=UnlockCalls,Invokes=InvokeCalls;
+        CHECK(Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 && !LockHeld &&
+              PmicClientState==0 && !PmicOutstanding.Generation);
         uint16_t RetryValue=0x5a5a;
-        CHECK(MtkSpmPmicPrmRead16(0x1520,&RetryValue)==MaliFault && RetryValue==0x5a5a);
-        CHECK(GetCalls==Gets && LockCalls==Locks && UnlockCalls==Unlocks && InvokeCalls==Invokes);
+        CHECK(MtkSpmPmicPrmRead16(0x1520,&RetryValue)==MaliOk && RetryValue==0x32 &&
+              UnlockCalls==2 && !LockHeld);
     }
 }
 static MTK_PMIC_BROKER_RESULT TestBrokerCall(uint16_t Operation,uint64_t Generation,
@@ -673,21 +715,23 @@ static void ResumeAfterSlowWrap(void) {
     /* A wrapper that stays busy past one deadline and then recovers: the
        driver resumes its own job, finishes it and releases the module. */
     Reset();PmicRegisters[0x1520/2]=0x1234;Fsm=2;
-    FsmClearAfterStalls=PMIC_PRM_MAX_POLLS+PMIC_PRM_MAX_POLLS/2;
+    FsmClearAtUs=15000U; /* past one 10 ms firmware deadline */
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0x1234);
-    CHECK(OperationCalls[MtkPmicBrokerResume]==1 && FsmClearAfterStalls==0);
+    CHECK(OperationCalls[MtkPmicBrokerResume]==1 && FsmClearAtUs==0);
     CHECK(Core.Generation==1 && Core.State==MtkPmicBrokerStateIdle);
     CHECK(PmicClientState==0 && LockHeld==0 && UnlockCalls==1);
     Value=0; /* The next transaction starts clean. */
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0x1234);
     CHECK(Core.ResumeCount==0 && Core.Generation>1 && PmicClientState==0);
-    /* A wrapper that never recovers: the grants are bounded and the job
-       stays in the journal exactly as before. */
+    /* A wrapper that never recovers: the grants are bounded, the fault
+       cannot close while WACS2 is busy, and the job stays recorded for the
+       next call while the module is unlocked. */
     Reset();PmicRegisters[0x1520/2]=0x1234;Fsm=2;Value=0xa55a;
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliTimeout && Value==0xa55a);
-    CHECK(Core.State==MtkPmicBrokerStatePending &&
+    CHECK(Core.State==MtkPmicBrokerStateFault &&
           Core.ResumeCount==MTK_PMIC_BROKER_MAX_RESUMES);
-    CHECK(OperationCalls[MtkPmicBrokerResume]==8 && PmicClientState==2);
+    CHECK(OperationCalls[MtkPmicBrokerResume]==8 && PmicClientState==0 && !LockHeld &&
+          UnlockCalls==1 && PmicOutstanding.Generation==Core.Generation);
     CHECK(TestBrokerCall(MtkPmicBrokerResume,0,0,&Request)==MtkPmicBrokerResultInvalid);
     CHECK(TestBrokerCall(MtkPmicBrokerResume,Core.Generation+1,0,&Request)==
           MtkPmicBrokerResultStaleGeneration);
@@ -695,7 +739,7 @@ static void ResumeAfterSlowWrap(void) {
           MtkPmicBrokerResultBusy);
     CHECK(TestBrokerCall(MtkPmicBrokerResume,Core.Generation,0,&Request)==
           MtkPmicBrokerResultExhausted);
-    CHECK(Core.State==MtkPmicBrokerStatePending &&
+    CHECK(Core.State==MtkPmicBrokerStateFault &&
           Core.ResumeCount==MTK_PMIC_BROKER_MAX_RESUMES);
     /* The firmware deadline fault is the only fault that resumes. */
     TimeUs+=1;
@@ -716,35 +760,47 @@ static void ResumeAfterSlowWrap(void) {
         Result=TestBrokerCall(MtkPmicBrokerStep,Core.Generation,0,&Request);
     CHECK(Result!=MtkPmicBrokerResultInProgress &&
           Request.State==MtkPmicBrokerStateDone && Request.Value==0x1234);
+    /* The client's next call acknowledges the finished job, then reads. */
+    Value=0;
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0x1234 &&
+          !PmicOutstanding.Generation && Core.State==MtkPmicBrokerStateIdle && !LockHeld);
 }
 static void MalformedAndTimeout(void) {
     uint16_t Value;
     for(ULONG Field=CorruptSize;Field<=CorruptReserved;Field++) {
         Reset();CorruptOperation=MtkPmicBrokerBeginRead;CorruptOnce=1;CorruptField=Field;Value=0xa55a;
         CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && Value==0xa55a);
-        CHECK(Core.State==MtkPmicBrokerStatePending && InvokeCalls==1 && !UnlockCalls &&
-              LockHeld==1 && PmicClientState==2);
+        CHECK(Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 && !LockHeld &&
+              PmicClientState==0 && !PmicOutstanding.Generation);
     }
     Reset();ForceBusy[MtkPmicBrokerBeginRead]=1;CorruptBusyOperation=MtkPmicBrokerBeginRead;
     CorruptBusyOnce=1;Value=0xa55a;
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && Value==0xa55a);
-    CHECK(Core.State==MtkPmicBrokerStateIdle && InvokeCalls==1 && !UnlockCalls && LockHeld==1 && PmicClientState==2);
-    ULONG Gets=GetCalls;CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && GetCalls==Gets);
+    CHECK(Core.State==MtkPmicBrokerStateIdle && Core.Generation==0 && UnlockCalls==1 &&
+          !LockHeld && PmicClientState==0 && !PmicOutstanding.Generation);
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0 && UnlockCalls==2);
     Reset();CorruptOperation=MtkPmicBrokerStep;CorruptOnce=1;PmicRegisters[0x1520/2]=0x1234;Value=0xa55a;
     CorruptField=CorruptReserved;
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && Value==0xa55a);
-    CHECK(Core.State==MtkPmicBrokerStatePending && InvokeCalls==2 && !UnlockCalls && LockHeld==1);
+    CHECK(Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 && !LockHeld &&
+          !PmicOutstanding.Generation);
     Reset();CorruptOperation=MtkPmicBrokerAck;CorruptOnce=1;CorruptField=CorruptAddress;
     PmicRegisters[0x1520/2]=0x87;Value=0xa55a;
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && Value==0xa55a);
-    CHECK(Core.State==MtkPmicBrokerStateIdle && !UnlockCalls && LockHeld==1 && PmicClientState==2);
+    CHECK(Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 && !LockHeld &&
+          PmicClientState==0 && !PmicOutstanding.Generation);
     Reset();Fsm=2; /* A stuck foreign WACS state is never cleared or replayed. */
-    Value=0xa55a;
+    Value=0xa55a;PmicRegisters[0x1520/2]=0x77;
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliTimeout && Value==0xa55a);
-    CHECK(Core.Generation==1 && Core.State==MtkPmicBrokerStatePending && !UnlockCalls);
-    CHECK(InvokeCalls<=(PMIC_PRM_MAX_POLLS+2)*(MTK_PMIC_BROKER_MAX_RESUMES+1) &&
-          Stalls<=PMIC_PRM_MAX_POLLS*(MTK_PMIC_BROKER_MAX_RESUMES+1));
-    CHECK(PmicClientState==2 && LockHeld==1 && UnlockCalls==0);
+    CHECK(Core.Generation==1 && Core.State==MtkPmicBrokerStateFault && UnlockCalls==1 &&
+          PmicOutstanding.Generation==1);
+    CHECK(Stalls<=PMIC_PRM_SPIN_POLLS && Delays>0 &&
+          Time100ns<PMIC_PRM_JOB_LIMIT_100NS+2*PMIC_PRM_SLEEP_100NS);
+    CHECK(PmicClientState==0 && !LockHeld);
+    /* Once WACS2 is idle, the next call closes the fault, then reads. */
+    Fsm=0;Value=0xa55a;
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0x77 &&
+          Core.Generation==2 && !PmicOutstanding.Generation && !LockHeld);
 }
 
 static void KeyIrqLeaseTransactions(void) {
@@ -866,24 +922,40 @@ static void KeyIrqFailuresAndPublication(void) {
     Reset();Lease=0xbeef;ForceBusy[MtkPmicBrokerStep]=PMIC_PRM_MAX_POLLS+1;
     CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliTimeout &&
           Lease==0xbeef && PmicKeyLeaseToken==0 &&
-          Core.State==MtkPmicBrokerStatePending && !UnlockCalls &&
-          LockHeld && PmicClientState==2);
-    Invokes=InvokeCalls;
-    CHECK(MtkSpmPmicPrmQueryKeyIrq()==MaliFault && InvokeCalls==Invokes);
+          Core.State==MtkPmicBrokerStatePending && UnlockCalls==1 &&
+          !LockHeld && PmicClientState==0 && PmicOutstanding.Generation==Core.Generation);
+    /* The next call resolves the grant before its own work; whatever it
+       became, client and firmware agree on the lease. */
+    ForceBusy[MtkPmicBrokerStep]=0;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq()==MaliOk && !PmicOutstanding.Generation &&
+          Core.State==MtkPmicBrokerStateIdle && PmicKeyLeaseToken==Core.KeyLeaseToken);
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk && Lease==Core.KeyLeaseToken &&
+          PmicKeyLeaseToken==Lease && !LockHeld);
+    CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliOk && !Core.KeyLeaseToken);
+    /* A failed Unlock after a granted lease: the call fails, the lease is
+       adopted and handed to the next request without a new grant. */
     Reset();Lease=0xbeef;UnlockStatus=STATUS_TIMEOUT;
     CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliFault &&
-          Lease==0xbeef && PmicKeyLeaseToken==0 && Core.KeyLeaseToken!=0 &&
-          Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 && PmicClientState==2);
+          Lease==0xbeef && Core.KeyLeaseToken!=0 && PmicKeyLeaseToken==Core.KeyLeaseToken &&
+          PmicKeyLeaseAdopted && Core.State==MtkPmicBrokerStateIdle && UnlockCalls==1 &&
+          PmicClientState==0);
+    UnlockStatus=STATUS_SUCCESS;Invokes=InvokeCalls;
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk && Lease==Core.KeyLeaseToken &&
+          InvokeCalls==Invokes && !PmicKeyLeaseAdopted);
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliBusy && InvokeCalls==Invokes);
     Reset();Lease=0xbeef;RewriteAcceptedResultInvalid=1;
     CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliFault &&
-          Lease==0xbeef && Core.State==MtkPmicBrokerStatePending &&
-          LockHeld && !UnlockCalls && PmicClientState==2);
+          Lease==0xbeef && Core.State==MtkPmicBrokerStateIdle &&
+          !LockHeld && UnlockCalls==1 && PmicClientState==0 && !PmicOutstanding.Generation &&
+          PmicKeyLeaseToken==Core.KeyLeaseToken && PmicKeyLeaseAdopted);
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk && Lease==Core.KeyLeaseToken);
     for(ULONG Field=CorruptSize;Field<=CorruptReserved;Field++) {
         Reset();Lease=0xbeef;CorruptOperation=MtkPmicBrokerAcquireKeyLease;
         CorruptOnce=1;CorruptField=Field;
         CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliFault &&
-              Lease==0xbeef && !PmicKeyLeaseToken && LockHeld &&
-              !UnlockCalls && PmicClientState==2);
+              Lease==0xbeef && PmicKeyLeaseToken==Core.KeyLeaseToken && !LockHeld &&
+              UnlockCalls==1 && PmicClientState==0 && !PmicOutstanding.Generation &&
+              Core.State==MtkPmicBrokerStateIdle);
     }
     Reset();Lease=0;
     CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk);
@@ -893,27 +965,44 @@ static void KeyIrqFailuresAndPublication(void) {
     CHECK(MtkSpmPmicPrmReadKeyIrqSnapshot(Lease,&Snapshot)==MaliFault &&
           Snapshot.Generation==0xdead && Snapshot.GroupStatus==0xbeef &&
           Snapshot.TopStatus==0xa55a && Core.KeySnapshotValid &&
-          PmicKeySnapshotToken==0 && LockHeld && PmicClientState==2);
+          PmicKeySnapshotToken==Core.KeySnapshotToken && PmicKeySnapshotAdopted &&
+          !LockHeld && PmicClientState==0);
+    /* The captured status is handed to the next read, never acknowledged
+       on its own: that would lose a key event. */
+    Invokes=InvokeCalls;Writes=WriteCommandCount;
+    CHECK(MtkSpmPmicPrmReadKeyIrqSnapshot(Lease,&Snapshot)==MaliOk &&
+          Snapshot.Generation==Core.KeySnapshotToken && Snapshot.GroupStatus==1 &&
+          Snapshot.TopStatus==2 && InvokeCalls==Invokes && WriteCommandCount==Writes);
+    CHECK(MtkSpmPmicPrmReadKeyIrqSnapshot(Lease,&Snapshot)==MaliBusy && InvokeCalls==Invokes);
+    CHECK(MtkSpmPmicPrmAckKeyIrqSnapshot(&Snapshot)==MaliOk && !Core.KeySnapshotValid &&
+          PmicKeySnapshotToken==0);
+    CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliOk && !Core.KeyLeaseToken);
     Reset();Lease=0;
     CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk);
     PmicRegisters[0x19e/2]=4;PmicRegisters[0x91c/2]=5;PmicRegisters[0x28/2]=2;
     CHECK(MtkSpmPmicPrmReadKeyIrqSnapshot(Lease,&Snapshot)==MaliOk);
     FailWriteCommandAddress=0x91c;Writes=WriteCommandCount;
+    /* The W1C may have been sent: the fault is closed at once and counts
+       as sent; the retried acknowledgement gets the cached answer. */
     CHECK(MtkSpmPmicPrmAckKeyIrqSnapshot(&Snapshot)==MaliFault &&
           PmicRegisters[0x91c/2]==0 && WriteCommandCount==Writes+1 &&
-          Core.State==MtkPmicBrokerStateFault && Core.KeySnapshotValid &&
-          PmicKeySnapshotToken==Snapshot.Generation && PmicClientState==2 && LockHeld);
-    Invokes=InvokeCalls;
-    CHECK(MtkSpmPmicPrmAckKeyIrqSnapshot(&Snapshot)==MaliFault &&
-          MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliFault &&
-          InvokeCalls==Invokes && WriteCommandCount==Writes+1);
+          Core.State==MtkPmicBrokerStateIdle && !Core.KeySnapshotValid &&
+          PmicKeySnapshotToken==Snapshot.Generation && PmicClientState==0 && !LockHeld &&
+          !PmicOutstanding.Generation);
+    CHECK(MtkSpmPmicPrmAckKeyIrqSnapshot(&Snapshot)==MaliOk && PmicKeySnapshotToken==0 &&
+          WriteCommandCount==Writes+1);
+    CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliOk && !Core.KeyLeaseToken &&
+          PmicKeyLeaseToken==0);
     Reset();Lease=0;
     CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk);
     Writes=WriteCommandCount;FailWriteCommandAddress=0x910;
     CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliFault &&
           PmicRegisters[0x910/2]==0 && WriteCommandCount==Writes+1 &&
           PmicKeyLeaseToken==Lease && Core.KeyLeaseToken==Lease &&
-          Core.State==MtkPmicBrokerStateFault && PmicClientState==2 && LockHeld);
+          Core.State==MtkPmicBrokerStateIdle && PmicClientState==0 && !LockHeld &&
+          !PmicOutstanding.Generation);
+    CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliOk && PmicKeyLeaseToken==0 &&
+          !Core.KeyLeaseToken);
     Reset();CurrentIrql=DISPATCH_LEVEL;Lease=0xbeef;
     CHECK(MtkSpmPmicPrmQueryKeyIrq()==MaliInvalid &&
           MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliInvalid &&
@@ -1073,9 +1162,13 @@ static void ThermalSiteTransaction(void) {
     Reset();OtpStuckBusy=1U;
     CHECK(MtkSpmPmicPrmReadThermalSite(3,&Raw,Trim)==MaliTimeout && !Core.GaugeLeaseToken &&
           !AdcRequestWrites && Raw==0xaaaaU && Trim[0]==0x5555U);
+    /* A write that landed but reported an I/O error: its fault is closed,
+       the restore verifies, the lease is returned and the next call runs. */
     Reset();FailWriteCommandAddress=PMIC_OTP_READ_ENABLE;FailWriteCommandValue=0U;
-    CHECK(MtkSpmPmicPrmReadThermalSite(1,&Raw,Trim)==MaliFault && Core.GaugeLeaseToken &&
-          !AdcRequestWrites && PmicBatteryGaugeCore.Quarantined && Raw==0xaaaaU && Trim[0]==0x5555U);
+    CHECK(MtkSpmPmicPrmReadThermalSite(1,&Raw,Trim)==MaliFault && !Core.GaugeLeaseToken &&
+          !AdcRequestWrites && !PmicBatteryTrimRestoreFault && !PmicBatteryRetainedLease &&
+          !PmicRegisters[PMIC_OTP_READ_ENABLE/2U] && Raw==0xaaaaU && Trim[0]==0x5555U);
+    CHECK(MtkSpmPmicPrmReadThermalSite(1,&Raw,Trim)==MaliOk && Raw==0x601U && Trim[0]==0x40U);
 }
 
 static void BatteryVoltageTransaction(void) {
@@ -1124,13 +1217,14 @@ static void BatteryVoltageTransaction(void) {
     PmicRegisters[0x012aU/2U]=0x0004U;
     FailWriteCommandAddress=PMIC_OTP_READ_ENABLE;FailWriteCommandValue=0U;
     CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&Voltage)==MaliFault && Voltage==0xA55AU &&
-          PmicBatteryTrimRestoreFault && PmicBatteryGaugeCore.Quarantined &&
-          PmicBatteryGaugeCore.Owned && Core.GaugeLeaseToken!=0U &&
-          MtkPmicBrokerBlocksUfs(&Core) &&
-          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==0U);
+          !PmicBatteryTrimRestoreFault && !PmicBatteryRetainedLease &&
+          !PmicBatteryGaugeCore.Quarantined && !Core.GaugeLeaseToken &&
+          !MtkPmicBrokerBlocksUfs(&Core) && PmicRegisters[0x012aU/2U]==0x0004U &&
+          !PmicRegisters[PMIC_OTP_READ_ENABLE/2U] &&
+          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==1U);
     ULONG Invokes=InvokeCalls;
-    CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&Voltage)==MaliFault &&
-          InvokeCalls==Invokes && Voltage==0xA55AU);
+    CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&Voltage)==MaliTimeout &&
+          InvokeCalls>Invokes && Voltage==0xA55AU && !Core.GaugeLeaseToken);
     Reset();CurrentIrql=DISPATCH_LEVEL;Voltage=0xA55AU;ULONG Gets=GetCalls;
     CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&Voltage)==MaliInvalid &&
           Voltage==0xA55AU && GetCalls==Gets);
@@ -1212,14 +1306,22 @@ static void BatterySnapshotTransaction(void) {
     InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
     CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,&TemperatureInvalid)==MaliFault &&
           TemperatureInvalid==0 && memcmp(&Snapshot,&BeforeTemperatureFailure,sizeof(Snapshot))==0 &&
-          PmicBatteryGaugeCore.Quarantined);
+          PmicBatteryRetainedLease && !PmicBatteryGaugeCore.Quarantined &&
+          !PmicBatteryCurrentContext.LeaseToken);
+    /* The next call gives the lease back first (the firmware confirms the
+       release it already did), then samples. */
+    ThermistorAdcRaw=0x05ABU;
+    CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,&TemperatureInvalid)==MaliOk &&
+          !PmicBatteryRetainedLease && !Core.GaugeLeaseToken &&
+          Snapshot.BatteryVoltageMv==Expected.BatteryVoltageMv);
     Reset();
     PmicRegisters[0x0D0AU/2U]=0x0010U;
     InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
     Partial=1;
+    BeforeTemperatureFailure=Snapshot;
     CHECK(MtkSpmPmicPrmReadBatterySnapshotEx(&Snapshot,NULL,&Partial)==MaliFault &&
           !Partial && memcmp(&Snapshot,&BeforeTemperatureFailure,sizeof(Snapshot))==0 &&
-          PmicBatteryGaugeCore.Quarantined && PmicRegisters[0x0D0AU/2U]==0x0010U);
+          PmicBatteryRetainedLease && PmicRegisters[0x0D0AU/2U]==0x0010U);
     Reset();
     PmicBatteryCurrentBusy=1;
     Partial=1;
@@ -1240,9 +1342,9 @@ static void BatterySnapshotTransaction(void) {
     FailWriteCommandAddress=PMIC_AUXADC_BIF_CONTROL_ADDRESS;
     CHECK(MtkSpmPmicPrmReadBatterySnapshot(&Snapshot,NULL)==MaliFault &&
           memcmp(&Snapshot,&BeforeFailure,sizeof(Snapshot))==0 &&
-          PmicBatteryBifRestoreFault && PmicBatteryGaugeCore.Quarantined &&
-          Core.GaugeLeaseToken!=0U && MtkPmicBrokerBlocksUfs(&Core) &&
-          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==0U);
+          !PmicBatteryBifRestoreFault && PmicRegisters[0x0FA8U/2U]==0x0002U &&
+          !Core.GaugeLeaseToken && !MtkPmicBrokerBlocksUfs(&Core) &&
+          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==1U);
     Reset();CurrentIrql=DISPATCH_LEVEL;Snapshot.BatteryVoltageMv=0xA55AU;
     ULONG Gets=GetCalls;
     TemperatureInvalid=1;
@@ -1303,10 +1405,15 @@ static void AccdetConfig(void) {
         for(unsigned I=0;I<MtkAccdetRegisterCount;++I)
             CHECK(PmicRegisters[Profile[I].Address/2]==Original[I]);
     }
+    /* A configuration write that faulted is closed at once; the inherited
+       profile is restored in the same call and the lease returned. */
     Reset();
+    for(unsigned I=0;I<MtkAccdetRegisterCount;++I)
+        PmicRegisters[Profile[I].Address/2]=(uint16_t)(I?0xaa5aU:0x0084U);
     FailWriteCommandAddress=0x2514;
-    CHECK(MtkSpmPmicPrmConfigureAccdet(1,&Restore)==MaliFault && Restore &&
-          Core.AccdetCaptured && Core.GaugeLeaseToken && PmicBatteryGaugeCore.Quarantined);
+    CHECK(MtkSpmPmicPrmConfigureAccdet(1,&Restore)==MaliFault && !Restore &&
+          !Core.AccdetCaptured && !Core.GaugeLeaseToken && !LockHeld &&
+          !PmicOutstanding.Generation && !PmicBatteryRetainedLease);
     Reset();
 }
 
@@ -1336,7 +1443,9 @@ static void AccdetStateSnapshots(void) {
     Reset();PmicRegisters[0x250a/2]=1;
     InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
     CHECK(MtkSpmPmicPrmReadAccdetState(&Ab)==MaliFault && Ab==99 &&
-          PmicBatteryGaugeCore.Quarantined && !PmicBatteryCurrentBusy);
+          PmicBatteryRetainedLease && !PmicBatteryCurrentBusy);
+    CHECK(MtkSpmPmicPrmReadAccdetState(&Ab)==MaliOk && Ab==0 && !PmicBatteryRetainedLease &&
+          !Core.GaugeLeaseToken);
 }
 
 static void AccdetTrimSnapshots(void) {
@@ -1360,10 +1469,12 @@ static void AccdetTrimSnapshots(void) {
           !Core.GaugeLeaseToken && !PmicRegisters[PMIC_OTP_READ_ENABLE/2]);
     Reset();FailWriteCommandAddress=PMIC_OTP_READ_ENABLE;FailWriteCommandValue=0;
     CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliFault && Trim==0x5a &&
-          Core.GaugeLeaseToken && PmicBatteryGaugeCore.Quarantined);
+          !Core.GaugeLeaseToken && !PmicBatteryTrimRestoreFault &&
+          !PmicRegisters[PMIC_OTP_READ_ENABLE/2]);
     Reset();InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
     CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliFault && Trim==0x5a &&
-          PmicBatteryGaugeCore.Quarantined && !PmicBatteryCurrentBusy);
+          PmicBatteryRetainedLease && !PmicBatteryCurrentBusy);
+    CHECK(MtkSpmPmicPrmReadAccdetTrim(&Trim)==MaliOk && Trim==0 && !PmicBatteryRetainedLease);
     for(unsigned I=0;I<256;++I) {
         Reset();
         PmicRegisters[0x012aU/2]=0x124U;
@@ -1397,17 +1508,21 @@ static void AccdetAdcSnapshots(void) {
     Reset();AdcAutoReady=0;
     CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliTimeout && Mv==0xA55A &&
           !Core.GaugeLeaseToken && !LockHeld && !PmicClientState && AdcRequestWrites==1);
-    /* A timeout during an accepted WACS job retains the uncertain lease.
-     * A late but acknowledged completion can release it and discard data. */
+    /* A slow accepted read finishes (its job budget runs from acceptance);
+     * the conversion deadline has passed, so the sample is discarded and
+     * the lease returned. A late acknowledged completion does the same. */
     Reset();AccdetDelay=PMIC_AUXADC_POLL_TIMEOUT_100NS;
-    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliFault && Mv==0xA55A &&
-          Core.GaugeLeaseToken && PmicBatteryGaugeCore.Quarantined);
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliTimeout && Mv==0xA55A &&
+          !Core.GaugeLeaseToken && !PmicBatteryRetainedLease && !PmicClientState &&
+          !PmicOutstanding.Generation);
     Reset();AccdetAckDelay=PMIC_AUXADC_POLL_TIMEOUT_100NS;
     CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliTimeout && Mv==0xA55A &&
           !Core.GaugeLeaseToken && !PmicClientState && !PmicBatteryCurrentBusy);
     Reset();InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
     CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliFault && Mv==0xA55A &&
-          PmicBatteryGaugeCore.Quarantined && !PmicBatteryCurrentBusy);
+          PmicBatteryRetainedLease && !PmicBatteryCurrentBusy);
+    CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliOk && !PmicBatteryRetainedLease &&
+          !Core.GaugeLeaseToken);
     for(unsigned I=0;I<4096;++I) {
         Reset();AccdetRaw=(uint16_t)I;
         CHECK(MtkSpmPmicPrmReadAccdetMv(&Mv)==MaliOk && Mv==(I*1800U>>12));
@@ -1461,22 +1576,21 @@ static void BatteryAdcSnapshots(void) {
     Reset();PmicRegisters[0x0FA8U/2U]=0x0002U;Sample=0xA55AU;
     FailWriteCommandAddress=0x0FA8U;
     CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcBifVoltage,&Sample)==MaliFault &&
-          Sample==0xA55AU && PmicBatteryBifRestoreFault!=0 &&
-          Core.GaugeLeaseToken!=0U && MtkPmicBrokerBlocksUfs(&Core));
-    ULONG GetsAfterBifFault=GetCalls, WritesAfterBifFault=WriteCommandCount;
-    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcBifVoltage,&Sample)==MaliFault &&
-          GetCalls==GetsAfterBifFault && WriteCommandCount==WritesAfterBifFault);
+          Sample==0xA55AU && !PmicBatteryBifRestoreFault && PmicRegisters[0x0FA8U/2U]==0x0002U &&
+          !Core.GaugeLeaseToken && !MtkPmicBrokerBlocksUfs(&Core));
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcBifVoltage,&Sample)==MaliOk &&
+          Sample==0x0B00U && PmicRegisters[0x0FA8U/2U]==0x0002U);
     Reset();PmicBatteryCurrentBusy=1;Sample=0xA55AU;Gets=GetCalls;
     CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Sample)==MaliBusy &&
           Sample==0xA55AU && GetCalls==Gets && PmicBatteryCurrentBusy==1);
     PmicBatteryCurrentBusy=0;
     Reset();InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;Sample=0xA55AU;
     MALI_RESULT ReleaseFailure=MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Sample);
-    CHECK(ReleaseFailure==MaliFault && Sample==0xA55AU && PmicBatteryGaugeCore.Quarantined &&
-          PmicBatteryGaugeCore.Owned && PmicBatteryTrimRestoreFault && !PmicBatteryCurrentBusy);
-    Gets=GetCalls;WriteCommandCount=0;
-    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Sample)==MaliFault &&
-          GetCalls==Gets && WriteCommandCount==0);
+    CHECK(ReleaseFailure==MaliFault && Sample==0xA55AU && PmicBatteryRetainedLease &&
+          !PmicBatteryGaugeCore.Quarantined && !PmicBatteryTrimRestoreFault &&
+          !PmicBatteryCurrentBusy);
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Sample)==MaliOk &&
+          Sample==0x1234U && !PmicBatteryRetainedLease && !Core.GaugeLeaseToken);
     Reset();CurrentIrql=DISPATCH_LEVEL;Sample=0xA55AU;Gets=GetCalls;
     CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Sample)==MaliInvalid &&
           Sample==0xA55AU && GetCalls==Gets);
@@ -1516,7 +1630,12 @@ static void PrmNotRun(void) {
     /* The interface closing inside an accepted job (PRM device removal): the
        job cannot finish, uncertain as any such job. */
     Reset();Value=0xa55a;PrmRefuseOperation=MtkPmicBrokerStep;PrmRefuseInvoke=1;
-    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && PmicClientState==2 && LockHeld==1);
+    PmicRegisters[0x1520/2]=0x31;
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOffline && Value==0xa55a &&
+          PmicClientState==0 && !LockHeld && UnlockCalls==1 &&
+          PmicOutstanding.Generation==Core.Generation && Core.State==MtkPmicBrokerStatePending);
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0x31 &&
+          !PmicOutstanding.Generation && Core.Generation==2 && !LockHeld);
 
     /* A terminal operation is never replayed to obtain a successful unlock. */
     Reset();PmicRegisters[0x1520/2]=7;Value=0;PrmRefuseUnlock=1;
@@ -1535,8 +1654,9 @@ static void PrmNotRun(void) {
     CHECK(MtkSpmPmicPrmDrainKnownLock()==MaliOffline && LockHeld==1 && PmicPrmLockKept);
     CHECK(MtkSpmPmicPrmQueryKeyIrq()==MaliOk && LockCalls==1 && !LockHeld && !PmicPrmLockKept);
     Reset();PrmRefuseOperation=MtkPmicBrokerStep;PrmRefuseInvoke=1;
-    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliFault && LockHeld==1 && PmicClientState==2);
-    CHECK(MtkSpmPmicPrmDrainKnownLock()==MaliFault && UnlockCalls==0 && LockHeld==1);
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOffline && !LockHeld && PmicClientState==0 &&
+          PmicOutstanding.Generation);
+    CHECK(MtkSpmPmicPrmDrainKnownLock()==MaliOk && UnlockCalls==1 && !LockHeld);
 
     /* Contention on session calls: 1 ms pauses, then the transfer. */
     Reset();PmicRegisters[0x1520/2]=0x55;Value=0;
@@ -1560,10 +1680,14 @@ static void PrmNotRun(void) {
     PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;PrmRefuseOperation=MtkPmicBrokerStep;PrmRefuseInvoke=3;
     CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==0x4321 && !Delays && Stalls>=3 &&
           PmicClientState==0 && !LockHeld);
-    /* A Begin kept out for the whole 10 ms is MaliBusy: nothing accepted. */
+    /* A Begin kept out for the whole 100 ms is MaliBusy: nothing accepted.
+       About 1 ms of 10 us stalls, then 1 ms sleeps. */
     Reset();Value=0xa55a;PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
     PrmRefuseOperation=MtkPmicBrokerBeginRead;PrmRefuseInvoke=0xffffffffU;
-    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliBusy && Value==0xa55a && !Delays && !InvokeCalls &&
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliBusy && Value==0xa55a && !InvokeCalls &&
+          Stalls==PMIC_PRM_SPIN_POLLS && Delays>0 && LastDelay==-PMIC_PRM_SLEEP_100NS &&
+          Time100ns>=PMIC_PRM_BEGIN_LIMIT_100NS &&
+          Time100ns<PMIC_PRM_BEGIN_LIMIT_100NS+2*PMIC_PRM_SLEEP_100NS &&
           !LockHeld && PmicClientState==0 && Core.State==MtkPmicBrokerStateIdle);
     /* A Begin kept out twice is sent again as it was. */
     Reset();PmicRegisters[0x1520/2]=0x66;Value=0;PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
@@ -1743,30 +1867,262 @@ static void BusyTraceBoundaries(void) {
           BusyT.LastUnlockStatus==(uint32_t)STATUS_PRM_INTERFACE_INACCESSIBLE);
     Reset();
 }
+/* An accepted job this client cannot finish in its budget is recorded,
+   never left behind a held module lock; the next call resolves it first as
+   its owner and adopts what it did. */
+static void OutstandingJobs(void) {
+    MTK_PMIC_KEY_IRQ_SNAPSHOT Snapshot;
+    uint64_t Lease=0,Gauge=0,Old=0;
+    uint16_t Value=0;
+    ULONG Invokes,Writes,Releases,Begins;
+
+    /* Acknowledgement kept out: MaliTimeout, module unlocked, job recorded;
+       a sibling can lock the module meanwhile. */
+    Reset();PmicRegisters[0x910/2]=0x42;Lease=0xbeef;
+    ForceBusy[MtkPmicBrokerAck]=100000U;
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliTimeout && Lease==0xbeef &&
+          !LockHeld && UnlockCalls==1 && PmicClientState==0 && !PmicKeyLeaseToken &&
+          PmicOutstanding.Generation==Core.Generation && Core.State==MtkPmicBrokerStateDone &&
+          Core.KeyLeaseToken==Core.Generation);
+    {
+        GUID Sibling=ExpectedHandlerGuid;
+        CHECK(MockInterface.LockModule(&Sibling)==STATUS_SUCCESS &&
+              MockInterface.UnlockModule(&Sibling)==STATUS_SUCCESS && !LockHeld);
+    }
+    /* Still the current job at the next call: acknowledged and adopted. */
+    ForceBusy[MtkPmicBrokerAck]=0;Begins=OperationCalls[MtkPmicBrokerAcquireKeyLease];
+    CHECK(MtkSpmPmicPrmQueryKeyIrq()==MaliOk && !PmicOutstanding.Generation &&
+          Core.State==MtkPmicBrokerStateIdle && PmicKeyLeaseToken==Core.KeyLeaseToken &&
+          PmicKeyLeaseAdopted);
+    Invokes=InvokeCalls;
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk && Lease==Core.KeyLeaseToken &&
+          InvokeCalls==Invokes && OperationCalls[MtkPmicBrokerAcquireKeyLease]==Begins);
+    CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliOk && !Core.KeyLeaseToken &&
+          PmicRegisters[0x910/2]==0x42);
+
+    /* Orphaned: another path's call took the finished job over after 50 ms.
+       The owner's late Step and Ack get its result; the lease is adopted. */
+    Reset();PmicRegisters[0x910/2]=0x40;Lease=0xbeef;
+    ForceBusy[MtkPmicBrokerAck]=100000U;
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliTimeout && PmicOutstanding.Generation);
+    ForceBusy[MtkPmicBrokerAck]=0;Old=PmicOutstanding.Generation;
+    TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+    MtkPmicBrokerService(&Core,&BrokerIo,0);
+    CHECK(Core.State==MtkPmicBrokerStateIdle && Core.KeyLeaseToken==Old);
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk && Lease==Old &&
+          !PmicOutstanding.Generation && PmicKeyLeaseToken==Old && !LockHeld);
+    CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliOk && !Core.KeyLeaseToken);
+
+    /* A release whose acknowledgement was kept out, then taken over: the
+       retried release is answered from what was adopted, not run again. */
+    Reset();Lease=0;
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk);
+    ForceBusy[MtkPmicBrokerAck]=100000U;
+    CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliTimeout && PmicKeyLeaseToken==Lease &&
+          !Core.KeyLeaseToken && PmicOutstanding.Generation && !LockHeld);
+    ForceBusy[MtkPmicBrokerAck]=0;
+    TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+    MtkPmicBrokerService(&Core,&BrokerIo,0);
+    Begins=OperationCalls[MtkPmicBrokerReleaseKeyLease];
+    CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliOk && !PmicKeyLeaseToken &&
+          !PmicOutstanding.Generation && OperationCalls[MtkPmicBrokerReleaseKeyLease]==Begins);
+    CHECK(MtkSpmPmicPrmAcquireKeyIrqLease(&Lease)==MaliOk && Lease==Core.KeyLeaseToken);
+
+    /* A key snapshot whose acknowledgement was kept out: the next read gets
+       the captured status; it is never acknowledged on its own. */
+    PmicRegisters[0x19e/2]=4;PmicRegisters[0x91c/2]=1;PmicRegisters[0x28/2]=2;
+    ForceBusy[MtkPmicBrokerAck]=100000U;Snapshot.Generation=0xdead;
+    CHECK(MtkSpmPmicPrmReadKeyIrqSnapshot(Lease,&Snapshot)==MaliTimeout &&
+          Snapshot.Generation==0xdead && PmicOutstanding.Generation && !PmicKeySnapshotToken);
+    ForceBusy[MtkPmicBrokerAck]=0;Writes=WriteCommandCount;
+    CHECK(MtkSpmPmicPrmReadKeyIrqSnapshot(Lease,&Snapshot)==MaliOk &&
+          Snapshot.Generation==Core.KeySnapshotToken && Snapshot.GroupStatus==1 &&
+          Snapshot.TopStatus==2 && Core.KeySnapshotValid && WriteCommandCount==Writes &&
+          !PmicOutstanding.Generation && !PmicKeySnapshotAdopted);
+    /* An acknowledgement whose own Ack was kept out is not sent twice. */
+    ForceBusy[MtkPmicBrokerAck]=100000U;
+    CHECK(MtkSpmPmicPrmAckKeyIrqSnapshot(&Snapshot)==MaliTimeout && Core.KeySnapshotValid &&
+          Core.State==MtkPmicBrokerStateDone && PmicOutstanding.Generation==Core.Generation &&
+          WriteCommandCount==Writes+1 && PmicKeySnapshotToken==Snapshot.Generation);
+    ForceBusy[MtkPmicBrokerAck]=0;
+    CHECK(MtkSpmPmicPrmAckKeyIrqSnapshot(&Snapshot)==MaliOk && WriteCommandCount==Writes+1 &&
+          !PmicKeySnapshotToken && PmicKeyAckedToken==Snapshot.Generation);
+    CHECK(MtkSpmPmicPrmAckKeyIrqSnapshot(&Snapshot)==MaliOk && WriteCommandCount==Writes+1);
+    CHECK(MtkSpmPmicPrmReleaseKeyIrqLease(Lease)==MaliOk && !Core.KeyLeaseToken);
+
+    /* A gauge grant still current at the next call: acknowledged, then
+       given back, since no caller holds it; the new request gets a fresh one. */
+    Reset();ForceBusy[MtkPmicBrokerAck]=100000U;
+    CHECK(MtkSpmPmicPrmAcquireGaugeLease(&Gauge)==MaliTimeout && !Gauge &&
+          Core.GaugeLeaseToken && PmicOutstanding.Generation==Core.GaugeLeaseToken && !LockHeld);
+    ForceBusy[MtkPmicBrokerAck]=0;Old=Core.GaugeLeaseToken;
+    CHECK(MtkSpmPmicPrmAcquireGaugeLease(&Gauge)==MaliOk && Gauge && Gauge!=Old &&
+          Core.GaugeLeaseToken==Gauge && OperationCalls[MtkPmicBrokerReleaseGaugeLease]==1 &&
+          !PmicOutstanding.Generation);
+    CHECK(MtkSpmPmicPrmReleaseGaugeLease(Gauge)==MaliOk && !Core.GaugeLeaseToken);
+    /* A grant nobody acknowledged for 50 ms is withdrawn by the firmware:
+       the next call drops the record and asks again. */
+    Reset();ForceBusy[MtkPmicBrokerAck]=100000U;
+    CHECK(MtkSpmPmicPrmAcquireGaugeLease(&Gauge)==MaliTimeout && PmicOutstanding.Generation);
+    ForceBusy[MtkPmicBrokerAck]=0;Old=Core.GaugeLeaseToken;
+    TimeUs+=MTK_PMIC_BROKER_STALE_US+1U;
+    MtkPmicBrokerService(&Core,&BrokerIo,0);
+    CHECK(!Core.GaugeLeaseToken && Core.State==MtkPmicBrokerStateIdle);
+    Gauge=0;
+    CHECK(MtkSpmPmicPrmAcquireGaugeLease(&Gauge)==MaliOk && Gauge && Gauge!=Old &&
+          !OperationCalls[MtkPmicBrokerReleaseGaugeLease] && !PmicOutstanding.Generation);
+    /* A gauge read faulted by a WACS2 that stays busy: the fault cannot
+       close yet, so it is recorded; once WACS2 is idle the next call closes
+       it and runs. The module is unlocked in between. */
+    Fsm=2;Value=0xa55a;
+    CHECK(MtkSpmPmicPrmGaugeRead16(Gauge,0x0D0AU,&Value)==MaliTimeout && Value==0xa55a &&
+          Core.State==MtkPmicBrokerStateFault && PmicOutstanding.Generation==Core.Generation &&
+          !LockHeld && PmicClientState==0);
+    Old=Core.Generation;
+    /* Still busy: the next call cannot close it, starts nothing, and the
+       record stays. */
+    Invokes=OperationCalls[MtkPmicBrokerBeginGaugeRead];
+    CHECK(MtkSpmPmicPrmGaugeRead16(Gauge,0x0D0AU,&Value)==MaliBusy && Value==0xa55a &&
+          PmicOutstanding.Generation==Old && PmicOutstanding.Attempts==1 &&
+          OperationCalls[MtkPmicBrokerBeginGaugeRead]==Invokes && !LockHeld);
+    Fsm=0;PmicRegisters[0x0D0AU/2U]=0x0010U;
+    CHECK(MtkSpmPmicPrmGaugeRead16(Gauge,0x0D0AU,&Value)==MaliOk && Value==0x0010U &&
+          !PmicOutstanding.Generation && Core.Generation==Old+1);
+    Releases=OperationCalls[MtkPmicBrokerReleaseGaugeLease];
+    CHECK(MtkSpmPmicPrmReleaseGaugeLease(Gauge)==MaliOk &&
+          OperationCalls[MtkPmicBrokerReleaseGaugeLease]==Releases+1);
+    /* A release whose answer was lost is confirmed by the firmware. */
+    CHECK(MtkSpmPmicPrmReleaseGaugeLease(Gauge)==MaliOk);
+    CHECK(MtkSpmPmicPrmReleaseGaugeLease(Gauge+1)==MaliInvalid);
+
+    /* An Unlock kept out by contention is asked again for up to 1 s. */
+    Reset();PmicRegisters[0x1520/2]=0x5;PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
+    PrmRefuseUnlock=600;Value=0;
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==5 && !LockHeld &&
+          !PmicPrmLockKept && UnlockCalls==601 && Delays==600);
+    Reset();PmicRegisters[0x1520/2]=0x6;PrmRefuseStatus=STATUS_PRM_CONCURRENT_OPERATION;
+    PrmRefuseUnlock=0xffffffffU;Value=0;
+    CHECK(MtkSpmPmicPrmRead16(0x1520,&Value)==MaliOk && Value==6 && LockHeld &&
+          PmicPrmLockKept && Delays==PMIC_PRM_UNLOCK_LIMIT_100NS/PMIC_PRM_CONTENDED_PAUSE_100NS);
+    PrmRefuseUnlock=0;
+    CHECK(MtkSpmPmicPrmDrainKnownLock()==MaliOk && !LockHeld && !PmicPrmLockKept);
+}
+
+/* A battery restore or gauge cleanup that could not be verified stays
+   pending with its lease; the next battery call completes it, then runs.
+   Reads stay refused only while it is pending. */
+static void BatteryRestoreRecovery(void) {
+    uint16_t Sample=0xA55AU,Raw=0,Trim[6]={0};
+    int32_t Temperature=0,Expected=0;
+    uint64_t Lease;
+    ULONG Requests;
+
+    /* BIF control restore lost once. */
+    Reset();PmicRegisters[0x0FA8U/2U]=0x0002U;
+    DropWriteAddress=0x0FA8U;DropWriteValue=0x0002U;DropWriteCount=1;
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcBifVoltage,&Sample)==MaliFault &&
+          Sample==0xA55AU && PmicBatteryBifRestoreFault && PmicBatteryBifSaved==0x0002U &&
+          PmicBatteryRetainedLease && Core.GaugeLeaseToken==PmicBatteryRetainedLease &&
+          PmicRegisters[0x0FA8U/2U]==0U && !PmicBatteryCurrentBusy && !LockHeld);
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Sample)==MaliOk &&
+          Sample==0x1234U && !PmicBatteryBifRestoreFault && !PmicBatteryRetainedLease &&
+          PmicRegisters[0x0FA8U/2U]==0x0002U && !Core.GaugeLeaseToken);
+    /* Lost twice: the second call refuses to sample and keeps it pending. */
+    Reset();PmicRegisters[0x0FA8U/2U]=0x0002U;Sample=0xA55AU;
+    DropWriteAddress=0x0FA8U;DropWriteValue=0x0002U;DropWriteCount=2;
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcBifVoltage,&Sample)==MaliFault);
+    Lease=PmicBatteryRetainedLease;Requests=AdcRequestWrites;
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Sample)==MaliFault &&
+          Sample==0xA55AU && AdcRequestWrites==Requests && PmicBatteryBifRestoreFault &&
+          PmicBatteryRetainedLease==Lease && Core.GaugeLeaseToken==Lease &&
+          OperationCalls[MtkPmicBrokerAcquireGaugeLease]==1);
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Sample)==MaliOk &&
+          Sample==0x1234U && !PmicBatteryBifRestoreFault && !Core.GaugeLeaseToken &&
+          PmicRegisters[0x0FA8U/2U]==0x0002U);
+
+    /* OTP read select left on, and a clock gate left off. */
+    Reset();PmicRegisters[0x012aU/2U]=0x14U;PmicRegisters[0x010cU/2U]=0xb0U;
+    DropWriteAddress=PMIC_OTP_READ_ENABLE;DropWriteValue=0U;DropWriteCount=1;
+    CHECK(MtkSpmPmicPrmReadThermalSite(1,&Raw,Trim)==MaliFault &&
+          PmicBatteryTrimRestoreFault && PmicBatteryOtpRestore && PmicBatteryRetainedLease &&
+          PmicRegisters[PMIC_OTP_READ_ENABLE/2U]==1U && PmicRegisters[0x012aU/2U]==0x14U);
+    CHECK(MtkSpmPmicPrmReadThermalSite(1,&Raw,NULL)==MaliOk && Raw==0x601U &&
+          !PmicBatteryTrimRestoreFault && !PmicBatteryOtpRestore && !PmicBatteryRetainedLease &&
+          !PmicRegisters[PMIC_OTP_READ_ENABLE/2U] && !Core.GaugeLeaseToken);
+    Reset();PmicRegisters[0x012aU/2U]=0x14U;PmicRegisters[0x010cU/2U]=0xb0U;
+    DropWriteAddress=0x012cU;DropWriteValue=0x0004U;DropWriteCount=1;
+    CHECK(MtkSpmPmicPrmReadThermalSite(2,&Raw,Trim)==MaliFault &&
+          PmicBatteryTrimRestoreFault && PmicBatteryGateRestore[0]==0x0004U &&
+          !PmicBatteryGateRestore[1] && PmicRegisters[0x012aU/2U]==0x10U &&
+          PmicRegisters[0x010cU/2U]==0xb0U && PmicBatteryRetainedLease);
+    CHECK(MtkSpmPmicPrmReadThermalSite(2,&Raw,NULL)==MaliOk && Raw==0x602U &&
+          !PmicBatteryTrimRestoreFault && !PmicBatteryGateRestore[0] &&
+          PmicRegisters[0x012aU/2U]==0x14U && !Core.GaugeLeaseToken);
+
+    /* A gauge current snapshot whose stock cleanup failed: the next call
+       finishes the cleanup (post_gauge_update) and the gauge works again. */
+    Reset();PmicRegisters[0x0D8AU/2U]=0x3456U;PmicRegisters[0x0FA8U/2U]=2U;
+    CHECK(MtkGaugeBatteryTemperature(0x05ABU,0x0B00U,0x3456U,&Expected)==MtkGaugeOk);
+    DropWriteAddress=0x0D0AU;DropWriteValue=0x8008U;DropWriteCount=1;
+    CHECK(MtkSpmPmicPrmReadBatteryTemperatureDeciC(&Temperature)==MaliFault &&
+          PmicBatteryGaugeCore.Quarantined && PmicBatteryGaugeCore.Owned &&
+          PmicBatteryRetainedLease && Core.GaugeLeaseToken==PmicBatteryRetainedLease &&
+          PmicRegisters[0x0D0AU/2U]==0x8001U && !PmicBatteryCurrentContext.LeaseToken);
+    CHECK(MtkSpmPmicPrmReadBatteryTemperatureDeciC(&Temperature)==MaliOk &&
+          Temperature==Expected && !PmicBatteryGaugeCore.Quarantined &&
+          !PmicBatteryGaugeCore.Owned && !PmicBatteryRetainedLease &&
+          PmicRegisters[0x0D0AU/2U]==0U && !Core.GaugeLeaseToken);
+    /* A current read whose lease release ran but was not confirmed: the
+       firmware no longer knows the lease; the next call gives it back,
+       cleans up under a fresh lease and reads. */
+    Reset();PmicRegisters[0x0D8AU/2U]=0x4567U;Raw=0xA55AU;
+    InvokeStatusOperation=MtkPmicBrokerReleaseGaugeLease;InvokeStatusOnce=1;InvokeStatus=STATUS_TIMEOUT;
+    CHECK(MtkSpmPmicPrmReadBatteryCurrentRaw(&Raw)==MaliFault && Raw==0xA55AU &&
+          PmicBatteryGaugeCore.Quarantined && PmicBatteryCurrentContext.LeaseToken &&
+          !Core.GaugeLeaseToken);
+    CHECK(MtkSpmPmicPrmReadBatteryCurrentRaw(&Raw)==MaliOk && Raw==0x4567U &&
+          !PmicBatteryGaugeCore.Quarantined && !PmicBatteryGaugeCore.Owned &&
+          !PmicBatteryRetainedLease && !PmicBatteryCurrentContext.LeaseToken &&
+          !Core.GaugeLeaseToken && PmicRegisters[0x0D0AU/2U]==0U);
+    /* Busy elsewhere while pending: nothing sampled, still pending. */
+    Reset();PmicRegisters[0x0FA8U/2U]=0x0002U;Sample=0xA55AU;
+    DropWriteAddress=0x0FA8U;DropWriteValue=0x0002U;DropWriteCount=1;
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcBifVoltage,&Sample)==MaliFault);
+    PmicBatteryCurrentBusy=1;
+    CHECK(MtkSpmPmicPrmReadBatteryAdcRaw(MtkPmicBatteryAdcVoltage,&Sample)==MaliBusy &&
+          PmicBatteryBifRestoreFault);
+    PmicBatteryCurrentBusy=0;
+    CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&Sample)!=MaliBusy && !PmicBatteryBifRestoreFault &&
+          !PmicBatteryRetainedLease && !Core.GaugeLeaseToken);
+}
 int TestMain(void) {
-    PrmNotRun();if(Failure)return (int)Failure;
-    BusyTraceBoundaries();if(Failure)return (int)Failure;
-    GaugeReleaseContention();if(Failure)return (int)Failure;
-    BatteryCurrentPrmApi();if(Failure)return (int)Failure;
-    BatteryCurrentStockUnitsApi();if(Failure)return (int)Failure;
-    BatteryTemperatureTransaction();if(Failure)return (int)Failure;
-    ThermalSiteTransaction();if(Failure)return (int)Failure;
-    BatteryVoltageTransaction();if(Failure)return (int)Failure;
-    BatterySnapshotTransaction();if(Failure)return (int)Failure;
-    AccdetConfig();AccdetStateSnapshots();AccdetTrimSnapshots();if(Failure)return (int)Failure;
-    AccdetAdcSnapshots();if(Failure)return (int)Failure;
-    BatteryAdcSnapshots();if(Failure)return (int)Failure;
-    GaugeCurrentSnapshot();if(Failure)return (int)Failure;
-    SuccessfulTransfers();if(Failure)return (int)Failure;
-    PowerButtonReadOnly();if(Failure)return (int)Failure;
-    KeySnapshotTransactions();if(Failure)return (int)Failure;
-    SharedBusyAndAddressPolicy();if(Failure)return (int)Failure;
-    InterfaceFailures();if(Failure)return (int)Failure;
-    MalformedAndTimeout();if(Failure)return (int)Failure;
-    ResumeAfterSlowWrap();if(Failure)return (int)Failure;
-    KeyIrqLeaseTransactions();if(Failure)return (int)Failure;
-    KeyIrqSiblingAndLocalTokens();if(Failure)return (int)Failure;
-    KeyIrqFailuresAndPublication();return (int)Failure;
+    /* Every group runs; the first failing line is the result. */
+    PrmNotRun();
+    BusyTraceBoundaries();
+    GaugeReleaseContention();
+    BatteryCurrentPrmApi();
+    BatteryCurrentStockUnitsApi();
+    BatteryTemperatureTransaction();
+    ThermalSiteTransaction();
+    BatteryVoltageTransaction();
+    BatterySnapshotTransaction();
+    AccdetConfig();AccdetStateSnapshots();AccdetTrimSnapshots();
+    AccdetAdcSnapshots();
+    BatteryAdcSnapshots();
+    GaugeCurrentSnapshot();
+    SuccessfulTransfers();
+    PowerButtonReadOnly();
+    KeySnapshotTransactions();
+    SharedBusyAndAddressPolicy();
+    InterfaceFailures();
+    MalformedAndTimeout();
+    ResumeAfterSlowWrap();
+    KeyIrqLeaseTransactions();
+    KeyIrqSiblingAndLocalTokens();
+    KeyIrqFailuresAndPublication();
+    OutstandingJobs();
+    BatteryRestoreRecovery();
+    return (int)Failure;
 }
 
 #if defined(MTK_PMIC_PRM_HOST_TEST)

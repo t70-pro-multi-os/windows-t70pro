@@ -369,16 +369,64 @@ static VOID TestFailures(VOID)
 
     Reset();
     CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Pmic.Lease);
+    /* A lost Step reply is asked again; the write is never replayed. */
     LoseWrite = TRUE;
-    CHECK(RailWrite(&Pmic, 0x1C58, 1) == STATUS_IO_DEVICE_ERROR);
-    CHECK(Pmic.Uncertain && Pmic.Lease && Pmic.ModuleLocked && Registers[0x1C58] == 1U && Writes == 1U);
-    unsigned Before = Invocations;
-    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1);
-    CHECK(RailWrite(&Pmic, 0x1C58, 0) == STATUS_DEVICE_NOT_READY && Invocations == Before);
+    CHECK(RailWrite(&Pmic, 0x1C58, 1) == STATUS_SUCCESS);
+    CHECK(!Pmic.Uncertain && !Pmic.Outstanding && Pmic.Lease && !Pmic.ModuleLocked &&
+          Registers[0x1C58] == 1U && Writes == 1U && Locks == Unlocks);
+    CHECK(RailWrite(&Pmic, 0x1C58, 0) == STATUS_SUCCESS && Registers[0x1C58] == 0U);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && Locks == Unlocks);
+}
+
+/* A job that cannot finish in its budget is left to the next call, never
+ * to the module lock. The broker keeps it, or its result, for the owner. */
+static VOID TestLeftJobs(VOID)
+{
+    unsigned Value = 0;
+
+    /* UFS holds WACS2 past the budget: the job is left, the module free. */
+    Reset();
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS);
+    Registers[0x1C66] = 0x55;
+    OwnedSteps = ~0U;
+    ULONGLONG Start = Time;
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_IO_TIMEOUT && Value == 0);
+    CHECK(Pmic.Uncertain && Pmic.Outstanding == Broker.Generation && !Pmic.ModuleLocked &&
+          Locks == Unlocks && Pauses && Time - Start >= PMIC_LEASE_JOB_100NS);
+    CHECK(Broker.State == MtkPmicBrokerStatePending);
+    /* Another caller after the owner went quiet takes the job over. */
+    OwnedSteps = 0;
+    Time += (MTK_PMIC_BROKER_STALE_US + 1ULL) * 10ULL;
+    {
+        MTK_PMIC_BROKER_IO Io = {&Broker, ModelRead, ModelWrite, ModelUs};
+        CHECK(!MtkPmicBrokerService(&Broker, &Io, 0) && Broker.State == MtkPmicBrokerStateIdle);
+    }
+    /* The owner's next call collects the result, then runs its own job. */
+    Registers[0x1C66] = 0x66;
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x66);
+    CHECK(!Pmic.Uncertain && !Pmic.Outstanding && Locks == Unlocks && Reads == 2);
+
+    /* Still pending at the next call: the owner finishes it itself. */
+    OwnedSteps = ~0U;
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_IO_TIMEOUT && Pmic.Outstanding);
+    OwnedSteps = 0;
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x66 && !Pmic.Outstanding);
+
+    /* A channel stuck busy faults the job; the owner's Ack closes it once
+       WACS2 is idle again, and nothing is replayed. */
+    unsigned PriorReads = Reads;
+    Channel = 1;
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_IO_TIMEOUT && Pmic.Outstanding &&
+          !Pmic.Uncertain && Broker.State == MtkPmicBrokerStateFault && !Pmic.ModuleLocked);
+    CHECK(MtkPmicBrokerBlocksUfs(&Broker) && Reads == PriorReads);
+    Channel = 0;
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x66 && !Pmic.Outstanding &&
+          !MtkPmicBrokerBlocksUfs(&Broker) && Reads == PriorReads + 1);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && Locks == Unlocks);
 }
 
 /* A refusal before a job starts can be reported immediately. A refusal
- * after the broker accepts a job must retain the module and journal. */
+ * after the broker accepts a job leaves that job to the next call. */
 static VOID TestPrmNotRun(VOID)
 {
     ULONGLONG Since = MAXULONGLONG;
@@ -408,13 +456,33 @@ static VOID TestPrmNotRun(VOID)
     RefuseInvoke = 1;
     CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE && !Pmic.ModuleLocked && !Pmic.Lease &&
           !Pmic.Uncertain && Unlocks == 1 && !Broker.ConnLeaseToken);
-    /* The broker accepted the acquire, but the Ack did not run. */
+    /* The broker accepted the acquire, but the Ack did not run. PRM was
+       open for the Begin: an I/O error, not an early-boot deferral. */
     Reset();
     RefuseOperation = MtkPmicBrokerAck;
     RefuseInvoke = 1;
-    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE && Pmic.ModuleLocked &&
-          Pmic.Uncertain && !Pmic.Lease && Broker.ConnLeaseToken && !Unlocks && !Pauses);
-    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_DEVICE_NOT_READY && !Unlocks);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_IO_DEVICE_ERROR && !Pmic.ModuleLocked &&
+          !Pmic.Uncertain && Pmic.Outstanding == Broker.ConnLeaseToken && !Pmic.Lease &&
+          Broker.ConnLeaseToken && Locks == Unlocks && !Pauses);
+    /* The next call acknowledges the grant, which becomes the lease. */
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS &&
+          Pmic.Lease == Broker.ConnLeaseToken && !Pmic.Outstanding && Locks == Unlocks);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && !Broker.ConnLeaseToken);
+    /* Left unacknowledged past the stale time, the grant is withdrawn and
+       the next acquire takes a fresh one. */
+    Reset();
+    RefuseOperation = MtkPmicBrokerAck;
+    RefuseInvoke = 1;
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_IO_DEVICE_ERROR && Pmic.Outstanding);
+    ULONGLONG Withdrawn = Pmic.Outstanding;
+    Time += (MTK_PMIC_BROKER_STALE_US + 1ULL) * 10ULL;
+    {
+        MTK_PMIC_BROKER_IO Io = {&Broker, ModelRead, ModelWrite, ModelUs};
+        CHECK(!MtkPmicBrokerService(&Broker, &Io, 0) && !Broker.ConnLeaseToken);
+    }
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS &&
+          Pmic.Lease > Withdrawn && Pmic.Lease == Broker.ConnLeaseToken && !Pmic.Outstanding);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.Lease && Locks == Unlocks);
 
     /* A job's Begin did not run. The caller keeps its lease. */
     Reset();
@@ -498,9 +566,14 @@ static VOID TestPrmNotRun(VOID)
     RefuseInvoke = 5;
     CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_SUCCESS && Value == 0x1234 && !Pmic.Uncertain &&
           !Pauses);
+    /* A Begin kept out for its whole budget: about 1 ms of 10 us polls,
+       then 1 ms sleeps, then busy with nothing accepted. */
     RefuseOperation = MtkPmicBrokerBeginConnRead;
     RefuseInvoke = ~0U;
-    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_DEVICE_BUSY && !Pmic.Uncertain && !Pauses);
+    ULONGLONG Start = Time;
+    CHECK(RailRead(&Pmic, 0x1C66, &Value) == STATUS_DEVICE_BUSY && !Pmic.Uncertain && !Pmic.Outstanding &&
+          Pauses && LastPause == -PMIC_LEASE_SLEEP_100NS && Time - Start >= PMIC_LEASE_BEGIN_100NS &&
+          !Pmic.ModuleLocked);
 
     /* No pause above PASSIVE_LEVEL, after 50 ms or for another status. */
     Reset();
@@ -515,9 +588,15 @@ static VOID TestPrmNotRun(VOID)
     Reset();
     CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS);
     FailUnlock = 1;
-    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked && Pmic.Uncertain && !Pauses);
-    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1 && !Pauses);
-    CHECK(MtkPmicLeaseDrainModule(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1 && !Pauses);
+    /* An unlock that failed is finished by the next call. */
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked && !Pmic.Uncertain &&
+          !Pmic.Lease && !Pauses);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.ModuleLocked && Locks == Unlocks && !Pauses);
+    CHECK(MtkPmicLeaseDrainModule(&Pmic) == STATUS_SUCCESS && Locks == Unlocks);
+    CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS);
+    FailUnlock = 1;
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked);
+    CHECK(MtkPmicLeaseDrainModule(&Pmic) == STATUS_SUCCESS && !Pmic.ModuleLocked && Locks == Unlocks);
 }
 
 static void TestDeferredAdmission(VOID)
@@ -585,8 +664,8 @@ static void TestAcquireDiagnostics(VOID)
     CHECK(MtkPmicLeaseAcquire(&Pmic, MtkPmicLeaseConnRails, 0) == STATUS_IO_DEVICE_ERROR &&
           Pmic.LastAcquireStep == MtkPmicLeaseStepQueryBroker &&
           Pmic.LastAcquireFailure == STATUS_PRM_INTERFACE_INACCESSIBLE &&
-          Pmic.LastAcquireUnlock == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked && Pmic.Uncertain);
-    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_DEVICE_NOT_READY && Locks == Unlocks + 1);
+          Pmic.LastAcquireUnlock == STATUS_IO_DEVICE_ERROR && Pmic.ModuleLocked && !Pmic.Uncertain);
+    CHECK(MtkPmicLeaseRelease(&Pmic) == STATUS_SUCCESS && !Pmic.ModuleLocked && Locks == Unlocks);
 }
 
 static MTK_PMIC_BROKER_REQUEST GaugeWire(USHORT Operation, ULONGLONG Token, ULONG Address)
@@ -653,6 +732,7 @@ ULONG TestMain(VOID)
     TestRails(0x6631);
     TestRails(0x6635);
     TestFailures();
+    TestLeftJobs();
     TestPrmNotRun();
     return Failure;
 }

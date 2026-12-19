@@ -44,18 +44,28 @@ typedef struct {
     ULONGLONG Lease;
     MTK_PMIC_LEASE_KIND Kind;
     BOOLEAN ModuleLocked;
-    BOOLEAN Uncertain;   /* a job was accepted but its outcome is unknown */
+    /* A job was accepted but its outcome is not known yet. Cleared when the
+     * next call settles it (Outstanding); it never keeps the module locked. */
+    BOOLEAN Uncertain;
     MTK_PMIC_LEASE_STEP LastAcquireStep;
     NTSTATUS LastAcquireFailure;
     NTSTATUS LastAcquireUnlock;
     NTSTATUS LastAcquireLockRaw;
+    /* The accepted job not yet acknowledged, 0 if none. Every call settles
+     * it first, through the broker's record of it, before a new job. */
+    ULONGLONG Outstanding;
+    MTK_PMIC_LEASE_KIND OutstandingKind;
+    USHORT OutstandingOperation;
 } MTK_PMIC_LEASE;
 
 /* All calls run at PASSIVE_LEVEL, serialized by one owner that keeps this
  * zero-initialized context until Release succeeds. The firmware lease spans
  * the owner's use; the OS module is pinned only across each complete job,
  * so BAT0, UFS and the other lease owners share the module between jobs.
- * An uncertain job or an ambiguous unlock keeps the lease and the pin. */
+ * A job that cannot finish in its budget is settled by the next call; an
+ * unlock that did not complete is finished by the next call. Once a job was
+ * accepted, PRM refusing a later call of that job is STATUS_IO_DEVICE_ERROR,
+ * never the early-boot STATUS_PRM_INTERFACE_INACCESSIBLE. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkPmicLeaseProbeReady(VOID);
 _IRQL_requires_(PASSIVE_LEVEL)

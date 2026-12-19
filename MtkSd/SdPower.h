@@ -24,18 +24,30 @@ typedef enum {
     MtkSdPowerAdoptionReleased = 6  /* PRM open, off after adoption: lease taken and given back */
 } MTK_SD_POWER_EVENT;
 
+/* What is known of an accepted job not yet acknowledged. */
+typedef enum {
+    MtkSdOutcomeUnknown = 0,
+    MtkSdOutcomeCompleted = 1,
+    MtkSdOutcomeFailed = 2
+} MTK_SD_OUTCOME;
+
 typedef struct {
     PRM_INTERFACE Interface;
     ULONGLONG Lease;
     volatile LONG Busy;
     BOOLEAN ModuleLocked;
-    BOOLEAN UnlockUncertain;   /* Cannot prove who owns the OS pin; do not retry. */
+    BOOLEAN UnlockUncertain;   /* the last unlock failed; the next call unlocks again */
     BOOLEAN Settled;
-    BOOLEAN Faulted;
+    BOOLEAN Faulted;           /* the broker refused or could not set the card rails */
     MTK_SD_FIRMWARE_POWER Firmware;
     MTK_SD_POWER_EVENT Event;
     NTSTATUS UnlockRawStatus;
     NTSTATUS Cause;                 /* the PRM status behind an Adopted or OffDeferred event */
+    /* An accepted job not yet acknowledged, 0 if none; the next call settles
+     * it through the broker's record of it before any new job. */
+    ULONGLONG Outstanding;
+    BOOLEAN OutstandingEnable;
+    MTK_SD_OUTCOME OutstandingOutcome;
 } MTK_SD_POWER;
 
 /* The slot supplies a zeroed, nonpaged context at initialization. */
@@ -50,8 +62,8 @@ NTSTATUS MtkSdPowerInitialize(MTK_SD_POWER *Power);
 _IRQL_requires_max_(APC_LEVEL)
 NTSTATUS MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable);
 
-/* Teardown only releases a known OS module pin; it never replays PRM work,
- * changes rails, or speculatively unlocks after an ambiguous failure. */
+/* Teardown only releases the OS module pin; it never replays PRM work or
+ * changes rails. */
 _IRQL_requires_max_(APC_LEVEL)
 NTSTATUS MtkSdPowerDrain(MTK_SD_POWER *Power);
 

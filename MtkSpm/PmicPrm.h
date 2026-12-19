@@ -17,8 +17,8 @@ typedef struct {
     uint16_t TopStatus;
 } MTK_PMIC_KEY_IRQ_SNAPSHOT;
 
-/* Passive, non-replaying cleanup of this image's explicitly retained PRM
-   module pin. Does not recover a quarantined or in-flight transaction. */
+/* Passive, non-replaying cleanup of a PRM module lock whose unlock did not
+   complete. A job left in flight is settled by the next PMIC call, not here. */
 MALI_RESULT MtkSpmPmicPrmDrainKnownLock(void);
 
 MALI_RESULT MtkSpmPmicPrmRead16(uint32_t Address,uint16_t *Value);

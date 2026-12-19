@@ -25,7 +25,7 @@ static MTK_SD_POWER Power;
 static MTK_PMIC_BROKER Broker;
 static ULONGLONG Time, AcquireAck;
 static KIRQL Irql;
-static ULONG LockCount, UnlockCount, GetCount, Writes, Delays, ReadCommands, Invocations;
+static ULONG LockCount, UnlockCount, GetCount, Writes, Delays, ReadCommands, Invocations, PollSleeps;
 static ULONG IoBusy[MtkPmicBrokerReleaseSdPower + 1];
 static USHORT FailOperation, CorruptOperation;
 static BOOLEAN Found, Locked, RejectV3, PermanentBusy, LoseReply, StaleStep, FailUnlock, DelayShort;
@@ -166,6 +166,8 @@ ModelInvoke(LPGUID Guid, PVOID Buffer, ULONG Reserved, PULONG64 EfiStatus)
           Request->State == 0 && Request->Result == 0 && !Request->Address && !Request->Value);
     ULONG NoRefusal = 0;
     if (Refuse(Request->Operation == RefuseOperation ? &RefuseInvoke : &NoRefusal)) {
+        /* A wire Busy for the poll loop, not a session pause. */
+        Refused = FALSE;
         return RefuseStatus;
     }
     ++Invocations;
@@ -250,6 +252,14 @@ TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Interval)
         Time += SD_PRM_CONTENDED_PAUSE_100NS;
         return PrmPauseStatus;
     }
+    if (Locked) {
+        /* A broker poll after about 1 ms of 10 us polls. */
+        CHECK(Mode == KernelMode && !Alertable && Interval->QuadPart == -SD_POWER_SLEEP_100NS &&
+              Irql <= APC_LEVEL);
+        ++PollSleeps;
+        Time += SD_POWER_SLEEP_100NS;
+        return STATUS_SUCCESS;
+    }
     CHECK(Mode == KernelMode && !Alertable && Interval->QuadPart < 0 && !Power.Settled &&
           Irql <= APC_LEVEL && Broker.State == MtkPmicBrokerStateIdle && Broker.SdPowerToken == Power.Lease);
     ++Delays;
@@ -267,7 +277,7 @@ Reset(VOID)
     RtlZeroMemory(Rails, sizeof(Rails));
     RtlZeroMemory(IoBusy, sizeof(IoBusy));
     Time = AcquireAck = 0;
-    LockCount = UnlockCount = GetCount = Writes = Delays = ReadCommands = Invocations = 0;
+    LockCount = UnlockCount = GetCount = Writes = Delays = ReadCommands = Invocations = PollSleeps = 0;
     Fsm = WriteData = Response = 0;
     Irql = PASSIVE_LEVEL;
     FailOperation = CorruptOperation = MAXUSHORT;
@@ -366,51 +376,186 @@ TestKnownFailures(VOID)
     CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Locked);
 }
 
-static VOID
-TestUncertainOutcomes(VOID)
+static const MTK_PMIC_BROKER_IO TestIo = {Rails, ModelRead, ModelWrite, ModelTime};
+
+static BOOLEAN
+RailsOn(VOID)
 {
+    return Rails[0] == 0x3500 && Rails[1] == 0x3D00 && Rails[2] == 0x2001 &&
+           Rails[3] == 0x0101 && Rails[4] == 0x1001;
+}
+
+static BOOLEAN
+RailsAsReset(VOID)
+{
+    return Rails[0] == 0x3200 && Rails[1] == 0x3400 && Rails[2] == 0x2004 &&
+           Rails[3] == 0x0100 && Rails[4] == 0x1000;
+}
+
+/* Another PRM caller in the module, long after the SD owner went quiet. */
+static VOID
+OtherClientServices(VOID)
+{
+    Time += 10ULL * (MTK_PMIC_BROKER_STALE_US + 1000U);
+    for (ULONG Pass = 0; Pass < 64 && Broker.State != MtkPmicBrokerStateIdle; ++Pass) {
+        (VOID)MtkPmicBrokerService(&Broker, &TestIo, 0);
+        Time += 10000;
+    }
+}
+
+/* Lost replies, a job past its time, a faulted job and a failed unlock do
+ * not fault the slot or keep the module locked: the next call settles what
+ * was left and goes on. */
+static VOID
+TestTransientOutcomes(VOID)
+{
+    /* The acquire's reply is lost: the broker finishes it once the owner is
+     * gone, and the next acquire is given its rails. */
     Reset();
     FailOperation = MtkPmicBrokerAcquireSdPower;
     LoseReply = TRUE;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && !Locked && Power.Faulted && !Power.Lease);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && !Locked && !Power.ModuleLocked &&
+          !Power.Faulted && !Power.Lease && !Power.Outstanding);
     CHECK(Broker.State == MtkPmicBrokerStatePending && !ReadCommands);
-    ULONG Calls = Invocations;
-    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_DEVICE_NOT_READY && Invocations == Calls);
+    LoseReply = FALSE;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Power.Lease == Broker.SdPowerToken &&
+          !Broker.SdTokenOrphaned && Power.Settled && !Locked && PollSleeps && RailsOn());
+    CHECK(Broker.State == MtkPmicBrokerStateIdle && !MtkPmicBrokerBlocksUfs(&Broker));
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Broker.SdPowerToken && RailsAsReset());
 
+    /* Steps never answered within the job's 250 ms: left outstanding, the
+     * module unlocked; the next call settles it and powers on. */
     Reset();
     FailOperation = MtkPmicBrokerStep;
     PermanentBusy = TRUE;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_TIMEOUT && !Locked && Power.Faulted && !Power.Lease);
-    CHECK(Time < SD_POWER_JOB_100NS + 1000);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_TIMEOUT && !Locked && !Power.ModuleLocked &&
+          !Power.Faulted && !Power.Lease && Power.Outstanding == Broker.Generation && Power.OutstandingEnable);
+    CHECK(Time >= SD_POWER_JOB_100NS && Time < SD_POWER_JOB_100NS + 2 * SD_POWER_SLEEP_100NS && PollSleeps);
+    CHECK(Broker.State == MtkPmicBrokerStatePending && MtkPmicBrokerBlocksUfs(&Broker));
+    PermanentBusy = FALSE;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease == Broker.SdPowerToken &&
+          !Power.Outstanding && Power.Settled && !Locked && RailsOn());
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && RailsAsReset());
 
+    /* Malformed Step replies: asked again, then left to the next call. */
     Reset();
     StaleStep = TRUE;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_DATA_ERROR && !Locked && Power.Faulted && !Writes);
-    CHECK(Broker.State == MtkPmicBrokerStatePending);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_DATA_ERROR && !Locked && !Power.Faulted &&
+          Power.Outstanding && !Power.Lease);
+    StaleStep = FALSE;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease == Broker.SdPowerToken &&
+          !Power.Outstanding && Power.Settled && RailsOn());
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && RailsAsReset());
 
+    /* The acquire ran but its Ack replies are malformed: the lease counts
+     * once the next call has the Ack through. */
     Reset();
     CorruptOperation = MtkPmicBrokerAck;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_DATA_ERROR && !Locked && Power.Faulted &&
-          !Power.Lease && Broker.SdPowerToken && !Delays);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_DATA_ERROR && !Locked && !Power.Faulted &&
+          !Power.Lease && Broker.SdPowerToken && Power.Outstanding == Broker.SdPowerToken &&
+          Power.OutstandingOutcome == MtkSdOutcomeCompleted && !Delays);
+    CorruptOperation = MAXUSHORT;
+    ULONG RailWrites = Writes;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease == Broker.SdPowerToken &&
+          !Power.Outstanding && Power.Settled && Writes == RailWrites && Delays == 1);
 
+    /* A WACS2 write failure faults the job; its Ack closes it once WACS2 is
+     * idle. The slot is not faulted, and release later gives back the rails
+     * found before the failed acquire. */
     Reset();
     FailWrite = TRUE;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && !Locked && Power.Faulted && Writes == 1);
-    CHECK(Broker.State == MtkPmicBrokerStateFault);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && !Locked && !Power.Faulted && Writes == 1 &&
+          !Power.Outstanding && !Power.Lease);
+    CHECK(Broker.State == MtkPmicBrokerStateIdle && !MtkPmicBrokerBlocksUfs(&Broker) && Broker.SdBaselineHeld);
+    FailWrite = FALSE;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && RailsOn());
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && RailsAsReset() &&
+          !Broker.SdBaselineHeld);
 
+    /* A rail that does not take its value is a slot fault, not a PRM one. */
     Reset();
     DropWrite = TRUE;
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_DEVICE_ERROR && !Locked && Power.Faulted && Writes == 1);
     CHECK(Broker.State == MtkPmicBrokerStateIdle && Broker.SdPowerFault && !MtkPmicBrokerBlocksUfs(&Broker));
 
+    /* A failed unlock keeps the pin, which the next call unlocks again; the
+     * slot is not faulted. */
     Reset();
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && !Locked && LockCount == 1 && UnlockCount == 1);
     FailUnlock = TRUE;
     CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_UNSUCCESSFUL);
-    CHECK(Power.Faulted && Power.UnlockUncertain && Locked && !Power.Lease &&
+    CHECK(!Power.Faulted && Power.UnlockUncertain && Locked && Power.ModuleLocked && !Power.Lease &&
           !Broker.SdPowerToken && !Power.Settled && Power.UnlockRawStatus == STATUS_TIMEOUT);
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_DEVICE_NOT_READY && LockCount == 2 && UnlockCount == 2);
-    CHECK(MtkSdPowerDrain(&Power) == STATUS_DEVICE_NOT_READY && Locked && UnlockCount == 2);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_UNSUCCESSFUL && LockCount == 2 && UnlockCount == 3);
+    FailUnlock = FALSE;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Locked && !Power.ModuleLocked &&
+          !Power.UnlockUncertain && LockCount == 3 && UnlockCount == 5);
+    FailUnlock = TRUE;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_UNSUCCESSFUL && Locked && !Power.Lease);
+    FailUnlock = FALSE;
+    CHECK(MtkSdPowerDrain(&Power) == STATUS_SUCCESS && !Locked && !Power.ModuleLocked);
+}
+
+/* Jobs left outstanding are settled through the broker's record of them,
+ * also after another caller has finished them for the absent owner. */
+static VOID
+TestLeftJobs(VOID)
+{
+    /* An acquire finished by takeover: the late Step and Ack are answered
+     * from the broker's record and the lease is taken. */
+    Reset();
+    FailOperation = MtkPmicBrokerStep;
+    PermanentBusy = TRUE;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_TIMEOUT && Power.Outstanding && !Power.Lease);
+    PermanentBusy = FALSE;
+    ULONGLONG Job = Power.Outstanding;
+    OtherClientServices();
+    CHECK(Broker.State == MtkPmicBrokerStateIdle && Broker.SdPowerToken == Job && Broker.SdTokenOrphaned &&
+          RailsOn());
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease == Job && !Power.Outstanding &&
+          !Broker.SdTokenOrphaned && Power.Event == MtkSdPowerLeased && Power.Settled && !Locked);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Broker.SdPowerToken && RailsAsReset());
+
+    /* A power-off asked while that acquire is still left: settled, then
+     * released. */
+    Reset();
+    FailOperation = MtkPmicBrokerStep;
+    PermanentBusy = TRUE;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_TIMEOUT && Power.Outstanding);
+    PermanentBusy = FALSE;
+    OtherClientServices();
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Power.Outstanding &&
+          Power.Event == MtkSdPowerReleased && !Broker.SdPowerToken && RailsAsReset() && !Locked);
+
+    /* A release left outstanding while the card is powered on again: the
+     * release is settled first, then the rails are taken again. */
+    Reset();
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease);
+    ULONGLONG Lease = Power.Lease;
+    FailOperation = MtkPmicBrokerStep;
+    PermanentBusy = TRUE;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_IO_TIMEOUT && Power.Lease == Lease &&
+          Power.Outstanding && !Power.OutstandingEnable && !Locked && !Power.Faulted);
+    PermanentBusy = FALSE;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Power.Lease != Lease &&
+          Power.Lease == Broker.SdPowerToken && !Power.Outstanding && Power.Event == MtkSdPowerLeased &&
+          Power.Settled && RailsOn());
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && RailsAsReset());
+
+    /* The same release finished by takeover: the next power-off only
+     * collects it. */
+    Reset();
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease);
+    FailOperation = MtkPmicBrokerStep;
+    PermanentBusy = TRUE;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_IO_TIMEOUT && Power.Outstanding);
+    PermanentBusy = FALSE;
+    OtherClientServices();
+    CHECK(Broker.State == MtkPmicBrokerStateIdle && !Broker.SdPowerToken && RailsAsReset());
+    ULONG RailWrites = Writes;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Power.Outstanding &&
+          Writes == RailWrites && !Locked);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && RailsOn());
 }
 
 /* Firmware rails at the handoff: UEFI MsdcDxe leaves VMCH and VMC on at
@@ -606,14 +751,17 @@ TestPrmNotRun(VOID)
     RefuseOperation = MtkPmicBrokerStep;
     RefuseInvoke = 5;
     CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && !Power.Faulted && !PrmPauses);
-    /* An accepted job kept out past its 40 ms limit ends as any job that
-     * cannot finish: uncertain, module pinned. */
+    /* An accepted job kept out past its 250 ms is left to the next call,
+     * with the module unlocked and the slot not faulted. */
     Reset();
     RefuseStatus = STATUS_PRM_CONCURRENT_OPERATION;
     RefuseOperation = MtkPmicBrokerStep;
     RefuseInvoke = MAXULONG;
-    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_TIMEOUT && Power.Faulted && !Locked && !PrmPauses &&
-          Broker.State == MtkPmicBrokerStatePending);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_IO_TIMEOUT && !Power.Faulted && !Locked && !PrmPauses &&
+          PollSleeps && Power.Outstanding && Broker.State == MtkPmicBrokerStatePending);
+    RefuseInvoke = 0;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease == Broker.SdPowerToken &&
+          !Power.Outstanding && !Locked);
 
     /* Firmware rails in use and the first call kept out: they stay in use. */
     Reset();
@@ -634,7 +782,8 @@ TestMain(VOID)
 {
     TestPowerCycle();
     TestKnownFailures();
-    TestUncertainOutcomes();
+    TestTransientOutcomes();
+    TestLeftJobs();
     TestPrmNotRun();
     return Failure;
 }

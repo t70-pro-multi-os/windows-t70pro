@@ -371,17 +371,19 @@ int main(void){
   I=Invocations;
   CHECK(MtkPmicLeaseWrite(&Pmic,0x2388,1,1)==STATUS_DEVICE_NOT_READY&&Invocations==I);
 
-  /* A job whose answer was lost: the lease and module stay pinned. */
+  /* A job whose answer was lost: nothing stays pinned. The broker finishes
+   * the job once its owner is gone, and the next job runs after it. */
   Reset();
   CHECK(MtkPmicLeaseAcquire(&Pmic,MtkPmicLeaseAudioCapture,MTK_PMIC_LEASE_DEFER_BEFORE_LOCK)==STATUS_SUCCESS);
   LoseOperation=MtkPmicBrokerBeginAudioWrite;
-  CHECK(MtkPmicLeaseWrite(&Pmic,0x2388,0x0001,0x0001)==STATUS_IO_DEVICE_ERROR&&Pmic.Uncertain);
-  CHECK(MtkPmicLeaseWrite(&Pmic,0x2388,0x0001,0)==STATUS_DEVICE_NOT_READY);
-  CHECK(MtkPmicLeaseRelease(&Pmic)==STATUS_DEVICE_NOT_READY&&Locks==Unlocks+1&&Pmic.Lease);
-  CHECK(MtkPmicLeaseAcquire(&Pmic,MtkPmicLeaseAudioCapture,MTK_PMIC_LEASE_DEFER_BEFORE_LOCK)==STATUS_DEVICE_NOT_READY);
+  CHECK(MtkPmicLeaseWrite(&Pmic,0x2388,0x0001,0x0001)==STATUS_IO_DEVICE_ERROR&&!Pmic.Uncertain&&
+        !Pmic.ModuleLocked&&Locks==Unlocks&&Broker.State==MtkPmicBrokerStatePending);
+  CHECK(MtkPmicLeaseWrite(&Pmic,0x2388,0x0001,0)==STATUS_SUCCESS&&!(Registers[0x2388]&1)&&Pauses&&Locks==Unlocks);
+  CHECK(MtkPmicLeaseRelease(&Pmic)==STATUS_SUCCESS&&Locks==Unlocks&&!Pmic.Lease&&!Broker.AudioLeaseToken);
+  CHECK(MtkPmicLeaseAcquire(&Pmic,MtkPmicLeaseAudioCapture,MTK_PMIC_LEASE_DEFER_BEFORE_LOCK)==STATUS_SUCCESS);
   /* An unready WACS status read before Begin takes the journal returns Busy
-   * and retries cleanly; a status read failure during Step faults the broker
-   * and keeps the lease and module pinned. */
+   * and retries cleanly; a status read failure during Step faults the job,
+   * whose Ack clears the response left on WACS2 and closes it. */
   Reset();
   CHECK(MtkPmicLeaseAcquire(&Pmic,MtkPmicLeaseAudioCapture,MTK_PMIC_LEASE_DEFER_BEFORE_LOCK)==STATUS_SUCCESS);
   uint64_t GenerationBeforeReadyRetry=Broker.Generation;
@@ -389,7 +391,9 @@ int main(void){
   CHECK(MtkPmicLeaseWrite(&Pmic,0x2388,0x0001,0x0001)==STATUS_SUCCESS&&!Pmic.Uncertain&&!Pmic.ModuleLocked);
   CHECK(Broker.Generation==GenerationBeforeReadyRetry+1U);
   FailStepStatusRead=1;
-  CHECK(MtkPmicLeaseWrite(&Pmic,0x2388,0x0001,0x0000)!=STATUS_SUCCESS&&Pmic.Uncertain&&Pmic.ModuleLocked&&Locks==Unlocks+1);
+  CHECK(MtkPmicLeaseWrite(&Pmic,0x2388,0x0001,0x0000)==STATUS_IO_DEVICE_ERROR&&!Pmic.Uncertain&&!Pmic.ModuleLocked&&
+        Locks==Unlocks&&Broker.State==MtkPmicBrokerStateIdle&&!Channel);
+  CHECK(MtkPmicLeaseWrite(&Pmic,0x2388,0x0001,0x0000)==STATUS_SUCCESS&&!(Registers[0x2388]&1));
 
   /* Firmware without the audio lease. */
   Reset();Legacy=1;
@@ -441,11 +445,14 @@ int main(void){
   CHECK(MtkCaptureCodecReap(&Probe)==STATUS_PRM_INTERFACE_INACCESSIBLE&&Probe&&Allocations==Frees+1);
   UnlockStatus=STATUS_SUCCESS;
   CHECK(MtkCaptureCodecReap(&Probe)==STATUS_SUCCESS&&!Probe&&Locks==Unlocks&&Allocations==Frees);
+  /* A missing Ack after an accepted acquire is an I/O error. Nothing stays
+   * pinned; the broker withdraws the unacknowledged grant once its owner is
+   * gone, and the next open gets a fresh lease. */
   Reset();RefuseOperation=MtkPmicBrokerAck;RefuseInvoke=1;RefuseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
-  CHECK(MtkCaptureCodecOpen(NULL,&Probe)==STATUS_DEVICE_NOT_READY&&Probe&&Probe->Pmic.Uncertain&&Probe->Pmic.ModuleLocked);
-  CHECK(!Unlocks&&MtkCaptureCodecReap(&Probe)==STATUS_DEVICE_NOT_READY&&Probe&&!Unlocks);
-  /* Fixture resets the entire simulated module, not a production cleanup path. */
-  ExFreePoolWithTag(Probe,CAPTURE_CODEC_TAG);Probe=NULL;
+  CHECK(MtkCaptureCodecOpen(NULL,&Probe)==STATUS_IO_DEVICE_ERROR&&!Probe&&Locks==Unlocks&&Broker.AudioLeaseToken);
+  CHECK(MtkCaptureCodecOpen(NULL,&Probe)==STATUS_SUCCESS&&Probe&&Pauses&&Broker.AudioLeaseToken==Probe->Pmic.Lease);
+  CHECK(MtkCaptureCodecClose(Probe)==STATUS_SUCCESS&&Locks==Unlocks&&!Broker.AudioLeaseToken);
+  Probe=NULL;
 
   /* The opaque codec handle the capture stream holds for one RUN. */
   Reset();Allocations=Frees=0;
@@ -472,13 +479,14 @@ int main(void){
   CHECK(MtkCaptureCodecOpen(NULL,&Codec)==STATUS_INSUFFICIENT_RESOURCES&&!Codec&&Allocations==52);
   Irql=DISPATCH_LEVEL;CHECK(MtkCaptureCodecOpen(NULL,&Codec)==STATUS_INVALID_PARAMETER);Irql=PASSIVE_LEVEL;
   CHECK(MtkCaptureCodecOpen(NULL,NULL)==STATUS_INVALID_PARAMETER);
-  /* A lost release keeps the handle (and the pinned module) alive. */
+  /* A lost reply pins nothing: close waits for the broker to finish the
+   * left write, then releases and frees the handle. */
   CHECK(MtkCaptureCodecOpen(NULL,&Codec)==STATUS_SUCCESS);
   LoseOperation=MtkPmicBrokerBeginAudioWrite;
   CHECK(MtkCaptureCodecUpdate(Codec,0x2388,1,1)==STATUS_IO_DEVICE_ERROR);
   unsigned F=Frees;
-  CHECK(MtkCaptureCodecClose(Codec)==STATUS_DEVICE_NOT_READY&&Frees==F&&Locks==Unlocks+1);
-  free(Codec);
+  CHECK(MtkCaptureCodecClose(Codec)==STATUS_SUCCESS&&Frees==F+1&&Locks==Unlocks&&!Broker.AudioLeaseToken&&
+        (Registers[0x2388]&1));
   /* Foreign module lock (STATUS_PRM_MODULE_ALREADY_LOCKED) is retried as contention
    * without unlocking on the foreign owner's behalf. */
   Reset();LockStatus=STATUS_PRM_MODULE_ALREADY_LOCKED;
@@ -491,11 +499,12 @@ int main(void){
   CHECK(MtkPmicLeaseRead(&Pmic,0x2388,&Value)==STATUS_DEVICE_BUSY&&Pauses==50&&!Pmic.Uncertain&&!Pmic.ModuleLocked&&Locks==Unlocks);
   LockStatus=STATUS_SUCCESS;
   CHECK(MtkPmicLeaseRead(&Pmic,0x2388,&Value)==STATUS_SUCCESS&&!Pmic.ModuleLocked&&Locks==Unlocks);
-  /* An ambiguous unlock failure quarantines the context and keeps the module pinned. */
+  /* A failed unlock keeps ModuleLocked; the next call unlocks first. */
   UnlockStatus=STATUS_IO_DEVICE_ERROR;
-  CHECK(MtkPmicLeaseWrite(&Pmic,0x2394,1,1)==STATUS_IO_DEVICE_ERROR&&Pmic.Uncertain&&Pmic.ModuleLocked&&Locks==Unlocks+1);
+  CHECK(MtkPmicLeaseWrite(&Pmic,0x2394,1,1)==STATUS_IO_DEVICE_ERROR&&!Pmic.Uncertain&&Pmic.ModuleLocked&&
+        Locks==Unlocks+1&&Registers[0x2394]==1);
   UnlockStatus=STATUS_SUCCESS;
-  CHECK(MtkPmicLeaseRelease(&Pmic)==STATUS_DEVICE_NOT_READY&&Locks==Unlocks+1);
+  CHECK(MtkPmicLeaseRelease(&Pmic)==STATUS_SUCCESS&&Locks==Unlocks&&!Pmic.ModuleLocked&&!Pmic.Lease);
 
   puts("CapturePmicTest passed");
   return 0;
