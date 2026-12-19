@@ -24,7 +24,34 @@ VOID TestUnmap(PVOID Base,SIZE_T Length);
 #define WRITE_REGISTER_ULONG TestWrite32
 #define MmMapIoSpaceEx TestMap
 #define MmUnmapIoSpace TestUnmap
+/* T70DriverTrace.h: lifecycle traces at PASSIVE_LEVEL only, printed nowhere. */
+#undef KeGetCurrentIrql
+#define KeGetCurrentIrql() (PASSIVE_LEVEL)
+static ULONG MockT70Debug(ULONG Component, ULONG Level, PCSTR Format, ...) {
+    (void)Component; (void)Level; (void)Format;
+    return 0;
+}
+#define DbgPrintEx MockT70Debug
+/* The power-transition record (9e11baf5) reads KUSER_SHARED_DATA, which the
+ * emulated image does not map. A monotonic 1 ms clock stands in. */
+static ULONGLONG TestClock;
+static ULONGLONG TestInterruptTime(VOID) { return TestClock += 10000U; }
+#undef KeQuerySystemTime
+#define KeQuerySystemTime(Time) ((Time)->QuadPart = (LONGLONG)TestInterruptTime())
+#define KeQueryInterruptTime TestInterruptTime
+static VOID TestInitUnicode(PUNICODE_STRING Name, PCWSTR Source) {
+    USHORT Length = 0;
+    while (Source && Source[Length / sizeof(WCHAR)]) Length += sizeof(WCHAR);
+    Name->Buffer = (PWCH)Source; Name->Length = Length;
+    Name->MaximumLength = Source ? (USHORT)(Length + sizeof(WCHAR)) : 0;
+}
+#define RtlInitUnicodeString TestInitUnicode
 #include "../MtkI2c/Driver.c"
+#undef KeGetCurrentIrql
+#undef DbgPrintEx
+#undef KeQuerySystemTime
+#undef KeQueryInterruptTime
+#undef RtlInitUnicodeString
 static unsigned Failure,Transfers,Completions,Locks,References;
 __declspec(dllexport) unsigned MtkI2cAssertionCount;
 #define Checks MtkI2cAssertionCount
@@ -137,6 +164,20 @@ static VOID Unlock(PWDF_DRIVER_GLOBALS G,WDFWAITLOCK L) { CHECK(Locks==1); Locks
 static PVOID Virtual(PWDF_DRIVER_GLOBALS G,WDFCOMMONBUFFER B) { return Bounce; }
 static PHYSICAL_ADDRESS Logical(PWDF_DRIVER_GLOBALS G,WDFCOMMONBUFFER B) { PHYSICAL_ADDRESS A; A.QuadPart=DmaAddress; return A; }
 static VOID SetInfo(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q,ULONG_PTR N) { Information=N; }
+/* D0 power records (9e11baf5): one 56-byte REG_BINARY per transition. */
+static ULONG PowerRecords;
+static NTSTATUS OpenKey(PWDF_DRIVER_GLOBALS G,WDFDEVICE Device,ULONG Type,ACCESS_MASK Access,
+                        PWDF_OBJECT_ATTRIBUTES Attributes,WDFKEY *Key) {
+  UNREFERENCED_PARAMETER(G);UNREFERENCED_PARAMETER(Device);UNREFERENCED_PARAMETER(Attributes);
+  CHECK(Type==PLUGPLAY_REGKEY_DEVICE && Access==KEY_SET_VALUE);
+  *Key=(WDFKEY)2; return STATUS_SUCCESS;
+}
+static NTSTATUS AssignValue(PWDF_DRIVER_GLOBALS G,WDFKEY Key,PCUNICODE_STRING Name,ULONG Type,ULONG Length,PVOID Value) {
+  UNREFERENCED_PARAMETER(G);
+  CHECK(Key==(WDFKEY)2 && Name && Name->Length && Type==REG_BINARY && Length==56 && Value);
+  ++PowerRecords; return STATUS_SUCCESS;
+}
+static VOID CloseKey(PWDF_DRIVER_GLOBALS G,WDFKEY Key) { UNREFERENCED_PARAMETER(G); CHECK(Key==(WDFKEY)2); }
 static NTSTATUS Mark(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q,PFN_WDF_REQUEST_CANCEL C) {
   CancelCallback=C; if (CancelOnMark) C(Q); return MarkResult;
 }
@@ -365,6 +406,7 @@ int TestMain(void) {
   WF(WdfDmaEnablerCreate,CreateEnabler); WF(WdfCommonBufferCreate,CreateBuffer); WF(WdfInterruptCreate,CreateInterrupt);
   WF(WdfObjectDelete,Delete); WF(WdfInterruptAcquireLock,IrqAcquire); WF(WdfInterruptReleaseLock,IrqRelease);
   WF(WdfInterruptGetDevice,InterruptDevice); WF(WdfDeviceGetIoTarget,IoTarget); WF(WdfIoTargetSendIoctlSynchronously,Ioctl);
+  WF(WdfDeviceOpenRegistryKey,OpenKey); WF(WdfRegistryAssignValue,AssignValue); WF(WdfRegistryClose,CloseKey);
   SF(SpbTargetGetConnectionParameters,ConnectionParameters);
   SF(SpbRequestGetParameters,Parameters); SF(SpbRequestGetTransferParameters,Descriptor); SF(SpbRequestComplete,Complete);
   Integer->Type=ACPI_METHOD_ARGUMENT_INTEGER;Integer->DataLength=sizeof(Small);for (ULONG J=0;J<sizeof(Small);++J) Integer->Data[J]=((const UCHAR *)&Small)[J];
