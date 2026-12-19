@@ -1016,11 +1016,13 @@ static VOID SnsHandleNotify(SNS_DEVICE *D, const MTK_HUB_NOTIFY *Notify)
     }
 }
 
-/* Consume every pending inbound pin once; caller holds the lock. */
+/* Consume every pending inbound pin once; caller holds the lock. Returns
+ * TRUE when any pin was pending, and every pending pin is cleared: mailbox 2
+ * has no enable mask, so a pin left set keeps GSIV 502 asserted. */
 static BOOLEAN SnsPoll(SNS_DEVICE *D)
 {
+    const ULONG Owned = (1U << MTK_HUB_PIN_ACK) | (1U << MTK_HUB_PIN_NOTIFY_IN);
     ULONG Pending = SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR);
-    BOOLEAN Any = FALSE;
     if (Pending & (1U << MTK_HUB_PIN_ACK)) {
         /* No control is waiting outside SnsControl: a late acknowledgement. */
         uint8_t Ack[MTK_HUB_ACK_BYTES];
@@ -1028,7 +1030,6 @@ static BOOLEAN SnsPoll(SNS_DEVICE *D)
         SnsReadWords(D, SnsMbox, MTK_HUB_PIN_ACK * 8U, Ack, sizeof(Ack));
         SnsMboxClear(D, MTK_HUB_PIN_ACK);
         (VOID)MtkHubAcceptAck(&D->Link, Ack, &Firmware);
-        Any = TRUE;
     }
     if (Pending & (1U << MTK_HUB_PIN_NOTIFY_IN)) {
         uint8_t Frame[MTK_HUB_NOTIFY_BYTES];
@@ -1038,15 +1039,16 @@ static BOOLEAN SnsPoll(SNS_DEVICE *D)
         SnsCount(D, &D->Diag.Notifies);
         if (MtkHubParseNotify(Frame, &Notify) == MtkHubOk) SnsHandleNotify(D, &Notify);
         else SnsCount(D, &D->Diag.OtherDropped);
-        Any = TRUE;
     }
-    if (Pending & (1U << MTK_HUB_PIN_SPEAKER_IN)) {
-        /* IPI 42 has no Windows owner; a level interrupt must not stay raised. */
-        SnsMboxClear(D, MTK_HUB_PIN_SPEAKER_IN);
+    if (Pending & ~Owned) {
+        /* IPI 42 (speaker, pin 18) has no Windows owner, and no other
+         * inbound pin is routed here; stock mtk_mbox would log a pin table
+         * error. Clear them all so the level line drops. */
+        SnsWrite(D, SnsMbox, MTK_HUB_MBOX_CLR, Pending & ~Owned);
+        SnsWrite(D, SnsCfg, MTK_HUB_CFG_SPM_CLEAR, 1U);
         SnsCount(D, &D->Diag.OtherDropped);
-        Any = TRUE;
     }
-    return Any;
+    return Pending != 0;
 }
 
 static VOID SnsDispatch(SNS_DEVICE *D, SNS_QUEUE_LIST *Queue)

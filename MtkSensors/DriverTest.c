@@ -1070,6 +1070,16 @@ static void RobustnessTest(void)
     Item(0, MtkHubActionData, 0, Scp.ScpNs, 0, 0, 0);
     Notify((LONG)Scp.DataWrite); Fire();
     CHECK(!(Scp.Pending & (1U << MTK_HUB_PIN_SPEAKER_IN)) && DeviceContext.Diag.ItemsSkipped == 1 && DeviceContext.Diag.OtherDropped >= 1);
+    /* GSIV 502 is a level line with no enable mask: a pin outside the
+     * receive table is cleared and claimed, and an idle mailbox is not. */
+    {
+        uint32_t Dropped = DeviceContext.Diag.OtherDropped;
+        unsigned Clears = SpmClears;
+        Scp.Pending |= (1U << 5) | (1U << 31);
+        CHECK(SnsIsr(INTR, 0) && !Scp.Pending && DeviceContext.Diag.OtherDropped == Dropped + 1 && SpmClears == Clears + 1);
+        RunService();
+        CHECK(!SnsIsr(INTR, 0) && DeviceContext.Diag.OtherDropped == Dropped + 1 && SpmClears == Clears + 1);
+    }
     /* A stale acknowledgement is ignored, the matching one completes. */
     Scp.StaleOnce = TRUE;
     CHECK(SnsSetInterval(Object(MtkWinAccelerometer), 50) == STATUS_SUCCESS && Scp.Period[1] == 50000000ULL);
