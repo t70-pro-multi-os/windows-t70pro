@@ -32,6 +32,8 @@
 #define BUTTONS_EXIT_WRITE_TIMEOUT_MS 250U
 #define BUTTONS_OPEN_RETRY_MS 500U
 #define BUTTONS_PMIC_RETRY_MS 1000U
+/* A faulted key-lease acquire is retried 1, 2, 4, 8, 16 and 32 s later. */
+#define BUTTONS_LEASE_FAULT_RETRIES 6U
 #define BUTTONS_ACK_RETRY_MS 500U
 #define BUTTONS_KPD_REPROGRAM_MS 1000U
 #define BUTTONS_STORM_WINDOW_MS 1000U
@@ -109,6 +111,7 @@ typedef struct {
   uint32_t D0EntryMs;
   uint32_t OpenRetryAtMs;
   uint32_t PmicRetryAtMs;
+  uint32_t LeaseFaults;       /* faulted query or lease calls since the last grant or D0 entry */
   uint32_t AckRetryAtMs;
   uint32_t KpdReprogramAtMs;
   uint32_t StormWindowMs;
@@ -753,6 +756,11 @@ static VOID ButtonsSamplePmic(BUTTONS_DEVICE *D, uint32_t Now) {
     } else if (Result == MaliBusy || Result == MaliOffline || Result == MaliTimeout) {
       D->PmicRetryArmed = TRUE;
       D->PmicRetryAtMs = Now + BUTTONS_PMIC_RETRY_MS;
+    } else if (Result == MaliFault && D->LeaseFaults < BUTTONS_LEASE_FAULT_RETRIES) {
+      /* A PRM transport fault clears on a later call; the same bounded
+       * schedule as the lease applies, with level reads meanwhile. */
+      D->PmicRetryArmed = TRUE;
+      D->PmicRetryAtMs = Now + (BUTTONS_PMIC_RETRY_MS << D->LeaseFaults++);
     } else {
       /* No captured-event support: TOPSTATUS level reads only. */
       D->PmicMode = ButtonsPmicLevel;
@@ -773,6 +781,7 @@ static VOID ButtonsSamplePmic(BUTTONS_DEVICE *D, uint32_t Now) {
       D->LeaseToken = Token;
       D->EventsClean = FALSE;
       D->PmicRetryArmed = FALSE;
+      D->LeaseFaults = 0;
       ++D->Diag.LeaseAcquires;
       ButtonsDiagStage(D, MtkButtonsStagePmicLease);
     } else {
@@ -781,6 +790,11 @@ static VOID ButtonsSamplePmic(BUTTONS_DEVICE *D, uint32_t Now) {
       if (Result == MaliBusy || Result == MaliOffline || Result == MaliTimeout) {
         D->PmicRetryArmed = TRUE;
         D->PmicRetryAtMs = Now + BUTTONS_PMIC_RETRY_MS;
+      } else if (Result == MaliFault && D->LeaseFaults < BUTTONS_LEASE_FAULT_RETRIES) {
+        /* A lost or unclear broker job is settled by a later call. Until
+         * then TOPSTATUS level reads stand in, as below. */
+        D->PmicRetryArmed = TRUE;
+        D->PmicRetryAtMs = Now + (BUTTONS_PMIC_RETRY_MS << D->LeaseFaults++);
       } else {
         D->PmicMode = ButtonsPmicLevel;
       }
@@ -1630,6 +1644,12 @@ NTSTATUS ButtonsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
   D->KpdInvalid = FALSE;
   D->OpenRetryArmed = FALSE;
   D->PmicRetryArmed = FALSE;
+  /* Level mode reached only by spending the fault schedule is not final:
+     each D0 entry tries the query and lease again with a fresh schedule.
+     Level mode for invalid or unsupported answers stays. */
+  if (D->PmicMode == ButtonsPmicLevel && D->LeaseFaults >= BUTTONS_LEASE_FAULT_RETRIES)
+    D->PmicMode = ButtonsPmicUnknown;
+  D->LeaseFaults = 0;
   D->AckRetryAtMs = Now;
   RtlZeroMemory(&D->Diag.PmicFirst, sizeof(D->Diag.PmicFirst));
   D->D0EntryMs = Now;

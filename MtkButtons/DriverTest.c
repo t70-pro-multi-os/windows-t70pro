@@ -1993,7 +1993,8 @@ static void TestPowerSnapshotPaths(void) {
   CHECK(!mDevice.LeaseHeld && !mLeaseHeld);
 
   /* Query busy: retried after a second; lease busy: retried; lease fault:
-     TOPSTATUS reads for good. */
+     retried 1, 2, 4, 8, 16 and 32 s later with TOPSTATUS reads meanwhile,
+     then TOPSTATUS reads for good. */
   Start(FALSE, MaliBusy);
   CHECK(mDevice.PmicMode == ButtonsPmicUnknown && mRead16Calls == 1);
   SetKeys(MTK_BUTTON_STATE_POWER);
@@ -2006,14 +2007,71 @@ static void TestPowerSnapshotPaths(void) {
   Run(BUTTONS_PMIC_RETRY_MS);
   CHECK(mQueries == 2 && mAcquires == 1 && !mDevice.LeaseHeld);
   mAcquireStatus = MaliFault;
-  Run(BUTTONS_PMIC_RETRY_MS);
-  CHECK(mAcquires == 2 && mDevice.PmicMode == ButtonsPmicLevel);
-  Run(BUTTONS_PMIC_RETRY_MS * 2U);
-  CHECK(mAcquires == 2 && mQueries == 2);
+  for (uint32_t I = 0; I < 100U && mAcquires == 1; ++I) Tick();
+  CHECK(mAcquires == 2 && mDevice.PmicMode == ButtonsPmicSnapshot && !mDevice.LeaseHeld &&
+        mDevice.LeaseFaults == 1);
   SetKeys(MTK_BUTTON_STATE_POWER);
   Tick();
-  CHECK(mPowerReports == 2);
   SetKeys(0);
+  Tick();
+  CHECK(mPowerReports == 2);
+  Run(BUTTONS_PMIC_RETRY_MS - 3U * BUTTONS_POLL_MS);
+  CHECK(mAcquires == 2);
+  Tick();
+  CHECK(mAcquires == 3 && mDevice.LeaseFaults == 2);
+  /* A grant ends the count. */
+  mAcquireStatus = MaliOk;
+  Run(2U * BUTTONS_PMIC_RETRY_MS - BUTTONS_POLL_MS);
+  CHECK(mAcquires == 3);
+  Tick();
+  CHECK(mAcquires == 4 && mDevice.LeaseHeld && !mDevice.LeaseFaults);
+  /* A later fault gets the whole schedule again. */
+  ExitD0();
+  CHECK(!mDevice.LeaseHeld);
+  mAcquireStatus = MaliFault;
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mAcquires == 5 && !mDevice.LeaseHeld && mDevice.LeaseFaults == 1);
+  for (uint32_t Retry = 0; Retry < BUTTONS_LEASE_FAULT_RETRIES; ++Retry) {
+    CHECK(mDevice.PmicMode == ButtonsPmicSnapshot);
+    Run((BUTTONS_PMIC_RETRY_MS << Retry) - BUTTONS_POLL_MS);
+    CHECK(mAcquires == 5U + Retry);
+    Tick();
+    CHECK(mAcquires == 6U + Retry);
+  }
+  CHECK(mDevice.PmicMode == ButtonsPmicLevel);
+  Run(BUTTONS_PMIC_RETRY_MS << BUTTONS_LEASE_FAULT_RETRIES);
+  CHECK(mAcquires == 5U + BUTTONS_LEASE_FAULT_RETRIES && mQueries == 2);
+  SetKeys(MTK_BUTTON_STATE_POWER);
+  Tick();
+  CHECK(mPowerReports == 3);
+  SetKeys(0);
+  /* Level mode from spent faults is not final: the next D0 entry queries
+     again, and a query fault follows the same schedule. */
+  ExitD0();
+  mQueryStatus = MaliFault;
+  mAcquireStatus = MaliOk;
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mQueries == 3 && mDevice.PmicMode == ButtonsPmicUnknown && mDevice.LeaseFaults == 1);
+  Run(BUTTONS_PMIC_RETRY_MS - BUTTONS_POLL_MS);
+  CHECK(mQueries == 3);
+  mQueryStatus = MaliOk;
+  Tick();
+  CHECK(mQueries == 4 && mDevice.PmicMode == ButtonsPmicSnapshot && mDevice.LeaseHeld &&
+        mAcquires == 6U + BUTTONS_LEASE_FAULT_RETRIES && !mDevice.LeaseFaults);
+  ExitD0();
+  Release();
+
+  /* Level mode for an unsupported answer stays across D0. */
+  Start(FALSE, MaliUnsupported);
+  CHECK(mDevice.PmicMode == ButtonsPmicLevel && mQueries == 1);
+  ExitD0();
+  mQueryStatus = MaliOk;
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  Run(BUTTONS_PMIC_RETRY_MS);
+  CHECK(mDevice.PmicMode == ButtonsPmicLevel && mQueries == 1 && !mAcquires);
   ExitD0();
   Release();
 }
