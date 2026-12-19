@@ -183,6 +183,31 @@ static void TestServiceLines(void)
         MtkCcciCcifInvalid);
 }
 
+static void TestQuiesce(void)
+{
+  CCIF_MOCK M;
+  MTK_CCCI_CCIF_IO Io={&M,MockRead,MockWrite};
+
+  memset(&M,0,sizeof(M));
+  M.ClearOnAck=1;
+  M.Registers[0x20U/4U]=0xffffffffU;
+  M.Registers[0x24U/4U]=0xffffffffU;
+  M.Registers[0x10U/4U]=(1U<<16)|(1U<<17)|(1U<<31);
+  CHECK(MtkCcciCcifQuiesce(&Io)==MtkCcciCcifSuccess);
+  /* Both routes cleared first, then every pending bit acked, bit 31 too. */
+  CHECK(M.Writes==3U && M.WriteOffset[0]==0x20U && M.WriteValue[0]==0U &&
+        M.WriteOffset[1]==0x24U && M.WriteValue[1]==0U &&
+        M.WriteOffset[2]==0x14U && M.WriteValue[2]==((1U<<16)|(1U<<17)|(1U<<31)));
+  CHECK(M.Registers[0x10U/4U]==0U && M.Registers[0x20U/4U]==0U &&
+        M.Registers[0x24U/4U]==0U);
+  /* Nothing pending: masks only, no ack. */
+  M.Writes=0U;
+  CHECK(MtkCcciCcifQuiesce(&Io)==MtkCcciCcifSuccess && M.Writes==2U);
+  M.FailRead=1;
+  CHECK(MtkCcciCcifQuiesce(&Io)==MtkCcciCcifIoError);
+  CHECK(MtkCcciCcifQuiesce(NULL)==MtkCcciCcifInvalid);
+}
+
 static void TestClocks(void)
 {
   CHECK(MtkCcciCcifClocksReady(0U));
@@ -196,6 +221,7 @@ int main(void)
   TestSendPlans();
   TestReceiveAcknowledgeMasks();
   TestServiceLines();
+  TestQuiesce();
   TestClocks();
   if (Failure) {
     fprintf(stderr,"CcciCcifCoreTest failed at line %u after %u checks\n",

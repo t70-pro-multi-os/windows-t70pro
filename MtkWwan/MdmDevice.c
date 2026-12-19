@@ -565,10 +565,10 @@ static BOOLEAN Interrupt(WDFINTERRUPT Object, ULONG Message)
     UNREFERENCED_PARAMETER(Message);
     MDM_DEVICE *D = ModemDevice(WdfInterruptGetDevice(Object));
     unsigned Line = ModemInterrupt(Object)->Line;
-    if (!D->Active)
-        return FALSE;
+    /* Service the source even while stopping: returning FALSE on a level
+     * line that is still asserted re-enters this ISR forever. */
     BOOLEAN Claimed = Line == 2 ? MdmDataInterrupt(&D->Data) : MdmControlInterrupt(&D->Control, Line);
-    if (Claimed && D->Ready)
+    if (Claimed && D->Active && D->Ready)
         WdfInterruptQueueDpcForIsr(Object);
     return Claimed;
 }
@@ -836,6 +836,13 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     Publish(D);
     if (D->Removed)
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+    /* Boot work is flushed, so nothing can power the modem again. Mask the
+     * CCIF routes while the modem is still up and fence the ISRs before the
+     * data stop and power-off; the DPMAIF ISR masks itself outside Online. */
+    MdmControlQuiesceInterrupts(&D->Control);
+    for (unsigned I = 0; I < RTL_NUMBER_OF(D->Irqs); ++I)
+        if (D->Irqs[I])
+            WdfInterruptSynchronize(D->Irqs[I], FenceInterrupt, NULL);
     BOOLEAN Armed = D->Data.Armed;
     NTSTATUS Data = MdmDataStop(&D->Data);
     NTSTATUS OriginalData = Data, Reset = STATUS_PENDING, ResetRelease = STATUS_PENDING;

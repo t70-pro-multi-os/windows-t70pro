@@ -34,7 +34,10 @@ typedef struct {
     MTK_CCIF_HIF Hif;
     MTK_MD_BOOT Boot;
     MDM_VIEW Shared, Cached;
+    /* Interrupts: CCIF is routed and serviced (set after MD power-on, cleared
+     * by MdmControlQuiesceInterrupts once both routes are masked). */
     volatile LONG Stopping, Watchdog, Interrupts, Pending;
+    MTK_CCCI_CCIF_LINE_STATE CcifLines[2];
     BOOLEAN NeedsPowerOff, Cold, CcifReady;
     MDM_FS_TRANSPORT Fs;
     MDM_FS_STORE Files;
@@ -53,6 +56,9 @@ NTSTATUS MdmControlStop(MDM_CONTROL *Control);
 NTSTATUS MdmControlResetData(MDM_CONTROL *Control);
 NTSTATUS MdmControlRelease(MDM_CONTROL *Control);
 BOOLEAN MdmControlInterrupt(MDM_CONTROL *Control, unsigned Line);
+/* Mask both CCIF routes at the device and ack what is pending, then stop
+ * servicing. The caller fences the ISRs afterwards. */
+void MdmControlQuiesceInterrupts(MDM_CONTROL *Control);
 BOOLEAN MdmControlService(MDM_CONTROL *Control);
 bool MdmControlSendAt(MDM_CONTROL *Control, const uint8_t *Data, size_t Length);
 #endif

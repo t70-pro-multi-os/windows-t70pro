@@ -205,6 +205,29 @@ MtkCcciCcifServiceLine (
   return MtkCcciCcifSuccess;
 }
 
+MTK_CCCI_CCIF_STATUS
+MtkCcciCcifQuiesce (
+  const MTK_CCCI_CCIF_IO *Io
+  )
+{
+  uint32_t Channels=0U, Flush;
+  int Failed;
+
+  if (Io==NULL || Io->Read32==NULL || Io->Write32==NULL) {
+    return MtkCcciCcifInvalid;
+  }
+  Failed=Io->Write32(Io->Context,RegIrq0Mask,0U)!=0;
+  Failed|=Io->Write32(Io->Context,RegIrq1Mask,0U)!=0;
+  if (Io->Read32(Io->Context,RegRchNum,&Channels)!=0) {
+    return MtkCcciCcifIoError;
+  }
+  if (Channels!=0U) {
+    Failed|=Io->Write32(Io->Context,RegAck,Channels)!=0;
+    Failed|=Io->Read32(Io->Context,RegRchNum,&Flush)!=0;
+  }
+  return Failed ? MtkCcciCcifIoError : MtkCcciCcifSuccess;
+}
+
 int
 MtkCcciCcifClocksReady (
   uint32_t InfraCg1Status

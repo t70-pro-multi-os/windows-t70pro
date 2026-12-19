@@ -100,6 +100,11 @@ MTK_CCCI_CCIF_STATUS MtkCcciCcifServiceLine(
   MTK_CCCI_CCIF_LINE_STATE *State,
   MTK_CCCI_CCIF_LINE_RESULT *Result
   );
+/* Before the AP stops servicing the lines: clear APCCIF_IRQ0_MASK and
+ * APCCIF_IRQ1_MASK so neither level line can assert, then ack every pending
+ * RCHNUM bit and flush. The INFRA CCIF reset at the next start restores the
+ * routing. Every step is attempted; the first failure is returned. */
+MTK_CCCI_CCIF_STATUS MtkCcciCcifQuiesce(const MTK_CCCI_CCIF_IO *Io);
 int MtkCcciCcifClocksReady(uint32_t InfraCg1Status);
 
 #endif

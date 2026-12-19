@@ -451,6 +451,7 @@ static int StartPower(void *Context, int FirstBoot)
     C->Diag.Substep = MdmDiagSubPowerOn;
     MTK_MD_POWER_STATUS Status = MtkMdPowerOn(&C->Ops, &C->Trace);
     if (Status == MtkMdPowerOk) {
+        RtlZeroMemory(C->CcifLines, sizeof(C->CcifLines));
         KeMemoryBarrier();
         InterlockedExchange(&C->Interrupts, 1);
         C->Diag.Substep = MdmDiagSubPowerLetGo;
@@ -468,22 +469,39 @@ static int StartPower(void *Context, int FirstBoot)
     return 0;
 }
 
+/* GSIV 258/259 are exclusive level lines driven by RCHNUM & IRQn_MASK: an
+ * unclaimed return is re-delivered at once and pins the CPU at DIRQL. While
+ * CCIF is routed, every pending bit is acked as stock md_cd_ccif_isr does,
+ * the other line's channels included (an MD exception sets channel 16 on
+ * both lines), and a run of empty interrupts masks the route at the device.
+ * Servicing does not depend on the adapter being active: the stop path
+ * masks the routes before it clears Interrupts. GSIV 142 (MD WDT) is edge. */
 BOOLEAN MdmControlInterrupt(MDM_CONTROL *C, unsigned Line)
 {
-    if (!InterlockedCompareExchange(&C->Interrupts, 0, 0))
-        return FALSE;
+    const BOOLEAN Routed = InterlockedCompareExchange(&C->Interrupts, 0, 0) != 0;
     if (Line == 3) {
-        InterlockedExchange(&C->Watchdog, 1);
+        if (Routed)
+            InterlockedExchange(&C->Watchdog, 1);
         return TRUE;
     }
-    MTK_CCCI_CCIF_RX Rx;
-    if (MtkCcciCcifReadAndAcknowledge(&C->Ap, Line ? MtkCcciCcifExceptionInterrupt :
-                                                   MtkCcciCcifDataInterrupt, &Rx) != MtkCcciCcifSuccess)
+    if (!Routed || Line > 1)
         return FALSE;
-    if (!Rx.AckMask)
+    MTK_CCCI_CCIF_LINE_RESULT Rx;
+    if (MtkCcciCcifServiceLine(&C->Ap, Line ? MtkCcciCcifExceptionInterrupt : MtkCcciCcifDataInterrupt,
+                               &C->CcifLines[Line], &Rx) != MtkCcciCcifSuccess)
         return FALSE;
-    InterlockedOr(&C->Pending, (LONG)Rx.AckMask);
-    return TRUE;
+    if (Rx.Claimed && Rx.ReceivedChannels)
+        InterlockedOr(&C->Pending, (LONG)(Rx.AckMask & Rx.ReceivedChannels));
+    return Rx.Claimed || Rx.Masked;
+}
+
+void MdmControlQuiesceInterrupts(MDM_CONTROL *C)
+{
+    if (!InterlockedCompareExchange(&C->Interrupts, 0, 0))
+        return;
+    (void)MtkCcciCcifQuiesce(&C->Ap);
+    KeMemoryBarrier();
+    InterlockedExchange(&C->Interrupts, 0);
 }
 
 static bool RpcRandom(uint32_t *Value)
@@ -680,7 +698,7 @@ NTSTATUS MdmControlResetData(MDM_CONTROL *C)
 
 NTSTATUS MdmControlStop(MDM_CONTROL *C)
 {
-    InterlockedExchange(&C->Interrupts, 0);
+    MdmControlQuiesceInterrupts(C);
     C->CcifReady = FALSE;
     MdmFsCloseFiles(&C->Files);
     MdmFsReset(&C->Fs);

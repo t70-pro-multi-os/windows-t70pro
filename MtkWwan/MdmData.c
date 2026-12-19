@@ -186,14 +186,20 @@ void MdmDataRelease(MDM_DATA *D)
     }
 }
 
+/* GSIV 273 is an exclusive level line. While the engine is armed its
+ * registers are live, so an interrupt outside Online (stop in progress, a
+ * failed start) masks every L2 source at the device and is claimed instead
+ * of being re-delivered forever. Disarmed means the stop plan masked it. */
 BOOLEAN MdmDataInterrupt(MDM_DATA *D)
 {
-    if (!InterlockedCompareExchange(&D->Online, 0, 0))
+    if (!D->Armed)
         return FALSE;
+    if (!InterlockedCompareExchange(&D->Online, 0, 0))
+        return MtkDpmaifV1MaskAll(&D->Io) == MtkDpmaifHwExecSuccess;
     MTK_DPMAIF_V1_ISR_RESULT Result;
     if (MtkDpmaifV1ServiceInterrupt(&D->Io, &D->Interrupt, &Result) != MtkDpmaifHwExecSuccess) {
         InterlockedExchange(&D->Failed, 1);
-        return FALSE;
+        return MtkDpmaifV1MaskAll(&D->Io) == MtkDpmaifHwExecSuccess;
     }
     InterlockedOr(&D->PendingUl, Result.TxDoneQueues);
     if (Result.RxDone)
@@ -201,7 +207,7 @@ BOOLEAN MdmDataInterrupt(MDM_DATA *D)
     if (Result.Masked || (Result.UlStatus & ~MTK_DPMAIF_V1_UL_QDONE_MASK) ||
         (Result.DlStatus & ~MTK_DPMAIF_V1_DL_QDONE_MASK))
         InterlockedExchange(&D->Failed, 1);
-    return Result.Claimed != 0;
+    return Result.Claimed || Result.Masked;
 }
 
 static void PublishCredits(MDM_DATA *D)
