@@ -101,6 +101,11 @@
 #define SD_STATE_DATA 5U
 #define SD_STATE_RCV 6U
 #define SD_STATE_PRG 7U
+/* Card detect debounce, as mmc-core's default cd_debounce_delay_ms (200 ms):
+ * a card that was present is declared removed only when SDCD reads absent
+ * SD_CD_SAMPLES times, SD_CD_INTERVAL_MS apart. */
+#define SD_CD_SAMPLES 3U
+#define SD_CD_INTERVAL_MS 100U
 
 enum {
     SdRecoveryIdle = 0,
@@ -166,6 +171,10 @@ C_ASSERT((SD_DUMP_PIO_BYTES & 3U) == 0);
  * (Faulted), 5 DMA STOP did not finish even after a reset (no command is
  * issued until the engine stops or SDPORT resets the host). */
 #define SD_NOTE_RECOVERY(Step, Index) (0x53520000U | ((ULONG)(Index) << 8) | (Step))
+/* Card detect that did not hold: value 0x534380NN, status SDCD's last read
+ * (1, or 0xffffffff for no answer), NN the SDCD reads taken. NN 0: an
+ * absent notification (0x80) whose first read already found the card. */
+#define SD_NOTE_CARD_GLITCH 0x53438000U
 #define SD_BUSY_BUS_OPERATION 0x1U
 #define SD_BUSY_ACTIVE_REQUEST 0x2U
 #define SD_BUSY_COMMAND_ENGINE 0x4U
@@ -304,8 +313,8 @@ typedef struct {
     ACPI_INTERFACE_STANDARD2 CardNotify;
     PIO_WORKITEM CardDetectWork;
     KEVENT CardDetectIdle;
-    // Protected by Lock. A removal stays latched even if the pin is high
-    // again by the time the worker runs.
+    // Protected by Lock. Either bit makes the worker read SDCD through the
+    // debounce window; an absent notification alone removes nothing.
     ULONG CardDetectPending;
     BOOLEAN CardDetectQueued;
     BOOLEAN CardDetectClosing;
@@ -2309,12 +2318,13 @@ Quiesce(MTK_SD_SLOT *Slot, PSDPORT_REQUEST *Aborted)
     return false;
 }
 
-/* Lock held. A confirmed removal invalidates any retained card context.
- * Finding a card again updates presence; a bus reset clears the removal. */
+/* Lock held. A confirmed removal invalidates any retained card context and
+ * fails the request in flight; a bus reset clears CardRemoved once SDCD
+ * reports a card again. */
 static void
-ObserveCardPresenceLocked(MTK_SD_SLOT *Slot, BOOLEAN Present, BOOLEAN Removal)
+ObserveCardPresenceLocked(MTK_SD_SLOT *Slot, BOOLEAN Present)
 {
-    if (!Present && (Slot->CardPresent || Removal)) {
+    if (!Present && Slot->CardPresent) {
         Slot->CardRemoved = TRUE;
         if (Slot->ContextValid) {
             Slot->ContextValid = FALSE;
@@ -2327,32 +2337,80 @@ ObserveCardPresenceLocked(MTK_SD_SLOT *Slot, BOOLEAN Present, BOOLEAN Removal)
     Slot->CardPresent = Present;
 }
 
-/* The caller holds Control at PASSIVE or APC level. SDCD reads the stock
- * GPIO7 input independently of the MSDC1 clock. Resets also sample it for
- * firmware and Windows images that do not deliver ACPI notifications. */
+/* PASSIVE or APC level. SDCD: 1 present, 0 absent; any other value, or no
+ * answer, is unknown. A removing device reads as absent. */
 static BOOLEAN
-SampleCardDetect(MTK_SD_SLOT *Slot)
+ReadCardDetect(MTK_SD_SLOT *Slot, ULONGLONG *State)
 {
-    ULONGLONG State = 0;
-    BOOLEAN Present, Known;
+    *State = 0;
+    return Slot->Removing || (AcpiInteger(Slot, "SDCD", false, 0, State) && *State <= 1);
+}
+
+static VOID
+CardDetectDelay(ULONG Milliseconds)
+{
+    LARGE_INTEGER Interval;
+
+    Interval.QuadPart = -(LONGLONG)Milliseconds * 10000LL;
+    (void)KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+}
+
+/*
+ * The caller holds Control at PASSIVE or APC level. SDCD reads the stock
+ * GPIO7 input independently of the MSDC1 clock. Resets also sample it for
+ * firmware and Windows images that do not deliver ACPI notifications.
+ * The card is the boot disk, so a read that finds it gone is believed only
+ * when the reads after it, SD_CD_SAMPLES in all SD_CD_INTERVAL_MS apart,
+ * agree: the mmc core waits out the slot's debounce (mmc_gpio_cd_irqt) and
+ * removes a card only once it no longer answers (_mmc_detect_card_removed).
+ * A read that finds the card, or gets no answer, ends the removal.
+ */
+static BOOLEAN
+SampleCardDetectReads(MTK_SD_SLOT *Slot, ULONG *ReadsTaken)
+{
+    ULONGLONG State;
+    BOOLEAN Present, Known, Held = FALSE;
+    ULONG Reads = 1;
     KIRQL Irql;
 
-    Known = Slot->Removing || (AcpiInteger(Slot, "SDCD", false, 0, &State) && State <= 1);
+    Known = ReadCardDetect(Slot, &State);
+    if (Known && State == 0 && !Slot->Removing) {
+        KeAcquireSpinLock(&Slot->Lock, &Irql);
+        Held = Slot->CardPresent;
+        KeReleaseSpinLock(&Slot->Lock, Irql);
+        while (Held && Known && State == 0 && Reads < SD_CD_SAMPLES) {
+            CardDetectDelay(SD_CD_INTERVAL_MS);
+            Known = ReadCardDetect(Slot, &State);
+            Reads++;
+        }
+    }
     KeAcquireSpinLock(&Slot->Lock, &Irql);
     Present = Known ? State == 1 : Slot->CardPresent;
     if (Known) {
-        ObserveCardPresenceLocked(Slot, Present, FALSE);
+        ObserveCardPresenceLocked(Slot, Present);
     }
     KeReleaseSpinLock(&Slot->Lock, Irql);
+    if (Held && (!Known || State != 0)) {
+        SdNote(Slot, Known ? (ULONG)State : 0xffffffffU, SD_NOTE_CARD_GLITCH | Reads);
+    }
     SdNote(Slot, Known ? (ULONG)State : 0xffffffffU, Present);
+    if (ReadsTaken != NULL) {
+        *ReadsTaken = Reads;
+    }
     return Present;
+}
+
+static BOOLEAN
+SampleCardDetect(MTK_SD_SLOT *Slot)
+{
+    return SampleCardDetectReads(Slot, NULL);
 }
 
 static VOID
 CardDetectWorker(PDEVICE_OBJECT Device, PVOID Context)
 {
     MTK_SD_SLOT *Slot = Context;
-    ULONG Pending;
+    ULONG Pending, Reads = 0;
     KIRQL Irql;
 
     UNREFERENCED_PARAMETER(Device);
@@ -2369,13 +2427,10 @@ CardDetectWorker(PDEVICE_OBJECT Device, PVOID Context)
         KeReleaseSpinLock(&Slot->Lock, Irql);
 
         KeWaitForSingleObject(&Slot->Control, Executive, KernelMode, FALSE, NULL);
-        if (!Slot->Removing) {
-            if (Pending & SD_MEDIA_LOSS_PENDING) {
-                KeAcquireSpinLock(&Slot->Lock, &Irql);
-                ObserveCardPresenceLocked(Slot, FALSE, TRUE);
-                KeReleaseSpinLock(&Slot->Lock, Irql);
-            }
-            (void)SampleCardDetect(Slot);
+        if (!Slot->Removing && SampleCardDetectReads(Slot, &Reads) &&
+            (Pending & SD_MEDIA_LOSS_PENDING) != 0 && Reads == 1) {
+            // The loss was over before the worker's first read.
+            SdNote(Slot, 1, SD_NOTE_CARD_GLITCH);
         }
         KeReleaseMutex(&Slot->Control, FALSE);
     }
@@ -2391,16 +2446,13 @@ CardDetectNotify(PVOID Context, ULONG Code)
     if (Code != SD_MEDIA_ABSENT_NOTIFY && Code != SD_MEDIA_PRESENT_NOTIFY) {
         return;
     }
-    // Run SDCD on our worker, outside the ACPI notification callback.
+    /* Run SDCD on our worker, outside the ACPI notification callback. An
+     * absent notification removes nothing by itself: GPIO7 bounces as a
+     * card seats, and the worker reads it through the debounce window. */
     KeAcquireSpinLock(&Slot->Lock, &Irql);
     if (!Slot->CardDetectClosing) {
-        if (Code == SD_MEDIA_ABSENT_NOTIFY) {
-            // AML observed the loss. Block old I/O before waiting for PASSIVE work.
-            ObserveCardPresenceLocked(Slot, FALSE, TRUE);
-            Slot->CardDetectPending |= SD_MEDIA_LOSS_PENDING;
-        } else {
-            Slot->CardDetectPending |= SD_MEDIA_CHECK_PENDING;
-        }
+        Slot->CardDetectPending |= Code == SD_MEDIA_ABSENT_NOTIFY ?
+                                   SD_MEDIA_LOSS_PENDING : SD_MEDIA_CHECK_PENDING;
         if (!Slot->CardDetectQueued) {
             Slot->CardDetectQueued = TRUE;
             KeClearEvent(&Slot->CardDetectIdle);

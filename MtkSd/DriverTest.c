@@ -72,6 +72,8 @@ static NTSTATUS WriteRegistry(ULONG, PCWSTR, PCWSTR, ULONG, PVOID, ULONG);
 #define RtlWriteRegistryValue WriteRegistry
 static KIRQL CurrentIrql(void);
 #define KeGetCurrentIrql CurrentIrql
+static NTSTATUS DelayThread(KPROCESSOR_MODE, BOOLEAN, PLARGE_INTEGER);
+#define KeDelayExecutionThread DelayThread
 static PEX_TIMER AllocateHrTimer(PEXT_CALLBACK, PVOID, ULONG);
 static BOOLEAN SetHrTimer(PEX_TIMER, LONGLONG, LONGLONG, PEXT_SET_PARAMETERS);
 static BOOLEAN CancelHrTimer(PEX_TIMER, PEXT_CANCEL_PARAMETERS);
@@ -837,6 +839,25 @@ SdPortWait(ULONG Microseconds)
     }
 }
 
+/* The card-detect debounce sleeps between SDCD reads. After CardFlipAfter
+ * sleeps (when set) the slot contact settles to CardFlipTo. */
+static ULONG Delays, CardFlipAfter;
+static BOOLEAN CardFlipTo;
+
+static NTSTATUS
+DelayThread(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Interval)
+{
+    CHECK(Mode == KernelMode && !Alertable && Interval != NULL && Interval->QuadPart < 0);
+    CHECK(Irql <= APC_LEVEL && !Locked && !Slot->CrashdumpMode);
+    Now += (ULONGLONG)(-Interval->QuadPart);
+    ++Delays;
+    if (CardFlipAfter != 0 && Delays >= CardFlipAfter) {
+        Card = CardFlipTo;
+        CardFlipAfter = 0;
+    }
+    return STATUS_SUCCESS;
+}
+
 static void
 Tick(ULONG Milliseconds)
 {
@@ -1008,6 +1029,8 @@ CardDetectInterrupt(void)
     BOOLEAN Tuning = TRUE;
     NTSTATUS State;
 
+    ULONG DelaysBefore = Delays;
+
     /*
      * sdport.sys connects the ACPI GpioInt for GPIO7 to its own ISR, which only
      * queues SDPORT's card-detect work. The miniport callback runs only for the
@@ -1018,18 +1041,21 @@ CardDetectInterrupt(void)
     CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning);
     CHECK(MmioReads == Reads && MmioWrites == WritesBefore && Completions == Before);
 
-    /* SDPORT's card-detect work item then calls the passive card-state method. */
+    /* SDPORT's card-detect work item then calls the passive card-state method.
+     * A card that reads absent through the debounce window (three SDCD reads,
+     * 100 ms apart) is removed. */
     Irql = PASSIVE_LEVEL;
     State = Api.GetCardDetectState(Slot) ? STATUS_SUCCESS : STATUS_NO_MEDIA_IN_DEVICE;
     CHECK(State == STATUS_SUCCESS && Waits == WaitsBefore + 1);
     Card = FALSE;
     CHECK(!Api.GetCardDetectState(Slot) && Slot->CardRemoved &&
           Api.GetWriteProtectState(Slot));
+    CHECK(Waits == WaitsBefore + 1 + SD_CD_SAMPLES && Delays == DelaysBefore + SD_CD_SAMPLES - 1);
     CHECK(IssueRejected(&Request, STATUS_NO_MEDIA_IN_DEVICE));
     Card = TRUE;
     CHECK(Api.GetCardDetectState(Slot) && Slot->CardPresent && Slot->CardRemoved);
     CHECK(Api.GetWriteProtectState(Slot) && IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
-    CHECK(Waits == WaitsBefore + 3);
+    CHECK(Waits == WaitsBefore + 2 + SD_CD_SAMPLES && Delays == DelaysBefore + SD_CD_SAMPLES - 1);
     ReadsAfterDetect = MmioReads;
     WritesAfterDetect = MmioWrites;
     WaitsAfterDetect = Waits;
@@ -2646,7 +2672,7 @@ TimeoutAndRemoval(void)
 static void
 CardNotifications(void)
 {
-    ULONG Before, Mark, Opens, Closed;
+    ULONG Before, Mark, Opens, Closed, DelaysBefore;
     OfferCardNotify = TRUE;
     RefuseCardNotify = TRUE;
     // Start a new controller fixture after the preceding stuck-DMA teardown test.
@@ -2678,13 +2704,17 @@ CardNotifications(void)
     Opens = CardWorkQueues;
     NotifyCard(Slot, 0x82);
     CHECK(CardWorkQueues == Opens && !PendingCardWork);
+    /* An absent notification only queues the worker; the card is removed
+     * once SDCD has read absent through the debounce window. */
     NotifyCard(Slot, SD_MEDIA_ABSENT_NOTIFY);
     CHECK(PendingCardWork && !CardIdle && IoctlAllocations == Mark && Completions == Before);
-    CHECK(Queued && !Slot->CardPresent && Slot->CardRemoved);
-    CHECK(IssueRejected(&Other, STATUS_NO_MEDIA_IN_DEVICE));
+    CHECK(Slot->CardPresent && !Slot->CardRemoved && Slot->ActiveRequest == &Request);
+    CHECK(IssueRejected(&Other, STATUS_DEVICE_BUSY));
     Before = Completions;
+    DelaysBefore = Delays;
     RunCardWorker();
-    CHECK(!Slot->CardPresent && Slot->CardRemoved && CardIdle);
+    CHECK(!Slot->CardPresent && Slot->CardRemoved && CardIdle && Queued);
+    CHECK(Delays == DelaysBefore + SD_CD_SAMPLES - 1 && IoctlAllocations == Mark + SD_CD_SAMPLES);
     Tick(0);
     CheckCompletion(Before, STATUS_NO_MEDIA_IN_DEVICE);
     CHECK(IssueRejected(&Request, STATUS_NO_MEDIA_IN_DEVICE));
@@ -2696,19 +2726,49 @@ CardNotifications(void)
     CHECK(Bus(SdResetHost, SdResetTypeAll) == STATUS_SUCCESS && !Slot->CardRemoved);
     CHECK(Bus(SdSetClock, 25000) == STATUS_SUCCESS);
 
+    /* Both notifications arrive before the PASSIVE worker reads SDCD, which
+     * finds the card: a contact that bounced as the card seated, or a
+     * glitch on GPIO7. The boot disk stays and the read in flight ends well. */
     BeginRead(512, 1, FALSE);
     Before = Completions;
     Opens = CardWorkQueues;
-    // Both notifications arrive before the PASSIVE worker can sample SDCD.
-    // An already-present replacement cannot keep an earlier request alive.
+    DelaysBefore = Delays;
     NotifyCard(Slot, SD_MEDIA_ABSENT_NOTIFY);
     NotifyCard(Slot, SD_MEDIA_PRESENT_NOTIFY);
     CHECK(CardWorkQueues == Opens + 1 && Slot->ActiveRequest && Completions == Before);
     RunCardWorker();
-    CHECK(Slot->CardPresent && Slot->CardRemoved);
-    Tick(0);
-    CheckCompletion(Before, STATUS_NO_MEDIA_IN_DEVICE);
-    CHECK(ReadBuffer[1] == 0xCC && IssueRejected(&Request, STATUS_DEVICE_NOT_READY));
+    CHECK(Slot->CardPresent && !Slot->CardRemoved && !Slot->ResumeFailed && Delays == DelaysBefore);
+    CHECK(LastNote()->Status == 1 && LastNote()->Value == SD_NOTE_CARD_GLITCH);
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+    CHECK(ReadBuffer[1] == 0 && ReadBuffer[513] == 0xCC);
+
+    /* SDCD reads absent once and finds the card again 100 ms later. */
+    BeginRead(512, 1, FALSE);
+    Before = Completions;
+    DelaysBefore = Delays;
+    Card = FALSE;
+    CardFlipTo = TRUE;
+    CardFlipAfter = Delays + 1;
+    NotifyCard(Slot, SD_MEDIA_ABSENT_NOTIFY);
+    RunCardWorker();
+    CHECK(Card && Slot->CardPresent && !Slot->CardRemoved && Delays == DelaysBefore + 1);
+    {
+        const SD_NOTE *Glitch = &Slot->Record.Notes[(ULONG)(Slot->Record.Count - 2) % SD_NOTE_SLOTS];
+        CHECK(Glitch->Status == 1 && Glitch->Value == (SD_NOTE_CARD_GLITCH | 2U));
+        CHECK(LastNote()->Status == 1 && LastNote()->Value == 1);
+    }
+    Registers[MSDC_INT / 4] = MTK_SD_DMA_IRQ_COMPLETE;
+    Tick(1);
+    CheckCompletion(Before, STATUS_SUCCESS);
+
+    /* SDPORT's own card-state query debounces the same way. */
+    DelaysBefore = Delays;
+    Card = FALSE;
+    CardFlipTo = TRUE;
+    CardFlipAfter = Delays + 2;
+    CHECK(Api.GetCardDetectState(Slot) && !Slot->CardRemoved && Delays == DelaysBefore + 2);
 
     NotifyCard(Slot, SD_MEDIA_PRESENT_NOTIFY);
     CHECK(PendingCardWork);

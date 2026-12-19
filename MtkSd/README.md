@@ -188,12 +188,19 @@ both edges on GPIO7. `_EVT` reports the observed absence or presence to
 `SDC1` as ACPI notification `0x80` or `0x81`.
 
 Version 0.2.15.1 subscribes through the standard ACPI device interface.
-A removal notification immediately latches the loss and queues the slot DPC.
-A passive worker re-reads the input and preserves the removal, so rapid
-reinsertion still retires old command or DMA work with no media.
-A reset must identify the replacement
-before the miniport accepts further I/O. The miniport interrupt callback
-handles MSDC1 (GSIV 167). The slot arms
+A notification only queues a passive worker that reads `SDCD`. The card is
+the boot disk, so a read that finds it gone is believed only when the next
+reads agree: three reads 100 ms apart, the 200 ms window of the mmc core's
+default card-detect debounce. A read that finds the card, or gets no
+answer, ends the removal and is noted (`0x534380NN`). GPIO7 bouncing as a
+card seats, or a glitch on it, therefore no longer takes the boot disk
+away. A confirmed removal fails the request in flight with no media, and a
+reset must identify the card before the miniport accepts further I/O.
+`GetCardDetectState` and the reset path debounce the same way. A card
+swapped inside the debounce window is not seen as removed; the new card
+does not answer the old address, so I/O to it fails and recovery gives up.
+
+The miniport interrupt callback handles MSDC1 (GSIV 167). The slot arms
 `MSDC_INTEN` only with the status bits the current phase consumes (Linux
 `mtk-sd` command and data masks): CMDRDY, CMDTMO and RSPCRCERR while it waits
 for a response; XFER_COMPL, DATTMO, DATCRCERR and the DMA checksum and protect
@@ -268,7 +275,8 @@ write-protect and transfer errors, card replacement before DMA, cancellation,
 and SDPORT save and restore with retained and lost controller state. They
 also cover recovery of read, write and command CRC errors, recovery that
 runs out of re-sends or gets no CMD13 answer, recovery ended by a host reset
-or a removal, and a scatter/gather read held until its DMA stops.
+or a removal, card-detect glitches that do not remove the card, and a
+scatter/gather read held until its DMA stops.
 With a DMA engine that cannot be stopped, the driver reports the timeout
 and retains its buffer until the hardware becomes idle. On removal in
 this state it retains the allocation to avoid writes into released memory.
