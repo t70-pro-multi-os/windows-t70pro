@@ -409,8 +409,11 @@ static void RecordSmemRingFailure(MDM_CONTROL *C, MDM_DIAG_SMEM_REASON Reason, u
 static int StartPower(void *Context, int FirstBoot)
 {
     MDM_CONTROL *C = Context;
-    MTK_MD_SMEM_RANGE Ranges[MTK_MD_SMEM_NC_REGIONS + MTK_MD_SMEM_C_REGIONS];
-    uint32_t Count = 0, NormalBytes = 0, ExceptionBytes = 0;
+    uint32_t NormalBytes = 0, ExceptionBytes = 0;
+    /* No SMEM clear: the stock 6.12 md_cd_start does none, and nothing in
+     * the stock modules calls ccci_md_clear_smem. LK marks RAW_DFD
+     * SMEM_ATTR_NO_MAP, so a clear would also write through no mapping. */
+    (void)FirstBoot;
     C->Diag.Substep = MdmDiagSubPowerSmemPlan;
     void *Normal = Region(C, MTK_SMEM_USER_CCISM_MCU, &NormalBytes);
     void *Exception = Region(C, MTK_SMEM_USER_CCISM_MCU_EXP, &ExceptionBytes);
@@ -421,29 +424,6 @@ static int StartPower(void *Context, int FirstBoot)
                               !Normal ? MTK_SMEM_USER_CCISM_MCU : MTK_SMEM_USER_CCISM_MCU_EXP);
         return -1;
     }
-    MTK_MD_SMEM_RANGE Failure;
-    MTK_MD_SMEM_STATUS Plan = MtkMdSmemClearPlanWithFailure(&C->Layout, FirstBoot, Ranges,
-        RTL_NUMBER_OF(Ranges), &Count, &Failure);
-    C->Diag.SmemPlanResult = (uint32_t)Plan;
-    if (Plan != MtkMdSmemOk) {
-        C->Diag.SmemReason = MdmDiagSmemPlan;
-        C->Diag.SmemRegion = Failure.Id;
-        C->Diag.SmemBase = Failure.ApPhys;
-        C->Diag.SmemBytes = Failure.Bytes;
-        return -1;
-    }
-    for (uint32_t Index = 0; Index < Count; ++Index) {
-        if (!SharedAddress(C, Ranges[Index].ApPhys, Ranges[Index].Bytes)) {
-            C->Diag.SmemReason = MdmDiagSmemSpan;
-            C->Diag.SmemIndex = Index;
-            C->Diag.SmemRegion = Ranges[Index].Id;
-            C->Diag.SmemBase = Ranges[Index].ApPhys;
-            C->Diag.SmemBytes = Ranges[Index].Bytes;
-            return -1;
-        }
-    }
-    for (uint32_t Index = 0; Index < Count; ++Index)
-        RtlZeroMemory(SharedAddress(C, Ranges[Index].ApPhys, Ranges[Index].Bytes), Ranges[Index].Bytes);
     C->Diag.Substep = MdmDiagSubPowerCcifInit;
     if (MtkCcifHifInitialize(&C->Hif, Normal, NormalBytes, Exception, ExceptionBytes) != MtkCcifHifOk)
         return -1;

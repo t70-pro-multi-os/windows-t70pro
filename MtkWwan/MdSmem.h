@@ -113,9 +113,6 @@
 /* mtk_ccci_get_smem_start_addr: gen < 6297 users of RAW_DBM skip the
  * 8-byte head guard. */
 #define MTK_SMEM_DBM_USER_OFFSET 8U
-/* ccci_md_clear_smem: on a reboot only the first 128 * sizeof(long long)
- * bytes of RAW_DHL are cleared. */
-#define MTK_SMEM_RAW_DHL_RESET_CLEAR_BYTES 1024U
 
 #define MTK_MD_SMEM_MAX_ENTRIES 64U /* per LK table; more is rejected */
 #define MTK_MD_SMEM_NC_REGIONS 26U  /* md1_noncacheable_tbl */
@@ -132,8 +129,8 @@ typedef enum {
   MtkMdSmemMisaligned,
   MtkMdSmemInconsistent, /* AP address, mapping and MD view disagree */
   MtkMdSmemOverlap,
-  MtkMdSmemUnmapped,     /* a region to clear has no AP mapping */
-  MtkMdSmemTooSmall      /* caller capacity */
+  MtkMdSmemUnmapped,     /* MtkMdm <= 0.1.5.14 clear plan: region without AP mapping */
+  MtkMdSmemTooSmall      /* MtkMdm <= 0.1.5.14 clear plan: caller capacity */
 } MTK_MD_SMEM_STATUS;
 
 /* rt_smem_region_lk_fmt (40 bytes in the LK tag) plus derived fields. */
@@ -219,12 +216,6 @@ typedef struct {
   uint32_t MdImageVersion;   /* ver */
 } MTK_MD_SMEM_LAYOUT;
 
-typedef struct {
-  uint64_t ApPhys; /* physical address to zero through an uncached mapping */
-  uint32_t Bytes;
-  uint32_t Id;     /* SMEM user id that asked for it */
-} MTK_MD_SMEM_RANGE;
-
 /* Builds the layout from the LK tags. hdr_count and hdr_tbl_inf come
  * first: without them, without an md_id 0 entry, or with a nonzero LK load
  * errno the result is MtkMdSmemNoModem (the kernel leaves the modem
@@ -265,21 +256,7 @@ const MTK_MD_SMEM_REGION *MtkMdSmemFind(const MTK_MD_SMEM_LAYOUT *Layout, uint32
 uint32_t MtkMdSmemUtilGet(const MTK_MD_SMEM_LAYOUT *Layout, uint32_t Id,
                           uint64_t *ApPhys, uint64_t *ApAccess, uint32_t *MdView);
 
-/* ccci_md_clear_smem(FirstBoot), run on BOOT_WAITING_FOR_HS1 before the
- * modem is powered on (FirstBoot is 1 only for the first start after the
- * driver loads). Lists, in the kernel's order, the AP physical ranges to
- * zero: first boot, every eccci region with a size and without
- * MTK_SMF_NCLR_FIRST; any other boot, regions with MTK_SMF_CLR_RESET (none
- * in these tables), then all of CCB_DHL and the first
- * MTK_SMEM_RAW_DHL_RESET_CLEAR_BYTES of RAW_DHL. A range inside one already
- * listed (CCB_MD_MONITOR/CCB_META share CCB_DHL, RAW_MDM shares RAW_DHL) is
- * not repeated. A range without an AP mapping is an error: the kernel would
- * write through a NULL pointer. */
-MTK_MD_SMEM_STATUS MtkMdSmemClearPlan(const MTK_MD_SMEM_LAYOUT *Layout, int FirstBoot,
-                                      MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity,
-                                      uint32_t *Count);
-
-/* Diagnostic copy of the parsed tables, for a clear plan that failed. All
+/* Diagnostic copy of the parsed tables, for an SMEM step that failed. All
  * integers little-endian. Header, 32 bytes: u8 version 1, u8 FromLkTables,
  * u8 NcCount, u8 CCount, u8 entries written, 3 reserved, u64 NcTotal.ApPhys,
  * u32 NcTotal.Size, u32 ResvSmemSize, u64 ResvSmemAddr. Then per entry, NC
@@ -290,11 +267,5 @@ MTK_MD_SMEM_STATUS MtkMdSmemClearPlan(const MTK_MD_SMEM_LAYOUT *Layout, int Firs
 #define MTK_MD_SMEM_DESCRIBE_HEADER 32U
 #define MTK_MD_SMEM_DESCRIBE_ENTRY 32U
 uint32_t MtkMdSmemDescribe(const MTK_MD_SMEM_LAYOUT *Layout, uint8_t *Out, uint32_t Capacity);
-
-/* As above, optionally capture the first region that could not be emitted.
- * On an unmapped region ApPhys is the known backing address, if any. */
-MTK_MD_SMEM_STATUS MtkMdSmemClearPlanWithFailure(const MTK_MD_SMEM_LAYOUT *Layout, int FirstBoot,
-                                      MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity,
-                                      uint32_t *Count, MTK_MD_SMEM_RANGE *Failure);
 
 #endif

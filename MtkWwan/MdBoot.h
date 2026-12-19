@@ -59,7 +59,7 @@ typedef struct {
   void *Context;
   /* ccif_start + dpmaif_start (ccci_hif_state_notification). */
   int (*HifStart)(void *Context);
-  /* md_cd_start; FirstBoot selects the BROM check and SMEM clear. */
+  /* md_cd_start; FirstBoot selects the BROM check. */
   int (*PowerStart)(void *Context, int FirstBoot);
   /* Pops one queued event; returns 0 when the queue is empty. */
   int (*NextEvent)(void *Context, MTK_MD_EVENT *Event);

@@ -21,8 +21,7 @@
  * or SRAM with 32-bit writes (the kernel uses memcpy_toio/ccif_write32).
  * Nothing here touches hardware or allocates.
  *
- * Stock order on every start: MtkMdSmemClearPlan (BOOT_WAITING_FOR_HS1,
- * before power-on), power on, wait for HS1, MtkMdRuntimeBuild into
+ * Stock order on every start (md_cd_start clears no SMEM): power on, wait for HS1, MtkMdRuntimeBuild into
  * RAW_RUNTIME_DATA, MtkMdRuntimeBuildHs2 into the SRAM, MtkMdRuntimeBuildDbm
  * into RAW_DBM, then the H2D_SRAM channel interrupt. */
 #ifndef MTK_MD_RUNTIME_H

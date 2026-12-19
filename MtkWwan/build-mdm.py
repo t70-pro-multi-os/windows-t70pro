@@ -146,7 +146,7 @@ def main():
             smem_objects.append(obj)
         run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
             "/entry:TestMain", "/opt:ref", "/out:" + str(smem_test), *smem_objects, KM/"libcntpr.lib")
-        test_arm64(smem_test, "MdSmemFailureTest.c", "MtkMdm shared-memory clear-plan diagnostics")
+        test_arm64(smem_test, "MdSmemFailureTest.c", "MtkMdm shared-memory layout diagnostics")
 
         package = work / "package"
         package.mkdir()
@@ -175,7 +175,7 @@ def main():
                    "inputs": hashes, "output": {path.name: sha(path) for path in package.iterdir()}}
         version["dpmaif_io_test"] = {"status": "pass", "scope": "ARM64 queue plan, doorbell, TX consumers and power lease failure with simulated providers",
                                       "sha256": sha(data_test)}
-        version["smem_failure_test"] = {"status": "pass", "scope": "ARM64 clear-plan failure diagnostics",
+        version["smem_failure_test"] = {"status": "pass", "scope": "ARM64 shared-memory layout diagnostics",
                                         "sha256": sha(smem_test)}
         if args.test_cooling:
             version["thermal_test"] = {"status": "pass", "scope": "ARM64 callbacks, simulated CCIF",

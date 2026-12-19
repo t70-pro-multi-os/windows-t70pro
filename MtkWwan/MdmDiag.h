@@ -49,8 +49,8 @@ typedef enum {
     MdmDiagSmemNone = 0,
     MdmDiagSmemNormal = 1,
     MdmDiagSmemException = 2,
-    MdmDiagSmemPlan = 3,
-    MdmDiagSmemSpan = 4
+    MdmDiagSmemPlan = 3, /* MtkMdm <= 0.1.5.14 clear plan only */
+    MdmDiagSmemSpan = 4  /* MtkMdm <= 0.1.5.14 clear plan only */
 } MDM_DIAG_SMEM_REASON;
 
 typedef struct {
