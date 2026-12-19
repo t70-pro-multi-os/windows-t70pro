@@ -87,7 +87,17 @@ static void TestCopyProbe(void *,ULONG,ULONG);
 #define UFS_DUMP_POLLS_PER_SECOND 100U
 static BOOLEAN TestDumpHibernation;
 #define UFS_DUMP_HIBERNATION TestDumpHibernation
+/* T70DriverTrace.h: lifecycle traces at PASSIVE_LEVEL only, printed nowhere. */
+#undef KeGetCurrentIrql
+#define KeGetCurrentIrql() (PASSIVE_LEVEL)
+static ULONG MockT70Debug(ULONG Component,ULONG Level,PCSTR Format,...) {
+  UNREFERENCED_PARAMETER(Component); UNREFERENCED_PARAMETER(Level); UNREFERENCED_PARAMETER(Format);
+  return 0;
+}
+#define DbgPrintEx MockT70Debug
 #include "Driver.c"
+#undef KeGetCurrentIrql
+#undef DbgPrintEx
 #pragma function(memcpy,memset)
 static void MaybeInjectFatalDuringCopy(void *,size_t);
 static BOOLEAN ShouldInjectFatalDuringCopy(void *,size_t);
