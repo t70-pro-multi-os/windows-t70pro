@@ -145,10 +145,7 @@ MTK_MD_POWER_STATUS MtkMdPowerOff(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRAC
   Begin(Trace, MtkMdStepFlightModeOn);
   if (Smc(Ops, Trace, MTK_MD_SMC_FLIGHT_MODE_SET, 1, 0, Out) != MtkMdPowerOk)
     return MtkMdPowerIoError;
-  Begin(Trace, MtkMdStepTopClockOff);
-  if (Update(Ops, Trace, MTK_MD_REGION_TOPCKGEN, MTK_MD_TOP_CLK_MODE, MTK_MD_TOP_MD_CLK_BITS,
-             MTK_MD_TOP_MD_CLK_BITS) != MtkMdPowerOk)
-    return MtkMdPowerIoError;
+  /* md_cd_topclkgen_off is bypassed: power-flow-config 0x22 has TOP_CLK_GEN_ON. */
   return Status;
 }
 
@@ -158,9 +155,7 @@ MTK_MD_POWER_STATUS MtkMdPowerOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE
   MTK_MD_POWER_STATUS Status;
   if (!OpsValid(Ops) || !Trace) return MtkMdPowerInvalid;
   Trace->FailedStep = 0;
-  Begin(Trace, MtkMdStepTopClockOn);
-  Status = Update(Ops, Trace, MTK_MD_REGION_TOPCKGEN, MTK_MD_TOP_CLK_MODE, MTK_MD_TOP_MD_CLK_BITS, 0);
-  if (Status != MtkMdPowerOk) return Status;
+  /* md_cd_topclkgen_on is bypassed: power-flow-config 0x22 has TOP_CLK_GEN_ON. */
   /* mtk_ccci_cfg_srclken_o1_on: stock writes 0x0B160001 to SPM+0; the lease
    * accepts the key with the live low half preserved, which equals the stock
    * value whenever the other enable bits are clear. */

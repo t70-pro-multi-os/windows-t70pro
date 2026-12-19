@@ -4,8 +4,11 @@
  * md_cd_power_on, md_cd_power_off, md_cd_let_md_go,
  * md_cd_lock_modem_clock_src) and mtk-scpsys-common.c (scpsys_md_power_on,
  * scpsys_md_power_off) with the MT6789 MD domain data of
- * mtk-scpsys-mt6789.c. Stock DT mddriver: power-flow-config 0x22 (only
- * SRCLKEN_O1_BIT of the used bits), srclken-o1 0x200000, md-generation 0x1897.
+ * mtk-scpsys-mt6789.c. Stock DT mddriver: power-flow-config 0x22, that is
+ * SRCLKEN_O1_BIT (bit 1) and TOP_CLK_GEN_ON (bit 5) of the md_sys1_platform.h
+ * enum, so stock runs srclken_o1_on and bypasses md_cd_topclkgen_on/off:
+ * TOPCKGEN+0 is never written for the MT6789 modem. srclken-o1 0x200000,
+ * md-generation 0x1897.
  *
  * Register access goes through the SoC power owner's MD1 lease (region and
  * offset numbering of MdPowerInterface.h). The secure monitor calls are the
@@ -85,8 +88,6 @@
 #define MTK_MD_DPMAIF_IP_BUSY 0x3000U
 #define MTK_MD_DPMAIF_WAKEUP_STOCK 0x1000U
 /* TOPCKGEN (0x10000000). */
-#define MTK_MD_TOP_CLK_MODE 0x000U
-#define MTK_MD_TOP_MD_CLK_BITS 0x300U
 #define MTK_MD_TOP_CLK_CFG_UPDATE1 0x008U
 #define MTK_MD_TOP_DPMAIF_UPDATE (1U << 24)
 #define MTK_MD_TOP_CLK_CFG_13 0x0E0U
@@ -122,8 +123,8 @@ typedef enum {
   MtkMdStepIsoUp = 8,
   MtkMdStepResetAssert = 9,
   MtkMdStepFlightModeOn = 10,
-  MtkMdStepTopClockOff = 11,
-  MtkMdStepTopClockOn = 12,
+  MtkMdStepTopClockOff = 11, /* MtkMdm <= 0.1.5.15 only: stock bypasses it */
+  MtkMdStepTopClockOn = 12,  /* MtkMdm <= 0.1.5.15 only: stock bypasses it */
   MtkMdStepSpmKey = 13,
   MtkMdStepSrclkenO1 = 14,
   MtkMdStepFlightModeOff = 15,
@@ -173,12 +174,13 @@ typedef struct {
  * BROM check still powers off and returns MtkMdPowerBromFailed. */
 MTK_MD_POWER_STATUS MtkMdPowerStartPlatform(const MTK_MD_POWER_OPS *Ops,
                                             MTK_MD_POWER_TRACE *Trace);
-/* md_cd_power_on for gen 6295: topclkgen on, srclken_o1 on, flight mode
- * off, MD MTCMOS on (scpsys_md_power_on). PMIC rails are not touched: the
+/* md_cd_power_on for gen 6295: srclken_o1 on, flight mode off, MD MTCMOS on
+ * (scpsys_md_power_on). PMIC rails are not touched: the
  * stock md_reg_table names (md_vmodem, ...) do not match the DT supplies
  * (md-vmodem-supply, ...), so stock bypasses them too. */
 MTK_MD_POWER_STATUS MtkMdPowerOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
-/* md_cd_power_off for gen 6295: MD MTCMOS off, flight mode on, topclkgen off. */
+/* md_cd_power_off for gen 6295: MD MTCMOS off, flight mode on. Both skip
+ * topclkgen, as stock does with power-flow-config TOP_CLK_GEN_ON. */
 MTK_MD_POWER_STATUS MtkMdPowerOff(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
 /* md_cd_let_md_go: MD_KERNEL_BOOT_UP. Stock only logs the result for gen
  * 6295; it is kept in the trace. */

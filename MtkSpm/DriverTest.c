@@ -1634,9 +1634,7 @@ static NTSTATUS MdPoll(MD_CLIENT *C,MTK_MD_POWER_REGION Region,ULONG Offset,ULON
 }
 static NTSTATUS MdPowerOn(MD_CLIENT *C) {
     ULONG Value=0;
-    /* md1_topclkgen_on, srclken_o1_on */
-    MD_STEP(MdRead(C,MtkMdPowerTopckgen,0x000,&Value));
-    MD_STEP(MdWrite(C,MtkMdPowerTopckgen,0x000,Value&~0x300u));
+    /* srclken_o1_on; md1_topclkgen_on is bypassed (TOP_CLK_GEN_ON). */
     MD_STEP(MdRead(C,MtkMdPowerSpm,0x000,&Value));
     MD_STEP(MdWrite(C,MtkMdPowerSpm,0x000,0x0b160000|Value|1u));
     MD_STEP(MdWrite(C,MtkMdPowerSpm,0x008,0x00200000));
@@ -1687,9 +1685,7 @@ static NTSTATUS MdPowerOff(MD_CLIENT *C) {
     MD_STEP(MdPoll(C,MtkMdPowerSpm,0x16c,0));
     MD_STEP(MdWrite(C,MtkMdPowerSpm,0x398,0x3));
     Value&=~0x1u;MD_STEP(MdWrite(C,MtkMdPowerSpm,0x300,Value));
-    /* md1_topclkgen_off, srclken_o1 released. */
-    MD_STEP(MdRead(C,MtkMdPowerTopckgen,0x000,&Value));
-    MD_STEP(MdWrite(C,MtkMdPowerTopckgen,0x000,Value|0x300u));
+    /* srclken_o1 released; md1_topclkgen_off is bypassed (TOP_CLK_GEN_ON). */
     MD_STEP(MdWrite(C,MtkMdPowerSpm,0x008,0));
     return STATUS_SUCCESS;
 }
@@ -1721,7 +1717,7 @@ static void MdLease(void) {
         {MtkMdPowerInfra,0xb80,0x8421,0},{MtkMdPowerInfra,0xb90,0x8421,0},
         {MtkMdPowerInfra,0x094,0x04803000,0},{MtkMdPowerInfra,0x0c8,0x24000400,0},
         {MtkMdPowerInfra,0xc00,0x3000,0x3000},
-        {MtkMdPowerTopckgen,0x000,0x300,0x300},{MtkMdPowerTopckgen,0x0e0,0x87000000,0}};
+        {MtkMdPowerTopckgen,0x0e0,0x87000000,0}};
     static const struct {MTK_MD_POWER_REGION Region;ULONG Offset,Value;} Accepted[]={
         {MtkMdPowerInfra,0x2a0,0x80},{MtkMdPowerInfra,0x2a4,0x80},
         {MtkMdPowerInfra,0xb84,0x8401},{MtkMdPowerInfra,0xb88,0x8401},
@@ -1749,6 +1745,7 @@ static void MdLease(void) {
         {MtkMdPowerSpm,0x304,0x1d},{MtkMdPowerSpm,0x2a0,0x80},
         {MtkMdPowerTopckgen,0x0e4,0x80000001},{MtkMdPowerTopckgen,0x0e8,0},{MtkMdPowerTopckgen,0x0e4,1u<<24},
         {MtkMdPowerTopckgen,0x008,1u<<23},{MtkMdPowerTopckgen,0x008,(1u<<24)|1u},{MtkMdPowerTopckgen,0x010,1},
+        {MtkMdPowerTopckgen,0x000,0x300},{MtkMdPowerTopckgen,0x000,0},
         {(MTK_MD_POWER_REGION)3,0x000,0x300},{(MTK_MD_POWER_REGION)3,0x2a0,0x80},
         {(MTK_MD_POWER_REGION)4,0x008,1u<<24},{MtkMdPowerInfra,0x1000,0x80}};
     const ULONG FieldCount=sizeof(Fields)/sizeof(Fields[0]);
@@ -1893,7 +1890,7 @@ static void MdLease(void) {
     CHECK(Regs[1][0x220/4]==0x80046000 && Regs[1][0x228/4]==0x80046000 && Regs[1][0xb80/4]==0x12340000 &&
           Regs[1][0xb90/4]==0x12340000 && Regs[1][0x094/4]==0x80000000 && Regs[1][0x0c8/4]==0x11000000 &&
           Regs[1][0xc00/4]==0x00001005);
-    CHECK(Regs[2][0]==0x00000c00 && Regs[2][0xe0/4]==0x01010101 && Regs[2][0x008/4]==(1u<<24));
+    CHECK(Regs[2][0]==0x00000f00 && Regs[2][0xe0/4]==0x01010101 && Regs[2][0x008/4]==(1u<<24));
     CHECK(MdHifReset(&Client)==STATUS_SUCCESS && MdResetPulses==6 && Regs[1][0x154/4]==(1u<<8));
     MTK_CONN_POWER PowerCore;
     MTK_CONN_POWER_IO Io={&Conn,ClientRead,ClientWrite,ClientWait,ClientBarrier};

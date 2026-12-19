@@ -1010,7 +1010,9 @@ NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *S,USHORT Version,MTK_VCODEC_POWE
 /* The exclusive MD1 (modem) power lease: a masked whitelist like the CONN
    lease, held only around one client power sequence. Acquire and Release do
    no MMIO; the client owns the stock order. Fields: md_sys1_platform.c
-   srclken_o1_on/off and md1_topclkgen_on/off; mtk-scpsys-mt6789.c MD domain
+   srclken_o1_on/off (stock power-flow-config 0x22 sets TOP_CLK_GEN_ON, so
+   md1_topclkgen_on/off never run and TOPCKGEN+0 is not leased);
+   mtk-scpsys-mt6789.c MD domain
    (control 0x300, status bit 0, external buck isolation 0x398 bits 0..1 and
    the two BUS_PROT_IGN steps); clk-mt6789-bus.c CCIF/CCIF1/CCIF4/CCIF5 and
    DPMAIF_MAIN gates named by the stock ccifdriver and dpmaif nodes;
@@ -1018,7 +1020,7 @@ NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *S,USHORT Version,MTK_VCODEC_POWE
 enum {
     MdSrclkenO1,MdControl,MdStatus,MdStatusSecond,MdBuckIso,
     MdProtect,MdProtectAck,MdProtectSecond,MdProtectSecondAck,
-    MdGateFirst,MdGateThird,MdDpmaifControl,MdTopClock,MdDpmaifMux,MdFieldCount
+    MdGateFirst,MdGateThird,MdDpmaifControl,MdDpmaifMux,MdFieldCount
 };
 static const struct {
     MTK_MD_POWER_REGION Region;
@@ -1036,7 +1038,6 @@ static const struct {
     {MtkMdPowerInfra,0x094,0x04803000,0},        /* CG1: CCIF1_AP/MD 12/13, CCIF_AP 23, CCIF_MD 26 */
     {MtkMdPowerInfra,0x0c8,0x24000400,0},        /* CG3: CCIF5_MD 10, DPMAIF_MAIN 26, CCIF4_MD 29 */
     {MtkMdPowerInfra,0xc00,0x00003000,0x00003000}, /* INFRA_DPMAIF_CTRL_REG IP busy/wakeup */
-    {MtkMdPowerTopckgen,0x000,0x00000300,0x00000300},
     {MtkMdPowerTopckgen,0x0e0,0x87000000,0}      /* CLK_CFG_13 dpmaif_main_sel mux and pdn */
 };
 static volatile ULONG *SpmMdRegister(MTK_SPM_PROVIDER *S,MTK_MD_POWER_REGION Region,ULONG Offset) {

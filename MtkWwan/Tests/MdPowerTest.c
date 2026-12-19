@@ -112,6 +112,12 @@ static int Wrote(unsigned Index, uint32_t Region, uint32_t Offset, uint32_t Valu
   return Index < M.Writes && M.Log[Index].Region == Region && M.Log[Index].Offset == Offset &&
          M.Log[Index].Value == Value;
 }
+/* Stock power-flow-config 0x22 has TOP_CLK_GEN_ON: TOPCKGEN+0 is never written. */
+static int TouchedTopClkMode(void) {
+  for (unsigned I = 0; I < M.Writes; I++)
+    if (M.Log[I].Region == MTK_MD_REGION_TOPCKGEN && M.Log[I].Offset == 0) return 1;
+  return 0;
+}
 static int SmcWas(unsigned Index, uint64_t Request, uint64_t Arg) {
   return Index < M.Smcs && M.SmcLog[Index][0] == MTK_MD_SIP_CCCI_CONTROL &&
          M.SmcLog[Index][1] == Request && M.SmcLog[Index][2] == Arg;
@@ -134,8 +140,7 @@ static void StartPlatform(void) {
   CHECK(Wrote(2, MTK_MD_REGION_SPM, MTK_MD_SPM_MD1_PWR_CON, MTK_MD_PWR_RST_B));
   CHECK(Wrote(3, MTK_MD_REGION_SPM, MTK_MD_SPM_EXT_BUCK_ISO, MTK_MD_EXT_BUCK_ISO_BITS));
   CHECK(Wrote(4, MTK_MD_REGION_SPM, MTK_MD_SPM_MD1_PWR_CON, 0));
-  CHECK(Wrote(5, MTK_MD_REGION_TOPCKGEN, MTK_MD_TOP_CLK_MODE, MTK_MD_TOP_MD_CLK_BITS));
-  CHECK(M.Writes == 6 && !T.FailedStep);
+  CHECK(M.Writes == 5 && !T.FailedStep && !TouchedTopClkMode());
   CHECK(!*R(MTK_MD_REGION_SPM, MTK_MD_SPM_PWR_STATUS));
 
   Reset(); memset(&T, 0, sizeof(T)); M.BromPending = 1000;
@@ -157,16 +162,15 @@ static void PowerOn(void) {
   M.Writes = 0; M.Smcs = 0;
   *R(MTK_MD_REGION_SPM, MTK_MD_SPM_POWER_ON_VAL1) = 0x5;
   CHECK(MtkMdPowerOn(&Ops, &T) == MtkMdPowerOk && !T.FailedStep);
-  CHECK(Wrote(0, MTK_MD_REGION_TOPCKGEN, MTK_MD_TOP_CLK_MODE, 0));
-  CHECK(Wrote(1, MTK_MD_REGION_SPM, MTK_MD_SPM_POWERON_CONFIG_EN, 0x0B160001));
-  CHECK(Wrote(2, MTK_MD_REGION_SPM, MTK_MD_SPM_POWER_ON_VAL1, MTK_MD_SPM_SRCLKEN_O1));
+  CHECK(Wrote(0, MTK_MD_REGION_SPM, MTK_MD_SPM_POWERON_CONFIG_EN, 0x0B160001));
+  CHECK(Wrote(1, MTK_MD_REGION_SPM, MTK_MD_SPM_POWER_ON_VAL1, MTK_MD_SPM_SRCLKEN_O1));
   CHECK(SmcWas(0, MTK_MD_SMC_FLIGHT_MODE_SET, 0) && M.Smcs == 1);
-  CHECK(Wrote(3, MTK_MD_REGION_SPM, MTK_MD_SPM_EXT_BUCK_ISO, 0));
-  CHECK(Wrote(4, MTK_MD_REGION_SPM, MTK_MD_SPM_MD1_PWR_CON, MTK_MD_PWR_RST_B));
-  CHECK(Wrote(5, MTK_MD_REGION_SPM, MTK_MD_SPM_MD1_PWR_CON, MTK_MD_PWR_RST_B | MTK_MD_PWR_ON));
-  CHECK(Wrote(6, MTK_MD_REGION_INFRA, MTK_MD_INFRA_PROT1_CLR, MTK_MD_INFRA_PROT1_MASK));
-  CHECK(Wrote(7, MTK_MD_REGION_INFRA, MTK_MD_INFRA_PROT0_CLR, MTK_MD_INFRA_PROT0_MASK));
-  CHECK(M.Writes == 8);
+  CHECK(Wrote(2, MTK_MD_REGION_SPM, MTK_MD_SPM_EXT_BUCK_ISO, 0));
+  CHECK(Wrote(3, MTK_MD_REGION_SPM, MTK_MD_SPM_MD1_PWR_CON, MTK_MD_PWR_RST_B));
+  CHECK(Wrote(4, MTK_MD_REGION_SPM, MTK_MD_SPM_MD1_PWR_CON, MTK_MD_PWR_RST_B | MTK_MD_PWR_ON));
+  CHECK(Wrote(5, MTK_MD_REGION_INFRA, MTK_MD_INFRA_PROT1_CLR, MTK_MD_INFRA_PROT1_MASK));
+  CHECK(Wrote(6, MTK_MD_REGION_INFRA, MTK_MD_INFRA_PROT0_CLR, MTK_MD_INFRA_PROT0_MASK));
+  CHECK(M.Writes == 7 && !TouchedTopClkMode());
   CHECK(*R(MTK_MD_REGION_SPM, MTK_MD_SPM_PWR_STATUS) == 1);
   CHECK(!*R(MTK_MD_REGION_INFRA, MTK_MD_INFRA_PROT0_STA) && !*R(MTK_MD_REGION_INFRA, MTK_MD_INFRA_PROT1_STA));
 
@@ -187,7 +191,7 @@ static void PowerOn(void) {
 
   /* Lease refusal. */
   Reset(); memset(&T, 0, sizeof(T)); M.FailRead = 1;
-  CHECK(MtkMdPowerOn(&Ops, &T) == MtkMdPowerIoError && T.FailedStep == MtkMdStepTopClockOn && !M.Writes);
+  CHECK(MtkMdPowerOn(&Ops, &T) == MtkMdPowerIoError && T.FailedStep == MtkMdStepSpmKey && !M.Writes);
 }
 
 static void PowerOffFailures(void) {
@@ -195,11 +199,11 @@ static void PowerOffFailures(void) {
   Reset(); memset(&T, 0, sizeof(T)); M.StuckProt1 = 1;
   CHECK(MtkMdPowerOff(&Ops, &T) == MtkMdPowerTimeout && T.FailedStep == MtkMdStepProtectSet1);
   /* scpsys_bus_protect_enable unwinds the first step; the MTCMOS stays on,
-   * but flight mode and topclkgen still follow as in md_cd_power_off. */
+   * but flight mode still follows as in md_cd_power_off (topclkgen is bypassed). */
   CHECK(!*R(MTK_MD_REGION_INFRA, MTK_MD_INFRA_PROT0_STA));
   CHECK(*R(MTK_MD_REGION_SPM, MTK_MD_SPM_MD1_PWR_CON) == (MTK_MD_PWR_RST_B | MTK_MD_PWR_ON));
   CHECK(SmcWas(0, MTK_MD_SMC_FLIGHT_MODE_SET, 1));
-  CHECK(*R(MTK_MD_REGION_TOPCKGEN, MTK_MD_TOP_CLK_MODE) == MTK_MD_TOP_MD_CLK_BITS);
+  CHECK(!TouchedTopClkMode());
   Reset(); memset(&T, 0, sizeof(T)); M.FailSmc = 1;
   CHECK(MtkMdPowerOff(&Ops, &T) == MtkMdPowerIoError && T.FailedStep == MtkMdStepFlightModeOn);
 }
