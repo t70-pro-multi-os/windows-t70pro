@@ -147,7 +147,9 @@ def stage_packages(drivers_in: Path, stage_drivers: Path, names: list[str]):
         lines.append(f'if not exist "{cat}" (echo FAIL missing {cat} >> "%LOG%" & exit /b 1)')
         lines.append(f'{sign_pfx} "{cat}" >> "%LOG%" 2>&1')
         lines.append(f'if errorlevel 1 (echo FAIL sign {cat} rc=!errorlevel! >> "%LOG%" & exit /b 1)')
-        for f in [inf] + binaries:
+        # Every catalog member, data files (.bin, .json) included: a file the
+        # catalog misses fails here, not at PnP install on the tablet.
+        for f in files:
             lines.append(f'"%TOOLS%\\signtool.exe" verify /pa /c "{cat}" "{f}" >> "%LOG%" 2>&1')
             lines.append(f'if errorlevel 1 (echo FAIL verify {f} with {cat} rc=!errorlevel! >> "%LOG%" & exit /b 1)')
         for b in binaries:
