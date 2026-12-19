@@ -24,6 +24,8 @@ sd_note_names = {
     0x53510002: 'SDC_STS after command engine refusal',
 }
 sd_busy_reasons = ('bus operation', 'active request', 'command engine', 'command reset needed')
+sd_recovery_steps = {1: 'started', 2: 'sent again', 3: 'ended without a good transfer',
+                     4: 'MSDC1 did not come out of reset (Faulted)', 5: 'DMA STOP did not finish after reset'}
 
 
 def find_adapter(b):
@@ -66,6 +68,16 @@ def slot(b, last):
             code = f'Request busy: {cause}'
         if status == 0x53510003:
             code = f'Waiting for MSDC command bus: CMD{value}'
+        # MtkSd 0.2.15.5 notes carry their code in value, the status beside it.
+        if value & 0xFFFF0000 == 0x53520000:
+            step = sd_recovery_steps.get(value & 0xF, f'step {value & 0xF}')
+            code = (f'Block recovery CMD{(value >> 8) & 0xFF} resent {(value >> 4) & 0xF}x: {step}'
+                    f' (error {status:#010x})')
+        elif value & 0xFFFFFF00 == 0x53438000:
+            sdcd = 'no answer' if status == 0xFFFFFFFF else status
+            code = f'Card detect glitch ignored after {value & 0xFF} SDCD reads (last {sdcd})'
+        elif value == 0x53490001:
+            code = f'Interrupt claimed with MSDC_INTEN unreadable ({status} so far)'
         out.append(f'    #{i:3d} {ms:>9} ms line {line:5d} present {present} status {status:#010x}'
                    f' value {value:#010x} [{f}] {code[:80]}')
     return out, count
