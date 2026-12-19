@@ -175,6 +175,9 @@ C_ASSERT((SD_DUMP_PIO_BYTES & 3U) == 0);
  * (1, or 0xffffffff for no answer), NN the SDCD reads taken. NN 0: an
  * absent notification (0x80) whose first read already found the card. */
 #define SD_NOTE_CARD_GLITCH 0x53438000U
+/* The interrupt callback claimed the MSDC1 line while MSDC_INTEN read all
+ * ones: value SD_NOTE_INTERRUPT_UNREAD, status the claims so far. */
+#define SD_NOTE_INTERRUPT_UNREAD 0x53490001U
 #define SD_BUSY_BUS_OPERATION 0x1U
 #define SD_BUSY_ACTIVE_REQUEST 0x2U
 #define SD_BUSY_COMMAND_ENGINE 0x4U
@@ -249,6 +252,8 @@ typedef struct {
     KDPC Dpc;
     volatile LONG Interrupts;
     volatile LONG PollWakes;
+    volatile LONG UnreadInterrupts; /* claimed with MSDC_INTEN unreadable (ISR) */
+    ULONG UnreadNoted;              /* UnreadInterrupts last noted, under Lock */
     PSDPORT_REQUEST ActiveRequest;
     BOOLEAN WaitingForBus;
     ULONGLONG Deadline;
@@ -2008,6 +2013,8 @@ ServiceRequest(KDPC *Dpc, void *Context, void *Argument1, void *Argument2)
     PSDPORT_REQUEST Completion;
     SD_PASS_NOTES Notes;
     NTSTATUS Status;
+    ULONG Unread;
+    BOOLEAN NoteUnread;
 
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Argument1);
@@ -2015,8 +2022,15 @@ ServiceRequest(KDPC *Dpc, void *Context, void *Argument1, void *Argument2)
     KeAcquireSpinLockAtDpcLevel(&Slot->Lock);
     Completion = ServiceSlot(Slot, &Status);
     Notes = TakePassNotes(Slot);
+    // The ISR only counts claims it could not read MSDC1 for; note them here.
+    Unread = (ULONG)Slot->UnreadInterrupts;
+    NoteUnread = Unread != Slot->UnreadNoted;
+    Slot->UnreadNoted = Unread;
     KeReleaseSpinLockFromDpcLevel(&Slot->Lock);
     WritePassNotes(Slot, &Notes);
+    if (NoteUnread) {
+        SdNote(Slot, Unread, SD_NOTE_INTERRUPT_UNREAD);
+    }
     if (Completion != NULL) {
         RecordCompletion(Slot, Completion, Status);
         CompleteRequest(Completion, Status);
@@ -2974,6 +2988,42 @@ DumpInitialize(MTK_SD_SLOT *Slot, PHYSICAL_ADDRESS PhysicalBase, PVOID VirtualBa
     return STATUS_SUCCESS;
 }
 
+/*
+ * Initialize, PASSIVE_LEVEL, Control held. Firmware can leave MSDC1 sources
+ * enabled and pending in MSDC_INTEN/MSDC_INT, and the line is level
+ * triggered. The ISR reads MSDC1 only while SCOP(0) holds its bus clock
+ * open, and returns FALSE only when MSDC_INTEN is zero, so open the clock
+ * now and mask and clear what firmware left, as msdc_init_hw does before
+ * requesting the IRQ. Noted as step 0x1c (MSDC_INTEN) and 0x1d (MSDC_INT)
+ * when anything was left; 0x10 when SCOP(0) failed.
+ */
+static void
+QuiesceFirmwareInterrupts(MTK_SD_SLOT *Slot)
+{
+    ULONG Result = ClockOperation(Slot, 0);
+    ULONG Enabled, Pending;
+
+    if (Result != 1) {
+        SdNote(Slot, 0x10, Result);
+        return;
+    }
+    Slot->HostClockOpen = TRUE;
+    Enabled = ReadRegister(Slot, MSDC_INTEN);
+    if (Enabled == MAXULONG) {
+        SdNote(Slot, 0x1c, Enabled);
+        return;
+    }
+    WriteRegister(Slot, MSDC_INTEN, 0);
+    Pending = ReadRegister(Slot, MSDC_INT);
+    if (Pending != 0 && Pending != MAXULONG) {
+        WriteRegister(Slot, MSDC_INT, Pending);
+    }
+    if (Enabled != 0 || Pending != 0) {
+        SdNote(Slot, 0x1c, Enabled);
+        SdNote(Slot, 0x1d, Pending);
+    }
+}
+
 static NTSTATUS
 SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID VirtualBase,
                ULONG Length, BOOLEAN CrashdumpMode)
@@ -3035,6 +3085,7 @@ SlotInitialize(PVOID PrivateExtension, PHYSICAL_ADDRESS PhysicalBase, PVOID Virt
         return (NTSTATUS)T70_TRACE_RESULT(SdInitResult(Step, 0, Status));
     }
     KeWaitForSingleObject(&Slot->Control, Executive, KernelMode, FALSE, NULL);
+    QuiesceFirmwareInterrupts(Slot);
     OpenCardDetect(Slot, Fdo);
     SdMark(L"MtkSlotInit", 0x81U);
     Slot->CardPresent = AcpiResult(Slot, "SDCD", false, 0, 1);
@@ -3137,14 +3188,33 @@ SlotInterrupt(PVOID PrivateExtension, PULONG Events, PULONG Errors,
      * the next phase. A source this driver never arms can only be one
      * firmware left enabled: clear it as stock msdc_irq does, or the level
      * line storms. Touch MSDC1 only while SCOP(0) holds its bus clock open,
-     * and never call ACPI/GPIO from here.
+     * and never call ACPI/GPIO from here. The line can only be MSDC1's while
+     * a source is enabled: Initialize masks what firmware left before the
+     * port connects the interrupt (QuiesceFirmwareInterrupts), and the clock
+     * closes only after Quiesce has masked them. Whatever the slot's state
+     * (not ready, busy, suspended, removing), an enabled source is masked
+     * and the interrupt claimed; FALSE means MSDC_INTEN reads zero.
      */
     if (!Slot->HostClockOpen) {
         return FALSE;
     }
     Enabled = ReadRegister(Slot, MSDC_INTEN);
-    if (Enabled == 0 || Enabled == MAXULONG) {
+    if (Enabled == 0) {
         return FALSE;
+    }
+    if (Enabled == MAXULONG) {
+        /* MSDC1 does not answer reads, so nothing shows the line idle: mask
+         * every source anyway and claim it. After a read that failed once
+         * the mask ends the level; a dead MSDC1 ignores it. The slot DPC
+         * notes the claim (SD_NOTE_INTERRUPT_UNREAD) and re-arms the phase
+         * in progress, or fails it if MSDC1 stays unreadable. */
+        WriteRegister(Slot, MSDC_INTEN, 0);
+        (void)ReadRegister(Slot, MSDC_INTEN);
+        InterlockedIncrement(&Slot->UnreadInterrupts);
+        if (!Slot->Removing) {
+            KeInsertQueueDpc(&Slot->Dpc, NULL, NULL);
+        }
+        return TRUE;
     }
     Pending = ReadRegister(Slot, MSDC_INT);
     WriteRegister(Slot, MSDC_INTEN, 0);

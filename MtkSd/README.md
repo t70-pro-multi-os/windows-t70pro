@@ -200,7 +200,9 @@ reset must identify the card before the miniport accepts further I/O.
 swapped inside the debounce window is not seen as removed; the new card
 does not answer the old address, so I/O to it fails and recovery gives up.
 
-The miniport interrupt callback handles MSDC1 (GSIV 167). The slot arms
+The miniport interrupt callback handles MSDC1 (GSIV 167). Initialize opens
+the bus clock (`SCOP(0)`) and masks and clears any source firmware left
+enabled before the port connects the level-triggered line. The slot arms
 `MSDC_INTEN` only with the status bits the current phase consumes (Linux
 `mtk-sd` command and data masks): CMDRDY, CMDTMO and RSPCRCERR while it waits
 for a response; XFER_COMPL, DATTMO, DATCRCERR and the DMA checksum and protect
@@ -214,6 +216,12 @@ interrupt (R1b and write busy on DAT0, DMA stop) poll every millisecond on a
 high-resolution timer; an interrupt-driven phase keeps a 10 ms poll in case an
 interrupt is lost. `MtkSdIo` version 2 counts the interrupts and poll expiries.
 The callback touches MSDC1 only while `SCOP(0)` holds the bus clock open.
+Whatever the slot's state (not ready, busy, suspended, removing) an enabled
+source is masked and the interrupt claimed; the callback declines only while
+`MSDC_INTEN` reads zero, or before the bus clock is open. When `MSDC_INTEN`
+reads all ones the callback still writes it to zero and claims the
+interrupt: after a read that failed once the mask ends the level, and a dead
+MSDC1 ignores it. The slot DPC notes the claims so far (value `0x53490001`).
 
 A failed block transfer is recovered as mainline `mmc_blk_mq_rw_recovery`
 does. After a command CRC or timeout, a data CRC or timeout, or an unreadable
@@ -275,8 +283,9 @@ write-protect and transfer errors, card replacement before DMA, cancellation,
 and SDPORT save and restore with retained and lost controller state. They
 also cover recovery of read, write and command CRC errors, recovery that
 runs out of re-sends or gets no CMD13 answer, recovery ended by a host reset
-or a removal, card-detect glitches that do not remove the card, and a
-scatter/gather read held until its DMA stops.
+or a removal, card-detect glitches that do not remove the card, a
+scatter/gather read held until its DMA stops, and the interrupt callback in
+every slot state.
 With a DMA engine that cannot be stopped, the driver reports the timeout
 and retains its buffer until the hardware becomes idle. On removal in
 this state it retains the allocation to avoid writes into released memory.

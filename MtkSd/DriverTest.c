@@ -125,6 +125,8 @@ static KIRQL Irql;
 static BOOLEAN Card, UnknownCardState, PendingIo, BadOutput, StopStuck, BadAddress, ShortMap;
 static BOOLEAN Hclk, Source, Timer, Queued, Locked, ControlHeld;
 static BOOLEAN MmioUnavailable, DropPatchWrite, SaveDuringReset;
+/* MSDC1 reads return all ones while its writes still land (a lost read). */
+static BOOLEAN MmioReadsLost;
 static BOOLEAN DropBusWidthWrite;
 static ULONG RailDrains;
 static ULONG MethodFault, RailCalls, References, Allocations, Frees, AdapterPuts, Commands, Starts, Stops, Completions;
@@ -709,7 +711,7 @@ ULONG
 SdPortReadRegisterUlong(PVOID Base, ULONG Offset)
 {
     CHECK(Base == Registers && (Offset & 3U) == 0 && Offset < MSDC1_REGISTER_BYTES && Hclk);
-    if (MmioUnavailable) {
+    if (MmioUnavailable || MmioReadsLost) {
         return MAXULONG;
     }
     ++MmioReads;
@@ -990,8 +992,15 @@ CheckResources(void)
     CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_DEVICE_CONFIGURATION_ERROR);
     CHECK(Frees == 1 && AdapterPuts == 2 && References == 0);
     BadAddress = FALSE;
+    /* Firmware left an MSDC1 source enabled and pending on the level line:
+     * Initialize opens the bus clock (SCOP(0)) and masks and clears it
+     * before the port connects the interrupt. */
+    Registers[MSDC_INTEN / 4] = 0x5U;
+    Registers[MSDC_INT / 4] = 0x7U;
     CHECK(Initialize(MSDC1_BASE, MSDC1_REGISTER_BYTES, FALSE) == STATUS_SUCCESS);
-    CHECK(Slot->CardPresent && References == 1 && Waits == 1 && RailCalls == 0);
+    CHECK(Slot->CardPresent && References == 1 && Waits == 2 && RailCalls == 0);
+    CHECK(Slot->HostClockOpen && Hclk && Writes[0] == 1 && !Slot->HostReady);
+    CHECK(Registers[MSDC_INTEN / 4] == 0 && Registers[MSDC_INT / 4] == 0);
     CHECK(LastSdInitStage == SdInitCardDetect && LastSdInitDetail == 1 &&
           LastSdInitStatus == (ULONG)STATUS_SUCCESS);
     CHECK(!Api.GetWriteProtectState(Slot));
@@ -1034,12 +1043,13 @@ CardDetectInterrupt(void)
     /*
      * sdport.sys connects the ACPI GpioInt for GPIO7 to its own ISR, which only
      * queues SDPORT's card-detect work. The miniport callback runs only for the
-     * MSDC1 line; before SCOP(0) opens HCLK it must decline without MMIO.
+     * MSDC1 line; with no MSDC1 source enabled (Initialize masked what firmware
+     * left) it declines after reading MSDC_INTEN, and writes nothing.
      */
     Irql = (KIRQL)4; // Model the host DIRQL callback.
     CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
     CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning);
-    CHECK(MmioReads == Reads && MmioWrites == WritesBefore && Completions == Before);
+    CHECK(MmioReads == Reads + 1 && MmioWrites == WritesBefore && Completions == Before);
 
     /* SDPORT's card-detect work item then calls the passive card-state method.
      * A card that reads absent through the debounce window (three SDCD reads,
@@ -1061,14 +1071,14 @@ CardDetectInterrupt(void)
     WaitsAfterDetect = Waits;
     Before = Completions;
 
-    /* Removal also declines the controller callback without touching MSDC1. */
+    /* Removal also declines the controller callback, writing nothing to MSDC1. */
     Events = Errors = 0xdeadbeefU;
     Changed = Sdio = Tuning = TRUE;
     Slot->Removing = TRUE;
     CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
     CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning);
     Slot->Removing = FALSE;
-    CHECK(MmioReads == ReadsAfterDetect && MmioWrites == WritesAfterDetect &&
+    CHECK(MmioReads == ReadsAfterDetect + 1 && MmioWrites == WritesAfterDetect &&
           Waits == WaitsAfterDetect && Completions == Before);
 }
 
@@ -2371,6 +2381,55 @@ SgDrainOrdering(void)
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->ResumeFailed);
 }
 
+/* The MSDC1 line is level triggered and exclusive. Whatever the slot's
+ * state, an enabled source is masked and the interrupt claimed; a source
+ * the driver never arms is cleared, one an engine consumes is left for it.
+ * The ISR declines only while MSDC_INTEN is zero. */
+static void
+InterruptNotReady(void)
+{
+    ULONG Events, Errors, WritesBefore;
+    BOOLEAN Changed, Sdio, Tuning;
+    BOOLEAN *const States[] = {&Slot->HostReady, &Slot->Busy, &Slot->Suspended, &Slot->ResumeFailed};
+
+    for (ULONG Case = 0; Case < RTL_NUMBER_OF(States); ++Case) {
+        const BOOLEAN Saved = *States[Case];
+        *States[Case] = Case == 0 ? FALSE : TRUE;
+        Registers[MSDC_INTEN / 4] = MTK_SD_COMMAND_IRQ_MASK | 0x5U;
+        Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY | 0x4U;
+        Irql = (KIRQL)4;
+        CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
+        CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning);
+        CHECK(Registers[MSDC_INTEN / 4] == 0 && Registers[MSDC_INT / 4] == MTK_SD_COMMAND_IRQ_READY);
+        /* Masked, the line is idle: a second delivery is declined. */
+        WritesBefore = MmioWrites;
+        CHECK(!Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning) && MmioWrites == WritesBefore);
+        Irql = PASSIVE_LEVEL;
+        Tick(0);
+        CHECK(Registers[MSDC_INTEN / 4] == 0 && Slot->ActiveRequest == NULL);
+        *States[Case] = Saved;
+        Registers[MSDC_INT / 4] = 0;
+    }
+    /* MSDC1 status that reads all ones shows nothing idle: every source is
+     * masked anyway, the interrupt claimed and counted, and the slot DPC
+     * notes the claims once. */
+    const LONG UnreadBefore = Slot->UnreadInterrupts;
+    Registers[MSDC_INTEN / 4] = MTK_SD_COMMAND_IRQ_MASK;
+    Irql = (KIRQL)4;
+    MmioReadsLost = TRUE;
+    WritesBefore = MmioWrites;
+    CHECK(Api.Interrupt(Slot, &Events, &Errors, &Changed, &Sdio, &Tuning));
+    CHECK(Events == 0 && Errors == 0 && !Changed && !Sdio && !Tuning);
+    MmioReadsLost = FALSE;
+    CHECK(Registers[MSDC_INTEN / 4] == 0 && MmioWrites == WritesBefore + 1 &&
+          Slot->UnreadInterrupts == UnreadBefore + 1 && Queued);
+    Irql = PASSIVE_LEVEL;
+    Tick(0);
+    CHECK(LastNote()->Status == (ULONG)(UnreadBefore + 1) && LastNote()->Value == SD_NOTE_INTERRUPT_UNREAD);
+    CHECK(Slot->UnreadNoted == (ULONG)(UnreadBefore + 1) && Registers[MSDC_INTEN / 4] == 0 &&
+          Slot->ActiveRequest == NULL && !Queued);
+}
+
 static void
 Transition(PSDPORT_SAVE_CONTEXT Callback)
 {
@@ -3150,6 +3209,7 @@ TestMain(void)
     RecoveryRetry();
     RecoveryExhausted();
     SgDrainOrdering();
+    InterruptNotReady();
     PowerTransitions();
     ResetAfterCardRemoval();
     TimeoutAndRemoval();
