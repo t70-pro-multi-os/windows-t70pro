@@ -82,7 +82,7 @@ typedef struct {
     // guard marker could be durable: CONN registers wait for the hive.
     BOOLEAN HiveWait;
     ULONG ReadyRadioMask;
-    BOOLEAN PublishOnly, EverStarted, PrmAcquireRecorded, AcpiReadyConfirmed;
+    BOOLEAN PublishOnly, PrmAcquireRecorded, AcpiReadyConfirmed;
     WDFINTERRUPT ScoInterrupt;
     volatile LONG ScoInterruptReady;
     // Queue, token and the physical gate are protected by ScoInterrupt's lock.
@@ -1780,7 +1780,7 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     }
     Driver->Owner = Device;
     Context->OwnsHardware = TRUE;
-    Context->Ready = Context->EverStarted = FALSE;
+    Context->Ready = FALSE;
     Context->ProviderLost = Context->Closing = Context->SurpriseRemoved = FALSE;
     Context->ScoInterrupt = NULL;
     Context->ScoInterruptReady = 0;
@@ -1964,10 +1964,12 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
                                (ULONG)Hardware->StartPmicStatus,
                                (ULONG)Hardware->StartPmicUnlockStatus,
                                (ULONG)Hardware->StartPmicLockRawStatus};
-                // Only a first-start timing refusal with a proven clean
-                // unwind can re-enter the startup state machine. In
-                // particular, never retry an unlock failure or a retained lease.
-                *RetryAcquire = !Context->EverStarted && Hardware->StartPmicUnwound &&
+                // Only a timing refusal with a proven clean unwind can
+                // re-enter the startup state machine, on the first start or
+                // any later one, under the same PRM poll budget (each
+                // deferral resets it). In particular, never retry an unlock
+                // failure or a retained lease.
+                *RetryAcquire = Hardware->StartPmicUnwound &&
                     (ConnPrmMayWait(Hardware->StartPmicStatus) || Hardware->StartPmicBusyNotRun) &&
                     Status == Hardware->StartPmicStatus &&
                     Hardware->StartPmicUnlockStatus == STATUS_SUCCESS &&
@@ -2012,7 +2014,6 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
             ConnSetScoInterruptReady(Context, Context->Ready);
             ConnSetWakeInterruptReady(Context, Context->Ready);
             if (Context->Ready) {
-                Context->EverStarted = TRUE;
                 Context->BtifSession = 0;
                 Context->WlanUnsafe = FALSE;
             }

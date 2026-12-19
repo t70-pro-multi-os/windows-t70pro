@@ -2818,6 +2818,38 @@ int main(void)
     ConnPrmReadyTimer(DeviceState[0].PrmTimer);
     assert(Starts == BeforePrmStart + 6 && ReadyLink && DeviceState[0].Ready);
     assert(Exit() == STATUS_SUCCESS);
+
+    /* A later start of the same hardware (D0 again after a successful
+       start) gets the same retry, under a fresh copy of the same budget. */
+    BeforePrmStart = Starts;
+    StartLast = MtkConnStagePinLease;
+    StartStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    TestPmicAcquireFailure = TRUE;
+    assert(Enter() == STATUS_SUCCESS && Starts == BeforePrmStart + 1 && ReadyTimerArmed &&
+           !ReadyLink && !DriverState.Hardware.Emi && !DeviceState[0].PrmPolls &&
+           !DeviceState[0].AcquireRetries);
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(ReadyTimerArmed && DeviceState[0].PrmPolls == 1U && Starts == BeforePrmStart + 2);
+    TestPmicAcquireFailure = FALSE;
+    StartStatus = STATUS_SUCCESS;
+    StartLast = MtkConnStageCheck;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(Starts == BeforePrmStart + 3 && ReadyLink && DeviceState[0].Ready);
+    assert(Exit() == STATUS_SUCCESS);
+    StartLast = MtkConnStagePinLease;
+    StartStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    TestPmicAcquireFailure = TRUE;
+    assert(Enter() == STATUS_SUCCESS && ReadyTimerArmed && !DeviceState[0].PrmPolls);
+    DeviceState[0].PrmPolls = CONN_PRM_RETRY_POLLS - 1;
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(!ReadyTimerArmed && !DeviceState[0].PrmPending && !ReadyLink && !DeviceState[0].Ready &&
+           Starts == BeforePrmStart + 5);
+    TestPmicAcquireFailure = FALSE;
+    StartStatus = STATUS_SUCCESS;
+    StartLast = MtkConnStageCheck;
+    assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);
 
     assert(Prepare() == STATUS_SUCCESS);
