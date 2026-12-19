@@ -208,6 +208,32 @@ high-resolution timer; an interrupt-driven phase keeps a 10 ms poll in case an
 interrupt is lost. `MtkSdIo` version 2 counts the interrupts and poll expiries.
 The callback touches MSDC1 only while `SCOP(0)` holds the bus clock open.
 
+A failed block transfer is recovered as mainline `mmc_blk_mq_rw_recovery`
+does. After a command CRC or timeout, a data CRC or timeout, or an unreadable
+status on CMD17, CMD18, CMD24 or CMD25 (single block, or multi-block with
+auto CMD12), the slot DPC stops the DMA engine, resets MSDC1 and its FIFO
+(`msdc_reset_hw`), and asks the card where it is with CMD13. A card still in
+DATA or RCV is stopped with CMD12; CMD13 is asked again until the card is in
+TRAN and ready for data. Two CMD13 failures in a row get one CMD12 without an
+answer (`mmc_blk_fix_state`), four end recovery. The block command is then
+sent again with the same arguments, at most twice (`MMC_DATA_RETRIES`); a
+write is sent again over the payload already in place. A transfer that hits
+the slot's own 5 s deadline only has the card put back in TRAN, so SDPORT's
+request timer is not outrun. The request fails with its first error when
+recovery ends without a good transfer. Recovery runs in the slot DPC under
+the slot lock, MMIO only; a host reset or power-off from SDPORT ends it. It
+needs the card's address, which the slot follows from CMD3 and CMD7; it does
+not run in dump mode or for the FIFO path. MtkSlot notes it with value
+`0x5352CCTS` (CC the block command, T the re-sends so far, S the step).
+
+Any other command or data error resets MSDC1 the same way before the request
+completes (`msdc_cmd_done`, `msdc_request_done`), and a command that finds
+data left in the FIFO resets it first (`msdc_start_command`). No error
+latches the slot any more: `Faulted` is set only when MSDC1 does not come out
+of reset, by a failed bus operation, or when dumpsdport gives up on a
+request, and a host reset or card power-on clears it. A transfer whose
+DMA STOP does not finish fails and MSDC1 is reset.
+
 An otherwise valid request that encounters `CMDBUSY`, or `SDCBUSY` for a
 data or R1b command, keeps its pending SDPORT request while the DPC polls
 the bus. The ready deadline is 20 ms. The response deadline starts when
@@ -237,7 +263,10 @@ Run `python3 Windows/build.py --sd --test` for the ARM64 callback tests.
 They cover ACPI input and reply validation, power/clock order, commands,
 64 KiB reads and writes, write direction and payload, DAT0 and CMD12 ordering,
 write-protect and transfer errors, card replacement before DMA, cancellation,
-and SDPORT save and restore with retained and lost controller state.
+and SDPORT save and restore with retained and lost controller state. They
+also cover recovery of read, write and command CRC errors, recovery that
+runs out of re-sends or gets no CMD13 answer, and recovery ended by a host
+reset or a removal.
 With a DMA engine that cannot be stopped, the driver reports the timeout
 and retains its buffer until the hardware becomes idle. On removal in
 this state it retains the allocation to avoid writes into released memory.
