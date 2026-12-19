@@ -25,7 +25,7 @@ KMDF_LIB = WDK / "Lib/wdf/kmdf/ARM64/1.33"
 # Windows 11 24H2 (26100) ships KMDF 1.33, NetAdapterCx 2.5 and WiFiCx 1.2.
 NETCX = "2.5"
 WIFICX = "1.2"
-DEFAULT_FIRMWARE = Path("/home/builder/src/wt/woa-int/analysis/stock-binaries/vendor_a_firmware")
+DEFAULT_FIRMWARE = ROOT.parent / "analysis/stock-binaries/vendor_a_firmware"
 FIRMWARE = ("WIFI_RAM_CODE_soc2_2_1d_1.bin", "WIFI_RAM_CODE_soc2_2_1e_1.bin")
 FRONT = ["Driver.c", "Datapath.c", "Front.c", "Station.c", "WdiTlv.c", "WdiAlloc.cpp", "DataFrame.c", "Diag.c"]
 STUB_CORE = PORT / "Tests/Frontend/StubCore.c"
