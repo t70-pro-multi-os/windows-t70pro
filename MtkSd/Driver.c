@@ -27,6 +27,13 @@
 #define MSDC_AUTO_STOP_CRC (1U << 5)
 #define MSDC_AUTO_STOP_MASK (MSDC_AUTO_STOP_OK | MSDC_AUTO_STOP_TIMEOUT | MSDC_AUTO_STOP_CRC)
 #define SD_R1_ERRORS 0xfff9e008U
+/* Data-path R1 checks, as mainline block.c: CMD_ERRORS for the read/write
+ * command and CMD_ERRORS_EXCL_OOR for the open-ended stop (OUT_OF_RANGE is
+ * expected there after the last block). COM_CRC_ERROR and ILLEGAL_COMMAND
+ * describe the previous command, and CARD_IS_LOCKED, ECC_DISABLED,
+ * ERASE_RESET and AKE_SEQ_ERROR are status: none fails a transfer. */
+#define SD_R1_CMD_ERRORS_EXCL_OOR 0x64380000U
+#define SD_R1_CMD_ERRORS (SD_R1_CMD_ERRORS_EXCL_OOR | 0x80000000U)
 #define SD_R1_WP_VIOLATION (1U << 26)
 #define SD_R1_WP_ERASE_SKIP (1U << 15)
 #define SD_BUFFER_OFFSET 0x5000U
@@ -908,7 +915,7 @@ ServiceData(MTK_SD_SLOT *Slot, MTK_SD_DMA_STOP Stop)
             } else if ((Events & MSDC_AUTO_STOP_CRC) != 0) {
                 Slot->DataStatus = STATUS_CRC_ERROR;
             } else if ((Events & MSDC_AUTO_STOP_OK) != 0) {
-                if ((ReadRegister(Slot, SDC_ACMD_RESP) & SD_R1_ERRORS) != 0) {
+                if ((ReadRegister(Slot, SDC_ACMD_RESP) & SD_R1_CMD_ERRORS_EXCL_OOR) != 0) {
                     Slot->DataStatus = STATUS_DEVICE_DATA_ERROR;
                 } else {
                     Slot->AutoStopDone = TRUE;
@@ -1371,7 +1378,7 @@ ServiceSlot(MTK_SD_SLOT *Slot, NTSTATUS *Result)
             Status = CommandStatus(Result);
             if (Status == STATUS_SUCCESS && Slot->DataBytes != 0) {
                 ULONG Response = Slot->Command.ResponseWords[0];
-                if ((Response & SD_R1_ERRORS) != 0) {
+                if ((Response & SD_R1_CMD_ERRORS) != 0) {
                     Status = Slot->DataDirection == SdTransferDirectionWrite &&
                              (Response & SD_R1_WP_VIOLATION) != 0 ?
                              STATUS_MEDIA_WRITE_PROTECTED : STATUS_DEVICE_DATA_ERROR;

@@ -1705,11 +1705,26 @@ ReadErrors(void)
     BeginRead(512, 2, TRUE);
     Before = Completions;
     Registers[MSDC_INT / 4] = MSDC_AUTO_STOP_OK | MTK_SD_DMA_IRQ_COMPLETE;
-    Registers[SDC_ACMD_RESP / 4] = 1U << 22;
+    Registers[SDC_ACMD_RESP / 4] = 1U << 19; /* R1 ERROR */
     Tick(1);
     CheckCompletion(Before, STATUS_DEVICE_DATA_ERROR);
     Registers[SDC_ACMD_RESP / 4] = 0;
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+
+    /* Stock CMD_ERRORS_EXCL_OOR: COM_CRC_ERROR and ILLEGAL_COMMAND describe
+     * the previous command and OUT_OF_RANGE is expected on an open-ended
+     * stop, so none of them fails the read or latches a fault. */
+    BeginRead(512, 2, TRUE);
+    Before = Completions;
+    Registers[MSDC_INT / 4] = MSDC_AUTO_STOP_OK | MTK_SD_DMA_IRQ_COMPLETE;
+    Registers[MSDC_PS / 4] = MSDC_DAT0;
+    Registers[SDC_ACMD_RESP / 4] = (1U << 22) | (1U << 23) | (1U << 31);
+    Tick(1);
+    CHECK(Completions == Before + 1 && CompletionStatus == STATUS_MORE_PROCESSING_REQUIRED);
+    CHECK(Issue() == STATUS_PENDING);
+    Tick(0);
+    CHECK(Completions == Before + 2 && CompletionStatus == STATUS_SUCCESS && !Slot->Faulted);
+    Registers[SDC_ACMD_RESP / 4] = 0;
 
     BeginRead(512, 1, FALSE);
     Before = Completions;
