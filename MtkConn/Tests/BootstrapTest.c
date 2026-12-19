@@ -476,9 +476,29 @@ NTSTATUS MtkPmicLeaseRelease(MTK_PMIC_LEASE *Pmic)
     return STATUS_SUCCESS;
 }
 
+/* The next write to this address reaches the PMIC but its reply is lost: the
+ * lease keeps the job, uncertain, for its next call to settle first. */
+static ULONG UncertainPmicWrite;
+
+static void SettlePmic(MTK_PMIC_LEASE *Pmic)
+{
+    Pmic->Uncertain = FALSE;
+    Pmic->Outstanding = 0;
+}
+
+static NTSTATUS LeftUncertain(MTK_PMIC_LEASE *Pmic, ULONG Address, NTSTATUS Status)
+{
+    if (Status != STATUS_SUCCESS || Address != UncertainPmicWrite) return Status;
+    UncertainPmicWrite = 0;
+    Pmic->Uncertain = TRUE;
+    Pmic->Outstanding = PMIC_TOKEN + 1;
+    return STATUS_IO_TIMEOUT;
+}
+
 NTSTATUS MtkPmicLeaseRead(MTK_PMIC_LEASE *Pmic, ULONG Address, ULONG *Value)
 {
     CHECK(Pmic == &Device.Pmic && Device.Pmic.Lease == PmicActive && PmicActive);
+    SettlePmic(Pmic);
     if (Address == MTK_VCN28_STATUS) {
         if (!Vcn28Available) return STATUS_INVALID_PARAMETER;
         *Value = PMIC(&Board, MTK_VCN28_ENABLE) & 1U ? 0x8000U : 0;
@@ -493,6 +513,7 @@ NTSTATUS MtkPmicLeaseRead(MTK_PMIC_LEASE *Pmic, ULONG Address, ULONG *Value)
 NTSTATUS MtkPmicLeaseWrite(MTK_PMIC_LEASE *Pmic, ULONG Address, ULONG Mask, ULONG Value)
 {
     CHECK(Pmic == &Device.Pmic && Device.Pmic.Lease == PmicActive && PmicActive && Mask == 0xFFFFU);
+    SettlePmic(Pmic);
     if (Device.Rails.RuntimeOwner) {
         Board.RuntimeAdie = Device.Rails.RuntimeAdie;
     }
@@ -501,9 +522,9 @@ NTSTATUS MtkPmicLeaseWrite(MTK_PMIC_LEASE *Pmic, ULONG Address, ULONG Mask, ULON
         CHECK(Vcn28Available && Board.Chip == 0x6631U && Value <= 0xFFFFU);
         ++Vcn28Writes;
         PMIC(&Board, Address) = (unsigned short)Value;
-        return STATUS_SUCCESS;
+        return LeftUncertain(Pmic, Address, STATUS_SUCCESS);
     }
-    return WriteRailPmic(&Board, Address, Value);
+    return LeftUncertain(Pmic, Address, WriteRailPmic(&Board, Address, Value));
 }
 
 static const MTK_CONN_POWER_INTERFACE Power = {
@@ -1068,6 +1089,37 @@ static void TestRadioHardware(const MTK_CONN_ROM_SET Images[2])
     }
 }
 
+/* A rail write left uncertain does not lock the rails: the stop or release
+ * that follows settles it through the lease and verifies the rail again. */
+static void TestUncertainRailWrite(const MTK_CONN_ROM_SET Images[2])
+{
+    Fresh(0x6631U);
+    Prepare();
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
+    UncertainPmicWrite = 0x1c58;
+    CHECK(MtkConnStop(&Device) == STATUS_IO_DEVICE_ERROR && Device.Pmic.Uncertain && PmicActive);
+    CHECK(MtkConnStop(&Device) == STATUS_SUCCESS && !PmicActive && !Grant);
+    Closed();
+
+    Fresh(0x6631U);
+    Prepare();
+    Vcn28Available = TRUE;
+    PMIC(&Board, MTK_VCN28_ENABLE) = 0x102;
+    PMIC(&Board, MTK_VCN28_OP_ENABLE) = 0x100;
+    PMIC(&Board, MTK_VCN28_OP_CONFIG) = 0x203;
+    CHECK(MtkConnStart(&Device, &Power, &Pins, Images) == STATUS_SUCCESS);
+    MtkConnInitRadioHardware(&Device, NULL);
+    CHECK(MtkConnPrepareRadioFunction(&Device, MTK_CONN_RADIO_FM) == STATUS_SUCCESS);
+    UncertainPmicWrite = MTK_VCN28_OP_ENABLE;
+    CHECK(MtkConnReleaseRadioFunction(&Device, MTK_CONN_RADIO_FM) == STATUS_IO_DEVICE_ERROR &&
+          Device.Pmic.Uncertain && Device.Vcn28.Faulted && Device.Vcn28.Users == MTK_VCN28_FM);
+    CHECK(MtkConnReleaseRadioFunction(&Device, MTK_CONN_RADIO_FM) == STATUS_SUCCESS &&
+          !Device.Pmic.Uncertain && !Device.Vcn28.Users && !Device.Vcn28.Faulted && !Device.RadioUsers);
+    CHECK(PMIC(&Board, MTK_VCN28_OP_ENABLE) == 0x100 && PMIC(&Board, MTK_VCN28_OP_CONFIG) == 0x203);
+    Closed();
+    Vcn28Available = FALSE;
+}
+
 static void TestBtifClock(const MTK_CONN_ROM_SET Images[2])
 {
     Fresh(0x6631U);
@@ -1168,6 +1220,7 @@ int main(int Argc, char **Argv)
     MTK_CONN_ROM_SET *Set = Firmware.Images;
     TestRomReadbackFailure(Set);
     TestRadioHardware(Set);
+    TestUncertainRailWrite(Set);
     for (unsigned Variant = 0; Variant < 2; ++Variant) {
         unsigned Chip = Variant == 0 ? 0x6631U : 0x6635U;
         Fresh(Chip);

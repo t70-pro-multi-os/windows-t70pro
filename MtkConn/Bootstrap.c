@@ -443,11 +443,14 @@ static int WriteRailPin(void *Context, unsigned Offset, unsigned Value)
     return WritePin(Context, MtkConnPinsGpio, Offset, Value);
 }
 
+/* Ownership only. A rail write whose outcome is not known yet is settled by
+ * the lease's next call, before that call's own job, and the rail cores mark
+ * a rail on only after its read-back, so an uncertain write is never taken as
+ * done and the release or stop that follows can recover it. */
 static int RailAuthorized(void *Context, MTK_CONN_RAIL Rail)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
-    return (unsigned)Rail <= MtkConnRuntimeVcn33 && Owner->PinsToken && Owner->Pmic.Lease &&
-           !Owner->Pmic.Uncertain;
+    return (unsigned)Rail <= MtkConnRuntimeVcn33 && Owner->PinsToken && Owner->Pmic.Lease;
 }
 
 static BOOLEAN ValidInterface(const INTERFACE *Header, USHORT Size, USHORT Version)
@@ -471,10 +474,11 @@ static MTK_VCN28_STATUS_CODE Vcn28Delay(void *Context, unsigned Microseconds)
     return WaitUs(Context, Microseconds) == STATUS_SUCCESS ? MtkVcn28Ok : MtkVcn28IoError;
 }
 
+/* As RailAuthorized: the VCN28 core verifies each write (WriteChecked). */
 static unsigned Vcn28Authorized(void *Context)
 {
     MTK_CONN_BOOTSTRAP *Owner = Context;
-    return Owner->Pmic.Lease && !Owner->Pmic.Uncertain;
+    return Owner->Pmic.Lease != 0;
 }
 
 static const ULONG GpsFunctions = (1UL << MTK_CONN_RADIO_GPS) | (1UL << MTK_CONN_RADIO_GPS_L5);
