@@ -225,6 +225,18 @@ NTSTATUS MtkAfeIrqRecoveryExecute(void *R,NTSTATUS (*F)(void *),void *A){
 NTSTATUS MtkAfeIrqRecoveryObserve(void *R,NTSTATUS (*F)(void *),void *A){
  C(R==&LastBoard->Irq&&F&&A&&Irql<=DISPATCH_LEVEL);return duplex::Locked(F,A);
 }
+// Surprise removal publishes the ISR's removal (from then on it touches no
+// register and returns FALSE) and disconnects the line. Record the owned
+// IRQ enables and the routed pending status at that moment, then stop: the
+// caller is a child process that never pretends to release the adapter.
+namespace duplex {unsigned Removals;ULONG RemovedOn=~0u,RemovedPending=~0u;}
+NTSTATUS MtkAfeIrqRecoverySurpriseRemove(MTK_AFE_IRQ_RECOVERY *R,NTSTATUS (*)(void *),void *){
+ C(R==&LastBoard->Irq&&Irql==PASSIVE_LEVEL&&!duplex::InExec);
+ std::lock_guard<std::mutex> L(duplex::ExecLock);
+ duplex::Removals++;duplex::RemovedOn=AfeRegs[0x3a0/4]&0x6001u;
+ duplex::RemovedPending=AfeRegs[0x3b4/4]&AfeRegs[0x3a4/4]&0x87ffffffu;
+ return STATUS_DEVICE_NOT_READY;
+}
 extern "C" int32_t MtkAfeMappedWrite32(void *,uint32_t A,uint32_t V){
  C(duplex::InExec&&A<sizeof AfeRegs&&!(A&3));
  if(A==0x1b04)AfeRegs[0x1b00/4]|=V;            // memif agent enable/disable set/clear
@@ -852,6 +864,32 @@ int main(){
   DropFilters();
   C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS);CheckReleased();
   R.ConnectionCount=2;EndpointOpens=true;
+ }
+
+ // Surprise removal with the speaker, microphone and FM running and a period
+ // of each latched: the AFE is not stopped on this path, so the runtime turns
+ // IRQ0, IRQ13 and IRQ14 off and clears their status under the interrupt
+ // lock before it publishes the removal. In a child: the removed adapter is
+ // quarantined, never released.
+ {
+  pid_t Child=fork();C(Child>=0);
+  if(!Child){
+   StartAdapter(R,StartIrp);
+   RenderPin RP;CapturePin CP,FP;
+   Within([&]{
+    RenderOpen(RP);C(RenderRun(RP)==STATUS_SUCCESS);
+    C(CaptureOpen(CP)==STATUS_SUCCESS&&CaptureRun(CP)==STATUS_SUCCESS&&FmOpen(FP)==STATUS_SUCCESS&&CaptureRun(FP)==STATUS_SUCCESS);
+   });
+   {
+    std::lock_guard<std::mutex> L(ExecLock);
+    C((Reg(0x3a0)&0x6000u)==0x6000u);
+    Reg(0x3a0)|=1u;Reg(0x3b4)|=1u;Reg(0x3a4)|=0x6001u; // DL1 IRQ0 on and routed, all three latched
+   }
+   C(MtkAudioCyclicSurpriseRemove(DeviceState(ExpectedDevice))==STATUS_DEVICE_NOT_READY);
+   C(Removals==1&&RemovedOn==0&&RemovedPending==0);
+   _exit(0);
+  }
+  int Status=0;C(waitpid(Child,&Status,0)==Child&&WIFEXITED(Status)&&WEXITSTATUS(Status)==0);
  }
 
  // Lock graph over everything above.

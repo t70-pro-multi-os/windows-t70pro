@@ -490,13 +490,14 @@ public:
   auto Mapping=static_cast<MTK_AFE_MAPPED_IO *>(C);
   InterlockedExchange(&Mapping->AccessClosed,1);return STATUS_SUCCESS;
  }
- // GSIV 266 is an exclusive level line and a sealed ISR returns FALSE. Under
- // the AFE interrupt lock, while the domain is still verified, turn the owned
- // IRQ0/IRQ13/IRQ14 off (AFE_IRQ_MCU_CON0) and clear every enabled pending
- // MCU status (AFE_IRQ_STATUS_BITS, as stock mt6789_afe_irq_handler) before
- // closing access, so a stop that failed to clear an enable cannot leave the
- // line asserted for an ISR that may no longer touch the AFE.
- static NTSTATUS SealQuietAccess(void *C){
+ // GSIV 266 is an exclusive level line and a sealed or removed ISR returns
+ // FALSE. Under the AFE interrupt lock, while the domain is still verified,
+ // turn the owned IRQ0/IRQ13/IRQ14 off (AFE_IRQ_MCU_CON0) and clear every
+ // enabled pending MCU status (AFE_IRQ_STATUS_BITS, as stock
+ // mt6789_afe_irq_handler), so a stop that failed (or, on surprise removal,
+ // was never made) cannot leave the line asserted for an ISR that may no
+ // longer touch the AFE.
+ static NTSTATUS QuietAccess(void *C){
   auto Mapping=static_cast<MTK_AFE_MAPPED_IO *>(C);
   if(!InterlockedCompareExchange(&Mapping->AccessClosed,0,0)){
    uint32_t On=0,Enabled=0,Status=0;
@@ -506,8 +507,9 @@ public:
       (Enabled&Status&0x87ffffffu))
     (void)MtkAfeMappedWrite32(Mapping,0x3a8,Enabled&Status&0x87ffffffu);
   }
-  return SealAccess(C);
+  return STATUS_SUCCESS;
  }
+ static NTSTATUS SealQuietAccess(void *C){(void)QuietAccess(C);return SealAccess(C);}
  // PortCls has paused the streams before sleep. Close MMIO admission under
  // the interrupt lock so an already running DL1 ISR finishes before the seal.
  // A disconnected or faulted source still needs the ordinary access gate.
@@ -1097,6 +1099,13 @@ NTSTATUS MtkAudioCyclicSurpriseRemove(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  if(O->Fm)MtkFmCaptureSeal(O->Fm);
  Runtime::Acquire(&O->StreamLock);
  O->Board.Started=false;O->Factory.Closing=true;
+ // Once removal is published the ISR no longer touches the AFE and returns
+ // FALSE until the line is disconnected. DL1, VUL12 and VUL2 were not stopped
+ // at the AFE above, so while access is still open turn their interrupts off
+ // and clear what is latched under the interrupt lock first. The executor
+ // refuses only when the ISR faulted (it did the same itself) or the line is
+ // closing or not known to be connected.
+ if(O->Board.Irq.Initialized)(void)MtkAfeIrqRecoveryExecute(&O->Board.Irq,Runtime::QuietAccess,&O->Board.Mapping.Mapping);
  NTSTATUS Removed=O->Board.Irq.Initialized?MtkAfeIrqRecoverySurpriseRemove(&O->Board.Irq,Runtime::DrainService,O):STATUS_SUCCESS;
  Runtime::Drop(&O->StreamLock);
  if(Removed!=STATUS_SUCCESS){Slot->CleanupStatus=Removed;return Removed;}

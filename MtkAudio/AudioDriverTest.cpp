@@ -711,7 +711,9 @@ NTSTATUS MtkAudioEndpointOpenWithJack(MTK_AUDIO_ENDPOINT *E,PDEVICE_OBJECT D,PIR
 }
 NTSTATUS MtkAudioEndpointWithdraw(MTK_AUDIO_ENDPOINT *O){Withdraws++;C(!O->Port&&!O->Connected&&!O->Registered);O->Closing=true;return 0;}
 NTSTATUS MtkAudioEndpointClose(MTK_AUDIO_ENDPOINT *O){C(!O->Port&&!O->Connected&&!O->Registered);return 0;}
+#ifndef MTK_AUDIO_DUPLEX_TEST
 NTSTATUS MtkAfeIrqRecoverySurpriseRemove(MTK_AFE_IRQ_RECOVERY *,NTSTATUS (*)(void *),void *){assert(false);return STATUS_DEVICE_NOT_READY;}
+#endif
 static PDRIVER_ADD_DEVICE InstalledAdd;static PDRIVER_UNLOAD InstalledUnload;
 static PCPFNSTARTDEVICE InstalledStart;static unsigned Added,Unloaded;
 extern "C" NTSTATUS MtkPortClsInitialize(MTK_PORTCLS_OWNER *O,PDRIVER_OBJECT D,PUNICODE_STRING,
