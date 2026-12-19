@@ -151,7 +151,7 @@ foreach ($id in $ids) {
 Line ''
 Line '=== Board service diagnostics ==='
 $servicesRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
-$usbDiagFields = '^(?:MtkUsb(?:Prev)?(?:Prepare|Release|Resume)(?:Stage|Detail|Status)|(?:Prev)?(?:Stage|TcStage|D0Failed|D0FailedAt|D0ExitFailed)|TcPdLog[0-7]|Core|D0ExitFailed|D0FailedAt|Devctl|DevicePortInterface|InKiB|Initialize|MaxGapUs|MaxWorkUs|MtkUsbResumeStage|MtkUsbResumeStatus|OlderStage|OlderTcStage|Packets|Passes|PeakMaxGapUs|PeakMaxWorkUs|PeakSpinPermille|PeakWorkPermille|PhyDtm1|PipeFaults|PipeOpens|PipeRefusals|Pipes|Port|Power|Processors|Record|SpinPermille|Stage|Starts|Step|TakeOver|TcAccessories|TcAccessory|TcAccessoryCalls|TcAttach|TcDetach|TcFault|TcLast|TcPartner|TcPd|TcPdCounts|TcPdError|TcPdPdo|TcPdRdo|TcPdResets|TcPdTx|TcPins|TcPort|TcPowerUps|TcProbes|TcRaAttach|TcRaTimeout|TcRaWait|TcRxOk|TcRxRetry|TcRxStatus|TcSink|TcSinkInput|TcStage|TcState|TcStopLate|TcValue|TcVconn|WorkPermille|Works)$'
+$usbDiagFields = '^[A-Za-z][A-Za-z0-9]*$' # The driver writes only diagnostics to this key: take every value, so new fields are not dropped (PD Hard Reset log, partner identity, step peaks were).
 $serviceDiagnostics = @(
     @{Path='MtkGpio'; Fields='^MtkGpioDiag$'},
     @{Path='MtkUfs\Parameters\Device'; Fields='^(?:MtkFindAdapter|MtkInit|MtkIo)$'},
