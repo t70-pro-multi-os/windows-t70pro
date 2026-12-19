@@ -48,8 +48,15 @@ struct Life {
   return (ULONG)N;}
 class Stream final:public IMiniportWaveCyclicStream {
  Life L;PMINIPORTWAVECYCLICSTREAM Target;
+ // A native stream owns its DMA channel and service group, and PortCls relies
+ // on that: a pin can release the channel and still run a queued service
+ // callback that reads it before the pin leaves the group. Hold the exported
+ // proxies the same way, until this stream's final Release.
+ PDMACHANNEL Channel=nullptr;PSERVICEGROUP Group=nullptr;
 public:
  Stream(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PMINIPORTWAVECYCLICSTREAM T):L(O,P),Target(T){T->AddRef();}
+ ~Stream(){if(Channel)Channel->Release();if(Group)Group->Release();}
+ void Hold(PDMACHANNEL D,PSERVICEGROUP G){D->AddRef();G->AddRef();Channel=D;Group=G;}
  COMMON(Stream,IMiniportWaveCyclicStream,StreamId,false)
  STDMETHODIMP_(NTSTATUS) SetFormat(PKSDATAFORMAT F)override{Work W(L.Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Target->SetFormat(F);}
  STDMETHODIMP_(ULONG) SetNotificationFreq(ULONG I,PULONG N)override{Work W(L.Owner);if(!W.Entered){return 0;}return Target->SetNotificationFreq(I,N);}
@@ -176,6 +183,7 @@ NTSTATUS MtkAudioExportWrap(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,
  if(!MG){if(MD)ExFreePoolWithTag(MD,Tag);if(MS)ExFreePoolWithTag(MS,Tag);
   for(unsigned I=0;I<3;I++)InterlockedDecrement(&O->Gate);return STATUS_INSUFFICIENT_RESOURCES;}
  auto WS=new(MS) Stream(O,P,S);auto WD=new(MD) Channel(O,P,D);auto WG=new(MG) Group(O,P,G);
+ WS->Hold(WD,WG);
  *OutS=WS;*OutD=WD;*OutG=WG;return STATUS_SUCCESS;
 }
 NTSTATUS MtkAudioExportPauseServices(MTK_AUDIO_EXPORT_OWNER *O){

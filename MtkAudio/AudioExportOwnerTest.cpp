@@ -272,5 +272,24 @@ int main(){
   Sx->Release();Dx->Release();Gx->Release();
   assert(MtkAudioExportDrain(&Owner)==STATUS_DEVICE_NOT_READY&&Owner.Members&&QP.Refs>1&&A.Refs>1);
  }
- puts("AudioExportOwner: COM forwarding, partial-allocation cleanup, tracked group members/callback rundown/ownership cycles, work quiesce, admission/drain 80000 concurrent reference pairs and 200 drain/final-release races passed");
+ {
+  // PortCls order seen in the 12-20 bugcheck 0xD1 (Channel::BufferSize read
+  // a freed proxy at DISPATCH): the pin releases its DMA channel, then a
+  // queued service callback reaches the pin, which reads the channel before
+  // the pin leaves the group and releases its stream.
+  struct PinSink:IServiceSink {REFS PDMACHANNEL Dma=nullptr;ULONG Seen=0;
+   void RequestService()override{Seen=Dma->BufferSize();}};
+  MTK_AUDIO_EXPORT_OWNER Owner={};
+  PMINIPORTWAVECYCLICSTREAM Sx=nullptr;PDMACHANNEL Dx=nullptr;PSERVICEGROUP Gx=nullptr;
+  assert(MtkAudioExportWrap(&Owner,&P,&S,&D,&G,&Sx,&Dx,&Gx)==0);
+  PinSink Pin;Pin.Dma=Dx;assert(Gx->AddMember(&Pin)==0);
+  D.Size=24;
+  assert(Dx->Release()==1&&Owner.Gate==3); // the stream still holds the channel proxy
+  G.RequestService();assert(Pin.Seen==24);
+  Gx->RemoveMember(&Pin);assert(!G.Member);
+  assert(Sx->Release()==0&&Owner.Gate==1); // stream and channel gone, PortCls still has the group
+  assert(Gx->Release()==0&&Owner.Gate==0);
+  assert(MtkAudioExportDrain(&Owner)==0&&P.Refs==1&&S.Refs==1&&D.Refs==1&&G.Refs==1&&Pin.Refs==1);
+ }
+ puts("AudioExportOwner: channel kept by its stream through a late pin service callback, COM forwarding, partial-allocation cleanup, tracked group members/callback rundown/ownership cycles, work quiesce, admission/drain 80000 concurrent reference pairs and 200 drain/final-release races passed");
 }

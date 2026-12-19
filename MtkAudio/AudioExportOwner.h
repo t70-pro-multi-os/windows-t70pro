@@ -9,7 +9,11 @@
  * No copying/reset while used. Wrap PASSIVE; proxy methods preserve the original
  * interface IRQL/contracts; final Release/Parent final Release <=DISPATCH safe.
  * Wrap borrows the three real interfaces, returning three independently owned
- * proxy references only on complete success. Inputs/output slots/owner must be
+ * proxy references only on complete success. The stream proxy also holds one
+ * reference on the channel and group proxies, as a native stream owns its DMA
+ * channel and service group, and drops them at its final Release: PortCls may
+ * release the channel first and still run a queued pin service callback.
+ * Inputs/output slots/owner must be
  * valid, disjoint and stable through return. Internal/raw interfaces must never
  * be separately exported. Pointer/adapter getters retain their original borrowed
  * lifetime requirements; retaining a raw pointer after Release is unsupported.
