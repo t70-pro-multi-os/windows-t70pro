@@ -365,6 +365,20 @@ NTSTATUS WdfInterruptCreate(WDFDEVICE D, WDF_INTERRUPT_CONFIG *C, WDF_OBJECT_ATT
 }
 WDFDEVICE WdfInterruptGetDevice(WDFINTERRUPT I) { CHECK(I == Irq); return Dev; }
 BOOLEAN WdfInterruptQueueDpcForIsr(WDFINTERRUPT I) { CHECK(I == Irq && Irql > DISPATCH_LEVEL); Irq->DpcQueued = 1; return TRUE; }
+/* What the CAMSV looked like when Stop fenced the interrupt. */
+static unsigned Fences;
+static int FenceStreaming = -1;
+static uint32_t FenceIntEn = 0xFFFFFFFFu;
+BOOLEAN WdfInterruptSynchronize(WDFINTERRUPT I, EVT_WDF_INTERRUPT_SYNCHRONIZE *Callback, WDFCONTEXT Context)
+{
+    KIRQL S = Irql; BOOLEAN R;
+    CHECK(I == Irq && Callback && Irql <= DISPATCH_LEVEL);
+    ++Fences;
+    FenceStreaming = Ctx->Hub.Soc.Streaming;
+    FenceIntEn = *Cr(MtkCamCamsv, 0x18);
+    Irql = 9; R = Callback(I, Context); Irql = S;
+    return R;
+}
 
 typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR D[32]; } RESLIST;
 ULONG WdfCmResourceListGetCount(WDFCMRESLIST L) { return ((RESLIST *)L)->Count; }
@@ -695,13 +709,14 @@ VOID TestInterlockedStep(VOID)
     Slip.Action();
 }
 
-static void RunIsr(uint32_t Bits)
+static BOOLEAN RunIsr(uint32_t Bits)
 {
-    KIRQL S = Irql;
+    KIRQL S = Irql; BOOLEAN Claimed;
     *Cr(MtkCamCamsv, 0x1C) |= Bits;
     Irql = 9; ++InIsr;
-    Irq->Interrupt.EvtInterruptIsr(Irq, 0);
+    Claimed = Irq->Interrupt.EvtInterruptIsr(Irq, 0);
     --InIsr; Irql = S;
+    return Claimed;
 }
 static void RunDpc(void)
 {
@@ -813,6 +828,7 @@ static void Fresh(void)
     FailFirstWrite = -1;
     Writes = Flushes = 0; memset(Flushed, 0, sizeof(Flushed)); memset(Written, 0, sizeof(Written));
     ItfAdded = DevInterface = 0; ReadyCalls = Frames = Dpcs = 0;
+    Fences = 0; FenceStreaming = -1; FenceIntEn = 0xFFFFFFFFu;
     memset(&Slip, 0, sizeof(Slip)); InIsr = InDpc = InTimer = 0;
     Irql = PASSIVE_LEVEL;
     CHECK(DriverEntry((PDRIVER_OBJECT)&PdoDummy, NULL) == STATUS_SUCCESS);
@@ -924,6 +940,13 @@ static void TestHappyPath(void)
     Irql = PASSIVE_LEVEL;
     CHECK(Itf.SetExposure(Rear, 1000, 2048) == STATUS_SUCCESS);
 
+    /* The line is level triggered: VS1 alone has no event, but the status
+     * read acknowledged it, so it is claimed without a DPC. An empty status
+     * is not ours. */
+    I = Dpcs;
+    CHECK(RunIsr(1u << 0) && !Irq->DpcQueued && *Cr(MtkCamCamsv, 0x1C) == 0);
+    CHECK(!RunIsr(0) && !Irq->DpcQueued && Dpcs == I);
+
     /* Synthetic RAW10 pairs have the strongest contrast at position 512. */
     CHECK(LensWrites == 0 && Ctx->Lens == HUB_DW9714);
     WdfWaitLockAcquire(Ctx->Control, NULL);
@@ -950,10 +973,22 @@ static void TestHappyPath(void)
     CHECK(Pnp.EvtDeviceQueryRemove(Dev) == STATUS_DEVICE_BUSY);
     Itf.Header.InterfaceDereference(Itf.Header.Context);
 
-    /* Stop powers everything down. */
+    /* An unreadable status masks the CAMSV source and reports the error. */
+    I = Ctx->Hub.Errors;
+    CHECK(RunIsr(0xFFFFFFFFu) && *Cr(MtkCamCamsv, 0x18) == 0 && Irq->DpcQueued);
+    RunDpcs();
+    CHECK(Ctx->Hub.Errors == I + 1);
+
+    /* Stop powers everything down. The CAMSV interrupt is masked and the
+     * ISR fenced before its clocks go. */
     I = DpcFlushes;
+    unsigned FencesBefore = Fences;
     CHECK(Itf.Stop(Rear) == STATUS_SUCCESS);
     CHECK(DpcFlushes == I + 1 && Ctx->ActiveSlot == -1 && AllLow() && !CamDomainOn() && !SpmEntered);
+    CHECK(Fences == FencesBefore + 1 && FenceStreaming == 0 && FenceIntEn == 0);
+    /* Not capturing: the unclocked CAMSV is not read and the line is not ours. */
+    CHECK(!RunIsr(1u << 6) && !Irq->DpcQueued && !M.Hang);
+    *Cr(MtkCamCamsv, 0x1C) = 0;
     CHECK(LensPosition == 128 && LensWrites == 9);
     CHECK(Record()->Reason == MtkCameraHubDiagStop);
     I = ReadyCalls;
@@ -971,8 +1006,10 @@ static void TestHappyPath(void)
     M.SensorPort = 1;
     CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
     CHECK(SimulateFrame() && Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS);
+    FencesBefore = Fences;
     CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Ctx->ActiveSlot == -1 && AllLow() && !CamDomainOn() && Record()->Reason == MtkCameraHubDiagD0Exit);
+    CHECK(Fences == FencesBefore + 1 && FenceStreaming == 0 && !Ctx->IrqLive);
     Itf.ReleaseFrame(Rear, F.Index);
     ULONG StartsBeforeResume = Ctx->Starts;
     CHECK(Itf.Start(Rear) == STATUS_DEVICE_NOT_READY);

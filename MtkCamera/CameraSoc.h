@@ -13,7 +13,8 @@
  * same sequence runs in the driver and against the emulated register model
  * in the host test. The core keeps no OS objects and never sleeps except
  * through DelayUs. The caller serialises calls; MtkCamSocInterrupt may run
- * concurrently with nothing else that touches the CAMSV block.
+ * concurrently with them. Stop fences it through Io.Fence before the CAMSV
+ * clocks or the power domain can go away.
  *
  * Shared SoC pages (SPM, INFRACFG_AO, TOPCKGEN) are reached through the
  * SPM0 camera lease (LeaseRead/LeaseWrite); camera blocks through the hub's
@@ -43,7 +44,10 @@ static const uint32_t MtkCamRegionLength[MtkCamRegions] = {
 };
 
 /* Read/Write return 0 on success. A read returning all ones is treated as a
- * bus error by the core where the value feeds a decision. */
+ * bus error by the core where the value feeds a decision.
+ * Fence (optional) returns once no MtkCamSocInterrupt call is still running
+ * on another processor: the driver synchronises with its connected interrupt.
+ * NULL when no interrupt can call MtkCamSocInterrupt. */
 typedef struct {
     void *Context;
     int (*Read)(void *Context, unsigned Region, unsigned Offset, uint32_t *Value);
@@ -51,6 +55,7 @@ typedef struct {
     int (*LeaseRead)(void *Context, unsigned Region, unsigned Offset, uint32_t *Value);
     int (*LeaseWrite)(void *Context, unsigned Region, unsigned Offset, uint32_t Value);
     void (*DelayUs)(void *Context, unsigned Microseconds);
+    void (*Fence)(void *Context);
 } MTK_CAM_SOC_IO;
 
 typedef enum {
@@ -97,11 +102,14 @@ typedef struct {
 #define MTK_CAM_SENINF_HZ 208000000u
 #define MTK_CAM_CAM_HZ 273000000u
 
-/* Interrupt result bits. */
+/* Interrupt result bits. CLAIMED: the CAMSV raised the line and the read
+ * acknowledged it (or the source was masked); the ISR returns TRUE even when
+ * no event bit is set. */
 #define MTK_CAM_IRQ_SOF 0x1u
 #define MTK_CAM_IRQ_DONE 0x2u
 #define MTK_CAM_IRQ_ERROR 0x4u
 #define MTK_CAM_IRQ_OVERRUN 0x8u
+#define MTK_CAM_IRQ_CLAIMED 0x10u
 
 typedef struct {
     uint32_t Signature;
@@ -134,9 +142,14 @@ MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *Soc, const MTK_CAM_STREAM *St
 MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *Soc, uint32_t Address);
 /* Next buffer; double-buffered, it takes effect at the next start of frame. */
 MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *Soc, uint32_t Address);
-/* Reads and decodes the CAMSV interrupt status (read clears it). */
+/* Reads and decodes the CAMSV interrupt status (read clears it). Returns 0
+ * only when the CAMSV is not capturing (its clocks may be off, so it is not
+ * touched) or the status is empty. A status that cannot be read masks the
+ * CAMSV interrupt and returns CLAIMED | ERROR. */
 uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *Soc);
-/* Stops CAMSV, the muxes, CSI-2 and the PHY. Safe after a partial start. */
+/* Stops CAMSV, the muxes, CSI-2 and the PHY. Safe after a partial start.
+ * Masks and acknowledges the CAMSV interrupt, then calls Io.Fence after
+ * clearing Streaming, before anything that could unclock the CAMSV. */
 MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *Soc);
 
 uint32_t MtkCamSocSeninf(const MTK_CAM_ROUTE *Route);

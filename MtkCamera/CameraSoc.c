@@ -573,13 +573,22 @@ MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *C, uint32_t Address)
     return Wr(C, MtkCamCamsv, SvBase(C) + SV_IMGO_BASE, Address);
 }
 
+/* The CAMSV line is level triggered and exclusive. Streaming is the only
+ * proof that the CAMSV is clocked; Stop masks and acknowledges the interrupt
+ * before it clears Streaming, then fences this routine. Any status read is an
+ * acknowledged interrupt, even a bit with no event (VS1, bit 0). */
 uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *C)
 {
-    uint32_t V = 0, Out = 0;
+    uint32_t V = 0, Out = MTK_CAM_IRQ_CLAIMED;
     if (!Ready(C) || !C->Streaming) return 0;
-    if (C->Io.Read(C->Io.Context, MtkCamCamsv, SvBase(C) + SV_INT_STATUS, &V) || V == 0xFFFFFFFFu)
-        return MTK_CAM_IRQ_ERROR;
+    if (C->Io.Read(C->Io.Context, MtkCamCamsv, SvBase(C) + SV_INT_STATUS, &V) || V == 0xFFFFFFFFu) {
+        /* The status is unknown, so nothing was acknowledged: stop the
+         * source. The error reaches the stream through the DPC. */
+        (void)C->Io.Write(C->Io.Context, MtkCamCamsv, SvBase(C) + SV_INT_EN, 0);
+        return MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_ERROR;
+    }
     C->CamsvStatus = V;
+    if (!V) return 0;
     if (V & SV_INT_SOF) Out |= MTK_CAM_IRQ_SOF;
     if (V & SV_INT_DONE) Out |= MTK_CAM_IRQ_DONE;
     if (V & SV_INT_ERROR) Out |= MTK_CAM_IRQ_ERROR;
@@ -610,11 +619,19 @@ MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
             }
         }
         KEEP(Wr(C, MtkCamCamsv, B + SV_INT_EN, 0));
+        {
+            /* Acknowledge what latched before the mask (read clears). */
+            uint32_t V = 0;
+            KEEP(Rd(C, MtkCamCamsv, B + SV_INT_STATUS, &V));
+        }
         KEEP(CamsvReset(C));
         Stage(C, MtkCamStageStop);
         KEEP(Rmw(C, MtkCamCamsv, B + SV_TG_SEN_MODE, 1u, 0));
         KEEP(Wr(C, MtkCamCamsv, B + SV_MODULE_EN, 0));
         C->Streaming = 0;
+        /* No interrupt routine may still be reading the CAMSV once the
+         * caller gates its clocks or powers the domain off. */
+        if (C->Io.Fence) C->Io.Fence(C->Io.Context);
     }
     Sen = MtkCamSocSeninf(&T->Route); Halves(&T->Route, Half, &Halfs);
     KEEP(Rmw(C, MtkCamSeninf, CAM_MUX_EN, 1u << T->CamMux, 0));

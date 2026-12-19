@@ -216,11 +216,26 @@ static void TestProbe(void)
     CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
 }
 
+/* Stop must fence the interrupt routine only after the CAMSV source is
+ * masked, acknowledged and Streaming is clear. */
+static unsigned FenceCalls;
+static int FenceStreaming;
+static uint32_t FenceIntEn, FenceStatus;
+static void Fence(void *C)
+{
+    FenceCalls++;
+    FenceStreaming = ((MTK_CAM_SOC *)C)->Streaming;
+    FenceIntEn = *Cr(MtkCamCamsv, 0x18); FenceStatus = *Cr(MtkCamCamsv, 0x1C);
+}
+
 static void TestCapture(void)
 {
     MTK_CAM_SOC S; MTK_CAM_STREAM T = Stream4(); uint32_t Base;
+    MTK_CAM_SOC_IO Fenced = Io;
+    Fenced.Context = &S; Fenced.Fence = Fence;
     for (unsigned Layout = 0; Layout < 2; Layout++) {
-        Reset(); MtkCamSocInitialize(&S, &Io); CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+        Reset(); MtkCamSocInitialize(&S, &Fenced); CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+        FenceCalls = 0;
         CHECK(MtkCamSocStartCapture(&S, 0x80000000u) == MtkCamInvalid);
         T.ImgoLayout = (uint8_t)Layout;
         CHECK(MtkCamSocStartReceiver(&S, &T, 5000) == MtkCamOk);
@@ -245,22 +260,36 @@ static void TestCapture(void)
         CHECK(Rst < Tg && Db < Cmos && Cmos < Vf);
         CHECK(MtkCamSocArm(&S, 0x80400000u) == MtkCamOk && *Cr(MtkCamCamsv, 0x420) == 0x80400000u);
         CHECK(MtkCamSocArm(&S, 0x80400001u) == MtkCamInvalid);
-        /* Interrupt decode; the status read clears it. */
+        /* Interrupt decode; the status read clears it. Every read status
+         * is claimed, even VS1 (bit 0) with no event; only an empty one is
+         * not. */
         *Cr(MtkCamCamsv, 0x1C) = (1u << 6);
-        CHECK(MtkCamSocInterrupt(&S) == MTK_CAM_IRQ_SOF && *Cr(MtkCamCamsv, 0x1C) == 0);
+        CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_SOF) && *Cr(MtkCamCamsv, 0x1C) == 0);
         *Cr(MtkCamCamsv, 0x1C) = (1u << 11) | (1u << 6);
-        CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_SOF | MTK_CAM_IRQ_DONE));
+        CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_SOF | MTK_CAM_IRQ_DONE));
         *Cr(MtkCamCamsv, 0x1C) = (1u << 16);
-        CHECK(MtkCamSocInterrupt(&S) == MTK_CAM_IRQ_ERROR);
+        CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_ERROR));
         *Cr(MtkCamCamsv, 0x1C) = (1u << 17) | (1u << 12);
-        CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_OVERRUN | MTK_CAM_IRQ_DONE));
-        CHECK(MtkCamSocInterrupt(&S) == 0);
-        CHECK(MtkCamSocPowerOff(&S) == MtkCamInvalid);
+        CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_OVERRUN | MTK_CAM_IRQ_DONE));
+        *Cr(MtkCamCamsv, 0x1C) = 1u;
+        CHECK(MtkCamSocInterrupt(&S) == MTK_CAM_IRQ_CLAIMED && *Cr(MtkCamCamsv, 0x1C) == 0 && S.CamsvStatus == 1u);
+        CHECK(MtkCamSocInterrupt(&S) == 0 && *Cr(MtkCamCamsv, 0x18) == 0x31871u);
+        /* A status that cannot be read masks the source. */
+        *Cr(MtkCamCamsv, 0x1C) = 0xFFFFFFFFu;
+        CHECK(MtkCamSocInterrupt(&S) == (MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_ERROR) && *Cr(MtkCamCamsv, 0x18) == 0);
+        *Cr(MtkCamCamsv, 0x18) = 0x31871u;   /* as capture left it, for the stop below */
+        CHECK(MtkCamSocPowerOff(&S) == MtkCamInvalid && FenceCalls == 0);
         M.TgBusyUs = Layout ? 0 : 3000;
+        *Cr(MtkCamCamsv, 0x1C) = (1u << 11);   /* latched just before the stop */
         CHECK(MtkCamSocStop(&S) == MtkCamOk && !S.Streaming);
+        CHECK(FenceCalls == 1 && FenceStreaming == 0 && FenceIntEn == 0 && FenceStatus == 0);
         CHECK(*Cr(MtkCamCamsv, 0x134) == 0 && *Cr(MtkCamCamsv, 0x10) == 0 && *Cr(MtkCamCamsv, 0x18) == 0);
         CHECK(!(*Cr(MtkCamCamsv, 0x130) & 1) && *Cr(MtkCamSeninf, 0xA00) == 0);
-        CHECK(MtkCamSocInterrupt(&S) == 0 && MtkCamSocArm(&S, 0x80000000u) == MtkCamInvalid);
+        /* Not capturing: the CAMSV is not read at all. */
+        *Cr(MtkCamCamsv, 0x1C) = (1u << 6);
+        CHECK(MtkCamSocInterrupt(&S) == 0 && *Cr(MtkCamCamsv, 0x1C) == (1u << 6));
+        *Cr(MtkCamCamsv, 0x1C) = 0;
+        CHECK(MtkCamSocArm(&S, 0x80000000u) == MtkCamInvalid);
         CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
     }
     /* The TG never idles: Stop reports the timeout but still tears down. */

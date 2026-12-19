@@ -95,6 +95,9 @@ typedef struct _HUB_DEVICE {
    * callback). */
   volatile LONG FlashPulse, FlashExpired;
   BOOLEAN InD0, Prepared, Streamed;
+  /* The framework has the interrupt connected: from the post-enable D0
+   * callback to the end of the pre-disable one. Under Control. */
+  BOOLEAN IrqLive;
   ULONG CacheLine;
   ULONG InterruptVector, InterruptFlags;
   NTSTATUS LeaseStatus;
@@ -112,6 +115,7 @@ static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED HubD0Stopping;
 static EVT_WDF_DEVICE_QUERY_REMOVE HubQueryRemove;
 static EVT_WDF_INTERRUPT_ISR HubIsr;
 static EVT_WDF_INTERRUPT_DPC HubDpc;
+static EVT_WDF_INTERRUPT_SYNCHRONIZE HubFenceSync;
 static EVT_WDF_TIMER HubFlashTimer;
 static EVT_WDF_WORKITEM HubFlashWork;
 static EVT_WDF_IO_TARGET_QUERY_REMOVE HubSpmQueryRemove;
@@ -280,6 +284,21 @@ static int HubSocWrite(void *C, unsigned Region, unsigned Offset, uint32_t Value
     return 1;
   WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)D->Map[Region] + Offset), Value);
   return 0;
+}
+
+static BOOLEAN HubFenceSync(WDFINTERRUPT Interrupt, WDFCONTEXT Context) {
+  UNREFERENCED_PARAMETER(Interrupt);
+  UNREFERENCED_PARAMETER(Context);
+  return TRUE;
+}
+
+/* MtkCamSocStop calls this after clearing Streaming, before the CAMSV can be
+ * unclocked: an ISR already past its Streaming check finishes its register
+ * read first. Called under Control; a disconnected interrupt runs no ISR and
+ * cannot be synchronised with. */
+static void HubSocFence(void *C) {
+  HUB_DEVICE *D = C;
+  if (D->IrqLive && D->Interrupt) WdfInterruptSynchronize(D->Interrupt, HubFenceSync, NULL);
 }
 
 /* Every lease access enters and leaves the provider's gate on its own:
@@ -468,15 +487,18 @@ static void HubMarker(void *C, unsigned Stage) {
 #define HUB_EVENT_OVERRUN 48
 #define HUB_EVENT_COUNT(Events, Shift) ((uint32_t)((Events) >> (Shift)) & 0xFFFFu)
 
+/* Exclusive level-triggered line: whatever the CAMSV status read acknowledged
+ * (or the core masked) is claimed, with or without an event for the DPC.
+ * FALSE only when the CAMSV is not capturing: Stop masked, acknowledged and
+ * fenced it, so the line is not ours to service. */
 static BOOLEAN HubIsr(WDFINTERRUPT Interrupt, ULONG MessageId) {
   HUB_DEVICE *D = HubDevice(WdfInterruptGetDevice(Interrupt));
   uint32_t Flags;
   LONG64 Events = 0;
   UNREFERENCED_PARAMETER(MessageId);
   InterlockedIncrement(&D->IsrCalls);
-  if (!D->CoreReady) return FALSE;
-  Flags = MtkCamSocInterrupt(&D->Hub.Soc);
-  if (!Flags) return FALSE;
+  Flags = D->CoreReady ? MtkCamSocInterrupt(&D->Hub.Soc) : 0;
+  if (!(Flags & MTK_CAM_IRQ_CLAIMED)) return FALSE;
   if (Flags & MTK_CAM_IRQ_SOF) Events += 1LL << HUB_EVENT_SOF;
   if (Flags & MTK_CAM_IRQ_DONE) {
     /* Stored before the DONE is counted: the DPC reads it after taking
@@ -486,8 +508,10 @@ static BOOLEAN HubIsr(WDFINTERRUPT Interrupt, ULONG MessageId) {
   }
   if (Flags & MTK_CAM_IRQ_ERROR) Events += 1LL << HUB_EVENT_ERROR;
   if (Flags & MTK_CAM_IRQ_OVERRUN) Events += 1LL << HUB_EVENT_OVERRUN;
-  InterlockedExchangeAdd64(&D->PendingEvents, Events);
-  WdfInterruptQueueDpcForIsr(Interrupt);
+  if (Events) {
+    InterlockedExchangeAdd64(&D->PendingEvents, Events);
+    WdfInterruptQueueDpcForIsr(Interrupt);
+  }
   return TRUE;
 }
 
@@ -1197,7 +1221,7 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
     Io.Soc.Context = D;
     Io.Soc.Read = HubSocRead; Io.Soc.Write = HubSocWrite;
     Io.Soc.LeaseRead = HubLeaseRead; Io.Soc.LeaseWrite = HubLeaseWrite;
-    Io.Soc.DelayUs = HubSocDelay;
+    Io.Soc.DelayUs = HubSocDelay; Io.Soc.Fence = HubSocFence;
     Io.Transfer = HubTransfer; Io.SetLine = HubSetLine; Io.ClockPin = HubClockPin; Io.DelayUs = HubDelayUs;
     Io.WaitFrame = HubWaitFrame; Io.CacheClean = HubCacheClean; Io.CacheInvalidate = HubCacheInvalidate;
     Io.Lock = HubLock; Io.Unlock = HubUnlock; Io.Marker = HubMarker;
@@ -1295,6 +1319,7 @@ static NTSTATUS HubD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
   UNREFERENCED_PARAMETER(Previous);
   ++D->Diag.D0Entries;
   WdfWaitLockAcquire(D->Control, NULL);
+  D->IrqLive = TRUE;
   if (D->CoreReady && D->Hub.Active < 0 && MtkCamHubQuiesce(&D->Hub) == MtkHubOk &&
       MtkCamHubBufferBytes(&D->Hub, MTK_CAMERA_SLOT_AUX_REAR, &AuxBytes) == MtkHubOk &&
       AuxBytes <= D->BufferBytes)
@@ -1325,6 +1350,8 @@ static NTSTATUS HubD0Stopping(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     HubFlashLocked(D, FALSE, 0);
     MtkCamHubQuiesce(&D->Hub);
   }
+  /* The framework disconnects the interrupt after this callback returns. */
+  D->IrqLive = FALSE;
   HubDiagWrite(D, MtkCameraHubDiagD0Exit, TRUE);
   WdfWaitLockRelease(D->Control);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);

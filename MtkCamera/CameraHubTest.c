@@ -245,7 +245,7 @@ static int WaitFrame(void *C, uint32_t TimeoutUs)
 static MTK_HUB_IO HubIo(void)
 {
     MTK_HUB_IO Io = {0};
-    Io.Context = NULL; Io.Soc = (MTK_CAM_SOC_IO){NULL, CamRead, CamWrite, LeaseRead, LeaseWrite, Delay};
+    Io.Context = NULL; Io.Soc = (MTK_CAM_SOC_IO){NULL, CamRead, CamWrite, LeaseRead, LeaseWrite, Delay, NULL};
     Io.Transfer = Transfer; Io.SetLine = SetLine; Io.ClockPin = ClockPin; Io.DelayUs = HubDelay;
     Io.WaitFrame = WaitFrame; Io.CacheClean = CacheClean; Io.CacheInvalidate = CacheInvalidate;
     Io.Lock = LockFn; Io.Unlock = UnlockFn; Io.Marker = MarkFn;
