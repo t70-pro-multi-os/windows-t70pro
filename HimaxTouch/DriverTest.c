@@ -24,7 +24,14 @@ static NTSTATUS HmTestWriteRegistry(ULONG RelativeTo,PCWSTR Path,PCWSTR ValueNam
 static KIRQL HmTestCurrentIrql(void);
 #undef KeGetCurrentIrql
 #define KeGetCurrentIrql HmTestCurrentIrql
+/* T70DriverTrace.h logs passive callbacks; the emulator has no kernel debugger. */
+static ULONG HmTestDbgPrintEx(ULONG Component,ULONG Level,PCSTR Format,...) {
+  (void)Component; (void)Level; (void)Format;
+  return 0;
+}
+#define DbgPrintEx HmTestDbgPrintEx
 #include "Driver.c"
+#undef DbgPrintEx
 #undef KeGetCurrentIrql
 #undef RtlWriteRegistryValue
 #undef KeQueryInterruptTimePrecise
