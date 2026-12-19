@@ -64,6 +64,18 @@
 #define UFS_DPC_WORK_RESTART 0x00000010U
 #define UFS_DPC_WORK_INITIALIZE 0x00000020U
 #define UFS_DPC_WORK_POWER 0x00000040U
+/* A DPC queues itself again for work that arrived while it ran, or for an
+ * interrupt status it found pending when it unmasked IE. Past this many such
+ * rounds in a row it stops: IE stays masked and the work waits for the
+ * UFS_STOP_RETRY_US timer, so a source that re-asserts as soon as it is
+ * acknowledged cannot hold a processor at DISPATCH_LEVEL until the DPC
+ * watchdog (0x133) fires. A DPC queued from outside (ISR, timer, StartIo, a
+ * power request) starts a new count. */
+#define UFS_DPC_CHAIN_MAX 8U
+/* DME_GET of the link attributes at Ready, from the DPC: 10 us polls, at
+ * most 100 us an attribute. */
+#define UFS_LINK_POLL_US 10U
+#define UFS_LINK_POLLS 10U
 #define UFS_POWER_TIMEOUT_100NS 50000000ULL
 /* Dump mode waits: counted polls UFS_DUMP_POLL_US apart. */
 #define UFS_DUMP_POLL_US 10U
@@ -186,6 +198,11 @@ typedef struct _UFS_DEVICE {
   BOOLEAN PendingWrite, PendingShutdown, PendingModeSense6;
   UFS_SHUTDOWN_PHASE ShutdownPhase;
   BOOLEAN DpcInitialized, DpcScheduled, DpcRunning, TimerExpired;
+  /* DpcChain: DPC rounds in a row the DPC queued for itself; DpcDeferred:
+   * the last one left its work to the timer (UFS_DPC_CHAIN_MAX). */
+  UCHAR DpcChain;
+  BOOLEAN DpcDeferred;
+  ULONG DpcDeferrals;
   BOOLEAN StopRequested, StopRetryPending, StopPermanent, StopLinkDownSent;
   BOOLEAN IrqMaskUnverified;
   BOOLEAN StopRestartable, StopCompletePending;
@@ -289,6 +306,19 @@ static ULONG UfsBootMs(UFS_DEVICE *D) {
                  ((ULONGLONG)Counter.QuadPart%(ULONGLONG)Frequency.QuadPart)*1000ULL/
                  (ULONGLONG)Frequency.QuadPart);
 }
+/* The host registers answer unless PRM gated the host clocks, which it does
+ * only after StopHost (MtkUfsPower D3: StopHost, then PRM Release), and the
+ * miniport stays HostStopped until RestartHost. StopHost leaves IE 0 and IS
+ * acknowledged, so the host cannot drive its line meanwhile. */
+static BOOLEAN UfsHostReachable(const UFS_DEVICE *D) {
+  return (BOOLEAN)(D->Registers && D->MiniPowerState!=MtkUfsMiniPowerHostStopped);
+}
+/* PrepareDevice handed the host to PRM (PrepareStop: Hibernate8 entry and
+ * UniPro power-down) or to the hibernation dump copy, and no operation of this
+ * driver runs: IE stays 0 and IS is theirs (UfsParkHost). */
+static BOOLEAN UfsHostParked(const UFS_DEVICE *D) {
+  return (BOOLEAN)(D->MiniPowerState==MtkUfsMiniPowerDevicePrepared && !D->MiniPowerActive);
+}
 static const USHORT UfsNoteRegs[20]={0x00,0x08,0x18,0x20,0x24,0x30,0x34,0x38,0x3c,0x40,
   0x44,0x48,0x50,0x54,0x58,0x60,0x70,0x74,0x78,0x80};
 /* Any IRQL. Reads the controller only while its clocks are on: the same
@@ -309,7 +339,7 @@ static void UfsNoteAt(UFS_DEVICE *D,ULONG Line,ULONG Status,ULONG Value) {
   }
   /* After a transport fault the snapshot keeps the registers of that moment
    * (the UIC error codes clear when read); the stop path must not replace it. */
-  if(D->Registers && !D->RegsFrozen && D->MiniPowerState!=MtkUfsMiniPowerHostStopped)
+  if(!D->RegsFrozen && UfsHostReachable(D))
     for(I=0;I<RTL_NUMBER_OF(UfsNoteRegs);I++)
       D->Record.Regs[I]=(UfsNoteRegs[I]>=0x38 && UfsNoteRegs[I]<=0x48)?
         D->Transport.Uec[(UfsNoteRegs[I]-0x38)/4]:UfsRead(D,UfsNoteRegs[I]);
@@ -336,10 +366,13 @@ static void UfsLockInterrupt(UFS_DEVICE *D,PSTOR_LOCK_HANDLE H) {
 static void UfsUnlockInterrupt(UFS_DEVICE *D,PSTOR_LOCK_HANDLE H) {
   StorPortReleaseSpinLock(D,H);
 }
+/* Interrupt lock held. While the DPC runs, work is only recorded: UfsFinishDpc
+ * queues it again, a bounded number of times (UFS_DPC_CHAIN_MAX). Otherwise
+ * the work comes from outside the DPC and starts a new chain. */
 static void UfsQueueDpcLocked(UFS_DEVICE *D,ULONG Work) {
   D->WorkFlags|=Work;
   if(D->DpcInitialized && !D->DpcScheduled && !D->DpcRunning) {
-    D->DpcScheduled=TRUE;
+    D->DpcScheduled=TRUE; D->DpcChain=0;
     /* FALSE means this DPC object is already queued, not a queue failure. */
     (void)StorPortIssueDpc(D,&D->Dpc,NULL,NULL);
   }
@@ -352,7 +385,7 @@ static void UfsCancelTimerLocked(UFS_DEVICE *D) {
 }
 static void UfsUpdateTimerLocked(UFS_DEVICE *D) {
   BOOLEAN Needed=(BOOLEAN)((D->Stage!=UfsStopped && D->Transport.Active) ||
-    D->StopRetryPending || D->MiniPowerActive ||
+    D->StopRetryPending || D->MiniPowerActive || D->DpcDeferred ||
     (D->PendingShutdown && D->ShutdownPhase==UfsShutdownHibernate8));
   if(!Needed) {
     /* An interrupt completed the last command. A timer queued during this
@@ -366,7 +399,7 @@ static void UfsUpdateTimerLocked(UFS_DEVICE *D) {
     D->TimerArmed=TRUE;
     StorPortNotification(RequestTimerCall,D,UfsTimer,
       (D->StopRetryPending || (D->PendingShutdown && D->ShutdownPhase==UfsShutdownHibernate8) ||
-       D->Transport.StopInProgress)?
+       D->Transport.StopInProgress || D->DpcDeferred)?
       UFS_STOP_RETRY_US:UFS_TICK_US);
   }
 }
@@ -462,6 +495,8 @@ static void UfsRequestStopLockedAt(UFS_DEVICE *D,UCHAR Status,UFS_STOP_MODE Mode
     D->PendingCommand=FALSE; D->PendingShutdown=FALSE; D->ShutdownPhase=UfsShutdownNone;
     D->StopCompletePending=(BOOLEAN)(D->Pending!=NULL);
     UfsCancelTimerLocked(D);
+    /* Quiet the line now; the stop DPC turns the rest off. */
+    if(D->Transport.Attached && UfsHostReachable(D)) { UfsWrite(D,0x24,0); UfsFence(D); }
   } else if(Status!=SRB_STATUS_SUCCESS) {
     D->StopStatus=Status;
   }
@@ -977,25 +1012,29 @@ static void UfsCommandFailed(UFS_DEVICE *D,const MTK_UFS_IO_RESULT *Result) {
   S->ScsiStatus=0;
   UfsCompletePending(D,S,Result->Requeue?SRB_STATUS_BUSY:SRB_STATUS_ERROR,0);
 }
-/* Interrupt lock held, no command or UIC command in flight (Ready was just
- * reached in the DPC): DME_GET of the link attributes, 10 us polls, at most
- * 1 ms each. A failed read only leaves its LinkRead bit clear. */
-static BOOLEAN UfsLinkLocked(PVOID Extension,PVOID Context) {
-  UFS_DEVICE *D=Extension; ULONG I; uint32_t Value;
-  UNREFERENCED_PARAMETER(Context);
-  D->Io.LinkRead=0;
-  RtlFillMemory(D->Io.Link,sizeof(D->Io.Link),0xff);
+/* DPC, Ready just reached, no command or UIC command in flight: DME_GET of
+ * the link attributes for the MtkIo record. The polls run at DISPATCH_LEVEL
+ * without InterruptLock (the DPC owns the transport; the ISR acknowledges
+ * transfer and error status only, never UCCS), at most UFS_LINK_POLLS of
+ * UFS_LINK_POLL_US an attribute; only the result is published under the
+ * lock. A failed read leaves its LinkRead bit clear. */
+static void UfsReadLink(UFS_DEVICE *D) {
+  STOR_LOCK_HANDLE Lock;
+  ULONG Link[UFS_LINK_ATTRIBUTES],Read=0,I;
+  uint32_t Value;
+  RtlFillMemory(Link,sizeof(Link),0xff);
   for(I=0;I<UFS_LINK_ATTRIBUTES;I++) {
-    MTK_UFS_IO_STATUS Status=MtkUfsTransportDmeGet(&D->Transport,UfsLinkAttributes[I],10,100,&Value);
-    /* A late UIC completion belongs to this attribute. Do not start
-     * another diagnostic command or repeat its wait under InterruptLock. */
+    MTK_UFS_IO_STATUS Status=MtkUfsTransportDmeGet(&D->Transport,UfsLinkAttributes[I],
+                                                   UFS_LINK_POLL_US,UFS_LINK_POLLS,&Value);
+    /* A late UIC completion belongs to this attribute: start no other
+     * command. UfsParkHost acknowledges it before PRM takes the host. */
     if(Status==MtkUfsIoPending) break;
-    if(Status==MtkUfsIoSuccess) {
-      D->Io.Link[I]=Value; D->Io.LinkRead|=1U<<I;
-    }
+    if(Status==MtkUfsIoSuccess) { Link[I]=Value; Read|=1U<<I; }
   }
+  UfsLockInterrupt(D,&Lock);
+  RtlCopyMemory(D->Io.Link,Link,sizeof(D->Io.Link)); D->Io.LinkRead=Read;
   D->IoDirty=TRUE;
-  return TRUE;
+  UfsUnlockInterrupt(D,&Lock);
 }
 /* Out of the data area, which is device memory on Windows ARM64 (an
  * uncached common buffer): aligned eight-byte loads only, as each load is a
@@ -1077,7 +1116,7 @@ static void UfsService(UFS_DEVICE *D) {
       UfsUnlockInterrupt(D,&Lock);
     }
     /* The link as the firmware left it, for the MtkIo record. */
-    (void)StorPortSynchronizeAccess(D,UfsLinkLocked,NULL);
+    UfsReadLink(D);
     /* Initialization finishes in this DPC, after HwInitialize returned. A
      * bus scan that arrived earlier saw SRB_STATUS_BUSY for BTL 0:0:0; ask
      * Storport to rescan now that the LU accepts commands, so the boot disk
@@ -1244,6 +1283,8 @@ static void UfsStopStep(UFS_DEVICE *D) {
     UfsLockInterrupt(D,&Lock);
     D->DmaQuarantined=FALSE; D->StopRetryPending=FALSE; D->StopRequested=FALSE;
     D->StopPermanent=FALSE; D->StopMode=UfsStopNone; D->StopAttempts=0;
+    /* IE, HCE and the lists read back off: nothing the ISR saw is pending. */
+    D->LatchedInterrupts=0; D->IrqMaskUnverified=FALSE;
     UfsCancelTimerLocked(D);
     if(D->StopCompletePending) {
       S=D->Pending; D->Pending=NULL; D->StopCompletePending=FALSE;
@@ -1297,7 +1338,13 @@ static MTK_UFS_IO_STATUS UfsStopDetachedHost(UFS_DEVICE *D) {
     if(V) Live=TRUE;
   }
   if(Live) {
-    UfsWrite(D,0x24,0); UfsWrite(D,0x60,0); UfsWrite(D,0x80,0); UfsWrite(D,0x34,0); UfsFence(D);
+    /* IE off and IS acknowledged while HCE still runs: PRM Release gates the
+     * clocks after this, and nothing may be left asserting the line. */
+    UfsWrite(D,0x24,0); UfsFence(D);
+    V=UfsRead(D,0x20);
+    if(V==MAXULONG) return MtkUfsIoUnsafeDma;
+    if(V) UfsWrite(D,0x20,V);
+    UfsWrite(D,0x60,0); UfsWrite(D,0x80,0); UfsWrite(D,0x34,0); UfsFence(D);
     return MtkUfsIoPending;
   }
   for(I=0;I<RTL_NUMBER_OF(Bases);I++) {
@@ -1309,6 +1356,52 @@ static MTK_UFS_IO_STATUS UfsStopDetachedHost(UFS_DEVICE *D) {
   for(I=0;I<RTL_NUMBER_OF(Bases);I++) UfsWrite(D,Bases[I],0);
   UfsFence(D);
   return MtkUfsIoPending;
+}
+/* StopHost on the attached host, before the transport turns HCE off: IE off,
+ * then every IS bit acknowledged (Linux ufshcd_intr acknowledges all of
+ * them). PRM's PrepareStop is over, so its UIC status is stale now; PRM
+ * Release gates the clocks after StopHost. */
+static void UfsQuiesceForStop(UFS_DEVICE *D) {
+  STOR_LOCK_HANDLE Lock;
+  ULONG Is;
+  UfsLockInterrupt(D,&Lock);
+  UfsWrite(D,0x24,0); UfsFence(D);
+  Is=UfsRead(D,0x20);
+  if(Is && Is!=MAXULONG) {
+    if(Is&MTK_UFS_ERROR_INTERRUPTS) UfsNote(D,0,Is);
+    UfsWrite(D,0x20,Is); UfsFence(D);
+  }
+  UfsUnlockInterrupt(D,&Lock);
+}
+/* PrepareDevice, the device just powered down: the host goes to PRM
+ * (PrepareStop: Hibernate8 entry and UniPro power-down) or to the
+ * hibernation dump copy. Before DevicePrepared is published, while no PRM
+ * call can run: IE off, so their link operations cannot raise this line or
+ * race this driver for IS, and what is pending acknowledged. That is the
+ * owned status (an error is judged here; a fatal one fails PrepareDevice)
+ * and the UIC completion a late link DME_GET left (UfsReadLink), which PRM
+ * would otherwise wait on as predating its own command. No UIC command may
+ * still run (HCS.UCRDY). From then on IS is theirs until StopHost or a
+ * RestartHost (UfsHostParked). */
+static BOOLEAN UfsParkHost(UFS_DEVICE *D) {
+  STOR_LOCK_HANDLE Lock;
+  ULONG Is,Ie,Hcs,Ack;
+  BOOLEAN Parked;
+  UfsLockInterrupt(D,&Lock);
+  UfsWrite(D,0x24,0); UfsFence(D);
+  Ie=UfsRead(D,0x24); Is=UfsRead(D,0x20); Hcs=UfsRead(D,0x30);
+  D->LastIe=Ie; D->LastIs=Is;
+  Parked=(BOOLEAN)(!Ie && Is!=MAXULONG && Hcs!=MAXULONG && (Hcs&UFS_HCS_UCRDY) &&
+                   !D->IrqMaskUnverified && !D->Transport.UicPending);
+  if(Parked) {
+    Ack=Is&(MTK_UFS_INTERRUPTS|UFS_IS_UCCS);
+    if(Ack) { UfsWrite(D,0x20,Ack); UfsFence(D); }
+    D->LatchedInterrupts|=Is&MTK_UFS_ERROR_INTERRUPTS;
+    if(UfsLatchedErrorsFatal(D)) Parked=FALSE;
+  }
+  if(!Parked) UfsNote(D,Ie,Is);
+  UfsUnlockInterrupt(D,&Lock);
+  return Parked;
 }
 static void UfsPowerFinish(UFS_DEVICE *D,ULONG Result,ULONG State) {
   STOR_LOCK_HANDLE Lock;
@@ -1323,7 +1416,9 @@ static void UfsPowerFinish(UFS_DEVICE *D,ULONG Result,ULONG State) {
   if(State==MtkUfsMiniPowerFault) {
     D->Stage=UfsStopped; D->Restartable=FALSE; D->DmaQuarantined=TRUE;
   } else if(State==MtkUfsMiniPowerHostStopped) {
+    /* IE, HCE and the lists read back off: nothing the ISR saw is pending. */
     D->Stage=UfsStopped; D->Restartable=FALSE; D->DmaQuarantined=FALSE;
+    D->LatchedInterrupts=0; D->IrqMaskUnverified=FALSE;
   } else if(State==MtkUfsMiniPowerActive) {
     D->Stage=UfsReady; D->Restartable=FALSE; D->DmaQuarantined=FALSE;
   }
@@ -1404,7 +1499,7 @@ static void UfsPowerService(UFS_DEVICE *D) {
       return;
     }
     if(D->MiniPowerPhase==UfsPowerPhasePowerDown) {
-      if(Result.Transferred) { UfsPowerFail(D,MtkUfsPowerIoError); return; }
+      if(Result.Transferred || !UfsParkHost(D)) { UfsPowerFail(D,MtkUfsPowerIoError); return; }
       UfsPowerFinish(D,MtkUfsPowerSuccess,MtkUfsMiniPowerDevicePrepared);
       return;
     }
@@ -1422,6 +1517,7 @@ static void UfsPowerService(UFS_DEVICE *D) {
       UfsPowerFail(D,Status==MtkUfsIoPending?MtkUfsPowerTimeout:MtkUfsPowerIoError); return;
     }
     if(D->MiniPowerPhase==UfsPowerPhaseStopHost) {
+      UfsQuiesceForStop(D);
       Status=MtkUfsTransportBeginStop(&D->Transport);
       if(Status==MtkUfsIoSuccess) {
         UfsPowerFinish(D,MtkUfsPowerSuccess,MtkUfsMiniPowerHostStopped); return;
@@ -1494,7 +1590,9 @@ static void UfsEnableInterruptsAndCheck(UFS_DEVICE *D) {
   STOR_LOCK_HANDLE Lock;
   ULONG Is,Ie;
   UfsLockInterrupt(D,&Lock);
-  if(!D->StopRequested && !D->StopPermanent && D->Stage!=UfsStopped && D->Transport.Attached) {
+  /* A parked host keeps IE off and leaves IS to PRM (UfsParkHost). */
+  if(!D->StopRequested && !D->StopPermanent && D->Stage!=UfsStopped && D->Transport.Attached &&
+     !UfsHostParked(D)) {
     if(UfsLatchedErrorsFatal(D) || D->IrqMaskUnverified) {
       UfsRequestStopLocked(D,SRB_STATUS_ERROR,UfsStopDisableHce);
     } else {
@@ -1516,16 +1614,29 @@ static void UfsEnableInterruptsAndCheck(UFS_DEVICE *D) {
 }
 static void UfsFinishDpc(UFS_DEVICE *D) {
   STOR_LOCK_HANDLE Lock;
+  BOOLEAN Again;
   UfsEnableInterruptsAndCheck(D);
   /* StopAdapter can detach as soon as DpcRunning clears. Queue any
    * registry work before giving up the adapter, outside InterruptLock. */
   UfsRecordFlush(D);
   UfsLockInterrupt(D,&Lock);
+  if(D->StopRequested && !D->StopPermanent && !D->Transport.StopInProgress)
+    D->WorkFlags|=UFS_DPC_WORK_STOP;
   UfsUpdateTimerLocked(D);
+  Again=(BOOLEAN)(D->WorkFlags && D->DpcInitialized && !D->DpcScheduled);
+  if(Again && ++D->DpcChain>UFS_DPC_CHAIN_MAX) {
+    /* The work stays in WorkFlags (and IE masked if it was an interrupt
+     * status) for the timer, re-armed at its short interval. */
+    Again=FALSE; D->DpcDeferred=TRUE;
+    if(!D->DpcDeferrals++) UfsNote(D,D->WorkFlags,D->LastIs);
+    UfsCancelTimerLocked(D); UfsUpdateTimerLocked(D);
+  }
   D->DpcRunning=FALSE;
-  if(D->StopRequested && !D->StopPermanent && !D->Transport.StopInProgress && !D->DpcScheduled)
-    UfsQueueDpcLocked(D,UFS_DPC_WORK_STOP);
-  else if(D->WorkFlags && !D->DpcScheduled) UfsQueueDpcLocked(D,0);
+  if(Again) {
+    D->DpcScheduled=TRUE;
+    /* FALSE means this DPC object is already queued, not a queue failure. */
+    (void)StorPortIssueDpc(D,&D->Dpc,NULL,NULL);
+  }
   UfsUnlockInterrupt(D,&Lock);
 }
 VOID UfsDpc(PSTOR_DPC Dpc,PVOID Extension,PVOID SystemArgument1,PVOID SystemArgument2) {
@@ -1536,7 +1647,7 @@ VOID UfsDpc(PSTOR_DPC Dpc,PVOID Extension,PVOID SystemArgument1,PVOID SystemArgu
   UNREFERENCED_PARAMETER(Dpc); UNREFERENCED_PARAMETER(SystemArgument1); UNREFERENCED_PARAMETER(SystemArgument2);
   if(!D || !D->Registers) return;
   UfsLockInterrupt(D,&Lock);
-  D->DpcScheduled=FALSE; D->DpcRunning=TRUE;
+  D->DpcScheduled=FALSE; D->DpcRunning=TRUE; D->DpcDeferred=FALSE;
   Work=D->WorkFlags; D->WorkFlags=0;
   Owned=D->LatchedInterrupts; D->LatchedInterrupts=0;
   IrqFault=D->IrqMaskUnverified;
@@ -1546,14 +1657,21 @@ VOID UfsDpc(PSTOR_DPC Dpc,PVOID Extension,PVOID SystemArgument1,PVOID SystemArgu
     if(D->MiniPowerActive) UfsPowerFinish(D,MtkUfsPowerIoError,MtkUfsMiniPowerFault);
     UfsStopStep(D); UfsFinishDpc(D); return;
   }
-  if(IrqFault || ((Owned&MTK_UFS_ERROR_INTERRUPTS) &&
-                   MtkUfsTransportErrorsFatal(&D->Transport,Owned&MTK_UFS_ERROR_INTERRUPTS))) {
+  /* Linux ufshcd_check_errors on what the ISR acknowledged. The UIC error
+   * code registers are read through the attached transport only. */
+  if(IrqFault || (Owned&MTK_UFS_FATAL_INTERRUPTS) ||
+     ((Owned&MTK_UFS_UIC_ERROR_INTERRUPT) && D->Transport.Attached &&
+      MtkUfsTransportErrorsFatal(&D->Transport,Owned&MTK_UFS_ERROR_INTERRUPTS))) {
     UfsNote(D,IrqFault,Owned);
     if(D->MiniPowerActive) UfsPowerFinish(D,MtkUfsPowerIoError,MtkUfsMiniPowerFault);
     UfsStop(D,SRB_STATUS_ERROR); UfsStopStep(D); UfsFinishDpc(D); return;
   }
   if(Owned&MTK_UFS_UIC_ERROR_INTERRUPT)
     UfsNote(D,D->Transport.UicErrors,D->Transport.Uec[0]^D->Transport.Uec[1]);
+  /* Status IE had enabled beyond this driver's set (UTP task management, a
+   * UIC completion...): the ISR masked and acknowledged it; IE goes back to
+   * MTK_UFS_INTERRUPTS when this DPC ends. */
+  if(Owned&~MTK_UFS_INTERRUPTS) UfsNote(D,0,Owned);
   if(Work&UFS_DPC_WORK_RESTART) {
     D->RestartPending=FALSE;
     if(!UfsStartTransport(D,FALSE)) {
@@ -1589,22 +1707,45 @@ VOID UfsDpc(PSTOR_DPC Dpc,PVOID Extension,PVOID SystemArgument1,PVOID SystemArgu
   if(D->StopRequested) UfsStopStep(D);
   UfsFinishDpc(D);
 }
+/* GSIV 169 is an exclusive level-triggered line (DSDT _CRS), driven while
+ * IS & IE is nonzero. A FALSE return with the source still asserted is
+ * delivered again at once, forever: a 0x133 with a random victim, a black
+ * screen or a hang. Nothing else shares the line, so whenever the host can
+ * be read, anything pending is silenced and the interrupt claimed, in every
+ * state, ready or not:
+ *  - transport attached and not parked: everything IE enables plus this
+ *    driver's set (Linux ufshcd_intr) is acknowledged, IE masked and the DPC
+ *    judges the status, unexpected bits included (UfsDpc); IE comes back
+ *    with exactly MTK_UFS_INTERRUPTS;
+ *  - before the attach, detached, or parked for PRM: IE masked only, which
+ *    takes the line down. IS stays for its owner: the attach gate refuses a
+ *    handoff with a fatal status, PRM judges its own UIC status. Only an IE
+ *    that will not clear has the asserting status acknowledged as well.
+ * FALSE only when IS & IE is clear (and, attached, no owned status), the
+ * host reads as all ones, or PRM gated its clocks after StopHost. */
 BOOLEAN UfsInterrupt(PVOID Extension) {
-  UFS_DEVICE *D=Extension; ULONG Is,Owned,Ie;
+  UFS_DEVICE *D=Extension; ULONG Is,Ie,Pending;
+  BOOLEAN Ours;
   /* The dump copy completes each request inside HwStartIo; IE stays 0. */
-  if(!D || !D->Registers || D->DumpMode) return FALSE;
-  if(D->Stage==UfsStopped && !D->Transport.Attached && !D->StopRequested) return FALSE;
+  if(!D || !D->Registers || D->DumpMode || !UfsHostReachable(D)) return FALSE;
   Is=UfsRead(D,0x20);
   if(Is==UINT32_MAX) return FALSE;
-  Owned=Is&MTK_UFS_INTERRUPTS;
-  if(!Owned) return FALSE;
   Ie=UfsRead(D,0x24);
+  if(Ie==UINT32_MAX) Ie=0;
+  Ours=(BOOLEAN)(D->Transport.Attached && !UfsHostParked(D));
+  Pending=Is&(Ie|(Ours?MTK_UFS_INTERRUPTS:0U));
+  if(!Pending) return FALSE;
   D->LastIs=Is; D->LastIe=Ie;
-  UfsWrite(D,0x24,0); UfsWrite(D,0x20,Owned); UfsFence(D);
+  UfsWrite(D,0x24,0); UfsFence(D);
+  if(!Ours) {
+    if(UfsRead(D,0x24)) { UfsWrite(D,0x20,Pending); UfsFence(D); }
+    return TRUE;
+  }
+  UfsWrite(D,0x20,Pending); UfsFence(D);
   Ie=UfsRead(D,0x24); Is=UfsRead(D,0x20);
   D->LastIe=Ie; D->LastIs=Is;
-  D->IrqMaskUnverified=(BOOLEAN)(Ie!=0 || Is==UINT32_MAX || (Is&Owned)!=0);
-  D->LatchedInterrupts|=Owned;
+  D->IrqMaskUnverified=(BOOLEAN)(Ie!=0 || Is==UINT32_MAX || (Is&Pending)!=0);
+  D->LatchedInterrupts|=Pending;
   if(D->Stage!=UfsStopped && !D->StopRequested)
     UfsQueueDpcLocked(D,UFS_DPC_WORK_INTERRUPT);
   else if(D->StopRetryPending && !D->StopPermanent)

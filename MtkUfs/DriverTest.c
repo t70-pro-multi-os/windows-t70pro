@@ -148,7 +148,7 @@ static UFS_POWER_TEST_BUFFER PowerBuffer;
 static MTK_UFS_POWER_REQUEST PowerRequest;
 static UCHAR DmaPrefix[0x100];
 static ULONG Maps,Unmaps,MapFail,DmaFail,PhysicalCalls,PhysicalBad,WriteCount,Completes,Timers,Stalls;
-static ULONG TimerArmCount,TimerCancelCount;
+static ULONG TimerArmCount,TimerCancelCount,LastTimerInterval;
 static ULONG CompletedStatus,CompletedBytes,LockDepth,SyncCalls;
 static ULONG DpcDepth, DpcIssueCount, DpcDispatchCount, DpcInitCount, PassiveInitCount;
 static ULONG AcquireCount, InjectFatalAcquireAt, LinkDownCount, BusChangeCount;
@@ -164,6 +164,7 @@ static ULONG ReadCount,DmaCalls,PerfCalls;
 static BOOLEAN DumpDevice,DumpHang,DumpFatal,H8ExitSilent,H8ExitBadPower;
 static ULONG DumpDelay,DumpCountdown,DumpOpCount,DumpCheckCount,LiveDoorPolls;
 static ULONG DumpWriteBytes,DumpWriteSum,DmeSetArg1,DmeSetValue,UicCount,UtrlClears,DumpLengths[64];
+static ULONG DmeDelay,DmeCountdown,IrqStorm;
 static UCHAR DumpOps[64],DumpLuns[64],DumpPower[64],DumpCheckKey,DumpCheckAsc,UicLog[8];
 static void DumpRespond(void);
 static HW_INITIALIZATION_DATA Registered;
@@ -283,6 +284,7 @@ static void Reset(void) {
   DumpDevice=DumpHang=DumpFatal=H8ExitSilent=H8ExitBadPower=FALSE;
   DumpDelay=DumpCountdown=DumpOpCount=DumpCheckCount=LiveDoorPolls=0;
   DumpWriteBytes=DumpWriteSum=DmeSetArg1=DmeSetValue=UicCount=UtrlClears=0;
+  DmeDelay=DmeCountdown=IrqStorm=0;
   UicSilent=HceStuck=IeStuck=InjectFatalDuringCopy=InjectStopDuringCopy=FALSE;
   StopDuringCopyStatus=ScsiAdapterControlUnsuccessful;
   ReenterOnComplete=ReentrantStartResult=TimerOnComplete=FALSE;
@@ -330,13 +332,17 @@ VOID TestWrite(PVOID E,PULONG Address,ULONG Value) {
   else if(Offset==0x34 && !Value) {
     if(!HceStuck) { *Address=0; Reg[0x58/4]=Reg[0x78/4]=0; }
   } else *Address=Value;
+  /* No live UIC command is issued with InterruptLock held. */
+  if(Offset==0x90) CHECK(D.DumpMode || !LockDepth);
   /* A DME_GET is answered at once, as the tablet link after the stock LK:
-   * FAST/FAST, HS-G3 rate B, two lanes each way. */
+   * FAST/FAST, HS-G3 rate B, two lanes each way; or after DmeDelay polls. */
   if(Offset==0x90 && Value==1 && !UicSilent) {
     ULONG A=Reg[0x94/4]>>16;
-    Reg[0x20/4]|=1U<<10; Reg[0x98/4]=0;
+    if(DmeDelay) DmeCountdown=DmeDelay; else { Reg[0x20/4]|=1U<<10; Reg[0x98/4]=0; }
     Reg[0x9c/4]=A==0x1571?0x11:A==0x1583||A==0x1568||A==0x1587?3:A==0x156a?2:2;
   }
+  /* A source that is pending again whenever IE is unmasked (IrqStorm). */
+  if(Offset==0x24 && Value==MTK_UFS_INTERRUPTS && IrqStorm) Reg[0x20/4]|=IrqStorm;
   if(Offset==0x90 && UicCount<ARRAYSIZE(UicLog)) UicLog[UicCount++]=(UCHAR)Value;
   /* DME_SET, and Hibernate8 exit: UHXS, UPMCRS PWR_LOCAL and the link probe up. */
   if(Offset==0x90 && Value==2 && !UicSilent) {
@@ -379,8 +385,9 @@ VOID TestNotify(SCSI_NOTIFICATION_TYPE Type,PVOID E,...) {
     else {
       CHECK(D.TimerArmed && Interval==((D.StopRetryPending ||
             (D.PendingShutdown && D.ShutdownPhase==UfsShutdownHibernate8) ||
-            D.Transport.StopInProgress)?
+            D.Transport.StopInProgress || D.DpcDeferred)?
             UFS_STOP_RETRY_US:UFS_TICK_US)); TimerScheduled=TRUE; TimerArmCount++;
+      LastTimerInterval=Interval;
     }
     Timers++;
   } else if(Type==LinkDown) {
@@ -398,8 +405,11 @@ ULONG TestPerformanceCounter(PVOID E,PLARGE_INTEGER F,PLARGE_INTEGER C) {
   C->QuadPart=(LONGLONG)PerfClock;
   return PerfQueryStatus;
 }
+/* Live polls run in the DPC and never under InterruptLock (DIRQL); the dump
+ * copy polls from HwStartIo/HwInitialize, where it owns the processor. */
 VOID TestStall(ULONG Us) {
-  CHECK(Us==10 && (LockDepth==1 || (D.DumpMode && !LockDepth && !DpcDepth))); Stalls++;
+  CHECK(Us==10 && !LockDepth && (D.DumpMode?!DpcDepth:DpcDepth==1)); Stalls++;
+  if(DmeCountdown && !--DmeCountdown) { Reg[0x20/4]|=1U<<10; Reg[0x98/4]=0; }
   if(DumpCountdown && !--DumpCountdown && !DumpHang) DumpRespond();
   if(LiveDoorPolls && !--LiveDoorPolls) Reg[0x58/4]=0;
 }
@@ -1523,8 +1533,10 @@ static void CheckIdleRestart(void) {
   CHECK(Initialize() && D.Stage==UfsNop && DpcInitCount==1 && WorkerInits==1 && !D.Restartable);
   Finish(TRUE); CHECK(Interrupt()); Capacity(); Finish(FALSE); UicCount=0; UicSilent=TRUE;
   CHECK(Interrupt() && D.Stage==UfsReady);
+  /* A silent UIC is given UFS_LINK_POLLS polls in the DPC, outside
+   * InterruptLock, and no second command. */
   CHECK(!D.Io.LinkRead && D.Io.Link[0]==MAXULONG && D.Io.Link[8]==MAXULONG &&
-        Stalls==100 && UicCount==1);
+        Stalls==UFS_LINK_POLLS && UicCount==1);
 
   /* Let StopAdapter acquire InterruptLock as soon as the DPC drops it. */
   Reset(); Ready(); RunWork(); ReadRequest();
@@ -1532,6 +1544,98 @@ static void CheckIdleRestart(void) {
   D.IoFlushed=0; StopAtDpcExit=TRUE;
   Finish(FALSE); CHECK(Interrupt() && !StopAtDpcExit && D.Restartable);
   CHECK(QueuedAtStop==2 && QueuedAtStop==WorkQueued && !DpcQueued && !D.TimerArmed);
+}
+
+/* GSIV 169 is an exclusive level-triggered line: anything that asserts it is
+ * silenced and claimed in every state, and no DPC chain or poll holds a
+ * processor at raised IRQL. */
+static void CheckInterruptLine(void) {
+  const ULONG PrmStatus=UFS_IS_UCCS|UFS_IS_UHES|MTK_UFS_UIC_ERROR_INTERRUPT;
+  ULONG I,Before,Reads,Writes;
+
+  /* FOUND, before HwInitialize: firmware left IE on with status pending.
+   * IE is masked and the interrupt claimed; IS stays for the attach gate. */
+  Reset(); CHECK(Find()==SP_RETURN_FOUND && !WriteCount);
+  Reg[0x24/4]=MTK_UFS_INTERRUPTS; Reg[0x20/4]=1|UFS_IS_UCCS;
+  CHECK(InterruptOnly() && !Reg[0x24/4] && Reg[0x20/4]==(1|UFS_IS_UCCS) &&
+        !DpcQueued && !D.WorkFlags && !D.LatchedInterrupts);
+  CHECK(!InterruptOnly());
+  CHECK(Initialize() && D.Transport.Attached && Reg[0x24/4]==MTK_UFS_INTERRUPTS);
+  /* An IE that will not clear: the asserting status is acknowledged too. */
+  Reset(); CHECK(Find()==SP_RETURN_FOUND); IeStuck=TRUE;
+  Reg[0x24/4]=MTK_UFS_INTERRUPTS; Reg[0x20/4]=1U<<16;
+  CHECK(InterruptOnly() && !Reg[0x20/4] && !DpcQueued && !D.LatchedInterrupts);
+
+  /* Ready: status IE enabled beyond this driver's set (UTP task management)
+   * is acknowledged and claimed; IE comes back as MTK_UFS_INTERRUPTS. */
+  Reset(); Ready(); Reg[0x24/4]|=1U<<9; Reg[0x20/4]=1U<<9;
+  CHECK(InterruptOnly() && !Reg[0x20/4] && !Reg[0x24/4] && DpcQueued && D.LatchedInterrupts==1U<<9);
+  RunDpcs();
+  CHECK(Reg[0x24/4]==MTK_UFS_INTERRUPTS && D.Stage==UfsReady && !D.StopRequested && !D.LatchedInterrupts);
+  /* A UIC completion IE does not enable is left to the DME_GET polling it. */
+  Reg[0x20/4]=UFS_IS_UCCS; CHECK(!InterruptOnly() && Reg[0x20/4]==UFS_IS_UCCS); Reg[0x20/4]=0;
+  /* Error status is acknowledged in the ISR, IE masked until the DPC judged
+   * it: a UIC lane error is logged and the host stays up... */
+  Before=D.Transport.UicErrors; Reg[0x20/4]=MTK_UFS_UIC_ERROR_INTERRUPT; Reg[0x38/4]=0x80000001;
+  CHECK(InterruptOnly() && !Reg[0x20/4] && !Reg[0x24/4]); RunDpcs();
+  CHECK(D.Transport.UicErrors==Before+1 && D.Stage==UfsReady && !D.StopRequested &&
+        Reg[0x24/4]==MTK_UFS_INTERRUPTS);
+  /* ...a device fatal error stops the host with IE left off. */
+  Reg[0x20/4]=1U<<11;
+  CHECK(InterruptOnly() && !Reg[0x20/4] && !Reg[0x24/4]); RunDpcs();
+  CHECK(D.StopRequested && D.Stage==UfsStopped && !Reg[0x34/4] && !Reg[0x24/4]);
+  UfsTimer(&D); CHECK(!D.StopRequested && !Reg[0x24/4]);
+
+  /* A source that is pending again whenever IE is unmasked: the DPC queues
+   * itself at most UFS_DPC_CHAIN_MAX times, then leaves IE masked and the
+   * work to the 1 ms timer; each timer pass is bounded the same way. */
+  Reset(); Ready(); IrqStorm=1; Reg[0x20/4]=1; Before=DpcDispatchCount;
+  CHECK(Interrupt());
+  CHECK(DpcDispatchCount==Before+1+UFS_DPC_CHAIN_MAX && !DpcQueued && D.DpcDeferred &&
+        D.DpcDeferrals==1 && (D.WorkFlags&UFS_DPC_WORK_INTERRUPT) && !Reg[0x24/4] && !Reg[0x20/4] &&
+        D.TimerArmed && LastTimerInterval==UFS_STOP_RETRY_US && D.Stage==UfsReady && !D.StopRequested);
+  TickOnly(); CHECK(DpcQueued); RunDpcs();
+  CHECK(DpcDispatchCount==Before+2*(1+UFS_DPC_CHAIN_MAX) && D.DpcDeferred && D.DpcDeferrals==2 &&
+        !Reg[0x24/4] && D.TimerArmed);
+  IrqStorm=0; TickOnly(); RunDpcs();
+  CHECK(!D.DpcDeferred && !D.WorkFlags && !D.TimerArmed && Reg[0x24/4]==MTK_UFS_INTERRUPTS &&
+        D.Stage==UfsReady && !D.StopRequested);
+  ReadRequest(); CHECK(UfsStartIo(&D,&S)); Finish(FALSE);
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && !D.Pending);
+
+  /* The link DME_GETs at Ready poll in the DPC, outside InterruptLock
+   * (TestStall and TestWrite check it), and all nine are published. */
+  Reset(); DmeDelay=3; Ready();
+  CHECK(D.Io.LinkRead==0x1ff && Stalls==UFS_LINK_ATTRIBUTES*3);
+
+  /* PrepareDevice parks the host for PRM: IE off, owned status and a late
+   * UIC completion acknowledged. */
+  Reset(); Ready(); Reg[0x20/4]|=UFS_IS_UCCS;
+  InitPowerRequest(MtkUfsMiniPowerPrepareDevice,D.MiniPowerGeneration);
+  CHECK(SubmitPowerRequest() && D.MiniPowerActive); RunDpcs();
+  FinishQuery(5,0); CHECK(Interrupt() && D.MiniPowerPhase==UfsPowerPhaseFlush);
+  Finish(FALSE); CHECK(Interrupt() && D.MiniPowerPhase==UfsPowerPhasePowerDown);
+  Finish(FALSE); CHECK(Interrupt());
+  CHECK(!D.MiniPowerActive && D.MiniPowerState==MtkUfsMiniPowerDevicePrepared &&
+        D.MiniPowerResult==MtkUfsPowerSuccess && !Reg[0x24/4] && !Reg[0x20/4]);
+  /* PRM's link work raises UIC status with IE off: not this driver's. */
+  Reg[0x20/4]=PrmStatus;
+  CHECK(!InterruptOnly() && Reg[0x20/4]==PrmStatus && !DpcQueued);
+  /* An IE someone else set is masked; the status stays for PRM. */
+  Reg[0x24/4]=MTK_UFS_UIC_ERROR_INTERRUPT;
+  CHECK(InterruptOnly() && !Reg[0x24/4] && Reg[0x20/4]==PrmStatus && !DpcQueued && !D.LatchedInterrupts);
+  /* A DPC while parked leaves IE off. */
+  QueueWork(UFS_DPC_WORK_TIMER); RunDpcs();
+  CHECK(!Reg[0x24/4] && Reg[0x20/4]==PrmStatus && !D.TimerArmed);
+  /* StopHost acknowledges everything before HCE goes off. */
+  InitPowerRequest(MtkUfsMiniPowerStopHost,D.MiniPowerGeneration);
+  CHECK(SubmitPowerRequest() && D.MiniPowerActive); RunDpcs();
+  for(I=0;I<4 && D.MiniPowerActive;I++) UfsTimer(&D);
+  CHECK(!D.MiniPowerActive && D.MiniPowerState==MtkUfsMiniPowerHostStopped &&
+        D.MiniPowerResult==MtkUfsPowerSuccess && !Reg[0x20/4] && !Reg[0x24/4] && !Reg[0x34/4]);
+  /* PRM gates the clocks after StopHost: the ISR touches nothing. */
+  Reg[0x20/4]=1; Reg[0x24/4]=1; Reads=ReadCount; Writes=WriteCount;
+  CHECK(!InterruptOnly() && ReadCount==Reads && WriteCount==Writes);
 }
 
 ULONG TestMain(void) {
@@ -1980,6 +2084,7 @@ ULONG TestMain(void) {
   CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+7]=2;
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_ERROR && !CompletedBytes && Data[0]==0x7a);
   CheckIdleRestart();
+  CheckInterruptLine();
   CheckPowerStopFlush();
   CheckPowerEndpoint(); CheckPowerPrepareFlush();
   CheckGptView();

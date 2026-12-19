@@ -33,7 +33,7 @@ def section(text, name):
 def has_id(text, hardware_id):
     return "%Description%=Install,ACPI" + chr(92) + hardware_id in text
 
-for label, text, version in (("MtkUfs", ufs, "12/12/2026,0.3.4.4"),
+for label, text, version in (("MtkUfs", ufs, "12/19/2026,0.3.4.5"),
                              ("MtkUfsPower", power, "12/18/2026,0.2.6.4")):
     assert has_id(text, "HANA678B"), label
     service = section(text, "Service")
