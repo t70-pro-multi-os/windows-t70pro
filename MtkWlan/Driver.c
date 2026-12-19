@@ -865,6 +865,8 @@ NTSTATUS NTAPI WlanConnRevoke(PVOID ClientContext, BOOLEAN RegistersAccessible)
     return Status;
 }
 
+/* WCN0's ISR left WPDMA_INT_MSK clear; the service re-arms it, so queue it
+ * for every callback, also one with Status 0. */
 VOID NTAPI WlanConnInterrupt(PVOID ClientContext, ULONG Status)
 {
     WLAN_DEVICE *Wlan = ClientContext;
@@ -880,8 +882,9 @@ VOID WlanServiceDpc(KDPC *Dpc, PVOID Context, PVOID Argument1, PVOID Argument2)
     UNREFERENCED_PARAMETER(Argument2);
     WLAN_DEVICE *Wlan = Context;
     WlanLockCore(Wlan);
-    // Status that arrives before the core runs stays pending for the first
-    // service after the start.
+    // Status that arrives before the core runs stays pending, and GSIV 441
+    // stays masked, until the first service after the start (D0Entry queues
+    // it). A stopping or faulted core leaves the line masked.
     if (FrontRunning(&Wlan->Front)) {
         ULONG Status = (ULONG)InterlockedExchange(&Wlan->PendingStatus, 0);
         FrontService(&Wlan->Front, Status);

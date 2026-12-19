@@ -155,7 +155,10 @@ MTK_WLAN_STATUS MtkWlanCoreStop(MTK_WLAN_CORE *Core)
     WlanDataStop(Core);
     WlanCommandFlush(Core);
     if (Core->InterruptOn) {
-        /* Fails once the lease was revoked; the line is down then anyway. */
+        /* Mask at the device first, so GSIV 441 is low when the CONN owner
+         * disconnects it. That fails once the lease was revoked; the owner
+         * disconnected the line before the revoke then. */
+        WlanArmInterrupt(Core, false);
         (void)Core->Platform.SetInterrupt(Core->Platform.Context, false);
         Core->InterruptOn = false;
     }
@@ -189,6 +192,9 @@ void WlanFault(MTK_WLAN_CORE *Core, MTK_WLAN_STATUS Status, uint32_t Stage, uint
     Core->Events.Fault(Core->Events.Context, Status, Stage, Detail);
 }
 
+/* The CONN owner's ISR left WPDMA_INT_MSK clear. Like stock nicProcessIST
+ * then halEnableInterrupt, clear the sources first and re-arm last; a fault
+ * leaves GSIV 441 masked until the stop disconnects it. */
 MTK_WLAN_STATUS MtkWlanCoreService(MTK_WLAN_CORE *Core, uint32_t InterruptStatus)
 {
     if (!Core || !Core->Started)
@@ -212,6 +218,10 @@ MTK_WLAN_STATUS MtkWlanCoreService(MTK_WLAN_CORE *Core, uint32_t InterruptStatus
         WlanFault(Core, Status, MtkWlanStageRunning, InterruptStatus);
         return Status;
     }
+    /* Anything that completed after the ring pass is still latched in
+     * WPDMA_INT_STA and raises the line again here. */
+    if (!Core->Faulted && Core->InterruptOn && Core->DmaRunning)
+        WlanArmInterrupt(Core, true);
     return MtkWlanOk;
 }
 

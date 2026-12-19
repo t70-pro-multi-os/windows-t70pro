@@ -8,7 +8,9 @@
  * BTIF and WLAN own separate leases on the common CONN island. */
 static const GUID GUID_MTK_CONN_WLAN_INTERFACE_V2 =
     {0x105d3ded,0x17fa,0x40fa,{0x8a,0xc3,0x71,0x1f,0x72,0x58,0x05,0x57}};
-#define MTK_CONN_WLAN_INTERFACE_VERSION 2U
+/* 3: the supplier's ISR masks WPDMA_INT_MSK and the client re-arms it. A
+ * version 2 client never re-arms, so both sides refuse a mismatch. */
+#define MTK_CONN_WLAN_INTERFACE_VERSION 3U
 
 /* Runtime firmware gets the stock Wi-Fi share, above CONN ROM staging. */
 #define MTK_CONN_WLAN_EMI_FIRST 0x2f0000U
@@ -39,8 +41,15 @@ typedef struct {
  * reference until any interrupt and revoke callbacks have returned.
  *
  * Connect GSIV 441 after the client owns WFDMA and has initialized the rings.
- * Interrupt runs at DISPATCH_LEVEL with the accumulated WPDMA status already
- * acknowledged. It may queue local work and must not call into this interface.
+ * GSIV 441 is an exclusive level line driven by WPDMA_INT_STA & WPDMA_INT_MSK.
+ * The supplier's ISR clears WPDMA_INT_MSK, acknowledges WPDMA_INT_STA and
+ * claims the line, so the line stays low until the client sets WPDMA_INT_MSK
+ * again. Interrupt runs at DISPATCH_LEVEL after every claimed interrupt, with
+ * the accumulated WPDMA status (possibly 0). It may queue local work and must
+ * not call into this interface. The client then clears MCU2HOST_SW_INT_STA,
+ * services the rings and re-arms WPDMA_INT_MSK, the order of stock
+ * nicProcessIST and halEnableInterrupt. It leaves the mask clear while it is
+ * not running or faulted, and clears it before SetInterrupt(FALSE).
  *
  * Before revoking the window, the supplier disconnects the interrupt, drains
  * its callback, and calls Revoke at PASSIVE_LEVEL with no supplier lock held.

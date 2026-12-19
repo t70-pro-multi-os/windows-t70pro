@@ -226,6 +226,7 @@ MTK_WLAN_STATUS WlanDriverOwn(MTK_WLAN_CORE *Core);
 void WlanFirmwareOwn(MTK_WLAN_CORE *Core);
 MTK_WLAN_STATUS WlanDmaInit(MTK_WLAN_CORE *Core);
 bool WlanDmaDisable(MTK_WLAN_CORE *Core, bool ResetHif, bool Stall);
+void WlanArmInterrupt(MTK_WLAN_CORE *Core, bool Armed);
 void WlanFirmwareDownloadMode(MTK_WLAN_CORE *Core, bool Enable);
 uint32_t WlanTxFree(const WLAN_RING *Ring);
 MTK_WLAN_STATUS WlanTxReclaim(MTK_WLAN_CORE *Core, WLAN_RING *Ring);

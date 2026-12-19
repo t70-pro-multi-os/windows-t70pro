@@ -99,12 +99,23 @@ static void Fault(void *Context, MTK_WLAN_STATUS Status, uint32_t Stage, uint32_
     ++Seen->Faults;
 }
 
+/* WPDMA_INT_MSK as the core arms it (stock asicPdmaIntMaskConfig): RX 0/1,
+ * TX done of rings 0, 1, 3 and 15, MCU2HOST_SW. */
+#define ARMED 0x200800b3U
+#define INT_MSK(Model) ((Model)->Regs[0x4204 / 4])
+
+/* Each claimed GSIV 441 leaves WPDMA_INT_MSK clear: without the core's
+ * re-arm no later interrupt would arrive and every flow below would stall. */
 static void Service(CONN_MODEL *Model, MTK_WLAN_CORE *Core)
 {
     for (unsigned Round = 0; Round < 10; ++Round) {
+        const uint32_t Claims = Model->IsrClaims;
         const uint32_t Status = ModelTakeInterrupt(Model);
-        if (Status)
+        if (Model->IsrClaims != Claims) {
+            assert(!INT_MSK(Model) && !ModelLineAsserted(Model));
             assert(MtkWlanCoreService(Core, Status) == MtkWlanOk);
+            assert(INT_MSK(Model) == ARMED);
+        }
         ModelAdvance(Model, 1000);
         MtkWlanCoreTick(Core);
     }
@@ -271,6 +282,76 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     assert(MtkWlanCoreStop(Core) == MtkWlanOk && MtkWlanCoreDmaQuiesced(Core));
     assert(!Model->InterruptEnabled && !Model->DownloadErrors && !Model->OwnViolations &&
            !Model->RangeViolations && !Model->IgnoredCommands && !Seen.Faults);
+    assert(Model->IsrClaims && !Model->DisabledArmed && !INT_MSK(Model));
+    free(Dma);
+    free(Emi);
+    free(Core);
+    free(Model);
+}
+
+/* GSIV 441 protocol with MtkConn: its ISR masks WPDMA_INT_MSK and acks
+ * WPDMA_INT_STA; the core clears MCU2HOST_SW_INT_STA, services the rings and
+ * re-arms, but never while it is not started or after a fault; the stop masks
+ * before it asks the owner to disconnect. */
+static void ExerciseInterruptProtocol(const uint8_t *Image, size_t Bytes, uint32_t Adie)
+{
+    CONN_MODEL *Model = calloc(1, sizeof(*Model));
+    MTK_WLAN_CORE *Core = calloc(1, MtkWlanCoreBytes());
+    const uint32_t DmaBytes = MtkWlanCoreDmaBytes(), EmiOffset = 0x2f0000U;
+    uint8_t *Dma = aligned_alloc(4096, (DmaBytes + 4095U) & ~4095U);
+    uint8_t *Emi = calloc(1, 0x400000 - EmiOffset);
+    assert(Model && Core && Dma && Emi);
+    memset(Dma, 0, DmaBytes);
+    ModelInit(Model, Dma, 0x80000000U, DmaBytes, Emi, EmiOffset, 0x400000 - EmiOffset);
+    Model->Image = Image;
+    Model->ImageBytes = Bytes;
+    ModelFirmwareInit(Model);
+    MTK_WLAN_PLATFORM Platform;
+    ModelPlatform(Model, &Platform);
+    MTK_WLAN_DMA_REGION Region = {Dma, Model->DmaBus, DmaBytes};
+    OBSERVED Seen = {0};
+    MTK_WLAN_EVENTS Events = {&Seen, Bss, Scan, Sae, Joined, Left, Receive, Transmitted, Quality, Fault};
+    assert(MtkWlanCoreInit(Core, &Platform, &Events, &Region) == MtkWlanOk);
+
+    // Not started: a service touches nothing and arms nothing.
+    assert(MtkWlanCoreService(Core, 1) == MtkWlanNotReady && !INT_MSK(Model));
+
+    MTK_WLAN_CAPABILITIES Caps;
+    uint32_t Stage = UINT32_MAX;
+    assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage) == MtkWlanOk);
+    assert(Model->InterruptEnabled && INT_MSK(Model) == ARMED);
+    // A completion latched while the front end is not yet running: the ISR
+    // masks, and the line stays low until the first service.
+    Model->InterruptPending |= 1U;
+    assert(ModelLineAsserted(Model));
+    uint32_t Status = ModelTakeInterrupt(Model);
+    assert(Status && Model->IsrClaims == 1 && !INT_MSK(Model) && !ModelLineAsserted(Model));
+    // Masked, the line stays low however long the service takes.
+    assert(!ModelTakeInterrupt(Model) && Model->IsrClaims == 1);
+    assert(MtkWlanCoreService(Core, Status) == MtkWlanOk && INT_MSK(Model) == ARMED);
+    assert(!ModelLineAsserted(Model));
+
+    // A claim that latched no status bit is serviced and re-armed too.
+    INT_MSK(Model) = 0;
+    assert(MtkWlanCoreService(Core, 0) == MtkWlanOk && INT_MSK(Model) == ARMED);
+
+    // Firmware error report (SER): MCU2HOST_SW_INT_STA holds WPDMA_INT_STA
+    // bit 29, so acking WPDMA_INT_STA alone cannot drop the line.
+    Model->SoftwareStatus = 0x4;
+    assert(ModelLineAsserted(Model));
+    Status = ModelTakeInterrupt(Model);
+    assert((Status & (1U << 29)) && !INT_MSK(Model) && !ModelLineAsserted(Model));
+    assert(!ModelTakeInterrupt(Model) && Model->IsrClaims == 2);
+    assert(MtkWlanCoreService(Core, Status) == MtkWlanDeviceError && Seen.Faults == 1);
+    // The core cleared the source but stays masked while faulted.
+    assert(!Model->SoftwareStatus && !INT_MSK(Model) && !ModelLineAsserted(Model));
+    assert(MtkWlanCoreService(Core, Status) == MtkWlanDeviceError && !INT_MSK(Model));
+
+    // The stop masks at WFDMA before it disconnects GSIV 441.
+    INT_MSK(Model) = ARMED;
+    assert(MtkWlanCoreStop(Core) == MtkWlanOk && MtkWlanCoreDmaQuiesced(Core));
+    assert(!Model->InterruptEnabled && !Model->DisabledArmed && !INT_MSK(Model));
+    assert(!Model->OwnViolations && !Model->RangeViolations && Seen.Faults == 1);
     free(Dma);
     free(Emi);
     free(Core);
@@ -289,8 +370,10 @@ int main(int Argc, char **Argv)
         assert(Image && fread(Image, 1, (size_t)Bytes, File) == (size_t)Bytes);
         fclose(File);
         Exercise(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
+        ExerciseInterruptProtocol(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         free(Image);
     }
     puts("MtkWlan station: both firmware images, radio-off scan drain, scan, WPA2/EAPOL, WPA3 SAE forwarding/PMF, key cleanup, and TX passed");
+    puts("MtkWlan GSIV 441: owner ISR masks WPDMA_INT_MSK, service re-arms, SER fault and stop stay masked passed");
     return 0;
 }

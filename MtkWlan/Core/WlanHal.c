@@ -329,6 +329,14 @@ MTK_WLAN_STATUS WlanDmaInit(MTK_WLAN_CORE *Core)
     return MtkWlanOk;
 }
 
+/* GSIV 441 follows WPDMA_INT_STA & WPDMA_INT_MSK. The CONN owner's ISR clears
+ * the mask (stock mtk_axi_interrupt disables the line instead); the service
+ * sets it again once the sources are handled (stock halEnableInterrupt). */
+void WlanArmInterrupt(MTK_WLAN_CORE *Core, bool Armed)
+{
+    WlanWrite(Core, WLAN_REG_INT_MSK, Armed ? InterruptBits() : 0);
+}
+
 void WlanFirmwareDownloadMode(MTK_WLAN_CORE *Core, bool Enable)
 {
     /* asicEnableFWDownload: bypass the DMA scheduler for TX ring 3. */

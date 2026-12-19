@@ -244,6 +244,12 @@ class SetTests(unittest.TestCase):
         self.file("Drivers/MtkWlan/WIFI_RAM_CODE_soc2_2_1e_1.bin", b"1e")
         self.assertEqual(index(self.root)[1], 5)
 
+    def test_conn_ships_with_wlan(self):
+        # WLAN interface 3: an MtkConn update without MtkWlan would leave WLAN unbound.
+        self.add_driver("MtkConn")
+        with self.assertRaisesRegex(ValueError, "ship MtkWlan with MtkConn"):
+            index(self.root)
+
     def test_modem_requires_spm(self):
         self.add_driver("MtkMdm")
         with self.assertRaisesRegex(ValueError, "requires MtkSpm"):

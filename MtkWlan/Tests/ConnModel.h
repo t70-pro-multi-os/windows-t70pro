@@ -41,8 +41,13 @@ typedef struct {
     uint32_t TxDidx[16], RxDidx[2];
     bool StaleRx;                   /* advance DIDX without DMA done */
     uint32_t InterruptPending;
+    /* MCU2HOST_SW_INT_STA (0x41f0, write-1-to-clear). While it has a bit
+     * MCU2HOST_SW_INT_ENA allows, WPDMA_INT_STA bit 29 reads set. */
+    uint32_t SoftwareStatus;
     bool InterruptEnabled;
     uint32_t SetInterruptCalls;
+    uint32_t IsrClaims;             /* GSIV 441 entries the CONN owner claimed */
+    bool DisabledArmed;             /* SetInterrupt(false) with WPDMA_INT_MSK set */
     bool RevokeSetInterrupt;        /* SetInterrupt and EmiWrite fail */
     uint64_t NowUs;
     uint64_t StalledUs;
@@ -118,9 +123,13 @@ typedef struct {
 void ModelInit(CONN_MODEL *Model, volatile uint8_t *DmaVa, uint64_t DmaBus, uint32_t DmaBytes,
                uint8_t *Emi, uint32_t EmiOffset, uint32_t EmiBytes);
 void ModelPlatform(CONN_MODEL *Model, MTK_WLAN_PLATFORM *Platform);
-/* Moves queued RX into rings and returns the acknowledged status bits the
- * CONN owner would hand to MtkWlanCoreService (0 when interrupts are off). */
+/* Moves queued RX into rings. While GSIV 441 is connected and asserted
+ * (WPDMA_INT_STA & WPDMA_INT_MSK), runs the CONN owner's ISR: clears
+ * WPDMA_INT_MSK, acknowledges WPDMA_INT_STA and returns the status it hands
+ * to MtkWlanCoreService. Returns 0 when the line is low or not connected. */
 uint32_t ModelTakeInterrupt(CONN_MODEL *Model);
+/* GSIV 441 level: connected and WPDMA_INT_STA & WPDMA_INT_MSK. */
+bool ModelLineAsserted(CONN_MODEL *Model);
 void ModelAdvance(CONN_MODEL *Model, uint64_t Microseconds);
 
 /* Firmware-generated traffic. */

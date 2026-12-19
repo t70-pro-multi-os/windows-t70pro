@@ -257,7 +257,9 @@ MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
 MTK_WLAN_STATUS MtkWlanCoreStop(MTK_WLAN_CORE *Core);
 /* Caller serializes this query with start and stop. */
 bool MtkWlanCoreDmaQuiesced(const MTK_WLAN_CORE *Core);
-/* Interrupt status bits already acknowledged by the CONN owner. */
+/* Interrupt status bits already acknowledged by the CONN owner, whose ISR
+ * also cleared WPDMA_INT_MSK. Clears MCU2HOST_SW_INT_STA, services the rings
+ * and, while started and not faulted, re-arms WPDMA_INT_MSK. */
 MTK_WLAN_STATUS MtkWlanCoreService(MTK_WLAN_CORE *Core, uint32_t InterruptStatus);
 /* Call about every 100 ms while started: command, scan and join timeouts. */
 void MtkWlanCoreTick(MTK_WLAN_CORE *Core);

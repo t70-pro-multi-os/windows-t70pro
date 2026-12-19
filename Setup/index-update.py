@@ -132,6 +132,9 @@ def build_index(root):
             raise ValueError("Conflicting display providers")
         if "mtkspm.inf" not in seen:
             raise ValueError("GPU package requires MtkSpm")
+    if "mtkconn.inf" in seen and "mtkwlan.inf" not in seen:
+        # WLAN interface 3: the ISR masks WPDMA_INT_MSK and only MtkWlan re-arms it.
+        raise ValueError("MtkConn and MtkWlan share WLAN interface 3; ship MtkWlan with MtkConn")
     if "mtkwlan.inf" in seen:
         if "mtkconn.inf" not in seen:
             raise ValueError("WLAN package requires MtkConn")

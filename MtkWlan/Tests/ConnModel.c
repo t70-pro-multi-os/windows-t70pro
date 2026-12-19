@@ -60,6 +60,13 @@ static uint32_t Reg(CONN_MODEL *Model, uint32_t Offset)
     return Model->Regs[Offset / 4];
 }
 
+/* WPDMA_INT_STA: latched WFDMA bits plus bit 29, a level that follows
+ * MCU2HOST_SW_INT_STA & MCU2HOST_SW_INT_ENA. */
+static uint32_t IntStatus(CONN_MODEL *Model)
+{
+    return Model->InterruptPending | ((Model->SoftwareStatus & Reg(Model, 0x41f4)) ? 1U << 29 : 0);
+}
+
 static bool DmaOn(CONN_MODEL *Model, uint32_t Bit)
 {
     return (Reg(Model, 0x4208) & Bit) != 0;
@@ -142,7 +149,9 @@ static uint32_t Read32(void *Context, uint32_t Offset)
         return 1;
     }
     if (Offset == 0x4200)
-        return Model->InterruptPending;
+        return IntStatus(Model);
+    if (Offset == 0x41f0)
+        return Model->SoftwareStatus;
     if (Offset == 0x4154)
         return Reg(Model, Offset) & 1 ? Reg(Model, Offset) | (1U << 16) : Reg(Model, Offset);
     return Reg(Model, Offset);
@@ -169,6 +178,10 @@ static void Write32(void *Context, uint32_t Offset, uint32_t Value)
     }
     if (Offset == 0x4200) {
         Model->InterruptPending &= ~Value;
+        return;
+    }
+    if (Offset == 0x41f0) {
+        Model->SoftwareStatus &= ~Value;
         return;
     }
     Model->Regs[Offset / 4] = Value;
@@ -239,6 +252,9 @@ static MTK_WLAN_STATUS SetInterrupt(void *Context, bool Enable)
     ++Model->SetInterruptCalls;
     if (Model->RevokeSetInterrupt)
         return MtkWlanRemoved;
+    /* The line must already be masked at WFDMA when the owner disconnects. */
+    if (!Enable && Reg(Model, 0x4204))
+        Model->DisabledArmed = true;
     Model->InterruptEnabled = Enable;
     return MtkWlanOk;
 }
@@ -274,13 +290,22 @@ void ModelInit(CONN_MODEL *Model, volatile uint8_t *DmaVa, uint64_t DmaBus, uint
     ModelFirmwareInit(Model);
 }
 
+bool ModelLineAsserted(CONN_MODEL *Model)
+{
+    return Model->InterruptEnabled && (IntStatus(Model) & Reg(Model, 0x4204)) != 0;
+}
+
 uint32_t ModelTakeInterrupt(CONN_MODEL *Model)
 {
     FillRx(Model);
-    if (!Model->InterruptEnabled)
+    if (!ModelLineAsserted(Model))
         return 0;
-    /* kalDevReadIntStatus: read WPDMA_INT_STA and write the bits back. */
-    const uint32_t Status = Model->InterruptPending & (Reg(Model, 0x4204) | 0xc0000000U);
+    /* MtkConn ConnWlanInterrupt: clear WPDMA_INT_MSK, write the WPDMA_INT_STA
+     * bits back and claim. Bit 29 stays set until MCU2HOST_SW_INT_STA is
+     * cleared; only the mask keeps the line low until the client re-arms. */
+    const uint32_t Status = IntStatus(Model);
+    ++Model->IsrClaims;
+    Model->Regs[0x4204 / 4] = 0;
     Model->InterruptPending &= ~Status;
     return Status;
 }

@@ -30,9 +30,11 @@
 #define CONN_SCO_CONTROL_CLEAR_MASK 0x81600000U
 #define CONN_SCO_CONTROL_TX_UNDERFLOW 0x00800000U
 /* Stock gen4m soc2_1x1 AXI HIF: CONN_HIF PDMA at bus 0x4000 (PCIE_HIF_BASE);
- * WPDMA_INT_STA is write-1-to-clear (kalDevReadIntStatus). A dead CONN bus
+ * WPDMA_INT_STA is write-1-to-clear (kalDevReadIntStatus) and GSIV 441
+ * follows WPDMA_INT_STA & WPDMA_INT_MSK (mt66xx_reg.h). A dead CONN bus
  * reads HIF_DEADFEED_VALUE (kalIsChipDead). */
 #define CONN_WLAN_INT_STATUS_OFFSET 0x4200U
+#define CONN_WLAN_INT_MASK_OFFSET 0x4204U
 #define CONN_WLAN_DEAD_SAMPLE 0xdeadfeedU
 #define CONN_BGF_WAKE_ACK_OFFSET 0x000a2064U
 #define CONN_PRM_RETRY_MS 100U
@@ -96,7 +98,11 @@ typedef struct {
     uint32_t ScoDecoderEpoch;
     BOOLEAN ScoDecoderSynchronized;
     WDFINTERRUPT WakeInterrupt;
+    // A radio may be told about a GSIV 442 wake.
     volatile LONG WakeInterruptReady;
+    // CONN is up, so the ISR may deassert GSIV 442 at CONN. Set after a
+    // successful start; cleared under the interrupt lock before CONN goes down.
+    volatile LONG WakeAckReady;
     // Read by the DIRQL ISR: cached at PrepareHardware, never looked up there.
     MTK_CONN_BOOTSTRAP *Hardware;
     // Always-on INFRACFG_AO+0xF00 (BTCVSD IRQ mask), mapped for the ISR only.
@@ -182,6 +188,15 @@ static VOID ConnSetScoInterruptReady(CONN_DEVICE *Context, BOOLEAN Ready)
 static VOID ConnSetWakeInterruptReady(CONN_DEVICE *Context,BOOLEAN Ready)
 {
     ConnPublishInterruptReady(Context->WakeInterrupt, &Context->WakeInterruptReady,
+                              Context->WakeInterrupt ? Ready : FALSE);
+}
+
+/* Clearing takes the GSIV 442 lock, so no ISR still writes CONN once this
+ * returns: call it before anything powers CONN down. */
+static VOID ConnSetWakeAckReady(CONN_DEVICE *Context, BOOLEAN Ready)
+{
+    if (!Ready && !InterlockedCompareExchange(&Context->WakeAckReady, 0, 0)) return;
+    ConnPublishInterruptReady(Context->WakeInterrupt, &Context->WakeAckReady,
                               Context->WakeInterrupt ? Ready : FALSE);
 }
 
@@ -803,6 +818,8 @@ static NTSTATUS NTAPI BtifRelease(PVOID InterfaceContext, ULONGLONG Token, BOOLE
             if (Status == STATUS_SUCCESS && ScoStatus != STATUS_SUCCESS) Status = ScoStatus;
         }
         if (!Quiesced) {
+            // CONN stays up until D0Exit, so GSIV 442 is still deasserted
+            // there (WakeAckReady); only the radio delivery stops.
             Context->Ready = FALSE;
             ConnSetScoInterruptReady(Context, FALSE);
             ConnSetWakeInterruptReady(Context, FALSE);
@@ -1079,6 +1096,7 @@ VOID ConnProviderRemoved(WDFIOTARGET Target)
         Context->Ready = FALSE;
         ConnSetScoInterruptReady(Context, FALSE);
         ConnSetWakeInterruptReady(Context, FALSE);
+        ConnSetWakeAckReady(Context, FALSE);
         Context->ProviderLost = TRUE;
         ConnInvalidateAcpiReadyLocked(Device, Context, FALSE);
         ConnRadioDetach(Context);
@@ -1619,20 +1637,25 @@ static NTSTATUS NTAPI ScoPcmRelease(PVOID Context, ULONGLONG Token)
     return ScoReleaseMode(Context, Token, TRUE);
 }
 
-/* The stock MT6789 BGF handler deasserts GSIV 442 at 0x180a2064 and
- * schedules its transport worker after clearing the level. */
+/* The stock MT6789 BGF handler (wmt_plat_bgf_irq_isr) deasserts GSIV 442 at
+ * 0x180a2064 and claims the line whenever it runs, then schedules its
+ * transport worker. GSIV 442 is an exclusive level line: while CONN is up it
+ * is deasserted and claimed even when no radio listens (a BTIF client that
+ * left without quiescing leaves CONN up until D0Exit). Only a CONN that is
+ * down is left alone; every path that powers it down clears WakeAckReady
+ * under this ISR's lock first. */
 BOOLEAN ConnWakeInterrupt(WDFINTERRUPT Interrupt, ULONG MessageId)
 {
     UNREFERENCED_PARAMETER(MessageId);
     CONN_DEVICE *Context = ConnDevice(WdfInterruptGetDevice(Interrupt));
     MTK_CONN_BOOTSTRAP *Hardware = Context->Hardware;
-    if (!InterlockedCompareExchange(&Context->WakeInterruptReady, 0, 0) ||
-        !Hardware || !Hardware->Window)
+    if (!InterlockedCompareExchange(&Context->WakeAckReady, 0, 0) || !Hardware || !Hardware->Window)
         return FALSE;
     volatile ULONG *Ack = (volatile ULONG *)(Hardware->Window + CONN_BGF_WAKE_ACK_OFFSET);
     WRITE_REGISTER_ULONG(Ack, 1);
     KeMemoryBarrier();
-    KeInsertQueueDpc(&Context->RadioWakeDpc, NULL, NULL);
+    if (InterlockedCompareExchange(&Context->WakeInterruptReady, 0, 0))
+        KeInsertQueueDpc(&Context->RadioWakeDpc, NULL, NULL);
     return TRUE;
 }
 
@@ -1649,16 +1672,37 @@ static VOID ConnRadioWakeDpc(PKDPC Dpc, PVOID ServiceContext, PVOID Argument1, P
     KeReleaseSpinLock(&Context->RadioWakeLock, Irql);
 }
 
+static BOOLEAN ConnWlanSampleDead(ULONG Sample)
+{
+    return Sample == MAXULONG || Sample == CONN_WLAN_DEAD_SAMPLE;
+}
+
+/* GSIV 441 is an exclusive level line driven by WPDMA_INT_STA & WPDMA_INT_MSK,
+ * and MCU2HOST_SW_INT_STA holds its bit 29 until the client clears it. Stock
+ * mtk_axi_interrupt masks the line (disable_irq_nosync) and claims it; the
+ * service thread acks the sources, then enable_irq. Here the mask is at the
+ * device: clear WPDMA_INT_MSK, ack WPDMA_INT_STA, claim, and let the client
+ * re-arm WPDMA_INT_MSK after its service (WlanInterface.h). The line is
+ * connected only while the client holds driver own, and every client stop
+ * masks and disconnects it before CONN goes down, so a dead sample means no
+ * source here is reachable to mask. */
 BOOLEAN ConnWlanInterrupt(PKINTERRUPT Interrupt, PVOID ServiceContext)
 {
     UNREFERENCED_PARAMETER(Interrupt);
     CONN_DEVICE *Context = ServiceContext;
-    volatile ULONG *Status = (volatile ULONG *)(Context->Hardware->Window + CONN_WLAN_INT_STATUS_OFFSET);
+    volatile UCHAR *Window = Context->Hardware->Window;
+    volatile ULONG *Status = (volatile ULONG *)(Window + CONN_WLAN_INT_STATUS_OFFSET);
+    volatile ULONG *Mask = (volatile ULONG *)(Window + CONN_WLAN_INT_MASK_OFFSET);
     ULONG Sample = READ_REGISTER_ULONG(Status);
-    if (!Sample || Sample == MAXULONG || Sample == CONN_WLAN_DEAD_SAMPLE) {
-        return FALSE;
-    }
-    WRITE_REGISTER_ULONG(Status, Sample);
+    if (ConnWlanSampleDead(Sample)) return FALSE;
+    ULONG Enabled = READ_REGISTER_ULONG(Mask);
+    if (ConnWlanSampleDead(Enabled)) return FALSE;
+    // Nothing latched and nothing that could assert the line: not ours.
+    if (!Sample && !Enabled) return FALSE;
+    if (Enabled) WRITE_REGISTER_ULONG(Mask, 0);
+    if (Sample) WRITE_REGISTER_ULONG(Status, Sample);
+    // Read back so both posted writes reach CONN before the EOI.
+    (void)READ_REGISTER_ULONG(Mask);
     KeMemoryBarrier();
     InterlockedOr(&Context->WlanPending, (LONG)Sample);
     KeInsertQueueDpc(&Context->WlanDpc, NULL, NULL);
@@ -1671,10 +1715,10 @@ static VOID ConnWlanDpc(PKDPC Dpc, PVOID ServiceContext, PVOID Argument1, PVOID 
     UNREFERENCED_PARAMETER(Argument1);
     UNREFERENCED_PARAMETER(Argument2);
     CONN_DEVICE *Context = ServiceContext;
+    // The ISR left WPDMA_INT_MSK clear: the client re-arms it, so it hears
+    // every claimed interrupt, also one that latched no status bit.
     ULONG Pending = (ULONG)InterlockedExchange(&Context->WlanPending, 0);
-    if (Pending) {
-        Context->WlanClient.Interrupt(Context->WlanClient.Context, Pending);
-    }
+    Context->WlanClient.Interrupt(Context->WlanClient.Context, Pending);
 }
 
 /* End a step that leaves CONN off: close its attempt, or record the failure
@@ -1745,6 +1789,7 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     MtkScoStreamStop(&Context->ScoStream);
     Context->WakeInterrupt = NULL;
     Context->WakeInterruptReady = 0;
+    Context->WakeAckReady = 0;
     Context->Hardware = &Driver->Hardware;
     Context->ScoIrqMask = NULL;
     Context->WlanInterrupt = NULL;
@@ -1838,6 +1883,7 @@ static NTSTATUS ConnEnterOff(WDFDEVICE Device, BOOLEAN Stop)
     ConnInvalidateAcpiReadyLocked(Device, Context, TRUE);
     NTSTATUS Status = STATUS_DEVICE_NOT_READY;
     if (ProvidersAvailable(Context)) {
+        if (Stop && !Driver->BtifToken) ConnSetWakeAckReady(Context, FALSE);
         Status = Driver->BtifToken ? STATUS_DEVICE_BUSY :
                  Stop ? MtkConnStop(&Driver->Hardware) : STATUS_SUCCESS;
     }
@@ -1962,6 +2008,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
                            "MtkConn: WLAN runtime EMI A-die %04lx status %08lx\n", Hardware->Adie, (ULONG)WlanStatus);
             }
             Context->Ready = Status == STATUS_SUCCESS;
+            if (Context->Ready) ConnSetWakeAckReady(Context, TRUE);
             ConnSetScoInterruptReady(Context, Context->Ready);
             ConnSetWakeInterruptReady(Context, Context->Ready);
             if (Context->Ready) {
@@ -2222,6 +2269,9 @@ NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     ConnAttemptClose(Device, STATUS_REQUEST_ABORTED, (ULONG)Target, FALSE);
     RevokeWlanClient(Device, TRUE);
     ConnSetWakeInterruptReady(Context, FALSE);
+    // KMDF has disconnected GSIV 442 by now. CONN may go down below, or lose
+    // power in a sleep state, before the next start sets this again.
+    ConnSetWakeAckReady(Context, FALSE);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     NTSTATUS ScoStatus = ConnQuiesceSco(Context,
         Target != WdfPowerDevicePrepareForHibernation && ProvidersAvailable(Context));
@@ -2261,6 +2311,7 @@ VOID ConnSurpriseRemoval(WDFDEVICE Device)
     CONN_DEVICE *Context = ConnDevice(Device);
     ConnSetScoInterruptReady(Context, FALSE);
     ConnSetWakeInterruptReady(Context, FALSE);
+    ConnSetWakeAckReady(Context, FALSE);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->Ready = FALSE;
     Context->SurpriseRemoved = TRUE;
@@ -2285,6 +2336,7 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     RevokeWlanClient(Device, FALSE);
     ConnSetScoInterruptReady(Context, FALSE);
     ConnSetWakeInterruptReady(Context, FALSE);
+    ConnSetWakeAckReady(Context, FALSE);
     WDFIOTARGET Targets[ConnProviderCount];
     PDEVICE_OBJECT Providers[ConnProviderCount];
     WdfWaitLockAcquire(Driver->Lock, NULL);
