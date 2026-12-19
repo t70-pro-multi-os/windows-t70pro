@@ -9,8 +9,14 @@ The board owner must lease sole function-mode access, drain the prior
 owner/DMA/QMU, retain the MMIO mapping and clocks through release, and
 qualify the direct mux, sink/UFP, external VBUS, boost off, and data-line
 release. Ready returns the provider's current evidence at DISPATCH_LEVEL.
-The function child owns GSIV160 and masks the PIO L1 groups until its
-worker drains the TX, RX and common interrupts. The worker repeats the
+The function child owns GSIV160, an exclusive level line, and masks the
+L1 groups until its worker drains the TX, RX and common interrupts.
+Whenever the lease's L1 registers answer and an enabled group is
+pending, the ISR masks every group and claims the interrupt, also
+before EvtInterruptEnable, after the D0 exit mask, after a fault and for
+groups it does not own; only a live child queues its DPC. Every L1 write
+drops the groups it does not own. EvtInterruptDisable masks again under
+the interrupt lock before KMDF disconnects the line. The worker repeats the
 connector and BAT0 check before requesting the pull-up. The provider
 serializes the SOFTCONN write with lease revocation.
 
@@ -35,7 +41,8 @@ Build with the pinned WDK from the repository root.
     python3 Windows/MtkUsbFunction/build.py --output-dir PATH --test
 
 The build produces an unsigned SYS and a link map. The optional test runs
-the actual ARM64 transfer callbacks against a synthetic controller.
+the actual ARM64 transfer callbacks against a synthetic controller, and
+the interrupt callbacks against a model of the provider's L1 registers.
 Once the board's URS PDO and peer are integrated, --urs-parent-hid renders
 an INF for the function child. The USB function composition is configured
 separately.

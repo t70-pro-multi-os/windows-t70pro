@@ -43,6 +43,7 @@ typedef struct {
    * the controller and prove pull-up off before it gives anyone the MMIO. */
   VOID (NTAPI *Release)(PVOID Context, ULONGLONG Token, BOOLEAN Clean);
   /* DIRQL-safe ordered 32-bit reads at 0xa0/0xa4 and writes at 0xa4 only.
+   * A write carries only the PIO groups (0x07); the provider refuses others.
    * The token and mapping stay valid until Release, including revocation. */
   BOOLEAN (NTAPI *ReadL1)(PVOID Context, ULONGLONG Token, ULONG Offset, PULONG Value);
   BOOLEAN (NTAPI *WriteL1)(PVOID Context, ULONGLONG Token, ULONG Offset, ULONG Value);

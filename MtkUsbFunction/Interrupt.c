@@ -12,51 +12,60 @@ static EVT_WDF_INTERRUPT_ENABLE FnInterruptEnable;
 static EVT_WDF_INTERRUPT_DISABLE FnInterruptDisable;
 static EVT_WDF_INTERRUPT_SYNCHRONIZE FnInterruptSync;
 
-/* The interrupt lock protects the entire mask RMW. Interrupt routines never
- * acquire the transfer lock. The token is valid until interrupt rundown. */
-static BOOLEAN FnSetL1(FN_DEVICE *D, ULONG Mask, ULONG Groups)
+static BOOLEAN FnReadL1(FN_DEVICE *D, ULONG Offset, PULONG Value)
+{
+  return D->Peer.ReadL1(D->Peer.Header.Context, D->Lease.Token, Offset, Value) && *Value != MAXULONG;
+}
+
+/* The interrupt lock protects the entire mask write. Interrupt routines never
+ * acquire the transfer lock. The token is valid until interrupt rundown.
+ * L1INTM holds exactly Groups afterwards: a level-1 group this child does not
+ * own (DMA, QMU, ...) has nobody to acknowledge it, so every write drops it,
+ * as MtkUsb does. The provider refuses values outside the PIO groups. */
+static BOOLEAN FnSetL1(FN_DEVICE *D, ULONG Groups)
 {
   ULONG Verify;
-  return D->Peer.WriteL1(D->Peer.Header.Context, D->Lease.Token, FN_L1INTM,
-                         (Mask & ~FN_L1_OWNED) | Groups) &&
-         D->Peer.ReadL1(D->Peer.Header.Context, D->Lease.Token, FN_L1INTM, &Verify) &&
-         Verify != MAXULONG && (Verify & FN_L1_OWNED) == Groups;
+  return D->Peer.WriteL1(D->Peer.Header.Context, D->Lease.Token, FN_L1INTM, Groups) &&
+         FnReadL1(D, FN_L1INTM, &Verify) && Verify == Groups;
 }
 
 static BOOLEAN FnChangeL1(FN_DEVICE *D, ULONG Groups)
 {
-  ULONG Read;
-  if (D->Peer.ReadL1(D->Peer.Header.Context, D->Lease.Token, FN_L1INTM, &Read) &&
-      Read != MAXULONG && FnSetL1(D, Read, Groups)) return TRUE;
-
+  if (FnSetL1(D, Groups)) return TRUE;
   InterlockedExchange(&D->IrqFault, 1);
   InterlockedExchange(&D->IrqLive, 0);
   return FALSE;
 }
 
+/* GSIV160 is an exclusive level line driven by L1INTS & L1INTM. The GIC
+ * re-delivers a line the ISR refuses at once, so a FALSE return while the
+ * controller still asserts it keeps the CPU at DIRQL for good (0x133 with a
+ * random victim, a black screen or a hang). Whenever the lease's registers
+ * answer and an enabled group is pending, every group is masked and the
+ * interrupt claimed, whatever the state: before EvtInterruptEnable, after the
+ * D0 exit mask, after a fault, and for groups this child does not own. The
+ * core owns INTRUSB/INTRTX/INTRRX and their acknowledgement, so only a live
+ * child queues the DPC that runs its worker; the worker rearms the owned
+ * groups. FALSE means nothing enabled was pending (nothing was masked), or
+ * the registers did not answer at all, which a live child treats as a fault. */
 static BOOLEAN FnInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageId)
 {
   FN_DEVICE *D = FnDeviceContext(WdfInterruptGetDevice(Interrupt));
   ULONG Status, Mask;
   UNREFERENCED_PARAMETER(MessageId);
-  if (!D->IrqLive) return FALSE;
-  if (!D->Peer.ReadL1(D->Peer.Header.Context, D->Lease.Token, FN_L1INTS, &Status) ||
-      !D->Peer.ReadL1(D->Peer.Header.Context, D->Lease.Token, FN_L1INTM, &Mask) ||
-      Status == MAXULONG || Mask == MAXULONG) {
+  BOOLEAN Live = FnInterruptUsable(D);
+  if (!FnReadL1(D, FN_L1INTS, &Status) || !FnReadL1(D, FN_L1INTM, &Mask)) {
+    /* No proof of any source. Try a blind mask; a live worker fails the link. */
+    (VOID)D->Peer.WriteL1(D->Peer.Header.Context, D->Lease.Token, FN_L1INTM, 0);
     InterlockedExchange(&D->IrqFault, 1);
-    (VOID)FnChangeL1(D, 0);
-    InterlockedExchange(&D->IrqLive, 0);
-    (VOID)WdfDpcEnqueue(D->IrqDpc);
-    return FALSE;  /* No proof of an owned source. */
+    if (InterlockedExchange(&D->IrqLive, 0)) (VOID)WdfDpcEnqueue(D->IrqDpc);
+    return FALSE;
   }
-  if (!(Status & Mask & FN_L1_OWNED)) return FALSE;
-  InterlockedIncrement(&D->IrqEpoch);
-  if (!FnSetL1(D, Mask, 0)) {
-    InterlockedExchange(&D->IrqFault, 1);
-    InterlockedExchange(&D->IrqLive, 0);
-  }
-  /* The core owns INTRUSB/INTRTX/INTRRX, including acknowledgement. */
-  (VOID)WdfDpcEnqueue(D->IrqDpc);
+  if (!(Status & Mask)) return FALSE;
+  if (Live) InterlockedIncrement(&D->IrqEpoch);
+  (VOID)FnChangeL1(D, 0);
+  /* A failed mask also ends Live; the worker then fails the link. */
+  if (Live) (VOID)WdfDpcEnqueue(D->IrqDpc);
   return TRUE;
 }
 
@@ -77,14 +86,18 @@ static NTSTATUS FnInterruptEnable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
   return STATUS_SUCCESS;
 }
 
+/* KMDF calls this under the interrupt lock before it disconnects the line,
+ * in D0 exit and in a post-interrupt D0 entry failure. Mask every group while
+ * the lease still holds the registers, live or not, so the line cannot be
+ * left asserted for the next role's child. A mask failure is sticky and is
+ * passed to Release as dirty. */
 static NTSTATUS FnInterruptDisable(WDFINTERRUPT Interrupt, WDFDEVICE Device)
 {
   FN_DEVICE *D = FnDeviceContext(Device);
   UNREFERENCED_PARAMETER(Interrupt);
-  if (InterlockedExchange(&D->IrqLive, 0) && D->Lease.Token)
-    (VOID)FnChangeL1(D, 0);
+  InterlockedExchange(&D->IrqLive, 0);
+  if (D->Lease.Token) (VOID)FnChangeL1(D, 0);
   InterlockedExchange(&D->IrqEnabled, 0);
-  /* A mask failure is sticky and is passed to Release as dirty. */
   return STATUS_SUCCESS;
 }
 

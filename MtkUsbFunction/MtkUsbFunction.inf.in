@@ -5,7 +5,7 @@ Signature="$WINDOWS NT$"
 Class=USBFunctionController
 ClassGuid={bbbe8734-08fa-4966-b6a6-4e5ad010cdd7}
 Provider=%Provider%
-DriverVer=12/16/2026,0.1.0.2
+DriverVer=12/19/2026,0.1.0.3
 CatalogFile=MtkUsbFunction.cat
 PnpLockdown=1
 

@@ -38,7 +38,7 @@ def main():
     inputs = [*sources, HERE / "UsbFunction.h", HERE / "Peer.h", backend / "FunctionCore.h",
               Path(__file__).resolve(), HERE / "MtkUsbFunction.inf.in"]
     if args.test:
-        inputs.append(HERE / "TransferTest.c")
+        inputs.extend([HERE / "TransferTest.c", HERE / "InterruptTest.c"])
     if any(not p.is_file() for p in inputs):
         parser.error("--backend-dir must contain FunctionCore.c and FunctionCore.h")
     ufx_headers = wdk.WDK / f"Include/{wdk.VERSION}/km/ufx/1.1"
@@ -85,6 +85,34 @@ def main():
             ]
             test_report.write_text(json.dumps(evidence, indent=2) + "\n")
             report["transfer_tests"] = test_report.name
+
+            irq_test = HERE / "InterruptTest.c"
+            irq_objects = wdk.compile_kernel(work, [irq_test],
+                extra=["/I" + str(backend), "/imsvc" + str(ufx_headers), "/GS-", "/D_NTOSKRNL_"])
+            irq_exe = work / "MtkUsbFunctionInterruptTests.exe"
+            wdk.run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/entry:TestMain",
+                    "/nodefaultlib", "/opt:ref", "/out:" + str(irq_exe), *irq_objects,
+                    wdk.KM / "ntoskrnl.lib", wdk.KM / "libcntpr.lib")
+            irq_report = work / "interrupt-tests.json"
+            wdk.run(test_python, HERE.parent / "test-request.py", irq_exe,
+                    "--test-name", "MtkUsbFunctionInterrupt", "--report", irq_report,
+                    "--production-source", HERE / "Interrupt.c", "--test-source", irq_test)
+            evidence = json.loads(irq_report.read_text())
+            evidence["scope"] = ("ARM64 GSIV160 ISR, enable, disable and mask synchronization with the "
+                                 "role provider's L1 accessors modeled.")
+            evidence["coverage"] = [
+                "An enabled group asserting before EvtInterruptEnable is masked and claimed without a DPC.",
+                "Enable and every later mask write drop level-1 groups the child does not own.",
+                "A live owned event masks every group, bumps the epoch and queues one DPC; a stale rearm is refused.",
+                "A foreign group asserting while live is masked and claimed; the rearm leaves the PIO groups only.",
+                "Nothing enabled pending is unclaimed and writes nothing.",
+                "A mask that does not take faults the child once and later interrupts retry it, claimed.",
+                "Unreadable or all-ones L1 registers are unclaimed with a blind mask and one fault DPC.",
+                "The D0 exit close and EvtInterruptDisable mask whether or not the child is live.",
+                "After the lease is released the ISR and disable leave the controller untouched.",
+            ]
+            irq_report.write_text(json.dumps(evidence, indent=2) + "\n")
+            report["interrupt_tests"] = irq_report.name
         if any(wdk.sha256(p) != source_hashes[str(p)] for p in inputs):
             raise SystemExit("UFX wrapper or backend changed during build")
         report["scope"] = "Unsigned ARM64 UFX 1.1 client with the real MUSB function core."
@@ -96,8 +124,8 @@ def main():
         shutil.copyfile(image, args.output_dir / image.name)
         shutil.copyfile(link_map, args.output_dir / link_map.name)
         if args.test:
-            shutil.copyfile(test_report, args.output_dir / test_report.name)
-            shutil.copyfile(exe, args.output_dir / exe.name)
+            for artifact in (test_report, exe, irq_report, irq_exe):
+                shutil.copyfile(artifact, args.output_dir / artifact.name)
         if args.urs_parent_hid:
             inf = (HERE / "MtkUsbFunction.inf.in").read_text()
             (args.output_dir / "MtkUsbFunction.inf").write_text(inf.replace("@URS_PARENT_HID@", args.urs_parent_hid))
