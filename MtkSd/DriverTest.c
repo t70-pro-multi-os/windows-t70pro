@@ -2100,6 +2100,8 @@ WriteErrors(void)
     CardState = SD_STATE_TRAN;
 }
 
+static void Transition(PSDPORT_SAVE_CONTEXT Callback);
+
 /* Hand the pending StartTransfer of a PIO read its blocks, one per round. */
 static void
 FinishPioRead(ULONG Before, USHORT Blocks)
@@ -2257,6 +2259,90 @@ RecoveryExhausted(void)
     CheckCompletion(Before, STATUS_IO_TIMEOUT);
     CHECK(Commands == CommandsBefore + 1 && !Slot->Faulted && Slot->DataBytes == 0);
     CardModel = FALSE;
+}
+
+/* An SG read completes only once the engine has stopped: the port unmaps and
+ * flushes the caller's pages when the request completes, so a request may
+ * not complete while the engine can still write them (msdc_dma_stop before
+ * msdc_request_done). A bounce read may complete with STOP stuck
+ * (TimeoutAndRemoval); the common buffer stays allocated. */
+static union {
+    SCATTER_GATHER_LIST List;
+    UCHAR Bytes[sizeof(SCATTER_GATHER_LIST) + 2 * sizeof(SCATTER_GATHER_ELEMENT)];
+} LiveSg;
+
+static void
+BeginSgRead(void)
+{
+    const ULONG Before = Completions;
+
+    PrepareRead(512, 4, TRUE);
+    Request.Command.TransferMethod = SdTransferMethodSgDma;
+    Request.Command.DataBuffer = NULL;
+    Request.Command.ScatterGatherList = &LiveSg.List;
+    LiveSg.List.NumberOfElements = 2;
+    LiveSg.List.Elements[0].Address.QuadPart = 0x81000000LL;
+    LiveSg.List.Elements[0].Length = 0x400U;
+    LiveSg.List.Elements[1].Address.QuadPart = 0x81003000LL;
+    LiveSg.List.Elements[1].Length = 0x400U;
+    CHECK(Issue() == STATUS_PENDING);
+    Registers[TEST_RESPONSE / 4] = 0;
+    Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
+    Tick(1);
+    CHECK(Completions == Before + 1 && CompletionStatus == STATUS_SUCCESS && Slot->Dma.Phase == MtkSdDmaRunning);
+    Request.Type = SdRequestTypeStartTransfer;
+    Request.Command.Index = 0;
+    CHECK(Issue() == STATUS_PENDING);
+}
+
+static void
+ReleaseStop(void)
+{
+    StopStuck = FALSE;
+    Registers[TEST_DMA_CONTROL / 4] &= ~2U;
+    Registers[MSDC_DMA_CFG / 4] &= ~1U;
+}
+
+static void
+SgDrainOrdering(void)
+{
+    ULONG Before;
+
+    BeginSgRead();
+    Before = Completions;
+    StopStuck = TRUE;
+    Tick((ULONG)(SD_DATA_TIMEOUT_100NS / 10000ULL));
+    CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaDraining && Timer);
+    Tick(10);
+    CHECK(Completions == Before && Slot->DrainTimedOut && Slot->Dma.Phase == MtkSdDmaDraining &&
+          Slot->ActiveRequest == &Request && Timer && !Slot->Faulted);
+    for (ULONG Pass = 0; Pass < 5; ++Pass) {
+        Tick(1);
+    }
+    CHECK(Completions == Before && Slot->ActiveRequest == &Request);
+    ReleaseStop();
+    Tick(1);
+    CheckCompletion(Before, STATUS_IO_TIMEOUT);
+    CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && !Slot->Faulted && !Timer);
+    CHECK(Request.Command.BlockCount == 4);
+
+    /* Suspend with the engine still running: the SG read is held until STOP
+     * finishes, then fails as a power transition does. */
+    BeginSgRead();
+    Before = Completions;
+    StopStuck = TRUE;
+    Transition(Api.SaveContext);
+    CHECK(Slot->ResumeFailed && Queued && Slot->Dma.Phase == MtkSdDmaDraining);
+    Tick(0);
+    CHECK(Completions == Before && Slot->ActiveRequest == &Request && Timer);
+    Tick(1);
+    CHECK(Completions == Before && Timer);
+    ReleaseStop();
+    Tick(1);
+    CheckCompletion(Before, STATUS_DEVICE_POWER_FAILURE);
+    CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && !Timer);
+    Transition(Api.RestoreContext);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->ResumeFailed);
 }
 
 static void
@@ -3003,6 +3089,7 @@ TestMain(void)
     WriteErrors();
     RecoveryRetry();
     RecoveryExhausted();
+    SgDrainOrdering();
     PowerTransitions();
     ResetAfterCardRemoval();
     TimeoutAndRemoval();

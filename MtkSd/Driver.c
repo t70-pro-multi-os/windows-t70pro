@@ -1782,11 +1782,40 @@ ServiceSlot(MTK_SD_SLOT *Slot, NTSTATUS *Result)
         goto Exit;
     }
     if (Slot->Suspended || Slot->ResumeFailed) {
+        Slot->WaitingForBus = FALSE;
+        Slot->Recovery = SdRecoveryIdle;
+        (void)MtkSdUpdateCommand(&Slot->Command, 0, MtkSdDmaCancel);
+        /* The engine may still write the caller's pages: an SG request waits
+         * for STOP, then for a reset of MSDC1, then for SDPORT's request
+         * timeout and host reset. */
+        if (Slot->Dma.Phase != MtkSdDmaIdle && Slot->HostClockOpen &&
+            Slot->DataTransferMethod == SdTransferMethodSgDma && Slot->ActiveRequest != NULL) {
+            (void)MtkSdUpdateDma(&Slot->Dma, 0, MtkSdDmaCancel);
+            Now = SlotTime(Slot);
+            if (Slot->Dma.Phase != MtkSdDmaIdle && !Slot->DrainTimedOut) {
+                if (Slot->DrainDeadline == 0) {
+                    Slot->DrainDeadline = Now + SD_DMA_STOP_TIMEOUT_100NS;
+                } else if (Now >= Slot->DrainDeadline) {
+                    (void)ResetHw(Slot);
+                    (void)MtkSdUpdateDma(&Slot->Dma, 0, MtkSdDmaCancel);
+                    if (Slot->Dma.Phase != MtkSdDmaIdle) {
+                        Slot->DrainTimedOut = TRUE;
+                        PassNote(Slot, STATUS_IO_TIMEOUT, SD_NOTE_RECOVERY(5, Slot->BlockCommand.Index));
+                    }
+                }
+            }
+            if (Slot->Dma.Phase != MtkSdDmaIdle) {
+                if (!Slot->DrainTimedOut) {
+                    Schedule(Slot, 0);
+                }
+                goto Exit;
+            }
+        } else if (Slot->Dma.Phase != MtkSdDmaIdle && Slot->HostClockOpen) {
+            (void)MtkSdUpdateDma(&Slot->Dma, 0, MtkSdDmaCancel);
+        }
         Completion = Slot->ActiveRequest;
         Slot->ActiveRequest = NULL;
-        Slot->WaitingForBus = FALSE;
         Status = Slot->CardRemoved ? STATUS_NO_MEDIA_IN_DEVICE : STATUS_DEVICE_POWER_FAILURE;
-        MtkSdUpdateCommand(&Slot->Command, 0, MtkSdDmaCancel);
         ResetDataState(Slot);
         goto Exit;
     }
@@ -1926,8 +1955,13 @@ ServiceSlot(MTK_SD_SLOT *Slot, NTSTATUS *Result)
                 Slot->RecoveryOver = TRUE;
             }
         }
+        /* A data request completes only once the engine has stopped
+         * (msdc_dma_stop): SG DMA writes the caller's pages, which SDPORT
+         * unmaps and flushes when the request completes. A bounce transfer
+         * may complete with STOP stuck; the common buffer stays allocated. */
         if (Slot->DataStatus != STATUS_PENDING && Slot->ActiveRequest != NULL &&
-            (Slot->Dma.Phase == MtkSdDmaIdle || Now >= Slot->DrainDeadline)) {
+            (Slot->Dma.Phase == MtkSdDmaIdle ||
+             (Slot->DrainTimedOut && Slot->DataTransferMethod != SdTransferMethodSgDma))) {
             Completion = Slot->ActiveRequest;
             Slot->ActiveRequest = NULL;
             Status = Slot->DataStatus;
@@ -1950,7 +1984,7 @@ Arm:
     Sources = ArmWake(Slot);
     if (Slot->Command.Phase != MtkSdCommandIdle || Slot->Recovery != SdRecoveryIdle ||
         (Slot->DataBytes != 0 && (Slot->DataStatus == STATUS_PENDING ||
-          (Slot->Dma.Phase == MtkSdDmaDraining && Now < Slot->DrainDeadline)))) {
+                                  Slot->Dma.Phase != MtkSdDmaIdle))) {
         Schedule(Slot, Sources);
     }
 Exit:

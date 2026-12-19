@@ -232,7 +232,9 @@ data left in the FIFO resets it first (`msdc_start_command`). No error
 latches the slot any more: `Faulted` is set only when MSDC1 does not come out
 of reset, by a failed bus operation, or when dumpsdport gives up on a
 request, and a host reset or card power-on clears it. A transfer whose
-DMA STOP does not finish fails and MSDC1 is reset.
+DMA STOP does not finish fails and MSDC1 is reset. A bounce-buffer transfer
+then completes; a scatter/gather transfer waits until the engine stops,
+because SDPORT unmaps the caller's pages when the request completes.
 
 An otherwise valid request that encounters `CMDBUSY`, or `SDCBUSY` for a
 data or R1b command, keeps its pending SDPORT request while the DPC polls
@@ -265,8 +267,8 @@ They cover ACPI input and reply validation, power/clock order, commands,
 write-protect and transfer errors, card replacement before DMA, cancellation,
 and SDPORT save and restore with retained and lost controller state. They
 also cover recovery of read, write and command CRC errors, recovery that
-runs out of re-sends or gets no CMD13 answer, and recovery ended by a host
-reset or a removal.
+runs out of re-sends or gets no CMD13 answer, recovery ended by a host reset
+or a removal, and a scatter/gather read held until its DMA stops.
 With a DMA engine that cannot be stopped, the driver reports the timeout
 and retains its buffer until the hardware becomes idle. On removal in
 this state it retains the allocation to avoid writes into released memory.
