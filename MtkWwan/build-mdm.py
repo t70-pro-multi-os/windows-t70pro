@@ -80,7 +80,7 @@ def main():
                 SDK / f"Include/{VERSION}/shared/netcx/shared/1.0"]
     libs = [KMDF_LIB / "wdfdriverentry.lib", KMDF_LIB / "wdfldr.lib",
             KM / f"netcx/kmdf/adapter/{NETCX}/netadaptercxstub.lib", KM / f"mbbcx/{MBBCX}/mbbcxstub.lib",
-            KM / "ntoskrnl.lib", KM / "hal.lib", KM / "libcntpr.lib",
+            KM / "ntoskrnl.lib", KM / "hal.lib", KM / "libcntpr.lib", KM / "volatileaccessk.lib",
             KM / "bufferoverflowfastfailk.lib", KM / "cng.lib"]
     inf = PORT / "MtkMdm.inf"
     if r"Install,ACPI\HANA67B8" not in inf.read_text() or r"%13%\MtkMdm.sys" not in inf.read_text():

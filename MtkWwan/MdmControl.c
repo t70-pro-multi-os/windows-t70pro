@@ -17,10 +17,15 @@
 
 static GUID PrmHandler = MTK_MD_PRM_HANDLER_GUID;
 
+/* LK tags and modem shared memory are DRAM. Stock ccci_util_lib_fo.c maps
+ * them with ioremap_wc (or vmap with pgprot_writecombine): Normal
+ * non-cacheable memory. PAGE_NOCACHE would make them Device memory, where the
+ * unaligned tail of a generic memcpy/memset (the HS1 feature-record reply,
+ * the CCISM and ring clears) raises an alignment fault. */
 static void *Map(uint64_t Address, uint32_t Bytes, ULONG Access)
 {
     PHYSICAL_ADDRESS Physical = {.QuadPart = (LONGLONG)Address};
-    return MmMapIoSpaceEx(Physical, Bytes, Access | PAGE_NOCACHE);
+    return MmMapIoSpaceEx(Physical, Bytes, Access | PAGE_WRITECOMBINE);
 }
 
 static int ReadCcif(void *Context, uint32_t Offset, uint32_t *Value)
