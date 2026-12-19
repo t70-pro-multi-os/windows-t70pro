@@ -38,3 +38,22 @@ USB 파일 전송을 포함할 때는 MtkUsbMtpFunction INF와 T70UsbMtp.exe를
 카탈로그에서 같은 서명된 바이너리를 사용합니다.
 
 그다음 `python3 Windows/Setup/make-kit.py --drivers <작업 폴더>/signed-drivers --out <키트>`.
+
+## 이미 설치된 시험 인증서로 맥에서 서명 (`sign-hvf.py`)
+
+태블릿에 이미 들어간 시험 루트(T70ROOT)를 그대로 쓰려면, 새 CA를 만드는 위 순서 대신
+맥에서 `sign-hvf.py`를 쓴다. QEMU HVF로 네트워크 없는 WinPE를 띄워 서명하고, PFX가 든
+서비스 이미지는 서명이 끝나는 즉시 지운다.
+
+```sh
+M=~/OrbStack/builder/home/builder
+python3 Windows/Tools/signing/sign-hvf.py \
+  --iso <Windows 11 ARM64 ISO> --helper-kit $M/teclast-t70pro/Mu-Silicium/Windows/Setup \
+  --drivers-in <미서명 패키지 폴더> --drivers MtkSd MtkSpm ... \
+  --tools <signtool·makecat·import-test-cert 폴더> --certs <인증서 폴더> \
+  --work <빈 작업 폴더> --out-signed <서명 출력 폴더>
+```
+
+`--certs`에는 `T70ROOT.cer`, `T70TEST.cer`, `T70TEST.pfx`, `T70TEST.pass`(HAL 확장은
+`T70HALEXT.pfx`, `T70HALEXT.pass`도)가 있어야 한다. 이 폴더는 저장소, USB, 태블릿에
+두지 않는다. 끝나면 `--work` 폴더를 지운다.
