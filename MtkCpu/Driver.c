@@ -9,6 +9,7 @@
 #include "CpuIo.h"
 #include "CpuPpmCore.h"
 #include "DeepIdleCore.h"
+#include "../Tools/T70SystemHive.h"
 
 // Stock mediatek-cpufreq-hw.ko, cpufreq_mtk_offsets.
 // The two domain windows and the CSRAM range come from the effective MT6789 DTB.
@@ -106,7 +107,7 @@ NTKERNELAPI NTSTATUS ExGetSystemFirmwareTable(ULONG FirmwareTableProviderSignatu
 #define CPU_IDLE_BARRIER() __dsb(_ARM64_BARRIER_SY)
 #endif
 #ifndef CPU_IDLE_HIVE_READY
-#define CPU_IDLE_HIVE_READY() CpuIdleSystemHiveOnDisk()
+#define CPU_IDLE_HIVE_READY() T70SystemHiveOnDisk()
 #endif
 #define CPU_IDLE_VETO_NOT_ARMED 1u
 #define CPU_IDLE_STOPPED (-1L)
@@ -1030,25 +1031,6 @@ static VOID CpuIdleWritePage(HANDLE Key, PCWSTR Name) {
     for (ULONG Index = 0; Index < ARRAYSIZE(CpuIdlePageCopy); ++Index)
         CpuIdlePageCopy[Index] = ((volatile ULONG *)CpuIdlePage)[Index];
     CpuIdleWriteValue(Key, Name, REG_BINARY, CpuIdlePageCopy, sizeof(CpuIdlePageCopy));
-}
-
-static BOOLEAN CpuIdleSystemHiveOnDisk(VOID) {
-    /* The configuration manager lists a hive under hivelist once it has
-     * attached the hive to its file; before that a flush cannot reach the
-     * disk and a marker written then would not survive a hang. */
-    UNICODE_STRING Name, Value;
-    OBJECT_ATTRIBUTES Attributes;
-    HANDLE Key;
-    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION)];
-    ULONG Length;
-    NTSTATUS Status;
-    RtlInitUnicodeString(&Name, L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\hivelist");
-    RtlInitUnicodeString(&Value, L"\\REGISTRY\\MACHINE\\SYSTEM");
-    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    if (!NT_SUCCESS(ZwOpenKey(&Key, KEY_QUERY_VALUE, &Attributes))) return FALSE;
-    Status = ZwQueryValueKey(Key, &Value, KeyValuePartialInformation, Buffer, sizeof(Buffer), &Length);
-    ZwClose(Key);
-    return NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW || Status == STATUS_BUFFER_TOO_SMALL;
 }
 
 static VOID CpuIdleSleep(LONG Seconds) {

@@ -55,6 +55,7 @@ typedef enum {
     MtkConnStageReadbackMcu,
     MtkConnStagePrmWait,        // no hardware touched, waiting for Windows PRM
     MtkConnStagePmicAdmission,  // PRM admission before SoC and pin ownership
+    MtkConnStageHiveWait,       // no CONN register touched, SYSTEM hive not yet on disk
     MtkConnStageCount
 } MTK_CONN_STAGE;
 

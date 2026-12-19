@@ -9,6 +9,7 @@ inf=(here/'MtkCpu.inf').read_text()
 driver=(here/'Driver.c').read_text()
 service=inf.split('[Service]',1)[1].split('[',1)[0]
 shutdown=driver.partition('VOID CpuIdleShutdown(WDFDEVICE Device) {')[2].partition('\n}')[0]
+started=driver.partition('case PEP_DPM_DEVICE_STARTED:')[2].partition('case PEP_DPM_DEVICE_POWER_STATE:')[0]
 checks={
     'boot_start_pep': 'StartType=0' in service and
         'LoadOrderGroup=System Bus Extender' in service,
@@ -53,7 +54,7 @@ checks={
                   r'&& NT_SUCCESS\(ZwFlushKey\(Key\)\)\) \{.*?'
                   r'InterlockedCompareExchange\(&CpuIdleAllowed, \(LONG\)CpuIdleLevel, 0\) == 0\)',
                   driver, re.S) is not None and
-        '#define CPU_IDLE_HIVE_READY() CpuIdleSystemHiveOnDisk()' in driver,
+        '#define CPU_IDLE_HIVE_READY() T70SystemHiveOnDisk()' in driver,
     'guard_registry_io_at_passive_level':
         'static KMUTEX CpuIdleGuardLock;' in driver and 'ExAcquireFastMutex' not in driver,
     'deep_idle_needs_this_boots_timer':

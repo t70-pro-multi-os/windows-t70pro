@@ -6,6 +6,11 @@
 #include "../ScoCvsd.h"
 
 static void EncodeDuringDriverTest(MTK_HFP_CVSD_ENCODER *, const int16_t *, uint8_t *, size_t);
+/* Whether the SYSTEM hive is attached to its file; the hivelist query itself
+ * is T70SystemHiveOnDisk, shared with MtkCpu. */
+static int HiveOnDisk = 1;
+static unsigned HiveChecks;
+#define CONN_HIVE_READY() (++HiveChecks, (BOOLEAN)HiveOnDisk)
 #define MtkHfpCvsdEncode EncodeDuringDriverTest
 #include "../Driver.c"
 #undef MtkHfpCvsdEncode
@@ -1948,7 +1953,7 @@ static void TestStartAttempt(void)
     ConnAttemptStage(&Pdos[0], MtkConnStageEmi);
     ConnAttemptEnd(&Pdos[0]);
     ConnRecordStart(&Pdos[0], MtkConnStageEmi, STATUS_IO_TIMEOUT, 0);
-    assert(ConnAttemptBegin(&Pdos[0], &Previous) == STATUS_DEVICE_NOT_READY && !Previous);
+    assert(ConnAttemptBegin(&Pdos[0], TRUE, &Previous) == STATUS_DEVICE_NOT_READY && !Previous);
     RaisedIrql = 0;
     assert(KeyOpens == Opens);
     StartStop();
@@ -2300,6 +2305,109 @@ static VOID CheckScoPcmV2(VOID)
     assert(Exit() == STATUS_SUCCESS);
     Pcm->Header.InterfaceDereference(Device);
     Release(STATUS_SUCCESS);
+}
+
+/* A PnP start during boot runs before the SYSTEM hive reaches its file, when
+ * no flush can make a marker durable. No CONN register and no marker until
+ * the hive is on disk; then the start timer runs the Entry stop and the start
+ * under durable markers, exactly as a D0Entry would. */
+static void TestHiveWait(void)
+{
+    const unsigned Prep = 7; // FullStart steps of PrepareHardware
+    ProbePrm = STATUS_SUCCESS;
+    unsigned Flushes = Keys[0].Flushes, StopsBefore = Stops, StartsBefore = Starts;
+    HiveOnDisk = 0;
+    Track = TRUE;
+    SeenCount = 0;
+    assert(Prepare() == STATUS_SUCCESS && DeviceState[0].HiveWait && DeviceState[0].OwnsHardware);
+    assert(Enter() == STATUS_SUCCESS && !DeviceState[0].Ready && ReadyTimerArmed && !ReadyLink);
+    assert(SeenCount == Prep && Stops == StopsBefore && Starts == StartsBefore);
+    for (unsigned Index = 0; Index < Prep; ++Index) assert(Seen[Index] == 0);
+    Recorded(MtkConnStageHiveWait, STATUS_PENDING, 0);
+    assert(Keys[0].Flushes == Flushes);
+    NoMarker();
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(ReadyTimerArmed && LastTimerDue == WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS) &&
+           DeviceState[0].HivePolls == 1U && SeenCount == Prep && Keys[0].Flushes == Flushes);
+    HiveOnDisk = 1;
+    SeenCount = 0;
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    Track = FALSE;
+    assert(!DeviceState[0].HiveWait && DeviceState[0].Ready && ReadyLink &&
+           Stops == StopsBefore + 1 && Starts == StartsBefore + 1);
+    assert(SeenCount == RTL_NUMBER_OF(FullStart) - Prep &&
+           !memcmp(Seen, FullStart + Prep, sizeof(FullStart) - Prep * sizeof(ULONG)));
+    Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
+    NoMarker();
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+
+    // Power-down while waiting: CONN was never touched, so nothing is stopped.
+    HiveOnDisk = 0;
+    StopsBefore = Stops;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && ReadyTimerArmed);
+    assert(Exit() == STATUS_SUCCESS && !ReadyTimerArmed && !DeviceState[0].PrmPending &&
+           Stops == StopsBefore);
+    Release(STATUS_SUCCESS);
+    NoMarker();
+
+    // The hive never arrives: give up once, without touching CONN.
+    StartsBefore = Starts;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && ReadyTimerArmed);
+    DeviceState[0].HivePolls = CONN_HIVE_RETRY_POLLS - 1;
+    ReadyTimerArmed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    assert(!ReadyTimerArmed && !DeviceState[0].PrmPending && !ReadyLink &&
+           Stops == StopsBefore && Starts == StartsBefore);
+    Recorded(MtkConnStageHiveWait, STATUS_IO_TIMEOUT, CONN_HIVE_RETRY_POLLS);
+    assert(Exit() == STATUS_SUCCESS && Stops == StopsBefore);
+    Release(STATUS_SUCCESS);
+    NoMarker();
+
+    // The hive reaches its file between PrepareHardware and D0Entry: an
+    // ordinary power-up follows.
+    assert(Prepare() == STATUS_SUCCESS && DeviceState[0].HiveWait);
+    HiveOnDisk = 1;
+    assert(Enter() == STATUS_SUCCESS && !DeviceState[0].HiveWait && DeviceState[0].Ready &&
+           Stops == StopsBefore + 1 && Starts == StartsBefore + 1);
+    Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
+    NoMarker();
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+
+    // A marker of this package still refuses at once: reading needs no flush.
+    HiveOnDisk = 0;
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Type = REG_DWORD;
+    Keys[0].Length = sizeof(ULONG);
+    Keys[0].Marker = Keys[0].DurableMarker = 0x109U;
+    Keys[0].VersionPresent = Keys[0].DurableVersionPresent = TRUE;
+    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION;
+    Refused(0x109U);
+    DeleteMarker();
+
+    // An older package's marker stays as it is until the hive is on disk,
+    // then gets its one rearmed retry before the Entry stop touches CONN.
+    Keys[0].Present = Keys[0].DurablePresent = TRUE;
+    Keys[0].Marker = Keys[0].DurableMarker = 0x10eU;
+    Keys[0].Version = Keys[0].DurableVersion = MTK_CONN_ATTEMPT_VERSION - 1;
+    Flushes = Keys[0].Flushes;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS && ReadyTimerArmed);
+    assert(Keys[0].Flushes == Flushes && Keys[0].Present && Keys[0].Marker == 0x10eU &&
+           Keys[0].Version == MTK_CONN_ATTEMPT_VERSION - 1);
+    HiveOnDisk = 1;
+    ExpectRecoveryArm = TRUE;
+    RecoveryArmFlushed = FALSE;
+    ConnPrmReadyTimer(DeviceState[0].PrmTimer);
+    ExpectRecoveryArm = FALSE;
+    assert(RecoveryArmFlushed && DeviceState[0].Ready && Keys[0].Version == MTK_CONN_ATTEMPT_VERSION);
+    Recorded(MtkConnStageStarted, STATUS_SUCCESS, START_ADIE);
+    NoMarker();
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_SUCCESS);
+    assert(HiveChecks);
 }
 
 int main(void)
@@ -2687,6 +2795,8 @@ int main(void)
     assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_SUCCESS);
     AcpiPublishStatus = STATUS_SUCCESS;
+
+    TestHiveWait();
 
     // New drivers can start on the preceding five-resource firmware before
     // GSIV 442 is installed. The SCO and WLAN interrupts are still required.

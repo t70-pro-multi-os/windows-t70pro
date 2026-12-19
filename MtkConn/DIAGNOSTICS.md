@@ -30,6 +30,28 @@ this attempt, and the flush failure alone does not identify the failing
 storage component. Do not bypass the guard or clear a marker from an
 interrupted start based on this code alone.
 
+Up to 0.1.16.20 every boot recorded exactly this: the PnP start of CONN
+runs before the configuration manager attaches the SYSTEM hive to its
+file (it is not yet listed under `HKLM\SYSTEM\CurrentControlSet\Control\hivelist`),
+and any flush then fails with 0xC000014D. A start after boot, such as
+the one at driver installation, succeeded. From 0.1.16.21 CONN checks
+the hive first (`Windows/Tools/T70SystemHive.h`, shared with MtkCpu).
+While it is not on disk, PrepareHardware runs without a marker (it
+touches no CONN register), D0 leaves CONN untouched, and the start
+waits in the start timer:
+
+- Stage 25 (HiveWait), Status 0x103: waiting for the hive. A later
+  successful start replaces this record with Stage 0.
+- Stage 25, Status 0xC00000B5 (STATUS_IO_TIMEOUT), Detail = polls: the
+  hive was not on disk within three minutes and this start was given up
+  without touching CONN.
+
+Once the hive is on disk the marker check is repeated (an older-version
+marker gets its one rearmed retry here), then the Entry stop and the
+start run under durable markers as in any other start. A record of
+Stage 2 / 0x10004 from 0.1.16.21 therefore means a real flush failure
+with the hive already on disk.
+
 Verbose debugger output under IHVDRIVER records stage transitions, retry
 number/backoff/exhaustion, PMIC failure substep and raw status, and
 cleanup. This live stream does not persist across reboots. No extra PMIC

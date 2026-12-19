@@ -11,6 +11,11 @@
 #include "ScoInterface.h"
 #include "ScoCvsd.h"
 #include "RadioPdo.h"
+#include "../Tools/T70SystemHive.h"
+
+#ifndef CONN_HIVE_READY
+#define CONN_HIVE_READY() T70SystemHiveOnDisk()
+#endif
 
 #define CONN_RELATIONS_TAG 'rCnC'
 #define CONN_SCO_REGISTER_FIRST 0x50140U
@@ -33,6 +38,8 @@
 #define CONN_PRM_RETRY_MS 100U
 #define CONN_PRM_ACQUIRE_BACKOFF_MAX_MS 500U
 #define CONN_PRM_RETRY_POLLS 200U
+// Three minutes at CONN_PRM_RETRY_MS for the SYSTEM hive to reach its file.
+#define CONN_HIVE_RETRY_POLLS 1800U
 #define CONN_ACPI_RETRY_POLLS 20U
 #define CONN_RADIO_WLAN 1U
 #define CONN_RADIO_BT 2U
@@ -68,7 +75,10 @@ typedef struct {
     BOOLEAN SurpriseRemoved;
     WDFTIMER PrmTimer;
     volatile LONG PrmPending;
-    ULONG PrmPolls, AcquireRetries, AcpiPolls;
+    ULONG PrmPolls, AcquireRetries, AcpiPolls, HivePolls;
+    // PrepareHardware ran before the SYSTEM hive reached its file, so no
+    // guard marker could be durable: CONN registers wait for the hive.
+    BOOLEAN HiveWait;
     ULONG ReadyRadioMask;
     BOOLEAN PublishOnly, EverStarted, PrmAcquireRecorded, AcpiReadyConfirmed;
     WDFINTERRUPT ScoInterrupt;
@@ -204,6 +214,9 @@ static CONN_DRIVER *DriverFor(WDFDEVICE Device)
  * from an older version gets one retry, but first its new version and the
  * full original marker (including the unwinding stage in its upper bits)
  * are both written and flushed. Another crash in the new version blocks it.
+ * Before the SYSTEM hive is attached to its file no flush reaches the disk:
+ * PrepareHardware then runs without a marker (it touches no CONN register)
+ * and every CONN register access waits for the hive (ConnHiveCheck).
  */
 #ifndef MTK_CONN_ATTEMPT_VERSION
 #error MTK_CONN_ATTEMPT_VERSION must match the INF DriverVer
@@ -222,8 +235,10 @@ static NTSTATUS ConnRecordKey(PDEVICE_OBJECT Pdo, ULONG Access, HANDLE *Key)
 
 /* A malformed marker always refuses. Only a valid older-version marker may
  * be rearmed; the marker from this exact package still prevents a crash
- * loop until an operator diagnoses it or another package is installed. */
-static NTSTATUS ConnAttemptBegin(PDEVICE_OBJECT Pdo, ULONG *Previous)
+ * loop until an operator diagnoses it or another package is installed.
+ * Without a durable hive the rearm could not persist: it is left to
+ * ConnHiveCheck, which repeats this check before any CONN register access. */
+static NTSTATUS ConnAttemptBegin(PDEVICE_OBJECT Pdo, BOOLEAN Durable, ULONG *Previous)
 {
     union {
         KEY_VALUE_PARTIAL_INFORMATION Info;
@@ -264,6 +279,7 @@ static NTSTATUS ConnAttemptBegin(PDEVICE_OBJECT Pdo, ULONG *Previous)
                      *(const ULONG *)Value.Info.Data < MTK_CONN_ATTEMPT_VERSION);
     ZwClose(Key);
     if (!Older) return STATUS_DEVICE_NOT_READY;
+    if (!Durable) return STATUS_SUCCESS;
     if (!NT_SUCCESS(ConnRecordKey(Pdo, KEY_SET_VALUE, &Key))) return STATUS_DEVICE_NOT_READY;
     ULONG Version = MTK_CONN_ATTEMPT_VERSION;
     RtlInitUnicodeString(&Name, ConnAttemptVersionName);
@@ -465,6 +481,27 @@ static VOID ConnAttemptClose(WDFDEVICE Device, NTSTATUS Status, ULONG Detail, BO
     Context->Attempt = FALSE;
     if (Context->AttemptVersioned) ConnAttemptEnd(Pdo);
     Context->AttemptVersioned = FALSE;
+}
+
+typedef enum { ConnHiveWaiting, ConnHiveDurable, ConnHiveRefused } CONN_HIVE_STATE;
+
+/* Whether CONN registers may be touched under a durable marker. After a
+ * PrepareHardware without one, the first check that finds the hive on disk
+ * repeats the marker check, which may now rearm an older-version marker. */
+static CONN_HIVE_STATE ConnHiveCheck(WDFDEVICE Device)
+{
+    CONN_DEVICE *Context = ConnDevice(Device);
+    if (!Context->HiveWait) return ConnHiveDurable;
+    if (!CONN_HIVE_READY()) return ConnHiveWaiting;
+    PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
+    ULONG Previous;
+    NTSTATUS Status = ConnAttemptBegin(Pdo, TRUE, &Previous);
+    if (Status != STATUS_SUCCESS) {
+        ConnRecordStart(Pdo, MtkConnStageInterrupted, Status, Previous);
+        return ConnHiveRefused;
+    }
+    Context->HiveWait = FALSE;
+    return ConnHiveDurable;
 }
 
 /* Called with the driver lock held. A resource or provider removal revokes
@@ -1640,6 +1677,16 @@ static VOID ConnWlanDpc(PKDPC Dpc, PVOID ServiceContext, PVOID Argument1, PVOID 
     }
 }
 
+/* End a step that leaves CONN off: close its attempt, or record the failure
+ * of a step that ran without one while the SYSTEM hive was not on disk. */
+static VOID ConnStepClose(WDFDEVICE Device, NTSTATUS Status, ULONG Detail)
+{
+    CONN_DEVICE *Context = ConnDevice(Device);
+    if (!Context->Attempt && Status != STATUS_SUCCESS)
+        ConnRecordStart(WdfDeviceWdmGetPhysicalDevice(Device), Context->Stage, Status, Detail);
+    ConnAttemptClose(Device, Status, Detail, FALSE);
+}
+
 NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
     T70_TRACE_ENTRY();
@@ -1648,15 +1695,30 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
     // No previous boot's ACPI success may survive a new prepare failure.
     ConnRecordAcpiReady(Device, STATUS_DEVICE_NOT_READY);
+    BOOLEAN Durable = CONN_HIVE_READY();
     ULONG Previous;
-    NTSTATUS Status = ConnAttemptBegin(Pdo, &Previous);
+    NTSTATUS Status = ConnAttemptBegin(Pdo, Durable, &Previous);
     if (Status != STATUS_SUCCESS) {
         // Keep the hardware untouched when an interrupted start cannot be retried.
         ConnRecordStart(Pdo, MtkConnStageInterrupted, Status, Previous);
         return (NTSTATUS)T70_TRACE_RESULT(Status);
     }
-    ULONG GuardDetail;
-    Status = ConnAttemptArm(Device, MtkConnStageResources, Previous != 0, &GuardDetail);
+    ULONG GuardDetail = 0;
+    Context->HiveWait = !Durable;
+    if (!Durable) {
+        /* A PnP start during boot runs before the configuration manager
+           attaches the SYSTEM hive to its file, and a flush then fails with
+           STATUS_REGISTRY_IO_FAILED. This step touches no CONN register: it
+           maps, reads the firmware's DRAM handoff record, creates interrupts,
+           opens providers and reads ROM files. Run it without a marker; CONN
+           register access waits for the hive (ConnHiveCheck). */
+        Context->Attempt = Context->AttemptVersioned = FALSE;
+        Context->Stage = MtkConnStageResources;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "MtkConn: SYSTEM hive not on disk, CONN registers wait for it\n");
+    } else {
+        Status = ConnAttemptArm(Device, MtkConnStageResources, Previous != 0, &GuardDetail);
+    }
     if (Status != STATUS_SUCCESS) {
         ConnRecordStart(Pdo, MtkConnStageResources, Status, GuardDetail);
         /* ZwSetValueKey succeeded before the failed flush. Roll back only
@@ -1669,7 +1731,7 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     WdfWaitLockAcquire(Driver->Lock, NULL);
     if (Driver->Owner) {
         WdfWaitLockRelease(Driver->Lock);
-        ConnAttemptClose(Device, STATUS_DEVICE_BUSY, 0, FALSE);
+        ConnStepClose(Device, STATUS_DEVICE_BUSY, 0);
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_BUSY);
     }
     Driver->Owner = Device;
@@ -1750,7 +1812,7 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
         Status = MtkConnLoadFirmware(WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)),
                                      &Context->Firmware);
     }
-    ConnAttemptClose(Device, Status, Detail, FALSE);
+    ConnStepClose(Device, Status, Detail);
     return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
@@ -1761,37 +1823,50 @@ static VOID ReleaseInterface(INTERFACE *Interface)
     }
 }
 
-NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
+/* Leave CONN off at a power-up. Stop also stops a hardware journal an
+ * earlier teardown could have left, which needs the Entry marker. CONN
+ * starts in ConnStart, once KMDF has connected GSIV 439, so its ISR can gate
+ * the SCO line before CONN is powered. GSIV 441 stays held (see
+ * ConnPrepareHardware). */
+static NTSTATUS ConnEnterOff(WDFDEVICE Device, BOOLEAN Stop)
 {
-    T70_TRACE_POWER(Prior);
-    UNREFERENCED_PARAMETER(Prior);
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
-    // Every power-up is a start attempt. It ends in
-    // ConnD0EntryPostInterruptsEnabled, or here or in D0Exit if KMDF does
-    // not get that far.
-    if (!ConnAttemptOpen(Device, MtkConnStageEntry, FALSE)) {
-        ConnRecordStart(WdfDeviceWdmGetPhysicalDevice(Device), MtkConnStageEntry,
-                        STATUS_DEVICE_NOT_READY, 0);
-        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
-    }
     WdfWaitLockAcquire(Driver->Lock, NULL);
     Context->Ready = FALSE;
     Context->ReadyRadioMask = 0;
     ConnInvalidateAcpiReadyLocked(Device, Context, TRUE);
-    // A prior teardown could have left an unresolved hardware journal. CONN
-    // stays off here and starts in ConnD0EntryPostInterruptsEnabled, once
-    // KMDF has connected GSIV 439, so its ISR can gate the SCO line before
-    // CONN is powered. GSIV 441 stays held (see ConnPrepareHardware).
     NTSTATUS Status = STATUS_DEVICE_NOT_READY;
     if (ProvidersAvailable(Context)) {
-        Status = Driver->BtifToken ? STATUS_DEVICE_BUSY : MtkConnStop(&Driver->Hardware);
+        Status = Driver->BtifToken ? STATUS_DEVICE_BUSY :
+                 Stop ? MtkConnStop(&Driver->Hardware) : STATUS_SUCCESS;
     }
     WdfWaitLockRelease(Driver->Lock);
+    return Status;
+}
+
+NTSTATUS ConnD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
+{
+    T70_TRACE_POWER(Prior);
+    UNREFERENCED_PARAMETER(Prior);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    // Every power-up is a start attempt. It ends in
+    // ConnD0EntryPostInterruptsEnabled, or here or in D0Exit if KMDF does
+    // not get that far. While the SYSTEM hive is not on disk CONN stays
+    // untouched; the start timer stops and starts it once the hive is.
+    CONN_HIVE_STATE Hive = ConnHiveCheck(Device);
+    if (Hive == ConnHiveRefused) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+    if (Hive == ConnHiveDurable && !ConnAttemptOpen(Device, MtkConnStageEntry, FALSE)) {
+        ConnRecordStart(WdfDeviceWdmGetPhysicalDevice(Device), MtkConnStageEntry,
+                        STATUS_DEVICE_NOT_READY, 0);
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
+    }
+    if (Hive == ConnHiveWaiting) Context->Stage = MtkConnStageEntry;
+    NTSTATUS Status = ConnEnterOff(Device, Hive == ConnHiveDurable);
     if (Status == STATUS_SUCCESS) {
         ConnMark(Device, MtkConnStageConnect);
     } else {
-        ConnAttemptClose(Device, Status, 0, FALSE);
+        ConnStepClose(Device, Status, 0);
     }
     return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
@@ -2003,6 +2078,33 @@ static BOOLEAN ConnRetryPrmPoll(CONN_DEVICE *Context, WDFTIMER Timer, BOOLEAN Ac
     return TRUE;
 }
 
+/* The deferred part of a power-up whose D0Entry ran before the SYSTEM hive
+ * was on disk. TRUE once the Entry stop ran under a durable marker; FALSE
+ * while the hive is awaited (the timer is rearmed) or after giving up. */
+static BOOLEAN ConnHiveStep(WDFDEVICE Device, CONN_DEVICE *Context, WDFTIMER Timer)
+{
+    PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
+    CONN_HIVE_STATE Hive = ConnHiveCheck(Device);
+    if (Hive == ConnHiveWaiting) {
+        if (++Context->HivePolls < CONN_HIVE_RETRY_POLLS) {
+            if (InterlockedCompareExchange(&Context->PrmPending, 0, 0))
+                (void)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
+            return FALSE;
+        }
+        ConnRecordStart(Pdo, MtkConnStageHiveWait, STATUS_IO_TIMEOUT, Context->HivePolls);
+    } else if (Hive == ConnHiveDurable) {
+        if (ConnAttemptOpen(Device, MtkConnStageEntry, FALSE)) {
+            NTSTATUS Status = ConnEnterOff(Device, TRUE);
+            ConnAttemptClose(Device, Status, 0, FALSE);
+            if (Status == STATUS_SUCCESS) return TRUE;
+        } else {
+            ConnRecordStart(Pdo, MtkConnStageEntry, STATUS_DEVICE_NOT_READY, 0);
+        }
+    }
+    InterlockedExchange(&Context->PrmPending, 0);
+    return FALSE;
+}
+
 VOID ConnPrmReadyTimer(WDFTIMER Timer)
 {
     WDFDEVICE Device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
@@ -2012,6 +2114,7 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
         ConnPublishAcpiTimer(Device, Context, Timer);
         return;
     }
+    if (Context->HiveWait && !ConnHiveStep(Device, Context, Timer)) return;
     NTSTATUS Status = MtkPmicLeaseProbeReady();
     if (ConnPrmMayWait(Status) && ConnRetryPrmPoll(Context, Timer, FALSE)) return;
     if (!InterlockedCompareExchange(&Context->PrmPending, 0, 0)) return;
@@ -2048,6 +2151,20 @@ VOID ConnPrmReadyTimer(WDFTIMER Timer)
     InterlockedExchange(&Context->PrmPending, 0);
 }
 
+/* Let Windows complete PnP, so the hive can reach its file and global PRM
+ * can open; the start timer powers CONN later. The device interface and ACPI
+ * children remain unavailable until it has. */
+static VOID ConnDeferStart(CONN_DEVICE *Context, BOOLEAN AcquireRecorded)
+{
+    Context->PrmPolls = 0;
+    Context->AcquireRetries = 0;
+    Context->HivePolls = 0;
+    Context->PublishOnly = FALSE;
+    Context->PrmAcquireRecorded = AcquireRecorded;
+    InterlockedExchange(&Context->PrmPending, 1);
+    (void)WdfTimerStart(Context->PrmTimer, WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
+}
+
 NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Prior)
 {
     T70_TRACE_POWER(Prior);
@@ -2058,6 +2175,11 @@ NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
     // and KMDF then disconnects the interrupts and calls D0Exit.
     NTSTATUS Status = STATUS_SUCCESS;
     ULONG Detail = DriverFor(Device)->Hardware.Adie;
+    if (!Context->Ready && Context->HiveWait) {
+        ConnRecordStart(WdfDeviceWdmGetPhysicalDevice(Device), MtkConnStageHiveWait, STATUS_PENDING, 0);
+        ConnDeferStart(Context, FALSE);
+        return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+    }
     if (!Context->Ready) {
         BOOLEAN RetryAcquire = FALSE;
         Status = MtkPmicLeaseProbeReady();
@@ -2066,14 +2188,7 @@ NTSTATUS ConnD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
         else ConnMark(Device, MtkConnStagePrmWait);
         if (WaitForProbe || RetryAcquire) {
             ConnAttemptClose(Device, Status, Detail, FALSE);
-            Context->PrmPolls = 0;
-            Context->AcquireRetries = 0;
-            Context->PublishOnly = FALSE;
-            Context->PrmAcquireRecorded = RetryAcquire;
-            InterlockedExchange(&Context->PrmPending, 1);
-            (void)WdfTimerStart(Context->PrmTimer, WDF_REL_TIMEOUT_IN_MS(CONN_PRM_RETRY_MS));
-            /* Let Windows complete PnP so it can open global PRM. The
-               device interface and ACPI children remain unavailable. */
+            ConnDeferStart(Context, RetryAcquire);
             return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
         }
     }
@@ -2120,6 +2235,8 @@ NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     if (Target != WdfPowerDevicePrepareForHibernation && ProvidersAvailable(Context)) {
         if (Driver->BtifToken) {
             Status = STATUS_DEVICE_BUSY;
+        } else if (Context->HiveWait) {
+            // CONN has not been touched since PrepareHardware: nothing to stop.
         } else if (Unwind && !ConnAttemptOpen(Device, MtkConnStageStop, FALSE)) {
             // Do not repeat a failed power sequence without the restart guard.
             Status = STATUS_DEVICE_NOT_READY;
