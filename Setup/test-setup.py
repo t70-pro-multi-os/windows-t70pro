@@ -195,16 +195,11 @@ before('$problem -ne 28', 'pnputil.exe', repair)
 assert '/add-driver $infPath /install' in repair
 assert all(option not in repair.lower() for option in ('/force', '/remove-device', '/restart-device', '/reboot'))
 assert '$after[0].ConfigManagerErrorCode -eq 0' in repair and '$after[0].Service -eq $target.Service' in repair
-# When the display is held, add the signed package to the Driver Store
-# without requesting a live driver install or adding it to the restart set.
-assert '/add-driver' not in update.lower() and '/add-driver' not in remove.lower()
-assert stage_only.lower().count('/add-driver') == 1
-before('if ($hold) {', '/add-driver ($gpu[0].File.FullName)', stage)
-before('/add-driver ($gpu[0].File.FullName)', '[IO.File]::Delete', stage)
 # A held display package is omitted from the restart set without staging it
-# separately into Windows' Driver Store.
+# separately into Windows' Driver Store. Only the radio repair path above
+# may call /add-driver.
 assert '/add-driver' not in update.lower() and '/add-driver' not in remove.lower()
-assert '/add-driver' not in stage.lower()
+assert '/add-driver' not in stage_only.lower()
 before('if ($hold) {', 'Mali 업데이트를 설치 예약에서 제외함', stage)
 before('Mali 업데이트를 설치 예약에서 제외함', '[IO.File]::Delete', stage)
 assert 'const uint DIIRFLAG_INSTALL_AS_SET = 0x40;' in stage
@@ -217,7 +212,8 @@ before('certutil.exe', '::Stage($flat', stage)
 assert not any("PSScriptRoot 'Remove-Old.ps1'" in line for line in stage.splitlines())
 assert '/enum-devices' not in stage.lower()
 assert 'Get-WindowsDriver -Online' not in stage
-assert 'Get-CimInstance -ClassName Win32_PnPEntity' not in stage
+display_state = stage[stage.index('function Get-DisplayState'):stage.index('function Initialize-GpuTrial')]
+assert 'Get-CimInstance' not in display_state and 'Get-PnpDevice' in display_state
 assert r'SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E' in stage
 assert 'Get-PnpDevice -InstanceId $id -PresentOnly' in stage
 assert 'Get-PnpDeviceProperty -InstanceId $device.InstanceId' in stage
