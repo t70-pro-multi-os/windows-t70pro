@@ -20,3 +20,11 @@ int memcmp(const void *P, const void *Q, size_t N) {
     }
     return 0;
 }
+/* Runtime.c, Miniport.c and Host.c trace their lifecycle through
+ * T70DriverTrace.h, which calls DbgPrintEx imported from ntoskrnl. These
+ * images link no kernel library: the import slot points at a sink. */
+static unsigned long TestDbgPrintEx(unsigned long Component, unsigned long Level, const char *Format, ...) {
+    (void)Component; (void)Level; (void)Format;
+    return 0;
+}
+unsigned long (*__imp_DbgPrintEx)(unsigned long, unsigned long, const char *, ...) = TestDbgPrintEx;
