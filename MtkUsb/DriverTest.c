@@ -3865,7 +3865,9 @@ static VOID UsbTestUrsHost(VOID) {
   static const WCHAR NearMatch[]=L"URS\\HANA67B3&HOSTX\0URS\\HANA67B3&FUNCTION\0";
   static const WCHAR MultipleIds[]=L"ACPI\\HANA67AC\0URS\\HANA67B3&HOST\0";
   USB_CONTROLLER *D=&UsbTestController;
-  ULONG Frame;
+  PULONG L1Status=(PULONG)(UsbTestRegisters+USB_REG_L1INTS);
+  PULONG L1Mask=(PULONG)(UsbTestRegisters+USB_REG_L1INTM);
+  ULONG Frame,Writes;
   CHECK(UsbIsUrsHostId(MultipleIds,sizeof(MultipleIds)) &&
         !UsbIsUrsHostId(NearMatch,sizeof(NearMatch)) &&
         !UsbIsUrsHostId(UsbTestUrsHardwareIds,sizeof(UsbTestUrsHardwareIds)-sizeof(WCHAR)));
@@ -3959,6 +3961,14 @@ static VOID UsbTestUrsHost(VOID) {
           UsbFrame(TEST_UCX,&Frame)==STATUS_DEVICE_NOT_READY);
     UsbWork(TEST_WORKER);
     CHECK(!UsbTestRegisters[USB_REG_INTRUSBE] && UsbTestHost.Releases==1 && UsbTestInterrupt.Pending);
+    /* Revoked while the line is still connected: an enabled group that
+     * asserts is masked and claimed, with no DPC. With nothing enabled
+     * pending and nothing masked the interrupt is not this line's. */
+    *L1Mask=USB_L1_COMMON;*L1Status=USB_L1_COMMON;
+    CHECK(UsbTestRunPortIsr() && !*L1Mask && UsbTestInterrupt.Pending);
+    Writes=UsbTestMmioWrites;
+    CHECK(!UsbTestRunPortIsr() && UsbTestMmioWrites==Writes);
+    *L1Status=0;
     UsbTestStopPortInterrupt(WdfPowerDeviceD3Final);
     CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_SUCCESS && UsbTestHost.Releases==2 &&
           UsbTestHost.Clean && !UsbTestHost.Token);
@@ -4649,10 +4659,15 @@ static VOID UsbTestIsrBounds(VOID) {
   CHECK(D->InterruptUnmasked && *L1Mask==USB_L1_COMMON && !D->IsrClaims && !D->IsrUnclaimed);
 
   /* A source that L1INTS does not show keeps the line up: unclaimed, and a
-   * run of them masks every group and the common enables. */
-  for(I=0;I<USB_ISR_UNCLAIMED_LIMIT;I++) CHECK(!UsbTestRunPortIsr());
-  CHECK(D->IsrUnclaimed==USB_ISR_UNCLAIMED_LIMIT && D->IsrQuiesces==1);
+   * run of them masks every group and the common enables. The interrupt
+   * that masks is claimed: the GIC re-delivers a refused level line at once.
+   * After that nothing is pending and nothing is masked: unclaimed again. */
+  for(I=0;I+1<USB_ISR_UNCLAIMED_LIMIT;I++) CHECK(!UsbTestRunPortIsr());
+  CHECK(D->InterruptUnmasked && *L1Mask==USB_L1_COMMON && !D->IsrQuiesces);
+  CHECK(UsbTestRunPortIsr() && !UsbTestInterrupt.Pending);
+  CHECK(D->IsrUnclaimed==USB_ISR_UNCLAIMED_LIMIT && D->IsrQuiesces==1 && !D->IsrClaims);
   CHECK(*L1Mask==0 && !UsbTestRegisters[USB_REG_INTRUSBE] && !D->InterruptUnmasked);
+  CHECK(!UsbTestRunPortIsr() && D->IsrUnclaimedRun==1 && D->IsrQuiesces==1 && *L1Mask==0);
   UsbWork(TEST_WORKER);
   CHECK(!D->InterruptUnmasked);
   UsbTestClock+=USB_ISR_HOLDOFF_US;

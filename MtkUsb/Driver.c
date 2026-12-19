@@ -894,7 +894,12 @@ static BOOLEAN UsbMaskInterruptsBeforeConnect(USB_CONTROLLER *D) {
  *   no enabled event pending
  *   drops the group itself, and the worker re-arms only after a holdoff.
  * - Nothing enabled asserting: unclaimed. A run of those masks every group
- *   and the USB common enables, in case the source hides behind them. */
+ *   and the USB common enables, in case the source hides behind them, and
+ *   that interrupt is claimed: the GIC re-delivers a refused level line at
+ *   once, so FALSE only ever means nothing was pending and nothing masked.
+ * - No registers, or a URS host without its lease: the controller is not
+ *   ours to touch. KMDF connects the line after the lease is taken in D0
+ *   entry and disconnects it before the lease is returned in D0 exit. */
 static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   USB_CONTROLLER *D=UsbControllerContext(WdfInterruptGetDevice(Interrupt));
   ULONG Status,Enabled,Active,Foreign,Owned=USB_L1_COMMON;
@@ -912,12 +917,11 @@ static BOOLEAN UsbPortIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   }
   if(!Active) {
     D->IsrUnclaimed++;
-    if(!D->InterruptMaskFault && ++D->IsrUnclaimedRun>=USB_ISR_UNCLAIMED_LIMIT) {
-      D->IsrUnclaimedRun=0;D->IsrQuiesces++;
-      (void)UsbMaskAllInterrupts(D);
-      D->IsrHoldoff=TRUE;
-    }
-    return FALSE;
+    if(D->InterruptMaskFault || ++D->IsrUnclaimedRun<USB_ISR_UNCLAIMED_LIMIT) return FALSE;
+    D->IsrUnclaimedRun=0;D->IsrQuiesces++;
+    (void)UsbMaskAllInterrupts(D);
+    D->IsrHoldoff=TRUE;
+    return TRUE;
   }
   D->IsrUnclaimedRun=0;
   D->IsrClaims++;
