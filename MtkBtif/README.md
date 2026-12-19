@@ -40,6 +40,16 @@ moves the `MtkBtifCore` queue into the VFF as `hal_dma_send_data` does
 frame has entered the VFF. RX backpressure masks both channel IERs and skips
 TX until a completed read resumes and drains the VFF.
 
+All three lines are exclusive and level-triggered, so an ISR that returns
+FALSE while its line is raised is delivered again at once. A line that fires
+while the owner is faulted, removed or not started masks the BTIF IER and
+both channel IERs and acknowledges both channels' flags (as the stock
+completion paths do), and is claimed when its source was enabled or flagged.
+A paused pass acknowledges nothing, since the resume needs the flags; a source
+found enabled behind the pause fails the device and is masked and claimed.
+FALSE is returned only when the line's source shows nothing enabled or
+flagged, or when the lease is not held.
+
 D0 exit stops cleanly only after `btif_is_tx_complete`/`btif_is_rx_complete`
 (TX drain waited at most 5 ms), then `DMA_CTRL_DISABLE` for both channels
 (STOP polled at most 10 ms each) and BTIF PIO mode before `MtkBtifCore`

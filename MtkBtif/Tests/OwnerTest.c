@@ -210,12 +210,12 @@ VOID MmUnmapIoSpace(PVOID Address, SIZE_T Bytes)
 }
 
 // Outside a WCN0 Access callback only the lease-held quiet and halt paths may
-// touch hardware: the controller IER and DMA_EN, and each channel's IER, EN
-// and STOP registers.
+// touch hardware: the controller IER and DMA_EN, and each channel's IER,
+// interrupt flag, EN and STOP registers.
 static int DirectAllowed(unsigned Region, uintptr_t Offset)
 {
     return Region == 0 ? Offset == 4 || Offset == 0x4c :
-           Offset == R_INT_EN || Offset == R_EN || Offset == R_STOP;
+           Offset == R_INT_EN || Offset == R_FLAG || Offset == R_EN || Offset == R_STOP;
 }
 
 static unsigned Register(const volatile void *Address, unsigned *Region)
@@ -1930,6 +1930,28 @@ static void TestFaults(void)
     IrqConfigs[1].EvtInterruptWorkItem(IRQ_TX, DEVICE);
     CHECK(S.Failed == 1 && Stop() == STATUS_IO_DEVICE_ERROR && !S.Quiesced && Halted());
     Release();
+    // A quiet that masks the APDMA channels but cannot read the BTIF
+    // controller still claims the line it silenced. CONN runs it once: a
+    // second pass would find the enable already cleared and claim nothing.
+    Fresh();
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
+    Settle();
+    Owner.Faulted = TRUE;
+    ReceiveBytes(Byte, sizeof(Byte));
+    S.Regs[0][1] = MAXULONG;
+    unsigned Access = S.Access, Direct = S.DirectWrites;
+    CHECK(Asserted(2) && Isr(2) && S.WorkLine[2] == 1 && !REG(2, R_INT_EN) && !(REG(2, R_FLAG) & 3));
+    CHECK(S.Access == Access + 1 && S.DirectWrites == Direct);
+    S.Regs[0][1] = 0;
+    CHECK(!Interrupt());
+    // A flag left behind an IER that is already masked is acknowledged and
+    // claimed as well. With nothing enabled or flagged the line is not claimed.
+    REG(1, R_FLAG) |= 1;
+    CHECK(!Asserted(1) && Isr(1) && S.WorkLine[1] == 1 && !(REG(1, R_FLAG) & 1));
+    CHECK(!Isr(1) && !Isr(2) && S.Work == 2);
+    IrqConfigs[2].EvtInterruptWorkItem(IRQ_RX, DEVICE);
+    CHECK(S.Failed == 1 && Stop() == STATUS_IO_DEVICE_ERROR && !S.Quiesced && Halted());
+    Release();
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
     Settle();
@@ -2332,13 +2354,12 @@ static void TestDmaRepeats(void)
     Release();
 }
 
-static void TestBackpressure(void)
+// Start a device and send Events HCI events: four fill the HCI queue and the
+// fifth pauses RX. Returns the link ACK count before the pause.
+static unsigned PauseRx(unsigned Events)
 {
     static const UCHAR Event[] = {HciPacketEvent, 0x0e, 1, 0};
-    UCHAR ReadInput[1] = {HciPacketEvent};
-    UCHAR ReadOutput[FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + 257U];
     MTK_STP_FULL_LINK Peer;
-    const unsigned Events = 6;
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
     Settle();
@@ -2352,10 +2373,19 @@ static void TestBackpressure(void)
         Peer.TxNext = (Peer.TxNext + 1U) & 7U;
     }
     unsigned Acks = S.Acks;
-    // Four events fill the HCI queue; the fifth pauses RX. Every source,
-    // including both channel IERs, is masked and queued ACKs are not sent.
+    // Every source, including both channel IERs, is masked and queued ACKs
+    // are not sent.
     CHECK(Interrupt() && Owner.RxPaused && Owner.Dma.Masked && Owner.Hci.Events.Count == 4);
     CHECK(!REG(1, R_INT_EN) && !REG(2, R_INT_EN) && !S.Regs[0][1] && S.Acks == Acks && Owner.Fifo.Count);
+    return Acks;
+}
+
+static void TestBackpressure(void)
+{
+    UCHAR ReadInput[1] = {HciPacketEvent};
+    UCHAR ReadOutput[FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + 257U];
+    const unsigned Events = 6;
+    unsigned Acks = PauseRx(Events);
     static const UCHAR Stray[] = {0x80};
     ReceiveBytes(Stray, sizeof(Stray)); // a new arrival sets the RX flag behind the mask
     CHECK(!Interrupt());
@@ -2377,6 +2407,20 @@ static void TestBackpressure(void)
     Settle();
     CHECK(Owner.Mode.Link.HeaderUsed == 1);
     CHECK(Stop() == STATUS_IO_DEVICE_ERROR && Halted());
+    Release();
+
+    // A paused pass reads the line but acknowledges nothing: the stray flag
+    // must survive for the resume. An RX IER found enabled behind the pause
+    // would hold GSIV 217 raised; the ISR fails, masks and claims it.
+    (void)PauseRx(Events);
+    ReceiveBytes(Stray, sizeof(Stray));
+    unsigned Writes = S.Writes;
+    CHECK(!Asserted(2) && !Isr(2) && S.Writes == Writes && (REG(2, R_FLAG) & 1) && !Owner.Faulted);
+    REG(2, R_INT_EN) = 3;
+    CHECK(Asserted(2) && Isr(2) && Owner.Faulted && S.WorkLine[2] == 1 && !REG(2, R_INT_EN));
+    CHECK(!Interrupt());
+    IrqConfigs[2].EvtInterruptWorkItem(IRQ_RX, DEVICE);
+    CHECK(S.Failed == 1 && Stop() == STATUS_IO_DEVICE_ERROR && Halted());
     Release();
 }
 

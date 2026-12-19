@@ -492,10 +492,34 @@ NTSTATUS MtkBtifDmaUnmask(MTK_BTIF_DMA *Dma)
     return STATUS_SUCCESS;
 }
 
+NTSTATUS MtkBtifDmaAsserted(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN *Asserted)
+{
+    unsigned Flag, Enable;
+    if (!Asserted) return STATUS_INVALID_PARAMETER;
+    *Asserted = FALSE;
+    if (!Dma || Line > MTK_BTIF_LINE_RX_DMA) return STATUS_INVALID_PARAMETER;
+    if (Line == MTK_BTIF_LINE_NONE) return STATUS_SUCCESS;
+    if (Line == MTK_BTIF_LINE_BTIF) {
+        if (!Rd(Dma, REGION_BTIF, BTIF_IER, &Enable)) return STATUS_IO_DEVICE_ERROR;
+        *Asserted = (Enable & 3U) != 0;
+        return STATUS_SUCCESS;
+    }
+    const unsigned Region = Line == MTK_BTIF_LINE_TX_DMA ? REGION_TX : REGION_RX;
+    const unsigned Bits = Line == MTK_BTIF_LINE_TX_DMA ? TX_DMA_INT_FLAG_MASK : RX_DMA_INT_BITS;
+    if (!Rd(Dma, Region, DMA_INT_FLAG, &Flag) || !Rd(Dma, Region, DMA_INT_EN, &Enable))
+        return STATUS_IO_DEVICE_ERROR;
+    *Asserted = (Flag & Enable & Bits) != 0;
+    return STATUS_SUCCESS;
+}
+
+/* Stock disables the IER and clears the flag on both channels' completion
+ * paths (hal_tx_dma_irq_handler, head of hal_rx_dma_irq_handler). Every step
+ * is attempted even after a failed one, so a line is never left both raised
+ * and unreported. */
 NTSTATUS MtkBtifDmaQuiet(MTK_BTIF_DMA *Dma, BOOLEAN *TxLive, BOOLEAN *RxLive)
 {
-    unsigned Enable;
-    NTSTATUS Status = STATUS_SUCCESS;
+    unsigned Enable, Flag;
+    NTSTATUS Status = STATUS_SUCCESS, Step;
     if (!Dma || !TxLive || !RxLive) return STATUS_INVALID_PARAMETER;
     *TxLive = *RxLive = FALSE;
     if (!Dma->Live) return STATUS_SUCCESS;
@@ -506,13 +530,34 @@ NTSTATUS MtkBtifDmaQuiet(MTK_BTIF_DMA *Dma, BOOLEAN *TxLive, BOOLEAN *RxLive)
         *TxLive = TRUE;
         Status = Wr(Dma, REGION_TX, DMA_INT_EN, Enable & ~TX_DMA_INTEN_BIT);
     }
+    if (!Rd(Dma, REGION_TX, DMA_INT_FLAG, &Flag)) {
+        Step = STATUS_IO_DEVICE_ERROR;
+    } else if (Flag & TX_DMA_INT_FLAG_MASK) {
+        *TxLive = TRUE;
+        Step = Wr(Dma, REGION_TX, DMA_INT_FLAG, Flag & ~TX_DMA_INT_FLAG_MASK);
+    } else {
+        Step = STATUS_SUCCESS;
+    }
+    if (Status == STATUS_SUCCESS) Status = Step;
     if (!Rd(Dma, REGION_RX, DMA_INT_EN, &Enable)) {
-        Status = STATUS_IO_DEVICE_ERROR;
+        Step = STATUS_IO_DEVICE_ERROR;
     } else if (Enable & RX_DMA_INT_BITS) {
         *RxLive = TRUE;
-        NTSTATUS Rx = Wr(Dma, REGION_RX, DMA_INT_EN, Enable & ~RX_DMA_INT_BITS);
-        if (Status == STATUS_SUCCESS) Status = Rx;
+        Step = Wr(Dma, REGION_RX, DMA_INT_EN, Enable & ~RX_DMA_INT_BITS);
+    } else {
+        Step = STATUS_SUCCESS;
     }
+    if (Status == STATUS_SUCCESS) Status = Step;
+    /* RX flags are write-one-to-clear. */
+    if (!Rd(Dma, REGION_RX, DMA_INT_FLAG, &Flag)) {
+        Step = STATUS_IO_DEVICE_ERROR;
+    } else if (Flag & RX_DMA_INT_BITS) {
+        *RxLive = TRUE;
+        Step = Wr(Dma, REGION_RX, DMA_INT_FLAG, Flag | RX_DMA_INT_BITS);
+    } else {
+        Step = STATUS_SUCCESS;
+    }
+    if (Status == STATUS_SUCCESS) Status = Step;
     return Status;
 }
 

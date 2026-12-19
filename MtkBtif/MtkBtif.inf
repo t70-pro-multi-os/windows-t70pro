@@ -5,7 +5,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/18/2026,1.0.9.1
+DriverVer=12/19/2026,1.0.9.2
 CatalogFile=MtkBtif.cat
 PnpLockdown=1
 

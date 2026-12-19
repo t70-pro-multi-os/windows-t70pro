@@ -89,8 +89,13 @@ NTSTATUS MtkBtifDmaSend(MTK_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitt
 /* RX backpressure: mask both channel IERs, then restore them. */
 NTSTATUS MtkBtifDmaMask(MTK_BTIF_DMA *Dma);
 NTSTATUS MtkBtifDmaUnmask(MTK_BTIF_DMA *Dma);
+/* Read only: whether Line has an enabled source pending (BTIF: IER bits 0/1;
+ * APDMA: INT_FLAG & INT_EN). MTK_BTIF_LINE_NONE reports FALSE. */
+NTSTATUS MtkBtifDmaAsserted(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN *Asserted);
 
-/* Fault/removal: mask both channel IERs and report which were enabled. */
+/* Fault/removal: mask both channel IERs and acknowledge their flags. A
+ * channel is reported live when its IER or a flag was set; it is reported
+ * even if a later register access failed. */
 NTSTATUS MtkBtifDmaQuiet(MTK_BTIF_DMA *Dma, BOOLEAN *TxLive, BOOLEAN *RxLive);
 
 /* Clean stop: requires btif_is_tx_complete/btif_is_rx_complete, then

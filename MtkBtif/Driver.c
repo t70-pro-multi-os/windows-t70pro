@@ -703,6 +703,7 @@ static NTSTATUS BtifRestoreFifoInterrupts(BTIF_OWNER *Owner)
 typedef struct {
     BTIF_OWNER *Owner;
     ULONG Live;
+    BOOLEAN Ran;
 } BTIF_QUIET;
 
 static NTSTATUS NTAPI BtifQuietFifo(PVOID Context)
@@ -711,6 +712,7 @@ static NTSTATUS NTAPI BtifQuietFifo(PVOID Context)
     BOOLEAN TxLive = FALSE, RxLive = FALSE;
     unsigned Value;
     NTSTATUS Status = STATUS_SUCCESS;
+    Quiet->Ran = TRUE;
     Quiet->Live = 0;
     if (BtifRead(Quiet->Owner, 0, 4, 4, &Value) || Value == MAXULONG) {
         Status = STATUS_IO_DEVICE_ERROR;
@@ -730,21 +732,26 @@ static NTSTATUS NTAPI BtifQuietFifo(PVOID Context)
 // gate only after the lease is gone), and WCN0 verified the AP_DMA clock when
 // it granted the lease. Prefer the CONN-serialized path; once removal has
 // withdrawn that path, mask through the still-mapped windows.
-// The result has BTIF_LINE_BIT set for each line whose enabled source is now
-// masked; zero means already masked or the hardware cannot be reached safely.
+// The result has BTIF_LINE_BIT set for each line whose source this call found
+// enabled or flagged and then masked and acknowledged, also when another
+// register access failed: that line may have been raised and is now quiet.
+// Zero means nothing was pending or the hardware cannot be reached safely.
+// A quiet that ran under CONN is not repeated: its masks already cleared the
+// enables a second pass would look for.
 static ULONG BtifQuietLocked(BTIF_OWNER *Owner, ULONGLONG Token)
 {
-    BTIF_QUIET Quiet = { Owner, 0 };
+    BTIF_QUIET Quiet = { Owner, 0, FALSE };
     if (!Token || !Owner->Mapping[0]) {
         return 0;
     }
-    if (!Owner->Removed && Owner->Conn.Access &&
-        Owner->Conn.Access(Owner->Conn.Header.Context, Token, BtifQuietFifo, &Quiet) ==
-            STATUS_SUCCESS) {
-        return Quiet.Live;
+    if (!Owner->Removed && Owner->Conn.Access) {
+        (void)Owner->Conn.Access(Owner->Conn.Header.Context, Token, BtifQuietFifo, &Quiet);
+        if (Quiet.Ran) {
+            return Quiet.Live;
+        }
     }
-    Quiet.Live = 0;
-    return BtifQuietFifo(&Quiet) == STATUS_SUCCESS ? Quiet.Live : 0;
+    (void)BtifQuietFifo(&Quiet);
+    return Quiet.Live;
 }
 
 typedef struct {
@@ -1440,6 +1447,13 @@ static NTSTATUS NTAPI BtifServiceFifo(PVOID Context)
     RtlZeroMemory(&Io->Service, sizeof(Io->Service));
     if (!Io->Negotiating && Owner->RxPaused) {
         // Backpressure masked every source; the resume path runs the next pass.
+        // The flags stay set for it, so nothing is acknowledged here. A source
+        // found enabled behind the mask would keep its level line raised:
+        // fail, so the caller masks and claims it.
+        BOOLEAN Live;
+        NTSTATUS Status = ExactStatus(MtkBtifDmaAsserted(&Owner->Dma, Io->Line, &Live));
+        if (Status != STATUS_SUCCESS) return Status;
+        if (Live) return STATUS_INVALID_DEVICE_STATE;
         BtifExpireSharedRadio(Owner, BtifNowMs());
         return STATUS_SUCCESS;
     }
@@ -1750,8 +1764,11 @@ static NTSTATUS BtifServiceLoop(BTIF_OWNER *Owner, WDFINTERRUPT Interrupt, ULONG
             return STATUS_SUCCESS;
         }
         if (!Owner->Prepared || Owner->Removed || Owner->Faulted || !Owner->Token || !Owner->ModeSession) {
-            // No service is admitted, but a live level line must not be left
-            // unclaimed: mask the controller sources while the lease is held.
+            // No service is admitted, but a level line must not be left raised
+            // and unclaimed: while the lease keeps the clock gate open, mask
+            // and acknowledge every source, and claim this line if its source
+            // was enabled or flagged. KMDF connects the lines only between
+            // D0Entry and D0Exit, which hold the lease throughout.
             BOOLEAN Quieted = (BtifQuietLocked(Owner, Owner->Token) & Bit) != 0;
             if (Quieted && Interrupt && Owner->Faulted && !Owner->Removed) {
                 WdfInterruptQueueWorkItemForIsr(Interrupt);
