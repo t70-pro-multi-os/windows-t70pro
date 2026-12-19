@@ -51,6 +51,15 @@ zero-based planned span index for reason 4; unknown region/index is
 no accessible address; the backing address is reported when known.
 None of these diagnostics relax mapping validation or write SMEM on failure.
 
+Since 0.1.5.14, any SMEM failure also stores `MtkMdmSmemLayoutDiag`
+(REG_BINARY, at most 4 KiB): the parsed LK `nc_smem_layout` and
+`c_smem_layout` entries, in the `MtkMdSmemDescribe` format of `MdSmem.h`.
+With it, the entry's flags, offset and the hash target show why a region has no
+mapping. The full device collector prints it as hex. On 12-18, the 0.1.5.13
+build stopped at reason 3, plan 10 (unmapped), region 10 (RAW_DFD)
+0x8E000000, 8 MiB. Stock `ccci_md_clear_smem` zeroes that region without a NULL check,
+so the stock kernel must have a mapping where this port has none.
+
 ## LTE amplifier temperature
 
 The T70 device tree supplies a passive trip at 113500 m°C in ltepa_ntc

@@ -102,6 +102,29 @@ static void MdmRecordDiag(PDEVICE_OBJECT Pdo, const MDM_DIAG *Diag)
     ZwClose(Key);
 }
 
+/* After a failed shared-memory step, the parsed LK tables as
+ * MtkMdSmemDescribe lays them out: the tag values a fix has to follow.
+ * Addresses and sizes of the modem shared memory only. */
+#define MDM_SMEM_LAYOUT_DIAG_BYTES 4096U
+static void MdmRecordSmemLayout(PDEVICE_OBJECT Pdo, const MDM_CONTROL *Control)
+{
+    if (!Pdo || Control->Diag.SmemReason == MdmDiagSmemNone)
+        return;
+    uint8_t *Blob = ExAllocatePool2(POOL_FLAG_PAGED, MDM_SMEM_LAYOUT_DIAG_BYTES, 'lSkM');
+    if (!Blob)
+        return;
+    uint32_t Bytes = MtkMdSmemDescribe(&Control->Layout, Blob, MDM_SMEM_LAYOUT_DIAG_BYTES);
+    HANDLE Key = NULL;
+    if (Bytes && NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key))) {
+        UNICODE_STRING Name;
+        RtlInitUnicodeString(&Name, L"MtkMdmSmemLayoutDiag");
+        (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, Blob, Bytes);
+        (void)ZwFlushKey(Key);
+        ZwClose(Key);
+    }
+    ExFreePoolWithTag(Blob, 'lSkM');
+}
+
 /* The only callers are the boot work item and the D0 exit callback;
  * no registry access in MMIO callbacks, timers, or interrupt execution. */
 static void MdmRecordDpmaif(MDM_DEVICE *D, BOOLEAN Stop, uint64_t UptimeMs,
@@ -721,6 +744,7 @@ static VOID BootWork(WDFWORKITEM Item)
     MdmRecordDpmaif(D, FALSE, NowMs(), STATUS_PENDING, STATUS_PENDING,
                     STATUS_PENDING, STATUS_PENDING, STATUS_PENDING);
     MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control.Diag);
+    MdmRecordSmemLayout(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control);
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MbimCoreSetModemState(&D->Mbim, NT_SUCCESS(Status) ? MbimModemReady : MbimModemFailed, NowMs());
     InterlockedExchange(&D->Ready, NT_SUCCESS(Status));

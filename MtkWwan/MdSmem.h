@@ -279,6 +279,18 @@ MTK_MD_SMEM_STATUS MtkMdSmemClearPlan(const MTK_MD_SMEM_LAYOUT *Layout, int Firs
                                       MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity,
                                       uint32_t *Count);
 
+/* Diagnostic copy of the parsed tables, for a clear plan that failed. All
+ * integers little-endian. Header, 32 bytes: u8 version 1, u8 FromLkTables,
+ * u8 NcCount, u8 CCount, u8 entries written, 3 reserved, u64 NcTotal.ApPhys,
+ * u32 NcTotal.Size, u32 ResvSmemSize, u64 ResvSmemAddr. Then per entry, NC
+ * table first, 32 bytes: u8 table (0 NC, 1 C), u8 index, u8 Mapped, u8 1 if
+ * the entry is the one its id hashes to, i32 Id, u32 Flags (MTK_SMEM_ATTR_*),
+ * u32 Size, u32 ApOffset, u32 MdOffset, u64 ApPhys. Entries that do not fit
+ * are left out. Returns the bytes written, 0 when not even the header fits. */
+#define MTK_MD_SMEM_DESCRIBE_HEADER 32U
+#define MTK_MD_SMEM_DESCRIBE_ENTRY 32U
+uint32_t MtkMdSmemDescribe(const MTK_MD_SMEM_LAYOUT *Layout, uint8_t *Out, uint32_t Capacity);
+
 /* As above, optionally capture the first region that could not be emitted.
  * On an unmapped region ApPhys is the known backing address, if any. */
 MTK_MD_SMEM_STATUS MtkMdSmemClearPlanWithFailure(const MTK_MD_SMEM_LAYOUT *Layout, int FirstBoot,

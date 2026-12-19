@@ -26,7 +26,7 @@ function Value($v) {
     return '<non-scalar omitted>'
 }
 # Only known board-owned diagnostic blobs; do not export arbitrary binary registry content.
-$boardBinary = '^(?:MtkButtonsDiag|MtkCameraHubDiag|MtkRenderDiag|MtkSensorsDiag|MtkWlanDiag|MtkBtifVendorDiag|MtkFindAdapter|MtkInit|MtkIo)$'
+$boardBinary = '^(?:MtkButtonsDiag|MtkCameraHubDiag|MtkRenderDiag|MtkSensorsDiag|MtkWlanDiag|MtkBtifVendorDiag|MtkFindAdapter|MtkInit|MtkIo|MtkMdmSmemLayoutDiag)$'
 function BoardValue([string]$name,$v) {
     if ($name -match $boardBinary -and $v -is [byte[]]) {
         if ($v.Length -le 4096) { return ([BitConverter]::ToString($v) -replace '-','') }

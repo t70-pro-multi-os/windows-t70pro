@@ -800,6 +800,61 @@ MTK_MD_SMEM_STATUS MtkMdSmemClearPlanWithFailure(const MTK_MD_SMEM_LAYOUT *Layou
   return MtkMdSmemOk;
 }
 
+static void Put32(uint8_t *P, uint32_t Value)
+{
+  P[0] = (uint8_t)Value;
+  P[1] = (uint8_t)(Value >> 8);
+  P[2] = (uint8_t)(Value >> 16);
+  P[3] = (uint8_t)(Value >> 24);
+}
+
+static void Put64(uint8_t *P, uint64_t Value)
+{
+  Put32(P, (uint32_t)Value);
+  Put32(P + 4, (uint32_t)(Value >> 32));
+}
+
+uint32_t MtkMdSmemDescribe(const MTK_MD_SMEM_LAYOUT *Layout, uint8_t *Out, uint32_t Capacity)
+{
+  uint32_t Table, Index, Written = 0U, Offset = MTK_MD_SMEM_DESCRIBE_HEADER;
+  if (Layout == NULL || Out == NULL || Capacity < MTK_MD_SMEM_DESCRIBE_HEADER) return 0U;
+  memset(Out, 0, MTK_MD_SMEM_DESCRIBE_HEADER);
+  for (Table = 0U; Table < 2U; ++Table) {
+    const MTK_MD_SMEM_ENTRY *Entries = Table ? Layout->C : Layout->Nc;
+    uint32_t Count = Table ? Layout->CCount : Layout->NcCount;
+    if (Count > MTK_MD_SMEM_MAX_ENTRIES) Count = MTK_MD_SMEM_MAX_ENTRIES;
+    for (Index = 0U; Index < Count && Capacity - Offset >= MTK_MD_SMEM_DESCRIBE_ENTRY; ++Index) {
+      const MTK_MD_SMEM_ENTRY *Entry = &Entries[Index];
+      uint8_t *P = Out + Offset;
+      int Hashed = Entry->Id >= 0 && (uint32_t)Entry->Id < MTK_SMEM_USER_MAX &&
+                   Layout->HashTable[Entry->Id] == (Table ? HASH_C : HASH_NC) &&
+                   Layout->HashIndex[Entry->Id] == Index;
+      P[0] = (uint8_t)Table;
+      P[1] = (uint8_t)Index;
+      P[2] = Entry->Mapped;
+      P[3] = (uint8_t)Hashed;
+      Put32(P + 4, (uint32_t)Entry->Id);
+      Put32(P + 8, Entry->Flags);
+      Put32(P + 12, Entry->Size);
+      Put32(P + 16, Entry->ApOffset);
+      Put32(P + 20, Entry->MdOffset);
+      Put64(P + 24, Entry->ApPhys);
+      Offset += MTK_MD_SMEM_DESCRIBE_ENTRY;
+      ++Written;
+    }
+  }
+  Out[0] = 1U;
+  Out[1] = Layout->FromLkTables;
+  Out[2] = (uint8_t)(Layout->NcCount > 0xFFU ? 0xFFU : Layout->NcCount);
+  Out[3] = (uint8_t)(Layout->CCount > 0xFFU ? 0xFFU : Layout->CCount);
+  Out[4] = (uint8_t)Written;
+  Put64(Out + 8, Layout->NcTotal.ApPhys);
+  Put32(Out + 16, Layout->NcTotal.Size);
+  Put32(Out + 20, Layout->ResvSmemSize);
+  Put64(Out + 24, Layout->ResvSmemAddr);
+  return Offset;
+}
+
 MTK_MD_SMEM_STATUS MtkMdSmemClearPlan(const MTK_MD_SMEM_LAYOUT *Layout, int FirstBoot,
                                       MTK_MD_SMEM_RANGE *Ranges, uint32_t Capacity,
                                       uint32_t *Count)
