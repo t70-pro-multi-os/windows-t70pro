@@ -140,7 +140,9 @@ NTSTATUS MtkAudioCodecAcquire(MTK_AUDIO_CODEC_POWER *Owner,MTK_CODEC_ROLE Role,
   Lock(Owner);
   if (Owner->AfeSealed) S=STATUS_DEVICE_NOT_READY;
   else if (Owner->Roles) {
-    if (Owner->Shared && Owner->Ready && !Owner->Pmic.Uncertain && !(Owner->Roles&Bit)) {
+    /* Ready: every shared field was set and verified. A job left uncertain
+     * is a per-path one, and the next lease call settles it first. */
+    if (Owner->Shared && Owner->Ready && !(Owner->Roles&Bit)) {
       Owner->Roles|=Bit;
       *Retained=*Shared=TRUE;
       S=STATUS_SUCCESS;
@@ -189,7 +191,7 @@ NTSTATUS MtkAudioCodecUpdate(MTK_AUDIO_CODEC_POWER *Owner,MTK_CODEC_ROLE Role,
       (Value&~Mask) || KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
   Lock(Owner);
   NTSTATUS S=STATUS_DEVICE_NOT_READY;
-  if (Owner->Ready && !Owner->Pmic.Uncertain && (Owner->Roles&(1UL<<Role))) {
+  if (Owner->Ready && (Owner->Roles&(1UL<<Role))) {
     if (Owner->Shared) {
       for (ULONG I=0;I<RTL_NUMBER_OF(SharedFields);++I) {
         if (SharedFields[I].Address==Address) Mask&=~(ULONG)SharedFields[I].Mask;
@@ -207,7 +209,7 @@ NTSTATUS MtkAudioCodecRead(MTK_AUDIO_CODEC_POWER *Owner,MTK_CODEC_ROLE Role,
   if (!Owner || (unsigned)Role>MtkCodecHeadphone || !Value ||
       KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
   Lock(Owner);
-  NTSTATUS S=(Owner->Ready && !Owner->Pmic.Uncertain && (Owner->Roles&(1UL<<Role)))?
+  NTSTATUS S=(Owner->Ready && (Owner->Roles&(1UL<<Role)))?
     MtkPmicLeaseRead(&Owner->Pmic,Address,Value):STATUS_DEVICE_NOT_READY;
   Unlock(Owner);
   return S;

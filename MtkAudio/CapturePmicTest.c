@@ -297,9 +297,35 @@ static void DuplexSessions(void){
   CHECK(MtkAudioCodecPowerDestroy(Owner)==STATUS_SUCCESS&&Locks==Unlocks);
 }
 
+/* A shared job whose outcome is not known yet (Begin accepted, the Step
+ * reply lost) does not shut the paths out: the next lease call settles it. */
+static void DuplexUncertain(void){
+  Reset();
+  DUPLEX_MODEL M={0};MTK_AUDIO_CODEC_POWER *Owner=NULL;MTK_HEADPHONE_CODEC *Hp=NULL;
+  uint32_t Value=0;
+  CHECK(MtkAudioCodecPowerCreate(&Owner,DuplexAdda,&M)==STATUS_SUCCESS);
+  CHECK(MtkCaptureCodecOpen(Owner,&M.Capture)==STATUS_SUCCESS&&MtkCaptureCodecShared(M.Capture));
+  RefuseOperation=MtkPmicBrokerStep;RefuseInvoke=1;RefuseStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+  CHECK(MtkCaptureCodecUpdate(M.Capture,0x2388,1,1)==STATUS_IO_DEVICE_ERROR&&Owner->Pmic.Uncertain);
+  /* Joining sends nothing. */
+  CHECK(MtkHeadphoneCodecOpen(Owner,&Hp)==STATUS_SUCCESS&&MtkHeadphoneCodecShared(Hp)&&Owner->Pmic.Uncertain);
+  /* A read settles the left write first. */
+  CHECK(MtkCaptureCodecRead(M.Capture,0x2388,&Value)==STATUS_SUCCESS&&(Value&1)&&
+        !Owner->Pmic.Uncertain&&!Owner->Pmic.Outstanding);
+  RefuseOperation=MtkPmicBrokerStep;RefuseInvoke=1;
+  CHECK(MtkCaptureCodecUpdate(M.Capture,0x2388,1,0)==STATUS_IO_DEVICE_ERROR&&Owner->Pmic.Uncertain);
+  /* So does an update. */
+  CHECK(MtkCaptureCodecUpdate(M.Capture,0x238A,1,1)==STATUS_SUCCESS&&!Owner->Pmic.Uncertain&&
+        !(Registers[0x2388]&1)&&(Registers[0x238A]&1));
+  CHECK(MtkCaptureCodecUpdate(M.Capture,0x238A,1,0)==STATUS_SUCCESS);
+  CHECK(MtkHeadphoneCodecClose(Hp)==STATUS_SUCCESS&&MtkCaptureCodecClose(M.Capture)==STATUS_SUCCESS);
+  CHECK(MtkAudioCodecPowerDestroy(Owner)==STATUS_SUCCESS&&Locks==Unlocks&&!Broker.AudioLeaseToken);
+}
+
 int main(void){
   HeadphoneSessions();
   DuplexSessions();
+  DuplexUncertain();
   /* A whole capture session: lease, stock power-up and power-down, release. */
   Reset();
   uint16_t Before[0x8000];memcpy(Before,Registers,sizeof Before);
