@@ -738,14 +738,20 @@ int TestMain(void)
   TargetCalls=0;
   NoKey=FALSE;
   CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_SUCCESS && TargetCalls==2 && Device.Interrupt==IRQ);
-  CHECK(!RunIsr() && !ServiceCalls);
+  /* GpioClx refuses the gate while the line is not connected: nothing to hold. */
+  GateNotReady=1;
+  CHECK(!RunIsr() && !ServiceCalls && !GateNotReady && !MaskHeld && !Device.GateToken);
 
   RouteBusy=1;
   CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==0 &&
         !Device.RouteToken && Device.Online);
+  /* WDF connects the line before EvtInterruptEnable. A raised line in that
+     window takes the gate and is claimed; enable keeps that lease. */
+  CHECK(RunIsr() && !Device.Connected && Device.GateToken && MaskHeld && !ServiceCalls &&
+        !TimerQueued && HoldCalls==1);
   Locked=TRUE;
   CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && Device.Connected &&
-        Device.GateToken && MaskHeld);
+        Device.GateToken && MaskHeld && HoldCalls==1);
   Locked=FALSE;
   CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_DEVICE_BUSY);
   CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
@@ -790,7 +796,23 @@ int TestMain(void)
   Locked=TRUE;
   CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS && !Device.Connected);
   Locked=FALSE;
-  CHECK(!RunIsr() && TimerStarts==Before);
+  /* GpioClx still delivers the line until the disconnect. It is serviced
+     through the retained route and claimed; a quiet PMIC releases the gate. */
+  CHECK(RunIsr() && TimerStarts==Before && !MaskHeld && !Device.GateToken);
+  {
+    /* A raised line that cannot be drained yet stays masked by the lease
+       until the disconnect revokes it; the driver forgets that token. */
+    unsigned BeforeKeys=KeyCalls,BeforeHolds=HoldCalls;
+    Root=PMIC_PSC_PENDING;
+    Keys=5;
+    KeyBusy=TRUE;
+    LineAsserted=TRUE;
+    CHECK(RunIsr() && KeyCalls==BeforeKeys+1 && HoldCalls==BeforeHolds+1 && MaskHeld &&
+          !Device.GateToken && TimerStarts==Before);
+    MaskHeld=FALSE; /* the disconnect revokes the lease */
+    KeyBusy=FALSE;
+    LineAsserted=FALSE;
+  }
   CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2);
   Locked=TRUE;
   CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS);

@@ -466,23 +466,37 @@ static void ScheduleLocked(PMIC_WAKE_DEVICE *D,unsigned Delay)
     WdfTimerStart(D->RecoveryTimer,WDF_REL_TIMEOUT_IN_MS(Delay));
 }
 
+/* GPIO188 is a level line. GpioClx unmasks it when this passive ISR returns
+   and delivers it again at once while it is raised, so every path services
+   the PMIC through the PRM route or holds the line at the GPIO gate, and
+   claims it. That includes both windows in which WDF has the line connected
+   without D->Connected: before EvtInterruptEnable on the first start, and
+   between EvtInterruptDisable and the disconnect. The PMIC is on the
+   retained bus, so an interrupt can be drained while the worker quiesces. */
 BOOLEAN PmicWakeIsr(WDFINTERRUPT Interrupt,ULONG Message)
 {
   PMIC_WAKE_DEVICE *D=PmicWakeGetDevice(WdfInterruptGetDevice(Interrupt));
-  /* An interrupt already delivered before disconnect can still be drained
-     while the D0 worker is quiescing. The PMIC is on the retained bus. */
-  if (Message || (!D->Online && !D->Connected)) return FALSE;
+  BOOLEAN Claimed=TRUE;
+  if (Message) return FALSE;
   if (!D->RouteToken) {
-    if (!D->GateToken) return FALSE;
-    D->RetryDispatch=TRUE;
-    ScheduleLocked(D,1);
-    return TRUE;
+    /* No route before the D0 worker acquires it: hold the line until the
+       worker dispatches. A gate refused here leaves nothing to silence. */
+    if (!D->GateToken && SetQuarantine(D,1)!=MaliOk) {
+      Claimed=FALSE;
+    } else {
+      D->RetryDispatch=TRUE;
+      ScheduleLocked(D,1);
+    }
+  } else {
+    DispatchLocked(D,FALSE);
+    if (D->RetryDispatch || D->PendingAlarm || (D->BatteryTarget && D->PendingTrip.Event.Generation))
+      ScheduleLocked(D,1);
   }
-
-  DispatchLocked(D,FALSE);
-  if (D->RetryDispatch || D->PendingAlarm || (D->BatteryTarget && D->PendingTrip.Event.Generation))
-    ScheduleLocked(D,1);
-  return TRUE;
+  /* After EvtInterruptDisable, the disconnect revokes any lease taken here,
+     which keeps the line masked until then. Forget the token so that no
+     later release presents a revoked one. */
+  if (!D->Online && !D->Connected) D->GateToken=0;
+  return Claimed;
 }
 
 NTSTATUS PmicWakeEnable(WDFINTERRUPT Interrupt,WDFDEVICE Device)

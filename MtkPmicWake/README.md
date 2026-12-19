@@ -1,4 +1,4 @@
-# PMIC wake diagnostics (0.1.0.4)
+# PMIC wake diagnostics (0.1.0.5)
 
 Read the `REG_BINARY` value `MtkPmicWakeDiagV1` under the ACPI device
 `HANA67C9` Device Parameters key. Little-endian layout: version DWORD (1),
