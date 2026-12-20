@@ -451,8 +451,9 @@ struct USB_CONTROLLER {
   /* The longest USB-C step and charger query, in microseconds, since start,
    * and the values last written. */
   ULONG TcStepPeakUs,TcQueryPeakUs,TcDiagStepPeak,TcDiagQueryPeak;
-  /* Worker passes that stepped a PD sink without calling BAT0. */
-  ULONG TcOwnerDefers;
+  /* Worker passes that stepped a PD sink without calling BAT0, and passes
+   * that found a BAT0 charger poll in progress and did not wait for it. */
+  ULONG TcOwnerDefers,TcOwnerBusy;
   /* MtkTypecAccessoryInterface.h: the published state and the one client.
    * AccLock guards all of it; AccIdle is set while no callback runs. */
   KSPIN_LOCK AccLock;
@@ -3266,6 +3267,7 @@ static void UsbTcDiag(USB_CONTROLLER *D) {
   D->TcDiagStepPeak=D->TcStepPeakUs;D->TcDiagQueryPeak=D->TcQueryPeakUs;
   UsbDiag(L"TcStepPeakUs",D->TcStepPeakUs);UsbDiag(L"TcQueryPeakUs",D->TcQueryPeakUs);
   UsbDiag(L"TcOwnerDefers",D->TcOwnerDefers);
+  UsbDiag(L"TcOwnerBusy",D->TcOwnerBusy);
   UsbDiag(L"TcState",State);UsbDiag(L"TcLast",T->LastError);UsbDiag(L"TcValue",T->LastValue);
   UsbDiag(L"TcAttach",T->Attaches);UsbDiag(L"TcDetach",T->Detaches);
   UsbDiag(L"TcFault",T->Faults);UsbDiag(L"TcProbes",T->Probes);UsbDiag(L"TcPins",T->Pins);
@@ -3595,9 +3597,11 @@ static NTSTATUS UsbChargerSendReport(USB_CHARGER *C,MTK_CHARGER_INPUT *Input,BOO
   Input->Sequence=C->Last.Sequence;
   if(!Confirm && C->Reported && RtlEqualMemory(Input,&C->Last,sizeof(*Input))) return STATUS_SUCCESS;
   Input->Sequence++;
+  // Only the synchronous charger operations wait for a BAT0 charger poll.
   if(Confirm) Input->Flags|=MTK_CHARGER_INPUT_CONFIRM_DATA_LINES;
+  else if(!(Input->Flags&MTK_CHARGER_INPUT_SUSPEND_SINK)) Input->Flags|=MTK_CHARGER_INPUT_NO_WAIT;
   Status=C->Api.ReportInput(C->Api.Header.Context,C->Token,Input);
-  Input->Flags&=(uint8_t)~MTK_CHARGER_INPUT_CONFIRM_DATA_LINES;
+  Input->Flags&=(uint8_t)~(MTK_CHARGER_INPUT_CONFIRM_DATA_LINES|MTK_CHARGER_INPUT_NO_WAIT);
   if(Status==STATUS_SUCCESS) {
     C->Last=*Input;C->Reported=TRUE;
     C->Supply.SinkSuspended=(uint8_t)((Input->Flags&MTK_CHARGER_INPUT_SUSPEND_SINK)!=0);
@@ -4006,6 +4010,21 @@ static ULONG UsbTcPortStepNoted(USB_CONTROLLER *D) {
   if(D->Tc.Pd.HistoryCount!=History) D->Charger.PdActiveAt=UsbNow(NULL);
   return Delay;
 }
+/* Step the port on the last owner sample. A step into a Hard Reset, a power
+ * role swap or a detach reports at once (the report does not wait for a
+ * charger poll either); otherwise the next full step does. Charger gate held. */
+static ULONG UsbChargerStepAlone(USB_CONTROLLER *D) {
+  USB_PD_STATE Previous=D->Tc.Pd.State;
+  BOOLEAN WasSink=(BOOLEAN)D->Tc.Husb.Sink;
+  ULONG Inputs=D->Tc.SinkInputs;
+  ULONG Delay=UsbTcPortStepNoted(D);
+  if((WasSink!=D->Tc.Husb.Sink || Inputs!=D->Tc.SinkInputs || Previous!=D->Tc.Pd.State) &&
+     !UsbTcPdTalking(D,UsbNow(NULL)) && !UsbChargerReport(D)) {
+    D->Tc.Stopping=1;
+    Delay=0;
+  }
+  return Delay;
+}
 static ULONG UsbChargerStep(USB_CONTROLLER *D) {
   USB_CHARGER *C=&D->Charger;
   MTK_CHARGER_VBUS_RESULT R={0};
@@ -4014,18 +4033,8 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
   (void)UsbChargerConnect(D);
   UsbChargerLock(C);
   if(UsbTcPdTalking(D,UsbNow(NULL))) {
-    USB_PD_STATE Previous=D->Tc.Pd.State;
-    BOOLEAN WasSink=(BOOLEAN)D->Tc.Husb.Sink;
-    ULONG Inputs=D->Tc.SinkInputs;
     D->TcOwnerDefers++;
-    Delay=UsbTcPortStepNoted(D);
-    // A step into a Hard Reset, a power role swap or a detach reports now;
-    // otherwise the first full step after the sequence does.
-    if((WasSink!=D->Tc.Husb.Sink || Inputs!=D->Tc.SinkInputs || Previous!=D->Tc.Pd.State) &&
-       !UsbTcPdTalking(D,UsbNow(NULL)) && !UsbChargerReport(D)) {
-      D->Tc.Stopping=1;
-      Delay=0;
-    }
+    Delay=UsbChargerStepAlone(D);
     UsbChargerUnlock(C);
     return Delay;
   }
@@ -4033,9 +4042,18 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
     ULONGLONG Asked=UsbNow(NULL);
     C->QueriedAt=Asked;
     R.Size=sizeof(R);
+    R.Request=MTK_CHARGER_QUERY_NO_WAIT;
     S=C->Api.QueryVbusSource(C->Api.Header.Context,C->Token,&R);
     Asked=UsbNow(NULL)-Asked;
     if(Asked>D->TcQueryPeakUs) D->TcQueryPeakUs=UsbDiagClamp(Asked);
+    if(S==STATUS_DEVICE_BUSY) {
+      // A BAT0 charger poll holds the owner (about 100 ms, a BC1.2
+      // detection up to 920 ms): the port goes on without waiting for it.
+      D->TcOwnerBusy++;
+      Delay=UsbChargerStepAlone(D);
+      UsbChargerUnlock(C);
+      return Delay;
+    }
     if(S==STATUS_SUCCESS && R.Status==STATUS_SUCCESS && R.Size==sizeof(R) &&
        R.State<=MtkChargerVbusAdopted &&
        (R.State!=MtkChargerVbusOff ||

@@ -43,6 +43,13 @@ typedef struct {
   ULONG ClientBinds;
   MTK_CHARGER_CLIENT Client;
   MTK_CHARGER_INPUT Input;
+  /* InputLock: a NO_WAIT report that found the lock held, recorded by the
+   * next holder (ChgApplyPendingLocked). */
+  MTK_CHARGER_INPUT Pending;
+  ULONGLONG PendingToken;
+  BOOLEAN PendingValid;
+  volatile LONG QueriesBusy;     /* NO_WAIT queries answered STATUS_DEVICE_BUSY */
+  volatile LONG ReportsKept;     /* NO_WAIT reports kept for the lock holder */
   MTK_CHARGER_VBUS_RESULT Stopped;
   ULONG PinSample;
   NTSTATUS LastBusStatus;

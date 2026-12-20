@@ -48,6 +48,10 @@ registry writes are best effort and retain the existing flush rate limit.
   sequence can be in flight, and in Ready until the port has been quiet
   for 100 ms (one second at most), the owner query and the port report
   wait. A Hard Reset or a power role swap does not wait.
+* TcOwnerBusy: steps that found a BAT0 charger poll holding the owner and
+  went on with the last sample instead of waiting (QueryVbusSource with
+  MTK_CHARGER_QUERY_NO_WAIT). A plain port report in that time is kept by
+  BAT0 and recorded when the poll ends (MTK_CHARGER_INPUT_NO_WAIT).
 * TcPdHrAt, TcPdHrError, TcPdHrLog0-7: the Hard Reset that began the
   last run of them, sent or received (state << 24, received << 16,
   valid bit 15, Hard Reset count), LastError then, and the message log

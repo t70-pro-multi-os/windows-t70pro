@@ -406,9 +406,23 @@ static PWSTR UsbTestGpioList;
  * the same SPB, GPIO and ACPI model. A recursive provider call would deadlock
  * in the kernel, so the mock explicitly refuses recursive acquisition. */
 static BOOLEAN UsbTestChgLocked,UsbTestChgInputLocked;
+/* UsbTestChgPollHolds: a BAT0 charger poll on another thread holds the
+ * owner lock. A caller that would wait for it fails the test; a zero
+ * timeout is refused, as WdfWaitLockAcquire does. */
+static BOOLEAN UsbTestChgPollHolds;
+static ULONG UsbTestChgRefusals;
+static NTSTATUS UsbTestChgAcquire(const LONGLONG *Timeout) {
+  if(UsbTestChgPollHolds && Timeout && !*Timeout) {
+    UsbTestChgRefusals++;
+    return STATUS_TIMEOUT;
+  }
+  CHECK(!UsbTestChgPollHolds && !UsbTestChgLocked);
+  UsbTestChgLocked=TRUE;
+  return STATUS_SUCCESS;
+}
 #undef KeQueryInterruptTime
 #define KeQueryInterruptTime() UsbTestQueryTime(NULL)
-#define WdfWaitLockAcquire(L,T) do { CHECK(!UsbTestChgLocked);UsbTestChgLocked=TRUE; } while(0)
+#define WdfWaitLockAcquire(L,T) UsbTestChgAcquire(T)
 #define WdfWaitLockRelease(L) do { CHECK(UsbTestChgLocked);UsbTestChgLocked=FALSE; } while(0)
 #define WdfSpinLockAcquire(L) do { (void)(L);CHECK(!UsbTestChgInputLocked);UsbTestChgInputLocked=TRUE; } while(0)
 #define WdfSpinLockRelease(L) do { CHECK(UsbTestChgInputLocked);UsbTestChgInputLocked=FALSE; } while(0)
@@ -6931,6 +6945,33 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   UsbTestTcQuiet(D);
   CHECK(B->Fast && D->Tc.Pd.Contract.Valid && B->Input.Kind==MtkChargerInputPdFixed);
   CHECK(B->Input.VoltageMv==9000 && B->Input.CurrentMa==2000);
+  {
+    // A BAT0 charger poll on another thread holds the owner; the mock fails
+    // any caller that would wait for it. The port does not wait: its query is
+    // refused at once and it steps on its last sample, still answering PD.
+    ULONG Busy=D->TcOwnerBusy,Refused=UsbTestChgRefusals,Sent=UsbTestBoard.PdTransmits;
+    LONG Kept=B->ReportsKept;
+    MTK_CHARGER_INPUT Report;
+    UsbTestChgPollHolds=TRUE;
+    UsbTestTcTick(D);
+    CHECK(D->TcOwnerBusy==Busy+1 && UsbTestChgRefusals==Refused+1 && D->Tc.Pd.State==UsbPdSnkReady);
+    // Get_Sink_Cap, with a MessageID the later sequences of this attachment
+    // do not use (a repeated ID is dropped as a retransmission).
+    UsbTestBoardPdReceive(7,8,0,NULL);
+    UsbTestTcTick(D);
+    CHECK(UsbTestBoard.PdTransmits==Sent+1 && (UsbTestBoard.PdTx[1]&0x1f)==4);
+    // A plain report is kept for the poll and recorded when it ends.
+    UsbTcInput(&D->Tc,&Report);
+    Report.CurrentMa=1500;
+    CHECK(UsbChargerSendReport(&D->Charger,&Report,FALSE)==STATUS_SUCCESS);
+    CHECK(B->PendingValid && B->ReportsKept==Kept+1 && B->Input.CurrentMa==2000);
+    UsbTestChgPollHolds=FALSE;
+    (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
+    CHECK(!B->PendingValid && B->Input.CurrentMa==1500 && !(B->Input.Flags&MTK_CHARGER_INPUT_NO_WAIT));
+    // The next full step reports the port as it is.
+    UsbTestTcQuiet(D);
+    CHECK(B->Input.CurrentMa==2000 && D->Charger.Last.CurrentMa==2000 && !UsbTestChgLocked);
+  }
   CHECK(UsbTestGpioMode==GpioAbsent && D->Tc.EarlySink);
   CHECK(UsbTestBoard.BoostPinWrites==EarlyBoostWrites && !UsbTestBoard.Pin86);
   CHECK(B->VbusState==MtkChargerVbusOff && !(UsbTestBoard.Sc[3]&MTK_SC8989X_OTG_REG03_BOOST_MASK));

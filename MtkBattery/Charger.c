@@ -647,6 +647,7 @@ ChgBind (PVOID Context, const MTK_CHARGER_CLIENT *Client, PULONGLONG Token)
   C->Token = ((ULONGLONG)C->ClientBinds << 32) | (ULONG)(KeQueryInterruptTime() | 1);
   C->ClientBound = TRUE;
   C->InputValid = FALSE;
+  C->PendingValid = FALSE;
   WdfSpinLockRelease(InputLock);
   *Token = C->Token;
   WdfWaitLockRelease(C->Lock);
@@ -703,6 +704,7 @@ ChgUnbind (PVOID Context, ULONGLONG Token, ULONG BudgetMs)
   C->ClientBound = FALSE;
   C->AwaitPortQuery = FALSE;
   C->InputValid = FALSE;
+  C->PendingValid = FALSE;
   RtlZeroMemory(&C->Input, sizeof(C->Input));
   WdfSpinLockRelease(C->InputLock);
   C->StopPending = FALSE;
@@ -710,6 +712,76 @@ ChgUnbind (PVOID Context, ULONGLONG Token, ULONG BudgetMs)
   RtlZeroMemory(&C->Client, sizeof(C->Client));
   InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
   WdfWaitLockRelease(C->Lock);
+  return Status;
+}
+
+/* Caller holds C->Lock. A new kind, or a port that sources, suspends or
+ * hard-resets, retires the old source before the report is published. */
+static VOID
+ChgRecordInputLocked (MTK_BATTERY_CHARGER *C, const MTK_CHARGER_INPUT *Input)
+{
+  if (!C->InputValid || C->Input.Kind != Input->Kind ||
+      (Input->Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_SUSPEND_SINK |
+                       MTK_CHARGER_INPUT_HARD_RESET))) {
+    MtkChargerCoreForgetSource(&C->Core);
+  }
+  WdfSpinLockAcquire(C->InputLock);
+  C->Input = *Input;
+  C->Input.Flags &= (uint8_t)~MTK_CHARGER_INPUT_NO_WAIT;
+  C->InputValid = TRUE;
+  WdfSpinLockRelease(C->InputLock);
+}
+
+/* Caller holds C->Lock. Record the NO_WAIT report kept while another holder
+ * had the lock, unless its client went away or the port must be read again
+ * (AwaitPortQuery: the client then sees InputRequired and reports again). */
+static VOID
+ChgApplyPendingLocked (MTK_BATTERY_CHARGER *C)
+{
+  MTK_CHARGER_INPUT Input;
+  ULONGLONG Token;
+  BOOLEAN Pending;
+
+  WdfSpinLockAcquire(C->InputLock);
+  Pending = C->PendingValid;
+  Input = C->Pending;
+  Token = C->PendingToken;
+  C->PendingValid = FALSE;
+  WdfSpinLockRelease(C->InputLock);
+  if (Pending && C->ClientBound && Token == C->Token && !C->AwaitPortQuery &&
+      InterlockedCompareExchange(&C->Active, 0, 0) != 0) {
+    ChgRecordInputLocked(C, &Input);
+  }
+}
+
+/* A NO_WAIT report that found the lock held (a charger poll can hold it for
+ * about 100 ms, a BC1.2 detection for up to 920 ms): keep the newest one for
+ * the holder and ask for a charging cycle. The USB port answers PD within
+ * 24-30 ms and must not wait here. */
+static NTSTATUS
+ChgKeepReport (MTK_BATTERY_CHARGER *C, ULONGLONG Token, const MTK_CHARGER_INPUT *Input)
+{
+  NTSTATUS Status = STATUS_SUCCESS;
+
+  if (InterlockedCompareExchange(&C->Active, 0, 0) == 0) {
+    return STATUS_DEVICE_NOT_READY;
+  }
+  WdfSpinLockAcquire(C->InputLock);
+  if (!C->ClientBound || Token == 0 || Token != C->Token) {
+    Status = STATUS_INVALID_PARAMETER;
+  } else {
+    C->Pending = *Input;
+    C->PendingToken = Token;
+    C->PendingValid = TRUE;
+  }
+  WdfSpinLockRelease(C->InputLock);
+  if (NT_SUCCESS(Status)) {
+    InterlockedIncrement(&C->ReportsKept);
+    InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
+    if (C->RequestPoll != NULL) {
+      C->RequestPoll(C->RequestContext);
+    }
+  }
   return Status;
 }
 
@@ -724,7 +796,17 @@ ChgReportInput (PVOID Context, ULONGLONG Token, const MTK_CHARGER_INPUT *Input)
       Input->Bc12 > MtkChargerBc12NonStandard) {
     return STATUS_INVALID_PARAMETER;
   }
-  WdfWaitLockAcquire(C->Lock, NULL);
+  if ((Input->Flags & MTK_CHARGER_INPUT_NO_WAIT) &&
+      !(Input->Flags & (MTK_CHARGER_INPUT_SUSPEND_SINK | MTK_CHARGER_INPUT_CONFIRM_DATA_LINES))) {
+    LONGLONG NoWait = 0;
+    if (WdfWaitLockAcquire(C->Lock, &NoWait) != STATUS_SUCCESS) {
+      return ChgKeepReport(C, Token, Input);
+    }
+  } else {
+    WdfWaitLockAcquire(C->Lock, NULL);
+  }
+  /* An older kept report goes first; this one replaces it. */
+  ChgApplyPendingLocked(C);
   if (!C->ClientBound || Token != C->Token) {
     Status = STATUS_INVALID_PARAMETER;
   } else if (!InterlockedCompareExchange(&C->Active, 0, 0) || C->AwaitPortQuery) {
@@ -770,15 +852,7 @@ ChgReportInput (PVOID Context, ULONGLONG Token, const MTK_CHARGER_INPUT *Input)
   if (NT_SUCCESS(Status)) {
     /* Two port reports can arrive between polls, with VBUS still high.
      * Retire the old source here, before the next report can hide detach. */
-    if (!C->InputValid || C->Input.Kind != Input->Kind ||
-        (Input->Flags & (MTK_CHARGER_INPUT_SOURCING | MTK_CHARGER_INPUT_SUSPEND_SINK |
-                         MTK_CHARGER_INPUT_HARD_RESET))) {
-      MtkChargerCoreForgetSource(&C->Core);
-    }
-    WdfSpinLockAcquire(C->InputLock);
-    C->Input = *Input;
-    C->InputValid = TRUE;
-    WdfSpinLockRelease(C->InputLock);
+    ChgRecordInputLocked(C, Input);
   }
   WdfWaitLockRelease(C->Lock);
   if (NT_SUCCESS(Status)) {
@@ -816,6 +890,7 @@ ChgSetVbusSource (PVOID Context, ULONGLONG Token, BOOLEAN Enable, ULONG BudgetMs
     BudgetMs = MTK_CHARGER_DEFAULT_BUDGET_MS;
   }
   WdfWaitLockAcquire(C->Lock, NULL);
+  ChgApplyPendingLocked(C);
   if (!C->ClientBound || Token != C->Token) {
     WdfWaitLockRelease(C->Lock);
     return STATUS_INVALID_PARAMETER;
@@ -928,7 +1003,18 @@ ChgQueryVbusSource (PVOID Context, ULONGLONG Token, MTK_CHARGER_VBUS_RESULT *Res
       KeGetCurrentIrql() != PASSIVE_LEVEL) {
     return STATUS_INVALID_PARAMETER;
   }
-  WdfWaitLockAcquire(C->Lock, NULL);
+  if (Result->Request & MTK_CHARGER_QUERY_NO_WAIT) {
+    LONGLONG NoWait = 0;
+    if (WdfWaitLockAcquire(C->Lock, &NoWait) != STATUS_SUCCESS) {
+      /* A charger poll holds the owner. The port keeps its last sample. */
+      InterlockedIncrement(&C->QueriesBusy);
+      Result->Status = STATUS_DEVICE_BUSY;
+      return STATUS_DEVICE_BUSY;
+    }
+  } else {
+    WdfWaitLockAcquire(C->Lock, NULL);
+  }
+  ChgApplyPendingLocked(C);
   if (!C->ClientBound || Token != C->Token) {
     WdfWaitLockRelease(C->Lock);
     return STATUS_INVALID_PARAMETER;
@@ -1241,6 +1327,7 @@ ChgForgetPortLocked (MTK_BATTERY_CHARGER *C)
   C->AwaitPortQuery = C->ClientBound;
   WdfSpinLockAcquire(C->InputLock);
   C->InputValid = FALSE;
+  C->PendingValid = FALSE;
   RtlZeroMemory(&C->Input, sizeof(C->Input));
   WdfSpinLockRelease(C->InputLock);
   MtkChargerCoreForgetSource(&C->Core);
@@ -1323,6 +1410,7 @@ BatteryChargerPoll (
   }
   /* Serialize the client's lifetime with taking and applying its offer. */
   WdfWaitLockAcquire(C->Lock, NULL);
+  ChgApplyPendingLocked(C);
   WdfSpinLockAcquire(C->InputLock);
   In.InputValid = (uint8_t)(C->ClientBound && C->InputValid);
   In.Input = C->Input;
@@ -1380,6 +1468,8 @@ BatteryChargerPoll (
   if (C->Core.VbusPresent != WasPresent) {
     InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
   }
+  /* A report kept during this cycle; its RequestPoll runs the next one. */
+  ChgApplyPendingLocked(C);
   WdfWaitLockRelease(C->Lock);
   return Changed;
 }
