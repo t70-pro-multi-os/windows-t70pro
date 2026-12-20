@@ -117,6 +117,13 @@ static ULONG MockDbgPrint(ULONG Component,ULONG Level,PCSTR Format,...) {
 #include "Host.c"
 #include "../../Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c"
 
+static unsigned ServiceCalls;
+MALI_RESULT MtkPmicDispatch(MTK_PMIC_REQUEST *Request) {
+    CHECK(Request && Request->Operation==MtkPmicQueryKey);
+    ++ServiceCalls;
+    return MaliOk;
+}
+
 /* Shared PRM PMIC executor fixture: the exact register/masking behavior is
    covered by the moved PmicPrmTests; here the routed call and the full
    MALI_RESULT status mapping are under test. */
@@ -178,7 +185,7 @@ static void MockMutexInit(PRKMUTEX Mutex,ULONG Level) {
 }
 static NTSTATUS MockWait(void *Object,KWAIT_REASON Reason,KPROCESSOR_MODE Mode,BOOLEAN Alert,PLARGE_INTEGER Timeout) {
     CHECK(Reason==Executive && Mode==KernelMode && !Alert && !Timeout);
-    if(Store && Object==&Store->Spm.Mutex) {
+    if(Store && (Object==&Store->Spm.Mutex || Object==&Store->Spm.PmicMutex)) {
         PRKMUTEX Mutex=Object;
         CHECK(Mutex->Header.SignalState==1 || Mutex->OwnerThread==MockThreadNow());
         --Mutex->Header.SignalState;Mutex->OwnerThread=MockThreadNow();return STATUS_SUCCESS;
@@ -193,7 +200,8 @@ static NTSTATUS MockWait(void *Object,KWAIT_REASON Reason,KPROCESSOR_MODE Mode,B
     CHECK(CurrentEvent->Header.SignalState==1);return STATUS_SUCCESS;
 }
 static LONG MockMutexRelease(PRKMUTEX Mutex,BOOLEAN Wait) {
-    CHECK(Store && Mutex==&Store->Spm.Mutex && !Wait && Mutex->OwnerThread==MockThreadNow() && Mutex->Header.SignalState<1);
+    CHECK(Store && (Mutex==&Store->Spm.Mutex || Mutex==&Store->Spm.PmicMutex) &&
+          !Wait && Mutex->OwnerThread==MockThreadNow() && Mutex->Header.SignalState<1);
     LONG Previous=Mutex->Header.SignalState++;
     if(Mutex->Header.SignalState==1)Mutex->OwnerThread=0;return Previous;
 }
@@ -612,6 +620,30 @@ static NTSTATUS Query(const GUID *Guid,USHORT Version,USHORT Size,PINTERFACE Out
     LowerPending=0;LowerResult=STATUS_NOT_SUPPORTED;
     return MtkSpmHostDispatch(&Device,&PassIrp);
 }
+static void PmicInterfaceLifecycle(void) {
+    MTK_PMIC_INTERFACE Interface={0};
+    MTK_PMIC_REQUEST Request={.Operation=MtkPmicQueryKey};
+    ResetAll();
+    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
+    CHECK(Query(&GUID_MTK_PMIC_INTERFACE_V1,1,sizeof(Interface),(PINTERFACE)&Interface)==STATUS_DEVICE_NOT_READY);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(Query(&GUID_MTK_PMIC_INTERFACE_V1,2,sizeof(Interface),(PINTERFACE)&Interface)==STATUS_NOT_SUPPORTED);
+    CHECK(Query(&GUID_MTK_PMIC_INTERFACE_V1,1,sizeof(Interface)-1,(PINTERFACE)&Interface)==STATUS_BUFFER_TOO_SMALL);
+    CHECK(Query(&GUID_MTK_PMIC_INTERFACE_V1,1,sizeof(Interface),(PINTERFACE)&Interface)==STATUS_SUCCESS);
+    CHECK(Interface.Header.Size==sizeof(Interface) && Interface.Header.Version==1 &&
+          Interface.Header.Context && Interface.Header.InterfaceDereference && Interface.Execute);
+    ServiceCalls=0;
+    CHECK(Interface.Execute(Interface.Header.Context,&Request)==MaliOk && ServiceCalls==1);
+    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(Interface.Execute(Interface.Header.Context,&Request)==MaliOffline && ServiceCalls==1);
+    CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    RunWork();
+    CHECK(!Deleted);
+    Interface.Header.InterfaceDereference(Interface.Header.Context);
+    RunWork();
+    CHECK(Deleted && !DeviceRefs);
+}
+
 static NTSTATUS Pass(UCHAR Major) {
     RtlZeroMemory(&PassIrp,sizeof(PassIrp));RtlZeroMemory(PassStacks,sizeof(PassStacks));
     PassIrp.Tail.Overlay.CurrentStackLocation=&PassStacks[1];PassIrp.CurrentLocation=2;PassIrp.StackCount=2;
@@ -1945,6 +1977,7 @@ static void MdLease(void) {
 }
 
 int TestMain(void) {
+    PmicInterfaceLifecycle();if(Failure)return (int)Failure;
     HostLifecycle();if(Failure)return (int)Failure;
     AddFailures();if(Failure)return (int)Failure;
     Validation();if(Failure)return (int)Failure;

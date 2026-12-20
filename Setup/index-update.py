@@ -17,6 +17,17 @@ BINDINGS = {
 }
 
 
+PMIC_CLIENT_VERSIONS = {
+    "mtkbattery.inf": (0, 1, 6, 24),
+    "mtkbuttons.inf": (0, 1, 5, 15),
+    "mtkthermal.inf": (0, 1, 6, 5),
+    "mtkconn.inf": (0, 1, 16, 26),
+    "mtkaudio.inf": (0, 3, 3, 14),
+    "mtkpmicwake.inf": (0, 1, 0, 7),
+}
+PMIC_PROVIDER_VERSION = (0, 1, 2, 13)
+
+
 AUX_CAMERA_BINDINGS = {
     "mtkcamerahub.inf": ({"HANA67AB", "HANA67AF"}, (0, 1, 3, 1)),
     "mtkcamera.inf": ({"HANA67A9", "HANA67AA", "HANA67B1"}, (0, 1, 0, 2)),
@@ -41,6 +52,7 @@ def build_index(root):
     files.extend(certs.iterdir())
     seen = {}
     camera_bindings = {}
+    pmic_versions = {}
     count = 0
     for package in sorted(base.iterdir()):
         if not package.is_dir() or package.is_symlink() or not re.fullmatch(r"[a-zA-Z0-9_-]+", package.name):
@@ -89,6 +101,9 @@ def build_index(root):
             ids = {x.upper() for x in re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content)}
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", content)
             camera_bindings[name] = (ids, tuple(map(int, version[1].split("."))) if version else ())
+        if name in PMIC_CLIENT_VERSIONS or name == "mtkspm.inf":
+            version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", text)
+            pmic_versions[name] = tuple(map(int, version[1].split("."))) if version else ()
         graphics = inf.name.casefold() == "maliwddm.inf"
         if graphics:
             sources = re.search(r"^\[SourceDisksFiles\]\s*(.*?)(?=^\[|\Z)",
@@ -127,6 +142,10 @@ def build_index(root):
         raise ValueError("MtkUsb is missing")
     if "mtkbattery.inf" not in seen:
         raise ValueError("Type-C power requires MtkBattery with the BAT0 charger interface")
+    if any(pmic_versions.get(name, ()) >= minimum
+           for name, minimum in PMIC_CLIENT_VERSIONS.items()):
+        if pmic_versions.get("mtkspm.inf", ()) < PMIC_PROVIDER_VERSION:
+            raise ValueError("PMIC clients require MtkSpm 0.1.2.13 or later")
     if "maliwddm.inf" in seen:
         if seen.keys() & {"mtkdisplay.inf", "mtkmali.inf", "mtkmaliboard.inf", "mtkmalisoc.inf", "malikm.inf"}:
             raise ValueError("Conflicting display providers")

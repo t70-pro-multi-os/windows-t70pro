@@ -391,7 +391,11 @@ static NTSTATUS NTAPI SpmMfgPmicRead16(PVOID Context,ULONGLONG Token,ULONG Addre
         if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->MfgQuarantined=1;
         return STATUS_ACCESS_DENIED;
     }
-    return SpmPmicStatus(MtkSpmPmicPrmRead16(Address,Value));
+    NTSTATUS Status=SpmExact(KeWaitForSingleObject(&S->PmicMutex,Executive,KernelMode,FALSE,0));
+    if(Status!=STATUS_SUCCESS)return Status;
+    Status=SpmPmicStatus(MtkSpmPmicPrmRead16(Address,Value));
+    KeReleaseMutex(&S->PmicMutex,FALSE);
+    return Status;
 }
 static NTSTATUS NTAPI SpmMfgPmicWrite16(PVOID Context,ULONGLONG Token,ULONG Address,USHORT Value) {
     MTK_SPM_PROVIDER *S=Context;
@@ -399,7 +403,11 @@ static NTSTATUS NTAPI SpmMfgPmicWrite16(PVOID Context,ULONGLONG Token,ULONG Addr
         if(SpmRange(S,sizeof(*S)) && !((uintptr_t)S&7u) && S->Signature==SPM_SIGNATURE)S->MfgQuarantined=1;
         return STATUS_ACCESS_DENIED;
     }
-    return SpmPmicStatus(MtkSpmPmicPrmWrite16(Address,Value));
+    NTSTATUS Status=SpmExact(KeWaitForSingleObject(&S->PmicMutex,Executive,KernelMode,FALSE,0));
+    if(Status!=STATUS_SUCCESS)return Status;
+    Status=SpmPmicStatus(MtkSpmPmicPrmWrite16(Address,Value));
+    KeReleaseMutex(&S->PmicMutex,FALSE);
+    return Status;
 }
 static VOID NTAPI SpmMfgLeave(PVOID Context,ULONGLONG Token,BOOLEAN Quarantine) {
     MTK_SPM_PROVIDER *S=Context;
@@ -1188,7 +1196,8 @@ NTSTATUS MtkSpmInitialize(MTK_SPM_PROVIDER *S,const MTK_SPM_LIFETIME *Life) {
        S->VcodecReferences || S->VcodecToken || S->VcodecEntered || S->VcodecQuarantined || S->VcodecParent ||
        S->VcodecGceSaved || S->VcodecGceActive ||
        S->Quarantined || S->ReferenceFault || S->MfgQuarantined || S->CamQuarantined)return STATUS_DEVICE_BUSY;
-    S->Lifetime=*Life;KeInitializeMutex(&S->Mutex,0);S->Signature=SPM_SIGNATURE;return STATUS_SUCCESS;
+    S->Lifetime=*Life;KeInitializeMutex(&S->Mutex,0);KeInitializeMutex(&S->PmicMutex,0);
+    S->Signature=SPM_SIGNATURE;return STATUS_SUCCESS;
 }
 NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *S,const CM_RESOURCE_LIST *Raw,const CM_RESOURCE_LIST *Translated) {
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;

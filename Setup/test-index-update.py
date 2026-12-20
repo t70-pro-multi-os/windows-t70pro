@@ -250,6 +250,38 @@ class SetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ship MtkWlan with MtkConn"):
             index(self.root)
 
+    def test_pmic_clients_require_matching_spm(self):
+        battery = self.root / "Drivers/MtkBattery/MtkBattery.inf"
+        original = battery.read_bytes()
+        battery.write_bytes(original.replace(b"0.1.5.4", b"0.1.6.24"))
+        with self.assertRaisesRegex(ValueError, "PMIC clients require MtkSpm"):
+            index(self.root)
+        self.add_driver("MtkSpm")
+        spm = self.root / "Drivers/MtkSpm/MtkSpm.inf"
+        spm.write_bytes(spm.read_bytes() + b"DriverVer=12/20/2026,0.1.2.12\r\n")
+        with self.assertRaisesRegex(ValueError, "PMIC clients require MtkSpm"):
+            index(self.root)
+        spm.write_bytes(spm.read_bytes().replace(b"0.1.2.12", b"0.1.2.13"))
+        self.assertEqual(index(self.root)[1], 4)
+
+    def test_each_pmic_client_requires_spm(self):
+        import shutil
+        for name, version in (("MtkButtons", "0.1.5.15"), ("MtkThermal", "0.1.6.5"),
+                              ("MtkPmicWake", "0.1.0.7"), ("MtkConn", "0.1.16.26"),
+                              ("MtkAudio", "0.3.3.14")):
+            with self.subTest(name=name):
+                self.add_driver(name)
+                inf = self.root / "Drivers" / name / (name + ".inf")
+                content = inf.read_text()
+                if name == "MtkAudio":
+                    content = content.replace("0.3.1.5", version)
+                else:
+                    content += f"DriverVer=12/20/2026,{version}\n"
+                inf.write_text(content)
+                with self.assertRaisesRegex(ValueError, "PMIC clients require MtkSpm"):
+                    index(self.root)
+                shutil.rmtree(inf.parent)
+
     def test_modem_requires_spm(self):
         self.add_driver("MtkMdm")
         with self.assertRaisesRegex(ValueError, "requires MtkSpm"):

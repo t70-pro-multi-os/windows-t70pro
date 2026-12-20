@@ -96,11 +96,11 @@ elif wwan_driver:
     driver_name='MtkWwan'
     inf_source=w/'MtkWwan/MtkWwan.inf'
 elif pmic_wake:
-    sources=[w/'MtkPmicWake/Driver.c',w/'MtkSpm/PmicWakeDispatch.c',w/'MtkSpm/RtcEventsPrm.c']
+    sources=[w/'MtkPmicWake/Driver.c',w/'MtkSpm/PmicWakeDispatch.c',w/'MtkSpm/PmicClient.c']
     driver_name='MtkPmicWake'
     inf_source=w/'MtkPmicWake/MtkPmicWake.inf'
 elif spm:
-    sources=[w/'MtkSpm/Entry.c',w/'MtkSpm/Host.c',w/'MtkSpm/Spm.c',w/'MtkSpm/PmicPrm.c',
+    sources=[w/'MtkSpm/Entry.c',w/'MtkSpm/Host.c',w/'MtkSpm/Spm.c',w/'MtkSpm/PmicPrm.c',w/'MtkSpm/PmicService.c',w/'MtkSpm/PmicLease.c',w/'MtkSpm/RtcEventsPrm.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c']
     driver_name='MtkSpm'
@@ -111,7 +111,7 @@ elif battery:
     # The charger owner shares the SC8989x boost core (and what it calls in
     # the USB platform and stock power cores) with the firmware.
     sources=[w/'MtkBattery/Driver.c',w/'MtkBattery/BatteryCore.c',w/'MtkBattery/Charger.c',
-             w/'MtkBattery/ChargerCore.c',w/'MtkSpm/PmicPrm.c',w/'MtkSpm/RtcEventsPrm.c',power_cores/'MtkGaugeCore.c',
+             w/'MtkBattery/ChargerCore.c',w/'MtkSpm/PmicClient.c',
              power_cores/'MtkSc8989xOtgCore.c',power_cores/'StockPowerCore.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/MusbHostCoreLib/MtkMusbPlatformCore.c']
     driver_name='MtkBattery'
@@ -122,8 +122,7 @@ elif tpm_nv:
     driver_name='EmuTpmNv'
     inf_source=w/'EmuTpmNv/EmuTpmNv.inf'
 elif buttons:
-    sources=[w/'MtkButtons/Driver.c',w/'MtkButtons/ButtonsCore.c',w/'MtkSpm/PmicPrm.c',
-             root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c']
+    sources=[w/'MtkButtons/Driver.c',w/'MtkButtons/ButtonsCore.c',w/'MtkSpm/PmicClient.c']
     driver_name='MtkButtons'
     inf_source=w/'MtkButtons/MtkButtons.inf'
 elif display:
@@ -162,8 +161,7 @@ elif cpu:
     inf_source=w/'MtkCpu/MtkCpu.inf'
 elif thermal:
     power_cores=root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib'
-    sources=[w/'MtkThermal/Driver.c',power_cores/'MtkThermalCore.c',
-             w/'MtkSpm/PmicPrm.c',power_cores/'MtkGaugeCore.c']
+    sources=[w/'MtkThermal/Driver.c',power_cores/'MtkThermalCore.c',w/'MtkSpm/PmicClient.c']
     driver_name='MtkThermal'
     inf_source=w/'MtkThermal/MtkThermal.inf'
 elif usb:
@@ -519,7 +517,7 @@ if '--test' in sys.argv and buttons:
         'diag_decoder':'record written by the ARM64 driver code decoded from reg query, .reg, decimal and hex input',
         'driver_harness':str(b/'MtkButtons-driver-tests.json'),'source_sha256':after,
         'inputs_unchanged_during_execution':True,'physical_wake_implemented':False,
-        'PMIC_client_independent_evidence':'Windows/Build/MtkSpmPmicPrm-tests.json; shared actual source, not linked into this mocked callback test'}
+        'PMIC_client_independent_evidence':'MtkSpm provider and PMIC client are exercised by --spm --test'}
     (b/'MtkButtons-tests.json').write_text(json.dumps(report,indent=2)+'\n')
     print('Buttons core:',native,'and actual ARM64 driver callbacks passed')
     raise SystemExit(0)
@@ -869,7 +867,32 @@ if '--test' in sys.argv and spm:
         '--test-name','MtkSpm','--report',str(b/'MtkSpm-driver-tests.json'),
         '--production-source',str(w/'MtkSpm/Spm.c'),
         '--test-source',str(source)],check=True)
-    checked=[*sources,source,w/'MtkSpm/Spm.h',w/'MtkSpm/Host.h',w/'MtkSpm/Result.h',
+    client_source=w/'MtkSpm/PmicClientTest.c'
+    client_obj=b/'MtkPmicClient-test.obj'
+    run(flags+['/Gy','/GS-','/D_NTOSKRNL_',str(client_source),'/Fo'+str(client_obj)],'MtkPmicClient-test')
+    client_exe=b/'MtkPmicClientTests.exe'
+    run(['lld-link','/nologo','/machine:arm64','/subsystem:native','/entry:TestMain',
+         '/nodefaultlib','/opt:ref','/out:'+str(client_exe),str(client_obj),
+         str(wdk/'Lib/10.0.26100.0/km/ARM64/ntoskrnl.lib')],'MtkPmicClient-tests-link')
+    subprocess.run([str(Python),str(w/'test-request.py'),str(client_exe),
+        '--test-name','MtkPmicClient','--report',str(b/'MtkPmicClient-tests.json'),
+        '--production-source',str(w/'MtkSpm/PmicClient.c'),
+        '--test-source',str(client_source)],check=True)
+    service_source=w/'MtkSpm/PmicServiceTest.c'
+    service_obj=b/'MtkPmicService-test.obj'
+    dispatcher_obj=b/'MtkPmicService-dispatch.obj'
+    for source_file, target in ((service_source, service_obj), (w/'MtkSpm/PmicService.c', dispatcher_obj)):
+        run(flags+['/Gy','/GS-','/D_NTOSKRNL_',str(source_file),'/Fo'+str(target)],target.stem)
+    service_exe=b/'MtkPmicServiceTests.exe'
+    run(['lld-link','/nologo','/machine:arm64','/subsystem:native','/entry:TestMain',
+         '/nodefaultlib','/opt:ref','/out:'+str(service_exe),str(service_obj),str(dispatcher_obj),
+         str(wdk/'Lib/10.0.26100.0/km/ARM64/ntoskrnl.lib')],'MtkPmicService-tests-link')
+    subprocess.run([str(Python),str(w/'test-request.py'),str(service_exe),
+        '--test-name','MtkPmicService','--report',str(b/'MtkPmicService-tests.json'),
+        '--production-source',str(w/'MtkSpm/PmicService.c'),
+        '--test-source',str(service_source)],check=True)
+    checked=[*sources,source,client_source,service_source,w/'MtkSpm/PmicClient.c',w/'MtkSpm/PmicInterface.h',
+             w/'MtkSpm/Spm.h',w/'MtkSpm/Host.h',w/'MtkSpm/Result.h',
              w/'MtkSpm/ResourceList.h',w/'MtkSpm/ConnPowerInterface.h',w/'MtkSpm/MfgPowerInterface.h',w/'MtkSpm/CamPowerInterface.h',
              w/'MtkSpm/VcodecPowerInterface.h',w/'MtkSpm/MdPowerInterface.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/PmicPrmHostShim.h',inf_source,
              root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h',
@@ -997,10 +1020,11 @@ if framework_driver:
 if battery:
     if 'BatteryClassInitializeDevice' not in info or 'BatteryClassIoctl' not in info:
         raise SystemExit('MtkBattery is missing the battery class driver imports')
-    if 'ExGetPrmInterface' not in info:
-        raise SystemExit('MtkBattery is missing the shared PMIC PRM client import')
+if battery or buttons or thermal or pmic_wake:
+    if any(symbol not in info for symbol in ('IoGetDeviceInterfaces','IoGetDeviceObjectPointer')):
+        raise SystemExit(driver_name+' is missing the MtkSpm PMIC provider imports')
 if buttons:
-    if 'ExGetPrmInterface' not in info: raise SystemExit('Buttons driver is missing its shared PRM client import')
+    if 'ExGetPrmInterface' in info: raise SystemExit('Buttons must use the MtkSpm PMIC provider')
     if any(n in info.lower() for n in ('spbcx.sys','ucx01000.sys')):
         raise SystemExit('Buttons provider must not access USB or SPB directly')
     if 'HKR,,"LowerFilters",0x00010008,"vhf"' not in inf_source.read_text().splitlines():
@@ -1041,8 +1065,8 @@ if battery: source_files += [w/'MtkBattery'/name for name in ('BatteryCore.h','B
     'MtkRtcEventWire.h','MtkSc8989xOtgCore.h','StockPowerCore.h','MtkMusbPlatformCore.h')]
 if buttons: source_files += [w/'MtkButtons/PowerKeyInterface.h',w/'MtkButtons/HeadsetRouteInterface.h',w/'MtkGpio/HeadsetPinsInterface.h',root/'Silicon/MediaTek/MediaTekPkg/Include/MtkTypecAccessoryInterface.h',w/'MtkButtons/ButtonsCore.h',w/'MtkButtons/HeadsetInterface.h',w/'MtkButtons/ButtonsDiag.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
 elif pmic_wake:
-    if 'ExGetPrmInterface' not in info:
-        raise SystemExit('MtkPmicWake is missing the RTC PRM client')
+    if 'ExGetPrmInterface' in info:
+        raise SystemExit('MtkPmicWake must use the MtkSpm PMIC provider')
     source_files += [w/'MtkButtons/PowerKeyInterface.h',w/'MtkGpio/PmicGateInterface.h',
                      w/'MtkBattery/PmicTripInterface.h',w/'MtkSpm/RtcEventsPrm.h',w/'MtkSpm/PmicWakeDispatch.h',w/'MtkSpm/Result.h',
                      root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkRtcEventWire.h']
@@ -1071,8 +1095,8 @@ elif cpu: source_files += [w/'MtkCpu/decode-idle-record.py',w/'MtkCpu/DeepIdleCo
 elif tpm_nv: source_files += [w/'EmuTpmNv'/name for name in ('NvStoreCore.h','NvStoreCoreTest.c','test-core.py')]+[
     root/'Platforms/Teclast/t70proPkg/EmuTpmPkg/Include/EmuTpm'/name for name in ('NvImage.h','Layout.h')]
 elif thermal:
-    if 'ExGetPrmInterface' not in info:
-        raise SystemExit('MtkThermal is missing the PMIC PRM client import')
+    if 'ExGetPrmInterface' in info:
+        raise SystemExit('MtkThermal must use the MtkSpm PMIC provider')
     source_files += [w/'MtkThermal/ThermalIo.h',w/'MtkBtif/Thermal.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/Result.h']
     source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library'/name for name in
                      ('MtkThermalCore.h','MtkGaugeCore.h','MtkPmicBroker.h')]
@@ -1080,6 +1104,9 @@ elif wwan_driver: source_files += [w/'Tools/T70DriverTrace.h',w/'MtkWwan/MtkWwan
 elif himax: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/HimaxCore.h',
     w/'HimaxTouch/InputReport.h',w/'HimaxTouch/ReportDescriptor.h']
 else: source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkI2cCore.h']
+if battery or buttons or thermal or pmic_wake:
+    source_files += [w/'MtkSpm'/name for name in ('PmicInterface.h','PmicLease.h','ConnPowerInterface.h')]
+    source_files += [root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h']
 source_files += [inf_source,Path(__file__).resolve(),w/'build_output.py']
 if boot_inf_validation is not None: source_files.append(w/'test-storage-boot-inf.py')
 report={'state':'cross-compiled, unsigned, not installed or hardware-tested',

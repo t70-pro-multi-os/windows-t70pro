@@ -25,6 +25,7 @@ typedef struct {
     ULONG Signature,Started,Stopping,Quarantined,ReferenceFault,Suspended;
     volatile LONG Closing,Removed;
     KMUTEX Mutex;
+    KMUTEX PmicMutex; /* serializes all PMIC client calls in this provider */
     PKTHREAD AccessThread; /* thread inside the entered MFG, CAM or codec lease */
     LONG ConnReferences;
     ULONGLONG ConnGeneration,ConnToken,ConnEmiBase;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Host.h"
+#include "PmicInterface.h"
 #define T70_TRACE_DRIVER "MtkSpm"
 #include "../Tools/T70DriverTrace.h"
 #define SH_SIGNATURE 0x48533530u
@@ -169,6 +170,38 @@ static void ShUnpublish(MTK_SPM_HOST *H) {
         (void)IoSetDeviceInterfaceState(&H->ConnLink,FALSE);
     }
 }
+static MALI_RESULT NTAPI ShPmicExecute(PVOID Context,MTK_PMIC_REQUEST *Request) {
+    MTK_SPM_HOST *H=Context;
+    if(!H || !Request || KeGetCurrentIrql()!=PASSIVE_LEVEL || H->Signature!=SH_SIGNATURE)
+        return MaliInvalid;
+    NTSTATUS Status=KeWaitForSingleObject(&H->Spm.PmicMutex,Executive,KernelMode,FALSE,NULL);
+    if(Status!=STATUS_SUCCESS)return MaliFault;
+    MALI_RESULT Result;
+    if(InterlockedCompareExchange(&H->Removing,0,0) ||
+       !InterlockedCompareExchange(&H->Published,0,0))
+        Result=MaliOffline;
+    else
+        Result=MtkPmicDispatch(Request);
+    KeReleaseMutex(&H->Spm.PmicMutex,FALSE);
+    return Result;
+}
+
+static NTSTATUS ShQueryPmic(MTK_SPM_HOST *H,PIO_STACK_LOCATION Stack) {
+    if(InterlockedCompareExchange(&H->Removing,0,0))return STATUS_DEVICE_REMOVED;
+    if(!InterlockedCompareExchange(&H->Published,0,0))return STATUS_DEVICE_NOT_READY;
+    if(Stack->Parameters.QueryInterface.Version!=MTK_PMIC_INTERFACE_VERSION)return STATUS_NOT_SUPPORTED;
+    if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_PMIC_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
+    MTK_PMIC_INTERFACE *Out=(MTK_PMIC_INTERFACE *)Stack->Parameters.QueryInterface.Interface;
+    if(!Out)return STATUS_INVALID_PARAMETER;
+    MTK_PMIC_INTERFACE Interface={
+        .Header={sizeof(Interface),MTK_PMIC_INTERFACE_VERSION,H,ShReference,ShDereference},
+        .Execute=ShPmicExecute
+    };
+    ShReference(H);
+    *Out=Interface;
+    return STATUS_SUCCESS;
+}
+
 typedef enum {ShConnLease,ShMfgLease,ShCamLease,ShVcodecLease,ShMdLease} SH_LEASE;
 static NTSTATUS ShQueryPower(MTK_SPM_HOST *H,PIO_STACK_LOCATION Stack,SH_LEASE Lease) {
     if(InterlockedCompareExchange(&H->Removing,0,0))return STATUS_DEVICE_REMOVED;
@@ -351,8 +384,10 @@ NTSTATUS MtkSpmHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
             BOOLEAN Cam=Guid && RtlEqualMemory(Guid,&GUID_MTK_CAM_POWER_INTERFACE_V1,sizeof(*Guid));
             BOOLEAN Vcodec=Guid && RtlEqualMemory(Guid,&GUID_MTK_VCODEC_POWER_INTERFACE_V1,sizeof(*Guid));
             BOOLEAN Md=Guid && RtlEqualMemory(Guid,&GUID_MTK_MD_POWER_INTERFACE_V1,sizeof(*Guid));
-            if(!Conn && !Mfg && !Cam && !Vcodec && !Md)goto Forward;
-            S=ShQueryPower(H,Stack,Md?ShMdLease:Vcodec?ShVcodecLease:Cam?ShCamLease:Mfg?ShMfgLease:ShConnLease);
+            BOOLEAN Pmic=Guid && RtlEqualMemory(Guid,&GUID_MTK_PMIC_INTERFACE_V1,sizeof(*Guid));
+            if(!Conn && !Mfg && !Cam && !Vcodec && !Md && !Pmic)goto Forward;
+            S=Pmic?ShQueryPmic(H,Stack):
+                ShQueryPower(H,Stack,Md?ShMdLease:Vcodec?ShVcodecLease:Cam?ShCamLease:Mfg?ShMfgLease:ShConnLease);
             Irp->IoStatus.Status=S;Irp->IoStatus.Information=0;
         } else {
             if(Minor==IRP_MN_SURPRISE_REMOVAL || Minor==IRP_MN_REMOVE_DEVICE)InterlockedExchange(&H->Removing,1);

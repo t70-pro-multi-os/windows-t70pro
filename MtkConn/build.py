@@ -35,7 +35,7 @@ RADIO_PDO = PORT / "RadioPdo.c"
 SCO_PACKET = PORT / "ScoPacket.c"
 SCO_STREAM = PORT / "ScoStream.c"
 SCO_CVSD = PORT / "ScoCvsd.c"
-PMIC = WINDOWS / "MtkSpm/PmicLease.c"
+PMIC = [WINDOWS / "MtkSpm" / name for name in ("PmicClient.c", "PmicLeaseClient.c")]
 CONN_CORE = [CORE / f"MtkConn{name}.c" for name in ("Boot", "Power", "Rails", "Rom")]
 CONN_CORE.append(CORE / "MtkVcn28Core.c")
 
@@ -74,7 +74,7 @@ def attempt_version():
 def verify_driver(image, link_map):
     info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
     required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER",
-                "WdfVersionBind", "BCryptHash", "ExGetPrmInterface", "IoGetDriverDirectory", "ZwReadFile",
+                "WdfVersionBind", "BCryptHash", "IoGetDeviceObjectPointer", "IoGetDriverDirectory", "ZwReadFile",
                 "IoOpenDeviceRegistryKey", "ZwFlushKey", "ZwDeleteValueKey")
     if not all(field in info for field in required):
         raise ValueError("Unexpected ARM64 KMDF driver imports or PE flags")
@@ -185,7 +185,7 @@ def main():
                  *["/imsvc" + str(folder) for folder in includes]]
         run(*flags, "/Tc" + str(WLAN_COMMAND), "/Fo" + str(work / "WlanCommand.obj"))
         sources = (DRIVER, PORT / "ConnAcpiReady.c", BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS,
-                   RADIO_PDO, SCO_PACKET, SCO_STREAM, SCO_CVSD, PMIC, *CONN_CORE)
+                   RADIO_PDO, SCO_PACKET, SCO_STREAM, SCO_CVSD, *PMIC, *CONN_CORE)
         objects = []
         for source in sources:
             obj = work / (source.stem + ".obj")

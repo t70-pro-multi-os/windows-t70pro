@@ -1,0 +1,248 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Exercise the real PMIC client with an I/O-manager and provider fixture. */
+#include <ntddk.h>
+
+static NTSTATUS TestInterfaces(const GUID *, PDEVICE_OBJECT, ULONG, PWSTR *);
+static NTSTATUS TestOpen(PUNICODE_STRING, ACCESS_MASK, PFILE_OBJECT *, PDEVICE_OBJECT *);
+static PIRP TestAllocate(CCHAR, BOOLEAN);
+static VOID TestFreeIrp(PIRP);
+static VOID TestCompletion(PIRP, PIO_COMPLETION_ROUTINE, PVOID);
+static NTSTATUS TestCall(PDEVICE_OBJECT, PIRP);
+static VOID TestEvent(PRKEVENT, EVENT_TYPE, BOOLEAN);
+static LONG TestSetEvent(PRKEVENT, KPRIORITY, BOOLEAN);
+static NTSTATUS TestWait(PVOID, KWAIT_REASON, KPROCESSOR_MODE, BOOLEAN, PLARGE_INTEGER);
+static VOID TestFreePool(PVOID);
+static LONG_PTR TestDereference(PVOID);
+static KIRQL CurrentIrql;
+
+#undef KeGetCurrentIrql
+#define KeGetCurrentIrql() CurrentIrql
+#define IoGetDeviceInterfaces TestInterfaces
+#define IoGetDeviceObjectPointer TestOpen
+#define IoAllocateIrp TestAllocate
+#define IoFreeIrp TestFreeIrp
+#undef IoSetCompletionRoutine
+#define IoSetCompletionRoutine(Irp, Routine, Context, Success, Error, Cancel) TestCompletion(Irp, Routine, Context)
+#undef IoCallDriver
+#define IoCallDriver TestCall
+#define KeInitializeEvent TestEvent
+#define KeSetEvent TestSetEvent
+#define KeWaitForSingleObject TestWait
+#undef ExFreePool
+#define ExFreePool TestFreePool
+#undef ObDereferenceObject
+#define ObDereferenceObject TestDereference
+#include "PmicClient.c"
+#include "PmicLeaseClient.c"
+
+__declspec(dllexport) ULONG MtkPmicClientAssertionCount;
+static ULONG Failure, PathsFreed, FilesReleased, IrpsFreed, ReferencesReleased, Calls;
+static BOOLEAN Available, Multiple, OpenFails, AllocateFails, QueryFails, Incomplete, Removed, Pending;
+static DEVICE_OBJECT Provider;
+static IRP FakeIrp;
+static IO_STACK_LOCATION Stacks[2];
+static PIO_COMPLETION_ROUTINE Completion;
+static PVOID CompletionContext;
+static WCHAR OnePath[] = L"\\??\\MTK-SPM\0";
+static WCHAR TwoPaths[] = L"\\??\\MTK-SPM\0\\??\\OTHER\0";
+#define FILE_OBJECT_VALUE ((PFILE_OBJECT)(ULONG_PTR)0x1234)
+#define CHECK(Expression) do { ++MtkPmicClientAssertionCount; if (!(Expression) && !Failure) Failure=__LINE__; } while (0)
+
+static NTSTATUS TestInterfaces(const GUID *Class, PDEVICE_OBJECT Pdo, ULONG Flags, PWSTR *Paths)
+{
+    CHECK(Class && RtlEqualMemory(Class, &GUID_DEVINTERFACE_MTK_CONN_POWER, sizeof(*Class)));
+    CHECK(!Pdo && !Flags && Paths);
+    *Paths = Available ? (Multiple ? TwoPaths : OnePath) : NULL;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS TestOpen(PUNICODE_STRING Name, ACCESS_MASK Access, PFILE_OBJECT *File, PDEVICE_OBJECT *Device)
+{
+    CHECK(Name && Name->Buffer == OnePath && Access == FILE_READ_ATTRIBUTES);
+    if (OpenFails) return STATUS_DEVICE_NOT_READY;
+    *File = FILE_OBJECT_VALUE;
+    *Device = &Provider;
+    return STATUS_SUCCESS;
+}
+static PIRP TestAllocate(CCHAR StackSize, BOOLEAN ChargeQuota)
+{
+    CHECK(StackSize == 2 && !ChargeQuota);
+    if (AllocateFails) return NULL;
+    RtlZeroMemory(&FakeIrp, sizeof(FakeIrp));
+    RtlZeroMemory(Stacks, sizeof(Stacks));
+    FakeIrp.Tail.Overlay.CurrentStackLocation = &Stacks[1];
+    return &FakeIrp;
+}
+static VOID TestFreeIrp(PIRP Irp) { CHECK(Irp == &FakeIrp); ++IrpsFreed; }
+static VOID TestCompletion(PIRP Irp, PIO_COMPLETION_ROUTINE Routine, PVOID Context)
+{
+    CHECK(Irp == &FakeIrp && Routine && Context);
+    Completion = Routine;
+    CompletionContext = Context;
+}
+static VOID TestReference(PVOID Context) { CHECK(Context == &Provider); }
+static VOID TestInterfaceDereference(PVOID Context)
+{
+    CHECK(Context == &Provider);
+    ++ReferencesReleased;
+}
+static MALI_RESULT NTAPI TestExecute(PVOID Context, MTK_PMIC_REQUEST *Request)
+{
+    CHECK(Context == &Provider && Request);
+    ++Calls;
+    if (Removed) return MaliOffline;
+    switch (Request->Operation) {
+    case MtkPmicQueryKey:
+        return MaliOk;
+    case MtkPmicThermal:
+        CHECK(Request->Data.Thermal.Site == 2 && Request->Data.Thermal.Raw && Request->Data.Thermal.Trim);
+        *Request->Data.Thermal.Raw = 1234;
+        Request->Data.Thermal.Trim[0] = 5678;
+        return MaliOk;
+    case MtkPmicBatteryVoltage:
+        CHECK(Request->Data.Word.Value != NULL);
+        *Request->Data.Word.Value = 3900;
+        return MaliOk;
+    case MtkPmicReadTrace:
+        CHECK(Request->Data.Trace.Trace != NULL);
+        Request->Data.Trace.Trace->Total = 7;
+        return MaliOk;
+    case MtkPmicRtcRead:
+        CHECK(Request->Data.Rtc.Events != NULL);
+        Request->Data.Rtc.Events->Generation = 77;
+        return MaliOk;
+    case MtkPmicTripProgram:
+        CHECK(Request->Data.Rtc.TokenOutput && Request->Data.Rtc.LowMahTenth == 10 &&
+              Request->Data.Rtc.HighMahTenth == 20);
+        *Request->Data.Rtc.TokenOutput = 91;
+        return MaliOk;
+    case MtkPmicLeaseProbe:
+        Request->Status = STATUS_SUCCESS;
+        return MaliOk;
+    case MtkPmicLeaseAcquireOp:
+        CHECK(Request->Data.Lease.Lease && Request->Data.Lease.Kind == MtkPmicLeaseConnRails);
+        Request->Data.Lease.Lease->Lease = 42;
+        Request->Status = STATUS_SUCCESS;
+        return MaliOk;
+    case MtkPmicLeaseReadOp:
+        CHECK(Request->Data.Lease.Lease->Lease == 42 && Request->Data.Lease.Address == 0x1526);
+        *Request->Data.Lease.ReadValue = 99;
+        Request->Status = STATUS_SUCCESS;
+        return MaliOk;
+    case MtkPmicLeaseReleaseOp:
+        CHECK(Request->Data.Lease.Lease->Lease == 42);
+        Request->Data.Lease.Lease->Lease = 0;
+        Request->Status = STATUS_SUCCESS;
+        return MaliOk;
+    default:
+        return MaliInvalid;
+    }
+}
+static NTSTATUS TestCall(PDEVICE_OBJECT Device, PIRP Irp)
+{
+    PIO_STACK_LOCATION Stack = &Stacks[0];
+    CHECK(Device == &Provider && Irp == &FakeIrp && Irp->RequestorMode == KernelMode);
+    CHECK(Stack->MajorFunction == IRP_MJ_PNP && Stack->MinorFunction == IRP_MN_QUERY_INTERFACE);
+    CHECK(Stack->Parameters.QueryInterface.Version == MTK_PMIC_INTERFACE_VERSION &&
+          Stack->Parameters.QueryInterface.Size == sizeof(MTK_PMIC_INTERFACE) &&
+          RtlEqualMemory(Stack->Parameters.QueryInterface.InterfaceType, &GUID_MTK_PMIC_INTERFACE_V1, sizeof(GUID)));
+    if (!QueryFails) {
+        MTK_PMIC_INTERFACE *Out = (MTK_PMIC_INTERFACE *)Stack->Parameters.QueryInterface.Interface;
+        Out->Header.Size = sizeof(*Out);
+        Out->Header.Version = MTK_PMIC_INTERFACE_VERSION;
+        Out->Header.Context = &Provider;
+        Out->Header.InterfaceReference = TestReference;
+        Out->Header.InterfaceDereference = TestInterfaceDereference;
+        Out->Execute = Incomplete ? NULL : TestExecute;
+    }
+    Irp->IoStatus.Status = QueryFails ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+    CHECK(Completion(Device, Irp, CompletionContext) == STATUS_MORE_PROCESSING_REQUIRED);
+    return Pending ? STATUS_PENDING : Irp->IoStatus.Status;
+}
+static VOID TestEvent(PRKEVENT Event, EVENT_TYPE Type, BOOLEAN State)
+{
+    CHECK(Type == NotificationEvent && !State);
+    RtlZeroMemory(Event, sizeof(*Event));
+}
+static LONG TestSetEvent(PRKEVENT Event, KPRIORITY Increment, BOOLEAN Wait)
+{
+    CHECK(Event == CompletionContext && !Increment && !Wait);
+    Event->Header.SignalState = 1;
+    return 0;
+}
+static NTSTATUS TestWait(PVOID Event, KWAIT_REASON Reason, KPROCESSOR_MODE Mode,
+                         BOOLEAN Alert, PLARGE_INTEGER Timeout)
+{
+    CHECK(Event == CompletionContext && Reason == Executive && Mode == KernelMode && !Alert && !Timeout);
+    CHECK(((PKEVENT)Event)->Header.SignalState == 1);
+    return STATUS_SUCCESS;
+}
+static VOID TestFreePool(PVOID Pointer)
+{
+    CHECK(Pointer == OnePath || Pointer == TwoPaths);
+    ++PathsFreed;
+}
+static LONG_PTR TestDereference(PVOID Object)
+{
+    CHECK(Object == FILE_OBJECT_VALUE);
+    ++FilesReleased;
+    return 0;
+}
+
+int TestMain(void)
+{
+    ULONG Before;
+    uint16_t Raw = 0, Trim[6] = {0}, Voltage = 0;
+    MTK_PMIC_BUSY_TRACE Trace;
+    Provider.StackSize = 2;
+
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == 0);
+    Available = TRUE;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOk && Calls == 1);
+    CHECK(PathsFreed == 1 && FilesReleased == 1 && IrpsFreed == 1 && ReferencesReleased == 1);
+    Pending = TRUE;
+    CHECK(MtkSpmPmicPrmReadThermalSite(2, &Raw, Trim) == MaliOk && Raw == 1234 && Trim[0] == 5678);
+    CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&Voltage) == MaliOk && Voltage == 3900);
+    MtkSpmPmicPrmReadBusyTrace(&Trace);
+    CHECK(Trace.Total == 7);
+    Removed = TRUE;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline);
+    Removed = FALSE;
+    Before = Calls;
+    QueryFails = TRUE;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
+    QueryFails = FALSE;
+    Incomplete = TRUE;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
+    Incomplete = FALSE;
+    AllocateFails = TRUE;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
+    AllocateFails = FALSE;
+    OpenFails = TRUE;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
+    OpenFails = FALSE;
+    Multiple = TRUE;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
+    Multiple = FALSE;
+    CurrentIrql = DISPATCH_LEVEL;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliInvalid && Calls == Before);
+    CurrentIrql = PASSIVE_LEVEL;
+    MTK_RTC_PMIC_EVENTS Events = {0};
+    uint32_t TripToken = 0;
+    CHECK(MtkSpmRtcReadPmicEvents(&Events) == MaliOk && Events.Generation == 77);
+    CHECK(MtkSpmBatteryTripProgram(&TripToken, 10, 20) == MaliOk && TripToken == 91);
+    MTK_PMIC_LEASE Lease = {0};
+    ULONG Value = 0;
+    Available = FALSE;
+    CHECK(MtkPmicLeaseAcquire(&Lease, MtkPmicLeaseConnRails, 0) == STATUS_PRM_INTERFACE_INACCESSIBLE);
+    CHECK(Lease.LastAcquireStep == MtkPmicLeaseStepGetInterface);
+    Available = TRUE;
+    CHECK(MtkPmicLeaseProbeReady() == STATUS_SUCCESS);
+    CHECK(MtkPmicLeaseAcquire(&Lease, MtkPmicLeaseConnRails, 0) == STATUS_SUCCESS && Lease.Lease == 42);
+    CHECK(MtkPmicLeaseRead(&Lease, 0x1526, &Value) == STATUS_SUCCESS && Value == 99);
+    Removed = TRUE;
+    CHECK(MtkPmicLeaseRelease(&Lease) == STATUS_DEVICE_NOT_READY && Lease.Lease == 42);
+    Removed = FALSE;
+    CHECK(MtkPmicLeaseRelease(&Lease) == STATUS_SUCCESS && Lease.Lease == 0);
+    CHECK(MtkPmicLeaseRelease(&Lease) == STATUS_SUCCESS);
+    return (int)Failure;
+}

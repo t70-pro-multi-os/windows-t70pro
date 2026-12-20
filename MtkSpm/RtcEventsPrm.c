@@ -12,15 +12,11 @@
 #define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)
 #endif
 
-/* The RTC handlers share one PRM module with the PMIC broker and UFS power
- * (MtkUfsPrm). prm.sys refuses a call that then does not run with
- * STATUS_PRM_CONCURRENT_OPERATION while another caller is inside the module,
- * and with STATUS_PRM_MODULE_ALREADY_LOCKED while another driver holds the
- * module lock: MtkBattery, MtkConn, MtkSd, MtkUfsPower and the PMIC leases
- * pin it for every PMIC job, BAT0 about ten times a second. Both are asked
- * again after 1 ms, up to RTC_PRM_TRIES calls, then are MaliBusy, which the
- * callers retry. Before, a module lock was MaliFault, and MtkPmicWake gave up
- * its device at the first one (code 10, STATUS_IO_DEVICE_ERROR, every boot). */
+/* RTC, PMIC and UFS handlers share MtkUfsPrm. MtkSpm serializes its
+ * Windows clients, while the SD and UFS boot paths and the ACPI interpreter
+ * can also use this PRM module. A concurrent or locked-module status means
+ * the call did not run. Retry that refusal for up to RTC_PRM_TRIES calls,
+ * then return MaliBusy to the caller. */
 #define RTC_PRM_TRIES 50U
 #define RTC_PRM_PAUSE_100NS 10000
 

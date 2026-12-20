@@ -45,17 +45,21 @@ def need(ok, message):
 def production_sources(here):
     """Every source compiled into MtkAudio.sys; build.py and the staging check share this list."""
     own = [p for p in [*here.glob('*.c'), *here.glob('*.cpp')] if not p.stem.endswith('Test')]
-    # The PMIC lease client is shared with MtkConn (one copy, in MtkSpm).
-    return sorted(own) + [here.parent / 'MtkSpm/PmicLease.c']
+    # Both audio and CONN call the PMIC service in MtkSpm.
+    return sorted(own) + [here.parent / 'MtkSpm' / name for name in ('PmicClient.c', 'PmicLeaseClient.c')]
 
 
 def shared_headers(here):
     """Headers outside this directory that the driver may include."""
     windows = here.parent
+    pmic = ('PmicLease.h', 'PmicPrm.h', 'PmicInterface.h', 'Result.h',
+            'ConnPowerInterface.h', 'RtcEventsPrm.h')
+    silicon = windows.parent / 'Silicon/MediaTek/MediaTekPkg/Include/Library'
     return [windows / 'MtkButtons/HeadsetRouteInterface.h',
             *[windows / 'MtkConn' / name for name in ('BtifDeviceInterface.h', 'ScoInterface.h', 'ScoStream.h')],
-            windows / 'Tools/T70DriverTrace.h', windows / 'MtkSpm/PmicLease.h',
-            windows.parent / 'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h']
+            windows / 'Tools/T70DriverTrace.h',
+            *[windows / 'MtkSpm' / name for name in pmic],
+            *[silicon / name for name in ('MtkPmicBroker.h', 'MtkConnPower.h', 'MtkRtcEventWire.h')]]
 
 
 def project_headers(here):
