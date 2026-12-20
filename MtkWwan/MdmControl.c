@@ -598,12 +598,17 @@ static int SendRuntime(void *Context, const uint8_t *Message, uint32_t Bytes, in
     if (QueryValid) {
         MTK_MD_BOOT_ENV Env;
         MtkMdBootEnvDefaults(&Env);
-        LARGE_INTEGER Now, Counter = KeQueryPerformanceCounter(NULL);
+        LARGE_INTEGER Now, Local;
         KeQuerySystemTimePrecise(&Now);
+        /* ccci_md_get_time_info uses the raw ARM timer counter for the
+         * high-resolution feature. QPC's origin and scale are OS-defined. */
+        _InstructionSynchronizationBarrier();
+        Env.ArchCounter = (uint64_t)_ReadStatusReg(ARM64_CNTVCT);
+        ExSystemTimeToLocalTime(&Now, &Local);
+        Env.TimeZone = (int32_t)((Now.QuadPart - Local.QuadPart) / INT64_C(600000000));
         uint64_t Unix100ns = (uint64_t)Now.QuadPart - UINT64_C(116444736000000000);
         Env.UnixSeconds = (int64_t)(Unix100ns / 10000000);
         Env.Microseconds = (uint32_t)(Unix100ns % 10000000) / 10;
-        Env.ArchCounter = (uint64_t)Counter.QuadPart;
         uint32_t RegionBytes = 0;
         void *Destination = Region(C, MTK_SMEM_USER_RAW_RUNTIME_DATA, &RegionBytes);
         if (Destination && NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&Env.RandomSeed,

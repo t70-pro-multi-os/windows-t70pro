@@ -148,8 +148,6 @@
  *  - AdcMilliVolts: ccci_auxadc.c reads md-auxadc channel 2 of
  *    auxadc@11001000 at probe; >= 100 mV marks a phone, below an EVB.
  *    Not measured on the T70; 100 (phone) here.
- *  - TimeZone: port_ipc.c current_time_zone comes from an Android ioctl;
- *    the caller passes minutes west of UTC (0 if unknown).
  *  - The MDPM table that mtk_mdpm writes into RAW_DBM + 0x20 is not ported
  *    (see MtkMdRuntimeBuildDbm). */
 typedef struct {
