@@ -38,6 +38,8 @@
 #define CONN_WLAN_DEAD_SAMPLE 0xdeadfeedU
 #define CONN_BGF_WAKE_ACK_OFFSET 0x000a2064U
 #define CONN_PRM_RETRY_MS 100U
+/* Start tries of an idle reset (ConnResetIdle), CONN_PRM_RETRY_MS apart. */
+#define CONN_RESET_TRIES 10U
 #define CONN_PRM_ACQUIRE_BACKOFF_MAX_MS 500U
 #define CONN_PRM_RETRY_POLLS 200U
 // Three minutes at CONN_PRM_RETRY_MS for the SYSTEM hive to reach its file.
@@ -116,6 +118,10 @@ typedef struct {
     ULONGLONG WlanToken;
     BOOLEAN WlanRevoking;
     BOOLEAN WlanUnsafe;
+    // A lease ended without its engine stopped (BtifRelease cleared Ready,
+    // WlanRelease set WlanUnsafe): CONN must stop before the next lease.
+    BOOLEAN ResetPending;
+    ULONG Resets;
     // Start attempt in progress, whether its versioned marker is writable.
     BOOLEAN Attempt;
     BOOLEAN AttemptVersioned;
@@ -576,6 +582,8 @@ static VOID ConnRecordLeaseFailure(WDFDEVICE Device, BOOLEAN Wlan,
     ZwClose(Key);
 }
 
+static VOID ConnResetIdle(WDFDEVICE Device);
+
 static NTSTATUS NTAPI BtifAcquire(PVOID InterfaceContext, PULONGLONG Token)
 {
     if (!Token || KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -584,6 +592,7 @@ static NTSTATUS NTAPI BtifAcquire(PVOID InterfaceContext, PULONGLONG Token)
     *Token = 0;
     WDFDEVICE Device = InterfaceContext;
     CONN_DRIVER *Driver = DriverFor(Device);
+    ConnResetIdle(Device);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     CONN_DEVICE *Context = ConnDevice(Device);
     NTSTATUS Status = BtifAvailable(Device, Driver, Context);
@@ -818,9 +827,11 @@ static NTSTATUS NTAPI BtifRelease(PVOID InterfaceContext, ULONGLONG Token, BOOLE
             if (Status == STATUS_SUCCESS && ScoStatus != STATUS_SUCCESS) Status = ScoStatus;
         }
         if (!Quiesced) {
-            // CONN stays up until D0Exit, so GSIV 442 is still deasserted
-            // there (WakeAckReady); only the radio delivery stops.
+            // CONN stays up until it stops (ConnResetIdle or D0Exit), so
+            // GSIV 442 is still deasserted (WakeAckReady); only the radio
+            // delivery stops.
             Context->Ready = FALSE;
+            Context->ResetPending = TRUE;
             ConnSetScoInterruptReady(Context, FALSE);
             ConnSetWakeInterruptReady(Context, FALSE);
         } else if (Accessible) {
@@ -889,6 +900,7 @@ static NTSTATUS NTAPI WlanAcquire(PVOID InterfaceContext, const MTK_CONN_WLAN_CL
     WDFDEVICE Device = InterfaceContext;
     CONN_DEVICE *Context = ConnDevice(Device);
     CONN_DRIVER *Driver = DriverFor(Device);
+    ConnResetIdle(Device);
     Client->Reference(Client->Context);
     WdfWaitLockAcquire(Driver->Lock, NULL);
     NTSTATUS Status = BtifAvailable(Device, Driver, Context);
@@ -1034,7 +1046,7 @@ static NTSTATUS NTAPI WlanRelease(PVOID InterfaceContext, ULONGLONG Token, BOOLE
     if (Token == Context->WlanToken) {
         WlanDisconnect(Context);
         Context->WlanToken = 0;
-        Context->WlanUnsafe |= !Quiesced;
+        if (!Quiesced) Context->WlanUnsafe = Context->ResetPending = TRUE;
         if (!Context->WlanRevoking) {
             Client = Context->WlanClient;
             RtlZeroMemory(&Context->WlanClient, sizeof(Context->WlanClient));
@@ -1066,7 +1078,7 @@ static VOID RevokeWlanClient(WDFDEVICE Device, BOOLEAN RegistersAccessible)
     if (Client.Revoke) {
         NTSTATUS Status = Client.Revoke(Client.Context, RegistersAccessible);
         WdfWaitLockAcquire(Driver->Lock, NULL);
-        Context->WlanUnsafe |= Status != STATUS_SUCCESS;
+        if (Status != STATUS_SUCCESS) Context->WlanUnsafe = Context->ResetPending = TRUE;
         Context->WlanToken = 0;
         Context->WlanRevoking = FALSE;
         RtlZeroMemory(&Context->WlanClient, sizeof(Context->WlanClient));
@@ -1794,7 +1806,7 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     Context->ScoIrqMask = NULL;
     Context->WlanInterrupt = NULL;
     Context->WlanPending = 0;
-    Context->WlanUnsafe = FALSE;
+    Context->WlanUnsafe = Context->ResetPending = FALSE;
     RtlZeroMemory(&Context->WlanIrqResource, sizeof(Context->WlanIrqResource));
     WdfWaitLockRelease(Driver->Lock);
 
@@ -1923,6 +1935,80 @@ static BOOLEAN ConnPrmMayWait(NTSTATUS Status)
            Status == STATUS_PRM_CONCURRENT_OPERATION;
 }
 
+static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire);
+
+/* An unquiesced lease end leaves an engine its client could not stop. Only a
+ * CONN stop stops it, and WCN0 has no idle power-down: before this only a
+ * WCN0 D0Exit did, so BT and WLAN stayed refused until the next boot. A
+ * driver update or a failed client start restarts the client, never WCN0.
+ * With no lease left, the next Acquire stops CONN and starts it again in
+ * place, as a D0 cycle would. PASSIVE, no lock held. WlanStopLock, then the
+ * driver lock, as in RevokeWlanClient: a teardown waits for the reset, and a
+ * second Acquire finds it done. A failed start leaves ResetPending set, so
+ * the next Acquire tries again; the start guard marker covers each try. */
+static VOID ConnResetIdle(WDFDEVICE Device)
+{
+    CONN_DRIVER *Driver = DriverFor(Device);
+    CONN_DEVICE *Context = ConnDevice(Device);
+    WdfWaitLockAcquire(Context->WlanStopLock, NULL);
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    BOOLEAN Reset = Context->ResetPending && Driver->Owner == Device && !Context->HiveWait &&
+        !Driver->BtifToken && !Context->WlanToken && !Context->WlanRevoking &&
+        // A deferred start still owns CONN; an ACPI publish (PublishOnly) does not.
+        (Context->PublishOnly || !InterlockedCompareExchange(&Context->PrmPending, 0, 0)) &&
+        ProvidersAvailable(Context);
+    NTSTATUS Status = STATUS_SUCCESS;
+    if (Reset) {
+        // The D0Exit stop: fence GSIV 442 and SCO off CONN first.
+        Context->Ready = FALSE;
+        ConnRadioDetach(Context);
+        ConnSetWakeInterruptReady(Context, FALSE);
+        ConnSetWakeAckReady(Context, FALSE);
+        NTSTATUS ScoStatus = ConnQuiesceSco(Context, TRUE);
+        Status = MtkConnStop(&Driver->Hardware);
+        if (Status == STATUS_SUCCESS) Status = ScoStatus;
+    }
+    WdfWaitLockRelease(Driver->Lock);
+    if (!Reset) {
+        WdfWaitLockRelease(Context->WlanStopLock);
+        return;
+    }
+    KeFlushQueuedDpcs();
+    ULONG Detail = 0;
+    for (ULONG Try = 0; Status == STATUS_SUCCESS; ++Try) {
+        BOOLEAN RetryAcquire = FALSE;
+        Status = MtkPmicLeaseProbeReady();
+        if (Status == STATUS_SUCCESS) {
+            if (!ConnAttemptOpen(Device, MtkConnStagePrmWait, FALSE)) {
+                Status = STATUS_DEVICE_NOT_READY;
+                break;
+            }
+            Status = ConnStart(Device, &Detail, &RetryAcquire);
+            ConnAttemptClose(Device, Status, Detail, TRUE);
+        }
+        // PMIC contention (another PRM client holds the module) is brief.
+        if (Status == STATUS_SUCCESS || Try + 1 >= CONN_RESET_TRIES ||
+            !(ConnPrmMayWait(Status) || RetryAcquire)) break;
+        LARGE_INTEGER Delay;
+        Delay.QuadPart = -10000LL * CONN_PRM_RETRY_MS;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+        Status = STATUS_SUCCESS;
+    }
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    if (Status != STATUS_SUCCESS && !Context->Ready) Context->ResetPending = TRUE;
+    ULONG Resets = ++Context->Resets;
+    WdfWaitLockRelease(Driver->Lock);
+    WdfWaitLockRelease(Context->WlanStopLock);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+               "MtkConn: idle reset %lu status 0x%08lx\n", Resets, (ULONG)Status);
+    HANDLE Key;
+    if (NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
+        ConnRecordDword(Key, L"MtkConnResetStatus", (ULONG)Status);
+        ConnRecordDword(Key, L"MtkConnResets", Resets);
+        ZwClose(Key);
+    }
+}
+
 static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire)
 {
     CONN_DRIVER *Driver = DriverFor(Device);
@@ -2015,7 +2101,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
             ConnSetWakeInterruptReady(Context, Context->Ready);
             if (Context->Ready) {
                 Context->BtifSession = 0;
-                Context->WlanUnsafe = FALSE;
+                Context->WlanUnsafe = Context->ResetPending = FALSE;
             }
             if (!Context->Ready && Hardware->Emi) {
                 // Undo the partial start here; the D0Exit KMDF calls next

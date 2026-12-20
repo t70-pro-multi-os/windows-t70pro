@@ -14,6 +14,18 @@ is required by the collector.
 - `MtkConnPmicStage`, `MtkConnPmicStatus`, `MtkConnPmicLockRawStatus`,
   and `MtkConnPmicUnlockStatus` capture the latest PMIC failure. A Windows
   PRM lock conflict does not identify the holder.
+- `MtkConnBtLeaseReason` and `MtkConnWlanLeaseReason` (with their
+  `...LeaseStatus` and `...LeaseUptimeDetail`, uptime in ms) keep the last
+  refused BT or WLAN lease: 1 removed, 2 another owner, 3 not ready,
+  4 already held, 5 tokens exhausted, 6 BTIF clock, 7 WLAN DMA unsafe,
+  8 no CONN window, 9 no EMI, 10 unknown A-die, 11 no WLAN interrupt.
+- `MtkConnResetStatus` and `MtkConnResets` (from 0.1.16.25): a BT or WLAN
+  lease that ended without its engine stopped (a BT link stopped
+  mid-frame, a WFDMA that did not drain) needs CONN to stop. With no
+  lease left, the next Acquire stops CONN and starts it again in place;
+  these are its last status and count. Before 0.1.16.25 only a WCN0 D0Exit
+  did, so after a driver update or a failed client start, BT (reason 3)
+  and WLAN (reason 7) stayed refused until the next boot.
 - `MtkConnGuardDeleteStatus` and `MtkConnGuardFlushStatus` report the
   attempt-marker cleanup. Flush status 0x103 means not attempted or not
   yet saved. Registry writes and flushes are best effort; missing fields

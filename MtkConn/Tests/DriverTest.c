@@ -108,6 +108,7 @@ typedef struct {
     BOOLEAN Recorded;
     ULONG Record[3], PmicRecord[4], FailureRecord[4], WlanEmiStatus;
     ULONG LeaseRecord[6];
+    ULONG ResetRecord[2];
     unsigned Writes, Flushes;
 } KEY_STATE;
 static KEY_STATE Keys[2];
@@ -543,6 +544,18 @@ NTSTATUS MtkConnAcpiPublishReady(WDFDEVICE Device, ULONG Mask)
     return AcpiPublishStatus;
 }
 NTSTATUS MtkPmicLeaseProbeReady(VOID) { assert(!Lock); return ProbePrm; }
+/* An idle reset waits between start tries; ResetProbeClears ends the PRM
+ * contention there. */
+static unsigned ResetDelays;
+static BOOLEAN ResetProbeClears;
+NTSTATUS KeDelayExecutionThread(int Mode, BOOLEAN Alertable, const LARGE_INTEGER *Interval)
+{
+    assert(Mode == KernelMode && !Alertable && Interval->QuadPart == -10000LL * CONN_PRM_RETRY_MS &&
+           !Lock && WlanStopLock);
+    ++ResetDelays;
+    if (ResetProbeClears) ProbePrm = STATUS_SUCCESS;
+    return STATUS_SUCCESS;
+}
 
 NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE Device, const GUID *Guid, const UNICODE_STRING *Name)
 {
@@ -893,6 +906,14 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
         if (NameIs(Name, LeaseNames[Index])) {
             assert(Lock == 0);
             memcpy(&Key->LeaseRecord[Index], Data, sizeof(ULONG));
+            return STATUS_SUCCESS;
+        }
+    }
+    static const wchar_t *const ResetNames[] = {L"MtkConnResetStatus", L"MtkConnResets"};
+    for (unsigned Index = 0; Index < RTL_NUMBER_OF(ResetNames); ++Index) {
+        if (NameIs(Name, ResetNames[Index])) {
+            assert(Lock == 0 && !WlanStopLock);
+            memcpy(&Key->ResetRecord[Index], Data, sizeof(ULONG));
             return STATUS_SUCCESS;
         }
     }
@@ -1432,11 +1453,12 @@ static void TestBtifLifetime(void)
     assert(BtifInterface.Acquire(Context, &Other) == STATUS_SUCCESS && Other > Token);
     assert(BtifInterface.Access(Context, Token, VisitBtif, &BtifVisits) == STATUS_INVALID_PARAMETER);
     assert(BtifInterface.Release(Context, Other, FALSE) == STATUS_SUCCESS && BtifRestores == 2);
-    assert(BtifInterface.Acquire(Context, &Token) == STATUS_DEVICE_NOT_READY && !Token);
     assert(BtifInterface.Access(Context, Other, VisitBtif, &BtifVisits) == STATUS_DEVICE_NOT_READY);
-    // An unquiesced BTIF release leaves CONN up until D0Exit. A BGF wake is
-    // still deasserted and claimed there; no radio is told.
-    assert(!DeviceState[0].Ready && !DeviceState[0].WakeInterruptReady && DeviceState[0].WakeAckReady);
+    // An unquiesced BTIF release leaves CONN up until it stops (the next
+    // Acquire or D0Exit). A BGF wake is still deasserted and claimed there;
+    // no radio is told.
+    assert(!DeviceState[0].Ready && !DeviceState[0].WakeInterruptReady && DeviceState[0].WakeAckReady &&
+           DeviceState[0].ResetPending);
     WakeWrites = WakeMmioWrites;
     unsigned WakeCallsBefore = WakeCalls;
     assert(WakeIsr() && WakeMmioWrites == WakeWrites + 1 && !DeviceState[0].RadioWakeDpc.Queued);
@@ -1498,6 +1520,41 @@ static void TestBtifLifetime(void)
     assert(BtifInterface.Acquire(Context, &Token) == STATUS_SUCCESS && Token > Other);
     assert(BtifInterface.ClaimSession(Context, Token, &Session, &Fresh) == STATUS_SUCCESS &&
            Fresh && Session == Token);
+    assert(BtifInterface.Release(Context, Token, TRUE) == STATUS_SUCCESS);
+    // A lease that ended mid-frame (not quiesced) used to refuse BT and WLAN
+    // until the next boot: a client restart (driver update) never cycles
+    // WCN0. The next Acquire stops CONN and starts it in place instead.
+    unsigned ResetStops = Stops, ResetStarts = Starts, ResetWrites = Keys[0].Writes;
+    assert(BtifInterface.Acquire(Context, &Other) == STATUS_SUCCESS && Other > Token);
+    assert(BtifInterface.Release(Context, Other, FALSE) == STATUS_SUCCESS);
+    assert(!DeviceState[0].Ready && DeviceState[0].ResetPending && Stops == ResetStops);
+    assert(BtifInterface.Acquire(Context, &Token) == STATUS_SUCCESS && Token > Other);
+    assert(Stops == ResetStops + 1 && Starts == ResetStarts + 1 && DeviceState[0].Ready &&
+           !DeviceState[0].ResetPending && DeviceState[0].WakeAckReady &&
+           DeviceState[0].WakeInterruptReady && DeviceState[0].Resets == 1);
+    assert(Keys[0].ResetRecord[0] == STATUS_SUCCESS && Keys[0].ResetRecord[1] == 1 &&
+           Keys[0].Writes > ResetWrites && !Keys[0].Present);
+    assert(Keys[0].Record[0] == MtkConnStageStarted && Keys[0].Record[1] == STATUS_SUCCESS);
+    // The restarted CONN runs a fresh BT session.
+    assert(BtifInterface.ClaimSession(Context, Token, &Session, &Fresh) == STATUS_SUCCESS &&
+           Fresh && Session == Token);
+    // A start that fails leaves the reset pending for the next Acquire.
+    assert(BtifInterface.Release(Context, Token, FALSE) == STATUS_SUCCESS);
+    StartStatus = STATUS_IO_TIMEOUT;
+    assert(BtifInterface.Acquire(Context, &Other) == STATUS_DEVICE_NOT_READY && !Other);
+    assert(!DeviceState[0].Ready && DeviceState[0].ResetPending && DeviceState[0].Resets == 2 &&
+           Keys[0].ResetRecord[0] == (ULONG)STATUS_IO_TIMEOUT && Keys[0].ResetRecord[1] == 2);
+    StartStatus = STATUS_SUCCESS;
+    assert(BtifInterface.Acquire(Context, &Other) == STATUS_SUCCESS && Other > Token &&
+           DeviceState[0].Ready && !DeviceState[0].ResetPending && DeviceState[0].Resets == 3);
+    // PMIC contention (another PRM client holds the module) delays the start.
+    assert(BtifInterface.Release(Context, Other, FALSE) == STATUS_SUCCESS);
+    ProbePrm = STATUS_PRM_CONCURRENT_OPERATION;
+    ResetProbeClears = TRUE;
+    unsigned Delays = ResetDelays;
+    assert(BtifInterface.Acquire(Context, &Token) == STATUS_SUCCESS && Token > Other &&
+           ResetDelays == Delays + 1 && DeviceState[0].Ready && DeviceState[0].Resets == 4);
+    ResetProbeClears = FALSE;
     assert(BtifInterface.Release(Context, Token, TRUE) == STATUS_SUCCESS);
     Header->InterfaceDereference(Context);
     assert(Exit() == STATUS_SUCCESS);
@@ -1680,16 +1737,23 @@ static VOID TestWlanInterrupt(VOID)
            !WlanConnected && !WlanRefs && !DriverState.Hardware.Emi);
     ReleaseInRevoke = FALSE;
 
-    // A client with an unresolved DMA stop cannot open another lease in D0.
+    // A client with an unresolved DMA stop cannot open another lease while
+    // CONN runs: BT holds it here. Once no lease is left, the next Acquire
+    // stops CONN (which stops WFDMA) and starts it again.
     assert(Enter() == STATUS_SUCCESS);
+    ULONGLONG Bt;
+    assert(BtifInterface.Acquire(BtifInterface.Header.Context, &Bt) == STATUS_SUCCESS);
     Token = TestAcquireWlan();
     assert(WlanInterface.Release(Context, Token, FALSE) == STATUS_SUCCESS);
+    unsigned DmaStops = Stops, DmaStarts = Starts;
     Lease.Size = sizeof(Lease);
     assert(WlanInterface.Acquire(Context, &TestClient, &Rejected, &Lease) == STATUS_DEVICE_NOT_READY &&
-           !Rejected && !WlanRefs);
-    assert(Keys[0].LeaseRecord[3] == ConnLeaseWlanDmaUnsafe);
-    assert(Exit() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
+           !Rejected && !WlanRefs && Stops == DmaStops);
+    assert(Keys[0].LeaseRecord[3] == ConnLeaseWlanDmaUnsafe && DeviceState[0].ResetPending);
+    assert(BtifInterface.Release(BtifInterface.Header.Context, Bt, TRUE) == STATUS_SUCCESS);
     Token = TestAcquireWlan();
+    assert(Stops == DmaStops + 1 && Starts == DmaStarts + 1 && !DeviceState[0].WlanUnsafe &&
+           !DeviceState[0].ResetPending);
     assert(WlanInterface.SetInterrupt(Context, Token, TRUE) == STATUS_SUCCESS &&
            WlanIsr(1, TEST_WLAN_ARMED) && !*WLAN_MASK);
     Targets[ConnSoc].Callbacks.EvtIoTargetRemoveComplete(&Targets[ConnSoc]);
