@@ -7,6 +7,11 @@
 #include <prminterface.h>
 #endif
 
+#if !defined(MTK_PMIC_PRM_HOST_TEST) && !defined(ExGetPrmInterface)
+#include "PrmSession.h"
+#define ExGetPrmInterface MtkPrmScopedInterface
+#endif
+
 #define EFI_ERROR_STATUS(Code) (UINT64_C(0x8000000000000000) | (Code))
 #ifndef STATUS_PRM_MODULE_ALREADY_LOCKED
 #define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)

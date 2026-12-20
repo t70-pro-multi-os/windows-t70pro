@@ -100,7 +100,7 @@ elif pmic_wake:
     driver_name='MtkPmicWake'
     inf_source=w/'MtkPmicWake/MtkPmicWake.inf'
 elif spm:
-    sources=[w/'MtkSpm/Entry.c',w/'MtkSpm/Host.c',w/'MtkSpm/Spm.c',w/'MtkSpm/PmicPrm.c',w/'MtkSpm/PmicService.c',w/'MtkSpm/PmicLease.c',w/'MtkSpm/RtcEventsPrm.c',
+    sources=[w/'MtkSpm/Entry.c',w/'MtkSpm/Host.c',w/'MtkSpm/Spm.c',w/'MtkSpm/PmicPrm.c',w/'MtkSpm/PmicService.c',w/'MtkSpm/PrmSession.c',w/'MtkSpm/PmicLease.c',w/'MtkSpm/RtcEventsPrm.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c']
     driver_name='MtkSpm'
@@ -891,8 +891,26 @@ if '--test' in sys.argv and spm:
         '--test-name','MtkPmicService','--report',str(b/'MtkPmicService-tests.json'),
         '--production-source',str(w/'MtkSpm/PmicService.c'),
         '--test-source',str(service_source)],check=True)
-    checked=[*sources,source,client_source,service_source,w/'MtkSpm/PmicClient.c',w/'MtkSpm/PmicInterface.h',
-             w/'MtkSpm/Spm.h',w/'MtkSpm/Host.h',w/'MtkSpm/Result.h',
+    session_source=w/'MtkSpm/PrmSessionTest.c'
+    session_obj=b/'MtkPrmSession-test.obj'
+    run(flags+['/Gy','/GS-','/D_NTOSKRNL_',str(session_source),'/Fo'+str(session_obj)],'MtkPrmSession-test')
+    session_gauge=b/'MtkGauge-session-test.obj'
+    session_gauge_source=root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c'
+    run(flags+['/Gy','/GS-','/D_NTOSKRNL_',str(session_gauge_source),'/Fo'+str(session_gauge)],'MtkGauge-session-test')
+    session_exe=b/'MtkPrmSessionTests.exe'
+    run(['lld-link','/nologo','/machine:arm64','/subsystem:native','/entry:TestMain',
+         '/nodefaultlib','/opt:ref','/out:'+str(session_exe),str(session_obj),str(session_gauge),
+         str(wdk/'Lib/10.0.26100.0/km/ARM64/ntoskrnl.lib'),
+         str(wdk/'Lib/10.0.26100.0/km/ARM64/hal.lib')],'MtkPrmSession-tests-link')
+    subprocess.run([str(Python),str(w/'test-request.py'),str(session_exe),
+        '--test-name','MtkPrmSession','--report',str(b/'MtkPrmSession-tests.json'),
+        '--production-source',str(w/'MtkSpm/PrmSession.c'),
+        '--production-source',str(w/'MtkSpm/PmicPrm.c'),
+        '--production-source',str(w/'MtkSpm/PmicLease.c'),
+        '--production-source',str(w/'MtkSpm/RtcEventsPrm.c'),
+        '--test-source',str(session_source)],check=True)
+    checked=[*sources,source,client_source,service_source,session_source,w/'MtkSpm/PmicClient.c',w/'MtkSpm/PmicInterface.h',
+             w/'MtkSpm/Spm.h',w/'MtkSpm/Host.h',w/'MtkSpm/Result.h',w/'MtkSpm/PrmSession.h',
              w/'MtkSpm/ResourceList.h',w/'MtkSpm/ConnPowerInterface.h',w/'MtkSpm/MfgPowerInterface.h',w/'MtkSpm/CamPowerInterface.h',
              w/'MtkSpm/VcodecPowerInterface.h',w/'MtkSpm/MdPowerInterface.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/PmicPrmHostShim.h',inf_source,
              root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h',
@@ -1074,7 +1092,8 @@ elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/Backli
                                w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx',w/'MtkSpm/ResourceList.h']
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]
 elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h']
-elif spm: source_files += [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','PmicPrm.h','PmicPrmHostShim.h')]+[
+elif spm: source_files += [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','PmicPrm.h','PmicPrmHostShim.h','PmicInterface.h',
+    'PmicLease.h','RtcEventsPrm.h','PrmSession.h')]+[
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkGaugeCore.h',

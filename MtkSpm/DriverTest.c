@@ -118,10 +118,20 @@ static ULONG MockDbgPrint(ULONG Component,ULONG Level,PCSTR Format,...) {
 #include "../../Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c"
 
 static unsigned ServiceCalls;
+static NTSTATUS OwnerDrainStatus=STATUS_SUCCESS;
+NTSTATUS MtkPrmDrain(void) { return OwnerDrainStatus; }
 MALI_RESULT MtkPmicDispatch(MTK_PMIC_REQUEST *Request) {
     CHECK(Request && Request->Operation==MtkPmicQueryKey);
     ++ServiceCalls;
     return MaliOk;
+}
+void MtkPrmOwnerInitialize(void) {}
+MALI_RESULT MtkPmicServiceExecute(MTK_PMIC_REQUEST *Request) {
+    if(Request->Operation==MtkPmicRead16)
+        return MtkSpmPmicPrmRead16(Request->Data.Read.Address,Request->Data.Read.Value);
+    if(Request->Operation==MtkPmicWrite16)
+        return MtkSpmPmicPrmWrite16(Request->Data.Write.Address,Request->Data.Write.Value);
+    return MtkPmicDispatch(Request);
 }
 
 /* Shared PRM PMIC executor fixture: the exact register/masking behavior is
@@ -587,7 +597,7 @@ static void ResetAll(void) {
     MockThread=1;LowerResult=STATUS_SUCCESS;OutstandingIrp=0;
     RtlZeroMemory(LockTags,sizeof(LockTags));QueuedRoutine=0;QueuedContext=0;CurrentEvent=0;
     RtlZeroMemory(Regs,sizeof(Regs));RtlZeroMemory(PmicRegs,sizeof(PmicRegs));
-    PmicReads=PmicWrites=0;PmicForce=MaliOk;MockIrql=PASSIVE_LEVEL;
+    PmicReads=PmicWrites=0;PmicForce=MaliOk;OwnerDrainStatus=STATUS_SUCCESS;MockIrql=PASSIVE_LEVEL;
     BuildLists(0,FALSE);
     CHECK(MtkSpmHostDriverEntry(&Driver,0)==STATUS_SUCCESS && Extension.AddDevice==MtkSpmHostAddDevice);
 }
@@ -634,12 +644,33 @@ static void PmicInterfaceLifecycle(void) {
           Interface.Header.Context && Interface.Header.InterfaceDereference && Interface.Execute);
     ServiceCalls=0;
     CHECK(Interface.Execute(Interface.Header.Context,&Request)==MaliOk && ServiceCalls==1);
-    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    OwnerDrainStatus=STATUS_PRM_CONCURRENT_OPERATION;
+    CHECK(Pnp(IRP_MN_QUERY_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_DEVICE_BUSY && !Store->Spm.Stopping);
+    OwnerDrainStatus=STATUS_SUCCESS;
+    CHECK(Pnp(IRP_MN_QUERY_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
     CHECK(Interface.Execute(Interface.Header.Context,&Request)==MaliOffline && ServiceCalls==1);
+    CHECK(Pnp(IRP_MN_CANCEL_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(Interface.Execute(Interface.Header.Context,&Request)==MaliOk && ServiceCalls==2);
+    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(Interface.Execute(Interface.Header.Context,&Request)==MaliOffline && ServiceCalls==2);
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
     RunWork();
     CHECK(!Deleted);
     Interface.Header.InterfaceDereference(Interface.Header.Context);
+    RunWork();
+    CHECK(Deleted && !DeviceRefs);
+}
+
+static void RetainedPrmKeepsProvider(void) {
+    ResetAll();
+    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    OwnerDrainStatus=STATUS_PRM_CONCURRENT_OPERATION;
+    CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    RunWork();
+    CHECK(!Deleted && Store->Quarantined && Store->CleanupStatus==OwnerDrainStatus);
+    OwnerDrainStatus=STATUS_SUCCESS;
+    ShRequestReap(Store);
     RunWork();
     CHECK(Deleted && !DeviceRefs);
 }
@@ -1978,6 +2009,7 @@ static void MdLease(void) {
 
 int TestMain(void) {
     PmicInterfaceLifecycle();if(Failure)return (int)Failure;
+    RetainedPrmKeepsProvider();if(Failure)return (int)Failure;
     HostLifecycle();if(Failure)return (int)Failure;
     AddFailures();if(Failure)return (int)Failure;
     Validation();if(Failure)return (int)Failure;

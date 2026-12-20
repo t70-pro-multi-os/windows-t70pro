@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Host.h"
 #include "PmicInterface.h"
+#include "PrmSession.h"
 #define T70_TRACE_DRIVER "MtkSpm"
 #include "../Tools/T70DriverTrace.h"
 #define SH_SIGNATURE 0x48533530u
@@ -38,6 +39,9 @@ static void ShDereference(void *Context) {
    retain its objects without hanging the system's REMOVE_DEVICE request. */
 static NTSTATUS ShCleanup(MTK_SPM_HOST *H) {
     if(InterlockedCompareExchange(&H->InterfacePins,0,0))return STATUS_DEVICE_BUSY;
+    /* Do not unload the owner while a known PRM module pin remains. */
+    NTSTATUS Status=MtkPrmDrain();
+    if(Status!=STATUS_SUCCESS)return Status;
     return H->SpmInitialized?MtkSpmClose(&H->Spm):STATUS_SUCCESS;
 }
 static void ShFreeLinks(MTK_SPM_HOST *H) {
@@ -178,10 +182,11 @@ static MALI_RESULT NTAPI ShPmicExecute(PVOID Context,MTK_PMIC_REQUEST *Request) 
     if(Status!=STATUS_SUCCESS)return MaliFault;
     MALI_RESULT Result;
     if(InterlockedCompareExchange(&H->Removing,0,0) ||
-       !InterlockedCompareExchange(&H->Published,0,0))
+       !InterlockedCompareExchange(&H->Published,0,0) ||
+       InterlockedCompareExchange((volatile LONG *)&H->Spm.Stopping,0,0))
         Result=MaliOffline;
     else
-        Result=MtkPmicDispatch(Request);
+        Result=MtkPmicServiceExecute(Request);
     KeReleaseMutex(&H->Spm.PmicMutex,FALSE);
     return Result;
 }
@@ -269,7 +274,23 @@ static NTSTATUS ShPnp(MTK_SPM_HOST *H,PIRP Irp) {
     case IRP_MN_START_DEVICE:
         if(H->Spm.Started)S=STATUS_DEVICE_BUSY;
         break;
-    case IRP_MN_QUERY_STOP_DEVICE:case IRP_MN_QUERY_REMOVE_DEVICE:case IRP_MN_STOP_DEVICE:
+    case IRP_MN_QUERY_STOP_DEVICE:case IRP_MN_QUERY_REMOVE_DEVICE:
+        S=MtkSpmSetStopping(&H->Spm,Minor);
+        if(S==STATUS_SUCCESS) {
+            S=KeWaitForSingleObject(&H->Spm.PmicMutex,Executive,KernelMode,FALSE,NULL);
+            if(S==STATUS_SUCCESS) {
+                S=MtkPrmDrain();
+                KeReleaseMutex(&H->Spm.PmicMutex,FALSE);
+            }
+            if(S!=STATUS_SUCCESS) {
+                (void)MtkSpmCancelStopping(&H->Spm,
+                    Minor==IRP_MN_QUERY_STOP_DEVICE?IRP_MN_CANCEL_STOP_DEVICE:IRP_MN_CANCEL_REMOVE_DEVICE);
+                if(S==STATUS_PRM_CONCURRENT_OPERATION || S==STATUS_PRM_MODULE_ALREADY_LOCKED)
+                    S=STATUS_DEVICE_BUSY;
+            }
+        }
+        break;
+    case IRP_MN_STOP_DEVICE:
         S=MtkSpmSetStopping(&H->Spm,Minor);break;
     default:break;
     }
@@ -462,6 +483,7 @@ NTSTATUS MtkSpmHostDriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
     (void)Path;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Object->DriverExtension || Object->DeviceObject)
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
+    MtkPrmOwnerInitialize();
     for(ULONG I=0;I<=IRP_MJ_MAXIMUM_FUNCTION;I++)Object->MajorFunction[I]=MtkSpmHostDispatch;
     Object->DriverExtension->AddDevice=MtkSpmHostAddDevice;Object->DriverUnload=ShUnload;
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);

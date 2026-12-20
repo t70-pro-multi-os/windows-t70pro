@@ -7,6 +7,11 @@
 #include <prminterface.h>
 #endif
 #include <Library/MtkPmicBroker.h>
+#if !defined(MTK_PMIC_PRM_HOST_TEST) && !defined(ExGetPrmInterface)
+#include "PrmSession.h"
+#define ExGetPrmInterface MtkPrmScopedInterface
+#endif
+
 #include <Library/MtkGaugeCore.h>
 #ifndef STATUS_PRM_MODULE_ALREADY_LOCKED
 #define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)

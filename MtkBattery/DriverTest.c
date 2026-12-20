@@ -408,7 +408,7 @@ static BOOLEAN TestTimerStart(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, LONGL
 
 static VOID ResetDevice(void) {
   RtlZeroMemory(&TestTrace, sizeof(TestTrace)); BusyWriteStatus = STATUS_SUCCESS;
-  mBusyBaselineDone = TRUE; mBusyWrites = mBusyTotal = mBusyBattery = 0; mBusyTime100ns = 0;
+  mBusyBaselineDone = TRUE; mBusyWrites = mBusyTotal = mBusyBattery = mBusyLockRefused = mBusyUnlockRefused = 0; mBusyTime100ns = 0;
   RtlZeroMemory(&Device, sizeof(Device)); MtkBatteryCoreInitialize(&Device.Core);
   Device.Device = TEST_DEVICE; Device.StateLock = TEST_STATE_LOCK;
   Device.SampleLock = TEST_SAMPLE_LOCK; Device.ClassLock = TEST_CLASS_LOCK;

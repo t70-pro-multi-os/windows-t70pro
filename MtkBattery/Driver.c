@@ -362,7 +362,7 @@ typedef struct {
 typedef char MTK_BATTERY_BUSY_RECORD_SIZE_IS_172[
   (sizeof(MTK_BATTERY_BUSY_RECORD) == 172) ? 1 : -1];
 static BOOLEAN mBusyBaselineDone;
-static uint32_t mBusyWrites, mBusyTotal, mBusyBattery;
+static uint32_t mBusyWrites, mBusyTotal, mBusyBattery, mBusyLockRefused, mBusyUnlockRefused;
 static ULONGLONG mBusyTime100ns;
 
 static NTSTATUS
@@ -459,13 +459,15 @@ BatteryBusyTraceCommit (
   MtkSpmPmicPrmReadBusyTrace(&Record.Trace);
   if (mBusyBaselineDone) {
     if (Record.Trace.Total == mBusyTotal &&
-        Record.Trace.BatteryBusy == mBusyBattery) {
+        Record.Trace.BatteryBusy == mBusyBattery &&
+        Record.Trace.LockRefused == mBusyLockRefused &&
+        Record.Trace.UnlockRefused == mBusyUnlockRefused) {
       return;
     }
     Interval = mBusyWrites <= MTK_BATTERY_BUSY_FAST_WRITES ?
                MTK_BATTERY_DIAG_INTERVAL_100NS :
                MTK_BATTERY_DIAG_HEARTBEAT_100NS;
-    if ((mBusyTotal != 0 || mBusyBattery != 0) &&
+    if ((mBusyTotal != 0 || mBusyBattery != 0 || mBusyLockRefused != 0 || mBusyUnlockRefused != 0) &&
         Now - mBusyTime100ns < Interval) {
       return;
     }
@@ -480,6 +482,8 @@ BatteryBusyTraceCommit (
   mBusyWrites++;
   mBusyTotal = Record.Trace.Total;
   mBusyBattery = Record.Trace.BatteryBusy;
+  mBusyLockRefused = Record.Trace.LockRefused;
+  mBusyUnlockRefused = Record.Trace.UnlockRefused;
   mBusyTime100ns = Now;
 }
 

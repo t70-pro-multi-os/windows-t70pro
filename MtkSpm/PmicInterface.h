@@ -48,7 +48,8 @@ typedef enum {
     MtkPmicTripRelease,
     MtkPmicTripRead,
     MtkPmicTripService,
-    MtkPmicTripAcknowledge
+    MtkPmicTripAcknowledge,
+    MtkPmicWrite16
 } MTK_PMIC_OPERATION;
 
 typedef struct {
@@ -56,6 +57,7 @@ typedef struct {
     NTSTATUS Status;
     union {
         struct { uint32_t Address; uint16_t *Value; } Read;
+        struct { uint32_t Address; uint16_t Value; } Write;
         struct { uint64_t *Token; } AcquireKey;
         struct { uint64_t Token; } ReleaseKey;
         struct { uint64_t Token; MTK_PMIC_KEY_IRQ_SNAPSHOT *Snapshot; } ReadKey;
@@ -95,6 +97,7 @@ typedef struct {
 } MTK_PMIC_INTERFACE;
 
 MALI_RESULT MtkPmicDispatch(MTK_PMIC_REQUEST *Request);
+MALI_RESULT MtkPmicServiceExecute(MTK_PMIC_REQUEST *Request);
 MALI_RESULT MtkPmicCall(MTK_PMIC_REQUEST *Request);
 
 #endif

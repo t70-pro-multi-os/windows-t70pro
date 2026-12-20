@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Spm.h"
 #include "PmicPrm.h"
+#include "PmicInterface.h"
 #include "ResourceList.h"
 #include <Library/MtkDvfsrc.h>
 #define SPM_SIGNATURE 0x53504d30u
@@ -393,7 +394,8 @@ static NTSTATUS NTAPI SpmMfgPmicRead16(PVOID Context,ULONGLONG Token,ULONG Addre
     }
     NTSTATUS Status=SpmExact(KeWaitForSingleObject(&S->PmicMutex,Executive,KernelMode,FALSE,0));
     if(Status!=STATUS_SUCCESS)return Status;
-    Status=SpmPmicStatus(MtkSpmPmicPrmRead16(Address,Value));
+    MTK_PMIC_REQUEST Request={.Operation=MtkPmicRead16,.Data.Read={Address,Value}};
+    Status=SpmPmicStatus(MtkPmicServiceExecute(&Request));
     KeReleaseMutex(&S->PmicMutex,FALSE);
     return Status;
 }
@@ -405,7 +407,8 @@ static NTSTATUS NTAPI SpmMfgPmicWrite16(PVOID Context,ULONGLONG Token,ULONG Addr
     }
     NTSTATUS Status=SpmExact(KeWaitForSingleObject(&S->PmicMutex,Executive,KernelMode,FALSE,0));
     if(Status!=STATUS_SUCCESS)return Status;
-    Status=SpmPmicStatus(MtkSpmPmicPrmWrite16(Address,Value));
+    MTK_PMIC_REQUEST Request={.Operation=MtkPmicWrite16,.Data.Write={Address,Value}};
+    Status=SpmPmicStatus(MtkPmicServiceExecute(&Request));
     KeReleaseMutex(&S->PmicMutex,FALSE);
     return Status;
 }

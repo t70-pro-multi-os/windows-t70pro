@@ -1,14 +1,42 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Check the real provider dispatcher against synthetic PMIC operations. */
 #include "PmicInterface.h"
+#include "PrmSession.h"
 
+/* Version 1 client packages already use these operation numbers. */
+C_ASSERT(MtkPmicRead16==0 && MtkPmicDrain==1 && MtkPmicQueryKey==2);
+C_ASSERT(MtkPmicLeaseProbe==17 && MtkPmicLeaseAcquireOp==18 && MtkPmicLeaseWriteOp==22);
+C_ASSERT(MtkPmicRtcRead==23 && MtkPmicTripAcknowledge==33 && MtkPmicWrite16==34);
+C_ASSERT(sizeof(MTK_PMIC_REQUEST)==48 && FIELD_OFFSET(MTK_PMIC_REQUEST,Data)==8);
 __declspec(dllexport) ULONG MtkPmicServiceAssertionCount;
-static ULONG Failure, Calls;
+static ULONG Failure, Calls, SessionRuns;
+static NTSTATUS SessionStatus=STATUS_SUCCESS;
 static PVOID Expected;
+NTSTATUS MtkPrmRun(MTK_PRM_SESSION_BODY *Body, PVOID Context, PBOOLEAN Invoked, MTK_PRM_STAGE *Stage) {
+    ++SessionRuns;
+    *Invoked=(BOOLEAN)(SessionStatus==STATUS_SUCCESS);
+    if(Stage)*Stage=*Invoked?PrmStageNone:PrmStageLock;
+    return *Invoked?Body(Context):SessionStatus;
+}
+NTSTATUS MtkPrmProbe(void) { return SessionStatus; }
+NTSTATUS MtkPrmDrain(void) { return SessionStatus; }
+NTSTATUS MtkPrmReadStats(MTK_PRM_OWNER_STATS *Stats) {
+    if(!Stats)return STATUS_INVALID_PARAMETER;
+    *Stats=(MTK_PRM_OWNER_STATS){.LockOk=4,.LockRefused=2,.UnlockOk=3,.UnlockRefused=1,.LockKept=1};
+    return STATUS_SUCCESS;
+}
+NTSTATUS MtkPrmScopedInterface(ULONG Version, PPRM_INTERFACE Interface) {
+    if(Version!=PRM_INTERFACE_V1 || !Interface)return STATUS_INVALID_PARAMETER;
+    Interface->Version=Version;
+    return STATUS_SUCCESS;
+}
 #define CHECK(Expression) do { ++MtkPmicServiceAssertionCount; if (!(Expression) && !Failure) Failure=__LINE__; } while (0)
 
 MALI_RESULT MtkSpmPmicPrmRead16(uint32_t Address, uint16_t *Value) {
     CHECK(Address==0x28 && Value==Expected); ++Calls; *Value=0x1234; return MaliOk;
+}
+MALI_RESULT MtkSpmPmicPrmWrite16(uint32_t Address, uint16_t Value) {
+    (void)Address; (void)Value; return MaliBusy;
 }
 MALI_RESULT MtkSpmPmicPrmDrainKnownLock(void) { return MaliBusy; }
 MALI_RESULT MtkSpmPmicPrmQueryKeyIrq(void) { ++Calls; return MaliOk; }
@@ -105,5 +133,23 @@ int TestMain(void) {
     Request.Operation=(MTK_PMIC_OPERATION)0xffff;
     CHECK(MtkPmicDispatch(&Request)==MaliInvalid && Calls==5);
     CHECK(MtkPmicDispatch(NULL)==MaliInvalid);
+    Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicLeaseAcquireOp,
+        .Data.Lease={.Lease=&Lease,.Kind=MtkPmicLeaseConnRails,.Flags=MTK_PMIC_LEASE_TRY}};
+    Expected=&Lease;
+    Lease.Lease=0;
+    CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Request.Status==STATUS_SUCCESS &&
+          Lease.Lease==42 && SessionRuns==1);
+    SessionStatus=STATUS_PRM_MODULE_ALREADY_LOCKED;
+    CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Request.Status==STATUS_DEVICE_BUSY &&
+          Lease.LastAcquireLockRaw==STATUS_PRM_MODULE_ALREADY_LOCKED && SessionRuns==2);
+    SessionStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
+    Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicRtcRead,.Data.Rtc={.Events=&Events}};
+    CHECK(MtkPmicServiceExecute(&Request)==MaliOffline && SessionRuns==3);
+    CHECK(MtkPmicServiceExecute(NULL)==MaliInvalid);
+    MTK_PMIC_BUSY_TRACE Trace={0};
+    Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicReadTrace,.Data.Trace={.Trace=&Trace}};
+    CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Trace.Total==7 &&
+          Trace.LockOk==4 && Trace.LockRefused==2 && Trace.UnlockOk==3 &&
+          Trace.UnlockRefused==1 && Trace.LockKept==1);
     return (int)Failure;
 }
