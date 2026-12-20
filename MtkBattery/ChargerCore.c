@@ -10,11 +10,15 @@
  *    voltage limit PDO - 1.2 V but at least 4.6 V, basic limits from 90 %);
  *  - the Type-C audio accessory sink: VBUS from the port without a Type-C
  *    source (VbusOnly) at 5 V / 500 mA.
+ * The I2C watchdog is off, as stock sets it (device tree
+ * sc,sc8989x,wd-time = <0>, written to TWD by sc8989x_init_device). The
+ * SC89890H datasheet, 10.5 "Host Mode and Default Mode": when the watchdog
+ * expires "the device returns to default mode and all registers are reset to
+ * default values except IINDPM, VINDPM, VINDPM_OS" and the BATFET bits; its
+ * register table marks VBAT_REG (default 4.208 V), ICC, CHG_CONFIG and
+ * OTG_CONFIG as reset by the watchdog. WD_RST is still written every cycle,
+ * as charger_dev_kick_wdt is called from mtk_basic_charger.c do_algorithm.
  * The Windows owner also handles these conditions:
- *  - the charger watchdog is armed at 40 s and kicked only once the
- *    programmed values read back: if this driver stops, or a value does not
- *    hold, the IC returns to its own defaults instead of running on limits
- *    nobody maintains (stock keeps the watchdog off);
  *  - the CV falls to 4.288 V above 50 C and below 0 C: the device tree's
  *    own JEITA step, which the stock build leaves disabled; it only lowers
  *    the CV in those ranges;
@@ -68,7 +72,7 @@
 #define REG05_VALUE      0x33U /* precharge 240 mA, termination 210 mA */
 #define REG06_FLAGS      0x02U /* VBAT_LOW 3.0 V, recharge 100 mV below CV */
 #define REG07_OWNED      0xFEU
-#define REG07_VALUE      0x94U /* EN_TERM, watchdog 40 s, safety timer off, TCHG 12 h */
+#define REG07_VALUE      0x84U /* EN_TERM, watchdog off (TWD 0), safety timer off, TCHG 12 h */
 #define REG08_OWNED      0xFCU /* IR compensation and clamp off */
 #define REG0B_PG         0x04U
 #define REG11_VBUS_GD    0x80U
@@ -838,8 +842,7 @@ MtkChargerCorePoll (
     Core->PinLevel = (uint8_t)(Target.ChargeEnable ? 0U : 1U);
   }
   if (Program(Core, Io, &Target, &Changed) != 0 || (Changed && Verify(Core, Io) != 0)) {
-    /* Leave the safe USB default in place and stop kicking: if the values
-     * cannot be held the watchdog returns the IC to its own defaults. */
+    /* Leave the USB default in place. */
     MTK_CHARGER_CORE_TARGET Safe = Target;
     uint8_t Ignored = 0;
     Safe.InputMa = Min32(Target.InputMa, USB_DEFAULT_MA);

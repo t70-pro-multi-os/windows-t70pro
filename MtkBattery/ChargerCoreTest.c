@@ -411,7 +411,7 @@ int main(void) {
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreIoError);
   CHECK(Chip.Writes == 0 && Chip.Kicks == 0);
 
-  /* Unplugged: stock init values, 100 mA input, watchdog armed and kicked. */
+  /* Unplugged: stock init values, 100 mA input, watchdog off, WD_RST written. */
   ChipReset(&Chip);
   MtkChargerCoreInitialize(&Core);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
@@ -419,7 +419,7 @@ int main(void) {
   CHECK(InputMa(&Chip) == 100 && CvMv(&Chip) == 4400 && VindpmMv(&Chip) == 4600);
   CHECK((Chip.Regs[0] & 0xC0U) == 0 && (Chip.Regs[0x0D] & 0x80U));
   CHECK(Chip.Regs[0x05] == 0x33 && (Chip.Regs[0x06] & 3U) == 2U);
-  CHECK((Chip.Regs[0x07] & 0xFEU) == 0x94 && (Chip.Regs[0x07] & 1U) == 1U);
+  CHECK((Chip.Regs[0x07] & 0xFEU) == 0x84 && (Chip.Regs[0x07] & 1U) == 1U);
   CHECK((Chip.Regs[0x08] & 0xFCU) == 0 && (Chip.Regs[0x08] & 3U) == 3U);
   CHECK((Chip.Regs[0x02] & 0x59U) == 0x40 && (Chip.Regs[0x02] & 0xA6U) == 0x24U);
   CHECK((Chip.Regs[0x03] & 0x1FU) == 0x1A && Chip.Pin == 0);
@@ -608,10 +608,12 @@ int main(void) {
   CHECK(Chip.Writes == Writes + 1 && Core.State == MtkChargerCoreBoosting && !Core.VbusPresent);
   In.OtgActive = 0;
 
-  /* A watchdog reset puts defaults back: the next cycle restores them. */
+  /* A chip at its power-on defaults (watchdog 40 s): the next cycle programs
+   * the stock values again, with the watchdog off. */
   ChipReset(&Chip); Plug(&Chip, 5000);
+  CHECK((Chip.Regs[0x07] & 0x30U) == 0x10U);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-  CHECK(InputMa(&Chip) == 3000 && (Chip.Regs[0x07] & 0x30U) == 0x10U);
+  CHECK(InputMa(&Chip) == 3000 && (Chip.Regs[0x07] & 0x30U) == 0U);
   /* A value that does not hold: safe limits, no kick. */
   Chip.StuckRegister = 0x04; Chip.Regs[4] = 0x20;
   Writes = Chip.Kicks;
