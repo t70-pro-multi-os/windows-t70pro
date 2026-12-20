@@ -209,12 +209,6 @@ def winpe_packages(src, packages, *, require_battery=True):
     return order
 
 
-def uses_charger_cooling(dsdt):
-    # T70 iASL output for Name (_TZD, Package () { \_SB.GPU0, \_SB.BAT0 }).
-    # Older tables have the same HIDs but only the backlight in the zone.
-    return b'\x08_TZD\x12\x16\x02\\._SB_GPU0\\._SB_BAT0' in dsdt
-
-
 def uses_modem_cooling(ssdt):
     # The T70MDM SSDT places MDM0 in the LTE PA thermal zone.
     return b'\x08_TZD\x12\x0c\x01\\._SB_MDM0' in ssdt
@@ -339,8 +333,6 @@ def paired_firmware(path, gpu_accelerated=False, features=None, installed_hashes
             installed_hashes[table_id] = hashlib.sha256(installed).hexdigest()
         if features is not None:
             features.update(peripheral_features(table_id, data[:size]))
-        if features is not None and signature == 'DSDT' and uses_charger_cooling(data[:size]):
-            features.add('charger_cooling')
         if features is not None and table_id == 'T70MDM' and uses_modem_cooling(data[:size]):
             features.add('modem_cooling')
         if signature in ('DSDT', 'SSDT'):
@@ -492,12 +484,10 @@ def paired_driver_report(src, packages, firmware_ids, gpu_accelerated=False, fea
         # Older USB drivers suppress the identical report BAT0 needs again.
         if driver_version(src / 'MtkBattery' / packages['MtkBattery']) >= (0, 1, 6, 3):
             revisions['MtkUsb'] = (0, 3, 14, 2)
-    if {'charger_cooling', 'modem_cooling'}.intersection(features):
+    if 'modem_cooling' in features:
         if any(providers.get(hid) != 'MtkThermal' for hid in ('HANA6794', 'HANA679C')):
             die('board cooling requires MtkThermal for NTC0 and the thermistors')
         revisions['MtkThermal'] = (0, 1, 5, 0)
-    if 'charger_cooling' in features:
-        revisions['MtkBattery'] = (0, 1, 6, 0)
     if 'modem_cooling' in features and providers.get('HANA67B8') != 'MtkMdm':
         die('LTPA cooling requires MtkMdm for MDM0')
     if 'HANA67C8' in firmware_ids:
@@ -798,11 +788,9 @@ def main():
     usb_profile_marker = None
     if a.boot_b:
         pairing = paired_driver_report(src, packages, ids, gpu_accelerated=a.gpu_accelerated, features=features)
-        if 'charger_cooling' in features:
-            pairing['skin_cooling_drivers'] = ['MtkThermal', 'MtkBattery']
         if 'modem_cooling' in features:
             pairing['ltepa_cooling_drivers'] = ['MtkThermal', 'MtkMdm']
-        if features.intersection({'modem_cooling', 'charger_cooling'}) and 'MtkThermal' not in required:
+        if 'modem_cooling' in features and 'MtkThermal' not in required:
             required.append('MtkThermal')
         pairing.update(boot_b_sha256=hashlib.sha256(boot).hexdigest(),
                        acpi_tables=tables, windows_setup_drivers=order)

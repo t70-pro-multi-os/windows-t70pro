@@ -1107,35 +1107,6 @@ ChgWorkItem (WDFWORKITEM WorkItem)
   }
 }
 
-/* Windows can call at DISPATCH_LEVEL. Only publish the limit and ask
- * the existing passive worker to re-evaluate the current source. */
-static DEVICE_PASSIVE_COOLING ChgPassiveCooling;
-static VOID
-ChgPassiveCooling (PVOID Context, ULONG Percentage)
-{
-  MTK_BATTERY_CHARGER *C = Context;
-  if (C == NULL || Percentage > 100U) return;
-  LONG Reduction = (LONG)(100U - Percentage);
-  if (InterlockedExchange(&C->CoolingReduction, Reduction) == Reduction) return;
-  InterlockedExchange(&C->Fast, CHG_FAST_TICKS);
-  if (C->RequestPoll) C->RequestPoll(C->RequestContext);
-}
-
-static NTSTATUS
-ChgRegisterCooling (WDFDEVICE Device, MTK_BATTERY_CHARGER *C)
-{
-  THERMAL_COOLING_INTERFACE Interface = {0};
-  WDF_QUERY_INTERFACE_CONFIG Query;
-  Interface.Size = sizeof(Interface);
-  Interface.Version = THERMAL_COOLING_INTERFACE_VERSION;
-  Interface.Context = C;
-  Interface.InterfaceReference = WdfDeviceInterfaceReferenceNoOp;
-  Interface.InterfaceDereference = WdfDeviceInterfaceDereferenceNoOp;
-  Interface.PassiveCooling = ChgPassiveCooling;
-  WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, (PINTERFACE)&Interface, &GUID_THERMAL_COOLING_INTERFACE, NULL);
-  return WdfDeviceAddQueryInterface(Device, &Query);
-}
-
 /* MtkUsb queries this interface across device stacks. Its target-removal
  * callbacks stop the consumer and release this reference before closing. */
 static VOID
@@ -1205,8 +1176,6 @@ BatteryChargerCreate (
   if (!NT_SUCCESS(Status)) {
     return Status;
   }
-  Status = ChgRegisterCooling(Device, C);
-  if (!NT_SUCCESS(Status)) return Status;
   return WdfDeviceCreateDeviceInterface(Device, &GUID_DEVINTERFACE_MTK_CHARGER, NULL);
 }
 
@@ -1426,7 +1395,6 @@ BatteryChargerPoll (
   }
   In.OtgActive = (uint8_t)(C->OtgReady && C->Otg.State != MtkSc8989xOtgStateIdle &&
                            C->Otg.State != MtkSc8989xOtgStateUninitialized);
-  In.CoolingReduction = (uint8_t)InterlockedCompareExchange(&C->CoolingReduction, 0, 0);
   WasPresent = C->Core.VbusPresent;
   WasValid = C->Core.Valid;
   C->LastResult = MtkChargerCorePoll(&C->Core, &Io, &In);

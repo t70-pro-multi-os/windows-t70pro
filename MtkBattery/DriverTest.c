@@ -77,7 +77,7 @@ static unsigned HeldState, HeldSample, HeldClass;
 static unsigned SnapshotCalls, VoltageCalls, TemperatureCalls, CurrentCalls;
 static unsigned LeaseCalls, ReadCalls, ReleaseCalls, AcpiCalls;
 static unsigned DiagWrites, DischargedWrites, Flushes, OpenKeys, ChargerPolls, ChargerStops;
-static unsigned ChargerReasonWrites, FollowupQueued, InjectCooling;
+static unsigned ChargerReasonWrites, FollowupQueued, InjectRequest;
 static LONG LastChargerTemp;
 static ULONGLONG DischargedValue;
 static ULONGLONG TestTime = 100000000U;
@@ -355,8 +355,8 @@ BOOLEAN TestChargerPoll(MTK_BATTERY_CHARGER *C, const MTK_BATTERY_STATE *Battery
     CHECK((Device.StateValid && !Device.Core.ReanchorOnNextSample && !Device.ConsecutiveFailures) == (Battery != NULL));
   }
   LastChargerTemp = Battery ? Battery->TemperatureDeciC : -999;
-  if (InjectCooling) {
-    InjectCooling = 0;
+  if (InjectRequest) {
+    InjectRequest = 0;
     BatteryChargerRequestPoll(&Device);
     BatteryChargerRequestPoll(&Device);
   }
@@ -720,11 +720,11 @@ int TestMain(void) {
   BatterySampleWorkItem(TEST_WORK);
   CHECK(ChargerPolls == 4 && SnapshotCalls == 2 && Device.BatteryDue == 0);
 
-  /* A new cap during the I/O must queue one follow-up, even if several
+  /* A new request during the I/O must queue one follow-up, even if several
    * requests coalesced while the charger worker was already running. */
   Device.WorkQueued = 1;
   FollowupQueued = 0;
-  InjectCooling = 1;
+  InjectRequest = 1;
   BatterySampleWorkItem(TEST_WORK);
   CHECK(ChargerPolls == 5 && FollowupQueued == 1 && Device.ChargerDue && Device.WorkQueued);
   BatterySampleWorkItem(TEST_WORK);
