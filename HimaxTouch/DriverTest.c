@@ -1052,17 +1052,17 @@ int TestMain(void) {
   CHECK(SubmitCalls==4 && SubmitIds[2]==1 && SubmitIds[3]==HM_PEN_REPORT_ID);
   CHECK(PenReports[3].Flags==0 && PenReports[3].X==500 && PenReports[3].Y==600 && !D.PenState.InRange);
 
-  /* A pen block failing the 68-byte sum carries nothing; the third in a row
-   * takes an in-range pen out. The finger report keeps its own sum. */
+  /* A bad 68-byte checksum discards the entire report. A third failure
+   * releases the previously reported pen. */
   Init(); D.VhfReady=1; D.PenState.InRange=1; D.PenState.X=900; D.PenState.Y=901; D.PenQueuedInRange=1;
   SetPenTail(950,951,0,0,0,0x01,40,0,1); PenTailCorrupt=1;
   CHECK(HmInterruptIsr((WDFINTERRUPT)2,0) && HmInterruptIsr((WDFINTERRUPT)2,0));
-  CHECK(D.Diag.PenTailsChecksum==2 && D.Diag.FramesOk==2 && D.PenCount==0 && D.PenErrorCount==2);
+  CHECK(D.Diag.PenTailsChecksum==2 && D.Diag.FramesChecksum==2 && D.Diag.FramesOk==0 && D.PenCount==0 && D.PenErrorCount==2);
   CHECK(!memcmp(D.Diag.LastTail,PenTail,HM_PEN_BYTES));
   CHECK(HmInterruptIsr((WDFINTERRUPT)2,0));
   CHECK(D.Diag.PenTailsChecksum==3 && D.PenCount==1 && D.PenErrorCount==0 && !D.PenQueuedInRange);
   HmReadWork((WDFWORKITEM)3); HmVhfReady(&D); HmReadWork((WDFWORKITEM)3);
-  CHECK(SubmitCalls==2 && SubmitIds[1]==HM_PEN_REPORT_ID && PenReports[1].Flags==0 && PenReports[1].X==900);
+  CHECK(SubmitCalls==1 && SubmitIds[0]==HM_PEN_REPORT_ID && PenReports[0].Flags==0 && PenReports[0].X==900);
   CHECK(!D.PenState.InRange);
 
   /* Pen ID frames: the fourth part completes and checks the ID, which then

@@ -652,8 +652,8 @@ static void HmRetryPenMode(DEVICE_CONTEXT *D) {
 }
 
 /* The finger status is returned separately from the pen status. Firmware
- * with stylus disabled uses the short report. For an unverified format,
- * read the existing full frame so touch can still use either checksum. */
+ * with stylus disabled uses the short report. A full frame always uses
+ * the checksum over touch_info_size, including the stylus block. */
 static HM_STATUS HmReadEvent(DEVICE_CONTEXT *D,HM_FRAME *Frame,HM_PEN *Pen,HM_STATUS *PenStatus) {
   UCHAR Raw[EVENT_BYTES]; ULONG I,Sum=0,Length;
   HM_STATUS S;
