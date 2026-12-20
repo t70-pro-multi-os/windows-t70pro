@@ -959,10 +959,11 @@ NTSTATUS BtifD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
             ULONG ChipId = Owner->Mode.ChipId;
             ULONG HardwareVersion = Owner->Mode.HardwareVersion;
             ULONG FirmwareVersion = Owner->Mode.FirmwareVersion;
+            MTK_WMT_STATUS ChipSetup = Owner->Mode.ChipSetupStatus;
             WdfWaitLockRelease(Owner->Lock);
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-                       "MtkBtif: WMT chip 0x%08lx hardware 0x%08lx firmware 0x%08lx\n",
-                       ChipId, HardwareVersion, FirmwareVersion);
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, ChipSetup == MtkWmtOk ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
+                       "MtkBtif: WMT chip 0x%08lx hardware 0x%08lx firmware 0x%08lx setup %u\n",
+                       ChipId, HardwareVersion, FirmwareVersion, (unsigned)ChipSetup);
         }
         if (Status != STATUS_SUCCESS) {
             WdfWaitLockAcquire(Owner->Lock, NULL);
