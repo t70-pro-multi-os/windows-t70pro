@@ -34,6 +34,10 @@ typedef struct {
  * or interrupts. Clock changes use the board's isolated 26 MHz source.
  */
 bool MtkSdResetHost(const MTK_SD_HOST_IO *Io);
+/* msdc_reset_hw: stops DMA, resets the core and the FIFO and acknowledges
+ * the pending interrupts. Clock, bus width, timing and pad setup survive it.
+ * False when a bit did not clear in time or MSDC1 does not answer. */
+bool MtkSdResetHw(const MTK_SD_HOST_IO *Io);
 /* As MtkSdResetHost; *Step names the failed step (0 on success). */
 bool MtkSdResetHostStep(const MTK_SD_HOST_IO *Io, uint32_t *Step);
 bool MtkSdSetCardClockWithSource(const MTK_SD_HOST_IO *Io, uint32_t SourceHz, uint32_t RequestedHz, uint32_t *ActualHz);

@@ -27,7 +27,7 @@ typedef struct {
     unsigned Delayed;
     unsigned ClockSwitches;
     unsigned ReadyAt;
-    unsigned BusIdleAt;
+    unsigned StableAfter;
     bool Source;
     bool ClockFault;
     bool GateFault;
@@ -84,12 +84,15 @@ Gate(void *Context, bool Enabled)
 {
     HOST *Host = Context;
     ++Host->ClockSwitches;
+    /* msdc_set_mclk: the card clock is off and no interrupt is enabled
+     * while the source is switched. */
     CHECK((Host->Registers[Config / 4] & CardClock) == 0);
+    CHECK(Host->Registers[IntEnable / 4] == 0);
     if (Host->GateFault) {
         return false;
     }
     Host->Source = Enabled;
-    Host->ReadyAt = Host->Delayed + 3;
+    Host->ReadyAt = Host->Delayed + Host->StableAfter;
     Host->Registers[Config / 4] &= ~ClockStable;
     return true;
 }
@@ -107,12 +110,9 @@ static void
 Delay(void *Context, uint32_t Microseconds)
 {
     HOST *Host = Context;
-    CHECK(Microseconds == 1);
+    /* 1 us between clock-stable reads, 1 ms between reset reads. */
+    CHECK(Microseconds == 1 || Microseconds == 1000);
     ++Host->Delayed;
-    if (Host->BusIdleAt != 0 && Host->Delayed >= Host->BusIdleAt) {
-        Host->Registers[Status / 4] &= ~3U;
-        Host->BusIdleAt = 0;
-    }
     if (Host->Source && !Host->ClockFault && Host->Delayed >= Host->ReadyAt) {
         Host->Registers[Config / 4] |= ClockStable;
     }
@@ -127,7 +127,7 @@ Delay(void *Context, uint32_t Microseconds)
 int
 main(void)
 {
-    HOST Host = {0};
+    HOST Host = {.StableAfter = 3};
     const MTK_SD_DMA_IO Registers = {&Host, Read, Write, Fence};
     const MTK_SD_HOST_IO Io = {&Registers, &Host, Gate, SetPads, Delay};
     uint32_t Actual = UINT32_MAX;
@@ -168,12 +168,14 @@ main(void)
     CHECK(Host.Registers[CardConfig / 4] == 0x03890190);
     CHECK(!MtkSdSetBusWidth(&Io, 8));
 
+    /* msdc_set_buswidth does not wait for the bus and reads nothing back. */
     Host.Registers[Status / 4] |= 3U;
     Delayed = Host.Delayed;
-    Host.BusIdleAt = Delayed + 4;
-    CHECK(MtkSdSetBusWidth(&Io, 1) && Host.Delayed == Delayed + 4);
+    Writes = Host.Writes;
+    CHECK(MtkSdSetBusWidth(&Io, 1) && Host.Delayed == Delayed && Host.Writes == Writes + 1);
     CHECK(Host.Registers[CardConfig / 4] == 0x03880190);
     CHECK(MtkSdSetBusWidth(&Io, 4));
+    Host.Registers[Status / 4] = 0;
 
     CHECK(MtkSdSetCardClock(&Io, 400000, &Actual));
     CHECK(Actual == 382352 && (Host.Registers[Config / 4] & 0xfff00) == 0x1100);
@@ -189,12 +191,36 @@ main(void)
         CHECK(Actual == 13000000 ||
               (uint64_t)(Actual + 1) * (4U * ((Host.Registers[Config / 4] >> 8) & 0xfffU)) > 26000000U);
     }
+    /* msdc_set_mclk does not look at the bus or the DMA engine, masks the
+     * interrupts for the change and puts them back, and switches off the
+     * HS400 clock mode (bit 22). */
     Host.Registers[Status / 4] |= 3U;
+    Host.Registers[DmaConfig / 4] = 1;
+    Host.Registers[IntEnable / 4] = 0x1100;
+    Host.Registers[Config / 4] |= 1U << 22;
     Delayed = Host.Delayed;
-    Host.BusIdleAt = Delayed + 4;
+    Switches = Host.ClockSwitches;
     CHECK(MtkSdSetCardClock(&Io, 25000000, &Actual) && Actual == 13000000);
-    CHECK(Host.Delayed >= Delayed + 4);
+    CHECK(Host.Delayed == Delayed + 3 && Host.ClockSwitches == Switches + 2);
+    CHECK(Host.Registers[IntEnable / 4] == 0x1100 && (Host.Registers[Config / 4] & (1U << 22)) == 0);
     Host.Registers[Status / 4] = 0;
+    Host.Registers[DmaConfig / 4] = 0;
+    Host.Registers[IntEnable / 4] = 0;
+    /* The clock is stable when MSDC_CFG_CKSTB says so, within the 20 ms of
+     * msdc_ungate_clock: 20000 reads a microsecond apart. */
+    Host.StableAfter = 19999;
+    Delayed = Host.Delayed;
+    CHECK(MtkSdSetCardClock(&Io, 400000, &Actual) && Actual == 382352);
+    CHECK(Host.Delayed == Delayed + 19999);
+    Host.StableAfter = 20000;
+    Host.Registers[IntEnable / 4] = 0x100;
+    Delayed = Host.Delayed;
+    CHECK(!MtkSdSetCardClock(&Io, 25000000, &Actual) && Actual == 382352);
+    CHECK(Host.Delayed == Delayed + 20000 && Host.Source);
+    CHECK((Host.Registers[Config / 4] & CardClock) == 0 && Host.Registers[IntEnable / 4] == 0x100);
+    Host.Registers[IntEnable / 4] = 0;
+    Host.StableAfter = 3;
+    CHECK(MtkSdSetCardClock(&Io, 25000000, &Actual) && Actual == 13000000);
 
     /* msdc_timeout_cal: units of 2^20 card clocks, less one, for the mmc
      * core's 100 ms read and 3 s write limits. Nothing else in SDC_CFG moves. */
@@ -242,16 +268,8 @@ main(void)
     CHECK(MtkSdSetDataTimeout(&Io, 26000000, MTK_SD_READ_TIMEOUT_NS, 0));
     CHECK(Host.Registers[CardConfig / 4] == 0x02890190);
     Host.Registers[Config / 4] &= ~(3U << 20);
-    /* A register block that reads all ones is not written. */
+    /* A clock above any source, or no register access, writes nothing. */
     Writes = Host.Writes;
-    Rate = Host.Registers[Config / 4];
-    Host.Registers[Config / 4] = UINT32_MAX;
-    CHECK(!MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_READ_TIMEOUT_NS, 0));
-    Host.Registers[Config / 4] = Rate;
-    Rate = Host.Registers[CardConfig / 4];
-    Host.Registers[CardConfig / 4] = UINT32_MAX;
-    CHECK(!MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_READ_TIMEOUT_NS, 0));
-    Host.Registers[CardConfig / 4] = Rate;
     CHECK(!MtkSdSetDataTimeout(&Io, MTK_SD_MAX_SOURCE_HZ + 1U, MTK_SD_READ_TIMEOUT_NS, 0));
     CHECK(!MtkSdSetDataTimeout(NULL, 13000000, MTK_SD_READ_TIMEOUT_NS, 0));
     CHECK(Host.Writes == Writes && Host.Registers[CardConfig / 4] == 0x02890190);
@@ -261,53 +279,67 @@ main(void)
     CHECK(MtkSdSetCardClock(&Io, 0, &Actual) && Actual == 0 && Host.Source);
     CHECK((Host.Registers[Config / 4] & CardClock) == 0 && Host.ClockSwitches == Switches);
 
+    /* A rate no divider reaches, or one above the slot's limit, writes
+     * nothing. */
     Writes = Host.Writes;
     CHECK(!MtkSdSetCardClock(&Io, 1587, &Actual));
     CHECK(!MtkSdSetCardClock(&Io, MTK_SD_MAX_HZ + 1U, &Actual));
-    Host.Registers[Status / 4] = 2;
-    Delayed = Host.Delayed;
-    CHECK(!MtkSdSetCardClock(&Io, 400000, &Actual) && Host.Delayed == Delayed + 100);
-    Delayed = Host.Delayed;
-    CHECK(!MtkSdSetBusWidth(&Io, 1) && Host.Delayed == Delayed + 100);
-    Host.Registers[Status / 4] = 0;
-    Host.Registers[DmaConfig / 4] = 1;
-    CHECK(!MtkSdSetCardClock(&Io, 400000, &Actual));
     CHECK(Host.Writes == Writes && Actual == 0);
-    /* Reset stops an active DMA first, as msdc_reset_hw does. */
-    CHECK(Gate(&Host, true));
+
+    /* msdc_reset_hw: DMA stop, core reset, DMA stop, FIFO clear, interrupt
+     * acknowledge. Clock, bus width and the interrupt enables survive it. */
+    CHECK(MtkSdSetCardClock(&Io, 25000000, &Actual) && Actual == 13000000);
+    Host.Registers[DmaConfig / 4] = 1;
+    Host.Registers[Int / 4] = 0x9f00;
+    Host.Registers[IntEnable / 4] = 0x100;
+    Rate = Host.Registers[CardConfig / 4];
+    Delayed = Host.Delayed;
+    Writes = Host.Writes;
+    CHECK(MtkSdResetHw(&Io) && Host.Delayed == Delayed + 2 && Host.Writes == Writes + 5);
+    CHECK(Host.Registers[Int / 4] == 0 && Host.Registers[IntEnable / 4] == 0x100 &&
+          Host.Registers[CardConfig / 4] == Rate && Host.PadSetups == 3);
+    CHECK((Host.Registers[Config / 4] & (ClockStable | CardClock | 4U)) == (ClockStable | CardClock));
+    CHECK((Host.Registers[DmaControl / 4] & 2U) == 0 && (Host.Registers[Fifo / 4] >> 31) == 0);
+    Host.Registers[IntEnable / 4] = 0;
+    CHECK(!MtkSdResetHw(NULL));
+    CHECK(MtkSdSetCardClock(&Io, 0, &Actual) && Actual == 0);
+    /* The host reset runs the same sequence with a DMA still active. */
     CHECK(MtkSdResetHost(&Io) && Host.PadSetups == 4);
     Host.Registers[DmaConfig / 4] = 0;
-    CHECK(Gate(&Host, false));
 
+    /* A clock that never turns stable fails the change after 20 ms and
+     * leaves the card clock off; the source stays as msdc_set_mclk left it. */
     Host.ClockFault = true;
     Delayed = Host.Delayed;
     CHECK(!MtkSdSetCardClock(&Io, 400000, &Actual));
-    CHECK(Host.Delayed == Delayed + 100 && !Host.Source && Actual == 0);
+    CHECK(Host.Delayed == Delayed + 20000 && Host.Source && Actual == 0);
     CHECK((Host.Registers[Config / 4] & CardClock) == 0);
     Host.ClockFault = false;
     Host.GateFault = true;
+    Switches = Host.ClockSwitches;
     CHECK(!MtkSdSetCardClock(&Io, 400000, &Actual));
-    CHECK(!Host.Source && Actual == 0);
+    CHECK(Host.Source && Actual == 0 && Host.ClockSwitches == Switches + 1);
     Host.GateFault = false;
-    CHECK(Gate(&Host, true));
 
     {
         uint32_t Step;
         Delayed = Host.Delayed;
         Host.DmaFault = true;
+        /* A bit that does not clear is read 99 times, 1 ms apart. */
         CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 3);
-        CHECK(Host.Delayed == Delayed + 10000 && Host.PadSetups == 4);
+        CHECK(Host.Delayed == Delayed + 99 && Host.PadSetups == 4);
+        CHECK(!MtkSdResetHw(&Io) && Host.Delayed == Delayed + 198);
         Host.DmaFault = false;
         Host.Registers[DmaControl / 4] = 0;
         Delayed = Host.Delayed;
         Host.CoreFault = true;
         CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 4);
-        CHECK(Host.Delayed == Delayed + 10000 && Host.PadSetups == 4);
+        CHECK(Host.Delayed == Delayed + 99 && Host.PadSetups == 4);
         Host.CoreFault = false;
         Host.FifoFault = true;
         Delayed = Host.Delayed;
         CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 6);
-        CHECK(Host.Delayed == Delayed + 10001 && Host.PadSetups == 4);
+        CHECK(Host.Delayed == Delayed + 100 && Host.PadSetups == 4);
         Host.FifoFault = false;
         Host.PadFault = true;
         CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 10);

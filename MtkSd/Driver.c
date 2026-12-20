@@ -45,11 +45,18 @@
 #define SD_DMA_SEGMENT_BYTES 0xf000U
 #define SD_DMA_MAX_SEGMENTS ((SD_MAX_DATA_BYTES + SD_DMA_SEGMENT_BYTES - 1U) / SD_DMA_SEGMENT_BYTES)
 #define SD_COMMON_BYTES (SD_BUFFER_OFFSET + SD_MAX_DATA_BYTES)
-#define SD_COMMAND_TIMEOUT_100NS 8000000ULL
-/* Stock msdc_cmd_is_ready allows 20 ms. Poll from the timer DPC so the
- * SDPORT submission holds its request without stalling at DISPATCH_LEVEL. */
+/* CMD_TIMEOUT, 500 ms (mtk-mmc.h:413): what msdc_command_resp_polling gives
+ * a command it polls for its response (mtk-mmc.c:1731-1748, 1826). */
+#define SD_COMMAND_TIMEOUT_100NS 5000000ULL
+/* msdc_cmd_is_ready allows 20 ms (mtk-mmc.c:1694-1720). Poll from the timer
+ * DPC so the SDPORT submission holds its request without stalling at
+ * DISPATCH_LEVEL. */
 #define SD_COMMAND_READY_100NS 200000ULL
-#define SD_DATA_TIMEOUT_100NS 50000000ULL
+/* DAT_TIMEOUT, 5 s (mtk-mmc.h:414): the request timeout msdc_start_command
+ * arms for every command and msdc_start_data arms again for the data phase
+ * (mtk-mmc.c:1786, 1464). It is the only limit on a command Linux waits for
+ * by interrupt, which is an R1B command (mtk-mmc.c:1365-1393, 1801-1803). */
+#define SD_REQUEST_TIMEOUT_100NS 50000000ULL
 /* Erase: CMD32 and CMD33 (R1) give the first and last write block, CMD38
  * (R1b) erases them while the card holds DAT0 low. CMD38 argument 1 is a
  * discard, 2 a full user area logical erase. The busy bound follows Linux
@@ -64,7 +71,9 @@
 #define SD_ERASE_BLOCK_TIMEOUT_100NS 2500000ULL
 #define SD_ERASE_MIN_TIMEOUT_100NS 10000000ULL
 #define SD_ERASE_MAX_TIMEOUT_100NS 600000000ULL
-#define SD_DMA_STOP_TIMEOUT_100NS 100000ULL
+/* msdc_data_xfer_done gives MSDC_DMA_CTRL_STOP 20 ms to clear
+ * (mtk-mmc.c:2130-2131). */
+#define SD_DMA_STOP_TIMEOUT_100NS 200000ULL
 #define SD_DMA_QUIESCE_TIMEOUT_US 100000U
 #define SD_DMA_QUIESCE_POLL_US 100U
 /* Interrupt-driven phases: MSDC1 raises the status bits the command and DMA
@@ -75,11 +84,6 @@
 #define SD_WAKE_SOURCES (MTK_SD_COMMAND_IRQ_MASK | MTK_SD_DMA_IRQ_MASK | MSDC_AUTO_STOP_MASK)
 #define SD_POLL_100NS 10000LL
 #define SD_FALLBACK_100NS 100000LL
-/* msdc_reset_hw: MSDC_CFG_RST and MSDC_FIFOCS_CLR clear themselves within a
- * few bus clocks. Linux polls them without a bound; the slot gives up after
- * SD_RESET_POLLS uncached reads, so a wedged MSDC1 cannot hold the processor. */
-#define MSDC_CFG_RST (1U << 2)
-#define SD_RESET_POLLS 10000U
 #define SD_FIFO_COUNTS 0x00ff00ffU
 /*
  * Block request recovery, as mainline mmc_blk_mq_rw_recovery with
@@ -148,8 +152,8 @@ C_ASSERT((SD_DUMP_PIO_BYTES & 3U) == 0);
 /* Card-detect, bus-operation and command events, kept under Services\MtkSd
  * as REG_BINARY MtkSlot, so a started host without a card disk can be
  * explained from WinPE with reg query. Line is the Driver.c source line of
- * the event; Flags holds HostReady, Power.Settled, Faulted, HostClockOpen,
- * CardRemoved and Removing as bits 0 to 5. A completed command is noted
+ * the event; Flags holds HostReady (bit 0), Power.Settled (1), HostClockOpen
+ * (3), CardRemoved (4) and Removing (5). A completed command is noted
  * with its full 32-bit response (status = command index) or, on failure,
  * with its NTSTATUS. Successful block I/O, CMD12 and CMD13 only count in
  * Routine, so the ring and the write budget keep card setup and failures.
@@ -167,9 +171,9 @@ C_ASSERT((SD_DUMP_PIO_BYTES & 3U) == 0);
 /* Block request recovery: value 0x5352CCTS, status the error being
  * recovered. CC is the block command, T the times it was sent again so far,
  * S the step: 1 recovery started, 2 block command sent again, 3 recovery
- * ended without a good transfer, 4 MSDC1 did not come out of reset
- * (Faulted), 5 DMA STOP did not finish even after a reset (no command is
- * issued until the engine stops or SDPORT resets the host). */
+ * ended without a good transfer, 4 MSDC1 did not come out of reset, 5 DMA
+ * STOP did not finish even after a reset (no command is issued until the
+ * engine stops or SDPORT resets the host). */
 #define SD_NOTE_RECOVERY(Step, Index) (0x53520000U | ((ULONG)(Index) << 8) | (Step))
 /* Card detect that did not hold: value 0x534380NN, status SDCD's last read
  * (1, or 0xffffffff for no answer), NN the SDCD reads taken. NN 0: an
@@ -301,7 +305,6 @@ typedef struct {
     BOOLEAN CardPresent;
     BOOLEAN CardRemoved;
     BOOLEAN Busy;
-    BOOLEAN Faulted;
     BOOLEAN Removing;
     BOOLEAN Suspended;
     BOOLEAN ContextValid;
@@ -454,7 +457,7 @@ SdNoteAt(MTK_SD_SLOT *Slot, ULONG Line, ULONG Status, ULONG Value)
     Note->Line = (USHORT)Line;
     Note->Present = Slot->CardPresent;
     Note->Flags = (UCHAR)((Slot->HostReady ? 1U : 0U) | (Slot->Power.Settled ? 2U : 0U) |
-                          (Slot->Faulted ? 4U : 0U) | (Slot->HostClockOpen ? 8U : 0U) |
+                          (Slot->HostClockOpen ? 8U : 0U) |
                           (Slot->CardRemoved ? 16U : 0U) | (Slot->Removing ? 32U : 0U));
     Note->Status = Status;
     Note->Value = Value;
@@ -719,24 +722,16 @@ ResetController(MTK_SD_SLOT *Slot)
     }
     Config = ReadRegister(Slot, MSDC_CFG);
     Dma = ReadRegister(Slot, MSDC_DMA_CFG);
-    if (Config == MAXULONG) {
-        SdNote(Slot, 0x11, Config);
-        SdNote(Slot, 0x12, Dma);
-        return false;
-    }
     /* A DMA still active (MSDC_DMA_CFG_STS) is stopped by the reset below,
      * as msdc_reset_hw does; it is recorded, not refused. */
     if ((Dma & 1U) != 0) {
         SdNote(Slot, 0x12, Dma);
     }
+    /* The card clock is off while SCOP switches the source below, as
+     * msdc_set_mclk has it (mtk-mmc.c:1291-1305). */
     WriteRegister(Slot, MSDC_INTEN, 0);
     WriteRegister(Slot, MSDC_CFG, Config & ~MSDC_CARD_CLOCK);
     Fence(Slot);
-    Config = ReadRegister(Slot, MSDC_CFG);
-    if ((Config & MSDC_CARD_CLOCK) != 0) {
-        SdNote(Slot, 0x13, Config);
-        return false;
-    }
     if (Slot->CrashdumpMode) {
         /* The source the live driver selected keeps running (DumpSourceClock);
          * its rate is unknown here, so dividers assume the fastest parent. */
@@ -778,61 +773,28 @@ ResetController(MTK_SD_SLOT *Slot)
 }
 
 /*
- * msdc_reset_hw, under Lock or in dump mode, MMIO only: reset the MSDC1 core
- * and its FIFO and clear the interrupt status. Clocks, bus width, timing,
- * pads and the DMA descriptor address survive it. Callers stop a data path
- * through MtkSdUpdateDma first, so the DMA phase follows the engine. A
- * command in flight is abandoned. It fails only when MSDC1 does not answer,
- * which takes a host reset from SDPORT (ResetController).
+ * msdc_reset_hw (MtkSdResetHw), under Lock or in dump mode, MMIO only: stop
+ * DMA, reset the MSDC1 core and its FIFO and clear the interrupt status.
+ * Clocks, bus width, timing, pads and the DMA descriptor address survive it.
+ * A command in flight is abandoned. A caller that owns a transfer still
+ * steps it with MtkSdUpdateDma, so the DMA phase follows the engine. False
+ * when a reset bit did not clear in time.
  */
 static bool
 ResetHw(MTK_SD_SLOT *Slot)
 {
-    ULONG Value;
-    ULONG Polls;
-
     Slot->Command = (MTK_SD_COMMAND){0};
-    if (!Slot->HostClockOpen) {
-        return false;
-    }
-    Value = ReadRegister(Slot, MSDC_CFG);
-    if (Value == MAXULONG) {
-        return false;
-    }
-    WriteRegister(Slot, MSDC_CFG, Value | MSDC_CFG_RST);
-    for (Polls = 0; (ReadRegister(Slot, MSDC_CFG) & MSDC_CFG_RST) != 0; ++Polls) {
-        if (Polls >= SD_RESET_POLLS) {
-            return false;
-        }
-    }
-    Value = ReadRegister(Slot, MTK_SD_FIFO_STATUS);
-    if (Value == MAXULONG) {
-        return false;
-    }
-    WriteRegister(Slot, MTK_SD_FIFO_STATUS, Value | MTK_SD_FIFO_CLEAR);
-    for (Polls = 0; (ReadRegister(Slot, MTK_SD_FIFO_STATUS) & MTK_SD_FIFO_CLEAR) != 0; ++Polls) {
-        if (Polls >= SD_RESET_POLLS) {
-            return false;
-        }
-    }
-    Value = ReadRegister(Slot, MSDC_INT);
-    if (Value == MAXULONG) {
-        return false;
-    }
-    WriteRegister(Slot, MSDC_INT, Value);
-    return true;
+    return Slot->HostClockOpen && MtkSdResetHw(&Slot->Host);
 }
 
-/* After an error MSDC1 itself reported (command or data CRC or timeout, an
- * unreadable register): reset it as msdc_cmd_done and msdc_request_done do.
- * Only an MSDC1 that does not come out of reset stops the slot until SDPORT
- * resets the host or powers the card again (Faulted). */
+/* After an error MSDC1 itself reported (command or data CRC or timeout):
+ * reset it as msdc_cmd_done, msdc_data_xfer_done and msdc_request_done do
+ * (mtk-mmc.c:1633-1643, 2144-2146, 1574-1575). The error fails that request
+ * alone; the next one is issued as any other. */
 static void
 ResetAfterError(MTK_SD_SLOT *Slot)
 {
-    if (!ResetHw(Slot)) {
-        Slot->Faulted = TRUE;
-    }
+    (void)ResetHw(Slot);
 }
 
 /* A failure MSDC1 reported, as opposed to card status (R1), removal or a
@@ -1671,7 +1633,6 @@ ServiceRecovery(MTK_SD_SLOT *Slot, ULONGLONG Now)
                 return;
             }
             if (!ResetHw(Slot)) {
-                Slot->Faulted = TRUE;
                 EndRecovery(Slot, Slot->RecoveryStatus, 4);
                 return;
             }
@@ -1691,7 +1652,6 @@ ServiceRecovery(MTK_SD_SLOT *Slot, ULONGLONG Now)
                 }
                 Result = IssueRecoveryCommand(Slot, Slot->Recovery == SdRecoveryStop ? 12 : 13);
                 if (Result != MtkSdCommandPending && Result != MtkSdCommandBusBusy && !ResetHw(Slot)) {
-                    Slot->Faulted = TRUE;
                     EndRecovery(Slot, Slot->RecoveryStatus, 4);
                 }
                 return;
@@ -1703,7 +1663,6 @@ ServiceRecovery(MTK_SD_SLOT *Slot, ULONGLONG Now)
             }
             Response = Slot->Command.ResponseWords[0];
             if (Result != MtkSdCommandComplete && !ResetHw(Slot)) {
-                Slot->Faulted = TRUE;
                 EndRecovery(Slot, Slot->RecoveryStatus, 4);
                 return;
             }
@@ -1890,7 +1849,7 @@ ServiceSlot(MTK_SD_SLOT *Slot, NTSTATUS *Result)
                            MtkSdStartDma(&Slot->Dma) != MtkSdDmaPending) {
                     Status = STATUS_IO_DEVICE_ERROR;
                 } else {
-                    Slot->Deadline = Now + SD_DATA_TIMEOUT_100NS;
+                    Slot->Deadline = Now + SD_REQUEST_TIMEOUT_100NS;
                     Stop = MtkSdDmaKeepRunning;
                 }
             }
@@ -2048,7 +2007,7 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
     ULONG FifoStatus;
 
     RtlZeroMemory(Slot->Response, sizeof(Slot->Response));
-    if (Slot->Faulted || !Slot->HostReady || !Slot->HostClockOpen || !Slot->Power.Settled ||
+    if (!Slot->HostReady || !Slot->HostClockOpen || !Slot->Power.Settled ||
         Slot->CardClockHz == 0 || Slot->DataBytes != 0 ||
         Slot->Dma.Phase != MtkSdDmaIdle) {
         return STATUS_DEVICE_NOT_READY;
@@ -2056,11 +2015,12 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
     if (IsRestrictedCommand(Input)) {
         return STATUS_NOT_SUPPORTED;
     }
-    // msdc_start_command: data left in the FIFO is reset away first.
+    /* msdc_start_command resets the host when the FIFO still holds data or
+     * the DMA engine is still active (mtk-mmc.c:1790-1795). */
     FifoStatus = ReadRegister(Slot, MTK_SD_FIFO_STATUS);
-    if (FifoStatus != MAXULONG && (FifoStatus & SD_FIFO_COUNTS) != 0 && !ResetHw(Slot)) {
-        Slot->Faulted = TRUE;
-        return STATUS_DEVICE_NOT_READY;
+    if (((FifoStatus & SD_FIFO_COUNTS) != 0 || (ReadRegister(Slot, MSDC_DMA_CFG) & 1U) != 0) &&
+        !ResetHw(Slot)) {
+        return STATUS_IO_DEVICE_ERROR;
     }
     switch (Input->ResponseType) {
     case SdResponseTypeNone: Command.Response = MtkSdResponseNone; break;
@@ -2184,8 +2144,9 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
     /* CMD38 (R1b) stays in MtkSdCommandCardBusy, polling DAT0 (MSDC_PS bit 16)
      * every millisecond, as Linux polls msdc_card_busy after an R1b erase. */
     Slot->Deadline = SlotTime(Slot) +
-                     (Input->Index == SD_ERASE && IsEraseCommand(Input) ?
-                      EraseTimeout(Slot, Input->Argument) : SD_COMMAND_TIMEOUT_100NS);
+                     (Input->Index == SD_ERASE && IsEraseCommand(Input) ? EraseTimeout(Slot, Input->Argument) :
+                      Command.Response == MtkSdResponseBusy ? SD_REQUEST_TIMEOUT_100NS :
+                      SD_COMMAND_TIMEOUT_100NS);
     return STATUS_PENDING;
 }
 
@@ -2589,7 +2550,7 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
     NTSTATUS Status;
 
     if (On) {
-        if ((!Slot->HostReady || Slot->Faulted || Slot->CardRemoved) && !ResetController(Slot)) {
+        if ((!Slot->HostReady || Slot->CardRemoved) && !ResetController(Slot)) {
             return STATUS_DEVICE_NOT_READY;
         }
         Status = Slot->CrashdumpMode ? STATUS_SUCCESS : MtkSdPowerSet(&Slot->Power, TRUE);
@@ -2602,7 +2563,6 @@ SetCardPower(MTK_SD_SLOT *Slot, BOOLEAN On)
             !SetCardClock(Slot, Slot->PendingClockHz)) {
             return STATUS_IO_DEVICE_ERROR;
         }
-        Slot->Faulted = FALSE;
         return STATUS_SUCCESS;
     }
     Slot->RcaValid = FALSE;
@@ -2694,7 +2654,6 @@ SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
         } else {
             Slot->BusWidth = Width;
         }
-        Slot->Faulted = FALSE;
         Status = STATUS_SUCCESS;
         break;
     }
@@ -2766,7 +2725,6 @@ SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
 
 Exit:
     Irql = SlotLock(Slot);
-    Slot->Faulted |= Status == STATUS_IO_DEVICE_ERROR || Status == STATUS_IO_TIMEOUT;
     Slot->ResumeFailed |= (RecoverContext || (Slot->Suspended && ClockOff)) && Status != STATUS_SUCCESS;
     Slot->Busy = FALSE;
     SlotUnlock(Slot, Irql);
@@ -2827,14 +2785,13 @@ SlotSaveContext(PVOID PrivateExtension)
             CancelPoll(Slot);
             /* A draining DMA keeps its mapping until a bus reset or cleanup
                can observe STOP complete. The DPC only retires the request. */
-            if (Slot->HostClockOpen && ReadRegister(Slot, MSDC_CFG) != MAXULONG) {
+            if (Slot->HostClockOpen) {
                 MaskWake(Slot);
                 MtkSdUpdateDma(&Slot->Dma, 0, MtkSdDmaCancel);
             }
             KeInsertQueueDpc(&Slot->Dpc, NULL, NULL);
         } else if (Slot->HostReady && Slot->Power.Settled && !Slot->ResumeFailed) {
-            Slot->ContextValid = !Slot->Faulted &&
-                MtkSdSaveHostState(&Slot->Host, Slot->CardClockHz != 0, &Slot->SavedHost);
+            Slot->ContextValid = MtkSdSaveHostState(&Slot->Host, Slot->CardClockHz != 0, &Slot->SavedHost);
             Slot->ResumeFailed = !Slot->ContextValid;
             Step = Slot->ContextValid ? SdSavedHost : SdSaveRejected;
             Status = Slot->ContextValid ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
@@ -3015,16 +2972,11 @@ QuiesceFirmwareInterrupts(MTK_SD_SLOT *Slot)
         return;
     }
     Slot->HostClockOpen = TRUE;
+    /* "Disable and clear all interrupts" (mtk-mmc.c:2499-2502). */
     Enabled = ReadRegister(Slot, MSDC_INTEN);
-    if (Enabled == MAXULONG) {
-        SdNote(Slot, 0x1c, Enabled);
-        return;
-    }
     WriteRegister(Slot, MSDC_INTEN, 0);
     Pending = ReadRegister(Slot, MSDC_INT);
-    if (Pending != 0 && Pending != MAXULONG) {
-        WriteRegister(Slot, MSDC_INT, Pending);
-    }
+    WriteRegister(Slot, MSDC_INT, Pending);
     if (Enabled != 0 || Pending != 0) {
         SdNote(Slot, 0x1c, Enabled);
         SdNote(Slot, 0x1d, Pending);
@@ -3277,7 +3229,9 @@ DumpAbort(MTK_SD_SLOT *Slot)
     if (Slot->Dma.Phase == MtkSdDmaIdle) {
         ResetDataState(Slot);
     }
-    Slot->Faulted = TRUE;
+    /* msdc_request_timeout ends the command or the data as timed out, which
+     * resets the host (mtk-mmc.c:2253-2276, 1633-1643, 2144-2146). */
+    ResetAfterError(Slot);
 }
 
 /*
