@@ -43,6 +43,11 @@ registry writes are best effort and retain the existing flush rate limit.
   charger VBUS query in it. A PD partner waits 24-30 ms for an answer.
   While a PD sequence is in flight the record and its flush wait until
   it ends, or one second at most.
+* TcOwnerDefers: steps that answered PD as a sink without calling BAT0.
+  BAT0 holds its charger lock through a whole poll, so while a PD
+  sequence can be in flight, and in Ready until the port has been quiet
+  for 100 ms (one second at most), the owner query and the port report
+  wait. A Hard Reset or a power role swap does not wait.
 * TcPdHrAt, TcPdHrError, TcPdHrLog0-7: the Hard Reset that began the
   last run of them, sent or received (state << 24, received << 16,
   valid bit 15, Hard Reset count), LastError then, and the message log

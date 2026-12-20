@@ -324,6 +324,8 @@ typedef struct {
   ULONGLONG Token, PortEpoch;
   USB_TC_SUPPLY Supply;
   MTK_CHARGER_INPUT Last;
+  /* The last owner query and PD message (UsbNow), for UsbTcPdTalking. */
+  ULONGLONG QueriedAt,PdActiveAt;
   BOOLEAN Reported,UnboundOff;
 } USB_CHARGER;
 typedef struct {
@@ -449,6 +451,8 @@ struct USB_CONTROLLER {
   /* The longest USB-C step and charger query, in microseconds, since start,
    * and the values last written. */
   ULONG TcStepPeakUs,TcQueryPeakUs,TcDiagStepPeak,TcDiagQueryPeak;
+  /* Worker passes that stepped a PD sink without calling BAT0. */
+  ULONG TcOwnerDefers;
   /* MtkTypecAccessoryInterface.h: the published state and the one client.
    * AccLock guards all of it; AccIdle is set while no callback runs. */
   KSPIN_LOCK AccLock;
@@ -3261,6 +3265,7 @@ static void UsbTcDiag(USB_CONTROLLER *D) {
   D->TcDiagPowerUps=T->PowerUps;D->TcDiagProbes=T->Probes;D->TcDiagAt=Now;
   D->TcDiagStepPeak=D->TcStepPeakUs;D->TcDiagQueryPeak=D->TcQueryPeakUs;
   UsbDiag(L"TcStepPeakUs",D->TcStepPeakUs);UsbDiag(L"TcQueryPeakUs",D->TcQueryPeakUs);
+  UsbDiag(L"TcOwnerDefers",D->TcOwnerDefers);
   UsbDiag(L"TcState",State);UsbDiag(L"TcLast",T->LastError);UsbDiag(L"TcValue",T->LastValue);
   UsbDiag(L"TcAttach",T->Attaches);UsbDiag(L"TcDetach",T->Detaches);
   UsbDiag(L"TcFault",T->Faults);UsbDiag(L"TcProbes",T->Probes);UsbDiag(L"TcPins",T->Pins);
@@ -3963,6 +3968,44 @@ static ULONG UsbTcPortStep(USB_CONTROLLER *D) {
   }
   return UsbTcStep(Tc);
 }
+/* PD answers within tSenderResponse (24-30 ms). BAT0 holds its charger lock
+ * through a whole poll, and a query waited up to 101 ms on the tablet
+ * (TcQueryPeakUs): the source then sent Hard Reset after Hard Reset, each a
+ * VBUS cycle. So as a sink, while a PD message sequence can be in flight,
+ * the worker steps the port without calling BAT0 and queries and reports
+ * after the sequence: in Ready USB_TC_PD_QUIET_US after the last message,
+ * at the latest USB_TC_PD_DEFER_MAX_US after the last query. A Hard Reset
+ * and a power role swap move VBUS, so BAT0 stays in step with those. */
+#define USB_TC_PD_QUIET_US 100000ULL
+#define USB_TC_PD_DEFER_MAX_US 1000000ULL
+static BOOLEAN UsbTcPdSink(const USB_CONTROLLER *D) {
+  const USB_TC *Tc=&D->Tc;
+  return (BOOLEAN)(D->Charger.Token && D->Charger.Reported && Tc->PdOn && !Tc->Stopping &&
+                   Tc->State==UsbTcSinking && Tc->Husb.Sink && Tc->Pd.PowerRole==USB_PD_ROLE_SINK);
+}
+static BOOLEAN UsbTcPdTalking(const USB_CONTROLLER *D,ULONGLONG Now) {
+  const USB_PD *Pd=&D->Tc.Pd;
+  if(!UsbTcPdSink(D)) return FALSE;
+  switch(Pd->State) {
+  case UsbPdSnkStartup: case UsbPdSnkWaitCaps: case UsbPdSnkSelectCap: case UsbPdSnkTransition:
+  case UsbPdSoftReset: case UsbPdDiscoverId: case UsbPdDiscoverSvids: case UsbPdSendRoleSwap:
+  case UsbPdVconnSwap:
+    return TRUE;
+  case UsbPdSnkReady:
+    return (BOOLEAN)(Pd->TxPending || Pd->Reply!=UsbPdReplyNone ||
+                     (Now-D->Charger.PdActiveAt<USB_TC_PD_QUIET_US &&
+                      Now-D->Charger.QueriedAt<USB_TC_PD_DEFER_MAX_US));
+  default:
+    return FALSE;
+  }
+}
+/* A message in or out, or a Hard Reset, is PD activity. */
+static ULONG UsbTcPortStepNoted(USB_CONTROLLER *D) {
+  uint32_t History=D->Tc.Pd.HistoryCount;
+  ULONG Delay=UsbTcPortStep(D);
+  if(D->Tc.Pd.HistoryCount!=History) D->Charger.PdActiveAt=UsbNow(NULL);
+  return Delay;
+}
 static ULONG UsbChargerStep(USB_CONTROLLER *D) {
   USB_CHARGER *C=&D->Charger;
   MTK_CHARGER_VBUS_RESULT R={0};
@@ -3970,8 +4013,25 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
   NTSTATUS S;
   (void)UsbChargerConnect(D);
   UsbChargerLock(C);
+  if(UsbTcPdTalking(D,UsbNow(NULL))) {
+    USB_PD_STATE Previous=D->Tc.Pd.State;
+    BOOLEAN WasSink=(BOOLEAN)D->Tc.Husb.Sink;
+    ULONG Inputs=D->Tc.SinkInputs;
+    D->TcOwnerDefers++;
+    Delay=UsbTcPortStepNoted(D);
+    // A step into a Hard Reset, a power role swap or a detach reports now;
+    // otherwise the first full step after the sequence does.
+    if((WasSink!=D->Tc.Husb.Sink || Inputs!=D->Tc.SinkInputs || Previous!=D->Tc.Pd.State) &&
+       !UsbTcPdTalking(D,UsbNow(NULL)) && !UsbChargerReport(D)) {
+      D->Tc.Stopping=1;
+      Delay=0;
+    }
+    UsbChargerUnlock(C);
+    return Delay;
+  }
   if(C->Token) {
     ULONGLONG Asked=UsbNow(NULL);
+    C->QueriedAt=Asked;
     R.Size=sizeof(R);
     S=C->Api.QueryVbusSource(C->Api.Header.Context,C->Token,&R);
     Asked=UsbNow(NULL)-Asked;
@@ -3995,11 +4055,14 @@ static ULONG UsbChargerStep(USB_CONTROLLER *D) {
         USB_PD_STATE Previous=D->Tc.Pd.State;
         BOOLEAN WasSink=(BOOLEAN)D->Tc.Husb.Sink;
         ULONG Inputs=D->Tc.SinkInputs;
-        Delay=UsbTcPortStep(D);
-        if((C->Supply.Sample.State!=R.State || WasSink!=D->Tc.Husb.Sink ||
-            Inputs!=D->Tc.SinkInputs || Previous!=D->Tc.Pd.State) && !UsbChargerReport(D)) {
-          D->Tc.Stopping=1;
-          Delay=0;
+        Delay=UsbTcPortStepNoted(D);
+        if(C->Supply.Sample.State!=R.State || WasSink!=D->Tc.Husb.Sink ||
+           Inputs!=D->Tc.SinkInputs || Previous!=D->Tc.Pd.State) {
+          // A message sequence this step began goes first; the report follows it.
+          if(!UsbTcPdTalking(D,UsbNow(NULL)) && !UsbChargerReport(D)) {
+            D->Tc.Stopping=1;
+            Delay=0;
+          }
         }
 #ifdef USB_CONNECTOR_CODE
         UsbConnectorRoleUpdate(D,TRUE);

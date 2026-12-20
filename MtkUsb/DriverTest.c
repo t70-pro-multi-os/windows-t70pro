@@ -6490,6 +6490,13 @@ static VOID UsbTestTcRun(USB_CONTROLLER *D,ULONG Ms) {
   while((LONG)(End-UsbTestBoard.NowMs)>0 && Ticks++<20000) UsbTestTcTick(D);
   CHECK(Ticks<20000);
 }
+/* A PD sink asks BAT0 again once the port is quiet (UsbTcPdTalking). */
+static VOID UsbTestTcQuiet(USB_CONTROLLER *D) {
+  ULONG End=UsbTestBoard.NowMs+(ULONG)(USB_TC_PD_DEFER_MAX_US/1000U);
+  while(UsbTcPdTalking(D,UsbNow(NULL)) && (LONG)(End-UsbTestBoard.NowMs)>0) UsbTestTcTick(D);
+  CHECK(!UsbTcPdTalking(D,UsbNow(NULL)));
+  UsbTestTcTick(D);
+}
 static VOID UsbTestBoardPdReceive(UCHAR Id,UCHAR Type,UCHAR Count,const ULONG *Objects) {
   USHORT Header=(USHORT)((Count<<12)|(Id<<9)|0x1a0U|Type);
   CHECK(!(UsbTestBoard.Tcpc[0x10]&0x04) && Count<=7);
@@ -6763,7 +6770,11 @@ static VOID UsbTestConnectorDataSwap(USB_CONTROLLER *D,MTK_BATTERY_CHARGER *B) {
         !UsbTestUcm.SwapFailures && !D->ConnectorSwap.Attachment);
   CHECK(UsbTestRolePublished.Role==MtkTypecRoleUnavailable && D->Tc.Pd.PowerRole==USB_PD_ROLE_SINK);
   UsbTestBoard.Sc[2]&=~0x02;
+  // As the new DFP the port discovers the partner first. BAT0 is asked again
+  // once the port has been quiet, within USB_TC_PD_DEFER_MAX_US.
   UsbTestTcTick(D);
+  CHECK(UsbTestRolePublished.Role==MtkTypecRoleUnavailable);
+  UsbTestTcQuiet(D);
   CHECK(UsbTestRolePort.GetState(D,&Port)==STATUS_SUCCESS && Port.Role==MtkTypecRoleHost &&
         Port.HostPowerSample==MTK_USB_HOST_EXTERNAL_CC1 && Port.Attachment==D->Tc.Token);
   CHECK(B->Input.Kind==MtkChargerInputPdFixed && B->Input.VoltageMv==9000 &&
@@ -6778,7 +6789,10 @@ static VOID UsbTestConnectorDataSwap(USB_CONTROLLER *D,MTK_BATTERY_CHARGER *B) {
   UsbTestBoard.Tcpc[0x32]&=(UCHAR)~0x20U; // the dock is UFP
   UsbTestTcTick(D);
   CHECK(UsbTestUcm.Directions==Directions+2 && UsbTestUcm.SwapFailures==1 &&
-        UsbTestUcm.DataRole==UcmDataRoleDfp && UsbTestRolePublished.Role==MtkTypecRoleHost);
+        UsbTestUcm.DataRole==UcmDataRoleDfp);
+  // The role publication asks BAT0, so it waits for a quiet port.
+  UsbTestTcQuiet(D);
+  CHECK(UsbTestRolePublished.Role==MtkTypecRoleHost);
   CHECK(UsbConnectorSetDataRole(TEST_UCM_CONNECTOR,UcmDataRoleUfp)==STATUS_SUCCESS);
   UsbTestTcTick(D);
   CHECK((UsbTestBoard.PdTx[1]&0x1f)==9);
@@ -6786,7 +6800,9 @@ static VOID UsbTestConnectorDataSwap(USB_CONTROLLER *D,MTK_BATTERY_CHARGER *B) {
   UsbTestBoard.Tcpc[0x32]&=(UCHAR)~0x20U;
   UsbTestTcTick(D);
   CHECK(UsbTestUcm.Directions==Directions+3 && UsbTestUcm.SwapFailures==1 &&
-        UsbTestUcm.DataRole==UcmDataRoleUfp && UsbTestRolePublished.Role==MtkTypecRoleFunction);
+        UsbTestUcm.DataRole==UcmDataRoleUfp);
+  UsbTestTcQuiet(D);
+  CHECK(UsbTestRolePublished.Role==MtkTypecRoleFunction);
   CHECK(B->Input.Kind==MtkChargerInputPdFixed && B->Input.VoltageMv==9000 &&
         B->Input.CurrentMa==2000 && UsbTestBoard.BoostPinWrites==Boosts);
 
@@ -6893,6 +6909,10 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   UsbTestBoard.PdAck=TRUE;
   UsbTestTcRun(D,45);
   CHECK(D->Tc.Pd.State==UsbPdSnkWaitCaps);
+  // From the capabilities to PS_RDY the worker answers alone. BAT0 holds
+  // its lock through a poll, longer than tSenderResponse: no query, no report.
+  B->Fast=0;
+  ULONG Defers=D->TcOwnerDefers;
   const ULONG SourceCaps[]={0x0001912cU,0x0802d0c8U};
   UsbTestBoardPdReceive(0,1,2,SourceCaps);
   UsbTestTcRun(D,10);
@@ -6904,7 +6924,12 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   UsbTestBoard.Sc[0x11]=0xc0; // 9 V in the charger VBUS ADC.
   UsbTestBoardPdReceive(2,6,0,NULL);
   UsbTestTcRun(D,10);
-  CHECK(D->Tc.Pd.Contract.Valid && B->Input.Kind==MtkChargerInputPdFixed);
+  CHECK(D->Tc.Pd.Contract.Valid && D->Tc.Pd.State==UsbPdSnkReady);
+  CHECK(!B->Fast && B->Input.Kind==MtkChargerInputTypec && D->TcOwnerDefers>Defers);
+  // The partner may go on (Get_Source_Cap, then the extended one): BAT0
+  // hears of the contract once the port has been quiet.
+  UsbTestTcQuiet(D);
+  CHECK(B->Fast && D->Tc.Pd.Contract.Valid && B->Input.Kind==MtkChargerInputPdFixed);
   CHECK(B->Input.VoltageMv==9000 && B->Input.CurrentMa==2000);
   CHECK(UsbTestGpioMode==GpioAbsent && D->Tc.EarlySink);
   CHECK(UsbTestBoard.BoostPinWrites==EarlyBoostWrites && !UsbTestBoard.Pin86);
@@ -7695,6 +7720,8 @@ static VOID UsbTestConnectorPowerSwap(VOID) {
   UsbTestWaitPd(D,UsbPdSnkTransition,100);
   UsbTestDockReceive(2,6,0,NULL,TRUE);
   UsbTestWaitPd(D,UsbPdSnkReady,100);
+  // BAT0 hears of the new contract once the port has been quiet.
+  UsbTestTcQuiet(D);
   CHECK(B->Input.Kind==MtkChargerInputPdFixed && B->Input.VoltageMv==5000);
   CHECK(UsbTestRolePort.GetState(D,&Port)==STATUS_SUCCESS && Port.Role==MtkTypecRoleHost &&
         Port.HostPowerSample==MTK_USB_HOST_EXTERNAL_CC1);
