@@ -49,6 +49,26 @@ static MG_STATUS Fault(MG_CORE *C,MG_STATUS S) {
   if (S!=MgOk && C->Active) { C->Active=0; MaskOwned(C); }
   return S;
 }
+/* Isolate only known owned EINT lines, and continue servicing other lines
+ * only after the affected mask bits are read back as set. */
+static MG_STATUS MaskLinesVerified(MG_CORE *C,unsigned Bank,uint32_t Bits) {
+  uint32_t Mask; MG_STATUS S;
+  if (Bank>=MG_EINT_BANKS || !Bits || (Bits&~C->Owned[Bank])) return MgInvalid;
+  S=BankWrite(C,MASK_SET,Bank,Bits);
+  if (S==MgOk) S=Read(C,EINT,MASK+Bank*4U,&Mask);
+  return S!=MgOk?S:(Mask&Bits)==Bits?MgOk:MgIoError;
+}
+static MG_STATUS UnmaskLineVerified(MG_CORE *C,unsigned Bank,uint32_t Bit) {
+  uint32_t Mask; MG_STATUS S=BankWrite(C,MASK_CLR,Bank,Bit);
+  if (S==MgOk) S=Read(C,EINT,MASK+Bank*4U,&Mask);
+  return S!=MgOk?S:(Mask&Bit)?MgIoError:MgOk;
+}
+static MG_STATUS FaultLines(MG_CORE *C,unsigned Bank,uint32_t Bits,MG_STATUS Failure) {
+  if (Failure==MgOk) return MgOk;
+  if (MaskLinesVerified(C,Bank,Bits)!=MgOk) return Fault(C,Failure);
+  C->FaultedIrq[Bank]|=Bits;
+  return Failure;
+}
 /* Started, then faulted: still allowed to quiet owned lines at DIRQL. */
 static int Faulted(const MG_CORE *C) { return Valid(C) && !C->Active && !C->Suspended; }
 /* Stock clears a soft trigger through SOFT_CLR; ACK does not clear it. */
@@ -142,13 +162,21 @@ static MG_STATUS PmicReadState(MG_CORE *C,uint8_t *Sensitivity,uint8_t *Polarity
   *Masked=(uint8_t)!!(M&MG_PMIC_EINT_BIT);
   return MgOk;
 }
-static MG_STATUS PmicVerifyTrigger(MG_CORE *C) {
-  uint8_t Sensitivity,Polarity,Masked; MG_STATUS S;
-  if (!C->PmicInterrupt.Saved) return MgInvalid;
+/* An unexpected trigger is local to the PMIC line only after its EINT
+ * mask has been written and read back. Other MMIO failures retain the
+ * existing controller-wide fail-closed path. */
+static MG_STATUS PmicVerifyTrigger(MG_CORE *C,int *Isolated) {
+  MG_VIRTUAL_IRQ *P=&C->PmicInterrupt; uint8_t Sensitivity,Polarity,Masked; MG_STATUS S;
+  if (!Isolated) return MgInvalid;
+  *Isolated=0;
+  if (!P->Saved) return MgInvalid;
   S=PmicReadState(C,&Sensitivity,&Polarity,&Masked);
   if (S!=MgOk) { (void)PmicSetMasked(C,1); return S; }
-  if (Sensitivity!=1 || Polarity!=1) {
-    (void)PmicSetMasked(C,1);
+  if (P->TriggerFault || Sensitivity!=1 || Polarity!=1) {
+    S=PmicSetMasked(C,1);
+    if (S!=MgOk) return S;
+    P->TriggerFault=1;
+    *Isolated=1;
     return MgNotReady;
   }
   return MgOk;
@@ -158,7 +186,7 @@ static void PmicClearState(MG_CORE *C) {
   C->PmicInterrupt.Sensitivity=C->PmicInterrupt.Polarity=C->PmicInterrupt.Masked=0;
   C->PmicInterrupt.ContextValid=C->PmicInterrupt.ContextSensitivity=0;
   C->PmicInterrupt.ContextPolarity=C->PmicInterrupt.ContextUnmasked=0;
-  C->PmicInterrupt.FrameworkMasked=C->PmicInterrupt.Quarantined=0;
+  C->PmicInterrupt.FrameworkMasked=C->PmicInterrupt.Quarantined=C->PmicInterrupt.TriggerFault=0;
 }
 static MG_STATUS PmicRestore(MG_CORE *C) {
   MG_VIRTUAL_IRQ *P=&C->PmicInterrupt; MG_STATUS S;
@@ -182,7 +210,7 @@ static MG_STATUS PmicEnable(MG_CORE *C,MG_PULL Pull) {
    * Stop restores it masked, including if it was unexpectedly live. */
   P->Sensitivity=Sensitivity; P->Polarity=Polarity; P->Masked=1;
   P->ContextValid=P->ContextSensitivity=P->ContextPolarity=P->ContextUnmasked=0;
-  P->FrameworkMasked=P->Quarantined=0;
+  P->FrameworkMasked=P->Quarantined=P->TriggerFault=0;
   P->Saved=1;
   S=PmicSetMasked(C,1);
   /* Drop a firmware soft trigger: ACK does not clear it and it would refire. */
@@ -198,13 +226,18 @@ static MG_STATUS PmicDisable(MG_CORE *C) {
   if (!Valid(C)) return MgInvalid;
   return Fault(C,PmicRestore(C));
 }
-static MG_STATUS PmicSnapshot(MG_CORE *C) {
+static MG_STATUS PmicSnapshot(MG_CORE *C,int *Isolated) {
   MG_VIRTUAL_IRQ *P=&C->PmicInterrupt; uint8_t Sensitivity,Polarity,Masked; MG_STATUS S;
+  if (!Isolated) return MgInvalid;
+  *Isolated=0;
   if (!P->Saved) { P->ContextValid=0; return MgOk; }
   S=PmicReadState(C,&Sensitivity,&Polarity,&Masked);
   if (S!=MgOk) { (void)PmicSetMasked(C,1); return S; }
-  if (Sensitivity!=1 || Polarity!=1) {
-    (void)PmicSetMasked(C,1);
+  if (P->TriggerFault || Sensitivity!=1 || Polarity!=1) {
+    S=PmicSetMasked(C,1);
+    if (S!=MgOk) return S;
+    P->TriggerFault=1;
+    *Isolated=1;
     return MgNotReady;
   }
   P->ContextSensitivity=Sensitivity; P->ContextPolarity=Polarity;
@@ -226,7 +259,7 @@ static MG_STATUS PmicRestoreContextMask(MG_CORE *C) {
   MG_VIRTUAL_IRQ *P=&C->PmicInterrupt;
   if (!P->Saved) return MgOk;
   if (!P->ContextValid) return MgInvalid;
-  return PmicSetMasked(C,!P->ContextUnmasked);
+  return PmicSetMasked(C,P->TriggerFault || !P->ContextUnmasked);
 }
 static MG_STATUS Mode(MG_CORE *C,unsigned Pin,unsigned Value) {
   /* The bit above each 3-bit mode field enables its atomic masked write. */
@@ -573,7 +606,7 @@ MG_STATUS MgInitialize(MG_CORE *C,const MG_IO *Io) {
   C->Io=*Io; C->Active=0; C->Suspended=0; C->SharedCount=0;
   C->SleepMaskState=SleepMaskAbsent;
   for (I=0;I<MG_EINT_BANKS;I++) C->SleepMask[I]=0;
-  for (I=0;I<MG_BANKS;I++) C->Owned[I]=0;
+  for (I=0;I<MG_BANKS;I++) C->Owned[I]=C->FaultedIrq[I]=0;
   for (I=0;I<MG_PINS;I++) {
     C->Pin[I].Mode=C->Pin[I].Direction=C->Pin[I].Output=C->Pin[I].Kind=0;
     C->Pin[I].Saved=C->Pin[I].IrqSaved=C->Pin[I].Sensitivity=C->Pin[I].Polarity=0;
@@ -814,7 +847,7 @@ MG_STATUS MgDisconnect(MG_CORE *C,unsigned Pin,int Preserve) {
     S=BankWrite(C,MASK_SET,B,Bit);
     T=BankWrite(C,ACK,B,Bit); if (S==MgOk) S=T;
     if (S!=MgOk) return Fault(C,S);
-    C->Owned[B]&=~Bit;
+    C->Owned[B]&=~Bit; C->FaultedIrq[B]&=~Bit;
   }
   if (Preserve) {
     S=SharedRelease(C,Pin,1);
@@ -880,7 +913,7 @@ MG_STATUS MgDisableInterrupt(MG_CORE *C,unsigned Pin) {
   if (S==MgOk && P->IrqSaved) S=BankWrite(C,P->Sensitivity?SENS_SET:SENS_CLR,B,Bit);
   if (S==MgOk) S=DebounceRestore(C,Pin);
   if (S!=MgOk) return Fault(C,S);
-  C->Owned[B]&=~Bit; P->Kind=1; P->IoAlias=0; P->IrqSaved=0;
+  C->Owned[B]&=~Bit; C->FaultedIrq[B]&=~Bit; P->Kind=1; P->IoAlias=0; P->IrqSaved=0;
   return MgOk;
 }
 MG_STATUS MgConfigureInterrupt(MG_CORE *C,unsigned Pin,int Level,int High) {
@@ -890,21 +923,21 @@ MG_STATUS MgConfigureInterrupt(MG_CORE *C,unsigned Pin,int Level,int High) {
     if ((Level!=0 && Level!=1) || (High!=0 && High!=1)) return MgInvalid;
     if (!C->PmicInterrupt.Saved) return MgInvalid;
     if (!Level || !High) return MgUnsupported;
-    return Fault(C,PmicVerifyTrigger(C));
+    { int Isolated; S=PmicVerifyTrigger(C,&Isolated); return Isolated?S:Fault(C,S); }
   }
   if (Pin>=MG_IRQ_PINS || (Level!=0 && Level!=1) || (High!=0 && High!=1)) return MgInvalid;
   B=Pin/32U; Bit=1U<<(Pin%32U);
   if (C->Pin[Pin].Kind!=3 || !(C->Owned[B]&Bit)) return MgInvalid;
-  S=Read(C,EINT,MASK+B*4,&M); if (S!=MgOk) return Fault(C,S);
-  S=BankWrite(C,MASK_SET,B,Bit);
+  if (C->FaultedIrq[B]&Bit) return MgNotReady;
+  S=Read(C,EINT,MASK+B*4,&M); if (S!=MgOk) return FaultLines(C,B,Bit,S);
+  S=MaskLinesVerified(C,B,Bit);
   /* As stock: drop any soft trigger before the line can be unmasked. */
   if (S==MgOk) S=SoftClear(C,B,Bit);
   if (S==MgOk) S=BankWrite(C,High?POL_SET:POL_CLR,B,Bit);
   if (S==MgOk) S=BankWrite(C,Level?SENS_SET:SENS_CLR,B,Bit);
   if (S==MgOk) S=BankWrite(C,ACK,B,Bit);
-  if (S==MgOk && !(M&Bit)) S=BankWrite(C,MASK_CLR,B,Bit);
-  if (S!=MgOk) (void)BankWrite(C,MASK_SET,B,Bit);
-  return Fault(C,S);
+  if (S==MgOk && !(M&Bit)) S=UnmaskLineVerified(C,B,Bit);
+  return FaultLines(C,B,Bit,S);
 }
 MG_STATUS MgEnable(MG_CORE *C,unsigned Pin,int Level,int High) {
   return MgEnableEx(C,Pin,Level,High,MgPullDefault);
@@ -926,12 +959,20 @@ MG_STATUS MgEnableEx(MG_CORE *C,unsigned Pin,int Level,int High,MG_PULL Pull) {
   C->Pin[Pin].Sensitivity=(uint8_t)!!(Sensitivity&Bit);
   C->Pin[Pin].Polarity=(uint8_t)!!(Polarity&Bit); C->Pin[Pin].IrqSaved=1;
   C->Owned[B]|=Bit;
-  S=BankWrite(C,MASK_SET,B,Bit);
+  S=MaskLinesVerified(C,B,Bit);
   if (S==MgOk) S=DebounceOff(C,Pin);
   if (S==MgOk) S=MgConfigureInterrupt(C,Pin,Level,High);
-  if (S==MgOk) S=BankWrite(C,MASK_CLR,B,Bit);
-  if (S!=MgOk) (void)BankWrite(C,MASK_SET,B,Bit);
-  return Fault(C,S);
+  if (S==MgOk) S=UnmaskLineVerified(C,B,Bit);
+  if (S!=MgOk) {
+    MG_STATUS Failure=S;
+    if (C->Active && !(C->FaultedIrq[B]&Bit)) (void)FaultLines(C,B,Bit,S);
+    if (C->Active && (C->FaultedIrq[B]&Bit)) {
+      MG_STATUS Cleanup=MgDisableInterrupt(C,Pin);
+      return Cleanup==MgOk?Failure:Cleanup;
+    }
+    return Failure;
+  }
+  return MgOk;
 }
 /* After a fault the bank ISR may still mask or ACK an owned line, so a line
  * that was live when the core faulted cannot leave GSIV 276 asserted. */
@@ -947,54 +988,57 @@ static MG_STATUS FaultedBankWrite(MG_CORE *C,unsigned Register,unsigned Bank,uin
   return Bits?BankWrite(C,Register,Bank,Bits):MgOk;
 }
 MG_STATUS MgMask(MG_CORE *C,unsigned Bank,uint32_t Bits) {
-  MG_STATUS S;
+  MG_STATUS S; int Isolated;
   if (!Ready(C)) return FaultedBankWrite(C,MASK_SET,Bank,Bits);
   if (Bank==MG_PMIC_IRQ_BANK) {
     if (Bits&~(1U<<MG_PMIC_IRQ_NUMBER)) return MgInvalid;
     if (!Bits) return MgOk;
     if (!C->PmicInterrupt.Saved) return MgInvalid;
-    S=PmicVerifyTrigger(C); if (S!=MgOk) return Fault(C,S);
+    S=PmicVerifyTrigger(C,&Isolated);
+    if (Isolated) { C->PmicInterrupt.FrameworkMasked=1; return MgOk; }
+    if (S!=MgOk) return Fault(C,S);
     C->PmicInterrupt.FrameworkMasked=1;
     return Fault(C,PmicSetMasked(C,1));
   }
   if (Bank>=MG_BANKS || (Bits&~C->Owned[Bank])) return MgInvalid;
-  return Bits?Fault(C,BankWrite(C,MASK_SET,Bank,Bits)):MgOk;
+  return Bits?FaultLines(C,Bank,Bits,MaskLinesVerified(C,Bank,Bits)):MgOk;
 }
 MG_STATUS MgAck(MG_CORE *C,unsigned Bank,uint32_t Bits) {
-  MG_STATUS S;
+  MG_STATUS S; int Isolated;
   if (!Ready(C)) return FaultedBankWrite(C,ACK,Bank,Bits);
   if (Bank==MG_PMIC_IRQ_BANK) {
     if (Bits&~(1U<<MG_PMIC_IRQ_NUMBER)) return MgInvalid;
     if (!Bits) return MgOk;
     if (!C->PmicInterrupt.Saved) return MgInvalid;
-    S=PmicVerifyTrigger(C); if (S!=MgOk) return Fault(C,S);
+    S=PmicVerifyTrigger(C,&Isolated); if (S!=MgOk && !Isolated) return Fault(C,S);
     return Fault(C,PmicAcknowledge(C));
   }
   if (Bank>=MG_BANKS || (Bits&~C->Owned[Bank])) return MgInvalid;
-  return Bits?Fault(C,BankWrite(C,ACK,Bank,Bits)):MgOk;
+  return Bits?FaultLines(C,Bank,Bits,BankWrite(C,ACK,Bank,Bits)):MgOk;
 }
 MG_STATUS MgUnmask(MG_CORE *C,unsigned Pin) {
   unsigned B; uint32_t Bit;
   if (!Ready(C)) return MgNotReady;
   if (Pin==MG_PMIC_IRQ_PIN) {
-    MG_STATUS S;
+    MG_STATUS S; int Isolated;
     if (!C->PmicInterrupt.Saved) return MgInvalid;
-    S=PmicVerifyTrigger(C); if (S!=MgOk) return Fault(C,S);
+    S=PmicVerifyTrigger(C,&Isolated); if (Isolated) return S; if (S!=MgOk) return Fault(C,S);
     C->PmicInterrupt.FrameworkMasked=0;
     return Fault(C,PmicSetMasked(C,C->PmicInterrupt.Quarantined));
   }
   if (Pin>=MG_IRQ_PINS) return MgInvalid;
   B=Pin/32U; Bit=1U<<(Pin%32U);
   if (!(C->Owned[B]&Bit) || C->Pin[Pin].Kind!=3) return MgInvalid;
-  return Fault(C,BankWrite(C,MASK_CLR,B,Bit));
+  if (C->FaultedIrq[B]&Bit) return MgNotReady;
+  return FaultLines(C,B,Bit,UnmaskLineVerified(C,B,Bit));
 }
 MG_STATUS MgPmicQuarantine(MG_CORE *C,int Hold) {
-  MG_STATUS S;
+  MG_STATUS S; int Isolated;
   uint32_t Raw;
   if (!Ready(C)) return MgNotReady;
   if ((Hold!=0 && Hold!=1) || !C->PmicInterrupt.Saved) return MgInvalid;
-  if (Hold==C->PmicInterrupt.Quarantined) return MgOk;
-  S=PmicVerifyTrigger(C); if (S!=MgOk) return Fault(C,S);
+  if (Hold==C->PmicInterrupt.Quarantined && !C->PmicInterrupt.TriggerFault) return MgOk;
+  S=PmicVerifyTrigger(C,&Isolated); if (Isolated) return S; if (S!=MgOk) return Fault(C,S);
   if (!Hold) {
     S=Read(C,EINT,RAW_STAT+MG_PMIC_EINT_BANK*4U,&Raw);
     if (S!=MgOk) return Fault(C,S);
@@ -1022,7 +1066,7 @@ static MG_STATUS QueryFaulted(MG_CORE *C,unsigned Bank,uint32_t Enabled,uint32_t
   *Unmasked=0; return MgOk;
 }
 MG_STATUS MgQuery(MG_CORE *C,unsigned Bank,uint32_t Enabled,uint32_t *Active,uint32_t *Unmasked) {
-  uint32_t M,S; MG_STATUS R;
+  uint32_t M,S; MG_STATUS R; int Isolated;
   if (!Ready(C) && !Faulted(C)) return MgNotReady;
   if (Bank>=MG_BANKS || !Active || !Unmasked || (Enabled&~MgValidMask(Bank))) return MgInvalid;
   if (!Ready(C)) return QueryFaulted(C,Bank,Enabled,Active,Unmasked);
@@ -1031,7 +1075,9 @@ MG_STATUS MgQuery(MG_CORE *C,unsigned Bank,uint32_t Enabled,uint32_t *Active,uin
     if (!C->PmicInterrupt.Saved) {
       *Active=0; *Unmasked=0; return MgOk;
     }
-    R=PmicVerifyTrigger(C); if (R!=MgOk) return Fault(C,R);
+    R=PmicVerifyTrigger(C,&Isolated);
+    if (Isolated) { *Active=0; *Unmasked=0; return MgOk; }
+    if (R!=MgOk) return Fault(C,R);
     R=Read(C,EINT,MASK+MG_PMIC_EINT_BANK*4U,&M); if (R!=MgOk) return Fault(C,R);
     R=Read(C,EINT,MG_PMIC_EINT_BANK*4U,&S); if (R!=MgOk) return Fault(C,R);
     *Unmasked=(M&MG_PMIC_EINT_BIT)?0:LogicalBit;
@@ -1040,6 +1086,10 @@ MG_STATUS MgQuery(MG_CORE *C,unsigned Bank,uint32_t Enabled,uint32_t *Active,uin
   }
   if (!IrqMask(Bank)) { *Active=0; *Unmasked=0; return MgOk; }
   R=Read(C,EINT,MASK+Bank*4,&M); if (R!=MgOk) return Fault(C,R);
+  if (C->FaultedIrq[Bank]&~M) {
+    R=MaskLinesVerified(C,Bank,C->FaultedIrq[Bank]); if (R!=MgOk) return Fault(C,R);
+    M|=C->FaultedIrq[Bank];
+  }
   R=Read(C,EINT,Bank*4,&S); if (R!=MgOk) return Fault(C,R);
   *Unmasked=(~M)&C->Owned[Bank]; *Active=S&(*Unmasked)&Enabled; return MgOk;
 }
@@ -1118,7 +1168,7 @@ MG_STATUS MgStop(MG_CORE *C) {
   for (B=0;B<MG_BANKS;B++) if (C->Owned[B]) {
     T=BankWrite(C,MASK_SET,B,C->Owned[B]); if (S==MgOk) S=T;
     if (T==MgOk) { T=BankWrite(C,ACK,B,C->Owned[B]); if (S==MgOk) S=T; }
-    if (T==MgOk) C->Owned[B]=0;
+    if (T==MgOk) C->Owned[B]=C->FaultedIrq[B]=0;
   }
   for (P=0;P<MG_PINS;P++) if (C->Pin[P].Saved) {
     /* Leave IRQ pins owned and unmodified if masking/ACK failed. */
@@ -1197,7 +1247,7 @@ static MG_STATUS RestoreInterruptMasks(MG_CORE *C) {
 }
 static MG_STATUS Suspend(MG_CORE *C,const uint32_t WakeMask[MG_BANKS],int RetainOnly) {
   unsigned P,B; uint32_t Wake[MG_BANKS],RuntimeUnmasked[MG_BANKS]={0};
-  MG_STATUS S;
+  MG_STATUS S; int Isolated;
   if (!Valid(C)) return MgInvalid;
   if (C->Suspended || C->ConnPinsOwned) return MgBusy;
   if (!C->Active) return MgNotReady;
@@ -1207,6 +1257,7 @@ static MG_STATUS Suspend(MG_CORE *C,const uint32_t WakeMask[MG_BANKS],int Retain
   for (B=0;B<MG_BANKS;B++) {
     Wake[B]=WakeMask?WakeMask[B]:0;
     if ((Wake[B]&~IrqMask(B)) || (!RetainOnly && (Wake[B]&~C->Owned[B]))) return MgInvalid;
+    if (Wake[B]&C->FaultedIrq[B]) return MgNotReady;
   }
   ClearContext(C);
   for (B=0;B<MG_EINT_BANKS;B++) {
@@ -1230,10 +1281,11 @@ static MG_STATUS Suspend(MG_CORE *C,const uint32_t WakeMask[MG_BANKS],int Retain
   }
   if (RetainOnly)
     for (B=0;B<MG_BANKS;B++) Wake[B]&=RuntimeUnmasked[B]&C->Owned[B];
-  S=PmicSnapshot(C);
+  S=PmicSnapshot(C,&Isolated);
   if (S!=MgOk) {
     ClearContext(C);
-    return C->PmicInterrupt.Saved?Fault(C,S):S;
+    /* Do not enter suspend with a fault-isolated PMIC wake route. */
+    return Isolated?S:C->PmicInterrupt.Saved?Fault(C,S):S;
   }
   /* Match stock EINT suspend ordering for owned pins only. Do not ACK: a
    * cover edge pending while masked must still be delivered after resume. */

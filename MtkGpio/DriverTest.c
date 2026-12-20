@@ -1250,6 +1250,91 @@ static void VirtualPmicRouteMachineCode(void) {
   CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
 
+  /* GpioClx sees the faulted PMIC route masked while GPIO9 still delivers. */
+  Start(); RtlZeroMemory(&Enable,sizeof(Enable));
+  Enable.BankId=0; Enable.PinNumber=9; Enable.InterruptMode=LevelSensitive;
+  Enable.Polarity=InterruptActiveHigh;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Enable.BankId=MG_PMIC_IRQ_BANK; Enable.PinNumber=MG_PMIC_IRQ_NUMBER;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Registers[1][0]|=1U<<9;
+  Registers[1][0x300/4+MG_PMIC_EINT_BANK]&=~MG_PMIC_EINT_BIT;
+  Active.BankId=MG_PMIC_IRQ_BANK; Active.EnabledMask=Logical; Active.ActiveMask=~0ULL;
+  CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && !Active.ActiveMask &&
+        Device.Core.Active && Device.Core.PmicInterrupt.TriggerFault &&
+        (Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT));
+  Active.BankId=0; Active.EnabledMask=1U<<9; Active.ActiveMask=0;
+  CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==(1U<<9));
+  Mask.BankId=MG_PMIC_IRQ_BANK; Mask.PinMask=Logical; Mask.FailedMask=~0ULL;
+  CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && !Mask.FailedMask);
+  CHECK(MgInterruptUnmask(&Device,&Enable)==STATUS_DEVICE_NOT_READY &&
+        (Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT));
+  Disable.BankId=MG_PMIC_IRQ_BANK; Disable.PinNumber=MG_PMIC_IRQ_NUMBER;
+  CHECK(MgInterruptDisable(&Device,&Disable)==STATUS_SUCCESS && !Device.Core.PmicInterrupt.TriggerFault);
+  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
+
+  /* If the PMIC mask cannot be verified, report FailedMask and fence all. */
+  Start(); RtlZeroMemory(&Enable,sizeof(Enable));
+  Enable.BankId=0; Enable.PinNumber=9; Enable.InterruptMode=LevelSensitive;
+  Enable.Polarity=InterruptActiveHigh;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Enable.BankId=MG_PMIC_IRQ_BANK; Enable.PinNumber=MG_PMIC_IRQ_NUMBER;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Registers[1][0x300/4+MG_PMIC_EINT_BANK]&=~MG_PMIC_EINT_BIT; DropEintWrite=1;
+  Mask.BankId=MG_PMIC_IRQ_BANK; Mask.PinMask=Logical; Mask.FailedMask=0;
+  CHECK(MgInterruptMask(&Device,&Mask)==STATUS_IO_DEVICE_ERROR && Mask.FailedMask==Logical &&
+        !Device.Core.Active && (Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT) &&
+        (Registers[1][0x80/4]&(1U<<9)));
+  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
+
+  /* A failed GPIO9 ACK is explicitly masked; GPIO10 stays serviceable. */
+  Start(); RtlZeroMemory(&Enable,sizeof(Enable));
+  Enable.BankId=0; Enable.PinNumber=9; Enable.InterruptMode=LevelSensitive;
+  Enable.Polarity=InterruptActiveHigh;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Enable.PinNumber=10; CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  /* Register writes are void in WDK; inject a failing core I/O backend to
+   * verify the GpioClx error contract without fabricating a WDK return. */
+  MG_IO OriginalIo=Device.Core.Io;
+  Device.Core.Io=(MG_IO){NULL,FakeRead,FakeWrite};
+  Registers[1][0]|=(1U<<9)|(1U<<10); FailOperation=Operations+1;
+  Clear.BankId=0; Clear.ClearActiveMask=1U<<9; Clear.FailedClearMask=0;
+  CHECK(MgClearInterrupts(&Device,&Clear)==STATUS_IO_DEVICE_ERROR &&
+        Clear.FailedClearMask==(1U<<9) && Device.Core.Active &&
+        Device.Core.FaultedIrq[0]==(1U<<9) && (Registers[1][0x80/4]&(1U<<9)) &&
+        !(Registers[1][0x80/4]&(1U<<10)));
+  FailOperation=0; Active.BankId=0; Active.EnabledMask=(1U<<9)|(1U<<10); Active.ActiveMask=0;
+  CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==(1U<<10));
+  Enable.PinNumber=9; CHECK(MgInterruptUnmask(&Device,&Enable)==STATUS_DEVICE_NOT_READY);
+  Device.Core.Io=OriginalIo;
+  Disable.BankId=0; Disable.PinNumber=9;
+  CHECK(MgInterruptDisable(&Device,&Disable)==STATUS_SUCCESS && !Device.Core.FaultedIrq[0]);
+  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
+
+  /* Mask and unmask failures report the named line while another still runs. */
+  for (unsigned Phase=0;Phase<2;Phase++) {
+    Start(); RtlZeroMemory(&Enable,sizeof(Enable));
+    Enable.BankId=0; Enable.PinNumber=9; Enable.InterruptMode=LevelSensitive;
+    Enable.Polarity=InterruptActiveHigh;
+    CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+    Enable.PinNumber=10; CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+    Mask.BankId=0; Mask.PinMask=1U<<9; Mask.FailedMask=0;
+    if (Phase) CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS);
+    DropEintWrite=1; Enable.PinNumber=9;
+    if (Phase) CHECK(MgInterruptUnmask(&Device,&Enable)==STATUS_IO_DEVICE_ERROR);
+    else CHECK(MgInterruptMask(&Device,&Mask)==STATUS_IO_DEVICE_ERROR && Mask.FailedMask==(1U<<9));
+    CHECK(Device.Core.Active && Device.Core.FaultedIrq[0]==(1U<<9) &&
+          (Registers[1][0x80/4]&(1U<<9)) && !(Registers[1][0x80/4]&(1U<<10)));
+    Registers[1][0]|=(1U<<9)|(1U<<10);
+    Active.BankId=0; Active.EnabledMask=(1U<<9)|(1U<<10); Active.ActiveMask=0;
+    CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==(1U<<10));
+    CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+    CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
+  }
+
   Start(); Enable.BankId=MG_PMIC_IRQ_BANK; Enable.PinNumber=MG_PMIC_IRQ_NUMBER;
   Enable.InterruptMode=LevelSensitive; Enable.Polarity=InterruptActiveHigh;
   CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);

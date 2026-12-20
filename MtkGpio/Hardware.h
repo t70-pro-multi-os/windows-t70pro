@@ -45,11 +45,11 @@ typedef struct {
 typedef struct {
   uint8_t Saved,Sensitivity,Polarity,Masked;
   uint8_t ContextValid,ContextSensitivity,ContextPolarity,ContextUnmasked;
-  uint8_t FrameworkMasked,Quarantined;
+  uint8_t FrameworkMasked,Quarantined,TriggerFault;
 } MG_VIRTUAL_IRQ;
 typedef struct {
   MG_IO Io;
-  uint32_t Signature,Owned[MG_BANKS];
+  uint32_t Signature,Owned[MG_BANKS],FaultedIrq[MG_BANKS];
   MG_PIN Pin[MG_PINS];
   MG_SHARED_FIELD Shared[MG_PINS];
   MG_VIRTUAL_IRQ PmicInterrupt;
