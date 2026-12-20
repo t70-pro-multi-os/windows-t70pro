@@ -1,0 +1,15 @@
+diff --git a/libs/vkd3d-shader/spirv.c b/libs/vkd3d-shader/spirv.c
+index f7bbe85bfa2f17d487daea31e8c74d4d96cf94c7..3acbe363181f48c3e1c685801fbf43be3eb726aa 100644
+--- a/libs/vkd3d-shader/spirv.c
++++ b/libs/vkd3d-shader/spirv.c
+@@ -5093,6 +5093,10 @@ static void spirv_compiler_emit_interpolation_decorations(struct spirv_compiler
+         case VKD3DSIM_LINEAR_NOPERSPECTIVE:
+             vkd3d_spirv_build_op_decorate(builder, id, SpvDecorationNoPerspective, NULL, 0);
+             break;
++        case VKD3DSIM_LINEAR_NOPERSPECTIVE_CENTROID:
++            vkd3d_spirv_build_op_decorate(builder, id, SpvDecorationNoPerspective, NULL, 0);
++            vkd3d_spirv_build_op_decorate(builder, id, SpvDecorationCentroid, NULL, 0);
++            break;
+         case VKD3DSIM_LINEAR_SAMPLE:
+             vkd3d_spirv_enable_capability(builder, SpvCapabilitySampleRateShading);
+             vkd3d_spirv_build_op_decorate(builder, id, SpvDecorationSample, NULL, 0);

@@ -1,0 +1,3586 @@
+diff --git a/include/vulkan/vulkan_wayland.h b/include/vulkan/vulkan_wayland.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3172badb20c1be8168c588d28345fd4b72261c77
+--- /dev/null
++++ b/include/vulkan/vulkan_wayland.h
+@@ -0,0 +1,59 @@
++#ifndef VULKAN_WAYLAND_H_
++#define VULKAN_WAYLAND_H_ 1
++
++/*
++** Copyright 2015-2025 The Khronos Group Inc.
++**
++** SPDX-License-Identifier: Apache-2.0
++*/
++
++/*
++** This header is generated from the Khronos Vulkan XML API Registry.
++**
++*/
++
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++
++
++// VK_KHR_wayland_surface is a preprocessor guard. Do not pass it to API calls.
++#define VK_KHR_wayland_surface 1
++#define VK_KHR_WAYLAND_SURFACE_SPEC_VERSION 6
++#define VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME "VK_KHR_wayland_surface"
++typedef VkFlags VkWaylandSurfaceCreateFlagsKHR;
++typedef struct VkWaylandSurfaceCreateInfoKHR {
++    VkStructureType                   sType;
++    const void*                       pNext;
++    VkWaylandSurfaceCreateFlagsKHR    flags;
++    struct wl_display*                display;
++    struct wl_surface*                surface;
++} VkWaylandSurfaceCreateInfoKHR;
++
++typedef VkResult (VKAPI_PTR *PFN_vkCreateWaylandSurfaceKHR)(VkInstance instance, const VkWaylandSurfaceCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface);
++typedef VkBool32 (VKAPI_PTR *PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, struct wl_display* display);
++
++#ifndef VK_NO_PROTOTYPES
++#ifndef VK_ONLY_EXPORTED_PROTOTYPES
++VKAPI_ATTR VkResult VKAPI_CALL vkCreateWaylandSurfaceKHR(
++    VkInstance                                  instance,
++    const VkWaylandSurfaceCreateInfoKHR*        pCreateInfo,
++    const VkAllocationCallbacks*                pAllocator,
++    VkSurfaceKHR*                               pSurface);
++#endif
++
++#ifndef VK_ONLY_EXPORTED_PROTOTYPES
++VKAPI_ATTR VkBool32 VKAPI_CALL vkGetPhysicalDeviceWaylandPresentationSupportKHR(
++    VkPhysicalDevice                            physicalDevice,
++    uint32_t                                    queueFamilyIndex,
++    struct wl_display*                          display);
++#endif
++#endif
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/meson.build b/meson.build
+index 196ba6bea71afcdc1d573ff74f49e7d1917069a5..79ea87757d8281d5db1c603ef3ff8134ba260e1f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1061,6 +1061,7 @@ if with_gallium_rusticl or with_microsoft_clc
+ endif
+ 
+ with_gfx_compute = [
++  with_tools.contains('panfrost-compiler'),
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
+diff --git a/meson.options b/meson.options
+index d8e8b98288958cac3002e7c11a51ed5dc9f73905..bc98cee4d1b7ba7e76236ee262416055035ce732 100644
+--- a/meson.options
++++ b/meson.options
+@@ -562,7 +562,7 @@ option(
+   value : [],
+   choices : ['amd', 'asahi', 'dlclose-skip', 'drm-shim', 'etnaviv', 'freedreno',  
+              'gamma', 'glsl', 'imagination', 'intel', 'intel-ui', 'lima', 'nir',
+-             'nouveau', 'panfrost', 'zink', 'all'],
++             'nouveau', 'panfrost', 'panfrost-compiler', 'zink', 'all'],
+   description : 'List of tools to build. (Note: `intel-ui` selects `intel`)',
+ )
+ 
+diff --git a/src/loader/loader_wayland_helper.c b/src/loader/loader_wayland_helper.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..1337eb8753cb59d8b57bb78513508857568fa870
+--- /dev/null
++++ b/src/loader/loader_wayland_helper.c
+@@ -0,0 +1,430 @@
++/*
++ * Copyright © 2022 Red Hat, Inc.
++ *
++ * Permission to use, copy, modify, distribute, and sell this software and its
++ * documentation for any purpose is hereby granted without fee, provided that
++ * the above copyright notice appear in all copies and that both that copyright
++ * notice and this permission notice appear in supporting documentation, and
++ * that the name of the copyright holders not be used in advertising or
++ * publicity pertaining to distribution of the software without specific,
++ * written prior permission.  The copyright holders make no representations
++ * about the suitability of this software for any purpose.  It is provided "as
++ * is" without express or implied warranty.
++ *
++ * THE COPYRIGHT HOLDERS DISCLAIM ALL WARRANTIES WITH REGARD TO THIS SOFTWARE,
++ * INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS, IN NO
++ * EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY SPECIAL, INDIRECT OR
++ * CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE,
++ * DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
++ * TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
++ * OF THIS SOFTWARE.
++ */
++
++#include <poll.h>
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "presentation-time-client-protocol.h"
++
++#include "util/list.h"
++#include <util/os_time.h>
++#include "util/perf/cpu_trace.h"
++
++#include "loader_wayland_helper.h"
++
++struct loader_wayland_presentation_feedback_data {
++   struct loader_wayland_presentation *presentation;
++   bool tracing;
++   struct mesa_trace_flow flow;
++   /* We store copies of name and id, since buffers can be
++    * destroyed before feedback is serviced */
++   char *buffer_name;
++   uint32_t buffer_id;
++   void *callback_data;
++   struct wp_presentation_feedback *feedback;
++   struct list_head link;
++};
++
++#ifndef HAVE_WL_DISPATCH_QUEUE_TIMEOUT
++static int
++wl_display_poll(struct wl_display *display,
++                short int events,
++                const struct timespec *timeout)
++{
++   int ret;
++   struct pollfd pfd[1];
++   struct timespec now;
++   struct timespec deadline = {0};
++   struct timespec result;
++   struct timespec *remaining_timeout = NULL;
++
++   if (timeout) {
++      clock_gettime(CLOCK_MONOTONIC, &now);
++      timespec_add(&deadline, &now, timeout);
++   }
++
++   pfd[0].fd = wl_display_get_fd(display);
++   pfd[0].events = events;
++   do {
++      if (timeout) {
++         clock_gettime(CLOCK_MONOTONIC, &now);
++         timespec_sub_saturate(&result, &deadline, &now);
++         remaining_timeout = &result;
++      }
++      ret = ppoll(pfd, 1, remaining_timeout, NULL);
++   } while (ret == -1 && errno == EINTR);
++
++   return ret;
++}
++
++int
++wl_display_dispatch_queue_timeout(struct wl_display *display,
++                                  struct wl_event_queue *queue,
++                                  const struct timespec *timeout)
++{
++   int ret;
++   struct timespec now;
++   struct timespec deadline = {0};
++   struct timespec result;
++   struct timespec *remaining_timeout = NULL;
++
++   if (timeout) {
++      clock_gettime(CLOCK_MONOTONIC, &now);
++      timespec_add(&deadline, &now, timeout);
++   }
++
++   if (wl_display_prepare_read_queue(display, queue) == -1)
++      return wl_display_dispatch_queue_pending(display, queue);
++
++   while (true) {
++      ret = wl_display_flush(display);
++
++      if (ret != -1 || errno != EAGAIN)
++         break;
++
++      if (timeout) {
++         clock_gettime(CLOCK_MONOTONIC, &now);
++         timespec_sub_saturate(&result, &deadline, &now);
++         remaining_timeout = &result;
++      }
++      ret = wl_display_poll(display, POLLOUT, remaining_timeout);
++
++      if (ret <= 0) {
++         wl_display_cancel_read(display);
++         return ret;
++      }
++   }
++
++   /* Don't stop if flushing hits an EPIPE; continue so we can read any
++    * protocol error that may have triggered it. */
++   if (ret < 0 && errno != EPIPE) {
++      wl_display_cancel_read(display);
++      return -1;
++   }
++
++   while (true) {
++      if (timeout) {
++         clock_gettime(CLOCK_MONOTONIC, &now);
++         timespec_sub_saturate(&result, &deadline, &now);
++         remaining_timeout = &result;
++      }
++
++      ret = wl_display_poll(display, POLLIN, remaining_timeout);
++      if (ret <= 0) {
++         wl_display_cancel_read(display);
++         break;
++      }
++
++      ret = wl_display_read_events(display);
++      if (ret == -1)
++         break;
++
++      ret = wl_display_dispatch_queue_pending(display, queue);
++      if (ret != 0)
++         break;
++
++      /* wl_display_dispatch_queue_pending can return 0 if we ended up reading
++       * from WL fd, but there was no complete event to dispatch yet.
++       * Try reading again. */
++      if (wl_display_prepare_read_queue(display, queue) == -1)
++         return wl_display_dispatch_queue_pending(display, queue);
++   }
++
++   return ret;
++}
++#endif
++
++#ifndef HAVE_WL_CREATE_QUEUE_WITH_NAME
++struct wl_event_queue *
++wl_display_create_queue_with_name(struct wl_display *display, const char *name)
++{
++   return wl_display_create_queue(display);
++}
++#endif
++
++int
++loader_wayland_dispatch(struct wl_display *wl_display,
++                        struct wl_event_queue *queue,
++                        struct timespec *end_time)
++{
++   struct timespec current_time;
++   struct timespec remaining_timeout;
++
++   MESA_TRACE_FUNC();
++
++   if (!end_time)
++      return wl_display_dispatch_queue(wl_display, queue);
++
++   clock_gettime(CLOCK_MONOTONIC, &current_time);
++   timespec_sub_saturate(&remaining_timeout, end_time, &current_time);
++   return wl_display_dispatch_queue_timeout(wl_display,
++                                            queue,
++                                            &remaining_timeout);
++}
++
++static char *
++stringify_wayland_id(uint32_t id)
++{
++   char *out;
++
++   if (asprintf(&out, "wl%d", id) < 0)
++      return strdup("Wayland buffer");
++
++   return out;
++}
++
++void
++loader_wayland_wrap_buffer(struct loader_wayland_buffer *lwb,
++                           struct wl_buffer *wl_buffer)
++{
++   lwb->buffer = wl_buffer;
++   lwb->id = wl_proxy_get_id((struct wl_proxy *)wl_buffer);
++   lwb->flow.id = 0;
++   lwb->name = stringify_wayland_id(lwb->id);
++}
++
++void
++loader_wayland_buffer_destroy(struct loader_wayland_buffer *lwb)
++{
++   wl_buffer_destroy(lwb->buffer);
++   lwb->buffer = NULL;
++   lwb->id = 0;
++   lwb->flow.id = 0;
++   free(lwb->name);
++   lwb->name = NULL;
++}
++
++void
++loader_wayland_buffer_set_flow(struct loader_wayland_buffer *lwb,
++                               struct mesa_trace_flow *flow)
++{
++  lwb->flow = *flow;
++}
++
++bool
++loader_wayland_wrap_surface(struct loader_wayland_surface *lws,
++                            struct wl_surface *wl_surface,
++                            struct wl_event_queue *queue)
++{
++   char *track_name;
++
++   lws->surface = wl_surface;
++   lws->wrapper = wl_proxy_create_wrapper(wl_surface);
++   if (!lws->wrapper)
++      return false;
++
++   lws->id = wl_proxy_get_id((struct wl_proxy *)wl_surface);
++   wl_proxy_set_queue((struct wl_proxy *)lws->wrapper, queue);
++
++   asprintf(&track_name, "wl%d presentation", lws->id);
++   lws->analytics.presentation_track_id = util_perfetto_new_track(track_name);
++   free(track_name);
++
++   asprintf(&lws->analytics.latency_str, "wl%d latency", lws->id);
++   return true;
++}
++
++void
++loader_wayland_surface_destroy(struct loader_wayland_surface *lws)
++{
++   if (!lws->wrapper)
++      return;
++
++   wl_proxy_wrapper_destroy(lws->wrapper);
++   lws->surface = NULL;
++   lws->id = 0;
++   free(lws->analytics.latency_str);
++   lws->analytics.latency_str = NULL;
++}
++
++static void
++loader_wayland_trace_present(struct loader_wayland_presentation_feedback_data *fd,
++                             uint64_t presentation_time)
++{
++   struct loader_wayland_surface *lws;
++   UNUSED clockid_t clock;
++
++   if (!fd->tracing || !util_perfetto_is_tracing_enabled())
++      return;
++
++   lws = fd->presentation->wayland_surface;
++   clock = fd->presentation->clock_id;
++
++   MESA_TRACE_SET_COUNTER(lws->analytics.latency_str,
++                          (presentation_time - fd->flow.start_time) / 1000000.0);
++
++   /* Close the previous image display interval first, if there is one. */
++   if (lws->analytics.presenting) {
++      MESA_TRACE_TIMESTAMP_END(fd->buffer_name,
++                               lws->analytics.presentation_track_id,
++                               clock, presentation_time);
++   }
++
++   lws->analytics.presenting = fd->buffer_id;
++
++   MESA_TRACE_TIMESTAMP_BEGIN(fd->buffer_name,
++                              lws->analytics.presentation_track_id,
++                              fd->flow.id,
++                              clock, presentation_time);
++}
++
++static void
++presentation_handle_sync_output(void *data,
++                                struct wp_presentation_feedback *feedback,
++                                struct wl_output *output)
++{
++}
++
++static void
++feedback_fini(struct loader_wayland_presentation_feedback_data *fd)
++{
++   if (fd->tracing)
++      free(fd->buffer_name);
++
++   wp_presentation_feedback_destroy(fd->feedback);
++   list_del(&fd->link);
++   free(fd);
++}
++
++static void
++presentation_handle_presented(void *data,
++                              struct wp_presentation_feedback *feedback,
++                              uint32_t tv_sec_hi, uint32_t tv_sec_lo,
++                              uint32_t tv_nsec, uint32_t refresh,
++                              uint32_t seq_hi, uint32_t seq_lo,
++                              uint32_t flags)
++{
++   struct loader_wayland_presentation_feedback_data *fd = data;
++   struct loader_wayland_presentation *pres = fd->presentation;
++   struct timespec presentation_ts;
++   uint64_t presentation_time;
++
++   MESA_TRACE_FUNC_FLOW(&fd->flow);
++
++   presentation_ts.tv_sec = ((uint64_t)tv_sec_hi << 32) + tv_sec_lo;
++   presentation_ts.tv_nsec = tv_nsec;
++   presentation_time = timespec_to_nsec(&presentation_ts);
++
++   loader_wayland_trace_present(fd, presentation_time);
++   if (pres->presented_callback) {
++      pres->presented_callback(fd->callback_data, presentation_time, refresh);
++   }
++
++   feedback_fini(fd);
++}
++
++static void
++presentation_handle_discarded(void *data,
++                              struct wp_presentation_feedback *feedback)
++{
++   struct loader_wayland_presentation_feedback_data *fd = data;
++   struct loader_wayland_presentation *pres = fd->presentation;
++
++   MESA_TRACE_FUNC_FLOW(&fd->flow);
++
++   if (pres->discarded_callback)
++      pres->discarded_callback(fd->callback_data);
++
++   feedback_fini(fd);
++}
++
++static const struct wp_presentation_feedback_listener
++      pres_feedback_listener = {
++   presentation_handle_sync_output,
++   presentation_handle_presented,
++   presentation_handle_discarded,
++};
++
++void
++loader_wayland_wrap_presentation(struct loader_wayland_presentation *lpf,
++                                 struct wp_presentation *wp_presentation,
++                                 struct wl_event_queue *queue,
++                                 clockid_t presentation_clock_id,
++                                 struct loader_wayland_surface *lws,
++                                 void (*presented_callback)(void *data, uint64_t pres_time, uint32_t refresh),
++                                 void (*discarded_callback)(void *data),
++                                 void (*teardown_callback)(void *data))
++
++{
++   lpf->presentation = wl_proxy_create_wrapper(wp_presentation);
++   wl_proxy_set_queue((void *)lpf->presentation, queue);
++   lpf->clock_id = presentation_clock_id;
++   lpf->wayland_surface = lws;
++   lpf->presented_callback = presented_callback;
++   lpf->discarded_callback = discarded_callback;
++   lpf->teardown_callback = teardown_callback;
++   list_inithead(&lpf->outstanding_list);
++}
++
++void
++loader_wayland_presentation_destroy(struct loader_wayland_presentation *pres)
++{
++   struct loader_wayland_presentation_feedback_data *fb, *tmp;
++
++   if (pres->presentation == NULL)
++      return;
++
++   LIST_FOR_EACH_ENTRY_SAFE(fb, tmp, &pres->outstanding_list, link) {
++      if (pres->teardown_callback)
++         pres->teardown_callback(fb->callback_data);
++
++      feedback_fini(fb);
++   }
++   wl_proxy_wrapper_destroy(pres->presentation);
++   pres->presentation = NULL;
++}
++
++void
++loader_wayland_presentation_feedback(struct loader_wayland_presentation *pres,
++                                     struct loader_wayland_buffer *lwb,
++                                     void *callback_data)
++{
++   struct loader_wayland_presentation_feedback_data *fd;
++   bool tracing = false;
++
++   if (!pres->presentation)
++      return;
++
++   tracing = util_perfetto_is_tracing_enabled();
++   if (!pres->presented_callback &&
++       !pres->discarded_callback &&
++       !tracing)
++      return;
++
++   fd = malloc(sizeof *fd);
++   fd->presentation = pres;
++   fd->tracing = tracing;
++   if (tracing) {
++      fd->buffer_name = strdup(lwb->name);
++      fd->buffer_id = lwb->id;
++      fd->flow = lwb->flow;
++   }
++   fd->callback_data = callback_data;
++   fd->feedback = wp_presentation_feedback(pres->presentation,
++                                           pres->wayland_surface->wrapper);
++   wp_presentation_feedback_add_listener(fd->feedback,
++                                         &pres_feedback_listener,
++                                         fd);
++   list_add(&fd->link, &pres->outstanding_list);
++}
+diff --git a/src/loader/loader_wayland_helper.h b/src/loader/loader_wayland_helper.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..657582f61b9eb43b00c75d26543afaab026092db
+--- /dev/null
++++ b/src/loader/loader_wayland_helper.h
+@@ -0,0 +1,119 @@
++/*
++ * Copyright © 2022 Red Hat, Inc.
++ *
++ * Permission to use, copy, modify, distribute, and sell this software and its
++ * documentation for any purpose is hereby granted without fee, provided that
++ * the above copyright notice appear in all copies and that both that copyright
++ * notice and this permission notice appear in supporting documentation, and
++ * that the name of the copyright holders not be used in advertising or
++ * publicity pertaining to distribution of the software without specific,
++ * written prior permission.  The copyright holders make no representations
++ * about the suitability of this software for any purpose.  It is provided "as
++ * is" without express or implied warranty.
++ *
++ * THE COPYRIGHT HOLDERS DISCLAIM ALL WARRANTIES WITH REGARD TO THIS SOFTWARE,
++ * INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS, IN NO
++ * EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY SPECIAL, INDIRECT OR
++ * CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE,
++ * DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
++ * TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
++ * OF THIS SOFTWARE.
++ */
++
++#ifndef LOADER_WAYLAND_HELPER_HEADER_H
++#define LOADER_WAYLAND_HELPER_HEADER_H
++
++#include <util/timespec.h>
++#include <wayland-client.h>
++#include "presentation-time-client-protocol.h"
++#include "util/list.h"
++#include "util/perf/cpu_trace.h"
++
++struct loader_wayland_presentation_feedback_data;
++
++struct loader_wayland_buffer {
++   struct wl_buffer *buffer;
++   uint32_t id;
++   struct mesa_trace_flow flow;
++   char *name;
++};
++
++struct loader_wayland_surface_analytics {
++   char *latency_str;
++   uint64_t presenting;
++   uint64_t presentation_track_id;
++};
++
++struct loader_wayland_surface {
++   struct wl_surface *surface;
++   struct wl_surface *wrapper;
++   uint32_t id;
++   struct loader_wayland_surface_analytics analytics;
++};
++
++struct loader_wayland_presentation {
++   struct wp_presentation *presentation;
++   clockid_t clock_id;
++   struct loader_wayland_surface *wayland_surface;
++   void (*presented_callback)(void *data, uint64_t pres_time, uint32_t refresh);
++   void (*discarded_callback)(void *data);
++   void (*teardown_callback)(void *data);
++   struct list_head outstanding_list;
++};
++
++#ifndef HAVE_WL_DISPATCH_QUEUE_TIMEOUT
++int
++wl_display_dispatch_queue_timeout(struct wl_display *display,
++                                  struct wl_event_queue *queue,
++                                  const struct timespec *deadline);
++#endif
++
++#ifndef HAVE_WL_CREATE_QUEUE_WITH_NAME
++struct wl_event_queue *
++wl_display_create_queue_with_name(struct wl_display *display,
++                                  const char *name);
++#endif
++
++int
++loader_wayland_dispatch(struct wl_display *display,
++                        struct wl_event_queue *queue,
++                        struct timespec *end_time);
++
++void
++loader_wayland_wrap_buffer(struct loader_wayland_buffer *lwb,
++                           struct wl_buffer *wl_buffer);
++
++void
++loader_wayland_buffer_destroy(struct loader_wayland_buffer *lwb);
++
++void
++loader_wayland_buffer_set_flow(struct loader_wayland_buffer *lwb,
++                               struct mesa_trace_flow *flow);
++
++bool
++loader_wayland_wrap_surface(struct loader_wayland_surface *lws,
++                            struct wl_surface *wl_surface,
++                            struct wl_event_queue *queue);
++
++void
++loader_wayland_surface_destroy(struct loader_wayland_surface *lws);
++
++void
++loader_wayland_wrap_presentation(struct loader_wayland_presentation *lwp,
++                                 struct wp_presentation *wp_presentation,
++                                 struct wl_event_queue *queue,
++                                 clockid_t presentation_clock_id,
++                                 struct loader_wayland_surface *lws,
++                                 void (*presented_callback)(void *data, uint64_t pres_time, uint32_t refresh),
++                                 void (*discarded_callback)(void *data),
++                                 void (*teardown_callback)(void *data));
++
++void
++loader_wayland_presentation_destroy(struct loader_wayland_presentation *lwp);
++
++void
++loader_wayland_presentation_feedback(struct loader_wayland_presentation *pres,
++                                     struct loader_wayland_buffer *lwb,
++                                     void *callback_data);
++
++#endif
+diff --git a/src/loader/meson.build b/src/loader/meson.build
+new file mode 100644
+index 0000000000000000000000000000000000000000..da3341bde9013ebd3cbe7e6b36650b57b654e722
+--- /dev/null
++++ b/src/loader/meson.build
+@@ -0,0 +1,38 @@
++# Copyright © 2017 Intel Corporation
++# SPDX-License-Identifier: MIT
++
++inc_loader = include_directories('.')
++
++if with_platform_wayland
++  wp_protos = {
++    'fifo-v1': mod_wl.find_protocol('fifo', state : 'staging', version : 1),
++    'commit-timing-v1': mod_wl.find_protocol('commit-timing', state : 'staging', version : 1),
++    'linux-dmabuf-unstable-v1': mod_wl.find_protocol('linux-dmabuf', state : 'unstable', version : 1),
++    'presentation-time': mod_wl.find_protocol('presentation-time'),
++    'tearing-control-v1': mod_wl.find_protocol('tearing-control', state : 'staging', version : 1),
++    'linux-drm-syncobj-v1': mod_wl.find_protocol('linux-drm-syncobj', state : 'staging', version : 1),
++    'color-management-v1': mod_wl.find_protocol('color-management', state : 'staging', version : 1)
++  }
++  wp_files = {}
++  foreach name, xml : wp_protos
++    wp_files += {name : mod_wl.scan_xml(xml, include_core_only : false)}
++  endforeach
++
++  libloader_wayland_helper = static_library(
++    'loader_wayland_helper',
++    'loader_wayland_helper.c',
++    wp_files['presentation-time'],
++    gnu_symbol_visibility : 'hidden',
++    include_directories : [inc_include, inc_src, inc_gallium],
++    dependencies : [
++      idep_mesautil,
++      dep_wayland_client,
++    ],
++    build_by_default : false,
++  )
++else
++  libloader_wayland_helper = []
++endif
++
++# mali-panvk ships only the Wayland helper, without the DRI/GL loader.
++libloader = []
+diff --git a/src/meson.build b/src/meson.build
+index 8e21ddb8926fdbf1bc08b8c72103d112a1e34fd2..e8cb99ec08f327c369ccb0f3960d1f687f26a830 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -98,7 +98,7 @@ endif
+ if with_any_intel
+   subdir('intel')
+ endif
+-if with_gallium_lima or with_any_panfrost
++if with_gallium_lima or with_any_panfrost or with_tools.contains('panfrost-compiler')
+   subdir('panfrost')
+ endif
+ if with_microsoft_clc or with_gallium_d3d12 or with_spirv_to_dxil or with_microsoft_vk
+diff --git a/src/panfrost/compiler/bifrost/compiler.h b/src/panfrost/compiler/bifrost/compiler.h
+index 0c82eceb5dd436e99b94cb3009012c80a1c8cb31..d38436f5046ed2c097f61fc10a758994d0845986 100644
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -290,18 +290,26 @@ enum bi_index_type {
+    BI_INDEX_FAU = 5
+ };
+ 
++/* Keep the index hash key at 64 bits on the Microsoft bitfield ABI too.
++ * bool fields otherwise start separate allocation units around the enum fields.
++ * Other targets retain their existing declarations and layout. */
++#ifdef _WIN32
++#define BI_INDEX_BOOL unsigned
++#else
++#define BI_INDEX_BOOL bool
++#endif
+ typedef struct {
+    uint32_t value;
+ 
+    /* modifiers, should only be set if applicable for a given instruction.
+     * For *IDP.v4i8, abs plays the role of sign. For bitwise ops where
+     * applicable, neg plays the role of not */
+-   bool abs : 1;
+-   bool neg : 1;
++   BI_INDEX_BOOL abs : 1;
++   BI_INDEX_BOOL neg : 1;
+ 
+    /* The last use of a value, should be purged from the register cache.
+     * Set by liveness analysis. */
+-   bool discard : 1;
++   BI_INDEX_BOOL discard : 1;
+ 
+    /* For a source, the swizzle. For a destination, acts a bit like a
+     * write mask. Identity for the full 32-bit, H00 for only caring about
+@@ -313,14 +321,19 @@ typedef struct {
+    /* Last use of an SSA value; similar to discard, but applies to the
+     * SSA analysis and does not have any HW restrictions (discard gets
+     * sent to the hardware eventually. */
+-   bool kill_ssa : 1;
++   BI_INDEX_BOOL kill_ssa : 1;
+ 
+    /* Register class */
+-   bool memory : 1;
++   BI_INDEX_BOOL memory : 1;
+ 
+    /* Must be zeroed so we can hash the whole 64-bits at a time */
+    unsigned padding : (32 - 16);
+ } bi_index;
++#undef BI_INDEX_BOOL
++
++#ifdef _WIN32
++static_assert(sizeof(bi_index) == 8, "bi_index must remain a 64-bit hash key");
++#endif
+ 
+ static inline bi_index
+ bi_get_index(unsigned value)
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+index ca695dcc0ba6709aa3aa63d330d292921fd51d12..23f002b575146ce9c1462d0cbd7784a375129e8d 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.c
++++ b/src/panfrost/compiler/midgard/midgard_compile.c
+@@ -4,12 +4,16 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifndef _WIN32
+ #include <err.h>
++#endif
+ #include <fcntl.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#ifndef _WIN32
+ #include <sys/mman.h>
++#endif
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ 
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index e9368a30d298a0b152e99b7ece21bb7bd7cb18b7..57e98c011223fd01455d4b5f39ec8530c81e7fe4 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -269,11 +269,20 @@ bool pan_nir_lower_divergent_scratch(nir_shader *shader, unsigned arch);
+    _u; \
+ })
+ 
++/* These values are stored in a uint32_t NIR intrinsic, including on the
++ * Windows ABI which gives bool bitfields a separate byte allocation unit.
++ * Keep Linux's existing declarations and representation unchanged. */
++#ifdef _WIN32
++#define PAN_TEX_FLAG_BOOL unsigned
++#else
++#define PAN_TEX_FLAG_BOOL bool
++#endif
++
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_bi_tex_flags {
+-   bool skip : 1;
+-   bool explicit_lod : 1;
++   PAN_TEX_FLAG_BOOL skip : 1;
++   PAN_TEX_FLAG_BOOL explicit_lod : 1;
+    unsigned _pad : 14;
+    unsigned sampler_idx : 8;
+    unsigned texture_idx : 8;
+@@ -300,27 +309,28 @@ enum pan_bi_sample_loc {
+ PRAGMA_DIAGNOSTIC_PUSH
+ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
+ struct pan_va_tex_flags {
+-   bool wide_indices : 1;
+-   bool array_enable : 1;
+-   bool texel_offset : 1;
+-   bool compare_enable : 1;
++   PAN_TEX_FLAG_BOOL wide_indices : 1;
++   PAN_TEX_FLAG_BOOL array_enable : 1;
++   PAN_TEX_FLAG_BOOL texel_offset : 1;
++   PAN_TEX_FLAG_BOOL compare_enable : 1;
+    unsigned lod_mode : 3;
+-   bool derivative_enable : 1;
+-   bool force_delta_enable : 1;
+-   bool lod_bias_disable : 1;
+-   bool lod_clamp_disable : 1;
++   PAN_TEX_FLAG_BOOL derivative_enable : 1;
++   PAN_TEX_FLAG_BOOL force_delta_enable : 1;
++   PAN_TEX_FLAG_BOOL lod_bias_disable : 1;
++   PAN_TEX_FLAG_BOOL lod_clamp_disable : 1;
+    /* For 1D, 2D and 3D textures, this makes the hardware read an extra q
+     * coordinate and divide the other coordinates by it. For cube maps, it
+     * instead makes the hardware build the cube map descriptor internally
+     * from the raw direction vector.
+     */
+-   bool projection_enable : 1;
++   PAN_TEX_FLAG_BOOL projection_enable : 1;
+    enum pan_bi_sample_loc var_sample_loc : 2;
+-   bool var_buf_src_f16 : 1;
++   PAN_TEX_FLAG_BOOL var_buf_src_f16 : 1;
+    unsigned _pad : 17;
+ };
+ PRAGMA_DIAGNOSTIC_POP
+ static_assert(sizeof(struct pan_va_tex_flags) == 4, "Must fit in uint32_t");
++#undef PAN_TEX_FLAG_BOOL
+ 
+ enum pan_bi_varying_name {
+    PAN_VARYING_NAME_POINT = 0,
+diff --git a/src/panfrost/lib/kmod/kbase_jm_abi.h b/src/panfrost/lib/kmod/kbase_jm_abi.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..931b89896cbc9b9f4c44f78c32df6ac0ef8b9530
+--- /dev/null
++++ b/src/panfrost/lib/kmod/kbase_jm_abi.h
+@@ -0,0 +1,124 @@
++/*
++ * Copyright 2026 XclipseTools
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef KBASE_JM_ABI_H
++#define KBASE_JM_ABI_H
++
++#include <assert.h>
++#include <stdint.h>
++#include <string.h>
++
++struct kbase_ioctl_job_submit {
++   uint64_t addr;
++   uint32_t nr_atoms;
++   uint32_t stride;
++};
++
++struct kbase_jd_dependency {
++   uint8_t atom_id;
++   uint8_t dependency_type;
++};
++
++/* Semantic fields shared by both wire layouts, before renderpass/padding/frame_nr. */
++struct kbase_jd_atom {
++   uint64_t jc;
++   uint64_t udata[2];
++   uint64_t extres_list;
++   uint16_t nr_extres;
++   uint8_t jit_id[2];
++   struct kbase_jd_dependency pre_dep[2];
++   uint8_t atom_number;
++   int8_t prio;
++   uint8_t device_nr;
++   uint8_t jobslot;
++   uint32_t core_req;
++};
++_Static_assert(sizeof(struct kbase_jd_atom) == 48, "job atom semantic fields");
++_Static_assert(sizeof(struct kbase_ioctl_job_submit) == 16, "JOB_SUBMIT payload");
++
++/* At stride 64, Arm's JM ABI has seq_nr first. MediaTek's frame_nr extension
++ * makes its v2 atom 64 bytes and its seq_nr-first atom 72 bytes instead. The
++ * stock T70Pro parser accepts exactly those latter two strides. */
++enum kbase_atom_layout {
++   KBASE_ATOM_INVALID = -1,
++   KBASE_ATOM_SEQ_NR_FIRST = 0,
++   KBASE_ATOM_V2_FRAME_NR,
++};
++#define KBASE_ATOM_STRIDE 64
++
++static inline void
++kbase_pack_atoms(enum kbase_atom_layout layout, const struct kbase_jd_atom *in,
++                 unsigned n, uint8_t *out)
++{
++   assert(layout == KBASE_ATOM_SEQ_NR_FIRST || layout == KBASE_ATOM_V2_FRAME_NR);
++   memset(out, 0, (size_t)n * KBASE_ATOM_STRIDE);
++   for (unsigned i = 0; i < n; i++) {
++      uint8_t *dst = out + (size_t)i * KBASE_ATOM_STRIDE;
++      /* seq_nr and unused renderpass/frame fields remain zero. */
++      memcpy(layout == KBASE_ATOM_SEQ_NR_FIRST ? dst + 8 : dst, &in[i], sizeof(in[i]));
++   }
++}
++
++struct kbase_jd_event {
++   uint32_t event_code;
++   uint8_t atom_number;
++   uint8_t padding[3];
++   uint64_t udata[2];
++};
++_Static_assert(sizeof(struct kbase_jd_event) == 24, "JM completion record");
++
++#define KBASE_JD_EVENT_DONE 1
++#define KBASE_ATOM_PROBE_TAG UINT64_C(0x45424f5250)
++#define KBASE_PROBE_ATTEMPTS 20
++#define KBASE_PROBE_TIMEOUT_MS 50
++#define KBASE_PROBE_ERROR (-1)
++#define KBASE_PROBE_RETRY (-2)
++
++/* The I/O boundary also allows the actual bounded probe to run in offline tests. */
++struct kbase_atom_probe_io {
++   void *data;
++   int (*submit)(void *data, const uint8_t packed[KBASE_ATOM_STRIDE]);
++   int (*wait)(void *data, unsigned timeout_ms);
++   int (*receive)(void *data, void *out, unsigned size);
++};
++
++/* Submit one dependency-only atom before starting any event reader. It has no
++ * GPU job chain. A shifted echo distinguishes the two layouts. Any fault,
++ * malformed/unrelated/duplicate event or missing completion fails creation. */
++static inline enum kbase_atom_layout
++kbase_probe_atom_layout(const struct kbase_atom_probe_io *io)
++{
++   const struct kbase_jd_atom atom = {
++      .udata = {KBASE_ATOM_PROBE_TAG, 0},
++      .atom_number = 1,
++   };
++   uint8_t packed[KBASE_ATOM_STRIDE];
++   kbase_pack_atoms(KBASE_ATOM_SEQ_NR_FIRST, &atom, 1, packed);
++   if (io->submit(io->data, packed))
++      return KBASE_ATOM_INVALID;
++
++   for (unsigned tries = 0; tries < KBASE_PROBE_ATTEMPTS; tries++) {
++      int ready = io->wait(io->data, KBASE_PROBE_TIMEOUT_MS);
++      if (!ready || ready == KBASE_PROBE_RETRY)
++         continue;
++      if (ready != 1)
++         return KBASE_ATOM_INVALID;
++
++      struct kbase_jd_event events[4];
++      int n = io->receive(io->data, events, sizeof(events));
++      if (n == KBASE_PROBE_RETRY)
++         continue;
++      if (n != (int)sizeof(events[0]) || events[0].event_code != KBASE_JD_EVENT_DONE)
++         return KBASE_ATOM_INVALID;
++      const struct kbase_jd_event *ev = &events[0];
++      if (ev->atom_number == 1 && ev->udata[0] == KBASE_ATOM_PROBE_TAG && !ev->udata[1])
++         return KBASE_ATOM_SEQ_NR_FIRST;
++      if (!ev->atom_number && !ev->udata[0] && ev->udata[1] == KBASE_ATOM_PROBE_TAG)
++         return KBASE_ATOM_V2_FRAME_NR;
++      return KBASE_ATOM_INVALID;
++   }
++   return KBASE_ATOM_INVALID;
++}
++
++#endif
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 35e3a7c5476cc4af54ba90415d6956b888d3a66d..81040f3cc6a9bffb77b29215ab020d0318138c12 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -25,6 +25,8 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
++#include <linux/dma-heap.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <assert.h>
+@@ -46,6 +48,7 @@
+ 
+ #include "pan_kmod_backend.h"
+ #include "kbase_kmod.h"
++#include "kbase_jm_abi.h"
+ #include "util/bitscan.h"
+ #include "util/list.h"
+ 
+@@ -278,8 +281,8 @@ struct kbase_kmod_dev {
+    struct kbase_kmod_vm *vm;
+    uint32_t next_handle;
+    struct kbase_queue queue;
+-   /* enum kbase_atom_layout, measured when the context is created. */
+-   int atom_layout;
++   enum kbase_atom_layout atom_layout;
++   void *tracking_page;
+    /* JS0_FEATURES: bit n = the fragment slot runs job type n (G72: NULL, WRITE_VALUE,
+     * CACHE_FLUSH, FRAGMENT). */
+    uint32_t js0_features;
+@@ -290,7 +293,7 @@ struct kbase_kmod_dev {
+ };
+ 
+ static void kbase_queue_init(struct kbase_queue *q);
+-static int kbase_probe_atom_layout_fd(int fd);
++static enum kbase_atom_layout kbase_probe_atom_layout_fd(int fd);
+ static void kbase_queue_finish(struct kbase_kmod_dev *kdev);
+ static bool kbase_csf_dev_init(struct kbase_kmod_dev *kdev);
+ static void kbase_csf_dev_finish(struct kbase_kmod_dev *kdev);
+@@ -301,7 +304,9 @@ struct kbase_kmod_bo {
+    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
+     * the allocation's. NULL for an executable one, whose address comes from the kernel. */
+    void *anchor;
++   int prime_fd;
+    bool exec;
++   bool same_va;
+ };
+ 
+ struct kbase_kmod_vm {
+@@ -470,18 +475,16 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
+       return NULL;
+    }
+    memset(kbase_dev, 0, sizeof(*kbase_dev));
++   kbase_dev->tracking_page = MAP_FAILED;
+ 
+    /* The handshake, in the order the vendor driver performs it. VERSION_CHECK VALIDATES rather
+     * than reports: the payload comes back unchanged, so a mismatched pair is refused by the
+     * kernel rather than negotiated down. 11.31 is what the r32p1 DDK asks for on the reference
+     * device.
+     *
+-    * IT IS PER-OPEN, NOT PER-FD. PanVK builds its logical device by dup()ing the physical
+-    * device's fd, so this function runs a second time on a context that already exists, and
+-    * kbase refuses the handshake there with EPERM. Failing on that would mean no logical device
+-    * could ever be created. So the handshake is attempted and, if refused, we simply do not
+-    * repeat SET_FLAGS: the real gate is whether the node answers GET_GPUPROPS below, which a
+-    * working kbase context does however it was set up and a non-kbase node never does. */
++    * A context belongs to the open file, including its one completion stream. PanVK opens
++    * a separate file per logical device. Refuse an already initialized context: probing or
++    * reading events there could steal another device's completions. */
+    /* A CSF kbase (UAPI 1.x) moved the handshake to number 52; its number 0 is a dummy that
+     * refuses, and once refused no handshake succeeds on that file. So 52 goes first. A JM kbase
+     * refuses 52 with EPERM before the handshake without changing anything, or, where 52 is its
+@@ -493,7 +496,12 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
+       fresh_context = pan_kmod_ioctl(fd, KBASE_IOCTL_VERSION_CHECK, &vc) == 0;
+    }
+ 
+-   if (fresh_context) {
++   if (!fresh_context) {
++      mesa_loge("kbase: a fresh context is required (err=%d)", errno);
++      goto err_free_dev;
++   }
++
++   {
+       struct kbase_ioctl_set_flags sf = {.create_flags = 0};
+       if (pan_kmod_ioctl(fd, KBASE_IOCTL_SET_FLAGS, &sf)) {
+          mesa_loge("kbase: SET_FLAGS failed (err=%d)", errno);
+@@ -506,8 +514,9 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
+        * vendor uses successfully. That is what the failure looks like, so it invites blaming the
+        * allocation flags rather than the setup. This is the vendor's own order, read off the
+        * captured trace. */
+-      if (mmap(NULL, 4096, PROT_NONE, MAP_SHARED, fd, BASE_MEM_MAP_TRACKING_HANDLE) ==
+-          MAP_FAILED) {
++      kbase_dev->tracking_page =
++         mmap(NULL, 4096, PROT_NONE, MAP_SHARED, fd, BASE_MEM_MAP_TRACKING_HANDLE);
++      if (kbase_dev->tracking_page == MAP_FAILED) {
+          mesa_loge("kbase: failed to map the tracking page (err=%d)", errno);
+          goto err_free_dev;
+       }
+@@ -545,28 +554,36 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
+    }
+ 
+    if (!kbase_kmod_query_props(fd, &kbase_dev->base.props, &kbase_dev->js0_features)) {
+-      pan_kmod_dev_cleanup(&kbase_dev->base);
+-      goto err_free_dev;
++      goto err_cleanup_dev;
+    }
+ 
+    kbase_dev->next_handle = 1;
+    kbase_queue_init(&kbase_dev->queue);
+ 
+-   /* A dup()ed fd of an existing context answers neither handshake, so CSF is decided by the
+-    * GPU: v10 and later are CSF parts. */
++   /* v10 and later GPUs use CSF queues. */
+    kbase_dev->csf = PAN_ARCH_MAJOR(kbase_dev->base.props.gpu_id) >= 10;
+    if (kbase_dev->csf) {
+       if (!kbase_csf_dev_init(kbase_dev)) {
+-         kbase_queue_finish(kbase_dev);
+-         pan_kmod_dev_cleanup(&kbase_dev->base);
+-         goto err_free_dev;
++         goto err_finish_queue;
+       }
+    } else {
+       kbase_dev->atom_layout = kbase_probe_atom_layout_fd(fd);
++      if (kbase_dev->atom_layout == KBASE_ATOM_INVALID) {
++         mesa_loge("kbase: could not verify the job atom ABI");
++         goto err_finish_queue;
++      }
+    }
+    return &kbase_dev->base;
+ 
++err_finish_queue:
++   kbase_queue_finish(kbase_dev);
++err_cleanup_dev:
++   /* Ownership transfers only on success; callers close fd when creation fails. */
++   kbase_dev->base.flags &= ~PAN_KMOD_DEV_FLAG_OWNS_FD;
++   pan_kmod_dev_cleanup(&kbase_dev->base);
+ err_free_dev:
++   if (kbase_dev->tracking_page != MAP_FAILED)
++      munmap(kbase_dev->tracking_page, 4096);
+    pan_kmod_free(allocator, kbase_dev);
+    return NULL;
+ }
+@@ -578,6 +595,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+ 
+    kbase_csf_dev_finish(kbase_dev);
+    kbase_queue_finish(kbase_dev);
++   if (kbase_dev->tracking_page != MAP_FAILED)
++      munmap(kbase_dev->tracking_page, 4096);
+    pan_kmod_dev_cleanup(dev);
+    pan_kmod_free(dev->allocator, kbase_dev);
+ }
+@@ -636,12 +655,23 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
+  * pan_kmod still wants a u32 handle to key its BO table on, so one is synthesised per device.
+  */
+ 
++static void
++kbase_free_handle(struct pan_kmod_dev *dev, uint64_t gpu_addr)
++{
++   struct kbase_ioctl_mem_free req = {.gpu_addr = gpu_addr};
++   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &req))
++      mesa_loge("kbase: MEM_FREE(0x%" PRIx64 ") failed (err=%d)", gpu_addr, errno);
++}
++
+ static struct pan_kmod_bo *
+ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, uint64_t size,
+                     uint32_t flags)
+ {
+    struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
+ 
++   if (!size || size > UINT64_MAX - 4095)
++      return NULL;
++
+    /* Nothing in the captured traffic shows how to ask for a GPU-uncached mapping on the JM
+     * kernels, and guessing a flag bit there would be silently wrong rather than loudly. Refuse, as
+     * panfrost_kmod does. The CSF UAPI has it (BASE_MEM_UNCACHED_GPU). */
+@@ -655,6 +685,8 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+    if (!bo)
+       return NULL;
+ 
++   bo->prime_fd = -1;
++
+    const uint64_t pages = DIV_ROUND_UP(size, 4096);
+    union kbase_ioctl_mem_alloc req = {
+       .in = {
+@@ -689,21 +721,22 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+    }
+ 
+    bo->exec = exec;
++   bo->same_va = req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP);
+    bo->anchor = NULL;
+ 
+-   if (exec) {
+-      /* The exec zone hands back the address itself. Leave the mapping to whoever wants one:
+-       * this zone allows only a single mmap, so taking an anchor here would spend it. */
++   if (!bo->same_va) {
++      /* A dedicated VA zone returns the address itself and permits one CPU mapping. */
+       bo->gpu_va = req.out.gpu_va;
+    } else {
+-      /* req.out.gpu_va is a cookie. Spend it on the anchor, and the address that comes back is
+-       * the GPU VA. The anchor is never unmapped before bo_free, because unmapping it frees the
+-       * allocation. */
++      /* The returned flags, not EXECUTABLE in the request, identify a cookie.
++       * If MEM_EXEC_INIT was refused, executable allocations can also be SAME_VA.
++       * mmap fixes their real GPU VA; its anchor must outlive all other mappings. */
+       void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                           (off_t)req.out.gpu_va);
+       if (anchor == MAP_FAILED) {
+          mesa_loge("kbase: could not map the anchor for cookie 0x%" PRIx64 " (err=%d)",
+                    (uint64_t)req.out.gpu_va, errno);
++         kbase_free_handle(dev, req.out.gpu_va);
+          pan_kmod_dev_free(dev, bo);
+          return NULL;
+       }
+@@ -721,10 +754,8 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
+ {
+    struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+ 
+-   if (kbase_bo->exec) {
+-      struct kbase_ioctl_mem_free req = {.gpu_addr = kbase_bo->gpu_va};
+-      if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &req))
+-         mesa_loge("kbase: MEM_FREE(0x%" PRIx64 ") failed (err=%d)", kbase_bo->gpu_va, errno);
++   if (!kbase_bo->same_va) {
++      kbase_free_handle(bo->dev, kbase_bo->gpu_va);
+    } else if (kbase_bo->anchor) {
+       /* Dropping the anchor IS the free for a SAME_VA region. MEM_FREE refuses these. */
+       if (munmap(kbase_bo->anchor, bo->size))
+@@ -732,15 +763,16 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
+ 
+    }
+ 
++   if (kbase_bo->prime_fd >= 0)
++      close(kbase_bo->prime_fd);
+    pan_kmod_dev_free(bo->dev, kbase_bo);
+ }
+ 
+ static void *
+ kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
+ {
+-   /* Both zones map at offset = the BO's GPU VA. For an exec BO that is the address the kernel
+-    * returned; for an ordinary one it is the anchor's address, and mapping it again yields a
+-    * second CPU view of the same memory. */
++   /* Both zones map at offset = the real GPU VA. SAME_VA allocations, including
++    * executable fallback allocations, keep an anchor while further CPU views exist. */
+    const off_t offset = container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
+    return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, offset);
+ }
+@@ -748,9 +780,55 @@ kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
+ static int
+ kbase_kmod_bo_export(struct pan_kmod_bo *bo)
+ {
+-   /* kbase memory has no dma-buf of its own to hand out. */
+-   mesa_loge("kbase: bo_export is not implemented");
+-   return -1;
++   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
++   if (kbase_bo->prime_fd < 0 || bo->exclusive_vm) {
++      errno = ENOTSUP;
++      return -1;
++   }
++
++   /* Each export owns a new descriptor; closing the caller's import or a
++    * previous export must not invalidate the BO or any other export. */
++   int fd = fcntl(kbase_bo->prime_fd, F_DUPFD_CLOEXEC, 3);
++   if (fd >= 0)
++      __atomic_fetch_or(&bo->flags, PAN_KMOD_BO_FLAG_EXPORTED, __ATOMIC_RELAXED);
++   return fd;
++}
++
++struct pan_kmod_bo *
++pan_kmod_kbase_bo_alloc_exportable(struct pan_kmod_dev *dev, uint64_t size)
++{
++   if (!size || size > INT64_MAX - 4095) {
++      errno = EINVAL;
++      return NULL;
++   }
++
++   /* kbase allocations cannot be exported. Allocate the shared backing first
++    * and import it instead; never substitute a private BO on heap failure. */
++   int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++   if (heap < 0)
++      return NULL;
++
++   struct dma_heap_allocation_data req = {
++      .len = ALIGN_POT(size, 4096ull),
++      .fd_flags = O_RDWR | O_CLOEXEC,
++   };
++   int ret = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &req);
++   int saved_errno = errno;
++   close(heap);
++   if (ret) {
++      errno = saved_errno;
++      return NULL;
++   }
++   if (req.fd > INT_MAX) {
++      errno = EPROTO;
++      return NULL;
++   }
++
++   struct pan_kmod_bo *bo = pan_kmod_bo_import(dev, req.fd);
++   saved_errno = errno;
++   close(req.fd);
++   errno = saved_errno;
++   return bo;
+ }
+ 
+ static bool
+@@ -771,43 +849,50 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+ {
+    struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
+ 
+-   const off_t size = lseek(fd, 0, SEEK_END);
++   int owned_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++   if (owned_fd < 0)
++      return NULL;
++
++   const off_t size = lseek(owned_fd, 0, SEEK_END);
+    if (size <= 0) {
+       mesa_loge("kbase: invalid dmabuf size");
++      close(owned_fd);
+       return NULL;
+    }
+ 
+    struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
+-   if (!bo)
++   if (!bo) {
++      close(owned_fd);
+       return NULL;
++   }
++   bo->prime_fd = owned_fd;
+ 
+    /* CPU and GPU read/write, SAME_VA. Not COHERENT_LOCAL: that is a property of memory kbase
+     * allocates, and an import is the exporter's. */
+-   int dmabuf = fd;
++   int dmabuf = owned_fd;
+    union kbase_ioctl_mem_import req;
+    memset(&req, 0, sizeof(req));
+    req.in.flags = 0xfull | BASE_MEM_SAME_VA;
+    req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
+    req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
+-   static bool import_40;
+-   int ret = pan_kmod_ioctl(dev->fd, import_40 ? KBASE_IOCTL_MEM_IMPORT_40
+-                                                : KBASE_IOCTL_MEM_IMPORT, &req);
+-   if (ret && errno == ENOTTY && !import_40) {
++   int ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &req);
++   if (ret && errno == ENOTTY)
+       ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT_40, &req);
+-      if (!ret)
+-         import_40 = true;
+-   }
+    if (ret) {
+       mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
++      close(owned_fd);
+       pan_kmod_dev_free(dev, bo);
+       return NULL;
+    }
+ 
+    const uint64_t pages = req.out.va_pages;
+-   if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) || pages * 4096 < size) {
++   if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) ||
++       !pages || pages > UINT64_MAX / 4096 || pages * 4096 < (uint64_t)size) {
+       mesa_loge("kbase: MEM_IMPORT returned flags 0x%" PRIx64 ", %" PRIu64 " pages for %" PRIu64
+                 " bytes; only a SAME_VA import is handled",
+                 (uint64_t)req.out.flags, pages, size);
++      kbase_free_handle(dev, req.out.gpu_va);
++      close(owned_fd);
+       pan_kmod_dev_free(dev, bo);
+       return NULL;
+    }
+@@ -817,14 +902,20 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+    if (anchor == MAP_FAILED) {
+       mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
+                 (uint64_t)req.out.gpu_va, errno);
++      kbase_free_handle(dev, req.out.gpu_va);
++      close(owned_fd);
+       pan_kmod_dev_free(dev, bo);
+       return NULL;
+    }
+ 
+    bo->exec = false;
++   bo->same_va = true;
+    bo->anchor = anchor;
+    bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+-   pan_kmod_bo_init(&bo->base, dev, NULL, pages * 4096, PAN_KMOD_BO_FLAG_IMPORTED,
++   /* Exporter cache maintenance is not implemented by this backend. Keep
++    * imported memory device-local rather than advertising host coherence. */
++   pan_kmod_bo_init(&bo->base, dev, NULL, pages * 4096,
++                    PAN_KMOD_BO_FLAG_IMPORTED | PAN_KMOD_BO_FLAG_NO_MMAP,
+                     p_atomic_inc_return(&kbase_dev->next_handle));
+ 
+    struct pan_kmod_bo **slot = util_sparse_array_get(&dev->handle_to_bo.array, bo->base.handle);
+@@ -1078,7 +1169,7 @@ pan_kmod_kbase_sync_attach_fd(const uint32_t *handles, unsigned count, int fd)
+       struct ks_obj *o = ks_get(handles[i]);
+       /* Only if still submitted: the event thread may have signaled it already. */
+       if (o && o->state == KS_SUBMITTED && o->fd < 0)
+-         o->fd = dup(fd);
++         o->fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    }
+    pthread_mutex_unlock(&ks_lock);
+ }
+@@ -1143,7 +1234,7 @@ pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count)
+          break;
+       }
+       if (fd < 0) {
+-         fd = dup(o->fd);
++         fd = fcntl(o->fd, F_DUPFD_CLOEXEC, 3);
+       } else {
+          struct ks_sync_merge_data m = {.name = "panvk", .fd2 = o->fd};
+          const int r = ioctl(fd, KS_SYNC_IOC_MERGE, &m);
+@@ -1159,6 +1250,24 @@ pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count)
+    return fd;
+ }
+ 
++/* poll error bits are not completion, even if POLLIN is also present. */
++static int
++ks_sync_file_ready(int fd)
++{
++   struct pollfd pfd = {.fd = fd, .events = POLLIN};
++   int ret;
++   do {
++      ret = poll(&pfd, 1, 0);
++   } while (ret < 0 && errno == EINTR);
++   if (ret < 0)
++      return -errno;
++   if (pfd.revents & POLLNVAL)
++      return -EBADF;
++   if (pfd.revents & (POLLERR | POLLHUP))
++      return -EIO;
++   return !!(pfd.revents & POLLIN);
++}
++
+ static uint64_t
+ ks_now(void)
+ {
+@@ -1185,8 +1294,10 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
+          if (!o)
+             return -EINVAL;
+          if (o->state == KS_SUBMITTED && o->external) {
+-            struct pollfd pfd = {.fd = o->fd, .events = POLLIN};
+-            if (o->fd < 0 || poll(&pfd, 1, 0) > 0)
++            const int ready = o->fd < 0 ? -EBADF : ks_sync_file_ready(o->fd);
++            if (ready < 0)
++               return ready;
++            if (ready)
+                ks_set_state(o, KS_SIGNALED, -1);
+             else
+                external = true;
+@@ -1228,6 +1339,26 @@ ks_wait(struct util_sync_provider *p, uint32_t *handles, unsigned n, int64_t tim
+    return ks_ret(ret);
+ }
+ 
++/* Context ordering covers our own submitted atoms, not compositor release fences. */
++int
++pan_kmod_kbase_sync_wait_external(const uint32_t *handles, unsigned count,
++                                  int64_t abs_timeout_ns)
++{
++   int ret = 0;
++   pthread_mutex_lock(&ks_lock);
++   for (unsigned i = 0; i < count && !ret; i++) {
++      struct ks_obj *o = ks_get(handles[i]);
++      if (!o) {
++         ret = -EINVAL;
++      } else if (o->state == KS_SUBMITTED && o->external) {
++         uint32_t handle = handles[i];
++         ret = ks_wait_locked(&handle, 1, abs_timeout_ns, 0, NULL);
++      }
++   }
++   pthread_mutex_unlock(&ks_lock);
++   return ks_ret(ret);
++}
++
+ /* Binary objects only (panvk drops the timeline feature before v10), but the runtime takes this
+  * path for every VK_SYNC_WAIT_PENDING wait because only it carries WAIT_AVAILABLE. */
+ static int
+@@ -1250,18 +1381,27 @@ ks_transfer(struct util_sync_provider *p, uint32_t dst, uint64_t dst_point, uint
+ {
+    pthread_mutex_lock(&ks_lock);
+    struct ks_obj *d = ks_get(dst), *s = ks_get(src);
+-   if (d && s && d != s) {
+-      ks_set_state(d, s->state, s->fd >= 0 ? dup(s->fd) : -1);
+-      d->external = s->external;
+-      pthread_cond_broadcast(&ks_cond);
++   int ret = d && s ? 0 : -EINVAL;
++   if (!ret && d != s) {
++      const int fd = s->fd >= 0 ? fcntl(s->fd, F_DUPFD_CLOEXEC, 3) : -1;
++      if (s->fd >= 0 && fd < 0) {
++         ret = -errno;
++      } else {
++         ks_set_state(d, s->state, fd);
++         d->external = s->external;
++         d->csf_group = s->csf_group;
++         d->csf_seq = s->csf_seq;
++         pthread_cond_broadcast(&ks_cond);
++      }
+    }
+    pthread_mutex_unlock(&ks_lock);
+-   return ks_ret(d && s ? 0 : -EINVAL);
++   return ks_ret(ret);
+ }
+ 
+ static int
+ ks_export_sync_file(struct util_sync_provider *p, uint32_t handle, int *out_fd)
+ {
++   *out_fd = -1;
+    const uint64_t deadline = ks_now() + 10ull * 1000000000ull;
+    pthread_mutex_lock(&ks_lock);
+    /* Wait for the signal operation to be submitted (normally it is already). */
+@@ -1270,7 +1410,7 @@ ks_export_sync_file(struct util_sync_provider *p, uint32_t handle, int *out_fd)
+    if (o && o->state == KS_SUBMITTED) {
+       if (o->fd >= 0) {
+          /* The GPU is still at it: hand out the fence-trigger sync file. */
+-         *out_fd = dup(o->fd);
++         *out_fd = fcntl(o->fd, F_DUPFD_CLOEXEC, 3);
+          pthread_mutex_unlock(&ks_lock);
+          return *out_fd >= 0 ? 0 : ks_ret(-errno);
+       }
+@@ -1294,21 +1434,27 @@ ks_export_sync_file(struct util_sync_provider *p, uint32_t handle, int *out_fd)
+ static int
+ ks_import_sync_file(struct util_sync_provider *p, uint32_t handle, int fd)
+ {
+-   struct pollfd pfd = {.fd = fd, .events = POLLIN};
+-   if (fd < 0 || poll(&pfd, 1, 0) > 0)
++   if (fd == -1)
+       return ks_signal(p, &handle, 1);
+-   const int copy = dup(fd);
++   if (fd < -1)
++      return ks_ret(-EBADF);
++   const int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (copy < 0)
+       return ks_ret(-errno);
++   const int ready = ks_sync_file_ready(copy);
++   if (ready < 0) {
++      close(copy);
++      return ks_ret(ready);
++   }
+    pthread_mutex_lock(&ks_lock);
+    struct ks_obj *o = ks_get(handle);
+    if (o) {
+-      ks_set_state(o, KS_SUBMITTED, copy);
+-      o->external = true;
++      ks_set_state(o, ready ? KS_SIGNALED : KS_SUBMITTED, ready ? -1 : copy);
++      o->external = !ready;
+       pthread_cond_broadcast(&ks_cond);
+-   } else {
+-      close(copy);
+    }
++   if (!o || ready)
++      close(copy);
+    pthread_mutex_unlock(&ks_lock);
+    return ks_ret(o ? 0 : -EINVAL);
+ }
+@@ -1386,79 +1532,8 @@ pan_kmod_kbase_sync_provider(void)
+  * completion event, which fixes both structures at once against the same evidence.
+  */
+ 
+-struct kbase_ioctl_job_submit {
+-   uint64_t addr;
+-   uint32_t nr_atoms;
+-   uint32_t stride;
+-};
+-
+-struct kbase_jd_dependency {
+-   uint8_t atom_id;
+-   uint8_t dependency_type;
+-};
+-
+-/* The atom, as the code below fills it: base_jd_atom_v2's fields. What goes to the kernel is 64
+- * bytes either way, laid out as kbase_kmod_dev::atom_layout says (kbase_pack_atoms). */
+-struct kbase_jd_atom {
+-   uint64_t jc;
+-   uint64_t udata[2];
+-   uint64_t extres_list;
+-   uint16_t nr_extres;
+-   uint8_t jit_id[2];
+-   struct kbase_jd_dependency pre_dep[2];
+-   uint8_t atom_number;
+-   int8_t prio;
+-   uint8_t device_nr;
+-   uint8_t jobslot;
+-   uint32_t core_req;
+-};
+-static_assert(sizeof(struct kbase_jd_atom) == 48, "base_jd_atom_v2 up to renderpass_id");
+-
+-/* kbase picks the atom layout by the stride alone, and 64 bytes means two different things:
+- *  - ARM's kbase: base_jd_atom, a u64 seq_nr and then the v2 fields, renderpass_id, padding[7].
+- *    The vendor driver sends this on the Exynos 9820 (captured).
+- *  - MediaTek's kbase with CONFIG_MALI_MTK_GPU_BM_JM: base_jd_atom_v2 grows a u32 frame_nr at
+- *    the end, which makes IT 64 bytes, so a 64-byte atom is read as v2 with no seq_nr. A
+- *    seq_nr-first atom was then read 8 bytes off (Galaxy Tab A11, Helio G99): the event echoed
+- *    the jc as udata[0], every atom number read as 0, and the second atom of a submit waited
+- *    forever in JOB_SUBMIT for "atom 0" to be free. 48 (the old v2 layout) is refused there.
+- * Which one a kernel uses is measured once per context (kbase_probe_atom_layout). */
+-enum kbase_atom_layout {
+-   KBASE_ATOM_SEQ_NR_FIRST = 0,
+-   KBASE_ATOM_V2_FRAME_NR,
+-};
+-#define KBASE_ATOM_STRIDE 64
+-
+-static void
+-kbase_pack_atoms(enum kbase_atom_layout layout, const struct kbase_jd_atom *in, unsigned n,
+-                 uint8_t *out)
+-{
+-   memset(out, 0, (size_t)n * KBASE_ATOM_STRIDE);
+-   for (unsigned i = 0; i < n; i++) {
+-      /* seq_nr stays 0: the kernel only uses it for its own tracing. */
+-      uint8_t *dst = out + (size_t)i * KBASE_ATOM_STRIDE;
+-      memcpy(layout == KBASE_ATOM_SEQ_NR_FIRST ? dst + 8 : dst, &in[i], sizeof(in[i]));
+-   }
+-}
+-
+-
+-
+-/* 24 bytes, and the read that returned two of them for a two-atom frame returned exactly 48. */
+-struct kbase_jd_event {
+-   uint32_t event_code;
+-   uint8_t atom_number;
+-   uint8_t padding[3];
+-   uint64_t udata[2];
+-};
+-static_assert(sizeof(struct kbase_jd_event) == 24, "two events came back as 48 bytes");
+-
+ #define KBASE_IOCTL_JOB_SUBMIT _IOW(KBASE_IOCTL_TYPE, 2, struct kbase_ioctl_job_submit)
+ 
+-/* The only event code seen, on every atom that completed correctly. Anything else is reported
+- * rather than interpreted: a table of fault codes we have not observed would be a guess, and the
+- * number itself is what a reader needs. */
+-#define KBASE_JD_EVENT_DONE 1
+-
+ bool
+ pan_kmod_dev_is_kbase(const struct pan_kmod_dev *dev)
+ {
+@@ -1488,56 +1563,55 @@ pan_kmod_dev_is_kbase(const struct pan_kmod_dev *dev)
+ #define KBASE_JD_DEP_ORDER              2u
+ #define KBASE_JD_REQ_SOFT_FENCE_TRIGGER 0x202u /* BASE_JD_REQ_SOFT_JOB | 0x2 */
+ #define KBASE_ATOM_TAG                  0x50414e564bull /* "PANVK", comes back in the event */
+-#define KBASE_ATOM_PROBE_TAG            0x45424f5250ull /* "PROBE" */
+ 
+-/* Which 64-byte atom layout this kernel reads (see enum kbase_atom_layout): one dependency-only
+- * atom (no job chain, nothing reaches the GPU) is submitted seq_nr-first, and the completion
+- * event says how it was read. udata comes back verbatim from wherever the kernel took it: in
+- * place if the layout matched, shifted by the 8 bytes of seq_nr if the kernel read it as v2
+- * (udata[0] is then the jc, 0, and udata[1] the tag). Runs before the event thread exists. */
+-static enum kbase_atom_layout
+-kbase_probe_atom_layout(int fd)
++static int
++kbase_probe_submit(void *data, const uint8_t packed[KBASE_ATOM_STRIDE])
+ {
+-   struct kbase_jd_atom a = {
+-      .udata = {KBASE_ATOM_PROBE_TAG, 0},
+-      .atom_number = 1,
+-      /* core_req 0: BASE_JD_REQ_DEP, an atom that only orders others. */
+-   };
+-   uint8_t packed[KBASE_ATOM_STRIDE];
+-   kbase_pack_atoms(KBASE_ATOM_SEQ_NR_FIRST, &a, 1, packed);
++   const int fd = *(const int *)data;
+    struct kbase_ioctl_job_submit req = {
+       .addr = (uintptr_t)packed, .nr_atoms = 1, .stride = KBASE_ATOM_STRIDE};
+-   if (pan_kmod_ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &req)) {
+-      mesa_logw("kbase: atom layout probe refused (err=%d), assuming seq_nr first", errno);
+-      return KBASE_ATOM_SEQ_NR_FIRST;
+-   }
++   return pan_kmod_ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &req);
++}
+ 
+-   for (unsigned tries = 0; tries < 20; tries++) {
+-      struct pollfd pfd = {.fd = fd, .events = POLLIN};
+-      if (poll(&pfd, 1, 50) <= 0)
+-         continue;
+-      struct kbase_jd_event ev[4];
+-      const ssize_t n = read(fd, ev, sizeof(ev));
+-      for (ssize_t i = 0; n > 0 && i < n / (ssize_t)sizeof(ev[0]); i++) {
+-         if (ev[i].udata[0] == KBASE_ATOM_PROBE_TAG)
+-            return KBASE_ATOM_SEQ_NR_FIRST;
+-         if (ev[i].udata[1] == KBASE_ATOM_PROBE_TAG)
+-            return KBASE_ATOM_V2_FRAME_NR;
+-      }
+-   }
+-   mesa_logw("kbase: no event for the atom layout probe, assuming seq_nr first");
+-   return KBASE_ATOM_SEQ_NR_FIRST;
++static int
++kbase_probe_wait(void *data, unsigned timeout_ms)
++{
++   struct pollfd pfd = {.fd = *(const int *)data, .events = POLLIN};
++   const int ret = poll(&pfd, 1, timeout_ms);
++   if (ret < 0)
++      return errno == EINTR ? KBASE_PROBE_RETRY : KBASE_PROBE_ERROR;
++   if (!ret)
++      return 0;
++   if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
++      return KBASE_PROBE_ERROR;
++   return pfd.revents & POLLIN ? 1 : KBASE_PROBE_ERROR;
+ }
+ 
+ static int
++kbase_probe_receive(void *data, void *out, unsigned size)
++{
++   const ssize_t ret = read(*(const int *)data, out, size);
++   if (ret < 0)
++      return errno == EINTR || errno == EAGAIN ? KBASE_PROBE_RETRY : KBASE_PROBE_ERROR;
++   return (int)ret;
++}
++
++static enum kbase_atom_layout
+ kbase_probe_atom_layout_fd(int fd)
+ {
+-   return kbase_probe_atom_layout(fd);
++   const struct kbase_atom_probe_io io = {
++      .data = &fd,
++      .submit = kbase_probe_submit,
++      .wait = kbase_probe_wait,
++      .receive = kbase_probe_receive,
++   };
++   return kbase_probe_atom_layout(&io);
+ }
+ 
+ 
+ struct kbase_sub {
+    uint64_t seq;
++   uint64_t event_seq;
+    unsigned pending;
+    bool ok;
+    pan_kmod_kbase_done_cb done;
+@@ -1589,6 +1663,11 @@ kbase_event_thread(void *arg)
+             mesa_loge("kbase: event for atom %u, which is not in flight", an);
+             continue;
+          }
++         /* Atom numbers are reused; both echoed words must identify this use. */
++         if (ev[i].udata[1] != sub->event_seq) {
++            mesa_loge("kbase: stale completion for atom %u", an);
++            continue;
++         }
+          q->owner[an] = NULL;
+          q->free_atoms++;
+          for (unsigned t = 0; t < PAN_KMOD_KBASE_NR_TRACKS; t++) {
+@@ -1744,10 +1823,11 @@ pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev, const struct pan_kmod_kbas
+       pthread_mutex_unlock(&q->lock);
+       return 0;
+    }
+-   *sub = (struct kbase_sub){.seq = seq, .pending = split ? nr_atoms : need, .ok = true,
++   *sub = (struct kbase_sub){.seq = seq, .event_seq = seq,
++                             .pending = split ? nr_atoms : need, .ok = true,
+                              .done = done, .data = data};
+    if (split)
+-      *fsub = (struct kbase_sub){.pending = 1, .ok = true};
++      *fsub = (struct kbase_sub){.event_seq = seq, .pending = 1, .ok = true};
+ 
+    uint8_t real[PAN_KMOD_KBASE_MAX_ATOMS + 1];
+    uint8_t rel_to_real[256] = {0};
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+index c2a915f9f9c45158e0bb8391dc865462f9a648b4..0e33245a2095a03141666eb546f6dcf30a89724b 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -66,6 +66,12 @@ struct pan_kmod_kbase_atom {
+  * kernel returns SUCCESS for DRM ioctls it does not implement. */
+ bool pan_kmod_dev_is_kbase(const struct pan_kmod_dev *dev);
+ 
++/* Allocate device-local shared backing from /dev/dma_heap/system and import it
++ * into kbase. The caller owns the BO; failure never falls back to private memory.
++ * CPU mapping needs exporter cache maintenance and is deliberately unavailable. */
++struct pan_kmod_bo *pan_kmod_kbase_bo_alloc_exportable(struct pan_kmod_dev *dev,
++                                                     uint64_t size);
++
+ /* Sync objects for kbase, which has none: binary objects kept in this process, with the DRM
+  * syncobj semantics Mesa's runtime expects (see kbase_kmod.c). Each call returns a new provider
+  * over the same process-wide table; finalize frees the provider, not the objects. */
+@@ -105,6 +111,11 @@ bool pan_kmod_kbase_submit(struct pan_kmod_dev *dev,
+  * submitted a sync file that signals with the GPU work, for sync file exports. */
+ void pan_kmod_kbase_sync_submitted(const uint32_t *handles, unsigned count);
+ void pan_kmod_kbase_sync_attach_fd(const uint32_t *handles, unsigned count, int fd);
++/* After WAIT_AVAILABLE, wait for imported sync files to actually signal.
++ * Internal submissions remain asynchronous: they are ordered on this context. */
++int pan_kmod_kbase_sync_wait_external(const uint32_t *handles, unsigned count,
++                                      int64_t abs_timeout_ns);
++
+ /* One sync file for all of handles: -1 when all are signaled, -2 when one of them has no sync
+  * file to stand for it (not submitted yet, or submitted without one). */
+ int pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count);
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index e5dd67fc0cdca84d210ab6734023bcb4e1708706..93b948e9c67aa095fe7907149e0d18e9c6dc7458 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -34,3 +34,11 @@ libpankmod_dep = declare_dependency(
+   include_directories: [inc_include, libpankmod_lib_inc],
+   dependencies: [dep_libdrm],
+ )
++
++if with_tests
++  test('kbase-jm-abi', executable(
++    'kbase-jm-abi-test',
++    'tests/kbase_jm_abi_test.c',
++    c_args : ['-DKBASE_ABI_TEST_NATIVE'],
++  ))
++endif
+diff --git a/src/panfrost/lib/kmod/tests/kbase_jm_abi_test.c b/src/panfrost/lib/kmod/tests/kbase_jm_abi_test.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8067131a5c7d7fb01298a5da50499bc789f3b546
+--- /dev/null
++++ b/src/panfrost/lib/kmod/tests/kbase_jm_abi_test.c
+@@ -0,0 +1,216 @@
++/* Copyright 2026 XclipseTools
++ * SPDX-License-Identifier: MIT
++ * Exercises the production header. All submission/event I/O is mocked.
++ */
++#include <stddef.h>
++#include "../kbase_jm_abi.h"
++
++#ifdef KBASE_ABI_TEST_NATIVE
++#include <stdio.h>
++#endif
++
++#ifdef KBASE_ABI_TEST_FREESTANDING
++void *memset(void *dst, int value, size_t n)
++{
++   uint8_t *d = dst;
++   while (n--) *d++ = (uint8_t)value;
++   return dst;
++}
++void *memcpy(void *dst, const void *src, size_t n)
++{
++   uint8_t *d = dst;
++   const uint8_t *s = src;
++   while (n--) *d++ = *s++;
++   return dst;
++}
++int memcmp(const void *a, const void *b, size_t n)
++{
++   const uint8_t *x = a, *y = b;
++   for (size_t i = 0; i < n; i++)
++      if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
++   return 0;
++}
++__declspec(dllexport)
++#endif
++uint32_t T70KbaseAbiAssertionCount;
++#define CHECK(expr) do { T70KbaseAbiAssertionCount++; if (!(expr)) return __LINE__; } while (0)
++
++struct mock_io {
++   uint8_t events[4 * sizeof(struct kbase_jd_event)];
++   int submit_result, wait_result, receive_result;
++   unsigned submit_calls, wait_calls, receive_calls;
++   unsigned wait_retries, receive_retries;
++   int invalid_call;
++};
++
++static int
++submit(void *data, const uint8_t packed[KBASE_ATOM_STRIDE])
++{
++   struct mock_io *m = data;
++   uint8_t expected[64] = {0};
++   const uint64_t tag = KBASE_ATOM_PROBE_TAG;
++   memcpy(expected + 16, &tag, sizeof(tag));
++   expected[48] = 1;
++   if (++m->submit_calls != 1 || memcmp(packed, expected, sizeof(expected)))
++      m->invalid_call = 1;
++   return m->submit_result;
++}
++
++static int
++wait_event(void *data, unsigned timeout_ms)
++{
++   struct mock_io *m = data;
++   m->wait_calls++;
++   if (timeout_ms != 50) m->invalid_call = 1;
++   return m->wait_calls <= m->wait_retries ? KBASE_PROBE_RETRY : m->wait_result;
++}
++
++static int
++receive(void *data, void *out, unsigned size)
++{
++   struct mock_io *m = data;
++   m->receive_calls++;
++   if (size != sizeof(m->events)) m->invalid_call = 1;
++   if (m->receive_calls <= m->receive_retries) return KBASE_PROBE_RETRY;
++   if (m->receive_result > 0 && (unsigned)m->receive_result <= size)
++      memcpy(out, m->events, (unsigned)m->receive_result);
++   return m->receive_result;
++}
++
++static enum kbase_atom_layout
++probe(struct mock_io *m)
++{
++   const struct kbase_atom_probe_io io = {
++      .data = m, .submit = submit, .wait = wait_event, .receive = receive,
++   };
++   return kbase_probe_atom_layout(&io);
++}
++
++static struct mock_io
++fixture(enum kbase_atom_layout layout)
++{
++   struct mock_io m = {.wait_result = 1, .receive_result = 24};
++   struct kbase_jd_event ev = {.event_code = KBASE_JD_EVENT_DONE};
++   ev.atom_number = layout == KBASE_ATOM_SEQ_NR_FIRST ? 1 : 0;
++   ev.udata[layout == KBASE_ATOM_SEQ_NR_FIRST ? 0 : 1] = KBASE_ATOM_PROBE_TAG;
++   /* Kernel event padding is unspecified. */
++   memset(ev.padding, 0xa5, sizeof(ev.padding));
++   memcpy(m.events, &ev, sizeof(ev));
++   return m;
++}
++
++/* Used by the original-binary comparison runner; no device I/O. */
++void
++T70KbasePack(int layout, const struct kbase_jd_atom *in, unsigned n, uint8_t *out)
++{
++   kbase_pack_atoms((enum kbase_atom_layout)layout, in, n, out);
++}
++
++int
++T70KbaseProbeCompletion(const uint8_t *bytes, unsigned size)
++{
++   struct mock_io m = {.wait_result = 1, .receive_result = (int)size};
++   if (size > sizeof(m.events)) return KBASE_ATOM_INVALID;
++   if (size) memcpy(m.events, bytes, size);
++   return probe(&m);
++}
++
++int
++TestMain(void)
++{
++   T70KbaseAbiAssertionCount = 0;
++   CHECK(offsetof(struct kbase_jd_atom, jc) == 0);
++   CHECK(offsetof(struct kbase_jd_atom, udata) == 8);
++   CHECK(offsetof(struct kbase_jd_atom, extres_list) == 24);
++   CHECK(offsetof(struct kbase_jd_atom, nr_extres) == 32);
++   CHECK(offsetof(struct kbase_jd_atom, jit_id) == 34);
++   CHECK(offsetof(struct kbase_jd_atom, pre_dep) == 36);
++   CHECK(offsetof(struct kbase_jd_atom, atom_number) == 40);
++   CHECK(offsetof(struct kbase_jd_atom, prio) == 41);
++   CHECK(offsetof(struct kbase_jd_atom, device_nr) == 42);
++   CHECK(offsetof(struct kbase_jd_atom, jobslot) == 43);
++   CHECK(offsetof(struct kbase_jd_atom, core_req) == 44);
++   for (int layout = 0; layout <= 1; layout++) {
++      struct kbase_jd_atom in[256];
++      uint8_t guarded[256 * KBASE_ATOM_STRIDE + 32];
++      for (unsigned i = 0; i < 256; i++) {
++         in[i] = (struct kbase_jd_atom){
++            .jc = UINT64_C(0x1234567800000080) + i * 128,
++            .udata = {UINT64_C(0xfedcba9800000000) | i, UINT64_C(0xabcdef0000000000) | i},
++            .extres_list = UINT64_C(0x8877665500000000) + i * 16,
++            .nr_extres = (uint16_t)(i * 257),
++            .jit_id = {(uint8_t)i, (uint8_t)(i + 1)},
++            .pre_dep = {{(uint8_t)(i - 1), 1}, {(uint8_t)(i + 1), 2}},
++            .atom_number = (uint8_t)i, .prio = (int8_t)i,
++            .device_nr = (uint8_t)(i ^ 0xa5), .jobslot = (uint8_t)(i ^ 0x5a),
++            .core_req = UINT32_C(0x88770000) | i,
++         };
++      }
++      memset(guarded, 0xa5, sizeof(guarded));
++      kbase_pack_atoms((enum kbase_atom_layout)layout, in, 256, guarded + 16);
++      for (unsigned i = 0; i < 16; i++) {
++         CHECK(guarded[i] == 0xa5);
++         CHECK(guarded[sizeof(guarded) - 1 - i] == 0xa5);
++      }
++      for (unsigned i = 0; i < 256; i++) {
++         const uint8_t *p = guarded + 16 + i * 64;
++         unsigned offset = layout == KBASE_ATOM_SEQ_NR_FIRST ? 8 : 0;
++         CHECK(memcmp(p + offset, &in[i], sizeof(in[i])) == 0);
++         for (unsigned j = 0; j < offset; j++) CHECK(p[j] == 0);
++         for (unsigned j = offset + sizeof(in[i]); j < 64; j++) CHECK(p[j] == 0);
++      }
++      struct mock_io m = fixture((enum kbase_atom_layout)layout);
++      CHECK(probe(&m) == layout);
++      CHECK(!m.invalid_call && m.submit_calls == 1 && m.wait_calls == 1 && m.receive_calls == 1);
++      for (unsigned retries = 0; retries <= 20; retries++) {
++         m = fixture((enum kbase_atom_layout)layout); m.wait_retries = retries;
++         CHECK(probe(&m) == (retries == 20 ? KBASE_ATOM_INVALID : layout));
++         CHECK(m.wait_calls == (retries == 20 ? 20 : retries + 1));
++         CHECK(m.receive_calls == (retries == 20 ? 0 : 1));
++         CHECK(!m.invalid_call);
++         m = fixture((enum kbase_atom_layout)layout); m.receive_retries = retries;
++         CHECK(probe(&m) == (retries == 20 ? KBASE_ATOM_INVALID : layout));
++         CHECK(m.receive_calls == (retries == 20 ? 20 : retries + 1));
++         CHECK(!m.invalid_call);
++      }
++      /* Every bit of the echo, atom number, and success code is significant. */
++      for (unsigned byte = 0; byte < 24; byte++) {
++         if (byte >= 5 && byte <= 7) continue;
++         for (unsigned bit = 0; bit < 8; bit++) {
++            m = fixture((enum kbase_atom_layout)layout); m.events[byte] ^= 1u << bit;
++            CHECK(probe(&m) == KBASE_ATOM_INVALID);
++            CHECK(!m.invalid_call);
++         }
++      }
++   }
++   for (int result = -5; result <= 100; result++) {
++      if (result == 24 || result == KBASE_PROBE_RETRY) continue;
++      struct mock_io m = fixture(KBASE_ATOM_V2_FRAME_NR); m.receive_result = result;
++      CHECK(probe(&m) == KBASE_ATOM_INVALID);
++      CHECK(m.receive_calls == 1 && !m.invalid_call);
++   }
++   for (int result = -5; result <= 5; result++) {
++      if (!result) continue;
++      struct mock_io m = fixture(KBASE_ATOM_V2_FRAME_NR); m.submit_result = result;
++      CHECK(probe(&m) == KBASE_ATOM_INVALID);
++      CHECK(m.submit_calls == 1 && !m.wait_calls && !m.receive_calls && !m.invalid_call);
++   }
++   for (int result = -5; result <= 5; result++) {
++      if (result == 1) continue;
++      struct mock_io m = fixture(KBASE_ATOM_V2_FRAME_NR); m.wait_result = result;
++      CHECK(probe(&m) == KBASE_ATOM_INVALID);
++      CHECK(m.wait_calls == (result == 0 || result == KBASE_PROBE_RETRY ? 20 : 1));
++      CHECK(!m.receive_calls && !m.invalid_call);
++   }
++   return 0;
++}
++
++#ifdef KBASE_ABI_TEST_NATIVE
++int main(void)
++{
++   int line = TestMain();
++   if (line) fprintf(stderr, "kbase ABI test failed at line %d\n", line);
++   else printf("kbase JM ABI: %u assertions passed (mock I/O)\n", T70KbaseAbiAssertionCount);
++   return line != 0;
++}
++#endif
+diff --git a/src/panfrost/lib/kmod/tests/kbase_memory_test.c b/src/panfrost/lib/kmod/tests/kbase_memory_test.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..53e78d6d5230aa375097fa3dd341f7e667175dc0
+--- /dev/null
++++ b/src/panfrost/lib/kmod/tests/kbase_memory_test.c
+@@ -0,0 +1,408 @@
++/* Copyright 2026 XclipseTools
++ * SPDX-License-Identifier: MIT
++ * Compile the actual backend and retain its allocation/map/free paths. Kernel
++ * allocation/mapping, BO-registry growth and logging services are mocked.
++ */
++#include "../kbase_kmod.c"
++#include <stdarg.h>
++
++uint32_t T70KbaseMemoryAssertionCount;
++int TestMain(void);
++#define CHECK(x) do { T70KbaseMemoryAssertionCount++; if (!(x)) return __LINE__; } while (0)
++
++static struct kbase_kmod_dev device;
++static struct kbase_kmod_bo object;
++static struct pan_kmod_bo *registry_slot;
++static uint64_t returned_flags, returned_handle, returned_pages, expected_pages, expected_flags;
++static uint64_t expected_commit, expected_extension, last_map_offset, freed_handle;
++static unsigned object_allocs, object_frees, alloc_ioctls, import_ioctls, free_ioctls, maps, unmaps;
++static unsigned logs, invalid_call;
++static bool fail_object, fail_alloc, fail_map, fail_registry;
++static unsigned fd_dups, fd_closes, exports, heap_opens, heap_ioctls, public_imports;
++static unsigned exported_live;
++static bool source_live, owned_live, heap_live;
++static bool fail_dup, fail_export, fail_heap_open, fail_heap_alloc, legacy_only, fail_import_40;
++static off_t import_size;
++static int mock_errno;
++static void *const anchor = (void *)(uintptr_t)UINT64_C(0x120000000);
++static void *const view = (void *)(uintptr_t)UINT64_C(0x130000000);
++
++void *memset(void *dst, int value, size_t size)
++{
++   volatile uint8_t *d = dst;
++   while (size--) *d++ = (uint8_t)value;
++   return dst;
++}
++void *memcpy(void *dst, const void *src, size_t size)
++{
++   volatile uint8_t *d = dst;
++   const volatile uint8_t *s = src;
++   while (size--) *d++ = *s++;
++   return dst;
++}
++int *__errno_location(void) { return &mock_errno; }
++char *strerror(int error)
++{
++   (void)error; invalid_call++;
++   return "unexpected error formatting";
++}
++void mesa_log(enum mesa_log_level level, const char *tag, const char *format, ...)
++{
++   (void)level; (void)tag; (void)format; logs++;
++}
++
++static void *
++zalloc(const struct pan_kmod_allocator *allocator, size_t size, bool transient)
++{
++   (void)allocator;
++   if (size != sizeof(object) || transient || object_allocs++) invalid_call++;
++   if (fail_object) return NULL;
++   memset(&object, 0, sizeof(object));
++   return &object;
++}
++static void
++release(const struct pan_kmod_allocator *allocator, void *data)
++{
++   (void)allocator;
++   if (data != &object || object_frees++) invalid_call++;
++}
++static const struct pan_kmod_allocator allocator = {.zalloc = zalloc, .free = release};
++
++int drmIoctl(int fd, unsigned long request, void *arg)
++{
++   if (fd != 7) invalid_call++;
++   if (request == KBASE_IOCTL_MEM_ALLOC) {
++      union kbase_ioctl_mem_alloc *req = arg;
++      alloc_ioctls++;
++      if (req->in.va_pages != expected_pages || req->in.commit_pages != expected_commit ||
++          req->in.extension != expected_extension || req->in.flags != expected_flags) invalid_call++;
++      if (fail_alloc) { mock_errno = ENOMEM; return -1; }
++      req->out.flags = returned_flags; req->out.gpu_va = returned_handle;
++      return 0;
++   }
++   if (request == KBASE_IOCTL_MEM_IMPORT || request == KBASE_IOCTL_MEM_IMPORT_40) {
++      union kbase_ioctl_mem_import *req = arg;
++      import_ioctls++;
++      if (req->in.flags != (0xf | BASE_MEM_SAME_VA) || req->in.type != 2 || req->in.padding ||
++          *(int *)(uintptr_t)req->in.phandle != 889 || !owned_live) invalid_call++;
++      if ((request == KBASE_IOCTL_MEM_IMPORT && legacy_only) ||
++          (request == KBASE_IOCTL_MEM_IMPORT_40 && fail_import_40)) {
++         mock_errno = ENOTTY; return -1;
++      }
++      if (fail_alloc) { mock_errno = ENOMEM; return -1; }
++      req->out.flags = returned_flags; req->out.gpu_va = returned_handle; req->out.va_pages = returned_pages;
++      return 0;
++   }
++   if (request == KBASE_IOCTL_MEM_FREE) {
++      free_ioctls++;
++      freed_handle = ((struct kbase_ioctl_mem_free *)arg)->gpu_addr;
++      if (freed_handle != returned_handle) invalid_call++;
++      return 0;
++   }
++   invalid_call++;
++   return -1;
++}
++
++void *mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset)
++{
++   maps++; last_map_offset = (uint64_t)offset;
++   if (addr || size != expected_pages * 4096 || prot != (PROT_READ | PROT_WRITE) ||
++       flags != MAP_SHARED || fd != 7) invalid_call++;
++   if (fail_map) { mock_errno = ENOMEM; return MAP_FAILED; }
++   return maps == 1 ? anchor : view;
++}
++int munmap(void *addr, size_t size)
++{
++   unmaps++;
++   if (addr != anchor || size != expected_pages * 4096) invalid_call++;
++   return 0;
++}
++off_t lseek(int fd, off_t offset, int whence)
++{
++   if (fd != 889 || !owned_live || offset || whence != SEEK_END) invalid_call++;
++   return import_size;
++}
++int fcntl(int fd, int command, ...)
++{
++   va_list args;
++   va_start(args, command);
++   int minimum = va_arg(args, int);
++   va_end(args);
++   if (command != F_DUPFD_CLOEXEC || minimum != 3) invalid_call++;
++   if (fd == 888) {
++      fd_dups++;
++      if (!source_live || owned_live) invalid_call++;
++      if (fail_dup) { mock_errno = EMFILE; return -1; }
++      owned_live = true;
++      return 889;
++   }
++   if (fd == 889) {
++      if (!owned_live) invalid_call++;
++      if (fail_export) { mock_errno = EMFILE; return -1; }
++      if (exports >= 16) { invalid_call++; return -1; }
++      exported_live |= 1U << exports;
++      return 900 + exports++;
++   }
++   invalid_call++;
++   return -1;
++}
++int close(int fd)
++{
++   fd_closes++;
++   if (fd == 888) {
++      if (!source_live) invalid_call++;
++      source_live = false;
++   } else if (fd == 889) {
++      if (!owned_live) invalid_call++;
++      owned_live = false;
++   } else if (fd == 777) {
++      if (!heap_live) invalid_call++;
++      heap_live = false;
++   } else if (fd >= 900 && fd < 916) {
++      unsigned bit = 1U << (fd - 900);
++      if (!(exported_live & bit)) invalid_call++;
++      exported_live &= ~bit;
++   } else {
++      invalid_call++;
++   }
++   return 0;
++}
++int open(const char *path, int flags, ...)
++{
++   const char name[] = "/dev/dma_heap/system";
++   heap_opens++;
++   for (unsigned i = 0; i < sizeof(name); i++)
++      if (path[i] != name[i]) { invalid_call++; break; }
++   if (flags != (O_RDONLY | O_CLOEXEC | O_NOFOLLOW) || heap_live) invalid_call++;
++   if (fail_heap_open) { mock_errno = ENOENT; return -1; }
++   heap_live = true;
++   return 777;
++}
++int ioctl(int fd, unsigned long request, ...)
++{
++   va_list args;
++   va_start(args, request);
++   struct dma_heap_allocation_data *req = va_arg(args, struct dma_heap_allocation_data *);
++   va_end(args);
++   heap_ioctls++;
++   if (fd != 777 || !heap_live || request != DMA_HEAP_IOCTL_ALLOC ||
++       req->len != expected_pages * 4096 || req->fd || req->heap_flags ||
++       req->fd_flags != (O_RDWR | O_CLOEXEC)) invalid_call++;
++   if (fail_heap_alloc) { mock_errno = ENOMEM; return -1; }
++   if (source_live) invalid_call++;
++   source_live = true;
++   req->fd = 888;
++   return 0;
++}
++struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
++{
++   public_imports++;
++   if (dev != &device.base || fd != 888) invalid_call++;
++   return kbase_kmod_bo_import(dev, fd);
++}
++void *_util_sparse_array_get_slow(struct util_sparse_array *array, uint64_t index)
++{
++   if (array != &device.base.handle_to_bo.array || index != 2) invalid_call++;
++   return fail_registry ? NULL : &registry_slot;
++}
++
++static void
++reset(void)
++{
++   memset(&device, 0, sizeof(device));
++   memset(&object, 0, sizeof(object));
++   registry_slot = NULL;
++   device.base.allocator = &allocator; device.base.fd = 7; device.next_handle = 1;
++   returned_flags = KBASE_MEM_FLAGS_RW; returned_handle = 0x41000; returned_pages = 2;
++   expected_pages = expected_commit = 2; expected_flags = KBASE_MEM_FLAGS_RW; expected_extension = 0;
++   object_allocs = object_frees = alloc_ioctls = import_ioctls = free_ioctls = maps = unmaps = 0;
++   logs = invalid_call = 0; last_map_offset = freed_handle = 0;
++   fail_object = fail_alloc = fail_map = fail_registry = false;
++   fd_dups = fd_closes = exports = heap_opens = heap_ioctls = public_imports = 0;
++   exported_live = 0; source_live = true; owned_live = heap_live = false;
++   fail_dup = fail_export = fail_heap_open = fail_heap_alloc = legacy_only = fail_import_40 = false;
++   import_size = 4097; mock_errno = 0;
++}
++
++int TestMain(void)
++{
++   T70KbaseMemoryAssertionCount = 0;
++   for (unsigned executable = 0; executable < 2; executable++) {
++      for (unsigned backing = 0; backing < 4; backing++) {
++         for (unsigned coherent = 0; coherent < 2; coherent++) {
++            reset();
++            uint32_t flags = executable ? PAN_KMOD_BO_FLAG_EXECUTABLE : 0;
++            expected_flags = executable ? KBASE_MEM_FLAGS_EXEC : KBASE_MEM_FLAGS_RW;
++            returned_flags = (executable ? 0x17 : 0x84f) |
++               (backing & 1 ? BASE_MEM_SAME_VA : 0) | (backing & 2 ? BASE_MEM_NEED_MMAP : 0);
++            bool same_va = backing != 0;
++            if (!same_va) returned_handle = UINT64_C(0x7f00001000);
++            device.base.props.is_io_coherent = coherent;
++            struct pan_kmod_vm *vm = (struct pan_kmod_vm *)(uintptr_t)0x111111;
++            struct pan_kmod_bo *bo = kbase_kmod_bo_alloc(&device.base, vm, 4097, flags);
++            CHECK(bo == &object.base);
++            CHECK(bo->size == 8192 && bo->handle == 2 && bo->dev == &device.base && bo->exclusive_vm == vm);
++            CHECK(bo->flags == (flags | (coherent ? PAN_KMOD_BO_FLAG_IO_COHERENT : 0)));
++            CHECK(bo->refcnt == 1 && object.exec == !!executable && object.same_va == same_va);
++            CHECK(object.gpu_va == (same_va ? (uintptr_t)anchor : returned_handle));
++            CHECK(object.anchor == (same_va ? anchor : NULL));
++            CHECK(maps == (same_va ? 1 : 0) && alloc_ioctls == 1 && !free_ioctls && !object_frees);
++            if (same_va) CHECK(last_map_offset == returned_handle);
++            CHECK(kbase_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL) == (same_va ? view : anchor));
++            CHECK(last_map_offset == object.gpu_va);
++            kbase_kmod_bo_free(bo);
++            CHECK(free_ioctls == (same_va ? 0 : 1));
++            CHECK(unmaps == (same_va ? 1 : 0) && object_frees == 1);
++            CHECK(!invalid_call && !logs);
++         }
++      }
++   }
++   for (unsigned executable = 0; executable < 2; executable++) {
++      for (unsigned backing = 1; backing < 4; backing++) {
++         reset();
++         expected_flags = executable ? KBASE_MEM_FLAGS_EXEC : KBASE_MEM_FLAGS_RW;
++         returned_flags |= (backing & 1 ? BASE_MEM_SAME_VA : 0) | (backing & 2 ? BASE_MEM_NEED_MMAP : 0);
++         fail_map = true;
++         CHECK(!kbase_kmod_bo_alloc(&device.base, NULL, 4097, executable ? PAN_KMOD_BO_FLAG_EXECUTABLE : 0));
++         CHECK(object_allocs == 1 && alloc_ioctls == 1 && maps == 1 && object_frees == 1);
++         CHECK(free_ioctls == 1 && freed_handle == returned_handle && !unmaps && !invalid_call);
++      }
++   }
++   const uint64_t invalid_sizes[] = {0, UINT64_MAX, UINT64_MAX-1, UINT64_MAX-4094};
++   for (unsigned i = 0; i < sizeof(invalid_sizes)/sizeof(invalid_sizes[0]); i++) {
++      reset();
++      CHECK(!kbase_kmod_bo_alloc(&device.base, NULL, invalid_sizes[i], 0));
++      CHECK(!object_allocs && !alloc_ioctls && !maps && !free_ioctls && !invalid_call);
++   }
++   reset(); fail_object = true;
++   CHECK(!kbase_kmod_bo_alloc(&device.base, NULL, 8192, 0));
++   CHECK(object_allocs == 1 && !object_frees && !alloc_ioctls && !invalid_call);
++   reset(); fail_alloc = true;
++   CHECK(!kbase_kmod_bo_alloc(&device.base, NULL, 8192, 0));
++   CHECK(object_allocs == 1 && object_frees == 1 && alloc_ioctls == 1 && !maps && !free_ioctls && !invalid_call);
++   reset();
++   CHECK(!kbase_kmod_bo_alloc(&device.base, NULL, 8192, PAN_KMOD_BO_FLAG_GPU_UNCACHED));
++   CHECK(!object_allocs && !alloc_ioctls && !invalid_call);
++   reset(); expected_pages = 1024; expected_commit = 256; expected_extension = 512;
++   expected_flags |= BASE_MEM_GROW_ON_GPF;
++   struct pan_kmod_bo *bo = kbase_kmod_bo_alloc(&device.base, NULL, 4194304, PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT);
++   CHECK(bo == &object.base && !invalid_call && object.same_va);
++   kbase_kmod_bo_free(bo); CHECK(object_frees == 1 && unmaps == 1 && !free_ioctls && !invalid_call);
++   reset(); expected_flags |= BASE_MEM_CACHED_CPU;
++   bo = kbase_kmod_bo_alloc(&device.base, NULL, 8192, PAN_KMOD_BO_FLAG_WB_MMAP);
++   CHECK(bo == &object.base && !invalid_call); kbase_kmod_bo_free(bo);
++   CHECK(object_frees == 1 && unmaps == 1 && !invalid_call);
++   for (unsigned mode = 0; mode < 8; mode++) {
++      reset(); returned_flags = 0x500f;
++      if (mode == 1) fail_map = true;
++      if (mode == 2) returned_flags = 0xf;
++      if (mode == 3) returned_pages = 1;
++      if (mode == 4) returned_pages = 0;
++      if (mode == 5) returned_pages = UINT64_MAX/4096 + 1;
++      if (mode == 6) fail_registry = true;
++      if (mode == 7) fail_alloc = true;
++      bo = kbase_kmod_bo_import(&device.base, 888);
++      CHECK(import_ioctls == 1 && alloc_ioctls == 0 && object_allocs == 1);
++      if (!mode) {
++         CHECK(bo == &object.base && registry_slot == bo && object.same_va && !object.exec);
++         CHECK(bo->size == 8192 && bo->flags == (PAN_KMOD_BO_FLAG_IMPORTED | PAN_KMOD_BO_FLAG_NO_MMAP) && object.gpu_va == (uintptr_t)anchor);
++         CHECK(!free_ioctls && !object_frees); kbase_kmod_bo_free(bo);
++         CHECK(unmaps == 1 && object_frees == 1 && !free_ioctls);
++      } else {
++         CHECK(!bo && object_frees == 1);
++         CHECK(free_ioctls == (mode == 6 || mode == 7 ? 0 : 1));
++         CHECK(unmaps == (mode == 6 ? 1 : 0));
++      }
++      CHECK(fd_dups == 1 && fd_closes == 1 && source_live && !owned_live);
++      CHECK(!invalid_call);
++   }
++   for (int size = -1; size <= 0; size++) {
++      reset(); import_size = size;
++      CHECK(!kbase_kmod_bo_import(&device.base, 888));
++      CHECK(!object_allocs && !import_ioctls && !invalid_call);
++   }
++   reset(); fail_dup = true;
++   CHECK(!kbase_kmod_bo_import(&device.base, 888));
++   CHECK(fd_dups == 1 && !fd_closes && source_live && !owned_live);
++   CHECK(!object_allocs && !import_ioctls && !invalid_call);
++   reset(); fail_object = true;
++   CHECK(!kbase_kmod_bo_import(&device.base, 888));
++   CHECK(fd_dups == 1 && fd_closes == 1 && source_live && !owned_live);
++   CHECK(object_allocs == 1 && !object_frees && !import_ioctls && !invalid_call);
++   for (unsigned fail = 0; fail < 2; fail++) {
++      reset(); returned_flags = 0x500f; legacy_only = true; fail_import_40 = fail;
++      bo = kbase_kmod_bo_import(&device.base, 888);
++      CHECK(import_ioctls == 2 && fd_dups == 1 && !invalid_call);
++      if (fail) {
++         CHECK(!bo && object_frees == 1 && fd_closes == 1 && !owned_live && source_live);
++      } else {
++         CHECK(bo == &object.base && owned_live && source_live && !fd_closes);
++         kbase_kmod_bo_free(bo);
++         CHECK(object_frees == 1 && fd_closes == 1 && !owned_live && source_live);
++      }
++      CHECK(!invalid_call);
++   }
++   reset(); returned_flags = 0x500f;
++   bo = kbase_kmod_bo_import(&device.base, 888);
++   CHECK(bo && object.prime_fd == 889 && owned_live && !fd_closes);
++   CHECK(pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL) == MAP_FAILED);
++   CHECK(maps == 1 && !invalid_call);
++   close(888);
++   int first = kbase_kmod_bo_export(bo), second = kbase_kmod_bo_export(bo);
++   CHECK(first == 900 && second == 901 && owned_live && !source_live);
++   CHECK(bo->flags == (PAN_KMOD_BO_FLAG_IMPORTED | PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_EXPORTED));
++   close(first);
++   CHECK(exported_live == 2 && owned_live && !invalid_call);
++   fail_export = true;
++   CHECK(kbase_kmod_bo_export(bo) == -1 && mock_errno == EMFILE && owned_live);
++   CHECK(exports == 2 && exported_live == 2);
++   fail_export = false;
++   bo->exclusive_vm = (struct pan_kmod_vm *)(uintptr_t)1;
++   CHECK(kbase_kmod_bo_export(bo) == -1 && mock_errno == ENOTSUP && exports == 2);
++   bo->exclusive_vm = NULL;
++   kbase_kmod_bo_free(bo);
++   CHECK(!owned_live && exported_live == 2 && fd_closes == 3 && !invalid_call);
++   close(second);
++   CHECK(!exported_live && fd_closes == 4 && !invalid_call);
++   reset();
++   bo = kbase_kmod_bo_alloc(&device.base, NULL, 8192, 0);
++   CHECK(bo && object.prime_fd == -1);
++   CHECK(kbase_kmod_bo_export(bo) == -1 && mock_errno == ENOTSUP && !fd_dups && !exports);
++   kbase_kmod_bo_free(bo);
++   CHECK(!fd_closes && !invalid_call);
++
++   /* The Vulkan export allocator uses this exact public heap/import path. */
++   for (unsigned mode = 0; mode < 8; mode++) {
++      reset(); returned_flags = 0x500f; import_size = 8192; source_live = false;
++      if (mode == 1) fail_heap_open = true;
++      if (mode == 2) fail_heap_alloc = true;
++      if (mode == 3) fail_dup = true;
++      if (mode == 4) fail_alloc = true;
++      if (mode == 5) fail_map = true;
++      if (mode == 6) fail_registry = true;
++      if (mode == 7) fail_object = true;
++      bo = pan_kmod_kbase_bo_alloc_exportable(&device.base, 4097);
++      CHECK(heap_opens == 1 && heap_ioctls == (mode == 1 ? 0 : 1));
++      CHECK(public_imports == (mode == 1 || mode == 2 ? 0 : 1));
++      CHECK(!heap_live && !source_live && !invalid_call);
++      if (!mode) {
++         CHECK(bo == &object.base && owned_live && object.prime_fd == 889);
++         CHECK(bo->size == 8192 && (bo->flags & PAN_KMOD_BO_FLAG_NO_MMAP));
++         first = kbase_kmod_bo_export(bo);
++         CHECK(first == 900 && exported_live == 1 && !invalid_call);
++         kbase_kmod_bo_free(bo);
++         CHECK(!owned_live && exported_live == 1 && object_frees == 1);
++         close(first);
++         CHECK(!exported_live && fd_closes == 4 && !invalid_call);
++      } else {
++         CHECK(!bo && !owned_live && !exported_live && !invalid_call);
++      }
++   }
++   const uint64_t bad_shared_sizes[] = {0, UINT64_MAX, INT64_MAX, INT64_MAX - 4094};
++   for (unsigned i = 0; i < sizeof(bad_shared_sizes) / sizeof(bad_shared_sizes[0]); i++) {
++      reset();
++      CHECK(!pan_kmod_kbase_bo_alloc_exportable(&device.base, bad_shared_sizes[i]));
++      CHECK(mock_errno == EINVAL && !heap_opens && !public_imports && !fd_closes && !invalid_call);
++   }
++   return 0;
++}
+diff --git a/src/panfrost/lib/kmod/tests/kbase_wsi_sync_test.c b/src/panfrost/lib/kmod/tests/kbase_wsi_sync_test.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..592d64dde3b84ae3afffc0555d26db097ac002d3
+--- /dev/null
++++ b/src/panfrost/lib/kmod/tests/kbase_wsi_sync_test.c
+@@ -0,0 +1,464 @@
++/* SPDX-License-Identifier: MIT
++ * Exercise the production fence provider and WSI dma-buf bridge together.
++ * All file, clock and thread services are explicit mocks; no device is opened.
++ */
++#include "../kbase_kmod.c"
++#include "vulkan/wsi/wsi_common_drm.c"
++#include <stdarg.h>
++
++uint32_t T70KbaseWsiSyncAssertionCount;
++int TestMain(void);
++#define CHECK(x) do { T70KbaseWsiSyncAssertionCount++; if (!(x)) return __LINE__; } while (0)
++
++static struct ks_obj objects[8];
++static struct { bool live, cloexec; unsigned fence; } files[128];
++static short fence_events[128];
++static unsigned next_fd, dup_calls, close_calls, invalid_calls, lock_depth, waits;
++static unsigned poll_calls, poll_interrupts, dma_imports, merge_calls;
++static int dup_error, poll_error, dma_error, export_fd;
++static uint64_t now_ns;
++static bool wake_signal;
++
++static struct kbase_kmod_dev event_device;
++static struct kbase_sub event_subs[8];
++static bool event_live[8];
++static struct kbase_jd_event event_records[16];
++static unsigned event_count, event_reads, event_frees, event_callbacks, event_creates;
++static struct { unsigned at; bool ok; } event_done[2];
++
++void *calloc(size_t count, size_t size)
++{
++   if (count != 1 || size != sizeof(event_subs[0])) { invalid_calls++; return NULL; }
++   for (unsigned i = 0; i < ARRAY_SIZE(event_subs); i++) {
++      if (!event_live[i]) {
++         event_live[i] = true;
++         memset(&event_subs[i], 0, size);
++         return &event_subs[i];
++      }
++   }
++   invalid_calls++;
++   return NULL;
++}
++void free(void *data)
++{
++   if (!data) return;
++   for (unsigned i = 0; i < ARRAY_SIZE(event_subs); i++) {
++      if (data == &event_subs[i] && event_live[i]) {
++         event_live[i] = false;
++         event_frees++;
++         return;
++      }
++   }
++   invalid_calls++;
++}
++int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
++                   void *(*start)(void *), void *arg)
++{
++   if (attr || start != kbase_event_thread || arg != &event_device || lock_depth != 1)
++      invalid_calls++;
++   event_creates++;
++   *thread = (pthread_t)1;
++   return 0;
++}
++ssize_t read(int fd, void *buffer, size_t size)
++{
++   if (fd != 2000 || size != 16 * sizeof(event_records[0]) ||
++       event_reads >= event_count || lock_depth) {
++      invalid_calls++;
++      return -1;
++   }
++   memcpy(buffer, &event_records[event_reads++], sizeof(event_records[0]));
++   return sizeof(event_records[0]);
++}
++
++void *memset(void *dst, int value, size_t n)
++{
++   volatile uint8_t *d = dst;
++   while (n--) *d++ = value;
++   return dst;
++}
++void *memcpy(void *dst, const void *src, size_t n)
++{
++   volatile uint8_t *d = dst;
++   const volatile uint8_t *s = src;
++   while (n--) *d++ = *s++;
++   return dst;
++}
++static int error_number;
++int *__errno_location(void) { return &error_number; }
++char *strerror(int error) { (void)error; return "test error"; }
++void mesa_log(enum mesa_log_level level, const char *tag, const char *format, ...)
++{
++   (void)level; (void)tag; (void)format;
++}
++int pthread_mutex_lock(pthread_mutex_t *mutex)
++{
++   if ((mutex != &ks_lock && mutex != &event_device.queue.lock) || lock_depth++) invalid_calls++;
++   return 0;
++}
++int pthread_mutex_unlock(pthread_mutex_t *mutex)
++{
++   if ((mutex != &ks_lock && mutex != &event_device.queue.lock) || lock_depth != 1) invalid_calls++;
++   lock_depth = 0;
++   return 0;
++}
++int pthread_cond_broadcast(pthread_cond_t *condition)
++{
++   if ((condition != &ks_cond && condition != &event_device.queue.cond) || lock_depth != 1) invalid_calls++;
++   return 0;
++}
++int pthread_cond_wait(pthread_cond_t *condition, pthread_mutex_t *mutex)
++{
++   if (condition != &ks_cond || mutex != &ks_lock || lock_depth != 1 || !wake_signal)
++      invalid_calls++;
++   waits++;
++   ks_set_state(&objects[0], KS_SIGNALED, -1);
++   wake_signal = false;
++   return 0;
++}
++int pthread_cond_timedwait(pthread_cond_t *condition, pthread_mutex_t *mutex,
++                           const struct timespec *until)
++{
++   if (condition != &ks_cond || mutex != &ks_lock || lock_depth != 1) invalid_calls++;
++   waits++;
++   uint64_t next = (uint64_t)until->tv_sec * 1000000000ull + until->tv_nsec;
++   if (next < now_ns || next > now_ns + 1000000) invalid_calls++;
++   now_ns = next;
++   if (wake_signal) {
++      fence_events[files[objects[0].fd].fence] = POLLIN;
++      wake_signal = false;
++   }
++   return 0;
++}
++int clock_gettime(clockid_t clock, struct timespec *ts)
++{
++   if (clock != CLOCK_MONOTONIC) invalid_calls++;
++   ts->tv_sec = now_ns / 1000000000ull;
++   ts->tv_nsec = now_ns % 1000000000ull;
++   return 0;
++}
++static int new_file(unsigned fence)
++{
++   if (next_fd >= ARRAY_SIZE(files)) { invalid_calls++; return -1; }
++   int fd = next_fd++;
++   files[fd].live = files[fd].cloexec = true;
++   files[fd].fence = fence;
++   return fd;
++}
++int fcntl(int fd, int command, ...)
++{
++   va_list args;
++   va_start(args, command);
++   int minimum = va_arg(args, int);
++   va_end(args);
++   dup_calls++;
++   if (command != F_DUPFD_CLOEXEC || minimum != 3) invalid_calls++;
++   if (dup_error) { error_number = dup_error; return -1; }
++   if (fd < 3 || fd >= 128 || !files[fd].live) { error_number = EBADF; return -1; }
++   return new_file(files[fd].fence);
++}
++int close(int fd)
++{
++   close_calls++;
++   if (fd < 3 || fd >= 128 || !files[fd].live) { invalid_calls++; return -1; }
++   files[fd].live = false;
++   return 0;
++}
++int poll(struct pollfd *fds, nfds_t n, int timeout)
++{
++   poll_calls++;
++   if (n == 1 && fds[0].fd == 2000) {
++      if (timeout != 100 || fds[0].events != POLLIN || lock_depth) invalid_calls++;
++      if (event_reads == event_count) {
++         /* Bound a failing fixture rather than hang its emulation process. */
++         invalid_calls++;
++         event_device.queue.in_flight = 0;
++         return 0;
++      }
++      fds[0].revents = POLLIN;
++      return 1;
++   }
++   if (n != 1 || timeout || fds[0].events != POLLIN) invalid_calls++;
++   if (poll_interrupts) { poll_interrupts--; error_number = EINTR; return -1; }
++   if (poll_error) { error_number = poll_error; return -1; }
++   int fd = fds[0].fd;
++   fds[0].revents = fd < 3 || fd >= 128 || !files[fd].live ? POLLNVAL :
++                    fence_events[files[fd].fence];
++   return !!fds[0].revents;
++}
++int ioctl(int fd, unsigned long request, ...)
++{
++   va_list args;
++   va_start(args, request);
++   struct ks_sync_merge_data *merge = va_arg(args, struct ks_sync_merge_data *);
++   va_end(args);
++   merge_calls++;
++   if (request != KS_SYNC_IOC_MERGE || fd < 3 || !files[fd].live ||
++       merge->fd2 < 3 || !files[merge->fd2].live || merge->flags || merge->pad)
++      invalid_calls++;
++   merge->fence = new_file(files[fd].fence);
++   return 0;
++}
++int drmIoctl(int fd, unsigned long request, void *data)
++{
++   if (fd == 2000 && request == KBASE_IOCTL_JOB_SUBMIT) {
++      struct kbase_ioctl_job_submit *submit = data;
++      if (submit->stride != 64 || !submit->nr_atoms || lock_depth != 1)
++         invalid_calls++;
++      for (unsigned i = 0; i < submit->nr_atoms; i++) {
++         const struct kbase_jd_atom *atom = (const void *)(uintptr_t)(submit->addr + 64 * i);
++         if (atom->udata[0] != KBASE_ATOM_TAG || !atom->udata[1]) invalid_calls++;
++         if (atom->core_req == KBASE_JD_REQ_SOFT_FENCE_TRIGGER)
++            *(int *)(uintptr_t)atom->jc = 55;
++      }
++      return 0;
++   }
++   struct dma_buf_import_sync_file *import = data;
++   dma_imports++;
++   if (fd != 1000 || request != DMA_BUF_IOCTL_IMPORT_SYNC_FILE ||
++       import->flags != DMA_BUF_SYNC_RW || import->fd < 3 ||
++       !files[import->fd].live) invalid_calls++;
++   if (dma_error) { error_number = dma_error; return -1; }
++   return 0;
++}
++static VkResult VKAPI_PTR
++get_semaphore_fd(VkDevice device, const VkSemaphoreGetFdInfoKHR *info, int *fd)
++{
++   if (device != (VkDevice)(uintptr_t)0x1234 ||
++       info->handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
++      invalid_calls++;
++   *fd = export_fd;
++   return VK_SUCCESS;
++}
++static void reset(void)
++{
++   memset(objects, 0, sizeof(objects));
++   memset(files, 0, sizeof(files));
++   memset(fence_events, 0, sizeof(fence_events));
++   for (unsigned i = 0; i < ARRAY_SIZE(objects); i++)
++      objects[i] = (struct ks_obj){.state = KS_UNSIGNALED, .fd = -1};
++   ks_objs = objects; ks_cap = ARRAY_SIZE(objects);
++   next_fd = 3;
++   dup_calls = close_calls = invalid_calls = lock_depth = waits = 0;
++   poll_calls = poll_interrupts = dma_imports = merge_calls = 0;
++   dup_error = poll_error = dma_error = error_number = 0;
++   now_ns = 1000000000ull; wake_signal = false;
++}
++
++static void event_complete(void *data, bool ok)
++{
++   unsigned index = (uintptr_t)data;
++   struct kbase_queue *q = &event_device.queue;
++   if (index >= ARRAY_SIZE(event_done) || event_done[index].at != event_reads ||
++       event_done[index].ok != ok || lock_depth || !q->nr_open_seq)
++      invalid_calls++;
++   event_callbacks++;
++}
++static void add_event(uint8_t atom, uint64_t seq, uint32_t code)
++{
++   event_records[event_count++] = (struct kbase_jd_event){
++      .atom_number = atom, .event_code = code, .udata = {KBASE_ATOM_TAG, seq}};
++}
++static int test_completion_identity(void)
++{
++   reset();
++   memset(&event_device, 0, sizeof(event_device));
++   memset(event_live, 0, sizeof(event_live));
++   event_count = event_reads = event_frees = event_callbacks = event_creates = 0;
++   event_device.base.fd = 2000;
++   event_device.atom_layout = KBASE_ATOM_V2_FRAME_NR;
++   struct kbase_queue *q = &event_device.queue;
++   q->free_atoms = 255;
++   q->next_seq = 10;
++   const struct pan_kmod_kbase_atom atoms[] = {
++      {.jc = 0x1000, .atom_number = 1, .core_req = KBASE_JD_REQ_VERTEX_TILER},
++      {.jc = 0x2000, .atom_number = 2, .dep_atom = 1, .core_req = KBASE_JD_REQ_FRAGMENT}};
++   int fence = -1;
++   CHECK(pan_kmod_kbase_submit_async(&event_device.base, atoms, 2, &fence,
++                                     event_complete, (void *)0) == 10);
++   CHECK(fence == 55 && event_creates == 1 && q->free_atoms == 252);
++   CHECK(pan_kmod_kbase_submit_async(&event_device.base, atoms, 1, NULL,
++                                     event_complete, (void *)1) == 11);
++   CHECK(q->in_flight == 3 && q->nr_open_seq == 2 && q->free_atoms == 251);
++   event_done[0].at = 8; event_done[0].ok = true;
++   event_done[1].at = 10; event_done[1].ok = true;
++   add_event(1, 10, KBASE_JD_EVENT_DONE); event_records[0].udata[0] ^= 1;
++   add_event(1, 9, KBASE_JD_EVENT_DONE);
++   add_event(1, 10, KBASE_JD_EVENT_DONE);
++   add_event(1, 10, KBASE_JD_EVENT_DONE);
++   add_event(2, 9, 0x4001);
++   add_event(3, 99, KBASE_JD_EVENT_DONE);
++   add_event(3, 10, KBASE_JD_EVENT_DONE);
++   add_event(2, 10, KBASE_JD_EVENT_DONE);
++   add_event(4, 10, KBASE_JD_EVENT_DONE);
++   add_event(4, 11, KBASE_JD_EVENT_DONE);
++   q->stop = true;
++   CHECK(kbase_event_thread(&event_device) == NULL);
++   CHECK(event_reads == 10 && event_callbacks == 2 && event_frees == 3);
++   CHECK(q->free_atoms == 255 && !q->in_flight && !q->nr_open_seq);
++   CHECK(!invalid_calls && !lock_depth);
++
++   /* Atom 1 now belongs to a new submission. Its previous echo cannot retire it. */
++   q->stop = false;
++   event_count = event_reads = event_callbacks = event_frees = 0;
++   CHECK(pan_kmod_kbase_submit_async(&event_device.base, atoms, 1, NULL,
++                                     event_complete, (void *)0) == 12);
++   event_done[0].at = 2;
++   add_event(1, 10, 0x4001);
++   add_event(1, 12, KBASE_JD_EVENT_DONE);
++   q->stop = true;
++   CHECK(kbase_event_thread(&event_device) == NULL);
++   CHECK(event_reads == 2 && event_callbacks == 1 && event_frees == 1);
++   CHECK(q->free_atoms == 255 && !q->in_flight && !q->nr_open_seq);
++   CHECK(!invalid_calls && !lock_depth);
++
++   q->stop = false;
++   event_count = event_reads = event_callbacks = event_frees = 0;
++   CHECK(pan_kmod_kbase_submit_async(&event_device.base, atoms, 2, NULL,
++                                     event_complete, (void *)0) == 13);
++   event_done[0].at = 2; event_done[0].ok = false;
++   add_event(1, 13, 0x4001);
++   add_event(2, 13, KBASE_JD_EVENT_DONE);
++   q->stop = true;
++   CHECK(kbase_event_thread(&event_device) == NULL);
++   CHECK(event_reads == 2 && event_callbacks == 1 && event_frees == 1);
++   CHECK(q->free_atoms == 255 && !q->in_flight && !q->nr_open_seq);
++   CHECK(!invalid_calls && !lock_depth);
++   return 0;
++}
++
++int TestMain(void)
++{
++   T70KbaseWsiSyncAssertionCount = 0;
++   const uint32_t one = 1, two = 2;
++   int source, fd, saved;
++   reset();
++   CHECK(ks_import_sync_file(NULL, one, -1) == 0);
++   CHECK(objects[0].state == KS_SIGNALED && !dup_calls && !poll_calls);
++   CHECK(ks_import_sync_file(NULL, one, -2) == -EBADF && error_number == EBADF);
++   CHECK(objects[0].state == KS_SIGNALED);
++   CHECK(ks_import_sync_file(NULL, 0, -1) == -EINVAL);
++   CHECK(!invalid_calls && !lock_depth);
++
++   for (unsigned event = 0; event < 5; event++) {
++      reset(); source = new_file(1);
++      const short events[] = {POLLNVAL, POLLERR, POLLHUP, POLLIN | POLLERR, POLLIN};
++      fence_events[1] = events[event];
++      int expected = event == 0 ? -EBADF : event == 4 ? 0 : -EIO;
++      CHECK(ks_import_sync_file(NULL, one, source) == expected);
++      CHECK(objects[0].state == (event == 4 ? KS_SIGNALED : KS_UNSIGNALED));
++      CHECK(objects[0].fd == -1 && !objects[0].external);
++      CHECK(files[source].live && !files[source + 1].live && close_calls == 1);
++      CHECK(!invalid_calls && !lock_depth);
++   }
++   reset(); source = new_file(1); poll_interrupts = 2;
++   CHECK(ks_import_sync_file(NULL, one, source) == 0 && poll_calls == 3);
++   saved = objects[0].fd;
++   CHECK(saved != source && files[saved].cloexec && objects[0].external);
++   CHECK(close(source) == 0 && files[saved].live);
++   fd = 99;
++   CHECK(ks_export_sync_file(NULL, one, &fd) == 0 && fd != saved && files[fd].cloexec);
++   CHECK(ks_destroy(NULL, one) == 0 && !files[saved].live && files[fd].live);
++   CHECK(close(fd) == 0 && !invalid_calls && !lock_depth);
++
++   reset(); source = new_file(1); dup_error = EMFILE;
++   CHECK(ks_import_sync_file(NULL, one, source) == -EMFILE && error_number == EMFILE);
++   CHECK(objects[0].state == KS_UNSIGNALED && files[source].live && !close_calls);
++   dup_error = 0; poll_error = EIO;
++   CHECK(ks_import_sync_file(NULL, one, source) == -EIO);
++   CHECK(objects[0].state == KS_UNSIGNALED && close_calls == 1);
++   CHECK(!invalid_calls && !lock_depth);
++
++   reset(); source = new_file(1);
++   CHECK(ks_import_sync_file(NULL, 0, source) == -EINVAL);
++   CHECK(close_calls == 1 && files[source].live && !invalid_calls);
++   CHECK(ks_import_sync_file(NULL, one, source) == 0);
++   saved = objects[0].fd;
++   dup_error = EMFILE; fd = 99;
++   CHECK(ks_export_sync_file(NULL, one, &fd) == -EMFILE && fd == -1);
++   CHECK(objects[0].fd == saved && files[saved].live);
++   CHECK(ks_transfer(NULL, two, 0, one, 0, 0) == -EMFILE);
++   CHECK(objects[1].state == KS_UNSIGNALED && objects[1].fd == -1);
++   CHECK(!invalid_calls && !lock_depth);
++   dup_error = 0;
++   CHECK(ks_transfer(NULL, two, 0, one, 0, 0) == 0);
++   CHECK(objects[1].external && objects[1].fd != saved && files[objects[1].fd].cloexec);
++   CHECK(ks_destroy(NULL, one) == 0 && files[objects[1].fd].live);
++   CHECK(ks_transfer(NULL, two, 0, two, 0, 0) == 0);
++   CHECK(!invalid_calls && !lock_depth);
++
++   for (unsigned event = 0; event < 4; event++) {
++      reset(); source = new_file(1);
++      CHECK(ks_import_sync_file(NULL, one, source) == 0);
++      const short events[] = {POLLNVAL, POLLERR, POLLHUP, POLLIN};
++      fence_events[1] = events[event];
++      uint32_t handle = one;
++      int expected = event == 0 ? -EBADF : event == 3 ? 0 : -EIO;
++      CHECK(ks_wait(NULL, &handle, 1, now_ns, 0, NULL) == expected);
++      CHECK(objects[0].state == (event == 3 ? KS_SIGNALED : KS_SUBMITTED));
++      CHECK(!invalid_calls && !lock_depth);
++   }
++   reset(); source = new_file(1);
++   CHECK(ks_import_sync_file(NULL, one, source) == 0);
++   uint32_t handles[] = {one, two};
++   CHECK(ks_wait(NULL, handles, 1, now_ns, 0, NULL) == -ETIME && error_number == ETIME);
++   CHECK(ks_wait(NULL, handles, 1, now_ns, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL) == 0);
++   wake_signal = true;
++   CHECK(ks_wait(NULL, handles, 1, now_ns + 2000000, 0, NULL) == 0 && waits == 1);
++   CHECK(objects[0].state == KS_SIGNALED && objects[0].fd == -1);
++   fd = 99;
++   CHECK(ks_export_sync_file(NULL, one, &fd) == 0 && fd == -1);
++   CHECK(!invalid_calls && !lock_depth);
++
++   reset(); source = new_file(1);
++   objects[0].state = KS_SUBMITTED;
++   pan_kmod_kbase_sync_attach_fd(&one, 1, source);
++   CHECK(objects[0].fd != source && files[objects[0].fd].cloexec);
++   CHECK(pan_kmod_kbase_sync_merged_fd(&one, 1) >= 3);
++   CHECK(ks_transfer(NULL, two, 0, one, 0, 0) == 0);
++   fd = pan_kmod_kbase_sync_merged_fd(handles, 2);
++   CHECK(fd >= 3 && files[fd].cloexec && merge_calls == 1);
++   CHECK(!invalid_calls && !lock_depth);
++
++   /* A compositor release is available before it signals. Queue ordering
++    * alone cannot protect its buffer; internal GPU signals must stay async. */
++   reset(); source = new_file(1);
++   CHECK(ks_import_sync_file(NULL, one, source) == 0);
++   CHECK(ks_wait(NULL, handles, 1, now_ns, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL) == 0);
++   CHECK(objects[0].state == KS_SUBMITTED && !waits);
++   CHECK(pan_kmod_kbase_sync_wait_external(handles, 1, now_ns) == -ETIME);
++   CHECK(objects[0].state == KS_SUBMITTED);
++   wake_signal = true;
++   CHECK(pan_kmod_kbase_sync_wait_external(handles, 1, now_ns + 2000000) == 0);
++   CHECK(waits == 1 && objects[0].state == KS_SIGNALED && objects[0].fd == -1);
++   objects[1].state = KS_SUBMITTED;
++   CHECK(pan_kmod_kbase_sync_wait_external(handles, 2, now_ns) == 0);
++   CHECK(objects[1].state == KS_SUBMITTED && waits == 1);
++   uint32_t invalid_handle = 99;
++   CHECK(pan_kmod_kbase_sync_wait_external(&invalid_handle, 1, now_ns) == -EINVAL);
++   CHECK(!invalid_calls && !lock_depth);
++   reset(); source = new_file(1);
++   CHECK(ks_import_sync_file(NULL, one, source) == 0);
++   fence_events[1] = POLLERR;
++   CHECK(pan_kmod_kbase_sync_wait_external(handles, 1, now_ns) == -EIO);
++   CHECK(objects[0].state == KS_SUBMITTED && !invalid_calls && !lock_depth);
++
++   /* Exercise the actual common WSI helper through GetSemaphoreFdKHR. */
++   struct wsi_device wsi = {.GetSemaphoreFdKHR = get_semaphore_fd};
++   struct wsi_swapchain chain = {.wsi = &wsi, .device = (VkDevice)(uintptr_t)0x1234};
++   struct wsi_image image = {.dma_buf_fd = 1000};
++   reset(); export_fd = -1;
++   CHECK(wsi_signal_dma_buf_from_semaphore(&chain, &image) == VK_SUCCESS);
++   CHECK(!dma_imports && !close_calls && !invalid_calls);
++   export_fd = new_file(1);
++   CHECK(wsi_signal_dma_buf_from_semaphore(&chain, &image) == VK_SUCCESS);
++   CHECK(dma_imports == 1 && close_calls == 1 && !files[export_fd].live);
++   export_fd = new_file(2); dma_error = ENOTTY;
++   CHECK(wsi_signal_dma_buf_from_semaphore(&chain, &image) == VK_ERROR_FEATURE_NOT_PRESENT);
++   CHECK(dma_imports == 2 && close_calls == 2 && !files[export_fd].live);
++   export_fd = new_file(3); dma_error = ENOMEM;
++   CHECK(wsi_signal_dma_buf_from_semaphore(&chain, &image) == VK_ERROR_OUT_OF_HOST_MEMORY);
++   CHECK(dma_imports == 3 && close_calls == 3 && !files[export_fd].live);
++   CHECK(!invalid_calls && !lock_depth);
++   return test_completion_identity();
++}
+diff --git a/src/panfrost/lib/pan_fb_nir.c b/src/panfrost/lib/pan_fb_nir.c
+index def60249294130f88f0a2b299c407db575747be1..ffabb648578929e38089f9dd73d3f8297c55b34b 100644
+--- a/src/panfrost/lib/pan_fb_nir.c
++++ b/src/panfrost/lib/pan_fb_nir.c
+@@ -4,7 +4,9 @@
+  */
+ 
+ #include "pan_blend.h"
++#ifndef PAN_FB_NIR_SHADER_ONLY
+ #include "pan_desc.h"
++#endif
+ #include "pan_fb.h"
+ 
+ #include "compiler/nir/nir.h"
+@@ -24,6 +26,7 @@ mali_to_glsl_dim(enum mali_texture_dimension dim)
+    }
+ }
+ 
++#ifndef PAN_FB_NIR_SHADER_ONLY
+ static enum pan_fb_shader_data_type
+ data_type_for_format(enum pipe_format format)
+ {
+@@ -34,6 +37,7 @@ data_type_for_format(enum pipe_format format)
+    else
+       return PAN_FB_SHADER_DATA_TYPE_F32;
+ }
++#endif
+ 
+ static nir_alu_type
+ nir_alu_type_for_data_type(enum pan_fb_shader_data_type data_type)
+@@ -47,6 +51,7 @@ nir_alu_type_for_data_type(enum pan_fb_shader_data_type data_type)
+    }
+ }
+ 
++#ifndef PAN_FB_NIR_SHADER_ONLY
+ static enum pan_fb_shader_op
+ get_shader_op_for_load(enum pan_fb_load_op op)
+ {
+@@ -289,6 +294,7 @@ GENX(pan_fb_resolve_shader_key_fill)(struct pan_fb_shader_key *key,
+    return needs_shader;
+ }
+ #endif
++#endif /* !PAN_FB_NIR_SHADER_ONLY */
+ 
+ static nir_def *
+ combine_samples_no_div(nir_builder *b, nir_def **samples, uint8_t sample_count,
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index cbafd7b104690877bf5158d9b0292e90a9db832f..7e83c68bfd362117a11d8266202af704e6d14220 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -103,10 +103,12 @@ struct panvk_kbase_done {
+    uint32_t nr_cmdbufs, nr_signals;
+    struct panvk_cmd_buffer **cmdbufs;
+    uint32_t *signals;
++   int pending, failed;
+ };
+ 
+-/* On the kmod's event thread, when every atom of the submission has reported. The command
+- * buffers cannot have been reset or freed yet: they are pending until the signals below. */
++/* Each chunk drops a reference on completion; the submitting thread drops its
++ * assembly reference after setup. Command buffers remain pending until all of
++ * them finish, including chunks whose events arrive after the final chunk. */
+ static void
+ panvk_kbase_submit_done(void *data, bool ok)
+ {
+@@ -114,13 +116,22 @@ panvk_kbase_submit_done(void *data, bool ok)
+    struct panvk_device *dev = to_panvk_device(d->queue->vk.base.device);
+ 
+    if (!ok) {
+-      mesa_loge("panvk: the kbase submission did not complete");
+-      panvk_kbase_report_faults(dev, d->cmdbufs, d->nr_cmdbufs);
++      p_atomic_set(&d->failed, true);
++      vk_device_set_lost(&dev->vk, "the kbase submission did not complete");
+    }
+ 
+-   for (uint32_t j = 0; j < d->nr_cmdbufs; ++j) {
+-      list_for_each_entry(struct panvk_batch, batch, &d->cmdbufs[j]->batches, node)
+-         panvk_signal_event_syncobjs(d->queue, batch);
++   /* Hold one reference while assembling, and one per accepted chunk. */
++   if (!p_atomic_dec_zero(&d->pending))
++      return;
++
++   if (p_atomic_read(&d->failed))
++      panvk_kbase_report_faults(dev, d->cmdbufs, d->nr_cmdbufs);
++
++   if (!vk_device_is_lost(&dev->vk)) {
++      for (uint32_t j = 0; j < d->nr_cmdbufs; ++j) {
++         list_for_each_entry(struct panvk_batch, batch, &d->cmdbufs[j]->batches, node)
++            panvk_signal_event_syncobjs(d->queue, batch);
++      }
+    }
+ 
+    if (d->nr_signals)
+@@ -159,6 +170,8 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
+       return;
+    }
+    d->queue = queue;
++   d->pending = 1;
++   d->failed = false;
+    d->nr_cmdbufs = nr_cmdbufs;
+    d->nr_signals = nr_signals;
+    d->cmdbufs = (struct panvk_cmd_buffer **)(d + 1);
+@@ -199,8 +212,14 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
+ 
+          /* More than one submission takes: send what there is, the rest runs after it. */
+          if (nr_atoms + 2 > PAN_KMOD_KBASE_MAX_ATOMS) {
+-            if (!pan_kmod_kbase_submit_async(dev->kmod.dev, atoms, nr_atoms, NULL, NULL, NULL))
+-               mesa_loge("panvk: the kbase submission was refused");
++            p_atomic_inc(&d->pending);
++            if (!pan_kmod_kbase_submit_async(dev->kmod.dev, atoms, nr_atoms, NULL,
++                                             panvk_kbase_submit_done, d)) {
++               panvk_kbase_submit_done(d, false);
++               goto failed;
++            }
++            if (vk_device_is_lost(&dev->vk))
++               goto failed;
+             nr_atoms = 0;
+          }
+ 
+@@ -268,18 +287,17 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
+          queue->kbase_frag_wait = true;
+    }
+ 
+-   /* Before submitting: the completion may run before submit_async even returns. */
++   /* The callback may run before submit_async returns; the assembly reference
++    * keeps descriptors alive until every chunk and the submission setup finish. */
+    pan_kmod_kbase_sync_submitted(signals, nr_signals);
++   p_atomic_inc(&d->pending);
+ 
+    int fence = -1;
+    const uint64_t seq = pan_kmod_kbase_submit_async(
+       dev->kmod.dev, atoms, nr_atoms, nr_signals ? &fence : NULL, panvk_kbase_submit_done, d);
+-   if (refresh)
+-      panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, seq);
+    if (!seq) {
+-      /* Signal anyway, so nothing waits forever on work that was never sent. */
+       panvk_kbase_submit_done(d, false);
+-      return;
++      goto failed;
+    }
+ 
+    pan_kmod_kbase_sync_attach_fd(signals, nr_signals, fence);
+@@ -289,6 +307,18 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
+    for (uint32_t j = 0; j < submit->command_buffer_count; ++j)
+       container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk)->kbase_seq = seq;
+ 
++   panvk_kbase_submit_done(d, true);
++   if (refresh)
++      panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, seq);
++   return;
++
++failed:
++   vk_device_set_lost(&dev->vk, "the kbase submission was refused or failed");
++   /* Earlier chunks may still use the descriptors and refresh ring slot. */
++   pan_kmod_kbase_wait_seq(dev->kmod.dev, 0);
++   panvk_kbase_submit_done(d, false);
++   if (refresh)
++      panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, 0);
+ }
+ 
+ static void
+@@ -334,11 +364,17 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          };
+       }
+ 
++      if (nr_atoms && !pan_kmod_kbase_submit(dev->kmod.dev, atoms, nr_atoms)) {
++         vk_device_set_lost(&dev->vk, "the synchronous kbase submission did not complete");
++         struct panvk_cmd_buffer *failed_cmdbufs[] = {cmdbuf};
++         panvk_kbase_report_faults(dev, failed_cmdbufs, 1);
++         return;
++      }
++
+       if (nr_atoms && getenv("PANVK_GS_DUMP") && panvk_gs_dbg_pos_cpu) {
+          /* kbase_submit below blocks until every atom has reported, so this is the first moment
+           * the emulation's output buffer can be read back honestly. */
+          const float *p = panvk_gs_dbg_pos_cpu;
+-         pan_kmod_kbase_submit(dev->kmod.dev, atoms, nr_atoms);
+          fprintf(stderr, "[GSDUMP] out_pos cpu=%p gpu=0x%" PRIx64 " verts=%u\n",
+                  panvk_gs_dbg_pos_cpu, panvk_gs_dbg_pos_gpu, panvk_gs_dbg_pos_verts);
+          for (uint32_t v = 0; v < panvk_gs_dbg_pos_verts && v < 8; v++)
+@@ -364,8 +400,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+             fprintf(stderr, "\n");
+          }
+          panvk_gs_dbg_pos_cpu = NULL;
+-      } else if (nr_atoms && !pan_kmod_kbase_submit(dev->kmod.dev, atoms, nr_atoms))
+-         mesa_loge("panvk: the kbase submission did not complete");
++      }
+ 
+       /* The GPU is finished by the time we get here, so anything read back on the CPU has to see
+        * what it wrote. */
+@@ -560,6 +595,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+ 
++   if (vk_device_is_lost(&dev->vk))
++      return VK_ERROR_DEVICE_LOST;
++
+    unsigned nr_semaphores = submit->wait_count + 1;
+    uint32_t semaphores[nr_semaphores];
+ 
+@@ -575,11 +613,18 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+    /* kbase has no GPU-side wait. A wait on an object whose signal is already submitted needs
+     * nothing: every kbase submission runs after the ones before it. Anything else (signaled by
+     * the host, or not submitted yet) is waited for here, on the CPU. */
+-   if (pan_kmod_dev_is_kbase(dev->kmod.dev) && submit->wait_count)
+-      dev->vk.sync->wait(dev->vk.sync, semaphores + 1, submit->wait_count, INT64_MAX,
+-                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+-                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+-                         NULL);
++   if (pan_kmod_dev_is_kbase(dev->kmod.dev) && submit->wait_count) {
++      int ret = dev->vk.sync->wait(dev->vk.sync, semaphores + 1,
++                                  submit->wait_count, INT64_MAX,
++                                  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
++                                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
++                                  NULL);
++      if (!ret)
++         ret = pan_kmod_kbase_sync_wait_external(semaphores + 1,
++                                                 submit->wait_count, INT64_MAX);
++      if (ret)
++         return vk_device_set_lost(&dev->vk, "kbase semaphore wait failed (%d)", ret);
++   }
+ 
+    if (pan_kmod_dev_is_kbase(dev->kmod.dev) && !PANVK_DEBUG(TRACE) && !PANVK_DEBUG(DUMP) &&
+        !getenv("PANVK_GS_DUMP")) {
+@@ -647,6 +692,8 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+ 
+          panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
+                                   nr_in_fences);
++         if (vk_device_is_lost(&dev->vk))
++            return VK_ERROR_DEVICE_LOST;
+ 
+          panvk_signal_event_syncobjs(queue, batch);
+       }
+@@ -724,7 +771,7 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
+ VkResult
+ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
+ {
+-   return VK_SUCCESS;
++   return vk_device_is_lost(vk_queue->base.device) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+diff --git a/src/panfrost/vulkan/jm/tests/panvk_kbase_queue_test.c b/src/panfrost/vulkan/jm/tests/panvk_kbase_queue_test.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc50656a3b46a29bab88448318c2e8ba94eaab4e
+--- /dev/null
++++ b/src/panfrost/vulkan/jm/tests/panvk_kbase_queue_test.c
+@@ -0,0 +1,304 @@
++/* SPDX-License-Identifier: MIT
++ * Run the production JM queue with explicit kmod, completion and memory mocks.
++ * No Linux service, GPU or display is accessed.
++ */
++#include "../panvk_vX_gpu_queue.c"
++#include <stdarg.h>
++#include <sys/ioctl.h>
++
++uint32_t T70KbaseQueueAssertionCount;
++int TestMain(void);
++#define CHECK(x) do { T70KbaseQueueAssertionCount++; if (!(x)) return __LINE__; } while (0)
++
++static struct panvk_device device;
++static struct panvk_physical_device physical;
++static struct panvk_gpu_queue queue;
++static struct panvk_cmd_buffer cmdbuf, refresh;
++static struct panvk_batch batches[260], refresh_batch;
++static struct panvk_event event;
++static struct panvk_cmd_event_op operation;
++static struct vk_sync_type sync_type;
++static struct vk_drm_syncobj test_sync;
++static struct vk_sync_signal test_signal;
++static struct vk_command_buffer *commands[] = { &cmdbuf.vk };
++static struct util_sync_provider provider;
++static struct vk_queue_submit submission;
++static uint64_t arena[128];
++static unsigned calls, refused_call, pending, waited, frees, signals, resets;
++static unsigned invalid, refresh_ends, submitted, attached, lost_before_signal;
++static unsigned blocking_calls, invalidations;
++static bool blocking_ok;
++static bool use_refresh, refresh_locked, allocation_failure, immediate, complete_ok;
++static bool allocation_live;
++static pan_kmod_kbase_done_cb completion[4];
++static void *completion_data[4];
++static uint64_t refresh_seq;
++uint64_t panvk_debug;
++
++void *memset(void *dst, int value, size_t size)
++{
++   volatile unsigned char *d = dst;
++   while (size--) *d++ = value;
++   return dst;
++}
++void *memcpy(void *dst, const void *src, size_t size)
++{
++   volatile unsigned char *d = dst;
++   const volatile unsigned char *s = src;
++   while (size--) *d++ = *s++;
++   return dst;
++}
++void *malloc(size_t size)
++{
++   if (allocation_failure) return NULL;
++   if (size > sizeof(arena) || allocation_live) { invalid++; return NULL; }
++   allocation_live = true;
++   return arena;
++}
++void free(void *ptr)
++{
++   if (ptr != arena || !allocation_live || pending) invalid++;
++   allocation_live = false;
++   frees++;
++}
++char *getenv(const char *name) { (void)name; return NULL; }
++void mesa_log(enum mesa_log_level level, const char *tag, const char *format, ...)
++{
++   (void)level; (void)tag; (void)format;
++}
++VkResult _vk_device_set_lost(struct vk_device *dev, const char *file, int line,
++                             const char *message, ...)
++{
++   (void)file; (void)line; (void)message;
++   if (dev != &device.vk) invalid++;
++   dev->_lost.lost = 1;
++   dev->_lost.reported = true;
++   return VK_ERROR_DEVICE_LOST;
++}
++void _vk_device_report_lost(struct vk_device *dev) { (void)dev; invalid++; }
++void vk_drm_syncobj_finish(struct vk_device *dev, struct vk_sync *object)
++{
++   (void)dev; (void)object; invalid++;
++}
++bool pan_kmod_dev_is_kbase(const struct pan_kmod_dev *dev)
++{
++   (void)dev; return true;
++}
++void pan_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev) { (void)dev; }
++void panvk_pool_flush_maps(struct panvk_pool *pool) { (void)pool; }
++void panvk_pool_invalidate_maps(struct panvk_pool *pool) { (void)pool; invalidations++; }
++void panvk_pool_get_bo_handles(struct panvk_pool *pool, uint32_t *handles)
++{
++   (void)pool; (void)handles; invalid++;
++}
++bool pan_kmod_kbase_submit(struct pan_kmod_dev *dev,
++                            const struct pan_kmod_kbase_atom *atoms, unsigned count)
++{
++   (void)dev;
++   if (count != 2 || !atoms[0].jc || !atoms[1].jc) invalid++;
++   blocking_calls++;
++   return blocking_ok;
++}
++int pan_kmod_kbase_sync_wait_external(const uint32_t *handles, unsigned count, int64_t timeout)
++{
++   (void)handles; (void)count; (void)timeout; invalid++; return 0;
++}
++void pandecode_jc(struct pandecode_context *ctx, uint64_t jc, uint64_t gpu_id)
++{
++   (void)ctx; (void)jc; (void)gpu_id; invalid++;
++}
++void pandecode_abort_on_fault(struct pandecode_context *ctx, uint64_t jc, uint64_t gpu_id)
++{
++   (void)ctx; (void)jc; (void)gpu_id; invalid++;
++}
++void pandecode_next_frame(struct pandecode_context *ctx) { (void)ctx; invalid++; }
++void pandecode_dump_mappings(struct pandecode_context *ctx) { (void)ctx; invalid++; }
++bool pan_kmod_kbase_frag_slot_writes(const struct pan_kmod_dev *dev) { (void)dev; return false; }
++struct panvk_cmd_buffer *
++panvk_per_arch(bc_emu_refresh_begin)(struct panvk_device *dev)
++{
++   if (dev != &device || refresh_locked) invalid++;
++   refresh_locked = use_refresh;
++   return use_refresh ? &refresh : NULL;
++}
++void panvk_per_arch(bc_emu_refresh_end)(struct panvk_device *dev,
++                                        struct panvk_cmd_buffer *cmd,
++                                        struct pan_kmod_kbase_csf_group *group,
++                                        uint64_t seq)
++{
++   if (dev != &device || cmd != &refresh || group || !refresh_locked ||
++       (!seq && pending)) invalid++;
++   refresh_locked = false; refresh_ends++; refresh_seq = seq;
++}
++static void complete(unsigned index, bool ok)
++{
++   if (!pending || !completion[index]) { invalid++; return; }
++   pan_kmod_kbase_done_cb callback = completion[index];
++   void *data = completion_data[index];
++   completion[index] = NULL;
++   pending--;
++   callback(data, ok);
++}
++uint64_t pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev,
++                                     const struct pan_kmod_kbase_atom *atoms,
++                                     unsigned count, int *fd,
++                                     pan_kmod_kbase_done_cb done, void *data)
++{
++   (void)dev;
++   unsigned index = calls++;
++   if (index >= ARRAY_SIZE(completion) || count > PAN_KMOD_KBASE_MAX_ATOMS) invalid++;
++   for (unsigned i = 0; i < count; i++)
++      if (!atoms[i].jc || atoms[i].atom_number != i + 1) invalid++;
++   if (fd) *fd = -1;
++   if (calls == refused_call) return 0;
++   if (!done) { invalid++; return index + 1; }
++   completion[index] = done; completion_data[index] = data; pending++;
++   if (immediate) complete(index, complete_ok);
++   return index + 1;
++}
++void pan_kmod_kbase_wait_seq(struct pan_kmod_dev *dev, uint64_t seq)
++{
++   (void)dev;
++   if (seq) invalid++;
++   waited++;
++   for (unsigned i = 0; i < calls; i++)
++      if (completion[i]) complete(i, true);
++}
++void pan_kmod_kbase_sync_submitted(const uint32_t *handles, unsigned count)
++{
++   if (count != 1 || handles[0] != 17) invalid++;
++   submitted++;
++}
++void pan_kmod_kbase_sync_attach_fd(const uint32_t *handles, unsigned count, int fd)
++{
++   if (count != 1 || handles[0] != 17 || fd != -1) invalid++;
++   attached++;
++}
++static int signal_sync(struct util_sync_provider *self, const uint32_t *handles, uint32_t count)
++{
++   if (self != &provider || count != 1 || handles[0] != 17 || pending) invalid++;
++   signals++;
++   lost_before_signal += vk_device_is_lost(&device.vk);
++   return 0;
++}
++static int reset_sync(struct util_sync_provider *self, const uint32_t *handles, uint32_t count)
++{
++   if (self != &provider || count != 1 || handles[0] != 23) invalid++;
++   resets++;
++   return 0;
++}
++int ioctl(int fd, unsigned long request, ...)
++{
++   (void)fd; (void)request; invalid++; return -1;
++}
++int close(int fd) { (void)fd; invalid++; return -1; }
++static void setup(unsigned count)
++{
++   memset(&device, 0, sizeof(device)); memset(&queue, 0, sizeof(queue));
++   memset(&cmdbuf, 0, sizeof(cmdbuf)); memset(&refresh, 0, sizeof(refresh));
++   memset(batches, 0, count * sizeof(batches[0]));
++   memset(&refresh_batch, 0, sizeof(refresh_batch));
++   list_inithead(&cmdbuf.batches); list_inithead(&refresh.batches);
++   queue.vk.base.device = &device.vk; device.vk.physical = &physical.vk;
++   provider.signal = signal_sync; provider.reset = reset_sync; device.vk.sync = &provider;
++   sync_type.finish = vk_drm_syncobj_finish; test_sync.base.type = &sync_type; test_sync.syncobj = 17;
++   test_signal.sync = &test_sync.base;
++   submission = (struct vk_queue_submit){.command_buffer_count = 1,
++      .command_buffers = commands, .signal_count = 1, .signals = &test_signal};
++   event.syncobj = 23; operation.type = PANVK_EVENT_OP_RESET; operation.event = &event;
++   for (unsigned i = 0; i < count; i++) {
++      batches[i].vtc_jc.first_job = 0x1000 + 0x100 * i;
++      batches[i].frag_jc.first_job = 0x1080 + 0x100 * i;
++      list_addtail(&batches[i].node, &cmdbuf.batches);
++   }
++   if (count) {
++      batches[0].event_ops.data = &operation;
++      batches[0].event_ops.size = sizeof(operation);
++   }
++   refresh_batch.vtc_jc.first_job = 0x100000;
++   list_addtail(&refresh_batch.node, &refresh.batches);
++   calls = refused_call = pending = waited = frees = signals = resets = invalid = 0;
++   refresh_ends = submitted = attached = lost_before_signal = 0;
++   use_refresh = refresh_locked = allocation_failure = immediate = false;
++   allocation_live = false; complete_ok = true; refresh_seq = 0;
++   blocking_calls = invalidations = 0; blocking_ok = false; panvk_debug = 0;
++   memset(completion, 0, sizeof(completion));
++}
++int TestMain(void)
++{
++   T70KbaseQueueAssertionCount = 0;
++   setup(1);
++   panvk_queue_submit_kbase_chain(&queue, &submission);
++   CHECK(calls == 1 && pending == 1 && submitted == 1 && attached == 1);
++   CHECK(!frees && !signals && allocation_live);
++   complete(0, false);
++   CHECK(vk_device_is_lost(&device.vk));
++   CHECK(signals == 1 && lost_before_signal == 1 && !resets);
++   CHECK(frees == 1 && !invalid && !allocation_live);
++
++   setup(1);
++   panvk_queue_submit_kbase_chain(&queue, &submission);
++   complete(0, true);
++   CHECK(!vk_device_is_lost(&device.vk));
++   CHECK(signals == 1 && resets == 1 && frees == 1 && !invalid);
++
++   /* Refused first, middle and final chunks must stop the chain and drain
++    * every accepted chunk before signaling or releasing command storage. */
++   for (unsigned fail = 1; fail <= 3; fail++) {
++      setup(260); refused_call = fail; use_refresh = true;
++      panvk_queue_submit_kbase_chain(&queue, &submission);
++      CHECK(calls == fail && !pending && waited == 1);
++      CHECK(vk_device_is_lost(&device.vk) && lost_before_signal == 1);
++      CHECK(frees == 1 && signals == 1 && !resets && !invalid);
++      CHECK(refresh_ends == 1 && !refresh_locked && !refresh_seq);
++   }
++
++   setup(130);
++   panvk_queue_submit_kbase_chain(&queue, &submission);
++   CHECK(calls == 2 && pending == 2 && !frees && !signals);
++   complete(0, false);
++   CHECK(vk_device_is_lost(&device.vk) && !signals && !frees);
++   complete(1, true);
++   CHECK(signals == 1 && lost_before_signal == 1 && frees == 1 && !resets && !invalid);
++
++   /* A later chunk can report first; its completion must not release the
++    * command buffers or signal application fences while an earlier one runs. */
++   setup(130);
++   panvk_queue_submit_kbase_chain(&queue, &submission);
++   complete(1, true);
++   CHECK(pending == 1 && !frees && !signals && allocation_live);
++   complete(0, false);
++   CHECK(vk_device_is_lost(&device.vk) && signals == 1 && lost_before_signal == 1);
++   CHECK(frees == 1 && !resets && !invalid);
++
++   setup(130); immediate = true; complete_ok = false;
++   panvk_queue_submit_kbase_chain(&queue, &submission);
++   CHECK(calls == 1 && !pending && waited == 1);
++   CHECK(vk_device_is_lost(&device.vk) && signals == 1 && lost_before_signal == 1);
++   CHECK(frees == 1 && !resets && !invalid);
++
++   setup(1); use_refresh = immediate = true;
++   panvk_queue_submit_kbase_chain(&queue, &submission);
++   CHECK(!pending && frees == 1 && signals == 1 && !invalid);
++   CHECK(refresh_ends == 1 && !refresh_locked && refresh_seq == 1 && attached == 1);
++   CHECK(cmdbuf.kbase_seq == 1 && !vk_device_is_lost(&device.vk));
++
++   setup(1); use_refresh = allocation_failure = true;
++   panvk_queue_submit_kbase_chain(&queue, &submission);
++   CHECK(vk_device_is_lost(&device.vk) && !calls && !signals && !frees);
++   CHECK(refresh_ends == 1 && !refresh_locked && !refresh_seq && !invalid);
++   CHECK(panvk_per_arch(gpu_queue_check_status)(&queue.vk) == VK_ERROR_DEVICE_LOST);
++   CHECK(panvk_per_arch(gpu_queue_submit)(&queue.vk, &submission) == VK_ERROR_DEVICE_LOST);
++   CHECK(!calls && !invalid);
++
++   setup(1);
++   panvk_queue_submit_batch(&queue, &cmdbuf, &batches[0], NULL, 0, NULL, 0);
++   CHECK(vk_device_is_lost(&device.vk) && blocking_calls == 1);
++   CHECK(!batches[0].issued && !invalidations && !resets && !invalid);
++
++   setup(1); blocking_ok = true;
++   panvk_queue_submit_batch(&queue, &cmdbuf, &batches[0], NULL, 0, NULL, 0);
++   CHECK(!vk_device_is_lost(&device.vk) && blocking_calls == 1);
++   CHECK(batches[0].issued && invalidations == 1 && !invalid);
++   return 0;
++}
+diff --git a/src/panfrost/vulkan/panvk_buffer.c b/src/panfrost/vulkan/panvk_buffer.c
+index 9301fc70f40048da33577ecc8a4eec2f459359e2..d29d15fdcf44cab133b2cfee77f8f4f2b011a216 100644
+--- a/src/panfrost/vulkan/panvk_buffer.c
++++ b/src/panfrost/vulkan/panvk_buffer.c
+@@ -9,6 +9,7 @@
+ #include "panvk_entrypoints.h"
+ 
+ #include "pan_props.h"
++#include "kmod/kbase_kmod.h"
+ 
+ #include "vk_log.h"
+ 
+@@ -51,6 +52,14 @@ panvk_GetDeviceBufferMemoryRequirements(VkDevice _device,
+ 
+    pMemoryRequirements->memoryRequirements.memoryTypeBits =
+       BITFIELD_MASK(phys_dev->memory.type_count);
++   const VkExternalMemoryBufferCreateInfo *external =
++      vk_find_struct_const(pInfo->pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (external && external->handleTypes && pan_kmod_dev_is_kbase(phys_dev->kmod.dev)) {
++      for (uint32_t i = 0; i < phys_dev->memory.type_count; i++) {
++         if (phys_dev->memory.types[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++            pMemoryRequirements->memoryRequirements.memoryTypeBits &= ~BITFIELD_BIT(i);
++      }
++   }
+    pMemoryRequirements->memoryRequirements.alignment = align;
+    pMemoryRequirements->memoryRequirements.size = size;
+ 
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index 5963ac03a18f99047704290fe29445fd20548bd2..369a89182088c4dacb3dd0fcab4c3921892619ec 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -13,6 +13,7 @@
+ #include "panvk_entrypoints.h"
+ 
+ #include "pan_props.h"
++#include "kmod/kbase_kmod.h"
+ 
+ #include "util/u_atomic.h"
+ #include "vk_debug_utils.h"
+@@ -116,15 +117,29 @@ panvk_AllocateMemory(VkDevice _device,
+          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+ 
+       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
+-      mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
+-                                  can_be_exported ? NULL : device->kmod.vm,
+-                                  pAllocateInfo->allocationSize, bo_flags);
++      if (can_be_exported && pan_kmod_dev_is_kbase(device->kmod.dev))
++         mem->bo = pan_kmod_kbase_bo_alloc_exportable(device->kmod.dev,
++                                                     pAllocateInfo->allocationSize);
++      else
++         mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
++                                     can_be_exported ? NULL : device->kmod.vm,
++                                     pAllocateInfo->allocationSize, bo_flags);
+       if (!mem->bo) {
+          result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+          goto err_destroy_mem;
+       }
+    }
+ 
++   if ((mem->bo->flags & PAN_KMOD_BO_FLAG_NO_MMAP) &&
++       (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++      result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++      goto err_put_bo;
++   }
++   if (pAllocateInfo->allocationSize > pan_kmod_bo_size(mem->bo)) {
++      result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++      goto err_put_bo;
++   }
++
+    /* Always GPU-map at creation time. */
+    struct pan_kmod_vm_op op = {
+       .type = PAN_KMOD_VM_OP_TYPE_MAP,
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 00c5e97114ea7e17fe8071a77b97f08bfd9baff6..1db397510ded1d68c8a0d02ae41ff7723d8148f6 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -14,6 +14,7 @@
+ 
+ #include "pan_afbc.h"
+ #include "pan_props.h"
++#include "kmod/kbase_kmod.h"
+ 
+ #include "panvk_android.h"
+ #include "panvk_bc_emu.h"
+@@ -1104,6 +1105,12 @@ panvk_GetImageMemoryRequirements2(VkDevice device,
+ 
+    pMemoryRequirements->memoryRequirements.memoryTypeBits =
+       BITFIELD_MASK(phys_dev->memory.type_count);
++   if (image->vk.external_handle_types && pan_kmod_dev_is_kbase(phys_dev->kmod.dev)) {
++      for (uint32_t i = 0; i < phys_dev->memory.type_count; i++) {
++         if (phys_dev->memory.types[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++            pMemoryRequirements->memoryRequirements.memoryTypeBits &= ~BITFIELD_BIT(i);
++      }
++   }
+    pMemoryRequirements->memoryRequirements.alignment = alignment;
+    pMemoryRequirements->memoryRequirements.size = size;
+ 
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 273a9f72fecc9893f8ee63f76f2871a28f56d184..7a9136651b4ff0dbb255605f9f1553b6c496f059 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -128,18 +128,21 @@ get_drm_device_ids(struct panvk_physical_device *device,
+ {
+    struct stat st;
+ 
+-   /* kbase again: there is no render node, so the identity comes from the mali node itself and
+-    * there is no primary node to look for. */
+-   if (stat(drm_device ? drm_device->nodes[DRM_NODE_RENDER] : PANVK_KBASE_PATH, &st)) {
++   device->drm.render_rdev = 0;
++   device->drm.primary_rdev = 0;
++
++   /* kbase has no DRM node. Its character-device number must not be used for
++    * Vulkan DRM matching or Wayland dma-buf feedback. */
++   if (!drm_device)
++      return VK_SUCCESS;
++
++   if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
+       return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                        "failed to query render node stat");
+    }
+ 
+    device->drm.render_rdev = st.st_rdev;
+ 
+-   if (!drm_device)
+-      return VK_SUCCESS;
+-
+    if (drm_device->available_nodes & (1 << DRM_NODE_PRIMARY)) {
+       if (stat(drm_device->nodes[DRM_NODE_PRIMARY], &st)) {
+          return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+index dbf65b2d423cb3e00961a1d39926b1a540e59ebe..4c6ee0a6fec5bc21add627427d9545ee80cd033b 100644
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -69,6 +69,10 @@ wsi_dma_buf_export_sync_file(int dma_buf_fd, int *sync_file_fd)
+ static VkResult
+ wsi_dma_buf_import_sync_file(int dma_buf_fd, int sync_file_fd)
+ {
++   /* Vulkan's -1 SYNC_FD means already complete, not a kernel file descriptor. */
++   if (sync_file_fd == -1)
++      return VK_SUCCESS;
++
+    struct dma_buf_import_sync_file import = {
+       .flags = DMA_BUF_SYNC_RW,
+       .fd = sync_file_fd,
+@@ -205,7 +209,8 @@ wsi_signal_dma_buf_from_semaphore(const struct wsi_swapchain *chain,
+       return result;
+ 
+    result = wsi_dma_buf_import_sync_file(image->dma_buf_fd, sync_file_fd);
+-   close(sync_file_fd);
++   if (sync_file_fd >= 0)
++      close(sync_file_fd);
+    return result;
+ }
+ 

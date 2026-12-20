@@ -93,6 +93,11 @@ viewport나 정점 시작 값을 컴파일 때 고정하지 않는다.
 중간 산출물을 정리할 때 `Build/MaliShader/zig-cache`와 `zig-cache-local`은 도구 캐시로 보존한다. 캐시 안의 객체만 지우면 기록이 남아 다음 컴파일·링크가 실패할 수 있다.
 Mesa는 `58f2c55854bd48b18df756edb11f187af9cd2fde`,
 vkd3d 2.1은 `fb7f9ff3c1f8d972ee6f1b8c6a92caf6c8ba1e10`에 고정한다.
+두 체크아웃의 로컬 변경은 저장소에 있다. Mesa는 `../mesa-kbase-t70.patch`
+([PanvkBuild.md](../PanvkBuild.md))이고, vkd3d는 `vkd3d-t70.patch`
+(`VKD3DSIM_LINEAR_NOPERSPECTIVE_CENTROID`에 NoPerspective와 Centroid 장식)이다.
+다시 만들 때는 https://gitlab.winehq.org/wine/vkd3d.git 의 `vkd3d-2.1`을
+받아 `git apply`한다.
 vkd3d 릴리스의 생성 입력 26개는
 `vkd3d/build-woa-shader/generated-inputs.json`의 해시로 확인한다.
 새 소스 사본이나 전역 설치를 만들지 않는다.

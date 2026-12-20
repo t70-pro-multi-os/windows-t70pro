@@ -1,7 +1,12 @@
 # PanVK build and stock JM ABI checks
 
 This build uses the single Mesa checkout pinned at
-`58f2c55854bd48b18df756edb11f187af9cd2fde`. The retained native Meson configuration
+`58f2c55854bd48b18df756edb11f187af9cd2fde`. Its local changes (the stock kbase
+backend, its tests and the four Wayland files copied from Mesa
+`0c11a9cfb35595e404913691241a2a2a0f0a8f03`) are `mesa-kbase-t70.patch` in this
+folder; the build directory is not part of it. To recreate the checkout, clone
+https://github.com/JimVulkan/mali-panvk.git, check out that commit and
+`git apply` the patch. The retained native Meson configuration
 has `platforms=[]` and DRM KMS display WSI. The current macOS cross-built ICD also
 includes actual Wayland WSI, using this same build directory and builder Linux
 libraries. Its effective platforms and the unchanged native configuration are
