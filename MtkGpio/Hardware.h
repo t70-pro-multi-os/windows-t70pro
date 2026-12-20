@@ -28,7 +28,7 @@ typedef struct {
   MG_STATUS (*Write)(void *,unsigned,unsigned,uint32_t);
 } MG_IO;
 typedef struct {
-  uint8_t Mode,Direction,Output,Kind,Saved,IrqSaved,Sensitivity,Polarity,Pad,IoAlias,Pull;
+  uint8_t Mode,Direction,Output,Kind,Saved,IrqSaved,Sensitivity,Polarity,Pad,IoAlias,Pull,Faulted;
   uint8_t SavedDrive; /* function pins: inherited raw drive + 1, 0 = drive untouched */
   uint8_t SharedIndex,SharedTarget,ContextValid,ContextMode,ContextDirection;
   uint8_t ContextOutput,ContextPad,ContextSchmitt,ContextDrive,ContextRsel,ContextEh;

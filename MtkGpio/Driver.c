@@ -174,7 +174,7 @@ static NTSTATUS Convert(MG_STATUS S) {
   }
 }
 /* No provider MMIO is reachable before start, during rundown, or after detach.
- * A faulted core still permits Release to retry restoring its saved baseline. */
+ * A faulted pin still permits Release to retry restoring its saved baseline. */
 static NTSTATUS MgLnaOperation(PVOID Context,ULONG Pin,ULONGLONG *Token,
     MTK_GPS_LNA_STATE State,unsigned Operation) {
   MG_INTERFACE_CONTEXT *Q=Context; MG_DEVICE *D; NTSTATUS S; unsigned Index=0;

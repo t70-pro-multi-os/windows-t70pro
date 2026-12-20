@@ -869,7 +869,7 @@ static void LnaMachineCode(void) {
       for (N=1;N<=Count;N++) {
         CHECK(MgStart(&Core)==MgOk && MgGpsLnaAcquire(&Core,P)==MgOk);
         Operations=0; FailOperation=N;
-        CHECK(MgGpsLnaSet(&Core,P,(MG_GPS_LNA_STATE)S)==MgIoError && !Core.Active && Core.Pin[P].Saved);
+        CHECK(MgGpsLnaSet(&Core,P,(MG_GPS_LNA_STATE)S)==MgIoError && Core.Active && Core.Pin[P].Saved && Core.Pin[P].Faulted);
         Before=Operations; CHECK(MgGpsLnaSet(&Core,P,MgGpsLnaOff)==MgNotReady && Operations==Before);
         FailOperation=0; CHECK(MgStop(&Core)==MgOk && !Core.Pin[P].Saved);
         for (I=0;I<sizeof(Registers)/sizeof(uint32_t);I++)
@@ -948,7 +948,7 @@ static void LnaInterfaceMachineCode(void) {
   Registers[0][0]|=1U<<25;
   CHECK(LnaInterface.Acquire(C,25,&A)==STATUS_SUCCESS);
   DropGpioWrite=1;
-  CHECK(LnaInterface.Set(C,A,MtkGpsLnaOff)==STATUS_IO_DEVICE_ERROR && !Device.Core.Active && Device.LnaToken[0]==A);
+  CHECK(LnaInterface.Set(C,A,MtkGpsLnaOff)==STATUS_IO_DEVICE_ERROR && Device.Core.Active && Device.Core.Pin[25].Faulted && Device.LnaToken[0]==A);
   Before=Operations;
   CHECK(LnaInterface.Set(C,A,MtkGpsLnaOn)==STATUS_DEVICE_NOT_READY && Operations==Before);
   DropGpioWrite=1;
@@ -1274,7 +1274,7 @@ static void VirtualPmicRouteMachineCode(void) {
   CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
 
-  /* If the PMIC mask cannot be verified, report FailedMask and fence all. */
+  /* An unverified PMIC mask reports FailedMask and leaves GPIO9 alone. */
   Start(); RtlZeroMemory(&Enable,sizeof(Enable));
   Enable.BankId=0; Enable.PinNumber=9; Enable.InterruptMode=LevelSensitive;
   Enable.Polarity=InterruptActiveHigh;
@@ -1284,8 +1284,12 @@ static void VirtualPmicRouteMachineCode(void) {
   Registers[1][0x300/4+MG_PMIC_EINT_BANK]&=~MG_PMIC_EINT_BIT; DropEintWrite=1;
   Mask.BankId=MG_PMIC_IRQ_BANK; Mask.PinMask=Logical; Mask.FailedMask=0;
   CHECK(MgInterruptMask(&Device,&Mask)==STATUS_IO_DEVICE_ERROR && Mask.FailedMask==Logical &&
-        !Device.Core.Active && (Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT) &&
-        (Registers[1][0x80/4]&(1U<<9)));
+        Device.Core.Active && Device.Core.PmicInterrupt.TriggerFault &&
+        !(Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT) &&
+        !(Registers[1][0x80/4]&(1U<<9)));
+  Active.BankId=MG_PMIC_IRQ_BANK; Active.EnabledMask=Logical; Active.ActiveMask=~0ULL;
+  CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && !Active.ActiveMask &&
+        (Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT));
   CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
 
@@ -1314,6 +1318,28 @@ static void VirtualPmicRouteMachineCode(void) {
   CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
 
+  /* If the mask write fails, FailedMask remains set and the actual
+   * unmasked line is not reported as safely isolated. */
+  Start(); RtlZeroMemory(&Enable,sizeof(Enable));
+  Enable.BankId=0; Enable.PinNumber=9; Enable.InterruptMode=LevelSensitive;
+  Enable.Polarity=InterruptActiveHigh;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Enable.PinNumber=10; CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  OriginalIo=Device.Core.Io; Device.Core.Io=(MG_IO){NULL,FakeRead,FakeWrite};
+  Registers[1][0]|=(1U<<9)|(1U<<10);
+  Mask.BankId=0; Mask.PinMask=1U<<9; Mask.FailedMask=0;
+  FailOperation=Operations+1; FailOperation2=Operations+2;
+  CHECK(MgInterruptMask(&Device,&Mask)==STATUS_IO_DEVICE_ERROR && Mask.FailedMask==(1U<<9) &&
+        Device.Core.Active && Device.Core.FaultedIrq[0]==(1U<<9) &&
+        !(Registers[1][0x80/4]&((1U<<9)|(1U<<10))));
+  FailOperation=FailOperation2=0;
+  Active.BankId=0; Active.EnabledMask=(1U<<9)|(1U<<10); Active.ActiveMask=0;
+  CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==(1U<<10) &&
+        (Registers[1][0x80/4]&(1U<<9)) && !(Registers[1][0x80/4]&(1U<<10)));
+  Device.Core.Io=OriginalIo;
+  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
+
   /* Mask and unmask failures report the named line while another still runs. */
   for (unsigned Phase=0;Phase<2;Phase++) {
     Start(); RtlZeroMemory(&Enable,sizeof(Enable));
@@ -1327,10 +1353,11 @@ static void VirtualPmicRouteMachineCode(void) {
     if (Phase) CHECK(MgInterruptUnmask(&Device,&Enable)==STATUS_IO_DEVICE_ERROR);
     else CHECK(MgInterruptMask(&Device,&Mask)==STATUS_IO_DEVICE_ERROR && Mask.FailedMask==(1U<<9));
     CHECK(Device.Core.Active && Device.Core.FaultedIrq[0]==(1U<<9) &&
-          (Registers[1][0x80/4]&(1U<<9)) && !(Registers[1][0x80/4]&(1U<<10)));
+          !!(Registers[1][0x80/4]&(1U<<9))==!!Phase && !(Registers[1][0x80/4]&(1U<<10)));
     Registers[1][0]|=(1U<<9)|(1U<<10);
     Active.BankId=0; Active.EnabledMask=(1U<<9)|(1U<<10); Active.ActiveMask=0;
-    CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==(1U<<10));
+    CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==(1U<<10) &&
+          (Registers[1][0x80/4]&(1U<<9)));
     CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
     CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES);
   }
