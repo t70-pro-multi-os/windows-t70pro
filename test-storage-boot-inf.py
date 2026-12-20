@@ -93,7 +93,7 @@ assert connector_service.get("dependencies") == "UcmCx0101"
 assert "bootflags" not in connector_service
 
 assert has_id(i2c, "HANA6789")
-assert section(i2c, "Version").get("driverver") == "12/18/2026,0.1.4.5"
+assert section(i2c, "Version").get("driverver") == "12/20/2026,0.1.4.6"
 i2c_service = section(i2c, "Service")
 assert i2c_service.get("servicetype") == "1"
 assert i2c_service.get("starttype") == "3"

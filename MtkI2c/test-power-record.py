@@ -86,6 +86,7 @@ static NTSTATUS MiInitialize(CORE *core,MI_IO *io,ULONG clock,ULONG rate) {
 }
 static NTSTATUS MiStop(CORE *core) { assert(core->Io.Read && held); return stop; }
 static void PinDma(DEVICE_CONTEXT *d) { d->Pinned=1; }
+static void UnpinDma(DEVICE_CONTEXT *d) { d->Pinned=0; }
 """
 cases = r"""
 static void check(ULONG phase, NTSTATUS result, NTSTATUS raw, ULONG ready, ULONG clock,
@@ -113,8 +114,14 @@ int main(void) {
   check(I2cControllerInit,0,0,1,26000000,L"MtkI2cD0EntryDiag");
   stop=BAD; assert(D0Exit(&d,4)==BAD && !d.Active && d.Pinned);
   check(I2cControllerStop,BAD,BAD,MAXULONG,MAXULONG,L"MtkI2cD0ExitFailDiag");
-  int count=writes; deny_key=1; assert(D0Entry(&d,4)==STATUS_DEVICE_NOT_READY && writes==count);
-  deny_key=0; irql=1; assert(D0Entry(&d,4)==STATUS_DEVICE_NOT_READY && writes==count);
+  calls=0; values[1]=26000000;
+  assert(D0Entry(&d,4)==0 && d.Active && !d.Pinned && d.Core.DmaSafe);
+  check(I2cControllerInit,0,0,1,26000000,L"MtkI2cD0EntryDiag");
+  stop=0; assert(D0Exit(&d,4)==0 && !d.Active && !d.Pinned);
+  int count=writes; calls=0; acpi[0]=BAD; deny_key=1;
+  assert(D0Entry(&d,4)==STATUS_DEVICE_NOT_READY && writes==count);
+  calls=0; deny_key=0; irql=1;
+  assert(D0Entry(&d,4)==STATUS_DEVICE_NOT_READY && writes==count);
   return 0;
 }
 """
@@ -124,4 +131,4 @@ with tempfile.TemporaryDirectory(prefix="t70-i2c-diag-") as work:
     c.write_text(preamble + callbacks + cases)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print("I2C D0 source callbacks: eight scenarios passed")
+print("I2C D0 source callbacks: passed")

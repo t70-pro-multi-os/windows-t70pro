@@ -129,6 +129,13 @@ static void PinDma(DEVICE_CONTEXT *D) {
     WdfObjectReference(D->Buffer); WdfObjectReference(D->Enabler); D->Pinned=TRUE;
   }
 }
+static void UnpinDma(DEVICE_CONTEXT *D) {
+  if (D->Pinned) {
+    D->Pinned=FALSE;
+    WdfObjectDereference(D->Buffer);
+    WdfObjectDereference(D->Enabler);
+  }
+}
 static NTSTATUS Convert(MI_STATUS S) {
   switch(S) {
   case MiOk:return STATUS_SUCCESS;
@@ -287,7 +294,15 @@ static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG 
   }
   WdfWaitLockAcquire(D->Lock,NULL);
   if (!D->Active) { S=STATUS_DEVICE_NOT_READY; goto Unlock; }
-  S=Convert(MiSetFrequency(&D->Core,T->Speed,&Actual)); if (!NT_SUCCESS(S)) goto Unlock;
+  /* mtk_i2c_do_transfer reinitializes the controller after errors. If the
+   * previous reset did not stop DMA, reinitialize before touching the common
+   * buffer again. A failed DMA request itself is never replayed. */
+  if (!D->Core.DmaSafe) {
+    S=Convert(MiInitialize(&D->Core,&D->Core.Io,D->Core.SourceHz,T->Speed));
+  } else {
+    S=Convert(MiSetFrequency(&D->Core,T->Speed,&Actual));
+  }
+  if (!NT_SUCCESS(S)) goto Unlock;
   B=WdfCommonBufferGetAlignedVirtualAddress(D->Buffer); A=WdfCommonBufferGetAlignedLogicalAddress(D->Buffer);
   /* Map and validate every MDL and stage all writes before the first target
    * side effect. A malformed later message cannot truncate a hardware sequence. */
@@ -327,9 +342,9 @@ static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG 
   }
   R->Wake=NULL;
   if (!D->Core.DmaSafe) {
-    D->Active=FALSE; Completed=0;
-    /* Do not free/reuse memory that a failed bus master might still own. */
-    PinDma(D);
+    /* Suppress all data from the failed request. Keep the DMA allocation
+     * in place; the next request or D0Exit stops the engine before reuse. */
+    Completed=0;
   } else if (S!=STATUS_CANCELLED) {
     if (Completed>Count) { S=STATUS_IO_DEVICE_ERROR; Completed=0; }
     for (I=0;I<Completed;I++) {
@@ -497,7 +512,7 @@ NTSTATUS D0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   Stage=I2cAlreadyActive; S=STATUS_INVALID_DEVICE_STATE;
   if (D->Active) goto Done;
   Stage=I2cResourcesMissing; S=STATUS_DEVICE_NOT_READY;
-  if (D->Pinned || !D->Registers || !D->DmaRegisters || !D->Buffer || !D->Interrupt) goto Done;
+  if (!D->Registers || !D->DmaRegisters || !D->Buffer || !D->Interrupt) goto Done;
   Stage=I2cProviderReady; Raw=FirmwareInteger(D,"IRDY",&Ready);
   if (!NT_SUCCESS(Raw) || Ready!=1) goto Done;
   Stage=I2cClockRead; Raw=S=FirmwareInteger(D,"IRCK",&Clock);
@@ -513,7 +528,10 @@ NTSTATUS D0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   S=Convert(MiInitialize(&D->Core,&Io,Clock,400000));
   Raw=S;
   if (!D->Core.DmaSafe && D->Core.Io.Read) PinDma(D);
-  if (NT_SUCCESS(S)) D->Active=TRUE;
+  if (NT_SUCCESS(S)) {
+    UnpinDma(D);
+    D->Active=TRUE;
+  }
 Done:
   return RecordPower(D,TRUE,Stage,Previous,S,Raw,Ready,Clock);
 }
@@ -522,7 +540,8 @@ NTSTATUS D0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   DEVICE_CONTEXT *D=DeviceContext(Device); NTSTATUS S=STATUS_SUCCESS;
   WdfWaitLockAcquire(D->Lock,NULL);
   D->Active=FALSE; if (D->Core.Io.Read) S=Convert(MiStop(&D->Core));
-  if (!NT_SUCCESS(S)) PinDma(D);
+  if (NT_SUCCESS(S)) UnpinDma(D);
+  else PinDma(D);
   WdfWaitLockRelease(D->Lock);
   return RecordPower(D,FALSE,I2cControllerStop,Target,S,S,MAXULONG,MAXULONG);
 }
