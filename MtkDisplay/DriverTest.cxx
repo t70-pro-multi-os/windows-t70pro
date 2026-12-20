@@ -203,7 +203,6 @@ static NTSTATUS APIENTRY Acpi(HANDLE handle,ULONG uid,PACPI_EVAL_INPUT_BUFFER_CO
         if(AcpiBad==10) output->Count=2;
         if(AcpiBad==5) output->Argument[0].Type=ACPI_METHOD_ARGUMENT_INTEGER;
         if(AcpiBad==6) output->Argument[0].DataLength=47;
-        if(AcpiBad==8 && AcpiCalls>2) output->Argument[0].Data[24]++;
     }
     output->Length=FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+output->Argument[0].DataLength;
     if(AcpiBad==7) output->Length--;
@@ -564,7 +563,7 @@ static void TestResumeFrame() {
     memset(Source,0x22,sizeof(Source));
     H.Pitch=96;H.Base+=4096;
     CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
-    CHECK(Fb[0]==0x51 && Fb[7*96+60]==0xfe && !Fb[767] && Fb[768]==0xa5);
+    CHECK(Fb[0]==0x51 && Fb[7*96+60]==0xfe && Fb[767]==0xa5 && Fb[768]==0xa5);
     CHECK(LastPower().Deferred==1 && !LastPower().Dropped && LastPower().Restored==2);
     CHECK(Registered.DxgkDdiSetPowerState(ctx,0,PowerDeviceD3,PowerActionNone)==STATUS_SUCCESS);
     AcquireMismatch=2;
@@ -654,7 +653,7 @@ static void TestPowerLifecycle() {
         else if(bad==7)H.Ready=0;
         else if(bad==8)H.Width++;
         else if(bad==9)AcquireFail=1;
-        else if(bad==10)AcpiBad=8;
+        else if(bad==10)AcpiBad=2;
         else if(bad==11){AcquireMismatch=6;H.Width++;}
         else {AcquireFail=1;H.Base+=8192;}
         CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
@@ -723,7 +722,7 @@ static void TestPowerLifecycle() {
     CHECK(Registered.DxgkDdiSetPowerState(ctx,DISPLAY_ADAPTER_HW_ID,PowerDeviceD0,PowerActionNone)==STATUS_SUCCESS);
     auto d=(BASIC_DISPLAY_DRIVER*)ctx;
     CHECK(d->IsScanoutReady() && d->GetCurrentMode(0)->DispInfo.PhysicAddress.QuadPart==H.Base && d->GetCurrentMode(0)->DispInfo.Pitch==96);
-    CHECK(Fb[767]==0&&Fb[768]==0xa5);Registered.DxgkDdiRemoveDevice(ctx);CHECK(Unmaps==2);
+    CHECK(Fb[767]==0xa5&&Fb[768]==0xa5);Registered.DxgkDdiRemoveDevice(ctx);CHECK(Unmaps==2);
 }
 extern "C" ULONG TestMain() {
     DRIVER_OBJECT o={};UNICODE_STRING path={};
@@ -734,10 +733,11 @@ extern "C" ULONG TestMain() {
     // Content, not exact size: padded Length, extra objects and an unterminated
     // _HID string start; truncated, empty, oversized or wrong content fails.
     for(unsigned bad=0;bad<=13;bad++) {
-        bool good=bad==0 || bad==9 || bad==10 || bad==11;
+        bool good=bad==0 || bad==8 || bad==9 || bad==10 || bad==11;
         Reset();auto ctx=Add();AcpiBad=bad;CHECK(NT_SUCCESS(Start(ctx))==good);
         if (good) {
             CheckStart(MTK_START_DONE,STATUS_SUCCESS,MTK_CHECK_DONE);
+            CHECK(AcpiCalls==2);
             CHECK(LastStart.PostWidth==16 && LastStart.PostHeight==8 && LastStart.PostPitch==80 &&
                 LastStart.PostPhysicAddress==H.Base && LastStart.PostColorFormat==D3DDDIFMT_X8R8G8B8);
             CHECK(LastStart.Dfbi.Ready==1 && LastStart.Dfbi.Base==H.Base && LastStart.Dfbi.Width==16 &&
@@ -747,10 +747,6 @@ extern "C" ULONG TestMain() {
             CHECK(LastStart.CheckStatus==STATUS_IO_DEVICE_ERROR && !LastStart.PostWidth && !LastStart.Dfbi.Ready);
         } else if (bad==2 || bad==7 || bad==12 || bad==13) {
             CheckStart(MTK_START_CHECK_FIRST,STATUS_GRAPHICS_DRIVER_MISMATCH,MTK_CHECK_HID_CONTENT);
-        } else if (bad==8) {
-            // The second DFBI read differs from the first one (Width).
-            CheckStart(MTK_START_HANDOFF_CHANGED,STATUS_GRAPHICS_DRIVER_MISMATCH,MTK_CHECK_DONE);
-            CHECK(LastStart.Dfbi.Width==17 && LastStart.PostWidth==16);
         } else {
             CheckStart(MTK_START_CHECK_FIRST,STATUS_ACPI_INVALID_DATA,MTK_CHECK_DFBI_BUFFER);
             CHECK(LastStart.CheckStatus==STATUS_ACPI_INVALID_DATA && !LastStart.Dfbi.Ready);
@@ -823,7 +819,9 @@ extern "C" ULONG TestMain() {
     Registered.DxgkDdiRemoveDevice(ctx);
     for(unsigned r=0;r<4;r++) {
         Reset();ctx=Add();CHECK(Start(ctx)==STATUS_SUCCESS);
-        auto d=(BASIC_DISPLAY_DRIVER*)ctx;Enable(d,r);CHECK(Maps==1 && Fb[0]==0 && Fb[639]==0 && Fb[640]==0xa5);
+        auto d=(BASIC_DISPLAY_DRIVER*)ctx;
+        CHECK(!d->GetCurrentMode(0)->Flags.SourceNotVisible && Fb[0]==0xa5 && Fb[639]==0xa5);
+        Enable(d,r);CHECK(Maps==1 && Fb[0]==0 && Fb[639]==0 && Fb[640]==0xa5);
         DXGKARG_PRESENT_DISPLAYONLY present={};present.pSource=Source;present.BytesPerPixel=4;
         present.Pitch=(r&1)?48:80;present.Flags.Rotate=TRUE;
         RECT rect={0,0,(r&1)?8:16,(r&1)?16:8};present.NumDirtyRects=1;present.pDirtyRect=&rect;

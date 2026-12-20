@@ -137,30 +137,19 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDeviceGuarded(_In_  DXGK_START_INFO*   pDxgk
     *pStep = MTK_START_CHECK_FIRST;
     status = CheckHardware();
     if (!NT_SUCCESS(status)) return status;
-    MTK_FB_HANDOFF first = m_LastDfbi;
     DXGK_DISPLAY_INFORMATION *d = &m_CurrentModes[0].DispInfo;
     *pStep = MTK_START_ACQUIRE_POST;
     status = m_DxgkInterface.DxgkCbAcquirePostDisplayOwnership(m_DxgkInterface.DeviceHandle,d);
     *pPost = *d;
     if (!NT_SUCCESS(status)) return status;
-    *pStep = MTK_START_CHECK_SECOND;
-    status = CheckHardware();
-    if (!NT_SUCCESS(status)) return STATUS_GRAPHICS_DRIVER_MISMATCH;
-    *pStep = MTK_START_HANDOFF_CHANGED;
-    if (memcmp(&first,&m_LastDfbi,sizeof(first))) return STATUS_GRAPHICS_DRIVER_MISMATCH;
     *pStep = MTK_START_POST_MISMATCH;
     if (!MtkPostMatchesHandoff(d,&m_LastDfbi)) return STATUS_GRAPHICS_DRIVER_MISMATCH;
     m_Handoff = m_LastDfbi;
     *pStep = MTK_START_MAP;
     status = MapFrameBuffer(d->PhysicAddress,(ULONG)((SIZE_T)d->Pitch*d->Height),&m_CurrentModes[0].FrameBuffer.Ptr);
     if (!NT_SUCCESS(status)) return status;
-    // Device-memory-safe clear (aligned volatile stores, never CRT memset).
-    *pStep = MTK_START_CLEAR;
-    if (!MtkFbClear(m_CurrentModes[0].FrameBuffer.Ptr,(SIZE_T)d->Pitch*d->Height)) {
-        UnmapFrameBuffer(m_CurrentModes[0].FrameBuffer.Ptr,(ULONG)((SIZE_T)d->Pitch*d->Height));
-        m_CurrentModes[0].FrameBuffer.Ptr = NULL;
-        return STATUS_DATATYPE_MISALIGNMENT;
-    }
+    // Keep the acquired POST image until WDDM commits a mode or changes
+    // source visibility, as in the KMDOD sample's StartDevice.
     // Optional. Memory pressure must never prevent POST takeover. The
     // validated handoff bounds Width*4*Height by Pitch*Height.
     m_Shadow = (BYTE*)ExAllocatePool2(POOL_FLAG_PAGED,(SIZE_T)d->Width*4*d->Height,BDDTAG);
@@ -169,7 +158,6 @@ NTSTATUS BASIC_DISPLAY_DRIVER::StartDeviceGuarded(_In_  DXGK_START_INFO*   pDxgk
     *pStep = MTK_START_DONE;
     KeMemoryBarrier();
     m_CurrentModes[0].Flags.FrameBufferIsActive = TRUE;
-    m_CurrentModes[0].Flags.SourceNotVisible = TRUE;
     m_CurrentModes[0].Flags.IsInternal = TRUE;
     m_CurrentModes[0].Rotation = D3DKMDT_VPPR_IDENTITY;
     m_CurrentModes[0].Scaling = D3DKMDT_VPPS_IDENTITY;
@@ -298,26 +286,20 @@ NTSTATUS BASIC_DISPLAY_DRIVER::ReacquireFrameBuffer(BOOLEAN MapBuffer, MTK_DISPL
     RtlZeroMemory(&m_LastDfbi,sizeof(m_LastDfbi));
     NTSTATUS status=CheckHardware();
     if (!NT_SUCCESS(status)) return status;
-    MTK_FB_HANDOFF first=m_LastDfbi;
     DXGK_DISPLAY_INFORMATION d={};
     NTSTATUS post=m_DxgkInterface.DxgkCbAcquirePostDisplayOwnership(m_DxgkInterface.DeviceHandle,&d);
     r.PostStatus=post;
     r.PostBase=d.PhysicAddress.QuadPart;
     r.PostWidth=d.Width; r.PostHeight=d.Height; r.PostPitch=d.Pitch; r.PostFormat=d.ColorFormat;
-    r.Step=MTK_START_CHECK_SECOND;
-    status=CheckHardware();
-    if (!NT_SUCCESS(status)) return status;
     auto m=&m_CurrentModes[0];
     if (!NT_SUCCESS(post) || !d.Width) {
         // Outside a hibernate resume Dxgk usually has no current POST mode
         // (failure or Width 0). The inherited scanout is then described only by
-        // the firmware DFBI, read identically on both sides of the callback.
+        // the validated firmware DFBI.
         d=m->DispInfo;
         d.PhysicAddress.QuadPart=(LONGLONG)m_LastDfbi.Base;
         d.Pitch=m_LastDfbi.Pitch;
     }
-    r.Step=MTK_START_HANDOFF_CHANGED;
-    if (memcmp(&first,&m_LastDfbi,sizeof(first))) return STATUS_GRAPHICS_DRIVER_MISMATCH;
     r.Step=MTK_START_POST_MISMATCH;
     if (!MtkPostMatchesHandoff(&d,&m_LastDfbi) ||
         d.Width!=m->DispInfo.Width || d.Height!=m->DispInfo.Height)
@@ -327,8 +309,11 @@ NTSTATUS BASIC_DISPLAY_DRIVER::ReacquireFrameBuffer(BOOLEAN MapBuffer, MTK_DISPL
     PVOID mapped=NULL;
     status=MapFrameBuffer(d.PhysicAddress,(ULONG)((SIZE_T)d.Pitch*d.Height),&mapped);
     if (!NT_SUCCESS(status)) return status;
-    r.Step=MTK_START_CLEAR;
-    if (!MtkFbClear(mapped,(SIZE_T)d.Pitch*d.Height)) {
+    // Preserve the image returned by POST. A source WDDM explicitly hid
+    // remains blank even when resume maps a different framebuffer.
+    if (m->Flags.SourceNotVisible &&
+        !MtkFbClear(mapped,(SIZE_T)d.Pitch*d.Height)) {
+        r.Step=MTK_START_CLEAR;
         UnmapFrameBuffer(mapped,(ULONG)((SIZE_T)d.Pitch*d.Height));
         return STATUS_DATATYPE_MISALIGNMENT;
     }
