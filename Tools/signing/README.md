@@ -1,5 +1,24 @@
 # 드라이버 시험 서명 (격리 WinPE)
 
+## 빌드부터 업데이트 세트까지 한 번에 (기본)
+
+드라이버를 빌드하면 곧바로 서명해 설치할 수 있는 WoaUpdate 세트로 만든다.
+맥에서 아래 명령 하나로 빌더 빌드, 서명(아래 `sign-hvf.py`, 태블릿이 이미 신뢰하는
+시험 CA), `index-update.py` 색인과 검사를 차례로 한다. `--tablet`을 주면 태블릿
+공유 파티션에 복사하고 그 자리에서 `Files.sha256`을 검사한다.
+
+```sh
+python3 Windows/Setup/build-signed-update.py --name t70-woaupdate-YYYYMMDD \
+  --iso <Windows 11 ARM64 ISO> --sign-dir <인증서 폴더> [--tablet phablet@ubuntu-phablet]
+```
+
+결과는 빌더의 `~/out/<name>/WoaUpdate`와 `build-report.json`(커밋, 패키지 버전)이다.
+빌드 중간물과 서명 작업 폴더는 성공하면 지우고, 실패하면 원인 확인용으로 남긴다.
+Mali 쌍(maliwddm, mtkvcu)은 wddm-mali-g52 CI의 Mesa UMD 묶음이 필요해서 넣지 않는다.
+아래는 이 명령이 쓰는 단계와 새 CA로 서명하는 옛 방법이다.
+
+## 새 시험 CA로 빌더에서 서명
+
 빌더 VM(OrbStack `builder`)에서 Windows 드라이버 패키지 20개를 매번 새 시험 CA로
 서명한다. 서명은 네트워크 없는 WinPE 가상 PC 안에서 하고, 개인 키는 그 실행의
 `private-signing/`에만 남는다(저장소에 올리지 않는다).
