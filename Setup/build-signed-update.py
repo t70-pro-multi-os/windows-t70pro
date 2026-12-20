@@ -213,13 +213,17 @@ def main():
             parser.error(f"missing {path}")
     head = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", REPO, "rev-parse", "HEAD"],
                           text=True, capture_output=True).stdout.strip()
+    # Windows/ is its own repository (a Mu-Silicium submodule): its commit
+    # too. Mu-Silicium's status lists the submodule when it differs.
+    windows = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", SETUP.parent, "rev-parse", "HEAD"],
+                             text=True, capture_output=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", REPO, "status", "--porcelain"],
                                 text=True, capture_output=True).stdout.strip())
     (out / "build").mkdir(parents=True)
     build(out, args.builder_python)
     versions = assemble(out, args.stock_firmware.resolve())
     update = kit(out, sign(out, args.iso.resolve(), args.sign_dir.resolve()))
-    report = {"commit": head, "uncommitted_changes": dirty, "packages": versions,
+    report = {"commit": head, "windows_commit": windows, "uncommitted_changes": dirty, "packages": versions,
               "files_sha256": hashlib.sha256((update / "Files.sha256").read_bytes()).hexdigest()}
     (out / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
     for name in ("build", "unsigned", "signed", "sign.log"):
