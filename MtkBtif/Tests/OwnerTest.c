@@ -82,7 +82,7 @@ static struct {
     unsigned Silent, RejectMode, DelayAck, RemoveDuringWait, RadioSilent;
     unsigned PdoAllocations, PdoIds, QueueCreates, ChildAdds, ForwardRequests, Completions, DeviceInitFrees;
     unsigned CancelMarks, CancelUnmarks, Direct, DirectWrites;
-    unsigned DataFrames, RadioFrames, ChipFrames, DataChannel, DataPayloadBytes;
+    unsigned DataFrames, RadioFrames, ChipFrames, AdieFrames, AdieRejectCount, DataChannel, DataPayloadBytes;
     unsigned WorkLine[3], IrqFailAt;
     unsigned Alignment, Enablers, EnablerDeletes, Buffers, BufferFail;
     unsigned ResetStuck, HardStuck, StopStuck, FlushStuck, FlushClearUs, ArmRxEnable, TxHold;
@@ -526,6 +526,21 @@ static void PeerByte(UCHAR Value)
             CHECK(MtkStpFullTransmit(&TestPeer, MTK_STP_WMT_CHANNEL, Reply,
                                     sizeof(Reply), S.NowMs) == MtkStpOk);
             S.ChipFrames++;
+        } else if (Channel == MTK_STP_WMT_CHANNEL && Owner.Mode.Stage == MtkWmtModeQueryAdie) {
+            static const UCHAR Command[] = {1, 2, 1, 0, 0x12};
+            UCHAR Reply[] = {2, 2, 5, 0, 0};
+            MTK_STP_FRAME Wmt;
+            unsigned Consumed = 0;
+            CHECK(TestPeerStarted);
+            CHECK(MtkStpFullReceive(&TestPeer, S.Tx, S.TxUsed, &Consumed, &Wmt) == MtkStpFrameReady &&
+                  Consumed == S.TxUsed && Wmt.Channel == MTK_STP_WMT_CHANNEL &&
+                  Wmt.Length == sizeof(Command) && !memcmp(Wmt.Data, Command, sizeof(Command)));
+            CHECK(MtkStpFullAccept(&TestPeer) == MtkStpOk);
+            CHECK(MtkStpFullService(&TestPeer, S.NowMs) == MtkStpOk);
+            if (S.AdieRejectCount) { Reply[4] = 1; --S.AdieRejectCount; }
+            CHECK(MtkStpFullTransmit(&TestPeer, MTK_STP_WMT_CHANNEL, Reply,
+                                    sizeof(Reply), S.NowMs) == MtkStpOk);
+            S.AdieFrames++;
         } else if (Channel == MTK_STP_WMT_CHANNEL && Owner.Radio.Pending) {
             static const UCHAR Reply[] = {2, 6, 1, 0, 0};
             MTK_STP_FRAME Wmt;
@@ -1491,7 +1506,7 @@ static void TestHciOwnerQueues(void)
     CHECK(S.CompletionInfo[Completed] == FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + 3U);
     CHECK(ReadResult->Type == HciPacketEvent && ReadResult->DataLen == 3 &&
           ReadResult->Data[0] == 0x0e && ReadResult->Data[1] == 1 && ReadResult->Data[2] == 0);
-    CHECK(Owner.Hci.Events.Count == 0 && Owner.Mode.Link.RxNext == 4);
+    CHECK(Owner.Hci.Events.Count == 0 && Owner.Mode.Link.RxNext == 5);
     // The link ACK queued by Accept left through the TX VFF in the same pass,
     // and the TX line it raised was handled in the same delivery round.
     CHECK(S.Acks == Acks + 1 && !Owner.Fifo.Count && !Interrupt());
@@ -1810,8 +1825,8 @@ static void TestInterrupt(void)
     // shadow, and GSIV222 cannot assert.
     CHECK(!S.Regs[0][1] && Owner.Dma.Shadow && Owner.Dma.CoreIer == 3 && !Asserted(0));
     CHECK((REG(0, 0x4c) & 7) == 7 && (REG(1, R_EN) & 1) && (REG(2, R_EN) & 1));
-    CHECK(S.TxFrames == 9 && S.ChipFrames == 1 && S.NowMs >= S.AckAt && Owner.ModeSession == S.Session && Owner.RadioReady);
-    CHECK(Owner.Mode.Link.TxNext == 3 && Owner.Mode.Link.RxNext == 3 && !Owner.Fifo.Count);
+    CHECK(S.TxFrames == 10 && S.ChipFrames == 1 && S.AdieFrames == 1 && S.NowMs >= S.AckAt && Owner.ModeSession == S.Session && Owner.RadioReady);
+    CHECK(Owner.Mode.Link.TxNext == 4 && Owner.Mode.Link.RxNext == 4 && !Owner.Fifo.Count);
     CHECK(S.TxDmaBytes && S.Flushes);
     // Lines left by polling during D0 entry: the RX threshold and the drained TX VFF.
     Settle();
@@ -1844,14 +1859,14 @@ static void TestInterrupt(void)
     };
     ExpectLog(0, RxHead, RTL_NUMBER_OF(RxHead));
     CHECK(S.Access - Passes == 2);
-    CHECK(Owner.Mode.Link.RxNext == 4 && !memcmp(Owner.Mode.Link.Body, Data, sizeof(Data)));
+    CHECK(Owner.Mode.Link.RxNext == 5 && !memcmp(Owner.Mode.Link.Body, Data, sizeof(Data)));
     // The ACK went out in the second pass (hal_dma_send_data): mask the TX IER,
     // enable the channel, publish WPT, flush the 4-byte tail, enable the TX IER.
     unsigned Send = FindLog(0, (TEST_WRITE){1, R_INT_EN, 0});
     CHECK(Send < S.LogCount && S.Log[Send + 1].Region == 1 && S.Log[Send + 1].Offset == R_EN &&
           S.Log[Send + 2].Offset == R_WPT && S.Log[Send + 3].Offset == R_FLUSH &&
           S.Log[Send + 4].Offset == R_INT_EN && S.Log[Send + 4].Value == 1);
-    CHECK(S.TxFrames == 10 && !Owner.Fifo.Count && VffUsed(1) == 0);
+    CHECK(S.TxFrames == 11 && !Owner.Fifo.Count && VffUsed(1) == 0);
     // hal_tx_dma_irq_handler with an empty VFF: clear the flag, disable the IER.
     S.LogOn = 1;
     S.LogCount = 0;
@@ -1882,8 +1897,8 @@ static void TestInterrupt(void)
     CHECK(S.Regs[0][0x6c / 4] == 0x20 && S.Regs[0][0x0c / 4] == 0x51 && !S.Regs[0][1]);
     CHECK(Halted() && !Owner.Dma.Shadow && !Owner.Dma.CoreIer);
     ULONG OldEpoch = Owner.HciEpoch;
-    CHECK(Start() == STATUS_SUCCESS && S.Token > Token && S.TxFrames == 11 && Owner.RadioReady);
-    CHECK(Owner.ModeSession == Token && Owner.Mode.Link.RxNext == 5 && Owner.Mode.Link.TxNext == 4);
+    CHECK(Start() == STATUS_SUCCESS && S.Token > Token && S.TxFrames == 12 && Owner.RadioReady);
+    CHECK(Owner.ModeSession == Token && Owner.Mode.Link.RxNext == 6 && Owner.Mode.Link.TxNext == 5);
     CHECK(Owner.HciEpoch != 0 && Owner.HciEpoch != OldEpoch && Owner.Hci.Link == &Owner.Mode.Link);
     Settle();
     CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 2 && S.Writes == S.Barriers && Halted());
@@ -1891,10 +1906,10 @@ static void TestInterrupt(void)
     Release();
     CHECK(S.Unmaps == 3 && S.Deletes == 1 && S.Releases == 2 && S.EnablerDeletes == 1);
     S.Maps = S.Unmaps = S.Interrupts = 0;
-    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_DEVICE_NOT_READY && S.TxFrames == 11);
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_DEVICE_NOT_READY && S.TxFrames == 12);
     CHECK(Halted() && S.Enablers == 2);
     S.Session = S.TxFrames = S.AckNext = S.DelayAck = 0;
-    CHECK(Start() == STATUS_SUCCESS && S.TxFrames == 9 && Owner.ModeSession > Token && Owner.RadioReady);
+    CHECK(Start() == STATUS_SUCCESS && S.TxFrames == 10 && Owner.ModeSession > Token && Owner.RadioReady);
     Settle();
     CHECK(Stop() == STATUS_SUCCESS && Halted());
     Release();
@@ -2471,6 +2486,22 @@ static void TestModeFailure(void)
     CHECK(Reg.Record[2] >> 24 == MtkWmtModeSetFull && (Reg.Record[2] & 0xffffU));
     NoMarker();
     CHECK(S.TxFrames == 5 && !Owner.ModeSession && !S.Quiesced && S.Releases == 1 && Halted());
+    Release();
+
+    /* Stock retries the A-die query once, and refuses startup after two failures. */
+    Fresh();
+    S.AdieRejectCount = 1;
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
+    CHECK(S.AdieFrames == 2 && Owner.Mode.AdieAttempts == 2 &&
+          Owner.Mode.AdieReplyStatus == MtkWmtOk && Owner.RadioReady);
+    CHECK(Stop() == STATUS_SUCCESS);
+    Release();
+
+    Fresh();
+    S.AdieRejectCount = 2;
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_DATA_ERROR);
+    CHECK(S.AdieFrames == 2 && Owner.Mode.Failure == MtkWmtRejected &&
+          Owner.Mode.Stage == MtkWmtModeQueryAdie && !Owner.RadioReady && Halted());
     Release();
 
     Fresh();
