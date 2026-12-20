@@ -12,6 +12,11 @@ python3 Windows/Setup/build-signed-update.py --name t70-woaupdate-YYYYMMDD \
   --iso <Windows 11 ARM64 ISO> --sign-dir <인증서 폴더> [--tablet phablet@ubuntu-phablet]
 ```
 
+Pass `--gpu-drivers <directory>` to include the T70 packages from the same
+wddm-mali-g52 CI build. Place the `maliwddm` and `mtkvcu` directories in that
+directory. The update uses this project's signing certificate for both packages.
+
+
 결과는 빌더의 `~/out/<name>/WoaUpdate`와 `build-report.json`(커밋, 패키지 버전)이다.
 빌드 중간물과 서명 작업 폴더는 성공하면 지우고, 실패하면 원인 확인용으로 남긴다.
 Mali 쌍(maliwddm, mtkvcu)은 wddm-mali-g52 CI의 Mesa UMD 묶음이 필요해서 넣지 않는다.

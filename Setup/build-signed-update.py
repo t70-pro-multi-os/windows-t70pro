@@ -15,8 +15,8 @@ set is copied to the tablet's shared partition and checked there.
 --sign-dir holds T70ROOT.cer, T70TEST.cer, T70TEST.pfx, T70TEST.pass and tools/
 (signtool.exe, makecat.exe, import-test-cert.exe). It stays outside the
 repository, the USB stick and the tablet. <out> is ~/out/<name> on the builder.
-The Mali pair (maliwddm, mtkvcu) is not part of this set: it needs the Mesa UMD
-bundle from wddm-mali-g52's CI.
+Use --gpu-drivers with a directory containing the two T70 packages
+(maliwddm and mtkvcu) from the same wddm-mali-g52 CI build.
 """
 import argparse, hashlib, json, re, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -54,6 +54,7 @@ PACKAGES = {
     "MtkSensors": ("MtkSensors", None), "MtkFm": ("MtkFm", None),
     "MtkCameraHub": ("MtkCamera/MtkCameraHub", None), "MtkCamera": ("MtkCamera/MtkCamera", None),
 }
+GPU_IDS = {"maliwddm": "HANA678E", "mtkvcu": "HANA67C8"}
 TEMPLATE = ("Install.cmd", "README.md", "Remove-Old.ps1", "Stage-Set.ps1")
 
 
@@ -92,6 +93,31 @@ def listed_files(inf):
     return sorted(files)
 
 
+def driver_version(inf):
+    version = re.search(r"(?im)^\s*DriverVer\s*=\s*([^,\n]+,\s*\d+(?:\.\d+){3})\s*$",
+                        inf_text(inf))
+    return version.group(1).replace(" ", "") if version else None
+
+
+def gpu_packages(root):
+    packages, revisions = {}, set()
+    for name, hid in GPU_IDS.items():
+        source = root / name
+        inf = source / f"{name}.inf"
+        if not inf.is_file() or sorted(source.glob("*.inf")) != [inf]:
+            die(f"{source}: expected one {name}.inf")
+        content = re.sub(r";[^\n]*", "", inf_text(inf))
+        ids = {id.upper() for id in re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content)}
+        version = driver_version(inf)
+        if ids != {hid} or not version:
+            die(f"{inf}: expected the T70 ACPI {hid} binding and a DriverVer")
+        revisions.add(version)
+        packages[name] = (source, None)
+    if len(revisions) != 1:
+        die("maliwddm and mtkvcu must have matching DriverVer values")
+    return packages
+
+
 def build(out, python, stock):
     repo = on_builder(REPO)
     # The AW88261 amplifiers play only with their register profile: the stock
@@ -113,9 +139,9 @@ def build(out, python, stock):
                 + "\n".join(result.stdout.splitlines()[-8:]))
 
 
-def assemble(out, stock):
+def assemble(out, stock, packages):
     unsigned, versions = out / "unsigned", {}
-    for name, (folder, override) in PACKAGES.items():
+    for name, (folder, override) in packages.items():
         source = out / "build" / folder
         if override:
             inf = REPO / override
@@ -131,36 +157,42 @@ def assemble(out, stock):
         if not files:
             die(f"{name}: {inf.name} lists no files")
         for file in files:
-            found = next((p for p in [source / file, *source.rglob(file), stock / file]
-                          if p.is_file()), None)
-            if not found:
-                die(f"{name}: {file} is neither built nor in {stock}")
+            if Path(file).name != file or not re.fullmatch(r"[A-Za-z0-9_.-]+", file):
+                die(f"{name}: invalid source file name {file!r}")
+            if name in GPU_IDS:
+                found = source / file
+                if not found.is_file() or found.is_symlink():
+                    die(f"{name}: missing package member {file}")
+            else:
+                found = next((p for p in [source / file, *source.rglob(file), stock / file]
+                              if p.is_file()), None)
+                if not found:
+                    die(f"{name}: {file} is neither built nor in {stock}")
             shutil.copy2(found, target / file)
-        version = re.search(r"DriverVer\s*=\s*([^\s;]+)", inf_text(inf))
-        versions[name] = version.group(1) if version else None
+        versions[name] = driver_version(inf)
     return versions
 
 
-def sign(out, iso, sign_dir):
+def sign(out, iso, sign_dir, packages):
     signed = out / "signed"
     with tempfile.TemporaryDirectory(prefix="t70-sign-") as temporary:
         with (out / "sign.log").open("w") as log:
             result = subprocess.run(
                 [sys.executable, REPO / "Windows/Tools/signing/sign-hvf.py",
                  "--iso", iso, "--helper-kit", SETUP, "--drivers-in", out / "unsigned",
-                 "--drivers", *PACKAGES, "--tools", sign_dir / "tools", "--certs", sign_dir,
+                 "--drivers", *packages, "--tools", sign_dir / "tools", "--certs", sign_dir,
                  "--work", Path(temporary) / "work", "--out-signed", signed],
                 stdout=log, stderr=subprocess.STDOUT)
     text = (out / "sign.log").read_text(errors="replace")
     if result.returncode or "SIGNED_DRIVERS_READY" not in text:
         die(f"signing failed; see {out / 'sign.log'}")
-    for name in PACKAGES:
+    for name in packages:
         if len(list((signed / name).glob("*.cat"))) != 1:
             die(f"{name}: no catalog after signing")
     return signed
 
 
-def kit(out, signed):
+def kit(out, signed, packages):
     update = out / "WoaUpdate"
     (update / "Certs").mkdir(parents=True)
     for name in TEMPLATE:
@@ -168,7 +200,7 @@ def kit(out, signed):
     (update / "Remove.txt").write_bytes(b"")
     for name in ("T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer"):
         shutil.copy2(signed / name, update / "Certs" / name)
-    for name in PACKAGES:
+    for name in packages:
         shutil.copytree(signed / name, update / "Drivers" / name)
     index = [sys.executable, "-I", "-B", SETUP / "index-update.py", update]
     for argv in (index, index + ["--check"]):
@@ -205,14 +237,23 @@ def main():
                         default=REPO.parent / "analysis/stock-binaries/vendor_a_firmware",
                         help="stock vendor firmware for files the INFs list but no build makes "
                              "(FM patches, the speaker amplifier profile)")
+    parser.add_argument("--gpu-drivers", type=Path,
+                        help="directory containing the T70 maliwddm and mtkvcu CI packages")
     parser.add_argument("--tablet", help="ssh destination; copy the set to its shared partition")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.name):
         parser.error("--name must be a plain folder name")
     home = builder("echo $HOME").stdout.strip()
     out = MOUNT / home.lstrip("/") / "out" / args.name
-    if out.exists():
-        parser.error(f"{out} exists")
+    if out.is_symlink():
+        parser.error(f"{out} must be a regular output directory")
+    for name in ("build", "unsigned", "signed", "sign.log", "WoaUpdate", "build-report.json"):
+        path = out / name
+        if path.exists() or path.is_symlink():
+            parser.error(f"{path} exists")
+    packages = dict(PACKAGES)
+    if args.gpu_drivers:
+        packages.update(gpu_packages(args.gpu_drivers.resolve()))
     for path in (args.iso, args.sign_dir / "T70TEST.pfx", args.sign_dir / "tools/signtool.exe"):
         if not path.is_file():
             parser.error(f"missing {path}")
@@ -229,8 +270,8 @@ def main():
         parser.error(f"missing {stock / 'aw882xx_acf.bin'}")
     (out / "build").mkdir(parents=True)
     build(out, args.builder_python, stock)
-    versions = assemble(out, stock)
-    update = kit(out, sign(out, args.iso.resolve(), args.sign_dir.resolve()))
+    versions = assemble(out, stock, packages)
+    update = kit(out, sign(out, args.iso.resolve(), args.sign_dir.resolve(), packages), packages)
     report = {"commit": head, "windows_commit": windows, "uncommitted_changes": dirty, "packages": versions,
               "files_sha256": hashlib.sha256((update / "Files.sha256").read_bytes()).hexdigest()}
     (out / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
