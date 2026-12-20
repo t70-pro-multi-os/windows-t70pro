@@ -1,3 +1,5 @@
 /Toolchain/
-/Build/
-/__pycache__/
+Build/
+__pycache__/
+.vscode/
+*:Zone.Identifier

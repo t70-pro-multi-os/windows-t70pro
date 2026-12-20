@@ -1,5 +1,20 @@
 # MT6789 Windows ARM64 드라이버
 
+## 저장소
+
+이 저장소(`https://github.com/t70-pro-multi-os/windows-t70pro`, 갈래 `main`)는 Mu-Silicium
+`t70pro`의 하위 모듈 `Windows/`이다. 2026-12-20에 Mu-Silicium에서 이력째로 떼어 냈다.
+드라이버 빌드와 시험은 Mu-Silicium의 공용 코드(펌웨어와 함께 쓰는 전원·USB·UFS·PMIC 코어,
+`Resources/Scripts`의 빌드 잠금)를 `../`로 읽으므로, 이 저장소만 받아서는 빌드되지 않는다.
+
+```sh
+git clone --recursive -b t70pro https://github.com/t70-pro-multi-os/Mu-Silicium
+git -C Mu-Silicium submodule update --init Windows   # 이미 받은 클론
+```
+
+변경은 이 저장소에 커밋해 `main`에 올린 뒤, Mu-Silicium에서 `Windows`가 가리키는 커밋을
+올린다. WDK·MSVC 헤더 같은 `Toolchain/`은 저장소에 넣지 않는다.
+
 현재 구현은 **MT6983 호환 I²C**, **MT6789 GPIO/EINT 컨트롤러**, 순정 바이너리 기반 **Himax 터치 드라이버**, **UFS Storport 저장장치 드라이버**, **화면 표시 DOD 드라이버**, **MUSB USB2 UCX 호스트**, **UMDF2 GNSS 위치 요청 처리**, Windows Battery Class 미니포트의 초기 경로다. 전체 Windows 포팅과 실제 터치 동작,
 충전 정책, USB PD, 실기 배터리 잔량 표시가 완료됐다는 뜻이 아니다.
 실제 Windows 로드·기기 부팅·설치는 미실행이다. 기본 빌드 산출물에는 개인 개발용 테스트 서명 절차를 적용할 수 있다.
