@@ -415,6 +415,13 @@ static void TestStream(void)
     CHECK(MtkCamHubRelease(&Hub, 0, 99) == MtkHubInvalid);
     CHECK(MtkCamHubHeld(&Hub) == 0);
     CHECK(E.BadDma == 0 && !M.Hang);
+    uint8_t Armed = Hub.ArmedBuffer;
+    M.TgBusyUs = 1000000000u;
+    CHECK(MtkCamHubStop(&Hub) == MtkHubSocFailed);
+    CHECK(Hub.Active == 0 && !Hub.Streaming && Hub.Soc.Streaming && Hub.ArmedBuffer == Armed);
+    CHECK(MtkCamHubStart(&Hub, 1) == MtkHubBusy);
+    M.TgBusyUs = 0;
+    *Cr(MtkCamCamsv, 0x1000u * Hub.Soc.Stream.Camsv + 0x16C) = 1u << 8;
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk);
     CHECK(Hub.Active == -1 && AllOff() && !M.Hang);
     CHECK(MtkCamHubStop(&Hub) == MtkHubOk);

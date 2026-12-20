@@ -156,10 +156,11 @@ static MTK_CAPTURE_STATUS OpsSetFlash(void *Context, uint8_t On, uint32_t Timeou
     return CaptureFromNt(Dev->Hub.SetFlash(Dev->Client, On ? TRUE : FALSE, TimeoutMs));
 }
 
-static void OpsStop(void *Context)
+static MTK_CAPTURE_STATUS OpsStop(void *Context)
 {
     CAPTURE_DEVICE *Dev = Context;
-    if (Dev->HubValid && Dev->Client) (void)Dev->Hub.Stop(Dev->Client);
+    if (!Dev->HubValid || !Dev->Client) return MtkCaptureNoDevice;
+    return CaptureFromNt(Dev->Hub.Stop(Dev->Client));
 }
 
 static void OpsClose(void *Context)

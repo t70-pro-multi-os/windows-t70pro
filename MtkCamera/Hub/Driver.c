@@ -839,7 +839,7 @@ static NTSTATUS NTAPI HubStart(PMTK_CAMERA_CLIENT Client) {
   } else if (!D->InD0) {
     Status = STATUS_DEVICE_NOT_READY;
   } else if (D->Hub.Active == (int)Client->Slot) {
-    Status = STATUS_SUCCESS;
+    Status = D->Hub.Streaming ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
   } else if (D->Hub.Active >= 0) {
     Status = STATUS_DEVICE_BUSY;
   } else {
@@ -1174,13 +1174,14 @@ static NTSTATUS HubAllocateBuffers(HUB_DEVICE *D) {
   return STATUS_SUCCESS;
 }
 
-static VOID HubTeardown(HUB_DEVICE *D) {
+static NTSTATUS HubTeardown(HUB_DEVICE *D) {
   ULONG I;
+  NTSTATUS Status = STATUS_SUCCESS;
   WdfWaitLockAcquire(D->Control, NULL);
   if (D->CoreReady) {
-    HubStopLocked(D);
+    Status = HubStopLocked(D);
     HubFlashLocked(D, FALSE, 0);
-    MtkCamHubQuiesce(&D->Hub);
+    if (NT_SUCCESS(Status)) Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
     D->CoreReady = FALSE;
   }
   WdfWaitLockRelease(D->Control);
@@ -1189,7 +1190,11 @@ static VOID HubTeardown(HUB_DEVICE *D) {
   for (I = 0; I < HUB_FUNCTION; ++I) HubCloseTarget(&D->Function[I]);
   for (I = 0; I < HUB_I2C; ++I) HubCloseTarget(&D->I2c[I]);
   for (I = 0; I < HUB_GPIO; ++I) HubCloseTarget(&D->Gpio[I]);
-  HubFreeBuffers(D);
+  /* Match the DMA teardown order: no buffer can be recycled while
+   * CAMSV may still use its physical address. A failed final removal
+   * retains that allocation for the rest of this boot. */
+  if (!D->Hub.Soc.Streaming) HubFreeBuffers(D);
+  else if (NT_SUCCESS(Status)) Status = STATUS_DEVICE_HARDWARE_ERROR;
   HubReleaseLease(D);
   for (I = 0; I < MtkCamRegions; ++I) {
     if (D->Map[I]) MmUnmapIoSpace(D->Map[I], MtkCamRegionLength[I]);
@@ -1197,6 +1202,7 @@ static VOID HubTeardown(HUB_DEVICE *D) {
   }
   D->MemoryCount = D->I2cCount = D->GpioCount = D->FunctionCount = 0;
   D->Interrupt = NULL;
+  return Status;
 }
 
 /* ---- PnP and power ------------------------------------------------------------ */
@@ -1208,6 +1214,7 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
   NTSTATUS Status;
   ULONG Slot;
   ++D->Diag.Prepares;
+  if (D->BufferCount) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   D->CacheLine = HubCacheLine();
   Status = HubResources(D, Raw, Translated);
   if (NT_SUCCESS(Status)) Status = HubOpenTargets(D);
@@ -1303,12 +1310,12 @@ static NTSTATUS HubReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated) {
   BOOLEAN AuxLayout = D->I2cCount == HUB_I2C;
   UNREFERENCED_PARAMETER(Translated);
   ++D->Diag.Releases;
-  HubTeardown(D);
+  NTSTATUS Status = HubTeardown(D);
   D->Prepared = FALSE;
   if (AuxLayout)
     HubDiagEvent(D, MtkCameraHubEventPresence, MTK_CAMERA_SLOT_AUX_REAR, 0, HubSetAuxPresence(D, 0), 0);
   HubDiagWrite(D, MtkCameraHubDiagRelease, TRUE);
-  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static NTSTATUS HubD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
@@ -1343,18 +1350,19 @@ static NTSTATUS HubD0Stopping(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
   HUB_DEVICE *D = HubDevice(Device);
   UNREFERENCED_PARAMETER(Target);
   ++D->Diag.D0Exits;
+  NTSTATUS Status = STATUS_SUCCESS;
   WdfWaitLockAcquire(D->Control, NULL);
   D->InD0 = FALSE;
   if (D->CoreReady) {
-    HubStopLocked(D);
+    Status = HubStopLocked(D);
     HubFlashLocked(D, FALSE, 0);
-    MtkCamHubQuiesce(&D->Hub);
+    if (NT_SUCCESS(Status)) Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
   }
   /* The framework disconnects the interrupt after this callback returns. */
   D->IrqLive = FALSE;
   HubDiagWrite(D, MtkCameraHubDiagD0Exit, TRUE);
   WdfWaitLockRelease(D->Control);
-  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 static NTSTATUS HubQueryRemove(WDFDEVICE Device) {

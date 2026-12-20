@@ -55,7 +55,7 @@ typedef struct {
     uint64_t LastExposureSequence;
     int ExposureTooSoon;
     /* failure injection */
-    MTK_CAPTURE_STATUS OpenStatus, StartStatus, AcquireStatus, ExposureStatus, FlashStatus, TorchStatus;
+    MTK_CAPTURE_STATUS OpenStatus, StartStatus, StopStatus, AcquireStatus, ExposureStatus, FlashStatus, TorchStatus;
     int ShortFrame;
     /* call log */
     char Log[LOG_MAX][24];
@@ -113,15 +113,17 @@ static MTK_CAPTURE_STATUS HubStart(void *C)
     return MtkCaptureOk;
 }
 
-static void HubStop(void *C)
+static MTK_CAPTURE_STATUS HubStop(void *C)
 {
     HUB *H = C;
     Log(H, "stop");
     if (!H->Started) H->Violations++;
+    if (H->StopStatus != MtkCaptureOk) return H->StopStatus;
     H->Started = 0;
     H->Stops++;
     H->Led = 0;
     H->FrameReady = 0;
+    return MtkCaptureOk;
 }
 
 static void HubClose(void *C)
@@ -1008,6 +1010,10 @@ static void TestLifecycle(void)
     CHECK(H->Done[MTK_CAPTURE_PIN_VIDEO][1].Sample.Time - H->Done[MTK_CAPTURE_PIN_VIDEO][0].Sample.Time == 333333);
     CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureStop) == MtkCaptureOk);
     CHECK(H->Stops == 0);
+    H->StopStatus = MtkCaptureFailed;
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_STILL, MtkCaptureStop) == MtkCaptureFailed);
+    CHECK(E->Started && H->Started && E->Pins[MTK_CAPTURE_PIN_STILL].State == MtkCaptureAcquire);
+    H->StopStatus = MtkCaptureOk;
     CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_STILL, MtkCaptureStop) == MtkCaptureOk);
     CHECK(H->Stops == 1 && H->Closes == 0 && !H->Held);
     /* Nothing is acquired while stopped. */

@@ -292,11 +292,15 @@ static void TestCapture(void)
         CHECK(MtkCamSocArm(&S, 0x80000000u) == MtkCamInvalid);
         CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
     }
-    /* The TG never idles: Stop reports the timeout but still tears down. */
+    /* Failure retains the DMA owner. An explicit later stop can finish. */
     Reset(); MtkCamSocInitialize(&S, &Io); CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
     CHECK(MtkCamSocStartReceiver(&S, &T, 5000) == MtkCamOk && MtkCamSocStartCapture(&S, 0x80000000u) == MtkCamOk);
     M.TgBusyUs = 1000000000u;
-    CHECK(MtkCamSocStop(&S) == MtkCamTimeout && !S.Streaming && S.FailedStage == MtkCamStageStop);
+    CHECK(MtkCamSocStop(&S) == MtkCamTimeout && S.Streaming && S.FailedStage == MtkCamStageStop);
+    CHECK(S.Stream.Route.Port == T.Route.Port && MtkCamSocPowerOff(&S) == MtkCamInvalid);
+    M.TgBusyUs = 0;
+    *Cr(MtkCamCamsv, 0x16C) = 1u << 8;
+    CHECK(MtkCamSocStop(&S) == MtkCamOk && !S.Streaming);
     CHECK(*Cr(MtkCamCamsv, 0x10) == 0 && *Cr(MtkCamSeninf, 0xA00) == 0 && !(*Cr(MtkCamPhy, 0) & 3));
     CHECK(MtkCamSocPowerOff(&S) == MtkCamOk);
 }

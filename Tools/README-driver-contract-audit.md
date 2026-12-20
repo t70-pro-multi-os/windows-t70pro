@@ -31,15 +31,11 @@ tablet hardware validation.
   once; only the doorbell is retried twice. Test covers repeated faults and
   later notification, not tablet recovery after a persistent failure.
 
-## Confirmed, not yet patched
+- **Camera DMA stop**: keep the camera slot and DMA ring owned when CAMSV
+  fails to stop. A failed AVStream pin STOP reports the hub error and
+  supports a subsequent STOP. The hub frees buffers on release only when
+  CAMSV has stopped. [KMDF DMA power transitions](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/supporting-power-management-for-dma-devices)
 
-- **Camera stop**: CameraSoc stop failure can still clear stream/port
-  ownership; CameraHubCore also resets the ring and marks the hub inactive.
-  Capture then discards the status, and forced teardown can reach DMA buffer
-  release without confirmed stop. Do not fix this by merely forwarding a
-  return value: retain ownership until reset or power-off is proven, keep
-  any still-armed DMA buffers quarantined, and test normal stop separately
-  from forced teardown.
 
 No additional inverted return polarity was confirmed in the inspected
 USB PD/role/function, SD, UFS, CPU, PMIC wake, audio, GPU, display, GPIO,

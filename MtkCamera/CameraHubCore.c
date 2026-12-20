@@ -350,8 +350,10 @@ static MTK_HUB_STATUS TryCapture(MTK_HUB *H, unsigned Slot, int *Seen)
     for (I = 0; I < H->BufferCount; I++)
         if (H->Buffer[I].State != MtkHubBufferClient) H->Io.CacheClean(H->Io.Context, H->Buffer[I].Va, H->BufferBytes);
     if (MtkCamSocStartCapture(&H->Soc, H->Buffer[First].Physical) != MtkCamOk) {
-        H->Io.Lock(H->Io.Context); H->Streaming = 0; ResetRing(H); H->Io.Unlock(H->Io.Context);
-        MtkCamSocStop(&H->Soc);
+        H->Io.Lock(H->Io.Context); H->Streaming = 0; H->Io.Unlock(H->Io.Context);
+        if (MtkCamSocStop(&H->Soc) == MtkCamOk) {
+            H->Io.Lock(H->Io.Context); ResetRing(H); H->Io.Unlock(H->Io.Context);
+        }
         return Fail(H, MtkHubSocFailed);
     }
     Mark(H, MtkHubStageCalibrate);
@@ -422,7 +424,12 @@ static int ReleaseAuxPdn(MTK_HUB *H)
 static void PowerDown(MTK_HUB *H, unsigned Slot)
 {
     H->Io.Lock(H->Io.Context); H->Streaming = 0; H->Io.Unlock(H->Io.Context);
-    MtkCamSocStop(&H->Soc);
+    if (MtkCamSocStop(&H->Soc) != MtkCamOk) {
+        /* A failed start can already have armed a DMA buffer. Keep the
+         * slot owned so Stop can finish before the ring is reused. */
+        H->Active = (int)Slot;
+        return;
+    }
     MtkSensorClose(&H->Sensor[Slot]);
     ReleaseAuxPdn(H);
     MtkCamSocPowerOff(&H->Soc);
@@ -481,7 +488,7 @@ MTK_HUB_STATUS MtkCamHubStop(MTK_HUB *H)
     H->Io.Lock(H->Io.Context); H->Streaming = 0; H->Io.Unlock(H->Io.Context);
     /* CAMSV first: the TG finishes the frame in flight while the sensor
      * still streams. */
-    if (MtkCamSocStop(&H->Soc) != MtkCamOk) R = MtkHubSocFailed;
+    if (MtkCamSocStop(&H->Soc) != MtkCamOk) return Fail(H, MtkHubSocFailed);
     if (MtkSensorClose(&H->Sensor[Slot]) != MtkSensorOk && R == MtkHubOk) R = MtkHubSensorFailed;
     if (ReleaseAuxPdn(H) && R == MtkHubOk) R = MtkHubLineFailed;
     if (H->Lines[MtkHubLineFlash] && Line(H, MtkHubLineFlash, 0) && R == MtkHubOk) R = MtkHubLineFailed;

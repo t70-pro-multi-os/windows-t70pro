@@ -628,6 +628,10 @@ MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
         Stage(C, MtkCamStageStop);
         KEEP(Rmw(C, MtkCamCamsv, B + SV_TG_SEN_MODE, 1u, 0));
         KEEP(Wr(C, MtkCamCamsv, B + SV_MODULE_EN, 0));
+        /* Until CAMSV has stopped and acknowledged reset, its armed DMA
+         * address still belongs to the capture engine. Retain the route
+         * and let another stop attempt use the same registers. */
+        if (First != MtkCamOk) return First;
         C->Streaming = 0;
         /* No interrupt routine may still be reading the CAMSV once the
          * caller gates its clocks or powers the domain off. */
@@ -642,7 +646,7 @@ MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
     KEEP(Rmw(C, MtkCamSeninf, Sen * 0x1000u + SENINF_CTRL, 1u, 0));
     KEEP(Rmw(C, MtkCamSeninf, TOP_PHY_CTRL + 4u * T->Route.Port, 1u, 0));
 #undef KEEP
-    C->Stream.Route.Port = 0xFF;
+    if (First == MtkCamOk) C->Stream.Route.Port = 0xFF;
     return First;
 }
 

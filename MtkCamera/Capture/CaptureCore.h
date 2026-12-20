@@ -123,7 +123,7 @@ typedef struct {
     void (*Release)(void *Context, uint32_t Index);
     MTK_CAPTURE_STATUS (*SetExposure)(void *Context, uint32_t Lines, uint32_t Gain);
     MTK_CAPTURE_STATUS (*SetFlash)(void *Context, uint8_t On, uint32_t TimeoutMs);
-    void (*Stop)(void *Context);
+    MTK_CAPTURE_STATUS (*Stop)(void *Context);
     void (*Close)(void *Context);
     /* Oldest queued buffer of a running pin; MtkCaptureEmpty if none. */
     MTK_CAPTURE_STATUS (*GetBuffer)(void *Context, uint32_t Pin, MTK_CAPTURE_BUFFER *Buffer);
