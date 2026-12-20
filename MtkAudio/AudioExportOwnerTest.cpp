@@ -181,8 +181,9 @@ int main(){
   PHYSICAL_ADDRESS Address={};Address.QuadPart=1234;
   assert(WD->AllocateBuffer(32,&Address)==STATUS_DEVICE_NOT_READY&&Address.QuadPart==1234);
   D.Size=19;WD->FreeBuffer();WD->SetBufferSize(1);assert(D.Size==19);
-  assert(!WD->TransferCount()&&!WD->MaximumBufferSize()&&!WD->AllocatedBufferSize()&&!WD->BufferSize());
-  assert(!WD->SystemAddress()&&!WD->GetAdapterObject()&&!WD->PhysicalAddress().QuadPart);
+  assert(!WD->TransferCount()&&!WD->GetAdapterObject());
+  assert(WD->MaximumBufferSize()==32&&WD->AllocatedBufferSize()==32&&WD->BufferSize()==19);
+  assert(WD->SystemAddress()==D.Bytes&&WD->PhysicalAddress().QuadPart==0x123400);
   auto Copies=Work.CopyCalls;
   char Copy[]={9,9,9,9};WD->CopyTo(Copy,Data,4);WD->CopyFrom(Copy,Data,4);assert(Copy[0]==9&&Work.CopyCalls==Copies);
   auto GroupCalls=G.Calls;WG->RequestService();WG->SupportDelayedService();WG->RequestDelayedService(42);

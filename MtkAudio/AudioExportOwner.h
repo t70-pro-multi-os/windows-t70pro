@@ -28,9 +28,10 @@ struct MTK_AUDIO_EXPORT_OWNER {volatile LONG Gate,WorkGate,CollectionGate,Reclai
  volatile LONG CopyCalls,CopyBytes;};
 /* Permanently denies new proxy work and Wrap, without invalidating COM refs.
  * Nonblocking PASSIVE: NOT_READY until admitted method forwarding has returned.
- * Status methods return DEVICE_NOT_READY; scalar/pointer getters return zero /
- * null; void methods (including FreeBuffer/Silence/copies) become no-ops. Output
- * arguments remain unchanged. Owner must later perform actual buffer teardown.
+ * Status methods return DEVICE_NOT_READY. The IDmaChannel buffer address
+ * and size getters continue to describe the live allocation. Hardware
+ * operations and other gated calls stop; the owner frees the buffer after
+ * the exported references drain.
  * RemoveMember and CancelDelayedService remain forwarded for PortCls cleanup;
  * they are NOT covered by this work gate. DrainServices separately closes and
  * drains tracked original sink callbacks; CancelDelayedService is not rundown.

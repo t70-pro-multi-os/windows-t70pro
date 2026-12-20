@@ -73,12 +73,15 @@ public:
  STDMETHODIMP_(NTSTATUS) AllocateBuffer(ULONG N,PPHYSICAL_ADDRESS A)override{Work W(L.Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Target->AllocateBuffer(N,A);}
  STDMETHODIMP_(void) FreeBuffer()override{Work W(L.Owner);if(!W.Entered){return;}Target->FreeBuffer();}
  STDMETHODIMP_(ULONG) TransferCount()override{Work W(L.Owner);if(!W.Entered){return 0;}return Target->TransferCount();}
- STDMETHODIMP_(ULONG) MaximumBufferSize()override{Work W(L.Owner);if(!W.Entered){return 0;}return Target->MaximumBufferSize();}
- STDMETHODIMP_(ULONG) AllocatedBufferSize()override{Work W(L.Owner);if(!W.Entered){return 0;}return Target->AllocatedBufferSize();}
- STDMETHODIMP_(ULONG) BufferSize()override{Work W(L.Owner);if(!W.Entered){return 0;}return Target->BufferSize();}
+ // IDmaChannel describes the allocated buffer until FreeBuffer. Factory
+ // release drains every export before freeing that buffer. Quiescing
+ // hardware work therefore cannot change its reported address or size.
+ STDMETHODIMP_(ULONG) MaximumBufferSize()override{return Target->MaximumBufferSize();}
+ STDMETHODIMP_(ULONG) AllocatedBufferSize()override{return Target->AllocatedBufferSize();}
+ STDMETHODIMP_(ULONG) BufferSize()override{return Target->BufferSize();}
  STDMETHODIMP_(void) SetBufferSize(ULONG N)override{Work W(L.Owner);if(!W.Entered){return;}Target->SetBufferSize(N);}
- STDMETHODIMP_(void *) SystemAddress()override{Work W(L.Owner);if(!W.Entered){return nullptr;}return Target->SystemAddress();}
- STDMETHODIMP_(PHYSICAL_ADDRESS) PhysicalAddress()override{Work W(L.Owner);if(!W.Entered){return PHYSICAL_ADDRESS{};}return Target->PhysicalAddress();}
+ STDMETHODIMP_(void *) SystemAddress()override{return Target->SystemAddress();}
+ STDMETHODIMP_(PHYSICAL_ADDRESS) PhysicalAddress()override{return Target->PhysicalAddress();}
  STDMETHODIMP_(PADAPTER_OBJECT) GetAdapterObject()override{Work W(L.Owner);if(!W.Entered){return nullptr;}return Target->GetAdapterObject();}
  STDMETHODIMP_(void) CopyTo(void *D,void *S,ULONG N)override{Work W(L.Owner);if(!W.Entered){return;}
   InterlockedIncrement(&L.Owner->CopyCalls);Add(&L.Owner->CopyBytes,N);Target->CopyTo(D,S,N);}
