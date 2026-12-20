@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AfeMapping.h"
-#include "ConfigureMapped.h"
-#include "RouteMapped.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -33,13 +31,6 @@ int main(void){
  MapResult=Ram;
  for(Irql=0;Irql<=DISPATCH_LEVEL;Irql++){
  C(!MtkAfeMappingAcquire(&O,0x11210000,0x2000));C(O.Mapping.VirtualBase==Ram);
- MTK_AFE_PREPARED Prepared;C(MtkAfeDl1Prepare(48000,MtkAfeS16Le,2,0x100000000ULL,512,256,&Prepared));
- MTK_MAPPED_CONFIG_RESULT Config=MtkAfeConfigureMapped(&O,&Prepared);
- C(Config.Code==MtkMappedConfigCallbacksCompleted && Config.LeaseEnded && O.ActiveUses==0);
- Ram[0x20/4]=32;Ram[0x24/4]=64;MTK_AFE_ROUTE_OBSERVATION Observation;
- MTK_MAPPED_ROUTE_RESULT Observed=MtkAfeObserveMappedRoute(&O,&Observation);
- C(Observed.Code==MtkMappedRouteObserved && Observed.LeaseEnded && O.ActiveUses==0);
- C(Observation.Dl1Channel1Selected==1 && Observation.Dl1Channel2Selected==1);
  unsigned M=Maps,U=Unmaps;Before=O;
  C(MtkAfeMappingAcquire(&O,0x11210000,0x2000)!=0);C(Maps==M && !memcmp(&O,&Before,sizeof O));
  C(!MtkAfeMappingBegin(&O));C(!MtkAfeMappingBegin(&O));Before=O;

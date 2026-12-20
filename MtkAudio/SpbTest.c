@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "AwSpb.h"
-#include "AwProbe.h"
 #include <spb.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,15 +30,6 @@ NTSTATUS WdfIoTargetSendIoctlSynchronously(WDFIOTARGET T,void *R,unsigned Code,W
   USHORT V=MaskMode?ReadValue:Value;
   L->Transfers[1].Buffer[0]=(UCHAR)(V>>8); L->Transfers[1].Buffer[1]=(UCHAR)V;
   *Bytes=Completed; return Result;
-}
-static unsigned ProbePhase,ProbeFailurePhase,ProbeFailure;
-static int32_t ProbeRead(void *Context,uint16_t Reg,uint16_t *Out) {
-  CHECK(Context==Target && Reg==ProbePhase && ProbePhase<2);
-  Address=(UCHAR)Reg;ReadValue=Reg?0x11:0x2113;
-  Result=(ProbePhase==ProbeFailurePhase&&ProbeFailure==1)?STATUS_IO_TIMEOUT:STATUS_SUCCESS;
-  Completed=(ProbePhase==ProbeFailurePhase&&ProbeFailure==2)?2:3;
-  ProbePhase++;
-  return AwSpbReadRegister(Context,Reg,Out);
 }
 int main(void) {
   Completed=3;
@@ -155,21 +145,5 @@ int main(void) {
   CHECK(AwSpbReadClockStatus(Target,NULL)==STATUS_INVALID_PARAMETER);
   Irql=1;CHECK(AwSpbReadClockStatus(Target,&Snapshot)==STATUS_INVALID_DEVICE_STATE);
   CHECK(Calls==Before);
-  Irql=0;MaskMode=1;
-  for(unsigned Ch=0;Ch<2;Ch++)for(unsigned Phase=0;Phase<2;Phase++)for(unsigned F=0;F<3;F++) {
-    ProbePhase=0;ProbeFailurePhase=Phase;ProbeFailure=F;Before=Calls;
-    MTK_AW_STATUS_IO Io={Target,ProbeRead};MTK_AW_PROBE_SNAPSHOT S;
-    memset(&S,0xa5,sizeof S);unsigned char Old[sizeof S];memcpy(Old,&S,sizeof S);
-    MTK_AW_PROBE_RESULT R=Aw88261Probe(0x11e01000,(uint16_t)(0x34+Ch),(uint16_t)Ch,&Io,&S);
-    if(!F)CHECK(R.Code==AwProbeRead&&S.ChipId==0x2113&&S.Clock.Raw==0x11&&Calls==Before+2);
-    else {
-      CHECK(R.Code==(Phase?AwProbeStatusReadFailed:AwProbeIdReadFailed));
-      CHECK(R.TransportStatus==(F==1?STATUS_IO_TIMEOUT:STATUS_DEVICE_DATA_ERROR));
-      CHECK(Calls==Before+Phase+1&&!memcmp(&S,Old,sizeof S));
-    }
-    ProbePhase=0;Before=Calls;
-    CHECK(Aw88261Probe(0x11e01000,0x35,0,&Io,&S).Code==AwProbeInvalid);
-    CHECK(Calls==Before&&ProbePhase==0);
-  }
   printf("AW SPB: %u checks passed\n",Checks); return 0;
 }

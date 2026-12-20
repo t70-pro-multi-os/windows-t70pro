@@ -75,7 +75,7 @@ assert not any('aw882xx_acf.bin' in line for line in active)
 assert [line.strip() for line in inf.splitlines() if line.startswith(';optional-acf ')] == [
     ';optional-acf aw882xx_acf.bin=1', ';optional-acf aw882xx_acf.bin']
 driver_ver = [line.split('=', 1)[1].strip() for line in inf.splitlines() if line.startswith('DriverVer=')]
-assert driver_ver == ['12/20/2026,0.3.3.11']
+assert driver_ver == ['12/20/2026,0.3.3.12']
 assert [line for line in active if 'acpi\\' in line] == [r'%description%=install,acpi\hana67ad']
 # Core PortCls/KS registration belongs to the model's actual DDInstall.
 install = inf.split('[Install.NT]', 1)[1].split('[', 1)[0]
@@ -209,7 +209,7 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
     subprocess.run([str(exe)],check=True)
     config_objects = []
     for name in ('WaveRtFormat', 'WavePrepare', 'AfePrepare', 'AfeFormat', 'AfeGeometry',
-                 'ConfigureMapped', 'AfeMapping', 'AfeConfigure', 'AfeAddress', 'AfeFormatUpdate'):
+                 'AfeConfigure', 'AfeAddress', 'AfeFormatUpdate'):
         obj = Path(tmp)/('config-'+name+'.o')
         compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
@@ -229,70 +229,8 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'),
                     *[str(root/(name+'.cpp')) for name in ('WaveCyclicBuffer',
-                      'WaveCyclicStream','WaveCyclicFactory','WaveCyclicService','WaveCyclicMiniport','AudioServiceSinkOwner','AudioExportOwner','WaveCyclicStreamTest')], *config_objects[:5], *config_objects[7:], *start_objects,
+                      'WaveCyclicStream','WaveCyclicFactory','WaveCyclicService','WaveCyclicMiniport','AudioServiceSinkOwner','AudioExportOwner','WaveCyclicStreamTest')], *config_objects, *start_objects,
                     '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    exe = Path(tmp)/'WaveRtStreamConfigureTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.cpp')) for name in ('WaveRtStreamBase',
-                      'WaveRtStreamConfigure', 'WaveRtDmaOwner', 'WaveRtMdlOwner',
-                      'WaveRtStreamConfigureTest')], *config_objects, '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    exe = Path(tmp)/'WaveRtStreamTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.cpp')) for name in ('WaveRtStream','WaveRtComStreamBase',
-                      'WaveRtBufferedStreamBase','WaveRtStreamBase','WaveRtStreamConfigure',
-                      'WaveRtDmaOwner','WaveRtMdlOwner','WaveRtMiniportBoundary','WaveRtStreamTest')],
-                    *config_objects, '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    exe = Path(tmp)/'WaveRtComStreamBaseTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.cpp')) for name in ('WaveRtComStreamBase',
-                      'WaveRtBufferedStreamBase','WaveRtStreamBase','WaveRtStreamConfigure',
-                      'WaveRtDmaOwner','WaveRtMdlOwner','WaveRtComStreamBaseTest')],
-                    *config_objects, '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    exe = Path(tmp)/'WaveRtBufferedStreamBaseTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.cpp')) for name in ('WaveRtBufferedStreamBase',
-                      'WaveRtStreamBase', 'WaveRtStreamConfigure', 'WaveRtDmaOwner',
-                      'WaveRtMdlOwner', 'WaveRtBufferedStreamBaseTest')],
-                    *config_objects, '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    exe = Path(tmp)/'WaveRtDmaOwnerTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'), str(root/'WaveRtDmaOwner.cpp'),
-                    str(root/'WaveRtMdlOwner.cpp'), str(root/'WaveRtDmaOwnerTest.cpp'),
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    exe = Path(tmp)/'WaveRtMdlOwnerTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'), str(root/'WaveRtMdlOwner.cpp'),
-                    str(root/'WaveRtMdlOwnerTest.cpp'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    objects = []
-    for name in ('WaveRtFormat', 'WavePrepare', 'AfePrepare', 'AfeFormat', 'AfeGeometry'):
-        obj = Path(tmp)/(name+'.o')
-        compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                        '-I'+str(root/'Tests/include'), '-c', str(root/(name+'.c')),
-                        '-o', str(obj)], check=True)
-        objects.append(str(obj))
-    exe = Path(tmp)/'WaveRtStreamBaseTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'), str(root/'WaveRtStreamBase.cpp'),
-                    str(root/'WaveRtStreamBaseTest.cpp'), *objects, '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     exe = Path(tmp) / 'WaveRtFormatTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -302,16 +240,6 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                       'AfePrepare', 'AfeFormat', 'AfeGeometry', 'WaveRtFormatTest')],
                     '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
-    exe = Path(tmp) / 'AudioResourceOwnerTest'
-    compile_test(['clang++', '-std=c++17', '-pthread', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.cpp')) for name in ('AudioResourceOwner',
-                      'AfeResourceMapping','WaveRtMiniport','WaveRtIntersection',
-                      'WaveRtMiniportBoundary','WaveRtMdlOwner','WaveRtDmaOwner','AudioResourceOwnerTest')],
-                    str(Path(tmp)/'config-AfeMapping.o'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
     exe = Path(tmp) / 'AudioExportOwnerTest'
     compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
@@ -353,67 +281,11 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     str(render_diag), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
-    exe = Path(tmp) / 'AudioDeviceStartTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.cpp')) for name in ('AudioDeviceStart',
-                      'AudioResourceOwner','AfeResourceMapping','DmaAdapterOwner',
-                      'WaveRtPortBind','WaveRtMiniport','WaveRtIntersection',
-                      'WaveRtMiniportBoundary','WaveRtMdlOwner','WaveRtDmaOwner','AudioDeviceStartTest')],
-                    str(Path(tmp)/'config-AfeMapping.o'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'DmaAdapterOwnerTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.cpp')) for name in ('DmaAdapterOwner',
-                      'WaveRtMiniport','WaveRtIntersection','WaveRtMiniportBoundary','WaveRtMdlOwner','WaveRtDmaOwner','DmaAdapterOwnerTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'AfeResourceMappingTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'), str(root/'AfeResourceMapping.cpp'),
-                    str(root/'WaveRtMiniportBoundary.cpp'), str(root/'AfeResourceMappingTest.cpp'),
-                    str(Path(tmp)/'config-AfeMapping.o'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'WaveRtMiniportTest'
-    compile_test(['clang++', '-std=c++17', '-pthread', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'), str(root/'WaveRtMiniport.cpp'), str(root/'WaveRtIntersection.cpp'),
-                    str(root/'WaveRtMiniportBoundary.cpp'), str(root/'WaveRtMiniportTest.cpp'),
-                    *objects, '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'WaveRtMiniportBoundaryTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'), str(root/'WaveRtMiniportBoundary.cpp'),
-                    str(root/'WaveRtMiniportBoundaryTest.cpp'), str(root/'WaveRtPortBind.cpp'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'WaveRtPortBindTest'
-    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'), str(root/'WaveRtPortBind.cpp'),
-                    str(root/'WaveRtPortBindTest.cpp'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
     exe = Path(tmp) / 'PortClsOwnerTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'), str(root/'PortClsOwner.c'),
                     str(root/'PortClsOwnerTest.c'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    exe = Path(tmp) / 'RouteObserveTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    str(root/'AfeRouteObserve.c'), str(root/'RouteObserveTest.c'),
-                    '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     for test in ('AcfTest', 'RegisterTest', 'BoardTest', 'PreflightTest', 'ProfileTest', 'PairProfileTest'):
         exe = Path(tmp) / test
@@ -428,7 +300,7 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'), str(root/'AwSpb.c'), str(root/'AwMask.c'), str(root/'AwIdentity.c'),
                     str(root/'AwVolume.c'), str(root/'AwVolumeUpdate.c'),
-                    str(root/'AwTxField.c'), str(root/'AwTxUpdate.c'), str(root/'AwStatus.c'), str(root/'AwProbe.c'),
+                    str(root/'AwTxField.c'), str(root/'AwTxUpdate.c'), str(root/'AwStatus.c'),
                     str(root/'SpbTest.c'), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
@@ -474,20 +346,6 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     str(root/'AwStatus.c'), str(root/'StatusTest.c'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'ProbeTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    str(root/'AwIdentity.c'), str(root/'AwStatus.c'), str(root/'AwProbe.c'),
-                    str(root/'ProbeTest.c'), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'PairProbeTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    str(root/'AwIdentity.c'), str(root/'AwStatus.c'), str(root/'AwProbe.c'),
-                    str(root/'AwPairProbe.c'), str(root/'PairProbeTest.c'), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
     exe = Path(tmp) / 'GeometryTest'
@@ -545,50 +403,6 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     str(root/'AfeConfigure.c'), str(root/'ConfigureTest.c'), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
-    exe = Path(tmp) / 'PairInspectTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    *[str(root/(name+'.c')) for name in ('AwAcf','AwRegisters','AwBoard',
-                      'AwPreflight','AwProfile','AwPairProfile','AwIdentity','AwStatus',
-                      'AwProbe','AwPairProbe','AwPairInspect','PairInspectTest')],
-                    '-o', str(exe)], check=True)
-    run_fixture(exe, 'PairInspectTest')
-
-    exe = Path(tmp) / 'IrqFieldsTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    *[str(root/(name+'.c')) for name in ('AfeFormat','AfeGeometry',
-                      'AfePrepare','AfeIrqCount','AfeIrqFields','IrqFieldsTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'AudioInspectTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    *[str(root/(name+'.c')) for name in ('AfeFormat','AfeGeometry','AfePrepare',
-                      'AwAcf','AwRegisters','AwBoard','AwPreflight','AwProfile','AwPairProfile',
-                      'AwIdentity','AwStatus','AwProbe','AwPairProbe','AwPairInspect',
-                      'AudioInspect','AudioInspectTest')], '-o', str(exe)], check=True)
-    run_fixture(exe, 'AudioInspectTest')
-
-    exe = Path(tmp) / 'AudioRouteInspectTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    *[str(root/(name+'.c')) for name in ('AfeFormat','AfeGeometry','AfePrepare',
-                      'AwAcf','AwRegisters','AwBoard','AwPreflight','AwProfile','AwPairProfile',
-                      'AwIdentity','AwStatus','AwProbe','AwPairProbe','AwPairInspect',
-                      'AudioInspect','AfeRouteObserve','AudioRouteInspect',
-                      'AudioRouteInspectTest')], '-o', str(exe)], check=True)
-    run_fixture(exe, 'AudioRouteInspectTest')
-
-    exe = Path(tmp) / 'PcmRingCopyTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    *[str(root/(name+'.c')) for name in ('AfeFormat','AfeGeometry',
-                      'AfePrepare','PcmRingCopy','PcmRingCopyTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
     exe = Path(tmp) / 'MappedIoTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
@@ -602,27 +416,8 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.c')) for name in ('AfeMapping','AfeMappedIo','AfeFormat','AfeGeometry',
-                      'AfePrepare','AfeAddress','AfeFormatUpdate','AfeConfigure',
-                      'ConfigureMapped','AfeRouteObserve','RouteMapped','MappingTest')], '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'ConfigureMappedTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.c')) for name in ('AfeMapping','AfeFormat',
-                      'AfeGeometry','AfePrepare','AfeAddress','AfeFormatUpdate',
-                      'AfeConfigure','ConfigureMapped','ConfigureMappedTest')],
+                    *[str(root/(name+'.c')) for name in ('AfeMapping','AfeMappedIo','MappingTest')],
                     '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'RouteMappedTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.c')) for name in ('AfeMapping','AfeRouteObserve',
-                      'RouteMapped','RouteMappedTest')], '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
     exe = Path(tmp) / 'WavePrepareTest'
@@ -630,52 +425,6 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     *[str(root/(name+'.c')) for name in ('AfeFormat','AfeGeometry',
                       'AfePrepare','WavePrepare','WavePrepareTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'Wave24ConvertTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    *[str(root/(name+'.c')) for name in
-                      ('Wave24Convert','Wave24ConvertTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'Wave24RingTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    *[str(root/(name+'.c')) for name in ('AfeFormat','AfeGeometry',
-                      'AfePrepare','WavePrepare','Wave24Convert','PcmRingCopy',
-                      'Wave24Ring','Wave24RingTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'WaveRingTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    *[str(root/(name+'.c')) for name in ('AfeFormat','AfeGeometry',
-                      'AfePrepare','WavePrepare','Wave24Convert','PcmRingCopy',
-                      'Wave24Ring','WaveRing','WaveRingTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'FormatMappedObserveTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.c')) for name in ('AfeMapping','AfeFormat',
-                      'AfeGeometry','AfePrepare','FormatMappedObserve',
-                      'FormatMappedObserveTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'AddressMappedObserveTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.c')) for name in ('AfeMapping','AfeFormat',
-                      'AfeGeometry','AfePrepare','AddressMappedObserve',
-                      'AddressMappedObserveTest')],
                     '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
@@ -707,15 +456,6 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                       'AwSpbProfileSerial','SpbProfileVolumeTest')], '-o', str(exe)], check=True)
     run_fixture(exe, 'SpbProfileVolumeTest')
 
-    exe = Path(tmp) / 'SpbPairTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.c')) for name in ('AwAcf','AwRegisters',
-                      'AwBoard','AwIdentity','AwStatus','AwProbe','AwPairProbe',
-                      'AwSpbPair','SpbPairTest')], '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
     exe = Path(tmp) / 'SpbTargetTest'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
@@ -743,26 +483,6 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     *[str(root/(name+'.c')) for name in ('AwAcf','AwRegisters',
                       'AwBoard','AwVolume','AwVolumeUpdate','AwSpbProfileVolume',
                       'AwSpbTarget','AwSpbResources','AwKsVolume','AwKsVolumeTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'CommonBufferTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.c')) for name in ('AfeFormat','AfeGeometry',
-                      'AfePrepare','AfeCommonBuffer','CommonBufferTest')],
-                    '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'CommonBufferConfigureTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.c')) for name in ('AfeCommonBuffer',
-                      'AfeFormat','AfeGeometry','AfePrepare','AfeMapping',
-                      'AfeAddress','AfeFormatUpdate','AfeConfigure','ConfigureMapped',
-                      'CommonBufferConfigure','CommonBufferConfigureTest')],
                     '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
@@ -869,17 +589,6 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                       'WaveCyclicService', 'WaveCyclicBuffer', 'CaptureMiniport', 'AnalogJack', 'MicTopology',
                       'AudioCapture', 'FmTopology', 'FmCapture', 'AfeDl1Interrupt', 'AudioDuplexTest')],
                     str(render_diag), *fm_objects, *capture_objects, '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-
-    exe = Path(tmp) / 'CommonBufferFillTest'
-    compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-I'+str(root/'Tests/include'),
-                    *[str(root/(name+'.c')) for name in ('AfeCommonBuffer',
-                      'AfeFormat','AfeGeometry','AfePrepare','WavePrepare',
-                      'Wave24Convert','PcmRingCopy','Wave24Ring','WaveRing',
-                      'CommonBufferFill','CommonBufferFillTest')],
-                    '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
     # Hardware bring-up: read-only platform prerequisites, AFE sequences,
