@@ -119,9 +119,13 @@ def verify_inf(data):
 
 
 def output_allowed(repo, resolved):
-    """Outside the repository, or at a path its .gitignore excludes."""
+    """Outside the repository, or at a path its .gitignore excludes. The
+    innermost repository holding the output decides: Windows/ is a
+    submodule, which the outer one's check-ignore cannot look into."""
     if resolved != repo and repo not in resolved.parents:
         return True
+    repo = next((p for p in resolved.parents if (p / '.git').exists() and (p == repo or repo in p.parents)),
+                repo)
     if resolved == repo or not (repo / '.git').exists():
         return False
     result = subprocess.run(['git', '-C', str(repo), 'check-ignore', '-q', '--no-index',
