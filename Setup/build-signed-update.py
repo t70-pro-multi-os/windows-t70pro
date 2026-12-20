@@ -92,12 +92,16 @@ def listed_files(inf):
     return sorted(files)
 
 
-def build(out, python):
+def build(out, python, stock):
     repo = on_builder(REPO)
+    # The AW88261 amplifiers play only with their register profile: the stock
+    # driver loads it with request_firmware("aw882xx_acf.bin") (aw882xx.c).
+    # The audio build stages the stock file and checks its SHA-256.
+    extra = {"MtkAudio": ["--stock-acf", on_builder(stock / "aw882xx_acf.bin")]}
     for folder, argv in BUILDS.items():
         target = out / "build" / folder
         command = f"cd {shlex.quote(repo)} && " + shlex.join(
-            [python, *argv, "--output-dir", on_builder(target)])
+            [python, *argv, *extra.get(folder, []), "--output-dir", on_builder(target)])
         for _ in range(60):
             result = builder(command, out / "build" / f"{folder}.log")
             if "already holds" not in result.stdout:
@@ -199,7 +203,8 @@ def main():
     parser.add_argument("--builder-python", default=str(Path(on_builder(REPO)).parent / ".venv/bin/python"))
     parser.add_argument("--stock-firmware", type=Path,
                         default=REPO.parent / "analysis/stock-binaries/vendor_a_firmware",
-                        help="stock vendor firmware for files the INFs list but no build makes (FM)")
+                        help="stock vendor firmware for files the INFs list but no build makes "
+                             "(FM patches, the speaker amplifier profile)")
     parser.add_argument("--tablet", help="ssh destination; copy the set to its shared partition")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.name):
@@ -219,9 +224,12 @@ def main():
                              text=True, capture_output=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", REPO, "status", "--porcelain"],
                                 text=True, capture_output=True).stdout.strip())
+    stock = args.stock_firmware.resolve()
+    if not (stock / "aw882xx_acf.bin").is_file():
+        parser.error(f"missing {stock / 'aw882xx_acf.bin'}")
     (out / "build").mkdir(parents=True)
-    build(out, args.builder_python)
-    versions = assemble(out, args.stock_firmware.resolve())
+    build(out, args.builder_python, stock)
+    versions = assemble(out, stock)
     update = kit(out, sign(out, args.iso.resolve(), args.sign_dir.resolve()))
     report = {"commit": head, "windows_commit": windows, "uncommitted_changes": dirty, "packages": versions,
               "files_sha256": hashlib.sha256((update / "Files.sha256").read_bytes()).hexdigest()}
