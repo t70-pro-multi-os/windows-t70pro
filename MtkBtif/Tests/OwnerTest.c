@@ -432,9 +432,15 @@ static MTK_STP_STATUS WritePeer(void *Context, const UCHAR *Bytes, unsigned Leng
 static void PeerByte(UCHAR Value)
 {
     static const struct {
-        UCHAR Command[15], Reply[17];
+        UCHAR Command[26], Reply[22];
         unsigned CommandLength, ReplyLength;
     } Exchange[] = {
+        {{0x80,0x40,20,0,1,8,16,0,2,1,0,1,8,0,0,0x80,0,0,0,0,0xff,0xff,0,0,0,0},
+         {0x80,0x40,16,0,2,8,4,0,0,0,0,1,8,0,0,0x80,0x89,0x67,0,0,0,0}, 26, 22},
+        {{0x80,0x40,20,0,1,8,16,0,2,1,0,1,0,0,0,0x80,0,0,0,0,0xff,0xff,0,0,0,0},
+         {0x80,0x40,16,0,2,8,4,0,0,0,0,1,0,0,0,0x80,0,0x8a,0,0,0,0}, 26, 22},
+        {{0x80,0x40,20,0,1,8,16,0,2,1,0,1,4,0,0,0x80,0,0,0,0,0xff,0xff,0,0,0,0},
+         {0x80,0x40,16,0,2,8,4,0,0,0,0,1,4,0,0,0x80,0x34,0x12,0,0,0,0}, 26, 22},
         {{0x80,0x40,5,0,1,4,1,0,4,0,0},
          {0x80,0x40,10,0,2,4,6,0,0,4,0x11,0,0,0,0,0}, 11, 16},
         {{0x80,0x40,9,0,1,4,5,0,3,0xdb,0x0e,0x68,1,0,0},
@@ -457,16 +463,16 @@ static void PeerByte(UCHAR Value)
             fprintf(stderr, "\n");
             abort();
         }
-        if (Step == 2) {
+        if (Step == 5) {
             CHECK(S.NowMs >= MTK_WMT_MODE_SETTLE_MS);
         }
         if (!S.Silent) {
             UCHAR Reply[sizeof(Exchange[Step].Reply)];
             memcpy(Reply, Exchange[Step].Reply, sizeof(Reply));
-            if (Step == 1 && S.RejectMode) {
+            if (Step == 4 && S.RejectMode) {
                 Reply[8] = 1;
             }
-            if (Step == 2 && S.DelayAck) {
+            if (Step == 5 && S.DelayAck) {
                 Reply[0] = 0x87;
                 Reply[3] = 0xd1;
                 S.AckAt = S.NowMs + 25;
@@ -633,7 +639,7 @@ NTSTATUS KeDelayExecutionThread(int Mode, BOOLEAN Alertable, const LARGE_INTEGER
     }
     if (S.AckAt && S.NowMs == S.AckAt) {
         static const UCHAR Ack[] = {0x80,0,0,0x80};
-        CHECK(S.TxFrames == 4 && !Owner.ModeSession && Owner.Mode.Link.TxLength);
+        CHECK(S.TxFrames == 7 && !Owner.ModeSession && Owner.Mode.Link.TxLength);
         ReceiveBytes(Ack, sizeof(Ack));
     }
     if (S.RemoveDuringWait) {
@@ -1785,7 +1791,7 @@ static void TestInterrupt(void)
     // shadow, and GSIV222 cannot assert.
     CHECK(!S.Regs[0][1] && Owner.Dma.Shadow && Owner.Dma.CoreIer == 3 && !Asserted(0));
     CHECK((REG(0, 0x4c) & 7) == 7 && (REG(1, R_EN) & 1) && (REG(2, R_EN) & 1));
-    CHECK(S.TxFrames == 5 && S.NowMs >= S.AckAt && Owner.ModeSession == S.Session && Owner.RadioReady);
+    CHECK(S.TxFrames == 8 && S.NowMs >= S.AckAt && Owner.ModeSession == S.Session && Owner.RadioReady);
     CHECK(Owner.Mode.Link.TxNext == 2 && Owner.Mode.Link.RxNext == 2 && !Owner.Fifo.Count);
     CHECK(S.TxDmaBytes && S.Flushes);
     // Lines left by polling during D0 entry: the RX threshold and the drained TX VFF.
@@ -1826,7 +1832,7 @@ static void TestInterrupt(void)
     CHECK(Send < S.LogCount && S.Log[Send + 1].Region == 1 && S.Log[Send + 1].Offset == R_EN &&
           S.Log[Send + 2].Offset == R_WPT && S.Log[Send + 3].Offset == R_FLUSH &&
           S.Log[Send + 4].Offset == R_INT_EN && S.Log[Send + 4].Value == 1);
-    CHECK(S.TxFrames == 6 && !Owner.Fifo.Count && VffUsed(1) == 0);
+    CHECK(S.TxFrames == 9 && !Owner.Fifo.Count && VffUsed(1) == 0);
     // hal_tx_dma_irq_handler with an empty VFF: clear the flag, disable the IER.
     S.LogOn = 1;
     S.LogCount = 0;
@@ -1857,7 +1863,7 @@ static void TestInterrupt(void)
     CHECK(S.Regs[0][0x6c / 4] == 0x20 && S.Regs[0][0x0c / 4] == 0x51 && !S.Regs[0][1]);
     CHECK(Halted() && !Owner.Dma.Shadow && !Owner.Dma.CoreIer);
     ULONG OldEpoch = Owner.HciEpoch;
-    CHECK(Start() == STATUS_SUCCESS && S.Token > Token && S.TxFrames == 7 && Owner.RadioReady);
+    CHECK(Start() == STATUS_SUCCESS && S.Token > Token && S.TxFrames == 10 && Owner.RadioReady);
     CHECK(Owner.ModeSession == Token && Owner.Mode.Link.RxNext == 4 && Owner.Mode.Link.TxNext == 3);
     CHECK(Owner.HciEpoch != 0 && Owner.HciEpoch != OldEpoch && Owner.Hci.Link == &Owner.Mode.Link);
     Settle();
@@ -1866,10 +1872,10 @@ static void TestInterrupt(void)
     Release();
     CHECK(S.Unmaps == 3 && S.Deletes == 1 && S.Releases == 2 && S.EnablerDeletes == 1);
     S.Maps = S.Unmaps = S.Interrupts = 0;
-    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_DEVICE_NOT_READY && S.TxFrames == 7);
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_DEVICE_NOT_READY && S.TxFrames == 10);
     CHECK(Halted() && S.Enablers == 2);
     S.Session = S.TxFrames = S.AckNext = S.DelayAck = 0;
-    CHECK(Start() == STATUS_SUCCESS && S.TxFrames == 5 && Owner.ModeSession > Token && Owner.RadioReady);
+    CHECK(Start() == STATUS_SUCCESS && S.TxFrames == 8 && Owner.ModeSession > Token && Owner.RadioReady);
     Settle();
     CHECK(Stop() == STATUS_SUCCESS && Halted());
     Release();
@@ -2430,7 +2436,7 @@ static void TestModeFailure(void)
     S.Silent = 1;
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_IO_TIMEOUT);
     Recorded(MtkBtifStageMode, STATUS_IO_TIMEOUT, BtifModeDetail(&Owner));
-    CHECK(Reg.Record[2] >> 24 == MtkWmtModeQueryMandatory);
+    CHECK(Reg.Record[2] >> 24 == MtkWmtModeReadChipId);
     NoMarker();
     CHECK(S.TxFrames == 1 && S.NowMs == MTK_WMT_MODE_TIMEOUT_MS && Owner.Faulted);
     CHECK(!S.Token && !Owner.ModeSession && S.Releases == 1 && !S.Quiesced && !S.Regs[0][1] && Halted());
@@ -2445,7 +2451,7 @@ static void TestModeFailure(void)
     Recorded(MtkBtifStageMode, STATUS_DATA_ERROR, BtifModeDetail(&Owner));
     CHECK(Reg.Record[2] >> 24 == MtkWmtModeSetFull && (Reg.Record[2] & 0xffffU));
     NoMarker();
-    CHECK(S.TxFrames == 2 && !Owner.ModeSession && !S.Quiesced && S.Releases == 1 && Halted());
+    CHECK(S.TxFrames == 5 && !Owner.ModeSession && !S.Quiesced && S.Releases == 1 && Halted());
     Release();
 
     Fresh();
@@ -2502,19 +2508,16 @@ static const ULONG FullStart[] = {
     0x10b   // WMT BT function-on (HCI open has no hardware step)
 };
 
-/* A surviving marker refuses PrepareHardware before any mapping or provider. */
-static void Refused(ULONG Detail)
+/* A stale marker is recorded, and the new start owns a fresh attempt. */
+static void Recovered(ULONG Detail)
 {
-    unsigned Writes = Reg.Writes, Flushes = Reg.Flushes;
-    ULONG Marker = Reg.Marker;
-    CHECK(Prepare() == STATUS_DEVICE_NOT_READY);
-    CHECK(!S.Maps && !S.Opens && !S.Interrupts && !S.Enablers && !S.Acquires && !S.Ref);
-    CHECK(!Owner.Prepared && !Owner.Mapping[0] && !Owner.Target && !Owner.Attempt);
-    Recorded(MtkBtifStageInterrupted, STATUS_DEVICE_NOT_READY, Detail);
-    // Only the record is written; the marker stays until it is deleted.
-    CHECK(Reg.Writes == Writes + 3 && Reg.Flushes == Flushes);
-    CHECK(Reg.Present && Reg.Marker == Marker && Reg.Opens == Reg.Closes);
+    CHECK(Prepare() == STATUS_SUCCESS);
+    Recorded(MtkBtifStageInterrupted, STATUS_REQUEST_ABORTED, Detail);
+    NoMarker();
+    CHECK(Start() == STATUS_SUCCESS && Owner.RadioReady);
+    CHECK(Stop() == STATUS_SUCCESS);
     Release();
+    NoMarker();
 }
 
 static void StartStop(void)
@@ -2575,8 +2578,8 @@ static void TestStartAttempt(void)
     NoMarker();
     Release();
 
-    // A reset inside any stage leaves that stage's marker. The next start is
-    // refused, every time, until the marker is deleted.
+    // A reset inside any stage leaves that stage's marker. The next start
+    // records it and begins a fresh attempt.
     for (ULONG Stage = MtkBtifStageResources; Stage <= MtkBtifStageConnect; ++Stage) {
         Fresh();
         CrashAt = 0x100U | Stage;
@@ -2590,23 +2593,27 @@ static void TestStartAttempt(void)
         Reg.Length = sizeof(ULONG);
         CrashAt = 0;
         Crashed = FALSE;
-        Refused(0x100U | Stage);
-        Refused(0x100U | Stage);
-        // reg delete ... /v MtkBtifAttempt
-        Reg.Present = Reg.DurablePresent = FALSE;
+        Recovered(0x100U | Stage);
+        Fresh();
         StartStop();
     }
 
-    // A marker that is not one REG_DWORD refuses too. A zero DWORD does not.
+    // Malformed markers remain diagnostic and do not block a new start.
     Fresh();
     Reg.Present = Reg.DurablePresent = TRUE;
     Reg.Type = REG_SZ;
     Reg.Length = sizeof(ULONG);
     Reg.Marker = 0x109U;
-    Refused(MAXULONG);
+    Recovered(MAXULONG);
+    Fresh();
+    Reg.Present = Reg.DurablePresent = TRUE;
     Reg.Type = REG_DWORD;
     Reg.Length = 2 * sizeof(ULONG);
-    Refused(MAXULONG);
+    Reg.Marker = 0x109U;
+    Recovered(MAXULONG);
+    Fresh();
+    Reg.Present = Reg.DurablePresent = TRUE;
+    Reg.Type = REG_DWORD;
     Reg.Length = sizeof(ULONG);
     Reg.Marker = 0;
     StartStop();

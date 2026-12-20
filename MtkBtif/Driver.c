@@ -113,7 +113,7 @@ static const ULONG BtifGsi[3] = {222, 216, 217};
  */
 typedef enum {
     MtkBtifStageStarted,        // record: start completed, detail 1 = new WMT session
-    MtkBtifStageInterrupted,    // record: refused, a marker survived a reset
+    MtkBtifStageInterrupted,    // record: a previous attempt did not close
     /* PrepareHardware */
     MtkBtifStageResources,      // validate and map the BTIF, APDMA TX and RX windows
     MtkBtifStageProvider,       // open the WCN0 BTIF interface
@@ -142,11 +142,9 @@ C_ASSERT(MtkBtifStageCount <= 0x100);
  *   MtkBtifDetail   one stage-specific value
  * The marker is written and flushed before each stage and deleted when the
  * attempt returns, on success or failure. A marker that survives a reset
- * names a stage that never returned (hang or bugcheck): PrepareHardware then
- * refuses with STATUS_DEVICE_NOT_READY before touching any hardware and
- * records MtkBtifStageInterrupted with the marker as detail. Deleting
- * MtkBtifAttempt allows the next start. A device key that cannot be opened,
- * or a failed write, never blocks a start.
+ * identifies an earlier attempt that did not close. PrepareHardware records
+ * MtkBtifStageInterrupted with the marker as detail and starts normally.
+ * A device key that cannot be opened, or a failed write, does not block start.
  */
 static const WCHAR BtifAttemptName[] = L"MtkBtifAttempt";
 
@@ -159,8 +157,8 @@ static NTSTATUS BtifRecordKey(PDEVICE_OBJECT Pdo, ULONG Access, HANDLE *Key)
     return IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, Access, Key);
 }
 
-/* An absent marker allows the start. Any other answer refuses it: a marker
- * that is not a REG_DWORD reads as MAXULONG. */
+/* Read a surviving marker for diagnostics. A marker that is not a DWORD
+ * is recorded as MAXULONG. */
 static NTSTATUS BtifAttemptBegin(PDEVICE_OBJECT Pdo, ULONG *Previous)
 {
     union {
@@ -182,7 +180,7 @@ static NTSTATUS BtifAttemptBegin(PDEVICE_OBJECT Pdo, ULONG *Previous)
     }
     *Previous = NT_SUCCESS(Status) && Value.Info.Type == REG_DWORD && Value.Info.DataLength == sizeof(ULONG) ?
                 *(const ULONG *)Value.Info.Data : MAXULONG;
-    return *Previous ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    return STATUS_SUCCESS;
 }
 
 static VOID BtifAttemptStage(PDEVICE_OBJECT Pdo, ULONG Stage)
@@ -624,11 +622,8 @@ NTSTATUS BtifPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated
     PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(Device);
     ULONG Previous, Detail;
     NTSTATUS Status = BtifAttemptBegin(Pdo, &Previous);
-    if (Status != STATUS_SUCCESS) {
-        // An earlier start stage never returned. Leave BTIF, APDMA and the
-        // WCN0 lease untouched until the marker is deleted.
-        BtifRecordStart(Pdo, MtkBtifStageInterrupted, Status, Previous);
-        return (NTSTATUS)T70_TRACE_RESULT(Status);
+    if (Previous) {
+        BtifRecordStart(Pdo, MtkBtifStageInterrupted, STATUS_REQUEST_ABORTED, Previous);
     }
     BtifAttemptOpen(Device, MtkBtifStageResources);
     Status = BtifPrepareHardware(Device, BtifContext(Device), Raw, Translated, &Detail);
@@ -959,6 +954,16 @@ NTSTATUS BtifD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     if (Status == STATUS_SUCCESS && Fresh) {
         BtifMark(Device, MtkBtifStageMode);
         Status = BtifStartMode(Owner, Token, Session);
+        if (Status == STATUS_SUCCESS) {
+            WdfWaitLockAcquire(Owner->Lock, NULL);
+            ULONG ChipId = Owner->Mode.ChipId;
+            ULONG HardwareVersion = Owner->Mode.HardwareVersion;
+            ULONG FirmwareVersion = Owner->Mode.FirmwareVersion;
+            WdfWaitLockRelease(Owner->Lock);
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                       "MtkBtif: WMT chip 0x%08lx hardware 0x%08lx firmware 0x%08lx\n",
+                       ChipId, HardwareVersion, FirmwareVersion);
+        }
         if (Status != STATUS_SUCCESS) {
             WdfWaitLockAcquire(Owner->Lock, NULL);
             Detail = BtifModeDetail(Owner);

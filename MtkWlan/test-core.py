@@ -36,6 +36,13 @@ def host_tests(work, images, firmware_only):
         *([TESTS / "FirmwareDownloadTest.c"] if firmware_only else [TESTS / "ModelRam.c", TESTS / "WlanCoreTest.c"]),
         "-o", binary)
     run(binary, *images)
+    if not firmware_only:
+        recovery = work / "wlan-front-recovery-test"
+        run(os.environ.get("CC", "cc"), "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-ffunction-sections",
+            "-fdata-sections", "-Wl,--gc-sections", HERE / "Front.c",
+            TESTS / "FrontRecoveryTest.c", "-o", recovery)
+        run(recovery)
 
 
 def firmware_sources():

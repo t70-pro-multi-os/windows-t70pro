@@ -41,7 +41,7 @@
  */
 typedef enum {
     MtkWlanFrontStarted = 0,        /* record: start completed, detail = A-die */
-    MtkWlanFrontInterrupted,        /* record: refused, a marker survived a reset */
+    MtkWlanFrontInterrupted,        /* record: previous attempt did not close */
     /* PrepareHardware */
     MtkWlanFrontProvider,           /* open WCN0 through its BTIF device interface */
     MtkWlanFrontInterface,          /* query the WLAN lease interface */
@@ -112,8 +112,8 @@ typedef struct {
 void FrontInit(FRONT *Front, const FRONT_OS *Os, MTK_WLAN_CORE *Core,
                const MTK_WLAN_PLATFORM *Platform, const STATION_OS *StationOs);
 
-/* PrepareHardware: refuse after a surviving marker, open WCN0, query its
- * WLAN interface (absent: FRONT_STATUS_DEVICE_NOT_READY) and create DMA. */
+/* PrepareHardware: record a surviving marker, open WCN0, query its WLAN
+ * interface (absent: FRONT_STATUS_DEVICE_NOT_READY) and create DMA. */
 int32_t FrontPrepare(FRONT *Front);
 /* D0 entry: lease, firmware, core init/start, address. */
 int32_t FrontD0Entry(FRONT *Front);

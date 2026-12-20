@@ -20,10 +20,8 @@
  * key (HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67B0\<instance>):
  *   MtkWlanAttempt  REG_DWORD 0x100 | MTK_WLAN_FRONT_STAGE while a start stage
  *                   runs; written and flushed before each stage, deleted when
- *                   the attempt returns. A marker that survives a reset makes
- *                   the next PrepareHardware refuse with
- *                   STATUS_DEVICE_NOT_READY (stage Interrupted, detail = the
- *                   marker) until it is deleted.
+ *                   the attempt returns. A surviving marker is recorded as
+ *                   an interrupted attempt before the next start proceeds.
  *   MtkWlanStage    REG_DWORD stage where the last start ended (Started = 0)
  *   MtkWlanStatus   REG_DWORD its NTSTATUS
  *   MtkWlanDetail   REG_DWORD stage detail (Started: A-die; Interface: the

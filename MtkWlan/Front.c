@@ -151,10 +151,9 @@ int32_t FrontPrepare(FRONT *Front)
     const FRONT_OS *Os = Front->Os;
     uint32_t Previous = 0, Detail = 0;
     if (Os->MarkerRead(Os->Context, &Previous) && Previous != 0) {
-        /* An earlier start stage never returned (hang or bugcheck). Leave
-         * WCN0 and the CONN aperture alone until the marker is deleted. */
-        Os->RecordStart(Os->Context, MtkWlanFrontInterrupted, FRONT_STATUS_DEVICE_NOT_READY, Previous);
-        return FRONT_STATUS_DEVICE_NOT_READY;
+        /* Preserve the previous attempt for diagnostics and start a new
+         * attempt. A marker can survive an ordinary reset or power loss. */
+        Os->RecordStart(Os->Context, MtkWlanFrontInterrupted, FRONT_STATUS_REQUEST_ABORTED, Previous);
     }
     AttemptOpen(Front, MtkWlanFrontProvider);
     int32_t Status = Front->Prepared || !Front->DmaQuiesced ?
