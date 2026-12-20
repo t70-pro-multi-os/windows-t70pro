@@ -101,11 +101,11 @@ MTK_MD_BOOT_RESULT MtkMdBootStart(MTK_MD_BOOT *Boot, const MTK_MD_BOOT_OPS *Ops)
 }
 
 MTK_MD_EVENT_ID MtkMdBootClassifyControl(uint32_t Data1, uint32_t Reserved) {
-  switch (Data1) {
-  case 0: return Reserved == 0x5555FFFFU ? MtkMdEventHs1 : MtkMdEventHs2;
-  case 4: case 5: case 6: case 8: return MtkMdEventException;
-  default: return MtkMdEventNone;
-  }
+  /* ccci_fsm_recv_control_packet classifies MD_INIT_START_BOOT here.
+   * fsm_ee_message_handler only consumes exception records in EXCEPTION. */
+  if (Data1 == 0)
+    return Reserved == 0x5555FFFFU ? MtkMdEventHs1 : MtkMdEventHs2;
+  return MtkMdEventNone;
 }
 
 void MtkMdBootSetException(MTK_MD_BOOT *Boot) {

@@ -143,8 +143,9 @@ static void Scripted(void) {
   /* Control classification. */
   CHECK(MtkMdBootClassifyControl(0, 0x5555FFFFU) == MtkMdEventHs1);
   CHECK(MtkMdBootClassifyControl(0, 0) == MtkMdEventHs2);
-  CHECK(MtkMdBootClassifyControl(4, 0) == MtkMdEventException && MtkMdBootClassifyControl(5, 0) == MtkMdEventException);
-  CHECK(MtkMdBootClassifyControl(6, 0) == MtkMdEventException && MtkMdBootClassifyControl(8, 0) == MtkMdEventException);
+  /* An exception record alone does not initiate the exception flow. */
+  CHECK(MtkMdBootClassifyControl(4, 0) == MtkMdEventNone && MtkMdBootClassifyControl(5, 0) == MtkMdEventNone);
+  CHECK(MtkMdBootClassifyControl(6, 0) == MtkMdEventNone && MtkMdBootClassifyControl(8, 0) == MtkMdEventNone);
   CHECK(MtkMdBootClassifyControl(7, 0) == MtkMdEventNone && MtkMdBootClassifyControl(0x101, 0) == MtkMdEventNone);
 }
 

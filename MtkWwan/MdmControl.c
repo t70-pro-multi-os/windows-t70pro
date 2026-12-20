@@ -531,9 +531,14 @@ static int NextEvent(void *Context, MTK_MD_EVENT *Event)
     }
     MdmFsPump(&C->Fs);
     const uint32_t Pending = (uint32_t)InterlockedExchange(&C->Pending, 0);
-    if (Pending & ((1U << MTK_CCIF_CH_D2H_EXCEPTION_INIT) | (1U << MTK_CCIF_CH_SEQ_ERROR))) {
+    /* md_fsm_exp_info starts the exception flow on D2H_EXCEPTION_INIT
+     * and logs AP_MD_SEQ_ERROR without treating it as an exception. */
+    if (Pending & (1U << MTK_CCIF_CH_D2H_EXCEPTION_INIT)) {
         Event->Id = MtkMdEventException;
         return 1;
+    }
+    if (Pending & (1U << MTK_CCIF_CH_SEQ_ERROR)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL, "MtkMdm: CCIF sequence error\n");
     }
     MTK_CCIF_PACKET Packet;
     if (Pending & (1U << MTK_CCIF_CH_SRAM)) {
@@ -556,8 +561,11 @@ static int NextEvent(void *Context, MTK_MD_EVENT *Event)
             if (Status == MtkCcifHifEmpty)
                 break;
             if (Status != MtkCcifHifOk) {
-                Event->Id = MtkMdEventException;
-                return 1;
+                /* ccif_rx_collect exits the affected ring on a read error. */
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                           "MtkMdm: CCIF RX queue %u returned %u\n",
+                           (unsigned)Queue, (unsigned)Status);
+                break;
             }
             if (Packet.Channel == MTK_CCCI_CONTROL_RX) {
                 Event->Id = MtkMdBootClassifyControl(Packet.Data1, Packet.Reserved);
@@ -598,15 +606,21 @@ static int SendRuntime(void *Context, const uint8_t *Message, uint32_t Bytes, in
         Env.ArchCounter = (uint64_t)Counter.QuadPart;
         uint32_t RegionBytes = 0;
         void *Destination = Region(C, MTK_SMEM_USER_RAW_RUNTIME_DATA, &RegionBytes);
-        if (!Destination || !NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&Env.RandomSeed,
-            sizeof(Env.RandomSeed), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) ||
-            MtkMdRuntimeParseHs1(Message, Bytes, &Hs1) != MtkMdRtOk ||
+        if (Destination && NT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&Env.RandomSeed,
+            sizeof(Env.RandomSeed), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) &&
+            MtkMdRuntimeParseHs1(Message, Bytes, &Hs1) == MtkMdRtOk &&
             MtkMdRuntimeBuild(&C->Layout, &Env, &Hs1, C->FeatureRecords,
-                              sizeof(C->FeatureRecords), &Result) != MtkMdRtOk ||
-            Result.Bytes > RegionBytes)
-            return -1;
-        RtlCopyMemory(Destination, C->FeatureRecords, Result.Bytes);
-        KeMemoryBarrier();
+                              sizeof(C->FeatureRecords), &Result) == MtkMdRtOk &&
+            Result.Bytes <= RegionBytes) {
+            RtlCopyMemory(Destination, C->FeatureRecords, Result.Bytes);
+            KeMemoryBarrier();
+        } else {
+            /* fsm_routine_start sends the runtime reply even when preparing
+             * the shared feature data failed. */
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                       "MtkMdm: HS1 runtime features unavailable\n");
+            Result.MultiMdMpu = 0;
+        }
     }
     if (MtkMdRuntimeBuildHs2(&C->Layout, Result.MultiMdMpu, Payload, sizeof(Payload), &Hs2) != MtkMdRtOk)
         return -1;
