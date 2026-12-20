@@ -1191,7 +1191,6 @@ static void VirtualPmicRouteMachineCode(void) {
   GPIO_DISABLE_INTERRUPT_PARAMETERS Disable={0};
   GPIO_MASK_INTERRUPT_PARAMETERS Mask={0};
   GPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETERS Active={0};
-  GPIO_QUERY_ENABLED_INTERRUPTS_PARAMETERS Enabled={0};
   GPIO_CLEAR_ACTIVE_INTERRUPTS_PARAMETERS Clear={0};
   GPIO_RECONFIGURE_INTERRUPTS_PARAMETERS Reconfigure={0};
   GPIO_CONNECT_IO_PINS_PARAMETERS Connect={0};
@@ -1214,8 +1213,6 @@ static void VirtualPmicRouteMachineCode(void) {
   Registers[1][MG_PMIC_EINT_BANK]|=MG_PMIC_EINT_BIT;
   Active.BankId=MG_PMIC_IRQ_BANK; Active.EnabledMask=(ULONG64)Logical;
   CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==Logical && GpioOperations==0);
-  Enabled.BankId=MG_PMIC_IRQ_BANK;
-  CHECK(MgEnabledInterrupts(&Device,&Enabled)==STATUS_SUCCESS && Enabled.EnabledMask==Logical);
   Mask.BankId=MG_PMIC_IRQ_BANK; Mask.PinMask=Logical;
   CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && Mask.FailedMask==0 &&
         (Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT));
@@ -1699,7 +1696,7 @@ int TestMain(void) {
   CLIENT_CONTROLLER_BASIC_INFORMATION Info;
   GPIO_ENABLE_INTERRUPT_PARAMETERS Enable={0}; GPIO_DISABLE_INTERRUPT_PARAMETERS Disable={0};
   GPIO_MASK_INTERRUPT_PARAMETERS Mask={0}; GPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETERS Active={0};
-  GPIO_QUERY_ENABLED_INTERRUPTS_PARAMETERS Enabled={0}; GPIO_CLEAR_ACTIVE_INTERRUPTS_PARAMETERS Clear={0};
+  GPIO_CLEAR_ACTIVE_INTERRUPTS_PARAMETERS Clear={0};
   GPIO_RECONFIGURE_INTERRUPTS_PARAMETERS Reconfigure={0};
   GPIO_CONNECT_IO_PINS_PARAMETERS Connect={0}; GPIO_DISCONNECT_IO_PINS_PARAMETERS Disconnect={0};
   GPIO_READ_PINS_MASK_PARAMETERS Read={0}; GPIO_WRITE_PINS_MASK_PARAMETERS Write={0}; PIN_NUMBER Pins[2]={24,25};
@@ -1794,7 +1791,6 @@ int TestMain(void) {
   Registers[1][0]=(1U<<9)|(1U<<10); Active.EnabledMask=UINT32_MAX;
   CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==(1U<<9));
   CHECK(Device.Diag.ActiveQueries==1 && Device.Diag.ActiveQueriesWithBits==1 && Device.Diag.Pins[0].Hits==1);
-  CHECK(MgEnabledInterrupts(&Device,&Enabled)==STATUS_SUCCESS && Enabled.EnabledMask==(1U<<9));
   Mask.PinMask=1U<<9; CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && !Mask.FailedMask);
   CHECK(MgActiveInterrupts(&Device,&Active)==STATUS_SUCCESS && Active.ActiveMask==0);
   CHECK(MgInterruptUnmask(&Device,&Enable)==STATUS_SUCCESS);

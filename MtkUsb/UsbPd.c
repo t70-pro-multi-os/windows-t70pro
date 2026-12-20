@@ -338,7 +338,6 @@ Poll(USB_PD *Pd, int *HardReset)
     }
   }
   if (Alert & PD_ALERT_RX) {
-    Clear |= (uint16_t)(Alert & (PD_ALERT_RX | PD_ALERT_RX_OVERFLOW));
     if (Pd->Io.ReadTcpc(Pd->Io.Context, PD_REG_RX_COUNT, 4U, Bytes)) {
       Pd->IoErrors++;
       (void)WriteAlert(Pd, Clear);
@@ -365,6 +364,10 @@ Poll(USB_PD *Pd, int *HardReset)
     } else {
       Pd->ProtocolErrors++;
     }
+    /* husb311_get_message and the HUSB311 RX buffer description: clear
+     * RX_STATUS and RX_OVERFLOW together once the frame was consumed.
+     * An overflow can latch between the ALERT read and the buffer read. */
+    Clear |= PD_ALERT_RX | PD_ALERT_RX_OVERFLOW;
   }
   if (WriteAlert(Pd, Clear)) {
     Pd->RxValid = 0U;

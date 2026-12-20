@@ -26,7 +26,6 @@ GPIO_CLIENT_DISABLE_INTERRUPT MgInterruptDisable;
 GPIO_CLIENT_MASK_INTERRUPTS MgInterruptMask;
 GPIO_CLIENT_UNMASK_INTERRUPT MgInterruptUnmask;
 GPIO_CLIENT_QUERY_ACTIVE_INTERRUPTS MgActiveInterrupts;
-GPIO_CLIENT_QUERY_ENABLED_INTERRUPTS MgEnabledInterrupts;
 GPIO_CLIENT_CLEAR_ACTIVE_INTERRUPTS MgClearInterrupts;
 GPIO_CLIENT_RECONFIGURE_INTERRUPT MgReconfigure;
 GPIO_CLIENT_CONNECT_IO_PINS MgConnectIo;
@@ -1007,13 +1006,6 @@ NTSTATUS MgActiveInterrupts(PVOID Context,PGPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETE
   }
   return S;
 }
-NTSTATUS MgEnabledInterrupts(PVOID Context,PGPIO_QUERY_ENABLED_INTERRUPTS_PARAMETERS P) {
-  MG_DEVICE *D=Context; uint32_t Active,Enabled; NTSTATUS S;
-  if (!D || !P) return STATUS_INVALID_PARAMETER;
-  if (!EnterDirql(D)) return STATUS_DEVICE_NOT_READY;
-  S=Convert(MgQuery(&D->Core,P->BankId,MgValidMask(P->BankId),&Active,&Enabled));
-  LeaveDirql(D); if (NT_SUCCESS(S)) P->EnabledMask=Enabled; return S;
-}
 NTSTATUS MgClearInterrupts(PVOID Context,PGPIO_CLEAR_ACTIVE_INTERRUPTS_PARAMETERS P) {
   MG_DEVICE *D=Context; NTSTATUS S;
   if (!D || !P) return STATUS_INVALID_PARAMETER;
@@ -1249,7 +1241,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
   R.CLIENT_QueryControllerBasicInformation=MgInformation;
   R.CLIENT_EnableInterrupt=MgInterruptEnable; R.CLIENT_DisableInterrupt=MgInterruptDisable;
   R.CLIENT_MaskInterrupts=MgInterruptMask; R.CLIENT_UnmaskInterrupt=MgInterruptUnmask;
-  R.CLIENT_QueryActiveInterrupts=MgActiveInterrupts; R.CLIENT_QueryEnabledInterrupts=MgEnabledInterrupts;
+  R.CLIENT_QueryActiveInterrupts=MgActiveInterrupts;
+  /* MT6789 EINT has one mask and no independent interrupt enable register
+   * (mtk-eint.c). GpioClx's optional QueryEnabledInterrupts requires a
+   * direct hardware query of enables, distinct from temporary masks. */
   R.CLIENT_ClearActiveInterrupts=MgClearInterrupts; R.CLIENT_ReconfigureInterrupt=MgReconfigure;
   R.CLIENT_ConnectIoPins=MgConnectIo; R.CLIENT_DisconnectIoPins=MgDisconnectIo;
   R.CLIENT_ReadGpioPinsUsingMask=MgReadPins; R.CLIENT_WriteGpioPinsUsingMask=MgWritePins;

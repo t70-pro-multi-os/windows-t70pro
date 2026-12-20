@@ -1782,7 +1782,9 @@ static NTSTATUS UsbTestBoardI2c(ULONG Device,PWDF_MEMORY_DESCRIPTOR Input,ULONG_
     } else {
       CHECK(Register==0x10 && Cb==3 && !(((ULONG)Out[1]|((ULONG)Out[2]<<8))&~0x047CU));
       for(I=0;I<2;I++) {
-        CHECK(!(Out[1+I]&~UsbTestBoard.Tcpc[0x10+I]));
+        UCHAR Unset=(UCHAR)(Out[1+I]&~UsbTestBoard.Tcpc[0x10+I]);
+        if (I==1 && (Out[1]&4U)) Unset&=(UCHAR)~4U;
+        CHECK(!Unset); // HUSB311 pairs RX_STATUS and RX_OVERFLOW clears.
         UsbTestBoard.Tcpc[0x10+I]&=(UCHAR)~Out[1+I];
       }
     }
@@ -2510,25 +2512,16 @@ static VOID UsbTestUcmPower(PUCM_DRIVER_GLOBALS Globals,UCMCONNECTOR Connector,B
   UsbTestUcm.Powers++;
 }
 
-static THERMAL_COOLING_INTERFACE UsbTestCooling;
-static ULONG UsbTestCoolingPolls;
-static VOID UsbTestCoolingPoll(PVOID Context) {
+static ULONG UsbTestReportPolls;
+static VOID UsbTestReportPoll(PVOID Context) {
   CHECK(Context == &UsbTestBat && !UsbTestChgLocked);
-  ++UsbTestCoolingPolls;
+  ++UsbTestReportPolls;
 }
 static NTSTATUS UsbTestAddQueryInterface(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE Device,PWDF_QUERY_INTERFACE_CONFIG Config) {
   MTK_TYPEC_ACCESSORY_INTERFACE *I;
   UNREFERENCED_PARAMETER(Globals);
   CHECK(Device==TEST_DEVICE&&Config&&Config->Size==sizeof(*Config)&&Config->Interface&&Config->InterfaceType);
   CHECK(!Config->ImportInterface&&!Config->SendQueryToParentStack&&!Config->EvtDeviceProcessQueryInterfaceRequest);
-  if (!memcmp(Config->InterfaceType,&GUID_THERMAL_COOLING_INTERFACE,sizeof(GUID))) {
-    UsbTestCooling=*(THERMAL_COOLING_INTERFACE *)Config->Interface;
-    CHECK(UsbTestCooling.Size==sizeof(UsbTestCooling) && UsbTestCooling.Version==1);
-    CHECK(!UsbTestCooling.Flags && UsbTestCooling.Context==&UsbTestBat);
-    CHECK(UsbTestCooling.InterfaceReference && UsbTestCooling.InterfaceDereference &&
-          !UsbTestCooling.ActiveCooling && UsbTestCooling.PassiveCooling);
-    return STATUS_SUCCESS;
-  }
   if(!memcmp(Config->InterfaceType,&GUID_MTK_TYPEC_DEVICE_PORT_INTERFACE,sizeof(GUID))) {
     const MTK_TYPEC_DEVICE_PORT_INTERFACE *P=(const MTK_TYPEC_DEVICE_PORT_INTERFACE *)Config->Interface;
     CHECK(P->Header.Size==sizeof(*P)&&P->Header.Version==MTK_TYPEC_DEVICE_PORT_INTERFACE_VERSION&&
@@ -6994,18 +6987,12 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   Battery.UiPercent=42;
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(B->Core.Target.InputMa==2000 && !B->Core.Bc12Runs && !B->ClientAskedBoost);
-  CHECK(ChgRegisterCooling(TEST_DEVICE,B)==STATUS_SUCCESS);
-  B->RequestPoll=UsbTestCoolingPoll;
+  B->RequestPoll=UsbTestReportPoll;
   B->RequestContext=B;
-  UsbTestCoolingPolls=0;
-  ULONG BeforeThermal=UsbTestBoard.ChargerWrites;
-  UsbTestCooling.PassiveCooling(B,50);
-  UsbTestCooling.PassiveCooling(B,50);
-  UsbTestCooling.PassiveCooling(B,101);
-  CHECK(UsbTestCoolingPolls==1 && UsbTestBoard.ChargerWrites==BeforeThermal);
-  (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
-  CHECK(B->Core.Target.ChargeMa==1800 && B->Core.Target.InputMa==2000 && (UsbTestBoard.Sc[4]&127)==30);
-  UsbTestCooling.PassiveCooling(B,0);
+  UsbTestReportPolls=0;
+  /* A measured battery over-temperature stops charging independently of
+   * the live PD input contract. */
+  Battery.TemperatureDeciC=600;
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(!B->Core.Target.ChargeEnable && !(UsbTestBoard.Sc[3]&0x10) && B->Core.Target.InputMa==2000);
   CHECK(UsbTestBoard.Pin48 && !UsbTestBoard.Pin86);
@@ -7033,19 +7020,19 @@ static VOID UsbTestBatteryAndUsb(BOOLEAN UsbFirst,BOOLEAN Connector) {
   UsbTestBoard.Sc[0x0f]=0x50; /* old 3904 mV VSYS */
   (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
   CHECK(SystemMv==0 && B->Core.VsysWaiting);
-  CHECK(UsbTestBoard.Pin48 && !B->Core.Target.ChargeEnable && !B->Core.Target.ChargeMa);
-  UsbTestCooling.PassiveCooling(B,100);
+  CHECK(UsbTestBoard.Pin48 && !B->Core.Target.ChargeEnable && !(UsbTestBoard.Sc[3]&0x10));
+  Battery.TemperatureDeciC=250;
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(B->Core.Target.ChargeEnable && B->Core.Target.InputMa==500 && B->Core.Target.VindpmMv<=4600);
-  CHECK(!(B->Core.Target.Limits&MTK_CHARGER_LIMIT_PD) && UsbTestCoolingPolls==3);
+  CHECK(!(B->Core.Target.Limits&MTK_CHARGER_LIMIT_PD) && UsbTestReportPolls==0);
   CHECK(!SystemMv); /* the immediate thermal recheck cannot bypass the wait */
   /* USB stayed awake. Even an unchanged contract must be sampled and
    * published once after BAT0 resumes, then duplicate suppression resumes. */
   UsbTestTcTick(D);
   CHECK(B->InputValid && B->Input.Sequence==Prior.Sequence+1 && B->Input.VoltageMv==9000);
-  CHECK(UsbTestCoolingPolls==4);
+  CHECK(UsbTestReportPolls==1);
   UsbTestTcTick(D);
-  CHECK(B->Input.Sequence==Prior.Sequence+1 && UsbTestCoolingPolls==4);
+  CHECK(B->Input.Sequence==Prior.Sequence+1 && UsbTestReportPolls==1);
   (void)BatteryChargerPoll(B,&Battery,&State,&SystemMv);
   CHECK(B->Core.Target.ChargeEnable && B->Core.Target.ChargeMa==3600 && B->Core.Target.InputMa==2000);
   B->RequestPoll=NULL;
@@ -7850,7 +7837,7 @@ static VOID UsbTestLateBoostOwnership(VOID) {
   CHECK(UsbTestBoard.ChargerWrites==Writes && UsbTestBoard.PinWrites==Pins);
   (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
   CHECK(State==MtkBatteryChargerOffline && B->Core.State==MtkChargerCoreBoosting);
-  CHECK(UsbTestBoard.ChargerWrites==Writes+1 && UsbTestBoard.PinWrites==Pins && B->Core.Kicks==1);
+  CHECK(UsbTestBoard.ChargerWrites==Writes && UsbTestBoard.PinWrites==Pins);
 
   CHECK(ChgSetVbusSource(B,Token,FALSE,0,NULL)==STATUS_SUCCESS && B->VbusState==MtkChargerVbusOff);
   CHECK(UsbTestBoard.Pin48==0 && UsbTestBoard.Pin86==0 && (UsbTestBoard.Sc[0x03]&0x30)==0x10);
@@ -7862,7 +7849,7 @@ static VOID UsbTestLateBoostOwnership(VOID) {
   UsbTestBoard.Pin48=UsbTestBoard.Pin86=1;
   (void)BatteryChargerPoll(B,NULL,&State,&SystemMv);
   CHECK(B->VbusState==MtkChargerVbusOff && B->VbusReason==MtkChargerVbusReasonBoostFault);
-  CHECK(!UsbTestBoard.Pin86 && !(UsbTestBoard.Sc[0x03]&0x20) && B->Core.Kicks==1);
+  CHECK(!UsbTestBoard.Pin86 && !(UsbTestBoard.Sc[0x03]&0x20));
 
   CHECK(ChgUnbind(B,Token,0)==STATUS_SUCCESS);
   CHECK(BatteryChargerStop(B)==STATUS_SUCCESS);

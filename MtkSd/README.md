@@ -191,18 +191,14 @@ keeps SD boot independent of GPIOClx. When GPO0 starts, its `_AEI` enables
 both edges on GPIO7. `_EVT` reports the observed absence or presence to
 `SDC1` as ACPI notification `0x80` or `0x81`.
 
-Version 0.2.15.1 subscribes through the standard ACPI device interface.
-A notification only queues a passive worker that reads `SDCD`. The card is
-the boot disk, so a read that finds it gone is believed only when the next
-reads agree: three reads 100 ms apart, the 200 ms window of the mmc core's
-default card-detect debounce. A read that finds the card, or gets no
-answer, ends the removal and is noted (`0x534380NN`). GPIO7 bouncing as a
-card seats, or a glitch on it, therefore no longer takes the boot disk
-away. A confirmed removal fails the request in flight with no media, and a
-reset must identify the card before the miniport accepts further I/O.
-`GetCardDetectState` and the reset path debounce the same way. A card
-swapped inside the debounce window is not seen as removed; the new card
-does not answer the old address, so I/O to it fails and recovery gives up.
+The driver subscribes through the standard ACPI device interface. A
+notification queues a passive worker that samples `SDCD`. The stock
+`/soc/mmc@11240000` node specifies `cd-debounce-delay-ms = <0>` and
+GPIO7. The worker, `GetCardDetectState`, and the reset path each use one
+sample, as in `msdc_get_cd` and `mmc_gpio_get_cd`. An absent card
+completes the request in flight with no media. A reset must identify the
+next card before the miniport accepts I/O. The slot has no write-protect
+GPIO. An SD card's R1 response can still report a write-protect violation.
 
 The miniport interrupt callback handles MSDC1 (GSIV 167). Initialize opens
 the bus clock (`SCOP(0)`) and masks and clears any source firmware left

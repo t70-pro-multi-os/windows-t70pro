@@ -25,6 +25,7 @@ static unsigned Checks;
 #define ALERT_TX_DISC  0x0020U
 #define ALERT_TX_OK    0x0040U
 #define ALERT_CC       0x0001U
+#define ALERT_OVERFLOW 0x0400U
 
 enum { Ctrl = 0, Data = 1 };
 enum { PartnerSink, PartnerCharger };
@@ -47,6 +48,7 @@ typedef struct {
   unsigned Queued;
   uint32_t Now;
   unsigned Reads, Writes, FailReads;
+  int FailRxData, OverflowDuringRead;
   int FailSetRoles;
   int Silent;             /* no transmit result at all */
   /* Port */
@@ -294,6 +296,11 @@ ReadTcpc(void *Context, uint8_t Register, uint8_t Length, uint8_t *Bytes)
   }
   if (Register == 0x34U) {
     CHECK(S.RxFull && Length == 4U * S.Rx.Count);
+    if (S.FailRxData) {
+      S.FailRxData = 0;
+      return 1;
+    }
+    if (S.OverflowDuringRead) S.Alert |= ALERT_OVERFLOW;
     memcpy(Bytes, S.Rx.Objects, Length);
     return 0;
   }
@@ -1335,10 +1342,29 @@ TestIoErrors(void)
   CHECK(Pd.TxFailed >= 2U && Pd.State == UsbPdSrcSendCaps && Pd.CapsSent >= 3U);
 }
 
+static void
+TestRxBuffer(void)
+{
+  const uint32_t Vdm = 0xFF008001U;
+  Reset(PartnerSink, 2U, 1);
+  StartSource(0, 0U);
+  RunUntil(SrcReady, 500U);
+  Queue(0U, 15U, 1U, &Vdm);
+  Deliver();
+  S.Alert |= ALERT_CC;
+  S.FailRxData = 1;
+  (void)UsbPdStep(&Pd, S.Now);
+  CHECK(Pd.IoErrors == 1 && S.RxFull && (S.Alert & ALERT_RX));
+  S.OverflowDuringRead = 1;
+  (void)UsbPdStep(&Pd, S.Now + 1);
+  CHECK(!S.RxFull && (S.Alert & ALERT_CC) && !(S.Alert & (ALERT_RX | ALERT_OVERFLOW)));
+}
+
 int
 main(void)
 {
   TestSelectPolicy();
+  TestRxBuffer();
   TestAmaSource();
   TestNonPdSink();
   TestSourceHardReset();

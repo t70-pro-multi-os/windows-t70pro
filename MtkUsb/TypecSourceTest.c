@@ -540,7 +540,11 @@ IoWriteTcpcBlock(void *Context, uint8_t Register, uint8_t Length, const uint8_t 
     CHECK(Register == 0x10U && Length == 2U);
     CHECK((((uint16_t)Bytes[0] | ((uint16_t)Bytes[1] << 8)) & (uint16_t)~0x047CU) == 0U);
     for (I = 0U; I < 2U; ++I) {
-      CHECK((Bytes[I] & (uint8_t)~Board.Tcpc[0x10 + I]) == 0U);
+      uint8_t Unset = Bytes[I] & (uint8_t)~Board.Tcpc[0x10 + I];
+      /* HUSB311 pairs the overflow clear with RX_STATUS even when the
+       * overflow bit was not set in the preceding ALERT read. */
+      if (I == 1U && (Bytes[0] & 4U)) Unset &= (uint8_t)~4U;
+      CHECK(Unset == 0U);
       Board.Tcpc[0x10 + I] &= (uint8_t)~Bytes[I];
     }
   }
