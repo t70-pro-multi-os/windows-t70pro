@@ -145,7 +145,7 @@ with workdir() as d:
          '/out:' + str(dll), *objects, runtime,
          wdk / 'Lib/wdf/umdf/ARM64/2.33/WdfDriverStubUm.lib',
          wdk / 'Lib/10.0.26100.0/um/ARM64/sensors/1.1/sensorscxstub.lib',
-         sdk_lib / 'SensorsUtils.lib', sdk_lib / 'kernel32.Lib', sdk_lib / 'AdvAPI32.Lib', sdk_lib / 'ntdll.lib',
+         sdk_lib / 'SensorsUtils.lib', sdk_lib / 'kernel32.Lib', sdk_lib / 'mincore.lib', sdk_lib / 'AdvAPI32.Lib', sdk_lib / 'ntdll.lib',
          sdk_lib / 'BufferOverflowU.lib', T / 'microsoft.windows.sdk.cpp.arm64/c/ucrt/arm64/ucrt.lib'])
     map_text = map_file.read_text(errors='strict')
     # wdffuncenum.h: UMDF_MINIMUM_VERSION_REQUIRED, else UMDF_VERSION_MINOR, else (ULONG)-1.

@@ -705,21 +705,39 @@ static NTSTATUS SnsShareMemory(SNS_DEVICE *D)
     return Status;
 }
 
+NTSTATUS MtkSnsReadCounter(ULONGLONG *Counter);
+
 static NTSTATUS SnsTimeSync(SNS_DEVICE *D)
 {
-    LARGE_INTEGER Counter, Frequency;
-    uint8_t Payload[16];
-    int64_t HostNs;
-    uint64_t Ticks;
-    QueryPerformanceCounter(&Counter);
-    QueryPerformanceFrequency(&Frequency);
-    if (Frequency.QuadPart <= 0) return STATUS_INTERNAL_ERROR;
-    HostNs = (int64_t)((Counter.QuadPart / Frequency.QuadPart) * 1000000000LL +
-                       (Counter.QuadPart % Frequency.QuadPart) * 1000000000LL / Frequency.QuadPart);
-    /* Arch timer ticks (13 MHz) for the same instant. */
-    Ticks = (uint64_t)(Counter.QuadPart / Frequency.QuadPart) * 13000000ULL +
-            (uint64_t)((Counter.QuadPart % Frequency.QuadPart) * 13000000LL / Frequency.QuadPart);
-    return SnsControl(D, 0, MtkHubTimeSync, Payload, MtkHubTimeSyncPayload(Payload, HostNs, Ticks));
+    ULONGLONG Boot, Scheduler;
+    FILETIME WallTime;
+    SYSTEMTIME Utc, Local;
+    MTK_HUB_TIME_SYNC Time;
+    uint8_t Payload[MTK_HUB_TIME_SYNC_BYTES];
+
+    /* Stock timesync_comm_with_nolock collects boot time, CNTVCT,
+     * sched_clock and local wall time. The Win32 interrupt-time APIs
+     * provide elapsed time with and without sleep in 100 ns units. */
+    QueryInterruptTimePrecise(&Boot);
+    NTSTATUS Status = MtkSnsReadCounter(&Time.Counter);
+    if (!NT_SUCCESS(Status)) return Status;
+    QueryUnbiasedInterruptTimePrecise(&Scheduler);
+    GetSystemTimePreciseAsFileTime(&WallTime);
+    if (!FileTimeToSystemTime(&WallTime, &Utc) ||
+        !SystemTimeToTzSpecificLocalTime(NULL, &Utc, &Local) ||
+        Boot > INT64_MAX / 100 || Scheduler > INT64_MAX / 100)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    Time.BootNs = Boot * 100;
+    Time.SchedulerNs = Scheduler * 100;
+    ULONGLONG WallTicks = ((ULONGLONG)WallTime.dwHighDateTime << 32) | WallTime.dwLowDateTime;
+    Time.Microsecond = (uint32_t)(WallTicks % 10000000ULL / 10ULL);
+    Time.Second = Local.wSecond;
+    Time.Minute = Local.wMinute;
+    Time.Hour = Local.wHour;
+    Time.Day = Local.wDay;
+    Time.Month = Local.wMonth;
+    return SnsControl(D, 0, MtkHubTimeSync, Payload, MtkHubTimeSyncPayload(Payload, &Time));
 }
 
 /* Restore every stored calibration (stock restore path). */
@@ -1239,9 +1257,9 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D, BOOLEAN Recovering)
     SnsStage(D, MtkSnsStageShare, Status);
     if (!NT_SUCCESS(Status)) return Status;
 
-    Status = SnsTimeSync(D);
-    SnsStage(D, MtkSnsStageTimeSync, Status);
-    if (!NT_SUCCESS(Status)) return Status;
+    /* Stock sensor hub initialization proceeds to LIST after a
+     * failed time-sync request (sensorhub driver and timesync.c). */
+    SnsStage(D, MtkSnsStageTimeSync, SnsTimeSync(D));
 
     Status = SnsReadList(D);
     SnsStage(D, MtkSnsStageList, Status);
@@ -1295,8 +1313,7 @@ static NTSTATUS SnsRestartHub(SNS_DEVICE *D)
     D->RestartPending = TRUE;
     Status = SnsShareMemory(D);
     if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageShare, Status); return Status; }
-    Status = SnsTimeSync(D);
-    if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageTimeSync, Status); return Status; }
+    SnsStage(D, MtkSnsStageTimeSync, SnsTimeSync(D));
     D->Running = FALSE;
     Status = SnsReadList(D);
     D->Running = TRUE;

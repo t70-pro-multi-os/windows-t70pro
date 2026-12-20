@@ -17,16 +17,20 @@
 ULONGLONG TestTick(void);
 VOID TestSleep(DWORD Ms);
 VOID TestFileTime(LPFILETIME Time);
-BOOL TestQpc(LARGE_INTEGER *Counter);
-BOOL TestQpf(LARGE_INTEGER *Frequency);
+VOID TestInterruptTime(PULONGLONG Time);
+VOID TestUnbiasedTime(PULONGLONG Time);
+BOOL TestFileTimeToSystemTime(const FILETIME *Time, LPSYSTEMTIME SystemTime);
+BOOL TestSystemTimeToLocal(const TIME_ZONE_INFORMATION *Zone, const SYSTEMTIME *Utc, LPSYSTEMTIME Local);
 LONG TestFlush(HKEY Key);
 ULONG TestMarshalledSize(const PSENSOR_COLLECTION_LIST List);
 NTSTATUS TestCopy(PSENSOR_COLLECTION_LIST Target, const PSENSOR_COLLECTION_LIST Source);
 #define GetTickCount64 TestTick
 #define Sleep TestSleep
 #define GetSystemTimePreciseAsFileTime TestFileTime
-#define QueryPerformanceCounter TestQpc
-#define QueryPerformanceFrequency TestQpf
+#define QueryInterruptTimePrecise TestInterruptTime
+#define QueryUnbiasedInterruptTimePrecise TestUnbiasedTime
+#define FileTimeToSystemTime TestFileTimeToSystemTime
+#define SystemTimeToTzSpecificLocalTime TestSystemTimeToLocal
 #define RegFlushKey TestFlush
 #define CollectionsListGetMarshalledSize TestMarshalledSize
 #define CollectionsListCopyAndMarshall TestCopy
@@ -175,8 +179,26 @@ static ULONG Get(const UCHAR *P) { return (ULONG)P[0] | ((ULONG)P[1] << 8) | ((U
 ULONGLONG TestTick(void) { return Tick; }
 VOID TestSleep(DWORD Ms) { CHECK(Ms >= 1 && Ms <= 10); Tick += Ms; }
 VOID TestFileTime(LPFILETIME T) { ULONGLONG V = 0x01DB000000000000ULL + Tick * 10000ULL; T->dwLowDateTime = (DWORD)V; T->dwHighDateTime = (DWORD)(V >> 32); }
-BOOL TestQpc(LARGE_INTEGER *C) { C->QuadPart = (LONGLONG)(Tick * 13000ULL); return TRUE; }
-BOOL TestQpf(LARGE_INTEGER *F) { F->QuadPart = 13000000; return TRUE; }
+VOID TestInterruptTime(PULONGLONG Time) { *Time = Tick * 10000ULL; }
+VOID TestUnbiasedTime(PULONGLONG Time) { *Time = Tick * 9000ULL; }
+NTSTATUS MtkSnsReadCounter(ULONGLONG *Counter)
+{
+    *Counter = UINT64_C(0x100000000) + Tick * 13000ULL;
+    return STATUS_SUCCESS;
+}
+BOOL TestFileTimeToSystemTime(const FILETIME *Time, LPSYSTEMTIME SystemTime)
+{
+    (void)Time;
+    *SystemTime = (SYSTEMTIME){2026, 12, 0, 20, 13, 10, 1, 0};
+    return TRUE;
+}
+BOOL TestSystemTimeToLocal(const TIME_ZONE_INFORMATION *Zone, const SYSTEMTIME *Utc, LPSYSTEMTIME Local)
+{
+    (void)Zone;
+    *Local = *Utc;
+    Local->wHour += 9;
+    return TRUE;
+}
 LONG TestFlush(HKEY Key) { CHECK(Key == (HKEY)HKEY_FAKE && Depth == 1); Flushes++; return 0; }
 ULONG TestMarshalledSize(const PSENSOR_COLLECTION_LIST L) { return (ULONG)SNS_LIST_BYTES(L->Count); }
 NTSTATUS TestCopy(PSENSOR_COLLECTION_LIST Target, const PSENSOR_COLLECTION_LIST Source)
@@ -1562,7 +1584,7 @@ static void RecoveryTimerTest(void)
     CHECK(Scp.Enabled[1] && Scp.Enabled[5] && !RetryDue);
     Scp.RefuseCommand = MtkHubTimeSync;
     ReadyAgain();
-    CHECK(RetryDue && DeviceContext.RestartPending && Diag()->Stage == MtkSnsStageTimeSync);
+    CHECK(!RetryDue && !DeviceContext.RestartPending && Scp.Enabled[1] && Scp.Enabled[5]);
     CHECK(SnsD0Exit(DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !RetryDue);
     Before = Scp.Controls;
     SnsRetry(RETRY_TIMER);

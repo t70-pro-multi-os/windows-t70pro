@@ -207,7 +207,21 @@ uint64_t MtkHubNotifyCounter(const MTK_HUB_NOTIFY *Notify);
 
 /* Payloads. */
 uint8_t MtkHubEnablePayload(uint8_t Payload[16], uint64_t PeriodNs, uint64_t LatencyNs);
-uint8_t MtkHubTimeSyncPayload(uint8_t Payload[16], int64_t HostNs, uint64_t Counter);
+/* Stock sensorhub sensor_comm_timesync, encoded as little-endian words. */
+#define MTK_HUB_TIME_SYNC_BYTES 48U
+typedef struct {
+    uint64_t BootNs;
+    uint64_t Counter;
+    uint64_t SchedulerNs;
+    uint32_t Microsecond;
+    uint32_t Second;
+    uint32_t Minute;
+    uint32_t Hour;
+    uint32_t Day;
+    uint32_t Month;
+} MTK_HUB_TIME_SYNC;
+
+uint8_t MtkHubTimeSyncPayload(uint8_t Payload[MTK_HUB_TIME_SYNC_BYTES], const MTK_HUB_TIME_SYNC *Time);
 uint8_t MtkHubSharePayload(uint8_t Payload[36], const MTK_HUB_SHARE_ENTRY *Entries,
                            unsigned Count);
 

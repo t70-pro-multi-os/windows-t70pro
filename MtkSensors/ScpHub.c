@@ -148,12 +148,19 @@ uint8_t MtkHubEnablePayload(uint8_t Payload[16], uint64_t PeriodNs, uint64_t Lat
     return 16U;
 }
 
-uint8_t MtkHubTimeSyncPayload(uint8_t Payload[16], int64_t HostNs, uint64_t Counter)
+uint8_t MtkHubTimeSyncPayload(uint8_t Payload[MTK_HUB_TIME_SYNC_BYTES], const MTK_HUB_TIME_SYNC *Time)
 {
-    if (!Payload || HostNs < 0) return 0;
-    Put64(Payload, (uint64_t)HostNs);
-    Put64(Payload + 8, Counter);
-    return 16U;
+    if (!Payload || !Time) return 0;
+    Put64(Payload, Time->BootNs);
+    Put64(Payload + 8, Time->Counter);
+    Put64(Payload + 16, Time->SchedulerNs);
+    Put32(Payload + 24, Time->Microsecond);
+    Put32(Payload + 28, Time->Second);
+    Put32(Payload + 32, Time->Minute);
+    Put32(Payload + 36, Time->Hour);
+    Put32(Payload + 40, Time->Day);
+    Put32(Payload + 44, Time->Month);
+    return MTK_HUB_TIME_SYNC_BYTES;
 }
 
 uint8_t MtkHubSharePayload(uint8_t Payload[36], const MTK_HUB_SHARE_ENTRY *Entries, unsigned Count)

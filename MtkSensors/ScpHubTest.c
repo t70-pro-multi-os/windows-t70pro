@@ -122,10 +122,17 @@ static void Share(void)
     CHECK(!MtkHubSharePayload(Payload, First, 5) && !MtkHubSharePayload(Payload, First, 0));
     CHECK(MtkHubPayloadItemBytes(MtkHubPayloadData) == 36 && MtkHubPayloadItemBytes(MtkHubPayloadDebug) == 4040);
     CHECK(MtkHubPayloadItemBytes(MtkHubPayloadCount) == 0);
-    uint8_t Sync[16];
-    CHECK(MtkHubTimeSyncPayload(Sync, 5000000000LL, 65000000ULL) == 16 && Get32(Sync) == 0x2a05f200U &&
-          Get32(Sync + 4) == 1 && Get32(Sync + 8) == 65000000U);
-    CHECK(!MtkHubTimeSyncPayload(Sync, -1, 0));
+    uint8_t Sync[MTK_HUB_TIME_SYNC_BYTES];
+    const MTK_HUB_TIME_SYNC Time = {5000000000ULL, 65000000ULL, 4000000000ULL, 123456U, 5, 6, 7, 8, 9};
+    CHECK(MtkHubTimeSyncPayload(Sync, &Time) == 48);
+    CHECK(MtkHubBuildControl(&Link, 0, MtkHubTimeSync, Sync, sizeof(Sync), Frame) == 56 && Frame[3] == 48);
+    CHECK(Get32(Sync) == 0x2a05f200U && Get32(Sync + 4) == 1 &&
+          Get32(Sync + 8) == 65000000U && Get32(Sync + 12) == 0 &&
+          Get32(Sync + 16) == 4000000000U && Get32(Sync + 20) == 0);
+    CHECK(Get32(Sync + 24) == 123456U && Get32(Sync + 28) == 5 &&
+          Get32(Sync + 32) == 6 && Get32(Sync + 36) == 7 &&
+          Get32(Sync + 40) == 8 && Get32(Sync + 44) == 9);
+    CHECK(!MtkHubTimeSyncPayload(Sync, NULL));
 }
 
 static void Rings(void)
