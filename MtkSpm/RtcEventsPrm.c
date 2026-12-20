@@ -8,6 +8,26 @@
 #endif
 
 #define EFI_ERROR_STATUS(Code) (UINT64_C(0x8000000000000000) | (Code))
+#ifndef STATUS_PRM_MODULE_ALREADY_LOCKED
+#define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)
+#endif
+
+/* The RTC handlers share one PRM module with the PMIC broker and UFS power
+ * (MtkUfsPrm). prm.sys refuses a call that then does not run with
+ * STATUS_PRM_CONCURRENT_OPERATION while another caller is inside the module,
+ * and with STATUS_PRM_MODULE_ALREADY_LOCKED while another driver holds the
+ * module lock: MtkBattery, MtkConn, MtkSd, MtkUfsPower and the PMIC leases
+ * pin it for every PMIC job, BAT0 about ten times a second. Both are asked
+ * again after 1 ms, up to RTC_PRM_TRIES calls, then are MaliBusy, which the
+ * callers retry. Before, a module lock was MaliFault, and MtkPmicWake gave up
+ * its device at the first one (code 10, STATUS_IO_DEVICE_ERROR, every boot). */
+#define RTC_PRM_TRIES 50U
+#define RTC_PRM_PAUSE_100NS 10000
+
+static BOOLEAN RtcPrmBusy(NTSTATUS Status)
+{
+    return Status == STATUS_PRM_CONCURRENT_OPERATION || Status == STATUS_PRM_MODULE_ALREADY_LOCKED;
+}
 
 typedef char RtcEventRequestSize[(sizeof(MTK_RTC_EVENT_REQUEST) == 32) ? 1 : -1];
 
@@ -23,6 +43,7 @@ static MALI_RESULT RtcTransportResult(NTSTATUS Status)
     case STATUS_DEVICE_NOT_READY:
         return MaliOffline;
     case STATUS_PRM_CONCURRENT_OPERATION:
+    case STATUS_PRM_MODULE_ALREADY_LOCKED:
     case STATUS_DEVICE_BUSY:
         return MaliBusy;
     case STATUS_TIMEOUT:
@@ -55,7 +76,14 @@ static MALI_RESULT InvokeRtcHandler(void *Request,MTK_RTC_ACPI_COMMAND Command)
     if (!Found)
         return MaliUnsupported;
 
-    Status = Interface.InvokeHandler(&HandlerGuid, Request, 0, &EfiStatus);
+    for (unsigned Try = 1;; ++Try) {
+        Status = Interface.InvokeHandler(&HandlerGuid, Request, 0, &EfiStatus);
+        if (!RtcPrmBusy(Status) || Try >= RTC_PRM_TRIES)
+            break;
+        LARGE_INTEGER Pause;
+        Pause.QuadPart = -RTC_PRM_PAUSE_100NS;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &Pause);
+    }
     if (Status != STATUS_SUCCESS)
         return RtcTransportResult(Status);
     switch (EfiStatus) {

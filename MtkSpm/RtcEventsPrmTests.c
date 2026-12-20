@@ -60,6 +60,8 @@ static NTSTATUS InvokeHandler(LPGUID Handler, PVOID Parameter, ULONG Reserved, P
           !Request->Events.RtcStatus && !Request->Events.KeyStatus && !Request->Events.Flags);
 
     ++Invokes;
+    if (InvokeStatus != STATUS_SUCCESS)
+        return InvokeStatus; /* prm.sys refused: the handler did not run. */
     *Result = EfiResult;
     if (BadReply)
         ++Request->Length;
@@ -72,6 +74,17 @@ static NTSTATUS InvokeHandler(LPGUID Handler, PVOID Parameter, ULONG Reserved, P
     if (Request->Command == MtkRtcAcpiReleaseEventRoute)
         Request->Events = (MTK_RTC_PMIC_EVENTS){.Generation = ExpectedGeneration};
     return InvokeStatus;
+}
+
+/* A refused call did not run: InvokeStatus holds for Refusals more calls. */
+static unsigned Pauses, Refusals;
+static NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Interval)
+{
+    CHECK(Mode == KernelMode && !Alertable && Interval->QuadPart == -10000 && Irql == PASSIVE_LEVEL);
+    ++Pauses;
+    if (Refusals && !--Refusals)
+        InvokeStatus = STATUS_SUCCESS;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS ExGetPrmInterface(ULONG Version, PPRM_INTERFACE Interface)
@@ -111,8 +124,23 @@ int main(void)
     CHECK(Events.Flags == (MTK_RTC_EVENT_PENDING | MTK_RTC_EVENT_SERVICED));
     Before = Events;
 
+    // Another caller inside the module, or another driver holding its lock
+    // (BAT0 pins it for each PMIC job): asked again 1 ms apart, then Busy.
+    unsigned Calls = Invokes;
     InvokeStatus = STATUS_PRM_CONCURRENT_OPERATION;
     CHECK(MtkSpmRtcServicePmicAlarm(ExpectedGeneration, &Events) == MaliBusy && memcmp(&Events, &Before, sizeof(Events)) == 0);
+    CHECK(Invokes == Calls + 50 && Pauses == 49);
+    InvokeStatus = STATUS_PRM_MODULE_ALREADY_LOCKED;
+    CHECK(MtkSpmRtcServicePmicAlarm(ExpectedGeneration, &Events) == MaliBusy && Pauses == 98);
+    ExpectedCommand = MtkRtcAcpiAcquireEventRoute;
+    ExpectedGeneration = 0;
+    Refusals = 3;
+    Calls = Invokes;
+    CHECK(MtkSpmRtcAcquireEventRoute(&Events) == MaliOk && Events.Generation == (MTK_RTC_ROUTE_TOKEN | 1U));
+    CHECK(Invokes == Calls + 4 && Pauses == 101 && InvokeStatus == STATUS_SUCCESS);
+    Events = Before;
+    ExpectedCommand = MtkRtcAcpiServiceRtcEvent;
+    ExpectedGeneration = MTK_RTC_ROUTE_TOKEN | 1U;
     InvokeStatus = STATUS_SUCCESS;
     BadReply = TRUE;
     CHECK(MtkSpmRtcServicePmicAlarm(ExpectedGeneration, &Events) == MaliFault && memcmp(&Events, &Before, sizeof(Events)) == 0);
