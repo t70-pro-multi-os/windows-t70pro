@@ -1441,6 +1441,23 @@ EraseRange(void)
     Registers[TEST_RESPONSE / 4] = 0;
 }
 
+/* SDC_CFG_DTOC after a data request was issued: msdc_timeout_cal for the mmc
+ * core's 100 ms read and 3 s write limits at the card clocks used here. A
+ * reset leaves 3 (msdc_init_hw). */
+static BOOLEAN
+DataTimeoutSet(BOOLEAN Write)
+{
+    const ULONG Field = Registers[TEST_SDC_CFG / 4] >> 24;
+
+    switch (Slot->CardClockHz) {
+    case 382352:
+    case 400000: return Field == (Write ? 1U : 0U);
+    case 13000000: return Field == (Write ? 37U : 1U);
+    case 25000000: return Field == (Write ? 71U : 2U);
+    default: return FALSE;
+    }
+}
+
 static void
 PrepareRead(USHORT Bytes, USHORT Blocks, BOOLEAN AutoStop)
 {
@@ -1465,7 +1482,7 @@ BeginRead(USHORT Bytes, USHORT Blocks, BOOLEAN AutoStop)
     ULONG Before = Completions;
     ULONG Started = Starts;
     PrepareRead(Bytes, Blocks, AutoStop);
-    CHECK(Issue() == STATUS_PENDING && Starts == Started);
+    CHECK(Issue() == STATUS_PENDING && Starts == Started && DataTimeoutSet(FALSE));
     Registers[TEST_RESPONSE / 4] = 0;
     Registers[MSDC_INT / 4] = MTK_SD_COMMAND_IRQ_READY;
     Tick(1);
@@ -1538,12 +1555,18 @@ SetWidthAfterAcmd42(void)
     Request.Command.Class = SdCommandClassApp;
     CommandsBefore = Commands;
     Registers[TEST_SDC_STS / 4] = 1U; // SDCBUSY alone blocks the SCR data command.
+    /* No data request yet: the data timeout is still the reset value, and
+     * commands without data left it alone. It is set when the data command
+     * goes out. */
+    CHECK(Registers[TEST_SDC_CFG / 4] >> 24 == 3U);
     CHECK(Issue() == STATUS_PENDING && Commands == CommandsBefore && Slot->Dma.Phase == MtkSdDmaIdle);
     Tick(1);
     CHECK(Commands == CommandsBefore && Slot->Dma.Phase == MtkSdDmaIdle);
+    CHECK(Registers[TEST_SDC_CFG / 4] >> 24 == 3U);
     Registers[TEST_SDC_STS / 4] = 0;
     Tick(1);
     CHECK(Commands == CommandsBefore + 1 && (Registers[TEST_COMMAND / 4] & (1U << 28)) == 0);
+    CHECK(DataTimeoutSet(FALSE));
     AnswerCommand(0x900, STATUS_SUCCESS);
     Request.Type = SdRequestTypeStartTransfer;
     Request.Command.Index = 0;
@@ -1920,7 +1943,7 @@ AcceptWriteCommand(void)
     const ULONG Started = Starts;
     const BOOLEAN Multi = Request.Command.Index == 25;
 
-    CHECK(Issue() == STATUS_PENDING && Starts == Started);
+    CHECK(Issue() == STATUS_PENDING && Starts == Started && DataTimeoutSet(TRUE));
     CHECK(Registers[TEST_COMMAND / 4] ==
           ((Multi ? 0x02003099U : 0x02002898U) |
            (Request.Command.UseAutoCmd12 ? 1U << 28 : 0)));
@@ -3068,7 +3091,7 @@ DumpMode(void)
     Commanded = Commands;
     DumpPio(51, 8, 8);
     const ULONG Clears = FifoClears;
-    CHECK(DumpIssue() == STATUS_PENDING && Commands == Commanded + 1);
+    CHECK(DumpIssue() == STATUS_PENDING && Commands == Commanded + 1 && DataTimeoutSet(FALSE));
     CHECK((Registers[MSDC_CFG / 4] & MSDC_CFG_PIO) != 0 && FifoClears == Clears + 1 && Slot->Fifo);
     Registers[TEST_RESPONSE / 4] = 0x920;
     DumpHookAt = 2;
@@ -3116,6 +3139,7 @@ DumpMode(void)
     Stopped = Stops;
     DumpSgTransfer(FALSE);
     CHECK(DumpIssue() == STATUS_PENDING && (Registers[MSDC_CFG / 4] & MSDC_CFG_PIO) == 0);
+    CHECK(Slot->CardClockHz == 25000000U && DataTimeoutSet(FALSE));
     CheckDumpChain();
     Registers[TEST_RESPONSE / 4] = 0x900;
     Registers[MSDC_INT / 4] |= MTK_SD_COMMAND_IRQ_READY;
@@ -3130,7 +3154,7 @@ DumpMode(void)
     Before = Completions;
     Started = Starts;
     DumpSgTransfer(TRUE);
-    CHECK(DumpIssue() == STATUS_PENDING && Starts == Started);
+    CHECK(DumpIssue() == STATUS_PENDING && Starts == Started && DataTimeoutSet(TRUE));
     CheckDumpChain();
     Registers[MSDC_INT / 4] |= MTK_SD_COMMAND_IRQ_READY;
     Registers[MSDC_PS / 4] = 0;

@@ -181,7 +181,8 @@ main(void)
     CHECK(Host.Registers[CardConfig / 4] == 0x03890190);
     CHECK(MtkSdSetCardClock(&Io, 25000000, &Actual));
     CHECK(Actual == 13000000 && (Host.Registers[Config / 4] & 0xfff00) == 0);
-    CHECK((Host.Registers[CardConfig / 4] >> 24) == 4);
+    /* A clock change leaves the data timeout to the next data request. */
+    CHECK(Host.Registers[CardConfig / 4] == 0x03890190);
     for (Rate = 1588; Rate < 25000000; Rate += 8191) {
         CHECK(MtkSdSetCardClock(&Io, Rate, &Actual));
         CHECK(Actual != 0 && Actual <= Rate);
@@ -194,6 +195,66 @@ main(void)
     CHECK(MtkSdSetCardClock(&Io, 25000000, &Actual) && Actual == 13000000);
     CHECK(Host.Delayed >= Delayed + 4);
     Host.Registers[Status / 4] = 0;
+
+    /* msdc_timeout_cal: units of 2^20 card clocks, less one, for the mmc
+     * core's 100 ms read and 3 s write limits. Nothing else in SDC_CFG moves. */
+    Writes = Host.Writes;
+    CHECK(MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_READ_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x01890190 && Host.Writes == Writes + 1);
+    CHECK(MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_WRITE_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x25890190);
+    CHECK(MtkSdSetDataTimeout(&Io, 382352, MTK_SD_READ_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x00890190);
+    CHECK(MtkSdSetDataTimeout(&Io, 382352, MTK_SD_WRITE_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x01890190);
+    CHECK(MtkSdSetDataTimeout(&Io, 26000000, MTK_SD_READ_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x02890190);
+    CHECK(MtkSdSetDataTimeout(&Io, 26000000, MTK_SD_WRITE_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x4b890190);
+    CHECK(MtkSdSetDataTimeout(&Io, 50000000, MTK_SD_READ_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x04890190);
+    CHECK(MtkSdSetDataTimeout(&Io, 50000000, MTK_SD_WRITE_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x8f890190);
+    /* The field holds at most 255 units. */
+    CHECK(MtkSdSetDataTimeout(&Io, MTK_SD_MAX_SOURCE_HZ, MTK_SD_WRITE_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0xff890190);
+    /* Clock counts add to the time: the probe default of msdc_drv_probe,
+     * no time and 3 * 2^20 clocks (mtk-mmc.c:4763). */
+    CHECK(MtkSdSetDataTimeout(&Io, 13000000, 0, 3U << 20));
+    CHECK(Host.Registers[CardConfig / 4] == 0x02890190);
+    CHECK(MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_READ_TIMEOUT_NS, 1U << 20));
+    CHECK(Host.Registers[CardConfig / 4] == 0x02890190);
+    /* One unit or less is field value 0, and so is a stopped clock. */
+    CHECK(MtkSdSetDataTimeout(&Io, 13000000, 1, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x00890190);
+    CHECK(MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_WRITE_TIMEOUT_NS, 0));
+    CHECK(MtkSdSetDataTimeout(&Io, 0, MTK_SD_WRITE_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x00890190);
+    /* A DDR clock mode (CKMOD 2 or 3) doubles the units. */
+    Host.Registers[Config / 4] |= 2U << 20;
+    CHECK(MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_READ_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x03890190);
+    Host.Registers[Config / 4] |= 3U << 20;
+    CHECK(MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_WRITE_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x4b890190);
+    Host.Registers[Config / 4] &= ~(3U << 20);
+    Host.Registers[Config / 4] |= 1U << 20;
+    CHECK(MtkSdSetDataTimeout(&Io, 26000000, MTK_SD_READ_TIMEOUT_NS, 0));
+    CHECK(Host.Registers[CardConfig / 4] == 0x02890190);
+    Host.Registers[Config / 4] &= ~(3U << 20);
+    /* A register block that reads all ones is not written. */
+    Writes = Host.Writes;
+    Rate = Host.Registers[Config / 4];
+    Host.Registers[Config / 4] = UINT32_MAX;
+    CHECK(!MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_READ_TIMEOUT_NS, 0));
+    Host.Registers[Config / 4] = Rate;
+    Rate = Host.Registers[CardConfig / 4];
+    Host.Registers[CardConfig / 4] = UINT32_MAX;
+    CHECK(!MtkSdSetDataTimeout(&Io, 13000000, MTK_SD_READ_TIMEOUT_NS, 0));
+    Host.Registers[CardConfig / 4] = Rate;
+    CHECK(!MtkSdSetDataTimeout(&Io, MTK_SD_MAX_SOURCE_HZ + 1U, MTK_SD_READ_TIMEOUT_NS, 0));
+    CHECK(!MtkSdSetDataTimeout(NULL, 13000000, MTK_SD_READ_TIMEOUT_NS, 0));
+    CHECK(Host.Writes == Writes && Host.Registers[CardConfig / 4] == 0x02890190);
 
     /* A card clock stop keeps the source running for the dump path. */
     Switches = Host.ClockSwitches;

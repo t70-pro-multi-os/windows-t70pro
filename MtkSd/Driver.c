@@ -2121,6 +2121,13 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
             }
             return Result == MtkSdCommandBusBusy ? STATUS_RETRY : STATUS_DEVICE_BUSY;
         }
+        /* msdc_cmd_prepare_raw_cmd (mtk-mmc.c:1441-1444): every data request
+         * sets its own data timeout, which the mmc core fixes by direction
+         * for an SD card (SdHost.h). */
+        if (!MtkSdSetDataTimeout(&Slot->Host, Slot->CardClockHz,
+                                 BlockWrite ? MTK_SD_WRITE_TIMEOUT_NS : MTK_SD_READ_TIMEOUT_NS, 0)) {
+            return STATUS_IO_DEVICE_ERROR;
+        }
         if (IsSgDma) {
             if (ArmDataSg(Slot, Input, Length, AutoStop) != MtkSdDmaReady) {
                 return STATUS_IO_DEVICE_ERROR;

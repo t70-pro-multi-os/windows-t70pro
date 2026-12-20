@@ -48,10 +48,14 @@ DAT0 busy release, error precedence, and command reuse after recovery.
 
 ## Host setup
 
-`SdHost.c` resets the slot, sets the card clock divider and data timeout,
-and switches between one-bit and four-bit bus widths. The SD clock method
-`SCOP` enables the AXI-side gate, isolates the source to select the 26 MHz
-oscillator, and restores the stock pin masks. Run `SDTC` to set the MT6789
+`SdHost.c` resets the slot, sets the card clock divider, and switches
+between one-bit and four-bit bus widths. Every data request programs its
+own data timeout before the command goes out (`MtkSdSetDataTimeout`, Linux
+`msdc_set_timeout`): 100 ms for a read and 3 s for a write, the values the
+mmc core's `mmc_set_data_timeout` gives SDHC and SDXC cards and the limit
+it gives older cards, counted in the card clock then running. The SD clock
+method `SCOP` enables the AXI-side gate, isolates the source to select the
+26 MHz oscillator, and restores the stock pin masks. Run `SDTC` to set the MT6789
 sampling registers during host reset. `SDCD` reports the active-high GPIO7
 level or returns 2 when the pin state cannot be read. The caller must stop
 the card clock and retire commands and DMA before isolating the source.

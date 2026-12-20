@@ -25,6 +25,9 @@
 #define MSDC_CFG_PIO (1U << 3)
 #define MSDC_CFG_CLOCK_STABLE (1U << 7)
 #define MSDC_CFG_CLOCK_MASK (0x7fffU << 8)
+/* MSDC_CFG_CKMOD_EXTRA (mtk-mmc.h:167): the clock mode with mt6789's 12-bit divider. */
+#define MSDC_CFG_CKMOD_SHIFT 20U
+#define MSDC_CFG_CKMOD_MASK 3U
 #define MSDC_FIFO_CLEAR (1U << 31)
 #define MSDC_DAT0 (1U << 16)
 #define SDC_BUSY_MASK 3U
@@ -261,8 +264,6 @@ MtkSdSetCardClockWithSource(const MTK_SD_HOST_IO *Io, uint32_t SourceHz,
     uint32_t Mode = 0;
     uint32_t Divider;
     uint32_t Frequency;
-    uint32_t Cycles;
-    uint32_t Timeout;
 
     if (Io == NULL || !ValidRegisters(Io->Registers) || Io->SetSourceClock == NULL ||
         Io->DelayMicroseconds == NULL || ActualHz == NULL ||
@@ -313,16 +314,50 @@ MtkSdSetCardClockWithSource(const MTK_SD_HOST_IO *Io, uint32_t SourceHz,
         return false;
     }
 
-    /* The firmware programs a 100 ms data timeout plus three 2^20-cycle units. */
-    Cycles = (Frequency + 9U) / 10U;
-    Timeout = ((Cycles + ((1U << 20) - 1)) >> 20) + 2;
-    if (!ChangeBits(Host, SDC_CFG, SDC_CFG_TIMEOUT_MASK, Timeout << 24) ||
-        !ChangeBits(Host, MSDC_CFG, MSDC_CFG_CARD_CLOCK, MSDC_CFG_CARD_CLOCK)) {
+    /* msdc_set_mclk sets the data timeout again here because the clock
+     * changed (mtk-mmc.c:1318-1319). This driver computes it for every data
+     * request from the clock then running (MtkSdSetDataTimeout), so a clock
+     * change leaves the field alone. */
+    if (!ChangeBits(Host, MSDC_CFG, MSDC_CFG_CARD_CLOCK, MSDC_CFG_CARD_CLOCK)) {
         Io->SetSourceClock(Io->Context, false);
         return false;
     }
     *ActualHz = Frequency;
     return true;
+}
+
+/*
+ * msdc_timeout_cal and msdc_set_timeout (mtk-mmc.c:966-1006). SDC_CFG_DTOC
+ * counts units of 2^20 card clock cycles and holds the unit count less one;
+ * a DDR clock mode (CKMOD 2 or 3) takes twice the units. Like sdr_set_field,
+ * the field is written without reading it back.
+ */
+bool
+MtkSdSetDataTimeout(const MTK_SD_HOST_IO *Io, uint32_t CardHz, uint64_t Nanoseconds, uint64_t Clocks)
+{
+    const MTK_SD_DMA_IO *Host;
+    uint64_t Timeout = 0;
+
+    if (Io == NULL || !ValidRegisters(Io->Registers) || CardHz > MTK_SD_MAX_SOURCE_HZ) {
+        return false;
+    }
+    Host = Io->Registers;
+    if (CardHz != 0) {
+        const uint64_t ClockNs = 1000000000ULL / CardHz;
+        const uint32_t Config = Host->Read32(Host->Context, MSDC_CFG);
+
+        if (Config == UINT32_MAX) {
+            return false;
+        }
+        Timeout = (Nanoseconds + ClockNs - 1U) / ClockNs + Clocks;
+        Timeout = (Timeout + (1U << 20) - 1U) >> 20;
+        if (((Config >> MSDC_CFG_CKMOD_SHIFT) & MSDC_CFG_CKMOD_MASK) >= 2U) {
+            Timeout *= 2U;
+        }
+        Timeout = Timeout > 1U ? Timeout - 1U : 0;
+    }
+    return UpdateBits(Host, SDC_CFG, SDC_CFG_TIMEOUT_MASK,
+                      (uint32_t)(Timeout > 255U ? 255U : Timeout) << 24);
 }
 
 bool

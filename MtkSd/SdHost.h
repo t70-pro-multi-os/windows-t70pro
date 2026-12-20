@@ -8,6 +8,11 @@
 #define MTK_SD_MAX_SOURCE_HZ 200000000U
 #define MTK_SD_INITIAL_HZ 400000U
 #define MTK_SD_MAX_HZ 50000000U
+/* mmc core mmc_set_data_timeout (drivers/mmc/core/core.c:692-715): an SD
+ * card's data timeout is at most 3 s for a write and 100 ms for a read, and
+ * SDHC and SDXC cards always use these values. */
+#define MTK_SD_WRITE_TIMEOUT_NS 3000000000ULL
+#define MTK_SD_READ_TIMEOUT_NS 100000000ULL
 
 typedef struct {
     const MTK_SD_DMA_IO *Registers;
@@ -34,6 +39,9 @@ bool MtkSdResetHostStep(const MTK_SD_HOST_IO *Io, uint32_t *Step);
 bool MtkSdSetCardClockWithSource(const MTK_SD_HOST_IO *Io, uint32_t SourceHz, uint32_t RequestedHz, uint32_t *ActualHz);
 bool MtkSdSetCardClock(const MTK_SD_HOST_IO *Io, uint32_t RequestedHz, uint32_t *ActualHz);
 bool MtkSdSetBusWidth(const MTK_SD_HOST_IO *Io, uint32_t Width);
+/* msdc_set_timeout: the data timeout of the data request about to be issued,
+ * for the card clock (CardHz) it will run at. */
+bool MtkSdSetDataTimeout(const MTK_SD_HOST_IO *Io, uint32_t CardHz, uint64_t Nanoseconds, uint64_t Clocks);
 
 /* With board power and HCLK retained, stop and restore the card clock.
  * These functions use MMIO only and require an idle command and DMA engine. */
