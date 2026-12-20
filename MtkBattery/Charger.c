@@ -1473,7 +1473,7 @@ BatteryChargerDiag (MTK_BATTERY_CHARGER *C, MTK_BATTERY_DIAG *R)
   R->Regs[MTK_CHARGER_CORE_REGISTERS + 1] = C->Core.Fault0C;
   R->Regs[MTK_CHARGER_CORE_REGISTERS + 2] = C->Core.PinLevel;
   R->Regs[MTK_CHARGER_CORE_REGISTERS + 3] = C->Core.Bc12Attempts;
-  R->Kicks = C->Core.Kicks;
+  R->Kicks = 0; /* Reserved in the diagnostic record. */
   R->Polls = C->Core.Polls;
   R->ReadFailures = C->Core.ReadFailures;
   R->WriteFailures = C->Core.WriteFailures;

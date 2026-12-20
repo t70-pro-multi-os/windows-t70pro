@@ -91,7 +91,6 @@ typedef struct {
   uint32_t VsysMv;
   uint32_t VbatMv;
   uint32_t ChargeCurrentMa;
-  uint32_t Kicks;
   uint32_t Polls;
   uint32_t ReadFailures;
   uint32_t WriteFailures;
@@ -106,9 +105,9 @@ typedef struct {
 typedef enum {
   MtkChargerCoreOk = 0,
   MtkChargerCoreInvalid,
-  MtkChargerCoreIoError,      /* register read failed: nothing written, no kick */
+  MtkChargerCoreIoError,      /* register read failed: nothing written */
   MtkChargerCoreUnsupported,  /* not an SC89890H */
-  MtkChargerCoreVerifyError,  /* written values did not read back: no kick */
+  MtkChargerCoreVerifyError,  /* written values did not read back */
   MtkChargerCoreDataNotReady, /* charger can still own the USB data pins */
   MtkChargerCoreBoostUnowned  /* the hardware may source VBUS without an owner */
 } MTK_CHARGER_CORE_RESULT;

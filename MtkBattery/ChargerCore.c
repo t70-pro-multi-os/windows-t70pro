@@ -16,8 +16,8 @@
  * expires "the device returns to default mode and all registers are reset to
  * default values except IINDPM, VINDPM, VINDPM_OS" and the BATFET bits; its
  * register table marks VBAT_REG (default 4.208 V), ICC, CHG_CONFIG and
- * OTG_CONFIG as reset by the watchdog. WD_RST is still written every cycle,
- * as charger_dev_kick_wdt is called from mtk_basic_charger.c do_algorithm.
+ * OTG_CONFIG as reset by the watchdog. With TWD disabled there is no timer
+ * to service (SC89890H datasheet, REG03 WD_RST and REG07 TWD).
  * The Windows owner also handles these conditions:
  *  - the CV falls to 4.288 V above 50 C and below 0 C: the device tree's
  *    own JEITA step, which the stock build leaves disabled; it only lowers
@@ -561,21 +561,6 @@ RunBc12 (
 }
 
 static int
-Kick (
-  MTK_CHARGER_CORE *Core,
-  const MTK_CHARGER_CORE_IO *Io
-  )
-{
-  /* WD_RST self-clears; the other bits are written back as read. */
-  if (Io->Write(Io->Context, REG_CONTROL3, (uint8_t)(Core->Regs[REG_CONTROL3] | REG03_WD_RST)) != 0) {
-    Core->WriteFailures++;
-    return 1;
-  }
-  Core->Kicks++;
-  return 0;
-}
-
-static int
 Program (
   MTK_CHARGER_CORE *Core,
   const MTK_CHARGER_CORE_IO *Io,
@@ -753,7 +738,7 @@ MtkChargerCorePoll (
   }
   if (Inputs->OtgActive) {
     Core->State = MtkChargerCoreBoosting;
-    return Kick(Core, Io) ? MtkChargerCoreIoError : MtkChargerCoreOk;
+    return MtkChargerCoreOk;
   }
   if (MtkChargerCoreMaySourceVbus(Core->Regs[REG_CONTROL3], Core->Regs[REG_STATUS]))
     return DeferForBoost(Core);
@@ -765,7 +750,7 @@ MtkChargerCorePoll (
       return Result;
     }
     Core->State = Core->VbusPresent ? MtkChargerCoreNotCharging : MtkChargerCoreOffline;
-    return Kick(Core, Io) ? MtkChargerCoreIoError : MtkChargerCoreOk;
+    return MtkChargerCoreOk;
   }
 
   if (Core->VbusPresent && !WasPresent) {
@@ -836,11 +821,6 @@ MtkChargerCorePoll (
   Core->SinkIsolationOwned = 0;
   Core->Target = Target;
   Core->HaveTarget = 1;
-  if (Kick(Core, Io) != 0) {
-    Core->State = MtkChargerCoreFault;
-    return MtkChargerCoreIoError;
-  }
-
   ChgStat = (uint8_t)((Core->Regs[REG_STATUS] >> 3) & 3U);
   if (!Core->VbusPresent) {
     Core->State = MtkChargerCoreOffline;

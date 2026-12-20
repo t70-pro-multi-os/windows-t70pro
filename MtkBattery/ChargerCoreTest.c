@@ -200,7 +200,7 @@ static int TestUnownedBoost(void)
     Chip.Regs[0x03] &= (uint8_t)~0x20U;
     Plug(&Chip, 5000);
     CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-    CHECK(Core.VbusPresent && Chip.Pin == 0 && Chip.Kicks == 1);
+    CHECK(Core.VbusPresent && Chip.Pin == 0 && !Chip.Kicks);
   }
   return 0;
 }
@@ -392,11 +392,11 @@ int main(void) {
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreIoError);
   CHECK(Chip.Writes == 0 && Chip.Kicks == 0);
 
-  /* Unplugged: stock init values, 100 mA input, watchdog off, WD_RST written. */
+  /* Unplugged: stock init values, 100 mA input and watchdog off. */
   ChipReset(&Chip);
   MtkChargerCoreInitialize(&Core);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-  CHECK(Core.State == MtkChargerCoreOffline && Chip.Kicks == 1);
+  CHECK(Core.State == MtkChargerCoreOffline && !Chip.Kicks);
   CHECK(InputMa(&Chip) == 100 && CvMv(&Chip) == 4400 && VindpmMv(&Chip) == 4600);
   CHECK((Chip.Regs[0] & 0xC0U) == 0 && (Chip.Regs[0x0D] & 0x80U));
   CHECK(Chip.Regs[0x05] == 0x33 && (Chip.Regs[0x06] & 3U) == 2U);
@@ -407,7 +407,7 @@ int main(void) {
   CHECK(Chip.Regs[0x0A] == 0x73);
   Writes = Chip.Writes;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-  CHECK(Chip.Writes == Writes + 1 && Chip.Kicks == 2);
+  CHECK(Chip.Writes == Writes && !Chip.Kicks);
 
   /* A power-good input with CHG_STAT zero is online but not charging. */
   Plug(&Chip, 5000);
@@ -581,12 +581,12 @@ int main(void) {
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 0);
   CHECK(!Core.OvpStop && !(Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP));
 
-  /* Boosting: the kick is the only write. */
+  /* Reporting the active boost leaves the charger registers alone. */
   Writes = Chip.Writes;
   In.OtgActive = 1;
   Chip.Regs[0x03] |= 0x20U;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-  CHECK(Chip.Writes == Writes + 1 && Core.State == MtkChargerCoreBoosting && !Core.VbusPresent);
+  CHECK(Chip.Writes == Writes && Core.State == MtkChargerCoreBoosting && !Core.VbusPresent);
   In.OtgActive = 0;
 
   /* A chip at its power-on defaults (watchdog 40 s): the next cycle programs
@@ -597,9 +597,8 @@ int main(void) {
   CHECK(InputMa(&Chip) == 3000 && (Chip.Regs[0x07] & 0x30U) == 0U);
   /* A value that does not hold: safe limits, no kick. */
   Chip.StuckRegister = 0x04; Chip.Regs[4] = 0x20;
-  Writes = Chip.Kicks;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreVerifyError);
-  CHECK(Chip.Kicks == Writes && InputMa(&Chip) == 500 && Core.State == MtkChargerCoreFault);
+  CHECK(!Chip.Kicks && InputMa(&Chip) == 500 && Core.State == MtkChargerCoreFault);
   CHECK(Core.Target.Limits & MTK_CHARGER_LIMIT_FALLBACK);
 
   /* An accessory that supplies VBUS (VbusOnly): 500 mA, no BC1.2. */
