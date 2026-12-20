@@ -177,10 +177,10 @@ static MG_STATUS PmicEnable(MG_CORE *C,MG_PULL Pull) {
   if (Pull!=MgPullDefault) return MgUnsupported;
   if (P->Saved) return MgBusy;
   S=PmicReadState(C,&Sensitivity,&Polarity,&Masked); if (S!=MgOk) return Fault(C,S);
-  /* MgStart requires the line masked. Do not adopt an inherited/unowned live
-   * interrupt even if its trigger happens to match the desired policy. */
-  if (!Masked) return Fault(C,MgNotReady);
-  P->Sensitivity=Sensitivity; P->Polarity=Polarity; P->Masked=Masked;
+  /* The controller owns this AP-domain route. Save its trigger, then mask
+   * the line and confirm the mask before changing any trigger setting.
+   * Stop restores it masked, including if it was unexpectedly live. */
+  P->Sensitivity=Sensitivity; P->Polarity=Polarity; P->Masked=1;
   P->ContextValid=P->ContextSensitivity=P->ContextPolarity=P->ContextUnmasked=0;
   P->FrameworkMasked=P->Quarantined=0;
   P->Saved=1;
@@ -792,15 +792,17 @@ MG_STATUS MgConnectWithLevel(MG_CORE *C,unsigned Pin,int Kind,MG_PULL Pull,int I
   S=Direction(C,Pin,0);
   if (S==MgOk) S=Mode(C,Pin,0);
   if (S==MgOk && Kind!=2) S=SharedAcquire(C,Pin,1U);
-  if (S==MgBusy) {
-    T=Restore(C,Pin);
-    return T==MgOk?MgBusy:Fault(C,T);
-  }
   if (S==MgOk) S=PadConfigure(C,Pin,Kind!=2,Pull);
   if (S==MgOk && Initial!=-1) S=Output(C,Pin,(unsigned)Initial);
   if (S==MgOk && Kind==2) S=Direction(C,Pin,1);
-  if (S==MgOk) { C->Pin[Pin].Kind=(uint8_t)Kind; C->Pin[Pin].Pull=(uint8_t)Pull; }
-  return Fault(C,S);
+  if (S==MgOk) {
+    C->Pin[Pin].Kind=(uint8_t)Kind; C->Pin[Pin].Pull=(uint8_t)Pull;
+    return MgOk;
+  }
+  /* A failed connection has not enabled its interrupt. Restore and verify
+   * the saved pad before allowing unrelated owned interrupts to continue. */
+  T=Restore(C,Pin);
+  return T==MgOk?S:Fault(C,T);
 }
 MG_STATUS MgDisconnect(MG_CORE *C,unsigned Pin,int Preserve) {
   MG_STATUS S=MgOk,T; unsigned B; uint32_t Bit;
@@ -857,7 +859,7 @@ MG_STATUS MgConnectFunction(MG_CORE *C,unsigned Pin,unsigned Function,MG_PULL Pu
   if (S==MgOk) { P->Kind=(uint8_t)MG_FUNCTION_KIND; P->Pull=(uint8_t)Pull; return MgOk; }
   /* A failed restore keeps the snapshot (Kind 0) for MgDisconnect or Stop. */
   T=Restore(C,Pin);
-  return Fault(C,T==MgOk?S:T);
+  return T==MgOk?S:Fault(C,T);
 }
 MG_STATUS MgDisconnectFunction(MG_CORE *C,unsigned Pin) {
   if (!Valid(C) || Pin>=MG_PINS) return MgInvalid;

@@ -193,6 +193,32 @@ static void PmicFailures(void) {
   CHECK(MgInitialize(&Core,&Io)==MgOk);
   CHECK(MgStart(&Core)==MgNotReady && !Core.Active && !(Registers[1][0x80/4+H]&Bit));
 
+  /* A PMIC line opened after controller start is fenced before its trigger
+   * is configured. An unrelated enabled GPIO interrupt remains available. */
+  Start();
+  CHECK(MgEnable(&Core,9,1,1)==MgOk);
+  Registers[1][0x80/4+H]&=~Bit;
+  FirstEintWrite=FirstEintOffset=0;
+  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
+  CHECK(Core.Active && Core.PmicInterrupt.Saved &&
+        FirstEintOffset==0xC0U+H*4U &&
+        !(Registers[1][0x80/4]&((uint32_t)1U<<9)));
+  CHECK(MgDisableInterrupt(&Core,MG_PMIC_IRQ_PIN)==MgOk &&
+        (Registers[1][0x80/4+H]&Bit));
+  CHECK(MgStop(&Core)==MgOk);
+
+  /* If that fence fails, retain the saved route and use the existing
+   * controller fault path, which masks both the PMIC and owned IRQs. */
+  Start();
+  CHECK(MgEnable(&Core,9,1,1)==MgOk);
+  Registers[1][0x80/4+H]&=~Bit;
+  DropEintWrite=1;
+  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgIoError);
+  CHECK(!Core.Active && Core.PmicInterrupt.Saved &&
+        (Registers[1][0x80/4+H]&Bit) &&
+        (Registers[1][0x80/4]&((uint32_t)1U<<9)));
+  CHECK(MgStop(&Core)==MgOk);
+
   /* An unused AP-domain line past EINT125 left unmasked is masked at start;
    * the same line in another domain is left to its owner. */
   ResetRegisters(); Registers[1][0x80/4+3]&=~(1U<<31); Registers[1][0x80/4+H]&=~((1U<<3)|(1U<<5));
@@ -416,11 +442,25 @@ static void Pads(void) {
       CHECK(MgStop(&Core)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)));
     }
   }
-  /* A posted MMIO write that silently fails must not be accepted as ready. */
-  Start(); SetField(&MgPads[9].Input,0); memcpy(PadOriginal,Registers,sizeof(Registers));
-  DropPadWrite=1;
+  /* A lost pad write fails the connection. Confirming the saved state
+   * restores the pin without disabling an unrelated live interrupt. */
+  Start(); CHECK(MgEnable(&Core,0,1,1)==MgOk);
+  SetField(&MgPads[9].Input,0); memcpy(PadOriginal,Registers,sizeof(Registers));
+  Operations=0; DropPadWrite=1;
+  CHECK(MgConnectEx(&Core,9,1,MgPullUp)==MgIoError && Core.Active && !Core.Pin[9].Saved);
+  unsigned DropAt=DroppedPadOperation;
+  CHECK(DropAt && !memcmp(Registers,PadOriginal,sizeof(Registers)) && !(Registers[1][0x80/4]&1U));
+  CHECK(MgStop(&Core)==MgOk);
+
+  /* If restoring the failed pad also fails, retain its snapshot and use the
+   * existing controller fault path, which masks all owned interrupts. */
+  Start(); CHECK(MgEnable(&Core,0,1,1)==MgOk);
+  SetField(&MgPads[9].Input,0);
+  Operations=0; DropPadWrite=1; FailOperation=DropAt+2;
   CHECK(MgConnectEx(&Core,9,1,MgPullUp)==MgIoError && !Core.Active && Core.Pin[9].Saved);
-  CHECK(MgStop(&Core)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)));
+  CHECK(Registers[1][0x80/4]&1U);
+  FailOperation=0;
+  CHECK(MgStop(&Core)==MgOk && !Core.Pin[9].Saved);
   /* Pins from different logical banks can share registers, but no field.
    * Interleaved per-pin alias writes must preserve every other bit. */
   Start(); memcpy(PadOriginal,Registers,sizeof(Registers));
@@ -1149,10 +1189,22 @@ static void FunctionMux(void) {
     CHECK(!Core.Active && Core.Pin[128].Saved);
     CHECK(MgStop(&Core)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)) && !Core.Pin[128].Saved);
   }
-  /* A silently dropped mux write is not accepted. */
-  Start(); memcpy(PadOriginal,Registers,sizeof(Registers)); DropGpioWrite=2;
-  CHECK(MgConnectFunction(&Core,128,1,MgPullNone,1)==MgIoError && !Core.Active);
-  CHECK(MgStop(&Core)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)));
+  /* A lost mux write fails the connection. Verified restoration leaves
+   * an unrelated interrupt enabled. */
+  Start(); CHECK(MgEnable(&Core,0,1,1)==MgOk);
+  memcpy(PadOriginal,Registers,sizeof(Registers)); Operations=0; DropGpioWrite=2;
+  CHECK(MgConnectFunction(&Core,128,1,MgPullNone,1)==MgIoError && Core.Active && !Core.Pin[128].Saved);
+  unsigned DropAt=DroppedGpioOperation;
+  CHECK(DropAt && !memcmp(Registers,PadOriginal,sizeof(Registers)) && !(Registers[1][0x80/4]&1U));
+  CHECK(MgStop(&Core)==MgOk);
+
+  /* A failure during restoration keeps the snapshot and masks owned IRQs. */
+  Start(); CHECK(MgEnable(&Core,0,1,1)==MgOk);
+  Operations=0; DropGpioWrite=2; FailOperation=DropAt+2;
+  CHECK(MgConnectFunction(&Core,128,1,MgPullNone,1)==MgIoError && !Core.Active && Core.Pin[128].Saved);
+  CHECK(Registers[1][0x80/4]&1U);
+  FailOperation=0;
+  CHECK(MgStop(&Core)==MgOk && !Core.Pin[128].Saved);
   /* Stop restores every function pin. */
   Start(); SetRawField(&Pad->Drive,0); memcpy(PadOriginal,Registers,sizeof(Registers));
   CHECK(MgConnectFunction(&Core,128,1,MgPullNone,1)==MgOk && MgConnectFunction(&Core,126,1,MgPullNone,1)==MgOk);

@@ -1578,7 +1578,7 @@ static void FunctionConfigMachineCode(void) {
       Disconnect.PinNumberTable=Mclk; Disconnect.PinCount=2;
       CHECK(MgDisconnectFunctionConfig(&Device,&Disconnect)==STATUS_SUCCESS);
     } else {
-      CHECK(S==STATUS_IO_DEVICE_ERROR && !Device.Core.Active); Count++;
+      CHECK(S==STATUS_IO_DEVICE_ERROR && Device.Core.Active); Count++;
     }
     Disconnect.PinNumberTable=Mclk; Disconnect.PinCount=1;
     CHECK(!Device.Core.Pin[128].Saved && !Device.Core.Pin[129].Saved && !memcmp(Registers,FunctionOriginal,sizeof(Registers)));
