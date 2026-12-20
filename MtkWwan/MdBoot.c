@@ -55,11 +55,9 @@ MTK_MD_BOOT_RESULT MtkMdBootStart(MTK_MD_BOOT *Boot, const MTK_MD_BOOT_OPS *Ops)
         Boot->Hs1Got = 1;
         Boot->Hs1Bytes = Event.Bytes;
         Enter(Boot, Ops, MtkMdBootWaitHs2, Event.Bytes);
+        /* fsm_routine_start logs the send result and still waits for HS2,
+         * an early exception, or the shared boot timeout. */
         Boot->RuntimeStatus = Ops->SendRuntime(Ops->Context, Event.Data, Event.Bytes, Valid);
-        if (Boot->RuntimeStatus) {
-          Enter(Boot, Ops, MtkMdBootException, MtkMdBootRuntimeFailed);
-          return MtkMdBootRuntimeFailed;
-        }
         break;
       }
       case MtkMdEventHs2:

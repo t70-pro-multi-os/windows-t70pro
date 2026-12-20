@@ -36,8 +36,7 @@ typedef enum {
   MtkMdBootHs2Timeout,
   MtkMdBootEarlyException,
   MtkMdBootWatchdog,
-  MtkMdBootStopped,
-  MtkMdBootRuntimeFailed
+  MtkMdBootStopped
 } MTK_MD_BOOT_RESULT;
 
 typedef enum {

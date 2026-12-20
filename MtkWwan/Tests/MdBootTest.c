@@ -126,12 +126,17 @@ static void Scripted(void) {
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
   Reset(&S); S.Hs1At = 1; S.Hs2After = 1; S.OldHs1 = 1;
   CHECK(Run(&Boot, &S) == MtkMdBootOk && !S.RuntimeValid && Boot.Hs1Bytes == 16);
-  /* A queued HS2 must not make a failed runtime dispatch look ready. */
+  /* Linux records a send error and continues to the received HS2. */
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
   Reset(&S); S.Hs1At = 1; S.Hs2After = 0; S.RuntimeFail = -4;
-  CHECK(Run(&Boot, &S) == MtkMdBootRuntimeFailed && Boot.RuntimeStatus == -4);
-  CHECK(Boot.State == MtkMdBootException && Boot.Hs1Got && !Boot.Hs2Got &&
-        !S.Hs2Delivered && Boot.Polls == 1);
+  CHECK(Run(&Boot, &S) == MtkMdBootOk && Boot.RuntimeStatus == -4);
+  CHECK(Boot.State == MtkMdBootReady && Boot.Hs1Got && Boot.Hs2Got &&
+        S.Hs2Delivered && Boot.Polls == 2);
+  /* With no HS2 the shared timeout still ends the attempt. */
+  MtkMdBootInitialize(&Boot, QUERY_BYTES);
+  Reset(&S); S.Hs1At = 1; S.RuntimeFail = -4;
+  CHECK(Run(&Boot, &S) == MtkMdBootHs2Timeout && Boot.RuntimeStatus == -4 &&
+        Boot.Hs1Got && !Boot.Hs2Got && Boot.Polls == 1500);
   /* HIF and power failures. */
   MtkMdBootInitialize(&Boot, QUERY_BYTES);
   Reset(&S); S.HifFail = -5;
