@@ -506,6 +506,10 @@ UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input)
   if (PdSink && Tc->Pd.Contract.Valid && Tc->Pd.Contract.PowerRole == USB_PD_ROLE_SINK &&
       !(Input->Flags & MTK_CHARGER_INPUT_HARD_RESET)) {
     Input->Kind = MtkChargerInputPdFixed;
+    /* Under a contract a PD 3.0 source flips Rp between SinkTxOk (3.0 A)
+     * and SinkTxNG (1.5 A) around each of its message sequences. That is
+     * collision avoidance, not a current, and it must not make a report. */
+    Input->Rp = MtkChargerRpNone;
     Input->VoltageMv = Tc->SinkMv;
     Input->CurrentMa = Tc->SinkMa;
     if (Tc->Pd.Contract.Pdo & (1U << 27)) Input->Flags |= MTK_CHARGER_INPUT_UNCONSTRAINED;

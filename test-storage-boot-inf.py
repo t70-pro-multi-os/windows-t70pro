@@ -71,7 +71,7 @@ assert gpio_service.get("bootflags") == "0x80"
 assert (int(gpio_service["bootflags"], 0) & 0x08) == 0
 
 assert has_id(usb, "HANA67AC") and not has_id(usb, "HANA678D")
-assert section(usb, "Version").get("driverver") == "12/19/2026,0.3.14.13"
+assert section(usb, "Version").get("driverver") == "12/20/2026,0.3.14.14"
 usb_service = section(usb, "Service")
 assert usb_service.get("servicetype") == "1"
 assert usb_service.get("starttype") == "3"
@@ -86,7 +86,7 @@ assert "bootflags" not in urs_service
 
 assert has_id(usb_connector, "HANA67B2") and not has_id(usb_connector, "HANA67AC")
 assert section(usb_connector, "Version").get("class") == "UCM"
-assert section(usb_connector, "Version").get("driverver") == "12/19/2026,0.1.0.5"
+assert section(usb_connector, "Version").get("driverver") == "12/20/2026,0.1.0.6"
 connector_service = section(usb_connector, "Service")
 assert connector_service.get("starttype") == "3"
 assert connector_service.get("dependencies") == "UcmCx0101"

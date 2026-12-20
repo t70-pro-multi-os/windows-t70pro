@@ -1773,6 +1773,15 @@ TestPdSink(void)
     CHECK(Input.CurrentMa == (Pin == 1U ? 500U : 2000U) && Tc.SinkInputs >= 1U);
     CHECK(((Board.PdRdo >> 28) & 7U) == Pin && (Board.PdRdo & 0x3ffU) == Input.CurrentMa / 10U);
     CHECK(Tc.SinkRp == 3U);
+    {
+      /* PD 3.0 collision avoidance: SinkTxNG (Rp 1.5 A) while the source
+       * runs a message sequence. The report to BAT0 stays the same. */
+      MTK_CHARGER_INPUT Again;
+      Board.ChargerRp = 2U;
+      UsbTcInput(&Tc, &Again);
+      Board.ChargerRp = 3U;
+      CHECK(Input.Rp == MtkChargerRpNone && !memcmp(&Again, &Input, sizeof(Input)));
+    }
     /* The sink presentation is never written; reception and the plug
      * orientation are the lease's; no boost and no VCONN. */
     CHECK(Board.CcRoleWrites == RoleWrites && SinkPresentation());
