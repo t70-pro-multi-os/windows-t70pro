@@ -10,12 +10,7 @@
 static MALI_RESULT TestSnapshot(MTK_PMIC_BATTERY_SNAPSHOT *Snapshot, uint8_t *TemperatureInvalid, uint8_t *VoltageOnly, uint8_t *StoredSocPercent);
 static MALI_RESULT TestVoltage(uint16_t *Millivolts);
 static MALI_RESULT TestTemperature(int32_t *DeciC);
-static MALI_RESULT TestCurrentRaw(uint16_t *Raw);
 static MALI_RESULT TestCurrent(int32_t *Units);
-static MALI_RESULT TestAdc(MTK_PMIC_BATTERY_ADC_CHANNEL Channel, uint16_t *Sample);
-static MALI_RESULT TestLease(uint64_t *Lease);
-static MALI_RESULT TestGaugeRead(uint64_t Lease, uint32_t Address, uint16_t *Value);
-static MALI_RESULT TestRelease(uint64_t Lease);
 static ULONGLONG TestQueryInterruptTime(void);
 static KIRQL TestGetCurrentIrql(void);
 static NTSTATUS TestTripDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Delay);
@@ -33,12 +28,7 @@ static void TestBusyTrace(MTK_PMIC_BUSY_TRACE *Trace);
 #define MtkSpmPmicPrmReadBatterySnapshotSeed TestSnapshot
 #define MtkSpmPmicPrmReadBatteryVoltageMv TestVoltage
 #define MtkSpmPmicPrmReadBatteryTemperatureDeciC TestTemperature
-#define MtkSpmPmicPrmReadBatteryCurrentRaw TestCurrentRaw
 #define MtkSpmPmicPrmReadBatteryCurrentStockUnits TestCurrent
-#define MtkSpmPmicPrmReadBatteryAdcRaw TestAdc
-#define MtkSpmPmicPrmAcquireGaugeLease TestLease
-#define MtkSpmPmicPrmGaugeRead16 TestGaugeRead
-#define MtkSpmPmicPrmReleaseGaugeLease TestRelease
 static MALI_RESULT TestDrainKnownLock(void) { return MaliOk; }
 #define MtkSpmPmicPrmDrainKnownLock TestDrainKnownLock
 #define MtkSpmPmicPrmReadBusyTrace TestBusyTrace
@@ -75,7 +65,7 @@ __declspec(dllexport) MTK_BATTERY_DIAG MtkBatteryDiagCapture;
 static unsigned Failure, TimerStops, WorkFlushes, Suspends, ClassNotifications;
 static unsigned HeldState, HeldSample, HeldClass;
 static unsigned SnapshotCalls, VoltageCalls, TemperatureCalls, CurrentCalls;
-static unsigned LeaseCalls, ReadCalls, ReleaseCalls, AcpiCalls;
+static unsigned AcpiCalls;
 static unsigned DiagWrites, DischargedWrites, Flushes, OpenKeys, ChargerPolls, ChargerStops;
 static unsigned ChargerReasonWrites, FollowupQueued, InjectRequest;
 static LONG LastChargerTemp;
@@ -209,26 +199,10 @@ static MALI_RESULT TestTemperature(int32_t *DeciC) {
   if (TemperatureResult == MaliOk) *DeciC = 300;
   return TemperatureResult;
 }
-static MALI_RESULT TestCurrentRaw(uint16_t *Raw) {
-  IO_LOCKS(); if (CurrentResult == MaliOk) *Raw = 0x1234; return CurrentResult;
-}
 static MALI_RESULT TestCurrent(int32_t *Units) {
   IO_LOCKS(); CurrentCalls++;
   if (CurrentResult == MaliOk) *Units = -5000;
   return CurrentResult;
-}
-static MALI_RESULT TestAdc(MTK_PMIC_BATTERY_ADC_CHANNEL Channel, uint16_t *Sample) {
-  IO_LOCKS(); *Sample = (uint16_t)(0x100 + Channel); return Channel == MtkPmicBatteryAdcBifVoltage ? MaliTimeout : MaliOk;
-}
-static MALI_RESULT TestLease(uint64_t *Lease) {
-  IO_LOCKS(); LeaseCalls++; *Lease = 0x55; return MaliOk;
-}
-static MALI_RESULT TestGaugeRead(uint64_t Lease, uint32_t Address, uint16_t *Value) {
-  IO_LOCKS(); CHECK(Lease == 0x55); ReadCalls++;
-  *Value = (uint16_t)Address; return Address == 0x0FA8 ? MaliFault : MaliOk;
-}
-static MALI_RESULT TestRelease(uint64_t Lease) {
-  IO_LOCKS(); CHECK(Lease == 0x55); ReleaseCalls++; return MaliOk;
 }
 static MTK_PMIC_BUSY_TRACE TestTrace;
 static MTK_BATTERY_BUSY_RECORD BusyCapture;
@@ -591,26 +565,20 @@ int TestMain(void) {
   CHECK(BatteryQueryStatus(&Device, MTK_BATTERY_TAG, &Status) == STATUS_NO_SUCH_DEVICE);
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &Committed) == STATUS_DEVICE_NOT_READY);
   CHECK(!Device.StateValid && Device.BatteryTag == BATTERY_TAG_INVALID && ClassNotifications == 0);
-  CHECK(LeaseCalls == 0 && VoltageCalls == 0 && DiagWrites == 0 && Device.Diag.SamplesFailed == 1);
+  CHECK(VoltageCalls == 0 && DiagWrites == 0 && Device.Diag.SamplesFailed == 1);
 
-  /* A failing snapshot is diagnosed once with each PRM call on its own, and
-   * the voltage alone keeps the battery present (degraded). */
+  /* Diagnostic recording adds no PMIC traffic. The live voltage reading
+   * alone keeps the battery present while its temperature is unavailable. */
   SnapshotResult = MaliFault; TemperatureResult = MaliFault; CurrentResult = MaliFault;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &Committed) == STATUS_SUCCESS && Device.StateValid);
   CHECK((Committed.Flags & MTK_BATTERY_STATE_DEGRADED) != 0 &&
         (Committed.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID) == 0 && Committed.VoltageMv == 3900);
-  CHECK(LeaseCalls == 1 && ReadCalls == MTK_BATTERY_DIAG_PROBE_READS && ReleaseCalls == 1);
+  CHECK(VoltageCalls == 1);
   CHECK(ClassNotifications == 1 && Device.BatteryTag == MTK_BATTERY_TAG && DiagWrites == 2);
   CHECK(MtkBatteryDiagCapture.Reason == MtkBatteryDiagValid && MtkBatteryDiagCapture.Sequence == 2);
   CHECK(MtkBatteryDiagCapture.FirstFailureResult == MaliFault &&
         MtkBatteryDiagCapture.SnapshotResult == MaliFault &&
-        MtkBatteryDiagCapture.ProbeVoltageResult == MaliOk && MtkBatteryDiagCapture.ProbeVoltageMv == 3900 &&
-        MtkBatteryDiagCapture.ProbeTemperatureResult == MaliFault &&
-        MtkBatteryDiagCapture.ProbeCurrentResult == MaliFault &&
-        MtkBatteryDiagCapture.ProbeAdcResult[3] == MaliTimeout && MtkBatteryDiagCapture.ProbeAdcRaw[1] == 0x101 &&
-        MtkBatteryDiagCapture.ProbeLeaseResult == MaliOk && MtkBatteryDiagCapture.ProbeReleaseResult == MaliOk &&
-        MtkBatteryDiagCapture.ProbeReadValue[0] == 0x0D0A && MtkBatteryDiagCapture.ProbeReadResult[0] == MaliOk &&
-        MtkBatteryDiagCapture.ProbeReadResult[4] == MaliFault);
+        MtkBatteryDiagCapture.ProbeMs == 0);
   CHECK((MtkBatteryDiagCapture.Flags & (MTK_BATTERY_DIAG_STATE_VALID | MTK_BATTERY_DIAG_DEGRADED |
         MTK_BATTERY_DIAG_IN_D0)) == (MTK_BATTERY_DIAG_STATE_VALID | MTK_BATTERY_DIAG_DEGRADED |
         MTK_BATTERY_DIAG_IN_D0) && MtkBatteryDiagCapture.ChargerState == 0xC0DE &&
@@ -624,21 +592,19 @@ int TestMain(void) {
   CHECK(BatteryQueryInformation(&Device, MTK_BATTERY_TAG, BatteryTemperature, 0,
       &Value, sizeof(Value), &Returned) == STATUS_INVALID_DEVICE_REQUEST && Returned == 0);
 
-  /* The probe repeats at most once a minute while the snapshot keeps failing. */
+  /* Repeated snapshot failures do not acquire a diagnostic gauge lease. */
   TestTime += 200000000U;
-  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS && LeaseCalls == 1);
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS);
   TestTime += 500000000U;
-  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS && LeaseCalls == 2);
-  /* The probe record is written before the sample it belongs to counts. */
-  CHECK(DiagWrites == 3 && MtkBatteryDiagCapture.Reason == MtkBatteryDiagProbe &&
-        MtkBatteryDiagCapture.DegradedSamples == 2 && Device.Diag.DegradedSamples == 3);
+  CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS);
+  CHECK(Device.Diag.DegradedSamples == 3 && MtkBatteryDiagCapture.ProbeMs == 0);
 
   /* The snapshot recovers: full sample with temperature. */
   SnapshotResult = MaliOk; TemperatureResult = MaliOk; CurrentResult = MaliOk;
   TestTime += 20000000U;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &Committed) == STATUS_SUCCESS);
   CHECK((Committed.Flags & MTK_BATTERY_STATE_DEGRADED) == 0 &&
-        (Committed.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID) != 0 && LeaseCalls == 2);
+        (Committed.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID) != 0);
   Returned = 0; Value = 0;
   CHECK(BatteryQueryInformation(&Device, MTK_BATTERY_TAG, BatteryTemperature, 0,
       &Value, sizeof(Value), &Returned) == STATUS_SUCCESS && Value == 2981 && Returned == sizeof(Value));
@@ -878,12 +844,12 @@ int TestMain(void) {
   Pmic.BatteryVoltageMv = 3804;
   Pmic.BatteryTemperatureDeciC = 250;
   Pmic.BatteryCurrentStockUnits = 9000;
-  VoltageCalls = TemperatureCalls = CurrentCalls = LeaseCalls = 0;
+  VoltageCalls = TemperatureCalls = CurrentCalls = 0;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS && Device.StateValid);
   CHECK(After.VoltageMv == 3804 && (After.Flags & MTK_BATTERY_STATE_DEGRADED) &&
         !(After.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID) &&
         After.RateMw == MTK_BATTERY_RATE_UNKNOWN);
-  CHECK(!VoltageCalls && !TemperatureCalls && !CurrentCalls && !LeaseCalls &&
+  CHECK(!VoltageCalls && !TemperatureCalls && !CurrentCalls &&
         MtkBatteryDiagCapture.DegradedSamples == 1);
   SnapshotVoltageOnly = 0;
   /* A released snapshot with invalid temperature can report verified voltage. */
@@ -892,12 +858,12 @@ int TestMain(void) {
   SnapshotTemperatureInvalid = 1;
   VoltageResult = MaliOk;
   VoltageMv = 3900;
-  VoltageCalls = TemperatureCalls = CurrentCalls = LeaseCalls = 0;
+  VoltageCalls = TemperatureCalls = CurrentCalls = 0;
   ClassNotifications = 0;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_SUCCESS && Device.StateValid);
   CHECK(After.VoltageMv == 3900 && (After.Flags & MTK_BATTERY_STATE_DEGRADED) &&
         !(After.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID));
-  CHECK(VoltageCalls == 1 && TemperatureCalls == 0 && CurrentCalls == 0 && LeaseCalls == 0);
+  CHECK(VoltageCalls == 1 && TemperatureCalls == 0 && CurrentCalls == 0);
   CHECK(MtkBatteryDiagCapture.SnapshotResult == MaliInvalid && MtkBatteryDiagCapture.DegradedSamples == 1);
   CHECK(BatteryQueryTag(&Device, &Tag) == STATUS_SUCCESS && Tag == MTK_BATTERY_TAG &&
         ClassNotifications == 1);
@@ -911,7 +877,7 @@ int TestMain(void) {
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_HARDWARE_ERROR);
   CHECK(BatteryQueryTag(&Device, &Tag) == STATUS_NO_SUCH_DEVICE && Tag == BATTERY_TAG_INVALID &&
         !Device.StateValid && ClassNotifications == 0);
-  CHECK(VoltageCalls == 2 && TemperatureCalls == 0 && CurrentCalls == 0 && LeaseCalls == 0);
+  CHECK(VoltageCalls == 2 && TemperatureCalls == 0 && CurrentCalls == 0);
 
   /* An unclassified invalid result or a busy lease must skip voltage entirely. */
   SnapshotTemperatureInvalid = 0;
@@ -944,16 +910,16 @@ int TestMain(void) {
   CHECK(TraceValues[7] == (ULONG)StopResult && (TraceValues[8] & MTK_BATTERY_TRACE_CHARGER_STOP));
   ResetDevice();
   SnapshotResult = MaliBusy;
-  unsigned PriorWrites = DiagWrites, PriorLeases = LeaseCalls, PriorVolts = VoltageCalls;
+  unsigned PriorWrites = DiagWrites, PriorVolts = VoltageCalls;
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY);
-  CHECK(DiagWrites == PriorWrites + 1 && LeaseCalls == PriorLeases && VoltageCalls == PriorVolts);
+  CHECK(DiagWrites == PriorWrites + 1 && VoltageCalls == PriorVolts);
   CHECK(TraceValues[0] == BatteryFailureSnapshot && TraceValues[1] == MaliBusy &&
         TraceValues[3] == BatteryFailureSnapshot && TraceValues[4] == MaliBusy);
   CHECK(TraceValues[9] == MTK_BATTERY_RESULT_NOT_RUN &&
         TraceValues[10] == MTK_BATTERY_RESULT_NOT_RUN &&
         TraceValues[11] == MTK_BATTERY_RESULT_NOT_RUN);
   CHECK(BatteryReadAndUpdate(&Device, TRUE, TRUE, &After) == STATUS_DEVICE_NOT_READY);
-  CHECK(DiagWrites == PriorWrites + 1 && LeaseCalls == PriorLeases && VoltageCalls == PriorVolts);
+  CHECK(DiagWrites == PriorWrites + 1 && VoltageCalls == PriorVolts);
   TestBusyTraceRecord();
   TestTripWake();
   CHECK(DebugMessages != 0 && LifecycleTraces != 0);

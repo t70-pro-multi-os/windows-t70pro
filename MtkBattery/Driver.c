@@ -21,7 +21,6 @@
 #define MTK_BATTERY_CACHE_MAX_AGE_100NS UINT64_C(100000000)
 #define MTK_BATTERY_STALE_FALLBACK_100NS UINT64_C(600000000)
 /* Staged PRM probe after a failed snapshot: at most once a minute. */
-#define MTK_BATTERY_PROBE_INTERVAL_100NS UINT64_C(600000000)
 /* Registry record: at most every 10 s, and every 10 minutes regardless. */
 #define MTK_BATTERY_DIAG_INTERVAL_100NS UINT64_C(100000000)
 #define MTK_BATTERY_DIAG_HEARTBEAT_100NS UINT64_C(6000000000)
@@ -82,7 +81,7 @@ typedef struct {
   MTK_BATTERY_CHARGER_STATE ChargerState;
   USHORT SystemMv;
   uint64_t ChargerTime100ns;
-  BOOLEAN FailureSeen;          /* staged probe eligibility */
+  BOOLEAN FailureSeen;          /* First snapshot error was recorded. */
   ULONG FirstFailureStage;
   ULONG FirstFailureStatus;
   ULONG FirstFailureMs;
@@ -99,7 +98,6 @@ typedef struct {
   ULONG D0ExitTargetState;
   ULONG DiagPending;
   uint64_t DiagTime100ns;
-  uint64_t ProbeTime100ns;
   uint64_t SavedDischarged;
   MTK_BATTERY_DIAG Diag;
   MTK_BATTERY_CHARGER Charger;
@@ -107,12 +105,6 @@ typedef struct {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MTK_BATTERY_DEVICE, BatteryContext)
 
 static UNICODE_STRING mBatteryRegistryPath;
-static const uint32_t mProbeAddresses[MTK_BATTERY_DIAG_PROBE_READS] = {
-  0x0D0A, /* FG_CTRL */
-  0x03A0, 0x03A4, 0x039A, /* OTP trim rows */
-  0x0FA8, /* AUXADC BIF control */
-  0x012A
-};
 
 #define MTK_BATTERY_TRACE_TRIP_RELEASE 0x01U
 #define MTK_BATTERY_TRACE_CHARGER_STOP 0x02U
@@ -542,10 +534,10 @@ BatteryDiagCommit (
   BatteryChargerDiag(&Device->Charger, R);
   Status = BatteryRegistryWrite(Device, &mDiagValueName, REG_BINARY, R, sizeof(*R));
   DbgPrintEx(DPFLTR_IHVDRIVER_ID, NT_SUCCESS(Status) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
-             "MtkBattery: seq %lu reason %lu snapshot 0x%08lx first(%lu,0x%08lx) last(%lu,0x%08lx) probe-ms %lu lease 0x%08lx release 0x%08lx trip 0x%08lx charger-stop 0x%08lx save 0x%08lx\n",
+             "MtkBattery: seq %lu reason %lu snapshot 0x%08lx first(%lu,0x%08lx) last(%lu,0x%08lx) trip 0x%08lx charger-stop 0x%08lx save 0x%08lx\n",
              (ULONG)R->Sequence, Reason, (ULONG)R->SnapshotResult, Device->FirstFailureStage,
              Device->FirstFailureStatus, Device->LastFailureStage, Device->LastFailureStatus,
-             (ULONG)R->ProbeMs, (ULONG)R->ProbeLeaseResult, (ULONG)R->ProbeReleaseResult, Device->TripReleaseResult,
+             Device->TripReleaseResult,
              (ULONG)Device->ChargerStopStatus, (ULONG)Status);
   if (Device->FallbackVoltageResult != MTK_BATTERY_RESULT_NOT_RUN &&
       (Device->TraceFlags & MTK_BATTERY_TRACE_SNAPSHOT) != 0) {
@@ -593,56 +585,9 @@ BatterySaveDischarged (
   }
 }
 
-/* Each public PRM battery call on its own, then the gauge lease with plain
- * reads of the registers the snapshot depends on. Caller holds SampleLock. */
-static VOID
-BatteryProbe (
-  MTK_BATTERY_DEVICE *Device,
-  ULONGLONG Now
-  )
-{
-  MTK_BATTERY_DIAG *R = &Device->Diag;
-  uint16_t Value16 = 0;
-  int32_t Value32 = 0;
-  uint64_t Lease = 0;
-  ULONG Index;
-
-  Device->ProbeTime100ns = Now;
-  R->ProbeMs = (uint32_t)(Now / 10000U);
-  R->ProbeVoltageResult = MtkSpmPmicPrmReadBatteryVoltageMv(&Value16);
-  R->ProbeVoltageMv = Value16;
-  R->ProbeTemperatureResult = MtkSpmPmicPrmReadBatteryTemperatureDeciC(&Value32);
-  R->ProbeTemperatureDeciC = Value32;
-  Value16 = 0;
-  R->ProbeCurrentRawResult = MtkSpmPmicPrmReadBatteryCurrentRaw(&Value16);
-  R->ProbeCurrentRaw = Value16;
-  Value32 = 0;
-  R->ProbeCurrentResult = MtkSpmPmicPrmReadBatteryCurrentStockUnits(&Value32);
-  R->ProbeCurrentUnits = Value32;
-  for (Index = 0; Index < 4; ++Index) {
-    Value16 = 0;
-    R->ProbeAdcResult[Index] =
-      MtkSpmPmicPrmReadBatteryAdcRaw((MTK_PMIC_BATTERY_ADC_CHANNEL)Index, &Value16);
-    R->ProbeAdcRaw[Index] = Value16;
-  }
-  R->ProbeLeaseResult = MtkSpmPmicPrmAcquireGaugeLease(&Lease);
-  for (Index = 0; Index < MTK_BATTERY_DIAG_PROBE_READS; ++Index) {
-    R->ProbeReadResult[Index] = 0xFF;
-    R->ProbeReadValue[Index] = 0;
-    if (R->ProbeLeaseResult == MaliOk) {
-      Value16 = 0;
-      R->ProbeReadResult[Index] =
-        MtkSpmPmicPrmGaugeRead16(Lease, mProbeAddresses[Index], &Value16);
-      R->ProbeReadValue[Index] = Value16;
-    }
-  }
-  R->ProbeReleaseResult = R->ProbeLeaseResult == MaliOk ?
-    MtkSpmPmicPrmReleaseGaugeLease(Lease) : 0xFF;
-}
-
 /* One battery sample. A failed temperature conversion permits a fresh
  * voltage-only sample after the snapshot released its gauge lease. Other
- * eligible failures retry the individual measurements. Caller holds
+ * eligible failures can fall back to individual measurements. Caller holds
  * SampleLock. */
 static MALI_RESULT
 BatterySample (
@@ -695,18 +640,13 @@ BatterySample (
       (Snapshot == MaliInvalid && !TemperatureInvalid)) {
     return Snapshot;
   }
-  /* For a known conversion failure, skip the probe and read only voltage. */
-  if (Diagnose && !TemperatureInvalid) {
-    if (!Device->FailureSeen) {
-      Device->FailureSeen = TRUE;
-      Device->Diag.FirstFailureMs = (uint32_t)(Now / 10000U);
-      Device->Diag.FirstFailureResult = Snapshot;
-      BatteryProbe(Device, Now);
-      BatteryDiagCommit(Device, MtkBatteryDiagFirstFailure, TRUE);
-    } else if (Now - Device->ProbeTime100ns >= MTK_BATTERY_PROBE_INTERVAL_100NS) {
-      BatteryProbe(Device, Now);
-      BatteryDiagCommit(Device, MtkBatteryDiagProbe, FALSE);
-    }
+  /* Report the failed measurement. Diagnostic recording does not start
+   * additional AUXADC conversions or take another gauge lease. */
+  if (Diagnose && !TemperatureInvalid && !Device->FailureSeen) {
+    Device->FailureSeen = TRUE;
+    Device->Diag.FirstFailureMs = (uint32_t)(Now / 10000U);
+    Device->Diag.FirstFailureResult = Snapshot;
+    BatteryDiagCommit(Device, MtkBatteryDiagFirstFailure, TRUE);
   }
   MALI_RESULT Fallback = MtkSpmPmicPrmReadBatteryVoltageMv(&VoltageMv);
   if (Diagnose) Device->FallbackVoltageResult = (ULONG)Fallback;
