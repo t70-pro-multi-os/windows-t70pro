@@ -59,7 +59,7 @@ C로 썼고 C 런타임 없이 운영 체제 DLL(kernel32, user32, gdi32, ole32,
 ## 소리 끝점 찾는 규칙 (오디오 작업자가 지킬 것)
 
 1. 녹음 방향 끝점 중 `PKEY_AudioEndpoint_JackSubType`이 `KSNODETYPE_FM_RX`인 것. `MtkAudio`가 "FM 라디오"라는 이름으로 내놓는 끝점입니다.
-2. 그런 끝점이 하나도 없을 때만: `MtkAudio` 어댑터(`IConnector::GetDeviceIdConnectedTo`가 `\\?\ACPI#HANA6793#...`)의 녹음 끝점 중 `JackSubType`이 `KSNODETYPE_LINE_CONNECTOR`인 것. Windows가 `KSNODETYPE_FM_RX` 끝점을 만들지 않을 때 `MtkAudio`가 쓰는 대체 분류입니다(`Windows/MtkAudio/FM-AUDIO-PATH.md` 6절).
+2. 그런 끝점이 하나도 없을 때만: `MtkAudio` 어댑터(`IConnector::GetDeviceIdConnectedTo`가 `\\?\ACPI#HANA67AD#...` 또는 이전 `\\?\ACPI#HANA6793#...`)의 녹음 끝점 중 `JackSubType`이 `KSNODETYPE_LINE_CONNECTOR`인 것. Windows가 `KSNODETYPE_FM_RX` 끝점을 만들지 않을 때 `MtkAudio`가 쓰는 대체 분류입니다(`Windows/MtkAudio/FM-AUDIO-PATH.md` 6절).
 3. 이름("FM 라디오")은 쓰지 않음. 번역되고 사용자가 바꿀 수 있음.
 4. 같은 등급이 여럿이면 끝점 ID가 가장 작은 것. 맞는 끝점이 꺼져 있거나 뽑힌 상태면 그렇다고 알림.
 
@@ -94,7 +94,7 @@ C로 썼고 C 런타임 없이 운영 체제 DLL(kernel32, user32, gdi32, ole32,
 ## 설치
 
 - 설치 키트에 넣기: `Windows/Setup/make-kit.py --apps <폴더>`. 폴더에 `FmRadio/FmRadio.exe`를 둡니다. Setup 뒤 `Program Files\FmRadio`에 복사되고, Setup이 끝날 때 `SetupComplete.cmd`가 `FmRadio.exe /register /quiet`로 등록합니다(`Windows/Setup/README.md`).
-- 이미 설치된 Windows에서 드라이버와 함께 갱신: `WoaUpdate\Apps\FmRadio\FmRadio.exe`에 두고 `Install.cmd`를 실행합니다. 실행 중인 앱을 닫고 `Program Files\FmRadio`에 복사한 뒤 같은 `/register /quiet`로 등록합니다(`Windows/Setup/WoaUpdate/README.md`).
+- 기존 Windows에서 테스트하려면 `FmRadio.exe`를 바로 실행합니다. 시작 메뉴에 등록하려면 옆에 있는 `Install-FmRadio.cmd`를 실행합니다. 드라이버 업데이트의 `Install.cmd`는 FM 수신기 드라이버를 설치합니다.
 - 손으로: `FmRadio.exe /install`(관리자 권한을 물음) → `Program Files\FmRadio`에 복사하고 등록.
 - 등록 = 모든 사용자 시작 메뉴의 "FM 라디오" 바로 가기(앱 ID `MtkFmRadio.App`)와 "설치된 앱" 항목.
 - 지우기: "설정 > 앱 > 설치된 앱" 또는 `FmRadio.exe /uninstall`. 설정 파일(`%APPDATA%\FmRadio\settings.txt`)은 남깁니다.

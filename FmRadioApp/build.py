@@ -280,6 +280,7 @@ with workdir() as d:
     assert 'IMAGE_DLL_CHARACTERISTICS_NX_COMPAT' in info or 'NX_COMPAT' in info
 
     (B / 'FmRadio.ico').write_bytes((d / 'FmRadio.ico').read_bytes())
+    shutil.copyfile(P / 'Install-FmRadio.cmd', B / 'Install-FmRadio.cmd')
     sources = sorted(p for p in P.iterdir() if p.is_file() and p.suffix in ('.c', '.h', '.rc', '.manifest', '.py'))
     report = {
         'status': 'passed',
@@ -292,7 +293,7 @@ with workdir() as d:
         'source_sha256': {str(p.relative_to(R)): sha(p) for p in sources + [W / 'MtkFm/MtkFmIo.h',
                                                                               W / 'test-request.py']},
         'artifacts': {p.name: {'bytes': p.stat().st_size, 'sha256': sha(p)}
-                      for p in (exe, test_image, test_report, B / 'FmRadio.ico')},
+                      for p in (exe, test_image, test_report, B / 'FmRadio.ico', B / 'Install-FmRadio.cmd')},
         'commands': commands,
         'not_covered': ['Win32 UI, MtkFm I/O thread and WASAPI audio thread run only on Windows',
                         'FM endpoint, headset jack and receiver behaviour need the device'],

@@ -401,6 +401,8 @@ static void TestEndpoints(void)
     CHECK(FmSelectFmEndpoint(Eps, 5, &status) == -1 && status == FM_ENDPOINT_NONE);
     Ep(&Eps[4], FM_FLOW_CAPTURE, FM_STATE_ACTIVE, FmGuidKsNodeLineConnector, 2, u"{0.0.1}.{l}", u"acpi#hana6793#1");
     CHECK(FmSelectFmEndpoint(Eps, 5, &status) == 4 && status == FM_ENDPOINT_FOUND);
+    Ep(&Eps[4], FM_FLOW_CAPTURE, FM_STATE_ACTIVE, FmGuidKsNodeLineConnector, 2, u"{0.0.1}.{l}", u"acpi#hana67ad#0");
+    CHECK(FmSelectFmEndpoint(Eps, 5, &status) == 4 && status == FM_ENDPOINT_FOUND);
     Eps[1].State = FM_STATE_ACTIVE;
     CHECK(FmSelectFmEndpoint(Eps, 5, &status) == 1);
     /* Two equal matches: the lowest ID, whatever the order. */

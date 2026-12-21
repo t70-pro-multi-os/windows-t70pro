@@ -195,11 +195,10 @@ extern const uint8_t FmGuidKsNodeHeadset[16];
 /* The FM capture endpoint (MtkAudio, Windows/MtkAudio/FM-AUDIO-PATH.md):
  * a capture endpoint whose PKEY_AudioEndpoint_JackSubType is
  * KSNODETYPE_FM_RX. Only if Windows creates none: the capture endpoint of
- * the MtkAudio adapter (ACPI\HANA6793) whose JackSubType is
+ * the MtkAudio adapter (ACPI\HANA67AD or legacy HANA6793) whose JackSubType is
  * KSNODETYPE_LINE_CONNECTOR; MtkAudio has no other line input. The name is
  * never used: it is localizable and the user can rename it.
  * FmEndpointFmMatch: 2 FM_RX, 1 the line-input fallback, 0 neither. */
-#define FM_AUDIO_ADAPTER_PREFIX "ACPI#HANA6793#"
 enum { FM_ENDPOINT_FOUND = 0, FM_ENDPOINT_INACTIVE, FM_ENDPOINT_NONE };
 int FmEndpointFmMatch(const FmEndpointInfo *ep);
 /* Index of the active FM capture endpoint or -1. *status is
@@ -208,7 +207,7 @@ int FmEndpointFmMatch(const FmEndpointInfo *ep);
 int FmSelectFmEndpoint(const FmEndpointInfo *eps, uint32_t count, int *status);
 
 enum { FM_ANTENNA_PRESENT = 0, FM_ANTENNA_ABSENT, FM_ANTENNA_UNKNOWN };
-/* Adapter instance ("ACPI#HANA6793#1") from IConnector::GetDeviceIdConnectedTo. */
+/* Adapter instance ("ACPI#HANA67AD#0") from IConnector::GetDeviceIdConnectedTo. */
 size_t FmAdapterFromConnectedId(FmChar *out, size_t cap, const FmChar *connectedId);
 int FmAdapterIsWired(const FmChar *adapter);
 int FmEndpointIsHeadphoneKind(const FmEndpointInfo *ep);

@@ -953,7 +953,9 @@ int FmEndpointFmMatch(const FmEndpointInfo *ep)
         return 0;
     if (FmGuidEq(ep->JackSubType, FmGuidKsNodeFmRx))
         return 2;
-    if (FmGuidEq(ep->JackSubType, FmGuidKsNodeLineConnector) && FmStartsNoCase(ep->Adapter, FM_AUDIO_ADAPTER_PREFIX))
+    if (FmGuidEq(ep->JackSubType, FmGuidKsNodeLineConnector) &&
+        (FmStartsNoCase(ep->Adapter, "ACPI#HANA67AD#") ||
+         FmStartsNoCase(ep->Adapter, "ACPI#HANA6793#")))
         return 1;
     return 0;
 }

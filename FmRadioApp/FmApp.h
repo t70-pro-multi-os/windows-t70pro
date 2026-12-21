@@ -39,7 +39,7 @@
 #define FM_APP_DIR L"FmRadio"
 #define FM_APP_EXE L"FmRadio.exe"
 #define FM_APP_UNINSTALL_KEY L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MtkFmRadio"
-#define FM_APP_VERSION L"1.0.0"
+#define FM_APP_VERSION L"1.0.1"
 
 /* Worker to UI messages. wParam is the session the worker belongs to. */
 #define WM_FM_RESULT (WM_APP + 1)    /* lParam: FmCommandResult *, HeapFree after use */

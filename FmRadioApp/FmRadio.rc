@@ -139,8 +139,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 1, 0, 0, 0
-PRODUCTVERSION 1, 0, 0, 0
+FILEVERSION 1, 0, 1, 0
+PRODUCTVERSION 1, 0, 1, 0
 FILEFLAGSMASK 0x3F
 FILEFLAGS 0x0
 FILEOS 0x40004
@@ -152,11 +152,11 @@ BEGIN
         BLOCK "041204B0"
         BEGIN
             VALUE "FileDescription", "FM 라디오"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.0.1.0"
             VALUE "InternalName", "FmRadio"
             VALUE "OriginalFilename", "FmRadio.exe"
             VALUE "ProductName", "FM 라디오"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "1.0.1.0"
         END
     END
     BLOCK "VarFileInfo"
