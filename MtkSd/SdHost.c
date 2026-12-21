@@ -113,46 +113,81 @@ UpdateBits(const MTK_SD_DMA_IO *Host, uint32_t Register, uint32_t Mask, uint32_t
     Host->Write32(Host->Context, Register, (Host->Read32(Host->Context, Register) & ~Mask) | Value);
 }
 
-/* One step of msdc_reset_hw: set a bit that clears itself and wait for it. */
-static bool
-SetAndWaitClear(const MTK_SD_HOST_IO *Io, uint32_t Register, uint32_t Bit)
+/*
+ * msdc_reset_hw (mtk-mmc.c): stop DMA, reset the controller, stop DMA
+ * again, clear the FIFO, then acknowledge pending interrupts.
+ * An unfinished step is polled again without rewriting its command bit.
+ */
+MTK_SD_RESET_RESULT
+MtkSdAdvanceReset(const MTK_SD_HOST_IO *Io, MTK_SD_RESET *Reset, uint64_t NowUs,
+                  uint32_t *FailedStep)
 {
+    static const struct {
+        uint32_t Register;
+        uint32_t Bit;
+    } Steps[] = {
+        { MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP },
+        { MSDC_CFG, MSDC_CFG_RESET },
+        { MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP },
+        { MSDC_FIFOCS, MSDC_FIFO_CLEAR },
+    };
     const MTK_SD_DMA_IO *Host = Io->Registers;
+    unsigned Index = Reset->Step == 0 ? 0 : Reset->Step - 1;
+    uint32_t Value;
 
-    UpdateBits(Host, Register, Bit, Bit);
-    Host->Fence(Host->Context);
-    return WaitRegister(Io, Register, Bit, 0, MTK_SD_RESET_READS, MTK_SD_RESET_READ_US);
+    *FailedStep = 0;
+    for (; Index < sizeof(Steps) / sizeof(Steps[0]); ++Index) {
+        const uint32_t Register = Steps[Index].Register;
+        const uint32_t Bit = Steps[Index].Bit;
+
+        Value = Host->Read32(Host->Context, Register);
+        if (Value == UINT32_MAX) {
+            break;
+        }
+        if (Reset->Step == 0) {
+            Host->Write32(Host->Context, Register, Value | Bit);
+            Host->Fence(Host->Context);
+            Reset->Step = Index + 1;
+            Reset->DeadlineUs = NowUs + MTK_SD_RESET_READS * MTK_SD_RESET_READ_US;
+            Value = Host->Read32(Host->Context, Register);
+            if (Value == UINT32_MAX) {
+                break;
+            }
+        }
+        if ((Value & Bit) != 0) {
+            if (NowUs >= Reset->DeadlineUs) {
+                break;
+            }
+            return MtkSdResetPending;
+        }
+        Reset->Step = 0;
+    }
+
+    Reset->Step = 0;
+    if (Index == sizeof(Steps) / sizeof(Steps[0])) {
+        Value = Host->Read32(Host->Context, MSDC_INT);
+        if (Value != UINT32_MAX) {
+            Host->Write32(Host->Context, MSDC_INT, Value);
+            return MtkSdResetComplete;
+        }
+    }
+    *FailedStep = Index + 3;
+    return MtkSdResetFailed;
 }
 
-/*
- * msdc_reset_hw (mtk-mmc.c:830-848): stop DMA, reset the core, stop DMA
- * again, clear the FIFO, then acknowledge the pending interrupts. *Step is
- * the number MtkSdResetHostStep reports for the step that failed.
- */
+/* The bus operation and dump path can drive the same reset synchronously. */
 static bool
 ResetHw(const MTK_SD_HOST_IO *Io, uint32_t *Step)
 {
-    const MTK_SD_DMA_IO *Host = Io->Registers;
+    MTK_SD_RESET Reset = {0};
+    MTK_SD_RESET_RESULT Result;
+    uint64_t NowUs = 0;
 
-    *Step = 3;
-    if (!SetAndWaitClear(Io, MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP)) {
-        return false;
+    while ((Result = MtkSdAdvanceReset(Io, &Reset, NowUs, Step)) == MtkSdResetPending) {
+        Io->DelayMicroseconds(Io->Context, MTK_SD_RESET_READ_US);
+        NowUs += MTK_SD_RESET_READ_US;
     }
-    *Step = 4;
-    if (!SetAndWaitClear(Io, MSDC_CFG, MSDC_CFG_RESET)) {
-        return false;
-    }
-    *Step = 5;
-    if (!SetAndWaitClear(Io, MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP)) {
-        return false;
-    }
-    *Step = 6;
-    if (!SetAndWaitClear(Io, MSDC_FIFOCS, MSDC_FIFO_CLEAR)) {
-        return false;
-    }
-    Host->Write32(Host->Context, MSDC_INT, Host->Read32(Host->Context, MSDC_INT));
-    *Step = 0;
-    return true;
+    return Result == MtkSdResetComplete;
 }
 
 bool
@@ -190,6 +225,9 @@ MtkSdResetHostStep(const MTK_SD_HOST_IO *Io, uint32_t *Step)
 
     /* MMC/SD mode, PIO until a DMA request, card clock off; then reset. */
     Value = Host->Read32(Host->Context, MSDC_CFG);
+    if (Value == UINT32_MAX) {
+        MTK_SD_FAIL(2);
+    }
     Host->Write32(Host->Context, MSDC_INTEN, 0);
     Host->Write32(Host->Context, MSDC_CFG, (Value | MSDC_CFG_MODE | MSDC_CFG_PIO) & ~MSDC_CFG_CARD_CLOCK);
     if (!ResetHw(Io, &Value)) {

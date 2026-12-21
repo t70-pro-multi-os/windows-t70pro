@@ -300,6 +300,34 @@ main(void)
           Host.Registers[CardConfig / 4] == Rate && Host.PadSetups == 3);
     CHECK((Host.Registers[Config / 4] & (ClockStable | CardClock | 4U)) == (ClockStable | CardClock));
     CHECK((Host.Registers[DmaControl / 4] & 2U) == 0 && (Host.Registers[Fifo / 4] >> 31) == 0);
+    {
+        MTK_SD_RESET Reset = {0};
+        uint32_t Step;
+
+        Host.DmaFault = true;
+        Host.Registers[Int / 4] = 0x9f00;
+        Writes = Host.Writes;
+        Delayed = Host.Delayed;
+        CHECK(MtkSdAdvanceReset(&Io, &Reset, 0, &Step) == MtkSdResetPending && Step == 0);
+        CHECK(MtkSdAdvanceReset(&Io, &Reset, 98000, &Step) == MtkSdResetPending);
+        CHECK(Host.Writes == Writes + 1 && Host.Delayed == Delayed);
+        CHECK(Host.Registers[Int / 4] == 0x9f00);
+
+        Host.DmaFault = false;
+        Host.Registers[DmaControl / 4] = 0;
+        CHECK(MtkSdAdvanceReset(&Io, &Reset, 99000, &Step) == MtkSdResetPending);
+        Host.Registers[Config / 4] &= ~4U;
+        CHECK(MtkSdAdvanceReset(&Io, &Reset, 100000, &Step) == MtkSdResetPending);
+        Host.Registers[Fifo / 4] = 0;
+        CHECK(MtkSdAdvanceReset(&Io, &Reset, 101000, &Step) == MtkSdResetComplete);
+        CHECK(Reset.Step == 0 && Step == 0 && Host.Writes == Writes + 5);
+        CHECK(Host.Registers[Int / 4] == 0 && Host.Delayed == Delayed);
+
+        Host.Registers[DmaControl / 4] = UINT32_MAX;
+        CHECK(MtkSdAdvanceReset(&Io, &Reset, 102000, &Step) == MtkSdResetFailed);
+        CHECK(Reset.Step == 0 && Step == 3 && Host.Writes == Writes + 5);
+        Host.Registers[DmaControl / 4] = 0;
+    }
     Host.Registers[IntEnable / 4] = 0;
     CHECK(!MtkSdResetHw(NULL));
     CHECK(MtkSdSetCardClock(&Io, 0, &Actual) && Actual == 0);

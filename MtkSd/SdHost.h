@@ -38,6 +38,21 @@ bool MtkSdResetHost(const MTK_SD_HOST_IO *Io);
  * the pending interrupts. Clock, bus width, timing and pad setup survive it.
  * False when a bit did not clear in time or MSDC1 does not answer. */
 bool MtkSdResetHw(const MTK_SD_HOST_IO *Io);
+typedef struct {
+    uint32_t Step;
+    uint64_t DeadlineUs;
+} MTK_SD_RESET;
+
+typedef enum {
+    MtkSdResetPending,
+    MtkSdResetComplete,
+    MtkSdResetFailed
+} MTK_SD_RESET_RESULT;
+
+/* Advance a zero-initialized reset without stalling. Call again with the
+ * same state after a pending result. *FailedStep is zero unless it failed. */
+MTK_SD_RESET_RESULT MtkSdAdvanceReset(const MTK_SD_HOST_IO *Io, MTK_SD_RESET *Reset,
+                                     uint64_t NowUs, uint32_t *FailedStep);
 /* As MtkSdResetHost; *Step names the failed step (0 on success). */
 bool MtkSdResetHostStep(const MTK_SD_HOST_IO *Io, uint32_t *Step);
 bool MtkSdSetCardClockWithSource(const MTK_SD_HOST_IO *Io, uint32_t SourceHz, uint32_t RequestedHz, uint32_t *ActualHz);

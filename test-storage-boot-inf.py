@@ -53,7 +53,7 @@ assert section(power, "Install.NT.Filters").get("addfilter") == "MtkUfsPower,,Uf
 assert section(power, "UfsPowerFilter").get("filterposition") == "Upper"
 
 assert has_id(sd, "HANA6792")
-assert section(sd, "Version").get("driverver") == "12/20/2026,0.2.15.9"
+assert section(sd, "Version").get("driverver") == "12/21/2026,0.2.15.10"
 sd_service = section(sd, "Service")
 assert sd_service.get("servicetype") == "1"
 assert sd_service.get("starttype") == "3"

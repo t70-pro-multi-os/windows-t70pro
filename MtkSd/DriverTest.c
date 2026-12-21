@@ -126,7 +126,7 @@ static BOOLEAN SaveDuringReset;
 static BOOLEAN MmioReadsLost;
 static ULONG RailDrains;
 static ULONG MethodFault, RailCalls, References, Allocations, Frees, AdapterPuts, Commands, Starts, Stops, Completions;
-static ULONG Writes[4], PadWrites, Waits, MmioWrites, Failure, ResetWaits;
+static ULONG Writes[4], PadWrites, Waits, MmioWrites, Failure;
 static ULONG Registers[MSDC1_REGISTER_BYTES / sizeof(ULONG)];
 static DECLSPEC_ALIGN(16) UCHAR Common[SD_COMMON_BYTES];
 static UCHAR ReadBuffer[1 + SD_MAX_DATA_BYTES + 1];
@@ -823,11 +823,8 @@ SdPortWriteRegisterUlong(PVOID Base, ULONG Offset, ULONG Data)
 void
 SdPortWait(ULONG Microseconds)
 {
-    /* dumpsdport's SdPortWait stalls the processor at any IRQL. Under the
-     * slot lock only a reset waits, 1 ms between reads of a bit that has not
-     * cleared (MtkSdResetHw). */
-    CHECK((Irql <= DISPATCH_LEVEL || Slot->CrashdumpMode) && (!Locked || Microseconds == 1000U));
-    ResetWaits += Locked;
+    /* The live slot must leave the spin lock before stalling the CPU. */
+    CHECK((Irql < DISPATCH_LEVEL || Slot->CrashdumpMode) && !Locked);
     Now += Microseconds * 10ULL;
 }
 
@@ -2327,14 +2324,17 @@ SgDrainOrdering(void)
     StopStuck = TRUE;
     Tick((ULONG)(SD_REQUEST_TIMEOUT_100NS / 10000ULL));
     CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaDraining && Timer);
-    /* msdc_data_xfer_done gives STOP 20 ms; then MSDC1 is reset, and the
-     * reset reads its own stuck STOP bit 99 times, 1 ms apart. */
+    /* At 20 ms start the controller reset. Each DPC leaves a stuck STOP
+     * pending until the reset deadline, with the SG mapping still owned. */
     Tick(19);
     CHECK(Completions == Before && !Slot->DrainTimedOut && Slot->Dma.Phase == MtkSdDmaDraining);
-    const ULONG ResetWaitsBefore = ResetWaits;
     Tick(1);
-    CHECK(Completions == Before && Slot->DrainTimedOut && Slot->Dma.Phase == MtkSdDmaDraining &&
-          Slot->ActiveRequest == &Request && Timer && ResetWaits == ResetWaitsBefore + 99);
+    CHECK(Completions == Before && Slot->Reset.Step != 0 && !Slot->DrainTimedOut && Timer);
+    Tick(98);
+    CHECK(Completions == Before && Slot->Reset.Step != 0 && !Slot->DrainTimedOut && Timer);
+    Tick(1);
+    CHECK(Completions == Before && Slot->Reset.Step == 0 && Slot->DrainTimedOut &&
+          Slot->Dma.Phase == MtkSdDmaDraining && Slot->ActiveRequest == &Request && Timer);
     for (ULONG Pass = 0; Pass < 5; ++Pass) {
         Tick(1);
     }
@@ -2343,7 +2343,9 @@ SgDrainOrdering(void)
     Tick(1);
     CheckCompletion(Before, STATUS_IO_TIMEOUT);
     CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && !Timer);
-    CHECK(Request.Command.BlockCount == 4);
+    CHECK(Request.Command.BlockCount == 4 && !Slot->HostReady);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && Slot->HostReady);
+    CHECK(Bus(SdSetClock, 400) == STATUS_SUCCESS);
 
     /* Suspend with the engine still running: the SG read is held until STOP
      * finishes, then fails as a power transition does. */
@@ -2668,6 +2670,8 @@ TimeoutAndRemoval(void)
     Tick(StopTimeoutMs - 1);
     CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaDraining);
     Tick(1);
+    CHECK(Completions == Before && Slot->Reset.Step != 0 && Timer);
+    Tick(99);
     CheckCompletion(Before, STATUS_IO_TIMEOUT);
     CHECK(ReadBuffer[1] == 0xCC && !Timer && Frees == 1);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_IO_TIMEOUT && Frees == 1);
