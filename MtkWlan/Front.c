@@ -203,10 +203,10 @@ static int32_t StopCore(FRONT *Front, bool RegistersAccessible)
     return CoreStatus(Status);
 }
 
-static void EndLease(FRONT *Front)
+static void EndLease(FRONT *Front, bool FirmwareReset)
 {
     if (Front->Leased) {
-        Front->Os->ReleaseLease(Front->Os->Context, Front->DmaQuiesced);
+        Front->Os->ReleaseLease(Front->Os->Context, Front->DmaQuiesced, FirmwareReset);
         Front->Leased = false;
         Front->CoreInitialized = false;
         Front->Revoked = false;
@@ -296,8 +296,14 @@ int32_t FrontD0Entry(FRONT *Front)
     Front->Diag.StartFailures++;
     Front->Diag.DState = 1;
     Front->Diag.DStatus = (uint32_t)Status;
+    /* wlanAdapterStart requests chip reset on driver-own and FWDL failure.
+     * CONN performs it before the next WLAN lease once all clients stop. */
+    const uint32_t Stage = Front->Diag.CoreStage;
+    const bool FirmwareReset = !Front->Revoked && Status != FRONT_STATUS_DEVICE_REMOVED &&
+        (Stage == MtkWlanStageDriverOwn || Stage == MtkWlanStageDmaInit ||
+         (Stage >= MtkWlanStageFirmwareDownload && Stage <= MtkWlanStageFirmwareReady));
     Front->StartCleanupStatus = StopCore(Front, !Front->Revoked);
-    EndLease(Front);
+    EndLease(Front, FirmwareReset);
     AttemptClose(Front, Status, Detail, false);
     return Status;
 }
@@ -306,7 +312,7 @@ int32_t FrontD0Exit(FRONT *Front, uint32_t TargetState)
 {
     AttemptClose(Front, FRONT_STATUS_REQUEST_ABORTED, TargetState, false);
     int32_t Status = StopCore(Front, !Front->Revoked);
-    EndLease(Front);
+    EndLease(Front, false);
     Front->Faulted = false;
     Front->Diag.DState = (uint8_t)TargetState;
     Front->Diag.DStatus = (uint32_t)Status;
@@ -337,7 +343,7 @@ int32_t FrontRelease(FRONT *Front)
 {
     AttemptClose(Front, FRONT_STATUS_REQUEST_ABORTED, 0, false);
     int32_t Status = StopCore(Front, !Front->Revoked);
-    EndLease(Front);
+    EndLease(Front, false);
     Front->Prepared = false;
     return Status;
 }

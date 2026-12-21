@@ -80,6 +80,8 @@ typedef struct {
     uint32_t IgnoredInit, IgnoredCommands;
     uint8_t LastInitSeq;
     bool NeverReady, BadInitEvent, BadInitSeq, DropInitEvent, InitStatusError;
+    bool SleepProtectStuck;
+    unsigned HifResetWrites;
     bool ReadyAfterPowerOff;
 
     /* RAM firmware */

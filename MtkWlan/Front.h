@@ -72,7 +72,7 @@ typedef struct {
     int32_t (*QueryInterface)(void *Context);
     int32_t (*CreateDma)(void *Context, uint32_t Bytes, MTK_WLAN_DMA_REGION *Region);
     int32_t (*Acquire)(void *Context, uint32_t *Adie);
-    void (*ReleaseLease)(void *Context, bool Quiesced);
+    void (*ReleaseLease)(void *Context, bool Quiesced, bool FirmwareReset);
     /* Image stays valid until FrontRelease. */
     int32_t (*LoadFirmware)(void *Context, uint32_t Adie, const uint8_t **Image, size_t *Bytes);
     /* Persisted locally administered address. Load: false when absent. */

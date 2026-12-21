@@ -118,8 +118,9 @@ typedef struct {
     ULONGLONG WlanToken;
     BOOLEAN WlanRevoking;
     BOOLEAN WlanUnsafe;
-    // A lease ended without its engine stopped (BtifRelease cleared Ready,
-    // WlanRelease set WlanUnsafe): CONN must stop before the next lease.
+    BOOLEAN WlanFirmwareReset;
+    // An unquiesced DMA engine or a failed firmware boot requires a CONN
+    // reset after the remaining leases drain.
     BOOLEAN ResetPending;
     ULONG Resets;
     // Start attempt in progress, whether its versioned marker is writable.
@@ -556,7 +557,7 @@ static VOID NTAPI BtifInterfaceDereference(PVOID Context)
 typedef enum {
     ConnLeaseRemoved = 1, ConnLeaseOwner, ConnLeaseNotReady, ConnLeaseAlreadyHeld,
     ConnLeaseExhausted, ConnLeaseBtClock, ConnLeaseWlanDmaUnsafe, ConnLeaseWlanWindow,
-    ConnLeaseWlanEmi, ConnLeaseWlanAdie, ConnLeaseWlanIrq
+    ConnLeaseWlanEmi, ConnLeaseWlanAdie, ConnLeaseWlanIrq, ConnLeaseWlanFirmwareReset
 } CONN_LEASE_REASON;
 
 /* Called with Driver->Lock held, only when BtifAvailable has failed. */
@@ -880,7 +881,8 @@ static NTSTATUS CheckWlanLease(WDFDEVICE Device, CONN_DRIVER *Driver, CONN_DEVIC
     if (Status != STATUS_SUCCESS) {
         return Status;
     }
-    return Context->WlanUnsafe ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+    return Context->WlanUnsafe || Context->WlanFirmwareReset ?
+        STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI WlanAcquire(PVOID InterfaceContext, const MTK_CONN_WLAN_CLIENT *Client,
@@ -909,6 +911,9 @@ static NTSTATUS NTAPI WlanAcquire(PVOID InterfaceContext, const MTK_CONN_WLAN_CL
         Reason = ConnLeaseAvailabilityReason(Device, Driver, Context);
     } else if (Context->WlanUnsafe) {
         Reason = ConnLeaseWlanDmaUnsafe;
+        Status = STATUS_DEVICE_NOT_READY;
+    } else if (Context->WlanFirmwareReset) {
+        Reason = ConnLeaseWlanFirmwareReset;
         Status = STATUS_DEVICE_NOT_READY;
     } else {
         MTK_CONN_BOOTSTRAP *Hardware = &Driver->Hardware;
@@ -1032,9 +1037,13 @@ static NTSTATUS NTAPI WlanSetInterrupt(PVOID InterfaceContext, ULONGLONG Token, 
     return Status;
 }
 
-static NTSTATUS NTAPI WlanRelease(PVOID InterfaceContext, ULONGLONG Token, BOOLEAN Quiesced)
+static NTSTATUS NTAPI WlanRelease(PVOID InterfaceContext, ULONGLONG Token, UCHAR Flags)
 {
-    if (!Token || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    const UCHAR DmaStopped = MTK_CONN_WLAN_RELEASE_DMA_STOPPED;
+    const UCHAR FirmwareReset = MTK_CONN_WLAN_RELEASE_FW_RESET;
+
+    if (!Token || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        (Flags != 0 && Flags != DmaStopped && Flags != (DmaStopped | FirmwareReset))) {
         return STATUS_INVALID_PARAMETER;
     }
     WDFDEVICE Device = InterfaceContext;
@@ -1046,7 +1055,12 @@ static NTSTATUS NTAPI WlanRelease(PVOID InterfaceContext, ULONGLONG Token, BOOLE
     if (Token == Context->WlanToken) {
         WlanDisconnect(Context);
         Context->WlanToken = 0;
-        if (!Quiesced) Context->WlanUnsafe = Context->ResetPending = TRUE;
+        if (!(Flags & DmaStopped)) {
+            Context->WlanUnsafe = Context->ResetPending = TRUE;
+        }
+        if (Flags & FirmwareReset) {
+            Context->WlanFirmwareReset = Context->ResetPending = TRUE;
+        }
         if (!Context->WlanRevoking) {
             Client = Context->WlanClient;
             RtlZeroMemory(&Context->WlanClient, sizeof(Context->WlanClient));
@@ -1806,7 +1820,7 @@ NTSTATUS ConnPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     Context->ScoIrqMask = NULL;
     Context->WlanInterrupt = NULL;
     Context->WlanPending = 0;
-    Context->WlanUnsafe = Context->ResetPending = FALSE;
+    Context->WlanUnsafe = Context->WlanFirmwareReset = Context->ResetPending = FALSE;
     RtlZeroMemory(&Context->WlanIrqResource, sizeof(Context->WlanIrqResource));
     WdfWaitLockRelease(Driver->Lock);
 
@@ -2101,7 +2115,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
             ConnSetWakeInterruptReady(Context, Context->Ready);
             if (Context->Ready) {
                 Context->BtifSession = 0;
-                Context->WlanUnsafe = Context->ResetPending = FALSE;
+                Context->WlanUnsafe = Context->WlanFirmwareReset = Context->ResetPending = FALSE;
             }
             if (!Context->Ready && Hardware->Emi) {
                 // Undo the partial start here; the D0Exit KMDF calls next

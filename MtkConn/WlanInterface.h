@@ -16,6 +16,12 @@ static const GUID GUID_MTK_CONN_WLAN_INTERFACE_V2 =
 #define MTK_CONN_WLAN_EMI_FIRST 0x2f0000U
 #define MTK_CONN_WLAN_EMI_END   0x400000U
 
+/* The original FALSE/TRUE release argument occupies the low bit. A
+ * firmware reset request is sent only with DMA_STOPPED, so an older
+ * provider still receives a true quiesce result. */
+#define MTK_CONN_WLAN_RELEASE_DMA_STOPPED 0x01U
+#define MTK_CONN_WLAN_RELEASE_FW_RESET    0x02U
+
 typedef NTSTATUS (NTAPI MTK_CONN_WLAN_REVOKE)(PVOID Context, BOOLEAN RegistersAccessible);
 typedef VOID (NTAPI MTK_CONN_WLAN_INTERRUPT)(PVOID Context, ULONG Status);
 
@@ -55,7 +61,8 @@ typedef struct {
  * its callback, and calls Revoke at PASSIVE_LEVEL with no supplier lock held.
  * Revoke gates new WLAN work and stops DMA before returning. Release exchanges
  * the same guarantee on an orderly stop. Report failure if DMA could still
- * be live and keep the client buffers pinned in that case.
+ * be live and keep the client buffers pinned in that case. A failed
+ * firmware start requests a CONN reset before the next WLAN lease.
  */
 typedef struct {
     INTERFACE Header;
@@ -64,7 +71,7 @@ typedef struct {
     NTSTATUS (NTAPI *EmiWrite)(PVOID Context, ULONGLONG Token, ULONG Offset,
                                 const VOID *Data, ULONG Bytes);
     NTSTATUS (NTAPI *SetInterrupt)(PVOID Context, ULONGLONG Token, BOOLEAN Enable);
-    NTSTATUS (NTAPI *Release)(PVOID Context, ULONGLONG Token, BOOLEAN Quiesced);
+    NTSTATUS (NTAPI *Release)(PVOID Context, ULONGLONG Token, UCHAR Flags);
 } MTK_CONN_WLAN_INTERFACE;
 
 #endif

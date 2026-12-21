@@ -398,6 +398,15 @@ static void ExerciseFwdlFailureDiag(const uint8_t *Image, size_t Bytes, uint32_t
            Diag->CapturedUs != 0);
     /* The snapshot retained the active DMA state across CoreStart's unwind. */
     assert(Diag->DmaRunning == 1U);
+
+    /* A new start must never pulse HIF reset if AXI sleep protection
+     * cannot become ready, including during failed-start cleanup. */
+    const unsigned HifResets = Model->HifResetWrites;
+    assert(HifResets != 0);
+    Model->SleepProtectStuck = true;
+    assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanDeviceError);
+    assert(Stage == MtkWlanStageDmaInit && Model->HifResetWrites == HifResets);
+    assert(MtkWlanCoreDmaQuiesced(Core));
     free(Emi);
     free(Dma);
     free(Core);

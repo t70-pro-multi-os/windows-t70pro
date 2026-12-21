@@ -1737,23 +1737,31 @@ static VOID TestWlanInterrupt(VOID)
            !WlanConnected && !WlanRefs && !DriverState.Hardware.Emi);
     ReleaseInRevoke = FALSE;
 
-    // A client with an unresolved DMA stop cannot open another lease while
-    // CONN runs: BT holds it here. Once no lease is left, the next Acquire
-    // stops CONN (which stops WFDMA) and starts it again.
+    /* An unresolved DMA stop or failed firmware boot requires cycling CONN.
+     * A live BT lease delays that reset until it releases the island. */
+    const UCHAR ReleaseFlags[] = {
+        0, MTK_CONN_WLAN_RELEASE_DMA_STOPPED | MTK_CONN_WLAN_RELEASE_FW_RESET
+    };
+    const ULONG Reasons[] = { ConnLeaseWlanDmaUnsafe, ConnLeaseWlanFirmwareReset };
     assert(Enter() == STATUS_SUCCESS);
-    ULONGLONG Bt;
-    assert(BtifInterface.Acquire(BtifInterface.Header.Context, &Bt) == STATUS_SUCCESS);
-    Token = TestAcquireWlan();
-    assert(WlanInterface.Release(Context, Token, FALSE) == STATUS_SUCCESS);
-    unsigned DmaStops = Stops, DmaStarts = Starts;
-    Lease.Size = sizeof(Lease);
-    assert(WlanInterface.Acquire(Context, &TestClient, &Rejected, &Lease) == STATUS_DEVICE_NOT_READY &&
-           !Rejected && !WlanRefs && Stops == DmaStops);
-    assert(Keys[0].LeaseRecord[3] == ConnLeaseWlanDmaUnsafe && DeviceState[0].ResetPending);
-    assert(BtifInterface.Release(BtifInterface.Header.Context, Bt, TRUE) == STATUS_SUCCESS);
-    Token = TestAcquireWlan();
-    assert(Stops == DmaStops + 1 && Starts == DmaStarts + 1 && !DeviceState[0].WlanUnsafe &&
-           !DeviceState[0].ResetPending);
+    for (size_t Case = 0; Case < sizeof(ReleaseFlags) / sizeof(ReleaseFlags[0]); ++Case) {
+        ULONGLONG Bt;
+        assert(BtifInterface.Acquire(BtifInterface.Header.Context, &Bt) == STATUS_SUCCESS);
+        Token = TestAcquireWlan();
+        assert(WlanInterface.Release(Context, Token, ReleaseFlags[Case]) == STATUS_SUCCESS);
+        unsigned DmaStops = Stops, DmaStarts = Starts;
+        Lease.Size = sizeof(Lease);
+        assert(WlanInterface.Acquire(Context, &TestClient, &Rejected, &Lease) == STATUS_DEVICE_NOT_READY &&
+               !Rejected && !WlanRefs && Stops == DmaStops);
+        assert(Keys[0].LeaseRecord[3] == Reasons[Case] && DeviceState[0].ResetPending);
+        assert(BtifInterface.Release(BtifInterface.Header.Context, Bt, TRUE) == STATUS_SUCCESS);
+        Token = TestAcquireWlan();
+        assert(Stops == DmaStops + 1 && Starts == DmaStarts + 1 && !DeviceState[0].WlanUnsafe &&
+               !DeviceState[0].WlanFirmwareReset && !DeviceState[0].ResetPending);
+        if (Case == 0) {
+            assert(WlanInterface.Release(Context, Token, MTK_CONN_WLAN_RELEASE_DMA_STOPPED) == STATUS_SUCCESS);
+        }
+    }
     assert(WlanInterface.SetInterrupt(Context, Token, TRUE) == STATUS_SUCCESS &&
            WlanIsr(1, TEST_WLAN_ARMED) && !*WLAN_MASK);
     Targets[ConnSoc].Callbacks.EvtIoTargetRemoveComplete(&Targets[ConnSoc]);

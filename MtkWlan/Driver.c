@@ -630,7 +630,7 @@ static int32_t OsAcquire(void *Context, uint32_t *Adie)
     return STATUS_SUCCESS;
 }
 
-static void OsReleaseLease(void *Context, bool Quiesced)
+static void OsReleaseLease(void *Context, bool Quiesced, bool FirmwareReset)
 {
     WLAN_DEVICE *Wlan = Context;
     ULONGLONG Token = Wlan->Token;
@@ -641,11 +641,18 @@ static void OsReleaseLease(void *Context, bool Quiesced)
     Wlan->Platform.EmiBytes = 0;
 #endif
     if (Token && Wlan->ConnHeld) {
-        NTSTATUS Status = Wlan->Conn.Release(Wlan->Conn.Header.Context, Token, Quiesced ? TRUE : FALSE);
+        UCHAR Flags = 0;
+        if (Quiesced) {
+            Flags = MTK_CONN_WLAN_RELEASE_DMA_STOPPED;
+            if (FirmwareReset) {
+                Flags |= MTK_CONN_WLAN_RELEASE_FW_RESET;
+            }
+        }
+        NTSTATUS Status = Wlan->Conn.Release(Wlan->Conn.Header.Context, Token, Flags);
         Wlan->LeaseReleaseStatus = Status;
         DbgPrintEx(DPFLTR_IHVNETWORK_ID, Status == STATUS_SUCCESS ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
-                   "MtkWlan: WCN0 lease release quiesced %u status 0x%08lx\n",
-                   (unsigned)Quiesced, (ULONG)Status);
+                   "MtkWlan: WCN0 lease release flags 0x%x status 0x%08lx\n",
+                   (unsigned)Flags, (ULONG)Status);
     }
 }
 

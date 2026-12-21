@@ -223,19 +223,29 @@ static bool WaitDmaIdle(MTK_WLAN_CORE *Core, bool Stall)
 static bool HifReset(MTK_WLAN_CORE *Core)
 {
     /* halEnableSlpProt, halDefaultHifRst, halDisableSlpProt. */
-    bool Ready = false;
-    WlanWrite(Core, WLAN_REG_SLP_PROT, WlanRead(Core, WLAN_REG_SLP_PROT) | SLP_PROT_ENABLE);
+    uint32_t Protect = WlanRead(Core, WLAN_REG_SLP_PROT);
+    if (Protect == UINT32_MAX)
+        return false;
+    WlanWrite(Core, WLAN_REG_SLP_PROT, Protect | SLP_PROT_ENABLE);
     for (uint32_t Round = 0; Round < SLP_PROT_ROUNDS; ++Round) {
-        if (WlanRead(Core, WLAN_REG_SLP_PROT) & SLP_PROT_READY) {
-            Ready = true;
-            break;
+        Protect = WlanRead(Core, WLAN_REG_SLP_PROT);
+        if (Protect == UINT32_MAX)
+            return false;
+        if (Protect & SLP_PROT_READY) {
+            WlanWrite(Core, WLAN_REG_HIF_RST, 0x20);
+            WlanWrite(Core, WLAN_REG_HIF_RST, 0x30);
+            Protect = WlanRead(Core, WLAN_REG_SLP_PROT);
+            if (Protect == UINT32_MAX)
+                return false;
+            WlanWrite(Core, WLAN_REG_SLP_PROT, Protect & ~SLP_PROT_ENABLE);
+            return true;
         }
         WlanStall(Core, 1);
     }
-    WlanWrite(Core, WLAN_REG_HIF_RST, 0x20);
-    WlanWrite(Core, WLAN_REG_HIF_RST, 0x30);
-    WlanWrite(Core, WLAN_REG_SLP_PROT, WlanRead(Core, WLAN_REG_SLP_PROT) & ~SLP_PROT_ENABLE);
-    return Ready;
+    /* halEnableSlpProt requests a chip reset on timeout. The lease release
+     * carries that recovery request. Do not pulse HIF reset without READY. */
+    WlanWrite(Core, WLAN_REG_SLP_PROT, Protect & ~SLP_PROT_ENABLE);
+    return false;
 }
 
 /* asicPdmaConfig(FALSE, ResetHif). Stall false: no waiting (revoke path

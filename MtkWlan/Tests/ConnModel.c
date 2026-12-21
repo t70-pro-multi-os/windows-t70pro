@@ -153,8 +153,10 @@ static uint32_t Read32(void *Context, uint32_t Offset)
         return IntStatus(Model);
     if (Offset == 0x41f0)
         return Model->SoftwareStatus;
-    if (Offset == 0x4154)
-        return Reg(Model, Offset) & 1 ? Reg(Model, Offset) | (1U << 16) : Reg(Model, Offset);
+    if (Offset == 0x4154) {
+        const uint32_t Protect = Reg(Model, Offset) & ~(1U << 16);
+        return (Protect & 1U) && !Model->SleepProtectStuck ? Protect | (1U << 16) : Protect;
+    }
     return Reg(Model, Offset);
 }
 
@@ -186,6 +188,10 @@ static void Write32(void *Context, uint32_t Offset, uint32_t Value)
         return;
     }
     Model->Regs[Offset / 4] = Value;
+    if (Offset == 0x4100) {
+        assert(!Model->SleepProtectStuck && (Reg(Model, 0x4154) & 1U));
+        ++Model->HifResetWrites;
+    }
     if (Offset == 0x420c) {
         for (unsigned Ring = 0; Ring < 16; ++Ring) {
             Model->TxDidx[Ring] = 0;
