@@ -29,10 +29,13 @@ static int DpmaifWrite32(void *Context, uint8_t Region, uint32_t Offset, uint32_
     return 1;
 }
 
+/* Linux dpmaif v1 polls each BAT/PIT handshake up to 1,600,000 reads.
+ * DpmaifHwCore already applies that limit per operation; do not add a much
+ * shorter aggregate 100,000-read cancellation across the whole start plan. */
 static int PollStep(void *Context)
 {
-    MDM_DATA *D = Context;
-    return ++D->Polls < 100000U;
+    (void)Context;
+    return 1;
 }
 
 static BOOLEAN Doorbell(MDM_DATA *D, uint32_t Offset, uint32_t Count, uint32_t Select)

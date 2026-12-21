@@ -42,7 +42,7 @@ typedef struct {
     volatile LONG Online, PendingUl, PendingDl, Failed;
     BOOLEAN Armed;
     KSPIN_LOCK Lock;
-    uint32_t Polls, PitRead, TxWrite, TxRead, BatWrite[2], BatRead[2], Credit[3];
+    uint32_t PitRead, TxWrite, TxRead, BatWrite[2], BatRead[2], Credit[3];
     uint32_t AssembleBytes;
     uint8_t Assemble[MDM_IP_MTU];
     BOOLEAN HaveMessage, DropPacket;

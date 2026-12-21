@@ -126,7 +126,6 @@ int MdmDataStart(MDM_DATA *D)
     if (Diag->Result != MtkDpmaifRingSuccess)
         return -1;
     KeMemoryBarrier();
-    D->Polls = 0;
     D->Armed = TRUE;
     InterlockedExchange(&D->Online, 1);
     if (ApplyTrace(D, Plan, Count, Diag) != MtkDpmaifHwExecSuccess) {
@@ -150,7 +149,6 @@ NTSTATUS MdmDataStop(MDM_DATA *D)
     }
     MTK_DPMAIF_HW_OP Plan[MTK_DPMAIF_HW_MAX_PLAN_OPS];
     size_t Count;
-    D->Polls = 0;
     Diag->Step = MdmDataDiagBuildPlan;
     Diag->Result = (uint32_t)MtkDpmaifV1BuildStopPlan(Plan, RTL_NUMBER_OF(Plan), &Count);
     if (Diag->Result != MtkDpmaifRingSuccess ||

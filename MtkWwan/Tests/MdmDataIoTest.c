@@ -2,8 +2,15 @@
 /* Execute the production callbacks through the real executor against RAM. */
 #include "../MdmData.h"
 
-static unsigned Reads, Writes;
-static ULONG FakeRead(volatile ULONG *Register) { ++Reads; return *Register; }
+static unsigned Reads, Writes, PollReads, PollClearAt;
+static volatile ULONG *PollClearRegister;
+static ULONG FakeRead(volatile ULONG *Register)
+{
+    ++Reads;
+    if (Register == PollClearRegister && PollClearAt && ++PollReads == PollClearAt)
+        *Register &= ~0x80000000U;
+    return *Register;
+}
 static void FakeWrite(volatile ULONG *Register, ULONG Value) { ++Writes; *Register = Value; }
 #undef READ_REGISTER_ULONG
 #undef WRITE_REGISTER_ULONG
@@ -80,6 +87,17 @@ int TestMain(void)
           == MtkDpmaifHwExecSuccess);
     CHECK(Reads == 2 && Writes == 2 && Pd[PD_DRB_ADD / 4] == 0x32);
     CHECK(Diag.Index == 3 && Diag.LastValueValid && Diag.LastValue == 0x32);
+    /* Production PollStep must not cancel a stock per-operation 1.6M poll
+       at the old aggregate 100K boundary. The fake BAT bit clears at 100001. */
+    const MTK_DPMAIF_HW_OP LongPoll = {
+        .Region=MtkDpmaifHwRegionPdUl, .Kind=MtkDpmaifHwPollClear,
+        .Offset=PD_DRB_ADD, .Mask=0x80000000U, .Value=0, .PollLimit=150000U,
+    };
+    Pd[PD_DRB_ADD / 4] = 0x80000000U;
+    PollClearRegister = &Pd[PD_DRB_ADD / 4]; PollClearAt = 100001U; PollReads = 0;
+    CHECK(MtkDpmaifApplyQueueInitPlanDiag(&LongPoll,1,&Io,&Diag)==MtkDpmaifHwExecSuccess);
+    CHECK(PollReads==100001U && Diag.Index==1U && Diag.LastValueValid && Diag.LastValue==0U);
+    PollClearRegister = NULL; PollClearAt = PollReads = 0;
     CHECK(!DpmaifRead32(D, MtkDpmaifHwRegionAoUl, 0, &Value));
     CHECK(!DpmaifRead32(D, MtkDpmaifHwRegionPdUl, 1, &Value));
     CHECK(!DpmaifWrite32(D, MtkDpmaifHwRegionPdUl, PAGE_SIZE, 1));
