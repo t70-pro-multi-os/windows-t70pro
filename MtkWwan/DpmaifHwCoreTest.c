@@ -454,7 +454,7 @@ typedef struct {
   struct { uint8_t Region; uint32_t Offset, Value; } Log[512];
   unsigned LogCount, Reads, PollSteps;
   int Hardware;        /* emulate ready/idle bits instead of plain storage */
-  int NeverIdle, FailRead;
+  int NeverIdle, FailRead, StuckBatInit;
 } V1_HW;
 
 static int V1Read32(void *Context, uint8_t Region, uint32_t Offset,
@@ -467,7 +467,9 @@ static int V1Read32(void *Context, uint8_t Region, uint32_t Offset,
   *Value=M->Registers[Region][Offset/4U];
   if (M->Hardware && Region==MtkDpmaifHwRegionPdUl) {
     /* Busy bits clear on the read after a write; idle bits report idle. */
-    if (Offset==0x100U || Offset==0x104U || Offset==0x120U)
+    if (Offset==0x100U && M->StuckBatInit) {
+      /* Model a BAT init handshake that never clears its busy bit. */
+    } else if (Offset==0x100U || Offset==0x104U || Offset==0x120U)
       M->Registers[Region][Offset/4U]&=~(1U<<31);
     if (Offset==0x088U && !M->NeverIdle) *Value=(*Value&~(0x3fU<<26))|(1U<<26);
     if (Offset==0x1b4U && !M->NeverIdle) *Value|=1U<<25;
@@ -611,6 +613,7 @@ static void TestV1StartupPlan(void)
   size_t StageCount[4]={0U,0U,0U,0U}, Count=0U, Offset=0U;
   V1_HW M;
   MTK_DPMAIF_HW_IO Io;
+  MTK_DPMAIF_HW_EXEC_DIAG ExecDiag;
   const uint32_t *Ao, *Pd;
   unsigned Position=0U;
 
@@ -661,11 +664,10 @@ static void TestV1StartupPlan(void)
     CHECK(Pd[(0x024U+Q*0x10U)/4U]==(0x08000000U|4096U));
   }
   CHECK(Pd[0x010U/4U]==0x00000f0fU);
-  /* Source order: request BAT base, then PIT init, frag init, BAT adds
-   * (frag first), frag enable, request enable, then the DRBs. */
+  /* Stock order: PIT init, request BAT init, then fragment BAT init/adds. */
+  CHECK(V1Logged(&M,MtkDpmaifHwRegionPdUl,0x120U,0x80000001U,&Position));
   CHECK(V1Logged(&M,MtkDpmaifHwRegionPdUl,0x108U,(uint32_t)C.RequestBatAddress,&Position));
   CHECK(V1Logged(&M,MtkDpmaifHwRegionPdUl,0x100U,0x80000001U,&Position));
-  CHECK(V1Logged(&M,MtkDpmaifHwRegionPdUl,0x120U,0x80000001U,&Position));
   CHECK(V1Logged(&M,MtkDpmaifHwRegionPdUl,0x108U,(uint32_t)C.FragmentBatAddress,&Position));
   CHECK(V1Logged(&M,MtkDpmaifHwRegionPdUl,0x100U,0x80010001U,&Position));
   CHECK(V1Logged(&M,MtkDpmaifHwRegionPdUl,0x104U,0x800103ffU,&Position));
@@ -674,6 +676,20 @@ static void TestV1StartupPlan(void)
   CHECK(V1Logged(&M,MtkDpmaifHwRegionPdUl,0x100U,0x80000000U,&Position));
   CHECK(V1Logged(&M,MtkDpmaifHwRegionPdUl,0x020U,(uint32_t)C.TxDrbAddress[0],&Position));
   CHECK(M.PollSteps==7U); /* one busy read after each of the 7 INIT/ADD writes */
+
+  /* The stock boundary is after PIT init and at the request BAT completion
+     poll. A stuck BAT busy bit must stop before fragment BAT is programmed. */
+  memset(&M,0,sizeof(M));
+  M.Hardware=1; M.StuckBatInit=1;
+  Io=V1Io(&M);
+  Ops[32].PollLimit=4U; /* bound this failure-path test without 1.6M loops */
+  CHECK(MtkDpmaifApplyQueueInitPlanDiag(Ops,Count,&Io,&ExecDiag)==
+        MtkDpmaifHwExecTimeout);
+  CHECK(ExecDiag.Index==33U && ExecDiag.LastValueValid &&
+        ExecDiag.LastValue==0x80000001U);
+  CHECK(M.Registers[MtkDpmaifHwRegionPdUl][0x120U/4U]==1U);
+  CHECK(M.Registers[MtkDpmaifHwRegionPdUl][0x100U/4U]==0x80000001U);
+  CHECK(!V1Logged(&M,MtkDpmaifHwRegionPdUl,0x100U,0x80010001U,NULL));
 
   /* Atomic failures: outputs untouched. */
   memset(Ops,0x5a,sizeof(Ops));

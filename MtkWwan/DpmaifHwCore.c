@@ -852,39 +852,41 @@ MtkDpmaifV1BuildRxInitPlan (
   if (Operations == NULL || OperationCount == NULL || !ValidV1Config(Config)) {
     return MtkDpmaifRingInvalid;
   }
-  /* 1. BAT buffer parameters. */
+  /* Match dpmaif_rxq_hw_init: common RX settings, then PIT init. */
   PUSH_UPDATE(R_AO, V1_AO_DL_PKTINFO_CON0, 0x0000ff00U,
       ((V1_HW_BAT_REMAIN / 16U) << 8) & 0x0000ff00U);
-  PUSH_UPDATE(R_AO, V1_AO_DL_PKTINFO_CON2, 0x0001ff00U,
-      ((MTK_DPMAIF_V1_PKT_BUFFER_BYTES / 128U) << 8) & 0x0001ff00U);
-  PUSH_UPDATE(R_AO, V1_AO_DL_PKTINFO_CON2, 0x000000ffU, 0U);
   PUSH_UPDATE(R_AO, V1_AO_DL_PKTINFO_CON0, 0xffff0000U, 1U << 16);
   /* DPMAIF_HW_PKT_ALIGN 64: enable bit 23, mode 0 in bit 22. */
   PUSH_UPDATE(R_AO, V1_AO_DL_RDY_CHK_THRES, 0x00c00000U, 0x00800000U);
   PUSH_WRITE(R_AO, V1_AO_DL_PKTINFO_CON1, V1_HW_MTU);
-  /* 2. PIT/BAT thresholds, addresses, sizes and enables. */
+  /* ccci_drv1_dl_set_pit_chknum, then ccci_drv_dl_pit_init_done. */
   PUSH_UPDATE(R_AO, V1_AO_DL_PKTINFO_CON2, 0xff000000U, V1_HW_CHK_PIT << 24);
+  PUSH_WRITE(R_PD, V1_PD_DL_PIT_INIT_CON0, (uint32_t)Config->PitAddress);
+  PUSH_UPDATE(R_PD, V1_PD_DL_PIT_INIT_CON1, V1_ADDRH_MASK,
+      (uint32_t)((Config->PitAddress >> 8) & V1_ADDRH_MASK));
+  PUSH_UPDATE(R_PD, V1_PD_DL_PIT_INIT_CON1, V1_SIZE_MASK,
+      Config->PitEntries & V1_SIZE_MASK);
+  PUSH_UPDATE(R_PD, V1_PD_DL_PIT_INIT_CON3, 1U, 1U);
+  PUSH_POLL_CLEAR(R_PD, V1_PD_DL_PIT_INIT, V1_NOT_READY);
+  PUSH_WRITE(R_PD, V1_PD_DL_PIT_INIT, V1_INIT_ALLSET);
+  PUSH_POLL_CLEAR(R_PD, V1_PD_DL_PIT_INIT, V1_NOT_READY);
+
+  /* Match dpmaif_bat_hw_init: request BAT follows PIT initialization. */
+  PUSH_UPDATE(R_AO, V1_AO_DL_PKTINFO_CON2, 0x0001ff00U,
+      ((MTK_DPMAIF_V1_PKT_BUFFER_BYTES / 128U) << 8) & 0x0001ff00U);
+  PUSH_UPDATE(R_AO, V1_AO_DL_PKTINFO_CON2, 0x000000ffU, 0U);
   PUSH_UPDATE(R_AO, V1_AO_DL_RDY_CHK_THRES, 0x003f0000U, V1_HW_CHK_BAT << 16);
   PUSH_WRITE(R_PD, V1_PD_DL_BAT_INIT_CON0, (uint32_t)Config->RequestBatAddress);
   PUSH_UPDATE(R_PD, V1_PD_DL_BAT_INIT_CON1, V1_ADDRH_MASK,
       (uint32_t)((Config->RequestBatAddress >> 8) & V1_ADDRH_MASK));
-  PUSH_WRITE(R_PD, V1_PD_DL_PIT_INIT_CON0, (uint32_t)Config->PitAddress);
-  PUSH_UPDATE(R_PD, V1_PD_DL_PIT_INIT_CON1, V1_ADDRH_MASK,
-      (uint32_t)((Config->PitAddress >> 8) & V1_ADDRH_MASK));
   PUSH_UPDATE(R_PD, V1_PD_DL_BAT_INIT_CON1, V1_SIZE_MASK,
       Config->RequestBatEntries & V1_SIZE_MASK);
-  PUSH_UPDATE(R_PD, V1_PD_DL_PIT_INIT_CON1, V1_SIZE_MASK,
-      Config->PitEntries & V1_SIZE_MASK);
-  PUSH_UPDATE(R_PD, V1_PD_DL_PIT_INIT_CON3, 1U, 1U);
   PUSH_UPDATE(R_PD, V1_PD_DL_BAT_INIT_CON1, V1_BAT_EN, 0U);
-  /* 3. drv1_dpmaif_dl_bat_init_done(false), drv1_dpmaif_dl_pit_init_done. */
   PUSH_POLL_CLEAR(R_PD, V1_PD_DL_BAT_INIT, V1_NOT_READY);
   PUSH_WRITE(R_PD, V1_PD_DL_BAT_INIT, V1_INIT_ALLSET);
   PUSH_POLL_CLEAR(R_PD, V1_PD_DL_BAT_INIT, V1_NOT_READY);
-  PUSH_POLL_CLEAR(R_PD, V1_PD_DL_PIT_INIT, V1_NOT_READY);
-  PUSH_WRITE(R_PD, V1_PD_DL_PIT_INIT, V1_INIT_ALLSET);
-  PUSH_POLL_CLEAR(R_PD, V1_PD_DL_PIT_INIT, V1_NOT_READY);
-  /* 4. HW_FRG_FEATURE_ENABLE: fragment BAT. */
+
+  /* HW_FRG_FEATURE_ENABLE: fragment BAT. */
   PUSH_UPDATE(R_AO, V1_AO_DL_RDY_CHK_FRG_THRES, 1U << 28, 1U << 28);
   PUSH_UPDATE(R_AO, V1_AO_DL_RDY_CHK_FRG_THRES, 0x0000ff00U,
       ((MTK_DPMAIF_V1_FRG_BUFFER_BYTES / 128U) << 8) & 0x0000ff00U);
