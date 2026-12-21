@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "ConnModel.h"
 #include "ModelFirmware.h"
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +260,14 @@ static MTK_WLAN_STATUS SetInterrupt(void *Context, bool Enable)
     return MtkWlanOk;
 }
 
+static void FwdlFailureDiag(void *Context, const MTK_WLAN_FWDL_DIAG *Diag)
+{
+    CONN_MODEL *Model = Context;
+    assert(Diag != NULL);
+    Model->FwdlFailureDiag = *Diag;
+    ++Model->FwdlFailureDiagCalls;
+}
+
 void ModelPlatform(CONN_MODEL *Model, MTK_WLAN_PLATFORM *Platform)
 {
     memset(Platform, 0, sizeof(*Platform));
@@ -270,6 +279,7 @@ void ModelPlatform(CONN_MODEL *Model, MTK_WLAN_PLATFORM *Platform)
     Platform->NowUs = NowUs;
     Platform->EmiWrite = EmiWrite;
     Platform->SetInterrupt = SetInterrupt;
+    Platform->FwdlFailureDiag = FwdlFailureDiag;
     Platform->EmiOffset = Model->EmiOffset;
     Platform->EmiBytes = Model->EmiBytes;
 }

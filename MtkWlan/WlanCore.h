@@ -37,6 +37,48 @@ typedef enum {
     MtkWlanRemoved
 } MTK_WLAN_STATUS;
 
+#define MTK_WLAN_FWDL_DIAG_MAGIC 0x4c445746UL /* "FWDL" */
+#define MTK_WLAN_FWDL_DIAG_VERSION 1U
+
+/* Read-only snapshot captured before FWDL failure cleanup stops WFDMA. */
+typedef struct {
+    uint32_t Magic;
+    uint16_t Version;
+    uint16_t Bytes;
+    uint32_t Valid;
+    uint32_t Stage;
+    uint32_t Status;
+    uint32_t Detail;
+    uint32_t GloCfg;
+    uint32_t IntSta;
+    uint32_t IntMsk;
+    uint32_t TxBase;
+    uint32_t TxCount;
+    uint32_t TxCidx;
+    uint32_t TxDidx;
+    uint32_t TxCpu;
+    uint32_t TxRetire;
+    uint32_t TxDescValid;
+    uint32_t TxDescIndex;
+    uint32_t TxDescControl;
+    uint32_t RxBase;
+    uint32_t RxCount;
+    uint32_t RxCidx;
+    uint32_t RxDidx;
+    uint32_t RxCpu;
+    uint32_t RxNext;
+    uint32_t RxDescValid;
+    uint32_t RxDescIndex;
+    uint32_t RxDescControl;
+    uint32_t DmaRunning;
+    uint32_t DriverOwn;
+    uint32_t InterruptOn;
+    uint32_t Attempt;
+    uint64_t CapturedUs;
+} MTK_WLAN_FWDL_DIAG;
+
+typedef void (*MTK_WLAN_FWDL_FAILURE_DIAG)(void *Context, const MTK_WLAN_FWDL_DIAG *Diag);
+
 /* ---- Lower edge ---------------------------------------------------------- */
 
 typedef struct {
@@ -54,6 +96,9 @@ typedef struct {
     MTK_WLAN_STATUS (*EmiWrite)(void *Context, uint32_t Offset, const void *Data, uint32_t Bytes);
     /* Ask the CONN owner to deliver (or stop delivering) WFDMA interrupts. */
     MTK_WLAN_STATUS (*SetInterrupt)(void *Context, bool Enable);
+    /* Optional failure-only snapshot, called before Start cleanup stops DMA.
+     * Callback must only copy the record; it must not wait or touch hardware. */
+    MTK_WLAN_FWDL_FAILURE_DIAG FwdlFailureDiag;
     /* The lease's EMI window [EmiOffset, EmiOffset + EmiBytes) (consys EMI
      * offsets as in the firmware's region addresses). Start checks every
      * EMI-routed region against it before the first EmiWrite; an empty

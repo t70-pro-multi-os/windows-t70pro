@@ -47,6 +47,8 @@ typedef struct {
     bool InterruptEnabled;
     uint32_t SetInterruptCalls;
     uint32_t IsrClaims;             /* GSIV 441 entries the CONN owner claimed */
+    uint32_t FwdlFailureDiagCalls;
+    MTK_WLAN_FWDL_DIAG FwdlFailureDiag;
     bool DisabledArmed;             /* SetInterrupt(false) with WPDMA_INT_MSK set */
     bool RevokeSetInterrupt;        /* SetInterrupt and EmiWrite fail */
     uint64_t NowUs;

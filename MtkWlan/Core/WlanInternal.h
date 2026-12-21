@@ -97,6 +97,7 @@ struct MTK_WLAN_CORE {
     MTK_WLAN_PLATFORM Platform;
     MTK_WLAN_EVENTS Events;
     MTK_WLAN_DMA_REGION Dma;
+    MTK_WLAN_FWDL_DIAG FwdlDiag;
     WLAN_RING Rings[WlanRingCount];
     uint32_t TokenOffset;
 

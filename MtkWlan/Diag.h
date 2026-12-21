@@ -2,6 +2,8 @@
 #ifndef MTK_WLAN_DIAG_H
 #define MTK_WLAN_DIAG_H
 
+#include "WlanCore.h"
+
 /*
  * REG_BINARY MtkWlanDiag under the device's "Device Parameters" key
  * (HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67B0\<instance>\Device Parameters).
@@ -134,9 +136,20 @@ MTK_WLAN_DIAG_ASSERT(offsetof(MTK_WLAN_DIAG, KeysSet) == 0x9c);
 MTK_WLAN_DIAG_ASSERT(offsetof(MTK_WLAN_DIAG, Commands) == 0xa4);
 MTK_WLAN_DIAG_ASSERT(offsetof(MTK_WLAN_DIAG, WrittenUs) == 0xa8);
 MTK_WLAN_DIAG_ASSERT(sizeof(MTK_WLAN_DIAG) == 0xb0);
+MTK_WLAN_DIAG_ASSERT(offsetof(MTK_WLAN_FWDL_DIAG, CapturedUs) == 0x80);
+MTK_WLAN_DIAG_ASSERT(sizeof(MTK_WLAN_FWDL_DIAG) == 0x88);
+
+/*
+ * REG_BINARY MtkWlanFwdlDiag is written only for a failed firmware download.
+ * Version 1 is 0x88 bytes; CapturedUs is KeQueryInterruptTime in microseconds.
+ * TxDescControl is the oldest outstanding FWDL TX descriptor's word 1. The
+ * RX event descriptor's word 1 is sampled once while it remains DMA-owned.
+ */
 
 /* Serializes Diag little-endian into Out (sizeof(MTK_WLAN_DIAG) bytes),
  * stamping Magic, Version and Bytes. Returns the bytes written. */
 uint32_t MtkWlanDiagSerialize(const MTK_WLAN_DIAG *Diag, uint64_t NowUs, uint8_t *Out, uint32_t Capacity);
+/* Serializes the failure-only FWDL snapshot little-endian for REG_BINARY. */
+uint32_t MtkWlanFwdlDiagSerialize(const MTK_WLAN_FWDL_DIAG *Diag, uint8_t *Out, uint32_t Capacity);
 
 #endif

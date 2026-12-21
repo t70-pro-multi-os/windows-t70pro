@@ -47,6 +47,7 @@ typedef struct {
     KMUTEX LifeLock;               // Revocation can outlive ReleaseHardware.
     WDFSPINLOCK CoreLock;           // every core and station call (FRONT_OS.LockCore)
     FRONT Front;
+    MTK_WLAN_FWDL_DIAG FwdlDiag;    // protected by CoreLock; last failed FWDL snapshot
     FRONT_OS FrontOs;
     STATION_OS StationOs;
     MTK_WLAN_PLATFORM Platform;

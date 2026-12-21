@@ -28,6 +28,7 @@
  *                   query status; CoreInit: MTK_WLAN_STATUS; CoreStart:
  *                   core-provided source detail)
  *   MtkWlanDiag     REG_BINARY counters, layout in Diag.h
+ *   MtkWlanFwdlDiag REG_BINARY failed FWDL snapshot, versioned layout in Diag.h
  *   MtkWlanAddress  REG_BINARY 6 bytes, the locally administered address used
  *                   when the firmware reports none
  */
@@ -337,13 +338,16 @@ static VOID WlanRecordLifecycle(WLAN_DEVICE *Wlan, PCWSTR Name, const char *Phas
 static VOID WlanWriteDiag(WLAN_DEVICE *Wlan)
 {
     MTK_WLAN_DIAG Diag;
+    MTK_WLAN_FWDL_DIAG FwdlDiag;
     UCHAR Bytes[sizeof(MTK_WLAN_DIAG)];
+    UCHAR FwdlBytes[sizeof(MTK_WLAN_FWDL_DIAG)];
     HANDLE Key;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
     WlanLockCore(Wlan);
     Diag = Wlan->Front.Diag;
+    FwdlDiag = Wlan->FwdlDiag;
     WlanUnlockCore(Wlan);
     Diag.Interrupts = (uint32_t)InterlockedCompareExchange(&Wlan->Interrupts, 0, 0);
     ULONG Length = MtkWlanDiagSerialize(&Diag, KeQueryInterruptTime() / 10U, Bytes, sizeof(Bytes));
@@ -351,8 +355,28 @@ static VOID WlanWriteDiag(WLAN_DEVICE *Wlan)
         UNICODE_STRING Name;
         RtlInitUnicodeString(&Name, L"MtkWlanDiag");
         (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, Bytes, Length);
+        RtlInitUnicodeString(&Name, L"MtkWlanFwdlDiag");
+        if (FwdlDiag.Valid) {
+            ULONG FwdlLength = MtkWlanFwdlDiagSerialize(&FwdlDiag, FwdlBytes, sizeof(FwdlBytes));
+            if (FwdlLength != 0) {
+                (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, FwdlBytes, FwdlLength);
+            }
+        } else {
+            (void)ZwDeleteValueKey(Key, &Name);
+        }
         ZwClose(Key);
     }
+}
+
+/* Called by the core before failed-start cleanup stops WFDMA. Copy only;
+ * WlanWriteDiag persists this separate record after cleanup returns. */
+static VOID PlatformFwdlFailureDiag(void *Context, const MTK_WLAN_FWDL_DIAG *Diag)
+{
+    WLAN_DEVICE *Wlan = Context;
+    WlanLockCore(Wlan);
+    Wlan->FwdlDiag = *Diag;
+    Wlan->FwdlDiag.Attempt = Wlan->Front.Diag.StartFailures + 1U;
+    WlanUnlockCore(Wlan);
 }
 
 static bool OsAddressLoad(void *Context, uint8_t Address[MTK_WLAN_ETH_ALEN])
@@ -1127,6 +1151,9 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     UNREFERENCED_PARAMETER(Previous);
     WLAN_DEVICE *Wlan = WlanContext(Device);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
+    WlanLockCore(Wlan);
+    RtlZeroMemory(&Wlan->FwdlDiag, sizeof(Wlan->FwdlDiag));
+    WlanUnlockCore(Wlan);
     Wlan->LeaseReleaseStatus = STATUS_PENDING;
     NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontD0Entry(&Wlan->Front);
     DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_TRACE_LEVEL,
@@ -1440,7 +1467,7 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Wlan->Platform = (MTK_WLAN_PLATFORM){
         .Context = Wlan, .Read32 = PlatformRead32, .Write32 = PlatformWrite32, .Barrier = PlatformBarrier,
         .StallUs = PlatformStallUs, .NowUs = PlatformNowUs, .EmiWrite = PlatformEmiWrite,
-        .SetInterrupt = PlatformSetInterrupt};
+        .SetInterrupt = PlatformSetInterrupt, .FwdlFailureDiag = PlatformFwdlFailureDiag};
     Wlan->FrontOs = (FRONT_OS){
         .Context = Wlan, .MarkerRead = OsMarkerRead, .MarkerWrite = OsMarkerWrite,
         .MarkerDelete = OsMarkerDelete, .RecordStart = OsRecordStart, .OpenProvider = OsOpenProvider,

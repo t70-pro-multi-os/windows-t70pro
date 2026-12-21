@@ -360,6 +360,50 @@ static void ExerciseInterruptProtocol(const uint8_t *Image, size_t Bytes, uint32
     free(Model);
 }
 
+static void ExerciseFwdlFailureDiag(const uint8_t *Image, size_t Bytes, uint32_t Adie)
+{
+    CONN_MODEL *Model = calloc(1, sizeof(*Model));
+    MTK_WLAN_CORE *Core = calloc(1, MtkWlanCoreBytes());
+    const uint32_t DmaBytes = MtkWlanCoreDmaBytes(), EmiOffset = 0x2f0000U;
+    uint8_t *Dma = aligned_alloc(4096, (DmaBytes + 4095U) & ~4095U);
+    uint8_t *Emi = calloc(1, 0x400000 - EmiOffset);
+    assert(Model && Core && Dma && Emi);
+    memset(Dma, 0, DmaBytes);
+    ModelInit(Model, Dma, 0x80000000U, DmaBytes, Emi, EmiOffset, 0x400000 - EmiOffset);
+    Model->Image = Image;
+    Model->ImageBytes = Bytes;
+    Model->DropInitEvent = true;
+    ModelFirmwareInit(Model);
+    MTK_WLAN_PLATFORM Platform;
+    ModelPlatform(Model, &Platform);
+    MTK_WLAN_DMA_REGION Region = {Dma, Model->DmaBus, DmaBytes};
+    OBSERVED Seen = {0};
+    MTK_WLAN_EVENTS Events = {&Seen, Bss, Scan, Sae, Joined, Left, Receive, Transmitted, Quality, Fault};
+    assert(MtkWlanCoreInit(Core, &Platform, &Events, &Region) == MtkWlanOk);
+
+    MTK_WLAN_CAPABILITIES Caps;
+    uint32_t Stage = UINT32_MAX, Detail = UINT32_MAX;
+    assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanTimeout);
+    assert(Stage == MtkWlanStageFirmwareDownload && Detail == 1U);
+    assert(Model->FwdlFailureDiagCalls == 1U);
+    const MTK_WLAN_FWDL_DIAG *Diag = &Model->FwdlFailureDiag;
+    assert(Diag->Magic == MTK_WLAN_FWDL_DIAG_MAGIC &&
+           Diag->Version == MTK_WLAN_FWDL_DIAG_VERSION && Diag->Bytes == sizeof(*Diag) &&
+           Diag->Valid == 1U && Diag->Stage == Stage && Diag->Status == MtkWlanTimeout &&
+           Diag->Detail == Detail && Diag->DmaRunning == 1U && Diag->DriverOwn == 1U &&
+           Diag->InterruptOn == 0U);
+    assert(Diag->TxCount > 1U && Diag->RxCount > 1U &&
+           Diag->TxDescValid == 1U && Diag->TxDescIndex < Diag->TxCount &&
+           Diag->RxDescValid == 1U && Diag->RxDescIndex == Diag->RxNext &&
+           Diag->CapturedUs != 0);
+    /* The snapshot retained the active DMA state across CoreStart's unwind. */
+    assert(Diag->DmaRunning == 1U);
+    free(Emi);
+    free(Dma);
+    free(Core);
+    free(Model);
+}
+
 int main(int Argc, char **Argv)
 {
     assert(Argc == 3);
@@ -372,6 +416,7 @@ int main(int Argc, char **Argv)
         assert(Image && fread(Image, 1, (size_t)Bytes, File) == (size_t)Bytes);
         fclose(File);
         Exercise(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
+        ExerciseFwdlFailureDiag(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseInterruptProtocol(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         free(Image);
     }

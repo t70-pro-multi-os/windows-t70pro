@@ -16,6 +16,60 @@ uint32_t MtkWlanCoreDmaBytes(void)
     return WlanLayout(NULL);
 }
 
+static void CaptureFwdlFailure(MTK_WLAN_CORE *Core, uint32_t Stage,
+                               MTK_WLAN_STATUS Status, uint32_t Detail)
+{
+    MTK_WLAN_FWDL_DIAG *Diag = &Core->FwdlDiag;
+    const WLAN_RING *Tx = &Core->Rings[WlanRingTxFwdl];
+    const WLAN_RING *Rx = &Core->Rings[WlanRingRxEvent];
+    uint32_t RxNext = Rx->Cpu + 1U == Rx->Count ? 0U : Rx->Cpu + 1U;
+
+    memset(Diag, 0, sizeof(*Diag));
+    Diag->Magic = MTK_WLAN_FWDL_DIAG_MAGIC;
+    Diag->Version = MTK_WLAN_FWDL_DIAG_VERSION;
+    Diag->Bytes = (uint16_t)sizeof(*Diag);
+    Diag->Valid = 1U;
+    Diag->Stage = Stage;
+    Diag->Status = (uint32_t)Status;
+    Diag->Detail = Detail;
+    Diag->GloCfg = WlanRead(Core, WLAN_REG_GLO_CFG);
+    Diag->IntSta = WlanRead(Core, WLAN_REG_INT_STA);
+    Diag->IntMsk = WlanRead(Core, WLAN_REG_INT_MSK);
+    Diag->DmaRunning = Core->DmaRunning ? 1U : 0U;
+    Diag->DriverOwn = Core->DriverOwn ? 1U : 0U;
+    Diag->InterruptOn = Core->InterruptOn ? 1U : 0U;
+    Diag->CapturedUs = WlanNow(Core);
+
+    Diag->TxBase = WlanRead(Core, Tx->Register + WLAN_RING_BASE);
+    Diag->TxCount = WlanRead(Core, Tx->Register + WLAN_RING_CNT);
+    Diag->TxCidx = WlanRead(Core, Tx->Register + WLAN_RING_CIDX);
+    Diag->TxDidx = WlanRead(Core, Tx->Register + WLAN_RING_DIDX);
+    Diag->TxCpu = Tx->Cpu;
+    Diag->TxRetire = Tx->Retire;
+    if (Tx->Count != 0 && Tx->Retire < Tx->Count && Tx->Retire != Tx->Cpu) {
+        const uint32_t Desc = Tx->DescOffset + Tx->Retire * WLAN_DESC_BYTES;
+        WlanBarrier(Core);
+        Diag->TxDescValid = 1U;
+        Diag->TxDescIndex = Tx->Retire;
+        Diag->TxDescControl = WlanDmaGet32(Core, Desc + 4U);
+    }
+
+    Diag->RxBase = WlanRead(Core, Rx->Register + WLAN_RING_BASE);
+    Diag->RxCount = WlanRead(Core, Rx->Register + WLAN_RING_CNT);
+    Diag->RxCidx = WlanRead(Core, Rx->Register + WLAN_RING_CIDX);
+    Diag->RxDidx = WlanRead(Core, Rx->Register + WLAN_RING_DIDX);
+    Diag->RxCpu = Rx->Cpu;
+    Diag->RxNext = RxNext;
+    if (Rx->Count != 0 && RxNext < Rx->Count) {
+        const uint32_t Desc = Rx->DescOffset + RxNext * WLAN_DESC_BYTES;
+        WlanBarrier(Core);
+        Diag->RxDescValid = 1U;
+        Diag->RxDescIndex = RxNext;
+        /* One aligned, uncached status-word read; the descriptor remains DMA-owned. */
+        Diag->RxDescControl = WlanDmaGet32(Core, Desc + 4U);
+    }
+}
+
 MTK_WLAN_STATUS MtkWlanCoreInit(MTK_WLAN_CORE *Core, const MTK_WLAN_PLATFORM *Platform,
                                 const MTK_WLAN_EVENTS *Events, const MTK_WLAN_DMA_REGION *Dma)
 {
@@ -77,6 +131,7 @@ MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
         *DetailOut = 0;
     if (!Core || !Core->Initialized || !RamImage || !Capabilities)
         return MtkWlanInvalid;
+    memset(&Core->FwdlDiag, 0, sizeof(Core->FwdlDiag));
     if (Core->Started || Core->Touched)
         return MtkWlanBusy;
     if (Adie != 0x6631 && Adie != 0x6635) {
@@ -132,6 +187,11 @@ MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
         Fail(Stage, At);
         if (DetailOut)
             *DetailOut = Detail;
+        if (At == MtkWlanStageFirmwareDownload) {
+            CaptureFwdlFailure(Core, At, Status, Detail);
+            if (Core->Platform.FwdlFailureDiag)
+                Core->Platform.FwdlFailureDiag(Core->Platform.Context, &Core->FwdlDiag);
+        }
         (void)MtkWlanCoreStop(Core);
         return Status;
     }
