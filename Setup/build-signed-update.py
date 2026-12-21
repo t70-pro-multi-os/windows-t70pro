@@ -128,6 +128,9 @@ def build(out, python, stock):
     extra = {"MtkAudio": ["--stock-acf", on_builder(stock / "aw882xx_acf.bin")]}
     for folder, argv in BUILDS.items():
         target = out / "build" / folder
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            die(f"{folder} output already exists: {target}")
         command = f"cd {shlex.quote(repo)} && " + shlex.join(
             [python, *argv, *extra.get(folder, []), "--output-dir", on_builder(target)])
         for _ in range(60):

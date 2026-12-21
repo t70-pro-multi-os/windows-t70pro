@@ -3,14 +3,46 @@
 """Exercise the exact input checks of the integrated Windows driver set."""
 from pathlib import Path
 import runpy
+import shlex
 import struct
+import subprocess
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import unittest
 
 index = runpy.run_path(str(Path(__file__).with_name('index-update.py')))['build_index']
+build_function = runpy.run_path(str(Path(__file__).with_name('build-signed-update.py')))['build']
 
 
 class SetTests(unittest.TestCase):
+    def test_build_keeps_the_output_directory_free_for_audio_builder(self):
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            folder = 'MtkAudio'
+            target = output / 'build' / folder
+            commands = []
+
+            def build(command, log):
+                self.assertFalse(target.exists())
+                self.assertIn(str(target), command)
+                self.assertTrue(shlex.split(command))
+                commands.append(command)
+                target.mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0, '')
+
+            globals = build_function.__globals__
+            original = globals['BUILDS']
+            globals['BUILDS'] = {folder: original[folder]}
+            try:
+                with patch.dict(globals, {
+                    'builder': build,
+                    'on_builder': lambda path: str(path),
+                }):
+                    build_function(output, 'python3', Path(tmp) / 'stock')
+            finally:
+                globals['BUILDS'] = original
+            self.assertEqual(len(commands), 1)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
