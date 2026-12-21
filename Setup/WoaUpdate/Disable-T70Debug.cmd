@@ -7,4 +7,3 @@ set "RC=%errorlevel%"
 if not "%RC%"=="0" echo Debug trace restore failed with exit code %RC%.
 pause
 exit /b %RC%
-

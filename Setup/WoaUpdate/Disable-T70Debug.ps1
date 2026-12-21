@@ -45,4 +45,3 @@ foreach ($Section in $Snapshot.Keys) {
 }
 Remove-Item -LiteralPath $BackupFile -Force
 Write-Output 'The previous GlobalLogger and Debug Print Filter settings were restored.'
-

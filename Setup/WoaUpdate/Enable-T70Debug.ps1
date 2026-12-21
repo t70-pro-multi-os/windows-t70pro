@@ -112,4 +112,3 @@ if ($Watchdog) {
 } else {
     Write-Output 'Verbose DbgPrint boot tracing enabled.'
 }
-

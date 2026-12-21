@@ -135,4 +135,3 @@ Set-Content -LiteralPath (Join-Path $OutputDirectory 'README.txt') -Encoding UTF
     'DeviceDiagnostics.txt contains Mtk numeric fields and selected WLAN, BTIF and battery diagnostic records.'
 )
 Write-Output "T70 debug trace saved to $OutputDirectory"
-
