@@ -1791,7 +1791,10 @@ static NTSTATUS BtifStartMode(WDFDEVICE Device, BTIF_OWNER *Owner, ULONGLONG Tok
             Status = STATUS_DEVICE_REMOVED;
         } else {
             MTK_CONN_BTIF_INTERFACE *Conn = &Owner->Conn;
-            BTIF_INTERRUPT_IO Io = { .Owner = Owner, .Negotiating = TRUE };
+            /* D0 entry runs before interrupt delivery. Poll TX as well as RX
+               so the stock under-eight-byte tail flush can finish here. */
+            BTIF_INTERRUPT_IO Io = { .Owner = Owner, .Line = MTK_BTIF_LINE_TX_DMA,
+                                     .First = TRUE, .Negotiating = TRUE };
             Status = Conn->Access(Conn->Header.Context, Token, BtifServiceFifo, &Io);
             RxBytes = Io.Service.Received;
             TxBytes = Io.Service.Transmitted;

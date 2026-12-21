@@ -55,9 +55,6 @@
 /* hal_dma_is_tx_allow: one retry after usleep_range(wait_us, 2 * wait_us),
  * wait_us = 8 / MIN_TX_MB = 4. */
 #define TX_ALLOW_US 8U
-/* Bounded TX flush completion (replaces stock's refiring IRQ, see below). */
-#define FLUSH_POLLS 100U
-#define FLUSH_POLL_US 10U
 /* hal_tx_dma_irq_handler MAX_CONTINUOUS_TIMES: acknowledgements without
  * progress before the line is given up as stuck. */
 #define REPEAT_LIMIT 512U
@@ -246,23 +243,18 @@ static NTSTATUS TxInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
     if (Length != MTK_BTIF_DMA_VFF_BYTES || Left > Length || Valid > Length)
         return STATUS_DEVICE_DATA_ERROR;
     if (Valid > 0 && Valid < 8) {
-        /*
-         * Stock flushes and leaves the flag set, so the line refires until the
-         * tail drains or 512 refires mask it. Instead wait a bounded 1 ms for
-         * the flush (7 bytes need microseconds), then complete as stock does;
-         * a tail that does not drain is masked and fails the device.
-         */
         if ((Status = TxFlush(Dma)) != STATUS_SUCCESS) return Status;
-        for (unsigned Poll = 0; Valid && Poll < FLUSH_POLLS; ++Poll) {
-            Dma->Io.Stall(Dma->Io.Context, FLUSH_POLL_US);
-            if (!Rd(Dma, REGION_TX, DMA_VFF_VALID_SIZE, &Valid)) return STATUS_IO_DEVICE_ERROR;
-        }
-        if (!Rd(Dma, REGION_TX, DMA_VFF_LEFT_SIZE, &Left)) return STATUS_IO_DEVICE_ERROR;
-        if (Valid) {
-            (void)Modify(Dma, REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0);
-            (void)Modify(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0);
+        /* Stock reissues FLUSH on each TX interrupt and leaves the line
+           enabled until the tail drains. WMT startup polls this same service
+           path before KMDF enables interrupts, so it can do the retries there
+           without a busy wait in the interrupt handler. */
+        if (++Dma->TxRepeats >= REPEAT_LIMIT) {
+            if ((Status = Modify(Dma, REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0)) != STATUS_SUCCESS ||
+                (Status = Modify(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0)) != STATUS_SUCCESS)
+                return Status;
             return STATUS_IO_TIMEOUT;
         }
+        return STATUS_SUCCESS;
     }
     if (!Valid) {
         /* An empty VFF must report all of it left, else the flag would refire. */

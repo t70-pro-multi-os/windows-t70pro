@@ -87,6 +87,7 @@ static struct {
     unsigned Alignment, Enablers, EnablerDeletes, Buffers, BufferFail;
     unsigned ResetStuck, HardStuck, StopStuck, FlushStuck, FlushClearUs, ArmRxEnable, TxHold;
     unsigned StallUs, HoldStallUs, MaxHoldStallUs, TxDmaBytes, Flushes;
+    unsigned WmtTailPending, WmtTailDrained;
     unsigned LogOn, LogCount;
     TEST_WRITE Log[512];
     size_t BufferLength;
@@ -280,6 +281,24 @@ static void TxConsume(BOOLEAN All)
     if (VffUsed(1) <= 7) REG(1, R_FLAG) |= 1;
 }
 
+/* Let the modeled APDMA finish an asynchronous TX flush between IRQ/poll
+ * passes. No driver stall is charged for this peripheral progress. */
+static void AdvanceTxFlush(unsigned Microseconds)
+{
+    if (!S.FlushClearUs || !(REG(1, R_FLUSH) & 1)) return;
+    if (Microseconds < S.FlushClearUs) {
+        S.FlushClearUs -= Microseconds;
+        return;
+    }
+    BOOLEAN WmtTail = REG(1, R_WPT) == 26U && REG(1, R_RPT) == 24U && VffUsed(1) == 2U;
+    S.FlushClearUs = 0;
+    REG(1, R_FLUSH) = 0;
+    TxConsume(TRUE);
+    REG(1, R_EN) = 0; /* hardware stops TX DMA when flush completes */
+    if (WmtTail && REG(1, R_RPT) == REG(1, R_WPT) && VffUsed(1) == 0U)
+        ++S.WmtTailDrained;
+}
+
 // APDMA RX: BTIF hands received bytes to the enabled channel, which writes
 // them at WPT and raises the threshold flag (DMA_RX_THRE = 1).
 static void RxPump(void)
@@ -367,9 +386,12 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *Address, ULONG Value)
     case R_FLUSH:
         CHECK(Region == 1);
         if (Value & 1) ++S.Flushes;
+        if ((Value & 1) && REG(1, R_WPT) == 26U && REG(1, R_RPT) == 24U && VffUsed(1) == 2U)
+            ++S.WmtTailPending;
         if ((Value & 1) && !S.FlushStuck && !S.FlushClearUs) {
             *Target = 0;
             TxConsume(TRUE);
+            REG(1, R_EN) = 0; /* hardware stops TX DMA when flush completes */
         } else {
             *Target = Value;
         }
@@ -644,15 +666,7 @@ VOID KeStallExecutionProcessor(ULONG Microseconds)
     CHECK(S.Lock && S.Token && Microseconds && Microseconds <= 100);
     S.StallUs += Microseconds;
     S.HoldStallUs += Microseconds;
-    if (S.FlushClearUs && (REG(1, R_FLUSH) & 1)) {
-        if (Microseconds >= S.FlushClearUs) {
-            S.FlushClearUs = 0;
-            REG(1, R_FLUSH) = 0;
-            TxConsume(TRUE);
-        } else {
-            S.FlushClearUs -= Microseconds;
-        }
-    }
+    AdvanceTxFlush(Microseconds);
 }
 
 ULONGLONG KeQueryInterruptTimePrecise(ULONGLONG *Counter)
@@ -666,6 +680,7 @@ NTSTATUS KeDelayExecutionThread(int Mode, BOOLEAN Alertable, const LARGE_INTEGER
 {
     CHECK(!S.Lock && !S.Guard && Mode == KernelMode && !Alertable && Delay->QuadPart == -10000);
     ++S.NowMs;
+    AdvanceTxFlush(1000U);
     if (Owner.ThermalActive) {
         if (TimerDue && TimerDue <= S.NowMs) {
             TimerDue = 0;
@@ -1643,8 +1658,10 @@ static BOOLEAN Interrupt(void)
 // Deliver until every line is quiet; a line that keeps asserting is a storm.
 static void Settle(void)
 {
-    for (unsigned Round = 0; Interrupt(); ++Round) {
-        CHECK(Round < 4);
+    for (unsigned Round = 0;; ++Round) {
+        if (Round) AdvanceTxFlush(10U);
+        if (!Interrupt()) break;
+        CHECK(Round < 512);
     }
 }
 
@@ -1840,7 +1857,9 @@ static void TestInterrupt(void)
     // core's RX enable and the TX enables of its queued writes live in the
     // shadow, and GSIV222 cannot assert.
     CHECK(!S.Regs[0][1] && Owner.Dma.Shadow && Owner.Dma.CoreIer == 3 && !Asserted(0));
-    CHECK((REG(0, 0x4c) & 7) == 7 && (REG(1, R_EN) & 1) && (REG(2, R_EN) & 1));
+    /* Flush completion sends the last WMT tail and stops TX DMA as stock
+       does; the next outbound frame restarts it. RX remains armed. */
+    CHECK((REG(0, 0x4c) & 7) == 7 && !(REG(1, R_EN) & 1) && (REG(2, R_EN) & 1));
     CHECK(S.TxFrames == 10 && S.ChipFrames == 1 && S.AdieFrames == 1 && S.NowMs >= S.AckAt && Owner.ModeSession == S.Session && Owner.RadioReady);
     CHECK(Owner.Mode.Link.TxNext == 4 && Owner.Mode.Link.RxNext == 4 && !Owner.Fifo.Count);
     CHECK(S.TxDmaBytes && S.Flushes);
@@ -2046,10 +2065,10 @@ static void AckLink(void)
 static void TestDmaTx(void)
 {
     ULONG Written = 0;
+    unsigned Stalled;
     static const UCHAR Data[] = {0xa5, 0xa5};
     MTK_STP_FULL_LINK Peer;
-    // A flush still running when the TX line fires: the handler's bounded
-    // wait sees the tail drain and completes the VFF as stock does.
+    // A delayed flush is retried by the stock TX-line path without an ISR wait.
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
     Settle();
@@ -2058,14 +2077,12 @@ static void TestDmaTx(void)
     WriteCommand((WDFREQUEST)(uintptr_t)401, &Written);
     CHECK(S.Completions == Completed + 1 && Written == 3 && VffUsed(1) == 2 && (REG(1, R_FLUSH) & 1));
     CHECK(!S.DataFrames && Asserted(1));
-    unsigned Stalled = S.StallUs;
     Settle();
-    CHECK(S.StallUs - Stalled == 30 && !S.FlushClearUs && VffUsed(1) == 0 && S.DataFrames == 1);
+    CHECK(!S.FlushClearUs && VffUsed(1) == 0 && S.DataFrames == 1);
     CHECK(!Owner.Faulted && !(REG(1, R_INT_EN) & 1));
     AckLink();
     // hal_dma_is_tx_allow: a link ACK queued while a flush still runs leaves
-    // WPT alone after one short wait; the TX handler waits the flush out and
-    // its pass then sends the ACK.
+    // WPT alone after one short wait; later TX service sends it after the tail.
     Written = 0;
     S.FlushClearUs = 30;
     WriteCommand((WDFREQUEST)(uintptr_t)402, &Written);
@@ -2083,8 +2100,8 @@ static void TestDmaTx(void)
     CHECK(Stop() == STATUS_SUCCESS && Halted());
     Release();
 
-    // A tail that never flushes: the TX handler waits a bounded 1 ms, masks
-    // and acknowledges the line and fails the device instead of refiring.
+    // A tail that never flushes: TX service retries it, then gives up at the
+    // stock 512-attempt cap and disables the stuck source.
     Fresh();
     CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
     Settle();
@@ -2094,8 +2111,13 @@ static void TestDmaTx(void)
     WriteCommand((WDFREQUEST)(uintptr_t)403, &Written);
     CHECK(S.Completions == Completed + 1 && Written == 3 && VffUsed(1) == 2);
     Stalled = S.StallUs;
-    CHECK(Asserted(1) && Interrupt() && Owner.Faulted && S.WorkLine[1] == 1);
-    CHECK(S.StallUs - Stalled == 1000 && !(REG(1, R_INT_EN) & 1) && !(REG(1, R_FLAG) & 1));
+    for (unsigned Repeat = 1; Repeat < 512; ++Repeat) {
+        CHECK(Asserted(1) && Interrupt() && !Owner.Faulted &&
+              (REG(1, R_INT_EN) & 1) && Owner.Dma.TxRepeats == Repeat);
+    }
+    CHECK(Asserted(1) && Interrupt() && Owner.Faulted && S.WorkLine[1] == 1 &&
+          Owner.Dma.TxRepeats == 512 && !(REG(1, R_INT_EN) & 1) && !(REG(1, R_FLAG) & 1) &&
+          S.StallUs == Stalled);
     CHECK(!Interrupt());
     IrqConfigs[1].EvtInterruptWorkItem(IRQ_TX, DEVICE);
     CHECK(S.Failed == 1 && Stop() == STATUS_IO_DEVICE_ERROR && !S.Quiesced && Halted());
@@ -2114,7 +2136,7 @@ static void TestDmaChannels(void)
     S.StopStuck = DMA_BIT(1);
     S.MaxHoldStallUs = 0;
     CHECK(Stop() == STATUS_IO_TIMEOUT && !S.Token && !S.Quiesced && S.Releases == 1 && Owner.Faulted);
-    CHECK(Owner.Dma.Live && (REG(1, R_EN) & 1) && !(REG(2, R_EN) & 1) && !(REG(0, 0x4c) & 3));
+    CHECK(Owner.Dma.Live && !(REG(1, R_EN) & 1) && !(REG(2, R_EN) & 1) && !(REG(0, 0x4c) & 3));
     CHECK(!REG(1, R_INT_EN) && !REG(2, R_INT_EN));
     CHECK(S.MaxHoldStallUs == 2 * 10000);
     Release();
@@ -2485,6 +2507,7 @@ static void TestModeFailure(void)
     Fresh();
     S.Silent = 1;
     CHECK(Prepare() == STATUS_SUCCESS);
+    S.FlushClearUs = 2500;
     unsigned FlushesBeforeMode = Reg.Flushes;
     CHECK(Start() == STATUS_IO_TIMEOUT);
     Recorded(MtkBtifStageMode, STATUS_IO_TIMEOUT, BtifModeDetail(&Owner));
@@ -2496,8 +2519,10 @@ static void TestModeFailure(void)
           Reg.WmtDiag.ModeFailure == MtkWmtUncertain && Reg.WmtDiag.ModeReplyBytes == 0);
     CHECK(Reg.WmtDiag.ReadMask == MtkBtifWmtDiagAllReads && Reg.WmtDiag.Uptime100ns != 0 &&
           Reg.WmtDiag.WcnSession == S.Session);
-    CHECK((Reg.WmtDiag.BtifDmaEnable & 3) == 3 && Reg.WmtDiag.TxDmaEnable == 1 &&
+    CHECK(S.WmtTailPending != 0 && S.WmtTailDrained == 1 && S.FlushClearUs == 0);
+    CHECK((Reg.WmtDiag.BtifDmaEnable & 3) == 3 && Reg.WmtDiag.TxDmaEnable == 0 &&
           Reg.WmtDiag.RxDmaEnable == 1 && Reg.WmtDiag.RxWpt == Reg.WmtDiag.RxRpt &&
+          Reg.WmtDiag.TxWpt == 26U && Reg.WmtDiag.TxRpt == 26U && Reg.WmtDiag.TxValid == 0 &&
           Reg.WmtDiag.TxValid + Reg.WmtDiag.TxLeft == VFF &&
           Reg.WmtDiag.RxValid + Reg.WmtDiag.RxLeft == VFF);
     // The record is covered by the existing stage and attempt-close flushes.
@@ -2507,6 +2532,18 @@ static void TestModeFailure(void)
     CHECK(!S.Token && !Owner.ModeSession && S.Releases == 1 && !S.Quiesced && !S.Regs[0][1] && Halted());
     for (unsigned Line = 0; Line < 3; ++Line) CHECK(!Isr(Line));
     CHECK(Stop() == STATUS_SUCCESS && S.Releases == 1);
+    Release();
+    CHECK(S.EnablerDeletes == 1);
+
+    // The actual 26-byte WMT request leaves the two-byte tail stalled. The
+    // startup poll must stop at the stock 512 flush retries, without a busy wait.
+    Fresh();
+    S.Silent = 1;
+    S.FlushStuck = 1;
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_IO_TIMEOUT);
+    CHECK(S.WmtTailPending >= 512 && S.WmtTailDrained == 0 && Owner.Dma.TxRepeats == 512 &&
+          Owner.Faulted && Halted());
+    CHECK(Stop() == STATUS_SUCCESS);
     Release();
     CHECK(S.EnablerDeletes == 1);
 
