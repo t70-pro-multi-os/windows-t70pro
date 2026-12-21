@@ -120,6 +120,8 @@ typedef struct {
     ULONG Marker, DurableMarker, Type, Length;
     BOOLEAN Recorded;
     ULONG Record[3], StartCleanupStatus;
+    BOOLEAN WmtDiagPresent;
+    MTK_BTIF_WMT_DIAG WmtDiag;
     unsigned Writes, Flushes, Opens, Closes;
 } KEY_STATE;
 static KEY_STATE Reg;
@@ -1327,6 +1329,14 @@ NTSTATUS ZwQueryValueKey(HANDLE Key, UNICODE_STRING *Name, KEY_VALUE_INFORMATION
 NTSTATUS ZwSetValueKey(HANDLE Key, UNICODE_STRING *Name, ULONG TitleIndex, ULONG Type, PVOID Data, ULONG Size)
 {
     static const wchar_t *const Record[] = {L"MtkBtifStage", L"MtkBtifStatus", L"MtkBtifDetail"};
+    if (NameIs(Name, L"MtkBtifWmtDiag")) {
+        CHECK(Key == KEY && !TitleIndex && Type == REG_BINARY && Data && Size == sizeof(Reg.WmtDiag));
+        if (SetFail) return STATUS_INSUFFICIENT_RESOURCES;
+        memcpy(&Reg.WmtDiag, Data, Size);
+        Reg.WmtDiagPresent = TRUE;
+        ++Reg.Writes;
+        return STATUS_SUCCESS;
+    }
     if (NameIs(Name, L"MtkBtifVendorDiag")) {
         CHECK(Key == KEY && !TitleIndex && Type == REG_BINARY && Data && Size == sizeof(S.VendorDiag));
         memcpy(&S.VendorDiag, Data, Size);
@@ -1365,6 +1375,12 @@ NTSTATUS ZwSetValueKey(HANDLE Key, UNICODE_STRING *Name, ULONG TitleIndex, ULONG
 
 NTSTATUS ZwDeleteValueKey(HANDLE Key, UNICODE_STRING *Name)
 {
+    if (NameIs(Name, L"MtkBtifWmtDiag")) {
+        CHECK(Key == KEY);
+        if (!Reg.WmtDiagPresent) return STATUS_OBJECT_NAME_NOT_FOUND;
+        Reg.WmtDiagPresent = FALSE;
+        return STATUS_SUCCESS;
+    }
     CHECK(Key == KEY && NameIs(Name, L"MtkBtifAttempt"));
     if (!Reg.Present) return STATUS_OBJECT_NAME_NOT_FOUND;
     Reg.Present = FALSE;
@@ -2468,9 +2484,24 @@ static void TestModeFailure(void)
 {
     Fresh();
     S.Silent = 1;
-    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_IO_TIMEOUT);
+    CHECK(Prepare() == STATUS_SUCCESS);
+    unsigned FlushesBeforeMode = Reg.Flushes;
+    CHECK(Start() == STATUS_IO_TIMEOUT);
     Recorded(MtkBtifStageMode, STATUS_IO_TIMEOUT, BtifModeDetail(&Owner));
     CHECK(Reg.Record[2] >> 24 == MtkWmtModeReadChipId);
+    CHECK(Reg.WmtDiagPresent && Reg.WmtDiag.Version == MTK_BTIF_WMT_DIAG_VERSION &&
+          Reg.WmtDiag.Size == sizeof(Reg.WmtDiag));
+    CHECK(Reg.WmtDiag.CaptureStatus == STATUS_SUCCESS && Reg.WmtDiag.ModeStatus == (ULONG)STATUS_IO_TIMEOUT &&
+          Reg.WmtDiag.ModeStage == MtkWmtModeReadChipId &&
+          Reg.WmtDiag.ModeFailure == MtkWmtUncertain && Reg.WmtDiag.ModeReplyBytes == 0);
+    CHECK(Reg.WmtDiag.ReadMask == MtkBtifWmtDiagAllReads && Reg.WmtDiag.Uptime100ns != 0 &&
+          Reg.WmtDiag.WcnSession == S.Session);
+    CHECK((Reg.WmtDiag.BtifDmaEnable & 3) == 3 && Reg.WmtDiag.TxDmaEnable == 1 &&
+          Reg.WmtDiag.RxDmaEnable == 1 && Reg.WmtDiag.RxWpt == Reg.WmtDiag.RxRpt &&
+          Reg.WmtDiag.TxValid + Reg.WmtDiag.TxLeft == VFF &&
+          Reg.WmtDiag.RxValid + Reg.WmtDiag.RxLeft == VFF);
+    // The record is covered by the existing stage and attempt-close flushes.
+    CHECK(Reg.Flushes == FlushesBeforeMode + 5);
     NoMarker();
     CHECK(S.TxFrames == 1 && S.NowMs == MTK_WMT_MODE_TIMEOUT_MS && Owner.Faulted);
     CHECK(!S.Token && !Owner.ModeSession && S.Releases == 1 && !S.Quiesced && !S.Regs[0][1] && Halted());
@@ -2516,6 +2547,48 @@ static void TestModeFailure(void)
     CHECK(S.Failed == 1 && Stop() == STATUS_SUCCESS);
     Release();
     CHECK(S.EnablerDeletes == 1);
+}
+
+static void TestWmtDmaSnapshotReadOnly(void)
+{
+    MTK_BTIF_WMT_DIAG Diag;
+    Fresh();
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS && Owner.Dma.Live);
+    Owner.Mode.Stage = MtkWmtModeReadChipId;
+    Owner.Mode.Failure = MtkWmtUncertain;
+    Owner.Mode.ReplyBytes = 0;
+    unsigned Reads = S.Reads, Writes = S.Writes;
+    BOOLEAN Live = Owner.Dma.Live, Running = Owner.Dma.Running, Faulted = Owner.Dma.Faulted;
+    BTIF_WMT_DIAG_CAPTURE Capture = {&Owner, &Diag, (ULONG)STATUS_IO_TIMEOUT,
+                                      STATUS_PENDING, FALSE};
+    WdfWaitLockAcquire(Owner.Lock, NULL);
+    CHECK(Owner.Conn.Access(Owner.Conn.Header.Context, Owner.Token, BtifCaptureWmtDiag,
+                            &Capture) == STATUS_SUCCESS && Capture.Captured);
+    WdfWaitLockRelease(Owner.Lock);
+    CHECK(S.Reads == Reads + 14 && S.Writes == Writes && Owner.Dma.Live == Live &&
+          Owner.Dma.Running == Running && Owner.Dma.Faulted == Faulted);
+    CHECK(Capture.SnapshotStatus == STATUS_SUCCESS);
+    CHECK(Diag.Version == MTK_BTIF_WMT_DIAG_VERSION && Diag.Size == sizeof(Diag) &&
+          Diag.ModeStatus == (ULONG)STATUS_IO_TIMEOUT && Diag.ModeStage == MtkWmtModeReadChipId &&
+          Diag.ModeFailure == MtkWmtUncertain && Diag.ModeReplyBytes == 0 &&
+          Diag.ReadMask == MtkBtifWmtDiagAllReads);
+
+    ULONG SavedEnable = REG(1, R_INT_EN);
+    REG(1, R_INT_EN) = MAXULONG;
+    Reads = S.Reads;
+    Writes = S.Writes;
+    Capture.Captured = FALSE;
+    WdfWaitLockAcquire(Owner.Lock, NULL);
+    CHECK(Owner.Conn.Access(Owner.Conn.Header.Context, Owner.Token, BtifCaptureWmtDiag,
+                            &Capture) == STATUS_SUCCESS && Capture.Captured);
+    WdfWaitLockRelease(Owner.Lock);
+    CHECK(S.Reads == Reads + 14 && S.Writes == Writes &&
+          Capture.SnapshotStatus == STATUS_IO_DEVICE_ERROR &&
+          !(Diag.ReadMask & MtkBtifWmtDiagTxInterruptEnable) &&
+          Diag.TxInterruptEnable == MAXULONG && !Owner.Dma.Faulted);
+    REG(1, R_INT_EN) = SavedEnable;
+    CHECK(Stop() == STATUS_SUCCESS);
+    Release();
 }
 
 static void TestRemoval(void)
@@ -2726,6 +2799,7 @@ int main(void)
     TestThermal();
     TestSharedRadio();
     TestBackpressure();
+    TestWmtDmaSnapshotReadOnly();
     TestModeFailure();
     TestRemoval();
     TestStartAttempt();

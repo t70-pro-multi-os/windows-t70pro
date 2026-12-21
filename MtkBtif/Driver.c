@@ -229,11 +229,63 @@ static VOID BtifRecordStart(PDEVICE_OBJECT Pdo, ULONG Stage, NTSTATUS Status, UL
                "MtkBtif: start stage %lu status 0x%08lx detail 0x%08lx\n", Stage, (ULONG)Status, Detail);
 }
 
+/* Remove a previous failure sample before entering a new WMT handshake. The
+ * existing stage-marker flush persists this deletion; no extra hive flush is
+ * issued for diagnostics. */
+static VOID BtifDeleteWmtDiag(PDEVICE_OBJECT Pdo)
+{
+    HANDLE Key;
+    if (NT_SUCCESS(BtifRecordKey(Pdo, KEY_SET_VALUE, &Key))) {
+        UNICODE_STRING Name;
+        RtlInitUnicodeString(&Name, L"MtkBtifWmtDiag");
+        NTSTATUS Status = ZwDeleteValueKey(Key, &Name);
+        ZwClose(Key);
+        if (Status != STATUS_SUCCESS && Status != STATUS_OBJECT_NAME_NOT_FOUND) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "MtkBtif: WMT diagnostic delete failed 0x%08lx\n", (ULONG)Status);
+        }
+    }
+}
+
+/* One fixed-layout record, persisted by the existing attempt-close flush. */
+static VOID BtifRecordWmtDiag(PDEVICE_OBJECT Pdo, const MTK_BTIF_WMT_DIAG *Diag)
+{
+    HANDLE Key;
+    NTSTATUS Status = BtifRecordKey(Pdo, KEY_SET_VALUE, &Key);
+    if (!NT_SUCCESS(Status)) return;
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, L"MtkBtifWmtDiag");
+    Status = ZwSetValueKey(Key, &Name, 0, REG_BINARY, (PVOID)Diag, sizeof(*Diag));
+    ZwClose(Key);
+    if (!NT_SUCCESS(Status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "MtkBtif: WMT diagnostic write failed 0x%08lx\n", (ULONG)Status);
+        return;
+    }
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+               "MtkBtif: WMT diag v%lu uptime100ns=0x%I64x session=0x%I64x status=0x%08lx stage=%lu failure=%lu reply=%lu capture=0x%08lx mask=0x%08lx\n",
+               Diag->Version, Diag->Uptime100ns, Diag->WcnSession, Diag->ModeStatus,
+               Diag->ModeStage, Diag->ModeFailure, Diag->ModeReplyBytes,
+               Diag->CaptureStatus, Diag->ReadMask);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+               "MtkBtif: WMT diag BTIF IER=0x%08lx DMA=0x%08lx TX en=0x%08lx ier=0x%08lx wpt=0x%08lx rpt=0x%08lx valid=0x%08lx left=0x%08lx\n",
+               Diag->BtifIer, Diag->BtifDmaEnable, Diag->TxDmaEnable,
+               Diag->TxInterruptEnable, Diag->TxWpt, Diag->TxRpt,
+               Diag->TxValid, Diag->TxLeft);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+               "MtkBtif: WMT diag RX en=0x%08lx ier=0x%08lx wpt=0x%08lx rpt=0x%08lx valid=0x%08lx left=0x%08lx\n",
+               Diag->RxDmaEnable, Diag->RxInterruptEnable, Diag->RxWpt,
+               Diag->RxRpt, Diag->RxValid, Diag->RxLeft);
+}
+
 static VOID BtifMark(WDFDEVICE Device, ULONG Stage)
 {
     BTIF_OWNER *Owner = BtifContext(Device);
     Owner->Stage = Stage;
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "MtkBtif: advancing to start stage %lu\n", Stage);
+    if (Stage == MtkBtifStageMode) {
+        BtifDeleteWmtDiag(WdfDeviceWdmGetPhysicalDevice(Device));
+    }
     if (Owner->Attempt) {
         BtifAttemptStage(WdfDeviceWdmGetPhysicalDevice(Device), Stage);
     }
@@ -883,7 +935,7 @@ static VOID BtifArmRetry(BTIF_OWNER *Owner, BOOLEAN SharedRetry)
         (void)WdfTimerStart(Owner->RetryTimer, WDF_REL_TIMEOUT_IN_MS(Next > Now ? Next - Now : 1U));
 }
 
-static NTSTATUS BtifStartMode(BTIF_OWNER *Owner, ULONGLONG Token, ULONGLONG Session);
+static NTSTATUS BtifStartMode(WDFDEVICE Device, BTIF_OWNER *Owner, ULONGLONG Token, ULONGLONG Session);
 static NTSTATUS BtifStartRadio(BTIF_OWNER *Owner, ULONGLONG Token);
 static NTSTATUS BtifConfigureVendor(WDFDEVICE Device, ULONGLONG Token, ULONGLONG Session);
 
@@ -953,7 +1005,7 @@ NTSTATUS BtifD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     WdfWaitLockRelease(Owner->Lock);
     if (Status == STATUS_SUCCESS && Fresh) {
         BtifMark(Device, MtkBtifStageMode);
-        Status = BtifStartMode(Owner, Token, Session);
+        Status = BtifStartMode(Device, Owner, Token, Session);
         if (Status == STATUS_SUCCESS) {
             WdfWaitLockAcquire(Owner->Lock, NULL);
             ULONG ChipId = Owner->Mode.ChipId;
@@ -1704,9 +1756,33 @@ static NTSTATUS BtifStartRadio(BTIF_OWNER *Owner, ULONGLONG Token)
     }
 }
 
-static NTSTATUS BtifStartMode(BTIF_OWNER *Owner, ULONGLONG Token, ULONGLONG Session)
+typedef struct {
+    BTIF_OWNER *Owner;
+    MTK_BTIF_WMT_DIAG *Diag;
+    ULONG ModeStatus;
+    NTSTATUS SnapshotStatus;
+    BOOLEAN Captured;
+} BTIF_WMT_DIAG_CAPTURE;
+
+/* Run under the WCN0 provider access lock so diagnostic MMIO reads obey the
+ * same lease and parent serialization as normal BTIF service. */
+static NTSTATUS NTAPI BtifCaptureWmtDiag(PVOID Context)
+{
+    BTIF_WMT_DIAG_CAPTURE *Capture = Context;
+    BTIF_OWNER *Owner = Capture->Owner;
+    Capture->SnapshotStatus = MtkBtifDmaSnapshot(&Owner->Dma, Capture->ModeStatus,
+        (ULONG)Owner->Mode.Stage, (ULONG)Owner->Mode.Failure, Owner->Mode.ReplyBytes,
+        Capture->Diag);
+    Capture->Captured = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS BtifStartMode(WDFDEVICE Device, BTIF_OWNER *Owner, ULONGLONG Token, ULONGLONG Session)
 {
     NTSTATUS Status;
+    NTSTATUS DiagCaptureStatus = STATUS_PENDING;
+    MTK_BTIF_WMT_DIAG Diag;
+    BOOLEAN HaveDiag = FALSE;
     ULONG LastTraceStage = MAXULONG;
     do {
         ULONG TraceStage = MtkWmtModeReadChipId, TraceDetail = 0, RxBytes = 0, TxBytes = 0;
@@ -1752,10 +1828,31 @@ static NTSTATUS BtifStartMode(BTIF_OWNER *Owner, ULONGLONG Token, ULONGLONG Sess
     if (Status != STATUS_SUCCESS) {
         WdfWaitLockAcquire(Owner->Lock, NULL);
         if (Owner->Token == Token) {
+            /* Capture only a protocol timeout while the DMA channels and
+               lease are still live. A teardown/removal failure must not
+               trigger fresh MMIO reads from an unavailable parent. */
+            if (Status == STATUS_IO_TIMEOUT && Owner->Mode.Failure != MtkWmtOk &&
+                Owner->Dma.Live && Owner->Dma.Running && !Owner->Dma.Faulted && !Owner->Removed) {
+                BTIF_WMT_DIAG_CAPTURE Capture = {Owner, &Diag, (ULONG)Status,
+                                                  STATUS_PENDING, FALSE};
+                MTK_CONN_BTIF_INTERFACE *Conn = &Owner->Conn;
+                (void)Conn->Access(Conn->Header.Context, Token, BtifCaptureWmtDiag, &Capture);
+                if (Capture.Captured) {
+                    DiagCaptureStatus = Capture.SnapshotStatus;
+                    Diag.CaptureStatus = (ULONG)DiagCaptureStatus;
+                    ULONGLONG Counter;
+                    Diag.Uptime100ns = KeQueryInterruptTimePrecise(&Counter);
+                    Diag.WcnSession = Session;
+                    HaveDiag = TRUE;
+                }
+            }
             Owner->Faulted = TRUE;
             BtifEndLease(Owner, FALSE);
         }
         WdfWaitLockRelease(Owner->Lock);
+        if (HaveDiag) {
+            BtifRecordWmtDiag(WdfDeviceWdmGetPhysicalDevice(Device), &Diag);
+        }
     }
     return ExactStatus(Status);
 }

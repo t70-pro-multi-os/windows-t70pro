@@ -63,6 +63,55 @@ typedef struct {
     BOOLEAN Claimed;  /* the acknowledged line had an enabled, pending source */
 } MTK_BTIF_DMA_SERVICE;
 
+/* Failure-only snapshot of registers already used by the stock APDMA/BTIF
+ * path. These reads do not acknowledge or modify an interrupt or DMA state. */
+#define MTK_BTIF_WMT_DIAG_VERSION 1U
+enum {
+    MtkBtifWmtDiagBtifIer = 1U << 0,
+    MtkBtifWmtDiagBtifDmaEnable = 1U << 1,
+    MtkBtifWmtDiagTxDmaEnable = 1U << 2,
+    MtkBtifWmtDiagTxInterruptEnable = 1U << 3,
+    MtkBtifWmtDiagTxWpt = 1U << 4,
+    MtkBtifWmtDiagTxRpt = 1U << 5,
+    MtkBtifWmtDiagTxValid = 1U << 6,
+    MtkBtifWmtDiagTxLeft = 1U << 7,
+    MtkBtifWmtDiagRxDmaEnable = 1U << 8,
+    MtkBtifWmtDiagRxInterruptEnable = 1U << 9,
+    MtkBtifWmtDiagRxWpt = 1U << 10,
+    MtkBtifWmtDiagRxRpt = 1U << 11,
+    MtkBtifWmtDiagRxValid = 1U << 12,
+    MtkBtifWmtDiagRxLeft = 1U << 13,
+    MtkBtifWmtDiagAllReads = (1U << 14) - 1U
+};
+
+typedef struct {
+    ULONG Version;
+    ULONG Size;
+    ULONG CaptureStatus;
+    ULONG ModeStatus;
+    ULONG ModeStage;
+    ULONG ModeFailure;
+    ULONG ModeReplyBytes;
+    ULONG ReadMask;
+    ULONGLONG Uptime100ns;
+    ULONGLONG WcnSession;
+    ULONG BtifIer;
+    ULONG BtifDmaEnable;
+    ULONG TxDmaEnable;
+    ULONG TxInterruptEnable;
+    ULONG TxWpt;
+    ULONG TxRpt;
+    ULONG TxValid;
+    ULONG TxLeft;
+    ULONG RxDmaEnable;
+    ULONG RxInterruptEnable;
+    ULONG RxWpt;
+    ULONG RxRpt;
+    ULONG RxValid;
+    ULONG RxLeft;
+} MTK_BTIF_WMT_DIAG;
+C_ASSERT(sizeof(MTK_BTIF_WMT_DIAG) == 104);
+
 /* Software only. Rejects buffers that the stock 32-bit VFF_ADDR (GFP_DMA32
  * allocation, TX/RX_DMA_ADDR_MASK 0xfffffff8) cannot address, and zeroes them. */
 NTSTATUS MtkBtifDmaAttach(MTK_BTIF_DMA *Dma, const MTK_BTIF_DMA_IO *Io,
@@ -79,6 +128,10 @@ NTSTATUS MtkBtifDmaStart(MTK_BTIF_DMA *Dma);
  * then copies at most Capacity RX VFF bytes and advances RPT. */
 NTSTATUS MtkBtifDmaService(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN First,
                            UCHAR *Rx, ULONG Capacity, MTK_BTIF_DMA_SERVICE *Result);
+/* Failure-only read of the VFF pointers/counts and enable registers. */
+NTSTATUS MtkBtifDmaSnapshot(const MTK_BTIF_DMA *Dma, ULONG ModeStatus,
+                            ULONG ModeStage, ULONG ModeFailure, ULONG ModeReplyBytes,
+                            MTK_BTIF_WMT_DIAG *Snapshot);
 /* Tail of hal_rx_dma_irq_handler: re-enable the RX IER after the pass. */
 NTSTATUS MtkBtifDmaRearmRx(MTK_BTIF_DMA *Dma);
 

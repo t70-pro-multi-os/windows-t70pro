@@ -375,6 +375,69 @@ NTSTATUS MtkBtifDmaService(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN First,
     return STATUS_SUCCESS;
 }
 
+static VOID SnapshotRead(const MTK_BTIF_DMA *Dma, ULONG Region, ULONG Offset,
+                         PULONG Value, ULONG Bit, PULONG ReadMask)
+{
+    ULONG Read = MAXULONG;
+    *Value = MAXULONG;
+    if (Dma->Io.Read(Dma->Io.Context, Region, Offset, &Read) == 0 && Read != MAXULONG) {
+        *Value = Read;
+        *ReadMask |= Bit;
+    }
+}
+
+NTSTATUS MtkBtifDmaSnapshot(const MTK_BTIF_DMA *Dma, ULONG ModeStatus,
+                            ULONG ModeStage, ULONG ModeFailure, ULONG ModeReplyBytes,
+                            MTK_BTIF_WMT_DIAG *Snapshot)
+{
+    if (!Dma || !Snapshot) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Snapshot, sizeof(*Snapshot));
+    Snapshot->Version = MTK_BTIF_WMT_DIAG_VERSION;
+    Snapshot->Size = sizeof(*Snapshot);
+    Snapshot->ModeStatus = ModeStatus;
+    Snapshot->ModeStage = ModeStage;
+    Snapshot->ModeFailure = ModeFailure;
+    Snapshot->ModeReplyBytes = ModeReplyBytes;
+    Snapshot->BtifIer = Snapshot->BtifDmaEnable = MAXULONG;
+    Snapshot->TxDmaEnable = Snapshot->TxInterruptEnable = MAXULONG;
+    Snapshot->TxWpt = Snapshot->TxRpt = Snapshot->TxValid = Snapshot->TxLeft = MAXULONG;
+    Snapshot->RxDmaEnable = Snapshot->RxInterruptEnable = MAXULONG;
+    Snapshot->RxWpt = Snapshot->RxRpt = Snapshot->RxValid = Snapshot->RxLeft = MAXULONG;
+    if (!Dma->Attached || !Dma->Live || !Dma->Io.Read) return STATUS_INVALID_DEVICE_STATE;
+
+    /* These are reads of controls and VFF positions/counts. Do not read the
+       W1C interrupt flags in a failure diagnostic. */
+    SnapshotRead(Dma, REGION_BTIF, BTIF_IER, &Snapshot->BtifIer,
+                 MtkBtifWmtDiagBtifIer, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_BTIF, BTIF_DMA_EN, &Snapshot->BtifDmaEnable,
+                 MtkBtifWmtDiagBtifDmaEnable, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_TX, DMA_EN, &Snapshot->TxDmaEnable,
+                 MtkBtifWmtDiagTxDmaEnable, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_TX, DMA_INT_EN, &Snapshot->TxInterruptEnable,
+                 MtkBtifWmtDiagTxInterruptEnable, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_TX, DMA_VFF_WPT, &Snapshot->TxWpt,
+                 MtkBtifWmtDiagTxWpt, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_TX, DMA_VFF_RPT, &Snapshot->TxRpt,
+                 MtkBtifWmtDiagTxRpt, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_TX, DMA_VFF_VALID_SIZE, &Snapshot->TxValid,
+                 MtkBtifWmtDiagTxValid, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_TX, DMA_VFF_LEFT_SIZE, &Snapshot->TxLeft,
+                 MtkBtifWmtDiagTxLeft, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_RX, DMA_EN, &Snapshot->RxDmaEnable,
+                 MtkBtifWmtDiagRxDmaEnable, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_RX, DMA_INT_EN, &Snapshot->RxInterruptEnable,
+                 MtkBtifWmtDiagRxInterruptEnable, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_RX, DMA_VFF_WPT, &Snapshot->RxWpt,
+                 MtkBtifWmtDiagRxWpt, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_RX, DMA_VFF_RPT, &Snapshot->RxRpt,
+                 MtkBtifWmtDiagRxRpt, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_RX, DMA_VFF_VALID_SIZE, &Snapshot->RxValid,
+                 MtkBtifWmtDiagRxValid, &Snapshot->ReadMask);
+    SnapshotRead(Dma, REGION_RX, DMA_VFF_LEFT_SIZE, &Snapshot->RxLeft,
+                 MtkBtifWmtDiagRxLeft, &Snapshot->ReadMask);
+    return Snapshot->ReadMask == MtkBtifWmtDiagAllReads ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+}
+
 NTSTATUS MtkBtifDmaRearmRx(MTK_BTIF_DMA *Dma)
 {
     NTSTATUS Status;
