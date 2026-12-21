@@ -130,6 +130,10 @@ def build(kit, output):
                     key = 'payload/' + src + '/' + p.relative_to(stage/dest).as_posix()
                     if digest(p) != hashes[key]:
                         raise ValueError(f'copy mismatch {key}')
+        for name in ('Install.cmd', 'README.md', 'Remove-Old.ps1', 'Stage-Set.ps1',
+                     'Enable-T70Debug.ps1', 'Collect-T70Debug.cmd', 'Collect-T70Debug.ps1',
+                     'Disable-T70Debug.cmd', 'Disable-T70Debug.ps1'):
+            shutil.copy2(HERE / 'WoaUpdate' / name, stage / name)
         data, count = INDEX['write_update_files'](stage)
         if count != len(packages):
             raise ValueError('package count changed while staging')

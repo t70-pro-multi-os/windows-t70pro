@@ -9,6 +9,10 @@ set "T70INSTALLMODE="
 if /i "%~1"=="/repair-radios" set "T70INSTALLMODE=-RepairRadios"
 "%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HERE%Stage-Set.ps1" %T70INSTALLMODE%
 set "RC=%errorlevel%"
+if "%RC%"=="0" (
+  "%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HERE%Enable-T70Debug.ps1"
+  if errorlevel 1 echo WARNING. Driver tracing could not be enabled; the driver set was staged.
+)
 if not "%RC%"=="0" echo FAILED. Do not flash a new boot image.
 pause
 exit /b %RC%

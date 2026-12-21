@@ -1,6 +1,22 @@
 # WoaUpdate
 
 Run `Install.cmd` as administrator from the single `C:\WoaUpdate` folder.
+The installer enables verbose kernel debug tracing for the next boot.
+It records `DbgPrint` and `DbgPrintEx` output from the IHV driver categories
+in a circular ETW file, including trace-level messages. The trace is limited
+to 16 MB per boot and keeps at most two boot files.
+
+After the failed start, run `Collect-T70Debug.cmd` as administrator before
+restarting. It stops and flushes the kernel trace, copies the ETL, converts it
+to XML, and exports the System, Kernel-PnP, WLAN and WWAN event logs plus the
+SetupAPI log to `C:\T70Debug\<timestamp>`. From Ubuntu Touch, the same files
+are available under the Windows volume's `T70Debug` folder after Windows has
+shut down.
+
+Run `Disable-T70Debug.cmd` as administrator after the drivers are stable. It
+stops the current trace and restores the debug filter and logger values that
+were present before tracing was enabled.
+
 Windows stages the set, then makes matching packages available at shutdown.
 Use Restart to boot the existing firmware first. Success means Windows
 accepted the set. Check the actual device versions after restart.

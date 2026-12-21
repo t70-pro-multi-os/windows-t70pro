@@ -55,7 +55,9 @@ PACKAGES = {
     "MtkCameraHub": ("MtkCamera/MtkCameraHub", None), "MtkCamera": ("MtkCamera/MtkCamera", None),
 }
 GPU_IDS = {"maliwddm": "HANA678E", "mtkvcu": "HANA67C8"}
-TEMPLATE = ("Install.cmd", "README.md", "Remove-Old.ps1", "Stage-Set.ps1")
+TEMPLATE = ("Install.cmd", "README.md", "Remove-Old.ps1", "Stage-Set.ps1",
+            "Enable-T70Debug.ps1", "Collect-T70Debug.cmd", "Collect-T70Debug.ps1",
+            "Disable-T70Debug.cmd", "Disable-T70Debug.ps1")
 
 
 def die(message):
