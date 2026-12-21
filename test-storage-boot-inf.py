@@ -86,7 +86,7 @@ assert "bootflags" not in urs_service
 
 assert has_id(usb_connector, "HANA67B2") and not has_id(usb_connector, "HANA67AC")
 assert section(usb_connector, "Version").get("class") == "UCM"
-assert section(usb_connector, "Version").get("driverver") == "12/20/2026,0.1.0.9"
+assert section(usb_connector, "Version").get("driverver") == "12/21/2026,0.1.0.10"
 connector_service = section(usb_connector, "Service")
 assert connector_service.get("starttype") == "3"
 assert connector_service.get("dependencies") == "UcmCx0101"
