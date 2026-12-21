@@ -3,8 +3,9 @@
 Run `Install.cmd` as administrator from the single `C:\WoaUpdate` folder.
 The installer enables verbose kernel debug tracing for the next boot.
 It records `DbgPrint` and `DbgPrintEx` output from the IHV driver categories
-in a circular ETW file, including trace-level messages. The trace is limited
-to 16 MB per boot and keeps at most two boot files.
+in an ETW file, including trace-level messages. The default file is a 16 MB
+circular log with at most two boot files; existing GlobalLogger file settings
+are preserved.
 
 After the failed start, run `Collect-T70Debug.cmd` as administrator before
 restarting. It stops and flushes the kernel trace, copies the ETL, converts it

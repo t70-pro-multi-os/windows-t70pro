@@ -66,15 +66,26 @@ $Mask = [BitConverter]::ToUInt32($Flags, 0) -bor [uint32]0x00040000
 [Array]::Copy([BitConverter]::GetBytes($Mask), 0, $Flags, 0, 4)
 $Global.SetValue('Start', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
 $Global.SetValue('EnableKernelFlags', $Flags, [Microsoft.Win32.RegistryValueKind]::Binary)
-$Global.SetValue('FileName', (Join-Path $LogDirectory 'T70Pro-Debug.etl'),
-    [Microsoft.Win32.RegistryValueKind]::String)
-$Global.SetValue('LogFileMode', 2, [Microsoft.Win32.RegistryValueKind]::DWord)
-$Global.SetValue('MaxFileSize', 16, [Microsoft.Win32.RegistryValueKind]::DWord)
-$Global.SetValue('FileMax', 2, [Microsoft.Win32.RegistryValueKind]::DWord)
-$Global.SetValue('BufferSize', 64, [Microsoft.Win32.RegistryValueKind]::DWord)
-$Global.SetValue('MinimumBuffers', 16, [Microsoft.Win32.RegistryValueKind]::DWord)
-$Global.SetValue('MaximumBuffers', 32, [Microsoft.Win32.RegistryValueKind]::DWord)
-$Global.SetValue('FlushTimer', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+if ([string]::IsNullOrWhiteSpace([string]$Global.GetValue('FileName', $null))) {
+    $Global.SetValue('FileName', (Join-Path $LogDirectory 'T70Pro-Debug.etl'),
+        [Microsoft.Win32.RegistryValueKind]::String)
+}
+$LogMode = $Global.GetValue('LogFileMode', $null)
+if ($null -eq $LogMode -or [int]$LogMode -eq 0) {
+    $Global.SetValue('LogFileMode', 2, [Microsoft.Win32.RegistryValueKind]::DWord)
+}
+foreach ($Setting in @(
+    @{ Name = 'MaxFileSize'; Value = 16 },
+    @{ Name = 'FileMax'; Value = 2 },
+    @{ Name = 'BufferSize'; Value = 64 },
+    @{ Name = 'MinimumBuffers'; Value = 16 },
+    @{ Name = 'MaximumBuffers'; Value = 32 },
+    @{ Name = 'FlushTimer'; Value = 1 }
+)) {
+    if ($null -eq $Global.GetValue($Setting.Name, $null)) {
+        $Global.SetValue($Setting.Name, [int]$Setting.Value, [Microsoft.Win32.RegistryValueKind]::DWord)
+    }
+}
 $Global.Close()
 
 $Filter = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($FilterPath)
@@ -82,5 +93,5 @@ foreach ($Name in $FilterNames) {
     $Filter.SetValue($Name, -1, [Microsoft.Win32.RegistryValueKind]::DWord)
 }
 $Filter.Close()
-Write-Output 'Verbose DbgPrint ETW capture is enabled for the next boot (16 MB circular file, two boot files).'
+Write-Output 'Verbose DbgPrint ETW capture is enabled for the next boot; existing GlobalLogger file settings are preserved.'
 
