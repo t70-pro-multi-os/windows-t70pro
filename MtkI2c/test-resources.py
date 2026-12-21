@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Compile the exact production resource validator with host-only WDF mocks."""
+"""Compile the production PnP and SPB resource validators with host mocks."""
 import os
 from pathlib import Path
 import subprocess,tempfile
@@ -9,6 +9,8 @@ source=(root/'Driver.c').read_text()
 start=source.index('static BOOLEAN FunctionConfig(')
 end=source.index('\nstatic void ReleaseResources(',start)
 function=source[start:end]
+connect=source[source.index('NTSTATUS TargetConnect('):source.index('\nvoid RequestCancel(')]
+descriptor=source[source.index('#pragma pack(push,1)'):source.index('#pragma pack(pop)')+len('#pragma pack(pop)')]
 harness=r'''
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +20,43 @@ typedef uint32_t ULONG; typedef uint64_t ULONGLONG; typedef int32_t NTSTATUS; ty
 typedef void *WDFCMRESLIST;
 #define STATUS_SUCCESS 0
 #define STATUS_DEVICE_CONFIGURATION_ERROR (-1)
+#define STATUS_INVALID_PARAMETER (-2)
+#define STATUS_NOT_SUPPORTED (-3)
+typedef uint8_t UCHAR;
+typedef uint16_t USHORT;
+#define RH_QUERY_CONNECTION_PROPERTIES_OUTPUT_VERSION 1
+#define SERIAL_BUS_DESCRIPTOR 0x8e
+#define SERIAL_BUS_DESCRIPTOR_REVISION_V2 2
+#define SERIAL_BUS_I2C_DESCRIPTOR_TYPE 1
+#define SERIAL_BUS_DESCRIPTOR_REVISION 1
+#define DbgPrintEx(...) ((void)0)
+#define RtlEqualMemory(A,B,N) (memcmp((A),(B),(N))==0)
+
+/* Resource Hub descriptor layout from reshub.h. */
+#pragma pack(push,1)
+typedef struct {
+ UCHAR Tag;
+ USHORT Length;
+ UCHAR RevisionId, ResourceSourceIndex, SerialBusType, GeneralFlags;
+ USHORT TypeSpecificFlags;
+ UCHAR TypeSpecificRevisionId;
+ USHORT TypeDataLength;
+} PNP_SERIAL_BUS_DESCRIPTOR;
+#pragma pack(pop)
+typedef struct {
+ ULONG Version, PropertiesLength;
+ UCHAR ConnectionProperties[64];
+} RH_PROPERTIES, *PRH_QUERY_CONNECTION_PROPERTIES_OUTPUT_BUFFER;
+typedef struct { ULONG Address, Speed; } TARGET_CONTEXT;
+typedef struct { BOOLEAN I2c6; } MOCK_DEVICE, *WDFDEVICE;
+typedef struct { RH_PROPERTIES Properties; TARGET_CONTEXT Context; } MOCK_TARGET, *SPBTARGET;
+typedef struct { void *ConnectionParameters; } SPB_CONNECTION_PARAMETERS;
+#define SPB_CONNECTION_PARAMETERS_INIT(P) (*(P)=(SPB_CONNECTION_PARAMETERS){0})
+#define DeviceContext(D) (D)
+#define TargetContext(T) (&(T)->Context)
+static void SpbTargetGetConnectionParameters(SPBTARGET T, SPB_CONNECTION_PARAMETERS *P) {
+ P->ConnectionParameters=&T->Properties;
+}
 #define CmResourceTypeMemory 1
 #define CmResourceTypeInterrupt 2
 #define CmResourceTypeConnection 3
@@ -66,7 +105,39 @@ static void Setup(unsigned Instance) {
  }
 }
 static void WithFunctionConfig(void) { Count[0]=Count[1]=4; }
+static void CheckTarget(BOOLEAN I2c6, UCHAR Flags, USHORT Address, ULONG Speed,
+                        const char *Source, NTSTATUS Expected) {
+ const size_t SourceLength=strlen(Source)+1;
+ I2C_DESCRIPTOR Descriptor={0};
+ Descriptor.Bus.Tag=SERIAL_BUS_DESCRIPTOR;
+ Descriptor.Bus.Length=(USHORT)(sizeof(Descriptor)+SourceLength-3);
+ Descriptor.Bus.RevisionId=SERIAL_BUS_DESCRIPTOR_REVISION_V2;
+ Descriptor.Bus.SerialBusType=SERIAL_BUS_I2C_DESCRIPTOR_TYPE;
+ Descriptor.Bus.GeneralFlags=Flags;
+ Descriptor.Bus.TypeSpecificRevisionId=SERIAL_BUS_DESCRIPTOR_REVISION;
+ Descriptor.Bus.TypeDataLength=6;
+ Descriptor.Speed=Speed;
+ Descriptor.Address=Address;
+ MOCK_DEVICE Device={.I2c6=I2c6};
+ MOCK_TARGET Target={0};
+ Target.Properties.Version=RH_QUERY_CONNECTION_PROPERTIES_OUTPUT_VERSION;
+ Target.Properties.PropertiesLength=(ULONG)(sizeof(Descriptor)+SourceLength);
+ memcpy(Target.Properties.ConnectionProperties,&Descriptor,sizeof(Descriptor));
+ memcpy(Target.Properties.ConnectionProperties+sizeof(Descriptor),Source,SourceLength);
+ CHECK(TargetConnect(&Device,&Target)==Expected);
+ if (Expected==STATUS_SUCCESS) CHECK(Target.Context.Address==Address && Target.Context.Speed==Speed);
+}
 int main(void) {
+ /* BAT0's current and older AML connection descriptors. */
+ CheckTarget(1,6,0x6a,400000,"\\_SB.I2C6",STATUS_SUCCESS);
+ CheckTarget(1,6,0x6a,400000,"\\_SB_.I2C6",STATUS_SUCCESS);
+ CheckTarget(1,6,0x6a,100000,"\\_SB.I2C6",STATUS_SUCCESS);
+ CheckTarget(1,6,0x4e,400000,"\\_SB.I2C6",STATUS_SUCCESS);
+ CheckTarget(1,6,0x6a,400001,"\\_SB.I2C6",STATUS_NOT_SUPPORTED);
+ CheckTarget(1,6,0x6a,400000,"\\_SB.I2C5",STATUS_NOT_SUPPORTED);
+ CheckTarget(0,6,0x6a,400000,"\\_SB.I2C6",STATUS_NOT_SUPPORTED);
+ CheckTarget(1,6,0x50,400000,"\\_SB.I2C6",STATUS_NOT_SUPPORTED);
+ CheckTarget(0,2,0x50,400000,"\\_SB.I2C5",STATUS_SUCCESS);
  for(unsigned I=0;I<INSTANCES;I++) {
   Setup(I); CHECK(ResourcesValid((void*)1,(void*)2)==0);
   Setup(I);WithFunctionConfig();CHECK(ResourcesValid((void*)1,(void*)2)==0);
@@ -109,6 +180,6 @@ int main(void) {
 }
 '''
 with tempfile.TemporaryDirectory(prefix='woa-i2c-resources-') as d:
- c=Path(d)/'test.c';exe=Path(d)/'test';c.write_text(harness+function+tests)
+ c=Path(d)/'test.c';exe=Path(d)/'test';c.write_text('\n'.join((harness,descriptor,connect,function,tests)))
  subprocess.run([os.environ.get('CC','clang'),'-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all',str(c),'-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True)

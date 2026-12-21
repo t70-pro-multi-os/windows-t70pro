@@ -192,15 +192,23 @@ NTSTATUS TargetConnect(WDFDEVICE Device,SPBTARGET Target) {
   Source=(const UCHAR *)(I+1); SourceLength=Bytes-sizeof(*I);
   if (!Source[0] || Source[SourceLength-1]) return STATUS_INVALID_PARAMETER;
   for (J=0;J<SourceLength-1;J++) if (!Source[J]) return STATUS_INVALID_PARAMETER;
-  // Acpi.sys can share the TCPC and charger with their Windows client.
-  // Keep every other target exclusive, including these addresses on other buses.
+  /* The T70's shared I2C6 targets are the HUSB311 and SC89890H. Use the
+   * connection speed from ACPI for transfers, as documented for SpbCx.
+   * The stock MT6789 DT runs both devices on I2C6 at 400 kHz. */
+  const BOOLEAN PowerTarget=DeviceContext(Device)->I2c6 &&
+      (I->Address==0x4e || I->Address==0x6a);
   if (I->Bus.GeneralFlags==6 &&
-      (!DeviceContext(Device)->I2c6 ||
+      (!PowerTarget ||
        !((SourceLength==sizeof(I2c6Path) && RtlEqualMemory(Source,I2c6Path,sizeof(I2c6Path))) ||
-         (SourceLength==sizeof(I2c6PaddedPath) && RtlEqualMemory(Source,I2c6PaddedPath,sizeof(I2c6PaddedPath)))) ||
-       !((I->Address==0x4e && I->Speed==400000) || (I->Address==0x6a && I->Speed==100000))))
+         (SourceLength==sizeof(I2c6PaddedPath) && RtlEqualMemory(Source,I2c6PaddedPath,sizeof(I2c6PaddedPath))))))
     return STATUS_NOT_SUPPORTED;
-  T->Address=I->Address; T->Speed=I->Speed; return STATUS_SUCCESS;
+  T->Address=I->Address;
+  T->Speed=I->Speed;
+  if (PowerTarget)
+    DbgPrintEx(DPFLTR_IHVBUS_ID, DPFLTR_TRACE_LEVEL,
+               "MtkI2c: I2C6 connect address=0x%02x speed=%lu Hz shared=%u\n",
+               (unsigned)T->Address, T->Speed, (unsigned)(I->Bus.GeneralFlags==6));
+  return STATUS_SUCCESS;
 }
 void RequestCancel(WDFREQUEST Request) {
   REQUEST_CONTEXT *R=RequestContext(Request);
