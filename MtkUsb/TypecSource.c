@@ -83,15 +83,16 @@ TcReadPort(USB_TC *Tc, TC_PORT *Port)
   return 0;
 }
 
-/* A port presenting Rp: the source role, or the VCONN source role on either
- * plug orientation. */
+/* An unowned fixed Rp or open presentation needs Rd to detect a charger.
+ * The HUSB311 ROLE_CONTROL CC fields encode Rd as 2 and open as 3. */
 static int
-TcRpRole(uint8_t Role)
+TcNeedsSinkRole(uint8_t Role)
 {
   if ((Role & MTK_HUSB311_TYPEC_ROLE_RP_LEVEL_MASK) == MTK_HUSB311_TYPEC_ROLE_RP_LEVEL_MASK)
     return 0;
   Role &= (uint8_t)~MTK_HUSB311_TYPEC_ROLE_RP_LEVEL_MASK;
-  return (Role == TC_SOURCE_ROLE) || (Role == MTK_HUSB311_TYPEC_ROLE_VCONN_CC1) ||
+  return (Role == MTK_HUSB311_TYPEC_ROLE_OPEN_FIELDS) ||
+         (Role == TC_SOURCE_ROLE) || (Role == MTK_HUSB311_TYPEC_ROLE_VCONN_CC1) ||
          (Role == MTK_HUSB311_TYPEC_ROLE_VCONN_CC2);
 }
 
@@ -1163,8 +1164,8 @@ TcInit(USB_TC *Tc)
     }
     return TcEnterReleasing(Tc, 0U);
   }
-  if (TcRpRole(Port.Role) && !TcVbus(&Port)) {
-    /* Rp without a source: no charger could ever see a sink here. */
+  if (TcNeedsSinkRole(Port.Role) && !TcVbus(&Port)) {
+    /* Restore Rd before a charger is expected to enable VBUS. */
     Tc->Adopted = 1U;
     return TcEnterReleasing(Tc, 1U);
   }
@@ -1630,7 +1631,7 @@ TcRestoreSink(USB_TC *Tc)
     return 1;
   }
   if (TcRead8(Tc, TC_REG_ROLE, &Role) || TcRead8(Tc, TC_REG_HEADER, &Header)) return 1;
-  if (TcRpRole(Role)) {
+  if (TcNeedsSinkRole(Role)) {
     if (Tc->Io.WriteTcpc(Tc->Io.Context, TC_REG_ROLE, TC_SINK_ROLE) ||
         TcRead8(Tc, TC_REG_ROLE, &Role) || (Role != TC_SINK_ROLE)) {
       return 1;

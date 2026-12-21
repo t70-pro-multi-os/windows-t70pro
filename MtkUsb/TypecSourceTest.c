@@ -857,6 +857,15 @@ TestInherited(void)
   Board.Tcpc[0x1a] = 0x05U;
   CHECK(RunUntil(UsbTcIdle, 1000) && Board.Tcpc[0x1a] == 0x0aU && !Board.ChargerWrites);
 
+  /* An open handoff must present Rd before a connected charger supplies VBUS. */
+  Setup();
+  Board.Tcpc[0x1a] = 0x2fU;
+  Board.Partner = PartnerCharger1;
+  CHECK(!Vbus());
+  CHECK(RunUntil(UsbTcIdle, 1000) && SinkPresentation() && Vbus());
+  CHECK(!Tc.Probes && !Board.ChargerWrites && !Board.PinWrites);
+  Board.Partner = PartnerNone;
+
   /* A charger register reset sets OTG_CONFIG again while idle. */
   Run(3000);
   Board.Sc[3] = 0x3aU;
