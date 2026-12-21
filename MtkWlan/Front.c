@@ -249,13 +249,14 @@ int32_t FrontD0Entry(FRONT *Front)
     }
     if (Status == FRONT_STATUS_SUCCESS) {
         Mark(Front, MtkWlanFrontCoreStart);
-        uint32_t Stage = MtkWlanStageNone;
+        uint32_t Stage = MtkWlanStageNone, CoreDetail = 0;
         MTK_WLAN_CAPABILITIES Caps;
         Zero(&Caps, sizeof(Caps));
-        MTK_WLAN_STATUS Core = MtkWlanCoreStart(Front->Core, Adie, Image, ImageBytes, &Caps, &Stage);
+        MTK_WLAN_STATUS Core = MtkWlanCoreStart(Front->Core, Adie, Image, ImageBytes, &Caps,
+                                               &Stage, &CoreDetail);
         Front->DmaQuiesced = MtkWlanCoreDmaQuiesced(Front->Core);
         Front->Diag.CoreStage = Stage;
-        Detail = (Stage & 0xffffU) | ((uint32_t)Core << 16);
+        Detail = CoreDetail;
         Status = CoreStatus(Core);
         if (Status == FRONT_STATUS_SUCCESS) {
             if (Caps.ChannelCount > MTK_WLAN_MAX_CHANNELS) {

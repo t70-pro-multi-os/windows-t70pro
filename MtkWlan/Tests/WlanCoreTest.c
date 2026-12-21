@@ -141,8 +141,9 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     MTK_WLAN_EVENTS Events = {&Seen, Bss, Scan, Sae, Joined, Left, Receive, Transmitted, Quality, Fault};
     assert(MtkWlanCoreInit(Core, &Platform, &Events, &Region) == MtkWlanOk);
     MTK_WLAN_CAPABILITIES Caps;
-    uint32_t Stage = UINT32_MAX;
-    assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage) == MtkWlanOk);
+    uint32_t Stage = UINT32_MAX, Detail = UINT32_MAX;
+    assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanOk);
+    assert(Detail != UINT32_MAX);
     assert(Stage == MtkWlanStageRunning && !memcmp(Caps.PermanentAddress, Model->Mac, 6));
     assert(MtkWlanSetAddress(Core, Model->Mac) == MtkWlanOk);
 
@@ -317,8 +318,9 @@ static void ExerciseInterruptProtocol(const uint8_t *Image, size_t Bytes, uint32
     assert(MtkWlanCoreService(Core, 1) == MtkWlanNotReady && !INT_MSK(Model));
 
     MTK_WLAN_CAPABILITIES Caps;
-    uint32_t Stage = UINT32_MAX;
-    assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage) == MtkWlanOk);
+    uint32_t Stage = UINT32_MAX, Detail = UINT32_MAX;
+    assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanOk);
+    assert(Detail != UINT32_MAX);
     assert(Model->InterruptEnabled && INT_MSK(Model) == ARMED);
     // A completion latched while the front end is not yet running: the ISR
     // masks, and the line stays low until the first service.

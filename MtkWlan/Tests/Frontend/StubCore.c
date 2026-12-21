@@ -25,12 +25,14 @@ MTK_WLAN_STATUS MtkWlanCoreInit(MTK_WLAN_CORE *Core, const MTK_WLAN_PLATFORM *Pl
 }
 
 MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie, const uint8_t *RamImage,
-                                 size_t RamBytes, MTK_WLAN_CAPABILITIES *Capabilities, uint32_t *Stage)
+                                 size_t RamBytes, MTK_WLAN_CAPABILITIES *Capabilities,
+                                 uint32_t *Stage, uint32_t *Detail)
 {
     (void)Core; (void)Adie; (void)RamImage; (void)RamBytes; (void)Capabilities;
     if (Stage) {
         *Stage = MtkWlanStageNone;
     }
+    if (Detail) *Detail = 0;
     return MtkWlanNotReady;
 }
 

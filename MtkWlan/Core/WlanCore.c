@@ -66,12 +66,15 @@ static MTK_WLAN_STATUS PowerOffRunning(MTK_WLAN_CORE *Core)
 
 MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
                                  const uint8_t *RamImage, size_t RamBytes,
-                                 MTK_WLAN_CAPABILITIES *Capabilities, uint32_t *Stage)
+                                 MTK_WLAN_CAPABILITIES *Capabilities, uint32_t *Stage,
+                                 uint32_t *DetailOut)
 {
     WLAN_FW_PLAN Plan;
     uint32_t Detail = 0, At = MtkWlanStageFirmwarePlan;
     MTK_WLAN_STATUS Status;
     Fail(Stage, MtkWlanStageNone);
+    if (DetailOut)
+        *DetailOut = 0;
     if (!Core || !Core->Initialized || !RamImage || !Capabilities)
         return MtkWlanInvalid;
     if (Core->Started || Core->Touched)
@@ -127,12 +130,16 @@ MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
     Core->InStart = false;
     if (Status != MtkWlanOk) {
         Fail(Stage, At);
+        if (DetailOut)
+            *DetailOut = Detail;
         (void)MtkWlanCoreStop(Core);
         return Status;
     }
     Core->Started = true;
     Core->RadioOn = true;
     *Capabilities = Core->Caps;
+    if (DetailOut)
+        *DetailOut = Detail;
     Fail(Stage, MtkWlanStageRunning);
     return MtkWlanOk;
 }

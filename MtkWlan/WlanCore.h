@@ -248,10 +248,12 @@ MTK_WLAN_STATUS MtkWlanCoreInit(MTK_WLAN_CORE *Core, const MTK_WLAN_PLATFORM *Pl
 /* Driver own, WFDMA, firmware download (Adie selects the image the caller
  * passes: 0x6631 -> WIFI_RAM_CODE_soc2_2_1d_1.bin, 0x6635 -> ..._1e_1.bin),
  * firmware ready, NIC capability and the default configuration. On failure
- * the core is stopped and *Stage names the failed step. */
+ * the core is stopped; *Stage names the failed step and *Detail carries the
+ * core's source-defined detail for that step. */
 MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
                                  const uint8_t *RamImage, size_t RamBytes,
-                                 MTK_WLAN_CAPABILITIES *Capabilities, uint32_t *Stage);
+                                 MTK_WLAN_CAPABILITIES *Capabilities, uint32_t *Stage,
+                                 uint32_t *Detail);
 /* Stops WFDMA, masks interrupts and returns firmware own. Idempotent;
  * safe after a failed Start and from the CONN revoke callback. */
 MTK_WLAN_STATUS MtkWlanCoreStop(MTK_WLAN_CORE *Core);

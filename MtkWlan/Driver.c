@@ -25,7 +25,8 @@
  *   MtkWlanStage    REG_DWORD stage where the last start ended (Started = 0)
  *   MtkWlanStatus   REG_DWORD its NTSTATUS
  *   MtkWlanDetail   REG_DWORD stage detail (Started: A-die; Interface: the
- *                   query status; CoreStart: core stage | core status << 16)
+ *                   query status; CoreInit: MTK_WLAN_STATUS; CoreStart:
+ *                   core-provided source detail)
  *   MtkWlanDiag     REG_BINARY counters, layout in Diag.h
  *   MtkWlanAddress  REG_BINARY 6 bytes, the locally administered address used
  *                   when the firmware reports none

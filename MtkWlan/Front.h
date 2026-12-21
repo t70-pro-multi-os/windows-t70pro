@@ -50,7 +50,7 @@ typedef enum {
     MtkWlanFrontLease,              /* WCN0 lease: CONN running, aperture and A-die */
     MtkWlanFrontFirmware,           /* read WIFI_RAM_CODE for the A-die, detail = A-die */
     MtkWlanFrontCoreInit,           /* MtkWlanCoreInit */
-    MtkWlanFrontCoreStart,          /* MtkWlanCoreStart, detail = MTK_WLAN_STAGE */
+    MtkWlanFrontCoreStart,          /* MtkWlanCoreStart; detail = core-provided detail */
     MtkWlanFrontAddress,            /* MAC address choice and MtkWlanSetAddress */
     MtkWlanFrontStageCount
 } MTK_WLAN_FRONT_STAGE;
