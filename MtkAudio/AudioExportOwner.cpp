@@ -66,10 +66,34 @@ public:
  STDMETHODIMP_(void) Silence(void *P,ULONG N)override{Work W(L.Owner);if(!W.Entered){return;}Target->Silence(P,N);}
 };
 class Channel final:public IDmaChannel {
- Life L;PDMACHANNEL Target;
+ Life L;PDMACHANNEL Target;volatile LONG PublicRefs=1;
+ void DropLifetime(){
+  LONG N=InterlockedDecrement(&L.Refs);if(!N){auto P=L.Parent;Target->Release();
+   this->~Channel();ExFreePoolWithTag(this,Tag);P->Release();}
+ }
 public:
  Channel(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PDMACHANNEL T):L(O,P),Target(T){T->AddRef();}
- COMMON(Channel,IDmaChannel,ChannelId,false)
+ static void *operator new(size_t,void *P)noexcept{return P;}
+ STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID I,void **Out)override{
+  if(!Out)return STATUS_INVALID_PARAMETER;*Out=nullptr;
+  if(!Same(I,Unknown)&&!Same(I,ChannelId))return STATUS_NOINTERFACE;
+  if(!AddRef())return STATUS_DEVICE_NOT_READY;*Out=static_cast<IDmaChannel *>(this);return STATUS_SUCCESS;
+ }
+ STDMETHODIMP_(ULONG) AddRef()override{
+  LONG P=InterlockedCompareExchange(&PublicRefs,0,0);
+  for(;;){if(P<=0)return 0;InterlockedIncrement(&L.Refs);
+   LONG Old=InterlockedCompareExchange(&PublicRefs,P+1,P);if(Old==P)return (ULONG)(P+1);
+   DropLifetime();P=Old;}
+ }
+ STDMETHODIMP_(ULONG) Release()override{
+  LONG P=InterlockedCompareExchange(&PublicRefs,0,0);
+  for(;;){if(P<=0)return 0;LONG Old=InterlockedCompareExchange(&PublicRefs,P-1,P);
+   if(Old==P){P--;break;}P=Old;}
+  if(P==0)InterlockedDecrement(&L.Owner->Gate);
+  DropLifetime();return (ULONG)P;
+ }
+ void PinPrivate(){InterlockedIncrement(&L.Refs);}
+ void UnpinPrivate(){DropLifetime();}
  STDMETHODIMP_(NTSTATUS) AllocateBuffer(ULONG N,PPHYSICAL_ADDRESS A)override{Work W(L.Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Target->AllocateBuffer(N,A);}
  STDMETHODIMP_(void) FreeBuffer()override{Work W(L.Owner);if(!W.Entered){return;}Target->FreeBuffer();}
  STDMETHODIMP_(ULONG) TransferCount()override{Work W(L.Owner);if(!W.Entered){return 0;}return Target->TransferCount();}
@@ -98,7 +122,7 @@ struct Collection {
 };
 struct Member {
  Member *Next;
- PUNKNOWN Parent;PSERVICEGROUP Group;PSERVICESINK Original;
+ PUNKNOWN Parent;PSERVICEGROUP Group;PSERVICESINK Original;Channel *ChannelProxy;
  MTK_AUDIO_SERVICE_SINK_OWNER Registration;
  volatile LONG RemoveRequested,AddDone,Closed;
 };
@@ -120,17 +144,18 @@ static NTSTATUS Remove(Member *M){
  return S;
 }
 static void FreeMember(Member *M){
- auto P=M->Parent;auto G=M->Group;auto S=M->Original;
+ auto P=M->Parent;auto G=M->Group;auto S=M->Original;auto D=M->ChannelProxy;
  bool Released=InterlockedCompareExchange(&M->Closed,0,0)==2;
- ExFreePoolWithTag(M,Tag);if(!Released){S->Release();G->Release();}P->Release();
+ ExFreePoolWithTag(M,Tag);if(!Released){S->Release();G->Release();}if(D)D->UnpinPrivate();P->Release();
 }
-static NTSTATUS Add(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP G,PSERVICESINK S){
- if(!S||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+static NTSTATUS Add(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP G,PSERVICESINK S,Channel *ChannelProxy){
+ if(!S||!ChannelProxy||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Collection Guard(O);if(!Guard.Entered)return STATUS_DEVICE_NOT_READY;
  auto M=static_cast<Member *>(ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(Member),Tag));
  if(!M)return STATUS_INSUFFICIENT_RESOURCES;
- memset(M,0,sizeof(*M));M->Parent=P;M->Group=G;M->Original=S;
+ memset(M,0,sizeof(*M));M->Parent=P;M->Group=G;M->Original=S;M->ChannelProxy=ChannelProxy;
  P->AddRef();G->AddRef();S->AddRef();
+ ChannelProxy->PinPrivate();
  Member *H=Head(O);
  for(;;){
   for(auto N=H;N;N=N->Next)if(!InterlockedCompareExchange(&N->Closed,0,0)&&N->Group==G&&N->Original==S){
@@ -154,12 +179,13 @@ static void RemoveMatching(MTK_AUDIO_EXPORT_OWNER *O,PSERVICEGROUP G,PSERVICESIN
   (void)Remove(M);
 }
 class Group final:public IServiceGroup {
- Life L;PSERVICEGROUP Target;
+ Life L;PSERVICEGROUP Target;Channel *ChannelProxy;
 public:
- Group(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP T):L(O,P),Target(T){T->AddRef();}
+ Group(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP T,Channel *D):L(O,P),Target(T),ChannelProxy(D){T->AddRef();D->PinPrivate();}
+ ~Group(){if(ChannelProxy)ChannelProxy->UnpinPrivate();}
  COMMON(Group,IServiceGroup,GroupId,Same(I,SinkId))
  STDMETHODIMP_(void) RequestService()override{Work W(L.Owner);if(!W.Entered){return;}Target->RequestService();}
- STDMETHODIMP_(NTSTATUS) AddMember(PSERVICESINK S)override{Work W(L.Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Add(L.Owner,L.Parent,Target,S);}
+ STDMETHODIMP_(NTSTATUS) AddMember(PSERVICESINK S)override{Work W(L.Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Add(L.Owner,L.Parent,Target,S,ChannelProxy);}
  STDMETHODIMP_(void) RemoveMember(PSERVICESINK S)override{RemoveMatching(L.Owner,Target,S);}
  STDMETHODIMP_(void) SupportDelayedService()override{Work W(L.Owner);if(!W.Entered){return;}Target->SupportDelayedService();}
  STDMETHODIMP_(void) RequestDelayedService(ULONGLONG N)override{Work W(L.Owner);if(!W.Entered){return;}Target->RequestDelayedService(N);}
@@ -185,7 +211,7 @@ NTSTATUS MtkAudioExportWrap(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,
  void *MG=MD?ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(Group),Tag):nullptr;
  if(!MG){if(MD)ExFreePoolWithTag(MD,Tag);if(MS)ExFreePoolWithTag(MS,Tag);
   for(unsigned I=0;I<3;I++)InterlockedDecrement(&O->Gate);return STATUS_INSUFFICIENT_RESOURCES;}
- auto WS=new(MS) Stream(O,P,S);auto WD=new(MD) Channel(O,P,D);auto WG=new(MG) Group(O,P,G);
+ auto WS=new(MS) Stream(O,P,S);auto WD=new(MD) Channel(O,P,D);auto WG=new(MG) Group(O,P,G,WD);
  WS->Hold(WD,WG);
  *OutS=WS;*OutD=WD;*OutG=WG;return STATUS_SUCCESS;
 }
