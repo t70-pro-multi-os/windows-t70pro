@@ -95,7 +95,7 @@ $DumpInventory = @('Existing Windows crash dumps (UTC timestamp, bytes, path)') 
     })
 $DumpInventory | Set-Content -LiteralPath (Join-Path $OutputDirectory 'CrashInventory.txt') -Encoding UTF8
 $DeviceDiagnostics = [System.Collections.Generic.List[string]]::new()
-$DeviceDiagnostics.Add('Mtk numeric device-parameter diagnostics (binary payloads omitted).')
+$DeviceDiagnostics.Add('Mtk numeric device-parameter diagnostics.')
 $EnumRoot = 'SYSTEM\CurrentControlSet\Enum\ACPI'
 $RegistryRoot = [Microsoft.Win32.Registry]::LocalMachine
 $HardwareRoot = $RegistryRoot.OpenSubKey($EnumRoot, $false)
@@ -114,7 +114,7 @@ if ($HardwareRoot) {
                 } elseif ($Kind -eq [Microsoft.Win32.RegistryValueKind]::QWord) {
                     $Value = [long]$Parameters.GetValue($Name)
                     $DeviceDiagnostics.Add(($HardwareId + '\' + $Instance + ' ' + $Name + '=0x' + $Value.ToString('X16')))
-                } elseif ($Name -eq 'MtkWlanDiag' -and $Kind -eq [Microsoft.Win32.RegistryValueKind]::Binary) {
+                } elseif ($Name -in @('MtkWlanDiag', 'MtkWlanFwdlDiag', 'MtkBtifWmtDiag', 'MtkBatteryDiag') -and $Kind -eq [Microsoft.Win32.RegistryValueKind]::Binary) {
                     $Value = [byte[]]$Parameters.GetValue($Name)
                     $DeviceDiagnostics.Add(($HardwareId + '\' + $Instance + ' ' + $Name + '=0x' + [BitConverter]::ToString($Value).Replace('-', '')))
                 }
@@ -132,7 +132,7 @@ Set-Content -LiteralPath (Join-Path $OutputDirectory 'README.txt') -Encoding UTF
     'The watchdog capture retains the ETL for DPC, ISR, scheduler, registry and disk I/O analysis.',
     'CrashInventory.txt lists existing crash dump timestamps.',
     'The EVTX files are exported Windows event channels; setupapi.dev.log records package selection.',
-    'DeviceDiagnostics.txt contains only Mtk numeric fields and the WLAN diagnostic record; other binary values are omitted.'
+    'DeviceDiagnostics.txt contains Mtk numeric fields and selected WLAN, BTIF and battery diagnostic records.'
 )
 Write-Output "T70 debug trace saved to $OutputDirectory"
 
