@@ -107,6 +107,7 @@ typedef struct {
     bool Faulted;                   /* a Fault event asked for a stop */
     bool Attempt;
     uint32_t Stage;
+    uint32_t CoreDetail;            /* source-defined detail from the last core start */
 } FRONT;
 
 void FrontInit(FRONT *Front, const FRONT_OS *Os, MTK_WLAN_CORE *Core,

@@ -220,6 +220,8 @@ int32_t FrontD0Entry(FRONT *Front)
     const uint8_t *Image = NULL;
     size_t ImageBytes = 0;
     Front->StartCleanupStatus = FRONT_STATUS_PENDING; /* no start unwind ran */
+    Front->CoreDetail = 0;
+    Front->Diag.CoreStage = MtkWlanStageNone;
     AttemptOpen(Front, MtkWlanFrontLease);
     int32_t Status = !Front->Prepared || Front->Leased || Front->Running || !Front->DmaQuiesced ?
         FRONT_STATUS_INVALID_DEVICE_STATE : Os->Acquire(Os->Context, &Adie);
@@ -255,6 +257,7 @@ int32_t FrontD0Entry(FRONT *Front)
         MTK_WLAN_STATUS Core = MtkWlanCoreStart(Front->Core, Adie, Image, ImageBytes, &Caps,
                                                &Stage, &CoreDetail);
         Front->DmaQuiesced = MtkWlanCoreDmaQuiesced(Front->Core);
+        Front->CoreDetail = CoreDetail;
         Front->Diag.CoreStage = Stage;
         Detail = CoreDetail;
         Status = CoreStatus(Core);

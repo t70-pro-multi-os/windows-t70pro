@@ -1129,6 +1129,9 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
     Wlan->LeaseReleaseStatus = STATUS_PENDING;
     NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontD0Entry(&Wlan->Front);
+    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_TRACE_LEVEL,
+               "MtkWlan: D0 core-stage=%lu status=0x%08lx detail=0x%08lx\n",
+               Wlan->Front.Diag.CoreStage, (ULONG)Status, Wlan->Front.CoreDetail);
     NTSTATUS Cleanup = Wlan->Removed ? STATUS_PENDING : Wlan->Front.StartCleanupStatus;
     NTSTATUS Release = Wlan->LeaseReleaseStatus;
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
