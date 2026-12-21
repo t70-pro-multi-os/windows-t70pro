@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Enable the documented Global Logger DbgPrint ETW flag for the next boot.
+# Configure the Global Logger for the next boot.
 # Registry values are saved once so Disable-T70Debug.ps1 can restore them.
 #requires -Version 5.1
 #requires -RunAsAdministrator
+[CmdletBinding()]
+param([switch]$Watchdog)
 $ErrorActionPreference = 'Stop'
 
 $GlobalPath = 'SYSTEM\CurrentControlSet\Control\WMI\GlobalLogger'
@@ -62,30 +64,42 @@ if ($null -eq $OldFlags) {
 } else {
     throw 'GlobalLogger EnableKernelFlags has an unsupported registry type.'
 }
-$Mask = [BitConverter]::ToUInt32($Flags, 0) -bor [uint32]0x00040000
+# EVENT_TRACE_PROPERTIES_V2.EnableFlags in evntrace.h.
+$KernelFlags = [uint32]0x00040000 # DbgPrint
+if ($Watchdog) {
+    # Registry, ReadyThread, disk I/O and I/O init, ISR, DPC, CSwitch,
+    # image load, thread and process. These share the debug trace clock.
+    $KernelFlags = $KernelFlags -bor [uint32]0x00020D77
+}
+$Mask = [BitConverter]::ToUInt32($Flags, 0) -bor $KernelFlags
 [Array]::Copy([BitConverter]::GetBytes($Mask), 0, $Flags, 0, 4)
-$Global.SetValue('Start', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
-$Global.SetValue('EnableKernelFlags', $Flags, [Microsoft.Win32.RegistryValueKind]::Binary)
-if ([string]::IsNullOrWhiteSpace([string]$Global.GetValue('FileName', $null))) {
-    $Global.SetValue('FileName', (Join-Path $LogDirectory 'T70Pro-Debug.etl'),
+$TraceName = if ($Watchdog) { 'T70Pro-Watchdog.etl' } else { 'T70Pro-Debug.etl' }
+if ($Watchdog -or [string]::IsNullOrWhiteSpace([string]$Global.GetValue('FileName', $null))) {
+    $Global.SetValue('FileName', (Join-Path $LogDirectory $TraceName),
         [Microsoft.Win32.RegistryValueKind]::String)
 }
 $LogMode = $Global.GetValue('LogFileMode', $null)
-if ($null -eq $LogMode -or [int]$LogMode -eq 0) {
+if ($Watchdog -or $null -eq $LogMode -or [int]$LogMode -eq 0) {
     $Global.SetValue('LogFileMode', 2, [Microsoft.Win32.RegistryValueKind]::DWord)
 }
+$MaxFileSize = if ($Watchdog) { 128 } else { 16 }
+$BufferSize = if ($Watchdog) { 128 } else { 64 }
+$MinimumBuffers = if ($Watchdog) { 32 } else { 16 }
+$MaximumBuffers = if ($Watchdog) { 128 } else { 32 }
 foreach ($Setting in @(
-    @{ Name = 'MaxFileSize'; Value = 16 },
+    @{ Name = 'MaxFileSize'; Value = $MaxFileSize },
     @{ Name = 'FileMax'; Value = 2 },
-    @{ Name = 'BufferSize'; Value = 64 },
-    @{ Name = 'MinimumBuffers'; Value = 16 },
-    @{ Name = 'MaximumBuffers'; Value = 32 },
+    @{ Name = 'BufferSize'; Value = $BufferSize },
+    @{ Name = 'MinimumBuffers'; Value = $MinimumBuffers },
+    @{ Name = 'MaximumBuffers'; Value = $MaximumBuffers },
     @{ Name = 'FlushTimer'; Value = 1 }
 )) {
-    if ($null -eq $Global.GetValue($Setting.Name, $null)) {
+    if ($Watchdog -or $null -eq $Global.GetValue($Setting.Name, $null)) {
         $Global.SetValue($Setting.Name, [int]$Setting.Value, [Microsoft.Win32.RegistryValueKind]::DWord)
     }
 }
+$Global.SetValue('EnableKernelFlags', $Flags, [Microsoft.Win32.RegistryValueKind]::Binary)
+$Global.SetValue('Start', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
 $Global.Close()
 
 $Filter = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($FilterPath)
@@ -93,5 +107,9 @@ foreach ($Name in $FilterNames) {
     $Filter.SetValue($Name, -1, [Microsoft.Win32.RegistryValueKind]::DWord)
 }
 $Filter.Close()
-Write-Output 'Verbose DbgPrint ETW capture is enabled for the next boot; existing GlobalLogger file settings are preserved.'
+if ($Watchdog) {
+    Write-Output 'Watchdog boot tracing enabled. Restart Windows and collect the trace after reproducing the delay.'
+} else {
+    Write-Output 'Verbose DbgPrint boot tracing enabled.'
+}
 

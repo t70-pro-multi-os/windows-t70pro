@@ -4,55 +4,96 @@
 #requires -RunAsAdministrator
 $ErrorActionPreference = 'Stop'
 
+$OutputRoot = Join-Path $env:SystemDrive 'T70Debug'
+$OutputDirectory = Join-Path $OutputRoot (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+
 $GlobalPath = 'SYSTEM\CurrentControlSet\Control\WMI\GlobalLogger'
 $Global = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($GlobalPath, $false)
-if ($null -eq $Global) { throw 'GlobalLogger is not configured. Run Install.cmd and restart first.' }
-$TracePath = $Global.GetValue('FileName', $null,
-    [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-$Global.Close()
-if ([string]::IsNullOrWhiteSpace([string]$TracePath)) {
-    $TracePath = Join-Path $env:SystemRoot 'System32\LogFiles\WMI\GlobalLogger.etl'
+if ($Global) {
+    try {
+        $TracePath = [string]$Global.GetValue('FileName', $null,
+            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $Global.Close()
+    }
+    if ([string]::IsNullOrWhiteSpace($TracePath)) {
+        $TracePath = Join-Path $env:SystemRoot 'System32\LogFiles\WMI\GlobalLogger.etl'
+    }
+    $TracePath = [Environment]::ExpandEnvironmentVariables($TracePath)
+    $TraceDirectory = Split-Path -Parent $TracePath
+    $TraceName = Split-Path -Leaf $TracePath
+    $Logman = Join-Path $env:SystemRoot 'System32\logman.exe'
+    cmd.exe /d /c "`"$Logman`" stop `"NT Kernel Logger`" -ets >nul 2>&1"
+    $Candidates = @(Get-ChildItem -LiteralPath $TraceDirectory -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq $TraceName -or $_.Name.StartsWith($TraceName + '.') } |
+        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 2)
+    if (-not $Candidates.Count) {
+        Write-Warning "No Global Logger ETL was found beside $TracePath."
+    }
+    foreach ($Candidate in $Candidates) {
+        try {
+            Copy-Item -LiteralPath $Candidate.FullName -Destination $OutputDirectory
+        } catch {
+            Write-Warning "Could not copy $($Candidate.Name). $($_.Exception.Message)"
+        }
+    }
+    if ($Candidates.Count -and $TraceName -ne 'T70Pro-Watchdog.etl') {
+        $TraceCopy = Join-Path $OutputDirectory $Candidates[0].Name
+        if (Test-Path -LiteralPath $TraceCopy) {
+            try {
+                $Tracerpt = Join-Path $env:SystemRoot 'System32\tracerpt.exe'
+                $Xml = Join-Path $OutputDirectory 'T70Pro-Debug.xml'
+                & $Tracerpt $TraceCopy -o $Xml -of XML -y | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning "tracerpt returned $LASTEXITCODE. The original ETL was saved."
+                }
+            } catch {
+                Write-Warning "Could not decode the ETL. $($_.Exception.Message)"
+            }
+        }
+    }
+} else {
+    Write-Warning 'Global Logger is not configured. Windows event logs will still be collected.'
 }
-$TracePath = [Environment]::ExpandEnvironmentVariables([string]$TracePath)
-
-$Logman = Join-Path $env:SystemRoot 'System32\logman.exe'
-cmd.exe /d /c "`"$Logman`" stop `"NT Kernel Logger`" -ets >nul 2>&1"
-Start-Sleep -Milliseconds 500
-
-$TraceDirectory = Split-Path -Parent $TracePath
-$TraceName = Split-Path -Leaf $TracePath
-$Candidates = @(Get-ChildItem -LiteralPath $TraceDirectory -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -eq $TraceName -or $_.Name.StartsWith($TraceName + '.') } |
-    Sort-Object LastWriteTimeUtc -Descending)
-if ($Candidates.Count -eq 0) { throw "No Global Logger ETL file was found beside $TracePath." }
-
-$OutputRoot = Join-Path $env:SystemDrive 'T70Debug'
-$OutputDirectory = Join-Path $OutputRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
-New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
-$TraceCopy = Join-Path $OutputDirectory $Candidates[0].Name
-Copy-Item -LiteralPath $Candidates[0].FullName -Destination $TraceCopy
-
-$Tracerpt = Join-Path $env:SystemRoot 'System32\tracerpt.exe'
-$Xml = Join-Path $OutputDirectory 'T70Pro-Debug.xml'
-& $Tracerpt $TraceCopy -o $Xml -of XML -y | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "tracerpt failed with exit code $LASTEXITCODE; the ETL was preserved." }
 
 $Channels = @(
     'System',
     'Microsoft-Windows-Kernel-PnP/Configuration',
     'Microsoft-Windows-Kernel-PnP/Driver Watchdog',
+    'Microsoft-Windows-DriverFrameworks-UserMode/Operational',
+    'Microsoft-Windows-Storage-Storport/Operational',
+    'Microsoft-Windows-USB-UCX/Operational',
+    'Microsoft-Windows-USB-USBHUB3/Operational',
     'Microsoft-Windows-WLAN-AutoConfig/Operational',
     'Microsoft-Windows-WWAN-SVC-Events/Operational'
 )
 $Wevtutil = Join-Path $env:SystemRoot 'System32\wevtutil.exe'
 foreach ($Channel in $Channels) {
     $FileName = ($Channel -replace '[^A-Za-z0-9_-]', '_') + '.evtx'
-    & $Wevtutil epl $Channel (Join-Path $OutputDirectory $FileName) /ow:true 2>$null
+    try {
+        & $Wevtutil epl $Channel (Join-Path $OutputDirectory $FileName) /ow:true 2>$null
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Could not export $Channel." }
+    } catch {
+        Write-Warning "Could not export $Channel."
+    }
 }
 $SetupApi = Join-Path $env:SystemRoot 'inf\setupapi.dev.log'
 if (Test-Path -LiteralPath $SetupApi) {
     Copy-Item -LiteralPath $SetupApi -Destination (Join-Path $OutputDirectory 'setupapi.dev.log')
 }
+# Save the timestamps of existing dumps so an offline reader can match
+# them to Kernel-Power / bugcheck events before reading any dump.
+$Dumps = @(foreach ($Folder in @('Minidump', 'LiveKernelReports')) {
+    $DumpDir = Join-Path $env:SystemRoot $Folder
+    Get-ChildItem -LiteralPath $DumpDir -Recurse -File -Filter '*.dmp' -ErrorAction SilentlyContinue
+})
+$Dumps += @(Get-Item -LiteralPath (Join-Path $env:SystemRoot 'MEMORY.DMP') -ErrorAction SilentlyContinue)
+$DumpInventory = @('Existing Windows crash dumps (UTC timestamp, bytes, path)') +
+    @($Dumps | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 30 | ForEach-Object {
+        '{0:o} {1} {2}' -f $_.LastWriteTimeUtc, $_.Length, $_.FullName
+    })
+$DumpInventory | Set-Content -LiteralPath (Join-Path $OutputDirectory 'CrashInventory.txt') -Encoding UTF8
 $DeviceDiagnostics = [System.Collections.Generic.List[string]]::new()
 $DeviceDiagnostics.Add('Mtk numeric device-parameter diagnostics (binary payloads omitted).')
 $EnumRoot = 'SYSTEM\CurrentControlSet\Enum\ACPI'
@@ -87,7 +128,9 @@ if ($HardwareRoot) {
 $DeviceDiagnostics | Set-Content -LiteralPath (Join-Path $OutputDirectory 'DeviceDiagnostics.txt') -Encoding UTF8
 Set-Content -LiteralPath (Join-Path $OutputDirectory 'README.txt') -Encoding UTF8 -Value @(
     'T70 driver debug trace collected by Collect-T70Debug.ps1.',
-    'T70Pro-Debug.xml is the decoded ETW trace. The matching .etl is the original trace file.',
+    'The ETL files contain the original events. T70Pro-Debug.xml is a decoded copy when available.',
+    'The watchdog capture retains the ETL for DPC, ISR, scheduler, registry and disk I/O analysis.',
+    'CrashInventory.txt lists existing crash dump timestamps.',
     'The EVTX files are exported Windows event channels; setupapi.dev.log records package selection.',
     'DeviceDiagnostics.txt contains only Mtk numeric fields and the WLAN diagnostic record; other binary values are omitted.'
 )

@@ -18,6 +18,12 @@ Run `Disable-T70Debug.cmd` as administrator after the drivers are stable. It
 stops the current trace and restores the debug filter and logger values that
 were present before tracing was enabled.
 
+For watchdog delays, run `Enable-T70Watchdog.cmd` as administrator before
+restarting. It keeps two 128 MB circular ETLs with DPC, ISR, scheduler,
+image load, registry and disk I/O events on the same timeline as the
+driver prints. After reproducing the delay, run `Collect-T70Debug.cmd`
+to save the raw ETL, PnP watchdog events and a list of existing dumps.
+
 Windows stages the set, then makes matching packages available at shutdown.
 Use Restart to boot the existing firmware first. Success means Windows
 accepted the set. Check the actual device versions after restart.
