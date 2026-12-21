@@ -1707,7 +1707,9 @@ static NTSTATUS BtifStartRadio(BTIF_OWNER *Owner, ULONGLONG Token)
 static NTSTATUS BtifStartMode(BTIF_OWNER *Owner, ULONGLONG Token, ULONGLONG Session)
 {
     NTSTATUS Status;
+    ULONG LastTraceStage = MAXULONG;
     do {
+        ULONG TraceStage = MtkWmtModeReadChipId, TraceDetail = 0, RxBytes = 0, TxBytes = 0;
         WdfWaitLockAcquire(Owner->Lock, NULL);
         if (!Owner->Prepared || Owner->Removed || Owner->Token != Token) {
             Status = STATUS_DEVICE_REMOVED;
@@ -1715,11 +1717,21 @@ static NTSTATUS BtifStartMode(BTIF_OWNER *Owner, ULONGLONG Token, ULONGLONG Sess
             MTK_CONN_BTIF_INTERFACE *Conn = &Owner->Conn;
             BTIF_INTERRUPT_IO Io = { .Owner = Owner, .Negotiating = TRUE };
             Status = Conn->Access(Conn->Header.Context, Token, BtifServiceFifo, &Io);
+            RxBytes = Io.Service.Received;
+            TxBytes = Io.Service.Transmitted;
+            TraceStage = Owner->Mode.Stage;
+            TraceDetail = BtifModeDetail(Owner);
             if (Status == STATUS_SUCCESS) {
                 Owner->ModeSession = Session;
             }
         }
         WdfWaitLockRelease(Owner->Lock);
+        if (TraceStage != LastTraceStage || RxBytes || TxBytes) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+                       "MtkBtif: WMT stage=%lu status=0x%08lx detail=0x%08lx rx=%lu tx=%lu\n",
+                       TraceStage, (ULONG)Status, TraceDetail, RxBytes, TxBytes);
+            LastTraceStage = TraceStage;
+        }
         if (Status == STATUS_PENDING) {
             // D0 entry runs before interrupt delivery. Poll without either lock held.
             LARGE_INTEGER Delay = { .QuadPart = -10000 };
@@ -1729,6 +1741,13 @@ static NTSTATUS BtifStartMode(BTIF_OWNER *Owner, ULONGLONG Token, ULONGLONG Sess
             }
         }
     } while (Status == STATUS_PENDING);
+    WdfWaitLockAcquire(Owner->Lock, NULL);
+    ULONG FinalStage = Owner->Mode.Stage;
+    ULONG FinalDetail = BtifModeDetail(Owner);
+    WdfWaitLockRelease(Owner->Lock);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+               "MtkBtif: WMT complete stage=%lu status=0x%08lx detail=0x%08lx\n",
+               FinalStage, (ULONG)Status, FinalDetail);
 
     if (Status != STATUS_SUCCESS) {
         WdfWaitLockAcquire(Owner->Lock, NULL);
