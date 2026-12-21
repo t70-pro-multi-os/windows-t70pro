@@ -72,7 +72,7 @@ static NTSTATUS Fail(MTK_BTIF_DMA *Dma, NTSTATUS Status)
 }
 
 /* BTIF_READ32. A read of all ones is an absent or clock-gated target. */
-static BOOLEAN Rd(MTK_BTIF_DMA *Dma, unsigned Region, unsigned Offset, unsigned *Value)
+static BOOLEAN Rd(const MTK_BTIF_DMA *Dma, unsigned Region, unsigned Offset, unsigned *Value)
 {
     return !Dma->Io.Read(Dma->Io.Context, Region, Offset, Value) && *Value != MAXULONG;
 }
@@ -378,9 +378,9 @@ NTSTATUS MtkBtifDmaService(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN First,
 static VOID SnapshotRead(const MTK_BTIF_DMA *Dma, ULONG Region, ULONG Offset,
                          PULONG Value, ULONG Bit, PULONG ReadMask)
 {
-    ULONG Read = MAXULONG;
+    unsigned Read;
     *Value = MAXULONG;
-    if (Dma->Io.Read(Dma->Io.Context, Region, Offset, &Read) == 0 && Read != MAXULONG) {
+    if (Rd(Dma, Region, Offset, &Read)) {
         *Value = Read;
         *ReadMask |= Bit;
     }
