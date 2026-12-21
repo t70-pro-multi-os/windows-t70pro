@@ -185,6 +185,7 @@ static NTSTATUS Unmark(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q) {
   if (CancelOnUnmark || R.Cancelled) { CancelCallback(Q); return STATUS_CANCELLED; } return STATUS_SUCCESS;
 }
 static VOID Reference(PWDF_DRIVER_GLOBALS G,WDFOBJECT H,PVOID Tag,LONG Line,PCCH File) { References++; }
+static VOID Dereference(PWDF_DRIVER_GLOBALS G,WDFOBJECT H,PVOID Tag,LONG Line,PCCH File) { CHECK(References); References--; }
 static VOID Parameters(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,SPB_REQUEST_PARAMETERS *P) { *P=Params; }
 static VOID Descriptor(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,ULONG I,SPB_TRANSFER_DESCRIPTOR *X,PMDL *M) {
   CHECK(I<MI_MAX_MESSAGES); *X=Descriptors[I]; *M=Mdls[I];
@@ -402,7 +403,8 @@ int TestMain(void) {
   WF(WdfObjectGetTypedContextWorker,Context); WF(WdfWaitLockAcquire,Acquire); WF(WdfWaitLockRelease,Unlock);
   WF(WdfCommonBufferGetAlignedVirtualAddress,Virtual); WF(WdfCommonBufferGetAlignedLogicalAddress,Logical);
   WF(WdfRequestSetInformation,SetInfo); WF(WdfRequestMarkCancelableEx,Mark); WF(WdfRequestUnmarkCancelable,Unmark);
-  WF(WdfObjectReferenceActual,Reference); WF(WdfCmResourceListGetCount,ResourceCount); WF(WdfCmResourceListGetDescriptor,Resource);
+  WF(WdfObjectReferenceActual,Reference); WF(WdfObjectDereferenceActual,Dereference);
+  WF(WdfCmResourceListGetCount,ResourceCount); WF(WdfCmResourceListGetDescriptor,Resource);
   WF(WdfDmaEnablerCreate,CreateEnabler); WF(WdfCommonBufferCreate,CreateBuffer); WF(WdfInterruptCreate,CreateInterrupt);
   WF(WdfObjectDelete,Delete); WF(WdfInterruptAcquireLock,IrqAcquire); WF(WdfInterruptReleaseLock,IrqRelease);
   WF(WdfInterruptGetDevice,InterruptDevice); WF(WdfDeviceGetIoTarget,IoTarget); WF(WdfIoTargetSendIoctlSynchronously,Ioctl);
@@ -437,9 +439,14 @@ int TestMain(void) {
   Init(); CancelDuringTransfer=1; CALL(2); CHECK(Result==STATUS_CANCELLED&&Transfers==1&&Completions==1&&!Information&&Rx[0]==0);
   Init(); CancelOnUnmark=1; CALL(2); CHECK(Result==STATUS_CANCELLED&&Transfers==1&&Completions==1&&!Information&&Rx[0]==0);
   Init(); EngineResult=MiNack; CALL(2); CHECK(Result==STATUS_NO_SUCH_DEVICE&&Transfers==1&&!Information&&Rx[0]==0);
-  Init(); EngineResult=MiDmaStuck; CALL(2);
-  CHECK(Result==STATUS_IO_DEVICE_ERROR&&!D.Active&&D.Pinned&&References==2&&!Information);
-  CALL(2); CHECK(Result==STATUS_DEVICE_NOT_READY&&Transfers==1&&References==2&&Completions==2);
+  HardwareInit(TouchBus); Start(); EngineResult=MiDmaStuck; CALL(2);
+  CHECK(Result==STATUS_IO_DEVICE_ERROR && D.Active && !D.Core.DmaSafe && !Information && !Rx[0]);
+  InitializeResult=MiDmaStuck; CALL(2);
+  CHECK(Result==STATUS_IO_DEVICE_ERROR && Transfers==1 && Completions==2 && InitializeCalls==2 && !Information);
+  InitializeResult=EngineResult=MiOk; CALL(2);
+  CHECK(Result==STATUS_SUCCESS && Transfers==2 && Completions==3 && InitializeCalls==3 && Information==5 && Rx[2]==0xc3);
+  IrqDepth++; CHECK(InterruptDisable((WDFINTERRUPT)7,(WDFDEVICE)1)==STATUS_SUCCESS); IrqDepth--;
+  CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && RELEASE()==STATUS_SUCCESS);
   Init(); CancelOnMark=1; CALL(2);
   CHECK(Result==STATUS_CANCELLED && !Information && !Rx[0] && !R.Wake && CancelSignals==2);
   Init(); D.Registers=Registers; D.DmaRegisters=DmaRegisters; D.Interrupt=(WDFINTERRUPT)7;
@@ -649,9 +656,15 @@ int TestMain(void) {
   CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && D.Pinned && References==2);
   {
     unsigned Calls=AcpiCalls;
-    CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_DEVICE_NOT_READY && AcpiCalls==Calls && InitializeCalls==1);
+    CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && AcpiCalls==Calls+2 && InitializeCalls==2);
+    CHECK(D.Pinned && References==2);
   }
   CHECK(RELEASE()==STATUS_SUCCESS && !Deleted && Unmaps==2 && D.Buffer && D.Enabler && References==2);
+  HardwareInit(0); CHECK(PREPARE()==STATUS_SUCCESS); InitializeResult=MiDmaStuck;
+  CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && D.Pinned && References==2);
+  InitializeResult=MiOk;
+  CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !D.Pinned && !References);
+  CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && RELEASE()==STATUS_SUCCESS);
   HardwareInit(0); Start(); StopResult=MiDmaStuck;
   CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && D.Pinned && References==2);
   CHECK(RELEASE()==STATUS_SUCCESS && !Deleted && Unmaps==2 && References==2);
@@ -698,7 +711,7 @@ int TestMain(void) {
     CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && RELEASE()==STATUS_SUCCESS);
   }
   enum { Tcpc, Charger, WrongController, Unprepared, Released, WrongPath,
-         WrongAddress, WrongTcpcRate, WrongChargerRate, PeripheralInitiated, WrongPathLength, PaddedPath };
+         WrongAddress, Tcpc100K, Charger400K, PeripheralInitiated, WrongPathLength, PaddedPath };
   for (I=Tcpc;I<=PaddedPath;I++) {
     const char Path[]="\\_SB.I2C6";
     const char PaddedPathName[]="\\_SB_.I2C6";
@@ -716,8 +729,8 @@ int TestMain(void) {
       Connection->PropertiesLength+=sizeof(PaddedPathName)-sizeof(Path);
       C->Bus.Length=(USHORT)(Connection->PropertiesLength-3);
     }
-    C->Address=I==Charger || I==WrongChargerRate?0x6a:0x4e;
-    C->Speed=I==Charger || I==WrongTcpcRate?100000:400000;
+    C->Address=I==Charger || I==Charger400K?0x6a:0x4e;
+    C->Speed=I==Charger || I==Tcpc100K?100000:400000;
     switch(I) {
     case WrongPath: ((UCHAR *)(C+1))[8]='0'; break;
     case WrongAddress: C->Address=0x48; break;
@@ -729,7 +742,8 @@ int TestMain(void) {
       break;
     }
     S=TargetConnect((WDFDEVICE)1,(SPBTARGET)2);
-    if (I==Tcpc || I==Charger || I==PaddedPath) CHECK(S==STATUS_SUCCESS && T.Address==C->Address && T.Speed==C->Speed);
+    if (I==Tcpc || I==Charger || I==Tcpc100K || I==Charger400K || I==PaddedPath)
+      CHECK(S==STATUS_SUCCESS && T.Address==C->Address && T.Speed==C->Speed);
     else CHECK(S==STATUS_NOT_SUPPORTED && T.Address==0x55 && T.Speed==100000);
     if (I!=Unprepared && I!=Released) CHECK(RELEASE()==STATUS_SUCCESS);
   }
