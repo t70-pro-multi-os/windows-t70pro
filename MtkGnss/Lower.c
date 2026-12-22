@@ -367,6 +367,8 @@ static long GnLowerMnlWrite(void *Context,uint32_t Function,const void *Data,uin
     RtlZeroMemory(&B.Header,sizeof(B.Header));
     B.Header.Handle=H; B.Header.Length=Chunk;
     RtlCopyMemory(B.Data,(const UCHAR *)Data+Sent,Chunk);
+    /* No STP window: the stock GPS_write returns -ENOSPC and asks the caller
+       to wait before it writes again (gps_stp/stp_chrdev_gps.c:283-289). */
     for (Backoff=1;;) {
       ULONGLONG Now;
       S=GnLowerSend(L,IOCTL_MTK_RADIO_WRITE,&B,(ULONG)sizeof(B.Header)+Chunk,&Accepted,sizeof(Accepted),MTK_RADIO_WRITE_TIMEOUT_MS+GN_LOWER_MARGIN_MS,&Bytes);

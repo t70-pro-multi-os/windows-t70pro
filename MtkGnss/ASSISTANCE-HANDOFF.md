@@ -155,21 +155,26 @@ The CONN bus owner offers this as the radio channel interface
     percent). A busy engine fails the injection with `STATUS_IO_TIMEOUT`
     and the data is asked for again.
 - Engine events: `MNL_EVENT_RESET_NEEDED` stops and restarts the engine
-  (after TRIGGER_ASSERT when its detail is `MNL_RESET_ASSERT`), a bounded
-  number of times per session. `MNL_EVENT_ASSERT` (libmnl aborted) destroys
-  the engine and fails the device so that it restarts in a new host
+  (after TRIGGER_ASSERT when its detail is `MNL_RESET_ASSERT`) for as long
+  as a session needs it: stock mnld exits for a restart (0x602f0) and init
+  starts it again, without a count. An engine that was positioning and
+  finishes no epoch (`MNL_EVENT_EPOCH`) for 10 s is restarted the same way;
+  that limit and the 35 s start and 30 s stop bounds are mnld's timers
+  (0xa0844, 0xa0840, 0x59280). `MNL_EVENT_ASSERT` (libmnl aborted)
+  destroys the engine and fails the device so that it restarts in a new host
   process. The event and NMEA callbacks take only the fix spin lock and
   queue work, so they never wait on the engine lock held around
   `MnlHostStart` and `MnlHostStop`.
 - The engine runs inside this driver's WUDFHost process, which the INF keeps
   to itself (`UmdfHostProcessSharing=ProcessSharingDisabled`). An engine that
   does not stop, or that aborted, fails the device so that it restarts in a
-  new host process; after three such losses in a row the device stays
-  failed.
+  new host process. The framework stops restarting a device that keeps
+  failing within a short time (MSDN "Reporting Device Failures").
 - Diagnostics: `Device Parameters\MtkGnss` holds the flushed record
   ([Diag.h](Diag.h)); `Platforms/Teclast/t70proPkg/Tools/decode-gnss-diag.py`
   decodes it. `stage-gnss-package.py` adds the two stock files to a package
-  after checking their SHA-256.
+  after checking their SHA-256. `Windows/Setup/build-signed-update.py` runs it
+  on the stock vendor image, so every signed set contains the package.
 
 Windows references: [driver requirements](https://learn.microsoft.com/en-us/windows-hardware/drivers/gnss/gnss-driver-requirements),
 [AGNSS injection](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/gnssdriver/ni-gnssdriver-ioctl_gnss_inject_agnss),

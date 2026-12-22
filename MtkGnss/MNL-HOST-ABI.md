@@ -210,7 +210,7 @@ stay zero, as in mnld before any HAL configuration.
 
 | Slot | Prototype | Meaning | Host |
 |---|---|---|---|
-| 0 | `int f(int code)` | engine status: 0 fix ready, 7 fix prohibited, 0xb engine init failed (no DSP), 0xd mnld should restart | 0xb: boot failed. 0xd: `MNL_EVENT_RESET_NEEDED` / `MNL_RESET_ENGINE`. |
+| 0 | `int f(int code)` | engine status: 0 fix ready, 7 fix prohibited, 0xb engine init failed (no DSP), 0xd mnld should restart | 0 and 7: `MNL_EVENT_EPOCH`, which arms the provider's counterpart of mnld's 10 s NMEA monitor (m:0x56b90, on expiry m:0x602f0). 0xb: boot failed. 0xd: `MNL_EVENT_RESET_NEEDED` / `MNL_RESET_ENGINE`. |
 | 1 | `int f(const char*, int)` | debug text, also copies of NMEA | `Output.Log` |
 | 2 | `int f(const char*, int)` | NMEA, one or more sentences ending in `*hh\r\n`. Only with `UseCallback`. | Split on LF and NUL, CR trimmed. Each `$` sentence goes to `Output.Nmea`. |
 | 6 | `int f(int type, int len, const u8*)` | AGPS dispatcher: type 3 engine started; type 5 needs data (bit 0 UTC time, bit 1 location) | Type 3: start done. Type 5: re-inject the cached time and location. |

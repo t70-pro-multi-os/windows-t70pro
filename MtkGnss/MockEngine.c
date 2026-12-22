@@ -49,8 +49,9 @@ int MnlHostCreate(const void *Image,size_t ImageSize,const MNL_HOST_CONFIG *Conf
                   const MNL_HOST_LOWER *Lower,const MNL_HOST_OUTPUT *Output,MNL_HOST **Host) {
   MeCall(GN_STAGE_ENGINE_CREATE);
   CHECK(Host && Image==TestImage && ImageSize==sizeof(TestImageBytes) && !memcmp(Image,TestImageBytes,sizeof(TestImageBytes)));
+  /* Stock mnld's timer_start and timer_stop. */
   CHECK(Config && Config->Size==sizeof(*Config) && !(Config->Flags&~MNL_HOST_ENABLE_L5) &&
-        Config->StartTimeoutMs==GN_ENGINE_START_MS && Config->StopTimeoutMs==GN_ENGINE_STOP_MS);
+        Config->StartTimeoutMs==35000U && Config->StopTimeoutMs==30000U);
   CHECK(MeSame(Config->DataDirectory,TestDataUtf8) && MeSame(Config->ConfigDirectory,TestConfigUtf8));
   CHECK(Lower && Lower->Context && Lower->Query && Lower->Open && Lower->Close && Lower->Write && Lower->Read &&
         Lower->McuCommand && Lower->SetSuspend && Lower->SetLna && Lower->EmiInit);

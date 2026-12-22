@@ -484,7 +484,8 @@ static VOID Advance(ULONG Ms) {
 }
 static VOID AddDevice(void) {
   CHECK(GnDeviceAdd(DRIVER,INIT)==STATUS_SUCCESS);
-  CHECK(Pnp.EvtDeviceD0Entry==GnD0Entry && Pnp.EvtDeviceD0Exit==GnD0Exit && Pnp.EvtDeviceSurpriseRemoval==GnRemoved);
+  CHECK(Pnp.EvtDeviceD0Entry==GnD0Entry && Pnp.EvtDeviceD0Exit==GnD0Exit &&
+        Pnp.EvtDeviceReleaseHardware==GnReleaseHardware && Pnp.EvtDeviceSurpriseRemoval==GnRemoved);
   CHECK(FileConfig.EvtDeviceFileCreate==GnFileCreate && FileConfig.EvtFileCleanup==GnFileCleanup && ControlConfig.EvtIoDeviceControl==GnIoctl);
   CHECK(Device.Device==DEV && Device.Gate==GATE && Device.EngineLock==ENGINE && Device.FixLock==FIXLOCK && Device.Lower.Lock==LOWERLOCK);
 }
@@ -971,7 +972,7 @@ static VOID WaitLowerTest(void) {
 }
 
 static VOID ResetTest(void) {
-  REQUEST *G; ULONG I;
+  REQUEST *G; ULONG I,Starts;
   Running(0x04,FALSE);
   G=Get(4);
   McResetStart(); Advance(0);
@@ -982,12 +983,29 @@ static VOID ResetTest(void) {
   CHECK(Me.Starts==2 && Me.Running && Mc.Opens[MTK_RADIO_FUNCTION_GPS]==2 && Mc.Fn[MTK_RADIO_FUNCTION_GPS].Generation==2 && Me.Creates==1);
   Epoch(19,"3.0"); Advance(500);
   CHECK(G->Complete==1 && G->Status==STATUS_SUCCESS && EventOf(G)->FixData2.IsFinalFix);
-  /* More than GN_SESSION_RESTARTS resets fail the session. */
-  CHECK(Stop(FIX_ID)==STATUS_SUCCESS && Start(10,95,0)==STATUS_SUCCESS); Advance(0);
-  G=Get(4);
-  for (I=0;I<GN_SESSION_RESTARTS+1U;I++) { McResetStart(); Advance(0); McResetEnd(); Advance(0); }
-  CHECK(G->Complete==1 && G->Status==STATUS_CONNECTION_RESET && Get(5)->Status==STATUS_CONNECTION_RESET);
-  CHECK(!Me.Running && Device.Recoveries==1+GN_SESSION_RESTARTS+1U && !Device.Faulted);
+  /* Every reset restarts the engine while the session runs, as init does
+   * with stock mnld; the fix after the last one still completes it. */
+  CHECK(Stop(FIX_ID)==STATUS_SUCCESS && Start(10,95,60)==STATUS_SUCCESS); Advance(0);
+  G=Get(4); Starts=Me.Starts;
+  for (I=1;I<=12;I++) {
+    McResetStart(); Advance(0); CHECK(!Me.Running && Device.WaitLower);
+    McResetEnd(); Advance(0); CHECK(Me.Running && Me.Starts==Starts+I && !G->Complete);
+  }
+  CHECK(Me.Creates==1 && Device.Recoveries==13 && !Device.Faulted && !FailedCalls);
+  Epoch(20,"3.0"); Advance(500);
+  CHECK(G->Complete==1 && G->Status==STATUS_SUCCESS && EventOf(G)->FixData2.IsFinalFix);
+  /* A reset during each start: the poll paces the next one until the
+   * session's response time ends it with the DDI's timeout event. */
+  Bring(0x04); Me.StartResult=MNL_E_RESET;
+  CHECK(Platform(FALSE)==STATUS_SUCCESS && Enable(TRUE)==STATUS_SUCCESS && Start(10,95,10)==STATUS_SUCCESS);
+  G=Get(4); Advance(0);
+  CHECK(Me.Starts==1 && Me.Stops==1 && Device.WaitLower && !Mc.Fn[MTK_RADIO_FUNCTION_GPS].Open);
+  Advance(5000); CHECK(Me.Starts>=5 && Me.Starts<=6 && Me.Stops==Me.Starts && !G->Complete && !Device.Faulted);
+  Advance(5200);
+  CHECK(G->Complete==1 && G->Status==STATUS_SUCCESS && EventOf(G)->FixData2.FixStatus==STATUS_IO_TIMEOUT);
+  Starts=Me.Starts; Advance(5000); CHECK(Me.Starts==Starts && !Device.WaitLower && !TimerArmed);
+  Me.StartResult=MNL_OK;
+  CHECK(Stop(FIX_ID)==STATUS_SUCCESS && Start(10,95,0)==STATUS_SUCCESS); Advance(0); CHECK(Me.Running);
   /* STOPPING: the supplier turned the function off; the later CLOSE is stale. */
   Running(0x04,FALSE);
   McStopping(); Advance(0);
@@ -998,10 +1016,8 @@ static VOID ResetTest(void) {
   CHECK(Me.Starts==3 && Me.Stops==2 && Me.Creates==1 && Me.Running && Device.Diag.LastEvent==MNL_EVENT_RUNNING && DetailSeen(GN_DETAIL_RESET_NEEDED));
   MeEvent(MNL_EVENT_RESET_NEEDED,MNL_RESET_ENGINE); Advance(0);
   CHECK(Me.Starts==4 && Me.Stops==3 && Me.Running && DetailSeen(GN_DETAIL_ENGINE_RESTART) && !Mc.Asserts);
-  /* A CONN assert, in a new session (each session allows
-   * GN_SESSION_RESTARTS): TRIGGER_ASSERT on the open session, then the
-   * engine waits for the reset to end. */
-  CHECK(Stop(FIX_ID)==STATUS_SUCCESS && Start(10,95,0)==STATUS_SUCCESS); Advance(0); CHECK(Me.Starts==4 && Me.Running);
+  /* A CONN assert: TRIGGER_ASSERT on the open session, then the engine
+   * waits for the reset to end. */
   I=Device.Recoveries;
   MeEvent(MNL_EVENT_RESET_NEEDED,MNL_RESET_ASSERT|0x21U); Advance(0);
   CHECK(Mc.Asserts==1 && Mc.Calls[11]==1 && Me.Stops==4 && !Me.Running && Device.WaitLower && DetailSeen(GN_DETAIL_CONN_ASSERT));
@@ -1022,11 +1038,34 @@ static VOID ResetTest(void) {
   CHECK(Device.EngineState==GN_ENGINE_FAILED && Record()->LastEvent==MNL_EVENT_ASSERT && Record()->LastEventDetail==MNL_ASSERT_ABORT);
   CHECK(Start(10,95,0)==STATUS_DEVICE_NOT_READY && Get(5)->Status==STATUS_INTERNAL_ERROR);
   GnDeviceCleanup((WDFOBJECT)DEV); CHECK(!HeapInUse);
-  /* The third in a row stops restarts. */
+  /* However many hosts were lost: the framework bounds the restarts. */
   Running(0x04,FALSE);
-  Reg.HavePoison=TRUE; Reg.Poison=2; Device.PoisonCount=2;
+  Reg.HavePoison=TRUE; Reg.Poison=9; Device.PoisonCount=9;
   MeEvent(MNL_EVENT_ASSERT,MNL_ASSERT_HEAP); Advance(0);
-  CHECK(FailedAction==WdfDeviceFailedNoRestart && Reg.Poison==3);
+  CHECK(FailedCalls==1 && FailedAction==WdfDeviceFailedAttemptRestart && Reg.Poison==10);
+}
+
+/* Stock mnld's 10 s NMEA monitor. */
+static VOID SilenceTest(void) {
+  REQUEST *G; ULONG I;
+  Running(0x04,FALSE);
+  G=Get(4);
+  /* Not armed before the first epoch. */
+  Advance(30000); CHECK(Me.Starts==1 && !Me.Stops);
+  /* Epochs without a fix keep the engine and are not the last event. */
+  for (I=0;I<30;I++) { MeEvent(MNL_EVENT_EPOCH,7); Advance(1000); }
+  CHECK(Me.Starts==1 && !Me.Stops && Device.LastEvent==MNL_EVENT_RUNNING);
+  MeEvent(MNL_EVENT_EPOCH,0);
+  Advance(9800); CHECK(Me.Starts==1 && !Me.Stops);
+  Advance(400);
+  CHECK(Me.Starts==2 && Me.Stops==1 && Me.Creates==1 && Me.Running && Device.Recoveries==1 && !Mc.Asserts && !FailedCalls);
+  CHECK(DetailSeen(GN_DETAIL_ENGINE_SILENT) && !DetailSeen(GN_DETAIL_RESET_NEEDED) && !G->Complete);
+  /* The restarted engine is watched from its own first epoch, and the
+   * session goes on to its fix. */
+  Advance(30000); CHECK(Me.Starts==2);
+  MeEvent(MNL_EVENT_EPOCH,0); Epoch(19,"3.0"); Advance(500);
+  CHECK(G->Complete==1 && G->Status==STATUS_SUCCESS && EventOf(G)->FixData2.IsFinalFix);
+  Advance(30000); CHECK(Me.Starts==2 && Me.Stops==2 && Device.Recoveries==1 && !TimerArmed);
 }
 
 static VOID PoisonTest(void) {
@@ -1042,15 +1081,15 @@ static VOID PoisonTest(void) {
   CHECK(Stop(FIX_ID)==STATUS_SUCCESS && Start(10,95,0)==STATUS_DEVICE_NOT_READY && Enable(TRUE)==STATUS_DEVICE_NOT_READY);
   CHECK(Command(GNSS_ResetEngine,NULL,0)->Status==STATUS_INTERNAL_ERROR && InjectTime(NT_EPOCH_UTC,10)==STATUS_DEVICE_NOT_READY);
   CHECK(Command(GNSS_ClearAgnssData,NULL,0)->Status==STATUS_DEVICE_NOT_READY);
-  /* D0 exit and cleanup leave the poisoned engine and its image alone. */
-  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !Me.Destroys);
+  /* D0 exit, release and cleanup leave the poisoned engine and its image alone. */
+  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS && GnReleaseHardware(DEV,NULL)==STATUS_SUCCESS && !Me.Destroys);
   GnDeviceCleanup((WDFOBJECT)DEV); CHECK(HeapInUse);
-  /* The third loss in a row stops restarts. */
+  /* Losses recorded in earlier host processes only count on. */
   Blank(); Reg.HavePoison=TRUE; Reg.Poison=2; McAttach(0x04); AddDevice();
   CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && Device.PoisonCount==2 && OpenHandle(FILE1)==STATUS_SUCCESS);
   CHECK(Platform(FALSE)==STATUS_SUCCESS && Enable(TRUE)==STATUS_SUCCESS && Start(10,95,0)==STATUS_SUCCESS);
   Me.StartResult=MNL_E_POISONED; Advance(0);
-  CHECK(FailedAction==WdfDeviceFailedNoRestart && Reg.Poison==3 && Device.Faulted && Get(4)->Status==STATUS_INTERNAL_ERROR);
+  CHECK(FailedAction==WdfDeviceFailedAttemptRestart && Reg.Poison==3 && Device.Faulted && Get(4)->Status==STATUS_INTERNAL_ERROR);
   /* A clean stop clears the count. */
   Blank(); Reg.HavePoison=TRUE; Reg.Poison=2; McAttach(0x04); AddDevice();
   CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && OpenHandle(FILE1)==STATUS_SUCCESS);
@@ -1327,13 +1366,29 @@ static VOID PowerTest(void) {
   CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && Mc.TargetOpens==2 && Mc.Waiting && HeapAllocs==1 && Mc.Calls[0]==4);
   CHECK(Start(10,95,0)==STATUS_SUCCESS); Advance(0);
   CHECK(Me.Starts==2 && Me.Creates==1 && Me.Running);
-  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS && Me.Destroys==1 && !Device.Host);
+  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !Me.Destroys && Device.Host);
+  CHECK(GnReleaseHardware(DEV,NULL)==STATUS_SUCCESS && Me.Destroys==1 && !Device.Host && Reg.Stage==GN_STAGE_ENGINE_DESTROY);
+  CHECK(GnReleaseHardware(DEV,NULL)==STATUS_SUCCESS && Me.Destroys==1);
   GnDeviceCleanup((WDFOBJECT)DEV); CHECK(!HeapInUse);
+  /* Removed while in D3: no second D0 exit, the release still destroys the engine. */
+  Running(0x04,FALSE);
+  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && !Me.Destroys);
+  GnRemoved(DEV);
+  CHECK(GnReleaseHardware(DEV,NULL)==STATUS_SUCCESS && Me.Destroys==1 && !Device.Host);
+  GnDeviceCleanup((WDFOBJECT)DEV); CHECK(!HeapInUse);
+  /* A stop that only failed towards CONN is recorded; the device stays. */
+  Running(0x04,FALSE);
+  Me.StopResult=MNL_E_RESET;
+  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && !Device.Poisoned && !FailedCalls && !Mc.TargetOpen &&
+        Reg.Stage==GN_STAGE_D0_EXIT && Reg.Detail==MNL_E_RESET && !NT_SUCCESS(Reg.Status));
+  Me.StopResult=MNL_OK;
+  CHECK(GnD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && Device.Ready);
   /* Surprise removal. */
   Running(0x04,FALSE);
   G=Get(4);
   GnRemoved(DEV); CHECK(G->Status==STATUS_DEVICE_REMOVED && Device.Faulted && !Device.Ready && !TimerArmed);
-  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS && Me.Destroys==1 && !Mc.TargetOpen);
+  CHECK(GnD0Exit(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !Mc.TargetOpen);
+  CHECK(GnReleaseHardware(DEV,NULL)==STATUS_SUCCESS && Me.Destroys==1);
   /* Handle cleanup. */
   Running(0x04,FALSE);
   G=Get(4); GnFileCleanup(FILE1);
@@ -1394,6 +1449,7 @@ int TestMain(void) {
   NoGpsTest();
   WaitLowerTest();
   ResetTest();
+  SilenceTest();
   PoisonTest();
   FailureTest();
   AidingTest();

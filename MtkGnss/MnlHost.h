@@ -71,6 +71,8 @@ typedef struct {
 #define MNL_EVENT_STOPPED 5u
 #define MNL_EVENT_RESET_NEEDED 6u  /* the channel was reset; provider stops and restarts */
 #define MNL_EVENT_ASSERT 7u        /* libmnl aborted or asserted; Detail: shim reason */
+#define MNL_EVENT_EPOCH 8u         /* libmnl finished a positioning epoch; Detail: callback
+                                      code 0 (fix ready) or 7 (fix prohibited) */
 
 /* MNL_EVENT_RESET_NEEDED.Detail */
 #define MNL_RESET_CHANNEL 0u       /* a lower call returned MNL_E_RESET */

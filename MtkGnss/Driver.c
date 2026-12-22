@@ -44,6 +44,7 @@
 EVT_WDF_DRIVER_DEVICE_ADD GnDeviceAdd;
 EVT_WDF_DEVICE_D0_ENTRY GnD0Entry;
 EVT_WDF_DEVICE_D0_EXIT GnD0Exit;
+EVT_WDF_DEVICE_RELEASE_HARDWARE GnReleaseHardware;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL GnRemoved;
 EVT_WDF_DEVICE_FILE_CREATE GnFileCreate;
 EVT_WDF_FILE_CLEANUP GnFileCleanup;
@@ -59,14 +60,15 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP GnDeviceCleanup;
 #define GN_MAX_PENDING_LISTENERS 4U
 /* Keep the receiver warm for the adapter's repeated single-shot requests. */
 #define GN_ENGINE_LINGER_MS 5000U
-#define GN_ENGINE_START_MS 15000U
-#define GN_ENGINE_STOP_MS 5000U
-/* Longest EngineLock holder: an L1-only retry (start, destroy, create,
- * start) plus a stop, with margin. */
-#define GN_ENGINE_LOCK_MS (2U*GN_ENGINE_START_MS+2U*GN_ENGINE_STOP_MS+5000U)
-#define GN_SESSION_RESTARTS 3U
+/* Stock mnld's timer_start (0xa0840), timer_stop (0x59280) and
+ * timer_nmea_monitor (0xa0844). */
+#define GN_ENGINE_START_MS 35000U
+#define GN_ENGINE_STOP_MS 30000U
+#define GN_ENGINE_SILENCE_MS 10000U
+/* Longest EngineLock holder: a recovery's stop, then a start that destroys
+ * the old engine first and stops again when it fails, with margin. */
+#define GN_ENGINE_LOCK_MS (GN_ENGINE_START_MS+3U*GN_ENGINE_STOP_MS+5000U)
 #define GN_WORK_ROUNDS 4U
-#define GN_POISON_LIMIT 3U
 #define GN_IMAGE_MAX (64U<<20)
 #define GN_PATH 512U
 #define GN_PATH_UTF8 (3U*GN_PATH)
@@ -90,7 +92,7 @@ typedef struct {
   BOOLEAN Ready, Enabled, PlatformKnown, AgnssPlatform, Active, Faulted, HaveEvent, FinalSeen;
   BOOLEAN DrainPending, ListenDrainPending, EngineUp, WaitLower, HaveFix, L5Active;
   NTSTATUS DrainStatus, ListenDrainStatus, SessionStatus, FaultStatus;
-  ULONG AgnssWant, Sessions, Fixes, FinalFixes, AgnssRequests, SessionRestarts;
+  ULONG AgnssWant, Sessions, Fixes, FinalFixes, AgnssRequests;
   ULONGLONG Lease, LastClock, EventClock, StartClock, IdleSince, LowerPollClock;
   GNSS_FIXSESSION_PARAM Session;
   GNSS_EVENT_2 Event;
@@ -107,8 +109,9 @@ typedef struct {
   GN_DIAG Diag;
   /* FixLock */
   GN_NMEA Nmea;
-  BOOLEAN Trouble, Asserted, ConnAssert, EngineRestart;
+  BOOLEAN Trouble, Asserted, ConnAssert, EngineRestart, Silent;
   ULONG LastEvent, LastEventDetail;
+  ULONGLONG EpochClock;
 } GN_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(GN_DEVICE, GnContext)
 
@@ -286,7 +289,7 @@ static VOID GnDiscardEvent(GN_DEVICE *D) {
   D->HaveEvent=FALSE; D->EventClock=0; RtlSecureZeroMemory(&D->Event,sizeof(D->Event));
 }
 static VOID GnClear(GN_DEVICE *D) {
-  GnDiscardEvent(D); D->FinalSeen=FALSE; D->HaveFix=FALSE; D->SessionStatus=STATUS_SUCCESS; D->SessionRestarts=0;
+  GnDiscardEvent(D); D->FinalSeen=FALSE; D->HaveFix=FALSE; D->SessionStatus=STATUS_SUCCESS;
   RtlSecureZeroMemory(&D->Fix,sizeof(D->Fix));
 }
 /* A session that needs a fix, or an engine that ran for a session ended
@@ -453,7 +456,8 @@ static void GnOutNmea(void *Context,const char *Sentence,uint32_t Length) {
 static void GnOutEvent(void *Context,uint32_t Code,uint32_t Detail) {
   GN_DEVICE *D=Context; BOOLEAN Kick=FALSE;
   WdfSpinLockAcquire(D->FixLock);
-  D->LastEvent=Code; D->LastEventDetail=Detail;
+  if (Code==MNL_EVENT_EPOCH) D->EpochClock=GetTickCount64();
+  else { D->LastEvent=Code; D->LastEventDetail=Detail; }
   if (Code==MNL_EVENT_RESET_NEEDED) {
     D->Trouble=TRUE; Kick=TRUE;
     if ((Detail&~0xFFu)==MNL_RESET_ASSERT) D->ConnAssert=TRUE;
@@ -479,9 +483,9 @@ static VOID GnSetUp(GN_DEVICE *D,BOOLEAN Up) {
 }
 /* The engine cannot be used again in this process: its threads did not
  * stop (the mapping stays), or libmnl aborted. Fail the device so that it
- * restarts in a new host process, up to GN_POISON_LIMIT in a row. */
+ * restarts in a new host process, as init restarts stock mnld. The framework
+ * bounds the restarts (MSDN "Reporting Device Failures"). */
 static VOID GnPoison(GN_DEVICE *D) {
-  WDF_DEVICE_FAILED_ACTION Action;
   D->Poisoned=TRUE; D->Running=FALSE; D->L5Running=FALSE;
   D->EngineState=D->Host?GN_ENGINE_POISONED:GN_ENGINE_FAILED;
   GnLowerAbortReads(&D->Lower,TRUE);
@@ -491,8 +495,7 @@ static VOID GnPoison(GN_DEVICE *D) {
   WdfWaitLockAcquire(D->Gate,NULL);
   D->EngineUp=FALSE; GnFault(D,STATUS_INTERNAL_ERROR);
   WdfWaitLockRelease(D->Gate);
-  Action=D->PoisonCount>=GN_POISON_LIMIT?WdfDeviceFailedNoRestart:WdfDeviceFailedAttemptRestart;
-  WdfDeviceSetFailed(D->Device,Action);
+  WdfDeviceSetFailed(D->Device,WdfDeviceFailedAttemptRestart);
 }
 static VOID GnMitigation(GN_DEVICE *D) {
   PROCESS_MITIGATION_DYNAMIC_CODE_POLICY P;
@@ -550,7 +553,7 @@ static int GnEngineStartCall(GN_DEVICE *D,ULONG Type) {
   int R;
   WdfSpinLockAcquire(D->FixLock);
   GnNmeaReset(&D->Nmea,D->Nmea.Tag);
-  D->Trouble=D->Asserted=D->ConnAssert=D->EngineRestart=FALSE;
+  D->Trouble=D->Asserted=D->ConnAssert=D->EngineRestart=D->Silent=FALSE; D->EpochClock=0;
   WdfSpinLockRelease(D->FixLock);
   GnLowerClearL5Failure(&D->Lower);
   GnLowerAbortReads(&D->Lower,FALSE);
@@ -566,8 +569,15 @@ static int GnEngineStartCall(GN_DEVICE *D,ULONG Type) {
   GnRecord(D,GN_STAGE_ENGINE_START,GnMnlStatus(R),R);
   return R;
 }
-/* STATUS_PENDING: the lower channel is not usable yet; an event or the
- * lower poll brings the work item back. *Permanent: fault the device. */
+/* An event or the lower poll brings the work item back. */
+static NTSTATUS GnWaitLower(GN_DEVICE *D) {
+  WdfWaitLockAcquire(D->Gate,NULL); D->WaitLower=TRUE; D->LowerPollClock=GetTickCount64();
+  WdfTimerStart(D->Timer,WDF_REL_TIMEOUT_IN_MS(GN_POLL_MS));
+  WdfWaitLockRelease(D->Gate);
+  return STATUS_PENDING;
+}
+/* STATUS_PENDING: the lower channel is not usable yet, or was reset during
+ * the start. *Permanent: fault the device. */
 static NTSTATUS GnEngineStart(GN_DEVICE *D,BOOLEAN *Permanent) {
   GN_LOWER_VIEW V; BOOLEAN WantL5; ULONG Type; int R;
   *Permanent=FALSE;
@@ -575,10 +585,7 @@ static NTSTATUS GnEngineStart(GN_DEVICE *D,BOOLEAN *Permanent) {
    * L5 decision follows what the supplier offers now. */
   if (!NT_SUCCESS(GnLowerQuery(&D->Lower,NULL)) || !GnLowerUsable(&D->Lower)) {
     if (!D->WaitRecorded) { D->WaitRecorded=TRUE; GnRecord(D,GN_STAGE_LOWER_QUERY,STATUS_DEVICE_NOT_READY,GN_DETAIL_LOWER_NOT_READY); }
-    WdfWaitLockAcquire(D->Gate,NULL); D->WaitLower=TRUE; D->LowerPollClock=GetTickCount64();
-    WdfTimerStart(D->Timer,WDF_REL_TIMEOUT_IN_MS(GN_POLL_MS));
-    WdfWaitLockRelease(D->Gate);
-    return STATUS_PENDING;
+    return GnWaitLower(D);
   }
   D->WaitRecorded=FALSE;
   WdfWaitLockAcquire(D->Gate,NULL); D->WaitLower=FALSE; WdfWaitLockRelease(D->Gate);
@@ -615,15 +622,17 @@ static NTSTATUS GnEngineStart(GN_DEVICE *D,BOOLEAN *Permanent) {
   if (R==MNL_E_POISONED) { GnPoison(D); *Permanent=TRUE; return GnMnlStatus(R); }
   /* Power down whatever the failed start turned on. */
   (void)GnEngineStop(D);
-  if (D->Poisoned) *Permanent=TRUE;
-  else *Permanent=GnPermanent(R);
+  if (R==MNL_E_RESET && !D->Poisoned) return GnWaitLower(D);
+  *Permanent=D->Poisoned || GnPermanent(R);
   return GnMnlStatus(R);
 }
-/* A CONN reset, or the engine asked for a restart (after a CONN assert
- * when it asked for one): stop, then start again once the channel is
- * usable, a bounded number of times per session. */
+/* A CONN reset, a silent engine, or the engine asked for a restart (after
+ * a CONN assert when it asked for one): stop, then start again once the
+ * channel is usable, for as long as a session needs the engine. Stock mnld
+ * exits for it (0x602f0: NMEA monitor and MTK_GPS_MSG_NEED_RESTART) and
+ * init starts it again. */
 static VOID GnRecover(GN_DEVICE *D,LONG Detail) {
-  int R=MNL_OK; NTSTATUS S,Assert=STATUS_SUCCESS; BOOLEAN GiveUp;
+  int R=MNL_OK; NTSTATUS S,Assert=STATUS_SUCCESS;
   D->Recoveries++;
   GnAttempt(D,GN_STAGE_RESET_RECOVERY);
   /* TRIGGER_ASSERT names an open session: before the stop closes them. */
@@ -633,10 +642,6 @@ static VOID GnRecover(GN_DEVICE *D,LONG Detail) {
   D->Running=FALSE;
   GnLowerCloseAll(&D->Lower);
   S=GnLowerQuery(&D->Lower,NULL);
-  WdfWaitLockAcquire(D->Gate,NULL);
-  GiveUp=D->Active && !D->FinalSeen && ++D->SessionRestarts>GN_SESSION_RESTARTS;
-  if (GiveUp) GnSessionFail(D,STATUS_CONNECTION_RESET);
-  WdfWaitLockRelease(D->Gate);
   GnRecord(D,GN_STAGE_RESET_RECOVERY,R!=MNL_OK?GnMnlStatus(R):!NT_SUCCESS(Assert)?Assert:S,Detail);
 }
 /* libmnl aborted or asserted: what it left in this process is not
@@ -652,11 +657,11 @@ static VOID GnEngineLost(GN_DEVICE *D) {
 }
 /* One step towards the wanted state; TRUE when another step may follow. */
 static BOOLEAN GnReconcile(GN_DEVICE *D) {
-  ULONGLONG Now=GetTickCount64(); BOOLEAN Want,Trouble,Asserted,ConnAssert,Restart,Reset,Permanent; NTSTATUS S;
+  ULONGLONG Now=GetTickCount64(); BOOLEAN Want,Trouble,Asserted,ConnAssert,Restart,Silent,Reset,Permanent; NTSTATUS S;
   if (D->Poisoned) return FALSE;
   WdfSpinLockAcquire(D->FixLock);
-  Trouble=D->Trouble; Asserted=D->Asserted; ConnAssert=D->ConnAssert; Restart=D->EngineRestart;
-  D->Trouble=D->Asserted=D->ConnAssert=D->EngineRestart=FALSE;
+  Trouble=D->Trouble; Asserted=D->Asserted; ConnAssert=D->ConnAssert; Restart=D->EngineRestart; Silent=D->Silent;
+  D->Trouble=D->Asserted=D->ConnAssert=D->EngineRestart=D->Silent=FALSE;
   WdfSpinLockRelease(D->FixLock);
   Reset=GnLowerTakeReset(&D->Lower);
   if (Asserted) { GnEngineLost(D); return FALSE; }
@@ -666,7 +671,8 @@ static BOOLEAN GnReconcile(GN_DEVICE *D) {
     WdfWaitLockAcquire(D->Gate,NULL); if (D->WaitLower) Reset=FALSE; WdfWaitLockRelease(D->Gate);
   }
   if (Trouble || (Reset && (D->Running || D->Host))) {
-    GnRecover(D,ConnAssert?GN_DETAIL_CONN_ASSERT:Restart?GN_DETAIL_ENGINE_RESTART:Trouble?GN_DETAIL_RESET_NEEDED:GN_DETAIL_LOWER_RESET);
+    GnRecover(D,ConnAssert?GN_DETAIL_CONN_ASSERT:Restart?GN_DETAIL_ENGINE_RESTART:Silent?GN_DETAIL_ENGINE_SILENT:
+      Trouble?GN_DETAIL_RESET_NEEDED:GN_DETAIL_LOWER_RESET);
     return !D->Poisoned;
   }
   WdfWaitLockAcquire(D->Gate,NULL); Want=GnWantEngine(D,Now); WdfWaitLockRelease(D->Gate);
@@ -674,11 +680,9 @@ static BOOLEAN GnReconcile(GN_DEVICE *D) {
     S=GnEngineStart(D,&Permanent);
     if (S==STATUS_PENDING || NT_SUCCESS(S)) return FALSE;
     WdfWaitLockAcquire(D->Gate,NULL);
-    if (S==STATUS_CONNECTION_RESET && !Permanent && ++D->SessionRestarts<=GN_SESSION_RESTARTS) S=STATUS_PENDING;
-    else if (Permanent) GnFault(D,S);
-    else GnSessionFail(D,S);
+    if (Permanent) GnFault(D,S); else GnSessionFail(D,S);
     WdfWaitLockRelease(D->Gate);
-    return S==STATUS_PENDING;
+    return FALSE;
   }
   if (!Want && D->Running) { (void)GnEngineStop(D); return FALSE; }
   if (!Want) { WdfWaitLockAcquire(D->Gate,NULL); D->WaitLower=FALSE; WdfWaitLockRelease(D->Gate); }
@@ -730,6 +734,12 @@ VOID GnPoll(WDFTIMER Timer) {
     D->LowerPollClock=Now; Kick=TRUE;
   }
   if (D->EngineUp && !GnWantEngine(D,Now)) Kick=TRUE;
+  if (D->EngineUp) {
+    /* Like mnld's monitor: armed by every epoch, never before the first. */
+    WdfSpinLockAcquire(D->FixLock);
+    if (D->EpochClock && Now>=D->EpochClock+GN_ENGINE_SILENCE_MS) { D->EpochClock=0; D->Trouble=D->Silent=TRUE; Kick=TRUE; }
+    WdfSpinLockRelease(D->FixLock);
+  }
 Again:
   if ((D->Active && !D->FinalSeen) || D->EngineUp || D->WaitLower) WdfTimerStart(D->Timer,WDF_REL_TIMEOUT_IN_MS(GN_POLL_MS));
 Done:
@@ -1091,16 +1101,26 @@ NTSTATUS GnD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_IO_TIMEOUT);
   }
   GnAttempt(D,GN_STAGE_D0_EXIT);
-  if (D->Host && !D->Poisoned) {
-    if (D->Running) R=GnEngineStop(D);
-    if (Target==WdfPowerDeviceD3Final && !D->Poisoned) R=GnEngineDestroy(D);
-  }
+  if (D->Host && !D->Poisoned && D->Running) R=GnEngineStop(D);
   GnLowerCloseAll(&D->Lower);
   GnLowerCloseTarget(&D->Lower);
   GnRecord(D,GN_STAGE_D0_EXIT,GnMnlStatus(R),R);
   WdfWaitLockRelease(D->EngineLock);
   GnDrainPending(D);
-  return (NTSTATUS)T70_TRACE_RESULT(GnMnlStatus(R));
+  /* Only an engine that cannot be used again fails the device; closing the
+   * target ended the sessions, so any other stop error is only recorded. */
+  return (NTSTATUS)T70_TRACE_RESULT(D->Poisoned?GnMnlStatus(R):STATUS_SUCCESS);
+}
+/* MSDN EVT_WDF_DEVICE_D0_EXIT: removal cleanup belongs here, not under
+ * WdfPowerDeviceD3Final (a device removed in Dx gets no second D0Exit). */
+NTSTATUS GnReleaseHardware(WDFDEVICE Device,WDFCMRESLIST Translated) {
+    T70_TRACE_ENTRY();
+  GN_DEVICE *D=GnContext(Device);
+  UNREFERENCED_PARAMETER(Translated);
+  if (!GnEngineAcquire(D)) return (NTSTATUS)T70_TRACE_RESULT(STATUS_IO_TIMEOUT);
+  if (D->Host && !D->Poisoned) (void)GnEngineDestroy(D);
+  WdfWaitLockRelease(D->EngineLock);
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 VOID GnRemoved(WDFDEVICE Device) {
   GN_DEVICE *D=GnContext(Device);
@@ -1144,7 +1164,8 @@ NTSTATUS GnDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDFDEVICE Device; GN_DEVICE *D; NTSTATUS S; WDF_OBJECT_ATTRIBUTES A;
   WDF_PNPPOWER_EVENT_CALLBACKS P; WDF_FILEOBJECT_CONFIG F; WDF_IO_QUEUE_CONFIG Q; WDF_TIMER_CONFIG T; WDF_WORKITEM_CONFIG W;
   UNREFERENCED_PARAMETER(Driver);
-  WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&P); P.EvtDeviceD0Entry=GnD0Entry; P.EvtDeviceD0Exit=GnD0Exit; P.EvtDeviceSurpriseRemoval=GnRemoved;
+  WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&P); P.EvtDeviceD0Entry=GnD0Entry; P.EvtDeviceD0Exit=GnD0Exit;
+  P.EvtDeviceReleaseHardware=GnReleaseHardware; P.EvtDeviceSurpriseRemoval=GnRemoved;
   WdfDeviceInitSetPnpPowerEventCallbacks(Init,&P);
   WDF_FILEOBJECT_CONFIG_INIT(&F,GnFileCreate,NULL,GnFileCleanup); WdfDeviceInitSetFileObjectConfig(Init,&F,WDF_NO_OBJECT_ATTRIBUTES);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,GN_DEVICE); A.ExecutionLevel=WdfExecutionLevelPassive;

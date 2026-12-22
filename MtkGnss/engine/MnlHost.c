@@ -181,6 +181,8 @@ int MnlCb_Status(int Code)
         Bump(&D->Events);
     } else if (Code == 0xd) { /* mnld would restart the whole process */
         MnlEmitEvent(Host, MNL_EVENT_RESET_NEEDED, MNL_RESET_ENGINE);
+    } else if (Code == 0 || Code == 7) {
+        MnlEmitEvent(Host, MNL_EVENT_EPOCH, (uint32_t)Code);
     }
     return 0;
 }

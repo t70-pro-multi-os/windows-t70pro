@@ -450,6 +450,24 @@ static void TestExports(MNL_HOST *H)
     MnlThreadUnadopt(T);
 }
 
+/* libmnl's status callback: 0 and 7 end an epoch, 0xd asks for a restart. */
+static void TestStatusCodes(MNL_HOST *H, MOCK *M)
+{
+    static const uint64_t Codes[] = {7, 0, 3, 0x10, 0xd};
+    MNL_THREAD *T = MnlThreadAdopt(H);
+    CHECK(T != NULL);
+    if (!T) return;
+    for (size_t I = 0; I < sizeof(Codes) / sizeof(Codes[0]); I++) {
+        uint64_t Result = 1;
+        CHECK(MnlInvokeGuest(T, MnlStubAddress(MNL_STUB_MnlCb_Status), &Result, Codes[I], 0, 0, 0) == MNL_LEFT_RETURNED);
+        CHECK((int)Result == 0);
+        if (I < 2) CHECK(M->Events[MNL_EVENT_EPOCH] == I + 1 && M->LastDetail[MNL_EVENT_EPOCH] == Codes[I]);
+    }
+    CHECK(M->Events[MNL_EVENT_EPOCH] == 2 && M->Events[MNL_EVENT_RESET_NEEDED] == 1 &&
+          M->LastDetail[MNL_EVENT_RESET_NEEDED] == MNL_RESET_ENGINE && H->Stage == MNL_EVENT_LOADED);
+    MnlThreadUnadopt(T);
+}
+
 static void TestPaths(MNL_HOST *H)
 {
     char Out[600];
@@ -650,6 +668,7 @@ int main(int argc, char **argv)
     CheckProtections(H);
     TestPaths(H);
     TestExports(H);
+    TestStatusCodes(H, &M);
     MNL_HOST_DIAG Small = {.Size = 16};
     memset((uint8_t *)&Small + 16, 0x5a, sizeof(Small) - 16);
     MnlHostGetDiag(H, &Small);

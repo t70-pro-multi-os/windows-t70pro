@@ -53,6 +53,7 @@
 #define GN_DETAIL_LOWER_RESET 8
 #define GN_DETAIL_CONN_ASSERT 9      /* the engine asked for a CONN assert */
 #define GN_DETAIL_ENGINE_RESTART 10  /* the engine asked to be restarted */
+#define GN_DETAIL_ENGINE_SILENT 11   /* no epoch for GN_ENGINE_SILENCE_MS */
 
 /* GN_DIAG.EngineState */
 #define GN_ENGINE_NONE 0u
