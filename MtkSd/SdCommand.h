@@ -42,7 +42,6 @@ typedef enum {
     MtkSdCommandTimeout,
     MtkSdCommandCrcError,
     MtkSdCommandCanceled,
-    MtkSdCommandRemoved,
     MtkSdCommandUnavailable,
     MtkSdCommandInvalid,
     MtkSdCommandBusBusy

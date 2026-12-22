@@ -44,11 +44,10 @@ CheckChain(void)
     for (unsigned Index = 16; Index < 56; ++Index) {
         CHECK(Table[Index] == 0);
     }
-    CheckDescriptor(Table + 56, 0, 0x12048, 0x40000, 0xfffc);
-    CheckDescriptor(Table + 72, 0, 0x12058, 0x4fffc, 4);
-    CheckDescriptor(Table + 88, 0, 0x12068, 0x81000, 0x200);
-    CheckDescriptor(Table + 104, 1, 0, 0xfffffe00, 0x200);
-    for (size_t Index = 120; Index < sizeof(Table); ++Index) {
+    CheckDescriptor(Table + 56, 0, 0x12048, 0x40000, 0x10000);
+    CheckDescriptor(Table + 72, 0, 0x12058, 0x81000, 0x200);
+    CheckDescriptor(Table + 88, 1, 0, 0xfffffe00, 0x200);
+    for (size_t Index = 104; Index < sizeof(Table); ++Index) {
         CHECK(Table[Index] == 0x5a);
     }
 
@@ -62,18 +61,30 @@ CheckChain(void)
     CheckDescriptor(Table + 56, 0, 0x10048, 0xfffc, 4);
     CheckDescriptor(Table + 72, 1, 0, 0x10058, 4);
 
-    MTK_SD_DMA_SEGMENT Large = {0x10000000, 1024U * 0xfffc};
-    CHECK(MtkSdBuildDmaChain(Table, sizeof(Table), 0x10000, &Large, 1, Large.Length));
-    for (unsigned Index = 0; Index < 1024; ++Index) {
-        uint32_t Offset = 56 + 16 * Index;
-        bool Last = Index == 1023;
-        CheckDescriptor(Table + Offset, Last, Last ? 0 : 0x10000 + Offset + 16,
-                        0x10000000 + Index * 0xfffc, 0xfffc);
-    }
+    /* One segment is one descriptor up to the 24-bit length field
+     * (mtk-mmc.c:916-918, max_seg_size 4751-4752), never cut inside a block. */
+    MTK_SD_DMA_SEGMENT Large = {0x10000000, 0xfffffc};
+    CHECK(MtkSdBuildDmaChain(Table, 72, 0x10000, &Large, 1, Large.Length));
+    CheckDescriptor(Table + 56, 1, 0, 0x10000000, 0xfffffc);
     Large.Length += 4;
     uint8_t Previous[sizeof(Table)];
     memcpy(Previous, Table, sizeof(Table));
     CHECK(!MtkSdBuildDmaChain(Table, sizeof(Table), 0x10000, &Large, 1, Large.Length));
+    CHECK(memcmp(Previous, Table, sizeof(Table)) == 0);
+
+    static MTK_SD_DMA_SEGMENT Pages[MTK_SD_DMA_MAX_DESCRIPTORS + 1];
+    for (unsigned Index = 0; Index <= MTK_SD_DMA_MAX_DESCRIPTORS; ++Index) {
+        Pages[Index] = (MTK_SD_DMA_SEGMENT){0x20000000 + Index * 0x2000, 0x1000};
+    }
+    CHECK(MtkSdBuildDmaChain(Table, sizeof(Table), 0x10000, Pages, 1024, 1024 * 0x1000));
+    for (unsigned Index = 0; Index < 1024; ++Index) {
+        uint32_t Offset = 56 + 16 * Index;
+        bool Last = Index == 1023;
+        CheckDescriptor(Table + Offset, Last, Last ? 0 : 0x10000 + Offset + 16,
+                        0x20000000 + Index * 0x2000, 0x1000);
+    }
+    memcpy(Previous, Table, sizeof(Table));
+    CHECK(!MtkSdBuildDmaChain(Table, sizeof(Table), 0x10000, Pages, 1025, 1025 * 0x1000));
     CHECK(memcmp(Previous, Table, sizeof(Table)) == 0);
 }
 
@@ -309,7 +320,7 @@ CheckStop(uint32_t Events, MTK_SD_DMA_STOP Reason, uint32_t LateEvents, MTK_SD_D
 }
 
 static void
-CheckRemovalAfterComplete(void)
+CheckCancelAfterComplete(void)
 {
     MSDC_MOCK Mock = {0};
     MTK_SD_DMA Transfer = {0};
@@ -317,12 +328,12 @@ CheckRemovalAfterComplete(void)
     CHECK(Arm(&Transfer, &Mock) == MtkSdDmaReady);
     CHECK(MtkSdStartDma(&Transfer) == MtkSdDmaPending);
     CHECK(MtkSdUpdateDma(&Transfer, 1U << 12, MtkSdDmaKeepRunning) == MtkSdDmaPending);
-    CHECK(MtkSdUpdateDma(&Transfer, 0, MtkSdDmaMediaRemoved) == MtkSdDmaPending);
+    CHECK(MtkSdUpdateDma(&Transfer, 0, MtkSdDmaCancel) == MtkSdDmaPending);
     Mock.Registers[DmaConfig / 4] &= ~Active;
     Mock.Registers[Control / 4] &= ~Stop;
-    CHECK(MtkSdUpdateDma(&Transfer, 0, MtkSdDmaCancel) == MtkSdDmaRemoved);
+    CHECK(MtkSdUpdateDma(&Transfer, 0, MtkSdDmaKeepRunning) == MtkSdDmaCanceled);
     CHECK(Mock.Stops == 1);
-    CHECK(MtkSdUpdateDma(&Transfer, 0, MtkSdDmaMediaRemoved) == MtkSdDmaReady);
+    CHECK(MtkSdUpdateDma(&Transfer, 0, MtkSdDmaCancel) == MtkSdDmaReady);
 }
 
 /* The largest dump transfer, 64 KiB from the middle of a page over pages
@@ -340,7 +351,7 @@ CheckDumpChain(void)
         Pages[Index].Length = Index == 0 ? 0xe00U : Index == Count - 1 ? 0x200U : 0x1000U;
         Bytes += Pages[Index].Length;
     }
-    CHECK(Bytes == MTK_SD_DUMP_BYTES && Count < MTK_SD_DUMP_DESCRIPTORS);
+    CHECK(Bytes == MTK_SD_DUMP_BYTES && Count == MTK_SD_DUMP_DESCRIPTORS);
     memset(Table, 0x5a, sizeof(Table));
     CHECK(MtkSdBuildDmaChain(Table, MTK_SD_DUMP_TABLE_BYTES, 0x40000000, Pages, Count, Bytes));
     CheckDescriptor(Table + 56 + 16 * (Count - 1), 1, 0, Pages[Count - 1].Address, 0x200);
@@ -348,8 +359,7 @@ CheckDumpChain(void)
         CHECK(Table[Index] == 0x5a);
     }
     CHECK(MtkSdBuildDmaChain(Table, MTK_SD_DUMP_TABLE_BYTES, 0x40000000, &Run, 1, MTK_SD_DUMP_BYTES));
-    CheckDescriptor(Table + 56, 0, 0x40000048, 0x200000, 0xfffc);
-    CheckDescriptor(Table + 72, 1, 0, 0x200000 + 0xfffc, 4);
+    CheckDescriptor(Table + 56, 1, 0, 0x200000, MTK_SD_DUMP_BYTES);
     /* A descriptor buffer smaller than the chain is refused untouched. */
     memset(Table, 0x5a, sizeof(Table));
     CHECK(!MtkSdBuildDmaChain(Table, 56 + 16 * (Count - 1), 0x40000000, Pages, Count, Bytes));
@@ -499,11 +509,10 @@ main(void)
     CheckStop(1U << 14, MtkSdDmaKeepRunning, 0, MtkSdDmaTimeout);
     CheckStop(0, MtkSdDmaDeadline, 0, MtkSdDmaTimeout);
     CheckStop(0, MtkSdDmaCancel, 0, MtkSdDmaCanceled);
-    CheckStop(0, MtkSdDmaMediaRemoved, 0, MtkSdDmaRemoved);
     CheckStop(1U << 17, MtkSdDmaKeepRunning, 0, MtkSdDmaHardwareError);
     CheckStop(1U << 18, MtkSdDmaKeepRunning, 0, MtkSdDmaHardwareError);
     CheckStop(1U << 19, MtkSdDmaKeepRunning, 0, MtkSdDmaHardwareError);
-    CheckRemovalAfterComplete();
+    CheckCancelAfterComplete();
     printf("MSDC DMA: %u checks passed\n", Checks);
     return 0;
 }

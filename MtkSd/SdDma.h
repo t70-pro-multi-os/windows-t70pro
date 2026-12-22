@@ -57,7 +57,6 @@ typedef enum {
     MtkSdDmaCrcError,
     MtkSdDmaHardwareError,
     MtkSdDmaCanceled,
-    MtkSdDmaRemoved,
     MtkSdDmaUnavailable,
     MtkSdDmaInvalid
 } MTK_SD_DMA_RESULT;
@@ -65,7 +64,6 @@ typedef enum {
 typedef enum {
     MtkSdDmaKeepRunning = 0,
     MtkSdDmaCancel,
-    MtkSdDmaMediaRemoved,
     MtkSdDmaDeadline
 } MTK_SD_DMA_STOP;
 
@@ -112,11 +110,11 @@ MTK_SD_DMA_RESULT MtkSdUpdateDma(MTK_SD_DMA *Transfer, uint32_t CapturedEvents,
 
 /*
  * Crash dump and hibernation transfers: at most MTK_SD_DUMP_BYTES, so a
- * chain of at most MTK_SD_DUMP_DESCRIPTORS (one per page, plus one split
- * of a run longer than a descriptor) in MTK_SD_DUMP_TABLE_BYTES.
+ * chain of at most MTK_SD_DUMP_DESCRIPTORS (one per page touched) in
+ * MTK_SD_DUMP_TABLE_BYTES.
  */
 #define MTK_SD_DUMP_BYTES 0x10000U
-#define MTK_SD_DUMP_DESCRIPTORS (MTK_SD_DUMP_BYTES / 0x1000U + 2U)
+#define MTK_SD_DUMP_DESCRIPTORS (MTK_SD_DUMP_BYTES / 0x1000U + 1U)
 #define MTK_SD_DUMP_TABLE_BYTES (2U * MTK_SD_DMA_GPD_BYTES + MTK_SD_DUMP_DESCRIPTORS * MTK_SD_DMA_BD_BYTES)
 
 /*

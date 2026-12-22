@@ -7,7 +7,11 @@
 #define MTK_SD_SOURCE_HZ 26000000U
 #define MTK_SD_MAX_SOURCE_HZ 200000000U
 #define MTK_SD_INITIAL_HZ 400000U
-#define MTK_SD_MAX_HZ 50000000U
+/* Stock max-frequency (/soc/mmc@11240000). SDR104 allows 208 MHz. */
+#define MTK_SD_MAX_HZ 200000000U
+/* Up to here msdc_set_mclk samples with the reset defaults, above it with the
+ * tuned delays (mtk-mmc.c:1326-1350). */
+#define MTK_SD_TUNED_HZ 52000000U
 /* mmc core mmc_set_data_timeout (drivers/mmc/core/core.c:692-715): an SD
  * card's data timeout is at most 3 s for a write and 100 ms for a read, and
  * SDHC and SDXC cards always use these values. */
@@ -20,18 +24,15 @@ typedef struct {
     bool (*SetSourceClock)(void *Context, bool Enabled);
     bool (*ConfigurePadSampling)(void *Context);
     void (*DelayMicroseconds)(void *Context, uint32_t Microseconds);
+    /* EMMC_TOP, the block with the sampling delays; NULL: not reachable. */
+    void (*WriteTop)(void *Context, uint32_t Offset, uint32_t Value);
 } MTK_SD_HOST_IO;
-
-typedef struct {
-    uint32_t Config;
-    uint32_t Timing[7];
-} MTK_SD_HOST_STATE;
 
 /*
  * The caller serializes commands, IRQs and clock changes and owns the card
  * power. HCLK and the source must be available for reset; reset stops DMA
  * as Linux does. Reset starts the controller in one-bit mode with no card clock
- * or interrupts. Clock changes use the board's isolated 26 MHz source.
+ * or interrupts.
  */
 bool MtkSdResetHost(const MTK_SD_HOST_IO *Io);
 /* msdc_reset_hw: stops DMA, resets the core and the FIFO and acknowledges
@@ -62,9 +63,20 @@ bool MtkSdSetBusWidth(const MTK_SD_HOST_IO *Io, uint32_t Width);
  * for the card clock (CardHz) it will run at. */
 bool MtkSdSetDataTimeout(const MTK_SD_HOST_IO *Io, uint32_t CardHz, uint64_t Nanoseconds, uint64_t Clocks);
 
-/* With board power and HCLK retained, stop and restore the card clock.
- * These functions use MMIO only and require an idle command and DMA engine. */
-bool MtkSdSaveHostState(const MTK_SD_HOST_IO *Io, bool ClockRunning, MTK_SD_HOST_STATE *State);
-bool MtkSdRestoreHostState(const MTK_SD_HOST_IO *Io, const MTK_SD_HOST_STATE *State);
+/* Sample command and data at Delay (0 to 63) on the rising or falling clock
+ * edge. Rising with delay 0 is the reset default. The clocks must be open. */
+#define MTK_SD_DELAYS 64U
+void MtkSdSetSampling(const MTK_SD_HOST_IO *Io, bool Falling, uint32_t Delay);
+
+/* get_best_delay: the longest run of delays that passed (bit n: delay n), the
+ * first one of equal runs, and the delay to use in it. Length 0: none passed. */
+typedef struct {
+    uint32_t Start;
+    uint32_t Length;
+    uint32_t Delay;
+} MTK_SD_WINDOW;
+MTK_SD_WINDOW MtkSdBestWindow(uint64_t Pass);
+/* msdc_tune_together: wide enough that the falling edge is not tried. */
+bool MtkSdWindowIsWide(const MTK_SD_WINDOW *Window);
 
 #endif

@@ -3,7 +3,6 @@
 
 #define MSDC_CFG 0x000U
 #define MSDC_IOCON 0x004U
-#define MSDC_PS 0x008U
 #define MSDC_INT 0x00cU
 #define MSDC_INTEN 0x010U
 #define MSDC_FIFOCS 0x014U
@@ -11,7 +10,6 @@
 #define SDC_STS 0x03cU
 #define SDC_ADV_CFG0 0x064U
 #define MSDC_DMA_CTRL 0x098U
-#define MSDC_DMA_CFG 0x09cU
 #define MSDC_PATCH_BIT0 0x0b0U
 #define MSDC_PATCH_BIT1 0x0b4U
 #define MSDC_PATCH_BIT2 0x0b8U
@@ -29,8 +27,6 @@
 #define MSDC_CFG_CKMOD_SHIFT 20U
 #define MSDC_CFG_CKMOD_MASK 3U
 #define MSDC_FIFO_CLEAR (1U << 31)
-#define MSDC_DAT0 (1U << 16)
-#define SDC_BUSY_MASK 3U
 #define SDC_CFG_WIDTH_MASK (3U << 16)
 #define SDC_CFG_SDIO (1U << 19)
 #define SDC_CFG_SDIO_IRQ (1U << 20)
@@ -61,25 +57,19 @@
  * then fails with STATUS_IO_TIMEOUT (sdhc.c:1139-1153). */
 #define MTK_SD_RESET_READS 99U
 #define MTK_SD_RESET_READ_US 1000U
-#define MSDC_CONTEXT_MASK (MSDC_CFG_MODE | MSDC_CFG_PIO | MSDC_CFG_CLOCK_MASK | MSDC_CFG_CARD_CLOCK)
-
-static const struct {
-    uint32_t Register;
-    uint32_t Mask;
-} mTiming[] = {
-    { MSDC_IOCON, UINT32_MAX },
-    { SDC_CFG, SDC_CFG_WIDTH_MASK | SDC_CFG_SDIO | SDC_CFG_SDIO_IRQ | SDC_CFG_TIMEOUT_MASK |
-               SDC_CFG_WRDTOC_MASK | SDC_CFG_INSWKUP },
-    { MSDC_PATCH_BIT0, UINT32_MAX },
-    { MSDC_PATCH_BIT1, UINT32_MAX },
-    { MSDC_PATCH_BIT2, MSDC_PB2_CFGCRCSTS | MSDC_PB2_POP_EN_CNT_MASK | MSDC_PB2_CFGRESP |
-                       MSDC_PB2_RESPWAIT_MASK | MSDC_PB2_SUPPORT_64G },
-    { EMMC50_CFG0, 1U << 4 },
-    { SDC_FIFO_CFG, 3U << 24 },
-};
-
-_Static_assert(sizeof(mTiming) / sizeof(mTiming[0]) ==
-               sizeof(((MTK_SD_HOST_STATE *)0)->Timing) / sizeof(uint32_t), "host timing register count");
+/* The edges a tuned mode samples on (mtk-mmc.c:3233-3249): command response,
+ * read data and the card's CRC status of a write. */
+#define MSDC_IOCON_RSPL (1U << 1)
+#define MSDC_PB0_RD_DAT_SEL (1U << 3)
+#define MSDC_PB2_CFGCRCSTSEDGE (1U << 25)
+/* EMMC_TOP (mtk-mmc.h:367-380), its own register block. */
+#define EMMC_TOP_CONTROL 0x000U
+#define EMMC_TOP_CMD 0x004U
+#define TOP_DAT_DELAY2_SEL (1U << 12)
+#define TOP_DAT_DELAY_SEL (1U << 13)
+#define TOP_RX_ENH (1U << 15)
+#define TOP_CMD_DELAY2_SEL (1U << 10)
+#define TOP_CMD_DELAY_SEL (1U << 11)
 
 static bool
 ValidRegisters(const MTK_SD_DMA_IO *Registers)
@@ -257,7 +247,7 @@ MtkSdResetHostStep(const MTK_SD_HOST_IO *Io, uint32_t *Step)
     UpdateBits(Host, EMMC50_CFG0, EMMC50_CFG_CFCSTS_SEL, EMMC50_CFG_CFCSTS_SEL);
     UpdateBits(Host, MSDC_PATCH_BIT2,
                MSDC_PB2_POP_EN_CNT_MASK | MSDC_PB2_RESPWAIT_MASK | MSDC_PB2_CFGRESP |
-               MSDC_PB2_CFGCRCSTS | MSDC_PB2_SUPPORT_64G,
+               MSDC_PB2_CFGCRCSTS | MSDC_PB2_CFGCRCSTSEDGE | MSDC_PB2_SUPPORT_64G,
                (8U << 20) | (3U << 2) | MSDC_PB2_CFGCRCSTS | MSDC_PB2_SUPPORT_64G);
     UpdateBits(Host, SDC_FIFO_CFG, SDC_FIFO_CFG_VALIDSEL, 0);
     /* EMMC_TOP enhanced RX and data/command RX delay select. */
@@ -417,64 +407,60 @@ MtkSdSetBusWidth(const MTK_SD_HOST_IO *Io, uint32_t Width)
     return true;
 }
 
-static bool
-HostIdle(const MTK_SD_DMA_IO *Host)
+/*
+ * msdc_tune_together's edge selection for a host with async_fifo
+ * (mtk-mmc.c:3233-3249) and msdc_set_cmd_delay, msdc_set_data_delay
+ * (2890-2936). EMMC_TOP is written whole, as SDTC writes it: enhanced RX, one
+ * delay cell of 32 steps and a second one behind it for the upper half.
+ */
+void
+MtkSdSetSampling(const MTK_SD_HOST_IO *Io, bool Falling, uint32_t Delay)
 {
-    return (Host->Read32(Host->Context, SDC_STS) & SDC_BUSY_MASK) == 0 &&
-           (Host->Read32(Host->Context, MSDC_DMA_CFG) & 1U) == 0 &&
-           Host->Read32(Host->Context, MSDC_INTEN) == 0;
+    const MTK_SD_DMA_IO *Host = Io->Registers;
+
+    UpdateBits(Host, MSDC_IOCON, MSDC_IOCON_RSPL, Falling ? MSDC_IOCON_RSPL : 0);
+    UpdateBits(Host, MSDC_PATCH_BIT0, MSDC_PB0_RD_DAT_SEL, Falling ? MSDC_PB0_RD_DAT_SEL : 0);
+    UpdateBits(Host, MSDC_PATCH_BIT2, MSDC_PB2_CFGCRCSTSEDGE, Falling ? MSDC_PB2_CFGCRCSTSEDGE : 0);
+    if (Io->WriteTop != NULL) {
+        const uint32_t First = Delay < 32U ? Delay : 31U;
+        const uint32_t Second = Delay < 32U ? 0 : Delay - 32U;
+
+        Io->WriteTop(Io->Context, EMMC_TOP_CONTROL,
+                     TOP_RX_ENH | TOP_DAT_DELAY_SEL | (First << 7) |
+                     (Delay < 32U ? 0 : TOP_DAT_DELAY2_SEL | (Second << 2)));
+        Io->WriteTop(Io->Context, EMMC_TOP_CMD,
+                     TOP_CMD_DELAY_SEL | (First << 5) | (Delay < 32U ? 0 : TOP_CMD_DELAY2_SEL | Second));
+    }
+}
+
+/* get_best_delay (mtk-mmc.c:2850-2888) with full_scan 0. */
+MTK_SD_WINDOW
+MtkSdBestWindow(uint64_t Pass)
+{
+    MTK_SD_WINDOW Best = {0};
+    uint32_t Start = 0;
+
+    while (Start < MTK_SD_DELAYS) {
+        uint32_t Length = 0;
+
+        while (Start + Length < MTK_SD_DELAYS && ((Pass >> (Start + Length)) & 1U) != 0) {
+            Length++;
+        }
+        if (Best.Length < Length) {
+            Best.Start = Start;
+            Best.Length = Length;
+        }
+        if (Length >= 12U && Best.Start < 4U) {
+            break;
+        }
+        Start += Length != 0 ? Length : 1U;
+    }
+    Best.Delay = Best.Start == 0 ? Best.Length / 3U : Best.Start + Best.Length / 2U;
+    return Best;
 }
 
 bool
-MtkSdSaveHostState(const MTK_SD_HOST_IO *Io, bool ClockRunning, MTK_SD_HOST_STATE *State)
+MtkSdWindowIsWide(const MTK_SD_WINDOW *Window)
 {
-    if (Io == NULL || !ValidRegisters(Io->Registers) || State == NULL) {
-        return false;
-    }
-    const MTK_SD_DMA_IO *Host = Io->Registers;
-    uint32_t Config = Host->Read32(Host->Context, MSDC_CFG);
-    if ((Config & (MSDC_CFG_MODE | MSDC_CFG_RESET)) != MSDC_CFG_MODE ||
-        ((Config & MSDC_CFG_CARD_CLOCK) != 0) != ClockRunning || !HostIdle(Host)) {
-        return false;
-    }
-    if (ClockRunning) {
-        uint32_t Pins = Host->Read32(Host->Context, MSDC_PS);
-        if ((Config & MSDC_CFG_CLOCK_STABLE) == 0 || (Pins & MSDC_DAT0) == 0) {
-            return false;
-        }
-    }
-    for (size_t Index = 0; Index < sizeof(mTiming) / sizeof(mTiming[0]); ++Index) {
-        State->Timing[Index] = Host->Read32(Host->Context, mTiming[Index].Register) & mTiming[Index].Mask;
-    }
-    State->Config = Config & MSDC_CONTEXT_MASK;
-    UpdateBits(Host, MSDC_CFG, MSDC_CFG_CARD_CLOCK, 0);
-    return true;
-}
-
-bool
-MtkSdRestoreHostState(const MTK_SD_HOST_IO *Io, const MTK_SD_HOST_STATE *State)
-{
-    if (Io == NULL || !ValidRegisters(Io->Registers) || State == NULL) {
-        return false;
-    }
-    const MTK_SD_DMA_IO *Host = Io->Registers;
-    uint32_t Config = Host->Read32(Host->Context, MSDC_CFG);
-    uint32_t Output = State->Config & MSDC_CFG_CARD_CLOCK;
-    if ((Config & MSDC_CFG_RESET) || !HostIdle(Host) ||
-        (Output && (Config & MSDC_CFG_CLOCK_STABLE) == 0)) {
-        return false;
-    }
-    /* msdc_restore_reg (mtk-mmc.c:4993-5030) writes what was saved and reads
-     * nothing back. */
-    UpdateBits(Host, MSDC_CFG, MSDC_CONTEXT_MASK, State->Config & ~MSDC_CFG_CARD_CLOCK);
-    for (size_t Index = 0; Index < sizeof(mTiming) / sizeof(mTiming[0]); ++Index) {
-        UpdateBits(Host, mTiming[Index].Register, mTiming[Index].Mask, State->Timing[Index]);
-    }
-    if (Output) {
-        if ((Host->Read32(Host->Context, MSDC_CFG) & MSDC_CFG_CLOCK_STABLE) == 0) {
-            return false;
-        }
-        UpdateBits(Host, MSDC_CFG, MSDC_CFG_CARD_CLOCK, Output);
-    }
-    return true;
+    return Window->Length >= 12U || (Window->Start == 0 && Window->Length >= 4U);
 }

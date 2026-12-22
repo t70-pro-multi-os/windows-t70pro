@@ -126,8 +126,8 @@ TestBusyAndStop(void)
     const MTK_SD_DMA_IO Io = {&Host, Read, Write, Fence};
     MTK_SD_COMMAND Slot = {0};
     MTK_SD_COMMAND_REQUEST Request = {0, 0, 0, 7, MtkSdResponseBusy, false, false};
-    const MTK_SD_DMA_STOP Stops[] = {MtkSdDmaCancel, MtkSdDmaMediaRemoved, MtkSdDmaDeadline};
-    const MTK_SD_COMMAND_RESULT Results[] = {MtkSdCommandCanceled, MtkSdCommandRemoved, MtkSdCommandTimeout};
+    const MTK_SD_DMA_STOP Stops[] = {MtkSdDmaCancel, MtkSdDmaDeadline};
+    const MTK_SD_COMMAND_RESULT Results[] = {MtkSdCommandCanceled, MtkSdCommandTimeout};
     size_t Index;
 
     Host.Register[Status / 4] = 1;
@@ -185,9 +185,14 @@ TestDataAndErrors(void)
     CHECK(Host.Register[BlockCount / 4] == 1 && Host.Register[Command / 4] == 0x02000891);
     CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, MtkSdDmaKeepRunning) ==
           MtkSdCommandComplete);
-    Request.Index = 18;
-    Request.Blocks = 65535;
-    Request.AutoStop = true;
+    /* The tuning block, as msdc_cmd_prepare_raw_cmd builds it. */
+    Request = (MTK_SD_COMMAND_REQUEST){0, 64, 1, 19, MtkSdResponseShort, false, false};
+    CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
+    CHECK(Host.Register[BlockCount / 4] == 1 && Host.Register[Argument / 4] == 0 &&
+          Host.Register[Command / 4] == 0x00400893);
+    CHECK(MtkSdUpdateCommand(&Slot, MTK_SD_COMMAND_IRQ_READY, MtkSdDmaKeepRunning) ==
+          MtkSdCommandComplete);
+    Request = (MTK_SD_COMMAND_REQUEST){0x345, 512, 65535, 18, MtkSdResponseShort, true, false};
     for (Events = 2; Events < 8; ++Events) {
         unsigned Reads = Host.Responses;
         CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);
@@ -223,7 +228,7 @@ TestDataAndErrors(void)
     Host.StickInterrupt = true;
     Host.Register[Interrupt / 4] |= MTK_SD_COMMAND_IRQ_READY;
     CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandUnavailable && Slot.NeedsReset);
-    CHECK(Host.Commands == 7);
+    CHECK(Host.Commands == 8);
     Host.StickInterrupt = false;
     Slot = (MTK_SD_COMMAND){0};
     CHECK(MtkSdIssueCommand(&Slot, &Io, &Request) == MtkSdCommandPending);

@@ -13,7 +13,7 @@ static unsigned Checks;
 } while (0)
 
 enum {
-    Config = 0, Int = 0x0c, IntEnable = 0x10, Fifo = 0x14, CardConfig = 0x30,
+    Config = 0, IoConfig = 4, Int = 0x0c, IntEnable = 0x10, Fifo = 0x14, CardConfig = 0x30,
     Status = 0x3c, AdvConfig = 0x64, DmaControl = 0x98, DmaConfig = 0x9c, Patch0 = 0xb0, Patch1 = 0xb4,
     Emmc50Config2 = 0x21c,
     Patch2 = 0xb8, EmmcConfig = 0x208, FifoConfig = 0x228, ClockStable = 0x80,
@@ -22,6 +22,7 @@ enum {
 
 typedef struct {
     uint32_t Registers[FifoConfig / 4 + 1];
+    uint32_t Top[2];    /* EMMC_TOP_CONTROL and EMMC_TOP_CMD */
     unsigned Writes;
     unsigned PadSetups;
     unsigned Delayed;
@@ -112,6 +113,14 @@ SetPads(void *Context)
 }
 
 static void
+WriteTop(void *Context, uint32_t Offset, uint32_t Value)
+{
+    HOST *Host = Context;
+    CHECK(Offset == 0 || Offset == 4);
+    Host->Top[Offset / 4] = Value;
+}
+
+static void
 Delay(void *Context, uint32_t Microseconds)
 {
     HOST *Host = Context;
@@ -129,12 +138,168 @@ Delay(void *Context, uint32_t Microseconds)
     }
 }
 
+/* The rates of the four card modes from the source SCFR reports on this
+ * tablet, MSDCPLL_D2 at 192 MHz, with the data timeouts of
+ * msdc_timeout_cal for the clock that runs. */
+static void
+CheckCardModes(HOST *Host, const MTK_SD_HOST_IO *Io)
+{
+    static const struct {
+        uint32_t Requested, Actual, Clock;
+        uint8_t Read, Write;
+    } Modes[] = {
+        {400000, 400000, 120U << 8, 0, 1},      /* identification */
+        {25000000, 24000000, 2U << 8, 2, 69},
+        {50000000, 48000000, 1U << 8, 4, 143},
+        {100000000, 96000000, 0, 9, 255},       /* SDR50: CKMOD 0, source / 2 */
+        {200000000, 192000000, 1U << 20, 19, 255}, /* SDR104: CKMOD 1, no divider */
+    };
+    uint32_t Actual;
+
+    for (unsigned Index = 0; Index < sizeof(Modes) / sizeof(Modes[0]); ++Index) {
+        CHECK(MtkSdSetCardClockWithSource(Io, 192000000, Modes[Index].Requested, &Actual));
+        CHECK(Actual == Modes[Index].Actual && Actual <= Modes[Index].Requested);
+        CHECK((Host->Registers[Config / 4] & 0x7fff00) == Modes[Index].Clock);
+        CHECK(MtkSdSetDataTimeout(Io, Actual, MTK_SD_READ_TIMEOUT_NS, 0));
+        CHECK((Host->Registers[CardConfig / 4] >> 24) == Modes[Index].Read);
+        CHECK(MtkSdSetDataTimeout(Io, Actual, MTK_SD_WRITE_TIMEOUT_NS, 0));
+        CHECK((Host->Registers[CardConfig / 4] >> 24) == Modes[Index].Write);
+    }
+    CHECK(!MtkSdSetCardClockWithSource(Io, 0, 25000000, &Actual));
+    CHECK(!MtkSdSetCardClockWithSource(Io, MTK_SD_MAX_SOURCE_HZ + 1U, 25000000, &Actual));
+}
+
+static void
+SetField(uint32_t *Register, uint32_t Mask, uint32_t Value)
+{
+    *Register = (*Register & ~Mask) | (Value * (Mask & (0U - Mask)));
+}
+
+/* Every delay on both edges against msdc_set_cmd_delay and
+ * msdc_set_data_delay (mtk-mmc.c:2890-2936) with the fields of
+ * mtk-mmc.h:367-380, on top of what msdc_init_hw leaves in EMMC_TOP. */
+static void
+CheckSampling(HOST *Host, const MTK_SD_HOST_IO *Io)
+{
+    MTK_SD_HOST_IO NoTop = *Io;
+
+    for (unsigned Case = 0; Case < 2U * MTK_SD_DELAYS; ++Case) {
+        const bool Falling = Case >= MTK_SD_DELAYS;
+        const uint32_t Delay = Case % MTK_SD_DELAYS;
+        uint32_t Control = (1U << 15) | (1U << 13), Command = 1U << 11;
+        uint32_t Before[FifoConfig / 4 + 1];
+
+        SetField(&Control, 0x1fU << 7, Delay < 32 ? Delay : 31);
+        SetField(&Control, 0x1fU << 2, Delay < 32 ? 0 : Delay - 32);
+        SetField(&Control, 1U << 12, Delay >= 32);
+        SetField(&Command, 0x1fU << 5, Delay < 32 ? Delay : 31);
+        SetField(&Command, 0x1fU, Delay < 32 ? 0 : Delay - 32);
+        SetField(&Command, 1U << 10, Delay >= 32);
+        for (unsigned Index = 0; Index <= FifoConfig / 4; ++Index) {
+            Before[Index] = Host->Registers[Index];
+        }
+        SetField(&Before[IoConfig / 4], 1U << 1, Falling);
+        SetField(&Before[Patch0 / 4], 1U << 3, Falling);
+        SetField(&Before[Patch2 / 4], 1U << 25, Falling);
+        MtkSdSetSampling(Io, Falling, Delay);
+        CHECK(Host->Top[0] == Control && Host->Top[1] == Command);
+        for (unsigned Index = 0; Index <= FifoConfig / 4; ++Index) {
+            CHECK(Host->Registers[Index] == Before[Index]);
+        }
+    }
+    /* Rising edge and no delay is what the reset leaves (SDTC, msdc_init_hw). */
+    MtkSdSetSampling(Io, false, 0);
+    CHECK(Host->Top[0] == 0xa000 && Host->Top[1] == 0x800);
+    CHECK(Host->Registers[IoConfig / 4] == 0 && Host->Registers[Patch0 / 4] == 0x403c0446 &&
+          Host->Registers[Patch2 / 4] == 0x308000fe);
+    NoTop.WriteTop = NULL;
+    MtkSdSetSampling(&NoTop, true, 5);
+    CHECK(Host->Top[0] == 0xa000 && Host->Registers[IoConfig / 4] == 2);
+    MtkSdSetSampling(Io, false, 0);
+}
+
+/* get_best_delay with get_delay_len (mtk-mmc.c:2829-2888), full_scan 0. */
+static MTK_SD_WINDOW
+StockBestDelay(uint64_t Pass)
+{
+    MTK_SD_WINDOW Best = {0};
+    uint32_t Start = 0, Length;
+
+    while (Start < 64) {
+        for (Length = 0; Length < 64 - Start && (Pass & (1ULL << (Start + Length))) != 0; ++Length) {
+        }
+        if (Best.Length < Length) {
+            Best.Start = Start;
+            Best.Length = Length;
+        }
+        Start += Length ? Length : 1;
+        if (Length >= 12 && Best.Start < 4) {
+            break;
+        }
+    }
+    Best.Delay = (Best.Start == 0 ? Best.Length / 3 : Best.Start + Best.Length / 2) % 64;
+    return Best;
+}
+
+static uint64_t
+Run(uint32_t Start, uint32_t Length)
+{
+    return (Length >= 64 ? ~0ULL : (1ULL << Length) - 1ULL) << Start;
+}
+
+static void
+CheckWindow(uint64_t Pass, uint32_t Start, uint32_t Length, uint32_t Delay, bool Wide)
+{
+    const MTK_SD_WINDOW Window = MtkSdBestWindow(Pass);
+
+    CHECK(Window.Start == Start && Window.Length == Length && Window.Delay == Delay);
+    CHECK(MtkSdWindowIsWide(&Window) == Wide);
+}
+
+static void
+CheckBestWindow(void)
+{
+    uint64_t Seed = 0x9e3779b97f4a7c15ULL;
+
+    CheckWindow(0, 0, 0, 0, false);
+    CheckWindow(~0ULL, 0, 64, 21, true);
+    CheckWindow(Run(0, 3), 0, 3, 1, false);
+    CheckWindow(Run(0, 4), 0, 4, 1, true);
+    CheckWindow(Run(1, 11), 1, 11, 6, false);
+    CheckWindow(Run(1, 12), 1, 12, 7, true);
+    CheckWindow(Run(63, 1), 63, 1, 63, false);
+    /* The first of equal runs, and a wide run from the first four delays
+     * even when a longer one follows. */
+    CheckWindow(Run(5, 8) | Run(20, 8), 5, 8, 9, false);
+    CheckWindow(Run(3, 12) | Run(20, 30), 3, 12, 9, true);
+    CheckWindow(Run(4, 12) | Run(20, 30), 20, 30, 35, true);
+    for (unsigned Start = 0; Start < 64; ++Start) {
+        for (unsigned Length = 1; Length <= 64 - Start; ++Length) {
+            const MTK_SD_WINDOW Stock = StockBestDelay(Run(Start, Length));
+            CheckWindow(Run(Start, Length), Start, Length, Stock.Delay,
+                        Length >= 12 || (Start == 0 && Length >= 4));
+        }
+    }
+    for (unsigned Index = 0; Index < 20000; ++Index) {
+        MTK_SD_WINDOW Stock;
+        uint64_t Pass;
+
+        Seed ^= Seed << 13;
+        Seed ^= Seed >> 7;
+        Seed ^= Seed << 17;
+        Pass = Seed | (Index % 3 == 0 ? 0 : (Seed >> 9)) | (Index % 3 != 2 ? 0 : (Seed << 5) | (Seed >> 21));
+        Stock = StockBestDelay(Pass);
+        CheckWindow(Pass, Stock.Start, Stock.Length, Stock.Delay,
+                    Stock.Length >= 12 || (Stock.Start == 0 && Stock.Length >= 4));
+    }
+}
+
 int
 main(void)
 {
     HOST Host = {.StableAfter = 3};
     const MTK_SD_DMA_IO Registers = {&Host, Read, Write, Fence};
-    const MTK_SD_HOST_IO Io = {&Registers, &Host, Gate, SetPads, Delay};
+    const MTK_SD_HOST_IO Io = {&Registers, &Host, Gate, SetPads, Delay, WriteTop};
     uint32_t Actual = UINT32_MAX;
     uint32_t Rate;
     unsigned Writes;
@@ -146,7 +311,7 @@ main(void)
     Host.Registers[Int / 4] = 0x9f00;
     Host.Registers[CardConfig / 4] = 0x97930030;
     Host.Registers[FifoConfig / 4] = 0x53a45678;
-    Host.Registers[Patch2 / 4] = 0x204080f0;
+    Host.Registers[Patch2 / 4] = 0x224080f0;   /* a tuning before left the CRC status on the falling edge */
     {
         uint32_t Step = UINT32_MAX;
         CHECK(MtkSdResetHostStep(&Io, &Step) && Step == 0);
@@ -387,6 +552,9 @@ main(void)
     CHECK(MtkSdResetHost(&Io));
     CHECK(MtkSdSetCardClock(&Io, 400000, &Actual) && Actual == 382352);
     CHECK(Host.PadSetups == 6);
+    CheckCardModes(&Host, &Io);
+    CheckSampling(&Host, &Io);
+    CheckBestWindow();
     printf("MSDC clock and reset checks passed: %u\n", Checks);
     return 0;
 }

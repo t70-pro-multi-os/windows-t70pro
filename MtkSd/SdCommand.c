@@ -153,9 +153,6 @@ MtkSdUpdateCommand(MTK_SD_COMMAND *Command, uint32_t CapturedEvents,
     if (Command->Phase == MtkSdCommandIdle) {
         return MtkSdCommandReady;
     }
-    if (Stop == MtkSdDmaMediaRemoved) {
-        return FinishCommand(Command, MtkSdCommandRemoved, true);
-    }
     if (Stop == MtkSdDmaCancel) {
         return FinishCommand(Command, MtkSdCommandCanceled, true);
     }

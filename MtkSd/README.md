@@ -26,14 +26,19 @@ between one-bit and four-bit bus widths. Every data request programs its
 own data timeout before the command goes out (`MtkSdSetDataTimeout`, Linux
 `msdc_set_timeout`): 100 ms for a read and 3 s for a write, the values the
 mmc core's `mmc_set_data_timeout` gives SDHC and SDXC cards and the limit
-it gives older cards, counted in the card clock then running. The SD clock
-method `SCOP` enables the AXI-side gate, isolates the source to select the
-26 MHz oscillator, and restores the stock pin masks. Run `SDTC` to set the MT6789
-sampling registers during host reset. `SDCD` reports the active-high GPIO7
-level or returns 2 when the pin state cannot be read. The caller must stop
-the card clock and retire commands and DMA before isolating the source.
-The initial 400 kHz request yields 382,352 Hz. With the oscillator source,
-the 25 MHz request currently yields 13 MHz.
+it gives older cards, counted in the card clock then running.
+
+The SD clock method `SCOP` opens the bus clock (0), gates the MSDC1 source
+and selects its fastest live parent (1), opens the source (2) and closes both
+(3). `SCFR` reports the rate. With MSDCPLL_D2, 192 MHz, a request for 400 kHz
+gives 400 kHz, 25 MHz gives 24 MHz, 50 MHz gives 48 MHz, 100 MHz gives 96 MHz
+and 208 MHz gives 192 MHz. Without a usable `SCFR` answer the dividers are those
+of the 26 MHz oscillator that firmware without the method selects. `SDTC`
+sets the sampling registers in EMMC_TOP during a host reset, and the slot
+writes the tuned delays there (`MtkSdSetSampling`). `SDCD` reports the
+active-high GPIO7 level or returns 2 when the pin state cannot be read. The
+caller must stop the card clock and retire commands and DMA before the
+source is gated.
 
 Run `CC=gcc python3 Windows/MtkSd/test-host.py` for controller timing and
 reset checks, and `python3 Windows/MtkSd/test-acpi.py` to exercise the
@@ -42,11 +47,12 @@ compiled AML and check its write addresses and masks under ACPICA.
 ## DMA
 
 `SdDma.c` uses the MediaTek descriptor layout and DMA registers in
-`drivers/mmc/host/mtk-sd.c`. It uses four-byte-aligned segments in a
-32-bit DMA mapping, a general descriptor and its zeroed terminator, and
-up to 1,024 linked buffer descriptors with 16-bit lengths. The checksum
-covers the first 16 bytes of each descriptor. Invalid maps are rejected
-before the descriptor table or registers are changed.
+`drivers/mmc/host/mtk-sd.c`: a general descriptor, its zeroed terminator and
+up to 1,024 linked buffer descriptors, one for each segment, with 24-bit
+lengths and 36-bit addresses as in the stock driver (`msdc_dma_setup`).
+Addresses and lengths are multiples of four. The checksum covers the first
+16 bytes of each descriptor. Invalid maps are rejected before the descriptor
+table or registers are changed.
 
 The host owns the noncoherent cache synchronization, MMIO barrier and
 interrupt serialization. Arm with a valid DMA map and clocks, then start
@@ -57,8 +63,6 @@ first terminal result releases that request's DMA ownership. If STOP
 stalls for 20 ms, `MtkSdAdvanceReset` runs `msdc_reset_hw`: its first STOP
 may stay set, the core reset that follows ends the transfer.
 Retire the request's interrupt snapshot before rearming the next request.
-An unavailable card-detect sample retains the last observed state. A confirmed
-removal aborts the active request.
 
 ## Slot power
 
@@ -67,10 +71,19 @@ Windows 11 24H2. The slot initializes the PRM interface at PASSIVE_LEVEL
 and can change card power from an SDPORT bus operation at APC_LEVEL.
 Power-on waits for the acknowledged lease and the same 20 ms settle time
 used by `SdCardIdentification`. Stop the clock and retire commands and
-DMA before releasing power. The broker restores the inherited rail state.
-An uncertain accepted operation blocks further rail requests; it does not
-permit replay. The operating system module pin is handled separately as
-described below.
+DMA before releasing power. The broker restores the rails it found, so the
+boot card keeps its supply and its signalling voltage in D3.
+
+SDPORT gives the disk up when one power-on fails, so the slot asks a busy
+broker up to ten times. An accepted job whose end was not seen is settled at
+the next call and never sent twice. Firmware that has started again, as it
+does for hibernation without any call to the slot, knows no lease of this
+driver: a release it refuses as unknown has nothing to give back, and the next
+power-on takes a new lease.
+
+With `Cut` set, a power-off takes the rails down instead of restoring them.
+The slot uses that for a real power cycle and for an empty slot. It needs a
+broker with `MTK_PMIC_BROKER_CAP_SD_POWER_CUT`; without it nothing changes.
 
 The kernel opens the PRM interface only after `IoInitSystem`, which waits
 for this host's START, so during boot every PRM call answers
@@ -78,14 +91,24 @@ for this host's START, so during boot every PRM call answers
 uses the rails UEFI `MsdcDxe` left on: power-on is reported at once without
 a lease, power-off is deferred, and the first power operation with PRM open
 takes the rails under a lease (or, for a power-off, takes and gives back
-the lease; the broker restores the rails it found). `STATUS_PRM_CONCURRENT_OPERATION`
-(another caller in the PRM module) is retried briefly and then busy;
-neither status faults the slot. Each such step is a MtkSlot note with value
-`0x535000E0` plus the event, `0x100` for power-on (see `Driver.c`).
+the lease; the broker restores the rails it found).
+`STATUS_PRM_CONCURRENT_OPERATION` (another caller in the PRM module) is retried
+briefly and then busy; neither status faults the slot. Each such step is a
+MtkSlot note with value `0x535000E0` plus the event, `0x100` for power-on.
 
 Run `python3 Windows/build.py --sd-power-test` on the builder. It compiles
 the production code against the ARM64 WDK and runs the Windows caller and
 firmware broker through emulated PRM and WACS registers.
+
+The Windows PRM module pin covers one transaction and is not the rail lease.
+Every other PRM client is refused while it is held, so it is given back
+before a transaction counts as successful. A refused unlock is repeated for up
+to 50 ms, one refused because the PRM interface is closed once. A pin that is
+still held is unlocked again before the next rail request, and by the slot's
+Cleanup also when DMA or the SD clock prevents the power-off. MtkSlot notes it
+with the unmodified Windows status: value `0x53504C01` for a known pin,
+`0x53504C02` when the result of the unlock is unclear. The crash dump copy
+makes no PRM call.
 
 ## Windows SDPORT driver
 
@@ -93,32 +116,46 @@ Build the unsigned Windows 11 24H2 ARM64 driver on the builder with
 `python3 Windows/build.py --sd`. The INF binds the driver to
 `ACPI\HANA6792`. The driver supports the crash dump and hibernation path
 (see Crash dump and hibernation).
-SDPORT handles card enumeration. The miniport issues card commands and
-reads and writes through MSDC1 using a private, noncached DMA buffer. For a
-multi-block read, it waits for DMA and automatic stop to finish, then delivers
-each block using the SDPORT PIO request sequence. For CMD24 and CMD25, it waits
-for the card to accept the command, copies the complete SDPORT buffer when
-StartTransfer arrives, and starts DMA. A single-block or automatically stopped
-write waits for DAT0 to return high. An explicitly stopped multi-block write
-leaves the final busy wait to CMD12. The slot has no physical write-protect
-switch. An R1 write-protect violation returns STATUS_MEDIA_WRITE_PROTECTED.
+SDPORT handles card enumeration. The miniport issues card commands and moves
+blocks with scatter/gather DMA from and to the caller's pages. Only transfers
+of up to 64 bytes (SCR, SWITCH and SD status) go through a private, noncached
+buffer and the SDPORT PIO request sequence. For CMD24 and CMD25, it waits
+for the card to accept the command and starts DMA when StartTransfer arrives.
+A single-block or automatically stopped write waits for DAT0 to return high.
+An explicitly stopped multi-block write leaves the final busy wait to CMD12.
+The slot has no physical write-protect switch. An R1 write-protect violation
+returns STATUS_MEDIA_WRITE_PROTECTED.
+
+### Time limits
+
+SDPORT arms its own timer before it hands over a request: 1 s without data,
+10 s with data and 10 s again for the StartTransfer. When the timer expires
+SDPORT resets the host and completes the IRP itself. It does not notice a
+completion that comes later, and that completion ends the next request's IRP
+(`SdhostIssueRequest`, `SdPortCompleteRequest`, sdport.sys 26300).
+`BeginRequest` therefore sets one absolute deadline. Every phase of a request,
+from the busy bus to recovery and tuning, ends 50 ms before SDPORT's limit,
+and a request with less than 20 ms left is not completed any more: the slot
+notes `0x535500xx` and leaves it to SDPORT's timeout and host reset.
+
+Within the deadline the limits are the stock ones: 20 ms for a busy bus,
+500 ms for a response, 5 s for an R1b command and for data, 20 ms for DMA
+STOP. A write may program until the deadline, just under the 10 s of
+`MMC_BLK_TIMEOUT_MS`. All of them run on `KeQueryInterruptTimePrecise`:
+`KeQueryInterruptTime` is only accurate within a clock tick of up to 15.6 ms.
 
 Erase goes to the card. CMD32 and CMD33 set the first and last write block.
 CMD38 is always sent as R1b, and the slot polls DAT0 every millisecond until
-the card releases it, as Linux does on MSDC. The wait is bounded as in Linux
-`mmc_sd_erase_timeout` without an SD status register: 250 ms for a discard
-(argument 1), otherwise 250 ms per block of the CMD32..CMD33 range, at least
-1 s and at most 60 s. 60 s is the limit `sdport.sys` gives CMD38 on an MMC
-card. For an SD card, `sdport.sys` fails any command without data after 1 s
-and resets the host, so callers must split a longer erase. WP_VIOLATION or
-WP_ERASE_SKIP in R1 returns STATUS_MEDIA_WRITE_PROTECTED, and other R1
-errors return STATUS_DEVICE_DATA_ERROR. `sdstor.sys` never erases an SD card
-itself: it reports no TRIM for SD cards and refuses UNMAP, and `sdport.sys`
-completes an SDRF_ERASE_COMMAND without sending anything. Erase commands come
-only from the `IOCTL_SFFDISK_DEVICE_COMMAND` pass-through. The slot refuses
-only PROGRAM_CID, PROGRAM_CSD, SET_WRITE_PROT and CLR_WRITE_PROT, with
-STATUS_NOT_SUPPORTED. They change the card for good, and no Windows component
-sends them.
+the card releases it, as Linux does on MSDC. It has SDPORT's limit for a
+command without data, so callers must split an erase that takes longer than
+that. WP_VIOLATION or WP_ERASE_SKIP in R1 returns
+STATUS_MEDIA_WRITE_PROTECTED, and other R1 errors return
+STATUS_DEVICE_DATA_ERROR. `sdstor.sys` never erases an SD card itself: it
+reports no TRIM for SD cards and refuses UNMAP, and `sdport.sys` completes an
+SDRF_ERASE_COMMAND without sending anything. Erase commands come only from the
+`IOCTL_SFFDISK_DEVICE_COMMAND` pass-through. The slot refuses only PROGRAM_CID,
+PROGRAM_CSD, SET_WRITE_PROT and CLR_WRITE_PROT, with STATUS_NOT_SUPPORTED. They
+change the card for good, and no Windows component sends them.
 
 The INF also writes `Parameters\SdCmdFlags` and `SdAppCmdFlags` under the
 service key, with the values of the inbox `sdbus.inf`. `SdPortInitialize`
@@ -131,18 +168,55 @@ its first command, SEND_CID. `python3 Windows/build.py --sd --test` runs
 `sdport` checks for the SD commands `sdstor.sys` sends and for erase. Pass
 `--sdbus-inf` with an inbox `sdbus.inf` to compare the tables with it.
 
+### Records
+
 The `MtkSlot` record under the service key keeps the last 32 slot events.
 A CMD12/CMD13 transport success with R1 error bits is recorded here with
 the command index and full response. SDPORT still receives the original
-transport result and interprets the response. `MtkSdIo.Errors` counts only
-block-transfer failures, not stop/status commands or requests that failed
-before a block transfer started. Zero does not prove the entire storage
-stack returned success.
+transport result and interprets the response.
 A successful command is recorded with its index as the status and its full
 32-bit response (R1 status, R3 OCR with CCS, R6 RCA). A failure is recorded
 with its NTSTATUS. Successful block reads and writes, CMD12 and CMD13 only
-increment the counter in the record header (bytes 12 to 15), so card setup
-and failures are kept.
+increment the counter in the record header (bytes 12 to 15), and so does every
+other success once a block has been read: SDPORT sets the card up again after
+each 30 s without I/O. Card setup at the start and failures are kept.
+
+Notes the slot makes itself carry these values:
+
+| Value | Status | Event |
+| --- | --- | --- |
+| `0x535000En`, `0x535001En` | PRM status | rails off or on: 1 lease taken, 2 given back, 3 firmware's rails adopted, 4 off deferred, 5 and 6 as 1 and 2 after an adoption, 7 taken down |
+| `0x53504C01`, `0x53504C02` | PRM status | PRM module pin still held, result unclear |
+| `0x53500001`, `0x53500006` | | D2: card kept, card back |
+| `0x5352CCTS` | first error | recovery of block command CC, T times sent again: S 1 started, 2 sent again, 3 given up, 4 MSDC1 stuck in reset, 5 DMA STOP stuck, 6 no delay works |
+| `0x535400CC` | milliseconds | command CC took 1 s or longer |
+| `0x535500CC` | its result | command CC left to SDPORT's timer |
+| `0x53560TCC` | its error | command CC sent again, for the T-th time |
+| `0x5357MFDD` | window length | delays tuned: mode M, falling edge F, delay DD; status 0: none worked |
+| `0x535800CC` | power cycle | card set up again: CC 0 works, `0xfe` no supply, `0xff` card gone, else the command that failed |
+| `0x53490001` | claims | interrupts claimed with MSDC1 unreadable |
+
+`MtkSdIo`, beside it, holds the transfer totals and, from version 3, what
+explains a freeze after the next start. Its 200 bytes are 32-bit words except
+where noted:
+
+| Offset | Content |
+| --- | --- |
+| 0 | version, record writes, boot-relative milliseconds |
+| 12 | read and write commands, read and write blocks, failed transfers, PIO rounds, DPC passes |
+| 40 | longest transfer in microseconds and its command |
+| 48 | card clock in kHz, bus width, MSDC1 interrupts, poll timer expiries |
+| 64 | summed read and write time in microseconds, 64-bit |
+| 80, 92, 104, 116, 128 | the longest request (command), gap between requests (next command), bus operation (`SDPORT_BUS_OPERATION_TYPE`), ACPI method (its name) and rail switch (1 on, 0 off): milliseconds, what, when |
+| 140 | recoveries, commands sent again, tunings, cards set up again, requests left to SDPORT's timer, requests a bus operation ended, low `SDCD` samples, power-offs, power-ons |
+| 176 | mode (bits 7:0) and the fastest still allowed (15:8); delay, bit 8 falling edge, bit 9 tuned |
+| 184 | delays the last tuning read at, rising and falling edge, 64-bit each |
+
+A long request is the card's time. A long bus operation is firmware's when an
+ACPI method or a rail switch is about as long. A long gap lies above the slot.
+Failed transfers count only block transfers, not stop or status commands or
+requests that failed before a block transfer started. Zero does not prove the
+entire storage stack returned success.
 
 Initialization keeps the last phase, detail, and full NTSTATUS in
 MtkSdInitStage, MtkSdInitDetail, and MtkSdInitStatus beside MtkSlot.
@@ -151,13 +225,7 @@ gets the ACPI PDO, 3 initializes PMIC state, 4 allocates DMA, and 5 reaches
 card detection (detail 1 means present). Stage 5 with detail 0 is not
 a failure. Debugger output at PASSIVE_LEVEL mirrors the result.
 
-Suspend/save and restore write bounded MtkSlot notes with value
-0x53500000 OR the context step: 1 saved, 2 bus operation busy, 3 DMA or
-request busy, 4 context rejected, 5 no host state needed, 6 restored, 7
-restore rejected, 8 no context needed, 9 requires reset. The note has the
-original decision status, boot-relative milliseconds, and existing
-host/power flags. DISPATCH_LEVEL uses the existing passive work item for
-storage; dump mode does not emit these events.
+### Card detection
 
 `GetCardDetectState` reads active-high GPIO7 through `SDCD`. The host
 `SDC1` `_CRS` describes the MSDC1 interrupt and its two MMIO ranges; this
@@ -166,13 +234,24 @@ both edges on GPIO7. `_EVT` reports the observed absence or presence to
 `SDC1` as ACPI notification `0x80` or `0x81`.
 
 The driver subscribes through the standard ACPI device interface. A
-notification queues a passive worker that samples `SDCD`. The stock
-`/soc/mmc@11240000` node specifies `cd-debounce-delay-ms = <0>` and
-GPIO7. The worker, `GetCardDetectState`, and the reset path each use one
-sample, as in `msdc_get_cd` and `mmc_gpio_get_cd`. An absent card
-completes the request in flight with no media. A reset must identify the
-next card before the miniport accepts I/O. The slot has no write-protect
-GPIO. An SD card's R1 response can still report a write-protect violation.
+notification queues a passive worker that samples `SDCD`. The worker,
+`GetCardDetectState` and the reset path each use one sample, as in
+`msdc_get_cd` and `mmc_gpio_get_cd`. The stock `/soc/mmc@11240000` node
+specifies `cd-debounce-delay-ms = <0>` and GPIO7, so a low sample can be a
+bounce: it fails no request and removes no card. As in
+`_mmc_detect_card_removed`, a card is gone when it does not answer CMD13
+either. SdResetHost asks after a failed request. The slot then takes the
+supply away (`mmc_sd_detect`) and refuses requests with
+STATUS_NO_MEDIA_IN_DEVICE until a sample finds a card again. A card that was
+out while the slot was in D3 is found the same way at the next power-on, and
+gets a real power cycle.
+
+The tested WinPE SDPORT enumerates cached slot state on a bus-relations query.
+Automatic SD child re-enumeration for another card still needs a supported port
+event path and runtime verification. The slot has no write-protect GPIO. An SD
+card's R1 response can still report a write-protect violation.
+
+### Interrupts
 
 The miniport interrupt callback handles MSDC1 (GSIV 167). Initialize opens
 the bus clock (`SCOP(0)`) and masks and clears any source firmware left
@@ -188,7 +267,7 @@ A source this driver never arms can only be one firmware left enabled; the
 callback masks and clears it as stock `msdc_irq` does. Phases with no
 interrupt (R1b and write busy on DAT0, DMA stop) poll every millisecond on a
 high-resolution timer; an interrupt-driven phase keeps a 10 ms poll in case an
-interrupt is lost. `MtkSdIo` version 2 counts the interrupts and poll expiries.
+interrupt is lost.
 The callback touches MSDC1 only while `SCOP(0)` holds the bus clock open.
 Whatever the slot's state (not ready, busy, suspended, removing) an enabled
 source is masked and the interrupt claimed; the callback declines only while
@@ -196,6 +275,8 @@ source is masked and the interrupt claimed; the callback declines only while
 reads all ones the callback still writes it to zero and claims the
 interrupt: after a read that failed once the mask ends the level, and a dead
 MSDC1 ignores it. The slot DPC notes the claims so far (value `0x53490001`).
+
+### Recovery
 
 A failed block transfer is recovered as mainline `mmc_blk_mq_rw_recovery`
 does. After a command CRC or timeout, a data CRC or timeout, or an unreadable
@@ -206,71 +287,108 @@ DATA or RCV is stopped with CMD12; CMD13 is asked again until the card is in
 TRAN and ready for data. Two CMD13 failures in a row get one CMD12 without an
 answer (`mmc_blk_fix_state`), four end recovery. The block command is then
 sent again with the same arguments, at most twice (`MMC_DATA_RETRIES`); a
-write is sent again over the payload already in place. A transfer that hits
-the slot's own 5 s deadline only has the card put back in TRAN, so SDPORT's
-request timer is not outrun. The request fails with its first error when
-recovery ends without a good transfer. Recovery runs in the slot DPC under
-the slot lock, MMIO only; a host reset or power-off from SDPORT ends it. It
-needs the card's address, which the slot follows from CMD3 and CMD7; it does
-not run in dump mode or for the FIFO path. MtkSlot notes it with value
-`0x5352CCTS` (CC the block command, T the re-sends so far, S the step).
+write is sent again over the payload already in place. After a CRC error in a
+tuned mode the delays are tuned first. A transfer that ran into its own 5 s
+limit is not sent again, the card is only put back in TRAN. The request fails
+with its first error when recovery ends without a good transfer. Recovery runs
+in the slot DPC under the slot lock, MMIO only; a host reset or power-off from
+SDPORT ends it. It needs the card's address, which the slot follows from CMD3
+and CMD7, and does not run in dump mode. The small reads SDPORT sends once at
+every power-up (ACMD13, ACMD51, CMD6) are recovered the same way.
+
+A command without data that got no valid answer is sent again up to three times
+(`MMC_CMD_RETRIES`): CMD2, 3, 7, 8, 9, 10, 13, 16 and 55, an ACMD behind a new
+CMD55, CMD8 behind another CMD0, and CMD7 behind a CMD7 for no card. SDPORT
+repeats none of them, and one failure between D3 and D0 costs the disk.
 
 Any other command or data error resets MSDC1 the same way before the request
 completes (`msdc_cmd_done`, `msdc_request_done`), and a command that finds
-data left in the FIFO resets it first (`msdc_start_command`). An error
-clears `HostReady` only when MSDC1 does not come out of the reset; a host
-reset or card power-on sets it again. A transfer whose DMA STOP does not
-finish within 20 ms (`msdc_data_xfer_done`) fails and MSDC1 is reset. A
-bounce-buffer transfer then completes; a scatter/gather transfer waits until
-the engine stops, because SDPORT unmaps the caller's pages when the request
-completes. That includes a read whose card went away, or whose slot was
-suspended, between the command and its StartTransfer.
+data left in the FIFO resets it first (`msdc_start_command`). Clock, bus
+width and tuned delays stay. An error clears `HostReady` only when MSDC1 does
+not come out of the reset; a host reset or card power-on sets it again. A
+transfer whose DMA STOP does not finish within 20 ms (`msdc_data_xfer_done`)
+fails and MSDC1 is reset. A bounce-buffer transfer then completes; a
+scatter/gather transfer waits until the engine stops, because SDPORT unmaps
+the caller's pages when the request completes. That includes a read whose slot
+was suspended between the command and its StartTransfer.
 
 An otherwise valid request that encounters `CMDBUSY`, or `SDCBUSY` for a
 data or R1b command, keeps its pending SDPORT request while the DPC polls
-the bus. The ready deadline is 20 ms. Like every limit it runs on
-`KeQueryInterruptTimePrecise`: `KeQueryInterruptTime` is only accurate
-within a clock tick of up to 15.6 ms. The response deadline starts when the
-hardware command is issued. A command waiting for the bus holds no DMA
-transfer. Card removal, reset and suspend retire it through the same request
-completion paths.
+the bus. The response deadline starts when the hardware command is issued. A
+command waiting for the bus holds no DMA transfer.
 
 After a failed or timed-out request SDPORT calls SdResetHost and then
-completes the IRP whatever the reset returned. A host reset, a card power-off
-and cleanup therefore give STOP its 20 ms and then reset MSDC1; only an MSDC1
-that does not come out of that reset fails them with `STATUS_IO_TIMEOUT`
-(MtkSlot notes it with MSDC_DMA_CFG). A host reset also samples `SDCD`, which
-handles removal on older firmware or before the notification path is
-available. A confirmed loss completes active requests with
-`STATUS_NO_MEDIA_IN_DEVICE` and retains the DMA mapping until the engine
-stops. The ARM64 test covers removal during I/O, rapid replacement,
-subscription refusal and cleanup. The tested WinPE SDPORT enumerates cached
-slot state on a bus-relations query. Automatic SD child re-enumeration
-still needs a supported port event path and runtime verification.
+completes the IRP whatever the reset returned. The slot uses the call to bring
+the card back before the next request (`RestoreCard`), each step only when the
+one before did not help:
 
-It currently reports up to four-bit, 3.3 V operation using the 26 MHz
-oscillator. SDPORT's save and restore callbacks pause the card clock and
-restore the controller's timing and bus width when the board clocks,
-pads and card supply are retained. The callbacks use MMIO at
-DISPATCH_LEVEL. The normal bus operations own ACPI and PMIC calls.
-An interrupted request completes once. A failed restore or detected
-removal requires a bus reset before further I/O. SDIO function I/O,
-UHS and wake from loss of board power are outside this coverage.
+1. `msdc_reset_hw`, or the whole host setup when that does not finish;
+2. CMD13, and CMD12 while the card holds a transfer open;
+3. the same at 48 MHz for a card in a tuned mode, then tuning, or the next
+   slower mode when tuning did not help;
+4. a power cycle and a new identification (`ReviveCard`, as `mmc_blk_reset`).
+   Without a broker that can cut the rails only CMD0 resets the card. A card
+   with another CID is refused. SDPORT goes on using the address it knows.
+
+A host reset, a card power-off and cleanup give STOP its 20 ms and then reset
+MSDC1; only an MSDC1 that does not come out of that reset fails them with
+`STATUS_IO_TIMEOUT` (MtkSlot notes it with MSDC_DMA_CFG).
+
+### Bus speed modes
+
+The slot takes the card at the voltage firmware left it at and never sends
+CMD11: no broker call lowers VMC. A card at 3.3 V runs at 48 MHz in High
+Speed. One that firmware has switched to 1.8 V answers ACMD41 without S18A and
+offers SDR104 and SDR50, and SDPORT selects the faster one.
+
+Both are used only with tuned delays (`msdc_tune_together`): CMD19 at each of
+the 64 command and data delays on the rising clock edge, on the falling edge
+too when the rising window is not wide enough, and the delay `get_best_delay`
+takes from the longest window. When no delay works the slot steps down itself,
+SDR104, SDR50, High Speed, because SDPORT drops the disk on any error up to the
+end of SdExecuteTuning. It follows the mode the card reports in its CMD6
+answer, not the one SDPORT asked for. The delays stay through resets of MSDC1
+and are written again with every clock change. Without EMMC_TOP the card stays
+in High Speed.
+
+### Power states
+
+Windows puts the card in D3 after 30 s without I/O and in standby. SDPORT
+identifies it again on the way back: SetVoltage(Off), then SdResetHw,
+SdResetHost(All), SetVoltage(3.3), SetClock(400), CMD0 to CMD6. Around
+hibernation it makes no call on the way down, and firmware runs the card in
+between. The slot therefore opens its clocks in SdResetHw and keeps nothing
+from before CMD0: address, width, mode and delays, nor the signalling voltage,
+which the ACMD41 answer tells.
+
+For D2, SDPORT calls SaveContext and expects the card as it was. The slot then
+only stops the card clock and sets width, clock and delays up again, without
+the broker. `sdstor.sys` always asks for D3 on an SD memory card; the
+capability only keeps SDPORT from identifying the card twice at each controller
+power-up. SDIO function I/O and wake from loss of board power are outside this
+coverage.
+
+### Tests
 
 Run `python3 Windows/build.py --sd --test` for the ARM64 callback tests.
-They cover ACPI input and reply validation, power/clock order, commands,
-64 KiB reads and writes, write direction and payload, DAT0 and CMD12 ordering,
-write-protect and transfer errors, card replacement before DMA, cancellation,
-and SDPORT save and restore with retained and lost controller state. They
-also cover recovery of read, write and command CRC errors, recovery that
-runs out of re-sends or gets no CMD13 answer, recovery ended by a host reset
-or a removal, card-detect glitches that do not remove the card, a
+`DriverTest.c` checks the callbacks against MSDC1 registers: ACPI input and
+reply validation, power and clock order, commands, 64 KiB reads and writes,
+write direction and payload, DAT0 and CMD12 ordering, write-protect and
+transfer errors, cancellation, block recovery and its ends, save and restore, a
 scatter/gather read held until its DMA stops, and the interrupt callback in
 every slot state.
 With a DMA engine that neither STOP nor the core reset ends, the driver
 reports the timeout and retains its buffer until the hardware becomes idle.
 On removal in this state it retains the allocation to avoid writes into
 released memory.
+
+`CardTest.c` puts an SD card model on MSDC1 and the call sequences of
+`sdport.sys` 26300, its request timers included, around the slot. It covers the
+first start and D3 to D0 with a card at 3.3 V and at 1.8 V, every step down of
+the bus speed modes, the loss or damage of each setup command, a busy PMIC
+broker, a card that stays busy to just before and just after SDPORT's limits, a
+card pulled and returned in D0 and in D3, hibernation with either voltage on
+either side, and the dump copy with a read back of all it wrote.
 The SD power client can be tested on its own with `--sd-power-test`.
 
 ## Crash dump and hibernation
@@ -299,15 +417,19 @@ relies on what the live driver keeps while the slot is started: the bus
 clock (closed only at cleanup), the source clock (a card clock stop no longer
 gates it), the rails (the broker restores the rails it found, on for the
 card the system booted from) and the EMMC_TOP sampling setup, which an MSDC1
-reset keeps. It programs dividers for the fastest supported source, 200 MHz,
-so the card never runs faster than asked; on a slower source it runs slower.
+reset keeps. Once the slot has cut the rails, D3 takes them down: a dump that
+starts in D3 then finds no card. The copy programs dividers for the fastest
+supported source, 200 MHz, so the card never runs faster than asked; on a
+slower source it runs slower.
+It cannot tune: `dumpsdport.sys` sets the card up in High Speed but asks for the
+clock of the live slot, and above 50 MHz gets 25 MHz.
 Power-off in dump mode stops the card clock and leaves the rails.
 
 Block I/O in dump mode uses scatter/gather DMA with the descriptor buffer
 `dumpsdport.sys` passes in `DmaVirtualAddress` and `DmaPhysicalAddress`.
 `sdport.sys` sizes that buffer from `DmaDescriptorSize` times the adapter's
 map registers, so `DmaDescriptorSize` is the whole chain of the largest dump
-transfer, 64 KiB: `MTK_SD_DUMP_TABLE_BYTES`, two general descriptors and 18
+transfer, 64 KiB: `MTK_SD_DUMP_TABLE_BYTES`, two general descriptors and 17
 buffer descriptors. The live slot builds its chains in its own common buffer
 as before. The small PIO transfers (SCR, SWITCH status, SD status) go through
 the MSDC1 FIFO in PIO mode, by whole words, as `MsdcDxe` moves all of its
@@ -335,27 +457,3 @@ timeout, cancellation, card removal and subsequent requests. Set `CC=gcc`
 on builders with GCC's sanitizer runtime. The DMA source also compiles as
 an ARM64 Windows kernel object. The Windows driver and its callbacks have been
 built and tested with simulated SDPORT and MSDC1 services.
-
-## SD power PRM close policy (0.2.15.2)
-
-The Windows PRM module pin and the firmware SD power lease have distinct
-lifetimes. SD always attempts to return the former before reporting a successful
-transaction; a legitimate firmware rail lease can remain held. Only statuses
-that explicitly refuse execution permit retrying the unlock. Contention has
-the existing 50 ms budget plus an explicit attempt limit. Interface inaccessible
-gets at most one immediate retry and cannot delay boot waiting for PRM to open.
-
-After a refused unlock, the next live power call must close the recorded pin
-before it can start any other rail request. The passive slot Cleanup callback
-also attempts a close-only drain even when DMA or the SD clock blocks rail-off.
-A failed close is never reported as success. After an ambiguous unlock error
-the driver quarantines rail operations and does not try to unlock since Windows
-may already have granted the module to a sibling. Exhausted refusals are not
-proof of an unowned lock. No force-unlock, new waits in SDPORT Save/RestoreContext,
-nor PRM work in the crash-dump path.
-
-The existing offline MtkSd slot record includes a power close note with the
-unmodified Windows status: value `0x53504C01` means known pin retained,
-`0x53504C02` means ambiguous ownership. This is separate from PMIC response
-Busy, rail adoption/fallback, or any evidence about the holder of another
-driver's lock.

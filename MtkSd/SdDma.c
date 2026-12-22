@@ -4,15 +4,17 @@
 #define MSDC_GPD_HWO 1U
 #define MSDC_GPD_BDP 2U
 #define MSDC_BD_EOL 1U
-/* Use the 16-bit length field and MT6789 36-bit physical addressing (SUPPORT_64G). */
-#define MSDC_BD_MAX_ALIGNED_LENGTH 0xFFFCU
+/* With SUPPORT_64G (mt6789) a descriptor has a 24-bit length (mtk-mmc.c:916-918)
+ * and 36-bit addresses. As in stock (max_seg_size, 4751-4752) one segment is
+ * one descriptor: a block is never cut in two by the chain itself. */
+#define MSDC_BD_MAX_LENGTH 0xFFFFFFU
 #define MSDC_DESC_NEXT_H4(Addr) ((uint32_t)(((Addr) >> 32) & 0xFU) << 24)
 #define MSDC_DESC_PTR_H4(Addr) ((uint32_t)(((Addr) >> 32) & 0xFU) << 28)
 
 static bool
 DmaRangeValid(uint64_t Address, uint32_t Length)
 {
-    return Length != 0 && (Address & 3U) == 0 && (Length & 3U) == 0 &&
+    return Length != 0 && Length <= MSDC_BD_MAX_LENGTH && (Address & 3U) == 0 && (Length & 3U) == 0 &&
            Address <= MTK_SD_DMA_MAX_ADDRESS &&
            (uint64_t)(Length - 1U) <= MTK_SD_DMA_MAX_ADDRESS - Address;
 }
@@ -56,7 +58,6 @@ MtkSdBuildDmaChain(
     )
 {
     uint32_t TotalBytes = 0;
-    size_t Descriptors = 0;
     const uint32_t GpdBytes = 2U * MTK_SD_DMA_GPD_BYTES;
     if (Table == NULL || Segments == NULL || SegmentCount == 0 ||
         SegmentCount > MTK_SD_DMA_MAX_DESCRIPTORS) {
@@ -69,13 +70,9 @@ MtkSdBuildDmaChain(
             return false;
         }
         TotalBytes += Length;
-        Descriptors += (Length - 1U) / MSDC_BD_MAX_ALIGNED_LENGTH + 1U;
-        if (Descriptors > MTK_SD_DMA_MAX_DESCRIPTORS) {
-            return false;
-        }
     }
 
-    uint32_t RequiredBytes = GpdBytes + (uint32_t)Descriptors * MTK_SD_DMA_BD_BYTES;
+    uint32_t RequiredBytes = GpdBytes + (uint32_t)SegmentCount * MTK_SD_DMA_BD_BYTES;
     if (TotalBytes != TransferBytes || TableBytes < RequiredBytes ||
         !DmaRangeValid(TableAddress, RequiredBytes)) {
         return false;
@@ -91,20 +88,11 @@ MtkSdBuildDmaChain(
 
     uint32_t Offset = GpdBytes;
     for (size_t Index = 0; Index < SegmentCount; ++Index) {
-        uint64_t Address = Segments[Index].Address;
-        uint32_t Remaining = Segments[Index].Length;
-        while (Remaining != 0) {
-            uint32_t Length = Remaining > MSDC_BD_MAX_ALIGNED_LENGTH ?
-                MSDC_BD_MAX_ALIGNED_LENGTH : Remaining;
-            uint32_t Next = Offset + MTK_SD_DMA_BD_BYTES;
-            bool Last = Next == RequiredBytes;
-            WriteDescriptor(Table + Offset, Last ? MSDC_BD_EOL : 0,
-                            Last ? 0ULL : (TableAddress + Next),
-                            Address, Length);
-            Offset = Next;
-            Address += Length;
-            Remaining -= Length;
-        }
+        uint32_t Next = Offset + MTK_SD_DMA_BD_BYTES;
+        bool Last = Next == RequiredBytes;
+        WriteDescriptor(Table + Offset, Last ? MSDC_BD_EOL : 0, Last ? 0ULL : (TableAddress + Next),
+                        Segments[Index].Address, Segments[Index].Length);
+        Offset = Next;
     }
 
     /*
@@ -208,9 +196,6 @@ MtkSdStartDma(MTK_SD_DMA *Transfer)
 static MTK_SD_DMA_RESULT
 DmaResult(uint32_t Events, MTK_SD_DMA_STOP Stop)
 {
-    if (Stop == MtkSdDmaMediaRemoved) {
-        return MtkSdDmaRemoved;
-    }
     if (Stop == MtkSdDmaCancel) {
         return MtkSdDmaCanceled;
     }
@@ -275,8 +260,7 @@ MtkSdUpdateDma(MTK_SD_DMA *Transfer, uint32_t CapturedEvents, MTK_SD_DMA_STOP St
             Result = DmaResult(Events | FinalEvents, Stop);
         }
     }
-    if (Result == MtkSdDmaRemoved ||
-        (Result == MtkSdDmaCanceled && Transfer->Result != MtkSdDmaRemoved) ||
+    if (Result == MtkSdDmaCanceled ||
         (Transfer->Result == MtkSdDmaComplete &&
          Result != MtkSdDmaPending && Result != MtkSdDmaComplete)) {
         Transfer->Result = Result;
