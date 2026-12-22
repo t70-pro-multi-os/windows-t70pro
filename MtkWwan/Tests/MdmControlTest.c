@@ -27,6 +27,7 @@ static DECLSPEC_ALIGN(4096) uint8_t Smem[0x100000];
 static uint64_t Clock;
 static char Order[32]; /* what the hardware saw */
 static unsigned Steps, Held, Notified, Reports, Imports, AtBytes, Waits, Wakes;
+static BOOLEAN TimedWait;
 static int Broken; /* the line of the first MUST that failed */
 static ULONG64 PrmResult;
 static uint32_t Import, Doorbells, Released, StuckOn, Served, M[256];
@@ -91,6 +92,7 @@ static NTSTATUS FakeWait(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode
 {
     (void)Reason; (void)Mode; (void)Alertable;
     MUST(Object == &C.Wake);
+    TimedWait = Timeout != NULL;
     Clock += Timeout ? (uint64_t)-Timeout->QuadPart : 0;
     if (++Waits > 20000)
         MdmControlCancel(&C); /* a wait that nothing ends */
@@ -459,6 +461,15 @@ static void PrmArrives(void)
     MUST(NT_SUCCESS(Arrival(NULL, ArrivalContext)) && Wakes == 1);
 }
 
+static void PrmBecomesAccessible(void)
+{
+    /* The PRM interface is now callable without another interface arrival. */
+    if (TimedWait)
+        PrmState = STATUS_SUCCESS;
+    else
+        Cancels();
+}
+
 static void DiskArrives(void)
 {
     DrdiState = STATUS_SUCCESS;
@@ -489,6 +500,17 @@ static int Gate(void)
     CHECK(MdmControlStart(&C) == STATUS_CANCELLED && Reports == 3 && !Notified && Saw(""));
     CHECK(MdmControlStop(&C) == STATUS_SUCCESS && Saw(""));
     C.Stopping = 0;
+
+    PrmState = STATUS_PRM_INTERFACE_INACCESSIBLE;
+    OnWait = PrmBecomesAccessible;
+    Import = 0xf0f3f;
+    const unsigned WakesBeforeProbe = Wakes;
+    const unsigned ImportsBeforeProbe = Imports;
+    const unsigned ReportsBeforeProbe = Reports;
+    CHECK(MdmControlStart(&C) == STATUS_DEVICE_DATA_ERROR);
+    CHECK(C.Diag.Stage == MdmDiagStageBootImport &&
+          Imports == ImportsBeforeProbe + 1 && Reports == ReportsBeforeProbe + 1 &&
+          !Notified && Wakes == WakesBeforeProbe && Saw(""));
     return Broken;
 }
 

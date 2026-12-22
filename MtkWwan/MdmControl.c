@@ -858,7 +858,8 @@ static NTSTATUS InterfaceArrived(PVOID Notification, PVOID Context)
 
 /* Calls Try again for every device of the class, present or arriving, while it
  * returns STATUS_PENDING. */
-static NTSTATUS WaitFor(MDM_CONTROL *C, const GUID *Interface, NTSTATUS (*Try)(MDM_CONTROL *C))
+static NTSTATUS WaitFor(MDM_CONTROL *C, const GUID *Interface, NTSTATUS (*Try)(MDM_CONTROL *C),
+                        PLARGE_INTEGER Recheck)
 {
     PVOID Notification = NULL;
     NTSTATUS Status;
@@ -872,7 +873,7 @@ static NTSTATUS WaitFor(MDM_CONTROL *C, const GUID *Interface, NTSTATUS (*Try)(M
             C->Diag.Status = (uint32_t)STATUS_PENDING;
             C->Report(C->Context);
         }
-        (void)KeWaitForSingleObject(&C->Wake, Executive, KernelMode, FALSE, NULL);
+        (void)KeWaitForSingleObject(&C->Wake, Executive, KernelMode, FALSE, Recheck);
     }
     if (Notification)
         (void)IoUnregisterPlugPlayNotificationEx(Notification);
@@ -941,11 +942,14 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
     C->Files.Server.FailedStatus = 0;
     C->Rpc.Operations = C->Rpc.LastOp = C->Rpc.RefusedOp = C->Rpc.DrdiPairs = C->Rpc.DrdiStatus = 0;
     C->Diag.Stage = MdmDiagStageBootPrmWait;
-    NTSTATUS Status = WaitFor(C, &GUID_PRM_DEVICE, DiscoverPrm);
+    /* PnP can announce the device before ExGetPrmInterface is callable.
+       Recheck readiness on this passive thread even without another arrival. */
+    LARGE_INTEGER PrmRecheck = {.QuadPart = -1000000LL}; /* 100 ms, or wake sooner on arrival/stop. */
+    NTSTATUS Status = WaitFor(C, &GUID_PRM_DEVICE, DiscoverPrm, &PrmRecheck);
     if (NT_SUCCESS(Status))
         Status = ImportNvram(C);
     if (NT_SUCCESS(Status))
-        Status = WaitFor(C, &GUID_DEVINTERFACE_DISK, LoadDrdi);
+        Status = WaitFor(C, &GUID_DEVINTERFACE_DISK, LoadDrdi, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
     const MTK_MD_BOOT_OPS Ops = {C, StartHif, ClearViolation, StartPower, NextEvent, DropEvents,
