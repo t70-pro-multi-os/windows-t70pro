@@ -9,10 +9,18 @@
 #define MDM_RPC_BYTES 2048U       /* RPC_MAX_BUF_SIZE */
 #define MDM_RPC_DRDI_PAIRS 15U
 
+/* port_rpc.h: ccci_rpc_queue_mapping uses a CCMNI index (not a Windows
+ * session ID) and the AP uplink IDs after LHIF_HWQ_SW_DL and SW_UL. */
+#define MDM_CCMNI_INTERFACES 21U /* ccmni.h, without MTK_TC10_FEATURE_CCMNI_PORT */
+#define MDM_LHIF_AP_UL_Q0 2U
+#define MDM_LHIF_AP_UL_Q1 3U
+
 typedef struct {
     void *Context;
     bool (*Random)(uint32_t *Value);
     uint32_t (*GpioInput)(void *Context, uint32_t Pin);
+    void *QueueContext;
+    void (*RemapQueue)(void *Context, uint32_t Interface, uint32_t Queue);
     /* md1drdi of the modem image in use and SMEM_USER_MD_DRDI. */
     const uint8_t *Drdi;
     uint8_t *DrdiShared;

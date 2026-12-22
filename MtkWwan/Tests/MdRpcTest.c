@@ -15,6 +15,15 @@ static uint32_t GotCount;
 static bool Seed(uint32_t *Value) { *Value = UINT32_C(0x6543abcd); return true; }
 static uint32_t Level(void *Context, uint32_t Pin) { assert(Context == &Rpc && Pin == 0x6f); return 1; }
 
+static uint32_t Remaps, LastInterface, LastQueue;
+static void Remap(void *Context, uint32_t Interface, uint32_t Queue)
+{
+    assert(Context == &Rpc);
+    ++Remaps;
+    LastInterface = Interface;
+    LastQueue = Queue;
+}
+
 static void New(void) { In = (MDM_FS_RESULT){Request, 24, sizeof(Request), 0}; }
 static uint32_t Send(uint32_t Code)
 {
@@ -160,8 +169,21 @@ int main(void)
     assert(MdmFsAppendWord(&In, 0));
     Pair(0x4012, 0, 0x6543abcd);
     Pair(0x4012, -2, -2);
+    Rpc.RemapQueue = Remap;
+    Rpc.QueueContext = &Rpc;
     assert(MdmFsAppend(&In, "\1\0\0\0\2\0\0\0", 8));
     Pair(0x400d, 0, 0);
+    assert(Remaps == 1 && LastInterface == 1 && LastQueue == MDM_LHIF_AP_UL_Q0);
+    assert(MdmFsAppend(&In, "\5\0\0\0\3\0\0\0", 8));
+    Pair(0x400d, 0, 0);
+    assert(Remaps == 2 && LastInterface == 5 && LastQueue == MDM_LHIF_AP_UL_Q1);
+    assert(MdmFsAppend(&In, "\1\0\0\0\4\0\0\0", 8));
+    Pair(0x400d, 0, 0);
+    assert(MdmFsAppend(&In, "\25\0\0\0\3\0\0\0", 8));
+    Pair(0x400d, 0, 0);
+    assert(MdmFsAppendWord(&In, 1));
+    Pair(0x400d, -2, -2);
+    assert(Remaps == 2);
     assert(MdmFsAppend(&In, Name, 60));
     Pair(0x4016, 0, 0);
     assert(MdmFsAppendWord(&In, 1));

@@ -58,11 +58,27 @@ NTSTATUS MdmDataPrepare(MDM_DATA *D, PDEVICE_OBJECT Pdo)
     return Status;
 }
 
+/* ccci_rpc_remap_queue selects MD_HW_IMS_Q (3). MT6789 has three
+ * shared rings: dpmaif_tx_send_skb_to_smem uses the last ring for IMS.
+ * Returning from IMS to normal keeps the explicit route (ioctl_or_rpc). */
+#define UL_AUTOMATIC 0xffU
+static void RemapQueue(void *Context, uint32_t Interface, uint32_t Queue)
+{
+    MDM_DATA *D = Context;
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->Lock, &Irql);
+    if (Queue == MDM_LHIF_AP_UL_Q1)
+        D->UplinkQueue[Interface] = MDM_UL_QUEUES - 1U;
+    else if (D->UplinkQueue[Interface] != UL_AUTOMATIC)
+        D->UplinkQueue[Interface] = UL_NORMAL;
+    KeReleaseSpinLock(&D->Lock, Irql);
+}
+
 /* dpmaif_tx_sw_solution_init and dpmaif_alloc_smem_to_drb: clear the region,
  * then publish the ring sizes. The caller runs before the modem starts. */
 static BOOLEAN PrepareUplink(MDM_DATA *D, uint32_t *Bytes)
 {
-    const MDM_CONTROL *C = D->Control;
+    MDM_CONTROL *C = D->Control;
     const MTK_MD_SMEM_REGION *R = C ? MtkMdSmemFind(&C->Layout, MTK_SMEM_USER_MD_DATA) : NULL;
     if (!R || !R->Mapped)
         return FALSE;
@@ -73,6 +89,9 @@ static BOOLEAN PrepareUplink(MDM_DATA *D, uint32_t *Bytes)
         return FALSE;
     D->Uplink = (MDM_UL_SHARED *)(C->Shared.Va + (size_t)(R->ApAccess - C->Runtime.SharedBase));
     D->UplinkBus = R->MdView;
+    memset(D->UplinkQueue, UL_AUTOMATIC, sizeof(D->UplinkQueue));
+    C->Rpc.QueueContext = D;
+    C->Rpc.RemapQueue = RemapQueue;
     RtlZeroMemory(D->Uplink, R->Size);
     RtlZeroMemory(D->Ul, sizeof(D->Ul));
     for (unsigned Q = 0; Q < MDM_UL_QUEUES; ++Q)
@@ -218,6 +237,10 @@ void MdmDataRelease(MDM_DATA *D)
             (void)MtkDpmaifWdmFreeCommonBuffer(&D->Dma, &D->Pit);
         if (D->Dma.Ready)
             (void)MtkDpmaifWdmDmaRelease(&D->Dma);
+    }
+    if (D->Control && D->Control->Rpc.QueueContext == D) {
+        D->Control->Rpc.RemapQueue = NULL;
+        D->Control->Rpc.QueueContext = NULL;
     }
     D->Uplink = NULL;
     D->Queues = NULL;
@@ -489,7 +512,10 @@ BOOLEAN MdmDataSend(MDM_DATA *D, ULONG Session, const uint8_t *Packet, ULONG Byt
         ++D->TxDrops;
         goto Exit;
     }
-    const unsigned Q = SelectQueue(Packet, Bytes);
+    /* ccmni_select_queue: a per-interface route overrides ACK priority. */
+    const uint8_t Interface = D->Interface[Session];
+    const unsigned Route = Interface < MDM_CCMNI_INTERFACES ? D->UplinkQueue[Interface] : UL_AUTOMATIC;
+    const unsigned Q = Route == UL_AUTOMATIC ? SelectQueue(Packet, Bytes) : Route;
     const uint32_t Mask = MDM_UL_ENTRIES - 1U, Index = D->Ul[Q].Write, Slot = D->Ul[Q].Buffer;
     if (((D->Ul[Q].Release - Index - 1U) & Mask) < 2U) {
         Finished = FALSE;

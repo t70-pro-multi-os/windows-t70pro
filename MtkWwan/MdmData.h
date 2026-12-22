@@ -97,7 +97,7 @@ typedef struct {
     MDM_DATA_DIAG StartDiag, StopDiag;
     MTK_DPMAIF_WDM_DMA Dma;
     MTK_DPMAIF_COMMON_BUFFER Pit, Bat[2], Rx[2], Drb[MTK_DPMAIF_HW_TX_QUEUES];
-    const MDM_CONTROL *Control; /* set by the owner, like Registers */
+    MDM_CONTROL *Control; /* set by the owner, like Registers */
     MTK_DPMAIF_HW_IO Io;
     volatile ULONG *Registers[4];
     MTK_DPMAIF_V1_IRQ_STATE Interrupt;
@@ -106,6 +106,7 @@ typedef struct {
     FAST_MUTEX Service; /* one service pass or the stop at a time */
     KSPIN_LOCK Lock;
     uint32_t FaultStep, FaultDetail, Reached;
+    uint8_t UplinkQueue[MDM_CCMNI_INTERFACES]; /* automatic until the modem directs an interface */
     MDM_UL_SHARED *Uplink;
     uint64_t UplinkBus; /* modem view */
     struct { uint32_t Write, Release, Buffer; uint64_t Since; } Ul[MDM_UL_QUEUES]; /* Since: last progress */

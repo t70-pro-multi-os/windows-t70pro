@@ -349,6 +349,31 @@ static int TestUplink(void)
     return Stop(MdmDataFaultUplink, 1U << 16 | 8U);
 }
 
+static int TestQueueMapping(void)
+{
+    CHECK(Start() == 0 && Control.Rpc.RemapQueue);
+    const ULONG Bytes = MakeIp(In, 4, 40, 6, 0x10, 0);
+    /* Normal routing initially leaves ACK priority enabled. The RPC addresses
+     * interface 5 (session 0), not session 5 or session 3's interface 1. */
+    Control.Rpc.RemapQueue(Control.Rpc.QueueContext, CCMNI_0, MDM_LHIF_AP_UL_Q0);
+    CHECK(MdmDataSend(&Data, 0, In, Bytes) && ModemTake(1, CCMNI_0, In, Bytes) == 0);
+    Control.Rpc.RemapQueue(Control.Rpc.QueueContext, CCMNI_0, MDM_LHIF_AP_UL_Q1);
+    CHECK(MdmDataSend(&Data, 0, In, Bytes) && ModemTake(2, CCMNI_0, In, Bytes) == 0);
+    CHECK(MdmDataSend(&Data, 3, In, Bytes) && ModemTake(1, CCMNI_3, In, Bytes) == 0);
+    Control.Rpc.RemapQueue(Control.Rpc.QueueContext, CCMNI_0, MDM_LHIF_AP_UL_Q0);
+    CHECK(MdmDataSend(&Data, 0, In, Bytes) && ModemTake(0, CCMNI_0, In, Bytes) == 0);
+    for (unsigned Q = 0; Q < MDM_UL_QUEUES; ++Q)
+        ModemPublish(Q);
+    MdmDataService(&Data, &Tx);
+    CHECK(Tx && !Data.Failed && !Locked);
+    CHECK(Stop(0, 0) == 0 && Start() == 0);
+    MakeIp(In, 4, Bytes, 6, 0x10, 0);
+    CHECK(MdmDataSend(&Data, 0, In, Bytes) && ModemTake(1, CCMNI_0, In, Bytes) == 0);
+    ModemPublish(1);
+    MdmDataService(&Data, &Tx);
+    return Stop(0, 0);
+}
+
 static int Receive(unsigned Session, const uint8_t *Packet, ULONG Bytes)
 {
     memset(Out, 0, sizeof(Out));
@@ -578,7 +603,7 @@ static int TestLease(void)
 int TestMain(void)
 {
     static int (*const Tests[])(void) = {
-        TestPrepare, TestUplink, TestDownlink, TestProgress, TestInterrupt, TestExecutor, TestLease,
+        TestPrepare, TestUplink, TestQueueMapping, TestDownlink, TestProgress, TestInterrupt, TestExecutor, TestLease,
     };
     for (unsigned I = 0; I < RTL_NUMBER_OF(Tests); ++I) {
         const int Line = Tests[I]();

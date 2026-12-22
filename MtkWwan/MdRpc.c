@@ -259,8 +259,22 @@ uint32_t MdmRpcReply(MDM_RPC *Rpc, const uint8_t *Request, uint32_t Bytes)
         Words = Refused ? 2 : 0;
         Pair[0] = Pair[1] = RpcParamError;
         break;
+    case RpcLhifMapping: {
+        /* port_rpc.c: ccci_rpc_remap_queue runs before the two-word reply.
+         * Unsupported channels and queue IDs leave the current mapping alone. */
+        if (Args[0].Bytes < 8) {
+            Pair[0] = Pair[1] = RpcParamError;
+            Refused = true;
+            break;
+        }
+        const uint32_t Interface = MdmFsGet32(Args[0].Data);
+        const uint32_t Queue = MdmFsGet32(Args[0].Data + 4);
+        if (Interface < MDM_CCMNI_INTERFACES &&
+            (Queue == MDM_LHIF_AP_UL_Q0 || Queue == MDM_LHIF_AP_UL_Q1) && Rpc->RemapQueue)
+            Rpc->RemapQueue(Rpc->QueueContext, Interface, Queue);
+        break;
+    }
     case RpcGpioValue:   /* by number; see GpioAdc */
-    case RpcLhifMapping: /* the network interface to uplink queue table */
     case RpcEcidData:
         break;
     case RpcDtsiQuery: { /* LK gives both values of mediatek,md_attr_node as 0x0f0f0f0f too */
