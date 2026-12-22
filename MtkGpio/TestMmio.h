@@ -3,12 +3,12 @@
 #define MTK_GPIO_TEST_MMIO_H
 #include "Hardware.h"
 static uint32_t Registers[MG_SPACES][MG_MMIO_LENGTH/4];
-static unsigned Operations,Writes,FailOperation,FailOperation2,DropPadWrite,DropEintWrite,DropGpioWrite,FirstEintWrite,FirstEintOffset,DroppedPadOperation,DroppedGpioOperation,GpioOperations;
+static unsigned Operations,Writes,FailOperation,DropPadWrite,DropEintWrite,DropGpioWrite,FirstEintWrite,FirstEintOffset,DroppedPadOperation,DroppedGpioOperation,GpioOperations;
 /* EINT debounce resets requested through DBNC_SET (the RST bit self-clears). */
-static unsigned DebounceResets,DropDebounceClear;
+static unsigned DebounceResets;
 static MG_STATUS FakeRead(void *Context,unsigned Space,unsigned Offset,uint32_t *Value) {
   (void)Context; CHECK(Space<MG_SPACES && !(Offset&3U) && Offset<MG_MMIO_LENGTH);
-  if (++Operations==FailOperation || Operations==FailOperation2) return MgIoError;
+  if (++Operations==FailOperation) return MgIoError;
   if (Space==0) GpioOperations++;
   *Value=Registers[Space][Offset/4U]; return MgOk;
 }
@@ -16,7 +16,7 @@ static MG_STATUS FakeWrite(void *Context,unsigned Space,unsigned Offset,uint32_t
   unsigned Index,Bit;
   (void)Context; CHECK(Space<MG_SPACES && !(Offset&3U) && Offset<MG_MMIO_LENGTH);
   if (Space==1 && !FirstEintWrite) { FirstEintWrite=Operations+1; FirstEintOffset=Offset; }
-  if (++Operations==FailOperation || Operations==FailOperation2) return MgIoError;
+  if (++Operations==FailOperation) return MgIoError;
   if (Space==0) GpioOperations++;
   Writes++;
   if (Space==1 && DropEintWrite) { DropEintWrite=0; return MgOk; }
@@ -54,18 +54,15 @@ static MG_STATUS FakeWrite(void *Context,unsigned Space,unsigned Offset,uint32_t
     else if (Index==0x600U) { /* DBNC_SET of EINT0..31 into DBNC_CTRL */
       if (Value&0x02020202U) DebounceResets++;
       Registers[1][(Offset-0x100U)/4U]|=Value&~0x02020202U;
-    } else if (Index==0x700U) { /* DBNC_CLR */
-      if (DropDebounceClear) { DropDebounceClear=0; return MgOk; }
-      Registers[1][(Offset-0x200U)/4U]&=~Value;
-    }
+    } else if (Index==0x700U) Registers[1][(Offset-0x200U)/4U]&=~Value; /* DBNC_CLR */
     else CHECK(0);
   }
   return MgOk;
 }
 static void ResetRegisters(void) {
   unsigned I,S;
-  Operations=Writes=FailOperation=FailOperation2=DropPadWrite=DropEintWrite=DropGpioWrite=FirstEintWrite=FirstEintOffset=DroppedPadOperation=DroppedGpioOperation=GpioOperations=0;
-  DebounceResets=DropDebounceClear=0;
+  Operations=Writes=FailOperation=DropPadWrite=DropEintWrite=DropGpioWrite=FirstEintWrite=FirstEintOffset=DroppedPadOperation=DroppedGpioOperation=GpioOperations=0;
+  DebounceResets=0;
   for (I=0;I<MG_MMIO_LENGTH/4;I++) { Registers[0][I]=0; Registers[1][I]=0; }
   for (S=2;S<MG_SPACES;S++) for (I=0;I<MG_MMIO_LENGTH/4;I++) Registers[S][I]=(I%4==0)?(0x659A5A96U^(S*0x112233U)):0;
   for (I=0;I<6;I++) {

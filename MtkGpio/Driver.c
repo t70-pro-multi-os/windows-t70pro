@@ -60,9 +60,9 @@ typedef struct MG_INTERFACE_CONTEXT MG_INTERFACE_CONTEXT;
  * input high, and DinTransitions the input level changes between consecutive
  * valid samples. The PMIC route has no pad and counts no input. These sample
  * counters cover the whole driver lifetime; a power transition skips a tick.
- * The record is written at PASSIVE_LEVEL only: once after every controller
- * start, then on every tick for the first 120 s after a successful start and
- * on every 15th tick (30 s) after that. DIRQL callbacks only update the
+ * The record is written at PASSIVE_LEVEL only: after a failed controller
+ * start, on every tick for the first 120 s after a successful one and on
+ * every 15th tick (30 s) after that. DIRQL callbacks only update the
  * enable, mask and query counters, with interlocked operations. */
 #define MG_DIAG_VERSION 2UL
 #define MG_DIAG_SLOTS 8U
@@ -111,7 +111,7 @@ typedef struct {
   uint32_t AeiWakePins[MG_BANKS];
   KMUTEX ConfigurationLock;
   volatile LONG PowerTransition,ActiveDirql;
-  BOOLEAN SeenStart,ReleaseFaulted;
+  BOOLEAN SeenStart;
   MG_INTERFACE_CONTEXT *Interfaces;
   ULONGLONG LnaToken[2],ConnPinsToken,HeadsetToken;
   ULONGLONG PmicGateToken; /* Bank 5 lock, or exclusive controller rundown. */
@@ -173,8 +173,7 @@ static NTSTATUS Convert(MG_STATUS S) {
     default:return STATUS_IO_DEVICE_ERROR;
   }
 }
-/* No provider MMIO is reachable before start, during rundown, or after detach.
- * A faulted pin still permits Release to retry restoring its saved baseline. */
+/* No provider MMIO is reachable before start, during rundown, or after detach. */
 static NTSTATUS MgLnaOperation(PVOID Context,ULONG Pin,ULONGLONG *Token,
     MTK_GPS_LNA_STATE State,unsigned Operation) {
   MG_INTERFACE_CONTEXT *Q=Context; MG_DEVICE *D; NTSTATUS S; unsigned Index=0;
@@ -636,7 +635,7 @@ static VOID MgDiagUpdate(MG_DEVICE *D,BOOLEAN Count,BOOLEAN Write) {
   if (Sample) R.Flags|=MG_DIAG_FLAG_SAMPLED;
   (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,L"MtkGpio",L"MtkGpioDiag",REG_BINARY,&R,sizeof(R));
 }
-/* Writes the record without adding a sample (controller start). */
+/* Writes the record without adding a sample (failed controller start). */
 static VOID MgDiagWrite(MG_DEVICE *D) { MgDiagUpdate(D,FALSE,TRUE); }
 /* Passive WDF timer, re-armed only from here; stopped only by MgDiagDisarm.
  * Every 2 s tick samples; the record is written on the ticks of the
@@ -665,17 +664,17 @@ static VOID MgDiagPrepare(MG_DEVICE *D,WDFDEVICE Device) {
   D->Diag.Timer=Timer;
 }
 static VOID MgDiagArm(MG_DEVICE *D) {
-  if (!D->Diag.Timer) return;
   InterlockedExchange(&D->Diag.Ticks,0);
   if (!InterlockedCompareExchange(&D->Diag.Run,1,0))
     (VOID)WdfTimerStart(D->Diag.Timer,WDF_REL_TIMEOUT_IN_SEC(MG_DIAG_PERIOD));
 }
-/* PASSIVE_LEVEL, never from the timer callback. The callback takes no lock,
- * so waiting for it here cannot deadlock. */
-static VOID MgDiagDisarm(MG_DEVICE *D) {
-  LONG Prev;
-  while ((Prev=InterlockedCompareExchange(&D->Diag.Run,0,1))==2) KeStallExecutionProcessor(1);
-  if (Prev==1 && D->Diag.Timer) (VOID)WdfTimerStop(D->Diag.Timer,TRUE);
+/* PASSIVE_LEVEL, never from the timer callback. Only release waits for the
+ * callback: it samples behind the DIRQL gate and may be waiting for the
+ * registry, and it takes no lock. */
+static VOID MgDiagDisarm(MG_DEVICE *D,BOOLEAN Wait) {
+  if (!D->Diag.Timer) return;
+  while (InterlockedCompareExchange(&D->Diag.Run,0,1)==2) KeStallExecutionProcessor(1);
+  (VOID)WdfTimerStop(D->Diag.Timer,Wait);
 }
 /* GpioClx owns the WDF PnP/power callbacks, and its
  * GPIO_CLX_ProcessAddDevicePreDeviceCreate already fills this DeviceInit's
@@ -716,8 +715,6 @@ NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST 
   MG_DEVICE *D=Context; ULONG I,Mem=0,Irqs=0,Count; PHYSICAL_ADDRESS Bases[MG_SPACES]; MG_IO Io;
   const ULONGLONG Expected[MG_SPACES]={0x10005000ULL,0x1000B000ULL,0x11C30000ULL,0x11D10000ULL,0x11D40000ULL,0x11E20000ULL,0x11E60000ULL,0x11EA0000ULL};
   if (!D) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
-  /* Never erase an unresolved pin/IRQ journal with MgInitialize after detach. */
-  if (D->ReleaseFaulted) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   for (I=0;I<MG_SPACES;I++) if (D->Registers[I]) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
   Count=WdfCmResourceListGetCount(Translated);
   if (WdfCmResourceListGetCount(Raw)!=Count) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_CONFIGURATION_ERROR);
@@ -770,31 +767,16 @@ NTSTATUS MgPrepare(WDFDEVICE Device,PVOID Context,WDFCMRESLIST Raw,WDFCMRESLIST 
     return (NTSTATUS)T70_TRACE_RESULT(S);
   }
 }
-static BOOLEAN HasOwnedState(const MG_DEVICE *D) {
-  unsigned I;
-  if (D->SeenStart || D->Core.Active || D->Core.Suspended ||
-      D->Core.SharedCount || D->Core.PmicInterrupt.Saved ||
-      D->Core.PmicInterrupt.ContextValid || D->LnaToken[0] || D->LnaToken[1] ||
-      D->Core.ConnPinsOwned || D->ConnPinsToken || D->Core.Pin[46].Kind==MG_HEADSET_KIND)
-    return TRUE;
-  for (I=0;I<MG_BANKS;I++) if (D->Core.Owned[I]) return TRUE;
-  for (I=0;I<MG_PINS;I++)
-    if (D->Core.Pin[I].Saved || D->Core.Pin[I].ContextValid) return TRUE;
-  return FALSE;
-}
 NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
-  MG_DEVICE *D=Context; MG_INTERFACE_CONTEXT *Q; unsigned I,Drop=0; NTSTATUS S; KIRQL Irql;
+  MG_DEVICE *D=Context; MG_INTERFACE_CONTEXT *Q; unsigned I,Drop=0; KIRQL Irql;
   UNREFERENCED_PARAMETER(Device);
   if (!D || !D->Interfaces) return STATUS_INVALID_PARAMETER;
-  MgDiagDisarm(D);
+  MgDiagDisarm(D,TRUE);
   Q=D->Interfaces; MgAcquireInterfaceLock(Q);
   MgAcquireConfigurationLock(D); BeginTransition(D);
   /* GpioClx calls CLIENT_ReleaseController after hardware becomes inaccessible.
-   * Pin/IRQ restoration belongs in CLIENT_StopController while D0 is valid.
-   * Even after a failed/missing stop, detach and unmap without another MMIO.
-   * Preserve the complete core journal and block resource reuse if ownership
-   * was unresolved; retaining an old mapping cannot extend powered access. */
-  if (!Q->SurpriseRemoved && HasOwnedState(D)) D->ReleaseFaulted=TRUE;
+   * Pin/IRQ restoration belongs in CLIENT_StopController while D0 is valid;
+   * detach and unmap here without another MMIO. */
   D->Core.Active=0; D->SeenStart=FALSE; D->PmicGateToken=0;
   KeAcquireSpinLock(&Q->ReferenceLock,&Irql);
   Q->Controller=NULL;
@@ -804,14 +786,13 @@ NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
   }
   if (D->ConnPinsToken) { D->ConnPinsToken=0; Drop++; }
   Unmap(D);
-  S=D->ReleaseFaulted?STATUS_IO_DEVICE_ERROR:STATUS_SUCCESS;
   MgReleaseConfigurationLock(D); (void)KeReleaseMutex(&Q->Gate,FALSE);
-  /* Revoke only the detached lease references. Saved pin state remains above,
-   * and a retained query-interface reference continues to protect its object. */
+  /* Revoke only the detached lease references; a retained query-interface
+   * reference continues to protect its object. */
   while (Drop) { Drop--; MgInterfaceDereference(Q); }
-  return S;
+  return STATUS_SUCCESS;
 }
-static NTSTATUS MgStartController(MG_DEVICE *D,BOOLEAN Restore,WDF_POWER_DEVICE_STATE Previous) {
+static NTSTATUS MgStartController(MG_DEVICE *D,BOOLEAN Restore) {
   NTSTATUS S;
   if (!D->Registers[0] || !D->Registers[1]) return STATUS_DEVICE_NOT_READY;
   MgAcquireConfigurationLock(D);
@@ -819,13 +800,8 @@ static NTSTATUS MgStartController(MG_DEVICE *D,BOOLEAN Restore,WDF_POWER_DEVICE_
     MgReleaseConfigurationLock(D); return STATUS_DEVICE_REMOVED;
   }
   if (Restore) {
-    if (!D->SeenStart || !D->Core.Suspended ||
-        (Previous!=WdfPowerDeviceD1 && Previous!=WdfPowerDeviceD2 && Previous!=WdfPowerDeviceD3)) {
-      MgReleaseConfigurationLock(D);
-      return STATUS_NOT_SUPPORTED;
-    }
-    S=ReadyMethod(D->Device);
-    if (NT_SUCCESS(S)) S=Convert(MgResumeRetained(&D->Core));
+    S=D->SeenStart?ReadyMethod(D->Device):STATUS_DEVICE_NOT_READY;
+    if (NT_SUCCESS(S)) S=Convert(MgResume(&D->Core));
     if (NT_SUCCESS(S)) EndTransition(D);
     MgReleaseConfigurationLock(D);
     return S;
@@ -844,16 +820,16 @@ static NTSTATUS MgStartController(MG_DEVICE *D,BOOLEAN Restore,WDF_POWER_DEVICE_
   MgReleaseConfigurationLock(D);
   return S;
 }
-/* GpioClx starts the controller at PASSIVE_LEVEL. Every start is recorded;
- * a successful one also arms the diagnostic timer. */
+/* GpioClx starts the controller at PASSIVE_LEVEL. A successful start leaves the
+ * record to the first timer tick: a hive flush "blocks modifications to all
+ * keys" (MSDN, RegFlushKey), and every GPIO client waits for this start. */
 NTSTATUS MgControllerStart(PVOID Context,BOOLEAN Restore,WDF_POWER_DEVICE_STATE Previous) {
     T70_TRACE_POWER(Previous);
   MG_DEVICE *D=Context; NTSTATUS S;
   if (!D) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
-  S=MgStartController(D,Restore,Previous);
+  S=MgStartController(D,Restore);
   InterlockedIncrement(&D->Diag.Starts); InterlockedExchange(&D->Diag.LastStartStatus,S);
-  if (NT_SUCCESS(S)) MgDiagArm(D);
-  MgDiagWrite(D);
+  if (NT_SUCCESS(S) && D->Diag.Timer) MgDiagArm(D); else MgDiagWrite(D);
   return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Target) {
@@ -866,18 +842,12 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
     BeginTransition(D);
     MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
   }
-  if (D->ConnPinsToken) {
+  /* A saved context includes leased pins; only a final stop needs them back. */
+  if (!Save && (D->ConnPinsToken || D->LnaToken[0] || D->LnaToken[1])) {
     MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_BUSY);
   }
-  if (D->ReleaseFaulted || !D->Registers[0] || !D->Registers[1]) {
+  if (!D->Registers[0] || !D->Registers[1]) {
     MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
-  }
-  if (Save && (Target!=WdfPowerDeviceD1 && Target!=WdfPowerDeviceD2 && Target!=WdfPowerDeviceD3)) {
-    MgReleaseConfigurationLock(D);
-    return (NTSTATUS)T70_TRACE_RESULT(STATUS_NOT_SUPPORTED);
-  }
-  if (D->LnaToken[0] || D->LnaToken[1]) {
-    MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_BUSY);
   }
   if (D->Core.Pin[46].Kind==MG_HEADSET_KIND) {
     GPIO_CLX_AcquireInterruptLock(D,1);
@@ -886,12 +856,12 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
     if (!NT_SUCCESS(S)) { MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(S); }
     D->HeadsetToken=0;
   }
-  MgDiagDisarm(D);
+  MgDiagDisarm(D,FALSE);
   BeginTransition(D);
   if (Save) {
     /* GpioClx's live interrupt masks determine which firmware wake
-     * connections are armed. Preserve those bits through retained suspend. */
-    S=Convert(MgSuspendRetainingWake(&D->Core,D->AeiWakePins));
+     * connections are armed. */
+    S=Convert(MgSuspend(&D->Core,D->AeiWakePins));
     if (!D->Core.Suspended && D->Core.Active) EndTransition(D);
   } else {
     S=Convert(MgStop(&D->Core));
@@ -959,8 +929,10 @@ NTSTATUS MgInterruptDisable(PVOID Context,PGPIO_DISABLE_INTERRUPT_PARAMETERS P) 
   if (N!=MG_PMIC_IRQ_PIN && N>=MG_IRQ_PINS) return STATUS_INVALID_PARAMETER;
   { MG_DIAG_PIN *T=MgDiagFind(D,N); if (T) InterlockedIncrement(&T->Disables); }
   MgAcquireConfigurationLock(D);
+  /* Nothing is left to undo, and GpioClx bug checks (0x138) on a failed
+   * operation of an on-SoC controller. The disconnects below do the same. */
   if (D->Interfaces->SurpriseRemoved) {
-    MgReleaseConfigurationLock(D); return STATUS_DEVICE_REMOVED;
+    MgReleaseConfigurationLock(D); return STATUS_SUCCESS;
   }
   if ((N==MG_PMIC_IRQ_PIN && !D->Core.PmicInterrupt.Saved) ||
       (N!=MG_PMIC_IRQ_PIN && D->Core.Pin[N].Kind!=3)) {
@@ -1031,7 +1003,7 @@ static NTSTATUS IoPins(MG_DEVICE *D,unsigned Bank,const PIN_NUMBER *Pins,ULONG C
   ULONG I,J; unsigned N; NTSTATUS S;
   if (!D || !Pins || !Count || Count>32 || Bank>=MG_BANKS) return STATUS_INVALID_PARAMETER;
   MgAcquireConfigurationLock(D);
-  if (D->Interfaces->SurpriseRemoved) { S=STATUS_DEVICE_REMOVED; goto Done; }
+  if (D->Interfaces->SurpriseRemoved) { S=Connect?STATUS_DEVICE_REMOVED:STATUS_SUCCESS; goto Done; }
   /* Reject the entire malformed/duplicate request before touching any pin. */
   for (I=0;I<Count;I++) {
     S=Pin(Bank,Pins[I],&N); if (!NT_SUCCESS(S)) goto Done;
@@ -1096,7 +1068,7 @@ static NTSTATUS FunctionPins(MG_DEVICE *D,unsigned Bank,const PIN_NUMBER *Pins,U
   ULONG I,J; unsigned N; NTSTATUS S;
   if (!D || !Pins || !Count || Count>32 || Bank>=MG_BANKS) return STATUS_INVALID_PARAMETER;
   MgAcquireConfigurationLock(D);
-  if (D->Interfaces->SurpriseRemoved) { S=STATUS_DEVICE_REMOVED; goto Done; }
+  if (D->Interfaces->SurpriseRemoved) { S=Connect?STATUS_DEVICE_REMOVED:STATUS_SUCCESS; goto Done; }
   /* Reject the entire malformed/duplicate request before touching any pin. */
   for (I=0;I<Count;I++) {
     MG_PIN *P;

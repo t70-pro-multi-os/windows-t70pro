@@ -16,7 +16,8 @@ static void Start(void) {
   ResetRegisters();
   for (P=0;P<MG_PINS;P++) SetMode(P,0);
   memcpy(Original,Registers[0],sizeof(Original));
-  CHECK(MgInitialize(&Core,&Io)==MgOk); CHECK(MgStart(&Core)==MgOk); CHECK(Writes==0);
+  CHECK(MgInitialize(&Core,&Io)==MgOk); CHECK(MgStart(&Core)==MgOk);
+  CHECK(Writes==MG_EINT_BANKS); Writes=0; /* one MASK_SET per port */
 }
 static void Pins(void) {
   unsigned P,B; uint32_t Bit,V,Before,Expected;
@@ -39,17 +40,6 @@ static void Pins(void) {
     CHECK(MgDisconnect(&Core,P,0)==MgOk && !memcmp(Original,Registers[0],sizeof(Original)));
     CHECK(MgStop(&Core)==MgOk && !Core.Active);
   }
-  /* A failed output write refuses that pin until restoration; GPIO9 and
-   * a second output continue, and suspend cannot save uncertain state. */
-  Start(); CHECK(MgConnect(&Core,14,2)==MgOk && MgConnect(&Core,15,2)==MgOk && MgEnable(&Core,9,1,1)==MgOk);
-  FailOperation=Operations+1;
-  CHECK(MgWrite(&Core,0,1U<<14,0)==MgIoError && Core.Active && Core.Pin[14].Faulted &&
-        !Core.Pin[15].Faulted && !(Registers[1][0x80/4]&(1U<<9)));
-  FailOperation=0; Before=Operations;
-  CHECK(MgWrite(&Core,0,1U<<14,0)==MgNotReady && Operations==Before);
-  CHECK(MgWrite(&Core,0,1U<<15,0)==MgOk && MgSuspend(&Core)==MgNotReady && Core.Active);
-  CHECK(MgDisconnect(&Core,14,1)==MgNotReady && MgDisconnect(&Core,14,0)==MgOk && !Core.Pin[14].Faulted);
-  CHECK(MgConnect(&Core,14,2)==MgOk && MgWrite(&Core,0,1U<<14,0)==MgOk && MgStop(&Core)==MgOk);
   Start(); Before=Writes;
   CHECK(MgConnect(&Core,188,1)==MgInvalid && MgConnect(&Core,999,2)==MgInvalid);
   CHECK(MgEnable(&Core,126,1,1)==MgUnsupported && MgEnable(&Core,187,1,1)==MgUnsupported);
@@ -103,7 +93,7 @@ static void PmicInterrupts(void) {
   CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullUp)==MgUnsupported && Operations==Before);
   CHECK(MgConnect(&Core,MG_PMIC_IRQ_PIN,1)==MgInvalid && Operations==Before);
   CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  CHECK(Core.PmicInterrupt.Saved && Core.PmicInterrupt.Masked && GpioOperations==0);
+  CHECK(Core.PmicInterrupt.Saved && GpioOperations==0);
   CHECK(!(Registers[1][0x80/4+H]&Bit));
   CHECK((Registers[1][0x80/4+H]&~Bit)==(UINT32_MAX&~Bit));
   CHECK((Registers[1][0x140/4+H]&Bit) && (Registers[1][0x300/4+H]&Bit));
@@ -112,7 +102,7 @@ static void PmicInterrupts(void) {
   CHECK(!Core.Pin[137].Saved && !Core.Pin[137].Kind && !Core.Owned[4]);
   Before=Writes;
   CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgBusy && Writes==Before);
-  CHECK(MgConfigureInterrupt(&Core,MG_PMIC_IRQ_PIN,1,1)==MgOk && Writes==Before);
+  CHECK(MgConfigureInterrupt(&Core,MG_PMIC_IRQ_PIN,1,1)==MgOk && !(Registers[1][0x80/4+H]&Bit)); Before=Writes;
   CHECK(MgConfigureInterrupt(&Core,MG_PMIC_IRQ_PIN,0,1)==MgUnsupported && Writes==Before);
   CHECK(MgConfigureInterrupt(&Core,MG_PMIC_IRQ_PIN,1,0)==MgUnsupported && Writes==Before);
   CHECK(MgMask(&Core,5,Logical)==MgOk && (Registers[1][0x80/4+H]&Bit));
@@ -177,159 +167,47 @@ static void PmicGate(void) {
   CHECK(MgPmicQuarantine(&Core,0)==MgOk && !Core.PmicInterrupt.Quarantined &&
         (Registers[1][0x80/4+Bank]&(Bit|Neighbor))==Bit);
   CHECK(MgUnmask(&Core,MG_PMIC_IRQ_PIN)==MgOk && !(Registers[1][0x80/4+Bank]&(Bit|Neighbor)));
-  CHECK(MgPmicQuarantine(&Core,1)==MgOk && MgSuspend(&Core)==MgOk);
+  CHECK(MgPmicQuarantine(&Core,1)==MgOk && MgSuspend(&Core,0)==MgOk);
   CHECK(MgPmicQuarantine(&Core,0)==MgNotReady && MgResume(&Core)==MgOk);
-  CHECK(Core.PmicInterrupt.Quarantined && (Registers[1][0x80/4+Bank]&(Bit|Neighbor))==Bit);
-  CHECK(MgPmicQuarantine(&Core,0)==MgOk && !(Registers[1][0x80/4+Bank]&(Bit|Neighbor)));
+  /* mtk_eint_do_resume masks every line without an owner here, EINT136 too. */
+  CHECK(Core.PmicInterrupt.Quarantined && (Registers[1][0x80/4+Bank]&(Bit|Neighbor))==(Bit|Neighbor));
+  CHECK(MgPmicQuarantine(&Core,0)==MgOk && (Registers[1][0x80/4+Bank]&(Bit|Neighbor))==Neighbor);
   CHECK(!Core.Pin[137].Saved && GpioOperations==0);
   CHECK(MgStop(&Core)==MgOk && !Core.PmicInterrupt.Quarantined);
 }
-/* A bad PMIC trigger is fenced locally only after its mask is confirmed. */
-static void PmicTriggerIsolation(void) {
-  const unsigned H=MG_PMIC_EINT_BANK; const uint32_t Bit=MG_PMIC_EINT_BIT;
-  const uint32_t Logical=1U<<MG_PMIC_IRQ_NUMBER,Other=1U<<9;
-  uint32_t A=0x1234,E=0x5678;
-  Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk);
-  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  Registers[1][0]|=Other;
-  Registers[1][0x300/4+H]&=~Bit;
-  CHECK(MgQuery(&Core,MG_PMIC_IRQ_BANK,Logical,&A,&E)==MgOk && !A && !E);
-  CHECK(Core.Active && Core.PmicInterrupt.TriggerFault &&
-        (Registers[1][0x80/4+H]&Bit) && !(Registers[1][0x80/4]&Other));
-  CHECK(MgQuery(&Core,0,Other,&A,&E)==MgOk && A==Other && E==Other);
-  CHECK(MgMask(&Core,MG_PMIC_IRQ_BANK,Logical)==MgOk && Core.PmicInterrupt.FrameworkMasked);
-  Registers[1][H]|=Bit;
-  CHECK(MgAck(&Core,MG_PMIC_IRQ_BANK,Logical)==MgOk && !(Registers[1][H]&Bit));
-  CHECK(MgUnmask(&Core,MG_PMIC_IRQ_PIN)==MgNotReady && (Registers[1][0x80/4+H]&Bit));
-  CHECK(MgPmicQuarantine(&Core,0)==MgNotReady);
-  CHECK(MgSuspend(&Core)==MgNotReady && Core.Active && !Core.Suspended &&
-        !(Registers[1][0x80/4]&Other));
-  CHECK(MgDisableInterrupt(&Core,MG_PMIC_IRQ_PIN)==MgOk && !Core.PmicInterrupt.TriggerFault);
-  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  CHECK(MgUnmask(&Core,MG_PMIC_IRQ_PIN)==MgOk && !(Registers[1][0x80/4+H]&Bit));
-  CHECK(MgQuery(&Core,0,Other,&A,&E)==MgOk && A==Other && E==Other);
-  CHECK(MgStop(&Core)==MgOk);
-
-  /* An unverified PMIC mask returns an error, not a false inactive result. */
-  Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk);
-  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  Registers[1][0x300/4+H]&=~Bit; DropEintWrite=1; A=0x1234; E=0x5678;
-  CHECK(MgQuery(&Core,MG_PMIC_IRQ_BANK,Logical,&A,&E)==MgIoError && A==0x1234 && E==0x5678);
-  CHECK(Core.Active && Core.PmicInterrupt.TriggerFault &&
-        !(Registers[1][0x80/4+H]&Bit) && !(Registers[1][0x80/4]&Other));
-  CHECK(MgQuery(&Core,MG_PMIC_IRQ_BANK,Logical,&A,&E)==MgOk && !A && !E &&
-        (Registers[1][0x80/4+H]&Bit) && !(Registers[1][0x80/4]&Other));
-  CHECK(MgStop(&Core)==MgOk);
-}
-/* PMIC ACK failure blocks only its route and keeps unrelated GPIO live. */
-static void PmicAckFailure(void) {
-  const uint32_t Logical=1U<<MG_PMIC_IRQ_NUMBER,Bit=MG_PMIC_EINT_BIT,Other=1U<<9;
-  unsigned Count; uint32_t A,E;
-  Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk && MgEnable(&Core,MG_PMIC_IRQ_PIN,1,1)==MgOk);
-  Operations=0; CHECK(MgAck(&Core,MG_PMIC_IRQ_BANK,Logical)==MgOk); Count=Operations;
-  CHECK(MgStop(&Core)==MgOk);
-  Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk && MgEnable(&Core,MG_PMIC_IRQ_PIN,1,1)==MgOk);
-  Registers[1][0]|=Other; FailOperation=Operations+Count;
-  CHECK(MgAck(&Core,MG_PMIC_IRQ_BANK,Logical)==MgIoError && Core.Active &&
-        Core.PmicInterrupt.TriggerFault && (Registers[1][0x80/4+MG_PMIC_EINT_BANK]&Bit) &&
-        !(Registers[1][0x80/4]&Other));
-  FailOperation=0;
-  CHECK(MgUnmask(&Core,MG_PMIC_IRQ_PIN)==MgNotReady);
-  CHECK(MgQuery(&Core,0,Other,&A,&E)==MgOk && A==Other && E==Other);
-  CHECK(MgDisableInterrupt(&Core,MG_PMIC_IRQ_PIN)==MgOk && MgStop(&Core)==MgOk);
-}
-/* A failed ACK isolates its named line only after a verified mask. */
-static void InterruptFaultIsolation(void) {
-  const uint32_t Bad=1U<<9,SameBank=1U<<10,OtherBank=1U<<8;
-  uint32_t A,E,Wake[MG_BANKS]={0};
-  Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk && MgEnable(&Core,10,1,1)==MgOk &&
-                 MgEnable(&Core,40,1,1)==MgOk);
-  Registers[1][0]|=Bad|SameBank; Registers[1][1]|=OtherBank;
-  FailOperation=Operations+1;
-  CHECK(MgAck(&Core,0,Bad)==MgIoError); FailOperation=0;
-  CHECK(Core.Active && Core.FaultedIrq[0]==Bad && (Registers[1][0x80/4]&Bad) &&
-        !(Registers[1][0x80/4]&SameBank) && !(Registers[1][0x80/4+1]&OtherBank));
-  CHECK(MgUnmask(&Core,9)==MgNotReady && MgConfigureInterrupt(&Core,9,1,1)==MgNotReady);
-  CHECK(MgQuery(&Core,0,Bad|SameBank,&A,&E)==MgOk && A==SameBank && E==SameBank);
-  CHECK(MgQuery(&Core,1,OtherBank,&A,&E)==MgOk && A==OtherBank && E==OtherBank);
-  Wake[0]=Bad; CHECK(MgSuspendWake(&Core,Wake)==MgNotReady && Core.Active && !Core.Suspended);
-  /* A line reopened behind the driver's explicit block is masked again. */
-  Registers[1][0x80/4]&=~Bad;
-  CHECK(MgQuery(&Core,0,Bad|SameBank,&A,&E)==MgOk && A==SameBank && E==SameBank &&
-        (Registers[1][0x80/4]&Bad));
-  CHECK(MgDisableInterrupt(&Core,9)==MgOk && !Core.FaultedIrq[0]);
-  CHECK(MgEnable(&Core,9,1,1)==MgOk && MgUnmask(&Core,9)==MgOk);
-  CHECK(MgStop(&Core)==MgOk);
-
-  /* Mask, unmask and trigger errors use the same verified per-line fence. */
-  for (unsigned Phase=0;Phase<3;Phase++) {
-    Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk && MgEnable(&Core,10,1,1)==MgOk);
-    if (Phase==1) CHECK(MgMask(&Core,0,Bad)==MgOk);
-    Registers[1][0]|=Bad|SameBank; FailOperation=Operations+1;
-    MG_STATUS S=Phase==0?MgMask(&Core,0,Bad):
-                Phase==1?MgUnmask(&Core,9):MgConfigureInterrupt(&Core,9,1,0);
-    FailOperation=0;
-    CHECK(S==MgIoError && Core.Active && Core.FaultedIrq[0]==Bad &&
-          !!(Registers[1][0x80/4]&Bad)==!!Phase && !(Registers[1][0x80/4]&SameBank));
-    CHECK(MgQuery(&Core,0,Bad|SameBank,&A,&E)==MgOk && A==SameBank && E==SameBank &&
-          (Registers[1][0x80/4]&Bad));
-    CHECK(MgUnmask(&Core,9)==MgNotReady && MgDisableInterrupt(&Core,9)==MgOk && !Core.FaultedIrq[0]);
-    CHECK(MgStop(&Core)==MgOk);
+/* mtk_eint_mask, _unmask and _ack are one write each, and MSDN expects
+ * CLIENT_MaskInterrupts of a memory-mapped controller to always succeed: no
+ * read-back, no refusal of a line, no effect on another line. */
+static void SingleWrites(void) {
+  const uint32_t Line=1U<<9,Peer=1U<<10,Logical=1U<<MG_PMIC_IRQ_NUMBER; uint32_t A,E; unsigned N;
+  Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk && MgEnable(&Core,10,1,1)==MgOk && MgEnable(&Core,MG_PMIC_IRQ_PIN,1,1)==MgOk);
+  Registers[1][0]|=Line|Peer;
+  for (N=0;N<6;N++) {
+    MG_STATUS S; Operations=Writes=0;
+    S=N==0?MgMask(&Core,0,Line):N==1?MgUnmask(&Core,9):N==2?MgAck(&Core,0,Line):
+      N==3?MgMask(&Core,MG_PMIC_IRQ_BANK,Logical):N==4?MgUnmask(&Core,MG_PMIC_IRQ_PIN):MgAck(&Core,MG_PMIC_IRQ_BANK,Logical);
+    CHECK(S==MgOk && Operations==1 && Writes==1);
   }
-
-  /* A dropped mask or unmask write is detected and leaves the line blocked. */
-  for (unsigned Phase=0;Phase<2;Phase++) {
-    Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk && MgEnable(&Core,10,1,1)==MgOk);
-    if (Phase) CHECK(MgMask(&Core,0,Bad)==MgOk);
-    DropEintWrite=1;
-    CHECK((Phase?MgUnmask(&Core,9):MgMask(&Core,0,Bad))==MgIoError &&
-          Core.Active && Core.FaultedIrq[0]==Bad &&
-          !!(Registers[1][0x80/4]&Bad)==!!Phase && !(Registers[1][0x80/4]&SameBank));
-    Registers[1][0]|=Bad|SameBank;
-    CHECK(MgQuery(&Core,0,Bad|SameBank,&A,&E)==MgOk && A==SameBank && E==SameBank &&
-          (Registers[1][0x80/4]&Bad));
-    CHECK(MgStop(&Core)==MgOk);
-  }
-
-  /* A failed disable mask does not ACK a still-active interrupt. */
-  Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk && MgEnable(&Core,10,1,1)==MgOk);
-  Registers[1][0]|=Bad|SameBank; DropEintWrite=1;
-  CHECK(MgDisableInterrupt(&Core,9)==MgIoError && Core.Active && Core.FaultedIrq[0]==Bad &&
-        (Registers[1][0]&Bad) && !(Registers[1][0x80/4]&(Bad|SameBank)));
-  CHECK(MgStop(&Core)==MgOk);
-
-  /* If the target mask fails, report failure and keep its state explicit. */
-  Start(); CHECK(MgEnable(&Core,9,1,1)==MgOk && MgEnable(&Core,10,1,1)==MgOk);
-  Registers[1][0]|=Bad|SameBank;
-  FailOperation=Operations+1; FailOperation2=Operations+2;
-  CHECK(MgAck(&Core,0,Bad)==MgIoError && Core.Active && Core.FaultedIrq[0]==Bad &&
-        !(Registers[1][0x80/4]&(Bad|SameBank)));
-  FailOperation2=0; FailOperation=Operations+2; A=0x1234; E=0x5678;
-  CHECK(MgQuery(&Core,0,Bad|SameBank,&A,&E)==MgIoError && A==0x1234 && E==0x5678 && Core.Active);
-  FailOperation=0;
-  CHECK(MgQuery(&Core,0,Bad|SameBank,&A,&E)==MgOk && A==SameBank && E==SameBank &&
-        (Registers[1][0x80/4]&Bad) && !(Registers[1][0x80/4]&SameBank));
-  CHECK(MgStop(&Core)==MgOk);
+  CHECK(MgMask(&Core,0,Line)==MgOk);
+  Registers[1][0x80/4]&=~Line; Registers[1][0]|=Line; /* the register does not hold the requested value */
+  CHECK(MgQuery(&Core,0,Line|Peer,&A,&E)==MgOk && A==(Line|Peer) && E==(Line|Peer));
+  CHECK(MgConfigureInterrupt(&Core,9,1,0)==MgOk && MgUnmask(&Core,9)==MgOk && MgMask(&Core,0,Line)==MgOk);
+  CHECK(MgQuery(&Core,0,Line|Peer,&A,&E)==MgOk && A==Peer && E==Peer);
+  CHECK(MgUnmask(&Core,9)==MgOk && MgStop(&Core)==MgOk);
 }
 static void PmicFailures(void) {
   const unsigned H=MG_PMIC_EINT_BANK; const uint32_t Bit=MG_PMIC_EINT_BIT;
-  unsigned N,Count; uint32_t A=0x1234,E=0x5678,Before,Domain;
+  unsigned N,Count; uint32_t Domain;
   /* Stock mtk_eint_hw_init assigns the AP domain; start programs a missing bit. */
   ResetRegisters(); Registers[1][0x410/4]&=~Bit;
   CHECK(MgInitialize(&Core,&Io)==MgOk);
-  CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==1 && Registers[1][0x410/4]==UINT32_MAX);
+  CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==MG_EINT_BANKS+1U && Registers[1][0x410/4]==UINT32_MAX);
   CHECK(MgStop(&Core)==MgOk);
-  ResetRegisters(); Registers[1][0x410/4]&=~Bit; DropEintWrite=1;
-  CHECK(MgInitialize(&Core,&Io)==MgOk);
-  CHECK(MgStart(&Core)==MgNotReady && !Core.Active && !(Registers[1][0x410/4]&Bit));
-  /* Stock init masks the PMIC route at start; a dropped mask write is refused. */
+  /* A PMIC route that firmware left unmasked is masked at start. */
   ResetRegisters(); Registers[1][0x80/4+H]&=~Bit;
   CHECK(MgInitialize(&Core,&Io)==MgOk);
-  CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==1 && (Registers[1][0x80/4+H]&Bit));
+  CHECK(MgStart(&Core)==MgOk && Core.Active && (Registers[1][0x80/4+H]&Bit));
   CHECK(MgStop(&Core)==MgOk);
-  ResetRegisters(); Registers[1][0x80/4+H]&=~Bit; DropEintWrite=1;
-  CHECK(MgInitialize(&Core,&Io)==MgOk);
-  CHECK(MgStart(&Core)==MgNotReady && !Core.Active && !(Registers[1][0x80/4+H]&Bit));
 
   /* A PMIC line opened after controller start is fenced before its trigger
    * is configured. An unrelated enabled GPIO interrupt remains available. */
@@ -345,28 +223,14 @@ static void PmicFailures(void) {
         (Registers[1][0x80/4+H]&Bit));
   CHECK(MgStop(&Core)==MgOk);
 
-  /* A failed enable retains the PMIC route and leaves GPIO9 available. */
-  Start();
-  CHECK(MgEnable(&Core,9,1,1)==MgOk);
-  Registers[1][0x80/4+H]&=~Bit;
-  DropEintWrite=1;
-  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgIoError);
-  CHECK(Core.Active && Core.PmicInterrupt.Saved &&
-        (Registers[1][0x80/4+H]&Bit) &&
-        !(Registers[1][0x80/4]&((uint32_t)1U<<9)));
-  CHECK(MgStop(&Core)==MgOk);
-
   /* An unused AP-domain line past EINT125 left unmasked is masked at start;
    * the same line in another domain is left to its owner. */
   ResetRegisters(); Registers[1][0x80/4+3]&=~(1U<<31); Registers[1][0x80/4+H]&=~((1U<<3)|(1U<<5));
   Registers[1][0x400/4+H]&=~(1U<<5);
   CHECK(MgInitialize(&Core,&Io)==MgOk);
-  CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==2 && (Registers[1][0x80/4+3]&(1U<<31)) &&
+  CHECK(MgStart(&Core)==MgOk && Core.Active && (Registers[1][0x80/4+3]&(1U<<31)) &&
         (Registers[1][0x80/4+H]&(1U<<3)) && !(Registers[1][0x80/4+H]&(1U<<5)));
   CHECK(MgStop(&Core)==MgOk);
-  ResetRegisters(); Registers[1][0x80/4+H]&=~(1U<<3); DropEintWrite=1;
-  CHECK(MgInitialize(&Core,&Io)==MgOk);
-  CHECK(MgStart(&Core)==MgNotReady && !Core.Active);
   Start(); Domain=Registers[1][0x400/4+H];
   Registers[1][0x140/4+H]&=~Bit; Registers[1][0x300/4+H]&=~Bit;
   Operations=0; CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk); Count=Operations;
@@ -394,68 +258,34 @@ static void PmicFailures(void) {
     CHECK(!(Registers[1][0x300/4+H]&Bit) && Registers[1][0x400/4+H]==Domain);
   }
 
-  Start(); Registers[1][0x140/4+H]&=~Bit; Registers[1][0x300/4+H]&=~Bit;
-  Registers[1][0x200/4+H]|=Bit; /* a firmware soft trigger: its dropped clear is caught */
-  DropEintWrite=1;
-  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgIoError &&
-        Core.Active && Core.PmicInterrupt.Saved);
-  CHECK(MgStop(&Core)==MgOk && !Core.PmicInterrupt.Saved &&
-        !(Registers[1][0x140/4+H]&Bit) && !(Registers[1][0x300/4+H]&Bit));
+  Start(); Registers[1][0x200/4+H]|=Bit; /* a firmware soft trigger */
+  CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk && !(Registers[1][0x200/4+H]&Bit));
+  CHECK(MgStop(&Core)==MgOk);
 
   Start(); CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  Registers[1][0x400/4+H]&=~Bit; Before=Operations;
-  CHECK(MgQuery(&Core,5,1U<<MG_PMIC_IRQ_NUMBER,&A,&E)==MgNotReady &&
-        A==0x1234 && E==0x5678 && Operations>Before && Core.Active && Core.PmicInterrupt.TriggerFault);
-  Before=Operations; CHECK(MgStop(&Core)==MgNotReady && Core.PmicInterrupt.Saved && Operations>Before);
-  CHECK(MgStart(&Core)==MgBusy);
-  Registers[1][0x400/4+H]|=Bit;
-  CHECK(MgStop(&Core)==MgOk && !Core.PmicInterrupt.Saved);
-
-  Start(); CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  Registers[1][0x300/4+H]&=~Bit;
-  CHECK(MgSuspend(&Core)==MgNotReady && Core.Active && !Core.Suspended &&
-        Core.PmicInterrupt.Saved && Core.PmicInterrupt.TriggerFault && (Registers[1][0x80/4+H]&Bit));
-  CHECK(MgStop(&Core)==MgOk && !Core.PmicInterrupt.Saved);
-
-  Start(); CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  Registers[1][0x400/4+H]&=~Bit;
-  CHECK(MgMask(&Core,5,1U<<MG_PMIC_IRQ_NUMBER)==MgNotReady && Core.Active);
-  CHECK(MgStop(&Core)==MgNotReady && Core.PmicInterrupt.Saved);
-  Registers[1][0x400/4+H]|=Bit;
-  CHECK(MgStop(&Core)==MgOk && !Core.PmicInterrupt.Saved);
-
-  Start(); CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  CHECK(MgSuspend(&Core)==MgOk && Core.Suspended && Core.PmicInterrupt.ContextValid);
+  CHECK(MgSuspend(&Core,0)==MgOk && Core.Suspended);
   CHECK(Registers[1][0x80/4+H]&Bit);
   CHECK(MgResume(&Core)==MgOk && Core.Active && !Core.Suspended &&
-        !(Registers[1][0x80/4+H]&Bit) && !Core.PmicInterrupt.ContextValid);
+        !(Registers[1][0x80/4+H]&Bit));
   CHECK(MgStop(&Core)==MgOk);
   Start(); CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  Operations=0; CHECK(MgSuspend(&Core)==MgOk); Count=Operations;
+  Operations=0; CHECK(MgSuspend(&Core,0)==MgOk); Count=Operations;
   CHECK(MgResume(&Core)==MgOk && MgStop(&Core)==MgOk);
   for (N=1;N<=Count;N++) {
     Start(); CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
     Operations=0; FailOperation=N;
-    CHECK(MgSuspend(&Core)==MgIoError && !Core.Suspended && !Core.PmicInterrupt.ContextValid);
+    CHECK(MgSuspend(&Core,0)==MgIoError && !Core.Suspended);
     FailOperation=0; CHECK(MgStop(&Core)==MgOk && !Core.PmicInterrupt.Saved);
   }
   Start(); CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-  CHECK(MgSuspend(&Core)==MgOk); Operations=0; CHECK(MgResume(&Core)==MgOk); Count=Operations;
+  CHECK(MgSuspend(&Core,0)==MgOk); Operations=0; CHECK(MgResume(&Core)==MgOk); Count=Operations;
   CHECK(MgStop(&Core)==MgOk);
   for (N=1;N<=Count;N++) {
     Start(); CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-    CHECK(MgSuspend(&Core)==MgOk); Operations=0; FailOperation=N;
-    CHECK(MgResume(&Core)==MgIoError && !Core.Active && Core.Suspended &&
-          Core.PmicInterrupt.ContextValid);
+    CHECK(MgSuspend(&Core,0)==MgOk); Operations=0; FailOperation=N;
+    CHECK(MgResume(&Core)==MgIoError && !Core.Active && Core.Suspended);
     FailOperation=0; CHECK(MgResume(&Core)==MgOk && Core.Active && !Core.Suspended);
     CHECK(MgStop(&Core)==MgOk && !Core.PmicInterrupt.Saved);
-  }
-  {
-    uint32_t Wake[MG_BANKS]={0};
-    Start(); CHECK(MgEnableEx(&Core,MG_PMIC_IRQ_PIN,1,1,MgPullDefault)==MgOk);
-    Wake[MG_PMIC_IRQ_BANK]=1U<<MG_PMIC_IRQ_NUMBER; Before=Operations;
-    CHECK(MgSuspendWake(&Core,Wake)==MgInvalid && Core.Active && !Core.Suspended && Operations==Before);
-    CHECK(MgStop(&Core)==MgOk);
   }
 }
 static void Failures(void) {
@@ -466,17 +296,12 @@ static void Failures(void) {
   for (N=0;N<5;N++) {
     ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
     Registers[1][0x80/4+N]&=~1U;
-    CHECK(MgStart(&Core)==MgOk && Core.Active && Writes==1U);
+    CHECK(MgStart(&Core)==MgOk && Core.Active);
     CHECK((Registers[1][0x80/4+N]&1U)==1U);
     CHECK(MgStop(&Core)==MgOk);
-    if (N<4) {
-      ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
-      Registers[1][0x80/4+N]&=~1U; DropEintWrite=1;
-      CHECK(MgStart(&Core)==MgNotReady && !Core.Active);
-    }
   }
   ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
-  Registers[1][0x400/4]=0; CHECK(MgStart(&Core)==MgOk && Writes==1 && Registers[1][0x400/4]==UINT32_MAX);
+  Registers[1][0x400/4]=0; CHECK(MgStart(&Core)==MgOk && Registers[1][0x400/4]==UINT32_MAX);
   CHECK(MgStop(&Core)==MgOk);
   ResetRegisters(); CHECK(MgInitialize(&Core,&Io)==MgOk);
   Registers[1][0x40C/4]=0; CHECK(MgStart(&Core)==MgOk && Registers[1][0x40C/4]==0x3FFFFFFFU);
@@ -666,11 +491,10 @@ static void Power(void) {
   CHECK(MgEnableEx(&Core,Input,1,0,MgPullUp)==MgOk);
   Bit=1U<<(Out%32U);
   CHECK(MgWrite(&Core,Out/32U,Bit,0)==MgOk);
-  CHECK(MgSuspend(&Core)==MgOk && !Core.Active && Core.Suspended);
+  CHECK(MgSuspend(&Core,0)==MgOk && !Core.Active && Core.Suspended);
   CHECK((Registers[1][0x80/4+Input/32U]&(1U<<(Input%32U)))!=0);
   CHECK(MgStart(&Core)==MgBusy); /* a suspended owner must resume in place */
-  CHECK(MgSuspend(&Core)==MgBusy);
-  CHECK(Core.Pin[Out].ContextValid && Core.Pin[Input].ContextValid);
+  CHECK(MgSuspend(&Core,0)==MgBusy);
   {
     unsigned ExpectedOutput=Core.Pin[Out].ContextOutput;
     unsigned ExpectedMode=Core.Pin[Out].ContextMode;
@@ -710,14 +534,14 @@ static void ResumeFailures(void) {
   SetField(&MgPads[Out].Schmitt,1); SetField(&MgPads[Input].Schmitt,0);
   CHECK(MgConnectEx(&Core,Out,2,MgPullDown)==MgOk);
   CHECK(MgEnableEx(&Core,Input,1,0,MgPullUp)==MgOk);
-  CHECK(MgSuspend(&Core)==MgOk); memset(Registers,0,sizeof(Registers));
+  CHECK(MgSuspend(&Core,0)==MgOk); memset(Registers,0,sizeof(Registers));
   Operations=0; CHECK(MgResume(&Core)==MgOk); Count=Operations; CHECK(MgStop(&Core)==MgOk);
   for (N=1;N<=Count;N++) {
     Start(); SafeSchmittGroup(Out); SafeSchmittGroup(Input);
     SetField(&MgPads[Out].Schmitt,1); SetField(&MgPads[Input].Schmitt,0);
     CHECK(MgConnectEx(&Core,Out,2,MgPullDown)==MgOk);
     CHECK(MgEnableEx(&Core,Input,1,0,MgPullUp)==MgOk);
-    CHECK(MgSuspend(&Core)==MgOk); memset(Registers,0,sizeof(Registers));
+    CHECK(MgSuspend(&Core,0)==MgOk); memset(Registers,0,sizeof(Registers));
     Operations=0; FailOperation=N;
     CHECK(MgResume(&Core)==MgIoError && !Core.Active && Core.Suspended);
     FailOperation=0;
@@ -726,224 +550,57 @@ static void ResumeFailures(void) {
   }
 }
 
-static void WakeFixture(void) {
-  static const unsigned Pins[]={0,9,33,65,97,125}; unsigned I;
-  Start();
-  for (I=0;I<sizeof(Pins)/sizeof(Pins[0]);I++) CHECK(MgEnable(&Core,Pins[I],1,1)==MgOk);
-  CHECK(MgConnect(&Core,0,1)==MgOk);
-  /* Unowned mask and pending bits in every EINT port must survive. */
-  for (I=0;I<5;I++) {
-    Registers[1][0x80/4+I]&=~(1U<<10);
-    Registers[1][I]=0x5A5A5A5AU;
-  }
-}
-static void WakeSuspend(void) {
-  uint32_t Wake[MG_BANKS]={1,2,0,1U<<29,0,0},V,A,E;
-  unsigned B,P,N,Count,FirstWrite,Before;
-  WakeFixture(); CHECK(MgMask(&Core,0,1)==MgOk);
-  memcpy(PadOriginal,Registers,sizeof(Registers)); Before=Operations;
-  for (B=0;B<MG_BANKS;B++) {
-    uint32_t Invalid[MG_BANKS]={0}; Invalid[B]=1U<<31;
-    CHECK(MgSuspendWake(&Core,Invalid)==MgInvalid && Operations==Before && Core.Active && !Core.Suspended);
-  }
-  CHECK(MgSuspendWake(NULL,Wake)==MgInvalid && Operations==Before);
-  CHECK(MgSuspendWake(&Core,Wake)==MgOk && !Core.Active && Core.Suspended);
-  for (B=0;B<MG_BANKS;B++)
-    CHECK((Registers[1][0x80/4+B]&Core.Owned[B])==(Core.Owned[B]&~Wake[B]));
-  CHECK(!(Registers[1][0x80/4]&1)); /* explicitly armed despite its runtime mask */
-  CHECK(Registers[1][0]==PadOriginal[1][0]); /* no ACK of a pending edge */
-  Before=Operations;
-  CHECK(MgSuspendWake(&Core,Wake)==MgBusy && MgRead(&Core,0,0,&V)==MgNotReady && Operations==Before);
-  CHECK(MgResume(&Core)==MgOk && Core.Active && !Core.Suspended);
-  CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
-  CHECK(MgQuery(&Core,0,UINT32_MAX,&A,&E)==MgOk && !(E&1) && (E&(1U<<9)));
-  CHECK(Core.Pin[0].IoAlias && Core.Pin[0].Kind==3);
-  CHECK(MgStop(&Core)==MgOk);
-
-  WakeFixture(); memcpy(PadOriginal,Registers,sizeof(Registers));
-  Operations=FirstEintWrite=0;
-  CHECK(MgSuspendWake(&Core,Wake)==MgOk); Count=Operations; FirstWrite=FirstEintWrite;
-  CHECK(FirstWrite>0 && FirstWrite<Count);
-  CHECK(MgResume(&Core)==MgOk && MgStop(&Core)==MgOk);
-  for (N=1;N<=Count;N++) {
-    WakeFixture(); memcpy(PadOriginal,Registers,sizeof(Registers));
-    Operations=0; FailOperation=N;
-    CHECK(MgSuspendWake(&Core,Wake)==MgIoError && Core.Active && !Core.Suspended);
-    CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
-    for (P=0;P<MG_PINS;P++) CHECK(!Core.Pin[P].ContextValid);
-    FailOperation=0;
-    CHECK(MgSuspendWake(&Core,Wake)==MgOk && MgResume(&Core)==MgOk && MgStop(&Core)==MgOk);
-  }
-  /* A second error during recovery must retain the snapshot and block I/O. */
-  WakeFixture(); memcpy(PadOriginal,Registers,sizeof(Registers));
-  Operations=0; FailOperation=FirstWrite; FailOperation2=FirstWrite+1;
-  CHECK(MgSuspendWake(&Core,Wake)==MgIoError && !Core.Active && Core.Suspended);
-  CHECK(Core.Pin[0].ContextValid && Core.Pin[125].ContextValid);
-  Before=Operations;
-  CHECK(MgRead(&Core,0,0,&V)==MgNotReady && MgStop(&Core)==MgNotReady && Operations==Before);
-  FailOperation=FailOperation2=0;
-  CHECK(MgResume(&Core)==MgOk && !memcmp(PadOriginal,Registers,sizeof(Registers)));
-  CHECK(MgStop(&Core)==MgOk);
-
-  /* A bus write can appear successful without reaching the mask register. */
-  for (N=0;N<2;N++) {
-    Start(); CHECK(MgEnable(&Core,0,1,1)==MgOk);
-    if (N) CHECK(MgMask(&Core,0,1)==MgOk);
-    memcpy(PadOriginal,Registers,sizeof(Registers));
-    DropEintWrite=1; Wake[0]=N?1:0; Wake[1]=Wake[3]=0;
-    CHECK(MgSuspendWake(&Core,Wake)==MgIoError && Core.Active && !Core.Suspended);
-    CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
-    CHECK(MgStop(&Core)==MgOk);
-  }
-}
-
-/* Audit every write on the retained path. The fixture has only physical
- * GPIO owners. Resume may change their masks, but may not ACK or touch pads. */
-static unsigned RetainedMaskWrites,RetainedWriteFailure,RetainedRecoveryFailure;
-static MG_STATUS RetainedMaskWrite(void *Context,unsigned Space,unsigned Offset,uint32_t Value) {
-  unsigned Bank;
-  CHECK(Space==1 && ((Offset>=0xC0U && Offset<0xC0U+4U*MG_EINT_BANKS) ||
-                    (Offset>=0x100U && Offset<0x100U+4U*MG_EINT_BANKS)));
-  Bank=(Offset&0x1FU)/4U;
-  CHECK(Value && !(Value&~Core.Owned[Bank]));
-  ++RetainedMaskWrites;
-  if (Offset==RetainedWriteFailure) {
-    RetainedWriteFailure=0;
-    return MgIoError;
-  }
-  if (!RetainedWriteFailure && Offset==RetainedRecoveryFailure) {
-    RetainedRecoveryFailure=0;
-    return MgIoError;
-  }
+static MG_STATUS NoGlitchWrite(void *Context,unsigned Space,unsigned Offset,uint32_t Value) {
+  CHECK(Space<2); /* pad fields are equal: not written */
+  if (!Space) CHECK(!(Offset==0x148U && (Value&(1U<<24))) && !(Offset==0x48U && (Value&(1U<<24))));
   return FakeWrite(Context,Space,Offset,Value);
 }
-
-#define RETAINED_MASK(B) Registers[1][0x80U/4U+(B)]
-#define RETAINED_GPIO0   1U
-#define RETAINED_GPIO12  (1U<<12)
-#define RETAINED_GPIO33  (1U<<1)
-#define RETAINED_PEER    (1U<<10)
-
-static void RetainedFixture(void) {
-  Start();
-  CHECK(MgEnable(&Core,0,0,1)==MgOk && MgEnable(&Core,12,0,1)==MgOk);
-  CHECK(MgEnable(&Core,33,0,0)==MgOk);
-  CHECK(MgMask(&Core,0,RETAINED_GPIO12)==MgOk);
-  RETAINED_MASK(0)&=~RETAINED_PEER;
-  RETAINED_MASK(MG_PMIC_EINT_BANK)&=~RETAINED_PEER;
-  Registers[1][MG_PMIC_EINT_BANK]=RETAINED_PEER;
-  memcpy(PadOriginal,Registers,sizeof(Registers));
-  Core.Io.Write=RetainedMaskWrite;
-  RetainedMaskWrites=RetainedWriteFailure=RetainedRecoveryFailure=0;
-}
-
-static void RetainedStop(void) {
-  Core.Io.Write=FakeWrite;
-  CHECK(MgStop(&Core)==MgOk);
-}
-
-static void RetainedWake(void) {
-  const uint32_t Wake[MG_BANKS]={RETAINED_GPIO0|RETAINED_GPIO12,0,0,0,0,0};
-  const uint32_t Permit[MG_BANKS]={RETAINED_GPIO0|RETAINED_GPIO12|RETAINED_PEER,0,0,0,0,0};
-  unsigned Before;
-  uint32_t Active,Unmasked;
-
-  for (unsigned Retain=0;Retain<2;Retain++) {
-    RetainedFixture();
-    if (Retain) {
-      uint32_t Bad[MG_BANKS]={0};
-      Bad[MG_PMIC_IRQ_BANK]=1U<<MG_PMIC_IRQ_NUMBER;
-      Before=Operations;
-      CHECK(MgSuspendRetainingWake(&Core,Bad)==MgInvalid && Operations==Before);
-      CHECK(MgSuspendRetainingWake(&Core,Permit)==MgOk);
-    } else {
-      CHECK(MgSuspendWake(&Core,Wake)==MgOk);
+/* mtk_eint_do_suspend/resume on owned lines: only permitted lines that are live
+ * stay armed, nothing is ACKed, and another owner's mask is not touched. */
+static void WakeSuspend(void) {
+  const uint32_t Wake[MG_BANKS]={1U|(1U<<9)|(1U<<11),0,0,0,0,0}; /* GPIO11 is not connected */
+  unsigned N,Lost; uint32_t A,E;
+  for (Lost=0;Lost<2;Lost++) {
+    Start();
+    CHECK(MgEnable(&Core,0,0,1)==MgOk && MgEnable(&Core,9,0,1)==MgOk && MgEnable(&Core,33,1,0)==MgOk);
+    CHECK(MgConnect(&Core,0,1)==MgOk && MgConnect(&Core,152,2)==MgOk && MgWrite(&Core,4,1U<<24,0)==MgOk);
+    CHECK(MgConnectFunction(&Core,128,1,MgPullUp,1)==MgOk && MgConnPinsAcquire(&Core)==MgOk);
+    CHECK(MgConnPinsWrite(&Core,0,0x380U,0)==MgOk && MgConnPinsWrite(&Core,0,0x124U,0x10U)==MgOk);
+    CHECK(MgConnPinsWrite(&Core,0,0x24U,0x10U)==MgOk);
+    CHECK(MgMask(&Core,0,1U<<9)==MgOk);
+    Registers[1][0]|=1U; memcpy(PadOriginal,Registers,sizeof(Registers));
+    CHECK(MgSuspend(&Core,Wake)==MgOk && Core.Suspended && !Core.Active);
+    CHECK(!(Registers[1][0x80/4]&1U) && (Registers[1][0x80/4]&(1U<<9)) && (Registers[1][0x80/4]&(1U<<11)));
+    CHECK((Registers[1][0x80/4+1]&(1U<<1)) && (Registers[1][0]&1U));
+    CHECK(MgMask(&Core,0,1)==MgNotReady && MgStop(&Core)==MgBusy && MgSuspend(&Core,Wake)==MgBusy);
+    if (Lost) {
+      /* S4 and fast startup: firmware ran, every register holds its own value. */
+      ResetRegisters();
+      for (N=0;N<5;N++) Registers[1][0x80/4+N]=Registers[1][0x400/4+N]=0;
+      Registers[1][0x500/4]=0x71U;
     }
-    CHECK(Core.Suspended && !Core.Active);
-    CHECK(!(RETAINED_MASK(0)&RETAINED_GPIO0));
-    CHECK(!!(RETAINED_MASK(0)&RETAINED_GPIO12)==Retain);
-    CHECK(!(RETAINED_MASK(0)&RETAINED_PEER));
-    CHECK(RETAINED_MASK(1)&RETAINED_GPIO33);
-    CHECK(RETAINED_MASK(MG_PMIC_EINT_BANK)==(UINT32_MAX&~RETAINED_PEER));
-    CHECK(Core.Pin[0].ContextUnmasked && !Core.Pin[12].ContextUnmasked &&
-          Core.Pin[33].ContextUnmasked);
-
-    /* A falling/rising edge latched in Dx is still pending after resume. */
-    Registers[1][0]|=RETAINED_GPIO0|RETAINED_GPIO12;
-    Registers[1][0xA00U/4U]|=RETAINED_GPIO0|RETAINED_GPIO12;
-    PadOriginal[1][0]=Registers[1][0];
-    PadOriginal[1][0xA00U/4U]=Registers[1][0xA00U/4U];
-
-    Before=RetainedMaskWrites;
-    RETAINED_MASK(0)^=RETAINED_GPIO0;
-    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before && Core.Suspended);
-    RETAINED_MASK(0)^=RETAINED_GPIO0;
-    RETAINED_MASK(0)^=RETAINED_PEER;
-    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before && Core.Suspended);
-    RETAINED_MASK(0)^=RETAINED_PEER;
-    Registers[1][0x400U/4U]^=RETAINED_GPIO0;
-    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before && Core.Suspended);
-    Registers[1][0x400U/4U]^=RETAINED_GPIO0;
-
-    CHECK(MgResumeRetained(&Core)==MgOk && Core.Active && !Core.Suspended);
-    CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
-    CHECK(MgQuery(&Core,0,RETAINED_GPIO0|RETAINED_GPIO12,&Active,&Unmasked)==MgOk &&
-          (Active&RETAINED_GPIO0) && Unmasked==RETAINED_GPIO0);
-    CHECK(!Core.Pin[0].ContextValid && !Core.Pin[12].ContextValid && !Core.Pin[33].ContextValid);
-    RetainedStop();
-  }
-}
-
-static void RetainedMaskRecovery(void) {
-  const uint32_t Permit[MG_BANKS]={RETAINED_GPIO0,0,0,0,0,0};
-  unsigned Before;
-
-  for (unsigned FailKeep=0;FailKeep<2;FailKeep++) {
-    RetainedFixture();
-    CHECK(MgSuspendRetainingWake(&Core,Permit)==MgOk);
-    Registers[1][0]|=RETAINED_GPIO0;
-    PadOriginal[1][0]=Registers[1][0];
-
-    /* Fail the runtime unmask on port 1, optionally with a second fault
-     * when attempting to mask all owned lines back on port 0. */
-    RetainedWriteFailure=0x104U;
-    RetainedRecoveryFailure=FailKeep?0xC0U:0U;
-    CHECK(MgResumeRetained(&Core)==MgIoError && Core.Suspended && !Core.Active);
-    CHECK(!RetainedWriteFailure && !RetainedRecoveryFailure);
-    CHECK(!!(RETAINED_MASK(0)&RETAINED_GPIO0)==!FailKeep);
-    CHECK(Core.Pin[0].ContextValid && Core.Pin[12].ContextValid && Core.Pin[33].ContextValid);
-
-    /* Failed rollback admits repair only of owned mask bits. It cannot
-     * excuse changes to another owner's mask or a retained IRQ trigger. */
-    Before=RetainedMaskWrites;
-    if (!FailKeep) {
-      RETAINED_MASK(0)^=RETAINED_GPIO0;
-      CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before);
-      RETAINED_MASK(0)^=RETAINED_GPIO0;
+    CHECK(MgResume(&Core)==MgOk && Core.Active && !Core.Suspended);
+    if (!Lost) CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers))); /* the edge is still pending */
+    for (N=0;N<5;N++) {
+      uint32_t Lines=N<3?UINT32_MAX:N==3?0x3FFFFFFFU:MG_PMIC_EINT_BIT;
+      CHECK((Registers[1][0x400/4+N]&Lines)==Lines);
+      CHECK((Registers[1][0x80/4+N]&Lines)==(PadOriginal[1][0x80/4+N]&Lines));
     }
-    RETAINED_MASK(0)^=RETAINED_PEER;
-    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before);
-    RETAINED_MASK(0)^=RETAINED_PEER;
-    Registers[1][0x300U/4U]^=RETAINED_GPIO0;
-    CHECK(MgResumeRetained(&Core)==MgNotReady && RetainedMaskWrites==Before);
-    Registers[1][0x300U/4U]^=RETAINED_GPIO0;
-
-    CHECK(MgResumeRetained(&Core)==MgOk && Core.Active && !Core.Suspended);
-    CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
-    RetainedStop();
+    CHECK(((Registers[1][0x140/4]^PadOriginal[1][0x140/4])&0x201U)==0 && ((Registers[1][0x300/4]^PadOriginal[1][0x300/4])&0x201U)==0);
+    CHECK((Registers[1][0x140/4+1]&2U) && !(Registers[1][0x300/4+1]&2U) && !(Registers[1][0x500/4]&0xFFU));
+    CHECK((Registers[0][0x100/4+16]&(1U<<24)) && (Registers[0][16]&(1U<<24)));
+    CHECK(((Registers[0][0x380/4]>>16)&15U)==0 && (Registers[0][0x20/4]&0x10U) && (Registers[0][0x120/4]&0x10U));
+    CHECK(((Registers[0][0x400/4])&7U)==1U && RawField(&MgPads[128].Drive)==1);
+    CHECK(MgQuery(&Core,0,UINT32_MAX,&A,&E)==MgOk && E==1U && Core.Pin[0].IoAlias);
+    CHECK(MgUnmask(&Core,9)==MgOk && MgDisconnect(&Core,33,0)==MgOk);
+    for (N=0;N<MG_CONN_PIN_FIELDS;N++) Core.ConnPinBaseline[N]=Core.ConnPinContext[N];
+    CHECK(MgConnPinsRelease(&Core)==MgOk && MgStop(&Core)==MgOk);
   }
-
-  /* Failure while entering Dx, followed by failure to restore the runtime
-   * masks, also leaves a snapshot that retained resume can recover. */
-  RetainedFixture();
-  RetainedWriteFailure=0xC4U;
-  RetainedRecoveryFailure=0x104U;
-  CHECK(MgSuspendRetainingWake(&Core,Permit)==MgIoError && Core.Suspended && !Core.Active);
-  CHECK(!RetainedWriteFailure && !RetainedRecoveryFailure);
-  CHECK((RETAINED_MASK(0)&RETAINED_GPIO0) && (RETAINED_MASK(1)&RETAINED_GPIO33));
-  CHECK(MgResumeRetained(&Core)==MgOk && Core.Active && !Core.Suspended);
-  CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
-  RetainedStop();
+  /* A retained output keeps its level: resume issues no opposite write. */
+  Start(); CHECK(MgConnect(&Core,152,2)==MgOk && MgWrite(&Core,4,1U<<24,0)==MgOk);
+  CHECK(MgSuspend(NULL,Wake)==MgInvalid && MgSuspend(&Core,Wake)==MgOk);
+  Core.Io.Write=NoGlitchWrite; CHECK(MgResume(&Core)==MgOk);
+  Core.Io.Write=FakeWrite; CHECK(MgStop(&Core)==MgOk);
 }
 
 static void InputInterruptSharing(void) {
@@ -999,7 +656,7 @@ static void InputInterruptSharing(void) {
   FailOperation=0; CHECK(MgRead(&Core,0,0,&V)==MgOk && MgStop(&Core)==MgOk);
   Start(); CHECK(MgConnect(&Core,0,1)==MgOk); Before=Writes;
   CHECK(MgEnableEx(&Core,0,1,1,MgPullUp)==MgBusy && Writes==Before && Core.Pin[0].Kind==1);
-  CHECK(MgEnable(&Core,0,1,1)==MgOk); CHECK(MgSuspend(&Core)==MgOk); CHECK(MgResume(&Core)==MgOk);
+  CHECK(MgEnable(&Core,0,1,1)==MgOk); CHECK(MgSuspend(&Core,0)==MgOk); CHECK(MgResume(&Core)==MgOk);
   CHECK(Core.Pin[0].IoAlias && Core.Pin[0].Kind==3 && Core.Owned[0]==1);
   CHECK(MgStop(&Core)==MgOk && !Core.Pin[0].IoAlias && !Core.Pin[0].Saved);
   CHECK(MgDisableInterrupt(&Core,0)==MgInvalid && MgDisableInterrupt(&Core,126)==MgInvalid);
@@ -1026,9 +683,7 @@ static void GpsLna(void) {
     CHECK(MgEnable(&Core,P,1,1)==MgBusy && MgDisconnect(&Core,P,1)==MgUnsupported);
     CHECK(MgWrite(&Core,0,Bit,0)==MgInvalid && Writes==Before);
     CHECK(MgRead(&Core,0,0,&V)==MgOk && V==0 && MgRead(&Core,0,1,&V)==MgOk && V==0);
-    Before=Operations;
-    CHECK(MgSuspend(&Core)==MgUnsupported && MgSuspendWake(&Core,0)==MgUnsupported);
-    CHECK(Core.Active && !Core.Suspended && Operations==Before && !Core.Pin[P].ContextValid);
+    CHECK(MgSuspend(&Core,0)==MgOk && MgResume(&Core)==MgOk && !memcmp(PadOriginal,Registers,sizeof(Registers)));
     memcpy(Expected,PadOriginal,sizeof(Expected)); Latch=O;
     for (I=0;I<9;I++) {
       State=(I+M)%3;
@@ -1065,17 +720,16 @@ static void GpsLna(void) {
       for (N=1;N<=Count;N++) {
         LnaFixture(P,State==MgGpsLnaDsp?0:2,1,1,1); CHECK(MgGpsLnaAcquire(&Core,P)==MgOk);
         Operations=0; FailOperation=N;
-        CHECK(MgGpsLnaSet(&Core,P,(MG_GPS_LNA_STATE)State)==MgIoError && Core.Active && Core.Pin[P].Faulted);
-        CHECK(Core.Pin[P].Saved && Core.Pin[P].Kind==4); Before=Operations;
-        CHECK(MgGpsLnaSet(&Core,P,MgGpsLnaOff)==MgNotReady && Operations==Before);
-        FailOperation=0; CHECK(MgStop(&Core)==MgOk && !Core.Pin[P].Saved && !Core.SharedCount);
+        CHECK(MgGpsLnaSet(&Core,P,(MG_GPS_LNA_STATE)State)==MgIoError && Core.Active);
+        CHECK(Core.Pin[P].Saved && Core.Pin[P].Kind==4);
+        FailOperation=0; CHECK(MgGpsLnaSet(&Core,P,MgGpsLnaOff)==MgOk); CHECK(MgStop(&Core)==MgOk && !Core.Pin[P].Saved && !Core.SharedCount);
         CHECK(!memcmp(PadOriginal,Registers,sizeof(Registers)));
       }
     }
     for (State=0;State<3;State++) for (N=1;N<=(State==MgGpsLnaDsp?2U:4U);N++) {
       LnaFixture(P,State==MgGpsLnaDsp?0:2,1,State==MgGpsLnaOn?0:1,1);
       CHECK(MgGpsLnaAcquire(&Core,P)==MgOk); DropGpioWrite=N;
-      CHECK(MgGpsLnaSet(&Core,P,(MG_GPS_LNA_STATE)State)==MgIoError && Core.Active && Core.Pin[P].Faulted);
+      CHECK(MgGpsLnaSet(&Core,P,(MG_GPS_LNA_STATE)State)==MgIoError && Core.Active);
       CHECK(MgStop(&Core)==MgOk && !memcmp(PadOriginal,Registers,sizeof(Registers)));
     }
     LnaFixture(P,7,1,0,1); CHECK(MgGpsLnaAcquire(&Core,P)==MgOk && MgGpsLnaSet(&Core,P,MgGpsLnaDsp)==MgOk);
@@ -1178,7 +832,7 @@ static void Debounce(void) {
   CHECK(MgConfigureInterrupt(&Core,0,1,0)==MgOk && Registers[1][0x500/4]==0x5100U);
   CHECK(MgDisconnect(&Core,0,0)==MgOk && Registers[1][0x500/4]==Inherited && DebounceResets==1);
   CHECK(MgStop(&Core)==MgOk && Registers[1][0x520/4]==0x7100U && DebounceResets==1);
-  /* An inherited byte that is already zero causes no debounce write. */
+  /* An inherited byte that is already zero stays zero. */
   Start(); Registers[1][0x500/4]=0x5100U;
   CHECK(MgEnable(&Core,0,1,1)==MgOk && Registers[1][0x500/4]==0x5100U);
   CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==0x5100U && !DebounceResets);
@@ -1188,31 +842,16 @@ static void Debounce(void) {
   CHECK(MgDisableInterrupt(&Core,0)==MgOk && Core.Pin[0].Kind==1 && Registers[1][0x500/4]==Inherited);
   CHECK(MgEnable(&Core,0,1,1)==MgOk && Registers[1][0x500/4]==0x5100U);
   CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==Inherited);
-  /* A retained resume refuses a debouncer that came back; a full resume clears it. */
+  /* Resume clears a debouncer that firmware enabled again. */
   Start(); Registers[1][0x500/4]=Inherited;
-  CHECK(MgEnable(&Core,0,1,1)==MgOk && MgSuspend(&Core)==MgOk && Core.Pin[0].ContextDebounce==0);
+  CHECK(MgEnable(&Core,0,1,1)==MgOk && MgSuspend(&Core,0)==MgOk);
   Registers[1][0x500/4]=Inherited;
-  CHECK(MgResumeRetained(&Core)==MgNotReady && Core.Suspended);
   CHECK(MgResume(&Core)==MgOk && Registers[1][0x500/4]==0x5100U && !(Registers[1][0x80/4]&1U));
   CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==Inherited);
   /* Preserving a disconnect keeps the hardware as it is. */
   Start(); Registers[1][0x500/4]=Inherited;
   CHECK(MgEnable(&Core,0,1,1)==MgOk && MgDisconnect(&Core,0,1)==MgOk && !Core.Pin[0].DebounceSaved);
   CHECK(Registers[1][0x500/4]==0x5100U && MgStop(&Core)==MgOk && Registers[1][0x500/4]==0x5100U);
-  /* A failed enable leaves this line masked and unrelated interrupts live. */
-  Start(); Registers[1][0x500/4]=Inherited;
-  CHECK(MgEnable(&Core,9,1,1)==MgOk); DropDebounceClear=1;
-  CHECK(MgEnable(&Core,0,1,1)==MgIoError && Core.Active && (Registers[1][0x80/4]&1U) &&
-        !(Registers[1][0x80/4]&(1U<<9)) && !Core.Pin[0].Saved);
-  CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==Inherited);
-  /* An input shared with a failed interrupt enable remains connected. */
-  Start(); Registers[1][0x500/4]=Inherited;
-  CHECK(MgConnect(&Core,0,1)==MgOk && MgEnable(&Core,9,1,1)==MgOk); DropDebounceClear=1;
-  CHECK(MgEnable(&Core,0,1,1)==MgIoError && Core.Active && Core.Pin[0].Saved &&
-        Core.Pin[0].Kind==1 && !Core.Pin[0].IoAlias && !(Core.Owned[0]&1U) &&
-        (Registers[1][0x80/4]&1U) && !(Registers[1][0x80/4]&(1U<<9)));
-  CHECK(MgRead(&Core,0,0,&Bits)==MgOk && MgDisconnectInputOutput(&Core,0,0)==MgOk);
-  CHECK(MgStop(&Core)==MgOk && Registers[1][0x500/4]==Inherited);
   /* Any failing step leaves the line masked, and stop restores everything. */
   Start(); Registers[1][0x500/4]=Inherited; Operations=0;
   CHECK(MgEnable(&Core,0,1,1)==MgOk); Count=Operations; CHECK(MgStop(&Core)==MgOk);
@@ -1346,16 +985,14 @@ static void FunctionMux(void) {
   CHECK(MgConnectFunction(&Core,146,1,MgPullDefault,-1)==MgOk && MgConnectFunction(&Core,147,1,MgPullDefault,-1)==MgOk);
   CHECK(MgStop(&Core)==MgOk && !memcmp(Registers,PadOriginal,sizeof(Registers)));
   for (P=0;P<MG_PINS;P++) CHECK(!Core.Pin[P].Saved && !Core.Pin[P].Kind);
-  /* Suspend keeps function pins in the context; resume restores mux and drive
-   * after register loss, and a retained resume accepts them unchanged. */
+  /* Suspend keeps function pins in the context; resume restores mux and drive. */
   Start(); SetRawField(&Pad->Drive,3); memcpy(PadOriginal,Registers,sizeof(Registers));
   CHECK(MgConnectFunction(&Core,128,1,MgPullNone,1)==MgOk);
   CHECK(MgConnectFunction(&Core,138,1,MgPullUp,-1)==MgOk && MgConnectFunction(&Core,139,1,MgPullUp,-1)==MgOk);
-  CHECK(MgSuspend(&Core)==MgOk && Core.Suspended);
-  CHECK(Core.Pin[128].ContextValid && Core.Pin[128].ContextMode==1 && Core.Pin[128].ContextDrive==1);
-  CHECK(Core.Pin[139].ContextValid && Core.Pin[139].ContextMode==1);
-  CHECK(MgResumeRetained(&Core)==MgOk && Core.Active && ModeOf(128)==1);
-  CHECK(MgSuspend(&Core)==MgOk);
+  CHECK(MgSuspend(&Core,0)==MgOk && Core.Suspended);
+  CHECK(Core.Pin[128].ContextMode==1 && Core.Pin[128].ContextDrive==1 && Core.Pin[139].ContextMode==1);
+  CHECK(MgResume(&Core)==MgOk && Core.Active && ModeOf(128)==1);
+  CHECK(MgSuspend(&Core,0)==MgOk);
   memset(Registers,0,sizeof(Registers));
   CHECK(MgResume(&Core)==MgOk && Core.Active && !Core.Suspended);
   CHECK(ModeOf(128)==1 && RawField(&Pad->Drive)==1 && Field(&Pad->Input)==1);
@@ -1365,6 +1002,6 @@ static void FunctionMux(void) {
   CHECK(MgStop(&Core)==MgOk);
 }
 int main(void) {
-  Pins(); Interrupts(); PmicInterrupts(); PmicGate(); PmicTriggerIsolation(); PmicAckFailure(); InterruptFaultIsolation(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); RetainedWake(); RetainedMaskRecovery(); InputInterruptSharing(); GpsLna(); FailureDoesNotMaskOthers(); Debounce(); Snapshot(); FunctionMux();
+  Pins(); Interrupts(); PmicInterrupts(); PmicGate(); SingleWrites(); PmicFailures(); Failures(); Pads(); SharedFields(); Power(); ResumeFailures(); WakeSuspend(); InputInterruptSharing(); GpsLna(); FailureDoesNotMaskOthers(); Debounce(); Snapshot(); FunctionMux();
   printf("GPIO/EINT hardware: %u checks passed (188 physical GPIOs, 126 pad interrupt routes, logical PMIC EINT137 route, inherited EINT restoration, suspend/resume, pad isolation, aliases, ownership failures, EINT debounce ownership, read-only diagnostic snapshot, function-config pin muxing)\n",Checks); return 0;
 }

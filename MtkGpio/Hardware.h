@@ -28,13 +28,14 @@ typedef struct {
   MG_STATUS (*Write)(void *,unsigned,unsigned,uint32_t);
 } MG_IO;
 typedef struct {
-  uint8_t Mode,Direction,Output,Kind,Saved,IrqSaved,Sensitivity,Polarity,Pad,IoAlias,Pull,Faulted;
+  uint8_t Mode,Direction,Output,Kind,Saved,IrqSaved,Sensitivity,Polarity,Pad,IoAlias,Pull;
   uint8_t SavedDrive; /* function pins: inherited raw drive + 1, 0 = drive untouched */
-  uint8_t SharedIndex,SharedTarget,ContextValid,ContextMode,ContextDirection;
-  uint8_t ContextOutput,ContextPad,ContextSchmitt,ContextDrive,ContextRsel,ContextEh;
-  uint8_t ContextSensitivity,ContextPolarity,ContextUnmasked;
+  uint8_t SharedIndex,SharedTarget;
+  /* Registers in force at suspend. */
+  uint8_t ContextMode,ContextDirection,ContextOutput,ContextPad,ContextSchmitt,ContextDrive;
+  uint8_t ContextRsel,ContextEh,ContextSensitivity,ContextPolarity;
   /* Inherited EINT debounce byte of an owned line below MG_DEBOUNCE_EINTS. */
-  uint8_t Debounce,DebounceSaved,ContextDebounce;
+  uint8_t Debounce,DebounceSaved;
 } MG_PIN;
 typedef struct {
   MG_FIELD Field;
@@ -43,36 +44,28 @@ typedef struct {
 /* Logical pin 188 is an EINT-only route for the PMIC parent. It has no GPIO
  * pad, direction, output latch, or entry in Pin[]. */
 typedef struct {
-  uint8_t Saved,Sensitivity,Polarity,Masked;
-  uint8_t ContextValid,ContextSensitivity,ContextPolarity,ContextUnmasked;
-  uint8_t FrameworkMasked,Quarantined,TriggerFault;
+  uint8_t Saved,Sensitivity,Polarity,FrameworkMasked,Quarantined;
 } MG_VIRTUAL_IRQ;
 typedef struct {
   MG_IO Io;
-  uint32_t Signature,Owned[MG_BANKS],FaultedIrq[MG_BANKS];
+  uint32_t Signature,Owned[MG_BANKS];
   MG_PIN Pin[MG_PINS];
   MG_SHARED_FIELD Shared[MG_PINS];
   MG_VIRTUAL_IRQ PmicInterrupt;
-  uint32_t ConnPinBaseline[MG_CONN_PIN_FIELDS];
-  uint32_t SleepMask[MG_EINT_BANKS];
-  uint8_t SleepMaskState;
+  uint32_t ConnPinBaseline[MG_CONN_PIN_FIELDS],ConnPinContext[MG_CONN_PIN_FIELDS];
+  uint32_t RuntimeUnmasked[MG_EINT_BANKS]; /* owned lines that were unmasked at suspend */
   unsigned SharedCount;
   int Active,Suspended,ConnPinsOwned;
 } MG_CORE;
 MG_STATUS MgInitialize(MG_CORE *,const MG_IO *);
 MG_STATUS MgStart(MG_CORE *);
 MG_STATUS MgStop(MG_CORE *);
-MG_STATUS MgSuspend(MG_CORE *);
-/* Caller guarantees powered MMIO for both transitions. Explicit wake pins
- * must be owned physical IRQs and are armed even if runtime masked.
- * NULL masks all owned IRQs. Unowned EINT lines are untouched. */
-MG_STATUS MgSuspendWake(MG_CORE *,const uint32_t [MG_BANKS]);
-/* Select wake from permitted physical IRQs that are owned and unmasked in
- * the runtime snapshot. Other permitted pins stay masked or unowned. */
-MG_STATUS MgSuspendRetainingWake(MG_CORE *,const uint32_t [MG_BANKS]);
+/* Caller guarantees powered MMIO for both transitions. Suspend keeps the
+ * owned lines of the wake set that are unmasked at run time armed and masks the
+ * other owned lines. Resume restores pads, triggers and masks, whether the
+ * registers were retained or reset by a firmware boot (S4, fast startup). */
+MG_STATUS MgSuspend(MG_CORE *,const uint32_t [MG_BANKS]);
 MG_STATUS MgResume(MG_CORE *);
-/* Restore runtime EINT masks after retained domain, mask, and pad checks. */
-MG_STATUS MgResumeRetained(MG_CORE *);
 /* MT6789 board LNA pins 25/26 only. The caller owns GPS/RF power and serializes
  * this core. Acquire is read-only; release with MgDisconnect(...,0). Stop also
  * restores the inherited pin state. Quiesce/release before GPIO suspend. */
