@@ -85,6 +85,9 @@ static void MdmRecordDiag(PDEVICE_OBJECT Pdo, const MDM_DIAG *Diag)
     WriteRegDword(Key, L"MtkMdmFirstPowerReleaseFailureStatus", Diag->FirstPowerReleaseFailureStatus);
     WriteRegDword(Key, L"MtkMdmBootResult", Diag->BootResult);
     WriteRegDword(Key, L"MtkMdmRuntimeStatus", Diag->RuntimeStatus);
+    WriteRegDword(Key, L"MtkMdmBootRailsStatus", Diag->BootRailsStatus);
+    WriteRegDword(Key, L"MtkMdmHs1Bytes", Diag->Hs1Bytes);
+    WriteRegDword(Key, L"MtkMdmExceptionChannels", Diag->ExceptionChannels);
     WriteRegDword(Key, L"MtkMdmBootState", Diag->BootState);
     WriteRegDword(Key, L"MtkMdmBootDetail", Diag->BootDetail);
     WriteRegDword(Key, L"MtkMdmPowerStep", Diag->PowerStep);

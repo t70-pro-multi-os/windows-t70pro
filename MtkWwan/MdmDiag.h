@@ -41,8 +41,12 @@ typedef enum {
     MdmDiagSubPowerOn = 15,
     MdmDiagSubPowerLetGo = 16,
     MdmDiagSubPowerRelease = 17,
+    MdmDiagSubHifSmemPlan = 18,
+    MdmDiagSubHifCcifInit = 19,
+    MdmDiagSubPowerStartPlatform = 20,
     MdmDiagSubServiceDataFailed = 21,
-    MdmDiagSubServiceControlFault = 22
+    MdmDiagSubServiceControlFault = 22,
+    MdmDiagSubPowerBootRails = 23
 } MDM_DIAG_SUBSTEP;
 
 typedef enum {
@@ -81,6 +85,9 @@ typedef struct {
     uint32_t SmemRegion;
     uint64_t SmemBase;
     uint32_t SmemBytes;
+    uint32_t BootRailsStatus;
+    uint32_t Hs1Bytes;
+    uint32_t ExceptionChannels;
 } MDM_DIAG;
 
 static inline uint32_t MdmDiagStageFromBootState(uint32_t BootState)

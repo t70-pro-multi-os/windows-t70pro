@@ -6,6 +6,7 @@
 #include <Library/MtkMdPrm.h>
 #include <bcrypt.h>
 #include "AtEngine.h"
+#include "../MtkSpm/PmicInterface.h"
 
 #define MDM_TAG 'mDkM'
 #define MDM_AT_QUEUE 5U
@@ -340,6 +341,17 @@ static void SyncPowerTrace(MDM_CONTROL *C, MTK_MD_POWER_STATUS PowerStatus, BOOL
     }
 }
 
+static void RecordSmemRingFailure(MDM_CONTROL *C, MDM_DIAG_SMEM_REASON Reason, uint32_t Id)
+{
+    const MTK_MD_SMEM_REGION *R = MtkMdSmemFind(&C->Layout, Id);
+    C->Diag.SmemReason = Reason;
+    C->Diag.SmemRegion = Id;
+    if (R) {
+        C->Diag.SmemBase = R->ApAccess ? R->ApAccess : R->ApPhys;
+        C->Diag.SmemBytes = R->Size;
+    }
+}
+
 static int StartHif(void *Context)
 {
     MDM_CONTROL *C = Context;
@@ -348,21 +360,8 @@ static int StartHif(void *Context)
     C->Diag.AcquireStatus = (uint32_t)Acq;
     if (!NT_SUCCESS(Acq))
         return -1;
-    MTK_MD_POWER_STATUS Status = MtkMdPowerOk;
-    if (C->Cold) {
-        C->Diag.Substep = MdmDiagSubHifStartPlatform;
-        C->NeedsPowerOff = TRUE;
-        Status = MtkMdPowerStartPlatform(&C->Ops, &C->Trace);
-        SyncPowerTrace(C, Status, FALSE);
-        if (Status == MtkMdPowerOk) {
-            C->NeedsPowerOff = FALSE;
-            C->Cold = FALSE;
-        }
-    }
-    if (Status == MtkMdPowerOk) {
-        C->Diag.Substep = MdmDiagSubHifCcifClocks;
-        Status = MtkMdPowerCcifClocksOn(&C->Ops, &C->Trace);
-    }
+    C->Diag.Substep = MdmDiagSubHifCcifClocks;
+    MTK_MD_POWER_STATUS Status = MtkMdPowerCcifClocksOn(&C->Ops, &C->Trace);
     if (Status == MtkMdPowerOk) {
         C->Diag.Substep = MdmDiagSubHifCcifReset;
         Status = MtkMdPowerCcifReset(&C->Ops, &C->Trace);
@@ -392,34 +391,10 @@ static int StartHif(void *Context)
     const MTK_MD_SMEM_REGION *Debug = MtkMdSmemFind(&C->Layout, MTK_SMEM_USER_RAW_MDSS_DBG);
     if (!Debug || MtkCcifHifResetSram(&C->Ap, &C->Md, Debug->MdView, Debug->Size) != MtkCcifHifOk)
         return -1;
-    C->CcifReady = TRUE;
-    C->Diag.Substep = MdmDiagSubHifStartData;
-    int DataRes = C->StartData(C->Context);
-    if (DataRes == 0)
-        C->Diag.Substep = MdmDiagSubNone;
-    return DataRes;
-}
-
-static void RecordSmemRingFailure(MDM_CONTROL *C, MDM_DIAG_SMEM_REASON Reason, uint32_t Id)
-{
-    const MTK_MD_SMEM_REGION *R = MtkMdSmemFind(&C->Layout, Id);
-    C->Diag.SmemReason = Reason;
-    C->Diag.SmemRegion = Id;
-    if (R) {
-        C->Diag.SmemBase = R->ApAccess ? R->ApAccess : R->ApPhys;
-        C->Diag.SmemBytes = R->Size;
-    }
-}
-
-static int StartPower(void *Context, int FirstBoot)
-{
-    MDM_CONTROL *C = Context;
+    /* ccif_start initializes both queue sets before ccci_hif_state_notification
+     * starts DPMAIF. md_cd_start runs the platform cold-start after HIF. */
     uint32_t NormalBytes = 0, ExceptionBytes = 0;
-    /* No SMEM clear: the stock 6.12 md_cd_start does none, and nothing in
-     * the stock modules calls ccci_md_clear_smem. LK marks RAW_DFD
-     * SMEM_ATTR_NO_MAP, so a clear would also write through no mapping. */
-    (void)FirstBoot;
-    C->Diag.Substep = MdmDiagSubPowerSmemPlan;
+    C->Diag.Substep = MdmDiagSubHifSmemPlan;
     void *Normal = Region(C, MTK_SMEM_USER_CCISM_MCU, &NormalBytes);
     void *Exception = Region(C, MTK_SMEM_USER_CCISM_MCU_EXP, &ExceptionBytes);
     C->Diag.SmemIndex = UINT32_MAX;
@@ -429,27 +404,80 @@ static int StartPower(void *Context, int FirstBoot)
                               !Normal ? MTK_SMEM_USER_CCISM_MCU : MTK_SMEM_USER_CCISM_MCU_EXP);
         return -1;
     }
-    C->Diag.Substep = MdmDiagSubPowerCcifInit;
+    C->Diag.Substep = MdmDiagSubHifCcifInit;
     if (MtkCcifHifInitialize(&C->Hif, Normal, NormalBytes, Exception, ExceptionBytes) != MtkCcifHifOk)
         return -1;
 
-    C->Diag.Substep = MdmDiagSubPowerDbm;
-    uint64_t DbmPa = 0;
-    uint8_t Dbm[MTK_MD_RT_DBM_BYTES];
-    if (MtkMdRuntimeBuildDbm(&C->Layout, Dbm, sizeof(Dbm), &DbmPa) == MtkMdRtOk) {
-        void *DbmVa = SharedAddress(C, DbmPa, sizeof(Dbm));
-        if (!DbmVa)
-            return -1;
-        RtlCopyMemory(DbmVa, Dbm, sizeof(Dbm));
+    C->CcifReady = TRUE;
+    C->Diag.Substep = MdmDiagSubHifStartData;
+    int DataRes = C->StartData(C->Context);
+    if (DataRes == 0)
+        C->Diag.Substep = MdmDiagSubNone;
+    return DataRes;
+}
+
+
+static NTSTATUS ConfigureModemBootRails(MDM_CONTROL *C)
+{
+    MTK_PMIC_INTERFACE Pmic = {0};
+    NTSTATUS Status = WdfIoTargetQueryForInterface(C->PowerTarget, &GUID_MTK_PMIC_INTERFACE_V1,
+        &Pmic.Header, sizeof(Pmic), MTK_PMIC_INTERFACE_VERSION, NULL);
+    if (Status != STATUS_SUCCESS)
+        return Status;
+    if (!Pmic.Header.InterfaceDereference)
+        return STATUS_INVALID_DEVICE_STATE;
+    MALI_RESULT Result = MaliInvalid;
+    if (Pmic.Header.Size == sizeof(Pmic) && Pmic.Header.Version == MTK_PMIC_INTERFACE_VERSION &&
+        Pmic.Header.Context && Pmic.Execute) {
+        MTK_PMIC_REQUEST Request = {.Operation = MtkPmicSetModemBootRails};
+        Result = Pmic.Execute(Pmic.Header.Context, &Request);
     }
+    Pmic.Header.InterfaceDereference(Pmic.Header.Context);
+    switch (Result) {
+    case MaliOk: return STATUS_SUCCESS;
+    case MaliBusy: return STATUS_DEVICE_BUSY;
+    case MaliOffline: return STATUS_DEVICE_NOT_READY;
+    case MaliUnsupported:
+    case MaliInvalid: return STATUS_NOT_SUPPORTED;
+    default: return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+}
+
+static int StartPower(void *Context, int FirstBoot)
+{
+    MDM_CONTROL *C = Context;
+    /* No SMEM clear: the stock 6.12 md_cd_start does none, and nothing in
+     * the stock modules calls ccci_md_clear_smem. LK marks RAW_DFD
+     * SMEM_ATTR_NO_MAP, so a clear would also write through no mapping. */
+
     C->Diag.Substep = MdmDiagSubPowerAcquire;
     NTSTATUS Acq = Acquire(C);
     C->Diag.AcquireStatus = (uint32_t)Acq;
     if (!NT_SUCCESS(Acq))
         return -1;
-    C->NeedsPowerOff = TRUE;
-    C->Diag.Substep = MdmDiagSubPowerOn;
-    MTK_MD_POWER_STATUS Status = MtkMdPowerOn(&C->Ops, &C->Trace);
+    MTK_MD_POWER_STATUS Status = MtkMdPowerOk;
+    if (FirstBoot && C->Cold) {
+        C->Diag.Substep = MdmDiagSubPowerStartPlatform;
+        C->NeedsPowerOff = TRUE;
+        Status = MtkMdPowerStartPlatform(&C->Ops, &C->Trace);
+        if (Status == MtkMdPowerOk) {
+            C->NeedsPowerOff = FALSE;
+            C->Cold = FALSE;
+        }
+    }
+    if (Status == MtkMdPowerOk) {
+        C->Diag.Substep = MdmDiagSubPowerBootRails;
+        NTSTATUS Rails = ConfigureModemBootRails(C);
+        C->Diag.BootRailsStatus = (uint32_t)Rails;
+        if (Rails != STATUS_SUCCESS) {
+            SyncPowerTrace(C, Status, TRUE);
+            (void)Release(C);
+            return (int)Rails;
+        }
+        C->NeedsPowerOff = TRUE;
+        C->Diag.Substep = MdmDiagSubPowerOn;
+        Status = MtkMdPowerOn(&C->Ops, &C->Trace);
+    }
     if (Status == MtkMdPowerOk) {
         RtlZeroMemory(C->CcifLines, sizeof(C->CcifLines));
         KeMemoryBarrier();
@@ -534,6 +562,7 @@ static int NextEvent(void *Context, MTK_MD_EVENT *Event)
     /* md_fsm_exp_info starts the exception flow on D2H_EXCEPTION_INIT
      * and logs AP_MD_SEQ_ERROR without treating it as an exception. */
     if (Pending & (1U << MTK_CCIF_CH_D2H_EXCEPTION_INIT)) {
+        C->Diag.ExceptionChannels = Pending;
         Event->Id = MtkMdEventException;
         return 1;
     }
@@ -629,6 +658,20 @@ static int SendRuntime(void *Context, const uint8_t *Message, uint32_t Bytes, in
     }
     if (MtkMdRuntimeBuildHs2(&C->Layout, Result.MultiMdMpu, Payload, sizeof(Payload), &Hs2) != MtkMdRtOk)
         return -1;
+    /* md_cd_send_runtime_data_v2 calls md_cd_smem_sub_region_init_old
+     * during the HS1 reply, before notifying the running modem. */
+    uint64_t DbmPa = 0;
+    uint8_t Dbm[MTK_MD_RT_DBM_BYTES];
+    if (MtkMdRuntimeBuildDbm(&C->Layout, Dbm, sizeof(Dbm), &DbmPa) == MtkMdRtOk) {
+        void *DbmVa = SharedAddress(C, DbmPa, sizeof(Dbm));
+        if (DbmVa) {
+            RtlCopyMemory(DbmVa, Dbm, sizeof(Dbm));
+            KeMemoryBarrier();
+        } else {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                       "MtkMdm: DBM region unavailable during HS1 reply\n");
+        }
+    }
     /* Only the pre-write Busy result is safe to retry. Never respin a
        partial SRAM write or a failed doorbell. */
     for (unsigned Attempt = 0; Attempt < 20; ++Attempt) {
@@ -698,6 +741,7 @@ NTSTATUS MdmControlStart(MDM_CONTROL *C)
                       Result == MtkMdBootStopped ? STATUS_CANCELLED : STATUS_DEVICE_HARDWARE_ERROR;
     C->Diag.BootResult = (uint32_t)Result;
     C->Diag.RuntimeStatus = (uint32_t)C->Boot.RuntimeStatus;
+    C->Diag.Hs1Bytes = C->Boot.Hs1Bytes;
     C->Diag.BootState = (uint32_t)C->Boot.State;
     C->Diag.Status = (uint32_t)Status;
     if (Result == MtkMdBootOk)

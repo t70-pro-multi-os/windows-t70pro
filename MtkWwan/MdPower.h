@@ -174,10 +174,9 @@ typedef struct {
  * BROM check still powers off and returns MtkMdPowerBromFailed. */
 MTK_MD_POWER_STATUS MtkMdPowerStartPlatform(const MTK_MD_POWER_OPS *Ops,
                                             MTK_MD_POWER_TRACE *Trace);
-/* md_cd_power_on for gen 6295: srclken_o1 on, flight mode off, MD MTCMOS on
- * (scpsys_md_power_on). PMIC rails are not touched: the
- * stock md_reg_table names (md_vmodem, ...) do not match the DT supplies
- * (md-vmodem-supply, ...), so stock bypasses them too. */
+/* md_cd_power_on for gen 6295: after the PMIC owner applies the stock
+ * md-vmodem and md-vsram voltages, enable srclken_o1, leave flight mode
+ * and run the MD MTCMOS sequence (scpsys_md_power_on). */
 MTK_MD_POWER_STATUS MtkMdPowerOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
 /* md_cd_power_off for gen 6295: MD MTCMOS off, flight mode on. Both skip
  * topclkgen, as stock does with power-flow-config TOP_CLK_GEN_ON. */

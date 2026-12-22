@@ -321,6 +321,18 @@ class SetTests(unittest.TestCase):
         self.add_driver("MtkSpm")
         self.assertEqual(index(self.root)[1], 5)
 
+    def test_modem_boot_rails_requires_matching_spm(self):
+        self.add_driver("MtkMdm")
+        self.add_driver("MtkSpm")
+        mdm = self.root / "Drivers/MtkMdm/MtkMdm.inf"
+        spm = self.root / "Drivers/MtkSpm/MtkSpm.inf"
+        mdm.write_text(mdm.read_text() + "DriverVer=12/22/2026,0.1.5.24\n")
+        spm.write_text(spm.read_text() + "DriverVer=12/21/2026,0.1.2.14\n")
+        with self.assertRaisesRegex(ValueError, "Modem boot rail setup requires MtkSpm"):
+            index(self.root)
+        spm.write_text(spm.read_text().replace("0.1.2.14", "0.1.2.15"))
+        self.assertEqual(index(self.root)[1], 5)
+
     def test_gnss_engine_and_unicode_audio_inf(self):
         self.add_driver('MtkGnss')
         self.add_driver('MtkAudio')

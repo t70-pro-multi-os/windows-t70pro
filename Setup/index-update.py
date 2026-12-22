@@ -101,7 +101,7 @@ def build_index(root):
             ids = {x.upper() for x in re.findall(r"(?i)ACPI\\([A-Z0-9]+)", content)}
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", content)
             camera_bindings[name] = (ids, tuple(map(int, version[1].split("."))) if version else ())
-        if name in PMIC_CLIENT_VERSIONS or name == "mtkspm.inf":
+        if name in PMIC_CLIENT_VERSIONS or name in {"mtkspm.inf", "mtkmdm.inf"}:
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", text)
             pmic_versions[name] = tuple(map(int, version[1].split("."))) if version else ()
         graphics = inf.name.casefold() == "maliwddm.inf"
@@ -164,6 +164,9 @@ def build_index(root):
             )
     if "mtkmdm.inf" in seen and "mtkspm.inf" not in seen:
         raise ValueError("Modem package requires MtkSpm")
+    if pmic_versions.get("mtkmdm.inf", ()) >= (0, 1, 5, 24):
+        if pmic_versions.get("mtkspm.inf", ()) < (0, 1, 2, 15):
+            raise ValueError("Modem boot rail setup requires MtkSpm 0.1.2.15 or later")
     if any({"HANA67AF", "HANA67B1"} & ids for ids, _ in camera_bindings.values()):
         for name, (required_ids, minimum) in AUX_CAMERA_BINDINGS.items():
             ids, version = camera_bindings.get(name, (set(), ()))
