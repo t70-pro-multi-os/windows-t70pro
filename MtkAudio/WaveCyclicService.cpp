@@ -57,5 +57,8 @@ NTSTATUS MtkWaveCyclicServiceClose(MTK_WAVECYCLIC_SERVICE *O,NTSTATUS (*Confirm)
  if(!O->Port||!O->Group||!Confirm)return STATUS_DEVICE_NOT_READY;
  NTSTATUS S=Confirm(C);if(S!=STATUS_SUCCESS)return NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;
  auto P=O->Port;auto G=O->Group;O->Port=nullptr;O->Group=nullptr;
+ // portcls.sys 10.0.26100.9444 ~CServiceGroup only calls KeRemoveQueueDpc: a DPC
+ // another CPU has already dequeued would still take the spin lock of the freed group.
+ KeFlushQueuedDpcs();
  G->Release();P->Release();return STATUS_SUCCESS;
 }

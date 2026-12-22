@@ -10,15 +10,20 @@ unsigned char KeGetCurrentIrql(){return (unsigned char)Irql;}
 LONG InterlockedCompareExchange(volatile LONG *P,LONG N,LONG V){__atomic_compare_exchange_n(P,&V,N,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return V;}
 LONG InterlockedDecrement(volatile LONG *P){return __atomic_sub_fetch(P,1,__ATOMIC_SEQ_CST);}
 LONG InterlockedIncrement(volatile LONG *P){return __atomic_add_fetch(P,1,__ATOMIC_SEQ_CST);}
-struct Group:IServiceGroup {unsigned Refs=0;ULONG AddRef()override{return ++Refs;}ULONG Release()override{assert(Refs);return --Refs;}};static Group G;
+// portcls.sys: Notify only queues the group's DPC, which locks the group. The
+// destructor removes a queued DPC without waiting for one another CPU already
+// runs, so every Notify leaves such a DPC until KeFlushQueuedDpcs returns.
+static std::atomic<bool> DpcRunning{false};static bool Detached;
+void KeFlushQueuedDpcs(){assert(!Irql&&Detached);Detached=false;DpcRunning=false;}
+struct Group:IServiceGroup {unsigned Refs=0;ULONG AddRef()override{return ++Refs;}ULONG Release()override{assert(Refs&&(Refs>1||!DpcRunning));return --Refs;}};static Group G;
 NTSTATUS PcNewServiceGroup(PSERVICEGROUP *Out,PUNKNOWN O){assert(!O);if(CreateStatus)return CreateStatus;if(!NullGroup){G.Refs=1;*Out=&G;}return 0;}
-static NTSTATUS Proof(void *){++Proofs;return ProofStatus;}
+static NTSTATUS Proof(void *){++Proofs;Detached=!ProofStatus;return ProofStatus;}
 struct Port:IPortWaveCyclic {
  unsigned Refs=1;std::atomic<unsigned> Calls{0};std::atomic<bool> Hold{false},Entered{false};
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{assert(Refs>1);return --Refs;}
  NTSTATUS Init(void *,void *,PUNKNOWN,PUNKNOWN,PRESOURCELIST)override{assert(false);return -1;}
  NTSTATUS NewMasterDmaChannel(IDmaChannel **,PUNKNOWN,PRESOURCELIST,ULONG,BOOLEAN,BOOLEAN,DMA_WIDTH,DMA_SPEED)override{assert(false);return -1;}
- void Notify(IServiceGroup *Group)override{assert(Group==&G&&Refs==2&&G.Refs==1);++Calls;Entered=true;while(Hold)std::this_thread::yield();}
+ void Notify(IServiceGroup *Group)override{assert(Group==&G&&Refs==2&&G.Refs==1);++Calls;DpcRunning=true;Entered=true;while(Hold)std::this_thread::yield();}
 };
 int main(){
  for(unsigned T=0;T<3;T++){

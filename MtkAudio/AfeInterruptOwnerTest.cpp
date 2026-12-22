@@ -5,7 +5,7 @@
 #include <atomic>
 #include <thread>
 #include <cstdio>
-static unsigned Irql;
+static unsigned Irql;static bool Connected;
 static NTSTATUS CreateStatus;static bool NullGroup;
 unsigned char KeGetCurrentIrql(){return (unsigned char)Irql;}
 LONG InterlockedCompareExchange(volatile LONG *P,LONG N,LONG V){__atomic_compare_exchange_n(P,&V,N,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return V;}
@@ -13,6 +13,8 @@ LONG InterlockedExchange(volatile LONG *P,LONG V){return __atomic_exchange_n(P,V
 LONG InterlockedDecrement(volatile LONG *P){return __atomic_sub_fetch(P,1,__ATOMIC_SEQ_CST);}
 LONG InterlockedIncrement(volatile LONG *P){return __atomic_add_fetch(P,1,__ATOMIC_SEQ_CST);}
 struct Group:IServiceGroup {unsigned Refs=0;ULONG AddRef()override{return ++Refs;}ULONG Release()override{assert(Refs);return --Refs;}};static Group G;
+// The ISR queues the group's DPC: flush only after the interrupt is disconnected.
+void KeFlushQueuedDpcs(){assert(!Irql&&!Connected);}
 NTSTATUS PcNewServiceGroup(PSERVICEGROUP *Out,PUNKNOWN O){assert(!O);if(CreateStatus)return CreateStatus;if(!NullGroup){G.Refs=1;*Out=&G;}return 0;}
 struct Port:IPortWaveCyclic {
  unsigned Refs=1;std::atomic<unsigned> Calls{0};std::atomic<bool> Hold{false},Entered{false};
@@ -31,9 +33,10 @@ NTSTATUS IoConnectInterruptEx(IO_CONNECT_INTERRUPT_PARAMETERS *P){
  assert(F.ServiceRoutine==MtkAfeDl1Interrupt);
  if(Fire)assert(!F.ServiceRoutine(Object,F.ServiceContext));
  if(ConnectStatus)return ConnectStatus;
+ Connected=true;
  *F.InterruptObject=Malformed==1?nullptr:Object;if(Malformed==2)P->Version=99;return 0;
 }
-void IoDisconnectInterruptEx(IO_DISCONNECT_INTERRUPT_PARAMETERS *P){++Disconnects;assert(P->Version==CONNECT_FULLY_SPECIFIED_GROUP&&P->ConnectionContext.InterruptObject==Object);}
+void IoDisconnectInterruptEx(IO_DISCONNECT_INTERRUPT_PARAMETERS *P){++Disconnects;Connected=false;assert(P->Version==CONNECT_FULLY_SPECIFIED_GROUP&&P->ConnectionContext.InterruptObject==Object);}
 BOOLEAN KeSynchronizeExecution(PKINTERRUPT I,BOOLEAN (*F)(void *),void *C){assert(I==Object);Irql=7;auto R=F(C);Irql=0;return R;}
 static ULONG On=1,Pending=1;
 static NTSTATUS SourceRead(void *,ULONG A,ULONG *V){assert(Irql==7);*V=A==0x3a0?On:A==0x3b4?1:Pending;return 0;}
@@ -77,7 +80,7 @@ int main(){
   assert(MtkAfeInterruptConnect(&Q,&Parent,&P,R,H,Ready,nullptr)==STATUS_DEVICE_DATA_ERROR&&Q.ConnectionUnknown);
   auto D=Disconnects;assert(MtkAfeInterruptClose(&Q,Mask,Drain,nullptr)==STATUS_DEVICE_NOT_READY&&Disconnects==D&&Q.Parent);
   // Fixture-only disposal: production intentionally has no guessed recovery.
-  P.Refs=1;Parent.Refs=1;G.Refs=0;
+  P.Refs=1;Parent.Refs=1;G.Refs=0;Connected=false;
  }
  Malformed=0;Fire=false;MTK_AFE_INTERRUPT_OWNER Real={};
  MTK_AFE_IRQ_SOURCE Source={&Real,Schedule,nullptr,0,0};
