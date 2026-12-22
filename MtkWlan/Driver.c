@@ -290,6 +290,8 @@ static VOID WlanWriteDiag(WLAN_DEVICE *Wlan)
 {
     MTK_WLAN_DIAG Diag;
     MTK_WLAN_FWDL_DIAG FwdlDiag;
+    BOOLEAN ConnectRecordValid;
+    ULONG ConnectRecordStage, ConnectRecordStatus, ConnectRecordCandidates;
     UCHAR Bytes[sizeof(MTK_WLAN_DIAG)];
     UCHAR FwdlBytes[sizeof(MTK_WLAN_FWDL_DIAG)];
     HANDLE Key;
@@ -299,6 +301,10 @@ static VOID WlanWriteDiag(WLAN_DEVICE *Wlan)
     WlanLockCore(Wlan);
     Diag = Wlan->Front.Diag;
     FwdlDiag = Wlan->FwdlDiag;
+    ConnectRecordValid = Wlan->Front.Station.ConnectRecordValid;
+    ConnectRecordStage = Wlan->Front.Station.ConnectRecordStage;
+    ConnectRecordStatus = Wlan->Front.Station.ConnectRecordStatus;
+    ConnectRecordCandidates = Wlan->Front.Station.ConnectRecordCandidates;
     WlanUnlockCore(Wlan);
     Diag.Interrupts = (uint32_t)InterlockedCompareExchange(&Wlan->Interrupts, 0, 0);
     ULONG Length = MtkWlanDiagSerialize(&Diag, KeQueryInterruptTime() / 10U, Bytes, sizeof(Bytes));
@@ -306,6 +312,15 @@ static VOID WlanWriteDiag(WLAN_DEVICE *Wlan)
         UNICODE_STRING Name;
         RtlInitUnicodeString(&Name, L"MtkWlanDiag");
         (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, Bytes, Length);
+        if (ConnectRecordValid) {
+            RtlInitUnicodeString(&Name, L"MtkWlanConnectStage");
+            (void)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &ConnectRecordStage, sizeof(ConnectRecordStage));
+            RtlInitUnicodeString(&Name, L"MtkWlanConnectTaskStatus");
+            (void)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &ConnectRecordStatus, sizeof(ConnectRecordStatus));
+            RtlInitUnicodeString(&Name, L"MtkWlanConnectCandidateCount");
+            (void)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &ConnectRecordCandidates,
+                                sizeof(ConnectRecordCandidates));
+        }
         RtlInitUnicodeString(&Name, L"MtkWlanFwdlDiag");
         if (FwdlDiag.Valid) {
             ULONG FwdlLength = MtkWlanFwdlDiagSerialize(&FwdlDiag, FwdlBytes, sizeof(FwdlBytes));

@@ -24,6 +24,7 @@
 #define STATION_MAX_BSS_FRAME 2304U
 #define STATION_MAX_SAE_BODY 1024U
 #define STATION_BSS_BATCH_BYTES 12288U
+#define STATION_BSS_CACHE_ENTRIES 16U
 #define STATION_MAX_INDICATION (STATION_HEADER_BYTES + STATION_BSS_BATCH_BYTES + 3072U)
 
 typedef struct {
@@ -75,6 +76,25 @@ typedef struct {
 } STATION_CANDIDATE;
 
 typedef struct {
+    bool Valid;
+    uint8_t Bssid[MTK_WLAN_ETH_ALEN];
+    MTK_WLAN_CHANNEL Channel;
+    int8_t RssiDbm;
+    uint16_t BeaconInterval, Capability, IeBytes;
+    uint8_t Ies[MTK_WLAN_MAX_IES];
+} STATION_BSS_CACHE;
+
+typedef enum {
+    StationConnectStageNone = 0,
+    StationConnectStageRequest = 1,
+    StationConnectStageRequestRejected = 2,
+    StationConnectStageCandidateList = 3,
+    StationConnectStageNoCandidate = 4,
+    StationConnectStageJoining = 5,
+    StationConnectStageAssociation = 6
+} STATION_CONNECT_STAGE;
+
+typedef struct {
     const STATION_OS *Os;
     MTK_WLAN_DIAG *Diag;
     MTK_WLAN_CORE *Core;            /* set while the core runs */
@@ -109,8 +129,14 @@ typedef struct {
     uint32_t BssBatchCount;
     uint32_t BssBatchBytes;
     uint8_t BssBatch[STATION_BSS_BATCH_BYTES];
+    STATION_BSS_CACHE BssCache[STATION_BSS_CACHE_ENTRIES];
+    uint32_t BssCacheNext;
 
     /* Connect/roam. */
+    bool ConnectRecordValid;
+    uint32_t ConnectRecordStage;
+    uint32_t ConnectRecordStatus;
+    uint32_t ConnectRecordCandidates;
     STATION_LINK Link;
     STATION_CANDIDATE Candidates[STATION_MAX_CANDIDATES];
     uint32_t CandidateCount, CandidateIndex;

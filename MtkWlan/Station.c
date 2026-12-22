@@ -57,6 +57,119 @@ static bool MacMatches(const void *A, const void *B)
     return !memcmp(A, B, MTK_WLAN_ETH_ALEN);
 }
 
+static bool BssidValid(const uint8_t Address[MTK_WLAN_ETH_ALEN])
+{
+    static const uint8_t Zero[MTK_WLAN_ETH_ALEN];
+    return !(Address[0] & 1U) && !MacMatches(Address, Zero);
+}
+
+static bool StationIesValid(const uint8_t *Ies, uint16_t Bytes)
+{
+    while (Bytes) {
+        if (!Ies || Bytes < 2 || Ies[1] > Bytes - 2U)
+            return false;
+        const uint16_t Item = (uint16_t)(2U + Ies[1]);
+        Ies += Item;
+        Bytes = (uint16_t)(Bytes - Item);
+    }
+    return true;
+}
+
+/* Windows may send a BSS entry without either optional frame. Keep the
+ * bounded beacon/probe information collected during earlier WiFiCx scans. */
+static bool BssSsidMatches(const uint8_t *Ies, uint16_t IeBytes, const MTK_WLAN_SSID *Ssid)
+{
+    for (uint16_t Offset = 0; Offset < IeBytes; Offset = (uint16_t)(Offset + 2U + Ies[Offset + 1])) {
+        if (Ies[Offset] == 0) {
+            const uint8_t Length = Ies[Offset + 1];
+            return Length == 0 || (Length == Ssid->Length &&
+                                   !memcmp(Ies + Offset + 2, Ssid->Bytes, Length));
+        }
+    }
+    return false;
+}
+
+static void CacheBss(STATION *Station, const MTK_WLAN_BSS_REPORT *Report)
+{
+    if (!Report->Frame || Report->FrameBytes < 36 ||
+        Report->FrameBytes > STATION_MAX_BSS_FRAME || !BssidValid(Report->Bssid) ||
+        (Report->Channel.Band != MtkWlanBand2G && Report->Channel.Band != MtkWlanBand5G) ||
+        !Report->Channel.Number || Report->IeBytes > MTK_WLAN_MAX_IES ||
+        (Report->IeBytes && !Report->Ies) || !StationIesValid(Report->Ies, Report->IeBytes))
+        return;
+    const uint16_t IeBytes = Report->IeBytes;
+    const uint8_t *Ies = Report->Ies;
+
+    STATION_BSS_CACHE *Cache = NULL;
+    for (unsigned Index = 0; Index < STATION_BSS_CACHE_ENTRIES; ++Index) {
+        STATION_BSS_CACHE *Candidate = &Station->BssCache[Index];
+        if (Candidate->Valid && Candidate->Channel.Band == Report->Channel.Band &&
+            Candidate->Channel.Number == Report->Channel.Number &&
+            MacMatches(Candidate->Bssid, Report->Bssid)) {
+            Cache = Candidate;
+            break;
+        }
+    }
+    if (!Cache) {
+        for (unsigned Index = 0; Index < STATION_BSS_CACHE_ENTRIES; ++Index) {
+            if (!Station->BssCache[Index].Valid) {
+                Cache = &Station->BssCache[Index];
+                break;
+            }
+        }
+    }
+    if (!Cache) {
+        Cache = &Station->BssCache[Station->BssCacheNext++ % STATION_BSS_CACHE_ENTRIES];
+    }
+
+    Cache->Valid = true;
+    MacCopy(Cache->Bssid, Report->Bssid);
+    Cache->Channel = Report->Channel;
+    Cache->RssiDbm = Report->RssiDbm;
+    Cache->BeaconInterval = Report->BeaconInterval;
+    Cache->Capability = Report->Capability;
+    Cache->IeBytes = IeBytes;
+    if (IeBytes)
+        memcpy(Cache->Ies, Ies, IeBytes);
+}
+
+static bool CandidateFromFrame(STATION_CANDIDATE *Candidate, const WDI_BYTE_BLOB *Frame)
+{
+    if (!Frame->pElements || Frame->ElementCount < 12 ||
+        Frame->ElementCount - 12U > sizeof(Candidate->Ies))
+        return false;
+    const uint16_t IeBytes = (uint16_t)(Frame->ElementCount - 12U);
+    const uint8_t *Ies = Frame->pElements + 12;
+    if (!StationIesValid(Ies, IeBytes))
+        return false;
+    Candidate->BeaconInterval = WdiGet16(Frame->pElements + 8);
+    Candidate->Capability = WdiGet16(Frame->pElements + 10);
+    Candidate->IeBytes = IeBytes;
+    if (IeBytes)
+        memcpy(Candidate->Ies, Ies, IeBytes);
+    return true;
+}
+
+static bool CandidateFromCache(STATION *Station, STATION_CANDIDATE *Candidate,
+                               const uint8_t Bssid[MTK_WLAN_ETH_ALEN], MTK_WLAN_CHANNEL Channel,
+                               const MTK_WLAN_SSID *Ssid)
+{
+    for (unsigned Index = 0; Index < STATION_BSS_CACHE_ENTRIES; ++Index) {
+        const STATION_BSS_CACHE *Cache = &Station->BssCache[Index];
+        if (Cache->Valid && Cache->Channel.Band == Channel.Band &&
+            Cache->Channel.Number == Channel.Number && MacMatches(Cache->Bssid, Bssid) &&
+            BssSsidMatches(Cache->Ies, Cache->IeBytes, Ssid)) {
+            Candidate->BeaconInterval = Cache->BeaconInterval;
+            Candidate->Capability = Cache->Capability;
+            Candidate->IeBytes = Cache->IeBytes;
+            if (Cache->IeBytes)
+                memcpy(Candidate->Ies, Cache->Ies, Cache->IeBytes);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* WDI takes frames without the 802.11 header. */
 static WDI_BYTE_BLOB FrameBody(const uint8_t *Frame, uint32_t Bytes)
 {
@@ -175,6 +288,7 @@ static void BssReport(void *Context, const MTK_WLAN_BSS_REPORT *Report)
     STATION *Station = Context;
     if (!Station->Scan.Active || Report->FrameBytes < 36 || Report->FrameBytes > STATION_MAX_BSS_FRAME)
         return;
+    CacheBss(Station, Report);
     WDI_BSS_ENTRY_CONTAINER Entry = {0};
     MacCopy(&Entry.BSSID, Report->Bssid);
     Entry.ChannelInfo.ChannelNumber = Report->Channel.Number;
@@ -276,7 +390,10 @@ static uint32_t StationCipher(WDI_CIPHER_ALGORITHM Selection)
 static bool SelectAuthentication(STATION *Station, const WDI_CONNECT_PARAMETERS_CONTAINER *Input)
 {
     const WDI_CONNECTION_SETTINGS *Settings = &Input->ConnectionSettings;
-    if (Settings->HostFIPSModeEnabled || Settings->IsFIPSConnection)
+    if (Settings->HostFIPSModeEnabled || Settings->IsFIPSConnection ||
+        (Input->AuthenticationAlgorithms.ElementCount && !Input->AuthenticationAlgorithms.pElements) ||
+        (Input->UnicastCipherAlgorithms.ElementCount && !Input->UnicastCipherAlgorithms.pElements) ||
+        (Input->MulticastCipherAlgorithms.ElementCount && !Input->MulticastCipherAlgorithms.pElements))
         return false;
     WDI_AUTH_ALGORITHM Auth = WDI_AUTH_ALGO_UNKNOWN;
     for (uint32_t Index = 0; Index < Input->AuthenticationAlgorithms.ElementCount; ++Index) {
@@ -328,43 +445,148 @@ static bool MacInList(const WDI_ADDRESS_LIST_CONTAINER *List, const void *Addres
     return false;
 }
 
+static void ConnectRecord(STATION *Station, uint32_t Stage, int32_t Status, uint32_t Candidates)
+{
+    Station->ConnectRecordValid = TRUE;
+    Station->ConnectRecordStage = Stage;
+    Station->ConnectRecordStatus = (uint32_t)Status;
+    Station->ConnectRecordCandidates = Candidates;
+}
+
+static uint16_t IeGet16(const uint8_t *Bytes)
+{
+    return (uint16_t)(Bytes[0] | (Bytes[1] << 8));
+}
+
+static uint32_t IeSuite(const uint8_t *Bytes)
+{
+    return ((uint32_t)Bytes[0] << 24) | ((uint32_t)Bytes[1] << 16) |
+           ((uint32_t)Bytes[2] << 8) | Bytes[3];
+}
+
+/* The selected host security mode must match this BSS's advertised privacy,
+ * RSN group/pairwise/AKM suites, and required/negotiated MFP. */
+static bool BssSecurityMatches(const STATION *Station, const STATION_CANDIDATE *Candidate)
+{
+    const bool Privacy = (Candidate->Capability & 0x0010U) != 0;
+    if (!Station->Secured)
+        return !Privacy;
+    if (!Privacy)
+        return false;
+
+    for (uint16_t Offset = 0; Offset < Candidate->IeBytes; Offset += (uint16_t)(2U + Candidate->Ies[Offset + 1])) {
+        const uint8_t *Ie = Candidate->Ies + Offset;
+        const uint16_t Length = Ie[1];
+        if (Ie[0] != 48)
+            continue;
+        const uint8_t *Payload = Ie + 2;
+        if (Length < 8 || IeGet16(Payload) != 1 || IeSuite(Payload + 2) != Station->GroupCipher)
+            return false;
+        uint16_t Position = 6;
+        const uint16_t PairwiseCount = IeGet16(Payload + Position);
+        Position += 2;
+        if (!PairwiseCount || PairwiseCount > (Length - Position) / 4U)
+            return false;
+        bool PairwiseMatch = false;
+        for (uint16_t Index = 0; Index < PairwiseCount; ++Index, Position += 4)
+            PairwiseMatch |= IeSuite(Payload + Position) == Station->PairwiseCipher;
+        if (Length - Position < 2)
+            return false;
+        const uint16_t AkmCount = IeGet16(Payload + Position);
+        Position += 2;
+        if (!AkmCount || AkmCount > (Length - Position) / 4U)
+            return false;
+        bool AkmMatch = false;
+        for (uint16_t Index = 0; Index < AkmCount; ++Index, Position += 4)
+            AkmMatch |= IeSuite(Payload + Position) == Station->Akm;
+        if (!PairwiseMatch || !AkmMatch)
+            return false;
+
+        uint16_t Capabilities = 0;
+        if (Length - Position >= 2) {
+            Capabilities = IeGet16(Payload + Position);
+            Position += 2;
+        }
+        if (((Capabilities & 0x0040U) && !Station->Mfp) ||
+            (Station->Mfp && !(Capabilities & 0x0080U)))
+            return false;
+        if (Length > Position) {
+            if (Length - Position < 2)
+                return false;
+            const uint16_t PmkidCount = IeGet16(Payload + Position);
+            Position += 2;
+            if (PmkidCount > (Length - Position) / 16U)
+                return false;
+            Position += (uint16_t)(PmkidCount * 16U);
+        }
+        const uint16_t Remaining = (uint16_t)(Length - Position);
+        if (Remaining != 0 && Remaining != 4)
+            return false;
+        if (Station->Mfp && Remaining == 4 &&
+            IeSuite(Payload + Position) != Station->GroupManagementCipher)
+            return false;
+        return true;
+    }
+    return false;
+}
+
 static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *Input)
 {
     const WDI_CONNECT_PARAMETERS_CONTAINER *Join = &Input->ConnectParameters;
-    if (!Join->SSIDList.ElementCount || !SelectAuthentication(Station, Join) ||
+    Station->CandidateCount = Station->CandidateIndex = 0;
+    const uint32_t CommonIeBytes = Join->Optional.AssociationRequestVendorIE_IsPresent ?
+                                   Join->AssociationRequestVendorIE.ElementCount : 0;
+    if (!Join->SSIDList.ElementCount || !Join->SSIDList.pElements || !SelectAuthentication(Station, Join) ||
         Join->SSIDList.pElements[0].ElementCount > MTK_WLAN_MAX_SSID ||
         !Join->SSIDList.pElements[0].ElementCount ||
-        Join->AssociationRequestVendorIE.ElementCount > sizeof(Station->AssocIes) - STATION_BSS_ASSOC_IES)
+        CommonIeBytes > sizeof(Station->AssocIes) - STATION_BSS_ASSOC_IES ||
+        (CommonIeBytes && !Join->AssociationRequestVendorIE.pElements) ||
+        (Join->Optional.AllowedBSSIDs_IsPresent && Join->AllowedBSSIDs.ElementCount &&
+         !Join->AllowedBSSIDs.pElements) ||
+        (Join->Optional.DisallowedBSSIDs_IsPresent && Join->DisallowedBSSIDs.ElementCount &&
+         !Join->DisallowedBSSIDs.pElements) ||
+        (Input->PreferredBSSEntryList.ElementCount && !Input->PreferredBSSEntryList.pElements)) {
+        ConnectRecord(Station, StationConnectStageRequestRejected, NDIS_STATUS_INVALID_DATA, 0);
         return false;
+    }
     const WDI_SSID *Ssid = &Join->SSIDList.pElements[0];
     Station->Ssid.Length = (uint8_t)Ssid->ElementCount;
     memcpy(Station->Ssid.Bytes, Ssid->pElements, Ssid->ElementCount);
-    Station->AssocIeBytes = (uint16_t)Join->AssociationRequestVendorIE.ElementCount;
+    Station->AssocIeBytes = (uint16_t)CommonIeBytes;
     if (Station->AssocIeBytes)
         memcpy(Station->AssocIes, Join->AssociationRequestVendorIE.pElements, Station->AssocIeBytes);
-    Station->CandidateCount = Station->CandidateIndex = 0;
     for (uint32_t Index = 0; Index < Input->PreferredBSSEntryList.ElementCount &&
                            Station->CandidateCount < STATION_MAX_CANDIDATES; ++Index) {
         const WDI_CONNECT_BSS_ENTRY_CONTAINER *Entry = &Input->PreferredBSSEntryList.pElements[Index];
-        if ((Join->AllowedBSSIDs.ElementCount && !MacInList(&Join->AllowedBSSIDs, &Entry->BSSID)) ||
-            MacInList(&Join->DisallowedBSSIDs, &Entry->BSSID))
+        if ((Join->Optional.AllowedBSSIDs_IsPresent && Join->AllowedBSSIDs.ElementCount &&
+             !MacInList(&Join->AllowedBSSIDs, &Entry->BSSID)) ||
+            (Join->Optional.DisallowedBSSIDs_IsPresent && MacInList(&Join->DisallowedBSSIDs, &Entry->BSSID)))
             continue;
-        const WDI_BYTE_BLOB *Frame = Entry->ProbeResponseFrame.ElementCount ?
-                                     &Entry->ProbeResponseFrame : &Entry->BeaconFrame;
         STATION_CANDIDATE *Candidate = &Station->Candidates[Station->CandidateCount];
-        const uint32_t AssocIeBytes = Entry->Optional.AssociationRequestVendorIE_IsPresent ?
-                                      Entry->AssociationRequestVendorIE.ElementCount : 0;
-        if (Frame->ElementCount < 12 || Frame->ElementCount - 12 > sizeof(Candidate->Ies) ||
-            AssocIeBytes > sizeof(Candidate->AssocIes))
-            continue;
+        memset(Candidate, 0, sizeof(*Candidate));
         if (!ChannelFromWdi(Entry->ChannelInfo.BandId, Entry->ChannelInfo.ChannelNumber, &Candidate->Channel))
             continue;
         MacCopy(Candidate->Bssid, (const uint8_t *)&Entry->BSSID);
         Candidate->RssiDbm = (int8_t)Entry->SignalInfo.RSSI;
-        Candidate->BeaconInterval = WdiGet16(Frame->pElements + 8);
-        Candidate->Capability = WdiGet16(Frame->pElements + 10);
-        Candidate->IeBytes = (uint16_t)(Frame->ElementCount - 12);
-        memcpy(Candidate->Ies, Frame->pElements + 12, Candidate->IeBytes);
+        const bool ProbePresent = Entry->Optional.ProbeResponseFrame_IsPresent &&
+                                  Entry->ProbeResponseFrame.ElementCount != 0;
+        const bool BeaconPresent = Entry->Optional.BeaconFrame_IsPresent &&
+                                   Entry->BeaconFrame.ElementCount != 0;
+        bool UsedCache = false;
+        bool HaveFrame = ProbePresent && CandidateFromFrame(Candidate, &Entry->ProbeResponseFrame);
+        if (!HaveFrame && BeaconPresent)
+            HaveFrame = CandidateFromFrame(Candidate, &Entry->BeaconFrame);
+        if (!HaveFrame && !ProbePresent && !BeaconPresent) {
+            HaveFrame = CandidateFromCache(Station, Candidate, Candidate->Bssid, Candidate->Channel, &Station->Ssid);
+            UsedCache = HaveFrame;
+        }
+        if (!HaveFrame || (UsedCache && !BssSecurityMatches(Station, Candidate)))
+            continue;
+        const uint32_t AssocIeBytes = Entry->Optional.AssociationRequestVendorIE_IsPresent ?
+                                      Entry->AssociationRequestVendorIE.ElementCount : 0;
+        if (AssocIeBytes > sizeof(Candidate->AssocIes) ||
+            (AssocIeBytes && !Entry->AssociationRequestVendorIE.pElements))
+            continue;
         Candidate->AssocIeBytes = (uint16_t)AssocIeBytes;
         if (AssocIeBytes)
             memcpy(Candidate->AssocIes, Entry->AssociationRequestVendorIE.pElements, AssocIeBytes);
@@ -375,6 +597,10 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
             memcpy(Candidate->Pmkid, Entry->PMKID.pElements, sizeof(Candidate->Pmkid));
         ++Station->CandidateCount;
     }
+    ConnectRecord(Station, Station->CandidateCount ? StationConnectStageCandidateList :
+                  StationConnectStageNoCandidate,
+                  Station->CandidateCount ? STATUS_SUCCESS : NDIS_STATUS_NOT_SUPPORTED,
+                  Station->CandidateCount);
     return Station->CandidateCount != 0;
 }
 
@@ -476,6 +702,8 @@ static void AssociationReport(STATION *Station, const MTK_WLAN_ASSOC_RESULT *Res
                                                      &Length, &Message) == NDIS_STATUS_SUCCESS)
         Announce(Station, WDI_INDICATION_ASSOCIATION_RESULT, Message, Length);
     FreeGenerated(Message);
+    ConnectRecord(Station, StationConnectStageAssociation, (int32_t)StatusOf(Result->Status),
+                  Station->CandidateCount);
     Station->Diag->LastConnectStatus = (uint32_t)Result->Status;
     Station->Diag->LastStatusCode = Result->StatusCode;
     if (!Success) {
@@ -525,6 +753,7 @@ static MTK_WLAN_STATUS TryCandidates(STATION *Station)
 {
     while (Station->CandidateIndex < Station->CandidateCount) {
         const STATION_CANDIDATE *Bss = &Station->Candidates[Station->CandidateIndex++];
+        ConnectRecord(Station, StationConnectStageJoining, STATUS_PENDING, Station->CandidateCount);
         const bool Sae = Station->AuthAlgorithm == MTK_WLAN_AUTH_SAE && !Bss->HavePmkid;
         memcpy(Station->AssocIes + Station->AssocIeBytes, Bss->AssocIes, Bss->AssocIeBytes);
         MTK_WLAN_CONNECT_REQUEST Request = {
@@ -747,6 +976,8 @@ void StationStarted(STATION *Station, MTK_WLAN_CORE *Core, const MTK_WLAN_CAPABI
     Station->Faulted = false;
     Station->Link = StationLinkIdle;
     Station->StartUs = NowUs(Station);
+    memset(Station->BssCache, 0, sizeof(Station->BssCache));
+    Station->BssCacheNext = 0;
     Station->Diag->RadioOn = Station->RadioOn;
     if (Station->AddressSet)
         (void)MtkWlanSetAddress(Core, Station->Address);
@@ -871,10 +1102,15 @@ static int32_t ScanCommand(STATION *Station, STATION_TASK Task, const uint8_t *I
 
 static int32_t ConnectCommand(STATION *Station, STATION_TASK Task, const uint8_t *Input, uint32_t Bytes)
 {
-    if (Station->Connect.Active)
+    ConnectRecord(Station, StationConnectStageRequest, STATUS_PENDING, 0);
+    if (Station->Connect.Active) {
+        ConnectRecord(Station, StationConnectStageRequestRejected, STATUS_DEVICE_BUSY, 0);
         return STATUS_DEVICE_BUSY;
-    if (!Station->RadioOn)
+    }
+    if (!Station->RadioOn) {
+        ConnectRecord(Station, StationConnectStageRequestRejected, STATUS_DEVICE_NOT_READY, 0);
         return STATUS_DEVICE_NOT_READY;
+    }
     WDI_TASK_CONNECT_PARAMETERS Parameters = {0};
     NDIS_STATUS Status;
     if (Task.MessageId == WDI_TASK_ROAM) {
@@ -893,8 +1129,15 @@ static int32_t ConnectCommand(STATION *Station, STATION_TASK Task, const uint8_t
             Status = NDIS_STATUS_NOT_SUPPORTED;
         CleanupParsedWdiTaskConnectToIhv(&Parameters);
     }
-    if (Status != NDIS_STATUS_SUCCESS)
+    if (Status != NDIS_STATUS_SUCCESS) {
+        if (Station->ConnectRecordStage == StationConnectStageRequest)
+            ConnectRecord(Station, StationConnectStageRequestRejected, Status, Station->CandidateCount);
+        else {
+            Station->ConnectRecordStatus = (uint32_t)Status;
+            Station->ConnectRecordCandidates = Station->CandidateCount;
+        }
         return Status;
+    }
     Station->HavePreviousBssid = Station->Link == StationLinkConnected;
     if (Station->HavePreviousBssid) {
         MacCopy(Station->PreviousBssid, Station->Bssid);
@@ -902,6 +1145,7 @@ static int32_t ConnectCommand(STATION *Station, STATION_TASK Task, const uint8_t
     }
     EndScan(Station);
     Station->Connect = Task;
+    ConnectRecord(Station, StationConnectStageCandidateList, STATUS_SUCCESS, Station->CandidateCount);
     Station->CancelConnect = false;
     Station->TryNextCandidate = true;
     Station->ConnectDeadlineUs = NowUs(Station) + CONNECT_US;
@@ -1290,7 +1534,14 @@ void StationAdvance(STATION *Station)
 void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t *Buffer,
                     uint32_t InBytes, uint32_t OutBytes)
 {
+    const bool ConnectRequest = MessageId == WDI_TASK_CONNECT || MessageId == WDI_TASK_ROAM;
+    if (ConnectRequest)
+        ConnectRecord(Station, StationConnectStageRequest, STATUS_PENDING, 0);
     if (!Buffer || InBytes < STATION_HEADER_BYTES) {
+        if (ConnectRequest) {
+            ConnectRecord(Station, StationConnectStageRequestRejected, STATUS_INVALID_PARAMETER, 0);
+            Station->Os->Record(Station->Os->Context);
+        }
         Station->Os->Complete(Station->Os->Context, Request, STATUS_INVALID_PARAMETER, 0, 0);
         return;
     }
@@ -1300,10 +1551,18 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
     int32_t Status = STATUS_SUCCESS;
     bool ImmediateTask = false;
     if (OutBytes < STATION_HEADER_BYTES) {
+        if (ConnectRequest) {
+            ConnectRecord(Station, StationConnectStageRequestRejected, STATUS_BUFFER_TOO_SMALL, 0);
+            Station->Os->Record(Station->Os->Context);
+        }
         CompleteCommand(Station, Request, &Task, Buffer, OutBytes, STATUS_BUFFER_TOO_SMALL, STATION_HEADER_BYTES);
         return;
     }
     if (!Station->Running || Station->Faulted) {
+        if (ConnectRequest) {
+            ConnectRecord(Station, StationConnectStageRequestRejected, STATUS_DEVICE_NOT_READY, 0);
+            Station->Os->Record(Station->Os->Context);
+        }
         CompleteCommand(Station, Request, &Task, Buffer, OutBytes, STATUS_DEVICE_NOT_READY, STATION_HEADER_BYTES);
         return;
     }
@@ -1386,6 +1645,11 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
     if (ImmediateTask)
         CompleteTask(Station, &Task, STATUS_SUCCESS);
     StationAdvance(Station);
+    if (ConnectRequest) {
+        Station->ConnectRecordStatus = (uint32_t)Status;
+        Station->ConnectRecordCandidates = Station->CandidateCount;
+        Station->Os->Record(Station->Os->Context);
+    }
 }
 
 void StationTick(STATION *Station)
