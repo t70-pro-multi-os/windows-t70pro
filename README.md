@@ -377,10 +377,12 @@ pitched source, and handles visibility/crash-display/POST release. It uses UC
 framebuffer mappings matching GOP and never simulates a hardware interrupt.
 See [MtkDisplay/README.md](MtkDisplay/README.md) for the supported paths and tests.
 
-Build/test with `Windows/build.py --display [--test]`. It remains unsigned and
-hardware-unexecuted. Cold panel/DSI, backlight, physical power-loss resume and Mali rendering
-are separate unfinished work; no GPU acceleration is claimed. The producer is
-included in the FV, but only validated live geometry enables the ACPI device.
+It binds GPU0 (`ACPI\HANA678E`) below maliwddm, for a system without that driver.
+Build/test with `Windows/build.py --display [--test]`. It remains unsigned, and this
+version has not run on the tablet. Cold panel/DSI, physical power-loss resume and Mali
+rendering are separate unfinished work; no GPU acceleration is claimed. The producer is
+included in the FV; without its validated live geometry the start fails and Microsoft
+Basic Display draws.
 D1–D3 blank and unmap the framebuffer. D0 validates POST and ACPI before remapping and keeps the previous visibility state.
 `MtkDisplay/DirectX.cxx` adds explicit D3D11/12 WARP shader/readback and DXGI presentation;
 see [MtkDisplay/README.md](MtkDisplay/README.md) for builds and exact test scope.

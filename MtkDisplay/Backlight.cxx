@@ -111,7 +111,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::BacklightClockReady() const
     ACPI_EVAL_INPUT_BUFFER_COMPLEX Input={};
     Input.Signature=ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE;
     Input.Size=sizeof(Input);
-    Input.MethodNameAsUlong='DRLB'; // DISP.BLRD
+    Input.MethodNameAsUlong='DRLB'; // GPU0.BLRD
     union {
         ULONG64 Align;
         UCHAR Bytes[FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+sizeof(ULONG64)];
@@ -153,7 +153,7 @@ static bool HasBacklightResource(const CM_RESOURCE_LIST *Resources)
 }
 
 // Called with the present mutex held. Older firmware can still start the
-// display adapter. Publish brightness only after verifying DISP owns PWM.
+// display adapter. Publish brightness only after verifying GPU0 owns PWM.
 NTSTATUS BASIC_DISPLAY_DRIVER::OpenBacklight()
 {
     PAGED_CODE();

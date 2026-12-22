@@ -5,7 +5,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/20/2026,0.1.4.4
+DriverVer=12/22/2026,0.1.4.5
 CatalogFile=MtkDisplay.cat
 PnpLockdown=1
 [DestinationDirs]
@@ -17,9 +17,11 @@ MtkDisplay.sys=1
 [Manufacturer]
 %Provider%=Models,NTarm64.10.0...26100
 [Models.NTarm64.10.0...26100]
-%Device%=Install,ACPI\HANA678C
+%Device%=Install,ACPI\HANA678E
 [Install.NT]
-FeatureScore=F9
+; The panel's display-only driver ranks below maliwddm (F9), which binds the
+; same device, and above Microsoft Basic Display (FB).
+FeatureScore=FA
 CopyFiles=DriverFiles
 [Install.NT.Services]
 AddService=MtkDisplay,0x2,Service

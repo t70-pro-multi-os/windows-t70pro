@@ -177,10 +177,8 @@ enum MTK_START_STEP : ULONG {
     MTK_START_BUSY = 1,            // present mutex not acquired
     MTK_START_PARAMETERS = 2,      // invalid parameters or already started
     MTK_START_DEVICE_INFO = 3,     // DxgkCbGetDeviceInformation failed
-    MTK_START_CHECK_FIRST = 4,     // CheckHardware before the POST query failed
+    MTK_START_CHECK_FIRST = 4,     // CheckHardware failed
     MTK_START_ACQUIRE_POST = 5,    // DxgkCbAcquirePostDisplayOwnership failed
-    MTK_START_CHECK_SECOND = 6,    // CheckHardware after the POST query failed
-    MTK_START_HANDOFF_CHANGED = 7, // DFBI differs between the two reads
     MTK_START_POST_MISMATCH = 8,   // POST information does not match DFBI
     MTK_START_MAP = 9,             // framebuffer mapping failed
     MTK_START_CLEAR = 10,          // framebuffer clear failed
@@ -188,7 +186,7 @@ enum MTK_START_STEP : ULONG {
 };
 enum MTK_CHECK_STEP : ULONG {
     MTK_CHECK_HID_EVAL = 1,        // _HID evaluation failed
-    MTK_CHECK_HID_CONTENT = 2,     // _HID output is not HANA678C
+    MTK_CHECK_HID_CONTENT = 2,     // _HID output is not HANA678E
     MTK_CHECK_DFBI_EVAL = 3,       // DFBI evaluation failed
     MTK_CHECK_DFBI_BUFFER = 4,     // DFBI output is not a 48-byte buffer
     MTK_CHECK_HANDOFF = 5,         // DFBI contents failed validation

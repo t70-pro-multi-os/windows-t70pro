@@ -4,20 +4,27 @@
 scanout. It is based on Microsoft's MIT-licensed KMDOD DDI/mode-management
 code, pinned in `upstream.json`. All sources and outputs stay in builder.
 
-The driver binds only to `ACPI\HANA678C`. Start validates the exact `_HID`
-and a bounded 48-byte `DFBI` buffer twice, across
+The driver binds only to `ACPI\HANA678E`: GPU0 is the panel's one display
+adapter. `maliwddm` binds the same device and ranks higher, so this driver runs
+only where `maliwddm` is not installed. If neither is there, or the bound driver
+fails to start, Windows draws through Microsoft Basic Display on
+`ROOT\BasicDisplay`. GPU0's `_DEP` starts SPM0 first, so the set also needs
+MtkSpm. Start validates the exact `_HID`
+and a bounded 48-byte `DFBI` buffer, then calls
 `DxgkCbAcquirePostDisplayOwnership`. Base, pitch, size, geometry and byte order
 must agree with the POST owner. No panel, DSI, GPU, clock, PHY or secure-monitor
 register address is guessed. GOP publishes this information only at EBS after
 live DT/reservation, owned mode and uncached memory-attribute checks. The GOP
 producer is included in the FV and retries after runtime-FDT publication.
 It only publishes validated live geometry at EBS; stock LK video tags alone
-provide no pitch/format, so they do not enable this ACPI device.
+provide no pitch/format. Without a valid record the start fails at the handoff
+check and Microsoft Basic Display draws.
 
 Implemented paths:
 
-- Reserve/map the validated POST framebuffer as UC, blank it before source
-  visibility, maintain black output while hidden, and release the mapping on stop.
+- Reserve/map the validated POST framebuffer as UC, keep the POST image until
+  WDDM commits a mode or changes source visibility, maintain black output while
+  hidden, and release the mapping on stop.
 - One internal target at the inherited native resolution; native and transposed
   32-bit source modes. Validate pinned modes and transformations before changing
   the active mapping. Unsupported modes preserve the existing framebuffer.
@@ -31,7 +38,9 @@ Implemented paths:
   never wait for that mutex.
 - Child/status/capability, software-pointer fallback, crash screen, black POST
   ownership handback, and repeated stop. No fake interrupts, threads or VSync
-  timings. No async completion is advertised.
+  timings. No async completion is advertised. GPU0 lists the Mali interrupts, and
+  Windows starts a miniport there only with an interrupt routine: the sample's
+  routine is registered and claims none, as nothing unmasks a GPU source.
 
 Valid D1/D2/D3 notifications succeed while blanking and unmapping the inherited
 buffer. All scanout writes, including crash writes, stay gated. A bound source
@@ -46,8 +55,7 @@ required. Stop and removal release the shadow.
 A D0 transition calls `DxgkCbAcquirePostDisplayOwnership` and validates
 fresh ACPI/layout data before mapping again, including adapter and monitor
 ordering. When Dxgk has no current POST mode (failure or `Width` 0, normal outside
-hibernate resume) the DFBI read identically on both sides of the call describes
-the scanout. Start and D0 accept the boot-time `D3DDDI_ID_UNINITIALIZED` target
+hibernate resume) the validated DFBI describes the scanout. Start and D0 accept the boot-time `D3DDDI_ID_UNINITIALIZED` target
 and ignore an `R8G8B8` report. D0 to D0 changes nothing, and visibility requested
 without a child D0 notification brings the scanout back. A failed reacquisition
 stays unmapped and reports the actual status. A later D0 or visibility-on
@@ -80,8 +88,10 @@ Golden pixel matrices anchor rotation to
 the documented Windows direction. Exception dispatch itself is not emulated;
 Windows SEH and real concurrent scheduling require Windows validation.
 
-The package is unsigned. Signing, InfVerif/HLK, Windows loading, actual scanout,
-performance, real IRQs, panel state and all device execution remain untested.
+The package is unsigned. Windows on the tablet loaded 0.1.3.0 to 0.1.4.1 from
+2026-12-11 to 12-15, on the display node that GPU0 has replaced: 0.1.3.0 failed
+its start with 0xC00000E5, 0.1.4.0 ended in Code 43, and no scanout is recorded.
+This version, InfVerif/HLK, performance, real IRQs and panel state are untested.
 No installation or tablet state change is part of these offline commands.
 
 Sources:

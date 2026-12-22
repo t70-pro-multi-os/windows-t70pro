@@ -17,4 +17,4 @@ MtkWwan MtkWwan.inf ACPI\HANA6798
 MtkGnss MtkGnss.inf MTK\MT6789_GNSS
 MtkMaliSoc MtkMaliSoc.inf ACPI\HANA678F
 MtkMali MtkMali.inf ACPI\HANA678E
-MtkDisplay MtkDisplay.inf ACPI\HANA678C
+MtkDisplay MtkDisplay.inf ACPI\HANA678E

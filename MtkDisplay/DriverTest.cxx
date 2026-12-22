@@ -17,7 +17,7 @@ static SIZE_T MappedLength;
 static MTK_FB_HANDOFF H;
 static __declspec(align(4096)) ULONG Pwm[0x1000/sizeof(ULONG)];
 static __declspec(align(8)) UCHAR ResourceBytes[
-    FIELD_OFFSET(CM_RESOURCE_LIST,List[0].PartialResourceList.PartialDescriptors)+2*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR)];
+    FIELD_OFFSET(CM_RESOURCE_LIST,List[0].PartialResourceList.PartialDescriptors)+19*sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR)];
 static BOOLEAN PwmAssigned,PwmClockReady,PwmMapFail,PwmMapped;
 static ULONG PwmMaps,PwmUnmaps,PwmAcpiCalls,RampDelays;
 static ULONGLONG RampTime,RampExtraDelay;
@@ -190,7 +190,7 @@ static NTSTATUS APIENTRY Acpi(HANDLE handle,ULONG uid,PACPI_EVAL_INPUT_BUFFER_CO
     memset(output,0,outSize);output->Signature=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;output->Count=1;
     if (input->MethodNameAsUlong==ACPI_METHOD_HARDWARE_ID) {
         output->Argument[0].Type=ACPI_METHOD_ARGUMENT_STRING;output->Argument[0].DataLength=9;
-        memcpy(output->Argument[0].Data,"HANA678C",9);
+        memcpy(output->Argument[0].Data,"HANA678E",9);
         if (AcpiBad==2) output->Argument[0].Data[7]='B';
         if (AcpiBad==11) output->Argument[0].DataLength=8;
         if (AcpiBad==12) { output->Argument[0].DataLength=10; output->Argument[0].Data[9]='X'; }
@@ -245,23 +245,27 @@ static void CheckStart(ULONG step,NTSTATUS status,ULONG check) {
     CHECK(LastStart.Size==sizeof(LastStart) && LastStart.Size==108 && LastStart.Starts==1);
     CHECK(LastStart.Step==step && LastStart.Status==status && LastStart.CheckStep==check);
 }
+// GPU0's list as the DSDT orders it: eight ranges with the PWM last, the three
+// Mali interrupts and the eight panel pins.
 static void AssignPwm() {
+    static const ULONG Ranges[8][2]={{0x13000000,0x4000},{0x13fbf000,0x1000},{0x14000000,0x1000},
+        {0x14005000,0x2000},{0x14007000,0x1000},{0x14009000,0x7000},{0x14013000,0x1000},
+        {MTK_BACKLIGHT_PWM_BASE,MTK_BACKLIGHT_PWM_BYTES}};
     PwmAssigned=TRUE;
     PwmClockReady=TRUE;
     auto *Resources=reinterpret_cast<PCM_RESOURCE_LIST>(ResourceBytes);
     Resources->Count=1;
     auto& List=Resources->List[0].PartialResourceList;
-    List.Count=2;
-    List.PartialDescriptors[0].Type=CmResourceTypeMemory;
-    List.PartialDescriptors[0].Flags=CM_RESOURCE_MEMORY_READ_ONLY;
-    List.PartialDescriptors[0].u.Memory.Start.QuadPart=0x43f7f0c0;
-    List.PartialDescriptors[0].u.Memory.Length=0x30;
-    auto& Descriptor=List.PartialDescriptors[1];
-    Descriptor.Type=CmResourceTypeMemory;
-    Descriptor.Flags=CM_RESOURCE_MEMORY_READ_WRITE;
-    Descriptor.ShareDisposition=CmResourceShareDeviceExclusive;
-    Descriptor.u.Memory.Start.QuadPart=MTK_BACKLIGHT_PWM_BASE;
-    Descriptor.u.Memory.Length=MTK_BACKLIGHT_PWM_BYTES;
+    List.Count=19;
+    for (ULONG Index=0;Index<List.Count;Index++) {
+        auto& Descriptor=List.PartialDescriptors[Index];
+        Descriptor.ShareDisposition=CmResourceShareDeviceExclusive;
+        Descriptor.Type=Index<8 ? CmResourceTypeMemory : Index<11 ? CmResourceTypeInterrupt : CmResourceTypeConnection;
+        if (Index>=8) continue;
+        Descriptor.Flags=CM_RESOURCE_MEMORY_READ_WRITE;
+        Descriptor.u.Memory.Start.QuadPart=Ranges[Index][0];
+        Descriptor.u.Memory.Length=Ranges[Index][1];
+    }
     Pwm[0]=1;                              // Inherited PWM is enabled.
     Pwm[0x1c/4]=(2048U<<16)|0x0fffU;       // 50 percent on a 4096 tick period.
 }
@@ -283,7 +287,7 @@ static void BacklightControl() {
 
     Reset(); AssignPwm();
     auto *Resources=reinterpret_cast<PCM_RESOURCE_LIST>(ResourceBytes);
-    Resources->List[0].PartialResourceList.PartialDescriptors[1].Flags=CM_RESOURCE_MEMORY_READ_ONLY;
+    Resources->List[0].PartialResourceList.PartialDescriptors[7].Flags=CM_RESOURCE_MEMORY_READ_ONLY;
     Context=Add();
     CHECK(Start(Context)==STATUS_SUCCESS);
     CHECK(Registered.DxgkDdiQueryInterface(Context,&Query)==STATUS_NOT_SUPPORTED &&
@@ -729,7 +733,11 @@ extern "C" ULONG TestMain() {
     CHECK(DriverEntry(&o,&path)==STATUS_SUCCESS);
     CHECK(Registered.DxgkDdiPresentDisplayOnly && Registered.DxgkDdiCommitVidPn &&
         !Registered.DxgkDdiControlInterrupt && !Registered.DxgkDdiGetScanLine &&
-        !Registered.DxgkDdiInterruptRoutine && !Registered.DxgkDdiDpcRoutine);
+        Registered.DxgkDdiInterruptRoutine && Registered.DxgkDdiDpcRoutine);
+    // The Mali lines are never this driver's, before or after its start.
+    Reset();auto idle=Add();CHECK(!Registered.DxgkDdiInterruptRoutine(idle,0));
+    CHECK(Start(idle)==STATUS_SUCCESS && !Registered.DxgkDdiInterruptRoutine(idle,0));
+    Registered.DxgkDdiRemoveDevice(idle);
     // Content, not exact size: padded Length, extra objects and an unterminated
     // _HID string start; truncated, empty, oversized or wrong content fails.
     for(unsigned bad=0;bad<=13;bad++) {

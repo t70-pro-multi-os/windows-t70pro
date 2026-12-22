@@ -41,6 +41,10 @@ DriverEntry(
     InitialData.DxgkDdiResetDevice                  = BddDdiResetDevice;
     InitialData.DxgkDdiRemoveDevice                 = BddDdiRemoveDevice;
     InitialData.DxgkDdiDispatchIoRequest            = BddDdiDispatchIoRequest;
+    // GPU0 lists the Mali interrupts, and dxgkrnl fails the start of a miniport
+    // without an interrupt routine there. This driver unmasks no GPU source.
+    InitialData.DxgkDdiInterruptRoutine             = BddDdiInterruptRoutine;
+    InitialData.DxgkDdiDpcRoutine                   = BddDdiDpcRoutine;
     InitialData.DxgkDdiQueryChildRelations          = BddDdiQueryChildRelations;
     InitialData.DxgkDdiQueryChildStatus             = BddDdiQueryChildStatus;
     InitialData.DxgkDdiQueryDeviceDescriptor        = BddDdiQueryDeviceDescriptor;

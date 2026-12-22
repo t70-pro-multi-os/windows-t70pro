@@ -546,7 +546,7 @@ NTSTATUS BASIC_DISPLAY_DRIVER::CheckHardware()
     if (out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || !out->Count ||
         out->Length > sizeof(storage) || used > out->Length ||
         out->Argument[0].Type != ACPI_METHOD_ARGUMENT_STRING ||
-        out->Argument[0].DataLength < 8 || memcmp(out->Argument[0].Data,"HANA678C",8))
+        out->Argument[0].DataLength < 8 || memcmp(out->Argument[0].Data,"HANA678E",8))
         return CheckResult(MTK_CHECK_HID_CONTENT,STATUS_GRAPHICS_DRIVER_MISMATCH);
     for (ULONG i = 8; i < out->Argument[0].DataLength; i++)
         if (out->Argument[0].Data[i]) return CheckResult(MTK_CHECK_HID_CONTENT,STATUS_GRAPHICS_DRIVER_MISMATCH);

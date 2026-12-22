@@ -57,7 +57,7 @@
     ],
     "replaced_sample_renderer": "blthw.cxx uses synchronous checked Framebuffer.c with no fake IRQ/thread",
     "changes": [
-      "strict HANA678C and DFBI ownership gate",
+      "strict HANA678E and DFBI ownership gate",
       "four software rotations and bounded source pinning",
       "fixed native target and native/transposed source modes",
       "pinned mode/path checks before framebuffer writes",
