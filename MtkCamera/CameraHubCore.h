@@ -15,19 +15,18 @@
  * run concurrently with them at up to DISPATCH_LEVEL; the core takes the
  * ring lock (Io.Lock/Unlock) around every ring access itself.
  *
- * Buffer ownership follows the CAMSV double-buffered DMA address: the
- * address written now is latched at the next start of frame. The buffer
- * programmed in the shadow is Armed, the one latched at the last start of
- * frame is Active, a finished frame is Ready until the client takes it, and
- * a taken frame is the client's until it is released. Only the newest
- * finished frame stays Ready. */
+ * Buffer ownership follows the CAMSV frame buffer control. A buffer queued
+ * for the next frame is Armed; it is Active once the frame counter has moved
+ * on, which latched its address, and finished when the hardware no longer
+ * counts it as queued. CAMSV drops a frame that starts with no buffer
+ * queued. A finished frame is Ready until the client takes it, and a taken
+ * frame is the client's until it is released. Only the newest finished frame
+ * stays Ready. */
 
 #define MTK_HUB_BUFFERS_MAX 6u
 #define MTK_HUB_BUFFERS_MIN 4u
-#define MTK_HUB_ROUTES_MAX 6u
 #define MTK_HUB_NO_BUFFER 0xFFu
 #define MTK_HUB_EXPOSURE_DELAY 2u   /* frames from a sensor write to the first frame it applies to */
-#define MTK_HUB_SENTINEL 0xA5u
 
 typedef enum {
     MtkHubLineAvdd = 0,      /* supplies shared by both slots */
@@ -59,10 +58,8 @@ typedef struct {
     /* Waits up to TimeoutUs for the next published frame; returns 0 when
      * MtkCamHubEvent published one in the meantime. */
     int (*WaitFrame)(void *Context, uint32_t TimeoutUs);
-    /* Cache maintenance of a frame buffer mapping: the device DMA is not
-     * coherent. Clean (and invalidate) after the CPU wrote it, invalidate
-     * before the CPU reads what the device wrote. */
-    void (*CacheClean)(void *Context, void *Address, uint32_t Bytes);
+    /* Before the CPU reads what the device wrote to a frame buffer: the
+     * device DMA is not coherent. */
     void (*CacheInvalidate)(void *Context, void *Address, uint32_t Bytes);
     /* The ring lock: a spin lock, usable at DISPATCH_LEVEL. */
     void (*Lock)(void *Context);
@@ -79,7 +76,7 @@ typedef enum {
     MtkHubNoSensor,      /* no supported sensor answered in the slot */
     MtkHubSensorFailed,  /* sensor I2C or line failure, see Sensor[].Failed* */
     MtkHubSocFailed,     /* SoC power or programming failure, see Soc.Failed* */
-    MtkHubNoSignal,      /* no CSI-2 packets on any candidate port */
+    MtkHubNoSignal,      /* no CSI-2 packets on the slot's port */
     MtkHubNoFrame,       /* packets arrive but no frame reached memory */
     MtkHubNoEntries,     /* no new frame */
     MtkHubLineFailed     /* a GPIO line or the clock pin could not be driven */
@@ -97,9 +94,9 @@ typedef struct {
     uint8_t *Va;             /* cached kernel mapping */
     uint32_t Physical;       /* below 4 GiB, 16-byte aligned */
     uint8_t State;           /* MTK_HUB_BUFFER_STATE */
-    uint8_t Bad;             /* error or overrun while written, or written twice */
+    uint8_t Bad;             /* error or overrun while written */
     uint8_t OwnerSlot;       /* slot that acquired this buffer */
-    uint64_t Sequence;
+    uint64_t Sequence;       /* frame since Start, from 1 */
     int64_t Time;
     uint32_t Lines, Gain;    /* exposure in effect, gain in Q10 */
 } MTK_HUB_BUFFER;
@@ -114,7 +111,7 @@ typedef enum {
     MtkHubStageNone = 0,
     MtkHubStageQuiesce, MtkHubStageProbe, MtkHubStageSocPower, MtkHubStageSensorOpen,
     MtkHubStageExposure, MtkHubStageStreamOn, MtkHubStageRoute, MtkHubStageCapture,
-    MtkHubStageCalibrate, MtkHubStageStreaming, MtkHubStageStop, MtkHubStageFlash
+    MtkHubStageFirstFrame, MtkHubStageStreaming, MtkHubStageStop, MtkHubStageFlash
 } MTK_HUB_STAGE;
 
 typedef struct _MTK_HUB {
@@ -129,26 +126,32 @@ typedef struct _MTK_HUB {
     int Streaming;           /* the ring accepts events */
     uint8_t Lines[MtkHubLines];
     uint8_t ClockOn[MTK_SENSOR_SLOTS];
-    /* Stream and the calibration found on first use */
+    /* The stream of the last start: packets seen on the slot's port, a frame
+     * reached memory, and how often either was started */
     MTK_CAM_STREAM Stream;
     uint8_t RouteFound[MTK_SENSOR_SLOTS];
     MTK_CAM_ROUTE Route[MTK_SENSOR_SLOTS];
-    uint8_t CaptureFound, CamMux, Layout;
+    uint8_t CaptureFound;
     uint8_t RouteTries, CaptureTries;
     /* Ring */
     MTK_HUB_BUFFER Buffer[MTK_HUB_BUFFERS_MAX];
     uint32_t BufferCount, BufferBytes;
     uint8_t ArmedBuffer, ActiveBuffer, ReadyBuffer;
     uint8_t RingSlot;        /* current DMA stream, protected by the ring lock */
+    uint8_t LastFrame;       /* hardware frame counter at the last event */
+    uint8_t ArmedFrame;      /* and right after the armed buffer was queued */
     uint64_t Sequence;       /* starts of frame since Start */
-    uint32_t Dropped;        /* finished frames lost since the last acquire */
+    uint64_t LastAcquired;   /* Sequence of the last acquired frame, 0 before the first */
     uint32_t CurLines, CurGain, PendLines, PendGain;
     uint64_t PendFrom;       /* first frame the pending exposure applies to */
     int PendValid;
     /* Counters since Start */
     uint32_t Sofs, Dones, Errors, Overruns, Published, Discarded, Resyncs, NoBuffer, ArmFailures;
-    /* Last failure */
+    /* Last failure; the registers belong to a start that failed with the
+     * SoC path powered */
     uint8_t Stage, FailedStage, FailedStatus, FailedSlot;
+    uint8_t RegistersValid;
+    MTK_CAM_REGISTER Registers[MTK_CAM_SNAPSHOT_ENTRIES];
 } MTK_HUB;
 
 MTK_HUB_STATUS MtkCamHubInitialize(MTK_HUB *H, const MTK_HUB_IO *Io, unsigned SlotCount);
@@ -163,11 +166,9 @@ MTK_HUB_STATUS MtkCamHubProbe(MTK_HUB *H);
 /* Raw stream geometry of a probed slot. */
 MTK_HUB_STATUS MtkCamHubMode(const MTK_HUB *H, unsigned Slot, uint32_t *Width, uint32_t *Height,
     uint32_t *Stride, uint32_t *Bytes);
-/* Capacity needed for a raw frame and the alternate CAMSV DMA layout. */
-MTK_HUB_STATUS MtkCamHubBufferBytes(const MTK_HUB *H, unsigned Slot, uint32_t *Bytes);
-/* Power, sensor, receiver and capture; finds the CSI port and the CAMSV
- * feed on first use and checks that a frame reaches memory. On failure
- * everything is off again. */
+/* Power, sensor, receiver, capture and then the sensor stream, as the stock
+ * HAL orders them, and waits for the first frame. On failure everything is
+ * off again. */
 MTK_HUB_STATUS MtkCamHubStart(MTK_HUB *H, unsigned Slot);
 MTK_HUB_STATUS MtkCamHubStop(MTK_HUB *H);
 /* Lines and gain in Q10 for the next frames, clamped by the sensor. */
@@ -176,9 +177,9 @@ MTK_HUB_STATUS MtkCamHubFlash(MTK_HUB *H, int On);
 
 /* Interrupt path: the ISR reads MtkCamSocInterrupt(&H->Soc) and counts the
  * SOF and DONE interrupts; the DPC passes the counts it took and, in Flags,
- * whether MTK_CAM_IRQ_ERROR or MTK_CAM_IRQ_OVERRUN came with them. Sofs and
- * Dones alone decide the starts and ends handled: the SOF and DONE bits of
- * Flags are ignored. Returns nonzero when a frame was published. */
+ * whether MTK_CAM_IRQ_ERROR or MTK_CAM_IRQ_OVERRUN came with them. Which
+ * frames started and finished is read from the hardware counters; frames
+ * finish only with a DONE. Returns nonzero when a frame was published. */
 int MtkCamHubEvent(MTK_HUB *H, uint32_t Flags, uint32_t Sofs, uint32_t Dones, int64_t Time);
 /* Newest ready frame to the client (invalidated for CPU reads). */
 MTK_HUB_STATUS MtkCamHubAcquire(MTK_HUB *H, unsigned Slot, uint32_t *Index, uint32_t *Bytes,
@@ -187,12 +188,7 @@ MTK_HUB_STATUS MtkCamHubRelease(MTK_HUB *H, unsigned Slot, uint32_t Index);
 /* Frames held by the client. */
 uint32_t MtkCamHubHeld(MTK_HUB *H);
 
-/* Candidate CSI routes of a slot for a sensor with Lanes lanes: the stock
- * HAL port first (rear CSI1, front CSI0). */
-unsigned MtkCamHubRoutes(unsigned Slot, unsigned Lanes, MTK_CAM_ROUTE *Routes, unsigned Max);
 /* CAMTG mux feeding the slot's sensor clock pin (CMMCLKn <- CAMTG n+1). */
 unsigned MtkCamHubClockTg(unsigned Slot);
-/* CAMSV2 feeds tried in order. */
-extern const uint8_t MtkCamHubCamMuxOrder[10];
 
 #endif

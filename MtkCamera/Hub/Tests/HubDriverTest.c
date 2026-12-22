@@ -2,9 +2,9 @@
 /* Host test of Hub/Driver.c: the KMDF glue runs against stand-ins for the
  * framework, the Resource Hub targets (I2C, GPIO, MsftFunctionConfig), the
  * SPM CAM lease with its register policy, and the camera register model of
- * CameraSocModel.h. A CAMSV frame is produced whenever the driver waits for
- * one while the TG and IMGO run: SOF, DMA into the latched buffer, DONE,
- * each through the driver's ISR and DPC. */
+ * CameraSocModel.h. While that model's CAMSV runs, a frame comes whenever
+ * the driver waits for one: SOF, DMA into the latched buffer, DONE, each
+ * through the driver's ISR and DPC. */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -66,12 +66,13 @@ static unsigned LensWrites, LensPosition, LensInit, FailLens;
 static unsigned SceneFocus, SceneHigh, SceneLow;
 static int FailFirstWrite;
 static uint8_t Regs[HUB_I2C][0x10000];
-static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait, NoDma;
+static int RearSensor, NoSpm, SpmQueryFails, FramesOnWait;
 static ULONGLONG FailOpenId;
 static unsigned Mapped, PathsLive;
 static int SpmLeased, SpmEntered, SpmRefs, SpmEnters, SpmViolations;
 static uint8_t Written[sizeof(MTK_CAMERA_HUB_DIAG_RECORD)], Flushed[sizeof(MTK_CAMERA_HUB_DIAG_RECORD)];
-static unsigned Writes, Flushes, KeyOpen;
+static MTK_CAM_REGISTER Registers[MTK_CAM_SNAPSHOT_ENTRIES];
+static unsigned Writes, Flushes, KeyOpen, RegisterWrites;
 static uint32_t FlushStage[256], FlushReason[256];
 static int WatchLease; static uint32_t StageAtLease;
 static unsigned ReadyCalls, Frames, Dpcs;
@@ -229,12 +230,20 @@ NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT Pdo, ULONG Type, ULONG Access, H
     *Key = &RegistryKey;
     return STATUS_SUCCESS;
 }
+static int Named(const UNICODE_STRING *Name, PCWSTR Text)
+{
+    return Name->Length == wcslen(Text) * sizeof(WCHAR) && !wmemcmp(Name->Buffer, Text, Name->Length / sizeof(WCHAR));
+}
 NTSTATUS ZwSetValueKey(HANDLE Key, UNICODE_STRING *Name, ULONG Index, ULONG Type, PVOID Data, ULONG Bytes)
 {
     CHECK(Irql == PASSIVE_LEVEL && Key == &RegistryKey && KeyOpen && !Index && Type == REG_BINARY);
-    CHECK(Name->Length == wcslen(L"MtkCameraHubDiag") * sizeof(WCHAR) &&
-          !wmemcmp(Name->Buffer, L"MtkCameraHubDiag", Name->Length / sizeof(WCHAR)));
-    CHECK(Bytes == sizeof(Written));
+    if (Named(Name, L"MtkCameraHubRegisters")) {
+        CHECK(Bytes == sizeof(Registers));
+        memcpy(Registers, Data, sizeof(Registers));
+        ++RegisterWrites;
+        return STATUS_SUCCESS;
+    }
+    CHECK(Named(Name, L"MtkCameraHubDiag") && Bytes == sizeof(Written));
     memcpy(Written, Data, sizeof(Written));
     ++Writes;
     return STATUS_SUCCESS;
@@ -737,14 +746,13 @@ static void RunDpcs(void)
 static void Raise(uint32_t Bits) { RunIsr(Bits); RunDpcs(); }
 static int SimulateFrame(void)
 {
-    uint32_t Pa; int B;
-    if (!CamDomainOn() || !(*Cr(MtkCamCamsv, 0x134) & 1) || (*Cr(MtkCamCamsv, 0x010) & 0x11) != 0x11) return 0;
-    Pa = *Cr(MtkCamCamsv, 0x420);
-    Raise(1u << 6);
-    B = BufferByPa(Pa);
+    int B;
+    if (!CamDomainOn() || !CamsvRuns()) return 0;
+    CamsvSof(); Raise(0);
+    B = BufferByPa(M.Latched);
     CHECK(B >= 0);
-    if (B >= 0 && !NoDma) memset(Buffers[B].Va, 0x3C, Buffers[B].Bytes);
-    if (B >= 0 && !NoDma && SceneFocus) {
+    if (B >= 0) memset(Buffers[B].Va, 0x3C, Buffers[B].Bytes);
+    if (B >= 0 && SceneFocus) {
         for (ULONG Y = Ctx->Hub.Stream.Height / 4; Y < 3 * Ctx->Hub.Stream.Height / 4; Y += 8) {
             UCHAR *Row = Buffers[B].Va + (SIZE_T)Y * Ctx->Hub.Stream.Stride;
             for (ULONG X = (Ctx->Hub.Stream.Width / 4) & ~3U; X < 3 * Ctx->Hub.Stream.Width / 4; X += 8) {
@@ -755,7 +763,7 @@ static int SimulateFrame(void)
             }
         }
     }
-    Raise(1u << 11);
+    CamsvDone(); Raise(0);
     ++Frames;
     return 1;
 }
@@ -816,17 +824,17 @@ static void Fresh(void)
     if (Dev) free(Dev->Context);
     PoolCount = 0; Dev = Irq = Timer = Work = NULL; Ctx = NULL;
     Reset();
-    M.SensorPort = 1; M.SensorHalf = 0;
+    M.SensorPort = 1;
     memset(Line, 0, sizeof(Line)); memset(Muxed, 0, sizeof(Muxed)); memset(Regs, 0, sizeof(Regs));
     Regs[0][0x300A] = 0x56; Regs[0][0x300B] = 0x0D; Regs[0][0x300C] = 0x42;
     AuxSensor = -1; FailPresence = 0; AcpiCalls = AuxPresence = AuxReadFailures = 0;
     PresenceClient = NULL;
-    RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; NoDma = 0; FailOpenId = 0;
+    RearSensor = 1; NoSpm = SpmQueryFails = 0; FramesOnWait = 1; FailOpenId = 0;
     GpioOpens = GpioWrites = I2cOpens = ClockPins = 0;
     LensWrites = LensPosition = LensInit = FailLens = 0;
     SceneFocus = SceneHigh = SceneLow = 0;
     FailFirstWrite = -1;
-    Writes = Flushes = 0; memset(Flushed, 0, sizeof(Flushed)); memset(Written, 0, sizeof(Written));
+    Writes = Flushes = RegisterWrites = 0; memset(Flushed, 0, sizeof(Flushed)); memset(Written, 0, sizeof(Written));
     ItfAdded = DevInterface = 0; ReadyCalls = Frames = Dpcs = 0;
     Fences = 0; FenceStreaming = -1; FenceIntEn = 0xFFFFFFFFu;
     memset(&Slip, 0, sizeof(Slip)); InIsr = InDpc = InTimer = 0;
@@ -843,7 +851,7 @@ static int Leaks(void)
 static void ReadyCb(PVOID C)
 {
     CHECK(C == &ReadyCalls);
-    if (Irql != DISPATCH_LEVEL) ReadyIrqlOk = 0;
+    if (Irql > DISPATCH_LEVEL || !Ctx->InD0) ReadyIrqlOk = 0;
     ++ReadyCalls;
 }
 static int AllLow(void)
@@ -851,6 +859,14 @@ static int AllLow(void)
     unsigned I;
     for (I = 0; I < HUB_GPIO; I++) if (Line[I]) return 0;
     return !Muxed[0] && !Muxed[1] && !Muxed[2];
+}
+
+static uint32_t Register(uint32_t Address)
+{
+    for (unsigned I = 0; I < ARRAYSIZE(Registers); I++)
+        if (Registers[I].Address == Address) return Registers[I].Value;
+    CHECK(!"register not recorded");
+    return 0;
 }
 
 static void TestHappyPath(void)
@@ -894,8 +910,10 @@ static void TestHappyPath(void)
     CHECK(Itf.Start(Rear) == STATUS_DEVICE_NOT_READY);   /* open client awaiting hub D0 */
     CHECK(!Ctx->Starts && AllLow() && !CamDomainOn());
 
+    I = ReadyCalls;
     CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Record()->Reason == MtkCameraHubDiagD0Entry && AllLow());
+    CHECK(ReadyCalls == I + 1);   /* the waiting client is told to start now */
 
     /* Torch and timed flash on the rear slot. */
     CHECK(Itf.SetFlash(Rear, TRUE, 0) == STATUS_SUCCESS && Line[MtkHubLineFlash] == 1 && !Timer->Armed);
@@ -914,10 +932,14 @@ static void TestHappyPath(void)
     S = Itf.Start(Rear);
     CHECK(S == STATUS_SUCCESS);
     CHECK(StageAtLease == MtkCameraHubStageCoreBase + MtkHubStageSocPower);
-    CHECK(FlushStage[FirstFlush % 256] == MtkCameraHubStageCoreBase + MtkHubStageSocPower);
-    for (I = FirstFlush + 1; I < Flushes; I++)
-        if (FlushReason[I % 256] == MtkCameraHubDiagStage)
-            CHECK(FlushStage[I % 256] >= FlushStage[(I - 1) % 256]);
+    {
+        static const uint8_t Order[] = {MtkHubStageSocPower, MtkHubStageSensorOpen, MtkHubStageExposure,
+            MtkHubStageRoute, MtkHubStageCapture, MtkHubStageStreamOn, MtkHubStageFirstFrame, MtkHubStageStreaming};
+        CHECK(Flushes == FirstFlush + sizeof(Order) + 1 && RegisterWrites == 0);
+        for (I = 0; I < sizeof(Order); I++)
+            CHECK(FlushReason[(FirstFlush + I) % 256] == MtkCameraHubDiagStage &&
+                  FlushStage[(FirstFlush + I) % 256] == (uint32_t)MtkCameraHubStageCoreBase + Order[I]);
+    }
     CHECK(Record()->Reason == MtkCameraHubDiagStart && (Record()->StageMask >> MtkCameraHubStageFrame & 1));
     CHECK((Record()->StageMask >> (MtkCameraHubStageCoreBase + MtkHubStageStreaming)) & 1);
     CHECK(Ctx->ActiveSlot == 0 && Muxed[0] && Regs[0][0x0100] == 1 && CamDomainOn());
@@ -929,7 +951,8 @@ static void TestHappyPath(void)
     CHECK(SimulateFrame());
     CHECK(ReadyCalls == I + 1 && ReadyIrqlOk);
     CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS);
-    CHECK(F.Data && F.Data[0] == 0x3C && F.Data[F.Bytes - 1] == 0x3C && F.Bytes == Bytes && F.Sequence > 0);
+    CHECK(F.Data && F.Data[0] == 0x3C && F.Data[F.Bytes - 1] == 0x3C && F.Bytes == Bytes);
+    CHECK(F.Sequence == 2 && F.Dropped == 0);   /* the frame after the one the start waited for */
     CHECK(F.Data == Ctx->BufferVa[F.Index]);
     Itf.ReleaseFrame(Rear, F.Index);
     CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_NO_MORE_ENTRIES);
@@ -995,20 +1018,26 @@ static void TestHappyPath(void)
     CHECK(!SimulateFrame() && ReadyCalls == I);
     CHECK(Itf.AcquireFrame(Rear, &F) == STATUS_NO_MORE_ENTRIES);
 
-    /* No signal on the calibrated route: the start fails and unwinds. */
-    M.SensorPort = 7;
+    /* No packets: the start fails, records the registers and unwinds. */
+    M.SensorPort = -1;
     S = Itf.Start(Rear);
-    CHECK(S == STATUS_DEVICE_NOT_CONNECTED);
+    CHECK(S == STATUS_DEVICE_NOT_CONNECTED && RegisterWrites == 1);
     CHECK(Record()->Reason == MtkCameraHubDiagStartFailed && Record()->FailStatus == (uint32_t)S);
+    CHECK((Register(0x1000616C) >> 23 & 1) && (Register(0x1A092134) & 1));
+    CHECK(Register(0x1A006A00) == 0xF && Register(0x1A006ADC) == 0);
     CHECK(Ctx->ActiveSlot == -1 && AllLow() && !CamDomainOn() && !SpmEntered && !M.Hang);
 
-    /* Streaming through D0 exit: stopped, then usable again after D0 entry. */
+    /* Streaming through D0 exit, with a TG that never goes idle: recorded,
+     * stopped, then usable again after D0 entry. */
     M.SensorPort = 1;
     CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
     CHECK(SimulateFrame() && Itf.AcquireFrame(Rear, &F) == STATUS_SUCCESS);
     FencesBefore = Fences;
+    M.TgBusyUs = 1000000000u;
     CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    M.TgBusyUs = 0;
     CHECK(Ctx->ActiveSlot == -1 && AllLow() && !CamDomainOn() && Record()->Reason == MtkCameraHubDiagD0Exit);
+    CHECK((Record()->SocStage >> 8) == (((uint32_t)MtkCamTimeout << 8) | MtkCamStageStop));
     CHECK(Fences == FencesBefore + 1 && FenceStreaming == 0 && !Ctx->IrqLive);
     Itf.ReleaseFrame(Rear, F.Index);
     ULONG StartsBeforeResume = Ctx->Starts;
@@ -1248,20 +1277,20 @@ static void TestNoFrames(void)
 {
     PMTK_CAMERA_CLIENT Rear = NULL;
     NTSTATUS S;
-    /* Packets arrive but the DMA never writes: every mux and layout fails. */
+    /* Packets arrive but no frame. */
     Fresh();
-    NoDma = 1;
+    FramesOnWait = 0;
     Resources(HUB_BASE_GPIO, 0, 0);
     CHECK(Pnp.EvtDevicePrepareHardware(Dev, &Res, &Res) == STATUS_SUCCESS);
     CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
     CHECK(Itf.Open(Ctx, 0, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
     S = Itf.Start(Rear);
-    CHECK(S == STATUS_IO_TIMEOUT);
+    CHECK(S == STATUS_IO_TIMEOUT && RegisterWrites == 1 && Register(0x1A006ADC) != 0);
     CHECK(Record()->Reason == MtkCameraHubDiagStartFailed && AllLow() && !CamDomainOn() && !M.Hang);
-    CHECK(Record()->FailStage == MtkCameraHubStageCoreBase + MtkHubStageCapture ||
-          Record()->FailStage == MtkCameraHubStageCoreBase + MtkHubStageCalibrate);
-    NoDma = 0;
-    CHECK(Itf.Start(Rear) == STATUS_SUCCESS);
+    CHECK(Record()->FailStage == MtkCameraHubStageCoreBase + MtkHubStageFirstFrame);
+    CHECK(Record()->Slots[0].Route >> 24 == 1 && (Record()->Capture & 0xFF) == 0);
+    FramesOnWait = 1;
+    CHECK(Itf.Start(Rear) == STATUS_SUCCESS && RegisterWrites == 1);
     Itf.Close(Rear);
     CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(Dev, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(Pnp.EvtDeviceReleaseHardware(Dev, &Res) == STATUS_SUCCESS && !Leaks());
@@ -1271,16 +1300,16 @@ static void TestNoFrames(void)
 
 static PMTK_CAMERA_CLIENT Streamer;
 static uint64_t LastSequence;
-static uint32_t FrameB;   /* the IMGO address frame B's start latched */
-static uint32_t Latched(void) { return *Cr(MtkCamCamsv, 0x420); }
-static void Dma(uint32_t Pa, uint8_t Value)
+/* The start of a frame, and its end after the DMA wrote Value, up to the ISR. */
+static void Sof(void) { CamsvSof(); RunIsr(0); }
+static void Done(uint8_t Value)
 {
-    int B = BufferByPa(Pa);
+    int B = BufferByPa(M.Latched);
     CHECK(B >= 0);
     if (B >= 0) memset(Buffers[B].Va, Value, Buffers[B].Bytes);
+    CamsvDone(); RunIsr(0);
 }
-static void SofB(void) { FrameB = Latched(); RunIsr(1u << 6); }
-static void DoneB(void) { Dma(FrameB, 0xB2); RunIsr(1u << 11); }
+static void DoneB(void) { Done(0xB2); }
 static void QueuedDpc(void) { if (Irq->DpcQueued) RunDpc(); }
 /* The client gets the next frame, once, from the buffer its DMA wrote. */
 static void Take(uint8_t Value)
@@ -1304,7 +1333,7 @@ enum { SofInDoneDpc, DoneInSofDpc, DoneDpcInSofIsr, SofDpcInDoneIsr, Interleavin
  * slip happened (At is within the routine). */
 static int Interleave(int Kind, int At)
 {
-    uint32_t Pa, Sofs, Dones, Discarded, Resyncs, Ready;
+    uint32_t Sofs, Dones, Discarded, Resyncs, Ready;
     unsigned Before = Failures, V;
     int Slipped;
 
@@ -1316,53 +1345,51 @@ static int Interleave(int Kind, int At)
     CHECK(Itf.Start(Streamer) == STATUS_SUCCESS);
     FramesOnWait = 0;
     LastSequence = 0;
+    Take(0x3C);   /* the frame the start waited for */
     Sofs = Ctx->Hub.Sofs; Dones = Ctx->Hub.Dones; Discarded = Ctx->Hub.Discarded; Resyncs = Ctx->Hub.Resyncs;
     Ready = ReadyCalls;
     Slip.At = At;
 
-    Pa = Latched(); Raise(1u << 6); Dma(Pa, 0xA1);
+    Sof(); RunDpcs();
+    Done(0xA1);
     switch (Kind) {
     case SofInDoneDpc:      /* B's start preempts the DPC of A's end */
-        Slip.Watch = WatchDpc; Slip.Action = SofB;
-        Raise(1u << 11);
+        Slip.Watch = WatchDpc; Slip.Action = Sof;
+        RunDpcs();
         Slip.Watch = WatchNone;
-        if (!Slip.Done) { SofB(); RunDpcs(); }
+        if (!Slip.Done) { Sof(); RunDpcs(); }
         Take(0xA1);
         DoneB(); RunDpcs();
         break;
     case DoneInSofDpc:      /* B's end preempts the DPC of B's start */
-        Raise(1u << 11);
+        RunDpcs();
         Take(0xA1);
-        FrameB = Latched();
+        Sof();
         Slip.Watch = WatchDpc; Slip.Action = DoneB;
-        Raise(1u << 6);
+        RunDpcs();
         Slip.Watch = WatchNone;
         if (!Slip.Done) { DoneB(); RunDpcs(); }
         break;
     case DoneDpcInSofIsr:   /* the DPC of A's end runs elsewhere during B's start ISR */
-        RunIsr(1u << 11);
-        FrameB = Latched();
         Slip.Watch = WatchIsr; Slip.Action = QueuedDpc;
-        RunIsr(1u << 6);
+        Sof();
         Slip.Watch = WatchNone;
         RunDpcs();
         Take(0xA1);
         DoneB(); RunDpcs();
         break;
     default:                /* the DPC of B's start runs elsewhere during B's end ISR */
-        Raise(1u << 11);
+        RunDpcs();
         Take(0xA1);
-        FrameB = Latched();
-        RunIsr(1u << 6);
-        Dma(FrameB, 0xB2);
+        Sof();
         Slip.Watch = WatchIsr; Slip.Action = QueuedDpc;
-        RunIsr(1u << 11);
+        DoneB();
         Slip.Watch = WatchNone;
         RunDpcs();
         break;
     }
     Take(0xB2);
-    for (V = 0xC3; V <= 0xD4; V += 0x11) { Pa = Latched(); Raise(1u << 6); Dma(Pa, (uint8_t)V); Raise(1u << 11); Take((uint8_t)V); }
+    for (V = 0xC3; V <= 0xD4; V += 0x11) { Sof(); RunDpcs(); Done((uint8_t)V); RunDpcs(); Take((uint8_t)V); }
     CHECK(Ctx->Hub.Sofs == Sofs + 4 && Ctx->Hub.Dones == Dones + 4 && ReadyCalls == Ready + 4);
     CHECK(Ctx->Hub.Discarded == Discarded && Ctx->Hub.Resyncs == Resyncs);
     CHECK(Ctx->Hub.NoBuffer == 0 && Ctx->Hub.ArmFailures == 0 && ReadyIrqlOk);
@@ -1497,7 +1524,7 @@ static void TestAuxiliary(void)
     CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(Dev, WdfPowerDeviceD3) == STATUS_SUCCESS && AuxPresence && AcpiCalls == 2);
     PresenceClient = NULL;
     CHECK(Itf.Open(Ctx, MTK_CAMERA_SLOT_REAR, ReadyCb, &ReadyCalls, &Rear) == STATUS_SUCCESS);
-    M.SensorPort = 2; M.SensorHalf = 1; M.SensorWc = 800;
+    M.SensorPort = 2; M.SensorWc = 800;
     CHECK(Itf.Start(Aux) == STATUS_SUCCESS);
     CHECK(!LensWrites && Itf.SetFlash(Aux, TRUE, 0) == STATUS_NOT_SUPPORTED);
     CHECK(SimulateFrame() && Itf.AcquireFrame(Aux, &Frame) == STATUS_SUCCESS && Frame.Bytes == 384000);

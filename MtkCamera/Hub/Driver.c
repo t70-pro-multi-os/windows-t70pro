@@ -121,6 +121,7 @@ static EVT_WDF_WORKITEM HubFlashWork;
 static EVT_WDF_IO_TARGET_QUERY_REMOVE HubSpmQueryRemove;
 
 static const WCHAR HubDiagValueName[] = L"MtkCameraHubDiag";
+static const WCHAR HubRegistersValueName[] = L"MtkCameraHubRegisters";
 
 /* ---- Time and cache ------------------------------------------------------ */
 
@@ -169,7 +170,7 @@ static VOID HubDiagFail(HUB_DEVICE *D, ULONG Stage, NTSTATUS Status) {
 }
 
 static uint32_t HubRoute(const MTK_CAM_ROUTE *R, uint8_t Found) {
-  return (uint32_t)R->Port | ((uint32_t)R->Half << 8) | ((uint32_t)R->Lanes << 16) | ((uint32_t)Found << 24);
+  return (uint32_t)R->Port | ((uint32_t)R->Lanes << 16) | ((uint32_t)Found << 24);
 }
 
 static VOID HubDiagSlot(const MTK_HUB *H, ULONG I, MTK_CAMERA_HUB_DIAG_SLOT *Slot) {
@@ -185,13 +186,24 @@ static VOID HubDiagSlot(const MTK_HUB *H, ULONG I, MTK_CAMERA_HUB_DIAG_SLOT *Slo
   Slot->Reserved = S->Desc ? S->Desc->CsiDataType : 0;
 }
 
+static NTSTATUS HubSetValue(HUB_DEVICE *D, PCWSTR Name, PVOID Data, ULONG Bytes, BOOLEAN Flush) {
+  PDEVICE_OBJECT Pdo = WdfDeviceWdmGetPhysicalDevice(D->Device);
+  UNICODE_STRING Value;
+  HANDLE Key = NULL;
+  NTSTATUS Status;
+  if (Pdo == NULL) return STATUS_NO_SUCH_DEVICE;
+  RtlInitUnicodeString(&Value, Name);
+  Status = IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key);
+  if (!NT_SUCCESS(Status)) return Status;
+  Status = ZwSetValueKey(Key, &Value, 0, REG_BINARY, Data, Bytes);
+  if (NT_SUCCESS(Status) && Flush) Status = ZwFlushKey(Key);
+  ZwClose(Key);
+  return Status;
+}
+
 static VOID HubDiagWrite(HUB_DEVICE *D, ULONG Reason, BOOLEAN Flush) {
   MTK_CAMERA_HUB_DIAG_RECORD *R = &D->Diag;
   const MTK_HUB *H = &D->Hub;
-  UNICODE_STRING Name;
-  PDEVICE_OBJECT Pdo;
-  HANDLE Key = NULL;
-  NTSTATUS Status;
   ULONG I;
 
   if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
@@ -225,7 +237,7 @@ static VOID HubDiagWrite(HUB_DEVICE *D, ULONG Reason, BOOLEAN Flush) {
     R->SocStage = (uint32_t)H->Soc.Stage | ((uint32_t)H->Soc.FailedStage << 8) | ((uint32_t)H->Soc.FailedStatus << 16);
     R->SocFailedValue = H->Soc.FailedValue;
     R->CamsvStatus = H->Soc.CamsvStatus;
-    R->Capture = (uint32_t)H->CaptureFound | ((uint32_t)H->CamMux << 8) | ((uint32_t)H->Layout << 16);
+    R->Capture = (uint32_t)H->CaptureFound | (MTK_CAM_CAM_MUX << 8) | (MTK_CAMERA_HUB_DIAG_LAYOUT << 16);
     R->Tries = (uint32_t)H->RouteTries | ((uint32_t)H->CaptureTries << 16);
     R->Lines = 0;
     for (I = 0; I < MtkHubLines; ++I) R->Lines |= (uint32_t)(H->Lines[I] != 0) << I;
@@ -242,22 +254,7 @@ static VOID HubDiagWrite(HUB_DEVICE *D, ULONG Reason, BOOLEAN Flush) {
   for (I = 0; I < 6; ++I) R->BufferPhysical[I] = I < D->BufferCount ? (uint32_t)D->BufferPa[I].QuadPart : 0;
   R->InterfaceRefs = (uint32_t)InterlockedCompareExchange(&D->InterfaceRefs, 0, 0);
   R->Opens = D->Opens; R->Closes = D->Closes;
-
-  Name.Buffer = (PWSTR)HubDiagValueName;
-  Name.Length = (USHORT)(sizeof(HubDiagValueName) - sizeof(WCHAR));
-  Name.MaximumLength = (USHORT)sizeof(HubDiagValueName);
-  Pdo = WdfDeviceWdmGetPhysicalDevice(D->Device);
-  if (Pdo == NULL) {
-    R->DiagWriteStatus = (uint32_t)STATUS_NO_SUCH_DEVICE;
-    return;
-  }
-  Status = IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key);
-  if (NT_SUCCESS(Status)) {
-    Status = ZwSetValueKey(Key, &Name, 0, REG_BINARY, R, (ULONG)sizeof(*R));
-    if (NT_SUCCESS(Status) && Flush) Status = ZwFlushKey(Key);
-    ZwClose(Key);
-  }
-  R->DiagWriteStatus = (uint32_t)Status;
+  R->DiagWriteStatus = (uint32_t)HubSetValue(D, HubDiagValueName, R, (ULONG)sizeof(*R), Flush);
 }
 
 /* A stage reached for the first time, or any stage of a start before the
@@ -456,7 +453,6 @@ static int HubWaitFrame(void *C, uint32_t TimeoutUs) {
   return KeWaitForSingleObject(&D->FrameEvent, Executive, KernelMode, FALSE, &Timeout) == STATUS_SUCCESS ? 0 : 1;
 }
 
-static void HubCacheClean(void *C, void *Address, uint32_t Bytes) { HubCacheMaintain((HUB_DEVICE *)C, Address, Bytes); }
 static void HubCacheInvalidate(void *C, void *Address, uint32_t Bytes) { HubCacheMaintain((HUB_DEVICE *)C, Address, Bytes); }
 
 static void HubLock(void *C) {
@@ -627,7 +623,7 @@ static NTSTATUS NTAPI HubQuery(PVOID Context, ULONG Slot, MTK_CAMERA_SENSOR_INFO
     Info->SensorId = S->Id;
     for (I = 0; I + 1 < sizeof(Info->Name) && S->Name[I]; ++I) Info->Name[I] = S->Name[I];
     Info->Width = W; Info->Height = H; Info->Stride = Stride; Info->Bytes = Bytes;
-    /* CAMSV IMGO packs RAW10 as a little-endian bit stream. */
+    /* MediaTek packs 10-bit Bayer low bits first (pixfmt-mtisp-sbggr10.rst, linux-media, 2019-12-19). */
     Info->Layout = MtkIspRawPacked10;
     Info->Order = (MTK_ISP_BAYER)S->Bayer;
     Info->BlackLevel = 64; Info->WhiteLevel = 1023;
@@ -651,13 +647,13 @@ static NTSTATUS NTAPI HubQuery(PVOID Context, ULONG Slot, MTK_CAMERA_SENSOR_INFO
 static NTSTATUS NTAPI HubOpen(PVOID Context, ULONG Slot, MTK_CAMERA_FRAME_READY *Ready, PVOID ReadyContext,
                               PMTK_CAMERA_CLIENT *Client) {
   HUB_DEVICE *D = Context;
-  uint32_t Bytes;
+  uint32_t W, H, Stride, Bytes;
   NTSTATUS Status = STATUS_SUCCESS;
   if (!Client || Slot >= MTK_CAMERA_SLOTS || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
   *Client = NULL;
   WdfWaitLockAcquire(D->Control, NULL);
   if (!D->CoreReady) Status = STATUS_DEVICE_NOT_READY;
-  else if (MtkCamHubBufferBytes(&D->Hub, Slot, &Bytes) != MtkHubOk || Bytes > D->BufferBytes)
+  else if (MtkCamHubMode(&D->Hub, Slot, &W, &H, &Stride, &Bytes) != MtkHubOk || Bytes > D->BufferBytes)
     Status = STATUS_NO_SUCH_DEVICE;
   else if (D->Clients[Slot].Open) Status = STATUS_DEVICE_BUSY;
   if (NT_SUCCESS(Status)) {
@@ -839,7 +835,7 @@ static NTSTATUS NTAPI HubStart(PMTK_CAMERA_CLIENT Client) {
   } else if (!D->InD0) {
     Status = STATUS_DEVICE_NOT_READY;
   } else if (D->Hub.Active == (int)Client->Slot) {
-    Status = D->Hub.Streaming ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+    Status = STATUS_SUCCESS;
   } else if (D->Hub.Active >= 0) {
     Status = STATUS_DEVICE_BUSY;
   } else {
@@ -858,15 +854,16 @@ static NTSTATUS NTAPI HubStart(PMTK_CAMERA_CLIENT Client) {
       D->FocusWait = 2;
       InterlockedExchange(&D->ActiveSlot, (LONG)Client->Slot);
       D->Streamed = TRUE;
-      /* Calibration accepted a frame written by the camera DMA. */
+      /* Start waited for a frame written by the camera DMA. */
       HubDiagStage(D, MtkCameraHubStageFrame);
     } else {
       ++D->StartFailures;
       HubDiagFail(D, MtkCameraHubStageCoreBase + D->Hub.FailedStage, Status);
+      if (D->Hub.RegistersValid)
+        HubSetValue(D, HubRegistersValueName, D->Hub.Registers, (ULONG)sizeof(D->Hub.Registers), FALSE);
     }
     HubDiagEvent(D, MtkCameraHubEventStart, (UCHAR)Client->Slot, (UCHAR)R, Status,
-                 (HubRoute(&D->Hub.Route[Client->Slot], 0) & 0xFFFFU) | ((uint32_t)D->Hub.CamMux << 16) |
-                 ((uint32_t)D->Hub.Layout << 24));
+                 D->Hub.Route[Client->Slot].Port | (MTK_CAM_CAM_MUX << 16) | (MTK_CAMERA_HUB_DIAG_LAYOUT << 24));
     HubDiagWrite(D, R == MtkHubOk ? MtkCameraHubDiagStart : MtkCameraHubDiagStartFailed, TRUE);
   }
   WdfWaitLockRelease(D->Control);
@@ -1146,10 +1143,10 @@ static NTSTATUS HubAllocateBuffers(HUB_DEVICE *D) {
   PHYSICAL_ADDRESS Low, High, Boundary;
   uint8_t *Va[MTK_HUB_BUFFERS_MAX];
   uint32_t Pa[MTK_HUB_BUFFERS_MAX];
-  uint32_t Bytes, Need = 0;
+  uint32_t W, H, Stride, Bytes, Need = 0;
   ULONG I;
   for (I = 0; I < D->Hub.SlotCount; ++I)
-    if (MtkCamHubBufferBytes(&D->Hub, I, &Bytes) == MtkHubOk && Bytes > Need) Need = Bytes;
+    if (MtkCamHubMode(&D->Hub, I, &W, &H, &Stride, &Bytes) == MtkHubOk && Bytes > Need) Need = Bytes;
   if (!Need) return STATUS_SUCCESS;
   D->BufferBytes = (Need + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
   Low.QuadPart = 0; High.QuadPart = 0xFFFFFFFFLL; Boundary.QuadPart = 0;
@@ -1174,14 +1171,13 @@ static NTSTATUS HubAllocateBuffers(HUB_DEVICE *D) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS HubTeardown(HUB_DEVICE *D) {
+static VOID HubTeardown(HUB_DEVICE *D) {
   ULONG I;
-  NTSTATUS Status = STATUS_SUCCESS;
   WdfWaitLockAcquire(D->Control, NULL);
   if (D->CoreReady) {
-    Status = HubStopLocked(D);
+    HubStopLocked(D);
     HubFlashLocked(D, FALSE, 0);
-    if (NT_SUCCESS(Status)) Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
+    MtkCamHubQuiesce(&D->Hub);
     D->CoreReady = FALSE;
   }
   WdfWaitLockRelease(D->Control);
@@ -1190,11 +1186,7 @@ static NTSTATUS HubTeardown(HUB_DEVICE *D) {
   for (I = 0; I < HUB_FUNCTION; ++I) HubCloseTarget(&D->Function[I]);
   for (I = 0; I < HUB_I2C; ++I) HubCloseTarget(&D->I2c[I]);
   for (I = 0; I < HUB_GPIO; ++I) HubCloseTarget(&D->Gpio[I]);
-  /* Match the DMA teardown order: no buffer can be recycled while
-   * CAMSV may still use its physical address. A failed final removal
-   * retains that allocation for the rest of this boot. */
-  if (!D->Hub.Soc.Streaming) HubFreeBuffers(D);
-  else if (NT_SUCCESS(Status)) Status = STATUS_DEVICE_HARDWARE_ERROR;
+  HubFreeBuffers(D);
   HubReleaseLease(D);
   for (I = 0; I < MtkCamRegions; ++I) {
     if (D->Map[I]) MmUnmapIoSpace(D->Map[I], MtkCamRegionLength[I]);
@@ -1202,7 +1194,6 @@ static NTSTATUS HubTeardown(HUB_DEVICE *D) {
   }
   D->MemoryCount = D->I2cCount = D->GpioCount = D->FunctionCount = 0;
   D->Interrupt = NULL;
-  return Status;
 }
 
 /* ---- PnP and power ------------------------------------------------------------ */
@@ -1214,7 +1205,6 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
   NTSTATUS Status;
   ULONG Slot;
   ++D->Diag.Prepares;
-  if (D->BufferCount) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   D->CacheLine = HubCacheLine();
   Status = HubResources(D, Raw, Translated);
   if (NT_SUCCESS(Status)) Status = HubOpenTargets(D);
@@ -1230,7 +1220,7 @@ static NTSTATUS HubPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESL
     Io.Soc.LeaseRead = HubLeaseRead; Io.Soc.LeaseWrite = HubLeaseWrite;
     Io.Soc.DelayUs = HubSocDelay; Io.Soc.Fence = HubSocFence;
     Io.Transfer = HubTransfer; Io.SetLine = HubSetLine; Io.ClockPin = HubClockPin; Io.DelayUs = HubDelayUs;
-    Io.WaitFrame = HubWaitFrame; Io.CacheClean = HubCacheClean; Io.CacheInvalidate = HubCacheInvalidate;
+    Io.WaitFrame = HubWaitFrame; Io.CacheInvalidate = HubCacheInvalidate;
     Io.Lock = HubLock; Io.Unlock = HubUnlock; Io.Marker = HubMarker;
     Status = MtkCamHubInitialize(&D->Hub, &Io,
         D->Gpio[MtkHubLineAuxDvdd] ? MTK_CAMERA_SLOTS : MTK_CAMERA_SLOT_AUX_REAR) == MtkHubOk ?
@@ -1310,26 +1300,26 @@ static NTSTATUS HubReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated) {
   BOOLEAN AuxLayout = D->I2cCount == HUB_I2C;
   UNREFERENCED_PARAMETER(Translated);
   ++D->Diag.Releases;
-  NTSTATUS Status = HubTeardown(D);
+  HubTeardown(D);
   D->Prepared = FALSE;
   if (AuxLayout)
     HubDiagEvent(D, MtkCameraHubEventPresence, MTK_CAMERA_SLOT_AUX_REAR, 0, HubSetAuxPresence(D, 0), 0);
   HubDiagWrite(D, MtkCameraHubDiagRelease, TRUE);
-  return (NTSTATUS)T70_TRACE_RESULT(Status);
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS HubD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     T70_TRACE_POWER(Previous);
   HUB_DEVICE *D = HubDevice(Device);
   ULONG Present = 0;
-  uint32_t AuxBytes;
+  uint32_t W, H, Stride, Bytes;
   UNREFERENCED_PARAMETER(Previous);
   ++D->Diag.D0Entries;
   WdfWaitLockAcquire(D->Control, NULL);
   D->IrqLive = TRUE;
   if (D->CoreReady && D->Hub.Active < 0 && MtkCamHubQuiesce(&D->Hub) == MtkHubOk &&
-      MtkCamHubBufferBytes(&D->Hub, MTK_CAMERA_SLOT_AUX_REAR, &AuxBytes) == MtkHubOk &&
-      AuxBytes <= D->BufferBytes)
+      MtkCamHubMode(&D->Hub, MTK_CAMERA_SLOT_AUX_REAR, &W, &H, &Stride, &Bytes) == MtkHubOk &&
+      Bytes <= D->BufferBytes)
     Present = 1;
   if (D->I2cCount == HUB_I2C) {
     NTSTATUS Status;
@@ -1339,6 +1329,9 @@ static NTSTATUS HubD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     HubDiagEvent(D, MtkCameraHubEventPresence, MTK_CAMERA_SLOT_AUX_REAR, (UCHAR)Present, Status, 0);
   }
   D->InD0 = TRUE;
+  /* A client resumed before the hub starts its stream from here. */
+  for (ULONG Slot = 0; Slot < MTK_CAMERA_SLOTS; ++Slot)
+    if (D->Clients[Slot].Open && D->Clients[Slot].Ready) D->Clients[Slot].Ready(D->Clients[Slot].ReadyContext);
   HubDiagStage(D, MtkCameraHubStageD0Entry);
   HubDiagWrite(D, MtkCameraHubDiagD0Entry, TRUE);
   WdfWaitLockRelease(D->Control);
@@ -1350,19 +1343,18 @@ static NTSTATUS HubD0Stopping(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
   HUB_DEVICE *D = HubDevice(Device);
   UNREFERENCED_PARAMETER(Target);
   ++D->Diag.D0Exits;
-  NTSTATUS Status = STATUS_SUCCESS;
   WdfWaitLockAcquire(D->Control, NULL);
   D->InD0 = FALSE;
   if (D->CoreReady) {
-    Status = HubStopLocked(D);
+    HubStopLocked(D);
     HubFlashLocked(D, FALSE, 0);
-    if (NT_SUCCESS(Status)) Status = HubStatus(MtkCamHubQuiesce(&D->Hub));
+    MtkCamHubQuiesce(&D->Hub);
   }
   /* The framework disconnects the interrupt after this callback returns. */
   D->IrqLive = FALSE;
   HubDiagWrite(D, MtkCameraHubDiagD0Exit, TRUE);
   WdfWaitLockRelease(D->Control);
-  return (NTSTATUS)T70_TRACE_RESULT(Status);
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 static NTSTATUS HubQueryRemove(WDFDEVICE Device) {

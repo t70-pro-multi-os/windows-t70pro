@@ -2,9 +2,11 @@
 #include "CameraSoc.h"
 
 /* Register facts: MT6789 scpsys/clock/smi/camera-isp sources of the vendor
- * kernel and the stock device tree; CSI receiver and CAMSV programming order
- * follow the MediaTek ISP7 (MT8188/MT8195) open drivers, whose offsets match
- * every isp6s offset the vendor kernel touches. */
+ * kernel and the stock device tree. The stock HAL programs SENINF, the CSI PHY
+ * and CAMSV from user space: those values and their order come from
+ * vendor/lib64/mt6789, SENINF and PHY from SeninfDrvImp in
+ * libcam.halsensor.so, CAMSV from libimageio_plat_drv.so as NormalSvIOPipe in
+ * libimageio_plat_pipe.so drives it. The function addresses are given below. */
 
 #define SOC_SIGNATURE 0x4d43534fu
 
@@ -47,7 +49,7 @@
 #define CAM_MUX_OPT 0x420u
 #define CAM_MUX_IRQ_STATUS 0x4A8u
 #define CAM_MUX_CHK_CTL_0 0x500u
-#define CAM_MUX_CHK_CTL_1 0x504u
+#define CAM_MUX_CHK_RES 0x508u
 #define SENINF_CTRL 0x200u
 #define CSI2_CTRL 0x210u
 #define CSI2_EN 0xA00u
@@ -72,20 +74,23 @@
 #define ANA_3 0x0Cu
 #define ANA_4 0x10u
 #define ANA_5 0x14u
+#define ANA_6 0x18u
+#define ANA_7 0x1Cu
 #define ANA_8 0x20u
 #define ANA_9 0x24u
 #define ANA_SETTING_0 0xF0u
-#define DPHY_TOP 0x2000u
-#define DPHY_LANE_EN 0x00u
-#define DPHY_LANE_SELECT 0x04u
-#define DPHY_CLOCK_LANE0 0x10u
-#define DPHY_DATA_LANE0 0x20u
-/* CAMSV, per 4 KiB instance */
+#define ANA_HALF_B 0x1000u
+#define DPHY_LANE_EN 0x2000u
+#define DPHY_LANE_SELECT 0x2004u
+#define DPHY_CLOCK_LANE0 0x2010u
+#define DPHY_DATA_LANE0 0x2020u
+/* CAMSV2 */
 #define SV_MODULE_EN 0x010u
 #define SV_FMT_SEL 0x014u
 #define SV_INT_EN 0x018u
 #define SV_INT_STATUS 0x01Cu
 #define SV_SW_CTL 0x020u
+#define SV_RCNT_INC 0x02Cu
 #define SV_CLK_EN 0x030u
 #define SV_PAK 0x04Cu
 #define SV_TG_SEN_MODE 0x130u
@@ -94,10 +99,16 @@
 #define SV_TG_GRAB_LIN 0x13Cu
 #define SV_TG_FRMSIZE_ST 0x168u
 #define SV_TG_INTER_ST 0x16Cu
-#define SV_TG_TIME_STAMP 0x1A0u
-#define SV_DMA_SOFT_RST 0x400u
+#define SV_TG_SUB_PERIOD 0x1A4u
 #define SV_IMGO_BASE 0x420u
-#define SV_IMGO_XSIZE 0x42Cu
+#define SV_IMGO_OFST 0x428u
+#define SV_IMGO_XSIZE 0x430u
+#define SV_IMGO_YSIZE 0x434u
+#define SV_IMGO_STRIDE 0x438u
+#define SV_IMGO_CON 0x43Cu
+#define SV_IMGO_CON2 0x440u
+#define SV_IMGO_CON3 0x444u
+#define SV_IMGO_CROP 0x448u
 #define SV_FBC_CTL1 0xA00u
 #define SV_FBC_CTL2 0xA04u
 #define SV_EN_TG (1u << 0)
@@ -106,7 +117,7 @@
 #define SV_EN_DB (1u << 30)
 #define SV_INT_ENABLE 0x31871u
 #define SV_INT_SOF (1u << 6)
-#define SV_INT_DONE ((1u << 11) | (1u << 12))
+#define SV_INT_DONE (1u << 12)   /* SW pass1 done, the one stock waits for (waitBufReady, 0x10f930) */
 #define SV_INT_ERROR ((1u << 4) | (1u << 5) | (1u << 16))
 #define SV_INT_OVERRUN (1u << 17)
 /* larb13 */
@@ -153,6 +164,17 @@ static MTK_CAM_STATUS LWr(MTK_CAM_SOC *C, unsigned Region, unsigned Offset, uint
 {
     return C->Io.LeaseWrite(C->Io.Context, Region, Offset, V) ? MtkCamIoError : MtkCamOk;
 }
+/* One field write; Clear ~0 replaces the register without reading it. */
+typedef struct { uint16_t Offset; uint32_t Clear, Set; } FIELD;
+static MTK_CAM_STATUS Apply(MTK_CAM_SOC *C, unsigned Region, unsigned Base, const FIELD *F, unsigned Count)
+{
+    MTK_CAM_STATUS S = MtkCamOk; unsigned I;
+    for (I = 0; S == MtkCamOk && I < Count; I++)
+        S = Fail(C, F[I].Clear == ~0u ? Wr(C, Region, Base + F[I].Offset, F[I].Set)
+                                      : Rmw(C, Region, Base + F[I].Offset, F[I].Clear, F[I].Set), Base + F[I].Offset);
+    return S;
+}
+#define APPLY(C, Region, Base, F) Apply(C, Region, Base, F, sizeof(F) / sizeof((F)[0]))
 /* Polls until (value & Mask) == Want. */
 static MTK_CAM_STATUS Poll(MTK_CAM_SOC *C, int Lease, unsigned Region, unsigned Offset,
     uint32_t Mask, uint32_t Want, unsigned TimeoutUs)
@@ -308,7 +330,6 @@ MTK_CAM_STATUS MtkCamSocPowerOff(MTK_CAM_SOC *C)
     if (!Ready(C) || C->Streaming || C->Stream.Route.Port != 0xFF) return MtkCamInvalid;
     if (!C->PowerStarted) return MtkCamOk;
     Stage(C, MtkCamStagePowerOff);
-    C->FailedStatus = MtkCamOk;
 #define KEEP(X) do { S = (X); if (S != MtkCamOk && First == MtkCamOk) First = Fail(C, S, Pwr); } while (0)
     /* Camera blocks are reachable only while the domain is fully on. */
     if (C->Powered) KEEP(Wr(C, MtkCamCamsys, 4, CG_CAPTURE | CG_LARB13 | CG_LARB14));
@@ -344,42 +365,38 @@ MTK_CAM_STATUS MtkCamSocMclk(MTK_CAM_SOC *C, unsigned Tg, int On)
     return Fail(C, S, Tg);
 }
 
-uint32_t MtkCamSocSeninf(const MTK_CAM_ROUTE *R) { return R->Port * 2u + (R->Half == 2 ? 1u : 0u); }
+/* Bytes of a line as IMGO writes it (_queryXsize_imgo, 0x1b61ac). */
+static uint32_t LineBytes(const MTK_CAM_STREAM *T) { return (T->Width * 10u / 8u + 7u) & ~7u; }
 
 MTK_CAM_STATUS MtkCamSocValidate(const MTK_CAM_STREAM *T)
 {
     const MTK_CAM_ROUTE *R;
     if (!T) return MtkCamInvalid;
     R = &T->Route;
-    if (R->Port > 2 || R->Half > 2 || R->PixelMode > 2) return MtkCamInvalid;
-    if (R->Half == 0 ? R->Lanes != 4 : (R->Lanes != 1 && R->Lanes != 2)) return MtkCamInvalid;
+    if (R->Port > 2 || (R->Lanes != 1 && R->Lanes != 2 && R->Lanes != 4)) return MtkCamInvalid;
     if (T->Width < 64 || T->Width > 8192 || T->Height < 64 || T->Height > 8192 || (T->Width & 7)) return MtkCamInvalid;
-    if (T->Stride & 15u || T->Stride < T->Width * 10u / 8u || T->Stride > 0x10000u) return MtkCamInvalid;
-    if (T->DataType != 0x2B || T->CamMux < 3 || T->CamMux > 12 || T->Camsv > 2 || T->ImgoLayout > 1) return MtkCamInvalid;
-    if (!T->LaneMbps || T->LaneMbps > 2500) return MtkCamInvalid;
+    if (T->Stride & 15u || T->Stride < LineBytes(T) || T->Stride > 0xFFF0u) return MtkCamInvalid;
+    if (T->DataType != 0x2B || !T->LaneMbps || T->LaneMbps > 2500) return MtkCamInvalid;
     return MtkCamOk;
 }
 
-/* Analog PHY half: initial analog settings from the family driver. */
-static MTK_CAM_STATUS PhyInit(MTK_CAM_SOC *C, unsigned B)
-{
-    MTK_CAM_STATUS S = Rmw(C, MtkCamPhy, B + ANA_1, 0x70777u, (4u << 0) | (4u << 4) | (8u << 8) | (2u << 16));
-    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, B + ANA_2, 0x77031F1Fu, (4u << 28) | (4u << 24) | 0x10u | (0x10u << 8));
-    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, B + ANA_3, 0x1F1Fu, 0x10u | (0x10u << 8));
-    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, B + ANA_4, 0x1F1Fu, 0x10u | (0x10u << 8));
-    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, B + ANA_5, 0xFF7Fu, 3u | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
-    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, B + ANA_9, 0xFFFF0000u, 0x3003u << 16);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, B + ANA_SETTING_0, 3u << 16, 2u << 16);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, B + ANA_0, (1u << 21) | (1u << 22), 0);
-    return S;
-}
-static MTK_CAM_STATUS PhyRoute(MTK_CAM_SOC *C, unsigned B, int FourLane, int HalfA)
-{
-    uint32_t Set = FourLane ? (0x7u << 8) | (HalfA ? (1u << 14) : 0) : (1u << 13);
-    MTK_CAM_STATUS S = Rmw(C, MtkCamPhy, B + ANA_0, (1u << 20) | (0x7u << 8) | (0x7u << 12), Set);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, B + ANA_5, 0xFu << 8, 1u << 8);
-    return S;
-}
+/* One half of the port's analog PHY before power-on: phyA_init (0x5c3a0),
+ * then phyA_setting (0x5cda0) for one 4-lane port. ANA_2..4 carry the
+ * termination trim of an unfused part. */
+static const FIELD PhyInit[] = {
+    {ANA_1, 0x00070F77u, 0x00020844u}, {ANA_5, 0x0000FF7Fu, 0x00000077u}, {ANA_9, 0xFFFF0000u, 0x30030000u},
+    {ANA_SETTING_0, 0x00030000u, 0x00020000u}, {ANA_2, 0x77031F1Fu, 0x44001010u}, {ANA_3, 0x00001F1Fu, 0x00001010u},
+    {ANA_4, 0x00001F1Fu, 0x00001010u}, {ANA_0, 0x00600000u, 0}, {ANA_6, 0x3F3F3F3Fu, 0x00090909u},
+    {ANA_7, 0x3F3F3F3Fu, 0x00090909u}
+};
+static const FIELD PhySetting[] = {
+    {ANA_0, 0x00107700u, 0x00000700u}, {ANA_5, 0x0000FF7Fu, 0x00000045u}
+};
+/* dphy_setting (0x5d980): lanes of a 4-lane port, also with fewer in use. */
+static const FIELD LaneSetting[] = {
+    {DPHY_LANE_SELECT, 0x00777707u, 0x00403102u}, {DPHY_LANE_EN, 0x00000F03u, 0x00000F01u}, {DPHY_LANE_SELECT, 0, 1u << 31}
+};
+/* phyA_power_on (0x5a080) */
 static MTK_CAM_STATUS PhyPower(MTK_CAM_SOC *C, unsigned B)
 {
     MTK_CAM_STATUS S = Rmw(C, MtkCamPhy, B + ANA_8, 0x3Fu << 16, 0);
@@ -400,177 +417,186 @@ static MTK_CAM_STATUS PhyOff(MTK_CAM_SOC *C, unsigned B)
     if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, B + ANA_0, 3u, 0);
     return S;
 }
-static void Halves(const MTK_CAM_ROUTE *R, unsigned *Base, unsigned *Count)
-{
-    Base[0] = R->Port * 0x4000u + (R->Half == 2 ? 0x1000u : 0);
-    Base[1] = R->Port * 0x4000u + 0x1000u;
-    *Count = R->Half == 0 ? 2u : 1u;
-}
 
-#define SETTLE_DATA 0x15u  /* at the 208 MHz SENINF clock */
-#define SETTLE_CLOCK 0x09u
-#define HS_TRAIL 0x08u
-#define TRAIL_LIMIT_MBPS 1450u
+/* Data lanes: settle, trail and prepare time. The stock HAL writes 0x20, 0x17
+ * and 2 (dphy_init, 0x5e240) for SENINF at 286 MHz: the preloader puts its
+ * muxes on NPUPLL (CLK_CFG_10/11, clk-mt6789.c seninf_parents). SENINF runs
+ * from a 208 MHz tap of UNIVPLL here, which the sensor clock needs anyway,
+ * so settle and trail are the same 112 ns and 80 ns in 208 MHz clocks. Bit 29
+ * (trail enable) is set below 800 Mbps. */
+#define DATA_LANE_TIMING ((0x17u << 16) | (0x11u << 8) | 2u)
+#define DATA_LANE_TRAIL_EN (1u << 29)
 
-MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *C, const MTK_CAM_STREAM *T, unsigned SignalUs)
+MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *C, const MTK_CAM_STREAM *T)
 {
-    const MTK_CAM_ROUTE *R; unsigned Sen, Mux, N, Base, Half[2], Halfs, I, Waited;
-    uint32_t V = 0, Count0, Irq, Last, Lane; MTK_CAM_STATUS S;
+    /* csi2_setting (0x5ba00), top_setting (0x5bc70), setSeninfMuxCtrl (0x5ac00)
+     * and setSeninfCamMuxVC (0x5a1c0); 4 pixels per clock. */
+    static const FIELD CsiInit[] = {
+        {CSI2_DBG_CTRL, 0, 1u << 17}, {CSI2_RESYNC_MERGE, 0, 1u << 8}, {CSI2_OPT, 1u, 0}
+    };
+    static const FIELD CsiEnable[] = {{CSI2_HDR_MODE_0, 0x7FFu, 0}, {CSI2_CTRL, 0, 1u}, {SENINF_CTRL, 0, 1u}};
+    static const FIELD MuxInit[] = {
+        {MUX_CTRL_1, 0x30Fu, 8u | (2u << 8)}, {MUX_OPT, 3u << 16, 0}, {MUX_CTRL_0, 0, 6u}, {MUX_CTRL_0, 6u, 0}
+    };
+    const unsigned N = MTK_CAM_CAM_MUX;
+    unsigned Sen, Base, Phy, Mux, I; uint32_t Lane; MTK_CAM_STATUS S;
     if (!Ready(C) || !C->Powered || C->Streaming || C->Stream.Route.Port != 0xFF) return MtkCamInvalid;
     if (MtkCamSocValidate(T) != MtkCamOk) return MtkCamInvalid;
     C->FailedStatus = MtkCamOk;
-    R = &T->Route; Sen = MtkCamSocSeninf(R); Mux = Sen; N = T->CamMux; Base = Sen * 0x1000u;
-    Halves(R, Half, &Halfs);
+    /* Port n feeds SENINF 2n, which feeds SENINF mux 2n. */
+    Sen = T->Route.Port * 2u; Base = Sen * 0x1000u; Phy = T->Route.Port * 0x4000u; Mux = 8u * (Sen % 4u);
     /* From here Stop undoes whatever was programmed. */
     C->Stream = *T;
 
     Stage(C, MtkCamStageCsiReset);
     S = Rmw(C, MtkCamSeninf, Base + CSI2_CTRL, 0, 1u << 4);
     if (S == MtkCamOk) { C->Io.DelayUs(C->Io.Context, 1); S = Rmw(C, MtkCamSeninf, Base + CSI2_CTRL, 1u << 4, 0); }
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Mux * 0x1000u + MUX_CTRL_0, 0, 1u << 2);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Mux * 0x1000u + MUX_CTRL_0, 1u << 2, 0);
     for (I = 0; S == MtkCamOk && I < 8; I++) S = Wr(C, MtkCamSeninf, Base + CSI2_S0_DI_CTRL + 4u * I, 0);
     for (I = 0; S == MtkCamOk && I < 4; I++) S = Wr(C, MtkCamSeninf, Base + CSI2_CH0_CTRL + 4u * I, 0);
     /* VC0, the stream's data type, interleave mode 1; group S0 on channel 0. */
     if (S == MtkCamOk) S = Wr(C, MtkCamSeninf, Base + CSI2_S0_DI_CTRL, 0x11u | ((uint32_t)T->DataType << 16));
     if (S == MtkCamOk) S = Wr(C, MtkCamSeninf, Base + CSI2_CH0_CTRL, 1u << 8);
-    if (S != MtkCamOk) return Fail(C, S, 0);
+    if (S != MtkCamOk) return Fail(C, S, Base);
 
     Stage(C, MtkCamStagePhy);
-    for (I = 0; I < Halfs; I++) { S = PhyInit(C, Half[I]); if (S != MtkCamOk) return Fail(C, S, Half[I]); }
-    Lane = (SETTLE_DATA << 16) | (HS_TRAIL << 8) | 2u | (T->LaneMbps < TRAIL_LIMIT_MBPS ? (1u << 29) : 0);
-    for (I = 0; I < 4; I++) {
-        S = Wr(C, MtkCamPhy, R->Port * 0x4000u + DPHY_TOP + DPHY_DATA_LANE0 + 4u * I, Lane);
-        if (S != MtkCamOk) return Fail(C, S, I);
-    }
-    for (I = 0; I < 2; I++) {
-        S = Rmw(C, MtkCamPhy, R->Port * 0x4000u + DPHY_TOP + DPHY_CLOCK_LANE0 + 4u * I, 0xFFu << 16, SETTLE_CLOCK << 16);
-        if (S != MtkCamOk) return Fail(C, S, I);
-    }
+    S = APPLY(C, MtkCamPhy, Phy, PhyInit);
+    if (S == MtkCamOk) S = APPLY(C, MtkCamPhy, Phy + ANA_HALF_B, PhyInit);
+    Lane = DATA_LANE_TIMING | (T->LaneMbps < 800u ? DATA_LANE_TRAIL_EN : 0);
+    for (I = 0; S == MtkCamOk && I < 4; I++)
+        S = Rmw(C, MtkCamPhy, Phy + DPHY_DATA_LANE0 + 4u * I, DATA_LANE_TRAIL_EN | 0xFFFFFFu, Lane);
+    for (I = 0; S == MtkCamOk && I < 2; I++) S = Rmw(C, MtkCamPhy, Phy + DPHY_CLOCK_LANE0 + 4u * I, 0xFFu << 16, 0);
+    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, Phy + 0x3018u, 0, 1u << 4);
+    if (S != MtkCamOk) return Fail(C, S, Phy);
 
     Stage(C, MtkCamStageCsi);
-    S = Rmw(C, MtkCamSeninf, Base + CSI2_DBG_CTRL, 0, 1u << 17);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Base + CSI2_RESYNC_MERGE, 0, 1u << 8);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Base + CSI2_OPT, 1u, 0);
-    if (S == MtkCamOk) S = Wr(C, MtkCamSeninf, Base + CSI2_EN, (1u << R->Lanes) - 1u);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Base + CSI2_HDR_MODE_0, 0x7FFu, 0);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Base + CSI2_CTRL, 0, 1u);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Base + SENINF_CTRL, 0, 1u);
-    /* D-PHY on this port, split A/B mode unless the port runs as one 4-lane port. */
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, TOP_PHY_CTRL + 4u * R->Port, (3u << 8) | 3u,
-                               (R->Half == 0 ? 0u : 2u << 8) | 1u);
-    if (S != MtkCamOk) return Fail(C, S, 0);
+    S = APPLY(C, MtkCamSeninf, Base, CsiInit);
+    if (S == MtkCamOk) S = Wr(C, MtkCamSeninf, Base + CSI2_EN, (1u << T->Route.Lanes) - 1u);
+    if (S == MtkCamOk) S = APPLY(C, MtkCamSeninf, Base, CsiEnable);
+    /* D-PHY on this port, not split. */
+    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, TOP_PHY_CTRL + 4u * T->Route.Port, 3u, 1u);
+    if (S != MtkCamOk) return Fail(C, S, Base);
 
     Stage(C, MtkCamStagePhy);
-    for (I = 0; I < Halfs; I++) {
-        S = PhyRoute(C, Half[I], R->Half == 0, I == 0 && R->Half != 2);
-        if (S == MtkCamOk) S = PhyPower(C, Half[I]);
-        if (S != MtkCamOk) return Fail(C, S, Half[I]);
-    }
-    S = Wr(C, MtkCamPhy, R->Port * 0x4000u + DPHY_TOP + DPHY_LANE_SELECT, R->Half == 0 ? 0x80403102u : 0x80532041u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamPhy, R->Port * 0x4000u + DPHY_TOP + DPHY_LANE_EN, R->Half == 0 ? 0xF01u : 0xF03u);
-    if (S != MtkCamOk) return Fail(C, S, 0);
+    S = APPLY(C, MtkCamPhy, Phy, PhySetting);
+    if (S == MtkCamOk) S = Rmw(C, MtkCamPhy, Phy + ANA_0, 0, 1u << 14);
+    if (S == MtkCamOk) S = APPLY(C, MtkCamPhy, Phy + ANA_HALF_B, PhySetting);
+    if (S == MtkCamOk) S = PhyPower(C, Phy);
+    if (S == MtkCamOk) S = PhyPower(C, Phy + ANA_HALF_B);
+    if (S == MtkCamOk) S = APPLY(C, MtkCamPhy, Phy, LaneSetting);
+    if (S != MtkCamOk) return Fail(C, S, Phy);
 
     Stage(C, MtkCamStageSeninfMux);
-    S = Rmw(C, MtkCamSeninf, Mux * 0x1000u + MUX_CTRL_0, 0, 1u);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Mux * 0x1000u + MUX_CTRL_1, 0x30Fu, 8u | ((uint32_t)R->PixelMode << 8));
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Mux * 0x1000u + MUX_OPT, 3u << 16, 0);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Mux * 0x1000u + MUX_CTRL_0, 0, 6u);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Mux * 0x1000u + MUX_CTRL_0, 6u, 0);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, TOP_MUX_CTRL + 4u * (Mux / 4u), 0xFu << (8u * (Mux % 4u)), Sen << (8u * (Mux % 4u)));
-    if (S != MtkCamOk) return Fail(C, S, Mux);
+    S = APPLY(C, MtkCamSeninf, Base, MuxInit);
+    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, TOP_MUX_CTRL + 4u * (Sen / 4u), 0xFu << Mux, Sen << Mux);
+    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, Base + MUX_CTRL_0, 0, 1u);
+    if (S != MtkCamOk) return Fail(C, S, Base);
 
     Stage(C, MtkCamStageCamMux);
-    S = Wr(C, MtkCamSeninf, CAM_MUX_OPT + 4u * N, 3u | ((uint32_t)T->DataType << 16));
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, CAM_MUX_CTRL + 4u * (N / 4u), 0xFu << (8u * (N % 4u)), Mux << (8u * (N % 4u)));
-    if (S == MtkCamOk) S = Wr(C, MtkCamSeninf, CAM_MUX_CHK_CTL_1 + 0x10u * N, (T->Height << 16) | T->Width);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, CAM_MUX_CHK_CTL_0 + 0x10u * N, 3u, R->PixelMode);
+    S = Rmw(C, MtkCamSeninf, CAM_MUX_CTRL + 4u * (N / 4u), 0xFu << (8u * (N % 4u)), Sen << (8u * (N % 4u)));
+    if (S == MtkCamOk) S = Wr(C, MtkCamSeninf, CAM_MUX_OPT + 4u * N, 3u | ((uint32_t)T->DataType << 16));
+    if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, CAM_MUX_CHK_CTL_0 + 0x10u * N, 3u, 2u);
     if (S == MtkCamOk) S = Rmw(C, MtkCamSeninf, CAM_MUX_EN, 0, 1u << N);
     if (S == MtkCamOk) S = Wr(C, MtkCamSeninf, CAM_MUX_IRQ_STATUS, 3u << (2u * N));
-    if (S != MtkCamOk) return Fail(C, S, N);
-
-    /* Packets of the expected type must arrive on this port. */
-    Stage(C, MtkCamStageSignal);
-    S = Wr(C, MtkCamSeninf, Base + CSI2_IRQ_STATUS, 0xFFFFFFFFu);
-    if (S == MtkCamOk) S = Rd(C, MtkCamSeninf, Base + CSI2_PACKET_COUNT, &Count0);
-    if (S != MtkCamOk) return Fail(C, S, 0);
-    for (Waited = 0;; Waited += 1000u) {
-        S = Rd(C, MtkCamSeninf, Base + CSI2_PACKET_COUNT, &V);
-        if (S == MtkCamOk) S = Rd(C, MtkCamSeninf, Base + CSI2_IRQ_STATUS, &Irq);
-        if (S == MtkCamOk) S = Rd(C, MtkCamSeninf, Base + CSI2_LAST_PACKET, &Last);
-        if (S != MtkCamOk) return Fail(C, S, V);
-        if (V != Count0 && (Irq & (0xFu << 8)) && (Last & 0xFFu) == T->DataType &&
-            (Last >> 16) == T->Width * 10u / 8u) return MtkCamOk;
-        if (Waited >= SignalUs) return Fail(C, MtkCamNoSignal, Irq);
-        C->Io.DelayUs(C->Io.Context, 1000);
-    }
-}
-
-static unsigned SvBase(const MTK_CAM_SOC *C) { return C->Stream.Camsv * 0x1000u; }
-static unsigned ImgoReg(const MTK_CAM_SOC *C, unsigned Index)
-{
-    /* XSIZE, YSIZE, STRIDE, CON, CON2, CON3 */
-    return SvBase(C) + SV_IMGO_XSIZE + (C->Stream.ImgoLayout ? 4u : 0u) + 4u * Index;
+    return Fail(C, S, CAM_MUX_CTRL);
 }
 
 static MTK_CAM_STATUS CamsvReset(MTK_CAM_SOC *C)
 {
-    unsigned B = SvBase(C); MTK_CAM_STATUS S;
+    MTK_CAM_STATUS S, Idle;
     Stage(C, MtkCamStageCamsvReset);
-    S = Wr(C, MtkCamCamsv, B + SV_SW_CTL, 0);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_SW_CTL, 1);
+    S = Wr(C, MtkCamCamsv, SV_SW_CTL, 0);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_SW_CTL, 1);
     if (S != MtkCamOk) return Fail(C, S, 0);
-    S = Poll(C, 0, MtkCamCamsv, B + SV_SW_CTL, 3u, 3u, 5000); if (S != MtkCamOk) return S;
-    S = Wr(C, MtkCamCamsv, B + SV_SW_CTL, 4);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_SW_CTL, 0);
-    return Fail(C, S, 0);
+    /* The reset follows even when the DMA does not report idle within 3 ms
+     * (isp_6s/camera_isp.c ISP_StopSVHW). */
+    Idle = Poll(C, 0, MtkCamCamsv, SV_SW_CTL, 3u, 3u, 3000);
+    S = Wr(C, MtkCamCamsv, SV_SW_CTL, 4);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_SW_CTL, 0);
+    return S != MtkCamOk ? Fail(C, S, 0) : Idle;
 }
 
-MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address)
+static int BufferFits(const MTK_CAM_STREAM *T, uint32_t Address)
 {
-    const MTK_CAM_STREAM *T = &C->Stream; unsigned B; uint32_t Bytes, V; MTK_CAM_STATUS S;
-    if (!Ready(C) || !C->Powered || C->Streaming || C->Stream.Route.Port == 0xFF) return MtkCamInvalid;
-    if (!Address || (Address & 15u) || (uint64_t)Address + (uint64_t)T->Stride * T->Height > 0x100000000ull)
-        return MtkCamInvalid;
-    B = SvBase(C); Bytes = T->Width * 10u / 8u;
+    return Address && !(Address & 15u) && (uint64_t)Address + (uint64_t)T->Stride * T->Height <= 0x100000000ull;
+}
+
+/* RAW10 packed, 4 pixels per clock. Registers without a public name keep
+ * their offsets. */
+MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *C, uint32_t Address, uint8_t *Frame)
+{
+    static const FIELD Top[] = {        /* TG 0x109450, TOP 0x10a3a0, FBC 0x1102a0 */
+        {SV_TG_SEN_MODE, 0x00062003u, 0x00012000u}, {SV_TG_SUB_PERIOD, ~0u, 0}, {SV_TG_VF_CON, 2u, 0},
+        {SV_MODULE_EN, 0x31FF0048u, SV_EN_DB | SV_EN_PAK | SV_EN_TG}, {0x05C, 1u, 0}, {0x058, 0x80u, 0},
+        {SV_FMT_SEL, ~0u, 1u}, {SV_INT_EN, ~0u, SV_INT_ENABLE}, {SV_PAK, 0x7Fu, 0x49u}, {0x2D0, 0x1F0000u, 0x0E0000u},
+        {0x800, ~0u, 0}, {0x7B0, 1u << 31, 0}, {0x7C4, ~0u, ~0u}, {0x418, 0, 0x61000000u},
+        {SV_FBC_CTL1, ~0u, 0}, {SV_FBC_CTL1, 0, 0x800u}
+    };
+    static const FIELD Dma[] = {        /* 0x10ccd0 */
+        {SV_IMGO_CROP, ~0u, 0}, {SV_IMGO_CON, ~0u, 0x80000080u}, {SV_IMGO_CON2, ~0u, 0x00400030u},
+        {SV_IMGO_CON3, ~0u, 0x00200010u}, {SV_IMGO_OFST, ~0u, 0},
+        /* enables of the TG, the frame buffer control (0x110500) and the DMA (0x10da90) */
+        {SV_TG_SEN_MODE, 0, 1u}, {SV_FBC_CTL1, 0xFF000000u, 0}, {SV_FBC_CTL1, 0, 0x8000u}, {SV_FBC_CTL1, 0, 0x400u},
+        {SV_MODULE_EN, 0, SV_EN_IMGO}
+    };
+    static const FIELD Run[] = {        /* 0x10bb60 */
+        {SV_CLK_EN, 0, 0x8005u}, {SV_MODULE_EN, SV_EN_DB, 0}, {SV_MODULE_EN, 0, SV_EN_DB}, {SV_TG_VF_CON, 0, 1u}
+    };
+    const MTK_CAM_STREAM *T = &C->Stream; MTK_CAM_STATUS S;
+    if (!Ready(C) || !C->Powered || C->Streaming || T->Route.Port == 0xFF || !BufferFits(T, Address)) return MtkCamInvalid;
     S = CamsvReset(C); if (S != MtkCamOk) return S;
     Stage(C, MtkCamStageCamsv);
     C->Streaming = 1; /* Stop must undo the TG from here */
-    S = Wr(C, MtkCamCamsv, B + SV_MODULE_EN, SV_EN_TG);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_TG_SEN_MODE, (1u << 16) | ((uint32_t)T->Route.PixelMode << 4));
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_TG_VF_CON, 0);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_TG_GRAB_PXL, T->Width << 16);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_TG_GRAB_LIN, T->Height << 16);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_FMT_SEL, 1u);  /* RAW10 */
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_PAK, 6u);      /* packed RAW10 */
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_INT_EN, SV_INT_ENABLE);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, ImgoReg(C, 0), Bytes - 1u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, ImgoReg(C, 1), T->Height - 1u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, ImgoReg(C, 2), T->Stride);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, ImgoReg(C, 3), 0x80000100u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, ImgoReg(C, 4), 0x00400020u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, ImgoReg(C, 5), 0x00800060u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_IMGO_BASE, Address);
-    if (S != MtkCamOk) return Fail(C, S, 0);
-    /* The DMA geometry must hold what was written. */
-    S = Rd(C, MtkCamCamsv, ImgoReg(C, 0), &V); if (S != MtkCamOk || V != Bytes - 1u) return Fail(C, S ? S : MtkCamIoError, V);
-    S = Rd(C, MtkCamCamsv, ImgoReg(C, 2), &V); if (S != MtkCamOk || V != T->Stride) return Fail(C, S ? S : MtkCamIoError, V);
-    S = Wr(C, MtkCamCamsv, B + SV_MODULE_EN, SV_EN_TG | SV_EN_PAK | SV_EN_IMGO);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_FBC_CTL1, 0);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_CLK_EN, 0x8005u);
-    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, B + SV_MODULE_EN, SV_EN_TG | SV_EN_PAK | SV_EN_IMGO | SV_EN_DB);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamCamsv, B + SV_TG_SEN_MODE, 0, 1u);
-    if (S == MtkCamOk) S = Rmw(C, MtkCamCamsv, B + SV_TG_VF_CON, 0, 1u);
+    S = APPLY(C, MtkCamCamsv, 0, Top);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_PXL, T->Width << 16);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_TG_GRAB_LIN, T->Height << 16);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_XSIZE, LineBytes(T) - 1u);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_YSIZE, T->Height - 1u);
+    if (S == MtkCamOk) S = Wr(C, MtkCamCamsv, SV_IMGO_STRIDE, T->Stride | 0x08070000u);
+    if (S == MtkCamOk) S = APPLY(C, MtkCamCamsv, 0, Dma);
+    if (S == MtkCamOk) S = MtkCamSocArm(C, Address, Frame);
+    if (S == MtkCamOk) S = APPLY(C, MtkCamCamsv, 0, Run);
     if (S != MtkCamOk) return Fail(C, S, 0);
     Stage(C, MtkCamStageFrame);
     return MtkCamOk;
 }
 
-MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *C, uint32_t Address)
+/* Stock enqueueHwBuf (0x113280): the address, then one more buffer for the
+ * frame buffer control. The DMA latches the address at the start of frame. */
+MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *C, uint32_t Address, uint8_t *Frame)
 {
-    if (!Ready(C) || !C->Streaming || !Address || (Address & 15u) ||
-        (uint64_t)Address + (uint64_t)C->Stream.Stride * C->Stream.Height > 0x100000000ull) return MtkCamInvalid;
-    return Wr(C, MtkCamCamsv, SvBase(C) + SV_IMGO_BASE, Address);
+    MTK_CAM_STATUS S; uint32_t Count;
+    if (!Ready(C) || !C->Streaming || !BufferFits(&C->Stream, Address)) return MtkCamInvalid;
+    S = Wr(C, MtkCamCamsv, SV_IMGO_BASE, Address);
+    if (S == MtkCamOk) S = Rmw(C, MtkCamCamsv, SV_RCNT_INC, 0, 1u);
+    return S == MtkCamOk ? MtkCamSocQueue(C, &Count, Frame) : S;
+}
+
+/* FBC_CNT and the TG frame counter (isp_6s/inc/cam_regs.h FBC_CTRL_2,
+ * camera_isp.c ISP_RD32_TG_CAMX_FRM_CNT). */
+MTK_CAM_STATUS MtkCamSocQueue(MTK_CAM_SOC *C, uint32_t *Count, uint8_t *Frame)
+{
+    uint32_t Fbc, Tg; MTK_CAM_STATUS S;
+    if (!Ready(C) || !C->Streaming) return MtkCamInvalid;
+    S = Rd(C, MtkCamCamsv, SV_FBC_CTL2, &Fbc);
+    if (S == MtkCamOk) S = Rd(C, MtkCamCamsv, SV_TG_INTER_ST, &Tg);
+    if (S != MtkCamOk) return S;
+    *Count = (Fbc >> 16) & 0x1FFu; *Frame = (uint8_t)(Tg >> 16);
+    return MtkCamOk;
+}
+
+/* The registers SeninfDrvImp::debug (0x562b0) logs. */
+MTK_CAM_STATUS MtkCamSocNoFrame(MTK_CAM_SOC *C)
+{
+    uint32_t Packets, V; unsigned Base; MTK_CAM_STATUS S;
+    if (!Ready(C) || !C->Powered || C->Stream.Route.Port == 0xFF) return MtkCamInvalid;
+    Base = C->Stream.Route.Port * 0x2000u;
+    Stage(C, MtkCamStageSignal);
+    S = Rd(C, MtkCamSeninf, Base + CSI2_PACKET_COUNT, &Packets);
+    if (S == MtkCamOk) S = Rd(C, MtkCamSeninf, Base + (Packets ? CSI2_LAST_PACKET : CSI2_IRQ_STATUS), &V);
+    if (S != MtkCamOk) return Fail(C, S, Base);
+    if (!Packets) return Fail(C, MtkCamNoSignal, V);
+    Stage(C, MtkCamStageFrame);
+    return Fail(C, MtkCamNoFrame, V);
 }
 
 /* The CAMSV line is level triggered and exclusive. Streaming is the only
@@ -581,10 +607,10 @@ uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *C)
 {
     uint32_t V = 0, Out = MTK_CAM_IRQ_CLAIMED;
     if (!Ready(C) || !C->Streaming) return 0;
-    if (C->Io.Read(C->Io.Context, MtkCamCamsv, SvBase(C) + SV_INT_STATUS, &V) || V == 0xFFFFFFFFu) {
+    if (C->Io.Read(C->Io.Context, MtkCamCamsv, SV_INT_STATUS, &V) || V == 0xFFFFFFFFu) {
         /* The status is unknown, so nothing was acknowledged: stop the
          * source. The error reaches the stream through the DPC. */
-        (void)C->Io.Write(C->Io.Context, MtkCamCamsv, SvBase(C) + SV_INT_EN, 0);
+        (void)C->Io.Write(C->Io.Context, MtkCamCamsv, SV_INT_EN, 0);
         return MTK_CAM_IRQ_CLAIMED | MTK_CAM_IRQ_ERROR;
     }
     C->CamsvStatus = V;
@@ -598,88 +624,90 @@ uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *C)
 
 MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *C)
 {
-    const MTK_CAM_STREAM *T = &C->Stream; unsigned B, Sen, Half[2], Halfs, I; MTK_CAM_STATUS S, First = MtkCamOk;
+    unsigned Port, Base; MTK_CAM_STATUS S, First = MtkCamOk;
     if (!Ready(C)) return MtkCamInvalid;
-    if (C->Stream.Route.Port == 0xFF) return MtkCamOk;
+    Port = C->Stream.Route.Port; Base = Port * 0x2000u;
+    if (Port == 0xFF) return MtkCamOk;
     if (!C->Powered) return MtkCamInvalid;
     Stage(C, MtkCamStageStop);
 #define KEEP(X) do { S = (X); if (S != MtkCamOk && First == MtkCamOk) First = Fail(C, S, 0); } while (0)
     if (C->Streaming) {
-        B = SvBase(C);
-        KEEP(Rmw(C, MtkCamCamsv, B + SV_TG_VF_CON, 1u, 0));
-        /* The TG finishes the current frame and returns to idle (CS 0 or 1). */
+        KEEP(Rmw(C, MtkCamCamsv, SV_TG_VF_CON, 1u, 0));
+        /* The TG finishes the current frame and returns to idle (CS 0 or 1).
+         * A timeout is recorded only: reset, CMOS off and the clock and
+         * power steps still follow (isp_6s/camera_isp.c ISP_StopSVHW). */
         {
             uint32_t V = 0; unsigned Waited = 0;
             for (;;) {
-                S = Rd(C, MtkCamCamsv, B + SV_TG_INTER_ST, &V);
+                S = Rd(C, MtkCamCamsv, SV_TG_INTER_ST, &V);
                 if (S != MtkCamOk) { KEEP(S); break; }
                 if (((V >> 8) & 0x3Fu) <= 1u) break;
                 if (Waited >= 100000u) { KEEP(MtkCamTimeout); break; }
                 C->Io.DelayUs(C->Io.Context, 100); Waited += 100;
             }
         }
-        KEEP(Wr(C, MtkCamCamsv, B + SV_INT_EN, 0));
+        KEEP(Wr(C, MtkCamCamsv, SV_INT_EN, 0));
         {
             /* Acknowledge what latched before the mask (read clears). */
             uint32_t V = 0;
-            KEEP(Rd(C, MtkCamCamsv, B + SV_INT_STATUS, &V));
+            KEEP(Rd(C, MtkCamCamsv, SV_INT_STATUS, &V));
         }
         KEEP(CamsvReset(C));
         Stage(C, MtkCamStageStop);
-        KEEP(Rmw(C, MtkCamCamsv, B + SV_TG_SEN_MODE, 1u, 0));
-        KEEP(Wr(C, MtkCamCamsv, B + SV_MODULE_EN, 0));
-        /* Until CAMSV has stopped and acknowledged reset, its armed DMA
-         * address still belongs to the capture engine. Retain the route
-         * and let another stop attempt use the same registers. */
-        if (First != MtkCamOk) return First;
+        KEEP(Rmw(C, MtkCamCamsv, SV_TG_SEN_MODE, 1u, 0));
+        KEEP(Wr(C, MtkCamCamsv, SV_MODULE_EN, 0));
+        KEEP(Wr(C, MtkCamCamsv, SV_FBC_CTL1, 0));
         C->Streaming = 0;
         /* No interrupt routine may still be reading the CAMSV once the
          * caller gates its clocks or powers the domain off. */
         if (C->Io.Fence) C->Io.Fence(C->Io.Context);
     }
-    Sen = MtkCamSocSeninf(&T->Route); Halves(&T->Route, Half, &Halfs);
-    KEEP(Rmw(C, MtkCamSeninf, CAM_MUX_EN, 1u << T->CamMux, 0));
-    KEEP(Rmw(C, MtkCamSeninf, Sen * 0x1000u + MUX_CTRL_0, 1u, 0));
-    KEEP(Wr(C, MtkCamSeninf, Sen * 0x1000u + CSI2_EN, 0));
-    for (I = 0; I < Halfs; I++) KEEP(PhyOff(C, Half[I]));
-    KEEP(Rmw(C, MtkCamSeninf, Sen * 0x1000u + CSI2_CTRL, 1u, 0));
-    KEEP(Rmw(C, MtkCamSeninf, Sen * 0x1000u + SENINF_CTRL, 1u, 0));
-    KEEP(Rmw(C, MtkCamSeninf, TOP_PHY_CTRL + 4u * T->Route.Port, 1u, 0));
+    KEEP(Rmw(C, MtkCamSeninf, CAM_MUX_EN, 1u << MTK_CAM_CAM_MUX, 0));
+    KEEP(Rmw(C, MtkCamSeninf, Base + MUX_CTRL_0, 1u, 0));
+    KEEP(Wr(C, MtkCamSeninf, Base + CSI2_EN, 0));
+    KEEP(PhyOff(C, Port * 0x4000u));
+    KEEP(PhyOff(C, Port * 0x4000u + ANA_HALF_B));
+    KEEP(Rmw(C, MtkCamSeninf, Base + CSI2_CTRL, 1u, 0));
+    KEEP(Rmw(C, MtkCamSeninf, Base + SENINF_CTRL, 1u, 0));
+    KEEP(Rmw(C, MtkCamSeninf, TOP_PHY_CTRL + 4u * Port, 1u, 0));
 #undef KEEP
-    if (First == MtkCamOk) C->Stream.Route.Port = 0xFF;
+    C->Stream.Route.Port = 0xFF;
     return First;
 }
 
-/* Lease registers first, then camera blocks (read only while powered). The
- * CAMSV interrupt status is read-to-clear and is not in the list. */
-const MTK_CAM_SNAPSHOT_ENTRY MtkCamSocSnapshotList[MTK_CAM_SNAPSHOT_ENTRIES] = {
-    {1, MtkCamLeaseSpm, PWR_STATUS}, {1, MtkCamLeaseSpm, PWR_STATUS_2ND}, {1, MtkCamLeaseSpm, CAM_PWR_CON},
-    {1, MtkCamLeaseInfra, PROT_STA}, {1, MtkCamLeaseTopckgen, 0x030}, {1, MtkCamLeaseTopckgen, 0x050},
-    {1, MtkCamLeaseTopckgen, 0x060}, {1, MtkCamLeaseTopckgen, 0x0B0}, {1, MtkCamLeaseTopckgen, 0x0C0},
-    {0, MtkCamCamsys, 0x000}, {0, MtkCamLarb, 0x000}, {0, MtkCamLarb, LARB_NONSEC_CON + 4u * LARB_CAMSV_PORT},
-    {0, MtkCamSeninf, TOP_MUX_CTRL}, {0, MtkCamSeninf, TOP_MUX_CTRL + 4}, {0, MtkCamSeninf, TOP_PHY_CTRL},
-    {0, MtkCamSeninf, TOP_PHY_CTRL + 4}, {0, MtkCamSeninf, TOP_PHY_CTRL + 8},
-    {0, MtkCamSeninf, CAM_MUX_CTRL + 4}, {0, MtkCamSeninf, CAM_MUX_CTRL + 8}, {0, MtkCamSeninf, CAM_MUX_EN},
-    {0, MtkCamSeninf, CAM_MUX_IRQ_STATUS}, {0, MtkCamSeninf, CAM_MUX_CHK_CTL_0 + 8 + 0x50},
-    {0, MtkCamSeninf, CSI2_IRQ_STATUS}, {0, MtkCamSeninf, CSI2_PACKET_COUNT}, {0, MtkCamSeninf, CSI2_LAST_PACKET},
-    {0, MtkCamSeninf, 0x2000 + CSI2_IRQ_STATUS}, {0, MtkCamSeninf, 0x2000 + CSI2_PACKET_COUNT},
-    {0, MtkCamSeninf, 0x2000 + CSI2_LAST_PACKET}, {0, MtkCamSeninf, 0x4000 + CSI2_IRQ_STATUS},
-    {0, MtkCamSeninf, 0x4000 + CSI2_PACKET_COUNT}, {0, MtkCamSeninf, MUX_SIZE},
-    {0, MtkCamSeninf, 0x2000 + MUX_SIZE}, {0, MtkCamPhy, ANA_0}, {0, MtkCamPhy, 0x4000 + ANA_0},
-    {0, MtkCamCamsv, SV_MODULE_EN}, {0, MtkCamCamsv, SV_TG_INTER_ST}, {0, MtkCamCamsv, SV_TG_FRMSIZE_ST},
-    {0, MtkCamCamsv, SV_TG_TIME_STAMP}, {0, MtkCamCamsv, SV_IMGO_BASE}, {0, MtkCamCamsv, SV_FBC_CTL2}
-};
-
-unsigned MtkCamSocSnapshot(MTK_CAM_SOC *C, uint32_t *Values, unsigned Count)
+void MtkCamSocSnapshot(MTK_CAM_SOC *C, MTK_CAM_REGISTER R[MTK_CAM_SNAPSHOT_ENTRIES])
 {
-    unsigned I, Done = 0;
-    if (!Ready(C) || !Values) return 0;
-    for (I = 0; I < Count && I < MTK_CAM_SNAPSHOT_ENTRIES; I++) {
-        const MTK_CAM_SNAPSHOT_ENTRY *E = &MtkCamSocSnapshotList[I]; uint32_t V = 0xFFFFFFFFu;
-        if (E->Lease) { if (C->Io.LeaseRead(C->Io.Context, E->Region, E->Offset, &V)) V = 0xFFFFFFFFu; }
-        else if (C->Powered) { if (C->Io.Read(C->Io.Context, E->Region, E->Offset, &V)) V = 0xFFFFFFFFu; }
-        else V = 0;
-        Values[I] = V; Done++;
+    static const uint32_t LeaseBase[] = {0x10006000u, 0x10001000u, 0x10000000u};
+    /* Lease page or camera block, offset on CSI port 0 and step per port. The
+     * CAMSV interrupt status clears on read and is not in the list. */
+    static const struct { uint8_t Lease, Region; uint16_t Offset, Step; } List[] = {
+        {1, MtkCamLeaseSpm, PWR_STATUS, 0}, {1, MtkCamLeaseSpm, PWR_STATUS_2ND, 0}, {1, MtkCamLeaseSpm, CAM_PWR_CON, 0},
+        {1, MtkCamLeaseInfra, PROT_STA, 0}, {1, MtkCamLeaseTopckgen, 0x030, 0}, {1, MtkCamLeaseTopckgen, 0x050, 0},
+        {1, MtkCamLeaseTopckgen, 0x060, 0}, {1, MtkCamLeaseTopckgen, 0x0B0, 0}, {1, MtkCamLeaseTopckgen, 0x0C0, 0},
+        {0, MtkCamCamsys, 0, 0}, {0, MtkCamLarb, 0, 0}, {0, MtkCamLarb, LARB_NONSEC_CON + 4u * LARB_CAMSV_PORT, 0},
+        {0, MtkCamPhy, ANA_0, 0x4000}, {0, MtkCamPhy, ANA_8, 0x4000}, {0, MtkCamPhy, ANA_HALF_B + ANA_0, 0x4000},
+        {0, MtkCamPhy, DPHY_LANE_EN, 0x4000}, {0, MtkCamPhy, DPHY_LANE_SELECT, 0x4000},
+        {0, MtkCamPhy, DPHY_DATA_LANE0, 0x4000}, {0, MtkCamSeninf, TOP_PHY_CTRL, 4},
+        {0, MtkCamSeninf, SENINF_CTRL, 0x2000}, {0, MtkCamSeninf, CSI2_CTRL, 0x2000}, {0, MtkCamSeninf, CSI2_EN, 0x2000},
+        {0, MtkCamSeninf, CSI2_IRQ_STATUS, 0x2000}, {0, MtkCamSeninf, CSI2_LAST_PACKET, 0x2000},
+        {0, MtkCamSeninf, CSI2_PACKET_COUNT, 0x2000}, {0, MtkCamSeninf, MUX_CTRL_0, 0x2000},
+        {0, MtkCamSeninf, MUX_CTRL_1, 0x2000}, {0, MtkCamSeninf, MUX_IRQ_STATUS, 0x2000}, {0, MtkCamSeninf, MUX_SIZE, 0x2000},
+        {0, MtkCamSeninf, TOP_MUX_CTRL, 0}, {0, MtkCamSeninf, TOP_MUX_CTRL + 4, 0},
+        {0, MtkCamSeninf, CAM_MUX_CTRL + 4u * (MTK_CAM_CAM_MUX / 4u), 0}, {0, MtkCamSeninf, CAM_MUX_EN, 0},
+        {0, MtkCamSeninf, CAM_MUX_IRQ_STATUS, 0}, {0, MtkCamSeninf, CAM_MUX_CHK_RES + 0x10u * MTK_CAM_CAM_MUX, 0},
+        {0, MtkCamCamsv, SV_MODULE_EN, 0}, {0, MtkCamCamsv, SV_TG_SEN_MODE, 0}, {0, MtkCamCamsv, SV_TG_VF_CON, 0},
+        {0, MtkCamCamsv, SV_TG_FRMSIZE_ST, 0}, {0, MtkCamCamsv, SV_TG_INTER_ST, 0}, {0, MtkCamCamsv, SV_IMGO_BASE, 0},
+        {0, MtkCamCamsv, SV_IMGO_XSIZE, 0}, {0, MtkCamCamsv, SV_FBC_CTL1, 0}, {0, MtkCamCamsv, SV_FBC_CTL2, 0}
+    };
+    unsigned I, Port;
+    _Static_assert(sizeof(List) / sizeof(List[0]) == MTK_CAM_SNAPSHOT_ENTRIES, "snapshot entries");
+    if (!Ready(C)) return;
+    Port = C->Stream.Route.Port == 0xFF ? 0 : C->Stream.Route.Port;
+    for (I = 0; I < MTK_CAM_SNAPSHOT_ENTRIES; I++) {
+        unsigned Offset = List[I].Offset + Port * List[I].Step;
+        int (*Read)(void *, unsigned, unsigned, uint32_t *) = List[I].Lease ? C->Io.LeaseRead : C->Io.Read;
+        R[I].Address = (List[I].Lease ? LeaseBase[List[I].Region] : (uint32_t)MtkCamRegionBase[List[I].Region]) + Offset;
+        if ((!List[I].Lease && !C->Powered) || Read(C->Io.Context, List[I].Region, Offset, &R[I].Value))
+            R[I].Value = 0xFFFFFFFFu;
     }
-    return Done;
 }

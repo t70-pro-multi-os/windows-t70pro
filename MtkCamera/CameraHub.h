@@ -41,7 +41,7 @@ typedef struct {
     CHAR Name[16];               /* e.g. "ov13b10" */
     ULONG Width, Height;         /* raw frame of the streaming (preview) mode */
     ULONG Stride, Bytes;         /* DMA layout of one raw frame */
-    MTK_ISP_RAW_LAYOUT Layout;   /* MtkIspRawMipi10 */
+    MTK_ISP_RAW_LAYOUT Layout;   /* MtkIspRawPacked10 */
     MTK_ISP_BAYER Order;         /* of pixel (0,0) */
     USHORT BlackLevel, WhiteLevel;   /* 10-bit */
     ULONG FrameInterval100ns;    /* nominal */
@@ -57,14 +57,15 @@ typedef struct {
     const UCHAR *Data;           /* cached, coherent kernel mapping, valid until release */
     ULONG Bytes;
     ULONG Index;                 /* pass back to ReleaseFrame */
-    ULONGLONG Sequence;          /* frame counter since Start */
+    ULONGLONG Sequence;          /* number of the frame since Start */
     LONGLONG Qpc;                /* KeQueryPerformanceCounter at the frame-done interrupt */
-    ULONG Dropped;               /* finished frames never acquired since the previous acquire */
+    ULONG Dropped;               /* frames between the previously acquired one and this one */
     ULONG Lines, Gain;           /* exposure in effect for this frame, as far as the hub knows */
 } MTK_CAMERA_FRAME;
 
-/* Called at IRQL DISPATCH_LEVEL from the hub's DPC when a new frame is
- * ready; the callee must not call back into the hub from it. */
+/* Called at IRQL <= DISPATCH_LEVEL when a new frame is ready, and for every
+ * open client when the hub has entered D0; the callee must not call back
+ * into the hub from it. */
 typedef VOID MTK_CAMERA_FRAME_READY(PVOID Context);
 
 typedef struct _MTK_CAMERA_CLIENT *PMTK_CAMERA_CLIENT;
@@ -77,7 +78,7 @@ typedef struct {
     NTSTATUS (NTAPI *Open)(PVOID Context, ULONG Slot, MTK_CAMERA_FRAME_READY *Ready, PVOID ReadyContext,
         PMTK_CAMERA_CLIENT *Client);
     /* Powers the sensor and the SoC path and starts the frame stream.
-     * STATUS_DEVICE_NOT_READY while the open client is waiting for hub D0. */
+     * STATUS_DEVICE_NOT_READY until the hub is in D0; Ready then follows. */
     NTSTATUS (NTAPI *Start)(PMTK_CAMERA_CLIENT Client);
     /* Newest finished frame; older unread frames go back to the hardware.
      * STATUS_NO_MORE_ENTRIES when nothing new is ready. IRQL <= DISPATCH. */

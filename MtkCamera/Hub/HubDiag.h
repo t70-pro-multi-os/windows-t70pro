@@ -25,13 +25,17 @@
  * Slots (0x060, 0x20 each, rear then front): probe result, sensor ID,
  *   IDs read per candidate, last sensor failure, raw size, CSI route.
  * Hub (0x0a0): active slot, hub and SoC stages and failures, CAMSV status,
- *   capture calibration, tries, line and clock state.
+ *   result of the last start, starts, line and clock state.
  * Counters (0x0c0): interrupt, frame ring and interface counters since
  *   DeviceAdd (ring counters of the current or last stream), modulo 2^32.
  * Buffers (0x100): count, bytes each, physical addresses.
  * Interface (0x120): interface references, opens, closes, events logged.
  * Events (0x130): ring of the last 16 events, entry EventCount % 16 is next.
  * Auxiliary slot (0x230): the probe and CSI route for cam2.
+ *
+ * REG_BINARY "MtkCameraHubRegisters" beside it: the registers of the capture
+ * path when a start last failed with the camera powered (reason 9), as pairs
+ * of physical address and value (MtkCamSocSnapshot).
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -39,6 +43,7 @@
 #define MTK_CAMERA_HUB_DIAG_MAGIC 0x4748434dU /* "MCHG" */
 #define MTK_CAMERA_HUB_DIAG_VERSION 2U
 #define MTK_CAMERA_HUB_DIAG_EVENTS 16U
+#define MTK_CAMERA_HUB_DIAG_LAYOUT 1U /* IMGO XSIZE at 0x430 */
 
 typedef enum {
   MtkCameraHubDiagDeviceAdd = 1,
@@ -90,7 +95,7 @@ typedef enum {
 typedef enum {
   MtkCameraHubEventProbe = 1,     /* Status MTK_SENSOR_STATUS, Value sensor ID */
   MtkCameraHubEventStart = 2,     /* Status NTSTATUS, Detail MTK_HUB_STATUS,
-                                     Value route | mux << 16 | layout << 24 */
+                                     Value port | mux << 16 | layout << 24 */
   MtkCameraHubEventStop = 3,      /* Status NTSTATUS, Value frames published */
   MtkCameraHubEventOpen = 4,
   MtkCameraHubEventClose = 5,     /* Value frames still held, released here */
@@ -121,7 +126,7 @@ typedef struct {
   uint32_t ProbedId[2];
   uint32_t Failed;    /* sensor step | status << 8 | register << 16 */
   uint32_t Size;      /* width | height << 16 */
-  uint32_t Route;     /* port | half << 8 | lanes << 16 | found << 24 */
+  uint32_t Route;     /* port | lanes << 16 | packets seen << 24 */
   uint32_t Reserved; /* version 2 CSI data type; zero when no stream mode is available */
 } MTK_CAMERA_HUB_DIAG_SLOT;
 
@@ -136,8 +141,8 @@ typedef struct {
   uint32_t SocStage;      /* stage | failed stage << 8 | failed status << 16 */
   uint32_t SocFailedValue;
   uint32_t CamsvStatus;
-  uint32_t Capture;       /* found | mux << 8 | layout << 16 */
-  uint32_t Tries;         /* route tries | capture tries << 16 */
+  uint32_t Capture;       /* frame seen | mux << 8 | layout << 16 */
+  uint32_t Tries;         /* receiver starts | capture starts << 16 */
   uint32_t Lines;         /* MTK_HUB_LINE bit mask | sensor clocks << 16 */
   uint32_t IsrCalls, DpcCalls, Sofs, Dones, Errors, Overruns, Published, Discarded;
   uint32_t Resyncs, NoBuffer, ArmFailures, Acquired, Starts, StartFailures, Stops, FlashOns;

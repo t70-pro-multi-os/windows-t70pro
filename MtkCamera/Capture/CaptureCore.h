@@ -123,7 +123,7 @@ typedef struct {
     void (*Release)(void *Context, uint32_t Index);
     MTK_CAPTURE_STATUS (*SetExposure)(void *Context, uint32_t Lines, uint32_t Gain);
     MTK_CAPTURE_STATUS (*SetFlash)(void *Context, uint8_t On, uint32_t TimeoutMs);
-    MTK_CAPTURE_STATUS (*Stop)(void *Context);
+    void (*Stop)(void *Context);
     void (*Close)(void *Context);
     /* Oldest queued buffer of a running pin; MtkCaptureEmpty if none. */
     MTK_CAPTURE_STATUS (*GetBuffer)(void *Context, uint32_t Pin, MTK_CAPTURE_BUFFER *Buffer);
@@ -218,8 +218,8 @@ MTK_CAPTURE_STATUS MtkCaptureInitialize(MTK_CAPTURE_ENGINE *Engine, const MTK_CA
 /* Only while the pin is stopped. Interval 0 picks the sensor rate. */
 MTK_CAPTURE_STATUS MtkCaptureSetFormat(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_ISP_PIXEL_FORMAT Format,
     uint32_t Width, uint32_t Height, uint32_t StrideWidth, uint64_t Interval);
-/* Leaving Stop requests a stream. A temporarily unready hub defers the
- * start to the worker; other failures leave the old state. The last pin
+/* Leaving Stop requests a stream. A hub not yet in D0 defers the
+ * start to its ready signal; other failures leave the old state. The last pin
  * to Stop stops the stream and clears any deferred start. */
 MTK_CAPTURE_STATUS MtkCaptureSetState(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_CAPTURE_PIN_STATE State);
 int MtkCaptureActive(const MTK_CAPTURE_ENGINE *Engine);
@@ -231,7 +231,7 @@ void MtkCaptureDetach(MTK_CAPTURE_ENGINE *Engine);
 void MtkCaptureAttach(MTK_CAPTURE_ENGINE *Engine);
 void MtkCaptureSuspend(MTK_CAPTURE_ENGINE *Engine);
 void MtkCaptureResume(MTK_CAPTURE_ENGINE *Engine);
-/* Retry a deferred start or consume the newest hub frame. */
+/* The hub's ready signal: run a deferred start or consume the newest frame. */
 void MtkCaptureProcess(MTK_CAPTURE_ENGINE *Engine);
 /* Latch one still; it is served on the still pin while it runs. */
 MTK_CAPTURE_STATUS MtkCaptureTrigger(MTK_CAPTURE_ENGINE *Engine);

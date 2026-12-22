@@ -5,9 +5,9 @@
 #include <stdint.h>
 
 /* MT6789 (isp6s) raw capture path without the vendor HAL:
- *   sensor -> CSI D-PHY port -> SENINFn -> SENINF mux n -> camera mux -> CAMSV
- *   -> IMGO DMA into a physically contiguous buffer below 4 GiB, larb13 port in
- *   physical bypass.
+ *   sensor -> CSI D-PHY port -> SENINFn -> SENINF mux n -> camera mux 5
+ *   -> CAMSV2 -> IMGO DMA into a physically contiguous buffer below 4 GiB,
+ *   larb13 port in physical bypass.
  *
  * Portable core: every register access goes through MTK_CAM_SOC_IO, so the
  * same sequence runs in the driver and against the emulated register model
@@ -81,11 +81,10 @@ typedef enum {
     MtkCamStageStop, MtkCamStagePowerOff
 } MTK_CAM_STAGE;
 
-/* CSI port: 0..2 = CSI0..CSI2. Half: 0 = both halves as one 4-lane port
- * (4D1C), 1 = A half, 2 = B half (2 lanes each). */
+/* CSI port 0..2 with 1, 2 or 4 data lanes. The port always runs as one
+ * 4-lane D-PHY port (4D1C), as in the stock HAL. */
 typedef struct {
-    uint8_t Port, Half, Lanes;
-    uint8_t PixelMode;  /* 0 = 1, 1 = 2, 2 = 4 pixels per clock */
+    uint8_t Port, Lanes;
 } MTK_CAM_ROUTE;
 
 typedef struct {
@@ -94,13 +93,11 @@ typedef struct {
     uint32_t Stride;         /* bytes per line in memory, multiple of 16 */
     uint32_t LaneMbps;       /* per-lane data rate, decides HS trail */
     uint8_t DataType;        /* CSI-2 data type, 0x2B for RAW10 */
-    uint8_t CamMux;          /* camera mux feeding the CAMSV, 3..12 */
-    uint8_t Camsv;           /* 0 = CAMSV2, 1 = CAMSV3, 2 = CAMSV4 */
-    uint8_t ImgoLayout;      /* 0: XSIZE at 0x42C, 1: XSIZE at 0x430 */
 } MTK_CAM_STREAM;
 
-#define MTK_CAM_SENINF_HZ 208000000u
-#define MTK_CAM_CAM_HZ 273000000u
+/* CAMSV2 sits behind camera mux 5 (isp_6s/camera_isp.c:726-727 and
+ * convertTgEnum2CamMux in libcam.halsensor.so). */
+#define MTK_CAM_CAM_MUX 5u
 
 /* Interrupt result bits. CLAIMED: the CAMSV raised the line and the read
  * acknowledged it (or the source was masked); the ISR returns TRUE even when
@@ -119,7 +116,8 @@ typedef struct {
     MTK_CAM_STREAM Stream;
     MTK_CAM_STAGE Stage, FailedStage;
     MTK_CAM_STATUS FailedStatus;
-    uint32_t FailedValue;     /* last register value read in the failed step */
+    uint32_t FailedValue;     /* last value read in the failed step, or the
+                               * offset of the register that failed */
     uint32_t CamsvStatus;     /* last INT_STATUS read by the interrupt path */
 } MTK_CAM_SOC;
 
@@ -133,15 +131,21 @@ MTK_CAM_STATUS MtkCamSocPowerOff(MTK_CAM_SOC *Soc);
 MTK_CAM_STATUS MtkCamSocMclk(MTK_CAM_SOC *Soc, unsigned Tg, int On);
 /* Validates a stream description. */
 MTK_CAM_STATUS MtkCamSocValidate(const MTK_CAM_STREAM *Stream);
-/* PHY, SENINF, SENINF mux and camera mux for Stream. The sensor is already
- * streaming. Waits up to SignalUs for CSI-2 packets of Stream->DataType;
- * MtkCamNoSignal leaves the receiver programmed for inspection until
- * MtkCamSocStop. */
-MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *Soc, const MTK_CAM_STREAM *Stream, unsigned SignalUs);
-/* CAMSV TG and IMGO DMA, first buffer at Address (below 4 GiB, 16-byte aligned). */
-MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *Soc, uint32_t Address);
-/* Next buffer; double-buffered, it takes effect at the next start of frame. */
-MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *Soc, uint32_t Address);
+/* PHY, SENINF, SENINF mux and camera mux for Stream. The sensor is powered and
+ * not streaming yet: the stock HAL suspends it for this step
+ * (HalSensor::configure, libcam.halsensor.so 0x329d0) and resumes it last. */
+MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *Soc, const MTK_CAM_STREAM *Stream);
+/* CAMSV TG and IMGO DMA with the first buffer queued (MtkCamSocArm). */
+MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *Soc, uint32_t Address, uint8_t *Frame);
+/* Queues the buffer at Address (below 4 GiB, 16-byte aligned) for the next
+ * frame that starts. *Frame is the frame counter right after that. Without a
+ * queued buffer CAMSV drops the frame. */
+MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *Soc, uint32_t Address, uint8_t *Frame);
+/* Buffers queued and not filled yet, and the 8-bit counter of started frames. */
+MTK_CAM_STATUS MtkCamSocQueue(MTK_CAM_SOC *Soc, uint32_t *Count, uint8_t *Frame);
+/* Why the running capture delivered no frame: MtkCamNoSignal when the port
+ * saw no packet, else MtkCamNoFrame. Recorded as a failure. */
+MTK_CAM_STATUS MtkCamSocNoFrame(MTK_CAM_SOC *Soc);
 /* Reads and decodes the CAMSV interrupt status (read clears it). Returns 0
  * only when the CAMSV is not capturing (its clocks may be off, so it is not
  * touched) or the status is empty. A status that cannot be read masks the
@@ -152,13 +156,11 @@ uint32_t MtkCamSocInterrupt(MTK_CAM_SOC *Soc);
  * clearing Streaming, before anything that could unclock the CAMSV. */
 MTK_CAM_STATUS MtkCamSocStop(MTK_CAM_SOC *Soc);
 
-uint32_t MtkCamSocSeninf(const MTK_CAM_ROUTE *Route);
-
-/* Diagnostic register list: Snapshot fills up to Count values in the order of
- * MtkCamSocSnapshotList and returns how many were read. */
-typedef struct { uint8_t Lease, Region; uint16_t Offset; } MTK_CAM_SNAPSHOT_ENTRY;
-#define MTK_CAM_SNAPSHOT_ENTRIES 40u
-extern const MTK_CAM_SNAPSHOT_ENTRY MtkCamSocSnapshotList[MTK_CAM_SNAPSHOT_ENTRIES];
-unsigned MtkCamSocSnapshot(MTK_CAM_SOC *Soc, uint32_t *Values, unsigned Count);
+/* The registers of the capture path with their physical addresses, for the
+ * record of a failed start. Call with the CAM domain on, before
+ * MtkCamSocStop. A register that cannot be read has the value 0xFFFFFFFF. */
+typedef struct { uint32_t Address, Value; } MTK_CAM_REGISTER;
+#define MTK_CAM_SNAPSHOT_ENTRIES 44u
+void MtkCamSocSnapshot(MTK_CAM_SOC *Soc, MTK_CAM_REGISTER Registers[MTK_CAM_SNAPSHOT_ENTRIES]);
 
 #endif

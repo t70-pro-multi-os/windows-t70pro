@@ -22,6 +22,7 @@ typedef uint16_t USHORT;
 typedef size_t SIZE_T;
 typedef uintptr_t ULONG_PTR, KSPIN_LOCK, *PULONG_PTR;
 typedef wchar_t WCHAR, *PWSTR;
+typedef const WCHAR *PCWSTR;
 typedef union { struct { ULONG LowPart; LONG HighPart; } u; LONGLONG QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
 typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } UNICODE_STRING, *PUNICODE_STRING;
 typedef struct { ULONG Data1; USHORT Data2, Data3; UCHAR Data4[8]; } GUID;
@@ -126,10 +127,10 @@ static inline LONG64 InterlockedCompareExchange64(volatile LONG64 *P, LONG64 V, 
     TestInterlockedStep();
     return C;
 }
-static inline VOID RtlInitUnicodeString(UNICODE_STRING *S, PWSTR Text)
+static inline VOID RtlInitUnicodeString(UNICODE_STRING *S, PCWSTR Text)
 {
     USHORT Bytes = (USHORT)(wcslen(Text) * sizeof(WCHAR));
-    S->Length = Bytes; S->MaximumLength = (USHORT)(Bytes + sizeof(WCHAR)); S->Buffer = Text;
+    S->Length = Bytes; S->MaximumLength = (USHORT)(Bytes + sizeof(WCHAR)); S->Buffer = (PWSTR)Text;
 }
 
 KIRQL KeGetCurrentIrql(VOID);

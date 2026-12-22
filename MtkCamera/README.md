@@ -8,9 +8,9 @@ them into NV12 or YUY2 for the Windows camera stack.
 
 | Slot | Candidates (probe order) | I2C (7-bit) | CSI | Clock |
 |---|---|---|---|---|
-| rear (`cam0`) | OV13B10 (`0x36`, `0x10`), OV13855 (`0x10`, `0x36`) | bus at `0x11eb2000` | 4 lanes | MCLK on GPIO128, CAMTG3 |
-| front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | 2 lanes | MCLK on GPIO126, CAMTG1 |
-| rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | one lane | GPIO129, CAMTG4 |
+| rear (`cam0`) | OV13B10 (`0x36`, `0x10`), OV13855 (`0x10`, `0x36`) | bus at `0x11eb2000` | port 1, 4 lanes | MCLK on GPIO128, CAMTG3 |
+| front (`cam1`) | OV8856 (`0x21`, `0x36`), OV08D10 (`0x36`, `0x10`) | bus at `0x11eb1000` | port 0, 2 lanes | MCLK on GPIO126, CAMTG1 |
+| rear auxiliary (`cam2`) | read GC6153 (`0x40`) and GC030A (`0x21`) chip IDs; GC030A streams VGA | I2C2 at `0x11eb0000` | port 2, one lane | GPIO129, CAMTG4 |
 
 MtkCameraHub 0.1.3.1 binds the expanded CAMS resources under `ACPI\HANA67AF` and
 supports the earlier `ACPI\HANA67AB` layout. The new hub reads the two chip ID
@@ -33,6 +33,23 @@ streaming sensor come from the stock 3A tuning libraries in `vendor/lib64/mt6789
 `CameraSensor.c`. The flash is the CP2155 that stock
 `flashlights-cp2155.ko` drives with one enable line, GPIO154; the LM3643
 node in the device tree has no stock driver.
+
+## Capture path
+
+A sensor owns its whole CSI port in D-PHY mode (`getCustomConfig` in
+`libcameracustom.so`). Port n feeds SENINF and SENINF mux 2n, and camera mux
+5 feeds CAMSV2, whose IMGO writes packed RAW10 to memory. The register values
+and their order come from the vendor libraries `libcam.halsensor.so`
+(receiver) and `libimageio_plat_drv.so` (CAMSV); `CameraSoc.c` names the
+function at each step. The receiver and CAMSV run before the sensor streams.
+CAMSV owns a queued buffer until its frame buffer control no longer counts
+it, and drops a frame that starts with none queued.
+
+Two things differ from stock. SENINF runs at 208 MHz (univpll_d6_d2), while
+the stock preloader selects 286 MHz (npupll_ck), so the settle and trail
+counts are converted to the same times. The termination trim of the CSI PHY
+from the efuse is not applied; the PHY uses the default the vendor library
+takes for a part without a trim.
 
 ## Rear autofocus
 
@@ -91,9 +108,9 @@ All hardware logic is OS-independent C with host tests:
 
 | File | Role |
 |---|---|
-| `CameraSoc.c` | CAM power domain and clocks over the lease, SENINF, CSI PHY, camera mux, CAMSV and IMGO, route signal check, interrupt decode |
+| `CameraSoc.c` | CAM power domain and clocks over the lease, CSI PHY, SENINF, camera mux, CAMSV and its buffer queue, interrupt decode, register snapshot |
 | `CameraSensor.c` | sensor power sequences, ID probe, init, mode and stream tables, exposure and gain |
-| `CameraHubCore.c` | slot ownership, start and stop, first-use calibration of CSI route, camera mux and IMGO layout, the raw buffer ring fed by SOF and DONE, exposure delay bookkeeping, flash line |
+| `CameraHubCore.c` | slot ownership, start and stop, the raw buffer ring that follows the frame and buffer counters of CAMSV, exposure delay bookkeeping, flash line |
 | `CameraIsp.c` | black level, white balance, colour matrix, gamma, binning or demosaic, NV12 and YUY2 |
 | `Capture/CaptureCore.c` | output formats and sizes, frame pacing, AE and AWB loop, stills and flash sequencing |
 
@@ -124,17 +141,24 @@ hang leaves the stage it hung in:
 
 The decoder accepts the original two-slot records from HANA67AB as well.
 
+A start that fails with the camera powered also leaves REG_BINARY
+`MtkCameraHubRegisters` in the same key: the registers of the capture path
+before everything was switched off, as pairs of physical address and value
+(`MtkCamSocSnapshot`).
+
 ## Physical checks
 
-- which sensor each slot carries, and the front CSI half;
-- the camera mux feeding CAMSV2 and the IMGO layout (found by the first
-  start and kept in the hub record);
-- the bit order of CAMSV packed RAW10 (`MtkIspRawPacked10` assumed);
-- the CAMSV2 interrupt trigger mode;
+- which sensor each slot carries;
+- the bit order of packed RAW10: low bits first, as MediaTek documents it for
+  its ISP (`pixfmt-mtisp-sbggr10.rst`, linux-media, 19 December 2019), but not
+  yet seen from CAMSV;
+- the CAMSV2 interrupt trigger mode, and when its frame counter and buffer
+  count move (the host tests cover both ends of a frame);
 - colour and exposure against stock, and the CP2155 on one enable line.
 
 ## Not done
 
 GC6153 stream format, auxiliary module population and rotation, user-selectable
-focus controls, OTP calibration, lens shading, full-resolution still modes,
-and the MediaTek hardware ISP and JPEG paths require further work.
+focus controls, CSI termination trim, OTP calibration, lens shading,
+full-resolution still modes, and the MediaTek hardware ISP and JPEG paths
+require further work.

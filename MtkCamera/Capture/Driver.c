@@ -19,7 +19,6 @@ NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, 
 #define WORK_ATTACH 0x1u   /* look for the hub and connect */
 #define WORK_DROP 0x2u     /* disconnect and forget the target registration */
 #define WORK_DISABLE 0x4u  /* hide the filter while the hub is gone */
-#define CAPTURE_START_RETRY_100NS (-2000000LL) /* 200 ms */
 
 /* wdmguid.h */
 static const GUID CaptureInterfaceArrival =
@@ -156,11 +155,10 @@ static MTK_CAPTURE_STATUS OpsSetFlash(void *Context, uint8_t On, uint32_t Timeou
     return CaptureFromNt(Dev->Hub.SetFlash(Dev->Client, On ? TRUE : FALSE, TimeoutMs));
 }
 
-static MTK_CAPTURE_STATUS OpsStop(void *Context)
+static void OpsStop(void *Context)
 {
     CAPTURE_DEVICE *Dev = Context;
-    if (!Dev->HubValid || !Dev->Client) return MtkCaptureNoDevice;
-    return CaptureFromNt(Dev->Hub.Stop(Dev->Client));
+    if (Dev->HubValid && Dev->Client) (void)Dev->Hub.Stop(Dev->Client);
 }
 
 static void OpsClose(void *Context)
@@ -187,11 +185,6 @@ static const MTK_CAPTURE_OPS CaptureOps = {
 
 /* ---- Frame worker ------------------------------------------------------- */
 
-void CaptureWakeForStart(CAPTURE_DEVICE *Dev)
-{
-    if (Dev->Engine->StartDeferred) KeSetEvent(&Dev->FrameEvent, IO_NO_INCREMENT, FALSE);
-}
-
 static KSTART_ROUTINE CaptureWorker;
 
 static VOID CaptureWorker(PVOID Context)
@@ -200,23 +193,9 @@ static VOID CaptureWorker(PVOID Context)
     PVOID Objects[2];
     Objects[0] = &Dev->ExitEvent;
     Objects[1] = &Dev->FrameEvent;
-    for (;;) {
-        LARGE_INTEGER Delay;
-        PLARGE_INTEGER Timeout = NULL;
+    while (KeWaitForMultipleObjects(2, Objects, WaitAny, Executive, KernelMode, FALSE, NULL, NULL) == STATUS_WAIT_1) {
         CaptureLock(Dev);
-        if (Dev->EngineReady && Dev->Engine->StartDeferred) {
-            Delay.QuadPart = CAPTURE_START_RETRY_100NS;
-            Timeout = &Delay;
-        }
-        CaptureUnlock(Dev);
-        NTSTATUS Status = KeWaitForMultipleObjects(2, Objects, WaitAny, Executive, KernelMode, FALSE, Timeout, NULL);
-        if (Status != STATUS_WAIT_1 && Status != STATUS_TIMEOUT) break;
-        CaptureLock(Dev);
-        if (Dev->EngineReady) {
-            /* A wake to arm recovery is not itself a retry tick. */
-            if (Dev->Engine->StartDeferred ? Status == STATUS_TIMEOUT : Status == STATUS_WAIT_1)
-                MtkCaptureProcess(Dev->Engine);
-        }
+        if (Dev->EngineReady) MtkCaptureProcess(Dev->Engine);
         CaptureUnlock(Dev);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -476,7 +455,6 @@ static void CaptureAttachHub(CAPTURE_DEVICE *Dev)
         Copy = NULL;
         Target = NULL;
         MtkCaptureAttach(Dev->Engine);
-        CaptureWakeForStart(Dev);
     }
     CaptureUnlock(Dev);
     if (NT_SUCCESS(Status) && !Dev->Factory) {
@@ -710,10 +688,7 @@ static void CaptureSetPower(PKSDEVICE KsDevice, PIRP Irp, DEVICE_POWER_STATE To,
     CaptureLock(Dev);
     if (Dev->EngineReady) {
         if (To > PowerDeviceD0 && From == PowerDeviceD0) MtkCaptureSuspend(Dev->Engine);
-        else if (To == PowerDeviceD0 && From > PowerDeviceD0) {
-            MtkCaptureResume(Dev->Engine);
-            CaptureWakeForStart(Dev);
-        }
+        else if (To == PowerDeviceD0 && From > PowerDeviceD0) MtkCaptureResume(Dev->Engine);
     }
     CaptureUnlock(Dev);
 }

@@ -338,11 +338,12 @@ static MTK_CAPTURE_STATUS EnsureStreaming(MTK_CAPTURE_ENGINE *E)
 static MTK_CAPTURE_STATUS RequestStreaming(MTK_CAPTURE_ENGINE *E)
 {
     MTK_CAPTURE_STATUS Status = EnsureStreaming(E);
-    E->StartDeferred = Status == MtkCaptureNotReady;
+    /* The hub signals its open clients when it enters D0. */
+    E->StartDeferred = E->Open && Status == MtkCaptureNotReady;
     return Status;
 }
 
-static MTK_CAPTURE_STATUS StopStreaming(MTK_CAPTURE_ENGINE *E)
+static void StopStreaming(MTK_CAPTURE_ENGINE *E)
 {
     E->StartDeferred = 0;
     /* Stop turns the LED off; only the exposure needs restoring. */
@@ -350,10 +351,10 @@ static MTK_CAPTURE_STATUS StopStreaming(MTK_CAPTURE_ENGINE *E)
     E->Still = MtkCaptureStillIdle;
     E->StillNoFlash = 0;
     E->StillHold = 0;
-    if (!E->Started) return MtkCaptureOk;
-    MTK_CAPTURE_STATUS Status = E->Ops->Stop(E->Context);
-    if (Status == MtkCaptureOk) E->Started = 0;
-    return Status;
+    if (E->Started) {
+        E->Ops->Stop(E->Context);
+        E->Started = 0;
+    }
 }
 
 MTK_CAPTURE_STATUS MtkCaptureSetState(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, MTK_CAPTURE_PIN_STATE State)
@@ -366,7 +367,7 @@ MTK_CAPTURE_STATUS MtkCaptureSetState(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, 
     if (State != MtkCaptureStop && !P->Configured) return MtkCaptureWrongState;
     if (Old == MtkCaptureStop) {
         MTK_CAPTURE_STATUS Status = RequestStreaming(Engine);
-        if (Status != MtkCaptureOk && Status != MtkCaptureNotReady) return Status;
+        if (Status != MtkCaptureOk && !Engine->StartDeferred) return Status;
     }
     P->State = State;
     if (State == MtkCaptureRun) {
@@ -375,13 +376,7 @@ MTK_CAPTURE_STATUS MtkCaptureSetState(MTK_CAPTURE_ENGINE *Engine, uint32_t Pin, 
         P->Dropped = 0;
     }
     if (Old == MtkCaptureRun && Pin == MTK_CAPTURE_PIN_STILL) CancelStill(Engine);
-    if (State == MtkCaptureStop && !MtkCaptureActive(Engine)) {
-        MTK_CAPTURE_STATUS Status = StopStreaming(Engine);
-        if (Status != MtkCaptureOk) {
-            P->State = Old;
-            return Status;
-        }
-    }
+    if (State == MtkCaptureStop && !MtkCaptureActive(Engine)) StopStreaming(Engine);
     return MtkCaptureOk;
 }
 
@@ -394,7 +389,6 @@ void MtkCaptureRelease(MTK_CAPTURE_ENGINE *Engine)
         Engine->Ops->Close(Engine->Context);
         Engine->Open = 0;
     }
-    Engine->Started = 0; /* The closed client no longer owns the hub. */
     Engine->FlashMode = MtkCaptureFlashOff;
     Engine->Torch = 0;
 }
@@ -407,7 +401,6 @@ void MtkCaptureDetach(MTK_CAPTURE_ENGINE *Engine)
         Engine->Ops->Close(Engine->Context);
         Engine->Open = 0;
     }
-    Engine->Started = 0;
     Engine->Removed = 1;
 }
 
@@ -428,8 +421,6 @@ void MtkCaptureSuspend(MTK_CAPTURE_ENGINE *Engine)
 void MtkCaptureResume(MTK_CAPTURE_ENGINE *Engine)
 {
     if (!Engine) return;
-    if (Engine->Suspended && Engine->Started && StopStreaming(Engine) != MtkCaptureOk)
-        return;
     Engine->Suspended = 0;
     if (MtkCaptureActive(Engine) && !Engine->Removed) (void)RequestStreaming(Engine);
 }

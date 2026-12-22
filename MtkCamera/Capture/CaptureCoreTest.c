@@ -55,7 +55,7 @@ typedef struct {
     uint64_t LastExposureSequence;
     int ExposureTooSoon;
     /* failure injection */
-    MTK_CAPTURE_STATUS OpenStatus, StartStatus, StopStatus, AcquireStatus, ExposureStatus, FlashStatus, TorchStatus;
+    MTK_CAPTURE_STATUS OpenStatus, StartStatus, AcquireStatus, ExposureStatus, FlashStatus, TorchStatus;
     int ShortFrame;
     /* call log */
     char Log[LOG_MAX][24];
@@ -113,17 +113,15 @@ static MTK_CAPTURE_STATUS HubStart(void *C)
     return MtkCaptureOk;
 }
 
-static MTK_CAPTURE_STATUS HubStop(void *C)
+static void HubStop(void *C)
 {
     HUB *H = C;
     Log(H, "stop");
     if (!H->Started) H->Violations++;
-    if (H->StopStatus != MtkCaptureOk) return H->StopStatus;
     H->Started = 0;
     H->Stops++;
     H->Led = 0;
     H->FrameReady = 0;
-    return MtkCaptureOk;
 }
 
 static void HubClose(void *C)
@@ -1010,10 +1008,6 @@ static void TestLifecycle(void)
     CHECK(H->Done[MTK_CAPTURE_PIN_VIDEO][1].Sample.Time - H->Done[MTK_CAPTURE_PIN_VIDEO][0].Sample.Time == 333333);
     CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureStop) == MtkCaptureOk);
     CHECK(H->Stops == 0);
-    H->StopStatus = MtkCaptureFailed;
-    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_STILL, MtkCaptureStop) == MtkCaptureFailed);
-    CHECK(E->Started && H->Started && E->Pins[MTK_CAPTURE_PIN_STILL].State == MtkCaptureAcquire);
-    H->StopStatus = MtkCaptureOk;
     CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_STILL, MtkCaptureStop) == MtkCaptureOk);
     CHECK(H->Stops == 1 && H->Closes == 0 && !H->Held);
     /* Nothing is acquired while stopped. */
@@ -1166,7 +1160,7 @@ static void TestResumeBeforeHub(void)
         MtkCaptureProcess(E);
         CHECK(E->StartDeferred && !E->Started && !E->Counters.StartErrors);
 
-        /* The hub now reaches D0 and the worker receives a retry tick. */
+        /* The hub now reaches D0 and signals its open client. */
         H->StartStatus = MtkCaptureOk;
         MtkCaptureProcess(E);
         CHECK(E->Started && !E->StartDeferred && H->Starts == 2);
@@ -1200,6 +1194,13 @@ static void TestResumeBeforeHub(void)
     H->StartStatus = MtkCaptureOk;
     MtkCaptureProcess(E);
     CHECK(!H->Starts);
+    /* The hub cannot signal a client it did not open. */
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureStop) == MtkCaptureOk);
+    MtkCaptureRelease(E);
+    H->OpenStatus = MtkCaptureNotReady;
+    CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureAcquire) == MtkCaptureNotReady);
+    CHECK(!E->StartDeferred && E->Pins[MTK_CAPTURE_PIN_VIDEO].State == MtkCaptureStop);
+    H->OpenStatus = MtkCaptureOk;
     CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureStop) == MtkCaptureOk);
     CHECK(MtkCaptureSetState(E, MTK_CAPTURE_PIN_VIDEO, MtkCaptureAcquire) == MtkCaptureOk);
     CHECK(H->Starts == 1);

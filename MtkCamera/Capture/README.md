@@ -99,11 +99,10 @@ the epoch Media Foundation uses for device timestamps.
 The hub client is opened and started when the first pin leaves STOP,
 stopped when the last pin returns to STOP, and closed when the last filter
 closes. Device power-down stops it. On power-up, a still-active pin can
-start once the hub enables its interrupt in D0. While the hub reports
-that it is resuming, the frame worker checks for readiness at 200 ms
-intervals. The hub closes streaming admission before disabling the
-interrupt. The last pin stopping, suspension and hub removal cancel
-the worker's readiness checks.
+start once the hub enables its interrupt in D0; the hub then signals its
+open clients and the frame worker starts the stream. The hub closes
+streaming admission before disabling the interrupt. The last pin
+stopping, suspension and hub removal cancel the deferred start.
 
 ## Stills, flash and torch
 

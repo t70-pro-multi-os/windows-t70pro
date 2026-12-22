@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Emulated register model of the SPM/INFRACFG/TOPCKGEN lease pages and the
- * camera blocks for the host tests. The model flags any camera-block access
- * while the CAM domain is not fully on. Include once per test, after
- * defining CHECK. */
+ * camera blocks for the host tests, with the frame engine of CAMSV2. The
+ * model flags any camera-block access while the CAM domain is not fully on.
+ * Include once per test, after defining CHECK. */
 #ifndef MTK_CAMERA_SOC_MODEL_H
 #define MTK_CAMERA_SOC_MODEL_H
 
@@ -17,8 +17,16 @@ static struct {
     int DisplayOff, NeverOn, LeaseBusError;
     unsigned StatusLag;       /* microseconds before PWR status follows PWR_CON */
     unsigned PendingUs;
-    int SensorPort, SensorHalf; uint32_t SensorDt, SensorWc;
+    int SensorPort; uint32_t SensorDt, SensorWc;   /* port with a streaming sensor or -1 */
     unsigned TgBusyUs;        /* TG stays busy this long after VF off */
+    int DmaBusy;              /* SW_CTL never reports the DMA idle */
+    /* CAMSV2: TG frame counter, FBC buffer count, and the buffer address the
+     * running frame was given at its start (0: the frame is dropped) */
+    uint8_t TgFrame; unsigned Queued, Drops; uint32_t Latched;
+    int CountAtEnd;           /* the frame counter moves at the end of a frame */
+    int QueueAtStart;         /* the count takes in RCNT_INC at the next start of frame */
+    unsigned Late;            /* buffers waiting for that */
+    int SofOnQueue;           /* a frame starts right after (1) or before (2) the next RCNT_INC */
     unsigned FailWriteAt, Writes;
     WRITE Log[4096]; unsigned LogCount;
     unsigned DelayTotal;
@@ -80,25 +88,58 @@ static int LeaseWrite(void *Ctx, unsigned R, unsigned O, uint32_t V)
     if ((O & 0xF) == 4) *L(R, O & ~0xFu) |= V; else *L(R, O & ~0xFu) &= ~V;
     return 0;
 }
+/* CSI port n reaches SENINF 2n once both PHY halves and the lanes are on. */
+static int Link(void)
+{
+    unsigned Sen = (unsigned)M.SensorPort * 0x2000u, Phy = (unsigned)M.SensorPort * 0x4000u;
+    return M.SensorPort >= 0 && *Cr(MtkCamSeninf, Sen + 0xA00) && (*Cr(MtkCamSeninf, Sen + 0x210) & 1) &&
+        (*Cr(MtkCamSeninf, Sen + 0x200) & 1) && (*Cr(MtkCamPhy, Phy) & 3) == 3 && (*Cr(MtkCamPhy, Phy + 0x1000) & 3) == 3 &&
+        (*Cr(MtkCamPhy, Phy + 0x2000) & 0xF00) == 0xF00 && *Cr(MtkCamPhy, Phy + 0x2004) >> 31;
+}
 static uint32_t PacketCount;
 static int CamRead(void *Ctx, unsigned R, unsigned O, uint32_t *V)
 {
     (void)Ctx; CHECK(R < MtkCamRegions && O < MtkCamRegionLength[R] && !(O & 3));
     if (!CamDomainOn()) { M.Hang = 1; *V = 0xFFFFFFFFu; return 0; }
-    if (R == MtkCamSeninf && (O & 0xFFF) == 0xADC) {
-        unsigned Sen = O / 0x1000, Port = Sen / 2, Half = Sen % 2 ? 2 : (M.SensorHalf == 0 ? 0 : 1);
-        uint32_t Phy = *Cr(MtkCamPhy, Port * 0x4000 + (Sen % 2 ? 0x1000 : 0));
-        if ((int)Port == M.SensorPort && (int)Half == M.SensorHalf && *Cr(R, Sen * 0x1000 + 0xA00) &&
-            (*Cr(R, Sen * 0x1000 + 0x210) & 1) && (*Cr(R, Sen * 0x1000 + 0x200) & 1) && (Phy & 3) == 3) {
-            PacketCount += 7;
-            *Cr(R, Sen * 0x1000 + 0xAC8) |= 0xF00;
-            *Cr(R, Sen * 0x1000 + 0xAD4) = M.SensorDt | (M.SensorWc << 16);
-        }
-        *Cr(R, O) = PacketCount;
+    if (R == MtkCamSeninf && (O & 0x1FFF) == 0xADC && Link() && (int)(O / 0x2000) == M.SensorPort) {
+        *Cr(R, O) = PacketCount += 7;
+        *Cr(R, O - 0xADC + 0xAC8) |= 0xF00;
+        *Cr(R, O - 0xADC + 0xAD4) = M.SensorDt | (M.SensorWc << 16);
     }
+    if (R == MtkCamCamsv && O == 0x16C) *Cr(R, O) = (*Cr(R, O) & ~0xFF0000u) | ((uint32_t)M.TgFrame << 16);
+    if (R == MtkCamCamsv && O == 0xA04) *Cr(R, O) = (M.Queued << 16) | (M.Drops << 25);
     *V = *Cr(R, O);
-    if (R == MtkCamCamsv && (O & 0xFFF) == 0x1C) *Cr(R, O) = 0; /* read clears */
+    if (R == MtkCamCamsv && O == 0x1C) *Cr(R, O) = 0; /* read clears */
     return 0;
+}
+/* A start of frame latches the queued address, or drops the frame. The end
+ * of a frame that was written takes its buffer off the FBC count and raises
+ * SW pass1 done, any end HW pass1 done. The stock sources do not show which
+ * of the two moves the TG counter, nor when the count takes in a queued
+ * buffer. */
+static inline void CamsvSof(void)
+{
+    M.Queued += M.Late; M.Late = 0;
+    if (!M.CountAtEnd) M.TgFrame++;
+    M.Latched = M.Queued ? *Cr(MtkCamCamsv, 0x420) : 0;
+    if (!M.Queued) M.Drops = (M.Drops + 1) & 0x7F;
+    *Cr(MtkCamCamsv, 0x1C) |= 1u << 6;
+}
+static inline void CamsvDone(void)
+{
+    if (M.CountAtEnd) M.TgFrame++;
+    *Cr(MtkCamCamsv, 0x1C) |= 1u << 11;
+    if (M.Latched) { M.Queued--; *Cr(MtkCamCamsv, 0x1C) |= 1u << 12; }
+}
+/* Frames flow: packets on the port, its SENINF mux and camera mux 5 on, and
+ * CAMSV2 with TG, packer, IMGO, double buffering, clocks and view finder on. */
+static inline int CamsvRuns(void)
+{
+    unsigned Sen = (unsigned)M.SensorPort * 2u;
+    return Link() && (*Cr(MtkCamSeninf, 0x010 + 4 * (Sen / 4)) >> 8 * (Sen % 4) & 0xF) == Sen &&
+        (*Cr(MtkCamSeninf, Sen * 0x1000 + 0xD00) & 7) == 1 && (*Cr(MtkCamSeninf, 0x404) >> 8 & 0xF) == Sen &&
+        (*Cr(MtkCamSeninf, 0x410) >> 5 & 1) && (*Cr(MtkCamCamsv, 0x10) & 0x40000015u) == 0x40000015u &&
+        (*Cr(MtkCamCamsv, 0x30) & 0x8005u) == 0x8005u && (*Cr(MtkCamCamsv, 0x130) & 1) && (*Cr(MtkCamCamsv, 0x134) & 1);
 }
 static int CamWrite(void *Ctx, unsigned R, unsigned O, uint32_t V)
 {
@@ -109,10 +150,18 @@ static int CamWrite(void *Ctx, unsigned R, unsigned O, uint32_t V)
     if (R == MtkCamCamsys && O == 4) { *Cr(R, 0) |= V; return 0; }
     if (R == MtkCamCamsys && O == 8) { *Cr(R, 0) &= ~V; return 0; }
     if (R == MtkCamSeninf && ((O & 0xFFF) == 0xAC8 || (O & 0xFFF) == 0xD18 || O == 0x4A8)) { *Cr(R, O) &= ~V; return 0; }
-    if (R == MtkCamCamsv && (O & 0xFFF) == 0x20) { *Cr(R, O) = V == 1 ? 3 : V; return 0; }
-    if (R == MtkCamCamsv && (O & 0xFFF) == 0x134 && !(V & 1) && (*Cr(R, O) & 1)) {
-        *Cr(R, (O & ~0xFFFu) + 0x16C) = M.TgBusyUs ? (2u << 8) : (1u << 8);
+    if (R == MtkCamCamsv && O == 0x20) {
+        if (V == 4) M.Queued = M.Late = M.Drops = 0;
+        *Cr(R, O) = V == 1 && !M.DmaBusy ? 3 : V;
+        return 0;
     }
+    if (R == MtkCamCamsv && O == 0x2C) {   /* RCNT_INC, taken while the FBC is enabled */
+        if (M.SofOnQueue == 2) { M.SofOnQueue = 0; CamsvSof(); }
+        if ((V & 1) && (*Cr(R, 0xA00) & (1u << 15))) { if (M.QueueAtStart) M.Late++; else M.Queued++; }
+        if (M.SofOnQueue) { M.SofOnQueue = 0; CamsvSof(); }
+        return 0;
+    }
+    if (R == MtkCamCamsv && O == 0x134 && !(V & 1) && (*Cr(R, O) & 1)) *Cr(R, 0x16C) = M.TgBusyUs ? (2u << 8) : (1u << 8);
     *Cr(R, O) = V;
     return 0;
 }
@@ -133,7 +182,7 @@ static void Reset(void)
     *L(MtkCamLeaseTopckgen, 0x0C0) = (1u << 7) | (1u << 15) | 0x00050000u;
     *Cr(MtkCamCamsys, 0) = 0x000FFFFFu;
     for (unsigned P = 0; P < 12; P++) *Cr(MtkCamLarb, 0x380 + 4 * P) = 0x201u;    /* MMU on, bank 2 */
-    M.SensorPort = 0; M.SensorHalf = 0; M.SensorDt = 0x2B; M.SensorWc = 2104 * 10 / 8;
+    M.SensorPort = 0; M.SensorDt = 0x2B; M.SensorWc = 2104 * 10 / 8;
 }
 
 #endif

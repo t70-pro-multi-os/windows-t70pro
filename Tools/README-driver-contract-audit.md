@@ -31,11 +31,11 @@ tablet hardware validation.
   once; only the doorbell is retried twice. Test covers repeated faults and
   later notification, not tablet recovery after a persistent failure.
 
-- **Camera DMA stop**: keep the camera slot and DMA ring owned when CAMSV
-  fails to stop. A failed AVStream pin STOP reports the hub error and
-  supports a subsequent STOP. The hub frees buffers on release only when
-  CAMSV has stopped. [KMDF DMA power transitions](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/supporting-power-management-for-dma-devices)
-
+- **Camera DMA stop**: a CAMSV that does not report idle in time is recorded
+  in the hub's stage record. The software reset, CMOS off, clock gate and power
+  off follow all the same, as in the stock `ISP_StopSVHW` (isp_6s
+  `camera_isp.c:4283-4428`) and its caller (`5884-5899`), so the slot and the
+  DMA buffers are free after STOP.
 
 No additional inverted return polarity was confirmed in the inspected
 USB PD/role/function, SD, UFS, CPU, PMIC wake, audio, GPU, display, GPIO,
