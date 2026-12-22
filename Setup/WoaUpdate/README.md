@@ -29,7 +29,8 @@ driver with the UEFI framebuffer. Restart Windows after the command.
 Run `Restore-T70Gpu.cmd` as administrator to undo this helper's disable and
 restore the installed Mali driver. Restart Windows after restoring it. The
 restore command only enables the exact device when this helper recorded that
-it disabled it.
+it disabled it. If Windows reports that the restore needs a restart, restart
+Windows, then run Restore-T70Gpu.cmd again to verify and clear the saved state.
 
 The command checks that the Mali device and an error-free Microsoft Basic
 Display device are present before it acts. It reports a restart-required

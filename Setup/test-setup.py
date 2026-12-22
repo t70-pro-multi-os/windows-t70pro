@@ -271,16 +271,22 @@ basic = (HERE / 'WoaUpdate/Set-T70Display.ps1').read_text()
 basic_cmd = (HERE / 'WoaUpdate/Use-BasicDisplay.cmd').read_text()
 restore_cmd = (HERE / 'WoaUpdate/Restore-T70Gpu.cmd').read_text()
 assert "$GpuInstanceId = 'ACPI\\HANA678E\\0'" in basic
+assert "$GpuClassGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'" in basic
 assert "$BasicInstanceId = 'ROOT\\BasicDisplay\\0000'" in basic
+assert "$BasicClassGuid = '{4d36e97d-e325-11ce-bfc1-08002be10318}'" in basic
+assert "$DeviceClassGuid = [guid]$Properties['DEVPKEY_Device_ClassGuid']" in basic
+assert "$DeviceService = [string]$Properties['DEVPKEY_Device_Service']" in basic
 assert 'ConfigManagerErrorCode' in basic
 assert 'ProblemCode -ne 22' in basic and 'ProblemCode -ne 0' in basic
 assert 'MarkerPath' in basic and '/disable-device $GpuInstanceId' in basic
 assert '-PresentOnly' in basic
 assert '/enable-device $GpuInstanceId' in basic
 assert '$ExitCode -notin @(0, 3010)' in basic
+assert "After restart, run Restore-T70Gpu.cmd again to verify and clear the saved state." in basic
 assert basic.count('Restart Windows') == 2
 assert '-Mode Basic' in basic_cmd and '-Mode Restore' in restore_cmd
 assert '/reboot' not in basic.lower() and 'bcdedit' not in basic.lower()
+assert (HERE / 'test-display-fallback.ps1').is_file()
 assert (HERE / 'WoaUpdate/README.md').read_text().count('Use-BasicDisplay.cmd') >= 1
 
 assert '$d.Driver -in $bound' in remove and '/force' not in remove.lower()
