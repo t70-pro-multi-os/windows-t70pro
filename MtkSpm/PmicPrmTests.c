@@ -100,7 +100,7 @@ static MTK_PMIC_BROKER_IO_STATUS TestPmicRead32(void *Context,uint32_t Offset,ui
     CHECK(Context==PmicRegisters && Value);
     if(!Value)return MtkPmicBrokerIoFailed;
     if(Offset==0) {*Value=1;return MtkPmicBrokerIoOk;}
-    if(Offset==0x8a8) {*Value=Fsm<<1;return MtkPmicBrokerIoOk;}
+    if(Offset==0x8a8) {*Value=WACS_INIT_DONE|(Fsm<<1);return MtkPmicBrokerIoOk;}
     if(Offset==0x894) {*Value=Response;return MtkPmicBrokerIoOk;}
     return MtkPmicBrokerIoFailed;
 }
