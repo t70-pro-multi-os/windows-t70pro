@@ -29,12 +29,19 @@ typedef struct {
   unsigned Bc12Starts;
   unsigned AdcStarts;
   int DetachOnWrite;
+  uint8_t Private[0x100]; /* REG 0x15 and above: zero and read-only while locked */
+  uint8_t Unlocked, KeyIndex;
+  unsigned PrivateWrites, LockedWrites;
   uint64_t Now;
 } CHIP;
 
 static int ChipRead(void *Context, uint8_t Register, uint8_t *Value) {
   CHIP *C = Context;
   if (C->FailReads) return 1;
+  if (Register >= MTK_CHARGER_CORE_REGISTERS) {
+    *Value = Register == 0x7DU ? C->Unlocked : C->Unlocked ? C->Private[Register] : 0;
+    return 0;
+  }
   if (Register == 0x02U && (C->Regs[2] & 0x02U) && C->Bc12Polls > 0 && --C->Bc12Polls == 0) {
     C->Regs[2] &= (uint8_t)~0x02U;
     C->Regs[0x0B] = (uint8_t)((C->Bc12Result << 5) | 0x04U | (C->Regs[0x0B] & 0x18U));
@@ -47,7 +54,21 @@ static int ChipRead(void *Context, uint8_t Register, uint8_t *Value) {
   return 0;
 }
 static int ChipWrite(void *Context, uint8_t Register, uint8_t Value) {
+  static const uint8_t Key[] = { 0x48U, 0x54U, 0x53U, 0x38U };
   CHIP *C = Context;
+  if (Register == 0x7DU) {
+    C->KeyIndex = Value == Key[C->KeyIndex] ? C->KeyIndex + 1U : 0U;
+    if (C->KeyIndex == sizeof(Key)) {
+      C->KeyIndex = 0;
+      C->Unlocked = !C->Unlocked;
+    }
+    return 0;
+  }
+  if (Register >= MTK_CHARGER_CORE_REGISTERS) {
+    if (!C->Unlocked) C->LockedWrites++;
+    else { C->Private[Register] = Value; C->PrivateWrites++; }
+    return 0;
+  }
   C->Writes++;
   if ((int)Register == C->StuckRegister) return 0;
   if (C->DetachOnWrite) {
@@ -90,6 +111,7 @@ static void ChipReset(CHIP *C) {
   C->Regs[0x05] = 0x13; C->Regs[0x06] = 0x5E; C->Regs[0x07] = 0x9D; C->Regs[0x08] = 0x03;
   C->Regs[0x0A] = 0x73; C->Regs[0x0D] = 0x12; C->Regs[0x0E] = 0x50; C->Regs[0x0F] = 0x50;
   C->Regs[0x14] = 0x20;
+  C->Private[0x82] = 0x43; C->Private[0x85] = 0x51;
 }
 static void Plug(CHIP *C, unsigned VbusMv) {
   C->Regs[0x0B] = (uint8_t)((C->Regs[0x0B] & 0x18U) | 0x04U);
@@ -191,11 +213,14 @@ static int TestUnownedBoost(void)
     if (SourceStatus) Chip.Regs[0x0B] = 0xE0U;
     else Chip.Regs[0x03] |= 0x20U;
 
+    /* Only the power-on watchdog (40 s) goes off: it would end the boost. */
     CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreBoostUnowned);
-    CHECK(!Chip.Writes && !Chip.PinWrites && !Chip.Kicks && Chip.Pin == 1);
+    CHECK(Chip.Writes == 1 && Chip.Regs[7] == 0x8DU);
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreBoostUnowned);
+    CHECK(Chip.Writes == 1 && !Chip.PinWrites && !Chip.Kicks && Chip.Pin == 1);
     CHECK(Core.State == MtkChargerCoreBoosting && !Core.HaveTarget && !Core.VbusPresent);
     CHECK(MtkChargerCoreSuspendInput(&Core, &Io) == MtkChargerCoreBoostUnowned);
-    CHECK(!Chip.Writes && !Core.SinkIsolationOwned);
+    CHECK(Chip.Writes == 1 && !Core.SinkIsolationOwned);
 
     Chip.Regs[0x03] &= (uint8_t)~0x20U;
     Plug(&Chip, 5000);
@@ -277,12 +302,12 @@ int main(void) {
     if (Failure == 4) Chip.FailDetection = 1;
     if (Failure == 3) {
       /* VBUS_STAT changed to OTG during BC1.2. No charger writes follow
-       * the two detection setup writes once source evidence arrives. */
+       * the watchdog and the two detection writes once source evidence arrives. */
       CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreBoostUnowned);
       CHECK(!Core.Bc12Done && Core.Bc12Runs == 1 && !Core.VbusPresent);
-      CHECK(Chip.Writes == 2 && !Chip.PinWrites && !Chip.Kicks);
+      CHECK(Chip.Writes == 3 && !Chip.PinWrites && !Chip.Kicks);
       CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreBoostUnowned);
-      CHECK(Chip.Writes == 2 && !Chip.PinWrites && !Chip.Kicks && Core.Bc12Runs == 1);
+      CHECK(Chip.Writes == 3 && !Chip.PinWrites && !Chip.Kicks && Core.Bc12Runs == 1);
       continue;
     }
     for (unsigned Poll = 0; Poll < 4; ++Poll) {
@@ -292,24 +317,40 @@ int main(void) {
       CHECK(VindpmMv(&Chip) == 4600 && Core.Bc12Attempts <= 2);
       if (Failure == 4) Chip.FailDetection = 0;
     }
+    /* The source stays at the USB default until it is plugged in again. A
+     * pending trigger forbids a second run. */
     CHECK(Core.Bc12Runs == (Failure == 1 ? 1U : 2U));
-    Chip.Now = Core.Bc12LastAttemptMs + 29999;
+    if (Failure == 1) continue;
     Chip.FailDetection = 0;
     Chip.Bc12Result = 2;
+    Chip.Now += 3600000;
     CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Core.Bc12Done);
-    Chip.Now++;
-    In.Input.Flags = MTK_CHARGER_INPUT_DATA_ACTIVE;
-    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Core.Bc12Done);
-    In.Input.Flags = 0;
-    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-    if (Failure == 1) {
-      /* A pending trigger still forbids a new run. */
-      CHECK(!Core.Bc12Done && Core.Bc12Runs == 1);
-    } else {
-      CHECK(Core.Bc12Done && Core.Bc12 == MtkChargerBc12Cdp && InputMa(&Chip) == 1500);
-      CHECK(!Core.Bc12UnknownResults && Core.Bc12Runs == 3);
-    }
+    Unplug(&Chip);
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.Bc12Runs == 2);
+    Plug(&Chip, 5000);
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.Bc12Runs == 3);
+    CHECK(Core.Bc12Done && Core.Bc12 == MtkChargerBc12Cdp && InputMa(&Chip) == 1500);
   }
+
+  /* The stock private settings: once per insertion, locked again after. */
+  for (unsigned Inherited = 0; Inherited < 2; ++Inherited) {
+    ChipReset(&Chip);
+    MtkChargerCoreInitialize(&Core);
+    Chip.Unlocked = (uint8_t)Inherited;
+    In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Chip.PrivateWrites);
+    Plug(&Chip, 5000);
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    CHECK(Chip.Private[0x88] == 0xF9 && Chip.Private[0x82] == 0x40 && Chip.Private[0x85] == 0x57);
+    CHECK(!Chip.Unlocked && !Chip.KeyIndex && !Chip.LockedWrites && Chip.PrivateWrites == 3);
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    Unplug(&Chip);
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    Plug(&Chip, 5000);
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    CHECK(!Chip.Unlocked && !Chip.LockedWrites && Chip.PrivateWrites == 3);
+  }
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
   /* Retry once after a failed start. Reset and detach can arrive with VBUS high. */
   ChipReset(&Chip);
   MtkChargerCoreInitialize(&Core);
@@ -322,8 +363,10 @@ int main(void) {
   CHECK(Chip.Bc12Starts == 1 && Core.Bc12Done);
   In.Input.Kind = MtkChargerInputNone;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Core.Bc12Done);
-  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
+  In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
+  In.Input.Bc12 = MtkChargerBc12Sdp;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
+  In.Input.Bc12 = MtkChargerBc12Unknown;
   In.Input.Flags = MTK_CHARGER_INPUT_HARD_RESET;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Bc12Starts == 1);
   CHECK(Core.Target.Limits & MTK_CHARGER_LIMIT_HARD_RESET);
@@ -336,12 +379,15 @@ int main(void) {
   /* A failed register snapshot can hide removal, even if VBUS is high
    * on both valid samples and the new port client owns the data lines. */
   In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, 0);
+  Chip.Bc12Result = 2;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.Bc12Done);
+  CHECK(InputMa(&Chip) == 1500);
   Chip.FailReads = 1;
   Writes = Chip.Writes;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreIoError && Chip.Writes == Writes);
   CHECK(!Core.HaveTarget && !Core.Bc12Done);
   Chip.FailReads = 0;
+  Plug(&Chip, 5000);
   In.Input.Flags = MTK_CHARGER_INPUT_DATA_ACTIVE;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
 
@@ -362,6 +408,32 @@ int main(void) {
   In.TemperatureDeciC = 250;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && !Chip.Pin && ChargeMa(&Chip) == 3600);
 
+  /* The vendor's charger-cooler on the board thermistor: 2.5 A (2460 mA in
+   * 60 mA steps) from 67 C, no charge and the lowest input from 82 C, each until
+   * 2 C below. A failed reading changes nothing. */
+  {
+    static const struct { int32_t MilliC; uint8_t Valid; uint16_t Charge, Input; } Board[] = {
+      { 66999, 1, 3600, 2000 }, { 67000, 1, 2460, 2000 }, { 65000, 1, 2460, 2000 }, { 64999, 1, 3600, 2000 },
+      { 81999, 1, 2460, 2000 }, { 82000, 1, 0, 100 }, { 25000, 0, 0, 100 }, { 80000, 1, 0, 100 },
+      { 79999, 1, 2460, 2000 }, { 25000, 0, 2460, 2000 }, { 25000, 1, 3600, 2000 }, { 90000, 1, 0, 100 },
+      { 25000, 1, 3600, 2000 }
+    };
+    for (unsigned Index = 0; Index < sizeof(Board) / sizeof(Board[0]); ++Index) {
+      In.BoardMilliC = Board[Index].MilliC;
+      In.BoardValid = Board[Index].Valid;
+      CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == Board[Index].Input);
+      CHECK(Chip.Pin == !Board[Index].Charge && Core.Target.ChargeEnable == !!Board[Index].Charge);
+      CHECK(!Board[Index].Charge || ChargeMa(&Chip) == Board[Index].Charge);
+      CHECK(!(Core.Target.Limits & MTK_CHARGER_LIMIT_BOARD) == (Board[Index].Charge == 3600));
+      CHECK(VindpmMv(&Chip) == 7800);
+    }
+    /* A smaller charge current stays. */
+    In.BoardMilliC = 70000;
+    In.UiPercent = 95;
+    In.Input.Flags &= (uint8_t)~MTK_CHARGER_INPUT_REQUESTING;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && ChargeMa(&Chip) == 2040);
+  }
+
   /* GPIO failure while the chip still permits charging: try the
    * independent CHG_CFG stop and surface a failed readback. */
   for (unsigned Stuck = 0; Stuck < 2; ++Stuck) {
@@ -373,7 +445,7 @@ int main(void) {
     Chip.FailPin = 1;
     Chip.StuckRegister = Stuck ? 3 : -1;
     CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreIoError);
-    CHECK(Chip.Writes == 1 && Chip.Kicks == 0 && !Core.HaveTarget);
+    CHECK(Chip.Writes == 2 && Chip.Kicks == 0 && !Core.HaveTarget); /* REG07 TWD, REG03 */
     CHECK(Chip.Regs[3] == (Stuck ? 0x1a : 0x0a) && Core.VerifyFailures == Stuck);
     Chip.StuckRegister = -1;
     Chip.FailPin = 0;
@@ -458,17 +530,33 @@ int main(void) {
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(InputMa(&Chip) == 1500 && ChargeMa(&Chip) == 1980);
 
-  /* The hub keeps D+/D- busy. Without detection, respect the reported Rp. */
+  /* The host has D+/D-: no detection. The type VBUS_STAT holds counts, but an
+   * unknown adapter (5) only once the detection was repeated. An advertised
+   * current replaces the DCP and USB default limits, not those of SDP and CDP
+   * (is_typec_adapter). */
   Unplug(&Chip);
   In = Typec(MtkChargerInputTypec, MtkChargerRpDefault, MTK_CHARGER_INPUT_DATA_ACTIVE);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   Plug(&Chip, 5000); Chip.Bc12Result = 1;
-  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-  CHECK(Chip.Bc12Starts == 4 && Core.Bc12 == MtkChargerBc12Unknown && InputMa(&Chip) == 500);
-  In.Input.Rp = MtkChargerRp1500;
-  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 1500);
-  In.Input.Rp = MtkChargerRp3000;
-  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 3000);
+  static const struct { uint8_t Stat; uint16_t Default, Rp1500, Charge1500, Rp3000, Charge3000; } Host[] = {
+    { 0, 500, 1500, 1980, 3000, 3000 }, { 5, 500, 1500, 1980, 3000, 3000 },
+    { 3, 2050, 1500, 1980, 3000, 3000 }, { 4, 2050, 1500, 1980, 3000, 3000 },
+    { 6, 2050, 1500, 1980, 3000, 3000 }, { 1, 500, 500, 480, 500, 480 }, { 2, 1500, 1500, 1500, 1500, 1500 }
+  };
+  for (unsigned Index = 0; Index < sizeof(Host) / sizeof(Host[0]); ++Index) {
+    Chip.Regs[0x0B] = (uint8_t)((Chip.Regs[0x0B] & 0x1FU) | (Host[Index].Stat << 5));
+    In.Input.Rp = MtkChargerRpDefault;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == Host[Index].Default);
+    CHECK(Chip.Bc12Starts == 4 && Core.Bc12 == MtkChargerBc12Unknown && VindpmMv(&Chip) == 4600);
+    CHECK(!(Core.Target.Limits & MTK_CHARGER_LIMIT_UNKNOWN_SOURCE) == (Host[Index].Stat - 1U < 4U));
+    In.Input.Rp = MtkChargerRp1500;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    CHECK(InputMa(&Chip) == Host[Index].Rp1500 && ChargeMa(&Chip) == Host[Index].Charge1500);
+    In.Input.Rp = MtkChargerRp3000;
+    CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+    CHECK(InputMa(&Chip) == Host[Index].Rp3000 && ChargeMa(&Chip) == Host[Index].Charge3000);
+  }
+  Plug(&Chip, 5000);
   In.InputValid = 0;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
   CHECK(Chip.Bc12Starts == 4 && (Core.Target.Limits & MTK_CHARGER_LIMIT_UNKNOWN_SOURCE));
@@ -478,12 +566,26 @@ int main(void) {
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && InputMa(&Chip) == 500);
   CHECK(Chip.Bc12Starts == 4);
 
-  /* PD 9 V 2 A: input 2 A, charge 3.6 A, MIVR 7.8 V; from 90 % basic limits. */
+  /* PD 9 V 2 A: input 2 A, charge 3.6 A, MIVR 7.8 V; from 90 % the basic
+   * limits with the dynamic MIVR on the same contract. */
   In = Typec(MtkChargerInputPdFixed, MtkChargerRp3000, MTK_CHARGER_INPUT_DATA_ACTIVE);
   In.Input.VoltageMv = 9000; In.Input.CurrentMa = 2000;
   Plug(&Chip, 9000);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(InputMa(&Chip) == 2000 && ChargeMa(&Chip) == 3600 && VindpmMv(&Chip) == 7800);
+  In.UiPercent = 90;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(InputMa(&Chip) == 2000 && ChargeMa(&Chip) == 2040 && VindpmMv(&Chip) == 4600);
+  In.Input.Flags |= MTK_CHARGER_INPUT_REQUESTING;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(Core.Target.Limits & MTK_CHARGER_LIMIT_HELD);
+  Plug(&Chip, 5000);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
+  CHECK(!(Core.Target.Limits & MTK_CHARGER_LIMIT_HELD) && InputMa(&Chip) == 500);
+  Plug(&Chip, 9000);
+  In.Input.Flags = MTK_CHARGER_INPUT_DATA_ACTIVE;
+  In.UiPercent = 50;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && VindpmMv(&Chip) == 7800);
   /* A stale high-voltage contract cannot set a 7.8 V floor on a 5 V
    * input, including while a new PDO request is in progress. */
   Plug(&Chip, 5000);
@@ -531,12 +633,12 @@ int main(void) {
   In.TemperatureDeciC = 600;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(Chip.Pin == 1 && (Core.Target.Limits & MTK_CHARGER_LIMIT_TEMPERATURE));
-  /* Temperature window and the conservative CV. */
+  /* Temperature window. The CV is the stock one throughout. */
   In = Typec(MtkChargerInputTypec, MtkChargerRp3000, MTK_CHARGER_INPUT_DATA_ACTIVE);
   In.TemperatureDeciC = 600;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(Chip.Pin == 1 && (Chip.Regs[3] & 0x10U) == 0 && Core.State == MtkChargerCoreNotCharging);
-  CHECK(CvMv(&Chip) == 4288);
+  CHECK(CvMv(&Chip) == 4400);
   In.TemperatureValid = 0;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(Chip.Pin == 1 && !Core.Target.ChargeEnable && Core.TemperatureStop);
@@ -545,9 +647,7 @@ int main(void) {
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
   In.TemperatureDeciC = 575;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-  CHECK(Chip.Pin == 0 && (Chip.Regs[3] & 0x10U) && CvMv(&Chip) == 4288);
-  In.TemperatureDeciC = 460;
-  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && CvMv(&Chip) == 4400);
+  CHECK(Chip.Pin == 0 && (Chip.Regs[3] & 0x10U) && CvMv(&Chip) == 4400);
   In.TemperatureDeciC = -95;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
   In.TemperatureValid = 0;
@@ -556,30 +656,19 @@ int main(void) {
   In.TemperatureDeciC = -75;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
   In.TemperatureDeciC = -65;
-  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 0 && CvMv(&Chip) == 4288);
-  In.TemperatureDeciC = 70;
-  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && CvMv(&Chip) == 4400);
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 0 && CvMv(&Chip) == 4400);
   In.TemperatureValid = 0;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-  CHECK(InputMa(&Chip) == 500 && ChargeMa(&Chip) == 480 && CvMv(&Chip) == 4288 && Chip.Pin == 0);
+  CHECK(InputMa(&Chip) == 500 && ChargeMa(&Chip) == 480 && CvMv(&Chip) == 4400 && Chip.Pin == 0);
   In.TemperatureValid = 1;
 
   /* VBUS over 10.5 V stops charging. */
   Plug(&Chip, 10600);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 1);
   CHECK(Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP);
-  /* REG0B still sees input, but REG11 has no usable ADC value. */
-  Chip.Regs[0x11] = 0x80U;
-  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.VbusPresent);
-  CHECK(Core.OvpStop && Chip.Pin == 1 &&
-        (Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP));
-  /* A stale low ADC result without VBUS_GD also cannot release the stop. */
-  Chip.Regs[0x11] = 24U;
-  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
-  CHECK(Core.OvpStop && Chip.Pin == 1 && !Core.Target.ChargeEnable);
   Plug(&Chip, 5000);
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Chip.Pin == 0);
-  CHECK(!Core.OvpStop && !(Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP));
+  CHECK(!(Core.Target.Limits & MTK_CHARGER_LIMIT_VBUS_OVP));
 
   /* Reporting the active boost leaves the charger registers alone. */
   Writes = Chip.Writes;
@@ -587,6 +676,11 @@ int main(void) {
   Chip.Regs[0x03] |= 0x20U;
   CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk);
   CHECK(Chip.Writes == Writes && Core.State == MtkChargerCoreBoosting && !Core.VbusPresent);
+  /* A boost that was on before the first charging cycle. */
+  ChipReset(&Chip);
+  Chip.Regs[0x03] |= 0x20U;
+  CHECK(MtkChargerCorePoll(&Core, &Io, &In) == MtkChargerCoreOk && Core.State == MtkChargerCoreBoosting);
+  CHECK(Chip.Writes == 1 && Chip.Regs[7] == 0x8DU && !Chip.PinWrites);
   In.OtgActive = 0;
 
   /* A chip at its power-on defaults (watchdog 40 s): the next cycle programs
@@ -633,10 +727,10 @@ int main(void) {
   CHECK(T.InputMa == 1500 && T.ChargeMa == 1500);
   In.Input.Rp = MtkChargerRp3000;
   MtkChargerCorePolicy(&Core, &In, &T);
-  CHECK(T.InputMa == 1500);
+  CHECK(T.InputMa == 1500 && T.ChargeMa == 1500 && !(T.Limits & MTK_CHARGER_LIMIT_RP));
   In.Input.Bc12 = MtkChargerBc12Sdp;
   MtkChargerCorePolicy(&Core, &In, &T);
-  CHECK(T.InputMa == 500);
+  CHECK(T.InputMa == 500 && T.ChargeMa == 500);
   In = Typec(MtkChargerInputTypec, MtkChargerRpNone, MTK_CHARGER_INPUT_SOURCING);
   MtkChargerCorePolicy(&Core, &In, &T);
   CHECK(T.InputMa == 100 && (T.Limits & MTK_CHARGER_LIMIT_NO_INPUT));

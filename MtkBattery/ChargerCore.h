@@ -30,7 +30,9 @@ typedef struct {
   uint8_t TemperatureValid;
   uint8_t BatteryVoltageValid;
   uint8_t InputValid;         /* a port client reported Input */
-  uint8_t OtgActive;          /* boost core not idle: kick the watchdog only */
+  uint8_t OtgActive;          /* boost core not idle: program nothing */
+  uint8_t BoardValid;         /* the board thermistor was read */
+  int32_t BoardMilliC;
   MTK_CHARGER_INPUT Input;
 } MTK_CHARGER_CORE_INPUTS;
 
@@ -48,7 +50,7 @@ typedef enum {
 #define MTK_CHARGER_LIMIT_UNKNOWN_SOURCE  0x0002U /* no BC1.2 class, or VBUS only */
 #define MTK_CHARGER_LIMIT_TEMPERATURE     0x0004U /* outside -9..60 C: stopped */
 #define MTK_CHARGER_LIMIT_NO_TEMPERATURE  0x0008U
-#define MTK_CHARGER_LIMIT_JEITA_CV        0x0010U
+/* 0x0010 named a CV step that no longer exists. */
 #define MTK_CHARGER_LIMIT_VBUS_OVP        0x0020U
 #define MTK_CHARGER_LIMIT_HARD_RESET      0x0040U
 #define MTK_CHARGER_LIMIT_PD              0x0080U
@@ -57,6 +59,7 @@ typedef enum {
 #define MTK_CHARGER_LIMIT_BC12            0x0400U
 #define MTK_CHARGER_LIMIT_FALLBACK        0x0800U
 #define MTK_CHARGER_LIMIT_HELD            0x1000U /* PD request pending */
+#define MTK_CHARGER_LIMIT_BOARD           0x2000U /* board at 67 C: 2.5 A, at 82 C: stopped */
 
 typedef struct {
   uint32_t InputMa;
@@ -76,9 +79,8 @@ typedef struct {
   uint8_t Bc12Attempts;
   uint8_t Bc12Done;
   uint8_t TemperatureStop;
-  uint8_t ColdCv;
-  uint8_t HotCv;
-  uint8_t OvpStop;
+  uint8_t BoardWarm;
+  uint8_t BoardHot;
   uint8_t Fault0C;            /* REG0C as last read (latched faults) */
   uint8_t State;              /* MTK_CHARGER_CORE_STATE */
   uint8_t PinLevel;           /* GPIO48 level last written, 0xFF unknown */
@@ -87,6 +89,7 @@ typedef struct {
   uint8_t Bc12UnknownResults; /* completed VBUS_STAT=5, excluding transport failures */
   MTK_CHARGER_CORE_TARGET Target;
   MTK_CHARGER_CORE_TARGET Contract; /* accepted PD target before transient thermal limits */
+  uint32_t ContractMv;
   uint32_t VbusMv;
   uint32_t VsysMv;
   uint32_t VbatMv;
@@ -96,8 +99,6 @@ typedef struct {
   uint32_t WriteFailures;
   uint32_t VerifyFailures;
   uint32_t Bc12Runs;
-  uint64_t InsertedMs;
-  uint64_t Bc12LastAttemptMs;
   uint64_t VsysWaitStartMs;
   uint8_t VsysWaiting;
 } MTK_CHARGER_CORE;
@@ -118,9 +119,9 @@ void MtkChargerCoreForgetSource(MTK_CHARGER_CORE *Core);
 /* Stock limits for the inputs. Pure: no hardware. */
 void MtkChargerCorePolicy(MTK_CHARGER_CORE *Core, const MTK_CHARGER_CORE_INPUTS *Inputs,
                           MTK_CHARGER_CORE_TARGET *Target);
-/* One charging cycle: read, classify (BC1.2 when allowed), program, verify,
- * kick the watchdog. With OtgActive only the kick is written. A source
- * indicated by the hardware without an owner defers charger writes. */
+/* One charging cycle: read, classify (BC1.2 when allowed), program, verify.
+ * While a boost runs, with OtgActive or without an owner, only the watchdog
+ * is turned off. */
 MTK_CHARGER_CORE_RESULT MtkChargerCorePoll(MTK_CHARGER_CORE *Core, const MTK_CHARGER_CORE_IO *Io,
                                            const MTK_CHARGER_CORE_INPUTS *Inputs);
 /* Read REG00-REG14 into Core->Regs (no writes). */

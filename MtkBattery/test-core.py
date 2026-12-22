@@ -80,7 +80,7 @@ def main():
         'stock_profile': profile,
         'scope': 'battery profile interpolation, IR-compensated OCV anchor, coulomb '
                  'integration, UI percentage, cycle count and status; SC89890H policy, '
-                 'BC1.2, JEITA, watchdog and verification against a register model, under '
+                 'BC1.2, private settings and verification against a register model, under '
                  'ASan/UBSan. PMIC, I2C, GPIO and Windows class APIs are not exercised.',
     }
     if args.report:
