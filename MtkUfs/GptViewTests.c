@@ -280,6 +280,7 @@ static void TestGuard(uint32_t Block) {
   Nvram=2+AB+2*18; Super=2+AB+2*19;
   MtkGptViewInit(&V,Block);
   CHECK(MtkGptViewWriteAllowed(&V,1,1+AB,At(&D,1)));  /* nothing known before a read */
+  CHECK(MtkGptViewUnmapAllowed(&V,0,1+AB));
   ReadAll(&V,&D,1);
   CHECK(V.KeptCount==21 && !V.Refused);
   Bytes=(size_t)(1+AB)*Block; P=malloc(Bytes); B=malloc(Bytes); Zero=calloc(1,Bytes);
@@ -306,6 +307,11 @@ static void TestGuard(uint32_t Block) {
   /* Data: into nvram or across its end refused; super and free space pass. */
   CHECK(!MtkGptViewWriteAllowed(&V,Nvram,1,Zero) && !MtkGptViewWriteAllowed(&V,Nvram+1,2,Zero)); Refused+=2;
   CHECK(MtkGptViewWriteAllowed(&V,Super,2,Zero) && MtkGptViewWriteAllowed(&V,1000,4,Zero));
+  /* UNMAP: no part of nvram or of either GPT area may be dropped. */
+  CHECK(!MtkGptViewUnmapAllowed(&V,Nvram,1) && !MtkGptViewUnmapAllowed(&V,Nvram+1,2) &&
+        !MtkGptViewUnmapAllowed(&V,1+AB,2) && !MtkGptViewUnmapAllowed(&V,0,1) &&
+        !MtkGptViewUnmapAllowed(&V,Last-AB,1) && !MtkGptViewUnmapAllowed(&V,Last,1)); Refused+=6;
+  CHECK(MtkGptViewUnmapAllowed(&V,Super,2) && MtkGptViewUnmapAllowed(&V,1000,4) && MtkGptViewUnmapAllowed(&V,Nvram,0));
   /* Block 0: a protective MBR passes, zeros do not. */
   memset(B,0,Block); B[450]=0xee; B[510]=0x55; B[511]=0xaa;
   CHECK(MtkGptViewWriteAllowed(&V,0,1,B) && !MtkGptViewWriteAllowed(&V,0,1,Zero)); Refused++;

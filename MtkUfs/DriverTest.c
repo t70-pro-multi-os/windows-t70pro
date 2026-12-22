@@ -808,6 +808,14 @@ static void BlockRequest(UCHAR Opcode,UCHAR Lba,UCHAR Blocks) {
   ReadRequest(); S.Cdb[0]=Opcode; S.Cdb[5]=Lba; S.Cdb[8]=Blocks; S.DataTransferLength=Blocks*4096U;
   if(Opcode==0x2a) S.SrbFlags=SRB_FLAGS_DATA_OUT;
 }
+/* UNMAP as classpnp sends it: the parameter list is data-out. */
+static void UnmapRequest(ULONG First,ULONG FirstBlocks,ULONG Next,ULONG NextBlocks) {
+  ReadRequest(); S.SrbFlags=SRB_FLAGS_DATA_OUT; S.DataTransferLength=40;
+  RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x42; S.Cdb[8]=40;
+  RtlZeroMemory(Data,40); Data[1]=38; Data[3]=32;
+  Data[14]=(UCHAR)(First>>8); Data[15]=(UCHAR)First; Data[19]=(UCHAR)FirstBlocks;
+  Data[30]=(UCHAR)(Next>>8); Data[31]=(UCHAR)Next; Data[35]=(UCHAR)NextBlocks;
+}
 /* Block READ/WRITE straight to the caller's pages through Storport's
  * scatter/gather list; GPT blocks and lists the PRDT cannot take keep the
  * data area; the MtkIo record counts both, and the link read at Ready. */
@@ -926,6 +934,14 @@ static void CheckGptView(void) {
   GptRequest(100,TRUE); CHECK(UfsStartIo(&D,&S) && D.Pending==&S && D.PendingWrite);
   for(I=0;I<4096;I++) CHECK(Dma[MTK_UFS_DATA_OFFSET+I]==Data[I]);
   Finish(FALSE); CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && D.Gpt.Restored==2 && D.Gpt.Refused==3);
+  /* UNMAP: free blocks go to the device unchanged, any descriptor touching
+   * "boot" or a GPT area refuses the command. */
+  UnmapRequest(100,50,300,8); CHECK(UfsStartIo(&D,&S) && D.Pending==&S && D.PendingWrite);
+  CHECK(Dma[MTK_UFS_COMMAND_OFFSET+16]==0x42 && Dma[MTK_UFS_COMMAND_OFFSET+24]==40);
+  for(I=0;I<40;I++) CHECK(Dma[MTK_UFS_DATA_OFFSET+I]==Data[I]);
+  Finish(FALSE); CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==40 && D.Gpt.Refused==3);
+  UnmapRequest(100,50,299,1); CHECK(GptRefused(4));
+  UnmapRequest(5,1,300,8); CHECK(GptRefused(5));
   /* A read past the GPT areas is never changed. */
   GptRequest(100,FALSE); CHECK(UfsStartIo(&D,&S));
   RtlCopyMemory(Dma+MTK_UFS_DATA_OFFSET,GptArray,4096); Finish(FALSE);
@@ -1101,6 +1117,9 @@ static void CheckDump(void) {
   DumpCdb6(0x12,0,36,36);
   CHECK(DumpStart() && Completes==1 && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==36 &&
         Data[2]==6 && Data[8]=='M' && DumpOps[3]==0x12);
+  /* A buffer above the allocation length: the reply is still complete. */
+  DumpCdb6(0x12,0,36,64); Before=DumpOpCount;
+  CHECK(DumpStart() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==36 && DumpLengths[Before]==36);
   Reads=ReadCount; Writes=WriteCount;
   CHECK(UfsReset(&D,0) && !UfsInterrupt(&D) && ReadCount==Reads && WriteCount==Writes);
   CHECK(Control(ScsiStopAdapter,NULL)==ScsiAdapterControlUnsuccessful && WriteCount==Writes);
@@ -1834,10 +1853,32 @@ ULONG TestMain(void) {
    * that set neither flag) is a short transfer, as classpnp's VPD INQUIRYs
    * with 0xFF allocation get right after the bus rescan. */
   ReadRequest(); S.CdbLength=6; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x12; S.Cdb[1]=1; S.Cdb[2]=0xb0;
-  S.Cdb[4]=0xff; S.DataTransferLength=0xff;
-  CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+15]=0xff-0x40;
+  S.Cdb[4]=0xff; S.DataTransferLength=0x100;   /* its ARM64 buffer is rounded up */
+  CHECK(UfsStartIo(&D,&S) && D.PendingBytes==0xff && Dma[MTK_UFS_COMMAND_OFFSET+20]==0xff &&
+        Dma[MTK_UFS_COMMAND_OFFSET+15]==0xff);
+  Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+15]=0xff-0x40;
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_DATA_OVERRUN && CompletedBytes==0x40 &&
         D.Stage==UfsReady && Reg[0x34/4]==1 && !D.Pending);
+  /* READ CAPACITY(16) from ClassReadCapacity16 on ARM64: 32 bytes into a
+   * rounded-up buffer. The whole reply is a success with its length. */
+  ReadRequest(); S.CdbLength=16; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x9e; S.Cdb[1]=0x10; S.Cdb[13]=32;
+  S.DataTransferLength=0x80; Data[32]=0x7a;
+  CHECK(UfsStartIo(&D,&S) && D.PendingBytes==32 && Dma[MTK_UFS_COMMAND_OFFSET+15]==32);
+  Capacity(); Finish(FALSE);
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==32 && Data[10]==0x10 &&
+        Data[32]==0x7a && !D.Pending);
+  /* A buffer below the allocation length bounds the command as well. */
+  ReadRequest(); S.CdbLength=6; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x12; S.Cdb[4]=0xff; S.DataTransferLength=36;
+  CHECK(UfsStartIo(&D,&S) && D.PendingBytes==36 && Dma[MTK_UFS_COMMAND_OFFSET+20]==36 &&
+        Dma[MTK_UFS_COMMAND_OFFSET+15]==36 && S.Cdb[4]==0xff);
+  Finish(FALSE); CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==36);
+  /* A unit reset while a request hangs is unsupported, not BUSY; the request
+   * stays the device's until HwResetBus. */
+  ReadRequest(); CHECK(UfsStartIo(&D,&S)); Before=Completes;
+  RtlZeroMemory(&Second,sizeof(Second)); Second.Function=SRB_FUNCTION_RESET_LOGICAL_UNIT;
+  CHECK(UfsStartIo(&D,&Second) && Completes==Before+1 && CompletedStatus==SRB_STATUS_INVALID_REQUEST &&
+        D.Pending==&S && D.Transport.Active);
+  Finish(FALSE); CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==4096 && !D.Pending);
   /* A failed OCS completes only that request (DID_ERROR, or DID_REQUEUE for
    * aborted/invalid); the host stays up for the next one. */
   ReadRequest(); CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[8]=5;
@@ -1872,6 +1913,13 @@ ULONG TestMain(void) {
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==8 &&
         Data[0]==7 && Data[1]==0 && Data[2]==0x80 && Data[3]==0 &&
         Data[4]==0x08 && Data[5]==0x12 && Data[6]==0x04 && !D.Pending);
+  /* Its allocation length, not the larger buffer, bounds the reply. */
+  ReadRequest(); S.CdbLength=6; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x1a; S.Cdb[2]=0x08; S.Cdb[4]=6; S.DataTransferLength=64;
+  RtlFillMemory(Data,64,0x7a);
+  CHECK(UfsStartIo(&D,&S) && D.PendingModeSense6 && D.PendingBytes==10 && Dma[MTK_UFS_COMMAND_OFFSET+24]==10);
+  Dma[MTK_UFS_DATA_OFFSET+1]=26; Dma[MTK_UFS_DATA_OFFSET+8]=0x08; Dma[MTK_UFS_DATA_OFFSET+9]=0x12; Finish(FALSE);
+  CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==6 && Data[0]==23 &&
+        Data[4]==0x08 && Data[5]==0x12 && Data[6]==0x7a);
   /* A reply without a full 8-byte header fails the command, not the host. */
   ReadRequest(); S.CdbLength=6; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0x1a; S.Cdb[4]=8; S.DataTransferLength=8;
   CHECK(UfsStartIo(&D,&S)); Finish(FALSE); Dma[MTK_UFS_RESPONSE_OFFSET+1]=0x20; Dma[MTK_UFS_RESPONSE_OFFSET+15]=6;
@@ -1888,6 +1936,8 @@ ULONG TestMain(void) {
   CHECK(Interrupt() && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==0xc0 && !D.Pending);
   ReadRequest(); S.CdbLength=12; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0xa0; S.Cdb[9]=16; S.DataTransferLength=16;
   Before=WriteCount; CHECK(UfsStartIo(&D,&S) && CompletedBytes==16 && Data[3]==8 && Data[9]==0 && WriteCount==Before);
+  ReadRequest(); S.CdbLength=12; RtlZeroMemory(S.Cdb,16); S.Cdb[0]=0xa0; S.Cdb[9]=16; S.DataTransferLength=64;
+  CHECK(UfsStartIo(&D,&S) && CompletedStatus==SRB_STATUS_SUCCESS && CompletedBytes==16 && Data[3]==8);
   /* FLUSH becomes a real non-IMMED SYNCHRONIZE CACHE; completion waits for reply. */
   ReadRequest(); S.Function=SRB_FUNCTION_FLUSH; S.DataTransferLength=0; S.SrbFlags=0;
   Before=Completes; CHECK(UfsStartIo(&D,&S) && D.Pending==&S && Completes==Before);

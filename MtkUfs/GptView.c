@@ -240,6 +240,14 @@ Refuse:
   View->Refused++;
   return 0;
 }
+int MtkGptViewUnmapAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks) {
+  uint32_t K; int Refuse;
+  if(!View || !Blocks || !View->PrimaryKnown || !View->KeptCount) return 1;
+  Refuse=Overlaps(Lba,Blocks,0,View->FirstUsable-1) || Overlaps(Lba,Blocks,View->LastUsable+1,View->Alternate);
+  for(K=0;K<View->KeptCount && !Refuse;K++) Refuse=Overlaps(Lba,Blocks,View->Kept[K].First,View->Kept[K].Last);
+  View->Refused+=(uint32_t)Refuse;
+  return !Refuse;
+}
 /* Windows writes the primary header and its entries in one transfer from
  * LBA 1, so the entries land at LBA 2, but stores FirstUsable minus the entry
  * blocks as PartitionEntryLBA (2016 on a disk whose first usable LBA is 2048;

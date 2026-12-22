@@ -72,6 +72,9 @@ int MtkGptViewReadTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Block
 /* Zero when a write would lose or overwrite a firmware partition (GptView.c
  * has the rules); the driver then fails it as write protected. */
 int MtkGptViewWriteAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, const uint8_t *Data);
+/* The same for the blocks of an UNMAP descriptor, which the device drops:
+ * zero when they touch a firmware partition or a GPT area. */
+int MtkGptViewUnmapAllowed(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks);
 /* Nonzero when a write of Blocks blocks at Lba touches a GPT area. */
 int MtkGptViewWriteTouches(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks);
 /* Before such a write, on a private copy of the data: takes the masks off,

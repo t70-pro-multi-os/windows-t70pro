@@ -964,6 +964,10 @@ static void UfsNoteFault(UFS_DEVICE *D,ULONG Status) {
                 ((ULONG)T->FaultResponse[4*I+2]<<16)|((ULONG)T->FaultResponse[4*I+3]<<24));
   UfsNote(D,D->PendingCdbLength,D->PendingBytes);
 }
+/* The MODE SENSE(6) data the caller takes, as UfsAllocation. */
+static ULONG UfsModeSense6Bytes(const SCSI_REQUEST_BLOCK *S) {
+  return S->DataTransferLength<S->Cdb[4]?S->DataTransferLength:S->Cdb[4];
+}
 /* MODE SENSE(10) data as MODE SENSE(6) data: the 8-byte header becomes the
  * 4-byte one, the block descriptors and pages follow unchanged. MAXULONG when
  * the reply cannot be expressed in the 6-byte form. */
@@ -971,14 +975,14 @@ static ULONG UfsModeSense10To6(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,ULONG Got) {
   const volatile UCHAR *M=D->Dma+MTK_UFS_DATA_OFFSET;
   PUCHAR Out=S->DataBuffer;
   UCHAR Header[4];
-  ULONG Length,Blocks,N,I;
+  ULONG Length,Blocks,N,I,Bytes=UfsModeSense6Bytes(S);
   if(Got<8 || (S->DataTransferLength && !Out)) return MAXULONG;
   Length=((ULONG)M[0]<<8)|M[1]; Blocks=((ULONG)M[6]<<8)|M[7];
   if(Blocks>255) return MAXULONG;
   Length=Length>=3?Length-3:0;
   Header[0]=(UCHAR)(Length>255?255:Length); Header[1]=M[2]; Header[2]=M[3]; Header[3]=(UCHAR)Blocks;
   N=4+(Got-8);
-  if(N>S->DataTransferLength) N=S->DataTransferLength;
+  if(N>Bytes) N=Bytes;
   for(I=0;I<N;I++) Out[I]=I<4?Header[I]:M[8+I-4];
   return N;
 }
@@ -1146,7 +1150,7 @@ static void UfsService(UFS_DEVICE *D) {
   if(D->PendingModeSense6) {
     ULONG N=UfsModeSense10To6(D,S,Result.Transferred);
     if(N==MAXULONG) { UfsCompletePending(D,S,SRB_STATUS_ERROR,0); return; }
-    UfsCompletePending(D,S,N==S->DataTransferLength?SRB_STATUS_SUCCESS:SRB_STATUS_DATA_OVERRUN,N);
+    UfsCompletePending(D,S,N==UfsModeSense6Bytes(S)?SRB_STATUS_SUCCESS:SRB_STATUS_DATA_OVERRUN,N);
     return;
   }
   if(Result.Transferred>S->DataTransferLength || (Result.Transferred && !S->DataBuffer)) {
@@ -1179,7 +1183,28 @@ static void UfsService(UFS_DEVICE *D) {
     UfsShutdownStopAndComplete(D,S,SRB_STATUS_SUCCESS);
     return;
   }
-  UfsCompletePending(D,S,Result.Transferred==S->DataTransferLength?SRB_STATUS_SUCCESS:SRB_STATUS_DATA_OVERRUN,Result.Transferred);
+  UfsCompletePending(D,S,Result.Transferred==D->PendingBytes?SRB_STATUS_SUCCESS:SRB_STATUS_DATA_OVERRUN,Result.Transferred);
+}
+/* The data length of a command with an allocation length: the SRB buffer may
+ * be larger (classpnp rounds it up to the shared-data alignment on ARM64:
+ * class.c ClasspGetInquiryVpdSupportInfo, utils.c ClassReadCapacity16) and
+ * the device never returns more than the smaller of the two. UFS sends that
+ * one length in the CDB and the UPIU. It is also what the SRB status is judged
+ * by: classpnp takes a full READ CAPACITY(16) reply only as a success. */
+static ULONG UfsAllocation(PUCHAR C,ULONG N,ULONG Bytes) {
+  ULONG First,Count,I,Length=0;
+  switch(C[0]) {
+  case 0x03: case 0x1a: if(N!=6) return Bytes; First=4; Count=1; break;
+  case 0x12: if(N!=6) return Bytes; First=3; Count=2; break;
+  case 0x5a: if(N!=10) return Bytes; First=7; Count=2; break;
+  case 0x9e: if(N!=16) return Bytes; First=10; Count=4; break;
+  case 0xa0: if(N!=12) return Bytes; First=6; Count=4; break;
+  default: return Bytes;
+  }
+  for(I=0;I<Count;I++) Length=(Length<<8)|C[First+I];
+  if(Length<=Bytes) return Length;
+  for(I=0;I<Count;I++) C[First+I]=(UCHAR)(Bytes>>(8*(Count-1-I)));
+  return Bytes;
 }
 /* Blocks of a READ or WRITE (6/10/12/16) the transport accepted. */
 static BOOLEAN UfsBlockRange(const UCHAR *C,ULONG N,ULONGLONG *Lba,ULONG *Blocks) {
@@ -1214,9 +1239,23 @@ static void UfsGptRead(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,ULONG Transferred) {
     UfsNote(D,D->Gpt.Array[1].Known,(N<<16)|D->Gpt.Array[0].Count);
   }
 }
+/* The first protected range of an UNMAP parameter list (SBC: block descriptor
+ * data length at byte 2, 16-byte descriptors from byte 8), if any. */
+static BOOLEAN UfsUnmapAllowed(UFS_DEVICE *D,const UCHAR *P,ULONG Bytes,ULONGLONG *Lba,ULONG *Blocks) {
+  ULONG End=8U+(((ULONG)P[2]<<8)|P[3]),I;
+  if(End>Bytes) End=Bytes;
+  for(P+=8;End>=24;End-=16,P+=16) {
+    for(*Lba=0,I=0;I<8;I++) *Lba=(*Lba<<8)|P[I];
+    *Blocks=((ULONG)P[8]<<24)|((ULONG)P[9]<<16)|((ULONG)P[10]<<8)|P[11];
+    if(!MtkGptViewUnmapAllowed(&D->Gpt,*Lba,*Blocks)) return FALSE;
+  }
+  return TRUE;
+}
 static BOOLEAN UfsGptWriteAllowed(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S,const UCHAR *Cdb,ULONG CdbLength,ULONG Bytes) {
   ULONGLONG Lba; ULONG Blocks;
-  if(!Bytes || !UfsBlockRange(Cdb,CdbLength,&Lba,&Blocks) || (ULONGLONG)Blocks*MTK_UFS_BLOCK_BYTES!=Bytes ||
+  if(Cdb[0]==0x42) {
+    if(UfsUnmapAllowed(D,S->DataBuffer,Bytes,&Lba,&Blocks)) return TRUE;
+  } else if(!Bytes || !UfsBlockRange(Cdb,CdbLength,&Lba,&Blocks) || (ULONGLONG)Blocks*MTK_UFS_BLOCK_BYTES!=Bytes ||
      MtkGptViewWriteAllowed(&D->Gpt,Lba,Blocks,S->DataBuffer))
     return TRUE;
   if(!D->GptRefusedNoted) {
@@ -1796,11 +1835,18 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
   UFS_DEVICE *D=Extension; ULONG N; ULONGLONG Timeout;
   BOOLEAN Write,Flush;
   UCHAR FlushCdb[10]={0x35};
-  UCHAR ModeCdb[10]={0x5a};
+  UCHAR ModeCdb[10]={0x5a},Command[16];
   const UCHAR *Cdb;
   ULONG CdbLength,Bytes;
   BOOLEAN ModeSense6=FALSE;
   if(!D || !S) return FALSE;
+  Flush=(BOOLEAN)(S->Function==SRB_FUNCTION_FLUSH || S->Function==SRB_FUNCTION_SHUTDOWN);
+  /* A function the miniport does not support is an INVALID_REQUEST in every
+   * state (MSDN SCSI_REQUEST_BLOCK). Unit and target resets are such; once
+   * they fail, Storport resets the bus (MSDN Multi-Tier Reset in Storport). */
+  if(S->Function!=SRB_FUNCTION_EXECUTE_SCSI && S->Function!=SRB_FUNCTION_IO_CONTROL && !Flush) {
+    UfsComplete(D,S,SRB_STATUS_INVALID_REQUEST,0); return TRUE;
+  }
   if(S->Length<sizeof(*S) || S->PathId || S->TargetId || S->Lun) {
     UfsComplete(D,S,SRB_STATUS_NO_DEVICE,0); return TRUE;
   }
@@ -1830,9 +1876,7 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
   if(D->MiniPowerAdmissionClosed) {
     UfsComplete(D,S,SRB_STATUS_BUSY,0); return TRUE;
   }
-  Flush=(BOOLEAN)(S->Function==SRB_FUNCTION_FLUSH || S->Function==SRB_FUNCTION_SHUTDOWN);
-  if((S->Function!=SRB_FUNCTION_EXECUTE_SCSI && !Flush) ||
-     (!Flush && (!S->CdbLength || S->CdbLength>16)) ||
+  if((!Flush && (!S->CdbLength || S->CdbLength>16)) ||
      S->DataTransferLength>MTK_UFS_DATA_BYTES ||
      (S->DataTransferLength && !S->DataBuffer) || (Flush && S->DataTransferLength)) {
     UfsSense(D,S,5,0x24); return TRUE;
@@ -1843,27 +1887,30 @@ static BOOLEAN UfsStartLocked(PVOID Extension,PVOID Context) {
      (S->DataTransferLength && !(S->SrbFlags&(Write?SRB_FLAGS_DATA_OUT:SRB_FLAGS_DATA_IN)))) {
     UfsSense(D,S,5,0x24); return TRUE;
   }
+  Bytes=S->DataTransferLength;
+  if(!Flush && !Write) {
+    RtlCopyMemory(Command,S->Cdb,sizeof(Command));
+    Bytes=UfsAllocation(Command,CdbLength,Bytes); Cdb=Command;
+  }
   /* Present one public LU; neither boot LUs nor RPMB are enumerated. */
   if(!Flush && S->Cdb[0]==0xa0) {
     const UCHAR *C=S->Cdb;
-    ULONG Allocation=((ULONG)C[6]<<24)|((ULONG)C[7]<<16)|((ULONG)C[8]<<8)|C[9];
     if(S->CdbLength!=12 || C[1] || C[2] || C[3] || C[4] || C[5] || C[10] || C[11] ||
-       Allocation<16 || Allocation!=S->DataTransferLength) { UfsSense(D,S,5,0x24); return TRUE; }
-    N=S->DataTransferLength<16?S->DataTransferLength:16;
+       Bytes<16) { UfsSense(D,S,5,0x24); return TRUE; }
+    N=16;
     RtlZeroMemory(S->DataBuffer,N); ((PUCHAR)S->DataBuffer)[3]=8;
-    S->ScsiStatus=0; UfsComplete(D,S,N==S->DataTransferLength?SRB_STATUS_SUCCESS:SRB_STATUS_DATA_OVERRUN,N); return TRUE;
+    S->ScsiStatus=0; UfsComplete(D,S,N==Bytes?SRB_STATUS_SUCCESS:SRB_STATUS_DATA_OVERRUN,N); return TRUE;
   }
-  Bytes=S->DataTransferLength;
   /* UFS implements MODE SENSE(10) only (Linux use_10_for_ms, set_dbd_for_ms):
    * send the 10-byte form with DBD and rebuild the 6-byte header on completion. */
   if(!Flush && !Write && S->Cdb[0]==0x1a && MtkUfsTransportReadCdb(Cdb,CdbLength,Bytes)) {
-    Bytes+=4;
+    Bytes=(Bytes<4?4:Bytes)+4;
     ModeCdb[1]=0x08; ModeCdb[2]=S->Cdb[2]; ModeCdb[7]=(UCHAR)(Bytes>>8); ModeCdb[8]=(UCHAR)Bytes;
     Cdb=ModeCdb; CdbLength=10; ModeSense6=TRUE;
   } else if(!Flush && !Write && S->Cdb[0]==0x5a && S->CdbLength==10) {
     /* scsi_mode_sense: cmd[1]=dbd&0x18 with dbd=8 for UFS, so DBD set and
      * LLBAA clear. The 11-29 device answered DBD=0 with 05/24/00. */
-    RtlCopyMemory(ModeCdb,S->Cdb,10); ModeCdb[1]=0x08;
+    RtlCopyMemory(ModeCdb,Cdb,10); ModeCdb[1]=0x08;
     Cdb=ModeCdb;
   }
   if(!Write && !MtkUfsTransportReadCdb(Cdb,CdbLength,Bytes)) { UfsSense(D,S,5,0x20); return TRUE; }
@@ -2160,7 +2207,8 @@ static BOOLEAN UfsDumpStartIo(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
   MTK_UFS_IO_RESULT Result;
   MTK_UFS_IO_STATUS Status;
   UFS_DUMP_OP Op=UfsDumpScsi;
-  const UCHAR *Cdb=S->Cdb;
+  UCHAR Command[16];
+  const UCHAR *Cdb=Command;
   ULONG CdbLength=S->CdbLength,Bytes=S->DataTransferLength,N,Blocks=0;
   ULONGLONG Lba=0;
   BOOLEAN Write=FALSE,Block=FALSE;
@@ -2177,6 +2225,8 @@ static BOOLEAN UfsDumpStartIo(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
      (Op==UfsDumpScsi && (!CdbLength || CdbLength>16))) {
     UfsDumpSense(D,S,5,0x24); return TRUE;
   }
+  RtlCopyMemory(Command,S->Cdb,sizeof(Command));
+  if(Op==UfsDumpScsi) Bytes=UfsAllocation(Command,CdbLength,Bytes);
   if(Op==UfsDumpScsi && Cdb[0]==0x03) {
     /* REQUEST SENSE: the kept sense once, then NO SENSE. */
     UCHAR None[18]={0x70,0,0,0,0,0,0,10};
@@ -2185,8 +2235,7 @@ static BOOLEAN UfsDumpStartIo(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
     if(CdbLength!=6 || (S->SrbFlags&SRB_FLAGS_DATA_OUT) || (Bytes && !(S->SrbFlags&SRB_FLAGS_DATA_IN))) {
       UfsDumpSense(D,S,5,0x24); return TRUE;
     }
-    N=Bytes<Cdb[4]?Bytes:Cdb[4];
-    if(N>Length) N=Length;
+    N=Bytes<Length?Bytes:Length;
     if(N) RtlCopyMemory(S->DataBuffer,Source,N);
     D->DumpSenseLength=0;
     UfsDumpDone(D,S,N,Bytes); return TRUE;
@@ -2256,10 +2305,13 @@ static BOOLEAN UfsDumpStartIo(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
  * the driver until its device failure is explained: on the 12-05 tablet run
  * both direct reads completed without error, yet the data never reached the
  * caller (the disk read as blank, "Disk ID 00000000", no partitions), and
- * the same path writes. The HAL does clean the caller's MDL for this
- * non-coherent adapter (HalMapTransferEx, CacheCoherent 0), so the cause is
- * still open. Every transfer goes through the driver's data area, as before
- * 0.3.3.0. DriverTest.c sets this to 1 to keep testing the direct path. */
+ * the same path writes. Every transfer goes through the driver's data area,
+ * as before 0.3.3.0. Storport uses DmaAddressWidth only with
+ * STOR_ADAPTER_DMA_V3_PREFERRED and STOR_ADAPTER_DMA_ADDRESS_WIDTH_SPECIFIED
+ * in FeatureSupport (RaidInitializeDma). Without them the HAL bounces every
+ * page above 4 GB (HalpDmaAllocateChildAdapterV2); DataBuffer then maps the
+ * bounce pages (RaidXrbSetDataBufferAddress), so the copy still arrives.
+ * DriverTest.c sets this to 1 to keep testing the direct path. */
 #ifndef UFS_DIRECT_TRANSFERS
 #define UFS_DIRECT_TRANSFERS 0
 #endif
@@ -2344,10 +2396,9 @@ BOOLEAN UfsStartIo(PVOID Extension,PSCSI_REQUEST_BLOCK S) {
   Start.Request=S; Start.List=NULL;
   if(!UFS_DIRECT_TRANSFERS) return StorPortSynchronizeAccess(Extension,UfsStartLocked,&Start);
   /* Storport built the request's scatter/gather list (NeedPhysicalAddresses,
-   * ScatterGather) through the adapter's DMA object, which maps the pages
-   * below DmaAddressWidth and, the host being non-coherent (_CCA 0), does
-   * the cache maintenance before the transfer and when the list is put back
-   * after completion. */
+   * ScatterGather) through the adapter's DMA object, which owns bouncing and,
+   * the host being non-coherent (_CCA 0), cache maintenance before the
+   * transfer and when the list is put back after completion. */
   if(Extension && S && S->Function==SRB_FUNCTION_EXECUTE_SCSI && S->DataTransferLength && S->DataBuffer)
     Start.List=StorPortGetScatterGatherList(Extension,S);
   return StorPortSynchronizeAccess(Extension,UfsStartLocked,&Start);
