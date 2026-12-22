@@ -2147,6 +2147,8 @@ static void OpIssue(MBIM_CORE *C, uint32_t Next, uint32_t Id,
   Op->AtId = Id;
   Op->GotLine = false;
   Op->Tag = (++C->AtSeq << 8) | Id;
+  if (Op->Routine == RtInit)
+    C->Stats.LastInitAtId = Id;
   if (!AtFormat(Text, sizeof(Text), E->Format, Args, Count)) {
     Op->Result = AtResultError;
     RecordFailure(C);
@@ -2742,6 +2744,14 @@ static void CoreAtComplete(void *Context, uint32_t Tag, AT_RESULT Result,
   Op->InFlight = false;
   Op->Result = Result;
   Op->Error = ErrorCode;
+  if (Op->Routine == RtInit && Op->AtId == MbimAtImei &&
+      Result == AtResultOk && Op->GotLine && C->Imei[0])
+    C->Stats.InitFlags |= MbimInitDeviceIdRead;
+  if (Op->Routine == RtInit && Op->AtId == MbimAtFirmware && Result != AtResultAborted) {
+    C->Stats.InitFlags |= MbimInitFirmwareQueryDone;
+    if (Result == AtResultOk && Op->GotLine && C->Firmware[0])
+      C->Stats.InitFlags |= MbimInitFirmwareRead;
+  }
   if (Result == AtResultTimeout) {
     C->Stats.AtTimeouts++;
   }
@@ -2892,6 +2902,7 @@ static void CoreAtUrc(void *Context, const char *Line, size_t Length,
     if (AtFields(Body, BodyLen, F, 1) >= 1U && FieldU32(&F[0], &V)) {
       if (V == 128U) { /* the modem takes commands */
         C->ModemReadyUrc = true;
+        C->Stats.InitFlags |= MbimInitReadyUrc;
         C->InitAt = 0;
       } else if (V == 1U) { /* SMS ready */
         C->Jobs |= JOB_SMS_SETUP;
@@ -2943,6 +2954,7 @@ static void RunInit(MBIM_CORE *C) {
     return;
   default:
     C->InitDone = true;
+    C->Stats.InitFlags |= MbimInitCompleted;
     C->InitPending = false;
     C->Jobs |= JOB_SUBSCRIBER | JOB_REGISTRATION | JOB_SIGNAL;
     IndicateRadio(C);
@@ -4215,8 +4227,13 @@ static void AnswerDeviceCaps(MBIM_CORE *C) {
   const bool Starting =
       C->ModemState == MbimModemBooting ||
       (C->ModemState == MbimModemReady && !C->InitDone);
-  const bool Hold =
-      Starting && (C->Imei[0] == '\0' || C->Firmware[0] == '\0');
+  /* WWAN_DEVICE_CAPS.FirmwareInfo is optional. Once CGSN succeeded and
+     CGMR has finished, unrelated network setup cannot improve this reply. */
+  const bool IdentityReady =
+      (C->Stats.InitFlags & (MbimInitDeviceIdRead | MbimInitFirmwareQueryDone)) ==
+      (MbimInitDeviceIdRead | MbimInitFirmwareQueryDone);
+  const bool Hold = Starting && !IdentityReady &&
+                    (C->Imei[0] == '\0' || C->Firmware[0] == '\0');
   uint32_t I = 0;
   MW W;
   while (I < C->PendingCount) {
@@ -4225,6 +4242,8 @@ static void AnswerDeviceCaps(MBIM_CORE *C) {
       I++;
       continue;
     }
+    if (Hold)
+      C->Stats.InitFlags |= MbimInitCapsDeadline;
     InfoBegin(C, &W, false);
     BuildDeviceCaps(C, &W);
     SendDone(C, &C->Pending[I], MBIM_STATUS_SUCCESS, &W);
@@ -5191,6 +5210,10 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
         Core->ModemReadyUrc ? 0 : NowMs + MBIM_CORE_MODEM_READY_WAIT_MS;
   } else if ((uint32_t)State != Core->ModemState) {
     Core->ModemState = (uint32_t)State;
+    if (State == MbimModemBooting) {
+      Core->Stats.LastInitAtId = MbimAtNone;
+      Core->Stats.InitFlags = 0;
+    }
     Core->InitPending = false;
     Core->InitDone = false;
     Core->ModemReadyUrc = false;

@@ -357,6 +357,31 @@ static void CheckDeviceCaps(void) {
   assert(Info && TextIs(Info, 40, IMEI) && TextIs(Info, 48, "MOLY.LR12A.R3") && TextIs(Info, 56, "HW"));
   assert(Get32(Info + 28) == 4 && !Core.InitDone);
 
+  /* A verified identifier is enough when optional CGMR fails. In
+     particular, DEVICE_CAPS must not wait on the subsequent radio setup. */
+  Initialize();
+  Query(MBIM_CID_DEVICE_CAPS);
+  Modem("+EIND: 128\r\n");
+  MbimCoreSetModemState(&Core, MbimModemReady, ++Now);
+  Expect("AT", OK);
+  Expect("ATZ", OK);
+  Expect("ATE0Q0V1", OK);
+  Expect("AT+CMEE=1", OK);
+  Expect("AT+CGSN", "+CGSN: \"" IMEI "\"\r\n" OK);
+  assert(!Answer(MBIM_STATUS_SUCCESS));
+  Expect("AT+CGMR", "ERROR\r\n");
+  Info = Answer(MBIM_STATUS_SUCCESS);
+  assert(Info && TextIs(Info, 40, IMEI) && TextIs(Info, 48, "") && !Core.InitDone);
+
+  MBIM_CORE_SNAPSHOT Snapshot;
+  MbimCoreSetModemState(&Core, MbimModemFailed, ++Now);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.LastInitAtId == MbimAtEventIndicators &&
+         Snapshot.InitFlags == (MbimInitReadyUrc | MbimInitDeviceIdRead | MbimInitFirmwareQueryDone));
+  MbimCoreSetModemState(&Core, MbimModemBooting, ++Now);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(!Snapshot.InitFlags && !Snapshot.LastInitAtId);
+
   Initialize(); /* a modem that never comes up */
   Query(MBIM_CID_DEVICE_CAPS);
   const uint64_t Asked = Now;
@@ -365,6 +390,8 @@ static void CheckDeviceCaps(void) {
   Tick(1);
   Info = Answer(MBIM_STATUS_SUCCESS);
   assert(Info && TextIs(Info, 40, "") && Now - Asked < 10000);
+  MbimCoreGetSnapshot(&Core, &Snapshot);
+  assert(Snapshot.InitFlags == MbimInitCapsDeadline && Snapshot.LastInitAtId == MbimAtNone);
 
   Initialize(); /* and one whose start failed */
   Query(MBIM_CID_DEVICE_CAPS);

@@ -329,6 +329,16 @@ typedef struct {
   MBIM_CORE_IP_INFO Ip;
 } MBIM_CORE_OP;
 
+/* Startup milestones are retained across a fault, without response text. */
+enum {
+  MbimInitReadyUrc = 1U,
+  MbimInitDeviceIdRead = 2U,
+  MbimInitFirmwareQueryDone = 4U,
+  MbimInitFirmwareRead = 8U,
+  MbimInitCapsDeadline = 16U,
+  MbimInitCompleted = 32U
+};
+
 /* For the registry. The field order is the record format: append only. */
 typedef struct {
   uint32_t ModemState;     /* MBIM_CORE_MODEM_STATE */
@@ -350,6 +360,8 @@ typedef struct {
   uint32_t RadioWanted;    /* the host's last choice */
   uint32_t RejectCause;    /* TS 24.008, of the last registration attempt */
   uint32_t AttachAccess;   /* the modem took the LTE attach access point */
+  uint32_t LastInitAtId; /* MBIM_AT_ID, zero before the first AT command */
+  uint32_t InitFlags;
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {
