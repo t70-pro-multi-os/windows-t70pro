@@ -11,13 +11,14 @@
  * slots read-only and never writes them.
  *
  * A save is attempted on the device's Notify 0x80 (raised after each
- * commit), every POLL_MS, on entering D0, on leaving D0 while the system
- * stays running (disable, removal), and on the shutdown IRP, which arrives
- * before file systems shut down. Leaving D0 for a system sleep does no file
- * work: the disk may already be powering down. File work runs only at
- * PASSIVE_LEVEL: in the work item, the D0 callbacks or the shutdown IRP. The
- * notify and timer callbacks only queue the work item. Each outcome that differs from the last one is recorded
- * under the device's hardware key (Device Parameters).
+ * commit), on entering D0, on leaving D0 while the system stays running
+ * (disable, removal), and on the shutdown IRP, which arrives before file
+ * systems shut down. Leaving D0 for a system sleep only finishes a save that
+ * is already queued: the disk may be powering down. A commit after that waits
+ * for the next D0 entry. File work runs only at PASSIVE_LEVEL: in the work
+ * item, the D0 callbacks or the shutdown IRP. The notify callback only queues
+ * the work item. Each outcome that differs from the last one is recorded under
+ * the device's hardware key (Device Parameters).
  *
  * The files hold the TPM's secrets in the clear, as the RAM slots do: the
  * emulated TPM is not isolated from the OS and is not a security boundary.
@@ -32,7 +33,6 @@
 #include <EmuTpm/Layout.h>
 #include "NvStoreCore.h"
 
-#define POLL_MS   10000
 #define POOL_TAG  'vNmE'
 
 typedef char SlotSizeCheck[EMU_TPM_SLOT_SIZE == EMU_TPM_NV_IMAGE_SIZE ? 1 : -1];
@@ -41,12 +41,11 @@ typedef struct {
   volatile ULONG            *Slots;      /* mapped _CRS, read only */
   WDFWAITLOCK               Lock;
   WDFWORKITEM               Work;
-  WDFTIMER                  Timer;
   ACPI_INTERFACE_STANDARD2  Acpi;
   BOOLEAN                   AcpiInterface;
   BOOLEAN                   AcpiNotify;
   BOOLEAN                   Shutdown;
-  volatile LONG             Stopping;
+  volatile LONG             InD0;        /* the work item saves only then */
   UINT8                     *Buffer;     /* EMU_TPM_NV_SYNC_WORK_SIZE, nonpaged */
   EMU_TPM_NV_KNOWN          Known;
   EMU_TPM_NV_SYNC_RESULT    Recorded;
@@ -69,7 +68,6 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE      EvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE      EvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY              EvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT               EvtD0Exit;
-EVT_WDF_TIMER                        EvtTimer;
 EVT_WDF_WORKITEM                     EvtWork;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS     EvtShutdown;
 
@@ -191,7 +189,7 @@ static NTSTATUS Open (PUNICODE_STRING Path, BOOLEAN Directory, PHANDLE Handle)
   OBJECT_ATTRIBUTES  Attributes;
   IO_STATUS_BLOCK    Io;
 
-  InitializeObjectAttributes (Path == NULL ? NULL : &Attributes, Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+  InitializeObjectAttributes (&Attributes, Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
   return ZwCreateFile (
            Handle,
            Directory ? (FILE_LIST_DIRECTORY | SYNCHRONIZE) : (GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE),
@@ -348,20 +346,11 @@ static VOID SaveNow (WDFDEVICE Device)
 
 VOID EvtWork (WDFWORKITEM WorkItem)
 {
-  WDFDEVICE       Device  = (WDFDEVICE)WdfWorkItemGetParentObject (WorkItem);
-  DEVICE_CONTEXT  *Context = GetContext (Device);
+  WDFDEVICE  Device = (WDFDEVICE)WdfWorkItemGetParentObject (WorkItem);
 
-  SaveNow (Device);
-  if (InterlockedCompareExchange (&Context->Stopping, 0, 0) == 0) {
-    WdfTimerStart (Context->Timer, WDF_REL_TIMEOUT_IN_MS (POLL_MS));
+  if (InterlockedCompareExchange (&GetContext (Device)->InD0, 0, 0) != 0) {
+    SaveNow (Device);
   }
-}
-
-VOID EvtTimer (WDFTIMER Timer)
-{
-  WDFDEVICE  Device = (WDFDEVICE)WdfTimerGetParentObject (Timer);
-
-  WdfWorkItemEnqueue (GetContext (Device)->Work);
 }
 
 static VOID Notified (PVOID NotificationContext, ULONG NotifyCode)
@@ -388,24 +377,19 @@ NTSTATUS EvtShutdown (WDFDEVICE Device, PIRP Irp)
 NTSTATUS EvtD0Entry (WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     T70_TRACE_POWER(PreviousState);
-  DEVICE_CONTEXT  *Context = GetContext (Device);
-
   UNREFERENCED_PARAMETER (PreviousState);
-  InterlockedExchange (&Context->Stopping, 0);
-  WdfWorkItemEnqueue (Context->Work);
+  InterlockedExchange (&GetContext (Device)->InD0, 1);
+  WdfWorkItemEnqueue (GetContext (Device)->Work);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS EvtD0Exit (WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
     T70_TRACE_POWER(TargetState);
-  DEVICE_CONTEXT  *Context = GetContext (Device);
-
   UNREFERENCED_PARAMETER (TargetState);
-  InterlockedExchange (&Context->Stopping, 1);
-  WdfTimerStop (Context->Timer, TRUE);
-  WdfWorkItemFlush (Context->Work);
-  WdfTimerStop (Context->Timer, TRUE);
+  WdfWorkItemFlush (GetContext (Device)->Work);
+  InterlockedExchange (&GetContext (Device)->InD0, 0);
+  WdfWorkItemFlush (GetContext (Device)->Work);
   if (WdfDeviceGetSystemPowerAction (Device) == PowerActionNone) {
     SaveNow (Device);
   }
@@ -456,11 +440,11 @@ NTSTATUS EvtPrepareHardware (WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
              );
   if (NT_SUCCESS (Status)) {
     Context->AcpiInterface = TRUE;
-    /* Without notifications the poll still saves every POLL_MS. */
-    Context->AcpiNotify = NT_SUCCESS (Context->Acpi.RegisterForDeviceNotifications (Context->Acpi.Context, Notified, Device));
+    Status                 = Context->Acpi.RegisterForDeviceNotifications (Context->Acpi.Context, Notified, Device);
+    Context->AcpiNotify    = NT_SUCCESS (Status);
   }
 
-  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
+  return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS EvtReleaseHardware (WDFDEVICE Device, WDFCMRESLIST Translated)
@@ -509,7 +493,6 @@ NTSTATUS EvtDeviceAdd (WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   WDF_PNPPOWER_EVENT_CALLBACKS  Pnp;
   WDF_OBJECT_ATTRIBUTES         Attributes;
   WDF_WORKITEM_CONFIG           WorkConfig;
-  WDF_TIMER_CONFIG              TimerConfig;
   DEVICE_CONTEXT                *Context;
   WDFDEVICE                     Device;
   NTSTATUS                      Status;
@@ -548,14 +531,6 @@ NTSTATUS EvtDeviceAdd (WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   WDF_OBJECT_ATTRIBUTES_INIT (&Attributes);
   Attributes.ParentObject = Device;
   Status                  = WdfWorkItemCreate (&WorkConfig, &Attributes, &Context->Work);
-  if (!NT_SUCCESS (Status)) {
-    return (NTSTATUS)T70_TRACE_RESULT(Status);
-  }
-
-  WDF_TIMER_CONFIG_INIT (&TimerConfig, EvtTimer);
-  WDF_OBJECT_ATTRIBUTES_INIT (&Attributes);
-  Attributes.ParentObject = Device;
-  Status                  = WdfTimerCreate (&TimerConfig, &Attributes, &Context->Timer);
   if (!NT_SUCCESS (Status)) {
     return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
