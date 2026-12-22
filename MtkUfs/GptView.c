@@ -59,6 +59,11 @@ static uint32_t HeaderOk(const MTK_GPT_VIEW *View, const uint8_t *H) {
   for(I=16;I<20;I++) Copy[I]=0;
   return MtkGptCrc32(Copy,Size)==Le32(H+16)?Size:0;
 }
+/* N blocks from First lie in Start..End-1. First comes from a header and can
+ * be any 64-bit value. */
+static int Within(uint64_t First, uint32_t N, uint64_t Start, uint64_t End) {
+  return First>=Start && First<=End && N<=End-First;
+}
 /* A header is used only at LBA 1 or at the primary's alternate LBA. */
 static void NoteHeader(MTK_GPT_VIEW *View, uint64_t Lba, const uint8_t *H) {
   uint32_t Count,EntryBytes,Blocks;
@@ -72,13 +77,13 @@ static void NoteHeader(MTK_GPT_VIEW *View, uint64_t Lba, const uint8_t *H) {
   if(My!=Lba || EntryBytes!=MTK_GPT_ENTRY_BYTES || !Count || Count>MTK_GPT_MAX_ENTRIES) return;
   Blocks=(Count*MTK_GPT_ENTRY_BYTES+View->BlockBytes-1)/View->BlockBytes;
   if(Primary) {
-    if(Alternate<=Last || First>Last || Entries<2 || Entries+Blocks>First) return;
+    if(Alternate<=Last || First>Last || !Within(Entries,Blocks,2,First)) return;
     View->FirstUsable=First; View->LastUsable=Last; View->Alternate=Alternate;
     View->PrimaryKnown=1;
     A=&View->Array[0];
   } else {
     if(Alternate!=1 || First!=View->FirstUsable || Last!=View->LastUsable ||
-       Entries<=Last || Entries+Blocks>My) return;
+       !Within(Entries,Blocks,Last+1,My)) return;
     A=&View->Array[1];
   }
   A->Lba=Entries; A->Count=Count; A->Blocks=Blocks; A->Known=1;
@@ -178,7 +183,7 @@ static const uint8_t *EntriesIn(const MTK_GPT_VIEW *View, uint64_t Lba, uint32_t
   At[0]=Le64(H+72); At[1]=Le64(H+24)==1?2:At[0];
   for(I=0;I<2;I++) {
     const uint8_t *A;
-    if(At[I]<Lba || At[I]+ArrayBlocks>Lba+Blocks) continue;
+    if(!Within(At[I],ArrayBlocks,Lba,Lba+Blocks)) continue;
     A=Data+(size_t)(At[I]-Lba)*View->BlockBytes;
     if(MtkGptCrc32(A,(size_t)*Count*MTK_GPT_ENTRY_BYTES)==Le32(H+88)) return A;
   }
@@ -266,7 +271,7 @@ static void FixPrimary(MTK_GPT_VIEW *View, uint64_t Lba, uint32_t Blocks, uint8_
   if(2+ArrayBlocks>Le64(H+40) || 2+ArrayBlocks>Lba+Blocks ||
      MtkGptCrc32(Data+(size_t)(2-Lba)*View->BlockBytes,(size_t)Count*MTK_GPT_ENTRY_BYTES)!=Le32(H+88))
     return;
-  if(Entries>=Lba && Entries+ArrayBlocks<=Lba+Blocks &&
+  if(Within(Entries,ArrayBlocks,Lba,Lba+Blocks) &&
      MtkGptCrc32(Data+(size_t)(Entries-Lba)*View->BlockBytes,(size_t)Count*MTK_GPT_ENTRY_BYTES)==Le32(H+88))
     return;  /* the entries are also where it points */
   Put64(H+72,2); Put32(H+16,0); Put32(H+16,MtkGptCrc32(H,Size));

@@ -221,6 +221,11 @@ static void TestHeaders(void) {
   MtkGptViewInit(&V,4096); At(&D,1)[100]^=1; At(&D,1)[20]^=1;
   MtkGptViewRead(&V,1,1,At(&D,1)); CHECK(!V.PrimaryKnown);
   At(&D,1)[20]^=1;
+  /* Entries whose end is past 2^64 are not in front of FirstUsable. */
+  Header(&D,1,Last,2); P64(At(&D,1)+72,0-(uint64_t)D.ArrayBlocks);
+  P32(At(&D,1)+16,0); P32(At(&D,1)+16,MtkGptCrc32(At(&D,1),92));
+  MtkGptViewRead(&V,1,1,At(&D,1)); CHECK(!V.PrimaryKnown);
+  Header(&D,1,Last,2);
   CHECK(!MtkGptViewWriteTouches(&V,1,1));
   MtkGptViewRead(&V,0,3,At(&D,0)); CHECK(V.PrimaryKnown && V.Array[0].Known);
   CHECK(MtkGptViewRead(&V,500,1,At(&D,500))==0 && !V.Array[1].Known);
@@ -275,7 +280,7 @@ static void Reseal(uint8_t *H, const uint8_t *A, uint32_t Count) {
  * deleting or moving one, writing into one, a header or entries alone over
  * the table (clean) and block 0 without a protective MBR are refused. */
 static void TestGuard(uint32_t Block) {
-  DISK D; MTK_GPT_VIEW V; uint64_t Last,Nvram,Super; uint8_t *P,*B,*Zero; size_t Bytes; uint32_t AB,Refused=0;
+  DISK D; MTK_GPT_VIEW V; uint64_t Last,Nvram,Super; uint8_t *P,*B,*Zero,*H; size_t Bytes; uint32_t AB,Refused=0;
   Build(&D,Block,128,4096); Last=D.Blocks-1; AB=D.ArrayBlocks;
   Nvram=2+AB+2*18; Super=2+AB+2*19;
   MtkGptViewInit(&V,Block);
@@ -315,6 +320,16 @@ static void TestGuard(uint32_t Block) {
   /* Block 0: a protective MBR passes, zeros do not. */
   memset(B,0,Block); B[450]=0xee; B[510]=0x55; B[511]=0xaa;
   CHECK(MtkGptViewWriteAllowed(&V,0,1,B) && !MtkGptViewWriteAllowed(&V,0,1,Zero)); Refused++;
+  /* A primary header whose entries end past 2^64: the good array in front of
+   * the buffer is not part of the write. With the entries at LBA 2 as well the
+   * write passes and the header is pointed there. */
+  free(P); P=calloc(2,Bytes); H=P+Bytes;
+  memcpy(P,At(&D,2),Bytes-Block); memcpy(H,At(&D,1),Block);
+  P64(H+72,0-(uint64_t)AB); Reseal(H,P,D.Count);
+  CHECK(!MtkGptViewWriteAllowed(&V,1,1+AB,H)); Refused++;
+  memcpy(H+Block,P,Bytes-Block);
+  CHECK(MtkGptViewWriteAllowed(&V,1,1+AB,H));
+  MtkGptViewWrite(&V,1,1+AB,H); CHECK(V.HeadersFixed==1 && G64(H+72)==2 && V.Array[0].Lba==2);
   CHECK(V.Refused==Refused);
   free(P); free(B); free(Zero); free(D.Disk);
 }
