@@ -15,22 +15,31 @@ void MdmFsPut32(uint8_t *B, uint32_t Value)
     B[3] = (uint8_t)(Value >> 24);
 }
 
-bool MdmFsAppend(MDM_FS_RESULT *Result, const void *Bytes, uint32_t Count)
+uint8_t *MdmFsReserve(const MDM_FS_RESULT *Result, uint32_t Count)
 {
-    if (Result->Count == MTK_FS_MAX_ARGS || Count > Result->Capacity - Result->Bytes ||
-        Count > MTK_FS_ARGS_LIMIT)
-        return false;
-    const uint32_t Padded = (Count + 3U) & ~3U;
-    if (Padded + 4U > Result->Capacity - Result->Bytes || (Count && !Bytes))
-        return false;
+    const uint32_t Room = Result->Capacity - Result->Bytes;
+    if (Result->Count == MTK_FS_MAX_ARGS || Count > MTK_FS_ARGS_LIMIT || ((Count + 3U) & ~3U) + 4U > Room)
+        return NULL;
+    return Result->Data + Result->Bytes + 4;
+}
+
+void MdmFsCommit(MDM_FS_RESULT *Result, uint32_t Count)
+{
     uint8_t *Out = Result->Data + Result->Bytes;
     MdmFsPut32(Out, Count);
-    if (Count)
-        memcpy(Out + 4, Bytes, Count);
-    if (Padded != Count)
-        memset(Out + 4 + Count, 0, Padded - Count);
-    Result->Bytes += 4U + Padded;
+    for (Result->Bytes += 4U + Count; Result->Bytes & 3U; ++Result->Bytes)
+        Result->Data[Result->Bytes] = 0;
     ++Result->Count;
+}
+
+bool MdmFsAppend(MDM_FS_RESULT *Result, const void *Bytes, uint32_t Count)
+{
+    uint8_t *Out = MdmFsReserve(Result, Count);
+    if (!Out || (Count && !Bytes))
+        return false;
+    if (Count)
+        memcpy(Out, Bytes, Count);
+    MdmFsCommit(Result, Count);
     return true;
 }
 
@@ -56,13 +65,11 @@ static bool DecodeArgs(const MDM_FS_SLOT *Slot, MDM_FS_ARG Args[], uint32_t *Cou
         Offset += 4;
         if (!Bytes || Bytes > Slot->RequestBytes - Offset)
             return false;
-        const uint32_t Padded = (Bytes + 3U) & ~3U;
-        if (Padded > Slot->RequestBytes - Offset)
-            return false;
         Args[Index] = (MDM_FS_ARG){Slot->Request + Offset, Bytes};
-        Offset += Padded;
+        const uint32_t Padded = (Bytes + 3U) & ~3U;
+        Offset += Padded > Slot->RequestBytes - Offset ? Slot->RequestBytes - Offset : Padded;
     }
-    return Offset == Slot->RequestBytes;
+    return true;
 }
 
 static void Complete(MDM_FS_TRANSPORT *Fs, MDM_FS_SLOT *Slot, uint32_t Flags, bool Valid)
@@ -70,21 +77,12 @@ static void Complete(MDM_FS_TRANSPORT *Fs, MDM_FS_SLOT *Slot, uint32_t Flags, bo
     MDM_FS_ARG Args[MTK_FS_MAX_ARGS];
     uint32_t Count = 0;
     MDM_FS_RESULT Result = {Slot->Reply, 4, MTK_FS_ARGS_LIMIT, 0};
-    int32_t Code = MtkFsErrParam;
     if (Valid && DecodeArgs(Slot, Args, &Count)) {
         ++Fs->Requests;
-        if (Slot->RequestOp != MtkFsOpShutdown)
-            (void)MdmFsAppendWord(&Result, 0);
-        Code = Fs->Dispatch(Fs->Context, Slot->RequestOp, Args, Count, &Result);
+        Fs->Dispatch(Fs->Context, Slot->RequestOp, Args, Count, &Result);
     } else {
         ++Fs->Rejected;
-    }
-    if (Code < 0 || (Slot->RequestOp != MtkFsOpShutdown && !Result.Count)) {
-        Result.Count = 0;
-        Result.Bytes = 4;
-        (void)MdmFsAppendWord(&Result, (uint32_t)Code);
-    } else if (Result.Count) {
-        MdmFsPut32(Slot->Reply + 8, (uint32_t)Code);
+        (void)MdmFsAppendWord(&Result, (uint32_t)MtkFsErrParam);
     }
     MdmFsPut32(Slot->Reply, Result.Count);
     Slot->ReplyFlags = Flags & ~(MTK_FS_MORE | MTK_FS_WAKEUP);
@@ -94,32 +92,31 @@ static void Complete(MDM_FS_TRANSPORT *Fs, MDM_FS_SLOT *Slot, uint32_t Flags, bo
     Slot->RequestOp = Slot->RequestBytes = 0;
 }
 
-void MdmFsIngest(MDM_FS_TRANSPORT *Fs, const uint8_t *Packet, uint32_t Bytes)
+bool MdmFsIngest(MDM_FS_TRANSPORT *Fs, const uint8_t *Packet, uint32_t Bytes)
 {
-    if (Bytes < MTK_FS_HEADER_BYTES || Bytes > sizeof(Fs->Packet) || MdmFsGet32(Packet + 4) != Bytes ||
-        (MdmFsGet32(Packet + 8) & 0xffffU) != MTK_FS_CHANNEL_RX ||
+    if (Bytes < MTK_FS_HEADER_BYTES || Bytes > sizeof(Fs->Packet) ||
         MdmFsGet32(Packet + 12) >= MTK_FS_SLOTS) {
         ++Fs->Rejected;
-        return;
+        return false;
     }
     MDM_FS_SLOT *Slot = &Fs->Slots[MdmFsGet32(Packet + 12)];
     if (Slot->ReplyBytes) {
         ++Fs->Rejected;
-        return;
+        return true;
     }
-    const uint32_t Flags = MdmFsGet32(Packet), Op = MdmFsGet32(Packet + 16);
-    const uint32_t Payload = Bytes - MTK_FS_HEADER_BYTES;
-    if (!Slot->RequestOp)
-        Slot->RequestOp = Op;
-    if (!Slot->RequestOp || Slot->RequestOp != Op || Payload > MTK_FS_ARGS_LIMIT - Slot->RequestBytes ||
-        ((Flags & MTK_FS_MORE) && !Payload)) {
+    const uint32_t Flags = MdmFsGet32(Packet), Payload = Bytes - MTK_FS_HEADER_BYTES;
+    /* Continuation packets repeat the operation; stock drops it. */
+    if (!Slot->RequestBytes)
+        Slot->RequestOp = MdmFsGet32(Packet + 16);
+    if (Payload > MTK_FS_ARGS_LIMIT - Slot->RequestBytes) {
         Complete(Fs, Slot, Flags, false);
-        return;
+        return true;
     }
     memcpy(Slot->Request + Slot->RequestBytes, Packet + MTK_FS_HEADER_BYTES, Payload);
     Slot->RequestBytes += Payload;
     if (!(Flags & MTK_FS_MORE))
         Complete(Fs, Slot, Flags, true);
+    return true;
 }
 
 void MdmFsPump(MDM_FS_TRANSPORT *Fs)

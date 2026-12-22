@@ -3,8 +3,7 @@
  * thread speaks it (stream mode, selected because /sys/kernel/ccci/version
  * starts with '6'; fsd_main 0x1a6f8, slot buffers 0x1a974). Addresses are
  * offsets in the stock vendor/bin/ccci_mdinit. Status of each item: [R] read
- * from code, [I] inferred. No implementation yet; this header records the
- * protocol for FsServer/FsOverlay/Ext4Ro.
+ * from code, [I] inferred. FsTransport.c and FsServer.c implement it.
  *
  * Request (modem -> AP, channel FS_RX 14; read size 0xd94 = 3456 + 20):
  *   ccci_header (16) | u32 op | u32 argc | argc x {u32 len; data; pad to 4}
@@ -85,7 +84,7 @@
  *  0x1018 XDELETE(path, flag 0x4|0x8|0x10 only): children first; returns the
  *         number deleted (+1 with the top dir when 0x18)
  *  0x101a GETDRIVE(u32, u32, u32), 0x101b GETCLUSTERSIZE(letter) = statfs
- *         f_bsize, -4 outside O..Z or 'P'                    [handlers not read]
+ *         f_bsize, -4 outside O..Z or 'P'
  *  0x101d OTP_WRITE(dev, off, data, len); 0x101e OTP_READ(dev, off, len) ->
  *         {ret, data at payload+0x14}; 0x101f OTP_QUERYLEN -> {ret, half};
  *         0x1020 OTP_LOCK -> 0 on UFS. libstorage_otp, user region 0 of the
@@ -98,14 +97,7 @@
  *         parameter blob in P1; reply arg0 = {u32 done_map, i32 err}
  *  0x1023 BIN_REGION_ACCESS -> -2;  0x1025 GETFILEDETAIL(path) ->
  *         {ret, u64 mtime, u64 atime, u64 ctime}
- * Not analysed: GETDRIVE, FS_Init (0x18600) and the nvram-ready gating, the
- * name of ioctl 0x80044322, and the modem's boot-time request order (needs a
- * device trace).
- *
- * Windows backing: the ext4 partitions nvdata, protect1, protect2, nvcfg and
- * the raw otp/nvram partitions are read only; every write goes to an overlay
- * directory on the Windows volume (copy-up on first write, whiteouts for
- * deletes). Roots with no partition (W R T U Q O) are overlay only. */
+ */
 #ifndef MTK_FS_PROTOCOL_H
 #define MTK_FS_PROTOCOL_H
 

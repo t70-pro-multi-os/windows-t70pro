@@ -10,16 +10,16 @@ static unsigned Calls, Reports, Accepted;
 static bool Blocked;
 static uint32_t Writes[8];
 
-static int32_t Dispatch(void *Context, uint32_t Op, const MDM_FS_ARG *Args,
-                        uint32_t Count, MDM_FS_RESULT *Out)
+static void Dispatch(void *Context, uint32_t Op, const MDM_FS_ARG *Args,
+                     uint32_t Count, MDM_FS_RESULT *Out)
 {
     assert(Context == &Fs);
     ++Calls;
     assert(Op == MtkFsOpRead && Count == 2 && Args[0].Bytes == 4 && Args[1].Bytes == 4);
     assert(MdmFsGet32(Args[0].Data) == 37 && MdmFsGet32(Args[1].Data) == sizeof(Large));
-    assert(MdmFsAppendWord(Out, sizeof(Large)));
+    assert(MdmFsAppendWord(Out, 0) && MdmFsAppendWord(Out, sizeof(Large)));
+    assert(!MdmFsReserve(Out, MTK_FS_ARGS_LIMIT - Out->Bytes));
     assert(MdmFsAppend(Out, Large, sizeof(Large)));
-    return 0;
 }
 
 static bool Send(void *Context, uint8_t *Packet, uint32_t Bytes)
@@ -56,7 +56,7 @@ static void Packet(uint32_t Flags, uint32_t Op, const uint8_t *Payload, uint32_t
     assert(Bytes + MTK_FS_HEADER_BYTES <= sizeof(In));
     if (Bytes)
         memcpy(In + MTK_FS_HEADER_BYTES, Payload, Bytes);
-    MdmFsIngest(&Fs, In, Bytes + MTK_FS_HEADER_BYTES);
+    assert(MdmFsIngest(&Fs, In, Bytes + MTK_FS_HEADER_BYTES));
 }
 
 int main(void)
@@ -66,22 +66,23 @@ int main(void)
     Fs.Context = &Fs;
     for (unsigned I = 0; I < sizeof(Large); ++I)
         Large[I] = (uint8_t)(I * 3 + 91);
-    uint8_t Request[20] = {0};
+    uint8_t Request[24] = {0};
     MdmFsPut32(Request, 2);
     MdmFsPut32(Request + 4, 4);
     MdmFsPut32(Request + 8, 37);
     MdmFsPut32(Request + 12, 4);
     MdmFsPut32(Request + 16, sizeof(Large));
+#define REQUEST 20U
     Packet(MTK_FS_MORE | MTK_FS_WAKEUP, MtkFsOpRead, Request, 6);
     assert(!Calls && Fs.Slots[3].RequestBytes == 6);
     MdmFsPump(&Fs);
     assert(!Reports);
-    Packet(0, MtkFsOpRead, Request + 6, sizeof(Request) - 6);
+    Packet(0, MtkFsOpRead, Request + 6, REQUEST - 6);
     assert(Calls == 1 && Fs.Requests == 1 && Fs.Slots[3].RequestBytes == 0);
     Blocked = true;
     MdmFsPump(&Fs);
     assert(Reports == 1 && !Accepted && Fs.Slots[3].ReplyOffset == 0);
-    Packet(0, MtkFsOpRead, Request, sizeof(Request));
+    Packet(0, MtkFsOpRead, Request, REQUEST);
     assert(Calls == 1 && Fs.Rejected == 1 && Fs.Slots[3].ReplyOffset == 0);
     Blocked = false;
     MdmFsPump(&Fs);
@@ -89,22 +90,27 @@ int main(void)
     assert(Writes[0] == (MTK_FS_MORE | (MTK_FS_HEADER_BYTES + MTK_FS_PACKET_PAYLOAD)));
     assert(Writes[1] == Writes[0] && !(Writes[2] & MTK_FS_MORE));
 
+    /* A continuation packet's operation word is not looked at, and bytes
+     * after the last argument are not an error. */
     Packet(MTK_FS_MORE, MtkFsOpRead, Request, 8);
-    Packet(0, MtkFsOpWrite, Request, sizeof(Request));
-    assert(Calls == 1 && Fs.Rejected == 2);
-    assert(MdmFsGet32(Fs.Slots[3].Reply + 8) == (uint32_t)MtkFsErrParam);
+    Packet(0, MtkFsOpWrite, Request + 8, REQUEST - 8 + 4);
+    assert(Calls == 2 && Fs.Rejected == 1 && Fs.Slots[3].ReplyOp == MTK_FS_REPLY_OP(MtkFsOpRead));
     MdmFsReset(&Fs);
     MdmFsPut32(Request + 12, UINT32_MAX);
-    Packet(0, MtkFsOpRead, Request, sizeof(Request));
-    assert(Calls == 1 && Fs.Rejected == 3);
+    Packet(0, MtkFsOpRead, Request, REQUEST);
+    assert(Calls == 2 && Fs.Rejected == 2);
     assert(MdmFsGet32(Fs.Slots[3].Reply + 8) == (uint32_t)MtkFsErrParam);
     MdmFsReset(&Fs);
     Packet(0, MtkFsOpRead, Request, 2);
-    assert(Calls == 1 && Fs.Rejected == 4);
+    assert(Calls == 2 && Fs.Rejected == 3);
     assert(MdmFsGet32(Fs.Slots[3].Reply + 8) == (uint32_t)MtkFsErrParam);
     MdmFsReset(&Fs);
     MdmFsPump(&Fs);
     assert(Reports == 4 && !Fs.Slots[3].ReplyBytes);
+    /* Stock force-asserts the modem over a header without a slot. */
+    uint8_t Bad[MTK_FS_HEADER_BYTES] = {0};
+    MdmFsPut32(Bad + 12, MTK_FS_SLOTS);
+    assert(!MdmFsIngest(&Fs, Bad, sizeof(Bad)) && Fs.Rejected == 4);
     puts("Modem FS: fragmented requests, queued replies, CCIF backpressure and malformed input passed");
     return 0;
 }
