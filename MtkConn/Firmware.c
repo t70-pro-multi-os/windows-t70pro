@@ -117,15 +117,10 @@ NTSTATUS MtkConnStageWlanEmi(PDRIVER_OBJECT Driver, ULONG Adie, PUCHAR Emi, SIZE
             const MTK_WLAN_RAM_REGION *Region = &Plan.Regions[Index];
             if (Region->Route != MtkWlanRamEmiCopy)
                 continue;
-            PUCHAR Target = Emi + Region->Destination;
-            const UCHAR *Source = Image.Data + Region->ImageOffset;
-            RtlCopyMemory(Target, Source, Region->Length);
-            KeMemoryBarrier();
-            if (memcmp(Target, Source, Region->Length) != 0) {
-                Status = STATUS_IO_DEVICE_ERROR;
-                break;
-            }
+            // Stock emi_mem_write (fw_dl.c:618).
+            RtlCopyMemory(Emi + Region->Destination, Image.Data + Region->ImageOffset, Region->Length);
         }
+        KeMemoryBarrier();
     }
     ExFreePoolWithTag((PVOID)Image.Data, CONN_FIRMWARE_TAG);
     return Status != STATUS_SUCCESS && NT_SUCCESS(Status) ? STATUS_IO_DEVICE_ERROR : Status;

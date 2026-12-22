@@ -15,10 +15,10 @@ build_source = (here / "build.py").read_text()
 assert "shutil.copyfile(here/\"MtkBtif.inf\", stage/\"MtkBtif.inf\")" in build_source
 assert "'--dma-object'" in build_source and "here/'BtifDma.c'" in build_source
 assert "WdfDmaEnablerCreate" in driver and "WdfDmaProfilePacket" in driver
-assert all(f"WdfCmResourceListGetDescriptor({kind}, 3 + Index)" in driver for kind in ("Raw", "Translated"))
+assert all(f"WdfCmResourceListGetDescriptor({kind}, 4 + Index)" in driver for kind in ("Raw", "Translated"))
 assert "ACPI" + chr(92) + "HANA6795" in inf
 assert "KmdfLibraryVersion=1.33" in inf and "MtkBtif.sys=1" in inf
-assert "MS_BTHX_BTHMINI" in driver and "WdfFdoAddStaticChild" in driver
+assert "MS_BTHX_BTHMINI" in driver and "WdfFdoInitSetDefaultChildListConfig" in driver
 spec = importlib.util.spec_from_file_location('btif_build', here/'build.py')
 build = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build)

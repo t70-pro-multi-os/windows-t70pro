@@ -25,7 +25,7 @@ def main():
     imports_rva, = struct.unpack_from("<I", data, opt+120)
     symbols = dict(re.findall(r"(?m)^\s*[0-9a-fA-F]{4}:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{16})\s+",
                               args.link_map.read_text()))
-    functions = {name: int(symbols[name], 16) for name in ("WriteEmi", "ReadEmi", "ResetCoredumpEmi")}
+    functions = {name: int(symbols[name], 16) for name in ("WriteEmi", "ClearEmi")}
     uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     uc.mem_map(base, (image_size+4095)&~4095)
     uc.mem_write(base, data[:headers])
@@ -35,10 +35,10 @@ def main():
         if size:
             uc.mem_write(base+rva, data[raw:raw+size])
     end, trap, stack = 0x10000000, 0x11000000, 0x12000000
-    owner, source, dest, emi = 0x13000000, 0x14000000, 0x14100000, 0x20000000
+    owner, source, emi = 0x13000000, 0x14000000, 0x20000000
     phys, span = 0x59000000, 0x500000
     for address, size in ((end, 4096), (trap, 65536), (stack, 0x10000), (owner, 0x1000),
-                          (source, 0x100000), (dest, 0x1000), (emi, span)):
+                          (source, 0x100000), (emi, span)):
         uc.mem_map(address, size)
     # ARM64 MTK_CONN_BOOTSTRAP prefix: Window, Reset, Emi, EmiBase.
     uc.mem_write(owner, struct.pack("<QQQQ", 0, 0, emi, phys))
@@ -71,38 +71,36 @@ def main():
         payload = bytes([src & 0xff])*length if name == "memset" else bytes(machine.mem_read(src, length))
         machine.mem_write(to, payload)
     uc.hook_add(UC_HOOK_CODE, mock_import, begin=trap, end=trap+65535)
-    access_state = [0, 0, None, 0]
+    access_state = [0, 0, 0]
     def emi_access(machine, access, address, width, value, _):
-        low, high, expect_write, _ = access_state
+        low, high, _ = access_state
         assert width == 4 and low <= address and address+width <= high and address % 4 == 0
-        assert (access == UC_MEM_WRITE) == expect_write
-        access_state[3] += 1
+        assert access == UC_MEM_WRITE, "the EMI is never read back"
+        access_state[2] += 1
     uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, emi_access, begin=emi, end=emi+span-1)
-    def execute(name, address, buffer, length, ok, writing):
-        access_state[:] = [emi+address-phys, emi+address-phys+length, writing, 0]
-        for reg, value in ((UC_ARM64_REG_X0, owner), (UC_ARM64_REG_X1, address), (UC_ARM64_REG_X2, buffer),
-                           (UC_ARM64_REG_X3, length), (UC_ARM64_REG_SP, stack+0x10000-16), (UC_ARM64_REG_X30, end)):
+    def call(name, *arguments):
+        for reg, value in (*zip((UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3), arguments),
+                           (UC_ARM64_REG_SP, stack+0x10000-16), (UC_ARM64_REG_X30, end)):
             uc.reg_write(reg, value)
-        uc.emu_start(functions[name], end, count=5_000_000)
+        uc.emu_start(functions[name], end, count=50_000_000)
         assert uc.reg_read(UC_ARM64_REG_PC) == end, "instruction limit"
-        result = uc.reg_read(UC_ARM64_REG_X0)&0xffffffff
-        assert result == (0 if ok else 0xc000000d), (name, hex(result))
-        assert access_state[3] == (length//4 if ok else 0)
-    # Test the actual production reset routine against a fully guarded 5 MiB.
-    # Isolate this from the next ROM transfer assertions.
+        return uc.reg_read(UC_ARM64_REG_X0)&0xffffffff
+    def write_emi(address, buffer, length, ok):
+        access_state[:] = [emi+address-phys, emi+address-phys+length, 0]
+        result = call("WriteEmi", owner, address, buffer, length)
+        assert result == (0 if ok else 0xc000000d), hex(result)
+        assert access_state[2] == (length//4 if ok else 0)
+    # The whole EMI once per device start and the coredump range at each power-on.
     marker = b"\xa7"*span
-    uc.mem_write(emi, marker)
-    lo, hi = 0x88000, 0x150000
-    access_state[:] = [emi+lo, emi+hi, True, 0]
-    uc.reg_write(UC_ARM64_REG_X0, owner)
-    uc.reg_write(UC_ARM64_REG_SP, stack+0x10000-16)
-    uc.reg_write(UC_ARM64_REG_X30, end)
-    uc.emu_start(functions["ResetCoredumpEmi"], end, count=5_000_000)
-    assert uc.reg_read(UC_ARM64_REG_PC) == end and access_state[3] == (hi-lo)//4
-    assert bytes(uc.mem_read(emi, span)) == marker[:lo]+bytes(hi-lo)+marker[hi:]
-    print(f"PASS: exact coredump clear [0x{lo:X}, 0x{hi:X}); all other EMI preserved")
+    for lo, hi in ((0, span), (0x88000, 0x150000)):
+        uc.mem_write(emi, marker)
+        access_state[:] = [emi+lo, emi+hi, 0]
+        call("ClearEmi", owner, lo, hi-lo)
+        assert access_state[2] == (hi-lo)//4
+        assert bytes(uc.mem_read(emi, span)) == marker[:lo]+bytes(hi-lo)+marker[hi:]
+        print(f"PASS: exact clear [0x{lo:X}, 0x{hi:X}); all other EMI preserved")
 
-    count_write = count_read = 0
+    count_write = 0
     for variant in ("1d", "1e"):
         for part, offset in (("bt", 0x170000), ("wifi", 0x2a0000), ("mcu", 0)):
             raw = (args.image.parent/f"soc2_2_ram_{part}_{variant}_1_hdr.bin").read_bytes()[48:]
@@ -111,24 +109,18 @@ def main():
                 uc.mem_write(emi+offset-4, guard)
             uc.mem_write(emi+offset+len(raw), guard)
             uc.mem_write(source, raw)
-            execute("WriteEmi", phys+offset, source, len(raw), True, True)
+            write_emi(phys+offset, source, len(raw), True)
             assert bytes(uc.mem_read(emi+offset, len(raw))) == raw
             assert bytes(uc.mem_read(emi+offset+len(raw), 4)) == guard
             if offset:
                 assert bytes(uc.mem_read(emi+offset-4, 4)) == guard
             count_write += len(raw)//4
-            for n in (0, len(raw)-256):
-                execute("ReadEmi", phys+offset+n, dest+1, 256, True, False)
-                assert bytes(uc.mem_read(dest+1, 256)) == raw[n:n+256]
-                count_read += 64
-    for name, writing in (("WriteEmi", True), ("ReadEmi", False)):
-        for address, size in ((phys-4, 4), (phys+1, 4), (phys+span-4, 8), (phys, 3), (phys, 0)):
-            execute(name, address, source, size, False, writing)
-    execute("WriteEmi", phys, source+1, 4, False, True)
-    execute("ReadEmi", phys, dest, 260, False, False)
+    for address, size in ((phys-4, 4), (phys+1, 4), (phys+span-4, 8), (phys, 3), (phys, 0)):
+        write_emi(address, source, size, False)
+    write_emi(phys, source+1, 4, False)
     print(f"Released PE ARM64 sha256={hashlib.sha256(data).hexdigest()}")
-    print(f"PASS: six stock ROM writes ({count_write} aligned dwords), 12 first/last chunk readbacks "
-          f"({count_read} aligned dwords), 12 rejected ranges/layouts with zero EMI accesses")
+    print(f"PASS: six stock ROM writes ({count_write} aligned dwords), "
+          "6 rejected ranges/layouts with zero EMI accesses")
 
 if __name__ == "__main__":
     main()

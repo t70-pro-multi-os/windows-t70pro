@@ -27,6 +27,8 @@ typedef struct {
 
 typedef enum { WdfPowerDeviceD0, WdfPowerDeviceD3, WdfPowerDeviceD3Final,
                WdfPowerDevicePrepareForHibernation } WDF_POWER_DEVICE_STATE;
+typedef enum { PowerActionNone, PowerActionReserved, PowerActionSleep, PowerActionHibernate } POWER_ACTION;
+POWER_ACTION WdfDeviceGetSystemPowerAction(WDFDEVICE);
 typedef void *WDFWORKITEM;
 typedef void *WDFTIMER;
 typedef VOID EVT_WDF_TIMER(WDFTIMER);
@@ -125,6 +127,7 @@ typedef LONG KPRIORITY;
 PVOID TestWdfContext(WDFOBJECT);
 WDFDRIVER WdfDeviceGetDriver(WDFDEVICE);
 WDFDEVICE WdfIoTargetGetDevice(WDFIOTARGET);
+PDEVICE_OBJECT WdfDeviceWdmGetDeviceObject(WDFDEVICE);
 PDEVICE_OBJECT WdfDeviceWdmGetPhysicalDevice(WDFDEVICE);
 PDRIVER_OBJECT WdfDriverWdmGetDriverObject(WDFDRIVER);
 VOID WdfWaitLockAcquire(WDFWAITLOCK, const LARGE_INTEGER *);
