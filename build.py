@@ -293,7 +293,7 @@ if wwan_ring_test:
     run([*flags,'/W4','/WX','/DNTDDI_VERSION=0x0A000010',str(ccif_resources_source),'/Fo'+str(ccif_resources_obj)],'CcciCcifResources-arm64')
     host_result=subprocess.check_output([str(Python),str(w/'MtkWwan/test-ring.py')],text=True).strip()
     objects=[ring_obj,net_obj,dpmaif_obj,dpmaif_ring_obj,dpmaif_bat_obj,dpmaif_tx_obj,dpmaif_resources_obj,dpmaif_sg_obj,dpmaif_wdm_obj,dpmaif_hw_obj,dpmaif_layout_obj,ccif_obj,ccif_resources_obj]
-    report={'status':'passed','arm64_objects':[str(obj.relative_to(root)) for obj in objects],
+    report={'status':'passed','arm64_objects':[str(obj.relative_to(root) if obj.is_relative_to(root) else obj) for obj in objects],
         'arm64_object_bytes':{str(obj.name):obj.stat().st_size for obj in objects},
         'host_test':host_result,
         'scope':'CCCI/CCIF ring, stock CCMNI channel map, DPMAIF v3 descriptor decode/encode, 36-bit source-derived DMA aperture checks, WDM DMA adapter and common-buffer lifecycle, WDM scatter/gather mapping lifetime, SG-list normalization, PIT segmentation, RX/TX ring lifecycle, BAT token/slot ownership, TX packet descriptor planning, HANA6797 ACPI resource-map validation, source-derived aligned queue-memory layout, ordered common/interrupt/queue/init-done startup-plan composition, and source-locked CCCI CCIF send/ack and HANA6798 resource map, common SRAM/remap, interrupt-mask, RX PIT/BAT, four-TX DRB, and init-done plans with bounded fake-MMIO executor checks; no register operations are applied to mapped hardware, and no modem execution or WWAN/MBIM binding occurs',
