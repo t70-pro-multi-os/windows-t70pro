@@ -95,10 +95,16 @@ public:
  // stream path and the diagnostic reads of the worker thread share the I2C
  // targets. Nothing else is acquired while it is held.
  KMUTEX AmpLock;
- // Outermost lock around stream ownership: NewStream (through the provider
- // wrapper below), the worker thread's reclaim of a stream PortCls released,
- // and every teardown path that touches Factory or Exports. Order: StreamLock,
- // then DiagOrder/DiagLock, then the IRQ executor's mutex or AmpLock.
+ // Outermost lock of this driver around stream ownership: NewStream (through
+ // the provider wrapper below), the worker thread's reclaim of a stream
+ // PortCls released, and every teardown path that touches Factory or Exports.
+ // Order: StreamLock, then DiagOrder/DiagLock, then the IRQ executor's mutex
+ // or AmpLock. PortCls calls NewStream, PowerChangeState and the SetState of a
+ // KS request with its device mutex held (a closing pin's SetState to STOP runs
+ // without it), and PcUnregisterSubdevice takes that mutex, so no lock
+ // those calls wait for may be held while a filter is withdrawn: ReleaseLocked
+ // refuses under StreamLock while a NewStream is admitted, and the capture
+ // owners withdraw after dropping their mutex.
  // The microphone's own mutex is never held together with any of these: its
  // stream, D3 and teardown paths take it, then the IRQ executor's mutex or
  // the PMIC lease (never both at once), and are called here only outside
@@ -171,13 +177,29 @@ public:
   MTK_AUDIO_PLATFORM_RESULT P={};NTSTATUS S=MtkAudioPlatformVerify(&P);
   DiagPlatform(S,P);return S;
  }
- struct DiagAfeWork {MTK_AFE_MAPPED_IO *Map;MTK_RENDER_DIAG_AFE *Out;uint32_t Cur;int32_t Status;};
+ struct DiagAfeWork {MTK_AFE_MAPPED_IO *Map;MTK_RENDER_DIAG_AFE *Out;uint32_t Offset,Cur;int32_t Status;ULONG64 At;};
+ static ULONG64 PreciseTime(){ULONG64 Qpc;return KeQueryInterruptTimePrecise(&Qpc);}
+ // Worker thread, DiagLock held: one DMA cursor again after a 2 ms wait, with
+ // the time that really passed, because the wait ends on a clock tick
+ // (KeStallExecutionProcessor is documented for at most 50 us).
+ void DiagLater(MTK_RENDER_DIAG_AFE *Out,uint32_t Offset){
+  if(Out->Status)return;
+  const ULONG64 From=PreciseTime();
+  MtkCaptureSleep(nullptr,2000);
+  if(DiagAfeAccess()!=STATUS_SUCCESS)return;
+  DiagAfeWork W={&Board.Mapping.Mapping,Out,Offset,0,0,0};
+  NTSTATUS S=MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
+   auto X=static_cast<DiagAfeWork *>(V);
+   X->Status=MtkAfeMappedRead32(X->Map,X->Offset,&X->Cur);X->At=PreciseTime();return STATUS_SUCCESS;
+  },&W);
+  if(S==STATUS_SUCCESS&&!W.Status){Out->LaterCur=W.Cur;Out->LaterUs=(uint32_t)((W.At-From)/10);}
+ }
  // PASSIVE, DiagLock held. Through the IRQ executor: serialized with the ISR,
  // the Dx access seal and IRQ teardown, refused once those closed access.
- // Later: DL1_CUR is read again 2 ms after the snapshot (worker thread only).
+ // Later: DL1_CUR is read again after the snapshot (worker thread only).
  void DiagAfe(MTK_RENDER_DIAG_AFE *Out,bool Later){
   MtkRenderDiagReadAfe(nullptr,nullptr,Out);
-  DiagAfeWork W={&Board.Mapping.Mapping,Out,0,0};
+  DiagAfeWork W={&Board.Mapping.Mapping,Out,0,0,0,0};
   NTSTATUS S=DiagAfeAccess();
   if(S==STATUS_SUCCESS)
    S=MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
@@ -185,20 +207,13 @@ public:
    },&W);
   if(S!=STATUS_SUCCESS)Out->Status=(uint32_t)S;
   Out->Ms=SinceRun();
-  if(!Later||Out->Status)return;
-  KeStallExecutionProcessor(2000);
-  if(DiagAfeAccess()!=STATUS_SUCCESS)return;
-  S=MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
-   auto X=static_cast<DiagAfeWork *>(V);
-   X->Status=MtkAfeMappedRead32(X->Map,MtkRenderDiagAfeOffsets[MTK_RENDER_DIAG_AFE_CUR],&X->Cur);return STATUS_SUCCESS;
-  },&W);
-  if(S==STATUS_SUCCESS&&!W.Status){Out->LaterCur=W.Cur;Out->LaterUs=2000;}
+  if(Later)DiagLater(Out,MtkRenderDiagAfeOffsets[MTK_RENDER_DIAG_AFE_CUR]);
  }
  // Worker thread, DiagLock held: the FM register list the same way, with
- // VUL2_CUR read again 2 ms later; Ms since the FM RUN.
+ // VUL2_CUR read again; Ms since the FM RUN.
  void DiagFmAfe(MTK_RENDER_DIAG_AFE *Out,ULONG Ms){
   MtkRenderDiagReadFm(nullptr,nullptr,Out);
-  DiagAfeWork W={&Board.Mapping.Mapping,Out,0,0};
+  DiagAfeWork W={&Board.Mapping.Mapping,Out,0,0,0,0};
   NTSTATUS S=DiagAfeAccess();
   if(S==STATUS_SUCCESS)
    S=MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
@@ -206,14 +221,7 @@ public:
    },&W);
   if(S!=STATUS_SUCCESS)Out->Status=(uint32_t)S;
   Out->Ms=Ms;
-  if(Out->Status)return;
-  KeStallExecutionProcessor(2000);
-  if(DiagAfeAccess()!=STATUS_SUCCESS)return;
-  S=MtkAfeIrqRecoveryExecute(&Board.Irq,[](void *V)->NTSTATUS{
-   auto X=static_cast<DiagAfeWork *>(V);
-   X->Status=MtkAfeMappedRead32(X->Map,MtkRenderDiagFmOffsets[MTK_RENDER_DIAG_FM_CUR],&X->Cur);return STATUS_SUCCESS;
-  },&W);
-  if(S==STATUS_SUCCESS&&!W.Status){Out->LaterCur=W.Cur;Out->LaterUs=2000;}
+  DiagLater(Out,MtkRenderDiagFmOffsets[MTK_RENDER_DIAG_FM_CUR]);
  }
  // DiagLock held: the FM capture's own timer, on the render schedule from
  // its RUN. True when a timer record is due (registers read into FmLive).
@@ -276,7 +284,6 @@ public:
   auto &V=Board.Irq.Owner.Service;D.NotifySubmitted=Peek(V.Submitted);D.NotifySuppressed=Peek(V.Suppressed);
   auto &K=Factory.StreamCounters;
   D.PositionCalls=Peek(K.PositionCalls);D.PositionFailures=Peek(K.PositionFailures);D.LastPosition=Peek(K.LastPosition);
-  D.CopyCalls=Peek(Exports.CopyCalls);D.CopyBytes=Peek(Exports.CopyBytes);
   D.SilenceCalls=Peek(K.SilenceCalls);D.SilenceBytes=Peek(K.SilenceBytes);D.NotificationMs=Peek(K.NotificationMs);
   if(Factory.Rate){D.Rate=Factory.Rate;D.Channels=Factory.Channels;}
   D.Bits=Factory.Bits;D.FormatSize=Factory.FormatSize;
@@ -415,9 +422,9 @@ public:
   Drop(&O->DiagLock);
   if(Kick)O->DiagKickThread(KickRelease);
  }
- // Worker thread, Live mode (PASSIVE). Every final Release of an exported
- // proxy wakes the thread; once PortCls has released all of them (it closed
- // the pin), the stream is stopped and freed here rather than at the next
+ // Worker thread, Live mode (PASSIVE). The final Release of the exported
+ // stream wakes the thread; once PortCls has released it (it closed the
+ // pin), the stream is stopped and freed here rather than at the next
  // NewStream. Returns ms until a retry of a failed release, 0 for none.
  ULONG ReclaimService(){
   Acquire(&StreamLock);
@@ -609,9 +616,8 @@ public:
   NTSTATUS S=MtkWaveCyclicFactoryClose(&O->Factory);
   return S==STATUS_SUCCESS?Drain(C):S;
  }
- static NTSTATUS Publish(void *C,PMINIPORTWAVECYCLICSTREAM S,PDMACHANNEL D,
-   PMINIPORTWAVECYCLICSTREAM *OS,PDMACHANNEL *OD){
-  auto O=(Runtime *)C;return MtkAudioExportWrap(&O->Exports,O,S,D,OS,OD);
+ static NTSTATUS Publish(void *C,PMINIPORTWAVECYCLICSTREAM S,PMINIPORTWAVECYCLICSTREAM *Out){
+  auto O=(Runtime *)C;return MtkAudioExportWrap(&O->Exports,O,S,Out);
  }
  // Board AccessReady: runs after the software domain claim, before ANY AFE
  // mapping. Validates the two I2C connections (no I/O), proves the stock
@@ -1021,8 +1027,8 @@ NTSTATUS MtkAudioCyclicRelease(MTK_AUDIO_CYCLIC_DEVICE *Slot){
  // The microphone is serialized by its own lock (then the IRQ executor and the
  // PMIC lease) and never takes StreamLock or the diagnostic locks; the FM
  // owner likewise (its lock, then the IRQ executor). Both are quiesced
- // (stopped, withdrawn) before and closed after the board teardown, all
- // outside StreamLock, so no path waits on another.
+ // (stopped, then withdrawn without their lock) before and closed after the
+ // board teardown, all outside StreamLock, so no path waits on another.
  S=O->Capture?MtkAudioCaptureQuiesce(O->Capture):STATUS_SUCCESS;
  if(S==STATUS_SUCCESS&&O->Fm)S=MtkFmCaptureQuiesce(O->Fm);
  if(S!=STATUS_SUCCESS){Slot->CleanupStatus=NT_SUCCESS(S)?STATUS_DEVICE_NOT_READY:S;return Slot->CleanupStatus;}
@@ -1054,7 +1060,7 @@ static NTSTATUS ReleaseLocked(MTK_AUDIO_CYCLIC_DEVICE *Slot,Runtime *O){
  // any export proxy. Drain that admission before touching Factory/board state.
  NTSTATUS Admission=O->Board.Port.Miniport?O->Board.Port.Miniport->QuiesceCalls():STATUS_SUCCESS;
  if(Admission!=STATUS_SUCCESS){Slot->CleanupStatus=Admission;return Admission;}
- // Stop new device-facing proxy work before the stock STOP/rundown path.
+ // Stop new calls into the exported stream before the stock STOP/rundown path.
  // This does not claim that opaque PortCls service callbacks have drained.
  Admission=MtkAudioExportQuiesce(&O->Exports);
  if(Admission!=STATUS_SUCCESS){Slot->CleanupStatus=Admission;return Admission;}
@@ -1168,11 +1174,10 @@ NTSTATUS MtkAudioCyclicStart(MTK_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP
  S=MtkAudioCyclicRelease(Slot);
  if(S!=STATUS_SUCCESS){MtkAudioRecordStart(P,MtkAudioStageBoard,S,MTK_AUDIO_BOARD_RETAINED,0);return S;}
  // A marker left by a start or first playback that never returned (bugcheck,
- // hang, hard reset) is retried within the bounded budget of AudioAttempt.h.
- MTK_AUDIO_ATTEMPT Attempt={};S=MtkAudioAttemptBegin(P,&Attempt);
- if(Attempt.Previous||S!=STATUS_SUCCESS)
-  MtkAudioRecordStart(P,MtkAudioStageInterrupted,S,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
- if(S!=STATUS_SUCCESS)return S;
+ // hang, hard reset) is recorded; it never refuses a start (AudioAttempt.h).
+ MTK_AUDIO_ATTEMPT Attempt={};MtkAudioAttemptBegin(P,&Attempt);
+ if(Attempt.Previous)
+  MtkAudioRecordStart(P,MtkAudioStageInterrupted,STATUS_SUCCESS,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
  Runtime *O=nullptr;S=Runtime::Create(D,&O);
  if(S!=STATUS_SUCCESS){MtkAudioRecordStart(P,MtkAudioStageBoard,S,MTK_AUDIO_BOARD_RUNTIME,0);return S;}
  Slot->Runtime=O; // transfer the initial ref BEFORE any fallible board step
@@ -1264,7 +1269,7 @@ void Runtime::Thread(void *Context){
   }
   KeReleaseSpinLock(&O->RefLock,Q);
   if(State==RetireCpu){
-   // Every exported proxy contributes a Parent ref; its final Release wakes us.
+   // An exported stream holds a Parent ref; its final Release wakes us.
    LONG Gate=InterlockedCompareExchange(&O->Exports.Gate,0,0);
    if((Gate&0x3fffffff)==0){
     Acquire(&O->StreamLock);NTSTATUS S=O->CleanupCpu();Drop(&O->StreamLock);

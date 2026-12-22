@@ -11,9 +11,12 @@
  * interrupts, with adapter D3/D0, a refused IRQ14 notification, a faulted
  * ISR, a stalled PMIC lease, a parked render reclaim and device release with
  * capture pins still open. Every KMUTEX and spin lock, the IRQ executor
- * (which the ISR shares) and every PMIC call are observed: the three owners
- * never nest their locks, spin locks are leaves and the lock graph has no
- * cycle. */
+ * (which the ISR shares), every PMIC call and PortCls's device mutex are
+ * observed: the three owners never nest their locks, none is held while a
+ * filter is withdrawn, spin locks are leaves and the lock graph has no cycle.
+ * PortCls keeps the rest of its contract too: a service DPC that was dequeued
+ * runs until KeFlushQueuedDpcs, a pin drops its channel and group after the
+ * next pin opened, and a capture ring is freed only with the AFE off. */
 #define MTK_AUDIO_DUPLEX_TEST 1
 #define MTK_AUDIO_FM_REAL 1
 #include "AudioDriverTest.cpp"
@@ -37,7 +40,7 @@ extern "C" {
 namespace duplex {
 // AudioCyclicStart, AudioCapture, FmCapture
 constexpr ULONG RuntimeTag=0x53433741,CaptureTag=0x48433743,FmTag=0x46433743;
-constexpr ULONG ExecClass=1,PmicClass=2,SpinClass=3;
+constexpr ULONG ExecClass=1,PmicClass=2,SpinClass=3,DeviceClass=4;
 constexpr auto Patience=std::chrono::seconds(30);
 // ---- live pool allocations, to attribute each KMUTEX to its owner ----
 std::mutex PoolLock;std::map<uintptr_t,std::pair<size_t,ULONG>> Pool;
@@ -58,7 +61,7 @@ unsigned LiveWithTag(ULONG Tag){
 // ---- lock observer: edges "held -> acquired" per thread ----
 // KMUTEXes are attributed to their owner, spin locks form their own class.
 typedef std::pair<const void *,ULONG> Node;
-int ExecToken,PmicToken;
+int ExecToken,PmicToken,DeviceToken;
 std::mutex GraphLock;std::set<std::pair<Node,Node>> Edges;bool FmShadowUnderRuntime;
 thread_local std::vector<Node> Held;
 void Track(const void *L,bool Acquire,bool Spin=false){
@@ -66,8 +69,9 @@ void Track(const void *L,bool Acquire,bool Spin=false){
   for(size_t I=Held.size();I--;)if(Held[I].first==L){Held.erase(Held.begin()+(long)I);return;}
   C(false);
  }
- const ULONG Owner=L==&ExecToken||L==&PmicToken?0:OwnerOf(L);
- const Node N={L,Spin?SpinClass:L==&ExecToken?ExecClass:L==&PmicToken?PmicClass:Owner};
+ const ULONG Class=L==&ExecToken?ExecClass:L==&PmicToken?PmicClass:L==&DeviceToken?DeviceClass:0;
+ const ULONG Owner=Class?0:OwnerOf(L);
+ const Node N={L,Spin?SpinClass:Class?Class:Owner};
  {
   std::lock_guard<std::mutex> G(GraphLock);
   for(auto &H:Held)if(H.first!=L){
@@ -78,6 +82,14 @@ void Track(const void *L,bool Acquire,bool Spin=false){
  }
  Held.push_back(N);
 }
+// portcls.sys holds its device mutex while it creates a pin, handles a KS
+// request (SetState), starts the device and changes its power state, and
+// PcUnregisterSubdevice takes it. Observed only, never really held: one
+// owner's stall must still show up in another owner's call.
+struct DeviceMutex {
+ DeviceMutex(){Track(&DeviceToken,true);}
+ ~DeviceMutex(){Track(&DeviceToken,false);}
+};
 // ---- IRQ executor: one mutex for the ISR-locked transactions and the ISR ----
 thread_local bool InExec;
 std::mutex ExecLock;
@@ -110,17 +122,27 @@ std::atomic<ULONG> FmMarker{0};std::atomic<unsigned> FmRunMarks{0},FmRecords{0};
 std::atomic<int> LiveChannels{0},LiveGroups{0},LivePorts{0};
 // Notifications submitted per wave filter: 1 microphone, 2 FM.
 std::atomic<unsigned> Notifies[3];
+// Notify queues the group's DPC. Another CPU has already dequeued it: it uses
+// the group until it returns, which only KeFlushQueuedDpcs waits for.
+std::mutex DpcLock;std::set<IServiceGroup *> Dequeued;
 struct Group final:IServiceGroup {
  volatile LONG Refs=1;
  ULONG AddRef()override{return (ULONG)InterlockedIncrement(&Refs);}
- ULONG Release()override{LONG N=InterlockedDecrement(&Refs);if(!N){--LiveGroups;delete this;}return (ULONG)N;}
+ ULONG Release()override{
+  LONG N=InterlockedDecrement(&Refs);
+  if(!N){{std::lock_guard<std::mutex> L(DpcLock);C(!Dequeued.count(this));}--LiveGroups;delete this;}
+  return (ULONG)N;
+ }
 };
+// The board teardown count when the adapter started: another one since then
+// means that the AFE is off.
+unsigned BoardUp;
 struct Channel final:IDmaChannel {
  volatile LONG Refs=1;unsigned char *Mem=nullptr;ULONG Allocated=0,Size=0;
  ULONG AddRef()override{return (ULONG)InterlockedIncrement(&Refs);}
  ULONG Release()override{LONG N=InterlockedDecrement(&Refs);if(!N){C(!Mem);--LiveChannels;delete this;}return (ULONG)N;}
  NTSTATUS AllocateBuffer(ULONG N,PHYSICAL_ADDRESS *)override{Mem=(unsigned char *)calloc(1,N);Allocated=Size=N;return 0;}
- void FreeBuffer()override{free(Mem);Mem=nullptr;}
+ void FreeBuffer()override{C(!Mem||Closes!=BoardUp);free(Mem);Mem=nullptr;}
  void *SystemAddress()override{return Mem;}
  ULONG AllocatedBufferSize()override{return Allocated;}
  void SetBufferSize(ULONG N)override{Size=N;}
@@ -159,7 +181,9 @@ struct WavePort final:IPortWaveCyclic {
  NTSTATUS NewMasterDmaChannel(IDmaChannel **Out,PUNKNOWN O,PRESOURCELIST R,ULONG,BOOLEAN Dma32,BOOLEAN Dma64,DMA_WIDTH,DMA_SPEED)override{
   C(!O&&!R&&Dma32&&!Dma64);++LiveChannels;*Out=new Channel;return 0;
  }
- void Notify(IServiceGroup *G)override{C(G&&Kind<3);Notifies[Kind]++;}
+ void Notify(IServiceGroup *G)override{
+  C(G&&Kind<3);Notifies[Kind]++;std::lock_guard<std::mutex> L(DpcLock);Dequeued.insert(G);
+ }
 };
 struct TopoPort final:IPortTopology {
  volatile LONG Refs=1;IMiniportTopology *Mini=nullptr;bool Registered=false;
@@ -183,6 +207,7 @@ ULONG CaptureObjects;
 Endpoint MicEp,FmEp;WavePort *NewWave;TopoPort *NewTopo;
 Endpoint &ByTopology(PUNKNOWN P){return P==static_cast<IPort *>(MicEp.Topo)?MicEp:FmEp;}
 NTSTATUS Unregister::UnregisterSubdevice(PDEVICE_OBJECT D,PUNKNOWN P){
+ DeviceMutex Device;
  C(D==ExpectedDevice && CaptureObjects);--CaptureObjects;
  WavePort *W=P==static_cast<IPort *>(MicEp.Wave)?MicEp.Wave:P==static_cast<IPort *>(FmEp.Wave)?FmEp.Wave:nullptr;
  if(W){C(W->Registered);W->Registered=false;}
@@ -281,17 +306,16 @@ extern "C" int32_t MtkCaptureCodecRead(void *H,uint32_t A,uint32_t *V){
 extern "C" void MtkCaptureRecord(PDEVICE_OBJECT P,ULONG,NTSTATUS,ULONG,ULONG){
  C(P==AssociatedPdo);std::lock_guard<std::mutex> L(duplex::RecordLock);duplex::CaptureRecords++;
 }
-extern "C" NTSTATUS MtkCaptureAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
- C(P==AssociatedPdo&&A);A->Previous=duplex::CaptureMarker;A->Result=A->Previous?(ULONG)MtkAudioAttemptOtherBuild:0u;
- A->Retry=0;return 0;
+extern "C" void MtkCaptureAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
+ C(P==AssociatedPdo&&A&&!duplex::CaptureMarker);*A={};
 }
 extern "C" void MtkCaptureAttemptStage(PDEVICE_OBJECT P,ULONG Stage){
  C(P==AssociatedPdo);duplex::CaptureMarker=0x100|Stage;if(Stage==MtkCaptureStageRun)duplex::CaptureRunMarks++;
 }
 extern "C" void MtkCaptureAttemptEnd(PDEVICE_OBJECT P){C(P==AssociatedPdo);duplex::CaptureMarker=0;}
 extern "C" void MtkFmCaptureRecord(PDEVICE_OBJECT P,ULONG,NTSTATUS,ULONG,ULONG){C(P==AssociatedPdo&&Irql==PASSIVE_LEVEL);duplex::FmRecords++;}
-extern "C" NTSTATUS MtkFmCaptureAttemptBegin(PDEVICE_OBJECT P,ULONG *Previous){
- C(P==AssociatedPdo&&Previous);*Previous=duplex::FmMarker;return *Previous?STATUS_DEVICE_NOT_READY:0;
+extern "C" void MtkFmCaptureAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
+ C(P==AssociatedPdo&&A&&!duplex::FmMarker);*A={};
 }
 extern "C" void MtkFmCaptureAttemptStage(PDEVICE_OBJECT P,ULONG Stage){
  C(P==AssociatedPdo);duplex::FmMarker=0x100|Stage;if(Stage==MtkFmCaptureStageRun)duplex::FmRunMarks++;
@@ -299,6 +323,9 @@ extern "C" void MtkFmCaptureAttemptStage(PDEVICE_OBJECT P,ULONG Stage){
 extern "C" void MtkFmCaptureAttemptEnd(PDEVICE_OBJECT P){C(P==AssociatedPdo);duplex::FmMarker=0;}
 extern "C" NTSTATUS MtkCapturePinsVerify(MTK_CAPTURE_PINS_RESULT *R){C(R&&Irql==PASSIVE_LEVEL);memset(R,0,sizeof *R);return 0;}
 extern "C" void MtkCaptureSleep(void *,uint32_t){C(Irql==PASSIVE_LEVEL&&!duplex::InExec);}
+void KeFlushQueuedDpcs(){
+ C(Irql==PASSIVE_LEVEL&&!duplex::InExec);std::lock_guard<std::mutex> L(duplex::DpcLock);duplex::Dequeued.clear();
+}
 NTSTATUS PcNewServiceGroup(PSERVICEGROUP *Out,PUNKNOWN O){C(!O);++duplex::LiveGroups;*Out=new duplex::Group;return 0;}
 NTSTATUS PcNewPort(PPORT *Out,const GUID &Id){
  ++duplex::LivePorts;
@@ -400,17 +427,18 @@ struct CapturePin {PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSE
 LONG RenderReleases(){return __atomic_load_n(&Factory->Releases,__ATOMIC_SEQ_CST);}
 // A pin closed a moment ago may not be reclaimed yet: NewStream does it itself.
 void RenderOpen(RenderPin &X){
+ DeviceMutex Device;
  C(Provider.Create(Provider.Context,nullptr,nullptr,&X.S,&X.D,&X.G)==STATUS_SUCCESS&&X.S&&X.D&&X.G);
 }
 // The render stream's side of SetState through the runtime's contract.
 void Step(KSSTATE From,KSSTATE To){
- auto &K=Factory->Contract;
+ DeviceMutex Device;auto &K=Factory->Contract;
  K.Observe(K.Context,From,To,STATUS_PENDING);
  if(From==KSSTATE_RUN)C(K.Stopped(K.Context)==STATUS_SUCCESS);
  K.Observe(K.Context,From,To,STATUS_SUCCESS);
 }
 NTSTATUS RenderRun(RenderPin &X){
- auto &K=Factory->Contract;
+ DeviceMutex Device;auto &K=Factory->Contract;
  K.Observe(K.Context,KSSTATE_PAUSE,KSSTATE_RUN,STATUS_PENDING);
  NTSTATUS S=K.Ready(K.Context);
  K.Observe(K.Context,KSSTATE_PAUSE,KSSTATE_RUN,S);X.Running=S==STATUS_SUCCESS;return S;
@@ -419,36 +447,38 @@ void RenderStop(RenderPin &X){
  if(X.Running)Step(KSSTATE_RUN,KSSTATE_PAUSE);
  X.Running=false;Step(KSSTATE_PAUSE,KSSTATE_ACQUIRE);Step(KSSTATE_ACQUIRE,KSSTATE_STOP);
 }
-// PortCls releases every exported object; the worker thread reclaims.
-void RenderClose(RenderPin &X){
- ReclaimAt=X.Running?KSSTATE_RUN:KSSTATE_STOP;
- X.S->Release();X.D->Release();X.G->Release();X={};
-}
+// PortCls closes a pin without its device mutex: the stream goes at once, the
+// group and the channel with the pin's destructor, which may run after the
+// next pin opened (Late).
+template<class P> void Destroy(P &X){if(X.G)X.G->Release();if(X.D)X.D->Release();X={};}
+template<class P> void Close(P &X,P *Late){X.S->Release();if(Late)*Late=X;else Destroy(X);X={};}
+// The worker thread reclaims the render stream.
+void RenderClose(RenderPin &X,RenderPin *Late=nullptr){ReclaimAt=X.Running?KSSTATE_RUN:KSSTATE_STOP;Close(X,Late);}
 void AwaitRenderReclaim(LONG Count){
  auto End=std::chrono::steady_clock::now()+Patience;
  while(RenderReleases()<Count&&std::chrono::steady_clock::now()<End)std::this_thread::sleep_for(std::chrono::microseconds(200));
  C(RenderReleases()==Count&&!Factory->Published);
 }
 NTSTATUS CaptureOpen(CapturePin &X){
- return Mic->NewStream(&X.S,nullptr,0,0,TRUE,(PKSDATAFORMAT)F104.B,&X.D,&X.G);
+ DeviceMutex Device;return Mic->NewStream(&X.S,nullptr,0,0,TRUE,(PKSDATAFORMAT)F104.B,&X.D,&X.G);
 }
 NTSTATUS FmOpen(CapturePin &X){
- return Tuner->NewStream(&X.S,nullptr,0,0,TRUE,(PKSDATAFORMAT)F104.B,&X.D,&X.G);
+ DeviceMutex Device;return Tuner->NewStream(&X.S,nullptr,0,0,TRUE,(PKSDATAFORMAT)F104.B,&X.D,&X.G);
 }
 // Microphone and FM pins alike.
 NTSTATUS CaptureRun(CapturePin &X){
- NTSTATUS S=X.S->SetState(KSSTATE_ACQUIRE);
+ DeviceMutex Device;NTSTATUS S=X.S->SetState(KSSTATE_ACQUIRE);
  if(S==STATUS_SUCCESS)S=X.S->SetState(KSSTATE_PAUSE);
  if(S==STATUS_SUCCESS)S=X.S->SetState(KSSTATE_RUN);
  X.Running=S==STATUS_SUCCESS;return S;
 }
 void CaptureStop(CapturePin &X){
- if(X.Running)C(X.S->SetState(KSSTATE_PAUSE)==STATUS_SUCCESS);
+ DeviceMutex Device;if(X.Running)C(X.S->SetState(KSSTATE_PAUSE)==STATUS_SUCCESS);
  X.Running=false;C(X.S->SetState(KSSTATE_ACQUIRE)==STATUS_SUCCESS&&X.S->SetState(KSSTATE_STOP)==STATUS_SUCCESS);
 }
 // Released while running or stopped: the stream's last release stops it,
-// frees the buffer and service and reopens admission.
-void CaptureClose(CapturePin &X){X.S->Release();X.D->Release();X.G->Release();X={};}
+// frees the service, leaves the ring to the owner and reopens admission.
+void CaptureClose(CapturePin &X,CapturePin *Late=nullptr){Close(X,Late);}
 bool RecordSince(size_t From,const std::function<bool(const MTK_RENDER_DIAG_RECORD &)> &Match){
  std::lock_guard<std::mutex> L(RenderLock);
  for(size_t I=From;I<Renders.size();I++)if(Match(Renders[I]))return true;
@@ -473,9 +503,10 @@ bool FmRuns(){
  return (Reg(0x1b00)&0x80000u)&&(Reg(0x3a0)&0x4000u)&&(Reg(0x3b4)&0x4000u)&&(Reg(0xc78)&1u)&&(Reg(0xc80)&1u)&&
   !(Reg(0x004)&0x1000u)&&Board->Irq.Owner.Handler.FmService;
 }
-// Nothing left running, published or allocated by any pin.
+// Nothing left running, published or allocated by any pin; the microphone and
+// the FM receiver each keep the ring of their first pin.
 void CheckIdle(){
- C(!CodecOpen&&!MicOn()&&!FmOn()&&!LiveChannels&&!LiveGroups&&!Factory->Published&&CodecOpens==CodecCloses);
+ C(!CodecOpen&&!MicOn()&&!FmOn()&&LiveChannels==2&&!LiveGroups&&!Factory->Published&&CodecOpens==CodecCloses);
  for(unsigned A=0;A<0x8000;A++)if(A!=0x23A0)C(Pmic[A]==PmicBase[A]);
 }
 // Runs on a fresh thread and must finish: a lock cycle or a wait one owner
@@ -489,14 +520,14 @@ template<class P> void Until(P Ready){
  while(!Ready()&&std::chrono::steady_clock::now()<End)std::this_thread::yield();
  C(Ready());
 }
-POWER_STATE State(DEVICE_POWER_STATE S){POWER_STATE P={};P.DeviceState=S;return P;}
+void SetPower(DEVICE_POWER_STATE S){DeviceMutex Device;POWER_STATE P={};P.DeviceState=S;Power->PowerChangeState(P);}
 void StartAdapter(Resources &R,_IRP &Irp){
  // The ASRC clock gate starts set (AUDIO_TOP_CON1 bit 12), as at boot.
  std::memset(AfeRegs,0,sizeof AfeRegs);Reg(0x004)=0x1000u;
  const int Ports=LivePorts;MicEp=FmEp=Endpoint{};
  RenderObjects=R.ConnectionCount?2:0;
- C(!CaptureObjects);
- C(InstalledStart(ExpectedDevice,&Irp,&R)==STATUS_SUCCESS);
+ C(!CaptureObjects);BoardUp=Closes;
+ {DeviceMutex Device;C(InstalledStart(ExpectedDevice,&Irp,&R)==STATUS_SUCCESS);}
  C(CaptureObjects==4 && RenderObjects+CaptureObjects<=PortClsMaxObjects);
  // The microphone and then FM opened last in Start: all four filters
  // registered, each pair connected.
@@ -615,15 +646,21 @@ int main(){
   const unsigned M=Notifies[1],F=Notifies[2];const uint32_t Events=Peek(H.Fm);
   auto Renderer=std::async(std::launch::async,[&]{
    while(!Go)std::this_thread::yield();
-   for(unsigned I=0;I<60;I++){RenderPin X;RenderOpen(X);C(RenderRun(X)==STATUS_SUCCESS);if(I%3)RenderStop(X);RenderClose(X);}
+   RenderPin Late;
+   for(unsigned I=0;I<60;I++){RenderPin X;RenderOpen(X);Destroy(Late);C(RenderRun(X)==STATUS_SUCCESS);if(I%3)RenderStop(X);RenderClose(X,&Late);}
+   Destroy(Late);
   });
   auto Recorder=std::async(std::launch::async,[&]{
    while(!Go)std::this_thread::yield();
-   for(unsigned I=0;I<50;I++){CapturePin X;C(CaptureOpen(X)==STATUS_SUCCESS&&CaptureRun(X)==STATUS_SUCCESS);if(I%2)CaptureStop(X);CaptureClose(X);}
+   CapturePin Late;
+   for(unsigned I=0;I<50;I++){CapturePin X;C(CaptureOpen(X)==STATUS_SUCCESS&&CaptureRun(X)==STATUS_SUCCESS);Destroy(Late);if(I%2)CaptureStop(X);CaptureClose(X,&Late);}
+   Destroy(Late);
   });
   auto Receiver=std::async(std::launch::async,[&]{
    while(!Go)std::this_thread::yield();
-   for(unsigned I=0;I<50;I++){CapturePin X;C(FmOpen(X)==STATUS_SUCCESS&&CaptureRun(X)==STATUS_SUCCESS);if(!(I%2))CaptureStop(X);CaptureClose(X);}
+   CapturePin Late;
+   for(unsigned I=0;I<50;I++){CapturePin X;C(FmOpen(X)==STATUS_SUCCESS&&CaptureRun(X)==STATUS_SUCCESS);Destroy(Late);if(!(I%2))CaptureStop(X);CaptureClose(X,&Late);}
+   Destroy(Late);
   });
   auto Storming=std::async(std::launch::async,[&]{
    Storm S;while(!Go)std::this_thread::yield();
@@ -647,22 +684,28 @@ int main(){
   const LONG Released=RenderReleases();std::atomic<bool> Stop{false};std::atomic<LONG> Pins{0};
   const uint32_t Events=Peek(H.Fm);
   auto Renderer=std::async(std::launch::async,[&]{
-   while(!Stop){RenderPin X;RenderOpen(X);Pins++;(void)RenderRun(X);RenderStop(X);RenderClose(X);}
+   RenderPin Late;
+   while(!Stop){RenderPin X;RenderOpen(X);Destroy(Late);Pins++;(void)RenderRun(X);RenderStop(X);RenderClose(X,&Late);}
+   Destroy(Late);
   });
   auto Recorder=std::async(std::launch::async,[&]{
-   for(unsigned I=0;!Stop;I++){CapturePin X;C(CaptureOpen(X)==STATUS_SUCCESS);(void)CaptureRun(X);if(I%2)CaptureStop(X);CaptureClose(X);}
+   CapturePin Late;
+   for(unsigned I=0;!Stop;I++){CapturePin X;C(CaptureOpen(X)==STATUS_SUCCESS);Destroy(Late);(void)CaptureRun(X);if(I%2)CaptureStop(X);CaptureClose(X,&Late);}
+   Destroy(Late);
   });
   auto Receiver=std::async(std::launch::async,[&]{
-   for(unsigned I=0;!Stop;I++){CapturePin X;C(FmOpen(X)==STATUS_SUCCESS);(void)CaptureRun(X);if(!(I%2))CaptureStop(X);CaptureClose(X);}
+   CapturePin Late;
+   for(unsigned I=0;!Stop;I++){CapturePin X;C(FmOpen(X)==STATUS_SUCCESS);Destroy(Late);(void)CaptureRun(X);if(!(I%2))CaptureStop(X);CaptureClose(X,&Late);}
+   Destroy(Late);
   });
   auto Storming=std::async(std::launch::async,[&]{
    Storm S;while(!Stop){StormStep(S);std::this_thread::yield();}
    return S;
   });
   for(unsigned I=0;I<40;I++){
-   Power->PowerChangeState(State(PowerDeviceD3));
+   SetPower(PowerDeviceD3);
    for(unsigned K=0;K<50;K++){C(!CodecOpen&&!MicOn()&&!FmOn());std::this_thread::sleep_for(std::chrono::microseconds(20));}
-   Power->PowerChangeState(State(PowerDeviceD0));
+   SetPower(PowerDeviceD0);
    std::this_thread::sleep_for(std::chrono::microseconds(500));
   }
   Stop=true;
@@ -693,10 +736,10 @@ int main(){
   CapturePin CP;Within([&]{C(CaptureOpen(CP)==STATUS_SUCCESS&&CaptureRun(CP)==STATUS_SUCCESS);});
   Q=Raise(0x6000u,0x4000u);Expect(Q);
   C(Q.Claimed&&Q.Selected==0x2000u&&Q.Kept==0x4000u&&Notifies[1]==M+1&&Notifies[2]==F&&Peek(H.Fm)==Events);
-  Within([&]{Power->PowerChangeState(State(PowerDeviceD3));});
+  Within([&]{SetPower(PowerDeviceD3);});
   const uint32_t Calls=Peek(H.Calls);
   Q=Raise(0x6000u,0x4000u);Expect(Q);C(Q.Closed&&Peek(H.Calls)==Calls+1&&Peek(H.Unclaimed)==Unclaimed+2);
-  Within([&]{Power->PowerChangeState(State(PowerDeviceD0));});
+  Within([&]{SetPower(PowerDeviceD0);});
   Within([&]{CaptureStop(CP);CaptureClose(CP);});
   C(Notifies[2]==F&&Peek(H.Fm)==Events&&!Peek(H.Faulted));CheckIdle();
  }
@@ -769,8 +812,8 @@ int main(){
   }
   CapturePin CP,FP;
   Within([&]{C(CaptureOpen(CP)==STATUS_SUCCESS&&CaptureRun(CP)==STATUS_SUCCESS&&FmOpen(FP)==STATUS_SUCCESS&&CaptureRun(FP)==STATUS_SUCCESS);});
-  Within([&]{Power->PowerChangeState(State(PowerDeviceD3));});C(!CodecOpen&&!MicOn()&&!FmOn());
-  Within([&]{Power->PowerChangeState(State(PowerDeviceD0));});
+  Within([&]{SetPower(PowerDeviceD3);});C(!CodecOpen&&!MicOn()&&!FmOn());
+  Within([&]{SetPower(PowerDeviceD0);});
   Within([&]{
    CaptureStop(CP);C(CaptureRun(CP)==STATUS_SUCCESS);CaptureClose(CP);
    CaptureStop(FP);C(CaptureRun(FP)==STATUS_SUCCESS);CaptureClose(FP);
@@ -854,9 +897,9 @@ int main(){
   C(CaptureOpen(CP)==STATUS_SUCCESS && CaptureRun(CP)==STATUS_SUCCESS);
   C(FmOpen(FP)==STATUS_SUCCESS && CaptureRun(FP)==STATUS_SUCCESS);
   C(MicOn()&&FmOn());
-  Power->PowerChangeState(State(PowerDeviceD3));
+  SetPower(PowerDeviceD3);
   C(!MicOn()&&!FmOn());
-  Power->PowerChangeState(State(PowerDeviceD0));
+  SetPower(PowerDeviceD0);
   CaptureStop(CP);CaptureStop(FP);
   C(CaptureRun(CP)==STATUS_SUCCESS && CaptureRun(FP)==STATUS_SUCCESS);
   CaptureClose(CP);CaptureClose(FP);
@@ -896,6 +939,7 @@ int main(){
  {
   std::lock_guard<std::mutex> G(GraphLock);
   bool RuntimeExec=false,RuntimeNested=false,CaptureExec=false,CapturePmic=false,FmExec=false,FmSpin=false;
+  std::set<ULONG> UnderDevice;
   const ULONG Owners[3]={RuntimeTag,CaptureTag,FmTag};
   std::map<Node,std::vector<Node>> Next;
   for(auto &E:Edges){
@@ -903,12 +947,15 @@ int main(){
    C(A!=ExecClass&&A!=PmicClass&&A!=SpinClass);        // leaves
    for(ULONG X:Owners)for(ULONG Y:Owners)C(X==Y||!(A==X&&B==Y)); // the owners never nest
    C(!(A==FmTag&&B==PmicClass));                        // FM never takes the PMIC lease
+   C(B!=DeviceClass);                                   // nothing held while a filter is withdrawn
+   if(A==DeviceClass)UnderDevice.insert(B);
    RuntimeExec|=A==RuntimeTag&&B==ExecClass;RuntimeNested|=A==RuntimeTag&&B==RuntimeTag;
    CaptureExec|=A==CaptureTag&&B==ExecClass;CapturePmic|=A==CaptureTag&&B==PmicClass;
    FmExec|=A==FmTag&&B==ExecClass;FmSpin|=A==FmTag&&B==SpinClass;
    Next[E.first].push_back(E.second);
   }
   C(RuntimeExec&&RuntimeNested&&CaptureExec&&CapturePmic&&FmExec&&FmSpin&&FmShadowUnderRuntime);
+  for(ULONG X:Owners)C(UnderDevice.count(X));           // each owner's lock is waited for under it
   // No cycle (DFS colouring).
   std::map<Node,int> Mark;
   std::function<void(const Node &)> Visit=[&](const Node &N){
@@ -917,7 +964,7 @@ int main(){
    Mark[N]=2;
   };
   for(auto &E:Next)if(!Mark[E.first])Visit(E.first);
-  printf("Duplex lock graph: %zu edges, no cycle; runtime, microphone and FM locks never nested, spin locks are leaves\n",Edges.size());
+  printf("Duplex lock graph: %zu edges, no cycle; runtime, microphone and FM locks never nested nor held during a withdrawal, spin locks are leaves\n",Edges.size());
  }
  for(auto E:HostEvents)delete E;for(auto L:HostLocks)delete L;for(auto M:HostMutexes)delete M;
  MutexObserver=nullptr;SpinObserver=nullptr;

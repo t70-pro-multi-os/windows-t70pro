@@ -36,6 +36,12 @@ NTSTATUS MtkCaptureStream::Create(MtkCaptureHost *H,MtkCaptureStream **Out){
 void MtkCaptureStream::Destroy(){
  auto H=Host;this->~MtkCaptureStream();ExFreePoolWithTag(this,StreamTag);H->Release();
 }
+void MtkCaptureStream::TakeRing(MTK_WAVECYCLIC_BUFFER *Kept){
+ if(!Kept->Channel)return;
+ Buffer=*Kept;*Kept={};
+ Buffer.Channel->SetBufferSize(Buffer.Bytes); // PortCls may have shrunk it
+ Silence(Buffer.Cpu,Buffer.Bytes);            // the previous recording
+}
 bool MtkCaptureStream::Plan(ULONG Ring,ULONG IntervalMs,ULONG *Period){
  if(!Period||!Ring||!IntervalMs||IntervalMs>1000)return false;
  const uint64_t Wanted=uint64_t(Rate)*IntervalMs/1000*FrameBytes;
@@ -72,8 +78,8 @@ NTSTATUS MtkCaptureStream::QueryInterface(REFIID I,void **Out){
 ULONG MtkCaptureStream::AddRef(){return (ULONG)InterlockedIncrement(&Refs);}
 ULONG MtkCaptureStream::Release(){
  LONG N=InterlockedDecrement(&Refs);
- // Pin closed: the host stops the hardware if needed, releases the buffer
- // and service group, reopens admission and frees this object.
+ // Pin closed: the host stops the hardware if needed, releases the service
+ // group, takes the ring back, reopens admission and frees this object.
  if(!N)Host->Finished(this);
  return (ULONG)N;
 }
@@ -221,13 +227,14 @@ NTSTATUS MtkCaptureMiniport::NewStream(PMINIPORTWAVECYCLICSTREAM *Out,PUNKNOWN O
  if(R!=STATUS_SUCCESS){Leave();return R;}
  Host->Lock();
  R=Host->Admit(S);
- if(R==STATUS_SUCCESS)R=MtkWaveCyclicBufferAcquire(&S->Buffer,Port,MtkCaptureStream::AllocationBytes,MtkCaptureStream::FrameBytes);
+ if(R==STATUS_SUCCESS&&!S->Buffer.Channel)
+  R=MtkWaveCyclicBufferAcquire(&S->Buffer,Port,MtkCaptureStream::AllocationBytes,MtkCaptureStream::FrameBytes);
  if(R==STATUS_SUCCESS)R=MtkWaveCyclicServiceAcquire(&S->Service,Port);
  if(R==STATUS_SUCCESS&&!MtkCaptureStream::Plan(S->Buffer.Bytes,S->Interval,&S->Period))R=STATUS_DEVICE_DATA_ERROR;
  Host->Unlock();
  if(R!=STATUS_SUCCESS){
-  // Never published: the release path frees whatever was acquired and,
-  // if it was admitted, reopens admission.
+  // Never published: the release path gives back whatever was acquired
+  // and, if it was admitted, reopens admission.
   S->Release();Leave();return NT_SUCCESS(R)?STATUS_DEVICE_NOT_READY:R;
  }
  S->Buffer.Channel->AddRef();S->Service.Group->AddRef();

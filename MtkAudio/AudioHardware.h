@@ -23,7 +23,7 @@ typedef enum {
   MtkAudioStageResumePlatform=12,MtkAudioStageResumeAfePower=13,
   /* An earlier start or first playback never returned: value = the attempt
    * marker it left (0x100 | stage), location MTK_AUDIO_ATTEMPT_LOCATION.
-   * Status 0: this start went ahead; STATUS_DEVICE_NOT_READY: deferred. */
+   * This start went ahead (status 0). */
   MtkAudioStageInterrupted=14
 } MTK_AUDIO_STAGE;
 /* Locations of start refusals outside the hardware stages. Resources (1),
@@ -109,11 +109,9 @@ void MtkAudioAmplifiersDescribe(const MTK_AUDIO_AMPLIFIERS *,MTK_RENDER_DIAG_AMP
 NTSTATUS MtkAudioAmplifiersObserve(MTK_AUDIO_AMPLIFIERS *,unsigned Channel,MTK_RENDER_DIAG_AMP *Out);
 /* Attempt marker MtkStartAttempt = 0x100 | stage (AudioAttempt.h): written
  * and flushed before each start stage and before the first playback of a
- * boot, deleted when that attempt returns. Begin applies the bounded retry
- * policy to a marker left behind: STATUS_SUCCESS starts (Attempt->Previous
- * names a marker found), STATUS_DEVICE_NOT_READY defers this one start.
- * Without a device key the marker is skipped. PASSIVE. */
-NTSTATUS MtkAudioAttemptBegin(PDEVICE_OBJECT Pdo,MTK_AUDIO_ATTEMPT *Attempt);
+ * boot, deleted when that attempt returns. Begin reports a marker left
+ * behind (Attempt->Previous). Without a device key it is skipped. PASSIVE. */
+void MtkAudioAttemptBegin(PDEVICE_OBJECT Pdo,MTK_AUDIO_ATTEMPT *Attempt);
 void MtkAudioAttemptStage(PDEVICE_OBJECT Pdo,ULONG Stage);
 void MtkAudioAttemptEnd(PDEVICE_OBJECT Pdo);
 #ifdef __cplusplus

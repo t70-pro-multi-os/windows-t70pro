@@ -29,9 +29,11 @@
  *   failures with the last status; SetState per target state (STOP, ACQUIRE,
  *   PAUSE, RUN) and failures; RUNs reached; DL1 ISR calls, DL1 (IRQ0) events,
  *   unclaimed calls; notifications submitted to PortCls and suppressed while
- *   paused; service requests forwarded to PortCls's sink and suppressed;
- *   GetPosition calls, failures and the last position; CopyTo calls/bytes;
- *   Silence calls/bytes; the ISR's last error.
+ *   paused; two reserved; GetPosition calls, failures and the last position;
+ *   two reserved; Silence calls/bytes; the ISR's last error. The reserved
+ *   ones counted calls through this driver's former service sink (up to
+ *   0.3.3.16) and DMA channel (up to 0.3.3.17) proxies; PortCls uses its own
+ *   objects now and they stay zero.
  * Stream (0x080..0x0b3): last created format and DL1 plan, notification
  *   interval, KSSTATE, last transition (from | to << 8) and its status.
  * Last error (0x0b4..0x0c3): Where (0x1nn start/stream stage nn as in
@@ -53,7 +55,7 @@
  *   saturating). 0x410/0x414 were reserved (zero) before release existed.
  * Version 2 appends the FM receive path (FmCapture): its section (0x418),
  *   the FM AFE registers just after its RUN (0x458) and latest (0x4f0): while
- *   it runs, the runtime's last timer read (FM_CUR read again 2 ms later),
+ *   it runs, the runtime's last timer read (FM_CUR read again LaterUs later),
  *   once it stopped, the read just before the stop; not taken (zero) while
  *   it runs before its first timer write. Version 1 records end at 0x418. */
 #include <stdint.h>
@@ -88,8 +90,8 @@ typedef struct {
   uint32_t Status;    /* NTSTATUS: 0 every register read; else the first failure or refusal */
   uint32_t Ms;        /* ms since the last RUN (NO_TIME when not running) */
   uint32_t Valid;     /* bit i: Value[i] was read */
-  uint32_t LaterCur;  /* DL1_CUR read again LaterUs microseconds after Value[13] */
-  uint32_t LaterUs;   /* 0: not taken */
+  uint32_t LaterCur;  /* DL1_CUR (FM: VUL2_CUR) read again after a 2 ms wait */
+  uint32_t LaterUs;   /* microseconds that really passed (clock ticks); 0: not taken */
   uint32_t Reserved;
   uint32_t Value[MTK_RENDER_DIAG_AFE_REGISTERS];
 } MTK_RENDER_DIAG_AFE;
@@ -139,7 +141,9 @@ typedef struct {
   uint32_t StreamCreates,StreamCreateFailures,LastCreateStatus,SetState[4],SetStateFailures,Runs;
   uint32_t IsrCalls,IsrDl1,IsrUnclaimed,NotifySubmitted,NotifySuppressed;
   uint32_t ReservedService[2];  /* former sink proxy counters, retain record offsets */
-  uint32_t PositionCalls,PositionFailures,LastPosition,CopyCalls,CopyBytes,SilenceCalls,SilenceBytes,IrqLastError;
+  uint32_t PositionCalls,PositionFailures,LastPosition;
+  uint32_t ReservedCopy[2];     /* former DMA channel proxy counters, likewise */
+  uint32_t SilenceCalls,SilenceBytes,IrqLastError;
   uint32_t Rate,Channels,Bits,FormatSize,AllocatedBytes,RingBytes,PeriodBytes,PeriodFrames;
   uint32_t DmaBase,NotificationMs,State,LastTransition,LastTransitionStatus;
   uint32_t ErrorWhere,ErrorStatus,ErrorLocation,ErrorValue;

@@ -12,10 +12,10 @@ extern "C" {
  * (microphone -> bridge) physically connected to MtkWaveIn (VUL12 capture).
  *
  * Open runs after a successful speaker start and never fails it: a refused
- * MTKAIF pin check, an unsupported codec, a port failure or an exhausted
- * attempt budget keeps the microphone unpublished. If PRM is inaccessible
- * before the first module lock, Open publishes the filters and leaves the
- * complete lease check to RUN. MtkCaptureLocation distinguishes this case.
+ * MTKAIF pin check, an unsupported codec or a port failure keeps the
+ * microphone unpublished. If PRM is inaccessible before the first module
+ * lock, Open publishes the filters and leaves the complete lease check to
+ * RUN. MtkCaptureLocation distinguishes this case.
  *
  * Power follows the stock DAPM order and lives only while a stream runs:
  * PAUSE->RUN takes the PMIC audio lease, powers the uplink (codec supplies,
@@ -29,7 +29,8 @@ extern "C" {
  * borrows them through the platform callbacks and must be quiesced before
  * that board closes and closed after it. Every AFE access is one
  * transaction under the board's interrupt lock (Execute); positions are read
- * through the nonblocking observer (Observe). */
+ * through the nonblocking observer (Observe). The DMA ring is kept from the
+ * first stream until Close, when the AFE is off. */
 struct MTK_AUDIO_CAPTURE_PLATFORM {
  PDEVICE_OBJECT Device,Pdo;
  MTK_AFE_FORMAT_IO Afe;

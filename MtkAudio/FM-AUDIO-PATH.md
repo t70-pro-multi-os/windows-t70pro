@@ -300,11 +300,11 @@ output endpoints. The app uses plain capture plus the MtkFm IOCTLs.
   Parameters (`FmRecord.c`). Stages: 0x30 ready, 0x31 ports, 0x32 clock,
   0x33 memif window, 0x34 CONNSYS I2S/ASRC configuration, 0x35
   interconnect, 0x36 IRQ14, 0x37 trigger, 0x38 stop, 0x39 first run of this
-  boot (marker only), 0x3a skipped because of a leftover marker.
-* `MtkFmCaptureAttempt` = 0x100 | stage, written and flushed before each
-  stage of the open and of the first run, deleted afterwards. A leftover
-  value keeps the FM endpoint unpublished; the speaker and microphone start
-  as usual.
+  boot (marker only), 0x3a a leftover marker was found (the open goes ahead).
+* `MtkFmCaptureAttempt` = 0x100 | stage, written and flushed before the open
+  and the first run, deleted afterwards. A leftover value is recorded and
+  kept in the upper half of the ready value; `MtkFmCaptureRetry` and
+  `MtkFmCaptureBuild` beside it work as for the speaker (`AudioAttempt.h`).
 * The speaker's `MtkRenderDiag` record, version 2 (0x588 bytes: version 1
   followed by the FM part), carries the FM section: flags (opened,
   published, running, converter clock gate cleared by FM, pinned,
@@ -315,9 +315,10 @@ output endpoints. The app uses plain capture plus the MtkFm IOCTLs.
   0x3a4, 0x3b4, 0x3d4, 0x60c, 0x980, 0x984, 0xc78, 0xc7c, 0xc80-0xca8,
   0x1b00): just after its RUN, and the latest one, which is the runtime
   worker's timer read while it runs (2 s after its RUN, then on the speaker's
-  schedule, with VUL2_CUR read again 2 ms later) and the FM owner's read just
-  before the memif stops once it stopped. Reason 8 is written after an FM
-  RUN, stop or failed start, reason 9 on the FM timer.
+  schedule, with VUL2_CUR read again after a 2 ms wait and the time that
+  really passed) and the FM owner's read just before the memif stops once it
+  stopped. Reason 8 is written after an FM RUN, stop or failed start,
+  reason 9 on the FM timer.
 * `Platforms/Teclast/t70proPkg/Tools/decode-audio-diag.py` decodes both
   record versions and prints the FM section with plain readings of its
   registers; `RenderDiagTest.c` and `RenderDiagDecodeTest.py` test the
@@ -333,12 +334,14 @@ UndefinedBehaviorSanitizer):
 * `FmPathTest.c`: start and stop sequences against a register model (order,
   values, masks; bit 15 of 0x20c never written; clock bit restored only when
   start cleared it; rollback from every failing step; readback mismatch).
-* `FmRecordTest.c`: the stage DWORDs and the attempt marker.
+* `FmRecordTest.c`: the stage DWORDs. `AudioAttemptTest.c`: the marker.
 * `FmCaptureTest.cpp`: publication, descriptors (FM_RX category, name GUID,
   jack), format admission, run, IRQ14 through the real handler, unrouted
   IRQ14, position, pause/resume, stop, D3 while running, start failure per
   stage, refused notification, refused stop pinning the stream, quiesce,
-  seal and close, leftover marker; its diagnostic description at every step.
+  seal and close, a leftover marker recorded only, one ring for every pin,
+  the service DPC flushed before its group goes, a KS request racing the
+  withdrawal; its diagnostic description at every step.
 * `AfeDl1InterruptTest`, `AfeIrqSourceTest`, `StartRequestTest`,
   `DisableRequestTest`: IRQ14 ownership, masking, and DL1 start/stop beside
   VUL2_ON.
@@ -364,6 +367,10 @@ microphone owner's mutex does:
 * The runtime, microphone and FM locks are never nested in each other in
   either direction. The runtime calls the FM owner (open, suspend, quiesce,
   close, seal) only outside its own locks.
+* PortCls calls NewStream, PowerChangeState and the SetState of a KS request
+  with its device mutex held (a closing pin's SetState to STOP runs without
+  it), and `PcUnregisterSubdevice` takes that mutex: the FM owner withdraws
+  its filters only after it has dropped its own mutex.
 * Under the FM mutex only the IRQ executor is taken (every register
   transaction, a leaf the ISR shares) and spin locks: the FM owner's
   diagnostic spin lock and, through the record-request callback, the
@@ -376,8 +383,9 @@ microphone owner's mutex does:
 * Adapter D3 refuses streams before it stops the FM path, so an FM RUN
   racing the callback is either stopped by it or refused.
 
-`AudioDuplexTest` records every KMUTEX, spin lock, IRQ executor and PMIC
-acquisition and checks these rules and the absence of a cycle.
+`AudioDuplexTest` records every KMUTEX, spin lock, IRQ executor, PMIC and
+PortCls device mutex acquisition and checks these rules and the absence of a
+cycle.
 
 ## 4. Changes outside new files
 

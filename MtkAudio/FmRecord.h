@@ -4,6 +4,7 @@
 /* Records of the FM capture endpoint, beside the microphone's MtkCapture*
  * values under Device Parameters. All functions require PASSIVE_LEVEL and
  * serialization by the FM capture owner. Include after the kernel headers. */
+#include "AudioAttempt.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -11,7 +12,7 @@ extern "C" {
  * MtkFmCaptureAttempt marker. Location of a register step is the AFE
  * offset; Value is the value read or written there. */
 typedef enum {
-  MtkFmCaptureStageReady=0x30,      /* endpoint published; value 0 */
+  MtkFmCaptureStageReady=0x30,      /* endpoint published; value MTK_AUDIO_ATTEMPT_FOUND */
   MtkFmCaptureStagePorts=0x31,      /* PortCls ports, subdevices, connection: location = step */
   MtkFmCaptureStageClock=0x32,      /* ASRC clock gate (AUDIO_TOP_CON1 bit 12) */
   MtkFmCaptureStageMemif=0x33,      /* VUL2 ring and format; location = ring, value = base on a bad ring */
@@ -21,16 +22,15 @@ typedef enum {
   MtkFmCaptureStageTrigger=0x37,    /* CONNSYS I2S and ASRC enable */
   MtkFmCaptureStageStop=0x38,       /* stop or rollback */
   MtkFmCaptureStageRun=0x39,        /* marker only: first FM capture of this boot */
-  MtkFmCaptureStageInterrupted=0x3a /* skipped: value = marker left behind */
+  MtkFmCaptureStageInterrupted=0x3a /* marker left behind, recorded only: value = marker,
+                                       location MTK_AUDIO_ATTEMPT_LOCATION */
 } MTK_FM_CAPTURE_STAGE;
 /* REG_DWORD MtkFmCaptureStage/Status/Location/Value, plus DbgPrintEx. */
 void MtkFmCaptureRecord(PDEVICE_OBJECT Pdo,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
 /* REG_DWORD MtkFmCaptureAttempt = 0x100 | stage, flushed, while an FM open
- * or the first FM capture of a boot runs; deleted when it returns. A value
- * left by a bugcheck or hang makes Begin refuse (STATUS_DEVICE_NOT_READY,
- * *Previous = value): the FM endpoint stays unpublished, the speaker and
- * the microphone start as usual. */
-NTSTATUS MtkFmCaptureAttemptBegin(PDEVICE_OBJECT Pdo,ULONG *Previous);
+ * or the first FM capture of a boot runs; deleted when it returns. Begin
+ * reports a value left by a bugcheck or hang (AudioAttempt.h). */
+void MtkFmCaptureAttemptBegin(PDEVICE_OBJECT Pdo,MTK_AUDIO_ATTEMPT *Attempt);
 void MtkFmCaptureAttemptStage(PDEVICE_OBJECT Pdo,ULONG Stage);
 void MtkFmCaptureAttemptEnd(PDEVICE_OBJECT Pdo);
 #ifdef __cplusplus

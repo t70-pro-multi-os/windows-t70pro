@@ -21,17 +21,18 @@ typedef enum {
   MtkCaptureStageMemif=0x25,      /* VUL12 buffer, memif or IRQ13: offset, value */
   MtkCaptureStageStop=0x26,       /* stop or power-down: as Uplink/Memif */
   MtkCaptureStageRun=0x27,        /* marker only: first capture of this boot */
-  MtkCaptureStageInterrupted=0x28 /* marker left behind: value = marker,
-                                     location MTK_AUDIO_ATTEMPT_LOCATION;
-                                     status 0 opened, else deferred */
+  MtkCaptureStageInterrupted=0x28 /* marker left behind, recorded only: value
+                                     = marker, location MTK_AUDIO_ATTEMPT_LOCATION */
 } MTK_CAPTURE_STAGE;
 /* MtkCaptureLocation. Ready with location zero passed the startup probe.
- * A deferred endpoint must acquire the codec normally on every RUN. */
+ * A deferred endpoint must acquire the codec normally on every RUN.
+ * RunClose: the lease an earlier capture could not release is still held. */
 enum {
   MtkCaptureCodecProbeOpen=1,
   MtkCaptureCodecProbeClose=2,
   MtkCaptureCodecRunOpen=3,
-  MtkCaptureReadyPrmDeferred=4
+  MtkCaptureReadyPrmDeferred=4,
+  MtkCaptureCodecRunClose=5
 };
 #ifndef STATUS_PRM_INTERFACE_INACCESSIBLE
 #define STATUS_PRM_INTERFACE_INACCESSIBLE ((NTSTATUS)0xC0EE020DL)
@@ -46,10 +47,8 @@ NTSTATUS MtkPlaybackPinsVerify(MTK_CAPTURE_PINS_RESULT *Result);
 void MtkCaptureRecord(PDEVICE_OBJECT Pdo,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
 /* REG_DWORD MtkCaptureAttempt = 0x100 | stage, flushed, while a capture
  * open or the first capture of a boot runs; deleted when it returns. Begin
- * applies the bounded retry policy of AudioAttempt.h to a value left by a
- * bugcheck or hang; a deferred open (STATUS_DEVICE_NOT_READY) leaves only
- * the microphone off for that start, the speaker starts as usual. */
-NTSTATUS MtkCaptureAttemptBegin(PDEVICE_OBJECT Pdo,MTK_AUDIO_ATTEMPT *Attempt);
+ * reports a value left by a bugcheck or hang (AudioAttempt.h). */
+void MtkCaptureAttemptBegin(PDEVICE_OBJECT Pdo,MTK_AUDIO_ATTEMPT *Attempt);
 void MtkCaptureAttemptStage(PDEVICE_OBJECT Pdo,ULONG Stage);
 void MtkCaptureAttemptEnd(PDEVICE_OBJECT Pdo);
 /* Waits at least the given time without spinning. */

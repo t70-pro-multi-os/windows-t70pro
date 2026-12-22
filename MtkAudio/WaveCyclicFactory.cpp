@@ -137,18 +137,16 @@ static NTSTATUS CreateStream(MTK_WAVECYCLIC_FACTORY *F,IPortWaveCyclic *P,PKSDAT
   ULONG Size=0;if(!F->Stream->SetNotificationFreq(10,&Size)||!Size){S=STATUS_DEVICE_NOT_READY;goto Failed;}
  }
  if(F->Contract.Publish){
-  PMINIPORTWAVECYCLICSTREAM PublicS=nullptr;PDMACHANNEL PublicD=nullptr;
-  S=Exact(F->Contract.Publish(F->Contract.Context,F->Stream,F->Buffer.Channel,&PublicS,&PublicD));
-  if(S==STATUS_SUCCESS&&(!PublicS||!PublicD))S=STATUS_DEVICE_NOT_READY;
-  if(S!=STATUS_SUCCESS){if(PublicS)PublicS->Release();if(PublicD)PublicD->Release();goto Failed;}
-  *Out=PublicS;*D=PublicD;
- }else{
-  F->Stream->AddRef();F->Buffer.Channel->AddRef();
-  *Out=F->Stream;*D=F->Buffer.Channel;
- }
- // NewStream and the IRQ's Notify use the same PortCls service group.
- B->Irq.Owner.Service.Group->AddRef();
- *G=B->Irq.Owner.Service.Group;
+  PMINIPORTWAVECYCLICSTREAM Public=nullptr;
+  S=Exact(F->Contract.Publish(F->Contract.Context,F->Stream,&Public));
+  if(S==STATUS_SUCCESS&&!Public)S=STATUS_DEVICE_NOT_READY;
+  if(S!=STATUS_SUCCESS){if(Public)Public->Release();goto Failed;}
+  *Out=Public;
+ }else{F->Stream->AddRef();*Out=F->Stream;}
+ // PortCls gets its own DMA channel and service group objects back; the
+ // IRQ's Notify uses the same group.
+ F->Buffer.Channel->AddRef();*D=F->Buffer.Channel;
+ B->Irq.Owner.Service.Group->AddRef();*G=B->Irq.Owner.Service.Group;
  F->Published=true;return STATUS_SUCCESS;
 Failed:
  // A failed, unpublished NewStream is not device removal. Keep the initialized

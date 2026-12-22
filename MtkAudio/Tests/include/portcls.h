@@ -270,6 +270,8 @@ void KeAcquireSpinLock(KSPIN_LOCK *,KIRQL *);
 void KeReleaseSpinLock(KSPIN_LOCK *,KIRQL);
 typedef union {int64_t QuadPart;} LARGE_INTEGER;
 ULONGLONG KeQueryInterruptTime();
+typedef uint64_t ULONG64,*PULONG64;
+ULONG64 KeQueryInterruptTimePrecise(PULONG64);
 #endif
 
 #if defined(__cplusplus) && !defined(MTK_TEST_ADAPTER_POWER_OS)

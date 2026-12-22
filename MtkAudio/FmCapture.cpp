@@ -21,9 +21,10 @@ NTSTATUS Confirmed(void *){return STATUS_SUCCESS;}
 // Stock mt6789_fe_trigger waits 300 us between the memif enable and IRQ start.
 constexpr uint32_t MemifSettleUs=300;
 }
-// Lock order: Mutex (Lock/Unlock) -> AFE interrupt executor (Execute and
-// Observe, a leaf). The microphone's mutex and the speaker runtime's
-// StreamLock and diagnostic locks are never held with this one. ShadowLock
+// Lock order: PortCls device mutex (KS requests) -> Mutex (Lock/Unlock) ->
+// AFE interrupt executor (Execute and Observe, a leaf). The microphone's
+// mutex and the speaker runtime's StreamLock and diagnostic locks are never
+// held with Mutex, and Withdraw never runs under it. ShadowLock
 // (diagnostics, a spin lock) is a leaf below all of them: memory copies only.
 // Changed runs under the mutex and takes only spin locks and events.
 class MtkFmCapture final:public MtkCaptureHost {
@@ -51,7 +52,7 @@ public:
   Reap();
   if(Sealed||InterlockedCompareExchange(&Gone,0,0))return STATUS_DEVICE_NOT_READY;
   if(Active)return STATUS_DEVICE_BUSY;
-  Active=S;return STATUS_SUCCESS;
+  Active=S;S->TakeRing(&Ring);return STATUS_SUCCESS;
  }
  NTSTATUS Start(MtkCaptureStream *S) override;
  NTSTATUS Stop(MtkCaptureStream *S) override{
@@ -111,7 +112,7 @@ private:
  }
  static ULONG Ms(ULONGLONG T){return (ULONG)(T/10000);}
  // MtkFmCaptureAttempt also covers the first FM capture of each boot, until
- // it stops cleanly, so a hang there disables only the FM endpoint next time.
+ // it stops cleanly, so the next start can name a hang there.
  void MarkBegin(){if(!Proven&&!Marked){MtkFmCaptureAttemptStage(P.Pdo,MtkFmCaptureStageRun);Marked=true;}}
  void MarkEnd(bool Clean){if(Marked){Marked=false;Proven=Clean;MtkFmCaptureAttemptEnd(P.Pdo);}}
  void Reap(){if(Active&&InterlockedCompareExchange(&Active->Released,0,0))Finish(Active);}
@@ -160,6 +161,7 @@ private:
  PUNREGISTERPHYSICALCONNECTION Unlink=nullptr;
  bool WaveRegistered=false,TopoRegistered=false,Connected=false;
  MtkCaptureStream *Active=nullptr;
+ MTK_WAVECYCLIC_BUFFER Ring={}; // between streams, as the microphone's
  bool ClockCleared=false;   // this owner cleared the ASRC clock gate
  bool Sealed=false;         // no new stream or RUN
  bool Disconnected=false;   // speaker board closed: no ISR, AFE off
@@ -304,20 +306,23 @@ NTSTATUS MtkFmCapture::Position(MtkCaptureStream *S,ULONG *Out){
  return Exact(R);
 }
 
-// Locked. PortCls is done with the stream: stop it if it still runs, then
-// release its buffer and service group and reopen admission, unless DMA or
-// the ISR may still reference them (kept until the speaker board is gone).
+// Locked. PortCls is done with the stream: stop it if it still runs, release
+// its service group, keep its ring for the next stream and reopen admission,
+// unless DMA or the ISR may still reference them (kept until the speaker
+// board is gone).
 void MtkFmCapture::Finish(MtkCaptureStream *S){
  if(S->Hardware)(void)Stop(S);
  if(S->Pinned&&!Disconnected)return;
  if(Disconnected&&P.Interrupt&&P.Interrupt->FmService==&S->Service)P.Interrupt->FmService=nullptr;
  S->Pinned=false;
  if(MtkWaveCyclicServiceClose(&S->Service,Confirmed,nullptr)!=STATUS_SUCCESS)return;
+ if(S->Buffer.Channel&&!Disconnected){Ring=S->Buffer;S->Buffer={};}
  if(MtkWaveCyclicBufferRelease(&S->Buffer)!=STATUS_SUCCESS)return;
  if(Active==S)Active=nullptr;
  S->Destroy();Note(false);
 }
 
+// Lifecycle thread only, never under Mutex (as the microphone's Withdraw).
 NTSTATUS MtkFmCapture::Withdraw(){
  NTSTATUS R=STATUS_SUCCESS;
  if(Connected){R=Exact(Unlink->UnregisterPhysicalConnection(P.Device,TopoPort,1,WavePort,1));if(R)return R;Connected=false;}
@@ -333,8 +338,10 @@ void MtkFmCapture::Suspend(){
 NTSTATUS MtkFmCapture::Quiesce(){
  AddRef();Lock();Sealed=true;Reap();
  if(Active&&Active->Hardware)(void)Stop(Active);
- NTSTATUS R=Withdraw();Note(false);
- Unlock();Release();return R;
+ Unlock();
+ NTSTATUS R=Withdraw();
+ Lock();Note(false);Unlock();
+ Release();return R;
 }
 void MtkFmCapture::Seal(){
  AddRef();Lock();
@@ -344,18 +351,19 @@ void MtkFmCapture::Seal(){
 }
 NTSTATUS MtkFmCapture::Close(){
  AddRef();Lock();
- Sealed=true;Disconnected=true;
- if(Active&&InterlockedCompareExchange(&Active->Released,0,0))Finish(Active);
- NTSTATUS R=Withdraw();Note(false);
+ Sealed=true;Disconnected=true;Reap();
+ NTSTATUS R=MtkWaveCyclicBufferRelease(&Ring);
+ Unlock();
+ if(R==STATUS_SUCCESS)R=Withdraw();
+ Lock();Note(false);Unlock();
  if(R==STATUS_SUCCESS&&Wave)R=Wave->Close();
  if(R==STATUS_SUCCESS&&Topo)R=Topo->Close();
  if(R==STATUS_SUCCESS){
   IUnknown *Held[]={Unlink,WaveUnregister,TopoUnregister,WavePort,TopoPort,Wave,Topo};
   Unlink=nullptr;WaveUnregister=TopoUnregister=nullptr;WavePort=TopoPort=nullptr;Wave=nullptr;Topo=nullptr;
   for(auto U:Held)if(U)U->Release();
+  Release(); // the caller's reference
  }
- Unlock();
- if(R==STATUS_SUCCESS)Release(); // the caller's reference
  Release();return R;
 }
 
@@ -401,13 +409,13 @@ NTSTATUS MtkFmCaptureOpen(MtkFmCapture **Out,PIRP Irp,PUNKNOWN Parent,PRESOURCEL
  if(!Out||!Irp||!Parent||!Resources||!P.Device||!P.Pdo||!P.Afe.Read32||!P.Afe.Write32||!P.Irq||
     !P.Execute||!P.Observe||!P.Interrupt||!P.Access||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  *Out=nullptr;
- // An FM open or first FM capture that never returned keeps the FM endpoint
- // off (speaker and microphone unaffected) until MtkFmCaptureAttempt is deleted.
- ULONG Previous=0;NTSTATUS R=MtkFmCaptureAttemptBegin(P.Pdo,&Previous);
- if(R!=STATUS_SUCCESS){MtkFmCaptureRecord(P.Pdo,MtkFmCaptureStageInterrupted,R,0,Previous);return R;}
+ // An FM open or first FM capture that never returned is recorded only.
+ MTK_AUDIO_ATTEMPT Attempt={};MtkFmCaptureAttemptBegin(P.Pdo,&Attempt);
+ if(Attempt.Previous)
+  MtkFmCaptureRecord(P.Pdo,MtkFmCaptureStageInterrupted,STATUS_SUCCESS,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
  MtkFmCaptureAttemptStage(P.Pdo,MtkFmCaptureStagePorts);
- R=MtkFmCapture::Open(Out,Irp,Parent,Resources,P,Changed);
- if(R==STATUS_SUCCESS)MtkFmCaptureRecord(P.Pdo,MtkFmCaptureStageReady,STATUS_SUCCESS,0,0);
+ NTSTATUS R=MtkFmCapture::Open(Out,Irp,Parent,Resources,P,Changed);
+ if(R==STATUS_SUCCESS)MtkFmCaptureRecord(P.Pdo,MtkFmCaptureStageReady,STATUS_SUCCESS,0,MTK_AUDIO_ATTEMPT_FOUND(Attempt));
  MtkFmCaptureAttemptEnd(P.Pdo);
  return R;
 }

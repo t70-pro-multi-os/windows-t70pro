@@ -52,13 +52,20 @@ file uses no WDF API, so that compile is not a new WDF lifecycle validation.
 
 The earlier demand for an independently polled DMA-idle flag is not present in
 stock normal STOP. The tablet trigger returns after memif disable, IRQ disable and
-clear; common `mtk_afe_fe_hw_free` contains the ordinary
-`snd_pcm_lib_free_pages` path (stock .text0x1afc). For the same exclusively owned,
-accessible normal hardware path, the factory now executes this STOP sequence
-before asking its external provider to drain CPU/queued users and releasing the
-buffer. This is adoption of the stock driver's normal-stop contract, not a new
-silicon-level bus-drain guarantee. Register failure or interrupted ownership
-still retains the allocation; no guessed timeout/idle register is introduced.
+clear. That is no proof that the DMA has drained, and stock does not need one:
+`mtk_afe_pcm_new` (common/mtk-afe-platform-driver.c:243) preallocates
+`buffer_bytes_max` for the life of the PCM, and `snd_pcm_lib_free_pages`,
+called by `mtk_afe_fe_hw_free` (stock .text0x1afc), leaves a preallocated
+buffer in place (sound/core/pcm_memory.c:491). AFE_BUSY and AFE_DAC_MON are
+only dumped, or polled at runtime suspend (mt6789-afe-pcm.c:2920, :3633,
+:3669).
+
+VUL12 and VUL2 write memory, so the capture and FM owners keep one ring,
+reused by every stream, and free it only after the board has turned the AFE
+off. DL1 only reads: the playback factory still releases its buffer after the
+STOP sequence and the provider's rundown. Register failure or interrupted
+ownership retains the allocation; no guessed timeout/idle register is
+introduced.
 
 The tablet prepare path (`mtk_afe_fe_prepare` .text0x2148, call0x21b8) delegates to
 `mtk_memif_set_pbuf_size` (.text0x2228). DL1 descriptor +0xa4..0xb8 encodes

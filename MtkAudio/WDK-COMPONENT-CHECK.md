@@ -2,9 +2,12 @@
 
 As of MtkAudio 0.3.3.17, render `NewStream` returns the exact service group
 created by `PcNewServiceGroup` and used for IRQ notification. PortCls owns the
-membership and dispatch of that group. The service-group and sink proxies
-described in the earlier audit entries were removed. See
-[Service Sink and Service Group Objects](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/service-sink-and-service-group-objects).
+membership and dispatch of that group. As of 0.3.3.18 it also returns the DMA
+channel that PortCls made; only the stream is still wrapped. The service-group,
+sink and DMA channel proxies described in the earlier audit entries were
+removed. See
+[Service Sink and Service Group Objects](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/service-sink-and-service-group-objects)
+and [DMA Channel Objects](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/dma-channel-objects).
 
 2026-11-18, source baseline `098862d`, Linux ARM64 builder, clang-cl/lld 21.1.8,
 Microsoft NuGet WDK/SDK 10.0.28000.2526, headers 10.0.28000.0, KMDF 1.35.

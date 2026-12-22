@@ -111,7 +111,7 @@ NTSTATUS ZwReadFile(HANDLE H,HANDLE E,void *A,void *Ctx,IO_STATUS_BLOCK *I,void 
   memcpy(B,AcfFile,L);I->Information=ShortRead?L-1:L;return 0;
 }
 static unsigned KeysOpened,KeyFail,Sets;static ULONG SetValues[4];static int NamesOk=1;
-static unsigned MarkerPresent,MarkerBadType,Flushes;static ULONG Marker;
+static unsigned Flushes;
 static unsigned CleanupSets;static ULONG CleanupValues[2];
 static unsigned RenderSets;static uint8_t RenderValue[sizeof(MTK_RENDER_DIAG_RECORD)];static NTSTATUS RenderSetStatus;
 NTSTATUS ZwClose(HANDLE H){C(H);Closed++;return 0;}
@@ -122,7 +122,7 @@ int AwPairProfileView(const void *Acf,size_t Bytes,uint64_t Base,uint16_t A0,uin
   V->RegisterProfileCount=2;return 1;
 }
 NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT D,ULONG T,ULONG A,HANDLE *K){
-  C(D==&Pdo&&T==PLUGPLAY_REGKEY_DEVICE&&(A==KEY_SET_VALUE||A==KEY_QUERY_VALUE));if(KeyFail)return STATUS_UNSUCCESSFUL;
+  C(D==&Pdo&&T==PLUGPLAY_REGKEY_DEVICE&&A==KEY_SET_VALUE);if(KeyFail)return STATUS_UNSUCCESSFUL;
   KeysOpened++;Handles++;*K=(HANDLE)(uintptr_t)0xe1;return 0;
 }
 /* System clock (100 ns units since 1601) and the record's time value. */
@@ -140,20 +140,7 @@ NTSTATUS ZwSetValueKey(HANDLE K,UNICODE_STRING *N,ULONG Title,ULONG Type,void *D
     memcpy(&CleanupValues[NameIs(N,"MtkAudioStartCleanupStatus")],Data,4);CleanupSets++;return 0;
   }
   if(NameIs(N,"MtkStartTime")){C(Sets==4);memcpy(&TimeValue,Data,4);TimeSets++;return 0;}
-  if(NameIs(N,"MtkStartAttempt")){memcpy(&Marker,Data,4);MarkerPresent=1;return 0;}
   C(Sets<4);NamesOk&=NameIs(N,Names[Sets]);memcpy(&SetValues[Sets],Data,4);Sets++;return 0;
-}
-NTSTATUS ZwQueryValueKey(HANDLE K,UNICODE_STRING *N,KEY_VALUE_INFORMATION_CLASS Class,void *Out,ULONG Length,ULONG *Result){
-  C(K==(HANDLE)(uintptr_t)0xe1&&NameIs(N,"MtkStartAttempt")&&Class==KeyValuePartialInformation&&Out&&Result&&
-    Length>=sizeof(KEY_VALUE_PARTIAL_INFORMATION)+sizeof(ULONG)-1);
-  if(!MarkerPresent)return STATUS_OBJECT_NAME_NOT_FOUND;
-  KEY_VALUE_PARTIAL_INFORMATION *I=(KEY_VALUE_PARTIAL_INFORMATION *)Out;
-  I->TitleIndex=0;I->Type=MarkerBadType?1u:REG_DWORD;I->DataLength=4;memcpy(I->Data,&Marker,4);
-  *Result=(ULONG)(offsetof(KEY_VALUE_PARTIAL_INFORMATION,Data)+4);return 0;
-}
-NTSTATUS ZwDeleteValueKey(HANDLE K,UNICODE_STRING *N){
-  C(K==(HANDLE)(uintptr_t)0xe1&&NameIs(N,"MtkStartAttempt"));
-  if(!MarkerPresent)return STATUS_OBJECT_NAME_NOT_FOUND;MarkerPresent=0;return 0;
 }
 NTSTATUS ZwFlushKey(HANDLE K){C(K==(HANDLE)(uintptr_t)0xe1);Flushes++;return 0;}
 static void Put32(uint8_t *P,uint32_t V){P[0]=(uint8_t)V;P[1]=(uint8_t)(V>>8);P[2]=(uint8_t)(V>>16);P[3]=(uint8_t)(V>>24);}
@@ -439,8 +426,6 @@ int main(void){
     Irql=2;MtkAudioRecordRender(&Pdo,&D,sizeof D);Irql=0;
     MtkAudioRecordRender(NULL,&D,sizeof D);MtkAudioRecordRender(&Pdo,NULL,sizeof D);MtkAudioRecordRender(&Pdo,&D,0);
     C(RenderSets==1&&KeysOpened==2&&Flushes==1&&Handles==Closed); }
-  /* No record touches the attempt marker (AudioAttemptTest.c). */
-  C(!MarkerPresent&&!MarkerBadType&&!Marker);
   printf("Audio hardware services (platform map, amplifiers, optional ACF staging, diagnostics): %u checks\n",Checks);
   return 0;
 }

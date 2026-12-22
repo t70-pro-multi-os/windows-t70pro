@@ -17,7 +17,8 @@
 static thread_local unsigned char Irql; // per thread, as the real IRQL
 unsigned char KeGetCurrentIrql(){return Irql;}
 struct Channel:IDmaChannel{
- ULONG Refs=1,Free=0,Copies=0,Size=0;NTSTATUS Status=0;bool Bad=false;LONGLONG Dma=0x123400;ULONG Actual=512;unsigned char Ram[32768]={};
+ // References: the factory's buffer and the pin (its destructor drops the last).
+ std::atomic<ULONG> Refs{0};ULONG Free=0,Copies=0,Size=0;NTSTATUS Status=0;bool Bad=false;LONGLONG Dma=0x123400;ULONG Actual=512;unsigned char Ram[32768]={};
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  NTSTATUS AllocateBuffer(ULONG N,PHYSICAL_ADDRESS *P)override{assert(!P);Size=N;return Status;}
  void FreeBuffer()override{++Free;}void *SystemAddress()override{return Bad?nullptr:Ram;}
@@ -28,12 +29,16 @@ struct Channel:IDmaChannel{
 };
 struct Port:IPortWaveCyclic{
  // Refs: export proxies release their parent (this port) on PortCls threads.
- std::atomic<ULONG> Refs{1};ULONG Notifications=0;PSERVICEGROUP NotifiedGroup=nullptr;NTSTATUS Status=0;bool Null=false;Channel C;
+ // PortCls makes a new channel each time: an old pin may still hold its own.
+ std::atomic<ULONG> Refs{1};ULONG Notifications=0;PSERVICEGROUP NotifiedGroup=nullptr;NTSTATUS Status=0;bool Null=false;Channel C,Spare;
+ ULONG Freed()const{return C.Free+Spare.Free;}bool Channels()const{return C.Refs||Spare.Refs;}
  void Notify(PSERVICEGROUP G)override{assert(G);NotifiedGroup=G;++Notifications;}
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  NTSTATUS Init(void *,void *,PUNKNOWN,PUNKNOWN,PRESOURCELIST)override{return STATUS_NOT_SUPPORTED;}
  NTSTATUS NewMasterDmaChannel(IDmaChannel **Out,PUNKNOWN U,PRESOURCELIST R,ULONG N,BOOLEAN A,BOOLEAN B,DMA_WIDTH,DMA_SPEED)override{
- assert(!U&&!R&&N==196608&&A&&!B);if(Status==0){if(!Null){assert(C.Refs<=1);C.Refs=1;}*Out=Null?nullptr:&C;}return Status;
+ assert(!U&&!R&&N==196608&&A&&!B);if(Status)return Status;
+ if(Null){*Out=nullptr;return 0;}
+ Channel &New=C.Refs?Spare:C;assert(!New.Refs);New.Actual=C.Actual;New.Dma=C.Dma;New.Refs=1;*Out=&New;return 0;
  }
 };
 volatile void *RtlCopyDeviceMemory(volatile void *D,const volatile void *S,size_t N){memcpy((void *)D,(const void *)S,N);return D;}
@@ -67,12 +72,13 @@ struct Group:IServiceGroup {ULONG Refs=1;PSERVICESINK Member=nullptr;
  NTSTATUS AddMember(PSERVICESINK S)override{assert(!Member);Member=S;S->AddRef();return 0;}
  void RemoveMember(PSERVICESINK S)override{assert(Member==S);Member=nullptr;S->Release();}
 };
+// The IRQ owner makes and closes the service (AfeInterruptOwnerTest.cpp).
 NTSTATUS PcNewServiceGroup(PSERVICEGROUP *,PUNKNOWN){abort();}
+void KeFlushQueuedDpcs(){abort();}
 static NTSTATUS DrainStatus;static unsigned Drains;
 static MTK_AUDIO_EXPORT_OWNER *Exports;
-static NTSTATUS Publish(void *P,PMINIPORTWAVECYCLICSTREAM S,PDMACHANNEL D,
- PMINIPORTWAVECYCLICSTREAM *OS,PDMACHANNEL *OD){
- return MtkAudioExportWrap(Exports,(Port *)P,S,D,OS,OD);
+static NTSTATUS Publish(void *P,PMINIPORTWAVECYCLICSTREAM S,PMINIPORTWAVECYCLICSTREAM *Out){
+ return MtkAudioExportWrap(Exports,(Port *)P,S,Out);
 }
 static NTSTATUS Drain(void *){++Drains;return DrainStatus?DrainStatus:Exports?MtkAudioExportDrain(Exports):0;}
 // Diagnostics: the SetState observer (with Describe from inside it) and the
@@ -157,8 +163,8 @@ static void FactoryTests(){
     auto Different=Negotiated;((unsigned char *)&Different.WaveFormatExt)[4]^=1;
     assert(S->SetFormat(&Different.DataFormat)==STATUS_NOT_SUPPORTED);
    }
-   if(Exports)assert(S!=F.Stream&&D!=F.Buffer.Channel&&G==&Group&&Exports->Gate==2);
-   else assert(S==F.Stream&&D==F.Buffer.Channel&&G==&Group);
+   assert((S==F.Stream)==!Exports&&(!Exports||Exports->Gate==1));
+   assert(D==F.Buffer.Channel&&D==&P.C&&G==&Group); // PortCls's own objects
    ULONG Size=0;auto Interval=S->SetNotificationFreq(10,&Size);
    ULONG Expected=(ULONG)((((uint64_t)Rate*10+999)/1000*Frame+15)&~15ull);
    assert(Interval>=10&&Interval<=11&&Size==Expected&&F.Buffer.Bytes==Expected*2);
@@ -393,8 +399,9 @@ static void ServiceFactoryTests(){
  }
  puts("Factory service pause/resume: 12 actual service/stream failure and ordering cases");
 }
-// Closing the pin releases the stream and DMA channel. The factory then
-// stops DL1 and reclaims the buffer from whatever state the pin left it in.
+// Closing the pin releases the stream. The factory then stops DL1 and reclaims
+// the buffer from whatever state the pin left it in; the pin's destructor drops
+// its group and channel references at any time after that.
 static std::vector<std::pair<KSSTATE,NTSTATUS>> ReleaseCalls;static unsigned Removes;
 static NTSTATUS Recycle(void *C){assert(C==CheckedPort);return MtkAudioExportRecycle(CheckedExports);}
 static void ReleasedHook(void *C,KSSTATE At,NTSTATUS S){assert(C==CheckedPort&&Irql==PASSIVE_LEVEL);ReleaseCalls.push_back({At,S});}
@@ -436,7 +443,7 @@ static void ReclaimTests(){
   assert(!F.Stream&&!F.Published&&!F.Buffer.Channel&&!F.Rate&&!F.Channels&&!F.Closing);
   assert(F.Releases==(LONG)Releases&&F.LastReleaseStatus==0&&F.CleanupStatus==0);
   assert(Wrote(From,0x3a8)&&!(Registers[0x3a0/4]&1)); // stock STOP: IRQ off, status cleared
-  assert(P.C.Free==Frees&&!P.C.Refs&&P.Refs==PortRefs&&G.Refs==1&&!G.Member&&!E.Gate);
+  assert(P.Freed()==Frees&&!P.Channels()&&P.Refs==PortRefs&&G.Refs==1&&!G.Member&&!E.Gate);
   unsigned N=P.Notifications;assert(MtkWaveCyclicServiceNotifyConfirmed(CheckedService)&&P.Notifications==N);
  };
  unsigned Frees=0,Releases=0,Created=0;
@@ -451,24 +458,24 @@ static void ReclaimTests(){
   if(Kind==0){assert(X.S->SetState(KSSTATE_PAUSE)==0&&X.S->SetState(KSSTATE_ACQUIRE)==0&&X.S->SetState(KSSTATE_STOP)==0);At=KSSTATE_STOP;}
   if(Kind==2){assert(X.S->SetState(KSSTATE_PAUSE)==0);At=KSSTATE_PAUSE;}
   if(Kind==3){assert(X.S->SetState(KSSTATE_ACQUIRE)==0);At=KSSTATE_ACQUIRE;}
-  X.G->RemoveMember(&Sink);X.G->Release();X.G=nullptr;
-  // An outstanding DMA reference keeps the buffer live after stream release.
-  X.S->Release();X.S=nullptr;
+  X.G->RemoveMember(&Sink);
   const unsigned Before=Calls;const size_t Seen=ReleaseCalls.size();
   assert(MtkWaveCyclicFactoryReclaim(&F)==STATUS_DEVICE_BUSY&&F.Stream&&F.Published&&Calls==Before&&ReleaseCalls.size()==Seen);
-  X.Drop();Frees++;Releases++;const unsigned Stops=Removes;
+  X.S->Release();X.S=nullptr;Frees++;Releases++;const unsigned Stops=Removes;
   if(Cycle%3!=2){
-   assert(MtkWaveCyclicFactoryReclaim(&F)==0);
+   assert(MtkWaveCyclicFactoryReclaim(&F)==0&&P.Freed()==Frees&&P.Channels()&&G.Refs==2);X.Drop();
    assert(Removes==Stops+1&&ReleaseCalls.size()==Seen+2&&ReleaseCalls[Seen].first==At&&ReleaseCalls[Seen].second==STATUS_PENDING);
    assert(ReleaseCalls[Seen+1].first==At&&ReleaseCalls[Seen+1].second==0&&F.ReleaseState==(ULONG)At);
    Gone(Before,Frees,Releases);
    assert(MtkWaveCyclicFactoryReclaim(&F)==0&&Removes==Stops+1&&ReleaseCalls.size()==Seen+2); // nothing left
   }else{
    // Not yet reclaimed: the next NewStream does it before admission.
+   // The old pin's destructor has not run either.
    auto Y=Open(STATUS_SUCCESS);Created++;
-   assert(Removes==Stops+1&&ReleaseCalls.size()==Seen+2&&ReleaseCalls[Seen+1].second==0&&P.C.Free==Frees);
-   assert(F.Releases==(LONG)Releases&&Wrote(Before,0x3a8));
-   ToRun(Y);assert(Y.S->SetState(KSSTATE_PAUSE)==0);
+   assert(Removes==Stops+1&&ReleaseCalls.size()==Seen+2&&ReleaseCalls[Seen+1].second==0&&P.Freed()==Frees);
+   assert(F.Releases==(LONG)Releases&&Wrote(Before,0x3a8)&&Y.D!=X.D&&P.C.Refs&&P.Spare.Refs&&G.Refs==3);
+   ToRun(Y);X.Drop();assert(P.Freed()==Frees&&P.Channels()&&G.Refs==2&&F.Stream&&F.Buffer.Channel==Y.D);
+   assert(Y.S->SetState(KSSTATE_PAUSE)==0);
    Y.Drop();Frees++;Releases++;Calls=0;
    assert(MtkWaveCyclicFactoryReclaim(&F)==0&&ReleaseCalls.back().first==KSSTATE_PAUSE);Gone(0,Frees,Releases);
   }
@@ -484,7 +491,7 @@ static void ReclaimTests(){
   ULONG Position=0;assert(A.S->GetPosition(&Position)==0&&Position==192); // first pin unaffected
   A.Drop();Frees++;Releases++;
   auto Next=Open(STATUS_SUCCESS);assert(ReleaseCalls.back().first==KSSTATE_RUN&&ReleaseCalls.back().second==0);
-  assert(F.Releases==(LONG)Releases&&P.C.Free==Frees);
+  assert(F.Releases==(LONG)Releases&&P.Freed()==Frees);
   Next.Drop();Frees++;Releases++;Calls=0;assert(MtkWaveCyclicFactoryReclaim(&F)==0);Gone(0,Frees,Releases);
  }
  // The service group belongs to PortCls. Its reference can outlive the
@@ -540,13 +547,13 @@ static void ReclaimTests(){
    for(unsigned Wait=0;Wait<200000&&InterlockedCompareExchange(&F.Releases,0,0)!=(LONG)Releases;Wait++)std::this_thread::yield();
    assert(InterlockedCompareExchange(&F.Releases,0,0)==(LONG)Releases);
   }
-  Done=true;Worker.join();assert(Tries>0&&!F.Stream&&P.C.Free==Frees&&F.ReleaseFailures==2);
+  Done=true;Worker.join();assert(Tries>0&&!F.Stream&&P.Freed()==Frees&&F.ReleaseFailures==2);
  }
  assert(F.CreateFailures==2&&F.Releases==(LONG)Releases);
  // Board stop after releases: nothing left to stop or drain.
  assert(B.BeforeIrqClose(B.StreamOwner)==0);B.Irq.Owner.Interrupt=nullptr;
  assert(MtkWaveCyclicFactoryClose(&F)==0&&M->Close(Confirm,&P)==0&&M->Release()==0);
- assert(P.Refs==1&&G.Refs==1&&P.C.Free==Frees);
+ assert(P.Refs==1&&G.Refs==1&&P.Freed()==Frees);
  printf("Stream release: %u releases (pin closed in STOP/ACQUIRE/PAUSE/RUN, BUSY, callback, stop failure, concurrent)\n",Releases);
  Exports=nullptr;CheckedExports=nullptr;ObservedFactory=nullptr;ObservedContext=nullptr;
 }
@@ -566,7 +573,7 @@ static void ResizeTests(){
   Put16(64,1);Put16(66,2);Put32(68,48000);Put32(72,192000);Put16(76,4);Put16(78,16);
   PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP GroupOut=nullptr;
   assert(M->NewStream(&S,nullptr,(POOL_TYPE)0,0,FALSE,(PKSDATAFORMAT)W,&D,&GroupOut)==0);
-  assert(F.Buffer.Bytes==3840&&D!=F.Buffer.Channel);
+  assert(F.Buffer.Bytes==3840&&D==F.Buffer.Channel);
   if(Case>=10){assert(S->SetState(KSSTATE_ACQUIRE)==0&&S->SetState(KSSTATE_PAUSE)==0);if(Case>=11)assert(S->SetState(KSSTATE_RUN)==0);}
   const ULONG Sizes[]={1920,3072,192,48,0,16,3841,3856,1936,1920,1920,1920,1920,1920,1920};
   D->SetBufferSize(Sizes[Case]);assert(D->BufferSize()==Sizes[Case]);
@@ -619,7 +626,7 @@ static void ResizeTests(){
   assert(MtkWaveCyclicFactoryClose(&F)==0&&P.C.Free==1);
   assert(M->Close(Confirm,&P)==0&&M->Release()==0&&P.Refs==1&&G.Refs==1);
  }
- Exports=nullptr;puts("WaveCyclic channel resize: 15 actual proxy/factory geometry and failure cases");
+ Exports=nullptr;puts("WaveCyclic channel resize: 15 actual factory geometry and failure cases");
 }
 static void NormalizeTests(){
  const unsigned Rates[]={8000,11025,16000,22050,32000,44100,48000,88200,96000,176400,192000};

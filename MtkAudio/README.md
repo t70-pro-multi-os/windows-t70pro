@@ -1017,32 +1017,33 @@ callback completion. A busy in-flight Notify may make Pause return NOT_READY
 while the admission bit is already sealed. The caller's fault/cleanup path must
 retain storage until actual rundown; this software gate never authorizes free.
 
-## Temporary service-sink callback rundown
+## PortCls service group, DPC and device mutex
 
-Pausing Notify submissions alone does not drain callbacks already queued by
-PortCls. The export owner therefore supplies one shared admission/count gate to
-all of its registered sink proxies. Pausing that gate suppresses late callback
-forwarding and reports NOT_READY while any original `RequestService` call is
-still executing. It does not remove members, release their references, spin,
-wait for an arbitrary timeout, or permanently close the collection. A member
-added while paused uses the same gate and cannot bypass the pause.
+Checked in portcls.sys 10.0.26100.9444 (arm64, public symbols):
 
-This boundary covers calls into the tracked original sinks, not an assertion
-that the opaque PortCls DPC queue is empty or that work a sink independently
-queued has finished. A queued notification may arrive after Resume and request
-service of the then-current stream state. There is no historical period payload
-or synthetic catch-up notification. Storage remains owned, and the actual
-platform/position policy must approve resumption before either callback or
-Notify admission reopens. Permanent quiesce seals the shared gate against
-reopening; final removal still performs the separate member removal and COM
-rundown. This does not fix the unresolved clock/power or CUR preservation
-requirements.
-
-Validation: shared two-sink in-flight rundown, late callbacks, registration
-while paused, and permanent seal races pass the ASan/UBSan host suite. Actual
-Factory/export integration is exercised; all 93 production translation units
-compile against official WDK headers and link as ARM64 MtkAudio.sys. This is
-not a Windows load test or a hardware playback/PAUSE-position validation.
+- `NewStream` must return the group that `PcNewServiceGroup` made. The pin
+  casts it to PortCls's own `CServiceGroup` and takes the spin lock inside
+  (`IrpSubmitted`); the DPC and the member list are used by the group's own
+  methods. The DMA channel is PortCls's own object as well; this
+  driver wraps only the stream.
+- `IPortWaveCyclic::Notify` only queues the group's DPC. The DPC takes the
+  group's spin lock and calls each pin, which takes its two spin locks, calls
+  `GetPosition`, copies at most one ring and calls `Silence`. `GetPosition`
+  takes the interrupt lock for 2 (DL1) to 10 (VUL12, VUL2) register reads.
+  The longest AFE transaction under that lock makes about 42 register
+  accesses; none waits, stalls or uses I2C, the PMIC or ACPI. The ISR takes no
+  other lock, so the order group, pin, interrupt has no cycle.
+- `~CServiceGroup` calls only `KeRemoveQueueDpc`, which leaves a DPC that
+  another CPU has dequeued running on the freed group.
+  `MtkWaveCyclicServiceClose` therefore calls `KeFlushQueuedDpcs` after the
+  ISR is detached and before it releases the group.
+- PortCls holds its device mutex while it creates a pin, handles a KS request
+  (`SetState`), starts the device or changes its power state, and
+  `PcUnregisterSubdevice` takes it. The microphone and FM owners drop their
+  own mutex before they withdraw their filters.
+- A pin closes without the device mutex: it drives the stream to STOP, leaves
+  the group and releases the stream. Its destructor releases the group and the DMA channel, possibly
+  after the next `NewStream`.
 
 ## Stock trigger correction: pause-position preservation remains unproved
 
@@ -1120,15 +1121,14 @@ mapping is released.
 
 One stream at a time, any number per board start. The audio engine closes
 and reopens the render pin routinely (idle, format or device changes). When
-PortCls has released every exported object of a stream (the pin is closed),
-the runtime's worker thread, woken by that final release, stops and frees
-the stream: the stream's own close from whatever state it was left in (stock
-DL1 STOP under the IRQ executor, then the speaker path off, as at device
-stop), notification submission and service callbacks closed, the service-sink
-registrations removed, then the stream, its DMA channel and buffer released
+PortCls has released the exported stream (the pin is closed), the runtime's
+worker thread, woken by that final release, stops and frees the stream: the
+stream's own close from whatever state it was left in (stock DL1 STOP under
+the IRQ executor, then the speaker path off, as at device stop), notification
+submission closed, then the stream and its DMA buffer released
 (`MtkWaveCyclicFactoryReclaim`). NewStream does the same first if the worker
-has not yet. A second pin while the first still holds any object is refused,
-as before. Release and NewStream are serialized by one runtime lock that the
+has not yet. A second pin while the first still holds its stream is refused.
+Release and NewStream are serialized by one runtime lock that the
 teardown paths also take; the render diagnostics drop their ring pointer
 before the buffer is freed. A failed release keeps the stream (and refuses new
 ones) and is retried by the worker, every 10 ms for the first 50 attempts,
@@ -1212,10 +1212,11 @@ the ring and period sizes, and its last error (stage as in `MtkFmCaptureStage`,
 status, location, value). Two snapshots of 32 FM registers (AUDIO_TOP_CON0/1,
 AFE_DAC_CON0, VUL2, IRQ14, UL3 interconnect, CONNSYS I2S, ASRC, AFE_AGENT_ON)
 follow: just after its RUN (0x458) and latest (0x4f0), which is the runtime
-worker's timer read while it runs (VUL2_CUR read again 2 ms later) and its
-owner's read just before the memif stops once it stopped. The FM owner keeps
-the section under its own diagnostic spin lock; the runtime copies it under
-DiagLock without ever taking the FM owner's mutex.
+worker's timer read while it runs (VUL2_CUR read again after a 2 ms wait, with
+the time that really passed) and its owner's read just before the memif stops
+once it stopped. The FM owner keeps the section under its own diagnostic spin
+lock; the runtime copies it under DiagLock without ever taking the FM owner's
+mutex.
 
 Run, Timer, Stop, NewStream and Release writes come from the runtime's worker thread;
 SetState only takes memory and register snapshots. Reads are bounded fixed
@@ -1294,20 +1295,25 @@ jack description) connected to the `MtkWaveIn` capture filter.
   order (supplies, ADC, PGA, bias, MTKAIF TX, ADDA UL, UL1 mixer).
 - `CaptureMemif.c`, `AfeCapture.c`: VUL12 window, format, memif and IRQ13.
 - `CaptureCodec.c`: the MT6366 codec registers through the firmware PMIC
-  broker's audio lease (v6), held only while a stream runs. The lease client
-  is the shared `Windows/MtkSpm/PmicLease.c`, the same one MtkConn uses.
+  broker's audio lease (v6), held only while a stream runs. The shared client
+  `Windows/MtkSpm/PmicLeaseClient.c` reaches it through MtkSpm. A release that
+  fails keeps the lease and is repeated before the next RUN, at quiesce and at
+  close.
 - `CapturePins.c`: the MTKAIF pins must be in their stock state (firmware).
 - `CaptureMiniport.cpp`, `MicTopology.cpp`, `AudioCapture.cpp`: filters,
   stream admission and the hardware owner. Power is on only between
   PAUSE->RUN and RUN->PAUSE; pin close, adapter D3, removal and stop all
-  power down. A closed pin frees its buffer and reopens admission.
+  power down. A closed pin releases its service group and reopens admission.
+  Its ring stays for the next pin until the AFE is off: stock also keeps one
+  buffer per PCM (`mtk_afe_pcm_new`) and no register proves that a stopped
+  memif has drained (AFE-DISABLE-EVIDENCE.md).
 
 A refusal (pins, lease, ports) leaves the speaker path running and is
 recorded as `MtkCaptureStage`, `MtkCaptureStatus`, `MtkCaptureLocation` and
 `MtkCaptureValue` under Device Parameters. `MtkCaptureAttempt` marks a
 microphone start or first capture that never returned; the next start
-retries it within the bounded budget of `AudioAttempt.h`, the same as the
-speaker's `MtkStartAttempt`.
+records it and goes ahead, the same as the speaker's `MtkStartAttempt`
+(`AudioAttempt.h`).
 
 Run the capture core test from this directory:
 
@@ -1329,9 +1335,11 @@ two never hold each other's locks:
 - The runtime calls into the microphone only outside StreamLock and the
   diagnostic locks: open at the end of Start, seal on surprise removal before
   StreamLock, quiesce before and close after the StreamLock section of
-  Release. A stalled microphone start (PMIC lease) cannot delay NewStream,
-  SetState or the worker's reclaim, and a parked reclaim cannot delay a
-  microphone pin or the D3 callback.
+  Release. A stalled microphone start (PMIC lease) holds no lock that the
+  speaker's NewStream, SetState or the worker's reclaim takes, and a parked
+  reclaim none that a microphone pin or the D3 callback takes. PortCls itself
+  still runs NewStream and SetState of all filters one after another under
+  its device mutex.
 - Adapter D3 refuses streams (PlatformLost) before it stops the uplink, so a
   microphone RUN racing the callback is either stopped by it or refused.
 - The microphone owner holds a reference on the runtime: after Release the
@@ -1369,8 +1377,9 @@ capture filter. The receiver itself is powered and tuned by MtkFm.
 - `FmTopology.cpp`, `FmCapture.cpp`: the topology filter and the hardware
   owner, on the microphone's `CaptureMiniport`. No PMIC, codec or GPIO.
 - `FmRecord.c`: `MtkFmCaptureStage`, `MtkFmCaptureStatus`,
-  `MtkFmCaptureLocation`, `MtkFmCaptureValue` and the `MtkFmCaptureAttempt`
-  marker. A refusal leaves the speaker and microphone running.
+  `MtkFmCaptureLocation` and `MtkFmCaptureValue`; the `MtkFmCaptureAttempt`
+  marker is in `AudioAttempt.c`. A refusal leaves the speaker and microphone
+  running.
 
 IRQ14 is routed to the AP and serviced only while the FM stream runs;
 otherwise the ISR never claims it. A refused FM notification turns only
@@ -1387,8 +1396,9 @@ run and closed from separate threads in every order and concurrently, under
 an IRQ13/IRQ14 storm with spurious IRQ14, across D3/D0, with a refused IRQ14
 notification, a faulted ISR, a stalled PMIC lease, a parked reclaim and
 device release with capture pins open. It records every KMUTEX, spin lock,
-IRQ executor and PMIC acquisition and checks that the lock graph has no
-cycle, no edge between any two owners and no lock taken under a spin lock.
+IRQ executor, PMIC and PortCls device mutex acquisition and checks that the
+lock graph has no cycle, no edge between any two owners, no lock held while a
+filter is withdrawn and none taken under a spin lock.
 `test-audio-config.py --linux-system-thread-sanitizer` builds every suite
 with ThreadSanitizer instead of AddressSanitizer.
 
@@ -1430,28 +1440,28 @@ ACPI\HANA67AD\0\Device Parameters"` shows `MtkStartStage/Status/Location/Value`
 and `MtkStartTime` (encoding in `AudioDiagnostic.c`; stage 0 with status 0
 means started).
 
-Attempt markers (`AudioAttempt.h`): `MtkStartAttempt` and `MtkCaptureAttempt`
-(0x100 | stage) are flushed while a start, or the first stream of a boot,
-runs, and deleted when it returns. A marker found at the next start is
-recorded as stage `Interrupted` and is a bounded retry budget, never a
-permanent stop: a marker of another driver build starts at once; one of the
-same build is retried `MTK_AUDIO_ATTEMPT_RETRIES` times in a row, then one
-start is refused (`STATUS_DEVICE_NOT_READY`) and the marker cleared, so the
-following start begins a fresh budget. `MtkStartBuild`/`MtkCaptureBuild`
-hold the DriverVer of the driver that started last (one byte per field) and
-`MtkStartRetry`/`MtkCaptureRetry` the count.
+Attempt markers (`AudioAttempt.h`): `MtkStartAttempt`, `MtkCaptureAttempt` and
+`MtkFmCaptureAttempt` (0x100 | stage) are flushed while a start, or the first
+stream of a boot, runs, and deleted when it returns. A marker found at the
+next start is recorded as stage `Interrupted` and in the upper half of the
+following Started/Ready value; it never refuses the start.
+`MtkStartBuild`/`MtkCaptureBuild`/`MtkFmCaptureBuild` hold the DriverVer of
+the driver that started last (one byte per field) and
+`MtkStartRetry`/`MtkCaptureRetry`/`MtkFmCaptureRetry` count the interrupted
+attempts of this build in a row. Builds up to 0.3.3.17 refused the start after
+two of them (`MtkStartStage` 14, `MtkStartLocation` 0x302, status 0xC00000A3).
 
 Host tests: `AudioPlatformTest` (every single-bit flip of every checked
 register, APLL rate bounds, read failures), `AfeBringupTest`, `AwStartTest`
 (exhaustive record transforms, power sequences, every failure point),
 `AudioHardwareTest` (real amplifier/platform/diagnostic code on fake OS edges),
-`AudioAttemptTest` (the attempt markers' retry budget on a registry model),
+`AudioAttemptTest` (the attempt markers on a registry model),
 plus the updated `WaveCyclicBoardTest` and `AudioDriverTest`.
 
 ### Detailed startup tracing
 
-Under the IHV audio debugger category, attempt owners 0 (speaker) and 1
-(microphone) report stages, guard decisions, retries and registry
+Under the IHV audio debugger category, attempt owners 0 (speaker), 1
+(microphone) and 2 (FM) report stages, the marker found, retries and registry
 write/delete/flush outcomes. A leftover marker is not proof of a reset.
 MtkAudioStartOriginalStatus and MtkAudioStartCleanupStatus record the last
 failed startup that reached cleanup. They do not replace the original

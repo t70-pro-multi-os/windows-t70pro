@@ -48,7 +48,7 @@ public:
   Reap();
   if(Sealed||InterlockedCompareExchange(&Gone,0,0))return STATUS_DEVICE_NOT_READY;
   if(Active)return STATUS_DEVICE_BUSY;
-  Active=S;return STATUS_SUCCESS;
+  Active=S;S->TakeRing(&Ring);return STATUS_SUCCESS;
  }
  NTSTATUS Start(MtkCaptureStream *S) override;
  NTSTATUS Stop(MtkCaptureStream *S) override{
@@ -77,13 +77,15 @@ private:
  ~MtkAudioCapture()=default;
  void Record(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){MtkCaptureRecord(P.Pdo,Stage,S,Location,Value);}
  // MtkCaptureAttempt also covers the first capture of each boot, until it
- // stops cleanly, so a hang there disables only the microphone next time.
+ // stops cleanly, so the next start can name a hang there.
  void MarkBegin(){if(!Proven&&!Marked){MtkCaptureAttemptStage(P.Pdo,MtkCaptureStageRun);Marked=true;}}
  void MarkEnd(bool Clean){if(Marked){Marked=false;Proven=Clean;MtkCaptureAttemptEnd(P.Pdo);}}
  void Reap(){if(Active&&InterlockedCompareExchange(&Active->Released,0,0))Finish(Active);}
  void Finish(MtkCaptureStream *S);
  NTSTATUS Down(MtkCaptureStream *S,ULONG *Location,ULONG *Value);
- NTSTATUS ReleaseCodec();
+ // Locked. A release that failed keeps the lease (CaptureKernel.h); the next
+ // RUN, Quiesce or Close repeats it.
+ NTSTATUS ReleaseCodec(){return Exact(MtkCaptureCodecReap(&Codec));}
  NTSTATUS Withdraw();
  // MTK_CAPTURE_UPLINK_IO: AFE fields one transaction each under the IRQ
  // lock, codec fields through the PMIC audio lease of this RUN.
@@ -106,9 +108,12 @@ private:
  PUNREGISTERPHYSICALCONNECTION Unlink=nullptr;
  bool WaveRegistered=false,TopoRegistered=false,Connected=false;
  MtkCaptureStream *Active=nullptr;
+ // The DMA ring between streams. Stock keeps one buffer for the life of each
+ // PCM (mtk_afe_pcm_new, mtk-afe-platform-driver.c:243) and reads no status
+ // that proves a stopped memif drained: freed only once the AFE is off.
+ MTK_WAVECYCLIC_BUFFER Ring={};
  MTK_CAPTURE_CODEC *Codec=nullptr;
  MTK_CAPTURE_INPUT Input=MtkCaptureInputBuiltIn;
- bool CodecLost=false;      // a lease release failed: kept, never reopened
  bool Sealed=false;         // no new stream or RUN
  bool Disconnected=false;   // speaker board closed: no ISR, AFE off
  bool Marked=false,Proven=false;
@@ -141,7 +146,8 @@ int32_t MtkAudioCapture::AfeUpdate(void *C,uint32_t Offset,uint32_t Mask,uint32_
 NTSTATUS MtkAudioCapture::Start(MtkCaptureStream *S){
  if(Sealed||Disconnected||InterlockedCompareExchange(&Gone,0,0)||S!=Active||S->Hardware||S->Pinned)return STATUS_DEVICE_NOT_READY;
  NTSTATUS R=Exact(P.Access(P.AccessContext));if(R!=STATUS_SUCCESS)return R;
- if(CodecLost||Codec)return STATUS_DEVICE_NOT_READY;
+ R=ReleaseCodec(); // still owed when the last stop could not release it
+ if(R!=STATUS_SUCCESS){Record(MtkCaptureStageCodec,R,MtkCaptureCodecRunClose,0);return R;}
  MTK_CAPTURE_INPUT Selected=MtkCaptureInputBuiltIn;
  if(P.SelectInput){
   R=Exact(P.SelectInput(P.AccessContext,&Selected));
@@ -164,7 +170,7 @@ NTSTATUS MtkAudioCapture::Start(MtkCaptureStream *S){
  MarkBegin();
  R=MtkCaptureCodecOpen(P.CodecPower,&Codec);
  if(R!=STATUS_SUCCESS){
-  if(Codec)(void)ReleaseCodec();
+  (void)ReleaseCodec();
   MarkEnd(false);
   Record(MtkCaptureStageCodec,Exact(R),MtkCaptureCodecRunOpen,0);return Exact(R);
  }
@@ -232,14 +238,6 @@ NTSTATUS MtkAudioCapture::Start(MtkCaptureStream *S){
 
 // Locked. VUL12/IRQ13 off and detached, service paused, uplink down, lease
 // released; every step runs even after a failure. Clears Hardware.
-NTSTATUS MtkAudioCapture::ReleaseCodec(){
- if(!Codec)return STATUS_SUCCESS;
- NTSTATUS R=Exact(MtkCaptureCodecClose(Codec));
- if(R==STATUS_SUCCESS){Codec=nullptr;CodecLost=false;}
- else CodecLost=true;
- return R;
-}
-
 NTSTATUS MtkAudioCapture::Down(MtkCaptureStream *S,ULONG *Location,ULONG *Value){
  NTSTATUS First=STATUS_SUCCESS;
  auto Fail=[&](NTSTATUS R,ULONG L,ULONG V){if(First==STATUS_SUCCESS){First=Exact(R);*Location=L;*Value=V;}};
@@ -300,20 +298,25 @@ NTSTATUS MtkAudioCapture::Position(MtkCaptureStream *S,ULONG *Out){
  return Exact(R);
 }
 
-// Locked. PortCls is done with the stream: stop it if it still runs, then
-// release its buffer and service group and reopen admission, unless DMA or
-// the ISR may still reference them (kept until the speaker board is gone).
+// Locked. PortCls is done with the stream: stop it if it still runs, release
+// its service group, keep its ring for the next stream and reopen admission,
+// unless DMA or the ISR may still reference them (kept until the speaker
+// board is gone).
 void MtkAudioCapture::Finish(MtkCaptureStream *S){
  if(S->Hardware)(void)Stop(S);
  if(S->Pinned&&!Disconnected)return;
  if(Disconnected&&P.Interrupt&&P.Interrupt->CaptureService==&S->Service)P.Interrupt->CaptureService=nullptr;
  S->Pinned=false;
  if(MtkWaveCyclicServiceClose(&S->Service,Confirmed,nullptr)!=STATUS_SUCCESS)return;
+ if(S->Buffer.Channel&&!Disconnected){Ring=S->Buffer;S->Buffer={};}
  if(MtkWaveCyclicBufferRelease(&S->Buffer)!=STATUS_SUCCESS)return;
  if(Active==S)Active=nullptr;
  S->Destroy();
 }
 
+// Lifecycle thread only, never under Mutex: PcUnregisterSubdevice takes the
+// PortCls device mutex, which a KS request holds while its SetState or
+// NewStream waits for Mutex (portcls.sys DispatchDeviceIoControl/DispatchCreate).
 NTSTATUS MtkAudioCapture::Withdraw(){
  NTSTATUS R=STATUS_SUCCESS;
  if(Connected){R=Exact(Unlink->UnregisterPhysicalConnection(P.Device,TopoPort,1,WavePort,1));if(R)return R;Connected=false;}
@@ -329,9 +332,10 @@ void MtkAudioCapture::Suspend(){
 NTSTATUS MtkAudioCapture::Quiesce(){
  AddRef();Lock();Sealed=true;Reap();
  if(Active&&Active->Hardware)(void)Stop(Active);
- NTSTATUS R=Codec?ReleaseCodec():STATUS_SUCCESS;
+ NTSTATUS R=ReleaseCodec();
+ Unlock();
  if(R==STATUS_SUCCESS)R=Withdraw();
- Unlock();Release();return R;
+ Release();return R;
 }
 void MtkAudioCapture::Seal(){
  AddRef();Lock();
@@ -341,9 +345,10 @@ void MtkAudioCapture::Seal(){
 }
 NTSTATUS MtkAudioCapture::Close(){
  AddRef();Lock();
- Sealed=true;Disconnected=true;
- if(Active&&InterlockedCompareExchange(&Active->Released,0,0))Finish(Active);
- NTSTATUS R=Codec?ReleaseCodec():STATUS_SUCCESS;
+ Sealed=true;Disconnected=true;Reap();
+ NTSTATUS R=ReleaseCodec();
+ if(R==STATUS_SUCCESS)R=MtkWaveCyclicBufferRelease(&Ring);
+ Unlock();
  if(R==STATUS_SUCCESS)R=Withdraw();
  if(R==STATUS_SUCCESS&&Wave)R=Wave->Close();
  if(R==STATUS_SUCCESS&&Topo)R=Topo->Close();
@@ -351,9 +356,8 @@ NTSTATUS MtkAudioCapture::Close(){
   IUnknown *Held[]={Unlink,WaveUnregister,TopoUnregister,WavePort,TopoPort,Wave,Topo};
   Unlink=nullptr;WaveUnregister=TopoUnregister=nullptr;WavePort=TopoPort=nullptr;Wave=nullptr;Topo=nullptr;
   for(auto U:Held)if(U)U->Release();
+  Release(); // the caller's reference
  }
- Unlock();
- if(R==STATUS_SUCCESS)Release(); // the caller's reference
  Release();return R;
 }
 
@@ -399,15 +403,12 @@ NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PRES
  if(!Out||!Irp||!Parent||!Resources||!P.Device||!P.Pdo||!P.Afe.Read32||!P.Afe.Write32||!P.Irq||
     !P.Execute||!P.Observe||!P.Interrupt||!P.Access||!P.ProbeCleanup||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  *Out=nullptr;
- // A microphone start or first capture that never returned is retried
- // within the bounded budget of AudioAttempt.h; a deferred open leaves only
- // the microphone off for this start (speaker unaffected).
  NTSTATUS R=MtkCaptureCodecReap(P.ProbeCleanup);
  if(R!=STATUS_SUCCESS)return Exact(R);
- MTK_AUDIO_ATTEMPT Attempt={};R=MtkCaptureAttemptBegin(P.Pdo,&Attempt);
- if(Attempt.Previous||R!=STATUS_SUCCESS)
-  MtkCaptureRecord(P.Pdo,MtkCaptureStageInterrupted,R,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
- if(R!=STATUS_SUCCESS)return R;
+ // A microphone start or first capture that never returned is recorded only.
+ MTK_AUDIO_ATTEMPT Attempt={};MtkCaptureAttemptBegin(P.Pdo,&Attempt);
+ if(Attempt.Previous)
+  MtkCaptureRecord(P.Pdo,MtkCaptureStageInterrupted,STATUS_SUCCESS,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
  MtkCaptureAttemptStage(P.Pdo,MtkCaptureStagePins);
  MTK_CAPTURE_PINS_RESULT Pins={};
  R=MtkCapturePinsVerify(&Pins);

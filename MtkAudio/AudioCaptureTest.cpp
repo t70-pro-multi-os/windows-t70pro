@@ -33,10 +33,13 @@ void *ExAllocatePool2(uint64_t F,size_t N,ULONG Tag){C(F==POOL_FLAG_NON_PAGED&&N
 void ExFreePoolWithTag(void *P,ULONG Tag){std::lock_guard<std::mutex> L(PoolLock);C(P&&Live[Tag]>0);--Live[Tag];free(P);}
 static int LiveObjects(){int N=0;for(auto &E:Live)N+=E.second;return N;}
 volatile void *RtlCopyDeviceMemory(volatile void *D,volatile const void *S,size_t N){memcpy((void *)D,(const void *)S,N);return D;}
-static std::recursive_mutex HostMutex;static std::atomic<int> MutexDepth{0};
+static std::recursive_mutex HostMutex;static std::atomic<int> MutexDepth{0};static thread_local int HostHeld;
 void KeInitializeMutex(KMUTEX *M,ULONG){M->Host=nullptr;}
-NTSTATUS KeWaitForSingleObject(void *,KWAIT_REASON,KPROCESSOR_MODE,BOOLEAN,void *){C(Irql==0);HostMutex.lock();++MutexDepth;return 0;}
-LONG KeReleaseMutex(KMUTEX *,BOOLEAN){--MutexDepth;HostMutex.unlock();return 0;}
+NTSTATUS KeWaitForSingleObject(void *,KWAIT_REASON,KPROCESSOR_MODE,BOOLEAN,void *){C(Irql==0);HostMutex.lock();++MutexDepth;++HostHeld;return 0;}
+LONG KeReleaseMutex(KMUTEX *,BOOLEAN){--MutexDepth;--HostHeld;HostMutex.unlock();return 0;}
+// The PortCls device mutex: held around every KS request (DispatchCreate,
+// DispatchDeviceIoControl), and taken by PcUnregisterSubdevice.
+static std::recursive_mutex DeviceMutex;
 // ---- AFE model and interrupt lock ----
 static std::map<uint32_t,uint32_t> Afe;static uint64_t Cursor;
 static std::vector<std::pair<uint32_t,uint32_t>> AfeWrites;
@@ -96,17 +99,15 @@ extern "C" int32_t MtkCaptureCodecRead(void *H,uint32_t A,uint32_t *V){
  C(H==&CodecToken&&CodecOpen&&A<0x8000&&V);*V=Pmic[A];return 0;
 }
 // ---- records, marker, pins, sleep ----
-static struct {ULONG Stage;NTSTATUS Status;ULONG Location,Value;unsigned Count;} Last;
+static struct {ULONG Stage;NTSTATUS Status;ULONG Location,Value;unsigned Count;} Last,Interrupted;
 static ULONG Marker;static unsigned RunMarks,MarkEnds;static NTSTATUS PinsStatus;static std::vector<uint32_t> Sleeps;
 static struct _DEVICE_OBJECT Device,Pdo;
-extern "C" void MtkCaptureRecord(PDEVICE_OBJECT P,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){C(P==&Pdo);Last={Stage,S,L,V,Last.Count+1};}
-// The retry policy has its own test (AudioAttemptTest.c): Begin reports
-// MarkerResult for a marker and clears it on a deferral, as the driver does.
-static ULONG MarkerResult=MtkAudioAttemptOtherBuild;
-extern "C" NTSTATUS MtkCaptureAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
- C(P==&Pdo&&A);A->Previous=Marker;A->Result=Marker?MarkerResult:(ULONG)MtkAudioAttemptClean;A->Retry=0;
- if(A->Result!=MtkAudioAttemptDeferred)return 0;
- Marker=0;return STATUS_DEVICE_NOT_READY;
+extern "C" void MtkCaptureRecord(PDEVICE_OBJECT P,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){
+ C(P==&Pdo);Last={Stage,S,L,V,Last.Count+1};if(Stage==MtkCaptureStageInterrupted)Interrupted=Last;
+}
+// The registry side has its own test (AudioAttemptTest.c).
+extern "C" void MtkCaptureAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
+ C(P==&Pdo&&A);A->Previous=Marker;A->Result=Marker?MtkAudioAttemptRetried:MtkAudioAttemptClean;A->Retry=Marker?3:0;
 }
 extern "C" void MtkCaptureAttemptStage(PDEVICE_OBJECT P,ULONG Stage){C(P==&Pdo);Marker=0x100|Stage;if(Stage==MtkCaptureStageRun)++RunMarks;}
 extern "C" void MtkCaptureAttemptEnd(PDEVICE_OBJECT P){C(P==&Pdo);Marker=0;++MarkEnds;}
@@ -118,18 +119,31 @@ extern "C" NTSTATUS MtkCapturePinsVerify(MTK_CAPTURE_PINS_RESULT *R){
 extern "C" void MtkCaptureSleep(void *,uint32_t Us){C(Irql==0&&!IrqLocked);Sleeps.push_back(Us);}
 // ---- PortCls model ----
 static unsigned Notifies,RenderNotifies;static int LiveChannels,LiveGroups,FreedBuffers;static int BaseGroups;static uint64_t Physical=0x40000000;
+// portcls.sys CServiceGroup: Notify only queues the group's DPC, which takes
+// the spin lock inside the group. The destructor removes a queued DPC and does
+// not wait for one another CPU has dequeued: every notified group has such a
+// DPC until KeFlushQueuedDpcs returns.
+static std::mutex DpcLock;static std::vector<IServiceGroup *> Dequeued;
+void KeFlushQueuedDpcs(){C(Irql==0);std::lock_guard<std::mutex> L(DpcLock);Dequeued.clear();}
 struct Group final:IServiceGroup {
  volatile LONG Refs=1;
  ULONG AddRef()override{return (ULONG)InterlockedIncrement(&Refs);}
- ULONG Release()override{LONG N=InterlockedDecrement(&Refs);if(!N){--LiveGroups;delete this;}return (ULONG)N;}
+ ULONG Release()override{
+  LONG N=InterlockedDecrement(&Refs);
+  if(!N){{std::lock_guard<std::mutex> L(DpcLock);for(auto G:Dequeued)C(G!=this);}--LiveGroups;delete this;}
+  return (ULONG)N;
+ }
 };
 NTSTATUS PcNewServiceGroup(PSERVICEGROUP *Out,PUNKNOWN O){C(!O);++LiveGroups;*Out=new Group;return 0;}
+static bool BoardClosed;
 struct Channel final:IDmaChannel {
  volatile LONG Refs=1;unsigned char *Mem=nullptr;ULONG Allocated=0,Size=0;
  ULONG AddRef()override{return (ULONG)InterlockedIncrement(&Refs);}
  ULONG Release()override{LONG N=InterlockedDecrement(&Refs);if(!N){C(!Mem);--LiveChannels;delete this;}return (ULONG)N;}
  NTSTATUS AllocateBuffer(ULONG N,PHYSICAL_ADDRESS *)override{Mem=(unsigned char *)calloc(1,N);Allocated=Size=N;return 0;}
- void FreeBuffer()override{free(Mem);Mem=nullptr;++FreedBuffers;}
+ // A stopped memif gives no proof that its last writes landed: the ring may
+ // be freed only once the speaker board is closed (AFE off).
+ void FreeBuffer()override{C(BoardClosed);free(Mem);Mem=nullptr;++FreedBuffers;}
  void *SystemAddress()override{return Mem;}
  ULONG AllocatedBufferSize()override{return Allocated;}
  void SetBufferSize(ULONG N)override{Size=N;}
@@ -168,7 +182,9 @@ struct WavePort final:IPortWaveCyclic {
   C(!O&&!R&&Max==196608&&Dma32&&!Dma64);if(ChannelFailures){--ChannelFailures;return STATUS_INSUFFICIENT_RESOURCES;}
   ++LiveChannels;*Out=new Channel;return 0;
  }
- void Notify(IServiceGroup *G)override{C(G);if(Render)++RenderNotifies;else ++Notifies;}
+ void Notify(IServiceGroup *G)override{
+  C(G);{std::lock_guard<std::mutex> L(DpcLock);Dequeued.push_back(G);}if(Render)++RenderNotifies;else ++Notifies;
+ }
 };
 struct TopoPort final:IPortTopology {
  volatile LONG Refs=1;IMiniportTopology *Mini=nullptr;bool Registered=false;
@@ -187,6 +203,7 @@ struct TopoPort final:IPortTopology {
 static WavePort *Wave;static TopoPort *Topo;static unsigned Unregisters,Unlinks;static NTSTATUS FailRegister;static int FailRegisterAt;
 static std::vector<std::string> Names;static bool Linked;
 NTSTATUS Unregister::UnregisterSubdevice(PDEVICE_OBJECT D,PUNKNOWN P){
+ C(!HostHeld);std::lock_guard<std::recursive_mutex> L(DeviceMutex);
  C(D==&Device);++Calls;++Unregisters;if(Status)return Status;
  if(P==static_cast<IPort *>(Wave)){C(Wave->Registered);Wave->Registered=false;}
  else {C(P==static_cast<IPort *>(Topo)&&Topo->Registered);Topo->Registered=false;}
@@ -230,7 +247,7 @@ static void Reset(){
  SharedCodecFixture=FALSE;
  Afe.clear();Cursor=0;AfeWrites.clear();FailAfeWrite=NoFault;AgentStuck=0;RefuseExecute=RefuseObserve=0;
  PmicReset();CodecOpenStatus=CodecCloseStatus=0;FailPmicAt=NoFault;AccessStatus=0;PinsStatus=0;Sleeps.clear();
- Last={};Marker=0;FailRegister=0;FailRegisterAt=0;Names.clear();ChannelFailures=0;
+ Last={};Marker=0;FailRegister=0;FailRegisterAt=0;Names.clear();ChannelFailures=0;BoardClosed=false;
  Handler={&Afe,AfeRead,AfeWrite,&RenderService,true,0,0,0};
 }
 static const GUID AudioType={0x73647561,0,0x10,{0x80,0,0,0xaa,0,0x38,0x9b,0x71}};
@@ -252,7 +269,10 @@ static Format F104=MakeFormat(104,2,48000);
 static NTSTATUS OpenPin(Pin &P,Format *F=&F104){
  return Wave->Mini->NewStream(&P.S,nullptr,0,0,TRUE,(PKSDATAFORMAT)F->B,&P.D,&P.G);
 }
-static void ClosePin(Pin &P){auto S=P.S;P.S=nullptr;S->Release();P.D->Release();P.G->Release();P={};}
+// Pin close releases the stream; the pin's destructor, possibly after the next
+// NewStream, drops the group and the channel (CPortPinWaveCyclic).
+static void DestroyPin(Pin &P){P.G->Release();P.D->Release();P={};}
+static void ClosePin(Pin &P){auto S=P.S;P.S=nullptr;S->Release();DestroyPin(P);}
 static NTSTATUS Run(Pin &P){
  NTSTATUS S=P.S->SetState(KSSTATE_ACQUIRE);if(S)return S;S=P.S->SetState(KSSTATE_PAUSE);if(S)return S;
  return P.S->SetState(KSSTATE_RUN);
@@ -276,7 +296,7 @@ static MtkAudioCapture *OpenCapture(){
 }
 static void CloseCapture(MtkAudioCapture *M){
  C(MtkAudioCaptureQuiesce(M)==0&&!Wave->Registered&&!Topo->Registered&&!Linked);
- C(MtkAudioCaptureClose(M)==0);
+ BoardClosed=true;C(MtkAudioCaptureClose(M)==0&&!LiveChannels);BoardClosed=false;
 }
 static size_t IndexOf(uint32_t Offset,uint32_t Value,size_t From=0){
  for(size_t I=From;I<AfeWrites.size();I++)if(AfeWrites[I].first==Offset&&AfeWrites[I].second==Value)return I;
@@ -341,7 +361,7 @@ int main(){
   C(OpenPin(P,&Mono)==STATUS_NOT_SUPPORTED&&OpenPin(P,&R44)==STATUS_NOT_SUPPORTED&&OpenPin(P,&B24)==STATUS_NOT_SUPPORTED);
   C(!LiveChannels&&LiveGroups==BaseGroups);
   C(OpenPin(P,&F82)==0&&P.S->SetFormat((PKSDATAFORMAT)F104.B)==0&&P.S->SetFormat((PKSDATAFORMAT)R44.B)==STATUS_NOT_SUPPORTED);
-  ClosePin(P);C(!LiveChannels&&LiveGroups==BaseGroups);
+  ClosePin(P);C(LiveChannels==1&&LiveGroups==BaseGroups); // the ring stays for the next stream
  }
 
  // ---- one stream: the stock order, ISR, position, pause/resume, stop ----
@@ -375,27 +395,51 @@ int main(){
   auto Cpu=(const unsigned char *)S->Buffer.Cpu;C(Cpu[3999]==0xaa&&Cpu[4000]==0&&Cpu[191999]==0);
   Cursor=Physical+64;C(P.S->GetPosition(&Pos)==0&&Pos==64);
   C(P.S->SetState(KSSTATE_PAUSE)==0&&P.S->SetState(KSSTATE_STOP)==0&&P.S->GetPosition(&Pos)==0&&Pos==0&&PoweredDown());
-  ClosePin(P);C(!LiveChannels&&LiveGroups==BaseGroups&&FreedBuffers>0);
+  ClosePin(P);C(LiveChannels==1&&LiveGroups==BaseGroups&&!FreedBuffers);
  }
 
- // ---- 50 open -> run -> stop -> close -> open cycles ----
+ // ---- 50 open -> run -> stop -> close -> open cycles on the one ring ----
  {
-  const unsigned Opens=CodecOpens;const int Freed=FreedBuffers;
+  const unsigned Opens=CodecOpens;
   for(unsigned N=0;N<50;N++){
-   Pin P;C(OpenPin(P)==0);ULONG Size=0;C(P.S->SetNotificationFreq(10,&Size)==10);
-   C(Run(P)==0&&Running());
+   Pin P;C(OpenPin(P)==0&&P.D->BufferSize()==192000);ULONG Size=0;C(P.S->SetNotificationFreq(10,&Size)==10);
+   auto Cpu=(unsigned char *)P.D->SystemAddress();C(!Cpu[0]&&!Cpu[191999]); // not the previous recording
+   C(Run(P)==0&&Running());memset(Cpu,0x5a,192000);
    Cursor=Physical+16*(N+1);ULONG Pos=0;C(P.S->GetPosition(&Pos)==0&&Pos==16*(N+1));
    C(P.S->SetState(KSSTATE_PAUSE)==0&&P.S->SetState(KSSTATE_STOP)==0&&PoweredDown());
-   ClosePin(P);C(!LiveChannels&&LiveGroups==BaseGroups);
+   P.D->SetBufferSize(96000);
+   ClosePin(P);C(LiveChannels==1&&LiveGroups==BaseGroups);
   }
-  C(CodecOpens==Opens+50&&CodecCloses==CodecOpens&&FreedBuffers==Freed+50);
+  C(CodecOpens==Opens+50&&CodecCloses==CodecOpens&&!FreedBuffers);
  }
 
  // ---- close during RUN: stopped, powered down, released, reopened ----
  {
   Pin P;C(OpenPin(P)==0&&Run(P)==0&&Running());
-  ClosePin(P);C(PoweredDown()&&!LiveChannels&&LiveGroups==BaseGroups);
+  ClosePin(P);C(PoweredDown()&&LiveChannels==1&&LiveGroups==BaseGroups);
   Pin Q;C(OpenPin(Q)==0&&Run(Q)==0&&Running());ClosePin(Q);C(PoweredDown());
+ }
+
+ // ---- reopened before the old pin's destructor ran ----
+ {
+  Pin P;C(OpenPin(P)==0&&Run(P)==0&&Running());
+  {std::lock_guard<std::mutex> L(IrqLock);IrqLocked=true;Afe[0x3a4]=0x2000;C(MtkAfeDl1Interrupt(nullptr,&Handler));IrqLocked=false;}
+  auto S=P.S;P.S=nullptr;S->Release();C(PoweredDown());
+  Pin Q;C(OpenPin(Q)==0&&Q.D==P.D&&Q.G!=P.G&&LiveChannels==1&&Run(Q)==0&&Running());
+  DestroyPin(P);C(Running()&&LiveChannels==1&&LiveGroups==BaseGroups+1&&Q.D->SystemAddress());
+  ClosePin(Q);C(PoweredDown());
+ }
+
+ // ---- a lease the stop could not release: owed, then released by a later RUN ----
+ {
+  Pin P;C(OpenPin(P)==0&&Run(P)==0&&Running());
+  CodecCloseStatus=STATUS_IO_TIMEOUT;
+  C(P.S->SetState(KSSTATE_PAUSE)==STATUS_IO_TIMEOUT&&Last.Stage==MtkCaptureStageStop&&CodecOpen&&!P.X()->Pinned);
+  ClosePin(P);auto Tries=CodecTries;
+  C(OpenPin(P)==0&&Run(P)==STATUS_IO_TIMEOUT&&CodecTries==Tries&&!Handler.CaptureService);
+  C(Last.Stage==MtkCaptureStageCodec&&Last.Location==MtkCaptureCodecRunClose&&Last.Status==STATUS_IO_TIMEOUT);
+  CodecCloseStatus=0;C(P.S->SetState(KSSTATE_RUN)==0&&Running()&&CodecTries==Tries+1);
+  ClosePin(P);C(PoweredDown());
  }
 
  // ---- a second open is refused while one is open; races admit one ----
@@ -408,7 +452,7 @@ int main(){
    C((SA==0)!=(SB==0)&&(SA==STATUS_DEVICE_BUSY||SB==STATUS_DEVICE_BUSY)&&LiveChannels==1);
    ClosePin(SA==0?A:B);
   }
-  C(!LiveChannels&&LiveGroups==BaseGroups);
+  C(LiveChannels==1&&LiveGroups==BaseGroups);
  }
 
  // ---- adapter D3 while running; RUN again after D0 ----
@@ -447,7 +491,7 @@ int main(){
   static_cast<Channel *>(P.D)->Size=96000;ULONG Size=0;
   C(P.S->SetNotificationFreq(20,&Size)==20&&Size==3840&&Run(P)==0&&P.X()->Ring==96000&&(Afe[0x608]&0x3ffff)==960);
   C(P.S->SetState(KSSTATE_STOP)==0&&PoweredDown());
-  ClosePin(P);C(!LiveChannels&&LiveGroups==BaseGroups);
+  ClosePin(P);C(LiveChannels==1&&LiveGroups==BaseGroups);
  }
 
  // ---- an IRQ that refuses the stop pins the stream until the board is gone ----
@@ -459,8 +503,8 @@ int main(){
   C(P.S->SetState(KSSTATE_RUN)==STATUS_DEVICE_NOT_READY);
   ClosePin(P);C(LiveChannels==1&&LiveGroups==BaseGroups+1); // DMA may still write the ring
   Pin Q;C(OpenPin(Q)==STATUS_DEVICE_BUSY);
-  RefuseExecute=0;
-  C(MtkAudioCaptureQuiesce(M)==0&&MtkAudioCaptureClose(M)==0);
+  RefuseExecute=0;C(MtkAudioCaptureQuiesce(M)==0&&!FreedBuffers);
+  BoardClosed=true;C(MtkAudioCaptureClose(M)==0);
   C(!LiveChannels&&LiveGroups==BaseGroups&&!Handler.CaptureService&&!LivePorts&&LiveObjects()==ObjectsBefore&&Adapter.Refs==AdapterRefs);
  }
 
@@ -470,8 +514,25 @@ int main(){
   Pin P;C(OpenPin(P)==0&&Run(P)==0&&P.S->SetState(KSSTATE_PAUSE)==0);
   auto S=P.S;P.S=nullptr;Irql=2;S->Release();Irql=0;P.D->Release();P.G->Release();
   C(LiveChannels==1);
-  Pin Q;C(OpenPin(Q)==0&&LiveChannels==1&&Run(Q)==0);ClosePin(Q);C(!LiveChannels);
+  Pin Q;C(OpenPin(Q)==0&&LiveChannels==1&&Run(Q)==0);ClosePin(Q);C(LiveChannels==1);
  }
+ CloseCapture(M);
+ // ---- KS requests race the withdrawal: neither waits for the other ----
+ for(unsigned N=0;N<20;N++){
+  Reset();M=OpenCapture();Pin P;C(OpenPin(P)==0);
+  std::atomic<bool> Stop{false},Started{false};
+  std::thread Requests([&]{
+   while(!Stop){
+    std::lock_guard<std::recursive_mutex> L(DeviceMutex);
+    (void)P.S->SetState(KSSTATE_RUN);(void)P.S->SetState(KSSTATE_PAUSE);Started=true;
+   }
+  });
+  while(!Started)std::this_thread::yield();
+  C(MtkAudioCaptureQuiesce(M)==0&&!Wave->Registered&&!Topo->Registered);
+  Stop=true;Requests.join();C(PoweredDown());
+  ClosePin(P);BoardClosed=true;C(MtkAudioCaptureClose(M)==0&&!LiveChannels);
+ }
+ Reset();M=OpenCapture();
  // ---- Quiesce during RUN: stopped, withdrawn, no new streams; Close frees ----
  {
   Pin P;C(OpenPin(P)==0&&Run(P)==0&&Running());
@@ -479,7 +540,7 @@ int main(){
   C(P.S->SetState(KSSTATE_RUN)==STATUS_DEVICE_NOT_READY);
   auto Mini=Wave->Mini;Mini->AddRef();Pin Q;
   C(Mini->NewStream(&Q.S,nullptr,0,0,TRUE,(PKSDATAFORMAT)F104.B,&Q.D,&Q.G)==STATUS_DEVICE_NOT_READY);
-  C(MtkAudioCaptureClose(M)==0);
+  BoardClosed=true;C(MtkAudioCaptureClose(M)==0&&LiveChannels==1); // the open pin's ring
   // PortCls still holds the pin and the miniport: both stay usable objects.
   ULONG Pos=1;C(P.S->GetPosition(&Pos)==0);
   C(Mini->NewStream(&Q.S,nullptr,0,0,TRUE,(PKSDATAFORMAT)F104.B,&Q.D,&Q.G)==STATUS_DEVICE_NOT_READY);
@@ -495,8 +556,8 @@ int main(){
   C(Executes==E&&!CodecOpen&&P.X()->Pinned);
   for(unsigned A=0;A<0x8000;A++)C(A==0x23A0||Pmic[A]==PmicBase[A]);
   ULONG Pos=0;C(P.S->GetPosition(&Pos)==0);
-  ClosePin(P);C(LiveChannels==1);
-  C(MtkAudioCaptureQuiesce(M)==0&&MtkAudioCaptureClose(M)==0&&!LiveChannels&&!LivePorts);
+  ClosePin(P);C(LiveChannels==1&&MtkAudioCaptureQuiesce(M)==0);
+  BoardClosed=true;C(MtkAudioCaptureClose(M)==0&&!LiveChannels&&!LivePorts);
   C(LiveObjects()==ObjectsBefore&&Adapter.Refs==AdapterRefs);
  }
 
@@ -522,12 +583,6 @@ int main(){
  Reset();
  {
   MtkAudioCapture *N=nullptr;
-  // A marker past its retry budget: deferred and recorded, marker cleared.
-  Marker=0x127;MarkerResult=MtkAudioAttemptDeferred;
-  C(MtkAudioCaptureOpen(&N,&Irp,&Adapter,&List,Platform())==STATUS_DEVICE_NOT_READY&&!N);
-  C(Last.Stage==MtkCaptureStageInterrupted&&Last.Status==STATUS_DEVICE_NOT_READY&&Last.Value==0x127&&
-    Last.Location==(ULONG(MtkAudioAttemptDeferred)<<8)&&!Marker);
-  MarkerResult=MtkAudioAttemptOtherBuild;
   PinsStatus=STATUS_DEVICE_NOT_READY;Names.clear();
   C(MtkAudioCaptureOpen(&N,&Irp,&Adapter,&List,Platform())==STATUS_DEVICE_NOT_READY&&!N&&Names.empty());
   C(Last.Stage==MtkCaptureStagePins&&Last.Location==((ULONG(MtkCapturePinsMode)<<24)|(175u<<12)|0x350)&&!Marker);
@@ -555,12 +610,13 @@ int main(){
   C(MtkAudioCaptureOpen(nullptr,&Irp,&Adapter,&List,Platform())==STATUS_INVALID_PARAMETER);
   C(LiveObjects()==ObjectsBefore&&Adapter.Refs==AdapterRefs);
  }
- // ---- a marker within its retry budget: recorded, then the open goes on
- // and the Ready record names the marker ----
- Marker=0x122;
+ // ---- a marker, however often this build was interrupted: recorded, the
+ // open goes on and the Ready record names the marker ----
+ Marker=0x127;
  {
-  auto Count=Last.Count;M=OpenCapture();
-  C(Last.Count==Count+2&&Last.Stage==MtkCaptureStageReady&&Last.Status==0&&Last.Value==(0x122u<<16)&&!Marker);
+  auto Count=Last.Count;PinsStatus=0;M=OpenCapture();
+  C(Interrupted.Status==0&&Interrupted.Value==0x127&&Interrupted.Location==((ULONG(MtkAudioAttemptRetried)<<8)|3));
+  C(Last.Count==Count+2&&Last.Stage==MtkCaptureStageReady&&Last.Status==0&&Last.Value==(0x127u<<16)&&!Marker);
   CloseCapture(M);
  }
  // ---- a stream left by a failed channel allocation reopens admission ----
@@ -568,6 +624,7 @@ int main(){
  {
   ChannelFailures=1;Pin P;C(OpenPin(P)==STATUS_INSUFFICIENT_RESOURCES&&!P.S&&!LiveChannels);
   C(OpenPin(P)==0);ClosePin(P);
+  ChannelFailures=1;C(OpenPin(P)==0&&ChannelFailures==1);ClosePin(P); // no new contiguous memory needed
  }
  CloseCapture(M);
  // The published capture pin selects the confirmed input at RUN. A legacy

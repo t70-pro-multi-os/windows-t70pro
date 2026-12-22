@@ -8,18 +8,20 @@
  * stock VUL12 format: mt6789-afe-pcm.c record memif with the HAL's 2-channel
  * builtin mic route), bridge pin 1 from the microphone topology, one ADC node.
  *
- * One stream at a time. The stream owns its DMA buffer and service group from
+ * One stream at a time. The stream owns its DMA ring and service group from
  * NewStream until PortCls releases it (pin close); that final release stops
- * the hardware if it still runs, releases both and reopens admission, so
- * every later open works like the first. The host (AudioCapture) owns the
- * hardware, its lock and the admission state. */
+ * the hardware if it still runs, releases the group, returns the ring to the
+ * host and reopens admission, so every later open works like the first. The
+ * host (AudioCapture, FmCapture) owns the hardware, its lock, the admission
+ * state and the ring between streams. */
 class MtkCaptureStream;
 class MtkCaptureHost:public IUnknown {
 public:
  // PASSIVE_LEVEL kernel mutex serializing admission, state and hardware.
  virtual void Lock()=0;
  virtual void Unlock()=0;
- // Locked. Admission of a new stream; anything but success refuses it.
+ // Locked. Admission of a new stream, with the ring an earlier one left;
+ // anything but success refuses it.
  virtual NTSTATUS Admit(MtkCaptureStream *)=0;
  // Locked. PAUSE->RUN: power the uplink and start VUL12/IRQ13. Failure
  // leaves the hardware rolled back (or the stream pinned and faulted).
@@ -40,6 +42,8 @@ public:
  static NTSTATUS Create(MtkCaptureHost *,MtkCaptureStream **);
  // Destroys a stream whose references and resources are gone (host only).
  void Destroy();
+ // The ring kept by the host becomes this stream's, whole and silent.
+ void TakeRing(MTK_WAVECYCLIC_BUFFER *Kept);
  // Picks the notification period: an integral divisor (2..256) of the ring,
  // 16-byte aligned and at least 96 bytes, closest to the interval.
  static bool Plan(ULONG Ring,ULONG IntervalMs,ULONG *Period);

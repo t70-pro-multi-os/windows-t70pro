@@ -9,9 +9,9 @@
  * the microphone).
  *
  * Open runs after the microphone's open and never fails the speaker or the
- * microphone: a port failure or a left-over MtkFmCaptureAttempt marker is
- * recorded (MtkFmCapture* under Device Parameters) and the FM endpoint is
- * simply not published.
+ * microphone: a port failure is recorded (MtkFmCapture* under Device
+ * Parameters) and the FM endpoint is simply not published. A left-over
+ * MtkFmCaptureAttempt marker is recorded only.
  *
  * The AFE path lives only while a stream runs (FmPath.h): PAUSE->RUN clears
  * the ASRC clock gate if needed, programs VUL2, CONNSYS I2S, the ASRC and
@@ -23,8 +23,10 @@
  * connsys pad, and its power belongs to MtkFm.
  *
  * Same platform contract as the microphone (MTK_AUDIO_CAPTURE_PLATFORM, with
- * Interrupt->FmService instead of CaptureService). Lock order: this owner's
- * mutex is a peer of the microphone's, never nested with it or with the
+ * Interrupt->FmService instead of CaptureService). Lock order: the PortCls
+ * device mutex is outermost (KS requests hold it around NewStream and
+ * SetState), so subdevices are never withdrawn under this owner's mutex.
+ * That mutex is a peer of the microphone's, never nested with it or with the
  * speaker runtime's StreamLock or diagnostic locks; under it only the AFE
  * interrupt executor (Execute/Observe) and spin locks (this owner's
  * diagnostic lock, and whatever Changed takes) are taken, all as leaves.

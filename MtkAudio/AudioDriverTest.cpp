@@ -148,17 +148,14 @@ extern "C" void MtkAudioRecordRender(PDEVICE_OBJECT P,const void *R,ULONG Bytes)
 }
 static size_t RenderCount(){std::lock_guard<std::mutex> L(RenderLock);return Renders.size();}
 static MTK_RENDER_DIAG_RECORD RenderLast(){std::lock_guard<std::mutex> L(RenderLock);C(!Renders.empty());return Renders.back();}
-// Attempt marker: a durable REG_DWORD in the real driver, one variable here.
-// The retry policy has its own test (AudioAttemptTest.c): Begin reports the
-// outcome set below for a marker, and a deferral clears it as the driver does.
+// Attempt marker: a durable REG_DWORD in the real driver (AudioAttemptTest.c),
+// one variable here. Begin reports the outcome set below for a marker.
 static ULONG AttemptMarker;static unsigned AttemptBegins,AttemptEnds,SpeakerMarks;static ULONG FirstMark,LastMark;
 static ULONG AttemptResult=MtkAudioAttemptOtherBuild,AttemptRetry;
-extern "C" NTSTATUS MtkAudioAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
+extern "C" void MtkAudioAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
  C(P==AssociatedPdo&&A);AttemptBegins++;FirstMark=LastMark=0;
  A->Previous=AttemptMarker;A->Result=AttemptMarker?AttemptResult:(ULONG)MtkAudioAttemptClean;
  A->Retry=AttemptMarker?AttemptRetry:0;
- if(A->Result!=MtkAudioAttemptDeferred)return STATUS_SUCCESS;
- AttemptMarker=0;return STATUS_DEVICE_NOT_READY;
 }
 extern "C" void MtkAudioAttemptStage(PDEVICE_OBJECT P,ULONG Stage){
  C(P==AssociatedPdo);AttemptMarker=0x100u|Stage;if(!FirstMark)FirstMark=Stage|0x100u;LastMark=Stage;
@@ -299,12 +296,19 @@ extern "C" MTK_AFE_BRINGUP_RESULT MtkAfeSpeakerReset(const MTK_AFE_FORMAT_IO *Io
  C(Io&&Io->Read32==MtkAfeMappedRead32&&Io->Write32==MtkAfeMappedWrite32);AfeResets++;
  auto R=Bringup(!AfeResetFail);R.Writes=AfeResetWrites;return R;
 }
-static bool LoseDomainOnStall;
-void KeStallExecutionProcessor(ULONG Us){
- if(Us==2000&&LoseDomainOnStall)PlatformStatus=STATUS_DEVICE_NOT_READY;
-}
+// Documented for at most 50 us.
+void KeStallExecutionProcessor(ULONG Us){C(Us<=50);}
+// The running clock, in 100 ns units. A thread wait ends on a clock tick, so
+// 2 ms take up to one period (15.625 ms) longer.
+static std::atomic<uint64_t> PreciseClock{0};
+ULONG64 KeQueryInterruptTimePrecise(PULONG64 Qpc){C(Qpc!=nullptr);*Qpc=0;return PreciseClock.load();}
 static NTSTATUS ExecuteStatus;static unsigned Executes;
 #ifndef MTK_AUDIO_DUPLEX_TEST
+static bool LoseDomainOnSleep;
+extern "C" void MtkCaptureSleep(void *,uint32_t Us){
+ C(Us==2000&&Irql==PASSIVE_LEVEL);PreciseClock+=156250;
+ if(LoseDomainOnSleep)PlatformStatus=STATUS_DEVICE_NOT_READY;
+}
 NTSTATUS MtkAfeIrqRecoveryExecute(void *R,NTSTATUS (*F)(void *),void *A){
  C(R==&LastBoard->Irq&&F&&A);Executes++;return ExecuteStatus?ExecuteStatus:F(A);
 }
@@ -487,18 +491,13 @@ void MtkWaveCyclicStream::Describe(MTK_WAVECYCLIC_STREAM_INFO *O) const{C(O!=nul
 volatile void *RtlCopyDeviceMemory(volatile void *D,const volatile void *S,size_t N){std::memcpy((void *)D,(const void *)S,N);return D;}
 static bool PublishFixture;
 static MTK_WAVECYCLIC_FACTORY *LastFactory;
-#define TESTREFS ULONG Refs=1;ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
-struct FixtureStream:IMiniportWaveCyclicStream {TESTREFS
+struct FixtureStream:IMiniportWaveCyclicStream {
+ ULONG Refs=1;ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  NTSTATUS SetFormat(PKSDATAFORMAT)override{return STATUS_NOT_SUPPORTED;}ULONG SetNotificationFreq(ULONG,PULONG)override{return 0;}
  NTSTATUS SetState(KSSTATE)override{return STATUS_NOT_SUPPORTED;}NTSTATUS GetPosition(PULONG)override{return STATUS_NOT_SUPPORTED;}
  NTSTATUS NormalizePhysicalPosition(PLONGLONG)override{return STATUS_NOT_SUPPORTED;}void Silence(void *,ULONG)override{}
 };
-struct FixtureDma:IDmaChannel {TESTREFS
- NTSTATUS AllocateBuffer(ULONG,PHYSICAL_ADDRESS*)override{return STATUS_NOT_SUPPORTED;}void FreeBuffer()override{assert(false);}
- void *SystemAddress()override{return nullptr;}ULONG AllocatedBufferSize()override{return 0;}void SetBufferSize(ULONG)override{}
- void CopyTo(void*,void*,ULONG)override{assert(false);}
-};
-static FixtureStream FixtureS;static FixtureDma FixtureD;
+static FixtureStream FixtureS;
 // Stream release fixture: objects the factory would publish, used across the
 // test and worker threads.
 #define ATOMREFS std::atomic<ULONG> Refs{1};ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
@@ -523,7 +522,8 @@ static MTK_WAVECYCLIC_MINIPORT_PROVIDER LastProvider;
 static std::atomic<bool> HoldCreate{false},InCreate{false};
 // The factory's provider Create as seen by the runtime: a published stream
 // PortCls no longer holds is reclaimed first, a live one refuses; success
-// publishes the fixture objects through the runtime's real export owner.
+// publishes the fixture stream through the runtime's real export owner and
+// returns PortCls's own channel and group.
 static NTSTATUS FakeProviderInit(void *X,PUNKNOWN,PRESOURCELIST,IPortWaveCyclic *){C(X==LastFactory);return STATUS_SUCCESS;}
 static NTSTATUS FakeProviderCreate(void *X,IPortWaveCyclic *,PKSDATAFORMAT,PMINIPORTWAVECYCLICSTREAM *S,PDMACHANNEL *D,PSERVICEGROUP *G){
  auto F=(MTK_WAVECYCLIC_FACTORY *)X;C(F==LastFactory&&Irql==PASSIVE_LEVEL);
@@ -531,8 +531,8 @@ static NTSTATUS FakeProviderCreate(void *X,IPortWaveCyclic *,PKSDATAFORMAT,PMINI
  InterlockedIncrement(&F->Creates);F->FormatSize=104;
  NTSTATUS R=STATUS_SUCCESS;
  if(F->Stream&&(!F->Published||MtkWaveCyclicFactoryReclaim(F)!=STATUS_SUCCESS))R=STATUS_DEVICE_NOT_READY;
- if(R==STATUS_SUCCESS)R=F->Contract.Publish(F->Contract.Context,&RelS,&RelD,S,D);
- if(R==STATUS_SUCCESS){RelG.AddRef();*G=&RelG;}
+ if(R==STATUS_SUCCESS)R=F->Contract.Publish(F->Contract.Context,&RelS,S);
+ if(R==STATUS_SUCCESS){RelD.AddRef();*D=&RelD;RelG.AddRef();*G=&RelG;}
  if(R==STATUS_SUCCESS){F->Stream=(MtkWaveCyclicStream *)(void *)RelPlaceholder;F->Published=true;F->Rate=48000;F->Channels=2;}
  else InterlockedIncrement(&F->CreateFailures);
  InterlockedExchange(&F->LastCreateStatus,R);F->Contract.Created(F->Contract.Context,R);
@@ -557,7 +557,7 @@ NTSTATUS MtkWaveCyclicFactoryReclaim(MTK_WAVECYCLIC_FACTORY *F){
  else InterlockedIncrement(&F->ReleaseFailures);
  InterlockedExchange(&F->LastReleaseStatus,S);K.Released(K.Context,At,S);return S;
 }
-static PMINIPORTWAVECYCLICSTREAM PublicS;static PDMACHANNEL PublicD;
+static PMINIPORTWAVECYCLICSTREAM PublicS;
 static std::atomic<bool> CpuCloseBlocked{false};
 static std::atomic<unsigned> CpuCloseCalls{0};
 NTSTATUS MtkWaveCyclicFactoryClose(MTK_WAVECYCLIC_FACTORY *F){
@@ -689,7 +689,7 @@ NTSTATUS MtkWaveCyclicBoardOpen(MTK_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT D,PDEVICE
   return S;
  }
  if(PublishFixture){
-  C(LastFactory->Contract.Publish(LastFactory->Contract.Context,&FixtureS,&FixtureD,&PublicS,&PublicD)==0);
+  C(LastFactory->Contract.Publish(LastFactory->Contract.Context,&FixtureS,&PublicS)==0);
   LastFactory->Published=true;LastFactory->Closing=true;
   // Deliberately fake the post-STOP/pre-COM-close boundary; never physical I/O.
   O->Irq.Initialized=true;O->Irq.Closed=true;O->Port.PublicationClosed=true;
@@ -823,35 +823,23 @@ int main(){
  }
  R.ConnectionCount=2;EndpointOpens=true;
  CaptureOpenStatus=0;FmOpenStatus=0;
- // A marker left by an interrupted attempt refuses the start before any
- // runtime, board or hardware step once its retry budget is used up; within
- // the budget it is recorded and the start goes ahead.
+ // A marker left by an interrupted attempt never refuses the start, however
+ // many preceded it: the Interrupted record comes first and the Started
+ // record still names the marker in its upper half. The next start is clean.
  {
-  // Within the retry budget (another build, or the first retry) the start
-  // goes ahead; the Interrupted record comes first and the Started record
-  // still names the marker in its upper half.
-  for(ULONG Result: {(ULONG)MtkAudioAttemptOtherBuild,(ULONG)MtkAudioAttemptRetried}){
+  const struct {ULONG Result,Retry;} Found[]={{MtkAudioAttemptOtherBuild,0},{MtkAudioAttemptRetried,1},
+   {MtkAudioAttemptRetried,2},{MtkAudioAttemptRetried,0xff},{MtkAudioAttemptClean,0}};
+  for(auto &A:Found){
+   const bool Marked=A.Result!=MtkAudioAttemptClean;const auto Begins=AttemptBegins;
    auto Ints=Interrupts;Opens=AmplifierOpens;
-   AttemptMarker=0x100u|MtkAudioStageSpeaker;AttemptResult=Result;AttemptRetry=Result==MtkAudioAttemptRetried?1u:0u;
-   C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_SUCCESS&&Interrupts==Ints+1&&InterruptStatus==STATUS_SUCCESS);
-   C(InterruptLocation==((Result<<8)|AttemptRetry)&&InterruptValue==(0x100u|MtkAudioStageSpeaker));
+   AttemptMarker=Marked?0x100u|MtkAudioStageSpeaker:0;AttemptResult=A.Result;AttemptRetry=A.Retry;
+   C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_SUCCESS&&AttemptBegins==Begins+1&&Interrupts==Ints+(Marked?1u:0u));
+   if(Marked)C(InterruptStatus==STATUS_SUCCESS&&InterruptLocation==((A.Result<<8)|A.Retry)&&InterruptValue==(0x100u|MtkAudioStageSpeaker));
    C(LastStage==MtkAudioStageStarted&&LastRecord==0&&!AttemptMarker&&AmplifierOpens==Opens+1);
-   C(LastValue==((0x108u<<16)|(AmpProfiled?MTK_AUDIO_AMP_PROFILE_APPLIED:MTK_AUDIO_AMP_PROFILE_ABSENT)));
+   C(LastValue==((Marked?0x108u<<16:0u)|(AmpProfiled?MTK_AUDIO_AMP_PROFILE_APPLIED:MTK_AUDIO_AMP_PROFILE_ABSENT)));
    C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS&&!DeviceState(ExpectedDevice)->Runtime);
    RunThreads();C(AmplifierCloses==AmplifierOpens&&!FrameworkLive&&!PdoRefs);
   }
-  // Budget used up: refused before any runtime, board or hardware step,
-  // recorded, and the marker cleared; the next start runs as usual.
-  auto Boards=BoardCalls,Threads=ThreadCreates,Begins=AttemptBegins,Ints=Interrupts;
-  AttemptMarker=0x100u|MtkAudioStageAmpIdentify;AttemptResult=MtkAudioAttemptDeferred;AttemptRetry=2;
-  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY&&AttemptBegins==Begins+1);
-  C(BoardCalls==Boards&&ThreadCreates==Threads&&Interrupts==Ints+1&&LastStage==MtkAudioStageInterrupted&&
-    LastRecord==STATUS_DEVICE_NOT_READY&&LastLocation==((ULONG(MtkAudioAttemptDeferred)<<8)|2u)&&
-    LastValue==(0x100u|MtkAudioStageAmpIdentify)&&!AttemptMarker);
-  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_SUCCESS&&Interrupts==Ints+1&&LastStage==MtkAudioStageStarted);
-  C(LastValue==(AmpProfiled?MTK_AUDIO_AMP_PROFILE_APPLIED:MTK_AUDIO_AMP_PROFILE_ABSENT));
-  C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS&&!DeviceState(ExpectedDevice)->Runtime);
-  RunThreads();C(AmplifierCloses==AmplifierOpens&&!FrameworkLive&&!PdoRefs);
   AttemptResult=MtkAudioAttemptOtherBuild;AttemptRetry=0;
  }
  // Adapter power: Start registers the runtime's IAdapterPowerManagement; a D0
@@ -992,7 +980,7 @@ int main(){
   At(1999);Settle();C(RenderCount()==2);
   AfeRegs[0x05c/4]=0x1234c0;At(2000);Await(3);D=RenderLast();
   C(D.Reason==MtkRenderDiagTimer&&D.Sequence==3&&D.MsSinceRun==2000&&D.AfeLatest.Ms==2000&&D.AmpLatest[0].Ms==2000);
-  C(D.AfeLatest.Status==0&&D.AfeLatest.Value[13]==0x1234c0&&D.AfeLatest.LaterCur==0x1234c0&&D.AfeLatest.LaterUs==2000);
+  C(D.AfeLatest.Status==0&&D.AfeLatest.Value[13]==0x1234c0&&D.AfeLatest.LaterCur==0x1234c0&&D.AfeLatest.LaterUs==15625); // the time that passed
   C(D.AmpLatest[1].Status==0&&D.AmpLatest[1].Valid==0xffff);
   auto PollWait=[](){const auto Timeout=LastTimeout.load();return Timeout<0&&Timeout>=-2500000LL;};
   for(unsigned I=0;I<20000&&!PollWait();I++)std::this_thread::sleep_for(std::chrono::microseconds(500));
@@ -1062,9 +1050,9 @@ int main(){
   Clock+=20000000;Await(13);D=RenderLast();
   C(D.Reason==MtkRenderDiagTimer&&AfeDiagReads==Found&&!D.AfeLatest.Valid&&!D.AfeLatest.LaterUs);
   C(D.AfeLatest.Status==(uint32_t)STATUS_DEVICE_NOT_READY&&D.PlatformCode==MtkAudioPlatformDomainOff);
-  // A fresh snapshot succeeds, then power goes away during the delay to CUR.
-  PlatformStatus=0;LoseDomainOnStall=true;
-  Clock+=20000000;Await(14);D=RenderLast();LoseDomainOnStall=false;
+  // A fresh snapshot succeeds, then power goes away during the wait to CUR.
+  PlatformStatus=0;LoseDomainOnSleep=true;
+  Clock+=20000000;Await(14);D=RenderLast();LoseDomainOnSleep=false;
   C(AfeDiagReads==Found+MTK_RENDER_DIAG_AFE_REGISTERS&&D.AfeLatest.Valid==0xffffffffu&&!D.AfeLatest.Status);
   C(!D.AfeLatest.LaterUs&&!D.AfeLatest.LaterCur&&D.PlatformCode==MtkAudioPlatformDomainOff);
   Found=AfeDiagReads;K.Observe(K.Context,KSSTATE_RUN,KSSTATE_PAUSE,STATUS_PENDING);
@@ -1073,9 +1061,9 @@ int main(){
   C(!RenderLast().AfeLatest.Valid&&RenderLast().AfeLatest.Status==(uint32_t)STATUS_DEVICE_NOT_READY);
   // FM: a change request from its owner writes reason 8 with the owner's
   // section and RUN snapshot; while it runs, its own timer (2 s from its RUN,
-  // then the render schedule) reads the FM registers with VUL2_CUR again
-  // 2 ms later for reason 9; once stopped, latest is the owner's read before
-  // the stop. The IRQ14 count and a refused notification are the ISR's.
+  // then the render schedule) reads the FM registers and VUL2_CUR once more
+  // for reason 9; once stopped, latest is the owner's read before the stop.
+  // The IRQ14 count and a refused notification are the ISR's.
   {
    C(FmChanged&&FmChangedContext);
    auto &H=B->Irq.Owner.Handler;
@@ -1099,11 +1087,11 @@ int main(){
    FmAt(2000);Await(17);D=RenderLast();
    C(D.Reason==MtkRenderDiagFmTimer&&D.Fm.MsSinceRun==2000&&D.FmLatest.Status==0&&D.FmLatest.Valid==0xffffffffu);
    C(D.FmLatest.Ms==2000&&D.FmLatest.Value[MTK_RENDER_DIAG_FM_CUR]==0x40000400&&D.FmLatest.Value[18]==0xa0d);
-   C(D.FmLatest.LaterCur==0x40000400&&D.FmLatest.LaterUs==2000&&!std::memcmp(&D.FmRun,&Mark,sizeof Mark));
+   C(D.FmLatest.LaterCur==0x40000400&&D.FmLatest.LaterUs==15625&&!std::memcmp(&D.FmRun,&Mark,sizeof Mark));
    C(AfeDiagReads==Reads+MTK_RENDER_DIAG_AFE_REGISTERS+1);
    FmAt(3999);Settle();C(RenderCount()==17);
-   LoseDomainOnStall=true;
-   FmAt(25000);Await(18);D=RenderLast();LoseDomainOnStall=false;PlatformStatus=0;
+   LoseDomainOnSleep=true;
+   FmAt(25000);Await(18);D=RenderLast();LoseDomainOnSleep=false;PlatformStatus=0;
    C(D.Reason==MtkRenderDiagFmTimer&&D.FmLatest.Ms==25000&&D.FmLatest.Valid==0xffffffffu);
    C(!D.FmLatest.LaterUs&&!D.FmLatest.LaterCur&&D.PlatformCode==MtkAudioPlatformDomainOff);
    Settle();C(RenderCount()==18); // one write for the missed steps
@@ -1148,11 +1136,11 @@ int main(){
   RunThreads();C(!FrameworkLive&&!PdoRefs&&!ThreadPins);
   PowerInOpen=false;EarlyThread=false;ResumeVerify=false;AfeResetWrites=0;KeepBoard=false;
  }
- // Stream release: once PortCls has released every exported object of a
- // stream (it closed the pin), the worker thread reclaims it under the
- // runtime's StreamLock and writes a Release record. NewStream, through the
- // runtime's provider, reclaims first itself and refuses while the previous
- // pin still holds anything. Counters and records follow every cycle.
+ // Stream release: once PortCls has released the exported stream (it closed
+ // the pin), the worker thread reclaims it under the runtime's StreamLock and
+ // writes a Release record. NewStream, through the runtime's provider,
+ // reclaims first itself and refuses while the previous pin still holds its
+ // stream. Counters and records follow every cycle.
  {
   std::memset(AfeRegs,0,sizeof AfeRegs);PowerInOpen=true;EarlyThread=true;AmpProfiled=true;ResumeVerify=true;KeepBoard=true;
   {std::lock_guard<std::mutex> L(RenderLock);Renders.clear();}
@@ -1181,31 +1169,36 @@ int main(){
    K.Observe(K.Context,From,To,STATUS_PENDING);if(From==KSSTATE_RUN)C(K.Stopped(K.Context)==0);
    K.Observe(K.Context,From,To,STATUS_SUCCESS);if(Record){Await(++N);C(RenderLast().Reason==MtkRenderDiagStop);}
   };
-  unsigned Released=0;
+  // PortCls' pin takes its sink out of the group and releases the stream when
+  // it closes; its destructor releases the group and the channel later.
+  auto Destroy=[](Pin &X){if(X.G)X.G->Release();if(X.D)X.D->Release();X={};};
+  auto Close=[&](Pin &X){X.S->Release();Destroy(X);};
+  unsigned Released=0;Pin Old;
   // Open, RUN, then the pin closes in STOP (after a normal stop), during RUN
-  // (no stop at all), in PAUSE or in ACQUIRE; PortCls removes its service
-  // sink itself on even cycles, the reclaim removes it on odd ones.
+  // (no stop at all), in PAUSE or in ACQUIRE. On odd cycles the next pin is
+  // open before the closed one is destroyed.
   for(unsigned Cycle=0;Cycle<60;Cycle++){
    const unsigned Kind=Cycle%4;
+   if(Cycle&1)Destroy(Old);
    auto Creates=F->Creates;auto X=Open(STATUS_SUCCESS);C(F->Creates==Creates+1&&!F->CreateFailures);
-   RelSink Sink;C(X.G==&RelG&&X.G->AddMember(&Sink)==STATUS_SUCCESS&&RelG.Member.load()==&Sink);
+   Destroy(Old);C(RelS.Refs==2&&RelD.Refs==2&&RelG.Refs==2);
+   RelSink Sink;C(X.D==&RelD&&X.G==&RelG&&X.G->AddMember(&Sink)==STATUS_SUCCESS&&RelG.Member.load()==&Sink);
    Run();
    KSSTATE At=KSSTATE_RUN;
    if(Kind==0){Step(KSSTATE_RUN,KSSTATE_PAUSE,true);Step(KSSTATE_PAUSE,KSSTATE_ACQUIRE,false);Step(KSSTATE_ACQUIRE,KSSTATE_STOP,true);At=KSSTATE_STOP;}
    if(Kind==2){Step(KSSTATE_RUN,KSSTATE_PAUSE,true);At=KSSTATE_PAUSE;}
    if(Kind==3){Step(KSSTATE_RUN,KSSTATE_PAUSE,true);Step(KSSTATE_PAUSE,KSSTATE_ACQUIRE,false);At=KSSTATE_ACQUIRE;}
    ReclaimAt=At;
-   X.G->RemoveMember(&Sink);X.G->Release();
    auto Reclaimed=Reclaims.load();auto Observes=AmpObserves.load();auto Downs=AmpDowns;
-   X.S->Release();Settle();
-   C(Reclaims==Reclaimed&&F->Published&&RenderCount()==N); // the pin still holds its DMA channel
-   X.D->Release(); // the last exported object wakes the reclaim thread
+   X.G->RemoveMember(&Sink);Settle();
+   C(Reclaims==Reclaimed&&F->Published&&RenderCount()==N); // the pin still holds its stream
+   X.S->Release(); // wakes the reclaim thread
    Await(++N);auto D=RenderLast();
    C(D.Reason==MtkRenderDiagRelease&&D.StreamReleases==++Released&&(D.ReleaseState&0xffu)==(uint32_t)At&&!(D.ReleaseState>>8));
    C(!(D.Flags&(MTK_RENDER_DIAG_RUNNING|MTK_RENDER_DIAG_SPEAKER_ON))&&D.MsSinceRun==MTK_RENDER_DIAG_NO_TIME&&D.State==(uint32_t)At);
    C(D.StreamCreates==(uint32_t)Creates+1&&!D.StreamCreateFailures&&!D.ErrorWhere);
    C(Reclaims==Reclaimed+1&&!F->Published&&!F->Stream&&!RelG.Member.load()&&Sink.Refs==1);
-   C(RelS.Refs==1&&RelD.Refs==1&&RelG.Refs==1);
+   C(RelS.Refs==1&&RelD.Refs==2&&RelG.Refs==2);Old=X;
    if(Kind==1){
     // Left running: one last look while the ring still existed, then the
     // speaker path is switched off by the stream's close.
@@ -1213,6 +1206,7 @@ int main(){
     C(D.Buffer.Bytes==960&&D.Buffer.Peak==1477&&D.Buffer.NonZero==160);
    }else C(AmpObserves==Observes&&AmpDowns==Downs);
   }
+  Destroy(Old);C(RelD.Refs==1&&RelG.Refs==1);
   // A second pin while the first still holds its stream is refused (and
   // written); once the first is released, the next open succeeds.
   auto First=Open(STATUS_SUCCESS);Run();
@@ -1220,7 +1214,7 @@ int main(){
   C(D.Reason==MtkRenderDiagNewStream&&D.StreamCreateFailures==1&&D.ErrorWhere==MTK_RENDER_DIAG_WHERE_NEW_STREAM&&F->Published);
   // Final release of a running pin observes the same diagnostic guard.
   auto ReadsBeforeRelease=AfeDiagReads.load();PlatformStatus=STATUS_DEVICE_NOT_READY;
-  ReclaimAt=KSSTATE_RUN;First.S->Release();First.D->Release();First.G->Release();
+  ReclaimAt=KSSTATE_RUN;Close(First);
   Await(++N);C(RenderLast().Reason==MtkRenderDiagRelease&&RenderLast().StreamReleases==++Released);
   C(AfeDiagReads==ReadsBeforeRelease&&RenderLast().AfeLatest.Status==(uint32_t)STATUS_DEVICE_NOT_READY);
   PlatformStatus=0;
@@ -1231,7 +1225,7 @@ int main(){
   std::thread Opener([&]{C(P.Create(P.Context,nullptr,nullptr,&Third.S,&Third.D,&Third.G)==STATUS_SUCCESS);});
   while(!InCreate.load())std::this_thread::yield();
   auto Before=Reclaims.load();ReclaimAt=KSSTATE_STOP;
-  Second.S->Release();Second.D->Release();Second.G->Release();Settle();
+  Close(Second);Settle();
   C(Reclaims==Before&&F->Published);
   HoldCreate=false;Opener.join();
   Await(++N);D=RenderLast();
@@ -1240,7 +1234,7 @@ int main(){
   // A failed stop keeps the stream and is retried by the worker thread,
   // written once; NewStream meanwhile is refused. Success is written again.
   Run();ReclaimAt=KSSTATE_RUN;ReclaimStatus=STATUS_DEVICE_DATA_ERROR;Before=Reclaims;
-  Third.S->Release();Third.D->Release();Third.G->Release();
+  Close(Third);
   Await(++N);D=RenderLast();
   C(D.Reason==MtkRenderDiagRelease&&D.StreamReleases==Released&&(D.ReleaseState>>8)==1&&(D.ReleaseState&0xffu)==(uint32_t)KSSTATE_RUN);
   C(D.ErrorWhere==MTK_RENDER_DIAG_WHERE_RELEASE&&D.ErrorStatus==(uint32_t)STATUS_DEVICE_DATA_ERROR&&D.ErrorLocation==(uint32_t)KSSTATE_RUN);
@@ -1257,7 +1251,7 @@ int main(){
   C(PowerObject);auto Power=static_cast<IAdapterPowerManagement *>(PowerObject);
   POWER_STATE D0={},D3={};D0.DeviceState=PowerDeviceD0;D3.DeviceState=PowerDeviceD3;
   auto Last=Open(STATUS_SUCCESS);ReclaimAt=KSSTATE_STOP;Power->PowerChangeState(D3);C(B->Mapping.Mapping.AccessClosed);
-  Before=Reclaims;Last.S->Release();Last.D->Release();Last.G->Release();Settle();
+  Before=Reclaims;Close(Last);Settle();
   C(Reclaims==Before&&F->Published&&RenderCount()==N);
   Power->PowerChangeState(D0);C(!B->Mapping.Mapping.AccessClosed);
   Await(++N);C(RenderLast().StreamReleases==++Released&&RenderLast().StreamCreates==66u&&RenderLast().StreamCreateFailures==2u);
@@ -1385,7 +1379,7 @@ int main(){
  *Slot={};Device.DeviceExtension=Extension;CloseStatus=STATUS_DEVICE_NOT_READY;PublishFixture=true;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_DEVICE_NOT_READY&&Slot->Runtime&&PublicS);
  PublishFixture=false;auto OwnerRef=LastBoard->Parent;OwnerRef->AddRef(); // late sink-like Parent reference
- // A provider admitted before proxy publication must block STOP/withdraw.
+ // A NewStream admitted before its stream is published must block STOP/withdraw.
  alignas(MtkWaveCyclicMiniport) unsigned char FakeMiniport[sizeof(MtkWaveCyclicMiniport)]={};
  LastBoard->Port.Miniport=reinterpret_cast<MtkWaveCyclicMiniport *>(FakeMiniport);
  auto BeforeQuiesce=MiniportQuiesces;auto BeforeStop=Closes;auto BeforeWithdraw=Withdraws;
@@ -1398,7 +1392,7 @@ int main(){
  auto Task=HostThreads.back();HostThreads.clear();std::atomic<bool> Exited{false};
  std::thread Retired([&]{Task->Routine(Task->Context);Exited=true;});
  C(!Exited);CpuCloseBlocked=true;auto CallsBefore=CpuCloseCalls.load();
- Irql=DISPATCH_LEVEL;PublicS->Release();PublicD->Release();Irql=0;
+ Irql=DISPATCH_LEVEL;PublicS->Release();Irql=0;
  while(CpuCloseCalls==CallsBefore)std::this_thread::yield();
  // NOT_READY must sleep, rather than quarantine or self-signal a retry loop.
  OwnerRef->AddRef();OwnerRef->Release();
@@ -1413,7 +1407,7 @@ int main(){
  CpuCloseBlocked=false;
  // Export refs may have drained, but Parent refs still protect the Runtime.
  C(!Exited);Irql=DISPATCH_LEVEL;OwnerRef->Release();Irql=0;
- Retired.join();C(Exited&&!PdoRefs&&R.Refs==1&&FixtureS.Refs==1&&FixtureD.Refs==1);
+ Retired.join();C(Exited&&!PdoRefs&&R.Refs==1&&FixtureS.Refs==1);
  ThreadPins--;delete Task;DispatchStatus=0;CloseStatus=0;Device.DeviceExtension=Extension;
  // Quarantine deliberately retains lifetime indefinitely. Isolate its fixture
  // in a child so the parent test never pretends to release unproved hardware.

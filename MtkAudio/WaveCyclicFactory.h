@@ -7,18 +7,17 @@ struct MTK_WAVECYCLIC_STREAM_CONTRACT {
  void *Context;
  NTSTATUS (*Access)(void *),(*Remove)(void *),(*Prepare)(void *),(*Ready)(void *),(*Stopped)(void *);
  NTSTATUS (*DrainExports)(void *);
- // Optional real export owner: borrowed internal interfaces -> independently
- // retained public interfaces. Failure leaves no live output references.
- NTSTATUS (*Publish)(void *,PMINIPORTWAVECYCLICSTREAM,PDMACHANNEL,
-  PMINIPORTWAVECYCLICSTREAM *,PDMACHANNEL *)=nullptr;
+ // Optional real export owner: the borrowed internal stream -> an
+ // independently retained public stream. Failure leaves no output reference.
+ NTSTATUS (*Publish)(void *,PMINIPORTWAVECYCLICSTREAM,PMINIPORTWAVECYCLICSTREAM *)=nullptr;
  // Optional diagnostics, neither can change a result: a SetState observer
  // bound to every created stream (MtkWaveCyclicStream::BindObserver), and a
  // PASSIVE notification at the end of every NewStream with its status.
  void (*Observe)(void *,KSSTATE,KSSTATE,NTSTATUS)=nullptr;
  void (*Created)(void *,NTSTATUS)=nullptr;
  // Optional with Publish, required for MtkWaveCyclicFactoryReclaim: ends the
- // publication once its consumer released every exported object (Publish's
- // MtkAudioExportRecycle). STATUS_DEVICE_BUSY while any is still held.
+ // publication once its consumer released the exported stream (Publish's
+ // MtkAudioExportRecycle). STATUS_DEVICE_BUSY while it is still held.
  NTSTATUS (*RecycleExports)(void *)=nullptr;
  // Optional, PASSIVE, cannot change a result: inside every Reclaim that found
  // the consumer gone, once before the stream is stopped and its buffer freed
@@ -61,10 +60,13 @@ struct MTK_WAVECYCLIC_FACTORY {
  * CPU/service rundown complete BEFORE IRQ teardown. It does not wait for export
  * references or free the channel/Port. The integrating owner MUST call final
  * Close from its post-IRQ DetachStreams path before unmapping/releasing storage.
- * DrainExports checks that device-facing calls and the exported stream and DMA
- * channel references have drained. Failed Close retains ownership and blocks
- * another stream. NewStream reclaims the previous stream after those references
- * drain. It returns a separate COM reference to the IRQ-owned service group.
+ * DrainExports checks that device-facing calls and the exported stream's
+ * references have drained. Failed Close retains ownership and blocks another
+ * stream. NewStream reclaims the previous stream after those references drain.
+ * It returns separate COM references to the PortCls DMA channel and to the
+ * IRQ-owned service group. The pin uses neither after releasing the stream
+ * (portcls.sys CPortPinWaveCyclic::Close); its destructor, which may run after
+ * the next NewStream, only drops these references.
  * Create failures publish no outputs, including cleanup failures; retained
  * unpublished stream is reachable here until Close succeeds. Successfully
  * cleaned unpublished creation failures keep the initialized factory usable for
@@ -77,13 +79,13 @@ MTK_WAVECYCLIC_MINIPORT_PROVIDER MtkWaveCyclicFactoryProvider(MTK_WAVECYCLIC_FAC
 NTSTATUS MtkWaveCyclicFactoryQuiesce(MTK_WAVECYCLIC_FACTORY *);
 NTSTATUS MtkWaveCyclicFactoryClose(MTK_WAVECYCLIC_FACTORY *);
 /* PASSIVE, serialized by the owner with NewStream, Quiesce and Close. When
- * the published stream's consumer has released every exported object (PortCls
- * closed the pin), in whatever state it left the stream: ends the publication
+ * the published stream's consumer has released the exported stream (PortCls
+ * closed the pin), in whatever state it left it: ends the publication
  * (RecycleExports), executes the stream's Close (stock DL1 STOP and provider
  * Remove, as at device stop), closes IRQ notification submission,
  * then releases the stream and its DMA channel/buffer so the next NewStream
  * can create a new one. Success when nothing is published; STATUS_DEVICE_BUSY,
- * with no change, while the consumer still holds an object; NOT_READY after
+ * with no change, while the consumer still holds the stream; NOT_READY after
  * Quiesce/Close began or without RecycleExports. Any other failure keeps the
  * stream, its buffer and the publication for a later retry (Reclaim, the next
  * NewStream, or device stop) and refuses new streams meanwhile. */

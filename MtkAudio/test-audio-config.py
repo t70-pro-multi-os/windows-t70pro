@@ -75,7 +75,7 @@ assert not any('aw882xx_acf.bin' in line for line in active)
 assert [line.strip() for line in inf.splitlines() if line.startswith(';optional-acf ')] == [
     ';optional-acf aw882xx_acf.bin=1', ';optional-acf aw882xx_acf.bin']
 driver_ver = [line.split('=', 1)[1].strip() for line in inf.splitlines() if line.startswith('DriverVer=')]
-assert driver_ver == ['12/22/2026,0.3.3.17']
+assert driver_ver == ['12/22/2026,0.3.3.18']
 assert [line for line in active if 'acpi\\' in line] == [r'%description%=install,acpi\hana67ad']
 # Core PortCls/KS registration belongs to the model's actual DDInstall.
 install = inf.split('[Install.NT]', 1)[1].split('[', 1)[0]
@@ -254,6 +254,14 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     str(root/'AudioDomainOwner.cpp'),str(root/'AudioDomainOwnerTest.cpp'),
                     '-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
+
+    # Headset PCM client: WCN0's functions run only while a file on it is open.
+    exe = Path(tmp) / 'HfpWcnTest'
+    compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    '-I'+str(root/'Tests/include'), str(root/'HfpWcnTest.cpp'),
+                    '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
 
     render_diag = Path(tmp)/'AudioRenderDiag.o'
     compile_test(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -507,7 +515,7 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
         subprocess.run([str(exe)], check=True)
 
     # Microphone uplink: the stock codec/AFE sequences, the VUL12 memif and
-    # IRQ13 trigger, the MTKAIF pin check, its records and attempt marker,
+    # IRQ13 trigger, the MTKAIF pin check, its records and the FM capture's,
     # and the PMIC client and codec handle driving the firmware broker core
     # over a WACS model.
     silicon = root.parents[1]/'Silicon/MediaTek/MediaTekPkg'
@@ -607,9 +615,9 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                         *[str(root/(x+'.c')) for x in sources], '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 
-    # Attempt markers of the speaker and the microphone: the bounded retry
-    # policy on a model of the Device Parameters key, compiled for the build
-    # value build.py derives from the INF.
+    # Attempt markers of the speaker, the microphone and the FM capture on a
+    # model of the Device Parameters key, compiled for the build value build.py
+    # derives from the INF.
     spec = importlib.util.spec_from_file_location('mtkaudio_build', root/'build.py')
     build_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(build_module)
