@@ -24,8 +24,9 @@ NETCX = "2.5"
 MBBCX = "1.0"
 PLATFORM = ROOT / "Silicon/MediaTek/MediaTekPkg/Include"
 SOURCES = (
-    "MdmDevice", "MdmControl", "MdmData", "MdmFs", "FsTransport", "CcciCcifCore", "CcifHif", "CcciRing",
-    "LkCcciTags", "MdSmem", "MdRuntime", "MdPower", "MdBoot", "MdRpc", "MbimCore", "AtEngine",
+    "MdmDevice", "MdmControl", "MdmData", "MdmFs", "MdmDisk", "MdmBattery", "MdmPlatform", "FsTransport",
+    "FsServer", "CcciCcifCore", "CcifHif", "CcciRing", "LkCcciTags", "MdCcb", "MdSmem", "MdRuntime", "MdPower",
+    "MdBoot", "MdRpc", "MdException", "MdImage", "Ext4Read", "MbimCore", "AtEngine",
     "DpmaifDescriptor", "DpmaifRing", "DpmaifHwCore", "DpmaifTxPacket", "DpmaifSgCore",
     "DpmaifWdmDma",
 )
@@ -87,8 +88,9 @@ def main():
         parser.error("unexpected driver binding in MtkMdm.inf")
     sources = [PORT / f"{name}.c" for name in SOURCES]
     inputs = [*sources, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
-              WINDOWS / "Tools/T70DriverTrace.h", PORT / "Tests/MdmDataIoTest.c",
-              PORT / "Tests/MdSmemFailureTest.c",
+              WINDOWS / "MtkSpm/PmicInterface.h", WINDOWS / "Tools/T70DriverTrace.h",
+              *[PORT / f"Tests/{name}.c" for name in ("MdmDataIoTest", "MdSmemFailureTest", "MdmControlTest",
+                                                       "MdmDeviceTest")],
               *[PLATFORM / "Library" / f"Mtk{name}.h" for name in
                 ("MdPrm", "CcciMemoryHandoff", "CcciRuntimeHandoff")], inf, Path(__file__).resolve(), *libs]
     if args.test_cooling:
@@ -116,37 +118,30 @@ def main():
             run(*flags, "/Tc" + str(source), "/Fo" + str(obj))
             objects.append(obj)
 
-        if args.test_cooling:
-            test = work / "MdmCoolingTest.exe"
+        tests = {}
+
+        def emulate(label, *names):
+            """Link the test, which is the first name, with production sources and run it."""
             test_objects = []
-            for path in [PORT / "Tests/MdmCoolingTest.c", PORT / "CcifHif.c",
-                         PORT / "CcciRing.c", PORT / "CcciCcifCore.c"]:
-                obj = work / ("test-" + path.stem + ".obj")
-                run(*flags, "/GS-", "/Gw", "/Tc" + str(path), "/Fo" + str(obj))
+            for name in names:
+                obj = work / f"{Path(names[0]).stem}-{Path(name).stem}.obj"
+                run(*flags, "/GS-", "/Gw", "/Tc" + str(PORT / f"{name}.c"), "/Fo" + str(obj))
                 test_objects.append(obj)
+            test = work / f"{Path(names[0]).stem}.exe"
             run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
-                "/entry:TestMain", "/opt:ref", "/out:" + str(test), *test_objects, KM/"libcntpr.lib")
-            test_arm64(test, "MdmCoolingTest.c", "modem cooling callback and CCIF queue")
+                "/entry:TestMain", "/opt:ref", "/out:" + str(test), *test_objects, KM / "libcntpr.lib")
+            test_arm64(test, f"{names[0]}.c", label)
+            tests[label] = sha(test)
 
-        data_test = work / "MdmDataIoTest.exe"
-        data_objects = []
-        for path in [PORT / "Tests/MdmDataIoTest.c", PORT / "DpmaifHwCore.c"]:
-            obj = work / ("data-test-" + path.stem + ".obj")
-            run(*flags, "/GS-", "/Gw", "/Tc" + str(path), "/Fo" + str(obj))
-            data_objects.append(obj)
-        run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
-            "/entry:TestMain", "/opt:ref", "/out:" + str(data_test), *data_objects, KM/"libcntpr.lib")
-        test_arm64(data_test, "MdmDataIoTest.c", "MtkMdm DPMAIF I/O and power lease contracts")
-
-        smem_test = work / "MdSmemFailureTest.exe"
-        smem_objects = []
-        for path in [PORT / "Tests/MdSmemFailureTest.c", PORT / "MdSmem.c", PORT / "LkCcciTags.c"]:
-            obj = work / ("smem-test-" + path.stem + ".obj")
-            run(*flags, "/GS-", "/Gw", "/Tc" + str(path), "/Fo" + str(obj))
-            smem_objects.append(obj)
-        run("lld-link", "/nologo", "/machine:arm64", "/subsystem:native", "/nodefaultlib",
-            "/entry:TestMain", "/opt:ref", "/out:" + str(smem_test), *smem_objects, KM/"libcntpr.lib")
-        test_arm64(smem_test, "MdSmemFailureTest.c", "MtkMdm shared-memory layout diagnostics")
+        if args.test_cooling:
+            emulate("modem cooling callback and CCIF queue", "Tests/MdmCoolingTest", "CcifHif", "CcciRing",
+                    "CcciCcifCore")
+        emulate("DPMAIF I/O and power lease", "Tests/MdmDataIoTest", "DpmaifHwCore")
+        emulate("shared-memory layout diagnostics", "Tests/MdSmemFailureTest", "MdSmem", "MdCcb", "LkCcciTags")
+        emulate("modem start, services, exception and stop", "Tests/MdmControlTest", "MdBoot", "MdPower",
+                "MdException", "MdRpc", "MdRuntime", "MdSmem", "MdCcb", "LkCcciTags", "CcifHif", "CcciRing",
+                "CcciCcifCore", "FsTransport", "FsServer")
+        emulate("driver object, modem thread and stop order", "Tests/MdmDeviceTest", "MdException")
 
         package = work / "package"
         package.mkdir()
@@ -158,13 +153,14 @@ def main():
             "/map:" + str(linkmap), *objects, *libs)
         info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
         required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "WdfVersionBind",
-                    "WdfVersionBindClass", "ExGetPrmInterface", "IoGetDeviceInterfaces", "IoGetDeviceDirectory", "IoGetDmaAdapter", "IoOpenDeviceRegistryKey", "ZwSetValueKey", "ZwFlushKey")
+                    "WdfVersionBindClass", "ExGetPrmInterface", "IoGetDeviceInterfaces", "IoGetDeviceDirectory", "IoGetDmaAdapter", "IoOpenDeviceRegistryKey", "ZwSetValueKey")
         missing = [symbol for symbol in required if symbol not in info]
         if missing:
             raise ValueError("Missing PE fields or imports " + ", ".join(missing))
         symbols = linkmap.read_text()
         for name in ("MbbDriverGlobals", "NetDriverGlobals", "MbimCoreAtReceive",
-                     "MtkCcifHifWriteHandshake2", "MtkCcifThermalUpdate", "MtkDpmaifV1ServiceInterrupt"):
+                     "MtkCcifHifWriteHandshake2", "MtkCcifThermalUpdate", "MtkDpmaifV1ServiceInterrupt",
+                     "MtkMdExceptionRun", "MdmFsServe", "MdmRpcReply", "MdmDiskLoadDrdi", "MdmDiskImportNvram"):
             if name not in symbols:
                 raise ValueError(f"Missing runtime path in PE link map: {name}")
         if hashes != {str(path.relative_to(ROOT)): sha(path) for path in inputs}:
@@ -172,14 +168,7 @@ def main():
         shutil.copyfile(inf, package / inf.name)
         version = {"hardware_id": r"ACPI\HANA67B8", "signed": False,
                    "frameworks": {"KMDF": "1.33", "MBBCx": MBBCX, "NetAdapterCx": NETCX},
-                   "inputs": hashes, "output": {path.name: sha(path) for path in package.iterdir()}}
-        version["dpmaif_io_test"] = {"status": "pass", "scope": "ARM64 queue plan, doorbell, TX consumers and power lease failure with simulated providers",
-                                      "sha256": sha(data_test)}
-        version["smem_failure_test"] = {"status": "pass", "scope": "ARM64 shared-memory layout diagnostics",
-                                        "sha256": sha(smem_test)}
-        if args.test_cooling:
-            version["thermal_test"] = {"status": "pass", "scope": "ARM64 callbacks, simulated CCIF",
-                                       "sha256": sha(test)}
+                   "emulated_tests_passed": tests, "inputs": hashes, "output": {path.name: sha(path) for path in package.iterdir()}}
         (package / "verification.json").write_text(json.dumps(version, indent=2) + "\n")
         shutil.copytree(package, out)
     print(f"MtkMdm ARM64 MBBCx driver linked: {out}")

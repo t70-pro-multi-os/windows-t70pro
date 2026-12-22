@@ -14,6 +14,7 @@ memory_map=(root/'Platforms/Teclast/t70proPkg/Library/MemoryMapLib/MemoryMapLib.
 acpi_dir=root/'Silicium-ACPI/Platforms/Teclast/t70pro'
 modem_asl=(acpi_dir/'Modem.asl').read_text()
 mdm_inf=(here/'MtkMdm.inf').read_text()
+mdm_device=(here/'MdmDevice.c').read_text()
 memory_ranges=[]
 for source_path in sorted(acpi_dir.glob('*.asl')):
     source_text=re.sub(r'//.*$', '', source_path.read_text(), flags=re.M)
@@ -63,6 +64,8 @@ checks={
                  for p in acpi_dir.glob('*.asl'))
      and 'Modem.asl' in (acpi_dir/'AcpiTables.inf').read_text()
      and 'Cellular.asl' not in (acpi_dir/'AcpiTables.inf').read_text()),
+ 'mdm_data_path_has_its_control_and_interface':all(v in mdm_device for v in (
+     'D->Data.Control = &D->Control;','MdmDataSetInterface(&D->Data, Session, Info->Interface);')),
  'net_setup_class':'Class=Net' in inf and 'ClassGuid={4D36E972-E325-11CE-BFC1-08002BE10318}' in inf,
  'acpi_hana6797_binding':'ACPI\\HANA6797' in inf and
      re.search(r'Device\s*\(DPM0\).*?Name\s*\(_HID,\s*\"HANA6797\"\)',asl,re.S) is not None,

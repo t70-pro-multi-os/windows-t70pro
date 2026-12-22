@@ -19,7 +19,8 @@ typedef enum {
     MdmDiagStageReady = 11,
     MdmDiagStageServiceFault = 12,
     MdmDiagStagePreparePowerPdo = 13,
-    MdmDiagStageStartDeviceBusy = 14
+    MdmDiagStageStartDeviceBusy = 14,
+    MdmDiagStageBootImport = 15 /* the NVRAM copy and md1drdi, or the wait for the disk */
 } MDM_DIAG_STAGE;
 
 typedef enum {
@@ -29,7 +30,7 @@ typedef enum {
     MdmDiagSubHifCcifClocks = 3,
     MdmDiagSubHifCcifReset = 4,
     MdmDiagSubHifDpmaifClocks = 5,
-    MdmDiagSubHifDpmaifReset = 6,
+    MdmDiagSubHifDpmaifReset = 6, /* MtkMdm <= 0.1.5.24 only: stock resets at the stop */
     MdmDiagSubHifDpmaifWakeup = 7,
     MdmDiagSubHifSramReset = 8,
     MdmDiagSubHifStartData = 9,
@@ -54,7 +55,8 @@ typedef enum {
     MdmDiagSmemNormal = 1,
     MdmDiagSmemException = 2,
     MdmDiagSmemPlan = 3, /* MtkMdm <= 0.1.5.14 clear plan only */
-    MdmDiagSmemSpan = 4  /* MtkMdm <= 0.1.5.14 clear plan only */
+    MdmDiagSmemSpan = 4, /* MtkMdm <= 0.1.5.14 clear plan only */
+    MdmDiagSmemCcb = 5
 } MDM_DIAG_SMEM_REASON;
 
 typedef struct {
@@ -72,22 +74,44 @@ typedef struct {
     uint32_t FirstPowerReleaseFailureStatus;
     uint32_t BootResult;
     uint32_t RuntimeStatus;
+    uint32_t RuntimeBuildStatus; /* MTK_MD_RT_STATUS; ~0 = no memory region or seed */
     uint32_t BootState;
     uint32_t BootDetail;
     uint32_t PowerStep;
     uint32_t PowerStatus;
     uint32_t LastValue;
     uint32_t BromResult;
-    uint32_t BootStatus0;
+    uint32_t BootStatus0;       /* before the first power-off */
+    uint32_t BootStatus1;
+    uint32_t ColdOffStep;
+    uint32_t ReleaseStatus0;    /* right after the boot slave enable */
+    uint32_t ReleaseStatus1;
     uint32_t SmemReason;
-    uint32_t SmemPlanResult;
-    uint32_t SmemIndex;
     uint32_t SmemRegion;
     uint64_t SmemBase;
     uint32_t SmemBytes;
     uint32_t BootRailsStatus;
     uint32_t Hs1Bytes;
+    uint32_t Hs1TimeDetail;     /* ms from the release to handshake 1 */
+    uint32_t WaitTimeDetail;    /* ms from the release to handshake 2 or failure */
     uint32_t ExceptionChannels;
+    uint32_t ForceAssertReason; /* MD_FORCE_ASSERT_TYPE this driver raised */
+    uint32_t SequenceGapDetail; /* channel << 16 | last good number */
+    uint32_t RingErrorStatus;   /* queue << 16 | MTK_CCIF_HIF_STATUS */
+    uint32_t SystemMessageDetail; /* the last one without a handler */
+    uint32_t NvImportStatus;    /* MdmDiskImportNvram */
+    uint32_t NvImportCount;
+    uint64_t FsRequestFlags;    /* bit = op - 0x1001 */
+    uint32_t FsRequestCount;
+    uint32_t FsRejectedCount;
+    uint32_t FsLastRequest;
+    uint32_t FsFailedRequest;
+    uint32_t FsFailedStatus;
+    uint32_t RpcRequestFlags;   /* bit = op - 0x4001 */
+    uint32_t RpcLastRequest;
+    uint32_t RpcRefusedRequest;
+    uint32_t DrdiStatus;        /* 1 = copied, ~0 = refused */
+    uint32_t DrdiLoadStatus;    /* MdmDiskLoadDrdi */
 } MDM_DIAG;
 
 static inline uint32_t MdmDiagStageFromBootState(uint32_t BootState)

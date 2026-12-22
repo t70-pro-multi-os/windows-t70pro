@@ -20,7 +20,8 @@
 typedef struct {
     WDFDEVICE Device;
     WDFWAITLOCK ControlLock;
-    WDFWORKITEM BootWork, ServiceWork;
+    HANDLE Thread; /* ModemThread, from D0 entry to D0 exit */
+    WDFWORKITEM ServiceWork;
     WDFTIMER Timer;
     WDFINTERRUPT Irqs[4];
     PDEVICE_OBJECT PowerPdo;
@@ -31,15 +32,18 @@ typedef struct {
     ULONGLONG CoolingRetryMs;
     MDM_DATA Data;
     MBIM_CORE Mbim;
+    MBIM_CORE_SNAPSHOT MbimSeen; /* as recorded in the registry */
+    MDM_DATA_SNAPSHOT DataSeen;
+    volatile LONG Recording;
     KSPIN_LOCK ObjectLock;
     NETADAPTER Adapters[MDM_MAX_SESSIONS];
     NETPACKETQUEUE RxQueues[MDM_MAX_SESSIONS], TxQueues[MDM_MAX_SESSIONS];
-    volatile LONG Active, Ready, Removed, Response, SessionMask, LinkChanged;
+    volatile LONG Active, Ready, Response, SessionMask, LinkChanged;
     volatile LONG RxArmed[MDM_MAX_SESSIONS], TxArmed[MDM_MAX_SESSIONS];
 } MDM_DEVICE;
 
 /* Windows may request cooling while the modem is asleep. Publish only
- * the desired reduction here. The existing passive worker owns CCIF. */
+ * the desired reduction here. The modem thread owns CCIF. */
 static DEVICE_PASSIVE_COOLING MdmPassiveCooling;
 static VOID MdmPassiveCooling(PVOID Context, ULONG Percentage)
 {
@@ -50,7 +54,7 @@ static VOID MdmPassiveCooling(PVOID Context, ULONG Percentage)
 
 static VOID ServiceCooling(MDM_DEVICE *D, ULONGLONG Now)
 {
-    if (!D->Active || !D->Ready || D->Removed || D->Control.Stopping ||
+    if (!D->Active || !D->Ready || D->Control.Stopping ||
         D->Control.Boot.State != MtkMdBootReady || Now < D->CoolingRetryMs)
         return;
     ULONG Reduction = (ULONG)InterlockedCompareExchange(&D->CoolingReduction, 0, 0);

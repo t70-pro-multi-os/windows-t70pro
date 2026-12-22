@@ -1,0 +1,741 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Run the production driver object, from DriverEntry to the release of its
+ * resources, on a model of the frameworks. The control plane, the data path and
+ * the MBIM core are stubs that check how they are called. What another processor
+ * does meanwhile is called from the waits and from the stubs. */
+#include <ntifs.h>
+#include "../MdmDeviceContext.h"
+
+#define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+#define RUN(x) do { const int Line = (x); if (Line) return Line; } while (0)
+#define MUST(x) do { if (!(x) && !Broken) Broken = __LINE__; } while (0) /* a rule of the model */
+
+#define DEVICE ((WDFDEVICE)1)
+#define ITEM ((WDFWORKITEM)2)
+#define TIMER ((WDFTIMER)3)
+#define LOCK ((WDFWAITLOCK)4)
+#define THREAD ((HANDLE)5)
+#define KEY ((HANDLE)6)
+#define PDO ((PDEVICE_OBJECT)7)
+#define PROVIDER ((PDEVICE_OBJECT)8)
+#define LINE(Slot) ((WDFINTERRUPT)(ULONG_PTR)(16 + (Slot)))
+
+static MDM_DEVICE Model;
+static uint64_t Clock;
+static int Broken; /* the line of the first MUST that failed */
+static char Order[32];
+static unsigned Steps;
+static PFN_WDF_DRIVER_DEVICE_ADD Add;
+static WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
+static PFN_WDF_WORKITEM Work;
+static PFN_WDF_TIMER Tick;
+static struct { PFN_WDF_INTERRUPT_ISR Isr; PFN_WDF_INTERRUPT_DPC Dpc; ULONG_PTR Context; } Irq[4];
+static CM_PARTIAL_RESOURCE_DESCRIPTOR Resources[13];
+static PKSTART_ROUTINE Thread;
+static PVOID ThreadContext;
+static BOOLEAN OnThread, Ended, Locked, TimerOn, Queued, Dpc;
+static unsigned Lines, Mapped, References, Waits, Starts, Services, DataPasses, Ticks, Wakes, FaultAt, Values;
+static MBIM_CORE_MODEM_STATE Modem;
+static NTSTATUS ThreadResult, StartResult, DataResult, PowerResult, ResetResult;
+static void (*OnWait)(void), (*OnReady)(void), (*OnException)(void);
+static struct { PCWSTR Name; ULONGLONG Value; } Registry[256];
+
+static void Step(char What)
+{
+    if (Steps < sizeof(Order) - 1 && (!Steps || Order[Steps - 1] != What))
+        Order[Steps++] = What;
+}
+
+static BOOLEAN Saw(const char *Expected)
+{
+    const BOOLEAN Same = !strncmp(Order, Expected, sizeof(Order));
+    RtlZeroMemory(Order, sizeof(Order));
+    Steps = 0;
+    return Same;
+}
+
+static BOOLEAN SameName(PCWSTR A, PCWSTR B)
+{
+    while (*A && *A == *B)
+        ++A, ++B;
+    return *A == *B;
+}
+
+static ULONGLONG Recorded(PCWSTR Name)
+{
+    for (unsigned I = 0; I < Values; ++I)
+        if (SameName(Registry[I].Name, Name))
+            return Registry[I].Value;
+    return MAXULONGLONG;
+}
+
+static void Nothing(void) {}
+
+/* A timer tick, and the work item that anything has queued. */
+static void Elsewhere(void)
+{
+    const BOOLEAN Outer = OnThread;
+    OnThread = FALSE;
+    if (TimerOn)
+        Tick(TIMER);
+    while (Queued) {
+        Queued = FALSE;
+        Work(ITEM);
+    }
+    OnThread = Outer;
+}
+
+static void RunThread(void)
+{
+    MUST(Thread && !Ended && !OnThread);
+    OnThread = TRUE;
+    Thread(ThreadContext);
+    OnThread = FALSE;
+    MUST(Ended);
+}
+
+/* The first steps of a stop on another processor; the rest waits for the thread. */
+static void StopBegins(void)
+{
+    Model.Active = 0;
+    MdmControlCancel(&Model.Control);
+}
+
+/* ---- Kernel ------------------------------------------------------------- */
+
+static KIRQL Irql(void) { return PASSIVE_LEVEL; }
+static ULONG Print(ULONG Component, ULONG Level, ...) { (void)Component; (void)Level; return 0; }
+static PVOID NoPool(void) { return NULL; }
+static NTSTATUS Unexpected(void) { MUST(FALSE); return STATUS_NOT_IMPLEMENTED; }
+static KIRQL Raise(PKSPIN_LOCK Lock) { MUST(!*Lock); *Lock = 1; return PASSIVE_LEVEL; }
+static VOID Lower(PKSPIN_LOCK Lock, KIRQL Old) { MUST(*Lock && Old == PASSIVE_LEVEL); *Lock = 0; }
+static VOID ClearLock(PKSPIN_LOCK Lock) { *Lock = 0; }
+static VOID ClearEvent(PRKEVENT Event, EVENT_TYPE Type, BOOLEAN Set)
+{
+    MUST(!Set && (Event != &Model.Control.Wake || Type == SynchronizationEvent));
+}
+static VOID SystemTime(PLARGE_INTEGER Time) { Time->QuadPart = (LONGLONG)Clock; }
+static VOID Invalidate(PDEVICE_OBJECT Pdo, DEVICE_RELATION_TYPE Type) { MUST(Pdo == PDO && Type == PowerRelations); }
+static LONG_PTR FASTCALL Reference(PVOID Object) { MUST(Object == PROVIDER); return (LONG_PTR)++References; }
+static LONG_PTR FASTCALL Dereference(PVOID Object) { MUST(Object == PROVIDER); return (LONG_PTR)--References; }
+static VOID NameOf(PUNICODE_STRING Name, PCWSTR Text) { Name->Buffer = (PWSTR)Text; }
+static PVOID Map(PHYSICAL_ADDRESS Physical, SIZE_T Bytes, ULONG Protect)
+{
+    MUST(Bytes && (Protect & PAGE_NOCACHE));
+    ++Mapped;
+    return (PVOID)(ULONG_PTR)Physical.QuadPart;
+}
+static VOID Unmap(PVOID Va, SIZE_T Bytes) { MUST(Va && Bytes); --Mapped; }
+
+static LONG SetWake(PRKEVENT Event, KPRIORITY Boost, BOOLEAN Wait)
+{
+    MUST(Event == &Model.Control.Wake && !Boost && !Wait);
+    ++Wakes;
+    return 0;
+}
+
+static NTSTATUS Wait(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable,
+                     PLARGE_INTEGER Timeout)
+{
+    (void)Reason; (void)Mode;
+    MUST(OnThread && !Locked && !Alertable && Object == &Model.Control.Wake);
+    MUST(Timeout && Timeout->QuadPart == -100000);
+    Clock += 100000;
+    if (++Waits > 1000)
+        StopBegins(); /* a loop that nothing ends */
+    OnWait();
+    return STATUS_TIMEOUT;
+}
+
+static NTSTATUS OpenKey(PDEVICE_OBJECT Pdo, ULONG Type, ACCESS_MASK Access, PHANDLE Key)
+{
+    MUST(Pdo == PDO && Type == PLUGPLAY_REGKEY_DEVICE && Access == KEY_SET_VALUE);
+    *Key = KEY;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SetValue(HANDLE Key, PUNICODE_STRING Name, ULONG Index, ULONG Type, PVOID Data, ULONG Bytes)
+{
+    unsigned I = 0;
+    (void)Index;
+    MUST(Key == KEY && !Locked); /* a slow registry must not hold up the control plane's users */
+    Step('g');
+    while (I < Values && !SameName(Registry[I].Name, Name->Buffer))
+        ++I;
+    MUST(I < RTL_NUMBER_OF(Registry));
+    Values += I == Values;
+    Registry[I].Name = Name->Buffer;
+    Registry[I].Value = Type == REG_DWORD ? *(ULONG *)Data : Type == REG_QWORD ? *(ULONGLONG *)Data : Bytes;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CreateThread(PHANDLE Handle, ULONG Access, POBJECT_ATTRIBUTES Attributes, HANDLE Process,
+                             PCLIENT_ID Client, PKSTART_ROUTINE Routine, PVOID Context)
+{
+    MUST(!Locked && !Process && !Client && (Access & SYNCHRONIZE) && Attributes->Attributes == OBJ_KERNEL_HANDLE);
+    if (!NT_SUCCESS(ThreadResult))
+        return ThreadResult;
+    Step('T');
+    Thread = Routine;
+    ThreadContext = Context;
+    Ended = FALSE;
+    *Handle = THREAD;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EndThread(NTSTATUS Status)
+{
+    MUST(OnThread && !Ended && !Locked && Status == STATUS_SUCCESS);
+    Ended = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS WaitThread(HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
+{
+    MUST(Handle == THREAD && !Alertable && !Timeout && !Locked && !Model.Active && Model.Control.Stopping);
+    Step('j');
+    if (!Ended)
+        RunThread();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CloseHandle(HANDLE Handle)
+{
+    MUST(Handle == KEY || (Handle == THREAD && Ended));
+    if (Handle == THREAD)
+        Step('z');
+    return STATUS_SUCCESS;
+}
+
+#define IMPORT(Name, Function) PVOID __imp_##Name = (PVOID)(Function)
+IMPORT(DbgPrintEx, Print);
+IMPORT(ExAllocatePool2, NoPool);
+IMPORT(ExFreePoolWithTag, Unexpected);
+IMPORT(IofCompleteRequest, Unexpected);
+IMPORT(IoInvalidateDeviceRelations, Invalidate);
+IMPORT(IoOpenDeviceRegistryKey, OpenKey);
+IMPORT(KeAcquireSpinLockRaiseToDpc, Raise);
+IMPORT(KeGetCurrentIrql, Irql);
+IMPORT(KeInitializeEvent, ClearEvent);
+IMPORT(KeInitializeSpinLock, ClearLock);
+IMPORT(KeQuerySystemTimePrecise, SystemTime);
+IMPORT(KeReleaseSpinLock, Lower);
+IMPORT(KeSetEvent, SetWake);
+IMPORT(KeWaitForSingleObject, Wait);
+IMPORT(MmMapIoSpaceEx, Map);
+IMPORT(MmUnmapIoSpace, Unmap);
+IMPORT(ObfDereferenceObject, Dereference);
+IMPORT(ObfReferenceObject, Reference);
+IMPORT(PsCreateSystemThread, CreateThread);
+IMPORT(PsTerminateSystemThread, EndThread);
+IMPORT(RtlInitUnicodeString, NameOf);
+IMPORT(ZwClose, CloseHandle);
+IMPORT(ZwSetValueKey, SetValue);
+IMPORT(ZwWaitForSingleObject, WaitThread);
+
+/* ---- Frameworks: the first argument is their globals -------------------- */
+
+static NTSTATUS Succeed(void) { return STATUS_SUCCESS; }
+static NTSTATUS DriverCreate(PVOID G, PDRIVER_OBJECT Object, PCUNICODE_STRING Path, PWDF_OBJECT_ATTRIBUTES Attributes,
+                             PWDF_DRIVER_CONFIG Config)
+{
+    (void)G; (void)Object; (void)Path; (void)Attributes;
+    Add = Config->EvtDriverDeviceAdd;
+    return STATUS_SUCCESS;
+}
+static VOID SetPnp(PVOID G, PWDFDEVICE_INIT Init, PWDF_PNPPOWER_EVENT_CALLBACKS Callbacks)
+{
+    (void)G; (void)Init;
+    Pnp = *Callbacks;
+}
+static NTSTATUS DeviceCreate(PVOID G, PWDFDEVICE_INIT *Init, PWDF_OBJECT_ATTRIBUTES Attributes, WDFDEVICE *Device)
+{
+    (void)G; (void)Init;
+    MUST(Attributes->ContextTypeInfo->ContextSize == sizeof(Model));
+    *Device = DEVICE;
+    return STATUS_SUCCESS;
+}
+static PVOID FASTCALL ContextOf(PVOID G, WDFOBJECT Handle)
+{
+    (void)G;
+    return Handle == DEVICE ? (PVOID)&Model : (PVOID)&Irq[(ULONG_PTR)Handle - 16].Context;
+}
+static NTSTATUS QueryRadio(PVOID G, WDFKEY Key, PCUNICODE_STRING Name, PULONG Value)
+{
+    (void)G; (void)Key;
+    MUST(SameName(Name->Buffer, L"MtkMdmRadioOff"));
+    *Value = 1;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS LockCreate(PVOID G, PWDF_OBJECT_ATTRIBUTES Attributes, WDFWAITLOCK *Lock)
+{
+    (void)G; (void)Attributes;
+    *Lock = LOCK;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS LockAcquire(PVOID G, WDFWAITLOCK Lock)
+{
+    (void)G;
+    MUST(Lock == LOCK && !Locked); /* else this caller waits behind the control plane */
+    Locked = TRUE;
+    return STATUS_SUCCESS;
+}
+static VOID LockRelease(PVOID G, WDFWAITLOCK Lock) { (void)G; MUST(Lock == LOCK && Locked); Locked = FALSE; }
+static NTSTATUS ItemCreate(PVOID G, PWDF_WORKITEM_CONFIG Config, PWDF_OBJECT_ATTRIBUTES Attributes, WDFWORKITEM *Item)
+{
+    (void)G;
+    MUST(!Work && Attributes->ParentObject == DEVICE && !Config->AutomaticSerialization);
+    Work = Config->EvtWorkItemFunc;
+    *Item = ITEM;
+    return STATUS_SUCCESS;
+}
+static VOID ItemQueue(PVOID G, WDFWORKITEM Item) { (void)G; MUST(Item == ITEM); Queued = TRUE; }
+static VOID ItemFlush(PVOID G, WDFWORKITEM Item) { (void)G; MUST(Item == ITEM && !TimerOn); Step('w'); Elsewhere(); }
+static WDFOBJECT ParentOf(PVOID G, WDFOBJECT Object) { (void)G; (void)Object; return DEVICE; }
+static NTSTATUS TimerCreate(PVOID G, PWDF_TIMER_CONFIG Config, PWDF_OBJECT_ATTRIBUTES Attributes, WDFTIMER *Timer)
+{
+    (void)G;
+    MUST(Config->Period == 10 && Attributes->ParentObject == DEVICE);
+    Tick = Config->EvtTimerFunc;
+    *Timer = TIMER;
+    return STATUS_SUCCESS;
+}
+static BOOLEAN TimerStart(PVOID G, WDFTIMER Timer, LONGLONG Due)
+{
+    (void)G;
+    MUST(Timer == TIMER && Due < 0 && !TimerOn);
+    Step('S');
+    TimerOn = TRUE;
+    return FALSE;
+}
+static BOOLEAN TimerStop(PVOID G, WDFTIMER Timer, BOOLEAN Finish)
+{
+    (void)G;
+    MUST(Timer == TIMER && Finish);
+    Step('t');
+    TimerOn = FALSE;
+    return TRUE;
+}
+static ULONG CountOf(PVOID G, WDFCMRESLIST List) { (void)G; (void)List; return RTL_NUMBER_OF(Resources); }
+static PCM_PARTIAL_RESOURCE_DESCRIPTOR ResourceOf(PVOID G, WDFCMRESLIST List, ULONG Index)
+{
+    (void)G; (void)List;
+    return &Resources[Index];
+}
+static NTSTATUS LineCreate(PVOID G, WDFDEVICE Device, PWDF_INTERRUPT_CONFIG Config, PWDF_OBJECT_ATTRIBUTES Attributes,
+                           WDFINTERRUPT *Interrupt)
+{
+    (void)G; (void)Device; (void)Attributes;
+    Irq[Lines].Isr = Config->EvtInterruptIsr;
+    Irq[Lines].Dpc = Config->EvtInterruptDpc;
+    *Interrupt = LINE(Lines++);
+    return STATUS_SUCCESS;
+}
+static BOOLEAN LineFence(PVOID G, WDFINTERRUPT Line, PFN_WDF_INTERRUPT_SYNCHRONIZE Callback, WDFCONTEXT Context)
+{
+    (void)G;
+    Step('f');
+    return Callback(Line, Context);
+}
+static BOOLEAN LineDpc(PVOID G, WDFINTERRUPT Line) { (void)G; (void)Line; return Dpc = TRUE; }
+static WDFDEVICE LineDevice(PVOID G, WDFINTERRUPT Line) { (void)G; (void)Line; return DEVICE; }
+static PDEVICE_OBJECT PdoOf(PVOID G, WDFDEVICE Device) { (void)G; MUST(Device == DEVICE); return PDO; }
+static PDEVICE_OBJECT ProviderOf(PVOID G, WDFIOTARGET Target) { (void)G; (void)Target; return PROVIDER; }
+static VOID SetFailed(PVOID G, WDFDEVICE Device, WDF_DEVICE_FAILED_ACTION Action)
+{
+    (void)G;
+    MUST(Device == DEVICE && OnThread && !Locked && Model.Active);
+    Step(Action == WdfDeviceFailedAttemptRestart ? 'F' : 'N');
+}
+static VOID Delete(PVOID G, WDFOBJECT Object) { (void)G; MUST(Lines && Object == LINE(4 - Lines)); --Lines; }
+
+static WDFFUNC Kmdf[WdfFunctionTableNumEntries];
+const WDFFUNC *WdfFunctions = Kmdf;
+PWDF_DRIVER_GLOBALS WdfDriverGlobals;
+BOOLEAN WdfClientVersionHigherThanFramework;
+ULONG WdfStructureCount;
+WDF_STRUCT_INFO WdfStructures;
+NETFUNC NetFunctions[NetFunctionTableNumEntries];
+PNET_DRIVER_GLOBALS NetDriverGlobals;
+MBBFUNC MbbFunctions[MbbFunctionTableNumEntries];
+PMBB_DRIVER_GLOBALS MbbDriverGlobals;
+
+static void Bind(void)
+{
+#define ENTRY(Name, Function) {Wdf##Name##TableIndex, (WDFFUNC)(PVOID)(Function)}
+    const struct { ULONG Index; WDFFUNC Function; } Table[] = {
+        ENTRY(DriverCreate, DriverCreate), ENTRY(DeviceInitSetPnpPowerEventCallbacks, SetPnp),
+        ENTRY(DeviceInitAssignWdmIrpPreprocessCallback, Succeed), ENTRY(DeviceCreate, DeviceCreate),
+        ENTRY(ObjectGetTypedContextWorker, ContextOf), ENTRY(DeviceOpenRegistryKey, Succeed),
+        ENTRY(RegistryQueryULong, QueryRadio), ENTRY(RegistryClose, Succeed), ENTRY(WaitLockCreate, LockCreate),
+        ENTRY(WaitLockAcquire, LockAcquire), ENTRY(WaitLockRelease, LockRelease), ENTRY(WorkItemCreate, ItemCreate),
+        ENTRY(WorkItemEnqueue, ItemQueue), ENTRY(WorkItemFlush, ItemFlush), ENTRY(WorkItemGetParentObject, ParentOf),
+        ENTRY(TimerCreate, TimerCreate), ENTRY(TimerStart, TimerStart), ENTRY(TimerStop, TimerStop),
+        ENTRY(TimerGetParentObject, ParentOf), ENTRY(DeviceAddQueryInterface, Succeed),
+        ENTRY(CmResourceListGetCount, CountOf), ENTRY(CmResourceListGetDescriptor, ResourceOf),
+        ENTRY(InterruptCreate, LineCreate), ENTRY(InterruptSynchronize, LineFence),
+        ENTRY(InterruptQueueDpcForIsr, LineDpc), ENTRY(InterruptGetDevice, LineDevice),
+        ENTRY(DeviceWdmGetPhysicalDevice, PdoOf), ENTRY(IoTargetWdmGetTargetPhysicalDevice, ProviderOf),
+        ENTRY(DeviceSetFailed, SetFailed), ENTRY(ObjectDelete, Delete),
+    };
+#undef ENTRY
+    for (unsigned I = 0; I < RTL_NUMBER_OF(Kmdf); ++I)
+        Kmdf[I] = (WDFFUNC)(PVOID)Unexpected;
+    for (unsigned I = 0; I < RTL_NUMBER_OF(Table); ++I)
+        Kmdf[Table[I].Index] = Table[I].Function;
+    for (unsigned I = 0; I < RTL_NUMBER_OF(NetFunctions); ++I)
+        NetFunctions[I] = (NETFUNC)(PVOID)Unexpected;
+    for (unsigned I = 0; I < RTL_NUMBER_OF(MbbFunctions); ++I)
+        MbbFunctions[I] = (MBBFUNC)(PVOID)Unexpected;
+    NetFunctions[NetDeviceInitConfigTableIndex] = (NETFUNC)(PVOID)Succeed;
+    MbbFunctions[MbbDeviceInitConfigTableIndex] = MbbFunctions[MbbDeviceInitializeTableIndex] =
+        MbbFunctions[MbbDeviceSetMbimParametersTableIndex] = (MBBFUNC)(PVOID)Succeed;
+}
+
+#undef KeQueryInterruptTime
+#define KeQueryInterruptTime() Clock
+#include "../MdmDevice.c"
+
+/* ---- Control plane, data path and MBIM core ----------------------------- */
+
+NTSTATUS MdmControlPrepare(MDM_CONTROL *C, WDFDEVICE Device, MDM_VIEW Ap, MDM_VIEW Md, const MDM_VIEW *Handoff,
+                           const MDM_VIEW *Runtime)
+{
+    MUST(C == &Model.Control && Device == DEVICE && Ap.Va == (PVOID)0x10209000 && Md.Va == (PVOID)0x1020a000);
+    MUST(Handoff->Bytes == 0x40 && Runtime->Bytes == 0x40);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MdmControlStart(MDM_CONTROL *C)
+{
+    MUST(OnThread && !Locked && !Model.Ready);
+    ++Starts;
+    Elsewhere();
+    C->Fault = MtkMdEeNone;
+    if (C->Stopping)
+        return STATUS_CANCELLED;
+    MUST(!C->StartData(C->Context));
+    C->Boot.State = NT_SUCCESS(StartResult) ? MtkMdBootReady : MtkMdBootException;
+    C->Fault = NT_SUCCESS(StartResult) ? MtkMdEeNone : MtkMdEeException;
+    C->Diag.Stage = NT_SUCCESS(StartResult) ? MdmDiagStageReady : MdmDiagStageBootWaitHs2;
+    if (!NT_SUCCESS(StartResult))
+        (void)Saw(""); /* the order from the failure on */
+    return StartResult;
+}
+
+/* It may serve file requests for long: the data path goes on meanwhile. */
+BOOLEAN MdmControlService(MDM_CONTROL *C)
+{
+    const unsigned Before = DataPasses;
+    MUST(OnThread && Locked && Model.Ready);
+    ++Services;
+    Elsewhere();
+    MUST(!TimerOn || DataPasses == Before + 1);
+    if (Services != FaultAt)
+        return TRUE;
+    C->Fault = MtkMdEeException;
+    C->Boot.State = MtkMdBootException;
+    (void)Saw("");
+    return FALSE;
+}
+
+void MdmControlException(MDM_CONTROL *C)
+{
+    MUST(OnThread && !Locked && !Model.Ready);
+    if (C->Fault == MtkMdEeNone)
+        return;
+    Step('X');
+    C->Exception.Reason = C->Fault;
+    const unsigned Before = Ticks;
+    Elsewhere();
+    MUST(Ticks == Before + 1); /* the host's requests still time out */
+    OnException();
+}
+
+void MdmControlCancel(MDM_CONTROL *C) { Step('c'); C->Stopping = 1; }
+const MDM_DIAG *MdmControlDiag(MDM_CONTROL *C) { return &C->Diag; }
+NTSTATUS MdmControlStop(MDM_CONTROL *C)
+{
+    MUST(C->Stopping && !Queued && !TimerOn && (!Thread || Ended));
+    Step('p');
+    C->NeedsPowerOff = !NT_SUCCESS(PowerResult);
+    return PowerResult;
+}
+NTSTATUS MdmControlResetData(MDM_CONTROL *C)
+{
+    MUST(C == &Model.Control && !Model.Data.Armed);
+    Step('r');
+    return ResetResult;
+}
+NTSTATUS MdmControlRelease(MDM_CONTROL *C) { (void)C; return STATUS_SUCCESS; }
+BOOLEAN MdmControlInterrupt(MDM_CONTROL *C, unsigned Line)
+{
+    MUST(C == &Model.Control && Line != 2 && Line < 4);
+    return TRUE;
+}
+
+NTSTATUS MdmDataPrepare(MDM_DATA *Data, PDEVICE_OBJECT Pdo)
+{
+    MUST(Pdo == PDO && Data->Control == &Model.Control);
+    MUST(Data->Registers[0] == (PVOID)0x10014000 && Data->Registers[3] == (PVOID)0x1022e000);
+    return STATUS_SUCCESS;
+}
+int MdmDataStart(MDM_DATA *Data) { MUST(OnThread && !Data->Armed); Data->Armed = TRUE; return 0; }
+NTSTATUS MdmDataStop(MDM_DATA *Data)
+{
+    MUST(!Queued && (!Thread || Ended));
+    Step('d');
+    if (NT_SUCCESS(DataResult))
+        Data->Armed = FALSE;
+    return DataResult;
+}
+void MdmDataRelease(MDM_DATA *Data) { MUST(!Data->Armed); }
+BOOLEAN MdmDataInterrupt(MDM_DATA *Data) { MUST(Data == &Model.Data); return TRUE; }
+ULONG MdmDataService(MDM_DATA *Data, BOOLEAN *Tx)
+{
+    MUST(!OnThread && Data->Armed && Model.Active);
+    ++DataPasses;
+    *Tx = FALSE;
+    return 0;
+}
+void MdmDataGetSnapshot(MDM_DATA *Data, MDM_DATA_SNAPSHOT *Snapshot)
+{
+    (void)Data;
+    RtlZeroMemory(Snapshot, sizeof(*Snapshot));
+}
+
+void MbimCoreInitialize(MBIM_CORE *Core, const MBIM_CORE_CONFIG *Config, const MBIM_CORE_IO *Io)
+{
+    MUST(Core == &Model.Mbim && Config->RadioOff && Io->Context == &Model);
+}
+void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State, uint64_t Now)
+{
+    (void)Core; (void)Now;
+    MUST(Locked);
+    Modem = State;
+    if (State == MbimModemReady)
+        OnReady();
+}
+void MbimCoreTick(MBIM_CORE *Core, uint64_t Now)
+{
+    (void)Core; (void)Now;
+    MUST(Locked && Modem != MbimModemOff);
+    ++Ticks;
+}
+void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot)
+{
+    (void)Core;
+    MUST(Locked);
+    *Snapshot = (MBIM_CORE_SNAPSHOT){.ModemState = Modem, .RadioWanted = 1};
+}
+MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Io, MTK_MD_COOLING *Cooling,
+                                         uint32_t Reduction)
+{
+    (void)Hif; (void)Io; (void)Cooling; (void)Reduction;
+    MUST(OnThread && Locked);
+    return MtkCcifHifOk;
+}
+
+/* Reached only through adapters, requests and a failed layout, which this test
+ * does not have. */
+#define UNUSED(Type, Name, Arguments, Result) Type Name Arguments { MUST(FALSE); return Result; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-parameter"
+UNUSED(bool, MdmControlSendAt, (MDM_CONTROL *C, const uint8_t *Data, size_t Length), false)
+UNUSED(void, MdmDataSetInterface, (MDM_DATA *Data, ULONG Session, ULONG Interface), )
+UNUSED(void, MdmDataSetSession, (MDM_DATA *Data, ULONG Session, BOOLEAN Connected), )
+UNUSED(BOOLEAN, MdmDataSend, (MDM_DATA *Data, ULONG Session, const uint8_t *Packet, ULONG Bytes), FALSE)
+UNUSED(ULONG, MdmDataReceive, (MDM_DATA *Data, ULONG Session, uint8_t *Packet, ULONG Capacity), 0)
+UNUSED(MBIM_CORE_RESULT, MbimCoreSubmitFragment, (MBIM_CORE *Core, const void *Data, size_t Length, uint64_t Now), 0)
+UNUSED(MBIM_CORE_RESULT, MbimCoreFetchResponse, (MBIM_CORE *Core, void *Buffer, size_t Capacity, size_t *Length,
+                                                 bool *More), 0)
+UNUSED(void, MbimCoreAtReceive, (MBIM_CORE *Core, const void *Data, size_t Length, uint64_t Now), )
+UNUSED(uint32_t, MtkMdSmemDescribe, (const MTK_MD_SMEM_LAYOUT *Layout, uint8_t *Out, uint32_t Capacity), 0)
+#pragma clang diagnostic pop
+
+/* ---- Scenarios ---------------------------------------------------------- */
+
+static NTSTATUS Enter(void) { return Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEVICE, WdfPowerDeviceD3); }
+static NTSTATUS Exit(void) { return Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEVICE, WdfPowerDeviceD3); }
+
+static int Load(void)
+{
+    static const ULONGLONG Memory[] = {0x10209000, 0x1020a000, 0x10014000, 0x1022d000, 0x1022c000, 0x1022e000,
+                                       0x0d0cf000, MTK_CCCI_MEMORY_HANDOFF_ADDRESS, MTK_CCCI_RUNTIME_ADDRESS};
+    static const ULONG Vector[] = {258, 259, 273, 142};
+    for (unsigned I = 0; I < RTL_NUMBER_OF(Memory); ++I) {
+        Resources[I].Type = CmResourceTypeMemory;
+        Resources[I].u.Memory.Start.QuadPart = (LONGLONG)Memory[I];
+        Resources[I].u.Memory.Length = I < 7 ? 0x1000 : 0x40;
+    }
+    for (unsigned I = 0; I < RTL_NUMBER_OF(Vector); ++I) {
+        Resources[9 + I].Type = CmResourceTypeInterrupt;
+        Resources[9 + I].Flags = I == 3 ? CM_RESOURCE_INTERRUPT_LATCHED : 0;
+        Resources[9 + I].u.Interrupt.Vector = Vector[I];
+    }
+    CHECK(NT_SUCCESS(DriverEntry(NULL, NULL)) && NT_SUCCESS(Add(NULL, NULL)));
+    CHECK(Work && Tick && !Model.MbimSeen.RadioWanted);
+    CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(DEVICE, NULL, NULL)));
+    CHECK(Mapped == 9 && Lines == 4 && References == 1);
+    return Broken;
+}
+
+/* All interrupts: only the DPMAIF's goes to the work item. */
+static void Interrupts(void)
+{
+    for (unsigned Slot = 0; Slot < 4; ++Slot) {
+        const unsigned Before = Wakes;
+        Dpc = Queued = FALSE;
+        MUST(Irq[Slot].Isr(LINE(Slot), 0) && Dpc);
+        Irq[Slot].Dpc(LINE(Slot), DEVICE);
+        MUST(Queued == (Slot == 2) && Wakes == Before + (Slot != 2));
+    }
+}
+
+static void Steady(void)
+{
+    MUST(Model.Ready && Modem == MbimModemReady);
+    if (Waits == 2)
+        Interrupts();
+    Elsewhere();
+    if (Waits == 5)
+        StopBegins();
+}
+
+static int Normal(void)
+{
+    CHECK(NT_SUCCESS(Enter()) && Saw("TS") && Modem == MbimModemBooting && !Starts);
+    Elsewhere();
+    CHECK(Ticks == 1 && !DataPasses);
+    (void)Saw("");
+    Waits = 0;
+    OnWait = Steady;
+    RunThread();
+    CHECK(Starts == 1 && Services == 5 && Waits == 5 && Recorded(L"MtkMdmStage") == MdmDiagStageReady);
+    CHECK(!Recorded(L"MtkMdmRadioOff") && Recorded(L"MtkMdmMbimDiag") == sizeof(MBIM_CORE_SNAPSHOT));
+    /* A level line is served until the block is off, without a DPC. */
+    Dpc = FALSE;
+    CHECK(Irq[0].Isr(LINE(0), 0) && Irq[2].Isr(LINE(2), 0) && !Dpc && Saw("gc"));
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg") && Modem == MbimModemOff && !Model.Ready && !Model.Thread);
+    CHECK(!Recorded(L"MtkMdmPowerStopStatus") && !Recorded(L"MtkMdmDpmaifCleanupFinalArmedState"));
+    return Broken;
+}
+
+/* The stop comes before the thread has run, then while it reports the modem ready. */
+static int EarlyStop(void)
+{
+    CHECK(NT_SUCCESS(Enter()) && NT_SUCCESS(Exit()) && Saw("TSctfjzwgdpg") && Modem == MbimModemOff);
+    CHECK(NT_SUCCESS(Enter()) && Saw("TS"));
+    OnReady = StopBegins;
+    RunThread();
+    OnReady = Nothing;
+    CHECK(Saw("cg") && NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg") && !Model.Ready);
+    return Broken;
+}
+
+static int FailedStart(void)
+{
+    StartResult = STATUS_DEVICE_HARDWARE_ERROR;
+    CHECK(NT_SUCCESS(Enter()) && Saw("TS"));
+    RunThread();
+    CHECK(Saw("XgN") && Modem == MbimModemFailed && !Model.Ready);
+    CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageBootWaitHs2 && Recorded(L"MtkMdmExReason") == MtkMdEeException);
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+    /* A stop ends the exception flow; the device has not failed then. */
+    CHECK(NT_SUCCESS(Enter()) && Saw("TS"));
+    OnException = StopBegins;
+    RunThread();
+    OnException = Nothing;
+    CHECK(Saw("Xgcg") && NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+    StartResult = STATUS_SUCCESS;
+    return Broken;
+}
+
+static void DataFails(void)
+{
+    (void)Saw("");
+    Model.Data.FaultStep = 6;
+    Model.Data.FaultDetail = 0x1234;
+    Model.Data.Failed = 1;
+}
+
+static int Faults(void)
+{
+    CHECK(NT_SUCCESS(Enter()));
+    OnWait = Nothing;
+    Waits = Services = 0;
+    FaultAt = 3;
+    RunThread();
+    FaultAt = 0;
+    CHECK(Saw("XgF") && Services == 3 && Modem == MbimModemFailed && !Model.Ready);
+    CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageServiceFault);
+    CHECK(Recorded(L"MtkMdmSubstep") == MdmDiagSubServiceControlFault);
+    CHECK(Recorded(L"MtkMdmBootState") == MtkMdBootException && Recorded(L"MtkMdmExDataStep") == MAXULONGLONG);
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+
+    CHECK(NT_SUCCESS(Enter()));
+    OnWait = DataFails;
+    Services = 0;
+    RunThread();
+    CHECK(Saw("gF") && Services == 1 && Modem == MbimModemFailed);
+    CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageServiceFault);
+    CHECK(Recorded(L"MtkMdmSubstep") == MdmDiagSubServiceDataFailed);
+    CHECK(Recorded(L"MtkMdmExDataStep") == 6 && Recorded(L"MtkMdmExDataDetail") == 0x1234);
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg"));
+    return Broken;
+}
+
+/* What does not stop keeps its buffers, and the device does not start again. */
+static int BadStops(void)
+{
+    OnWait = StopBegins;
+    CHECK(NT_SUCCESS(Enter()));
+    RunThread();
+    DataResult = STATUS_DEVICE_HARDWARE_ERROR;
+    CHECK(NT_SUCCESS(Exit()) && !Model.Data.Armed); /* the reset has stopped it */
+    CHECK(NT_SUCCESS(Enter()));
+    RunThread();
+    ResetResult = STATUS_DEVICE_BUSY;
+    CHECK(Exit() == STATUS_DEVICE_HARDWARE_ERROR && Model.Data.Armed);
+    CHECK(Recorded(L"MtkMdmDataResetStatus") == (ULONG)STATUS_DEVICE_BUSY);
+    CHECK(Recorded(L"MtkMdmDpmaifCleanupFinalArmedState") == 1);
+    (void)Saw("");
+    CHECK(Enter() == STATUS_DEVICE_HARDWARE_ERROR && Saw("g") && !Model.Active && !Model.Thread);
+    CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageStartDeviceBusy && Recorded(L"MtkMdmSubstep") == 1);
+    DataResult = ResetResult = STATUS_SUCCESS;
+    Model.Data.Armed = FALSE;
+    CHECK(NT_SUCCESS(Enter()));
+    RunThread();
+    PowerResult = STATUS_IO_TIMEOUT;
+    CHECK(Exit() == STATUS_IO_TIMEOUT && Recorded(L"MtkMdmPowerStopStatus") == (ULONG)STATUS_IO_TIMEOUT);
+    CHECK(Enter() == STATUS_DEVICE_HARDWARE_ERROR && Recorded(L"MtkMdmSubstep") == 2);
+    PowerResult = STATUS_SUCCESS;
+    Model.Control.NeedsPowerOff = FALSE;
+    (void)Saw("");
+    return Broken;
+}
+
+static int NoThread(void)
+{
+    ThreadResult = STATUS_INSUFFICIENT_RESOURCES;
+    Thread = NULL;
+    CHECK(Enter() == STATUS_INSUFFICIENT_RESOURCES && Saw("") && !Model.Active && !TimerOn);
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfwgdpg"));
+    CHECK(NT_SUCCESS(Pnp.EvtDeviceReleaseHardware(DEVICE, NULL)));
+    CHECK(!Mapped && !Lines && !References && !Model.Irqs[0] && !Model.PowerPdo);
+    return Broken;
+}
+
+int TestMain(void)
+{
+    OnWait = OnReady = OnException = Nothing;
+    Bind();
+    RUN(Load());
+    RUN(Normal());
+    RUN(EarlyStop());
+    RUN(FailedStart());
+    RUN(Faults());
+    RUN(BadStops());
+    RUN(NoThread());
+    return Broken;
+}

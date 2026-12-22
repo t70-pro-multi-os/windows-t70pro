@@ -98,14 +98,18 @@ with tempfile.TemporaryDirectory(prefix='woa-ccci-ring-') as directory:
         str(here/"NdisCallbackCoreTest.c"),"-o",str(callback_exe)],check=True)
     subprocess.run([str(callback_exe)],check=True)
     subprocess.run([sys.executable,str(here/"test-oid.py")],check=True)
+    subprocess.run([sys.executable,str(here/"test-ext4.py")],check=True)
     for name, sources in (
             ("FsTransportTest", ["FsTransport.c"]),
+            ("FsServerTest", ["FsServer.c", "FsTransport.c"]),
             ("MdRpcTest", ["MdRpc.c", "FsTransport.c"]),
             ("LkCcciTagsTest", ["LkCcciTags.c"]),
             ("MdPowerTest", ["MdPower.c"]),
             ("CcifHifTest", ["CcifHif.c", "CcciRing.c", "CcciCcifCore.c"]),
             ("MdBootTest", ["MdBoot.c", "CcifHif.c", "CcciRing.c", "CcciCcifCore.c"]),
-            ("MdmPrmStartTest", [])):
+            ("MdExceptionTest", ["MdException.c"]),
+            ("MdImageTest", ["MdImage.c"]),
+            ("MdCcbTest", ["MdCcb.c", "MdSmem.c", "MdRuntime.c", "LkCcciTags.c"])):
         binary = Path(directory) / name
         subprocess.run([cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DMTK_CCCI_HOST_TEST",

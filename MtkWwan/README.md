@@ -7,62 +7,110 @@ python3 Windows/MtkWwan/build-mdm.py --output-dir /path/to/new/output
 python3 Windows/MtkWwan/test-ring.py
 ```
 
-`MtkMdm` 0.1.5.5 binds to the combined modem device `ACPI\HANA67B8`. Use
-the matching UEFI MDM0 SSDT, CCCI runtime handoff and modem PRM, together
-with `MtkSpm` 0.1.2.2. The CCCI transport verifies the reserved LK tag and
-shared-memory ranges before programming the modem. It performs the HS1 and
-HS2 startup, exposes MBIM over the modem's UART2 channel and transfers raw
-IPv4 and IPv6 over the DPMAIF v1 queues. Windows assigns the PDP sessions
-through MBBCx. When the modem confirms SIM removal, the driver clears the
-subscriber and network state and drops active data sessions. It drains any AT
-command in progress before handling new requests. The SIM event notifications
-trigger a fresh subscriber query. The modem file service stores per-device files in the Windows
-device data directory, with drive roots named `MD-Z`, `MD-X`, etc. Device
-calibration and provisioning data must match the modem on the tablet.
+`MtkMdm` binds to the combined modem device `ACPI\HANA67B8`. Use it with a
+firmware that provides the MDM0 SSDT, the CCCI runtime handoff and the modem
+PRM module, and with `MtkSpm` for the power and regulator interfaces. The
+driver checks LK's reserved tag and the shared-memory ranges before it
+programs the modem, follows the stock `fsm_routine_start` through handshake 1
+and 2, exposes MBIM over the modem's UART2 channel and transfers raw IPv4 and
+IPv6 over the DPMAIF v1 queues. Windows assigns the PDP sessions through
+MBBCx. When the modem confirms SIM removal, the driver clears the subscriber
+and network state and drops active data sessions. It drains any AT command in
+progress before handling new requests. The SIM event notifications trigger a
+fresh subscriber query.
 
 The qualification here is the ARM64 package build, ACPI resource comparison,
 and host exercises with synthetic modem traffic. Hardware qualification
 covers cold boot, SIM and carrier registration, data in both directions, and
 restart after a Windows power transition.
 
-## PRM readiness and startup
+## Services the modem needs while it starts
 
-MtkMdm binds SPM during resource preparation and resolves modem PRM from
-the asynchronous D0 boot worker. It retries only explicitly inaccessible
-or contended PRM results (`0xC0EE020D`, `0xC0EE0202`, `0xC0EE0204`), with
-a 20-second wait budget and cancellation checked before and after discovery.
-Missing handlers and other failures do not retry. No modem power lease or
-CCIF startup occurs while waiting.
+Between the handshakes the modem already calls the AP. A missing or wrong
+answer makes it assert, so each service follows its stock counterpart:
 
-Startup and runtime fault diagnostics are flushed to the device's
-`Device Parameters` key (`MtkMdmStage`, `MtkMdmStatus`, `MtkMdmSubstep`,
-`MtkMdmPrmStatus`, `MtkMdmPrmEfiStatus`, `MtkMdmAcquireStatus`,
-`MtkMdmBootResult`, `MtkMdmBootState`, `MtkMdmPowerStep`, `MtkMdmPowerStatus`,
-`MtkMdmLastValue`, `MtkMdmBromResult`, `MtkMdmBootStatus0`).
+- File service (`FsServer.c`, stock `ccci_mdinit`): the operations, argument
+  counts and error numbers in `FsProtocol.h`. The files live in the Windows
+  device data directory, one folder per drive letter (`MD-Z`, `MD-X`, ...).
+- NVRAM (`MdmDisk.c`, `Ext4Read.c`): on the first start the driver copies this
+  tablet's own files from the `nvdata`, `protect1`, `protect2` and `nvcfg`
+  partitions into those folders. It opens the internal disk for reading only;
+  the Android partitions never change, and the modem's later writes stay in
+  the Windows copy. `Imported-<drive>` marks a finished copy. The folders hold
+  the same device identity and calibration as the partitions: do not share them.
+  The modem starts only when all five drives are copied, so that it never runs
+  on, or creates, an empty NVRAM. A disk or partition that is not there is waited
+  for without a limit, as `check_nvram_ready` in `ccci_mdinit` does; a partition
+  that cannot be read ends the start.
+- RPC (`MdRpc.c`, stock `port_rpc.c` and `ccci_rpcd`): device-tree GPIO and
+  interrupt data, and the `md1drdi` part of the modem image LK loaded. As
+  `ccci_rpcd` does, the driver has that part before the modem runs, and waits
+  for the disk if it must (`DrdiLoadStatus` 0xC000000E). ADC requests get -1:
+  no stock image has the driver behind `md-auxadc`.
+- System channel, once the modem is up (`port_sysmsg.c`, `ccci_swtp.c`): battery
+  voltage, the two echo tests and the transmit-power request.
 
-MtkMdm 0.1.5.13 and later record the Stage 8 / Substep 11 failure reason in
-`MtkMdmSmemReason`: 1 normal CCISM ring, 2 exception CCISM ring,
-3 clear-plan failure, 4 planned span outside the mapped apertures.
-`MtkMdmSmemPlanResult` is the raw planner status (applicable to reason 3).
-`MtkMdmSmemRegion`, `MtkMdmSmemBase` (QWORD), and `MtkMdmSmemBytes`
-describe the rejected region when known. `MtkMdmSmemIndex` is the
-zero-based planned span index for reason 4; unknown region/index is
-`0xffffffff` on an SMEM failure. Missing or unmapped regions can have
-no accessible address; the backing address is reported when known.
-None of these diagnostics relax mapping validation or write SMEM on failure.
+## Start and exception diagnostics
 
-Since 0.1.5.14, any SMEM failure also stores `MtkMdmSmemLayoutDiag`
-(REG_BINARY, at most 4 KiB): the parsed LK `nc_smem_layout` and
-`c_smem_layout` entries, in the `MtkMdSmemDescribe` format of `MdSmem.h`.
-The full device collector prints it as hex.
+MtkMdm binds SPM during resource preparation. Each D0 entry creates the modem
+thread, the stock `fsm_main_thread`. It resolves modem PRM, starts the modem,
+serves the control plane (file, RPC and system requests, AT channel) and runs
+the exception flow; D0 exit ends it. The data path is a work item that never
+waits for a file request. While `prm.sys` is not started yet (`PrmStatus`
+0xC0EE020D) the thread waits for the arrival of its device interface (`Stage` 6,
+`Status` 0x103). No modem power lease or CCIF startup occurs while waiting.
 
-On 12-19, 0.1.5.14 recorded the T70 tables. LK flags RAW_DFD (0x8E000000,
-8 MiB) `0x9`, which includes `SMEM_ATTR_NO_MAP`, so stock `map_phy_to_kernel`
-never maps it either. In the stock 6.12 modules no code calls
-`smem_md_state_notification`/`ccci_md_clear_smem`, and `md_cd_start` does
-not clear SMEM. 0.1.5.13 and 0.1.5.14 ran that clear before power-on and
-stopped at reason 3, plan 10 (unmapped), region 10. From 0.1.5.15 the
-driver clears no SMEM, as in stock. Reasons 3 and 4 no longer occur.
+After a start and after a runtime fault the driver writes one value per
+`MDM_DIAG` field (`MdmDiag.h` explains them) to the device's
+`Device Parameters` key, named `MtkMdm` plus the field name. `Stage`,
+`Substep`, `BootResult` and `WaitTimeDetail` tell how far the modem got;
+`FsRequestFlags`, `RpcRequestFlags` and the `Fs*`/`Rpc*` values which services
+it used and which request failed; `SystemMessageDetail` is the last message on
+the system channel that nothing here receives. `NvImportStatus` has four bits per
+drive, `Z`, `V`, `X`, `Y`, `S` from bit 0: 0 copied, 0xf no such partition, else
+the `MTK_EXT4_STATUS` of `Ext4Read.h`. `Stage` 15 with `Status` 0x103 is the wait
+for the internal disk.
+
+`MtkMdmMbimDiag` and `MtkMdmDataDiag` hold the `MBIM_CORE_SNAPSHOT`
+(`MbimCore.h`) and the `MDM_DATA_SNAPSHOT` (`MdmData.h`): SIM, registration, data
+sessions, the last failed AT command and how far the traffic got. They follow
+every change and get the final counts when the device stops. `MtkMdmPowerStopStep`
+is the `MTK_MD_POWER_STEP` (`MdPower.h`) that failed at the stop. `MtkMdmRadioOff`
+keeps the radio switch of Windows across restarts.
+
+When the modem raises an exception, its watchdog fires or a handshake times
+out, the driver runs the stock exception flow (`MdException.c`:
+`ccci_fsm_ee.c`, `mdee_dumper_v3.h`) and stores what the modem reports:
+
+- `MtkMdmExReason`: 1 handshake 1 timeout, 2 handshake 2 timeout, 3 watchdog,
+  4 exception; `MtkMdmExTimeDetail`: when (system time in 100 ns).
+- `MtkMdmExFromMessage`: 1 when the modem sent the record in `MD_EX_REC_OK`, 0
+  when it is what the shared memory holds.
+- `MtkMdmExClassDetail`: 0 assert, 1 fatal, 2 custom, 3 no valid record.
+- `MtkMdmExFileDetail` (`core|file|task`), `MtkMdmExLineDetail` and
+  `MtkMdmExPara1Detail`..`3` for an assert; `MtkMdmExCode1Detail`..`3`, `Pc`,
+  `Lr`, `Fault` and `Cause` for a fatal error.
+- `MtkMdmExRecordDiag` and `MtkMdmExSramDiag`: the raw exception overview and
+  the last 72 bytes of the CCIF SRAM with the modem's boot trace;
+  `MtkMdmExMpuStatus0`..`2`: the EMI MPU violation registers before
+  they are cleared; `MtkMdmExBootStatus0`/`1`: the modem's boot status.
+
+A fault of the DPMAIF data path has its own values and leaves those of the modem
+alone: `MtkMdmExDataTimeDetail`, `MtkMdmExDataStep` (`MdmDataFault*` in
+`MdmData.h`) and `MtkMdmExDataDetail`, the value that belongs to the step.
+
+A later start does not touch the `MtkMdmEx*` values. After a runtime fault
+Windows restarts the device; in stock, `muxreport` resets the modem through
+`libtrm.so`. A failed start stays failed until the device is restarted.
+
+A stop at `Stage` 7, `Substep` 18 means that LK's tables lack a CCISM ring or
+place it outside the mapped memory. `MtkMdmSmemReason` names the region
+(1 normal ring, 2 exception ring, 5 CCB control blocks), `MtkMdmSmemRegion`,
+`MtkMdmSmemBase` and `MtkMdmSmemBytes` describe it, and `MtkMdmSmemLayoutDiag`
+(REG_BINARY, at most 4 KiB) holds the parsed `nc_smem_layout` and
+`c_smem_layout` entries in the `MtkMdSmemDescribe` format of `MdSmem.h`. The
+driver never clears the shared memory: the stock 6.12 `md_cd_start` does not,
+and LK flags RAW_DFD `SMEM_ATTR_NO_MAP`.
 
 ## LTE amplifier temperature
 
@@ -73,14 +121,16 @@ uses MtkThermal 0.1.5.0 or later to sample AUXADC channel 1 via NTC0.
 The 5 s control period and coefficients follow the existing board policy.
 
 The passive callback records the Windows performance percentage. The
-modem service worker applies it only after the modem is running, using
+modem thread applies it only after the modem is running, using
 the existing queue and sequence numbers. At 100 percent, a prior limit
 is released. At lower percentages the reduction is mapped to the first
 seven throughput limits. The last two stock levels restrict IMS service
 and are excluded. This mapping is a Windows policy choice.
 
-The optional --test-cooling switch on build-mdm.py runs an ARM64 test
-of the callbacks and memory-backed queues. Run the platform test
+build-mdm.py runs ARM64 tests of the data path, the shared-memory layout, the
+control plane (`Tests/MdmControlTest.c`) and the driver object with its thread
+(`Tests/MdmDeviceTest.c`) in an emulator. The optional
+--test-cooling switch adds the cooling callbacks and memory-backed queues. Run the platform test
 Tests/test-modem-cooling.py with the merged DTB, vendor_dlkm directory
 and kernel reference checkout to compare the messages to the stock
 module calculations. Successful enqueue does not demonstrate that the

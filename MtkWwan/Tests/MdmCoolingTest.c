@@ -47,11 +47,11 @@ int TestMain(void)
     CHECK(Writes == 2 && H->TxPackets == 1 && D->Cooling.SentState == 4);
     ServiceCooling(D, 50);
     CHECK(Writes == 2 && H->TxPackets == 1);
-    D->Removed = 1;
+    D->Active = 0;
     MdmPassiveCooling(D, 0);
     ServiceCooling(D, 60);
     CHECK(Writes == 2 && H->TxPackets == 1);
-    D->Removed = 0;
+    D->Active = 1;
     Fail = 1;
     ServiceCooling(D, 70);
     CHECK(D->Cooling.NotifyPending && H->TxPackets == 2 && D->Cooling.SentState == 7);
