@@ -73,9 +73,6 @@ typedef enum {
  * Dropped volume writes are replaced by a resynchronization to the current
  * key state once the injection target accepts writes again. */
 #define MTK_BUTTON_ACTION_MAX_AGE_MS 1500U
-/* A volume key reported down this long is released to the inbox driver and
- * ignored until it is physically released (bounds a stuck matrix line). */
-#define MTK_BUTTON_VOLUME_HOLD_LIMIT_MS 10000U
 
 typedef struct {
   uint8_t Button;   /* MTK_BUTTON_ID */
@@ -107,7 +104,7 @@ typedef struct {
   uint32_t Signature;
   uint8_t VolumeBaselineValid;
   uint8_t VolumePhysical;    /* last decoded volume state */
-  uint8_t VolumeSuppressed;  /* held at baseline or past the hold limit */
+  uint8_t VolumeSuppressed;  /* held at baseline */
   uint8_t VolumeWanted;      /* state the inbox driver should report */
   uint8_t VolumeDelivered;   /* state after every successful write */
   uint8_t PowerBaselineValid;
@@ -121,7 +118,6 @@ typedef struct {
   uint8_t HeadsetCandidate;
   uint8_t HeadsetKey;
   uint32_t HeadsetSinceMs;
-  uint32_t VolumeWantedSinceMs[2];
   MTK_BUTTON_ACTION Queue[MTK_BUTTON_QUEUE_CAPACITY];
   /* Statistics, modulo 2^32. */
   uint32_t Presses[MTK_BUTTON_KEY_COUNT];
@@ -132,7 +128,6 @@ typedef struct {
   uint32_t QueueOverflows;
   uint32_t StaleDropped;
   uint32_t Resyncs;
-  uint32_t HoldLimitReleases;
   uint32_t SuppressedAtBaseline;
 } MTK_BUTTONS_CORE;
 
@@ -176,9 +171,6 @@ MTK_BUTTONS_CORE_STATUS MtkButtonsCoreSamplePower(
  * Inspect HeadsetKey for the media state. Only volume goes to msgpiowin32. */
 MTK_BUTTONS_CORE_STATUS MtkButtonsCoreSampleHeadset(
   MTK_BUTTONS_CORE *Core, const MTK_HEADSET_SAMPLE *Sample, uint32_t NowMs);
-
-/* Apply the volume hold limit at NowMs (also done by SampleVolume). */
-void MtkButtonsCoreCheckHoldLimit(MTK_BUTTONS_CORE *Core, uint32_t NowMs);
 
 /*
  * Next write to send at NowMs. Stale writes are dropped first; a dropped

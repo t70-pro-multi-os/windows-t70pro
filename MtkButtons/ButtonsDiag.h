@@ -14,8 +14,8 @@
  * target or PMIC path (4), from the worker as a heartbeat (5: every 2 s for
  * 20 s after D0Entry, then every 60 s), at the end of D0Exit (6), in
  * ReleaseHardware (7) and from the injection target removal callbacks (8).
- * Reasons 1-3 and 6-9 are flushed; reason 4 is flushed at most once a
- * second, and a write left unflushed is flushed again a second later.
+ * A work item of its own writes the newest state, so records made during a
+ * registry write that waits are merged into one; the system flushes the hive.
  * Repeated identical failures are logged as one event. Reading registers for
  * the record never writes the hardware; register snapshots are the driver's
  * own reads.
@@ -68,7 +68,6 @@ typedef enum {
 #define MTK_BUTTONS_DIAG_PMIC_SNAPSHOT     0x0010U /* captured-event lease held */
 #define MTK_BUTTONS_DIAG_EVENTS_TRUSTED    0x0020U
 #define MTK_BUTTONS_DIAG_ACK_PENDING       0x0040U /* snapshot waits for its acknowledgement */
-#define MTK_BUTTONS_DIAG_IRQ_DISABLED      0x0080U /* interrupt storm: polling only */
 #define MTK_BUTTONS_DIAG_RESYNC_PENDING    0x0100U
 #define MTK_BUTTONS_DIAG_PMIC_FAILING      0x0200U /* last power-key read failed */
 #define MTK_BUTTONS_DIAG_KPD_INVALID       0x0400U /* last KPD sample was invalid */
@@ -94,15 +93,11 @@ typedef enum {
 
 /* Event kinds */
 typedef enum {
-  MtkButtonsEventKey = 1,       /* physical edge; Detail bit0: ignored (held at start or past the hold limit) */
+  MtkButtonsEventKey = 1,       /* physical edge; Detail bit0: ignored (held at start) */
   MtkButtonsEventWrite = 2,     /* inbox write; Detail bit0 resync, bit1 D0Exit; Status NTSTATUS */
   MtkButtonsEventDropped = 3,   /* queued writes dropped; Detail count (saturating) */
-  MtkButtonsEventHoldLimit = 4, /* volume key released at the hold limit */
   MtkButtonsEventPowerTap = 5,  /* captured press between two samples */
   MtkButtonsEventTarget = 6,    /* Detail MTK_BUTTONS_TARGET_*; Status NTSTATUS */
-  MtkButtonsEventKpdProgram = 7,/* KP_DEBOUNCE/KP_EN rewritten after a mismatch;
-                                   Status = KP_EN | KP_DEBOUNCE << 16 found */
-  MtkButtonsEventIrqStorm = 8,  /* interrupt disabled; Status = interrupts in the window */
   MtkButtonsEventPmic = 9       /* Detail MTK_BUTTONS_PMIC_*; Status MALI_RESULT */
 } MTK_BUTTONS_EVENT_KIND;
 
@@ -172,7 +167,7 @@ typedef struct {
   MTK_BUTTONS_DIAG_KPD KpdFound, KpdProgrammed, KpdLastEvent, KpdLatest;
   MTK_BUTTONS_DIAG_PMIC PmicFirst, PmicLastEvent, PmicLatest;
   uint32_t IsrCalls, DpcCalls, TimerTicks, WorkRuns;
-  uint32_t KpdSamples, KpdInvalid, KpdReprograms, IrqStormDisables;
+  uint32_t KpdSamples, KpdInvalid, Reserved1[2];
   uint32_t PmicReads, PmicFailures, PmicLastFailure, PmicMode;
   uint32_t SnapshotAcks, SnapshotAckBusy, SnapshotAckFailures, LeaseAcquires;
   uint32_t LeaseReleaseResult, PowerTaps;
@@ -180,7 +175,7 @@ typedef struct {
   uint32_t InterfaceQueries, InterfaceLastStatus, InterfaceCount, TargetOpens;
   uint32_t TargetOpenLastStatus, TargetCloses, TargetRemovals, Writes;
   uint32_t WriteFailures, LastWriteStatus, LastWrite, QueueOverflows;
-  uint32_t StaleDropped, Resyncs, HoldLimitReleases, SuppressedAtBaseline;
+  uint32_t StaleDropped, Resyncs, Reserved2, SuppressedAtBaseline;
   uint32_t D0ExitDelivered, D0ExitUndelivered;
   uint32_t State, State2, EventCount, Reserved;
   MTK_BUTTONS_DIAG_EVENT Events[MTK_BUTTONS_DIAG_EVENTS];

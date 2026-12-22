@@ -424,7 +424,7 @@ static void TestIdenticalSamplesProduceNothing(void) {
   Volume(&Core, MTK_BUTTON_STATE_VOLUME_UP, 20);
   Power(&Core, 1, 0, 0, 20);
   CHECK(Pump(&Core, &Inbox, 20) == 2);
-  /* An interrupt storm resamples the same state many times. */
+  /* Every timer tick resamples the same state. */
   for (Index = 0; Index < 5000; ++Index) {
     Volume(&Core, MTK_BUTTON_STATE_VOLUME_UP, 20 + Index % 7U);
     Power(&Core, 1, 0, 0, 20 + Index % 7U);
@@ -432,37 +432,21 @@ static void TestIdenticalSamplesProduceNothing(void) {
   CHECK(Core.Count == 0 && Pump(&Core, &Inbox, 40) == 0 && Inbox.Writes == 2);
 }
 
-static void TestVolumeHoldLimit(void) {
+static void TestLongHoldStaysDown(void) {
   MTK_BUTTONS_CORE Core;
   INBOX Inbox;
   uint32_t Now;
   Start(&Core, &Inbox, 0, 0);
 
+  /* As stock mtk-kpd: down until the matrix reports the release. */
   Volume(&Core, MTK_BUTTON_STATE_VOLUME_UP, 100);
   CHECK(Pump(&Core, &Inbox, 100) == 1);
-  for (Now = 120; Now < 100 + MTK_BUTTON_VOLUME_HOLD_LIMIT_MS; Now += 20) {
+  for (Now = 120; Now < 60000; Now += 20) {
     Volume(&Core, MTK_BUTTON_STATE_VOLUME_UP, Now);
+    CHECK(!Pump(&Core, &Inbox, Now) && Inbox.State[MtkButtonVolumeUp] == 1);
   }
-  CHECK(Core.Count == 0 && Core.HoldLimitReleases == 0);
-  Volume(&Core, MTK_BUTTON_STATE_VOLUME_UP, 100 + MTK_BUTTON_VOLUME_HOLD_LIMIT_MS);
-  CHECK(Core.HoldLimitReleases == 1 && Core.VolumeSuppressed == MTK_BUTTON_STATE_VOLUME_UP);
+  Volume(&Core, 0, Now);
   CHECK(Pump(&Core, &Inbox, Now) == 1 && Inbox.State[MtkButtonVolumeUp] == 0);
-  Volume(&Core, MTK_BUTTON_STATE_VOLUME_UP, Now + 5000);
-  CHECK(Pump(&Core, &Inbox, Now + 5000) == 0);
-  Volume(&Core, 0, Now + 5020);
-  CHECK(Pump(&Core, &Inbox, Now + 5020) == 0 && Core.VolumeSuppressed == 0);
-  Volume(&Core, MTK_BUTTON_STATE_VOLUME_UP, Now + 5040);
-  CHECK(Pump(&Core, &Inbox, Now + 5040) == 1 && Inbox.State[MtkButtonVolumeUp] == 1);
-
-  /* Applied without new valid samples as well (dead matrix reads). */
-  Start(&Core, &Inbox, 0, 0);
-  Volume(&Core, MTK_BUTTON_STATE_VOLUME_DOWN, 20);
-  CHECK(Pump(&Core, &Inbox, 20) == 1);
-  MtkButtonsCoreCheckHoldLimit(&Core, 20 + MTK_BUTTON_VOLUME_HOLD_LIMIT_MS - 1U);
-  CHECK(Core.Count == 0);
-  MtkButtonsCoreCheckHoldLimit(&Core, 20 + MTK_BUTTON_VOLUME_HOLD_LIMIT_MS);
-  CHECK(Pump(&Core, &Inbox, 20 + MTK_BUTTON_VOLUME_HOLD_LIMIT_MS) == 1 &&
-        Inbox.State[MtkButtonVolumeDown] == 0);
 }
 
 static void TestInvalidSamplesChangeNothing(void) {
@@ -612,7 +596,7 @@ static void TestHeadsetButtons(void) {
     Pump(&Core, &Inbox, 13);
     CHECK(!Core.HeadsetKey && !Core.VolumeDelivered && !Inbox.PowerReports);
   }
-  /* An edge captured before a headset report cannot expire its hold.
+  /* An edge captured before a headset report keeps the headset key.
    * A disconnect during the guard must not generate a click. */
   Start(&Core, &Inbox, 0, 0);
   S = (MTK_HEADSET_SAMPLE){1, 1, 0, 1, 100};
@@ -632,7 +616,7 @@ static void TestHeadsetButtons(void) {
   S.Attached = 0;
   MtkButtonsCoreSampleHeadset(&Core, &S, 160);
   CHECK(Pump(&Core, &Inbox, 160)==1 && !Inbox.State[MtkButtonVolumeUp]);
-  for (unsigned Loss = 0; Loss < 6; ++Loss) {
+  for (unsigned Loss = 0; Loss < 5; ++Loss) {
     Start(&Core, &Inbox, 0, 0);
     S = (MTK_HEADSET_SAMPLE){1, 0, 0, 1, 150};
     /* Held at attach: wait for a real release. */
@@ -650,9 +634,8 @@ static void TestHeadsetButtons(void) {
     if (Loss == 2) S.VoltageValid = 0;
     if (Loss == 3) S.Millivolts = 250;
     if (Loss == 4) S.Ab = 3;
-    if (Loss == 5) MtkButtonsCoreCheckHoldLimit(&Core, 10010);
-    else MtkButtonsCoreSampleHeadset(&Core, &S, 6);
-    CHECK(Pump(&Core, &Inbox, Loss == 5 ? 10010 : 6) == 1);
+    MtkButtonsCoreSampleHeadset(&Core, &S, 6);
+    CHECK(Pump(&Core, &Inbox, 6) == 1);
     CHECK(!Inbox.State[MtkButtonVolumeUp] && !Core.HeadsetKey && !Inbox.PowerReports);
   }
 }
@@ -669,7 +652,7 @@ int TestMain(void) {
   TestStaleWritesAreDroppedAndResynced();
   TestOverflowKeepsPairsAndConverges();
   TestIdenticalSamplesProduceNothing();
-  TestVolumeHoldLimit();
+  TestLongHoldStaysDown();
   TestInvalidSamplesChangeNothing();
   TestLeavingAndReenteringD0();
   TestRandomSequencesStayConsistent();
