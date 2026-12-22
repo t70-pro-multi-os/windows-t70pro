@@ -53,7 +53,10 @@ ModelRead(void *Context, uint32_t Offset, uint32_t *Value)
         *Value = 1;
         return MtkPmicBrokerIoOk;
     case 0x8A8:
-        *Value = Fsm << 1;
+        /* WACS2 status with INIT_DONE1 (bit 15): the stock MT6789 pwrap probe
+         * refuses to start without it (mtk-pmic-wrap.ko, pwrap_mt6789 mask 0x8000
+         * on register 0x8A8), so a running channel always reports it. */
+        *Value = (1U << 15) | (Fsm << 1);
         return MtkPmicBrokerIoOk;
     case 0x894:
         *Value = Response;
