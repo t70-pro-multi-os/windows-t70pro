@@ -48,8 +48,6 @@ EVT_WDF_TIMER FmTick;
 #define FM_TUNE_BUDGET_MS 3000U
 #define FM_READY_MS 6000U            /* wait for READY after a reset */
 #define FM_READY_STEP_MS 50U
-#define FM_WRITE_ATTEMPTS 4U         /* WRITE tries while the STP window is full */
-#define FM_BUSY_BACKOFF_MS 20U
 #define FM_POLL_MS 150U              /* RDS drain period */
 #define FM_POLL_READ_MS 20U
 #define FM_SIGNAL_MS 1000U
@@ -387,25 +385,22 @@ static NTSTATUS FmOpenSession(FM_DEVICE *D)
 
 /* ---- link for the protocol core ---------------------------------------------- */
 
+/* Sent once: stock fm_cmd_tx (fmradio core/fm_link.c:161-167) fails the
+ * command when STP takes no data; the supplier already waited for a window. */
 static FM_STATUS FmLinkWrite(void *Context, const uint8_t *Data, uint32_t Length)
 {
     FM_DEVICE *D = Context;
     MTK_RADIO_WRITE_HEADER *H = (MTK_RADIO_WRITE_HEADER *)D->WriteBuffer;
-    ULONG Accepted = 0, Attempt;
+    ULONG Accepted = 0;
     ULONG_PTR Bytes = 0;
-    NTSTATUS S = STATUS_DEVICE_BUSY;
+    NTSTATUS S;
     if (!Length || Length > D->MaxWrite) return FmInvalid;
     RtlZeroMemory(H, sizeof(*H));
     H->Handle = D->Handle; H->Length = Length;
     RtlCopyMemory(D->WriteBuffer + sizeof(*H), Data, Length);
-    for (Attempt = 0; Attempt < FM_WRITE_ATTEMPTS; Attempt++) {
-        if (Attempt) { D->Diag.WriteRetries++; Sleep(FM_BUSY_BACKOFF_MS); }
-        if (D->CommandBudget && (FmAborted(D) || FmExpired(D))) return FmCancelled;
-        Accepted = 0;
-        S = FmLower(D, IOCTL_MTK_RADIO_WRITE, H, (ULONG)sizeof(*H) + Length, &Accepted, sizeof(Accepted),
-                    MTK_RADIO_WRITE_TIMEOUT_MS + FM_SLACK_MS, &Bytes);
-        if (S != STATUS_DEVICE_BUSY) break;
-    }
+    if (D->CommandBudget && (FmAborted(D) || FmExpired(D))) return FmCancelled;
+    S = FmLower(D, IOCTL_MTK_RADIO_WRITE, H, (ULONG)sizeof(*H) + Length, &Accepted, sizeof(Accepted),
+                MTK_RADIO_WRITE_TIMEOUT_MS + FM_SLACK_MS, &Bytes);
     if (NT_SUCCESS(S)) return Bytes == sizeof(Accepted) && Accepted == Length ? FmOk : FmLinkFailed;
     if (FmSessionLost(S)) { D->LostStatus = S; return FmReset; }
     return FmLinkFailed;
@@ -916,25 +911,27 @@ NTSTATUS FmD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
+/* A failed power-down is recorded, not returned: the framework removes a
+ * device whose callback fails (MSDN "Reporting Device Failures"), while stock
+ * fm_powerdown (core/fm_main.c:591-627) switches the function off all the same.
+ * A session left open is closed at the next power-on or with the target in
+ * FmReleaseHardware. */
 NTSTATUS FmD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
     T70_TRACE_POWER(Target);
     FM_DEVICE *D = FmContext(Device);
     BOOLEAN WasOn;
-    NTSTATUS Status = STATUS_SUCCESS;
     InterlockedIncrement(&D->Abort);
     WdfWaitLockAcquire(D->Gate, NULL);
     WasOn = D->Core.Powered;
-    if (Target != WdfPowerDevicePrepareForHibernation)
-        Status = FmPowerOff(D);
+    if (Target != WdfPowerDevicePrepareForHibernation) (VOID)FmPowerOff(D);
     D->Started = FALSE;
-    if (WasOn && NT_SUCCESS(Status) && Target != WdfPowerDevicePrepareForHibernation)
-        FmQueueEvent(D, MTK_FM_EVENT_STOPPED);
+    if (WasOn && !D->Core.Powered) FmQueueEvent(D, MTK_FM_EVENT_STOPPED);
     WdfWaitLockRelease(D->Gate);
     InterlockedDecrement(&D->Abort);
     WdfTimerStop(D->Timer, TRUE);
     FmDeliver(D);
-    return (NTSTATUS)T70_TRACE_RESULT(Status);
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 VOID FmFileCreate(WDFDEVICE Device, WDFREQUEST R, WDFFILEOBJECT File)

@@ -27,7 +27,7 @@ int main(void)
     for (I = 0; I < 11; I++) D.Clock[I] = 0xA0000000U + (uint32_t)(offsetof(MTK_FM_DIAG, Clock) / 4U + I);
     SET(Flags);
     SET(PowerUps); SET(PowerFailures); SET(PowerDowns); SET(Resets); SET(Opens); SET(Closes);
-    SET(LowerFailures); SET(LastLowerFunction); SET(LastLowerStatus); SET(WriteRetries); SET(ReadyWaitMs);
+    SET(LowerFailures); SET(LastLowerFunction); SET(LastLowerStatus); SET(Reserved); SET(ReadyWaitMs);
     SET(Tunes); SET(Seeks); SET(Scans); SET(Commands); SET(Timeouts); SET(Malformed); SET(Oversize);
     SET(JunkBytes); SET(LastOpcode); SET(LastCoreStatus); SET(RdsGroups); SET(RdsBadBlocks); SET(EventsDropped);
     for (I = 0; I < sizeof(D); I++) printf("%02x", P[I]);

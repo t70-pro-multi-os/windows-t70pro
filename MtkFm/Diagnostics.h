@@ -109,7 +109,7 @@ typedef struct {
     uint32_t LowerFailures;      /* 0xB8 */
     uint32_t LastLowerFunction;  /* 0xBC IOCTL function number of the last failure */
     uint32_t LastLowerStatus;    /* 0xC0 */
-    uint32_t WriteRetries;       /* 0xC4 WRITE repeated after STATUS_DEVICE_BUSY */
+    uint32_t Reserved;           /* 0xC4 */
     uint32_t ReadyWaitMs;        /* 0xC8 last wait for READY */
     uint32_t Tunes;              /* 0xCC */
     uint32_t Seeks;              /* 0xD0 */

@@ -71,7 +71,7 @@ for expected in ('MtkFm diag v1: write 41, tick 123456 ms',
                  'receiver 0x6635: ROM 0, patch v0 0 bytes', 'CONN hw id 0x1005', 'frequency: off',
                  'flags 0x380: target open, started (D0), app handle open',
                  '1 up, 1 failed, 0 down, 0 resets', '2 opens, 1 closes; last READY wait 150 ms',
-                 'supplier: 1 failed requests, last OPEN 0xc00000b5 IO_TIMEOUT; 0 WRITE retries',
+                 'supplier: 1 failed requests, last OPEN 0xc00000b5 IO_TIMEOUT\n',
                  'last core failure NoFirmware', 'clock snapshot: 0x100 0x101',
                  'Attempt = 0x113 (0x13 Open', 'Status = 0x0 (0x00000000 SUCCESS)'):
     assert expected in buf, (expected, buf)

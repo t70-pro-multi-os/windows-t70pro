@@ -1015,14 +1015,11 @@ static VOID LinkTest(void)
     ULONG Calls;
     ULONGLONG Begin;
     Start();
-    /* the STP window is full for a while */
-    Sup.BusyWrites = 2;
-    Begin = Clock;
-    CHECK(Power(1, 0, 90100) == STATUS_SUCCESS && Device.Diag.WriteRetries == 2 && Clock - Begin >= 2 * FM_BUSY_BACKOFF_MS);
-    /* and stays full: bounded tries, then the receiver is given up */
-    Sup.BusyWrites = 1000; Calls = Sup.WriteCalls;
-    CHECK(Tune(90200) == STATUS_IO_DEVICE_ERROR && Sup.WriteCalls - Calls == FM_WRITE_ATTEMPTS);
-    Sup.BusyWrites = 0;
+    CHECK(Power(1, 0, 90100) == STATUS_SUCCESS);
+    /* the STP window is full: stock fm_cmd_tx sends once and fails the command */
+    Sup.BusyWrites = 1; Calls = Sup.WriteCalls;
+    CHECK(Tune(90200) == STATUS_IO_DEVICE_ERROR && Sup.WriteCalls - Calls == 1 &&
+          Device.Diag.LastLowerStatus == (uint32_t)STATUS_DEVICE_BUSY);
     CHECK(Tune(90200) == STATUS_SUCCESS);
     /* a small MaxWrite splits the download segments */
     CHECK(Power(0, 0, 0) == STATUS_SUCCESS);
@@ -1124,9 +1121,14 @@ static VOID CleanupTest(void)
     CHECK(FmD0Exit(T_DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && !Device.EventCount);
     CHECK(FmD0Entry(T_DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Power(1, 0, 90100) == STATUS_SUCCESS);
     Sup.CloseStatus = STATUS_IO_TIMEOUT;
-    CHECK(FmD0Exit(T_DEV, WdfPowerDeviceD3) == STATUS_IO_TIMEOUT &&
-          !Device.Started && Device.SessionOpen && Sup.Open);
+    /* a supplier that does not close: recorded, the device stays */
+    Device.Diag.FailedStage = 0; Device.EventCount = 0;
+    CHECK(FmD0Exit(T_DEV, WdfPowerDeviceD3) == STATUS_SUCCESS &&
+          !Device.Started && !Device.Core.Powered && Device.SessionOpen && Sup.Open && Device.EventCount == 1 &&
+          RegDiag.FailedStage == FmDiagClose && RegDiag.FailedStatus == (uint32_t)STATUS_IO_TIMEOUT);
     CHECK(FmD0Entry(T_DEV, WdfPowerDeviceD3) == STATUS_SUCCESS && Device.Started);
+    /* the next power-on closes the old session first */
+    CHECK(Power(1, 0, 90100) == STATUS_SUCCESS && Device.SessionOpen);
     /* removal: D0 exit, then release closes the target */
     CHECK(FmD0Exit(T_DEV, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(FmReleaseHardware(T_DEV, NULL) == STATUS_SUCCESS && !Device.TargetOpen && TargetCloses == 1);
