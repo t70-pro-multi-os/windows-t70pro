@@ -155,10 +155,15 @@ MtkSdAdvanceReset(const MTK_SD_HOST_IO *Io, MTK_SD_RESET *Reset, uint64_t NowUs,
             }
         }
         if ((Value & Bit) != 0) {
-            if (NowUs >= Reset->DeadlineUs) {
+            if (NowUs < Reset->DeadlineUs) {
+                return MtkSdResetPending;
+            }
+            /* A STOP that never clears does not keep the core from its
+             * reset; mainline msdc_reset_hw issues that reset without a
+             * STOP (mtk-sd.c:675-689). The STOP after it must clear. */
+            if (Index != 0) {
                 break;
             }
-            return MtkSdResetPending;
         }
         Reset->Step = 0;
     }

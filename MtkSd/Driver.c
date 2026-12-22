@@ -74,7 +74,6 @@
 /* msdc_data_xfer_done gives MSDC_DMA_CTRL_STOP 20 ms to clear
  * (mtk-mmc.c:2130-2131). */
 #define SD_DMA_STOP_TIMEOUT_100NS 200000ULL
-#define SD_DMA_QUIESCE_TIMEOUT_US 100000U
 #define SD_DMA_QUIESCE_POLL_US 100U
 /* Interrupt-driven phases: MSDC1 raises the status bits the command and DMA
  * engines consume (Linux mtk-sd cmd_ints_mask/data_ints_mask), so the line
@@ -168,9 +167,6 @@ C_ASSERT((SD_DUMP_PIO_BYTES & 3U) == 0);
  * STOP did not finish even after a reset (no command is issued until the
  * engine stops or SDPORT resets the host). */
 #define SD_NOTE_RECOVERY(Step, Index) (0x53520000U | ((ULONG)(Index) << 8) | (Step))
-/* Card detect that did not hold: value 0x534380NN, status SDCD's last read
- * (1, or 0xffffffff for no answer), NN the SDCD reads taken. NN 0: an
- * absent notification (0x80) whose first read already found the card. */
 /* The interrupt callback claimed the MSDC1 line while MSDC_INTEN read all
  * ones: value SD_NOTE_INTERRUPT_UNREAD, status the claims so far. */
 #define SD_NOTE_INTERRUPT_UNREAD 0x53490001U
@@ -315,8 +311,7 @@ typedef struct {
     ACPI_INTERFACE_STANDARD2 CardNotify;
     PIO_WORKITEM CardDetectWork;
     KEVENT CardDetectIdle;
-    // Protected by Lock. Either bit makes the worker read SDCD through the
-    // debounce window; an absent notification alone removes nothing.
+    // Protected by Lock. Pending: the worker has an SDCD sample to take.
     BOOLEAN CardDetectPending;
     BOOLEAN CardDetectQueued;
     BOOLEAN CardDetectClosing;
@@ -337,13 +332,14 @@ typedef struct {
 
 static IO_WORKITEM_ROUTINE RecordWorker;
 
-/* Request deadlines. In dump mode the interrupt time stands still and only
- * the precise time, which reads the counter, moves. */
+/* The clock of every limit. KeQueryInterruptTime is only accurate within a
+ * clock tick, up to 15.625 ms of a 20 ms limit (MSDN
+ * KeQueryInterruptTimePrecise), and stands still in dump mode. */
 static ULONGLONG
-SlotTime(const MTK_SD_SLOT *Slot)
+SlotTime(void)
 {
     ULONG64 Counter;
-    return Slot->CrashdumpMode ? KeQueryInterruptTimePrecise(&Counter) : KeQueryInterruptTime();
+    return KeQueryInterruptTimePrecise(&Counter);
 }
 
 /* Slot->Lock and Slot->Control. Dump mode runs alone with interrupts off,
@@ -780,10 +776,8 @@ static void Schedule(MTK_SD_SLOT *Slot, ULONG Sources);
 static MTK_SD_RESET_RESULT
 AdvanceHostReset(MTK_SD_SLOT *Slot)
 {
-    ULONG64 Counter;
     uint32_t FailedStep;
-    MTK_SD_RESET_RESULT Result = MtkSdAdvanceReset(&Slot->Host, &Slot->Reset,
-                                                 KeQueryInterruptTimePrecise(&Counter) / 10,
+    MTK_SD_RESET_RESULT Result = MtkSdAdvanceReset(&Slot->Host, &Slot->Reset, SlotTime() / 10,
                                                  &FailedStep);
 
     if (Result == MtkSdResetPending && !Slot->Busy) {
@@ -1216,7 +1210,7 @@ CopyFromDeviceBuffer(PVOID Destination, const volatile UCHAR *Source, ULONG Byte
 static void
 StartWrite(MTK_SD_SLOT *Slot, const SDPORT_COMMAND *Command)
 {
-    const MTK_SD_DMA_STOP Stop = SlotTime(Slot) >= Slot->Deadline ?
+    const MTK_SD_DMA_STOP Stop = SlotTime() >= Slot->Deadline ?
                                  MtkSdDmaDeadline : MtkSdDmaKeepRunning;
 
     // Retire a timeout or card error before giving the controller the payload.
@@ -1457,7 +1451,7 @@ RecordTransfer(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS Status
     } else if (Status == STATUS_SUCCESS) {
         return;
     }
-    Now = KeQueryInterruptTime();
+    Now = SlotTime();
     Us = Now >= Slot->IoStart ? (Now - Slot->IoStart) / 10ULL : 0;
     if (Slot->IoWrite) {
         R->WriteCommands++; R->WriteBlocks += Slot->IoBlocks; R->WriteUs += Us;
@@ -1514,13 +1508,6 @@ RecordCompletion(MTK_SD_SLOT *Slot, const SDPORT_REQUEST *Request, NTSTATUS Stat
 
 /* STATUS_RETRY is internal: the MSDC bus was busy before issuing the command. */
 static NTSTATUS IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request);
-
-static ULONGLONG
-BusWaitTime(void)
-{
-    ULONG64 Counter;
-    return KeQueryInterruptTimePrecise(&Counter);
-}
 
 /* Under Lock, when a command a request waited for has finished: keep its
  * response for GetResponse, and follow the card's address as SDPORT selects
@@ -1795,20 +1782,21 @@ ServiceSlot(MTK_SD_SLOT *Slot, NTSTATUS *Result)
             goto Exit;
         }
         if (Slot->WaitingForBus) {
-            Slot->Deadline = BusWaitTime() + SD_COMMAND_READY_100NS;
+            Slot->Deadline = SlotTime() + SD_COMMAND_READY_100NS;
         }
     }
     if (Slot->Suspended || Slot->ResumeFailed) {
         Slot->WaitingForBus = FALSE;
         Slot->Recovery = SdRecoveryIdle;
         (void)MtkSdUpdateCommand(&Slot->Command, 0, MtkSdDmaCancel);
-        /* The engine may still write the caller's pages: an SG request waits
-         * for STOP, then for a reset of MSDC1, then for SDPORT's request
-         * timeout and host reset. */
+        /* The engine may still write the caller's pages: an SG request, also
+         * one between its command and its StartTransfer, waits for STOP, then
+         * for a reset of MSDC1, then for SDPORT's request timeout and host
+         * reset. */
         if (Slot->Dma.Phase != MtkSdDmaIdle && Slot->HostClockOpen &&
-            Slot->DataTransferMethod == SdTransferMethodSgDma && Slot->ActiveRequest != NULL) {
+            Slot->DataTransferMethod == SdTransferMethodSgDma) {
             (void)MtkSdUpdateDma(&Slot->Dma, 0, MtkSdDmaCancel);
-            Now = SlotTime(Slot);
+            Now = SlotTime();
             if (Slot->Dma.Phase != MtkSdDmaIdle && !Slot->DrainTimedOut) {
                 if (Slot->DrainDeadline == 0) {
                     Slot->DrainDeadline = Now + SD_DMA_STOP_TIMEOUT_100NS;
@@ -1841,13 +1829,13 @@ ServiceSlot(MTK_SD_SLOT *Slot, NTSTATUS *Result)
         ResetDataState(Slot);
         goto Exit;
     }
-    Now = SlotTime(Slot);
+    Now = SlotTime();
     if (Slot->WaitingForBus) {
         if (Slot->CardRemoved || !Slot->CardPresent) {
             Status = STATUS_NO_MEDIA_IN_DEVICE;
         } else if (!Slot->HostReady) {
             Status = STATUS_IO_DEVICE_ERROR;
-        } else if (BusWaitTime() >= Slot->Deadline) {
+        } else if (Now >= Slot->Deadline) {
             // msdc_cmd_is_ready: a bus that stays busy is reset (CMDTMO).
             ResetAfterError(Slot);
             Status = STATUS_IO_TIMEOUT;
@@ -2200,14 +2188,14 @@ IssueCommand(MTK_SD_SLOT *Slot, PSDPORT_REQUEST Request)
             Slot->BlockCommand = Command;
         }
         Slot->IoActive = TRUE;
-        Slot->IoStart = SlotTime(Slot);
+        Slot->IoStart = SlotTime();
         Slot->IoBlocks = Length / 512U;
         Slot->IoIndex = (UCHAR)Input->Index;
         Slot->IoWrite = BlockWrite;
     }
     /* CMD38 (R1b) stays in MtkSdCommandCardBusy, polling DAT0 (MSDC_PS bit 16)
      * every millisecond, as Linux polls msdc_card_busy after an R1b erase. */
-    Slot->Deadline = SlotTime(Slot) +
+    Slot->Deadline = SlotTime() +
                      (Input->Index == SD_ERASE && IsEraseCommand(Input) ? EraseTimeout(Slot, Input->Argument) :
                       Command.Response == MtkSdResponseBusy ? SD_REQUEST_TIMEOUT_100NS :
                       SD_COMMAND_TIMEOUT_100NS);
@@ -2223,6 +2211,7 @@ SlotIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST Request)
     ULONG ControllerStatus = 0;
     BOOLEAN HaveControllerStatus = FALSE;
     BOOLEAN Deferred = FALSE;
+    BOOLEAN Drain = FALSE;
     ULONG DeferredIndex = 0;
 
     if (Request == NULL) {
@@ -2231,7 +2220,17 @@ SlotIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST Request)
     if (!Slot->CrashdumpMode) {
         KeAcquireSpinLockAtDpcLevel(&Slot->Lock);
     }
-    if (Slot->Removing || !Slot->CardPresent) {
+    if (Request->Type == SdRequestTypeStartTransfer && Slot->ActiveRequest == NULL &&
+        (Slot->Dma.Phase == MtkSdDmaRunning || Slot->Dma.Phase == MtkSdDmaDraining) &&
+        !Slot->Removing && !Slot->Busy && Slot->DataBytes != 0 &&
+        (!Slot->CardPresent || Slot->CardRemoved || Slot->Suspended || Slot->ResumeFailed)) {
+        /* A read's command response started the DMA: the slot DPC fails this
+         * request once the engine has let go of the caller's pages. (While
+         * Removing or Busy, SDPORT's SdResetHost for the failed request waits
+         * for the Quiesce of the operation that holds Control.) */
+        Drain = TRUE;
+        Status = STATUS_PENDING;
+    } else if (Slot->Removing || !Slot->CardPresent) {
         Status = STATUS_NO_MEDIA_IN_DEVICE;
     } else if (Slot->Suspended || Slot->ResumeFailed || Slot->CardRemoved) {
         Status = STATUS_DEVICE_NOT_READY;
@@ -2269,7 +2268,7 @@ SlotIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST Request)
     }
     if (Status == STATUS_RETRY) {
         Slot->WaitingForBus = TRUE;
-        Slot->Deadline = BusWaitTime() + SD_COMMAND_READY_100NS;
+        Slot->Deadline = SlotTime() + SD_COMMAND_READY_100NS;
         RtlZeroMemory(Slot->Response, sizeof(Slot->Response));
         Deferred = TRUE;
         DeferredIndex = Request->Command.Index;
@@ -2284,7 +2283,7 @@ SlotIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST Request)
         Slot->ActiveRequest = Request;
         if (Slot->CrashdumpMode) {
             // dumpsdport polls Interrupt, which steps the request.
-        } else if (Request->Type == SdRequestTypeStartTransfer && Slot->DataStatus != STATUS_PENDING) {
+        } else if (Drain || (Request->Type == SdRequestTypeStartTransfer && Slot->DataStatus != STATUS_PENDING)) {
             KeInsertQueueDpc(&Slot->Dpc, NULL, NULL);
         } else {
             Schedule(Slot, ArmWake(Slot));
@@ -2327,15 +2326,21 @@ SlotIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST Request)
     return Status;
 }
 
-/* The port serializes bus operations, but the timer DPC can still be active. */
+/*
+ * The port serializes bus operations, but the timer DPC can still be active.
+ * SDPORT completes the request's IRP after the reset or cleanup this belongs
+ * to, whatever its status, so the engine must let go of the pages here: STOP
+ * has the 20 ms of msdc_data_xfer_done, then msdc_reset_hw ends the transfer
+ * (mtk-mmc.c:2127-2146). False: MSDC1 did not come out of that reset idle.
+ */
 static bool
-Quiesce(MTK_SD_SLOT *Slot, PSDPORT_REQUEST *Aborted)
+Quiesce(MTK_SD_SLOT *Slot)
 {
     KIRQL Irql;
-    ULONG ElapsedUs;
+    ULONGLONG Deadline;
+    BOOLEAN ResetTried = FALSE;
 
     Irql = SlotLock(Slot);
-    *Aborted = Slot->ActiveRequest;
     Slot->ActiveRequest = NULL;
     Slot->WaitingForBus = FALSE;
     // SDPORT's reset or power-off ends any recovery of the aborted request.
@@ -2349,21 +2354,31 @@ Quiesce(MTK_SD_SLOT *Slot, PSDPORT_REQUEST *Aborted)
     MaskWake(Slot);
     MtkSdUpdateCommand(&Slot->Command, 0, MtkSdDmaCancel);
     SlotUnlock(Slot, Irql);
-    for (ElapsedUs = 0; ElapsedUs < SD_DMA_QUIESCE_TIMEOUT_US;
-         ElapsedUs += SD_DMA_QUIESCE_POLL_US) {
+    Deadline = SlotTime() + SD_DMA_STOP_TIMEOUT_100NS;
+    for (;;) {
         Irql = SlotLock(Slot);
         if (Slot->Reset.Step == 0 || AdvanceHostReset(Slot) != MtkSdResetPending) {
             MtkSdUpdateDma(&Slot->Dma, 0, MtkSdDmaCancel);
+            if (Slot->Dma.Phase != MtkSdDmaIdle && !ResetTried && SlotTime() >= Deadline) {
+                ResetTried = TRUE;
+                if (ResetHw(Slot) != MtkSdResetPending) {
+                    MtkSdUpdateDma(&Slot->Dma, 0, MtkSdDmaCancel);
+                }
+            }
             if (Slot->Dma.Phase == MtkSdDmaIdle) {
                 ResetDataState(Slot);
                 SlotUnlock(Slot, Irql);
                 return true;
             }
+            if (ResetTried && Slot->Reset.Step == 0) {
+                SlotUnlock(Slot, Irql);
+                SdNote(Slot, STATUS_IO_TIMEOUT, ReadRegister(Slot, MSDC_DMA_CFG));
+                return false;
+            }
         }
         SlotUnlock(Slot, Irql);
         SdPortWait(SD_DMA_QUIESCE_POLL_US);
     }
-    return false;
 }
 
 /* Lock held. A confirmed removal invalidates any retained card context and
@@ -2455,9 +2470,8 @@ CardDetectNotify(PVOID Context, ULONG Code)
     if (Code != SD_MEDIA_ABSENT_NOTIFY && Code != SD_MEDIA_PRESENT_NOTIFY) {
         return;
     }
-    /* Run SDCD on our worker, outside the ACPI notification callback. An
-     * absent notification removes nothing by itself: GPIO7 bounces as a
-     * card seats, and the worker reads it through the debounce window. */
+    /* Run SDCD on our worker, outside the ACPI notification callback. The
+     * notification removes nothing by itself: the level SDCD reads does. */
     KeAcquireSpinLock(&Slot->Lock, &Irql);
     if (!Slot->CardDetectClosing) {
         Slot->CardDetectPending = TRUE;
@@ -2611,9 +2625,9 @@ static NTSTATUS
 SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
 {
     MTK_SD_SLOT *Slot = PrivateExtension;
-    PSDPORT_REQUEST Aborted = NULL;
     NTSTATUS Status = STATUS_NOT_SUPPORTED;
     KIRQL Irql;
+    BOOLEAN Idle = TRUE;
     BOOLEAN Reset;
     BOOLEAN PoweredOff;
     BOOLEAN ClockOff;
@@ -2648,12 +2662,13 @@ SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
     }
     SlotUnlock(Slot, Irql);
     if (Reset || PoweredOff) {
-        BOOLEAN Idle = Quiesce(Slot, &Aborted);
+        Idle = Quiesce(Slot);
         // The GPIO is independent of MSDC, including when DMA cannot stop.
         if (Reset && !Slot->CrashdumpMode) {
             (void)SampleCardDetect(Slot);
         }
-        if (!Idle) {
+        // A reset still opens the clocks and runs msdc_init_hw below.
+        if (!Idle && !Reset) {
             Status = STATUS_IO_TIMEOUT;
             goto Exit;
         }
@@ -2665,8 +2680,9 @@ SlotBusOperation(PVOID PrivateExtension, PSDPORT_BUS_OPERATION Operation)
         ULONG Clock = Slot->PendingClockHz;
         ULONG Width = Slot->BusWidth;
         const BOOLEAN Full = Operation->Type == SdResetHw || Operation->Parameters.ResetType == SdResetTypeAll;
-        if (!ResetController(Slot)) {
-            Status = STATUS_IO_DEVICE_ERROR;
+        if (!ResetController(Slot) || (!Idle && !Quiesce(Slot))) {
+            Slot->HostReady = FALSE;
+            Status = Idle ? STATUS_IO_DEVICE_ERROR : STATUS_IO_TIMEOUT;
             break;
         }
         if (Full) {
@@ -2760,11 +2776,10 @@ Exit:
     SlotReleaseControl(Slot);
     SdNote(Slot, Status, ((ULONG)Operation->Type << 24) |
                          (*(const ULONG *)&Operation->Parameters & 0xffffffU));
-    /* Do not call SdPortCompleteRequest for Aborted here: sdport!SdhostErrorRecoveryWorker
+    /* The request Quiesce dropped is not completed here: sdport!SdhostErrorRecoveryWorker
      * calls SdResetHost for an already-timed-out/failed request and then completes
      * that request itself. Completing it again inside SlotBusOperation triggers a
      * double IofCompleteRequest (BugCheck 0x7E in KeInsertQueueApc). */
-    UNREFERENCED_PARAMETER(Aborted);
     return Status;
 }
 
@@ -2813,8 +2828,9 @@ SlotSaveContext(PVOID PrivateExtension)
             Status = STATUS_DEVICE_BUSY;
             Slot->ResumeFailed = TRUE;
             CancelPoll(Slot);
-            /* A draining DMA keeps its mapping until a bus reset or cleanup
-               can observe STOP complete. The DPC only retires the request. */
+            /* The DPC fails the request, an SG one only after STOP or the
+               reset of MSDC1 has ended its DMA (ServiceSlot). A bus reset
+               or cleanup takes over an engine neither has ended. */
             if (Slot->HostClockOpen) {
                 MaskWake(Slot);
                 if (Slot->Reset.Step == 0) {
@@ -3082,7 +3098,6 @@ Cleanup(PSD_MINIPORT Miniport)
     PSDPORT_SLOT_EXTENSION Extension = Miniport->SlotExtensionList[0];
     MTK_SD_SLOT *Slot;
     KIRQL Irql;
-    PSDPORT_REQUEST Aborted;
     BOOLEAN Idle;
 
     if (Extension == NULL) {
@@ -3098,7 +3113,7 @@ Cleanup(PSD_MINIPORT Miniport)
     Slot->Busy = TRUE;
     Slot->Removing = TRUE;
     KeReleaseSpinLock(&Slot->Lock, Irql);
-    Idle = Quiesce(Slot, &Aborted);
+    Idle = Quiesce(Slot);
     if (Idle && SetCardPower(Slot, FALSE) == STATUS_SUCCESS && Slot->HostClockOpen &&
         AcpiResult(Slot, "SCOP", true, 3, 1)) {
         Slot->HostClockOpen = FALSE;
@@ -3118,9 +3133,8 @@ Cleanup(PSD_MINIPORT Miniport)
     KeRemoveQueueDpc(&Slot->Dpc);
     KeFlushQueuedDpcs();
     /* sdport completes and frees any remaining ActiveRequestList entries right
-     * after Miniport->Cleanup returns; do not double-complete Aborted here. */
-    UNREFERENCED_PARAMETER(Aborted);
-    /* A stuck bus master must retain its DMA mapping through surprise removal. */
+     * after Miniport->Cleanup returns, the one Quiesce dropped included.
+     * A stuck bus master must retain its DMA mapping through surprise removal. */
     if (Idle) {
         ReleaseDma(Slot);
     }
@@ -3226,32 +3240,14 @@ SlotClearEvents(PVOID PrivateExtension, ULONG EventMask)
 }
 
 /* Dump mode: the port's deadline passed (SDPORT_EVENT_ERROR, which the
- * slot never reports). The port fails the request itself; stop the engines
- * so the reset that follows finds the controller idle. */
+ * slot never reports). The port fails the request itself.
+ * msdc_request_timeout ends the command or the data as timed out, which
+ * resets the host (mtk-mmc.c:2253-2276, 1633-1643, 2144-2146). */
 static VOID
 DumpAbort(MTK_SD_SLOT *Slot)
 {
-    ULONG ElapsedUs;
-
     Slot->DumpCompletion = NULL;
-    Slot->ActiveRequest = NULL;
-    Slot->WaitingForBus = FALSE;
-    MtkSdUpdateCommand(&Slot->Command, 0, MtkSdDmaCancel);
-    if (Slot->Fifo) {
-        WriteRegister(Slot, MTK_SD_FIFO_STATUS, MTK_SD_FIFO_CLEAR);
-    }
-    for (ElapsedUs = 0; Slot->Dma.Phase != MtkSdDmaIdle && ElapsedUs < SD_DMA_QUIESCE_TIMEOUT_US;
-         ElapsedUs += SD_DMA_QUIESCE_POLL_US) {
-        MtkSdUpdateDma(&Slot->Dma, 0, MtkSdDmaCancel);
-        if (Slot->Dma.Phase != MtkSdDmaIdle) {
-            SdPortWait(SD_DMA_QUIESCE_POLL_US);
-        }
-    }
-    if (Slot->Dma.Phase == MtkSdDmaIdle) {
-        ResetDataState(Slot);
-    }
-    /* msdc_request_timeout ends the command or the data as timed out, which
-     * resets the host (mtk-mmc.c:2253-2276, 1633-1643, 2144-2146). */
+    (void)Quiesce(Slot);
     ResetAfterError(Slot);
 }
 

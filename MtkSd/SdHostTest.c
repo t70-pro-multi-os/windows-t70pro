@@ -35,6 +35,7 @@ typedef struct {
     bool FifoFault;
     bool PadFault;
     bool DmaFault;
+    bool DmaResets;     /* the core reset ends a DMA that STOP does not */
 } HOST;
 
 static uint32_t
@@ -69,6 +70,10 @@ Write(void *Context, uint32_t Offset, uint32_t Value)
             CHECK(Host->Source && (*Register & ClockStable) != 0);
         }
         Value = (Value & ~ClockStable) | (*Register & ClockStable);
+        if ((Value & 4U) != 0 && Host->DmaResets) {
+            Host->DmaFault = false;
+            Host->Registers[DmaControl / 4] &= ~2U;
+        }
     }
     *Register = Value;
 }
@@ -353,12 +358,17 @@ main(void)
         uint32_t Step;
         Delayed = Host.Delayed;
         Host.DmaFault = true;
-        /* A bit that does not clear is read 99 times, 1 ms apart. */
-        CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 3);
-        CHECK(Host.Delayed == Delayed + 99 && Host.PadSetups == 4);
-        CHECK(!MtkSdResetHw(&Io) && Host.Delayed == Delayed + 198);
-        Host.DmaFault = false;
-        Host.Registers[DmaControl / 4] = 0;
+        /* A bit that does not clear is read 99 times, 1 ms apart. A STOP
+         * that stays set does not hold back the core reset (1 ms here), but
+         * fails the reset when it is still set after it. */
+        CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 5);
+        CHECK(Host.Delayed == Delayed + 199 && Host.PadSetups == 4);
+        CHECK(!MtkSdResetHw(&Io) && Host.Delayed == Delayed + 398);
+        Host.DmaResets = true;
+        Delayed = Host.Delayed;
+        CHECK(MtkSdResetHw(&Io) && !Host.DmaFault && Host.Delayed == Delayed + 101);
+        CHECK((Host.Registers[DmaControl / 4] & 2U) == 0);
+        Host.DmaResets = false;
         Delayed = Host.Delayed;
         Host.CoreFault = true;
         CHECK(!MtkSdResetHostStep(&Io, &Step) && Step == 4);

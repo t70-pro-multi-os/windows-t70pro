@@ -1,37 +1,10 @@
 # MT6789 Windows SDPORT driver
 
-The portable C cores issue MSDC1 commands, validate SD responses, and drive
-read and write DMA through an MMIO interface. The `SDC1` / `HANA6792` ACPI node
-provides card detection, pin configuration and clock gates for the Windows host.
-
-The port driver must validate card initialization replies before
-using an RCA or issuing the next application command. These three bounded
-checks reuse the working EFI implementation's response-payload contract rather
-than inventing Windows hardware behavior:
-
-| API | Existing source evidence in `MsdcDxe.c` |
-| --- | --- |
-| `MtkSdCheckCmd8` | CMD8 sent with `0x1AA`; low 12 bits must echo it; bit 22 must be clear |
-| `MtkSdCheckAppCommand` | `SdCardSendOpCond` checks APP_CMD bit 5 and ILLEGAL_COMMAND bit 22 after CMD55 |
-| `MtkSdDecodeRelativeAddress` | `SdCardSetRca` rejects R6 bits 15:13 and RCA zero before publishing the upper 16 bits |
-
-Source: `Silicon/MediaTek/MediaTekPkg/Drivers/MsdcDxe/MsdcDxe.c`.
-The stock DTB identifies `/soc/mmc@11240000` as `mediatek,mt6789-mmc`, with
-a four-bit SD bus.
-
-## Caller contract
-
-Only call these functions after the transport has established successful
-completion, correct response type, and valid timeout/CRC status. Pass the
-normalized host-endian 32-bit response payload, equivalent to EFI `Resp0`, not
-raw SD wire bytes. R6 is SD CMD3, **not eMMC's CMD3 response**. CMD8 is restricted
-to the existing `0x1AA` request. No fallback to a legacy card is decided here.
-
-The CMD55 helper checks only application-command acknowledgement. It does not
-validate every R1 error bit, decide data readiness, or authorize an I/O request.
-Bits outside each documented mask are intentionally ignored, matching the EFI
-checks. The RCA output stays unchanged on rejected input. Result values are
-portable enum values, not EFI_STATUS or NTSTATUS.
+The portable C cores issue MSDC1 commands and drive read and write DMA
+through an MMIO interface. SDPORT identifies the card and reads its replies.
+The `SDC1` / `HANA6792` ACPI node provides card detection, pin configuration
+and clock gates for the Windows host. The stock DTB identifies
+`/soc/mmc@11240000` as `mediatek,mt6789-mmc`, with a four-bit SD bus.
 
 ## Command transport
 
@@ -81,7 +54,8 @@ after the command response succeeds. Service the data interrupt or the
 request's cancel, removal or timeout through `MtkSdUpdateDma`. Keep
 the mappings until STOP has cleared and the engine reports inactive. The
 first terminal result releases that request's DMA ownership. If STOP
-stalls, the host must quiesce or reset the engine before freeing buffers.
+stalls for 20 ms, `MtkSdAdvanceReset` runs `msdc_reset_hw`: its first STOP
+may stay set, the core reset that follows ends the transfer.
 Retire the request's interrupt snapshot before rearming the next request.
 An unavailable card-detect sample retains the last observed state. A confirmed
 removal aborts the active request.
@@ -243,23 +217,30 @@ not run in dump mode or for the FIFO path. MtkSlot notes it with value
 
 Any other command or data error resets MSDC1 the same way before the request
 completes (`msdc_cmd_done`, `msdc_request_done`), and a command that finds
-data left in the FIFO resets it first (`msdc_start_command`). No error
-latches the slot any more: `Faulted` is set only when MSDC1 does not come out
-of reset, by a failed bus operation, or when dumpsdport gives up on a
-request, and a host reset or card power-on clears it. A transfer whose
-DMA STOP does not finish fails and MSDC1 is reset. A bounce-buffer transfer
-then completes; a scatter/gather transfer waits until the engine stops,
-because SDPORT unmaps the caller's pages when the request completes.
+data left in the FIFO resets it first (`msdc_start_command`). An error
+clears `HostReady` only when MSDC1 does not come out of the reset; a host
+reset or card power-on sets it again. A transfer whose DMA STOP does not
+finish within 20 ms (`msdc_data_xfer_done`) fails and MSDC1 is reset. A
+bounce-buffer transfer then completes; a scatter/gather transfer waits until
+the engine stops, because SDPORT unmaps the caller's pages when the request
+completes. That includes a read whose card went away, or whose slot was
+suspended, between the command and its StartTransfer.
 
 An otherwise valid request that encounters `CMDBUSY`, or `SDCBUSY` for a
 data or R1b command, keeps its pending SDPORT request while the DPC polls
-the bus. The ready deadline is 20 ms. The response deadline starts when
-the hardware command is issued. A command waiting for the bus holds no
-DMA transfer. Card removal, reset and suspend retire it through the same
-request completion paths.
+the bus. The ready deadline is 20 ms. Like every limit it runs on
+`KeQueryInterruptTimePrecise`: `KeQueryInterruptTime` is only accurate
+within a clock tick of up to 15.6 ms. The response deadline starts when the
+hardware command is issued. A command waiting for the bus holds no DMA
+transfer. Card removal, reset and suspend retire it through the same request
+completion paths.
 
-A host reset samples `SDCD` after its bounded DMA stop attempt. This
-also handles removal on older firmware or before the notification path is
+After a failed or timed-out request SDPORT calls SdResetHost and then
+completes the IRP whatever the reset returned. A host reset, a card power-off
+and cleanup therefore give STOP its 20 ms and then reset MSDC1; only an MSDC1
+that does not come out of that reset fails them with `STATUS_IO_TIMEOUT`
+(MtkSlot notes it with MSDC_DMA_CFG). A host reset also samples `SDCD`, which
+handles removal on older firmware or before the notification path is
 available. A confirmed loss completes active requests with
 `STATUS_NO_MEDIA_IN_DEVICE` and retains the DMA mapping until the engine
 stops. The ARM64 test covers removal during I/O, rapid replacement,
@@ -286,9 +267,10 @@ runs out of re-sends or gets no CMD13 answer, recovery ended by a host reset
 or a removal, card-detect glitches that do not remove the card, a
 scatter/gather read held until its DMA stops, and the interrupt callback in
 every slot state.
-With a DMA engine that cannot be stopped, the driver reports the timeout
-and retains its buffer until the hardware becomes idle. On removal in
-this state it retains the allocation to avoid writes into released memory.
+With a DMA engine that neither STOP nor the core reset ends, the driver
+reports the timeout and retains its buffer until the hardware becomes idle.
+On removal in this state it retains the allocation to avoid writes into
+released memory.
 The SD power client can be tested on its own with `--sd-power-test`.
 
 ## Crash dump and hibernation
@@ -346,15 +328,6 @@ port deadline during a command and during DMA. `test-dma.py` checks the
 FIFO step and the dump chain size natively under ASan and UBSan.
 
 ## Host validation
-
-Run `python3 Windows/MtkSd/test-response.py` from the repository root.
-The actual C decoder runs with `-Wall -Wextra -Werror` and ASan/UBSan:
-
-- all 65,536 R6 low-status combinations for five RCA boundaries;
-- every nonzero 16-bit RCA and unchanged output on rejection;
-- every 12-bit CMD8 response with and without illegal-command indication;
-- walking-bit and all-ones inputs for CMD8/CMD55;
-- all APP_CMD/ILLEGAL_COMMAND combinations and null output pointers.
 
 Run `python3 Windows/MtkSd/test-dma.py` to check descriptor layout, invalid
 maps, selective interrupt acknowledgement, completion ordering, CRC,

@@ -101,6 +101,7 @@ static ULONG SdTestDbgPrintEx(ULONG Component,ULONG Level,const char *Format,...
 #define TEST_SDC_CMD_BUSY (1U << 1)
 #define TEST_SDC_WIDTH_MASK (3U << 16)
 #define TEST_PATCH0 0x0b0U
+#define TEST_TICK_100NS 156250ULL
 
 static SDPORT_INITIALIZATION_DATA Api;
 static SD_MINIPORT Miniport;
@@ -119,7 +120,12 @@ static PKDEFERRED_ROUTINE TimerDpc;
 static PVOID TimerContext;
 static ULONGLONG Now;
 static KIRQL Irql;
-static BOOLEAN Card, UnknownCardState, PendingIo, BadOutput, StopStuck, BadAddress, ShortMap;
+static BOOLEAN Card, UnknownCardState, PendingIo, BadOutput, BadAddress, ShortMap;
+/* STOP, last written at StopAt, does not end the DMA, nor do the next
+ * ResetsLost core resets. */
+static BOOLEAN StopStuck;
+static ULONGLONG StopAt;
+static ULONG ResetsLost;
 static BOOLEAN Hclk, Source, Timer, Queued, Locked, ControlHeld;
 static BOOLEAN SaveDuringReset;
 /* MSDC1 reads return all ones while its writes still land (a lost read). */
@@ -429,7 +435,8 @@ DequeueDpc(PRKDPC Dpc)
 }
 
 static void FlushDpcs(void) { CHECK(Irql == PASSIVE_LEVEL && !Queued && !Timer && !Locked); }
-static ULONGLONG QueryTime(void) { return Now; }
+/* MSDN: KeQueryInterruptTime counts whole clock ticks. */
+static ULONGLONG QueryTime(void) { return Now - Now % TEST_TICK_100NS; }
 static ULONGLONG QueryTimePrecise(PULONG64 Counter) { *Counter = Now; return Now; }
 
 static PDEVICE_OBJECT
@@ -772,6 +779,13 @@ SdPortWriteRegisterUlong(PVOID Base, ULONG Offset, ULONG Data)
         return;
     }
     if (Offset == MSDC_CFG) {
+        if ((Data & (1U << 2)) != 0 && ResetsLost != 0) {
+            --ResetsLost;
+        } else if ((Data & (1U << 2)) != 0) {
+            StopStuck = FALSE;
+            Registers[TEST_DMA_CONTROL / 4] &= ~2U;
+            Registers[MSDC_DMA_CFG / 4] &= ~1U;
+        }
         Data &= ~(TEST_CLK_STABLE | (1U << 2));
     } else if (Offset == 0x014U) {
         FifoClears += (Data & MTK_SD_FIFO_CLEAR) != 0;
@@ -812,7 +826,9 @@ SdPortWriteRegisterUlong(PVOID Base, ULONG Offset, ULONG Data)
         Data &= ~1U;
     } else if (Offset == TEST_DMA_CONTROL && (Data & 2U)) {
         ++Stops;
-        if (!StopStuck) {
+        if (StopStuck) {
+            StopAt = Now;
+        } else {
             Registers[MSDC_DMA_CFG / 4] &= ~1U;
             Data &= ~2U;
         }
@@ -826,6 +842,11 @@ SdPortWait(ULONG Microseconds)
     /* The live slot must leave the spin lock before stalling the CPU. */
     CHECK((Irql < DISPATCH_LEVEL || Slot->CrashdumpMode) && !Locked);
     Now += Microseconds * 10ULL;
+    /* sdport SdhostWait: a stall up to 50 us or from DISPATCH_LEVEL on, else
+     * a wait with a timeout, which ends with a clock tick. */
+    if (Irql < DISPATCH_LEVEL && Microseconds > 50U) {
+        Now += TEST_TICK_100NS - 1U - (Now + TEST_TICK_100NS - 1U) % TEST_TICK_100NS;
+    }
 }
 
 
@@ -1678,7 +1699,7 @@ ReadAndStop(void)
           Slot->IoRecord.ReadBlocks == IoBefore.ReadBlocks + 128 &&
           Slot->IoRecord.Rounds == IoBefore.Rounds + 128 && Slot->IoRecord.Errors == IoBefore.Errors &&
           Slot->IoRecord.WriteCommands == IoBefore.WriteCommands && Slot->IoRecord.Passes > IoBefore.Passes &&
-          Slot->IoRecord.MaxIndex == 18);
+          Slot->IoRecord.ReadUs == IoBefore.ReadUs + 4000U && Slot->IoRecord.MaxIndex == 18);
     CHECK(SdIoWrites == IoWritesBefore + 1 && LastSdIo.Version == 2 &&
           LastSdIo.ReadBlocks == Slot->IoRecord.ReadBlocks && LastSdIo.ClockKhz == Slot->CardClockHz / 1000U &&
           LastSdIo.BusWidth == Slot->BusWidth && LastSdIo.RecordWrites == Slot->IoRecord.RecordWrites);
@@ -2282,8 +2303,10 @@ static union {
     UCHAR Bytes[sizeof(SCATTER_GATHER_LIST) + 2 * sizeof(SCATTER_GATHER_ELEMENT)];
 } LiveSg;
 
+/* The command's response is in and its DMA runs; SDPORT has yet to issue
+ * the StartTransfer. */
 static void
-BeginSgRead(void)
+BeginSgCommand(void)
 {
     const ULONG Before = Completions;
 
@@ -2303,6 +2326,12 @@ BeginSgRead(void)
     CHECK(Completions == Before + 1 && CompletionStatus == STATUS_SUCCESS && Slot->Dma.Phase == MtkSdDmaRunning);
     Request.Type = SdRequestTypeStartTransfer;
     Request.Command.Index = 0;
+}
+
+static void
+BeginSgRead(void)
+{
+    BeginSgCommand();
     CHECK(Issue() == STATUS_PENDING);
 }
 
@@ -2310,6 +2339,7 @@ static void
 ReleaseStop(void)
 {
     StopStuck = FALSE;
+    ResetsLost = 0;
     Registers[TEST_DMA_CONTROL / 4] &= ~2U;
     Registers[MSDC_DMA_CFG / 4] &= ~1U;
 }
@@ -2319,19 +2349,42 @@ SgDrainOrdering(void)
 {
     ULONG Before;
 
+    /* At 20 ms start the controller reset. Each DPC leaves a stuck STOP
+     * pending, with the SG mapping still owned; after its 99 ms the core
+     * reset ends the transfer, and recovery finds the card in TRAN. */
+    BeginSgRead();
+    Before = Completions;
+    StopStuck = CardModel = TRUE;
+    CardState = SD_STATE_TRAN;
+    Tick((ULONG)(SD_REQUEST_TIMEOUT_100NS / 10000ULL));
+    CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaDraining && Timer);
+    Tick(20);
+    CHECK(Completions == Before && Slot->Reset.Step == 1 && Timer);
+    Tick(98);
+    CHECK(Completions == Before && Slot->Reset.Step == 1 && Slot->Dma.Phase == MtkSdDmaDraining);
+    Tick(1);
+    CHECK(!StopStuck && Slot->Dma.Phase == MtkSdDmaIdle && Slot->HostReady && Completions == Before);
+    (void)RunRecovery(8);
+    CheckCompletion(Before, STATUS_IO_TIMEOUT);
+    CHECK(Slot->DataBytes == 0 && !Timer);
+    CardModel = FALSE;
+
+    /* An engine the core reset does not end keeps the request. */
     BeginSgRead();
     Before = Completions;
     StopStuck = TRUE;
+    ResetsLost = MAXULONG;
     Tick((ULONG)(SD_REQUEST_TIMEOUT_100NS / 10000ULL));
     CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaDraining && Timer);
-    /* At 20 ms start the controller reset. Each DPC leaves a stuck STOP
-     * pending until the reset deadline, with the SG mapping still owned. */
     Tick(19);
-    CHECK(Completions == Before && !Slot->DrainTimedOut && Slot->Dma.Phase == MtkSdDmaDraining);
+    CHECK(Completions == Before && Slot->Reset.Step == 0 && !Slot->DrainTimedOut &&
+          Slot->Dma.Phase == MtkSdDmaDraining);
     Tick(1);
-    CHECK(Completions == Before && Slot->Reset.Step != 0 && !Slot->DrainTimedOut && Timer);
+    CHECK(Completions == Before && Slot->Reset.Step == 1 && !Slot->DrainTimedOut && Timer);
+    Tick(99);
+    CHECK(Completions == Before && Slot->Reset.Step == 3 && !Slot->DrainTimedOut && Timer);
     Tick(98);
-    CHECK(Completions == Before && Slot->Reset.Step != 0 && !Slot->DrainTimedOut && Timer);
+    CHECK(Completions == Before && Slot->Reset.Step == 3 && !Slot->DrainTimedOut && Timer);
     Tick(1);
     CHECK(Completions == Before && Slot->Reset.Step == 0 && Slot->DrainTimedOut &&
           Slot->Dma.Phase == MtkSdDmaDraining && Slot->ActiveRequest == &Request && Timer);
@@ -2348,22 +2401,113 @@ SgDrainOrdering(void)
     CHECK(Bus(SdSetClock, 400) == STATUS_SUCCESS);
 
     /* Suspend with the engine still running: the SG read is held until STOP
-     * finishes, then fails as a power transition does. */
+     * finishes or, after 20 ms, the reset of MSDC1 ends the DMA, then fails
+     * as a power transition does. */
+    for (ULONG Hung = 0; Hung < 2; ++Hung) {
+        BeginSgRead();
+        Before = Completions;
+        StopStuck = TRUE;
+        Transition(Api.SaveContext);
+        CHECK(Slot->ResumeFailed && Queued && Slot->Dma.Phase == MtkSdDmaDraining);
+        Tick(0);
+        CHECK(Completions == Before && Slot->ActiveRequest == &Request && Timer);
+        Tick(19);
+        CHECK(Completions == Before && Slot->Reset.Step == 0 && Timer);
+        if (Hung == 0) {
+            ReleaseStop();
+        } else {
+            Tick(1);
+            CHECK(Completions == Before && Slot->Reset.Step == 1 && Timer);
+            Tick(98);
+            CHECK(Completions == Before && StopStuck && Timer);
+        }
+        Tick(1);
+        CheckCompletion(Before, STATUS_DEVICE_POWER_FAILURE);
+        CHECK(!StopStuck && Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && !Timer);
+        Transition(Api.RestoreContext);
+        CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->ResumeFailed);
+    }
+}
+
+/* The DMA writes the caller's pages from the command's response on. A
+ * StartTransfer that finds the card gone or the slot suspended completes
+ * once the engine has stopped, whether the DPC ran before it or not. */
+static void
+StartTransferAfterLoss(void)
+{
+    ULONG Before;
+
+    for (ULONG Case = 0; Case < 4; ++Case) {
+        const BOOLEAN Removal = Case < 2;
+
+        BeginSgCommand();
+        Before = Completions;
+        StopStuck = TRUE;
+        if (Removal) {
+            Card = FALSE;
+            CHECK(!Api.GetCardDetectState(Slot) && Queued);
+        } else {
+            Transition(Api.SaveContext);
+            CHECK(Slot->ResumeFailed && Queued);
+        }
+        if ((Case & 1U) != 0) {
+            Tick(0);
+            CHECK(Slot->Dma.Phase == MtkSdDmaDraining && Slot->DataBytes != 0 && Timer);
+        }
+        CHECK(Issue() == STATUS_PENDING && Slot->ActiveRequest == &Request && Queued);
+        Tick(1);
+        CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaDraining && Timer);
+        ReleaseStop();
+        Tick(1);
+        CheckCompletion(Before, Removal ? STATUS_NO_MEDIA_IN_DEVICE : STATUS_DEVICE_POWER_FAILURE);
+        CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && !Timer);
+        /* With the engine idle a late StartTransfer is refused at once. */
+        CHECK(IssueRejected(&Request, Removal ? STATUS_NO_MEDIA_IN_DEVICE : STATUS_DEVICE_NOT_READY));
+        if (Removal) {
+            Card = TRUE;
+        } else {
+            Transition(Api.RestoreContext);
+        }
+        CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    }
+}
+
+/* SDPORT completes the failed request's IRP after SdResetHost whatever that
+ * returns, so the reset itself has to end the DMA, STOP or no STOP. */
+static void
+ResetEndsDma(void)
+{
+    const SDPORT_BUS_OPERATION_TYPE Types[] = {SdResetHost, SdResetHw};
+
+    for (ULONG Case = 0; Case < RTL_NUMBER_OF(Types); ++Case) {
+        ULONG Before;
+        ULONGLONG Started;
+
+        BeginSgRead();
+        Before = Completions;
+        Now += TEST_TICK_100NS - Now % TEST_TICK_100NS + 120000U;
+        Started = Now;
+        StopStuck = TRUE;
+        CHECK(Bus(Types[Case], SdResetTypeCmd) == STATUS_SUCCESS && !StopStuck && Slot->HostReady);
+        /* The reset, which begins with a STOP of its own, comes 20 ms after
+         * the first one, or at the clock tick that follows. */
+        CHECK(StopAt - Started >= SD_DMA_STOP_TIMEOUT_100NS &&
+              StopAt - Started <= SD_DMA_STOP_TIMEOUT_100NS + TEST_TICK_100NS);
+        CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 &&
+              (Registers[MSDC_DMA_CFG / 4] & 1U) == 0);
+        CHECK(Slot->ActiveRequest == NULL && Completions == Before && !Timer);
+        CHECK(Bus(SdSetClock, 400) == STATUS_SUCCESS);
+    }
+    CHECK(Bus(SdSetBusWidth, SdBusWidth4Bit) == STATUS_SUCCESS);
+
+    /* A DMA that survives that reset ends with the one of msdc_init_hw. */
     BeginSgRead();
-    Before = Completions;
+    const ULONG Lost = Completions;
     StopStuck = TRUE;
-    Transition(Api.SaveContext);
-    CHECK(Slot->ResumeFailed && Queued && Slot->Dma.Phase == MtkSdDmaDraining);
-    Tick(0);
-    CHECK(Completions == Before && Slot->ActiveRequest == &Request && Timer);
-    Tick(1);
-    CHECK(Completions == Before && Timer);
-    ReleaseStop();
-    Tick(1);
-    CheckCompletion(Before, STATUS_DEVICE_POWER_FAILURE);
-    CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && !Timer);
-    Transition(Api.RestoreContext);
-    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->ResumeFailed);
+    ResetsLost = 1;
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !StopStuck && ResetsLost == 0);
+    CHECK(Slot->HostReady && Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0);
+    CHECK(Slot->ActiveRequest == NULL && Completions == Lost && !Timer);
 }
 
 /* The MSDC1 line is level triggered and exclusive. Whatever the slot's
@@ -2537,15 +2681,14 @@ PowerTransitions(void)
     BeginRead(512, 1, FALSE);
     Before = Completions;
     StopStuck = TRUE;
+    ResetsLost = MAXULONG;
     Transition(Api.SaveContext);
     Tick(0);
     CheckCompletion(Before, STATUS_DEVICE_POWER_FAILURE);
     CHECK(ReadBuffer[1] == 0xCC && Slot->Dma.Phase == MtkSdDmaDraining && Frees == 1 && Source);
     Transition(Api.RestoreContext);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_IO_TIMEOUT && Slot->ResumeFailed && Frees == 1);
-    StopStuck = FALSE;
-    Registers[TEST_DMA_CONTROL / 4] &= ~2U;
-    Registers[MSDC_DMA_CFG / 4] &= ~1U;
+    ReleaseStop();
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS && !Slot->ResumeFailed);
 
     Transition(Api.SaveContext);
@@ -2593,17 +2736,17 @@ ResetAfterCardRemoval(void)
     ULONG FreesBeforeReset = Frees;
     Card = FALSE;
     StopStuck = TRUE;
+    ResetsLost = MAXULONG;
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_IO_TIMEOUT);
     CHECK(Slot->ActiveRequest == NULL && Completions == Before);
     CHECK(!Slot->CardPresent && Slot->CardRemoved && !Api.GetWriteProtectState(Slot));
     CHECK(Slot->Dma.Phase == MtkSdDmaDraining && Frees == FreesBeforeReset);
+    Command(13, SdResponseTypeR1);
     CHECK(IssueRejected(&Request, STATUS_NO_MEDIA_IN_DEVICE));
     Tick(0);
     CHECK(Completions == Before + 1 && Frees == FreesBeforeReset);
 
-    StopStuck = FALSE;
-    Registers[TEST_DMA_CONTROL / 4] &= ~2U;
-    Registers[MSDC_DMA_CFG / 4] &= ~1U;
+    ReleaseStop();
     Card = TRUE;
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
     CHECK(Slot->CardPresent && !Slot->CardRemoved && !Api.GetWriteProtectState(Slot));
@@ -2664,20 +2807,21 @@ TimeoutAndRemoval(void)
     BeginRead(512, 1, FALSE);
     Before = Completions;
     StopStuck = TRUE;
+    ResetsLost = MAXULONG;
     Tick((ULONG)(SD_REQUEST_TIMEOUT_100NS / 10000ULL));
     CHECK(Completions == Before && Timer && Slot->Dma.Phase == MtkSdDmaDraining);
     const ULONG StopTimeoutMs = (ULONG)(SD_DMA_STOP_TIMEOUT_100NS / 10000ULL);
     Tick(StopTimeoutMs - 1);
-    CHECK(Completions == Before && Slot->Dma.Phase == MtkSdDmaDraining);
+    CHECK(Completions == Before && Slot->Reset.Step == 0 && Slot->Dma.Phase == MtkSdDmaDraining);
     Tick(1);
+    CHECK(Completions == Before && Slot->Reset.Step != 0 && Timer);
+    Tick(99);
     CHECK(Completions == Before && Slot->Reset.Step != 0 && Timer);
     Tick(99);
     CheckCompletion(Before, STATUS_IO_TIMEOUT);
     CHECK(ReadBuffer[1] == 0xCC && !Timer && Frees == 1);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_IO_TIMEOUT && Frees == 1);
-    StopStuck = FALSE;
-    Registers[TEST_DMA_CONTROL / 4] &= ~2U;
-    Registers[MSDC_DMA_CFG / 4] &= ~1U;
+    ReleaseStop();
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 
     BeginRead(512, 1, FALSE);
@@ -2685,21 +2829,24 @@ TimeoutAndRemoval(void)
     ULONG FreesBeforeQuiesce = Frees;
     ULONGLONG QuiesceStarted = Now;
     StopStuck = TRUE;
+    ResetsLost = MAXULONG;
     CHECK(Bus(SdSetPower, FALSE) == STATUS_IO_TIMEOUT);
-    CHECK(Now - QuiesceStarted >= (ULONGLONG)SD_DMA_QUIESCE_TIMEOUT_US * 10U &&
+    /* STOP's 20 ms, then the reset with both of its STOPs stuck. */
+    CHECK(Now - QuiesceStarted >= SD_DMA_STOP_TIMEOUT_100NS + 2U * 990000ULL &&
           Slot->Dma.Phase == MtkSdDmaDraining && Frees == FreesBeforeQuiesce);
     CHECK(Slot->ActiveRequest == NULL && Completions == Before);
-    StopStuck = FALSE;
-    Registers[TEST_DMA_CONTROL / 4] &= ~2U;
-    Registers[MSDC_DMA_CFG / 4] &= ~1U;
+    ReleaseStop();
     CHECK(Bus(SdSetPower, FALSE) == STATUS_SUCCESS);
     CHECK(!Slot->Power.Settled && ReadBuffer[1] == 0xCC && Hclk && Source);
     CHECK(Bus(SdSetPower, TRUE) == STATUS_SUCCESS);
 
+    /* Removal with a STOP that only the core reset ends still releases
+     * everything. */
     BeginRead(512, 1, FALSE);
     Before = Completions;
+    StopStuck = TRUE;
     Api.Cleanup(&Miniport);
-    CHECK(Slot->ActiveRequest == NULL && Completions == Before);
+    CHECK(Slot->ActiveRequest == NULL && Completions == Before && !StopStuck);
     CHECK(!Slot->Power.Settled && !Hclk && !Source && Frees == 2 && AdapterPuts == 3 && References == 0);
     Api.Cleanup(&Miniport);
     CHECK(Frees == 2 && AdapterPuts == 3 && References == 0 && Completions == Before);
@@ -2709,6 +2856,7 @@ TimeoutAndRemoval(void)
     BeginRead(512, 1, FALSE);
     Before = Completions;
     StopStuck = TRUE;
+    ResetsLost = MAXULONG;
     Transition(Api.SaveContext);
     CHECK(Queued && !Timer && Completions == Before);
     ULONG DrainsBefore = RailDrains, RailsBefore = RailCalls;
@@ -2727,9 +2875,7 @@ CardNotifications(void)
     OfferCardNotify = TRUE;
     RefuseCardNotify = TRUE;
     // Start a new controller fixture after the preceding stuck-DMA teardown test.
-    StopStuck = FALSE;
-    Registers[TEST_DMA_CONTROL / 4] &= ~2U;
-    Registers[MSDC_DMA_CFG / 4] &= ~1U;
+    ReleaseStop();
     Registers[MSDC_CFG / 4] &= ~MSDC_CARD_CLOCK;
     Registers[MSDC_INT / 4] = 0;
     Registers[MSDC_INTEN / 4] = 0;
@@ -2973,6 +3119,7 @@ DumpMode(void)
     Registers[TEST_DMA_CONTROL / 4] = 0;
     Registers[MSDC_PS / 4] = MSDC_DAT0;
     StopStuck = FALSE;
+    ResetsLost = 0;
     Irql = HIGH_LEVEL;
     CHECK(DriverEntry(NULL, NULL) == STATUS_SUCCESS && Api.CrashdumpSupported && Marks == MarksBefore);
     Slot = (MTK_SD_SLOT *)DumpStorage;
@@ -3140,6 +3287,15 @@ DumpMode(void)
     CHECK(Stops == Stopped + 3 && Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 &&
           (Registers[MSDC_DMA_CFG / 4] & 1U) == 0 && Slot->ActiveRequest == NULL);
     CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
+    /* A STOP that never clears: the core reset ends the DMA. */
+    DumpSgTransfer(FALSE);
+    CHECK(DumpIssue() == STATUS_PENDING);
+    Registers[MSDC_INT / 4] |= MTK_SD_COMMAND_IRQ_READY;
+    StopStuck = TRUE;
+    CHECK(DumpPoll(&Request, 100) == STATUS_IO_TIMEOUT && !StopStuck);
+    CHECK(Slot->Dma.Phase == MtkSdDmaIdle && Slot->DataBytes == 0 && Slot->HostReady &&
+          Slot->ActiveRequest == NULL && Irql == HIGH_LEVEL);
+    CHECK(Bus(SdResetHost, SdResetTypeCmd) == STATUS_SUCCESS);
 
     /* SdhostDumpFinish: power off stops the card clock and leaves the rails. */
     CHECK(Bus(SdSetPower, FALSE) == STATUS_SUCCESS);
@@ -3184,6 +3340,8 @@ TestMain(void)
     RecoveryRetry();
     RecoveryExhausted();
     SgDrainOrdering();
+    StartTransferAfterLoss();
+    ResetEndsDma();
     InterruptNotReady();
     PowerTransitions();
     ResetAfterCardRemoval();
