@@ -65,6 +65,7 @@ static NTSTATUS SpmConnLease(const MTK_SPM_PROVIDER *S,ULONGLONG Token) {
     return Token && S->ConnToken==Token?STATUS_SUCCESS:STATUS_ACCESS_DENIED;
 }
 static BOOLEAN SpmConnAlias(ULONG Offset,ULONG Value);
+static NTSTATUS SpmConnEnableSpmClock(MTK_SPM_PROVIDER *S,ULONG Value);
 
 typedef struct {
     MTK_SPM_PROVIDER *Spm;
@@ -82,10 +83,14 @@ static int SpmConnOffRead(void *Context,MTK_CONN_REGION Region,unsigned Offset,u
 }
 static int SpmConnOffWrite(void *Context,MTK_CONN_REGION Region,unsigned Offset,unsigned Value) {
     SPM_CONN_OFF *Off=Context;
-    /* Only AP-side SET aliases for the stock CONN protection steps. */
-    if(Region!=MtkConnInfra || (Offset!=0x2a0 && Offset!=0x2a8) ||
-       !SpmConnAlias(Offset,Value))return 1;
-    WRITE_REGISTER_ULONG(SpmConnRegister(Off->Spm,Region,Offset),Value);
+    volatile ULONG *Register=SpmConnRegister(Off->Spm,Region,Offset);
+    /* The SET aliases of the stock CONN protection steps, and the control bits
+       of an island that was left on. */
+    if(Region==MtkConnSpm) {
+        if(Offset!=SpmConnFields[ConnControl].Offset ||
+           ((READ_REGISTER_ULONG(Register)^Value)&~SpmConnFields[ConnControl].Mask))return 1;
+    } else if((Offset!=0x2a0 && Offset!=0x2a8) || !SpmConnAlias(Offset,Value))return 1;
+    WRITE_REGISTER_ULONG(Register,Value);
     return 0;
 }
 static int SpmConnOffWait(void *Context,unsigned Microseconds) {
@@ -109,6 +114,17 @@ static NTSTATUS SpmPrepareConnOff(MTK_SPM_PROVIDER *S) {
     SPM_CONN_OFF Off={S,KeQueryInterruptTimePrecise(&Counter),STATUS_SUCCESS};
     const MTK_CONN_POWER_IO Io={&Off,SpmConnOffRead,SpmConnOffWrite,SpmConnOffWait,SpmConnOffBarrier};
     MTK_CONN_POWER_STATUS Result=MtkConnPowerPrepareOff(&Io);
+    if(Result==MtkConnPowerNotReady) {
+        /* On without an owner. Stock uses the domain in any state it finds
+           (MTK_SCPD_BYPASS_INIT_ON, mtk-scpsys-mt6789.c); the next owner here
+           starts it from off, so switch it off once as scpsys_power_off does. */
+        MTK_CONN_POWER Left={.Io=Io,.State=MtkConnFault,.IslandOwned=1};
+        ULONG Config;
+        NTSTATUS Status=SpmConnReadMasked(S,MtkConnSpm,0,0xffff,&Config);
+        if(Status==STATUS_SUCCESS)Status=SpmConnEnableSpmClock(S,0x0b160000|Config|1);
+        if(Status!=STATUS_SUCCESS)return Status;
+        Result=MtkConnPowerStop(&Left);
+    }
     if(Off.WaitStatus!=STATUS_SUCCESS)return SpmExact(Off.WaitStatus);
     switch(Result) {
     case MtkConnPowerOk:return STATUS_SUCCESS;
@@ -1027,7 +1043,7 @@ NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *S,USHORT Version,MTK_VCODEC_POWE
    (control 0x300, status bit 0, external buck isolation 0x398 bits 0..1 and
    the two BUS_PROT_IGN steps); clk-mt6789-bus.c CCIF/CCIF1/CCIF4/CCIF5 and
    DPMAIF_MAIN gates named by the stock ccifdriver and dpmaif nodes;
-   clk-mt6789.c dpmaif_main_sel; ccci_hif_dpmaif.c dpmaif_late_init routing. */
+   clk-mt6789.c dpmaif_main_sel; ccci_dpmaif_com.c dpmaif_wakeup_source_init. */
 enum {
     MdSrclkenO1,MdControl,MdStatus,MdStatusSecond,MdBuckIso,
     MdProtect,MdProtectAck,MdProtectSecond,MdProtectSecondAck,
@@ -1060,11 +1076,12 @@ static ULONG SpmMdField(MTK_MD_POWER_REGION Region,ULONG Offset) {
     return Field;
 }
 /* Set/clear aliases accept only the stock values: one bus-protection mask
-   per step, nonzero subsets of the leased gates, the dpmaif_main pdn bit and
-   its CLK_CFG_UPDATE1 bit (mtk_clk_mux_enable_setclr writes clr, then upd),
-   and the single reset bits of ccci_hif_ccif.c ccci_reset_ccif_hw (CCIF0,
-   ccif_hw_reset_ver 0) and ccci_hif_dpmaif.c dpmaif_hw_reset (DPMAIF PD and
-   AO domains) in INFRA_RST0/RST1. */
+   per step, nonzero subsets of the leased gates, the dpmaif_main pdn bit
+   (clk-mux.c mtk_clk_mux_enable_setclr writes clr alone; MtkMdm up to
+   12/22/2026 also writes the CLK_CFG_UPDATE1 bit of a parent change), and the
+   single reset bits of ccci_hif_ccif.c ccci_reset_ccif_hw (CCIF0,
+   ccif_hw_reset_ver 0) and ccci_dpmaif_v1_6789.c drv1_hw_reset_for_6789
+   (DPMAIF PD and AO domains) in INFRA_RST0/RST1. */
 static BOOLEAN SpmMdAlias(MTK_MD_POWER_REGION Region,ULONG Offset,ULONG Value) {
     if(Region==MtkMdPowerInfra)switch(Offset) {
     case 0x2a0:case 0x2a4:return Value==SpmMdFields[MdProtect].Mask;
