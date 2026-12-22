@@ -265,6 +265,7 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 #define TEST_TC_WORKER ((WDFWORKITEM)(ULONG_PTR)0x110)
 #define TEST_TC_TIMER ((WDFTIMER)(ULONG_PTR)0x111)
 #define TEST_UCM_CONNECTOR ((UCMCONNECTOR)(ULONG_PTR)0x112)
+#define TEST_DIAG_WORKER ((WDFWORKITEM)(ULONG_PTR)0x113)
 #define TEST_BOARD_TARGETS 8
 #define TEST_BOARD_TARGET_BASE ((ULONG_PTR)0x120)
 #define TEST_BOARD_TARGET(N) ((WDFIOTARGET)(TEST_BOARD_TARGET_BASE+(N)))
@@ -288,7 +289,9 @@ typedef struct {
   ULONG_PTR CompletionInformation;
   ULONG CompletionCount;
   ULONG References;
-  BOOLEAN Allocated,Cancelled;
+  /* IrpCancelled: the I/O manager cancelled the IRP while the driver owned the
+   * request and had not marked it cancelable. */
+  BOOLEAN Allocated,Cancelled,IrpCancelled;
 } TEST_REQUEST_SLOT;
 typedef struct {
   WDFQUEUE Handle;
@@ -309,7 +312,7 @@ static USB_CONTROLLER UsbTestController;
 static USB_DEVICE UsbTestDevice,UsbTestHub;
 static USB_ENDPOINT UsbTestEndpoint;
 static USB_OBJECT UsbTestUcxObject,UsbTestRootObject,UsbTestWorkObject,UsbTestTimerObject;
-static USB_OBJECT UsbTestTcWorkObject,UsbTestTcTimerObject;
+static USB_OBJECT UsbTestTcWorkObject,UsbTestTcTimerObject,UsbTestDiagWorkObject;
 static USB_QUEUE UsbTestManagementContext,UsbTestRootInterruptContext;
 static TEST_CONTEXT_MAP UsbTestContexts[TEST_CONTEXTS];
 static TEST_QUEUE_SLOT UsbTestQueues[TEST_QUEUES];
@@ -461,6 +464,9 @@ static struct {
 } UsbTestCharger;
 
 static ULONG UsbTestTcEnqueues,UsbTestTcFlushes,UsbTestTcTimerStarts,UsbTestTcTimerStops;
+/* The flush work item: queued by the driver, run by a system worker thread
+ * that holds nothing of the driver. */
+static BOOLEAN UsbTestDiagQueued,UsbTestInDiagWork;
 static LONGLONG UsbTestTcDue;
 static struct {
   WDF_INTERRUPT_CONFIG Config;
@@ -500,6 +506,10 @@ static BOOLEAN UsbTestReenterDisableOnRequestComplete;
 static NTSTATUS UsbTestReentrantD0ExitStatus;
 static BOOLEAN UsbTestReenterWorker;
 static ULONG UsbTestResetCompleteCalls,UsbTestResetSequence,UsbTestResetFailedOrder,UsbTestResetCompleteOrder;
+/* UcxControllerResetComplete calls with UcxCoordinated FALSE, and the power
+ * action WdfDeviceGetSystemPowerAction reports to the power callbacks. */
+static ULONG UsbTestStateLostCalls;
+static POWER_ACTION UsbTestPowerAction;
 typedef enum {
   ResetPogo, ResetTypecLostFifo, ResetNoClock, ResetNoRoute, ResetChangedCc, ResetBusyDma,
   ResetClockLost, ResetVbusLost, ResetStopping, ResetReentrantPower, ResetWaitingForVbus
@@ -540,6 +550,10 @@ static ULONG UsbTestExpectedTransferLength,UsbTestExpectedTimeout,UsbTestExpecte
 static UCHAR UsbTestExpectedOut[64],UsbTestLastSetup[8],UsbTestLastControlAddress;
 static MUSB_STATUS UsbTestCoreResult,UsbTestCoreInitResult,UsbTestCoreStateResult;
 static ULONG UsbTestCoreDone,UsbTestCancelInCore,UsbTestCancelAtUnmark,UsbTestExpectCoreData;
+/* What another thread does while the worker is in the core: UCX resets the
+ * endpoint of the EP1 slice; the I/O manager cancels the IRP of the EP0 step. */
+static WDFREQUEST UsbTestResetInCore;
+static BOOLEAN UsbTestCancelIrpInCore;
 static ULONG UsbTestExpectedAdoptStatus,UsbTestExpectedAdoptChange;
 static PFN_WDF_REQUEST_CANCEL UsbTestCurrentCancel;
 static UCX_ENDPOINT_EVENT_CALLBACKS UsbTestEndpointEvents;
@@ -636,6 +650,8 @@ static WDFREQUEST UsbTestNewRequest(ULONG Index,PVOID Argument) {
 typedef struct {
   USHORT RxCsr,RxMaxP,RxCount,TxCsr,TxMaxP;
   UCHAR RxType,RxInterval,TxType,TxInterval,Toggle;
+  UCHAR TxToggle;     // TXTOG bit; flips with every packet sent
+  ULONG TxPackets,TxData1; // packets sent, and bit n set: packet n went out as DATA1
   UCHAR TxFifoSize,RxFifoSize;
   USHORT TxFifoAddress,RxFifoAddress;
   UCHAR Fifo[512];
@@ -820,7 +836,12 @@ static BOOLEAN UsbTestModelWrite(ULONG Offset,ULONG Width,ULONG Value) {
     if(!M) return FALSE;
     switch(Offset) {
     case 0x10:M->TxMaxP=(USHORT)Value;return TRUE;
-    case 0x12:M->TxCsr=(USHORT)(Value&~0x00afU);return TRUE; // packet sent, FIFO empty
+    case 0x12:
+      if(Value&0x0001U) { // TXPKTRDY: the packet is sent and acknowledged
+        if(M->TxToggle&&M->TxPackets<32U) M->TxData1|=1UL<<M->TxPackets;
+        M->TxPackets++;M->TxToggle^=1U;
+      }
+      M->TxCsr=(USHORT)(Value&~0x00afU);return TRUE; // FIFO empty
     case 0x14:M->RxMaxP=(USHORT)Value;return TRUE;
     case 0x16: {
       USHORT Old=M->RxCsr,New;
@@ -855,7 +876,11 @@ static BOOLEAN UsbTestModelWrite(ULONG Offset,ULONG Width,ULONG Value) {
       if(Value&(1UL<<(I+16U))) UsbTestModelEp[I].Toggle=(UCHAR)((Value>>I)&1U);
     return TRUE;
   }
-  if(Offset==0x84U) return TRUE;
+  if(Offset==0x84U) {
+    for(ULONG I=1;I<TEST_MODEL_EPS;I++)
+      if(Value&(1UL<<(I+16U))) UsbTestModelEp[I].TxToggle=(UCHAR)((Value>>I)&1U);
+    return TRUE;
+  }
   return FALSE;
 }
 /* Total time each RX endpoint spent with a request outstanding, now. */
@@ -915,6 +940,7 @@ static VOID UsbTestInitController(VOID) {
   UsbTestReentrantD0ExitStatus=STATUS_UNSUCCESSFUL;
   UsbTestReenterWorker=FALSE;
   UsbTestResetCompleteCalls=UsbTestResetSequence=UsbTestResetFailedOrder=UsbTestResetCompleteOrder=0;
+  UsbTestStateLostCalls=0;UsbTestPowerAction=PowerActionNone;
   UsbTestResetCase=ResetPogo;UsbTestSwResetWrites=UsbTestResetWaits=0;
   UsbTestResetCanDrain=FALSE;
   UsbTestMarkCalls=UsbTestUnmarkCalls=UsbTestReferenceCalls=UsbTestDereferenceCalls=0;
@@ -958,6 +984,7 @@ static VOID UsbTestInitController(VOID) {
   memset(UsbTestLastSetup,0,sizeof(UsbTestLastSetup));UsbTestLastControlAddress=0;
   UsbTestCoreResult=MusbOk;UsbTestCoreInitResult=MusbOk;UsbTestCoreStateResult=MusbOk;
   UsbTestCoreDone=UsbTestCancelInCore=UsbTestCancelAtUnmark=UsbTestExpectCoreData=0;
+  UsbTestResetInCore=NULL;UsbTestCancelIrpInCore=FALSE;
   UsbTestExpectedAdoptStatus=UsbTestExpectedAdoptChange=0;
   UsbTestCurrentCancel=NULL;UsbTestEndpointEventsSeen=UsbTestDefaultEndpointEventsSeen=FALSE;
   memset(&UsbTestEndpointEvents,0,sizeof(UsbTestEndpointEvents));
@@ -987,6 +1014,9 @@ static VOID UsbTestInitController(VOID) {
   UsbTestAddContext((WDFOBJECT)TEST_TC_WORKER,&UsbTestTcWorkObject);
   UsbTestAddContext((WDFOBJECT)TEST_TC_TIMER,&UsbTestTcTimerObject);
   UsbTestController.TcWorker=TEST_TC_WORKER;UsbTestController.TcTimer=TEST_TC_TIMER;
+  UsbTestDiagWorkObject.Controller=&UsbTestController;
+  UsbTestAddContext((WDFOBJECT)TEST_DIAG_WORKER,&UsbTestDiagWorkObject);
+  UsbTestController.DiagWorker=TEST_DIAG_WORKER;UsbTestDiagQueued=FALSE;
   memset(&UsbTestBoard,0,sizeof(UsbTestBoard));
   UsbTestTcEnqueues=UsbTestTcFlushes=UsbTestTcTimerStarts=UsbTestTcTimerStops=0;UsbTestTcDue=0;
   UsbTestMakeQueue(TEST_MANAGEMENT,&UsbTestManagementContext)->Started=TRUE;
@@ -1276,8 +1306,15 @@ static ULONG UsbTestDiagCount;
 static BOOLEAN UsbTestDiagKeyMissing;
 static ULONG UsbTestKeyOpens,UsbTestKeyCloses,UsbTestKeyFlushes;
 #define USB_TEST_DIAG_KEY ((HANDLE)(ULONG_PTR)0xd1a6)
-/* Disk values seen when the step after a marker ran. */
+/* Markers handed to the flush when the step after them ran. */
 static ULONG UsbTestStageAtTakeOver,UsbTestStageAtCore,UsbTestTcStageAtBoost;
+static VOID UsbTestRunDiagWork(VOID) {
+  if(!UsbTestDiagQueued) return;
+  CHECK(UsbTestIrql==PASSIVE_LEVEL && !UsbTestInDiagWork);
+  UsbTestDiagQueued=FALSE;UsbTestInDiagWork=TRUE;
+  UsbDiagWork(TEST_DIAG_WORKER);
+  UsbTestInDiagWork=FALSE;
+}
 static BOOLEAN UsbTestSameName(PCWSTR A,PCWSTR B) {
   while(*A && *A==*B) {A++;B++;}
   return *A==*B;
@@ -1287,10 +1324,21 @@ static BOOLEAN UsbTestDiagValue(PCWSTR Name,ULONG *Value) {
     if(UsbTestDiag[I].Present && UsbTestSameName(UsbTestDiag[I].Name,Name)) {*Value=UsbTestDiag[I].Value;return TRUE;}
   return FALSE;
 }
+// What the disk holds once the queued flush has run.
 static BOOLEAN UsbTestDiskValue(PCWSTR Name,ULONG *Value) {
+  UsbTestRunDiagWork();
   for(ULONG I=0;I<UsbTestDiagCount;I++)
     if(UsbTestDiag[I].OnDisk && UsbTestSameName(UsbTestDiag[I].Name,Name)) {*Value=UsbTestDiag[I].Disk;return TRUE;}
   return FALSE;
+}
+/* The marker a flush that runs during the following step writes: the flush
+ * is queued for it, or it is on disk already. 0 otherwise. */
+static ULONG UsbTestHandedToFlush(PCWSTR Name) {
+  for(ULONG I=0;I<UsbTestDiagCount;I++)
+    if(UsbTestDiag[I].Present && UsbTestSameName(UsbTestDiag[I].Name,Name))
+      return UsbTestDiagQueued || (UsbTestDiag[I].OnDisk && UsbTestDiag[I].Disk==UsbTestDiag[I].Value)?
+          UsbTestDiag[I].Value:0;
+  return 0;
 }
 static VOID UsbTestRegistryReset(VOID) {
   UsbTestDiagCount=0;UsbTestDiagKeyMissing=TRUE;
@@ -1299,6 +1347,7 @@ static VOID UsbTestRegistryReset(VOID) {
 /* A start that stopped before the registry was written out: what was not
  * flushed is gone. */
 static VOID UsbTestLoseUnflushed(VOID) {
+  UsbTestDiagQueued=FALSE;
   for(ULONG I=0;I<UsbTestDiagCount;I++) {
     UsbTestDiag[I].Present=UsbTestDiag[I].OnDisk;UsbTestDiag[I].Value=UsbTestDiag[I].Disk;
   }
@@ -1319,8 +1368,12 @@ static NTSTATUS UsbTestCloseKey(HANDLE Key) {
   UsbTestKeyCloses++;
   return STATUS_SUCCESS;
 }
+/* MSDN ZwFlushKey: the whole hive is written before the call returns. Only
+ * the flush work item may wait for that: no PnP or power callback, and no
+ * worker that serves the controller or the USB-C port. */
 static NTSTATUS UsbTestFlushKey(HANDLE Key) {
   CHECK(Key==USB_TEST_DIAG_KEY && UsbTestKeyCloses<UsbTestKeyOpens && UsbTestIrql==PASSIVE_LEVEL);
+  CHECK(UsbTestInDiagWork && !UsbTestController.CoreLock && !UsbTestController.WorkerThread);
   for(ULONG I=0;I<UsbTestDiagCount;I++) if(UsbTestDiag[I].Present) {
     UsbTestDiag[I].Disk=UsbTestDiag[I].Value;UsbTestDiag[I].OnDisk=TRUE;
   }
@@ -1416,7 +1469,7 @@ static LONG UsbTestDecrement(volatile LONG *Target) { return --(*Target); }
 MUSB_STATUS UsbTestMusbHostInitialize(MUSB_HOST *Host,const MUSB_HOST_IO *Io,const MUSB_HOST_CONFIG *Config) {
   ULONG Enqueues=UsbTestWorkEnqueues;
   UsbTestCoreInitCalls++;CHECK(Host==&UsbTestController.Core&&Io&&Config);
-  UsbTestStageAtCore=0;(void)UsbTestDiskValue(L"Stage",&UsbTestStageAtCore);
+  UsbTestStageAtCore=UsbTestHandedToFlush(L"Stage");
   if(UsbTestController.Online)
     CHECK(UsbTestController.WaitingForVbus&&UsbTestController.WorkerThread&&!Io->Cancelled(Io->Context));
   else
@@ -1488,6 +1541,9 @@ MUSB_STATUS UsbTestMusbHostControlContinue(MUSB_HOST *Host,MUSB_HOST_CONTROL *Co
   const USB_CONTROL *C=&UsbTestController.Control;
   CHECK(Host==&UsbTestController.Core&&Control==&C->Transfer);
   CHECK(UsbTestController.ActiveEndpoint==C->Owner&&!UsbTestController.Active);
+  if(UsbTestCancelIrpInCore) {
+    UsbTestCancelIrpInCore=FALSE;UsbTestFindRequest(C->Request->Request)->IrpCancelled=TRUE;
+  }
   if(UsbTestUseRealCoreData) return MusbHostControlContinue(Host,Control);
   Control->Packets++;Control->Actual=UsbTestCoreDone;return UsbTestCoreResult;
 }
@@ -1505,6 +1561,10 @@ MUSB_STATUS UsbTestMusbHostDataTransferRouted(MUSB_HOST *Host,uint8_t Type,uint8
     UsbTestRealCoreStatus=MusbHostDataTransferRouted(Host,Type,Address,Endpoint,Speed,Packet,
         Interval,Data,Length,Toggle,Timeout,Route,Done);
     if(Done)UsbTestRealCoreBytes=*Done;
+    if(UsbTestResetInCore) {
+      WDFREQUEST Reset=UsbTestResetInCore;UsbTestResetInCore=NULL;
+      UsbEndpointReset(TEST_UCX,UsbTestController.ActiveEndpoint->Handle,Reset);
+    }
     return UsbTestRealCoreStatus;
   }
   USB_ENDPOINT *Active=UsbTestController.ActiveEndpoint;
@@ -1605,6 +1665,7 @@ static NTSTATUS UsbTestQueueRetrieve(PWDF_DRIVER_GLOBALS Globals,WDFQUEUE Queue,
 static NTSTATUS UsbTestRequestMarkCancelable(PWDF_DRIVER_GLOBALS Globals,WDFREQUEST Request,PFN_WDF_REQUEST_CANCEL Cancel) {
   TEST_REQUEST_SLOT *R=UsbTestFindRequest(Request);UNREFERENCED_PARAMETER(Globals);
   UsbTestMarkCalls++;CHECK(R&&Cancel);if(!R)return STATUS_INVALID_PARAMETER;
+  if(R->IrpCancelled)return STATUS_CANCELLED; // MSDN WdfRequestMarkCancelableEx
   R->Cancel=Cancel;UsbTestCurrentCancel=Cancel;return STATUS_SUCCESS;
 }
 static NTSTATUS UsbTestRequestUnmarkCancelable(PWDF_DRIVER_GLOBALS Globals,WDFREQUEST Request) {
@@ -1618,6 +1679,13 @@ static NTSTATUS UsbTestRequestRequeue(PWDF_DRIVER_GLOBALS Globals,WDFREQUEST Req
   UsbTestRequeueCalls++;CHECK(R&&R->OriginQueue&&R->Allocated);
   CHECK(R->Context.Endpoint||(R->Context.Job==JobAddress&&R->OriginQueue==TEST_MANAGEMENT));
   if(!R||!R->OriginQueue)return STATUS_INVALID_DEVICE_STATE;
+  /* WDF FxIoQueue::Requeue: a request whose IRP is already cancelled is not
+   * queued; the call succeeds and EvtIoCanceledOnQueue runs (CancelForQueue,
+   * then DispatchEvents on this thread). */
+  if(R->IrpCancelled) {
+    CHECK(!UsbTestEndpointLockHeld&&UsbTestIrql==PASSIVE_LEVEL);
+    UsbQueuedCancel(R->OriginQueue,Request);return STATUS_SUCCESS;
+  }
   Q=UsbTestFindQueue(R->OriginQueue);CHECK(Q&&Q->Count<TEST_QUEUE_DEPTH);
   if(!Q||Q->Count>=TEST_QUEUE_DEPTH)return STATUS_INSUFFICIENT_RESOURCES;
   for(ULONG I=Q->Count;I;--I)Q->Requests[I]=Q->Requests[I-1];
@@ -1657,6 +1725,8 @@ static VOID UsbTestSpinRelease(PWDF_DRIVER_GLOBALS Globals,WDFSPINLOCK Lock) {
 static VOID UsbTestWorkEnqueue(PWDF_DRIVER_GLOBALS Globals,WDFWORKITEM Work) {
   UNREFERENCED_PARAMETER(Globals);
   if(Work==TEST_TC_WORKER) {UsbTestTcEnqueues++;return;}
+  // MSDN WdfWorkItemEnqueue: IRQL <= DISPATCH_LEVEL; queued once.
+  if(Work==TEST_DIAG_WORKER) {CHECK(UsbTestIrql<=DISPATCH_LEVEL);UsbTestDiagQueued=TRUE;return;}
   CHECK(Work==TEST_WORKER);UsbTestWorkEnqueues++;
 }
 static VOID UsbTestWorkFlush(PWDF_DRIVER_GLOBALS Globals,WDFWORKITEM Work) {
@@ -1937,7 +2007,7 @@ static NTSTATUS UsbTestBoardI2c(ULONG Device,PWDF_MEMORY_DESCRIPTOR Input,ULONG_
       }
     }
     if(Register==0x03 && (Out[1]&0x20) && !(UsbTestBoard.Sc[3]&0x20)) {
-      UsbTestTcStageAtBoost=0;(void)UsbTestDiskValue(L"TcStage",&UsbTestTcStageAtBoost);
+      UsbTestTcStageAtBoost=UsbTestHandedToFlush(L"TcStage");
     }
     UsbTestBoard.Sc[Register]=Register==3?(UCHAR)(Out[1]&~0x40U):Out[1];UsbTestBoard.ChargerWrites++;
     if(UsbTestBoard.LoseGpioBeforeBoost && Register==3 && !(Out[1]&0x30) && UsbTestBoard.Pin48)
@@ -2353,7 +2423,7 @@ MTK_MUSB_PLATFORM_STATUS UsbTestPlatformAck(const MTK_MUSB_PLATFORM_IO *Io) {
  * owner's endpoints and DMA stop and the host POWER bits are installed. */
 MTK_MUSB_PLATFORM_STATUS UsbTestTakeOver(const MTK_MUSB_PLATFORM_IO *Io) {
   UsbTestTakeOverCalls++;
-  UsbTestStageAtTakeOver=0;(void)UsbTestDiskValue(L"Stage",&UsbTestStageAtTakeOver);
+  UsbTestStageAtTakeOver=UsbTestHandedToFlush(L"Stage");
   CHECK(Io&&Io->Context==&UsbTestController&&Io->ControllerLength==USB_BYTES);
   CHECK(UsbTestIrql==PASSIVE_LEVEL && !UsbTestController.CoreLock);
   CHECK(UsbTestController.Core.State==MUSB_HOST_STATE_HALTED);
@@ -2377,11 +2447,34 @@ static VOID UsbTestUcxFailed(PUCX_DRIVER_GLOBALS Globals,UCXCONTROLLER C) {
   UsbTestResetFailedOrder=++UsbTestResetSequence;
 }
 static VOID UsbTestUcxResetComplete(PUCX_DRIVER_GLOBALS Globals,UCXCONTROLLER C,PUCX_CONTROLLER_RESET_COMPLETE_INFO Info) {
+  USB_CONTROLLER *D=&UsbTestController;
   UNREFERENCED_PARAMETER(Globals);
   CHECK(C==TEST_UCX && Info && Info->Size==sizeof(*Info) &&
-        Info->UcxControllerState==UcxControllerStateLost && Info->UcxCoordinated);
-  CHECK(!UsbTestController.ResetThread && UsbTestController.ResetDrained.Header.SignalState==1);
-  UsbTestResetCompleteCalls++;UsbTestResetCompleteOrder=++UsbTestResetSequence;
+        Info->UcxControllerState==UcxControllerStateLost);
+  CHECK(!D->ResetThread && D->ResetDrained.Header.SignalState==1);
+  if(Info->UcxCoordinated) {
+    UsbTestResetCompleteCalls++;UsbTestResetCompleteOrder=++UsbTestResetSequence;
+    return;
+  }
+  /* A reset UCX took no part in: it has not prepared the endpoints, so it
+   * purges each one now and the call returns when all have answered (ucx01000
+   * controller state machine). The driver holds no lock and can block. */
+  CHECK(UsbTestIrql==PASSIVE_LEVEL && !UsbTestEndpointLockHeld && !D->CoreLock && !D->WorkerThread);
+  CHECK(D->Online && !D->Stopping && D->SeenD0);
+  UsbTestStateLostCalls++;
+  if(!IsListEmpty(&D->Endpoints)) {
+    ULONG Done=UsbTestUcxPurgeDoneCount;
+    CHECK(UsbTestEndpoint.Stopped && !UsbTestDevice.Enabled && !UsbTestDevice.Address);
+    UsbEndpointPurge(TEST_UCX,TEST_ENDPOINT);
+    // The queues were purged at D0 exit and hold nothing: WDF answers at once.
+    UsbTestFireQueueStop(UsbTestEndpoint.Incoming);UsbTestFireQueueStop(UsbTestEndpoint.Pending);
+    CHECK(UsbTestUcxPurgeDoneCount==Done+1);
+  }
+}
+static POWER_ACTION UsbTestGetSystemPowerAction(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE Device) {
+  UNREFERENCED_PARAMETER(Globals);
+  CHECK(Device==TEST_DEVICE && UsbTestIrql==PASSIVE_LEVEL);
+  return UsbTestPowerAction;
 }
 static NTSTATUS UsbTestUcxInit(PUCX_DRIVER_GLOBALS Globals,PWDFDEVICE_INIT Init) {
   UNREFERENCED_PARAMETER(Globals);CHECK(Init==(PWDFDEVICE_INIT)(ULONG_PTR)0x400);return STATUS_SUCCESS;
@@ -2485,9 +2578,12 @@ static NTSTATUS UsbTestCreateSpinLock(PWDF_DRIVER_GLOBALS Globals,PWDF_OBJECT_AT
 }
 static NTSTATUS UsbTestCreateWorkItem(PWDF_DRIVER_GLOBALS Globals,PWDF_WORKITEM_CONFIG Config,PWDF_OBJECT_ATTRIBUTES Attributes,WDFWORKITEM *Work) {
   UNREFERENCED_PARAMETER(Globals);CHECK(Config&&Attributes&&Work);
-  CHECK((Config->EvtWorkItemFunc==UsbWork||Config->EvtWorkItemFunc==UsbTcWork)&&
+  CHECK((Config->EvtWorkItemFunc==UsbWork||Config->EvtWorkItemFunc==UsbTcWork||
+         Config->EvtWorkItemFunc==UsbDiagWork)&&
         !Config->AutomaticSerialization&&Attributes->ParentObject==TEST_DEVICE);
-  *Work=Config->EvtWorkItemFunc==UsbTcWork?TEST_TC_WORKER:TEST_WORKER;return STATUS_SUCCESS;
+  *Work=Config->EvtWorkItemFunc==UsbTcWork?TEST_TC_WORKER:
+      Config->EvtWorkItemFunc==UsbDiagWork?TEST_DIAG_WORKER:TEST_WORKER;
+  return STATUS_SUCCESS;
 }
 static NTSTATUS UsbTestCreateTimer(PWDF_DRIVER_GLOBALS Globals,PWDF_TIMER_CONFIG Config,PWDF_OBJECT_ATTRIBUTES Attributes,WDFTIMER *Timer) {
   UNREFERENCED_PARAMETER(Globals);CHECK(Config&&Attributes&&Timer);
@@ -2748,6 +2844,7 @@ static VOID UsbTestInstallMocks(VOID) {
   UcmFunctions[UcmConnectorDataDirectionChangedTableIndex]=(UCMFUNC)UsbTestUcmDirection;
   UcmFunctions[UcmConnectorPowerDirectionChangedTableIndex]=(UCMFUNC)UsbTestUcmPower;
   UsbTestWdfTable[WdfFdoInitAllocAndQueryPropertyTableIndex]=(WDFFUNC)UsbTestGetHardwareIds;
+  UsbTestWdfTable[WdfDeviceGetSystemPowerActionTableIndex]=(WDFFUNC)UsbTestGetSystemPowerAction;
   UsbTestWdfTable[WdfMemoryGetBufferTableIndex]=(WDFFUNC)UsbTestMemoryGetBuffer;
   UsbTestWdfTable[WdfFdoQueryForInterfaceTableIndex]=(WDFFUNC)UsbTestQueryHostPeer;
   UsbTestWdfTable[WdfDeviceInitSetPnpPowerEventCallbacksTableIndex]=(WDFFUNC)UsbTestSetPowerCallbacks;
@@ -3658,16 +3755,22 @@ static VOID UsbTestColdFailureRetainsCleanupClock(VOID) {
 }
 
 static VOID UsbTestColdHaltFailureStillClosesTcpc(VOID) {
-  USB_CONTROLLER *D=&UsbTestController;
+  USB_CONTROLLER *D=&UsbTestController;ULONG Value=0;
   UsbTestInitController();
   D->ColdStartPending=TRUE;D->ColdStartOwned=TRUE;
   D->Core.Initialized=TRUE;D->Core.State=MUSB_HOST_STATE_OPERATIONAL;
   D->TcpcTarget=TEST_TCPC_TARGET;
   UsbTestTcpc.Created=TRUE;UsbTestTcpc.Opened=TRUE;
   UsbTestCoreStateResult=MusbIoError;
-  CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_IO_DEVICE_ERROR);
+  /* MSDN EvtDeviceD0Exit: an error status reports a failed device. The
+   * power goes anyway, so the exit succeeds and the next D0 entry starts
+   * the controller as it finds it. */
+  CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
   CHECK(UsbTestTcpc.Close==1U && UsbTestTcpc.Delete==1U &&
         !UsbTestTcpc.Opened && !UsbTestTcpc.Created);
+  CHECK(D->HardwareLost && !D->Online);
+  CHECK(UsbTestDiagValue(L"D0ExitFailed",&Value) && Value==(ULONG)STATUS_IO_DEVICE_ERROR);
+  CHECK(UsbTestDiagValue(L"Stage",&Value) && Value==(((ULONG)UsbStageD0Off<<24)|0xc000U|WdfPowerDeviceD3));
 }
 
 static VOID UsbTestColdPhyModeFailureAfterPowerOn(VOID) {
@@ -4070,10 +4173,16 @@ static VOID UsbTestUrsHost(VOID) {
             UsbTestFifoCalls && !UsbTestAcpiCalls && !UsbTestRouteCalls && !UsbTestTypecCalls);
     }
     UsbTestStopPortInterrupt(WdfPowerDeviceD3);
+    // Route 2 hibernates here: UCX hears once that the controller state is gone.
+    if(Route==2) UsbTestPowerAction=PowerActionHibernate;
     CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS && UsbTestHost.Releases==1 &&
           UsbTestHost.Clean && !D->HostLease.Token && UsbTestHost.Refs==1);
+    CHECK(D->HardwareLost==(Route==2) && !UsbTestStateLostCalls);
+    UsbTestPowerAction=PowerActionNone;
     CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS && UsbTestHost.Acquires==2 &&
           D->HostLease.Token==2 && !UsbTestCoreAdoptCalls && !UsbTestAcpiCalls);
+    CHECK(UsbTestStateLostCalls==(Route==2?1U:0U) && !D->HardwareLost && !UsbTestResetCompleteCalls &&
+          !UsbTestRegisters[USB_REG_INTRUSBE] && !D->InterruptUnmasked);
     UsbTestStartPortInterrupt(WdfPowerDeviceD3);
     UsbTestRegisters[USB_REG_L1INTM]=USB_L1_COMMON;
     UsbTestRegisters[USB_REG_INTRUSBE]=USB_PORT_IRQ_MASK;
@@ -5896,6 +6005,220 @@ static VOID UsbTestHostFirstD3Cycle(VOID) {
   CHECK(D->Online&&!D->WaitingForVbus&&D->InterruptUnmasked&&!UsbTestControllerFailed);
 }
 
+/* Hibernation (MSDN System Power States, S4): no hardware context is kept.
+ * Firmware starts the host again, with its own addresses and interrupt
+ * enables, or the hibernation is abandoned and the hardware is as D0 exit
+ * left it. Either way UCX hears before D0 entry returns that what it
+ * programmed is gone (MSDN UCX_CONTROLLER_RESET_COMPLETE_INFO, UcxCoordinated
+ * FALSE). A D3 while the system stays in S0 keeps the retained resume. */
+static VOID UsbTestHibernateResume(VOID) {
+  enum {FirmwareHost,Abandoned,PlainD3};
+  USB_CONTROLLER *D=&UsbTestController;
+  PULONG L1Mask=(PULONG)(UsbTestRegisters+USB_REG_L1INTM);
+  PUCXENDPOINT_INIT Init=(PUCXENDPOINT_INIT)(ULONG_PTR)0x90a;
+  for(ULONG Case=FirmwareHost;Case<=PlainD3;++Case) {
+    BOOLEAN Lost=Case!=PlainD3;
+    ULONG Changes,TakeOvers,Value=0;
+    UsbTestHostFirstAdopt(USB_HANDOFF_PATH_ID_LOW_HUB_POWER,FALSE);
+    // One configured device at address 11 whose endpoint expects DATA1.
+    UsbTestInitEndpoint(USB_ENDPOINT_TYPE_CONTROL,0,8,0);
+    CHECK(UsbDefaultEndpointAdd(TEST_UCX,TEST_USBDEVICE,8,Init)==STATUS_SUCCESS);
+    UsbEndpointStart(TEST_UCX,TEST_ENDPOINT);
+    UsbTestDevice.Address=11;UsbTestEndpoint.Toggle=1;
+    CHECK(UsbTestDevice.Enabled && !UsbTestEndpoint.Stopped);
+
+    UsbTestPowerAction=Lost?PowerActionHibernate:PowerActionNone;
+    UsbTestStopPortInterrupt(WdfPowerDeviceD3);
+    CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(D->HardwareLost==Lost && !UsbTestStateLostCalls);
+    CHECK(UsbTestDiagValue(L"Stage",&Value) &&
+          Value==(((ULONG)UsbStageD0Off<<24)|(Lost?0x4000U:0U)|WdfPowerDeviceD3));
+    if(Case==FirmwareHost) {
+      /* Firmware reset the bus and enumerated, and left the stock enables
+       * (musb_start: INTRUSBE 0xF7; LK USB init: L1INTM 0x2f). */
+      UsbTestRegisters[USB_REG_INTRUSBE]=0xf7;*L1Mask=0x2f;
+      UsbTestRegisters[USB_REG_POWER]=0x61;
+    }
+    // After a wait or a loss only the live port describes the connection.
+    if(Lost) UsbTestExpectedAdoptStatus=MUSB_PORT_POWER;
+    Changes=UsbTestUcxRootChanged;TakeOvers=UsbTestTakeOverCalls;
+    CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(UsbTestStateLostCalls==(Lost?1U:0U) && !UsbTestResetCompleteCalls && !UsbTestControllerFailed);
+    CHECK(!D->HardwareLost && D->Online && !D->Stopping);
+    if(Lost) {
+      // The whole first start, and nothing can assert the line when it connects.
+      CHECK(UsbTestTakeOverCalls==TakeOvers+1 && UsbTestCoreInitCalls==2 && UsbTestCoreAdoptCalls==2);
+      CHECK(!UsbTestRegisters[USB_REG_INTRUSBE] && !*L1Mask && !D->InterruptUnmasked);
+      CHECK(UsbTestDiagValue(L"Stage",&Value) && (Value>>24)==UsbStageMasked);
+      // No transfer can go to the old address or continue the old toggle.
+      CHECK(!UsbTestDevice.Address && !UsbTestDevice.Enabled && UsbTestEndpoint.Stopped && !UsbTestEndpoint.Toggle);
+      CHECK(!UsbTestFindQueue(UsbTestEndpoint.Pending)->Started &&
+            !UsbTestFindQueue(UsbTestEndpoint.Incoming)->Started);
+    } else {
+      CHECK(UsbTestTakeOverCalls==TakeOvers && UsbTestCoreInitCalls==1 && UsbTestCoreAdoptCalls==1);
+      CHECK(UsbTestDevice.Address==11 && UsbTestDevice.Enabled && UsbTestEndpoint.Toggle==1 && !UsbTestEndpoint.Stopped);
+    }
+    UsbTestStartPortInterrupt(WdfPowerDeviceD3);
+    UsbWork(TEST_WORKER);
+    CHECK(D->Online && !D->WaitingForVbus && D->InterruptUnmasked && !UsbTestControllerFailed);
+    CHECK(D->Core.PortStatus&MUSB_PORT_CONNECTION);
+    if(Lost) {
+      // The hub driver finds the live port as a new connection.
+      CHECK((D->Core.PortChangeStatus&MUSB_PORT_CHANGE_CONNECTION) && !(D->Core.PortStatus&MUSB_PORT_ENABLE));
+      CHECK(UsbTestUcxRootChanged==Changes+1);
+    } else {
+      CHECK(!D->Core.PortChangeStatus && UsbTestUcxRootChanged==Changes);
+    }
+    // Exactly once: a later D3 in S0 is a retained resume again.
+    UsbTestPowerAction=PowerActionNone;
+    UsbTestHostFirstD3Cycle();
+    CHECK(UsbTestStateLostCalls==(Lost?1U:0U) && UsbTestCoreInitCalls==(Lost?2U:1U));
+    UsbTestHostFirstFinish();
+  }
+}
+
+/* MSDN EvtDeviceD0Exit: a failure status reports a failed device, and the
+ * power goes all the same. A host the controller refuses to halt, or an
+ * isochronous endpoint it does not stop, is recorded. The Type-C engine stops
+ * as on every exit, and the next D0 entry starts the controller as it finds
+ * it and tells UCX once that the state is gone. */
+static VOID UsbTestD0ExitNeverFails(VOID) {
+  enum {HaltRefused,IsoNotStopped};
+  USB_CONTROLLER *D=&UsbTestController;
+  USB_ISO_PIPE *Iso=&D->IsoPipes[MUSB_HOST_PIPE_FIRST_ENDPOINT];
+  for(ULONG Case=HaltRefused;Case<=IsoNotStopped;++Case) {
+    ULONG Value=0,Stops,TakeOvers;
+    UsbTestHostFirstAdopt(USB_HANDOFF_PATH_TYPEC_SOURCE,TRUE);
+    CHECK(D->TcEnabled && D->TcRunning && D->Tc.Supply==&D->Charger.Supply);
+    if(Case==HaltRefused) UsbTestCoreStateResult=MusbIoError;
+    else {
+      // A leased FIFO whose endpoint the controller keeps busy.
+      Iso->Faulted=TRUE;Iso->Fifo.Mask=1UL<<MUSB_HOST_PIPE_FIRST_ENDPOINT;
+      D->IsoFifoMask=Iso->Fifo.Mask;
+      UsbTestIso.Pipe=&Iso->Pipe;UsbTestIso.StopFailures=4;
+    }
+    Stops=UsbTestTcTimerStops;
+    UsbTestStopPortInterrupt(WdfPowerDeviceD3);
+    CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(D->HardwareLost && !D->Online && !D->WaitingForVbus && !D->ResumeClock);
+    CHECK(!D->TcRunning && UsbTestTcTimerStops>Stops);
+    CHECK(UsbTestDiagValue(L"D0ExitFailed",&Value) &&
+          Value==(ULONG)(Case==HaltRefused?STATUS_IO_DEVICE_ERROR:STATUS_DEVICE_NOT_READY));
+    CHECK(UsbTestDiagValue(L"Stage",&Value) &&
+          Value==(((ULONG)UsbStageD0Off<<24)|0xc000U|WdfPowerDeviceD3));
+    UsbTestCoreStateResult=MusbOk;UsbTestIso.StopFailures=0;
+    // What a Type-C stop that ran out of time leaves (UsbTestTypecAfterHibernation).
+    D->Tc.State=UsbTcFaulted;
+    UsbTestExpectedAdoptStatus=MUSB_PORT_POWER;
+    TakeOvers=UsbTestTakeOverCalls;
+    CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(UsbTestStateLostCalls==1 && UsbTestTakeOverCalls==TakeOvers+1 && !UsbTestControllerFailed);
+    CHECK(!D->HardwareLost && D->Online && !D->IsoFifoMask && !Iso->Faulted);
+    // The engine begins again, bound as PrepareHardware bound it.
+    CHECK(D->TcRunning && D->Tc.State==UsbTcInit && D->Tc.Supply==&D->Charger.Supply);
+    UsbTestIso.Pipe=NULL;
+    UsbTestStartPortInterrupt(WdfPowerDeviceD3);
+    UsbWork(TEST_WORKER);
+    CHECK(D->Online && !D->WaitingForVbus && D->InterruptUnmasked &&
+          (D->Core.PortStatus&MUSB_PORT_CONNECTION));
+    UsbTestHostFirstFinish();
+  }
+}
+
+/* Firmware that hands over without a USB host has powered the PHY off and
+ * gated what it enabled (MusbHandoffDxe StopBoardHost). After hibernation
+ * that is no reason to lose the controller (MSDN EvtDeviceD0Entry: an error
+ * starts a surprise removal, and the Type-C engine goes with it): D0 entry
+ * succeeds, the root hub shows no device, and the worker starts the host cold
+ * once the board supplies the port. Only a clock that cannot be proven is an
+ * error, and no controller register is read before that proof. */
+static VOID UsbTestHibernateWithoutHost(VOID) {
+  enum {SourceLater,SourceReady,Peripheral,HeldInReset,ClockLost,OldAperture};
+  static const ULONG Tuning[]={0x02007006,0x009c4400,0x50100475};
+  const ULONG Clock=0x1000007e;
+  USB_CONTROLLER *D=&UsbTestController;
+  for(ULONG Case=SourceLater;Case<=OldAperture;++Case) {
+    ULONG Reads,Value=0,Waits;
+    UsbTestInitController();UsbTestFillResources();
+    UsbTestRawCount=UsbTestTranslatedCount=4;
+    UsbTestRaw[3]=UsbTestTranslated[3]=UsbTestRaw[2];
+    UsbTestRaw[2].Type=UsbTestTranslated[2].Type=CmResourceTypeMemory;
+    UsbTestRaw[2].u.Memory.Start.QuadPart=UsbTestTranslated[2].u.Memory.Start.QuadPart=MTK_MUSB_PLATFORM_PHY_BASE;
+    UsbTestRaw[2].u.Memory.Length=UsbTestTranslated[2].u.Memory.Length=
+        Case==OldAperture?MTK_MUSB_PLATFORM_PHY_BYTES:MTK_MUSB_PLATFORM_PHY_REG_BYTES;
+    UsbTestRaw[2].Flags=UsbTestTranslated[2].Flags=
+        Case==OldAperture?CM_RESOURCE_MEMORY_READ_ONLY:CM_RESOURCE_MEMORY_READ_WRITE;
+    CHECK(UsbPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
+    for(ULONG I=0;I<ARRAYSIZE(Tuning);++I) UsbTestPhy[UsbPhyTuningFields[I].Offset/4]=Tuning[I];
+    UsbTestPhy[MTK_MUSB_PLATFORM_PHY_DTM0/4]=0x02000000;
+    UsbTestPhy[MTK_MUSB_PLATFORM_PHY_DTM1/4]=0x00003f2d;
+    UsbTestFillHandoff();
+    UsbTestHandoff[1]=USB_HANDOFF_REVISION_POWER_PATH;
+    UsbTestHandoff[2]=UsbTestExpectedCoreFlags=USB_HANDOFF_FLAGS_ID_LOW_HUB_POWER;
+    UsbTestHandoff[15]=USB_HANDOFF_PATH_ID_LOW_HUB_POWER;
+    UsbTestRegisters[USB_DEVCTL_REGISTER]=0x3d;UsbTestRegisters[USB_REG_POWER]=0x21;
+    UsbTestClockIdentity=Clock;
+    CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+    UsbTestPowerAction=PowerActionHibernate;
+    CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(D->HardwareLost && D->ResumeClock==Clock && D->ResumeTuningValid);
+
+    // The resume boot published no record, gated the clock and left no host.
+    UsbTestHandoff[0]=0;UsbTestClockIdentity=0;
+    UsbTestGateStatus=STATUS_SUCCESS;UsbTestGateReply=Clock;UsbTestGateLatches=Case!=ClockLost;
+    UsbTestRegisters[USB_DEVCTL_REGISTER]=Case==Peripheral?0x99:0x00;
+    UsbTestRegisters[USB_REG_POWER]=Case==HeldInReset?0x08:0x20;
+    UsbTestPhy[MTK_MUSB_PLATFORM_PHY_DTM1/4]^=0x200;
+    UsbTestRouteStatus=STATUS_SUCCESS;UsbTestRouteReply=Case==SourceLater?0U:1U;
+    Reads=UsbTestMmioReads;Waits=D->VbusWaits;
+    if(Case==ClockLost) {
+      CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_DEVICE_NOT_READY);
+      CHECK(UsbTestGateCalls==1 && UsbTestMmioReads==Reads && UsbTestControllerFailed==1 && !D->Online);
+      CHECK(!UsbTestStateLostCalls && UsbTestTakeOverCalls==1);
+      UsbTestPnpRelease();
+      continue;
+    }
+    if(Case==OldAperture) {
+      /* A table without the writable PHY aperture cannot start a host cold:
+       * the first start path keeps the root hub and waits for a session. */
+      UsbTestExpectedAdoptStatus=MUSB_PORT_POWER;
+      CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+      CHECK(D->Online && D->WaitingForVbus && !D->HostAbsent && !D->ColdStartPending && !D->Core.Initialized);
+      CHECK(UsbTestTakeOverCalls==2 && UsbTestStateLostCalls==1 && !UsbTestControllerFailed);
+      CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+      UsbTestPnpRelease();
+      continue;
+    }
+    CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(UsbTestGateCalls==1 && UsbTestGateArgument==Clock && UsbTestMmioReads>Reads);
+    CHECK(D->Online && D->WaitingForVbus && !UsbTestControllerFailed && UsbTestStateLostCalls==1);
+    CHECK(UsbTestTakeOverCalls==1 && UsbTestCoreInitCalls==1 && !D->Core.PortStatus);
+    // The cold start begins at once only when the board supplies the port.
+    CHECK(D->ColdStartPending==(Case==SourceReady) && D->HostAbsent==(Case!=SourceReady));
+    if(Case!=SourceReady) {
+      CHECK(D->VbusWaits==Waits+1 && UsbTestDiagValue(L"VbusWait",&Value) &&
+            (Value>>24)==UsbVbusWaitHostAbsent);
+      UsbTestStartPortInterrupt(WdfPowerDeviceD3);
+      for(ULONG I=0;I<3;I++) {UsbTestClock+=USB_TYPEC_POLL_US;UsbTimer(TEST_TIMER);UsbWork(TEST_WORKER);}
+      CHECK(D->Online && D->HostAbsent && !D->ColdStartPending && !UsbTestControllerFailed);
+      // The source appears, the peripheral session ends, the reset is released.
+      UsbTestRouteReply=1;
+      UsbTestRegisters[USB_DEVCTL_REGISTER]=0x00;UsbTestRegisters[USB_REG_POWER]=0x20;
+      UsbTestClock+=USB_TYPEC_POLL_US;UsbTimer(TEST_TIMER);UsbWork(TEST_WORKER);
+      CHECK(!D->HostAbsent && D->ColdStartPending && D->ColdStartOwned && D->ColdGeneration==1);
+      CHECK(D->Online && D->WaitingForVbus && !UsbTestControllerFailed);
+      UsbTestStopPortInterrupt(WdfPowerDeviceD3);
+    } else {
+      CHECK(D->ColdStartOwned && D->ColdGeneration==1 && D->RouteProbe);
+    }
+    // A stop before the cold start has finished leaves nothing bound.
+    UsbTestPowerAction=PowerActionNone;
+    CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(!D->ColdStartPending && !D->ColdStartOwned && !D->HardwareLost);
+    UsbTestPnpRelease();
+  }
+}
+
 /* Was: the first D0 waited for a live Type-C VBUS sample. */
 static VOID UsbTestTypecVbusGate(VOID) {
   static const struct { ULONG Path,Sample; NTSTATUS AcpiStatus; BOOLEAN BadReply; } Cases[]={
@@ -6513,8 +6836,13 @@ static VOID UsbTestPipeScheduling(VOID) {
   /* A pipe ends with its endpoint: an endpoint reset (toggle to DATA0)
    * releases the stick pipe and keeps the reset toggle; a stop without a
    * reset keeps the hardware toggle. Both endpoints let go of the hardware. */
-  UsbTestStickIn.Toggle=1;
-  WdfSpinLockAcquire(D->EndpointLock);UsbTestStickIn.Toggle=0;UsbTestStickIn.PipeEpoch++;WdfSpinLockRelease(D->EndpointLock);
+  {
+    ENDPOINT_RESET Reset={0};
+    Reset.Size=sizeof(Reset);Reset.Endpoint=TEST_STICK_IN;
+    UsbTestStickIn.Toggle=1;
+    UsbEndpointReset(TEST_UCX,TEST_STICK_IN,UsbTestNewRequest(5,&Reset));
+    CHECK(UsbTestRequests[5].CompletionCount==1&&UsbTestRequests[5].CompletionStatus==STATUS_SUCCESS);
+  }
   UsbTestKbdIn.Stopped=1;
   UsbTestTick(1000);
   CHECK(UsbTestStickIn.Pipe==0&&UsbTestKbdIn.Pipe==0&&D->Stats.PipeMask==0);
@@ -6683,7 +7011,7 @@ static VOID UsbTestControlTimeouts(VOID) {
 /* EP0 lets go of a transfer whose request, endpoint, device or port is gone,
  * and its SETUP packet is never sent a second time. */
 static VOID UsbTestControlEndings(VOID) {
-  enum { Cancel,CancelBetweenLooks,StopEndpoint,DisableDevice,NewAddress,PortDisabled,BadUrb,Stall,LeaveD0,Endings };
+  enum { Cancel,CancelBetweenLooks,CancelAtRequeue,StopEndpoint,DisableDevice,NewAddress,PortDisabled,BadUrb,Stall,LeaveD0,Endings };
   USB_CONTROLLER *D=&UsbTestController;URB Urb,NextUrb;UCHAR Buffer[18],NextBuffer[18];
   UsbTestControlController();
   UsbTestModelEp0.Length=sizeof(Buffer);
@@ -6701,6 +7029,14 @@ static VOID UsbTestControlEndings(VOID) {
       CHECK(Slot->CompletionStatus==STATUS_CANCELLED&&Urb.UrbHeader.Status==USBD_STATUS_CANCELED&&Slot->References==1);
     }
     switch(Case) {
+    case CancelAtRequeue:
+      /* The IRP is cancelled while the worker has the request for a step:
+       * WdfRequestRequeue succeeds and EvtIoCanceledOnQueue runs inside it. */
+      UsbTestCancelIrpInCore=TRUE;
+      UsbTestTick(1000);UsbTestRunDpc();
+      CHECK(Slot->CompletionCount==1&&Slot->CompletionStatus==STATUS_CANCELLED&&
+            Urb.UrbHeader.Status==USBD_STATUS_CANCELED&&!UsbTestFindQueue(TEST_STICK_EP0_QUEUE)->Count);
+      break;
     case CancelBetweenLooks: // in the same pass the queue returns the next request
       Next=UsbTestSubmitControl(1,&UsbTestStickEp0,&NextUrb,0x80,NextBuffer,sizeof(NextBuffer),TEST_PLAIN_URB);
       UsbTestModelEp0.NakUs=0;
@@ -6725,6 +7061,7 @@ static VOID UsbTestControlEndings(VOID) {
     UsbTestTick(1000);
     if(Case==BadUrb) CONTROL_ENDED(Request,Urb,STATUS_INVALID_PARAMETER,USBD_STATUS_INVALID_PARAMETER);
     else if(Case==Stall) CONTROL_ENDED(Request,Urb,STATUS_UNSUCCESSFUL,USBD_STATUS_STALL_PID);
+    else if(Case==CancelAtRequeue) CONTROL_ENDED(Request,Urb,STATUS_CANCELLED,USBD_STATUS_CANCELED);
     else if(Case!=Cancel && Case!=CancelBetweenLooks)
       CONTROL_ENDED(Request,Urb,STATUS_DEVICE_NOT_CONNECTED,USBD_STATUS_DEVICE_GONE);
     CHECK(UsbTestModelEp0.Setups==Setups+1U+(Case==CancelBetweenLooks));
@@ -6787,6 +7124,38 @@ static VOID UsbTestControlOrder(VOID) {
   CHECK(Slot->CompletionCount==1&&Slot->CompletionStatus==STATUS_DEVICE_NOT_READY&&!Slot->References&&!UsbTestKbd.Address);
   CHECK(UsbTestModelEp0.Setups==6&&!D->AddressWaiting);
   EP0_IDLE();
+  D->Core.PortStatus|=MUSB_PORT_ENABLE;
+
+  /* SET_ADDRESS cancelled (UCX gives up on the device): 0 while it waits for
+   * the transfer on EP0, 1 in the queue with its own transfer on EP0, 2 by an
+   * IRP cancelled during its step. EP0 is free at the next work item and the
+   * device keeps address 0. */
+  for(ULONG Case=0;Case<3;Case++) {
+    const ULONG Setups=UsbTestModelEp0.Setups;
+    UsbTestKbd.Address=0;UsbTestModelEp0.NakUs=MAXULONGLONG;
+    if(!Case) {
+      Requests[0]=UsbTestSubmitControl(0,&UsbTestStickEp0,&FirstUrb,0x80,First,sizeof(First),TEST_PLAIN_URB);
+      UsbTestTick(0);
+    }
+    Requests[3]=UsbTestNewRequest(3,&Address);UsbAddressDevice(TEST_UCX,Requests[3]);
+    Slot=UsbTestFindRequest(Requests[3]);
+    UsbTestTick(1000);
+    CHECK(D->AddressWaiting&&UsbTestFindQueue(TEST_MANAGEMENT)->Count==1&&UsbTestModelEp0.Setups==Setups+1U);
+    CHECK(Case?D->Control.Request==&Slot->Context:D->Control.Owner==&UsbTestStickEp0);
+    if(Case==2) {UsbTestCancelIrpInCore=TRUE;UsbTestTick(1000);}
+    else {
+      CHECK(UsbTestRemoveQueuedRequest(TEST_MANAGEMENT,Requests[3]));
+      UsbQueuedCancel(TEST_MANAGEMENT,Requests[3]);
+    }
+    UsbTestRunDpc();
+    CHECK(Slot->CompletionCount==1&&Slot->CompletionStatus==STATUS_CANCELLED&&!UsbTestKbd.Address);
+    CHECK(!UsbTestFindQueue(TEST_MANAGEMENT)->Count);
+    UsbTestModelEp0.NakUs=0;
+    UsbTestTick(1000);UsbTestTick(1000);
+    if(!Case) CONTROL_ENDED(Requests[0],FirstUrb,STATUS_SUCCESS,USBD_STATUS_SUCCESS);
+    CHECK(!Slot->References&&!D->AddressWaiting&&UsbTestModelEp0.Setups==Setups+1U&&!UsbTestKbd.Address);
+    EP0_IDLE();
+  }
   UsbTestModel=FALSE;
 }
 
@@ -6823,6 +7192,87 @@ static VOID UsbTestControlData(VOID) {
     CHECK(Urb.UrbControlTransferEx.TransferBufferLength==70);
     EP0_IDLE();
   }
+  UsbTestModel=FALSE;
+}
+
+/* An endpoint reset is the data toggle (MSDN EVT_UCX_ENDPOINT_RESET; Linux
+ * usb_hcd_reset_endpoint, hcd.c:1983-1999, musb has no endpoint_reset). UCX
+ * sends it to a running endpoint, after the device took
+ * CLEAR_FEATURE(ENDPOINT_HALT) and went back to DATA0 (USB 2.0 9.4.5). */
+static VOID UsbTestEndpointResets(VOID) {
+  URB Urb;ENDPOINT_RESET Reset={0};
+  TEST_MODEL_EP *Tx=&UsbTestModelEp[MUSB_HOST_PIO_ENDPOINT];TEST_REQUEST_SLOT *Slot;
+  WDFREQUEST Request;ULONG Epoch;
+#define SEND_OUT(Length) do { \
+    Request=UsbTestSubmitIn(0,&UsbTestStickOut,&Urb,UsbTestStickBuffer,(Length)); \
+    Urb.UrbBulkOrInterruptTransfer.TransferFlags=0; \
+    UsbTestTick(1000);UsbTestRunDpc(); \
+    CHECK(UsbTestFindRequest(Request)->CompletionCount==1&&UsbTestFindRequest(Request)->CompletionStatus==STATUS_SUCCESS); \
+  } while(0)
+#define RESET_PIPE(E,Ucx,S) do { \
+    Slot=UsbTestFindRequest(UsbTestNewRequest(1,&Reset)); \
+    UsbEndpointReset(TEST_UCX,(Ucx),Slot->Handle); \
+    CHECK(Slot->CompletionCount==1&&Slot->CompletionStatus==(S)&&!(E).Stopped); \
+  } while(0)
+  UsbTestModelController();
+  Reset.Size=sizeof(Reset);Reset.Endpoint=TEST_STICK_OUT;
+  SEND_OUT(1536); // DATA0, DATA1, DATA0
+  CHECK(Tx->TxPackets==3&&Tx->TxData1==2U&&UsbTestStickOut.Toggle==1);
+  Epoch=UsbTestStickOut.PipeEpoch;
+  RESET_PIPE(UsbTestStickOut,TEST_STICK_OUT,STATUS_SUCCESS);
+  CHECK(UsbTestStickOut.Toggle==0&&UsbTestStickOut.PipeEpoch==Epoch+1U);
+  SEND_OUT(512);
+  CHECK(Tx->TxPackets==4&&!(Tx->TxData1&(1U<<3))&&UsbTestStickOut.Toggle==1);
+  // xHCI 4.6.8 Transfer State Preserve: the toggle stays.
+  Reset.Flags=FlagEndpointResetPreserveTransferState;
+  RESET_PIPE(UsbTestStickOut,TEST_STICK_OUT,STATUS_SUCCESS);
+  CHECK(UsbTestStickOut.Toggle==1&&UsbTestStickOut.PipeEpoch==Epoch+1U);
+  SEND_OUT(512);
+  CHECK(Tx->TxPackets==5&&(Tx->TxData1&(1U<<4))&&UsbTestStickOut.Toggle==0);
+  SEND_OUT(512);
+  // A request that is not for this endpoint changes nothing.
+  Reset.Flags=0;Reset.Size=sizeof(Reset)-1U;
+  RESET_PIPE(UsbTestStickOut,TEST_STICK_OUT,STATUS_INVALID_PARAMETER);
+  Reset.Size=sizeof(Reset);Reset.Endpoint=TEST_STICK_IN;
+  RESET_PIPE(UsbTestStickOut,TEST_STICK_OUT,STATUS_INVALID_PARAMETER);
+  CHECK(UsbTestStickOut.Toggle==1&&UsbTestStickOut.PipeEpoch==Epoch+1U&&!UsbTestStickIn.PipeEpoch);
+  // A reset while the worker sends a slice wins over the toggle of the slice.
+  Reset.Endpoint=TEST_STICK_OUT;
+  Slot=UsbTestFindRequest(UsbTestNewRequest(1,&Reset));UsbTestResetInCore=Slot->Handle;
+  SEND_OUT(1024); // DATA1, DATA0: the core returns DATA1 for the next packet
+  CHECK(Slot->CompletionStatus==STATUS_SUCCESS&&!UsbTestResetInCore&&Tx->TxPackets==8);
+  CHECK(UsbTestStickOut.Toggle==0&&UsbTestStickOut.PipeEpoch==Epoch+2U);
+  SEND_OUT(512);
+  CHECK(Tx->TxPackets==9&&!(Tx->TxData1&(1U<<8))&&UsbTestStickOut.Toggle==1);
+
+  /* An IN pipe: the reset releases it and it is programmed again with DATA0,
+   * with and without a URB waiting; the URB stays. */
+  Reset.Endpoint=TEST_STICK_IN;
+  for(ULONG Waiting=0;Waiting<2;Waiting++) {
+    // One packet from DATA0, or two from DATA1: DATA1 is next.
+    Request=UsbTestSubmitIn(0,&UsbTestStickIn,&Urb,UsbTestStickBuffer,Waiting?1536:512);
+    UsbTestModelSource[1].Pending=Waiting?2:1;UsbTestModelSource[1].Last=0;UsbTestModelSource[1].ReadyAt=UsbTestClock;
+    UsbTestTick(1000);UsbTestRunDpc();
+    CHECK(UsbTestStickIn.Pipe==2&&UsbTestModelEp[2].Toggle==1&&UsbTestStickIn.Toggle==1);
+    CHECK(UsbTestFindRequest(Request)->CompletionCount==(Waiting?0U:1U));
+    Epoch=UsbTestStickIn.PipeEpoch;
+    RESET_PIPE(UsbTestStickIn,TEST_STICK_IN,STATUS_SUCCESS);
+    CHECK(UsbTestStickIn.Toggle==0&&UsbTestStickIn.PipeEpoch==Epoch+1U);
+    UsbTestTick(1000);
+    if(!Waiting) {
+      CHECK(UsbTestStickIn.Pipe==0&&UsbTestStickIn.Toggle==0&&!(UsbTestRxCsr(2)&RXCSR_H_REQPKT));
+      Request=UsbTestSubmitIn(0,&UsbTestStickIn,&Urb,UsbTestStickBuffer,512);
+      UsbTestTick(1000);
+    }
+    CHECK(UsbTestStickIn.Pipe==2&&UsbTestModelEp[2].Toggle==0&&(UsbTestRxCsr(2)&RXCSR_H_REQPKT));
+    CHECK(UsbTestFindRequest(Request)->CompletionCount==0);
+    UsbTestModelSource[1].Pending=1;UsbTestModelSource[1].Last=13;UsbTestModelSource[1].ReadyAt=UsbTestClock;
+    UsbTestTick(1000);UsbTestRunDpc();
+    CHECK(UsbTestFindRequest(Request)->CompletionCount==1&&UsbTestFindRequest(Request)->CompletionStatus==STATUS_SUCCESS);
+    CHECK(Urb.UrbBulkOrInterruptTransfer.TransferBufferLength==(Waiting?1037U:13U)&&UsbTestStickIn.Toggle==1);
+  }
+#undef SEND_OUT
+#undef RESET_PIPE
   UsbTestModel=FALSE;
 }
 
@@ -6879,6 +7329,7 @@ static VOID UsbTestTcTick(USB_CONTROLLER *D) {
   UsbTestIrql=DISPATCH_LEVEL;UsbTcTimer(TEST_TC_TIMER);UsbTestIrql=PASSIVE_LEVEL;
   CHECK(UsbTestTcEnqueues==Enqueues+1);
   UsbTcWork(TEST_TC_WORKER);
+  UsbTestRunDiagWork();
   CHECK(UsbTestTcTimerStarts==Starts+(D->TcRunning?1:0) && UsbTestTcDue<0);
   UsbTestBoard.NowMs+=(ULONG)(-UsbTestTcDue/10000);
   // The driver's clock moves with the board (the PD engine reads it).
@@ -7683,6 +8134,36 @@ static VOID UsbTestGpioProvider(VOID) {
 /* The state machine itself runs against the same board in TypecSourceTest.c.
  * Here the probes and releases go through the driver's own I2C, GPIO, ACPI,
  * timer and work item glue, kept short for the emulator budget. */
+/* A stop that ran out of time leaves the engine faulted and stopping, with
+ * the state of the old attachment. After hibernation firmware has started the
+ * TCPC and the charger again (MSDN System Power States, S4): the engine starts
+ * as PrepareHardware bound it and reads the board anew. */
+static VOID UsbTestTypecAfterHibernation(VOID) {
+  USB_CONTROLLER *D=UsbTestTcSetup();
+  ULONG Late=0;
+  UsbTestDiagCount=0;
+  UsbTestBoard.Sc[3]=0x2a;UsbTestBoard.Pin48=UsbTestBoard.Pin86=1;
+  UsbTestBoard.Tcpc[0x1a]=0x05;UsbTestBoard.Partner=BoardSink1;
+  UsbTcPowerUp(D);CHECK(UsbTestTcRunUntil(D,UsbTcSourcing,100) && D->Tc.Adopted);
+  UsbTestGpioMode=GpioAbsent;
+  UsbTcPowerDown(D);
+  CHECK(D->Tc.State==UsbTcFaulted && D->Tc.Stopping &&
+        UsbTestDiagValue(L"TcStopLate",&Late) && Late==UsbTcFaulted);
+  // Firmware: sink presentation, charging, nothing attached.
+  UsbTestBoardReset();
+  UsbTcRebind(D);
+  CHECK(D->Tc.State==UsbTcStopped && !D->Tc.Stopping && !D->Tc.Adopted && !D->Tc.Faults &&
+        !D->Tc.Supply && !D->TcPinBlocked);
+  UsbTcPowerUp(D);
+  CHECK(D->Tc.State==UsbTcInit && D->TcRunning);
+  CHECK(UsbTestTcRunUntil(D,UsbTcIdle,1000) && UsbTestBoardCharging() && UsbTestBoardSinkPresentation());
+  // Nothing of the old attachment is undone on the new hardware.
+  CHECK(!D->Tc.Faults && !UsbTestBoard.PinWrites && !UsbTestBoardVbus());
+  UsbTcPowerDown(D);
+  CHECK(D->Tc.State==UsbTcStopped);
+  UsbUnmap(D);
+}
+
 static VOID UsbTestTypecSourceHotplug(VOID) {
   USB_CONTROLLER *D=UsbTestTcSetup();
   ULONG Failed=UsbTestControllerFailed,Value=0;
@@ -7872,12 +8353,15 @@ static VOID UsbTestDiagRecords(VOID) {
   CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==((ULONG)UsbStageAdd<<24));
   CHECK(UsbTestKeyFlushes==1 && UsbTestKeyOpens==UsbTestKeyCloses);
 
-  // The adopted host: each marker is on disk when its step runs.
+  /* The adopted host: each marker is with the flush work item when its step
+   * runs, and PrepareHardware, D0 entry and the worker wait for no flush
+   * (UsbTestFlushKey refuses any caller but the work item). */
   UsbTestStageAtTakeOver=UsbTestStageAtCore=0;
   UsbTestHostFirstAdopt(USB_HANDOFF_PATH_TYPEC_SOURCE,FALSE);
   CHECK(UsbTestStageAtTakeOver==(((ULONG)UsbStageTakeOver<<24)|0x100U|USB_HANDOFF_PATH_TYPEC_SOURCE));
   CHECK(UsbTestStageAtCore==(((ULONG)UsbStageCoreStart<<24)|0x5dU));
   UsbWork(TEST_WORKER);
+  CHECK(UsbTestKeyFlushes==1 && UsbTestDiagQueued);
   CHECK(UsbTestDiskValue(L"Stage",&Value) && (Value>>24)==UsbStageRunning &&
         (Value&MUSB_PORT_CONNECTION));
   // The start stops here; the next one keeps the stage it reached.
@@ -7914,21 +8398,39 @@ static VOID UsbTestDiagRecords(VOID) {
 
   // Past the first flushes, markers are flushed at a bounded rate and a
   // deferred one by the next worker pass after the gap.
+  UsbTestRunDiagWork();
   D->DiagFlushes=USB_DIAG_FORCED_FLUSHES;
   Flushes=UsbTestKeyFlushes;
-  for(I=0;I<50;I++) {UsbTestClock+=10000;UsbStage(D,(I&1)?UsbStageVbusWait:UsbStageSessionRestart,I);}
+  for(I=0;I<50;I++) {
+    UsbTestClock+=10000;UsbStage(D,(I&1)?UsbStageVbusWait:UsbStageSessionRestart,I);
+    UsbTestRunDiagWork();
+  }
   CHECK(UsbTestKeyFlushes==Flushes && UsbTestDiskValue(L"Stage",&Value) && Value!=D->StageValue);
   UsbDiagFlushDue(D,UsbNow(NULL));
-  CHECK(UsbTestKeyFlushes==Flushes);
+  CHECK(!UsbTestDiagQueued);
   UsbTestClock+=USB_DIAG_FLUSH_GAP_US;
   UsbDiagFlushDue(D,UsbNow(NULL));
-  CHECK(UsbTestKeyFlushes==Flushes+1 && UsbTestDiskValue(L"Stage",&Value) && Value==D->StageValue);
+  CHECK(UsbTestDiagQueued && UsbTestKeyFlushes==Flushes);
+  CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==D->StageValue && UsbTestKeyFlushes==Flushes+1);
   Flushes=UsbTestKeyFlushes;
-  for(I=0;I<100;I++) {UsbTestClock+=10000;UsbStage(D,(I&1)?UsbStageVbusWait:UsbStageSessionRestart,I);}
+  for(I=0;I<100;I++) {
+    UsbTestClock+=10000;UsbStage(D,(I&1)?UsbStageVbusWait:UsbStageSessionRestart,I);
+    UsbTestRunDiagWork();
+  }
   CHECK(UsbTestKeyFlushes-Flushes<=1U+(ULONG)(1000000ULL/USB_DIAG_FLUSH_GAP_US));
   Flushes=UsbTestKeyFlushes;
-  for(I=0;I<100;I++) {UsbTestClock+=10000;UsbStage(D,(I&1)?UsbStageD0Exit:UsbStageD0Off,I);}
+  for(I=0;I<100;I++) {
+    UsbTestClock+=10000;UsbStage(D,(I&1)?UsbStageD0Exit:UsbStageD0Off,I);
+    UsbTestRunDiagWork();
+  }
   CHECK(UsbTestKeyFlushes-Flushes>=2 && UsbTestKeyFlushes-Flushes<=1U+(ULONG)(1000000ULL/USB_DIAG_EDGE_GAP_US));
+  /* A flush that takes long (36 s were measured on the SD card) holds up no
+   * marker: they are written, and one more flush takes them all. */
+  D->DiagFlushes=0;Flushes=UsbTestKeyFlushes;
+  for(I=0;I<20;I++) UsbStage(D,(I&1)?UsbStageD0Exit:UsbStageD0Off,I);
+  CHECK(UsbTestKeyFlushes==Flushes && UsbTestDiagQueued &&
+        UsbTestDiagValue(L"Stage",&Value) && Value==D->StageValue);
+  CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==D->StageValue && UsbTestKeyFlushes==Flushes+1);
 
   // Interrupt counters: at most once a second; anomalies are flushed.
   UsbTestClock+=USB_DIAG_FLUSH_GAP_US;
@@ -7945,7 +8447,7 @@ static VOID UsbTestDiagRecords(VOID) {
   CHECK(UsbTestDiagValue(L"IsrClaims",&Value) && Value==5 && UsbTestKeyFlushes==Flushes);
   UsbTestClock+=USB_DIAG_STATS_FLUSH_US;
   UsbDiagFlushDue(D,UsbNow(NULL));
-  CHECK(UsbTestKeyFlushes==Flushes+1 && UsbTestDiskValue(L"IsrClaims",&Value) && Value==5);
+  CHECK(UsbTestDiskValue(L"IsrClaims",&Value) && Value==5 && UsbTestKeyFlushes==Flushes+1);
   CHECK(UsbTestKeyOpens==UsbTestKeyCloses);
 }
 
@@ -8044,6 +8546,45 @@ static VOID UsbTestHostWithTypecSource(VOID) {
   }
 }
 
+/* A host whose board route is monitored (as a cold start leaves it) loses
+ * its session while the route still supplies the port: the session is
+ * restarted as stock does (musb_core.c:800-880), also without a role-switch
+ * parent. The restart waits while the route is away. */
+static VOID UsbTestMonitoredSessionRestart(VOID) {
+  USB_CONTROLLER *D=&UsbTestController;
+  ULONG Writes,Calls;
+  UsbTestHostFirstAdopt(USB_HANDOFF_PATH_ID_LOW_HUB_POWER,FALSE);
+  UsbTestRouteStatus=STATUS_SUCCESS;UsbTestRouteReply=1;
+  D->RouteProbe=TRUE;
+  UsbTestClock+=USB_TYPEC_POLL_US;UsbWork(TEST_WORKER);
+  CHECK(UsbTestRouteCalls && !D->SessionRestart && !D->WaitingForVbus && !D->RouteHalts);
+  Writes=UsbTestDevctlWrites;
+  UsbTestRegisters[USB_DEVCTL_REGISTER]=0x04; // VBUS and SESSION are down.
+  UsbTestClock+=USB_TYPEC_POLL_US;UsbWork(TEST_WORKER);
+  CHECK(D->SessionRestart && D->WaitingForVbus && D->Core.State==MUSB_HOST_STATE_HALTED &&
+        UsbTestDevctlWrites==Writes+1 && !D->RouteHalts && !UsbTestControllerFailed);
+  UsbTestRegisters[USB_DEVCTL_REGISTER]=0x04; // Hardware dropped the re-armed SESSION.
+  UsbTestRouteReply=0;
+  for(ULONG I=0;I<4;I++) {UsbTestClock+=USB_SESSION_SETTLE_US;UsbWork(TEST_WORKER);}
+  CHECK(D->SessionRestart && UsbTestDevctlWrites==Writes+1);
+  // The route is asked at the probe rate, not on every worker pass.
+  Calls=UsbTestRouteCalls;
+  for(ULONG I=0;I<8;I++) {UsbTestClock+=1000;UsbWork(TEST_WORKER);}
+  CHECK(UsbTestRouteCalls==Calls);
+  UsbTestClock+=USB_TYPEC_POLL_US;UsbWork(TEST_WORKER);
+  CHECK(UsbTestRouteCalls>Calls && D->SessionRestart && UsbTestDevctlWrites==Writes+1);
+  UsbTestRouteReply=1;
+  UsbTestClock+=USB_SESSION_SETTLE_US;UsbWork(TEST_WORKER);
+  CHECK(D->SessionRestart && UsbTestDevctlWrites==Writes+2);
+  UsbTestRegisters[USB_DEVCTL_REGISTER]=0x5d; // The shared 5 V rail recovered.
+  UsbTestClock+=USB_TYPEC_POLL_US;UsbWork(TEST_WORKER);
+  CHECK(D->Online && !D->WaitingForVbus && !D->SessionRestart && !UsbTestControllerFailed &&
+        D->Core.State==MUSB_HOST_STATE_OPERATIONAL);
+  UsbWork(TEST_WORKER);
+  CHECK(D->InterruptUnmasked);
+  UsbTestHostFirstFinish();
+  UsbTestRouteStatus=STATUS_OBJECT_NAME_NOT_FOUND;UsbTestRouteReply=0;
+}
 /* A connector-gated route (Type-C only, its probes armed): the host halts on
  * VBUS loss, waits, and comes back when VBUS returns; each step is recorded. */
 static VOID UsbTestRouteHaltReattach(VOID) {
@@ -8189,12 +8730,74 @@ static VOID UsbTestConnectorPowerSwap(VOID) {
   CHECK(UsbTestRolePort.GetState(D,&Port)==STATUS_SUCCESS && Port.Role==MtkTypecRoleHost &&
         (Port.HostPowerSample&USB_TYPEC_SAMPLE_MARKER_MASK)==USB_TYPEC_POWER_SAMPLE);
 
+  /* Hibernation: firmware starts the TCPC and the charger again, so the
+   * engine begins as PrepareHardware bound it, whatever the stop left. A D3
+   * in S0 keeps the engine. */
+  for(ULONG Hibernate=0;Hibernate<2;Hibernate++) {
+    UsbTestPowerAction=Hibernate?PowerActionHibernate:PowerActionNone;
+    CHECK(UsbConnectorD0Exit(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS &&
+          D->HardwareLost==(BOOLEAN)Hibernate && !D->TcRunning);
+    UsbTestPowerAction=PowerActionNone;
+    D->Tc.State=UsbTcFaulted; // a stop that ran out of time (UsbTestTypecAfterHibernation)
+    CHECK(UsbConnectorD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS && !D->HardwareLost);
+    CHECK(D->TcRunning && D->Tc.State==(Hibernate?UsbTcInit:UsbTcFaulted) &&
+          D->Tc.Supply==&D->Charger.Supply && D->Tc.UrsData==1);
+  }
   CHECK(UsbConnectorD0Exit(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   CHECK(UsbConnectorRelease(TEST_DEVICE,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
   CHECK(!UsbTestUcm.Created && UsbTestUcm.Attaches==1 && UsbTestUcm.Detaches==1 &&
         !UsbTestBoard.Pin86 && !B->ClientBound && !B->Core.SinkIsolationOwned);
   CHECK(BatteryChargerStop(B)==STATUS_SUCCESS);
   ChgClose(&B->Pin[1]);ChgClose(&B->Pin[0]);ChgClose(&B->I2c);
+}
+
+/* BAT0 may leave D0 before the connector does (shutdown, hibernation). Its
+ * stop turns the boost off and verifies it, and its answer to the connector's
+ * own "off" says so (MtkChargerVbusReasonOwnerStop): the Type-C stop ends at
+ * once instead of using up its budget (TcStopLate on the tablet). A refused
+ * answer is recorded with the late stop. */
+static VOID UsbTestProviderStopsFirst(VOID) {
+  USB_CONTROLLER *D=&UsbTestController;
+  MTK_BATTERY_CHARGER *B=&UsbTestBat;
+  for(ULONG Refused=0;Refused<2;Refused++) {
+    ULONG Value=0;
+    UsbTestInitController();
+    UsbTestBoardReset();
+    memset(D,0,sizeof(*D));memset(B,0,sizeof(*B));
+    memset(&UsbTestCharger,0,sizeof(UsbTestCharger));
+    UsbTestCharger.Present=UsbTestCharger.Real=TRUE;
+    UsbTestAddActive=2;UsbTestDiagCount=0;
+    CHECK(UsbConnectorAdd(NULL,(PWDFDEVICE_INIT)(ULONG_PTR)0x400)==STATUS_SUCCESS);
+    UsbTestTranslatedCount=UsbTestRawCount=0;
+    UsbTestTcAddConnections(1,0);
+    CHECK(UsbConnectorPrepare(TEST_DEVICE,TEST_RAW_RESOURCES,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
+    UsbTestTranslatedCount=UsbTestRawCount=0;
+    UsbTestTcAddConnections(2,2);
+    UsbTestTranslated[0].Type=CmResourceTypeNull;
+    B->Device=TEST_DEVICE;
+    MtkChargerCoreInitialize(&B->Core);
+    CHECK(BatteryChargerPrepare(B,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
+    BatteryChargerStart(B);
+    UsbTestBoard.Partner=BoardSink1;
+    CHECK(UsbConnectorD0Entry(TEST_DEVICE,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(UsbTestTcRunUntil(D,UsbTcSourcing,4000) && B->ClientAskedBoost && UsbTestBoard.Pin86);
+
+    CHECK(BatteryChargerStop(B)==STATUS_SUCCESS && !UsbTestBoard.Pin86 && !(UsbTestBoard.Sc[3]&0x20));
+    // Refused: the charger no longer shows the values the stop left.
+    if(Refused) B->VbusReason=MtkChargerVbusReasonChargerReset;
+    CHECK(UsbConnectorD0Exit(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !D->TcRunning);
+    if(!Refused) {
+      CHECK(D->Tc.State==UsbTcStopped && !UsbTestDiagValue(L"TcStopLate",&Value));
+    } else {
+      CHECK(UsbTestDiagValue(L"TcStopLate",&Value) && Value==UsbTcFaulted);
+      CHECK(UsbTestDiagValue(L"TcStopVbus",&Value) && Value==(ULONG)STATUS_DEVICE_NOT_READY);
+      CHECK(UsbTestDiagValue(L"TcStopVbusAnswer",&Value) &&
+            Value==(((ULONG)MtkChargerVbusOff<<8)|MtkChargerVbusReasonChargerReset));
+    }
+    CHECK(UsbConnectorRelease(TEST_DEVICE,TEST_TRANSLATED_RESOURCES)==STATUS_SUCCESS);
+    CHECK(!UsbTestBoard.Pin86 && !UsbTestUcm.Created);
+    ChgClose(&B->Pin[1]);ChgClose(&B->Pin[0]);ChgClose(&B->I2c);
+  }
 }
 
 static VOID UsbTestLateBoostOwnership(VOID) {
@@ -8281,6 +8884,7 @@ int TestChargerPair(void) {
   UsbTestBatteryAndUsb(TRUE,FALSE);
   UsbTestBatteryAndUsb(FALSE,TRUE);
   UsbTestConnectorPowerSwap();
+  UsbTestProviderStopsFirst();
   CHECK(!UsbTestGpioList && UsbTestChecks>100);
   return (int)UsbTestFailure;
 }
@@ -8346,6 +8950,9 @@ int TestMain(void) {
   UsbTestRetainedPower();
   UsbTestRetainedVbusLoss();
   UsbTestTypecVbusGate();
+  UsbTestHibernateResume();
+  UsbTestD0ExitNeverFails();
+  UsbTestHibernateWithoutHost();
   UsbTestTypecVbusRecovery();
   UsbTestLiveTypecLoss();
   UsbTestVconnSample();
@@ -8383,16 +8990,18 @@ int TestMain(void) {
   UsbTestControlTimeouts();
   UsbTestControlEndings();
   UsbTestControlOrder();
-  UsbTestControlData();
+  UsbTestControlData();UsbTestEndpointResets();
   UsbTestCoreLockOwners();
   UsbTestTypecSourceResources();
   UsbTestGpioProvider();
+  UsbTestTypecAfterHibernation();
   UsbTestTypecSourceHotplug();
   UsbTestTypecSourceLateRd();
   UsbTestTypecSourceInherited();
   UsbTestTypecSourceFaults();
   UsbTestTypecSourceLatchedAlert();
   UsbTestHostWithTypecSource();
+  UsbTestMonitoredSessionRestart();
   UsbTestRouteHaltReattach();
   UsbTestDiagRecords();
   CHECK(!UsbTestGpioList);

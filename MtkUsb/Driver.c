@@ -167,10 +167,11 @@ typedef struct { ULONG Values[ARRAYSIZE(UsbPhyTuningFields)]; } USB_PHY_TUNING;
 #define USB_WORK_BUDGET_US 4000U
 /* Services\MtkUsb\Parameters\Diag scheduling record, written this often. */
 #define USB_DIAG_WINDOW_US 10000000ULL
-/* Diag flushing (UsbDiagCommit): every marker of a start is flushed at once
- * up to USB_DIAG_FORCED_FLUSHES flushes; after that an edge marker waits for
- * USB_DIAG_EDGE_GAP_US since the last flush, any other marker for
- * USB_DIAG_FLUSH_GAP_US, and statistics for USB_DIAG_STATS_FLUSH_US. */
+/* Diag flushing (UsbDiagFlushDue): a marker of a start is flushed as soon as
+ * the flush work item runs, up to USB_DIAG_FORCED_FLUSHES flushes; after that
+ * an edge marker waits for USB_DIAG_EDGE_GAP_US since the last flush, any
+ * other marker for USB_DIAG_FLUSH_GAP_US, and statistics for
+ * USB_DIAG_STATS_FLUSH_US. */
 #define USB_DIAG_FORCED_FLUSHES 32U
 #define USB_DIAG_EDGE_GAP_US 100000ULL
 #define USB_DIAG_FLUSH_GAP_US 1000000ULL
@@ -192,7 +193,7 @@ typedef enum { JobTransfer,JobRootControl,JobRootInterrupt,JobAddress,JobConfigu
 typedef enum {
   UsbStageAdd=1,          // 0
   UsbStagePrepare,        // 0
-  UsbStageD0Entry,        // 0x100 first D0 | previous WDF_POWER_DEVICE_STATE
+  UsbStageD0Entry,        // 0x200 hardware lost | 0x100 first D0 | previous WDF_POWER_DEVICE_STATE
   UsbStageTakeOver,       // boot record valid << 8 | power path
   UsbStageCoreStart,      // DEVCTL
   UsbStageAdopted,        // root port status
@@ -204,12 +205,13 @@ typedef enum {
   UsbStageSessionRestart, // DEVCTL
   UsbStageResume,         // previous WDF_POWER_DEVICE_STATE
   UsbStageD0Exit,         // target WDF_POWER_DEVICE_STATE
-  UsbStageD0Off,          // 0x8000 failed | 0x100 waiting for VBUS | target
+  UsbStageD0Off,          // 0x8000 not stopped | 0x4000 hardware lost | 0x100 waiting for VBUS | target
   UsbStageFailed,         // the stage the controller failed in
   UsbStageReleased        // 0
 } USB_STAGE;
 typedef enum {
-  UsbVbusWaitFirstD0=1,UsbVbusWaitRoute,UsbVbusWaitResume,UsbVbusWaitLostSession
+  UsbVbusWaitFirstD0=1,UsbVbusWaitRoute,UsbVbusWaitResume,UsbVbusWaitLostSession,
+  UsbVbusWaitHostAbsent
 } USB_VBUS_WAIT;
 typedef struct {
   WDFREQUEST Request;
@@ -335,6 +337,9 @@ typedef struct {
   MTK_CHARGER_INPUT Last;
   /* The last owner query and PD message (UsbNow), for UsbTcPdTalking. */
   ULONGLONG QueriedAt,PdActiveAt;
+  /* The last refused answer to "VBUS off": the status of the call (or of the
+   * result), and State << 8 | Reason. Recorded with TcStopLate. */
+  ULONG OffStatus,OffAnswer;
   BOOLEAN Reported,UnboundOff;
 } USB_CHARGER;
 typedef struct {
@@ -377,7 +382,7 @@ struct USB_CONTROLLER {
   UCXCONTROLLER Ucx;
   UCXROOTHUB RootHub;
   WDFQUEUE Management,RootInterrupt;
-  WDFWORKITEM Worker;
+  WDFWORKITEM Worker,DiagWorker;
   WDFTIMER Timer;
   WDFINTERRUPT Interrupt;
   BOOLEAN UrsHost;
@@ -429,6 +434,10 @@ struct USB_CONTROLLER {
   WDF_POWER_DEVICE_STATE ResumeState;
   PETHREAD WorkerThread,ResetThread;
   BOOLEAN WorkerScheduled,SeenD0,Prepared,WaitingForVbus,TypecProbe,RouteProbe;
+  /* HardwareLost: the next D0 entry finds what firmware started, not what
+   * D0 exit left. HostAbsent: it found no host there, and the worker starts
+   * one when the board supplies the port. */
+  BOOLEAN HardwareLost,HostAbsent;
   BOOLEAN ColdPhyBound,ColdStartPending,ColdStartOwned,ColdResumeRequested,ResumeTuningValid;
   BOOLEAN InterruptReady,InterruptOwned,InterruptUnmasked,LeavingD0;
   BOOLEAN AddressInUse[128];
@@ -517,7 +526,7 @@ static NTSTATUS UsbBeginColdResume(USB_CONTROLLER *D);
 static void UsbAdvanceColdResume(USB_CONTROLLER *D);
 static NTSTATUS UsbStopColdResume(USB_CONTROLLER *D);
 static EVT_WDF_REQUEST_CANCEL UsbCancel;
-static EVT_WDF_WORKITEM UsbWork;
+static EVT_WDF_WORKITEM UsbWork,UsbDiagWork;
 static EVT_WDF_TIMER UsbTimer;
 static EVT_UCX_CONTROLLER_QUERY_USB_CAPABILITY UsbCapability;
 static EVT_UCX_CONTROLLER_GET_CURRENT_FRAMENUMBER UsbFrame;
@@ -1150,7 +1159,7 @@ static void UsbRunTransfer(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R) {
   uint32_t Done=0,TransferOffset=0,TransferLength=0,BytesDone=0;
   NTSTATUS S=STATUS_INVALID_PARAMETER; USBD_STATUS Us=USBD_STATUS_INVALID_PARAMETER;
   BOOLEAN Input=FALSE,Marked=FALSE,Retry=FALSE,Sliced=FALSE;
-  uint8_t TransferType=0,TransferInterval=0; ULONGLONG Started,Elapsed;
+  uint8_t TransferType=0,TransferInterval=0,Toggle; ULONG Epoch; ULONGLONG Started,Elapsed;
   if(!U || U->UrbHeader.Length<sizeof(struct _URB_BULK_OR_INTERRUPT_TRANSFER) ||
       U->UrbHeader.Function!=URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER) goto Finish;
   Length=U->UrbBulkOrInterruptTransfer.TransferBufferLength; Flags=U->UrbBulkOrInterruptTransfer.TransferFlags;
@@ -1214,11 +1223,14 @@ static void UsbRunTransfer(USB_CONTROLLER *D,USB_ENDPOINT *E,USB_REQUEST *R) {
   S=WdfRequestMarkCancelableEx(R->Request,UsbCancel);
   if(!NT_SUCCESS(S)) { S=STATUS_CANCELLED; Us=USBD_STATUS_CANCELED; goto Finish; }
   Marked=TRUE; D->Active=R; D->ActiveEndpoint=E;
+  WdfSpinLockAcquire(D->EndpointLock);Toggle=E->Toggle;Epoch=E->PipeEpoch;WdfSpinLockRelease(D->EndpointLock);
   Started=UsbNow(NULL);
   Engine=MusbHostDataTransferRouted(&D->Core,TransferType,E->Device->Address,E->Address,
       UsbSpeed(E->Device),E->MaximumPacket,TransferInterval,Data,TransferLength,
-      &E->Toggle,Timeout,&Route,&Done);
+      &Toggle,Timeout,&Route,&Done);
   Elapsed=UsbNow(NULL)-Started;
+  // An endpoint reset during the slice wins: the next one starts with DATA0.
+  WdfSpinLockAcquire(D->EndpointLock);if(E->PipeEpoch==Epoch) E->Toggle=Toggle&1U;WdfSpinLockRelease(D->EndpointLock);
   if(Elapsed>D->Stats.MaxXferUs) { D->Stats.MaxXferUs=Elapsed; D->Stats.MaxXferId=UsbEpId(E,Engine); }
   D->Active=NULL; D->ActiveEndpoint=NULL;
   S=UsbStatus(Engine,&Us);
@@ -2640,9 +2652,7 @@ Done:
     D->StageRunning=TRUE;
     UsbStage(D,UsbStageRunning,D->Core.PortStatus);
   }
-  // A deferred flush can take a while on the boot medium; the USB-C worker
-  // does it when there is one, so transfers here do not wait for it.
-  if(!D->TcEnabled) UsbDiagFlushDue(D,Ended);
+  UsbDiagFlushDue(D,Ended);
   WdfSpinLockAcquire(D->EndpointLock);
   UsbUpdatePortInterruptLocked(D,TRUE);
   D->WorkerThread=NULL;
@@ -2857,7 +2867,11 @@ static void UsbEndpointStart(UCXCONTROLLER C,UCXENDPOINT Endpoint) {
 static void UsbOkToCancel(UCXENDPOINT E) {UNREFERENCED_PARAMETER(E);}
 static void UsbEndpointReset(UCXCONTROLLER C,UCXENDPOINT Endpoint,WDFREQUEST R) {
   USB_ENDPOINT *E=UsbEndpoint(Endpoint);PENDPOINT_RESET P=UsbArgument(R);UNREFERENCED_PARAMETER(C);
-  if(!P || P->Size<sizeof(*P) || P->Endpoint!=Endpoint || !E->Stopped || E->StopKind) {UsbCompleteNow(R,STATUS_INVALID_DEVICE_STATE);return;}
+  if(!P || P->Size<sizeof(*P) || P->Endpoint!=Endpoint) {UsbCompleteNow(R,STATUS_INVALID_PARAMETER);return;}
+  /* UCX forwards a pipe reset for a running endpoint as well: USBHUB3 sends it
+   * after its CLEAR_FEATURE(ENDPOINT_HALT), with no abort before. Like Linux
+   * usb_hcd_reset_endpoint (hcd.c; musb has no endpoint_reset), the reset is
+   * the data toggle: the next transaction starts with DATA0. */
   if(!(P->Flags&FlagEndpointResetPreserveTransferState)) {
     // The worker reprograms a pipe whose epoch changed, with this toggle.
     WdfSpinLockAcquire(E->Controller->EndpointLock);
@@ -3451,19 +3465,13 @@ static BOOLEAN UsbTcPdBusy(const USB_CONTROLLER *D) {
     return TRUE;
   }
 }
-/* TcStage = USB_TC_MARK << 24 | USB_TC_STATE << 16 | TCPC start-ups, flushed
- * before the step it names (the boost is switched on after Enable), except
- * during a PD sequence, when the worker flushes it after the sequence. */
+/* TcStage = USB_TC_MARK << 24 | USB_TC_STATE << 16 | TCPC start-ups, written
+ * before the step it names (the boost is switched on after Enable). */
 static void UsbTcMark(void *Context,uint32_t Mark) {
   USB_CONTROLLER *D=(USB_CONTROLLER *)Context;
-  LONG Kind=(Mark==UsbTcMarkStart||Mark==UsbTcMarkAdopt||Mark==UsbTcMarkEnable||
-             Mark==UsbTcMarkFault||Mark==UsbTcMarkStop)?USB_DIAG_EDGE:USB_DIAG_MARK;
   UsbDiag(L"TcStage",((ULONG)Mark<<24)|(((ULONG)D->Tc.State&0xffU)<<16)|(D->Tc.PowerUps&0xffffU));
-  /* A flush can take longer than tSenderResponse on the boot medium (a
-   * partner Hard Reset): during a PD sequence the worker flushes later. A
-   * port that is stopping has no PD answer left to give. */
-  if(!D->Tc.Stopping && UsbTcPdBusy(D)) InterlockedOr(&D->DiagPending,Kind);
-  else UsbDiagCommit(D,Kind);
+  UsbDiagCommit(D,(Mark==UsbTcMarkStart||Mark==UsbTcMarkAdopt||Mark==UsbTcMarkEnable||
+                   Mark==UsbTcMarkFault||Mark==UsbTcMarkStop)?USB_DIAG_EDGE:USB_DIAG_MARK);
 }
 /* Publish a changed accessory state and call the client, outside the lock,
  * from the Type-C worker or from D0 exit once the worker has stopped. */
@@ -3712,7 +3720,13 @@ static int UsbChargerSet(void *Context,int Enable) {
   if(S!=STATUS_SUCCESS || R.Size!=sizeof(R) || R.Status!=STATUS_SUCCESS ||
      R.State!=(Enable?MtkChargerVbusOn:MtkChargerVbusOff) ||
      !!(R.ScReg03&MTK_SC8989X_OTG_REG03_BOOST_MASK)!=!!Enable ||
-     (Enable && (R.Gpio86&0xf3U)!=3U) || (!Enable && (R.Gpio86&1U))) return 1;
+     (Enable && (R.Gpio86&0xf3U)!=3U) || (!Enable && (R.Gpio86&1U))) {
+    if(!Enable) {
+      C->OffStatus=(ULONG)(S!=STATUS_SUCCESS?S:R.Status);
+      C->OffAnswer=((ULONG)R.State<<8)|R.Reason;
+    }
+    return 1;
+  }
   C->Supply.Sample=R;
   return 0;
 }
@@ -4388,13 +4402,11 @@ static VOID UsbTcWork(WDFWORKITEM Work) {
 #endif
   Ended=UsbNow(NULL);
   if(Ended-Started>D->TcStepPeakUs) D->TcStepPeakUs=UsbDiagClamp(Ended-Started);
-  /* About 50 registry writes and a flush can outlast tSenderResponse: while
-   * a PD sequence is in flight they wait for it to end, or for
+  /* About 50 registry writes can outlast tSenderResponse: while a PD
+   * sequence is in flight they wait for it to end, or for
    * USB_TC_DIAG_BUSY_US since the last record. */
-  if(!UsbTcPdBusy(D) || Ended-D->TcDiagAt>=USB_TC_DIAG_BUSY_US) {
-    UsbTcDiag(D);
-    UsbDiagFlushDue(D,UsbNow(NULL));
-  }
+  if(!UsbTcPdBusy(D) || Ended-D->TcDiagAt>=USB_TC_DIAG_BUSY_US) UsbTcDiag(D);
+  UsbDiagFlushDue(D,UsbNow(NULL));
   if(InterlockedCompareExchange(&D->TcRunning,1,1))
     WdfTimerStart(D->TcTimer,WDF_REL_TIMEOUT_IN_MS(Delay?Delay:1));
 }
@@ -4425,7 +4437,11 @@ static void UsbTcPowerDown(USB_CONTROLLER *D) {
   UsbAccPublish(D);
   D->TcPinBlocked=FALSE;
   if(D->Tc.Supply) UsbChargerLock(&D->Charger);
-  if(UsbTcStop(&D->Tc,USB_TC_STOP_BUDGET_MS)!=0) UsbDiag(L"TcStopLate",D->Tc.State);
+  if(UsbTcStop(&D->Tc,USB_TC_STOP_BUDGET_MS)!=0) {
+    UsbDiag(L"TcStopLate",D->Tc.State);
+    UsbDiag(L"TcStopVbus",D->Charger.OffStatus);
+    UsbDiag(L"TcStopVbusAnswer",D->Charger.OffAnswer);
+  }
   if(D->Tc.Supply) {
     UsbChargerUnlock(&D->Charger);
     UsbChargerClose(D);
@@ -4452,6 +4468,17 @@ static NTSTATUS UsbTcBind(USB_CONTROLLER *D, BOOLEAN ChargerOwned) {
   D->TcDiagState=MAXULONG;
   D->TcI2cStatus=STATUS_SUCCESS;
   return UsbTcInitialize(&D->Tc,&Io)==0?STATUS_SUCCESS:STATUS_DEVICE_CONFIGURATION_ERROR;
+}
+/* Firmware started the TCPC and the charger again during hibernation: begin
+ * at UsbTcStopped, bound as PrepareHardware bound the engine, whatever state
+ * a stop that ran out of time left behind. */
+static void UsbTcRebind(USB_CONTROLLER *D) {
+  USB_TC_SUPPLY *Supply=D->Tc.Supply;
+  uint8_t UrsData=D->Tc.UrsData;
+  if(!D->TcEnabled) return;
+  (void)UsbTcBind(D,(BOOLEAN)(Supply!=NULL));
+  D->Tc.Supply=Supply;D->Tc.UrsData=UrsData;
+  D->TcPinBlocked=FALSE;
 }
 
 typedef enum { UsbSourceUnknown, UsbSourceAbsent, UsbSourceReady } USB_SOURCE_STATE;
@@ -5231,7 +5258,7 @@ static NTSTATUS UsbD0Failed(USB_CONTROLLER *D,NTSTATUS Status) {
   D->Stopping=1;D->Online=0;D->SessionRestart=FALSE;
   if(!D->ColdStartPending&&!D->ColdStartOwned&&!D->ColdPhyBound&&!D->ColdHost.Signature)
     D->ResumeClock=0;
-  D->WaitingForVbus=FALSE;D->ColdResumeRequested=FALSE;
+  D->WaitingForVbus=FALSE;D->ColdResumeRequested=FALSE;D->HostAbsent=FALSE;
   if(!D->ColdStartPending&&!D->ColdStartOwned&&!D->ColdPhyBound&&!D->ColdHost.Signature) {
     D->ColdStartPending=FALSE;D->ColdStartOwned=FALSE;
   }
@@ -5273,12 +5300,16 @@ static BOOLEAN UsbDiagRead(HANDLE Key,PCWSTR Name,ULONG *Value) {
   RtlCopyMemory(Value,V.Info.Data,sizeof(ULONG));
   return TRUE;
 }
-/* Write what is in the Diag key to disk now, so a boot that stops before the
- * registry is next written out (a bugcheck with no dump, a hang) keeps it. */
-static void UsbDiagFlush(USB_CONTROLLER *D,ULONGLONG Now) {
+/* Write what is in the Diag key to disk, so a boot that stops before the
+ * registry is next written out (a hang, a bugcheck with no dump) keeps it.
+ * MSDN ZwFlushKey: the whole hive is written and the call returns when it is
+ * on disk, tens of seconds on a busy SD card. So it runs on a work item of
+ * its own, never in a PnP or power callback or in a worker that serves the
+ * controller or the port. The framework waits for it when the device goes. */
+static VOID UsbDiagWork(WDFWORKITEM Work) {
+  USB_CONTROLLER *D=UsbObject(Work)->Controller;
   HANDLE Key;
-  if(KeGetCurrentIrql()!=PASSIVE_LEVEL) return;
-  D->DiagFlushed=Now;
+  D->DiagFlushed=UsbNow(NULL);
   InterlockedExchange(&D->DiagPending,0);
   Key=UsbDiagOpen(KEY_READ);
   if(!Key) return;
@@ -5286,25 +5317,26 @@ static void UsbDiagFlush(USB_CONTROLLER *D,ULONGLONG Now) {
   ZwClose(Key);
   D->DiagFlushes++;
 }
-static void UsbDiagCommit(USB_CONTROLLER *D,LONG Kind) {
-  ULONGLONG Now=UsbNow(NULL),Since=Now-D->DiagFlushed;
-  InterlockedOr(&D->DiagPending,Kind);
-  if(Kind==USB_DIAG_STATS) return;
-  if(D->DiagFlushes<USB_DIAG_FORCED_FLUSHES || Since>=USB_DIAG_FLUSH_GAP_US ||
-      (Kind==USB_DIAG_EDGE && Since>=USB_DIAG_EDGE_GAP_US))
-    UsbDiagFlush(D,Now);
-}
-/* The workers flush what UsbDiagCommit deferred. */
+/* MSDN WdfWorkItemEnqueue: a work item that is queued already is not queued
+ * again, so a marker written during a flush goes out with the next one. */
 static void UsbDiagFlushDue(USB_CONTROLLER *D,ULONGLONG Now) {
   LONG Pending=D->DiagPending;
   ULONGLONG Since=Now-D->DiagFlushed;
-  if(((Pending&USB_DIAG_EDGE) && Since>=USB_DIAG_EDGE_GAP_US) ||
+  if(!D->DiagWorker) return;
+  if(((Pending&(USB_DIAG_EDGE|USB_DIAG_MARK)) && D->DiagFlushes<USB_DIAG_FORCED_FLUSHES) ||
+      ((Pending&USB_DIAG_EDGE) && Since>=USB_DIAG_EDGE_GAP_US) ||
       ((Pending&USB_DIAG_MARK) && Since>=USB_DIAG_FLUSH_GAP_US) ||
       ((Pending&USB_DIAG_STATS) && Since>=USB_DIAG_STATS_FLUSH_US))
-    UsbDiagFlush(D,Now);
+    WdfWorkItemEnqueue(D->DiagWorker);
 }
-/* Stage: where this start is, flushed before the step it names. A start
- * that stops leaves its last stage; the next start keeps it as PrevStage. */
+static void UsbDiagCommit(USB_CONTROLLER *D,LONG Kind) {
+  InterlockedOr(&D->DiagPending,Kind);
+  if(Kind!=USB_DIAG_STATS) UsbDiagFlushDue(D,UsbNow(NULL));
+}
+/* Stage: where this start is, written before the step it names and handed to
+ * the flush work item. A start that hangs leaves its last stage on disk; one
+ * that bugchecks at once can leave the stage before. The next start keeps it
+ * as PrevStage. */
 static void UsbStage(USB_CONTROLLER *D,USB_STAGE Stage,ULONG Detail) {
   ULONG Value=((ULONG)Stage<<24)|(Detail&0xffffffU);
   if(Value==D->StageValue) return;
@@ -5390,7 +5422,8 @@ static void UsbRecord(USB_CONTROLLER *D,PCWSTR CountName,ULONG *Count,PCWSTR Nam
   UsbDiagCommit(D,USB_DIAG_MARK);
 }
 /* Where: 1 cold resume start, 2 cold resume advance, 3 controller reset,
- * 4 route halt, 5 lost session, 6 session restart, 7 resume, 8 D0 exit
+ * 4 route halt, 5 lost session, 6 session restart, 7 resume, 8 D0 exit,
+ * 9 D0 entry without a host
  * (Platforms/Teclast/t70proPkg/Tools/decode-usb-diag.py names them). */
 static MUSB_STATUS UsbMarkVbusLost(USB_CONTROLLER *D,ULONG Where) {
   MUSB_STATUS Status=MusbHostMarkVbusLost(&D->Core);
@@ -5760,6 +5793,21 @@ static BOOLEAN UsbResetRetainedHost(USB_CONTROLLER *D) {
       MusbHostSetState(&D->Core,MUSB_HOST_STATE_OPERATIONAL)==MusbOk;
 }
 
+/* The controller no longer holds what was programmed for the devices: UCX
+ * enumerates them again, and the old endpoint queues stay stopped until
+ * then. EndpointLock is held. */
+static void UsbForgetDevicesLocked(USB_CONTROLLER *D) {
+  for(PLIST_ENTRY Link=D->Endpoints.Flink;Link!=&D->Endpoints;Link=Link->Flink) {
+    USB_ENDPOINT *E=CONTAINING_RECORD(Link,USB_ENDPOINT,Link);
+    E->Device->Address=0;
+    E->Device->Enabled=FALSE;
+    E->Stopped=TRUE;
+    E->Toggle=0;
+    E->PipeEpoch++;
+  }
+  D->LastPortChange=0;
+}
+
 static void UsbControllerReset(UCXCONTROLLER C) {
   USB_CONTROLLER *D=UsbObject(C)->Controller;
   UCX_CONTROLLER_RESET_COMPLETE_INFO Info;
@@ -5779,17 +5827,8 @@ static void UsbControllerReset(UCXCONTROLLER C) {
   WdfSpinLockRelease(D->EndpointLock);
 
   if(Started && UsbQuiesce(D,TRUE,NULL)==STATUS_SUCCESS && UsbResetRetainedHost(D)) {
-    // Old endpoint queues remain purged until UCX re-enumerates.
     WdfSpinLockAcquire(D->EndpointLock);
-    for(PLIST_ENTRY Link=D->Endpoints.Flink;Link!=&D->Endpoints;Link=Link->Flink) {
-      USB_ENDPOINT *E=CONTAINING_RECORD(Link,USB_ENDPOINT,Link);
-      E->Device->Address=0;
-      E->Device->Enabled=FALSE;
-      E->Stopped=TRUE;
-      E->Toggle=0;
-      E->PipeEpoch++;
-    }
-    D->LastPortChange=0;
+    UsbForgetDevicesLocked(D);
     WdfSpinLockRelease(D->EndpointLock);
     WdfIoQueueStart(D->Management);
     WdfIoQueueStart(D->RootInterrupt);
@@ -5997,8 +6036,9 @@ static void UsbAdvanceSessionRestart(USB_CONTROLLER *D) {
 }
 
 /* A VBUS dip on the shared 5 V when a device is plugged in behind the hub, or
- * a VBUS error, ends the A-device session. Without a sideband route monitor
- * nothing else brings it back, so restart it the stock way. */
+ * a VBUS error, ends the A-device session. While the route still supplies
+ * the port nothing else brings it back, so restart it the stock way
+ * (musb_core.c:800-880, musb_session_restart). */
 static BOOLEAN UsbStartSessionRestart(USB_CONTROLLER *D) {
   UCHAR Devctl;
   if(!D->Core.Initialized || D->Core.State!=MUSB_HOST_STATE_OPERATIONAL || D->ColdStartPending)
@@ -6023,6 +6063,21 @@ static BOOLEAN UsbStartSessionRestart(USB_CONTROLLER *D) {
   return TRUE;
 }
 
+/* The controller is no host any more, the board supplies the port and nothing
+ * runs on the controller: a cold host start may begin. A retained resume
+ * asks only a board route it already samples; without a host there is
+ * nothing else to ask (Discover). */
+static BOOLEAN UsbColdStartReady(USB_CONTROLLER *D,BOOLEAN Discover) {
+  MTK_MUSB_PLATFORM_IO Platform=UsbPlatformIo(D);
+  UCHAR Cc;
+  ULONG Sample;
+  return !(READ_REGISTER_UCHAR(D->Registers+USB_DEVCTL_REGISTER)&USB_DEVCTL_BDEVICE)&&
+      !(READ_REGISTER_UCHAR(D->Registers+USB_REG_POWER)&(USB_POWER_TRANSIENT_MASK|USB_POWER_SOFTCONN))&&
+      D->ResumeTuningValid&&(Discover||D->RouteProbe)&&
+      UsbReadPortSource(D,TRUE,&Cc,&Sample)==UsbSourceReady&&D->RouteProbe&&
+      MtkMusbPlatformCheckQuiescent(&Platform,0U)==MtkMusbPlatformSuccess;
+}
+
 static void UsbPollVbus(USB_CONTROLLER *D) {
   ULONGLONG Now;
   ULONG Clock;
@@ -6031,7 +6086,14 @@ static void UsbPollVbus(USB_CONTROLLER *D) {
   NTSTATUS Status;
   if(D->Stopping) return;
   if(D->SessionRestart) {
-    if(!D->UrsHost || UsbReadPortSource(D,FALSE,&Cc,NULL)==UsbSourceReady)
+    /* A monitored route must still supply the port. The parent's lease is at
+     * hand; the board route is an ACPI call, asked at the probe rate. */
+    if(Probe && !D->UrsHost) {
+      Now=UsbNow(NULL);
+      if(Now<D->NextVbusProbe) return;
+      D->NextVbusProbe=Now+USB_TYPEC_POLL_US;
+    }
+    if(!Probe || UsbReadPortSource(D,FALSE,&Cc,NULL)==UsbSourceReady)
       UsbAdvanceSessionRestart(D);
     return;
   }
@@ -6049,10 +6111,19 @@ static void UsbPollVbus(USB_CONTROLLER *D) {
   if(!D->WaitingForVbus) {
     if(D->Core.Initialized && Now>=D->NextVbusProbe) {
       UsbPollAttachedRoute(D,Now);
-      if(D->UrsHost && !D->Stopping && !D->WaitingForVbus && !UsbHostDevctlReady(D) &&
+      if(!D->Stopping && !D->WaitingForVbus && !UsbHostDevctlReady(D) &&
           UsbReadPortSource(D,FALSE,&Cc,NULL)==UsbSourceReady)
         (void)UsbStartSessionRestart(D);
     }
+    return;
+  }
+  if(D->HostAbsent) {
+    if(Now<D->NextVbusProbe) return;
+    D->NextVbusProbe=Now+USB_TYPEC_POLL_US;
+    if(!UsbColdStartReady(D,TRUE) || D->Stopping) return;
+    D->HostAbsent=FALSE;
+    Status=UsbBeginColdResume(D);
+    if(!NT_SUCCESS(Status)) UsbD0Failed(D,Status);
     return;
   }
   if(!D->Core.Initialized) {
@@ -6116,9 +6187,7 @@ static NTSTATUS UsbResumeResult(ULONG Step,NTSTATUS Status) {
 static NTSTATUS UsbResumeD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Previous) {
   ULONG Clock=Previous==D->ResumeState?D->ResumeClock:0;
   NTSTATUS Status;
-  UCHAR Cc,Devctl,ResumePower;
-  ULONG Sample;
-  MTK_MUSB_PLATFORM_IO Platform=UsbPlatformIo(D);
+  UCHAR Cc,Devctl;
   BOOLEAN SessionLost;
   USB_SOURCE_STATE Source;
   UsbStage(D,UsbStageResume,Previous);
@@ -6140,15 +6209,7 @@ static NTSTATUS UsbResumeD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Previous) {
     if(Status!=STATUS_RETRY) return UsbResumeResult(UsbResumeSessionResult,Status);
   }
   if(!SessionLost&&!UsbRetainedSignalsReady(D)) {
-    Devctl=READ_REGISTER_UCHAR(D->Registers+USB_DEVCTL_REGISTER);
-    ResumePower=READ_REGISTER_UCHAR(D->Registers+USB_REG_POWER);
-    if(!(Devctl&USB_DEVCTL_BDEVICE)&&
-        !(ResumePower&(USB_POWER_TRANSIENT_MASK|USB_POWER_SOFTCONN))&&
-        D->ResumeTuningValid&&D->RouteProbe&&
-        UsbReadPortSource(D,TRUE,&Cc,&Sample)==UsbSourceReady&&D->RouteProbe&&
-        MtkMusbPlatformCheckQuiescent(&Platform,0U)==MtkMusbPlatformSuccess) {
-      D->ColdResumeRequested=TRUE;
-    }
+    D->ColdResumeRequested=UsbColdStartReady(D,FALSE);
     return UsbResumeResult(D->ColdResumeRequested?UsbResumeColdRequested:UsbResumeRetainedSignals,
                            STATUS_DEVICE_NOT_READY);
   }
@@ -6195,19 +6256,59 @@ static NTSTATUS UsbHostAcquire(USB_CONTROLLER *D) {
   return STATUS_SUCCESS;
 }
 
+/* D0 entry after hibernation (MSDN System Power States, S4: no hardware
+ * context is retained), or after a D0 exit that could not stop the
+ * controller. Firmware has started the board again. A host it left running
+ * has its own addresses and is taken over like the first one (*Start).
+ * Without one, the board path starts it cold, now or when the port has a
+ * source. Only a clock that cannot be proven is an error. */
+static NTSTATUS UsbLostD0(USB_CONTROLLER *D,PBOOLEAN Start) {
+  NTSTATUS S;
+  D->HostAbsent=FALSE;D->ColdResumeRequested=FALSE;
+  // No controller register is read before the clock is proven.
+  if(D->ResumeClock && !UsbRestoreResumeClock(D,D->ResumeClock)) return STATUS_DEVICE_NOT_READY;
+  if(D->ColdStartPending||D->ColdStartOwned||D->ColdPhyBound) {
+    S=UsbStopColdResume(D);
+    if(!NT_SUCCESS(S)) return S;
+  }
+  UsbReleasePipes(D,FALSE);
+  D->SessionRestart=D->SessionOvercurrent=FALSE;
+  if(D->ResumeClock && D->ResumeTuningValid && D->Phy && UsbPhyTuningOwned(D) &&
+      D->Core.Initialized && D->Core.State==MUSB_HOST_STATE_HALTED &&
+      !(UsbHostDevctlReady(D) && UsbHostPhyReady(D))) {
+    if(UsbColdStartReady(D,TRUE)) return UsbBeginColdResume(D);
+    if(UsbMarkVbusLost(D,9)!=MusbOk) return STATUS_DEVICE_NOT_READY;
+    D->HostAbsent=TRUE;
+    UsbWaitForVbus(D,UsbVbusWaitHostAbsent);
+    return STATUS_SUCCESS;
+  }
+  // The live port, not the boot record, describes the connection.
+  WdfSpinLockAcquire(D->EndpointLock);
+  D->WaitingForVbus=TRUE;
+  WdfSpinLockRelease(D->EndpointLock);
+  D->Core.Initialized=0;D->Core.State=MUSB_HOST_STATE_HALTED;
+  *Start=TRUE;
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS UsbD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     T70_TRACE_POWER(Previous);
-  USB_CONTROLLER *D=UsbControllerContext(Device);NTSTATUS S;
-  BOOLEAN First=!D->SeenD0;
+  USB_CONTROLLER *D=UsbControllerContext(Device);NTSTATUS S=STATUS_SUCCESS;
+  BOOLEAN First=!D->SeenD0,Lost=!First && D->HardwareLost,Start=FALSE;
   ULONG Found;
-  UsbStage(D,UsbStageD0Entry,(First?0x100U:0U)|((ULONG)Previous&0xffU));
+  UsbStage(D,UsbStageD0Entry,(Lost?0x200U:0U)|(First?0x100U:0U)|((ULONG)Previous&0xffU));
   D->StageRunning=FALSE;
   if(!D->Prepared) return (NTSTATUS)T70_TRACE_RESULT(UsbD0Failed(D,STATUS_DEVICE_NOT_READY));
   if(D->UrsHost) {
     S=UsbHostAcquire(D);
     if(!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(UsbD0Failed(D,S));
   }
-  if(D->UrsHost || !D->SeenD0 || (D->WaitingForVbus && !D->Core.Initialized)) {
+  Start=D->UrsHost || First || (D->WaitingForVbus && !D->Core.Initialized);
+  if(Lost && !Start) {
+    S=UsbLostD0(D,&Start);
+    if(!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(UsbD0Failed(D,S));
+  }
+  if(Start) {
     S=UsbFirstD0(D);
     if(S==STATUS_RETRY) {
       UsbWaitForVbus(D,UsbVbusWaitFirstD0);
@@ -6215,7 +6316,7 @@ static NTSTATUS UsbD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     } else if(S==STATUS_SUCCESS) {
       UsbFinishVbusWait(D);
     }
-  } else {
+  } else if(!Lost) {
     S=UsbResumeD0(D,Previous);
     if(D->ColdResumeRequested) {
       D->ColdResumeRequested=FALSE;
@@ -6225,6 +6326,7 @@ static NTSTATUS UsbD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   if(!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(UsbD0Failed(D,S));
   WdfSpinLockAcquire(D->EndpointLock);
   D->LeavingD0=FALSE;D->LastPortChange=0;D->Stopping=0;D->Online=1;
+  if(Lost) UsbForgetDevicesLocked(D);
   if(D->HostRevoked) D->Stopping=1;
   WdfSpinLockRelease(D->EndpointLock);
   if(D->HostRevoked) return (NTSTATUS)T70_TRACE_RESULT(UsbD0Failed(D,STATUS_DEVICE_NOT_READY));
@@ -6233,7 +6335,7 @@ static NTSTATUS UsbD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
    * USB common events, cannot assert the line when the framework connects
    * it; the worker arms the port interrupt. A normal retained resume finds
    * the masks left at D0 exit. After a fault, verify them before delivery. */
-  if(First || D->UrsHost || D->ColdStartPending || D->InterruptMaskFault) {
+  if(First || Lost || D->UrsHost || D->ColdStartPending || D->InterruptMaskFault) {
     Found=((READ_REGISTER_ULONG((PULONG)(D->Registers+USB_REG_L1INTM))&0xffffU)<<8)|
         READ_REGISTER_UCHAR(D->Registers+USB_REG_INTRUSBE);
     if(!UsbMaskInterruptsBeforeConnect(D)) {
@@ -6246,6 +6348,16 @@ static NTSTATUS UsbD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   D->SeenD0=TRUE;
   UsbPowerQueues(D,TRUE);WdfIoQueueStart(D->Management);WdfIoQueueStart(D->RootInterrupt);
   WdfTimerStart(D->Timer,WDF_REL_TIMEOUT_IN_MS(1));
+  if(Lost) {
+    UCX_CONTROLLER_RESET_COMPLETE_INFO Info;
+    /* Addresses, toggles and configured endpoints are gone, and UCX took no
+     * part in it: UcxCoordinated FALSE (MSDN UCX_CONTROLLER_RESET_COMPLETE_INFO).
+     * The call returns when UCX has purged the old endpoints, so no lock. */
+    UCX_CONTROLLER_RESET_COMPLETE_INFO_INIT(&Info,UcxControllerStateLost,FALSE);
+    UcxControllerResetComplete(D->Ucx,&Info);
+    UsbTcRebind(D);
+    D->HardwareLost=FALSE;
+  }
   UsbTcPowerUp(D);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
@@ -6335,8 +6447,9 @@ static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
   BOOLEAN PowerLost=FALSE;
   BOOLEAN CanResume=Target==WdfPowerDeviceD1 || Target==WdfPowerDeviceD2 || Target==WdfPowerDeviceD3;
   S=UsbStopBeforePowerDown(D);if(S!=STATUS_SUCCESS)return S;
-  S=UsbQuiesce(D,TRUE,NULL);if(S!=STATUS_SUCCESS)return S;
+  S=UsbQuiesce(D,TRUE,NULL);
   UsbTcPowerDown(D);
+  if(S!=STATUS_SUCCESS) goto NotStopped;
   if(D->SessionRestart) {
     // Preserve the pending restart and a snapshot across a resumable D-state.
     if(D->Online && CanResume) {
@@ -6355,14 +6468,11 @@ static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
     return STATUS_SUCCESS;
   }
   if(D->ColdStartPending||D->ColdStartOwned) {
-    if(D->Core.Initialized&&D->Core.State==MUSB_HOST_STATE_OPERATIONAL&&
-        MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk) {
-      UsbCloseTcpc(D);
-      return STATUS_IO_DEVICE_ERROR;
-    }
-    S=UsbStopColdResume(D);
+    S=D->Core.Initialized&&D->Core.State==MUSB_HOST_STATE_OPERATIONAL&&
+        MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk?
+        STATUS_IO_DEVICE_ERROR:UsbStopColdResume(D);
+    if(!NT_SUCCESS(S)) goto NotStopped;
     UsbCloseTcpc(D);
-    if(!NT_SUCCESS(S)) return S;
     WdfSpinLockAcquire(D->EndpointLock);
     D->Online=0;
     D->WaitingForVbus=FALSE;
@@ -6378,10 +6488,9 @@ static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
     return STATUS_SUCCESS;
   }
   if(D->Core.Initialized && D->Core.State==MUSB_HOST_STATE_OPERATIONAL) {
-    MUSB_STATUS CoreStatus=MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED);
-    if(CoreStatus!=MusbOk) {
-      WdfSpinLockAcquire(D->EndpointLock);D->Online=0;D->ResumeClock=0;WdfSpinLockRelease(D->EndpointLock);
-      return STATUS_IO_DEVICE_ERROR;
+    if(MusbHostSetState(&D->Core,MUSB_HOST_STATE_HALTED)!=MusbOk) {
+      S=STATUS_IO_DEVICE_ERROR;
+      goto NotStopped;
     }
     if(D->Online && D->Phy && CanResume) {
       Clock=UsbCaptureRetainedHost(D,&Tuning,&Power);
@@ -6398,6 +6507,20 @@ static NTSTATUS UsbLeaveD0(USB_CONTROLLER *D,WDF_POWER_DEVICE_STATE Target) {
   D->ResumeClock=D->Online?Clock:0;D->ResumeState=Target;D->ResumeTuning=Tuning;
   D->ResumePowerMode=Power;D->WaitingForVbus=PowerLost;D->Online=0;
   D->ResumeTuningValid=(BOOLEAN)(Clock!=0U);
+  WdfSpinLockRelease(D->EndpointLock);
+  return STATUS_SUCCESS;
+NotStopped:
+  /* MSDN EvtDeviceD0Exit: a failure status reports a failed device, which is
+   * then removed. The power goes all the same: keep no resume context, so
+   * the next D0 entry starts the controller as it finds it. The clock stays
+   * known while a cold start still has to be stopped (UsbStopColdResume). */
+  UsbCloseTcpc(D);
+  UsbDiag(L"D0ExitFailed",(ULONG)S);
+  WdfSpinLockAcquire(D->EndpointLock);
+  D->Online=0;D->WaitingForVbus=D->SessionRestart=FALSE;D->HardwareLost=TRUE;
+  if(!D->ColdStartPending&&!D->ColdStartOwned&&!D->ColdPhyBound&&!D->ColdHost.Signature) {
+    D->ResumeClock=0;D->ResumeTuningValid=FALSE;
+  }
   WdfSpinLockRelease(D->EndpointLock);
   return STATUS_SUCCESS;
 }
@@ -6434,17 +6557,30 @@ static NTSTATUS UsbHostLeaveD0(USB_CONTROLLER *D) {
   D->SessionRestart=FALSE;
   D->SessionOvercurrent=FALSE;
   RtlZeroMemory(&D->HostLease,sizeof(D->HostLease));
+  /* The parent learns that the controller was not left quiescent. MSDN
+   * EvtDeviceD0Exit: a failure status would report a failed device. */
   D->HostPeer.Release(D->HostPeer.Header.Context,Token,Clean);
-  return Clean?STATUS_SUCCESS:STATUS_IO_DEVICE_ERROR;
+  if(!Clean) {
+    UsbDiag(L"D0ExitFailed",(ULONG)STATUS_IO_DEVICE_ERROR);
+    D->HardwareLost=TRUE;
+  }
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS UsbD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
     T70_TRACE_POWER(Target);
   USB_CONTROLLER *D=UsbControllerContext(Device);NTSTATUS S;
+  BOOLEAN Lost=D->HardwareLost,NotStopped;
   UsbStage(D,UsbStageD0Exit,Target);
+  D->HardwareLost=FALSE;
   S=D->UrsHost?UsbHostLeaveD0(D):UsbLeaveD0(D,Target);
-  if(!NT_SUCCESS(S)) UsbDiag(L"D0ExitFailed",(ULONG)S);
-  UsbStage(D,UsbStageD0Off,(NT_SUCCESS(S)?0U:0x8000U)|(D->WaitingForVbus?0x100U:0U)|((ULONG)Target&0xffU));
+  NotStopped=!NT_SUCCESS(S) || D->HardwareLost;
+  /* MSDN System Power States, S4: no hardware context is retained. Firmware
+   * starts the board again before Windows resumes. */
+  if(Lost || D->HostAbsent || WdfDeviceGetSystemPowerAction(Device)==PowerActionHibernate)
+    D->HardwareLost=TRUE;
+  UsbStage(D,UsbStageD0Off,(NotStopped?0x8000U:0U)|(D->HardwareLost?0x4000U:0U)|
+      (D->WaitingForVbus?0x100U:0U)|((ULONG)Target&0xffU));
   return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 enum {
@@ -6475,6 +6611,7 @@ static NTSTATUS UsbRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
   D->ResumeClock=0;D->Prepared=FALSE;D->WaitingForVbus=FALSE;
   D->ResumeTuningValid=FALSE;
   D->SeenD0=FALSE;D->TypecProbe=FALSE;D->RouteProbe=FALSE;D->TypecCc=0;
+  D->HardwareLost=D->HostAbsent=FALSE;
   RtlZeroMemory(&D->Core,sizeof(D->Core));
   S=UsbLifecycleResult(D,FALSE,UsbReleaseDone,0,STATUS_SUCCESS);
   UsbStage(D,UsbStageReleased,0);
@@ -6538,6 +6675,9 @@ static NTSTATUS UsbAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   A.EvtCleanupCallback=UsbCleanup;
   S=WdfDeviceCreate(&Init,&A,&Device);if(!NT_SUCCESS(S)) return S;
   D=UsbControllerContext(Device);D->Device=Device;D->Stopping=1;D->UrsHost=UrsHost;
+  WDF_WORKITEM_CONFIG_INIT(&W,UsbDiagWork);W.AutomaticSerialization=FALSE;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
+  S=WdfWorkItemCreate(&W,&A,&D->DiagWorker);if(!NT_SUCCESS(S)) return S;UsbObject(D->DiagWorker)->Controller=D;
   UsbDiagBegin(D);
   InitializeListHead(&D->Endpoints);InitializeListHead(&D->QueueStartingEndpoints);
   InitializeListHead(&D->Completions);KeInitializeSpinLock(&D->CompletionLock);
@@ -6706,8 +6846,13 @@ static NTSTATUS UsbConnectorPrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLI
 
 static NTSTATUS UsbConnectorD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     T70_TRACE_POWER(Previous);
+  USB_CONTROLLER *D=UsbControllerContext(Device);
   UNREFERENCED_PARAMETER(Previous);
-  UsbTcPowerUp(UsbControllerContext(Device));
+  if(D->HardwareLost) {
+    UsbTcRebind(D);
+    D->HardwareLost=FALSE;
+  }
+  UsbTcPowerUp(D);
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
@@ -6717,6 +6862,8 @@ static NTSTATUS UsbConnectorD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Targe
   UNREFERENCED_PARAMETER(Target);
   UsbTcPowerDown(D);
   UsbConnectorPublish(D);
+  // MSDN System Power States, S4: firmware starts the TCPC again.
+  if(WdfDeviceGetSystemPowerAction(Device)==PowerActionHibernate) D->HardwareLost=TRUE;
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
@@ -6730,7 +6877,7 @@ static NTSTATUS UsbConnectorRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
     WdfObjectDelete(D->Connector);
     D->Connector=NULL;
   }
-  D->TcEnabled=FALSE;
+  D->TcEnabled=FALSE;D->HardwareLost=FALSE;
   RtlZeroMemory(&D->ConnectorPublished,sizeof(D->ConnectorPublished));
   return STATUS_SUCCESS;
 }
@@ -6766,6 +6913,11 @@ NTSTATUS UsbConnectorAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   Status=WdfWorkItemCreate(&W,&A,&D->TcWorker);
   if(!NT_SUCCESS(Status)) return Status;
   UsbObject(D->TcWorker)->Controller=D;
+  WDF_WORKITEM_CONFIG_INIT(&W,UsbDiagWork);W.AutomaticSerialization=FALSE;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
+  Status=WdfWorkItemCreate(&W,&A,&D->DiagWorker);
+  if(!NT_SUCCESS(Status)) return Status;
+  UsbObject(D->DiagWorker)->Controller=D;
   WDF_TIMER_CONFIG_INIT(&T,UsbTcTimer);T.AutomaticSerialization=FALSE;T.UseHighResolutionTimer=WdfTrue;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,USB_OBJECT);A.ParentObject=Device;
   A.ExecutionLevel=WdfExecutionLevelDispatch;
