@@ -136,6 +136,11 @@ MtkCcciCcifReadAndAcknowledge (
   return MtkCcciCcifSuccess;
 }
 
+static uint32_t LineMask(MTK_CCCI_CCIF_INTERRUPT_KIND Kind)
+{
+  return Kind==MtkCcciCcifDataInterrupt ? RegIrq0Mask : RegIrq1Mask;
+}
+
 MTK_CCCI_CCIF_STATUS
 MtkCcciCcifServiceLine (
   const MTK_CCCI_CCIF_IO *Io,
@@ -194,8 +199,10 @@ MtkCcciCcifServiceLine (
     }
   } else if (State!=NULL && State->Faulted==0U &&
       ++State->EmptyRun>=MTK_CCCI_CCIF_EMPTY_IRQ_LIMIT) {
-    if (Io->Write32(Io->Context,
-        Kind==MtkCcciCcifDataInterrupt ? RegIrq0Mask : RegIrq1Mask,0U)!=0) {
+    /* A mask with every channel routed reads like a dead bus: all ones. */
+    State->SavedMask=UINT32_MAX;
+    (void)Io->Read32(Io->Context,LineMask(Kind),&State->SavedMask);
+    if (Io->Write32(Io->Context,LineMask(Kind),0U)!=0) {
       return MtkCcciCcifIoError;
     }
     State->Faulted=1U;
@@ -206,26 +213,25 @@ MtkCcciCcifServiceLine (
 }
 
 MTK_CCCI_CCIF_STATUS
-MtkCcciCcifQuiesce (
-  const MTK_CCCI_CCIF_IO *Io
+MtkCcciCcifRestoreLines (
+  const MTK_CCCI_CCIF_IO *Io,
+  MTK_CCCI_CCIF_LINE_STATE State[2]
   )
 {
-  uint32_t Channels=0U, Flush;
-  int Failed;
+  unsigned Kind;
 
-  if (Io==NULL || Io->Read32==NULL || Io->Write32==NULL) {
+  if (Io==NULL || Io->Write32==NULL || State==NULL) {
     return MtkCcciCcifInvalid;
   }
-  Failed=Io->Write32(Io->Context,RegIrq0Mask,0U)!=0;
-  Failed|=Io->Write32(Io->Context,RegIrq1Mask,0U)!=0;
-  if (Io->Read32(Io->Context,RegRchNum,&Channels)!=0) {
-    return MtkCcciCcifIoError;
+  for (Kind=0U;Kind<2U;Kind++) {
+    if (State[Kind].Faulted!=0U &&
+        Io->Write32(Io->Context,LineMask((MTK_CCCI_CCIF_INTERRUPT_KIND)Kind),
+            State[Kind].SavedMask)!=0) {
+      return MtkCcciCcifIoError;
+    }
+    memset(&State[Kind],0,sizeof(State[Kind]));
   }
-  if (Channels!=0U) {
-    Failed|=Io->Write32(Io->Context,RegAck,Channels)!=0;
-    Failed|=Io->Read32(Io->Context,RegRchNum,&Flush)!=0;
-  }
-  return Failed ? MtkCcciCcifIoError : MtkCcciCcifSuccess;
+  return MtkCcciCcifSuccess;
 }
 
 int

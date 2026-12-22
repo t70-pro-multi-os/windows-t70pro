@@ -69,7 +69,8 @@ static int MockRead(void *Context,uint32_t Offset,uint32_t *Value)
   if (M->FailRead || Offset>=sizeof(M->Registers) || (Offset&3U)!=0U) return -1;
   M->Reads++;
   *Value=M->Registers[Offset/4U];
-  return 0;
+  /* The driver's accessor reports all ones as a failure as well. */
+  return *Value==UINT32_MAX ? -1 : 0;
 }
 
 static int MockWrite(void *Context,uint32_t Offset,uint32_t Value)
@@ -90,7 +91,7 @@ static void TestServiceLines(void)
 {
   CCIF_MOCK M;
   MTK_CCCI_CCIF_IO Io={&M,MockRead,MockWrite};
-  MTK_CCCI_CCIF_LINE_STATE Data={0U,0U}, Exception={0U,0U};
+  MTK_CCCI_CCIF_LINE_STATE Data={0}, Exception={0};
   MTK_CCCI_CCIF_LINE_RESULT R;
 
   memset(&M,0,sizeof(M));
@@ -183,29 +184,42 @@ static void TestServiceLines(void)
         MtkCcciCcifInvalid);
 }
 
-static void TestQuiesce(void)
+/* A stop and a new start: the INFRA reset clears busy, channel and interrupt
+ * state and leaves the masks, so a line that was masked has to come back. */
+static void TestRestart(void)
 {
+  static const uint32_t Masks[2]={0x0000ffffU,0xffffffffU};
   CCIF_MOCK M;
   MTK_CCCI_CCIF_IO Io={&M,MockRead,MockWrite};
+  MTK_CCCI_CCIF_LINE_STATE Lines[2]={0};
+  MTK_CCCI_CCIF_LINE_RESULT R;
 
   memset(&M,0,sizeof(M));
   M.ClearOnAck=1;
-  M.Registers[0x20U/4U]=0xffffffffU;
-  M.Registers[0x24U/4U]=0xffffffffU;
-  M.Registers[0x10U/4U]=(1U<<16)|(1U<<17)|(1U<<31);
-  CHECK(MtkCcciCcifQuiesce(&Io)==MtkCcciCcifSuccess);
-  /* Both routes cleared first, then every pending bit acked, bit 31 too. */
-  CHECK(M.Writes==3U && M.WriteOffset[0]==0x20U && M.WriteValue[0]==0U &&
-        M.WriteOffset[1]==0x24U && M.WriteValue[1]==0U &&
-        M.WriteOffset[2]==0x14U && M.WriteValue[2]==((1U<<16)|(1U<<17)|(1U<<31)));
-  CHECK(M.Registers[0x10U/4U]==0U && M.Registers[0x20U/4U]==0U &&
-        M.Registers[0x24U/4U]==0U);
-  /* Nothing pending: masks only, no ack. */
+  M.Registers[0x20U/4U]=Masks[0];
+  M.Registers[0x24U/4U]=Masks[1];
+  for (unsigned Kind=0U;Kind<2U;Kind++) {
+    MTK_CCCI_CCIF_INTERRUPT_KIND Line=(MTK_CCCI_CCIF_INTERRUPT_KIND)Kind;
+    for (unsigned I=0U;I<MTK_CCCI_CCIF_EMPTY_IRQ_LIMIT;I++)
+      CHECK(MtkCcciCcifServiceLine(&Io,Line,&Lines[Kind],&R)==
+            MtkCcciCcifSuccess);
+    CHECK(R.Masked==1U && Lines[Kind].Faulted==1U &&
+          M.Registers[0x20U/4U+Kind]==0U);
+    M.Registers[0x04U/4U]=M.Registers[0x10U/4U]=0U; /* the reset */
+    M.Writes=0U;
+    CHECK(MtkCcciCcifRestoreLines(&Io,Lines)==MtkCcciCcifSuccess);
+    CHECK(M.Writes==1U && M.Registers[0x20U/4U+Kind]==Masks[Kind]);
+    CHECK(Lines[Kind].Faulted==0U && Lines[Kind].EmptyRun==0U);
+    M.Registers[0x10U/4U]=Kind ? 1U<<16 : 1U;
+    CHECK(MtkCcciCcifServiceLine(&Io,Line,&Lines[Kind],&R)==
+          MtkCcciCcifSuccess && R.Claimed==1U);
+  }
+  /* No line was masked: the masks stay as they are. */
+  Lines[0].EmptyRun=5U;
   M.Writes=0U;
-  CHECK(MtkCcciCcifQuiesce(&Io)==MtkCcciCcifSuccess && M.Writes==2U);
-  M.FailRead=1;
-  CHECK(MtkCcciCcifQuiesce(&Io)==MtkCcciCcifIoError);
-  CHECK(MtkCcciCcifQuiesce(NULL)==MtkCcciCcifInvalid);
+  CHECK(MtkCcciCcifRestoreLines(&Io,Lines)==MtkCcciCcifSuccess &&
+        M.Writes==0U && Lines[0].EmptyRun==0U);
+  CHECK(MtkCcciCcifRestoreLines(NULL,Lines)==MtkCcciCcifInvalid);
 }
 
 static void TestClocks(void)
@@ -221,7 +235,7 @@ int main(void)
   TestSendPlans();
   TestReceiveAcknowledgeMasks();
   TestServiceLines();
-  TestQuiesce();
+  TestRestart();
   TestClocks();
   if (Failure) {
     fprintf(stderr,"CcciCcifCoreTest failed at line %u after %u checks\n",
