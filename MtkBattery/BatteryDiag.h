@@ -16,9 +16,9 @@ typedef enum {
   MtkBatteryDiagPrepare = 1,
   MtkBatteryDiagD0Entry,
   MtkBatteryDiagFirstFailure,
-  MtkBatteryDiagProbe,
+  MtkBatteryDiagProbe,              /* no longer written */
   MtkBatteryDiagValid,
-  MtkBatteryDiagTagDropped,
+  MtkBatteryDiagTagDropped,         /* no longer written */
   MtkBatteryDiagCharger,
   MtkBatteryDiagHeartbeat,
   MtkBatteryDiagD0Exit,
@@ -34,6 +34,7 @@ typedef enum {
 #define MTK_BATTERY_DIAG_BOOST_ON         0x020U
 #define MTK_BATTERY_DIAG_IN_D0            0x040U
 #define MTK_BATTERY_DIAG_INPUT_VALID      0x080U
+#define MTK_BATTERY_DIAG_BOARD_VALID      0x100U /* board thermistor read */
 
 typedef struct {
   uint32_t Magic;
@@ -46,12 +47,12 @@ typedef struct {
   uint32_t SamplesOk;
   uint32_t SamplesFailed;
   uint32_t ConsecutiveFailures;
-  uint32_t TagDrops;
+  uint32_t TagDrops;                /* reserved, 0 */
   uint32_t DegradedSamples;
   uint32_t SnapshotResult;          /* MALI_RESULT of the last snapshot */
   uint32_t FirstFailureMs;
   uint32_t FirstFailureResult;
-  /* Staged probe: each public PRM battery call on its own. */
+  /* A staged probe of each public PRM battery call: reserved, 0. */
   uint32_t ProbeMs;
   uint32_t ProbeVoltageResult;
   int32_t ProbeVoltageMv;

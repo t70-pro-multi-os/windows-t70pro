@@ -18,6 +18,8 @@ typedef struct {
   volatile LONG WorkQueued;
   volatile LONG Active;
   volatile LONG Fast;            /* poll every timer tick */
+  LONG BoardMilliC;              /* set by the battery work item before each cycle */
+  BOOLEAN BoardValid;
   BOOLEAN Resources;
   BOOLEAN OtgReady;
   BOOLEAN Cleaning;              /* evidence without the TCPC half */

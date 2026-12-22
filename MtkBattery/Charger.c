@@ -23,7 +23,6 @@
 #define CHG_FAST_TICKS 15L
 #define CHG_PIN_SAMPLE_MASK 0xFF000000UL
 #define CHG_PIN_SAMPLE 0x01000000UL
-#define CHG_REG0C_BOOST_FAULT 0x40U
 
 static ULONGLONG ChgNowMs(void) { return KeQueryInterruptTime() / 10000ULL; }
 
@@ -468,16 +467,14 @@ ChgResultLocked (
   MTK_CHARGER_VBUS_RESULT *R,
   NTSTATUS Status,
   BOOLEAN Fresh,
-  PBOOLEAN BoostEvidenceValid
+  PBOOLEAN Reg03Valid
   )
 {
   ULONG Pins;
   BOOLEAN Failed = FALSE;
-  BOOLEAN Reg03Valid = FALSE;
-  BOOLEAN Reg0CValid = FALSE;
 
-  if (BoostEvidenceValid != NULL) {
-    *BoostEvidenceValid = FALSE;
+  if (Reg03Valid != NULL) {
+    *Reg03Valid = FALSE;
   }
   RtlZeroMemory(R, sizeof(*R));
   R->Size = sizeof(*R);
@@ -505,9 +502,10 @@ ChgResultLocked (
     if (ChgRead(C, 0x00, &R->ScReg00)) {
       Failed = TRUE;
     }
-    Reg03Valid = (BOOLEAN)(ChgRead(C, 0x03, &R->ScReg03) == 0);
-    if (!Reg03Valid) {
+    if (ChgRead(C, 0x03, &R->ScReg03)) {
       Failed = TRUE;
+    } else if (Reg03Valid != NULL) {
+      *Reg03Valid = TRUE;
     }
     if (ChgRead(C, 0x0A, &R->ScReg0A)) {
       Failed = TRUE;
@@ -515,8 +513,7 @@ ChgResultLocked (
     if (ChgRead(C, 0x0B, &R->ScReg0B)) {
       Failed = TRUE;
     }
-    Reg0CValid = (BOOLEAN)(ChgRead(C, 0x0C, &R->ScReg0C) == 0);
-    if (!Reg0CValid) {
+    if (ChgRead(C, 0x0C, &R->ScReg0C)) {
       Failed = TRUE;
     }
     if (!ChgReadPins(C, &Pins)) {
@@ -524,12 +521,6 @@ ChgResultLocked (
       R->Gpio86 = (uint8_t)(Pins >> 8);
     } else {
       Failed = TRUE;
-    }
-    if (BoostEvidenceValid != NULL) {
-      /* A valid latched boost fault must be handled even if the read of
-       * REG03 failed. Never infer a reset from a failed read of REG03. */
-      *BoostEvidenceValid = (BOOLEAN)(Reg03Valid ||
-          (Reg0CValid && (R->ScReg0C & CHG_REG0C_BOOST_FAULT)));
     }
     if (Failed) {
       R->Status = STATUS_IO_DEVICE_ERROR;
@@ -605,21 +596,18 @@ ChgStopBoostLocked (MTK_BATTERY_CHARGER *C, UCHAR Reason, BOOLEAN NotifyClient)
   return Result;
 }
 
-/* A boost the charger dropped by itself: REG0C BOOST_FAULT or OTG_CONFIG lost. */
+/* The charger ended the boost itself: it clears OTG_CONFIG on a VBUS over
+ * voltage and on its thermal shutdown (SC89890H 10.11.2.3, 10.11.3.2). In an
+ * overload it hiccups and goes on by itself (10.11.2.2). */
 static BOOLEAN
-ChgCheckBoostLocked (MTK_BATTERY_CHARGER *C, UCHAR Reg03, UCHAR Reg0C)
+ChgCheckBoostLocked (MTK_BATTERY_CHARGER *C, UCHAR Reg03)
 {
-  if (!C->OtgReady || !MtkSc8989xOtgIsOutputEnabled(&C->Otg)) {
+  if (!C->OtgReady || !MtkSc8989xOtgIsOutputEnabled(&C->Otg) ||
+      (Reg03 & MTK_SC8989X_OTG_REG03_BOOST_MASK) != 0) {
     return FALSE;
   }
-  if ((Reg0C & CHG_REG0C_BOOST_FAULT) != 0) {
-    (void)ChgStopBoostLocked(C, MtkChargerVbusReasonBoostFault, TRUE);
-    return TRUE;
-  } else if ((Reg03 & MTK_SC8989X_OTG_REG03_BOOST_MASK) == 0) {
-    (void)ChgStopBoostLocked(C, MtkChargerVbusReasonChargerReset, TRUE);
-    return TRUE;
-  }
-  return FALSE;
+  (void)ChgStopBoostLocked(C, MtkChargerVbusReasonChargerReset, TRUE);
+  return TRUE;
 }
 
 /* MTK_CHARGER_INTERFACE */
@@ -896,7 +884,11 @@ ChgSetVbusSource (PVOID Context, ULONGLONG Token, BOOLEAN Enable, ULONG BudgetMs
     return STATUS_INVALID_PARAMETER;
   }
   if (!C->Resources || !C->OtgReady || InterlockedCompareExchange(&C->Active, 0, 0) == 0) {
-    Status = C->Resources ? STATUS_DEVICE_NOT_READY : STATUS_NOT_SUPPORTED;
+    /* BatteryChargerStop has turned the client's boost off and verified it. */
+    if (Enable || !C->Resources || C->Otg.State != MtkSc8989xOtgStateIdle ||
+        C->VbusReason != MtkChargerVbusReasonOwnerStop) {
+      Status = C->Resources ? STATUS_DEVICE_NOT_READY : STATUS_NOT_SUPPORTED;
+    }
   } else if (Enable && !C->InputValid) {
     Status = STATUS_DEVICE_NOT_READY;
   } else if (Enable && ChgExternalInput(C)) {
@@ -959,7 +951,7 @@ ChgSetVbusSource (PVOID Context, ULONGLONG Token, BOOLEAN Enable, ULONG BudgetMs
   }
   C->VbusStatus = Status;
   if (Result != NULL && Result->Size >= sizeof(*Result)) {
-    BOOLEAN BoostEvidenceValid = FALSE;
+    BOOLEAN Reg03Valid = FALSE;
     BOOLEAN FreshOwner = (BOOLEAN)(C->Resources && C->OtgReady &&
         InterlockedCompareExchange(&C->Active, 0, 0) != 0);
     NTSTATUS SnapshotStatus;
@@ -967,9 +959,8 @@ ChgSetVbusSource (PVOID Context, ULONGLONG Token, BOOLEAN Enable, ULONG BudgetMs
     if (!FreshOwner) {
       (void)ChgResultLocked(C, Result, Status, FALSE, NULL);
     } else {
-      SnapshotStatus = ChgResultLocked(C, Result, Status, TRUE, &BoostEvidenceValid);
-      if (BoostEvidenceValid &&
-          ChgCheckBoostLocked(C, Result->ScReg03, Result->ScReg0C)) {
+      SnapshotStatus = ChgResultLocked(C, Result, Status, TRUE, &Reg03Valid);
+      if (Reg03Valid && ChgCheckBoostLocked(C, Result->ScReg03)) {
         NTSTATUS ResultStatus = Status;
         if (C->VbusState == MtkChargerVbusFaulted || NT_SUCCESS(Status)) {
           ResultStatus = C->VbusStatus;
@@ -994,7 +985,7 @@ static NTSTATUS NTAPI
 ChgQueryVbusSource (PVOID Context, ULONGLONG Token, MTK_CHARGER_VBUS_RESULT *Result)
 {
   MTK_BATTERY_CHARGER *C = Context;
-  BOOLEAN BoostEvidenceValid = FALSE;
+  BOOLEAN Reg03Valid = FALSE;
   BOOLEAN BoostChecked = FALSE;
   NTSTATUS SnapshotStatus;
   NTSTATUS Status;
@@ -1031,9 +1022,9 @@ ChgQueryVbusSource (PVOID Context, ULONGLONG Token, MTK_CHARGER_VBUS_RESULT *Res
   }
 
   Status = (C->VbusState == MtkChargerVbusFaulted) ? C->VbusStatus : STATUS_SUCCESS;
-  SnapshotStatus = ChgResultLocked(C, Result, Status, TRUE, &BoostEvidenceValid);
-  if (BoostEvidenceValid) {
-    BoostChecked = ChgCheckBoostLocked(C, Result->ScReg03, Result->ScReg0C);
+  SnapshotStatus = ChgResultLocked(C, Result, Status, TRUE, &Reg03Valid);
+  if (Reg03Valid) {
+    BoostChecked = ChgCheckBoostLocked(C, Result->ScReg03);
   }
   if (BoostChecked) {
     Status = C->VbusStatus;
@@ -1278,6 +1269,9 @@ BatteryChargerStart (MTK_BATTERY_CHARGER *C)
       }
     }
   }
+  /* Stock programs a source at every probe: another system or a charger reset
+   * may have changed the registers since. A start counts as an insertion. */
+  C->Core.VbusPresent = 0;
   /* Only the freshly verified high inhibit survives. A second D0 cycle
    * before the first poll must check it again instead of undoing it. */
   C->Core.PinLevel = RetainedStop ? 1U : 0xFFU;
@@ -1377,6 +1371,8 @@ BatteryChargerPoll (
     In.BatteryVoltageValid = 1;
     In.UiPercent = Battery->UiPercent;
   }
+  In.BoardMilliC = C->BoardMilliC;
+  In.BoardValid = C->BoardValid;
   /* Serialize the client's lifetime with taking and applying its offer. */
   WdfWaitLockAcquire(C->Lock, NULL);
   ChgApplyPendingLocked(C);
@@ -1412,9 +1408,7 @@ BatteryChargerPoll (
     ChgForgetPortLocked(C);
   }
   if (C->Core.Valid && C->LastResult != MtkChargerCoreUnsupported) {
-    /* This poll may have adopted the source. Check its fault latch from
-     * the same sample, since reading REG0C can clear that evidence. */
-    ChgCheckBoostLocked(C, C->Core.Regs[0x03], C->Core.Regs[0x0C]);
+    ChgCheckBoostLocked(C, C->Core.Regs[0x03]);
   }
   switch (!C->Core.Valid || C->LastResult == MtkChargerCoreIoError ||
           C->LastResult == MtkChargerCoreUnsupported || C->LastResult == MtkChargerCoreBoostUnowned ?
@@ -1455,6 +1449,7 @@ BatteryChargerDiag (MTK_BATTERY_CHARGER *C, MTK_BATTERY_DIAG *R)
   if (C->ClientBound) R->Flags |= MTK_BATTERY_DIAG_CLIENT_BOUND;
   if (C->OtgReady && MtkSc8989xOtgIsOutputEnabled(&C->Otg)) R->Flags |= MTK_BATTERY_DIAG_BOOST_ON;
   if (C->InputValid) R->Flags |= MTK_BATTERY_DIAG_INPUT_VALID;
+  if (C->BoardValid) R->Flags |= MTK_BATTERY_DIAG_BOARD_VALID;
   R->ChargerState = C->Core.State;
   R->ChargerResult = C->LastResult;
   R->Limits = C->Core.Target.Limits;
