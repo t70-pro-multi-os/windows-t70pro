@@ -11,6 +11,7 @@
 //            worker drains the shared rings and reports converted samples;
 //   power:   S0 idle retains requested wake sensors with the stock
 //            notification mask. D0 entry also restores ordinary streams.
+//            In D0 the time sync repeats every 10 s, as stock.
 // Mailbox words are only touched with aligned 32-bit accesses.
 //
 #define WIN32_NO_STATUS
@@ -31,12 +32,14 @@
 #define SNS_CFG_BYTES 0x1000U
 #define SNS_DATA_BYTES 0x100000U
 #define SNS_AUX_BYTES 0x13200U
-#define SNS_ACK_MS 100U
-#define SNS_ACK_ATTEMPTS 4U
-#define SNS_BUSY_MS 10U
-#define SNS_READY_MS 5000U
-#define SNS_LIST_MS 1000U
-#define SNS_LIST_ATTEMPTS 3U
+/* Stock sensor/2.0/sensorhub limits. */
+#define SNS_ACK_MS 100U       /* ipi_comm.c:92 */
+#define SNS_ACK_ATTEMPTS 11U  /* sensor_comm.c:95-108: ten retries */
+#define SNS_BUSY_MS 10U       /* ipi_comm.c:56-59: ten 1 ms sleeps */
+#define SNS_READY_MS 5000U    /* ready.c:85 */
+#define SNS_LIST_MS 100U      /* sensor_list.c:73 */
+#define SNS_LIST_ATTEMPTS 4U  /* sensor_list.c:123-128: three retries */
+#define SNS_SYNC_MS 10000U    /* timesync.c:217 */
 #define SNS_QUEUE 24U
 #define SNS_MAX_DATA 7U
 #define SNS_MAX_PROPERTIES 7U
@@ -78,9 +81,7 @@ typedef struct {
     BOOLEAN ZtsPressure;
     BOOLEAN Started;
     BOOLEAN Enabled;
-    BOOLEAN TimingPending;
     BOOLEAN WakeRequested;
-    BOOLEAN DisablePending;
     BOOLEAN IdleReference;
     SENSOROBJECT Object;
     MTK_REPORT_STATE Report;
@@ -117,41 +118,37 @@ typedef struct {
 struct _SNS_DEVICE {
     WDFDEVICE Device;
     WDFWAITLOCK Lock;
-    WDFTIMER RetryTimer;
+    WDFTIMER SyncTimer;
     WDFWORKITEM ServiceWork;
+    WDFWORKITEM StoreWork;
+    volatile LONG StoreState; /* 0 idle, 1 writing, 2 write requested */
     BOOLEAN InD0;
     BOOLEAN ServiceReady;
     BOOLEAN ServiceQueued;
     BOOLEAN IdleConfigured;
     BOOLEAN WakeInterrupt;
     BOOLEAN WakeArmed;
-    unsigned RetryStep;
     WDFINTERRUPT Interrupt;
-    WDFKEY Key;
     PVOID Base[SnsRegionCount];
     SIZE_T Bytes[SnsRegionCount];
     PHYSICAL_ADDRESS Phys[SnsRegionCount];
     MTK_HUB_LINK Link;
     MTK_HUB_RING Rings[MtkHubPayloadCount];
     MTK_HUB_LIST List;
-    MTK_HUB_LIST CandidateList;
     uint8_t ListBytes[0x1000];
     BOOLEAN HubUp;          /* bring-up completed */
-    BOOLEAN StartupPending; /* resources ready, firmware handshake incomplete */
-    BOOLEAN StartupReference; /* D0 reference held across the retry window */
+    BOOLEAN StartupPending; /* mapped, waiting for READY to bring the hub up */
     BOOLEAN Running;        /* READY handling restarts the hub */
     BOOLEAN ReadySeen;
     BOOLEAN ListSeen;
-    BOOLEAN RefreshPending;
-    BOOLEAN Discovering;    /* incomplete boot/restart catalog, bounded by RetryStep */
-    BOOLEAN Masked;         /* masked, or the unmask is not acknowledged yet */
+    BOOLEAN Masked;
     BOOLEAN RestartPending; /* the SCP restarted and is not set up again yet */
     uint32_t ListWrite;
     SNS_NOTIFICATION Events[2]; /* ordinary and super rings, independent cursors */
     int LastAckStatus;
     uint8_t Cal[MTK_HUB_TYPE_LIMIT][SNS_CAL_MAX];
     BOOLEAN CalValid[MTK_HUB_TYPE_LIMIT];
-    BOOLEAN CalDirty;
+    BOOLEAN CalDirty[MTK_HUB_TYPE_LIMIT];
     SNS_SENSOR Sensors[MtkWinSensorCount];
     MTK_SENSORS_DIAG Diag;
     /* Only the scheduled service worker dispatches these reports. */
@@ -164,8 +161,9 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SNS_SENSOR_CONTEXT, SnsSensorContext)
 EVT_WDF_DRIVER_DEVICE_ADD SnsDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE SnsPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE SnsReleaseHardware;
-EVT_WDF_TIMER SnsRetry;
+EVT_WDF_TIMER SnsSyncTimer;
 EVT_WDF_WORKITEM SnsServiceWork;
+EVT_WDF_WORKITEM SnsStoreWork;
 EVT_WDF_DEVICE_D0_ENTRY SnsD0Entry;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED SnsD0Ready;
 EVT_WDF_DEVICE_D0_EXIT SnsD0Exit;
@@ -389,14 +387,12 @@ static uint32_t SnsBit(MTK_WIN_SENSOR Kind) { return 1U << (unsigned)Kind; }
 
 // ---- Diagnostics -----------------------------------------------------------
 
-static VOID SnsDiagWrite(SNS_DEVICE *D, BOOLEAN Flush)
+/* Called with the lock held; SnsStoreWork writes the record. */
+static VOID SnsDiagWrite(SNS_DEVICE *D)
 {
-    DECLARE_CONST_UNICODE_STRING(Name, L"MtkSensorsDiag");
-    if (!D->Key) return;
     D->Diag.Writes++;
     D->Diag.TickMs = (uint32_t)GetTickCount64();
-    if (NT_SUCCESS(WdfRegistryAssignValue(D->Key, &Name, REG_BINARY, sizeof(D->Diag), &D->Diag)) && Flush)
-        (VOID)RegFlushKey((HKEY)WdfRegistryWdmGetHandle(D->Key));
+    if (InterlockedExchange(&D->StoreState, 2) == 0) WdfWorkItemEnqueue(D->StoreWork);
 }
 
 static VOID SnsStage(SNS_DEVICE *D, MTK_SNS_STAGE Stage, NTSTATUS Status)
@@ -407,7 +403,7 @@ static VOID SnsStage(SNS_DEVICE *D, MTK_SNS_STAGE Stage, NTSTATUS Status)
         D->Diag.FailedStage = (uint32_t)Stage;
         D->Diag.FailedStatus = Status;
     }
-    SnsDiagWrite(D, TRUE);
+    SnsDiagWrite(D);
 }
 
 /* Counters are written when they reach a power of two: early events are
@@ -415,15 +411,17 @@ static VOID SnsStage(SNS_DEVICE *D, MTK_SNS_STAGE Stage, NTSTATUS Status)
 static VOID SnsCount(SNS_DEVICE *D, uint32_t *Counter)
 {
     uint32_t Value = ++*Counter;
-    if ((Value & (Value - 1U)) == 0) SnsDiagWrite(D, FALSE);
+    if ((Value & (Value - 1U)) == 0) SnsDiagWrite(D);
 }
 
 // ---- Mailbox 2 -------------------------------------------------------------
 
-static VOID SnsMboxClear(SNS_DEVICE *D, uint32_t Pin)
+/* mtk_mbox_isr clears the shared SPM wake latch (post_cb, scp_clr_spm_reg)
+ * before the pins: a message sent on a freed pin keeps its wake. */
+static VOID SnsMboxClear(SNS_DEVICE *D, ULONG Pins)
 {
-    SnsWrite(D, SnsMbox, MTK_HUB_MBOX_CLR, 1U << Pin);
     SnsWrite(D, SnsCfg, MTK_HUB_CFG_SPM_CLEAR, 1U);
+    SnsWrite(D, SnsMbox, MTK_HUB_MBOX_CLR, Pins);
 }
 
 static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, size_t Bytes)
@@ -449,30 +447,31 @@ static NTSTATUS SnsMboxSend(SNS_DEVICE *D, uint32_t Pin, const uint8_t *Frame, s
 static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const void *Payload, uint8_t PayloadBytes)
 {
     uint8_t Frame[MTK_HUB_CONTROL_MAX];
+    NTSTATUS Status = STATUS_IO_TIMEOUT;
     D->Diag.LastCommand = ((uint32_t)Type << 8) | Command;
     for (unsigned Attempt = 0; Attempt < SNS_ACK_ATTEMPTS; ++Attempt) {
         size_t Bytes = MtkHubBuildControl(&D->Link, Type, Command, Payload, PayloadBytes, Frame);
-        NTSTATUS Status;
         ULONGLONG Start;
         if (!Bytes) return STATUS_INVALID_PARAMETER;
         Status = SnsMboxSend(D, MTK_HUB_PIN_CONTROL, Frame, Bytes);
         if (!NT_SUCCESS(Status)) { MtkHubCancelPending(&D->Link); continue; }
         Start = GetTickCount64();
-        for (;;) {
+        for (Status = STATUS_IO_TIMEOUT;;) {
             const BOOLEAN Seen = (SnsRead(D, SnsMbox, MTK_HUB_MBOX_CLR) & (1U << MTK_HUB_PIN_ACK)) != 0;
             if (Seen) {
                 uint8_t Ack[MTK_HUB_ACK_BYTES];
                 int Firmware = 0;
                 MTK_HUB_STATUS Result;
                 SnsReadWords(D, SnsMbox, MTK_HUB_PIN_ACK * 8U, Ack, sizeof(Ack));
-                SnsMboxClear(D, MTK_HUB_PIN_ACK);
+                SnsMboxClear(D, 1U << MTK_HUB_PIN_ACK);
                 Result = MtkHubAcceptAck(&D->Link, Ack, &Firmware);
                 if (Result == MtkHubOk) { D->Diag.Acks++; return STATUS_SUCCESS; }
                 if (Result == MtkHubRefused) {
                     D->LastAckStatus = Firmware;
                     D->Diag.LastFirmwareStatus = Firmware;
                     SnsCount(D, &D->Diag.Refused);
-                    return STATUS_DEVICE_PROTOCOL_ERROR;
+                    Status = STATUS_DEVICE_PROTOCOL_ERROR; /* stock repeats a refused frame too */
+                    break;
                 }
                 /* Corrupt, stale or foreign acknowledgement: keep waiting
                  * for ours, but only within this attempt's time. */
@@ -481,9 +480,9 @@ static NTSTATUS SnsControl(SNS_DEVICE *D, uint8_t Type, uint8_t Command, const v
             if (!Seen) Sleep(1);
         }
         MtkHubCancelPending(&D->Link);
-        SnsCount(D, &D->Diag.AckTimeouts);
+        if (Status == STATUS_IO_TIMEOUT) SnsCount(D, &D->Diag.AckTimeouts);
     }
-    return STATUS_IO_TIMEOUT;
+    return Status;
 }
 
 static NTSTATUS SnsNotify(SNS_DEVICE *D, uint8_t Command)
@@ -520,22 +519,6 @@ static BOOLEAN SnsSupported(const MTK_HUB_LIST *List, uint8_t Type)
     case MtkHubSar: return SnsNameIs(Name, "aw9610x_sar") || SnsNameIs(Name, "sx9310");
     default: return TRUE;
     }
-}
-
-static unsigned SnsSupportedCount(const MTK_HUB_LIST *List)
-{
-    unsigned Count = 0;
-    for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind)
-        if (SnsSupported(List, SnsKinds[Kind].HubType)) ++Count;
-    return Count;
-}
-
-static VOID SnsCopyListEntry(MTK_HUB_LIST *List, const MTK_HUB_LIST *Source, uint8_t Type)
-{
-    if (!MtkHubListHas(List, Type)) ++List->Count;
-    List->Gain[Type] = Source->Gain[Type];
-    RtlCopyMemory(List->Name[Type], Source->Name[Type], sizeof(List->Name[Type]));
-    RtlCopyMemory(List->Vendor[Type], Source->Vendor[Type], sizeof(List->Vendor[Type]));
 }
 
 static SNS_SENSOR *SnsByHubType(SNS_DEVICE *D, uint8_t Type)
@@ -759,14 +742,11 @@ static uint64_t SnsBatchLatency(const SNS_SENSOR *S)
 static NTSTATUS SnsEnable(SNS_DEVICE *D, SNS_SENSOR *S)
 {
     uint8_t Payload[16];
-    if (!SnsSupported(&D->List, S->HubType)) return STATUS_DEVICE_NOT_READY;
     const uint64_t Latency = SnsBatchLatency(S);
     uint8_t Bytes = MtkHubEnablePayload(Payload, MtkReportHubPeriodNs(S->Kind, S->Report.IntervalMs), Latency);
     NTSTATUS Status = SnsControl(D, S->HubType, MtkHubEnable, Payload, Bytes);
     if (NT_SUCCESS(Status)) {
         S->Enabled = TRUE;
-        S->TimingPending = FALSE;
-        S->DisablePending = FALSE;
         if (Latency > S->MaxBatchLatencyNs) S->MaxBatchLatencyNs = Latency;
         D->Diag.EnabledMask |= SnsBit(S->Kind);
     }
@@ -779,8 +759,6 @@ static NTSTATUS SnsDisable(SNS_DEVICE *D, SNS_SENSOR *S)
     /* Without an acknowledgement the hub may keep sending; samples of a
      * stopped sensor are dropped either way. */
     S->Enabled = FALSE;
-    S->TimingPending = FALSE;
-    S->DisablePending = !NT_SUCCESS(Status);
     D->Diag.EnabledMask &= ~SnsBit(S->Kind);
     return Status;
 }
@@ -810,32 +788,63 @@ static BOOLEAN SnsWanted(const SNS_SENSOR *S)
     return S->Started || S->WakeRequested;
 }
 
-static VOID SnsSaveCalibration(SNS_DEVICE *D)
+static WDFKEY SnsOpenKey(SNS_DEVICE *D)
+{
+    WDFKEY Key = NULL;
+    (VOID)WdfDeviceOpenRegistryKey(D->Device, PLUGPLAY_REGKEY_DEVICE | WDF_REGKEY_DEVICE_SUBKEY,
+                                   KEY_READ | KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &Key);
+    return Key;
+}
+
+static VOID SnsSaveCalibration(SNS_DEVICE *D, WDFKEY Key)
 {
     WCHAR NameBuffer[8] = L"Cal";
     UNICODE_STRING Name;
-    if (!D->CalDirty || !D->Key) return;
     for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
         MTK_HUB_CONFIG_LAYOUT Layout;
-        if (!D->CalValid[Type] || !MtkHubConfigLayout(Type, &Layout)) continue;
+        uint8_t Blob[SNS_CAL_MAX];
+        if (!D->CalDirty[Type] || !MtkHubConfigLayout(Type, &Layout)) continue;
+        WdfWaitLockAcquire(D->Lock, NULL);
+        D->CalDirty[Type] = FALSE;
+        D->Diag.CalibrationSaves++;
+        RtlCopyMemory(Blob, D->Cal[Type], sizeof(Blob));
+        WdfWaitLockRelease(D->Lock);
         NameBuffer[3] = (WCHAR)(L'0' + Type / 10U);
         NameBuffer[4] = (WCHAR)(L'0' + Type % 10U);
         NameBuffer[5] = 0;
         Name.Buffer = NameBuffer;
         Name.Length = 5 * sizeof(WCHAR);
         Name.MaximumLength = sizeof(NameBuffer);
-        (VOID)WdfRegistryAssignValue(D->Key, &Name, REG_BINARY,
-                                     (ULONG)(Layout.BiasBytes + Layout.CaliBytes + Layout.TempBytes), D->Cal[Type]);
+        (VOID)WdfRegistryAssignValue(Key, &Name, REG_BINARY,
+                                     (ULONG)(Layout.BiasBytes + Layout.CaliBytes + Layout.TempBytes), Blob);
     }
-    D->CalDirty = FALSE;
-    D->Diag.CalibrationSaves++;
-    SnsDiagWrite(D, TRUE);
+}
+
+/* A hive flush "blocks modifications to all keys by all processes" in the hive
+ * until it completes (MSDN, RegFlushKey): the registry is written here, never
+ * under the lock that the hub, SensorsCx and power callbacks need. The record
+ * is read without that lock, so it also shows where a long bring-up stands. */
+VOID SnsStoreWork(WDFWORKITEM Work)
+{
+    DECLARE_CONST_UNICODE_STRING(Name, L"MtkSensorsDiag");
+    SNS_DEVICE *D = SnsDeviceContext((WDFDEVICE)WdfWorkItemGetParentObject(Work));
+    MTK_SENSORS_DIAG Diag;
+    do {
+        InterlockedExchange(&D->StoreState, 1);
+        WDFKEY Key = SnsOpenKey(D);
+        if (!Key) continue;
+        SnsSaveCalibration(D, Key);
+        RtlCopyMemory(&Diag, &D->Diag, sizeof(Diag));
+        (VOID)WdfRegistryAssignValue(Key, &Name, REG_BINARY, sizeof(Diag), &Diag);
+        WdfRegistryClose(Key);
+    } while (InterlockedCompareExchange(&D->StoreState, 0, 1) != 1);
 }
 
 static VOID SnsLoadCalibration(SNS_DEVICE *D)
 {
     WCHAR NameBuffer[8] = L"Cal";
     UNICODE_STRING Name;
+    WDFKEY Key = SnsOpenKey(D);
     SnsZero(D->CalValid, sizeof(D->CalValid));
     for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
         MTK_HUB_CONFIG_LAYOUT Layout;
@@ -851,8 +860,8 @@ static VOID SnsLoadCalibration(SNS_DEVICE *D)
         Name.Buffer = NameBuffer;
         Name.Length = 5 * sizeof(WCHAR);
         Name.MaximumLength = sizeof(NameBuffer);
-        if (D->Key && Want <= sizeof(Blob) &&
-            NT_SUCCESS(WdfRegistryQueryValue(D->Key, &Name, sizeof(Blob), Blob, &Bytes, &ValueType)) &&
+        if (Key && Want <= sizeof(Blob) &&
+            NT_SUCCESS(WdfRegistryQueryValue(Key, &Name, sizeof(Blob), Blob, &Bytes, &ValueType)) &&
             ValueType == REG_BINARY && Bytes == Want) {
             RtlCopyMemory(D->Cal[Type], Blob, Want);
             D->CalValid[Type] = TRUE;
@@ -866,49 +875,13 @@ static VOID SnsLoadCalibration(SNS_DEVICE *D)
             D->CalValid[Type] = TRUE;
         }
     }
+    if (Key) WdfRegistryClose(Key);
 }
 
 // ---- Notification handling ------------------------------------------------
 
 static NTSTATUS SnsRestartHub(SNS_DEVICE *D);
 static NTSTATUS SnsContinueStartup(SNS_DEVICE *D);
-static VOID SnsRefreshReply(SNS_DEVICE *D);
-
-/* These run under Lock. ResumeIdle is called by the caller after unlocking. */
-static VOID SnsHoldStartupReference(SNS_DEVICE *D)
-{
-    if (D->IdleConfigured && !D->StartupReference)
-        D->StartupReference = NT_SUCCESS(WdfDeviceStopIdle(D->Device, FALSE));
-}
-
-static BOOLEAN SnsDropStartupReference(SNS_DEVICE *D)
-{
-    if (D->StartupPending && D->InD0 && D->RetryStep) return FALSE;
-    BOOLEAN Reference = D->StartupReference;
-    D->StartupReference = FALSE;
-    return Reference;
-}
-
-/* A dropped reply must not require another power transition. The timer
- * retries incomplete steps only and does not keep a sleeping hub awake. */
-static VOID SnsScheduleRecovery(SNS_DEVICE *D, NTSTATUS Status)
-{
-    static const ULONG DelayMs[] = {250, 1000, 5000, 15000};
-    if (!D->InD0 || !(D->HubUp || D->StartupPending) ||
-        (NT_SUCCESS(Status) && !D->Discovering && !D->StartupPending)) {
-        D->RetryStep = 0;
-        return;
-    }
-    if (D->RetryStep < ARRAYSIZE(DelayMs)) {
-        ULONG Delay = DelayMs[D->RetryStep++];
-        WdfTimerStart(D->RetryTimer, WDF_REL_TIMEOUT_IN_MS(Delay));
-    } else {
-        /* A stable subset is normal. Still accept the last outstanding
-         * reply, but do not poll optional sensors for the rest of D0. */
-        D->Discovering = FALSE;
-        D->RetryStep = 0;
-    }
-}
 static NTSTATUS SnsCreateSensors(SNS_DEVICE *D);
 
 /* Both stock ring layouts start with type, action, accuracy, timestamp
@@ -951,14 +924,12 @@ static BOOLEAN SnsDrainRing(SNS_DEVICE *D, SNS_QUEUE_LIST *Queue, MTK_HUB_PAYLOA
                 if (MtkHubConfigLayout(Item.Type, &Layout) &&
                     MtkHubConfigUpdate(Item.Type, &Item, D->Cal[Item.Type], sizeof(D->Cal[Item.Type]))) {
                     D->CalValid[Item.Type] = TRUE;
-                    D->CalDirty = TRUE;
+                    D->CalDirty[Item.Type] = TRUE;
                 }
                 continue;
             }
             if (Item.Action != MtkHubActionData) continue;
             S = SnsByHubType(D, Item.Type);
-            /* After a restart, an old SensorsCx object may still be open
-             * while the hub no longer lists it or refused its enable. */
             if (!S || !SnsWanted(S) || !S->Enabled || !D->InD0 || D->RestartPending ||
                 (D->Masked && !S->WakeRequested)) continue;
             {
@@ -1000,6 +971,7 @@ static VOID SnsHandleNotify(SNS_DEVICE *D, const MTK_HUB_NOTIFY *Notify)
         MTK_HUB_RING *Ring = &D->Rings[Payload];
         SNS_NOTIFICATION *Event = &D->Events[Payload];
         uint32_t Write = MtkHubNotifyWritePosition(Notify);
+        ULONGLONG Counter;
         SnsCount(D, &D->Diag.DataNotifies);
         if (!D->Running) {
             /* Nothing enabled during initial sharing or a restart. */
@@ -1012,6 +984,10 @@ static VOID SnsHandleNotify(SNS_DEVICE *D, const MTK_HUB_NOTIFY *Notify)
         Event->Write = Write;
         Event->ScpNs = MtkHubNotifyScpTime(Notify);
         Event->FileTime = SnsNowFileTime();
+        /* timesync_filter_set: both sides read the 13 MHz CNTVCT, so its
+         * difference is the time the notification took to get here. */
+        if (NT_SUCCESS(MtkSnsReadCounter(&Counter)))
+            Event->ScpNs += (int64_t)(Counter - MtkHubNotifyCounter(Notify)) * 1000 / 13;
         Event->Pending = TRUE;
         break;
     }
@@ -1019,7 +995,6 @@ static VOID SnsHandleNotify(SNS_DEVICE *D, const MTK_HUB_NOTIFY *Notify)
         if (!D->Running) { D->ReadySeen = TRUE; break; }
         /* The SCP restarted: shared memory, calibration and enables are gone. */
         SnsCount(D, &D->Diag.Readies);
-        D->RetryStep = 0;
         D->RestartPending = TRUE;
         D->WakeArmed = FALSE;
         D->Diag.ArmedWakeMask = 0;
@@ -1046,14 +1021,14 @@ static BOOLEAN SnsPoll(SNS_DEVICE *D)
         uint8_t Ack[MTK_HUB_ACK_BYTES];
         int Firmware;
         SnsReadWords(D, SnsMbox, MTK_HUB_PIN_ACK * 8U, Ack, sizeof(Ack));
-        SnsMboxClear(D, MTK_HUB_PIN_ACK);
+        SnsMboxClear(D, 1U << MTK_HUB_PIN_ACK);
         (VOID)MtkHubAcceptAck(&D->Link, Ack, &Firmware);
     }
     if (Pending & (1U << MTK_HUB_PIN_NOTIFY_IN)) {
         uint8_t Frame[MTK_HUB_NOTIFY_BYTES];
         MTK_HUB_NOTIFY Notify;
         SnsReadWords(D, SnsMbox, MTK_HUB_PIN_NOTIFY_IN * 8U, Frame, sizeof(Frame));
-        SnsMboxClear(D, MTK_HUB_PIN_NOTIFY_IN);
+        SnsMboxClear(D, 1U << MTK_HUB_PIN_NOTIFY_IN);
         SnsCount(D, &D->Diag.Notifies);
         if (MtkHubParseNotify(Frame, &Notify) == MtkHubOk) SnsHandleNotify(D, &Notify);
         else SnsCount(D, &D->Diag.OtherDropped);
@@ -1062,8 +1037,7 @@ static BOOLEAN SnsPoll(SNS_DEVICE *D)
         /* IPI 42 (speaker, pin 18) has no Windows owner, and no other
          * inbound pin is routed here; stock mtk_mbox would log a pin table
          * error. Clear them all so the level line drops. */
-        SnsWrite(D, SnsMbox, MTK_HUB_MBOX_CLR, Pending & ~Owned);
-        SnsWrite(D, SnsCfg, MTK_HUB_CFG_SPM_CLEAR, 1U);
+        SnsMboxClear(D, Pending & ~Owned);
         SnsCount(D, &D->Diag.OtherDropped);
     }
     return Pending != 0;
@@ -1080,10 +1054,8 @@ static VOID SnsDispatch(SNS_DEVICE *D, SNS_QUEUE_LIST *Queue)
 
 static BOOLEAN SnsServicePending(SNS_DEVICE *D)
 {
-    if (D->StartupPending) return D->ReadySeen && !D->RetryStep;
-    if (D->RestartPending) return !D->RetryStep;
-    return D->Events[MtkHubPayloadData].Pending || D->Events[MtkHubPayloadSuper].Pending ||
-           (D->RefreshPending && D->ListSeen);
+    if (D->StartupPending) return D->ReadySeen;
+    return D->RestartPending || D->Events[MtkHubPayloadData].Pending || D->Events[MtkHubPayloadSuper].Pending;
 }
 
 static VOID SnsQueueService(SNS_DEVICE *D)
@@ -1105,25 +1077,17 @@ VOID SnsServiceWork(WDFWORKITEM Work)
             WdfWaitLockRelease(D->Lock);
             return;
         }
-        if (D->StartupPending) {
-            SnsHoldStartupReference(D);
-            SnsScheduleRecovery(D, SnsContinueStartup(D));
-        } else if (D->RestartPending) {
-            SnsScheduleRecovery(D, SnsRestartHub(D));
-        }
-        if (!D->RestartPending && D->RefreshPending && D->ListSeen)
-            SnsRefreshReply(D);
+        if (D->StartupPending) (VOID)SnsContinueStartup(D);
+        else if (D->RestartPending) (VOID)SnsRestartHub(D);
         Queue->Count = 0;
-        if (D->HubUp && !D->RestartPending) (VOID)SnsDrain(D, Queue);
+        if (D->HubUp) (VOID)SnsDrain(D, Queue);
         uint32_t Reports = D->Diag.Reports;
-        BOOLEAN Release = SnsDropStartupReference(D);
         WdfWaitLockRelease(D->Lock);
 
-        if (Release) WdfDeviceResumeIdle(D->Device);
         SnsDispatch(D, Queue);
         if ((D->Diag.Reports ^ Reports) > Reports) {
             WdfWaitLockAcquire(D->Lock, NULL);
-            SnsDiagWrite(D, FALSE);
+            SnsDiagWrite(D);
             WdfWaitLockRelease(D->Lock);
         }
     }
@@ -1166,8 +1130,6 @@ static NTSTATUS SnsReadList(SNS_DEVICE *D)
 {
     MTK_HUB_RING *Ring = &D->Rings[MtkHubPayloadList];
     const uint32_t Base = SnsShare[MtkHubPayloadList].Offset + MTK_HUB_RING_HEADER;
-    unsigned Available = 0;
-    uint8_t *Bytes = D->ListBytes;
     for (unsigned Attempt = 0; Attempt < SNS_LIST_ATTEMPTS; ++Attempt) {
         uint32_t Total = 0, Offset = 0, Span = 0;
         Ring->Read = 0;
@@ -1175,83 +1137,46 @@ static NTSTATUS SnsReadList(SNS_DEVICE *D)
         D->ListSeen = FALSE;
         if (!NT_SUCCESS(SnsNotify(D, MtkHubNotifyList)) || !SnsWaitFlag(D, &D->ListSeen, SNS_LIST_MS)) continue;
         while (MtkHubRingSpan(Ring, D->ListWrite, &Offset, &Span) == MtkHubOk && Total + Span <= sizeof(D->ListBytes)) {
-            SnsReadWords(D, SnsAux, Base + Offset, Bytes + Total, Span);
+            SnsReadWords(D, SnsAux, Base + Offset, D->ListBytes + Total, Span);
             Total += Span;
             MtkHubRingAdvance(Ring, Span);
         }
         SnsRingStoreRead(D, MtkHubPayloadList);
-        MtkHubListReset(&D->CandidateList);
-        if (MtkHubListParse(&D->CandidateList, Bytes, Total) != MtkHubOk) continue;
-        if (!Available) {
-            if (!SnsSupportedCount(&D->CandidateList)) continue;
-            /* Start a new inventory after a boot or SCP restart. */
-            MtkHubListReset(&D->List);
-        }
-        /* A reply can omit types already discovered in this startup. */
-        for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type) {
-            if (!MtkHubListHas(&D->CandidateList, Type)) continue;
-            if (!MtkHubListHas(&D->List, Type) ||
-                (!SnsSupported(&D->List, Type) && SnsSupported(&D->CandidateList, Type)))
-                SnsCopyListEntry(&D->List, &D->CandidateList, Type);
-        }
-        Available = SnsSupportedCount(&D->List);
-        if (Available == MtkWinSensorCount) break;
-        if (Attempt + 1 < SNS_LIST_ATTEMPTS) Sleep(10);
+        MtkHubListReset(&D->List);
+        if (MtkHubListParse(&D->List, D->ListBytes, Total) != MtkHubOk) continue;
+        D->Diag.ListCount = D->List.Count;
+        SnsZero(D->Diag.ListMask, sizeof(D->Diag.ListMask));
+        for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type)
+            if (MtkHubListHas(&D->List, Type)) D->Diag.ListMask[Type / 32U] |= 1U << (Type % 32U);
+        return STATUS_SUCCESS;
     }
-    if (!Available) return STATUS_DEVICE_NOT_READY;
-    D->Discovering = Available < MtkWinSensorCount;
-    D->Diag.ListCount = D->List.Count;
-    SnsZero(D->Diag.ListMask, sizeof(D->Diag.ListMask));
-    for (uint8_t Type = 1; Type < MTK_HUB_TYPE_LIMIT; ++Type)
-        if (MtkHubListHas(&D->List, Type)) D->Diag.ListMask[Type / 32U] |= 1U << (Type % 32U);
-    return STATUS_SUCCESS;
+    return STATUS_DEVICE_NOT_READY;
 }
 
+/* One READY and up to five seconds for the answer (ready.c:76-85). Stock
+ * then resets the SCP; here a later READY interrupt continues the start. */
 static NTSTATUS SnsRequestReady(SNS_DEVICE *D)
 {
-    NTSTATUS Status = STATUS_DEVICE_NOT_READY;
-    ULONGLONG Start = GetTickCount64();
-    /* Keep the original five-second deadline across all sends. A busy
-     * outbound mailbox can still have a delayed reply on the inbound pin. */
-    for (unsigned Attempt = 0; Attempt < 3; ++Attempt) {
-        const ULONG Until = Attempt == 0 ? 500U : Attempt == 1 ? 1500U : SNS_READY_MS;
-        if (GetTickCount64() - Start >= SNS_READY_MS) break;
-        Status = SnsNotify(D, MtkHubNotifyReady);
-        if (!NT_SUCCESS(Status) && Status != STATUS_DEVICE_BUSY) break;
-        ULONGLONG Elapsed = GetTickCount64() - Start;
-        if (Elapsed < Until && SnsWaitFlag(D, &D->ReadySeen, Until - (ULONG)Elapsed)) {
-            Status = STATUS_SUCCESS;
-            break;
-        }
-        if (NT_SUCCESS(Status)) Status = STATUS_DEVICE_NOT_READY;
-    }
+    const ULONGLONG Start = GetTickCount64();
+    /* Drop what the previous owner of the mailbox left behind. */
+    while (SnsPoll(D) && GetTickCount64() - Start < SNS_READY_MS) { }
+    D->ReadySeen = FALSE;
+    NTSTATUS Status = SnsNotify(D, MtkHubNotifyReady);
+    if (SnsWaitFlag(D, &D->ReadySeen, SNS_READY_MS)) Status = STATUS_SUCCESS;
+    else if (NT_SUCCESS(Status)) Status = STATUS_DEVICE_NOT_READY;
     D->Diag.ReadyWaitMs = (uint32_t)(GetTickCount64() - Start);
+    SnsStage(D, MtkSnsStageReady, Status);
     return Status;
 }
 
-/* READY handshake, shared memory, time base, list; caller holds the lock. */
-static NTSTATUS SnsBringUp(SNS_DEVICE *D, BOOLEAN Recovering)
+/* After READY: shared memory, time base, list, calibration. */
+static NTSTATUS SnsBringUp(SNS_DEVICE *D)
 {
+    NTSTATUS Status;
     D->Running = FALSE;
     D->RestartPending = FALSE;
-    D->ReadySeen = Recovering && D->ReadySeen;
-    D->Diag.ReadyWaitMs = 0;
+    D->ReadySeen = FALSE;
     MtkHubCancelPending(&D->Link);
-
-    /* Drain inbound pins. On a fresh mapping a buffered READY may belong
-     * to the previous owner. During D0 recovery keep the READY seen on
-     * this mapping, including one still pending on the inbound pin. */
-    ULONGLONG Start = GetTickCount64();
-    while (SnsPoll(D)) {
-        if (GetTickCount64() - Start >= SNS_READY_MS) {
-            SnsStage(D, MtkSnsStageReady, STATUS_IO_TIMEOUT);
-            return STATUS_IO_TIMEOUT;
-        }
-    }
-    if (!Recovering) D->ReadySeen = FALSE;
-    NTSTATUS Status = D->ReadySeen ? STATUS_SUCCESS : SnsRequestReady(D);
-    SnsStage(D, MtkSnsStageReady, Status);
-    if (!NT_SUCCESS(Status)) return Status;
 
     Status = SnsShareMemory(D);
     SnsStage(D, MtkSnsStageShare, Status);
@@ -1270,57 +1195,46 @@ static NTSTATUS SnsBringUp(SNS_DEVICE *D, BOOLEAN Recovering)
     return STATUS_SUCCESS;
 }
 
-/* In D0: unmask notifications if owed, then restore missing enables and
- * timing changes whose acknowledgements were lost. */
+/* D0 return in the stock PM_POST_SUSPEND order (transceiver.c:813-817):
+ * unmask, then time sync, whatever the hub answers. Then bring the streams
+ * in line with what SensorsCx asked for. */
 static NTSTATUS SnsResume(SNS_DEVICE *D)
 {
     NTSTATUS Status = STATUS_SUCCESS;
-    if (!D->InD0) return STATUS_DEVICE_NOT_READY;
     if (D->Masked) {
         Status = SnsControl(D, 0, MtkHubUnmaskNotify, NULL, 0);
-        if (!NT_SUCCESS(Status)) return Status;
         D->Masked = FALSE;
+        (VOID)SnsTimeSync(D);
     }
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
         SNS_SENSOR *S = &D->Sensors[Kind];
         NTSTATUS Operation;
-        if (SnsWanted(S) && (!S->Enabled || S->TimingPending)) {
-            if (!S->Enabled) MtkReportRestart(&S->Report);
+        if (SnsWanted(S) == S->Enabled) continue;
+        if (S->Enabled) Operation = SnsDisable(D, S);
+        else {
+            MtkReportRestart(&S->Report);
             Operation = SnsEnable(D, S);
-        } else if (!SnsWanted(S) && (S->Enabled || S->DisablePending)) {
-            /* A stop or wake-disable may have arrived while unmask was owed. */
-            Operation = SnsDisable(D, S);
-        } else continue;
+        }
         if (NT_SUCCESS(Status)) Status = Operation;
     }
     return Status;
 }
 
-/* After an SCP restart: share memory again, restore calibration, re-enable.
- * Called under the device lock from READY, D0 entry or the recovery timer. */
+/* After an SCP restart: share memory again, restore calibration, re-enable
+ * (transceiver_restore_sensor). The sensor list does not change. */
 static NTSTATUS SnsRestartHub(SNS_DEVICE *D)
 {
     NTSTATUS Status;
     /* Whatever was enabled went away with the old SCP instance. */
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
         D->Sensors[Kind].Enabled = FALSE;
-        D->Sensors[Kind].TimingPending = FALSE;
-        D->Sensors[Kind].DisablePending = FALSE;
         D->Sensors[Kind].MaxBatchLatencyNs = 0;
         D->Diag.EnabledMask &= ~SnsBit((MTK_WIN_SENSOR)Kind);
     }
-    D->RefreshPending = FALSE;
-    D->RestartPending = TRUE;
+    D->RestartPending = FALSE;
     Status = SnsShareMemory(D);
     if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageShare, Status); return Status; }
     SnsStage(D, MtkSnsStageTimeSync, SnsTimeSync(D));
-    D->Running = FALSE;
-    Status = SnsReadList(D);
-    D->Running = TRUE;
-    if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageList, Status); return Status; }
-    Status = SnsCreateSensors(D);
-    if (!NT_SUCCESS(Status)) { SnsStage(D, MtkSnsStageSensors, Status); return Status; }
-    D->RestartPending = FALSE;
     SnsRestoreConfig(D);
     Status = SnsResume(D);
     SnsStage(D, MtkSnsStageD0, Status);
@@ -1516,7 +1430,7 @@ NTSTATUS SnsStart(SENSOROBJECT Object)
     if (!SnsCanConfigure(D)) Status = STATUS_DEVICE_NOT_READY;
     else {
         if (!S->Started) MtkReportRestart(&S->Report);
-        if (!S->Enabled || S->TimingPending) Status = SnsEnable(D, S);
+        if (!S->Enabled) Status = SnsEnable(D, S);
         if (NT_SUCCESS(Status)) {
             S->Started = TRUE;
             if (Reference && !S->WakeRequested && !S->IdleReference) {
@@ -1527,7 +1441,7 @@ NTSTATUS SnsStart(SENSOROBJECT Object)
             SnsSetState(S, SensorState_Active);
         }
     }
-    SnsDiagWrite(D, FALSE);
+    SnsDiagWrite(D);
     WdfWaitLockRelease(D->Lock);
     if (Reference) WdfDeviceResumeIdle(D->Device);
     return Status;
@@ -1546,11 +1460,10 @@ NTSTATUS SnsStop(SENSOROBJECT Object)
     S->Started = FALSE;
     D->Diag.StartedMask &= ~SnsBit(S->Kind);
     if (!S->WakeRequested) {
-        if (S->Enabled && SnsCanConfigure(D))
-            SnsScheduleRecovery(D, SnsDisable(D, S));
+        if (S->Enabled && SnsCanConfigure(D)) (VOID)SnsDisable(D, S);
         SnsSetState(S, SensorState_Idle);
     }
-    SnsDiagWrite(D, FALSE);
+    SnsDiagWrite(D);
     WdfWaitLockRelease(D->Lock);
     if (Reference) WdfDeviceResumeIdle(D->Device);
     return STATUS_SUCCESS;
@@ -1581,7 +1494,7 @@ NTSTATUS SnsEnableWake(SENSOROBJECT Object)
             SnsSetState(S, SensorState_Active);
         }
     }
-    SnsDiagWrite(D, FALSE);
+    SnsDiagWrite(D);
     WdfWaitLockRelease(D->Lock);
     if (StreamReference) WdfDeviceResumeIdle(D->Device);
     if (Reference) WdfDeviceResumeIdle(D->Device);
@@ -1607,13 +1520,10 @@ NTSTATUS SnsDisableWake(SENSOROBJECT Object)
             Reference = FALSE;
         }
     } else {
-        if (S->Enabled && SnsCanConfigure(D)) {
-            Status = SnsDisable(D, S);
-            SnsScheduleRecovery(D, Status);
-        }
+        if (S->Enabled && SnsCanConfigure(D)) Status = SnsDisable(D, S);
         SnsSetState(S, SensorState_Idle);
     }
-    SnsDiagWrite(D, FALSE);
+    SnsDiagWrite(D);
     WdfWaitLockRelease(D->Lock);
     if (Reference) WdfDeviceResumeIdle(D->Device);
     return Status;
@@ -1689,41 +1599,32 @@ NTSTATUS SnsGetInterval(SENSOROBJECT Object, PULONG Ms)
 }
 
 /* Called with the device lock. An active ENABLE replaces the timing while
- * keeping the sample ring and report history intact. */
-static NTSTATUS SnsSetAccelTiming(SNS_SENSOR *S, ULONG IntervalMs, ULONG BatchLatencyMs)
+ * keeping the sample ring and report history; a refused one leaves the old
+ * timing, as transceiver_batch does. An idle sensor takes it when enabled. */
+static NTSTATUS SnsSetTiming(SNS_SENSOR *S, ULONG IntervalMs, ULONG BatchLatencyMs)
 {
     SNS_DEVICE *D = S->Device;
     const ULONG OldInterval = S->Report.IntervalMs;
     const ULONG OldBatch = S->BatchLatencyMs;
     const uint64_t OldLatency = SnsBatchLatency(S);
-    const BOOLEAN WasEnabled = S->Enabled;
 
     S->Report.IntervalMs = IntervalMs;
     S->BatchLatencyMs = BatchLatencyMs;
-    const BOOLEAN WireChanged = OldLatency != SnsBatchLatency(S) ||
-        MtkReportHubPeriodNs(S->Kind, OldInterval) != MtkReportHubPeriodNs(S->Kind, IntervalMs);
-    if (!SnsWanted(S) || (WasEnabled && !WireChanged && !S->TimingPending)) return STATUS_SUCCESS;
-    if (!SnsCanConfigure(D)) {
-        if (WasEnabled) S->TimingPending = TRUE;
+    if (!S->Enabled || !SnsCanConfigure(D) ||
+        (OldLatency == SnsBatchLatency(S) &&
+         MtkReportHubPeriodNs(S->Kind, OldInterval) == MtkReportHubPeriodNs(S->Kind, IntervalMs)))
         return STATUS_SUCCESS;
-    }
 
     NTSTATUS Status = SnsEnable(D, S);
     if (!NT_SUCCESS(Status)) {
         S->Report.IntervalMs = OldInterval;
         S->BatchLatencyMs = OldBatch;
-        /* If the hub applied the change but the reply was lost, put back
-         * the last accepted policy on the next recovery attempt. */
-        S->TimingPending = WasEnabled;
-        SnsScheduleRecovery(D, Status);
-    }
-    (VOID)SnsPoll(D);
-    if (NT_SUCCESS(Status) && WasEnabled && OldLatency && WireChanged && !D->RestartPending) {
-        /* Release buffered samples. Capture the notification if clearing the
-         * command ACK also cleared the shared SPM interrupt latch. */
+    } else if (OldLatency) {
+        /* Deliver what was buffered under the old latency. */
         (VOID)SnsControl(D, S->HubType, MtkHubFlush, NULL, 0);
-        (VOID)SnsPoll(D);
     }
+    /* Capture a notification whose shared SPM latch the ACK clear dropped. */
+    (VOID)SnsPoll(D);
     SnsQueueService(D);
     return Status;
 }
@@ -1731,16 +1632,9 @@ static NTSTATUS SnsSetAccelTiming(SNS_SENSOR *S, ULONG IntervalMs, ULONG BatchLa
 NTSTATUS SnsSetInterval(SENSOROBJECT Object, ULONG Ms)
 {
     SNS_SENSOR *S = SnsFromObject(Object);
-    NTSTATUS Status = STATUS_SUCCESS;
     if (!S) return STATUS_INVALID_PARAMETER;
     WdfWaitLockAcquire(S->Device->Lock, NULL);
-    Ms = MtkReportClampInterval(S->Kind, Ms);
-    if (S->BatchFifoSamples) {
-        Status = SnsSetAccelTiming(S, Ms, S->BatchLatencyMs);
-    } else {
-        S->Report.IntervalMs = Ms;
-        if (SnsWanted(S) && SnsCanConfigure(S->Device)) Status = SnsEnable(S->Device, S);
-    }
+    NTSTATUS Status = SnsSetTiming(S, MtkReportClampInterval(S->Kind, Ms), S->BatchLatencyMs);
     WdfWaitLockRelease(S->Device->Lock);
     return Status;
 }
@@ -1752,7 +1646,7 @@ NTSTATUS SnsSetBatchLatency(SENSOROBJECT Object, ULONG Ms)
     if (!S->BatchFifoSamples) return Ms ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
 
     WdfWaitLockAcquire(S->Device->Lock, NULL);
-    NTSTATUS Status = SnsSetAccelTiming(S, S->Report.IntervalMs, Ms);
+    NTSTATUS Status = SnsSetTiming(S, S->Report.IntervalMs, Ms);
     WdfWaitLockRelease(S->Device->Lock);
     return Status;
 }
@@ -1872,35 +1766,30 @@ static NTSTATUS SnsConnectInterrupt(SNS_DEVICE *D, PCM_PARTIAL_RESOURCE_DESCRIPT
     return Status;
 }
 
-/* Missing SCP replies can recover in D0. Resource, protocol and
- * SensorsCx errors still fail start at the point that detected them. */
-static NTSTATUS SnsInitializeHub(SNS_DEVICE *D, BOOLEAN Recovering)
+static NTSTATUS SnsInitializeHub(SNS_DEVICE *D)
 {
-    D->StartupPending = FALSE;
-    NTSTATUS Status = SnsBringUp(D, Recovering);
-    /* READY seen inside this attempt is consumed, even if a later step fails. */
-    D->ReadySeen = FALSE;
-    if (!NT_SUCCESS(Status)) {
-        D->StartupPending = Status == STATUS_DEVICE_BUSY || Status == STATUS_DEVICE_NOT_READY ||
-                            Status == STATUS_IO_TIMEOUT;
-        return Status;
-    }
-    Status = SnsCreateSensors(D);
-    SnsStage(D, MtkSnsStageSensors, Status);
+    NTSTATUS Status = SnsBringUp(D);
     if (NT_SUCCESS(Status)) {
-        D->HubUp = TRUE;
-        D->Running = TRUE;
+        Status = SnsCreateSensors(D);
+        SnsStage(D, MtkSnsStageSensors, Status);
     }
+    D->HubUp = D->Running = NT_SUCCESS(Status);
+    D->StartupPending = !D->HubUp;
     return Status;
+}
+
+static VOID SnsStartTimeSync(SNS_DEVICE *D)
+{
+    WdfTimerStart(D->SyncTimer, WDF_REL_TIMEOUT_IN_MS(SNS_SYNC_MS));
 }
 
 static NTSTATUS SnsContinueStartup(SNS_DEVICE *D)
 {
-    NTSTATUS Status = SnsInitializeHub(D, TRUE);
+    NTSTATUS Status = SnsInitializeHub(D);
     if (!NT_SUCCESS(Status)) return Status;
-    D->RetryStep = 0;
     Status = SnsResume(D);
     SnsStage(D, MtkSnsStageD0, Status);
+    SnsStartTimeSync(D);
     return Status;
 }
 
@@ -1911,9 +1800,6 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
     NTSTATUS Status = STATUS_SUCCESS;
     ULONG Memory = 0, Interrupts = 0, Count = WdfCmResourceListGetCount(Translated);
 
-    if (!D->Key)
-        (VOID)WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE | WDF_REGKEY_DEVICE_SUBKEY,
-                                       KEY_READ | KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &D->Key);
     WdfWaitLockAcquire(D->Lock, NULL);
     D->Diag.Magic = MTK_SENSORS_DIAG_MAGIC;
     D->Diag.Version = MTK_SENSORS_DIAG_VERSION;
@@ -1940,105 +1826,41 @@ NTSTATUS SnsPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tra
 
     if (NT_SUCCESS(Status)) {
         SnsLoadCalibration(D);
-        Status = SnsInitializeHub(D, FALSE);
-        if (D->StartupPending) Status = STATUS_SUCCESS;
+        D->Running = FALSE;
+        D->StartupPending = TRUE;
+        Status = SnsRequestReady(D);
+        if (NT_SUCCESS(Status)) Status = SnsInitializeHub(D);
+        /* A silent hub leaves the driver loaded, waiting for the next READY. */
+        if (Status == STATUS_DEVICE_BUSY || Status == STATUS_DEVICE_NOT_READY || Status == STATUS_IO_TIMEOUT)
+            Status = STATUS_SUCCESS;
     }
     WdfWaitLockRelease(D->Lock);
     if (!NT_SUCCESS(Status)) SnsUnmap(D);
     return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
-/* A sensor absent at boot has no SensorsCx object and cannot be started
- * by a client. Include such sensors in the bounded discovery window. */
-static BOOLEAN SnsIncompleteList(SNS_DEVICE *D)
-{
-    return SnsSupportedCount(&D->List) < MtkWinSensorCount;
-}
-
-static VOID SnsRefreshReply(SNS_DEVICE *D)
-{
-    MTK_HUB_RING *Ring = &D->Rings[MtkHubPayloadList];
-    uint32_t Offset, Bytes;
-    D->RefreshPending = FALSE;
-    if (MtkHubRingSpan(Ring, D->ListWrite, &Offset, &Bytes) != MtkHubOk ||
-        Offset || !Bytes || Bytes > sizeof(D->ListBytes)) return;
-    SnsReadWords(D, SnsAux, SnsShare[MtkHubPayloadList].Offset + MTK_HUB_RING_HEADER,
-                 D->ListBytes, Bytes);
-    MtkHubRingAdvance(Ring, Bytes);
-    SnsRingStoreRead(D, MtkHubPayloadList);
-    MtkHubListReset(&D->CandidateList);
-    if (MtkHubListParse(&D->CandidateList, D->ListBytes, Bytes) != MtkHubOk) return;
-    for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
-        SNS_SENSOR *S = &D->Sensors[Kind];
-        uint8_t Type = S->HubType;
-        if (S->Enabled || SnsSupported(&D->List, Type) ||
-            !SnsSupported(&D->CandidateList, Type)) continue;
-        /* Do not replace a live sensor's scale or identity with a partial
-         * reply. A returning sensor retains its SensorsCx object. */
-        SnsCopyListEntry(&D->List, &D->CandidateList, Type);
-        D->Diag.ListCount = D->List.Count;
-        D->Diag.ListMask[Type / 32U] |= 1U << (Type % 32U);
-        MTK_HUB_CONFIG_LAYOUT Layout;
-        if (D->CalValid[Type] && MtkHubConfigLayout(Type, &Layout))
-            (VOID)SnsControl(D, Type, MtkHubConfig, D->Cal[Type],
-                             (uint8_t)(Layout.BiasBytes + Layout.CaliBytes + Layout.TempBytes));
-    }
-    NTSTATUS Status = SnsCreateSensors(D);
-    if (!NT_SUCCESS(Status)) {
-        SnsStage(D, MtkSnsStageSensors, Status);
-        return;
-    }
-    if (!SnsIncompleteList(D)) D->Discovering = FALSE;
-    Status = SnsResume(D);
-    SnsStage(D, MtkSnsStageD0, Status);
-    if (NT_SUCCESS(Status) && !D->Discovering) {
-        D->RetryStep = 0;
-        WdfTimerStop(D->RetryTimer, FALSE);
-    }
-}
-
-VOID SnsRetry(WDFTIMER Timer)
+/* timesync_timer_func: sync and re-arm; only D0 keeps the timer running. */
+VOID SnsSyncTimer(WDFTIMER Timer)
 {
     SNS_DEVICE *D = SnsDeviceContext((WDFDEVICE)WdfTimerGetParentObject(Timer));
     WdfWaitLockAcquire(D->Lock, NULL);
-    if (D->InD0 && (D->HubUp || D->StartupPending) && D->RetryStep) {
-        NTSTATUS Status;
-        if (D->StartupPending) {
-            Status = SnsContinueStartup(D);
-        } else if (D->RestartPending) {
-            Status = SnsRestartHub(D);
-        } else {
-            Status = SnsResume(D);
-            if (!D->Masked && (D->Discovering || SnsIncompleteList(D))) {
-                D->Rings[MtkHubPayloadList].Read = 0;
-                SnsRingStoreRead(D, MtkHubPayloadList);
-                D->ListSeen = FALSE;
-                D->RefreshPending = NT_SUCCESS(SnsNotify(D, MtkHubNotifyList));
-            }
-            SnsStage(D, MtkSnsStageD0, Status);
-        }
-        SnsScheduleRecovery(D, Status);
-        SnsQueueService(D);
+    if (D->InD0 && D->HubUp) {
+        if (SnsCanConfigure(D)) (VOID)SnsTimeSync(D);
+        SnsStartTimeSync(D);
     }
-    BOOLEAN Release = SnsDropStartupReference(D);
     WdfWaitLockRelease(D->Lock);
-    if (Release) WdfDeviceResumeIdle(D->Device);
 }
 
 /* Prevent rearming first. A queued callback may already be waiting for
  * the same lock, so join it only after dropping the lock. */
-static VOID SnsStopRecovery(SNS_DEVICE *D)
+static VOID SnsStopService(SNS_DEVICE *D)
 {
     WdfWaitLockAcquire(D->Lock, NULL);
     D->InD0 = FALSE;
     D->ServiceReady = FALSE;
-    D->RefreshPending = FALSE;
-    D->RetryStep = 0;
-    BOOLEAN Release = SnsDropStartupReference(D);
     WdfWaitLockRelease(D->Lock);
-    WdfTimerStop(D->RetryTimer, TRUE);
+    WdfTimerStop(D->SyncTimer, TRUE);
     WdfWorkItemFlush(D->ServiceWork);
-    if (Release) WdfDeviceResumeIdle(D->Device);
 }
 
 /* Stock leaves subscribed wake sensors enabled when it masks the normal
@@ -2048,7 +1870,7 @@ static NTSTATUS SnsQuiesceStreams(SNS_DEVICE *D, BOOLEAN KeepWake)
     NTSTATUS Status = STATUS_SUCCESS;
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
         SNS_SENSOR *S = &D->Sensors[Kind];
-        if ((S->Enabled || S->DisablePending) && (!KeepWake || !S->WakeRequested)) {
+        if (S->Enabled && (!KeepWake || !S->WakeRequested)) {
             NTSTATUS Stop = SnsDisable(D, S);
             if (NT_SUCCESS(Status)) Status = Stop;
         }
@@ -2074,18 +1896,15 @@ NTSTATUS SnsArmWake(WDFDEVICE Device)
         if (!D->WakeInterrupt || !SnsCanConfigure(D)) Status = STATUS_DEVICE_NOT_READY;
         if (NT_SUCCESS(Status)) Status = SnsQuiesceStreams(D, TRUE);
         if (NT_SUCCESS(Status)) {
-            /* Treat an unanswered mask as potentially applied. Resume will
-             * obtain an unmask acknowledgement before reporting data again. */
-            D->Masked = TRUE;
+            D->Masked = TRUE; /* even unanswered it may have been applied */
             Status = SnsControl(D, 0, MtkHubMaskNotify, NULL, 0);
         }
         if (NT_SUCCESS(Status)) D->WakeArmed = TRUE;
-        else if (D->HubUp && D->InD0)
-            SnsScheduleRecovery(D, D->RestartPending ? STATUS_DEVICE_NOT_READY : SnsResume(D));
+        else if (D->HubUp && D->InD0 && !D->RestartPending) (VOID)SnsResume(D);
     }
     D->Diag.WakeArmStatus = Status;
     D->Diag.ArmedWakeMask = D->WakeArmed ? WakeMask : 0;
-    SnsDiagWrite(D, FALSE);
+    SnsDiagWrite(D);
     WdfWaitLockRelease(D->Lock);
     return Status;
 }
@@ -2097,8 +1916,7 @@ VOID SnsDisarmWake(WDFDEVICE Device)
     if (D->WakeArmed) {
         D->WakeArmed = FALSE;
         D->Diag.ArmedWakeMask = 0;
-        if (D->HubUp && D->InD0)
-            SnsScheduleRecovery(D, D->RestartPending ? STATUS_DEVICE_NOT_READY : SnsResume(D));
+        if (D->HubUp && D->InD0 && !D->RestartPending) (VOID)SnsResume(D);
     }
     WdfWaitLockRelease(D->Lock);
 }
@@ -2117,7 +1935,7 @@ NTSTATUS SnsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     SNS_DEVICE *D = SnsDeviceContext(Device);
     unsigned References = 0;
     UNREFERENCED_PARAMETER(Translated);
-    SnsStopRecovery(D);
+    SnsStopService(D);
     WdfWaitLockAcquire(D->Lock, NULL);
     if (D->HubUp) (VOID)SnsQuiesceStreams(D, FALSE);
     for (unsigned Kind = 0; Kind < MtkWinSensorCount; ++Kind) {
@@ -2127,7 +1945,6 @@ NTSTATUS SnsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
             ++References;
         }
     }
-    SnsSaveCalibration(D);
     D->WakeInterrupt = D->WakeArmed = FALSE;
     D->Diag.ArmedWakeMask = 0;
     /* WDF deletes the PrepareHardware interrupt after ReleaseHardware. */
@@ -2136,7 +1953,6 @@ NTSTATUS SnsReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     D->StartupPending = FALSE;
     D->Running = FALSE;
     SnsStage(D, MtkSnsStageReleased, STATUS_SUCCESS);
-    if (D->Key) { WdfRegistryClose(D->Key); D->Key = NULL; }
     WdfWaitLockRelease(D->Lock);
     for (unsigned Index = 0; Index < References; ++Index)
         WdfDeviceResumeIdle(Device);
@@ -2148,14 +1964,12 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
 {
     T70_TRACE_POWER(Previous);
     SNS_DEVICE *D = SnsDeviceContext(Device);
-    NTSTATUS Status = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(Previous);
     WdfWaitLockAcquire(D->Lock, NULL);
     D->Diag.D0Entries++;
     D->InD0 = TRUE;
     D->WakeArmed = FALSE;
     D->Diag.ArmedWakeMask = 0;
-    D->RetryStep = 0;
     /* Resource rebalancing releases old references but can retain open
      * SensorsCx objects. Restore their ordinary streaming references. */
     if (D->IdleConfigured) {
@@ -2165,16 +1979,22 @@ NTSTATUS SnsD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
                 S->IdleReference = NT_SUCCESS(WdfDeviceStopIdle(Device, FALSE));
         }
     }
+    /* Hibernation and fast startup end in a firmware boot with a new SCP,
+     * which waits for READY and has no shared memory (ready.c:77-85). */
+    if (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) {
+        D->Running = FALSE;
+        /* SnsD0Ready continues a start that was still pending. */
+        if (!NT_SUCCESS(SnsRequestReady(D))) D->HubUp = FALSE;
+        D->Running = D->RestartPending = D->HubUp;
+        D->StartupPending = !D->HubUp;
+    }
     if (D->HubUp) {
         /* A control ACK clears the shared SPM latch. Capture a pending wake
          * notification before the first UNMASK_NOTIFY transaction. */
         (VOID)SnsPoll(D);
-        Status = D->RestartPending ? SnsRestartHub(D) : SnsResume(D);
-    }
-    /* Deferred bring-up begins once the D0 interrupt is enabled. */
-    if (!D->StartupPending) {
-        SnsScheduleRecovery(D, Status);
-        SnsStage(D, MtkSnsStageD0, Status);
+        if (D->RestartPending) (VOID)SnsRestartHub(D);
+        else SnsStage(D, MtkSnsStageD0, SnsResume(D));
+        SnsStartTimeSync(D);
     }
     WdfWaitLockRelease(D->Lock);
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
@@ -2188,10 +2008,6 @@ NTSTATUS SnsD0Ready(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     WdfWaitLockAcquire(D->Lock, NULL);
     D->ServiceReady = D->InD0 && (D->HubUp || D->StartupPending);
     if (D->ServiceReady) {
-        if (D->StartupPending) {
-            SnsHoldStartupReference(D);
-            SnsScheduleRecovery(D, STATUS_DEVICE_NOT_READY);
-        }
         (VOID)SnsPoll(D);
         SnsQueueService(D);
     }
@@ -2204,7 +2020,7 @@ NTSTATUS SnsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     T70_TRACE_POWER(Target);
     SNS_DEVICE *D = SnsDeviceContext(Device);
     NTSTATUS Status = STATUS_SUCCESS;
-    SnsStopRecovery(D);
+    SnsStopService(D);
     WdfWaitLockAcquire(D->Lock, NULL);
     D->Diag.D0Exits++;
     if (D->HubUp) {
@@ -2216,7 +2032,6 @@ NTSTATUS SnsD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
             D->WakeArmed = FALSE;
             D->Diag.ArmedWakeMask = 0;
         }
-        SnsSaveCalibration(D);
     }
     SnsStage(D, MtkSnsStageDx, Status);
     WdfWaitLockRelease(D->Lock);
@@ -2261,10 +2076,10 @@ NTSTATUS SnsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     WDF_TIMER_CONFIG Timer;
-    WDF_TIMER_CONFIG_INIT(&Timer, SnsRetry);
+    WDF_TIMER_CONFIG_INIT(&Timer, SnsSyncTimer);
     Timer.AutomaticSerialization = FALSE;
     Attributes.ExecutionLevel = WdfExecutionLevelPassive;
-    Status = WdfTimerCreate(&Timer, &Attributes, &D->RetryTimer);
+    Status = WdfTimerCreate(&Timer, &Attributes, &D->SyncTimer);
     if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     WDF_WORKITEM_CONFIG Work;
@@ -2273,6 +2088,10 @@ NTSTATUS SnsDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
     Status = WdfWorkItemCreate(&Work, &Attributes, &D->ServiceWork);
+    if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
+    WDF_WORKITEM_CONFIG_INIT(&Work, SnsStoreWork);
+    Work.AutomaticSerialization = FALSE;
+    Status = WdfWorkItemCreate(&Work, &Attributes, &D->StoreWork);
     if (!NT_SUCCESS(Status)) return (NTSTATUS)T70_TRACE_RESULT(Status);
 
     SENSOR_CONTROLLER_CONFIG_INIT(&Config);

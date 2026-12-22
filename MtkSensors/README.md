@@ -12,8 +12,8 @@ the device only when that record is complete.
 
 ## Resources (SNS0 `_CRS`, in this order)
 
-1. SCP cfgreg page (`0x10724000`, 4 KiB); `+0x94` is written after every
-   received mailbox message, as the stock mailbox driver does.
+1. SCP cfgreg page (`0x10724000`, 4 KiB); `+0x94` is written for every
+   received mailbox message before its pin is cleared (`mtk_mbox_isr`).
 2. Mailbox 2 (`0x107FD000`, `0x110` bytes): control out pin 0, notify out
    pin 8, acknowledgement in pin 13, notify in pin 14, set `+0x100`,
    clear `+0x10C`.
@@ -26,13 +26,19 @@ the device only when that record is complete.
 
 ## Operation
 
-- Prepare: READY handshake (up to three sends within one five-second
-  window, without resetting the shared SCP), ring headers, `SHARE_MEMORY` (two frames, as
-  stock), `TIMESYNC`, sensor list, stored calibration (`CONFIG`), then one
-  SensorsCx sensor per listed hub type. The driver combines partial list
-  replies from the same boot or restart. It preserves the first accepted
-  identity and gain for each type during that discovery window.
-- A busy or silent SCP during the first handshake leaves the mapped device ready for a bounded D0 retry. A READY received on that mapping during recovery satisfies the readiness stage. The driver still completes the shared-memory acknowledgements, time sync and catalog validation before registering SensorsCx objects. A READY arriving after the timer attempts can also trigger discovery. A catalog retry creates a fresh sensor object if SensorsCx initialization failed on the previous attempt.
+- Prepare: one READY and up to five seconds for the answer (`ready.c`),
+  ring headers, `SHARE_MEMORY` (two frames, as stock), `TIMESYNC`, sensor
+  list (four 100 ms tries, the first valid reply is used, `sensor_list.c`),
+  stored calibration (`CONFIG`), then one SensorsCx sensor per listed hub
+  type.
+- A silent SCP leaves the device started without sensors. The driver does
+  not reset the shared SCP as stock `ready.c` does after five seconds; a
+  later READY interrupt continues the same steps.
+- A D0 return from hibernation or fast startup meets a new SCP started by
+  the firmware: READY, shared memory, calibration and enables are sent
+  again.
+- The time sync repeats every 10 s in D0 and runs again after a D0 return
+  and after an SCP restart (`timesync.c`, `transceiver.c`).
 - Start/stop: `ENABLE` with the report interval (decimated above the
   hub's slowest useful rate); `DISABLE`.
 - Accelerometer batching is opt-in via SensorsCx. The stock ENABLE frame
@@ -43,6 +49,9 @@ the device only when that record is complete.
   Live changes preserve the stream and request a best-effort flush
   when a batch may be buffered. Batches keep sample timestamps. D0
   resume and SCP restart restore the selected policy.
+- A sample's time is the notification's host time less its age on the SCP
+  clock and the time the notification took, measured on the 13 MHz counter
+  that both sides read (`timesync_filter_set`).
 - Interrupt: drains both the 36-byte ordinary and 76-byte extended rings
   to their own notified write positions. The mapped sensor fields consume
   at most the first six value words of each record. The driver skips the
@@ -52,26 +61,18 @@ the device only when that record is complete.
   the SCP restarted: memory, time, calibration and enables are restored.
 - S0 idle keeps only the sensor streams requested through SensorsCx wake
   callbacks. The SCP acknowledges `MASK_NOTIFY` before arming, matching
-  the stock sensor hub's suspend protocol. D0 restores ordinary
-  streams and acknowledges `UNMASK_NOTIFY`. The wake ISR can deliver a
+  the stock sensor hub's suspend protocol. D0 sends `UNMASK_NOTIFY` and the
+  time sync, then restores the ordinary streams. The wake ISR can deliver a
   retained report when the sensor has a wake request without a data
   subscription. Ordinary subscribers hold a D0 reference.
-- A refused or unanswered command, or a restart whose
-  `SHARE_MEMORY`/`TIMESYNC` failed, schedules up to four one-shot retries in
-  D0 after 250 ms, 1 s, 5 s and 15 s. D0 entry and READY renew that budget.
-  Exit and release stop the timer before the hardware is unmapped.
-- If the boot or restart list contains only a subset of supported sensors,
-  version 0.2.4.3 uses the same four bounded retries to request the list
-  asynchronously in D0. A later valid reply can register a new SensorsCx
-  object without a second READY. Only client-started streams are enabled.
-  Existing gains and active streams are preserved. A model rejected by the
-  vendor checks or a sensor missing from every reply stays unavailable.
-  A stable subset is valid and does not cause continuous polling.
-- Every control waits at most four 100 ms attempts, whatever else arrives on
-  the acknowledgement pin meanwhile.
+- A control is sent up to eleven times, 100 ms each, until the hub accepts
+  it (`sensor_comm.c`, `ipi_comm.c`). A restart whose `SHARE_MEMORY` failed
+  is recorded and runs again at the next READY.
 - Calibration (bias/cali/temperature items) is kept as `CalNN` REG_BINARY
   values under `Device Parameters\MtkSensors`; proximity starts from the
-  stock HAL thresholds when nothing is stored.
+  stock HAL thresholds when nothing is stored. A work item of its own
+  writes them and `MtkSensorsDiag`: a hive flush blocks registry writes
+  until it completes (MSDN, `RegFlushKey`).
 
 The hub reports in the Android natural-landscape frame. Windows uses the
 portrait panel frame: `Xw = -Ya, Yw = Xa, Zw = Za`; acceleration is also
@@ -133,9 +134,8 @@ S0 wake path covers proximity, significant motion, step detection, wake
 and glance gestures, pick-up, stationary detection and motion detection.
 These are stock transceiver wake types, exposed only when the running
 hub lists them. A repeated trigger with the same value is still
-delivered. Enumeration uses up to three list requests, keeps the most
-complete usable reply and fails if no recognized sensor responds. An SCP
-restart refreshes the list and registers newly available sensor types.
+delivered. The list is read once; an SCP restart keeps the registered
+sensors.
 
 The pedometer drops negative counts, negative timestamps and samples older
 than the last processed step record in the same session. These records leave

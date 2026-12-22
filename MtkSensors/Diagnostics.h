@@ -8,10 +8,10 @@
 /*
  * Passive record of the sensor hub driver, REG_BINARY "MtkSensorsDiag" under
  * the device's Device Parameters\MtkSensors key. It is written on every stage
- * change (flushed) and when a counter reaches a power of two; it never
- * changes driver behaviour. Platforms/Teclast/t70proPkg/Tools/
- * decode-sensors-diag.py decodes it. Little endian, fixed offsets; a new
- * layout gets a new version.
+ * change and when a counter reaches a power of two; records made while a
+ * registry write waits are merged. It never changes driver behaviour.
+ * Platforms/Teclast/t70proPkg/Tools/decode-sensors-diag.py decodes it. Little
+ * endian, fixed offsets; a new layout gets a new version.
  */
 #define MTK_SENSORS_DIAG_MAGIC 0x44534E53U /* "SNSD" */
 #define MTK_SENSORS_DIAG_VERSION 2U
@@ -35,7 +35,7 @@ typedef struct {
     uint32_t Magic;              /* 0x00 */
     uint16_t Version;            /* 0x04 */
     uint16_t Bytes;              /* 0x06 */
-    uint32_t Writes;             /* 0x08 records written since start */
+    uint32_t Writes;             /* 0x08 records since start */
     uint32_t Stage;              /* 0x0C MTK_SNS_STAGE reached */
     int32_t StageStatus;         /* 0x10 NTSTATUS of the current stage */
     uint32_t FailedStage;        /* 0x14 first stage that failed */
@@ -66,7 +66,7 @@ typedef struct {
     uint32_t AuxBytes;           /* 0x84 */
     uint64_t AuxPhys;            /* 0x88 */
     uint32_t Readies;            /* 0x90 READY notifications after start-up */
-    uint32_t CalibrationSaves;   /* 0x94 */
+    uint32_t CalibrationSaves;   /* 0x94 CalNN values stored */
     uint32_t LastNotify;         /* 0x98 hub type << 8 | command of the last notify */
     uint32_t TickMs;             /* 0x9C low 32 bits of GetTickCount64 at the write */
     uint32_t RequestedWakeMask;  /* 0xA0 */
