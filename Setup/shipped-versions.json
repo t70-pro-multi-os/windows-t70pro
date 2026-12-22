@@ -45,6 +45,9 @@
   "12/21/2026,1.0.9.8": {
    "MtkBtif.sys": "543154241b06a49fdc55e74adfcf0deef1f62e6291674eafbd780d096a11ea32"
   },
+  "12/22/2026,1.0.9.10": {
+   "MtkBtif.sys": "6adfa6c5d7d9ed650c428c0b0d88c0c5d82009b059aade497460512fe82db538"
+  },
   "12/22/2026,1.0.9.9": {
    "MtkBtif.sys": "294bb77604c03bd704f57e2f6c2f9abbce996a8ad63bab58a113ad70cf6f30e1"
   }
@@ -142,6 +145,9 @@
   },
   "12/22/2026,0.1.5.25": {
    "MtkMdm.sys": "9ad5b15940df0848a933208e8449745ee3a47b3d5fde75c59124899f49c0eb93"
+  },
+  "12/22/2026,0.1.5.26": {
+   "MtkMdm.sys": "f6c6c4a09940793d110c7bee9f595605dc43b28917730058b6bff02a1e40e151"
   }
  },
  "MtkPmicWake": {
