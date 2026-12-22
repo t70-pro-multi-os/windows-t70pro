@@ -114,13 +114,24 @@
 #define MBIM_UUID_SMS_BYTES                                                   \
   {0x53, 0x3f, 0xbe, 0xeb, 0x14, 0xfe, 0x44, 0x67,                            \
    0x9f, 0x90, 0x33, 0xa2, 0x23, 0xe5, 0x6c, 0x3f}
+#define MBIM_UUID_BASIC_CONNECT_EXTENSIONS_BYTES                              \
+  {0x3d, 0x01, 0xdc, 0xc5, 0xfe, 0xf5, 0x4d, 0x05,                            \
+   0x0d, 0x3a, 0xbe, 0xf7, 0x05, 0x8e, 0x9a, 0xaf}
 #define MBIM_UUID_USSD_BYTES                                                  \
   {0xe5, 0x50, 0xa0, 0xc8, 0x5e, 0x82, 0x47, 0x9e,                            \
    0x82, 0xf7, 0x10, 0xab, 0xf4, 0xc3, 0x35, 0x1f}
-/* MBIM_CONTEXT_TYPE_INTERNET. */
+#define MBIM_CONTEXT_TYPE_NONE_BYTES                                          \
+  {0xb4, 0x3f, 0x75, 0x8c, 0xa5, 0x60, 0x4b, 0x46,                            \
+   0xb3, 0x5e, 0xc5, 0x86, 0x96, 0x41, 0xfb, 0x54}
 #define MBIM_CONTEXT_TYPE_INTERNET_BYTES                                      \
   {0x7e, 0x5e, 0x2a, 0x7e, 0x4e, 0x6f, 0x72, 0x72,                            \
    0x73, 0x6b, 0x65, 0x6e, 0x7e, 0x5e, 0x2a, 0x7e}
+#define MBIM_CONTEXT_TYPE_MMS_BYTES                                           \
+  {0x46, 0x72, 0x66, 0x64, 0x72, 0x69, 0x6b, 0xc6,                            \
+   0x96, 0x24, 0xd1, 0xd3, 0x53, 0x89, 0xac, 0xa9}
+#define MBIM_CONTEXT_TYPE_IMS_BYTES                                           \
+  {0x21, 0x61, 0x0d, 0x01, 0x30, 0x74, 0x4b, 0xce,                            \
+   0x94, 0x25, 0xb5, 0x3a, 0x07, 0xd6, 0x97, 0xd6}
 
 /* BASIC_CONNECT CIDs. */
 #define MBIM_CID_DEVICE_CAPS 1U
@@ -152,6 +163,10 @@
 #define MBIM_CID_SMS_SEND 3U
 #define MBIM_CID_SMS_DELETE 4U
 #define MBIM_CID_SMS_MESSAGE_STORE_STATUS 5U
+
+/* BASIC_CONNECT_EXTENSIONS CIDs. */
+#define MBIM_CID_LTE_ATTACH_CONFIG 3U
+#define MBIM_CID_LTE_ATTACH_STATUS 4U
 
 /*
  * MBIM_DEVICE_CAPS_INFO (64 + data): 0 DeviceType, 4 CellularClass,
@@ -332,6 +347,30 @@
  * 4 ContextRefList OL[ElementCount].
  */
 #define MBIM_CONTEXT_FIXED_SIZE 52U
+
+/*
+ * "MB LTE Attach Operations" in the WDK.
+ * MBIM_MS_SET_LTE_ATTACH_CONFIG: 0 Operation, 4 ElementCount (3),
+ *   8 MsLteAttachContextRefList OL[3].
+ * MBIM_MS_LTE_ATTACH_CONFIG_INFO: 0 ElementCount (3),
+ *   4 MsLteAttachContextRefList OL[3].
+ * MBIM_MS_LTE_ATTACH_CONTEXT (44 + data): 0 IPType, 4 Roaming, 8 Source,
+ *   12 AccessString OL, 20 UserName OL, 28 Password OL, 36 Compression,
+ *   40 AuthProtocol.
+ * MBIM_MS_LTE_ATTACH_STATUS (40 + data): 0 LteAttachState, 4 IPType,
+ *   8 AccessString OL, 16 UserName OL, 24 Password OL, 32 Compression,
+ *   36 AuthProtocol.
+ */
+#define MBIM_LTE_ATTACH_CONTEXT_FIXED_SIZE 44U
+#define MBIM_LTE_ATTACH_OPERATION_DEFAULT 0U
+#define MBIM_LTE_ATTACH_OPERATION_RESTORE_FACTORY 1U
+#define MBIM_LTE_ATTACH_ROAMING_HOME 0U
+#define MBIM_LTE_ATTACH_ROAMING_PARTNER 1U
+#define MBIM_LTE_ATTACH_ROAMING_NON_PARTNER 2U
+#define MBIM_LTE_ATTACH_STATE_DETACHED 0U
+#define MBIM_LTE_ATTACH_STATE_ATTACHED 1U
+#define MBIM_CONTEXT_SOURCE_MODEM 3U
+#define MBIM_COMPRESSION_NONE 0U
 
 /*
  * MBIM_IP_CONFIGURATION_INFO (60 + data): 0 SessionId,

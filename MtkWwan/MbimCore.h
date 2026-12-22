@@ -6,8 +6,8 @@
  * device fragments with MbimCoreFetchResponse. Requests are answered from
  * cached state or by running AT commands through AtEngine. Bytes from the
  * modem's AT channel go to MbimCoreAtReceive; the boot layer reports the
- * modem state with MbimCoreSetModemState; MbimCoreTick drives timeouts and
- * periodic signal polling (call it at MbimCoreNextDeadline).
+ * modem state with MbimCoreSetModemState. MbimCoreTick drives every time
+ * limit: call it every few milliseconds from MbimModemBooting on.
  *
  * Every entry point must be called under one lock at PASSIVE_LEVEL. Io
  * callbacks run with that lock held and must not call back into the core:
@@ -25,23 +25,32 @@
 #define MBIM_CORE_MIN_CONTROL_TRANSFER 64U
 #define MBIM_CORE_MAX_CONTROL_TRANSFER 4096U
 #define MBIM_CORE_REASSEMBLY_BYTES 4096U
-#define MBIM_CORE_BUILD_BYTES 12288U
+#define MBIM_CORE_BUILD_BYTES 16384U
 #define MBIM_CORE_OUT_QUEUE_BYTES 32768U
 #define MBIM_CORE_INDICATION_HEADROOM 4096U
 #define MBIM_CORE_PENDING_COMMANDS 8U
 #define MBIM_CORE_MAX_SESSIONS 8U
-#define MBIM_CORE_SMS_RECORDS 32U
+#define MBIM_CORE_SMS_RECORDS 64U
 #define MBIM_CORE_SMS_PDU_BYTES 200U
 #define MBIM_CORE_PROVIDERS 16U
-#define MBIM_CORE_NEW_SMS_QUEUE 8U
 #define MBIM_CORE_MAX_DNS 2U
+#define MBIM_CORE_AIDS 2U /* an IPv4v6 request can end in one bearer each */
+#define MBIM_CORE_ATTACH_CONTEXTS 3U /* home, partner, non-partner network */
+#define MBIM_CORE_SERVICES 3U
+#define MBIM_CORE_TASKS 32U
 #define MBIM_CORE_FRAGMENT_TIMEOUT_MS 1250U
-#define MBIM_CORE_SUBSCRIBER_RETRY_MS 2000U
-#define MBIM_CORE_SUBSCRIBER_RETRIES 15U
-#define MBIM_CORE_INIT_RETRY_MS 10000U
-#define MBIM_CORE_SIGNAL_HOLDOFF_MS 2000U
+
+/* gsm0710muxd waits this long for "+EIND: 128", then tries "AT" twice. */
 #define MBIM_CORE_MODEM_READY_WAIT_MS 10000U
-#define MBIM_CORE_SYNC_ATTEMPTS 3U
+#define MBIM_CORE_SYNC_ATTEMPTS 2U
+/* libmtk-ril.so repeats AT+CPIN? while the SIM is busy (+CME ERROR: 14). */
+#define MBIM_CORE_SIM_BUSY_MS 200U
+#define MBIM_CORE_SIM_BUSY_TRIES 30U
+/* MbbCx.sys waits 10 s for the first DEVICE_CAPS and drops the adapter
+   without it. */
+#define MBIM_CORE_CAPS_WAIT_MS 8000U
+/* "MB miniport driver performance requirements": PDP activation. */
+#define MBIM_CORE_INTERFACE_WAIT_MS 10000U
 
 typedef enum {
   MbimModemOff = 0,
@@ -57,50 +66,42 @@ typedef enum {
   MbimCoreBufferTooSmall
 } MBIM_CORE_RESULT;
 
-/* AT dialect: one entry per command the core issues. */
+/* The commands the core sends; mAt in MbimCore.c has their text. The values
+   are recorded in MBIM_CORE_SNAPSHOT: append, never renumber. */
 typedef enum {
-  MbimAtSync = 0,         /* "AT" */
-  MbimAtResetProfile,     /* ATZ */
+  MbimAtNone = 0,
+  MbimAtSync,
+  MbimAtResetProfile,
   MbimAtEchoOff,
   MbimAtErrorNumeric,
-  MbimAtEventIndicators,  /* +CMER */
-  MbimAtTimeZoneReport,   /* +CTZR */
-  MbimAtCregEnable,       /* CS registration URCs (+CREG / +EREG) */
-  MbimAtCgregEnable,      /* PS registration URCs (+CGREG / +EGREG) */
-  MbimAtCeregEnable,      /* EPS registration URCs (+CEREG) */
-  MbimAtEventReport,      /* +CGEREP */
-  MbimAtSimEvents,        /* +ESIMS */
-  MbimAtSignalReport,     /* +ECSQ */
-  MbimAtDataAllow,        /* +EDALLOW */
-  MbimAtSmsPduMode,
-  MbimAtSmsStorageSelect, /* +CPMS= */
-  MbimAtSmsIndications,   /* +CNMI */
-  MbimAtBootDone,         /* +EBOOT */
   MbimAtImei,
   MbimAtFirmware,
-  MbimAtModemVersion,     /* +EMDVER?, firmware fallback */
-  MbimAtModel,
-  MbimAtRadioQuery,
+  MbimAtEventIndicators,
+  MbimAtSimEvents,
+  MbimAtProtocols,
+  MbimAtBootMode,
+  MbimAtCsReport,
+  MbimAtPsReport,
+  MbimAtContextEvents,
+  MbimAtSignalReport,
+  MbimAtDataAllow,
   MbimAtRadioOn,
   MbimAtRadioOff,
+  MbimAtRadioQuery,
   MbimAtPinQuery,
   MbimAtPinEnter,
-  MbimAtPinEnterPuk,
-  MbimAtPinRetriesMtk,
+  MbimAtPinUnblock,
   MbimAtPinRetries,
   MbimAtFacilityLock,
   MbimAtFacilityQuery,
   MbimAtPinChange,
   MbimAtImsi,
-  MbimAtIccidMtk,
   MbimAtIccid,
-  MbimAtIccidSim,
   MbimAtOwnNumbers,
   MbimAtSimAd,
   MbimAtSimSpn,
-  MbimAtCregQuery,
-  MbimAtCgregQuery,
-  MbimAtCeregQuery,
+  MbimAtCsQuery,
+  MbimAtPsQuery,
   MbimAtCopsNumeric,
   MbimAtCopsLong,
   MbimAtCopsQuery,
@@ -110,68 +111,50 @@ typedef enum {
   MbimAtAttachQuery,
   MbimAtAttachSet,
   MbimAtSignal,
-  MbimAtSignalExtended,
-  MbimAtContextDefine,
-  MbimAtContextAuth,
-  MbimAtContextAuthNone,
+  MbimAtAccessLock,
+  MbimAtAccessClear,
+  MbimAtAccessName,
+  MbimAtAccessParameters,
   MbimAtContextActivate,
   MbimAtContextDeactivate,
-  MbimAtDataBind,
-  MbimAtContextReadDynamic,
-  MbimAtContextMtu,
-  MbimAtContextAddress,
+  MbimAtContextConfirm,
+  MbimAtContextCause,
+  MbimAtInterfaceUp,
+  MbimAtInterfaceDown,
+  MbimAtInterfaceInfo,
+  MbimAtContextRead,
+  MbimAtSmsPduMode,
+  MbimAtSmsIndications,
+  MbimAtSmsStorageSelect,
+  MbimAtSmsStorage,
   MbimAtSmscQuery,
   MbimAtSmscSet,
-  MbimAtSmsStorage,
   MbimAtSmsList,
   MbimAtSmsReadIndex,
   MbimAtSmsSend,
   MbimAtSmsDeleteIndex,
   MbimAtSmsDeleteFlag,
+  MbimAtAttachEvents,
+  MbimAtDataSim,
+  MbimAtDataSettings,
+  MbimAtAttachAccess,
   MbimAtCount
 } MBIM_AT_ID;
-
-/*
- * Format: "%u" takes the next number, "%q" the next string and emits it
- * quoted (printable ASCII without '"' or '\\'); "%<n>u"/"%<n>q" take
- * argument n (1-9) so a dialect can reorder or drop arguments; "%%" is '%'.
- * An empty or NULL Format skips the step as if it had answered OK. Prefix is
- * the response prefix ("+CPIN") or NULL for bare answers.
- *
- * Arguments per command (positional):
- *   PinEnter 1 pin; PinEnterPuk 1 puk 2 new pin; FacilityLock 1 facility
- *   2 mode 3 pin; FacilityQuery 1 facility; PinChange 1 facility 2 old 3 new;
- *   CopsManual 1 plmn; AttachSet 1 state; SmscSet 1 address 2 type;
- *   SmsList 1 stat; SmsReadIndex/SmsDeleteIndex 1 index;
- *   SmsDeleteFlag 1 flag; SmsSend 1 TPDU length 2 PDU hex (a format that
- *   uses %2 sends the PDU inline, otherwise it follows the "> " prompt);
- *   context commands 1 cid/interface id 2 PDP type ("IP", "IPV6",
- *   "IPV4V6") 3 APN 4 auth (0 none, 1 PAP, 2 CHAP) 5 user 6 password
- *   7 APN type name ("default") 8 APN type bitmask (1).
- */
-typedef struct {
-  const char *Format;
-  const char *Prefix;
-  uint32_t TimeoutMs;
-} MBIM_AT_ENTRY;
 
 typedef struct {
   uint32_t MaxControlTransfer; /* device limit, 64..4096 */
   uint32_t MaxSessions;        /* 1..MBIM_CORE_MAX_SESSIONS */
-  uint32_t CidBase;            /* PDP context id of session 0 */
   uint32_t DefaultMtu;         /* reported when the modem gives none; 0 = none */
-  uint32_t SignalPollMs;       /* 0 = 10000 */
-  bool MtkDialect;             /* MediaTek RIL commands (see MbimCore.c) */
-  const char *HardwareInfo;    /* used when +CGMM gives nothing */
-  const char *DefaultApn;      /* PROVISIONED_CONTEXTS answer; NULL = none */
+  const char *HardwareInfo;
+  /* The host switched the radio off: OID_WWAN_RADIO_STATE has the driver
+     keep that across restarts. RadioWanted in the snapshot says it. */
+  bool RadioOff;
 } MBIM_CORE_CONFIG;
 
 typedef struct {
   bool Present;
   uint8_t Address[4];
   uint32_t PrefixLength;
-  bool HasGateway;
-  uint8_t Gateway[4];
   uint32_t DnsCount;
   uint8_t Dns[MBIM_CORE_MAX_DNS][4];
   uint32_t Mtu; /* 0 = unknown */
@@ -181,8 +164,6 @@ typedef struct {
   bool Present;
   uint8_t Address[16];
   uint32_t PrefixLength;
-  bool HasGateway;
-  uint8_t Gateway[16];
   uint32_t DnsCount;
   uint8_t Dns[MBIM_CORE_MAX_DNS][16];
   uint32_t Mtu;
@@ -190,8 +171,8 @@ typedef struct {
 
 typedef struct {
   uint32_t SessionId;
-  uint32_t Cid;    /* PDP context id; the data plane maps it to a channel */
-  uint32_t IpType; /* MBIM_CONTEXT_IP_TYPE_* actually obtained */
+  uint32_t Interface; /* ccmni index, the DPMAIF channel in both directions */
+  uint32_t IpType;    /* MBIM_CONTEXT_IP_TYPE_* actually obtained */
   MBIM_CORE_IPV4 V4;
   MBIM_CORE_IPV6 V6;
 } MBIM_CORE_IP_INFO;
@@ -221,39 +202,30 @@ typedef struct {
   void (*GetPacketStatistics)(void *Context, MBIM_CORE_PACKET_STATS *Stats);
 } MBIM_CORE_IO;
 
-/* Generic AT access for other modules (call control, IMS). */
+/* What an activation asks for. */
 typedef struct {
-  void *Context;
-  /* Intermediate line of the command (prefix match or bare line). */
-  void (*Line)(void *Context, uint32_t Tag, const char *Line, size_t Length);
-  /* Final result; AtResultAborted when the modem stopped or the core
-     could not run the command. */
-  void (*Complete)(void *Context, uint32_t Tag, AT_RESULT Result,
-                   uint32_t ErrorCode);
-} MBIM_CORE_AT_CLIENT;
+  uint8_t ContextType[16];
+  uint32_t IpType; /* MBIM_CONTEXT_IP_TYPE_* */
+  uint32_t Auth;   /* MBIM_AUTH_PROTOCOL_* */
+  char Apn[101];
+  char User[65];
+  char Password[65];
+} MBIM_CORE_ACCESS;
 
-typedef void (*MBIM_CORE_URC_HOOK)(void *Context, const char *Line,
-                                   size_t Length, const char *Pdu,
-                                   size_t PduLength);
-
-#define MBIM_CORE_EXTERNAL_COMMANDS 4U
-
+/* The access point of the LTE attach on one kind of network. */
 typedef struct {
-  MBIM_CORE_AT_CLIENT Client;
-  uint32_t Tag;
-  uint32_t TimeoutMs;
-  char Text[AT_ENGINE_MAX_COMMAND];
-  char Prefix[AT_ENGINE_MAX_PREFIX];
-  char Payload[AT_ENGINE_MAX_PAYLOAD];
-} MBIM_CORE_EXTERNAL;
+  uint32_t Source; /* MBIM_CONTEXT_SOURCE_*, as the host gave it */
+  MBIM_CORE_ACCESS Access;
+} MBIM_CORE_ATTACH;
 
 typedef struct {
   uint32_t TransactionId;
   uint32_t Routine;
   uint32_t SimGeneration;
-  uint32_t Service; /* 0 basic connect, 1 SMS */
+  uint32_t Service; /* 0 basic connect, 1 SMS, 2 basic connect extensions */
   uint32_t Cid;
   uint32_t CommandType;
+  uint64_t DueMs; /* DEVICE_CAPS: answer without the IMEI from then on */
   union {
     struct {
       uint32_t State;
@@ -273,14 +245,11 @@ typedef struct {
     } Packet;
     struct {
       uint32_t SessionId;
-      uint32_t Activate;
-      uint32_t Auth;
-      uint32_t IpType;
-      uint8_t ContextType[16];
-      char Apn[101];
-      char User[65];
-      char Password[65];
+      MBIM_CORE_ACCESS Access;
     } Connect;
+    struct {
+      MBIM_CORE_ATTACH Contexts[MBIM_CORE_ATTACH_CONTEXTS];
+    } Attach;
     struct {
       uint32_t Flag;
       uint32_t Index;
@@ -309,13 +278,28 @@ typedef struct {
   uint32_t Stat;
 } MBIM_CORE_PROVIDER;
 
+/* +EREG (CS) and +EGREG (PS). */
+typedef struct {
+  uint32_t Stat;        /* TS 27.007 <stat>; 0xFF unknown */
+  uint32_t Act;         /* the modem's access-technology bits */
+  uint32_t RejectCause; /* TS 24.008; 0 none */
+} MBIM_CORE_REGISTRATION;
+
 typedef struct {
   uint32_t State; /* MBIM_ACTIVATION_STATE_* */
-  uint32_t IpType;
   uint32_t NwError;
-  uint8_t ContextType[16];
+  MBIM_CORE_ACCESS Access;
+  uint32_t AidCount;
+  uint32_t Aids[MBIM_CORE_AIDS]; /* the modem's PDN ids */
+  uint32_t InterfaceId;          /* the modem's network interface id */
   MBIM_CORE_IP_INFO Ip;
 } MBIM_CORE_SESSION;
+
+/* An AT command the modem is owed without a host request. */
+typedef struct {
+  uint32_t AtId;
+  uint32_t Args[2];
+} MBIM_CORE_TASK;
 
 typedef struct {
   uint32_t Routine;
@@ -328,59 +312,50 @@ typedef struct {
   uint32_t Tag;
   AT_RESULT Result;
   uint32_t Error;
-  bool Skipped;
   bool GotLine;
   uint32_t FinalStatus;
   uint32_t Index;
-  uint32_t Aux;
+  uint32_t Aux;   /* what the command is about: SMS index, aid */
+  uint32_t Cause; /* of a refusal, as the modem or the network gives it */
+  uint64_t WaitUntil; /* the step runs then, or after the next modem event */
+  uint64_t Deadline;
+  bool AccessLocked; /* +EAPNLOCK=1 is in force */
+  bool InterfaceUp;  /* since the operation started */
   bool SmsHeaderPending;
   uint32_t SmsHeaderIndex;
   uint32_t SmsHeaderStatus;
   uint32_t SmsReference;
+  uint32_t InterfaceId;
   MBIM_CORE_IP_INFO Ip;
 } MBIM_CORE_OP;
 
+/* For the registry. The field order is the record format: append only. */
 typedef struct {
-  uint32_t ModemState;
-  uint32_t Opened;
-  uint32_t InitDone;
-  uint32_t ReadyState;
-  uint32_t RegisterState;
-  uint32_t PacketState;
+  uint32_t ModemState;     /* MBIM_CORE_MODEM_STATE */
+  uint32_t InitDone;       /* the modem took the start-up commands */
+  uint32_t InitFailures;   /* rounds in which it did not answer "AT" */
+  uint32_t ReadyState;     /* MBIM_SUBSCRIBER_READY_* */
   uint32_t RadioOn;
-  uint32_t SessionsUp;
-  uint32_t CommandsReceived;
-  uint32_t ResponsesQueued;
-  uint32_t IndicationsQueued;
-  uint32_t IndicationsDropped;
-  uint32_t ResponsesDegraded;
-  uint32_t FunctionErrors;
-  uint32_t FragmentsFetched;
-  uint32_t Urcs;
-  uint32_t AtCommands;
+  uint32_t RegisterState;  /* MBIM_REGISTER_STATE_* */
+  uint32_t PacketState;    /* MBIM_PACKET_SERVICE_STATE_* */
+  uint32_t SessionsUp;     /* bit per MBIM session */
   uint32_t AtTimeouts;
-  uint32_t AtFailures;
-  uint32_t LastAtId;
-  uint32_t LastAtResult;
-  uint32_t LastAtError;
-  uint32_t LastCid;
-  uint32_t LastStatus;
+  uint32_t FailedAtId;     /* last command that failed: MBIM_AT_ID */
+  uint32_t FailedAtResult; /* AT_RESULT */
+  uint32_t FailedAtError;  /* +CME/+CMS number */
+  uint32_t ConnectAtId;    /* where the last activation failed */
+  uint32_t ConnectResult;
+  uint32_t ConnectError;
+  uint32_t ConnectCause;   /* from +EPDN */
+  uint32_t RadioWanted;    /* the host's last choice */
+  uint32_t RejectCause;    /* TS 24.008, of the last registration attempt */
+  uint32_t AttachAccess;   /* the modem took the LTE attach access point */
 } MBIM_CORE_SNAPSHOT;
 
 typedef struct {
   MBIM_CORE_CONFIG Config;
   MBIM_CORE_IO Io;
-  MBIM_AT_ENTRY Dialect[MbimAtCount];
-  bool RadioQueryIsBitmap;
-  bool RegActIsMtkBitmask;
-  bool WaitForModemReadyUrc;
   AT_ENGINE At;
-  MBIM_CORE_URC_HOOK UrcHook;
-  void *UrcHookContext;
-  MBIM_CORE_EXTERNAL External[MBIM_CORE_EXTERNAL_COMMANDS];
-  uint32_t ExternalHead;
-  uint32_t ExternalCount;
-  MBIM_CORE_EXTERNAL ExternalCurrent;
   uint64_t Now;
   uint32_t AtSeq;
 
@@ -400,40 +375,33 @@ typedef struct {
   uint32_t OutFragment;
   uint32_t OutChunkBytes; /* fixed when fragment zero of the current response is fetched */
   bool SubscribeAll;
-  bool SubscribeServiceAll[2];
-  uint32_t SubscribeMask[2];
+  bool SubscribeServiceAll[MBIM_CORE_SERVICES];
+  uint32_t SubscribeMask[MBIM_CORE_SERVICES];
 
   /* Commands and work. */
-  MBIM_CORE_COMMAND Pending[MBIM_CORE_PENDING_COMMANDS];
-  uint32_t PendingHead;
+  MBIM_CORE_COMMAND Pending[MBIM_CORE_PENDING_COMMANDS]; /* in arrival order */
   uint32_t PendingCount;
   MBIM_CORE_OP Op;
   uint32_t Jobs;
+  MBIM_CORE_TASK Tasks[MBIM_CORE_TASKS]; /* in arrival order */
+  uint32_t TaskCount;
   uint32_t ModemState;
   bool InitPending;
   bool InitDone;
-  uint32_t InitFailures;
-  uint64_t InitRetryAt;
-  bool ModemReadyUrc;
-  uint64_t SignalPollAt;
-  uint64_t SignalHoldoffUntil;
-  uint64_t SubscriberRetryAt;
-  uint32_t SubscriberRetries;
-  uint64_t SmsRetryAt;
-  uint32_t SmsRetries;
-  uint32_t NewSms[MBIM_CORE_NEW_SMS_QUEUE];
-  uint32_t NewSmsCount;
+  uint64_t InitAt;
+  bool ModemReadyUrc; /* "+EIND: 128" since the modem started */
 
   /* Device. */
   char Imei[24];
   char Firmware[64];
-  char Model[64];
   bool SwRadioOn;
   bool DesiredRadioOn;
 
   /* SIM. */
   bool SimAbsent;
   uint32_t SimGeneration;
+  uint32_t SimBusyTries;
+  uint64_t SubscriberAt; /* next try after +CME ERROR: 14; 0 = none */
   uint32_t Cpin;
   uint32_t ReadyState;
   uint32_t IndicatedReadyState;
@@ -448,29 +416,37 @@ typedef struct {
   char Spn[33];
 
   /* Network. */
-  uint32_t RegStat[3]; /* CREG, CGREG, CEREG (3GPP values, 0xFF unknown) */
-  uint32_t RegAct[3];
-  uint32_t RejectCause;
+  MBIM_CORE_REGISTRATION Reg[2];
   uint32_t CopsMode;
   char ProviderId[8];
   char ProviderName[41];
-  uint32_t AttachState; /* 0 detached, 1 attached, 0xFF unknown */
+  char ManualProviderId[8]; /* of the last manual registration */
+  uint32_t AttachState;     /* 0 detached, 1 attached, 0xFF unknown */
   uint32_t IndicatedRegisterState;
   uint32_t IndicatedDataClass;
   char IndicatedProviderId[8];
   uint32_t IndicatedPacketState;
-  uint32_t CsqRssi;
-  uint32_t CsqBer;
-  uint32_t Rsrp;
-  uint32_t SignalInterval;
+  uint32_t IndicatedPacketClass;
+  uint32_t Rssi;           /* coded like +CSQ: 0..31, 99 unknown */
+  uint32_t ErrorRate;      /* 0..7, 99 unknown */
+  uint32_t SignalInterval; /* seconds */
   uint32_t RssiThreshold;
   uint32_t ErrorRateThreshold;
   uint32_t IndicatedRssi;
   uint32_t IndicatedErrorRate;
   uint64_t LastSignalIndication;
+  uint64_t SignalAt; /* a change waits for the interval; 0 = none */
   uint32_t IdleHint;
   MBIM_CORE_PROVIDER Providers[MBIM_CORE_PROVIDERS];
   uint32_t ProviderCount;
+
+  /* LTE attach. */
+  MBIM_CORE_ATTACH Attach[MBIM_CORE_ATTACH_CONTEXTS]; /* by roaming condition */
+  char AttachImsi[17];      /* whose they are */
+  uint32_t AttachRoaming;   /* the current condition */
+  MBIM_CORE_ACCESS LteAccess; /* of the last attach */
+  bool LteChanged;            /* not yet indicated */
+  bool IndicatedLte;
 
   /* Data. */
   MBIM_CORE_SESSION Sessions[MBIM_CORE_MAX_SESSIONS];
@@ -478,22 +454,18 @@ typedef struct {
   /* SMS. */
   uint32_t SmsUsed;
   uint32_t SmsTotal;
+  bool SmsReady; /* set up: format, events and store */
   bool SmsStorageKnown;
   uint32_t IndicatedSmsStorage;
   char Smsc[24];
   MBIM_CORE_SMS_RECORD SmsRecords[MBIM_CORE_SMS_RECORDS];
   uint32_t SmsRecordCount;
-  bool SmsRecordOverflow;
 
   MBIM_CORE_SNAPSHOT Stats;
 } MBIM_CORE;
 
 void MbimCoreInitialize(MBIM_CORE *Core, const MBIM_CORE_CONFIG *Config,
                         const MBIM_CORE_IO *Io);
-
-/* Replace one dialect entry (strings must outlive the core). */
-bool MbimCoreSetAtEntry(MBIM_CORE *Core, MBIM_AT_ID Id, const char *Format,
-                        const char *Prefix, uint32_t TimeoutMs);
 
 /* One host fragment (EvtMbbDeviceSendMbimFragment). */
 MBIM_CORE_RESULT MbimCoreSubmitFragment(MBIM_CORE *Core, const void *Data,
@@ -517,25 +489,6 @@ void MbimCoreSetModemState(MBIM_CORE *Core, MBIM_CORE_MODEM_STATE State,
                            uint64_t NowMs);
 
 void MbimCoreTick(MBIM_CORE *Core, uint64_t NowMs);
-
-/* Absolute time of the next MbimCoreTick work, or UINT64_MAX. */
-uint64_t MbimCoreNextDeadline(const MBIM_CORE *Core);
-
-/*
- * Queue a raw AT command for another module. It runs between MBIM
- * operations on the same AT channel; results arrive through Client (under
- * the caller's lock, from inside a later core call). Fails with
- * MbimCoreBufferTooSmall when the queue is full.
- */
-MBIM_CORE_RESULT MbimCoreSubmitAt(MBIM_CORE *Core, const char *Text,
-                                  const char *Prefix, const char *Payload,
-                                  uint32_t TimeoutMs, uint32_t Tag,
-                                  const MBIM_CORE_AT_CLIENT *Client,
-                                  uint64_t NowMs);
-
-/* Every URC is passed to Hook before the core handles it. */
-void MbimCoreSetUrcHook(MBIM_CORE *Core, MBIM_CORE_URC_HOOK Hook,
-                        void *Context);
 
 void MbimCoreGetSnapshot(const MBIM_CORE *Core, MBIM_CORE_SNAPSHOT *Snapshot);
 
