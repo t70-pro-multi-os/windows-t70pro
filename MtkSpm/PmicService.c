@@ -12,6 +12,8 @@ MALI_RESULT MtkPmicDispatch(MTK_PMIC_REQUEST *Request)
         return MtkSpmPmicPrmRead16(Request->Data.Read.Address, Request->Data.Read.Value);
     case MtkPmicWrite16:
         return MtkSpmPmicPrmWrite16(Request->Data.Write.Address, Request->Data.Write.Value);
+    case MtkPmicSetModemBootRails:
+        return MtkSpmPmicPrmSetModemBootRails();
     case MtkPmicDrain:
         return MtkSpmPmicPrmDrainKnownLock();
     case MtkPmicQueryKey:

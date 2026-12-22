@@ -49,7 +49,8 @@ typedef enum {
     MtkPmicTripRead,
     MtkPmicTripService,
     MtkPmicTripAcknowledge,
-    MtkPmicWrite16
+    MtkPmicWrite16,
+    MtkPmicSetModemBootRails
 } MTK_PMIC_OPERATION;
 
 typedef struct {

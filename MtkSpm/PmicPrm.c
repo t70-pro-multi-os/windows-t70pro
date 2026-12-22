@@ -1065,6 +1065,28 @@ Exit:
     return Result;
 }
 
+MALI_RESULT MtkSpmPmicPrmSetModemBootRails(void)
+{
+    PRM_INTERFACE Interface;
+    BOOLEAN Locked=FALSE;
+    uint64_t Generation=0;
+    uint32_t Value=0, FinalResult=0;
+    MALI_RESULT Result=PmicKeyClientEnter(1U);
+    if(Result!=MaliOk)return Result;
+    Result=PmicKeyOpen(&Interface,&Locked);
+    if(Result!=MaliOk)return Result;
+    Result=PmicV2QueryLocked(&Interface,MTK_PMIC_BROKER_VERSION_MODEM_BOOT_RAILS,
+                             MTK_PMIC_BROKER_CAP_MODEM_BOOT_RAILS);
+    if(Result==MaliOk) {
+        Result=PmicV2RunJobLocked(&Interface,MTK_PMIC_BROKER_VERSION_MODEM_BOOT_RAILS,
+                                  MtkPmicBrokerBeginModemBootRails,0,0,0,0,TRUE,
+                                  &Generation,&Value,&FinalResult);
+    }
+    Result=PmicKeyClose(&Interface,&Locked,Result);
+    PmicKeyClientLeave();
+    return Result;
+}
+
 MALI_RESULT MtkSpmPmicPrmRead16(uint32_t Address,uint16_t *Value) {
     if(!Value)return MaliInvalid;
     return PmicBrokerTransaction(MtkPmicBrokerBeginRead,Address,0,Value,0);

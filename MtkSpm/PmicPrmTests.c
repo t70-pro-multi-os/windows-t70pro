@@ -2095,7 +2095,22 @@ static void BatteryRestoreRecovery(void) {
     CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&Sample)!=MaliBusy && !PmicBatteryBifRestoreFault &&
           !PmicBatteryRetainedLease && !Core.GaugeLeaseToken);
 }
+static void ModemBootRailsTransaction(void)
+{
+    Reset();
+    PmicRegisters[0x15a6U/2U]=0xa928U;
+    PmicRegisters[0x1bf8U/2U]=0x8580U;
+
+    CHECK(MtkSpmPmicPrmSetModemBootRails()==MaliOk);
+    CHECK(PmicRegisters[0x15a6U/2U]==0xa934U && PmicRegisters[0x1bf8U/2U]==0x85b4U);
+    CHECK(WriteCommandCount==2 && WriteCommandAddresses[0]==0x15a6U &&
+          WriteCommandAddresses[1]==0x1bf8U && TimeUs>=2000U);
+    CHECK(GetCalls==1 && LockCalls==1 && UnlockCalls==1 && !LockHeld &&
+          Core.State==MtkPmicBrokerStateIdle && PmicClientState==0);
+}
+
 int TestMain(void) {
+    ModemBootRailsTransaction();
     /* Every group runs; the first failing line is the result. */
     PrmNotRun();
     BusyTraceBoundaries();

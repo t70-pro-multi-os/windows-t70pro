@@ -23,6 +23,7 @@ MALI_RESULT MtkSpmPmicPrmDrainKnownLock(void);
 
 MALI_RESULT MtkSpmPmicPrmRead16(uint32_t Address,uint16_t *Value);
 MALI_RESULT MtkSpmPmicPrmWrite16(uint32_t Address,uint16_t Value);
+MALI_RESULT MtkSpmPmicPrmSetModemBootRails(void);
 /* Returns one brokered, read-only key-state snapshot. This does not W1C the
    PMIC status register or enable an OS wake source. Output commits only after
    the PRM metadata Ack and module Unlock both succeed. */

@@ -38,6 +38,7 @@ MALI_RESULT MtkSpmPmicPrmRead16(uint32_t Address, uint16_t *Value) {
 MALI_RESULT MtkSpmPmicPrmWrite16(uint32_t Address, uint16_t Value) {
     (void)Address; (void)Value; return MaliBusy;
 }
+MALI_RESULT MtkSpmPmicPrmSetModemBootRails(void) { ++Calls; return MaliOk; }
 MALI_RESULT MtkSpmPmicPrmDrainKnownLock(void) { return MaliBusy; }
 MALI_RESULT MtkSpmPmicPrmQueryKeyIrq(void) { ++Calls; return MaliOk; }
 MALI_RESULT MtkSpmPmicPrmAcquireKeyIrqLease(uint64_t *Token) { (void)Token; return MaliBusy; }
@@ -132,6 +133,8 @@ int TestMain(void) {
     CHECK(MtkPmicDispatch(&Request)==MaliOk && Events.Generation==77);
     Request.Operation=(MTK_PMIC_OPERATION)0xffff;
     CHECK(MtkPmicDispatch(&Request)==MaliInvalid && Calls==5);
+    Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicSetModemBootRails};
+    CHECK(MtkPmicDispatch(&Request)==MaliOk && Calls==6);
     CHECK(MtkPmicDispatch(NULL)==MaliInvalid);
     Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicLeaseAcquireOp,
         .Data.Lease={.Lease=&Lease,.Kind=MtkPmicLeaseConnRails,.Flags=MTK_PMIC_LEASE_TRY}};
