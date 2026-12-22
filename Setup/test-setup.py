@@ -207,8 +207,12 @@ assert 'const uint DIIRFLAG_INSTALL_AS_SET = 0x40;' in stage
 assert stage.count('DiInstallDriverW(IntPtr.Zero, path, DIIRFLAG_INSTALL_AS_SET, out reboot)') == 1
 assert stage.count('[T70DriverSet]::Stage($flat, [ref]$reboot)') == 1
 assert 'Marshal.GetLastWin32Error()' in stage and 'if ($code -ne 0)' in stage
-before('$packages = @(Check-Files)', '::Copy(', stage)
-before('::Copy(', 'certutil.exe', stage)
+# Check-Files copies each driver file into the new $flat folder in the pass
+# that hashes it, so the bytes checked are the bytes staged; a mismatch
+# throws before certutil and staging, and finally removes $flat.
+assert '(Copy-Hashed $path $target) -ne $digest' in stage
+assert "[Guid]::NewGuid().ToString('N')" in stage
+before('$packages = @(Check-Files $flat)', 'certutil.exe', stage)
 before('certutil.exe', '::Stage($flat', stage)
 assert not any("PSScriptRoot 'Remove-Old.ps1'" in line for line in stage.splitlines())
 assert '/enum-devices' not in stage.lower()
@@ -216,9 +220,14 @@ assert '/enum-devices' not in stage.lower()
 assert stage.count('Get-WindowsDriver -Online') == 1
 before('Get-WindowsDriver -Online', 'Compare-DriverVer $ver $have', stage)
 before('Check-Versions $infs $setName', 'certutil.exe', stage)
-# Boot tracing is opt-in: installing a set does not touch the logger.
+# Boot tracing is opt-in. Install ends only a leftover one-shot watchdog trace
+# (Enable-T70Watchdog.cmd) through Disable-T70Debug.ps1 and says so; any other
+# boot trace stays and is only mentioned.
 assert 'Debug' not in update
-assert "'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\WMI\\GlobalLogger' -Name Start" in stage
+watch = stage[stage.index('function Stop-WatchdogTrace'):stage.index('function Set-DumpCount')]
+assert "OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\WMI\\GlobalLogger')" in watch
+before("-notlike '*\\T70Pro-Watchdog.etl'", "'Disable-T70Debug.ps1'", watch)
+assert 'Disable-T70Debug.cmd로 끌 수 있습니다' in watch and 'SetValue(' not in watch
 assert '-File "%~dp0Enable-T70Debug.ps1"\n' in (HERE / 'WoaUpdate/Enable-T70Debug.cmd').read_text()
 # Enabling starts from the saved original values, so no mode leaves flags behind.
 enable = (HERE / 'WoaUpdate/Enable-T70Debug.ps1').read_text()
@@ -233,8 +242,9 @@ assert 'Get-PnpDeviceProperty -InstanceId $device.InstanceId' in stage
 before("$service -eq 'MtkDisplay') { continue }", '현재 HANA678E 바인딩을 확인하지 못했습니다.', display_state)
 before('::Stage($flat', 'Remove-Item -LiteralPath $flat', stage)
 assert 'finally {' in stage and 'if ($LASTEXITCODE -ne 0)' in stage
-assert '[IO.File]::Copy($item.File.FullName, $copy, $false)' in stage
-assert 'Get-FileHash -LiteralPath $copy' in stage
+# The copy never overwrites, and its digest is taken from the bytes written.
+assert 'New-Object IO.FileStream($Target, [IO.FileMode]::CreateNew)' in stage
+assert '$copy.Write($buffer, 0, $count)' in stage
 assert 'if ($names.ContainsKey($entry.Name))' in stage
 assert 'if ($VerifyOnly)' in stage and 'exit $result' in stage
 assert 'RealTimeIsUniversal' in stage
@@ -245,7 +255,12 @@ before('if ($display.Conflict) { throw', 'Initialize-GpuTrial (-not $display.Bou
 before('$infs = @(Select-Graphics $packages $infs $flat)', '::Stage($flat', stage)
 trial = stage[stage.index('function Set-GpuTrial'):stage.index('function Initialize-GpuTrial')]
 assert '$key.Flush()' in trial and trial.count('DeleteValue(') == stage.count('DeleteValue(') == 1
-assert 'Mt6789GuardOverride' not in trial and stage.count('SetValue(') == 1
+# Besides the GPU trial, the only registry write keeps 50 minidumps; the kind
+# of dump is not changed and the log gives the way back.
+dumps = stage[stage.index('function Set-DumpCount'):stage.index('function Save-Registry')]
+assert "SetValue('MinidumpsCount', 50, " in dumps and 'reg delete' in dumps and 'reg add' in dumps
+assert 'Mt6789GuardOverride' not in trial and stage.count('SetValue(') == 2
+assert trial.count('SetValue(') == dumps.count('SetValue(') == 1
 assert stage.count('Set-GpuTrial @{}') == 1 and 'Set-GpuTrial @{}' in stage[stage.index('function Confirm-Graphics'):]
 assert '"/confirm-graphics" set "T70INSTALLMODE=-ConfirmGraphics"' in update
 assert (HERE / 'WoaUpdate/Confirm-Graphics.cmd').read_text().endswith('\ncall "%~dp0Install.cmd" /confirm-graphics\n')
