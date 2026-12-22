@@ -29,9 +29,10 @@ establishes the firmware-side path.
 
 The current tracked UFS INF sources set both MtkUfs and its PRM upper filter
 to StartType=0 (SERVICE_BOOT_START). The Storport miniport remains in the SCSI
-Miniport group. MtkSd and its GPIO provider MtkGpio use demand-start
-with BootFlags=0x88 for SD/WinPE boot. MtkUsb uses demand-start with
-BootFlags=0x80 for WinPE.
+Miniport group. MtkSd uses demand-start with BootFlags=0x88 for SD and
+WinPE boot. MtkGpio, MtkI2c and MtkUsb use demand-start with BootFlags=0x80
+for WinPE; the inbox GPIOClx0101 has no BootFlags, so MtkGpio cannot start
+for an SD boot (0x08) and MtkSd does not need it.
 Windows/test-storage-boot-inf.py checks the source settings and is run by
 Windows/build.py for --ufs, --ufs-power, --sd, and --usb. ARM64 UFS, UFS
 power-filter, SD, and USB links pass. The

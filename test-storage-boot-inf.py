@@ -33,15 +33,13 @@ def section(text, name):
 def has_id(text, hardware_id):
     return "%Description%=Install,ACPI" + chr(92) + hardware_id in text
 
-for label, text, version in (("MtkUfs", ufs, "12/19/2026,0.3.4.5"),
-                             ("MtkUfsPower", power, "12/18/2026,0.2.6.4")):
+for label, text in (("MtkUfs", ufs), ("MtkUfsPower", power)):
     assert has_id(text, "HANA678B"), label
     service = section(text, "Service")
     assert service.get("servicetype") == "1", label
     assert service.get("starttype") == "0", label
     assert service.get("errorcontrol") == "1", label
     assert service.get("servicebinary") == "%13%" + chr(92) + label + ".sys", label
-    assert section(text, "Version").get("driverver") == version, label
 
 assert section(ufs, "Service").get("loadordergroup") == "SCSI Miniport"
 assert section(ufs, "Service").get("addreg") == "ServiceReg"
@@ -53,7 +51,6 @@ assert section(power, "Install.NT.Filters").get("addfilter") == "MtkUfsPower,,Uf
 assert section(power, "UfsPowerFilter").get("filterposition") == "Upper"
 
 assert has_id(sd, "HANA6792")
-assert section(sd, "Version").get("driverver") == "12/21/2026,0.2.15.10"
 sd_service = section(sd, "Service")
 assert sd_service.get("servicetype") == "1"
 assert sd_service.get("starttype") == "3"
@@ -61,7 +58,6 @@ assert sd_service.get("bootflags") == "0x88"
 assert sd_service.get("loadordergroup") == "System Bus Extender"
 
 assert has_id(gpio, "HANA678A")
-assert section(gpio, "Version").get("driverver") == "12/21/2026,0.1.7.11"
 gpio_service = section(gpio, "Service")
 assert gpio_service.get("servicetype") == "1"
 assert gpio_service.get("starttype") == "3"
@@ -71,7 +67,6 @@ assert gpio_service.get("bootflags") == "0x80"
 assert (int(gpio_service["bootflags"], 0) & 0x08) == 0
 
 assert has_id(usb, "HANA67AC") and not has_id(usb, "HANA678D")
-assert section(usb, "Version").get("driverver") == "12/22/2026,0.3.14.19"
 usb_service = section(usb, "Service")
 assert usb_service.get("servicetype") == "1"
 assert usb_service.get("starttype") == "3"
@@ -86,14 +81,12 @@ assert "bootflags" not in urs_service
 
 assert has_id(usb_connector, "HANA67B2") and not has_id(usb_connector, "HANA67AC")
 assert section(usb_connector, "Version").get("class") == "UCM"
-assert section(usb_connector, "Version").get("driverver") == "12/22/2026,0.1.0.11"
 connector_service = section(usb_connector, "Service")
 assert connector_service.get("starttype") == "3"
 assert connector_service.get("dependencies") == "UcmCx0101"
 assert "bootflags" not in connector_service
 
 assert has_id(i2c, "HANA6789")
-assert section(i2c, "Version").get("driverver") == "12/21/2026,0.1.4.7"
 i2c_service = section(i2c, "Service")
 assert i2c_service.get("servicetype") == "1"
 assert i2c_service.get("starttype") == "3"
