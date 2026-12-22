@@ -104,8 +104,12 @@ MTK_CCIF_HIF_STATUS MtkCcifHifResetQueues(MTK_CCIF_HIF *Hif) {
   return MtkCcifHifOk;
 }
 
-void MtkCcifHifUseException(MTK_CCIF_HIF *Hif, int Exception) {
-  if (Hif) Hif->UseException = Exception ? 1 : 0;
+MTK_CCIF_HIF_STATUS MtkCcifHifEnterException(MTK_CCIF_HIF *Hif) {
+  if (!Hif || !Hif->Ready) return MtkCcifHifInvalid;
+  Hif->UseException = 1;
+  ResetSet(&Hif->Exception);
+  ResetSeq(Hif);
+  return MtkCcifHifOk;
 }
 
 MTK_CCIF_HIF_STATUS MtkCcifHifResetSram(const MTK_CCCI_CCIF_IO *Ap, const MTK_CCCI_CCIF_IO *Md,
@@ -122,6 +126,14 @@ MTK_CCIF_HIF_STATUS MtkCcifHifResetSram(const MTK_CCCI_CCIF_IO *Ap, const MTK_CC
       Ap->Write32(Ap->Context, Offset + 4, MdssDebugMdAddress) ||
       Ap->Write32(Ap->Context, Offset + 8, MdssDebugBytes))
     return MtkCcifHifIoError;
+  return MtkCcifHifOk;
+}
+
+MTK_CCIF_HIF_STATUS MtkCcifHifDumpSram(const MTK_CCCI_CCIF_IO *Ap, uint32_t Words[MTK_CCIF_SRAM_DUMP_WORDS]) {
+  const uint32_t First = MTK_CCIF_SRAM_OFFSET + MTK_CCIF_SRAM_BYTES - MTK_CCIF_SRAM_DUMP_WORDS * 4U;
+  if (!Ap || !Ap->Read32 || !Words) return MtkCcifHifInvalid;
+  for (uint32_t Index = 0; Index < MTK_CCIF_SRAM_DUMP_WORDS; Index++)
+    if (Ap->Read32(Ap->Context, First + Index * 4U, &Words[Index])) return MtkCcifHifIoError;
   return MtkCcifHifOk;
 }
 
@@ -145,14 +157,6 @@ static MTK_CCIF_HIF_STATUS NotifyRing(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO 
     return MtkCcifHifOk;
   }
   return Notify == MtkCcciCcifSuccess ? MtkCcifHifOk : MtkCcifHifPosted;
-}
-
-MTK_CCIF_HIF_STATUS MtkCcifHifRetryPosted(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue) {
-  if (!Hif || !Hif->Ready || !Ap || Queue >= MTK_CCIF_QUEUES || !ActiveSet(Hif)->TxBytes[Queue])
-    return MtkCcifHifInvalid;
-  for (unsigned Retry = 0; Retry < 2; ++Retry)
-    if (NotifyRing(Hif, Ap, Queue) == MtkCcifHifOk) return MtkCcifHifOk;
-  return MtkCcifHifPosted;
 }
 
 MTK_CCIF_HIF_STATUS MtkCcifHifSend(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue,
@@ -223,6 +227,8 @@ static MTK_CCIF_HIF_STATUS CheckSequence(MTK_CCIF_HIF *Hif, MTK_CCIF_PACKET *Pac
       ((uint16_t)(Packet->Sequence - Previous) & 0x7FFFU) != 1U) {
     Hif->SequenceGaps++;
     Hif->LastGapChannel = Packet->Channel;
+    Hif->LastGapPrevious = Previous;
+    Hif->LastGapSequence = Packet->Sequence;
     return MtkCcifHifSequenceGap;
   }
   Hif->RxSequence[Packet->Channel] = Packet->Sequence;
@@ -280,19 +286,12 @@ MTK_CCIF_HIF_STATUS MtkCcifHifWriteHandshake2(MTK_CCIF_HIF *Hif, const MTK_CCCI_
                                               uint32_t QueryBytes, const void *Payload,
                                               uint32_t PayloadBytes, uint32_t TxChannel) {
   const uint8_t *In = (const uint8_t *)Payload;
-  uint32_t Up = MTK_CCIF_SRAM_OFFSET + HEADER_BYTES + QueryBytes, Offset, Busy;
+  uint32_t Up = MTK_CCIF_SRAM_OFFSET + HEADER_BYTES + QueryBytes, Offset;
   MTK_CCCI_CCIF_STATUS Notify;
-  if (!Hif || !Ap || !Ap->Read32 || !Ap->Write32 || !Payload || (QueryBytes & 3U) || (PayloadBytes & 3U) ||
+  if (!Hif || !Ap || !Ap->Write32 || !Payload || (QueryBytes & 3U) || (PayloadBytes & 3U) ||
       (uint64_t)2 * HEADER_BYTES + QueryBytes + PayloadBytes >
           MTK_CCIF_SRAM_BYTES - MTK_CCIF_SRAM_TRACE_BYTES)
     return MtkCcifHifInvalid;
-  /* The modem may still be consuming the previous SRAM payload. Do not
-   * overwrite it. This channel is only submitted by the boot worker. */
-  if (Ap->Read32(Ap->Context, 0x04U, &Busy)) return MtkCcifHifIoError;
-  if (Busy & (1U << MTK_CCIF_CH_SRAM)) {
-    Hif->BusySkips++;
-    return MtkCcifHifBusy;
-  }
   /* up_header: data[0] = 0, data[1] = packet size, the channel word holds
    * only tx_ch, reserved = MD_INIT_CHK_ID. */
   if (Ap->Write32(Ap->Context, Up, 0) ||
@@ -304,7 +303,9 @@ MTK_CCIF_HIF_STATUS MtkCcifHifWriteHandshake2(MTK_CCIF_HIF *Hif, const MTK_CCCI_
     if (Ap->Write32(Ap->Context, Up + HEADER_BYTES + Offset, Load32(In + Offset)))
       return MtkCcifHifIoError;
   Notify = MtkCcciCcifSend(Ap, MTK_CCIF_CH_SRAM);
-  /* Busy after a write has ambiguous ownership; do not auto-retry. */
-  if (Notify == MtkCcciCcifBusy) Hif->BusySkips++;
+  if (Notify == MtkCcciCcifBusy) {
+    Hif->BusySkips++;
+    return MtkCcifHifBusy;
+  }
   return Notify == MtkCcciCcifSuccess ? MtkCcifHifOk : MtkCcifHifIoError;
 }

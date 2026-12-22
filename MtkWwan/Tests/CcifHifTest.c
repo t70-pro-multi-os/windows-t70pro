@@ -128,16 +128,9 @@ static void SendPath(void) {
   Message(M, 32, MTK_CCCI_FS_TX, 0, 0, 32);
   uint32_t Before = Hif.TxPackets;
   CHECK(MtkCcifHifSend(&Hif, &Ap, 4, M, 32, 0) == MtkCcifHifPosted);
-  uint32_t RingWrite = Hif.Normal.View[4].Shared->Transmit.Write;
-  unsigned Reads = ApBlock.Reads, Writes = ApBlock.Writes;
-  CHECK(MtkCcifHifRetryPosted(&Hif, &Ap, 4) == MtkCcifHifPosted);
-  CHECK(ApBlock.Reads == Reads + 2 && ApBlock.Writes == Writes);
   ApBlock.Fail = 0;
   ApBlock.Regs[1] = 0;
-  CHECK(MtkCcifHifRetryPosted(&Hif, &Ap, 4) == MtkCcifHifOk);
-  CHECK(ApBlock.LastChannel == 4 && ApBlock.Writes == Writes + 2);
   CHECK(Hif.TxPackets == Before + 1 && Hif.TxSequence[MTK_CCCI_FS_TX] == 3);
-  CHECK(Hif.Normal.View[4].Shared->Transmit.Write == RingWrite);
 }
 
 static void ReceivePath(void) {
@@ -158,7 +151,9 @@ static void ReceivePath(void) {
   CHECK(MtkCcifHifReceive(&Hif, 5, Out, sizeof(Out), &P) == MtkCcifHifOk && P.Sequence == 1);
   /* seq 3 after 1 with the assert bit: delivered, reported as a gap. */
   CHECK(MtkCcifHifReceive(&Hif, 5, Out, sizeof(Out), &P) == MtkCcifHifSequenceGap);
+  CHECK(P.Channel == 10 && P.Sequence == 3 && P.Bytes == 40 && Out[16] == (uint8_t)(16 * 7));
   CHECK(Hif.SequenceGaps == 1 && Hif.LastGapChannel == 10 && Hif.RxSequence[10] == 1);
+  CHECK(Hif.LastGapPrevious == 1 && Hif.LastGapSequence == 3);
   CHECK(MtkCcifHifReceive(&Hif, 5, Out, sizeof(Out), &P) == MtkCcifHifEmpty);
   /* Without the assert bit any number is accepted. */
   Message(M, 40, 10, 9, 0, 40);
@@ -181,15 +176,22 @@ static void ResetAndException(void) {
   CHECK(!Hif.Normal.View[5].Shared->Receive.Read && !Hif.Normal.View[5].Shared->Receive.Write);
   CHECK(!Hif.Normal.View[0].Shared->Transmit.Write && !Hif.TxSequence[MTK_CCCI_CONTROL_TX]);
   CHECK(Hif.RxSequence[10] == 0xFFFF && Le32(Hif.Normal.Control[7] + 16) == 0);
-  MtkCcifHifUseException(&Hif, 1);
+  /* The clear-queue ack selects the exception rings empty and restarts every
+   * sequence number. */
+  Hif.TxSequence[MTK_CCCI_FS_TX] = 9;
+  Hif.RxSequence[14] = 7;
+  Hif.Exception.View[1].Shared->Receive.Write = 64;
+  Hif.Exception.View[1].Shared->Transmit.Read = 32;
+  CHECK(MtkCcifHifEnterException(&Hif) == MtkCcifHifOk && MtkCcifHifEnterException(NULL) == MtkCcifHifInvalid);
+  CHECK(!Hif.TxSequence[MTK_CCCI_FS_TX] && Hif.RxSequence[14] == 0xFFFF);
+  CHECK(!Hif.Exception.View[1].Shared->Receive.Write && !Hif.Exception.View[1].Shared->Transmit.Read);
   CHECK(MtkCcifHifWriteRoom(&Hif, 0) == 12 * 1024 - 1 && MtkCcifHifWriteRoom(&Hif, 3) == 0);
   memset(&ApBlock, 0, sizeof(ApBlock));
   Message(M, 32, MTK_CCCI_CONTROL_TX, 0, 0, 32);
   CHECK(MtkCcifHifSend(&Hif, &Ap, 0, M, 32, 0) == MtkCcifHifOk);
   CHECK(Hif.Exception.View[0].Shared->Transmit.Write == 48 && !Hif.Normal.View[0].Shared->Transmit.Write);
   CHECK(MtkCcifHifSend(&Hif, &Ap, 3, M, 32, 0) == MtkCcifHifInvalid);
-  MtkCcifHifUseException(&Hif, 0);
-  CHECK(MtkCcifHifResetQueues(&Hif) == MtkCcifHifOk && !Hif.Exception.View[0].Shared->Transmit.Write);
+  CHECK(MtkCcifHifResetQueues(&Hif) == MtkCcifHifOk && !Hif.UseException && !Hif.Exception.View[0].Shared->Transmit.Write);
 }
 
 static void Sram(void) {
@@ -202,6 +204,15 @@ static void Sram(void) {
   for (unsigned I = 0; I < 128; I++) CHECK(!MdBlock.Regs[0x40 + I]);
   CHECK(ApBlock.Regs[0x40 + 125] == MTK_CCIF_SRAM_TRACE_MAGIC && ApBlock.Regs[0x40 + 126] == 0x12340000 &&
         ApBlock.Regs[0x40 + 127] == 0x8000);
+  /* The dump is the modem's 60-byte boot trace and those three words. */
+  uint32_t Dump[MTK_CCIF_SRAM_DUMP_WORDS];
+  ApBlock.Regs[0x40 + 109] = 0xBAD;
+  ApBlock.Regs[0x40 + 110] = 0x11;
+  ApBlock.Regs[0x40 + 111] = 0x205;
+  CHECK(sizeof(Dump) == 72 && MtkCcifHifDumpSram(&Ap, Dump) == MtkCcifHifOk);
+  CHECK(Dump[0] == 0x11 && Dump[1] == 0x205 && !Dump[14] && Dump[15] == MTK_CCIF_SRAM_TRACE_MAGIC &&
+        Dump[16] == 0x12340000 && Dump[17] == 0x8000);
+  CHECK(MtkCcifHifDumpSram(NULL, Dump) == MtkCcifHifInvalid);
   MdBlock.Fail = 1;
   CHECK(MtkCcifHifResetSram(&Ap, &Md, 0, 0) == MtkCcifHifIoError);
   MdBlock.Fail = 0;
@@ -232,8 +243,10 @@ static void Sram(void) {
   static uint8_t Large[512];
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 432, 1) == MtkCcifHifInvalid);
   ApBlock.LastChannel = 0;
+  /* ccif_hif_fill_rt_header writes first; md_ccif_send then finds the channel
+   * busy and only logs. */
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 420, 1) == MtkCcifHifBusy);
-  CHECK(Up[1] == 16 + sizeof(Payload) && Up[4] == Le32(Payload) && !ApBlock.LastChannel);
+  CHECK(Up[1] == 16 + 420 && !Up[4] && !ApBlock.LastChannel);
   ApBlock.Regs[1] &= ~(1U << MTK_CCIF_CH_SRAM);
   CHECK(MtkCcifHifWriteHandshake2(&Hif, &Ap, 40, Large, 420, 1) == MtkCcifHifOk);
   CHECK(Up[1] == 16 + 420 && ApBlock.LastChannel == MTK_CCIF_CH_SRAM);

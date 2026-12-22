@@ -25,10 +25,12 @@
 /* APCCIF_CHDATA and the 512-byte SRAM (mediatek,sram-size 0x200). */
 #define MTK_CCIF_SRAM_OFFSET 0x100U
 #define MTK_CCIF_SRAM_BYTES 512U
-/* The last 12 SRAM bytes carry the bootup-trace magic, the MDSS debug
- * region's MD address and its size (ccci_reset_ccif_hw). */
+/* The last 72 SRAM bytes (CCCI_EE_SIZE_CCIF_SRAM) carry 60 bytes of the
+ * modem's bootup trace, the trace magic, the MDSS debug region's MD address
+ * and its size (ccci_reset_ccif_hw). */
 #define MTK_CCIF_SRAM_TRACE_MAGIC 0x7274626EU
 #define MTK_CCIF_SRAM_TRACE_BYTES 12U
+#define MTK_CCIF_SRAM_DUMP_WORDS 18U
 /* Channel bits (ccif_hif_reg.h). */
 #define MTK_CCIF_CH_SRAM 15U
 #define MTK_CCIF_CH_CCB_WAKEUP 7U
@@ -41,7 +43,6 @@
 #define MTK_CCIF_CH_SEQ_ERROR 21U
 #define MTK_CCIF_CH_H2D_EXCEPTION_ACK 16U
 #define MTK_CCIF_CH_H2D_EXCEPTION_CLEARQ_ACK 17U
-#define MTK_CCIF_CH_H2D_FORCE_MD_ASSERT 18U
 /* Control-channel ids used by the handshake. */
 #define MTK_CCCI_CONTROL_RX 0U
 #define MTK_CCCI_CONTROL_TX 1U
@@ -58,7 +59,7 @@ typedef enum {
   MtkCcifHifCorrupt,    /* ring control or frame damaged */
   MtkCcifHifIoError,
   MtkCcifHifSequenceGap, /* packet delivered; stock force-asserts the modem */
-  MtkCcifHifBusy,        /* HS2 SRAM channel busy before we wrote anything */
+  MtkCcifHifBusy,        /* the modem had not taken the previous SRAM doorbell */
   MtkCcifHifPosted       /* TX ring owns the frame; notification failed */
 } MTK_CCIF_HIF_STATUS;
 
@@ -77,6 +78,7 @@ typedef struct {
   uint16_t RxSequence[MTK_CCIF_CHANNELS]; /* 0xFFFF = none received */
   uint32_t SequenceGaps;
   uint32_t LastGapChannel;
+  uint16_t LastGapPrevious, LastGapSequence;
   uint32_t TxPackets, RxPackets, BusySkips;
 } MTK_CCIF_HIF;
 
@@ -102,8 +104,11 @@ MTK_CCIF_HIF_STATUS MtkCcifHifResetQueues(MTK_CCIF_HIF *Hif);
  * and write the trace magic with the MDSS debug region's MD address/size. */
 MTK_CCIF_HIF_STATUS MtkCcifHifResetSram(const MTK_CCCI_CCIF_IO *Ap, const MTK_CCCI_CCIF_IO *Md,
                                         uint32_t MdssDebugMdAddress, uint32_t MdssDebugBytes);
-/* md_ccif_switch_ringbuf (exception entry/clear-queue ack). */
-void MtkCcifHifUseException(MTK_CCIF_HIF *Hif, int Exception);
+/* ccif_debug_dump_data as mdee_dumper_v3.c calls it: the last 72 bytes. */
+MTK_CCIF_HIF_STATUS MtkCcifHifDumpSram(const MTK_CCCI_CCIF_IO *Ap, uint32_t Words[MTK_CCIF_SRAM_DUMP_WORDS]);
+/* md_ccif_send_data(H2D_EXCEPTION_CLEARQ_ACK) before its doorbell:
+ * md_ccif_switch_ringbuf(RB_EXP), then md_ccif_reset_queue. */
+MTK_CCIF_HIF_STATUS MtkCcifHifEnterException(MTK_CCIF_HIF *Hif);
 /* md_ccif_op_send_skb: Message starts with a CCCI header whose channel is
  * set; the sequence number and assert bit are assigned here (RPC/FS clear
  * the assert bit unless WaitingForHs2). A busy CCIF channel is not an
@@ -120,10 +125,10 @@ typedef struct {
 MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap,
                                          MTK_MD_COOLING *Cooling, unsigned Reduction);
 
-/* Retry only the notification for a frame already owned by the ring. */
-MTK_CCIF_HIF_STATUS MtkCcifHifRetryPosted(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap, uint32_t Queue);
 uint32_t MtkCcifHifWriteRoom(const MTK_CCIF_HIF *Hif, uint32_t Queue);
-/* One packet from a queue's receive ring; consumes it. */
+/* One packet from a queue's receive ring; consumes it. A SequenceGap packet
+ * is valid: ccif_rx_collect delivers it before ccci_md_check_rx_seq_num
+ * force-asserts the modem. */
 MTK_CCIF_HIF_STATUS MtkCcifHifReceive(MTK_CCIF_HIF *Hif, uint32_t Queue, void *Buffer,
                                       size_t Capacity, MTK_CCIF_PACKET *Packet);
 /* md_ccif_sram_rx_work: dl_header plus QueryBytes of md_query_ap_feature
@@ -132,7 +137,9 @@ MTK_CCIF_HIF_STATUS MtkCcifHifReadHandshake1(MTK_CCIF_HIF *Hif, const MTK_CCCI_C
                                              uint32_t QueryBytes, void *Buffer, size_t Capacity,
                                              MTK_CCIF_PACKET *Packet);
 /* ccif_hif_fill_rt_header + payload + ccci_hif_send_data(H2D_SRAM): the
- * up_header follows md_rt_data (QueryBytes) in the SRAM layout. */
+ * up_header follows md_rt_data (QueryBytes) in the SRAM layout. As in
+ * md_ccif_send, a busy channel leaves the written payload without a new
+ * doorbell. */
 MTK_CCIF_HIF_STATUS MtkCcifHifWriteHandshake2(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_IO *Ap,
                                               uint32_t QueryBytes, const void *Payload,
                                               uint32_t PayloadBytes, uint32_t TxChannel);
