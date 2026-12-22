@@ -5,8 +5,11 @@
 
 /* Stable zeroed nonpaged storage. Each exported stream retains Parent until
  * its final Release. Gate counts live exported streams, WorkGate their calls
- * in progress. The DMA channel and the service group are PortCls's own
- * objects and are returned from NewStream as they are.
+ * in progress. An exported stream forwards SetFormat, SetNotificationFreq and
+ * SetState at PASSIVE_LEVEL only and one at a time (its own mutex, held
+ * through the forwarded call): PortCls does not serialize a closing pin's
+ * SetState with a power notification's. The DMA channel and the service group
+ * are PortCls's own objects and are returned from NewStream as they are.
  */
 struct MTK_AUDIO_EXPORT_OWNER {
  volatile LONG Gate,WorkGate;

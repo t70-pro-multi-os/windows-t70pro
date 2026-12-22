@@ -16,6 +16,13 @@
 #include <mutex>
 static thread_local unsigned char Irql; // per thread, as the real IRQL
 unsigned char KeGetCurrentIrql(){return Irql;}
+// The exported stream's state mutex (AudioExportOwner.cpp): PASSIVE waits only.
+static std::mutex HostLock;static std::vector<std::mutex *> HostMutexes;
+void KeInitializeMutex(KMUTEX *M,ULONG){auto H=new std::mutex;M->Host=H;std::lock_guard<std::mutex> L(HostLock);HostMutexes.push_back(H);}
+NTSTATUS KeWaitForSingleObject(void *M,KWAIT_REASON,KPROCESSOR_MODE,BOOLEAN,void *T){
+ assert(Irql==PASSIVE_LEVEL&&!T);((std::mutex *)((KMUTEX *)M)->Host)->lock();return 0;
+}
+LONG KeReleaseMutex(KMUTEX *M,BOOLEAN){((std::mutex *)M->Host)->unlock();return 0;}
 struct Channel:IDmaChannel{
  // References: the factory's buffer and the pin (its destructor drops the last).
  std::atomic<ULONG> Refs{0};ULONG Free=0,Copies=0,Size=0;NTSTATUS Status=0;bool Bad=false;LONGLONG Dma=0x123400;ULONG Actual=512;unsigned char Ram[32768]={};
@@ -549,12 +556,43 @@ static void ReclaimTests(){
   }
   Done=true;Worker.join();assert(Tries>0&&!F.Stream&&P.Freed()==Frees&&F.ReleaseFailures==2);
  }
+ // A closing pin and a device power change drive one stream from two threads:
+ // portcls.sys CPortPinWaveCyclic::Close walks it to STOP (a failed step turns
+ // DistributeDeviceState back to the pin's state) with no lock in common with
+ // CPortPinWaveCyclic::PowerNotify, which takes it to STOP for Dx and back up
+ // for D0; Close skips a suspended pin's stream. The exported stream runs one
+ // SetState at a time, no step faults it, and the release that follows stops
+ // and reclaims it from wherever the two walks left it.
+ for(unsigned Round=0;Round<300;Round++){
+  Calls=0;auto X=Open(STATUS_SUCCESS);ToRun(X);Calls=0;
+  std::atomic<bool> Go{false},Suspended{false};
+  std::thread Power([&]{
+   while(!Go)std::this_thread::yield();
+   Suspended=true;
+   for(KSSTATE S:{KSSTATE_PAUSE,KSSTATE_ACQUIRE,KSSTATE_STOP})(void)X.S->SetState(S);
+   if(Round%2){
+    Suspended=false;
+    for(KSSTATE S:{KSSTATE_ACQUIRE,KSSTATE_PAUSE,KSSTATE_RUN})(void)X.S->SetState(S);
+   }
+  });
+  Go=true;for(unsigned Late=Round%5;Late;Late--)std::this_thread::yield();
+  int At=KSSTATE_RUN,Target=KSSTATE_STOP;bool Failed=false;
+  while(At!=Target){
+   const int Next=At+(At>Target?-1:1);
+   const NTSTATUS S=Suspended?STATUS_SUCCESS:X.S->SetState((KSSTATE)Next);
+   if(S<0&&!Failed){Failed=true;Target=KSSTATE_RUN;}else At=Next;
+  }
+  Power.join();
+  ULONG Position=0;assert(Calls<200&&X.S->GetPosition(&Position)==0); // not faulted
+  X.Drop();Frees++;Releases++;Calls=0;
+  assert(MtkWaveCyclicFactoryReclaim(&F)==0);Gone(0,Frees,Releases);
+ }
  assert(F.CreateFailures==2&&F.Releases==(LONG)Releases);
  // Board stop after releases: nothing left to stop or drain.
  assert(B.BeforeIrqClose(B.StreamOwner)==0);B.Irq.Owner.Interrupt=nullptr;
  assert(MtkWaveCyclicFactoryClose(&F)==0&&M->Close(Confirm,&P)==0&&M->Release()==0);
  assert(P.Refs==1&&G.Refs==1&&P.Freed()==Frees);
- printf("Stream release: %u releases (pin closed in STOP/ACQUIRE/PAUSE/RUN, BUSY, callback, stop failure, concurrent)\n",Releases);
+ printf("Stream release: %u releases (pin closed in STOP/ACQUIRE/PAUSE/RUN, BUSY, callback, stop failure, concurrent, close against power change)\n",Releases);
  Exports=nullptr;CheckedExports=nullptr;ObservedFactory=nullptr;ObservedContext=nullptr;
 }
 static void ResizeTests(){
@@ -867,5 +905,6 @@ int main(){
  NormalizeTests();
  PrefetchTests();
  FactoryTests();ServiceFactoryTests();ReclaimTests();
+ for(auto H:HostMutexes)delete H;
  puts("WaveCyclic concrete stream COM, lease, failure and PCM methods passed");
 }

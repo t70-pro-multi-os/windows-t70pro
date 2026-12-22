@@ -3,14 +3,37 @@
 #define MTK_AUDIO_ATTEMPT_H
 /* Attempt markers of the speaker (MtkStartAttempt), the microphone
  * (MtkCaptureAttempt) and the FM capture (MtkFmCaptureAttempt): REG_DWORD
- * 0x100 | stage under the device's Device Parameters key, written and flushed
- * before each start stage and before the first playback or capture of a boot,
- * deleted when that attempt returns. A marker found by the next start names
- * the stage of an attempt that never returned (bugcheck, hang, hard reset).
+ * 0x100 | stage under the device's Device Parameters key, written before each
+ * start stage and before the first playback or capture of a boot, deleted
+ * when that attempt returns. A marker found by the next start names the stage
+ * of an attempt that never returned (bugcheck, hang, hard reset).
  *
  * Markers are evidence only: every start goes ahead. The stock driver keeps
  * no memory of an earlier boot (mt6789_afe_pcm_dev_probe, mt6789-afe-pcm.c),
- * and a bugcheck caused elsewhere leaves the same marker.
+ * and a bugcheck caused elsewhere leaves the same marker. The bugchecks that
+ * made builds up to 0.3.3.17 refuse a start after two markers had their
+ * causes in this driver and those are removed: a wrapper returned in place of
+ * PortCls's service group, the service DPC of a freed group, a stream
+ * released while its pin was reopened, and SetState of a closing pin racing a
+ * power notification (README, PortCls service group, DPC and device mutex).
+ * A refusal protected nothing and left the tablet without sound until a
+ * driver update.
+ *
+ * Registry use (MSDN): IoOpenDeviceRegistryKey needs a system thread at
+ * PASSIVE_LEVEL; ZwFlushKey returns when the whole hive is on disk (31 to
+ * 66 s were seen on this tablet's SD card) and a flush "blocks modifications
+ * to all keys" of the hive meanwhile (RegFlushKey). PortCls calls the
+ * adapter's start and stop with its device mutex held (PnpStartDevice,
+ * portcls.sys 10.0.26100: AcquireDevice around the call) and SetState and
+ * the power callbacks likewise. So no path of this driver writes or flushes
+ * the registry: markers, records and MtkRenderDiag are noted in memory
+ * (MTK_AUDIO_NOTES, at or below DISPATCH_LEVEL, any lock held) and one
+ * system thread per device key, holding no lock, writes what was noted and
+ * then flushes once. A marker or record reaches the disk one flush after it
+ * was noted. A bugcheck inside that time leaves the earlier state (its
+ * minidump names the place); a hang leaves the stage it hangs in; and an
+ * attempt whose end was noted but not yet on disk at a reset reads as
+ * interrupted at the next start.
  *
  * Values beside each marker (speaker / microphone / FM):
  *   MtkStartRetry / MtkCaptureRetry / MtkFmCaptureRetry: consecutive
@@ -46,13 +69,26 @@ typedef struct {
 /* Marker, Retry and MarkerBuild as found (0 when absent; Marker MAXULONG
  * when present but unreadable), Build of this driver. */
 void MtkAudioAttemptDecide(ULONG Marker,ULONG Retry,ULONG MarkerBuild,ULONG Build,MTK_AUDIO_ATTEMPT *Out);
-/* Reads the owner's marker, retry count and build and stores the new count
- * and build (flushed when changed). Without a device key: Clean. PASSIVE only. */
-void MtkAudioAttemptOpen(PDEVICE_OBJECT Pdo,ULONG Owner,MTK_AUDIO_ATTEMPT *Out);
-/* Marker = 0x100 | (Stage & 0xff), flushed. Best effort, PASSIVE only. */
-void MtkAudioAttemptMark(PDEVICE_OBJECT Pdo,ULONG Owner,ULONG Stage);
-/* Deletes the marker (flushed when it existed). Best effort, PASSIVE only. */
-void MtkAudioAttemptClear(PDEVICE_OBJECT Pdo,ULONG Owner);
+/* The notes of one device key: the values this driver keeps there, as they
+ * will read once the writer thread has written them. Acquire (device start:
+ * a system thread at PASSIVE_LEVEL) returns the notes a thread is still
+ * writing for this PDO, or reads the three owners' values, keeps one handle
+ * of the key and starts the thread for the FDO's driver object. Null without
+ * the key, the memory or the thread: every call below then does nothing.
+ * Release (at or below DISPATCH_LEVEL) waits for nothing; the thread ends
+ * after the last release once everything noted is written and flushed. */
+typedef struct MTK_AUDIO_NOTES MTK_AUDIO_NOTES;
+void MtkAudioNotesInitialize(void); /* DriverEntry */
+MTK_AUDIO_NOTES *MtkAudioNotesAcquire(PDEVICE_OBJECT Fdo,PDEVICE_OBJECT Pdo);
+void MtkAudioNotesRelease(MTK_AUDIO_NOTES *Notes);
+/* All of these: at or below DISPATCH_LEVEL, any lock held, no registry call.
+ * Open decides from the owner's marker, retry count and build as noted and
+ * notes the new count and build. Without notes: Clean. */
+void MtkAudioAttemptOpen(MTK_AUDIO_NOTES *Notes,ULONG Owner,MTK_AUDIO_ATTEMPT *Out);
+/* Marker = 0x100 | (Stage & 0xff). */
+void MtkAudioAttemptMark(MTK_AUDIO_NOTES *Notes,ULONG Owner,ULONG Stage);
+/* Deletes the marker. */
+void MtkAudioAttemptClear(MTK_AUDIO_NOTES *Notes,ULONG Owner);
 #ifdef __cplusplus
 }
 #endif

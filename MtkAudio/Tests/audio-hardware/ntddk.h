@@ -58,4 +58,19 @@ typedef struct {ULONG TitleIndex;ULONG Type;ULONG DataLength;UCHAR Data[1];} KEY
 NTSTATUS ZwQueryValueKey(HANDLE,UNICODE_STRING *,KEY_VALUE_INFORMATION_CLASS,void *,ULONG,ULONG *);
 NTSTATUS ZwDeleteValueKey(HANDLE,UNICODE_STRING *);
 NTSTATUS ZwFlushKey(HANDLE);
+/* The notes thread (AudioAttempt.c). */
+typedef uintptr_t KSPIN_LOCK;typedef unsigned char KIRQL;
+typedef struct {int Signaled;} KEVENT;
+typedef enum {NotificationEvent,SynchronizationEvent} EVENT_TYPE;
+typedef enum {Executive} KWAIT_REASON;
+#define IO_NO_INCREMENT 0
+#define THREAD_ALL_ACCESS 0x1fffffu
+#define RtlCopyMemory(D,S,N) memcpy((D),(S),(N))
+void KeInitializeSpinLock(KSPIN_LOCK *);
+void KeAcquireSpinLock(KSPIN_LOCK *,KIRQL *);
+void KeReleaseSpinLock(KSPIN_LOCK *,KIRQL);
+void KeInitializeEvent(KEVENT *,EVENT_TYPE,BOOLEAN);
+LONG KeSetEvent(KEVENT *,LONG,BOOLEAN);
+NTSTATUS KeWaitForSingleObject(void *,KWAIT_REASON,KPROCESSOR_MODE,BOOLEAN,LARGE_INTEGER *);
+NTSTATUS IoCreateSystemThread(void *,HANDLE *,ULONG,OBJECT_ATTRIBUTES *,HANDLE,void *,void (*)(void *),void *);
 #endif

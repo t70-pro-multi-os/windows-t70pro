@@ -32,7 +32,8 @@ extern "C" {
  * through the nonblocking observer (Observe). The DMA ring is kept from the
  * first stream until Close, when the AFE is off. */
 struct MTK_AUDIO_CAPTURE_PLATFORM {
- PDEVICE_OBJECT Device,Pdo;
+ PDEVICE_OBJECT Device;
+ MTK_AUDIO_NOTES *Notes;             // records and markers; null: none kept
  MTK_AFE_FORMAT_IO Afe;
  void *Irq;
  NTSTATUS (*Execute)(void *,NTSTATUS (*)(void *),void *);

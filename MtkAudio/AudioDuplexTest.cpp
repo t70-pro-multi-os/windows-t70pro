@@ -38,8 +38,9 @@ extern "C" {
 #include <string>
 
 namespace duplex {
-// AudioCyclicStart, AudioCapture, FmCapture
-constexpr ULONG RuntimeTag=0x53433741,CaptureTag=0x48433743,FmTag=0x46433743;
+// AudioCyclicStart, AudioCapture, FmCapture, AudioExportOwner (the exported
+// render stream and its state mutex)
+constexpr ULONG RuntimeTag=0x53433741,CaptureTag=0x48433743,FmTag=0x46433743,ExportTag=0x58413754;
 constexpr ULONG ExecClass=1,PmicClass=2,SpinClass=3,DeviceClass=4;
 constexpr auto Patience=std::chrono::seconds(30);
 // ---- live pool allocations, to attribute each KMUTEX to its owner ----
@@ -61,9 +62,9 @@ unsigned LiveWithTag(ULONG Tag){
 // ---- lock observer: edges "held -> acquired" per thread ----
 // KMUTEXes are attributed to their owner, spin locks form their own class.
 typedef std::pair<const void *,ULONG> Node;
-int ExecToken,PmicToken,DeviceToken;
+int ExecToken,PmicToken,DeviceToken,ExportToken;
 std::mutex GraphLock;std::set<std::pair<Node,Node>> Edges;bool FmShadowUnderRuntime;
-thread_local std::vector<Node> Held;
+thread_local std::vector<std::pair<const void *,Node>> Held; // the lock, its node
 void Track(const void *L,bool Acquire,bool Spin=false){
  if(!Acquire){
   for(size_t I=Held.size();I--;)if(Held[I].first==L){Held.erase(Held.begin()+(long)I);return;}
@@ -71,16 +72,17 @@ void Track(const void *L,bool Acquire,bool Spin=false){
  }
  const ULONG Class=L==&ExecToken?ExecClass:L==&PmicToken?PmicClass:L==&DeviceToken?DeviceClass:0;
  const ULONG Owner=Class?0:OwnerOf(L);
- const Node N={L,Spin?SpinClass:Class?Class:Owner};
+ // One node for the state mutex of every exported stream: each lives for one pin.
+ const Node N={!Spin&&Owner==ExportTag?&ExportToken:L,Spin?SpinClass:Class?Class:Owner};
  {
   std::lock_guard<std::mutex> G(GraphLock);
   for(auto &H:Held)if(H.first!=L){
-   Edges.insert({H,N});
+   Edges.insert({H.second,N});
    // The FM owner's diagnostic spin lock taken under the runtime's locks.
-   if(Spin&&Owner==FmTag&&H.second==RuntimeTag)FmShadowUnderRuntime=true;
+   if(Spin&&Owner==FmTag&&H.second.second==RuntimeTag)FmShadowUnderRuntime=true;
   }
  }
- Held.push_back(N);
+ Held.push_back({L,N});
 }
 // portcls.sys holds its device mutex while it creates a pin, handles a KS
 // request (SetState), starts the device and changes its power state, and
@@ -303,24 +305,24 @@ extern "C" int32_t MtkCaptureCodecUpdate(void *H,uint32_t A,uint32_t M,uint32_t 
 extern "C" int32_t MtkCaptureCodecRead(void *H,uint32_t A,uint32_t *V){
  duplex::PmicCall P;C(H==&duplex::CodecToken&&duplex::CodecOpen&&A<0x8000&&V);*V=duplex::Pmic[A];return 0;
 }
-extern "C" void MtkCaptureRecord(PDEVICE_OBJECT P,ULONG,NTSTATUS,ULONG,ULONG){
- C(P==AssociatedPdo);std::lock_guard<std::mutex> L(duplex::RecordLock);duplex::CaptureRecords++;
+extern "C" void MtkCaptureRecord(MTK_AUDIO_NOTES *N,ULONG,NTSTATUS,ULONG,ULONG){
+ C(NOTES(N));std::lock_guard<std::mutex> L(duplex::RecordLock);duplex::CaptureRecords++;
 }
-extern "C" void MtkCaptureAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
- C(P==AssociatedPdo&&A&&!duplex::CaptureMarker);*A={};
+extern "C" void MtkCaptureAttemptBegin(MTK_AUDIO_NOTES *N,MTK_AUDIO_ATTEMPT *A){
+ C(NOTES(N)&&A&&!duplex::CaptureMarker);*A={};
 }
-extern "C" void MtkCaptureAttemptStage(PDEVICE_OBJECT P,ULONG Stage){
- C(P==AssociatedPdo);duplex::CaptureMarker=0x100|Stage;if(Stage==MtkCaptureStageRun)duplex::CaptureRunMarks++;
+extern "C" void MtkCaptureAttemptStage(MTK_AUDIO_NOTES *N,ULONG Stage){
+ C(NOTES(N));duplex::CaptureMarker=0x100|Stage;if(Stage==MtkCaptureStageRun)duplex::CaptureRunMarks++;
 }
-extern "C" void MtkCaptureAttemptEnd(PDEVICE_OBJECT P){C(P==AssociatedPdo);duplex::CaptureMarker=0;}
-extern "C" void MtkFmCaptureRecord(PDEVICE_OBJECT P,ULONG,NTSTATUS,ULONG,ULONG){C(P==AssociatedPdo&&Irql==PASSIVE_LEVEL);duplex::FmRecords++;}
-extern "C" void MtkFmCaptureAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
- C(P==AssociatedPdo&&A&&!duplex::FmMarker);*A={};
+extern "C" void MtkCaptureAttemptEnd(MTK_AUDIO_NOTES *N){C(NOTES(N));duplex::CaptureMarker=0;}
+extern "C" void MtkFmCaptureRecord(MTK_AUDIO_NOTES *N,ULONG,NTSTATUS,ULONG,ULONG){C(NOTES(N)&&Irql==PASSIVE_LEVEL);duplex::FmRecords++;}
+extern "C" void MtkFmCaptureAttemptBegin(MTK_AUDIO_NOTES *N,MTK_AUDIO_ATTEMPT *A){
+ C(NOTES(N)&&A&&!duplex::FmMarker);*A={};
 }
-extern "C" void MtkFmCaptureAttemptStage(PDEVICE_OBJECT P,ULONG Stage){
- C(P==AssociatedPdo);duplex::FmMarker=0x100|Stage;if(Stage==MtkFmCaptureStageRun)duplex::FmRunMarks++;
+extern "C" void MtkFmCaptureAttemptStage(MTK_AUDIO_NOTES *N,ULONG Stage){
+ C(NOTES(N));duplex::FmMarker=0x100|Stage;if(Stage==MtkFmCaptureStageRun)duplex::FmRunMarks++;
 }
-extern "C" void MtkFmCaptureAttemptEnd(PDEVICE_OBJECT P){C(P==AssociatedPdo);duplex::FmMarker=0;}
+extern "C" void MtkFmCaptureAttemptEnd(MTK_AUDIO_NOTES *N){C(NOTES(N));duplex::FmMarker=0;}
 extern "C" NTSTATUS MtkCapturePinsVerify(MTK_CAPTURE_PINS_RESULT *R){C(R&&Irql==PASSIVE_LEVEL);memset(R,0,sizeof *R);return 0;}
 extern "C" void MtkCaptureSleep(void *,uint32_t){C(Irql==PASSIVE_LEVEL&&!duplex::InExec);}
 void KeFlushQueuedDpcs(){
@@ -421,39 +423,69 @@ void StormStep(Storm &S){
  auto &H=Board->Irq.Owner.Handler;C(!Peek(H.Faulted)&&!Peek(H.FmFaulted)&&!Peek(H.CaptureFaulted));
 }
 // ---- pins ----
-struct RenderPin {PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP G=nullptr;bool Running=false;};
+// At: the state PortCls holds for the pin (m_DeviceState).
+struct RenderPin {PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP G=nullptr;int At=KSSTATE_STOP;};
 struct CapturePin {PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP G=nullptr;bool Running=false;};
 // Read only: the runtime's records read it under StreamLock as a plain field.
 LONG RenderReleases(){return __atomic_load_n(&Factory->Releases,__ATOMIC_SEQ_CST);}
+// The render stream behind the export: MtkWaveCyclicStream's bound state
+// machine as the runtime sees it (the real one runs in WaveCyclicStreamTest):
+// adjacent states only, the contract around each step, a refused start or
+// stop latched as a fault until the stream is released. Like the real one it
+// is not reentrant: the exported stream has to run one state call at a time.
+std::atomic<bool> InRenderState{false};int RenderState=KSSTATE_STOP;bool RenderFault=false;
+NTSTATUS RenderSetState(KSSTATE To){
+ C(Irql==PASSIVE_LEVEL&&!InRenderState.exchange(true));
+ auto &K=Factory->Contract;const KSSTATE From=(KSSTATE)RenderState;NTSTATUS S=STATUS_SUCCESS;
+ K.Observe(K.Context,From,To,STATUS_PENDING);
+ if(RenderFault)S=STATUS_DEVICE_NOT_READY;
+ else if(To!=From){
+  if(To-From!=1&&From-To!=1)S=STATUS_INVALID_DEVICE_STATE;
+  else if(From==KSSTATE_STOP)S=K.Prepare(K.Context);
+  else if(To==KSSTATE_RUN||From==KSSTATE_RUN){
+   S=To==KSSTATE_RUN?K.Ready(K.Context):K.Stopped(K.Context);RenderFault=S!=STATUS_SUCCESS;
+  }
+  if(S==STATUS_SUCCESS)RenderState=To;
+ }
+ K.Observe(K.Context,From,To,S);
+ InRenderState=false;return S;
+}
 // A pin closed a moment ago may not be reclaimed yet: NewStream does it itself.
 void RenderOpen(RenderPin &X){
  DeviceMutex Device;
  C(Provider.Create(Provider.Context,nullptr,nullptr,&X.S,&X.D,&X.G)==STATUS_SUCCESS&&X.S&&X.D&&X.G);
+ RenderState=KSSTATE_STOP;RenderFault=false; // a new stream: the one before it was released
 }
-// The render stream's side of SetState through the runtime's contract.
-void Step(KSSTATE From,KSSTATE To){
- DeviceMutex Device;auto &K=Factory->Contract;
- K.Observe(K.Context,From,To,STATUS_PENDING);
- if(From==KSSTATE_RUN)C(K.Stopped(K.Context)==STATUS_SUCCESS);
- K.Observe(K.Context,From,To,STATUS_SUCCESS);
+// portcls.sys (10.0.26100) CPortPinWaveCyclic::DistributeDeviceState: one
+// state at a time; the first refused step turns the walk back to the state it
+// started from, and what is refused on the way back is passed over. Skip is
+// the pin's m_Suspended (SetDeviceState then leaves the stream alone), Told
+// its m_CommandedState.
+NTSTATUS Distribute(PMINIPORTWAVECYCLICSTREAM S,int From,int To,const std::atomic<bool> *Skip=nullptr,std::atomic<int> *Told=nullptr){
+ NTSTATUS First=STATUS_SUCCESS;int At=From,Target=To;
+ while(At!=Target){
+  const int Next=At+(At<Target?1:-1);NTSTATUS R=STATUS_SUCCESS;
+  if(!Skip||!*Skip){R=S->SetState((KSSTATE)Next);if(R>=0&&Told)*Told=Next;}
+  if(R<0&&First>=0){First=R;Target=From;}else At=Next;
+ }
+ return First;
 }
+// A KS state request: PortCls holds its device mutex and keeps the pin's
+// state when the request failed.
 NTSTATUS RenderRun(RenderPin &X){
- DeviceMutex Device;auto &K=Factory->Contract;
- K.Observe(K.Context,KSSTATE_PAUSE,KSSTATE_RUN,STATUS_PENDING);
- NTSTATUS S=K.Ready(K.Context);
- K.Observe(K.Context,KSSTATE_PAUSE,KSSTATE_RUN,S);X.Running=S==STATUS_SUCCESS;return S;
+ DeviceMutex Device;NTSTATUS S=Distribute(X.S,X.At,KSSTATE_RUN);if(S>=0)X.At=KSSTATE_RUN;return S;
 }
 void RenderStop(RenderPin &X){
- if(X.Running)Step(KSSTATE_RUN,KSSTATE_PAUSE);
- X.Running=false;Step(KSSTATE_PAUSE,KSSTATE_ACQUIRE);Step(KSSTATE_ACQUIRE,KSSTATE_STOP);
+ DeviceMutex Device;C(Distribute(X.S,X.At,KSSTATE_STOP)==STATUS_SUCCESS);X.At=KSSTATE_STOP;
 }
 // PortCls closes a pin without its device mutex: the stream goes at once, the
 // group and the channel with the pin's destructor, which may run after the
 // next pin opened (Late).
 template<class P> void Destroy(P &X){if(X.G)X.G->Release();if(X.D)X.D->Release();X={};}
 template<class P> void Close(P &X,P *Late){X.S->Release();if(Late)*Late=X;else Destroy(X);X={};}
-// The worker thread reclaims the render stream.
-void RenderClose(RenderPin &X,RenderPin *Late=nullptr){ReclaimAt=X.Running?KSSTATE_RUN:KSSTATE_STOP;Close(X,Late);}
+// The stream is released in the state it was left in (PortCls's own walk to
+// STOP is the pin model's, below) and the worker thread reclaims it.
+void RenderClose(RenderPin &X,RenderPin *Late=nullptr){ReclaimAt=RenderState;Close(X,Late);}
 void AwaitRenderReclaim(LONG Count){
  auto End=std::chrono::steady_clock::now()+Patience;
  while(RenderReleases()<Count&&std::chrono::steady_clock::now()<End)std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -547,14 +579,14 @@ void DropFilters(){Mic->Release();Mic=nullptr;Tuner->Release();Tuner=nullptr;}
 // The runtime and every capture object are gone, the worker has exited.
 void CheckReleased(){
  RunThreads();
- C(!CaptureObjects&&!ThreadPins&&!PdoRefs&&!FrameworkLive&&!LivePorts&&!LiveChannels&&!LiveGroups);
+ C(!CaptureObjects&&!ThreadPins&&!PdoRefs&&!FrameworkLive&&!LivePorts&&!LiveChannels&&!LiveGroups&&!NotesHeld);
  C(!LiveWithTag(RuntimeTag)&&!LiveWithTag(CaptureTag)&&!LiveWithTag(FmTag)&&!CaptureMarker&&!FmMarker&&!AttemptMarker);
 }
 } // namespace duplex
 
 int main(){
  using namespace duplex;
- PoolObserver=OnPool;MutexObserver=[](const void *M,bool H){Track(M,H);};
+ PoolObserver=OnPool;MutexObserver=[](const void *M,bool H){Track(M,H);};RelSetState=RenderSetState;
  SpinObserver=[](const void *L,bool H){Track(L,H,true);};
  PmicReset();
  DRIVER_OBJECT Driver={};UNICODE_STRING Registry={};Resources R;
@@ -821,6 +853,61 @@ int main(){
   C(InReclaim&&RenderReleases()==Released);
   HoldReclaim=false;AwaitRenderReclaim(Released+1);CheckIdle();
  }
+ // A render pin closed in RUN while the device changes power. portcls.sys
+ // (10.0.26100) CPortPinWaveCyclic::Close walks the stream to STOP through
+ // DistributeDeviceState before it takes any port mutex, skips the stream of
+ // a suspended pin, and turns back to the pin's state after a failed step;
+ // only then does the pin leave the port's pin list and release the stream.
+ // CPortWaveCyclic::PowerChangeNotify holds that list while each pin's
+ // PowerNotify, under the port's control mutex, takes its stream to STOP (Dx,
+ // before the adapter's callback) or back to the pin's state (D0, after it).
+ // The two walks share no PortCls lock. The exported stream still runs one
+ // SetState at a time, the release stops whatever the walks left on, and the
+ // next pin plays.
+ {
+  struct ClosingPin {
+   RenderPin R;std::mutex List;bool Listed=true;std::atomic<bool> Suspended{false};std::atomic<int> Told{KSSTATE_RUN};
+   void PowerNotify(DEVICE_POWER_STATE To){
+    std::lock_guard<std::mutex> L(List);if(!Listed)return;
+    if(To!=PowerDeviceD0){
+     Suspended=true;
+     for(KSSTATE S:{KSSTATE_PAUSE,KSSTATE_ACQUIRE,KSSTATE_STOP})(void)R.S->SetState(S);
+     Told=KSSTATE_STOP;return;
+    }
+    Suspended=false;
+    for(int S=Told;S<KSSTATE_RUN;)(void)R.S->SetState((KSSTATE)++S);
+    Told=KSSTATE_RUN;
+   }
+   void Close(){
+    (void)Distribute(R.S,KSSTATE_RUN,KSSTATE_STOP,&Suspended,&Told);
+    {std::lock_guard<std::mutex> L(List);Listed=false;}
+    RenderClose(R);
+   }
+  };
+  unsigned On,Off;{std::lock_guard<std::mutex> L(ExecLock);On=SpeakerEnables;Off=SpeakerDisables;}
+  for(unsigned Round=0;Round<120;Round++){
+   ClosingPin P;const LONG Released=RenderReleases();std::atomic<bool> Go{false};
+   Within([&]{RenderOpen(P.R);C(RenderRun(P.R)==STATUS_SUCCESS);});
+   auto Powering=std::async(std::launch::async,[&]{
+    while(!Go)std::this_thread::yield();
+    for(unsigned Late=Round%3;Late;Late--)std::this_thread::yield();
+    {DeviceMutex Device;P.PowerNotify(PowerDeviceD3);}
+    SetPower(PowerDeviceD3);SetPower(PowerDeviceD0);
+    {DeviceMutex Device;P.PowerNotify(PowerDeviceD0);}
+   });
+   auto Closing=std::async(std::launch::async,[&]{
+    while(!Go)std::this_thread::yield();
+    for(unsigned Late=Round%5;Late;Late--)std::this_thread::yield();
+    P.Close();
+   });
+   Go=true;
+   for(auto *T:{&Powering,&Closing}){C(T->wait_for(Patience)==std::future_status::ready);T->get();}
+   AwaitRenderReclaim(Released+1);CheckIdle();
+   {std::lock_guard<std::mutex> L(ExecLock);C(SpeakerEnables>On&&SpeakerEnables-On==SpeakerDisables-Off);}
+   RenderPin Next;Within([&]{RenderOpen(Next);C(RenderRun(Next)==STATUS_SUCCESS);RenderStop(Next);RenderClose(Next);});
+   AwaitRenderReclaim(Released+2);
+  }
+ }
  C(LiveWithTag(RuntimeTag)==1&&LiveWithTag(CaptureTag)==1&&LiveWithTag(FmTag)==1);
  DropFilters();
  C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS);CheckReleased();
@@ -938,7 +1025,7 @@ int main(){
  // Lock graph over everything above.
  {
   std::lock_guard<std::mutex> G(GraphLock);
-  bool RuntimeExec=false,RuntimeNested=false,CaptureExec=false,CapturePmic=false,FmExec=false,FmSpin=false;
+  bool RuntimeExec=false,RuntimeNested=false,CaptureExec=false,CapturePmic=false,FmExec=false,FmSpin=false,ExportRuntime=false;
   std::set<ULONG> UnderDevice;
   const ULONG Owners[3]={RuntimeTag,CaptureTag,FmTag};
   std::map<Node,std::vector<Node>> Next;
@@ -948,14 +1035,19 @@ int main(){
    for(ULONG X:Owners)for(ULONG Y:Owners)C(X==Y||!(A==X&&B==Y)); // the owners never nest
    C(!(A==FmTag&&B==PmicClass));                        // FM never takes the PMIC lease
    C(B!=DeviceClass);                                   // nothing held while a filter is withdrawn
+   // The exported stream's state mutex comes first: waited for with nothing
+   // but PortCls's own locks held, then the runtime's locks, never a capture's.
+   C(B!=ExportTag||A==DeviceClass);C(!(A==ExportTag&&(B==CaptureTag||B==FmTag)));
+   ExportRuntime|=A==ExportTag&&B==RuntimeTag;
    if(A==DeviceClass)UnderDevice.insert(B);
    RuntimeExec|=A==RuntimeTag&&B==ExecClass;RuntimeNested|=A==RuntimeTag&&B==RuntimeTag;
    CaptureExec|=A==CaptureTag&&B==ExecClass;CapturePmic|=A==CaptureTag&&B==PmicClass;
    FmExec|=A==FmTag&&B==ExecClass;FmSpin|=A==FmTag&&B==SpinClass;
    Next[E.first].push_back(E.second);
   }
-  C(RuntimeExec&&RuntimeNested&&CaptureExec&&CapturePmic&&FmExec&&FmSpin&&FmShadowUnderRuntime);
+  C(RuntimeExec&&RuntimeNested&&CaptureExec&&CapturePmic&&FmExec&&FmSpin&&FmShadowUnderRuntime&&ExportRuntime);
   for(ULONG X:Owners)C(UnderDevice.count(X));           // each owner's lock is waited for under it
+  C(UnderDevice.count(ExportTag));
   // No cycle (DFS colouring).
   std::map<Node,int> Mark;
   std::function<void(const Node &)> Visit=[&](const Node &N){
@@ -971,5 +1063,6 @@ int main(){
  InstalledUnload(&Driver);C(Unloaded==1&&!DriverOwner.Driver);
  printf("Audio duplex: %u checks; %u ordered sequences of speaker, microphone and FM, concurrent and D3/D0 under an "
   "IRQ13/IRQ14 storm (%u interrupts, %u claimed, %u IRQ14), spurious, refused and faulted IRQ14, stalled lease, "
-  "parked reclaim, release with open captures\n",Checks.load(),Sequences,Stormed.Fired,Stormed.Claimed,Stormed.Irq14);
+  "parked reclaim, render pin closed against a power change, release with open captures\n",
+  Checks.load(),Sequences,Stormed.Fired,Stormed.Claimed,Stormed.Irq14);
 }

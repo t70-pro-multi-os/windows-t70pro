@@ -1041,9 +1041,20 @@ Checked in portcls.sys 10.0.26100.9444 (arm64, public symbols):
   (`SetState`), starts the device or changes its power state, and
   `PcUnregisterSubdevice` takes it. The microphone and FM owners drop their
   own mutex before they withdraw their filters.
-- A pin closes without the device mutex: it drives the stream to STOP, leaves
-  the group and releases the stream. Its destructor releases the group and the DMA channel, possibly
-  after the next `NewStream`.
+- A pin closes without the device mutex: `CPortPinWaveCyclic::Close` drives
+  the stream to STOP (`DistributeDeviceState`: one state at a time, back to
+  the pin's state after a refused step, nothing for a pin suspended by Dx),
+  then leaves the port's pin list and the group and releases the stream. Its
+  destructor releases the group and the DMA channel, possibly after the next
+  `NewStream`.
+- `CPortWaveCyclic::PowerChangeNotify` holds the pin list while each pin's
+  `PowerNotify`, under the port's control mutex, calls `SetState` down to STOP
+  (Dx) or back up to the pin's state (D0) and ignores the results. The closing
+  walk takes neither lock, so both can be inside `SetState` of one stream, and
+  a D0 notification after the walk runs the stream of a closing pin again.
+  The exported stream (`AudioExportOwner`) therefore runs `SetFormat`,
+  `SetNotificationFreq` and `SetState` one at a time under its own mutex, and
+  the reclaim stops a stream released in any state.
 
 ## Stock trigger correction: pause-position preservation remains unproved
 
@@ -1185,8 +1196,9 @@ The driver keeps one REG_BINARY value, `MtkRenderDiag`, under the speaker
 device's Device Parameters key, next to the `MtkStart*` start record and the
 `MtkStartAttempt` marker (both unchanged). Layout version 2 is 0x588 bytes,
 little-endian, documented in `AudioRenderDiag.h` and checked at compile time;
-it is version 1 (0x418 bytes) followed by the FM receive path. It is
-rewritten whole and flushed at PASSIVE_LEVEL only:
+it is version 1 (0x418 bytes) followed by the FM receive path. Each whole
+record is noted and the notes thread writes the latest one (see "Registry
+writes" below):
 
 | Reason | When |
 | --- | --- |
@@ -1328,8 +1340,10 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 The microphone borrows the speaker runtime's AFE mapping and interrupt; the
 two never hold each other's locks:
 
-- The runtime's order is StreamLock, then DiagOrder/DiagLock, then the IRQ
-  executor's mutex or AmpLock. The microphone owner's mutex comes before the
+- The runtime's order is StreamLock, then DiagLock, then the IRQ
+  executor's mutex or AmpLock. The exported render stream's state mutex comes
+  before OutputLock and DiagLock and is never held together with
+  StreamLock. The microphone owner's mutex comes before the
   IRQ executor's mutex or the PMIC lease, never both at once. The executor
   mutex is the only lock both sides take, as a leaf.
 - The runtime calls into the microphone only outside StreamLock and the
@@ -1394,8 +1408,11 @@ version 2, copied under the FM owner's diagnostic spin lock only.
 and the real AFE ISR on one adapter: render, microphone and FM pins opened,
 run and closed from separate threads in every order and concurrently, under
 an IRQ13/IRQ14 storm with spurious IRQ14, across D3/D0, with a refused IRQ14
-notification, a faulted ISR, a stalled PMIC lease, a parked reclaim and
-device release with capture pins open. It records every KMUTEX, spin lock,
+notification, a faulted ISR, a stalled PMIC lease, a parked reclaim, a
+running render pin closed through `SetState` without the device mutex while
+the adapter goes to D3 and back, and device release with capture pins open.
+The render pin's state requests go through the exported stream as PortCls
+makes them. It records every KMUTEX, spin lock,
 IRQ executor, PMIC and PortCls device mutex acquisition and checks that the
 lock graph has no cycle, no edge between any two owners, no lock held while a
 filter is withdrawn and none taken under a spin lock.
@@ -1441,10 +1458,33 @@ and `MtkStartTime` (encoding in `AudioDiagnostic.c`; stage 0 with status 0
 means started).
 
 Attempt markers (`AudioAttempt.h`): `MtkStartAttempt`, `MtkCaptureAttempt` and
-`MtkFmCaptureAttempt` (0x100 | stage) are flushed while a start, or the first
+`MtkFmCaptureAttempt` (0x100 | stage) are noted while a start, or the first
 stream of a boot, runs, and deleted when it returns. A marker found at the
 next start is recorded as stage `Interrupted` and in the upper half of the
-following Started/Ready value; it never refuses the start.
+following Started/Ready value; it never refuses the start. A refusal
+protected nothing: the bugchecks behind it had their causes in this driver
+and those are removed (a wrapper returned in place of PortCls's service
+group, the service DPC of a freed group, a stream released while its pin was
+reopened, SetState of a closing pin racing a power notification; see "PortCls
+service group, DPC and device mutex"), and the stock driver keeps no memory
+of an earlier boot (`mt6789_afe_pcm_dev_probe`).
+
+Registry writes. `ZwFlushKey` returns when the whole hive is on disk and
+blocks every modification of that hive meanwhile (MSDN `ZwFlushKey`,
+`RegFlushKey`); on this tablet's SD card one flush of SYSTEM took 31 to 66 s.
+PortCls calls the adapter's start and stop with its device mutex held
+(`PnpStartDevice`: `AcquireDevice` around the call), and SetState and the
+power callbacks likewise. So no start, stream, power or teardown path of this
+driver writes or flushes the registry. Markers, records and `MtkRenderDiag`
+are noted in memory (`MTK_AUDIO_NOTES`, callable up to DISPATCH_LEVEL with
+any lock held); one system thread per device key, holding no lock, writes
+what was noted and then calls `ZwFlushKey` once. The notes are what a later
+start of the same device reads, written or not, and the thread ends by itself
+after the last release once everything is on disk. Consequences for a reader:
+a value reaches the disk one flush after it was noted; a bugcheck inside that
+time leaves the earlier state (the minidump names the place), a hang leaves
+the stage it hangs in, and an attempt whose end was noted but not yet on disk
+at a reset reads as interrupted at the next start.
 `MtkStartBuild`/`MtkCaptureBuild`/`MtkFmCaptureBuild` hold the DriverVer of
 the driver that started last (one byte per field) and
 `MtkStartRetry`/`MtkCaptureRetry`/`MtkFmCaptureRetry` count the interrupted
@@ -1455,14 +1495,16 @@ Host tests: `AudioPlatformTest` (every single-bit flip of every checked
 register, APLL rate bounds, read failures), `AfeBringupTest`, `AwStartTest`
 (exhaustive record transforms, power sequences, every failure point),
 `AudioHardwareTest` (real amplifier/platform/diagnostic code on fake OS edges),
-`AudioAttemptTest` (the attempt markers on a registry model),
+`AudioAttemptTest` (the notes, their thread and the attempt markers on a
+registry model: no registry call from a noting caller, every write and the
+one flush on the thread with no lock held),
 plus the updated `WaveCyclicBoardTest` and `AudioDriverTest`.
 
 ### Detailed startup tracing
 
 Under the IHV audio debugger category, attempt owners 0 (speaker), 1
-(microphone) and 2 (FM) report stages, the marker found, retries and registry
-write/delete/flush outcomes. A leftover marker is not proof of a reset.
+(microphone) and 2 (FM) report the records as they are written and a failed
+flush. A leftover marker is not proof of a reset.
 MtkAudioStartOriginalStatus and MtkAudioStartCleanupStatus record the last
 failed startup that reached cleanup. They do not replace the original
 MtkStartStage/MtkStartStatus record and can remain after a later success.

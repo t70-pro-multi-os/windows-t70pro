@@ -75,11 +75,11 @@ private:
   Uplink={this,AfeUpdate,PmicUpdate,PmicRead,Sleep};
  }
  ~MtkAudioCapture()=default;
- void Record(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){MtkCaptureRecord(P.Pdo,Stage,S,Location,Value);}
+ void Record(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){MtkCaptureRecord(P.Notes,Stage,S,Location,Value);}
  // MtkCaptureAttempt also covers the first capture of each boot, until it
  // stops cleanly, so the next start can name a hang there.
- void MarkBegin(){if(!Proven&&!Marked){MtkCaptureAttemptStage(P.Pdo,MtkCaptureStageRun);Marked=true;}}
- void MarkEnd(bool Clean){if(Marked){Marked=false;Proven=Clean;MtkCaptureAttemptEnd(P.Pdo);}}
+ void MarkBegin(){if(!Proven&&!Marked){MtkCaptureAttemptStage(P.Notes,MtkCaptureStageRun);Marked=true;}}
+ void MarkEnd(bool Clean){if(Marked){Marked=false;Proven=Clean;MtkCaptureAttemptEnd(P.Notes);}}
  void Reap(){if(Active&&InterlockedCompareExchange(&Active->Released,0,0))Finish(Active);}
  void Finish(MtkCaptureStream *S);
  NTSTATUS Down(MtkCaptureStream *S,ULONG *Location,ULONG *Value);
@@ -392,7 +392,7 @@ NTSTATUS MtkAudioCapture::Open(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PR
   Step=10;R=Exact(PcRegisterPhysicalConnection(D,H->TopoPort,1,H->WavePort,1));if(!R)H->Connected=true;
  }
  if(R==STATUS_SUCCESS){*Out=H;return R;}
- MtkCaptureRecord(Platform.Pdo,MtkCaptureStagePorts,R,Step,0);
+ MtkCaptureRecord(Platform.Notes,MtkCaptureStagePorts,R,Step,0);
  // Nothing ran yet: no stream, no lease, no hardware.
  if(H->Quiesce()==STATUS_SUCCESS&&H->Close()==STATUS_SUCCESS)return R;
  *Out=H;return R;
@@ -400,25 +400,25 @@ NTSTATUS MtkAudioCapture::Open(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PR
 
 NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PRESOURCELIST Resources,
  const MTK_AUDIO_CAPTURE_PLATFORM &P){
- if(!Out||!Irp||!Parent||!Resources||!P.Device||!P.Pdo||!P.Afe.Read32||!P.Afe.Write32||!P.Irq||
+ if(!Out||!Irp||!Parent||!Resources||!P.Device||!P.Afe.Read32||!P.Afe.Write32||!P.Irq||
     !P.Execute||!P.Observe||!P.Interrupt||!P.Access||!P.ProbeCleanup||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  *Out=nullptr;
  NTSTATUS R=MtkCaptureCodecReap(P.ProbeCleanup);
  if(R!=STATUS_SUCCESS)return Exact(R);
  // A microphone start or first capture that never returned is recorded only.
- MTK_AUDIO_ATTEMPT Attempt={};MtkCaptureAttemptBegin(P.Pdo,&Attempt);
+ MTK_AUDIO_ATTEMPT Attempt={};MtkCaptureAttemptBegin(P.Notes,&Attempt);
  if(Attempt.Previous)
-  MtkCaptureRecord(P.Pdo,MtkCaptureStageInterrupted,STATUS_SUCCESS,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
- MtkCaptureAttemptStage(P.Pdo,MtkCaptureStagePins);
+  MtkCaptureRecord(P.Notes,MtkCaptureStageInterrupted,STATUS_SUCCESS,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
+ MtkCaptureAttemptStage(P.Notes,MtkCaptureStagePins);
  MTK_CAPTURE_PINS_RESULT Pins={};
  R=MtkCapturePinsVerify(&Pins);
  if(R!=STATUS_SUCCESS){
-  MtkCaptureRecord(P.Pdo,MtkCaptureStagePins,Exact(R),((ULONG)Pins.Code<<24)|(Pins.Pin<<12)|Pins.Offset,Pins.Value);
-  MtkCaptureAttemptEnd(P.Pdo);return Exact(R);
+  MtkCaptureRecord(P.Notes,MtkCaptureStagePins,Exact(R),((ULONG)Pins.Code<<24)|(Pins.Pin<<12)|Pins.Offset,Pins.Value);
+  MtkCaptureAttemptEnd(P.Notes);return Exact(R);
  }
  // PRM may open only after StartDevice returns. A pre-lock refusal can
  // defer the probe to RUN, which always acquires and validates its own lease.
- MtkCaptureAttemptStage(P.Pdo,MtkCaptureStageCodec);
+ MtkCaptureAttemptStage(P.Notes,MtkCaptureStageCodec);
  R=MtkCaptureCodecOpen(nullptr,P.ProbeCleanup);
  const bool Deferred=!*P.ProbeCleanup&&(R==STATUS_PRM_INTERFACE_INACCESSIBLE ||
                               (P.CodecPower&&R==STATUS_DEVICE_BUSY));
@@ -428,15 +428,15 @@ NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **Out,PIRP Irp,PUNKNOWN Parent,PRES
   if(Opened)R=Cleanup;
  }
  if(!Deferred&&R!=STATUS_SUCCESS){
-  MtkCaptureRecord(P.Pdo,MtkCaptureStageCodec,Exact(R),
+  MtkCaptureRecord(P.Notes,MtkCaptureStageCodec,Exact(R),
     Opened?MtkCaptureCodecProbeClose:MtkCaptureCodecProbeOpen,0);
-  MtkCaptureAttemptEnd(P.Pdo);return Exact(R);
+  MtkCaptureAttemptEnd(P.Notes);return Exact(R);
  }
- MtkCaptureAttemptStage(P.Pdo,MtkCaptureStagePorts);
+ MtkCaptureAttemptStage(P.Notes,MtkCaptureStagePorts);
  R=MtkAudioCapture::Open(Out,Irp,Parent,Resources,P);
- if(R==STATUS_SUCCESS)MtkCaptureRecord(P.Pdo,MtkCaptureStageReady,STATUS_SUCCESS,
+ if(R==STATUS_SUCCESS)MtkCaptureRecord(P.Notes,MtkCaptureStageReady,STATUS_SUCCESS,
   Deferred?MtkCaptureReadyPrmDeferred:0,MTK_AUDIO_ATTEMPT_FOUND(Attempt));
- MtkCaptureAttemptEnd(P.Pdo);
+ MtkCaptureAttemptEnd(P.Notes);
  return R;
 }
 void MtkAudioCaptureSuspend(MtkAudioCapture *C){if(C&&KeGetCurrentIrql()==PASSIVE_LEVEL)C->Suspend();}

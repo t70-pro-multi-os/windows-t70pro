@@ -21,11 +21,29 @@ struct Work {
  }
  ~Work(){if(Entered)InterlockedDecrement(&Owner->WorkGate);}
 };
+// An admitted PASSIVE_LEVEL state call, one at a time per exported stream. M
+// is null when the call was not admitted.
+struct Serial {
+ Work W;KMUTEX *M=nullptr;
+ Serial(MTK_AUDIO_EXPORT_OWNER *O,KMUTEX *X):W(O){
+  if(W.Entered){M=X;(void)KeWaitForSingleObject(M,Executive,KernelMode,FALSE,nullptr);}
+ }
+ ~Serial(){if(M)(void)KeReleaseMutex(M,FALSE);}
+};
 class Stream final:public IMiniportWaveCyclicStream {
  volatile LONG Refs=1;MTK_AUDIO_EXPORT_OWNER *Owner;PUNKNOWN Parent;PMINIPORTWAVECYCLICSTREAM Target;
+ // portcls.sys (10.0.26100) CPortPinWaveCyclic::Close walks a closing pin's
+ // stream to STOP (DistributeDeviceState) before it takes any port mutex,
+ // while CPortPinWaveCyclic::PowerNotify calls SetState on the same stream
+ // under the port's control mutex. The pin leaves the port's pin list, which
+ // a power notification holds, before it releases the stream, so a waiter
+ // here never outlives this object.
+ KMUTEX State;
 public:
  static void *operator new(size_t,void *P)noexcept{return P;}
- Stream(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PMINIPORTWAVECYCLICSTREAM T):Owner(O),Parent(P),Target(T){P->AddRef();T->AddRef();}
+ Stream(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PMINIPORTWAVECYCLICSTREAM T):Owner(O),Parent(P),Target(T){
+  KeInitializeMutex(&State,0);P->AddRef();T->AddRef();
+ }
  STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID I,void **Out)override{
   if(!Out)return STATUS_INVALID_PARAMETER;*Out=nullptr;
   if(memcmp(&I,&Unknown,sizeof I)&&memcmp(&I,&StreamId,sizeof I))return STATUS_NOINTERFACE;
@@ -40,9 +58,18 @@ public:
   }
   return (ULONG)N;
  }
- STDMETHODIMP_(NTSTATUS) SetFormat(PKSDATAFORMAT F)override{Work W(Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Target->SetFormat(F);}
- STDMETHODIMP_(ULONG) SetNotificationFreq(ULONG I,PULONG N)override{Work W(Owner);if(!W.Entered){return 0;}return Target->SetNotificationFreq(I,N);}
- STDMETHODIMP_(NTSTATUS) SetState(KSSTATE S)override{Work W(Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Target->SetState(S);}
+ STDMETHODIMP_(NTSTATUS) SetFormat(PKSDATAFORMAT F)override{
+  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+  Serial L(Owner,&State);if(!L.M){return STATUS_DEVICE_NOT_READY;}return Target->SetFormat(F);
+ }
+ STDMETHODIMP_(ULONG) SetNotificationFreq(ULONG I,PULONG N)override{
+  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return 0;
+  Serial L(Owner,&State);if(!L.M){return 0;}return Target->SetNotificationFreq(I,N);
+ }
+ STDMETHODIMP_(NTSTATUS) SetState(KSSTATE S)override{
+  if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+  Serial L(Owner,&State);if(!L.M){return STATUS_DEVICE_NOT_READY;}return Target->SetState(S);
+ }
  STDMETHODIMP_(NTSTATUS) GetPosition(PULONG P)override{Work W(Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Target->GetPosition(P);}
  STDMETHODIMP_(NTSTATUS) NormalizePhysicalPosition(PLONGLONG P)override{Work W(Owner);if(!W.Entered){return STATUS_DEVICE_NOT_READY;}return Target->NormalizePhysicalPosition(P);}
  STDMETHODIMP_(void) Silence(void *P,ULONG N)override{Work W(Owner);if(!W.Entered){return;}Target->Silence(P,N);}

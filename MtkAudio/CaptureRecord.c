@@ -5,30 +5,20 @@
  *   reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67AD\0\Device Parameters"
  * MtkCaptureStage is MTK_CAPTURE_STAGE; 0x20 with status 0 means the
  * microphone endpoint was published. MtkCaptureTime says when the record was
- * written, MtkCaptureBuild which driver opened the microphone last. */
-static ULONG RecordTime(void){
-  LARGE_INTEGER Now;KeQuerySystemTimePrecise(&Now);
-  const LONGLONG Epoch=116444736000000000LL; /* 1970-01-01 in 100 ns units since 1601 */
-  return Now.QuadPart>Epoch?(ULONG)((Now.QuadPart-Epoch)/10000000LL):0;
-}
-void MtkCaptureRecord(PDEVICE_OBJECT Pdo,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value){
+ * noted, MtkCaptureBuild which driver opened the microphone last. */
+/* Notes thread only (AudioAttempt.h): Key is its handle of the key; Time is
+ * the system clock (seconds since 1970) when the record was noted. */
+void MtkCaptureRecordKey(void *Key,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value,ULONG Time){
   static const PCWSTR Names[5]={L"MtkCaptureStage",L"MtkCaptureStatus",L"MtkCaptureLocation",L"MtkCaptureValue",
                                 L"MtkCaptureTime"};
-  ULONG Values[5];HANDLE Key=NULL;
-  if(!Pdo||KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+  ULONG Values[5]={Stage,(ULONG)Status,Location,Value,Time};
   DbgPrintEx(DPFLTR_IHVAUDIO_ID,Status?DPFLTR_ERROR_LEVEL:DPFLTR_INFO_LEVEL,
     "MtkAudio: capture stage 0x%02lx status 0x%08lx location 0x%08lx value 0x%08lx\n",
     Stage,(ULONG)Status,Location,Value);
-  if(!NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo,PLUGPLAY_REGKEY_DEVICE,KEY_SET_VALUE,&Key)))return;
-  Values[0]=Stage;Values[1]=(ULONG)Status;Values[2]=Location;Values[3]=Value;Values[4]=RecordTime();
-  BOOLEAN Written=FALSE;
   for(unsigned I=0;I<5;I++){
     UNICODE_STRING Name;RtlInitUnicodeString(&Name,Names[I]);
-    if(NT_SUCCESS(ZwSetValueKey(Key,&Name,0,REG_DWORD,&Values[I],sizeof Values[I])))Written=TRUE;
+    (void)ZwSetValueKey(Key,&Name,0,REG_DWORD,&Values[I],sizeof Values[I]);
   }
-  /* On disk before a hang or reset that may follow the failure. */
-  if(Written)(void)ZwFlushKey(Key);
-  ZwClose(Key);
 }
 /* The GPIO page belongs to MtkGpio: read-only mapping, as AudioPlatformMap. */
 static int32_t GpioRead(void *Context,MTK_AUDIO_REGION Region,uint32_t Offset,uint32_t *Value){

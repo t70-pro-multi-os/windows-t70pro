@@ -2,8 +2,7 @@
 #ifndef MTK_FM_RECORD_H
 #define MTK_FM_RECORD_H
 /* Records of the FM capture endpoint, beside the microphone's MtkCapture*
- * values under Device Parameters. All functions require PASSIVE_LEVEL and
- * serialization by the FM capture owner. Include after the kernel headers. */
+ * values under Device Parameters. Include after the kernel headers. */
 #include "AudioAttempt.h"
 #ifdef __cplusplus
 extern "C" {
@@ -25,14 +24,17 @@ typedef enum {
   MtkFmCaptureStageInterrupted=0x3a /* marker left behind, recorded only: value = marker,
                                        location MTK_AUDIO_ATTEMPT_LOCATION */
 } MTK_FM_CAPTURE_STAGE;
-/* REG_DWORD MtkFmCaptureStage/Status/Location/Value, plus DbgPrintEx. */
-void MtkFmCaptureRecord(PDEVICE_OBJECT Pdo,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
-/* REG_DWORD MtkFmCaptureAttempt = 0x100 | stage, flushed, while an FM open
- * or the first FM capture of a boot runs; deleted when it returns. Begin
+/* Notes (AudioAttempt.h; at or below DISPATCH_LEVEL, no registry call here):
+ * REG_DWORD MtkFmCaptureStage/Status/Location/Value, plus DbgPrintEx when
+ * written. Key: the notes thread's writer (FmRecord.c). */
+void MtkFmCaptureRecord(MTK_AUDIO_NOTES *Notes,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
+void MtkFmCaptureRecordKey(void *Key,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value,ULONG Time);
+/* REG_DWORD MtkFmCaptureAttempt = 0x100 | stage, noted while an FM open or
+ * the first FM capture of a boot runs; deleted when it returns. Begin
  * reports a value left by a bugcheck or hang (AudioAttempt.h). */
-void MtkFmCaptureAttemptBegin(PDEVICE_OBJECT Pdo,MTK_AUDIO_ATTEMPT *Attempt);
-void MtkFmCaptureAttemptStage(PDEVICE_OBJECT Pdo,ULONG Stage);
-void MtkFmCaptureAttemptEnd(PDEVICE_OBJECT Pdo);
+void MtkFmCaptureAttemptBegin(MTK_AUDIO_NOTES *Notes,MTK_AUDIO_ATTEMPT *Attempt);
+void MtkFmCaptureAttemptStage(MTK_AUDIO_NOTES *Notes,ULONG Stage);
+void MtkFmCaptureAttemptEnd(MTK_AUDIO_NOTES *Notes);
 #ifdef __cplusplus
 }
 #endif

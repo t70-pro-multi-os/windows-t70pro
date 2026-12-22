@@ -82,7 +82,7 @@ private:
  }
  ~MtkFmCapture()=default;
  void Record(ULONG Stage,NTSTATUS S,ULONG Location,ULONG Value){
-  MtkFmCaptureRecord(P.Pdo,Stage,S,Location,Value);
+  MtkFmCaptureRecord(P.Notes,Stage,S,Location,Value);
   KIRQL Q;KeAcquireSpinLock(&ShadowLock,&Q);
   Shadow.ErrorStage=Stage;Shadow.ErrorStatus=(uint32_t)S;Shadow.ErrorLocation=Location;Shadow.ErrorValue=Value;
   if(Stage==MtkFmCaptureStageStop)Shadow.StopFailures++;else Shadow.StartFailures++;
@@ -113,8 +113,8 @@ private:
  static ULONG Ms(ULONGLONG T){return (ULONG)(T/10000);}
  // MtkFmCaptureAttempt also covers the first FM capture of each boot, until
  // it stops cleanly, so the next start can name a hang there.
- void MarkBegin(){if(!Proven&&!Marked){MtkFmCaptureAttemptStage(P.Pdo,MtkFmCaptureStageRun);Marked=true;}}
- void MarkEnd(bool Clean){if(Marked){Marked=false;Proven=Clean;MtkFmCaptureAttemptEnd(P.Pdo);}}
+ void MarkBegin(){if(!Proven&&!Marked){MtkFmCaptureAttemptStage(P.Notes,MtkFmCaptureStageRun);Marked=true;}}
+ void MarkEnd(bool Clean){if(Marked){Marked=false;Proven=Clean;MtkFmCaptureAttemptEnd(P.Notes);}}
  void Reap(){if(Active&&InterlockedCompareExchange(&Active->Released,0,0))Finish(Active);}
  void Finish(MtkCaptureStream *S);
  NTSTATUS Down(MtkCaptureStream *S,ULONG *Location,ULONG *Value);
@@ -398,7 +398,7 @@ NTSTATUS MtkFmCapture::Open(MtkFmCapture **Out,PIRP Irp,PUNKNOWN Parent,PRESOURC
   Step=10;R=Exact(PcRegisterPhysicalConnection(D,H->TopoPort,1,H->WavePort,1));if(!R)H->Connected=true;
  }
  if(R==STATUS_SUCCESS){H->Lock();H->Note(false);H->Unlock();*Out=H;return R;}
- MtkFmCaptureRecord(Platform.Pdo,MtkFmCaptureStagePorts,R,Step,0);
+ MtkFmCaptureRecord(Platform.Notes,MtkFmCaptureStagePorts,R,Step,0);
  // Nothing ran yet: no stream, no hardware.
  if(H->Quiesce()==STATUS_SUCCESS&&H->Close()==STATUS_SUCCESS)return R;
  *Out=H;return R;
@@ -406,17 +406,17 @@ NTSTATUS MtkFmCapture::Open(MtkFmCapture **Out,PIRP Irp,PUNKNOWN Parent,PRESOURC
 
 NTSTATUS MtkFmCaptureOpen(MtkFmCapture **Out,PIRP Irp,PUNKNOWN Parent,PRESOURCELIST Resources,
  const MTK_AUDIO_CAPTURE_PLATFORM &P,void (*Changed)(void *)){
- if(!Out||!Irp||!Parent||!Resources||!P.Device||!P.Pdo||!P.Afe.Read32||!P.Afe.Write32||!P.Irq||
+ if(!Out||!Irp||!Parent||!Resources||!P.Device||!P.Afe.Read32||!P.Afe.Write32||!P.Irq||
     !P.Execute||!P.Observe||!P.Interrupt||!P.Access||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  *Out=nullptr;
  // An FM open or first FM capture that never returned is recorded only.
- MTK_AUDIO_ATTEMPT Attempt={};MtkFmCaptureAttemptBegin(P.Pdo,&Attempt);
+ MTK_AUDIO_ATTEMPT Attempt={};MtkFmCaptureAttemptBegin(P.Notes,&Attempt);
  if(Attempt.Previous)
-  MtkFmCaptureRecord(P.Pdo,MtkFmCaptureStageInterrupted,STATUS_SUCCESS,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
- MtkFmCaptureAttemptStage(P.Pdo,MtkFmCaptureStagePorts);
+  MtkFmCaptureRecord(P.Notes,MtkFmCaptureStageInterrupted,STATUS_SUCCESS,MTK_AUDIO_ATTEMPT_LOCATION(Attempt),Attempt.Previous);
+ MtkFmCaptureAttemptStage(P.Notes,MtkFmCaptureStagePorts);
  NTSTATUS R=MtkFmCapture::Open(Out,Irp,Parent,Resources,P,Changed);
- if(R==STATUS_SUCCESS)MtkFmCaptureRecord(P.Pdo,MtkFmCaptureStageReady,STATUS_SUCCESS,0,MTK_AUDIO_ATTEMPT_FOUND(Attempt));
- MtkFmCaptureAttemptEnd(P.Pdo);
+ if(R==STATUS_SUCCESS)MtkFmCaptureRecord(P.Notes,MtkFmCaptureStageReady,STATUS_SUCCESS,0,MTK_AUDIO_ATTEMPT_FOUND(Attempt));
+ MtkFmCaptureAttemptEnd(P.Notes);
  return R;
 }
 void MtkFmCaptureSuspend(MtkFmCapture *C){if(C&&KeGetCurrentIrql()==PASSIVE_LEVEL)C->Suspend();}

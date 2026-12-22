@@ -33,6 +33,10 @@ extern "C" {
  * Configure/start/stop callback completion is not a power or DMA-idle proof.
  * Close retains references through partial failure until actually removed.
  * All methods except COM refs externally serialized; no callback reentry.
+ * PortCls does not serialize SetState (a closing pin against a power
+ * notification): the exported stream (AudioExportOwner) runs SetFormat,
+ * SetNotificationFreq and SetState one at a time, and the factory calls the
+ * stream itself only before it is exported or after the export was released.
  * Silence uses the alignment-safe Device Memory copy accessor, not memcpy.
  * Caller storage is resident, valid and disjoint from this object/owner. */
 // Diagnostic counters kept in owner storage that outlives the stream.

@@ -53,8 +53,11 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT D,PIRP I){
 // A resource refusal leaves a start record like every later start stage.
 static NTSTATUS Refuse(PDEVICE_OBJECT D,ULONG Location,ULONG Value){
  PDEVICE_OBJECT P=nullptr;
- if(PcGetPhysicalDeviceObject(D,&P)==STATUS_SUCCESS&&P)
-  MtkAudioRecordStart(P,MtkAudioStageResources,STATUS_DEVICE_DATA_ERROR,Location,Value);
+ if(PcGetPhysicalDeviceObject(D,&P)==STATUS_SUCCESS&&P){
+  MTK_AUDIO_NOTES *N=MtkAudioNotesAcquire(D,P);
+  MtkAudioRecordStart(N,MtkAudioStageResources,STATUS_DEVICE_DATA_ERROR,Location,Value);
+  MtkAudioNotesRelease(N);
+ }
  return STATUS_DEVICE_DATA_ERROR;
 }
 static NTSTATUS StartDevice(PDEVICE_OBJECT D,PIRP I,PRESOURCELIST R){
@@ -97,6 +100,7 @@ static void Unload(PDRIVER_OBJECT D){
 }
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT D,PUNICODE_STRING R){
     T70_TRACE_ENTRY();
+ MtkAudioNotesInitialize();
  NTSTATUS S=MtkPortClsInitialize(&DriverOwner,D,R,AddDevice,Unload);
  if(S==STATUS_SUCCESS)D->MajorFunction[IRP_MJ_PNP]=DispatchPnp;
  return (NTSTATUS)T70_TRACE_RESULT(S);

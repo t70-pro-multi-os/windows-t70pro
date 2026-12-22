@@ -585,8 +585,8 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
     # microphone and FM owners and the real AFE ISR; all three pins opened,
     # run and closed from separate threads in every order and concurrently,
     # under an IRQ13/IRQ14 storm, across D3/D0, spurious, refused and faulted
-    # IRQ14, a stalled PMIC lease, a parked render reclaim and device release;
-    # lock graph checked.
+    # IRQ14, a stalled PMIC lease, a parked render reclaim, a render pin
+    # closed against a power change and device release; lock graph checked.
     exe = Path(tmp) / 'AudioDuplexTest'
     compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',

@@ -101,16 +101,18 @@ extern "C" int32_t MtkCaptureCodecRead(void *H,uint32_t A,uint32_t *V){
 // ---- records, marker, pins, sleep ----
 static struct {ULONG Stage;NTSTATUS Status;ULONG Location,Value;unsigned Count;} Last,Interrupted;
 static ULONG Marker;static unsigned RunMarks,MarkEnds;static NTSTATUS PinsStatus;static std::vector<uint32_t> Sleeps;
-static struct _DEVICE_OBJECT Device,Pdo;
-extern "C" void MtkCaptureRecord(PDEVICE_OBJECT P,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){
- C(P==&Pdo);Last={Stage,S,L,V,Last.Count+1};if(Stage==MtkCaptureStageInterrupted)Interrupted=Last;
+static struct _DEVICE_OBJECT Device;
+// The notes: an opaque handle here (AudioAttemptTest.c has the real ones).
+static int NotesToken;static MTK_AUDIO_NOTES *const Notes=(MTK_AUDIO_NOTES *)&NotesToken;
+extern "C" void MtkCaptureRecord(MTK_AUDIO_NOTES *N,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){
+ C(N==Notes);Last={Stage,S,L,V,Last.Count+1};if(Stage==MtkCaptureStageInterrupted)Interrupted=Last;
 }
 // The registry side has its own test (AudioAttemptTest.c).
-extern "C" void MtkCaptureAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
- C(P==&Pdo&&A);A->Previous=Marker;A->Result=Marker?MtkAudioAttemptRetried:MtkAudioAttemptClean;A->Retry=Marker?3:0;
+extern "C" void MtkCaptureAttemptBegin(MTK_AUDIO_NOTES *N,MTK_AUDIO_ATTEMPT *A){
+ C(N==Notes&&A);A->Previous=Marker;A->Result=Marker?MtkAudioAttemptRetried:MtkAudioAttemptClean;A->Retry=Marker?3:0;
 }
-extern "C" void MtkCaptureAttemptStage(PDEVICE_OBJECT P,ULONG Stage){C(P==&Pdo);Marker=0x100|Stage;if(Stage==MtkCaptureStageRun)++RunMarks;}
-extern "C" void MtkCaptureAttemptEnd(PDEVICE_OBJECT P){C(P==&Pdo);Marker=0;++MarkEnds;}
+extern "C" void MtkCaptureAttemptStage(MTK_AUDIO_NOTES *N,ULONG Stage){C(N==Notes);Marker=0x100|Stage;if(Stage==MtkCaptureStageRun)++RunMarks;}
+extern "C" void MtkCaptureAttemptEnd(MTK_AUDIO_NOTES *N){C(N==Notes);Marker=0;++MarkEnds;}
 extern "C" NTSTATUS MtkCapturePinsVerify(MTK_CAPTURE_PINS_RESULT *R){
  C(R&&Irql==0);memset(R,0,sizeof *R);
  if(PinsStatus){R->Code=MtkCapturePinsMode;R->Pin=175;R->Offset=0x350;R->Value=0x30000;return PinsStatus;}
@@ -240,7 +242,7 @@ static WavePort RenderPort;static MTK_WAVECYCLIC_SERVICE RenderService;
 static MTK_AFE_DL1_INTERRUPT Handler;
 static MTK_CAPTURE_CODEC *ProbeCleanup;
 static MTK_AUDIO_CAPTURE_PLATFORM Platform(){
- MTK_AUDIO_CAPTURE_PLATFORM P={&Device,&Pdo,{&Afe,AfeRead,AfeWrite},&IrqToken,Execute,Observe,&Handler,Access,&AccessToken};
+ MTK_AUDIO_CAPTURE_PLATFORM P={&Device,Notes,{&Afe,AfeRead,AfeWrite},&IrqToken,Execute,Observe,&Handler,Access,&AccessToken};
  P.ProbeCleanup=&ProbeCleanup;return P;
 }
 static void Reset(){

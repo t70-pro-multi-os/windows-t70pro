@@ -86,16 +86,18 @@ static void Changed(void *C0){C(C0==&AccessToken&&MutexDepth>0&&!IrqLocked);++Ch
 // ---- records, marker, sleep ----
 static struct {ULONG Stage;NTSTATUS Status;ULONG Location,Value;unsigned Count;} Last,Interrupted;
 static ULONG Marker;static unsigned RunMarks,MarkEnds;static std::vector<uint32_t> Sleeps;
-static struct _DEVICE_OBJECT Device,Pdo;
-extern "C" void MtkFmCaptureRecord(PDEVICE_OBJECT P,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){
- C(P==&Pdo&&Irql==0);Last={Stage,S,L,V,Last.Count+1};if(Stage==MtkFmCaptureStageInterrupted)Interrupted=Last;
+static struct _DEVICE_OBJECT Device;
+// The notes: an opaque handle here (AudioAttemptTest.c has the real ones).
+static int NotesToken;static MTK_AUDIO_NOTES *const Notes=(MTK_AUDIO_NOTES *)&NotesToken;
+extern "C" void MtkFmCaptureRecord(MTK_AUDIO_NOTES *N,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){
+ C(N==Notes&&Irql==0);Last={Stage,S,L,V,Last.Count+1};if(Stage==MtkFmCaptureStageInterrupted)Interrupted=Last;
 }
 // The registry side has its own test (AudioAttemptTest.c).
-extern "C" void MtkFmCaptureAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
- C(P==&Pdo&&A);A->Previous=Marker;A->Result=Marker?MtkAudioAttemptRetried:MtkAudioAttemptClean;A->Retry=Marker?3:0;
+extern "C" void MtkFmCaptureAttemptBegin(MTK_AUDIO_NOTES *N,MTK_AUDIO_ATTEMPT *A){
+ C(N==Notes&&A);A->Previous=Marker;A->Result=Marker?MtkAudioAttemptRetried:MtkAudioAttemptClean;A->Retry=Marker?3:0;
 }
-extern "C" void MtkFmCaptureAttemptStage(PDEVICE_OBJECT P,ULONG Stage){C(P==&Pdo);Marker=0x100|Stage;if(Stage==MtkFmCaptureStageRun)++RunMarks;}
-extern "C" void MtkFmCaptureAttemptEnd(PDEVICE_OBJECT P){C(P==&Pdo);Marker=0;++MarkEnds;}
+extern "C" void MtkFmCaptureAttemptStage(MTK_AUDIO_NOTES *N,ULONG Stage){C(N==Notes);Marker=0x100|Stage;if(Stage==MtkFmCaptureStageRun)++RunMarks;}
+extern "C" void MtkFmCaptureAttemptEnd(MTK_AUDIO_NOTES *N){C(N==Notes);Marker=0;++MarkEnds;}
 extern "C" void MtkCaptureSleep(void *,uint32_t Us){C(Irql==0&&!IrqLocked);Sleeps.push_back(Us);}
 // ---- PortCls model ----
 static unsigned Notifies,RenderNotifies;static int LiveChannels,LiveGroups,FreedBuffers;static int BaseGroups;static uint64_t Physical=0x40000000;
@@ -217,7 +219,7 @@ static Parent Adapter;static Resources List;static struct _IRP Irp;
 static WavePort RenderPort;static MTK_WAVECYCLIC_SERVICE RenderService;
 static MTK_AFE_DL1_INTERRUPT Handler;
 static MTK_AUDIO_CAPTURE_PLATFORM Platform(){
- return {&Device,&Pdo,{&Afe,AfeRead,AfeWrite},&IrqToken,Execute,Observe,&Handler,Access,&AccessToken};
+ return {&Device,Notes,{&Afe,AfeRead,AfeWrite},&IrqToken,Execute,Observe,&Handler,Access,&AccessToken};
 }
 // Boot state: ASRC clock gated, CONNSYS I2S idle with the ASRC bypassed,
 // speaker IRQ0 routed to the AP and running.

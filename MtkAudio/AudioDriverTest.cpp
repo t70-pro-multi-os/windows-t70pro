@@ -125,25 +125,36 @@ void MtkHfpAudioRelease(MTK_HFP_ADAPTER *Adapter){
 NTSTATUS MtkHfpAudioQueryStop(MTK_HFP_ADAPTER *Adapter){
  C(!Adapter||Adapter==&Hfp);return Adapter&&Hfp.Busy?STATUS_DEVICE_BUSY:STATUS_SUCCESS;
 }
+// Notes: the registry side and its thread have their own test
+// (AudioAttemptTest.c). Here the handle is the PDO, every note lands at once,
+// and the references are counted: the start's and the runtime's, which the
+// worker thread gives back when it ends.
+static std::atomic<int> NotesHeld{0};static std::atomic<unsigned> NotesTaken{0};
+#define NOTES(N) ((PDEVICE_OBJECT)(N)==AssociatedPdo&&NotesHeld.load()>0)
+extern "C" void MtkAudioNotesInitialize(void){}
+extern "C" MTK_AUDIO_NOTES *MtkAudioNotesAcquire(PDEVICE_OBJECT F,PDEVICE_OBJECT P){
+ C(F==ExpectedDevice&&P==AssociatedPdo&&Irql==PASSIVE_LEVEL);++NotesHeld;++NotesTaken;return (MTK_AUDIO_NOTES *)P;
+}
+extern "C" void MtkAudioNotesRelease(MTK_AUDIO_NOTES *N){C(NOTES(N));--NotesHeld;}
 static unsigned Records;static ULONG LastStage,LastValue;static NTSTATUS LastRecord;
 static ULONG LastLocation;static unsigned Interrupts;static NTSTATUS InterruptStatus;static ULONG InterruptLocation,InterruptValue;
-extern "C" void MtkAudioRecordStart(PDEVICE_OBJECT P,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){
- C(P==AssociatedPdo);Records++;LastStage=Stage;LastRecord=S;LastLocation=L;LastValue=V;
+extern "C" void MtkAudioRecordStart(MTK_AUDIO_NOTES *N,ULONG Stage,NTSTATUS S,ULONG L,ULONG V){
+ C(NOTES(N));Records++;LastStage=Stage;LastRecord=S;LastLocation=L;LastValue=V;
  if(Stage==MtkAudioStageInterrupted){Interrupts++;InterruptStatus=S;InterruptLocation=L;InterruptValue=V;}
 }
 static unsigned CleanupRecords;static NTSTATUS CleanupOriginal,CleanupResult;
-extern "C" void MtkAudioRecordStartCleanup(PDEVICE_OBJECT P,NTSTATUS Original,NTSTATUS Cleanup){
- C(P==AssociatedPdo);CleanupRecords++;CleanupOriginal=Original;CleanupResult=Cleanup;
+extern "C" void MtkAudioRecordStartCleanup(MTK_AUDIO_NOTES *N,NTSTATUS Original,NTSTATUS Cleanup){
+ C(NOTES(N));CleanupRecords++;CleanupOriginal=Original;CleanupResult=Cleanup;
 }
 static unsigned PowerTraces;static ULONG PowerTraceStage,PowerTraceLocation;static NTSTATUS PowerTraceStatus;
 extern "C" void MtkAudioTracePower(ULONG Previous,ULONG Next,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value){
  (void)Value;C(Irql==PASSIVE_LEVEL&&Previous!=Next);
  ++PowerTraces;PowerTraceStage=Stage;PowerTraceLocation=Location;PowerTraceStatus=Status;
 }
-// MtkRenderDiag: a REG_BINARY on the PDO in the real driver; kept here in order.
+// MtkRenderDiag: a REG_BINARY the notes thread writes in the real driver; kept here in order.
 static std::mutex RenderLock;static std::vector<MTK_RENDER_DIAG_RECORD> Renders;
-extern "C" void MtkAudioRecordRender(PDEVICE_OBJECT P,const void *R,ULONG Bytes){
- C(P==AssociatedPdo&&R&&Bytes==0x588&&Bytes==sizeof(MTK_RENDER_DIAG_RECORD)&&Irql==PASSIVE_LEVEL);
+extern "C" void MtkAudioRecordRender(MTK_AUDIO_NOTES *N,const void *R,ULONG Bytes){
+ C(NOTES(N)&&R&&Bytes==0x588&&Bytes==sizeof(MTK_RENDER_DIAG_RECORD)&&Irql==PASSIVE_LEVEL);
  MTK_RENDER_DIAG_RECORD D;std::memcpy(&D,R,Bytes);std::lock_guard<std::mutex> L(RenderLock);Renders.push_back(D);
 }
 static size_t RenderCount(){std::lock_guard<std::mutex> L(RenderLock);return Renders.size();}
@@ -152,16 +163,16 @@ static MTK_RENDER_DIAG_RECORD RenderLast(){std::lock_guard<std::mutex> L(RenderL
 // one variable here. Begin reports the outcome set below for a marker.
 static ULONG AttemptMarker;static unsigned AttemptBegins,AttemptEnds,SpeakerMarks;static ULONG FirstMark,LastMark;
 static ULONG AttemptResult=MtkAudioAttemptOtherBuild,AttemptRetry;
-extern "C" void MtkAudioAttemptBegin(PDEVICE_OBJECT P,MTK_AUDIO_ATTEMPT *A){
- C(P==AssociatedPdo&&A);AttemptBegins++;FirstMark=LastMark=0;
+extern "C" void MtkAudioAttemptBegin(MTK_AUDIO_NOTES *N,MTK_AUDIO_ATTEMPT *A){
+ C(NOTES(N)&&A);AttemptBegins++;FirstMark=LastMark=0;
  A->Previous=AttemptMarker;A->Result=AttemptMarker?AttemptResult:(ULONG)MtkAudioAttemptClean;
  A->Retry=AttemptMarker?AttemptRetry:0;
 }
-extern "C" void MtkAudioAttemptStage(PDEVICE_OBJECT P,ULONG Stage){
- C(P==AssociatedPdo);AttemptMarker=0x100u|Stage;if(!FirstMark)FirstMark=Stage|0x100u;LastMark=Stage;
+extern "C" void MtkAudioAttemptStage(MTK_AUDIO_NOTES *N,ULONG Stage){
+ C(NOTES(N));AttemptMarker=0x100u|Stage;if(!FirstMark)FirstMark=Stage|0x100u;LastMark=Stage;
  if(Stage==MtkAudioStageSpeaker)SpeakerMarks++;
 }
-extern "C" void MtkAudioAttemptEnd(PDEVICE_OBJECT P){C(P==AssociatedPdo);AttemptEnds++;AttemptMarker=0;}
+extern "C" void MtkAudioAttemptEnd(MTK_AUDIO_NOTES *N){C(NOTES(N));AttemptEnds++;AttemptMarker=0;}
 static unsigned AfeOns,AfeOffs,SpeakerEnables,SpeakerDisables;static bool AfeOnFail,SpeakerFail;
 static MTK_AFE_BRINGUP_RESULT Bringup(bool Ok){MTK_AFE_BRINGUP_RESULT R={};R.Completed=Ok;R.Status=Ok?0:STATUS_DEVICE_DATA_ERROR;return R;}
 // AFE registers exist only for the read-only render diagnostics; every AFE
@@ -321,7 +332,7 @@ static std::atomic<bool> CaptureJackPresent{false};
 static unsigned CaptureOpens,CaptureSuspends,CaptureQuiesces,CaptureCloses,CaptureSeals,CaptureQuiescedAt;
 #define CAPTURE ((MtkAudioCapture *)&CaptureToken)
 NTSTATUS MtkAudioCaptureOpen(MtkAudioCapture **O,PIRP I,PUNKNOWN Parent,PRESOURCELIST R,const MTK_AUDIO_CAPTURE_PLATFORM &P){
- C(O&&I&&Parent&&R&&P.Device==ExpectedDevice&&P.Pdo==AssociatedPdo&&P.Irq==&LastBoard->Irq&&
+ C(O&&I&&Parent&&R&&P.Device==ExpectedDevice&&NOTES(P.Notes)&&P.Irq==&LastBoard->Irq&&
    P.Afe.Read32==MtkAfeMappedRead32&&P.Afe.Write32==MtkAfeMappedWrite32&&P.Execute==MtkAfeIrqRecoveryExecute&&
    P.Observe==MtkAfeIrqRecoveryObserve&&P.Interrupt==&LastBoard->Irq.Owner.Handler&&P.Access&&!CaptureLive&&
    P.WithJack==JackMonitorOpen);
@@ -359,7 +370,7 @@ static void (*FmChanged)(void *);static void *FmChangedContext;
 #define FM ((MtkFmCapture *)&FmToken)
 NTSTATUS MtkFmCaptureOpen(MtkFmCapture **O,PIRP I,PUNKNOWN Parent,PRESOURCELIST R,const MTK_AUDIO_CAPTURE_PLATFORM &P,
  void (*Changed)(void *)){
- C(O&&I&&Parent&&R&&P.Device==ExpectedDevice&&P.Pdo==AssociatedPdo&&P.Irq==&LastBoard->Irq&&
+ C(O&&I&&Parent&&R&&P.Device==ExpectedDevice&&NOTES(P.Notes)&&P.Irq==&LastBoard->Irq&&
    P.Afe.Read32==MtkAfeMappedRead32&&P.Afe.Write32==MtkAfeMappedWrite32&&P.Execute==MtkAfeIrqRecoveryExecute&&
    P.Observe==MtkAfeIrqRecoveryObserve&&P.Interrupt==&LastBoard->Irq.Owner.Handler&&P.Access&&!FmLive&&Changed);
  FmOpens++;*O=nullptr;FmChanged=Changed;FmChangedContext=P.AccessContext;
@@ -398,7 +409,11 @@ struct HostWaitable {bool IsMutex=false;};
 struct HostEvent:HostWaitable {std::mutex Lock;std::condition_variable Cv;bool Set=false,Waiting=false;};
 // KMUTEX: recursive for its owning thread, as in the kernel.
 struct HostMutex:HostWaitable {std::recursive_mutex Lock;};static std::vector<HostMutex*> HostMutexes;
-void KeInitializeMutex(KMUTEX *M,ULONG){auto H=new HostMutex;H->IsMutex=true;M->Host=H;HostMutexes.push_back(H);}
+// Every exported stream makes one, on the thread that opens its pin.
+static std::mutex HostMutexLock;
+void KeInitializeMutex(KMUTEX *M,ULONG){
+ auto H=new HostMutex;H->IsMutex=true;M->Host=H;std::lock_guard<std::mutex> L(HostMutexLock);HostMutexes.push_back(H);
+}
 LONG KeReleaseMutex(KMUTEX *M,BOOLEAN){if(MutexObserver)MutexObserver(M,false);((HostMutex*)M->Host)->Lock.unlock();return 0;}
 // Interrupt time in 100 ns units; only the test advances it.
 static std::atomic<uint64_t> Clock{50000000ull};
@@ -501,9 +516,12 @@ static FixtureStream FixtureS;
 // Stream release fixture: objects the factory would publish, used across the
 // test and worker threads.
 #define ATOMREFS std::atomic<ULONG> Refs{1};ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
+// AudioDuplexTest supplies the stream's state machine behind the export.
+static NTSTATUS (*RelSetState)(KSSTATE);
 struct RelStream:IMiniportWaveCyclicStream {ATOMREFS
  NTSTATUS SetFormat(PKSDATAFORMAT)override{return STATUS_NOT_SUPPORTED;}ULONG SetNotificationFreq(ULONG,PULONG)override{return 0;}
- NTSTATUS SetState(KSSTATE)override{return STATUS_NOT_SUPPORTED;}NTSTATUS GetPosition(PULONG)override{return STATUS_NOT_SUPPORTED;}
+ NTSTATUS SetState(KSSTATE S)override{return RelSetState?RelSetState(S):STATUS_NOT_SUPPORTED;}
+ NTSTATUS GetPosition(PULONG)override{return STATUS_NOT_SUPPORTED;}
  NTSTATUS NormalizePhysicalPosition(PLONGLONG)override{return STATUS_NOT_SUPPORTED;}void Silence(void *,ULONG)override{}
 };
 struct RelDma:IDmaChannel {ATOMREFS
@@ -775,7 +793,7 @@ int main(){
  C(LastStage==MtkAudioStageBoard&&LastLocation==MTK_AUDIO_BOARD_RUNTIME&&LastRecord==STATUS_INSUFFICIENT_RESOURCES);
  FailFramework=true;BeforeBoard=BoardCalls;PlatformStatus=0;AmplifierStartStatus=STATUS_INSUFFICIENT_RESOURCES;
  C(InstalledStart(ExpectedDevice,&StartIrp,&R)==STATUS_INSUFFICIENT_RESOURCES);
- RunThreads();C(BoardCalls==BeforeBoard+1&&!FrameworkLive&&!ThreadPins&&!PdoRefs&&LastStage==MtkAudioStageAmpOpen);FailFramework=false;
+ RunThreads();C(BoardCalls==BeforeBoard+1&&!FrameworkLive&&!ThreadPins&&!NotesHeld&&!PdoRefs&&LastStage==MtkAudioStageAmpOpen);FailFramework=false;
  // Full admission: amplifiers configured, AFE power hooks and stream contract
  // exercised, then a later board stage fails and everything is released.
  AmplifierStartStatus=0;ExerciseRuntime=true;Opens=AmplifierOpens;
@@ -1116,7 +1134,7 @@ int main(){
   JackMonitorStopStatus=STATUS_SUCCESS;
   C(MtkAudioCyclicRelease(DeviceState(ExpectedDevice))==STATUS_SUCCESS);
   C(RenderCount()==20&&RenderLast().Reason==MtkRenderDiagClose&&!(RenderLast().Flags&MTK_RENDER_DIAG_RUNNING));
-  RunThreads();C(!FrameworkLive&&!PdoRefs&&!ThreadPins&&RenderCount()==20);
+  RunThreads();C(!FrameworkLive&&!PdoRefs&&!ThreadPins&&!NotesHeld&&RenderCount()==20);
   C(!JackMonitorOpen&&!JackMonitorFixture.Signal&&JackMonitorCloses==MonitorCloses+1);
   JackMonitorAvailable=false;
   // Failing AFE reads at Start: the Start itself is unchanged.
@@ -1426,7 +1444,7 @@ int main(){
   }
   int Status=0;C(waitpid(Child,&Status,0)==Child&&WIFEXITED(Status)&&WEXITSTATUS(Status)==0);
  }
- RunThreads();C(!ThreadPins);
+ RunThreads();C(!ThreadPins&&!NotesHeld&&NotesTaken); // every start and every ended worker gave its notes back
  for(auto E:HostEvents)delete E;for(auto L:HostLocks)delete L;for(auto M:HostMutexes)delete M;
  C(FrameworkCreates>0&&FrameworkCreates==FrameworkDeletes&&!FrameworkLive);
  InstalledUnload(&Driver);C(Unloaded==1&&!DriverOwner.Driver);

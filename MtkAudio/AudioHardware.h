@@ -85,12 +85,16 @@ NTSTATUS MtkAudioAmplifiersPowerDown(MTK_AUDIO_AMPLIFIERS *);
 NTSTATUS MtkAudioAmplifiersRestore(MTK_AUDIO_AMPLIFIERS *,MTK_AUDIO_AMP_RESULT *Result);
 /* Powers down if needed, closes targets and deletes the framework parent. */
 void MtkAudioAmplifiersClose(MTK_AUDIO_AMPLIFIERS *);
-/* Best effort: DbgPrintEx plus REG_DWORD values MtkStartStage/Status/
- * Location/Value and MtkStartTime (system clock, seconds since 1970) under
- * the device's "Device Parameters" key, flushed. */
-void MtkAudioRecordStart(PDEVICE_OBJECT Pdo,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
+/* Notes (AudioAttempt.h; at or below DISPATCH_LEVEL, no registry call here):
+ * REG_DWORD values MtkStartStage/Status/Location/Value and MtkStartTime
+ * (system clock, seconds since 1970, when noted) under the device's "Device
+ * Parameters" key, plus DbgPrintEx when written. */
+void MtkAudioRecordStart(MTK_AUDIO_NOTES *Notes,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
 /* Failed-start cleanup results, separate from the original stage record. */
-void MtkAudioRecordStartCleanup(PDEVICE_OBJECT Pdo,NTSTATUS Original,NTSTATUS Cleanup);
+void MtkAudioRecordStartCleanup(MTK_AUDIO_NOTES *Notes,NTSTATUS Original,NTSTATUS Cleanup);
+/* The notes thread's writers of the two (AudioDiagnostic.c). */
+void MtkAudioRecordStartKey(void *Key,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value,ULONG Time);
+void MtkAudioRecordStartCleanupKey(void *Key,NTSTATUS Original,NTSTATUS Cleanup);
 /* Debugger only: no registry I/O on a PortCls power callback. */
 enum {
     MtkAudioPowerTraceHeadphoneOff, MtkAudioPowerTraceSeal,
@@ -98,22 +102,23 @@ enum {
     MtkAudioPowerTraceResumeAfe, MtkAudioPowerTraceResumeReady
 };
 void MtkAudioTracePower(ULONG Previous,ULONG Next,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
-/* REG_BINARY MtkRenderDiag (AudioRenderDiag.h) under Device Parameters;
- * PASSIVE only, best effort, flushed. */
-void MtkAudioRecordRender(PDEVICE_OBJECT Pdo,const void *Record,ULONG Bytes);
+/* REG_BINARY MtkRenderDiag (AudioRenderDiag.h) under Device Parameters: one
+ * whole MTK_RENDER_DIAG_RECORD, noted; the latest noted is the one written. */
+void MtkAudioRecordRender(MTK_AUDIO_NOTES *Notes,const void *Record,ULONG Bytes);
+void MtkAudioRecordRenderKey(void *Key,const void *Record,ULONG Bytes);
 /* Open-time results and the register state each amplifier had before the
  * soft reset (both arrays of two). */
 void MtkAudioAmplifiersDescribe(const MTK_AUDIO_AMPLIFIERS *,MTK_RENDER_DIAG_AMP_INFO *Info,MTK_RENDER_DIAG_AMP *Found);
 /* Reads the diagnostic register list of one amplifier under its lease.
  * PASSIVE; the caller serializes it with every other amplifier call. */
 NTSTATUS MtkAudioAmplifiersObserve(MTK_AUDIO_AMPLIFIERS *,unsigned Channel,MTK_RENDER_DIAG_AMP *Out);
-/* Attempt marker MtkStartAttempt = 0x100 | stage (AudioAttempt.h): written
- * and flushed before each start stage and before the first playback of a
- * boot, deleted when that attempt returns. Begin reports a marker left
- * behind (Attempt->Previous). Without a device key it is skipped. PASSIVE. */
-void MtkAudioAttemptBegin(PDEVICE_OBJECT Pdo,MTK_AUDIO_ATTEMPT *Attempt);
-void MtkAudioAttemptStage(PDEVICE_OBJECT Pdo,ULONG Stage);
-void MtkAudioAttemptEnd(PDEVICE_OBJECT Pdo);
+/* Attempt marker MtkStartAttempt = 0x100 | stage (AudioAttempt.h): noted
+ * before each start stage and before the first playback of a boot, deleted
+ * when that attempt returns. Begin reports a marker left behind
+ * (Attempt->Previous). Without notes it is skipped. */
+void MtkAudioAttemptBegin(MTK_AUDIO_NOTES *Notes,MTK_AUDIO_ATTEMPT *Attempt);
+void MtkAudioAttemptStage(MTK_AUDIO_NOTES *Notes,ULONG Stage);
+void MtkAudioAttemptEnd(MTK_AUDIO_NOTES *Notes);
 #ifdef __cplusplus
 }
 #endif

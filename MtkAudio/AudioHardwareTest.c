@@ -110,8 +110,7 @@ NTSTATUS ZwReadFile(HANDLE H,HANDLE E,void *A,void *Ctx,IO_STATUS_BLOCK *I,void 
   C(H==(HANDLE)(uintptr_t)0xf1&&!E&&!A&&!Ctx&&O&&O->QuadPart==0&&!K&&L==(ULONG)FileSize);
   memcpy(B,AcfFile,L);I->Information=ShortRead?L-1:L;return 0;
 }
-static unsigned KeysOpened,KeyFail,Sets;static ULONG SetValues[4];static int NamesOk=1;
-static unsigned Flushes;
+static unsigned Sets;static ULONG SetValues[4];static int NamesOk=1;
 static unsigned CleanupSets;static ULONG CleanupValues[2];
 static unsigned RenderSets;static uint8_t RenderValue[sizeof(MTK_RENDER_DIAG_RECORD)];static NTSTATUS RenderSetStatus;
 NTSTATUS ZwClose(HANDLE H){C(H);Closed++;return 0;}
@@ -121,16 +120,13 @@ int AwPairProfileView(const void *Acf,size_t Bytes,uint64_t Base,uint16_t A0,uin
   for(unsigned I=0;I<2;I++){V->Channel[I].Section.Data=Bins[I];V->Channel[I].Section.Length=BinBytes[I];}
   V->RegisterProfileCount=2;return 1;
 }
-NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT D,ULONG T,ULONG A,HANDLE *K){
-  C(D==&Pdo&&T==PLUGPLAY_REGKEY_DEVICE&&A==KEY_SET_VALUE);if(KeyFail)return STATUS_UNSUCCESSFUL;
-  KeysOpened++;Handles++;*K=(HANDLE)(uintptr_t)0xe1;return 0;
-}
-/* System clock (100 ns units since 1601) and the record's time value. */
-static int64_t Now;static unsigned TimeSets;static ULONG TimeValue;
-void KeQuerySystemTimePrecise(LARGE_INTEGER *T){C(T);T->QuadPart=Now;}
+/* The record writers get the notes thread's key (AudioAttemptTest.c); their
+ * only registry call is ZwSetValueKey: no open, flush or clock is linked. */
+#define KEY ((void *)(uintptr_t)0xe1)
+static unsigned TimeSets;static ULONG TimeValue;
 NTSTATUS ZwSetValueKey(HANDLE K,UNICODE_STRING *N,ULONG Title,ULONG Type,void *Data,ULONG Size){
   static const char *Names[4]={"MtkStartStage","MtkStartStatus","MtkStartLocation","MtkStartValue"};
-  C(K==(HANDLE)(uintptr_t)0xe1&&!Title&&Data);
+  C(K==KEY&&!Title&&Data);
   if(NameIs(N,"MtkRenderDiag")){
     C(Type==REG_BINARY&&Size==sizeof RenderValue);if(RenderSetStatus)return RenderSetStatus;
     memcpy(RenderValue,Data,Size);RenderSets++;return 0;
@@ -142,7 +138,6 @@ NTSTATUS ZwSetValueKey(HANDLE K,UNICODE_STRING *N,ULONG Title,ULONG Type,void *D
   if(NameIs(N,"MtkStartTime")){C(Sets==4);memcpy(&TimeValue,Data,4);TimeSets++;return 0;}
   C(Sets<4);NamesOk&=NameIs(N,Names[Sets]);memcpy(&SetValues[Sets],Data,4);Sets++;return 0;
 }
-NTSTATUS ZwFlushKey(HANDLE K){C(K==(HANDLE)(uintptr_t)0xe1);Flushes++;return 0;}
 static void Put32(uint8_t *P,uint32_t V){P[0]=(uint8_t)V;P[1]=(uint8_t)(V>>8);P[2]=(uint8_t)(V>>16);P[3]=(uint8_t)(V>>24);}
 static size_t MakeBin(uint8_t *B,const uint16_t (*Rec)[2],uint32_t N){
   size_t Bytes=64+4*(size_t)N;uint32_t Sum=0;memset(B,0,Bytes);
@@ -399,33 +394,24 @@ int main(void){
   C(MtkAudioAmplifiersOpen(&Fdo,&Pdo,NULL,&Conn[1],&A,&R)==STATUS_INVALID_PARAMETER);
   C(MtkAudioAmplifiersPowerUp(NULL,&R)==STATUS_INVALID_PARAMETER&&MtkAudioAmplifiersPowerDown(NULL)==STATUS_INVALID_PARAMETER);
   MtkAudioAmplifiersClose(NULL);
-  /* Diagnostic record: four DWORDs, then the time in whole seconds since
-   * 1970, under Device Parameters, key closed. */
-  Reset();Sets=0;Flushes=0;Now=116444736000000000LL+INT64_C(1700000000)*10000000+9999999;
-  MtkAudioRecordStart(&Pdo,2,STATUS_DEVICE_NOT_READY,0x03000170u,0x12u);
-  C(KeysOpened==1&&Sets==4&&NamesOk&&SetValues[0]==2&&SetValues[1]==(ULONG)STATUS_DEVICE_NOT_READY&&
+  /* Start record: four DWORDs, then the time as it was noted, through the
+   * notes thread's key. */
+  Reset();Sets=0;
+  MtkAudioRecordStartKey(KEY,2,STATUS_DEVICE_NOT_READY,0x03000170u,0x12u,1700000000u);
+  C(Sets==4&&NamesOk&&SetValues[0]==2&&SetValues[1]==(ULONG)STATUS_DEVICE_NOT_READY&&
     SetValues[2]==0x03000170u&&SetValues[3]==0x12u&&Handles==Closed&&TimeSets==1&&TimeValue==1700000000u);
-  C(Flushes==1); /* flushed: on disk before a hang or reset */
-  Sets=0;Now=1;MtkAudioRecordStart(&Pdo,0,0,0,0);C(Sets==4&&TimeSets==2&&!TimeValue&&Flushes==2); /* clock before 1970 */
-  Sets=0;KeyFail=1;MtkAudioRecordStart(&Pdo,0,0,0,0);C(!Sets);KeyFail=0;
-  Irql=2;MtkAudioRecordStart(&Pdo,0,0,0,0);C(!Sets);Irql=0;MtkAudioRecordStart(NULL,0,0,0,0);C(!Sets&&TimeSets==2&&Flushes==2);
-  MtkAudioRecordStartCleanup(&Pdo,STATUS_IO_TIMEOUT,STATUS_DEVICE_NOT_READY);
+  Sets=0;MtkAudioRecordStartKey(KEY,0,0,0,0,0);C(Sets==4&&TimeSets==2&&!TimeValue);
+  Sets=0;MtkAudioRecordStartCleanupKey(KEY,STATUS_IO_TIMEOUT,STATUS_DEVICE_NOT_READY);
   C(CleanupSets==2&&CleanupValues[0]==(ULONG)STATUS_IO_TIMEOUT&&CleanupValues[1]==(ULONG)STATUS_DEVICE_NOT_READY&&
-    !Sets&&TimeSets==2&&Flushes==3&&Handles==Closed);
-  Irql=2;MtkAudioRecordStartCleanup(&Pdo,STATUS_IO_TIMEOUT,STATUS_DEVICE_NOT_READY);Irql=0;
-  C(CleanupSets==2&&Flushes==3);
-  /* Render record: one REG_BINARY under Device Parameters, flushed, key
-   * closed; nothing at DISPATCH, without a PDO or record, or without the key. */
+    !Sets&&TimeSets==2);
+  /* Render record: one REG_BINARY, replaced whole; a refused write is not
+   * an error of the caller. */
   { MTK_RENDER_DIAG_RECORD D;memset(&D,0,sizeof D);D.Magic=MTK_RENDER_DIAG_MAGIC;D.Size=sizeof D;D.Sequence=9;
-    Reset();Flushes=RenderSets=KeysOpened=0;
-    MtkAudioRecordRender(&Pdo,&D,sizeof D);
-    C(RenderSets==1&&Flushes==1&&KeysOpened==1&&Handles==Closed&&!memcmp(RenderValue,&D,sizeof D));
-    RenderSetStatus=STATUS_INSUFFICIENT_RESOURCES;MtkAudioRecordRender(&Pdo,&D,sizeof D);
-    C(RenderSets==1&&Flushes==1&&KeysOpened==2&&Handles==Closed);RenderSetStatus=0;
-    KeyFail=1;MtkAudioRecordRender(&Pdo,&D,sizeof D);C(RenderSets==1);KeyFail=0;
-    Irql=2;MtkAudioRecordRender(&Pdo,&D,sizeof D);Irql=0;
-    MtkAudioRecordRender(NULL,&D,sizeof D);MtkAudioRecordRender(&Pdo,NULL,sizeof D);MtkAudioRecordRender(&Pdo,&D,0);
-    C(RenderSets==1&&KeysOpened==2&&Flushes==1&&Handles==Closed); }
+    Reset();RenderSets=0;
+    MtkAudioRecordRenderKey(KEY,&D,sizeof D);
+    C(RenderSets==1&&Handles==Closed&&!memcmp(RenderValue,&D,sizeof D));
+    RenderSetStatus=STATUS_INSUFFICIENT_RESOURCES;MtkAudioRecordRenderKey(KEY,&D,sizeof D);
+    C(RenderSets==1);RenderSetStatus=0; }
   printf("Audio hardware services (platform map, amplifiers, optional ACF staging, diagnostics): %u checks\n",Checks);
   return 0;
 }

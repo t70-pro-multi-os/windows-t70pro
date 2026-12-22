@@ -2,8 +2,8 @@
 #ifndef MTK_CAPTURE_KERNEL_H
 #define MTK_CAPTURE_KERNEL_H
 /* Kernel C services of the microphone path, callable from the C++ capture
- * owner (no PRM or WDF header here). All functions require PASSIVE_LEVEL and
- * serialization by the capture owner. */
+ * owner (no PRM or WDF header here). All functions except the records and
+ * markers require PASSIVE_LEVEL and serialization by the capture owner. */
 #include "CapturePins.h"
 #include "AudioCodecPower.h"
 #include "AudioAttempt.h"
@@ -41,16 +41,18 @@ enum {
  * and unmaps. Success only for Ready. */
 NTSTATUS MtkCapturePinsVerify(MTK_CAPTURE_PINS_RESULT *Result);
 NTSTATUS MtkPlaybackPinsVerify(MTK_CAPTURE_PINS_RESULT *Result);
-/* REG_DWORD MtkCaptureStage/Status/Location/Value and MtkCaptureTime
- * (system clock, seconds since 1970) under Device Parameters, flushed, plus
- * DbgPrintEx. Best effort. */
-void MtkCaptureRecord(PDEVICE_OBJECT Pdo,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
-/* REG_DWORD MtkCaptureAttempt = 0x100 | stage, flushed, while a capture
- * open or the first capture of a boot runs; deleted when it returns. Begin
- * reports a value left by a bugcheck or hang (AudioAttempt.h). */
-void MtkCaptureAttemptBegin(PDEVICE_OBJECT Pdo,MTK_AUDIO_ATTEMPT *Attempt);
-void MtkCaptureAttemptStage(PDEVICE_OBJECT Pdo,ULONG Stage);
-void MtkCaptureAttemptEnd(PDEVICE_OBJECT Pdo);
+/* Notes (AudioAttempt.h; at or below DISPATCH_LEVEL, no registry call here):
+ * REG_DWORD MtkCaptureStage/Status/Location/Value and MtkCaptureTime (system
+ * clock, seconds since 1970, when noted) under Device Parameters, plus
+ * DbgPrintEx when written. Key: the notes thread's writer (CaptureRecord.c). */
+void MtkCaptureRecord(MTK_AUDIO_NOTES *Notes,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value);
+void MtkCaptureRecordKey(void *Key,ULONG Stage,NTSTATUS Status,ULONG Location,ULONG Value,ULONG Time);
+/* REG_DWORD MtkCaptureAttempt = 0x100 | stage, noted while a capture open or
+ * the first capture of a boot runs; deleted when it returns. Begin reports a
+ * value left by a bugcheck or hang (AudioAttempt.h). */
+void MtkCaptureAttemptBegin(MTK_AUDIO_NOTES *Notes,MTK_AUDIO_ATTEMPT *Attempt);
+void MtkCaptureAttemptStage(MTK_AUDIO_NOTES *Notes,ULONG Stage);
+void MtkCaptureAttemptEnd(MTK_AUDIO_NOTES *Notes);
 /* Waits at least the given time without spinning. */
 void MtkCaptureSleep(void *Context,uint32_t Microseconds);
 /* The PMIC audio lease (Windows/MtkSpm/PmicLease.c) behind an opaque handle. Open returns

@@ -6,8 +6,20 @@
 #include <cstring>
 #include <thread>
 #include <atomic>
-static unsigned Irql,Alloc,Freed,Fail;
+#include <mutex>
+#include <vector>
+static thread_local unsigned Irql;static unsigned Alloc,Freed,Fail;
 unsigned char KeGetCurrentIrql(){return Irql;}
+// One KMUTEX per exported stream, waited for at PASSIVE_LEVEL only.
+static std::atomic<unsigned> Mutexes{0},Waits{0};
+static std::mutex HostLock;static std::vector<std::mutex *> HostMutexes;
+void KeInitializeMutex(KMUTEX *M,ULONG){
+ auto H=new std::mutex;M->Host=H;Mutexes++;std::lock_guard<std::mutex> L(HostLock);HostMutexes.push_back(H);
+}
+NTSTATUS KeWaitForSingleObject(void *M,KWAIT_REASON,KPROCESSOR_MODE,BOOLEAN,void *T){
+ assert(!Irql&&!T);((std::mutex *)((KMUTEX *)M)->Host)->lock();Waits++;return 0;
+}
+LONG KeReleaseMutex(KMUTEX *M,BOOLEAN){((std::mutex *)M->Host)->unlock();return 0;}
 LONG InterlockedCompareExchange(volatile LONG *P,LONG V,LONG E){__atomic_compare_exchange_n(P,&E,V,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return E;}
 LONG InterlockedIncrement(volatile LONG *P){return __atomic_add_fetch(P,1,__ATOMIC_SEQ_CST);}
 LONG InterlockedDecrement(volatile LONG *P){return __atomic_sub_fetch(P,1,__ATOMIC_SEQ_CST);}
@@ -18,9 +30,15 @@ struct Parent:IUnknown {REFS};
 struct Stream:IMiniportWaveCyclicStream {REFS
  std::atomic<bool> Hold{false},Entered{false};
  unsigned Calls=0;
- NTSTATUS SetFormat(PKSDATAFORMAT F)override{assert(F);Calls++;return STATUS_NOT_SUPPORTED;}
- ULONG SetNotificationFreq(ULONG I,PULONG N)override{*N=I*4;Calls++;return I;}
- NTSTATUS SetState(KSSTATE S)override{assert(S==KSSTATE_PAUSE);Calls++;return 0;}
+ // The wrapped stream is not reentrant: its state calls never overlap.
+ std::atomic<bool> InState{false};unsigned Changes=0;
+ struct One {Stream *S;One(Stream *X):S(X){assert(!S->InState.exchange(true));}~One(){S->InState=false;}};
+ NTSTATUS SetFormat(PKSDATAFORMAT F)override{One L(this);assert(F);Calls++;return STATUS_NOT_SUPPORTED;}
+ ULONG SetNotificationFreq(ULONG I,PULONG N)override{One L(this);*N=I*4;Calls++;return I;}
+ NTSTATUS SetState(KSSTATE S)override{
+  One L(this);if(S!=KSSTATE_PAUSE){Changes++;std::this_thread::yield();Changes++;return 0;}
+  Calls++;return 0;
+ }
  NTSTATUS GetPosition(PULONG P)override{Entered=true;while(Hold)std::this_thread::yield();*P=16;Calls++;return 0;}
  NTSTATUS NormalizePhysicalPosition(PLONGLONG P)override{*P=123;Calls++;return 0;}
  void Silence(void *P,ULONG N)override{memset(P,0,N);Calls++;}
@@ -100,6 +118,35 @@ int main(){
   assert(MtkAudioExportQuiesce(nullptr)==STATUS_INVALID_PARAMETER);
   Irql=DISPATCH_LEVEL;assert(MtkAudioExportQuiesce(&Work)==STATUS_INVALID_PARAMETER);Irql=0;
  }
- puts("Audio stream export allocation, reference lifetime and rundown passed");
+ // A closing pin's SetState and a power notification's reach the same
+ // exported stream from two threads (portcls.sys takes no common lock): the
+ // wrapped stream sees one state call at a time. Above PASSIVE_LEVEL the
+ // three state calls are refused without a wait.
+ {
+  MTK_AUDIO_EXPORT_OWNER Work={};PMINIPORTWAVECYCLICSTREAM WS=nullptr;
+  const unsigned Made=Mutexes;assert(MtkAudioExportWrap(&Work,&P,&S,&WS)==0&&Mutexes==Made+1);
+  S.Changes=0;std::atomic<bool> Go{false};
+  auto Walk=[&](KSSTATE A,KSSTATE B){
+   while(!Go)std::this_thread::yield();
+   ULONG Size=0;KSDATAFORMAT Format={};
+   for(unsigned I=0;I<20000;I++){
+    assert(WS->SetState(I%2?A:B)==0);
+    if(!(I%64))assert(WS->SetNotificationFreq(10,&Size)==10&&WS->SetFormat(&Format)==STATUS_NOT_SUPPORTED);
+   }
+  };
+  std::thread Closing(Walk,KSSTATE_ACQUIRE,KSSTATE_STOP),Power(Walk,KSSTATE_STOP,KSSTATE_RUN);
+  Go=true;Closing.join();Power.join();
+  assert(S.Changes==80000&&!S.InState);
+  const unsigned Waited=Waits,Called=S.Calls;ULONG Size=0x1234;
+  Irql=DISPATCH_LEVEL;
+  assert(WS->SetState(KSSTATE_PAUSE)==STATUS_INVALID_PARAMETER&&WS->SetFormat(&F)==STATUS_INVALID_PARAMETER);
+  assert(WS->SetNotificationFreq(10,&Size)==0&&Size==0x1234&&Waits==Waited&&S.Calls==Called);
+  // Position and silence keep their caller's level and take no mutex.
+  assert(WS->GetPosition(&Size)==0&&Size==16&&Waits==Waited);
+  Irql=0;
+  WS->Release();assert(MtkAudioExportDrain(&Work)==0&&P.Refs==1&&S.Refs==1);
+ }
+ for(auto H:HostMutexes)delete H;
+ puts("Audio stream export allocation, reference lifetime, state call serialization and rundown passed");
  return 0;
 }
