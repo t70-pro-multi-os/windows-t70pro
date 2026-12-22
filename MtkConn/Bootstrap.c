@@ -19,29 +19,24 @@
 #define CONN_COREDUMP_BYTES  0xc8000U
 #define CONN_EMI_IO_WORDS 64U
 _Static_assert(CONN_COREDUMP_OFFSET + CONN_COREDUMP_BYTES <= MTK_CONN_EMI_SIZE &&
-               CONN_COREDUMP_BYTES % (CONN_EMI_IO_WORDS * sizeof(ULONG)) == 0,
-               "stock coredump region fits aligned EMI transfers");
+               CONN_COREDUMP_BYTES % (CONN_EMI_IO_WORDS * sizeof(ULONG)) == 0 &&
+               MTK_CONN_EMI_SIZE % (CONN_EMI_IO_WORDS * sizeof(ULONG)) == 0,
+               "the cleared ranges fit aligned EMI transfers");
 
 /* Stock mtk-btcvsd-snd mediatek,offset: INFRACFG_AO +0xf00, bit 11. */
 #define CONN_SCO_IRQ_MASK_OFFSET MTK_CONN_SCO_IRQ_MASK_OFFSET
 #define CONN_SCO_IRQ_MASK MTK_CONN_SCO_IRQ_MASK
-/* Whole A-die probe budget (3 rounds x 2 candidates). A healthy probe ends
- * after one or two candidates in well under this; a CONN island that never
- * acknowledges would otherwise spend the stock 1 s scpsys/bus-protection
- * poll timeout in every attempt. Expiry fails the remaining waits, the
- * per-candidate stop inside the probe included; the stop that unwinds the
- * failed start runs without a deadline and finishes that teardown. */
-#define CONN_ADIE_PROBE_BUDGET_100NS 5000000ULL
+/* Stock MT6789 consys_set_pdma_axi_rready_force_high(). */
+#define CONN_PDMA_AXI_RREADY_OFFSET 0x4154U
+#define CONN_PDMA_AXI_RREADY_FORCE_HIGH 0x2U
 
 static NTSTATUS ExactSuccess(NTSTATUS Status);
 
 _Static_assert(MtkConnStageRomWifi == MtkConnStageRomBluetooth + MtkConnRomWifi &&
                MtkConnStageRomMcu == MtkConnStageRomBluetooth + MtkConnRomMcu &&
                MtkConnStageMcuBoot == MtkConnStageRomMcu + 1 &&
-               MtkConnStageReadbackWifi == MtkConnStageReadbackBluetooth + MtkConnRomWifi &&
-               MtkConnStageReadbackMcu == MtkConnStageReadbackBluetooth + MtkConnRomMcu &&
-               MtkConnStageCount <= 0x100,
-               "ROM stages follow the ROM part order and fit the attempt marker");
+               MtkConnStageEntry == 6 && MtkConnStageCheck == 18 && MtkConnStagePmicAdmission == 24,
+               "ROM stages follow the ROM part order and recorded values stay put");
 
 static VOID Progress(MTK_CONN_BOOTSTRAP *Owner, ULONG Stage)
 {
@@ -51,8 +46,7 @@ static VOID Progress(MTK_CONN_BOOTSTRAP *Owner, ULONG Stage)
     }
 }
 
-/* MtkConnRomLoad copies the parts in order, each from its own image. Report
- * a part's stage when its copy begins (its readback follows the copy). */
+/* MtkConnRomLoad copies the parts in order, each from its own image. */
 static VOID RomProgress(MTK_CONN_BOOTSTRAP *Owner, const unsigned char *Data)
 {
     const MTK_CONN_ROM_SET *Set = Owner->ProgressSet;
@@ -151,6 +145,7 @@ NTSTATUS MtkConnReadEmiHandoff(MTK_CONN_BOOTSTRAP *Owner,
     Owner->EmiHandoffValid = FALSE;
     Owner->EmiHandoffBase = 0;
     Owner->GpsEmiProtected = FALSE;
+    Owner->EmiCleared = FALSE;
     if (!RawRecord || !TranslatedRecord ||
         RawRecord->Type != CmResourceTypeMemory || TranslatedRecord->Type != CmResourceTypeMemory ||
         RawRecord->u.Memory.Start.QuadPart != (LONGLONG)MTK_CONN_EMI_HANDOFF_ADDRESS ||
@@ -279,7 +274,7 @@ static int WriteRegister(void *Context, MTK_CONN_ROM_REGION Region, unsigned Off
         }
         // A start releases the MCU reset once, with the island on, after the
         // MCU RAM is loaded and the MCU configured. Report it before the write.
-        if (!(Value & CONN_RESET_FIELD) && Owner->ProgressStage == MtkConnStageReadbackMcu &&
+        if (!(Value & CONN_RESET_FIELD) && Owner->ProgressStage == MtkConnStageRomMcu &&
             Owner->Boot.Power.State == MtkConnOn) {
             Progress(Owner, MtkConnStageMcuBoot);
         }
@@ -340,13 +335,7 @@ static NTSTATUS RestoreScoIrqMask(MTK_CONN_BOOTSTRAP *Owner)
 
 static int WaitUs(void *Context, unsigned Microseconds)
 {
-    MTK_CONN_BOOTSTRAP *Owner = Context;
-    if (Owner && Owner->WaitDeadline) {
-        ULONGLONG Counter;
-        if (KeQueryInterruptTimePrecise(&Counter) >= Owner->WaitDeadline) {
-            return STATUS_IO_TIMEOUT;
-        }
-    }
+    UNREFERENCED_PARAMETER(Context);
     if (Microseconds <= 50U) {
         KeStallExecutionProcessor(Microseconds);
         return STATUS_SUCCESS;
@@ -389,30 +378,11 @@ static int WriteEmi(void *Context, unsigned long long Address, const unsigned ch
     return STATUS_SUCCESS;
 }
 
-static int ReadEmi(void *Context, unsigned long long Address, unsigned char *Data, unsigned Size)
-{
-    PUCHAR Source = EmiRange(Context, Address, Size);
-    ULONG Words[CONN_EMI_IO_WORDS];
-    if (!Data || !Source || Size > sizeof(Words) ||
-        ((Address | Size) & (sizeof(ULONG) - 1U))) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    MTK_CONN_BOOTSTRAP *Owner = Context;
-    ULONG Stage = Owner->ProgressStage;
-    if (Owner->ProgressSet && Stage >= MtkConnStageRomBluetooth && Stage <= MtkConnStageRomMcu) {
-        Progress(Owner, MtkConnStageReadbackBluetooth + Stage - MtkConnStageRomBluetooth);
-    }
-    READ_REGISTER_BUFFER_ULONG((volatile ULONG *)Source, Words, Size / sizeof(ULONG));
-    RtlCopyMemory(Data, Words, Size);
-    return STATUS_SUCCESS;
-}
-
-static void ResetCoredumpEmi(MTK_CONN_BOOTSTRAP *Owner)
+static void ClearEmi(MTK_CONN_BOOTSTRAP *Owner, SIZE_T Offset, SIZE_T Bytes)
 {
     ULONG Zero[CONN_EMI_IO_WORDS] = {0};
-    for (SIZE_T Offset = 0; Offset < CONN_COREDUMP_BYTES; Offset += sizeof(Zero)) {
-        volatile ULONG *Target = (volatile ULONG *)(Owner->Emi + CONN_COREDUMP_OFFSET + Offset);
-        WRITE_REGISTER_BUFFER_ULONG(Target, Zero, RTL_NUMBER_OF(Zero));
+    for (SIZE_T End = Offset + Bytes; Offset < End; Offset += sizeof(Zero)) {
+        WRITE_REGISTER_BUFFER_ULONG((volatile ULONG *)(Owner->Emi + Offset), Zero, RTL_NUMBER_OF(Zero));
     }
     KeMemoryBarrier();
 }
@@ -495,16 +465,32 @@ VOID MtkConnAttachGpsLna(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTERFACE 
     Owner->RadioAvailable |= GpsFunctions;
 }
 
-VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTERFACE *Lna)
+/* Stock co-clock power-on turns VCN28 on for the efuse before the MCU reset
+ * (mtk_wcn_consys_hw.c:730-751). The MT6635 bypasses VCN28; for the MT6631 a
+ * PRM broker without its fields leaves the DT's always-on rail as it is and
+ * FM/GPS unavailable. */
+static void StartVcn28(void *Context)
 {
-    if (Owner->Adie != 0x6631U && Owner->Adie != 0x6635U) return;
-    /* The MT6635 bypasses VCN28. MT6631 must have a PRM broker that owns
-       the stock mode/enable fields and exposes the status register. */
+    MTK_CONN_BOOTSTRAP *Owner = Context;
+    const unsigned Adie = Owner->StartAdie;
     unsigned Status;
-    if (Owner->Adie == 0x6631U && Vcn28Read(Owner, MTK_VCN28_STATUS, &Status) != MtkVcn28Ok)
+    if (Adie == 0x6631U && Vcn28Read(Owner, MTK_VCN28_STATUS, &Status) != MtkVcn28Ok)
         return;
     const MTK_VCN28_IO Io = {Owner, Vcn28Read, Vcn28Write, Vcn28Delay, Vcn28Authorized};
-    if (MtkVcn28Initialize(&Owner->Vcn28, &Io, Owner->Adie) != MtkVcn28Ok) return;
+    if (MtkVcn28Initialize(&Owner->Vcn28, &Io, Adie) == MtkVcn28Ok)
+        (void)MtkVcn28Set(&Owner->Vcn28, MTK_VCN28_EFUSE, 1);
+}
+
+NTSTATUS MtkConnEndEfuse(MTK_CONN_BOOTSTRAP *Owner)
+{
+    return !(Owner->Vcn28.Users & MTK_VCN28_EFUSE) ||
+           MtkVcn28Set(&Owner->Vcn28, MTK_VCN28_EFUSE, 0) == MtkVcn28Ok ?
+        STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+}
+
+VOID MtkConnInitRadioHardware(MTK_CONN_BOOTSTRAP *Owner, const MTK_GPS_LNA_INTERFACE *Lna)
+{
+    if (!Owner->Adie || !Owner->Vcn28.Initialized) return;
     Owner->RadioAvailable = 1UL << MTK_CONN_RADIO_FM;
     MtkConnAttachGpsLna(Owner, Lna);
 }
@@ -610,6 +596,8 @@ static NTSTATUS StopRadioHardware(MTK_CONN_BOOTSTRAP *Owner)
         NTSTATUS Status = MtkConnReleaseRadioFunction(Owner, Functions[Index]);
         if (Status != STATUS_SUCCESS) return Status;
     }
+    NTSTATUS Status = MtkConnEndEfuse(Owner);
+    if (Status != STATUS_SUCCESS) return Status;
     Owner->RadioSuspended = 0;
     if (Owner->GpsLna.Header.InterfaceDereference)
         Owner->GpsLna.Header.InterfaceDereference(Owner->GpsLna.Header.Context);
@@ -651,6 +639,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
     }
     Owner->StartAdie = 0;
+    Owner->StartStopStatus = STATUS_SUCCESS;
     Owner->StartPmicFailed = Owner->StartPmicUnwound = Owner->StartPmicBusyNotRun = FALSE;
     Owner->StartPmicStep = MtkPmicLeaseStepNone;
     Owner->StartPmicStatus = Owner->StartPmicUnlockStatus = Owner->StartPmicLockRawStatus = STATUS_SUCCESS;
@@ -704,7 +693,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     }
     const MTK_CONN_POWER_IO PowerIo = {Owner, ReadPower, WritePower, WaitUs, OrderIo};
     const MTK_CONN_BOOT_IO BootIo = {
-        {Owner, ReadRegister, Digest, WriteEmi, ReadEmi}, WriteRegister
+        {Owner, ReadRegister, Digest, WriteEmi}, WriteRegister, StartVcn28
     };
     const MTK_CONN_RAIL_IO RailsIo = {
         Owner, ReadRail, WriteRail, ReadRailPin, WriteRailPin, WaitUs, RailAuthorized
@@ -712,23 +701,24 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     const MTK_CONN_PROBE_IO ProbeIo = {&Owner->Rails, MtkConnRailsSetProbeRail};
     unsigned Adie;
     Progress(Owner, MtkConnStageAdieProbe);
+    // Stock probe (mtk_wcn_consys_hw.c:446), before CONN first gets power.
+    if (!Owner->EmiCleared) {
+        ClearEmi(Owner, 0, MTK_CONN_EMI_SIZE);
+        Owner->EmiCleared = TRUE;
+    }
     MTK_CONN_POWER_STATUS Result = MtkConnRailsInit(&Owner->Rails, &RailsIo);
     if (Result == MtkConnPowerOk) {
         Result = MtkConnBootInit(&Owner->Boot, &PowerIo, &BootIo);
     }
     if (Result == MtkConnPowerOk) {
-        ULONGLONG Counter;
-        Owner->WaitDeadline = KeQueryInterruptTimePrecise(&Counter) + CONN_ADIE_PROBE_BUDGET_100NS;
         Result = MtkConnBootProbeAdie(&Owner->Boot, Owner->EmiBase, MTK_CONN_EMI_SIZE, &ProbeIo, &Adie);
-        Owner->WaitDeadline = 0;
     }
     if (Result == MtkConnPowerOk) {
         Owner->StartAdie = Adie;
         Owner->ProgressSet = &Images[Adie == 0x6635U];
         Progress(Owner, MtkConnStagePowerOn);
-        // A successful probe returned with CONN off. Reset stock scratch
-        // before runtime power-up, with all leases still held.
-        ResetCoredumpEmi(Owner);
+        // Each stock power-on clears the coredump range (mtk_wcn_consys_hw.c:719).
+        ClearEmi(Owner, CONN_COREDUMP_OFFSET, CONN_COREDUMP_BYTES);
         Result = MtkConnBootStartPowered(&Owner->Boot, Owner->EmiBase, MTK_CONN_EMI_SIZE, Adie,
                                         &Images[Adie == 0x6635U], &Owner->Rails);
         Owner->ProgressSet = NULL;
@@ -750,9 +740,9 @@ Fail:
     // The unwind polls the same acknowledgements as power-on and can hang
     // the same way; report it apart from the stage that failed.
     Progress(Owner, MtkConnStageStop);
-    NTSTATUS Cleanup = MtkConnStop(Owner);
-    Owner->StartPmicUnwound = Owner->StartPmicFailed && Cleanup == STATUS_SUCCESS;
-    return (NTSTATUS)T70_TRACE_RESULT(Cleanup == STATUS_SUCCESS ? Status : Cleanup);
+    Owner->StartStopStatus = MtkConnStop(Owner);
+    Owner->StartPmicUnwound = Owner->StartPmicFailed && Owner->StartStopStatus == STATUS_SUCCESS;
+    return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
 NTSTATUS MtkConnCheck(const MTK_CONN_BOOTSTRAP *Owner)
@@ -761,6 +751,16 @@ NTSTATUS MtkConnCheck(const MTK_CONN_BOOTSTRAP *Owner)
         return STATUS_INVALID_PARAMETER;
     }
     return Owner->Adie ? ConnStatus(MtkConnBootCheck(&Owner->Boot)) : STATUS_DEVICE_NOT_READY;
+}
+
+VOID MtkConnForcePdmaReady(MTK_CONN_BOOTSTRAP *Owner, BOOLEAN On)
+{
+    if (!Owner->Adie || !Owner->Window) return;
+    PULONG Register = (PULONG)(Owner->Window + CONN_PDMA_AXI_RREADY_OFFSET);
+    ULONG Value = READ_REGISTER_ULONG(Register);
+    if (!(Value & CONN_PDMA_AXI_RREADY_FORCE_HIGH) == !On) return;
+    WRITE_REGISTER_ULONG(Register, Value ^ CONN_PDMA_AXI_RREADY_FORCE_HIGH);
+    KeMemoryBarrier();
 }
 
 NTSTATUS MtkConnRestoreBtifClock(MTK_CONN_BOOTSTRAP *Owner)

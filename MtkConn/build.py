@@ -28,7 +28,6 @@ DRIVER = PORT / "Driver.c"
 INF = PORT / "MtkConn.inf"
 BOOTSTRAP = PORT / "Bootstrap.c"
 FIRMWARE = PORT / "Firmware.c"
-WLAN_COMMAND = PORT / "WlanCommand.c"
 WLAN_FIRMWARE = PORT / "WlanFirmware.c"
 RADIO_CHANNELS = PORT / "RadioChannels.c"
 RADIO_PDO = PORT / "RadioPdo.c"
@@ -61,21 +60,11 @@ def firmware_names():
     return sorted(names)
 
 
-def attempt_version():
-    match = re.search(r"(?m)^DriverVer=[^,]+,([0-9]+(?:\.[0-9]+){3})\s*$", INF.read_text())
-    if not match:
-        raise ValueError("CONN INF DriverVer is not a four-component version")
-    components = [int(part) for part in match.group(1).split(".")]
-    if any(part > 255 for part in components):
-        raise ValueError("CONN INF DriverVer cannot fit the start-attempt cookie")
-    return "0x" + "".join(f"{part:02x}" for part in components) + "U"
-
-
 def verify_driver(image, link_map):
     info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", image], text=True)
     required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE", "IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER",
                 "WdfVersionBind", "BCryptHash", "IoGetDeviceObjectPointer", "IoGetDriverDirectory", "ZwReadFile",
-                "IoOpenDeviceRegistryKey", "ZwFlushKey", "ZwDeleteValueKey")
+                "IoOpenDeviceRegistryKey", "IoCreateSystemThread", "ZwFlushKey")
     if not all(field in info for field in required):
         raise ValueError("Unexpected ARM64 KMDF driver imports or PE flags")
     if "TERMINAL_SERVER_AWARE" in info:
@@ -108,7 +97,6 @@ def main():
     parser.add_argument("--output-dir", type=Path, help="new directory for the unsigned driver and stock ROM files")
     parser.add_argument("--link-map", type=Path, help="save the production linker map for machine-code tests")
     args = parser.parse_args()
-    version_flag = "MTK_CONN_ATTEMPT_VERSION=" + attempt_version()
     if args.output_dir and args.output_dir.exists():
         parser.error("output directory must not exist")
     includes = [WDK / f"Include/{VERSION}/km", WDK / f"Include/{VERSION}/shared",
@@ -125,7 +113,6 @@ def main():
         shutil.copyfile(INF, package / INF.name)
         test_flags = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
                       "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wno-multichar",
-                      "-D" + version_flag,
                       "-I", PORT / "Tests/include", "-I", WINDOWS / "MtkBtif/Tests/include",
                       "-I", SILICON / "Include"]
         bootstrap_test = work / "bootstrap-test"
@@ -153,10 +140,6 @@ def main():
         run(*test_flags, "-ffunction-sections", "-Wl,--gc-sections",
             RADIO_CHANNELS, PORT / "Tests/RadioPdoTest.c", "-o", radio_pdo_test)
         run(radio_pdo_test)
-        wlan_command_test = work / "wlan-command-test"
-        run(*test_flags, WLAN_COMMAND, PORT / "Tests/WlanCommandTest.c",
-            "-o", wlan_command_test)
-        run(wlan_command_test)
         wlan_firmware_test = work / "wlan-firmware-test"
         run(*test_flags, WLAN_FIRMWARE, PORT / "Tests/WlanFirmwareTest.c",
             "-o", wlan_firmware_test)
@@ -174,7 +157,7 @@ def main():
                 for path in folder.rglob("*") if path.is_file()]} for folder in includes]}))
         flags = ["clang", "--driver-mode=cl", "--target=arm64-pc-windows-msvc",
                  "/nologo", "/c", "/kernel", "/O2", "/GS", "/Zl", "/W4", "/WX", "/Gy",
-                 "/D_ARM64_", "/DWIN64", "/D" + version_flag,
+                 "/D_ARM64_", "/DWIN64",
                  "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00",
                  "/DNTDDI_VERSION=0x0A000010",
                  # wdffuncenum.h sets WdfMinimumVersionRequired from KMDF_VERSION_MINOR;
@@ -183,7 +166,6 @@ def main():
                  "/clang:-Wno-nonportable-include-path", "/clang:-Wno-ignored-attributes",
                  "/clang:-ivfsoverlay", "/clang:" + str(overlay), "/I" + str(SILICON / "Include"),
                  *["/imsvc" + str(folder) for folder in includes]]
-        run(*flags, "/Tc" + str(WLAN_COMMAND), "/Fo" + str(work / "WlanCommand.obj"))
         sources = (DRIVER, PORT / "ConnAcpiReady.c", BOOTSTRAP, FIRMWARE, WLAN_FIRMWARE, RADIO_CHANNELS,
                    RADIO_PDO, SCO_PACKET, SCO_STREAM, SCO_CVSD, *PMIC, *CONN_CORE)
         objects = []
@@ -249,7 +231,7 @@ def main():
                     "reported_inactive_while_wlan_off": True,
                     "stock_ack": "WPDMA_INT_STA write-1-to-clear, only while a WLAN function holds driver own",
                     "wlan_function_on_linked": False,
-                    "runtime_emi_staging": "A-die selected SHA-256 verified stock image; two EMI regions copied and read back",
+                    "runtime_emi_staging": "A-die selected SHA-256 verified stock image; two EMI regions copied",
                 },
                 "kmdf_bind": bind,
                 "imports": imports,

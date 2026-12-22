@@ -62,7 +62,11 @@ typedef struct {
  * Revoke gates new WLAN work and stops DMA before returning. Release exchanges
  * the same guarantee on an orderly stop. Report failure if DMA could still
  * be live and keep the client buffers pinned in that case. A failed
- * firmware start requests a CONN reset before the next WLAN lease.
+ * firmware start or an unquiesced release resets CONN and revokes the lease.
+ *
+ * Every radio needs the WMT software init that the BTIF client runs. Acquire
+ * waits for it, at most the stock MAX_FUNC_ON_TIME of 18.5 s, then returns
+ * STATUS_DEVICE_NOT_READY.
  */
 typedef struct {
     INTERFACE Header;

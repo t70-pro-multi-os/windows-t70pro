@@ -4,13 +4,23 @@ Use the existing T70 WoA full diagnostic collector to retrieve the device
 registry entries. No new driver, install step, or registry configuration
 is required by the collector.
 
-- `MtkConnStage`, `MtkConnStatus`, and `MtkConnDetail` describe the last
-  recorded start outcome. `MtkConnAttempt` is the restart guard and not
-  proof that a reset occurred.
-- `MtkConnStartOriginalStatus` and `MtkConnStartCleanupStatus` split the
-  hardware start result from the subsequent stop result. These are a
-  snapshot of the last hardware-start path that reached this logging point;
-  an earlier resource or provider failure can leave the previous values.
+- `MtkConnStage`, `MtkConnStatus` and `MtkConnDetail` (from 0.1.16.28)
+  hold the start stage (`MTK_CONN_STAGE` in `Bootstrap.h`) that runs or
+  that ended the last start. A stage is written before it runs, with Status
+  0x103 (STATUS_PENDING). Stage 0, Status 0 is a completed start and Detail
+  is the A-die. At Stage 19 (Stop) Detail is the stage that is unwound.
+  Stages 20 to 22 are no longer used.
+- `MtkConnInterrupted` (from 0.1.16.28) is the last stage on disk of a
+  previous start that hung or bugchecked, 0 if it returned. For Stage 19 the
+  unwound stage is in the high 16 bits. It is a record only: CONN starts
+  again in any case. The driver flushes the record once, at Stage 8 before
+  CONN gets power, and does not wait for it; Windows writes the later stages
+  within a few seconds. After a hang the real stage can thus be later than
+  this value, which is 0 if not even the flush ended. A power loss right
+  after a completed start also leaves one here.
+- `MtkConnStartOriginalStatus` and `MtkConnStartCleanupStatus` are why the
+  last hardware start failed and the result of the stop that unwound it.
+  An earlier resource or provider failure can leave the previous values.
 - `MtkConnPmicStage`, `MtkConnPmicStatus`, `MtkConnPmicLockRawStatus`,
   and `MtkConnPmicUnlockStatus` capture the latest PMIC failure. A Windows
   PRM lock conflict does not identify the holder.
@@ -18,51 +28,24 @@ is required by the collector.
   `...LeaseStatus` and `...LeaseUptimeDetail`, uptime in ms) keep the last
   refused BT or WLAN lease: 1 removed, 2 another owner, 3 not ready,
   4 already held, 5 tokens exhausted, 6 BTIF clock, 7 WLAN DMA unsafe,
-  8 no CONN window, 9 no EMI, 10 unknown A-die, 11 no WLAN interrupt.
-- `MtkConnResetStatus` and `MtkConnResets` (from 0.1.16.25): a BT or WLAN
-  lease that ended without its engine stopped (a BT link stopped
-  mid-frame, a WFDMA that did not drain) needs CONN to stop. With no
-  lease left, the next Acquire stops CONN and starts it again in place;
-  these are its last status and count. Before 0.1.16.25 only a WCN0 D0Exit
-  did, so after a driver update or a failed client start, BT (reason 3)
-  and WLAN (reason 7) stayed refused until the next boot.
-- `MtkConnGuardDeleteStatus` and `MtkConnGuardFlushStatus` report the
-  attempt-marker cleanup. Flush status 0x103 means not attempted or not
-  yet saved. Registry writes and flushes are best effort; missing fields
-  or an old marker are not evidence of a specific reset or owner.
+  8 no CONN window, 9 no EMI, 10 unknown A-die, 11 no WLAN interrupt,
+  12 WLAN firmware reset still due, 13 WMT software init not done within
+  18.5 s (see `MtkBtifStage` of BTI0, which runs it).
+- `MtkConnAcpiReadyStatus` is the result of the `WCN0.WLRD` call that
+  makes ACPI report WLN0 and BTI0. `MtkConnWlanEmiStatus` is the result
+  of copying the Wi-Fi firmware sections into the CONN firmware memory.
+- `MtkConnResetStatus` and `MtkConnResets` (from 0.1.16.25) are the last
+  status and the count of the whole-chip resets, the CONN power cycle of
+  stock `mtk_wcn_consys_hw_rst`. A BT or WLAN lease that ends without
+  its engine stopped, or a failed WLAN firmware start, needs one. From
+  0.1.16.28 it runs in the next Acquire of the BTIF client, after the
+  WLAN client was revoked, and WCN0 asks the BTIF client for it at once.
 
-A start record of Stage 2 (Resources), Detail 0x10004 (GuardFlush),
-Status 0xC000014D (STATUS_REGISTRY_IO_FAILED) means the new attempt
-marker could not be made durable. This is an intentional crash-loop
-guard, not optional telemetry: CONN stops before mapping registers or
-acquiring PMIC resources. A successful marker cleanup permits a later
-start once registry persistence works; it does not turn this attempt
-into a success. An older PMIC status in the same record does not explain
-this attempt, and the flush failure alone does not identify the failing
-storage component. Do not bypass the guard or clear a marker from an
-interrupted start based on this code alone.
-
-Up to 0.1.16.20 every boot recorded exactly this: the PnP start of CONN
-runs before the configuration manager attaches the SYSTEM hive to its
-file (it is not yet listed under `HKLM\SYSTEM\CurrentControlSet\Control\hivelist`),
-and any flush then fails with 0xC000014D. A start after boot, such as
-the one at driver installation, succeeded. From 0.1.16.21 CONN checks
-the hive first (`Windows/Tools/T70SystemHive.h`, shared with MtkCpu).
-While it is not on disk, PrepareHardware runs without a marker (it
-touches no CONN register), D0 leaves CONN untouched, and the start
-waits in the start timer:
-
-- Stage 25 (HiveWait), Status 0x103: waiting for the hive. A later
-  successful start replaces this record with Stage 0.
-- Stage 25, Status 0xC00000B5 (STATUS_IO_TIMEOUT), Detail = polls: the
-  hive was not on disk within three minutes and this start was given up
-  without touching CONN.
-
-Once the hive is on disk the marker check is repeated (an older-version
-marker gets its one rearmed retry here), then the Entry stop and the
-start run under durable markers as in any other start. A record of
-Stage 2 / 0x10004 from 0.1.16.21 therefore means a real flush failure
-with the hive already on disk.
+`MtkConnAttempt*` and `MtkConnGuard*` are left over from versions before
+0.1.16.28 and no longer read or written. In those versions a start that did
+not return left an attempt marker which refused every later start (Status
+0xC00000A3). Stage 2 with Detail 0x10004 and Stage 25 were also part of that
+marker.
 
 Verbose debugger output under IHVDRIVER records stage transitions, retry
 number/backoff/exhaustion, PMIC failure substep and raw status, and

@@ -51,6 +51,15 @@ typedef struct {
 
 #define CONNECT_FULLY_SPECIFIED 1U
 #define DISPATCH_LEVEL 2U
+typedef struct { LONG Signaled; } KEVENT;
+#define NotificationEvent 0
+#define SynchronizationEvent 1
+#define Executive 0
+VOID KeInitializeEvent(KEVENT *, int, BOOLEAN);
+LONG KeSetEvent(KEVENT *, LONG, BOOLEAN);
+VOID KeClearEvent(KEVENT *);
+LONG KeReadStateEvent(KEVENT *);
+NTSTATUS KeWaitForSingleObject(PVOID, int, int, BOOLEAN, LARGE_INTEGER *);
 VOID KeInitializeDpc(PKDPC, KDEFERRED_ROUTINE *, PVOID);
 BOOLEAN KeInsertQueueDpc(PKDPC, PVOID, PVOID);
 VOID KeFlushQueuedDpcs(VOID);
@@ -104,7 +113,6 @@ USHORT READ_REGISTER_USHORT(volatile USHORT *);
 VOID WRITE_REGISTER_USHORT(volatile USHORT *, USHORT);
 VOID WRITE_REGISTER_ULONG(volatile ULONG *, ULONG);
 VOID WRITE_REGISTER_BUFFER_ULONG(volatile ULONG *, PULONG, ULONG);
-VOID READ_REGISTER_BUFFER_ULONG(volatile ULONG *, PULONG, ULONG);
 VOID RtlCopyMemory(PVOID, const void *, SIZE_T);
 PVOID RtlSecureZeroMemory(PVOID, SIZE_T);
 
