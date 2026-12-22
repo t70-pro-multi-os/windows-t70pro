@@ -4,7 +4,7 @@
 #include <portcls.h>
 #include "HfpAudio.h"
 #include "HfpPeer.h"
-#include "../MtkConn/ScoInterface.h"
+#include "HfpWcn.h"
 
 constexpr ULONG MTK_HFP_TAG = 'pfhT';
 constexpr ULONG MTK_HFP_RENDER = 0;
@@ -41,7 +41,7 @@ struct MTK_HFP_ADAPTER {
     LIST_ENTRY Peers;
     LIST_ENTRY Names;
     MTK_HFP_HEADSET *Owner;
-    MTK_CONN_SCO_PCM_INTERFACE_V2 Pcm;
+    MTK_HFP_PCM Pcm;
     ULONGLONG Token;
     bool UsedSlots[MTK_HFP_MAX_PEERS];
 };

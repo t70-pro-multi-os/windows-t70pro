@@ -3,7 +3,6 @@
 #include <initguid.h>
 #include "HfpAudioInternal.h"
 #include "HfpTopology.h"
-#include "HfpWcn.h"
 #include <bthhfpddi.h>
 #include <devpkey.h>
 #include <ksmedia.h>
@@ -384,7 +383,7 @@ NTSTATUS AddPeer(MTK_HFP_ADAPTER *Adapter, PCUNICODE_STRING Link)
             return STATUS_DEVICE_BUSY;
     }
     // Do not publish an endpoint when the paired driver package lacks PCM V2.
-    MTK_CONN_SCO_PCM_INTERFACE_V2 Available{};
+    MTK_HFP_PCM Available{};
     auto Status = MtkHfpWcnOpen(&Available);
     if (!NT_SUCCESS(Status))
         return Status;

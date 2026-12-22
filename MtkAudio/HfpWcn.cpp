@@ -31,24 +31,23 @@ NTSTATUS QueryPcm(PDEVICE_OBJECT Device, MTK_CONN_SCO_PCM_INTERFACE_V2 *Pcm)
     KeWaitForSingleObject(&Done, Executive, KernelMode, FALSE, nullptr);
     const auto Status = Irp->IoStatus.Status;
     IoFreeIrp(Irp);
-    if (Status != STATUS_SUCCESS) {
-        *Pcm = {};
+    if (Status != STATUS_SUCCESS)
         return NT_SUCCESS(Status) ? STATUS_DEVICE_NOT_READY : Status;
-    }
 
     const auto &P = Pcm->V1;
     if (P.Header.Size < sizeof(*Pcm) || P.Header.Version != MTK_CONN_SCO_PCM_INTERFACE_VERSION_2 ||
         !P.Header.Context || !P.Header.InterfaceReference || !P.Header.InterfaceDereference ||
         !P.Acquire || !P.Release || !P.QueueTx || !P.ReadRx ||
         !Pcm->GetTxProgress || !Pcm->ResetDirections) {
-        MtkHfpWcnClose(Pcm);
+        if (P.Header.InterfaceDereference)
+            P.Header.InterfaceDereference(P.Header.Context);
         return STATUS_DEVICE_DATA_ERROR;
     }
     return STATUS_SUCCESS;
 }
 }
 
-NTSTATUS MtkHfpWcnOpen(MTK_CONN_SCO_PCM_INTERFACE_V2 *Pcm)
+NTSTATUS MtkHfpWcnOpen(MTK_HFP_PCM *Pcm)
 {
     PAGED_CODE();
     if (!Pcm)
@@ -70,19 +69,25 @@ NTSTATUS MtkHfpWcnOpen(MTK_CONN_SCO_PCM_INTERFACE_V2 *Pcm)
         if (!NT_SUCCESS(Status))
             continue;
         Status = QueryPcm(Device, Pcm);
-        ObDereferenceObject(File);
-        if (Status == STATUS_SUCCESS)
+        if (Status == STATUS_SUCCESS) {
+            Pcm->File = File;
             break;
+        }
+        *Pcm = {};
+        ObDereferenceObject(File);
     }
     ExFreePool(Interfaces);
     return Status;
 }
 
-void MtkHfpWcnClose(MTK_CONN_SCO_PCM_INTERFACE_V2 *Pcm)
+void MtkHfpWcnClose(MTK_HFP_PCM *Pcm)
 {
     PAGED_CODE();
     const auto Header = Pcm->V1.Header;
+    const auto File = Pcm->File;
     *Pcm = {};
     if (Header.InterfaceDereference)
         Header.InterfaceDereference(Header.Context);
+    if (File)
+        ObDereferenceObject(File); // Last: the dereference above is provider code.
 }
