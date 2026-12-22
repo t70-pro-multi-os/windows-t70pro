@@ -105,6 +105,7 @@ static MALI_RESULT NTAPI TestExecute(PVOID Context, MTK_PMIC_REQUEST *Request)
     case MtkPmicReadTrace:
         CHECK(Request->Data.Trace.Trace != NULL);
         Request->Data.Trace.Trace->Total = 7;
+        Request->Data.Trace.Trace->LastInvokeStatus = (uint32_t)STATUS_DEVICE_NOT_READY;
         return MaliOk;
     case MtkPmicRtcRead:
         CHECK(Request->Data.Rtc.Events != NULL);
@@ -188,14 +189,29 @@ static LONG_PTR TestDereference(PVOID Object)
     return 0;
 }
 
+/* A provider that cannot be reached: every call is offline, and the trace
+ * says how many did not get there, where the last one ended and why. */
+static VOID NotReached(ULONG Step, NTSTATUS Status)
+{
+    MTK_PMIC_BUSY_TRACE Trace;
+    ULONG Before = Calls, Lost = PmicLookup.Calls;
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline);
+    MtkSpmPmicPrmReadBusyTrace(&Trace);
+    CHECK(Calls == Before && Trace.Magic == MTK_PMIC_BUSY_TRACE_MAGIC &&
+          Trace.Version == MTK_PMIC_BUSY_TRACE_VERSION && Trace.Size == sizeof(Trace));
+    CHECK(Trace.ClientState == Step && Trace.LastInvokeStatus == (uint32_t)Status &&
+          Trace.InvokeNotRun == Lost + 2 && !Trace.Total && !Trace.BatteryCalls);
+}
+
 int TestMain(void)
 {
-    ULONG Before;
     uint16_t Raw = 0, Trim[6] = {0}, Voltage = 0;
     MTK_PMIC_BUSY_TRACE Trace;
     Provider.StackSize = 2;
 
-    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == 0);
+    NotReached(MtkPmicLookupInterface, STATUS_SUCCESS);
+    PmicLookup.Step = PmicLookup.Calls = 0;
+    PathsFreed = 0;
     Available = TRUE;
     CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOk && Calls == 1);
     CHECK(PathsFreed == 1 && FilesReleased == 1 && IrpsFreed == 1 && ReferencesReleased == 1);
@@ -203,28 +219,31 @@ int TestMain(void)
     CHECK(MtkSpmPmicPrmReadThermalSite(2, &Raw, Trim) == MaliOk && Raw == 1234 && Trim[0] == 5678);
     CHECK(MtkSpmPmicPrmReadBatteryVoltageMv(&Voltage) == MaliOk && Voltage == 3900);
     MtkSpmPmicPrmReadBusyTrace(&Trace);
-    CHECK(Trace.Total == 7);
+    CHECK(Trace.Total == 7 && !Trace.ClientState);
     Removed = TRUE;
-    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline);
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && !PmicLookup.Calls);
     Removed = FALSE;
-    Before = Calls;
-    QueryFails = TRUE;
-    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
-    QueryFails = FALSE;
-    Incomplete = TRUE;
-    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
-    Incomplete = FALSE;
-    AllocateFails = TRUE;
-    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
-    AllocateFails = FALSE;
-    OpenFails = TRUE;
-    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
-    OpenFails = FALSE;
     Multiple = TRUE;
-    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliOffline && Calls == Before);
+    NotReached(MtkPmicLookupInterface, STATUS_SUCCESS);
     Multiple = FALSE;
+    OpenFails = TRUE;
+    NotReached(MtkPmicLookupOpen, STATUS_DEVICE_NOT_READY);
+    OpenFails = FALSE;
+    AllocateFails = TRUE;
+    NotReached(MtkPmicLookupIrp, STATUS_SUCCESS);
+    AllocateFails = FALSE;
+    Incomplete = TRUE;
+    NotReached(MtkPmicLookupQuery, STATUS_SUCCESS);
+    Incomplete = FALSE;
+    QueryFails = TRUE;
+    NotReached(MtkPmicLookupQuery, STATUS_NOT_SUPPORTED);
+    QueryFails = FALSE;
+    /* Reached again: MtkSpm's trace, and where the reader was stopped last. */
+    MtkSpmPmicPrmReadBusyTrace(&Trace);
+    CHECK(Trace.Total == 7 && Trace.ClientState == MtkPmicLookupQuery && !Trace.InvokeNotRun &&
+          Trace.LastInvokeStatus == (uint32_t)STATUS_DEVICE_NOT_READY);
     CurrentIrql = DISPATCH_LEVEL;
-    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliInvalid && Calls == Before);
+    CHECK(MtkSpmPmicPrmQueryKeyIrq() == MaliInvalid);
     CurrentIrql = PASSIVE_LEVEL;
     MTK_RTC_PMIC_EVENTS Events = {0};
     uint32_t TripToken = 0;

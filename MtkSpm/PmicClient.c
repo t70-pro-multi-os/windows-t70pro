@@ -2,6 +2,13 @@
 #include "PmicInterface.h"
 #include "ConnPowerInterface.h"
 
+/* Calls that did not reach MtkSpm: to the caller they look like a closed PRM.
+ * Diagnostic only and without a lock, as the trace they are handed out with. */
+static struct {
+    ULONG Calls, Step;
+    NTSTATUS Status;
+} PmicLookup;
+
 static NTSTATUS PmicQueryComplete(PDEVICE_OBJECT Device, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(Device);
@@ -23,7 +30,7 @@ MALI_RESULT MtkPmicCall(MTK_PMIC_REQUEST *Request)
     MTK_PMIC_INTERFACE Interface = {0};
     MALI_RESULT Result = MaliOffline;
     NTSTATUS Status;
-    ULONG Length = 0;
+    ULONG Length = 0, Step = MtkPmicLookupInterface;
 
     if (!Request || KeGetCurrentIrql() != PASSIVE_LEVEL) return MaliInvalid;
     Status = IoGetDeviceInterfaces((LPGUID)&GUID_DEVINTERFACE_MTK_CONN_POWER,
@@ -35,10 +42,13 @@ MALI_RESULT MtkPmicCall(MTK_PMIC_REQUEST *Request)
     Name.Buffer = Paths;
     Name.Length = (USHORT)(Length * sizeof(WCHAR));
     Name.MaximumLength = (USHORT)(Name.Length + sizeof(WCHAR));
+    Step = MtkPmicLookupOpen;
     Status = IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &File, &Device);
     if (Status != STATUS_SUCCESS) goto Exit;
+    Step = MtkPmicLookupIrp;
     Irp = IoAllocateIrp(Device->StackSize, FALSE);
     if (!Irp) goto Exit;
+    Step = MtkPmicLookupQuery;
     KeInitializeEvent(&Event, NotificationEvent, FALSE);
     Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
     Irp->RequestorMode = KernelMode;
@@ -59,6 +69,7 @@ MALI_RESULT MtkPmicCall(MTK_PMIC_REQUEST *Request)
         if (Interface.Header.Size == sizeof(Interface) &&
             Interface.Header.Version == MTK_PMIC_INTERFACE_VERSION &&
             Interface.Header.Context && Interface.Header.InterfaceDereference && Interface.Execute) {
+            Step = MtkPmicLookupReached;
             Result = Interface.Execute(Interface.Header.Context, Request);
         }
         if (Interface.Header.Context && Interface.Header.InterfaceDereference)
@@ -66,6 +77,11 @@ MALI_RESULT MtkPmicCall(MTK_PMIC_REQUEST *Request)
     }
 
 Exit:
+    if (Step != MtkPmicLookupReached) {
+        ++PmicLookup.Calls;
+        PmicLookup.Step = Step;
+        PmicLookup.Status = Status;
+    }
     if (Irp) IoFreeIrp(Irp);
     if (File) ObDereferenceObject(File);
     if (Paths) ExFreePool(Paths);
@@ -180,9 +196,15 @@ void MtkSpmPmicPrmReadBusyTrace(MTK_PMIC_BUSY_TRACE *Trace)
     if (!Trace) return;
     RtlZeroMemory(Trace, sizeof(*Trace));
     MTK_PMIC_REQUEST Request = {.Operation = MtkPmicReadTrace, .Data.Trace = {Trace}};
-    (void)MtkPmicCall(&Request);
+    if (MtkPmicCall(&Request) != MaliOk) {
+        Trace->Magic = MTK_PMIC_BUSY_TRACE_MAGIC;
+        Trace->Version = MTK_PMIC_BUSY_TRACE_VERSION;
+        Trace->Size = sizeof(*Trace);
+        Trace->InvokeNotRun = PmicLookup.Calls;
+        Trace->LastInvokeStatus = (uint32_t)PmicLookup.Status;
+    }
+    Trace->ClientState = PmicLookup.Step;
 }
-
 
 MALI_RESULT MtkSpmRtcReadPmicEvents(MTK_RTC_PMIC_EVENTS *Events)
 {
