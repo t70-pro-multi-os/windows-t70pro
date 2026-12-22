@@ -3,7 +3,8 @@
 #include "MdPower.h"
 
 static int OpsValid(const MTK_MD_POWER_OPS *Ops) {
-  return Ops && Ops->Read32 && Ops->Write32 && Ops->Smc && Ops->DelayUs;
+  return Ops && Ops->Read32 && Ops->Write32 && Ops->Smc && Ops->DelayUs &&
+         Ops->ReadPhysical && Ops->WritePhysical;
 }
 static void Begin(MTK_MD_POWER_TRACE *Trace, MTK_MD_POWER_STEP Step) {
   Trace->Step = (uint32_t)Step;
@@ -138,13 +139,15 @@ static MTK_MD_POWER_STATUS MtcmosOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TR
 MTK_MD_POWER_STATUS MtkMdPowerOff(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace) {
   uint64_t Out[4];
   MTK_MD_POWER_STATUS Status;
+  uint32_t Failed;
   if (!OpsValid(Ops) || !Trace) return MtkMdPowerInvalid;
   Trace->FailedStep = 0;
   /* md_cd_power_off ignores the pm_runtime_put_sync result and continues. */
   Status = MtcmosOff(Ops, Trace);
+  Failed = Trace->FailedStep;
   Begin(Trace, MtkMdStepFlightModeOn);
-  if (Smc(Ops, Trace, MTK_MD_SMC_FLIGHT_MODE_SET, 1, 0, Out) != MtkMdPowerOk)
-    return MtkMdPowerIoError;
+  (void)Smc(Ops, Trace, MTK_MD_SMC_FLIGHT_MODE_SET, 1, 0, Out);
+  if (Failed) Trace->FailedStep = Failed;
   /* md_cd_topclkgen_off is bypassed: power-flow-config 0x22 has TOP_CLK_GEN_ON. */
   return Status;
 }
@@ -176,52 +179,60 @@ MTK_MD_POWER_STATUS MtkMdPowerOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE
   return MtcmosOn(Ops, Trace);
 }
 
+MTK_MD_POWER_STATUS MtkMdPowerBootStatus(const MTK_MD_POWER_OPS *Ops, uint32_t Status[2]) {
+  if (!OpsValid(Ops) || !Status) return MtkMdPowerInvalid;
+  for (uint32_t Index = 0; Index < 2U; Index++) {
+    int Failed = Ops->WritePhysical(Ops->Context, MTK_MD_BOOT_STATUS_SELECT, Index);
+    for (uint32_t Read = 0; Read < 3U; Read++) /* two dummy reads */
+      Failed |= Ops->ReadPhysical(Ops->Context, MTK_MD_BOOT_STATUS, &Status[Index]);
+    if (Failed) return MtkMdPowerIoError;
+  }
+  return MtkMdPowerOk;
+}
+
+/* 0 when every result word reads 1, else 0xFFFF; negative = not mapped. */
+static int32_t BromResult(const MTK_MD_POWER_OPS *Ops) {
+  for (uint32_t Word = 0; Word < MTK_MD_BROM_RESULT_WORDS; Word++) {
+    uint32_t Value;
+    if (Ops->ReadPhysical(Ops->Context, MTK_MD_BROM_RESULT + Word * 4U, &Value)) return -1;
+    if (Value != 1U) return 0xFFFF;
+  }
+  return 0;
+}
+
 MTK_MD_POWER_STATUS MtkMdPowerStartPlatform(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace) {
-  uint64_t Out[4];
-  uint32_t Poll;
-  MTK_MD_POWER_STATUS Status, Off;
+  int32_t Result = 0xFFFF;
   if (!OpsValid(Ops) || !Trace) return MtkMdPowerInvalid;
   Trace->FailedStep = 0;
   Trace->BromPolls = 0;
   Begin(Trace, MtkMdStepBromCheckDone);
-  Out[0] = 1;
-  for (Poll = 0; Poll < MTK_MD_BROM_POLLS; Poll++) {
-    Status = Smc(Ops, Trace, MTK_MD_SMC_POWER_CONFIG, MTK_MD_CHECK_DONE, 0, Out);
-    if (Status != MtkMdPowerOk) return Status;
+  while (Trace->BromPolls < MTK_MD_BROM_POLLS) {
     Trace->BromPolls++;
-    Trace->BromResult = Out[0];
-    if (!Out[0]) break;
+    Result = BromResult(Ops);
+    if (Result <= 0) break;
     Ops->DelayUs(Ops->Context, MTK_MD_BROM_POLL_US);
   }
-  Begin(Trace, MtkMdStepBromCheckFlag);
-  Status = Smc(Ops, Trace, MTK_MD_SMC_POWER_CONFIG, MTK_MD_CHECK_FLAG, 0, Out);
-  if (Status != MtkMdPowerOk) return Status;
-  Trace->CheckFlag[0] = Out[0]; Trace->CheckFlag[1] = Out[1];
-  Trace->CheckFlag[2] = Out[2]; Trace->CheckFlag[3] = Out[3];
+  if (Result < 0) return Fail(Trace, MtkMdPowerIoError);
+  Trace->BromResult = (uint32_t)Result;
   Begin(Trace, MtkMdStepBootStatus);
-  Status = Smc(Ops, Trace, MTK_MD_SMC_POWER_CONFIG, MTK_MD_BOOT_STATUS, 0, Out);
-  if (Status != MtkMdPowerOk) return Status;
-  Trace->BootReturn = Out[0];
-  Trace->BootStatus0 = (uint32_t)Out[1];
-  Trace->BootStatus1 = (uint32_t)Out[2];
-  Off = MtkMdPowerOff(Ops, Trace);
-  if (Trace->BromResult) {
-    Trace->FailedStep = MtkMdStepBromCheckDone;
-    return MtkMdPowerBromFailed;
-  }
-  return Off;
+  if (MtkMdPowerBootStatus(Ops, Trace->ColdStatus) != MtkMdPowerOk) return Fail(Trace, MtkMdPowerIoError);
+  /* md_start_platform ignores the md_cd_power_off result. */
+  (void)MtkMdPowerOff(Ops, Trace);
+  Trace->ColdOffStep = Trace->FailedStep;
+  Trace->FailedStep = 0;
+  if (!Trace->BromResult) return MtkMdPowerOk;
+  Trace->FailedStep = MtkMdStepBromCheckDone;
+  return MtkMdPowerBromFailed;
 }
 
 MTK_MD_POWER_STATUS MtkMdPowerLetGo(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace) {
-  uint64_t Out[4];
-  MTK_MD_POWER_STATUS Status;
   if (!OpsValid(Ops) || !Trace) return MtkMdPowerInvalid;
   Trace->FailedStep = 0;
   Begin(Trace, MtkMdStepLetGo);
-  Status = Smc(Ops, Trace, MTK_MD_SMC_POWER_CONFIG, MTK_MD_KERNEL_BOOT_UP, 0, Out);
-  if (Status != MtkMdPowerOk) return Status;
-  Trace->LetGo[0] = Out[0]; Trace->LetGo[1] = Out[1];
-  Trace->LetGo[2] = Out[2]; Trace->LetGo[3] = Out[3];
+  if (Ops->WritePhysical(Ops->Context, MTK_MD_BOOT_SLAVE_ENABLE, 1) ||
+      Ops->ReadPhysical(Ops->Context, MTK_MD_BOOT_SLAVE_ENABLE, &Trace->SlaveEnable) ||
+      MtkMdPowerBootStatus(Ops, Trace->ReleaseStatus) != MtkMdPowerOk)
+    return Fail(Trace, MtkMdPowerIoError);
   return MtkMdPowerOk;
 }
 
@@ -234,22 +245,43 @@ static MTK_MD_POWER_STATUS Ungate(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRAC
   return (Value & Bit) ? Fail(Trace, MtkMdPowerClockNotReady) : MtkMdPowerOk;
 }
 
+/* ccif_clk_table in DT order. */
+static const struct { uint32_t Set, Clear, Status, Bit; uint64_t MdAck; } CcifGates[] = {
+  {MTK_MD_INFRA_CG1_SET, MTK_MD_INFRA_CG1_CLR, MTK_MD_INFRA_CG1_STA, MTK_MD_CG1_CCIF_AP, 0},
+  {MTK_MD_INFRA_CG1_SET, MTK_MD_INFRA_CG1_CLR, MTK_MD_INFRA_CG1_STA, MTK_MD_CG1_CCIF_MD, 0},
+  {MTK_MD_INFRA_CG1_SET, MTK_MD_INFRA_CG1_CLR, MTK_MD_INFRA_CG1_STA, MTK_MD_CG1_CCIF1_AP, 0},
+  {MTK_MD_INFRA_CG1_SET, MTK_MD_INFRA_CG1_CLR, MTK_MD_INFRA_CG1_STA, MTK_MD_CG1_CCIF1_MD, 0},
+  {MTK_MD_INFRA_CG3_SET, MTK_MD_INFRA_CG3_CLR, MTK_MD_INFRA_CG3_STA, MTK_MD_CG3_CCIF4_MD, MTK_MD_CCIF4_MD_ACK},
+  {MTK_MD_INFRA_CG3_SET, MTK_MD_INFRA_CG3_CLR, MTK_MD_INFRA_CG3_STA, MTK_MD_CG3_CCIF5_MD, MTK_MD_CCIF5_MD_ACK},
+};
+#define CCIF_GATES (sizeof(CcifGates) / sizeof(CcifGates[0]))
+
 MTK_MD_POWER_STATUS MtkMdPowerCcifClocksOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace) {
-  static const struct { uint32_t Clear, Status, Bit; } Gates[] = {
-    {MTK_MD_INFRA_CG1_CLR, MTK_MD_INFRA_CG1_STA, MTK_MD_CG1_CCIF_AP},
-    {MTK_MD_INFRA_CG1_CLR, MTK_MD_INFRA_CG1_STA, MTK_MD_CG1_CCIF_MD},
-    {MTK_MD_INFRA_CG1_CLR, MTK_MD_INFRA_CG1_STA, MTK_MD_CG1_CCIF1_AP},
-    {MTK_MD_INFRA_CG1_CLR, MTK_MD_INFRA_CG1_STA, MTK_MD_CG1_CCIF1_MD},
-    {MTK_MD_INFRA_CG3_CLR, MTK_MD_INFRA_CG3_STA, MTK_MD_CG3_CCIF4_MD},
-    {MTK_MD_INFRA_CG3_CLR, MTK_MD_INFRA_CG3_STA, MTK_MD_CG3_CCIF5_MD},
-  };
   size_t Index;
   if (!OpsValid(Ops) || !Trace) return MtkMdPowerInvalid;
   Trace->FailedStep = 0;
   Begin(Trace, MtkMdStepCcifClocks);
-  for (Index = 0; Index < sizeof(Gates) / sizeof(Gates[0]); Index++) {
-    MTK_MD_POWER_STATUS Status = Ungate(Ops, Trace, Gates[Index].Clear, Gates[Index].Status,
-                                        Gates[Index].Bit);
+  for (Index = 0; Index < CCIF_GATES; Index++) {
+    MTK_MD_POWER_STATUS Status = Ungate(Ops, Trace, CcifGates[Index].Clear, CcifGates[Index].Status,
+                                        CcifGates[Index].Bit);
+    if (Status != MtkMdPowerOk) return Status;
+  }
+  return MtkMdPowerOk;
+}
+
+MTK_MD_POWER_STATUS MtkMdPowerCcifClocksOff(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace) {
+  size_t Index;
+  if (!OpsValid(Ops) || !Trace) return MtkMdPowerInvalid;
+  Trace->FailedStep = 0;
+  Begin(Trace, MtkMdStepCcifClocksOff);
+  for (Index = 0; Index < CCIF_GATES; Index++) {
+    MTK_MD_POWER_STATUS Status;
+    if (CcifGates[Index].MdAck) {
+      if (Ops->WritePhysical(Ops->Context, MTK_MD_INFRA_CCIF45, 0)) return Fail(Trace, MtkMdPowerIoError);
+      Ops->DelayUs(Ops->Context, 1000);
+      if (Ops->WritePhysical(Ops->Context, CcifGates[Index].MdAck, 0xFF)) return Fail(Trace, MtkMdPowerIoError);
+    }
+    Status = Write(Ops, Trace, MTK_MD_REGION_INFRA, CcifGates[Index].Set, CcifGates[Index].Bit);
     if (Status != MtkMdPowerOk) return Status;
   }
   return MtkMdPowerOk;
@@ -272,16 +304,24 @@ MTK_MD_POWER_STATUS MtkMdPowerDpmaifClocksOn(const MTK_MD_POWER_OPS *Ops, MTK_MD
   Trace->FailedStep = 0;
   Begin(Trace, MtkMdStepDpmaifClocks);
   /* clk_prepare_enable(ifrao_dpmaif_main) enables its parent mux first:
-   * mtk_clk_mux_enable_setclr writes the pdn clear, then the update bit. */
+   * mtk_clk_mux_enable_setclr only clears the pdn bit. */
   Status = Write(Ops, Trace, MTK_MD_REGION_TOPCKGEN, MTK_MD_TOP_CLK_CFG_13_CLR, MTK_MD_TOP_DPMAIF_PDN);
-  if (Status == MtkMdPowerOk)
-    Status = Write(Ops, Trace, MTK_MD_REGION_TOPCKGEN, MTK_MD_TOP_CLK_CFG_UPDATE1,
-                   MTK_MD_TOP_DPMAIF_UPDATE);
   if (Status == MtkMdPowerOk)
     Status = Read(Ops, Trace, MTK_MD_REGION_TOPCKGEN, MTK_MD_TOP_CLK_CFG_13, &Value);
   if (Status != MtkMdPowerOk) return Status;
   if (Value & MTK_MD_TOP_DPMAIF_PDN) return Fail(Trace, MtkMdPowerClockNotReady);
   return Ungate(Ops, Trace, MTK_MD_INFRA_CG3_CLR, MTK_MD_INFRA_CG3_STA, MTK_MD_CG3_DPMAIF);
+}
+
+/* clk_disable_unprepare: the gate, then its parent mux. */
+MTK_MD_POWER_STATUS MtkMdPowerDpmaifClocksOff(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace) {
+  MTK_MD_POWER_STATUS Status;
+  if (!OpsValid(Ops) || !Trace) return MtkMdPowerInvalid;
+  Trace->FailedStep = 0;
+  Begin(Trace, MtkMdStepDpmaifClocksOff);
+  Status = Write(Ops, Trace, MTK_MD_REGION_INFRA, MTK_MD_INFRA_CG3_SET, MTK_MD_CG3_DPMAIF);
+  if (Status != MtkMdPowerOk) return Status;
+  return Write(Ops, Trace, MTK_MD_REGION_TOPCKGEN, MTK_MD_TOP_CLK_CFG_13_SET, MTK_MD_TOP_DPMAIF_PDN);
 }
 
 MTK_MD_POWER_STATUS MtkMdPowerDpmaifReset(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace) {
@@ -326,24 +366,4 @@ MTK_MD_POWER_STATUS MtkMdPowerDpmaifWakeup(const MTK_MD_POWER_OPS *Ops, MTK_MD_P
   /* reg |= DPMAIF_IP_BUSY_MASK; reg &= ~(1 << 13). */
   return Update(Ops, Trace, MTK_MD_REGION_INFRA, MTK_MD_INFRA_DPMAIF_CTRL, MTK_MD_DPMAIF_IP_BUSY,
                 MTK_MD_DPMAIF_WAKEUP_STOCK);
-}
-
-MTK_MD_POWER_STATUS MtkMdPowerLockClockSource(const MTK_MD_POWER_OPS *Ops, int Locked,
-                                              MTK_MD_POWER_TRACE *Trace) {
-  uint64_t Out[4];
-  uint32_t Settle;
-  MTK_MD_POWER_STATUS Status;
-  if (!OpsValid(Ops) || !Trace) return MtkMdPowerInvalid;
-  Trace->FailedStep = 0;
-  Begin(Trace, MtkMdStepClockSource);
-  Status = Smc(Ops, Trace, MTK_MD_SMC_CLOCK_REQUEST, MTK_MD_CLOCK_SRC_REQ, Locked ? 1 : 0, Out);
-  if (Status != MtkMdPowerOk || !Locked) return Status;
-  Status = Smc(Ops, Trace, MTK_MD_SMC_CLOCK_REQUEST, MTK_MD_CLOCK_SRC_SETTLE, 0, Out);
-  if (Status != MtkMdPowerOk) return Status;
-  if (Out[1] == 0 && Out[0] > 0 && Out[0] < 10) Settle = (uint32_t)Out[0];
-  else if (Out[0] == 0 && Out[1] > 0 && Out[1] < 10) Settle = (uint32_t)Out[1];
-  else Settle = 3;
-  Trace->SettleMs = Settle;
-  Ops->DelayUs(Ops->Context, Settle * 1000U);
-  return Smc(Ops, Trace, MTK_MD_SMC_CLOCK_REQUEST, MTK_MD_CLOCK_SRC_ACK, 0, Out);
 }

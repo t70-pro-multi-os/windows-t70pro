@@ -11,10 +11,12 @@
  * md-generation 0x1897.
  *
  * Register access goes through the SoC power owner's MD1 lease (region and
- * offset numbering of MdPowerInterface.h). The secure monitor calls are the
- * stock MTK_SIP_KERNEL_CCCI_CONTROL requests. Everything runs at PASSIVE
- * level in the caller's thread; nothing here allocates or sleeps except via
- * the supplied delay. */
+ * offset numbering of MdPowerInterface.h). The boot-ROM result, the boot
+ * status and the boot slave enable are plain registers for this generation;
+ * stock 6.12 uses secure monitor calls for them only above gen 6295, and for
+ * the flight mode on every one. Everything runs at PASSIVE level in the
+ * caller's thread; nothing here allocates or sleeps except via the supplied
+ * delay. */
 #ifndef MTK_MD_POWER_H
 #define MTK_MD_POWER_H
 #include <stddef.h>
@@ -22,17 +24,20 @@
 
 #define MTK_MD_SIP_CCCI_CONTROL 0xC2000505ULL
 /* enum CCCI_SECURE_REQ_ID (modem_secure_base.h). */
-#define MTK_MD_SMC_CLOCK_REQUEST 5U
-#define MTK_MD_SMC_POWER_CONFIG 6U
 #define MTK_MD_SMC_FLIGHT_MODE_SET 7U
-/* MD_CLOCK_REG_ID and MD_POWER_CONFIG_ID. */
-#define MTK_MD_CLOCK_SRC_REQ 0U
-#define MTK_MD_CLOCK_SRC_ACK 1U
-#define MTK_MD_CLOCK_SRC_SETTLE 2U
-#define MTK_MD_KERNEL_BOOT_UP 0U
-#define MTK_MD_CHECK_FLAG 2U
-#define MTK_MD_CHECK_DONE 3U
-#define MTK_MD_BOOT_STATUS 4U
+/* md_start_platform: security_ao words that all read 1 after a good boot-ROM
+ * check. md_sys1_platform.c:138: md_boot_status0 and md_boot_status1, which
+ * selects the status word on gen 6295. md_cd_let_md_go: boot slave enable. */
+#define MTK_MD_BROM_RESULT 0x1001A824ULL
+#define MTK_MD_BROM_RESULT_WORDS 4U
+#define MTK_MD_BOOT_STATUS 0x1020E300ULL
+#define MTK_MD_BOOT_STATUS_SELECT 0x1020E700ULL
+#define MTK_MD_BOOT_SLAVE_ENABLE 0x20000024ULL
+/* ccif_set_clk_off for gen 6295: infra_ao + 0xC10, which the lease leaves out,
+ * and the acknowledge registers of md_ccif4@1024d000 and md_ccif5@1025d000. */
+#define MTK_MD_INFRA_CCIF45 0x10001C10ULL
+#define MTK_MD_CCIF4_MD_ACK 0x1024D014ULL
+#define MTK_MD_CCIF5_MD_ACK 0x1025D014ULL
 /* get_expected_boot_status_val(): gen 6295 with a sub-version. */
 #define MTK_MD_EXPECTED_BOOT_STATUS 0x5443000CU
 
@@ -65,8 +70,10 @@
 /* INFRACFG_AO clock gates (set = gated), stock DT clock order:
  * ccifdriver infra-ccif-ap, -md, ccif1-ap, ccif1-md, ccif4-md, ccif5-md;
  * dpmaif infra-dpmaif-clk. */
+#define MTK_MD_INFRA_CG1_SET 0x088U
 #define MTK_MD_INFRA_CG1_CLR 0x08CU
 #define MTK_MD_INFRA_CG1_STA 0x094U
+#define MTK_MD_INFRA_CG3_SET 0x0C0U
 #define MTK_MD_INFRA_CG3_CLR 0x0C4U
 #define MTK_MD_INFRA_CG3_STA 0x0C8U
 #define MTK_MD_CG1_CCIF_AP (1U << 23)
@@ -88,9 +95,8 @@
 #define MTK_MD_DPMAIF_IP_BUSY 0x3000U
 #define MTK_MD_DPMAIF_WAKEUP_STOCK 0x1000U
 /* TOPCKGEN (0x10000000). */
-#define MTK_MD_TOP_CLK_CFG_UPDATE1 0x008U
-#define MTK_MD_TOP_DPMAIF_UPDATE (1U << 24)
 #define MTK_MD_TOP_CLK_CFG_13 0x0E0U
+#define MTK_MD_TOP_CLK_CFG_13_SET 0x0E4U
 #define MTK_MD_TOP_CLK_CFG_13_CLR 0x0E8U
 #define MTK_MD_TOP_DPMAIF_PDN (1U << 31)
 
@@ -106,7 +112,7 @@ typedef enum {
   MtkMdPowerInvalid,
   MtkMdPowerIoError,      /* lease access refused or bus error */
   MtkMdPowerTimeout,      /* a status poll did not settle */
-  MtkMdPowerBromFailed,   /* MD_CHECK_DONE never returned 0 */
+  MtkMdPowerBromFailed,   /* the boot-ROM result words never all read 1 */
   MtkMdPowerClockNotReady /* a gate stayed closed after its clear write */
 } MTK_MD_POWER_STATUS;
 
@@ -114,7 +120,7 @@ typedef enum {
 typedef enum {
   MtkMdStepNone = 0,
   MtkMdStepBromCheckDone = 1,
-  MtkMdStepBromCheckFlag = 2,
+  MtkMdStepBromCheckFlag = 2, /* MtkMdm <= 0.1.5.24 only: a gen > 6295 call */
   MtkMdStepBootStatus = 3,
   MtkMdStepProtectSet0 = 4,
   MtkMdStepProtectSet1 = 5,
@@ -139,8 +145,10 @@ typedef enum {
   MtkMdStepDpmaifClocks = 24,
   MtkMdStepDpmaifWakeup = 25,
   MtkMdStepCcifReset = 26,
-  MtkMdStepClockSource = 27,
-  MtkMdStepDpmaifReset = 28
+  MtkMdStepClockSource = 27, /* MtkMdm <= 0.1.5.24 only: never ran */
+  MtkMdStepDpmaifReset = 28,
+  MtkMdStepCcifClocksOff = 29,
+  MtkMdStepDpmaifClocksOff = 30
 } MTK_MD_POWER_STEP;
 
 typedef struct {
@@ -151,6 +159,9 @@ typedef struct {
   /* SMC64 fast call: In[0] is the function id, In[1..3] the arguments;
    * Out receives x0..x3. Nonzero return = the call could not be issued. */
   int (*Smc)(void *Context, const uint64_t In[4], uint64_t Out[4]);
+  /* Fixed registers outside the lease; nonzero return = not mapped. */
+  int (*ReadPhysical)(void *Context, uint64_t Address, uint32_t *Value);
+  int (*WritePhysical)(void *Context, uint64_t Address, uint32_t Value);
   void (*DelayUs)(void *Context, uint32_t Microseconds);
 } MTK_MD_POWER_OPS;
 
@@ -158,43 +169,46 @@ typedef struct {
   uint32_t Step;        /* MTK_MD_POWER_STEP last started */
   uint32_t FailedStep;  /* 0 when the last sequence succeeded */
   uint32_t LastValue;   /* last register value read */
-  uint32_t BromPolls;   /* MD_CHECK_DONE calls issued */
-  uint64_t BromResult;  /* last MD_CHECK_DONE x0 */
-  uint64_t CheckFlag[4];
-  uint64_t BootReturn;  /* MD_BOOT_STATUS x0 */
-  uint32_t BootStatus0; /* MD_BOOT_STATUS x1 */
-  uint32_t BootStatus1; /* MD_BOOT_STATUS x2 */
-  uint64_t LetGo[4];    /* MD_KERNEL_BOOT_UP x0..x3 */
-  uint32_t SettleMs;
+  uint32_t BromPolls;     /* passes over the boot-ROM result words */
+  uint32_t BromResult;    /* 0 or 0xFFFF, as md_start_platform returns it */
+  uint32_t ColdStatus[2]; /* md_boot_status0/1 before the first power-off */
+  uint32_t ColdOffStep;   /* where that power-off stopped; stock ignores it */
+  uint32_t ReleaseStatus[2]; /* md_boot_status0/1 right after the release */
+  uint32_t SlaveEnable;   /* read back after the release */
   uint32_t PollUs;      /* time spent in the last poll */
 } MTK_MD_POWER_TRACE;
 
-/* First boot only (md_start_platform): poll MD_CHECK_DONE until x0 == 0,
- * read MD_CHECK_FLAG and MD_BOOT_STATUS, then power the modem off. A failed
- * BROM check still powers off and returns MtkMdPowerBromFailed. */
+/* First boot only (md_start_platform): poll the boot-ROM result words, read
+ * the boot status, then power the modem off. A failed boot-ROM check still
+ * powers off and returns MtkMdPowerBromFailed. */
 MTK_MD_POWER_STATUS MtkMdPowerStartPlatform(const MTK_MD_POWER_OPS *Ops,
                                             MTK_MD_POWER_TRACE *Trace);
+/* md_cd_get_md_bootup_status for gen 6295. */
+MTK_MD_POWER_STATUS MtkMdPowerBootStatus(const MTK_MD_POWER_OPS *Ops, uint32_t Status[2]);
 /* md_cd_power_on for gen 6295: after the PMIC owner applies the stock
  * md-vmodem and md-vsram voltages, enable srclken_o1, leave flight mode
  * and run the MD MTCMOS sequence (scpsys_md_power_on). */
 MTK_MD_POWER_STATUS MtkMdPowerOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
 /* md_cd_power_off for gen 6295: MD MTCMOS off, flight mode on. Both skip
- * topclkgen, as stock does with power-flow-config TOP_CLK_GEN_ON. */
+ * topclkgen, as stock does with power-flow-config TOP_CLK_GEN_ON. The result is
+ * that of the MTCMOS: flight_mode_set_by_atf only logs its answer, and here a
+ * call that failed only shows in FailedStep. */
 MTK_MD_POWER_STATUS MtkMdPowerOff(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
-/* md_cd_let_md_go: MD_KERNEL_BOOT_UP. Stock only logs the result for gen
- * 6295; it is kept in the trace. */
+/* md_cd_let_md_go: write the boot slave enable. Stock only logs the readback
+ * and the boot status; both are kept in the trace. */
 MTK_MD_POWER_STATUS MtkMdPowerLetGo(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
 /* ccif_set_clk_on: ungate the six CCIF clocks in DT order and verify. */
 MTK_MD_POWER_STATUS MtkMdPowerCcifClocksOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
+/* ccif_set_clk_off, after the CCIF reset of ccif_stop. The clocks must be on. */
+MTK_MD_POWER_STATUS MtkMdPowerCcifClocksOff(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
 /* ccci_reset_ccif_hw (ccif_hw_reset_ver 0): pulse the CCIF0 INFRA reset. */
 MTK_MD_POWER_STATUS MtkMdPowerCcifReset(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
-/* ccci_dpmaif_set_clk(1): dpmaif_main_sel ungate + update, then the
- * infra DPMAIF gate; and dpmaif_late_init's wakeup routing. */
-MTK_MD_POWER_STATUS MtkMdPowerDpmaifClocksOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
-/* MT6789 DPMAIF reset. Confirm bus isolation before touching AO/PD reset. */
-MTK_MD_POWER_STATUS MtkMdPowerDpmaifReset(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
+/* dpmaif_start: the wakeup routing of dpmaif_late_init, then dpmaif_set_clk(1),
+ * the dpmaif_main_sel mux and the infra gate. */
 MTK_MD_POWER_STATUS MtkMdPowerDpmaifWakeup(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
-/* md_cd_lock_modem_clock_src (exception dump path only). */
-MTK_MD_POWER_STATUS MtkMdPowerLockClockSource(const MTK_MD_POWER_OPS *Ops, int Locked,
-                                              MTK_MD_POWER_TRACE *Trace);
+MTK_MD_POWER_STATUS MtkMdPowerDpmaifClocksOn(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
+/* dpmaif_stop: MT6789 closes the clocks first and then resets the engine
+ * (ccci_dpmaif_com.c:2917). Confirm bus isolation before touching AO/PD reset. */
+MTK_MD_POWER_STATUS MtkMdPowerDpmaifClocksOff(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
+MTK_MD_POWER_STATUS MtkMdPowerDpmaifReset(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRACE *Trace);
 #endif
