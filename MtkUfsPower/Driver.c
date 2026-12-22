@@ -847,19 +847,12 @@ static ULONGLONG MtkUfsUsageTotal(const MTK_UFS_POWER_DEVICE *Device) {
   return (ULONGLONG)Device->UsageCount[0]+Device->UsageCount[1]+Device->UsageCount[2];
 }
 
-static NTSTATUS MtkUfsUsageComplete(PDEVICE_OBJECT Device,PIRP Irp,PVOID Context) {
-  UNREFERENCED_PARAMETER(Device);
-  if(Irp->PendingReturned) KeSetEvent((PKEVENT)Context,IO_NO_INCREMENT,FALSE);
-  else KeSetEvent((PKEVENT)Context,IO_NO_INCREMENT,FALSE);
-  return STATUS_MORE_PROCESSING_REQUIRED;
-}
-
 static NTSTATUS MtkUfsForwardUsageSynchronously(MTK_UFS_POWER_DEVICE *Device,PIRP Irp) {
   KEVENT Event;
   NTSTATUS Status;
   KeInitializeEvent(&Event,NotificationEvent,FALSE);
   IoCopyCurrentIrpStackLocationToNext(Irp);
-  IoSetCompletionRoutine(Irp,MtkUfsUsageComplete,&Event,TRUE,TRUE,TRUE);
+  IoSetCompletionRoutine(Irp,MtkUfsForwardCompletion,&Event,TRUE,TRUE,TRUE);
   Status=IoCallDriver(Device->Lower,Irp);
   if(Status==STATUS_PENDING)
     (void)KeWaitForSingleObject(&Event,Executive,KernelMode,FALSE,NULL);

@@ -1,4 +1,4 @@
-# UFS power offline diagnostics (0.2.6.4)
+# UFS power offline diagnostics (0.2.6.5)
 
 Capture Windows System.evtx, including raw data for MtkUfsPower error
 records (status-coded event `0xE0EE0F70`, low event ID `0x0F70`).

@@ -24,8 +24,6 @@ static NTSTATUS TestIoAcquireRemoveLock(PIO_REMOVE_LOCK,PVOID);
 static VOID TestIoInitializeRemoveLock(PIO_REMOVE_LOCK,ULONG,ULONG,ULONG);
 static VOID TestIoReleaseRemoveLock(PIO_REMOVE_LOCK,PVOID);
 static VOID TestIoReleaseRemoveLockAndWait(PIO_REMOVE_LOCK,PVOID);
-static PVOID TestExAllocatePool2(POOL_FLAGS,SIZE_T,ULONG);
-static VOID TestExFreePoolWithTag(PVOID,ULONG);
 static PIO_WORKITEM TestIoAllocateWorkItem(PDEVICE_OBJECT);
 static VOID TestIoFreeWorkItem(PIO_WORKITEM);
 static VOID TestIoQueueWorkItem(PIO_WORKITEM,PIO_WORKITEM_ROUTINE,WORK_QUEUE_TYPE,PVOID);
@@ -76,8 +74,6 @@ static BOOLEAN TestRtlEqualUnicodeString(PCUNICODE_STRING,PCUNICODE_STRING,BOOLE
 #undef IoInitializeRemoveLock
 #undef IoReleaseRemoveLock
 #undef IoReleaseRemoveLockAndWait
-#undef ExAllocatePool2
-#undef ExFreePoolWithTag
 #undef IoAllocateWorkItem
 #undef IoFreeWorkItem
 #undef IoQueueWorkItem
@@ -122,8 +118,6 @@ static BOOLEAN TestRtlEqualUnicodeString(PCUNICODE_STRING,PCUNICODE_STRING,BOOLE
 #define IoInitializeRemoveLock TestIoInitializeRemoveLock
 #define IoReleaseRemoveLock TestIoReleaseRemoveLock
 #define IoReleaseRemoveLockAndWait TestIoReleaseRemoveLockAndWait
-#define ExAllocatePool2 TestExAllocatePool2
-#define ExFreePoolWithTag TestExFreePoolWithTag
 #define IoAllocateWorkItem TestIoAllocateWorkItem
 #define IoFreeWorkItem TestIoFreeWorkItem
 #define IoQueueWorkItem TestIoQueueWorkItem
@@ -241,9 +235,7 @@ static PVOID WaitWakeContext;
 static PIRP WorkerIrp;
 static BOOLEAN WorkerCompleted;
 static ULONG MalformedMiniInformation;
-static ULONG MockPoolState;
-static BOOLEAN PoolAllocationFails,WorkItemAllocationFails;
-static __declspec(align(16)) UCHAR MockPool[256];
+static BOOLEAN WorkItemAllocationFails;
 static __declspec(align(16)) UCHAR DeviceExtensionBuffer[512];
 static DEVICE_OBJECT FilterDevice,PhysicalDevice,LowerDevice;
 static DRIVER_OBJECT DriverObject;
@@ -325,7 +317,7 @@ static VOID ResetModel(VOID) {
   WaitWakeIrp=NULL; WaitWakeCompletion=NULL; WaitWakeContext=NULL;
   WorkerIrp=NULL; WorkerCompleted=FALSE;
   MalformedMiniInformation=0;
-  MockPoolState=0; PoolAllocationFails=WorkItemAllocationFails=FALSE; HardwareIdValid=TRUE;
+  WorkItemAllocationFails=FALSE; HardwareIdValid=TRUE;
 }
 
 static VOID InitIrp(PIRP Irp,PIO_STACK_LOCATION Stack,UCHAR Major,UCHAR Minor) {
@@ -913,20 +905,12 @@ static VOID TestPowerWorkAdmission(VOID) {
         RemoveAcquires==2 && RemoveReleases==2 && CompleteCount==2);
 }
 
-static VOID TestPowerWorkAllocationFailures(VOID) {
+static VOID TestPowerWorkAllocationFailure(VOID) {
   ResetModel();
   WorkItemAllocationFails=TRUE;
   CHECK(DriverEntry(&DriverObject,NULL)==STATUS_SUCCESS);
   CHECK(DriverExtension.AddDevice(&DriverObject,&PhysicalDevice)==STATUS_INSUFFICIENT_RESOURCES);
-  CHECK(Deleted && !Detached && WorkQueued==0U && WorkFreed==0U &&
-        MockPoolState==0U);
-
-  ResetModel(); AddFilter();
-  MTK_UFS_POWER_DEVICE *Device=FilterDevice.DeviceExtension;
-  PoolAllocationFails=TRUE;
-  CHECK(PowerIrp(&FilterDevice,PowerDeviceD3)==STATUS_SUCCESS);
-  CHECK(!Device->PowerWorkActive && WorkQueued==1U && WorkFreed==0U &&
-        MockPoolState==0U);
+  CHECK(Deleted && !Detached && WorkQueued==0U && WorkFreed==0U);
 }
 
 static VOID TestMalformedEndpointReplies(VOID) {
@@ -1285,7 +1269,7 @@ ULONG TestMain(VOID) {
   ResetModel(); TestPrmNotRun();
   TestD3PassThrough();
   ResetModel(); TestPowerWorkAdmission();
-  ResetModel(); TestPowerWorkAllocationFailures();
+  ResetModel(); TestPowerWorkAllocationFailure();
   ResetModel(); TestMalformedEndpointReplies();
   TestLateMiniportTimeout();
   ResetModel(); TestPnpLifecycle();
@@ -1355,14 +1339,6 @@ static VOID TestIoReleaseRemoveLockAndWait(PIO_REMOVE_LOCK Lock,PVOID Tag) {
   if(WorkPending) RunQueuedWork();
   RemoveReleases++;
   CHECK(RemoveAcquires==RemoveReleases);
-}
-static PVOID TestExAllocatePool2(POOL_FLAGS Flags,SIZE_T Bytes,ULONG Tag) {
-  CHECK(Flags==POOL_FLAG_NON_PAGED && Bytes<=sizeof(MockPool) && Tag==UFS_POWER_TAG);
-  if(PoolAllocationFails) return NULL;
-  if(MockPoolState) return NULL; MockPoolState=1; RtlZeroMemory(MockPool,sizeof(MockPool)); return MockPool;
-}
-static VOID TestExFreePoolWithTag(PVOID Pool,ULONG Tag) {
-  CHECK(Pool==MockPool && Tag==UFS_POWER_TAG); MockPoolState=0;
 }
 static PIO_WORKITEM TestIoAllocateWorkItem(PDEVICE_OBJECT Device) {
   CHECK(Device==&FilterDevice);
@@ -1626,7 +1602,7 @@ static VOID TestKeReleaseSpinLock(PKSPIN_LOCK Lock,KIRQL Irql) {
   MiniportLockHeld=FALSE; CurrentIrql=Irql;
 }
 static VOID TestKeInitializeEvent(PKEVENT Event,EVENT_TYPE Type,BOOLEAN State) {
-  UNREFERENCED_PARAMETER(Type); Event->Header.SignalState=State;
+  Event->Header.Type=(UCHAR)Type; Event->Header.SignalState=State;
 }
 static VOID TestKeClearEvent(PKEVENT Event) { Event->Header.SignalState=0; }
 static LONG TestKeReadStateEvent(PKEVENT Event) { return Event->Header.SignalState; }
@@ -1645,6 +1621,11 @@ static NTSTATUS TestKeWaitForSingleObject(PVOID Object,KWAIT_REASON Reason,KPROC
                                           BOOLEAN Alertable,PLARGE_INTEGER Timeout) {
   CHECK(Object && Reason==Executive && Mode==KernelMode && !Alertable && CurrentIrql==PASSIVE_LEVEL);
   CHECK(!Timeout);
+  /* Without a timeout only a signalled event ends the wait. */
+  if(Object!=&((MTK_UFS_POWER_DEVICE *)FilterDevice.DeviceExtension)->UsageMutex) {
+    CHECK(KeReadStateEvent(Object)!=0);
+    if(((PKEVENT)Object)->Header.Type==SynchronizationEvent) KeClearEvent(Object);
+  }
   return STATUS_SUCCESS;
 }
 static NTSTATUS TestKeWaitForMultipleObjects(ULONG Count,PVOID *Objects,WAIT_TYPE Type,
