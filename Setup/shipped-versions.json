@@ -148,6 +148,9 @@
   },
   "12/22/2026,0.1.5.26": {
    "MtkMdm.sys": "f6c6c4a09940793d110c7bee9f595605dc43b28917730058b6bff02a1e40e151"
+  },
+  "12/23/2026,0.1.5.27": {
+   "MtkMdm.sys": "f7a65d6fec8c725113e9cfaaf328f301a2677b9fd9d7db3bcc52f9756cd7675b"
   }
  },
  "MtkPmicWake": {
@@ -224,6 +227,9 @@
   },
   "12/22/2026,0.3.14.20": {
    "MtkUsb.sys": "7a6f02ce85e73ff8782d293cd80927eb09bc0d6249e826e73bbf6f1d703f478a"
+  },
+  "12/22/2026,0.3.14.21": {
+   "MtkUsb.sys": "2bd1413d82a3788ea17341bfcac71573c075959d9fa639bc262c7160ecaf8c2c"
   }
  },
  "MtkUsbConnector": {
@@ -238,6 +244,9 @@
   },
   "12/22/2026,0.1.0.12": {
    "MtkUsbConnector.sys": "4760817d0e55ddd6251c5d2e4ee7873995a410dc5fb332db4698314c03fc5533"
+  },
+  "12/22/2026,0.1.0.13": {
+   "MtkUsbConnector.sys": "ad284ccbe4b25f2f2627d856f2896df71872a7053107348a0f346b10a7667035"
   }
  },
  "MtkUsbUrsHost": {
@@ -252,6 +261,9 @@
   },
   "12/22/2026,0.3.14.20": {
    "MtkUsb.sys": "7a6f02ce85e73ff8782d293cd80927eb09bc0d6249e826e73bbf6f1d703f478a"
+  },
+  "12/22/2026,0.3.14.21": {
+   "MtkUsb.sys": "2bd1413d82a3788ea17341bfcac71573c075959d9fa639bc262c7160ecaf8c2c"
   }
  },
  "MtkWlan": {
@@ -269,6 +281,9 @@
   },
   "12/22/2026,0.1.0.12": {
    "MtkWlan.sys": "9094e31d395955cdf63b24fb414191a5e86ceea3d77fa1290a2ec14a13c37f09"
+  },
+  "12/23/2026,0.1.0.13": {
+   "MtkWlan.sys": "623cdfd54f9cd58c45c8c3e183eefc7dc5dc0de00555ecf8829d5b7f8c7a222e"
   }
  },
  "MtkWwan": {
