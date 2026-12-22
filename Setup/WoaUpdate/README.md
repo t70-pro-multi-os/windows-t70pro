@@ -57,14 +57,9 @@ The driver set uses the directory form of
 with DIIRFLAG_INSTALL_AS_SET. There is no immediate rebind, forced replacement
 or automatic restart. An error stops the run. There is no live-install fallback.
 
-With maliwddm, the installer checks the present ACPI HANA678E instance and
-its bound service and version. If the binding is unknown or conflicts, the run
-omits Mali from the restart set and logs why. A driver newer than the one in
-use starts a trial. The installer sets `Mt6789Probation` to 3 before staging;
-maliwddm counts its starts and refuses the third, so a dark panel ends on the
-basic display. If the picture is good after the restart, run
-`Confirm-Graphics.cmd` as administrator on that desktop to end the trial.
-Installing the same driver again does not reset the count.
+maliwddm and mtkvcu follow rules of their own ("The graphics driver" below).
+Where one is not met, the run leaves these two out, logs why and installs the
+rest of the set.
 
 The HANA67AC USB host reports the Type-C input to HANA67AE (BAT0).
 BAT0 owns the SC89890H and both output pins. Source power requires the
@@ -74,6 +69,64 @@ the HANA67AB camera outputs. The HANA67AD audio driver checks notification
 state before dispatch. The index checks these drivers together. On an
 existing installation, stage this set and restart before switching to the
 new device IDs, so Windows has an input driver available at first boot.
+
+## The graphics driver
+
+maliwddm (GPU and display) and mtkvcu (video decoding) are one build and are
+installed together or not at all. ACPI HANA678E, the GPU, takes one driver:
+maliwddm, or MtkDisplay in a set without it. Both stay out of the run while
+
+- malikm or a newer maliwddm is bound to HANA678E,
+- MtkSpm, which powers the GPU, is neither installed nor in the set, or
+- the trial of this very version has ended and nobody confirmed it.
+
+`build-signed-update.py --graphics-only --gpu-drivers <package>` builds a set of
+these two alone. Its MtkSpm is the installed one: restart after the set that
+brings MtkSpm before installing this one.
+
+The tablet has no second display, so a driver that leaves the panel dark must
+go away by itself. Every maliwddm newer than the one in use starts a trial:
+before staging, the installer sets `Mt6789Probation` to 3 under
+`HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters` and deletes the
+old count. maliwddm counts its starts there and refuses the third, and Windows
+draws on its basic display driver again. The same version keeps its count.
+
+1. Run `Install.cmd` and choose Restart, not Shut down.
+2. If the picture is good, run `Confirm-Graphics.cmd` as administrator on that
+   desktop. Nothing ends the trial by itself: without this the driver stops at
+   its third start, however well it ran.
+3. If the panel stays dark for a few minutes, hold the power button for 10
+   seconds and start again, twice at most. Windows is then back on the basic
+   display.
+4. If step 2 was forgotten and the trial has stopped a good driver, run
+   `Confirm-Graphics.cmd`: it starts a new trial. Restart and run it once more.
+
+The first of these sets needs a boot image with a complete GPU0. On an image
+whose GPU0 lacks a register range, maliwddm 1.0.67 and later stop before they
+touch the display. On the new one an old package that Windows falls back to
+would start, and without a trial. So, in this order:
+
+1. Remove all maliwddm packages, the oldest first, and restart. Do it before
+   installing the new one, whose files in System32 have the same names:
+
+   ```powershell
+   Get-WindowsDriver -Online |
+       Where-Object { [IO.Path]::GetFileName($_.OriginalFileName) -eq 'maliwddm.inf' } |
+       Sort-Object Date, { [version]$_.Version } |
+       ForEach-Object { pnputil /delete-driver $_.Driver /uninstall }
+   ```
+
+2. Install the graphics set and restart. On the old image the driver stops at
+   its resource check, before it counts the start; Windows stays on the basic
+   display.
+3. Check in Device Manager that HANA678E has the version of the set.
+4. Write the boot image with the complete GPU0. maliwddm's first start there
+   is start 1 of the trial. Keep the old image: this driver does not start
+   with it.
+
+Ways to switch the driver off without a working Windows are in the driver's
+repository, wddm-mali-g52, `tools/device-round/README.md`, "When the tablet
+hangs".
 
 ## Recovering unbound radio devices
 

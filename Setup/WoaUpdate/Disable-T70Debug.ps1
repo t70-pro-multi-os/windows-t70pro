@@ -1,16 +1,24 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Restore the kernel debug logger and filters saved by Enable-T70Debug.ps1.
+# End boot tracing: stop the running session and restore the logger and filter
+# values saved by Enable-T70Debug.ps1. The trace of an older set has no saved
+# values; then only Start is cleared, which keeps the session from starting
+# (MSDN "Configuring and Starting the Global Logger Session").
 #requires -Version 5.1
 #requires -RunAsAdministrator
 $ErrorActionPreference = 'Stop'
 $BackupFile = Join-Path $env:ProgramData 'T70Pro\DebugTrace\RegistryBefore.json'
-if (-not (Test-Path -LiteralPath $BackupFile)) {
-    throw 'No saved debug-trace settings were found; no registry values were changed.'
-}
-
 cmd.exe /d /c 'logman stop "NT Kernel Logger" -ets >nul 2>&1'
-$Snapshot = Get-Content -LiteralPath $BackupFile -Raw | ConvertFrom-Json
 $Root = [Microsoft.Win32.Registry]::LocalMachine
+if (-not (Test-Path -LiteralPath $BackupFile)) {
+    $Global = $Root.OpenSubKey('SYSTEM\CurrentControlSet\Control\WMI\GlobalLogger', $true)
+    $Enabled = $null -ne $Global -and $Global.GetValue('Start') -eq 1
+    if ($Enabled) { $Global.SetValue('Start', 0, [Microsoft.Win32.RegistryValueKind]::DWord) }
+    if ($Global) { $Global.Close() }
+    if ($Enabled) { Write-Output 'Boot tracing was ended (GlobalLogger Start = 0). No saved settings exist, so the other logger values stay.' }
+    else { Write-Output 'Boot tracing is not enabled; no registry values were changed.' }
+    return
+}
+$Snapshot = Get-Content -LiteralPath $BackupFile -Raw | ConvertFrom-Json
 foreach ($Section in $Snapshot.Keys) {
     $Key = $Root.OpenSubKey([string]$Section.Path, $true)
     if ($null -eq $Key -and $Section.KeyExisted) {
@@ -37,10 +45,10 @@ foreach ($Section in $Snapshot.Keys) {
     $KeyIsEmpty = $Key.GetValueNames().Count -eq 0 -and $Key.GetSubKeyNames().Count -eq 0
     $Key.Close()
     if (-not $Section.KeyExisted -and $KeyIsEmpty) {
-        $ParentPath = [string]$Section.Path.Substring(0, [string]$Section.Path.LastIndexOf('\'))
-        $Leaf = [string]$Section.Path.Substring([string]$Section.Path.LastIndexOf('\') + 1)
-        $Parent = $Root.OpenSubKey($ParentPath, $true)
-        if ($Parent) { $Parent.DeleteSubKey($Leaf, $false); $Parent.Close() }
+        $Path = [string]$Section.Path
+        $Split = $Path.LastIndexOf('\')
+        $Parent = $Root.OpenSubKey($Path.Substring(0, $Split), $true)
+        if ($Parent) { $Parent.DeleteSubKey($Path.Substring($Split + 1), $false); $Parent.Close() }
     }
 }
 Remove-Item -LiteralPath $BackupFile -Force

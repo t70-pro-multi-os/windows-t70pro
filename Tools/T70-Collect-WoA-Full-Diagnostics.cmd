@@ -254,6 +254,13 @@ try {
     Line ('OS: ' + $os.Caption + ' ' + $os.Version + ' ' + $os.OSArchitecture)
     Line ('BootUtc: ' + $boot.ToUniversalTime().ToString('o'))
 } catch { Note $_ }
+# How the boot before this one ended: LK's reason and the reset status words that the
+# firmware publishes (ResetReasonDxe). README-diagnostic-coverage.md tells how to read them.
+try {
+    foreach ($text in @((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 5).OEMStringArray)) {
+        if ($text -match '^T70Reset') { Line $text }
+    }
+} catch { Note $_ }
 Line ''
 function Print-DeviceProperties([string]$instance, [string[]]$names) {
     $keys = @($names | ForEach-Object { 'DEVPKEY_Device_' + $_ })

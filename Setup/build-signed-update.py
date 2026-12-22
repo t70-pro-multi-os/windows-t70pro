@@ -35,7 +35,7 @@ BUILDS = {
     "MtkI2c": ["Windows/build.py"],
     **{t: ["Windows/build.py", "--" + t] for t in (
         "sd", "cpu", "thermal", "buttons", "battery", "usb", "usb-connector", "gpio",
-        "himax", "ufs", "ufs-power", "spm", "pmic-wake")},
+        "himax", "ufs", "ufs-power", "spm", "pmic-wake", "tpm-nv")},
     "MtkMdm": ["Windows/MtkWwan/build-mdm.py"],
     "MtkAudio": ["Windows/MtkAudio/build.py"],
     "MtkConn": ["Windows/MtkConn/build.py"],
@@ -60,7 +60,20 @@ PACKAGES = {
     "MtkSensors": ("MtkSensors", None), "MtkFm": ("MtkFm", None),
     "MtkGnss": ("MtkGnss-package", None),
     "MtkCameraHub": ("MtkCamera/MtkCameraHub", None), "MtkCamera": ("MtkCamera/MtkCamera", None),
+    "EmuTpmNv": ("tpm-nv", None),
 }
+# The INFs of the checkout that this set leaves out, and why.
+EXCLUDED = {
+    "MtkSystTimer": "HAL extension: a set with it needs the T70HAL certificates of the release kit "
+                    "(index-update.py build_index)",
+    "MtkUsbMtpFunction": "installed with its responder T70UsbMtp.exe by the release kit "
+                         "(make-kit.py check_mtp_package)",
+    "MtkDisplay": "GPU0 takes one driver, maliwddm of --gpu-drivers or this one (index-update.py "
+                  "build_index); the graphics track decides",
+    "MtkWwan": "the HANA6797/HANA6798 miniport (build.py --wwan-driver) is in no set since m; the set's "
+               "modem driver is MtkMdm of the same folder; the modem track decides",
+}
+SHIPPED = SETUP / "shipped-versions.json"
 GPU_IDS = {"maliwddm": "HANA678E", "mtkvcu": "HANA67C8"}
 
 
@@ -103,6 +116,123 @@ def driver_version(inf):
     version = re.search(r"(?im)^\s*DriverVer\s*=\s*([^,\n]+,\s*\d+(?:\.\d+){3})\s*$",
                         inf_text(inf))
     return version.group(1).replace(" ", "") if version else None
+
+
+def inf_sections(inf):
+    """Section name in lower case -> its lines without comments."""
+    sections, lines = {}, None
+    for raw in inf_text(inf).splitlines():
+        line = raw.split(";")[0].strip()
+        header = re.match(r"\[(.+)\]$", line)
+        if header:
+            lines = sections.setdefault(header.group(1).strip().lower(), [])
+        elif line and lines is not None:
+            lines.append(line)
+    return sections
+
+
+def directives(lines, name):
+    return [line.split("=", 1)[1].strip() for line in lines
+            if "=" in line and line.split("=")[0].strip().lower() == name]
+
+
+def check_package(name, inf):
+    """What a package needs before it can be signed: a file of a signed package has a
+    SourceDisksFiles entry and a CopyFiles directive (MSDN "INF SourceDisksFiles Section",
+    "Inf2Cat"), and a UMDF driver its service directives (MSDN "Specifying WDF Directives
+    in INF Files"). The catalog has the name Stage-Set.ps1 looks for."""
+    sections = inf_sections(inf)
+    if [c.lower() for c in directives(sections.get("version", []), "catalogfile")] != [f"{inf.stem}.cat".lower()]:
+        die(f"{name}: {inf.name} needs CatalogFile={inf.stem}.cat")
+    listed = {f.lower() for f in listed_files(inf)}
+    copied = set()
+    for lines in sections.values():
+        for value in directives(lines, "copyfiles"):
+            for item in (i.strip() for i in value.split(",")):
+                if item.startswith("@"):
+                    copied.add(item[1:].lower())
+                for entry in sections.get(item.lower(), []):
+                    fields = [f.strip() for f in entry.split(",")]
+                    copied.add((fields[1] if len(fields) > 1 and fields[1] else fields[0]).lower())
+    if listed != copied:
+        die(f"{name}: {inf.name} lists {sorted(listed - copied)} in SourceDisksFiles without CopyFiles "
+            f"and copies {sorted(copied - listed)} without a SourceDisksFiles entry")
+    for section, lines in sections.items():
+        services = directives(lines, "umdfservice") if section.endswith(".wdf") else []
+        if services and len(directives(lines, "umdfserviceorder")) != 1:
+            die(f"{name}: [{section}] needs one UmdfServiceOrder")
+        for service in services:
+            install = sections.get(service.split(",")[-1].strip().lower(), [])
+            binary = (directives(install, "servicebinary") or [""])[0].rsplit("\\", 1)[-1].lower()
+            if not re.fullmatch(r"2\.\d+", (directives(install, "umdflibraryversion") or [""])[0]) or binary not in listed:
+                die(f"{name}: UMDF service {service} needs UmdfLibraryVersion 2.x and a ServiceBinary of the package")
+
+
+def check_tree():
+    """A driver of the checkout that no set carries never reaches the tablet: MtkGnss did not."""
+    windows = SETUP.parent
+    tracked = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", windows, "ls-files", "-co",
+                              "--exclude-standard", "--", "*.inf"], text=True, capture_output=True, check=True)
+    for path in map(Path, tracked.stdout.splitlines()):
+        if path.parts[0] in ("Setup", "Tools") or "Tests" in path.parts or not (windows / path).is_file():
+            continue
+        if path.stem not in PACKAGES and path.stem not in EXCLUDED:
+            die(f"Windows/{path} is neither in PACKAGES nor in EXCLUDED: add the package to the set or name the reason")
+
+
+def content_digest(path):
+    """SHA-256 of a PE image without its signature, so a signed file equals its build: the
+    checksum, the certificate table entry and the table stay out, as in Authenticode."""
+    data = path.read_bytes()
+    pe = int.from_bytes(data[0x3c:0x40], "little")
+    if data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0":
+        die(f"{path} is not a PE image")
+    optional = pe + 24
+    entry = optional + (112 if data[optional:optional + 2] == b"\x0b\x02" else 96) + 4 * 8
+    table = int.from_bytes(data[entry:entry + 4], "little") or len(data)
+    body = data[:optional + 64] + data[optional + 68:entry] + data[entry + 8:table]
+    return hashlib.sha256(body.rstrip(b"\0")).hexdigest()
+
+
+def set_versions(drivers):
+    """Package -> [DriverVer, {driver binary: content digest}] of a Drivers folder. The
+    graphics packages have their own rule (Stage-Set.ps1 Select-Graphics)."""
+    return {inf.parent.name: [driver_version(inf), {
+                p.name: content_digest(p) for p in sorted(inf.parent.iterdir())
+                if p.suffix.lower() in (".sys", ".dll")}]
+            for inf in sorted(drivers.glob("*/*.inf")) if inf.parent.name not in GPU_IDS}
+
+
+def version_key(text):
+    month, day, year, version = re.fullmatch(r"(\d+)/(\d+)/(\d+),([\d.]+)", text).groups()
+    return (int(year), int(month), int(day)), tuple(map(int, version.split(".")))
+
+
+def shipped(sets):
+    """Package -> {DriverVer: binaries} of everything a set has carried: the record in the
+    repository and the sets still in ~/out. Empty binaries: seen on the tablet only."""
+    record = json.loads(SHIPPED.read_text())
+    for drivers in sorted(sets.glob("*/WoaUpdate/Drivers")):
+        for package, (version, binaries) in set_versions(drivers).items():
+            record.setdefault(package, {}).setdefault(version, binaries)
+    return record
+
+
+def check_shipped(record, packages):
+    """Windows takes the latest DriverVer date, then the highest version (MSDN "How Windows
+    Selects Drivers"): a package below the highest one shipped changes nothing on a tablet
+    that has it (MtkCpu 0.1.5.3 against the installed 0.1.5.5), and other bytes under a
+    shipped DriverVer are a second driver with the same name."""
+    for package, (version, binaries) in packages.items():
+        known = record.get(package)
+        if not known:
+            continue
+        highest = max(known, key=version_key)
+        if version_key(version) < version_key(highest):
+            die(f"{package} {version} is older than the shipped {highest}: raise DriverVer in its INF")
+        if version == highest and known[highest] != binaries:
+            changed = sorted(f for f in binaries if known[highest].get(f) != binaries[f])
+            die(f"{package} {version} was shipped with other bytes of {', '.join(changed)}: raise DriverVer in its INF")
 
 
 def gpu_packages(root):
@@ -181,6 +311,8 @@ def assemble(out, stock, packages):
             if len(infs) != 1:
                 die(f"{name}: expected one INF in {source}")
             inf = infs[0]
+        if name not in GPU_IDS:
+            check_package(name, inf)
         target = unsigned / name
         target.mkdir(parents=True)
         shutil.copy2(inf, target / inf.name)
@@ -301,11 +433,14 @@ def main():
     for path in () if args.graphics_only else (stock / "aw882xx_acf.bin", args.stock_vendor):
         if not path.is_file():
             parser.error(f"missing {path}")
+    if not args.graphics_only:
+        check_tree()
     (out / "build").mkdir(parents=True)
     if not args.graphics_only:
         build(out, args.builder_python, stock)
         stage_gnss(out, args.builder_python, args.stock_vendor)
     versions = assemble(out, stock, packages)
+    check_shipped(shipped(out.parent), set_versions(out / "unsigned"))
     signed = sign(out, args.iso.resolve(), args.sign_dir.resolve(), packages)
     update = kit(out, signed, packages, args.name, [
         time.strftime("Built: %Y-%m-%d %H:%M %z"),
@@ -318,7 +453,12 @@ def main():
     for name in ("build", "unsigned", "signed", "sign.log"):
         path = out / name
         shutil.rmtree(path) if path.is_dir() else path.unlink()
-    print(f"ready: {update}", flush=True)
+    record = json.loads(SHIPPED.read_text())
+    for package, (version, binaries) in set_versions(update / "Drivers").items():
+        record.setdefault(package, {})[version] = binaries
+    SHIPPED.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+    print(f"ready: {update}\nrecorded in {SHIPPED.relative_to(REPO)}: commit it with this set, "
+          "or restore the file when the set is thrown away", flush=True)
     if args.tablet:
         tablet(update, args.tablet, "T70Pro-WoaUpdate-" + args.name.removeprefix("t70-woaupdate-"))
 

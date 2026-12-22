@@ -1,7 +1,7 @@
 ﻿# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Run from Install.cmd in an elevated, native Windows PowerShell session.
 [CmdletBinding()]
-param([switch]$VerifyOnly, [switch]$RepairRadios, [switch]$ConfirmGraphics)
+param([switch]$VerifyOnly, [switch]$RepairRadios, [switch]$ConfirmGraphics, [switch]$Check, [string]$Report)
 $ErrorActionPreference = 'Stop'
 $script:log = $null
 $setName = '확인 안 됨'
@@ -10,13 +10,39 @@ $result = 1
 $accepted = $false
 $hold = $null       # why the graphics packages stay out of this run
 $trial = $null      # what a new graphics trial replaced
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$laps = @()         # seconds per stage, for the log
 function Note([string]$Message) {
     Write-Host $Message
     if ($script:log) {
         [IO.File]::AppendAllText($script:log, $Message + [Environment]::NewLine, [Text.Encoding]::UTF8)
     }
 }
-function Check-Files {
+function Lap([string]$Stage) {
+    $script:laps += '{0} {1:0.0}' -f $Stage, $clock.Elapsed.TotalSeconds
+    $clock.Restart()
+}
+# SHA-256 of a file. With a target the file is copied in the same pass, so
+# the bytes that were checked are the bytes Windows gets.
+function Copy-Hashed([string]$Path, [string]$Target) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $source = [IO.File]::OpenRead($Path)
+    try {
+        $copy = $null
+        if ($Target) { $copy = New-Object IO.FileStream($Target, [IO.FileMode]::CreateNew) }
+        try {
+            $buffer = New-Object byte[] 1048576
+            while (($count = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                [void]$sha.TransformBlock($buffer, 0, $count, $null, 0)
+                if ($copy) { $copy.Write($buffer, 0, $count) }
+            }
+            [void]$sha.TransformFinalBlock($buffer, 0, 0)
+        } finally { if ($copy) { $copy.Dispose() } }
+    } finally { $source.Dispose() }
+    return [BitConverter]::ToString($sha.Hash).Replace('-', '')
+}
+# With $Flat the driver files go into that one directory for the API.
+function Check-Files([string]$Flat) {
     $index = Join-Path $PSScriptRoot 'Files.sha256'
     $seen = @{}
     $names = @{}
@@ -31,8 +57,12 @@ function Check-Files {
         $seen[$relative] = $true
         $path = Join-Path $PSScriptRoot $relative
         $entry = Get-Item -LiteralPath $path
+        $target = $null
+        if ($Flat -and $relative.StartsWith('Drivers/') -and -not $names.ContainsKey($entry.Name)) {
+            $target = Join-Path $Flat $entry.Name
+        }
         if ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-            (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $digest) {
+            (Copy-Hashed $path $target) -ne $digest) {
             throw "파일 검증 실패 $relative"
         }
         if ($relative.StartsWith('Drivers/')) {
@@ -48,7 +78,7 @@ function Check-Files {
                 continue
             }
             $names[$entry.Name] = @{ Digest = $digest; Relative = $relative }
-            $files += [PSCustomObject]@{File=$entry; Digest=$digest}
+            $files += [PSCustomObject]@{File=$entry}
         }
     }
     foreach ($name in @('Drivers','Certs')) {
@@ -385,12 +415,202 @@ function Repair-RadioBindings($Infs, [string]$Flat, [string]$System32) {
     if ($incomplete) { throw '무선 장치 상태가 아직 정상으로 확인되지 않았습니다.' }
 }
 
+# Is the certificate in the machine store already? Then certutil need not run.
+function Test-StoreCertificate([string]$Store, [string]$Path) {
+    $certificate = New-Object Security.Cryptography.X509Certificates.X509Certificate2($Path)
+    $have = New-Object Security.Cryptography.X509Certificates.X509Store($Store, [Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine)
+    $have.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+    try {
+        return $have.Certificates.Find([Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint, $certificate.Thumbprint, $false).Count -gt 0
+    } finally { $have.Close() }
+}
+# A watchdog trace (Enable-T70Watchdog.cmd) writes the buffer of every CPU at
+# each FlushTimer expiry for as long as it is on: 63 % of the card's writes in
+# the hour measured on the tablet. It is for one capture and ends here. A plain
+# DbgPrint trace may be waiting for this restart and stays.
+function Stop-WatchdogTrace {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\WMI\GlobalLogger')
+    if (-not $key) { return }
+    try {
+        $start = $key.GetValue('Start')
+        $file = [string]$key.GetValue('FileName')
+    } finally { $key.Close() }
+    if ($start -ne 1) { return }
+    if ($file -notlike '*\T70Pro-Watchdog.etl') {
+        Note '부팅 추적이 켜져 있습니다. Disable-T70Debug.cmd로 끌 수 있습니다.'
+        return
+    }
+    try {
+        & (Join-Path $PSScriptRoot 'Disable-T70Debug.ps1') | ForEach-Object { Note "  $_" }
+        Note '남아 있던 워치독 부팅 추적을 껐습니다. 다시 필요하면 Enable-T70Watchdog.cmd를 실행하세요. The leftover watchdog boot trace was ended.'
+    } catch { Note "경고 · 워치독 부팅 추적을 끄지 못했습니다. $($_.Exception.Message)" }
+}
+# Windows deletes the oldest small dump when there are more than MinidumpsCount
+# of them; the tablet had 5 and most dumps of its crashes were gone. The kind
+# of dump (CrashDumpEnabled) is not changed.
+function Set-DumpCount {
+    $path = 'SYSTEM\CurrentControlSet\Control\CrashControl'
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($path, $true)
+    if (-not $key) { return }
+    try {
+        $have = $key.GetValue('MinidumpsCount')
+        if ($have -is [int] -and $have -ge 50) { return }
+        $key.SetValue('MinidumpsCount', 50, [Microsoft.Win32.RegistryValueKind]::DWord)
+        $key.Flush()
+    } finally { $key.Close() }
+    if ($null -eq $have) { $was = '기본값'; $back = "reg delete `"HKLM\$path`" /v MinidumpsCount /f" }
+    else { $was = "$have"; $back = "reg add `"HKLM\$path`" /v MinidumpsCount /t REG_DWORD /d $have /f" }
+    Note "미니덤프 보관 개수를 $was 에서 50으로 늘렸습니다(MinidumpsCount). 덤프 종류는 그대로입니다. 되돌리기 · $back"
+}
+# DIIRFLAG_INSTALL_AS_SET leaves the driver database in memory: Windows logs
+# "Flushed all driver package files to disk" and no database flush. On 12-21 a
+# crash 90 minutes after staging lost the packages of the DRIVERS node; those
+# of the SYSTEM node were applied. RegFlushKey returns when the whole hive of
+# the key is on disk (MSDN RegFlushKey). RegistryKey.Flush only acts on a key
+# it wrote itself, so the API is called.
+function Save-Registry {
+    $saved = @()
+    foreach ($name in @('DRIVERS', 'SYSTEM', 'SOFTWARE')) {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($name)
+        if (-not $key) { $saved += "$name 열려 있지 않음"; continue }
+        try { $code = [T70DriverSet]::Flush($key) } finally { $key.Close() }
+        if ($code -eq 0) { $saved += $name } else { $saved += "$name 실패 $code" }
+    }
+    Note "레지스트리 저장 · $($saved -join ' · ')"
+    if ("$saved" -match '실패') { Note '경고 · 설치 예약을 디스크에 다 쓰지 못했습니다. 바로 다시 시작해 주세요.' }
+}
+function Read-Catalog([string]$Path) {
+    $line = Select-String -LiteralPath $Path -Pattern '^\s*CatalogFile(?:\.\w+)?\s*=\s*([^\s;]+)' | Select-Object -First 1
+    if ($line) { return $line.Matches[0].Groups[1].Value.ToLowerInvariant() }
+    return ''
+}
+# The devices of an INF: the entries of the models sections that [Manufacturer]
+# names, each with its hardware and compatible IDs (MSDN "INF Models Section").
+function Read-InfDevices([string]$Path) {
+    $sections = @{}
+    $section = ''
+    foreach ($line in [IO.File]::ReadAllLines($Path)) {
+        $text = ($line -replace ';.*$', '').Trim()
+        if ($text -match '^\[(.+)\]$') { $section = $Matches[1].Trim().ToLowerInvariant(); continue }
+        $at = $text.IndexOf('=')
+        if ($at -lt 0) { continue }
+        if (-not $sections.ContainsKey($section)) { $sections[$section] = New-Object Collections.ArrayList }
+        [void]$sections[$section].Add(@($text.Substring($at + 1).Split(',') | ForEach-Object { $_.Trim().Trim('"') }))
+    }
+    foreach ($maker in $sections['manufacturer']) {
+        foreach ($models in @($maker[0]) + @($maker | Select-Object -Skip 1 | ForEach-Object { $maker[0] + '.' + $_ })) {
+            foreach ($entry in $sections[$models.ToLowerInvariant()]) {
+                $ids = @($entry | Select-Object -Skip 1 | Where-Object { $_ })
+                if ($ids.Count) { [PSCustomObject]@{ Ids = $ids } }
+            }
+        }
+    }
+}
+# Devices that another driver makes visible: MtkConn creates FM and GNSS
+# (MtkConn/RadioPdo.c, MtkConnCreateRadioPdos), and ACPI reports WLN0 and BTI0
+# after its WCN0.WLRD call (MtkConn/DIAGNOSTICS.md, MtkConnAcpiReadyStatus).
+function Get-ProviderReason([string]$HardwareId, $Present) {
+    if ($HardwareId -notin @('MTK\MT6789_FM', 'MTK\MT6789_GNSS', 'ACPI\HANA67B0', 'ACPI\HANA6795')) {
+        if ($HardwareId -like 'ACPI\*') { return '지금 부팅판의 ACPI에 이 장치가 없습니다.' }
+        return ''
+    }
+    $conn = @($Present | Where-Object { $_.InstanceId -like 'ACPI\HANA6796\*' })
+    if (-not $conn.Count) { return 'MtkConn 장치 ACPI\HANA6796 이 없습니다. 지금 부팅판의 ACPI를 확인해 주세요.' }
+    $values = @()
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\$($conn[0].InstanceId)\Device Parameters")
+    if ($key) {
+        try {
+            foreach ($name in @('MtkConnStage', 'MtkConnStatus', 'MtkConnDetail', 'MtkConnStartOriginalStatus', 'MtkConnAcpiReadyStatus')) {
+                $value = $key.GetValue($name)
+                if ($value -is [int]) { $values += '{0}=0x{1:X8}' -f $name, $value }
+            }
+        } finally { $key.Close() }
+    }
+    return "MtkConn(ACPI\HANA6796)이 만드는 장치입니다. MtkConn 장치 코드 $([int]$conn[0].ConfigManagerErrorCode) · $($values -join ' ')"
+}
+# After the restart: has every package of the set become the driver of its
+# devices? Windows keeps the INF a device was installed from in
+# %SystemRoot%\INF (MSDN DEVPKEY_Device_DriverInfPath); the catalog name tells
+# whether it is this package. A device that Windows does not see cannot show
+# it: then the driver store tells whether its package is installed and waits.
+# Returns 1 when the set is not applied somewhere or a device did not start.
+function Check-Set {
+    $present = @(Get-PnpDevice -PresentOnly)
+    $count = @{ ok = 0; old = 0; missing = 0; failed = 0; unknown = 0 }
+    $infs = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'Drivers') -Recurse -File -Filter '*.inf' | Sort-Object Name |
+        ForEach-Object { [PSCustomObject]@{ File = $_ } })
+    $store = $null      # listed only when a device is absent: the listing is slow
+    Note '설치 확인 · 패키지 · 세트의 버전 · 장치 상태'
+    foreach ($item in $infs) {
+        $inf = $item.File
+        $ver = Read-DriverVer $inf.FullName
+        $catalog = Read-Catalog $inf.FullName
+        $extension = Select-String -LiteralPath $inf.FullName -Pattern '^\s*Class\s*=\s*Extension\b' -Quiet
+        foreach ($entry in Read-InfDevices $inf.FullName) {
+            $devices = @($present | Where-Object {
+                $ids = @($_.HardwareID) + @($_.CompatibleID)
+                @($entry.Ids | Where-Object { $ids -contains $_ }).Count })
+            if (-not $devices.Count) {
+                if ($null -eq $store) { $store = Get-StoreVersions $infs }
+                $have = $store[$inf.Name]
+                if (-not $have) { $kind = 'old'; $state = '장치 없음 · 드라이버도 설치되지 않음' }
+                elseif ((Compare-DriverVer $ver $have) -gt 0) { $kind = 'old'; $state = "장치 없음 · 설치된 드라이버는 이전 버전 $($have.Text) $($have.Package)" }
+                else { $kind = 'missing'; $state = "장치 없음 · 드라이버는 설치됨 $($have.Package)" }
+                $count[$kind]++
+                Note ('  {0,-18} {1,-24} {2} · {3}' -f $inf.BaseName, $ver.Text, $state, $entry.Ids[0])
+                $reason = Get-ProviderReason $entry.Ids[0] $present
+                if ($reason) { Note "      $reason" }
+                continue
+            }
+            foreach ($device in $devices) {
+                $data = @{}
+                Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath', 'DEVPKEY_Device_ExtendedConfigurationIds', 'DEVPKEY_Device_ProblemStatus' -ErrorAction SilentlyContinue |
+                    ForEach-Object { $data[$_.KeyName] = $_.Data }
+                $base = [string]$data['DEVPKEY_Device_DriverInfPath']
+                # An extension INF is named in the device's configuration list.
+                $bound = @($base) + @($data['DEVPKEY_Device_ExtendedConfigurationIds'] | ForEach-Object { [regex]::Match([string]$_, '(?i)[\w.-]+\.inf').Value }) | Where-Object { $_ }
+                $have = $null
+                foreach ($name in $bound) {
+                    $path = Join-Path $env:SystemRoot "INF\$name"
+                    if ((Test-Path -LiteralPath $path) -and (Read-Catalog $path) -eq $catalog) {
+                        $have = Read-DriverVer $path
+                        $have.Package = $name
+                        break
+                    }
+                }
+                $problem = [int]$device.ConfigManagerErrorCode
+                if ($have) {
+                    $order = Compare-DriverVer $ver $have
+                    if ($order -gt 0) { $kind = 'old'; $state = "이전 버전 $($have.Text) $($have.Package)" }
+                    elseif ($problem) { $kind = 'failed'; $state = '시작 실패' }
+                    elseif ($order -lt 0) { $kind = 'ok'; $state = "정상 · 더 새 버전 $($have.Text)" }
+                    else { $kind = 'ok'; $state = '정상' }
+                } elseif ($extension) { $kind = 'unknown'; $state = '확장 INF · 적용 여부를 읽지 못함' }
+                elseif ($base) { $kind = 'old'; $state = "다른 드라이버 $base" }
+                else { $kind = 'failed'; $state = '드라이버 없음' }
+                if ($problem) { $state += ' · 장치 코드 {0} (0x{1:X8})' -f $problem, [int]$data['DEVPKEY_Device_ProblemStatus'] }
+                $count[$kind]++
+                Note ('  {0,-18} {1,-24} {2} · {3}' -f $inf.BaseName, $ver.Text, $state, $device.InstanceId)
+            }
+        }
+    }
+    Note "  정상 $($count.ok)개 · 이전 버전 $($count.old)개 · 장치 없음 $($count.missing)개 · 실패 $($count.failed)개 · 확인 못 함 $($count.unknown)개"
+    if ($count.old) { Note '이전 버전 · 세트가 적용되지 않은 드라이버가 있습니다. Install.cmd를 실행하고 윈도우를 다시 시작해 주세요. Old: the set was not applied there; run Install.cmd and restart.' }
+    if ($count.failed) { Note '실패 · 시작하지 못한 장치가 있습니다. Collect-T70Debug.cmd로 진단 자료를 모아 주세요. Failed: a device did not start; run Collect-T70Debug.cmd.' }
+    if ($count.missing) { Note '장치 없음 · 윈도우에 보이지 않는 장치입니다. 드라이버는 설치되어 있어 장치가 나타나면 적용됩니다. Absent: Windows does not see the device; its driver is installed and waits for it.' }
+    if ($count.old + $count.failed) { return 1 }
+    return 0
+}
 function Load-SetApi {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class T70DriverSet
 {
+    [DllImport("advapi32.dll", ExactSpelling=true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int RegFlushKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle key);
+    public static int Flush(Microsoft.Win32.RegistryKey key) { return RegFlushKey(key.Handle); }
     [DllImport("newdev.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern bool DiInstallDriverW(IntPtr parent, string path, uint flags, out int reboot);
@@ -405,7 +625,7 @@ public static class T70DriverSet
 '@
 }
 try {
-    if (@($VerifyOnly, $RepairRadios, $ConfirmGraphics | Where-Object { $_ }).Count -gt 1) { throw '실행 모드는 하나만 고를 수 있습니다.' }
+    if (@($VerifyOnly, $RepairRadios, $ConfirmGraphics, $Check | Where-Object { $_ }).Count -gt 1) { throw '실행 모드는 하나만 고를 수 있습니다.' }
     if (-not $VerifyOnly) {
         $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
         if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -419,8 +639,22 @@ try {
         [void][IO.Directory]::CreateDirectory($logs)
         $stamp = Get-Date -Format yyyyMMdd-HHmmss-fff
         $script:log = Join-Path $logs "install-$stamp.log"
+        if ($Check) { $script:log = Join-Path $logs "check-$stamp.log" }
+        if ($Report) { $script:log = $Report }
     }
-    $packages = @(Check-Files)
+    if ($Check) {
+        $setName = Read-SetName
+        $result = Check-Set
+        exit $result
+    }
+    if (-not $ConfirmGraphics) {
+        # The API takes a single directory. Keep the validated INFs together
+        # with their catalogs and source files. Never depend on recursion.
+        $parent = if ($VerifyOnly) { [IO.Path]::GetTempPath() } else { Join-Path $env:SystemRoot 'Temp' }
+        $flat = (New-Item -ItemType Directory -Path (Join-Path $parent ('T70Set-' + [Guid]::NewGuid().ToString('N')))).FullName
+    }
+    $packages = @(Check-Files $flat)
+    Lap '파일 대조와 복사'
     $infs = @($packages | Where-Object { $_.File.Extension -eq '.inf' })
     $setName = Read-SetName
     if ($ConfirmGraphics) {
@@ -434,20 +668,9 @@ try {
         foreach ($inf in $infs) { Note ('  {0,-18} {1}' -f $inf.File.BaseName, (Read-DriverVer $inf.File.FullName).Text) }
     } else {
         Check-Versions $infs $setName -Repair:$RepairRadios
-        $trace = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\GlobalLogger' -Name Start -ErrorAction SilentlyContinue
-        if ($trace -and $trace.Start -eq 1) { Note '부팅 추적이 켜져 있습니다. Disable-T70Debug.cmd로 끌 수 있습니다.' }
-    }
-    # The API takes a single directory. Keep the validated INFs together
-    # with their catalogs and source files. Never depend on recursion.
-    $parent = if ($VerifyOnly) { [IO.Path]::GetTempPath() } else { Join-Path $env:SystemRoot 'Temp' }
-    $name = 'T70Set-' + [Guid]::NewGuid().ToString('N')
-    $flat = (New-Item -ItemType Directory -Path (Join-Path $parent $name)).FullName
-    foreach ($item in $packages) {
-        $copy = Join-Path $flat $item.File.Name
-        [IO.File]::Copy($item.File.FullName, $copy, $false)
-        if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $item.Digest) {
-            throw "복사 확인 실패 $($item.File.Name)"
-        }
+        Lap '버전 비교'
+        Stop-WatchdogTrace
+        Set-DumpCount
     }
     if (-not $RepairRadios) { Load-SetApi }
     if ($VerifyOnly) {
@@ -461,9 +684,11 @@ try {
         foreach ($pair in $signers) {
             $store, $filename = $pair.Split(',')
             $cert = Join-Path $PSScriptRoot ("Certs/" + $filename)
+            if (Test-StoreCertificate $store $cert) { continue }
             & "$sys\certutil.exe" -addstore -f $store $cert | Out-File -LiteralPath $script:log -Append -Encoding utf8
             if ($LASTEXITCODE -ne 0) { throw "인증서 등록 실패 $filename" }
         }
+        Lap '인증서'
         if ($RepairRadios) {
             Repair-RadioBindings $infs $flat $sys
             $result = 0
@@ -477,7 +702,13 @@ try {
         $code = [T70DriverSet]::Stage($flat, [ref]$reboot)
         if ($code -ne 0) { throw ('통합 설치 예약 실패 0x{0:X8}' -f $code) }
         $accepted = $true
-        Note "장치 $($infs.Count)개 설치 예약 완료. 기존 부팅판으로 윈도우를 다시 시작하세요. (NeedReboot=$reboot)"
+        Lap '설치 예약'
+        Save-Registry
+        Lap '레지스트리 저장'
+        Note "장치 $($infs.Count)개 설치 예약 완료 (NeedReboot=$reboot)."
+        Note '지금 윈도우를 다시 시작해야 새 드라이버가 적용됩니다. 시스템 종료가 아니라 다시 시작을 고르고, 부팅판은 지금 것을 그대로 두세요.'
+        Note 'Restart Windows now: the new drivers are applied at the restart. Choose Restart, not Shut down, and keep the present boot image.'
+        Note '다시 시작한 뒤 Install.cmd /check 로 적용 결과를 볼 수 있습니다. After the restart, Install.cmd /check shows the result.'
         if ($null -ne $trial) { Note '그래픽 시험 시작 · 다시 시작한 뒤 화면이 정상이면 Confirm-Graphics.cmd를 실행해 주세요. 확인이 없으면 세 번째 시작부터 기본 화면을 씁니다.' }
     }
     $result = 0
@@ -492,6 +723,7 @@ try {
         catch { Write-Warning "임시 폴더를 지우지 못했습니다. $flat" }
     }
     if (-not $VerifyOnly) {
+        if ($laps.Count) { Note "걸린 시간(초) · $($laps -join ' · ')" }
         Note "결과 · 세트 $setName · $(if ($result -ne 0) { '실패' } elseif ($hold) { "성공 · 그래픽 제외 · $hold" } else { '성공' })"
     }
     if ($script:log) { Write-Host "기록 $script:log" }

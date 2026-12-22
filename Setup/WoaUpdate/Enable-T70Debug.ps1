@@ -83,17 +83,23 @@ $LogMode = $Global.GetValue('LogFileMode', $null)
 if ($Watchdog -or $null -eq $LogMode -or [int]$LogMode -eq 0) {
     $Global.SetValue('LogFileMode', 2, [Microsoft.Win32.RegistryValueKind]::DWord)
 }
+# ETW writes the current buffer of every CPU in full at each FlushTimer expiry
+# (MSDN, Global Logger FlushTimer: a forced flush besides full buffers): with
+# 128 KB each second the watchdog trace made 63 % of the SD card's writes in a
+# measured hour. 32 KB every 10 s is about 26 KB/s for 8 CPUs, and 512 buffers
+# hold the same 16 MB. Up to 10 s before a crash can be missing.
 $MaxFileSize = if ($Watchdog) { 128 } else { 16 }
-$BufferSize = if ($Watchdog) { 128 } else { 64 }
+$BufferSize = if ($Watchdog) { 32 } else { 64 }
 $MinimumBuffers = if ($Watchdog) { 32 } else { 16 }
-$MaximumBuffers = if ($Watchdog) { 128 } else { 32 }
+$MaximumBuffers = if ($Watchdog) { 512 } else { 32 }
+$FlushTimer = if ($Watchdog) { 10 } else { 1 }
 foreach ($Setting in @(
     @{ Name = 'MaxFileSize'; Value = $MaxFileSize },
     @{ Name = 'FileMax'; Value = 2 },
     @{ Name = 'BufferSize'; Value = $BufferSize },
     @{ Name = 'MinimumBuffers'; Value = $MinimumBuffers },
     @{ Name = 'MaximumBuffers'; Value = $MaximumBuffers },
-    @{ Name = 'FlushTimer'; Value = 1 }
+    @{ Name = 'FlushTimer'; Value = $FlushTimer }
 )) {
     if ($Watchdog -or $null -eq $Global.GetValue($Setting.Name, $null)) {
         $Global.SetValue($Setting.Name, [int]$Setting.Value, [Microsoft.Win32.RegistryValueKind]::DWord)
@@ -109,7 +115,7 @@ foreach ($Name in $FilterNames) {
 }
 $Filter.Close()
 if ($Watchdog) {
-    Write-Output 'Watchdog boot tracing enabled. Restart Windows and collect the trace after reproducing the delay.'
+    Write-Output 'Watchdog boot tracing enabled for one capture. Restart Windows, reproduce the delay and run Collect-T70Debug.cmd, which ends it.'
 } else {
     Write-Output 'Verbose DbgPrint boot tracing enabled.'
 }
