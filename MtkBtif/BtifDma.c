@@ -227,7 +227,19 @@ static NTSTATUS TxMask(MTK_BTIF_DMA *Dma)
     return Status == STATUS_SUCCESS ? Modify(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0) : Status;
 }
 
-/* hal_tx_dma_irq_handler (btif_dma_plat.c:756), from the ISR or a start poll. */
+/* hal_dma_send_data and hal_tx_dma_irq_handler flush a partial burst.
+ * A poll can finish that burst with the TX interrupt masked. Leave the
+ * interrupt flag, enable and repeat counter to the IRQ path. */
+static NTSTATUS TxPoll(MTK_BTIF_DMA *Dma)
+{
+    unsigned Valid, Flush;
+    if (!Rd(Dma, REGION_TX, DMA_VFF_VALID_SIZE, &Valid)) return STATUS_IO_DEVICE_ERROR;
+    if (!Valid || Valid >= 8) return STATUS_SUCCESS;
+    if (!Rd(Dma, REGION_TX, DMA_FLUSH, &Flush)) return STATUS_IO_DEVICE_ERROR;
+    return Flush & DMA_FLUSH_BIT ? STATUS_SUCCESS : TxFlush(Dma);
+}
+
+/* hal_tx_dma_irq_handler (btif_dma_plat.c:756). */
 static NTSTATUS TxInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
 {
     unsigned Flag, Enable, Length, Valid, Left;
@@ -328,6 +340,7 @@ NTSTATUS MtkBtifDmaService(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN First,
     if (First) {
         if (Line == MTK_BTIF_LINE_TX_DMA) Status = TxInterrupt(Dma, &Result->Claimed);
         else if (Line == MTK_BTIF_LINE_RX_DMA) Status = RxAcknowledge(Dma, &Result->Claimed);
+        else Status = TxPoll(Dma);
         if (Status != STATUS_SUCCESS) return Fail(Dma, Status);
     }
     Status = RxDrain(Dma, Rx, Capacity, Result);

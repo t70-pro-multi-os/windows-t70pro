@@ -113,6 +113,7 @@ static struct {
     unsigned ResetStuck, HardStuck, StopStuck, StopIgnored, FlushStuck, FlushClearUs, ArmRxEnable, TxHold;
     unsigned StallUs, HoldStallUs, MaxHoldStallUs, TxDmaBytes, Flushes;
     unsigned WmtTailPending, WmtTailDrained;
+    BOOLEAN DeferWmtTxBurst;
     unsigned LogOn, LogCount;
     TEST_WRITE Log[2048];
     size_t BufferLength;
@@ -429,7 +430,7 @@ VOID WRITE_REGISTER_ULONG(volatile ULONG *Address, ULONG Value)
         CHECK(Region == 1 || !(REG(2, R_EN) & 1));
         CHECK(!(Value & ~0x1ffffU) && (Value & 0xffffU) < VFF);
         *Target = Value;
-        if (Region == 1) TxConsume(FALSE);
+        if (Region == 1 && !S.DeferWmtTxBurst) TxConsume(FALSE);
         break;
     case R_RPT:
         CHECK(!(Value & ~0x1ffffU) && (Value & 0xffffU) < VFF);
@@ -2921,6 +2922,31 @@ static void TestNoReader(void)
     Release();
 }
 
+static void LeaveWmtTail(void)
+{
+    CHECK(Owner.Negotiating && Owner.Mode.Stage == MtkWmtModeReadChipId);
+    CHECK(REG(1, R_WPT) == 26U && REG(1, R_RPT) == 0 && (REG(1, R_INT_EN) & 1));
+    S.OnDelay = NULL;
+    S.DeferWmtTxBurst = FALSE;
+    TxConsume(FALSE);
+    CHECK(REG(1, R_RPT) == 24U && VffUsed(1) == 2U);
+    REG(1, R_INT_EN) &= ~1U;
+    S.LogOn = 1;
+    S.FlushClearUs = 1000U;
+}
+
+static void TestWmtTailWithInterruptMasked(void)
+{
+    Fresh();
+    S.DeferWmtTxBurst = TRUE;
+    S.OnDelay = LeaveWmtTail;
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS);
+    CHECK(S.Boots == 1 && S.WmtTailPending == 1 && S.WmtTailDrained == 1 && S.WmtReadies == 1);
+    CHECK(FindLog(0, (TEST_WRITE){1, R_FLUSH, 1}) < FindLog(0, (TEST_WRITE){1, R_INT_EN, 1}));
+    CHECK(Stop() == STATUS_SUCCESS && Halted());
+    Release();
+}
+
 static void TestModeFailure(void)
 {
     Fresh();
@@ -2962,8 +2988,8 @@ static void TestModeFailure(void)
     CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 1);
     Release();
 
-    // The 26-byte WMT request leaves a two-byte tail that never flushes. The
-    // startup poll repeats the flush up to the stock limit, without a busy wait.
+    // The 26-byte WMT request leaves a two-byte tail that never flushes.
+    // Only real IRQ deliveries consume the stock repeat limit.
     Fresh();
     S.SilentBoots = 10;
     S.FlushStuck = 1;
@@ -3486,6 +3512,7 @@ int main(void)
     TestThermal();
     TestSharedRadio();
     TestFullQueue();
+    TestWmtTailWithInterruptMasked();
     TestWmtDmaSnapshotReadOnly();
     TestModeFailure();
     TestRemoval();

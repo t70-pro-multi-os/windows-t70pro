@@ -1273,7 +1273,7 @@ static NTSTATUS NTAPI BtifVendorPass(PVOID Context)
             return Status;
         }
     }
-    BTIF_INTERRUPT_IO Io = { .Owner = Owner, .Line = MTK_BTIF_LINE_TX_DMA, .First = TRUE };
+    BTIF_INTERRUPT_IO Io = { .Owner = Owner, .Line = MTK_BTIF_LINE_NONE, .First = TRUE };
     NTSTATUS Status = BtifServiceFifo(&Io);
     if (Status != STATUS_SUCCESS) {
         BtifFault(Owner, Status);
@@ -1358,7 +1358,7 @@ static NTSTATUS NTAPI BtifRadioPass(PVOID Context)
 static NTSTATUS BtifSwitchRadio(BTIF_OWNER *Owner, BOOLEAN Enable)
 {
     BTIF_RADIO_SWITCH Switch = {
-        .Io = { .Owner = Owner, .Line = MTK_BTIF_LINE_TX_DMA, .First = TRUE }, .Enable = Enable
+        .Io = { .Owner = Owner, .Line = MTK_BTIF_LINE_NONE, .First = TRUE }, .Enable = Enable
     };
     for (;;) {
         NTSTATUS Status = STATUS_DEVICE_NOT_CONNECTED;
@@ -1377,8 +1377,7 @@ static NTSTATUS BtifSwitchRadio(BTIF_OWNER *Owner, BOOLEAN Enable)
     }
 }
 
-/* Poll as at D0 exit, which runs without interrupts. TX as well as RX, so that
- * the flush of a tail below eight bytes can end here. */
+/* Poll both DMA channels during the WMT handshake. */
 static NTSTATUS BtifStartMode(BTIF_OWNER *Owner)
 {
     MTK_CONN_BTIF_INTERFACE *Conn = &Owner->Conn;
@@ -1386,7 +1385,7 @@ static NTSTATUS BtifStartMode(BTIF_OWNER *Owner)
         NTSTATUS Status = STATUS_REQUEST_ABORTED;
         WdfWaitLockAcquire(Owner->Lock, NULL);
         if (!Owner->Removed && !Owner->Stopped) {
-            BTIF_INTERRUPT_IO Io = { .Owner = Owner, .Line = MTK_BTIF_LINE_TX_DMA,
+            BTIF_INTERRUPT_IO Io = { .Owner = Owner, .Line = MTK_BTIF_LINE_NONE,
                                      .First = TRUE, .Negotiating = TRUE };
             Status = Conn->Access(Conn->Header.Context, Owner->Token, BtifServiceFifo, &Io);
             if (Status == STATUS_SUCCESS) Owner->Negotiating = FALSE;

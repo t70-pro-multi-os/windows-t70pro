@@ -114,9 +114,9 @@ BOOLEAN MtkBtifDmaDetach(MTK_BTIF_DMA *Dma);
 /* After MtkBtifStart: _btif_tx_dma_setup then _btif_rx_dma_setup. */
 NTSTATUS MtkBtifDmaStart(MTK_BTIF_DMA *Dma);
 
-/* One bounded pass. First acknowledges Line as the stock IRQ handler does
- * (hal_tx_dma_irq_handler / the head of hal_rx_dma_irq_handler); every pass
- * then copies at most Capacity RX VFF bytes and advances RPT. */
+/* One bounded pass. The first pass services the IRQ line or, for LINE_NONE,
+ * flushes a short TX tail without touching interrupt state. Every pass then
+ * copies at most Capacity RX VFF bytes and advances RPT. */
 NTSTATUS MtkBtifDmaService(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN First,
                            UCHAR *Rx, ULONG Capacity, MTK_BTIF_DMA_SERVICE *Result);
 /* Failure-only read of the VFF pointers/counts and enable registers. */

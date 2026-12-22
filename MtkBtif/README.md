@@ -35,9 +35,10 @@ bounded passes of at most 256 bytes advance RPT and the IER is re-enabled.
 GSIV 216 runs `hal_tx_dma_irq_handler`: a tail of fewer than eight bytes is
 flushed, an empty VFF clears the flag and masks the IER, and a stale flag is
 acknowledged. After 512 returns without progress (stock `MAX_CONTINUOUS_TIMES`)
-the TX IER is masked until the next send. The bytes stay in the VFF, and the STP
-or WMT timeout decides. TX moves the `MtkBtifCore` queue into the VFF as
-`hal_dma_send_data` does, including the one retry while a flush runs.
+the TX IER is masked until the next send. Polling can flush a short tail
+while the IER is masked and leaves the interrupt flags and retry counter alone.
+TX moves the `MtkBtifCore` queue into the VFF as `hal_dma_send_data` does,
+including the one retry while a flush runs.
 
 Both lines are exclusive and level-triggered, so an ISR that returns FALSE while
 its line is raised is delivered again at once. A line that fires while the owner
