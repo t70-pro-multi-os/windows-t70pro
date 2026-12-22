@@ -145,8 +145,8 @@ UINT32 SystTimerArm(SYST_TIMER *Timer, UINT32 OneShot, UINT64 Ticks)
         SystDiagEnd(Timer->Diag);
         return SYST_STATUS_INVALID_PARAM;
     }
-    if (Ticks == 0) {
-        Ticks = 1;
+    if (Ticks < SYST_MIN_TICKS) {
+        Ticks = SYST_MIN_TICKS;
     }
     if (Ticks > SYST_MAX_TICKS) {
         /* An early wake is harmless; the HAL rearms on the next interrupt. */

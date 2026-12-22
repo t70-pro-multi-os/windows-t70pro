@@ -40,7 +40,7 @@ static void ModelWrite(void *Context, UINT32 Offset, UINT32 Value)
         if (!(M.Con & SYST_CON_EN)) M.Loaded = 0;
     } else if (Offset == SYST_VAL_OFFSET) {
         M.Val = Value;
-        M.Loaded = 1;
+        M.Loaded = Value >= 3;  /* TIMER_SYNC_TICKS: a shorter load can be lost */
         M.Expiry = M.Now + ((UINT64)Value * M.TimerScaleNum) / M.TimerScaleDen;
     }
 }
@@ -115,7 +115,11 @@ static void TestLimits(void)
 {
     SetupSyst(13000000, 13000000);
     CHECK(SystTimerArm(&T, 0, 100) == SYST_STATUS_INVALID_PARAM && D.ArmRejectCount == 1 && !M.Loaded);
-    CHECK(SystTimerArm(&T, 1, 0) == SYST_STATUS_SUCCESS && M.Val == 1);
+    for (UINT64 ticks = 0; ticks < 5; ticks++) {
+        CHECK(SystTimerArm(&T, 1, ticks) == SYST_STATUS_SUCCESS && M.Val == (ticks < 3 ? 3 : ticks));
+        Advance(4); CHECK(Line());
+        SystTimerAcknowledge(&T);
+    }
     CHECK(SystTimerArm(&T, 1, 0x1FFFFFFFFull) == SYST_STATUS_SUCCESS && M.Val == 0xFFFFFFFFu && D.ClampCount == 1);
     /* A clamped arm wakes early, never late: the HAL rearms for the rest. */
     CHECK(T.Deadline == M.Now + 0xFFFFFFFFull);

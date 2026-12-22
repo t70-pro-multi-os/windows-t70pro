@@ -43,6 +43,8 @@ typedef uint64_t UINT64;
 #define SYST_CON_IRQ_EN            0x02u
 #define SYST_CON_IRQ_CLR           0x10u
 
+/* clockevents range of stock timer-mediatek.c: TIMER_SYNC_TICKS..32 bits */
+#define SYST_MIN_TICKS             3ull
 #define SYST_MAX_TICKS             0xFFFFFFFFull
 #define SYST_DIAG_REGION_SIZE      0x100u
 
