@@ -184,6 +184,8 @@ for text in (update, stage_only, remove):
 # Only the explicit radio recovery path can request live binding, and it
 # does so for present Code 28 devices using Windows driver ranking.
 assert '"/repair-radios" set "T70INSTALLMODE=-RepairRadios"' in update
+# An unattended run waits for no key.
+assert [l for l in update.splitlines() if 'pause' in l] == ['if /i not "%~1"=="/quiet" if /i not "%~2"=="/quiet" pause']
 assert stage.count('Repair-RadioBindings $infs $flat $sys') == 1
 before('certutil.exe', 'Repair-RadioBindings $infs $flat $sys', stage)
 assert "if ($RepairRadios) {\n            Repair-RadioBindings" in stage
@@ -200,7 +202,6 @@ assert '$after[0].ConfigManagerErrorCode -eq 0' in repair and '$after[0].Service
 # may call /add-driver.
 assert '/add-driver' not in update.lower() and '/add-driver' not in remove.lower()
 assert '/add-driver' not in stage_only.lower()
-before('if ($hold) {', 'Mali 업데이트를 설치 예약에서 제외함', stage)
 before('Mali 업데이트를 설치 예약에서 제외함', '[IO.File]::Delete', stage)
 assert 'const uint DIIRFLAG_INSTALL_AS_SET = 0x40;' in stage
 assert stage.count('DiInstallDriverW(IntPtr.Zero, path, DIIRFLAG_INSTALL_AS_SET, out reboot)') == 1
@@ -211,15 +212,25 @@ before('::Copy(', 'certutil.exe', stage)
 before('certutil.exe', '::Stage($flat', stage)
 assert not any("PSScriptRoot 'Remove-Old.ps1'" in line for line in stage.splitlines())
 assert '/enum-devices' not in stage.lower()
-assert 'Get-WindowsDriver -Online' not in stage
-display_state = stage[stage.index('function Get-DisplayState'):stage.index('function Initialize-GpuTrial')]
+# The version check only reads the driver store, and runs before any change.
+assert stage.count('Get-WindowsDriver -Online') == 1
+before('Get-WindowsDriver -Online', 'Compare-DriverVer $ver $have', stage)
+before('Check-Versions $infs $setName', 'certutil.exe', stage)
+# Boot tracing is opt-in: installing a set does not touch the logger.
+assert 'Debug' not in update
+assert "'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\WMI\\GlobalLogger' -Name Start" in stage
+assert '-File "%~dp0Enable-T70Debug.ps1"\n' in (HERE / 'WoaUpdate/Enable-T70Debug.cmd').read_text()
+# Enabling starts from the saved original values, so no mode leaves flags behind.
+enable = (HERE / 'WoaUpdate/Enable-T70Debug.ps1').read_text()
+before("'Disable-T70Debug.ps1')", '$Snapshot = [pscustomobject]', enable)
+before('$Snapshot = [pscustomobject]', "SetValue('EnableKernelFlags'", enable)
+display_state = stage[stage.index('function Get-DisplayState'):stage.index('function Open-GpuParameters')]
 assert 'Get-CimInstance' not in display_state and 'Get-PnpDevice' in display_state
 assert r'SYSTEM\CurrentControlSet\Enum\ACPI\HANA678E' in stage
 assert 'Get-PnpDevice -InstanceId $id -PresentOnly' in stage
 assert 'Get-PnpDeviceProperty -InstanceId $device.InstanceId' in stage
-assert 'DEVPKEY_Device_Service' in stage and 'DEVPKEY_Device_DriverVersion' in stage
-assert 'maliwddm $version' in stage
-assert "$infs = @($infs | Where-Object { $_.File.Name -ne 'maliwddm.inf' })" in stage
+# A GPU without a driver is free for the set; a bound one whose INF is unknown is not.
+before("$service -eq 'MtkDisplay') { continue }", '현재 HANA678E 바인딩을 확인하지 못했습니다.', display_state)
 before('::Stage($flat', 'Remove-Item -LiteralPath $flat', stage)
 assert 'finally {' in stage and 'if ($LASTEXITCODE -ne 0)' in stage
 assert '[IO.File]::Copy($item.File.FullName, $copy, $false)' in stage
@@ -227,13 +238,17 @@ assert 'Get-FileHash -LiteralPath $copy' in stage
 assert 'if ($names.ContainsKey($entry.Name))' in stage
 assert 'if ($VerifyOnly)' in stage and 'exit $result' in stage
 assert 'RealTimeIsUniversal' in stage
-before('Get-DisplayState $gpuVersion', '$hold = $display.Conflict', stage)
-before('$hold = $display.Conflict', 'Initialize-GpuTrial $key (-not $display.Bound)', stage)
-before('Initialize-GpuTrial $key (-not $display.Bound)', '::Stage($flat', stage)
-before('Initialize-GpuTrial $key', '::Stage($flat', stage)
-assert "SetValue('Mt6789Probation', 3, $dword)" in stage and '$Key.Flush()' in stage
-assert 'DeleteValue(' not in stage and "SetValue('Mt6789GuardOverride'" not in stage
-assert '$f.File.DirectoryName -eq $gpu[0].File.DirectoryName' in stage
+# The trial of a new graphics driver is on the disk before Windows takes the
+# set; only Confirm-Graphics.cmd ends it (test-stage-set.py runs the rules).
+select = stage[stage.index('function Select-Graphics'):stage.index('function Confirm-Graphics')]
+before('if ($display.Conflict) { throw', 'Initialize-GpuTrial (-not $display.Bound -or $display.Order -gt 0)', select)
+before('$infs = @(Select-Graphics $packages $infs $flat)', '::Stage($flat', stage)
+trial = stage[stage.index('function Set-GpuTrial'):stage.index('function Initialize-GpuTrial')]
+assert '$key.Flush()' in trial and trial.count('DeleteValue(') == stage.count('DeleteValue(') == 1
+assert 'Mt6789GuardOverride' not in trial and stage.count('SetValue(') == 1
+assert stage.count('Set-GpuTrial @{}') == 1 and 'Set-GpuTrial @{}' in stage[stage.index('function Confirm-Graphics'):]
+assert '"/confirm-graphics" set "T70INSTALLMODE=-ConfirmGraphics"' in update
+assert (HERE / 'WoaUpdate/Confirm-Graphics.cmd').read_text().endswith('\ncall "%~dp0Install.cmd" /confirm-graphics\n')
 assert '$d.Driver -in $bound' in remove and '/force' not in remove.lower()
 # Remove-Old.ps1 exits 1 on a delete that fails (0 and 3010 are success),
 # and on a list or driver store it cannot read.

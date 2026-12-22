@@ -2,16 +2,22 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Exercise the exact input checks of the integrated Windows driver set."""
 from pathlib import Path
+import io
+import json
+import re
 import runpy
 import shlex
+import shutil
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import unittest
 
-index = runpy.run_path(str(Path(__file__).with_name('index-update.py')))['build_index']
-build_function = runpy.run_path(str(Path(__file__).with_name('build-signed-update.py')))['build']
+INDEX = runpy.run_path(str(Path(__file__).with_name('index-update.py')))
+index = INDEX['build_index']
+SIGNED = runpy.run_path(str(Path(__file__).with_name('build-signed-update.py')))
+build_function = SIGNED['build']
 
 
 class SetTests(unittest.TestCase):
@@ -50,6 +56,7 @@ class SetTests(unittest.TestCase):
         for name in ('Remove.txt', 'Remove-Old.ps1', 'Certs/T70Pro-Setup-Test-CA.cer',
                      'Certs/T70Pro-Setup-Test-Publisher.cer'):
             self.file(name)
+        self.file('Set.txt', b'Set: t70-test-1\r\n')
         self.add_driver('MtkUsb')
         self.add_driver('MtkGpio')
         self.add_driver('MtkBattery')
@@ -64,7 +71,9 @@ class SetTests(unittest.TestCase):
         base = 'Drivers/' + name + '/' + name
         content = 'CatalogFile='+name+'.cat\r\n'
         devices = {'MtkUsb': ('HANA67AC', '0.3.11.4'), 'MtkBattery': ('HANA67AE', '0.1.5.4'), 'MtkAudio': ('HANA67AD', '0.3.1.5'),
-                   'MtkGpio': ('HANA678A', '0.1.7.2'), 'MtkCameraHub': ('HANA67AB', '0.1.1.1')}
+                   'MtkGpio': ('HANA678A', '0.1.7.2'), 'MtkCameraHub': ('HANA67AB', '0.1.1.1'),
+                   'maliwddm': ('HANA678E', '1.0.94.0'), 'mtkvcu': ('HANA67C8', '1.0.94.0'),
+                   'malikm': ('HANA678E', '1.0.94.0'), 'MtkDisplay': ('HANA678E', '0.1.4.5')}
         if name in devices:
             hid, version = devices[name]
             content += f'DriverVer=12/12/2026,{version}\r\n%Description%=Install,ACPI\\{hid}\r\n'
@@ -140,7 +149,6 @@ class SetTests(unittest.TestCase):
             write(package)
 
     def test_usb_requires_output_provider(self):
-        import shutil
         folder = self.root / 'Drivers/MtkGpio'
         inf = folder / 'MtkGpio.inf'
         inf.write_bytes(inf.read_bytes().replace(b'0.1.7.2', b'0.1.7.1'))
@@ -151,7 +159,6 @@ class SetTests(unittest.TestCase):
             index(self.root)
 
     def test_charger_pair(self):
-        import shutil
         for driver, version, older in [('MtkBattery', b'0.1.5.4', b'0.1.5.3'),
                                        ('MtkUsb', b'0.3.11.4', b'0.3.11.3')]:
             inf = self.root / 'Drivers' / driver / (driver + '.inf')
@@ -191,10 +198,49 @@ class SetTests(unittest.TestCase):
         self.add_driver('HimaxTouch')
         digest, count = index(self.root)
         self.assertEqual(count, 4)
-        self.assertEqual(len(digest.splitlines()), 16)
+        self.assertEqual(len(digest.splitlines()), 17)
         self.assertEqual(digest, index(self.root)[0])
         self.file('Drivers/MtkUsb/MtkUsb.sys', b'changed')
         self.assertNotEqual(digest, index(self.root)[0])
+
+    def test_set_identity(self):
+        # The installer prints Set.txt, so the index holds it and it names the set.
+        self.assertIn(b'  Set.txt', index(self.root)[0])
+        for bad in (b'', b'name\r\n', b'Set: \r\n', b'Set: a b\r\n'):
+            self.file('Set.txt', bad)
+            with self.assertRaisesRegex(ValueError, 'does not name the set'):
+                index(self.root)
+        (self.root / 'Set.txt').unlink()
+        with self.assertRaisesRegex(ValueError, 'does not name the set'):
+            index(self.root)
+
+    def test_update_files(self):
+        data, count = INDEX['write_update_files'](self.root, 't70-woaupdate-20261222x', 'Source: Windows abc')
+        self.assertEqual(count, 3)
+        self.assertEqual((self.root / 'Files.sha256').read_bytes(), data)
+        self.assertEqual((self.root / 'Set.txt').read_bytes(), b'Set: t70-woaupdate-20261222x\r\nSource: Windows abc\r\n')
+        templates = Path(__file__).with_name('WoaUpdate')
+        self.assertEqual({p.name for p in templates.iterdir()}, set(INDEX['TEMPLATE']))
+        for name in INDEX['TEMPLATE']:
+            self.assertEqual((self.root / name).read_bytes(), (templates / name).read_bytes())
+        # Every script an update launcher starts is in the folder.
+        for launcher in templates.glob('*.cmd'):
+            for script in re.findall(r'(?:%HERE%|%~dp0)([\w-]+\.ps1)', launcher.read_text()):
+                self.assertIn(script, INDEX['TEMPLATE'])
+
+    def test_signed_set_contents(self):
+        """Every INF this set builds has its build folder; GNSS gets its stock files."""
+        for name, (folder, _) in SIGNED['PACKAGES'].items():
+            self.assertIn(folder.split('/')[0].removesuffix('-package'), SIGNED['BUILDS'], name)
+        self.assertEqual(SIGNED['PACKAGES']['MtkGnss'], ('MtkGnss-package', None))
+        commands = []
+        with TemporaryDirectory() as tmp, patch.dict(SIGNED['stage_gnss'].__globals__, {
+                'builder': lambda command, log: commands.append(shlex.split(command)) or
+                subprocess.CompletedProcess(command, 0, ''), 'on_builder': str}):
+            SIGNED['stage_gnss'](Path(tmp), 'python3', Path('/stock/vendor.img'))
+            self.assertEqual(commands[0][2:], [
+                '--report', tmp + '/build/MtkGnss/mtkgnss-verification.json',
+                '--vendor-image', '/stock/vendor.img', '--output', tmp + '/build/MtkGnss-package'])
 
     def test_mtp_service_only_package(self):
         source = Path(__file__).resolve().parents[1] / "MtkUsbMtp/MtkUsbMtpFunction.inf"
@@ -297,7 +343,6 @@ class SetTests(unittest.TestCase):
         self.assertEqual(index(self.root)[1], 4)
 
     def test_each_pmic_client_requires_spm(self):
-        import shutil
         for name, version in (("MtkButtons", "0.1.5.15"), ("MtkThermal", "0.1.6.5"),
                               ("MtkPmicWake", "0.1.0.7"), ("MtkConn", "0.1.16.26"),
                               ("MtkAudio", "0.3.3.14")):
@@ -362,26 +407,64 @@ class SetTests(unittest.TestCase):
 
     def test_gpu_contract(self):
         self.add_driver('maliwddm')
+        with self.assertRaisesRegex(ValueError, 'ship both'):
+            index(self.root)
+        self.add_driver('mtkvcu')
         with self.assertRaisesRegex(ValueError, 'requires MtkSpm'):
             index(self.root)
         self.add_driver('MtkSpm')
-        self.assertEqual(index(self.root)[1], 5)
+        self.assertEqual(index(self.root)[1], 6)
         (self.root / 'Drivers/maliwddm/malivk.json').unlink()
         with self.assertRaisesRegex(ValueError, 'Incomplete GPU'):
             index(self.root)
 
-    def test_gpu_excludes_compute_only(self):
+    def test_graphics_only_set(self):
+        # The two packages of one build, for a Windows that has the other drivers.
+        for name in ('MtkUsb', 'MtkGpio', 'MtkBattery'):
+            shutil.rmtree(self.root / 'Drivers' / name)
         self.add_driver('maliwddm')
+        with self.assertRaisesRegex(ValueError, 'requires MtkGpio'):
+            index(self.root)
+        self.add_driver('mtkvcu')
+        self.assertEqual(index(self.root)[1], 2)
         self.add_driver('MtkSpm')
+        with self.assertRaisesRegex(ValueError, 'requires MtkGpio'):
+            index(self.root)
+
+    def test_one_driver_for_the_gpu(self):
+        self.add_driver('MtkDisplay')
+        self.assertEqual(index(self.root)[1], 4)
+        self.add_driver('mtkvcu')
+        self.add_driver('MtkSpm')
+        self.add_driver('maliwddm')
+        with self.assertRaisesRegex(ValueError, 'Conflicting display providers: mtkdisplay.inf, maliwddm.inf'):
+            index(self.root)
+        shutil.rmtree(self.root / 'Drivers/MtkDisplay')
+        self.assertEqual(index(self.root)[1], 6)
         self.add_driver('malikm')
         with self.assertRaisesRegex(ValueError, 'Conflicting'):
             index(self.root)
-
-    def test_no_other_display(self):
-        self.add_driver('MtkDisplay')
-        self.add_driver('maliwddm')
-        with self.assertRaisesRegex(ValueError, 'Conflicting'):
+        shutil.rmtree(self.root / 'Drivers/maliwddm')
+        with self.assertRaisesRegex(ValueError, 'Conflicting display providers: malikm.inf'):
             index(self.root)
+
+    def test_graphics_source(self):
+        # tools/build-mt6789-arm64.py's source.json names the build in Set.txt.
+        source = SIGNED['gpu_source']
+        self.assertIsNone(source(self.root))
+        record = {'commit': 'ab' * 20, 'dirty': False, 'build': 94, 'user_mode': 'cd' * 6}
+        self.file('source.json', json.dumps(record).encode())
+        self.assertEqual(source(self.root), 'Graphics: wddm-mali-g52 abababababab build 94, user-mode files cdcdcdcdcdcd')
+        self.file('source.json', json.dumps(dict(record, dirty=True)).encode())
+        self.assertIn(' build 94 with uncommitted changes, ', source(self.root))
+
+    def test_graphics_only_needs_its_packages(self):
+        argv = ['build-signed-update.py', '--name', 't70-graphics-x', '--iso', 'x', '--sign-dir', 'x', '--graphics-only']
+        with patch('sys.argv', argv), patch('sys.stderr', io.StringIO()) as error, \
+                patch.dict(SIGNED['main'].__globals__, {'builder': None, 'on_builder': str}):  # nothing runs
+            with self.assertRaises(SystemExit):
+                SIGNED['main']()
+        self.assertIn('--graphics-only needs --gpu-drivers', error.getvalue())
 
 
 if __name__ == '__main__':

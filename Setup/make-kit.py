@@ -857,7 +857,8 @@ def main():
         (out / 'firmware-driver-pair.json').write_text(json.dumps(pairing, indent=2) + '\n')
         if a.require_all and {'HANA67AC', 'HANA67AE'} <= ids:
             update = runpy.run_path(str(HERE / 'index-update.py'))
-            _, count = update['write_update_files'](payload)
+            _, count = update['write_update_files'](
+                payload, out.resolve().name, f"Boot image SHA-256: {pairing['boot_b_sha256']}")
             if count != len(packages):
                 die('update index package count differs from the release')
 

@@ -16,6 +16,9 @@ Pass `--gpu-drivers <directory>` to include the T70 packages from the same
 wddm-mali-g52 CI build. Place the `maliwddm` and `mtkvcu` directories in that
 directory. The update uses this project's signing certificate for both packages.
 
+GNSS 꾸러미의 순정 파일(`libmnl.so`, `MNL_Config.xml`)은 순정 vendor_a 이미지에서
+꺼내 SHA-256을 확인한다. 이미지 위치는 `--stock-vendor`로 바꾼다. 세트 이름과
+출처는 `Set.txt`에 들어가고 설치기가 보여 준다.
 
 결과는 빌더의 `~/out/<name>/WoaUpdate`와 `build-report.json`(커밋, 패키지 버전)이다.
 빌드 중간물과 서명 작업 폴더는 성공하면 지우고, 실패하면 원인 확인용으로 남긴다.

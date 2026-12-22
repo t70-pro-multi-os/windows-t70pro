@@ -51,6 +51,8 @@ class UsbKitTests(unittest.TestCase):
         self.auto_boot.write_bytes(b"automatic USB role fixture")
         for name, hid in SETUP_MODELS.items():
             self.package(name, "ACPI\\" + hid, name + ".sys")
+        # MtkBattery reaches the PMIC through the MtkSpm service.
+        self.package("MtkSpm", "ACPI\\HANA679A", "MtkSpm.sys")
         for name, (model, filename) in kit.USB_ROLE_PACKAGES.items():
             self.package(name, model, filename)
         mtp = self.package("MtkUsbMtp", kit.MTP_ID, "T70UsbMtp.exe",
@@ -80,7 +82,7 @@ DriverVer=12/16/2026,9.0.0.0
         return inf
 
     def firmware(self, path, gpu_accelerated=False, features=None, installed_hashes=None):
-        ids = set(SETUP_MODELS.values())
+        ids = {*SETUP_MODELS.values(), "HANA679A"}
         data = path.read_bytes()
         automatic = data == self.auto_boot.read_bytes()
         if automatic or data == self.windows_boot.read_bytes():

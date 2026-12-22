@@ -15,15 +15,20 @@ set is copied to the tablet's shared partition and checked there.
 --sign-dir holds T70ROOT.cer, T70TEST.cer, T70TEST.pfx, T70TEST.pass and tools/
 (signtool.exe, makecat.exe, import-test-cert.exe). It stays outside the
 repository, the USB stick and the tablet. <out> is ~/out/<name> on the builder.
-Use --gpu-drivers with a directory containing the two T70 packages
-(maliwddm and mtkvcu) from the same wddm-mali-g52 CI build.
+The GNSS package takes libmnl.so and MNL_Config.xml from the stock vendor image
+(--stock-vendor, checked by SHA-256 in stage-gnss-package.py).
+Use --gpu-drivers with a directory containing the two T70 packages (maliwddm and
+mtkvcu) of one wddm-mali-g52 build: of its CI, or of its tools/build-mt6789-arm64.py,
+whose source.json then goes into Set.txt and the report. With --graphics-only the
+set is these two packages alone, for a Windows that has the other drivers.
 """
-import argparse, hashlib, json, re, shlex, shutil, subprocess, sys, tempfile, time
+import argparse, hashlib, json, re, runpy, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 SETUP = Path(__file__).resolve().parent
 REPO = SETUP.parents[1]
 MOUNT = Path.home() / "OrbStack/builder"
+INDEX = runpy.run_path(str(SETUP / "index-update.py"))
 
 # Build folder: the command, relative to the repository root.
 BUILDS = {
@@ -38,6 +43,7 @@ BUILDS = {
     "MtkBtif": ["Windows/MtkBtif/build.py", "--prototype"],
     "MtkSensors": ["Windows/MtkSensors/build.py"],
     "MtkFm": ["Windows/MtkFm/build.py"],
+    "MtkGnss": ["Windows/MtkGnss/build.py"],
     "MtkCamera": ["Windows/MtkCamera/build.py"],
 }
 # Package: its build folder, and an INF taken from the repository instead.
@@ -52,12 +58,10 @@ PACKAGES = {
     "MtkAudio": ("MtkAudio/package", None), "MtkConn": ("MtkConn", None),
     "MtkWlan": ("MtkWlan", None), "MtkBtif": ("MtkBtif", None),
     "MtkSensors": ("MtkSensors", None), "MtkFm": ("MtkFm", None),
+    "MtkGnss": ("MtkGnss-package", None),
     "MtkCameraHub": ("MtkCamera/MtkCameraHub", None), "MtkCamera": ("MtkCamera/MtkCamera", None),
 }
 GPU_IDS = {"maliwddm": "HANA678E", "mtkvcu": "HANA67C8"}
-TEMPLATE = ("Install.cmd", "README.md", "Remove-Old.ps1", "Stage-Set.ps1",
-            "Enable-T70Debug.ps1", "Enable-T70Watchdog.cmd", "Collect-T70Debug.cmd", "Collect-T70Debug.ps1",
-            "Disable-T70Debug.cmd", "Disable-T70Debug.ps1")
 
 
 def die(message):
@@ -120,6 +124,17 @@ def gpu_packages(root):
     return packages
 
 
+def gpu_source(root):
+    """The line for Set.txt from the source.json beside the packages, if there is one."""
+    path = root / "source.json"
+    if not path.is_file():
+        return None
+    source = json.loads(path.read_text())
+    return (f"Graphics: wddm-mali-g52 {source['commit'][:12]} build {source['build']}"
+            + (" with uncommitted changes" if source["dirty"] else "")
+            + f", user-mode files {source['user_mode']}")
+
+
 def build(out, python, stock):
     repo = on_builder(REPO)
     # The AW88261 amplifiers play only with their register profile: the stock
@@ -142,6 +157,17 @@ def build(out, python, stock):
         if result.returncode:
             die(f"{folder} failed; see {out / 'build' / (folder + '.log')}\n"
                 + "\n".join(result.stdout.splitlines()[-8:]))
+
+
+def stage_gnss(out, python, vendor):
+    """Add the stock engine files to the built GNSS driver."""
+    result = builder(shlex.join([
+        python, f"{on_builder(REPO)}/Windows/MtkGnss/stage-gnss-package.py",
+        "--report", on_builder(out / "build/MtkGnss/mtkgnss-verification.json"),
+        "--vendor-image", on_builder(vendor), "--output", on_builder(out / "build/MtkGnss-package")]),
+        out / "build/MtkGnss-package.log")
+    if result.returncode:
+        die("GNSS package: " + result.stdout.strip())
 
 
 def assemble(out, stock, packages):
@@ -197,22 +223,15 @@ def sign(out, iso, sign_dir, packages):
     return signed
 
 
-def kit(out, signed, packages):
+def kit(out, signed, packages, name, details):
     update = out / "WoaUpdate"
     (update / "Certs").mkdir(parents=True)
-    for name in TEMPLATE:
-        shutil.copy2(SETUP / "WoaUpdate" / name, update / name)
-    (update / "Remove.txt").write_bytes(b"")
-    for name in ("T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer"):
-        shutil.copy2(signed / name, update / "Certs" / name)
-    for name in packages:
-        shutil.copytree(signed / name, update / "Drivers" / name)
-    index = [sys.executable, "-I", "-B", SETUP / "index-update.py", update]
-    for argv in (index, index + ["--check"]):
-        result = subprocess.run(argv, text=True, capture_output=True)
-        if result.returncode:
-            die("index-update.py: " + (result.stderr or result.stdout).strip())
-    print(result.stdout.strip().splitlines()[-1], flush=True)
+    for cert in ("T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer"):
+        shutil.copy2(signed / cert, update / "Certs" / cert)
+    for package in packages:
+        shutil.copytree(signed / package, update / "Drivers" / package)
+    data, count = INDEX["write_update_files"](update, name, *details)
+    print(f"{count} packages, {len(data.splitlines())} verified files", flush=True)
     return update
 
 
@@ -242,12 +261,19 @@ def main():
                         default=REPO.parent / "analysis/stock-binaries/vendor_a_firmware",
                         help="stock vendor firmware for files the INFs list but no build makes "
                              "(FM patches, the speaker amplifier profile)")
+    parser.add_argument("--stock-vendor", type=Path,
+                        default=REPO.parents[1] / "work/halium-16/vendor/teclast/t70pro/images/vendor.img",
+                        help="stock vendor_a erofs image with the GNSS engine files")
     parser.add_argument("--gpu-drivers", type=Path,
-                        help="directory containing the T70 maliwddm and mtkvcu CI packages")
+                        help="directory containing the T70 maliwddm and mtkvcu packages of one build")
+    parser.add_argument("--graphics-only", action="store_true",
+                        help="only the --gpu-drivers packages, for a Windows that has the other drivers")
     parser.add_argument("--tablet", help="ssh destination; copy the set to its shared partition")
     args = parser.parse_args()
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", args.name):
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", args.name):
         parser.error("--name must be a plain folder name")
+    if args.graphics_only and not args.gpu_drivers:
+        parser.error("--graphics-only needs --gpu-drivers")
     home = builder("echo $HOME").stdout.strip()
     out = MOUNT / home.lstrip("/") / "out" / args.name
     if out.is_symlink():
@@ -256,9 +282,10 @@ def main():
         path = out / name
         if path.exists() or path.is_symlink():
             parser.error(f"{path} exists")
-    packages = dict(PACKAGES)
+    packages, graphics = {} if args.graphics_only else dict(PACKAGES), None
     if args.gpu_drivers:
         packages.update(gpu_packages(args.gpu_drivers.resolve()))
+        graphics = gpu_source(args.gpu_drivers.resolve())
     for path in (args.iso, args.sign_dir / "T70TEST.pfx", args.sign_dir / "tools/signtool.exe"):
         if not path.is_file():
             parser.error(f"missing {path}")
@@ -271,13 +298,21 @@ def main():
     dirty = bool(subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", REPO, "status", "--porcelain"],
                                 text=True, capture_output=True).stdout.strip())
     stock = args.stock_firmware.resolve()
-    if not (stock / "aw882xx_acf.bin").is_file():
-        parser.error(f"missing {stock / 'aw882xx_acf.bin'}")
+    for path in () if args.graphics_only else (stock / "aw882xx_acf.bin", args.stock_vendor):
+        if not path.is_file():
+            parser.error(f"missing {path}")
     (out / "build").mkdir(parents=True)
-    build(out, args.builder_python, stock)
+    if not args.graphics_only:
+        build(out, args.builder_python, stock)
+        stage_gnss(out, args.builder_python, args.stock_vendor)
     versions = assemble(out, stock, packages)
-    update = kit(out, sign(out, args.iso.resolve(), args.sign_dir.resolve(), packages), packages)
-    report = {"commit": head, "windows_commit": windows, "uncommitted_changes": dirty, "packages": versions,
+    signed = sign(out, args.iso.resolve(), args.sign_dir.resolve(), packages)
+    update = kit(out, signed, packages, args.name, [
+        time.strftime("Built: %Y-%m-%d %H:%M %z"),
+        f"Source: Mu-Silicium {head[:12]}, Windows {windows[:12]}" + (" with uncommitted changes" if dirty else ""),
+        *([graphics] if graphics else [])])
+    report = {"commit": head, "windows_commit": windows, "uncommitted_changes": dirty, "graphics": graphics,
+              "packages": versions,
               "files_sha256": hashlib.sha256((update / "Files.sha256").read_bytes()).hexdigest()}
     (out / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
     for name in ("build", "unsigned", "signed", "sign.log"):

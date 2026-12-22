@@ -8,6 +8,13 @@ import re
 import shutil
 
 
+# The launcher, its helpers and the opt-in debug tools of every update folder.
+TEMPLATE = ("Install.cmd", "Confirm-Graphics.cmd", "README.md", "Remove-Old.ps1", "Stage-Set.ps1",
+            "Enable-T70Debug.cmd", "Enable-T70Debug.ps1", "Enable-T70Watchdog.cmd",
+            "Collect-T70Debug.cmd", "Collect-T70Debug.ps1",
+            "Disable-T70Debug.cmd", "Disable-T70Debug.ps1")
+
+
 BINDINGS = {
     "mtkusb.inf": ("HANA67AC", (0, 3, 11, 4)),
     "mtkbattery.inf": ("HANA67AE", (0, 1, 5, 4)),
@@ -35,6 +42,19 @@ AUX_CAMERA_BINDINGS = {
 }
 
 
+def write_set(root, name, *details):
+    """Set.txt: the set's name and origin, which Stage-Set.ps1 prints and logs."""
+    text = "".join(line + "\r\n" for line in (f"Set: {name}", *details))
+    (root / "Set.txt").write_bytes(text.encode("ascii"))
+    check_set(root / "Set.txt")
+
+
+def check_set(path):
+    if (path.is_symlink() or not path.is_file()
+            or not re.match(rb"Set: [A-Za-z0-9._-]{1,64}\r\n", path.read_bytes())):
+        raise ValueError("Set.txt does not name the set")
+
+
 def build_index(root):
     base = root / "Drivers"
     cert_dirs = [path for path in root.iterdir() if path.name.casefold() == "certs"]
@@ -43,7 +63,8 @@ def build_index(root):
     certs, = cert_dirs
     if not certs.is_dir() or certs.is_symlink():
         raise ValueError("Invalid Certs directory")
-    files = [root / "Remove-Old.ps1", root / "Remove.txt"]
+    files = [root / "Remove-Old.ps1", root / "Remove.txt", root / "Set.txt"]
+    check_set(files[-1])
     expected = {"T70Pro-Setup-Test-CA.cer", "T70Pro-Setup-Test-Publisher.cer"}
     if (base / "MtkSystTimer" / "MtkSystTimer.inf").is_file():
         expected.update({"T70HALROOT.cer", "T70HALEXT.cer"})
@@ -53,6 +74,7 @@ def build_index(root):
     seen = {}
     camera_bindings = {}
     pmic_versions = {}
+    gpu_drivers = []
     count = 0
     for package in sorted(base.iterdir()):
         if not package.is_dir() or package.is_symlink() or not re.fullmatch(r"[a-zA-Z0-9_-]+", package.name):
@@ -104,7 +126,9 @@ def build_index(root):
         if name in PMIC_CLIENT_VERSIONS or name in {"mtkspm.inf", "mtkmdm.inf"}:
             version = re.search(r"(?im)^\s*DriverVer\s*=\s*[^,\n]+,\s*(\d+\.\d+\.\d+\.\d+)\s*$", text)
             pmic_versions[name] = tuple(map(int, version[1].split("."))) if version else ()
-        graphics = inf.name.casefold() == "maliwddm.inf"
+        if re.search(r"(?im)^[^;\n]*ACPI\\HANA678E\b", text):
+            gpu_drivers.append(name)
+        graphics = name == "maliwddm.inf"
         if graphics:
             sources = re.search(r"^\[SourceDisksFiles\]\s*(.*?)(?=^\[|\Z)",
                                 text, re.I | re.S | re.M)
@@ -136,20 +160,27 @@ def build_index(root):
                 if not (path.suffix.lower() == ".bin" or paired_host) or path.read_bytes() != previous.read_bytes():
                     raise ValueError(f"Filename collision in a single set: {path.name}")
             files.append(path)
-    if "mtkgpio.inf" not in seen:
-        raise ValueError("USB power control requires MtkGpio 0.1.7.2 or later")
-    if "mtkusb.inf" not in seen:
-        raise ValueError("MtkUsb is missing")
-    if "mtkbattery.inf" not in seen:
-        raise ValueError("Type-C power requires MtkBattery with the BAT0 charger interface")
+    # A graphics set is the display and the video driver of one build, for a
+    # Windows that has the other drivers.
+    graphics_only = {name for name in seen if name.endswith(".inf")} == {"maliwddm.inf", "mtkvcu.inf"}
+    if not graphics_only:
+        if "mtkgpio.inf" not in seen:
+            raise ValueError("USB power control requires MtkGpio 0.1.7.2 or later")
+        if "mtkusb.inf" not in seen:
+            raise ValueError("MtkUsb is missing")
+        if "mtkbattery.inf" not in seen:
+            raise ValueError("Type-C power requires MtkBattery with the BAT0 charger interface")
     if any(pmic_versions.get(name, ()) >= minimum
            for name, minimum in PMIC_CLIENT_VERSIONS.items()):
         if pmic_versions.get("mtkspm.inf", ()) < PMIC_PROVIDER_VERSION:
             raise ValueError("PMIC clients require MtkSpm 0.1.2.13 or later")
+    # GPU0 takes one driver: maliwddm, or the display-only MtkDisplay.
+    if len(gpu_drivers) > 1 or not {"maliwddm.inf", "mtkdisplay.inf"}.issuperset(gpu_drivers):
+        raise ValueError("Conflicting display providers: " + ", ".join(gpu_drivers))
     if "maliwddm.inf" in seen:
-        if seen.keys() & {"mtkdisplay.inf", "mtkmali.inf", "mtkmaliboard.inf", "mtkmalisoc.inf", "malikm.inf"}:
-            raise ValueError("Conflicting display providers")
-        if "mtkspm.inf" not in seen:
+        if "mtkvcu.inf" not in seen:
+            raise ValueError("maliwddm and mtkvcu are one build; ship both")
+        if "mtkspm.inf" not in seen and not graphics_only:
             raise ValueError("GPU package requires MtkSpm")
     if "mtkconn.inf" in seen and "mtkwlan.inf" not in seen:
         # WLAN interface 3: the ISR masks WPDMA_INT_MSK and only MtkWlan re-arms it.
@@ -181,11 +212,12 @@ def build_index(root):
     return ("\r\n".join(rows) + "\r\n").encode("ascii"), count
 
 
-def write_update_files(root):
+def write_update_files(root, name, *details):
     """Add the existing-Windows launcher to a signed driver payload."""
     templates = Path(__file__).resolve().parent / "WoaUpdate"
-    for name in ("Install.cmd", "Stage-Set.ps1", "Remove-Old.ps1", "README.md"):
-        shutil.copyfile(templates / name, root / name)
+    for file in TEMPLATE:
+        shutil.copyfile(templates / file, root / file)
+    write_set(root, name, *details)
     (root / "Remove.txt").write_bytes(b"# No automatic driver removal.\r\n")
     data, count = build_index(root)
     (root / "Files.sha256").write_bytes(data)
