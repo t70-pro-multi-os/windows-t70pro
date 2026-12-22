@@ -15,14 +15,19 @@ static struct {
     uint32_t Cam[MtkCamRegions][0x3000];
     int Hang;                 /* camera access with the domain off */
     int DisplayOff, NeverOn, LeaseBusError;
+    int LeaseRefused;         /* the lease provider sleeps: no access reaches a register */
+    unsigned ProtectLost;     /* bus protection set writes that do not take */
+    uint32_t ProtectNoAck;    /* protection bits that are never acknowledged */
+    int Unprotected;          /* the domain was isolated or switched off with its bus open */
     unsigned StatusLag;       /* microseconds before PWR status follows PWR_CON */
     unsigned PendingUs;
     int SensorPort; uint32_t SensorDt, SensorWc;   /* port with a streaming sensor or -1 */
     unsigned TgBusyUs;        /* TG stays busy this long after VF off */
     int DmaBusy;              /* SW_CTL never reports the DMA idle */
     /* CAMSV2: TG frame counter, FBC buffer count, and the buffer address the
-     * running frame was given at its start (0: the frame is dropped) */
-    uint8_t TgFrame; unsigned Queued, Drops; uint32_t Latched;
+     * running frame was given at its start (0: the frame is dropped) with the
+     * address of its frame header (0: the header is off) */
+    uint8_t TgFrame; unsigned Queued, Drops; uint32_t Latched, LatchedHeader;
     int CountAtEnd;           /* the frame counter moves at the end of a frame */
     int QueueAtStart;         /* the count takes in RCNT_INC at the next start of frame */
     unsigned Late;            /* buffers waiting for that */
@@ -63,23 +68,33 @@ static int Fault(void) { return M.FailWriteAt && ++M.Writes == M.FailWriteAt; }
 static int LeaseRead(void *Ctx, unsigned R, unsigned O, uint32_t *V)
 {
     (void)Ctx; CHECK(R < 3 && O < 0x1000 && !(O & 3));
+    if (M.LeaseRefused) return 1;
     *V = M.LeaseBusError ? 0xFFFFFFFFu : *L(R, O); return 0;
 }
 static int LeaseWrite(void *Ctx, unsigned R, unsigned O, uint32_t V)
 {
     (void)Ctx; CHECK(R < 3 && O < 0x1000 && !(O & 3));
-    if (Fault()) return 1;
+    if (M.LeaseRefused || Fault()) return 1;
     Log(1, R, O, V);
     if (R == MtkCamLeaseSpm) {
+        uint32_t Old = *L(R, 0x35C);
         if (O == 0) { CHECK((V & 0xFFFF0000u) == 0x0B160000u); *L(R, O) = V & 0xFFFFu; return 0; }
         CHECK(O == 0x35C);
-        *L(R, O) = (V & ~(1u << 12)) | (*L(R, O) & (1u << 12));
+        /* Stock isolates the domain and takes its power only behind the
+         * acknowledged bus protection (scpsys_power_off). */
+        if ((((V & ~Old) & 2u) || ((Old & ~V) & 0xCu)) && (*L(MtkCamLeaseInfra, 0x2EC) & 0xFu) != 0xFu) M.Unprotected = 1;
+        *L(R, O) = (V & ~(1u << 12)) | (Old & (1u << 12));
         if (M.StatusLag) M.PendingUs = M.StatusLag; else ApplyPower();
         return 0;
     }
     if (R == MtkCamLeaseInfra) {
+        /* SET and CLR act on the enable (0x2D0); the status (0x2EC) is the
+         * acknowledge. */
         CHECK(O == 0x2D4 || O == 0x2D8); CHECK(V && !(V & ~0xFu));
-        if (O == 0x2D4) *L(R, 0x2EC) |= V; else *L(R, 0x2EC) &= ~V;
+        if (O == 0x2D8) *L(R, 0x2D0) &= ~V;
+        else if (M.ProtectLost) M.ProtectLost--;
+        else *L(R, 0x2D0) |= V;
+        *L(R, 0x2EC) = *L(R, 0x2D0) & ~M.ProtectNoAck;
         return 0;
     }
     /* TOPCKGEN: only SET/CLR aliases and the update registers. */
@@ -122,6 +137,7 @@ static inline void CamsvSof(void)
     M.Queued += M.Late; M.Late = 0;
     if (!M.CountAtEnd) M.TgFrame++;
     M.Latched = M.Queued ? *Cr(MtkCamCamsv, 0x420) : 0;
+    M.LatchedHeader = M.Latched && (*Cr(MtkCamCamsv, 0x800) & 1u) ? *Cr(MtkCamCamsv, 0x804) : 0;
     if (!M.Queued) M.Drops = (M.Drops + 1) & 0x7F;
     *Cr(MtkCamCamsv, 0x1C) |= 1u << 6;
 }
@@ -174,7 +190,7 @@ static void Reset(void)
     *L(MtkCamLeaseSpm, 0x16C) = *L(MtkCamLeaseSpm, 0x170) = 1u << 21;   /* DISP on */
     *L(MtkCamLeaseSpm, 0x35C) = 0x112;                                  /* ISO, CLK_DIS, SRAM_PDN */
     *L(MtkCamLeaseSpm, 0x35C) |= 1u << 12;
-    *L(MtkCamLeaseInfra, 0x2EC) = 0xF;
+    *L(MtkCamLeaseInfra, 0x2D0) = *L(MtkCamLeaseInfra, 0x2EC) = 0xF;
     *L(MtkCamLeaseTopckgen, 0x030) = (1u << 23) | 0x01000000u;          /* CAM_SEL gated, neighbour field */
     *L(MtkCamLeaseTopckgen, 0x050) = 1u << 31;
     *L(MtkCamLeaseTopckgen, 0x060) = (1u << 7) | (1u << 15) | (1u << 23) | 0x40000000u;

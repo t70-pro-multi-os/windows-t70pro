@@ -99,6 +99,19 @@ typedef struct {
  * convertTgEnum2CamMux in libcam.halsensor.so). */
 #define MTK_CAM_CAM_MUX 5u
 
+/* CAMSV writes a frame header beside every image (DMAO_NORMALSV_B::_enable,
+ * libimageio_plat_drv.so 0x10da90); the stock HAL gives it this many bytes
+ * (capibility::GetCapibility_drv, 0x1b42b4). A frame buffer holds the image,
+ * Stride * Height bytes, and the header right behind it. */
+#define MTK_CAM_FRAME_HEADER_BYTES 64u
+
+/* LK's devinfo table as the firmware passes it on (ACPI \_SB.DVIF, a copy of
+ * /chosen atag,devinfo): a count of 220 and that many words, little endian.
+ * The stock HAL reads the same bytes and takes the word at 0x1A8 + 4n as the
+ * termination trim of CSI port n (SeninfDrvImp::init, libcam.halsensor.so
+ * 0x558c0; getCsiEfuseData, 0x5e8c0). */
+#define MTK_CAM_DEVINFO_BYTES 884u
+
 /* Interrupt result bits. CLAIMED: the CAMSV raised the line and the read
  * acknowledged it (or the source was masked); the ISR returns TRUE even when
  * no event bit is set. */
@@ -113,6 +126,7 @@ typedef struct {
     MTK_CAM_SOC_IO Io;
     int Powered, Streaming, MclkOn[5];
     int PowerStarted;         /* CAM PWR_CON or CAM_SEL touched: PowerOff unwinds */
+    uint32_t CsiTrim[3];      /* per port; 0: the part has no trim, the PHY keeps its default */
     MTK_CAM_STREAM Stream;
     MTK_CAM_STAGE Stage, FailedStage;
     MTK_CAM_STATUS FailedStatus;
@@ -122,9 +136,15 @@ typedef struct {
 } MTK_CAM_SOC;
 
 MTK_CAM_STATUS MtkCamSocInitialize(MTK_CAM_SOC *Soc, const MTK_CAM_SOC_IO *Io);
+/* Takes the CSI termination trims from a devinfo table. Returns 0, and keeps
+ * every port on the default, when Data is not that table. */
+int MtkCamSocSetDevinfo(MTK_CAM_SOC *Soc, const uint8_t *Data, uint32_t Bytes);
 /* CAM power domain, camera clocks, SMI larb in physical bypass. On failure
  * call MtkCamSocPowerOff to unwind the partial sequence. */
 MTK_CAM_STATUS MtkCamSocPowerOn(MTK_CAM_SOC *Soc);
+/* Reads the domain status first and touches the camera blocks only while the
+ * domain is on. When that read fails (the lease is refused while its provider
+ * sleeps) nothing is written and the state stays for a later call. */
 MTK_CAM_STATUS MtkCamSocPowerOff(MTK_CAM_SOC *Soc);
 /* 24 MHz sensor clock from CAMTG mux Tg (1..4). The pin function is muxed by
  * the caller (MsftFunctionConfig). */
@@ -137,9 +157,9 @@ MTK_CAM_STATUS MtkCamSocValidate(const MTK_CAM_STREAM *Stream);
 MTK_CAM_STATUS MtkCamSocStartReceiver(MTK_CAM_SOC *Soc, const MTK_CAM_STREAM *Stream);
 /* CAMSV TG and IMGO DMA with the first buffer queued (MtkCamSocArm). */
 MTK_CAM_STATUS MtkCamSocStartCapture(MTK_CAM_SOC *Soc, uint32_t Address, uint8_t *Frame);
-/* Queues the buffer at Address (below 4 GiB, 16-byte aligned) for the next
- * frame that starts. *Frame is the frame counter right after that. Without a
- * queued buffer CAMSV drops the frame. */
+/* Queues the buffer at Address (below 4 GiB, 16-byte aligned, image and
+ * frame header) for the next frame that starts. *Frame is the frame counter
+ * right after that. Without a queued buffer CAMSV drops the frame. */
 MTK_CAM_STATUS MtkCamSocArm(MTK_CAM_SOC *Soc, uint32_t Address, uint8_t *Frame);
 /* Buffers queued and not filled yet, and the 8-bit counter of started frames. */
 MTK_CAM_STATUS MtkCamSocQueue(MTK_CAM_SOC *Soc, uint32_t *Count, uint8_t *Frame);

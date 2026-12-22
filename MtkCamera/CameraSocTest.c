@@ -62,16 +62,117 @@ static void TestPowerOn(void)
     CHECK(M.DelayTotal >= 50);
     CHECK(MtkCamSocPowerOn(&S) == MtkCamInvalid);
 
+    unsigned Off = M.LogCount;
     CHECK(MtkCamSocPowerOff(&S) == MtkCamOk);
-    CHECK(!M.Hang && !S.Powered && !S.PowerStarted);
+    CHECK(!M.Hang && !M.Unprotected && !S.Powered && !S.PowerStarted);
     CHECK((*L(MtkCamLeaseSpm, 0x35C) & 0x11F) == 0x112);
     CHECK(!(*L(MtkCamLeaseSpm, 0x16C) & (1u << 23)) && !(*L(MtkCamLeaseSpm, 0x170) & (1u << 23)));
     CHECK(*L(MtkCamLeaseInfra, 0x2EC) == 0xF);
     CHECK(*L(MtkCamLeaseTopckgen, 0x030) & (1u << 23));
     CHECK((*L(MtkCamLeaseTopckgen, 0x0B0) & ((1u << 23) | (1u << 31))) == ((1u << 23) | (1u << 31)));
-    unsigned Set5 = Find(1, MtkCamLeaseInfra, 0x2D4, 0x5, 0), SetA = Find(1, MtkCamLeaseInfra, 0x2D4, 0xA, 0);
-    CHECK(Set5 != ~0u && SetA != ~0u && Set5 < SetA);
+    /* Stock scpsys_power_off (mtk-scpsys.c:792): bus protection in table
+     * order, SRAM, then the larb clocks; ISO, RST_B, CLK_DIS; ON, then ON_2ND
+     * once the first status is clear; the domain clock last. Each PWR_CON
+     * write changes one bit. */
+    {
+        static const uint32_t Pwr[] = {0x10D, 0x10F, 0x10E, 0x11E, 0x11A, 0x112};
+        unsigned Set5 = Find(1, MtkCamLeaseInfra, 0x2D4, 0x5, Off), SetA = Find(1, MtkCamLeaseInfra, 0x2D4, 0xA, Off);
+        unsigned Gate = Find(0, MtkCamCamsys, 4, 5u, Off), At = SetA, Count = 0;
+        CHECK(Find(0, MtkCamCamsys, 4, 0x80DC0u, Off) < Set5 && Set5 < SetA);
+        for (unsigned I = Off; I < M.LogCount; I++)
+            if (M.Log[I].Lease && M.Log[I].Region == MtkCamLeaseSpm) {
+                CHECK(Count < 6 && (M.Log[I].Value & 0x11F) == Pwr[Count] && I > At);
+                if (Count == 0) CHECK(I < Gate);
+                if (Count == 1) CHECK(I > Gate);
+                At = I; Count++;
+            }
+        CHECK(Count == 6 && Find(1, MtkCamLeaseTopckgen, 0x034, 1u << 23, Off) > At);
+        CHECK(Find(1, MtkCamLeaseTopckgen, 0x034, 1u << 23, Off) == M.LogCount - 1);
+    }
     CHECK(MtkCamSocPowerOff(&S) == MtkCamOk);
+}
+
+/* What the hub's power-down at D0 exit meets when the lease provider sleeps
+ * first, and what follows. */
+static void TestPowerOffLeftover(void)
+{
+    MTK_CAM_SOC S; unsigned Before, I;
+    for (unsigned Lost = 0; Lost < 2; Lost++) {
+        Reset(); MtkCamSocInitialize(&S, &Io);
+        CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+        /* Refused: nothing is written and the state stays. */
+        M.LeaseRefused = 1; Before = M.LogCount;
+        CHECK(MtkCamSocPowerOff(&S) == MtkCamIoError && S.Powered && S.PowerStarted && M.LogCount == Before && !M.Hang);
+        CHECK(S.FailedStage == MtkCamStagePowerOff && S.FailedStatus == MtkCamIoError);
+        CHECK(MtkCamSocPowerOn(&S) == MtkCamInvalid && M.LogCount == Before);
+        if (Lost) {
+            /* The domain lost its power in the meantime: no camera block is
+             * touched, and the next power-on finds the stock off state. */
+            *L(MtkCamLeaseSpm, 0x35C) = 0x1112;
+            *L(MtkCamLeaseSpm, 0x16C) &= ~(1u << 23); *L(MtkCamLeaseSpm, 0x170) &= ~(1u << 23);
+        }
+        M.LeaseRefused = 0;
+        CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !S.Powered && !S.PowerStarted && !M.Hang && !M.Unprotected);
+        for (I = Before; I < M.LogCount; I++) CHECK(!Lost || M.Log[I].Lease);
+        CHECK(Lost || Find(0, MtkCamCamsys, 4, 5u, Before) != ~0u);
+        CHECK((*L(MtkCamLeaseSpm, 0x35C) & 0x11F) == 0x112 && *L(MtkCamLeaseInfra, 0x2EC) == 0xF);
+        CHECK(*L(MtkCamLeaseTopckgen, 0x030) & (1u << 23));
+        CHECK(MtkCamSocPowerOn(&S) == MtkCamOk && !M.Hang && CamDomainOn());
+        CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+    }
+    /* Only one of the two status bits: the blocks are not touched either. */
+    Reset(); MtkCamSocInitialize(&S, &Io);
+    CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+    *L(MtkCamLeaseSpm, 0x170) &= ~(1u << 23); Before = M.LogCount;
+    CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !S.PowerStarted);
+    for (I = Before; I < M.LogCount; I++) CHECK(M.Log[I].Lease);
+    /* A status that reads all ones is no status. */
+    Reset(); MtkCamSocInitialize(&S, &Io);
+    CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+    M.LeaseBusError = 1; Before = M.LogCount;
+    CHECK(MtkCamSocPowerOff(&S) == MtkCamIoError && S.Powered && S.PowerStarted && M.LogCount == Before);
+    M.LeaseBusError = 0;
+    CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+}
+
+/* set_bus_protection (mtk-scpsys.c:427) and scpsys_bus_protect_enable (542). */
+static void TestBusProtection(void)
+{
+    MTK_CAM_SOC S; unsigned Before, I, Sets;
+    /* A set that does not take is repeated until the enable reads back. */
+    Reset(); MtkCamSocInitialize(&S, &Io); CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+    M.ProtectLost = 3; Before = M.LogCount;
+    CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Unprotected && !M.Hang);
+    for (I = Before, Sets = 0; I < M.LogCount; I++)
+        Sets += M.Log[I].Lease && M.Log[I].Region == MtkCamLeaseInfra && M.Log[I].Offset == 0x2D4 && M.Log[I].Value == 0x5;
+    CHECK(Sets == 4 && Find(1, MtkCamLeaseInfra, 0x2D4, 0xA, Before) != ~0u);
+    /* Eleven sets at most, then one second for the acknowledge. No
+     * acknowledge: the domain stays on with its bus open, as stock leaves
+     * it, and the next call powers it off. */
+    for (unsigned Step = 0; Step < 2; Step++) {
+        Reset(); MtkCamSocInitialize(&S, &Io); CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+        if (Step) M.ProtectNoAck = 0x8; else M.ProtectLost = 1000;
+        Before = M.LogCount; M.DelayTotal = 0;
+        CHECK(MtkCamSocPowerOff(&S) == MtkCamTimeout && S.Powered && S.PowerStarted && !M.Unprotected && !M.Hang);
+        CHECK(S.FailedStage == MtkCamStagePowerOff && S.FailedStatus == MtkCamTimeout);
+        CHECK(M.DelayTotal >= 1000000 && M.DelayTotal < 1001000);
+        for (I = Before, Sets = 0; I < M.LogCount; I++)
+            Sets += M.Log[I].Lease && M.Log[I].Region == MtkCamLeaseInfra && M.Log[I].Offset == 0x2D4;
+        CHECK(Sets == (Step ? 2u : 11u));
+        CHECK(*L(MtkCamLeaseInfra, 0x2D0) == 0 && CamDomainOn() && FindAny(1, MtkCamLeaseSpm, 0x35C, Before) == ~0u);
+        CHECK(MtkCamSocPowerOn(&S) == MtkCamInvalid);
+        M.ProtectNoAck = 0; M.ProtectLost = 0;
+        CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !S.PowerStarted && !M.Unprotected && !M.Hang);
+        CHECK(MtkCamSocPowerOn(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+    }
+    /* An acknowledge missing after a start that never got the domain on:
+     * the protection of a domain that is off stays. */
+    Reset(); M.NeverOn = 1; MtkCamSocInitialize(&S, &Io);
+    CHECK(MtkCamSocPowerOn(&S) == MtkCamTimeout && !S.Powered && S.PowerStarted);
+    M.NeverOn = 0; *L(MtkCamLeaseSpm, 0x35C) &= ~4u; M.ProtectNoAck = 0x1; *L(MtkCamLeaseInfra, 0x2EC) = 0xE;
+    CHECK(MtkCamSocPowerOff(&S) == MtkCamTimeout && S.PowerStarted && *L(MtkCamLeaseInfra, 0x2D0) == 0xF && !M.Hang);
+    M.ProtectNoAck = 0;
+    CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !S.PowerStarted && !M.Unprotected);
 }
 
 static void TestPowerFailures(void)
@@ -106,8 +207,26 @@ static void TestPowerFailures(void)
         CHECK(R == MtkCamIoError && S.FailedStage != MtkCamStageNone);
         M.FailWriteAt = 0;
         CHECK(MtkCamSocPowerOff(&S) == MtkCamOk);
-        CHECK(!M.Hang && (*L(MtkCamLeaseSpm, 0x35C) & 0x1F) == 0x12);
+        CHECK(!M.Hang && !M.Unprotected && (*L(MtkCamLeaseSpm, 0x35C) & 0x1F) == 0x12);
         CHECK(!(*L(MtkCamLeaseSpm, 0x16C) & (1u << 23)));
+    }
+    /* The same for power off: it ends at the failed step with its state
+     * kept, and the next call finishes from wherever that was. */
+    for (unsigned K = 1; ; K++) {
+        Reset(); MtkCamSocInitialize(&S, &Io);
+        CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+        M.FailWriteAt = K; M.Writes = 0;
+        MTK_CAM_STATUS R = MtkCamSocPowerOff(&S);
+        M.FailWriteAt = 0;
+        CHECK(!M.Hang && !M.Unprotected);
+        if (R == MtkCamOk) { CHECK(K == 16); break; }
+        CHECK(R == MtkCamIoError && S.PowerStarted && S.FailedStage == MtkCamStagePowerOff);
+        CHECK(MtkCamSocPowerOn(&S) == MtkCamInvalid);
+        CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !S.Powered && !S.PowerStarted && !M.Hang && !M.Unprotected);
+        CHECK((*L(MtkCamLeaseSpm, 0x35C) & 0x11F) == 0x112 && !(*L(MtkCamLeaseSpm, 0x16C) & (1u << 23)));
+        CHECK(*L(MtkCamLeaseInfra, 0x2EC) == 0xF && (*L(MtkCamLeaseTopckgen, 0x030) & (1u << 23)));
+        CHECK((*Cr(MtkCamCamsys, 0) & 0x80DC5u) == 0x80DC5u);
+        CHECK(MtkCamSocPowerOn(&S) == MtkCamOk && MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
     }
 }
 
@@ -218,6 +337,56 @@ static void TestReceiver(void)
     }
 }
 
+/* LK's devinfo table with the three trim words (synthetic codes). */
+static void Devinfo(uint8_t *D, uint32_t Count, const uint32_t Word[3])
+{
+    memset(D, 0xA5, MTK_CAM_DEVINFO_BYTES);
+    for (unsigned K = 0; K < 4; K++) {
+        D[K] = (uint8_t)(Count >> 8 * K);
+        for (unsigned P = 0; P < 3; P++) D[0x1A8 + 4 * P + K] = (uint8_t)(Word[P] >> 8 * K);
+    }
+}
+#define TRIM(A2, A3, A4, B2, B3, B4) \
+    ((uint32_t)(A2) << 27 | (A3) << 22 | (A4) << 17 | (B2) << 12 | (B3) << 7 | (B4) << 2 | 3u)
+
+/* SeninfDrvImp::Efuse (0x5af70): a port whose word is not zero gets its six
+ * codes, each in both fields of its register; the others keep 0x10. */
+static void TestTrim(void)
+{
+    static const uint32_t Word[3] = {TRIM(1, 2, 3, 31, 0, 21), 0, TRIM(0, 0, 0, 0, 0, 9)};
+    static const uint32_t None[3] = {0, 0, 0};
+    static const uint8_t Code[3][6] = {{1, 2, 3, 31, 0, 21}, {16, 16, 16, 16, 16, 16}, {0, 0, 0, 0, 0, 9}};
+    uint8_t D[MTK_CAM_DEVINFO_BYTES + 4]; MTK_CAM_SOC S; MTK_CAM_STREAM T = Stream4();
+    Reset(); MtkCamSocInitialize(&S, &Io);
+    Devinfo(D, 220, Word);
+    CHECK(MtkCamSocSetDevinfo(&S, NULL, MTK_CAM_DEVINFO_BYTES) == 0 && MtkCamSocSetDevinfo(&S, D, 0) == 0);
+    CHECK(MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES - 4) == 0 && MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES + 4) == 0);
+    CHECK(!S.CsiTrim[0] && !S.CsiTrim[1] && !S.CsiTrim[2]);
+    CHECK(MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES) == 1);
+    CHECK(S.CsiTrim[0] == Word[0] && S.CsiTrim[1] == 0 && S.CsiTrim[2] == Word[2]);
+    CHECK(MtkCamSocPowerOn(&S) == MtkCamOk);
+    for (unsigned Port = 0; Port < 3; Port++) {
+        unsigned Phy = Port * 0x4000, First;
+        for (unsigned I = 0; I < MtkCamRegionLength[MtkCamPhy]; I += 4) *Cr(MtkCamPhy, I) = GARBAGE;
+        T.Route.Port = (uint8_t)Port; First = M.LogCount;
+        CHECK(MtkCamSocStartReceiver(&S, &T) == MtkCamOk);
+        for (unsigned I = 0; I < 6; I++) {
+            unsigned O = Phy + (I / 3) * 0x1000 + 0x08 + 4 * (I % 3); uint32_t Other = I % 3 ? 0 : 0x44000000u;
+            CHECK(*Cr(MtkCamPhy, O) == ((GARBAGE & ~(0x1F1Fu | (I % 3 ? 0 : 0x77030000u))) | Other | Code[Port][I] * 0x101u));
+            /* after phyA_init of both halves, before the lane timing */
+            if (Port != 1) CHECK(FindAny(0, MtkCamPhy, Phy + 0x101C, First) < Find(0, MtkCamPhy, O, *Cr(MtkCamPhy, O), First) &&
+                Find(0, MtkCamPhy, O, *Cr(MtkCamPhy, O), First) < FindAny(0, MtkCamPhy, Phy + 0x2020, First));
+        }
+        CHECK(MtkCamSocStop(&S) == MtkCamOk);
+    }
+    /* A table that is not LK's takes every port back to the default. */
+    Devinfo(D, 219, Word);
+    CHECK(MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES) == 0 && !S.CsiTrim[0] && !S.CsiTrim[2]);
+    Devinfo(D, 220, None);
+    CHECK(MtkCamSocSetDevinfo(&S, D, MTK_CAM_DEVINFO_BYTES) == 1 && !S.CsiTrim[0] && !S.CsiTrim[1] && !S.CsiTrim[2]);
+    CHECK(MtkCamSocPowerOff(&S) == MtkCamOk && !M.Hang);
+}
+
 /* What a start without a frame reports. */
 static void TestNoFrame(void)
 {
@@ -272,7 +441,8 @@ static const EXPECT StockCamsv[] = {
     {0x138, ~0u, 2104u << 16}, {0x13C, ~0u, 1560u << 16}, {0x1A4, ~0u, 0}, {0x2D0, 0x1F0000, 0x0E0000},
     {0x418, 0x61000000, 0x61000000}, {0x420, ~0u, 0x80000000}, {0x428, ~0u, 0}, {0x430, ~0u, 2632 - 1}, {0x434, ~0u, 1559},
     {0x438, ~0u, 0x08070000 | 2640}, {0x43C, ~0u, 0x80000080}, {0x440, ~0u, 0x00400030}, {0x444, ~0u, 0x00200010},
-    {0x448, ~0u, 0}, {0x7B0, 1u << 31, 0}, {0x7C4, ~0u, ~0u}, {0x800, ~0u, 0}, {0xA00, ~0u, 0x8C00}
+    {0x448, ~0u, 0}, {0x7B0, 1u << 31, 0}, {0x7C4, ~0u, ~0u}, {0x800, ~0u, 1}, {0x804, ~0u, 0x80000000 + 2640 * 1560},
+    {0xA00, ~0u, 0x8C00}
 };
 
 static void TestCapture(void)
@@ -287,6 +457,8 @@ static void TestCapture(void)
     unsigned Before = M.LogCount;
     CHECK(MtkCamSocStartCapture(&S, 0x80000008u, &Frame) == MtkCamInvalid);
     CHECK(MtkCamSocStartCapture(&S, 0xFFFF0000u, &Frame) == MtkCamInvalid);
+    /* The image would fit below 4 GiB, its frame header would not. */
+    CHECK(MtkCamSocStartCapture(&S, 0u - 2640u * 1560u, &Frame) == MtkCamInvalid);
     CHECK(MtkCamSocStartCapture(&S, 0, &Frame) == MtkCamInvalid);
     CHECK(MtkCamSocArm(&S, 0x80000000u, &Frame) == MtkCamInvalid && MtkCamSocQueue(&S, &Count, &Frame) == MtkCamInvalid);
     CHECK(M.LogCount == Before && !CamsvRuns());
@@ -294,18 +466,25 @@ static void TestCapture(void)
     CHECK(MtkCamSocStartCapture(&S, 0x80000000u, &Frame) == MtkCamOk && S.Streaming && Frame == 77);
     SAME(MtkCamCamsv, 0, StockCamsv);
     CHECK(CamsvRuns() && M.Queued == 1);
-    /* Reset, program, enable the FBC, queue the first buffer, start. */
+    /* Reset, program, enable the FBC and the DMA with its frame header
+     * (0x10da90), queue the first buffer (0x1139cc), start. */
     {
         unsigned Rst = Find(0, MtkCamCamsv, 0x20, 4, Before), Fbc = Find(0, MtkCamCamsv, 0xA00, 0x8C00, Before);
         unsigned Base = FindAny(0, MtkCamCamsv, 0x420, Before), Inc = FindAny(0, MtkCamCamsv, 0x2C, Before);
+        unsigned Imgo = Find(0, MtkCamCamsv, 0x10, *Cr(MtkCamCamsv, 0x10), Fbc), Fh = Find(0, MtkCamCamsv, 0x800, 1, Fbc);
+        unsigned FhBase = FindAny(0, MtkCamCamsv, 0x804, Before);
+        CHECK(Fbc < Imgo && Imgo < Fh && Fh < Base && Base < FhBase && FhBase < Inc);
         CHECK(Rst < Fbc && Fbc < Base && Base < Inc && Inc < FindAny(0, MtkCamCamsv, 0x30, Before));
         CHECK(FindAny(0, MtkCamCamsv, 0x30, Before) < Find(0, MtkCamCamsv, 0x134, *Cr(MtkCamCamsv, 0x134), Inc));
         CHECK(Find(0, MtkCamCamsv, 0x134, *Cr(MtkCamCamsv, 0x134), Inc) == M.LogCount - 1);
     }
     /* Queue the next buffer; the count and the frame counter. */
     CHECK(MtkCamSocArm(&S, 0x80400000u, &Frame) == MtkCamOk && *Cr(MtkCamCamsv, 0x420) == 0x80400000u && M.Queued == 2);
+    CHECK(*Cr(MtkCamCamsv, 0x804) == 0x80400000u + 2640 * 1560);
     CHECK(MtkCamSocArm(&S, 0x80400001u, &Frame) == MtkCamInvalid && M.Queued == 2);
+    CHECK(MtkCamSocArm(&S, 0u - 2640u * 1560u - 48u, &Frame) == MtkCamInvalid && M.Queued == 2);
     CamsvSof();
+    CHECK(M.Latched == 0x80400000u && M.LatchedHeader == 0x80400000u + 2640 * 1560);
     CHECK(MtkCamSocQueue(&S, &Count, &Frame) == MtkCamOk && Count == 2 && Frame == 78);
     CamsvDone();
     CHECK(MtkCamSocQueue(&S, &Count, &Frame) == MtkCamOk && Count == 1 && Frame == 78);
@@ -336,6 +515,7 @@ static void TestCapture(void)
     CHECK(FenceCalls == 1 && FenceStreaming == 0 && FenceIntEn == 0 && FenceStatus == 0);
     CHECK(!(*Cr(MtkCamCamsv, 0x134) & 1) && *Cr(MtkCamCamsv, 0x10) == 0 && *Cr(MtkCamCamsv, 0x18) == 0);
     CHECK(!(*Cr(MtkCamCamsv, 0x130) & 1) && *Cr(MtkCamCamsv, 0xA00) == 0 && *Cr(MtkCamSeninf, 0xA00) == 0);
+    CHECK(!(*Cr(MtkCamCamsv, 0x800) & 1));
     /* Not capturing: the CAMSV is not read at all. */
     *Cr(MtkCamCamsv, 0x1C) = (1u << 6);
     CHECK(MtkCamSocInterrupt(&S) == 0 && *Cr(MtkCamCamsv, 0x1C) == (1u << 6));
@@ -393,8 +573,8 @@ static void TestSnapshot(void)
 
 int main(void)
 {
-    TestPowerOn(); TestPowerFailures(); TestMclk(); TestValidate();
-    TestReceiver(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestSnapshot();
+    TestPowerOn(); TestPowerOffLeftover(); TestBusProtection(); TestPowerFailures(); TestMclk(); TestValidate();
+    TestReceiver(); TestTrim(); TestReceiverFault(); TestNoFrame(); TestCapture(); TestSnapshot();
     printf("camera SoC: %u checks passed\n", Checks);
     return 0;
 }
