@@ -49,11 +49,10 @@
 #define MTK_MD_RT_CCMNI_MTU 3568U
 #define MTK_MD_RT_EE_SMEM_BYTES 0x10000U        /* CCCI_EE_SMEM_TOTAL_SIZE */
 /* md_cd_smem_sub_region_init_old: two guard words, CCCI_SMEM_SIZE_DBM (160)
- * bytes of zero, two guard words. The MDPM table of mtk_mdpm
- * (init_md_section_level(KR_MD1, dbm + 8 ints)) starts at byte 0x20. */
+ * bytes of zero with the table of init_md_section_level, two guard words. */
 #define MTK_MD_RT_DBM_BYTES 176U
 #define MTK_MD_RT_DBM_GUARD 0x44444444U
-#define MTK_MD_RT_DBM_MDPM_OFFSET 0x20U
+#define MTK_MD_RT_DBM_SECTIONS 88U
 
 /* MtkCcciMemoryHandoff.h flag bits, repeated to keep this core free of
  * firmware headers (the tests check that they match). */
@@ -145,11 +144,9 @@
  *  - RatBitmap: ccci_util_md_rat.c derives it from the boot data RAT
  *    string or WM index checked against the image capability (md1_chk);
  *    not ported. MTK_MD_RAT_STOCK here.
- *  - AdcMilliVolts: ccci_auxadc.c reads md-auxadc channel 2 of
- *    auxadc@11001000 at probe; >= 100 mV marks a phone, below an EVB.
- *    Not measured on the T70; 100 (phone) here.
- *  - The MDPM table that mtk_mdpm writes into RAW_DBM + 0x20 is not ported
- *    (see MtkMdRuntimeBuildDbm). */
+ *  - AdcMilliVolts: at 100 mV and above boot_attributes marks a phone. No
+ *    stock image has the driver of md-auxadc's auxadc@11001000, so the value
+ *    of ccci_auxadc.c stays at -1. */
 typedef struct {
   /* CCCI_IOC_SET_BOOT_DATA via ccci_fsm_ioctl.c:ccci_md_set_boot_data. */
   uint32_t MdlogMode;   /* [0] md->mdlg_mode: bits 0..7 logging mode
@@ -263,9 +260,8 @@ MTK_MD_RT_STATUS MtkMdRuntimeBuildHs2(const MTK_MD_SMEM_LAYOUT *Layout, int Mult
                                       void *Payload, uint32_t Capacity, MTK_MD_HS2 *Hs2);
 
 /* md_cd_smem_sub_region_init_old (gen < 6297): the MTK_MD_RT_DBM_BYTES
- * image for the start of RAW_DBM (not the +8 user address) and where it
- * goes. The stock kernel then lets mtk_mdpm write its MDPM section table
- * at RAW_DBM + MTK_MD_RT_DBM_MDPM_OFFSET; that table is not ported. */
+ * image for the start of RAW_DBM (not the +8 user address), with the section
+ * table of mtk_mdpm, and where it goes. */
 MTK_MD_RT_STATUS MtkMdRuntimeBuildDbm(const MTK_MD_SMEM_LAYOUT *Layout, void *Out, uint32_t Capacity,
                                       uint64_t *ApPhys);
 

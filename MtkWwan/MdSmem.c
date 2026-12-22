@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* AP <-> MD1 shared-memory layout; see MdSmem.h. */
 #include "MdSmem.h"
+#include "MdCcb.h"
 #include <string.h>
 
 #define LK_REGION_BYTES 40U     /* struct rt_smem_region_lk_fmt */
@@ -652,6 +653,30 @@ static void PostConfigCcb(MTK_MD_SMEM_LAYOUT *Layout, uint32_t CtrlSize)
   }
 }
 
+/* eccci/port/port_smem.c:103-172 collect_ccb_info: every CCB user shrinks to
+ * the size of its own buffers, and the users follow one another from the first
+ * one. RAW_DHL and RAW_MDM keep the place post_cfg_for_ccb gave them. */
+static void CollectCcb(MTK_MD_SMEM_LAYOUT *Layout)
+{
+  MTK_MD_SMEM_REGION *Previous = NULL;
+  uint32_t Id, Index;
+
+  for (Id = MTK_SMEM_USER_CCB_DHL; Id <= MTK_SMEM_USER_CCB_META; ++Id) {
+    MTK_MD_SMEM_REGION *Region = NULL;
+    for (Index = 0U; Index < MTK_MD_SMEM_C_REGIONS; ++Index)
+      if (Layout->CRegions[Index].Id == Id) Region = &Layout->CRegions[Index];
+    if (Region == NULL || Region->Size == 0U) return;
+    Region->Size = MtkMdCcbUserBytes(Id);
+    if (Previous != NULL) {
+      Region->Offset = Previous->Offset + Previous->Size;
+      Region->MdView = Previous->MdView + Previous->Size;
+      Region->ApPhys = Previous->ApPhys + Previous->Size;
+      Region->ApAccess = Previous->ApAccess ? Previous->ApAccess + Previous->Size : 0U;
+    }
+    Previous = Region;
+  }
+}
+
 MTK_MD_SMEM_STATUS MtkMdSmemInit(MTK_MD_SMEM_LAYOUT *Layout, const MTK_LK_TAGS *Tags,
                                  const MTK_MD_SMEM_PARAMS *Params)
 {
@@ -694,6 +719,7 @@ MTK_MD_SMEM_STATUS MtkMdSmemInit(MTK_MD_SMEM_LAYOUT *Layout, const MTK_LK_TAGS *
   FillRegions(Layout, NcTable, MTK_MD_SMEM_NC_REGIONS, Layout->NcTotal.MdView, Layout->NcRegions);
   FillRegions(Layout, CTable, MTK_MD_SMEM_C_REGIONS, Layout->CTotal.MdView, Layout->CRegions);
   PostConfigCcb(Layout, Params->CcbCtrlSize);
+  if (Params->CcbCtrlSize == MTK_SMEM_CCB_CTRL_2M) CollectCcb(Layout);
   return MtkMdSmemOk;
 }
 

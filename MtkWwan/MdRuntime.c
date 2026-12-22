@@ -32,7 +32,7 @@ void MtkMdBootEnvDefaults(MTK_MD_BOOT_ENV *Env)
   memset(Env, 0, sizeof(*Env));
   Env->DbgDumpFlag = MTK_MD_DBG_DUMP_INVALID;
   Env->RatBitmap = MTK_MD_RAT_STOCK;
-  Env->AdcMilliVolts = 100;
+  Env->AdcMilliVolts = -1;
 }
 
 void MtkMdBootEnvSetBootData(MTK_MD_BOOT_ENV *Env, const uint32_t Data[MTK_MD_BOOT_DATA_WORDS])
@@ -570,6 +570,16 @@ MTK_MD_RT_STATUS MtkMdRuntimeBuildHs2(const MTK_MD_SMEM_LAYOUT *Layout, int Mult
   return MtkMdRtOk;
 }
 
+/* init_md_section_level (mtk_mdpm.c:43-66, :386-418) with rfhw_6789 of the
+ * stock mtk_mdpm.ko: words SECTION_LEVEL_START to _END, the transmit-power
+ * steps of 2G, 3G, 4G, TDD and C2K, five bits each. For generation 6295 word
+ * 84 of its map is the one behind the guard. */
+static const uint32_t SectionLevels[20] = {
+  0x2B7CEFBFU, 0x2329D2B7U, 0x2329D2B7U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+  0U, 0x0096BE33U, 0x0013ADCFU, 0x0013ADCFU, 0x1001U /* AP_MD_MDPM_VERSION */,
+  0x2329D2B7U, 0x274ADAF8U, 0U, 0x00453612U, 0x0013ADCFU,
+};
+
 MTK_MD_RT_STATUS MtkMdRuntimeBuildDbm(const MTK_MD_SMEM_LAYOUT *Layout, void *Out, uint32_t Capacity,
                                       uint64_t *ApPhys)
 {
@@ -591,6 +601,8 @@ MTK_MD_RT_STATUS MtkMdRuntimeBuildDbm(const MTK_MD_SMEM_LAYOUT *Layout, void *Ou
     Put32(P + Offset, MTK_MD_RT_DBM_GUARD);
     Put32(P + MTK_MD_RT_DBM_BYTES - 8U + Offset, MTK_MD_RT_DBM_GUARD);
   }
+  for (Offset = 0U; Offset < 20U; Offset++)
+    Put32(P + MTK_MD_RT_DBM_SECTIONS + Offset * 4U, SectionLevels[Offset]);
   *ApPhys = Dbm->ApAccess;
   return MtkMdRtOk;
 }
