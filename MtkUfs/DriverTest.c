@@ -1522,6 +1522,10 @@ static void CheckPowerStopFlush(void) {
     ReadRequest(); S.Cdb[0]=0x2a; S.SrbFlags=SRB_FLAGS_DATA_OUT;
     CHECK(UfsStartIo(&D,&S) && CompletedStatus!=SRB_STATUS_SUCCESS && !D.Pending);
     CHECK(ReadCount==Reads && WriteCount==Writes && Completes==Before+5);
+    /* A bus reset leaves the host to PRM, and touches none without a clock. */
+    CHECK(!UfsReset(&D,0)); RunDpcs();
+    CHECK(!D.StopRequested && !D.DmaQuarantined && !LinkDownCount && WriteCount==Writes &&
+          (!Stopped || ReadCount==Reads));
   }
 }
 

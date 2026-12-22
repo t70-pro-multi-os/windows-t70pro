@@ -1285,7 +1285,7 @@ static const VOID *UfsGptWriteData(UFS_DEVICE *D,PSCSI_REQUEST_BLOCK S) {
   return D->GptWrite;
 }
 static void UfsRecordStopEvidence(UFS_DEVICE *D) {
-  if(!D->Registers) {
+  if(!UfsHostReachable(D)) {
     D->LastIs=D->LastIe=D->LastHce=D->LastRun=D->LastDoor=UINT32_MAX;
     D->LastUtrlBaseLow=D->LastUtrlBaseHigh=D->LastUtmrlBaseLow=D->LastUtmrlBaseHigh=UINT32_MAX;
     return;
@@ -2407,8 +2407,10 @@ static BOOLEAN UfsResetLocked(PVOID Extension,PVOID Context) {
   ULONG PathId=(ULONG)(ULONG_PTR)Context;
   UFS_DEVICE *D=Extension;
   if(D) UfsNote(D,PathId,D->MiniPowerActive);
-  if(D && !PathId && D->MiniPowerActive) return FALSE;
-  if(D && !PathId) UfsRequestStopLocked(D,SRB_STATUS_BUS_RESET,UfsStopDisableHce);
+  /* Powered down (D3) nothing is outstanding, and the host is PRM's
+   * (UfsHostParked) or has no clock. */
+  if(!D || PathId || D->MiniPowerActive || UfsHostParked(D) || !UfsHostReachable(D)) return FALSE;
+  UfsRequestStopLocked(D,SRB_STATUS_BUS_RESET,UfsStopDisableHce);
   /* No false recovery claim: a fresh firmware handoff is required after HCE off. */
   return FALSE;
 }
