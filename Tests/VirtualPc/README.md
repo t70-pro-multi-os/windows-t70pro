@@ -1,0 +1,101 @@
+# Virtual T70: Windows with a driver set on the tablet's firmware
+
+The tablet's Windows start, repeated in QEMU on a Mac. The `t70-test` board
+(`Platforms/Teclast/t70proPkg/Tests/Qemu`) runs the product firmware image with the complete ACPI
+tables it builds; Windows 11 ARM64 starts from the SD card behind MSDC1 with MtkSd as its boot
+driver; a driver set (`WoaUpdate`) goes in the way the owner puts it on the tablet. Nothing is
+cut down, replaced or preset for the test. Where the complete tables or the firmware do not work
+with Windows here, that is the finding.
+
+The stock QEMU machine `virt` does three jobs only: it installs Windows into the base image, adds
+a set's boot drivers to the image offline, and starts a stopped Windows once more so that it saves
+its dump. No driver or ACPI result comes from it.
+
+| File | Does |
+| --- | --- |
+| `make-base.py`, `guest/autounattend.xml`, `guest/base.cmd`, `guest/agent.cmd` | install Windows from the ISO into the base image |
+| `guest/pe-start.cmd`, `guest/service.cmd` | the ISO's Setup Windows PE as a start disk; adds drivers offline with the kit's `WoaSetup.cmd` |
+| `run-t70.py`, `guest/run.cmd`, `guest/steps.ps1` | one run: starts the board, runs the plan inside Windows, collects, prints the summary |
+| `t70vm.py` | QEMU with QMP, qcow2 overlays, the FAT32 exchange volume |
+| `verify/` | Driver Verifier, the ACPI report, the dump reader ([verify/README.md](verify/README.md)) |
+| `gpt-view-winpe.py` | separate: what Windows PE does with the GPT view of MtkUfs |
+
+Needs on the Mac: Homebrew `qemu` (for `virt` and `qemu-img`) and `wimlib`, the board's QEMU
+(`Tests/Qemu/prepare-qemu.py`) and a folder of `Tests/Qemu/virtual-tablet.py --run` with
+`board.json` (firmware image, LK's device tree and tags).
+
+## Base image, once per ISO
+
+    python3 make-base.py --iso Windows11_Client_arm64.iso --out BASE
+
+About 10 minutes. `BASE/base.qcow2` is a 64 GiB card: EFI, MSR, Windows (Pro, no tablet driver)
+and the FAT32 exchange volume `T70X`. `BASE/winpe.img` is the Setup Windows PE start disk.
+`BASE/base.log` shows what `guest/base.cmd` set:
+
+- test signing on, recovery off (BCD and `reagentc`), boot status policy ignores failures, boot log
+- no automatic restart after a stop (the stop screen stays, the runner reads the memory), small
+  dumps, a fixed 5 GiB pagefile (enough for a full dump of 4 GiB)
+- no display, sleep or hibernate timeout; the built-in Administrator signs in by itself
+- Windows Update off (services and policy), no scheduled scans or maintenance; Defender runs as
+  on the tablet but scans no file of `C:` and `T70X` (it guards its own switches, so real-time
+  protection cannot be turned off from a script)
+- the clock chip is read as UTC, as the set's `Install.cmd` sets it
+- task `t70agent` (at start, SYSTEM) runs `\t70\run.cmd` of the exchange volume
+
+Never start `base.qcow2` itself; every run works on a qcow2 overlay.
+
+## A run
+
+    python3 run-t70.py --base BASE --qemu QEMU --board DIR/board.json \
+        --set ~/out/t70-woaupdate-NAME --out RUN --symbols STORE
+
+1. The first set's boot drivers are added offline, as Setup does on the tablet: `Setup/make-kit.py`
+   builds the payload, the kit's `WoaSetup.cmd /service-drivers` adds it with DISM in Windows PE.
+   The result is kept as `BASE/sets/<set>-boot-<hash>.qcow2` with its logs beside it.
+2. The run's card is an overlay on that. Its exchange volume gets the sets, the plan,
+   `guest/steps.ps1` and `verify/`.
+3. The board starts from `board.json` with the card behind MSDC1 (HVF, 8 processors as the MADT
+   lists, 4 GiB, no network). The plan runs inside Windows:
+   `collect start`, then per set `install` (the whole set as `C:\WoaUpdate`, its own `Install.cmd`),
+   `restart`, `collect <set>`, then the scenarios, then `shutdown`.
+4. A Windows whose clock stands still for 40 s has stopped: its memory goes to
+   `start-N/memory.elf`, `verify/read-dump.py` names the bug check, and a copy of the card starts
+   once in `virt` so that Windows saves the dump (`Minidump/`).
+
+| Option | Plan |
+| --- | --- |
+| `--set A --set B` | B installed over A, each followed by a restart and a device list |
+| `--board OLD --board NEW` | the second firmware from the second start of the machine on |
+| `--restarts N` | N more restarts, a device list after each |
+| `--cycle` | disable and enable every device that runs on a driver of the sets |
+| `--faststartup`, `--hibernate` | shut down for a fast startup, or hibernate; the next start says how Windows came back |
+| `--sleep SECONDS` | the power key sends Windows to sleep (S0 idle) and wakes it after SECONDS |
+| `--remove NAME.inf` | remove that package with `pnputil /delete-driver /uninstall`, restart |
+| `--verifier PROFILE`, `--acpi` | Driver Verifier around the scenarios; the ACPI report before and after each set |
+| `--kernel-dump`, `--crash` | kernel dumps instead of small ones; end with a deliberate stop (0xEF) |
+| `--step 'LINE'` | one more plan line, e.g. `run <command line>`, `wait 60`, `dump full` |
+| `--offline-all` | every package of the first set offline, as the kit does after Setup |
+| `--board-arg=ARG` | one more QEMU argument, e.g. a model switched off or a trace |
+| `--stock-machine` | the plan in `virt`: a test of these scripts, never a result |
+
+## What a run leaves in RUN
+
+- `summary.txt`: one line per driver of the sets (installed, the devices it runs with problem code
+  and status), devices without a driver, every stop with its bug check, how far the plan came
+- `<collect name>/`: `devices.json` (every device node: status, problem code and status, ACPI
+  path, driver, version, resources), `drivers.json`, `packages.json`, `system.txt`, `problems.txt`,
+  `tree.txt`, `acpi.reg`, the event logs as `.xml` and `.evtx`, `setupapi.dev.log`, `ntbtlog.txt`,
+  and `T70Debug/` from the set's own `Collect-T70Debug.cmd`
+- `install-*.txt` and `install-*-logs/`: what `Install.cmd` printed and logged; `agent.log`: the plan
+- `start-N/`: `qemu.log`, `cpus.txt` (Windows' clock and the program counters every 10 s),
+  `machine.json` (what the board's models report at the end: register pages no model answered,
+  what the chip models refused), `memory.txt` and `.json` of a stop
+- `screens/`: the display every 10 s while it changes; `Minidump/`: dumps with their reading
+
+## Limits
+
+- The firmware reads the card by PIO; in QEMU that is about 1 MB/s, so a start needs about two
+  minutes before the kernel runs.
+- No EMS or kernel debugger on a serial line: the complete tables have neither SPCR nor DBG2.
+- The first set's boot drivers are trusted by the kit's offline step; test signing is on in the
+  base image.

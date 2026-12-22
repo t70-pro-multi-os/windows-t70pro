@@ -82,6 +82,9 @@ static NTSTATUS ResumeStatus;
 static ULONGLONG DmaAddress;
 static NTSTATUS AdapterStatus,BufferStatus,IrqStatus,AcpiStatus;
 static MI_STATUS InitializeResult,StopResult;
+/* The APDMA channel still runs: the stop in the core times out (MtkI2cCore.c,
+ * StopWithBudget), and ILCK and IRES return Zero (DSDT.asl: IDM0 bit 0). */
+static BOOLEAN ChannelBusy;
 static int UseWait,WaitCancel,NullDescriptor,CancelOnMark;
 static BOOLEAN Fire(void);
 static WDF_INTERRUPT_CONFIG InterruptConfig;
@@ -191,6 +194,8 @@ PDMA_ADAPTER TestGetDmaAdapter(PDEVICE_OBJECT Device,PDEVICE_DESCRIPTION X,PULON
 static VOID SetInfo(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q,ULONG_PTR N) { Information=N; }
 /* D0 power records (9e11baf5): one 56-byte REG_BINARY per transition. */
 static ULONG PowerRecords;
+static I2C_POWER_RECORD LastRecord;
+static BOOLEAN LastRecordExit;
 static NTSTATUS OpenKey(PWDF_DRIVER_GLOBALS G,WDFDEVICE Device,ULONG Type,ACCESS_MASK Access,
                         PWDF_OBJECT_ATTRIBUTES Attributes,WDFKEY *Key) {
   UNREFERENCED_PARAMETER(G);UNREFERENCED_PARAMETER(Device);UNREFERENCED_PARAMETER(Attributes);
@@ -200,6 +205,7 @@ static NTSTATUS OpenKey(PWDF_DRIVER_GLOBALS G,WDFDEVICE Device,ULONG Type,ACCESS
 static NTSTATUS AssignValue(PWDF_DRIVER_GLOBALS G,WDFKEY Key,PCUNICODE_STRING Name,ULONG Type,ULONG Length,PVOID Value) {
   UNREFERENCED_PARAMETER(G);
   CHECK(Key==(WDFKEY)2 && Name && Name->Length && Type==REG_BINARY && Length==56 && Value);
+  memcpy(&LastRecord,Value,sizeof(LastRecord)); LastRecordExit=Name->Buffer[9]==L'x';
   ++PowerRecords; return STATUS_SUCCESS;
 }
 static VOID CloseKey(PWDF_DRIVER_GLOBALS G,WDFKEY Key) { UNREFERENCED_PARAMETER(G); CHECK(Key==(WDFKEY)2); }
@@ -215,10 +221,14 @@ static VOID Descriptor(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,ULONG I,SPB_TRANSFER_D
 }
 static VOID Complete(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,NTSTATUS S) { CHECK(!Locks); Completions++; Result=S; }
 MI_STATUS MiInitialize(MI_CONTROLLER *C,const MI_IO *I,MI_U32 Hz,MI_U32 Speed) {
+  MI_STATUS S=ChannelBusy?MiDmaStuck:InitializeResult;
   InitializeCalls++; CHECK(Hz==(LiveClock ? LiveClock : ResumeClock) && Speed==400000 && I->Context==&D && I->WaitForEvent==WaitForEvent);
-  C->Io=*I; C->SourceHz=Hz; C->DmaSafe=InitializeResult==MiOk; C->Ready=C->DmaSafe; return InitializeResult;
+  C->Io=*I; C->SourceHz=Hz; C->DmaSafe=S==MiOk; C->Ready=C->DmaSafe; return S;
 }
-MI_STATUS MiStop(MI_CONTROLLER *C) { StopCalls++; C->Ready=0; C->DmaSafe=StopResult==MiOk; return StopResult; }
+MI_STATUS MiStop(MI_CONTROLLER *C) {
+  MI_STATUS S=ChannelBusy?MiDmaStuck:StopResult;
+  StopCalls++; C->Ready=0; C->DmaSafe=S==MiOk; return S;
+}
 MI_STATUS MiSetFrequency(MI_CONTROLLER *C,MI_U32 Hz,MI_U32 *Actual) { *Actual=Hz; return MiOk; }
 MI_STATUS MiTransfer(MI_CONTROLLER *C,unsigned Address,const MI_U8 *TxData,MI_U32 TxLen,MI_U64 TxDma,
                     MI_U8 *RxData,MI_U32 RxLen,MI_U64 RxDma) {
@@ -315,14 +325,13 @@ static NTSTATUS Ioctl(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target,WDFREQUEST Reques
     CHECK(Input->MethodName[3]=='Y'); Value=AcpiVariant==1?0:1;
   } else if (Input->MethodName[2]=='C') {
     CHECK(Input->MethodName[1]=='R' && Input->MethodName[3]=='K');
-    LiveClockCalls++; Value=LiveClock;
+    LiveClockCalls++; Value=ChannelBusy?0:LiveClock;
   } else {
     CHECK(Input->MethodName[1]=='R' && Input->MethodName[2]=='R' && Input->MethodName[3]=='S');
-    CHECK(!LiveClock && !D.Active && !D.Core.Ready);
-    CHECK(!D.Core.Io.Read || D.Core.DmaSafe);
+    CHECK((!LiveClock || ChannelBusy) && !D.Active && !D.Core.Ready);
     ResumeCalls++;
     if (!NT_SUCCESS(ResumeStatus)) return ResumeStatus;
-    Value=ResumeClock;
+    Value=ChannelBusy?0:LiveClock?LiveClock:ResumeClock;
   }
   Output->Signature=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE; Output->Count=1; Output->Length=sizeof(*Output);
   Output->Argument[0].Type=ACPI_METHOD_ARGUMENT_INTEGER; Output->Argument[0].DataLength=sizeof(ULONG); Output->Argument[0].Argument=Value;
@@ -368,6 +377,7 @@ static void HardwareInit(unsigned Instance) {
   LiveClock=136000000; LiveClockCalls=AcpiFaultMethod=0;
   ResumeClock=ResumeCalls=0; ResumeStatus=STATUS_SUCCESS;
   NullDescriptor=0; AdapterStatus=BufferStatus=IrqStatus=AcpiStatus=STATUS_SUCCESS; InitializeResult=StopResult=MiOk;
+  ChannelBusy=FALSE;
   const ULONGLONG Controller[]={0x11e00000,0x1101a000,0x11e01000,0x11eb0000,0x11eb1000,0x11eb2000,0x11017000};
   const ULONGLONG Dma[]={0x10217080,0x10217480,0x10217100,0x10217180,0x10217300,0x10217600,0x10217400};
   const ULONG Irq[]={176,182,177,178,180,184,181};
@@ -660,8 +670,7 @@ int TestMain(void) {
   /* ReleaseHardware is outside D0: no register access, even on bad ordering. */
   CHECK(RELEASE()==STATUS_SUCCESS && !StopCalls && Deleted==3 && Unmaps==2);
 
-  /* A channel that never reported idle fails the transition and keeps its
-   * buffer and adapter; the device can start again with a new pair. */
+  /* A channel that does not report idle fails the D0 entry. */
   HardwareInit(0); CHECK(PREPARE()==STATUS_SUCCESS); InitializeResult=MiDmaStuck;
   CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && !D.Active);
   {
@@ -670,10 +679,34 @@ int TestMain(void) {
   }
   InitializeResult=MiOk;
   CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && D.Active);
-  StopResult=MiDmaStuck;
-  CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && !D.Active);
+  /* It does not fail the D0 exit: that "results in the framework effectively
+   * removing the device" (MSDN, Reporting Device Failures), and touch or
+   * charger and Type-C would lose their bus. The exit is recorded. In the next
+   * entry the firmware judges the channel: ILCK and IRES return Zero while it
+   * is busy, and IRES opens a closed clock gate once it is idle (DSDT.asl).
+   * The controller is then reset as in every entry. */
+  for (I=0;I<2;I++) { /* clock gate closed, then open */
+    unsigned Calls=InitializeCalls;
+    ChannelBusy=TRUE; PowerRecords=0;
+    CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS && !D.Active && PowerRecords==1);
+    CHECK(LastRecordExit && LastRecord.Stage==I2cControllerStop && LastRecord.PowerState==WdfPowerDeviceD3 &&
+          LastRecord.Status==(ULONG)STATUS_IO_DEVICE_ERROR && !(LastRecord.Flags&2U));
+    LiveClock=I?136000000:0; ResumeClock=26000000; ResumeCalls=0;
+    CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_DEVICE_NOT_READY && ResumeCalls==1 &&
+          InitializeCalls==Calls && !D.Active && PowerRecords==2 && !LastRecordExit);
+    ChannelBusy=FALSE;
+    CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_SUCCESS && ResumeCalls==(I?1U:2U) &&
+          InitializeCalls==Calls+1 && D.Active && D.Core.DmaSafe && D.Core.SourceHz==(I?136000000U:26000000U));
+    IrqDepth++; CHECK(InterruptEnable((WDFINTERRUPT)7,(WDFDEVICE)1)==STATUS_SUCCESS); IrqDepth--;
+    CALL(2); CHECK(Result==STATUS_SUCCESS && Information==5 && PowerRecords==2);
+    IrqDepth++; CHECK(InterruptDisable((WDFINTERRUPT)7,(WDFDEVICE)1)==STATUS_SUCCESS); IrqDepth--;
+  }
+  /* Removed while busy: the buffer and the adapter stay allocated, and the
+   * device can start again with a new pair. */
+  ChannelBusy=TRUE;
+  CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !D.Active);
   CHECK(RELEASE()==STATUS_SUCCESS && !Deleted && Unmaps==2 && !D.Buffer && !D.Adapter);
-  Maps=0; StopResult=MiOk;
+  ChannelBusy=FALSE; Maps=0;
   CHECK(PREPARE()==STATUS_SUCCESS && Maps==2 && IrqCreates==2);
   CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && RELEASE()==STATUS_SUCCESS && Deleted==3);

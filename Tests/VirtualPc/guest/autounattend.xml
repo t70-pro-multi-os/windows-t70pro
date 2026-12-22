@@ -1,30 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Test harness only, never part of the kit: drives Windows Setup in the
-     virtual PC (which has no working keyboard path for Setup's pages) so the
-     MT6789 launcher's whole flow can run. It does not touch the hardware checks;
-     those still decide whether Setup may install. -->
+<!-- Base image of the virtual T70 (make-base.py): Windows 11 Pro on disk 0 as
+     EFI, MSR, Windows and the FAT32 exchange volume T70X; no hardware checks,
+     no online account; base.cmd does the rest. -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">
     <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <SetupUILanguage><UILanguage>ko-KR</UILanguage></SetupUILanguage>
-      <InputLocale>0412:00000412</InputLocale>
-      <SystemLocale>ko-KR</SystemLocale>
-      <UILanguage>ko-KR</UILanguage>
-      <UserLocale>ko-KR</UserLocale>
+      <InputLocale>0412:00000412</InputLocale><SystemLocale>ko-KR</SystemLocale><UILanguage>ko-KR</UILanguage><UserLocale>ko-KR</UserLocale>
     </component>
     <component name="Microsoft-Windows-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <DynamicUpdate><Enable>false</Enable><WillShowUI>Never</WillShowUI></DynamicUpdate>
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg.exe add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>reg.exe add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>reg.exe add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>4</Order><Path>reg.exe add HKLM\SYSTEM\Setup\LabConfig /v BypassCPUCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>5</Order><Path>reg.exe add HKLM\SYSTEM\Setup\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+      </RunSynchronous>
       <DiskConfiguration>
         <Disk wcm:action="add">
-          <DiskID>0</DiskID>
-          <WillWipeDisk>true</WillWipeDisk>
+          <DiskID>0</DiskID><WillWipeDisk>true</WillWipeDisk>
           <CreatePartitions>
             <CreatePartition wcm:action="add"><Order>1</Order><Type>EFI</Type><Size>260</Size></CreatePartition>
             <CreatePartition wcm:action="add"><Order>2</Order><Type>MSR</Type><Size>16</Size></CreatePartition>
-            <CreatePartition wcm:action="add"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>3</Order><Type>Primary</Type><Size>59000</Size></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>4</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>
           </CreatePartitions>
           <ModifyPartitions>
             <ModifyPartition wcm:action="add"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>
             <ModifyPartition wcm:action="add"><Order>2</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>Windows</Label><Letter>C</Letter></ModifyPartition>
+            <ModifyPartition wcm:action="add"><Order>3</Order><PartitionID>4</PartitionID><Format>FAT32</Format><Label>T70X</Label></ModifyPartition>
           </ModifyPartitions>
         </Disk>
       </DiskConfiguration>
@@ -41,18 +46,18 @@
     </component>
   </settings>
   <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <ComputerName>T70VM</ComputerName>
+    </component>
     <component name="Microsoft-Windows-Deployment" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <RunSynchronous>
-        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg.exe add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>cmd.exe /c for %d in (D E F G H I J K) do @if exist %d:\t70\base.cmd call %d:\t70\base.cmd specialize</Path></RunSynchronousCommand>
       </RunSynchronous>
     </component>
   </settings>
   <settings pass="oobeSystem">
     <component name="Microsoft-Windows-International-Core" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <InputLocale>0412:00000412</InputLocale>
-      <SystemLocale>ko-KR</SystemLocale>
-      <UILanguage>ko-KR</UILanguage>
-      <UserLocale>ko-KR</UserLocale>
+      <InputLocale>0412:00000412</InputLocale><SystemLocale>ko-KR</SystemLocale><UILanguage>ko-KR</UILanguage><UserLocale>ko-KR</UserLocale>
     </component>
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <OOBE>
@@ -64,14 +69,14 @@
         <ProtectYourPC>3</ProtectYourPC>
       </OOBE>
       <UserAccounts>
-        <AdministratorPassword><Value>Woatest!</Value><PlainText>true</PlainText></AdministratorPassword>
+        <AdministratorPassword><Value>T70vm-throwaway</Value><PlainText>true</PlainText></AdministratorPassword>
       </UserAccounts>
       <AutoLogon>
-        <Enabled>true</Enabled><Username>Administrator</Username><LogonCount>5</LogonCount>
-        <Password><Value>Woatest!</Value><PlainText>true</PlainText></Password>
+        <Enabled>true</Enabled><Username>Administrator</Username><LogonCount>9999</LogonCount>
+        <Password><Value>T70vm-throwaway</Value><PlainText>true</PlainText></Password>
       </AutoLogon>
       <FirstLogonCommands>
-        <SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd.exe /c for %d in (D E F G H I J K L M) do @if exist %d:\woatest\run-test.cmd call %d:\woatest\run-test.cmd %d:</CommandLine></SynchronousCommand>
+        <SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd.exe /c for %d in (D E F G H I J K) do @if exist %d:\t70\base.cmd call %d:\t70\base.cmd logon</CommandLine></SynchronousCommand>
       </FirstLogonCommands>
     </component>
   </settings>

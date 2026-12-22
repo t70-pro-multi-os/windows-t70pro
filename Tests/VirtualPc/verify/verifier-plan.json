@@ -1,0 +1,21 @@
+{
+  "drivers": ["Mtk*.sys", "HimaxTouch.sys", "EmuTpmNv.sys", "maliwddm.sys", "mtkvcu.sys"],
+  "userDrivers": ["Mtk*.dll"],
+  "groups": {
+    "audio": ["MtkAudio.sys"],
+    "network": ["MtkWlan.sys", "MtkMdm.sys", "MtkConn.sys", "MtkBtif.sys"]
+  },
+  "profiles": {
+    "first": { "flags": "0x000209BB", "groups": [] },
+    "pool": { "flags": "0x000209BB", "groups": ["audio", "network"] },
+    "lowres": { "flags": "0x000209BF", "groups": [] }
+  },
+  "frameworkVerifier": {
+    "VerifierOn": 1,
+    "VerifyOn": 1,
+    "DbgBreakOnError": 1,
+    "EnhancedVerifierOptions": 1,
+    "ForceLogsInMiniDump": 1,
+    "TrackHandles": ["*"]
+  }
+}
