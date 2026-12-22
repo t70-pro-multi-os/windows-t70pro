@@ -13,7 +13,8 @@ $names = @('EmuTpmNv','HimaxTouch','MtkAudio','MtkBattery','MtkBtif','MtkButtons
 $mtkIdRe = '^(?:MTK\\(?:MT6789_FM|MT6789_GNSS)|USBFN\\MTKUSBMTP)\\'
 $idRe = '^ACPI\\(?:' + ($ids -join '|') + ')\\'
 $prop = @('ProblemCode','ProblemStatus','DriverInfPath','DriverVersion','DriverDate','Service','DevNodeStatus','Parent')
-$regName = '^Mtk[A-Za-z0-9_]*(?:Diag|Stage|Status|Result|Detail|Attempt|AttemptVersion|Count|Owner|Lease|Busy|Unlock|Location|Sample|Reason|Flags|Step|Sequence|State|LastValue|Completed|Request|Argument|Substep|Guard)[A-Za-z0-9_]*$'
+# The drivers name their values Mtk*: take them all, so that new ones are not dropped, except identities.
+$regName = '^Mtk(?!.*(?i:imei|imsi|iccid|phone|subscriber|apn|password|(?-i:Mac|MAC)|address|serial))'
 $report = New-Object 'System.Collections.Generic.List[string]'
 function Line([string]$s) { $report.Add($s) }
 function Value($v) {
@@ -25,8 +26,8 @@ function Value($v) {
     if ($v -is [long] -or $v -is [uint64]) { return ('{0} (0x{0:X16})' -f $v) }
     return '<non-scalar omitted>'
 }
-# Only known board-owned diagnostic blobs; do not export arbitrary binary registry content.
-$boardBinary = '^(?:MtkButtonsDiag|MtkCameraHubDiag|MtkRenderDiag|MtkSensorsDiag|MtkWlanDiag|MtkBtifVendorDiag|MtkFindAdapter|MtkInit|MtkIo|MtkMdmSmemLayoutDiag)$'
+# Only the drivers' own structures; do not export arbitrary binary registry content.
+$boardBinary = $regName + '|^Diag$'
 function BoardValue([string]$name,$v) {
     if ($name -match $boardBinary -and $v -is [byte[]]) {
         if ($v.Length -le 4096) { return ([BitConverter]::ToString($v) -replace '-','') }
@@ -35,7 +36,7 @@ function BoardValue([string]$name,$v) {
     return (Value $v)
 }
 function Note($err) { Line ('  Not available: ' + $err.Exception.Message) }
-Line 'T70 Pro Windows full device diagnostic v12'
+Line 'T70 Pro Windows full device diagnostic v13'
 Line ('CollectedUtc: ' + [datetime]::UtcNow.ToString('o'))
 $stamp = [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff')
 $unique = [guid]::NewGuid().ToString('N').Substring(0,6)
@@ -153,11 +154,12 @@ Line '=== Board service diagnostics ==='
 $servicesRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
 $usbDiagFields = '^[A-Za-z][A-Za-z0-9]*$' # The driver writes only diagnostics to this key: take every value, so new fields are not dropped (PD Hard Reset log, partner identity, step peaks were).
 $serviceDiagnostics = @(
-    @{Path='MtkGpio'; Fields='^MtkGpioDiag$'},
-    @{Path='MtkUfs\Parameters\Device'; Fields='^(?:MtkFindAdapter|MtkInit|MtkIo)$'},
+    @{Path='MtkGpio'; Fields='^Mtk'},
+    @{Path='MtkUfs\Parameters\Device'; Fields='^Mtk'},
     @{Path='HimaxTouch'; Fields='^HmDiag$'},
-    @{Path='MtkCpu\Parameters'; Fields='^DeepIdle(?:Policy|Cap|Confirmed|Running|Strikes|Fallbacks|LastFailure|Boots|BootFlags|BootLevel|RecordStatus)$'},
-    @{Path='MtkSd'; Fields='^(?:MtkSdInit(?:Stage|Detail|Status)|MtkSlotInit|MtkSlot|MtkSdIo|MtkSdEntry|MtkSdSlots)$'},
+    @{Path='MtkCpu\Parameters'; Fields='^(?:DeepIdle\w+|DvfsRecord)$'},
+    @{Path='MtkDisplay'; Fields='^Mtk'},
+    @{Path='MtkSd'; Fields='^Mtk'},
     @{Path='MtkUsb\Parameters\Diag'; Fields=$usbDiagFields},
     @{Path='MtkUsbConnector\Parameters\Diag'; Fields=$usbDiagFields},
     @{Path='MtkUsbRole\Parameters\Diag'; Fields='^(?:RoleSet|Park|Drain|D0Exit|Release)(?:Failure)?V1$'}
@@ -171,7 +173,7 @@ foreach ($entry in $serviceDiagnostics) {
         if (-not $fields) { continue }
         Line ('  ' + $entry.Path + ' (persisted; may be from an earlier boot)')
         foreach ($field in $fields) {
-            if ($field.Value -is [byte[]] -and $field.Value.Length -le 1024) {
+            if ($field.Value -is [byte[]] -and $field.Value.Length -le 4096) {
                 $display = [BitConverter]::ToString($field.Value) -replace '-',''
             } else {
                 $display = Value $field.Value
@@ -307,8 +309,8 @@ function Read-BoundedDiagnosticKey([string]$path, [int]$limit) {
             Line ('Key: ' + $key.Name)
             foreach ($name in ($key.GetValueNames() | Sort-Object | Select-Object -First 48)) {
                 $v = $key.GetValue($name)
-                if ($v -is [byte[]]) { Line ('  ' + $name + ': <binary ' + $v.Length + ' bytes>') }
-                else { Line ('  ' + $name + ': ' + (Value $v)) }
+                if ($v -is [byte[]] -and $name -notmatch $boardBinary) { Line ('  ' + $name + ': <binary ' + $v.Length + ' bytes>') }
+                else { Line ('  ' + $name + ': ' + (BoardValue $name $v)) }
             }
         }
         Line ('Registry snapshot: at most ' + $limit + ' child keys, depth 2; may persist across boots.')
@@ -350,6 +352,14 @@ try {
         } else { Line 'No valid current probe journal name; not reading other boots.' }
     } else { Line 'Mali service probe journal absent.' }
 } catch { Note $_ }
+Line '=== FM, GNSS and sensor driver records ==='
+foreach ($record in @(@('MTK\MT6789_FM','MtkFm'),@('MTK\MT6789_GNSS','MtkGnss'),@('ACPI\HANA67A0','MtkSensors'))) {
+    $root = 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\' + $record[0]
+    if (-not (Test-Path -LiteralPath $root)) { Line ('Not enumerated: ' + $record[0]); continue }
+    foreach ($instance in Get-ChildItem -LiteralPath $root) {
+        Read-BoundedDiagnosticKey (Join-Path $instance.PSPath ('Device Parameters\' + $record[1])) 4
+    }
+}
 Line '=== TPM and TPM-WMI events from this boot ==='
 if ($null -ne $boot) {
     foreach ($provider in @('Microsoft-Windows-TPM','Microsoft-Windows-TPM-WMI')) {

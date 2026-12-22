@@ -94,37 +94,54 @@ $DumpInventory = @('Existing Windows crash dumps (UTC timestamp, bytes, path)') 
         '{0:o} {1} {2}' -f $_.LastWriteTimeUtc, $_.Length, $_.FullName
     })
 $DumpInventory | Set-Content -LiteralPath (Join-Path $OutputDirectory 'CrashInventory.txt') -Encoding UTF8
+# The drivers keep their records under names of their own in their device key
+# and service key, and under any name in a subkey that is theirs alone (Mtk*,
+# Diag). Identities and the calibration of the sensors stay out.
 $DeviceDiagnostics = [System.Collections.Generic.List[string]]::new()
-$DeviceDiagnostics.Add('Mtk numeric device-parameter diagnostics.')
-$EnumRoot = 'SYSTEM\CurrentControlSet\Enum\ACPI'
+$DeviceDiagnostics.Add('Mtk device-parameter diagnostics.')
 $RegistryRoot = [Microsoft.Win32.Registry]::LocalMachine
-$HardwareRoot = $RegistryRoot.OpenSubKey($EnumRoot, $false)
-if ($HardwareRoot) {
-    foreach ($HardwareId in $HardwareRoot.GetSubKeyNames()) {
-        $DeviceKey = $RegistryRoot.OpenSubKey(($EnumRoot + '\' + $HardwareId), $false)
+$RecordName = '^(?:Mtk|Mt6789Record$|HmDiag$|DeepIdle|DvfsRecord$)'
+$TpmRecordName = '^(?:Time|Result|Status|RamSequence|FileSequence|WrittenFile|Saves|Refusals|Errors)$'
+$PrivateName = '(?i)(?:imei|imsi|iccid|phone|subscriber|apn|password|(?-i:Mac|MAC)|address|serial|^Cal\d)'
+function Add-Records([string]$Path, [string]$Label, [string]$Names) {
+    $Key = $RegistryRoot.OpenSubKey($Path, $false)
+    if (-not $Key) { return }
+    foreach ($Name in $Key.GetValueNames() | Sort-Object) {
+        if ($Name -notmatch $Names -or $Name -match $PrivateName) { continue }
+        $Value = $Key.GetValue($Name)
+        if ($Value -is [int]) { $Text = '0x' + $Value.ToString('X8') }
+        elseif ($Value -is [long]) { $Text = '0x' + $Value.ToString('X16') }
+        elseif ($Value -is [byte[]]) { $Text = '0x' + [BitConverter]::ToString($Value).Replace('-', '') }
+        else { $Text = "$Value" -replace '[\r\n]', ' ' }
+        $DeviceDiagnostics.Add("$Label $Name=$Text")
+    }
+    foreach ($Sub in $Key.GetSubKeyNames()) {
+        if ($Sub -match '^(?:Mtk|Diag$)') { Add-Records "$Path\$Sub" "$Label\$Sub" '.' }
+        elseif ($Sub -match '^(?:Parameters|Device\d*)$') { Add-Records "$Path\$Sub" "$Label\$Sub" $Names }
+    }
+    $Key.Close()
+}
+foreach ($Bus in @('ACPI', 'MTK')) {
+    $BusPath = "SYSTEM\CurrentControlSet\Enum\$Bus"
+    $BusKey = $RegistryRoot.OpenSubKey($BusPath, $false)
+    if (-not $BusKey) { continue }
+    foreach ($HardwareId in $BusKey.GetSubKeyNames()) {
+        $DeviceKey = $RegistryRoot.OpenSubKey("$BusPath\$HardwareId", $false)
         if (-not $DeviceKey) { continue }
         foreach ($Instance in $DeviceKey.GetSubKeyNames()) {
-            $Parameters = $RegistryRoot.OpenSubKey(($EnumRoot + '\' + $HardwareId + '\' + $Instance + '\Device Parameters'), $false)
-            if (-not $Parameters) { continue }
-            foreach ($Name in $Parameters.GetValueNames() | Where-Object { $_ -like 'Mtk*' -and $_ -notmatch '(?i)(imei|imsi|iccid|phone|subscriber|apn|password|mac|address|serial)' }) {
-                $Kind = $Parameters.GetValueKind($Name)
-                if ($Kind -eq [Microsoft.Win32.RegistryValueKind]::DWord) {
-                    $Value = [int]$Parameters.GetValue($Name)
-                    $DeviceDiagnostics.Add(($HardwareId + '\' + $Instance + ' ' + $Name + '=0x' + $Value.ToString('X8')))
-                } elseif ($Kind -eq [Microsoft.Win32.RegistryValueKind]::QWord) {
-                    $Value = [long]$Parameters.GetValue($Name)
-                    $DeviceDiagnostics.Add(($HardwareId + '\' + $Instance + ' ' + $Name + '=0x' + $Value.ToString('X16')))
-                } elseif ($Name -in @('MtkWlanDiag', 'MtkWlanFwdlDiag', 'MtkBtifWmtDiag', 'MtkBatteryDiag') -and $Kind -eq [Microsoft.Win32.RegistryValueKind]::Binary) {
-                    $Value = [byte[]]$Parameters.GetValue($Name)
-                    $DeviceDiagnostics.Add(($HardwareId + '\' + $Instance + ' ' + $Name + '=0x' + [BitConverter]::ToString($Value).Replace('-', '')))
-                }
-            }
-            $Parameters.Close()
+            Add-Records "$BusPath\$HardwareId\$Instance\Device Parameters" "$HardwareId\$Instance" $(
+                if ($HardwareId -eq 'HANA67C0') { $TpmRecordName } else { $RecordName })
         }
         $DeviceKey.Close()
     }
-    $HardwareRoot.Close()
+    $BusKey.Close()
 }
+$ServicesPath = 'SYSTEM\CurrentControlSet\Services'
+$ServicesKey = $RegistryRoot.OpenSubKey($ServicesPath, $false)
+foreach ($Service in $ServicesKey.GetSubKeyNames() | Where-Object { $_ -match '^(?:Mtk|HimaxTouch$)' }) {
+    Add-Records "$ServicesPath\$Service" "Services\$Service" $RecordName
+}
+$ServicesKey.Close()
 $DeviceDiagnostics | Set-Content -LiteralPath (Join-Path $OutputDirectory 'DeviceDiagnostics.txt') -Encoding UTF8
 Set-Content -LiteralPath (Join-Path $OutputDirectory 'README.txt') -Encoding UTF8 -Value @(
     'T70 driver debug trace collected by Collect-T70Debug.ps1.',
@@ -132,6 +149,6 @@ Set-Content -LiteralPath (Join-Path $OutputDirectory 'README.txt') -Encoding UTF
     'The watchdog capture retains the ETL for DPC, ISR, scheduler, registry and disk I/O analysis.',
     'CrashInventory.txt lists existing crash dump timestamps.',
     'The EVTX files are exported Windows event channels; setupapi.dev.log records package selection.',
-    'DeviceDiagnostics.txt contains Mtk numeric fields and selected WLAN, BTIF and battery diagnostic records.'
+    'DeviceDiagnostics.txt contains the records of the T70 drivers from their device and service keys.'
 )
 Write-Output "T70 debug trace saved to $OutputDirectory"

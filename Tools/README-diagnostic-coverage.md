@@ -24,15 +24,15 @@ payloads. Keep storage boot paths and HAL initialization non-blocking.
 | MtkCamera | Capture lifecycle trace; offline first DMA/stop failure and cleanup not yet demonstrated. |
 | MtkCameraHub | Hub record; validate record and per-sensor source against a controlled child start failure. |
 | MtkConn | Attempt guard plus PMIC stage and .18 radio lease denial; guard A/B reproduced. Need physical cold boot. |
-| MtkCpu | DeepIdle policy/guard record; separately capture observed HAL state where supported. |
-| MtkFm | UMDF debugger and persisted fields; verify physical tuner startup failure/route, not just audio endpoint visibility. |
-| MtkGnss | UMDF debugger and persisted fields; verify a fabricated framework request failure, no location payload. |
+| MtkCpu | DeepIdle policy/guard values and pages, and DvfsRecord; separately capture observed HAL state where supported. |
+| MtkFm | UMDF debugger and persisted fields (`MtkFm` below Device Parameters, collected as "FM, GNSS and sensor driver records"); verify physical tuner startup failure/route, not just audio endpoint visibility. |
+| MtkGnss | UMDF debugger and persisted fields (`MtkGnss`, same section); verify a fabricated framework request failure, no location payload. |
 | MtkGpio | Service MtkGpioDiag counter record; validate boot timestamp, interrupt masking and resume path. |
 | MtkI2c | 0.1.4.5 separate per-instance D0 entry/exit success/failure records, including raw IRDY/IRCK/IRRS status and clock. Confirm on target. |
 | MtkMdm | Detailed DPMAIF/boot stage, SMEM reason only in new modem candidate; verify failed mapping versus modem boot. |
 | MtkPmicWake | 0.1.0.4 bounded arm/ack/quarantine/provider records, including release and remaining mask; unobserved slots omitted, no timestamps. Confirm on target. |
 | MtkSd | Service init, slot and I/O records; verify failure during boot and restore with active storage. |
-| MtkSensors | UMDF debugger and sensor record; verify readiness, worker shutdown and preservation through suspend. |
+| MtkSensors | UMDF debugger and `MtkSensorsDiag` (`MtkSensors`, same section, without the calibration values); verify readiness, worker shutdown and preservation through suspend. |
 | MtkSpm | SoC power record; verify PRM acquisition, operation and cleanup status separately. |
 | MtkSystTimer | HAL extension registration and DLL; boot-sequenced SIDG raw timer evidence is not exported by ordinary service enumeration. |
 | MtkThermal | 0.1.6.2 AUXADC and LVTS D0 transitions, original ACPI failure and cleanup status; failed I/O sampling after successful D0 is separate and not captured here. |
@@ -50,6 +50,12 @@ payloads. Keep storage boot paths and HAL initialization non-blocking.
 
 Microsoft TPM: collect its PnP status and TPM/TPM-WMI events; HANA67C0 is a
 different device. A successful NV snapshot does not prove CRB command startup.
+
+`Setup/WoaUpdate/Collect-T70Debug.ps1` and `T70-Collect-WoA-Full-Diagnostics.cmd`
+export every value named `Mtk*` except identities, so a new record in a device
+key needs no change there. A new service key goes into the full collector's
+`$serviceDiagnostics`. `test-collect-records.py [path to pwsh]` runs both on a
+mocked registry with the value names of the driver sources.
 
 Offline collector coverage is not yet a 32/32 runtime result. Pin and validate
 collected records with controlled tests and a Windows report before closing
