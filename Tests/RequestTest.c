@@ -10,6 +10,7 @@ VOID TestWrite16(PUSHORT Address,USHORT Value);
 VOID TestWrite32(PULONG Address,ULONG Value);
 PVOID TestMap(PHYSICAL_ADDRESS Address,SIZE_T Length,ULONG Flags);
 VOID TestUnmap(PVOID Base,SIZE_T Length);
+PDMA_ADAPTER TestGetDmaAdapter(PDEVICE_OBJECT Physical,PDEVICE_DESCRIPTION Description,PULONG MapRegisters);
 #undef READ_REGISTER_UCHAR
 #undef READ_REGISTER_USHORT
 #undef READ_REGISTER_ULONG
@@ -24,6 +25,7 @@ VOID TestUnmap(PVOID Base,SIZE_T Length);
 #define WRITE_REGISTER_ULONG TestWrite32
 #define MmMapIoSpaceEx TestMap
 #define MmUnmapIoSpace TestUnmap
+#define IoGetDmaAdapter TestGetDmaAdapter
 /* T70DriverTrace.h: lifecycle traces at PASSIVE_LEVEL only, printed nowhere. */
 #undef KeGetCurrentIrql
 #define KeGetCurrentIrql() (PASSIVE_LEVEL)
@@ -52,7 +54,7 @@ static VOID TestInitUnicode(PUNICODE_STRING Name, PCWSTR Source) {
 #undef KeQuerySystemTime
 #undef KeQueryInterruptTime
 #undef RtlInitUnicodeString
-static unsigned Failure,Transfers,Completions,Locks,References;
+static unsigned Failure,Transfers,Completions,Locks;
 __declspec(dllexport) unsigned MtkI2cAssertionCount;
 #define Checks MtkI2cAssertionCount
 static BOOLEAN InterruptObjectAlive;
@@ -78,7 +80,7 @@ static ULONG LiveClock, ResumeClock;
 static unsigned LiveClockCalls, AcpiFaultMethod, ResumeCalls;
 static NTSTATUS ResumeStatus;
 static ULONGLONG DmaAddress;
-static NTSTATUS EnablerStatus,BufferStatus,IrqStatus,AcpiStatus;
+static NTSTATUS AdapterStatus,BufferStatus,IrqStatus,AcpiStatus;
 static MI_STATUS InitializeResult,StopResult;
 static int UseWait,WaitCancel,NullDescriptor,CancelOnMark;
 static BOOLEAN Fire(void);
@@ -126,24 +128,25 @@ static unsigned OffsetOf(const void *P,const void *Base,unsigned Length) {
   return (unsigned)((ULONG_PTR)P-(ULONG_PTR)Base);
 }
 UCHAR TestRead8(PUCHAR P) { CHECK(P==Registers); return *P; }
-/* The shipped i2c-mt65xx.c uses 16-bit controller MMIO, an 8-bit FIFO and
- * 32-bit APDMA registers. */
-USHORT TestRead16(PUSHORT P) {
+/* The shipped i2c-mt65xx.c uses 32-bit controller and APDMA MMIO and an 8-bit FIFO. */
+static BOOLEAN IsController(const void *P) { return (ULONG_PTR)P>=(ULONG_PTR)Registers && (ULONG_PTR)P<(ULONG_PTR)Registers+sizeof(Registers); }
+static unsigned ControllerOffset(const void *P) {
   unsigned Off=OffsetOf(P,Registers,sizeof(Registers));
-  CHECK(!(Off&1));
+  CHECK(Off && !(Off&3));
   if (Off==8 || Off==12) CHECK(IrqDepth==1);
+  return Off;
+}
+USHORT TestRead16(PUSHORT P) { CHECK(0); return *P; }
+ULONG TestRead32(PULONG P) {
+  if (IsController(P)) ControllerOffset(P); else OffsetOf(P,DmaRegisters,sizeof(DmaRegisters));
   return *P;
 }
-ULONG TestRead32(PULONG P) { OffsetOf(P,DmaRegisters,sizeof(DmaRegisters)); return *P; }
 VOID TestWrite8(PUCHAR P,UCHAR V) { CHECK(P==Registers); *P=V; }
-VOID TestWrite16(PUSHORT P,USHORT V) {
-  unsigned Off=OffsetOf(P,Registers,sizeof(Registers));
-  CHECK(!(Off&1));
-  if (Off==8 || Off==12) CHECK(IrqDepth==1);
-  if (Off==12) { *P&=~V; return; }
-  *P=V;
+VOID TestWrite16(PUSHORT P,USHORT V) { UNREFERENCED_PARAMETER(P); UNREFERENCED_PARAMETER(V); CHECK(0); }
+VOID TestWrite32(PULONG P,ULONG V) {
+  if (!IsController(P)) { OffsetOf(P,DmaRegisters,sizeof(DmaRegisters)); *P=V; return; }
+  if (ControllerOffset(P)==12) *P&=~V; else *P=V;
 }
-VOID TestWrite32(PULONG P,ULONG V) { OffsetOf(P,DmaRegisters,sizeof(DmaRegisters)); *P=V; }
 PVOID TestMap(PHYSICAL_ADDRESS Address,SIZE_T Length,ULONG Flags) {
   Maps++; CHECK(Maps<=2 && Length==(Maps==1?0x1000:0x80));
   CHECK(Address.QuadPart==TranslatedResources[Maps-1].u.Memory.Start.QuadPart && Flags==(PAGE_READWRITE|PAGE_NOCACHE));
@@ -161,8 +164,30 @@ static PVOID Context(PWDF_DRIVER_GLOBALS G,WDFOBJECT H,PCWDF_OBJECT_CONTEXT_TYPE
 }
 static NTSTATUS Acquire(PWDF_DRIVER_GLOBALS G,WDFWAITLOCK L,PLONGLONG Timeout) { CHECK(!Locks); Locks++; return STATUS_SUCCESS; }
 static VOID Unlock(PWDF_DRIVER_GLOBALS G,WDFWAITLOCK L) { CHECK(Locks==1); Locks--; }
-static PVOID Virtual(PWDF_DRIVER_GLOBALS G,WDFCOMMONBUFFER B) { return Bounce; }
-static PHYSICAL_ADDRESS Logical(PWDF_DRIVER_GLOBALS G,WDFCOMMONBUFFER B) { PHYSICAL_ADDRESS A; A.QuadPart=DmaAddress; return A; }
+/* MSDN: FreeCommonBuffer takes the values of AllocateCommonBuffer, and the
+ * adapter is put last, "after completing DMA operations". */
+static PVOID AllocateBuffer(PDMA_ADAPTER A,ULONG Length,PPHYSICAL_ADDRESS Logical,BOOLEAN Cached);
+static VOID FreeBuffer(PDMA_ADAPTER A,ULONG Length,PHYSICAL_ADDRESS Logical,PVOID Virtual,BOOLEAN Cached);
+static VOID PutAdapter(PDMA_ADAPTER A);
+static DMA_OPERATIONS DmaOperations={.Size=sizeof(DMA_OPERATIONS),.PutDmaAdapter=PutAdapter,
+                                     .AllocateCommonBuffer=AllocateBuffer,.FreeCommonBuffer=FreeBuffer};
+static DMA_ADAPTER Adapter={.Version=1,.Size=sizeof(DMA_ADAPTER),.DmaOperations=&DmaOperations};
+static PVOID AllocateBuffer(PDMA_ADAPTER A,ULONG Length,PPHYSICAL_ADDRESS Logical,BOOLEAN Cached) {
+  CHECK(A==&Adapter && Length==HALF*2 && Cached);
+  if (!NT_SUCCESS(BufferStatus)) return NULL;
+  Logical->QuadPart=DmaAddress; return Bounce;
+}
+static VOID FreeBuffer(PDMA_ADAPTER A,ULONG Length,PHYSICAL_ADDRESS Logical,PVOID Virtual,BOOLEAN Cached) {
+  CHECK(A==&Adapter && Length==HALF*2 && Logical.QuadPart==(LONGLONG)DmaAddress && Virtual==Bounce && Cached);
+  CHECK(!Deleted); Deleted|=1;
+}
+static VOID PutAdapter(PDMA_ADAPTER A) { CHECK(A==&Adapter && !(Deleted&2)); Deleted|=2; }
+static PDEVICE_OBJECT Physical(PWDF_DRIVER_GLOBALS G,WDFDEVICE Device) { CHECK(Device==(WDFDEVICE)1); return (PDEVICE_OBJECT)9; }
+PDMA_ADAPTER TestGetDmaAdapter(PDEVICE_OBJECT Device,PDEVICE_DESCRIPTION X,PULONG MapRegisters) {
+  CHECK(Device==(PDEVICE_OBJECT)9 && X->Version==DEVICE_DESCRIPTION_VERSION3 && X->Master && X->ScatterGather);
+  CHECK(X->Dma32BitAddresses && X->Dma64BitAddresses && X->DmaAddressWidth==36 && X->MaximumLength==HALF*2);
+  *MapRegisters=32; return NT_SUCCESS(AdapterStatus)?&Adapter:NULL;
+}
 static VOID SetInfo(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q,ULONG_PTR N) { Information=N; }
 /* D0 power records (9e11baf5): one 56-byte REG_BINARY per transition. */
 static ULONG PowerRecords;
@@ -184,8 +209,6 @@ static NTSTATUS Mark(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q,PFN_WDF_REQUEST_CANCEL C
 static NTSTATUS Unmark(PWDF_DRIVER_GLOBALS G,WDFREQUEST Q) {
   if (CancelOnUnmark || R.Cancelled) { CancelCallback(Q); return STATUS_CANCELLED; } return STATUS_SUCCESS;
 }
-static VOID Reference(PWDF_DRIVER_GLOBALS G,WDFOBJECT H,PVOID Tag,LONG Line,PCCH File) { References++; }
-static VOID Dereference(PWDF_DRIVER_GLOBALS G,WDFOBJECT H,PVOID Tag,LONG Line,PCCH File) { CHECK(References); References--; }
 static VOID Parameters(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,SPB_REQUEST_PARAMETERS *P) { *P=Params; }
 static VOID Descriptor(PSPB_DRIVER_GLOBALS G,SPBREQUEST Q,ULONG I,SPB_TRANSFER_DESCRIPTOR *X,PMDL *M) {
   CHECK(I<MI_MAX_MESSAGES); *X=Descriptors[I]; *M=Mdls[I];
@@ -213,7 +236,7 @@ MI_STATUS MiTransfer(MI_CONTROLLER *C,unsigned Address,const MI_U8 *TxData,MI_U3
     CHECK(R.Wake==&D.TransferEvent && !D.TransferEvent.Header.SignalState);
     if (UseWait==2) {
       /* IRQ between the owner's status check and its wait must stay signalled. */
-      WriteRegister(&D,0,8,2,15); *(ULONG *)(Registers+12)=1;
+      WriteRegister(&D,0,8,4,15); *(ULONG *)(Registers+12)=1;
       CHECK(Fire() && D.TransferEvent.Header.SignalState==1);
     }
     WaitForEvent(&D,9000); /* The production hook caps this to 5 ms. */
@@ -244,7 +267,7 @@ MI_STATUS MiSequence(MI_CONTROLLER *C,unsigned Address,const MI_MESSAGE *Message
 static void Init(void) {
   memset(&D,0,sizeof(D)); memset(&R,0,sizeof(R)); memset(Rx,0,sizeof(Rx)); memset(Bounce,0,4); memset(Bounce+HALF,0,4);
   InterruptObjectAlive=TRUE;
-  D.Device=(WDFDEVICE)1; D.Buffer=(WDFCOMMONBUFFER)4; D.Enabler=(WDFDMAENABLER)5;
+  D.Device=(WDFDEVICE)1; D.Buffer=Bounce; D.Adapter=&Adapter; D.Logical.QuadPart=0x10000;
   D.Lock=(WDFWAITLOCK)6; D.IrqOnline=1; D.Active=TRUE;
   KeInitializeEvent(&D.TransferEvent,SynchronizationEvent,FALSE); D.Core.Ready=1; D.Core.DmaSafe=1;
   T.Address=0x48; T.Speed=400000; Tx[0]=0x12; Tx[1]=0x34;
@@ -257,7 +280,7 @@ static void Init(void) {
   SPB_TRANSFER_DESCRIPTOR_INIT(&Descriptors[0]); SPB_TRANSFER_DESCRIPTOR_INIT(&Descriptors[1]);
   Descriptors[0].Direction=SpbTransferDirectionToDevice; Descriptors[0].TransferLength=2;
   Descriptors[1].Direction=SpbTransferDirectionFromDevice; Descriptors[1].TransferLength=3;
-  Information=99; Transfers=Completions=Locks=References=0; SequenceCalls=SequenceDone=0;
+  Information=99; Transfers=Completions=Locks=0; SequenceCalls=SequenceDone=0;
   EngineResult=MiOk; MarkResult=STATUS_SUCCESS; CancelDuringTransfer=CancelOnUnmark=0;
   UseWait=WaitCancel=CancelOnMark=0; Waits=WakeSignals=CancelSignals=0; DmaAddress=0x10000;
 }
@@ -265,14 +288,6 @@ static ULONG ResourceCount(PWDF_DRIVER_GLOBALS G,WDFCMRESLIST List) { return Lis
 static PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource(PWDF_DRIVER_GLOBALS G,WDFCMRESLIST List,ULONG I) {
   CHECK(I<RTL_NUMBER_OF(RawResources)); if (NullDescriptor && I==1) return NULL;
   return List==(WDFCMRESLIST)10?&RawResources[I]:&TranslatedResources[I];
-}
-static NTSTATUS CreateEnabler(PWDF_DRIVER_GLOBALS G,WDFDEVICE Device,PWDF_DMA_ENABLER_CONFIG Config,PWDF_OBJECT_ATTRIBUTES A,WDFDMAENABLER *E) {
-  CHECK(Device==(WDFDEVICE)1 && Config->Profile==WdfDmaProfileScatterGather64Duplex && Config->MaximumLength==HALF*2 && Config->AddressWidthOverride==36);
-  if (NT_SUCCESS(EnablerStatus)) *E=(WDFDMAENABLER)5; return EnablerStatus;
-}
-static NTSTATUS CreateBuffer(PWDF_DRIVER_GLOBALS G,WDFDMAENABLER E,SIZE_T Length,PWDF_OBJECT_ATTRIBUTES A,WDFCOMMONBUFFER *B) {
-  CHECK(E==(WDFDMAENABLER)5 && Length==HALF*2);
-  if (NT_SUCCESS(BufferStatus)) *B=(WDFCOMMONBUFFER)4; return BufferStatus;
 }
 static NTSTATUS CreateInterrupt(PWDF_DRIVER_GLOBALS G,WDFDEVICE Device,PWDF_INTERRUPT_CONFIG C,PWDF_OBJECT_ATTRIBUTES A,WDFINTERRUPT *I) {
   CHECK(!InterruptObjectAlive);
@@ -283,11 +298,6 @@ static NTSTATUS CreateInterrupt(PWDF_DRIVER_GLOBALS G,WDFDEVICE Device,PWDF_INTE
   InterruptConfig=*C;
   if (NT_SUCCESS(IrqStatus)) { *I=(WDFINTERRUPT)7; InterruptObjectAlive=TRUE; }
   return IrqStatus;
-}
-static VOID Delete(PWDF_DRIVER_GLOBALS G,WDFOBJECT Object) {
-  /* WDF forbids deleting an interrupt; common buffer must be gone first. */
-  CHECK((Object==(WDFOBJECT)4 && Deleted==0) || (Object==(WDFOBJECT)5 && (Deleted==0 || Deleted==1)));
-  Deleted|=Object==(WDFOBJECT)4?1:2;
 }
 static VOID IrqAcquire(PWDF_DRIVER_GLOBALS G,WDFINTERRUPT I) { CHECK(InterruptObjectAlive && I==(WDFINTERRUPT)7 && !IrqDepth); IrqDepth++; }
 static VOID IrqRelease(PWDF_DRIVER_GLOBALS G,WDFINTERRUPT I) { CHECK(InterruptObjectAlive && I==(WDFINTERRUPT)7 && IrqDepth==1); IrqDepth--; }
@@ -308,7 +318,7 @@ static NTSTATUS Ioctl(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target,WDFREQUEST Reques
     LiveClockCalls++; Value=LiveClock;
   } else {
     CHECK(Input->MethodName[1]=='R' && Input->MethodName[2]=='R' && Input->MethodName[3]=='S');
-    CHECK(!LiveClock && !D.Active && !D.Pinned && !D.Core.Ready);
+    CHECK(!LiveClock && !D.Active && !D.Core.Ready);
     CHECK(!D.Core.Io.Read || D.Core.DmaSafe);
     ResumeCalls++;
     if (!NT_SUCCESS(ResumeStatus)) return ResumeStatus;
@@ -351,13 +361,13 @@ static void ConnectionInit(void) {
 }
 enum { TouchBus, ChargerBus, SpeakerBus, AuxBus, FrontBus, RearBus, DisplayBus, BusCount };
 static void HardwareInit(unsigned Instance) {
-  unsigned I; Init(); InterruptObjectAlive=FALSE; D.Active=FALSE; D.IrqOnline=0; D.Buffer=NULL; D.Enabler=NULL;
+  unsigned I; Init(); InterruptObjectAlive=FALSE; D.Active=FALSE; D.IrqOnline=0; D.Buffer=NULL; D.Adapter=NULL;
   D.Core.Ready=D.Core.DmaSafe=0; memset(Registers,0,sizeof(Registers)); memset(DmaRegisters,0,sizeof(DmaRegisters));
   memset(RawResources,0,sizeof(RawResources)); RawCount=TranslatedCount=3;
   Maps=Unmaps=MapFailure=Deleted=IrqDepth=IrqCreates=AcpiVariant=AcpiCalls=InitializeCalls=StopCalls=0;
   LiveClock=136000000; LiveClockCalls=AcpiFaultMethod=0;
   ResumeClock=ResumeCalls=0; ResumeStatus=STATUS_SUCCESS;
-  NullDescriptor=0; EnablerStatus=BufferStatus=IrqStatus=AcpiStatus=STATUS_SUCCESS; InitializeResult=StopResult=MiOk;
+  NullDescriptor=0; AdapterStatus=BufferStatus=IrqStatus=AcpiStatus=STATUS_SUCCESS; InitializeResult=StopResult=MiOk;
   const ULONGLONG Controller[]={0x11e00000,0x1101a000,0x11e01000,0x11eb0000,0x11eb1000,0x11eb2000,0x11017000};
   const ULONGLONG Dma[]={0x10217080,0x10217480,0x10217100,0x10217180,0x10217300,0x10217600,0x10217400};
   const ULONG Irq[]={176,182,177,178,180,184,181};
@@ -401,12 +411,11 @@ int TestMain(void) {
 #define WF(N,F) Table[N##TableIndex]=(WDFFUNC)(F)
 #define SF(N,F) SpbFunctions[N##TableIndex]=(SPBFUNC)(F)
   WF(WdfObjectGetTypedContextWorker,Context); WF(WdfWaitLockAcquire,Acquire); WF(WdfWaitLockRelease,Unlock);
-  WF(WdfCommonBufferGetAlignedVirtualAddress,Virtual); WF(WdfCommonBufferGetAlignedLogicalAddress,Logical);
+  WF(WdfDeviceWdmGetPhysicalDevice,Physical);
   WF(WdfRequestSetInformation,SetInfo); WF(WdfRequestMarkCancelableEx,Mark); WF(WdfRequestUnmarkCancelable,Unmark);
-  WF(WdfObjectReferenceActual,Reference); WF(WdfObjectDereferenceActual,Dereference);
   WF(WdfCmResourceListGetCount,ResourceCount); WF(WdfCmResourceListGetDescriptor,Resource);
-  WF(WdfDmaEnablerCreate,CreateEnabler); WF(WdfCommonBufferCreate,CreateBuffer); WF(WdfInterruptCreate,CreateInterrupt);
-  WF(WdfObjectDelete,Delete); WF(WdfInterruptAcquireLock,IrqAcquire); WF(WdfInterruptReleaseLock,IrqRelease);
+  WF(WdfInterruptCreate,CreateInterrupt);
+  WF(WdfInterruptAcquireLock,IrqAcquire); WF(WdfInterruptReleaseLock,IrqRelease);
   WF(WdfInterruptGetDevice,InterruptDevice); WF(WdfDeviceGetIoTarget,IoTarget); WF(WdfIoTargetSendIoctlSynchronously,Ioctl);
   WF(WdfDeviceOpenRegistryKey,OpenKey); WF(WdfRegistryAssignValue,AssignValue); WF(WdfRegistryClose,CloseKey);
   SF(SpbTargetGetConnectionParameters,ConnectionParameters);
@@ -460,7 +469,7 @@ int TestMain(void) {
     HardwareInit(I); CHECK(PREPARE()==STATUS_SUCCESS && Maps==2 && IrqCreates==1 && !D.Core.Io.Read);
     CHECK(PREPARE()==STATUS_INVALID_DEVICE_STATE && Maps==2);
     CHECK(RELEASE()==STATUS_SUCCESS && Unmaps==2 && Deleted==3 && !D.Interrupt && !InterruptObjectAlive);
-    CHECK(!D.Registers && !D.DmaRegisters && !D.Buffer && !D.Enabler);
+    CHECK(!D.Registers && !D.DmaRegisters && !D.Buffer && !D.Adapter);
     /* WDF revokes the old object even when the same device receives resources again. */
     Maps=Deleted=0;
     TranslatedResources[2].u.Interrupt.Vector++;
@@ -490,12 +499,12 @@ int TestMain(void) {
   HardwareInit(0); CHECK(PrepareHardware((WDFDEVICE)1,NULL,(WDFCMRESLIST)11)==STATUS_DEVICE_CONFIGURATION_ERROR && !Maps);
   for (I=1;I<=2;I++) {
     HardwareInit(0); MapFailure=I; CHECK(PREPARE()==STATUS_INSUFFICIENT_RESOURCES && Maps==I && Unmaps==I-1 && !Deleted);
-    CHECK(!D.Registers && !D.DmaRegisters && !D.Enabler && !D.Buffer);
+    CHECK(!D.Registers && !D.DmaRegisters && !D.Adapter && !D.Buffer);
   }
   for (I=0;I<6;I++) {
     HardwareInit(0);
     switch (I) {
-    case 0: EnablerStatus=STATUS_INSUFFICIENT_RESOURCES; break;
+    case 0: AdapterStatus=STATUS_INSUFFICIENT_RESOURCES; break;
     case 1: BufferStatus=STATUS_INSUFFICIENT_RESOURCES; break;
     case 2: DmaAddress=0; break;
     case 3: DmaAddress=(1ULL<<36)-HALF; break;
@@ -503,18 +512,18 @@ int TestMain(void) {
     case 5: IrqStatus=STATUS_INSUFFICIENT_RESOURCES; break;
     }
     CHECK(!NT_SUCCESS(PREPARE()) && Maps==2 && Unmaps==2);
-    CHECK(!D.Registers && !D.DmaRegisters && !D.Enabler && !D.Buffer && !D.Interrupt);
+    CHECK(!D.Registers && !D.DmaRegisters && !D.Adapter && !D.Buffer && !D.Interrupt);
     CHECK(Deleted==(I==0?0:I==1?2:3));
   }
   for (I=1;I<=8;I++) {
     HardwareInit(0); CHECK(PREPARE()==STATUS_SUCCESS); AcpiVariant=I;
     CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_DEVICE_NOT_READY && !D.Active && !InitializeCalls);
-    CHECK(RELEASE()==STATUS_SUCCESS && Deleted==3 && !D.Pinned);
+    CHECK(RELEASE()==STATUS_SUCCESS && Deleted==3);
   }
   for (I=2;I<=8;I++) {
     HardwareInit(0); CHECK(PREPARE()==STATUS_SUCCESS); AcpiVariant=I; AcpiFaultMethod=1;
     CHECK(!NT_SUCCESS(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)) && !D.Active && !InitializeCalls && LiveClockCalls==1);
-    CHECK(RELEASE()==STATUS_SUCCESS && Deleted==3 && !D.Pinned);
+    CHECK(RELEASE()==STATUS_SUCCESS && Deleted==3);
   }
   HardwareInit(0); CHECK(PREPARE()==STATUS_SUCCESS); AcpiVariant=9;
   CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && D.Active && InitializeCalls==1);
@@ -574,13 +583,13 @@ int TestMain(void) {
   CHECK(D.TransferEvent.Header.SignalState==1 && !Fire());
   WaitForEvent(&D,0); CHECK(!Waits);
   WaitForEvent(&D,100); CHECK(Waits==1 && !D.TransferEvent.Header.SignalState);
-  WriteRegister(&D,0,12,2,3); CHECK(!ReadRegister(&D,0,12,2));
+  WriteRegister(&D,0,12,4,3); CHECK(!ReadRegister(&D,0,12,4));
   CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3)==STATUS_INVALID_DEVICE_STATE && InitializeCalls==1);
   CHECK(LiveClockCalls==1);
   CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !D.Active && StopCalls==1);
   IrqDepth++; CHECK(InterruptDisable((WDFINTERRUPT)7,(WDFDEVICE)1)==STATUS_SUCCESS); IrqDepth--;
-  CHECK(!D.IrqOnline && !Fire()); WriteRegister(&D,0,8,2,15); CHECK(!*(ULONG *)(Registers+8));
-  CHECK(RELEASE()==STATUS_SUCCESS && Deleted==3 && Unmaps==2 && !D.Core.Io.Read && !References);
+  CHECK(!D.IrqOnline && !Fire()); WriteRegister(&D,0,8,4,15); CHECK(!*(ULONG *)(Registers+8));
+  CHECK(RELEASE()==STATUS_SUCCESS && Deleted==3 && Unmaps==2 && !D.Core.Io.Read);
   Maps=Deleted=0;
   CHECK(PREPARE()==STATUS_SUCCESS && Maps==2 && IrqCreates==2);
   CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && InitializeCalls==2 && LiveClockCalls==2);
@@ -605,7 +614,7 @@ int TestMain(void) {
     CHECK(LiveClockCalls==9 && AcpiCalls==26);
     IrqDepth++; InterruptDisable((WDFINTERRUPT)7,(WDFDEVICE)1); IrqDepth--;
     CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
-    CHECK(RELEASE()==STATUS_SUCCESS && !D.Pinned && Deleted==3);
+    CHECK(RELEASE()==STATUS_SUCCESS && Deleted==3);
   }
   for (I=0;I<4;I++) {
     HardwareInit(0); CHECK(PREPARE()==STATUS_SUCCESS);
@@ -645,29 +654,29 @@ int TestMain(void) {
     CALL(2); CHECK(Result==STATUS_SUCCESS && Transfers==2 && Information==5);
     IrqDepth++; CHECK(InterruptDisable((WDFINTERRUPT)7,(WDFDEVICE)1)==STATUS_SUCCESS); IrqDepth--;
     CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
-    CHECK(RELEASE()==STATUS_SUCCESS && !D.Pinned);
+    CHECK(RELEASE()==STATUS_SUCCESS);
   }
   HardwareInit(0); Start();
   /* ReleaseHardware is outside D0: no register access, even on bad ordering. */
-  CHECK(RELEASE()==STATUS_SUCCESS && !StopCalls && D.Pinned && References==2 && !Deleted && Unmaps==2);
-  CHECK(PREPARE()==STATUS_DEVICE_NOT_READY && Maps==2 && IrqCreates==1);
+  CHECK(RELEASE()==STATUS_SUCCESS && !StopCalls && Deleted==3 && Unmaps==2);
 
+  /* A channel that never reported idle fails the transition and keeps its
+   * buffer and adapter; the device can start again with a new pair. */
   HardwareInit(0); CHECK(PREPARE()==STATUS_SUCCESS); InitializeResult=MiDmaStuck;
-  CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && D.Pinned && References==2);
+  CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && !D.Active);
   {
     unsigned Calls=AcpiCalls;
     CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && AcpiCalls==Calls+2 && InitializeCalls==2);
-    CHECK(D.Pinned && References==2);
   }
-  CHECK(RELEASE()==STATUS_SUCCESS && !Deleted && Unmaps==2 && D.Buffer && D.Enabler && References==2);
-  HardwareInit(0); CHECK(PREPARE()==STATUS_SUCCESS); InitializeResult=MiDmaStuck;
-  CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && D.Pinned && References==2);
   InitializeResult=MiOk;
-  CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !D.Pinned && !References);
-  CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && RELEASE()==STATUS_SUCCESS);
-  HardwareInit(0); Start(); StopResult=MiDmaStuck;
-  CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && D.Pinned && References==2);
-  CHECK(RELEASE()==STATUS_SUCCESS && !Deleted && Unmaps==2 && References==2);
+  CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && D.Active);
+  StopResult=MiDmaStuck;
+  CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR && !D.Active);
+  CHECK(RELEASE()==STATUS_SUCCESS && !Deleted && Unmaps==2 && !D.Buffer && !D.Adapter);
+  Maps=0; StopResult=MiOk;
+  CHECK(PREPARE()==STATUS_SUCCESS && Maps==2 && IrqCreates==2);
+  CHECK(D0Entry((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  CHECK(D0Exit((WDFDEVICE)1,WdfPowerDeviceD3Final)==STATUS_SUCCESS && RELEASE()==STATUS_SUCCESS && Deleted==3);
   for (I=0;I<17;I++) {
     I2C_DESCRIPTOR *C; ConnectionInit(); C=(I2C_DESCRIPTOR *)Connection->ConnectionProperties;
     switch(I) {

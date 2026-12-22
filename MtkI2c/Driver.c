@@ -28,15 +28,16 @@ EVT_WDF_INTERRUPT_DISABLE InterruptDisable;
 typedef struct {
   WDFDEVICE Device;
   PUCHAR Registers, DmaRegisters;
-  WDFDMAENABLER Enabler;
-  WDFCOMMONBUFFER Buffer;
+  PDMA_ADAPTER Adapter;
+  PUCHAR Buffer;
+  PHYSICAL_ADDRESS Logical;
   WDFWAITLOCK Lock;
   WDFINTERRUPT Interrupt;
   KEVENT TransferEvent;
   volatile LONG IrqOnline;
   MI_CONTROLLER Core;
   SPBREQUEST ActiveRequest;
-  BOOLEAN Active, Pinned, I2c6;
+  BOOLEAN Active, I2c6;
 } DEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT,DeviceContext)
 typedef struct { ULONG Address, Speed; } TARGET_CONTEXT;
@@ -105,36 +106,23 @@ BOOLEAN InterruptIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   /* WDF holds the passive interrupt lock. Leave W1C status for the owner to
    * decode; masking prevents a level-triggered storm before that thread runs. */
   if (!D->IrqOnline || !D->Registers) return FALSE;
-  /* Controller registers are 16-bit, as in the shipped i2c-mt65xx.c. */
-  Mask=READ_REGISTER_USHORT((PUSHORT)(D->Registers+8));
-  Flags=READ_REGISTER_USHORT((PUSHORT)(D->Registers+12));
+  Mask=READ_REGISTER_ULONG((PULONG)(D->Registers+8));
+  Flags=READ_REGISTER_ULONG((PULONG)(D->Registers+12));
   if (!(Flags&Mask&IRQ_RESULT)) return FALSE;
-  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers+8),0);
+  WRITE_REGISTER_ULONG((PULONG)(D->Registers+8),0);
   KeSetEvent(&D->TransferEvent,IO_NO_INCREMENT,FALSE); return TRUE;
 }
 NTSTATUS InterruptEnable(WDFINTERRUPT Interrupt,WDFDEVICE Device) {
   DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Interrupt);
   if (!D->Active || !D->Registers) return STATUS_DEVICE_NOT_READY;
-  WRITE_REGISTER_USHORT((PUSHORT)(D->Registers+8),0);
+  WRITE_REGISTER_ULONG((PULONG)(D->Registers+8),0);
   InterlockedExchange(&D->IrqOnline,1); return STATUS_SUCCESS;
 }
 NTSTATUS InterruptDisable(WDFINTERRUPT Interrupt,WDFDEVICE Device) {
   DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Interrupt);
   InterlockedExchange(&D->IrqOnline,0);
-  if (D->Registers && D->Core.Io.Read) WRITE_REGISTER_USHORT((PUSHORT)(D->Registers+8),0);
+  if (D->Registers && D->Core.Io.Read) WRITE_REGISTER_ULONG((PULONG)(D->Registers+8),0);
   KeSetEvent(&D->TransferEvent,IO_NO_INCREMENT,FALSE); return STATUS_SUCCESS;
-}
-static void PinDma(DEVICE_CONTEXT *D) {
-  if (!D->Pinned && D->Buffer && D->Enabler) {
-    WdfObjectReference(D->Buffer); WdfObjectReference(D->Enabler); D->Pinned=TRUE;
-  }
-}
-static void UnpinDma(DEVICE_CONTEXT *D) {
-  if (D->Pinned) {
-    D->Pinned=FALSE;
-    WdfObjectDereference(D->Buffer);
-    WdfObjectDereference(D->Enabler);
-  }
 }
 static NTSTATUS Convert(MI_STATUS S) {
   switch(S) {
@@ -272,8 +260,8 @@ static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG 
   REQUEST_CONTEXT *R=RequestContext(Request); SPB_TRANSFER_DESCRIPTOR X[MI_MAX_MESSAGES];
   PMDL M[MI_MAX_MESSAGES]; MI_MESSAGE Messages[MI_MAX_MESSAGES];
   SPB_REQUEST_PARAMETERS Params; ULONG I,Tx=0,Rx=0,Total=0,Offsets[MI_MAX_MESSAGES],DoneBytes=0;
-  unsigned Completed=0; MI_U32 Actual; PUCHAR B=NULL; BOOLEAN Generic=FALSE,CopyFailed=FALSE;
-  PHYSICAL_ADDRESS A; NTSTATUS S=STATUS_NOT_SUPPORTED,Unmark; MI_STATUS Engine;
+  unsigned Completed=0; MI_U32 Actual; PUCHAR B=D->Buffer; BOOLEAN Generic=FALSE,CopyFailed=FALSE;
+  NTSTATUS S=STATUS_NOT_SUPPORTED,Unmark; MI_STATUS Engine;
   SPB_REQUEST_PARAMETERS_INIT(&Params); SpbRequestGetParameters(Request,&Params);
   WdfRequestSetInformation((WDFREQUEST)Request,0);
   /* Separate locked requests still need a held-bus owner; a single atomic
@@ -311,7 +299,6 @@ static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG 
     S=Convert(MiSetFrequency(&D->Core,T->Speed,&Actual));
   }
   if (!NT_SUCCESS(S)) goto Unlock;
-  B=WdfCommonBufferGetAlignedVirtualAddress(D->Buffer); A=WdfCommonBufferGetAlignedLogicalAddress(D->Buffer);
   /* Map and validate every MDL and stage all writes before the first target
    * side effect. A malformed later message cannot truncate a hardware sequence. */
   for (I=0;I<Count;I++) {
@@ -328,7 +315,7 @@ static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG 
       S=CopyMdl(M[I],B+Offset,Length,FALSE); if (!NT_SUCCESS(S)) goto Unlock;
     } else ZeroDeviceBuffer(B+Offset,Length);
     Messages[I].Buffer=B+Offset; Messages[I].Length=Length;
-    Messages[I].Dma=A.QuadPart+Offset; Messages[I].DelayUs=X[I].DelayInUs;
+    Messages[I].Dma=D->Logical.QuadPart+Offset; Messages[I].DelayUs=X[I].DelayInUs;
     Messages[I].Read=X[I].Direction==SpbTransferDirectionFromDevice;
   }
   InterlockedExchange(&R->Cancelled,0); KeInitializeEvent(&R->CancelDone,NotificationEvent,FALSE);
@@ -338,8 +325,8 @@ static void Transfer(WDFDEVICE Device,SPBTARGET Target,SPBREQUEST Request,ULONG 
   D->ActiveRequest=Request;
   if (Generic) Engine=MiSequence(&D->Core,T->Address,Messages,Count,&Completed);
   else {
-    Engine=MiTransfer(&D->Core,T->Address,Tx?B:NULL,Tx,A.QuadPart,
-                      Rx?B+HALF:NULL,Rx,A.QuadPart+HALF);
+    Engine=MiTransfer(&D->Core,T->Address,Tx?B:NULL,Tx,D->Logical.QuadPart,
+                      Rx?B+HALF:NULL,Rx,D->Logical.QuadPart+HALF);
     if (Engine==MiOk) Completed=Count;
   }
   S=Convert(Engine); D->ActiveRequest=NULL;
@@ -426,6 +413,7 @@ static NTSTATUS ResourcesValid(WDFCMRESLIST Raw,WDFCMRESLIST Translated) {
 }
 static void ReleaseResources(DEVICE_CONTEXT *D) {
   PUCHAR Registers,DmaRegisters;
+  const BOOLEAN Idle=!D->Core.Io.Read || D->Core.DmaSafe;
   /* PnP drained the ISR. The interrupt stays valid during this callback,
    * then WDF deletes it because it was created in PrepareHardware. */
   if (D->Interrupt) WdfInterruptAcquireLock(D->Interrupt);
@@ -437,17 +425,35 @@ static void ReleaseResources(DEVICE_CONTEXT *D) {
   if (Registers) MmUnmapIoSpace(Registers,0x1000);
   if (DmaRegisters) MmUnmapIoSpace(DmaRegisters,0x80);
   RtlZeroMemory(&D->Core,sizeof(D->Core));
-  if (!D->Pinned) {
-    if (D->Buffer) { WdfObjectDelete(D->Buffer); D->Buffer=NULL; }
-    if (D->Enabler) { WdfObjectDelete(D->Enabler); D->Enabler=NULL; }
+  /* MSDN returns buffer and adapter "after completing DMA operations". Both
+   * stay allocated when the channel never reported idle. WDF objects cannot do
+   * that: KMDF frees a common buffer with the device despite references. */
+  if (D->Adapter && Idle) {
+    if (D->Buffer)
+      D->Adapter->DmaOperations->FreeCommonBuffer(D->Adapter,HALF*2,D->Logical,D->Buffer,TRUE);
+    D->Adapter->DmaOperations->PutDmaAdapter(D->Adapter);
   }
+  D->Adapter=NULL; D->Buffer=NULL;
+}
+/* APDMA takes 36-bit addresses (i2c-mt65xx.c: mt6983_compat.max_dma_support). */
+static NTSTATUS CreateDma(DEVICE_CONTEXT *D) {
+  DEVICE_DESCRIPTION Description={0}; ULONG MapRegisters;
+  Description.Version=DEVICE_DESCRIPTION_VERSION3; Description.InterfaceType=PCIBus;
+  Description.Master=Description.ScatterGather=TRUE;
+  Description.Dma32BitAddresses=Description.Dma64BitAddresses=TRUE;
+  Description.DmaAddressWidth=36; Description.MaximumLength=HALF*2;
+  D->Adapter=IoGetDmaAdapter(WdfDeviceWdmGetPhysicalDevice(D->Device),&Description,&MapRegisters);
+  if (!D->Adapter) return STATUS_INSUFFICIENT_RESOURCES;
+  D->Buffer=D->Adapter->DmaOperations->AllocateCommonBuffer(D->Adapter,HALF*2,&D->Logical,TRUE);
+  if (!D->Buffer) return STATUS_INSUFFICIENT_RESOURCES;
+  return D->Logical.QuadPart<=0 || (ULONGLONG)D->Logical.QuadPart+HALF*2>(1ULL<<36)?
+      STATUS_CONFLICTING_ADDRESSES:STATUS_SUCCESS;
 }
 NTSTATUS PrepareHardware(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resources) {
     T70_TRACE_ENTRY();
   DEVICE_CONTEXT *D=DeviceContext(Device); NTSTATUS S;
-  WDF_DMA_ENABLER_CONFIG Config; WDF_INTERRUPT_CONFIG Irq; PHYSICAL_ADDRESS Logical;
-  if (D->Pinned) return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
-  if (D->Interrupt || D->Registers || D->DmaRegisters || D->Enabler || D->Buffer)
+  WDF_INTERRUPT_CONFIG Irq;
+  if (D->Interrupt || D->Registers || D->DmaRegisters || D->Adapter)
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_DEVICE_STATE);
   S=ResourcesValid(Raw,Resources); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   KeInitializeEvent(&D->TransferEvent,SynchronizationEvent,FALSE);
@@ -455,12 +461,7 @@ NTSTATUS PrepareHardware(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resource
   if (!D->Registers) { S=STATUS_INSUFFICIENT_RESOURCES; goto Failed; }
   D->DmaRegisters=MmMapIoSpaceEx(WdfCmResourceListGetDescriptor(Resources,1)->u.Memory.Start,0x80,PAGE_READWRITE|PAGE_NOCACHE);
   if (!D->DmaRegisters) { S=STATUS_INSUFFICIENT_RESOURCES; goto Failed; }
-  WDF_DMA_ENABLER_CONFIG_INIT(&Config,WdfDmaProfileScatterGather64Duplex,HALF*2);
-  Config.AddressWidthOverride=36;
-  S=WdfDmaEnablerCreate(Device,&Config,WDF_NO_OBJECT_ATTRIBUTES,&D->Enabler); if (!NT_SUCCESS(S)) goto Failed;
-  S=WdfCommonBufferCreate(D->Enabler,HALF*2,WDF_NO_OBJECT_ATTRIBUTES,&D->Buffer); if (!NT_SUCCESS(S)) goto Failed;
-  Logical=WdfCommonBufferGetAlignedLogicalAddress(D->Buffer);
-  if (Logical.QuadPart<=0 || (ULONGLONG)Logical.QuadPart+HALF*2>(1ULL<<36)) { S=STATUS_CONFLICTING_ADDRESSES; goto Failed; }
+  S=CreateDma(D); if (!NT_SUCCESS(S)) goto Failed;
   /* Last fallible operation: a WDF interrupt cannot be manually deleted. */
   WDF_INTERRUPT_CONFIG_INIT(&Irq,InterruptIsr,NULL);
   Irq.PassiveHandling=TRUE; Irq.AutomaticSerialization=FALSE;
@@ -474,8 +475,10 @@ NTSTATUS PrepareHardware(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Resource
 Failed:
   ReleaseResources(D); return (NTSTATUS)T70_TRACE_RESULT(S);
 }
-/* Persist one fixed record per direction/outcome per controller. No bus payloads;
- * registry errors must not change the power callback's status. */
+/* Persist one fixed record per direction for a failed transition, without bus
+ * payloads. Success writes nothing: a hive flush "blocks modifications to all
+ * keys" (MSDN, RegFlushKey) and every device on the bus waits for D0. Registry
+ * errors must not change the power callback's status. */
 enum I2C_POWER_STAGE {
   I2cAlreadyActive=1, I2cResourcesMissing, I2cProviderReady, I2cClockRead,
   I2cClockRestore, I2cClockRange, I2cControllerInit, I2cControllerStop
@@ -491,17 +494,15 @@ static NTSTATUS RecordPower(DEVICE_CONTEXT *D,BOOLEAN Enter,ULONG Stage,
     WDF_POWER_DEVICE_STATE State,NTSTATUS S,NTSTATUS Raw,ULONG Ready,ULONG Clock) {
   WDFKEY Key; UNICODE_STRING Name; LARGE_INTEGER Time;
   I2C_POWER_RECORD Record={0};
-  if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return (NTSTATUS)T70_TRACE_RESULT(S);
   T70_TRACE_STAGE(Stage,S,Raw);
+  if (NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   Record.Version=1; Record.Bytes=sizeof(Record); Record.Stage=Stage;
   Record.PowerState=(ULONG)State; Record.Status=(ULONG)S; Record.RawStatus=(ULONG)Raw;
   Record.Ready=Ready; Record.Clock=Clock;
-  Record.Flags=(D->Pinned?1U:0U)|(D->Core.DmaSafe?2U:0U)|(D->Active?4U:0U);
+  Record.Flags=(D->Core.DmaSafe?2U:0U)|(D->Active?4U:0U);
   KeQuerySystemTime(&Time);
   Record.SystemTime=(ULONGLONG)Time.QuadPart; Record.InterruptTime=KeQueryInterruptTime();
-  RtlInitUnicodeString(&Name,Enter
-    ? (NT_SUCCESS(S)?L"MtkI2cD0EntryDiag":L"MtkI2cD0EntryFailDiag")
-    : (NT_SUCCESS(S)?L"MtkI2cD0ExitDiag":L"MtkI2cD0ExitFailDiag"));
+  RtlInitUnicodeString(&Name,Enter?L"MtkI2cD0EntryFailDiag":L"MtkI2cD0ExitFailDiag");
   if (NT_SUCCESS(WdfDeviceOpenRegistryKey(D->Device,PLUGPLAY_REGKEY_DEVICE,KEY_SET_VALUE,
                                         WDF_NO_OBJECT_ATTRIBUTES,&Key))) {
     (VOID)WdfRegistryAssignValue(Key,&Name,REG_BINARY,sizeof(Record),&Record);
@@ -535,11 +536,7 @@ NTSTATUS D0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   Stage=I2cControllerInit;
   S=Convert(MiInitialize(&D->Core,&Io,Clock,400000));
   Raw=S;
-  if (!D->Core.DmaSafe && D->Core.Io.Read) PinDma(D);
-  if (NT_SUCCESS(S)) {
-    UnpinDma(D);
-    D->Active=TRUE;
-  }
+  if (NT_SUCCESS(S)) D->Active=TRUE;
 Done:
   return RecordPower(D,TRUE,Stage,Previous,S,Raw,Ready,Clock);
 }
@@ -548,19 +545,13 @@ NTSTATUS D0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   DEVICE_CONTEXT *D=DeviceContext(Device); NTSTATUS S=STATUS_SUCCESS;
   WdfWaitLockAcquire(D->Lock,NULL);
   D->Active=FALSE; if (D->Core.Io.Read) S=Convert(MiStop(&D->Core));
-  if (NT_SUCCESS(S)) UnpinDma(D);
-  else PinDma(D);
   WdfWaitLockRelease(D->Lock);
   return RecordPower(D,FALSE,I2cControllerStop,Target,S,S,MAXULONG,MAXULONG);
 }
 NTSTATUS ReleaseHardware(WDFDEVICE Device,WDFCMRESLIST Resources) {
     T70_TRACE_ENTRY();
-  DEVICE_CONTEXT *D=DeviceContext(Device); UNREFERENCED_PARAMETER(Resources);
-  /* Hardware access ends at D0Exit; an unexpected active release retains DMA
-   * allocations instead of trying to stop an inaccessible controller here. */
-  if (D->Active || (D->Core.Io.Read && !D->Core.DmaSafe)) PinDma(D);
-  D->Active=FALSE;
-  ReleaseResources(D);
+  UNREFERENCED_PARAMETER(Resources);
+  ReleaseResources(DeviceContext(Device));
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 NTSTATUS DeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {

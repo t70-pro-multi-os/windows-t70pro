@@ -25,7 +25,7 @@ typedef struct { void *D, *Read, *Write, *Now, *Delay, *Barrier, *Cancel, *Wait;
 typedef struct { MI_IO Io; int DmaSafe, Ready; } CORE;
 typedef struct {
   void *Device, *Registers, *DmaRegisters, *Buffer, *Interrupt, *Lock;
-  int Active, Pinned;
+  int Active;
   CORE Core;
 } DEVICE_CONTEXT, *WDFDEVICE;
 #define C_ASSERT(c) _Static_assert(c, #c)
@@ -42,7 +42,6 @@ typedef struct {
 #define KEY_SET_VALUE 2
 #define REG_BINARY 3
 #define WDF_NO_OBJECT_ATTRIBUTES NULL
-#define PASSIVE_LEVEL 0
 #define T70_TRACE_POWER(s) ((void)(s))
 #define T70_TRACE_STAGE(a,b,c) ((void)0)
 #define T70_TRACE_RESULT(s) (s)
@@ -56,15 +55,14 @@ typedef struct {
 #define WaitForEvent NULL
 static NTSTATUS acpi[3], init, stop;
 static ULONG values[3];
-static int calls, held, writes, closes, irql, deny_key;
+static int calls, held, writes, closes, deny_key;
 static uint8_t stored[56];
 static const wchar_t *last_name;
-static int KeGetCurrentIrql(void) { return irql; }
 static void KeQuerySystemTime(LARGE_INTEGER *t) { t->QuadPart=456; }
 static ULONGLONG KeQueryInterruptTime(void) { return 123; }
 static void RtlInitUnicodeString(UNICODE_STRING *out, const wchar_t *s) { *out=s; }
 static NTSTATUS WdfDeviceOpenRegistryKey(void *d,int key,int access,void *o,WDFKEY *out) {
-  (void)o; assert(d && !held && !irql && key==1 && access==2);
+  (void)o; assert(d && !held && key==1 && access==2);
   if (deny_key) return BAD;
   *out=d; return 0;
 }
@@ -85,8 +83,6 @@ static NTSTATUS MiInitialize(CORE *core,MI_IO *io,ULONG clock,ULONG rate) {
   core->Io.Read=(void*)1;core->DmaSafe=NT_SUCCESS(init);return init;
 }
 static NTSTATUS MiStop(CORE *core) { assert(core->Io.Read && held); return stop; }
-static void PinDma(DEVICE_CONTEXT *d) { d->Pinned=1; }
-static void UnpinDma(DEVICE_CONTEXT *d) { d->Pinned=0; }
 """
 cases = r"""
 static void check(ULONG phase, NTSTATUS result, NTSTATUS raw, ULONG ready, ULONG clock,
@@ -110,17 +106,17 @@ int main(void) {
   check(I2cClockRestore,STATUS_DEVICE_NOT_READY,STATUS_OBJECT_NAME_NOT_FOUND,1,0,fail);
   calls=0; acpi[2]=0; values[2]=1; assert(D0Entry(&d,4)==STATUS_DEVICE_NOT_READY);
   check(I2cClockRange,STATUS_DEVICE_NOT_READY,0,1,1,fail);
-  calls=0; values[2]=26000000; assert(D0Entry(&d,4)==0 && d.Active);
-  check(I2cControllerInit,0,0,1,26000000,L"MtkI2cD0EntryDiag");
-  stop=BAD; assert(D0Exit(&d,4)==BAD && !d.Active && d.Pinned);
+  /* Success touches no registry key. */
+  int count=writes; calls=0; values[2]=26000000;
+  assert(D0Entry(&d,4)==0 && d.Active && writes==count);
+  stop=BAD; assert(D0Exit(&d,4)==BAD && !d.Active);
   check(I2cControllerStop,BAD,BAD,MAXULONG,MAXULONG,L"MtkI2cD0ExitFailDiag");
-  calls=0; values[1]=26000000;
-  assert(D0Entry(&d,4)==0 && d.Active && !d.Pinned && d.Core.DmaSafe);
-  check(I2cControllerInit,0,0,1,26000000,L"MtkI2cD0EntryDiag");
-  stop=0; assert(D0Exit(&d,4)==0 && !d.Active && !d.Pinned);
-  int count=writes; calls=0; acpi[0]=BAD; deny_key=1;
-  assert(D0Entry(&d,4)==STATUS_DEVICE_NOT_READY && writes==count);
-  calls=0; deny_key=0; irql=1;
+  count=writes; calls=0; values[1]=26000000;
+  assert(D0Entry(&d,4)==0 && d.Active && d.Core.DmaSafe);
+  stop=0; assert(D0Exit(&d,4)==0 && !d.Active && writes==count);
+  calls=0; init=BAD; assert(D0Entry(&d,4)==BAD && !d.Active && writes==count+1);
+  check(I2cControllerInit,BAD,BAD,1,26000000,fail);
+  count=writes; calls=0; acpi[0]=BAD; deny_key=1;
   assert(D0Entry(&d,4)==STATUS_DEVICE_NOT_READY && writes==count);
   return 0;
 }
