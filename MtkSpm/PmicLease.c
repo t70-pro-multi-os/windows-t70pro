@@ -6,14 +6,6 @@
 #define ExGetPrmInterface MtkPrmScopedInterface
 #endif
 
-
-#ifndef STATUS_PRM_MODULE_ALREADY_LOCKED
-#define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)
-#endif
-#ifndef STATUS_PRM_MODULE_UNLOCKED
-#define STATUS_PRM_MODULE_UNLOCKED ((NTSTATUS)0xC0EE020CL)
-#endif
-
 /* Broker polls: about 1 ms of 10 us polls, then 1 ms sleeps (all callers run
  * at PASSIVE_LEVEL). The firmware lock is also held by EFI runtime RTC calls
  * and UFS power jobs, and the broker takes over a job whose owner has not
@@ -24,15 +16,12 @@
 #define PMIC_LEASE_SLEEP_100NS 10000LL
 #define PMIC_LEASE_BEGIN_100NS 1000000ULL
 #define PMIC_LEASE_JOB_100NS 2500000ULL
-#define PMIC_LEASE_MAX_CALLS 4096U
 /* Consecutive lost or malformed Step/Ack replies before giving up; both are
  * safe to ask again for the same job. */
 #define PMIC_LEASE_MAX_LOST 8U
 /* PmicSettle/PmicClose: the broker no longer holds the job as live. PmicCall
  * never returns this status, so it cannot be confused with a call result. */
 #define PMIC_JOB_GONE STATUS_INVALID_DEVICE_STATE
-#define PMIC_LEASE_CONTENDED_PAUSE_100NS 10000LL
-#define PMIC_LEASE_CONTENDED_LIMIT_100NS 500000ULL
 
 C_ASSERT(sizeof(MTK_PMIC_BROKER_REQUEST) == 64U);
 
@@ -72,7 +61,6 @@ static const PMIC_LEASE_KIND Kinds[] = {
 
 typedef struct {
     ULONGLONG Start;
-    ULONG Calls;
     BOOLEAN YieldOnBusy;
     ULONGLONG Budget;
     ULONG Waits;
@@ -87,14 +75,14 @@ static ULONGLONG PmicNow(VOID)
 
 static PMIC_LEASE_POLL PmicPoll(USHORT Version, ULONGLONG Budget, BOOLEAN YieldOnBusy)
 {
-    PMIC_LEASE_POLL Poll = {PmicNow(), 0, YieldOnBusy, Budget, 0, Version};
+    PMIC_LEASE_POLL Poll = {PmicNow(), YieldOnBusy, Budget, 0, Version};
     return Poll;
 }
 
 /* Wait before asking the broker again. */
 static VOID PmicPollWait(PMIC_LEASE_POLL *Poll)
 {
-    if (Poll->Waits++ < PMIC_LEASE_SPIN_POLLS || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    if (Poll->Waits++ < PMIC_LEASE_SPIN_POLLS) {
         KeStallExecutionProcessor(PMIC_LEASE_POLL_US);
         return;
     }
@@ -103,40 +91,14 @@ static VOID PmicPollWait(PMIC_LEASE_POLL *Poll)
     (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
 }
 
-/* STATUS_PRM_INTERFACE_INACCESSIBLE is preserved (the callers' start
-   diagnostics and deferral use it) and returns at once while PRM is closed.
-   Contention on a session call is retried for up to 50 ms, then reported as
-   busy. Invocation contention uses the broker poll budget. A refused unlock
-   leaves ModuleLocked for cleanup to finish. */
-static NTSTATUS PmicSessionStatus(NTSTATUS Status)
-{
-    return Status == STATUS_PRM_CONCURRENT_OPERATION ? STATUS_DEVICE_BUSY : Status;
-}
-
-/* TRUE after a 1 ms pause, until 50 ms after the first (*Since, MAXULONGLONG before it). */
-static BOOLEAN PmicContended(NTSTATUS Status, ULONGLONG *Since)
-{
-    if (Status != STATUS_PRM_CONCURRENT_OPERATION || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return FALSE;
-    }
-    ULONGLONG Now = PmicNow();
-    if (*Since == MAXULONGLONG) {
-        *Since = Now;
-    }
-    if (Now < *Since || Now - *Since >= PMIC_LEASE_CONTENDED_LIMIT_100NS) {
-        return FALSE;
-    }
-    LARGE_INTEGER Delay;
-    Delay.QuadPart = -PMIC_LEASE_CONTENDED_PAUSE_100NS;
-    return KeDelayExecutionThread(KernelMode, FALSE, &Delay) == STATUS_SUCCESS;
-}
-
+/* The caller runs inside the module lock (PrmSession.c), which also waits out
+ * a refused invocation; one still refused is a broker Busy here. */
 static NTSTATUS PmicCall(MTK_PMIC_LEASE *Pmic, PMIC_LEASE_POLL *Poll,
                          USHORT Operation, ULONGLONG Generation, ULONG Address,
                          ULONG Value, MTK_PMIC_BROKER_REQUEST *Reply)
 {
     const USHORT Version = Poll->Version;
-    while (Poll->Calls < PMIC_LEASE_MAX_CALLS && PmicNow() - Poll->Start < Poll->Budget) {
+    while (PmicNow() - Poll->Start < Poll->Budget) {
         GUID Guid = PmicHandler;
         ULONGLONG EfiStatus = MAXULONGLONG;
         *Reply = (MTK_PMIC_BROKER_REQUEST){0};
@@ -146,7 +108,6 @@ static NTSTATUS PmicCall(MTK_PMIC_LEASE *Pmic, PMIC_LEASE_POLL *Poll,
         Reply->Generation = Generation;
         Reply->Address = Address;
         Reply->Value = Value;
-        ++Poll->Calls;
         NTSTATUS Status = Pmic->Interface.InvokeHandler(&Guid, Reply, 0, &EfiStatus);
         if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
             return Status;
@@ -241,9 +202,7 @@ static NTSTATUS PmicSettle(MTK_PMIC_LEASE *Pmic, PMIC_LEASE_POLL *Poll, ULONGLON
         } else if (++Lost >= PMIC_LEASE_MAX_LOST) {
             return Status;
         }
-        if (Poll->Calls >= PMIC_LEASE_MAX_CALLS || PmicNow() - Poll->Start >= Poll->Budget) {
-            return STATUS_DEVICE_BUSY;
-        }
+        if (PmicNow() - Poll->Start >= Poll->Budget) return STATUS_DEVICE_BUSY;
         PmicPollWait(Poll);
     }
 }
@@ -271,9 +230,7 @@ static NTSTATUS PmicClose(MTK_PMIC_LEASE *Pmic, PMIC_LEASE_POLL *Poll, ULONGLONG
             Status = STATUS_DEVICE_DATA_ERROR;
         }
         if (++Lost >= PMIC_LEASE_MAX_LOST) return Status;
-        if (Poll->Calls >= PMIC_LEASE_MAX_CALLS || PmicNow() - Poll->Start >= Poll->Budget) {
-            return STATUS_DEVICE_BUSY;
-        }
+        if (PmicNow() - Poll->Start >= Poll->Budget) return STATUS_DEVICE_BUSY;
         PmicPollWait(Poll);
     }
 }
@@ -319,7 +276,7 @@ static NTSTATUS PmicResolve(MTK_PMIC_LEASE *Pmic, BOOLEAN YieldOnBusy)
 /* One broker job. A write may complete Invalid (CONN: the broker refused
  * the rail value) or IoError (the read back differs); both are acknowledged
  * and reported. A job that cannot be finished within its budget is left to
- * the next call (PmicResolve), never to the PRM module lock. */
+ * the next call (PmicResolve). */
 static NTSTATUS PmicJob(MTK_PMIC_LEASE *Pmic, USHORT Operation, ULONG Address,
                         ULONG Value, PULONG ReadValue, BOOLEAN YieldOnBusy)
 {
@@ -414,166 +371,48 @@ static NTSTATUS PmicJob(MTK_PMIC_LEASE *Pmic, USHORT Operation, ULONG Address,
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS PmicUnlock(MTK_PMIC_LEASE *Pmic, BOOLEAN Wait)
+static NTSTATUS PmicLeaseJob(MTK_PMIC_LEASE *Pmic, USHORT Operation, ULONG Address,
+                             ULONG Value, PULONG ReadValue)
 {
-    GUID Guid = PmicHandler;
-    ULONGLONG Since = MAXULONGLONG;
-    NTSTATUS Status;
-    do {
-        Status = Pmic->Interface.UnlockModule(&Guid);
-    } while (Wait && PmicContended(Status, &Since));
-    if (Status == STATUS_SUCCESS || Status == STATUS_PRM_MODULE_UNLOCKED) {
-        Pmic->ModuleLocked = FALSE;
-        Status = STATUS_SUCCESS;
-    }
-    /* Any other answer keeps ModuleLocked, and the next call unlocks first.
-       The lock only keeps the module from being replaced: the broker
-       serializes jobs itself. A lock left held for the boot would refuse
-       every other PRM client (STATUS_PRM_MODULE_ALREADY_LOCKED). */
-    Status = PmicSessionStatus(Status);
-    return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
-}
-
-NTSTATUS MtkPmicLeaseDrainModule(MTK_PMIC_LEASE *Pmic)
-{
-    if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
-    if (!Pmic->ModuleLocked) return STATUS_SUCCESS;
-    return PmicUnlock(Pmic, FALSE);
-}
-
-static NTSTATUS PmicLock(MTK_PMIC_LEASE *Pmic, BOOLEAN Wait, NTSTATUS *Raw)
-{
-    if (Pmic->ModuleLocked) {
-        /* An unlock that did not complete is finished before locking again. */
-        NTSTATUS Status = PmicUnlock(Pmic, TRUE);
-        if (Status != STATUS_SUCCESS) return Status;
-    }
-    GUID Guid = PmicHandler;
-    ULONGLONG Since = MAXULONGLONG;
-    NTSTATUS Status;
-    do {
-        Status = Pmic->Interface.LockModule(&Guid);
-        if (Raw) *Raw = Status;
-        if (Status == STATUS_PRM_MODULE_ALREADY_LOCKED)
-            Status = STATUS_PRM_CONCURRENT_OPERATION;
-    } while (Wait && PmicContended(Status, &Since));
-    Status = PmicSessionStatus(Status);
-    if (Status == STATUS_SUCCESS) Pmic->ModuleLocked = TRUE;
-    return NT_SUCCESS(Status) && Status != STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : Status;
-}
-
-static NTSTATUS PmicEndWindow(MTK_PMIC_LEASE *Pmic, NTSTATUS Status)
-{
-    if (Pmic->ModuleLocked) {
-        NTSTATUS Unlock = PmicUnlock(Pmic, TRUE);
-        if (Unlock != STATUS_SUCCESS) return Unlock;
-    }
-    return Status;
-}
-
-static NTSTATUS PmicScopedJob(MTK_PMIC_LEASE *Pmic, USHORT Operation, ULONG Address,
-                              ULONG Value, PULONG ReadValue)
-{
-    NTSTATUS Status = PmicLock(Pmic, TRUE, NULL);
+    /* A lease the firmware no longer holds answers stale or wrong state;
+       never silently reacquire or replay. */
+    NTSTATUS Status = PmicResolve(Pmic, FALSE);
     if (Status != STATUS_SUCCESS) return Status;
-    /* Pin across Begin/Step/Ack only. Firmware keeps the lease and its
-       snapshots, while the other lease owners, BAT0 and UFS can take the
-       OS pin between complete jobs. A module replacement without that
-       lease returns stale/wrong-state; never silently reacquire or replay. */
-    Status = PmicResolve(Pmic, FALSE);
-    if (Status == STATUS_SUCCESS) {
-        Status = !Pmic->Lease ? STATUS_DEVICE_NOT_READY :
-            PmicJob(Pmic, Operation, Address, Value, ReadValue, FALSE);
-    }
-    return PmicEndWindow(Pmic, Status);
+    return !Pmic->Lease ? STATUS_DEVICE_NOT_READY :
+        PmicJob(Pmic, Operation, Address, Value, ReadValue, FALSE);
 }
 
-NTSTATUS MtkPmicLeaseProbeReady(VOID)
+static NTSTATUS PmicAcquire(MTK_PMIC_LEASE *Pmic, MTK_PMIC_LEASE_KIND Kind, BOOLEAN Try)
 {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
-    PRM_INTERFACE Interface = {0};
-    /* No module lock, firmware invocation or hardware access: do not power
-       anything merely to discover that Windows PRM is still closed. */
-    NTSTATUS Status = ExGetPrmInterface(PRM_INTERFACE_V1, &Interface);
-    if (Status != STATUS_SUCCESS) return NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
-    return Interface.Version == PRM_INTERFACE_V1 && Interface.LockModule &&
-           Interface.UnlockModule && Interface.QueryHandler && Interface.InvokeHandler ?
-           STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
-}
-
-static NTSTATUS PmicAcquire(MTK_PMIC_LEASE *Pmic, MTK_PMIC_LEASE_KIND Kind, ULONG Flags, BOOLEAN *Locked)
-{
-    const BOOLEAN Wait = (Flags & MTK_PMIC_LEASE_TRY) == 0;
-    if (Pmic->ModuleLocked) {
-        /* Release the old module pin through the interface that acquired it,
-           before fetching a new interface or calling the firmware broker. */
-        *Locked = TRUE;
-        Pmic->LastAcquireStep = MtkPmicLeaseStepDrainModule;
-        Pmic->LastAcquireUnlock = PmicUnlock(Pmic, Wait);
-        if (Pmic->LastAcquireUnlock != STATUS_SUCCESS) {
-            return Pmic->LastAcquireFailure = Pmic->LastAcquireUnlock;
-        }
-    }
+    const BOOLEAN Yield = Try || Kinds[Kind].YieldAcquire;
+    const ULONG Capability = Kinds[Kind].Capability;
     Pmic->LastAcquireStep = MtkPmicLeaseStepGetInterface;
-    PRM_INTERFACE Interface = {0};
-    NTSTATUS Status = PmicSessionStatus(ExGetPrmInterface(PRM_INTERFACE_V1, &Interface));
-    if (Status != STATUS_SUCCESS) {
-        return Pmic->LastAcquireFailure = NT_SUCCESS(Status) ? STATUS_UNSUCCESSFUL : Status;
-    }
-    if (Interface.Version != PRM_INTERFACE_V1 || !Interface.LockModule || !Interface.UnlockModule ||
-        !Interface.QueryHandler || !Interface.InvokeHandler) {
-        return Pmic->LastAcquireFailure = STATUS_NOT_SUPPORTED;
-    }
-    Pmic->LastAcquireStep = MtkPmicLeaseStepLockModule;
-    Pmic->Interface = Interface;
-    Pmic->Kind = Kind;
-    Status = PmicLock(Pmic, Wait, &Pmic->LastAcquireLockRaw);
-    if (Status != STATUS_SUCCESS) {
-        return Pmic->LastAcquireFailure = Status;
-    }
-    *Locked = TRUE;
-
+    NTSTATUS Status = ExGetPrmInterface(PRM_INTERFACE_V1, &Pmic->Interface);
+    if (Status != STATUS_SUCCESS) return Status;
     Pmic->LastAcquireStep = MtkPmicLeaseStepQueryHandler;
     BOOLEAN Present = FALSE;
     GUID Guid = PmicHandler;
-    ULONGLONG Since = MAXULONGLONG;
-    do {
-        Status = Interface.QueryHandler(&Guid, &Present);
-    } while (Wait && PmicContended(Status, &Since));
-    Status = PmicSessionStatus(Status);
-    if (Status == STATUS_SUCCESS && Present == TRUE) {
-        const ULONG Capability = Kinds[Kind].Capability;
-        Pmic->LastAcquireStep = MtkPmicLeaseStepQueryBroker;
-        PMIC_LEASE_POLL Poll = PmicPoll(Kinds[Kind].Version, PMIC_LEASE_BEGIN_100NS, !Wait);
-        MTK_PMIC_BROKER_REQUEST Reply;
-        Status = PmicCall(Pmic, &Poll, MtkPmicBrokerQuery, 0, 0, 0, &Reply);
-        if (Status == STATUS_SUCCESS) {
-            /* Older firmware answers an unknown version Invalid. */
-            if (Reply.Result == MtkPmicBrokerResultInvalid || (Reply.Flags & Capability) == 0) {
-                Status = STATUS_NOT_SUPPORTED;
-            } else if (Reply.State != MtkPmicBrokerStateIdle || Reply.Result != MtkPmicBrokerResultSuccess ||
-                       Reply.Flags != Capability || Reply.Generation || Reply.Address || Reply.Value) {
-                Status = STATUS_DEVICE_DATA_ERROR;
-            } else {
-                Pmic->LastAcquireStep = MtkPmicLeaseStepAcquire;
-                Status = PmicResolve(Pmic, !Wait || Kinds[Kind].YieldAcquire);
-                if (Status == STATUS_SUCCESS && Pmic->Lease && Pmic->Kind != Kind) {
-                    /* A settled acquire of another kind is held: not this one. */
-                    Status = STATUS_DEVICE_BUSY;
-                } else if (Status == STATUS_SUCCESS && !Pmic->Lease) {
-                    Pmic->Kind = Kind;
-                    Status = PmicJob(Pmic, Kinds[Kind].Acquire, 0, 0, NULL, !Wait || Kinds[Kind].YieldAcquire);
-                }
-            }
-        }
-    } else if (NT_SUCCESS(Status)) {
-        Status = Status == STATUS_SUCCESS ? STATUS_NOT_SUPPORTED : STATUS_UNSUCCESSFUL;
+    Status = Pmic->Interface.QueryHandler(&Guid, &Present);
+    if (Status != STATUS_SUCCESS) return Status;
+    if (!Present) return STATUS_NOT_SUPPORTED;
+    Pmic->LastAcquireStep = MtkPmicLeaseStepQueryBroker;
+    PMIC_LEASE_POLL Poll = PmicPoll(Kinds[Kind].Version, PMIC_LEASE_BEGIN_100NS, Try);
+    MTK_PMIC_BROKER_REQUEST Reply;
+    Status = PmicCall(Pmic, &Poll, MtkPmicBrokerQuery, 0, 0, 0, &Reply);
+    if (Status != STATUS_SUCCESS) return Status;
+    /* Older firmware answers an unknown version Invalid. */
+    if (Reply.Result == MtkPmicBrokerResultInvalid || (Reply.Flags & Capability) == 0) return STATUS_NOT_SUPPORTED;
+    if (Reply.State != MtkPmicBrokerStateIdle || Reply.Result != MtkPmicBrokerResultSuccess ||
+        Reply.Flags != Capability || Reply.Generation || Reply.Address || Reply.Value) {
+        return STATUS_DEVICE_DATA_ERROR;
     }
-    Pmic->LastAcquireFailure = Status;
-    Pmic->LastAcquireUnlock = PmicUnlock(Pmic, TRUE);
-    if (Pmic->LastAcquireUnlock != STATUS_SUCCESS) return Pmic->LastAcquireUnlock;
-    if (Status == STATUS_SUCCESS) Pmic->LastAcquireStep = MtkPmicLeaseStepNone;
-    return Status;
+    Pmic->LastAcquireStep = MtkPmicLeaseStepAcquire;
+    Status = PmicResolve(Pmic, Yield);
+    if (Status != STATUS_SUCCESS) return Status;
+    /* A settled acquire of another kind is held: not this one. */
+    if (Pmic->Lease) return Pmic->Kind == Kind ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+    Pmic->Kind = Kind;
+    return PmicJob(Pmic, Kinds[Kind].Acquire, 0, 0, NULL, Yield);
 }
 
 NTSTATUS MtkPmicLeaseAcquire(MTK_PMIC_LEASE *Pmic, MTK_PMIC_LEASE_KIND Kind, ULONG Flags)
@@ -590,9 +429,10 @@ NTSTATUS MtkPmicLeaseAcquire(MTK_PMIC_LEASE *Pmic, MTK_PMIC_LEASE_KIND Kind, ULO
     if (Pmic->Lease) {
         return STATUS_DEVICE_BUSY;
     }
-    BOOLEAN Locked = FALSE;
-    NTSTATUS Status = PmicAcquire(Pmic, Kind, Flags, &Locked);
-    return (Flags & MTK_PMIC_LEASE_DEFER_BEFORE_LOCK) && Locked &&
+    NTSTATUS Status = PmicAcquire(Pmic, Kind, (Flags & MTK_PMIC_LEASE_TRY) != 0);
+    if (Status == STATUS_SUCCESS) Pmic->LastAcquireStep = MtkPmicLeaseStepNone;
+    Pmic->LastAcquireFailure = Status;
+    return (Flags & MTK_PMIC_LEASE_DEFER_BEFORE_LOCK) &&
            Status == STATUS_PRM_INTERFACE_INACCESSIBLE ? STATUS_DEVICE_NOT_READY : Status;
 }
 
@@ -601,19 +441,24 @@ NTSTATUS MtkPmicLeaseRelease(MTK_PMIC_LEASE *Pmic)
     if (!Pmic || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!Pmic->Lease && !Pmic->Outstanding) return PmicEndWindow(Pmic, STATUS_SUCCESS);
-
-    NTSTATUS Status = PmicLock(Pmic, TRUE, NULL);
-    if (Status != STATUS_SUCCESS) return Status;
+    if (!Pmic->Lease && !Pmic->Outstanding) return STATUS_SUCCESS;
     /* A left job is settled first; a settled acquire is released too. */
-    Status = PmicResolve(Pmic, FALSE);
-    if (Status != STATUS_SUCCESS || !Pmic->Lease) return PmicEndWindow(Pmic, Status);
+    NTSTATUS Status = PmicResolve(Pmic, FALSE);
+    if (Status != STATUS_SUCCESS || !Pmic->Lease) return Status;
     PMIC_LEASE_POLL Poll = PmicPoll(Kinds[Pmic->Kind].Version, PMIC_LEASE_BEGIN_100NS, FALSE);
     MTK_PMIC_BROKER_REQUEST Reply;
     Status = PmicCall(Pmic, &Poll, Kinds[Pmic->Kind].Release, Pmic->Lease, 0, 0, &Reply);
     if (Status == STATUS_SUCCESS) {
         if (BeginRejected(&Reply)) {
-            Status = PmicResult(Reply.Result);
+            /* Not held: the firmware restarted under this driver (S4, Fast
+               Startup). CONN answers wrong state for a lease it still holds,
+               while its rails are not restored. */
+            if (Reply.Result == MtkPmicBrokerResultStaleGeneration ||
+                (Reply.Result == MtkPmicBrokerResultWrongState && Pmic->Kind != MtkPmicLeaseConnRails)) {
+                Pmic->Lease = 0;
+            } else {
+                Status = PmicResult(Reply.Result);
+            }
         } else if (Reply.State != MtkPmicBrokerStateIdle || Reply.Result != MtkPmicBrokerResultSuccess ||
                    Reply.Generation < Pmic->Lease || Reply.Address || Reply.Value) {
             /* CONN echoes the lease; audio answers the latest job generation. */
@@ -624,7 +469,7 @@ NTSTATUS MtkPmicLeaseRelease(MTK_PMIC_LEASE *Pmic)
     }
     /* Release is a metadata operation, idempotent for the old token.
        It cannot leave a WACS command pending, even with a lost reply. */
-    return PmicEndWindow(Pmic, Status);
+    return Status;
 }
 
 NTSTATUS MtkPmicLeaseRead(MTK_PMIC_LEASE *Pmic, ULONG Address, ULONG *Value)
@@ -636,7 +481,7 @@ NTSTATUS MtkPmicLeaseRead(MTK_PMIC_LEASE *Pmic, ULONG Address, ULONG *Value)
     if (!Pmic->Lease) {
         return STATUS_DEVICE_NOT_READY;
     }
-    NTSTATUS Status = PmicScopedJob(Pmic, Kinds[Pmic->Kind].Read, Address, 0, &Result);
+    NTSTATUS Status = PmicLeaseJob(Pmic, Kinds[Pmic->Kind].Read, Address, 0, &Result);
     if (Status == STATUS_SUCCESS) {
         *Value = Result;
     }
@@ -656,5 +501,5 @@ NTSTATUS MtkPmicLeaseWrite(MTK_PMIC_LEASE *Pmic, ULONG Address, ULONG Mask, ULON
     if (!Kind->MaskedWrite && Mask != MAXUSHORT) {
         return STATUS_INVALID_PARAMETER;
     }
-    return PmicScopedJob(Pmic, Kind->Write, Address, Kind->MaskedWrite ? (Mask << 16) | Data : Data, NULL);
+    return PmicLeaseJob(Pmic, Kind->Write, Address, Kind->MaskedWrite ? (Mask << 16) | Data : Data, NULL);
 }

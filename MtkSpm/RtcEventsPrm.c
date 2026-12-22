@@ -12,94 +12,105 @@
 #define ExGetPrmInterface MtkPrmScopedInterface
 #endif
 
-#define EFI_ERROR_STATUS(Code) (UINT64_C(0x8000000000000000) | (Code))
-#ifndef STATUS_PRM_MODULE_ALREADY_LOCKED
-#define STATUS_PRM_MODULE_ALREADY_LOCKED ((NTSTATUS)0xC0EE0204L)
-#endif
+/* prm.sys returns the low 32 bits of the handler's EFI_STATUS, sign-extended
+ * (prminterface.h: PRM_HANDLER_ROUTINE returns NTSTATUS), so the error bit is
+ * lost and the code arrives alone. */
+enum {
+    EfiSuccess, EfiInvalidParameter = 2, EfiUnsupported = 3, EfiNotReady = 6,
+    EfiDeviceError = 7, EfiNotFound = 14, EfiAccessDenied = 15, EfiTimeout = 18
+};
 
-/* RTC, PMIC and UFS handlers share MtkUfsPrm. MtkSpm serializes its
- * Windows clients, while the SD and UFS boot paths and the ACPI interpreter
- * can also use this PRM module. A concurrent or locked-module status means
- * the call did not run. Retry that refusal for up to RTC_PRM_TRIES calls,
- * then return MaliBusy to the caller. */
-#define RTC_PRM_TRIES 50U
-#define RTC_PRM_PAUSE_100NS 10000
-
-static BOOLEAN RtcPrmBusy(NTSTATUS Status)
-{
-    return Status == STATUS_PRM_CONCURRENT_OPERATION || Status == STATUS_PRM_MODULE_ALREADY_LOCKED;
-}
+/* A request starts within the broker's takeover of a left job (50 ms); once it
+ * runs, the firmware ends it, after 1 s per RTC commit (MTK_RTC_POLL_TIMEOUT). */
+#define RTC_START_LIMIT_100NS   1000000ULL
+#define RTC_REQUEST_LIMIT_100NS 50000000ULL
+#define RTC_FAST_STEPS          64U
 
 typedef char RtcEventRequestSize[(sizeof(MTK_RTC_EVENT_REQUEST) == 32) ? 1 : -1];
 
+/* prm.sys did not run the handler; a contended call has already waited in
+ * PrmSession.c. */
 static MALI_RESULT RtcTransportResult(NTSTATUS Status)
 {
     switch (Status) {
-    case STATUS_SUCCESS:
-        return MaliOk;
-    case STATUS_NOT_FOUND:
+    case STATUS_PRM_HANDLER_NOT_FOUND:
+    case STATUS_NOT_FOUND: /* The same from QueryHandler. */
     case STATUS_NOT_SUPPORTED:
         return MaliUnsupported;
     case STATUS_PRM_INTERFACE_INACCESSIBLE:
-    case STATUS_DEVICE_NOT_READY:
         return MaliOffline;
     case STATUS_PRM_CONCURRENT_OPERATION:
-    case STATUS_PRM_MODULE_ALREADY_LOCKED:
-    case STATUS_DEVICE_BUSY:
         return MaliBusy;
-    case STATUS_TIMEOUT:
-        return MaliTimeout;
     default:
         return MaliFault;
     }
 }
 
-static MALI_RESULT InvokeRtcHandler(void *Request,MTK_RTC_ACPI_COMMAND Command)
+/* Handlers run at DISPATCH_LEVEL, so a request is made in calls of about 50 us
+ * (MtkRtcEventWire.h). Firmware without steps refuses the first one before it
+ * accesses anything, and is asked to finish the request in one call. */
+static NTSTATUS RtcInvoke(PPRM_INTERFACE Interface,void *Request,uint32_t *Step,uint32_t *Efi)
+{
+    GUID HandlerGuid = MTK_RTC_ACPI_PRM_HANDLER_GUID;
+    ULONG64 Qpc, Result = 0;
+    const ULONGLONG Start = KeQueryInterruptTimePrecise(&Qpc);
+
+    *Step = MTK_RTC_STEP_FIRST;
+    for (ULONG Calls = 1;; ++Calls) {
+        NTSTATUS Status = Interface->InvokeHandler(&HandlerGuid, Request, 0, &Result);
+        if (Status != STATUS_SUCCESS)
+            return Status;
+        *Efi = (uint32_t)Result;
+        if (*Efi == EfiInvalidParameter && Calls == 1) {
+            *Step = 0;
+            continue;
+        }
+        if (*Efi || !*Step)
+            return STATUS_SUCCESS;
+        const BOOLEAN Waiting = *Step == MTK_RTC_STEP_FIRST; /* The PMIC is in use elsewhere. */
+        if (KeQueryInterruptTimePrecise(&Qpc) - Start >= (Waiting ? RTC_START_LIMIT_100NS : RTC_REQUEST_LIMIT_100NS)) {
+            *Efi = Waiting ? EfiNotReady : EfiTimeout;
+            return STATUS_SUCCESS;
+        }
+        if (Calls >= RTC_FAST_STEPS) {
+            LARGE_INTEGER Pause;
+            Pause.QuadPart = -10000;
+            (void)KeDelayExecutionThread(KernelMode, FALSE, &Pause);
+        }
+    }
+}
+
+static MALI_RESULT InvokeRtcHandler(void *Request,uint32_t *Step,MTK_RTC_ACPI_COMMAND Command)
 {
     GUID HandlerGuid = MTK_RTC_ACPI_PRM_HANDLER_GUID;
     PRM_INTERFACE Interface;
     BOOLEAN Found = FALSE;
-    ULONG64 EfiStatus = EFI_ERROR_STATUS(7);
-    NTSTATUS Status;
+    uint32_t Efi = EfiDeviceError;
+    NTSTATUS Status = ExGetPrmInterface(PRM_INTERFACE_V1, &Interface);
 
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return MaliBusy;
-
-    RtlZeroMemory(&Interface, sizeof(Interface));
-    Status = ExGetPrmInterface(PRM_INTERFACE_V1, &Interface);
-    if (Status != STATUS_SUCCESS)
-        return RtcTransportResult(Status);
-    if (Interface.QueryHandler == NULL || Interface.InvokeHandler == NULL)
+    if (Status == STATUS_SUCCESS)
+        Status = Interface.QueryHandler(&HandlerGuid, &Found);
+    if (Status == STATUS_SUCCESS && !Found)
         return MaliUnsupported;
-    Status = Interface.QueryHandler(&HandlerGuid, &Found);
+    if (Status == STATUS_SUCCESS)
+        Status = RtcInvoke(&Interface, Request, Step, &Efi);
     if (Status != STATUS_SUCCESS)
         return RtcTransportResult(Status);
-    if (!Found)
-        return MaliUnsupported;
-
-    for (unsigned Try = 1;; ++Try) {
-        Status = Interface.InvokeHandler(&HandlerGuid, Request, 0, &EfiStatus);
-        if (!RtcPrmBusy(Status) || Try >= RTC_PRM_TRIES)
-            break;
-        LARGE_INTEGER Pause;
-        Pause.QuadPart = -RTC_PRM_PAUSE_100NS;
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &Pause);
-    }
-    if (Status != STATUS_SUCCESS)
-        return RtcTransportResult(Status);
-    switch (EfiStatus) {
-    case 0:
+    switch (Efi) {
+    case EfiSuccess:
         return MaliOk;
-    case EFI_ERROR_STATUS(2):  /* Invalid parameter, or an older handler. */
+    case EfiInvalidParameter: /* Or an older handler. */
         return Command == MtkRtcAcpiReadPmicEvents || Command == MtkPmicBatteryTripRead ||
                Command == MtkRtcTadMarkWake ? MaliUnsupported : MaliInvalid;
-    case EFI_ERROR_STATUS(3):  /* Unsupported. */
+    case EfiUnsupported:
         return MaliUnsupported;
-    case EFI_ERROR_STATUS(6):  /* Not ready. */
+    case EfiNotReady:
         return MaliBusy;
-    case EFI_ERROR_STATUS(14): /* No matching retained event. */
+    case EfiNotFound: /* No matching retained event. */
         return MaliInvalid;
-    case EFI_ERROR_STATUS(18):
+    case EfiAccessDenied: /* Firmware up to 2026-12-22 refuses the route while RTC_IRQ_EN has another source. */
+        return Command == MtkRtcAcpiAcquireEventRoute ? MaliUnsupported : MaliFault;
+    case EfiTimeout:
         return MaliTimeout;
     default:
         return MaliFault;
@@ -118,7 +129,7 @@ static MALI_RESULT RtcEventsCall(MTK_RTC_ACPI_COMMAND Command, uint32_t Generati
     if (Events == NULL ||
         ((Command == MtkRtcAcpiClearEvent || Command == MtkRtcAcpiReleaseEventRoute) && Generation == 0))
         return MaliInvalid;
-    Status = InvokeRtcHandler(&Request, Command);
+    Status = InvokeRtcHandler(&Request, &Request.Reserved, Command);
     if (Status != MaliOk)
         return Status;
 
@@ -166,7 +177,7 @@ MALI_RESULT MtkSpmRtcMarkAlarmWake(uint32_t Generation)
         .Command = MtkRtcTadMarkWake,
         .Events = {.Summary = Generation},
     };
-    return InvokeRtcHandler(&Request, MtkRtcTadMarkWake);
+    return InvokeRtcHandler(&Request, &Request.Reserved, MtkRtcTadMarkWake);
 }
 
 MALI_RESULT MtkSpmRtcAcquireEventRoute(MTK_RTC_PMIC_EVENTS *Events)
@@ -189,7 +200,7 @@ static MALI_RESULT BatteryTripCall(MTK_RTC_ACPI_COMMAND Command,MTK_PMIC_BATTERY
         .Command = Command,
         .Data = *Trip,
     };
-    MALI_RESULT Status = InvokeRtcHandler(&Request, Command);
+    MALI_RESULT Status = InvokeRtcHandler(&Request, &Request.Reserved, Command);
     if (Status != MaliOk)
         return Status;
     if (Request.Signature != MTK_RTC_ACPI_BUFFER_SIGNATURE || Request.Length != sizeof(Request) ||
@@ -218,6 +229,12 @@ MALI_RESULT MtkSpmBatteryTripProgram(uint32_t *Token,uint32_t LowMahTenth,uint32
         return MaliInvalid;
     Trip = (MTK_PMIC_BATTERY_TRIP){.Program={*Token,LowMahTenth,HighMahTenth,0}};
     Status = BatteryTripCall(MtkPmicBatteryTripProgram, &Trip);
+    if (Status == MaliInvalid && *Token) {
+        /* The firmware restarted under this driver (S4, Fast Startup) and
+           does not know the token: program as a new owner. */
+        Trip.Program.Token = 0;
+        Status = BatteryTripCall(MtkPmicBatteryTripProgram, &Trip);
+    }
     if (Status == MaliOk)
         *Token = Trip.Program.Token;
     return Status;
@@ -226,7 +243,11 @@ MALI_RESULT MtkSpmBatteryTripProgram(uint32_t *Token,uint32_t LowMahTenth,uint32
 MALI_RESULT MtkSpmBatteryTripRelease(uint32_t Token)
 {
     MTK_PMIC_BATTERY_TRIP Trip = {.Program={.Token=Token}};
-    return Token ? BatteryTripCall(MtkPmicBatteryTripRelease, &Trip) : MaliInvalid;
+    MALI_RESULT Status;
+    if (!Token)
+        return MaliInvalid;
+    Status = BatteryTripCall(MtkPmicBatteryTripRelease, &Trip);
+    return Status == MaliInvalid ? MaliOk : Status; /* A token the firmware does not hold. */
 }
 
 static MALI_RESULT GetBatteryTrip(MTK_RTC_ACPI_COMMAND Command,MTK_PMIC_BATTERY_TRIP *Trip)

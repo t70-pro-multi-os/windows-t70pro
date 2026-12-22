@@ -10,20 +10,18 @@ C_ASSERT(MtkPmicRtcRead==23 && MtkPmicTripAcknowledge==33 && MtkPmicWrite16==34)
 C_ASSERT(sizeof(MTK_PMIC_REQUEST)==48 && FIELD_OFFSET(MTK_PMIC_REQUEST,Data)==8);
 __declspec(dllexport) ULONG MtkPmicServiceAssertionCount;
 static ULONG Failure, Calls, SessionRuns;
-static NTSTATUS SessionStatus=STATUS_SUCCESS;
+static MTK_PRM_STAGE SessionStage;
+static NTSTATUS SessionStatus;
 static PVOID Expected;
-NTSTATUS MtkPrmRun(MTK_PRM_SESSION_BODY *Body, PVOID Context, PBOOLEAN Invoked, MTK_PRM_STAGE *Stage) {
+NTSTATUS MtkPrmRun(MTK_PRM_SESSION_BODY *Body, PVOID Context, MTK_PRM_STAGE *Stage) {
     ++SessionRuns;
-    *Invoked=(BOOLEAN)(SessionStatus==STATUS_SUCCESS);
-    if(Stage)*Stage=*Invoked?PrmStageNone:PrmStageLock;
-    return *Invoked?Body(Context):SessionStatus;
+    *Stage=SessionStage;
+    return SessionStage==PrmStageNone?Body(Context):SessionStatus;
 }
 NTSTATUS MtkPrmProbe(void) { return SessionStatus; }
 NTSTATUS MtkPrmDrain(void) { return SessionStatus; }
-NTSTATUS MtkPrmReadStats(MTK_PRM_OWNER_STATS *Stats) {
-    if(!Stats)return STATUS_INVALID_PARAMETER;
-    *Stats=(MTK_PRM_OWNER_STATS){.LockOk=4,.LockRefused=2,.UnlockOk=3,.UnlockRefused=1,.LockKept=1};
-    return STATUS_SUCCESS;
+void MtkPrmReadStats(MTK_PRM_OWNER_STATS *Stats) {
+    *Stats=(MTK_PRM_OWNER_STATS){4,2,0xC0EE0204,3,1,0xC0EE0202,1};
 }
 NTSTATUS MtkPrmScopedInterface(ULONG Version, PPRM_INTERFACE Interface) {
     if(Version!=PRM_INTERFACE_V1 || !Interface)return STATUS_INVALID_PARAMETER;
@@ -39,7 +37,6 @@ MALI_RESULT MtkSpmPmicPrmWrite16(uint32_t Address, uint16_t Value) {
     (void)Address; (void)Value; return MaliBusy;
 }
 MALI_RESULT MtkSpmPmicPrmSetModemBootRails(void) { ++Calls; return MaliOk; }
-MALI_RESULT MtkSpmPmicPrmDrainKnownLock(void) { return MaliBusy; }
 MALI_RESULT MtkSpmPmicPrmQueryKeyIrq(void) { ++Calls; return MaliOk; }
 MALI_RESULT MtkSpmPmicPrmAcquireKeyIrqLease(uint64_t *Token) { (void)Token; return MaliBusy; }
 MALI_RESULT MtkSpmPmicPrmReleaseKeyIrqLease(uint64_t Token) { (void)Token; return MaliBusy; }
@@ -90,13 +87,11 @@ MALI_RESULT MtkSpmBatteryTripService(MTK_PMIC_BATTERY_TRIP *Trip) { (void)Trip; 
 MALI_RESULT MtkSpmBatteryTripAcknowledge(uint32_t Token, uint32_t Generation) {
     (void)Token; (void)Generation; return MaliBusy;
 }
-NTSTATUS MtkPmicLeaseProbeReady(VOID) { return STATUS_SUCCESS; }
 NTSTATUS MtkPmicLeaseAcquire(MTK_PMIC_LEASE *Lease, MTK_PMIC_LEASE_KIND Kind, ULONG Flags) {
     CHECK(Lease==Expected && Kind==MtkPmicLeaseConnRails && Flags==MTK_PMIC_LEASE_TRY);
     ++Calls; Lease->Lease=42; return STATUS_SUCCESS;
 }
 NTSTATUS MtkPmicLeaseRelease(MTK_PMIC_LEASE *Lease) { (void)Lease; return STATUS_DEVICE_BUSY; }
-NTSTATUS MtkPmicLeaseDrainModule(MTK_PMIC_LEASE *Lease) { (void)Lease; return STATUS_DEVICE_BUSY; }
 NTSTATUS MtkPmicLeaseRead(MTK_PMIC_LEASE *Lease, ULONG Address, ULONG *Value) {
     CHECK(Lease==Expected && Address==0x1526 && Value); ++Calls; *Value=99; return STATUS_SUCCESS;
 }
@@ -136,23 +131,71 @@ int TestMain(void) {
     Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicSetModemBootRails};
     CHECK(MtkPmicDispatch(&Request)==MaliOk && Calls==6);
     CHECK(MtkPmicDispatch(NULL)==MaliInvalid);
-    Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicLeaseAcquireOp,
+
+    /* Every lease operation gets this run's callbacks, not the stored ones. */
+    const MTK_PMIC_REQUEST Acquire={.Operation=MtkPmicLeaseAcquireOp,
         .Data.Lease={.Lease=&Lease,.Kind=MtkPmicLeaseConnRails,.Flags=MTK_PMIC_LEASE_TRY}};
+    const MTK_PMIC_REQUEST Release={.Operation=MtkPmicLeaseReleaseOp,.Data.Lease={.Lease=&Lease}};
+    Lease=(MTK_PMIC_LEASE){0};
     Expected=&Lease;
-    Lease.Lease=0;
+    Request=Acquire;
     CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Request.Status==STATUS_SUCCESS &&
-          Lease.Lease==42 && SessionRuns==1);
-    SessionStatus=STATUS_PRM_MODULE_ALREADY_LOCKED;
-    CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Request.Status==STATUS_DEVICE_BUSY &&
-          Lease.LastAcquireLockRaw==STATUS_PRM_MODULE_ALREADY_LOCKED && SessionRuns==2);
-    SessionStatus=STATUS_PRM_INTERFACE_INACCESSIBLE;
-    Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicRtcRead,.Data.Rtc={.Events=&Events}};
-    CHECK(MtkPmicServiceExecute(&Request)==MaliOffline && SessionRuns==3);
-    CHECK(MtkPmicServiceExecute(NULL)==MaliInvalid);
+          Lease.Lease==42 && Lease.Interface.Version==PRM_INTERFACE_V1 && SessionRuns==1);
+    /* The run ended before the operation. Busy is what the consumers wait on;
+       a closed PRM is the early-boot deferral only while nothing is held. */
+    static const struct { MTK_PRM_STAGE Stage; NTSTATUS Status, Lease; MALI_RESULT Result; } Stops[]={
+        {PrmStageLock,STATUS_PRM_MODULE_LOCKED,STATUS_DEVICE_BUSY,MaliBusy},
+        {PrmStageLock,STATUS_PRM_CONCURRENT_OPERATION,STATUS_DEVICE_BUSY,MaliBusy},
+        {PrmStageLock,STATUS_PRM_INTERFACE_INACCESSIBLE,STATUS_PRM_INTERFACE_INACCESSIBLE,MaliOffline},
+        {PrmStageLock,STATUS_PRM_HANDLER_NOT_FOUND,STATUS_PRM_HANDLER_NOT_FOUND,MaliUnsupported},
+        {PrmStageInterface,STATUS_NOT_SUPPORTED,STATUS_NOT_SUPPORTED,MaliUnsupported},
+        {PrmStageInterface,STATUS_INVALID_DEVICE_STATE,STATUS_INVALID_DEVICE_STATE,MaliFault},
+    };
+    ULONG Before=Calls;
+    for(ULONG Index=0;Index<RTL_NUMBER_OF(Stops);++Index) {
+        const BOOLEAN AtLock=Stops[Index].Stage==PrmStageLock;
+        SessionStage=Stops[Index].Stage;
+        SessionStatus=Stops[Index].Status;
+        Lease=(MTK_PMIC_LEASE){0};
+        Request=Acquire;
+        CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Request.Status==Stops[Index].Lease && !Lease.Lease);
+        CHECK(Lease.LastAcquireStep==(AtLock?MtkPmicLeaseStepLockModule:MtkPmicLeaseStepGetInterface) &&
+              Lease.LastAcquireFailure==Stops[Index].Lease &&
+              Lease.LastAcquireLockRaw==(AtLock?SessionStatus:STATUS_SUCCESS));
+        Lease.Lease=42;
+        Request=Release;
+        CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Lease.Lease==42 &&
+              Request.Status==(SessionStatus==STATUS_PRM_INTERFACE_INACCESSIBLE?
+                               STATUS_DEVICE_NOT_READY:Stops[Index].Lease));
+        Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicRtcRead,.Data.Rtc={.Events=&Events}};
+        CHECK(MtkPmicServiceExecute(&Request)==Stops[Index].Result);
+    }
+    CHECK(Calls==Before && MtkPmicServiceExecute(NULL)==MaliInvalid);
+    /* The probe and the drain take the lock themselves, not a run. */
+    Before=SessionRuns;
+    static const struct { NTSTATUS Status, Probe; MALI_RESULT Drain; } Locks[]={
+        {STATUS_SUCCESS,STATUS_SUCCESS,MaliOk},
+        {STATUS_PRM_MODULE_LOCKED,STATUS_PRM_CONCURRENT_OPERATION,MaliBusy},
+        {STATUS_PRM_CONCURRENT_OPERATION,STATUS_PRM_CONCURRENT_OPERATION,MaliBusy},
+        {STATUS_PRM_INTERFACE_INACCESSIBLE,STATUS_PRM_INTERFACE_INACCESSIBLE,MaliOffline},
+    };
+    for(ULONG Index=0;Index<RTL_NUMBER_OF(Locks);++Index) {
+        SessionStatus=Locks[Index].Status;
+        Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicLeaseProbe};
+        CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Request.Status==Locks[Index].Probe);
+        Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicDrain};
+        CHECK(MtkPmicServiceExecute(&Request)==Locks[Index].Drain);
+    }
+    CHECK(SessionRuns==Before);
+    /* A client built for the earlier provider can still ask for a lease drain. */
+    SessionStage=PrmStageNone;
+    Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicLeaseDrainOp,.Data.Lease={.Lease=&Lease}};
+    CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Request.Status==STATUS_SUCCESS && Lease.Lease==42);
     MTK_PMIC_BUSY_TRACE Trace={0};
     Request=(MTK_PMIC_REQUEST){.Operation=MtkPmicReadTrace,.Data.Trace={.Trace=&Trace}};
     CHECK(MtkPmicServiceExecute(&Request)==MaliOk && Trace.Total==7 &&
-          Trace.LockOk==4 && Trace.LockRefused==2 && Trace.UnlockOk==3 &&
-          Trace.UnlockRefused==1 && Trace.LockKept==1);
+          Trace.LockOk==4 && Trace.LockRefused==2 && Trace.LastLockStatus==0xC0EE0204 &&
+          Trace.UnlockOk==3 && Trace.UnlockRefused==1 && Trace.LastUnlockStatus==0xC0EE0202 &&
+          Trace.LockKept==1);
     return (int)Failure;
 }

@@ -14,8 +14,6 @@ MALI_RESULT MtkPmicDispatch(MTK_PMIC_REQUEST *Request)
         return MtkSpmPmicPrmWrite16(Request->Data.Write.Address, Request->Data.Write.Value);
     case MtkPmicSetModemBootRails:
         return MtkSpmPmicPrmSetModemBootRails();
-    case MtkPmicDrain:
-        return MtkSpmPmicPrmDrainKnownLock();
     case MtkPmicQueryKey:
         return MtkSpmPmicPrmQueryKeyIrq();
     case MtkPmicAcquireKey:
@@ -78,9 +76,6 @@ MALI_RESULT MtkPmicDispatch(MTK_PMIC_REQUEST *Request)
         return MtkSpmBatteryTripService(Request->Data.Rtc.Trip);
     case MtkPmicTripAcknowledge:
         return MtkSpmBatteryTripAcknowledge(Request->Data.Rtc.Token, Request->Data.Rtc.Generation);
-    case MtkPmicLeaseProbe:
-        Request->Status = MtkPmicLeaseProbeReady();
-        return MaliOk;
     case MtkPmicLeaseAcquireOp:
         Request->Status = MtkPmicLeaseAcquire(Request->Data.Lease.Lease,
             Request->Data.Lease.Kind, Request->Data.Lease.Flags);
@@ -89,7 +84,8 @@ MALI_RESULT MtkPmicDispatch(MTK_PMIC_REQUEST *Request)
         Request->Status = MtkPmicLeaseRelease(Request->Data.Lease.Lease);
         return MaliOk;
     case MtkPmicLeaseDrainOp:
-        Request->Status = MtkPmicLeaseDrainModule(Request->Data.Lease.Lease);
+        /* Older clients only: a lease never keeps the module locked. */
+        Request->Status = STATUS_SUCCESS;
         return MaliOk;
     case MtkPmicLeaseReadOp:
         Request->Status = MtkPmicLeaseRead(Request->Data.Lease.Lease,
@@ -115,14 +111,9 @@ static NTSTATUS ServiceBody(PVOID Context)
 {
     MTK_PMIC_REQUEST *Request = Context;
     if (IsLeaseOperation(Request->Operation) && Request->Data.Lease.Lease) {
-        /* A lease can outlive a provider restart. Refresh the scoped
-         * callbacks before using its stored interface. */
-        NTSTATUS Status = MtkPrmScopedInterface(PRM_INTERFACE_V1,
-                                               &Request->Data.Lease.Lease->Interface);
-        if (Status != STATUS_SUCCESS) {
-            Request->Status = Status;
-            return (NTSTATUS)MaliOk;
-        }
+        /* A lease can outlive a provider restart: never use its stored
+         * callbacks. */
+        (void)MtkPrmScopedInterface(PRM_INTERFACE_V1, &Request->Data.Lease.Lease->Interface);
     }
     return (NTSTATUS)MtkPmicDispatch(Request);
 }
@@ -130,12 +121,9 @@ static NTSTATUS ServiceBody(PVOID Context)
 static MALI_RESULT TransportResult(NTSTATUS Status)
 {
     if (Status == STATUS_SUCCESS) return MaliOk;
-    if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE || Status == STATUS_DEVICE_NOT_READY)
-        return MaliOffline;
-    if (Status == STATUS_PRM_CONCURRENT_OPERATION || Status == STATUS_PRM_MODULE_ALREADY_LOCKED ||
-        Status == STATUS_DEVICE_BUSY)
-        return MaliBusy;
-    if (Status == STATUS_NOT_SUPPORTED || Status == STATUS_NOT_FOUND) return MaliUnsupported;
+    if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE) return MaliOffline;
+    if (Status == STATUS_PRM_CONCURRENT_OPERATION || Status == STATUS_PRM_MODULE_LOCKED) return MaliBusy;
+    if (Status == STATUS_PRM_HANDLER_NOT_FOUND || Status == STATUS_NOT_SUPPORTED) return MaliUnsupported;
     return MaliFault;
 }
 
@@ -146,7 +134,8 @@ MALI_RESULT MtkPmicServiceExecute(MTK_PMIC_REQUEST *Request)
         MALI_RESULT Result = MtkPmicDispatch(Request);
         MTK_PRM_OWNER_STATS Stats;
         MTK_PMIC_BUSY_TRACE *Trace = Request->Data.Trace.Trace;
-        if (Result == MaliOk && Trace && MtkPrmReadStats(&Stats) == STATUS_SUCCESS) {
+        if (Result == MaliOk && Trace) {
+            MtkPrmReadStats(&Stats);
             Trace->LockOk = Stats.LockOk;
             Trace->LockRefused = Stats.LockRefused;
             Trace->LastLockStatus = Stats.LastLockStatus;
@@ -159,31 +148,28 @@ MALI_RESULT MtkPmicServiceExecute(MTK_PMIC_REQUEST *Request)
     }
     if (Request->Operation == MtkPmicLeaseProbe) {
         NTSTATUS Status = MtkPrmProbe();
-        Request->Status = Status == STATUS_PRM_MODULE_ALREADY_LOCKED ?
-            STATUS_PRM_CONCURRENT_OPERATION : Status;
+        Request->Status = Status == STATUS_PRM_MODULE_LOCKED ? STATUS_PRM_CONCURRENT_OPERATION : Status;
         return MaliOk;
     }
     if (Request->Operation == MtkPmicDrain) return TransportResult(MtkPrmDrain());
-    BOOLEAN Invoked = FALSE;
-    MTK_PRM_STAGE Stage = PrmStageNone;
-    NTSTATUS Status = MtkPrmRun(ServiceBody, Request, &Invoked, &Stage);
-    if (Invoked) return (MALI_RESULT)Status;
+    MTK_PRM_STAGE Stage;
+    NTSTATUS Status = MtkPrmRun(ServiceBody, Request, &Stage);
+    if (Stage == PrmStageNone) return (MALI_RESULT)Status;
     if (IsLeaseOperation(Request->Operation)) {
         MTK_PMIC_LEASE *Lease = Request->Data.Lease.Lease;
-        if (Status == STATUS_PRM_MODULE_ALREADY_LOCKED || Status == STATUS_PRM_CONCURRENT_OPERATION)
+        if (Status == STATUS_PRM_MODULE_LOCKED || Status == STATUS_PRM_CONCURRENT_OPERATION)
             Request->Status = STATUS_DEVICE_BUSY;
         else if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE && Lease &&
-                 (Lease->Lease || Lease->Outstanding || Lease->ModuleLocked))
+                 (Lease->Lease || Lease->Outstanding))
             Request->Status = STATUS_DEVICE_NOT_READY;
         else
             Request->Status = Status;
         if (Request->Operation == MtkPmicLeaseAcquireOp && Lease) {
-            Lease->LastAcquireStep = Stage == PrmStageDrain ? MtkPmicLeaseStepDrainModule :
-                Stage == PrmStageLock ? MtkPmicLeaseStepLockModule :
-                Stage == PrmStageInterface ? MtkPmicLeaseStepGetInterface : MtkPmicLeaseStepNone;
+            Lease->LastAcquireStep = Stage == PrmStageLock ?
+                MtkPmicLeaseStepLockModule : MtkPmicLeaseStepGetInterface;
             Lease->LastAcquireFailure = Request->Status;
             Lease->LastAcquireLockRaw = Stage == PrmStageLock ? Status : STATUS_SUCCESS;
-            Lease->LastAcquireUnlock = Stage == PrmStageDrain ? Status : STATUS_SUCCESS;
+            Lease->LastAcquireUnlock = STATUS_SUCCESS;
         }
         return MaliOk;
     }

@@ -125,7 +125,6 @@ MALI_RESULT MtkPmicDispatch(MTK_PMIC_REQUEST *Request) {
     ++ServiceCalls;
     return MaliOk;
 }
-void MtkPrmOwnerInitialize(void) {}
 MALI_RESULT MtkPmicServiceExecute(MTK_PMIC_REQUEST *Request) {
     if(Request->Operation==MtkPmicRead16)
         return MtkSpmPmicPrmRead16(Request->Data.Read.Address,Request->Data.Read.Value);
@@ -167,10 +166,11 @@ static unsigned DeviceRefs,PdoRefs,LockCount,LockRemoved,LockDrained,Completed,P
 static unsigned FailCreate,FailWork,FailAttach,IdKind,RegistrationCount,RegisterFailAt;
 static unsigned EnableCount,EnableFailAt,Enabled[5],Registered[5],Freed;
 static unsigned MapCalls,UnmapCalls,MapFail,MapMask,HardwareReads,HardwareWrites;
+static NTSTATUS LowerSawStatus;static ULONG LowerSawMap;
 static unsigned LowerCalls,LowerPending,LowerOutstanding,InlineWork,ConnModel,BtifGateStuck;
 static unsigned MdModel,MdAckStuck,MdResetPulses;
 static ULONGLONG MockTime;
-static BOOLEAN ColdAckStuck;
+static BOOLEAN ColdAckStuck,SwitchStuck;
 static ULONG ColdProtectWrites[3],ColdProtectCount;
 static ULONG MockThread=1;
 static NTSTATUS LowerResult;
@@ -230,7 +230,7 @@ static ULONGLONG MockInterruptTime(PULONGLONG Stamp) {
 static NTSTATUS MockDelay(KPROCESSOR_MODE Mode,BOOLEAN Alert,PLARGE_INTEGER Timeout) {
     CHECK(Mode==KernelMode && !Alert && Timeout && Timeout->QuadPart==-10000 && Store);
     if(Store->PnpActive)InterlockedExchange(&Store->PnpActive,0);
-    else CHECK(ConnModel && ColdAckStuck && Store->Spm.Mutex.OwnerThread==MockThreadNow());
+    else CHECK(ConnModel && (ColdAckStuck || SwitchStuck) && Store->Spm.Mutex.OwnerThread==MockThreadNow());
     MockTime+=10000;
     return STATUS_SUCCESS;
 }
@@ -277,9 +277,10 @@ static void ConnModelWrite(ULONG Space,ULONG Offset,ULONG Value) {
         if(Offset==0){CHECK(Value==(0x0b160000|(R[0]&0xffff)|1u));R[0]=Value&0xffff;return;}
         CHECK(Offset==0x304 && !((R[0x304/4]^Value)&~0x1fu));
         R[0x304/4]=Value;
-        for(ULONG Status=0x16c;Status<=0x170;Status+=4) {
-            if((Value&0xc)==0xc)R[Status/4]|=2;
-            if(!(Value&0xc))R[Status/4]&=~2u;
+        /* Each switch has its own status (mtk-scpsys.c scpsys_power_on). */
+        for(ULONG Switch=0;Switch<2;Switch++) {
+            ULONG *Status=&R[(0x16c+Switch*4)/4];
+            if(Value&(4u<<Switch))*Status|=2;else if(!SwitchStuck)*Status&=~2u;
         }
         return;
     }
@@ -536,7 +537,7 @@ static LONG_PTR MockObjectDereference(void *Object) {
 }
 static NTSTATUS MockCall(PDEVICE_OBJECT Target,PIRP Irp) {
     CHECK(Target==&Lower && !Deleted && Attached && !Detached && !LowerOutstanding);
-    ++LowerCalls;
+    ++LowerCalls;LowerSawStatus=Irp->IoStatus.Status;LowerSawMap=MapMask;
     IoSetNextIrpStackLocation(Irp);
     PIO_STACK_LOCATION Stack=IoGetCurrentIrpStackLocation(Irp);
     CHECK(Stack->CompletionRoutine);
@@ -591,7 +592,7 @@ static void ResetAll(void) {
     MapCalls=UnmapCalls=MapFail=MapMask=HardwareReads=HardwareWrites=0;
     LowerCalls=LowerPending=LowerOutstanding=InlineWork=ConnModel=BtifGateStuck=0;
     MdModel=MdAckStuck=MdResetPulses=0;
-    MockTime=0;ColdAckStuck=FALSE;ColdProtectCount=0;
+    MockTime=0;ColdAckStuck=SwitchStuck=FALSE;ColdProtectCount=0;
     DvfsStalls=DvfsSettles=0;DvfsStuckSelector=MAXULONG;
     GceSetStuck=GceClearStuck=GceReadFailAt=GceReadCount=0;
     MockThread=1;LowerResult=STATUS_SUCCESS;OutstandingIrp=0;
@@ -722,6 +723,32 @@ static void HostLifecycle(void) {
         if(!InlineWork){CHECK(WorkQueued && !Deleted);RunWork();}
         CHECK(Deleted && !DeviceRefs && !PdoRefs && Freed==5);
     }
+}
+/* Requests a function driver does not handle go down untouched and are not
+   completed here, also while a START is still being processed. */
+static void PnpPassThrough(void) {
+    ResetAll();AddAndStart();
+    for(UCHAR Minor=IRP_MN_QUERY_DEVICE_RELATIONS;Minor<=IRP_MN_DEVICE_ENUMERATED;Minor++) {
+        if(Minor==IRP_MN_QUERY_INTERFACE || Minor==IRP_MN_SURPRISE_REMOVAL)continue;
+        unsigned Before=Completed;
+        Store->PnpActive=1;
+        CHECK(Pnp(Minor,FALSE,STATUS_MORE_ENTRIES)==STATUS_MORE_ENTRIES && LowerCalls==1 && LowerSawStatus==STATUS_NOT_SUPPORTED);
+        CHECK(PnpIrp.IoStatus.Status==STATUS_MORE_ENTRIES && PnpIrp.IoStatus.Information==123 &&
+              Completed==Before && LockCount==1 && Store->PnpActive==1 && Enabled[0] && MapMask==SPM_MAP_ALL);
+        Store->PnpActive=0;
+    }
+    /* A state change waits for the one before it. */
+    Store->PnpActive=1;MockTime=0;
+    CHECK(Pnp(IRP_MN_CANCEL_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && MockTime==10000 && !Store->PnpActive);
+    /* The registers are unmapped before the lower drivers can move them. */
+    CHECK(Pnp(IRP_MN_STOP_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && LowerSawStatus==STATUS_SUCCESS && !LowerSawMap && !Enabled[0]);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && !LowerSawMap && MapMask==SPM_MAP_ALL);
+    /* Neither removal request may fail. */
+    ULONG Signature=Store->Spm.Signature;
+    Store->Spm.Signature=0;
+    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && LowerCalls==1 && Store->Spm.Quarantined && !Enabled[0]);
+    Store->Spm.Signature=Signature;Store->Spm.Quarantined=0;InlineWork=1;
+    CHECK(Pnp(IRP_MN_REMOVE_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS && Deleted);
 }
 static void AddFailures(void) {
     for(ULONG Kind=0;Kind<12;Kind++) {
@@ -869,13 +896,30 @@ static void ConnColdLease(void) {
     void *Context=Iface.Header.Context;
     ULONGLONG Token=0,Base=0x51000000ULL;
     ULONG Writes=HardwareWrites;
-    /* A half-on domain is busy regardless of protection. Do not write. */
-    Spm[0x170/4]|=2;
-    CHECK(Iface.Acquire(Context,Base,&Token)==STATUS_DEVICE_BUSY && !Token && HardwareWrites==Writes);
-    Spm[0x170/4]&=~2u;
-    Spm[0x304/4]=0x16;
-    CHECK(Iface.Acquire(Context,Base,&Token)==STATUS_DEVICE_BUSY && !Token && HardwareWrites==Writes);
-    Spm[0x304/4]=0x12;
+    /* Left on, or halfway, without an owner: the stock power-off, then a lease. */
+    static const struct {ULONG Control,Status,StatusSecond;} Left[]={{0xa50d,2,2},{0xa516,2,0},{0xa512,0,2}};
+    for(ULONG I=0;I<RTL_NUMBER_OF(Left);I++) {
+        Spm[0]=I?1:0x20;
+        Spm[0x304/4]=Left[I].Control;
+        Spm[0x16c/4]=0xf87a1bc1|Left[I].Status;Spm[0x170/4]=0xf87a1bc1|Left[I].StatusSecond;
+        Infra[0x220/4]=Infra[0x250/4]=0;Infra[0x228/4]=0xe6081806;Infra[0x258/4]=0x11df0000;
+        ColdProtectCount=0;Writes=HardwareWrites;
+        CHECK(Iface.Acquire(Context,Base,&Token)==STATUS_SUCCESS && Token);
+        /* The keyed clock enable once, three protections, five control steps. */
+        CHECK(HardwareWrites==Writes+8+!I && Spm[0]==(I?1u:0x21u) && ColdProtectCount==3);
+        CHECK(Spm[0x304/4]==0xa512 && Spm[0x16c/4]==0xf87a1bc1 && Spm[0x170/4]==0xf87a1bc1 &&
+              Infra[0x220/4]==0x46000 && Infra[0x250/4]==0x400);
+        CHECK(Iface.Release(Context,Token)==STATUS_SUCCESS);
+        Token=0;
+    }
+    /* One that does not switch off gives no lease, and is tried again. */
+    Spm[0x304/4]=0x0d;Spm[0x16c/4]|=2;Spm[0x170/4]|=2;SwitchStuck=TRUE;
+    CHECK(Iface.Acquire(Context,Base,&Token)==STATUS_IO_TIMEOUT && !Token && MockTime==10000000ULL);
+    SwitchStuck=FALSE;
+    CHECK(Iface.Acquire(Context,Base,&Token)==STATUS_SUCCESS && Iface.Release(Context,Token)==STATUS_SUCCESS);
+    Token=0;MockTime=0;ColdProtectCount=0;
+    Spm[0x304/4]=0x12;Infra[0x220/4]=Infra[0x250/4]=0;Infra[0x228/4]=0xe60c1806;Infra[0x258/4]=0x11df0400;
+    Writes=HardwareWrites;
 
     /* The first SET may have reached hardware even without all ACKs.
        Preserve isolation requests and never hand out a live token. */
@@ -937,8 +981,6 @@ static void ConnLifecycle(void) {
     CHECK(Interface->Acquire(Context,EmiBase+4096,&Client.Token)==STATUS_INVALID_PARAMETER);
     CHECK(Interface->Acquire(Context,MTK_CONN_EMI_LIMIT,&Client.Token)==STATUS_INVALID_PARAMETER);
     CHECK(!HardwareReads && !HardwareWrites);
-    Spm[0x16c/4]|=2;
-    CHECK(Interface->Acquire(Context,EmiBase,&Client.Token)==STATUS_DEVICE_BUSY && !Client.Token);
     Spm[0x16c/4]=MAXULONG;
     CHECK(Interface->Acquire(Context,EmiBase,&Client.Token)==STATUS_DEVICE_HARDWARE_ERROR && !HardwareWrites);
     Spm[0x16c/4]=0x00200000;
@@ -2011,6 +2053,7 @@ int TestMain(void) {
     PmicInterfaceLifecycle();if(Failure)return (int)Failure;
     RetainedPrmKeepsProvider();if(Failure)return (int)Failure;
     HostLifecycle();if(Failure)return (int)Failure;
+    PnpPassThrough();if(Failure)return (int)Failure;
     AddFailures();if(Failure)return (int)Failure;
     Validation();if(Failure)return (int)Failure;
     ResourceCases();if(Failure)return (int)Failure;

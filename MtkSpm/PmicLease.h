@@ -31,11 +31,11 @@ typedef enum {
 } MTK_PMIC_LEASE_STEP;
 
 /* Acquire options.
- * TRY: do not wait for the module lock and return broker Busy at once.
- *   An accepted broker job still finishes before the pin is handed back.
- * DEFER_BEFORE_LOCK: return STATUS_PRM_INTERFACE_INACCESSIBLE only when no
- *   module lock was taken (ExGetPrmInterface or the first LockModule).
- *   After that it becomes STATUS_DEVICE_NOT_READY, a hard failure. */
+ * TRY: return a broker Busy at once instead of polling. The provider still
+ *   serializes the call and waits for the module lock (PrmSession.c).
+ * DEFER_BEFORE_LOCK: return STATUS_PRM_INTERFACE_INACCESSIBLE only when the
+ *   module was not locked. After that it becomes STATUS_DEVICE_NOT_READY, a
+ *   hard failure. */
 #define MTK_PMIC_LEASE_TRY 0x1U
 #define MTK_PMIC_LEASE_DEFER_BEFORE_LOCK 0x2U
 
@@ -43,9 +43,9 @@ typedef struct {
     PRM_INTERFACE Interface;
     ULONGLONG Lease;
     MTK_PMIC_LEASE_KIND Kind;
-    BOOLEAN ModuleLocked;
+    BOOLEAN ModuleLocked; /* always FALSE; kept for the shared layout */
     /* A job was accepted but its outcome is not known yet. Cleared when the
-     * next call settles it (Outstanding); it never keeps the module locked. */
+     * next call settles it (Outstanding). */
     BOOLEAN Uncertain;
     MTK_PMIC_LEASE_STEP LastAcquireStep;
     NTSTATUS LastAcquireFailure;
@@ -60,19 +60,19 @@ typedef struct {
 
 /* All calls run at PASSIVE_LEVEL, serialized by one owner that keeps this
  * zero-initialized context until Release succeeds. The firmware lease spans
- * the owner's use; the OS module is pinned only across each complete job,
- * so BAT0, UFS and the other lease owners share the module between jobs.
- * A job that cannot finish in its budget is settled by the next call; an
- * unlock that did not complete is finished by the next call. Once a job was
- * accepted, PRM refusing a later call of that job is STATUS_IO_DEVICE_ERROR,
- * never the early-boot STATUS_PRM_INTERFACE_INACCESSIBLE. */
+ * the owner's use; the provider locks the module only across each complete
+ * job, so BAT0, UFS and the other lease owners share it between jobs. A job
+ * that cannot finish in its budget is settled by the next call. Once a job
+ * was accepted, PRM refusing a later call of that job is
+ * STATUS_IO_DEVICE_ERROR, never the early-boot
+ * STATUS_PRM_INTERFACE_INACCESSIBLE. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkPmicLeaseProbeReady(VOID);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkPmicLeaseAcquire(MTK_PMIC_LEASE *Pmic, MTK_PMIC_LEASE_KIND Kind, ULONG Flags);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkPmicLeaseRelease(MTK_PMIC_LEASE *Pmic);
-/* One non-waiting unlock of a known OS pin; no firmware calls or lease changes. */
+/* Nothing to do: the provider ends every module lock itself. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS MtkPmicLeaseDrainModule(MTK_PMIC_LEASE *Pmic);
 _IRQL_requires_(PASSIVE_LEVEL)

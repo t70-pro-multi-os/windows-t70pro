@@ -4,11 +4,6 @@
 #include <stdint.h>
 #include "Result.h"
 
-typedef struct {
-    uint16_t GroupStatus;
-    uint16_t TopStatus;
-} MTK_PMIC_KEY_SNAPSHOT;
-
 /* Version 2 snapshot token. The two status words are exactly the values
    returned by the captured, read-only PMIC snapshot operation. */
 typedef struct {
@@ -17,24 +12,22 @@ typedef struct {
     uint16_t TopStatus;
 } MTK_PMIC_KEY_IRQ_SNAPSHOT;
 
-/* Passive, non-replaying cleanup of a PRM module lock whose unlock did not
-   complete. A job left in flight is settled by the next PMIC call, not here. */
+/* Finish a PRM module unlock that prm.sys refused (MtkPrmDrain). A job left in
+   flight is settled by the next PMIC call, not here. */
 MALI_RESULT MtkSpmPmicPrmDrainKnownLock(void);
 
 MALI_RESULT MtkSpmPmicPrmRead16(uint32_t Address,uint16_t *Value);
 MALI_RESULT MtkSpmPmicPrmWrite16(uint32_t Address,uint16_t Value);
 MALI_RESULT MtkSpmPmicPrmSetModemBootRails(void);
-/* Returns one brokered, read-only key-state snapshot. This does not W1C the
-   PMIC status register or enable an OS wake source. Output commits only after
-   the PRM metadata Ack and module Unlock both succeed. */
-MALI_RESULT MtkSpmPmicPrmReadKeySnapshot(MTK_PMIC_KEY_SNAPSHOT *Snapshot);
 
 /* Version 2 fixed-operation key IRQ interface. Query returns MaliUnsupported
    when firmware does not advertise both lease and captured-ack capabilities.
-   Lease/snapshot outputs are committed only after wire metadata acknowledgement
-   and exact PRM Unlock. Ack returns MaliBusy for a captured snapshot that has
-   sibling status bits pending; the caller snapshot remains valid for retry; lease release remains blocked until the
-   retained snapshot is acknowledged. These APIs never expose arbitrary PMIC addresses or writes. */
+   Lease/snapshot outputs are committed only after the firmware acknowledged
+   the job. Ack clears the captured key edges and every other PSC status bit.
+   Firmware up to 2026-12-22 answers it MaliBusy while such another bit is
+   set; the caller snapshot remains valid for retry. Lease release is blocked
+   until the retained snapshot is acknowledged. These APIs never expose
+   arbitrary PMIC addresses or writes. */
 MALI_RESULT MtkSpmPmicPrmQueryKeyIrq(void);
 MALI_RESULT MtkSpmPmicPrmAcquireKeyIrqLease(uint64_t *LeaseToken);
 MALI_RESULT MtkSpmPmicPrmReleaseKeyIrqLease(uint64_t LeaseToken);
@@ -61,22 +54,10 @@ typedef struct {
     int32_t BatteryTemperatureDeciC;
 } MTK_PMIC_BATTERY_SNAPSHOT;
 
-typedef enum {
-    MtkPmicBatteryAdcVoltage,
-    MtkPmicBatteryAdcTemperature,
-    MtkPmicBatteryAdcChipTemperature,
-    MtkPmicBatteryAdcBifVoltage
-} MTK_PMIC_BATTERY_ADC_CHANNEL;
-
 /* Site 0..3 in /mt6366_temp order. Fetch the six calibration words
  * once per provider, then pass NULL for Trim. Outputs commit after release. */
 MALI_RESULT MtkSpmPmicPrmReadThermalSite(uint32_t Site,uint16_t *Raw,uint16_t *Trim);
 
-/* Reads one stock AUXADC raw sample under the shared gauge/WACS lease.
-   BIF conversion restores its original disable bit before lease release. Output
-   changes only after a READY sample and confirmed restoration/release. */
-MALI_RESULT MtkSpmPmicPrmReadBatteryAdcRaw(
-    MTK_PMIC_BATTERY_ADC_CHANNEL Channel,uint16_t *Sample);
 /* Begin with RestorePending=0. A retained 1 requires a successful stop
    before reattachment, including after a partially completed setup. */
 MALI_RESULT MtkSpmPmicPrmConfigureAccdet(uint8_t Enable,uint8_t *RestorePending);
@@ -97,16 +78,12 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryVoltageMv(uint16_t *Millivolts);
 /* Collects calibrated voltage, signed deci-Celsius and stock current units
    under one gauge lease. Current units are not ACPI mA. Snapshot commits only
    on success. The optional TemperatureInvalid output identifies MaliInvalid
-   caused solely by temperature conversion with a successful lease release. */
-MALI_RESULT MtkSpmPmicPrmReadBatterySnapshot(
-    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid);
-/* Opt-in degraded sample: a foreign FG latch was observed, but already
-   sampled and calibrated voltage is valid after confirmed lease release.
-   When VoltageOnly is set, current and temperature are not measurements. */
-MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotEx(
-    MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly);
-/* Optional cold anchor from stock-retained SOC; UINT8_MAX means absent.
-   A voltage-only sample never attempts this read. */
+   caused solely by temperature conversion with a successful lease release.
+   VoltageOnly opts in to a degraded sample: a foreign FG latch was observed,
+   but already sampled and calibrated voltage is valid after confirmed lease
+   release. When it is set, current and temperature are not measurements.
+   StoredSocPercent is an optional cold anchor from stock-retained SOC;
+   UINT8_MAX means absent. A voltage-only sample never attempts this read. */
 MALI_RESULT MtkSpmPmicPrmReadBatterySnapshotSeed(
     MTK_PMIC_BATTERY_SNAPSHOT *Snapshot,uint8_t *TemperatureInvalid,uint8_t *VoltageOnly,
     uint8_t *StoredSocPercent);
@@ -124,8 +101,8 @@ MALI_RESULT MtkSpmPmicPrmReadBatteryCurrentStockUnits(int32_t *StockUnits);
 #define MTK_PMIC_BUSY_TRACE_VERSION 1u
 enum {
     MtkPmicBusySourceOther=0,      /* no finer source; Detail is a site number or 0 */
-    MtkPmicBusySourceLocalClient,  /* this image's own client gate is in use */
-    MtkPmicBusySourceLocalBattery, /* this image's battery read gate is in use; Detail is the gate */
+    MtkPmicBusySourceLocalClient,  /* an earlier job is still outstanding (site 3) */
+    MtkPmicBusySourceLocalBattery, /* ACCDET must be restored first (site 0x20) */
     MtkPmicBusySourcePrm,          /* prm.sys did not run the call; Detail is the raw NTSTATUS */
     MtkPmicBusySourceWire,         /* the firmware broker answered Busy */
     MtkPmicBusySourceWireResult,   /* the final broker result maps to Busy */
@@ -143,6 +120,16 @@ enum {
     MtkPmicBusyPhaseRelease,
     MtkPmicBusyPhaseUnlock,    /* UnlockModule */
     MtkPmicBusyPhaseCount
+};
+/* Steps of a client towards MtkSpm (PmicClient.c). A trace that could not be read
+   for one of them holds the calls that did not get there and its NTSTATUS as
+   InvokeNotRun and LastInvokeStatus, and nothing else. */
+enum {
+    MtkPmicLookupReached=0,
+    MtkPmicLookupInterface, /* status 0: not exactly one enabled */
+    MtkPmicLookupOpen,
+    MtkPmicLookupIrp,
+    MtkPmicLookupQuery      /* status 0: an interface of another layout */
 };
 typedef struct {
     uint8_t Source;
@@ -168,7 +155,7 @@ typedef struct {
     uint32_t LastUnlockStatus;
     uint32_t InvokeNotRun; /* handler not run for a reason other than Busy */
     uint32_t LastInvokeStatus;
-    uint32_t ClientState;
+    uint32_t ClientState; /* MtkPmicLookup...: where the reader last did not reach MtkSpm */
     uint32_t LockKept;
     uint32_t BatteryCalls; /* battery snapshot calls */
     uint32_t BatteryBusy;

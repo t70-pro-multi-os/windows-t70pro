@@ -261,15 +261,14 @@ static NTSTATUS ShForwardPnp(PDEVICE_OBJECT Lower,PIRP Irp) {
 static NTSTATUS ShPnp(MTK_SPM_HOST *H,PIRP Irp) {
     PIO_STACK_LOCATION Stack=IoGetCurrentIrpStackLocation(Irp);UCHAR Minor=Stack->MinorFunction;
     int Forced=Minor==IRP_MN_REMOVE_DEVICE || Minor==IRP_MN_SURPRISE_REMOVAL;
-    if(Forced)ShPnpWait(H);
-    else if(InterlockedCompareExchange(&H->PnpActive,1,0)){Irp->IoStatus.Status=STATUS_DEVICE_BUSY;return STATUS_DEVICE_BUSY;}
+    ShPnpWait(H);
     NTSTATUS S=STATUS_SUCCESS;
     NTSTATUS Cleanup=STATUS_PENDING;
     ULONG StartStage=1,StartDetail=0;
     if(Forced) {
-        S=MtkSpmWithdraw(&H->Spm);
+        /* A driver must not fail either request. */
+        if(MtkSpmWithdraw(&H->Spm)!=STATUS_SUCCESS)H->Spm.Quarantined=1;
         ShUnpublish(H);
-        if(S!=STATUS_SUCCESS)H->Spm.Quarantined=1;
     } else switch(Minor) {
     case IRP_MN_START_DEVICE:
         if(H->Spm.Started)S=STATUS_DEVICE_BUSY;
@@ -285,26 +284,22 @@ static NTSTATUS ShPnp(MTK_SPM_HOST *H,PIRP Irp) {
             if(S!=STATUS_SUCCESS) {
                 (void)MtkSpmCancelStopping(&H->Spm,
                     Minor==IRP_MN_QUERY_STOP_DEVICE?IRP_MN_CANCEL_STOP_DEVICE:IRP_MN_CANCEL_REMOVE_DEVICE);
-                if(S==STATUS_PRM_CONCURRENT_OPERATION || S==STATUS_PRM_MODULE_ALREADY_LOCKED)
+                if(S==STATUS_PRM_CONCURRENT_OPERATION || S==STATUS_PRM_MODULE_LOCKED)
                     S=STATUS_DEVICE_BUSY;
             }
         }
         break;
     case IRP_MN_STOP_DEVICE:
-        S=MtkSpmSetStopping(&H->Spm,Minor);break;
+        /* Release the hardware before the lower drivers see the request. */
+        S=MtkSpmSetStopping(&H->Spm,Minor);
+        if(S==STATUS_SUCCESS){ShUnpublish(H);S=MtkSpmStop(&H->Spm);}
+        break;
     default:break;
     }
-    if(S==STATUS_SUCCESS || Forced) {
-        NTSTATUS Local=S;
-        /* Preserve unknown PnP requests; claim the requests owned here. */
-        if(Forced || Minor==IRP_MN_START_DEVICE || Minor==IRP_MN_QUERY_STOP_DEVICE ||
-           Minor==IRP_MN_QUERY_REMOVE_DEVICE || Minor==IRP_MN_STOP_DEVICE ||
-           Minor==IRP_MN_CANCEL_STOP_DEVICE || Minor==IRP_MN_CANCEL_REMOVE_DEVICE) {
-            Irp->IoStatus.Status=STATUS_SUCCESS;Irp->IoStatus.Information=0;
-        }
+    if(S==STATUS_SUCCESS) {
+        Irp->IoStatus.Status=STATUS_SUCCESS;Irp->IoStatus.Information=0;
         if(Minor==IRP_MN_START_DEVICE)StartStage=2;
         S=ShForwardPnp(H->Lower,Irp);
-        if(S==STATUS_SUCCESS && Local!=STATUS_SUCCESS)S=Local;
         if(S==STATUS_SUCCESS)switch(Minor) {
         case IRP_MN_START_DEVICE:
             StartStage=3;
@@ -317,9 +312,6 @@ static NTSTATUS ShPnp(MTK_SPM_HOST *H,PIRP Irp) {
                 else StartStage=5;
             }
             break;
-        case IRP_MN_STOP_DEVICE:
-            ShUnpublish(H);
-            S=MtkSpmStop(&H->Spm);break;
         case IRP_MN_CANCEL_STOP_DEVICE:case IRP_MN_CANCEL_REMOVE_DEVICE:
             S=MtkSpmCancelStopping(&H->Spm,Minor);break;
         default:break;
@@ -410,6 +402,11 @@ NTSTATUS MtkSpmHostDispatch(PDEVICE_OBJECT Device,PIRP Irp) {
             S=Pmic?ShQueryPmic(H,Stack):
                 ShQueryPower(H,Stack,Md?ShMdLease:Vcodec?ShVcodecLease:Cam?ShCamLease:Mfg?ShMfgLease:ShConnLease);
             Irp->IoStatus.Status=S;Irp->IoStatus.Information=0;
+        } else if(Minor>IRP_MN_CANCEL_STOP_DEVICE && Minor!=IRP_MN_SURPRISE_REMOVAL) {
+            /* Not a function driver's request (plug-and-play-minor-irps.md):
+               pass it on untouched. The target notification of every client
+               starts with one, TargetDeviceRelation. */
+            goto Forward;
         } else {
             if(Minor==IRP_MN_SURPRISE_REMOVAL || Minor==IRP_MN_REMOVE_DEVICE)InterlockedExchange(&H->Removing,1);
             S=ShPnp(H,Irp);
@@ -483,7 +480,6 @@ NTSTATUS MtkSpmHostDriverEntry(PDRIVER_OBJECT Object,PUNICODE_STRING Path) {
     (void)Path;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !Object || !Object->DriverExtension || Object->DeviceObject)
         return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
-    MtkPrmOwnerInitialize();
     for(ULONG I=0;I<=IRP_MJ_MAXIMUM_FUNCTION;I++)Object->MajorFunction[I]=MtkSpmHostDispatch;
     Object->DriverExtension->AddDevice=MtkSpmHostAddDevice;Object->DriverUnload=ShUnload;
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
