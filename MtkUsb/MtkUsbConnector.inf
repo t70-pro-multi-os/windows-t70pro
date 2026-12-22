@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=UCM
 ClassGuid={e6f1aa1c-7f3b-4473-b2e8-c97d8ac71d53}
 Provider=%Provider%
-DriverVer=12/21/2026,0.1.0.10
+DriverVer=12/22/2026,0.1.0.11
 CatalogFile=MtkUsbConnector.cat
 PnpLockdown=1
 
