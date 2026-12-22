@@ -115,31 +115,29 @@ static void Announce(STATION *Station, uint16_t Id, uint8_t *Message, uint32_t B
     Send(Station, &Port, Id, STATUS_SUCCESS, Message, Bytes);
 }
 
-static uint16_t CompleteId(uint16_t Command)
-{
-    switch (Command) {
-    case WDI_TASK_SCAN: return WDI_INDICATION_SCAN_COMPLETE;
-    case WDI_TASK_CONNECT: return WDI_INDICATION_CONNECT_COMPLETE;
-    case WDI_TASK_ROAM: return WDI_INDICATION_ROAM_COMPLETE;
-    case WDI_TASK_DISCONNECT: return WDI_INDICATION_DISCONNECT_COMPLETE;
-    case WDI_TASK_DOT11_RESET: return WDI_INDICATION_DOT11_RESET_COMPLETE;
-    case WDI_TASK_SET_RADIO_STATE: return WDI_INDICATION_SET_RADIO_STATE_COMPLETE;
-    case WDI_TASK_OPEN: return WDI_INDICATION_OPEN_COMPLETE;
-    case WDI_TASK_CLOSE: return WDI_INDICATION_CLOSE_COMPLETE;
-    case WDI_TASK_SET_READY_TO_RECEIVE_INDICATIONS: return WDI_INDICATION_SET_READY_TO_RECEIVE_INDICATIONS_COMPLETE;
-    default: return 0;
-    }
-}
-
 static void CompleteTask(STATION *Station, STATION_TASK *Task, uint32_t Status)
 {
     if (!Task->Active)
         return;
-    const uint16_t Id = CompleteId(Task->MessageId);
-    uint8_t HeaderBytes[STATION_HEADER_BYTES];
     Task->Active = false;
-    if (Id)
-        Send(Station, Task, Id, Status, HeaderBytes, sizeof(HeaderBytes));
+    switch (Task->MessageId) {
+    case WDI_TASK_SCAN:
+    case WDI_TASK_CONNECT:
+    case WDI_TASK_ROAM:
+    case WDI_TASK_DISCONNECT:
+    case WDI_TASK_DOT11_RESET:
+    case WDI_TASK_SET_RADIO_STATE:
+    case WDI_TASK_OPEN:
+    case WDI_TASK_CLOSE:
+    case WDI_TASK_SET_READY_TO_RECEIVE_INDICATIONS:
+        break;
+    default:
+        return;
+    }
+
+    /* WifiDeviceReceiveIndication expects the original M1 message ID for M4. */
+    uint8_t HeaderBytes[STATION_HEADER_BYTES];
+    Send(Station, Task, Task->MessageId, Status, HeaderBytes, sizeof(HeaderBytes));
 }
 
 static WDI_BAND_ID BandId(MTK_WLAN_CHANNEL Channel)

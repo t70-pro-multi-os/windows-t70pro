@@ -283,12 +283,12 @@ static void Indicate(void *Context, uint16_t Id, const uint8_t *Message, uint32_
     CHECK(Header.PortId == PORT);
     const char *Name;
     switch (Id) {
-    case WDI_INDICATION_SCAN_COMPLETE: Name = "scan-complete"; break;
-    case WDI_INDICATION_CONNECT_COMPLETE: Name = "connect-complete"; break;
-    case WDI_INDICATION_ROAM_COMPLETE: Name = "roam-complete"; break;
-    case WDI_INDICATION_DISCONNECT_COMPLETE: Name = "disconnect-complete"; break;
-    case WDI_INDICATION_DOT11_RESET_COMPLETE: Name = "reset-complete"; break;
-    case WDI_INDICATION_SET_RADIO_STATE_COMPLETE: Name = "radio-complete"; break;
+    case WDI_TASK_SCAN: Name = "scan-complete"; break;
+    case WDI_TASK_CONNECT: Name = "connect-complete"; break;
+    case WDI_TASK_ROAM: Name = "roam-complete"; break;
+    case WDI_TASK_DISCONNECT: Name = "disconnect-complete"; break;
+    case WDI_TASK_DOT11_RESET: Name = "reset-complete"; break;
+    case WDI_TASK_SET_RADIO_STATE: Name = "radio-complete"; break;
     /* Unsolicited, transaction 0 (dot11wificxintf.h); logged when generated. */
     case WDI_INDICATION_BSS_ENTRY_LIST: Say("list+%u ", Bytes); CHECK(!Header.TransactionId); return;
     default: CHECK(!Header.TransactionId); return;
