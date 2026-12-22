@@ -264,6 +264,25 @@ assert trial.count('SetValue(') == dumps.count('SetValue(') == 1
 assert stage.count('Set-GpuTrial @{}') == 1 and 'Set-GpuTrial @{}' in stage[stage.index('function Confirm-Graphics'):]
 assert '"/confirm-graphics" set "T70INSTALLMODE=-ConfirmGraphics"' in update
 assert (HERE / 'WoaUpdate/Confirm-Graphics.cmd').read_text().endswith('\ncall "%~dp0Install.cmd" /confirm-graphics\n')
+
+# The opt-in display fallback targets only the recorded GPU instance and its
+# undo is limited to a disable made by the helper.
+basic = (HERE / 'WoaUpdate/Set-T70Display.ps1').read_text()
+basic_cmd = (HERE / 'WoaUpdate/Use-BasicDisplay.cmd').read_text()
+restore_cmd = (HERE / 'WoaUpdate/Restore-T70Gpu.cmd').read_text()
+assert "$GpuInstanceId = 'ACPI\\HANA678E\\0'" in basic
+assert "$BasicInstanceId = 'ROOT\\BasicDisplay\\0000'" in basic
+assert 'ConfigManagerErrorCode' in basic
+assert 'ProblemCode -ne 22' in basic and 'ProblemCode -ne 0' in basic
+assert 'MarkerPath' in basic and '/disable-device $GpuInstanceId' in basic
+assert '-PresentOnly' in basic
+assert '/enable-device $GpuInstanceId' in basic
+assert '$ExitCode -notin @(0, 3010)' in basic
+assert basic.count('Restart Windows') == 2
+assert '-Mode Basic' in basic_cmd and '-Mode Restore' in restore_cmd
+assert '/reboot' not in basic.lower() and 'bcdedit' not in basic.lower()
+assert (HERE / 'WoaUpdate/README.md').read_text().count('Use-BasicDisplay.cmd') >= 1
+
 assert '$d.Driver -in $bound' in remove and '/force' not in remove.lower()
 # Remove-Old.ps1 exits 1 on a delete that fails (0 and 3010 are success),
 # and on a list or driver store it cannot read.

@@ -20,6 +20,26 @@ skips that for an unattended run. The exit code is 0 only on success.
 `Logs\install-<time>.log` in the same folder keeps all of this and ends with a
 line that names the set and the result.
 
+## Microsoft Basic Display fallback
+
+Run `Use-BasicDisplay.cmd` as administrator to disable only the Mali display
+device, `ACPI\HANA678E\0`. Windows can then use its Microsoft Basic Display
+driver with the UEFI framebuffer. Restart Windows after the command.
+
+Run `Restore-T70Gpu.cmd` as administrator to undo this helper's disable and
+restore the installed Mali driver. Restart Windows after restoring it. The
+restore command only enables the exact device when this helper recorded that
+it disabled it.
+
+The command checks that the Mali device and an error-free Microsoft Basic
+Display device are present before it acts. It reports a restart-required
+result and never restarts Windows automatically.
+
+[Microsoft Basic Display driver](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/microsoft-basic-display-driver)
+uses the UEFI framebuffer and provides a fallback when an IHV display driver
+is disabled. [PnPUtil disable and enable device commands](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax)
+support the reversible device operation.
+
 ## Boot tracing
 
 Installing a set does not turn on boot tracing. If it is already on, the
