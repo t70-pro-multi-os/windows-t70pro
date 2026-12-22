@@ -834,7 +834,7 @@ NTSTATUS MgControllerStart(PVOID Context,BOOLEAN Restore,WDF_POWER_DEVICE_STATE 
 }
 NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Target) {
     T70_TRACE_POWER(Target);
-  MG_DEVICE *D=Context; NTSTATUS S;
+  MG_DEVICE *D=Context; NTSTATUS S; unsigned I,Drop=0;
   if (!D) return (NTSTATUS)T70_TRACE_RESULT(STATUS_INVALID_PARAMETER);
   MgAcquireConfigurationLock(D);
   if (D->Interfaces->SurpriseRemoved) {
@@ -842,35 +842,39 @@ NTSTATUS MgControllerStop(PVOID Context,BOOLEAN Save,WDF_POWER_DEVICE_STATE Targ
     BeginTransition(D);
     MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
   }
-  /* A saved context includes leased pins; only a final stop needs them back. */
-  if (!Save && (D->ConnPinsToken || D->LnaToken[0] || D->LnaToken[1])) {
-    MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_BUSY);
-  }
   if (!D->Registers[0] || !D->Registers[1]) {
     MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(STATUS_DEVICE_NOT_READY);
   }
+  BeginTransition(D);
+  /* Behind the gate and without the bank lock: in this callback "bank
+   * interrupt locks are not available" (MSDN, Interrupt Synchronization for
+   * GPIO Controller Drivers). */
   if (D->Core.Pin[46].Kind==MG_HEADSET_KIND) {
-    GPIO_CLX_AcquireInterruptLock(D,1);
     S=Convert(MgHeadsetEnd(&D->Core));
-    GPIO_CLX_ReleaseInterruptLock(D,1);
-    if (!NT_SUCCESS(S)) { MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(S); }
+    if (!NT_SUCCESS(S)) {
+      EndTransition(D); MgReleaseConfigurationLock(D); return (NTSTATUS)T70_TRACE_RESULT(S);
+    }
     D->HeadsetToken=0;
   }
   MgDiagDisarm(D,FALSE);
-  BeginTransition(D);
   if (Save) {
     /* GpioClx's live interrupt masks determine which firmware wake
      * connections are armed. */
     S=Convert(MgSuspend(&D->Core,D->AeiWakePins));
     if (!D->Core.Suspended && D->Core.Active) EndTransition(D);
   } else {
+    /* A saved context includes leased pins. A final stop puts them back as
+     * inherited and ends their leases, as MgRelease does without hardware. */
     S=Convert(MgStop(&D->Core));
     if (NT_SUCCESS(S)) {
       D->SeenStart=FALSE;
       D->PmicGateToken=0;
+      for (I=0;I<2;I++) if (D->LnaToken[I]) { D->LnaToken[I]=0; Drop++; }
+      if (D->ConnPinsToken) { D->ConnPinsToken=0; Drop++; }
     }
   }
   MgReleaseConfigurationLock(D);
+  while (Drop) { Drop--; MgInterfaceDereference(D->Interfaces); }
   return (NTSTATUS)T70_TRACE_RESULT(S);
 }
 NTSTATUS MgInformation(PVOID Context,PCLIENT_CONTROLLER_BASIC_INFORMATION Info) {
@@ -952,15 +956,28 @@ NTSTATUS MgInterruptUnmask(PVOID Context,PGPIO_ENABLE_INTERRUPT_PARAMETERS P) {
   if (!EnterDirql(D)) return STATUS_DEVICE_NOT_READY;
   S=Convert(MgUnmask(&D->Core,N)); LeaveDirql(D); return S;
 }
+/* MSDN CLIENT_MaskInterrupts: for a memory-mapped controller it "is expected
+ * to always succeed in setting the interrupt mask to the requested value";
+ * bug check 0x138 parameter 5 is "An on-Soc GPIO interrupt operation failed".
+ * Between stop and start the owned lines are masked and MgResume leaves them
+ * masked. GpioClx holds the bank lock for this call, and in the prepare,
+ * release, start and stop callbacks bank locks "are not available" (MSDN,
+ * Interrupt Synchronization for GPIO Controller Drivers): none of them runs
+ * now. Without registers every line is masked or gone. */
 NTSTATUS MgInterruptMask(PVOID Context,PGPIO_MASK_INTERRUPT_PARAMETERS P) {
-  MG_DEVICE *D=Context; NTSTATUS S;
+  MG_DEVICE *D=Context; MG_STATUS S=MgNotReady; BOOLEAN Open;
   if (!D || !P) return STATUS_INVALID_PARAMETER;
   P->FailedMask=P->PinMask;
   if (P->PinMask>>32) return STATUS_INVALID_PARAMETER;
   MgDiagCountBank(D,P->BankId,P->PinMask,MgDiagMasks);
-  if (!EnterDirql(D)) return STATUS_DEVICE_NOT_READY;
-  S=Convert(MgMask(&D->Core,P->BankId,(uint32_t)P->PinMask));
-  LeaveDirql(D); if (NT_SUCCESS(S)) P->FailedMask=0; return S;
+  Open=EnterDirql(D);
+  if (Open) S=MgMask(&D->Core,P->BankId,(uint32_t)P->PinMask);
+  if (S==MgNotReady)
+    S=D->Interfaces && !D->Interfaces->SurpriseRemoved && D->Registers[1]?
+      MgMaskStopped(&D->Core,P->BankId,(uint32_t)P->PinMask):MgOk;
+  if (Open) LeaveDirql(D);
+  if (S==MgOk) P->FailedMask=0;
+  return Convert(S);
 }
 NTSTATUS MgActiveInterrupts(PVOID Context,PGPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETERS P) {
   MG_DEVICE *D=Context; uint32_t Active,Enabled; NTSTATUS S;

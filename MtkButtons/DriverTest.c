@@ -40,6 +40,8 @@ static MALI_RESULT TestPmicAckKeyIrqSnapshot(
 #undef READ_REGISTER_USHORT
 #undef WRITE_REGISTER_USHORT
 #undef IoGetDeviceInterfaces
+#undef IoRegisterPlugPlayNotification
+#undef IoUnregisterPlugPlayNotificationEx
 #undef ExFreePool
 #undef InterlockedCompareExchange
 #undef InterlockedExchange
@@ -52,6 +54,12 @@ static MALI_RESULT TestPmicAckKeyIrqSnapshot(
 #define READ_REGISTER_USHORT TestReadRegisterUshort
 #define WRITE_REGISTER_USHORT TestWriteRegisterUshort
 #define IoGetDeviceInterfaces TestGetDeviceInterfaces
+static NTSTATUS TestRegisterNotify(IO_NOTIFICATION_EVENT_CATEGORY Category, ULONG Flags, PVOID Data,
+                                   PDRIVER_OBJECT Driver, PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Callback,
+                                   PVOID Context, PVOID *Entry);
+static NTSTATUS TestUnregisterNotify(PVOID Entry);
+#define IoRegisterPlugPlayNotification TestRegisterNotify
+#define IoUnregisterPlugPlayNotificationEx TestUnregisterNotify
 #define ExFreePool TestFreePool
 #define InterlockedCompareExchange TestInterlockedCompareExchange
 #define InterlockedExchange TestInterlockedExchange
@@ -163,9 +171,17 @@ static NTSTATUS mTargetOpenStatus, mReopenStatus;
 static ULONG mTargetOpens, mTargetReopens, mTargetCloses, mTargetQueryRemoveCloses;
 /* Removal callbacks run on the PnP thread. WdfIoTargetClose does not return
    while one runs (IoUnregisterPlugPlayNotificationEx), and they take the lock:
-   only a callback may close a target with the lock held. */
+   no target is closed with the lock held. KMDF keeps the closed handle in the
+   closer's stack frame (fxiotargetremote.cpp, m_ClearedPointers): a target must
+   not be closed by two threads at once. */
 static BOOLEAN mInRemoval;
 static ULONG mRemovalDuringClose;   /* callbacks that arrive while the next close waits */
+static WDFIOTARGET mClosing;        /* the target whose close is waiting for those callbacks */
+#define TEST_NOTIFY ((PVOID)(ULONG_PTR)0x1601)
+static NTSTATUS mNotifyStatus;
+static BOOLEAN mNotifyRegistered;
+static ULONG mNotifyRegistrations, mNotifyUnregistrations;
+static void Arrival(const GUID *Event);
 enum { RemovalQuery = 1, RemovalCanceled = 2, RemovalComplete = 4 };
 static void Removal(WDFIOTARGET Target, ULONG Events);
 static ULONG mWriteFailuresLeft;
@@ -183,7 +199,7 @@ static ULONG mRead16Calls;
 static MALI_RESULT mQueryStatus, mAcquireStatus, mReleaseStatus, mSnapshotStatus;
 static MALI_RESULT mAckStatus;
 static ULONG mQueries, mAcquires, mReleases, mSnapshotReads, mAcks;
-static uint64_t mToken, mGeneration;
+static uint64_t mToken, mStaleToken, mGeneration;
 static uint16_t mGroupStatus;
 static BOOLEAN mLeaseHeld, mClientSnapshotValid;
 static MTK_PMIC_KEY_IRQ_SNAPSHOT mClientSnapshot;
@@ -486,7 +502,9 @@ static NTSTATUS TestTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target,
   }
   if (Target == TEST_PORT) {
     CHECK(!PortOpen && Open->DesiredAccess==FILE_READ_ATTRIBUTES &&
-          Open->EvtIoTargetQueryRemove==ButtonsPortQueryRemove && Open->EvtIoTargetRemoveComplete==ButtonsPortRemoved);
+          Open->EvtIoTargetQueryRemove==ButtonsTargetQueryRemove &&
+          Open->EvtIoTargetRemoveCanceled==ButtonsTargetRemoveCanceled &&
+          Open->EvtIoTargetRemoveComplete==ButtonsTargetRemoveComplete);
     PortOpen=TRUE;
     return STATUS_SUCCESS;
   }
@@ -511,11 +529,13 @@ static NTSTATUS TestTargetOpen(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target,
 
 static VOID TestTargetClose(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(mInRemoval || !mLockHeld);
+  CHECK(!mLockHeld && mClosing != Target);
   if (!mInRemoval && mRemovalDuringClose) {
     ULONG Events = mRemovalDuringClose;
     mRemovalDuringClose = 0;
+    mClosing = Target;
     Removal(Target, Events);
+    mClosing = NULL;
   }
   if (Target==TEST_PINS) { CHECK(!PinsRefs && !PinsActive); PinsOpen=FALSE; return; }
   if (Target==TEST_PORT) { CHECK(!PortRefs); PortOpen=FALSE; return; }
@@ -526,7 +546,7 @@ static VOID TestTargetClose(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
 
 static VOID TestTargetCloseForQueryRemove(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
   UNREFERENCED_PARAMETER(Globals);
-  CHECK(mInRemoval);
+  CHECK(mInRemoval && !mLockHeld && mClosing != Target);
   if (Target==TEST_PINS) { CHECK(!PinsRefs && PinsOpen); PinsOpen=FALSE; return; }
   if (Target==TEST_PORT) { CHECK(!PortRefs && PortOpen); PortOpen=FALSE; return; }
   CHECK(Target == TEST_TARGET && mTargetOpen);
@@ -537,13 +557,67 @@ static VOID TestTargetCloseForQueryRemove(PWDF_DRIVER_GLOBALS Globals, WDFIOTARG
 static void Removal(WDFIOTARGET Target, ULONG Events) {
   CHECK(!mInRemoval);
   mInRemoval = TRUE;
-  if (Events & RemovalQuery)
-    CHECK((Target == TEST_TARGET ? ButtonsTargetQueryRemove : ButtonsPortQueryRemove)(Target) == STATUS_SUCCESS);
-  if (Events & RemovalCanceled)
-    (Target == TEST_TARGET ? ButtonsTargetRemoveCanceled : ButtonsPortRemoved)(Target);
-  if (Events & RemovalComplete)
-    (Target == TEST_TARGET ? ButtonsTargetRemoveComplete : ButtonsPortRemoved)(Target);
+  if (Events & RemovalQuery) CHECK(ButtonsTargetQueryRemove(Target) == STATUS_SUCCESS);
+  if (Events & RemovalCanceled) ButtonsTargetRemoveCanceled(Target);
+  if (Events & RemovalComplete) ButtonsTargetRemoveComplete(Target);
   mInRemoval = FALSE;
+}
+
+/* MSDN IoRegisterPlugPlayNotification: with PNPNOTIFY_DEVICE_INTERFACE_
+   INCLUDE_EXISTING_INTERFACES the callback runs for each existing interface
+   before the routine returns. */
+static NTSTATUS TestRegisterNotify(IO_NOTIFICATION_EVENT_CATEGORY Category, ULONG Flags, PVOID Data,
+                                   PDRIVER_OBJECT Driver, PDRIVER_NOTIFICATION_CALLBACK_ROUTINE Callback,
+                                   PVOID Context, PVOID *Entry) {
+  const GUID *Guid = Data;
+  CHECK(Category == EventCategoryDeviceInterfaceChange &&
+        Flags == PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES && Guid != NULL &&
+        Guid->Data1 == 0x30ebfbf8U && Driver == (PDRIVER_OBJECT)(ULONG_PTR)0x1301 &&
+        Callback == ButtonsInboxChanged && Context == &mDevice && Entry != NULL &&
+        !mNotifyRegistered && mIrql == PASSIVE_LEVEL);
+  if (!NT_SUCCESS(mNotifyStatus)) return mNotifyStatus;
+  ++mNotifyRegistrations;
+  mNotifyRegistered = TRUE;
+  *Entry = TEST_NOTIFY;
+  if (NT_SUCCESS(mInterfaceStatus) && mInterfaceCount) Arrival(&GUID_DEVICE_INTERFACE_ARRIVAL);
+  return STATUS_SUCCESS;
+}
+
+/* Waits for a running callback: never with a lock the callback could take. */
+static NTSTATUS TestUnregisterNotify(PVOID Entry) {
+  CHECK(Entry == TEST_NOTIFY && mNotifyRegistered && !mLockHeld && mIrql == PASSIVE_LEVEL);
+  ++mNotifyUnregistrations;
+  mNotifyRegistered = FALSE;
+  return STATUS_SUCCESS;
+}
+
+/* The callback must not block or open the device (MSDN, Guidelines for Writing
+   PnP Notification Callback Routines): it runs here while the lock is held. */
+static void Arrival(const GUID *Event) {
+  DEVICE_INTERFACE_CHANGE_NOTIFICATION Change = {0};
+  ULONG Queries = mInterfaceQueries, Opens = mTargetOpens;
+  BOOLEAN Held = mLockHeld;
+  CHECK(mNotifyRegistered);
+  Change.Version = 1;
+  Change.Size = sizeof(Change);
+  Change.Event = *Event;
+  mLockHeld = TRUE;
+  CHECK(ButtonsInboxChanged(&Change, &mDevice) == STATUS_SUCCESS);
+  mLockHeld = Held;
+  CHECK(mInterfaceQueries == Queries && mTargetOpens == Opens);
+  if (!Held) RunPendingWork();
+}
+
+static PDRIVER_OBJECT TestDriverObject(PWDF_DRIVER_GLOBALS Globals, WDFDRIVER Driver) {
+  UNREFERENCED_PARAMETER(Globals);
+  CHECK(Driver == TEST_DRIVER);
+  return (PDRIVER_OBJECT)(ULONG_PTR)0x1301;
+}
+
+static WDFDRIVER TestDeviceDriver(PWDF_DRIVER_GLOBALS Globals, WDFDEVICE Device) {
+  UNREFERENCED_PARAMETER(Globals);
+  CHECK(Device == TEST_DEVICE);
+  return TEST_DRIVER;
 }
 
 static WDFDEVICE TestTargetGetDevice(PWDF_DRIVER_GLOBALS Globals, WDFIOTARGET Target) {
@@ -774,7 +848,22 @@ static MALI_RESULT TestPmicAcquireKeyIrqLease(uint64_t *LeaseToken) {
   return MaliOk;
 }
 
+/* The firmware starts again under the running driver (hibernation, Fast
+   Startup): it holds neither the lease nor a snapshot, and the client answers
+   MaliInvalid for both (MtkSpm PmicPrm.c, release, snapshot read and ack). */
+static void FirmwareRestart(void) {
+  CHECK(mLeaseHeld);
+  mStaleToken = mToken;
+  mToken += 0x100U;
+  mLeaseHeld = FALSE;
+  mGroupStatus = 0;
+}
+
 static MALI_RESULT TestPmicReleaseKeyIrqLease(uint64_t LeaseToken) {
+  if (mStaleToken != 0 && LeaseToken == mStaleToken) {
+    ++mReleases;
+    return MaliInvalid;
+  }
   CHECK(LeaseToken == mToken && mLeaseHeld);
   /* The client refuses to release while a snapshot is outstanding. */
   CHECK(!mClientSnapshotValid);
@@ -785,6 +874,11 @@ static MALI_RESULT TestPmicReleaseKeyIrqLease(uint64_t LeaseToken) {
 
 static MALI_RESULT TestPmicReadKeyIrqSnapshot(uint64_t LeaseToken,
                                               MTK_PMIC_KEY_IRQ_SNAPSHOT *Snapshot) {
+  if (mStaleToken != 0 && LeaseToken == mStaleToken) {
+    CHECK(!mClientSnapshotValid);
+    ++mSnapshotReads;
+    return MaliInvalid;
+  }
   CHECK(LeaseToken == mToken && mLeaseHeld && Snapshot != NULL);
   ++mSnapshotReads;
   if (mClientSnapshotValid) return MaliBusy;
@@ -803,7 +897,7 @@ static MALI_RESULT TestPmicAckKeyIrqSnapshot(const MTK_PMIC_KEY_IRQ_SNAPSHOT *Sn
         Snapshot->GroupStatus == mClientSnapshot.GroupStatus &&
         Snapshot->TopStatus == mClientSnapshot.TopStatus);
   ++mAcks;
-  if (mAckStatus == MaliInvalid) {
+  if (mAckStatus == MaliInvalid || (mStaleToken != 0 && !mLeaseHeld)) {
     mClientSnapshotValid = FALSE;
     return MaliInvalid;
   }
@@ -1001,6 +1095,8 @@ static void TestInstallWdfFunctions(void) {
   mWdfTable[WdfObjectDereferenceActualTableIndex] = (WDFFUNC)TestHeadsetDeref;
   mWdfTable[WdfDeviceSetStaticStopRemoveTableIndex] = (WDFFUNC)TestStaticStopRemove;
   mWdfTable[WdfDriverCreateTableIndex] = (WDFFUNC)TestDriverCreate;
+  mWdfTable[WdfDriverWdmGetDriverObjectTableIndex] = (WDFFUNC)TestDriverObject;
+  mWdfTable[WdfDeviceGetDriverTableIndex] = (WDFFUNC)TestDeviceDriver;
   mWdfTable[WdfDeviceInitSetPnpPowerEventCallbacksTableIndex] = (WDFFUNC)TestSetPnpCallbacks;
   mWdfTable[WdfDeviceCreateTableIndex] = (WDFFUNC)TestDeviceCreate;
   mWdfTable[WdfObjectGetTypedContextWorkerTableIndex] = (WDFFUNC)TestGetContext;
@@ -1104,6 +1200,10 @@ static void TestReset(void) {
   mTargetOpens = mTargetReopens = mTargetCloses = mTargetQueryRemoveCloses = 0;
   mInRemoval = FALSE;
   mRemovalDuringClose = 0;
+  mClosing = NULL;
+  mNotifyStatus = STATUS_SUCCESS;
+  mNotifyRegistered = FALSE;
+  mNotifyRegistrations = mNotifyUnregistrations = 0;
   mWriteFailuresLeft = 0;
   mWriteFailStatus = STATUS_IO_TIMEOUT;
   mWrites = mWriteAttempts = mPowerReports = 0;
@@ -1114,6 +1214,7 @@ static void TestReset(void) {
   mAcquireStatus = mReleaseStatus = mSnapshotStatus = mAckStatus = MaliOk;
   mQueries = mAcquires = mReleases = mSnapshotReads = mAcks = 0;
   mToken = 0x5151U;
+  mStaleToken = 0;
   mGeneration = 10;
   mGroupStatus = 0;
   mLeaseHeld = mClientSnapshotValid = FALSE;
@@ -1373,7 +1474,7 @@ static void TestD0ProgramsKpdLikeStock(void) {
 
 static void TestVolumeKeysThroughDriver(void) {
   Start(FALSE, MaliUnsupported);
-  CHECK(mTargetOpen && mTargetOpens == 1 && mDevice.TargetOpen);
+  CHECK(mTargetOpen && mTargetOpens == 1 && mDevice.TargetState[ButtonsInbox] == ButtonsTargetOpen);
   CHECK(CountEvents(MtkButtonsEventTarget, MTK_BUTTONS_TARGET_OPENED, FALSE) == 1);
   SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
   Tick();
@@ -2149,30 +2250,264 @@ static void TestPowerKeyDrainInterface(void) {
   Release();
 }
 
+static void TestKeyLeaseAfterFirmwareRestart(void) {
+  ULONG Reads;
+
+  /* The stale lease is found by the next snapshot read; one new lease follows
+     and the key keeps working. */
+  Start(FALSE, MaliOk);
+  CHECK(mAcquires == 1 && mDevice.LeaseHeld && mDevice.LeaseToken == mToken);
+  FirmwareRestart();
+  Reads = mRead16Calls;
+  Tick();
+  CHECK(!mDevice.LeaseHeld && mDevice.LeaseToken == 0 && mAcquires == 1 &&
+        mRead16Calls == Reads + 1U &&
+        CountEvents(MtkButtonsEventPmic, MTK_BUTTONS_PMIC_SNAPSHOT, FALSE) == 1);
+  Tick();
+  CHECK(mAcquires == 2 && mDevice.LeaseHeld && mDevice.LeaseToken == mToken && mLeaseHeld);
+  Run(200);
+  CHECK(mAcquires == 2 && mDevice.EventsClean && !mDevice.SnapshotPending);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  Tick();
+  CHECK(mPowerReports == 1 && mDevice.Core.PowerTaps == 1);
+  ExitD0();
+  CHECK(!mDevice.LeaseHeld && !mLeaseHeld && mDevice.Diag.LeaseReleaseResult == MaliOk);
+  Release();
+
+  /* With an unacknowledged snapshot: the acknowledgement finds nothing, then
+     the read finds no lease. */
+  Start(FALSE, MaliOk);
+  mGroupStatus = 0x0002U;
+  Tick();
+  CHECK(mDevice.SnapshotPending && mClientSnapshotValid);
+  FirmwareRestart();
+  Tick();
+  CHECK(!mDevice.SnapshotPending && !mDevice.LeaseHeld && !mClientSnapshotValid);
+  Tick();
+  CHECK(mAcquires == 2 && mDevice.LeaseHeld && mDevice.LeaseToken == mToken);
+  ExitD0();
+  Release();
+
+  /* Found by the release at D0 exit: not kept, and the next D0 acquires. */
+  Start(FALSE, MaliOk);
+  FirmwareRestart();
+  ExitD0();
+  CHECK(!mDevice.LeaseHeld && mDevice.LeaseToken == 0 && mReleases == 1 &&
+        mDevice.Diag.LeaseReleaseResult == MaliInvalid &&
+        CountEvents(MtkButtonsEventPmic, MTK_BUTTONS_PMIC_RELEASE, FALSE) == 1);
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mAcquires == 2 && mDevice.LeaseHeld && mDevice.LeaseToken == mToken);
+  ExitD0();
+  CHECK(mReleases == 2 && !mLeaseHeld);
+  Release();
+
+  /* Found by the release in ReleaseHardware (surprise removal in D0 keeps
+     the lease when its acknowledgement was refused at D0 exit). */
+  Start(FALSE, MaliOk);
+  mAckStatus = MaliFault;
+  Tick();
+  ExitD0();
+  CHECK(mDevice.LeaseHeld && mDevice.SnapshotPending && mReleases == 0);
+  mAckStatus = MaliOk;
+  FirmwareRestart();
+  Release();
+  CHECK(!mDevice.LeaseHeld && mDevice.LeaseToken == 0 && mReleases == 1 &&
+        mDevice.Diag.LeaseReleaseResult == MaliInvalid);
+}
+
+/* Which code samples the power key, and that the record says so. */
+static void TestPowerKeyPath(void) {
+  ULONG Snapshots, Levels, Reports, Queries;
+  NTSTATUS Status;
+
+  /* Nobody holds the key interface: polled, one snapshot per period. */
+  Start(FALSE, MaliOk);
+  Snapshots = mSnapshotReads;
+  Run(100);
+  CHECK(mSnapshotReads == Snapshots + 5U && !mDevice.KeyInterrupt &&
+        !(mLastRecord.Flags & MTK_BUTTONS_DIAG_KEY_INTERRUPT) &&
+        CountEvents(MtkButtonsEventPmic, MTK_BUTTONS_PMIC_PATH, FALSE) == 0);
+
+  /* The PMIC wake driver holds it, but has delivered nothing yet: still
+     polled, so a line that never interrupts cannot lose the key. */
+  PowerKey.Header.InterfaceReference(PowerKey.Header.Context);
+  Snapshots = mSnapshotReads;
+  Run(100);
+  CHECK(mSnapshotReads == Snapshots + 5U && !mDevice.KeyInterrupt);
+  SetKeys(MTK_BUTTON_STATE_POWER);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_PRESSED;
+  Tick();
+  SetKeys(0);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_RELEASED;
+  Tick();
+  CHECK(mPowerReports == 1 && !mDevice.KeyInterrupt && mDevice.Diag.KeyDrains == 0);
+
+  /* Its first drained snapshot: from here no PMIC call between interrupts. */
+  SetKeys(MTK_BUTTON_STATE_POWER);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_PRESSED;
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  CHECK(Status == STATUS_SUCCESS && mDevice.Diag.KeyDrains == 1 &&
+        mDevice.Diag.KeyDrainStatus == (uint32_t)STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mPowerReports == 2 && mDevice.KeyInterrupt &&
+        (mLastRecord.Flags & MTK_BUTTONS_DIAG_KEY_INTERRUPT) != 0 &&
+        CountEvents(MtkButtonsEventPmic, MTK_BUTTONS_PMIC_PATH, FALSE) == 1);
+  Snapshots = mSnapshotReads; Levels = mRead16Calls; Queries = mQueries;
+  Reports = mDevice.Diag.PmicReads;
+  Run(2000);
+  CHECK(mSnapshotReads == Snapshots && mRead16Calls == Levels && mQueries == Queries &&
+        mAcquires == 1 && mDevice.Diag.PmicReads == Reports && mPowerReports == 2);
+  SetKeys(0);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_RELEASED;
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  RunPendingWork();
+  CHECK(Status == STATUS_SUCCESS && mSnapshotReads == Snapshots + 1U &&
+        mDevice.Core.Releases[MTK_BUTTON_KEY_POWER] == 2 && mPowerReports == 2);
+  /* Press and release before the handler ran: one press from the status. */
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  RunPendingWork();
+  CHECK(Status == STATUS_SUCCESS && mPowerReports == 3 && mDevice.Core.PowerTaps == 1 &&
+        mDevice.Diag.KeyDrains == 3 && mDevice.KeyInterrupt);
+
+  /* The firmware refuses the acknowledgement (a sibling PSC bit, firmware up
+     to 2026-12-22): polled until it is accepted, recorded both ways. */
+  SetKeys(MTK_BUTTON_STATE_POWER);
+  mGroupStatus = (uint16_t)(0x0002U | MTK_BUTTON_POWER_EVENT_PRESSED);
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  CHECK(Status == STATUS_DEVICE_BUSY && mDevice.SnapshotPending &&
+        mDevice.Diag.KeyDrainStatus == (uint32_t)STATUS_DEVICE_BUSY);
+  RunPendingWork();
+  Levels = mRead16Calls;
+  Run(100);
+  CHECK(mPowerReports == 4 && !mDevice.KeyInterrupt && mRead16Calls == Levels + 5U &&
+        !(mLastRecord.Flags & MTK_BUTTONS_DIAG_KEY_INTERRUPT) &&
+        CountEvents(MtkButtonsEventPmic, MTK_BUTTONS_PMIC_PATH, FALSE) == 2);
+  SetKeys(0);
+  Run(40);
+  mGroupStatus &= (uint16_t)~0x0002U;
+  Run(40);
+  CHECK(mPowerReports == 4 && !mDevice.SnapshotPending && mDevice.KeyInterrupt &&
+        CountEvents(MtkButtonsEventPmic, MTK_BUTTONS_PMIC_PATH, FALSE) == 3);
+  Levels = mRead16Calls; Snapshots = mSnapshotReads;
+  Run(200);
+  CHECK(mRead16Calls == Levels && mSnapshotReads == Snapshots);
+
+  /* The holder lets go (its device is removed): polled again. */
+  PowerKey.Header.InterfaceDereference(PowerKey.Header.Context);
+  Snapshots = mSnapshotReads;
+  Run(100);
+  CHECK(mSnapshotReads == Snapshots + 5U && !mDevice.KeyInterrupt && mDevice.KeyClients == 0 &&
+        CountEvents(MtkButtonsEventPmic, MTK_BUTTONS_PMIC_PATH, FALSE) == 4);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  Tick();
+  CHECK(mPowerReports == 5);
+
+  /* A new D0 starts polled: the baseline is read once, and delivery is proven
+     again by the first drain. */
+  PowerKey.Header.InterfaceReference(PowerKey.Header.Context);
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  RunPendingWork();
+  CHECK(Status == STATUS_SUCCESS && mDevice.KeyInterrupt);
+  ExitD0();
+  CHECK(!mDevice.KeyInterrupt && !mDevice.KeyDelivered &&
+        !(mLastRecord.Flags & MTK_BUTTONS_DIAG_KEY_INTERRUPT));
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  Snapshots = mSnapshotReads;
+  Run(100);
+  CHECK(mSnapshotReads == Snapshots + 5U && !mDevice.KeyInterrupt);
+  mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  RunPendingWork();
+  CHECK(Status == STATUS_SUCCESS && mPowerReports == 6 && mDevice.KeyInterrupt);
+  PowerKey.Header.InterfaceDereference(PowerKey.Header.Context);
+  ExitD0();
+  Release();
+
+  /* Firmware without captured key events: level reads, whoever holds what. */
+  Start(FALSE, MaliUnsupported);
+  PowerKey.Header.InterfaceReference(PowerKey.Header.Context);
+  Status = PowerKey.DrainCapturedPowerKey(PowerKey.Header.Context);
+  CHECK(Status == STATUS_DEVICE_NOT_READY && !mDevice.KeyDelivered);
+  Levels = mRead16Calls;
+  Run(100);
+  CHECK(mRead16Calls == Levels + 5U && !mDevice.KeyInterrupt);
+  PowerKey.Header.InterfaceDereference(PowerKey.Header.Context);
+  ExitD0();
+  Release();
+}
+
+/* The keypad interrupts on every key change (stock mtk-kpd.c reads KP_MEM in
+   its interrupt handler only): no register read between interrupts. */
+static void TestKeypadInterruptOnly(void) {
+  ULONG Reads;
+
+  Start(TRUE, MaliUnsupported);
+  CHECK(mDevice.Core.VolumeBaselineValid);
+  Reads = mKpdReads;
+  Run(2000);
+  CHECK(mKpdReads == Reads && mWrites == 0);
+  SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
+  Run(100);                       /* no interrupt: nothing is read or sent */
+  CHECK(mKpdReads == Reads && mWrites == 0);
+  Interrupt();
+  RunPendingWork();
+  CHECK(mWrites == 1 && mInbox[MtkButtonVolumeUp] == 1 && mDevice.IsrCalls == 1);
+  Reads = mKpdReads;
+  Run(1000);
+  CHECK(mKpdReads == Reads && mWrites == 1);
+  SetKeys(0);
+  Interrupt();
+  RunPendingWork();
+  CHECK(mWrites == 2 && mInbox[MtkButtonVolumeUp] == 0 && mDevice.IsrCalls == 2);
+  ExitD0();
+  Release();
+
+  /* No interrupt resource: the level is the only source and is polled. */
+  Start(FALSE, MaliUnsupported);
+  Reads = mKpdReads;
+  Run(100);
+  CHECK(mKpdReads == Reads + 5U * 8U); /* KP_MEM1-5, debounce, select, enable */
+  SetKeys(MTK_BUTTON_STATE_VOLUME_DOWN);
+  Tick();
+  CHECK(mWrites == 1 && mInbox[MtkButtonVolumeDown] == 1);
+  ExitD0();
+  Release();
+}
+
 static void TestTargetLifecycle(void) {
   uint32_t Queries;
-  /* Interface missing at start: queries are throttled, presses wait. */
+  /* Interface missing at start: looked up at D0 entry and for a key that
+     waits, not periodically; opened when PnP reports its arrival. */
   TestReset();
   mInterfaceCount = 0;
   CHECK(CreateDevice() == STATUS_SUCCESS && Prepare() == STATUS_SUCCESS);
+  CHECK(mNotifyRegistered && mNotifyRegistrations == 1 && mDevice.InboxNotify == TEST_NOTIFY);
   CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
   RunPendingWork();
   CHECK(mInterfaceQueries == 1 && mInterfaceFrees == 1 && !mTargetOpen);
   CHECK(CountEvents(MtkButtonsEventTarget, MTK_BUTTONS_TARGET_NO_INTERFACE, FALSE) == 1);
-  Run(BUTTONS_OPEN_RETRY_MS * 4U);
-  CHECK(mInterfaceQueries >= 4U && mInterfaceQueries <= 5U && mInterfaceFrees == mInterfaceQueries);
-  CHECK(CountEvents(MtkButtonsEventTarget, MTK_BUTTONS_TARGET_NO_INTERFACE, FALSE) == 1);
+  Run(4000);
+  CHECK(mInterfaceQueries == 1);
   SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
-  Tick();
-  CHECK(mWrites == 0 && mDevice.Core.Count == 1);
+  Run(400);
+  CHECK(mWrites == 0 && mDevice.Core.Count == 1 && mInterfaceQueries == 2);
+  CHECK(CountEvents(MtkButtonsEventTarget, MTK_BUTTONS_TARGET_NO_INTERFACE, FALSE) == 1);
   mInterfaceCount = 1;
-  Run(BUTTONS_OPEN_RETRY_MS);
-  CHECK(mTargetOpen && mWrites == 1 && mInbox[MtkButtonVolumeUp] == 1);
+  Run(400);
+  CHECK(!mTargetOpen && mInterfaceQueries == 2);
+  Arrival(&GUID_DEVICE_INTERFACE_REMOVAL);
+  Tick();
+  CHECK(!mTargetOpen && mInterfaceQueries == 2);
+  Arrival(&GUID_DEVICE_INTERFACE_ARRIVAL);
+  CHECK(mTargetOpen && mWrites == 1 && mInbox[MtkButtonVolumeUp] == 1 && mInterfaceQueries == 3);
   SetKeys(0);
   Tick();
   CHECK(mWrites == 2 && mInbox[MtkButtonVolumeUp] == 0);
 
-  /* A write the inbox driver did not take: target closed, reopened later
+  /* A write the inbox driver did not take: target closed, opened once more
      and the same write delivered once. */
   mWriteFailuresLeft = 1;
   SetKeys(MTK_BUTTON_STATE_POWER);
@@ -2180,76 +2515,111 @@ static void TestTargetLifecycle(void) {
   CHECK(!mTargetOpen && mDevice.Diag.WriteFailures == 1 &&
         mDevice.Diag.Keys[MTK_BUTTON_KEY_POWER].WriteFailures == 1 && mPowerReports == 0);
   CHECK(CountEvents(MtkButtonsEventTarget, MTK_BUTTONS_TARGET_CLOSED, FALSE) == 1);
-  Run(BUTTONS_OPEN_RETRY_MS);
+  Tick();
   CHECK(mTargetOpen && mPowerReports == 1 && mWriteAttempts == 4);
   Run(400);
   CHECK(mPowerReports == 1);
   SetKeys(0);
   Tick();
 
-  /* Target gone for longer than the write age limit: dropped, never late. */
+  /* The inbox driver takes no write: two attempts for a key, no storm, and
+     the key is dropped when it is too old, never delivered late. */
   mWriteFailuresLeft = 1000;
+  Queries = mInterfaceQueries;
   SetKeys(MTK_BUTTON_STATE_POWER);
   Tick();
   SetKeys(0);
   Run(MTK_BUTTON_ACTION_MAX_AGE_MS + 600U);
+  CHECK(mWriteAttempts == 6 && mInterfaceQueries == Queries + 1U && !mTargetOpen);
   mWriteFailuresLeft = 0;
-  Run(BUTTONS_OPEN_RETRY_MS + 100U);
+  Run(600);
   CHECK(mPowerReports == 1 && mDevice.Core.StaleDropped >= 1 && mDevice.Core.Count == 0);
   CHECK(CountEvents(MtkButtonsEventDropped, 0, TRUE) >= 1);
+  /* The next key opens the interface again. */
+  SetKeys(MTK_BUTTON_STATE_POWER);
+  Tick();
+  CHECK(mTargetOpen && mPowerReports == 2);
+  SetKeys(0);
+  Tick();
   ExitD0();
   Release();
+  CHECK(!mNotifyRegistered && mNotifyUnregistrations == 1 && mDevice.InboxNotify == NULL);
 
-  /* Several interfaces: none chosen, reported once, retried. */
+  /* Several interfaces: none chosen, reported once. */
   TestReset();
   mInterfaceCount = 2;
   CHECK(CreateDevice() == STATUS_SUCCESS && Prepare() == STATUS_SUCCESS);
   CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
   RunPendingWork();
-  Run(BUTTONS_OPEN_RETRY_MS * 2U);
+  Run(1000);
   CHECK(!mTargetOpen && mTargetOpens == 0 && mDevice.Diag.InterfaceCount == 2 &&
+        mInterfaceQueries == 1 &&
         CountEvents(MtkButtonsEventTarget, MTK_BUTTONS_TARGET_MANY, FALSE) == 1);
-  /* Open refused (another writer holds it): retried, recorded once. */
+  /* Open refused (another writer holds it): recorded once, tried again for
+     an arrival and once for the write at the head of the queue. */
   mInterfaceCount = 1;
   mTargetOpenStatus = STATUS_SHARING_VIOLATION;
-  Run(BUTTONS_OPEN_RETRY_MS * 3U);
-  CHECK(!mTargetOpen && mTargetOpens >= 2U &&
+  Arrival(&GUID_DEVICE_INTERFACE_ARRIVAL);
+  Run(1000);
+  CHECK(!mTargetOpen && mTargetOpens == 1);
+  SetKeys(MTK_BUTTON_STATE_VOLUME_DOWN);
+  Run(200);
+  SetKeys(0);
+  Run(200);
+  CHECK(!mTargetOpen && mTargetOpens == 2 &&
         mDevice.Diag.TargetOpenLastStatus == (uint32_t)STATUS_SHARING_VIOLATION &&
         CountEvents(MtkButtonsEventTarget, MTK_BUTTONS_TARGET_OPEN_FAILED, FALSE) == 1);
   mTargetOpenStatus = STATUS_SUCCESS;
-  Run(BUTTONS_OPEN_RETRY_MS);
+  Arrival(&GUID_DEVICE_INTERFACE_ARRIVAL);
   CHECK(mTargetOpen);
-  /* Failed interface query is just retried. */
+  /* A failed interface query is repeated at the next D0 entry or arrival. */
   ExitD0();
   CHECK(!mTargetOpen && mTargetCloses >= 1);
   mInterfaceStatus = STATUS_INSUFFICIENT_RESOURCES;
   CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
   RunPendingWork();
   Queries = mInterfaceQueries;
-  Run(BUTTONS_OPEN_RETRY_MS);
-  CHECK(!mTargetOpen && mInterfaceQueries > Queries && mInterfaceFrees < mInterfaceQueries);
+  Run(1000);
+  CHECK(!mTargetOpen && mInterfaceQueries == Queries && mInterfaceFrees < mInterfaceQueries);
   mInterfaceStatus = STATUS_SUCCESS;
-  Run(BUTTONS_OPEN_RETRY_MS);
+  Arrival(&GUID_DEVICE_INTERFACE_ARRIVAL);
   CHECK(mTargetOpen);
   ExitD0();
   Release();
+
+  /* No notification registration: the driver starts and still finds the
+     interface at D0 entry. */
+  TestReset();
+  mNotifyStatus = STATUS_INSUFFICIENT_RESOURCES;
+  CHECK(CreateDevice() == STATUS_SUCCESS && Prepare() == STATUS_SUCCESS);
+  CHECK(!mNotifyRegistered && mDevice.InboxNotify == NULL &&
+        mDevice.Diag.FailStatus == (uint32_t)STATUS_INSUFFICIENT_RESOURCES);
+  CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+  RunPendingWork();
+  CHECK(mTargetOpen);
+  ExitD0();
+  Release();
+  CHECK(!mNotifyUnregistrations);
 }
 
 static void TestTargetRemoval(void) {
   uint32_t Opens;
   Start(FALSE, MaliUnsupported);
   CHECK(mTargetOpen);
-  /* Query remove, then cancelled: reopened with the stored settings. */
+  /* Query remove, then cancelled: closed for good and opened by name again,
+     because no arrival follows a removal that did not happen. */
   Removal(TEST_TARGET, RemovalQuery);
-  CHECK(!mTargetOpen && mTargetQueryRemoveCloses == 1 && !mDevice.TargetOpen &&
-        mDevice.TargetRemovalPending && mLastRecord.Reason == MtkButtonsDiagTarget);
+  CHECK(!mTargetOpen && mTargetQueryRemoveCloses == 1 &&
+        mDevice.TargetState[ButtonsInbox] == ButtonsTargetRemoving &&
+        mLastRecord.Reason == MtkButtonsDiagTarget);
   Opens = mInterfaceQueries;
   SetKeys(MTK_BUTTON_STATE_VOLUME_DOWN);
-  Run(BUTTONS_OPEN_RETRY_MS * 2U);
+  Run(1000);
   CHECK(mInterfaceQueries == Opens && mWrites == 0); /* no open while pending */
   Removal(TEST_TARGET, RemovalCanceled);
-  CHECK(mTargetOpen && mTargetReopens == 1 && mDevice.TargetOpen && !mDevice.TargetRemovalPending);
-  Tick();
+  RunPendingWork();
+  CHECK(mTargetOpen && !mTargetReopens && mTargetCloses == 1 && mTargetOpens == 2 &&
+        mDevice.TargetState[ButtonsInbox] == ButtonsTargetOpen);
   CHECK(mWrites == 1 && mInbox[MtkButtonVolumeDown] == 1);
   SetKeys(0);
   Tick();
@@ -2257,26 +2627,32 @@ static void TestTargetRemoval(void) {
   Removal(TEST_TARGET, RemovalQuery);
   mInterfaceCount = 0;
   Removal(TEST_TARGET, RemovalComplete);
-  CHECK(!mTargetOpen && !mDevice.TargetRemovalPending && mDevice.Diag.TargetRemovals == 3);
+  CHECK(!mTargetOpen && mDevice.TargetState[ButtonsInbox] == ButtonsTargetClosed &&
+        mDevice.Diag.TargetRemovals == 3);
   CHECK(CountEvents(MtkButtonsEventTarget, MTK_BUTTONS_TARGET_REMOVED, FALSE) == 1);
-  Run(BUTTONS_OPEN_RETRY_MS);
-  CHECK(!mTargetOpen);
+  Opens = mInterfaceQueries;
+  Run(1000);
+  CHECK(!mTargetOpen && mInterfaceQueries == Opens);
   mInterfaceCount = 1;
   Opens = mTargetOpens;
-  Run(BUTTONS_OPEN_RETRY_MS + 40U);
+  Arrival(&GUID_DEVICE_INTERFACE_ARRIVAL);
   CHECK(mTargetOpen && mTargetOpens == Opens + 1U);
-  /* Reopen fails after a cancelled removal: closed, opened by name later. */
-  Removal(TEST_TARGET, RemovalQuery);
-  mReopenStatus = STATUS_NO_SUCH_DEVICE;
-  Removal(TEST_TARGET, RemovalCanceled);
-  CHECK(!mTargetOpen && !mDevice.TargetOpen && !mDevice.TargetRemovalPending);
-  Run(BUTTONS_OPEN_RETRY_MS + 40U);
+  /* Surprise removal: no query first. */
+  Removal(TEST_TARGET, RemovalComplete);
+  CHECK(!mTargetOpen && mDevice.TargetState[ButtonsInbox] == ButtonsTargetClosed);
+  Arrival(&GUID_DEVICE_INTERFACE_ARRIVAL);
   CHECK(mTargetOpen);
+  /* Closed for a query-remove when D0 ends: closed for good by D0 exit. */
+  Removal(TEST_TARGET, RemovalQuery);
+  Opens = mTargetCloses;
   ExitD0();
+  CHECK(mTargetCloses == Opens + 1U && mDevice.TargetState[ButtonsInbox] == ButtonsTargetClosed &&
+        !mDevice.CloseTargets);
   Release();
 }
 
-/* A target is removed exactly while the worker or D0 exit closes it. */
+/* A target is removed exactly while the worker or D0 exit closes it: that
+   close waits for the callback, which must leave the target to it. */
 static void TestRemovalDuringClose(void) {
   static const ULONG Events[] = {RemovalQuery, RemovalQuery | RemovalCanceled,
                                  RemovalQuery | RemovalComplete, RemovalComplete};
@@ -2287,16 +2663,16 @@ static void TestRemovalDuringClose(void) {
     SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
     Tick();
     CHECK(!mRemovalDuringClose && !mWrites);
-    CHECK(!mTargetOpen && !mTargetReopens && !mDevice.TargetOpen &&
-          !mDevice.TargetRemovalPending && !mDevice.CloseTargets);
-    Run(BUTTONS_OPEN_RETRY_MS);
+    CHECK(!mTargetOpen && !mTargetReopens && !mTargetQueryRemoveCloses &&
+          mDevice.TargetState[ButtonsInbox] == ButtonsTargetClosed && !mDevice.CloseTargets);
+    Tick();
     CHECK(mTargetOpen && mWrites == 1 && mInbox[MtkButtonVolumeUp]);
     /* Not in D0: closed, and no removal is awaited. */
     if (I & 1U) mRemovalDuringClose = Events[I];
     else Removal(TEST_TARGET, RemovalQuery);
     ExitD0();
-    CHECK(!mRemovalDuringClose && !mTargetOpen && !mDevice.TargetOpen &&
-          !mDevice.TargetRemovalPending && !mDevice.CloseTargets);
+    CHECK(!mRemovalDuringClose && !mTargetOpen &&
+          mDevice.TargetState[ButtonsInbox] == ButtonsTargetClosed && !mDevice.CloseTargets);
     CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
     RunPendingWork();
     CHECK(mTargetOpen);
@@ -2318,17 +2694,33 @@ static void TestRemovalDuringClose(void) {
   PortState.Kind = MtkTypecAccessoryNone;
   ++PortState.Sequence;
   Tick();
-  CHECK(!mRemovalDuringClose && !PinsActive && !PinsOpen && !mDevice.PinsRemoving &&
-        !mDevice.CloseTargets);
+  CHECK(!mRemovalDuringClose && !PinsActive && !PinsOpen &&
+        mDevice.TargetState[ButtonsPins] == ButtonsTargetClosed && !mDevice.CloseTargets);
   PortState.Kind = MtkTypecAccessoryAudio;
   ++PortState.Sequence;
   Run(100);
   CHECK(PinsActive);
+  /* The providers go away and come back while the headset is in use. */
+  Removal(TEST_PINS, RemovalQuery);
+  CHECK(!PinsActive && !PinsRefs && !PinsOpen &&
+        mDevice.TargetState[ButtonsPins] == ButtonsTargetRemoving);
+  Run(100);
+  CHECK(!PinsOpen);
+  Removal(TEST_PINS, RemovalCanceled);
+  CHECK(mDevice.TargetState[ButtonsPins] == ButtonsTargetClosed);
+  Run(3100);
+  CHECK(PinsActive && PinsOpen);
+  Removal(TEST_PORT, RemovalComplete);
+  CHECK(!PortOpen && !PortRefs && !PinsActive &&
+        mDevice.TargetState[ButtonsPort] == ButtonsTargetClosed);
+  Run(100);
+  CHECK(PortOpen && PortRefs == 1 && PinsActive);
   Removal(TEST_PINS, RemovalQuery);
   Removal(TEST_PORT, RemovalQuery);
   ExitD0();
-  CHECK(!PinsRefs && !PortRefs && !mDevice.PinsRemoving && !mDevice.PortRemoving &&
-        !mDevice.CloseTargets);
+  CHECK(!PinsRefs && !PortRefs && !PinsOpen && !PortOpen && !mDevice.CloseTargets &&
+        mDevice.TargetState[ButtonsPins] == ButtonsTargetClosed &&
+        mDevice.TargetState[ButtonsPort] == ButtonsTargetClosed);
   CHECK(ButtonsD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
   RunPendingWork();
   Run(100);
@@ -2341,8 +2733,10 @@ static void TestRemovalDuringClose(void) {
 
 static void TestKeypadRace(void) {
   Start(TRUE, MaliUnsupported);
+  /* A tap interrupts while the worker reads the level after an interrupt. */
   mTapDuringRead = TRUE;
-  Tick();
+  Interrupt();
+  RunPendingWork();
   CHECK(!mTapDuringRead && mWrites == 2 && !mInbox[MtkButtonVolumeDown]);
   CHECK(mWriteLog[0] == MtkButtonVolumeDown && mWriteLog[1] == MtkButtonVolumeDown);
   Tick();
@@ -2638,12 +3032,16 @@ static void TestDiagnosticRecord(void) {
 
 /* Leaves a record covering every section for the offline decoder check. */
 static void TestDecoderCapture(void) {
+  ULONG Offset;
   Start(TRUE, MaliOk);
   SetKeys(MTK_BUTTON_STATE_VOLUME_UP);
   Interrupt();
+  /* The level read after the interrupt finds a matrix that reads all zero:
+     it is polled until it is valid again, here with both volume keys changed. */
+  for (Offset = 0x04U; Offset <= 0x14U; Offset += 4U) REG(Offset) = 0;
   RunPendingWork();
+  CHECK(mDevice.KpdInvalid && mInbox[MtkButtonVolumeUp] == 1);
   mGroupStatus = MTK_BUTTON_POWER_EVENT_MASK;
-  SetKeys(0);
   Tick();
   SetKeys(MTK_BUTTON_STATE_VOLUME_DOWN | MTK_BUTTON_STATE_POWER);
   Tick();
@@ -2675,6 +3073,9 @@ int TestMain(void) {
   TestPowerLevelOneWritePerPress();
   TestPowerSnapshotPaths();
   TestPowerKeyDrainInterface();
+  TestKeyLeaseAfterFirmwareRestart();
+  TestPowerKeyPath();
+  TestKeypadInterruptOnly();
   TestTargetLifecycle();
   TestTargetRemoval();
   TestRemovalDuringClose();

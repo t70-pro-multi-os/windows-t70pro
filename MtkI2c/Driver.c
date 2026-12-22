@@ -517,7 +517,8 @@ NTSTATUS D0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   NTSTATUS S,Raw=STATUS_SUCCESS;
   MI_IO Io={D,ReadRegister,WriteRegister,NowUs,DelayUs,Fence,IsCancelled,WaitForEvent};
   /* IRRS checks current pin, parent clock and idle DMA state before it
-   * restores this controller's wrapper clock. */
+   * restores this controller's wrapper clock, so it also judges a channel
+   * that was busy when the controller was stopped. */
   Stage=I2cAlreadyActive; S=STATUS_INVALID_DEVICE_STATE;
   if (D->Active) goto Done;
   Stage=I2cResourcesMissing; S=STATUS_DEVICE_NOT_READY;
@@ -526,7 +527,7 @@ NTSTATUS D0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
   if (!NT_SUCCESS(Raw) || Ready!=1) goto Done;
   Stage=I2cClockRead; Raw=S=FirmwareInteger(D,"IRCK",&Clock);
   if (!NT_SUCCESS(S)) goto Done;
-  if (!Clock && (!D->Core.Io.Read || (D->Core.DmaSafe && !D->Core.Ready))) {
+  if (!Clock) {
     Stage=I2cClockRestore; Raw=S=FirmwareInteger(D,"IRRS",&Clock);
     if (S==STATUS_OBJECT_NAME_NOT_FOUND) S=STATUS_DEVICE_NOT_READY;
     if (!NT_SUCCESS(S)) goto Done;
@@ -546,7 +547,13 @@ NTSTATUS D0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   WdfWaitLockAcquire(D->Lock,NULL);
   D->Active=FALSE; if (D->Core.Io.Read) S=Convert(MiStop(&D->Core));
   WdfWaitLockRelease(D->Lock);
-  return RecordPower(D,FALSE,I2cControllerStop,Target,S,S,MAXULONG,MAXULONG);
+  /* A channel that did not stop is recorded, keeps its buffer
+   * (ReleaseResources) and is reset again in the next D0 entry, which fails
+   * while it is busy. A failure here "results in the framework effectively
+   * removing the device" (MSDN, Reporting Device Failures): its clients would
+   * lose the bus for a state that the next entry can still clear. */
+  (VOID)RecordPower(D,FALSE,I2cControllerStop,Target,S,S,MAXULONG,MAXULONG);
+  return STATUS_SUCCESS;
 }
 NTSTATUS ReleaseHardware(WDFDEVICE Device,WDFCMRESLIST Resources) {
     T70_TRACE_ENTRY();

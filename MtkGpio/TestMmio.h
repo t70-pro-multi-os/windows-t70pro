@@ -6,11 +6,17 @@ static uint32_t Registers[MG_SPACES][MG_MMIO_LENGTH/4];
 static unsigned Operations,Writes,FailOperation,DropPadWrite,DropEintWrite,DropGpioWrite,FirstEintWrite,FirstEintOffset,DroppedPadOperation,DroppedGpioOperation,GpioOperations;
 /* EINT debounce resets requested through DBNC_SET (the RST bit self-clears). */
 static unsigned DebounceResets;
+/* Lines whose level is asserted: the status shows them whatever was ACKed. It
+ * shows a soft trigger as well, until SOFT_CLR (mtk-eint.c,
+ * mtk_eint_irq_handler: "Clear soft-irq in case we raised it last time"). */
+static uint32_t Asserted[MG_EINT_BANKS];
 static MG_STATUS FakeRead(void *Context,unsigned Space,unsigned Offset,uint32_t *Value) {
   (void)Context; CHECK(Space<MG_SPACES && !(Offset&3U) && Offset<MG_MMIO_LENGTH);
   if (++Operations==FailOperation) return MgIoError;
   if (Space==0) GpioOperations++;
-  *Value=Registers[Space][Offset/4U]; return MgOk;
+  *Value=Registers[Space][Offset/4U];
+  if (Space==1 && Offset<MG_EINT_BANKS*4U) *Value|=Asserted[Offset/4U]|Registers[1][0x200/4+Offset/4U];
+  return MgOk;
 }
 static MG_STATUS FakeWrite(void *Context,unsigned Space,unsigned Offset,uint32_t Value) {
   unsigned Index,Bit;
@@ -63,6 +69,7 @@ static void ResetRegisters(void) {
   unsigned I,S;
   Operations=Writes=FailOperation=DropPadWrite=DropEintWrite=DropGpioWrite=FirstEintWrite=FirstEintOffset=DroppedPadOperation=DroppedGpioOperation=GpioOperations=0;
   DebounceResets=0;
+  for (I=0;I<MG_EINT_BANKS;I++) Asserted[I]=0;
   for (I=0;I<MG_MMIO_LENGTH/4;I++) { Registers[0][I]=0; Registers[1][I]=0; }
   for (S=2;S<MG_SPACES;S++) for (I=0;I<MG_MMIO_LENGTH/4;I++) Registers[S][I]=(I%4==0)?(0x659A5A96U^(S*0x112233U)):0;
   for (I=0;I<6;I++) {

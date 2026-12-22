@@ -66,13 +66,20 @@ MG_STATUS MgStop(MG_CORE *);
  * registers were retained or reset by a firmware boot (S4, fast startup). */
 MG_STATUS MgSuspend(MG_CORE *,const uint32_t [MG_BANKS]);
 MG_STATUS MgResume(MG_CORE *);
+/* MgMask for a core that is not active (stopped or suspended): masks the owned
+ * lines of a logical bank, and MgResume leaves them masked. Lines that are not
+ * owned are masked already. The caller guarantees mapped MMIO and that no
+ * other call into this core runs. */
+MG_STATUS MgMaskStopped(MG_CORE *,unsigned,uint32_t);
 /* MT6789 board LNA pins 25/26 only. The caller owns GPS/RF power and serializes
  * this core. Acquire is read-only; release with MgDisconnect(...,0). Stop also
  * restores the inherited pin state. Quiesce/release before GPIO suspend. */
 typedef enum { MgGpsLnaOff, MgGpsLnaDsp, MgGpsLnaOn } MG_GPS_LNA_STATE;
 MG_STATUS MgGpsLnaAcquire(MG_CORE *,unsigned);
 MG_STATUS MgGpsLnaSet(MG_CORE *,unsigned,MG_GPS_LNA_STATE);
-/* Board CONN GPIO68 and GPIO177–185. Serialize with ordinary pin changes. */
+/* Board CONN GPIO68 and GPIO177–185. Serialize with ordinary pin changes.
+ * MgStop ends a lease that was not released and writes the fields back as
+ * acquired. */
 int MgConnPinsOwns(const MG_CORE *,unsigned);
 MG_STATUS MgConnPinsAcquire(MG_CORE *);
 MG_STATUS MgConnPinsRead(MG_CORE *,unsigned,unsigned,uint32_t *);

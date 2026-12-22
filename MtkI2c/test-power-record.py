@@ -109,8 +109,13 @@ int main(void) {
   /* Success touches no registry key. */
   int count=writes; calls=0; values[2]=26000000;
   assert(D0Entry(&d,4)==0 && d.Active && writes==count);
-  stop=BAD; assert(D0Exit(&d,4)==BAD && !d.Active);
+  /* A stop that failed is recorded and does not fail the transition (MSDN,
+   * Reporting Device Failures); the next entry asks IRRS for a gated clock. */
+  stop=BAD; assert(D0Exit(&d,4)==0 && !d.Active);
   check(I2cControllerStop,BAD,BAD,MAXULONG,MAXULONG,L"MtkI2cD0ExitFailDiag");
+  count=writes; calls=0; values[1]=0; d.Core.DmaSafe=0;
+  assert(D0Entry(&d,4)==0 && calls==3 && d.Active && d.Core.DmaSafe && writes==count);
+  assert(D0Exit(&d,4)==0 && !d.Active && writes==count+1);
   count=writes; calls=0; values[1]=26000000;
   assert(D0Entry(&d,4)==0 && d.Active && d.Core.DmaSafe);
   stop=0; assert(D0Exit(&d,4)==0 && !d.Active && writes==count);

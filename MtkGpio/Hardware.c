@@ -40,6 +40,20 @@ static MG_STATUS Write(MG_CORE *C,unsigned Space,unsigned Offset,uint32_t Value)
 static MG_STATUS BankWrite(MG_CORE *C,unsigned Register,unsigned Bank,uint32_t Bits) {
   return Write(C,EINT,Register+Bank*4,Bits);
 }
+/* Trigger of an owned, masked line in MgResume. D3 keeps the registers:
+ * nothing changes and an edge latched meanwhile is delivered. A firmware boot
+ * (S4, fast startup) resets them, and writing them back may latch an edge,
+ * which ACK drops as in MgConfigureInterrupt. SOFT_CLR removes a soft trigger
+ * of that firmware, which ACK leaves (MgEnableEx); nothing here sets one. */
+static MG_STATUS RestoreTrigger(MG_CORE *C,unsigned Port,uint32_t Bit,unsigned Level,unsigned High) {
+  uint32_t Sensitivity,Polarity; MG_STATUS S=Read(C,EINT,SENS+Port*4U,&Sensitivity);
+  if (S==MgOk) S=Read(C,EINT,POL+Port*4U,&Polarity);
+  if (S==MgOk) S=BankWrite(C,SOFT_CLR,Port,Bit);
+  if (S!=MgOk || (!!(Sensitivity&Bit)==Level && !!(Polarity&Bit)==High)) return S;
+  S=BankWrite(C,High?POL_SET:POL_CLR,Port,Bit);
+  if (S==MgOk) S=BankWrite(C,Level?SENS_SET:SENS_CLR,Port,Bit);
+  return S==MgOk?BankWrite(C,ACK,Port,Bit):S;
+}
 /* GpioClx emulates debouncing for this controller (EmulateDebouncing) and
  * runs ActiveBoth lines as level interrupts with a flipped polarity. The
  * MediaTek EINT debouncer acts on level lines only, and stock resets it after
@@ -400,8 +414,7 @@ static MG_STATUS RestoreContext(MG_CORE *C,unsigned Pin) {
   if (S==MgOk) S=Direction(C,Pin,P->ContextDirection);
   if (S==MgOk) S=Mode(C,Pin,P->ContextMode);
   if (S!=MgOk || P->Kind!=3) return S;
-  S=BankWrite(C,P->ContextPolarity?POL_SET:POL_CLR,Bank,Bit);
-  if (S==MgOk) S=BankWrite(C,P->ContextSensitivity?SENS_SET:SENS_CLR,Bank,Bit);
+  S=RestoreTrigger(C,Bank,Bit,P->ContextSensitivity,P->ContextPolarity);
   return S==MgOk?DebounceOff(C,Pin):S;
 }
 static MG_STATUS Restore(MG_CORE *C,unsigned Pin) {
@@ -903,11 +916,14 @@ MG_STATUS MgWrite(MG_CORE *C,unsigned Bank,uint32_t Set,uint32_t Clear) {
 MG_STATUS MgStop(MG_CORE *C) {
   unsigned B,P; MG_STATUS S=MgOk,T;
   if (!Valid(C)) return MgInvalid;
+  if (C->Suspended) return MgNotReady;
   if (C->Pin[HS_LR].Kind==MG_HEADSET_KIND) {
     S=MgHeadsetEnd(C); if (S!=MgOk) return S;
   }
-  if (C->ConnPinsOwned) return MgBusy;
-  if (C->Suspended) return MgNotReady;
+  /* Latch before direction before mux, as in MgResume. */
+  for (B=MG_CONN_PIN_FIELDS;S==MgOk && C->ConnPinsOwned && B--;) S=ConnPinSet(C,B,C->ConnPinBaseline[B]);
+  if (S!=MgOk) return S;
+  C->ConnPinsOwned=0;
   C->Active=0;
   if (C->PmicInterrupt.Saved) S=PmicRestore(C);
   for (B=0;B<MG_BANKS;B++) if (C->Owned[B]) {
@@ -958,8 +974,20 @@ MG_STATUS MgResume(MG_CORE *C) {
   for (I=0;S==MgOk && I<MG_PINS;I++) if (C->Pin[I].Saved) S=RestoreContext(C,I);
   /* The table lists mux before direction before latch: restore it backwards. */
   for (I=MG_CONN_PIN_FIELDS;S==MgOk && C->ConnPinsOwned && I--;) S=ConnPinSet(C,I,C->ConnPinContext[I]);
-  if (S==MgOk && C->PmicInterrupt.Saved) S=PmicTrigger(C);
+  if (S==MgOk && C->PmicInterrupt.Saved) S=RestoreTrigger(C,MG_PMIC_EINT_BANK,MG_PMIC_EINT_BIT,1,1);
   for (I=0;S==MgOk && I<MG_EINT_BANKS;I++) S=SetLines(C,I,OwnedLines(C,I),C->RuntimeUnmasked[I]&OwnedLines(C,I));
   if (S==MgOk) { C->Active=1; C->Suspended=0; }
   return S;
+}
+MG_STATUS MgMaskStopped(MG_CORE *C,unsigned Bank,uint32_t Bits) {
+  unsigned Port=Bank; uint32_t Lines;
+  if (!Valid(C) || Bank>=MG_BANKS) return MgInvalid;
+  if (Bank==MG_PMIC_IRQ_BANK) {
+    Port=MG_PMIC_EINT_BANK;
+    Lines=(Bits&(1U<<MG_PMIC_IRQ_NUMBER)) && C->PmicInterrupt.Saved?MG_PMIC_EINT_BIT:0;
+    if (Lines) C->PmicInterrupt.FrameworkMasked=1;
+  } else Lines=Bits&C->Owned[Bank];
+  if (!Lines) return MgOk;
+  C->RuntimeUnmasked[Port]&=~Lines;
+  return BankWrite(C,MASK_SET,Port,Lines);
 }

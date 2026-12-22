@@ -98,6 +98,25 @@ static enum { PmicNoRace, PmicDisableBeforeBank, PmicCloseBeforeBank } PmicBankR
 static unsigned PmicBankRaceOperations;
 static ULONGLONG PmicTokenAtUnlock,PmicGenerationAtUnlock;
 static unsigned RawCount,TranslatedCount;
+/* MSDN, Interrupt Synchronization for GPIO Controller Drivers: in the prepare,
+ * release, start and stop callbacks "bank interrupt locks are not available". */
+static unsigned SetupCallbacks;
+static NTSTATUS TestPrepare(WDFDEVICE W,PVOID C,WDFCMRESLIST R,WDFCMRESLIST T) {
+  NTSTATUS S; SetupCallbacks++; S=MgPrepare(W,C,R,T); SetupCallbacks--; return S;
+}
+static NTSTATUS TestRelease(WDFDEVICE W,PVOID C) {
+  NTSTATUS S; SetupCallbacks++; S=MgRelease(W,C); SetupCallbacks--; return S;
+}
+static NTSTATUS TestStart(PVOID C,BOOLEAN Restore,WDF_POWER_DEVICE_STATE Previous) {
+  NTSTATUS S; SetupCallbacks++; S=MgControllerStart(C,Restore,Previous); SetupCallbacks--; return S;
+}
+static NTSTATUS TestStop(PVOID C,BOOLEAN Save,WDF_POWER_DEVICE_STATE Target) {
+  NTSTATUS S; SetupCallbacks++; S=MgControllerStop(C,Save,Target); SetupCallbacks--; return S;
+}
+#define MgPrepare(W,C,R,T) TestPrepare(W,C,R,T)
+#define MgRelease(W,C) TestRelease(W,C)
+#define MgControllerStart(C,R,P) TestStart(C,R,P)
+#define MgControllerStop(C,S,T) TestStop(C,S,T)
 static NTSTATUS AcpiStatus;
 static const UCHAR *AeiResource;
 static USHORT AeiResourceBytes;
@@ -345,7 +364,7 @@ VOID TestStallProcessor(ULONG Microseconds) {
 }
 static VOID Acquire(PVOID Context,BANK_ID Bank) {
   CHECK(Context==&Device && Bank<MG_BANKS && !(LockMask&(1U<<Bank)));
-  CHECK(CurrentIrql==PASSIVE_LEVEL && !SpinDepth);
+  CHECK(CurrentIrql==PASSIVE_LEVEL && !SpinDepth && !SetupCallbacks);
   if (CriticalDepth) {
     CHECK(Bank==MG_PMIC_IRQ_BANK && PmicRundownRefs==1 && Device.Registers[1]);
     if (PmicBankRace==PmicDisableBeforeBank) {
@@ -738,6 +757,67 @@ static void WakeMachineCode(void) {
   CHECK(StopAndReleaseController()==STATUS_SUCCESS);
 
 }
+/* MSDN CLIENT_MaskInterrupts: the mask of a memory-mapped controller "is
+ * expected to always succeed in setting the interrupt mask to the requested
+ * value", and bug check 0x138 parameter 5 is "An on-Soc GPIO interrupt
+ * operation failed". It succeeds in every state of the controller, and the
+ * line is masked when the controller runs again. */
+static void MaskAlwaysSucceeds(void) {
+  GPIO_ENABLE_INTERRUPT_PARAMETERS Enable={0};
+  GPIO_MASK_INTERRUPT_PARAMETERS Mask={0};
+  GPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETERS Query={0};
+  const ULONG Pmic=1U<<MG_PMIC_IRQ_NUMBER; unsigned Before,I;
+  Init(); Mask.PinMask=1;
+  for (I=0;I<2;I++) { /* not prepared, then prepared and not started */
+    Mask.FailedMask=~0ULL; Before=Operations;
+    CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && !Mask.FailedMask && Operations==Before);
+    if (!I) Prepare();
+  }
+  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Enable.InterruptMode=LevelSensitive; Enable.Polarity=InterruptActiveHigh;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Enable.PinNumber=1; CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  Enable.BankId=MG_PMIC_IRQ_BANK; Enable.PinNumber=MG_PMIC_IRQ_NUMBER;
+  CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+  /* Between stop and start, also on a line that is armed for wake. */
+  Device.AeiWakePins[0]=3;
+  CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && !(Registers[1][0x80/4]&3U));
+  Mask.FailedMask=~0ULL;
+  CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && !Mask.FailedMask && (Registers[1][0x80/4]&3U)==1U);
+  Mask.BankId=MG_PMIC_IRQ_BANK; Mask.PinMask=Pmic; Mask.FailedMask=~0ULL;
+  CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && !Mask.FailedMask);
+  Registers[1][0]=3; Registers[1][MG_PMIC_EINT_BANK]=MG_PMIC_EINT_BIT;
+  CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && (Registers[1][0x80/4]&3U)==1U);
+  CHECK(Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT);
+  Query.EnabledMask=3;
+  CHECK(MgActiveInterrupts(&Device,&Query)==STATUS_SUCCESS && Query.ActiveMask==2);
+  Query.BankId=MG_PMIC_IRQ_BANK; Query.EnabledMask=Pmic;
+  CHECK(MgActiveInterrupts(&Device,&Query)==STATUS_SUCCESS && !Query.ActiveMask);
+  CHECK(MgInterruptUnmask(&Device,&Enable)==STATUS_SUCCESS &&
+        MgActiveInterrupts(&Device,&Query)==STATUS_SUCCESS && Query.ActiveMask==Pmic);
+  /* After the final stop nothing is owned, and after the release nothing is mapped. */
+  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Mask.BankId=0; Mask.PinMask=3;
+  for (I=0;I<2;I++) {
+    Mask.FailedMask=~0ULL; Before=Operations;
+    CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && !Mask.FailedMask && Operations==Before);
+    if (!I) CHECK(ReleaseController()==STATUS_SUCCESS);
+  }
+  /* Released while suspended, and removed by surprise: the line is still
+   * owned and no register may be accessed. */
+  for (I=0;I<2;I++) {
+    Start(); Enable.BankId=Enable.PinNumber=0;
+    CHECK(MgInterruptEnable(&Device,&Enable)==STATUS_SUCCESS);
+    if (I) RemoveUnexpectedly();
+    else CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && ReleaseController()==STATUS_SUCCESS);
+    Mask.PinMask=1; Mask.FailedMask=~0ULL; Before=Operations;
+    CHECK(MgInterruptMask(&Device,&Mask)==STATUS_SUCCESS && !Mask.FailedMask && Operations==Before);
+    if (I) CHECK(ReleaseController()==STATUS_SUCCESS && Operations==Before);
+  }
+  /* A bank has 32 lines. */
+  Mask.PinMask=1ULL<<32;
+  CHECK(MgInterruptMask(&Device,&Mask)==STATUS_INVALID_PARAMETER && Mask.FailedMask==Mask.PinMask);
+}
 static void AeiWakeMachineCode(void) {
   /* GPO0._AEI resource bytes for GPIO0 (lid) and GPIO12 (charger power). */
   static const UCHAR Resources[]={
@@ -883,7 +963,6 @@ static void LnaInterfaceMachineCode(void) {
   Before=Operations; Calls=LockCalls;
   CHECK(LnaInterface.Set(C,A,(MTK_GPS_LNA_STATE)3)==STATUS_INVALID_PARAMETER && Operations==Before && LockCalls==Calls);
   CHECK(LnaInterface.Release(C,MAXULONGLONG)==STATUS_INVALID_PARAMETER && Operations==Before);
-  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_DEVICE_BUSY && !Device.PowerTransition && Operations==Before);
   Device.PowerTransition=1;
   CHECK(LnaInterface.Set(C,A,MtkGpsLnaOff)==STATUS_DEVICE_NOT_READY && Operations==Before);
   CHECK(LnaInterface.Release(C,A)==STATUS_DEVICE_NOT_READY && Operations==Before);
@@ -924,6 +1003,25 @@ static void LnaInterfaceMachineCode(void) {
   CHECK(StopAndReleaseController()==STATUS_SUCCESS);
   LnaInterface.Header.InterfaceDereference(C);
   CHECK(!FrameworkReferences && Stoppable && StopRemoveCalls==2);
+  /* A final stop ends the leases that were not released and puts the pins back
+   * as inherited: nothing serves them once the controller is off. */
+  {
+    ULONG Mode,Direction,Output;
+    Start(); C=LnaInterface.Header.Context; LnaInterface.Header.InterfaceReference(C);
+    Mode=Registers[0][0x300/4+3*4]; Direction=Registers[0][0]; Output=Registers[0][0x100/4];
+    CHECK(LnaInterface.Acquire(C,25,&A)==STATUS_SUCCESS && LnaInterface.Acquire(C,26,&B)==STATUS_SUCCESS);
+    CHECK(LnaInterface.Set(C,A,MtkGpsLnaDsp)==STATUS_SUCCESS && LnaInterface.Set(C,B,MtkGpsLnaOff)==STATUS_SUCCESS);
+    CHECK(Lna.References==3 && Registers[0][0x300/4+3*4]!=Mode && Registers[0][0x100/4]!=Output);
+    CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS && Lna.References==1 &&
+          FrameworkReferences==1 && !Device.LnaToken[0] && !Device.LnaToken[1]);
+    CHECK(Registers[0][0x300/4+3*4]==Mode && Registers[0][0]==Direction && Registers[0][0x100/4]==Output);
+    Before=Operations;
+    CHECK(LnaInterface.Set(C,A,MtkGpsLnaOn)==STATUS_DEVICE_NOT_READY && Operations==Before);
+    CHECK(LnaInterface.Release(C,B)==STATUS_DEVICE_NOT_READY && Operations==Before);
+    CHECK(StopAndReleaseController()==STATUS_SUCCESS);
+    LnaInterface.Header.InterfaceDereference(C);
+    CHECK(!FrameworkReferences && !Lna.References && Stoppable && StopRemoveCalls==2);
+  }
   /* A surprise-removal IRP drains calls, revokes both leases and is forwarded
    * exactly once. Stop/release must not touch powered-off or absent hardware. */
   for (I=0;I<3;I++) {
@@ -1018,6 +1116,9 @@ static void HeadsetMachineCode(void) {
   CHECK(P->End(Q,Token)==STATUS_SUCCESS && Registers[0][0x110/4]==Base);
   CHECK(P->Begin(Q,&Other)==STATUS_SUCCESS && Other!=Token);
   CHECK(P->End(Q,Token)==STATUS_INVALID_PARAMETER);
+  DropGpioWrite=1; /* a failed isolation fails the stop and the controller keeps running */
+  CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_IO_DEVICE_ERROR && !Device.PowerTransition &&
+        Device.Core.Active && P->Check(Q,Other)==STATUS_SUCCESS);
   CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && Registers[0][0x110/4]==Base);
   CHECK(MgControllerStart(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS);
   CHECK(P->Check(Q,Other)==STATUS_INVALID_PARAMETER);
@@ -1107,9 +1208,6 @@ static void ConnPinsMachineCode(void) {
         Device.ConnPinsToken==Token && Device.Core.Active && FrameworkReferences==2);
   CHECK(P->Write(Context,Token,MtkConnPinsGpio,0x470,1)==STATUS_SUCCESS);
   CHECK(P->Release(Context,Token)==STATUS_DEVICE_BUSY && Device.ConnPinsToken==Token);
-  Before=Operations;
-  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_DEVICE_BUSY &&
-        Operations==Before && !Device.PowerTransition);
   /* A saved context keeps the lease and its pins. */
   CHECK(MgControllerStop(&Device,TRUE,WdfPowerDeviceD3)==STATUS_SUCCESS && Device.ConnPinsToken==Token);
   CHECK(P->Read(Context,Token,MtkConnPinsGpio,0x470,&Value)==STATUS_DEVICE_NOT_READY);
@@ -1153,6 +1251,38 @@ static void ConnPinsMachineCode(void) {
         Operations==Before && Unmaps==MG_SPACES);
   CHECK(P->Write(Context,Token,MtkConnPinsGpio,0x470,0)==STATUS_DEVICE_NOT_READY &&
         Operations==Before);
+  P->Header.InterfaceDereference(Context);
+  CHECK(!FrameworkReferences && Stoppable && StopRemoveCalls==2);
+
+  /* A final stop ends a lease that was not released and writes its fields back
+   * as acquired. The token is void, also after the next start. */
+  Start();
+  Context=P->Header.Context;
+  P->Header.InterfaceReference(Context);
+  for (unsigned I=0;I<sizeof(Fields)/sizeof(Fields[0]);I++) {
+    Baseline[I]=Registers[Fields[I].Space][Fields[I].Offset/4];
+  }
+  CHECK(P->Acquire(Context,&Token)==STATUS_SUCCESS && FrameworkReferences==2);
+  for (unsigned I=0;I<sizeof(Fields)/sizeof(Fields[0]);I++) {
+    CHECK(P->Write(Context,Token,Fields[I].Space,Fields[I].Offset+(I>=6?4U:0U),Fields[I].Target)==STATUS_SUCCESS);
+  }
+  DropGpioWrite=1; /* a field that does not read back fails the stop and keeps the lease */
+  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_IO_DEVICE_ERROR &&
+        Device.ConnPinsToken==Token && FrameworkReferences==2);
+  CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS && !Device.ConnPinsToken &&
+        FrameworkReferences==1);
+  for (unsigned I=0;I<sizeof(Fields)/sizeof(Fields[0]);I++) {
+    CHECK(Registers[Fields[I].Space][Fields[I].Offset/4]==Baseline[I]);
+  }
+  Before=Operations;
+  CHECK(P->Write(Context,Token,MtkConnPinsGpio,0x470,0x11)==STATUS_DEVICE_NOT_READY && Operations==Before);
+  CHECK(ReleaseController()==STATUS_SUCCESS && FrameworkReferences==1 && Unmaps==MG_SPACES);
+  Maps=Unmaps=0; ResetRegisters(); Prepare();
+  CHECK(MgControllerStart(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+  Before=Operations;
+  CHECK(P->Write(Context,Token,MtkConnPinsGpio,0x470,0x11)==STATUS_INVALID_PARAMETER && Operations==Before);
+  CHECK(P->Release(Context,Token)==STATUS_INVALID_PARAMETER && Operations==Before);
+  CHECK(StopAndReleaseController()==STATUS_SUCCESS);
   P->Header.InterfaceDereference(Context);
   CHECK(!FrameworkReferences && Stoppable && StopRemoveCalls==2);
 }
@@ -1892,7 +2022,7 @@ int TestMain(void) {
     AcpiStatus=STATUS_SUCCESS;
     CHECK(Writes==Before && Device.Core.Suspended);
     Registers[1][0]|=1U;
-    Registers[1][MG_PMIC_EINT_BANK]|=MG_PMIC_EINT_BIT;
+    Asserted[MG_PMIC_EINT_BANK]=MG_PMIC_EINT_BIT; /* the PMIC holds its line */
     /* Registers that changed while suspended are written back, not refused. */
     Registers[1][0x400/4]^=1U; Registers[0][0]^=1U<<6;
     Registers[1][0x140/4+MG_PMIC_EINT_BANK]^=MG_PMIC_EINT_BIT;
@@ -1901,7 +2031,14 @@ int TestMain(void) {
           (Registers[1][0x80/4]&1U)==0 && (Registers[1][0x400/4]&1U) && !(Registers[0][0]&(1U<<6)) &&
           (Registers[1][0x140/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT) &&
           !(Registers[1][0x80/4+MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT));
-    CHECK((Registers[1][0]&1U) && (Registers[1][MG_PMIC_EINT_BANK]&MG_PMIC_EINT_BIT));
+    {
+      /* The restored trigger is ACKed; a level that is held shows again. */
+      GPIO_QUERY_ACTIVE_INTERRUPTS_PARAMETERS Query={0};
+      Query.BankId=MG_PMIC_IRQ_BANK; Query.EnabledMask=1U<<MG_PMIC_IRQ_NUMBER;
+      CHECK((Registers[1][0]&1U) && MgActiveInterrupts(&Device,&Query)==STATUS_SUCCESS &&
+            Query.ActiveMask==(1U<<MG_PMIC_IRQ_NUMBER));
+      Asserted[MG_PMIC_EINT_BANK]=0;
+    }
     CHECK(MgReadPins(&Device,&Read)==STATUS_SUCCESS);
     CHECK(MgControllerStop(&Device,FALSE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
     CHECK(StopAndReleaseController()==STATUS_SUCCESS && Unmaps==MG_SPACES && InterfaceMutexDepth==0);
@@ -1951,7 +2088,7 @@ int TestMain(void) {
   Connect.PinNumberTable=Pins; Connect.PinCount=1; Connect.ConnectMode=ConnectModeInput; Connect.PullConfiguration=4;
   Before=Writes; CHECK(MgConnectIo(&Device,&Connect)==STATUS_NOT_SUPPORTED && Writes==Before);
   CHECK(StopAndReleaseController()==STATUS_SUCCESS);
-  WakeMachineCode(); AeiWakeMachineCode(); VirtualPmicRouteMachineCode(); PmicGateMachineCode(); PmicGateDetachFence();
+  WakeMachineCode(); MaskAlwaysSucceeds(); AeiWakeMachineCode(); VirtualPmicRouteMachineCode(); PmicGateMachineCode(); PmicGateDetachFence();
   LnaMachineCode(); LnaInterfaceMachineCode();
   HeadsetMachineCode();
   ConnPinsMachineCode(); DiagTimerLifecycle(); CoverLine(); FunctionConfigMachineCode();

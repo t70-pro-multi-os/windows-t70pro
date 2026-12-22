@@ -35,7 +35,10 @@
  *   the last key event and the latest sample.
  * PMIC (0x0b0): first read after D0Entry, at the last key event, latest.
  * Counters (0x0e0..0x19f): interrupt, sampling, PMIC, per key and
- *   injection counters, modulo 2^32.
+ *   injection counters, modulo 2^32. The power-key path is the flag
+ *   KEY_INTERRUPT, an event PMIC_PATH at each change, the calls of the PMIC
+ *   wake driver (0x0f8) and the status of the last one (0x0fc); drivers before
+ *   0.1.5.17 wrote zero in both words and never set the flag.
  * State (0x1a0): volume physical/wanted/delivered and power level; ignored
  *   keys, queued writes, resynchronization pending; events logged.
  * Events (0x1b0): ring of the last 16 events, entry EventCount % 16 is next.
@@ -71,6 +74,7 @@ typedef enum {
 #define MTK_BUTTONS_DIAG_RESYNC_PENDING    0x0100U
 #define MTK_BUTTONS_DIAG_PMIC_FAILING      0x0200U /* last power-key read failed */
 #define MTK_BUTTONS_DIAG_KPD_INVALID       0x0400U /* last KPD sample was invalid */
+#define MTK_BUTTONS_DIAG_KEY_INTERRUPT     0x0800U /* power key from the PMIC interrupt, not polled */
 
 /* StageMask bits */
 typedef enum {
@@ -116,6 +120,7 @@ typedef enum {
 #define MTK_BUTTONS_PMIC_ACK         4U
 #define MTK_BUTTONS_PMIC_LEVEL       5U
 #define MTK_BUTTONS_PMIC_RELEASE     6U
+#define MTK_BUTTONS_PMIC_PATH        7U /* Status 1: PMIC interrupt, 0: polled */
 
 /* PMIC snapshot sources */
 #define MTK_BUTTONS_PMIC_SOURCE_NONE     0U
@@ -167,7 +172,9 @@ typedef struct {
   MTK_BUTTONS_DIAG_KPD KpdFound, KpdProgrammed, KpdLastEvent, KpdLatest;
   MTK_BUTTONS_DIAG_PMIC PmicFirst, PmicLastEvent, PmicLatest;
   uint32_t IsrCalls, DpcCalls, TimerTicks, WorkRuns;
-  uint32_t KpdSamples, KpdInvalid, Reserved1[2];
+  uint32_t KpdSamples, KpdInvalid;
+  uint32_t KeyDrains;       /* ButtonsDrainCapturedPowerKey calls that took the lock */
+  uint32_t KeyDrainStatus;  /* NTSTATUS of the last one */
   uint32_t PmicReads, PmicFailures, PmicLastFailure, PmicMode;
   uint32_t SnapshotAcks, SnapshotAckBusy, SnapshotAckFailures, LeaseAcquires;
   uint32_t LeaseReleaseResult, PowerTaps;
@@ -198,6 +205,7 @@ MTK_BUTTONS_DIAG_ASSERT(offsetof(MTK_BUTTONS_DIAG_RECORD, PmicFirst) == 0x0b0, "
 MTK_BUTTONS_DIAG_ASSERT(offsetof(MTK_BUTTONS_DIAG_RECORD, PmicLatest) == 0x0d0, "pmic latest");
 MTK_BUTTONS_DIAG_ASSERT(offsetof(MTK_BUTTONS_DIAG_RECORD, IsrCalls) == 0x0e0, "counters");
 MTK_BUTTONS_DIAG_ASSERT(offsetof(MTK_BUTTONS_DIAG_RECORD, KpdSamples) == 0x0f0, "kpd counters");
+MTK_BUTTONS_DIAG_ASSERT(offsetof(MTK_BUTTONS_DIAG_RECORD, KeyDrains) == 0x0f8, "key drains");
 MTK_BUTTONS_DIAG_ASSERT(offsetof(MTK_BUTTONS_DIAG_RECORD, PmicReads) == 0x100, "pmic counters");
 MTK_BUTTONS_DIAG_ASSERT(offsetof(MTK_BUTTONS_DIAG_RECORD, SnapshotAcks) == 0x110, "ack counters");
 MTK_BUTTONS_DIAG_ASSERT(offsetof(MTK_BUTTONS_DIAG_RECORD, LeaseReleaseResult) == 0x120, "lease");
