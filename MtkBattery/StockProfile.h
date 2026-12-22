@@ -9,6 +9,10 @@
 #define MTK_BATTERY_PROFILE_Q_MAH_TENTH 103530
 #define MTK_BATTERY_PROFILE_CUTOFF_TENTH_MV 34964
 #define MTK_BATTERY_PROFILE_NOMINAL_MV 3912
+/* The part of that depth, in %, that stock shows as 100 % (g-fg-pseudo100). */
+#define MTK_BATTERY_PROFILE_PSEUDO100 80
+/* A battery that a load pulls below this is empty for stock (g-qmax-sys-vol). */
+#define MTK_BATTERY_PROFILE_SYSTEM_TENTH_MV 35300
 static const int32_t MtkBatteryProfileTemperatureC[6] = {
   50, 25, 10, 0, -7, -10
 };

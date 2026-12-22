@@ -28,9 +28,10 @@ usb0 = device('USB0')
 resources = re.search(r'Name\s*\(_CRS,\s*ResourceTemplate\s*\(\)\s*\{(.*?)\}\)', bat0, re.S)
 charger_owner = resources is not None
 checks = {
-    # The stock device tree binds no thermal zone to /charger-cooler.
-    'no_thermal_zone_on_charger': re.search(r'Name\s*\(_TZD,\s*Package\s*\(\)\s*\{[^}]*BAT0', asl) is None and
-        'GUID_THERMAL_COOLING_INTERFACE' not in charger,
+    # The stock charger-cooler works by fixed steps of the board thermistor:
+    # the charger reads it, no thermal zone scales the charge.
+    'board_thermistor': re.search(r'Name\s*\(_TZD,\s*Package\s*\(\)\s*\{[^}]*BAT0', asl) is None and
+        'GUID_THERMAL_COOLING_INTERFACE' not in charger and 'GUID_DEVINTERFACE_MTK_NTC' in driver,
     'exclusive_charger_owner': charger_owner and 'HANA679B' not in inf.upper() and '_CID' not in bat0,
     'battery_setup_class': 'Class=Battery' in inf and
         'ClassGuid={72631E54-78A4-11D0-BCF7-00AA00B7B32A}' in inf,
@@ -42,10 +43,11 @@ checks = {
     'battery_class_lifecycle': all(name in driver for name in (
         'BatteryClassInitializeDevice', 'BatteryClassUnload',
         'BatteryClassIoctl', 'BatteryClassSystemControl')) and
-        re.search(r'Info\.CycleCount\s*=.*State\.CycleCount', driver) is not None,
+        'Info.CycleCount = State->CycleCount;' in driver,
     'wdm_preprocess_paths': all(name in driver for name in (
         'BatteryPreprocessDeviceControl', 'BatteryPreprocessSystemControl')),
-    'diag_record': 'MtkBatteryDiag' in driver and 'MtkBatteryDischarged' in driver,
+    'registry_values': all(name in driver for name in (
+        'MtkBatteryDiag', 'MtkBatteryDischarged', 'MtkBatteryCharge')),
     'charger_interface': 'GUID_MTK_CHARGER_INTERFACE' in charger and
         'GUID_DEVINTERFACE_MTK_CHARGER' in charger and 'WdfDeviceAddQueryInterface' in charger,
 }

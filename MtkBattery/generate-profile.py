@@ -118,6 +118,15 @@ def main():
     if warm_battery0(gauge, 'g-pon-sys-iboot') != iboot_ma * 10:
         raise SystemExit('inconsistent battery-0 T0 power-on current')
     min_tenth_mv = warm_battery0(gauge, 'g-pmic-min-vol')
+    # One value for every battery, temperature and charging power.
+    pseudo100 = set(cells(gauge['g-fg-pseudo100']) + cells(gauge['g-fg-charge-pseudo100']))
+    if len(pseudo100) != 1:
+        raise SystemExit(f'pseudo100 differs between the tables: {sorted(pseudo100)}')
+    # Battery 0 has one value for every temperature.
+    warm_battery0(gauge, 'g-qmax-sys-vol')
+    empty = set(cells(gauge['g-qmax-sys-vol'])[::BATTERY_VARIANTS])
+    if len(empty) != 1 or cells(gauge['multi-temp-gauge0'])[0] != 1:
+        raise SystemExit(f'system voltage differs between the temperatures: {sorted(empty)}')
     warm = tables[0]
     # V = OCV - I*R: the OCV at which the battery under iboot sits at the minimum.
     q_mah_tenth = round(depth_at(warm, lambda ocv, res:
@@ -140,6 +149,10 @@ def main():
         f'#define MTK_BATTERY_PROFILE_Q_MAH_TENTH {q_mah_tenth}',
         f'#define MTK_BATTERY_PROFILE_CUTOFF_TENTH_MV {cutoff_tenth_mv}',
         f'#define MTK_BATTERY_PROFILE_NOMINAL_MV {nominal_mv}',
+        '/* The part of that depth, in %, that stock shows as 100 % (g-fg-pseudo100). */',
+        f'#define MTK_BATTERY_PROFILE_PSEUDO100 {pseudo100.pop()}',
+        '/* A battery that a load pulls below this is empty for stock (g-qmax-sys-vol). */',
+        f'#define MTK_BATTERY_PROFILE_SYSTEM_TENTH_MV {empty.pop()}',
         f'static const int32_t MtkBatteryProfileTemperatureC[{TABLE_COUNT}] = {{',
         '  ' + ', '.join(map(str, temperatures)),
         '};',

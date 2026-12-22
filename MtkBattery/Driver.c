@@ -13,19 +13,19 @@
 #include "PmicTripInterface.h"
 #include "../MtkSpm/PmicPrm.h"
 #include "../MtkSpm/RtcEventsPrm.h"
+#include <initguid.h>
+#include "../MtkThermal/ThermalIo.h"
 
 #define MTK_BATTERY_TAG 1U
-#define MTK_BATTERY_POLL_TICKS_NORMAL 5L
-#define MTK_BATTERY_POLL_TICKS_FAULT 15L
-#define MTK_BATTERY_FAILURE_LIMIT 3U
+#define MTK_BATTERY_POLL_TICKS 5L
 #define MTK_BATTERY_CACHE_MAX_AGE_100NS UINT64_C(100000000)
-#define MTK_BATTERY_STALE_FALLBACK_100NS UINT64_C(600000000)
-/* Staged PRM probe after a failed snapshot: at most once a minute. */
+#define MTK_BATTERY_TEMPERATURE_MAX_AGE_100NS UINT64_C(600000000)
 /* Registry record: at most every 10 s, and every 10 minutes regardless. */
 #define MTK_BATTERY_DIAG_INTERVAL_100NS UINT64_C(100000000)
 #define MTK_BATTERY_DIAG_HEARTBEAT_100NS UINT64_C(6000000000)
-/* Lifetime discharge is saved every 100 mAh. */
-#define MTK_BATTERY_DISCHARGE_SAVE_STEP 1000U
+/* Lifetime discharge and charge are saved every 100 mAh, the charge also
+ * with each step of the shown percentage. */
+#define MTK_BATTERY_SAVE_STEP 1000
 
 EVT_WDF_DRIVER_DEVICE_ADD BatteryDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE BatteryPrepareHardware;
@@ -54,30 +54,33 @@ typedef struct {
   WDFWAITLOCK ClassLock;
   WDFWORKITEM SampleWorkItem;
   WDFTIMER PollTimer;
+  WDFIOTARGET Board;             /* MtkThermal's NTC0; work item only */
   PVOID ClassHandle;
   WMILIB_CONTEXT Wmi;
   MTK_BATTERY_CORE Core;
   MTK_BATTERY_STATE State;
   uint64_t CacheTime100ns;
+  uint64_t TemperatureTime100ns; /* when TemperatureDeciC was measured, 0 none */
+  LONG TemperatureDeciC;
   ULONG BatteryTag;
   ULONG NextTag;
-  ULONG ConsecutiveFailures;
   volatile LONG Active;
   volatile LONG WorkQueued;
   volatile LONG BatteryDue;
   volatile LONG ChargerDue;
-  volatile LONG StateValidFlag;
-  volatile LONG FaultBackoffFlag;
+  volatile LONG SampleGood;      /* the last sample was committed */
   volatile LONG PollTicks;
   volatile LONG TripReady;
+  EX_RUNDOWN_REF TripRundown;    /* open from prepare to release hardware */
   BOOLEAN StateValid;
   BOOLEAN WmiRegistered;
   BOOLEAN NotifyArmed;
-  BOOLEAN NotifyNeedsInitialCheck;
   BATTERY_NOTIFY Notify;
   /* SampleLock */
+  ULONG ConsecutiveFailures;
   uint32_t TripToken;
   BOOLEAN TripMayExist;
+  BOOLEAN StoredSocDue;          /* read the gauge SOC register once per D0 entry */
   MTK_BATTERY_CHARGER_STATE ChargerState;
   USHORT SystemMv;
   uint64_t ChargerTime100ns;
@@ -89,6 +92,7 @@ typedef struct {
   ULONG LastFailureStatus;
   ULONG LastFailureMs;
   ULONG TripReleaseResult;
+  ULONG TripProgramResult;
   NTSTATUS ChargerStopStatus;
   ULONG TraceFlags;
   ULONG FallbackVoltageResult;
@@ -99,6 +103,7 @@ typedef struct {
   ULONG DiagPending;
   uint64_t DiagTime100ns;
   uint64_t SavedDischarged;
+  MTK_BATTERY_SAVED Saved;
   MTK_BATTERY_DIAG Diag;
   MTK_BATTERY_CHARGER Charger;
 } MTK_BATTERY_DEVICE;
@@ -158,8 +163,7 @@ BatteryRefreshTripLocked (MTK_BATTERY_DEVICE *Device, uint64_t Now)
   if (!InterlockedCompareExchange(&Device->TripReady, 0, 0)) return;
   WdfWaitLockAcquire(Device->StateLock, NULL);
   Fresh = (BOOLEAN)(Device->StateValid && !Device->ConsecutiveFailures &&
-      !Device->Core.ReanchorOnNextSample && Device->CacheTime100ns &&
-      Now >= Device->CacheTime100ns &&
+      Device->CacheTime100ns && Now >= Device->CacheTime100ns &&
       Now - Device->CacheTime100ns <= MTK_BATTERY_CACHE_MAX_AGE_100NS);
   State = Device->State;
   Low = Device->NotifyArmed ? Device->Notify.LowCapacity : 0;
@@ -168,55 +172,70 @@ BatteryRefreshTripLocked (MTK_BATTERY_DEVICE *Device, uint64_t Now)
 
   if (!Fresh) return;
   MtkBatteryCoreTripDistances(&State, Low, High, &LowDelta, &HighDelta);
+  if (LowDelta > MTK_BATTERY_TRIP_MAX_MAH_TENTH) {
+    LowDelta = MTK_BATTERY_TRIP_MAX_MAH_TENTH; /* the next sample programs the rest */
+  }
   if (LowDelta || HighDelta) {
     /* A lost PRM reply may leave the comparator programmed. Read its
      * token before replacing the earlier arm or accepting new limits. */
     if (!Device->TripToken && Device->TripMayExist) {
       MTK_PMIC_BATTERY_TRIP Trip;
-      if (MtkSpmBatteryTripRead(&Trip) != MaliOk) return;
+      Device->TripProgramResult = (ULONG)MtkSpmBatteryTripRead(&Trip);
+      if (Device->TripProgramResult != MaliOk) return;
       Device->TripToken = Trip.Event.Token;
     }
     Device->TripMayExist = TRUE;
-    (void)MtkSpmBatteryTripProgram(&Device->TripToken, LowDelta, HighDelta);
+    Device->TripProgramResult =
+      (ULONG)MtkSpmBatteryTripProgram(&Device->TripToken, LowDelta, HighDelta);
   } else {
     (void)BatteryReleaseTripLocked(Device, FALSE);
   }
 }
 
-static NTSTATUS NTAPI
-BatterySetTripReady (PVOID Context, BOOLEAN Ready)
+static NTSTATUS
+BatteryTripReady (MTK_BATTERY_DEVICE *Device, BOOLEAN Ready)
 {
-  MTK_BATTERY_DEVICE *Device = Context;
   MALI_RESULT Status = MaliOk;
-  if (!Device) return STATUS_INVALID_PARAMETER;
 
   WdfWaitLockAcquire(Device->SampleLock, NULL);
   InterlockedExchange(&Device->TripReady, Ready != FALSE);
-  if (!Ready) {
-    for (ULONG Attempt = 0; Attempt < 4; ++Attempt) {
-      Status = BatteryReleaseTripLocked(Device, TRUE);
-      if ((Status != MaliBusy && Status != MaliTimeout) || Attempt == 3) break;
-      LARGE_INTEGER Delay;
-      Delay.QuadPart = WDF_REL_TIMEOUT_IN_MS(5);
-      (void)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
-    }
-  }
+  if (!Ready) Status = BatteryReleaseTripLocked(Device, TRUE);
   WdfWaitLockRelease(Device->SampleLock);
   if (Ready) BatteryQueueSample(Device);
   if (Status == MaliOk || Status == MaliUnsupported) return STATUS_SUCCESS;
   return Status == MaliBusy ? STATUS_DEVICE_BUSY : STATUS_IO_DEVICE_ERROR;
 }
 
+/* An interface reference keeps the device context, not the locks and the
+ * work item. Once BAT0 has released its hardware nothing is left to do. */
+static NTSTATUS NTAPI
+BatterySetTripReady (PVOID Context, BOOLEAN Ready)
+{
+  MTK_BATTERY_DEVICE *Device = Context;
+  NTSTATUS Status;
+  if (!Device) return STATUS_INVALID_PARAMETER;
+  if (!ExAcquireRundownProtection(&Device->TripRundown))
+    return Ready ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+  Status = BatteryTripReady(Device, Ready);
+  ExReleaseRundownProtection(&Device->TripRundown);
+  return Status;
+}
+
 static NTSTATUS NTAPI
 BatteryTripNotify (PVOID Context, ULONG Causes)
 {
   MTK_BATTERY_DEVICE *Device = Context;
+  NTSTATUS Status = STATUS_DEVICE_NOT_READY;
   if (!Device || !Causes || (Causes & ~(MTK_BATTERY_TRIP_LOW | MTK_BATTERY_TRIP_HIGH)))
     return STATUS_INVALID_PARAMETER;
-  if (!InterlockedCompareExchange(&Device->TripReady, 0, 0)) return STATUS_DEVICE_NOT_READY;
-  /* D0 entry always queues a fresh reading if the device is still resuming. */
-  BatteryQueueSample(Device);
-  return STATUS_SUCCESS;
+  if (!ExAcquireRundownProtection(&Device->TripRundown)) return Status;
+  if (InterlockedCompareExchange(&Device->TripReady, 0, 0)) {
+    /* D0 entry always queues a fresh reading if the device is still resuming. */
+    BatteryQueueSample(Device);
+    Status = STATUS_SUCCESS;
+  }
+  ExReleaseRundownProtection(&Device->TripRundown);
+  return Status;
 }
 
 static VOID
@@ -261,15 +280,25 @@ BatteryNotifySatisfied (
     State, Notify->PowerState, Notify->LowCapacity, Notify->HighCapacity);
 }
 
+/* What the class driver may ask about: the committed state of the battery
+ * that has this tag. */
 static BOOLEAN
-BatteryTagValidLocked (
-  const MTK_BATTERY_DEVICE *Device,
-  ULONG BatteryTag
+BatteryCommitted (
+  MTK_BATTERY_DEVICE *Device,
+  ULONG BatteryTag,
+  MTK_BATTERY_STATE *State
   )
 {
-  return Device != NULL && Device->StateValid &&
-    Device->BatteryTag != BATTERY_TAG_INVALID &&
-    BatteryTag == Device->BatteryTag;
+  BOOLEAN Valid;
+
+  if (Device == NULL) {
+    return FALSE;
+  }
+  WdfWaitLockAcquire(Device->StateLock, NULL);
+  Valid = (BOOLEAN)(Device->StateValid && BatteryTag == Device->BatteryTag);
+  *State = Device->State;
+  WdfWaitLockRelease(Device->StateLock);
+  return Valid;
 }
 
 static VOID
@@ -322,8 +351,62 @@ BatteryReadAcState (WDFDEVICE Device)
   return MtkBatteryAcUnknown;
 }
 
-/* Device Parameters values. The record survives a crash: decode it from the
- * SYSTEM hive with Platforms/Teclast/t70proPkg/Tools/decode-battery-diag.py. */
+/* The framework closes the target when NTC0 is removed. A target reports
+ * WdfIoTargetStarted from its creation on, so there is one only once opened. */
+static BOOLEAN
+BatteryOpenBoard (MTK_BATTERY_DEVICE *Device)
+{
+  WDF_IO_TARGET_OPEN_PARAMS Params;
+  UNICODE_STRING Name;
+  PZZWSTR Paths = NULL;
+
+  if (Device->Board != NULL) {
+    WDF_IO_TARGET_STATE State = WdfIoTargetGetState(Device->Board);
+    if (State != WdfIoTargetClosed) return (BOOLEAN)(State == WdfIoTargetStarted);
+    WdfObjectDelete(Device->Board);
+    Device->Board = NULL;
+  }
+  if (!NT_SUCCESS(IoGetDeviceInterfaces(&GUID_DEVINTERFACE_MTK_NTC, NULL, 0, &Paths))) return FALSE;
+  RtlInitUnicodeString(&Name, Paths);
+  if (Name.Length != 0 &&
+      NT_SUCCESS(WdfIoTargetCreate(Device->Device, WDF_NO_OBJECT_ATTRIBUTES, &Device->Board))) {
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&Params, &Name, FILE_READ_DATA);
+    Params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    if (!NT_SUCCESS(WdfIoTargetOpen(Device->Board, &Params))) {
+      WdfObjectDelete(Device->Board);
+      Device->Board = NULL;
+    }
+  }
+  ExFreePool(Paths);
+  return (BOOLEAN)(Device->Board != NULL);
+}
+
+/* The board thermistor (stock ap_ntc) for the charging policy. */
+static BOOLEAN
+BatteryReadBoard (MTK_BATTERY_DEVICE *Device, LONG *MilliCelsius)
+{
+  ULONG Channel = 0;
+  MTK_NTC_READING Reading = {0};
+  WDF_MEMORY_DESCRIPTOR Input, Output;
+  WDF_REQUEST_SEND_OPTIONS Options;
+  ULONG_PTR Returned = 0;
+
+  if (!BatteryOpenBoard(Device)) return FALSE;
+  WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input, &Channel, sizeof(Channel));
+  WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Output, &Reading, sizeof(Reading));
+  WDF_REQUEST_SEND_OPTIONS_INIT(&Options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+  WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options, WDF_REL_TIMEOUT_IN_SEC(1));
+  if (WdfIoTargetSendIoctlSynchronously(Device->Board, NULL, IOCTL_MTK_READ_NTC,
+        &Input, &Output, &Options, &Returned) != STATUS_SUCCESS || Returned != sizeof(Reading)) {
+    return FALSE;
+  }
+  *MilliCelsius = Reading.MilliCelsius;
+  return TRUE;
+}
+
+/* Device Parameters values, for the next start and to read after a failure:
+ * Platforms/Teclast/t70proPkg/Tools/decode-battery-diag.py decodes the SYSTEM
+ * hive. The system writes key changes out every few seconds (ZwFlushKey). */
 #define MTK_BATTERY_VALUE_NAME(Text) { sizeof(Text) - sizeof(WCHAR), sizeof(Text), (PWCH)(Text) }
 static UNICODE_STRING mDiagValueName = MTK_BATTERY_VALUE_NAME(L"MtkBatteryDiag");
 static UNICODE_STRING mTraceNames[] = {
@@ -340,7 +423,8 @@ static UNICODE_STRING mTraceNames[] = {
   MTK_BATTERY_VALUE_NAME(L"MtkBatteryFallbackTemperatureResult"),
   MTK_BATTERY_VALUE_NAME(L"MtkBatteryFallbackCurrentResult"),
   MTK_BATTERY_VALUE_NAME(L"MtkBatteryD0EntryPreviousState"),
-  MTK_BATTERY_VALUE_NAME(L"MtkBatteryD0ExitTargetState")
+  MTK_BATTERY_VALUE_NAME(L"MtkBatteryD0ExitTargetState"),
+  MTK_BATTERY_VALUE_NAME(L"MtkBatteryTripProgramResult")
 };
 enum {
   BatteryFailureSnapshot = 1,   /* public PRM MALI_RESULT, backend owner unknown */
@@ -348,6 +432,7 @@ enum {
 };
 
 static UNICODE_STRING mDischargedValueName = MTK_BATTERY_VALUE_NAME(L"MtkBatteryDischarged");
+static UNICODE_STRING mChargeValueName = MTK_BATTERY_VALUE_NAME(L"MtkBatteryCharge");
 static UNICODE_STRING mBusyValueName = MTK_BATTERY_VALUE_NAME(L"MtkBatteryPmicBusy");
 
 /* MtkBatteryPmicBusy: the PMIC busy trace of this driver image and when it
@@ -384,25 +469,19 @@ BatteryRegistryWrite (
   Status = IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key);
   if (NT_SUCCESS(Status)) {
     Status = ZwSetValueKey(Key, Name, 0, Type, Data, Size);
-    if (NT_SUCCESS(Status)) {
-      NTSTATUS TraceStatus = STATUS_SUCCESS;
-      if (Name == &mDiagValueName) {
-        ULONG Values[] = {Device->FirstFailureStage, Device->FirstFailureStatus, Device->FirstFailureMs,
-                          Device->LastFailureStage, Device->LastFailureStatus, Device->LastFailureMs,
-                          Device->TripReleaseResult, (ULONG)Device->ChargerStopStatus,
-                          Device->TraceFlags, Device->FallbackVoltageResult,
-                          Device->FallbackTemperatureResult, Device->FallbackCurrentResult,
-                          Device->D0EntryPreviousState, Device->D0ExitTargetState};
-        _Static_assert(RTL_NUMBER_OF(mTraceNames) == RTL_NUMBER_OF(Values), "battery trace schema");
-        for (ULONG Index = 0; Index < RTL_NUMBER_OF(Values); ++Index) {
-          NTSTATUS Write = ZwSetValueKey(Key, &mTraceNames[Index], 0, REG_DWORD,
-                                         &Values[Index], sizeof(Values[Index]));
-          if (!NT_SUCCESS(Write) && NT_SUCCESS(TraceStatus)) TraceStatus = Write;
-        }
-      }
-      NTSTATUS Flush = ZwFlushKey(Key);
-      if (Name == &mDiagValueName) {
-        Status = NT_SUCCESS(TraceStatus) ? Flush : TraceStatus;
+    if (NT_SUCCESS(Status) && Name == &mDiagValueName) {
+      ULONG Values[] = {Device->FirstFailureStage, Device->FirstFailureStatus, Device->FirstFailureMs,
+                        Device->LastFailureStage, Device->LastFailureStatus, Device->LastFailureMs,
+                        Device->TripReleaseResult, (ULONG)Device->ChargerStopStatus,
+                        Device->TraceFlags, Device->FallbackVoltageResult,
+                        Device->FallbackTemperatureResult, Device->FallbackCurrentResult,
+                        Device->D0EntryPreviousState, Device->D0ExitTargetState,
+                        Device->TripProgramResult};
+      _Static_assert(RTL_NUMBER_OF(mTraceNames) == RTL_NUMBER_OF(Values), "battery trace schema");
+      for (ULONG Index = 0; Index < RTL_NUMBER_OF(Values); ++Index) {
+        NTSTATUS Write = ZwSetValueKey(Key, &mTraceNames[Index], 0, REG_DWORD,
+                                       &Values[Index], sizeof(Values[Index]));
+        if (!NT_SUCCESS(Write) && NT_SUCCESS(Status)) Status = Write;
       }
     }
     ZwClose(Key);
@@ -411,14 +490,18 @@ BatteryRegistryWrite (
 }
 
 static NTSTATUS
-BatteryRegistryReadQword (
+BatteryRegistryRead (
   MTK_BATTERY_DEVICE *Device,
   PUNICODE_STRING Name,
-  ULONGLONG *Value
+  ULONG Type,
+  PVOID Data,
+  ULONG Size
   )
 {
-  UCHAR Buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONGLONG)];
-  PKEY_VALUE_PARTIAL_INFORMATION Info = (PKEY_VALUE_PARTIAL_INFORMATION)Buffer;
+  union {
+    KEY_VALUE_PARTIAL_INFORMATION Info;
+    UCHAR Bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(MTK_BATTERY_SAVED)];
+  } Value;
   HANDLE Key;
   ULONG Length = 0;
   NTSTATUS Status;
@@ -431,15 +514,15 @@ BatteryRegistryReadQword (
   if (!NT_SUCCESS(Status)) {
     return Status;
   }
-  Status = ZwQueryValueKey(Key, Name, KeyValuePartialInformation, Info, sizeof(Buffer), &Length);
+  Status = ZwQueryValueKey(Key, Name, KeyValuePartialInformation, &Value, sizeof(Value), &Length);
   ZwClose(Key);
   if (!NT_SUCCESS(Status)) {
     return Status;
   }
-  if (Info->Type != REG_QWORD || Info->DataLength != sizeof(ULONGLONG)) {
+  if (Value.Info.Type != Type || Value.Info.DataLength != Size) {
     return STATUS_OBJECT_TYPE_MISMATCH;
   }
-  RtlCopyMemory(Value, Info->Data, sizeof(ULONGLONG));
+  RtlCopyMemory(Data, Value.Info.Data, Size);
   return STATUS_SUCCESS;
 }
 
@@ -555,9 +638,20 @@ BatteryDiagCommit (
   Device->DiagPending = NT_SUCCESS(Status) ? 0 : Reason;
 }
 
-/* Caller holds SampleLock, but not StateLock. */
+/* Caller holds SampleLock. */
 static VOID
-BatteryTraceSampleFailure(MTK_BATTERY_DEVICE *Device, ULONG Stage, ULONG Status, ULONGLONG Now)
+BatteryDiagPeriodic (MTK_BATTERY_DEVICE *Device, ULONGLONG Now)
+{
+  if (Device->DiagPending != 0) {
+    BatteryDiagCommit(Device, Device->DiagPending, FALSE);
+  } else if (Now - Device->DiagTime100ns >= MTK_BATTERY_DIAG_HEARTBEAT_100NS) {
+    BatteryDiagCommit(Device, MtkBatteryDiagHeartbeat, FALSE);
+  }
+}
+
+/* Caller holds SampleLock. Records the failure and changes nothing else. */
+static VOID
+BatterySampleFailed (MTK_BATTERY_DEVICE *Device, ULONG Stage, ULONG Status, ULONGLONG Now)
 {
   ULONG Ms = (ULONG)(Now / 10000U);
   if (Device->FirstFailureStage == 0) {
@@ -568,24 +662,64 @@ BatteryTraceSampleFailure(MTK_BATTERY_DEVICE *Device, ULONG Stage, ULONG Status,
   Device->LastFailureStage = Stage;
   Device->LastFailureStatus = Status;
   Device->LastFailureMs = Ms;
+  Device->Diag.SamplesFailed++;
+  InterlockedExchange(&Device->SampleGood, 0);
+  if (Device->ConsecutiveFailures++ == 0) {
+    BatteryDiagCommit(Device, MtkBatteryDiagFirstFailure, FALSE);
+  } else {
+    BatteryDiagPeriodic(Device, Now);
+  }
 }
 
+/* The counters of the last start. */
 static VOID
-BatterySaveDischarged (
+BatteryLoadGauge (MTK_BATTERY_DEVICE *Device)
+{
+  WdfWaitLockAcquire(Device->SampleLock, NULL);
+  if (NT_SUCCESS(BatteryRegistryRead(Device, &mDischargedValueName, REG_QWORD,
+                                     &Device->SavedDischarged, sizeof(Device->SavedDischarged)))) {
+    MtkBatteryCoreSetDischarged(&Device->Core, Device->SavedDischarged);
+  }
+  if (NT_SUCCESS(BatteryRegistryRead(Device, &mChargeValueName, REG_BINARY,
+                                     &Device->Saved, sizeof(Device->Saved)))) {
+    MtkBatteryCoreRestore(&Device->Core, &Device->Saved);
+  }
+  WdfWaitLockRelease(Device->SampleLock);
+}
+
+/* Caller holds SampleLock. */
+static VOID
+BatterySaveGauge (
   MTK_BATTERY_DEVICE *Device,
   BOOLEAN Force
   )
 {
   ULONGLONG Discharged;
+  MTK_BATTERY_SAVED Saved, Last = Device->Saved;
+  LONG Moved;
+  int Valid;
 
   WdfWaitLockAcquire(Device->StateLock, NULL);
   Discharged = Device->Core.DischargedMahTenth;
+  Valid = MtkBatteryCoreSave(&Device->Core, &Saved);
   WdfWaitLockRelease(Device->StateLock);
   if (Discharged > Device->SavedDischarged &&
-      (Force || Discharged - Device->SavedDischarged >= MTK_BATTERY_DISCHARGE_SAVE_STEP) &&
+      (Force || Discharged - Device->SavedDischarged >= MTK_BATTERY_SAVE_STEP) &&
       NT_SUCCESS(BatteryRegistryWrite(Device, &mDischargedValueName, REG_QWORD,
                                       &Discharged, sizeof(Discharged)))) {
     Device->SavedDischarged = Discharged;
+  }
+  if (!Valid) {
+    return;
+  }
+  Moved = Saved.RemainingMahTenth - Last.RemainingMahTenth;
+  if (!Force && Moved > -MTK_BATTERY_SAVE_STEP && Moved < MTK_BATTERY_SAVE_STEP) {
+    Last.RemainingMahTenth = Saved.RemainingMahTenth;
+  }
+  if (!RtlEqualMemory(&Saved, &Last, sizeof(Saved)) &&
+      NT_SUCCESS(BatteryRegistryWrite(Device, &mChargeValueName, REG_BINARY,
+                                      &Saved, sizeof(Saved)))) {
+    Device->Saved = Saved;
   }
 }
 
@@ -597,46 +731,41 @@ static MALI_RESULT
 BatterySample (
   MTK_BATTERY_DEVICE *Device,
   ULONGLONG Now,
-  BOOLEAN Diagnose,
   MTK_BATTERY_SAMPLE *Sample
   )
 {
   MTK_PMIC_BATTERY_SNAPSHOT Pmic;
-  MALI_RESULT Snapshot;
+  MALI_RESULT Snapshot, Fallback;
   uint8_t TemperatureInvalid = 0, VoltageOnly = 0;
+  uint8_t StoredSoc = UINT8_MAX;
   uint16_t VoltageMv = 0;
   int32_t Value = 0;
-  uint8_t SocPercent = UINT8_MAX;
-  BOOLEAN ColdAnchor;
 
   RtlZeroMemory(Sample, sizeof(*Sample));
   Sample->Time100ns = Now;
   RtlZeroMemory(&Pmic, sizeof(Pmic));
-  WdfWaitLockAcquire(Device->StateLock, NULL);
-  ColdAnchor = !Device->Core.Initialized;
-  WdfWaitLockRelease(Device->StateLock);
-  Snapshot = MtkSpmPmicPrmReadBatterySnapshotSeed(
-    &Pmic, &TemperatureInvalid, &VoltageOnly, ColdAnchor ? &SocPercent : NULL);
+  Snapshot = MtkSpmPmicPrmReadBatterySnapshotSeed(&Pmic, &TemperatureInvalid, &VoltageOnly,
+                                                  Device->StoredSocDue ? &StoredSoc : NULL);
   BatteryBusyTraceCommit(Device, Now);
-  if (Diagnose) {
-    Device->Diag.SnapshotResult = Snapshot;
-    Device->TraceFlags |= MTK_BATTERY_TRACE_SNAPSHOT;
-    Device->FallbackVoltageResult = MTK_BATTERY_RESULT_NOT_RUN;
-    Device->FallbackTemperatureResult = MTK_BATTERY_RESULT_NOT_RUN;
-    Device->FallbackCurrentResult = MTK_BATTERY_RESULT_NOT_RUN;
-  }
+  Device->Diag.SnapshotResult = Snapshot;
+  Device->TraceFlags |= MTK_BATTERY_TRACE_SNAPSHOT;
+  Device->FallbackVoltageResult = MTK_BATTERY_RESULT_NOT_RUN;
+  Device->FallbackTemperatureResult = MTK_BATTERY_RESULT_NOT_RUN;
+  Device->FallbackCurrentResult = MTK_BATTERY_RESULT_NOT_RUN;
   if (Snapshot == MaliOk) {
     Sample->VoltageMv = Pmic.BatteryVoltageMv;
     if (VoltageOnly) {
-      if (Diagnose) Device->Diag.DegradedSamples++;
+      Device->Diag.DegradedSamples++;
       return MaliOk;
     }
     Sample->CurrentStockUnits = Pmic.BatteryCurrentStockUnits;
     Sample->TemperatureDeciC = Pmic.BatteryTemperatureDeciC;
     Sample->Flags = MTK_BATTERY_SAMPLE_CURRENT_VALID | MTK_BATTERY_SAMPLE_TEMPERATURE_VALID;
-    if (SocPercent != UINT8_MAX) {
-      Sample->SocPercent = SocPercent;
-      Sample->Flags |= MTK_BATTERY_SAMPLE_SOC_VALID;
+    if (Device->StoredSocDue) {
+      /* Unreadable is none: the next start must not take an old value for a
+       * new one. */
+      Sample->StoredSocPercent = StoredSoc <= 100U ? StoredSoc : 0;
+      Sample->Flags |= MTK_BATTERY_SAMPLE_STORED_SOC;
     }
     return MaliOk;
   }
@@ -646,53 +775,35 @@ BatterySample (
   }
   /* Report the failed measurement. Diagnostic recording does not start
    * additional AUXADC conversions or take another gauge lease. */
-  if (Diagnose && !TemperatureInvalid && !Device->FailureSeen) {
+  if (!TemperatureInvalid && !Device->FailureSeen) {
     Device->FailureSeen = TRUE;
     Device->Diag.FirstFailureMs = (uint32_t)(Now / 10000U);
     Device->Diag.FirstFailureResult = Snapshot;
     BatteryDiagCommit(Device, MtkBatteryDiagFirstFailure, TRUE);
   }
-  MALI_RESULT Fallback = MtkSpmPmicPrmReadBatteryVoltageMv(&VoltageMv);
-  if (Diagnose) Device->FallbackVoltageResult = (ULONG)Fallback;
+  Fallback = MtkSpmPmicPrmReadBatteryVoltageMv(&VoltageMv);
+  Device->FallbackVoltageResult = (ULONG)Fallback;
   if (Fallback != MaliOk) {
     return Snapshot;
   }
   Sample->VoltageMv = VoltageMv;
   if (!TemperatureInvalid) {
     Fallback = MtkSpmPmicPrmReadBatteryTemperatureDeciC(&Value);
-    if (Diagnose) Device->FallbackTemperatureResult = (ULONG)Fallback;
+    Device->FallbackTemperatureResult = (ULONG)Fallback;
     if (Fallback == MaliOk) {
       Sample->TemperatureDeciC = Value;
       Sample->Flags |= MTK_BATTERY_SAMPLE_TEMPERATURE_VALID;
     }
     Value = 0;
     Fallback = MtkSpmPmicPrmReadBatteryCurrentStockUnits(&Value);
-    if (Diagnose) Device->FallbackCurrentResult = (ULONG)Fallback;
+    Device->FallbackCurrentResult = (ULONG)Fallback;
     if (Fallback == MaliOk) {
       Sample->CurrentStockUnits = Value;
       Sample->Flags |= MTK_BATTERY_SAMPLE_CURRENT_VALID;
     }
   }
-  if (Diagnose) {
-    Device->Diag.DegradedSamples++;
-  }
+  Device->Diag.DegradedSamples++;
   return MaliOk;
-}
-
-static BOOLEAN
-BatteryDropTagLocked (
-  MTK_BATTERY_DEVICE *Device
-  )
-{
-  if (!Device->StateValid) {
-    return FALSE;
-  }
-  Device->StateValid = FALSE;
-  Device->BatteryTag = BATTERY_TAG_INVALID;
-  Device->NotifyArmed = FALSE;
-  Device->NotifyNeedsInitialCheck = FALSE;
-  InterlockedExchange(&Device->StateValidFlag, 0);
-  return TRUE;
 }
 
 static BOOLEAN
@@ -702,7 +813,7 @@ BatteryPowerFresh (ULONGLONG Now, ULONGLONG Stamp)
                    Now - Stamp <= MTK_BATTERY_AC_CACHE_MAX_AGE_100NS);
 }
 
-/* SampleLock held. A class query can arrive before the first D0 poll. */
+/* Caller holds SampleLock. */
 static VOID
 BatteryForgetChargerSample (MTK_BATTERY_DEVICE *Device)
 {
@@ -711,12 +822,14 @@ BatteryForgetChargerSample (MTK_BATTERY_DEVICE *Device)
   Device->ChargerTime100ns = 0;
 }
 
-static NTSTATUS
+/* One poll, by the work item only. The class driver gets the state committed
+ * here and is told when it changes. After a failed read it keeps the last one,
+ * as the stock gauge does (gauge_get_property_control(),
+ * mtk_battery_interface.c), and the tag: the battery is sealed, so it is there
+ * as long as the device is. */
+static VOID
 BatteryReadAndUpdate (
-  MTK_BATTERY_DEVICE *Device,
-  BOOLEAN Force,
-  BOOLEAN NotifyClass,
-  MTK_BATTERY_STATE *State
+  MTK_BATTERY_DEVICE *Device
   )
 {
   MTK_BATTERY_SAMPLE Sample;
@@ -724,83 +837,19 @@ BatteryReadAndUpdate (
   MTK_BATTERY_STATE Next;
   MALI_RESULT PmicStatus;
   ULONGLONG Now;
-  BOOLEAN NotifyClassDriver = FALSE;
-  BOOLEAN DropTag = FALSE;
+  BOOLEAN NotifyClassDriver;
   BOOLEAN WasValid;
   BOOLEAN PowerChanged;
   BOOLEAN AcChanged;
-  NTSTATUS Status;
-
-  if (Device == NULL || State == NULL) {
-    return STATUS_INVALID_PARAMETER;
-  }
-  Now = KeQueryInterruptTime();
-  WdfWaitLockAcquire(Device->StateLock, NULL);
-  if (InterlockedCompareExchange(&Device->Active, 0, 0) == 0 ||
-      (!Force && Device->StateValid && Device->CacheTime100ns != 0 &&
-       Now >= Device->CacheTime100ns &&
-       (!Device->Core.LastKnownAcTime100ns || BatteryPowerFresh(Now, Device->Core.LastKnownAcTime100ns)) &&
-       Now - Device->CacheTime100ns <= MTK_BATTERY_CACHE_MAX_AGE_100NS)) {
-    Status = Device->StateValid ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
-    if (Device->StateValid) {
-      *State = Device->State;
-    }
-    WdfWaitLockRelease(Device->StateLock);
-    return Status;
-  }
-  WdfWaitLockRelease(Device->StateLock);
 
   WdfWaitLockAcquire(Device->SampleLock, NULL);
-  if (InterlockedCompareExchange(&Device->Active, 0, 0) == 0) {
-    WdfWaitLockRelease(Device->SampleLock);
-    return BatteryReadAndUpdate(Device, FALSE, FALSE, State);
-  }
   /* Do not timestamp a sample before waiting for a concurrent charger poll. */
   Now = KeQueryInterruptTime();
-  PmicStatus = BatterySample(Device, Now, NotifyClass, &Sample);
+  PmicStatus = BatterySample(Device, Now, &Sample);
   if (PmicStatus != MaliOk) {
-    WdfWaitLockAcquire(Device->StateLock, NULL);
-    InterlockedExchange(&Device->FaultBackoffFlag, PmicStatus == MaliFault ? 1 : 0);
-    if (!Force && Device->StateValid &&
-        (PmicStatus == MaliBusy || PmicStatus == MaliTimeout) &&
-        Device->CacheTime100ns != 0 && Now >= Device->CacheTime100ns &&
-        (!Device->Core.LastKnownAcTime100ns || BatteryPowerFresh(Now, Device->Core.LastKnownAcTime100ns)) &&
-        Now - Device->CacheTime100ns <= MTK_BATTERY_STALE_FALLBACK_100NS) {
-      *State = Device->State;
-      WdfWaitLockRelease(Device->StateLock);
-      WdfWaitLockRelease(Device->SampleLock);
-      return STATUS_SUCCESS;
-    }
-    if (NotifyClass) {
-      if (Device->ConsecutiveFailures < MTK_BATTERY_FAILURE_LIMIT) {
-        Device->ConsecutiveFailures++;
-      }
-      if (PmicStatus == MaliFault || PmicStatus == MaliOffline ||
-          Device->ConsecutiveFailures >= MTK_BATTERY_FAILURE_LIMIT) {
-        DropTag = BatteryDropTagLocked(Device);
-      }
-    }
-    WdfWaitLockRelease(Device->StateLock);
-    if (NotifyClass) {
-      Device->Diag.SamplesFailed++;
-      BatteryTraceSampleFailure(Device, BatteryFailureSnapshot, (ULONG)PmicStatus, Now);
-      if (DropTag) {
-        Device->Diag.TagDrops++;
-        BatteryDiagCommit(Device, MtkBatteryDiagTagDropped, TRUE);
-      } else if (PmicStatus == MaliBusy &&
-                 (Device->DiagTime100ns == 0 ||
-                  Now - Device->DiagTime100ns >= MTK_BATTERY_DIAG_INTERVAL_100NS)) {
-        /* No staged probe on Busy; persist only already-observed results. */
-        BatteryDiagCommit(Device, MtkBatteryDiagHeartbeat, FALSE);
-      }
-    }
+    BatterySampleFailed(Device, BatteryFailureSnapshot, (ULONG)PmicStatus, Now);
     WdfWaitLockRelease(Device->SampleLock);
-    if (DropTag) {
-      BatteryNotifyClassDriver(Device);
-    }
-    return PmicStatus == MaliBusy || PmicStatus == MaliOffline ||
-      PmicStatus == MaliTimeout ? STATUS_DEVICE_NOT_READY :
-      STATUS_DEVICE_HARDWARE_ERROR;
+    return;
   }
 
   /* The charger owner knows more than ACAD; ask ACPI only without it. */
@@ -808,40 +857,17 @@ BatteryReadAndUpdate (
     BatteryForgetChargerSample(Device);
   }
   Sample.ChargerState = Device->ChargerState;
-  /* Only BatteryChargerPoll commits Target, under this same SampleLock. */
-  if (Sample.ChargerState == MtkBatteryChargerDone)
-    Sample.ChargeCvMv = (uint16_t)Device->Charger.Core.Target.CvMv;
   Sample.SystemVoltageMv = Device->SystemMv;
   Sample.AcState = Sample.ChargerState == MtkBatteryChargerUnknown ?
     BatteryReadAcState(Device->Device) : MtkBatteryAcUnknown;
 
   WdfWaitLockAcquire(Device->StateLock, NULL);
   NextCore = Device->Core;
-  Status = MtkBatteryCoreUpdate(&NextCore, &Sample, &Next) ==
-      MtkBatteryCoreSuccess ? STATUS_SUCCESS : STATUS_DEVICE_DATA_ERROR;
-  if (!NT_SUCCESS(Status)) {
-    if (NotifyClass) {
-      if (Device->ConsecutiveFailures < MTK_BATTERY_FAILURE_LIMIT) {
-        Device->ConsecutiveFailures++;
-      }
-      if (Device->ConsecutiveFailures >= MTK_BATTERY_FAILURE_LIMIT) {
-        DropTag = BatteryDropTagLocked(Device);
-      }
-    }
+  if (MtkBatteryCoreUpdate(&NextCore, &Sample, &Next) != MtkBatteryCoreSuccess) {
     WdfWaitLockRelease(Device->StateLock);
-    if (NotifyClass) {
-      Device->Diag.SamplesFailed++;
-      BatteryTraceSampleFailure(Device, BatteryFailureStateUpdate, (ULONG)Status, Now);
-      if (DropTag) {
-        Device->Diag.TagDrops++;
-        BatteryDiagCommit(Device, MtkBatteryDiagTagDropped, TRUE);
-      }
-    }
+    BatterySampleFailed(Device, BatteryFailureStateUpdate, (ULONG)STATUS_DEVICE_DATA_ERROR, Now);
     WdfWaitLockRelease(Device->SampleLock);
-    if (DropTag) {
-      BatteryNotifyClassDriver(Device);
-    }
-    return Status;
+    return;
   }
 
   /* Reusing a charger reading for another PMIC sample does not make
@@ -852,61 +878,48 @@ BatteryReadAndUpdate (
   WasValid = Device->StateValid;
   PowerChanged = WasValid && Device->State.PowerState != Next.PowerState;
   AcChanged = WasValid && Device->Core.AcState != NextCore.AcState;
-  if (NotifyClass && Device->NotifyArmed) {
-    BOOLEAN Satisfied = BatteryNotifySatisfied(&Device->Notify, &Next);
-    if (Device->NotifyNeedsInitialCheck) {
-      NotifyClassDriver = !Satisfied;
-      Device->NotifyNeedsInitialCheck = FALSE;
-    } else if (Device->StateValid &&
-               BatteryNotifySatisfied(&Device->Notify, &Device->State) &&
-               !Satisfied) {
-      NotifyClassDriver = TRUE;
-    }
-    if (NotifyClassDriver) {
-      Device->NotifyArmed = FALSE;
-    }
+  NotifyClassDriver = (BOOLEAN)(!WasValid || PowerChanged);
+  if (Device->NotifyArmed && !BatteryNotifySatisfied(&Device->Notify, &Next)) {
+    NotifyClassDriver = TRUE;
+    Device->NotifyArmed = FALSE;
   }
-  if (NotifyClass) {
-    NotifyClassDriver = (BOOLEAN)(NotifyClassDriver || PowerChanged);
-    Device->Core = NextCore;
-    Device->State = Next;
-    Device->CacheTime100ns = Now;
-    Device->ConsecutiveFailures = 0;
-    InterlockedExchange(&Device->FaultBackoffFlag, 0);
-    if (!WasValid || Device->BatteryTag == BATTERY_TAG_INVALID) {
-      Device->NextTag++;
-      if (Device->NextTag == BATTERY_TAG_INVALID) {
-        Device->NextTag = MTK_BATTERY_TAG;
-      }
-      Device->BatteryTag = Device->NextTag;
-      NotifyClassDriver = TRUE;
+  Device->Core = NextCore;
+  Device->State = Next;
+  Device->CacheTime100ns = Now;
+  if (Next.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID) {
+    Device->TemperatureDeciC = Next.TemperatureDeciC;
+    Device->TemperatureTime100ns = Now;
+  }
+  if (!WasValid) {
+    Device->NextTag++;
+    if (Device->NextTag == BATTERY_TAG_INVALID) {
+      Device->NextTag = MTK_BATTERY_TAG;
     }
+    Device->BatteryTag = Device->NextTag;
     Device->StateValid = TRUE;
-    InterlockedExchange(&Device->StateValidFlag, 1);
   }
-  *State = Next;
   WdfWaitLockRelease(Device->StateLock);
 
-  if (NotifyClass) {
-    BatteryRefreshTripLocked(Device, Now);
-    Device->Diag.SamplesOk++;
-    if (!WasValid) {
-      BatteryDiagCommit(Device, MtkBatteryDiagValid, TRUE);
-    } else if (PowerChanged || AcChanged) {
-      BatteryDiagCommit(Device, MtkBatteryDiagPowerChanged, FALSE);
-    } else if (Device->DiagPending != 0) {
-      BatteryDiagCommit(Device, Device->DiagPending, FALSE);
-    } else if (Now - Device->DiagTime100ns >= MTK_BATTERY_DIAG_HEARTBEAT_100NS) {
-      BatteryDiagCommit(Device, MtkBatteryDiagHeartbeat, FALSE);
-    }
-    BatterySaveDischarged(Device, FALSE);
+  Device->ConsecutiveFailures = 0;
+  InterlockedExchange(&Device->SampleGood, 1);
+  if (Sample.Flags & MTK_BATTERY_SAMPLE_STORED_SOC) {
+    Device->StoredSocDue = FALSE;
   }
+  BatteryRefreshTripLocked(Device, Now);
+  Device->Diag.SamplesOk++;
+  if (!WasValid) {
+    BatteryDiagCommit(Device, MtkBatteryDiagValid, TRUE);
+  } else if (PowerChanged || AcChanged) {
+    BatteryDiagCommit(Device, MtkBatteryDiagPowerChanged, FALSE);
+  } else {
+    BatteryDiagPeriodic(Device, Now);
+  }
+  BatterySaveGauge(Device, FALSE);
   WdfWaitLockRelease(Device->SampleLock);
 
   if (NotifyClassDriver) {
     BatteryNotifyClassDriver(Device);
   }
-  return STATUS_SUCCESS;
 }
 
 static VOID
@@ -957,32 +970,38 @@ BatteryPollTimer (
 {
   WDFDEVICE Device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
   MTK_BATTERY_DEVICE *Context = BatteryContext(Device);
-  LONG Ticks;
-  LONG NeededTicks;
+  LONG Ticks = InterlockedCompareExchange(&Context->PollTicks, 0, 0) + 1L;
 
-  if (Context == NULL) {
-    return;
-  }
-  if (InterlockedCompareExchange(&Context->FaultBackoffFlag, 0, 0) != 0) {
-    NeededTicks = MTK_BATTERY_POLL_TICKS_FAULT;
-  } else if (InterlockedCompareExchange(&Context->StateValidFlag, 0, 0) != 0) {
-    NeededTicks = MTK_BATTERY_POLL_TICKS_NORMAL;
-  } else {
-    NeededTicks = 1L;
-  }
-  Ticks = InterlockedCompareExchange(&Context->PollTicks, 0, 0) + 1L;
-  if (Ticks >= NeededTicks) {
+  /* The next tick after a sample that failed. */
+  if (Ticks >= MTK_BATTERY_POLL_TICKS ||
+      InterlockedCompareExchange(&Context->SampleGood, 0, 0) == 0) {
     InterlockedExchange(&Context->PollTicks, 0);
     BatteryQueueWork(Context, TRUE);
   } else {
     InterlockedExchange(&Context->PollTicks, Ticks);
-    /* The charger cycle (and its watchdog kick) keeps the normal period
-     * while the battery backs off. */
-    if (BatteryChargerWantsFastPoll(&Context->Charger) ||
-        Ticks % MTK_BATTERY_POLL_TICKS_NORMAL == 0) {
+    if (BatteryChargerWantsFastPoll(&Context->Charger)) {
       BatteryQueueWork(Context, FALSE);
     }
   }
+}
+
+/* The committed battery for the charger, with the last measured temperature.
+ * A read that fails keeps the previous one, as in stock force_get_tbat()
+ * (mtk_battery.c), here for at most a minute. FALSE: no such temperature. */
+static BOOLEAN
+BatteryForCharger (MTK_BATTERY_DEVICE *Device, MTK_BATTERY_STATE *State)
+{
+  ULONGLONG Now = KeQueryInterruptTime();
+  BOOLEAN Valid;
+
+  WdfWaitLockAcquire(Device->StateLock, NULL);
+  *State = Device->State;
+  State->TemperatureDeciC = Device->TemperatureDeciC;
+  State->Flags |= MTK_BATTERY_STATE_TEMPERATURE_VALID;
+  Valid = (BOOLEAN)(Device->TemperatureTime100ns != 0 && Now >= Device->TemperatureTime100ns &&
+                    Now - Device->TemperatureTime100ns <= MTK_BATTERY_TEMPERATURE_MAX_AGE_100NS);
+  WdfWaitLockRelease(Device->StateLock);
+  return Valid;
 }
 
 /* Poll the charger under its existing serialization. No caller holds the
@@ -1034,32 +1053,27 @@ BatterySampleWorkItem (
     BOOLEAN Due = InterlockedExchange(&Context->BatteryDue, 0) != 0;
     InterlockedExchange(&Context->ChargerDue, 0);
     WdfWaitLockAcquire(Context->StateLock, NULL);
-    // A delayed worker must not authorize charging from an old temperature.
-    // Keep the existing fault backoff when a previous sample failed.
-    BatteryValid = (BOOLEAN)(Context->StateValid && !Context->Core.ReanchorOnNextSample &&
-                             !Context->ConsecutiveFailures);
-    if (BatteryValid && !BatteryPowerFresh(KeQueryInterruptTime(), Context->CacheTime100ns)) {
-      BatteryValid = FALSE;
+    /* A delayed worker samples the battery now. */
+    if (Context->StateValid &&
+        !BatteryPowerFresh(KeQueryInterruptTime(), Context->CacheTime100ns)) {
       Due = TRUE;
     }
-    State = Context->State;
     WdfWaitLockRelease(Context->StateLock);
+    BatteryValid = BatteryForCharger(Context, &State);
+    Context->Charger.BoardValid = BatteryReadBoard(Context, &Context->Charger.BoardMilliC);
     Changed = BatteryApplyCharger(Context, BatteryValid ? &State : NULL);
     if (Due || Changed) {
       MTK_BATTERY_STATE Fresh;
-      NTSTATUS Status = BatteryReadAndUpdate(Context, TRUE, TRUE, &Fresh);
-      /* A newly hot battery or a lost temperature must affect this cycle,
-       * including when the previous cached reading is still valid for UI.
+      BOOLEAN FreshValid;
+      BatteryReadAndUpdate(Context);
+      FreshValid = BatteryForCharger(Context, &Fresh);
+      /* A newly hot battery or an expired temperature must affect this cycle.
        * Reapply at most once. Do not recursively resample the gauge. */
-      if (InterlockedCompareExchange(&Context->Active, 0, 0) != 0) {
-        if (!NT_SUCCESS(Status)) {
-          if (BatteryValid) (void)BatteryApplyCharger(Context, NULL);
-        } else if (!BatteryValid ||
-                   ((Fresh.Flags ^ State.Flags) & MTK_BATTERY_STATE_TEMPERATURE_VALID) ||
-                   Fresh.TemperatureDeciC != State.TemperatureDeciC ||
-                   (Fresh.UiPercent >= 90) != (State.UiPercent >= 90)) {
-          (void)BatteryApplyCharger(Context, &Fresh);
-        }
+      if (InterlockedCompareExchange(&Context->Active, 0, 0) != 0 &&
+          (FreshValid != BatteryValid ||
+           (FreshValid && (Fresh.TemperatureDeciC != State.TemperatureDeciC ||
+                           (Fresh.UiPercent >= 90) != (State.UiPercent >= 90))))) {
+        (void)BatteryApplyCharger(Context, FreshValid ? &Fresh : NULL);
       }
     }
   }
@@ -1084,6 +1098,7 @@ BatteryD0Entry (
   InterlockedExchange(&Context->Active, 1);
   BatteryChargerStart(&Context->Charger);
   WdfWaitLockAcquire(Context->SampleLock, NULL);
+  Context->StoredSocDue = TRUE;
   Context->D0EntryPreviousState = (ULONG)PreviousState;
   Context->TraceFlags |= MTK_BATTERY_TRACE_D0_ENTRY;
   BatteryDiagCommit(Context, MtkBatteryDiagD0Entry, TRUE);
@@ -1117,11 +1132,12 @@ BatteryD0Exit (
   else
     BatteryRefreshTripLocked(Context, KeQueryInterruptTime());
   BatteryForgetChargerSample(Context);
-  BatterySaveDischarged(Context, TRUE);
+  BatterySaveGauge(Context, TRUE);
   BatteryDiagCommit(Context, MtkBatteryDiagD0Exit, TRUE);
   WdfWaitLockRelease(Context->SampleLock);
   WdfWaitLockAcquire(Context->StateLock, NULL);
   Context->CacheTime100ns = 0;
+  Context->TemperatureTime100ns = 0;
   MtkBatteryCoreSuspend(&Context->Core);
   WdfWaitLockRelease(Context->StateLock);
   /* Polling was stopped and all device locks have been dropped. This only
@@ -1130,7 +1146,8 @@ BatteryD0Exit (
   T70_TRACE_STAGE(1, Drain, TargetState);
   DbgPrintEx(DPFLTR_IHVDRIVER_ID, NT_SUCCESS(StopStatus) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
              "MtkBattery: D0 exit to %lu charger stop 0x%08lx\n", (ULONG)TargetState, (ULONG)StopStatus);
-  return (NTSTATUS)T70_TRACE_RESULT(StopStatus);
+  /* A failure here would make the framework fail the whole device. */
+  return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 NTSTATUS
@@ -1145,19 +1162,13 @@ BatteryPrepareHardware (
   BATTERY_MINIPORT_INFO_V1_1 Info;
   NTSTATUS Status;
   PDEVICE_OBJECT DeviceObject;
-  ULONGLONG Discharged = 0;
 
   UNREFERENCED_PARAMETER(ResourcesRaw);
   PAGED_CODE();
 
+  ExReInitializeRundownProtection(&Context->TripRundown);
   /* Charger resources are optional: without them the driver is a gauge. */
   (void)BatteryChargerPrepare(&Context->Charger, ResourcesTranslated);
-  if (NT_SUCCESS(BatteryRegistryReadQword(Context, &mDischargedValueName, &Discharged))) {
-    WdfWaitLockAcquire(Context->StateLock, NULL);
-    MtkBatteryCoreSetDischarged(&Context->Core, Discharged);
-    WdfWaitLockRelease(Context->StateLock);
-    Context->SavedDischarged = Discharged;
-  }
 
   RtlZeroMemory(&Info, sizeof(Info));
   Info.MajorVersion = BATTERY_CLASS_MAJOR_VERSION;
@@ -1222,17 +1233,17 @@ BatteryReleaseHardware (
   UNREFERENCED_PARAMETER(ResourcesTranslated);
   PAGED_CODE();
 
-  InterlockedExchange(&Context->Active, 0);
-  WdfTimerStop(Context->PollTimer, TRUE);
-  WdfWorkItemFlush(Context->SampleWorkItem);
-  Status = BatterySetTripReady(Context, FALSE);
+  ExWaitForRundownProtectionRelease(&Context->TripRundown);
+  Status = BatteryTripReady(Context, FALSE);
   BatteryChargerRelease(&Context->Charger);
   WdfWaitLockAcquire(Context->SampleLock, NULL);
   BatteryForgetChargerSample(Context);
   BatteryDiagCommit(Context, MtkBatteryDiagRelease, TRUE);
   WdfWaitLockRelease(Context->SampleLock);
   WdfWaitLockAcquire(Context->StateLock, NULL);
-  (void)BatteryDropTagLocked(Context);
+  Context->StateValid = FALSE;
+  Context->BatteryTag = BATTERY_TAG_INVALID;
+  Context->NotifyArmed = FALSE;
   WdfWaitLockRelease(Context->StateLock);
 
   if (Context->WmiRegistered) {
@@ -1313,6 +1324,8 @@ BatteryDeviceAdd (
   Context->Device = Device;
   Context->ChargerState = MtkBatteryChargerUnknown;
   MtkBatteryCoreInitialize(&Context->Core);
+  ExInitializeRundownProtection(&Context->TripRundown);
+  ExWaitForRundownProtectionRelease(&Context->TripRundown);
 
   WDF_OBJECT_ATTRIBUTES_INIT(&LockAttributes);
   LockAttributes.ParentObject = Device;
@@ -1326,6 +1339,7 @@ BatteryDeviceAdd (
   if (!NT_SUCCESS(Status)) {
     return (NTSTATUS)T70_TRACE_RESULT(Status);
   }
+  BatteryLoadGauge(Context);
 
   WDF_WORKITEM_CONFIG_INIT(&WorkConfig, BatterySampleWorkItem);
   WDF_OBJECT_ATTRIBUTES_INIT(&WorkAttributes);
@@ -1502,7 +1516,7 @@ BatteryQueryTag (
     return STATUS_INVALID_PARAMETER;
   }
   WdfWaitLockAcquire(Device->StateLock, NULL);
-  if (Device->StateValid && Device->BatteryTag != BATTERY_TAG_INVALID) {
+  if (Device->StateValid) {
     *BatteryTag = Device->BatteryTag;
     WdfWaitLockRelease(Device->StateLock);
     return STATUS_SUCCESS;
@@ -1514,16 +1528,14 @@ BatteryQueryTag (
 
 static NTSTATUS
 BatteryGetInformation (
-  MTK_BATTERY_DEVICE *Context,
+  const MTK_BATTERY_STATE *State,
   BATTERY_QUERY_INFORMATION_LEVEL Level,
+  LONG AtRate,
   PVOID Buffer,
   ULONG BufferLength,
   PULONG ReturnedLength
   )
 {
-  MTK_BATTERY_STATE State;
-  NTSTATUS Status;
-
   if (ReturnedLength == NULL) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -1551,9 +1563,7 @@ BatteryGetInformation (
       Info.DefaultAlert1 = Info.DesignedCapacity / 20U;
       Info.DefaultAlert2 = Info.DesignedCapacity / 5U;
       Info.CriticalBias = 0;
-      WdfWaitLockAcquire(Context->StateLock, NULL);
-      Info.CycleCount = Context->StateValid ? Context->State.CycleCount : 0;
-      WdfWaitLockRelease(Context->StateLock);
+      Info.CycleCount = State->CycleCount;
       RtlCopyMemory(Buffer, &Info, sizeof(Info));
       *ReturnedLength = sizeof(Info);
       return STATUS_SUCCESS;
@@ -1564,17 +1574,13 @@ BatteryGetInformation (
     if (Buffer == NULL || BufferLength < sizeof(ULONG)) {
       return STATUS_BUFFER_TOO_SMALL;
     }
-    Status = BatteryReadAndUpdate(Context, FALSE, FALSE, &State);
-    if (!NT_SUCCESS(Status)) {
-      return STATUS_NO_SUCH_DEVICE;
-    }
-    if ((State.Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID) == 0) {
+    if ((State->Flags & MTK_BATTERY_STATE_TEMPERATURE_VALID) == 0) {
       *ReturnedLength = 0;
       return STATUS_INVALID_DEVICE_REQUEST;
     }
     {
       ULONG TemperatureKelvinTenth =
-        (ULONG)(State.TemperatureDeciC + 2731);
+        (ULONG)(State->TemperatureDeciC + 2731);
       RtlCopyMemory(Buffer, &TemperatureKelvinTenth, sizeof(TemperatureKelvinTenth));
       *ReturnedLength = sizeof(TemperatureKelvinTenth);
       return STATUS_SUCCESS;
@@ -1585,17 +1591,14 @@ BatteryGetInformation (
     if (Buffer == NULL || BufferLength < sizeof(ULONG)) {
       return STATUS_BUFFER_TOO_SMALL;
     }
-    Status = BatteryReadAndUpdate(Context, FALSE, FALSE, &State);
-    if (!NT_SUCCESS(Status)) {
-      return STATUS_NO_SUCH_DEVICE;
-    }
     {
+      /* The caller's drain rate in mW (negative), or the present one, and the
+       * charge itself: the shown percentage is full before it is. */
+      LONG Rate = AtRate != 0 ? AtRate : State->RateMw;
+      uint64_t Energy = (uint64_t)State->FullCapacityMwh * (uint32_t)State->StateOfCharge10000 / 10000U;
       ULONG Seconds = BATTERY_UNKNOWN_TIME;
-      if (State.RateMw != MTK_BATTERY_RATE_UNKNOWN && State.RateMw < 0 &&
-          State.RemainingCapacityMwh > 0) {
-        uint64_t Estimate =
-          ((uint64_t)State.RemainingCapacityMwh * 3600U) /
-          (uint32_t)(-State.RateMw);
+      if (Rate != MTK_BATTERY_RATE_UNKNOWN && Rate < 0 && Energy > 0) {
+        uint64_t Estimate = Energy * 3600U / (uint32_t)(-Rate);
         Seconds = Estimate > MAXULONG ? MAXULONG : (ULONG)Estimate;
       }
       RtlCopyMemory(Buffer, &Seconds, sizeof(Seconds));
@@ -1665,21 +1668,13 @@ BatteryQueryInformation (
   PULONG ReturnedLength
   )
 {
-  MTK_BATTERY_DEVICE *Device = (MTK_BATTERY_DEVICE *)Context;
-  BOOLEAN ValidTag;
+  MTK_BATTERY_STATE State;
 
-  UNREFERENCED_PARAMETER(AtRate);
-  if (Device == NULL) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-  WdfWaitLockAcquire(Device->StateLock, NULL);
-  ValidTag = BatteryTagValidLocked(Device, BatteryTag);
-  WdfWaitLockRelease(Device->StateLock);
-  if (!ValidTag) {
+  if (!BatteryCommitted(Context, BatteryTag, &State)) {
     return STATUS_NO_SUCH_DEVICE;
   }
   return BatteryGetInformation(
-    Device, Level, Buffer, BufferLength, ReturnedLength);
+    &State, Level, AtRate, Buffer, BufferLength, ReturnedLength);
 }
 
 NTSTATUS
@@ -1690,21 +1685,12 @@ BatterySetInformation (
   PVOID Buffer
   )
 {
-  MTK_BATTERY_DEVICE *Device = (MTK_BATTERY_DEVICE *)Context;
-  BOOLEAN ValidTag;
+  MTK_BATTERY_STATE State;
 
   UNREFERENCED_PARAMETER(Level);
   UNREFERENCED_PARAMETER(Buffer);
-  if (Device == NULL) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-  WdfWaitLockAcquire(Device->StateLock, NULL);
-  ValidTag = BatteryTagValidLocked(Device, BatteryTag);
-  WdfWaitLockRelease(Device->StateLock);
-  if (!ValidTag) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-  return STATUS_NOT_SUPPORTED;
+  return BatteryCommitted(Context, BatteryTag, &State) ? STATUS_NOT_SUPPORTED
+                                                       : STATUS_NO_SUCH_DEVICE;
 }
 
 NTSTATUS
@@ -1714,24 +1700,12 @@ BatteryQueryStatus (
   PBATTERY_STATUS BatteryStatus
   )
 {
-  MTK_BATTERY_DEVICE *Device = (MTK_BATTERY_DEVICE *)Context;
   MTK_BATTERY_STATE State;
-  BOOLEAN ValidTag;
-  NTSTATUS Status;
 
-  if (Device == NULL || BatteryStatus == NULL) {
+  if (BatteryStatus == NULL) {
     return STATUS_INVALID_PARAMETER;
   }
-  WdfWaitLockAcquire(Device->StateLock, NULL);
-  ValidTag = BatteryTagValidLocked(Device, BatteryTag);
-  WdfWaitLockRelease(Device->StateLock);
-  if (!ValidTag) {
-    return STATUS_NO_SUCH_DEVICE;
-  }
-  Status = BatteryReadAndUpdate(Device, FALSE, FALSE, &State);
-  if (!NT_SUCCESS(Status)) {
-    /* Return STATUS_NO_SUCH_DEVICE so battc invalidates the tag instead of
-       tight-looping IOCTL_BATTERY_QUERY_STATUS in PopBatteryWorker. */
+  if (!BatteryCommitted(Context, BatteryTag, &State)) {
     return STATUS_NO_SUCH_DEVICE;
   }
 
@@ -1769,13 +1743,12 @@ BatterySetStatusNotify (
   }
 
   WdfWaitLockAcquire(Device->StateLock, NULL);
-  if (!BatteryTagValidLocked(Device, BatteryTag)) {
+  if (!Device->StateValid || BatteryTag != Device->BatteryTag) {
     WdfWaitLockRelease(Device->StateLock);
     return STATUS_NO_SUCH_DEVICE;
   }
   Device->Notify = *BatteryNotify;
   Device->NotifyArmed = TRUE;
-  Device->NotifyNeedsInitialCheck = TRUE;
   WdfWaitLockRelease(Device->StateLock);
   BatteryQueueSample(Device);
   return STATUS_SUCCESS;
@@ -1792,7 +1765,6 @@ BatteryDisableStatusNotify (
   }
   WdfWaitLockAcquire(Device->StateLock, NULL);
   Device->NotifyArmed = FALSE;
-  Device->NotifyNeedsInitialCheck = FALSE;
   RtlZeroMemory(&Device->Notify, sizeof(Device->Notify));
   WdfWaitLockRelease(Device->StateLock);
   if (InterlockedCompareExchange(&Device->TripReady, 0, 0)) BatteryQueueSample(Device);
