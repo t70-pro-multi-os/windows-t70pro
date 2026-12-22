@@ -12,6 +12,7 @@
 
 #define DEVICE ((WDFDEVICE)1)
 #define ITEM ((WDFWORKITEM)2)
+#define DIAG_ITEM ((WDFWORKITEM)9)
 #define TIMER ((WDFTIMER)3)
 #define LOCK ((WDFWAITLOCK)4)
 #define THREAD ((HANDLE)5)
@@ -27,14 +28,16 @@ static char Order[32];
 static unsigned Steps;
 static PFN_WDF_DRIVER_DEVICE_ADD Add;
 static WDF_PNPPOWER_EVENT_CALLBACKS Pnp;
-static PFN_WDF_WORKITEM Work;
+static PFN_WDF_WORKITEM Work, DiagWork;
 static PFN_WDF_TIMER Tick;
 static struct { PFN_WDF_INTERRUPT_ISR Isr; PFN_WDF_INTERRUPT_DPC Dpc; ULONG_PTR Context; } Irq[4];
 static CM_PARTIAL_RESOURCE_DESCRIPTOR Resources[13];
 static PKSTART_ROUTINE Thread;
 static PVOID ThreadContext;
 static BOOLEAN OnThread, Ended, Locked, TimerOn, Queued, Dpc;
+static BOOLEAN DiagQueued, HoldDiagnostics, InDiagnosticsWork;
 static unsigned Lines, Mapped, References, Waits, Starts, Services, DataPasses, Ticks, Wakes, FaultAt, Values;
+static unsigned RegistryWrites;
 static MBIM_CORE_MODEM_STATE Modem;
 static NTSTATUS ThreadResult, StartResult, DataResult, PowerResult, ResetResult;
 static void (*OnWait)(void), (*OnReady)(void), (*OnException)(void);
@@ -71,6 +74,17 @@ static ULONGLONG Recorded(PCWSTR Name)
 
 static void Nothing(void) {}
 
+static void RunDiagnostics(void)
+{
+    if (!DiagQueued)
+        return;
+    DiagQueued = FALSE;
+    const BOOLEAN WasWriting = InDiagnosticsWork;
+    InDiagnosticsWork = TRUE;
+    DiagWork(DIAG_ITEM);
+    InDiagnosticsWork = WasWriting;
+}
+
 /* A timer tick, and the work item that anything has queued. */
 static void Elsewhere(void)
 {
@@ -78,9 +92,13 @@ static void Elsewhere(void)
     OnThread = FALSE;
     if (TimerOn)
         Tick(TIMER);
-    while (Queued) {
-        Queued = FALSE;
-        Work(ITEM);
+    while (Queued || (DiagQueued && !HoldDiagnostics)) {
+        if (Queued) {
+            Queued = FALSE;
+            Work(ITEM);
+        }
+        if (DiagQueued && !HoldDiagnostics)
+            RunDiagnostics();
     }
     OnThread = Outer;
 }
@@ -158,7 +176,8 @@ static NTSTATUS SetValue(HANDLE Key, PUNICODE_STRING Name, ULONG Index, ULONG Ty
 {
     unsigned I = 0;
     (void)Index;
-    MUST(Key == KEY && !Locked); /* a slow registry must not hold up the control plane's users */
+    MUST(Key == KEY && !Model.ObjectLock && (InDiagnosticsWork ? !OnThread : !Locked));
+    ++RegistryWrites;
     Step('g');
     while (I < Values && !SameName(Registry[I].Name, Name->Buffer))
         ++I;
@@ -284,13 +303,44 @@ static VOID LockRelease(PVOID G, WDFWAITLOCK Lock) { (void)G; MUST(Lock == LOCK 
 static NTSTATUS ItemCreate(PVOID G, PWDF_WORKITEM_CONFIG Config, PWDF_OBJECT_ATTRIBUTES Attributes, WDFWORKITEM *Item)
 {
     (void)G;
-    MUST(!Work && Attributes->ParentObject == DEVICE && !Config->AutomaticSerialization);
-    Work = Config->EvtWorkItemFunc;
-    *Item = ITEM;
+    MUST(Attributes->ParentObject == DEVICE && !Config->AutomaticSerialization);
+    if (!Work) {
+        Work = Config->EvtWorkItemFunc;
+        *Item = ITEM;
+    } else {
+        MUST(!DiagWork);
+        DiagWork = Config->EvtWorkItemFunc;
+        *Item = DIAG_ITEM;
+    }
     return STATUS_SUCCESS;
 }
-static VOID ItemQueue(PVOID G, WDFWORKITEM Item) { (void)G; MUST(Item == ITEM); Queued = TRUE; }
-static VOID ItemFlush(PVOID G, WDFWORKITEM Item) { (void)G; MUST(Item == ITEM && !TimerOn); Step('w'); Elsewhere(); }
+static VOID ItemQueue(PVOID G, WDFWORKITEM Item)
+{
+    (void)G;
+    if (Item == ITEM) {
+        Queued = TRUE;
+    } else {
+        MUST(Item == DIAG_ITEM);
+        DiagQueued = TRUE;
+        MUST(Model.ObjectLock);
+    }
+}
+static VOID ItemFlush(PVOID G, WDFWORKITEM Item)
+{
+    (void)G;
+    if (Item == ITEM) {
+        MUST(!TimerOn);
+        Step('w');
+        Elsewhere();
+        return;
+    }
+    MUST(Item == DIAG_ITEM);
+    const BOOLEAN Outer = OnThread;
+    OnThread = FALSE;
+    while (DiagQueued)
+        RunDiagnostics();
+    OnThread = Outer;
+}
 static WDFOBJECT ParentOf(PVOID G, WDFOBJECT Object) { (void)G; (void)Object; return DEVICE; }
 static NTSTATUS TimerCreate(PVOID G, PWDF_TIMER_CONFIG Config, PWDF_OBJECT_ATTRIBUTES Attributes, WDFTIMER *Timer)
 {
@@ -574,7 +624,7 @@ static int Load(void)
         Resources[9 + I].u.Interrupt.Vector = Vector[I];
     }
     CHECK(NT_SUCCESS(DriverEntry(NULL, NULL)) && NT_SUCCESS(Add(NULL, NULL)));
-    CHECK(Work && Tick && !Model.MbimSeen.RadioWanted);
+    CHECK(Work && DiagWork && Tick);
     CHECK(NT_SUCCESS(Pnp.EvtDevicePrepareHardware(DEVICE, NULL, NULL)));
     CHECK(Mapped == 9 && Lines == 4 && References == 1);
     return Broken;
@@ -621,6 +671,28 @@ static int Normal(void)
     return Broken;
 }
 
+/* Slow registry I/O must not delay the first or subsequent CCIF service pass. */
+static int DeferredDiagnostics(void)
+{
+    const unsigned WritesBefore = RegistryWrites;
+    HoldDiagnostics = TRUE;
+    Waits = Services = 0;
+    FaultAt = 0;
+    OnWait = Steady;
+    CHECK(NT_SUCCESS(Enter()));
+    RunThread();
+    OnWait = Nothing;
+    CHECK(Services == 5 && RegistryWrites == WritesBefore && DiagQueued);
+    HoldDiagnostics = FALSE;
+    Elsewhere();
+    CHECK(!DiagQueued && RegistryWrites > WritesBefore);
+    CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageReady);
+    CHECK(Recorded(L"MtkMdmMbimDiag") == sizeof(MBIM_CORE_SNAPSHOT));
+    CHECK(NT_SUCCESS(Exit()));
+    (void)Saw("");
+    return Broken;
+}
+
 /* The stop comes before the thread has run, then while it reports the modem ready. */
 static int EarlyStop(void)
 {
@@ -629,7 +701,8 @@ static int EarlyStop(void)
     OnReady = StopBegins;
     RunThread();
     OnReady = Nothing;
-    CHECK(Saw("cg") && NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg") && !Model.Ready);
+    CHECK(Saw("c"));
+    CHECK(NT_SUCCESS(Exit()) && Saw("ctfjzwgdpfrg") && !Model.Ready);
     return Broken;
 }
 
@@ -664,8 +737,12 @@ static int Faults(void)
     CHECK(NT_SUCCESS(Enter()));
     OnWait = Nothing;
     Waits = Services = 0;
+    /* A delayed READY write must finish before the fault becomes visible. */
     FaultAt = 3;
+    HoldDiagnostics = TRUE;
     RunThread();
+    CHECK(!DiagQueued);
+    HoldDiagnostics = FALSE;
     FaultAt = 0;
     CHECK(Saw("XgF") && Services == 3 && Modem == MbimModemFailed && !Model.Ready);
     CHECK(Recorded(L"MtkMdmStage") == MdmDiagStageServiceFault);
@@ -732,6 +809,7 @@ int TestMain(void)
     Bind();
     RUN(Load());
     RUN(Normal());
+    RUN(DeferredDiagnostics());
     RUN(EarlyStop());
     RUN(FailedStart());
     RUN(Faults());

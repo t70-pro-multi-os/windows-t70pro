@@ -17,6 +17,18 @@
 #define MDM_POLL_MS 10U
 #define MDM_CONTROL_MTU 4096U
 
+/* A single pending snapshot per kind. Protected by ObjectLock. Only the
+ * PASSIVE worker accesses the registry while the modem is serving requests. */
+typedef struct {
+    WDFWORKITEM Work;
+    BOOLEAN Scheduled, StartPending, ProgressPending;
+    ULONG SavedRadioWanted;
+    ULONGLONG StartUptimeMs;
+    MDM_DIAG Start;
+    MBIM_CORE_SNAPSHOT Mbim;
+    MDM_DATA_SNAPSHOT Data;
+} MDM_DIAGNOSTICS;
+
 typedef struct {
     WDFDEVICE Device;
     WDFWAITLOCK ControlLock;
@@ -32,9 +44,7 @@ typedef struct {
     ULONGLONG CoolingRetryMs;
     MDM_DATA Data;
     MBIM_CORE Mbim;
-    MBIM_CORE_SNAPSHOT MbimSeen; /* as recorded in the registry */
-    MDM_DATA_SNAPSHOT DataSeen;
-    volatile LONG Recording;
+    MDM_DIAGNOSTICS Diagnostics;
     KSPIN_LOCK ObjectLock;
     NETADAPTER Adapters[MDM_MAX_SESSIONS];
     NETPACKETQUEUE RxQueues[MDM_MAX_SESSIONS], TxQueues[MDM_MAX_SESSIONS];

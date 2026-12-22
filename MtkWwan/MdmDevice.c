@@ -36,6 +36,7 @@ static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED StartDevice;
 static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED StopDevice;
 static KSTART_ROUTINE ModemThread;
 static EVT_WDF_WORKITEM ServiceWork;
+static EVT_WDF_WORKITEM DiagnosticsWork;
 static EVT_WDF_TIMER PollTimer;
 static EVT_WDF_INTERRUPT_ISR Interrupt;
 static EVT_WDF_INTERRUPT_DPC InterruptDpc;
@@ -200,8 +201,8 @@ static void MdmRecordSmemLayout(PDEVICE_OBJECT Pdo, const MDM_CONTROL *Control)
     ExFreePoolWithTag(Blob, 'lSkM');
 }
 
-/* The only callers are the modem thread and the D0 exit callback;
- * no registry access in MMIO callbacks, timers, or interrupt execution. */
+/* StartDiag is immutable after MdmDataStart until the modem thread
+ * and its diagnostics have both drained. StopDiag belongs to D0 exit. */
 static void MdmRecordDpmaif(MDM_DEVICE *D, BOOLEAN Stop, uint64_t UptimeMs,
                           NTSTATUS Data, NTSTATUS Reset, NTSTATUS Power,
                           NTSTATUS ResetRelease, NTSTATUS PowerRelease)
@@ -248,37 +249,101 @@ static void MdmRecordDpmaif(MDM_DEVICE *D, BOOLEAN Stop, uint64_t UptimeMs,
     ZwClose(Key);
 }
 
-/* How far registration, data sessions and traffic got, on every change and with
- * the final counts at the stop. MtkMdmRadioOff is what OID_WWAN_RADIO_STATE has
- * the driver keep across restarts. */
+/* WdfWorkItemEnqueue can start another callback while the first is still
+ * running. Hand ownership to one writer and drain until the slot is empty.
+ * Called with ObjectLock held. */
+static void ScheduleDiagnostics(MDM_DIAGNOSTICS *Log)
+{
+    if (!Log->Scheduled) {
+        Log->Scheduled = TRUE;
+        WdfWorkItemEnqueue(Log->Work);
+    }
+}
+
+static void QueueReadyRecord(MDM_DEVICE *D, ULONGLONG UptimeMs)
+{
+    const MDM_DIAG *Start = MdmControlDiag(&D->Control);
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
+    D->Diagnostics.Start = *Start;
+    D->Diagnostics.StartUptimeMs = UptimeMs;
+    D->Diagnostics.StartPending = TRUE;
+    ScheduleDiagnostics(&D->Diagnostics);
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
+}
+
+/* Serialize producers at the snapshot. Compare to the last queued state,
+ * including one currently being written. Packet counts alone only require
+ * a final update at D0 exit. */
 static void RecordProgress(MDM_DEVICE *D)
 {
     MBIM_CORE_SNAPSHOT Mbim;
     MDM_DATA_SNAPSHOT Data;
-    HANDLE Key;
-    /* The modem thread and passes of the service work item can overlap. */
-    if (InterlockedExchange(&D->Recording, 1))
-        return;
+    MDM_DIAGNOSTICS *Log = &D->Diagnostics;
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MbimCoreGetSnapshot(&D->Mbim, &Mbim);
-    WdfWaitLockRelease(D->ControlLock);
     MdmDataGetSnapshot(&D->Data, &Data);
-    if ((!D->Active || !RtlEqualMemory(&Mbim, &D->MbimSeen, sizeof(Mbim)) ||
-         Data.Reached != D->DataSeen.Reached || Data.Connected != D->DataSeen.Connected) &&
-        NT_SUCCESS(IoOpenDeviceRegistryKey(WdfDeviceWdmGetPhysicalDevice(D->Device), PLUGPLAY_REGKEY_DEVICE,
-                                           KEY_SET_VALUE, &Key))) {
-        UNICODE_STRING Name;
-        if (Mbim.RadioWanted != D->MbimSeen.RadioWanted)
-            WriteRegDword(Key, L"MtkMdmRadioOff", !Mbim.RadioWanted);
-        RtlInitUnicodeString(&Name, L"MtkMdmMbimDiag");
-        (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, &Mbim, sizeof(Mbim));
-        RtlInitUnicodeString(&Name, L"MtkMdmDataDiag");
-        (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, &Data, sizeof(Data));
-        ZwClose(Key);
-        D->MbimSeen = Mbim;
-        D->DataSeen = Data;
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->ObjectLock, &Irql);
+    if (!D->Active || !RtlEqualMemory(&Mbim, &Log->Mbim, sizeof(Mbim)) ||
+        Data.Reached != Log->Data.Reached || Data.Connected != Log->Data.Connected) {
+        Log->Mbim = Mbim;
+        Log->Data = Data;
+        Log->ProgressPending = TRUE;
+        ScheduleDiagnostics(Log);
     }
-    InterlockedExchange(&D->Recording, 0);
+    KeReleaseSpinLock(&D->ObjectLock, Irql);
+    WdfWaitLockRelease(D->ControlLock);
+}
+
+static void WriteProgress(MDM_DEVICE *D, const MBIM_CORE_SNAPSHOT *Mbim, const MDM_DATA_SNAPSHOT *Data)
+{
+    HANDLE Key;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(WdfDeviceWdmGetPhysicalDevice(D->Device),
+                                            PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &Key)))
+        return;
+    UNICODE_STRING Name;
+    if (Mbim->RadioWanted != D->Diagnostics.SavedRadioWanted) {
+        RtlInitUnicodeString(&Name, L"MtkMdmRadioOff");
+        ULONG Off = !Mbim->RadioWanted;
+        if (NT_SUCCESS(ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Off, sizeof(Off))))
+            D->Diagnostics.SavedRadioWanted = Mbim->RadioWanted;
+    }
+    RtlInitUnicodeString(&Name, L"MtkMdmMbimDiag");
+    (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, (PVOID)Mbim, sizeof(*Mbim));
+    RtlInitUnicodeString(&Name, L"MtkMdmDataDiag");
+    (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, (PVOID)Data, sizeof(*Data));
+    ZwClose(Key);
+}
+
+static VOID DiagnosticsWork(WDFWORKITEM Item)
+{
+    MDM_DEVICE *D = ModemDevice((WDFDEVICE)WdfWorkItemGetParentObject(Item));
+    MDM_DIAGNOSTICS *Log = &D->Diagnostics;
+    for (;;) {
+        KIRQL Irql;
+        KeAcquireSpinLock(&D->ObjectLock, &Irql);
+        if (!Log->StartPending && !Log->ProgressPending) {
+            Log->Scheduled = FALSE;
+            KeReleaseSpinLock(&D->ObjectLock, Irql);
+            return;
+        }
+        const BOOLEAN Start = Log->StartPending;
+        const BOOLEAN Progress = Log->ProgressPending;
+        const ULONGLONG UptimeMs = Log->StartUptimeMs;
+        const MDM_DIAG Diag = Log->Start;
+        const MBIM_CORE_SNAPSHOT Mbim = Log->Mbim;
+        const MDM_DATA_SNAPSHOT Data = Log->Data;
+        Log->StartPending = Log->ProgressPending = FALSE;
+        KeReleaseSpinLock(&D->ObjectLock, Irql);
+        if (Start) {
+            MdmRecordDpmaif(D, FALSE, UptimeMs, STATUS_PENDING, STATUS_PENDING,
+                            STATUS_PENDING, STATUS_PENDING, STATUS_PENDING);
+            MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &Diag);
+        }
+        if (Progress)
+            WriteProgress(D, &Mbim, &Data);
+    }
 }
 
 static uint64_t NowMs(void)
@@ -890,13 +955,12 @@ static void RunModem(MDM_DEVICE *D)
     WdfWaitLockRelease(D->ControlLock);
     Publish(D);
     /* The modem waits for the exception handshake; the registry can be slow. */
-    if (!NT_SUCCESS(Status))
-        MdmControlException(&D->Control);
-    MdmRecordDpmaif(D, FALSE, NowMs(), STATUS_PENDING, STATUS_PENDING,
-                    STATUS_PENDING, STATUS_PENDING, STATUS_PENDING);
-    Report(D);
-    MdmRecordSmemLayout(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control);
     if (!NT_SUCCESS(Status)) {
+        MdmControlException(&D->Control);
+        MdmRecordDpmaif(D, FALSE, NowMs(), STATUS_PENDING, STATUS_PENDING,
+                        STATUS_PENDING, STATUS_PENDING, STATUS_PENDING);
+        Report(D);
+        MdmRecordSmemLayout(WdfDeviceWdmGetPhysicalDevice(D->Device), &D->Control);
         MdmRecordException(D);
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "MtkMdm: modem startup %#lx\n", Status);
         if (D->Active)
@@ -904,6 +968,9 @@ static void RunModem(MDM_DEVICE *D)
         return;
     }
 
+    /* Linux services its CCCI ports as soon as HS2 arrives. Keep slow
+     * SYSTEM writes off the thread that drains those ports. */
+    QueueReadyRecord(D, NowMs());
     LARGE_INTEGER Poll = {.QuadPart = -(LONGLONG)MDM_POLL_MS * 10000};
     while (D->Active && ServiceModem(D)) {
         RecordProgress(D);
@@ -917,6 +984,8 @@ static void RunModem(MDM_DEVICE *D)
     Fault.Substep = D->Control.Fault == MtkMdEeNone ? MdmDiagSubServiceDataFailed : MdmDiagSubServiceControlFault;
     Fault.BootState = (uint32_t)D->Control.Boot.State;
     MdmControlException(&D->Control);
+    /* A delayed READY write must never overwrite the terminal fault. */
+    WdfWorkItemFlush(D->Diagnostics.Work);
     MdmRecordDiag(WdfDeviceWdmGetPhysicalDevice(D->Device), &Fault);
     MdmRecordException(D);
     /* Stock resets the modem after an exception too (muxreport, libtrm.so). */
@@ -1003,6 +1072,7 @@ static NTSTATUS StopDevice(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     WdfWorkItemFlush(D->ServiceWork);
     InterlockedExchange(&D->Ready, 0); /* not earlier: the thread sets it */
     RecordProgress(D);
+    WdfWorkItemFlush(D->Diagnostics.Work);
     WdfWaitLockAcquire(D->ControlLock, NULL);
     MbimCoreSetModemState(&D->Mbim, MbimModemOff, NowMs());
     WdfWaitLockRelease(D->ControlLock);
@@ -1120,7 +1190,7 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         (void)WdfRegistryQueryULong(Key, &RadioName, &RadioOff);
         WdfRegistryClose(Key);
     }
-    D->MbimSeen.RadioWanted = !RadioOff;
+    D->Diagnostics.SavedRadioWanted = !RadioOff;
     MBIM_CORE_CONFIG Mbim = {.MaxControlTransfer = MDM_CONTROL_MTU, .MaxSessions = MDM_MAX_SESSIONS,
                              .DefaultMtu = MDM_IP_MTU, .HardwareInfo = "MediaTek MT6789",
                              .RadioOff = RadioOff != 0};
@@ -1136,6 +1206,11 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_WORKITEM_CONFIG_INIT(&Work, ServiceWork);
     Work.AutomaticSerialization = FALSE;
     Status = WdfWorkItemCreate(&Work, &Attr, &D->ServiceWork);
+    if (NT_SUCCESS(Status)) {
+        WDF_WORKITEM_CONFIG_INIT(&Work, DiagnosticsWork);
+        Work.AutomaticSerialization = FALSE;
+        Status = WdfWorkItemCreate(&Work, &Attr, &D->Diagnostics.Work);
+    }
     WDF_TIMER_CONFIG Timer;
     WDF_TIMER_CONFIG_INIT_PERIODIC(&Timer, PollTimer, MDM_POLL_MS);
     Timer.AutomaticSerialization = FALSE;
