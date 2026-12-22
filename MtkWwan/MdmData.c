@@ -6,11 +6,11 @@
 #define RX_ENTRIES MTK_DPMAIF_V1_BAT_ENTRIES
 #define TX_ENTRIES MTK_DPMAIF_V1_DRB_ENTRIES
 #define PIT_ENTRIES MTK_DPMAIF_V1_PIT_ENTRIES
-#define TX_SLOTS 128U
-#define TX_STRIDE 1536U
 #define RX_NORMAL 0U
 #define RX_FRAG 1U
 #define CREDIT_PIT 2U
+#define RX_BATCH 16U /* PIT entries between credits */
+#define NO_PACKET MAXUINT16
 
 /* dpmaif_reg_v1.h, non-MT6297, no early-metal workaround. Offsets are
  * relative to ACPI region 2 (AO) and region 3 (PD) of the modem. */
@@ -18,6 +18,12 @@
 #define PD_BAT_ADD 0x104U
 #define PD_PIT_ADD 0x124U
 #define ADD_FRAGMENT 0x00010000U
+/* dpmaif_set_skb_data_to_smem_drb: pd_md_misc register and value that tell
+ * the modem to read the shared uplink rings. */
+#define MD_MISC_UPLINK 0x01cU
+#define UPLINK_KICK 0x03U
+#define UL_NORMAL 0U /* MD_HW_NORMAL_Q */
+#define UL_HIGH 1U   /* MD_HW_HIGH_Q */
 
 static const ULONG RxStride[] = {MTK_DPMAIF_V1_PKT_BUFFER_BYTES, MTK_DPMAIF_V1_FRG_BUFFER_BYTES};
 
@@ -33,10 +39,12 @@ static NTSTATUS Allocate(MDM_DATA *D, ULONG Bytes, MTK_DPMAIF_COMMON_BUFFER *Buf
 NTSTATUS MdmDataPrepare(MDM_DATA *D, PDEVICE_OBJECT Pdo)
 {
     KeInitializeSpinLock(&D->Lock);
+    ExInitializeFastMutex(&D->Service);
     D->Io = (MTK_DPMAIF_HW_IO){D, DpmaifRead32, DpmaifWrite32, PollStep};
-    D->Queues = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*D->Queues) * MDM_MAX_SESSIONS, MDM_DATA_TAG);
-    if (!D->Queues)
+    D->Pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*D->Pool), MDM_DATA_TAG);
+    if (!D->Pool)
         return STATUS_INSUFFICIENT_RESOURCES;
+    D->Queues = D->Pool->Queues;
     NTSTATUS Status = MtkDpmaifWdmDmaInitialize(&D->Dma, Pdo, RX_ENTRIES * RxStride[RX_FRAG]);
     if (NT_SUCCESS(Status))
         Status = Allocate(D, PIT_ENTRIES * MTK_DPMAIF_V1_PIT_ENTRY_BYTES, &D->Pit);
@@ -47,15 +55,36 @@ NTSTATUS MdmDataPrepare(MDM_DATA *D, PDEVICE_OBJECT Pdo)
     }
     for (unsigned I = 0; NT_SUCCESS(Status) && I < MTK_DPMAIF_HW_TX_QUEUES; ++I)
         Status = Allocate(D, TX_ENTRIES * MTK_DPMAIF_V1_DRB_ENTRY_BYTES, &D->Drb[I]);
-    if (NT_SUCCESS(Status))
-        Status = Allocate(D, TX_SLOTS * TX_STRIDE, &D->Tx);
     return Status;
 }
 
-static MTK_DPMAIF_STATUS PostBat(MDM_DATA *D, unsigned Kind, uint32_t Index, uint32_t Buffer)
+/* dpmaif_tx_sw_solution_init and dpmaif_alloc_smem_to_drb: clear the region,
+ * then publish the ring sizes. The caller runs before the modem starts. */
+static BOOLEAN PrepareUplink(MDM_DATA *D, uint32_t *Bytes)
+{
+    const MDM_CONTROL *C = D->Control;
+    const MTK_MD_SMEM_REGION *R = C ? MtkMdSmemFind(&C->Layout, MTK_SMEM_USER_MD_DATA) : NULL;
+    if (!R || !R->Mapped)
+        return FALSE;
+    *Bytes = R->Size;
+    if (R->Size < sizeof(MDM_UL_SHARED) || !C->Shared.Va || R->Size > C->Runtime.SharedBytes ||
+        R->ApAccess < C->Runtime.SharedBase ||
+        R->ApAccess - C->Runtime.SharedBase > C->Runtime.SharedBytes - R->Size)
+        return FALSE;
+    D->Uplink = (MDM_UL_SHARED *)(C->Shared.Va + (size_t)(R->ApAccess - C->Runtime.SharedBase));
+    D->UplinkBus = R->MdView;
+    RtlZeroMemory(D->Uplink, R->Size);
+    RtlZeroMemory(D->Ul, sizeof(D->Ul));
+    for (unsigned Q = 0; Q < MDM_UL_QUEUES; ++Q)
+        D->Uplink->Info[Q].Size = MDM_UL_ENTRIES;
+    return TRUE;
+}
+
+/* Slot Index always points at its own buffer, so the table is written once. */
+static MTK_DPMAIF_STATUS PostBat(MDM_DATA *D, unsigned Kind, uint32_t Index)
 {
     MTK_DPMAIF_BAT Entry = {
-        .BufferAddress = (uint64_t)D->Rx[Kind].LogicalAddress.QuadPart + Buffer * RxStride[Kind],
+        .BufferAddress = (uint64_t)D->Rx[Kind].LogicalAddress.QuadPart + Index * RxStride[Kind],
     };
     uint8_t *Table = D->Bat[Kind].VirtualAddress;
     return MtkDpmaifEncodeBat(&Entry, Table + Index * MTK_DPMAIF_V1_BAT_ENTRY_BYTES,
@@ -84,6 +113,10 @@ int MdmDataStart(MDM_DATA *D)
         Diag->Step = MdmDataDiagAlreadyArmed;
         return -1;
     }
+    if (!PrepareUplink(D, &Diag->Result)) {
+        Diag->Step = MdmDataDiagUplink;
+        return -1;
+    }
     MTK_DPMAIF_QUEUE_CONFIG Config = {
         .PitAddress = (uint64_t)D->Pit.LogicalAddress.QuadPart, .PitEntries = PIT_ENTRIES,
         .RequestBatAddress = (uint64_t)D->Bat[RX_NORMAL].LogicalAddress.QuadPart,
@@ -97,16 +130,22 @@ int MdmDataStart(MDM_DATA *D)
     RtlZeroDeviceMemory(D->Pit.VirtualAddress, D->Pit.Length);
     RtlZeroMemory(&D->Interrupt, sizeof(D->Interrupt));
     RtlZeroMemory(D->Credit, sizeof(D->Credit));
-    D->TxRead = D->TxWrite = D->PitRead = D->AssembleBytes = 0;
-    D->HaveMessage = D->DropPacket = FALSE;
+    D->PitRead = D->FaultStep = D->FaultDetail = D->Reached = 0;
+    D->Packet = NO_PACKET;
+    D->DropPacket = FALSE;
+    D->Channel = 0;
+    for (unsigned I = 0; I < MDM_MAX_SESSIONS; ++I)
+        D->Queues[I].Read = D->Queues[I].Write = 0;
+    for (D->FreePackets = 0; D->FreePackets < MDM_RX_PACKETS; ++D->FreePackets)
+        D->Pool->Free[D->FreePackets] = D->FreePackets;
     InterlockedExchange(&D->PendingUl, 0);
     InterlockedExchange(&D->PendingDl, 0);
     InterlockedExchange(&D->Failed, 0);
     for (unsigned I = 0; I < 2; ++I) {
-        D->BatRead[I] = 0;
         D->BatWrite[I] = RX_ENTRIES - 1;
         for (uint32_t Index = 0; Index < RX_ENTRIES; ++Index) {
-            MTK_DPMAIF_STATUS Result = PostBat(D, I, Index, Index);
+            D->Taken[I][Index] = Index == RX_ENTRIES - 1;
+            MTK_DPMAIF_STATUS Result = PostBat(D, I, Index);
             if (Result != MtkDpmaifSuccess) {
                 Diag->Step = MdmDataDiagEncodeBat;
                 Diag->Result = (uint32_t)Result;
@@ -139,10 +178,14 @@ NTSTATUS MdmDataStop(MDM_DATA *D)
 {
     MDM_DATA_DIAG *Diag = &D->StopDiag;
     RtlZeroMemory(Diag, sizeof(*Diag));
+    Diag->BatKind = D->FaultStep;
+    Diag->BatIndex = D->FaultDetail;
     KIRQL Irql;
+    ExAcquireFastMutex(&D->Service);
     KeAcquireSpinLock(&D->Lock, &Irql);
     InterlockedExchange(&D->Online, 0);
     KeReleaseSpinLock(&D->Lock, Irql);
+    ExReleaseFastMutex(&D->Service);
     if (!D->Armed) {
         Diag->Step = MdmDataDiagNotArmed;
         return STATUS_SUCCESS;
@@ -173,15 +216,25 @@ void MdmDataRelease(MDM_DATA *D)
                 (void)MtkDpmaifWdmFreeCommonBuffer(&D->Dma, &D->Drb[I]);
         if (D->Pit.VirtualAddress)
             (void)MtkDpmaifWdmFreeCommonBuffer(&D->Dma, &D->Pit);
-        if (D->Tx.VirtualAddress)
-            (void)MtkDpmaifWdmFreeCommonBuffer(&D->Dma, &D->Tx);
         if (D->Dma.Ready)
             (void)MtkDpmaifWdmDmaRelease(&D->Dma);
     }
-    if (D->Queues) {
-        ExFreePoolWithTag(D->Queues, MDM_DATA_TAG);
-        D->Queues = NULL;
+    D->Uplink = NULL;
+    D->Queues = NULL;
+    if (D->Pool) {
+        ExFreePoolWithTag(D->Pool, MDM_DATA_TAG);
+        D->Pool = NULL;
     }
+}
+
+static BOOLEAN Fault(MDM_DATA *D, uint32_t Step, uint32_t Detail)
+{
+    if (!InterlockedExchange(&D->Failed, 1)) {
+        D->FaultStep = Step;
+        D->FaultDetail = Detail;
+    }
+    (void)MtkDpmaifV1MaskAll(&D->Io);
+    return FALSE;
 }
 
 /* GSIV 273 is an exclusive level line. While the engine is armed its
@@ -195,149 +248,205 @@ BOOLEAN MdmDataInterrupt(MDM_DATA *D)
     if (!InterlockedCompareExchange(&D->Online, 0, 0))
         return MtkDpmaifV1MaskAll(&D->Io) == MtkDpmaifHwExecSuccess;
     MTK_DPMAIF_V1_ISR_RESULT Result;
-    if (MtkDpmaifV1ServiceInterrupt(&D->Io, &D->Interrupt, &Result) != MtkDpmaifHwExecSuccess) {
-        InterlockedExchange(&D->Failed, 1);
-        return MtkDpmaifV1MaskAll(&D->Io) == MtkDpmaifHwExecSuccess;
+    /* drv1_isr only logs UL errors, MD-not-ready and DL length or MTU errors:
+     * the acknowledged status is not a reason to give up the engine. */
+    if (MtkDpmaifV1ServiceInterrupt(&D->Io, &D->Interrupt, &Result) != MtkDpmaifHwExecSuccess ||
+        Result.Masked) {
+        (void)Fault(D, MdmDataFaultInterrupt, 0);
+        return TRUE;
     }
     InterlockedOr(&D->PendingUl, Result.TxDoneQueues);
     if (Result.RxDone)
         InterlockedExchange(&D->PendingDl, 1);
-    if (Result.Masked || (Result.UlStatus & ~MTK_DPMAIF_V1_UL_QDONE_MASK) ||
-        (Result.DlStatus & ~MTK_DPMAIF_V1_DL_QDONE_MASK))
-        InterlockedExchange(&D->Failed, 1);
-    return Result.Claimed || Result.Masked;
+    return Result.Claimed;
 }
 
-static void PublishCredits(MDM_DATA *D)
+static BOOLEAN PublishCredits(MDM_DATA *D)
 {
-    if (D->Credit[RX_FRAG] && Doorbell(D, PD_BAT_ADD, D->Credit[RX_FRAG], ADD_FRAGMENT))
-        D->Credit[RX_FRAG] = 0;
-    if (D->Credit[RX_NORMAL] && Doorbell(D, PD_BAT_ADD, D->Credit[RX_NORMAL], 0))
-        D->Credit[RX_NORMAL] = 0;
-    if (D->Credit[CREDIT_PIT] && Doorbell(D, PD_PIT_ADD, D->Credit[CREDIT_PIT], 0))
-        D->Credit[CREDIT_PIT] = 0;
+    static const struct { uint8_t Credit; uint16_t Offset; uint32_t Select; } Adds[] = {
+        {RX_FRAG, PD_BAT_ADD, ADD_FRAGMENT}, {RX_NORMAL, PD_BAT_ADD, 0}, {CREDIT_PIT, PD_PIT_ADD, 0},
+    };
+    for (unsigned I = 0; I < RTL_NUMBER_OF(Adds); ++I) {
+        uint32_t *Credit = &D->Credit[Adds[I].Credit];
+        if (*Credit && !AddCount(D, Adds[I].Offset, Adds[I].Select | *Credit))
+            return Fault(D, MdmDataFaultCredit, Adds[I].Offset);
+        *Credit = 0;
+    }
+    return TRUE;
 }
 
-static BOOLEAN CheckIp(const uint8_t *Data, ULONG Bytes)
+/* Length from the IP header, 0 for anything that is not a whole IPv4 or IPv6 packet. */
+static ULONG IpBytes(const uint8_t *Data, ULONG Bytes)
 {
-    if (Bytes < 20U || Bytes > MDM_IP_MTU)
-        return FALSE;
-    ULONG Field = (ULONG)Data[2] << 8 | Data[3];
-    if ((Data[0] >> 4) == 4)
-        return (Data[0] & 0xfU) >= 5 && (Data[0] & 0xfU) * 4U <= Bytes && Field == Bytes;
-    Field = (ULONG)Data[4] << 8 | Data[5];
-    return (Data[0] >> 4) == 6 && Bytes >= 40U && Field == Bytes - 40U;
+    ULONG Total = 0;
+    if (Bytes >= 20U && Data[0] >> 4 == 4 && (Data[0] & 0xfU) >= 5U) {
+        Total = (ULONG)Data[2] << 8 | Data[3];
+        if (Total < (Data[0] & 0xfU) * 4U)
+            return 0;
+    } else if (Bytes >= 40U && Data[0] >> 4 == 6) {
+        Total = 40U + ((ULONG)Data[4] << 8 | Data[5]);
+    }
+    return Total <= Bytes ? Total : 0;
 }
 
-static BOOLEAN CollectPayload(MDM_DATA *D, const MTK_DPMAIF_DATA_PIT *Payload)
+/* The engine returns buffers by id in any order. The slot at the write index
+ * is always empty and goes back once the next one is too, as in
+ * dpmaif_alloc_one_bat_check_next. A linear buffer starts a packet, fragments
+ * continue it. The uncached reads of a batch take longer than a spin lock may
+ * be held (25 us, MSDN "Introduction to Spin Locks"): copy without it. */
+static BOOLEAN TakePayload(MDM_DATA *D, const MTK_DPMAIF_DATA_PIT *Pit)
 {
-    const unsigned Kind = Payload->BufferType ? RX_FRAG : RX_NORMAL;
-    uint32_t Id = Payload->BufferId;
-    if (Id >= RX_ENTRIES || Id != D->BatRead[Kind])
-        return FALSE;
-    MTK_DPMAIF_BAT Entry;
-    const uint8_t *Table = D->Bat[Kind].VirtualAddress;
-    if (MtkDpmaifDecodeBat(Table + Id * MTK_DPMAIF_V1_BAT_ENTRY_BYTES, MTK_DPMAIF_V1_BAT_ENTRY_BYTES,
-                           &Entry) != MtkDpmaifSuccess)
-        return FALSE;
-    const uint64_t Base = (uint64_t)D->Rx[Kind].LogicalAddress.QuadPart, Bus = Payload->DataAddress;
-    if (Bus < Entry.BufferAddress || Bus - Entry.BufferAddress >= RxStride[Kind] ||
-        !Payload->DataLength || Payload->DataLength > RxStride[Kind] - (Bus - Entry.BufferAddress) ||
-        Entry.BufferAddress < Base || Entry.BufferAddress - Base >= D->Rx[Kind].Length)
-        return FALSE;
-    if (!D->DropPacket && Payload->DataLength <= sizeof(D->Assemble) - D->AssembleBytes) {
-        RtlCopyDeviceMemory(D->Assemble + D->AssembleBytes,
-                            (const volatile uint8_t *)D->Rx[Kind].VirtualAddress + (size_t)(Bus - Base),
-                            Payload->DataLength);
-        D->AssembleBytes += Payload->DataLength;
+    const unsigned Kind = Pit->BufferType ? RX_FRAG : RX_NORMAL;
+    const uint32_t Id = Pit->BufferId;
+    if (Id >= RX_ENTRIES || D->Taken[Kind][Id])
+        return Fault(D, MdmDataFaultBuffer, Kind << 16 | Id);
+    if (Kind == RX_NORMAL) {
+        KIRQL Irql;
+        KeAcquireSpinLock(&D->Lock, &Irql);
+        if (D->Packet == NO_PACKET && D->FreePackets)
+            D->Packet = D->Pool->Free[--D->FreePackets];
+        KeReleaseSpinLock(&D->Lock, Irql);
+        if (D->Packet != NO_PACKET)
+            D->Pool->Packets[D->Packet].Length = 0;
+        D->DropPacket = FALSE;
+    }
+    MDM_DATAGRAM *Packet = D->Packet == NO_PACKET ? NULL : &D->Pool->Packets[D->Packet];
+    if (Packet && Pit->DataLength <= RxStride[Kind] && Pit->DataLength <= MDM_IP_MTU - Packet->Length) {
+        RtlCopyDeviceMemory(Packet->Bytes + Packet->Length,
+                            (const volatile uint8_t *)D->Rx[Kind].VirtualAddress + Id * RxStride[Kind],
+                            Pit->DataLength);
+        Packet->Length = (uint16_t)(Packet->Length + Pit->DataLength);
     } else {
         D->DropPacket = TRUE;
     }
-    // Move this consumed buffer into the previous empty BAT slot.
-    uint32_t Buffer = (uint32_t)((Entry.BufferAddress - Base) / RxStride[Kind]);
-    if (PostBat(D, Kind, D->BatWrite[Kind], Buffer) != MtkDpmaifSuccess)
-        return FALSE;
-    D->BatRead[Kind] = (Id + 1) & (RX_ENTRIES - 1U);
-    D->BatWrite[Kind] = (D->BatWrite[Kind] + 1) & (RX_ENTRIES - 1U);
-    ++D->Credit[Kind];
+    D->Taken[Kind][Id] = TRUE;
+    for (uint32_t Next; Next = (D->BatWrite[Kind] + 1U) & (RX_ENTRIES - 1U), D->Taken[Kind][Next];
+         D->BatWrite[Kind] = Next) {
+        D->Taken[Kind][D->BatWrite[Kind]] = FALSE;
+        ++D->Credit[Kind];
+    }
     return TRUE;
 }
 
 static ULONG FinishPacket(MDM_DATA *D)
 {
-    ULONG Ready = 0;
-    if (!D->DropPacket && D->Session < MDM_MAX_SESSIONS && D->Connected[D->Session] &&
-        CheckIp(D->Assemble, D->AssembleBytes)) {
-        MDM_RX_QUEUE *Queue = &D->Queues[D->Session];
-        uint8_t Next = (uint8_t)((Queue->Write + 1U) % MDM_RX_SLOTS);
-        if (Next != Queue->Read) {
-            MDM_DATAGRAM *Datagram = &Queue->Packets[Queue->Write];
-            Datagram->Length = (uint16_t)D->AssembleBytes;
-            RtlCopyMemory(Datagram->Bytes, D->Assemble, Datagram->Length);
-            Queue->Write = Next;
-            ++D->RxPackets;
-            D->RxOctets += Datagram->Length;
-            Ready = 1U << D->Session;
-        }
-    }
-    if (!Ready)
+    MDM_DATAGRAM *Packet = D->Packet == NO_PACKET ? NULL : &D->Pool->Packets[D->Packet];
+    const ULONG Bytes = Packet && !D->DropPacket ? IpBytes(Packet->Bytes, Packet->Length) : 0;
+    ULONG Session = 0, Notify = 0;
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->Lock, &Irql);
+    while (Session < MDM_MAX_SESSIONS && (!D->Connected[Session] || D->Interface[Session] != D->Channel))
+        ++Session;
+    if (!Bytes || Session == MDM_MAX_SESSIONS) {
+        D->Reached |= MdmDataRxDropped;
         ++D->RxDrops;
-    D->AssembleBytes = 0;
-    D->HaveMessage = FALSE;
-    return Ready;
+        D->DropPacket = TRUE;
+    } else {
+        MDM_RX_QUEUE *Queue = &D->Queues[Session];
+        Packet->Length = (uint16_t)Bytes;
+        Queue->Packets[Queue->Write] = D->Packet;
+        Queue->Write = (Queue->Write + 1U) & (MDM_RX_SLOTS - 1U);
+        D->Packet = NO_PACKET;
+        D->Reached |= MdmDataReceived;
+        ++D->RxPackets;
+        D->RxOctets += Bytes;
+        Notify = 1U << Session;
+    }
+    KeReleaseSpinLock(&D->Lock, Irql);
+    return Notify;
 }
 
-ULONG MdmDataService(MDM_DATA *D, BOOLEAN *TxAvailable)
+/* dpmaif_rxq_start_read_from_pit. v1 ignores the message error bit, and the
+ * channel of a message entry stays valid for the packets after it. */
+static BOOLEAN ServiceRx(MDM_DATA *D, ULONG *Notify, BOOLEAN *More)
 {
-    ULONG Notify = 0;
-    KIRQL Irql;
-    *TxAvailable = FALSE;
-    KeAcquireSpinLock(&D->Lock, &Irql);
-    if (!D->Online || D->Failed)
-        goto Exit;
-
     uint32_t Producer;
-    if (!ReclaimTx(D, TxAvailable) ||
-        !DpmaifRead32(D, MtkDpmaifHwRegionAoUl, AO_PIT_PRODUCER, &Producer) ||
-        (Producer & 0xffffU) >= PIT_ENTRIES)
-        goto Fault;
-    Producer &= 0xffffU;
-    for (unsigned Budget = 0; Budget < 64 && D->PitRead != Producer; ++Budget) {
+    if (!DpmaifRead32(D, MtkDpmaifHwRegionAoUl, AO_PIT_PRODUCER, &Producer) ||
+        (Producer &= 0xffffU) >= PIT_ENTRIES)
+        return Fault(D, MdmDataFaultProducer, Producer);
+    KeMemoryBarrier();
+    for (unsigned Budget = RX_BATCH; Budget && D->PitRead != Producer; --Budget) {
         MTK_DPMAIF_V1_PIT Pit;
         if (MtkDpmaifV1PeekPit(D->Pit.VirtualAddress, D->Pit.Length, D->PitRead, Producer,
                                &Pit) != MtkDpmaifSuccess)
-            goto Fault;
+            return Fault(D, MdmDataFaultPit, D->PitRead);
         if (Pit.Kind == MtkDpmaifRxMessage) {
-            if (D->HaveMessage)
-                ++D->RxDrops;
-            D->HaveMessage = TRUE;
-            D->DropPacket = Pit.Entry.Message.Error != 0;
-            D->Session = Pit.Entry.Message.ChannelId;
-            D->AssembleBytes = 0;
+            D->Channel = Pit.Entry.Message.ChannelId;
         } else {
-            if (!D->HaveMessage)
-                D->DropPacket = TRUE;
-            if (!CollectPayload(D, &Pit.Entry.Data))
-                goto Fault;
+            if (!TakePayload(D, &Pit.Entry.Data))
+                return FALSE;
             if (!Pit.Continuation)
-                Notify |= FinishPacket(D);
+                *Notify |= FinishPacket(D);
         }
         D->PitRead = (D->PitRead + 1U) & (PIT_ENTRIES - 1U);
         ++D->Credit[CREDIT_PIT];
     }
-    PublishCredits(D);
-    ULONG Ul = (ULONG)InterlockedExchange(&D->PendingUl, 0);
-    ULONG Dl = D->PitRead == Producer && !D->Credit[CREDIT_PIT] ?
-               (ULONG)InterlockedExchange(&D->PendingDl, 0) : 0;
-    if (MtkDpmaifV1SetInterruptMask(&D->Io, Ul, Dl, 0) != MtkDpmaifHwExecSuccess)
-        goto Fault;
-    goto Exit;
-Fault:
-    InterlockedExchange(&D->Failed, 1);
-    (void)MtkDpmaifV1MaskAll(&D->Io);
-Exit:
-    KeReleaseSpinLock(&D->Lock, Irql);
+    *More = D->PitRead != Producer;
+    return TRUE;
+}
+
+/* dpmaif_smem_release_tx_buffer: Release follows the modem's Read index. */
+static BOOLEAN ReleaseTx(MDM_DATA *D, BOOLEAN *Advanced)
+{
+    const uint64_t Now = KeQueryInterruptTime();
+    for (unsigned Q = 0; Q < MDM_UL_QUEUES; ++Q) {
+        MDM_UL_INFO *Info = &D->Uplink->Info[Q];
+        const uint32_t Read = Info->Read, Release = D->Ul[Q].Release, Mask = MDM_UL_ENTRIES - 1U;
+        if (Read > Mask || ((Read - Release) & Mask) > ((D->Ul[Q].Write - Release) & Mask))
+            return Fault(D, MdmDataFaultUplink, Q << 16 | (Read & 0xffffU));
+        if (Read != Release) {
+            Info->Release = D->Ul[Q].Release = Read;
+            D->Ul[Q].Since = Now;
+            D->Reached |= MdmDataTaken;
+            *Advanced = TRUE;
+        } else if (Read != D->Ul[Q].Write && Now - D->Ul[Q].Since >= MDM_UL_STALL) {
+            D->Reached |= MdmDataStalled;
+        }
+    }
+    return TRUE;
+}
+
+/* One call handles at most one PIT table. Entries that arrive after the ISR
+ * acknowledged QDONE set it again, so unmasking raises the next interrupt. */
+ULONG MdmDataService(MDM_DATA *D, BOOLEAN *TxAvailable)
+{
+    ULONG Notify = 0;
+    BOOLEAN Good = TRUE, More = TRUE;
+    *TxAvailable = FALSE;
+    ExAcquireFastMutex(&D->Service);
+    for (uint32_t Seen = 0; Good && More && Seen < PIT_ENTRIES; Seen += RX_BATCH) {
+        KIRQL Irql;
+        KeAcquireSpinLock(&D->Lock, &Irql);
+        Good = D->Online && !D->Failed && ReleaseTx(D, TxAvailable);
+        KeReleaseSpinLock(&D->Lock, Irql);
+        Good = Good && ServiceRx(D, &Notify, &More) && PublishCredits(D);
+    }
+    if (Good) {
+        const ULONG Ul = (ULONG)InterlockedExchange(&D->PendingUl, 0);
+        const ULONG Dl = (ULONG)InterlockedExchange(&D->PendingDl, 0);
+        if (MtkDpmaifV1SetInterruptMask(&D->Io, Ul, Dl, 0) != MtkDpmaifHwExecSuccess)
+            (void)Fault(D, MdmDataFaultMask, 0);
+    }
+    ExReleaseFastMutex(&D->Service);
     return Notify;
+}
+
+/* Take the oldest datagram of a session off its queue. Lock held. */
+static const MDM_DATAGRAM *PopPacket(MDM_DATA *D, MDM_RX_QUEUE *Queue)
+{
+    const uint16_t Index = Queue->Packets[Queue->Read];
+    Queue->Read = (Queue->Read + 1U) & (MDM_RX_SLOTS - 1U);
+    D->Pool->Free[D->FreePackets++] = Index;
+    return &D->Pool->Packets[Index];
+}
+
+void MdmDataSetInterface(MDM_DATA *D, ULONG Session, ULONG Interface)
+{
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->Lock, &Irql);
+    if (Session < MDM_MAX_SESSIONS)
+        D->Interface[Session] = (uint8_t)Interface;
+    KeReleaseSpinLock(&D->Lock, Irql);
 }
 
 void MdmDataSetSession(MDM_DATA *D, ULONG Session, BOOLEAN Connected)
@@ -347,45 +456,61 @@ void MdmDataSetSession(MDM_DATA *D, ULONG Session, BOOLEAN Connected)
     KIRQL Irql;
     KeAcquireSpinLock(&D->Lock, &Irql);
     D->Connected[Session] = Connected;
-    if (!Connected && D->Queues)
-        D->Queues[Session].Read = D->Queues[Session].Write = 0;
+    if (!Connected && D->Pool)
+        while (D->Queues[Session].Read != D->Queues[Session].Write)
+            (void)PopPacket(D, &D->Queues[Session]);
     KeReleaseSpinLock(&D->Lock, Irql);
 }
 
+/* ccmni_select_queue with ack_prio_en, its default: is_ack_skb sends a SYN, or
+ * a segment without data, FIN and RST, to the high queue when it fits the
+ * modem's 128-byte buffer less the 16-byte CCCI header. */
+static unsigned SelectQueue(const uint8_t *Packet, ULONG Bytes)
+{
+    const BOOLEAN V6 = Packet[0] >> 4 == 6;
+    const ULONG Ip = V6 ? 40U : (Packet[0] & 0xfU) * 4U;
+    if (Bytes > 112U || Bytes < Ip + 20U || Packet[V6 ? 6 : 9] != 6U)
+        return UL_NORMAL;
+    const uint8_t Flags = Packet[Ip + 13U];
+    return (Flags & 0x02U) || (!(Flags & 0x05U) && Bytes == Ip + (Packet[Ip + 12U] >> 4) * 4U) ?
+           UL_HIGH : UL_NORMAL;
+}
+
+/* dpmaif_handle_skb_data and dpmaif_set_skb_data_to_smem_drb for a linear
+ * packet: one message DRB and one data DRB. FALSE means the ring is full. */
 BOOLEAN MdmDataSend(MDM_DATA *D, ULONG Session, const uint8_t *Packet, ULONG Bytes)
 {
     KIRQL Irql;
     BOOLEAN Finished = TRUE;
     KeAcquireSpinLock(&D->Lock, &Irql);
     if (!D->Online || D->Failed || Session >= MDM_MAX_SESSIONS || !D->Connected[Session] ||
-        !CheckIp(Packet, Bytes)) {
+        !Bytes || Bytes > MDM_IP_MTU || IpBytes(Packet, Bytes) != Bytes) {
+        D->Reached |= MdmDataTxDropped;
         ++D->TxDrops;
         goto Exit;
     }
-    const uint32_t Index = D->TxWrite;
-    if (((Index - D->TxRead) & (TX_ENTRIES - 1U)) >= (TX_SLOTS - 1U) * 2U) {
+    const unsigned Q = SelectQueue(Packet, Bytes);
+    const uint32_t Mask = MDM_UL_ENTRIES - 1U, Index = D->Ul[Q].Write, Slot = D->Ul[Q].Buffer;
+    if (((D->Ul[Q].Release - Index - 1U) & Mask) < 2U) {
         Finished = FALSE;
         goto Exit;
     }
-    uint32_t Slot = (Index / 2U) % TX_SLOTS;
-    uint8_t *BytesAt = (uint8_t *)D->Tx.VirtualAddress + Slot * TX_STRIDE;
-    uint8_t *Drb = (uint8_t *)D->Drb[0].VirtualAddress + Index * MTK_DPMAIF_V1_DRB_ENTRY_BYTES;
-    MTK_DPMAIF_TX_MESSAGE Msg = {.Type = 1, .Continuation = 1, .PacketLength = (uint16_t)Bytes,
-                                 .ChannelId = (uint8_t)Session};
-    uint64_t Address = (uint64_t)D->Tx.LogicalAddress.QuadPart + Slot * TX_STRIDE;
-    MTK_DPMAIF_TX_DATA Payload = {.DataLength = (uint16_t)Bytes, .DataAddress = Address,
-                                  .AddressLow = (uint32_t)Address, .AddressExtension = (uint8_t)(Address >> 32)};
-    if (MtkDpmaifEncodeTxMessage(&Msg, Drb, 8) != MtkDpmaifSuccess ||
-        MtkDpmaifEncodeTxData(&Payload, Drb + 8, 8) != MtkDpmaifSuccess) {
-        ++D->TxDrops;
-        goto Exit;
-    }
-    RtlCopyDeviceMemory(BytesAt, Packet, Bytes);
-    if (!Doorbell(D, PD_DRB_ADD, 4, 0)) {
-        Finished = FALSE;
-        goto Exit;
-    }
-    D->TxWrite = (Index + 2U) & (TX_ENTRIES - 1U);
+    uint8_t *Buffer = D->Uplink->Buffer[Q][Slot];
+    const uint64_t Address = D->UplinkBus + (uint64_t)(Buffer - (uint8_t *)D->Uplink);
+    const MTK_DPMAIF_TX_MESSAGE Msg = {.Type = 1, .Continuation = 1, .PacketLength = (uint16_t)Bytes,
+                                       .ChannelId = D->Interface[Session]};
+    const MTK_DPMAIF_TX_DATA Payload = {.DataLength = (uint16_t)Bytes, .DataAddress = Address,
+                                        .AddressLow = (uint32_t)Address, .AddressExtension = (uint8_t)(Address >> 32)};
+    (void)MtkDpmaifEncodeTxMessage(&Msg, D->Uplink->Drb[Q][Index], MTK_DPMAIF_V1_DRB_ENTRY_BYTES);
+    (void)MtkDpmaifEncodeTxData(&Payload, D->Uplink->Drb[Q][(Index + 1U) & Mask], MTK_DPMAIF_V1_DRB_ENTRY_BYTES);
+    RtlCopyMemory(Buffer, Packet, Bytes);
+    KeMemoryBarrier();
+    D->Ul[Q].Buffer = (Slot + 1U) & Mask;
+    D->Uplink->Info[Q].Write = D->Ul[Q].Write = (Index + 2U) & Mask;
+    (void)DpmaifWrite32(D, MtkDpmaifHwRegionPdMdMisc, MD_MISC_UPLINK, UPLINK_KICK);
+    if (D->Ul[Q].Release == Index)
+        D->Ul[Q].Since = KeQueryInterruptTime();
+    D->Reached |= MdmDataSent;
     ++D->TxPackets;
     D->TxOctets += Bytes;
 Exit:
@@ -401,16 +526,35 @@ ULONG MdmDataReceive(MDM_DATA *D, ULONG Session, uint8_t *Packet, ULONG Capacity
     if (D->Online && !D->Failed && Session < MDM_MAX_SESSIONS && D->Connected[Session]) {
         MDM_RX_QUEUE *Queue = &D->Queues[Session];
         if (Queue->Read != Queue->Write) {
-            const MDM_DATAGRAM *Datagram = &Queue->Packets[Queue->Read];
+            const MDM_DATAGRAM *Datagram = PopPacket(D, Queue);
             if (Datagram->Length <= Capacity) {
                 Bytes = Datagram->Length;
                 RtlCopyMemory(Packet, Datagram->Bytes, Bytes);
             } else {
+                D->Reached |= MdmDataRxDropped;
                 ++D->RxDrops;
             }
-            Queue->Read = (uint8_t)((Queue->Read + 1U) % MDM_RX_SLOTS);
         }
     }
     KeReleaseSpinLock(&D->Lock, Irql);
     return Bytes;
+}
+
+void MdmDataGetSnapshot(MDM_DATA *D, MDM_DATA_SNAPSHOT *Snapshot)
+{
+    KIRQL Irql;
+    KeAcquireSpinLock(&D->Lock, &Irql);
+    *Snapshot = (MDM_DATA_SNAPSHOT){
+        .Reached = D->Reached, .TxPackets = (uint32_t)D->TxPackets, .TxDrops = D->TxDrops,
+        .RxPackets = (uint32_t)D->RxPackets, .RxDrops = D->RxDrops, .Channel = D->Channel,
+    };
+    for (unsigned Q = 0; Q < MDM_UL_QUEUES; ++Q) {
+        Snapshot->UlWrite[Q] = D->Ul[Q].Write;
+        Snapshot->UlRead[Q] = D->Ul[Q].Release;
+    }
+    for (unsigned Session = 0; Session < MDM_MAX_SESSIONS; ++Session) {
+        Snapshot->Connected |= (uint32_t)(D->Connected[Session] != 0) << Session;
+        Snapshot->Interface[Session] = D->Interface[Session];
+    }
+    KeReleaseSpinLock(&D->Lock, Irql);
 }
