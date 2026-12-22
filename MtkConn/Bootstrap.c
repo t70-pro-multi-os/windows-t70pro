@@ -691,7 +691,7 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Owner, const MTK_CONN_POWER_INTERFACE 
     if (Status != STATUS_SUCCESS || !Owner->PinsToken) {
         goto Fail;
     }
-    const MTK_CONN_POWER_IO PowerIo = {Owner, ReadPower, WritePower, WaitUs, OrderIo};
+    const MTK_CONN_POWER_IO PowerIo = {Owner, ReadPower, WritePower, WaitUs, OrderIo, Owner->MdDirectBase};
     const MTK_CONN_BOOT_IO BootIo = {
         {Owner, ReadRegister, Digest, WriteEmi}, WriteRegister, StartVcn28
     };

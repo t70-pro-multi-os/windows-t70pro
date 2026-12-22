@@ -293,7 +293,7 @@ static ULONG PowerField(MTK_CONN_REGION Region, ULONG Offset)
     case 0x0c8: return CcifBit;
     case 0x220: case 0x228: return 0x46000U;
     case 0x250: case 0x258: return 0x400U;
-    case 0x380: case 0x388: return 0xfffffU;
+    case 0x380: case 0x388: case MTK_CONN_MD_DIRECT_OFFSET: return 0xfffffU;
     case 0x0f00: return 0x00000800U;
     default: return 0;
     }
@@ -1256,8 +1256,13 @@ int main(int Argc, char **Argv)
         unsigned Chip = Variant == 0 ? 0x6631U : 0x6635U;
         Fresh(Chip);
         Prepare();
+        /* Exercise the full probe, boot, check and stop with both stock ROMs.
+         * The power provider exposes only the low 20 bits. */
+        Device.MdDirectBase = 0x91600000ULL;
+        REG(&Board, BootInfra, MTK_CONN_MD_DIRECT_OFFSET) = 0x5a501234U;
         TrackProgress();
         CHECK(MtkConnStart(&Device, &Power, &Pins, Set) == STATUS_SUCCESS);
+        CHECK(REG(&Board, BootInfra, MTK_CONN_MD_DIRECT_OFFSET) == 0x5a509160U);
         CheckProgress(MtkConnStageCheck, Variant + 1, FALSE);
         CHECK(Device.StartAdie == Chip);
         CHECK(Device.Adie == Chip && MtkConnCheck(&Device) == STATUS_SUCCESS);
@@ -1282,6 +1287,7 @@ int main(int Argc, char **Argv)
         CHECK(!Unmaps && !Frees && PowerRefs == 2 && PinRefs == 2);
         FailPowerRelease = 0;
         Closed();
+        CHECK(REG(&Board, BootInfra, MTK_CONN_MD_DIRECT_OFFSET) == 0x5a501234U);
     }
 
     Fresh(0x6631U);

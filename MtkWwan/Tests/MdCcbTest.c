@@ -4,6 +4,7 @@
  * region table of the T70's LK. */
 #include "../MdCcb.h"
 #include "../MdRuntime.h"
+#include "../../MtkSpm/MdDirect.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -94,6 +95,38 @@ static int LayoutTest(void)
 
     CHECK(MtkLkTagsInit(&View, Block, Used, 3, Tags) == MtkLkTagsOk);
     CHECK(MtkMdSmemInit(&Layout, &View, &Params) == MtkMdSmemOk);
+    /* No cache reservation in this first tag set, even though row 22
+     * exists. The firmware publishes md1_bank4_cache_info separately. */
+    CHECK(!MtkSpmDirectRegion(&Layout));
+    memset(Bytes, 0, sizeof(Bytes));
+    Put(Bytes, 0x90000000U, 8);
+    Put(Bytes + 12, 0x4160000U, 4);
+    Tag("md1_bank4_cache_info", Bytes, 24);
+    CHECK(MtkLkTagsInit(&View, Block, Used, 3, Tags) == MtkLkTagsOk);
+    CHECK(MtkMdSmemInit(&Layout, &View, &Params) == MtkMdSmemOk);
+    MTK_MD_SMEM_REGION *Direct = (MTK_MD_SMEM_REGION *)MtkMdSmemFind(&Layout, MTK_SMEM_USER_RAW_MD_CONSYS);
+    CHECK(Direct && !Direct->Mapped && Direct->Size == 0x2B00000U);
+    CHECK(MtkSpmDirectRegion(&Layout) == 0x91600000U && Direct->MdView == 0x49600000U);
+    MTK_MD_SMEM_REGION Saved = *Direct;
+    Direct->Size = 0;
+    CHECK(!MtkSpmDirectRegion(&Layout));
+    *Direct = Saved;
+    Direct->ApPhys += 0x10000;
+    CHECK(!MtkSpmDirectRegion(&Layout));
+    *Direct = Saved;
+    Direct->ApPhys++;
+    Direct->MdView++;
+    CHECK(!MtkSpmDirectRegion(&Layout));
+    *Direct = Saved;
+    Direct->Size += 0x60001;
+    CHECK(!MtkSpmDirectRegion(&Layout));
+    *Direct = Saved;
+    Layout.CTotal.Size -= 0x60001;
+    CHECK(!MtkSpmDirectRegion(&Layout));
+    Layout.CTotal.Size += 0x60001;
+    Direct->Present = 0;
+    CHECK(!MtkSpmDirectRegion(&Layout));
+    *Direct = Saved;
     const MTK_MD_SMEM_REGION *Control = MtkMdSmemFind(&Layout, MTK_SMEM_USER_RAW_CCB_CTRL);
     CHECK(Control && Control->Mapped && Control->Size == 0x1000 && Control->MdView == 0x4081C000U);
 

@@ -236,9 +236,15 @@ static NTSTATUS ShQueryPower(MTK_SPM_HOST *H,PIO_STACK_LOCATION Stack,SH_LEASE L
         if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_MFG_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
         return MtkSpmGetMfgPower(&H->Spm,(MTK_MFG_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
     }
-    if(Stack->Parameters.QueryInterface.Version!=MTK_CONN_POWER_INTERFACE_VERSION)return STATUS_NOT_SUPPORTED;
-    if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_CONN_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
-    return MtkSpmGetConnPower(&H->Spm,(MTK_CONN_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
+    if(Stack->Parameters.QueryInterface.Version==MTK_CONN_POWER_INTERFACE_VERSION) {
+        if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_CONN_POWER_INTERFACE))return STATUS_BUFFER_TOO_SMALL;
+        return MtkSpmGetConnPower(&H->Spm,(MTK_CONN_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
+    }
+    if(Stack->Parameters.QueryInterface.Version==MTK_CONN_POWER_DIRECT_VERSION) {
+        if(Stack->Parameters.QueryInterface.Size<sizeof(MTK_CONN_POWER_INTERFACE_V2))return STATUS_BUFFER_TOO_SMALL;
+        return MtkSpmGetConnPowerV2(&H->Spm,(MTK_CONN_POWER_INTERFACE_V2 *)Stack->Parameters.QueryInterface.Interface);
+    }
+    return STATUS_NOT_SUPPORTED;
 }
 static void ShPnpWait(MTK_SPM_HOST *H) {
     LARGE_INTEGER Delay;Delay.QuadPart=-10000;

@@ -1873,8 +1873,26 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
     if (!Context->RecordFlushed) ConnFlushRecord(Device);
     Context->RecordFlushed = TRUE;
     *Detail = ConnSoc;
+    /* Keep WCN0 available while an update still has the old SPM0 loaded.
+     * V2 adds a value to the V1 operations. Never probe the register. */
+    MTK_CONN_POWER_INTERFACE_V2 Direct = {0};
     Status = WdfIoTargetQueryForInterface(Context->Targets[ConnSoc], &GUID_MTK_CONN_POWER_INTERFACE_V1,
-                                         &Power.Header, sizeof(Power), MTK_CONN_POWER_INTERFACE_VERSION, NULL);
+                                         &Direct.V1.Header, sizeof(Direct), MTK_CONN_POWER_DIRECT_VERSION, NULL);
+    BOOLEAN Legacy = Status == STATUS_NOT_SUPPORTED;
+    if (Legacy) {
+        Direct.MdDirectBase = 0;
+        Status = WdfIoTargetQueryForInterface(Context->Targets[ConnSoc], &GUID_MTK_CONN_POWER_INTERFACE_V1,
+                                             &Power.Header, sizeof(Power), MTK_CONN_POWER_INTERFACE_VERSION, NULL);
+    } else if (Status == STATUS_SUCCESS) {
+        if (Direct.V1.Header.Size != sizeof(Direct) || Direct.V1.Header.Version != MTK_CONN_POWER_DIRECT_VERSION ||
+            (Direct.MdDirectBase & (MTK_CONN_DIRECT_ALIGN - 1U)) || Direct.MdDirectBase >= MTK_CONN_DIRECT_LIMIT) {
+            ReleaseInterface(&Direct.V1.Header);
+            return STATUS_INVALID_PARAMETER;
+        }
+        Power = Direct.V1;
+        Power.Header.Size = sizeof(Power);
+        Power.Header.Version = MTK_CONN_POWER_INTERFACE_VERSION;
+    }
     if (Status != STATUS_SUCCESS) {
         return ExactStatus(Status);
     }
@@ -1892,6 +1910,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
             // A-die (0 until probed).
             Hardware->Progress = ConnProgress;
             Hardware->ProgressContext = Device;
+            Hardware->MdDirectBase = Direct.MdDirectBase;
             Status = MtkConnStart(Hardware, &Power, &Pins, Context->Firmware.Images);
             Hardware->Progress = NULL;
             Hardware->ProgressContext = NULL;
@@ -1970,6 +1989,7 @@ static NTSTATUS ConnStart(WDFDEVICE Device, ULONG *Detail, BOOLEAN *RetryAcquire
     ReleaseInterface(&Power.Header);
     HANDLE Key;
     if (NT_SUCCESS(ConnRecordKey(WdfDeviceWdmGetPhysicalDevice(Device), KEY_SET_VALUE, &Key))) {
+        ConnRecordDword(Key, L"MtkConnMdDirect", Legacy ? 2U : Direct.MdDirectBase ? 1U : 0U);
         ConnRecordDword(Key, L"MtkConnStartOriginalStatus", (ULONG)Status);
         ConnRecordDword(Key, L"MtkConnStartCleanupStatus", (ULONG)Cleanup);
         ZwClose(Key);

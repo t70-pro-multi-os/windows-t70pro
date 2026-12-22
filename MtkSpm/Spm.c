@@ -27,7 +27,7 @@ static NTSTATUS SpmReady(const MTK_SPM_PROVIDER *S) {
 /* From MtkConnPower.c. The all-ones bus error is tested before masking. */
 enum {
     ConnControl,ConnStatus,ConnStatusSecond,ConnProtect,ConnProtectAck,
-    ConnProtectSecond,ConnProtectSecondAck,ConnGate,ConnEmi,ConnPeripheral,ConnBtifGate,ConnScoIrqMask
+    ConnProtectSecond,ConnProtectSecondAck,ConnGate,ConnEmi,ConnPeripheral,ConnMdDirect,ConnBtifGate,ConnScoIrqMask
 };
 static const struct {
     MTK_CONN_REGION Region;
@@ -43,6 +43,7 @@ static const struct {
     {MtkConnInfra,0x0c8,1u<<28,0},
     {MtkConnInfra,0x380,0xfffff,0},
     {MtkConnInfra,0x388,0xfffff,0},
+    {MtkConnInfra,MTK_CONN_MD_DIRECT_OFFSET,MTK_CONN_MD_DIRECT_MASK,0},
     {MtkConnInfra,MTK_CONN_BTIF_GATE_STATUS,MTK_CONN_BTIF_GATE_MASK,0},
     /* Stock BTCVSD IRQ source mask; only this bit is borrower-owned. */
     {MtkConnInfra,0x0f00U,0x00000800U,0x00000800U}
@@ -58,6 +59,24 @@ static NTSTATUS SpmConnReadMasked(MTK_SPM_PROVIDER *S,MTK_CONN_REGION Region,ULO
 }
 static NTSTATUS SpmConnReadField(MTK_SPM_PROVIDER *S,ULONG Field,PULONG Value) {
     return SpmConnReadMasked(S,SpmConnFields[Field].Region,SpmConnFields[Field].Offset,SpmConnFields[Field].Mask,Value);
+}
+static ULONG SpmConnMdDirectEncoded(const MTK_SPM_PROVIDER *S) {
+    return (ULONG)(S->ConnMdDirectBase>>16)&MTK_CONN_MD_DIRECT_MASK;
+}
+static NTSTATUS SpmConnMdDirectWriteLocked(MTK_SPM_PROVIDER *S,ULONG Value) {
+    const ULONG Mask=MTK_CONN_MD_DIRECT_MASK;
+    if(!S->ConnMdDirectBase || !S->ConnDirectLease)return STATUS_NOT_SUPPORTED;
+    const ULONG Target=SpmConnMdDirectEncoded(S);
+    if((Value&~Mask) || (Value!=S->ConnSaved[ConnMdDirect] && Value!=Target))
+        return STATUS_ACCESS_DENIED;
+    volatile ULONG *Register=SpmConnRegister(S,MtkConnInfra,MTK_CONN_MD_DIRECT_OFFSET);
+    ULONG Live=READ_REGISTER_ULONG(Register);
+    if(Live==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    const ULONG Updated=(Live&~Mask)|Value;
+    if(Updated!=Live)WRITE_REGISTER_ULONG(Register,Updated);
+    Live=READ_REGISTER_ULONG(Register);
+    if(Live==MAXULONG)return STATUS_DEVICE_HARDWARE_ERROR;
+    return (Live&Mask)==Value?STATUS_SUCCESS:STATUS_DEVICE_HARDWARE_ERROR;
 }
 static NTSTATUS SpmConnLease(const MTK_SPM_PROVIDER *S,ULONGLONG Token) {
     NTSTATUS Result=SpmReady(S);
@@ -112,7 +131,7 @@ static void SpmConnOffBarrier(void *Context) {
 static NTSTATUS SpmPrepareConnOff(MTK_SPM_PROVIDER *S) {
     ULONGLONG Counter;
     SPM_CONN_OFF Off={S,KeQueryInterruptTimePrecise(&Counter),STATUS_SUCCESS};
-    const MTK_CONN_POWER_IO Io={&Off,SpmConnOffRead,SpmConnOffWrite,SpmConnOffWait,SpmConnOffBarrier};
+    const MTK_CONN_POWER_IO Io={&Off,SpmConnOffRead,SpmConnOffWrite,SpmConnOffWait,SpmConnOffBarrier,0};
     MTK_CONN_POWER_STATUS Result=MtkConnPowerPrepareOff(&Io);
     if(Result==MtkConnPowerNotReady) {
         /* On without an owner. Stock uses the domain in any state it finds
@@ -134,7 +153,7 @@ static NTSTATUS SpmPrepareConnOff(MTK_SPM_PROVIDER *S) {
     }
 }
 
-static NTSTATUS NTAPI SpmConnAcquire(PVOID Context,ULONGLONG EmiBase,PULONGLONG Token) {
+static NTSTATUS SpmConnAcquireCore(PVOID Context,ULONGLONG EmiBase,PULONGLONG Token,BOOLEAN Direct) {
     MTK_SPM_PROVIDER *S=Context;
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
     if(!SpmRange(Token,sizeof(*Token)) || SpmOverlap(S,sizeof(*S),Token,sizeof(*Token)) ||
@@ -147,16 +166,27 @@ static NTSTATUS NTAPI SpmConnAcquire(PVOID Context,ULONGLONG EmiBase,PULONGLONG 
     if(S->ConnGeneration==UINT64_MAX)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
     Result=SpmPrepareConnOff(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
     for(ULONG Field=0;Field<MTK_SPM_CONN_FIELDS;Field++) {
+        if(Field==ConnMdDirect && (!Direct || !S->ConnMdDirectBase)) {
+            S->ConnSaved[Field]=0;
+            continue;
+        }
         Result=SpmConnReadField(S,Field,&S->ConnSaved[Field]);
         if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
         if(Field<ConnGate && S->ConnSaved[Field]!=SpmConnFields[Field].OffValue)
             return SpmUnlock(S,STATUS_DEVICE_BUSY);
     }
     S->ConnEmiBase=EmiBase;
+    S->ConnDirectLease=Direct && S->ConnMdDirectBase!=0;
     S->ConnToken=++S->ConnGeneration;
     S->Lifetime.Reference(S->Lifetime.Context);
     *Token=S->ConnToken;
     return SpmUnlock(S,STATUS_SUCCESS);
+}
+static NTSTATUS NTAPI SpmConnAcquire(PVOID Context,ULONGLONG EmiBase,PULONGLONG Token) {
+    return SpmConnAcquireCore(Context,EmiBase,Token,FALSE);
+}
+static NTSTATUS NTAPI SpmConnAcquireV2(PVOID Context,ULONGLONG EmiBase,PULONGLONG Token) {
+    return SpmConnAcquireCore(Context,EmiBase,Token,TRUE);
 }
 static NTSTATUS NTAPI SpmConnRead(PVOID Context,ULONGLONG Token,MTK_CONN_REGION Region,ULONG Offset,PULONG Value) {
     MTK_SPM_PROVIDER *S=Context;
@@ -167,10 +197,23 @@ static NTSTATUS NTAPI SpmConnRead(PVOID Context,ULONGLONG Token,MTK_CONN_REGION 
     if(Region==MtkConnSpm && Offset==0)
         return SpmUnlock(S,SpmConnReadMasked(S,Region,Offset,0xffff,Value));
     for(ULONG Field=0;Field<MTK_SPM_CONN_FIELDS;Field++) {
-        if(Region==SpmConnFields[Field].Region && Offset==SpmConnFields[Field].Offset)
+        if(Region==SpmConnFields[Field].Region && Offset==SpmConnFields[Field].Offset) {
+            if(Field==ConnMdDirect)return SpmUnlock(S,STATUS_ACCESS_DENIED);
             return SpmUnlock(S,SpmConnReadField(S,Field,Value));
+        }
     }
     return SpmUnlock(S,STATUS_ACCESS_DENIED);
+}
+static NTSTATUS NTAPI SpmConnReadV2(PVOID Context,ULONGLONG Token,MTK_CONN_REGION Region,ULONG Offset,PULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(Region!=MtkConnInfra || Offset!=MTK_CONN_MD_DIRECT_OFFSET)
+        return SpmConnRead(Context,Token,Region,Offset,Value);
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Value,sizeof(*Value)) || SpmOverlap(S,sizeof(*S),Value,sizeof(*Value)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmConnLease(S,Token);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(!S->ConnMdDirectBase || !S->ConnDirectLease)return SpmUnlock(S,STATUS_NOT_SUPPORTED);
+    return SpmUnlock(S,SpmConnReadField(S,ConnMdDirect,Value));
 }
 static BOOLEAN SpmConnAlias(ULONG Offset,ULONG Value) {
     switch(Offset) {
@@ -277,11 +320,20 @@ static NTSTATUS NTAPI SpmConnWrite(PVOID Context,ULONGLONG Token,MTK_CONN_REGION
     WRITE_REGISTER_ULONG(Register,(Live&~Mask)|Value);
     return SpmUnlock(S,STATUS_SUCCESS);
 }
+static NTSTATUS NTAPI SpmConnWriteV2(PVOID Context,ULONGLONG Token,MTK_CONN_REGION Region,ULONG Offset,ULONG Value) {
+    MTK_SPM_PROVIDER *S=Context;
+    if(Region!=MtkConnInfra || Offset!=MTK_CONN_MD_DIRECT_OFFSET)
+        return SpmConnWrite(Context,Token,Region,Offset,Value);
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    Result=SpmConnLease(S,Token);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    return SpmUnlock(S,SpmConnMdDirectWriteLocked(S,Value));
+}
 static NTSTATUS NTAPI SpmConnRelease(PVOID Context,ULONGLONG Token) {
     MTK_SPM_PROVIDER *S=Context;
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
     Result=SpmConnLease(S,Token);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
     for(ULONG Field=0;Field<MTK_SPM_CONN_FIELDS;Field++) {
+        if(Field==ConnMdDirect && !S->ConnDirectLease)continue;
         ULONG Live;
         Result=SpmConnReadField(S,Field,&Live);
         if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
@@ -289,6 +341,7 @@ static NTSTATUS NTAPI SpmConnRelease(PVOID Context,ULONGLONG Token) {
     }
     MTK_SPM_LIFETIME Life=S->Lifetime;
     S->ConnToken=0;
+    S->ConnDirectLease=FALSE;
     SpmUnlock(S,STATUS_SUCCESS);
     Life.Dereference(Life.Context);
     return STATUS_SUCCESS;
@@ -327,6 +380,24 @@ NTSTATUS MtkSpmGetConnPower(MTK_SPM_PROVIDER *S,MTK_CONN_POWER_INTERFACE *Out) {
     MTK_CONN_POWER_INTERFACE Interface={
         {sizeof(Interface),MTK_CONN_POWER_INTERFACE_VERSION,S,SpmConnReference,SpmConnDereference},
         SpmConnAcquire,SpmConnRead,SpmConnWrite,SpmConnRelease
+    };
+    SpmConnHold(S);
+    *Out=Interface;
+    return SpmUnlock(S,STATUS_SUCCESS);
+}
+NTSTATUS MtkSpmGetConnPowerV2(MTK_SPM_PROVIDER *S,MTK_CONN_POWER_INTERFACE_V2 *Out) {
+    NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
+    if(S->Quarantined || S->ReferenceFault)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(S->ConnReferences==MAXLONG)return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
+    MTK_CONN_POWER_INTERFACE_V2 Interface={
+        {
+            {sizeof(Interface),MTK_CONN_POWER_DIRECT_VERSION,S,SpmConnReference,SpmConnDereference},
+            SpmConnAcquireV2,SpmConnReadV2,SpmConnWriteV2,SpmConnRelease
+        },
+        S->ConnMdDirectBase
     };
     SpmConnHold(S);
     *Out=Interface;
@@ -1259,11 +1330,15 @@ NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *S,const CM_RESOURCE_LIST *Raw,const CM_RE
             return SpmUnlock(S,STATUS_INSUFFICIENT_RESOURCES);
         }
     }
+    ULONGLONG MdDirectBase=MtkSpmMdDirectBase();
+    S->ConnMdDirectBase=MdDirectBase<MTK_CONN_DIRECT_LIMIT &&
+                        (MdDirectBase&(MTK_CONN_DIRECT_ALIGN-1U))==0 ? MdDirectBase : 0;
+    S->ConnDirectLease=FALSE;
     S->Started=1;S->Stopping=0;S->Suspended=0;
     return SpmUnlock(S,STATUS_SUCCESS);
 }
 static int SpmIdle(const MTK_SPM_PROVIDER *S) {
-    return !S->ConnReferences && !S->ConnToken && !S->MfgReferences && !S->MfgToken &&
+    return !S->ConnReferences && !S->ConnToken && !S->ConnDirectLease && !S->MfgReferences && !S->MfgToken &&
         !S->MdReferences && !S->MdToken && !S->CamReferences && !S->CamToken && !S->CamEntered &&
         !S->VcodecReferences && !S->VcodecToken && !S->VcodecEntered && !S->VcodecParent && !S->VcodecQuarantined &&
         !S->VcodecGceSaved && !S->VcodecGceActive &&
@@ -1303,7 +1378,7 @@ NTSTATUS MtkSpmWithdraw(MTK_SPM_PROVIDER *S) {
     InterlockedExchange(&S->Removed,1);
     ULONG Revoked=(S->ConnToken?1u:0u)+(S->MfgToken?1u:0u)+(S->CamToken?1u:0u)+(S->VcodecToken?1u:0u)+(S->MdToken?1u:0u);
     MTK_SPM_LIFETIME Life=S->Lifetime;
-    S->ConnToken=0;S->MfgToken=0;S->CamToken=0;S->VcodecToken=0;S->VcodecParent=0;S->MdToken=0;
+    S->ConnToken=0;S->ConnDirectLease=FALSE;S->MfgToken=0;S->CamToken=0;S->VcodecToken=0;S->VcodecParent=0;S->MdToken=0;
     /* Revoke without touching hardware after withdrawal; the mappings stay
        until references drain, but no client may perform a late GCE restore. */
     S->VcodecGceSaved=0;S->VcodecGceActive=0;

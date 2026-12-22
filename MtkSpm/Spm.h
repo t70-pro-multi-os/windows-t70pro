@@ -12,7 +12,7 @@
 #define MTK_SPM_REQUIRED_REGIONS 4u
 #define MTK_SPM_DVFSRC_REGION MTK_SPM_REQUIRED_REGIONS
 #define MTK_SPM_REGIONS 5u
-#define MTK_SPM_CONN_FIELDS 12u
+#define MTK_SPM_CONN_FIELDS 13u
 typedef struct {void *Context;void (*Reference)(void *);void (*Dereference)(void *);} MTK_SPM_LIFETIME;
 /* The one Windows owner of the shared MT6789 SPM, INFRACFG_AO, TOPCKGEN and
    APMIXED pages. It publishes the CONN power lease (MtkConn), the exclusive
@@ -28,7 +28,8 @@ typedef struct {
     KMUTEX PmicMutex; /* serializes all PMIC client calls in this provider */
     PKTHREAD AccessThread; /* thread inside the entered MFG, CAM or codec lease */
     LONG ConnReferences;
-    ULONGLONG ConnGeneration,ConnToken,ConnEmiBase;
+    ULONGLONG ConnGeneration,ConnToken,ConnEmiBase,ConnMdDirectBase;
+    BOOLEAN ConnDirectLease;
     ULONG ConnSaved[MTK_SPM_CONN_FIELDS];
     LONG MfgReferences;
     ULONGLONG MfgGeneration,MfgToken;
@@ -52,6 +53,8 @@ typedef struct {
 NTSTATUS MtkSpmInitialize(MTK_SPM_PROVIDER *,const MTK_SPM_LIFETIME *);
 NTSTATUS MtkSpmStart(MTK_SPM_PROVIDER *,const CM_RESOURCE_LIST *,const CM_RESOURCE_LIST *);
 NTSTATUS MtkSpmGetConnPower(MTK_SPM_PROVIDER *,MTK_CONN_POWER_INTERFACE *);
+NTSTATUS MtkSpmGetConnPowerV2(MTK_SPM_PROVIDER *,MTK_CONN_POWER_INTERFACE_V2 *);
+ULONGLONG MtkSpmMdDirectBase(void);
 NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *,MTK_MFG_POWER_INTERFACE *);
 NTSTATUS MtkSpmGetCamPower(MTK_SPM_PROVIDER *,MTK_CAM_POWER_INTERFACE *);
 NTSTATUS MtkSpmGetVcodecPower(MTK_SPM_PROVIDER *,USHORT Version,MTK_VCODEC_POWER_INTERFACE *);

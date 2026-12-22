@@ -113,6 +113,12 @@ static ULONG MockDbgPrint(ULONG Component,ULONG Level,PCSTR Format,...) {
 #define ZwSetValueKey MockDiagSet
 #define ZwClose MockDiagClose
 #define DbgPrintEx MockDbgPrint
+static ULONGLONG TestMdDirectBaseValue;
+static ULONG TestMdDirectBaseCalls;
+ULONGLONG MtkSpmMdDirectBase(void) {
+    ++TestMdDirectBaseCalls;
+    return TestMdDirectBaseValue;
+}
 #include "Spm.c"
 #include "Host.c"
 #include "../../Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c"
@@ -312,7 +318,7 @@ static void ConnModelWrite(ULONG Space,ULONG Offset,ULONG Value) {
         }
         else {R[0x250/4]&=~Value;R[0x258/4]&=~Value;}
         break;
-    case 0x380:case 0x388:
+    case 0x380:case 0x388:case 0x39c:
         CHECK(!((R[Offset/4]^Value)&~0xfffffu));R[Offset/4]=Value;break;
     case 0xc14:
         CHECK(!Value);R[Offset/4]=0;break;
@@ -580,6 +586,8 @@ static void BuildLists(ULONG Rotation,BOOLEAN Reverse) {
     }
 }
 static void ResetAll(void) {
+    TestMdDirectBaseValue=0;
+    TestMdDirectBaseCalls=0;
     RtlZeroMemory(&Driver,sizeof(Driver));RtlZeroMemory(&Extension,sizeof(Extension));
     RtlZeroMemory(&Device,sizeof(Device));RtlZeroMemory(&Pdo,sizeof(Pdo));RtlZeroMemory(&Lower,sizeof(Lower));
     Driver.DriverExtension=&Extension;Pdo.DeviceType=FILE_DEVICE_CONTROLLER;
@@ -938,7 +946,7 @@ static void ConnColdLease(void) {
           Infra[0x250/4]==0x0400 && Infra[0x258/4]==0x11df0400);
 
     CONN_CLIENT Client={Iface,Token};
-    const MTK_CONN_POWER_IO Io={&Client,ClientRead,ClientWrite,ClientWait,ClientBarrier};
+    const MTK_CONN_POWER_IO Io={&Client,ClientRead,ClientWrite,ClientWait,ClientBarrier,0};
     MTK_CONN_POWER Power;
     CHECK(MtkConnPowerInit(&Power,&Io)==MtkConnPowerOk);
     CHECK(MtkConnPowerStart(&Power,Base,MTK_CONN_EMI_SIZE)==MtkConnPowerOk);
@@ -946,6 +954,47 @@ static void ConnColdLease(void) {
     CHECK(Iface.Release(Context,Token)==STATUS_SUCCESS && DeviceRefs==1);
     CHECK(Infra[0x220/4]==0x46000 && Infra[0x250/4]==0x400 && Spm[0x304/4]==0x12);
     Iface.Header.InterfaceDereference(Context);
+    CHECK(Pnp(IRP_MN_REMOVE_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
+    RunWork();
+    CHECK(Deleted && !MapMask && !DeviceRefs);
+}
+
+static void ConnDirectPath(void) {
+    const GUID *Guid=&GUID_MTK_CONN_POWER_INTERFACE_V1;
+    const ULONGLONG EmiBase=0x51000000;
+    const ULONG Offset=MTK_CONN_MD_DIRECT_OFFSET;
+    ResetAll();
+    TestMdDirectBaseValue=0x91600000ULL;
+    AddAndStart();
+    ConnFixture();
+    MTK_CONN_POWER_INTERFACE_V2 I={0};
+    CHECK(TestMdDirectBaseCalls==1);
+    CHECK(Query(Guid,MTK_CONN_POWER_DIRECT_VERSION,sizeof(I),&I.V1.Header)==STATUS_SUCCESS);
+    CHECK(I.V1.Header.Version==MTK_CONN_POWER_DIRECT_VERSION && I.V1.Header.Size==sizeof(I) &&
+          I.MdDirectBase==TestMdDirectBaseValue);
+    void *Context=I.V1.Header.Context;
+    CONN_CLIENT Client={I.V1,0};
+    ULONG *Reg=&Regs[1][Offset/4],Value=0;
+    *Reg=0x5a502345;
+    CHECK(I.V1.Acquire(Context,EmiBase,&Client.Token)==STATUS_SUCCESS);
+    CHECK(I.V1.Read(Context,Client.Token,MtkConnInfra,Offset,&Value)==STATUS_SUCCESS && Value==0x2345);
+    CHECK(I.V1.Write(Context,Client.Token,MtkConnInfra,Offset,0x9161)==STATUS_ACCESS_DENIED);
+    CHECK(I.V1.Write(Context,Client.Token,MtkConnInfra,Offset,0x80009160)==STATUS_ACCESS_DENIED);
+    CHECK(*Reg==0x5a502345);
+    MTK_CONN_POWER_IO Io={&Client,ClientRead,ClientWrite,ClientWait,ClientBarrier,I.MdDirectBase};
+    MTK_CONN_POWER Core;
+    CHECK(MtkConnPowerInit(&Core,&Io)==MtkConnPowerOk);
+    CHECK(MtkConnPowerStart(&Core,EmiBase,MTK_CONN_EMI_SIZE)==MtkConnPowerOk);
+    CHECK(*Reg==0x5a509160 && MtkConnPowerCheck(&Core)==MtkConnPowerOk);
+    CHECK(MtkConnPowerStop(&Core)==MtkConnPowerOk && *Reg==0x5a502345);
+    CHECK(I.V1.Release(Context,Client.Token)==STATUS_SUCCESS && !Store->Spm.ConnDirectLease);
+    CHECK(I.V1.Acquire(Context,EmiBase,&Client.Token)==STATUS_SUCCESS && Store->Spm.ConnDirectLease);
+    ULONG Reads=HardwareReads,Writes=HardwareWrites;
+    CHECK(Pnp(IRP_MN_SURPRISE_REMOVAL,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(!Store->Spm.ConnDirectLease && !Store->Spm.ConnToken);
+    CHECK(I.V1.Read(Context,Client.Token,MtkConnInfra,Offset,&Value)==STATUS_DEVICE_REMOVED);
+    CHECK(HardwareReads==Reads && HardwareWrites==Writes);
+    I.V1.Header.InterfaceDereference(Context);
     CHECK(Pnp(IRP_MN_REMOVE_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
     RunWork();
     CHECK(Deleted && !MapMask && !DeviceRefs);
@@ -964,7 +1013,8 @@ static void ConnLifecycle(void) {
     GUID Other=GUID_MTK_CONN_POWER_INTERFACE_V1;Other.Data1++;
     CHECK(Query(&Other,1,Bytes,(PINTERFACE)&Client.Interface)==STATUS_NOT_SUPPORTED);
     CHECK(PassIrp.IoStatus.Information==123);
-    CHECK(Query(Guid,2,Bytes,(PINTERFACE)&Client.Interface)==STATUS_NOT_SUPPORTED && !DeviceRefs);
+    CHECK(Query(Guid,3,Bytes,(PINTERFACE)&Client.Interface)==STATUS_NOT_SUPPORTED && !DeviceRefs);
+    CHECK(Query(Guid,2,Bytes,(PINTERFACE)&Client.Interface)==STATUS_BUFFER_TOO_SMALL && !DeviceRefs);
     CHECK(Query(Guid,1,Bytes-1,(PINTERFACE)&Client.Interface)==STATUS_BUFFER_TOO_SMALL && !DeviceRefs);
     CHECK(Query(Guid,1,Bytes,0)==STATUS_INVALID_PARAMETER && !DeviceRefs);
     CHECK(Query(Guid,1,Bytes,(PINTERFACE)&Client.Interface)==STATUS_SUCCESS && DeviceRefs==1 &&
@@ -1019,7 +1069,7 @@ static void ConnLifecycle(void) {
     CHECK(Interface->Write(Context,Token,MtkConnInfra,0xc14,0)==STATUS_SUCCESS && !Infra[0xc14/4]);
     /* The real stock CONN bring-up core drives the leased interface. */
     MTK_CONN_POWER PowerCore;
-    MTK_CONN_POWER_IO Io={&Client,ClientRead,ClientWrite,ClientWait,ClientBarrier};
+    MTK_CONN_POWER_IO Io={&Client,ClientRead,ClientWrite,ClientWait,ClientBarrier,0};
     CHECK(MtkConnPowerInit(&PowerCore,&Io)==MtkConnPowerOk);
     CHECK(MtkConnPowerStart(&PowerCore,EmiBase,MTK_CONN_EMI_SIZE)==MtkConnPowerOk && MtkConnPowerCheck(&PowerCore)==MtkConnPowerOk);
     CHECK(Spm[0x304/4]==0x8800000d && Spm[0x16c/4]==0x00200002 && Spm[0x170/4]==0x00400002);
@@ -1998,7 +2048,7 @@ static void MdLease(void) {
     CHECK(Regs[2][0]==0x00000f00 && Regs[2][0xe0/4]==0x01010101 && Regs[2][0x008/4]==(1u<<24));
     CHECK(MdHifReset(&Client)==STATUS_SUCCESS && MdResetPulses==6 && Regs[1][0x154/4]==(1u<<8));
     MTK_CONN_POWER PowerCore;
-    MTK_CONN_POWER_IO Io={&Conn,ClientRead,ClientWrite,ClientWait,ClientBarrier};
+    MTK_CONN_POWER_IO Io={&Conn,ClientRead,ClientWrite,ClientWait,ClientBarrier,0};
     CHECK(MtkConnPowerInit(&PowerCore,&Io)==MtkConnPowerOk);
     CHECK(MtkConnPowerStart(&PowerCore,0x51000000,MTK_CONN_EMI_SIZE)==MtkConnPowerOk);
     CHECK(Regs[0][0x304/4]==0x8800000d && Regs[0][0x16c/4]==0x00200003 && Regs[0][0x300/4]==0xa5a50017);
@@ -2058,6 +2108,7 @@ int TestMain(void) {
     Validation();if(Failure)return (int)Failure;
     ResourceCases();if(Failure)return (int)Failure;
     ConnColdLease();if(Failure)return (int)Failure;
+    ConnDirectPath();if(Failure)return (int)Failure;
     ConnLifecycle();if(Failure)return (int)Failure;
     MfgLease();if(Failure)return (int)Failure;
     CamLease();if(Failure)return (int)Failure;

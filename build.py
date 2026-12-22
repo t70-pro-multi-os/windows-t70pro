@@ -103,6 +103,11 @@ elif spm:
     sources=[w/'MtkSpm/Entry.c',w/'MtkSpm/Host.c',w/'MtkSpm/Spm.c',w/'MtkSpm/PmicPrm.c',w/'MtkSpm/PmicService.c',w/'MtkSpm/PrmSession.c',w/'MtkSpm/PmicLease.c',w/'MtkSpm/RtcEventsPrm.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/MtkStpCoreLib/MtkConnPower.c',
              root/'Silicon/MediaTek/MediaTekPkg/Library/StockPowerCoreLib/MtkGaugeCore.c']
+    md_tables = ['MdCcb', 'MdSmem', 'LkCcciTags', 'MdRuntime']
+    sources += [w/'MtkSpm/MdDirect.c', *[w/'MtkWwan'/(name+'.c') for name in md_tables]]
+    direct_headers = [w/'MtkSpm/MdDirect.h', *[w/'MtkWwan'/(name+'.h') for name in md_tables],
+                      root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkCcciMemoryHandoff.h',
+                      root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkCcciRuntimeHandoff.h']
     driver_name='MtkSpm'
     inf_source=w/'MtkSpm/MtkSpm.inf'
 elif battery:
@@ -909,7 +914,7 @@ if '--test' in sys.argv and spm:
         '--production-source',str(w/'MtkSpm/PmicLease.c'),
         '--production-source',str(w/'MtkSpm/RtcEventsPrm.c'),
         '--test-source',str(session_source)],check=True)
-    checked=[*sources,source,client_source,service_source,session_source,w/'MtkSpm/PmicClient.c',w/'MtkSpm/PmicInterface.h',
+    checked=[*sources,*direct_headers,source,client_source,service_source,session_source,w/'MtkSpm/PmicClient.c',w/'MtkSpm/PmicInterface.h',
              w/'MtkSpm/Spm.h',w/'MtkSpm/Host.h',w/'MtkSpm/Result.h',w/'MtkSpm/PrmSession.h',
              w/'MtkSpm/ResourceList.h',w/'MtkSpm/ConnPowerInterface.h',w/'MtkSpm/MfgPowerInterface.h',w/'MtkSpm/CamPowerInterface.h',
              w/'MtkSpm/VcodecPowerInterface.h',w/'MtkSpm/MdPowerInterface.h',w/'MtkSpm/PmicPrm.h',w/'MtkSpm/PmicPrmHostShim.h',inf_source,
@@ -1092,7 +1097,7 @@ elif display: source_files += [w/'MtkDisplay/Framebuffer.h',w/'MtkDisplay/Backli
                                w/'MtkDisplay/upstream.json',w/'MtkDisplay/bdd_errorlog.hxx',w/'MtkSpm/ResourceList.h']
 elif sd: source_files += [w/'MtkSd'/name for name in ('SdCommand.h','SdDma.h','SdHost.h','SdPower.h')]
 elif ufs_power: source_files += [w/'MtkUfsPower/PrmClient.h',root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkUfsPower.h']
-elif spm: source_files += [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','PmicPrm.h','PmicPrmHostShim.h','PmicInterface.h',
+elif spm: source_files += direct_headers + [w/'MtkSpm'/name for name in ('Spm.h','Host.h','Result.h','ResourceList.h','ConnPowerInterface.h','MfgPowerInterface.h','CamPowerInterface.h','VcodecPowerInterface.h','MdPowerInterface.h','PmicPrm.h','PmicPrmHostShim.h','PmicInterface.h',
     'PmicLease.h','RtcEventsPrm.h','PrmSession.h')]+[
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkConnPower.h',
     root/'Silicon/MediaTek/MediaTekPkg/Include/Library/MtkPmicBroker.h',

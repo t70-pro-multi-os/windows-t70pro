@@ -217,9 +217,15 @@ and provides a contiguous 5 MiB firmware reservation aligned to 16 MiB below
 windows before enabling CCIF4, and restores the previous fields after
 power-off. A timeout leaves the firmware reservation pinned until Stop
 succeeds. Bluetooth, Wi-Fi and other CONN users must be drained before shutdown.
-The third stock window, INFRACFG 0x39c for memory shared with the modem, stays
-as firmware left it: stock writes it only when the modem driver reports such
-memory.
+For the third window SPM0 reads the firmware's reserved CCCI records and
+decodes the LK tables with the modem driver's parser. As in MT6789
+`consys_emi_set_remapping_reg` and `get_smem_phy_start_addr`, a nonempty
+`RAW_MD_CONSYS` region supplies the AP physical address. The WCN0 power
+sequence puts bits 35 through 16 into INFRACFG 0x39c bits 19 through 0,
+and restores the inherited field at shutdown. The AP never maps this
+region here. Without a validated region or with a V1 power provider,
+WCN0 leaves the register alone.
+
 Run the SPM and INFRACFG model on the builder from the repository root:
 
 ```sh

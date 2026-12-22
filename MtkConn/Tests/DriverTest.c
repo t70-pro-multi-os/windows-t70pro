@@ -32,6 +32,8 @@ static unsigned Pdos[5], PdoRefs[5], InterfaceRefs[ConnProviderCount];
 static unsigned DriverObject, Init, Lock, WlanStopLock;
 static unsigned Invalidations, Failures, Starts, Stops, Releases, Loads, Frees;
 static BOOLEAN ReadyTimerArmed, ReadyLink;
+static BOOLEAN LegacySpm;
+static ULONGLONG DirectBase;
 static BOOLEAN NoGpio, DuplicateSoc, FailGpioQuery, FailFirmware, FailStop, FailScoInterruptCreate;
 static BOOLEAN LateLnaAvailable, LoseProviderDuringLnaQuery;
 static unsigned LateLnaQueries, LateLnaAttaches;
@@ -98,7 +100,7 @@ static unsigned EmiHandoffReads;
  * written any later state as well. */
 typedef struct {
     BOOLEAN Recorded;
-    ULONG Record[3], DurableRecord[3], Interrupted, PmicRecord[4], FailureRecord[2], WlanEmiStatus;
+    ULONG Record[3], DurableRecord[3], Interrupted, PmicRecord[4], FailureRecord[2], WlanEmiStatus, MdDirect;
     ULONG LeaseRecord[6];
     ULONG ResetRecord[2];
     unsigned Writes, Flushes;
@@ -707,7 +709,13 @@ NTSTATUS WdfIoTargetQueryForInterface(WDFIOTARGET Handle, const GUID *Id, INTERF
 {
     TARGET *Target = Handle;
     assert(Target->Created && Target->Open && Lock == 0 && !Specific);
-    assert(Version == 1);
+    if (Version == MTK_CONN_POWER_DIRECT_VERSION) {
+        assert(Target->Index == ConnSoc && Size == sizeof(MTK_CONN_POWER_INTERFACE_V2));
+        if (LegacySpm) return STATUS_NOT_SUPPORTED;
+        ((MTK_CONN_POWER_INTERFACE_V2 *)Interface)->MdDirectBase = DirectBase;
+    } else {
+        assert(Version == 1 && (Target->Index != ConnSoc || LegacySpm));
+    }
     if (memcmp(Id, &GUID_MTK_GPS_LNA_INTERFACE_V1, sizeof(*Id)) == 0) {
         assert(Target->Index == ConnGpio && Size == sizeof(MTK_GPS_LNA_INTERFACE));
         ++LateLnaQueries;
@@ -725,7 +733,7 @@ NTSTATUS WdfIoTargetQueryForInterface(WDFIOTARGET Handle, const GUID *Id, INTERF
     }
     Observe();
     if (Target->Index == ConnSoc) {
-        assert(Size == sizeof(MTK_CONN_POWER_INTERFACE));
+        assert(Size == (LegacySpm ? sizeof(MTK_CONN_POWER_INTERFACE) : sizeof(MTK_CONN_POWER_INTERFACE_V2)));
         assert(memcmp(Id, &GUID_MTK_CONN_POWER_INTERFACE_V1, sizeof(*Id)) == 0);
     } else {
         assert(Size == sizeof(MTK_CONN_PINS_INTERFACE));
@@ -949,6 +957,10 @@ NTSTATUS ZwSetValueKey(HANDLE Handle, UNICODE_STRING *Name, ULONG TitleIndex, UL
             return STATUS_SUCCESS;
         }
     }
+    if (NameIs(Name, L"MtkConnMdDirect")) {
+        memcpy(&Key->MdDirect, Data, sizeof(ULONG));
+        return STATUS_SUCCESS;
+    }
     static const wchar_t *const FailureNames[] = {L"MtkConnStartOriginalStatus", L"MtkConnStartCleanupStatus"};
     for (unsigned Index = 0; Index < RTL_NUMBER_OF(FailureNames); ++Index) {
         if (NameIs(Name, FailureNames[Index])) {
@@ -1060,6 +1072,8 @@ NTSTATUS MtkConnStart(MTK_CONN_BOOTSTRAP *Hardware, const MTK_CONN_POWER_INTERFA
     const MTK_CONN_PINS_INTERFACE *Pins, const MTK_CONN_ROM_SET Images[2])
 {
     assert(Lock == 1 && Hardware->Window == (PUCHAR)Aperture && Hardware->Reset == &Reset && !Hardware->Emi);
+    assert(Power->Header.Version == MTK_CONN_POWER_INTERFACE_VERSION && Power->Header.Size == sizeof(*Power));
+    assert(Hardware->MdDirectBase == (LegacySpm ? 0 : DirectBase));
     assert(InterfaceRefs[ConnSoc] == 1 && InterfaceRefs[ConnGpio] == (LateLnaAvailable ? 2 : 1));
     assert(Images[0].Image[0].Data == &Rom && Images[1].Image[0].Data == &Rom);
     // The driver reports each start stage while it holds the lock.
@@ -2514,6 +2528,13 @@ int main(void)
            FailedRelations.IoStatus.Status == STATUS_INSUFFICIENT_RESOURCES);
     FailRelationsAllocation = FALSE;
 
+    DirectBase = 0x91600001ULL;
+    assert(Enter() == STATUS_INVALID_PARAMETER && !Starts);
+    Recorded(MtkConnStageInterfaces, STATUS_INVALID_PARAMETER, ConnSoc);
+    Ended();
+    assert(!InterfaceRefs[ConnSoc] && !InterfaceRefs[ConnGpio]);
+    DirectBase = 0;
+
     FailGpioQuery = TRUE;
     assert(Enter() == STATUS_NOT_SUPPORTED && !Starts);
     Recorded(MtkConnStageInterfaces, STATUS_NOT_SUPPORTED, ConnGpio);
@@ -2527,10 +2548,14 @@ int main(void)
     Ended();
     assert(!InterfaceRefs[ConnSoc] && !InterfaceRefs[ConnGpio]);
     StartStatus = STATUS_SUCCESS;
-    assert(Enter() == STATUS_SUCCESS && Starts == 2);
+    DirectBase = 0x91600000ULL;
+    assert(Enter() == STATUS_SUCCESS && Starts == 2 && Keys[0].MdDirect == 1);
     CheckScoInterrupt();
     assert(Exit() == STATUS_SUCCESS && !DriverState.Hardware.Emi && !DeviceState[0].ScoInterruptReady);
-    assert(Enter() == STATUS_SUCCESS && Starts == 3);
+    LegacySpm = TRUE;
+    assert(Enter() == STATUS_SUCCESS && Starts == 3 && Keys[0].MdDirect == 2);
+    LegacySpm = FALSE;
+    DirectBase = 0;
 
     unsigned PriorStops = Stops;
     PowerCallbacks.EvtDeviceSurpriseRemoval(&DeviceState[0]);

@@ -31,6 +31,10 @@ is required by the collector.
   8 no CONN window, 9 no EMI, 10 unknown A-die, 11 no WLAN interrupt,
   12 WLAN firmware reset still due, 13 WMT software init not done within
   18.5 s (see `MtkBtifStage` of BTI0, which runs it).
+- `MtkConnMdDirect` (from 0.1.16.29) reports the SPM0 handoff for the
+  last start. 1 means LK supplied a validated MD_CONSYS range, 0 means no
+  valid range and 2 means the older power interface. Only 1 enables the
+  0x39c step. Check the start result separately for register failures.
 - `MtkConnAcpiReadyStatus` is the result of the `WCN0.WLRD` call that
   makes ACPI report WLN0 and BTI0. `MtkConnWlanEmiStatus` is the result
   of copying the Wi-Fi firmware sections into the CONN firmware memory.

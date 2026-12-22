@@ -72,6 +72,7 @@ typedef struct {
     BOOLEAN ScoIrqMaskCaptured;
     /* LK-reserved consys EMI from the validated firmware handoff record. */
     ULONGLONG EmiHandoffBase;
+    ULONGLONG MdDirectBase; // optional AP physical address validated by SPM0
     BOOLEAN EmiHandoffValid;
     // The whole EMI was cleared, which stock does once, at its probe: here
     // once per PrepareHardware.
