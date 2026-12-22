@@ -5,35 +5,58 @@
 #include <string.h>
 static unsigned Checks;
 #define CHECK(X) do { Checks++;assert(X); } while(0)
+
+/* Stock cpufreq_table_find_index_dl (kernel-6.12/include/linux/cpufreq.h) on a
+ * descending table: the slowest speed that is not below the target, or the
+ * fastest one when the target is above the table. */
+static uint32_t StockIndex(const MTK_CPU_PPM_DOMAIN *D,uint32_t Target) {
+  uint32_t Best=0;
+  for(uint32_t I=0;I<D->Count;I++) {
+    if(D->Performance[I]==Target)return I;
+    if(D->Performance[I]>Target){Best=I;continue;}
+    return I?Best:I;
+  }
+  return Best;
+}
+
+static void CheckSelect(const MTK_CPU_PPM_DOMAIN *D) {
+  uint32_t Highest=D->Performance[0],Lowest=D->Performance[D->Count-1U];
+  for(uint32_t Desired=0;Desired<=Highest+2U;Desired++) {
+    CHECK(MtkCpuPpmSelect(D,Desired,Highest)==StockIndex(D,Desired));
+    for(uint32_t Step=0;Step<4U;Step++) {
+      uint32_t Maximum=Desired+Step*37U,Index=MtkCpuPpmSelect(D,Desired,Maximum);
+      CHECK(Index<D->Count&&(D->Performance[Index]<=Maximum||Index==D->Count-1U));
+      /* The limit is the only reason to miss the request. */
+      CHECK(D->Performance[Index]>=Desired||!Index||D->Performance[Index-1U]>Maximum);
+      CHECK(D->Performance[Index]<=Desired||Index==D->Count-1U||D->Performance[Index+1U]<Desired);
+    }
+  }
+  CHECK(MtkCpuPpmSelect(D,Highest,Lowest)==D->Count-1U&&MtkCpuPpmSelect(D,0,0)==D->Count-1U);
+}
+
 int main(void) {
-  uint32_t F[MTK_CPU_PPM_DOMAINS][MTK_CPU_PPM_MAX_OPPS]={{1800000,1200000,600000},{2400000,1600000,800000}};
-  uint32_t N[MTK_CPU_PPM_DOMAINS]={3,3},C[MTK_CPU_PPM_DOMAINS]={383,1024};
-  MTK_CPU_PPM_DOMAIN D[MTK_CPU_PPM_DOMAINS]={{0}},Saved[MTK_CPU_PPM_DOMAINS];
-  uint32_t Frequency=0xa5a5a5a5,Uid=99;
-  CHECK(MtkCpuPpmBuild(F[0],N[0],C[0],&D[0]));
-  CHECK(MtkCpuPpmBuild(F[1],N[1],C[1],&D[1]));
-  CHECK(D[0].Performance[0]==689400&&D[0].Performance[1]==459600&&D[0].Performance[2]==229800);
-  CHECK(D[1].Performance[0]==2457600&&D[1].Performance[1]==1638400&&D[1].Performance[2]==819200);
-  CHECK(D[0].HighestPerformance==D[0].NominalPerformance);
-  CHECK(D[1].LowestPerformance==D[1].LowestNonlinearPerformance);
-  CHECK(MtkCpuPpmSelect(&D[0],459600,500000,689400,&Frequency)&&Frequency==1200000);
-  CHECK(MtkCpuPpmSelect(&D[1],819200,1700000,2457600,&Frequency)&&Frequency==1600000);
-  Frequency=0xa5a5a5a5;
-  CHECK(!MtkCpuPpmSelect(&D[0],500000,600000,650000,&Frequency)&&Frequency==0xa5a5a5a5);
-  CHECK(!MtkCpuPpmSelect(&D[0],800000,850000,900000,&Frequency)&&Frequency==0xa5a5a5a5);
-  CHECK(!MtkCpuPpmSelect(&D[0],0,100000,200000,&Frequency)&&Frequency==0xa5a5a5a5);
-  CHECK(MtkCpuPpmSelect(&D[0],0,650000,650000,&Frequency)&&Frequency==1200000);
-  CHECK(MtkCpuPpmSelect(&D[1],0,1700000,3000000,&Frequency)&&Frequency==1600000);
-  CHECK(MtkCpuPpmSelect(&D[0],459600,0,689400,&Frequency)&&Frequency==1200000);
-  Frequency=0xa5a5a5a5;
-  CHECK(!MtkCpuPpmSelect(&D[0],800000,700000,600000,&Frequency)&&Frequency==0xa5a5a5a5);
-  memcpy(Saved,D,sizeof(D));
-  F[0][1]=1800000;
-  CHECK(!MtkCpuPpmBuild(F[0],N[0],C[0],&D[0])&&memcmp(D,Saved,sizeof(D))==0);
-  F[0][1]=1200000;N[1]=33;
-  CHECK(!MtkCpuPpmBuild(F[1],N[1],C[1],&D[1])&&memcmp(D,Saved,sizeof(D))==0);
-  N[1]=3;C[1]=0;
-  CHECK(!MtkCpuPpmBuild(F[1],N[1],C[1],&D[1])&&memcmp(D,Saved,sizeof(D))==0);
+  /* Limits of the stock policies: 500-2000 MHz on cpu0-5, 725-2200 MHz on
+   * cpu6-7; capacity-dmips-mhz 383 and 1024. */
+  static const uint32_t Little[]={2000000,1800000,1500000,1000000,500000};
+  static const uint32_t Big[]={2200000,1900000,1300000,725000};
+  static const uint32_t Repeated[]={2000000,1500000,1500000},Rising[]={500000,2000000},Empty[]={0,0};
+  uint32_t Many[MTK_CPU_PPM_MAX_OPPS+1U],Uid=99;
+  MTK_CPU_PPM_DOMAIN D[MTK_CPU_PPM_DOMAINS],Kept;
+  CHECK(MtkCpuPpmBuild(Little,5,383,&D[0])&&MtkCpuPpmBuild(Big,4,1024,&D[1]));
+  CHECK(D[0].Count==5&&D[0].Performance[0]==748&&D[0].Performance[1]==673&&D[0].Performance[2]==561&&
+        D[0].Performance[3]==374&&D[0].Performance[4]==187&&D[0].FrequencyKhz[4]==500000);
+  CHECK(D[1].Count==4&&D[1].Performance[0]==2200&&D[1].Performance[1]==1900&&D[1].Performance[2]==1300&&
+        D[1].Performance[3]==725&&D[1].FrequencyKhz[0]==2200000);
+  CheckSelect(&D[0]);CheckSelect(&D[1]);
+
+  for(uint32_t I=0;I<=MTK_CPU_PPM_MAX_OPPS;I++)Many[I]=(2200U-40U*I)*1000U;
+  CHECK(MtkCpuPpmBuild(Many,MTK_CPU_PPM_MAX_OPPS,383,&D[0])&&D[0].Count==MTK_CPU_PPM_MAX_OPPS);
+  CheckSelect(&D[0]);
+  Kept=D[0];
+  CHECK(!MtkCpuPpmBuild(Many,MTK_CPU_PPM_MAX_OPPS+1U,383,&D[0])&&!MtkCpuPpmBuild(Many,0,383,&D[0]));
+  CHECK(!MtkCpuPpmBuild(Repeated,3,383,&D[0])&&!MtkCpuPpmBuild(Rising,2,383,&D[0])&&
+        !MtkCpuPpmBuild(Empty,1,383,&D[0])&&!memcmp(&Kept,&D[0],sizeof(Kept)));
+
   static const uint16_t Namespace0[]={ '\\','_','S','B','.','C','P','U','0' };
   static const uint16_t Namespace7[]={ '\\','_','S','B','.','C','P','U','7' };
   static const uint16_t Pnp6[]={ 'A','C','P','I','\\','A','C','P','I','0','0','0','7','\\','6' };

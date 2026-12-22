@@ -2,26 +2,16 @@
 #ifndef MTK_CPU_IO_H
 #define MTK_CPU_IO_H
 
-// Input is one ULONG domain index. Frequencies in the reply are in kHz.
-DEFINE_GUID(GUID_DEVINTERFACE_MTK_CPU, 0xa07d9c40, 0xe66a, 0x498c,
-    0x9a, 0xf5, 0x48, 0x76, 0x72, 0xe5, 0x79, 0x39);
-
-#define IOCTL_MTK_CPU_QUERY_DOMAIN CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
-/* Input is a domain and an exact table frequency in kHz. Success means the
- * controller accepted the request. There is no output buffer. */
-#define IOCTL_MTK_CPU_SET_OPP CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_WRITE_ACCESS)
-
-typedef struct {
-    ULONG Domain;
-    ULONG FrequencyKhz;
-} MTK_CPU_TARGET;
-#define MTK_CPU_DOMAIN_COUNT 2
-#define MTK_CPU_MAX_OPPS 32
-
-typedef struct {
-    ULONG ControllerValue;
-    ULONG RequestedKhz;
-    ULONG FrequencyCount;
-    ULONG FrequenciesKhz[MTK_CPU_MAX_OPPS];
-} MTK_CPU_READING;
+/* Stock mediatek-cpufreq-hw_main.c: cpufreq_mtk_offsets (lines 65-72), the
+ * state bits and their 300 ms (30-33) and the MHz field of a table entry,
+ * wider in table version 2 (27-28). */
+#define CPU_LUT 0x00
+#define CPU_ENABLE 0x84
+#define CPU_PERFORMANCE 0x88
+#define CPU_STATE 0x8c
+#define CPU_STATE_CPUFREQ 1u
+#define CPU_STATE_SVS 2u
+#define CPU_STATE_TIMEOUT_MS 300
+#define CPU_LUT_MHZ 0xfffu
+#define CPU_LUT_MHZ_V2 0x3fffu
 #endif

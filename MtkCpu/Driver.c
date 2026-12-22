@@ -5,23 +5,12 @@
 #include <wdf.h>
 #define PEP_KERNEL_INFORMATION_VERSION PEP_KERNEL_INFORMATION_V3
 #include <pep_x.h>
-#include <initguid.h>
 #include "CpuIo.h"
 #include "CpuPpmCore.h"
 #include "DeepIdleCore.h"
 #include "../Tools/T70SystemHive.h"
 
-// Stock mediatek-cpufreq-hw.ko, cpufreq_mtk_offsets.
 // The two domain windows and the CSRAM range come from the effective MT6789 DTB.
-#define CPU_LUT 0x00
-#define CPU_ENABLE 0x84
-#define CPU_PERFORMANCE 0x88
-#define CPU_STATUS 0x8c
-#define CPU_TABLE_VERSION 2
-#define CPU_READY_MASK 3u
-#define CPU_READY_POLL_MS 15u
-#define CPU_READY_TIMEOUT_MS 300u
-
 static const struct {
     ULONG Address;
     ULONG Length;
@@ -32,59 +21,60 @@ static const struct {
     {0x00114ffc, sizeof(ULONG), CM_RESOURCE_MEMORY_READ_ONLY}, // USRAM + 0xbfc.
     {0x0011c0cc, sizeof(ULONG), CM_RESOURCE_MEMORY_READ_ONLY}, // CSRAM + 0x4cc.
 };
-#define CPU_VERSION_RESOURCE MTK_CPU_DOMAIN_COUNT
+#define CPU_VERSION_RESOURCE MTK_CPU_PPM_DOMAINS
 #define CPU_MODE_RESOURCE (CPU_VERSION_RESOURCE + 1)
 C_ASSERT(ARRAYSIZE(CpuResources) == CPU_MODE_RESOURCE + 1);
-C_ASSERT(CPU_LUT + MTK_CPU_MAX_OPPS * sizeof(ULONG) <= CPU_ENABLE);
+C_ASSERT(CPU_LUT + MTK_CPU_PPM_MAX_OPPS * sizeof(ULONG) <= CPU_ENABLE);
 
 typedef struct {
     PULONG Region[ARRAYSIZE(CpuResources)];
-    WDFTIMER ReadyTimer;
-    BOOLEAN Powered;
-    BOOLEAN TimerScheduled;
-    ULONG PollsRemaining;
 } CPU_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CPU_DEVICE, CpuDevice)
 
 #define CPU_PPM_PROCESSOR_SIGNATURE 0x70303763u
 #define CPU_PPM_PROCESSOR_COUNT 8u
-#define CPU_CAPACITY_LITTLE 383U
-#define CPU_CAPACITY_BIG 1024U
-// Bootstrap ranges from the T70 Pro stock cpufreq policies. Once CPFM
-// is available, use the firmware's current table for capabilities and writes.
-#define CPU_PPM_EARLY_HIGH_LITTLE (2000U * CPU_CAPACITY_LITTLE)
-#define CPU_PPM_EARLY_LOW_LITTLE (500U * CPU_CAPACITY_LITTLE)
-#define CPU_PPM_EARLY_HIGH_BIG (2200U * CPU_CAPACITY_BIG)
-#define CPU_PPM_EARLY_LOW_BIG (725U * CPU_CAPACITY_BIG)
 typedef struct {
     ULONG Signature;
     ULONG Uid;
     POHANDLE KernelHandle;
     BOOLEAN Registered;
-    BOOLEAN Started;
-    BOOLEAN RefreshPending;
-    BOOLEAN RefreshOutstanding;
-    BOOLEAN RefreshComplete;
 } CPU_PPM_PROCESSOR;
 
-static KSPIN_LOCK CpuPpmLock;
-static CPU_DEVICE *CpuPpmDevice;
-static CPU_PPM_PROCESSOR CpuPpmProcessors[CPU_PPM_PROCESSOR_COUNT];
+// Stock DT cpu@*: performance-domains and capacity-dmips-mhz. The range is
+// that of the stock policies; it stands in until the firmware's table is read.
+static const struct {
+    ULONG Processors;
+    uint32_t CapacityDmipsMhz;
+    uint32_t RangeKhz[2];
+} CpuDomains[MTK_CPU_PPM_DOMAINS] = {
+    {6, 383, {2000000, 500000}},
+    {2, 1024, {2200000, 725000}},
+};
+
 typedef struct {
+    PULONG Registers;          // NULL while the controller takes no request
     MTK_CPU_PPM_DOMAIN Table;
-    ULONG TableVersion;
-    PEP_PPM_PERF_SET Request;
-    BOOLEAN RequestValid;
-    BOOLEAN Pending;
+    ULONG Highest, Lowest, NominalMhz;
+    BOOLEAN Reported;          // Windows has the three values above
+    BOOLEAN Requested;
+    ULONG Desired, Maximum;    // the last PEP_NOTIFY_PPM_PERF_SET
+    volatile LONG Mhz;         // the OPP in force, for PEP_NOTIFY_PPM_FEEDBACK_READ
 } CPU_DVFS_DOMAIN;
 
-static CPU_DVFS_DOMAIN CpuDvfsDomains[MTK_CPU_PPM_DOMAINS];
-static PEP_KERNEL_INFORMATION CpuPpmKernelInformation;
-static ULONG CpuPpmRefreshCursor;
-static const GUID CpuPpmPerfConstraintChange =
-    {0x29181fa1,0x4bf3,0x4c2e,{0xb3,0x14,0xa6,0xd2,0x26,0x32,0x2b,0x00}};
+// Parameters\DvfsRecord, written at every D0 entry.
+typedef struct {
+    ULONG TableVersion, FrequencyScaling;
+    struct {
+        NTSTATUS Status;
+        ULONG HardwareState, Opps, HighestMhz;
+    } Domain[MTK_CPU_PPM_DOMAINS];
+} CPU_DVFS_RECORD;
 
-static VOID CpuPpmRequestNextRefresh(VOID);
+static KSPIN_LOCK CpuPpmLock;
+static CPU_PPM_PROCESSOR CpuPpmProcessors[CPU_PPM_PROCESSOR_COUNT];
+static CPU_DVFS_DOMAIN CpuDvfsDomains[MTK_CPU_PPM_DOMAINS];
+static BOOLEAN CpuDvfsByFrequency;
+static PEP_KERNEL_INFORMATION CpuPpmKernelInformation;
 
 /* Deep idle (Docs/CPU-DEEP-IDLE.md). The PEP offers WFI, cpuoff, clusteroff
  * and mcusysoff only when the always-on timer HAL extension is active in this
@@ -138,8 +128,6 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE CpuPrepare;
 EVT_WDF_DEVICE_RELEASE_HARDWARE CpuRelease;
 EVT_WDF_DEVICE_D0_ENTRY CpuD0Entry;
 EVT_WDF_DEVICE_D0_EXIT CpuD0Exit;
-EVT_WDF_TIMER CpuDvfsTimer;
-EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL CpuIoControl;
 
 static VOID CpuUnmap(CPU_DEVICE *Device) {
     for (ULONG Index = 0; Index < ARRAYSIZE(CpuResources); ++Index) {
@@ -158,20 +146,30 @@ static BOOLEAN CpuResourceMatches(PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource, ULON
         Resource->u.Memory.Length == CpuResources[Index].Length;
 }
 
+static VOID CpuDvfsSetTable(CPU_DVFS_DOMAIN *Dvfs, const MTK_CPU_PPM_DOMAIN *Table) {
+    Dvfs->Table = *Table;
+    // fxppm reads these once and wants one answer from all processors of a domain.
+    if (Dvfs->Reported) return;
+    Dvfs->Highest = Table->Performance[0];
+    Dvfs->Lowest = Table->Performance[Table->Count - 1];
+    Dvfs->NominalMhz = Table->FrequencyKhz[0] / 1000;
+}
+
 static VOID CpuInitializePpm(VOID) {
+    RtlZeroMemory(CpuPpmProcessors, sizeof(CpuPpmProcessors));
     for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) {
         CpuPpmProcessors[Uid].Signature = CPU_PPM_PROCESSOR_SIGNATURE;
         CpuPpmProcessors[Uid].Uid = Uid;
-        CpuPpmProcessors[Uid].KernelHandle = NULL;
-        CpuPpmProcessors[Uid].Registered = FALSE;
-        CpuPpmProcessors[Uid].Started = FALSE;
-        CpuPpmProcessors[Uid].RefreshPending = FALSE;
-        CpuPpmProcessors[Uid].RefreshOutstanding = FALSE;
-        CpuPpmProcessors[Uid].RefreshComplete = FALSE;
     }
     RtlZeroMemory(CpuDvfsDomains, sizeof(CpuDvfsDomains));
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) {
+        MTK_CPU_PPM_DOMAIN Table;
+        (VOID)MtkCpuPpmBuild(CpuDomains[Domain].RangeKhz, ARRAYSIZE(CpuDomains[Domain].RangeKhz),
+            CpuDomains[Domain].CapacityDmipsMhz, &Table);
+        CpuDvfsSetTable(&CpuDvfsDomains[Domain], &Table);
+        CpuDvfsDomains[Domain].Mhz = (LONG)CpuDvfsDomains[Domain].NominalMhz;
+    }
     RtlZeroMemory(&CpuPpmKernelInformation, sizeof(CpuPpmKernelInformation));
-    CpuPpmRefreshCursor = 0;
 }
 
 static NTSTATUS CpuLifecycleStatus(PCSTR Stage,ULONG Detail,NTSTATUS Status) {
@@ -205,147 +203,13 @@ NTSTATUS CpuPrepare(WDFDEVICE Handle, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
             return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("prepare MMIO, unwound",Index,STATUS_INSUFFICIENT_RESOURCES));
         }
     }
-    KIRQL OldIrql;
-    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    if (CpuPpmDevice != NULL) {
-        KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-        CpuUnmap(Device);
-        return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("prepare existing owner, unwound",0,STATUS_DEVICE_BUSY));
-    }
-    CpuPpmDevice = Device;
-    KeReleaseSpinLock(&CpuPpmLock, OldIrql);
     return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("prepare complete",ARRAYSIZE(CpuResources),STATUS_SUCCESS));
 }
 
 NTSTATUS CpuRelease(WDFDEVICE Handle, WDFCMRESLIST Translated) {
     UNREFERENCED_PARAMETER(Translated);
-    CPU_DEVICE *Device = CpuDevice(Handle);
-    KIRQL OldIrql;
-    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    if (CpuPpmDevice == Device) {
-        CpuPpmDevice = NULL;
-    }
-    KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-    CpuUnmap(Device);
+    CpuUnmap(CpuDevice(Handle));
     return CpuLifecycleStatus("release",0,STATUS_SUCCESS);
-}
-
-static BOOLEAN CpuReady(PULONG Registers) {
-    ULONG Enable = READ_REGISTER_ULONG(Registers + CPU_ENABLE / sizeof(ULONG));
-    ULONG Status = READ_REGISTER_ULONG(Registers + CPU_STATUS / sizeof(ULONG));
-    return Enable == 1 && Status != MAXULONG && (Status & CPU_READY_MASK) == CPU_READY_MASK;
-}
-
-static NTSTATUS CpuReadLut(PULONG Registers, ULONG Version, MTK_CPU_READING *Reading) {
-    ULONG Mask = Version == CPU_TABLE_VERSION ? 0x3fffu : 0xfffu;
-    // The first repeated frequency terminates the stock SRAM table. Validate
-    // the order used by the stock raw-frequency bounds before using it.
-    ULONG Count = 0;
-    ULONG Previous = 0;
-    for (; Count < MTK_CPU_MAX_OPPS; ++Count) {
-        ULONG Entry = READ_REGISTER_ULONG(Registers + CPU_LUT / sizeof(ULONG) + Count);
-        ULONG Khz = (Entry & Mask) * 1000u;
-        if (Entry == MAXULONG || !Khz) return STATUS_DEVICE_DATA_ERROR;
-        if (Khz == Previous) break;
-        if (Count && Khz > Previous) return STATUS_DEVICE_DATA_ERROR;
-
-        Reading->FrequenciesKhz[Count] = Khz;
-        Previous = Khz;
-    }
-
-    Reading->FrequencyCount = Count;
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS CpuReadLocked(const CPU_DEVICE *Device, ULONG Domain, MTK_CPU_READING *Reading,
-                              PULONG TableVersion) {
-    if (Domain >= MTK_CPU_DOMAIN_COUNT) return STATUS_INVALID_PARAMETER;
-    PULONG Registers = Device->Region[Domain];
-    PULONG VersionRegister = Device->Region[CPU_VERSION_RESOURCE];
-    if (!Registers || !VersionRegister || !CpuReady(Registers)) return STATUS_DEVICE_NOT_READY;
-
-    ULONG Version = READ_REGISTER_ULONG(VersionRegister);
-    if (Version > CPU_TABLE_VERSION) return STATUS_DEVICE_NOT_READY;
-    ULONG Value = READ_REGISTER_ULONG(Registers + CPU_PERFORMANCE / sizeof(ULONG));
-    NTSTATUS Status = CpuReadLut(Registers, Version, Reading);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    // mtk_cpufreq_hw_get interprets 0..31 as an index. Larger words are kHz.
-    if (Value < MTK_CPU_MAX_OPPS) {
-        if (Value >= Reading->FrequencyCount) return STATUS_DEVICE_DATA_ERROR;
-        Reading->RequestedKhz = Reading->FrequenciesKhz[Value];
-    } else {
-        if (Value > Reading->FrequenciesKhz[0] || Value < Reading->FrequenciesKhz[Reading->FrequencyCount - 1]) return STATUS_DEVICE_DATA_ERROR;
-        Reading->RequestedKhz = Value;
-    }
-
-    if (!CpuReady(Registers) || READ_REGISTER_ULONG(VersionRegister) != Version ||
-        READ_REGISTER_ULONG(Registers + CPU_PERFORMANCE / sizeof(ULONG)) != Value) {
-        return STATUS_RETRY;
-    }
-
-    Reading->ControllerValue = Value;
-    if (TableVersion) *TableVersion = Version;
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS CpuSetOppLocked(const CPU_DEVICE *Device, const MTK_CPU_TARGET *Target) {
-    if (Target->Domain >= MTK_CPU_DOMAIN_COUNT || !Target->FrequencyKhz)
-        return STATUS_INVALID_PARAMETER;
-    PULONG Mode = Device->Region[CPU_MODE_RESOURCE];
-    if (!Mode) return STATUS_DEVICE_NOT_READY;
-    // This board has no FDVFS node. The stock target_index writes an OPP
-    // index in fixed-table mode and kHz when CSRAM frequency scaling is enabled.
-    ULONG Scaling = READ_REGISTER_ULONG(Mode);
-    if (Scaling == MAXULONG) return STATUS_DEVICE_NOT_READY;
-
-    MTK_CPU_READING Reading;
-    ULONG Version;
-    NTSTATUS Status = CpuReadLocked(Device, Target->Domain, &Reading, &Version);
-    if (!NT_SUCCESS(Status)) return Status;
-    if (!Scaling && Reading.ControllerValue >= MTK_CPU_MAX_OPPS) return STATUS_NOT_SUPPORTED;
-
-    ULONG Index = 0;
-    while (Index < Reading.FrequencyCount && Reading.FrequenciesKhz[Index] != Target->FrequencyKhz)
-        ++Index;
-    if (Index == Reading.FrequencyCount) return STATUS_INVALID_PARAMETER;
-
-    PULONG Registers = Device->Region[Target->Domain];
-    PULONG Performance = Registers + CPU_PERFORMANCE / sizeof(ULONG);
-    ULONG Entry = READ_REGISTER_ULONG(Registers + CPU_LUT / sizeof(ULONG) + Index);
-    ULONG Mask = Version == CPU_TABLE_VERSION ? 0x3fffu : 0xfffu;
-    if (Entry == MAXULONG || (Entry & Mask) * 1000u != Target->FrequencyKhz ||
-        !CpuReady(Registers) || READ_REGISTER_ULONG(Mode) != Scaling ||
-        READ_REGISTER_ULONG(Device->Region[CPU_VERSION_RESOURCE]) != Version ||
-        READ_REGISTER_ULONG(Performance) != Reading.ControllerValue)
-        return STATUS_RETRY;
-
-    ULONG Value = Scaling ? Target->FrequencyKhz : Index;
-    if (Value == Reading.ControllerValue) return STATUS_SUCCESS;
-    WRITE_REGISTER_ULONG(Performance, Value);
-    if (!CpuReady(Registers)) return STATUS_DEVICE_POWER_FAILURE;
-    if (READ_REGISTER_ULONG(Mode) != Scaling || READ_REGISTER_ULONG(Device->Region[CPU_VERSION_RESOURCE]) != Version)
-        return STATUS_RETRY;
-    return READ_REGISTER_ULONG(Performance) == Value ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
-}
-
-static NTSTATUS CpuRead(const CPU_DEVICE *Device, ULONG Domain, MTK_CPU_READING *Reading,
-                        PULONG TableVersion) {
-    KIRQL OldIrql;
-    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    NTSTATUS Status = Device == CpuPpmDevice && Device->Powered ?
-        CpuReadLocked(Device, Domain, Reading, TableVersion) : STATUS_DEVICE_NOT_READY;
-    KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-    return Status;
-}
-
-static NTSTATUS CpuSetOpp(const CPU_DEVICE *Device, const MTK_CPU_TARGET *Target) {
-    KIRQL OldIrql;
-    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    NTSTATUS Status = Device == CpuPpmDevice && Device->Powered ?
-        CpuSetOppLocked(Device, Target) : STATUS_DEVICE_NOT_READY;
-    KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-    return Status;
 }
 
 static BOOLEAN CpuPpmUid(PCUNICODE_STRING DeviceId, PULONG Uid) {
@@ -370,190 +234,96 @@ static CPU_PPM_PROCESSOR *CpuPpmProcessorFromHandle(PEPHANDLE Handle) {
     return NULL;
 }
 
-static VOID CpuPpmRequestNextRefresh(VOID) {
-    KIRQL OldIrql;
-    POHANDLE KernelHandle = NULL;
-    if (CpuPpmKernelInformation.RequestWorker == NULL) return;
-    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) {
-        if (CpuPpmProcessors[Uid].RefreshPending || CpuPpmProcessors[Uid].RefreshOutstanding)
-            goto Unlock;
-    }
-    for (ULONG Offset = 0; Offset < CPU_PPM_PROCESSOR_COUNT; ++Offset) {
-        ULONG Uid = (CpuPpmRefreshCursor + Offset) % CPU_PPM_PROCESSOR_COUNT;
-        CPU_PPM_PROCESSOR *Processor = &CpuPpmProcessors[Uid];
-        if (!Processor->Registered || !Processor->Started || Processor->RefreshPending ||
-            Processor->RefreshOutstanding || Processor->RefreshComplete ||
-            Processor->KernelHandle == NULL ||
-            !CpuDvfsDomains[Uid < 6U ? 0U : 1U].Table.Count) continue;
-        Processor->RefreshPending = TRUE;
-        CpuPpmRefreshCursor = Uid;
-        KernelHandle = Processor->KernelHandle;
-        break;
-    }
-Unlock:
-    KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-    if (KernelHandle != NULL)
-        CpuPpmKernelInformation.RequestWorker(KernelHandle);
+static NTSTATUS CpuOpenParameters(PHANDLE Key) {
+    OBJECT_ATTRIBUTES Attributes;
+    if (CpuIdleParameters.Buffer == NULL) return STATUS_DEVICE_NOT_READY;
+    InitializeObjectAttributes(&Attributes, &CpuIdleParameters,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    return ZwCreateKey(Key, KEY_READ | KEY_WRITE, &Attributes, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
 }
 
-static BOOLEAN CpuPpmQueueRefreshWork(PEP_WORK *Work) {
-    KIRQL OldIrql;
-    CPU_PPM_PROCESSOR *Processor = NULL;
-    if (Work == NULL) return FALSE;
-    Work->WorkInformation = NULL;
-    Work->NeedWork = FALSE;
-    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) {
-        if (CpuPpmProcessors[Uid].Registered && CpuPpmProcessors[Uid].RefreshPending) {
-            Processor = &CpuPpmProcessors[Uid];
-            Processor->RefreshPending = FALSE;
-            Processor->RefreshOutstanding = TRUE;
-            break;
-        }
-    }
-    KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-    if (Processor == NULL) return TRUE;
-
-    static PEP_WORK_INFORMATION WorkInformation;
-    RtlZeroMemory(&WorkInformation, sizeof(WorkInformation));
-    WorkInformation.WorkType = PepWorkRequestPowerControl;
-    WorkInformation.PowerControl.DeviceHandle = Processor->KernelHandle;
-    WorkInformation.PowerControl.PowerControlCode = &CpuPpmPerfConstraintChange;
-    WorkInformation.PowerControl.RequestContext = (PVOID)(ULONG_PTR)(Processor->Uid + 1U);
-    WorkInformation.PowerControl.InBuffer = NULL;
-    WorkInformation.PowerControl.InBufferSize = 0;
-    WorkInformation.PowerControl.OutBuffer = NULL;
-    WorkInformation.PowerControl.OutBufferSize = 0;
-    Work->WorkInformation = &WorkInformation;
-    Work->NeedWork = TRUE;
-    return TRUE;
+static NTSTATUS CpuWriteValue(HANDLE Key, PCWSTR Name, ULONG Type, const VOID *Data, ULONG Bytes) {
+    UNICODE_STRING Value;
+    RtlInitUnicodeString(&Value, Name);
+    return ZwSetValueKey(Key, &Value, 0, Type, (PVOID)Data, Bytes);
 }
 
-static BOOLEAN CpuPpmBuildDomainLocked(CPU_DEVICE *Device, ULONG Domain) {
-    static const uint32_t CapacityDmipsMhz[MTK_CPU_PPM_DOMAINS] = {
-        CPU_CAPACITY_LITTLE, CPU_CAPACITY_BIG
-    };
+// Stock mtk_cpufreq_hw_target_index: an OPP index, or kHz with frequency scaling.
+static VOID CpuDvfsApplyLocked(CPU_DVFS_DOMAIN *Dvfs) {
+    uint32_t Index = MtkCpuPpmSelect(&Dvfs->Table, Dvfs->Desired, Dvfs->Maximum);
+    WRITE_REGISTER_ULONG(Dvfs->Registers + CPU_PERFORMANCE / sizeof(ULONG),
+        CpuDvfsByFrequency ? Dvfs->Table.FrequencyKhz[Index] : Index);
+    WriteNoFence(&Dvfs->Mhz, (LONG)(Dvfs->Table.FrequencyKhz[Index] / 1000));
+}
+
+/* Stock mtk_cpu_create_freq_table (mediatek-cpufreq-hw_main.c:373-389), then
+ * mtk_cpufreq_hw_cpu_init (277-292): it waits for both state bits and goes on
+ * without the SVS bit. */
+static NTSTATUS CpuDvfsStart(ULONG Domain, PULONG Registers, ULONG Mask, PULONG State) {
     CPU_DVFS_DOMAIN *Dvfs = &CpuDvfsDomains[Domain];
-    if (Device == NULL || !Device->Powered) return FALSE;
-
-    ULONG Version = READ_REGISTER_ULONG(Device->Region[CPU_VERSION_RESOURCE]);
-    ULONG Scaling = READ_REGISTER_ULONG(Device->Region[CPU_MODE_RESOURCE]);
-    if (Version <= CPU_TABLE_VERSION && Scaling != MAXULONG &&
-        Dvfs->Table.Count && Dvfs->TableVersion == Version && CpuReady(Device->Region[Domain]))
-        return TRUE;
-
-    Dvfs->Table.Count = 0;
-    if (Version > CPU_TABLE_VERSION || Scaling == MAXULONG) return FALSE;
-    MTK_CPU_READING Reading = {0};
-    if (!NT_SUCCESS(CpuReadLocked(Device, Domain, &Reading, &Version)) ||
-        READ_REGISTER_ULONG(Device->Region[CPU_MODE_RESOURCE]) != Scaling ||
-        (!Scaling && Reading.ControllerValue >= MTK_CPU_MAX_OPPS))
-        return FALSE;
-
-    uint32_t Frequencies[MTK_CPU_PPM_MAX_OPPS];
-    for (ULONG Index = 0; Index < Reading.FrequencyCount; ++Index)
-        Frequencies[Index] = Reading.FrequenciesKhz[Index];
-    if (!MtkCpuPpmBuild(Frequencies, Reading.FrequencyCount, CapacityDmipsMhz[Domain], &Dvfs->Table))
-        return FALSE;
-
-    Dvfs->TableVersion = Version;
-    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid)
-        if ((Uid < 6U ? 0U : 1U) == Domain) CpuPpmProcessors[Uid].RefreshComplete = FALSE;
-    return TRUE;
-}
-
-static NTSTATUS CpuDvfsApplyLocked(CPU_DEVICE *Device, ULONG Domain) {
-    CPU_DVFS_DOMAIN *Dvfs = &CpuDvfsDomains[Domain];
-    const PEP_PPM_PERF_SET *Request = &Dvfs->Request;
-    uint32_t Minimum = Request->MinimumPerformance > Request->PerformanceTolerance ?
-        Request->MinimumPerformance : Request->PerformanceTolerance;
-    uint32_t FrequencyKhz;
-    if (!MtkCpuPpmSelect(&Dvfs->Table, Minimum, Request->DesiredPerformance,
-        Request->MaximumPerformance, &FrequencyKhz)) {
-        Dvfs->Pending = FALSE; // No stock OPP satisfies this policy window.
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    MTK_CPU_TARGET Target = {Domain, (ULONG)FrequencyKhz};
-    NTSTATUS Status = CpuSetOppLocked(Device, &Target);
-    Dvfs->Pending = !NT_SUCCESS(Status);
-    if (Dvfs->Pending) Dvfs->Table.Count = 0;
-    return Status;
-}
-
-static VOID CpuDvfsScheduleLocked(CPU_DEVICE *Device) {
-    if (Device->Powered && !Device->TimerScheduled && Device->PollsRemaining) {
-        Device->TimerScheduled = TRUE;
-        WdfTimerStart(Device->ReadyTimer, WDF_REL_TIMEOUT_IN_MS(CPU_READY_POLL_MS));
-    }
-}
-
-static VOID CpuDvfsPollLocked(CPU_DEVICE *Device) {
-    BOOLEAN Retry = FALSE;
-    for (ULONG Domain = 0; Domain < MTK_CPU_DOMAIN_COUNT; ++Domain) {
-        PULONG Registers = Device->Region[Domain];
-        ULONG Enable = READ_REGISTER_ULONG(Registers + CPU_ENABLE / sizeof(ULONG));
-        if (Enable == 0 && READ_REGISTER_ULONG(Registers + CPU_STATUS / sizeof(ULONG)) != MAXULONG &&
-            READ_REGISTER_ULONG(Device->Region[CPU_MODE_RESOURCE]) != MAXULONG) {
-            // Like the stock probe, validate the SRAM table before setting ENABLE.
-            ULONG Version = READ_REGISTER_ULONG(Device->Region[CPU_VERSION_RESOURCE]);
-            MTK_CPU_READING Reading;
-            if (Version <= CPU_TABLE_VERSION && NT_SUCCESS(CpuReadLut(Registers, Version, &Reading)) &&
-                READ_REGISTER_ULONG(Device->Region[CPU_VERSION_RESOURCE]) == Version)
-                WRITE_REGISTER_ULONG(Registers + CPU_ENABLE / sizeof(ULONG), 1);
-        }
-        // SVS must be ready before a frequency request can change its OPP.
-        if (!CpuPpmBuildDomainLocked(Device, Domain)) {
-            Retry = TRUE;
-            continue;
-        }
-        if (CpuDvfsDomains[Domain].Pending) (VOID)CpuDvfsApplyLocked(Device, Domain);
-        if (CpuDvfsDomains[Domain].Pending) Retry = TRUE;
-    }
-    if (Retry) CpuDvfsScheduleLocked(Device);
-}
-
-VOID CpuDvfsTimer(WDFTIMER Timer) {
-    CPU_DEVICE *Device = CpuDevice((WDFDEVICE)WdfTimerGetParentObject(Timer));
+    uint32_t Khz[MTK_CPU_PPM_MAX_OPPS];
+    MTK_CPU_PPM_DOMAIN Table;
+    LARGE_INTEGER Poll = {.QuadPart = -10000};
+    const ULONG Ready = CPU_STATE_CPUFREQ | CPU_STATE_SVS;
+    ULONG Count, Value;
     KIRQL OldIrql;
-    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    Device->TimerScheduled = FALSE;
-    if (Device == CpuPpmDevice && Device->Powered && Device->PollsRemaining) {
-        --Device->PollsRemaining;
-        CpuDvfsPollLocked(Device);
+
+    for (Count = 0; Count < MTK_CPU_PPM_MAX_OPPS; ++Count) {
+        Khz[Count] = (READ_REGISTER_ULONG(Registers + CPU_LUT / sizeof(ULONG) + Count) & Mask) * 1000u;
+        if (Khz[Count] == (Count ? Khz[Count - 1] : 0)) break;
     }
+    if (!MtkCpuPpmBuild(Khz, Count, CpuDomains[Domain].CapacityDmipsMhz, &Table)) return STATUS_DEVICE_DATA_ERROR;
+
+    WRITE_REGISTER_ULONG(Registers + CPU_ENABLE / sizeof(ULONG), 1);
+    ULONG64 End = KeQueryInterruptTime() + CPU_STATE_TIMEOUT_MS * 10000ULL;
+    while (((*State = READ_REGISTER_ULONG(Registers + CPU_STATE / sizeof(ULONG))) & Ready) != Ready &&
+           KeQueryInterruptTime() < End)
+        KeDelayExecutionThread(KernelMode, FALSE, &Poll);
+    if (!(*State & CPU_STATE_CPUFREQ)) return STATUS_DEVICE_NOT_READY;
+
+    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
+    CpuDvfsSetTable(Dvfs, &Table);
+    Dvfs->Registers = Registers;
+    // mtk_cpufreq_hw_get: up to 31 is an index, more is kHz.
+    Value = READ_REGISTER_ULONG(Registers + CPU_PERFORMANCE / sizeof(ULONG));
+    if (Value < Count) Value = Khz[Value];
+    if (Value >= Khz[Count - 1] && Value <= Khz[0]) WriteNoFence(&Dvfs->Mhz, (LONG)(Value / 1000));
+    if (Dvfs->Requested) CpuDvfsApplyLocked(Dvfs);
     KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-    CpuPpmRequestNextRefresh();
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS CpuD0Entry(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE PreviousState) {
     T70_TRACE_POWER(PreviousState);
     CPU_DEVICE *Device = CpuDevice(Handle);
-    KIRQL OldIrql;
-    KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    Device->Powered = TRUE;
-    Device->PollsRemaining = CPU_READY_TIMEOUT_MS / CPU_READY_POLL_MS;
-    CpuDvfsPollLocked(Device);
-    KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-    CpuPpmRequestNextRefresh();
-    return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("D0 entry, readiness polling started",(ULONG)PreviousState,STATUS_SUCCESS));
+    CPU_DVFS_RECORD Record = {0};
+    HANDLE Key;
+    // The stock probe reads both words once (lines 642 and 669).
+    Record.TableVersion = READ_REGISTER_ULONG(Device->Region[CPU_VERSION_RESOURCE]);
+    Record.FrequencyScaling = READ_REGISTER_ULONG(Device->Region[CPU_MODE_RESOURCE]);
+    CpuDvfsByFrequency = Record.FrequencyScaling != 0;
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) {
+        Record.Domain[Domain].Status = CpuDvfsStart(Domain, Device->Region[Domain],
+            Record.TableVersion == 2 ? CPU_LUT_MHZ_V2 : CPU_LUT_MHZ, &Record.Domain[Domain].HardwareState);
+        if (!NT_SUCCESS(Record.Domain[Domain].Status)) continue;
+        Record.Domain[Domain].Opps = CpuDvfsDomains[Domain].Table.Count;
+        Record.Domain[Domain].HighestMhz = CpuDvfsDomains[Domain].Table.FrequencyKhz[0] / 1000;
+    }
+    if (NT_SUCCESS(CpuOpenParameters(&Key))) {
+        CpuWriteValue(Key, L"DvfsRecord", REG_BINARY, &Record, sizeof(Record));
+        ZwClose(Key);
+    }
+    return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("D0 entry",(ULONG)PreviousState,STATUS_SUCCESS));
 }
 
 NTSTATUS CpuD0Exit(WDFDEVICE Handle, WDF_POWER_DEVICE_STATE TargetState) {
+    UNREFERENCED_PARAMETER(Handle);
     T70_TRACE_POWER(TargetState);
-    CPU_DEVICE *Device = CpuDevice(Handle);
     KIRQL OldIrql;
     KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-    Device->Powered = FALSE;
-    for (ULONG Domain = 0; Domain < MTK_CPU_DOMAIN_COUNT; ++Domain) {
-        CpuDvfsDomains[Domain].Table.Count = 0;
-        CpuDvfsDomains[Domain].Pending = CpuDvfsDomains[Domain].RequestValid;
-    }
-    Device->TimerScheduled = FALSE;
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) CpuDvfsDomains[Domain].Registers = NULL;
     KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-    WdfTimerStop(Device->ReadyTimer, TRUE);
-    return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("D0 exit, timer stopped",(ULONG)TargetState,STATUS_SUCCESS));
+    return (NTSTATUS)T70_TRACE_RESULT(CpuLifecycleStatus("D0 exit",(ULONG)TargetState,STATUS_SUCCESS));
 }
 
 static BOOLEAN CpuDpmNotify(ULONG Notification, PVOID Data) {
@@ -583,10 +353,6 @@ static BOOLEAN CpuDpmNotify(ULONG Notification, PVOID Data) {
             Processor->Uid = Uid;
             Processor->KernelHandle = Register->KernelHandle;
             Processor->Registered = TRUE;
-            Processor->Started = FALSE;
-            Processor->RefreshPending = FALSE;
-            Processor->RefreshOutstanding = FALSE;
-            Processor->RefreshComplete = FALSE;
             Register->DeviceHandle = (PEPHANDLE)Processor;
             Register->DeviceAccepted = PepDeviceAccepted;
         }
@@ -599,37 +365,15 @@ static BOOLEAN CpuDpmNotify(ULONG Notification, PVOID Data) {
         CPU_PPM_PROCESSOR *Processor = CpuPpmProcessorFromHandle(Unregister->DeviceHandle);
         if (Processor != NULL) {
             Processor->Registered = FALSE;
-            Processor->Started = FALSE;
             Processor->KernelHandle = NULL;
-            Processor->RefreshPending = FALSE;
-            Processor->RefreshOutstanding = FALSE;
-            Processor->RefreshComplete = FALSE;
         }
         KeReleaseSpinLock(&CpuPpmLock, OldIrql);
         return Processor != NULL;
     }
-    case PEP_DPM_DEVICE_STARTED: {
-        PPEP_DEVICE_STARTED Started = (PPEP_DEVICE_STARTED)Data;
-        KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-        CPU_PPM_PROCESSOR *Processor = CpuPpmProcessorFromHandle(Started->DeviceHandle);
-        if (Processor != NULL) Processor->Started = TRUE;
-        KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-        /* The D0 entry and power-state notifications schedule refreshes. Do
-         * not call RequestWorker while handling DEVICE_STARTED itself. */
-        return Processor != NULL;
-    }
-    case PEP_DPM_DEVICE_POWER_STATE: {
-        PPEP_DEVICE_POWER_STATE Power = (PPEP_DEVICE_POWER_STATE)Data;
-        BOOLEAN Refresh = FALSE;
-        KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-        CPU_PPM_PROCESSOR *Processor = CpuPpmProcessorFromHandle(Power->DeviceHandle);
-        if (Processor != NULL && Power->Complete && Power->PowerState == PowerDeviceD0) {
-            Refresh = TRUE;
-        }
-        KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-        if (Refresh) CpuPpmRequestNextRefresh();
-        return Processor != NULL;
-    }
+    case PEP_DPM_DEVICE_STARTED:
+        return CpuPpmProcessorFromHandle(((PPEP_DEVICE_STARTED)Data)->DeviceHandle) != NULL;
+    case PEP_DPM_DEVICE_POWER_STATE:
+        return CpuPpmProcessorFromHandle(((PPEP_DEVICE_POWER_STATE)Data)->DeviceHandle) != NULL;
     case PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE: {
         /* Microsoft: "The PEP must handle this notification." A component left
          * uncompleted waits for PepWorkCompleteIdleState forever. This PEP
@@ -643,42 +387,17 @@ static BOOLEAN CpuDpmNotify(ULONG Notification, PVOID Data) {
         Idle->Completed = TRUE;
         return TRUE;
     }
-    case PEP_DPM_WORK:
-        return CpuPpmQueueRefreshWork((PEP_WORK *)Data);
-    case PEP_DPM_POWER_CONTROL_COMPLETE: {
-        PEP_POWER_CONTROL_COMPLETE *Complete = (PEP_POWER_CONTROL_COMPLETE *)Data;
-        ULONG EncodedUid = (ULONG)(ULONG_PTR)Complete->RequestContext;
-        // PoFx may hand back its own copy of the control code: compare by value.
-        if (Complete->PowerControlCode == NULL ||
-            !RtlEqualMemory(Complete->PowerControlCode, &CpuPpmPerfConstraintChange, sizeof(GUID)) ||
-            EncodedUid == 0 || EncodedUid > CPU_PPM_PROCESSOR_COUNT) return FALSE;
-        KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
-        CPU_PPM_PROCESSOR *Processor = &CpuPpmProcessors[EncodedUid - 1U];
-        if (!Processor->Registered ||
-            Complete->DeviceHandle != (PEPHANDLE)Processor ||
-            !Processor->RefreshOutstanding) {
-            KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-            return FALSE;
-        }
-        Processor->RefreshOutstanding = FALSE;
-        Processor->RefreshComplete = TRUE;
-        CpuPpmRefreshCursor = Processor->Uid + 1U;
-        KeReleaseSpinLock(&CpuPpmLock, OldIrql);
-        CpuPpmRequestNextRefresh();
-        return TRUE;
-    }
     default:
         return FALSE;
     }
 }
 
-/* Idle, halt, wake and residency notifications may arrive at any IRQL up to
- * HIGH_LEVEL or with interrupts disabled (Microsoft PPM notification
- * reference). They never take CpuPpmLock or touch shared state. This PEP
- * reports no processor or platform idle states, so it refuses each transition
- * with the documented error/veto/wake answers. Returns TRUE if consumed. */
+/* Idle, halt, wake, residency and feedback notifications may arrive with
+ * interrupts disabled (Microsoft PPM notification reference), so they never
+ * take CpuPpmLock. Without deep idle this PEP reports no idle states and
+ * refuses each transition with the documented error/veto/wake answers.
+ * Returns TRUE if consumed. */
 #define CPU_PPM_IDLE_VETO 1u
-static CPU_PPM_PROCESSOR *CpuPpmProcessorFromHandle(PEPHANDLE Handle);
 
 /* HIGH_LEVEL, interrupts disabled, on the processor that idles. Each
  * processor writes only its own record slot. */
@@ -697,7 +416,7 @@ static VOID CpuIdleExecute(PEPHANDLE Handle, PPEP_PPM_IDLE_EXECUTE Execute) {
         Execute->Status = STATUS_INVALID_PARAMETER;
         return;
     }
-    Cluster = Processor->Uid < 6U ? 0U : 1U;
+    Cluster = MTK_CPU_PPM_DOMAIN_OF(Processor->Uid);
     Cpu = &CpuIdleSession->Cpu[Processor->Uid];
     /* A state the guard does not allow (yet) still idles, as WFI. */
     Run = CpuIdleCanEnter(State) ? State : MTK_IDLE_STATE_WFI;
@@ -768,6 +487,14 @@ static BOOLEAN CpuPpmNotifyAnyIrql(PEPHANDLE Handle, ULONG Notification, PVOID D
     case PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE_RESIDENCIES:
         *Accepted = FALSE;
         return TRUE;
+    case PEP_NOTIFY_PPM_FEEDBACK_READ: {
+        PPEP_PPM_FEEDBACK_READ Read = (PPEP_PPM_FEEDBACK_READ)Data;
+        CPU_PPM_PROCESSOR *Processor = CpuPpmProcessorFromHandle(Handle);
+        *Accepted = Processor != NULL && Read->CounterIndex == 0;
+        if (*Accepted)
+            Read->InstantaneousValue = (ULONG64)ReadNoFence(&CpuDvfsDomains[MTK_CPU_PPM_DOMAIN_OF(Processor->Uid)].Mhz);
+        return TRUE;
+    }
     default:
         return FALSE;
     }
@@ -781,38 +508,34 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
     KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
     CPU_PPM_PROCESSOR *Processor = CpuPpmProcessorFromHandle(Handle);
     if (Processor == NULL) goto Done;
-    if (Notification == PEP_NOTIFY_PPM_ENTER_SYSTEM_STATE) {
-        Accepted = TRUE;
-        goto Done;
-    }
-    if (Notification == PEP_NOTIFY_PPM_RESUME_FROM_SYSTEM_STATE) {
-        // The CPFM D0 exit/entry pair invalidates and reloads the hardware table.
-        Accepted = TRUE;
-        goto Done;
-    }
-    if (Notification == PEP_NOTIFY_PPM_QUERY_CAPABILITIES) {
-        PPEP_PPM_QUERY_CAPABILITIES Capabilities =
-            (PPEP_PPM_QUERY_CAPABILITIES)Data;
-        Capabilities->FeedbackCounterCount = 0;
+    ULONG Domain = MTK_CPU_PPM_DOMAIN_OF(Processor->Uid);
+    CPU_DVFS_DOMAIN *Dvfs = &CpuDvfsDomains[Domain];
+    switch (Notification) {
+    case PEP_NOTIFY_PPM_ENTER_SYSTEM_STATE:
+    case PEP_NOTIFY_PPM_RESUME_FROM_SYSTEM_STATE:
+        Accepted = TRUE; // CPFM leaves and enters D0 around it.
+        break;
+    case PEP_NOTIFY_PPM_QUERY_CAPABILITIES: {
+        PPEP_PPM_QUERY_CAPABILITIES Capabilities = (PPEP_PPM_QUERY_CAPABILITIES)Data;
+        // Without a feedback counter fxppm drops the performance states.
+        Capabilities->FeedbackCounterCount = 1;
         Capabilities->IdleStateCount = CpuIdleStatesReported ? MTK_IDLE_STATES : 0;
         Capabilities->PerformanceStatesSupported = TRUE;
         Capabilities->ParkingSupported = FALSE;
         Capabilities->DiscretePerformanceStateCount = 0;
         Capabilities->Reserved = 0;
         Accepted = TRUE;
-        goto Done;
+        break;
     }
-    if (Notification == PEP_NOTIFY_PPM_LPI_SUPPORTED) {
+    case PEP_NOTIFY_PPM_LPI_SUPPORTED:
         /* The PEP's states replace the firmware _LPI (WFI only) this boot. */
-        if (CpuIdleStatesReported) {
-            ((PPEP_PPM_LPI_SUPPORTED)Data)->OverrideLpiStates = TRUE;
-            Accepted = TRUE;
-        }
-        goto Done;
-    }
-    if (Notification == PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2) {
+        if (!CpuIdleStatesReported) break;
+        ((PPEP_PPM_LPI_SUPPORTED)Data)->OverrideLpiStates = TRUE;
+        Accepted = TRUE;
+        break;
+    case PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2: {
         PPEP_PPM_QUERY_IDLE_STATES_V2 Query = (PPEP_PPM_QUERY_IDLE_STATES_V2)Data;
-        if (!CpuIdleStatesReported || Query->Count < MTK_IDLE_STATES) goto Done;
+        if (!CpuIdleStatesReported || Query->Count < MTK_IDLE_STATES) break;
         for (ULONG State = 0; State < MTK_IDLE_STATES; ++State) {
             const MTK_IDLE_STATE_DESC *Desc = MtkIdleStateDesc(Processor->Uid, State);
             PEP_PROCESSOR_IDLE_STATE_V2 *Out = &Query->IdleStates[State];
@@ -828,51 +551,45 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
         }
         Query->Count = MTK_IDLE_STATES;
         Accepted = TRUE;
-        goto Done;
+        break;
     }
-    ULONG Domain = Processor->Uid < 6U ? 0U : 1U;
-    CPU_DVFS_DOMAIN *Dvfs = &CpuDvfsDomains[Domain];
-
-    // PEP perf notifications return capabilities or accept the new request.
-    // Requests arriving before CPFM or SVS is ready are replayed in D0.
-
-    switch (Notification) {
+    case PEP_NOTIFY_PPM_QUERY_FEEDBACK_COUNTERS: {
+        // The clock speed in MHz, like the stock mtk_cpufreq_hw_get.
+        PPEP_PPM_QUERY_FEEDBACK_COUNTERS Query = (PPEP_PPM_QUERY_FEEDBACK_COUNTERS)Data;
+        if (Query->Count != 1) break;
+        RtlZeroMemory(&Query->Counters[0], sizeof(Query->Counters[0]));
+        Query->Counters[0].Type = PROCESSOR_FEEDBACK_TYPE_INSTANTANEOUS;
+        Query->Counters[0].Counter = PROCESSOR_FEEDBACK_COUNTER_FREQUENCY;
+        Query->Counters[0].NominalRate = Dvfs->NominalMhz;
+        Dvfs->Reported = Accepted = TRUE;
+        break;
+    }
     case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES: {
-        PPEP_PPM_QUERY_PERF_CAPABILITIES Capabilities =
-            (PPEP_PPM_QUERY_PERF_CAPABILITIES)Data;
-        if (CpuPpmBuildDomainLocked(CpuPpmDevice, Domain)) {
-            Capabilities->HighestPerformance = Dvfs->Table.HighestPerformance;
-            Capabilities->NominalPerformance = Dvfs->Table.NominalPerformance;
-            Capabilities->LowestNonlinearPerformance = Dvfs->Table.LowestNonlinearPerformance;
-            Capabilities->LowestPerformance = Dvfs->Table.LowestPerformance;
-        } else {
-            Capabilities->HighestPerformance = Domain == 0U ?
-                CPU_PPM_EARLY_HIGH_LITTLE : CPU_PPM_EARLY_HIGH_BIG;
-            Capabilities->NominalPerformance = Capabilities->HighestPerformance;
-            Capabilities->LowestNonlinearPerformance = Domain == 0U ?
-                CPU_PPM_EARLY_LOW_LITTLE : CPU_PPM_EARLY_LOW_BIG;
-            Capabilities->LowestPerformance = Capabilities->LowestNonlinearPerformance;
-        }
+        // The stock table names neither a boost nor a nonlinear threshold.
+        PPEP_PPM_QUERY_PERF_CAPABILITIES Capabilities = (PPEP_PPM_QUERY_PERF_CAPABILITIES)Data;
+        Capabilities->HighestPerformance = Capabilities->NominalPerformance = Dvfs->Highest;
+        Capabilities->LowestNonlinearPerformance = Capabilities->LowestPerformance = Dvfs->Lowest;
         Capabilities->DomainId = Domain;
-        Capabilities->DomainMembers = Domain == 0U ? 6U : 2U;
-        Accepted = TRUE;
+        Capabilities->DomainMembers = CpuDomains[Domain].Processors;
+        Dvfs->Reported = Accepted = TRUE;
         break;
     }
     case PEP_NOTIFY_PPM_PERF_CONSTRAINTS: {
+        // No limit. The level must lie in [lowest, nominal] (MSDN, Platform
+        // Performance Thresholds); fxppm drops the performance states otherwise.
         PPEP_PPM_PERF_CONSTRAINTS Constraints = (PPEP_PPM_PERF_CONSTRAINTS)Data;
-        // The stock OPP data does not specify a sustained thermal/power threshold.
-        Constraints->GuaranteedPerformanceLimit = 0;
+        Constraints->GuaranteedPerformanceLimit = Dvfs->Highest;
         Constraints->LimitReasons = 0;
         Accepted = TRUE;
         break;
     }
     case PEP_NOTIFY_PPM_PERF_SET: {
-        CPU_DEVICE *Device = CpuPpmDevice;
-        Dvfs->Request = *(PPEP_PPM_PERF_SET)Data;
-        Dvfs->RequestValid = Dvfs->Pending = TRUE;
-        if (CpuPpmBuildDomainLocked(Device, Domain))
-            (VOID)CpuDvfsApplyLocked(Device, Domain);
-        if (Device && Dvfs->Pending) CpuDvfsScheduleLocked(Device);
+        // DISPATCH_LEVEL. CpuDvfsStart applies a request that comes before D0.
+        PPEP_PPM_PERF_SET Set = (PPEP_PPM_PERF_SET)Data;
+        Dvfs->Desired = Set->DesiredPerformance;
+        Dvfs->Maximum = Set->MaximumPerformance;
+        Dvfs->Requested = TRUE;
+        if (Dvfs->Registers != NULL) CpuDvfsApplyLocked(Dvfs);
         Accepted = TRUE;
         break;
     }
@@ -882,44 +599,6 @@ static BOOLEAN CpuPpmNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data) {
 Done:
     KeReleaseSpinLock(&CpuPpmLock, OldIrql);
     return Accepted;
-}
-
-VOID CpuIoControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength, size_t InputLength, ULONG Code) {
-    NTSTATUS Status = STATUS_INVALID_DEVICE_REQUEST;
-    ULONG_PTR Completed = 0;
-    if (Code == IOCTL_MTK_CPU_SET_OPP) {
-        if (InputLength != sizeof(MTK_CPU_TARGET) || OutputLength) {
-            Status = STATUS_INVALID_PARAMETER;
-        } else {
-            MTK_CPU_TARGET *Target;
-            Status = WdfRequestRetrieveInputBuffer(Request, sizeof(*Target), (PVOID *)&Target, NULL);
-            if (NT_SUCCESS(Status))
-                Status = CpuSetOpp(CpuDevice(WdfIoQueueGetDevice(Queue)), Target);
-        }
-    } else if (Code == IOCTL_MTK_CPU_QUERY_DOMAIN) {
-        if (InputLength != sizeof(ULONG)) {
-            Status = STATUS_INVALID_PARAMETER;
-        } else if (OutputLength < sizeof(MTK_CPU_READING)) {
-            Status = STATUS_BUFFER_TOO_SMALL;
-        } else {
-            PVOID Input;
-            Status = WdfRequestRetrieveInputBuffer(Request, sizeof(ULONG), &Input, NULL);
-            if (NT_SUCCESS(Status)) {
-                ULONG Domain = *(PULONG)Input;
-                PVOID Output;
-                Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(MTK_CPU_READING), &Output, NULL);
-                if (NT_SUCCESS(Status)) {
-                    MTK_CPU_READING Reading = {0};
-                    Status = CpuRead(CpuDevice(WdfIoQueueGetDevice(Queue)), Domain, &Reading, NULL);
-                    if (NT_SUCCESS(Status)) {
-                        RtlCopyMemory(Output, &Reading, sizeof(Reading));
-                        Completed = sizeof(Reading);
-                    }
-                }
-            }
-        }
-    }
-    WdfRequestCompleteWithInformation(Request, Status, Completed);
 }
 
 NTSTATUS CpuAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
@@ -935,26 +614,7 @@ NTSTATUS CpuAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     WDF_OBJECT_ATTRIBUTES Attributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, CPU_DEVICE);
     WDFDEVICE Device;
-    NTSTATUS Status = WdfDeviceCreate(&Init, &Attributes, &Device);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    WDF_TIMER_CONFIG Timer;
-    WDF_TIMER_CONFIG_INIT(&Timer, CpuDvfsTimer);
-    Timer.AutomaticSerialization = FALSE;
-    WDF_OBJECT_ATTRIBUTES TimerAttributes;
-    WDF_OBJECT_ATTRIBUTES_INIT(&TimerAttributes);
-    TimerAttributes.ParentObject = Device;
-    Status = WdfTimerCreate(&Timer, &TimerAttributes, &CpuDevice(Device)->ReadyTimer);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    WDF_IO_QUEUE_CONFIG Queue;
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&Queue, WdfIoQueueDispatchSequential);
-    Queue.PowerManaged = WdfTrue;
-    Queue.EvtIoDeviceControl = CpuIoControl;
-    Status = WdfIoQueueCreate(Device, &Queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    return WdfDeviceCreateDeviceInterface(Device, &GUID_DEVINTERFACE_MTK_CPU, NULL);
+    return WdfDeviceCreate(&Init, &Attributes, &Device);
 }
 
 /* PoFx has no PEP-unregister API, so once the PEP is registered this image
@@ -990,20 +650,6 @@ static const PCWSTR CpuIdleGuardNames[] = {
     L"DeepIdleStrikes", L"DeepIdleFallbacks", L"DeepIdleLastFailure", L"DeepIdleBoots"};
 C_ASSERT(sizeof(MTK_IDLE_GUARD) == ARRAYSIZE(CpuIdleGuardNames) * sizeof(ULONG));
 
-static NTSTATUS CpuIdleOpenKey(PHANDLE Key) {
-    OBJECT_ATTRIBUTES Attributes;
-    if (CpuIdleParameters.Buffer == NULL) return STATUS_DEVICE_NOT_READY;
-    InitializeObjectAttributes(&Attributes, &CpuIdleParameters,
-        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    return ZwCreateKey(Key, KEY_READ | KEY_WRITE, &Attributes, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
-}
-
-static NTSTATUS CpuIdleWriteValue(HANDLE Key, PCWSTR Name, ULONG Type, const VOID *Data, ULONG Bytes) {
-    UNICODE_STRING Value;
-    RtlInitUnicodeString(&Value, Name);
-    return ZwSetValueKey(Key, &Value, 0, Type, (PVOID)Data, Bytes);
-}
-
 static VOID CpuIdleReadGuard(HANDLE Key) {
     ULONG *Fields = (ULONG *)&CpuIdleGuard;
     UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
@@ -1022,7 +668,7 @@ static VOID CpuIdleReadGuard(HANDLE Key) {
 static VOID CpuIdleWriteGuard(HANDLE Key) {
     const ULONG *Fields = (const ULONG *)&CpuIdleGuard;
     for (ULONG Index = 0; Index < ARRAYSIZE(CpuIdleGuardNames); ++Index)
-        CpuIdleWriteValue(Key, CpuIdleGuardNames[Index], REG_DWORD, &Fields[Index], sizeof(ULONG));
+        CpuWriteValue(Key, CpuIdleGuardNames[Index], REG_DWORD, &Fields[Index], sizeof(ULONG));
 }
 
 /* The page is uncached device-visible RAM: copy it word by word. */
@@ -1030,7 +676,7 @@ static VOID CpuIdleWritePage(HANDLE Key, PCWSTR Name) {
     if (CpuIdlePage == NULL) return;
     for (ULONG Index = 0; Index < ARRAYSIZE(CpuIdlePageCopy); ++Index)
         CpuIdlePageCopy[Index] = ((volatile ULONG *)CpuIdlePage)[Index];
-    CpuIdleWriteValue(Key, Name, REG_BINARY, CpuIdlePageCopy, sizeof(CpuIdlePageCopy));
+    CpuWriteValue(Key, Name, REG_BINARY, CpuIdlePageCopy, sizeof(CpuIdlePageCopy));
 }
 
 static VOID CpuIdleSleep(LONG Seconds) {
@@ -1047,7 +693,7 @@ static BOOLEAN CpuIdleArmLocked(HANDLE Key) {
         return FALSE;
 
     CpuIdleGuard.Running = CpuIdleLevel;
-    if (NT_SUCCESS(CpuIdleWriteValue(Key, L"DeepIdleRunning", REG_DWORD,
+    if (NT_SUCCESS(CpuWriteValue(Key, L"DeepIdleRunning", REG_DWORD,
         &CpuIdleGuard.Running, sizeof(CpuIdleGuard.Running))) && NT_SUCCESS(ZwFlushKey(Key))) {
         CpuIdleSession->ArmedCounter = CPU_IDLE_COUNTER();
         CpuIdleSession->Armed = 1;
@@ -1069,7 +715,7 @@ static VOID CpuIdleArmThread(PVOID Context) {
     CpuIdleSleep(CPU_IDLE_ARM_DELAY_SECONDS);
     while (ReadNoFence(&CpuIdleAllowed) != CPU_IDLE_STOPPED && !CPU_IDLE_HIVE_READY()) CpuIdleSleep(10);
     KeWaitForSingleObject(&CpuIdleGuardLock, Executive, KernelMode, FALSE, NULL);
-    if (ReadNoFence(&CpuIdleAllowed) != CPU_IDLE_STOPPED && NT_SUCCESS(CpuIdleOpenKey(&Key))) {
+    if (ReadNoFence(&CpuIdleAllowed) != CPU_IDLE_STOPPED && NT_SUCCESS(CpuOpenParameters(&Key))) {
         Armed = CpuIdleArmLocked(Key);
         ZwClose(Key);
     }
@@ -1078,7 +724,7 @@ static VOID CpuIdleArmThread(PVOID Context) {
     while (ReadNoFence(&CpuIdleAllowed) != CPU_IDLE_STOPPED) {
         CpuIdleSleep(CPU_IDLE_SNAPSHOT_SECONDS);
         KeWaitForSingleObject(&CpuIdleGuardLock, Executive, KernelMode, FALSE, NULL);
-        if (ReadNoFence(&CpuIdleAllowed) != CPU_IDLE_STOPPED && NT_SUCCESS(CpuIdleOpenKey(&Key))) {
+        if (ReadNoFence(&CpuIdleAllowed) != CPU_IDLE_STOPPED && NT_SUCCESS(CpuOpenParameters(&Key))) {
             CpuIdleWritePage(Key, L"DeepIdleSession");
             ZwClose(Key);
         }
@@ -1096,7 +742,7 @@ VOID CpuIdleShutdown(WDFDEVICE Device) {
     KeWaitForSingleObject(&CpuIdleGuardLock, Executive, KernelMode, FALSE, NULL);
     CpuIdleSession->GuardFlags |= MTK_IDLE_GUARD_SHUTDOWN;
     MtkIdleGuardClean(&CpuIdleGuard, CpuIdleLevel, MtkIdleResumes(CpuIdleSession, CpuIdleLevel));
-    if (NT_SUCCESS(CpuIdleOpenKey(&Key))) {
+    if (NT_SUCCESS(CpuOpenParameters(&Key))) {
         CpuIdleWriteGuard(Key);
         CpuIdleWritePage(Key, L"DeepIdleSession");
         /* Windows persists registry changes during normal shutdown. */
@@ -1155,7 +801,7 @@ static VOID CpuIdleInitialize(PCUNICODE_STRING Path) {
     CpuIdleParameters.MaximumLength = (USHORT)sizeof(CpuIdleParametersBuffer);
     RtlCopyUnicodeString(&CpuIdleParameters, Path);
     (VOID)RtlAppendUnicodeToString(&CpuIdleParameters, Suffix);
-    if (!NT_SUCCESS(CpuIdleOpenKey(&Key))) return;
+    if (!NT_SUCCESS(CpuOpenParameters(&Key))) return;
 
     RecordStatus = CpuIdleMapRecord(&CpuIdlePage);
     TimerActive = CpuIdlePage != NULL && CpuIdleCounterHz != 0 && MtkIdleTimerActive(CpuIdlePage);
@@ -1167,9 +813,9 @@ static VOID CpuIdleInitialize(PCUNICODE_STRING Path) {
     CpuIdleReadGuard(Key);
     Level = CpuIdleStableBootLevel(&CpuIdleGuard, &Flags, TimerActive);
     CpuIdleWriteGuard(Key);
-    CpuIdleWriteValue(Key, L"DeepIdleBootFlags", REG_DWORD, &Flags, sizeof(Flags));
-    CpuIdleWriteValue(Key, L"DeepIdleBootLevel", REG_DWORD, &Level, sizeof(Level));
-    CpuIdleWriteValue(Key, L"DeepIdleRecordStatus", REG_DWORD, &RecordStatus, sizeof(RecordStatus));
+    CpuWriteValue(Key, L"DeepIdleBootFlags", REG_DWORD, &Flags, sizeof(Flags));
+    CpuWriteValue(Key, L"DeepIdleBootLevel", REG_DWORD, &Level, sizeof(Level));
+    CpuWriteValue(Key, L"DeepIdleRecordStatus", REG_DWORD, &RecordStatus, sizeof(RecordStatus));
     ZwClose(Key);
     if (CpuIdlePage == NULL) return;
     CpuIdleSession = (volatile MTK_IDLE_SESSION *)(CpuIdlePage + MTK_IDLE_SESSION_OFFSET);

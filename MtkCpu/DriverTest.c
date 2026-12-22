@@ -27,6 +27,12 @@ static VOID TestReleaseSpinLock(PKSPIN_LOCK Lock, KIRQL OldIrql) {
 #define KeInitializeSpinLock TestInitializeSpinLock
 #define KeAcquireSpinLock TestAcquireSpinLock
 #define KeReleaseSpinLock TestReleaseSpinLock
+static ULONG64 TestNow;
+static ULONG TestDelays;
+static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
+#undef KeQueryInterruptTime
+#define KeQueryInterruptTime() TestNow
+#define KeDelayExecutionThread TestDelay
 static ULONG64 TestCounter;
 static ULONG TestWfiCalls, TestBarriers;
 #define CPU_IDLE_COUNTER() (TestCounter += 1000)
@@ -69,11 +75,8 @@ static ULONG MockLifecycleDebug(ULONG Component,ULONG Level,PCSTR Format,...) {
 #undef DbgPrintEx
 
 #define TEST_DEVICE ((WDFDEVICE)(ULONG_PTR)0x100)
-#define TEST_QUEUE ((WDFQUEUE)(ULONG_PTR)0x101)
-#define TEST_REQUEST ((WDFREQUEST)(ULONG_PTR)0x102)
 #define TEST_RAW ((WDFCMRESLIST)(ULONG_PTR)0x103)
 #define TEST_TRANSLATED ((WDFCMRESLIST)(ULONG_PTR)0x104)
-#define TEST_TIMER ((WDFTIMER)(ULONG_PTR)0x105)
 #define CHECK(Condition) do { ++MtkCpuAssertionCount; if (!(Condition) && !Failure) Failure = __LINE__; } while (0)
 
 static WDFFUNC TestWdf[WdfFunctionTableNumEntries];
@@ -84,70 +87,60 @@ ULONG WdfStructureCount;
 WDF_STRUCT_INFO WdfStructures;
 static CPU_DEVICE Device;
 static CM_PARTIAL_RESOURCE_DESCRIPTOR Descriptors[2][ARRAYSIZE(CpuResources)];
-static ULONG Registers[MTK_CPU_DOMAIN_COUNT][0x120 / sizeof(ULONG)];
+static ULONG Registers[MTK_CPU_PPM_DOMAINS][0x120 / sizeof(ULONG)];
 static ULONG Version, ScalingMode;
-static union { ULONG Domain; MTK_CPU_READING Reading; MTK_CPU_TARGET Target; } Buffer;
-static ULONG Maps, Unmaps, MapFailure, Reads, Count, Writes;
-static ULONG WorkerRequests, TimerStarts, TimerStops, EnableWrites;
-static POHANDLE LastWorkerHandle;
-static BOOLEAN ChangePerformance, ChangeVersion, LoseReady, ChangeMode, IgnoreWrite, LoseReadyOnWrite;
-static NTSTATUS CompletionStatus, BufferStatus;
-static ULONG_PTR Completed;
+static ULONG Maps, Unmaps, MapFailure, Reads, Count, Writes, EnableWrites;
+static ULONG ReadyAfterDelays[MTK_CPU_PPM_DOMAINS];
+static ULONG RecordWrites;
+static CPU_DVFS_RECORD Record;
 __declspec(dllexport) volatile ULONG MtkCpuAssertionCount;
 static int Failure;
 
 static ULONG TestRead(PULONG Address) {
     ++Reads;
-    if (Address == &Version) {
-        CHECK(Device.Region[CPU_VERSION_RESOURCE] == &Version);
-        return Version;
-    }
-    if (Address == &ScalingMode) {
-        CHECK(Device.Region[CPU_MODE_RESOURCE] == &ScalingMode);
-        return ScalingMode;
-    }
-    for (ULONG Domain = 0; Domain < MTK_CPU_DOMAIN_COUNT; ++Domain) {
+    if (Address == &Version || Address == &ScalingMode) return *Address;
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) {
         ULONG_PTR Offset = (ULONG_PTR)Address - (ULONG_PTR)Registers[Domain];
         if (Offset >= sizeof(Registers[Domain])) continue;
-        CHECK(Device.Region[Domain] == Registers[Domain]);
-        CHECK(Offset < MTK_CPU_MAX_OPPS * sizeof(ULONG) ||
-              Offset == CPU_ENABLE || Offset == CPU_PERFORMANCE || Offset == CPU_STATUS);
-        ULONG Value = *Address;
-        if (Offset == CPU_PERFORMANCE && ChangePerformance) ++*Address;
-        if (Offset == CPU_PERFORMANCE && ChangeVersion) Version = 1;
-        if (Offset == CPU_PERFORMANCE && ChangeMode) ScalingMode = 1;
-        if (Offset == CPU_PERFORMANCE && LoseReady) Registers[Domain][CPU_STATUS / 4] = 0;
-        return Value;
+        CHECK(Offset < MTK_CPU_PPM_MAX_OPPS * sizeof(ULONG) || Offset == CPU_PERFORMANCE || Offset == CPU_STATE);
+        return *Address;
     }
     CHECK(FALSE);
     return MAXULONG;
 }
 
+/* The controller takes requests only after ENABLE, and only an index of its
+ * table or, with frequency scaling, one of its speeds. */
 static VOID TestWrite(PULONG Address, ULONG Value) {
-    Writes++;
-    for (ULONG Domain = 0; Domain < MTK_CPU_DOMAIN_COUNT; ++Domain) {
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) {
         if (Address == &Registers[Domain][CPU_ENABLE / 4]) {
-            CHECK(Value == 1 && *Address == 0 && Registers[Domain][0]);
-            *Address = Value;
+            CHECK(Value == 1);
             ++EnableWrites;
-            --Writes;
-            return;
-        }
-        if (Address != &Registers[Domain][CPU_PERFORMANCE / 4]) continue;
-        CHECK(Registers[Domain][CPU_ENABLE / 4] == 1 && Registers[Domain][CPU_STATUS / 4] == 3);
-        CHECK(ScalingMode ? (Value == (Registers[Domain][0] & 0x3fff) * 1000 ||
-            Value == (Registers[Domain][1] & 0x3fff) * 1000) : Value < 2);
-        if (!IgnoreWrite) *Address = Value;
-        if (LoseReadyOnWrite) Registers[Domain][CPU_STATUS / 4] = 0;
+        } else if (Address == &Registers[Domain][CPU_PERFORMANCE / 4]) {
+            CHECK(Registers[Domain][CPU_ENABLE / 4] == 1 && (Registers[Domain][CPU_STATE / 4] & CPU_STATE_CPUFREQ));
+            CHECK(ScalingMode ? Value == Registers[Domain][0] * 1000 || Value == Registers[Domain][1] * 1000 ||
+                Value == Registers[Domain][2] * 1000 : Value < 3);
+            ++Writes;
+        } else continue;
+        *Address = Value;
         return;
     }
     CHECK(FALSE);
 }
 
+static NTSTATUS TestDelay(KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Interval) {
+    CHECK(Mode == KernelMode && !Alertable && Interval->QuadPart == -10000);
+    TestNow += 156250; // A 1 ms delay lasts until the next clock tick.
+    ++TestDelays;
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain)
+        if (ReadyAfterDelays[Domain] && ReadyAfterDelays[Domain] == TestDelays) Registers[Domain][CPU_STATE / 4] = 3;
+    return STATUS_SUCCESS;
+}
+
 static PVOID TestMap(PHYSICAL_ADDRESS Address, SIZE_T Bytes, ULONG Protection) {
     ULONG Index = Maps++;
     CHECK(Index < ARRAYSIZE(CpuResources));
-    CHECK(Protection == (PAGE_NOCACHE | (Index < MTK_CPU_DOMAIN_COUNT ? PAGE_READWRITE : PAGE_READONLY)));
+    CHECK(Protection == (PAGE_NOCACHE | (Index < MTK_CPU_PPM_DOMAINS ? PAGE_READWRITE : PAGE_READONLY)));
     CHECK(Address.QuadPart == CpuResources[Index].Address && Bytes == CpuResources[Index].Length);
     if (Maps == MapFailure) return NULL;
     PULONG Regions[] = {Registers[0], Registers[1], &Version, &ScalingMode};
@@ -176,368 +169,260 @@ static PCM_PARTIAL_RESOURCE_DESCRIPTOR TestDescriptor(PWDF_DRIVER_GLOBALS Global
     CHECK((List == TEST_RAW || List == TEST_TRANSLATED) && Index < Count);
     return &Descriptors[List == TEST_TRANSLATED][Index];
 }
-static WDFDEVICE TestQueueDevice(PWDF_DRIVER_GLOBALS Globals, WDFQUEUE Queue) {
-    UNREFERENCED_PARAMETER(Globals);
-    CHECK(Queue == TEST_QUEUE);
-    return TEST_DEVICE;
-}
-static NTSTATUS TestInput(PWDF_DRIVER_GLOBALS Globals, WDFREQUEST Request, size_t Bytes, PVOID *Address, size_t *Length) {
-    UNREFERENCED_PARAMETER(Globals);
-    CHECK(Request == TEST_REQUEST && (Bytes == sizeof(ULONG) || Bytes == sizeof(MTK_CPU_TARGET)) && !Length);
-    *Address = &Buffer;
-    return BufferStatus;
-}
-static NTSTATUS TestOutput(PWDF_DRIVER_GLOBALS Globals, WDFREQUEST Request, size_t Bytes, PVOID *Address, size_t *Length) {
-    UNREFERENCED_PARAMETER(Globals);
-    CHECK(Request == TEST_REQUEST && Bytes == sizeof(MTK_CPU_READING) && !Length);
-    *Address = &Buffer; // METHOD_BUFFERED can reuse the input buffer.
-    return BufferStatus;
-}
-static VOID TestComplete(PWDF_DRIVER_GLOBALS Globals, WDFREQUEST Request, NTSTATUS Status, ULONG_PTR Information) {
-    UNREFERENCED_PARAMETER(Globals);
-    CHECK(Request == TEST_REQUEST && CompletionStatus == STATUS_PENDING);
-    CompletionStatus = Status;
-    Completed = Information;
-}
-static VOID TestRequestWorker(POHANDLE Handle) {
-    ++WorkerRequests;
-    LastWorkerHandle = Handle;
-}
-
-static BOOLEAN TestTimerStart(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, LONGLONG Delay) {
-    UNREFERENCED_PARAMETER(Globals);
-    CHECK(Timer == TEST_TIMER && Delay == WDF_REL_TIMEOUT_IN_MS(CPU_READY_POLL_MS));
-    ++TimerStarts;
-    return FALSE;
-}
-
-static BOOLEAN TestTimerStop(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer, BOOLEAN Wait) {
-    UNREFERENCED_PARAMETER(Globals);
-    CHECK(Timer == TEST_TIMER && Wait);
-    ++TimerStops;
-    return FALSE;
-}
-
-static WDFOBJECT TestTimerParent(PWDF_DRIVER_GLOBALS Globals, WDFTIMER Timer) {
-    UNREFERENCED_PARAMETER(Globals);
-    CHECK(Timer == TEST_TIMER);
-    return TEST_DEVICE;
-}
-
 static VOID ResetFixture(VOID) {
-    CpuPpmDevice = NULL;
     CpuInitializePpm();
     RtlZeroMemory(&Device, sizeof(Device));
     RtlZeroMemory(Registers, sizeof(Registers));
     RtlZeroMemory(Descriptors, sizeof(Descriptors));
-    Maps = Unmaps = MapFailure = Reads = Version = ScalingMode = Writes = 0;
-    WorkerRequests = TimerStarts = TimerStops = EnableWrites = 0;
-    Device.ReadyTimer = TEST_TIMER;
-    LastWorkerHandle = NULL;
-    ChangePerformance = ChangeVersion = LoseReady = ChangeMode = IgnoreWrite = LoseReadyOnWrite = FALSE;
-    BufferStatus = STATUS_SUCCESS;
+    RtlZeroMemory(ReadyAfterDelays, sizeof(ReadyAfterDelays));
+    Maps = Unmaps = MapFailure = Reads = Version = ScalingMode = Writes = EnableWrites = TestDelays = 0;
     Count = ARRAYSIZE(CpuResources);
     for (ULONG Index = 0; Index < Count; ++Index) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR Resource = &Descriptors[0][Index];
         Resource->Type = CmResourceTypeMemory;
-        Resource->Flags = Index < MTK_CPU_DOMAIN_COUNT ? CM_RESOURCE_MEMORY_READ_WRITE : CM_RESOURCE_MEMORY_READ_ONLY;
+        Resource->Flags = Index < MTK_CPU_PPM_DOMAINS ? CM_RESOURCE_MEMORY_READ_WRITE : CM_RESOURCE_MEMORY_READ_ONLY;
         Resource->u.Memory.Start.QuadPart = CpuResources[Index].Address;
         Resource->u.Memory.Length = CpuResources[Index].Length;
         Descriptors[1][Index] = *Resource;
     }
-    for (ULONG Domain = 0; Domain < MTK_CPU_DOMAIN_COUNT; ++Domain) {
-        Registers[Domain][CPU_ENABLE / 4] = 1;
-        Registers[Domain][CPU_STATUS / 4] = 3;
+    for (ULONG Domain = 0; Domain < MTK_CPU_PPM_DOMAINS; ++Domain) {
+        Registers[Domain][CPU_STATE / 4] = 3;
         Registers[Domain][0] = 2000 + 200 * Domain;
         Registers[Domain][1] = 1500 + 200 * Domain;
-        Registers[Domain][2] = Registers[Domain][1];
+        Registers[Domain][2] = 500 + 225 * Domain;
+        Registers[Domain][3] = Registers[Domain][2]; // The first repeated speed ends the table.
         Registers[Domain][CPU_PERFORMANCE / 4] = 1;
     }
 }
 
-static VOID Request(ULONG Domain, ULONG Code, size_t In, size_t Out, NTSTATUS Expected) {
-    RtlFillMemory(&Buffer, sizeof(Buffer), 0x5a);
-    Buffer.Domain = Domain;
-    CompletionStatus = STATUS_PENDING;
-    Completed = MAXULONG_PTR;
-    CpuIoControl(TEST_QUEUE, TEST_REQUEST, Out, In, Code);
-    CHECK(CompletionStatus == Expected);
-    CHECK(Completed == (Expected == STATUS_SUCCESS ? sizeof(MTK_CPU_READING) : 0));
-    if (Expected != STATUS_SUCCESS)
-        CHECK(Buffer.Domain == Domain && Buffer.Reading.RequestedKhz == 0x5a5a5a5a);
-}
-static VOID Query(ULONG Domain, NTSTATUS Expected) {
-    Request(Domain, IOCTL_MTK_CPU_QUERY_DOMAIN, sizeof(ULONG), sizeof(MTK_CPU_READING), Expected);
-}
-
-static VOID SetOpp(ULONG Domain, ULONG Khz, NTSTATUS Expected) {
-    Buffer.Target = (MTK_CPU_TARGET){Domain, Khz};
-    CompletionStatus = STATUS_PENDING;
-    Completed = MAXULONG_PTR;
-    CpuIoControl(TEST_QUEUE, TEST_REQUEST, 0, sizeof(MTK_CPU_TARGET), IOCTL_MTK_CPU_SET_OPP);
-    CHECK(CompletionStatus == Expected && Completed == 0);
-    CHECK(Buffer.Target.Domain == Domain && Buffer.Target.FrequencyKhz == Khz);
+static WCHAR CpuIds[CPU_PPM_PROCESSOR_COUNT][16] = {
+    L"ACPI\\ACPI0007\\0", L"ACPI\\ACPI0007\\1", L"ACPI\\ACPI0007\\2", L"ACPI\\ACPI0007\\3",
+    L"ACPI\\ACPI0007\\4", L"ACPI\\ACPI0007\\5", L"ACPI\\ACPI0007\\6", L"ACPI\\ACPI0007\\7"};
+static PEPHANDLE Processors[CPU_PPM_PROCESSOR_COUNT];
+static VOID RegisterProcessors(VOID) {
+    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) {
+        UNICODE_STRING Id;
+        PEP_PREPARE_DEVICE Prepare = {&Id, FALSE};
+        PEP_REGISTER_DEVICE Register = {0};
+        PEP_DEVICE_STARTED Started = {0};
+        RtlInitUnicodeString(&Id, CpuIds[Uid]);
+        CHECK(CpuDpmNotify(PEP_DPM_PREPARE_DEVICE, &Prepare) && Prepare.DeviceAccepted);
+        Register.DeviceId = &Id;
+        Register.KernelHandle = (POHANDLE)(ULONG_PTR)(0x700 + Uid);
+        CHECK(CpuDpmNotify(PEP_DPM_REGISTER_DEVICE, &Register) && Register.DeviceAccepted == PepDeviceAccepted);
+        Processors[Uid] = Register.DeviceHandle;
+        CHECK(Processors[Uid] == (PEPHANDLE)&CpuPpmProcessors[Uid]);
+        Started.DeviceHandle = Processors[Uid];
+        CHECK(CpuDpmNotify(PEP_DPM_DEVICE_STARTED, &Started));
+    }
 }
 
-static VOID CheckTargets(VOID) {
+/* What Windows does with the answers at processor start (MSDN PPM power
+ * notifications and Platform Performance Thresholds; the order and the checks
+ * are those of fxppm.sys 26100/26300 InitPepPerfStates and
+ * RegisterKernelPepPerf). FALSE leaves the processor without DVFS. */
+typedef struct {
+    ULONG Highest, Nominal, LowestNonlinear, Lowest, NominalMhz, DomainId, DomainMembers;
+} INBOX_PERF;
+static BOOLEAN InboxStart(PEPHANDLE Processor, INBOX_PERF *Perf) {
+    PEP_PPM_QUERY_CAPABILITIES Caps = {0};
+    PEP_PPM_QUERY_FEEDBACK_COUNTERS Counters = {0};
+    PEP_PPM_QUERY_PERF_CAPABILITIES Range = {0};
+    PEP_PPM_PERF_CONSTRAINTS Limit = {0};
+    PEP_PPM_FEEDBACK_READ Read = {0};
+    if (!CpuPpmNotify(Processor, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps) || !Caps.PerformanceStatesSupported ||
+        Caps.FeedbackCounterCount != 1 || Caps.DiscretePerformanceStateCount || Caps.Reserved) return FALSE;
+    Counters.Count = Caps.FeedbackCounterCount;
+    if (!CpuPpmNotify(Processor, PEP_NOTIFY_PPM_QUERY_FEEDBACK_COUNTERS, &Counters) ||
+        Counters.Counters[0].Counter != PROCESSOR_FEEDBACK_COUNTER_FREQUENCY ||
+        Counters.Counters[0].Type != PROCESSOR_FEEDBACK_TYPE_INSTANTANEOUS || Counters.Counters[0].Affinitized ||
+        Counters.Counters[0].DiscountIdle || Counters.Counters[0].Reserved || !Counters.Counters[0].NominalRate) return FALSE;
+    if (!CpuPpmNotify(Processor, PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES, &Range) ||
+        Range.HighestPerformance < Range.NominalPerformance ||
+        Range.NominalPerformance < Range.LowestNonlinearPerformance ||
+        Range.LowestNonlinearPerformance < Range.LowestPerformance || !Range.LowestPerformance) return FALSE;
+    if (!CpuPpmNotify(Processor, PEP_NOTIFY_PPM_PERF_CONSTRAINTS, &Limit) ||
+        Limit.GuaranteedPerformanceLimit > Range.NominalPerformance ||
+        Limit.GuaranteedPerformanceLimit < Range.LowestPerformance) return FALSE;
+    // The 32-bit products fxppm forms from these numbers.
+    if ((ULONG64)Range.HighestPerformance * Counters.Counters[0].NominalRate + Range.NominalPerformance / 2 > MAXULONG ||
+        (ULONG64)Range.HighestPerformance * 100 > MAXULONG) return FALSE;
+    if (!CpuPpmNotify(Processor, PEP_NOTIFY_PPM_FEEDBACK_READ, &Read) || !Read.InstantaneousValue ||
+        Read.InstantaneousValue > Counters.Counters[0].NominalRate) return FALSE;
+    *Perf = (INBOX_PERF){Range.HighestPerformance, Range.NominalPerformance, Range.LowestNonlinearPerformance,
+        Range.LowestPerformance, Counters.Counters[0].NominalRate, Range.DomainId, Range.DomainMembers};
+    return TRUE;
+}
+
+// All processors of a domain have to agree (fxppm ValidatePepPerformanceSymmetry).
+static VOID CheckDomains(const INBOX_PERF *Perf) {
+    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) {
+        ULONG Domain = Uid < 6 ? 0 : 1;
+        CHECK(Perf[Uid].DomainId == Domain && Perf[Uid].DomainMembers == (Domain ? 2u : 6u));
+        CHECK(RtlEqualMemory(&Perf[Uid], &Perf[Domain ? 6 : 0], sizeof(*Perf)));
+        CHECK(Perf[Uid].NominalMhz == (Domain ? 2200u : 2000u));
+        CHECK(Perf[Uid].Highest == (Domain ? 2200u : 748u) && Perf[Uid].Lowest == (Domain ? 725u : 187u));
+    }
+}
+
+static BOOLEAN Set(ULONG Uid, ULONG Desired, ULONG Maximum) {
+    PEP_PPM_PERF_SET_V2 Request = {0, Maximum, Desired, 0, 0, 0};
+    return CpuPpmNotify(Processors[Uid], PEP_NOTIFY_PPM_PERF_SET, &Request);
+}
+static ULONG64 Speed(ULONG Uid) {
+    PEP_PPM_FEEDBACK_READ Read = {0};
+    ULONG Locks = SpinLockCalls, BeforeReads = Reads;
+    CHECK(CpuPpmNotify(Processors[Uid], PEP_NOTIFY_PPM_FEEDBACK_READ, &Read));
+    CHECK(SpinLockCalls == Locks && Reads == BeforeReads); // Interrupts may be off.
+    return Read.InstantaneousValue;
+}
+
+static VOID TestDvfs(VOID) {
+    INBOX_PERF Perf[CPU_PPM_PROCESSOR_COUNT];
+    PEP_PPM_FEEDBACK_READ Read = {.CounterIndex = 1};
+
+    RtlInitUnicodeString(&CpuIdleParameters, L"\\Registry\\Machine\\System\\MtkCpuTest");
+
+    // Processors that start before the controller and after it are one domain.
     ResetFixture();
-    SetOpp(0, 1500000, STATUS_DEVICE_NOT_READY);
-    CHECK(!Writes && !Reads);
-    Descriptors[0][CPU_VERSION_RESOURCE].u.Memory.Start.QuadPart = 0x0011c7fc;
-    CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR);
-    CHECK(!Maps);
-    Descriptors[0][CPU_VERSION_RESOURCE].u.Memory.Start.QuadPart = 0x00114ffc;
+    RegisterProcessors();
+    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; Uid += 2) CHECK(InboxStart(Processors[Uid], &Perf[Uid]));
+    CHECK(!Reads && !CpuPpmNotify(Processors[0], PEP_NOTIFY_PPM_FEEDBACK_READ, &Read));
+    CHECK(Set(6, 725, 2200) && !Writes);
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
-    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    Request(0, IOCTL_MTK_CPU_SET_OPP, sizeof(ULONG), 0, STATUS_INVALID_PARAMETER);
-    Request(0, IOCTL_MTK_CPU_SET_OPP, sizeof(MTK_CPU_TARGET), 4, STATUS_INVALID_PARAMETER);
-    SetOpp(2, 1500000, STATUS_INVALID_PARAMETER);
-    SetOpp(0, 0, STATUS_INVALID_PARAMETER);
-    SetOpp(0, 1700000, STATUS_INVALID_PARAMETER);
-    SetOpp(0, 1500000, STATUS_SUCCESS);
-    CHECK(!Writes);
+    Registers[0][0] = 1900; // A slower bin does not change what Windows was told.
+    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(EnableWrites == 2 && !TestDelays && Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 2);
+    CHECK(Speed(6) == 725 && Speed(0) == 1500);
+    CHECK(RecordWrites == 1 && Record.Domain[0].Status == STATUS_SUCCESS && Record.Domain[0].HardwareState == 3 &&
+        Record.Domain[0].Opps == 3 && Record.Domain[0].HighestMhz == 1900 && Record.Domain[1].HighestMhz == 2200);
+    for (ULONG Uid = 1; Uid < CPU_PPM_PROCESSOR_COUNT; Uid += 2) CHECK(InboxStart(Processors[Uid], &Perf[Uid]));
+    CheckDomains(Perf);
+    CHECK(Set(0, 748, 748) && Registers[0][CPU_PERFORMANCE / 4] == 0 && Speed(5) == 1900);
 
-    SetOpp(0, 2000000, STATUS_SUCCESS);
-    CHECK(Writes == 1 && Registers[0][CPU_PERFORMANCE / 4] == 0);
-    CHECK(Registers[1][CPU_PERFORMANCE / 4] == 1);
-    SetOpp(1, 2200000, STATUS_SUCCESS);
-    CHECK(Writes == 2 && Registers[1][CPU_PERFORMANCE / 4] == 0);
-    Query(1, STATUS_SUCCESS);
-    CHECK(Buffer.Reading.RequestedKhz == 2200000);
+    // The usual order. An OPP is the slowest one that reaches the request.
+    ResetFixture();
+    RegisterProcessors();
+    CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS && !Writes);
+    for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) CHECK(InboxStart(Processors[Uid], &Perf[Uid]));
+    CheckDomains(Perf);
+    CHECK(Set(6, 2200, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 0 && Speed(7) == 2200);
+    CHECK(Set(7, 1701, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 0);
+    CHECK(Set(7, 1700, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 1 && Speed(6) == 1700);
+    CHECK(Set(7, 726, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 1);
+    CHECK(Set(7, 725, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 2);
+    // A thermal limit between two OPPs takes the slower one.
+    CHECK(Set(6, 2199, 2199) && Registers[1][CPU_PERFORMANCE / 4] == 1);
+    CHECK(Set(6, 1699, 1699) && Registers[1][CPU_PERFORMANCE / 4] == 2);
+    CHECK(Set(6, 1, 1) && Registers[1][CPU_PERFORMANCE / 4] == 2);
+    CHECK(Registers[0][CPU_PERFORMANCE / 4] == 1 && Set(3, 748, 748) && Registers[0][CPU_PERFORMANCE / 4] == 0);
 
-    ScalingMode = 1;
-    SetOpp(1, 1700000, STATUS_SUCCESS);
-    CHECK(Registers[1][CPU_PERFORMANCE / 4] == 1700000 && Writes == 3);
-    SetOpp(1, 1800000, STATUS_INVALID_PARAMETER);
-    SetOpp(1, 1700000, STATUS_SUCCESS);
-    Query(1, STATUS_SUCCESS);
-    CHECK(Buffer.Reading.RequestedKhz == 1700000 && Writes == 3);
-    ScalingMode = 0;
-    Registers[1][CPU_PERFORMANCE / 4] = 0;
-    ChangeMode = TRUE;
-    SetOpp(1, 1700000, STATUS_RETRY);
-    ChangeMode = FALSE;
-    ScalingMode = 0;
-    Registers[0][CPU_PERFORMANCE / 4] = 1800000;
-    SetOpp(0, 1500000, STATUS_NOT_SUPPORTED);
-    Registers[0][CPU_PERFORMANCE / 4] = 0;
-    Version = 3;
-    SetOpp(0, 1500000, STATUS_DEVICE_NOT_READY);
-    Version = 2;
-    ChangePerformance = TRUE;
-    SetOpp(0, 1500000, STATUS_RETRY);
-    CHECK(Writes == 3);
-    ChangePerformance = FALSE;
-    Registers[0][CPU_PERFORMANCE / 4] = 0;
-
-    IgnoreWrite = TRUE;
-    SetOpp(0, 1500000, STATUS_IO_DEVICE_ERROR);
-    CHECK(Writes == 4 && Registers[0][CPU_PERFORMANCE / 4] == 0);
-    IgnoreWrite = FALSE;
-    LoseReadyOnWrite = TRUE;
-    SetOpp(0, 1500000, STATUS_DEVICE_POWER_FAILURE);
-    SetOpp(0, 2000000, STATUS_DEVICE_NOT_READY);
-    CHECK(Writes == 5);
-    LoseReadyOnWrite = FALSE;
-    Registers[0][CPU_STATUS / 4] = 3;
-    Query(0, STATUS_SUCCESS);
-    CHECK(Buffer.Reading.ControllerValue == 1 && Buffer.Reading.RequestedKhz == 1500000);
+    // The table and the request survive a power cycle of the controller.
     CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    ULONG BeforeWrites = Writes, BeforeReads = Reads;
+    CHECK(Set(6, 1700, 2200) && Writes == BeforeWrites && Reads == BeforeReads);
+    ScalingMode = 1; // Frequency scaling takes kHz.
+    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(Registers[0][CPU_PERFORMANCE / 4] == 2000000 && Registers[1][CPU_PERFORMANCE / 4] == 1700000);
+    CHECK(Speed(0) == 2000 && Speed(6) == 1700);
+    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
     CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS && Unmaps == Count);
-    SetOpp(0, 1500000, STATUS_DEVICE_NOT_READY);
-    CHECK(Writes == 5);
+
+    // Stock waits 300 ms for both state bits, then needs only the CPUFREQ bit.
+    ResetFixture();
+    RegisterProcessors();
+    CHECK(Set(0, 748, 748) && Set(6, 2200, 2200) && !Writes);
+    Registers[0][CPU_STATE / 4] = 1;
+    Registers[1][CPU_STATE / 4] = 0;
+    CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(TestDelays == 40 && EnableWrites == 2 && Writes == 1 && Registers[0][CPU_PERFORMANCE / 4] == 0);
+    CHECK(!CpuDvfsDomains[1].Registers && Speed(6) == 2200 && InboxStart(Processors[6], &Perf[6]));
+    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    TestDelays = 0;
+    ReadyAfterDelays[1] = 23;
+    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
+    CHECK(TestDelays == 23 && Writes == 3 && Registers[1][CPU_PERFORMANCE / 4] == 0);
+    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+    CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
+
+    // Table version 2 has a wider MHz field; an empty or unordered table is refused.
+    static const struct { ULONG Version, Entries[4], Opps; NTSTATUS Status; } Tables[] = {
+        {2, {4500, 1500, 500, 500}, 3, STATUS_SUCCESS},
+        {1, {0x17000 | 2000, 0x12000 | 1500, 500, 500}, 3, STATUS_SUCCESS},
+        {1, {0, 0, 0, 0}, 0, STATUS_DEVICE_DATA_ERROR},
+        {1, {1500, 2000, 500, 500}, 0, STATUS_DEVICE_DATA_ERROR},
+        {1, {2000, 1500, 0, 0}, 0, STATUS_DEVICE_DATA_ERROR},
+    };
+    for (ULONG Index = 0; Index < ARRAYSIZE(Tables); ++Index) {
+        ResetFixture();
+        Version = Tables[Index].Version;
+        RtlCopyMemory(Registers[0], Tables[Index].Entries, sizeof(Tables[Index].Entries));
+        CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
+        CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS);
+        CHECK(Record.TableVersion == Version && Record.Domain[0].Status == Tables[Index].Status &&
+            Record.Domain[0].Opps == Tables[Index].Opps && Record.Domain[1].Opps == 3);
+        CHECK(CpuDvfsDomains[0].Registers == (Tables[Index].Opps ? Registers[0] : NULL));
+        CHECK(CpuDvfsDomains[0].NominalMhz == (Version == 2 ? 4500u : 2000u));
+    }
+    CpuIdleParameters.Buffer = NULL;
 }
 
 static VOID TestPpm(VOID) {
-    static WCHAR Cpu6Id[] = {0x0041,0x0043,0x0050,0x0049,0x005c,0x0041,0x0043,0x0050,
-        0x0049,0x0030,0x0030,0x0030,0x0037,0x005c,0x0036};
-    static WCHAR BadCpuId[] = {0x0041,0x0043,0x0050,0x0049,0x005c,0x0041,0x0043,0x0050,
-        0x0049,0x0030,0x0030,0x0030,0x0037,0x005c,0x0038};
-    UNICODE_STRING Id = {sizeof(Cpu6Id), sizeof(Cpu6Id), Cpu6Id};
-    UNICODE_STRING BadId = {sizeof(BadCpuId), sizeof(BadCpuId), BadCpuId};
-    PEP_PREPARE_DEVICE Prepare = {&Id, FALSE};
-    PEP_PREPARE_DEVICE BadPrepare = {&BadId, FALSE};
-    PEP_REGISTER_DEVICE Register = {0};
-    PEP_DEVICE_STARTED Started = {0};
+    PEPHANDLE Processor;
+    UNICODE_STRING BadId;
+    PEP_PREPARE_DEVICE BadPrepare = {&BadId, TRUE};
     PEP_DEVICE_POWER_STATE Power = {0};
     PEP_PPM_ENTER_SYSTEM_STATE Enter = {0};
     PEP_PPM_RESUME_FROM_SYSTEM_STATE Resume = {0};
     PEP_PPM_QUERY_CAPABILITIES Caps = {0};
-    PEP_PPM_QUERY_PERF_CAPABILITIES Perf = {0};
-    PEP_WORK Work = {0};
-    PEP_POWER_CONTROL_COMPLETE WorkComplete = {0};
-    PEP_PPM_PERF_SET Set = {0};
-    ULONG BeforeWrites;
-
     ResetFixture();
-    CHECK(CpuDpmNotify(PEP_DPM_PREPARE_DEVICE, &Prepare) && Prepare.DeviceAccepted);
+    RegisterProcessors();
+    Processor = Processors[6];
+    RtlInitUnicodeString(&BadId, L"ACPI\\ACPI0007\\8");
     CHECK(CpuDpmNotify(PEP_DPM_PREPARE_DEVICE, &BadPrepare) && !BadPrepare.DeviceAccepted);
-    Register.DeviceId = &Id;
-    Register.KernelHandle = (POHANDLE)(ULONG_PTR)0x777;
-    Register.DeviceAccepted = PepDeviceNotAccepted;
-    CHECK(CpuDpmNotify(PEP_DPM_REGISTER_DEVICE, &Register));
-    CHECK(Register.DeviceAccepted == PepDeviceAccepted &&
-        Register.DeviceHandle == (PEPHANDLE)&CpuPpmProcessors[6]);
-    /* Capability flags must be available before device MMIO preparation. */
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps));
-    CHECK(Caps.PerformanceStatesSupported && !Caps.DiscretePerformanceStateCount);
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES, &Perf));
-    CHECK(Perf.DomainId == 1 && Perf.DomainMembers == 2 &&
-          Perf.HighestPerformance == CPU_PPM_EARLY_HIGH_BIG &&
-          Perf.NominalPerformance == CPU_PPM_EARLY_HIGH_BIG &&
-          Perf.LowestNonlinearPerformance == CPU_PPM_EARLY_LOW_BIG &&
-          Perf.LowestPerformance == CPU_PPM_EARLY_LOW_BIG);
     {
-        /* Before CPFM starts, perf notifications still get valid answers. */
-        PEP_PPM_PERF_CONSTRAINTS Constraints = {0x55, 0x55};
-        PEP_PPM_PERF_SET EarlySet = {CPU_PPM_EARLY_LOW_BIG, CPU_PPM_EARLY_HIGH_BIG,
-            CPU_PPM_EARLY_HIGH_BIG, 0, 0};
-        ULONG BeforeReads = Reads, BeforeWritesEarly = Writes;
-        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_CONSTRAINTS, &Constraints));
-        CHECK(Constraints.GuaranteedPerformanceLimit == 0 && Constraints.LimitReasons == 0);
-        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &EarlySet));
-        CHECK(Reads == BeforeReads && Writes == BeforeWritesEarly);
-    }
-    {
-        /* Any-IRQL/interrupts-disabled notifications never take CpuPpmLock. */
+        /* Notifications that may come with interrupts off never take CpuPpmLock. */
         PEP_PPM_IDLE_EXECUTE Execute = {STATUS_SUCCESS, 0, 0};
         PEP_PPM_TEST_IDLE_STATE TestIdle = {0, 0, 0};
         PEP_PPM_IS_PROCESSOR_HALTED Halted = {TRUE};
         PEP_PPM_INITIATE_WAKE Wake = {FALSE};
         PEP_PPM_IDLE_COMPLETE IdleComplete = {0};
         ULONG Residency[4] = {0x11, 0x22, 0x33, 0x44};
-        ULONG BeforeLocks = SpinLockCalls, BeforeReads = Reads;
-        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_IDLE_EXECUTE, &Execute) &&
+        ULONG BeforeLocks = SpinLockCalls;
+        CHECK(CpuPpmNotify(Processor, PEP_NOTIFY_PPM_IDLE_EXECUTE, &Execute) &&
               Execute.Status == STATUS_NOT_SUPPORTED);
         Execute.Status = STATUS_SUCCESS;
-        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE, &Execute) &&
+        CHECK(CpuPpmNotify(Processor, PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE, &Execute) &&
               Execute.Status == STATUS_NOT_SUPPORTED);
-        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_TEST_IDLE_STATE, &TestIdle) &&
+        CHECK(CpuPpmNotify(Processor, PEP_NOTIFY_PPM_TEST_IDLE_STATE, &TestIdle) &&
               TestIdle.VetoReason == CPU_PPM_IDLE_VETO);
         CHECK(CpuPpmNotify(NULL, PEP_NOTIFY_PPM_IS_PROCESSOR_HALTED, &Halted) && !Halted.Halted);
-        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_INITIATE_WAKE, &Wake) &&
-              Wake.NeedInterruptForCompletion);
-        CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_IDLE_COMPLETE, &IdleComplete));
+        CHECK(CpuPpmNotify(Processor, PEP_NOTIFY_PPM_INITIATE_WAKE, &Wake) && Wake.NeedInterruptForCompletion);
+        CHECK(CpuPpmNotify(Processor, PEP_NOTIFY_PPM_IDLE_COMPLETE, &IdleComplete));
         CHECK(!CpuPpmNotify(NULL, PEP_NOTIFY_PPM_QUERY_PLATFORM_STATE_RESIDENCIES, Residency));
         CHECK(Residency[0] == 0x11 && Residency[3] == 0x44);
-        CHECK(SpinLockCalls == BeforeLocks && Reads == BeforeReads);
+        CHECK(SpinLockCalls == BeforeLocks);
     }
     {
         /* A required component idle-state notification completes in place for
          * an accepted processor and is refused for any other handle. */
-        PEP_NOTIFY_COMPONENT_IDLE_STATE Idle = {Register.DeviceHandle, 0, 1, FALSE, FALSE};
+        PEP_NOTIFY_COMPONENT_IDLE_STATE Idle = {Processor, 0, 1, FALSE, FALSE};
         PEP_NOTIFY_COMPONENT_IDLE_STATE Foreign = {(PEPHANDLE)&Idle, 0, 1, FALSE, FALSE};
-        ULONG BeforeReads = Reads, BeforeWritesIdle = Writes;
         CHECK(CpuDpmNotify(PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE, &Idle) && Idle.Completed);
         Idle.DriverNotified = TRUE; Idle.IdleState = 0; Idle.Completed = FALSE;
         CHECK(CpuDpmNotify(PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE, &Idle) && Idle.Completed);
         CHECK(!CpuDpmNotify(PEP_DPM_NOTIFY_COMPONENT_IDLE_STATE, &Foreign) && !Foreign.Completed);
-        CHECK(Reads == BeforeReads && Writes == BeforeWritesIdle && WorkerRequests == 0);
     }
-    CpuPpmKernelInformation.RequestWorker = TestRequestWorker;
-    CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS);
-    CHECK(WorkerRequests == 0);
-    Registers[0][CPU_ENABLE / 4] = 0;
-    Registers[0][CPU_STATUS / 4] = 0; // A55 powers up late.
-    Registers[1][CPU_ENABLE / 4] = 0;
-    Registers[1][CPU_STATUS / 4] = 1; // A76 CPUFREQ is on, SVS initializing.
-    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    CHECK(EnableWrites == 2 && TimerStarts == 1 && Writes == 0);
-    /* A ready performance table exists before PEP announces the processor.
-     * DEVICE_STARTED must not queue a PoFx worker from inside that callback. */
-    Registers[1][CPU_STATUS / 4] = CPU_READY_MASK;
-    CpuDvfsTimer(TEST_TIMER);
-    CHECK(TimerStarts == 2 && EnableWrites == 2);
-    CHECK(Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
-    CHECK(CpuDvfsDomains[0].Table.Count == 0 && CpuDvfsDomains[1].Table.Count == 2);
-    Started.DeviceHandle = Register.DeviceHandle;
-    CHECK(CpuDpmNotify(PEP_DPM_DEVICE_STARTED, &Started));
-    CHECK(WorkerRequests == 0);
-    Power.DeviceHandle = Register.DeviceHandle;
-    Power.PowerState = PowerDeviceD0;
-    Power.Complete = TRUE;
+    Power.DeviceHandle = Processor;
     CHECK(CpuDpmNotify(PEP_DPM_DEVICE_POWER_STATE, &Power));
-    CHECK(WorkerRequests == 1 && LastWorkerHandle == Register.KernelHandle);
-    CHECK(CpuDpmNotify(PEP_DPM_WORK, &Work) && Work.NeedWork && Work.WorkInformation);
-    CHECK(Work.WorkInformation->WorkType == PepWorkRequestPowerControl &&
-          Work.WorkInformation->PowerControl.DeviceHandle == Register.KernelHandle &&
-          Work.WorkInformation->PowerControl.PowerControlCode == &CpuPpmPerfConstraintChange &&
-          Work.WorkInformation->PowerControl.InBuffer == NULL &&
-          Work.WorkInformation->PowerControl.OutBuffer == NULL);
-    WorkComplete.DeviceHandle = Register.DeviceHandle;
-    WorkComplete.RequestContext = Work.WorkInformation->PowerControl.RequestContext;
-    WorkComplete.Status = STATUS_SUCCESS;
-    {
-        GUID Other = CpuPpmPerfConstraintChange;
-        Other.Data1 ^= 1;
-        WorkComplete.PowerControlCode = &Other;
-        CHECK(!CpuDpmNotify(PEP_DPM_POWER_CONTROL_COMPLETE, &WorkComplete));
-        WorkComplete.PowerControlCode = NULL;
-        CHECK(!CpuDpmNotify(PEP_DPM_POWER_CONTROL_COMPLETE, &WorkComplete));
-    }
-    {
-        /* PoFx may return a copy of the GUID rather than the PEP's pointer. */
-        GUID Copy = CpuPpmPerfConstraintChange;
-        WorkComplete.PowerControlCode = &Copy;
-        CHECK(CpuDpmNotify(PEP_DPM_POWER_CONTROL_COMPLETE, &WorkComplete));
-    }
-    CHECK(WorkerRequests == 1);
-    Registers[0][CPU_STATUS / 4] = CPU_READY_MASK;
-    CpuDvfsTimer(TEST_TIMER);
-    CHECK(TimerStarts == 2 && EnableWrites == 2 && Writes == 1);
-    CHECK(CpuDvfsDomains[0].Table.Count == 2 && CpuDvfsDomains[1].Table.Count == 2);
-    CHECK(WorkerRequests == 1);
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps));
-    CHECK(Caps.PerformanceStatesSupported && !Caps.DiscretePerformanceStateCount);
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES, &Perf));
-    CHECK(Perf.DomainId == 1 && Perf.DomainMembers == 2);
-    CHECK(Perf.HighestPerformance == 2252800 && Perf.LowestPerformance == 1740800);
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_ENTER_SYSTEM_STATE, &Enter));
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_RESUME_FROM_SYSTEM_STATE, &Resume));
-    Registers[1][CPU_PERFORMANCE / 4] = 1;
-
-    Set.MinimumPerformance = Perf.LowestPerformance;
-    Set.DesiredPerformance = 2200000;
-    Set.MaximumPerformance = Perf.HighestPerformance;
-    BeforeWrites = Writes;
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
-    CHECK(Writes == BeforeWrites + 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
-    Set.MinimumPerformance = Perf.HighestPerformance + 1;
-    BeforeWrites = Writes;
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
-    CHECK(Writes == BeforeWrites);
-    Set.MinimumPerformance = Perf.LowestPerformance;
-    Set.PerformanceTolerance = Perf.HighestPerformance + 1;
-    BeforeWrites = Writes;
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
-    CHECK(Writes == BeforeWrites &&
-        Registers[1][CPU_PERFORMANCE / 4] == 0);
-    Set.PerformanceTolerance = 0;
-    Set.MinimumPerformance = Perf.LowestPerformance + 1;
-    Set.MaximumPerformance = Perf.HighestPerformance - 1;
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
-    CHECK(Writes == BeforeWrites);
-    Set.MinimumPerformance = 0;
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_PERF_SET, &Set));
-    CHECK(Writes == BeforeWrites + 1 && Registers[1][CPU_PERFORMANCE / 4] == 1);
-
-    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    BeforeWrites = Writes;
-    CpuDvfsTimer(TEST_TIMER);
-    CHECK(Writes == BeforeWrites && TimerStops == 1);
-    CHECK(CpuDvfsDomains[1].Pending);
-    ScalingMode = 1;
-    Registers[0][CPU_STATUS / 4] = CPU_READY_MASK;
-    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    CHECK(Writes == BeforeWrites + 1 && Registers[1][CPU_PERFORMANCE / 4] == 1700000);
-    Caps = (PEP_PPM_QUERY_CAPABILITIES){0};
-    CHECK(CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps));
-    CHECK(Caps.PerformanceStatesSupported && !Caps.DiscretePerformanceStateCount);
-    ScalingMode = 0;
-    CHECK(CpuDpmNotify(PEP_DPM_UNREGISTER_DEVICE, &(PEP_UNREGISTER_DEVICE){Register.DeviceHandle}));
-    CHECK(!CpuPpmNotify(Register.DeviceHandle, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps));
-    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS);
+    CHECK(CpuPpmNotify(Processor, PEP_NOTIFY_PPM_ENTER_SYSTEM_STATE, &Enter));
+    CHECK(CpuPpmNotify(Processor, PEP_NOTIFY_PPM_RESUME_FROM_SYSTEM_STATE, &Resume));
+    CHECK(CpuDpmNotify(PEP_DPM_UNREGISTER_DEVICE, &(PEP_UNREGISTER_DEVICE){Processor}));
+    CHECK(!CpuDpmNotify(PEP_DPM_DEVICE_POWER_STATE, &Power));
+    CHECK(!CpuPpmNotify(Processor, PEP_NOTIFY_PPM_QUERY_CAPABILITIES, &Caps));
+    CHECK(!Reads && !Writes);
 }
 
 static ULONG ControlAllocs, ControlCreates, ControlFrees, ControlFinishes;
@@ -622,14 +507,14 @@ static BOOLEAN TestIdleGuardHeld;
 
 static NTSTATUS TestCreateIdleKey(PHANDLE Key, ACCESS_MASK Access, POBJECT_ATTRIBUTES Attributes,
                                   ULONG Title, PUNICODE_STRING Class, ULONG Options, PULONG Disposition) {
-    CHECK(TestIdleGuardHeld && Access == (KEY_READ | KEY_WRITE) && Attributes != NULL &&
+    CHECK(Access == (KEY_READ | KEY_WRITE) && Attributes != NULL &&
         Title == 0 && Class == NULL && Options == REG_OPTION_NON_VOLATILE && Disposition == NULL);
     *Key = (HANDLE)(ULONG_PTR)0x100;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS TestCloseIdleKey(HANDLE Key) {
-    CHECK(TestIdleGuardHeld && Key == (HANDLE)(ULONG_PTR)0x100);
+    CHECK(Key == (HANDLE)(ULONG_PTR)0x100);
     ++TestIdleKeyCloses;
     return STATUS_SUCCESS;
 }
@@ -652,8 +537,14 @@ static NTSTATUS TestSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG Title, U
                                PVOID Data, ULONG Bytes) {
     static const WCHAR MarkerName[] = L"DeepIdleRunning";
     static const WCHAR PageName[] = L"DeepIdleSession";
+    static const WCHAR DvfsName[] = L"DvfsRecord";
     UNREFERENCED_PARAMETER(Key);
     UNREFERENCED_PARAMETER(Title);
+    if (Name->Length == sizeof(DvfsName) - sizeof(WCHAR) && RtlEqualMemory(Name->Buffer, DvfsName, Name->Length)) {
+        CHECK(Type == REG_BINARY && Bytes == sizeof(Record));
+        RtlCopyMemory(&Record, Data, sizeof(Record));
+        ++RecordWrites;
+    }
     if (Name->Length == sizeof(PageName) - sizeof(WCHAR) &&
         RtlEqualMemory(Name->Buffer, PageName, Name->Length)) {
         CHECK(TestIdleGuardHeld && Type == REG_BINARY && Bytes == sizeof(CpuIdlePageCopy));
@@ -717,6 +608,7 @@ static VOID TestDeepIdle(VOID) {
     volatile MTK_IDLE_SESSION *Session;
 
     /* Without the always-on timer nothing changes: no states, LPI kept. */
+    ResetFixture();
     CpuPpmProcessors[2].Registered = TRUE;
     CpuPpmProcessors[6].Registered = TRUE;
     CHECK(!CpuIdleStatesReported);
@@ -837,14 +729,14 @@ static VOID TestDeepIdle(VOID) {
     CHECK(MtkIdleInsideMask(Session) == 0 && TestBarriers == 2 * 4);
     CHECK(CpuPpmNotify(Big, PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE, &Execute) && Execute.Status == STATUS_SUCCESS);
 
-    ULONG Flushes = TestFlushes;
+    ULONG Flushes = TestFlushes, Closes = TestIdleKeyCloses;
     UNICODE_STRING OriginalParameters = CpuIdleParameters;
     RtlInitUnicodeString(&CpuIdleParameters, L"\\Registry\\Machine\\System\\MtkCpuTest");
     CpuIdleShutdown(TEST_DEVICE);
     CpuIdleParameters = OriginalParameters;
     CHECK(CpuIdleAllowed == CPU_IDLE_STOPPED && CpuIdleGuard.Running == 0 &&
         TestRunningMarker == 0 && (Session->GuardFlags & MTK_IDLE_GUARD_SHUTDOWN) &&
-        TestFlushes == Flushes && TestShutdownPages == 1 && TestIdleKeyCloses == 1 && !TestIdleGuardHeld);
+        TestFlushes == Flushes && TestShutdownPages == 1 && TestIdleKeyCloses == Closes + 1 && !TestIdleGuardHeld);
 
     CpuIdleStatesReported = FALSE;
     CpuIdleSession = NULL;
@@ -860,13 +752,6 @@ int TestMain(VOID) {
     TestWdf[WdfObjectGetTypedContextWorkerTableIndex] = (WDFFUNC)TestContext;
     TestWdf[WdfCmResourceListGetCountTableIndex] = (WDFFUNC)TestCount;
     TestWdf[WdfCmResourceListGetDescriptorTableIndex] = (WDFFUNC)TestDescriptor;
-    TestWdf[WdfIoQueueGetDeviceTableIndex] = (WDFFUNC)TestQueueDevice;
-    TestWdf[WdfRequestRetrieveInputBufferTableIndex] = (WDFFUNC)TestInput;
-    TestWdf[WdfRequestRetrieveOutputBufferTableIndex] = (WDFFUNC)TestOutput;
-    TestWdf[WdfRequestCompleteWithInformationTableIndex] = (WDFFUNC)TestComplete;
-    TestWdf[WdfTimerStartTableIndex] = (WDFFUNC)TestTimerStart;
-    TestWdf[WdfTimerStopTableIndex] = (WDFFUNC)TestTimerStop;
-    TestWdf[WdfTimerGetParentObjectTableIndex] = (WDFFUNC)TestTimerParent;
     TestResident();
 
     for (ULONG Index = 0; Index < ARRAYSIZE(CpuResources); ++Index) {
@@ -886,87 +771,11 @@ int TestMain(VOID) {
         MapFailure = Index + 1;
         CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_INSUFFICIENT_RESOURCES);
         CHECK(Unmaps == Index && !Reads);
-        Query(0, STATUS_DEVICE_NOT_READY);
-        CHECK(!Reads);
     }
-
     ResetFixture();
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_SUCCESS && !Reads);
     CHECK(CpuPrepare(TEST_DEVICE, TEST_RAW, TEST_TRANSLATED) == STATUS_DEVICE_CONFIGURATION_ERROR);
-    Request(0, 0, sizeof(ULONG), sizeof(MTK_CPU_READING), STATUS_INVALID_DEVICE_REQUEST);
-    Request(0, IOCTL_MTK_CPU_QUERY_DOMAIN, 0, sizeof(MTK_CPU_READING), STATUS_INVALID_PARAMETER);
-    Request(0, IOCTL_MTK_CPU_QUERY_DOMAIN, sizeof(ULONG), 4, STATUS_BUFFER_TOO_SMALL);
-    BufferStatus = STATUS_BUFFER_TOO_SMALL;
-    Query(0, STATUS_BUFFER_TOO_SMALL);
-    BufferStatus = STATUS_SUCCESS;
-    CHECK(!Reads);
-    CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    Query(2, STATUS_INVALID_PARAMETER);
-
-    for (ULONG Domain = 0; Domain < MTK_CPU_DOMAIN_COUNT; ++Domain) {
-        Query(Domain, STATUS_SUCCESS);
-        CHECK(Buffer.Reading.ControllerValue == 1 && Buffer.Reading.FrequencyCount == 2);
-        CHECK(Buffer.Reading.FrequenciesKhz[0] == 2000000 + 200000 * Domain);
-        CHECK(Buffer.Reading.RequestedKhz == 1500000 + 200000 * Domain);
-        CHECK(Buffer.Reading.FrequenciesKhz[2] == 0);
-    }
-
-    PULONG R = Registers[0];
-    R[0] |= 0x1000;
-    Query(0, STATUS_SUCCESS);
-    CHECK(Buffer.Reading.FrequenciesKhz[0] == 2000000);
-    Version = 2;
-    Query(0, STATUS_SUCCESS);
-    CHECK(Buffer.Reading.FrequenciesKhz[0] == 6096000);
-    R[CPU_PERFORMANCE / 4] = 1800000;
-    Query(0, STATUS_SUCCESS);
-    CHECK(Buffer.Reading.RequestedKhz == 1800000 && Buffer.Reading.ControllerValue == 1800000);
-
-    R[CPU_PERFORMANCE / 4] = 1499999;
-    Query(0, STATUS_DEVICE_DATA_ERROR);
-    R[CPU_PERFORMANCE / 4] = 6096001;
-    Query(0, STATUS_DEVICE_DATA_ERROR);
-    R[CPU_PERFORMANCE / 4] = 2;
-    Query(0, STATUS_DEVICE_DATA_ERROR);
-    R[CPU_PERFORMANCE / 4] = 1;
-    R[1] = 0;
-    Query(0, STATUS_DEVICE_DATA_ERROR);
-    R[1] = MAXULONG;
-    Query(0, STATUS_DEVICE_DATA_ERROR);
-    R[1] = 7000;
-    Query(0, STATUS_DEVICE_DATA_ERROR);
-    for (ULONG Index = 0; Index < MTK_CPU_MAX_OPPS; ++Index) R[Index] = 2000 - 10 * Index;
-    R[CPU_PERFORMANCE / 4] = 31;
-    Query(0, STATUS_SUCCESS);
-    CHECK(Buffer.Reading.RequestedKhz == 1690000 && Buffer.Reading.FrequencyCount == 32);
-
-    R[CPU_ENABLE / 4] = 0;
-    ULONG Before = Reads;
-    Query(0, STATUS_DEVICE_NOT_READY);
-    CHECK(Reads == Before + 2);
-    R[CPU_ENABLE / 4] = 1;
-    R[CPU_STATUS / 4] = MAXULONG;
-    Query(0, STATUS_DEVICE_NOT_READY);
-    R[CPU_STATUS / 4] = 3;
-    Version = 3;
-    Query(0, STATUS_DEVICE_NOT_READY);
-    Version = 2;
-    R[CPU_PERFORMANCE / 4] = 0;
-    ChangePerformance = TRUE;
-    Query(0, STATUS_RETRY);
-    ChangePerformance = FALSE;
-    ChangeVersion = TRUE;
-    Query(0, STATUS_RETRY);
-    ChangeVersion = FALSE;
-    LoseReady = TRUE;
-    Query(0, STATUS_RETRY);
-
-    CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
-    CHECK(CpuRelease(TEST_DEVICE, TEST_TRANSLATED) == STATUS_SUCCESS && Unmaps == Count);
-    Before = Reads;
-    Query(0, STATUS_DEVICE_NOT_READY);
-    CHECK(Reads == Before);
-    CheckTargets();
+    TestDvfs();
     TestPpm();
     TestDeepIdle();
     CHECK(SpinLockCalls > 0);
