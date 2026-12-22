@@ -26,7 +26,8 @@ D0FailedAt, D0Failed, TcStage and D0ExitFailed remain unchanged.
 
 Debugger IHVDRIVER messages record stages/status from passive paths.
 No additional USB transfers or register accesses are required. Diagnostic
-registry writes are best effort and retain the existing flush rate limit.
+registry values are visible immediately. Windows persists them on its regular
+schedule, so a sudden power loss can omit the latest entries.
 
 ## Worker and USB-C timing
 
@@ -43,7 +44,7 @@ registry writes are best effort and retain the existing flush rate limit.
 * TcStepPeakUs: the longest USB-C step (charger query, Type-C and PD
   step, accessory publication) since start; TcQueryPeakUs: the longest
   charger VBUS query in it. A PD partner waits 24-30 ms for an answer.
-  While a PD sequence is in flight the record and its flush wait until
+  While a PD sequence is in flight the record waits until
   it ends, or one second at most.
 * TcOwnerDefers: steps that answered PD as a sink without calling BAT0.
   BAT0 holds its charger lock through a whole poll, so while a PD

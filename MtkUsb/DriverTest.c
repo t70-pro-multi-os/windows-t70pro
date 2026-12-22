@@ -57,12 +57,10 @@ static LONG UsbTestDecrement(volatile LONG *Target);
 static NTSTATUS UsbTestCreateRegistryKey(ULONG Root,PWSTR Path);
 static NTSTATUS UsbTestWriteRegistryValue(ULONG Root,PCWSTR Path,PCWSTR Name,ULONG Type,PVOID Data,ULONG Bytes);
 static NTSTATUS UsbTestOpenKey(PHANDLE Key,ACCESS_MASK Access,POBJECT_ATTRIBUTES Attributes);
-static NTSTATUS UsbTestFlushKey(HANDLE Key);
 static NTSTATUS UsbTestCloseKey(HANDLE Key);
 static NTSTATUS UsbTestQueryValueKey(HANDLE Key,PUNICODE_STRING Name,KEY_VALUE_INFORMATION_CLASS Class,
     PVOID Buffer,ULONG Length,PULONG Result);
 static VOID UsbTestInitUnicodeString(PUNICODE_STRING String,PCWSTR Source);
-static LONG UsbTestOr(volatile LONG *Target,LONG Value);
 static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
     MTK_USB_PHY_CORE *Core,MTK_USB_PHY_USB_MODE Mode,
     const MTK_USB_PHY_HOST_TUNING *HostTuning);
@@ -135,7 +133,6 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 #define RtlCreateRegistryKey UsbTestCreateRegistryKey
 #define RtlWriteRegistryValue UsbTestWriteRegistryValue
 #define ZwOpenKey UsbTestOpenKey
-#define ZwFlushKey UsbTestFlushKey
 #define ZwClose UsbTestCloseKey
 #define ZwQueryValueKey UsbTestQueryValueKey
 #define RtlInitUnicodeString UsbTestInitUnicodeString
@@ -159,8 +156,6 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 #define InterlockedExchange UsbTestExchange
 #define InterlockedIncrement UsbTestIncrement
 #define InterlockedDecrement UsbTestDecrement
-#undef InterlockedOr
-#define InterlockedOr UsbTestOr
 #define RtlZeroMemory(D,N) memset((D),0,(N))
 #define RtlCopyMemory(D,S,N) memcpy((D),(S),(N))
 
@@ -265,7 +260,6 @@ static MTK_USB_PHY_STATUS UsbTestMtkUsbPhyCoreSetUsbMode(
 #define TEST_TC_WORKER ((WDFWORKITEM)(ULONG_PTR)0x110)
 #define TEST_TC_TIMER ((WDFTIMER)(ULONG_PTR)0x111)
 #define TEST_UCM_CONNECTOR ((UCMCONNECTOR)(ULONG_PTR)0x112)
-#define TEST_DIAG_WORKER ((WDFWORKITEM)(ULONG_PTR)0x113)
 #define TEST_BOARD_TARGETS 8
 #define TEST_BOARD_TARGET_BASE ((ULONG_PTR)0x120)
 #define TEST_BOARD_TARGET(N) ((WDFIOTARGET)(TEST_BOARD_TARGET_BASE+(N)))
@@ -312,7 +306,7 @@ static USB_CONTROLLER UsbTestController;
 static USB_DEVICE UsbTestDevice,UsbTestHub;
 static USB_ENDPOINT UsbTestEndpoint;
 static USB_OBJECT UsbTestUcxObject,UsbTestRootObject,UsbTestWorkObject,UsbTestTimerObject;
-static USB_OBJECT UsbTestTcWorkObject,UsbTestTcTimerObject,UsbTestDiagWorkObject;
+static USB_OBJECT UsbTestTcWorkObject,UsbTestTcTimerObject;
 static USB_QUEUE UsbTestManagementContext,UsbTestRootInterruptContext;
 static TEST_CONTEXT_MAP UsbTestContexts[TEST_CONTEXTS];
 static TEST_QUEUE_SLOT UsbTestQueues[TEST_QUEUES];
@@ -464,9 +458,6 @@ static struct {
 } UsbTestCharger;
 
 static ULONG UsbTestTcEnqueues,UsbTestTcFlushes,UsbTestTcTimerStarts,UsbTestTcTimerStops;
-/* The flush work item: queued by the driver, run by a system worker thread
- * that holds nothing of the driver. */
-static BOOLEAN UsbTestDiagQueued,UsbTestInDiagWork;
 static LONGLONG UsbTestTcDue;
 static struct {
   WDF_INTERRUPT_CONFIG Config;
@@ -1014,9 +1005,6 @@ static VOID UsbTestInitController(VOID) {
   UsbTestAddContext((WDFOBJECT)TEST_TC_WORKER,&UsbTestTcWorkObject);
   UsbTestAddContext((WDFOBJECT)TEST_TC_TIMER,&UsbTestTcTimerObject);
   UsbTestController.TcWorker=TEST_TC_WORKER;UsbTestController.TcTimer=TEST_TC_TIMER;
-  UsbTestDiagWorkObject.Controller=&UsbTestController;
-  UsbTestAddContext((WDFOBJECT)TEST_DIAG_WORKER,&UsbTestDiagWorkObject);
-  UsbTestController.DiagWorker=TEST_DIAG_WORKER;UsbTestDiagQueued=FALSE;
   memset(&UsbTestBoard,0,sizeof(UsbTestBoard));
   UsbTestTcEnqueues=UsbTestTcFlushes=UsbTestTcTimerStarts=UsbTestTcTimerStops=0;UsbTestTcDue=0;
   UsbTestMakeQueue(TEST_MANAGEMENT,&UsbTestManagementContext)->Started=TRUE;
@@ -1298,59 +1286,32 @@ static NTSTATUS UsbTestWaitEvent(PVOID Object,KWAIT_REASON Reason,KPROCESSOR_MOD
 static NTSTATUS UsbTestCreateRegistryKey(ULONG Root,PWSTR Path) {
   UNREFERENCED_PARAMETER(Root);UNREFERENCED_PARAMETER(Path);return STATUS_SUCCESS;
 }
-/* The diagnostic values by name: Value as the registry holds it, Disk as
- * the last flush left it on disk. */
-typedef struct { WCHAR Name[32]; ULONG Value,Disk; BOOLEAN Present,OnDisk; } USB_TEST_VALUE;
+/* Values visible to readers of the diagnostic key. */
+typedef struct { WCHAR Name[32]; ULONG Value; } USB_TEST_VALUE;
 static USB_TEST_VALUE UsbTestDiag[160];
 static ULONG UsbTestDiagCount;
 static BOOLEAN UsbTestDiagKeyMissing;
-static ULONG UsbTestKeyOpens,UsbTestKeyCloses,UsbTestKeyFlushes;
+static ULONG UsbTestKeyOpens,UsbTestKeyCloses;
 #define USB_TEST_DIAG_KEY ((HANDLE)(ULONG_PTR)0xd1a6)
-/* Markers handed to the flush when the step after them ran. */
+/* Markers already published when the next step starts. */
 static ULONG UsbTestStageAtTakeOver,UsbTestStageAtCore,UsbTestTcStageAtBoost;
-static VOID UsbTestRunDiagWork(VOID) {
-  if(!UsbTestDiagQueued) return;
-  CHECK(UsbTestIrql==PASSIVE_LEVEL && !UsbTestInDiagWork);
-  UsbTestDiagQueued=FALSE;UsbTestInDiagWork=TRUE;
-  UsbDiagWork(TEST_DIAG_WORKER);
-  UsbTestInDiagWork=FALSE;
-}
 static BOOLEAN UsbTestSameName(PCWSTR A,PCWSTR B) {
   while(*A && *A==*B) {A++;B++;}
   return *A==*B;
 }
 static BOOLEAN UsbTestDiagValue(PCWSTR Name,ULONG *Value) {
   for(ULONG I=0;I<UsbTestDiagCount;I++)
-    if(UsbTestDiag[I].Present && UsbTestSameName(UsbTestDiag[I].Name,Name)) {*Value=UsbTestDiag[I].Value;return TRUE;}
+    if(UsbTestSameName(UsbTestDiag[I].Name,Name)) {*Value=UsbTestDiag[I].Value;return TRUE;}
   return FALSE;
 }
-// What the disk holds once the queued flush has run.
-static BOOLEAN UsbTestDiskValue(PCWSTR Name,ULONG *Value) {
-  UsbTestRunDiagWork();
-  for(ULONG I=0;I<UsbTestDiagCount;I++)
-    if(UsbTestDiag[I].OnDisk && UsbTestSameName(UsbTestDiag[I].Name,Name)) {*Value=UsbTestDiag[I].Disk;return TRUE;}
-  return FALSE;
-}
-/* The marker a flush that runs during the following step writes: the flush
- * is queued for it, or it is on disk already. 0 otherwise. */
-static ULONG UsbTestHandedToFlush(PCWSTR Name) {
-  for(ULONG I=0;I<UsbTestDiagCount;I++)
-    if(UsbTestDiag[I].Present && UsbTestSameName(UsbTestDiag[I].Name,Name))
-      return UsbTestDiagQueued || (UsbTestDiag[I].OnDisk && UsbTestDiag[I].Disk==UsbTestDiag[I].Value)?
-          UsbTestDiag[I].Value:0;
-  return 0;
+static ULONG UsbTestStageValue(PCWSTR Name) {
+  ULONG Value=0;
+  (void)UsbTestDiagValue(Name,&Value);
+  return Value;
 }
 static VOID UsbTestRegistryReset(VOID) {
   UsbTestDiagCount=0;UsbTestDiagKeyMissing=TRUE;
-  UsbTestKeyOpens=UsbTestKeyCloses=UsbTestKeyFlushes=0;
-}
-/* A start that stopped before the registry was written out: what was not
- * flushed is gone. */
-static VOID UsbTestLoseUnflushed(VOID) {
-  UsbTestDiagQueued=FALSE;
-  for(ULONG I=0;I<UsbTestDiagCount;I++) {
-    UsbTestDiag[I].Present=UsbTestDiag[I].OnDisk;UsbTestDiag[I].Value=UsbTestDiag[I].Disk;
-  }
+  UsbTestKeyOpens=UsbTestKeyCloses=0;
 }
 static NTSTATUS UsbTestOpenKey(PHANDLE Key,ACCESS_MASK Access,POBJECT_ATTRIBUTES Attributes) {
   static const WCHAR Path[]=L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\MtkUsb\\Parameters\\Diag";
@@ -1358,7 +1319,7 @@ static NTSTATUS UsbTestOpenKey(PHANDLE Key,ACCESS_MASK Access,POBJECT_ATTRIBUTES
         (Attributes->Attributes&OBJ_KERNEL_HANDLE));
   CHECK(Attributes->ObjectName->Length==sizeof(Path)-sizeof(WCHAR) &&
         !memcmp(Attributes->ObjectName->Buffer,Path,sizeof(Path)-sizeof(WCHAR)));
-  CHECK((Access==KEY_READ || Access==KEY_QUERY_VALUE) && UsbTestIrql==PASSIVE_LEVEL);
+  CHECK(Access==KEY_QUERY_VALUE && UsbTestIrql==PASSIVE_LEVEL);
   if(UsbTestDiagKeyMissing) return STATUS_OBJECT_NAME_NOT_FOUND;
   *Key=USB_TEST_DIAG_KEY;UsbTestKeyOpens++;
   return STATUS_SUCCESS;
@@ -1366,18 +1327,6 @@ static NTSTATUS UsbTestOpenKey(PHANDLE Key,ACCESS_MASK Access,POBJECT_ATTRIBUTES
 static NTSTATUS UsbTestCloseKey(HANDLE Key) {
   CHECK(Key==USB_TEST_DIAG_KEY && UsbTestKeyCloses<UsbTestKeyOpens);
   UsbTestKeyCloses++;
-  return STATUS_SUCCESS;
-}
-/* MSDN ZwFlushKey: the whole hive is written before the call returns. Only
- * the flush work item may wait for that: no PnP or power callback, and no
- * worker that serves the controller or the USB-C port. */
-static NTSTATUS UsbTestFlushKey(HANDLE Key) {
-  CHECK(Key==USB_TEST_DIAG_KEY && UsbTestKeyCloses<UsbTestKeyOpens && UsbTestIrql==PASSIVE_LEVEL);
-  CHECK(UsbTestInDiagWork && !UsbTestController.CoreLock && !UsbTestController.WorkerThread);
-  for(ULONG I=0;I<UsbTestDiagCount;I++) if(UsbTestDiag[I].Present) {
-    UsbTestDiag[I].Disk=UsbTestDiag[I].Value;UsbTestDiag[I].OnDisk=TRUE;
-  }
-  UsbTestKeyFlushes++;
   return STATUS_SUCCESS;
 }
 static NTSTATUS UsbTestQueryValueKey(HANDLE Key,PUNICODE_STRING Name,KEY_VALUE_INFORMATION_CLASS Class,
@@ -1388,7 +1337,6 @@ static NTSTATUS UsbTestQueryValueKey(HANDLE Key,PUNICODE_STRING Name,KEY_VALUE_I
   CHECK(Length>=FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION,Data)+sizeof(ULONG));
   N=Name->Length/sizeof(WCHAR);
   for(I=0;I<UsbTestDiagCount;I++) {
-    if(!UsbTestDiag[I].Present) continue;
     for(J=0;J<N && UsbTestDiag[I].Name[J]==Name->Buffer[J];J++) {}
     if(J==N && !UsbTestDiag[I].Name[N]) break;
   }
@@ -1404,9 +1352,6 @@ static VOID UsbTestInitUnicodeString(PUNICODE_STRING String,PCWSTR Source) {
   String->Buffer=(PWSTR)Source;String->Length=(USHORT)(N*sizeof(WCHAR));
   String->MaximumLength=(USHORT)(String->Length+sizeof(WCHAR));
 }
-static LONG UsbTestOr(volatile LONG *Target,LONG Value) {
-  LONG Old=*Target;*Target=Old|Value;return Old;
-}
 static NTSTATUS UsbTestWriteRegistryValue(ULONG Root,PCWSTR Path,PCWSTR Name,ULONG Type,PVOID Data,ULONG Bytes) {
   ULONG I;
   UNREFERENCED_PARAMETER(Root);UNREFERENCED_PARAMETER(Path);
@@ -1418,9 +1363,9 @@ static NTSTATUS UsbTestWriteRegistryValue(ULONG Root,PCWSTR Path,PCWSTR Name,ULO
     CHECK(I<ARRAYSIZE(UsbTestDiag));
     if(I>=ARRAYSIZE(UsbTestDiag)) return STATUS_SUCCESS;
     while(Name[N] && N+1<ARRAYSIZE(UsbTestDiag[I].Name)) {UsbTestDiag[I].Name[N]=Name[N];N++;}
-    UsbTestDiag[I].Name[N]=0;UsbTestDiag[I].OnDisk=FALSE;UsbTestDiagCount++;
+    UsbTestDiag[I].Name[N]=0;UsbTestDiagCount++;
   }
-  UsbTestDiag[I].Value=*(ULONG *)Data;UsbTestDiag[I].Present=TRUE;
+  UsbTestDiag[I].Value=*(ULONG *)Data;
   return STATUS_SUCCESS;
 }
 static ULONG UsbTestActiveProcessors(USHORT Group) {
@@ -1469,7 +1414,7 @@ static LONG UsbTestDecrement(volatile LONG *Target) { return --(*Target); }
 MUSB_STATUS UsbTestMusbHostInitialize(MUSB_HOST *Host,const MUSB_HOST_IO *Io,const MUSB_HOST_CONFIG *Config) {
   ULONG Enqueues=UsbTestWorkEnqueues;
   UsbTestCoreInitCalls++;CHECK(Host==&UsbTestController.Core&&Io&&Config);
-  UsbTestStageAtCore=UsbTestHandedToFlush(L"Stage");
+  UsbTestStageAtCore=UsbTestStageValue(L"Stage");
   if(UsbTestController.Online)
     CHECK(UsbTestController.WaitingForVbus&&UsbTestController.WorkerThread&&!Io->Cancelled(Io->Context));
   else
@@ -1726,7 +1671,6 @@ static VOID UsbTestWorkEnqueue(PWDF_DRIVER_GLOBALS Globals,WDFWORKITEM Work) {
   UNREFERENCED_PARAMETER(Globals);
   if(Work==TEST_TC_WORKER) {UsbTestTcEnqueues++;return;}
   // MSDN WdfWorkItemEnqueue: IRQL <= DISPATCH_LEVEL; queued once.
-  if(Work==TEST_DIAG_WORKER) {CHECK(UsbTestIrql<=DISPATCH_LEVEL);UsbTestDiagQueued=TRUE;return;}
   CHECK(Work==TEST_WORKER);UsbTestWorkEnqueues++;
 }
 static VOID UsbTestWorkFlush(PWDF_DRIVER_GLOBALS Globals,WDFWORKITEM Work) {
@@ -2007,7 +1951,7 @@ static NTSTATUS UsbTestBoardI2c(ULONG Device,PWDF_MEMORY_DESCRIPTOR Input,ULONG_
       }
     }
     if(Register==0x03 && (Out[1]&0x20) && !(UsbTestBoard.Sc[3]&0x20)) {
-      UsbTestTcStageAtBoost=UsbTestHandedToFlush(L"TcStage");
+      UsbTestTcStageAtBoost=UsbTestStageValue(L"TcStage");
     }
     UsbTestBoard.Sc[Register]=Register==3?(UCHAR)(Out[1]&~0x40U):Out[1];UsbTestBoard.ChargerWrites++;
     if(UsbTestBoard.LoseGpioBeforeBoost && Register==3 && !(Out[1]&0x30) && UsbTestBoard.Pin48)
@@ -2423,7 +2367,7 @@ MTK_MUSB_PLATFORM_STATUS UsbTestPlatformAck(const MTK_MUSB_PLATFORM_IO *Io) {
  * owner's endpoints and DMA stop and the host POWER bits are installed. */
 MTK_MUSB_PLATFORM_STATUS UsbTestTakeOver(const MTK_MUSB_PLATFORM_IO *Io) {
   UsbTestTakeOverCalls++;
-  UsbTestStageAtTakeOver=UsbTestHandedToFlush(L"Stage");
+  UsbTestStageAtTakeOver=UsbTestStageValue(L"Stage");
   CHECK(Io&&Io->Context==&UsbTestController&&Io->ControllerLength==USB_BYTES);
   CHECK(UsbTestIrql==PASSIVE_LEVEL && !UsbTestController.CoreLock);
   CHECK(UsbTestController.Core.State==MUSB_HOST_STATE_HALTED);
@@ -2578,11 +2522,9 @@ static NTSTATUS UsbTestCreateSpinLock(PWDF_DRIVER_GLOBALS Globals,PWDF_OBJECT_AT
 }
 static NTSTATUS UsbTestCreateWorkItem(PWDF_DRIVER_GLOBALS Globals,PWDF_WORKITEM_CONFIG Config,PWDF_OBJECT_ATTRIBUTES Attributes,WDFWORKITEM *Work) {
   UNREFERENCED_PARAMETER(Globals);CHECK(Config&&Attributes&&Work);
-  CHECK((Config->EvtWorkItemFunc==UsbWork||Config->EvtWorkItemFunc==UsbTcWork||
-         Config->EvtWorkItemFunc==UsbDiagWork)&&
+  CHECK((Config->EvtWorkItemFunc==UsbWork||Config->EvtWorkItemFunc==UsbTcWork)&&
         !Config->AutomaticSerialization&&Attributes->ParentObject==TEST_DEVICE);
-  *Work=Config->EvtWorkItemFunc==UsbTcWork?TEST_TC_WORKER:
-      Config->EvtWorkItemFunc==UsbDiagWork?TEST_DIAG_WORKER:TEST_WORKER;
+  *Work=Config->EvtWorkItemFunc==UsbTcWork?TEST_TC_WORKER:TEST_WORKER;
   return STATUS_SUCCESS;
 }
 static NTSTATUS UsbTestCreateTimer(PWDF_DRIVER_GLOBALS Globals,PWDF_TIMER_CONFIG Config,PWDF_OBJECT_ATTRIBUTES Attributes,WDFTIMER *Timer) {
@@ -4866,7 +4808,7 @@ static VOID UsbTestStartMaskFailure(VOID) {
   CHECK(D->InterruptMaskFault && D->IsrMaskFailures==1 &&
         !D->InterruptReady && !D->SeenD0 && !UsbTestInterrupt.Connected);
   CHECK(UsbTestLineAsserted() && !UsbTestWorkEnqueues);
-  CHECK(UsbTestDiskValue(L"IsrMaskFailures",&Failures) && Failures==1);
+  CHECK(UsbTestDiagValue(L"IsrMaskFailures",&Failures) && Failures==1);
   UsbTestPnpRelease();
 }
 
@@ -4883,9 +4825,9 @@ static VOID UsbTestIsrBounds(VOID) {
   *L1Mask=0x2f;*L1Status=0x21;UsbTestRegisters[USB_REG_INTRUSB]=0x10;
   CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   CHECK(*L1Mask==0 && !UsbTestRegisters[USB_REG_INTRUSBE] && D->InterruptOwned && D->SavedInterruptGroups==0x0f);
-  CHECK(UsbTestDiskValue(L"Stage",&I) && I==(((ULONG)UsbStageMasked<<24)|0x2f00U));
+  CHECK(UsbTestDiagValue(L"Stage",&I) && I==(((ULONG)UsbStageMasked<<24)|0x2f00U));
   UsbTestStartPortInterrupt(WdfPowerDeviceD3Final);
-  CHECK(UsbTestDiskValue(L"Stage",&I) && I==((ULONG)UsbStageConnected<<24));
+  CHECK(UsbTestDiagValue(L"Stage",&I) && I==((ULONG)UsbStageConnected<<24));
   CHECK(!UsbTestLineAsserted());
   *L1Status=0;
   UsbWork(TEST_WORKER);
@@ -7329,7 +7271,6 @@ static VOID UsbTestTcTick(USB_CONTROLLER *D) {
   UsbTestIrql=DISPATCH_LEVEL;UsbTcTimer(TEST_TC_TIMER);UsbTestIrql=PASSIVE_LEVEL;
   CHECK(UsbTestTcEnqueues==Enqueues+1);
   UsbTcWork(TEST_TC_WORKER);
-  UsbTestRunDiagWork();
   CHECK(UsbTestTcTimerStarts==Starts+(D->TcRunning?1:0) && UsbTestTcDue<0);
   UsbTestBoard.NowMs+=(ULONG)(-UsbTestTcDue/10000);
   // The driver's clock moves with the board (the PD engine reads it).
@@ -8339,40 +8280,34 @@ static VOID UsbTestTypecSourceFaults(VOID) {
 /* The TCPC as an earlier owner can leave it: a vendor alert other than
  * VBUS_80 latched (Ra detach) and a CC-status alert. Nothing is attached at
  * D0; a bus-powered dock plugged in later is probed and powered. */
-/* Stage markers and records reach the disk before the step they name, so a
- * start that stops (a bugcheck before the registry is written out) leaves
- * where it was, and the next start keeps it as PrevStage. */
+/* Stage history is available to the next start in the same hive. */
 static VOID UsbTestDiagRecords(VOID) {
   USB_CONTROLLER *D=&UsbTestController;
-  ULONG Value=0,Flushes,Failed,I;
+  ULONG Value=0,Failed;
   // The first start after installation: the key does not exist yet.
   UsbTestInitController();UsbTestRegistryReset();
   UsbDiagBegin(D);
   CHECK(UsbTestDiagValue(L"Starts",&Value) && Value==1);
   CHECK(!UsbTestDiagValue(L"PrevStage",&Value) && !UsbTestDiagValue(L"OlderStage",&Value));
-  CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==((ULONG)UsbStageAdd<<24));
-  CHECK(UsbTestKeyFlushes==1 && UsbTestKeyOpens==UsbTestKeyCloses);
+  CHECK(UsbTestDiagValue(L"Stage",&Value) && Value==((ULONG)UsbStageAdd<<24));
+  CHECK(UsbTestKeyOpens==UsbTestKeyCloses);
 
-  /* The adopted host: each marker is with the flush work item when its step
-   * runs, and PrepareHardware, D0 entry and the worker wait for no flush
-   * (UsbTestFlushKey refuses any caller but the work item). */
+  // The adopted host publishes each stage before touching the controller.
   UsbTestStageAtTakeOver=UsbTestStageAtCore=0;
   UsbTestHostFirstAdopt(USB_HANDOFF_PATH_TYPEC_SOURCE,FALSE);
   CHECK(UsbTestStageAtTakeOver==(((ULONG)UsbStageTakeOver<<24)|0x100U|USB_HANDOFF_PATH_TYPEC_SOURCE));
   CHECK(UsbTestStageAtCore==(((ULONG)UsbStageCoreStart<<24)|0x5dU));
   UsbWork(TEST_WORKER);
-  CHECK(UsbTestKeyFlushes==1 && UsbTestDiagQueued);
-  CHECK(UsbTestDiskValue(L"Stage",&Value) && (Value>>24)==UsbStageRunning &&
+  CHECK(UsbTestDiagValue(L"Stage",&Value) && (Value>>24)==UsbStageRunning &&
         (Value&MUSB_PORT_CONNECTION));
   // The start stops here; the next one keeps the stage it reached.
-  UsbTestLoseUnflushed();
   UsbDiagBegin(D);
   CHECK(UsbTestDiagValue(L"PrevStage",&Value) && (Value>>24)==UsbStageRunning);
   CHECK(UsbTestDiagValue(L"Starts",&Value) && Value==2 && !UsbTestDiagValue(L"OlderStage",&Value));
   UsbTestHostFirstFinish();
-  CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==((ULONG)UsbStageReleased<<24));
-  CHECK(UsbTestDiskValue(L"MtkUsbReleaseStage",&Value) && Value==UsbReleaseDone);
-  CHECK(UsbTestDiskValue(L"MtkUsbReleaseStatus",&Value) && Value==(ULONG)STATUS_SUCCESS);
+  CHECK(UsbTestDiagValue(L"Stage",&Value) && Value==((ULONG)UsbStageReleased<<24));
+  CHECK(UsbTestDiagValue(L"MtkUsbReleaseStage",&Value) && Value==UsbReleaseDone);
+  CHECK(UsbTestDiagValue(L"MtkUsbReleaseStatus",&Value) && Value==(ULONG)STATUS_SUCCESS);
   UsbDiagBegin(D);
   CHECK(UsbTestDiagValue(L"PrevStage",&Value) && Value==((ULONG)UsbStageReleased<<24));
   CHECK(UsbTestDiagValue(L"OlderStage",&Value) && (Value>>24)==UsbStageRunning);
@@ -8382,13 +8317,13 @@ static VOID UsbTestDiagRecords(VOID) {
   Failed=UsbTestControllerFailed;
   CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_DEVICE_NOT_READY);
   CHECK(UsbTestControllerFailed==Failed+1);
-  CHECK(UsbTestDiskValue(L"D0Failures",&Value) && Value==1);
-  CHECK(UsbTestDiskValue(L"D0Failed",&Value) && Value==(ULONG)STATUS_DEVICE_NOT_READY);
-  CHECK(UsbTestDiskValue(L"D0FailedAt",&Value) &&
+  CHECK(UsbTestDiagValue(L"D0Failures",&Value) && Value==1);
+  CHECK(UsbTestDiagValue(L"D0Failed",&Value) && Value==(ULONG)STATUS_DEVICE_NOT_READY);
+  CHECK(UsbTestDiagValue(L"D0FailedAt",&Value) &&
         Value==(((ULONG)UsbStageD0Entry<<24)|0x100U|WdfPowerDeviceD3Final));
-  CHECK(UsbTestDiskValue(L"UcxFailed",&Value) && Value==1);
-  CHECK(UsbTestDiskValue(L"UcxFailedAt",&Value) && Value==((1U<<24)|UsbStageD0Entry));
-  CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==(((ULONG)UsbStageFailed<<24)|UsbStageD0Entry));
+  CHECK(UsbTestDiagValue(L"UcxFailed",&Value) && Value==1);
+  CHECK(UsbTestDiagValue(L"UcxFailedAt",&Value) && Value==((1U<<24)|UsbStageD0Entry));
+  CHECK(UsbTestDiagValue(L"Stage",&Value) && Value==(((ULONG)UsbStageFailed<<24)|UsbStageD0Entry));
   // The previous start's records move to Prev*; this start's begin at 0.
   UsbDiagBegin(D);
   CHECK(UsbTestDiagValue(L"PrevD0Failed",&Value) && Value==(ULONG)STATUS_DEVICE_NOT_READY);
@@ -8396,58 +8331,26 @@ static VOID UsbTestDiagRecords(VOID) {
   CHECK(UsbTestDiagValue(L"D0Failed",&Value) && !Value);
   CHECK(UsbTestDiagValue(L"UcxFailed",&Value) && !Value);
 
-  // Past the first flushes, markers are flushed at a bounded rate and a
-  // deferred one by the next worker pass after the gap.
-  UsbTestRunDiagWork();
-  D->DiagFlushes=USB_DIAG_FORCED_FLUSHES;
-  Flushes=UsbTestKeyFlushes;
-  for(I=0;I<50;I++) {
-    UsbTestClock+=10000;UsbStage(D,(I&1)?UsbStageVbusWait:UsbStageSessionRestart,I);
-    UsbTestRunDiagWork();
+  // Rapid stage changes must be visible without scheduling another worker.
+  const ULONG Enqueues = UsbTestWorkEnqueues;
+  for (ULONG I=0; I<50; ++I) {
+    UsbStage(D,UsbStageVbusWait,I);
+    CHECK(UsbTestDiagValue(L"Stage",&Value) && Value==D->StageValue);
   }
-  CHECK(UsbTestKeyFlushes==Flushes && UsbTestDiskValue(L"Stage",&Value) && Value!=D->StageValue);
-  UsbDiagFlushDue(D,UsbNow(NULL));
-  CHECK(!UsbTestDiagQueued);
-  UsbTestClock+=USB_DIAG_FLUSH_GAP_US;
-  UsbDiagFlushDue(D,UsbNow(NULL));
-  CHECK(UsbTestDiagQueued && UsbTestKeyFlushes==Flushes);
-  CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==D->StageValue && UsbTestKeyFlushes==Flushes+1);
-  Flushes=UsbTestKeyFlushes;
-  for(I=0;I<100;I++) {
-    UsbTestClock+=10000;UsbStage(D,(I&1)?UsbStageVbusWait:UsbStageSessionRestart,I);
-    UsbTestRunDiagWork();
-  }
-  CHECK(UsbTestKeyFlushes-Flushes<=1U+(ULONG)(1000000ULL/USB_DIAG_FLUSH_GAP_US));
-  Flushes=UsbTestKeyFlushes;
-  for(I=0;I<100;I++) {
-    UsbTestClock+=10000;UsbStage(D,(I&1)?UsbStageD0Exit:UsbStageD0Off,I);
-    UsbTestRunDiagWork();
-  }
-  CHECK(UsbTestKeyFlushes-Flushes>=2 && UsbTestKeyFlushes-Flushes<=1U+(ULONG)(1000000ULL/USB_DIAG_EDGE_GAP_US));
-  /* A flush that takes long (36 s were measured on the SD card) holds up no
-   * marker: they are written, and one more flush takes them all. */
-  D->DiagFlushes=0;Flushes=UsbTestKeyFlushes;
-  for(I=0;I<20;I++) UsbStage(D,(I&1)?UsbStageD0Exit:UsbStageD0Off,I);
-  CHECK(UsbTestKeyFlushes==Flushes && UsbTestDiagQueued &&
-        UsbTestDiagValue(L"Stage",&Value) && Value==D->StageValue);
-  CHECK(UsbTestDiskValue(L"Stage",&Value) && Value==D->StageValue && UsbTestKeyFlushes==Flushes+1);
+  CHECK(UsbTestWorkEnqueues==Enqueues);
 
-  // Interrupt counters: at most once a second; anomalies are flushed.
-  UsbTestClock+=USB_DIAG_FLUSH_GAP_US;
-  D->DiagFlushes=0;D->IsrMaskFailures=1;D->IsrLastStatus=0x20;D->IsrLastMask=0x2f;
+  // Interrupt counters are still throttled.
+  UsbTestClock+=USB_ISR_DIAG_GAP_US;
+  D->IsrMaskFailures=1;D->IsrLastStatus=0x20;D->IsrLastMask=0x2f;
   UsbDiagIsr(D,UsbNow(NULL));
-  CHECK(UsbTestDiskValue(L"IsrMaskFailures",&Value) && Value==1);
-  CHECK(UsbTestDiskValue(L"IsrLastMask",&Value) && Value==0x2f);
+  CHECK(UsbTestDiagValue(L"IsrMaskFailures",&Value) && Value==1);
+  CHECK(UsbTestDiagValue(L"IsrLastMask",&Value) && Value==0x2f);
   D->IsrClaims=5;
   UsbDiagIsr(D,UsbNow(NULL));
   CHECK(UsbTestDiagValue(L"IsrClaims",&Value) && !Value);
-  UsbTestClock+=USB_DIAG_FLUSH_GAP_US;
-  Flushes=UsbTestKeyFlushes;
+  UsbTestClock+=USB_ISR_DIAG_GAP_US;
   UsbDiagIsr(D,UsbNow(NULL));
-  CHECK(UsbTestDiagValue(L"IsrClaims",&Value) && Value==5 && UsbTestKeyFlushes==Flushes);
-  UsbTestClock+=USB_DIAG_STATS_FLUSH_US;
-  UsbDiagFlushDue(D,UsbNow(NULL));
-  CHECK(UsbTestDiskValue(L"IsrClaims",&Value) && Value==5 && UsbTestKeyFlushes==Flushes+1);
+  CHECK(UsbTestDiagValue(L"IsrClaims",&Value) && Value==5);
   CHECK(UsbTestKeyOpens==UsbTestKeyCloses);
 }
 
@@ -8494,7 +8397,7 @@ static VOID UsbTestHostWithTypecSource(VOID) {
     UsbTestTcStageAtBoost=0;
     CHECK(UsbD0Entry(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
     CHECK(D->TcRunning && D->Online && !D->WaitingForVbus && D->Core.State==MUSB_HOST_STATE_OPERATIONAL);
-    CHECK(UsbTestDiskValue(L"TcStage",&Value) && (Value>>24)==UsbTcMarkStart);
+    CHECK(UsbTestDiagValue(L"TcStage",&Value) && (Value>>24)==UsbTcMarkStart);
     UsbTestStartPortInterrupt(WdfPowerDeviceD3Final);
     UsbWork(TEST_WORKER);
     if(Case==CaseLateGpio) {
@@ -8515,7 +8418,7 @@ static VOID UsbTestHostWithTypecSource(VOID) {
       if(UsbTestBoard.NowMs>=4000+3*USB_TC_IDLE_PROBE_MS) break;
     }
     CHECK(!UsbTestControllerFailed && !D->VbusWaits && !D->RouteHalts && !D->D0Failures);
-    CHECK(UsbTestDiskValue(L"Stage",&Value) && (Value>>24)==UsbStageRunning);
+    CHECK(UsbTestDiagValue(L"Stage",&Value) && (Value>>24)==UsbStageRunning);
     switch(Case) {
     case CaseLateGpio:
     case CaseSink:
@@ -8529,7 +8432,7 @@ static VOID UsbTestHostWithTypecSource(VOID) {
       break;
     case CaseAdopt:
       CHECK(D->Tc.State==UsbTcSourcing && D->Tc.Adopted && UsbTestBoardVbus() && !D->Tc.Probes);
-      CHECK(UsbTestDiskValue(L"TcStage",&Value) && (Value>>24)==UsbTcMarkSourcing);
+      CHECK(UsbTestDiagValue(L"TcStage",&Value) && (Value>>24)==UsbTcMarkSourcing);
       CHECK(!UsbTestTcStageAtBoost);
       break;
     default:
@@ -8540,8 +8443,8 @@ static VOID UsbTestHostWithTypecSource(VOID) {
     UsbTestStopPortInterrupt(WdfPowerDeviceD3Final);
     CHECK(UsbD0Exit(TEST_DEVICE,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
     CHECK(D->Tc.State==UsbTcStopped && !(UsbTestBoard.Sc[3]&0x20) && UsbTestBoardSinkPresentation());
-    CHECK(UsbTestDiskValue(L"TcStage",&Value) && (Value>>24)==UsbTcMarkStop);
-    CHECK(UsbTestDiskValue(L"Stage",&Value) && (Value>>24)==UsbStageD0Off);
+    CHECK(UsbTestDiagValue(L"TcStage",&Value) && (Value>>24)==UsbTcMarkStop);
+    CHECK(UsbTestDiagValue(L"Stage",&Value) && (Value>>24)==UsbStageD0Off);
     UsbTestPnpRelease();
   }
 }
@@ -8599,11 +8502,11 @@ static VOID UsbTestRouteHaltReattach(VOID) {
   UsbTestClock+=2*USB_TYPEC_POLL_US;UsbWork(TEST_WORKER);
   CHECK(D->RouteHalts==1 && D->WaitingForVbus && D->Online && !UsbTestControllerFailed &&
         D->Core.State==MUSB_HOST_STATE_HALTED);
-  CHECK(UsbTestDiskValue(L"RouteHalts",&Value) && Value==1);
-  CHECK(UsbTestDiskValue(L"RouteHalt",&Value) && Value==(((ULONG)UsbSourceAbsent<<16)|(USB_HANDOFF_PATH_TYPEC_ONLY<<8)));
-  CHECK(UsbTestDiskValue(L"VbusWait",&Value) && (Value>>24)==UsbVbusWaitRoute);
-  CHECK(UsbTestDiskValue(L"VbusLost",&Value) && Value==1);
-  CHECK(UsbTestDiskValue(L"Stage",&Value) && (Value>>24)==UsbStageVbusWait);
+  CHECK(UsbTestDiagValue(L"RouteHalts",&Value) && Value==1);
+  CHECK(UsbTestDiagValue(L"RouteHalt",&Value) && Value==(((ULONG)UsbSourceAbsent<<16)|(USB_HANDOFF_PATH_TYPEC_ONLY<<8)));
+  CHECK(UsbTestDiagValue(L"VbusWait",&Value) && (Value>>24)==UsbVbusWaitRoute);
+  CHECK(UsbTestDiagValue(L"VbusLost",&Value) && Value==1);
+  CHECK(UsbTestDiagValue(L"Stage",&Value) && (Value>>24)==UsbStageVbusWait);
   for(I=0;I<4;I++) {UsbTestClock+=2*USB_TYPEC_POLL_US;UsbWork(TEST_WORKER);}
   CHECK(D->WaitingForVbus && D->Core.State==MUSB_HOST_STATE_HALTED);
   UsbTestTypecSample=0x0105080c; // back, same CC
