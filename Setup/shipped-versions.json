@@ -86,6 +86,9 @@
   },
   "12/22/2026,0.1.16.28": {
    "MtkConn.sys": "6ebc62ae755cc2ea52b1a959e39327b0a4a45587d68d0d2534add6d2fc4c8684"
+  },
+  "12/23/2026,0.1.16.29": {
+   "MtkConn.sys": "58faf795326c534382559b1c26b86fc09fbfe4b1ad03657842ae1f1425bd654c"
   }
  },
  "MtkCpu": {
@@ -189,6 +192,9 @@
   },
   "12/22/2026,0.1.2.16": {
    "MtkSpm.sys": "211b777095c4034f72c0e8cc2400d7076cd7c922410b0c56c9447bf91a474865"
+  },
+  "12/23/2026,0.1.2.17": {
+   "MtkSpm.sys": "a6b6fb8d9aa537189b9dd264054222d109d2ba357e37fb04534ddcf2d81fdda7"
   }
  },
  "MtkThermal": {
@@ -284,6 +290,9 @@
   },
   "12/23/2026,0.1.0.13": {
    "MtkWlan.sys": "623cdfd54f9cd58c45c8c3e183eefc7dc5dc0de00555ecf8829d5b7f8c7a222e"
+  },
+  "12/23/2026,0.1.0.14": {
+   "MtkWlan.sys": "c484d5d05595de4e944301ee6b83660d7e84ba51b9b7977c0876077a3be3f2d6"
   }
  },
  "MtkWwan": {
