@@ -93,6 +93,12 @@ private:
     explicit MtkHfpTopologyMiniport(const MTK_HFP_TOPOLOGY_CONFIG &Config);
     ~MtkHfpTopologyMiniport();
     void ReleasePortEvents();
+    // One read: Close clears the pointer; the port outlives these calls.
+    IPortEvents *LoadPortEvents()
+    {
+        return static_cast<IPortEvents *>(InterlockedCompareExchangePointer(
+            reinterpret_cast<PVOID volatile *>(&PortEvents), nullptr, nullptr));
+    }
     NTSTATUS RequestConnection(BOOLEAN Connect);
 
     volatile LONG References;
@@ -495,13 +501,15 @@ NTSTATUS MtkHfpTopologyMiniport::JackEvent(PPCEVENT_REQUEST Request)
     if (!Miniport->Initialized || InterlockedCompareExchange(&Miniport->Closed, 0, 0))
         return STATUS_DEVICE_NOT_READY;
 
+    IPortEvents *Events;
     switch (Request->Verb) {
     case PCEVENT_VERB_SUPPORT:
         return STATUS_SUCCESS;
     case PCEVENT_VERB_ADD:
-        if (!Request->EventEntry || !Miniport->PortEvents)
+        Events = Miniport->LoadPortEvents();
+        if (!Request->EventEntry || !Events)
             return STATUS_DEVICE_NOT_READY;
-        Miniport->PortEvents->AddEventToEventList(Request->EventEntry);
+        Events->AddEventToEventList(Request->EventEntry);
         return STATUS_SUCCESS;
     case PCEVENT_VERB_REMOVE:
         return STATUS_SUCCESS;
@@ -518,9 +526,7 @@ void MtkHfpTopologyMiniport::ConnectionChanged()
 
     const LONG Connected = GetConnected(Context) ? 1 : 0;
     const LONG Previous = InterlockedExchange(&LastConnected, Connected);
-    auto *Events = static_cast<IPortEvents *>(
-        InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile *>(&PortEvents),
-                                          nullptr, nullptr));
+    auto *Events = LoadPortEvents();
     if (Previous != Connected && Events) {
         Events->GenerateEventList(&PinCapsChangeSet, KSEVENT_PINCAPS_JACKINFOCHANGE,
                                   TRUE, TerminalPin, FALSE, ULONG(-1));
