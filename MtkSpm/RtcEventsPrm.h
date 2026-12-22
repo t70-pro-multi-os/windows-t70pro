@@ -5,7 +5,7 @@
 #include "Result.h"
 #include <Library/MtkRtcEventWire.h>
 
-/* One bounded PRM invocation per call at PASSIVE_LEVEL. Results are copied
+/* One bounded firmware request per call at PASSIVE_LEVEL. Results are copied
    on success only. Service acknowledges the RTC source and reports any
    remaining PMIC causes; the existing key IRQ owner drains PSC. */
 MALI_RESULT MtkSpmRtcReadPmicEvents(MTK_RTC_PMIC_EVENTS *Events);
