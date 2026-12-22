@@ -55,9 +55,7 @@
 /* hal_dma_is_tx_allow: one retry after usleep_range(wait_us, 2 * wait_us),
  * wait_us = 8 / MIN_TX_MB = 4. */
 #define TX_ALLOW_US 8U
-/* hal_tx_dma_irq_handler MAX_CONTINUOUS_TIMES: acknowledgements without
- * progress before the line is given up as stuck. */
-#define REPEAT_LIMIT 512U
+#define MAX_CONTINUOUS_TIMES 512U /* hal_tx_dma_irq_handler */
 /* Bounded btif_is_tx_complete wait at a clean stop. */
 #define DRAIN_POLLS 50U
 #define DRAIN_POLL_US 100U
@@ -141,31 +139,35 @@ BOOLEAN MtkBtifDmaDetach(MTK_BTIF_DMA *Dma)
     return TRUE;
 }
 
+/* The reset of hal_btif_dma_hw_init (btif_dma_plat.c). */
+static NTSTATUS ResetChannel(MTK_BTIF_DMA *Dma, unsigned Region)
+{
+    unsigned Enable;
+    NTSTATUS Status = Modify(Dma, Region, DMA_RST, 0, DMA_WARM_RST);
+    if (Status != STATUS_SUCCESS) return Status;
+    for (unsigned Poll = 0; Poll < RESET_POLLS; ++Poll) {
+        if (!Rd(Dma, Region, DMA_EN, &Enable)) return STATUS_IO_DEVICE_ERROR;
+        if (!(Enable & DMA_EN_BIT)) return STATUS_SUCCESS;
+        Dma->Io.Stall(Dma->Io.Context, RESET_POLL_US);
+    }
+    /* "If soft reset is failed, do hard reset." */
+    if ((Status = Modify(Dma, Region, DMA_RST, 0, DMA_HARD_RST)) != STATUS_SUCCESS ||
+        (Status = Modify(Dma, Region, DMA_RST, DMA_HARD_RST, 0)) != STATUS_SUCCESS)
+        return Status;
+    /* Stock continues blindly; never move a VFF under a running channel. */
+    if (!Rd(Dma, Region, DMA_EN, &Enable)) return STATUS_IO_DEVICE_ERROR;
+    return Enable & DMA_EN_BIT ? STATUS_IO_TIMEOUT : STATUS_SUCCESS;
+}
+
 /* hal_btif_dma_hw_init for one direction, then hal_btif_dma_ctrl(ENABLE) and
  * hal_btif_{tx,rx}_mode_ctrl(BTIF_MODE_DMA), as _btif_{tx,rx}_dma_setup. */
 static NTSTATUS SetupChannel(MTK_BTIF_DMA *Dma, unsigned Region)
 {
     const BOOLEAN Tx = Region == REGION_TX;
     const ULONGLONG Logical = Dma->Logical[Channel(Region)];
-    unsigned Value, Count = 0;
-    NTSTATUS Status = Modify(Dma, Region, DMA_RST, 0, DMA_WARM_RST);
-    if (Status != STATUS_SUCCESS) return Status;
-    do {
-        if (!Rd(Dma, Region, DMA_EN, &Value)) return STATUS_IO_DEVICE_ERROR;
-        if (!(Value & DMA_EN_BIT)) break;
-        Dma->Io.Stall(Dma->Io.Context, RESET_POLL_US);
-        Count++;
-    } while (Count < RESET_POLLS);
-    if (Count >= RESET_POLLS) {
-        /* "If soft reset is failed, do hard reset." */
-        if ((Status = Modify(Dma, Region, DMA_RST, 0, DMA_HARD_RST)) != STATUS_SUCCESS ||
-            (Status = Modify(Dma, Region, DMA_RST, DMA_HARD_RST, 0)) != STATUS_SUCCESS)
-            return Status;
-        /* Stock continues blindly; never program a VFF under a running channel. */
-        if (!Rd(Dma, Region, DMA_EN, &Value)) return STATUS_IO_DEVICE_ERROR;
-        if (Value & DMA_EN_BIT) return STATUS_IO_TIMEOUT;
-    }
-    if ((Status = Wr(Dma, Region, DMA_VFF_ADDR, (unsigned)Logical)) != STATUS_SUCCESS ||
+    NTSTATUS Status = ResetChannel(Dma, Region);
+    if (Status != STATUS_SUCCESS ||
+        (Status = Wr(Dma, Region, DMA_VFF_ADDR, (unsigned)Logical)) != STATUS_SUCCESS ||
         (Status = Wr(Dma, Region, DMA_VFF_ADDR_H, (unsigned)(Logical >> 32))) != STATUS_SUCCESS ||
         (Status = Wr(Dma, Region, DMA_VFF_LEN, MTK_BTIF_DMA_VFF_BYTES)) != STATUS_SUCCESS ||
         (Status = Wr(Dma, Region, DMA_VFF_WPT, 0)) != STATUS_SUCCESS ||
@@ -195,20 +197,11 @@ static NTSTATUS SetupChannel(MTK_BTIF_DMA *Dma, unsigned Region)
 
 NTSTATUS MtkBtifDmaStart(MTK_BTIF_DMA *Dma)
 {
-    unsigned Ier;
     NTSTATUS Status;
-    if (!Dma || !Dma->Attached || Dma->Live || Dma->Faulted) return STATUS_INVALID_DEVICE_STATE;
-    Dma->Masked = Dma->TxIerSaved = FALSE;
-    Dma->TxRepeats = Dma->RxEmpty = 0;
-    /* _btif_controller_setup registers the BTIF IRQ and disables it before
-     * the DMA channels start; with one Windows line per source the same
-     * effect is a masked BTIF IER. MtkBtifCore keeps its view in CoreIer. */
-    if (!Rd(Dma, REGION_BTIF, BTIF_IER, &Ier)) return Fail(Dma, STATUS_IO_DEVICE_ERROR);
-    if ((Status = Wr(Dma, REGION_BTIF, BTIF_IER, Ier & ~3U)) != STATUS_SUCCESS ||
-        (Status = Expect(Dma, REGION_BTIF, BTIF_IER, MAXULONG, Ier & ~3U)) != STATUS_SUCCESS)
-        return Fail(Dma, Status);
-    Dma->CoreIer = Ier & 3U;
-    Dma->Shadow = TRUE;
+    if (!Dma || !Dma->Attached) return STATUS_INVALID_DEVICE_STATE;
+    /* SetupChannel resets each channel, also one a failed stop left running. */
+    Dma->Masked = Dma->Running = Dma->Faulted = FALSE;
+    Dma->TxRepeats = 0;
     /* Ownership precedes the first channel write, even an ambiguous one. */
     Dma->Live = TRUE;
     /* _btif_init: _btif_controller_tx_setup before _btif_controller_rx_setup. */
@@ -228,7 +221,13 @@ static NTSTATUS TxFlush(MTK_BTIF_DMA *Dma)
     return Stop ? STATUS_SUCCESS : Modify(Dma, REGION_TX, DMA_FLUSH, 0, DMA_FLUSH_BIT);
 }
 
-/* hal_tx_dma_irq_handler. */
+static NTSTATUS TxMask(MTK_BTIF_DMA *Dma)
+{
+    NTSTATUS Status = Modify(Dma, REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0);
+    return Status == STATUS_SUCCESS ? Modify(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0) : Status;
+}
+
+/* hal_tx_dma_irq_handler (btif_dma_plat.c:756), from the ISR or a start poll. */
 static NTSTATUS TxInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
 {
     unsigned Flag, Enable, Length, Valid, Left;
@@ -236,42 +235,28 @@ static NTSTATUS TxInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
     if (!Rd(Dma, REGION_TX, DMA_INT_FLAG, &Flag) || !Rd(Dma, REGION_TX, DMA_INT_EN, &Enable))
         return STATUS_IO_DEVICE_ERROR;
     *Claimed = (Flag & Enable & TX_DMA_INT_FLAG_MASK) != 0;
+    if (!(Enable & TX_DMA_INTEN_BIT)) return STATUS_SUCCESS;
     if (!Rd(Dma, REGION_TX, DMA_VFF_LEN, &Length) ||
         !Rd(Dma, REGION_TX, DMA_VFF_VALID_SIZE, &Valid) ||
         !Rd(Dma, REGION_TX, DMA_VFF_LEFT_SIZE, &Left))
         return STATUS_IO_DEVICE_ERROR;
-    if (Length != MTK_BTIF_DMA_VFF_BYTES || Left > Length || Valid > Length)
-        return STATUS_DEVICE_DATA_ERROR;
     if (Valid > 0 && Valid < 8) {
         if ((Status = TxFlush(Dma)) != STATUS_SUCCESS) return Status;
-        /* Stock reissues FLUSH on each TX interrupt and leaves the line
-           enabled until the tail drains. WMT startup polls this same service
-           path before KMDF enables interrupts, so it can do the retries there
-           without a busy wait in the interrupt handler. */
-        if (++Dma->TxRepeats >= REPEAT_LIMIT) {
-            if ((Status = Modify(Dma, REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0)) != STATUS_SUCCESS ||
-                (Status = Modify(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0)) != STATUS_SUCCESS)
-                return Status;
-            return STATUS_IO_TIMEOUT;
-        }
-        return STATUS_SUCCESS;
-    }
-    if (!Valid) {
-        /* An empty VFF must report all of it left, else the flag would refire. */
-        if (Length != Left) return STATUS_DEVICE_DATA_ERROR;
+    } else if (Length == Left) {
         Dma->TxRepeats = 0;
-        /* "vFIFO data has been read by DMA controller, just disable tx dma's irq" */
+        return TxMask(Dma);
+    } else {
+        /* Stock logs a spurious IRQ and leaves a set flag asserting the line.
+         * A flag left from before the last WPT update is acknowledged instead;
+         * the threshold sets it again once the VFF drains. */
+        if (!*Claimed) return STATUS_SUCCESS;
         if ((Status = Modify(Dma, REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0)) != STATUS_SUCCESS)
             return Status;
-        return Modify(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0);
     }
-    /* Stock logs a spurious IRQ and leaves a set flag asserting the line. A
-     * flag left from before the last WPT update is acknowledged instead; the
-     * threshold sets it again once the VFF drains, with the IER still on.
-     * A flag that keeps returning without the VFF draining is a stuck line. */
-    if (!*Claimed) return STATUS_SUCCESS;
-    if (++Dma->TxRepeats >= REPEAT_LIMIT) return STATUS_IO_TIMEOUT;
-    return Modify(Dma, REGION_TX, DMA_INT_FLAG, TX_DMA_INT_FLAG_MASK, 0);
+    /* BTIF accepts nothing for now: quiet the line until the next send. The
+     * bytes stay in the VFF and the STP or WMT timeout decides. */
+    if (Dma->TxRepeats < MAX_CONTINUOUS_TIMES) ++Dma->TxRepeats;
+    return Dma->TxRepeats == MAX_CONTINUOUS_TIMES ? TxMask(Dma) : STATUS_SUCCESS;
 }
 
 /* Head of hal_rx_dma_irq_handler: disable the RX IER, clear both flags. */
@@ -285,16 +270,6 @@ static NTSTATUS RxAcknowledge(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
     if ((Status = Modify(Dma, REGION_RX, DMA_INT_EN, RX_DMA_INT_BITS, 0)) != STATUS_SUCCESS)
         return Status;
     return Modify(Dma, REGION_RX, DMA_INT_FLAG, 0, RX_DMA_INT_BITS);
-}
-
-/* The controller interrupt is masked in DMA mode; if it was found enabled,
- * mask it again and claim it. */
-static NTSTATUS ControllerInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
-{
-    unsigned Ier;
-    if (!Rd(Dma, REGION_BTIF, BTIF_IER, &Ier)) return STATUS_IO_DEVICE_ERROR;
-    *Claimed = (Ier & 3U) != 0;
-    return *Claimed ? Wr(Dma, REGION_BTIF, BTIF_IER, Ier & ~3U) : STATUS_SUCCESS;
 }
 
 static BOOLEAN ValidPointer(unsigned Pointer)
@@ -351,20 +326,12 @@ NTSTATUS MtkBtifDmaService(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN First,
         return STATUS_INVALID_PARAMETER;
     if (!Dma->Running || Dma->Faulted) return STATUS_DEVICE_NOT_READY;
     if (First) {
-        if (Line == MTK_BTIF_LINE_BTIF) Status = ControllerInterrupt(Dma, &Result->Claimed);
-        else if (Line == MTK_BTIF_LINE_TX_DMA) Status = TxInterrupt(Dma, &Result->Claimed);
+        if (Line == MTK_BTIF_LINE_TX_DMA) Status = TxInterrupt(Dma, &Result->Claimed);
         else if (Line == MTK_BTIF_LINE_RX_DMA) Status = RxAcknowledge(Dma, &Result->Claimed);
         if (Status != STATUS_SUCCESS) return Fail(Dma, Status);
     }
     Status = RxDrain(Dma, Rx, Capacity, Result);
-    if (Status != STATUS_SUCCESS) return Fail(Dma, Status);
-    if (First && Line == MTK_BTIF_LINE_RX_DMA && Result->Claimed) {
-        /* An RX flag that keeps returning with no data would refire forever;
-         * the RX IER stays disabled from the acknowledgement. */
-        if (Result->Received) Dma->RxEmpty = 0;
-        else if (++Dma->RxEmpty >= REPEAT_LIMIT) return Fail(Dma, STATUS_DEVICE_DATA_ERROR);
-    }
-    return STATUS_SUCCESS;
+    return Status == STATUS_SUCCESS ? Status : Fail(Dma, Status);
 }
 
 static VOID SnapshotRead(const MTK_BTIF_DMA *Dma, ULONG Region, ULONG Offset,
@@ -395,10 +362,8 @@ NTSTATUS MtkBtifDmaSnapshot(const MTK_BTIF_DMA *Dma, ULONG ModeStatus,
     Snapshot->TxWpt = Snapshot->TxRpt = Snapshot->TxValid = Snapshot->TxLeft = MAXULONG;
     Snapshot->RxDmaEnable = Snapshot->RxInterruptEnable = MAXULONG;
     Snapshot->RxWpt = Snapshot->RxRpt = Snapshot->RxValid = Snapshot->RxLeft = MAXULONG;
-    if (!Dma->Attached || !Dma->Live || !Dma->Io.Read) return STATUS_INVALID_DEVICE_STATE;
+    if (!Dma->Attached) return STATUS_INVALID_DEVICE_STATE;
 
-    /* These are reads of controls and VFF positions/counts. Do not read the
-       W1C interrupt flags in a failure diagnostic. */
     SnapshotRead(Dma, REGION_BTIF, BTIF_IER, &Snapshot->BtifIer,
                  MtkBtifWmtDiagBtifIer, &Snapshot->ReadMask);
     SnapshotRead(Dma, REGION_BTIF, BTIF_DMA_EN, &Snapshot->BtifDmaEnable,
@@ -514,59 +479,6 @@ NTSTATUS MtkBtifDmaSend(MTK_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitt
     return Status == STATUS_SUCCESS ? Status : Fail(Dma, Status);
 }
 
-NTSTATUS MtkBtifDmaMask(MTK_BTIF_DMA *Dma)
-{
-    unsigned Enable;
-    NTSTATUS Status;
-    if (!Dma || !Dma->Running || Dma->Faulted) return STATUS_DEVICE_NOT_READY;
-    if (!Dma->Masked) {
-        if (!Rd(Dma, REGION_TX, DMA_INT_EN, &Enable)) return Fail(Dma, STATUS_IO_DEVICE_ERROR);
-        Dma->TxIerSaved = (Enable & TX_DMA_INTEN_BIT) != 0;
-    }
-    Dma->Masked = TRUE;
-    if ((Status = Modify(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0)) != STATUS_SUCCESS ||
-        (Status = Modify(Dma, REGION_RX, DMA_INT_EN, RX_DMA_INT_BITS, 0)) != STATUS_SUCCESS ||
-        (Status = Expect(Dma, REGION_TX, DMA_INT_EN, TX_DMA_INTEN_BIT, 0)) != STATUS_SUCCESS ||
-        (Status = Expect(Dma, REGION_RX, DMA_INT_EN, RX_DMA_INT_BITS, 0)) != STATUS_SUCCESS)
-        return Fail(Dma, Status);
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS MtkBtifDmaUnmask(MTK_BTIF_DMA *Dma)
-{
-    NTSTATUS Status = STATUS_SUCCESS;
-    if (!Dma || !Dma->Running || Dma->Faulted) return STATUS_DEVICE_NOT_READY;
-    if (!Dma->Masked) return STATUS_SUCCESS;
-    if (Dma->TxIerSaved) Status = Modify(Dma, REGION_TX, DMA_INT_EN, 0, TX_DMA_INTEN_BIT);
-    /* The RX IER is enabled by default (hal_btif_dma_hw_init). */
-    if (Status == STATUS_SUCCESS) Status = Modify(Dma, REGION_RX, DMA_INT_EN, 0, RX_DMA_INT_BITS);
-    if (Status == STATUS_SUCCESS)
-        Status = Expect(Dma, REGION_RX, DMA_INT_EN, RX_DMA_INT_BITS, RX_DMA_INT_BITS);
-    if (Status != STATUS_SUCCESS) return Fail(Dma, Status);
-    Dma->Masked = Dma->TxIerSaved = FALSE;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS MtkBtifDmaAsserted(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN *Asserted)
-{
-    unsigned Flag, Enable;
-    if (!Asserted) return STATUS_INVALID_PARAMETER;
-    *Asserted = FALSE;
-    if (!Dma || Line > MTK_BTIF_LINE_RX_DMA) return STATUS_INVALID_PARAMETER;
-    if (Line == MTK_BTIF_LINE_NONE) return STATUS_SUCCESS;
-    if (Line == MTK_BTIF_LINE_BTIF) {
-        if (!Rd(Dma, REGION_BTIF, BTIF_IER, &Enable)) return STATUS_IO_DEVICE_ERROR;
-        *Asserted = (Enable & 3U) != 0;
-        return STATUS_SUCCESS;
-    }
-    const unsigned Region = Line == MTK_BTIF_LINE_TX_DMA ? REGION_TX : REGION_RX;
-    const unsigned Bits = Line == MTK_BTIF_LINE_TX_DMA ? TX_DMA_INT_FLAG_MASK : RX_DMA_INT_BITS;
-    if (!Rd(Dma, Region, DMA_INT_FLAG, &Flag) || !Rd(Dma, Region, DMA_INT_EN, &Enable))
-        return STATUS_IO_DEVICE_ERROR;
-    *Asserted = (Flag & Enable & Bits) != 0;
-    return STATUS_SUCCESS;
-}
-
 /* Stock disables the IER and clears the flag on both channels' completion
  * paths (hal_tx_dma_irq_handler, head of hal_rx_dma_irq_handler). Every step
  * is attempted even after a failed one, so a line is never left both raised
@@ -617,19 +529,21 @@ NTSTATUS MtkBtifDmaQuiet(MTK_BTIF_DMA *Dma, BOOLEAN *TxLive, BOOLEAN *RxLive)
 }
 
 /* btif_{tx,rx}_dma_ctrl(DMA_CTRL_DISABLE): set STOP until it reads clear,
- * for at most BTIF_STOP_DMA_TIME. Stock reports success after a timeout;
- * here a timeout is a failure. */
+ * for at most BTIF_STOP_DMA_TIME. EN clears once the channel has stopped
+ * (mtk_uart_apdma_terminate_all of the mainline driver for the same DMA).
+ * Stock frees the VFF whatever happened; here the reset that begins the next
+ * stock start ends a channel that is still enabled. */
 static NTSTATUS StopChannel(MTK_BTIF_DMA *Dma, unsigned Region)
 {
-    unsigned Stop;
-    for (unsigned Poll = 0; Poll < STOP_POLLS; ++Poll) {
+    unsigned Stop = DMA_STOP_BIT, Enable;
+    for (unsigned Poll = 0; Poll < STOP_POLLS && (Stop & DMA_STOP_BIT); ++Poll) {
         NTSTATUS Status = Modify(Dma, Region, DMA_STOP, 0, DMA_STOP_BIT);
         if (Status != STATUS_SUCCESS) return Status;
         if (!Rd(Dma, Region, DMA_STOP, &Stop)) return STATUS_IO_DEVICE_ERROR;
-        if (!(Stop & DMA_STOP_BIT)) return STATUS_SUCCESS;
-        Dma->Io.Stall(Dma->Io.Context, STOP_POLL_US);
+        if (Stop & DMA_STOP_BIT) Dma->Io.Stall(Dma->Io.Context, STOP_POLL_US);
     }
-    return STATUS_IO_TIMEOUT;
+    if (!Rd(Dma, Region, DMA_EN, &Enable)) return STATUS_IO_DEVICE_ERROR;
+    return Enable & DMA_EN_BIT ? ResetChannel(Dma, Region) : STATUS_SUCCESS;
 }
 
 static NTSTATUS Disable(MTK_BTIF_DMA *Dma, BOOLEAN Force)
@@ -639,8 +553,7 @@ static NTSTATUS Disable(MTK_BTIF_DMA *Dma, BOOLEAN Force)
         {REGION_RX, DMA_INT_EN, RX_DMA_INT_BITS},
         {REGION_TX, DMA_STOP, 0},
         {REGION_RX, DMA_STOP, 0},
-        /* hal_btif_{tx,rx}_mode_ctrl(BTIF_MODE_PIO): MtkBtifCore's idle check
-         * and its control restore require BTIF DMA_EN bits 0/1 clear. */
+        /* hal_btif_{tx,rx}_mode_ctrl(BTIF_MODE_PIO). */
         {REGION_BTIF, BTIF_DMA_EN, BTIF_DMA_EN_TX},
         {REGION_BTIF, BTIF_DMA_EN, BTIF_DMA_EN_RX},
     };
@@ -681,6 +594,11 @@ static NTSTATUS Idle(MTK_BTIF_DMA *Dma, const MTK_BTIF_CORE *Core)
             return STATUS_IO_DEVICE_ERROR;
         if (!Valid && !Buffered) break;
         if (Poll >= DRAIN_POLLS) return STATUS_DEVICE_BUSY;
+        /* The TX interrupt that repeats the tail flush may be disconnected. */
+        if (Valid > 0 && Valid < 8) {
+            NTSTATUS Status = TxFlush(Dma);
+            if (Status != STATUS_SUCCESS) return Status;
+        }
         Dma->Io.Stall(Dma->Io.Context, DRAIN_POLL_US);
     }
     if (!Rd(Dma, REGION_RX, DMA_EN, &Enable) || !Rd(Dma, REGION_RX, DMA_STOP, &Stop) ||

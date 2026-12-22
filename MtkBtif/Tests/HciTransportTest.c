@@ -24,7 +24,6 @@ static union {
     BTHX_HCI_READ_WRITE_CONTEXT Packet;
     UCHAR Raw[CONTEXT_HEADER + MTK_BT_MAX_ACL_BYTES + 1];
 } Input, Output;
-static const UCHAR ResetWire[] = {0x80, 0, 4, 0, 1, 3, 0x0c, 0, 0, 0};
 static const UCHAR ResetEvent[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
 static const UCHAR AclPacket[] = {2, 1, 0x20, 2, 0, 0xb7, 0xf2};
 
@@ -52,10 +51,6 @@ static BOOLEAN Equal(const UCHAR *A, const UCHAR *B, SIZE_T Length) {
 static int ReadRegister(void *Context, unsigned Region, unsigned Offset,
                         unsigned Width, unsigned *Value) {
     UNREFERENCED_PARAMETER(Context);
-    if ((Region == 1 || Region == 2) && Offset == 8 && Width == 4) {
-        *Value = 0;
-        return 0;
-    }
     if (Region || Width != 4 || Offset % 4 || Offset >= sizeof(Registers)) return 1;
     *Value = Offset == 8 ? Registers[1] & 2U : Registers[Offset / 4];
     return 0;
@@ -129,18 +124,19 @@ static int AckFullFrame(ULONG Offset, ULONG Length, const UCHAR *Expected,
     return 0;
 }
 
-static int DrainHciWrite(ULONG ExpectedBytes, ULONG *Offset, ULONG *WireBytes) {
+static MTK_BTIF_STATUS Drain(MTK_BTIF_SERVICE *Service) {
     UCHAR Rx;
+    return MtkBtifService(&Btif, &Rx, 1, Service);
+}
+
+static int DrainHciWrite(ULONG *Offset, ULONG *WireBytes) {
     MTK_BTIF_SERVICE Service;
-    ULONG Written, Completed = 0;
     *Offset = SentBytes;
     while (Btif.Count) {
-        NTSTATUS Status = MtkBtBthxService(&Hci, Epoch, &Rx, 1, &Service, &Written);
-        CHECK(Status == STATUS_SUCCESS && Service.Transmitted != 0);
-        if (Written) Completed = Written;
+        const MTK_BTIF_STATUS Status = Drain(&Service);
+        CHECK((Status == MtkBtifOk || Status == MtkBtifMore) && Service.Transmitted != 0);
     }
     *WireBytes = SentBytes - *Offset;
-    CHECK(Completed == ExpectedBytes && Hci.TxRemaining == 0);
     return 0;
 }
 
@@ -149,11 +145,14 @@ static int TestTransmit(void) {
     ULONG Sent, Offset, WireBytes;
     int Line;
     SentBytes = 0;
+    // A write ends when STP holds the frame. The next one waits for the ACK.
     CHECK(WritePacket(HciPacketCommand, ResetH4 + 1, 3, &Sent) == STATUS_SUCCESS &&
-          Sent == 3 && FullLink.TxLength != 0 && Hci.TxRemaining == Btif.Count);
+          Sent == 3 && FullLink.TxLength != 0 && Btif.Count != 0);
+    const unsigned Queued = Btif.Count;
     CHECK(WritePacket(HciPacketCommand, ResetH4 + 1, 3, &Sent) == STATUS_DEVICE_BUSY &&
-          Sent == 0);
-    if ((Line = DrainHciWrite(3, &Offset, &WireBytes))) return Line;
+          Sent == 0 && Btif.Count == Queued && !Hci.Faulted);
+    if ((Line = DrainHciWrite(&Offset, &WireBytes))) return Line;
+    CHECK(WritePacket(HciPacketCommand, ResetH4 + 1, 3, &Sent) == STATUS_DEVICE_BUSY && Btif.Count == 0);
     CHECK(WireBytes == SentBytes && WireBytes > sizeof(ResetH4));
     if ((Line = AckFullFrame(Offset, WireBytes, ResetH4, sizeof(ResetH4)))) return Line;
 
@@ -173,7 +172,7 @@ static int TestTransmit(void) {
     CHECK(WritePacket(HciPacketAclData, LargePacket + 1, MTK_BT_MAX_ACL_BYTES, &Sent)
           == STATUS_SUCCESS && Sent == MTK_BT_MAX_ACL_BYTES);
     CHECK(WritePacket(HciPacketCommand, ResetH4 + 1, 3, &Sent) == STATUS_DEVICE_BUSY);
-    if ((Line = DrainHciWrite(MTK_BT_MAX_ACL_BYTES, &Offset, &WireBytes))) return Line;
+    if ((Line = DrainHciWrite(&Offset, &WireBytes))) return Line;
     CHECK(WireBytes <= sizeof(SentWire) && WireBytes > MTK_BT_MAX_ACL_BYTES);
     if ((Line = AckFullFrame(Offset, WireBytes, LargePacket, sizeof(LargePacket)))) return Line;
     CHECK(!FullLink.Faulted && !Hci.Faulted);
@@ -183,19 +182,19 @@ static int TestTransmit(void) {
 static int ReceiveStp(const UCHAR *Data, unsigned Length) {
     MTK_STP_FRAME Frame;
     unsigned Encoded, Count;
-    ULONG Consumed;
     CHECK(MtkStpEncode(MTK_STP_BTIF_MANDATORY, 0, Data, Length,
                        Wire, sizeof(Wire), &Encoded) == MtkStpOk);
     for (unsigned Index = 0; Index < Encoded; Index++) {
         MTK_STP_STATUS Expected = Index + 1U == Encoded ? MtkStpFrameReady : MtkStpNeedMore;
         CHECK(MtkStpReceive(&Decoder, Wire + Index, 1, &Count, &Frame) == Expected && Count == 1);
     }
-    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame, &Consumed) == STATUS_SUCCESS && Consumed == Length);
+    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame) == STATUS_SUCCESS);
     return 0;
 }
 
 static int ReadPacket(const UCHAR *H4, SIZE_T Length) {
     SIZE_T Returned;
+    memset(Output.Raw, 0xaa, sizeof(Output.Raw));
     CHECK(MtkBtHciRead(&Hci, Epoch, H4[0], &Output.Packet, sizeof(Output.Raw), &Returned)
           == STATUS_SUCCESS && Returned == CONTEXT_HEADER + Length - 1U);
     CHECK(Output.Packet.Type == H4[0] && Output.Packet.DataLen == Length - 1U);
@@ -207,7 +206,6 @@ static int TestReassembly(void) {
     int Line;
     SIZE_T Returned;
     UCHAR Combined[sizeof(ResetEvent) + sizeof(AclPacket)];
-    memset(Output.Raw, 0xaa, sizeof(Output.Raw));
     memcpy(Combined, ResetEvent, sizeof(ResetEvent));
     memcpy(Combined + sizeof(ResetEvent), AclPacket, sizeof(AclPacket));
     for (unsigned Split = 1; Split < sizeof(Combined); Split++) {
@@ -327,152 +325,127 @@ static int TestWmtFullControl(void) {
     return 0;
 }
 
-static int TestBthxBeforeTransportStart(void) {
-    BTHX_VERSION Version = {0};
-    BTHX_CAPABILITIES Capabilities;
-    UCHAR Type = HciPacketEvent;
+static NTSTATUS Bthx(ULONG Code, const void *In, SIZE_T InBytes, void *Out, SIZE_T OutBytes, SIZE_T Expected) {
     SIZE_T Returned = 99;
-
-    CHECK(MtkBtBthxRequest(NULL, 0, IOCTL_BTHX_GET_VERSION, NULL, 0,
-          &Version, sizeof(Version), &Returned) == STATUS_SUCCESS &&
-          Returned == sizeof(Version) && Version.Version == BTHX_DDI_VERSION_1);
-    CHECK(MtkBtBthxRequest(NULL, 0, IOCTL_BTHX_SET_VERSION, &Version, sizeof(Version),
-          NULL, 0, &Returned) == STATUS_SUCCESS && !Returned);
-    CHECK(MtkBtBthxRequest(NULL, 0, IOCTL_BTHX_QUERY_CAPABILITIES, NULL, 0,
-          &Capabilities, sizeof(Capabilities), &Returned) == STATUS_SUCCESS &&
-          Returned == sizeof(Capabilities) && Capabilities.ScoSupport == ScoSupportHCIBypass &&
-          Capabilities.MaxScoChannels == 1);
-    CHECK(MtkBtBthxRequest(NULL, 0, IOCTL_BTHX_QUERY_CAPABILITIES, NULL, 0,
-          &Capabilities, sizeof(Capabilities), &Returned) == STATUS_SUCCESS &&
-          Returned == sizeof(Capabilities) && !Capabilities.IsDeviceIdleCapable &&
-          !Capabilities.IsDeviceWakeCapable);
-    CHECK(MtkBtBthxRequest(NULL, 0, IOCTL_BTHX_READ_HCI, &Type, sizeof(Type),
-          &Output.Packet, sizeof(Output.Raw), &Returned) == STATUS_INVALID_PARAMETER &&
-          !Returned);
-    return 0;
+    const NTSTATUS Status = MtkBtBthxRequest(Code, In, InBytes, Out, OutBytes, &Returned);
+    return Returned == Expected ? Status : STATUS_INTERNAL_ERROR;
 }
 
-static int TestBthxBuffers(void) {
-    BTHX_VERSION Version = {BTHX_DDI_VERSION_1};
-    BTHX_CAPABILITIES Capabilities;
-    UCHAR Type = HciPacketEvent;
-    SIZE_T Returned;
-    int Line;
+/* No session is needed for any of these answers. A well-formed read or write is
+ * told to wait for one. */
+static int TestBthxRequests(void) {
+    static const UCHAR Reset[] = {0x03, 0x0c, 0};
+    BTHX_VERSION Version = {0};
+    BTHX_CAPABILITIES Capabilities = {0};
+    UCHAR Type;
 
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_GET_VERSION, NULL, 0,
-          &Version, sizeof(Version) - 1, &Returned) == STATUS_BUFFER_TOO_SMALL && !Returned);
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_GET_VERSION, NULL, 0,
-          &Version, sizeof(Version), &Returned) == STATUS_SUCCESS &&
-          Returned == sizeof(Version) && Version.Version == BTHX_DDI_VERSION_1);
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_SET_VERSION, &Version, sizeof(Version),
-          NULL, 0, &Returned) == STATUS_SUCCESS && !Returned);
+    CHECK(Bthx(IOCTL_BTHX_GET_VERSION, NULL, 0, &Version, sizeof(Version) - 1, 0) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(Bthx(IOCTL_BTHX_GET_VERSION, NULL, 0, NULL, 0, 0) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(Bthx(IOCTL_BTHX_GET_VERSION, NULL, 0, &Version, sizeof(Version), sizeof(Version)) == STATUS_SUCCESS &&
+          Version.Version == BTHX_DDI_VERSION_1);
+    CHECK(Bthx(IOCTL_BTHX_SET_VERSION, &Version, sizeof(Version) - 1, NULL, 0, 0) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(Bthx(IOCTL_BTHX_SET_VERSION, &Version, sizeof(Version), NULL, 0, 0) == STATUS_SUCCESS);
     Version.Version++;
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_SET_VERSION, &Version, sizeof(Version),
-          NULL, 0, &Returned) == STATUS_NOT_SUPPORTED && !Returned);
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_QUERY_CAPABILITIES, NULL, 0,
-          &Capabilities, sizeof(Capabilities), &Returned) == STATUS_SUCCESS &&
-          Returned == sizeof(Capabilities) && Capabilities.ScoSupport == ScoSupportHCIBypass &&
-          Capabilities.MaxScoChannels == 1);
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_QUERY_CAPABILITIES, NULL, 0,
-          &Capabilities, sizeof(Capabilities), &Returned) == STATUS_SUCCESS &&
-          Returned == sizeof(Capabilities) && Capabilities.MaxAclTransferInSize == MTK_BT_MAX_ACL_BYTES &&
+    CHECK(Bthx(IOCTL_BTHX_SET_VERSION, &Version, sizeof(Version), NULL, 0, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(Bthx(IOCTL_BTHX_QUERY_CAPABILITIES, NULL, 0, &Capabilities, sizeof(Capabilities) - 1, 0)
+          == STATUS_BUFFER_TOO_SMALL);
+    CHECK(Bthx(IOCTL_BTHX_QUERY_CAPABILITIES, NULL, 0, &Capabilities, sizeof(Capabilities), sizeof(Capabilities))
+          == STATUS_SUCCESS && Capabilities.MaxAclTransferInSize == MTK_BT_MAX_ACL_BYTES &&
           Capabilities.ScoSupport == ScoSupportHCIBypass && Capabilities.MaxScoChannels == 1 &&
           !Capabilities.IsDeviceIdleCapable && !Capabilities.IsDeviceWakeCapable);
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_READ_HCI, &Type, sizeof(Type),
-          &Output.Packet, sizeof(Output.Raw), &Returned) == STATUS_NO_MORE_ENTRIES && !Returned);
+
+    Type = HciPacketEvent;
+    CHECK(Bthx(IOCTL_BTHX_READ_HCI, &Type, 0, &Output, sizeof(Output), 0) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(Bthx(IOCTL_BTHX_READ_HCI, &Type, sizeof(Type), &Output, CONTEXT_HEADER + 256, 0) == STATUS_BUFFER_TOO_SMALL);
+    CHECK(Bthx(IOCTL_BTHX_READ_HCI, &Type, sizeof(Type), &Output, CONTEXT_HEADER + 257, 0) == STATUS_PENDING);
+    Type = HciPacketAclData;
+    CHECK(Bthx(IOCTL_BTHX_READ_HCI, &Type, sizeof(Type), &Output, CONTEXT_HEADER + MTK_BT_MAX_ACL_BYTES - 1, 0)
+          == STATUS_BUFFER_TOO_SMALL);
+    CHECK(Bthx(IOCTL_BTHX_READ_HCI, &Type, sizeof(Type), &Output, CONTEXT_HEADER + MTK_BT_MAX_ACL_BYTES, 0)
+          == STATUS_PENDING);
+    Type = HciPacketCommand;
+    CHECK(Bthx(IOCTL_BTHX_READ_HCI, &Type, sizeof(Type), &Output, sizeof(Output), 0) == STATUS_INVALID_PARAMETER);
+
+    Input.Packet.Type = HciPacketCommand;
+    Input.Packet.DataLen = sizeof(Reset);
+    memcpy(Input.Packet.Data, Reset, sizeof(Reset));
+    CHECK(Bthx(IOCTL_BTHX_WRITE_HCI, &Input, CONTEXT_HEADER + 3, &Output, sizeof(ULONG) - 1, 0)
+          == STATUS_BUFFER_TOO_SMALL);
+    CHECK(Bthx(IOCTL_BTHX_WRITE_HCI, &Input, CONTEXT_HEADER + 3, &Output, sizeof(ULONG), 0) == STATUS_PENDING);
+    CHECK(Bthx(IOCTL_BTHX_WRITE_HCI, &Input, CONTEXT_HEADER + 2, &Output, sizeof(ULONG), 0)
+          == STATUS_INVALID_PARAMETER);
+    CHECK(Bthx(IOCTL_BTHX_WRITE_HCI, NULL, 0, &Output, sizeof(ULONG), 0) == STATUS_INVALID_PARAMETER);
+    Input.Packet.Type = HciPacketEvent;
+    CHECK(Bthx(IOCTL_BTHX_WRITE_HCI, &Input, CONTEXT_HEADER + 3, &Output, sizeof(ULONG), 0)
+          == STATUS_INVALID_PARAMETER);
+    CHECK(Bthx(0, NULL, 0, NULL, 0, 0) == STATUS_INVALID_DEVICE_REQUEST);
+    return 0;
+}
+
+static NTSTATUS ReceiveH4(const UCHAR *Data, unsigned Length) {
+    const MTK_STP_FRAME Frame = {0, Length, Data};
+    return MtkBtHciReceive(&Hci, Epoch, &Frame);
+}
+
+/* A packet without room in the 16384 bytes of its queue is dropped as a whole.
+ * The packets before it, one that fills the rest and the other queue go on. */
+static int TestFullQueue(void) {
+    static UCHAR Packet[MTK_BT_MAX_ACL_BYTES + 1U] = {HciPacketAclData, 1, 0x20,
+        (UCHAR)(MTK_BT_MAX_ACL_BYTES - 4U), (UCHAR)((MTK_BT_MAX_ACL_BYTES - 4U) >> 8)};
+    static UCHAR Last[MTK_BT_QUEUE_BYTES % MTK_BT_MAX_ACL_BYTES + 1U] = {HciPacketAclData, 2, 0x20,
+        (UCHAR)(sizeof(Last) - 5U), (UCHAR)((sizeof(Last) - 5U) >> 8), 0xb7, 0xf2};
+    const ULONG Fits = MTK_BT_QUEUE_BYTES / MTK_BT_MAX_ACL_BYTES;
+    int Line;
+    // The queue wraps at another offset in each round.
+    for (unsigned Round = 0; Round < 5; Round++) {
+        for (unsigned Index = 0; Index < Fits + 2U; Index++) {
+            memset(Packet + 5, (int)(Round * 16U + Index), sizeof(Packet) - 5);
+            const unsigned Split = 1U + (Round * 700U + Index) % (sizeof(Packet) - 1U);
+            CHECK(ReceiveH4(Packet, Split) == STATUS_SUCCESS && ReceiveH4(Packet + Split, sizeof(Packet) - Split) == STATUS_SUCCESS);
+            CHECK(!Hci.Used && Hci.Acl.Count == (Index < Fits ? Index + 1U : Fits));
+        }
+        CHECK(ReceiveH4(Last, sizeof(Last)) == STATUS_SUCCESS && Hci.Acl.Bytes == MTK_BT_QUEUE_BYTES);
+        CHECK(ReceiveH4(AclPacket, sizeof(AclPacket)) == STATUS_SUCCESS && Hci.Acl.Count == Fits + 1U);
+        CHECK(ReceiveH4(ResetEvent, sizeof(ResetEvent)) == STATUS_SUCCESS && Hci.Events.Count == 1);
+        if ((Line = ReadPacket(ResetEvent, sizeof(ResetEvent)))) return Line;
+        for (unsigned Index = 0; Index < Fits; Index++) {
+            memset(Packet + 5, (int)(Round * 16U + Index), sizeof(Packet) - 5);
+            if ((Line = ReadPacket(Packet, sizeof(Packet)))) return Line;
+        }
+        if ((Line = ReadPacket(Last, sizeof(Last)))) return Line;
+        CHECK(!Hci.Acl.Count && !Hci.Acl.Bytes && !Hci.Events.Bytes);
+    }
+    return 0;
+}
+
+/* A new reader gets nothing of the one before it, but the half that a frame
+ * brought of a packet stays: the H4 stream goes on. */
+static int TestFlush(void) {
+    SIZE_T Returned;
+    int Line;
     if ((Line = ReceiveStp(ResetEvent, sizeof(ResetEvent)))) return Line;
     if ((Line = ReceiveStp(AclPacket, sizeof(AclPacket)))) return Line;
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_READ_HCI, &Type, sizeof(Type),
-          &Output.Packet, CONTEXT_HEADER + 256, &Returned) == STATUS_BUFFER_TOO_SMALL &&
-          !Returned && Hci.Events.Count == 1 && Hci.Acl.Count == 1);
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_READ_HCI, &Type, sizeof(Type),
-          &Output.Packet, CONTEXT_HEADER + 257, &Returned) == STATUS_SUCCESS &&
-          Returned == CONTEXT_HEADER + sizeof(ResetEvent) - 1 && !Hci.Events.Count && Hci.Acl.Count == 1 &&
-          Output.Packet.Type == HciPacketEvent && Equal(Output.Packet.Data, ResetEvent + 1, sizeof(ResetEvent) - 1));
-    Type = HciPacketAclData;
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_READ_HCI, &Type, sizeof(Type),
-          &Output.Packet, CONTEXT_HEADER + MTK_BT_MAX_ACL_BYTES - 1, &Returned)
-          == STATUS_BUFFER_TOO_SMALL && !Returned && Hci.Acl.Count == 1);
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_READ_HCI, &Type, sizeof(Type),
-          &Output.Packet, sizeof(Output.Raw), &Returned) == STATUS_SUCCESS &&
-          Returned == CONTEXT_HEADER + sizeof(AclPacket) - 1 && !Hci.Acl.Count &&
-          Output.Packet.Type == HciPacketAclData && Equal(Output.Packet.Data, AclPacket + 1, sizeof(AclPacket) - 1));
-    Type = HciPacketCommand;
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_READ_HCI, &Type, sizeof(Type),
-          &Output.Packet, sizeof(Output.Raw), &Returned) == STATUS_INVALID_PARAMETER && !Returned);
-    CHECK(MtkBtBthxRequest(&Hci, Epoch, 0, NULL, 0, NULL, 0, &Returned)
-          == STATUS_INVALID_DEVICE_REQUEST && !Returned);
-    return 0;
-}
-
-static NTSTATUS SubmitBthxWrite(SIZE_T OutputLength, SIZE_T *Returned) {
-    Input.Packet.Type = HciPacketCommand;
-    Input.Packet.DataLen = 3;
-    memcpy(Input.Packet.Data, ResetWire + 5, 3);
-    return MtkBtBthxRequest(&Hci, Epoch, IOCTL_BTHX_WRITE_HCI, &Input.Packet,
-                            CONTEXT_HEADER + 3, Output.Raw, OutputLength, Returned);
-}
-
-static int TestBthxWrite(void) {
-    static const UCHAR ResetH4[] = {HciPacketCommand, 0x03, 0x0c, 0};
-    SIZE_T Returned;
-    ULONG Offset, WireBytes;
-    int Line;
-    SentBytes = 0;
-    Output.Raw[0] = 0x5a;
-    CHECK(SubmitBthxWrite(sizeof(ULONG) - 1, &Returned) == STATUS_BUFFER_TOO_SMALL &&
-          !Returned && !Btif.Count && !Hci.TxRemaining);
-    CHECK(SubmitBthxWrite(sizeof(ULONG), &Returned) == STATUS_PENDING && !Returned &&
-          Hci.TxRemaining == Btif.Count && Output.Raw[0] == 0x5a);
-    CHECK(SubmitBthxWrite(sizeof(ULONG), &Returned) == STATUS_DEVICE_BUSY && !Returned);
-    CHECK(MtkBtBthxCancelWrite(&Hci, Epoch));
-    CHECK(!MtkBtBthxCancelWrite(&Hci, Epoch));
-    if ((Line = DrainHciWrite(0, &Offset, &WireBytes))) return Line;
-    if ((Line = AckFullFrame(Offset, WireBytes, ResetH4, sizeof(ResetH4)))) return Line;
-
-    SentBytes = 0;
-    CHECK(SubmitBthxWrite(sizeof(ULONG), &Returned) == STATUS_PENDING);
-    if ((Line = DrainHciWrite(3, &Offset, &WireBytes))) return Line;
-    if ((Line = AckFullFrame(Offset, WireBytes, ResetH4, sizeof(ResetH4)))) return Line;
-    return 0;
-}
-static int TestReceivePressure(void) {
-    UCHAR Events[(MTK_BT_PENDING_PACKETS + 2U) * 4U];
-    ULONG Consumed;
-    int Line;
-    for (ULONG Index = 0; Index < sizeof(Events) / 4; Index++) {
-        Events[Index * 4] = HciPacketEvent;
-        Events[Index * 4 + 1] = 0xff;
-        Events[Index * 4 + 2] = 1;
-        Events[Index * 4 + 3] = (UCHAR)Index;
-    }
-    MTK_STP_FRAME Frame = {0, sizeof(Events), Events};
-    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame, &Consumed) == STATUS_DEVICE_BUSY
-          && Consumed == sizeof(Events) - 4U);
-    Frame.Data += Consumed;
-    Frame.Length -= Consumed;
-    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame, &Consumed) == STATUS_DEVICE_BUSY && !Consumed);
-    memset(Output.Raw, 0xaa, sizeof(Output.Raw));
-    if ((Line = ReadPacket(Events, 4))) return Line;
-    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame, &Consumed) == STATUS_DEVICE_BUSY && Consumed == 4);
-    for (ULONG Index = 1; Index < sizeof(Events) / 4; Index++) {
-        if ((Line = ReadPacket(Events + Index * 4, 4))) return Line;
-    }
-    CHECK(Hci.Used == 0 && Hci.Events.Count == 0);
-    return 0;
+    if ((Line = ReceiveStp(AclPacket, 5))) return Line;
+    MtkBtHciFlush(&Hci);
+    CHECK(!Hci.Events.Count && !Hci.Acl.Count && Hci.Used == 5);
+    CHECK(MtkBtHciRead(&Hci, Epoch, HciPacketEvent, &Output.Packet, sizeof(Output.Raw), &Returned)
+          == STATUS_NO_MORE_ENTRIES && !Returned);
+    if ((Line = ReceiveStp(AclPacket + 5, sizeof(AclPacket) - 5))) return Line;
+    if ((Line = ReceiveStp(ResetEvent, sizeof(ResetEvent)))) return Line;
+    if ((Line = ReadPacket(AclPacket, sizeof(AclPacket)))) return Line;
+    return ReadPacket(ResetEvent, sizeof(ResetEvent));
 }
 
 static int TestEpochAndFaults(void) {
     const UCHAR TooLong[] = {HciPacketAclData, 1, 0, 0xff, 0xff};
-    ULONG Previous = Epoch, Consumed, Sent;
+    ULONG Previous = Epoch, Sent;
     SIZE_T Returned;
     MTK_STP_FRAME Frame = {4, sizeof(ResetEvent), ResetEvent};
-    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame, &Consumed) == STATUS_NOT_SUPPORTED &&
-          !Consumed && !Hci.Faulted);
+    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame) == STATUS_NOT_SUPPORTED && !Hci.Used && !Hci.Faulted);
     Frame.Channel = 0;
-    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame, &Consumed) == STATUS_SUCCESS);
+    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame) == STATUS_SUCCESS);
     Frame.Length = 2;
-    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame, &Consumed) == STATUS_SUCCESS);
+    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame) == STATUS_SUCCESS);
     CHECK(MtkBtHciClose(&Hci, Epoch) == STATUS_SUCCESS && !Hci.Used && !Hci.Events.Count);
     CHECK(MtkBtifStop(&Btif) == MtkBtifOk);
     RtlSecureZeroMemory(&Btif, sizeof(Btif));
@@ -481,15 +454,13 @@ static int TestEpochAndFaults(void) {
     if (StartBtif()) return __LINE__;
     CHECK(Epoch != Previous);
     CHECK(MtkBtHciClose(&Hci, Previous) == STATUS_DEVICE_NOT_CONNECTED);
-    CHECK(MtkBtHciReceive(&Hci, Previous, &Frame, &Consumed) == STATUS_DEVICE_NOT_CONNECTED &&
-          !Consumed && !Hci.Used);
+    CHECK(MtkBtHciReceive(&Hci, Previous, &Frame) == STATUS_DEVICE_NOT_CONNECTED && !Hci.Used);
     CHECK(MtkBtHciRead(&Hci, Epoch, HciPacketEvent, &Output.Packet, sizeof(Output.Raw), &Returned)
           == STATUS_NO_MORE_ENTRIES && Returned == 0);
     Frame.Length = sizeof(TooLong);
     Frame.Data = TooLong;
-    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame, &Consumed) == STATUS_DEVICE_DATA_ERROR &&
-          Consumed == sizeof(TooLong) && !Hci.Used);
-    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame, &Consumed) == STATUS_DEVICE_DATA_ERROR && !Consumed);
+    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame) == STATUS_DEVICE_DATA_ERROR && Hci.Faulted && !Hci.Used);
+    CHECK(MtkBtHciReceive(&Hci, Epoch, &Frame) == STATUS_DEVICE_DATA_ERROR && !Hci.Used);
     CHECK(MtkBtHciClose(&Hci, Epoch) == STATUS_SUCCESS);
     CHECK(MtkBtifStop(&Btif) == MtkBtifOk);
     RtlSecureZeroMemory(&Btif, sizeof(Btif));
@@ -498,11 +469,8 @@ static int TestEpochAndFaults(void) {
     SentBytes = 0;
     RejectTxAt = 2;
     CHECK(WritePacket(HciPacketCommand, ResetEvent + 4, 3, &Sent) == STATUS_SUCCESS && Sent == 3);
-    UCHAR Rx;
     MTK_BTIF_SERVICE Service;
-    ULONG Written = 0;
-    CHECK(MtkBtBthxService(&Hci, Epoch, &Rx, 1, &Service, &Written) == STATUS_IO_DEVICE_ERROR &&
-          !Written && Service.Transmitted == 2 && Btif.Uncertain && Hci.Faulted);
+    CHECK(Drain(&Service) == MtkBtifIoError && Service.Transmitted == 2 && Btif.Uncertain);
     CHECK(WritePacket(HciPacketCommand, ResetEvent + 4, 3, &Sent) == STATUS_DEVICE_DATA_ERROR);
     CHECK(MtkBtHciClose(&Hci, Epoch) == STATUS_SUCCESS);
     return 0;
@@ -511,14 +479,13 @@ static int TestEpochAndFaults(void) {
 int TestMain(void) {
     int Line;
     if ((Line = TestWmtFullControl())) return Line;
-    if ((Line = TestBthxBeforeTransportStart())) return Line;
+    if ((Line = TestBthxRequests())) return Line;
     if ((Line = StartBtif())) return Line;
     if ((Line = TestTransmit())) return Line;
     if ((Line = TestReassembly())) return Line;
-    if ((Line = TestReceivePressure())) return Line;
+    if ((Line = TestFullQueue())) return Line;
+    if ((Line = TestFlush())) return Line;
     CHECK(MtkBtHciClose(&Hci, Epoch) == STATUS_SUCCESS);
     if ((Line = StartBtif())) return Line;
-    if ((Line = TestBthxBuffers())) return Line;
-    if ((Line = TestBthxWrite())) return Line;
     return TestEpochAndFaults();
 }

@@ -9,16 +9,12 @@
 
 #define MTK_BT_STP_CHANNEL 0U
 #define MTK_BT_MAX_ACL_BYTES (MTK_STP_TX_MAX-1U)
-#define MTK_BT_PENDING_PACKETS 4U
+#define MTK_BT_QUEUE_BYTES 16384U  // MTKSTP_BUFFER_SIZE, stp_core.h:106
 
+// A ring of whole HCI packets, each without its H4 byte.
 typedef struct {
-    USHORT Length;
-    UCHAR Bytes[MTK_BT_MAX_ACL_BYTES];
-} MTK_BT_HCI_PACKET;
-
-typedef struct {
-    ULONG Head, Count;
-    MTK_BT_HCI_PACKET Packets[MTK_BT_PENDING_PACKETS];
+    ULONG Head, Bytes, Count;
+    UCHAR Data[MTK_BT_QUEUE_BYTES];
 } MTK_BT_HCI_QUEUE;
 
 typedef struct {
@@ -28,8 +24,6 @@ typedef struct {
     ULONGLONG NowMs;
     BOOLEAN Faulted;
     USHORT Used, Expected;
-    ULONG TxRemaining, PendingTxBytes, QueuedTxBytes;
-    BOOLEAN QueueIfBusy;
     UCHAR Receive[MTK_STP_TX_MAX], Transmit[MTK_STP_TX_MAX];
     MTK_BT_HCI_QUEUE Events, Acl;
 } MTK_BT_HCI_TRANSPORT;
@@ -42,51 +36,33 @@ NTSTATUS MtkBtHciOpen(MTK_BT_HCI_TRANSPORT *Hci, MTK_STP_FULL_LINK *Link,
                           MTK_BTIF_CORE *Btif, PULONG Epoch);
 NTSTATUS MtkBtHciClose(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch);
 
-// Split/coalesced H4 bytes arrive in validated channel-zero STP frames.
-// DEVICE_BUSY retains a complete packet until a read frees a slot. Consumed
-// identifies the accepted prefix, including the retained packet. Keep and
-// retry only the unconsumed suffix before feeding any later bytes.
+// Split/coalesced H4 bytes arrive in validated channel-zero STP frames. As in
+// stock, the link never waits for a reader: a packet is dropped when its queue
+// has no room (stp_process_packet, stp_core.c:1364-1418, has sent the ACK by
+// then), here as a whole, so that the H4 stream stays in step.
 NTSTATUS MtkBtHciReceive(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
-                        const MTK_STP_FRAME *Frame, PULONG Consumed);
+                        const MTK_STP_FRAME *Frame);
+
+// BT_open and BT_close empty the queue (mtk_wcn_stp_register_event_cb,
+// stp_exp.c:226): a new reader gets nothing of the one before it.
+VOID MtkBtHciFlush(MTK_BT_HCI_TRANSPORT *Hci);
 
 // Buffers must be kernel-accessible and must not alias transport state.
 // The caller owns WDF request lifetime, cancellation and power admission.
 // Empty/short reads preserve the queue. The IOCTL counts exclude the H4 byte.
+// A write ends when STP took its frame. STATUS_DEVICE_BUSY accepts nothing:
+// the frame before it still waits for its ACK, or the FIFO is full.
 NTSTATUS MtkBtHciRead(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, UCHAR Type,
                      PBTHX_HCI_READ_WRITE_CONTEXT Output, SIZE_T OutputBytes,
                      SIZE_T *Returned);
 NTSTATUS MtkBtHciWrite(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
                       const BTHX_HCI_READ_WRITE_CONTEXT *Input, SIZE_T InputBytes,
                       PULONG Written);
-// Retry the staged H4 bytes once the shared transmit window is free.
-NTSTATUS MtkBtHciPostQueued(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch);
 
-// BTHX static version/capability requests do not need an open session; route
-// them through the child's non-power-managed queue. HCI reads/writes need a
-// live BTIF session. The caller validates kernel origin, device lifetime and
-// request buffers. STATUS_NO_MORE_ENTRIES means a read can
-// wait for data. STATUS_DEVICE_BUSY means a write can retry after TX progress.
-// STATUS_PENDING reserves one write until its entire STP frame enters the FIFO.
-// The caller then returns the service result as a ULONG in the write's output.
-NTSTATUS MtkBtBthxRequest(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
-                         const void *Input, SIZE_T InputBytes,
+// Answer the BTHX requests that need no session: the version and the
+// capabilities. STATUS_PENDING is a well-formed HCI read or write, which waits
+// for the session in its queue: MSDN lists no transport error for either.
+NTSTATUS MtkBtBthxRequest(ULONG Code, const void *Input, SIZE_T InputBytes,
                          void *Output, SIZE_T OutputBytes, SIZE_T *Returned);
-
-// Use this for every hardware service pass while a BTHX write is pending.
-// A nonzero Written completes the pending write once. A hardware service error
-// invalidates the stream and the caller must fail pending requests. RX bytes
-// are dispatched separately via the STP decoder, under the same ownership.
-NTSTATUS MtkBtBthxService(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
-                         UCHAR *Rx, ULONG Capacity, MTK_BTIF_SERVICE *Service, PULONG Written);
-
-// The same accounting when the owner moved Transmitted bytes out of the BTIF
-// TX queue itself (DMA mode moves them into the APDMA TX VFF). Call it for
-// every such move while the epoch is open.
-NTSTATUS MtkBtBthxAccount(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Transmitted,
-                         PULONG Written);
-
-// Cancel an accepted write once. The queued frame still drains in order and
-// holds the write slot until then. Close revokes the entire session instead.
-BOOLEAN MtkBtBthxCancelWrite(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch);
 
 #endif

@@ -15,15 +15,16 @@
  * Every call runs under the owner lock with the WCN0 lease held (the lease keeps
  * the BTIF clock open; WCN0 verified the AP_DMA clock before granting it). Waits
  * are stalls bounded by the stock limits: 1 ms per channel reset, 10 ms per
- * channel stop, plus a 1 ms TX flush completion and a 5 ms TX drain at a clean
- * stop. No call allocates memory or calls back into WDF.
+ * channel stop, plus a 5 ms TX drain at a clean stop. No call allocates memory
+ * or calls back into WDF.
  */
 #define MTK_BTIF_DMA_VFF_BYTES 8192U /* TX_DMA_VFF_SIZE and RX_DMA_VFF_SIZE */
 
+/* Stock keeps the controller's own line, GSIV222, disabled at the GIC in DMA
+ * mode (_btif_controller_setup, mtk_btif.c:1506). */
 #define MTK_BTIF_LINE_NONE 0U   /* polling or a request path, no line acknowledged */
-#define MTK_BTIF_LINE_BTIF 1U   /* GSIV222, BTIF controller */
-#define MTK_BTIF_LINE_TX_DMA 2U /* GSIV216, APDMA BTIF TX */
-#define MTK_BTIF_LINE_RX_DMA 3U /* GSIV217, APDMA BTIF RX */
+#define MTK_BTIF_LINE_TX_DMA 1U /* GSIV216, APDMA BTIF TX */
+#define MTK_BTIF_LINE_RX_DMA 2U /* GSIV217, APDMA BTIF RX */
 
 typedef struct {
     void *Context;
@@ -42,19 +43,9 @@ typedef struct {
     BOOLEAN Attached;
     BOOLEAN Live;      /* channel registers written since the last verified stop */
     BOOLEAN Running;   /* both channels and BTIF DMA mode enabled */
-    BOOLEAN Masked;    /* RX backpressure or quiet path masked both channel IERs */
+    BOOLEAN Masked;    /* the quiet path or a stop masked both channel IERs */
     BOOLEAN Faulted;
-    BOOLEAN TxIerSaved;
-    /*
-     * While DMA owns the data path the BTIF controller interrupt stays masked
-     * in hardware, as stock leaves the BTIF IRQ disabled after
-     * _btif_controller_setup. Shadow holds MtkBtifCore's view of IER bits 0/1.
-     */
-    BOOLEAN Shadow;
-    unsigned CoreIer;
-    /* Line acknowledgements without progress, capped at the stock
-     * MAX_CONTINUOUS_TIMES (512) of hal_tx_dma_irq_handler. */
-    unsigned TxRepeats, RxEmpty;
+    unsigned TxRepeats; /* flush_irq_counter of hal_tx_dma_irq_handler */
 } MTK_BTIF_DMA;
 
 typedef struct {
@@ -138,13 +129,6 @@ NTSTATUS MtkBtifDmaRearmRx(MTK_BTIF_DMA *Dma);
 /* hal_dma_send_data from the MtkBtifCore TX queue: moves what fits into the
  * TX VFF, advances WPT and consumes those bytes from Core. */
 NTSTATUS MtkBtifDmaSend(MTK_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitted);
-
-/* RX backpressure: mask both channel IERs, then restore them. */
-NTSTATUS MtkBtifDmaMask(MTK_BTIF_DMA *Dma);
-NTSTATUS MtkBtifDmaUnmask(MTK_BTIF_DMA *Dma);
-/* Read only: whether Line has an enabled source pending (BTIF: IER bits 0/1;
- * APDMA: INT_FLAG & INT_EN). MTK_BTIF_LINE_NONE reports FALSE. */
-NTSTATUS MtkBtifDmaAsserted(MTK_BTIF_DMA *Dma, ULONG Line, BOOLEAN *Asserted);
 
 /* Fault/removal: mask both channel IERs and acknowledge their flags. A
  * channel is reported live when its IER or a flag was set; it is reported

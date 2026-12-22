@@ -36,10 +36,14 @@ static NTSTATUS BtHciState(const MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch) {
     return STATUS_SUCCESS;
 }
 
-static void BtHciWipeReceive(MTK_BT_HCI_TRANSPORT *Hci) {
-    RtlSecureZeroMemory(Hci->Receive, sizeof(Hci->Receive));
+VOID MtkBtHciFlush(MTK_BT_HCI_TRANSPORT *Hci) {
     RtlSecureZeroMemory(&Hci->Events, sizeof(Hci->Events));
     RtlSecureZeroMemory(&Hci->Acl, sizeof(Hci->Acl));
+}
+
+static void BtHciWipeReceive(MTK_BT_HCI_TRANSPORT *Hci) {
+    MtkBtHciFlush(Hci);
+    RtlSecureZeroMemory(Hci->Receive, sizeof(Hci->Receive));
     Hci->Used = Hci->Expected = 0;
 }
 
@@ -64,14 +68,11 @@ NTSTATUS MtkBtHciOpen(MTK_BT_HCI_TRANSPORT *Hci, MTK_STP_FULL_LINK *Link,
     return STATUS_SUCCESS;
 }
 
-
 NTSTATUS MtkBtHciClose(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch) {
     if (!Hci || !Epoch) return STATUS_INVALID_PARAMETER;
     if (Hci->Epoch != Epoch) return STATUS_DEVICE_NOT_CONNECTED;
     Hci->Link = NULL;
     Hci->Btif = NULL;
-    Hci->TxRemaining = Hci->PendingTxBytes = Hci->QueuedTxBytes = 0;
-    Hci->QueueIfBusy = FALSE;
     RtlSecureZeroMemory(Hci->Transmit, sizeof(Hci->Transmit));
     BtHciWipeReceive(Hci);
     return STATUS_SUCCESS;
@@ -81,34 +82,28 @@ static MTK_BT_HCI_QUEUE *BtHciQueue(MTK_BT_HCI_TRANSPORT *Hci, UCHAR Type) {
     return Type == HciPacketEvent ? &Hci->Events : &Hci->Acl;
 }
 
-static BOOLEAN BtHciPublishPacket(MTK_BT_HCI_TRANSPORT *Hci) {
-    MTK_BT_HCI_QUEUE *Queue;
-    MTK_BT_HCI_PACKET *Packet;
-    if (!Hci->Expected || Hci->Used != Hci->Expected) return TRUE;
-    Queue = BtHciQueue(Hci, Hci->Receive[0]);
-    if (Queue->Count == MTK_BT_PENDING_PACKETS) return FALSE;
-    Packet = &Queue->Packets[(Queue->Head + Queue->Count) % MTK_BT_PENDING_PACKETS];
-    Packet->Length = Hci->Used - 1;
-    RtlCopyMemory(Packet->Bytes, Hci->Receive + 1, Packet->Length);
-    Queue->Count++;
+// stp_add_to_rx_queue (stp_core.c:960), for one packet.
+static void BtHciQueuePacket(MTK_BT_HCI_TRANSPORT *Hci) {
+    MTK_BT_HCI_QUEUE *Queue = BtHciQueue(Hci, Hci->Receive[0]);
+    if (Hci->Used - 1U <= MTK_BT_QUEUE_BYTES - Queue->Bytes) {
+        for (ULONG Index = 1; Index < Hci->Used; ++Index)
+            Queue->Data[(Queue->Head + Queue->Bytes++) % MTK_BT_QUEUE_BYTES] = Hci->Receive[Index];
+        Queue->Count++;
+    }
     RtlSecureZeroMemory(Hci->Receive, Hci->Used);
     Hci->Used = Hci->Expected = 0;
-    return TRUE;
 }
 
 NTSTATUS MtkBtHciReceive(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
-                        const MTK_STP_FRAME *Frame, PULONG Consumed) {
+                        const MTK_STP_FRAME *Frame) {
     NTSTATUS Status = BtHciState(Hci, Epoch);
-    if (!Consumed) return STATUS_INVALID_PARAMETER;
-    *Consumed = 0;
     if (Status != STATUS_SUCCESS) return Status;
     if (!Frame || Frame->Length > MTK_STP_RX_MAX || (!Frame->Data && Frame->Length))
         return STATUS_INVALID_PARAMETER;
     if (Frame->Channel != MTK_BT_STP_CHANNEL) return STATUS_NOT_SUPPORTED;
-    if (!BtHciPublishPacket(Hci)) return STATUS_DEVICE_BUSY;
 
-    while (*Consumed < Frame->Length) {
-        UCHAR Byte = Frame->Data[(*Consumed)++];
+    for (ULONG Index = 0; Index < Frame->Length; ++Index) {
+        UCHAR Byte = Frame->Data[Index];
         if (!Hci->Used && Byte != HciPacketAclData && Byte != HciPacketEvent)
             return BtHciFault(Hci, STATUS_DEVICE_DATA_ERROR);
         Hci->Receive[Hci->Used++] = Byte;
@@ -120,7 +115,7 @@ NTSTATUS MtkBtHciReceive(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
                 return BtHciFault(Hci, STATUS_DEVICE_DATA_ERROR);
             Hci->Expected = (USHORT)(PacketBytes + 1U);
         }
-        if (!BtHciPublishPacket(Hci)) return STATUS_DEVICE_BUSY;
+        if (Hci->Used == Hci->Expected) BtHciQueuePacket(Hci);
     }
     return STATUS_SUCCESS;
 }
@@ -128,109 +123,70 @@ NTSTATUS MtkBtHciReceive(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
 NTSTATUS MtkBtHciRead(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, UCHAR Type,
                      PBTHX_HCI_READ_WRITE_CONTEXT Output, SIZE_T OutputBytes,
                      SIZE_T *Returned) {
-    MTK_BT_HCI_QUEUE *Queue;
-    MTK_BT_HCI_PACKET *Packet;
-    SIZE_T Bytes;
+    UCHAR Head[4];
     NTSTATUS Status = BtHciState(Hci, Epoch);
     if (!Returned || !Output || (Type != HciPacketAclData && Type != HciPacketEvent))
         return STATUS_INVALID_PARAMETER;
     *Returned = 0;
     if (Status != STATUS_SUCCESS) return Status;
-    Queue = BtHciQueue(Hci, Type);
+    MTK_BT_HCI_QUEUE *Queue = BtHciQueue(Hci, Type);
     if (!Queue->Count) return STATUS_NO_MORE_ENTRIES;
-    Packet = &Queue->Packets[Queue->Head];
-    Bytes = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + Packet->Length;
+    const USHORT Header = BtHciHeaderBytes(Type);
+    for (ULONG Index = 0; Index < Header; ++Index)
+        Head[Index] = Queue->Data[(Queue->Head + Index) % MTK_BT_QUEUE_BYTES];
+    const ULONG Length = BtHciPacketBytes(Type, Head, Header);
+    const SIZE_T Bytes = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + Length;
     if (OutputBytes < Bytes) return STATUS_BUFFER_TOO_SMALL;
     Output->Type = Type;
-    Output->DataLen = Packet->Length;
-    RtlCopyMemory(Output->Data, Packet->Bytes, Packet->Length);
-    *Returned = Bytes;
-    RtlSecureZeroMemory(Packet->Bytes, Packet->Length);
-    Packet->Length = 0;
-    Queue->Head = (Queue->Head + 1U) % MTK_BT_PENDING_PACKETS;
+    Output->DataLen = Length;
+    for (ULONG Index = 0; Index < Length; ++Index) {
+        Output->Data[Index] = Queue->Data[Queue->Head];
+        Queue->Data[Queue->Head] = 0;
+        Queue->Head = (Queue->Head + 1U) % MTK_BT_QUEUE_BYTES;
+    }
+    Queue->Bytes -= Length;
     Queue->Count--;
-    (void)BtHciPublishPacket(Hci);
+    *Returned = Bytes;
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS PostHci(MTK_BT_HCI_TRANSPORT *Hci, ULONG Bytes)
-{
-    const ULONG Before = Hci->Btif->Count;
-    const MTK_STP_STATUS Sent = MtkStpFullTransmit(Hci->Link, MTK_BT_STP_CHANNEL, Hci->Transmit,
-                                                  Bytes + 1U, Hci->NowMs);
-    if (Sent == MtkStpFull) return STATUS_DEVICE_BUSY;
-    RtlSecureZeroMemory(Hci->Transmit, Bytes + 1U);
-    if (Sent != MtkStpOk) return BtHciFault(Hci, STATUS_IO_DEVICE_ERROR);
-    if (Hci->Btif->Count <= Before) return BtHciFault(Hci, STATUS_DATA_ERROR);
-    Hci->TxRemaining = Hci->Btif->Count;
-    Hci->PendingTxBytes = Bytes;
-    return STATUS_SUCCESS;
+static NTSTATUS BtHciCheckWrite(const BTHX_HCI_READ_WRITE_CONTEXT *Input, SIZE_T InputBytes) {
+    const SIZE_T Offset = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data);
+    if (!Input || InputBytes < Offset) return STATUS_INVALID_PARAMETER;
+    const USHORT Header = BtHciHeaderBytes(Input->Type);
+    return (Input->Type != HciPacketCommand && Input->Type != HciPacketAclData) ||
+           Input->DataLen < Header || Input->DataLen > MTK_BT_MAX_ACL_BYTES ||
+           InputBytes - Offset < Input->DataLen ||
+           BtHciPacketBytes(Input->Type, Input->Data, Header) != Input->DataLen ?
+           STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
 }
 
 NTSTATUS MtkBtHciWrite(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
                       const BTHX_HCI_READ_WRITE_CONTEXT *Input, SIZE_T InputBytes,
                       PULONG Written) {
-    const SIZE_T Offset = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data);
-    NTSTATUS Status = BtHciState(Hci, Epoch);
     if (!Written) return STATUS_INVALID_PARAMETER;
     *Written = 0;
-    if (!Input || InputBytes < Offset) return STATUS_INVALID_PARAMETER;
+    NTSTATUS Status = BtHciCheckWrite(Input, InputBytes);
+    if (Status == STATUS_SUCCESS) Status = BtHciState(Hci, Epoch);
     if (Status != STATUS_SUCCESS) return Status;
-    UCHAR Type = Input->Type;
-    ULONG Bytes = Input->DataLen;
-    USHORT Header = BtHciHeaderBytes(Type);
-    if ((Type != HciPacketCommand && Type != HciPacketAclData) ||
-        Bytes < Header || Bytes > MTK_BT_MAX_ACL_BYTES || InputBytes - Offset < Bytes ||
-        BtHciPacketBytes(Type, Input->Data, Header) != Bytes)
-        return STATUS_INVALID_PARAMETER;
-
-    if (Hci->QueuedTxBytes) return STATUS_DEVICE_BUSY;
-    Hci->Transmit[0] = Type;
+    const ULONG Bytes = Input->DataLen;
+    Hci->Transmit[0] = Input->Type;
     RtlCopyMemory(Hci->Transmit + 1, Input->Data, Bytes);
-    Status = PostHci(Hci, Bytes);
-    if (Status == STATUS_DEVICE_BUSY) {
-        if (Hci->QueueIfBusy) {
-            Hci->QueuedTxBytes = Bytes;
-            Status = STATUS_SUCCESS;
-        } else {
-            RtlSecureZeroMemory(Hci->Transmit, Bytes + 1U);
-        }
-    }
-    if (Status == STATUS_SUCCESS) *Written = Bytes;
-    return Status;
+    const MTK_STP_STATUS Sent = MtkStpFullTransmit(Hci->Link, MTK_BT_STP_CHANNEL, Hci->Transmit,
+                                                  Bytes + 1U, Hci->NowMs);
+    RtlSecureZeroMemory(Hci->Transmit, Bytes + 1U);
+    if (Sent == MtkStpFull) return STATUS_DEVICE_BUSY;
+    if (Sent != MtkStpOk) return BtHciFault(Hci, STATUS_IO_DEVICE_ERROR);
+    *Written = Bytes;
+    return STATUS_SUCCESS;
 }
 
-NTSTATUS MtkBtHciPostQueued(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch)
-{
-    NTSTATUS Status = BtHciState(Hci, Epoch);
-    if (Status != STATUS_SUCCESS) return Status;
-    if (!Hci->QueuedTxBytes || Hci->TxRemaining) return STATUS_INVALID_DEVICE_STATE;
-    Status = PostHci(Hci, Hci->QueuedTxBytes);
-    if (Status != STATUS_DEVICE_BUSY) Hci->QueuedTxBytes = 0;
-    return Status;
-}
-
-static MTK_BTIF_CORE *BtHciBtif(const MTK_BT_HCI_TRANSPORT *Hci) {
-    if (!Hci->Link || !Hci->Btif || !Hci->Link->Context ||
-        Hci->Link->Context != Hci->Btif || Hci->Link->Write != MtkBtifFullStpWrite ||
-        !Hci->Btif->Running || !Hci->Btif->Owned)
-        return NULL;
-    return Hci->Btif;
-}
-
-NTSTATUS MtkBtBthxRequest(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
-                         const void *Input, SIZE_T InputBytes,
+NTSTATUS MtkBtBthxRequest(ULONG Code, const void *Input, SIZE_T InputBytes,
                          void *Output, SIZE_T OutputBytes, SIZE_T *Returned) {
-    NTSTATUS Status;
-    MTK_BTIF_CORE *Btif;
-    ULONG Written;
-    UCHAR Type;
-    SIZE_T Maximum;
     BTHX_VERSION Version = {BTHX_DDI_VERSION_1};
-
+    UCHAR Type;
     if (!Returned) return STATUS_INVALID_PARAMETER;
     *Returned = 0;
-    // The BTHX child receives these stateless requests before device start.
     switch (Code) {
     case IOCTL_BTHX_GET_VERSION:
         if (!Output || OutputBytes < sizeof(Version)) return STATUS_BUFFER_TOO_SMALL;
@@ -246,86 +202,19 @@ NTSTATUS MtkBtBthxRequest(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Code,
         RtlCopyMemory(Output, &BthxCapabilities, sizeof(BthxCapabilities));
         *Returned = sizeof(BthxCapabilities);
         return STATUS_SUCCESS;
-    default:
-        break;
-    }
-
-    Status = BtHciState(Hci, Epoch);
-    if (Status != STATUS_SUCCESS) return Status;
-    Btif = BtHciBtif(Hci);
-    if (!Btif) return STATUS_DEVICE_NOT_READY;
-    if (Btif->Faulted) return STATUS_DEVICE_DATA_ERROR;
-    switch (Code) {
     case IOCTL_BTHX_READ_HCI:
         if (!Input || InputBytes < sizeof(Type)) return STATUS_BUFFER_TOO_SMALL;
         Type = *(const UCHAR *)Input;
         if (Type != HciPacketEvent && Type != HciPacketAclData) return STATUS_INVALID_PARAMETER;
-        Maximum = Type == HciPacketEvent ? 257U : MTK_BT_MAX_ACL_BYTES;
-        if (!Output || OutputBytes < FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + Maximum)
-            return STATUS_BUFFER_TOO_SMALL;
-        return MtkBtHciRead(Hci, Epoch, Type, Output, OutputBytes, Returned);
-    case IOCTL_BTHX_WRITE_HCI:
+        return Output && OutputBytes >= FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) +
+                   (Type == HciPacketEvent ? 257U : MTK_BT_MAX_ACL_BYTES) ?
+               STATUS_PENDING : STATUS_BUFFER_TOO_SMALL;
+    case IOCTL_BTHX_WRITE_HCI: {
         if (!Output || OutputBytes < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
-        if (Hci->TxRemaining) return STATUS_DEVICE_BUSY;
-        Status = MtkBtHciWrite(Hci, Epoch, Input, InputBytes, &Written);
-        if (Status != STATUS_SUCCESS) return Status;
-        // Completion waits until the accepted full-mode frame has left BTIF.
-        return STATUS_PENDING;
+        const NTSTATUS Status = BtHciCheckWrite(Input, InputBytes);
+        return Status == STATUS_SUCCESS ? STATUS_PENDING : Status;
+    }
     default:
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-}
-
-static NTSTATUS BtHciTransmitState(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, PULONG Written) {
-    NTSTATUS Status;
-    if (!Written) return STATUS_INVALID_PARAMETER;
-    *Written = 0;
-    Status = BtHciState(Hci, Epoch);
-    if (Status == STATUS_DEVICE_DATA_ERROR) Hci->TxRemaining = Hci->PendingTxBytes = 0;
-    if (Status != STATUS_SUCCESS) return Status;
-    return BtHciBtif(Hci) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
-}
-
-static VOID BtHciTransmitted(MTK_BT_HCI_TRANSPORT *Hci, ULONG Transmitted, PULONG Written) {
-    if (Hci->TxRemaining && Transmitted >= Hci->TxRemaining) {
-        *Written = Hci->PendingTxBytes;
-        Hci->TxRemaining = Hci->PendingTxBytes = 0;
-    } else if (Hci->TxRemaining) {
-        Hci->TxRemaining -= Transmitted;
-    }
-}
-
-NTSTATUS MtkBtBthxService(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch,
-                         UCHAR *Rx, ULONG Capacity, MTK_BTIF_SERVICE *Service, PULONG Written) {
-    MTK_BTIF_STATUS Result;
-    NTSTATUS Status = BtHciTransmitState(Hci, Epoch, Written);
-    if (Status != STATUS_SUCCESS) return Status;
-    Result = MtkBtifService(Hci->Btif, Rx, Capacity, Service);
-    if (Result == MtkBtifInvalid) return STATUS_INVALID_PARAMETER;
-    if (Result != MtkBtifOk && Result != MtkBtifMore && Result != MtkBtifNotOurs) {
-        Hci->TxRemaining = Hci->PendingTxBytes = 0;
-        return BtHciFault(Hci, STATUS_IO_DEVICE_ERROR);
-    }
-    BtHciTransmitted(Hci, Service->Transmitted, Written);
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS MtkBtBthxAccount(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch, ULONG Transmitted,
-                         PULONG Written) {
-    NTSTATUS Status = BtHciTransmitState(Hci, Epoch, Written);
-    if (Status != STATUS_SUCCESS) return Status;
-    BtHciTransmitted(Hci, Transmitted, Written);
-    return STATUS_SUCCESS;
-}
-
-BOOLEAN MtkBtBthxCancelWrite(MTK_BT_HCI_TRANSPORT *Hci, ULONG Epoch) {
-    if (!Hci || !Hci->Link || Hci->Epoch != Epoch) return FALSE;
-    if (Hci->QueuedTxBytes) {
-        RtlSecureZeroMemory(Hci->Transmit, Hci->QueuedTxBytes + 1U);
-        Hci->QueuedTxBytes = 0;
-        return TRUE;
-    }
-    if (!Hci->PendingTxBytes) return FALSE;
-    Hci->PendingTxBytes = 0;
-    return TRUE;
 }
