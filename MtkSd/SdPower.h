@@ -21,7 +21,8 @@ typedef enum {
     MtkSdPowerAdopted = 3,          /* PRM not open: firmware rails reported on, no lease */
     MtkSdPowerOffDeferred = 4,      /* PRM not open: off reported, rails left as they were */
     MtkSdPowerAdoptionLeased = 5,   /* PRM open: the adopted rails taken under a lease */
-    MtkSdPowerAdoptionReleased = 6  /* PRM open, off after adoption: lease taken and given back */
+    MtkSdPowerAdoptionReleased = 6, /* PRM open, off after adoption: lease taken and given back */
+    MtkSdPowerCut = 7               /* the rails taken down (Cut) */
 } MTK_SD_POWER_EVENT;
 
 /* What is known of an accepted job not yet acknowledged. */
@@ -39,6 +40,8 @@ typedef struct {
     BOOLEAN UnlockUncertain;   /* the last unlock failed; the next call unlocks again */
     BOOLEAN Settled;
     BOOLEAN Faulted;           /* the broker refused or could not set the card rails */
+    BOOLEAN Cut;               /* the caller wants the next off to take the rails down;
+                                * STATUS_NOT_SUPPORTED: the broker cannot, nothing changed */
     MTK_SD_FIRMWARE_POWER Firmware;
     MTK_SD_POWER_EVENT Event;
     NTSTATUS UnlockRawStatus;

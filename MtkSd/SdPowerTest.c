@@ -30,6 +30,8 @@ static ULONG IoBusy[MtkPmicBrokerReleaseSdPower + 1];
 static USHORT FailOperation, CorruptOperation;
 static BOOLEAN Found, Locked, RejectV3, PermanentBusy, LoseReply, StaleStep, FailUnlock, DelayShort;
 static BOOLEAN FailWrite, DropWrite, Reenter;
+/* Firmware from before CAP_SD_POWER_CUT. */
+static BOOLEAN NoCut;
 static NTSTATUS DelayStatus;
 /* PRM answers that did not run, RefuseStatus (the PRM interface closed, or
  * another caller in the module), given before a call reaches the model
@@ -163,7 +165,8 @@ ModelInvoke(LPGUID Guid, PVOID Buffer, ULONG Reserved, PULONG64 EfiStatus)
     const MTK_PMIC_BROKER_IO Io = {Rails, ModelRead, ModelWrite, ModelTime};
     CHECK(Locked && RtlEqualMemory(Guid, &SdPowerHandler, sizeof(*Guid)) && !Reserved);
     CHECK(Request->Operation <= MtkPmicBrokerReleaseSdPower && Request->Flags == 0 &&
-          Request->State == 0 && Request->Result == 0 && !Request->Address && !Request->Value);
+          Request->State == 0 && Request->Result == 0 && !Request->Address &&
+          Request->Value == (Request->Operation == MtkPmicBrokerReleaseSdPower && Power.Cut ? 1U : 0U));
     ULONG NoRefusal = 0;
     if (Refuse(Request->Operation == RefuseOperation ? &RefuseInvoke : &NoRefusal)) {
         /* A wire Busy for the poll loop, not a session pause. */
@@ -183,10 +186,14 @@ ModelInvoke(LPGUID Guid, PVOID Buffer, ULONG Reserved, PULONG64 EfiStatus)
         Request->Result = MtkPmicBrokerResultInvalid;
         return STATUS_SUCCESS;
     }
+    CHECK(!Request->Value || !NoCut);
     MTK_PMIC_BROKER_RESULT Result = MtkPmicBrokerHandle(&Broker, &Io, 0, Request);
     if (Result == MtkPmicBrokerResultBusy) {
         *Request = Input;
         Request->Result = MtkPmicBrokerResultBusy;
+    }
+    if (NoCut && Input.Operation == MtkPmicBrokerQuery) {
+        Request->Flags &= ~MTK_PMIC_BROKER_CAP_SD_POWER_CUT;
     }
     if (Input.Operation == MtkPmicBrokerAck && Result == MtkPmicBrokerResultSuccess && Broker.SdPowerToken) {
         AcquireAck = Time;
@@ -282,7 +289,7 @@ Reset(VOID)
     Irql = PASSIVE_LEVEL;
     FailOperation = CorruptOperation = MAXUSHORT;
     Locked = RejectV3 = PermanentBusy = LoseReply = StaleStep = FailUnlock = DelayShort = FALSE;
-    FailWrite = DropWrite = Reenter = FALSE;
+    FailWrite = DropWrite = Reenter = NoCut = FALSE;
     RefuseGet = RefuseLock = RefuseQuery = RefuseInvoke = RefuseUnlock = Refusals = PrmPauses = 0;
     RefuseOperation = MAXUSHORT;
     RefuseStatus = STATUS_PRM_INTERFACE_INACCESSIBLE;
@@ -777,6 +784,133 @@ TestPrmNotRun(VOID)
           Power.Event == MtkSdPowerAdoptionLeased);
 }
 
+/* Hibernation starts the firmware, and with it the broker, again. SDPORT does
+ * not power the card down for it, so the slot still has its lease. */
+static VOID
+FirmwareRestart(VOID)
+{
+    MtkPmicBrokerInitialize(&Broker);
+    Fsm = 0;
+    FirmwareRails();
+}
+
+static VOID
+TestHibernate(VOID)
+{
+    Reset();
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease);
+    FirmwareRestart();
+    /* D0 after the resume uses the rails the firmware left on. */
+    ULONG Calls = Invocations;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Settled && Invocations == Calls);
+    /* The next D3 gives up a lease this broker does not know: no fault, the
+     * rails stay as the firmware set them, and D0 takes them under a lease. */
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Faulted && !Power.Lease &&
+          !Power.Settled && !Locked && Power.Firmware == MtkSdFirmwareOffDeferred &&
+          Power.Event == MtkSdPowerReleased && RailsOn());
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease &&
+          Power.Lease == Broker.SdPowerToken && Power.Settled && !Locked && RailsOn() &&
+          Power.Firmware == MtkSdFirmwareNone && Power.Event == MtkSdPowerAdoptionLeased);
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Broker.SdPowerToken &&
+          Power.Event == MtkSdPowerReleased);
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease == Broker.SdPowerToken);
+
+    /* A power-on asked for twice over the same restart. */
+    FirmwareRestart();
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Power.Faulted);
+    FirmwareRestart();
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease == Broker.SdPowerToken);
+
+    /* Jobs that were left when the firmware went: both are made again, and
+     * the release ends like any stale lease. */
+    for (ULONG Pass = 0; Pass < 3; ++Pass) {
+        Reset();
+        if (Pass != 0) {
+            CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease);
+        }
+        FailOperation = MtkPmicBrokerStep;
+        PermanentBusy = TRUE;
+        CHECK(MtkSdPowerSet(&Power, Pass == 0) == STATUS_IO_TIMEOUT && Power.Outstanding);
+        PermanentBusy = FALSE;
+        FirmwareRestart();
+        CHECK(MtkSdPowerSet(&Power, Pass != 2) == STATUS_SUCCESS && !Power.Outstanding &&
+              !Power.Faulted && !Locked && Power.Settled == (Pass != 2) && RailsOn());
+        CHECK(Power.Lease == Broker.SdPowerToken && (Power.Lease != 0) == (Pass != 2) &&
+              Power.Firmware == (Pass != 2 ? MtkSdFirmwareNone : MtkSdFirmwareOffDeferred));
+        CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease);
+        CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease == Broker.SdPowerToken);
+    }
+
+    /* A rail the broker found faulty is refused at the next power-on. */
+    Reset();
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease);
+    Broker.SdPowerFault = 1;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS);
+    ULONG RailWrites = Writes;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_INVALID_DEVICE_STATE && !Power.Lease && !Power.Settled &&
+          Writes == RailWrites && !Locked);
+}
+
+/* The last step for a card that no longer answers: the rails go down and up,
+ * and a card found at 1.8 V starts again at 3.3 V. */
+static VOID
+TestCut(VOID)
+{
+    /* Firmware that cannot do it says so, and nothing changed. */
+    Reset();
+    NoCut = TRUE;
+    FirmwareRails();
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease);
+    ULONGLONG Lease = Power.Lease;
+    ULONG RailWrites = Writes;
+    Power.Cut = TRUE;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_NOT_SUPPORTED && Power.Lease == Lease && Power.Settled &&
+          !Power.Faulted && !Locked && Writes == RailWrites && RailsOn() && Broker.SdPowerToken == Lease);
+    /* While PRM is closed there is no other way to the rails either. */
+    Reset();
+    FirmwareRails();
+    RefuseLock = MAXULONG;
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Event == MtkSdPowerAdopted);
+    Power.Cut = TRUE;
+    CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_DEVICE_NOT_READY && Power.Settled &&
+          Power.Firmware == MtkSdFirmwareOn && !Power.Faulted && RailsOn());
+
+    /* The card in 1.8 V signalling keeps VMC there until the cut. */
+    for (ULONG Stale = 0; Stale < 2; ++Stale) {
+        Reset();
+        FirmwareRails();
+        Rails[1] = 0x3400U;
+        CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease && Rails[1] == 0x3400U);
+        if (Stale) {
+            FirmwareRestart();
+            Rails[1] = 0x3400U;
+        }
+        Power.Cut = TRUE;
+        IoBusy[MtkPmicBrokerReleaseSdPower] = 2;
+        if (Stale) {
+            /* The rails are taken again first, at the call after this one. */
+            CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_DEVICE_BUSY && !Power.Lease && !Power.Faulted &&
+                  (Rails[3] & 1) && (Rails[4] & 1));
+        }
+        CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Power.Settled && !Locked &&
+              Power.Event == MtkSdPowerCut && !(Rails[3] & 1) && !(Rails[4] & 1) && !(Rails[2] & 1));
+        Power.Cut = FALSE;
+        CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && Power.Lease == Broker.SdPowerToken &&
+              Power.Settled && Power.Event == MtkSdPowerLeased && RailsOn());
+    }
+
+    /* A release left the rails on: without a lease they are taken again first. */
+    Reset();
+    FirmwareRails();
+    CHECK(MtkSdPowerSet(&Power, TRUE) == STATUS_SUCCESS && MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS &&
+          !Power.Lease && RailsOn());
+    Power.Cut = TRUE;
+    for (ULONG Again = 0; Again < 2; ++Again) {
+        CHECK(MtkSdPowerSet(&Power, FALSE) == STATUS_SUCCESS && !Power.Lease && !Power.Settled && !Locked &&
+              Power.Event == MtkSdPowerCut && !(Rails[3] & 1) && !(Rails[4] & 1));
+    }
+}
+
 ULONG
 TestMain(VOID)
 {
@@ -785,5 +919,7 @@ TestMain(VOID)
     TestTransientOutcomes();
     TestLeftJobs();
     TestPrmNotRun();
+    TestHibernate();
+    TestCut();
     return Failure;
 }

@@ -144,6 +144,8 @@ static NTSTATUS
 SdCall(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, USHORT Operation,
        ULONGLONG Generation, MTK_PMIC_BROKER_REQUEST *Request)
 {
+    const ULONG Value = Operation == MtkPmicBrokerReleaseSdPower && Power->Cut ? 1U : 0U;
+
     while (!SdPollExpired(Poll)) {
         GUID Guid = SdPowerHandler;
         ULONGLONG EfiStatus = MAXULONGLONG;
@@ -152,6 +154,7 @@ SdCall(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, USHORT Operation,
         Request->Version = MTK_PMIC_BROKER_VERSION_SD_POWER;
         Request->Operation = Operation;
         Request->Generation = Generation;
+        Request->Value = Value;
         ++Poll->Calls;
         NTSTATUS Status = Power->Interface.InvokeHandler(&Guid, Request, 0, &EfiStatus);
         if (Status == STATUS_PRM_INTERFACE_INACCESSIBLE) {
@@ -176,7 +179,7 @@ SdCall(MTK_SD_POWER *Power, SD_POWER_POLL *Poll, USHORT Operation,
             return STATUS_SUCCESS;
         }
         if (Request->State != MtkPmicBrokerStateIdle || Request->Generation != Generation ||
-            Request->Address || Request->Value) {
+            Request->Address || Request->Value != Value) {
             return STATUS_DEVICE_DATA_ERROR;
         }
         SdPollWait(Poll);
@@ -226,7 +229,8 @@ SdOpen(MTK_SD_POWER *Power)
         Request.Generation || Request.Address || Request.Value) {
         return STATUS_DEVICE_DATA_ERROR;
     }
-    return STATUS_SUCCESS;
+    return Power->Cut && (Request.Flags & MTK_PMIC_BROKER_CAP_SD_POWER_CUT) == 0 ?
+           STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
 }
 
 /* Anything but success keeps ModuleLocked, and the next call unlocks again
@@ -390,6 +394,8 @@ SdCommit(MTK_SD_POWER *Power, ULONGLONG Job, BOOLEAN Enable)
     SdForget(Power);
 }
 
+static NTSTATUS SdRunJob(MTK_SD_POWER *Power, BOOLEAN Enable);
+
 /* Settle the job this owner left at an earlier call before any new job: the
  * broker keeps it, or its result after a takeover, for its owner. */
 static NTSTATUS
@@ -408,11 +414,12 @@ SdResolve(MTK_SD_POWER *Power)
         if (Status == STATUS_SUCCESS) {
             (VOID)SdOutcome(Power, &Request, Enable);
         } else if (Status == SD_JOB_GONE) {
-            /* Neither live nor kept for us: the broker retired it among
-               more takeovers than it keeps. Its rails are unknown. */
+            /* Neither live nor kept for us: the broker retired it among more
+               takeovers than it keeps, or firmware started again. The next
+               acquire finds the rails as they are; a release is asked again,
+               which settles whether the lease still exists. */
             SdForget(Power);
-            Power->Faulted = Enable;
-            return Enable ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
+            return Enable ? STATUS_SUCCESS : SdRunJob(Power, FALSE);
         } else {
             return Status == STATUS_PRM_INTERFACE_INACCESSIBLE ? Status : STATUS_DEVICE_BUSY;
         }
@@ -441,6 +448,17 @@ SdRunJob(MTK_SD_POWER *Power, BOOLEAN Enable)
     if (Request.State == MtkPmicBrokerStateIdle &&
         (Request.Result == MtkPmicBrokerResultInvalid || Request.Result == MtkPmicBrokerResultWrongState ||
          Request.Result == MtkPmicBrokerResultStaleGeneration || Request.Result == MtkPmicBrokerResultExhausted)) {
+        if (!Enable && (Request.Result == MtkPmicBrokerResultWrongState ||
+                        Request.Result == MtkPmicBrokerResultStaleGeneration)) {
+            /* The broker knows no lease of ours: firmware started it again
+               (hibernation, which SDPORT does not tell the slot about) and
+               the rails are its own. A rail fault it holds back still refuses
+               the next acquire. */
+            Power->Lease = 0;
+            Power->Settled = FALSE;
+            Power->Firmware = MtkSdFirmwareOffDeferred;
+            return Power->Cut ? STATUS_DEVICE_BUSY : STATUS_SUCCESS; // asked again, it acquires first
+        }
         Power->Faulted = !Enable;
         return STATUS_INVALID_DEVICE_STATE;
     }
@@ -508,7 +526,7 @@ SdNoLease(MTK_SD_POWER *Power, BOOLEAN Enable)
         Status = SdResolve(Power);
     }
     if (Status == STATUS_SUCCESS && !Power->Lease) {
-        if (!Enable && Firmware == MtkSdFirmwareNone) {
+        if (!Enable && Firmware == MtkSdFirmwareNone && !Power->Cut) {
             return STATUS_SUCCESS;
         }
         Status = SdRunJob(Power, TRUE);
@@ -519,12 +537,13 @@ SdNoLease(MTK_SD_POWER *Power, BOOLEAN Enable)
         if (!Enable) {
             Status = SdRunJob(Power, FALSE);
             if (Status == STATUS_SUCCESS) {
-                Power->Event = Firmware == MtkSdFirmwareNone ? MtkSdPowerReleased : MtkSdPowerAdoptionReleased;
+                Power->Event = Power->Cut ? MtkSdPowerCut :
+                               Firmware == MtkSdFirmwareNone ? MtkSdPowerReleased : MtkSdPowerAdoptionReleased;
             }
         }
         return Status;
     }
-    if (Power->Faulted || Power->Lease || Power->Outstanding ||
+    if (Power->Faulted || Power->Lease || Power->Outstanding || Power->Cut ||
         (Status != STATUS_PRM_INTERFACE_INACCESSIBLE &&
          (Status != STATUS_DEVICE_BUSY || Firmware == MtkSdFirmwareNone))) {
         return Status;
@@ -614,7 +633,7 @@ MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable)
                 Power->Settled = FALSE;
                 Status = SdRunJob(Power, FALSE);
                 if (Status == STATUS_SUCCESS) {
-                    Power->Event = MtkSdPowerReleased;
+                    Power->Event = Power->Cut ? MtkSdPowerCut : MtkSdPowerReleased;
                 }
             }
         } else if (Power->Outstanding) {
@@ -626,11 +645,12 @@ MtkSdPowerSet(MTK_SD_POWER *Power, BOOLEAN Enable)
             if (Status == STATUS_SUCCESS && !Power->Lease) {
                 Status = SdRunJob(Power, TRUE);
                 if (Status == STATUS_SUCCESS) {
+                    Power->Firmware = MtkSdFirmwareNone;
                     Power->Event = MtkSdPowerLeased;
                 }
             }
         }
-    } else if (Enable || Power->Firmware != MtkSdFirmwareNone || Power->Outstanding) {
+    } else if (Enable || Power->Firmware != MtkSdFirmwareNone || Power->Outstanding || Power->Cut) {
         Status = SdNoLease(Power, Enable);
     }
     /* Preserve an operation's failure; never mask a failed close as success.
