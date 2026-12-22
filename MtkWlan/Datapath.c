@@ -5,10 +5,11 @@
  *
  * TX: MtkWlanTransmit copies the frame into a core buffer, so a packet is
  * returned to the OS as soon as the core accepted (or the station dropped)
- * it. When the core has no free slot the queue stops at that packet and the
- * station's TransmitReady (a TransmitComplete freed a slot) notifies the
- * queue again. RX: frames the core delivers are queued in WLAN_DEVICE.Rx
- * under the core lock and copied into system-managed RX buffers here.
+ * it. When the core takes none the queue stops at that packet and the
+ * station's TransmitReady (MtkWlanTransmitSlots grew) notifies the queue
+ * again. RX: frames the core delivers are queued in WLAN_DEVICE.Rx under the
+ * core lock and copied into system-managed RX buffers here. While Rx is full
+ * the core leaves them in its ring.
  */
 #include "Device.h"
 
@@ -88,7 +89,7 @@ VOID WlanTxAdvance(NETPACKETQUEUE TxQueue)
             }
             WlanUnlockCoreAndFlush(Wlan);
             if (Status == MtkWlanBusy) {
-                // No core slot: keep this packet; TransmitReady resumes.
+                // Keep this packet; TransmitReady resumes.
                 break;
             }
         }
@@ -180,6 +181,21 @@ BOOLEAN WlanQueueReceive(WLAN_DEVICE *Wlan, const UCHAR *Frame, ULONG Bytes)
     return TRUE;
 }
 
+BOOLEAN WlanReceiveFull(WLAN_DEVICE *Wlan)
+{
+    Wlan->RxHeld = Wlan->RxQueue && Wlan->RxCount == WLAN_RX_SLOTS;
+    return Wlan->RxHeld;
+}
+
+/* No interrupt follows for the frames that waited (__nicRxReturnRFB). */
+static VOID WlanRxResume(WLAN_DEVICE *Wlan)
+{
+    if (Wlan->RxHeld && FrontRunning(&Wlan->Front)) {
+        KeInsertQueueDpc(&Wlan->ServiceDpc, NULL, NULL);
+    }
+    Wlan->RxHeld = FALSE;
+}
+
 VOID WlanRxAdvance(NETPACKETQUEUE RxQueue)
 {
     WLAN_RXQ *Queue = WlanRxContext(RxQueue);
@@ -205,12 +221,14 @@ VOID WlanRxAdvance(NETPACKETQUEUE RxQueue)
             Packet->FragmentCount = 1;
             Fragments->BeginIndex = NetRingIncrementIndex(Fragments, Fragments->BeginIndex);
             Packets->BeginIndex = NetRingIncrementIndex(Packets, Packets->BeginIndex);
-            Wlan->Front.Diag.RxPackets++;
         } else {
             Wlan->Front.Diag.RxDrops++;
         }
         Wlan->RxHead = (Wlan->RxHead + 1) % WLAN_RX_SLOTS;
         Wlan->RxCount--;
+    }
+    if (Wlan->RxCount < WLAN_RX_SLOTS) {
+        WlanRxResume(Wlan);
     }
     WlanUnlockCore(Wlan);
 }
@@ -249,6 +267,7 @@ VOID WlanRxCleanup(WDFOBJECT Object)
     if (Wlan->RxQueue == (NETPACKETQUEUE)Object) {
         Wlan->RxQueue = NULL;
         Wlan->RxCount = 0;
+        WlanRxResume(Wlan);
     }
     WlanUnlockCore(Wlan);
 }

@@ -47,7 +47,7 @@
  *  0x8c 4    RxDrops            frames dropped before the OS
  *  0x90 4    TxErrors           TransmitComplete with an error status
  *  0x94 1    RadioOn            1 when the software radio is on
- *  0x95 1    PowerMode          MTK_WLAN_POWER_MODE in effect
+ *  0x95 1    Reserved           0
  *  0x96 1    Connected          1 while associated
  *  0x97 1    DState             WDF_POWER_DEVICE_STATE of the last D-state change
  *                               (the target of a D0 exit, 1 for D0 entry)
@@ -99,7 +99,7 @@ typedef struct {
     uint32_t RxDrops;
     uint32_t TxErrors;
     uint8_t RadioOn;
-    uint8_t PowerMode;
+    uint8_t Reserved;
     uint8_t Connected;
     uint8_t DState;
     uint32_t DStatus;

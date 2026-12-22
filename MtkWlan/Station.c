@@ -1,16 +1,51 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#include "Device.h"
+#include <ntddk.h>
 #define NDIS630 1
 #include <ndis.h>
+#include <dot11wificxintf.h>
 #include <dot11wificxtypes.hpp>
 #include <TlvGeneratorParser.hpp>
 
 #include "Station.h"
 #include "DataFrame.h"
-#include "WdiTlv.h"
 
-static const TLV_CONTEXT TlvContext = {0, WDI_VERSION_LATEST};
+#define SCAN_FLUSH_US UINT64_C(500000)
+#define SCAN_FLUSH_ENTRIES 3U
+#define CONNECT_US UINT64_C(10000000)               /* execution time of the connect and roam tasks */
+#define SAE_RESPONSE_US (UINT64_C(512) * 1024)      /* DOT11_AUTHENTICATION_RESPONSE_TIMEOUT_TU */
+#define SAE_SENDS 2U                                /* TX_AUTH_ASSOCI_RETRY_LIMIT */
+#define LISTEN_INTERVAL 10U
+#define ASSOC_REJECTED_TEMPORARILY 30U              /* status code */
+
+static TLV_CONTEXT TlvContext;
 static const uint8_t Broadcast[6] = {255, 255, 255, 255, 255, 255};
+
+static uint64_t NowUs(const STATION *Station)
+{
+    return Station->Os->NowUs(Station->Os->Context);
+}
+
+static uint16_t WdiGet16(const uint8_t *P)
+{
+    return (uint16_t)(P[0] | (P[1] << 8));
+}
+
+static uint32_t WdiGet32(const uint8_t *P)
+{
+    return (uint32_t)WdiGet16(P) | ((uint32_t)WdiGet16(P + 2) << 16);
+}
+
+static void WdiPut16(uint8_t *P, uint16_t Value)
+{
+    P[0] = (uint8_t)Value;
+    P[1] = (uint8_t)(Value >> 8);
+}
+
+static void WdiPut32(uint8_t *P, uint32_t Value)
+{
+    WdiPut16(P, (uint16_t)Value);
+    WdiPut16(P + 2, (uint16_t)(Value >> 16));
+}
 
 static void MacCopy(void *Out, const uint8_t *In)
 {
@@ -20,6 +55,12 @@ static void MacCopy(void *Out, const uint8_t *In)
 static bool MacMatches(const void *A, const void *B)
 {
     return !memcmp(A, B, MTK_WLAN_ETH_ALEN);
+}
+
+/* WDI takes frames without the 802.11 header. */
+static WDI_BYTE_BLOB FrameBody(const uint8_t *Frame, uint32_t Bytes)
+{
+    return (WDI_BYTE_BLOB){.ElementCount = Bytes - 24U, .pElements = (uint8_t *)(uintptr_t)(Frame + 24)};
 }
 
 static int32_t StatusOf(MTK_WLAN_STATUS Status)
@@ -65,6 +106,13 @@ static void Send(STATION *Station, const STATION_TASK *Task, uint16_t Id, uint32
         Header(Message, Task, Status);
         Station->Os->Indicate(Station->Os->Context, Id, Message, Bytes);
     }
+}
+
+/* Unsolicited indications have transaction 0 (dot11wificxintf.h). */
+static void Announce(STATION *Station, uint16_t Id, uint8_t *Message, uint32_t Bytes)
+{
+    const STATION_TASK Port = {.PortId = Station->PortId};
+    Send(Station, &Port, Id, STATUS_SUCCESS, Message, Bytes);
 }
 
 static uint16_t CompleteId(uint16_t Command)
@@ -116,10 +164,9 @@ static uint8_t Quality(int8_t Rssi)
 static void FlushBss(STATION *Station)
 {
     if (Station->BssBatchBytes) {
-        const STATION_TASK Port = {.PortId = Station->PortId};
         memcpy(Station->Message + STATION_HEADER_BYTES, Station->BssBatch, Station->BssBatchBytes);
-        Send(Station, &Port, WDI_INDICATION_BSS_ENTRY_LIST, STATUS_SUCCESS, Station->Message,
-             STATION_HEADER_BYTES + Station->BssBatchBytes);
+        Announce(Station, WDI_INDICATION_BSS_ENTRY_LIST, Station->Message,
+                 STATION_HEADER_BYTES + Station->BssBatchBytes);
     }
     Station->BssBatchBytes = Station->BssBatchCount = 0;
     Station->ScanFlushUs = 0;
@@ -136,16 +183,13 @@ static void BssReport(void *Context, const MTK_WLAN_BSS_REPORT *Report)
     Entry.ChannelInfo.BandId = BandId(Report->Channel);
     Entry.SignalInfo.RSSI = Report->RssiDbm;
     Entry.SignalInfo.LinkQuality = Quality(Report->RssiDbm);
-    WDI_BYTE_BLOB *Frame;
     if (Report->ProbeResponse) {
         Entry.Optional.ProbeResponseFrame_IsPresent = 1;
-        Frame = &Entry.ProbeResponseFrame;
+        Entry.ProbeResponseFrame = FrameBody(Report->Frame, Report->FrameBytes);
     } else {
         Entry.Optional.BeaconFrame_IsPresent = 1;
-        Frame = &Entry.BeaconFrame;
+        Entry.BeaconFrame = FrameBody(Report->Frame, Report->FrameBytes);
     }
-    Frame->ElementCount = Report->FrameBytes - 24U;
-    Frame->pElements = (uint8_t *)(uintptr_t)(Report->Frame + 24);
     WDI_INDICATION_BSS_ENTRY_LIST_PARAMETERS Message = {0};
     Message.Optional.DeviceDescriptor_IsPresent = 1;
     Message.DeviceDescriptor.ElementCount = 1;
@@ -154,13 +198,14 @@ static void BssReport(void *Context, const MTK_WLAN_BSS_REPORT *Report)
     UINT8 *Blob = NULL;
     NDIS_STATUS Status = GenerateWdiIndicationBssEntryListFromIhv(&Message, 0, &TlvContext, &Length, &Blob);
     if (Status == NDIS_STATUS_SUCCESS && Length <= sizeof(Station->BssBatch)) {
-        if (Length > sizeof(Station->BssBatch) - Station->BssBatchBytes || Station->BssBatchCount == 12)
+        if (Length > sizeof(Station->BssBatch) - Station->BssBatchBytes)
             FlushBss(Station);
         memcpy(Station->BssBatch + Station->BssBatchBytes, Blob, Length);
         Station->BssBatchBytes += Length;
-        ++Station->BssBatchCount;
-        if (!Station->ScanFlushUs)
-            Station->ScanFlushUs = Station->NowUs + UINT64_C(100000);
+        if (++Station->BssBatchCount >= SCAN_FLUSH_ENTRIES)
+            FlushBss(Station);
+        else if (!Station->ScanFlushUs)
+            Station->ScanFlushUs = NowUs(Station) + SCAN_FLUSH_US;
     }
     FreeGenerated(Blob);
 }
@@ -171,26 +216,25 @@ static void ScanDone(void *Context, MTK_WLAN_STATUS Status)
     FlushBss(Station);
     if (!Station->Scan.Active)
         return;
-    if (!Station->Radio.Active && Status == MtkWlanOk &&
-        (Station->ScanRepeats == 0 || Station->ScanRepeats > 1)) {
+    if (Status == MtkWlanOk && (Station->ScanRepeats == 0 || Station->ScanRepeats > 1)) {
         if (Station->ScanRepeats)
             --Station->ScanRepeats;
-        Station->ScanAgain = true;
+        Station->ScanDue = true;
         return;
     }
+    if (Status != MtkWlanOk && Status != MtkWlanRemoved)
+        ++Station->Diag->ScanFailures;
     CompleteTask(Station, &Station->Scan, (uint32_t)StatusOf(Status));
 }
 
 static bool ConvertScan(STATION *Station, const WDI_SCAN_PARAMETERS *Input, MTK_WLAN_SCAN_REQUEST *Out)
 {
+    *Out = (MTK_WLAN_SCAN_REQUEST){0};
     if (Input->SSIDList.ElementCount > MTK_WLAN_MAX_SCAN_SSIDS ||
         Input->VendorIEs.ElementCount > sizeof(Station->ScanIes))
         return false;
     MacCopy(Out->Bssid, (const uint8_t *)&Input->BSSID);
     Out->Passive = Input->ScanModeParameters.AllowedScanType == WDI_SCAN_TYPE_PASSIVE_ONLY;
-    const uint32_t Dwell = Out->Passive ? Input->DwellTime.PassiveChannelDwellTime :
-                           Input->DwellTime.ActiveChannelDwellTime;
-    Out->DwellMs = Dwell > 100U ? 100U : (uint16_t)Dwell;
     Out->SsidCount = (uint8_t)Input->SSIDList.ElementCount;
     for (uint8_t Index = 0; Index < Out->SsidCount; ++Index) {
         const WDI_SSID *Ssid = &Input->SSIDList.pElements[Index];
@@ -292,7 +336,7 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
     if (!Join->SSIDList.ElementCount || !SelectAuthentication(Station, Join) ||
         Join->SSIDList.pElements[0].ElementCount > MTK_WLAN_MAX_SSID ||
         !Join->SSIDList.pElements[0].ElementCount ||
-        Join->AssociationRequestVendorIE.ElementCount > STATION_MAX_IES)
+        Join->AssociationRequestVendorIE.ElementCount > sizeof(Station->AssocIes) - STATION_BSS_ASSOC_IES)
         return false;
     const WDI_SSID *Ssid = &Join->SSIDList.pElements[0];
     Station->Ssid.Length = (uint8_t)Ssid->ElementCount;
@@ -309,16 +353,23 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
             continue;
         const WDI_BYTE_BLOB *Frame = Entry->ProbeResponseFrame.ElementCount ?
                                      &Entry->ProbeResponseFrame : &Entry->BeaconFrame;
-        if (Frame->ElementCount < 12 || Frame->ElementCount - 12 > STATION_MAX_IES)
-            continue;
         STATION_CANDIDATE *Candidate = &Station->Candidates[Station->CandidateCount];
+        const uint32_t AssocIeBytes = Entry->Optional.AssociationRequestVendorIE_IsPresent ?
+                                      Entry->AssociationRequestVendorIE.ElementCount : 0;
+        if (Frame->ElementCount < 12 || Frame->ElementCount - 12 > sizeof(Candidate->Ies) ||
+            AssocIeBytes > sizeof(Candidate->AssocIes))
+            continue;
         if (!ChannelFromWdi(Entry->ChannelInfo.BandId, Entry->ChannelInfo.ChannelNumber, &Candidate->Channel))
             continue;
         MacCopy(Candidate->Bssid, (const uint8_t *)&Entry->BSSID);
+        Candidate->RssiDbm = (int8_t)Entry->SignalInfo.RSSI;
         Candidate->BeaconInterval = WdiGet16(Frame->pElements + 8);
         Candidate->Capability = WdiGet16(Frame->pElements + 10);
         Candidate->IeBytes = (uint16_t)(Frame->ElementCount - 12);
         memcpy(Candidate->Ies, Frame->pElements + 12, Candidate->IeBytes);
+        Candidate->AssocIeBytes = (uint16_t)AssocIeBytes;
+        if (AssocIeBytes)
+            memcpy(Candidate->AssocIes, Entry->AssociationRequestVendorIE.pElements, AssocIeBytes);
         Candidate->HavePmkid = Entry->Optional.PMKID_IsPresent &&
                                Entry->PMKID.ElementCount == sizeof(Candidate->Pmkid) &&
                                Entry->PMKID.pElements != NULL;
@@ -334,63 +385,23 @@ static void SaeReport(STATION *Station, WDI_SAE_INDICATION_TYPE Type, const uint
     WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED_PARAMETERS Report = {0};
     MacCopy(&Report.BssId, Station->Bssid);
     Report.SAEIndicationType = Type;
-    if (Frame && Bytes > 24) {
-        WDI_BYTE_BLOB *Body;
-        if (Type == WDI_SAE_INDICATION_TYPE_COMMIT_FRAME) {
-            Report.Optional.SAECommitFrame_IsPresent = 1;
-            Body = &Report.SAECommitFrame;
-        } else {
-            Report.Optional.SAEConfirmFrame_IsPresent = 1;
-            Body = &Report.SAEConfirmFrame;
-        }
-        Body->ElementCount = Bytes - 24;
-        Body->pElements = (uint8_t *)(uintptr_t)(Frame + 24);
+    if (Type == WDI_SAE_INDICATION_TYPE_ERROR) {
+        Report.Optional.SAEStatus_IsPresent = 1;
+        Report.SAEStatus = WDI_SAE_STATUS_FAILURE;
+    }
+    if (Type == WDI_SAE_INDICATION_TYPE_COMMIT_FRAME) {
+        Report.Optional.SAECommitFrame_IsPresent = 1;
+        Report.SAECommitFrame = FrameBody(Frame, Bytes);
+    } else if (Type == WDI_SAE_INDICATION_TYPE_CONFIRM_FRAME) {
+        Report.Optional.SAEConfirmFrame_IsPresent = 1;
+        Report.SAEConfirmFrame = FrameBody(Frame, Bytes);
     }
     ULONG Length = 0;
     UINT8 *Message = NULL;
     if (GenerateWdiIndicationSaeAuthParamsNeededFromIhv(&Report, STATION_HEADER_BYTES, &TlvContext,
                                                       &Length, &Message) == NDIS_STATUS_SUCCESS)
-        Send(Station, &Station->Connect, WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED, STATUS_SUCCESS, Message, Length);
+        Announce(Station, WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED, Message, Length);
     FreeGenerated(Message);
-}
-
-static MTK_WLAN_STATUS TryCandidates(STATION *Station)
-{
-    while (Station->CandidateIndex < Station->CandidateCount) {
-        const STATION_CANDIDATE *Bss = &Station->Candidates[Station->CandidateIndex++];
-        MTK_WLAN_CONNECT_REQUEST Request = {
-            .Channel = Bss->Channel, .Ssid = Station->Ssid, .BeaconInterval = Bss->BeaconInterval,
-            .Capability = Bss->Capability, .BssIes = Bss->Ies, .BssIeBytes = Bss->IeBytes,
-            .AuthAlgorithm = Station->AuthAlgorithm == MTK_WLAN_AUTH_SAE && Bss->HavePmkid ?
-                             MTK_WLAN_AUTH_OPEN : Station->AuthAlgorithm,
-            .PairwiseCipher = Station->PairwiseCipher,
-            .GroupCipher = Station->GroupCipher, .GroupManagementCipher = Station->GroupManagementCipher,
-            .Akm = Station->Akm, .ManagementFrameProtection = Station->Mfp,
-            .AssocIes = Station->AssocIes, .AssocIeBytes = Station->AssocIeBytes,
-            .ListenInterval = 10,
-            .HavePmkid = Bss->HavePmkid,
-        };
-        if (Bss->HavePmkid)
-            memcpy(Request.Pmkid, Bss->Pmkid, sizeof(Request.Pmkid));
-        if (Station->HavePreviousBssid)
-            MacCopy(Request.CurrentAp, Station->PreviousBssid);
-        MacCopy(Request.Bssid, Bss->Bssid);
-        MTK_WLAN_STATUS Status = MtkWlanConnect(Station->Core, &Request);
-        if (Status == MtkWlanPending) {
-            Station->Link = Request.AuthAlgorithm == MTK_WLAN_AUTH_SAE ? StationLinkSaeCommit : StationLinkJoining;
-            Station->PmkidAttempt = Bss->HavePmkid;
-            MacCopy(Station->Bssid, Bss->Bssid);
-            Station->Channel = Bss->Channel;
-            if (Request.AuthAlgorithm == MTK_WLAN_AUTH_SAE)
-                Station->RequestSae = true;
-            return Status;
-        }
-        if (Status == MtkWlanBusy || Status == MtkWlanNotReady) {
-            --Station->CandidateIndex;
-            return Status;
-        }
-    }
-    return MtkWlanDeviceError;
 }
 
 static void LinkStatus(STATION *Station, bool Up)
@@ -399,38 +410,64 @@ static void LinkStatus(STATION *Station, bool Up)
         Station->Os->Link(Station->Os->Context, Up, Station->TxRateKbps);
 }
 
-static void Association(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
+static WDI_ASSOC_STATUS AssociationStatus(const STATION *Station, const MTK_WLAN_ASSOC_RESULT *Result)
 {
-    STATION *Station = Context;
-    if (!Station->Connect.Active)
-        return;
+    const bool Authentication = Result->FailedPhase == MtkWlanPhaseAuthentication;
+    if (Result->Status == MtkWlanOk)
+        return WDI_ASSOC_STATUS_SUCCESS;
+    if (Station->CancelConnect)
+        return WDI_ASSOC_STATUS_ABORTED;
+    if (Result->Status == MtkWlanRemoved)           /* the OS ended the SAE exchange */
+        return WDI_ASSOC_STATUS_AUTH_EXCHANGE_FAILURE;
+    if (!Authentication && Result->FailedPhase != MtkWlanPhaseAssociation)
+        return WDI_ASSOC_STATUS_UNREACHABLE;
+    if (Result->Status == MtkWlanTimeout && !Result->ResponseBytes)
+        return Authentication ? WDI_ASSOC_STATUS_NO_AUTH_RESPONSE : WDI_ASSOC_STATUS_NO_ASSOC_RESPONSE;
+    if (Result->StatusCode)
+        return Authentication ? WDI_ASSOC_STATUS_AUTH_FAILED_BY_PEER : WDI_ASSOC_STATUS_ASSOC_FAILED_BY_PEER;
+    return Authentication ? WDI_ASSOC_STATUS_AUTH_EXCHANGE_FAILURE : WDI_ASSOC_STATUS_ASSOC_EXCHANGE_FAILURE;
+}
+
+/* The timeout interval element with an association comeback time. */
+static uint32_t ComebackTime(const uint8_t *Frame, uint32_t Bytes)
+{
+    for (uint32_t Offset = 30; Offset + 2 <= Bytes && Frame[Offset + 1] <= Bytes - Offset - 2; Offset += 2U + Frame[Offset + 1])
+        if (Frame[Offset] == 56 && Frame[Offset + 1] == 5 && Frame[Offset + 2] == 3)
+            return WdiGet32(Frame + Offset + 3);
+    return 0;
+}
+
+static void AssociationReport(STATION *Station, const MTK_WLAN_ASSOC_RESULT *Result)
+{
     WDI_ASSOCIATION_RESULT_CONTAINER Entry = {0};
     WDI_PHY_TYPE Phy = Station->Channel.Band == MtkWlanBand5G ? WDI_PHY_TYPE_OFDM : WDI_PHY_TYPE_ERP;
     Entry.ActivePhyTypeList.ElementCount = 1;
     Entry.ActivePhyTypeList.pElements = &Phy;
     MacCopy(&Entry.BSSID, Result->Bssid);
     const bool Success = Result->Status == MtkWlanOk;
-    Entry.AssociationResultParameters.AssociationStatus = Success ? WDI_ASSOC_STATUS_SUCCESS :
-        Result->Status == MtkWlanRemoved ? WDI_ASSOC_STATUS_ABORTED :
-        Result->FailedPhase == MtkWlanPhaseAuthentication ? WDI_ASSOC_STATUS_AUTH_EXCHANGE_FAILURE :
-        Result->FailedPhase == MtkWlanPhaseAssociation ? WDI_ASSOC_STATUS_ASSOC_EXCHANGE_FAILURE :
-        WDI_ASSOC_STATUS_UNREACHABLE;
+    Entry.AssociationResultParameters.AssociationStatus = AssociationStatus(Station, Result);
     Entry.AssociationResultParameters.StatusCode = Result->StatusCode;
+    Entry.AssociationResultParameters.ReAssociation = Result->RequestBytes && (Result->RequestFrame[0] & 0xf0) == 0x20;
     Entry.AssociationResultParameters.AuthAlgorithm = (WDI_AUTH_ALGORITHM)Station->WdiAuth;
     Entry.AssociationResultParameters.UnicastCipherAlgorithm = (WDI_CIPHER_ALGORITHM)Station->WdiUnicastCipher;
     Entry.AssociationResultParameters.MulticastDataCipherAlgorithm = (WDI_CIPHER_ALGORITHM)Station->WdiMulticastCipher;
     Entry.AssociationResultParameters.MulticastMgmtCipherAlgorithm = Station->Mfp ? WDI_CIPHER_ALGO_BIP : WDI_CIPHER_ALGO_NONE;
     Entry.AssociationResultParameters.BandID = BandId(Station->Channel);
     Entry.AssociationResultParameters.PortAuthorized = Success && !Station->Secured;
-    if (Result->RequestBytes > 24) {
+    Entry.AssociationResultParameters.DSInfo = WDI_DS_UNKNOWN;
+    if (Result->RequestBytes) {
         Entry.Optional.AssociationRequestFrame_IsPresent = 1;
-        Entry.AssociationRequestFrame.ElementCount = Result->RequestBytes - 24;
-        Entry.AssociationRequestFrame.pElements = (uint8_t *)(uintptr_t)(Result->RequestFrame + 24);
+        Entry.AssociationRequestFrame = FrameBody(Result->RequestFrame, Result->RequestBytes);
     }
-    if (Result->ResponseBytes > 24) {
+    if (Result->ResponseBytes && Result->FailedPhase == MtkWlanPhaseAuthentication) {
+        Entry.Optional.AuthenticationResponseFrame_IsPresent = 1;
+        Entry.AuthenticationResponseFrame = FrameBody(Result->ResponseFrame, Result->ResponseBytes);
+    } else if (Result->ResponseBytes) {
         Entry.Optional.AssociationResponseFrame_IsPresent = 1;
-        Entry.AssociationResponseFrame.ElementCount = Result->ResponseBytes - 24;
-        Entry.AssociationResponseFrame.pElements = (uint8_t *)(uintptr_t)(Result->ResponseFrame + 24);
+        Entry.AssociationResponseFrame = FrameBody(Result->ResponseFrame, Result->ResponseBytes);
+        if (Result->StatusCode == ASSOC_REJECTED_TEMPORARILY)
+            Entry.AssociationResultParameters.AssociationComebackTime =
+                ComebackTime(Result->ResponseFrame, Result->ResponseBytes);
     }
     WDI_INDICATION_ASSOCIATION_RESULT_LIST Indication = {0};
     Indication.AssociationResults.ElementCount = 1;
@@ -439,68 +476,150 @@ static void Association(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
     ULONG Length = 0;
     if (GenerateWdiIndicationAssociationResultFromIhv(&Indication, STATION_HEADER_BYTES, &TlvContext,
                                                      &Length, &Message) == NDIS_STATUS_SUCCESS)
-        Send(Station, &Station->Connect, WDI_INDICATION_ASSOCIATION_RESULT, STATUS_SUCCESS, Message, Length);
+        Announce(Station, WDI_INDICATION_ASSOCIATION_RESULT, Message, Length);
     FreeGenerated(Message);
-    Station->Diag->LastConnectStatus = (uint32_t)StatusOf(Result->Status);
+    Station->Diag->LastConnectStatus = (uint32_t)Result->Status;
     Station->Diag->LastStatusCode = Result->StatusCode;
-    Station->SaePending = Station->RequestSae = false;
-    if (Success) {
+    if (!Success) {
+        ++Station->Diag->ConnectFailures;
+        Station->Diag->LastFailedPhase = (uint32_t)Result->FailedPhase;
+    }
+}
+
+static void Association(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
+{
+    STATION *Station = Context;
+    if (!Station->Connect.Active)
+        return;
+    if (Station->Sae && Result->Status == MtkWlanTimeout && Result->FailedPhase == MtkWlanPhaseAuthentication)
+        SaeReport(Station, WDI_SAE_INDICATION_TYPE_ERROR, NULL, 0);
+    AssociationReport(Station, Result);
+    Station->Sae = Station->SaePending = false;
+    Station->SaeDueUs = 0;
+    if (Result->Status == MtkWlanOk) {
         Station->Link = StationLinkConnected;
         Station->Diag->Connected = 1;
         Station->PortOpen = !Station->Secured;
         Station->PairwiseKey = false;
+        Station->TxRateKbps = 0;            /* the first link quality is a change */
         LinkStatus(Station, true);
         CompleteTask(Station, &Station->Connect, STATUS_SUCCESS);
-    } else if (!Station->CancelConnect && Station->PmkidAttempt && Station->CandidateIndex) {
-        /* A rejected cached PMKID falls back to a full authentication with
-         * this BSS before moving to another candidate. */
-        Station->Candidates[--Station->CandidateIndex].HavePmkid = false;
-        Station->Link = StationLinkIdle;
-        Station->TryNextCandidate = true;
-    } else if (!Station->CancelConnect && Station->CandidateIndex < Station->CandidateCount) {
-        Station->Link = StationLinkIdle;
-        Station->TryNextCandidate = true;
     } else {
         Station->Link = StationLinkIdle;
-        CompleteTask(Station, &Station->Connect, (uint32_t)StatusOf(Result->Status));
+        if (Station->CancelConnect) {
+            /* EndLink completes the task. */
+        } else if (Station->PmkidAttempt && Station->CandidateIndex) {
+            /* A rejected cached PMKID falls back to a full authentication with
+             * this BSS before moving to another candidate. */
+            Station->Candidates[--Station->CandidateIndex].HavePmkid = false;
+            Station->TryNextCandidate = true;
+        } else if (Station->CandidateIndex < Station->CandidateCount) {
+            Station->TryNextCandidate = true;
+        } else {
+            CompleteTask(Station, &Station->Connect, (uint32_t)StatusOf(Result->Status));
+        }
     }
     Station->PmkidAttempt = false;
     Station->Os->Record(Station->Os->Context);
+}
+
+static MTK_WLAN_STATUS TryCandidates(STATION *Station)
+{
+    while (Station->CandidateIndex < Station->CandidateCount) {
+        const STATION_CANDIDATE *Bss = &Station->Candidates[Station->CandidateIndex++];
+        const bool Sae = Station->AuthAlgorithm == MTK_WLAN_AUTH_SAE && !Bss->HavePmkid;
+        memcpy(Station->AssocIes + Station->AssocIeBytes, Bss->AssocIes, Bss->AssocIeBytes);
+        MTK_WLAN_CONNECT_REQUEST Request = {
+            .Channel = Bss->Channel, .Ssid = Station->Ssid, .RssiDbm = Bss->RssiDbm,
+            .BeaconInterval = Bss->BeaconInterval, .Capability = Bss->Capability,
+            .BssIes = Bss->Ies, .BssIeBytes = Bss->IeBytes,
+            .AuthAlgorithm = Sae ? MTK_WLAN_AUTH_SAE : MTK_WLAN_AUTH_OPEN,
+            .PairwiseCipher = Station->PairwiseCipher,
+            .GroupCipher = Station->GroupCipher, .GroupManagementCipher = Station->GroupManagementCipher,
+            .Akm = Station->Akm, .ManagementFrameProtection = Station->Mfp,
+            .AssocIes = Station->AssocIes, .AssocIeBytes = (uint16_t)(Station->AssocIeBytes + Bss->AssocIeBytes),
+            .ListenInterval = LISTEN_INTERVAL,
+            .HavePmkid = Bss->HavePmkid,
+        };
+        if (Bss->HavePmkid)
+            memcpy(Request.Pmkid, Bss->Pmkid, sizeof(Request.Pmkid));
+        if (Station->HavePreviousBssid)
+            MacCopy(Request.CurrentAp, Station->PreviousBssid);
+        MacCopy(Request.Bssid, Bss->Bssid);
+        MacCopy(Station->Bssid, Bss->Bssid);
+        Station->Channel = Bss->Channel;
+        Station->BeaconInterval = Bss->BeaconInterval;
+        const MTK_WLAN_STATUS Status = MtkWlanConnect(Station->Core, &Request);
+        if (Status == MtkWlanBusy || Status == MtkWlanNotReady) {
+            --Station->CandidateIndex;
+            return Status;
+        }
+        ++Station->Diag->Connects;
+        if (Status == MtkWlanPending) {
+            Station->Link = StationLinkJoining;
+            Station->PmkidAttempt = Bss->HavePmkid;
+            Station->Sae = Sae;
+            if (Sae)
+                SaeReport(Station, WDI_SAE_INDICATION_TYPE_COMMIT_REQUEST_PARAMS_NEEDED, NULL, 0);
+            return Status;
+        }
+        MTK_WLAN_ASSOC_RESULT Result = {.Status = Status, .FailedPhase = MtkWlanPhaseJoin};
+        MacCopy(Result.Bssid, Bss->Bssid);
+        AssociationReport(Station, &Result);
+    }
+    return MtkWlanDeviceError;
 }
 
 static void AuthRx(void *Context, const uint8_t *Frame, uint16_t Bytes)
 {
     STATION *Station = Context;
     if (Station->Connect.Active && Bytes >= 30) {
+        ++Station->Diag->SaeReceived;
+        if (WdiGet16(Frame + 26) == Station->SaeTransaction) {
+            Station->SaeDueUs = 0;
+            Station->SaePending = false;
+        }
         WDI_SAE_INDICATION_TYPE Type = WdiGet16(Frame + 26) == 1 ?
             WDI_SAE_INDICATION_TYPE_COMMIT_FRAME : WDI_SAE_INDICATION_TYPE_CONFIRM_FRAME;
         SaeReport(Station, Type, Frame, Bytes);
     }
 }
 
-static void Disconnected(void *Context, uint16_t Reason, bool Local)
+static void LinkEnded(STATION *Station, WDI_ASSOC_STATUS Status, uint16_t Reason, const uint8_t *Frame, uint16_t Bytes)
 {
-    STATION *Station = Context;
+    if (Station->Link != StationLinkConnected)
+        return;
     Station->Link = StationLinkIdle;
     Station->PortOpen = Station->PairwiseKey = false;
     LinkStatus(Station, false);
-    if (!Station->Disconnect.Active) {
-        const STATION_TASK Port = {.PortId = Station->PortId};
-        WDI_INDICATION_DISASSOCIATION_PARAMETERS Indication = {0};
-        MacCopy(&Indication.DisconnectIndicationParameters.MacAddress, Station->Bssid);
-        Indication.DisconnectIndicationParameters.DisassociationWABIReason =
-            Local ? WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST : WDI_ASSOC_STATUS_PEER_DISASSOCIATED;
-        UINT8 *Message = NULL;
-        ULONG Length = 0;
-        if (GenerateWdiIndicationDisassociationFromIhv(&Indication, STATION_HEADER_BYTES, &TlvContext,
-                                                      &Length, &Message) == NDIS_STATUS_SUCCESS)
-            Send(Station, &Port, WDI_INDICATION_DISASSOCIATION, STATUS_SUCCESS, Message, Length);
-        FreeGenerated(Message);
+    WDI_INDICATION_DISASSOCIATION_PARAMETERS Indication = {0};
+    MacCopy(&Indication.DisconnectIndicationParameters.MacAddress, Station->Bssid);
+    Indication.DisconnectIndicationParameters.DisassociationWABIReason = Status;
+    if (Status == WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED) {
+        Indication.Optional.DeauthFrame_IsPresent = 1;
+        Indication.DeauthFrame = FrameBody(Frame, Bytes);
+    } else if (Status == WDI_ASSOC_STATUS_PEER_DISASSOCIATED) {
+        Indication.Optional.DisassociationFrame_IsPresent = 1;
+        Indication.DisassociationFrame = FrameBody(Frame, Bytes);
     }
+    UINT8 *Message = NULL;
+    ULONG Length = 0;
+    if (GenerateWdiIndicationDisassociationFromIhv(&Indication, STATION_HEADER_BYTES, &TlvContext,
+                                                  &Length, &Message) == NDIS_STATUS_SUCCESS)
+        Announce(Station, WDI_INDICATION_DISASSOCIATION, Message, Length);
+    FreeGenerated(Message);
     Station->Diag->LastReasonCode = Reason;
     ++Station->Diag->Disconnects;
     Station->Diag->Connected = 0;
     Station->Os->Record(Station->Os->Context);
+}
+
+static void Disconnected(void *Context, uint16_t Reason, bool Local, const uint8_t *Frame, uint16_t Bytes)
+{
+    LinkEnded(Context, Local ? WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST :
+                       !Frame ? WDI_ASSOC_STATUS_DISASSOCIATE_NOT_VISIBLE :
+                       (Frame[0] & 0xf0) == 0xc0 ? WDI_ASSOC_STATUS_PEER_DEAUTHENTICATED :
+                                                  WDI_ASSOC_STATUS_PEER_DISASSOCIATED, Reason, Frame, Bytes);
 }
 
 static void TransmitDone(void *Context, uint32_t Cookie, MTK_WLAN_STATUS Status)
@@ -509,33 +628,34 @@ static void TransmitDone(void *Context, uint32_t Cookie, MTK_WLAN_STATUS Status)
     (void)Cookie;
     if (Status != MtkWlanOk)
         ++Station->Diag->TxErrors;
-    if (Station->TxBlocked) {
-        Station->TxBlocked = false;
-        Station->Os->TransmitReady(Station->Os->Context);
-    }
 }
 
+/* MSDN NDIS_STATUS_WDI_INDICATION_LINK_STATE_CHANGE: on a new link speed and
+ * when the quality moved by more than 5, in low latency mode by more than 1. */
 static void LinkQuality(void *Context, int8_t Rssi, uint32_t Speed)
 {
     STATION *Station = Context;
-    uint8_t Previous = Quality(Station->RssiDbm);
-    Station->RssiDbm = Rssi;
+    const uint8_t Current = Quality(Rssi), Previous = Station->LinkQuality;
+    const bool NewSpeed = Speed != Station->TxRateKbps;
+    if (Station->Link != StationLinkConnected ||
+        (!NewSpeed && (Current > Previous ? Current - Previous : Previous - Current) <=
+                      (Station->ConnectionQuality == WDI_CONNECTION_QUALITY_LOW_LATENCY ? 1 : 5)))
+        return;
+    Station->LinkQuality = Current;
     Station->TxRateKbps = Speed;
-    uint8_t Current = Quality(Rssi);
-    if (Station->Link == StationLinkConnected && (Previous > Current ? Previous - Current : Current - Previous) >= 10) {
-        const STATION_TASK Port = {.PortId = Station->PortId};
-        WDI_INDICATION_LINK_STATE_CHANGE_PARAMETERS Indication = {0};
-        MacCopy(&Indication.LinkStateChangeParameters.PeerMACAddress, Station->Bssid);
-        Indication.LinkStateChangeParameters.LinkQuality = Current;
-        Indication.LinkStateChangeParameters.TxLinkSpeed = Speed;
-        Indication.LinkStateChangeParameters.RxLinkSpeed = Speed;
-        ULONG Length = 0;
-        UINT8 *Message = NULL;
-        if (GenerateWdiIndicationLinkStateChangeFromIhv(&Indication, STATION_HEADER_BYTES, &TlvContext,
-                                                       &Length, &Message) == NDIS_STATUS_SUCCESS)
-            Send(Station, &Port, WDI_INDICATION_LINK_STATE_CHANGE, STATUS_SUCCESS, Message, Length);
-        FreeGenerated(Message);
-    }
+    if (NewSpeed)
+        LinkStatus(Station, true);
+    WDI_INDICATION_LINK_STATE_CHANGE_PARAMETERS Indication = {0};
+    MacCopy(&Indication.LinkStateChangeParameters.PeerMACAddress, Station->Bssid);
+    Indication.LinkStateChangeParameters.LinkQuality = Current;
+    Indication.LinkStateChangeParameters.TxLinkSpeed = Speed;
+    Indication.LinkStateChangeParameters.RxLinkSpeed = Speed;
+    ULONG Length = 0;
+    UINT8 *Message = NULL;
+    if (GenerateWdiIndicationLinkStateChangeFromIhv(&Indication, STATION_HEADER_BYTES, &TlvContext,
+                                                   &Length, &Message) == NDIS_STATUS_SUCCESS)
+        Announce(Station, WDI_INDICATION_LINK_STATE_CHANGE, Message, Length);
+    FreeGenerated(Message);
 }
 
 static void Receive(void *Context, const uint8_t *Frame, uint32_t Bytes, uint32_t Flags)
@@ -548,10 +668,18 @@ static void Receive(void *Context, const uint8_t *Frame, uint32_t Bytes, uint32_
         return;
     }
     uint32_t Size = DataFrameTo80211(Frame, Bytes, Station->Bssid, Station->Frame, sizeof(Station->Frame));
-    if (!Size || !Station->Os->Receive(Station->Os->Context, Station->Frame, Size))
+    if (!Size || !Station->Os->Receive(Station->Os->Context, Station->Frame, Size)) {
         ++Station->Diag->RxDrops;
-    else
-        ++Station->Diag->RxPackets;
+        return;
+    }
+    ++Station->Diag->RxPackets;
+    Station->GroupReceived += Frame[0] & 1U;
+}
+
+static bool ReceiveFull(void *Context)
+{
+    const STATION_OS *Os = ((STATION *)Context)->Os;
+    return Os->ReceiveFull(Os->Context);
 }
 
 static void Fault(void *Context, MTK_WLAN_STATUS Status, uint32_t Stage, uint32_t Detail)
@@ -560,10 +688,15 @@ static void Fault(void *Context, MTK_WLAN_STATUS Status, uint32_t Stage, uint32_
     Station->Faulted = true;
     Station->Diag->CoreStage = Stage;
     Station->Diag->FaultStage = Stage;
-    Station->Diag->FaultStatus = (uint32_t)StatusOf(Status);
+    Station->Diag->FaultStatus = (uint32_t)Status;
     Station->Diag->FaultDetail = Detail;
     ++Station->Diag->Faults;
     Station->Os->Fault(Station->Os->Context);
+}
+
+void StationSetWdiVersion(uint32_t Version)
+{
+    TlvContext.PeerVersion = Version;
 }
 
 void StationInit(STATION *Station, const STATION_OS *Os, MTK_WLAN_DIAG *Diag)
@@ -572,11 +705,13 @@ void StationInit(STATION *Station, const STATION_OS *Os, MTK_WLAN_DIAG *Diag)
     Station->Os = Os;
     Station->Diag = Diag;
     Station->RadioOn = true;
-    Station->RssiDbm = -100;
+    Station->ConnectionQuality = WDI_CONNECTION_QUALITY_AUTO_POWER_SAVE;
+    Station->Filter = MTK_WLAN_FILTER_ALL_MULTICAST | MTK_WLAN_FILTER_BROADCAST;
     Station->Events = (MTK_WLAN_EVENTS){
         .Context = Station, .BssReport = BssReport, .ScanComplete = ScanDone,
         .AuthenticationReceived = AuthRx, .AssociationComplete = Association, .Disconnected = Disconnected,
-        .Receive = Receive, .TransmitComplete = TransmitDone, .LinkQuality = LinkQuality, .Fault = Fault,
+        .Receive = Receive, .ReceiveFull = ReceiveFull, .TransmitComplete = TransmitDone,
+        .LinkQuality = LinkQuality, .Fault = Fault,
     };
 }
 
@@ -585,19 +720,43 @@ const MTK_WLAN_EVENTS *StationEvents(STATION *Station)
     return &Station->Events;
 }
 
+/* The other hints ask for latency, throughput or no power save. */
+static MTK_WLAN_POWER_MODE PowerMode(const STATION *Station)
+{
+    return Station->ConnectionQuality == WDI_CONNECTION_QUALITY_AUTO_POWER_SAVE ? MtkWlanPowerSaveFast :
+                                                                                  MtkWlanPowerActive;
+}
+
+/* A list the firmware cannot hold becomes all multicast. */
+static MTK_WLAN_STATUS ApplyFilter(STATION *Station)
+{
+    const bool Full = Station->MulticastCount > MTK_WLAN_MAX_MULTICAST;
+    uint32_t Filter = Station->Filter;
+    if (Full && (Filter & MTK_WLAN_FILTER_MULTICAST))
+        Filter |= MTK_WLAN_FILTER_ALL_MULTICAST;
+    MTK_WLAN_STATUS Status = MtkWlanSetReceiveFilter(Station->Core, Filter);
+    if (Status == MtkWlanOk)
+        Status = MtkWlanSetMulticastList(Station->Core, Station->Multicast[0], Full ? 0 : Station->MulticastCount);
+    return Status;
+}
+
 void StationStarted(STATION *Station, MTK_WLAN_CORE *Core, const MTK_WLAN_CAPABILITIES *Caps,
                     const uint8_t *Address)
 {
     Station->Core = Core;
     Station->Caps = *Caps;
-    MacCopy(Station->Address, Address);
     Station->Running = true;
     Station->Faulted = false;
     Station->Link = StationLinkIdle;
+    Station->StartUs = NowUs(Station);
+    Station->Diag->RadioOn = Station->RadioOn;
+    if (Station->AddressSet)
+        (void)MtkWlanSetAddress(Core, Station->Address);
+    else
+        MacCopy(Station->Address, Address);
     (void)MtkWlanSetRadio(Core, Station->RadioOn);
-    (void)MtkWlanSetPowerMode(Core, Station->PowerMode);
-    if (Station->CountrySet)
-        (void)MtkWlanSetCountry(Core, Station->Country);
+    (void)MtkWlanSetPowerMode(Core, PowerMode(Station));
+    (void)ApplyFilter(Station);
 }
 
 void StationStopped(STATION *Station)
@@ -608,16 +767,18 @@ void StationStopped(STATION *Station)
     FlushBss(Station);
     CompleteTask(Station, &Station->Scan, STATUS_REQUEST_ABORTED);
     CompleteTask(Station, &Station->Connect, STATUS_REQUEST_ABORTED);
-    CompleteTask(Station, &Station->Disconnect, STATUS_REQUEST_ABORTED);
-    CompleteTask(Station, &Station->Radio, STATUS_REQUEST_ABORTED);
-    if (Station->Link == StationLinkConnected)
-        Disconnected(Station, 3, true);
+    LinkEnded(Station, WDI_ASSOC_STATUS_DISASSOCIATE_BY_DEVICE_RESET, 3, NULL, 0);
+    CompleteTask(Station, &Station->Leave, STATUS_REQUEST_ABORTED);
     Station->Core = NULL;
     Station->Link = StationLinkIdle;
-    Station->TryNextCandidate = Station->ScanAgain = Station->CancelConnect = false;
-    Station->SaePending = Station->RequestSae = Station->PmkidAttempt =
-        Station->HavePreviousBssid = false;
+    Station->TryNextCandidate = Station->ScanDue = Station->CancelConnect = false;
+    Station->Sae = Station->SaePending = Station->PmkidAttempt = Station->HavePreviousBssid = false;
+    Station->SaeDueUs = 0;
     Station->PortOpen = Station->PairwiseKey = false;
+    if (Station->TxBlocked) {           /* the queue drops what it still holds */
+        Station->TxBlocked = false;
+        Station->Os->TransmitReady(Station->Os->Context);
+    }
 }
 
 bool StationFaulted(const STATION *Station)
@@ -637,22 +798,24 @@ MTK_WLAN_STATUS StationTransmit(STATION *Station, const uint8_t *Frame, uint32_t
         return MtkWlanOk;
     uint16_t EtherType = 0;
     uint32_t Converted = DataFrameTo8023(Frame, Bytes, Station->Frame, sizeof(Station->Frame), &EtherType);
-    bool Exempt = EtherType == DATA_FRAME_ETHERTYPE_EAPOL;
+    const bool Exempt = EtherType == DATA_FRAME_ETHERTYPE_EAPOL || ExemptionAction == DOT11_EXEMPT_ALWAYS ||
+                        (ExemptionAction == DOT11_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE && !Station->PairwiseKey);
     if (!Converted || (!Station->PortOpen && !Exempt)) {
         ++Station->Diag->TxDrops;
         return MtkWlanOk;
     }
-    (void)ExemptionAction;
     MTK_WLAN_STATUS Status = MtkWlanTransmit(Station->Core, Station->Frame, Converted,
                                              Exempt ? MTK_WLAN_TX_EXEMPT : 0, Cookie);
     if (Status == MtkWlanBusy) {
         Station->TxBlocked = true;
         return Status;
     }
-    if (Status == MtkWlanOk)
+    if (Status == MtkWlanOk) {
         ++Station->Diag->TxPackets;
-    else
+        Station->GroupSent += Station->Frame[0] & 1U;
+    } else {
         ++Station->Diag->TxDrops;
+    }
     return MtkWlanOk;
 }
 
@@ -663,35 +826,46 @@ static void RadioStatus(STATION *Station)
     Indication.RadioState.SoftwareState = Station->RadioOn;
     UINT8 *Message = NULL;
     ULONG Length = 0;
-    const STATION_TASK Port = {.PortId = Station->PortId};
     if (GenerateWdiIndicationRadioStatusFromIhv(&Indication, STATION_HEADER_BYTES, &TlvContext,
                                                 &Length, &Message) == NDIS_STATUS_SUCCESS)
-        Send(Station, &Port, WDI_INDICATION_RADIO_STATUS, STATUS_SUCCESS, Message, Length);
+        Announce(Station, WDI_INDICATION_RADIO_STATUS, Message, Length);
     FreeGenerated(Message);
+}
+
+/* The core ends the scan before it returns. */
+static void EndScan(STATION *Station)
+{
+    (void)MtkWlanScanAbort(Station->Core);
+    Station->ScanDue = false;
+    CompleteTask(Station, &Station->Scan, STATUS_REQUEST_ABORTED);
+}
+
+/* Ends the connect task with its join. A link ends later, with Disconnected. */
+static void EndLink(STATION *Station, uint16_t Reason, uint32_t Status)
+{
+    Station->CancelConnect = true;
+    Station->TryNextCandidate = false;
+    (void)MtkWlanDisconnect(Station->Core, Reason);
+    Station->Sae = Station->SaePending = false;
+    Station->SaeDueUs = 0;
+    CompleteTask(Station, &Station->Connect, Status);
 }
 
 static int32_t ScanCommand(STATION *Station, STATION_TASK Task, const uint8_t *Input, uint32_t Bytes)
 {
-    if (Station->Scan.Active || Station->Connect.Active || Station->Radio.Active)
+    if (Station->Scan.Active || Station->Connect.Active)
         return STATUS_DEVICE_BUSY;
     if (!Station->RadioOn)
         return STATUS_DEVICE_NOT_READY;
     WDI_SCAN_PARAMETERS Scan = {0};
     NDIS_STATUS Status = ParseWdiTaskScanToIhv(Bytes, Input, &TlvContext, &Scan);
+    if (Status == NDIS_STATUS_SUCCESS && !ConvertScan(Station, &Scan, &Station->ScanRequest))
+        Status = NDIS_STATUS_INVALID_DATA;
     if (Status == NDIS_STATUS_SUCCESS) {
-        MTK_WLAN_SCAN_REQUEST Request = {0};
-        if (!ConvertScan(Station, &Scan, &Request)) {
-            Status = NDIS_STATUS_INVALID_DATA;
-        } else {
-            MTK_WLAN_STATUS Result = MtkWlanScan(Station->Core, &Request);
-            Status = (NDIS_STATUS)StatusOf(Result);
-            if (Result == MtkWlanPending) {
-                ++Station->Diag->Scans;
-                Station->Scan = Task;
-                Station->ScanRequest = Request;
-                Station->ScanRepeats = Scan.ScanModeParameters.ScanRepeatCount;
-            }
-        }
+        Station->Scan = Task;
+        Station->ScanRepeats = Scan.ScanModeParameters.ScanRepeatCount;
+        Station->ScanDue = true;
+        ++Station->Diag->Scans;
     }
     CleanupParsedWdiTaskScanToIhv(&Scan);
     return Status;
@@ -699,7 +873,7 @@ static int32_t ScanCommand(STATION *Station, STATION_TASK Task, const uint8_t *I
 
 static int32_t ConnectCommand(STATION *Station, STATION_TASK Task, const uint8_t *Input, uint32_t Bytes)
 {
-    if (Station->Connect.Active || Station->Radio.Active)
+    if (Station->Connect.Active)
         return STATUS_DEVICE_BUSY;
     if (!Station->RadioOn)
         return STATUS_DEVICE_NOT_READY;
@@ -728,13 +902,11 @@ static int32_t ConnectCommand(STATION *Station, STATION_TASK Task, const uint8_t
         MacCopy(Station->PreviousBssid, Station->Bssid);
         (void)MtkWlanDisconnect(Station->Core, 3);
     }
-    if (Station->Scan.Active)
-        (void)MtkWlanScanAbort(Station->Core);
-    ++Station->Diag->Connects;
+    EndScan(Station);
     Station->Connect = Task;
     Station->CancelConnect = false;
     Station->TryNextCandidate = true;
-    Station->ConnectDeadlineUs = Station->NowUs + UINT64_C(10000000);
+    Station->ConnectDeadlineUs = NowUs(Station) + CONNECT_US;
     return STATUS_SUCCESS;
 }
 
@@ -745,22 +917,11 @@ static int32_t AbortCommand(STATION *Station, const uint8_t *Input, uint32_t Byt
     if (Status == NDIS_STATUS_SUCCESS) {
         const WDI_CANCEL_PARAMETERS_STRUCT *Cancel = &Abort.CancelParameters;
         if (Station->Scan.Active && Cancel->OriginalPortId == Station->Scan.PortId &&
-            Cancel->OriginalTransactionId == Station->Scan.TransactionId &&
-            Cancel->OriginalTaskOID == OID_WDI_TASK_SCAN) {
-            if (Station->ScanAgain) {
-                Station->ScanAgain = false;
-                CompleteTask(Station, &Station->Scan, STATUS_REQUEST_ABORTED);
-            } else {
-                Status = (NDIS_STATUS)StatusOf(MtkWlanScanAbort(Station->Core));
-            }
-        } else if (Station->Connect.Active && Cancel->OriginalPortId == Station->Connect.PortId &&
-                   Cancel->OriginalTransactionId == Station->Connect.TransactionId &&
-                   (Cancel->OriginalTaskOID == OID_WDI_TASK_CONNECT || Cancel->OriginalTaskOID == OID_WDI_TASK_ROAM)) {
-            Station->CancelConnect = true;
-            Station->TryNextCandidate = false;
-            (void)MtkWlanDisconnect(Station->Core, 3);
-            CompleteTask(Station, &Station->Connect, STATUS_REQUEST_ABORTED);
-        }
+            Cancel->OriginalTransactionId == Station->Scan.TransactionId)
+            EndScan(Station);
+        else if (Station->Connect.Active && Cancel->OriginalPortId == Station->Connect.PortId &&
+                 Cancel->OriginalTransactionId == Station->Connect.TransactionId)
+            EndLink(Station, 3, STATUS_REQUEST_ABORTED);
     }
     CleanupParsedWdiAbortTaskToIhv(&Abort);
     return Status;
@@ -797,10 +958,6 @@ static int32_t AddKeys(STATION *Station, const uint8_t *Input, uint32_t Bytes)
         if (Material->ElementCount != 16) {
             Status = NDIS_STATUS_INVALID_LENGTH;
             break;
-        }
-        if (Entry->Optional.ReceiveSequenceCount_IsPresent) {
-            for (unsigned Byte = 0; Byte < 6; ++Byte)
-                Key.ReceiveSequence |= (uint64_t)Entry->ReceiveSequenceCount.ReceiveSequenceCount[Byte] << (8U * Byte);
         }
         Key.KeyBytes = (uint8_t)Material->ElementCount;
         memcpy(Key.Key, Material->pElements, Key.KeyBytes);
@@ -858,7 +1015,7 @@ static bool SaeAppend(STATION *Station, const WDI_BYTE_BLOB *Element)
 
 static int32_t SaeCommand(STATION *Station, const uint8_t *Input, uint32_t Bytes)
 {
-    if (!Station->Connect.Active || Station->AuthAlgorithm != MTK_WLAN_AUTH_SAE)
+    if (!Station->Sae)
         return STATUS_DEVICE_NOT_READY;
     WDI_SET_SAE_AUTH_PARAMS_COMMAND Params = {0};
     NDIS_STATUS Status = ParseWdiSetSaeAuthParamsToIhv(Bytes, Input, &TlvContext, &Params);
@@ -867,13 +1024,11 @@ static int32_t SaeCommand(STATION *Station, const uint8_t *Input, uint32_t Bytes
     if (Status == NDIS_STATUS_SUCCESS) {
         switch (Params.SAERequestType) {
         case WDI_SAE_REQUEST_TYPE_FAILURE:
-            Station->CancelConnect = true;
+            /* Only this BSS failed: Association moves on to the next one. */
             (void)MtkWlanDisconnect(Station->Core, 3);
             break;
         case WDI_SAE_REQUEST_TYPE_SUCCESS:
             Status = (NDIS_STATUS)StatusOf(MtkWlanAssociate(Station->Core));
-            if (Status == NDIS_STATUS_SUCCESS)
-                Station->Link = StationLinkAssociating;
             break;
         case WDI_SAE_REQUEST_TYPE_COMMIT_PARAMS:
         case WDI_SAE_REQUEST_TYPE_COMMIT_H2E_PARAMS:
@@ -884,6 +1039,7 @@ static int32_t SaeCommand(STATION *Station, const uint8_t *Input, uint32_t Bytes
             Station->SaeBytes = 2;
             WdiPut16(Station->SaeBody, Params.SAECommitParams.FiniteCyclicGroup);
             Station->SaeTransaction = 1;
+            Station->SaeSends = 0;
             Station->SaeStatusCode = Params.SAECommitParams.StatusCode;
             if (Params.SAERequestType == WDI_SAE_REQUEST_TYPE_COMMIT_PARAMS &&
                 !SaeAppend(Station, &Params.SAECommitParams.AntiCloggingToken)) {
@@ -923,52 +1079,140 @@ static int32_t SaeCommand(STATION *Station, const uint8_t *Input, uint32_t Bytes
 static void CompleteCommand(STATION *Station, void *Request, const STATION_TASK *Task,
                              uint8_t *Out, uint32_t Capacity, int32_t Status, uint32_t Bytes)
 {
-    if (Capacity < Bytes) {
-        Station->Os->Complete(Station->Os->Context, Request, NDIS_STATUS_BUFFER_OVERFLOW, 0, Bytes);
-        return;
-    }
-    Header(Out, Task, (uint32_t)Status);
-    Station->Os->Complete(Station->Os->Context, Request, Status, Bytes, 0);
+    const bool Fits = Bytes <= Capacity;
+    const uint32_t Written = Fits ? Bytes : Capacity < STATION_HEADER_BYTES ? 0 : STATION_HEADER_BYTES;
+    if (!Fits)
+        Status = NDIS_STATUS_BUFFER_OVERFLOW;
+    if (Written)
+        Header(Out, Task, (uint32_t)Status);
+    Station->Os->Complete(Station->Os->Context, Request, Status, Written, Fits ? 0 : Bytes);
 }
 
-static void SetRadioState(STATION *Station, bool On)
+static int32_t SetAddress(STATION *Station, const void *Address)
 {
-    Station->RadioOn = On;
-    Station->Diag->RadioOn = On;
-    if (!On) {
-        Station->TryNextCandidate = false;
-        Station->RequestSae = Station->SaePending = false;
-        CompleteTask(Station, &Station->Connect, STATUS_REQUEST_ABORTED);
+    const MTK_WLAN_STATUS Status = MtkWlanSetAddress(Station->Core, Address);
+    if (Status == MtkWlanOk) {
+        MacCopy(Station->Address, Address);
+        Station->AddressSet = true;
     }
+    return StatusOf(Status);
 }
 
-static int32_t SetRadio(STATION *Station, const STATION_TASK *Task, const uint8_t *Input, uint32_t Bytes)
+static int32_t DisconnectCommand(STATION *Station, const uint8_t *Input, uint32_t Bytes)
 {
-    if (Station->Radio.Active)
-        return STATUS_DEVICE_BUSY;
-    WDI_SET_RADIO_STATE_PARAMETERS Parameters = {0};
-    NDIS_STATUS Status = ParseWdiTaskSetRadioStateToIhv(Bytes, Input, &TlvContext, &Parameters);
-    if (Status == NDIS_STATUS_SUCCESS) {
-        bool On = Parameters.SoftwareRadioState != 0;
-        if (!On)
-            Station->CancelConnect = true;
-        MTK_WLAN_STATUS Radio = MtkWlanSetRadio(Station->Core, On);
-        if (!On && (Radio == MtkWlanOk || Radio == MtkWlanPending) && Station->ScanAgain) {
-            Station->ScanAgain = false;
-            CompleteTask(Station, &Station->Scan, STATUS_REQUEST_ABORTED);
+    WDI_TASK_DISCONNECT_PARAMETERS Params = {0};
+    const int32_t Status = ParseWdiTaskDisconnectToIhv(Bytes, Input, &TlvContext, &Params);
+    if (Status == STATUS_SUCCESS)
+        EndLink(Station, Params.DisconnectParameters.Disassociation80211Reason, STATUS_REQUEST_ABORTED);
+    CleanupParsedWdiTaskDisconnectToIhv(&Params);
+    return Status;
+}
+
+static int32_t RadioCommand(STATION *Station, const uint8_t *Input, uint32_t Bytes)
+{
+    WDI_SET_RADIO_STATE_PARAMETERS Params = {0};
+    const int32_t Status = ParseWdiTaskSetRadioStateToIhv(Bytes, Input, &TlvContext, &Params);
+    if (Status == STATUS_SUCCESS) {
+        Station->RadioOn = Station->Diag->RadioOn = Params.SoftwareRadioState != 0;
+        if (!Station->RadioOn) {
+            EndScan(Station);
+            EndLink(Station, 3, STATUS_REQUEST_ABORTED);
         }
-        if (Radio == MtkWlanPending)
-            Station->Radio = *Task;
-        else if (Radio == MtkWlanOk)
-            SetRadioState(Station, On);
-        Status = (NDIS_STATUS)StatusOf(Radio);
     }
-    CleanupParsedWdiTaskSetRadioStateToIhv(&Parameters);
-    return (int32_t)Status;
+    CleanupParsedWdiTaskSetRadioStateToIhv(&Params);
+    return Status;
 }
 
-static void GetStatistics(STATION *Station, void *Request, STATION_TASK *Task,
-                           uint8_t *Buffer, uint32_t Capacity)
+/* MSDN OID_WDI_TASK_DOT11_RESET: initial MAC state, default MIB (an empty
+ * group address list) if asked for, and the given MAC address. */
+static int32_t ResetCommand(STATION *Station, const uint8_t *Input, uint32_t Bytes)
+{
+    WDI_TASK_DOT11_RESET_PARAMETERS Params = {0};
+    int32_t Status = ParseWdiTaskDot11ResetToIhv(Bytes, Input, &TlvContext, &Params);
+    if (Status == STATUS_SUCCESS && Params.Optional.ResetMACAddress_IsPresent &&
+        (((const uint8_t *)&Params.ResetMACAddress)[0] & 1))
+        Status = NDIS_STATUS_INVALID_DATA;
+    if (Status == STATUS_SUCCESS) {
+        EndScan(Station);
+        EndLink(Station, 3, STATUS_REQUEST_ABORTED);
+        if (Params.Dot11ResetParameters.SetDefaultMIB)
+            Station->MulticastCount = 0;
+        if (Params.Optional.ResetMACAddress_IsPresent) {
+            MacCopy(Station->Address, (const uint8_t *)&Params.ResetMACAddress);
+            Station->AddressSet = true;
+        }
+    }
+    CleanupParsedWdiTaskDot11ResetToIhv(&Params);
+    return Status;
+}
+
+/* MSDN: these tasks complete after the disconnect. */
+static void FinishLeave(STATION *Station)
+{
+    const uint16_t Id = Station->Leave.MessageId;
+    MTK_WLAN_STATUS Status = Id == WDI_TASK_SET_RADIO_STATE ? MtkWlanSetRadio(Station->Core, Station->RadioOn) :
+                                                              MtkWlanDisconnect(Station->Core, 3);
+    if (Status == MtkWlanPending)
+        return;
+    if (Id == WDI_TASK_SET_RADIO_STATE)
+        RadioStatus(Station);
+    if (Id == WDI_TASK_DOT11_RESET && Status == MtkWlanOk)
+        Status = MtkWlanSetAddress(Station->Core, Station->Address);
+    if (Id == WDI_TASK_DOT11_RESET && Status == MtkWlanOk)
+        Status = ApplyFilter(Station);
+    CompleteTask(Station, &Station->Leave, (uint32_t)StatusOf(Status));
+}
+
+static int32_t SetFilter(STATION *Station, const uint8_t *Input, uint32_t Bytes)
+{
+    WDI_SET_RECEIVE_PACKET_FILTER_PARAMETERS Params = {0};
+    int32_t Status = ParseWdiSetReceivePacketFilterToIhv(Bytes, Input, &TlvContext, &Params);
+    if (Status == STATUS_SUCCESS) {
+        Station->Filter = Params.PacketFilterType & MTK_WLAN_FILTER_SUPPORTED;     /* WDI_PACKET_FILTER_* bits */
+        Status = StatusOf(ApplyFilter(Station));
+    }
+    CleanupParsedWdiSetReceivePacketFilterToIhv(&Params);
+    return Status;
+}
+
+static int32_t SetMulticast(STATION *Station, const uint8_t *Input, uint32_t Bytes)
+{
+    WDI_SET_MULTICAST_LIST_PARAMETERS Params = {0};
+    int32_t Status = ParseWdiSetMulticastListToIhv(Bytes, Input, &TlvContext, &Params);
+    if (Status == STATUS_SUCCESS) {
+        Station->MulticastCount = Params.Optional.MulticastList_IsPresent ? Params.MulticastList.ElementCount : 0;
+        if (Station->MulticastCount && Station->MulticastCount <= MTK_WLAN_MAX_MULTICAST)
+            memcpy(Station->Multicast, Params.MulticastList.pElements, Station->MulticastCount * MTK_WLAN_ETH_ALEN);
+        Status = StatusOf(ApplyFilter(Station));
+    }
+    CleanupParsedWdiSetMulticastListToIhv(&Params);
+    return Status;
+}
+
+static int32_t SetConnectionQuality(STATION *Station, const uint8_t *Input, uint32_t Bytes)
+{
+    WDI_SET_CONNECTION_QUALITY_PARAMETERS Params = {0};
+    int32_t Status = ParseWdiSetConnectionQualityToIhv(Bytes, Input, &TlvContext, &Params);
+    if (Status == STATUS_SUCCESS) {
+        Station->ConnectionQuality = (uint32_t)Params.Quality;
+        Status = StatusOf(MtkWlanSetPowerMode(Station->Core, PowerMode(Station)));
+    }
+    CleanupParsedWdiSetConnectionQualityToIhv(&Params);
+    return Status;
+}
+
+static void Answer(STATION *Station, void *Request, const STATION_TASK *Task, uint8_t *Buffer, uint32_t Capacity,
+                   int32_t Status, UINT8 *Reply, uint32_t Length)
+{
+    if (Status != STATUS_SUCCESS)
+        Length = STATION_HEADER_BYTES;
+    else if (Length <= Capacity)
+        memcpy(Buffer, Reply, Length);
+    CompleteCommand(Station, Request, Task, Buffer, Capacity, Status, Length);
+    FreeGenerated(Reply);
+}
+
+static void GetStatistics(STATION *Station, void *Request, const STATION_TASK *Task, uint8_t *Buffer, uint32_t Capacity)
 {
     WDI_MAC_STATISTICS_CONTAINER Mac = {0};
     WDI_PHY_STATISTICS_CONTAINER Phy = {0};
@@ -982,14 +1226,67 @@ static void GetStatistics(STATION *Station, void *Request, STATION_TASK *Task,
     Statistics.PhyStatistics.pElements = &Phy;
     UINT8 *Reply = NULL;
     ULONG Length = 0;
-    int32_t Status = GenerateWdiGetStatisticsFromIhv(&Statistics, STATION_HEADER_BYTES, &TlvContext,
-                                                     &Length, &Reply);
-    if (Status == STATUS_SUCCESS && Length <= Capacity)
-        memcpy(Buffer, Reply, Length);
-    if (Status != STATUS_SUCCESS)
-        Length = STATION_HEADER_BYTES;
-    CompleteCommand(Station, Request, Task, Buffer, Capacity, Status, Length);
-    FreeGenerated(Reply);
+    const int32_t Status = GenerateWdiGetStatisticsFromIhv(&Statistics, STATION_HEADER_BYTES, &TlvContext, &Length, &Reply);
+    Answer(Station, Request, Task, Buffer, Capacity, Status, Reply, Length);
+}
+
+static void GetAutoPowerSave(STATION *Station, void *Request, const STATION_TASK *Task, uint8_t *Buffer, uint32_t Capacity)
+{
+    WDI_GET_AUTO_POWER_SAVE_RESULTS Results = {0};
+    WDI_GET_AUTO_POWER_SAVE_CONTAINER *Save = &Results.AutoPowerSaveParameters;
+    Save->EnableAutoPSM = PowerMode(Station) != MtkWlanPowerActive;
+    Save->PowerMode = Save->EnableAutoPSM ? WDI_POWER_SAVE_LEVEL_FAST_PSP : WDI_POWER_SAVE_LEVEL_NO_POWER_SAVE;
+    Save->BeaconInterval = (uint16_t)(Station->BeaconInterval * 1024U / 1000U);
+    Save->ListenInterval = LISTEN_INTERVAL;
+    Save->ListenIntervalInDx = 255;                 /* no last low power state */
+    Save->Reason = WDI_POWER_MODE_REASON_CODE_NO_CHANGE;
+    Save->MillisecondsSinceStart = (NowUs(Station) - Station->StartUs) / 1000U;
+    Save->ReceivedMulticastPackets = Station->GroupReceived;
+    Save->SentMulticastPackets = Station->GroupSent;
+    Save->ReceivedUnicastPackets = Station->Diag->RxPackets - Station->GroupReceived;
+    Save->SentUnicastPacket = Station->Diag->TxPackets - Station->GroupSent;
+    UINT8 *Reply = NULL;
+    ULONG Length = 0;
+    const int32_t Status = GenerateWdiGetAutoPowerSaveFromIhv(&Results, STATION_HEADER_BYTES, &TlvContext, &Length, &Reply);
+    Answer(Station, Request, Task, Buffer, Capacity, Status, Reply, Length);
+}
+
+void StationAdvance(STATION *Station)
+{
+    if (!Station->Running || Station->Faulted)
+        return;
+    if (Station->Leave.Active)
+        FinishLeave(Station);
+    if (Station->ScanDue) {
+        const MTK_WLAN_STATUS Status = MtkWlanScan(Station->Core, &Station->ScanRequest);
+        Station->ScanDue = Status == MtkWlanBusy;
+        if (Status != MtkWlanBusy && Status != MtkWlanPending)
+            ScanDone(Station, Status);
+    }
+    if (Station->TryNextCandidate && Station->Link == StationLinkIdle) {
+        const MTK_WLAN_STATUS Status = TryCandidates(Station);
+        if (Status != MtkWlanBusy && Status != MtkWlanNotReady) {
+            Station->TryNextCandidate = false;
+            if (Status != MtkWlanPending)
+                CompleteTask(Station, &Station->Connect, (uint32_t)StatusOf(Status));
+        }
+    }
+    if (Station->SaePending) {
+        const MTK_WLAN_STATUS Status = MtkWlanSendAuthentication(Station->Core, MTK_WLAN_AUTH_SAE,
+            Station->SaeTransaction, Station->SaeStatusCode, Station->SaeBody, Station->SaeBytes);
+        if (Status == MtkWlanOk) {
+            Station->SaePending = false;
+            Station->SaeDueUs = NowUs(Station) + SAE_RESPONSE_US;
+            ++Station->SaeSends;
+            ++Station->Diag->SaeSent;
+        } else if (Status != MtkWlanNotReady && Status != MtkWlanBusy) {
+            EndLink(Station, 3, (uint32_t)StatusOf(Status));
+        }
+    }
+    if (Station->TxBlocked && (Station->Link != StationLinkConnected || MtkWlanTransmitSlots(Station->Core))) {
+        Station->TxBlocked = false;
+        Station->Os->TransmitReady(Station->Os->Context);
+    }
 }
 
 void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t *Buffer,
@@ -1003,7 +1300,7 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
     const uint8_t *Input = Buffer + STATION_HEADER_BYTES;
     uint32_t Bytes = InBytes - STATION_HEADER_BYTES;
     int32_t Status = STATUS_SUCCESS;
-    bool ImmediateTask = false, RadioChanged = false;
+    bool ImmediateTask = false;
     if (OutBytes < STATION_HEADER_BYTES) {
         CompleteCommand(Station, Request, &Task, Buffer, OutBytes, STATUS_BUFFER_TOO_SMALL, STATION_HEADER_BYTES);
         return;
@@ -1026,30 +1323,15 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
     case WDI_TASK_ROAM:
         Status = ConnectCommand(Station, Task, Input, Bytes);
         break;
-    case WDI_TASK_DISCONNECT: {
-        WDI_TASK_DISCONNECT_PARAMETERS Params = {0};
-        Status = ParseWdiTaskDisconnectToIhv(Bytes, Input, &TlvContext, &Params);
-        if (Status == STATUS_SUCCESS) {
-            Station->Disconnect = Task;
-            Station->CancelConnect = true;
-            Status = StatusOf(MtkWlanDisconnect(Station->Core, Params.DisconnectParameters.Disassociation80211Reason));
-            Station->Disconnect.Active = false;
-            ++Station->Diag->Disconnects;
-            ImmediateTask = true;
-        }
-        CleanupParsedWdiTaskDisconnectToIhv(&Params);
-        break;
-    }
+    case WDI_TASK_DISCONNECT:
     case WDI_TASK_DOT11_RESET:
-        Station->CancelConnect = true;
-        (void)MtkWlanScanAbort(Station->Core);
-        (void)MtkWlanDisconnect(Station->Core, 3);
-        CompleteTask(Station, &Station->Connect, STATUS_REQUEST_ABORTED);
-        ImmediateTask = true;
-        break;
     case WDI_TASK_SET_RADIO_STATE:
-        Status = SetRadio(Station, &Task, Input, Bytes);
-        ImmediateTask = RadioChanged = Status == STATUS_SUCCESS && !Station->Radio.Active;
+        Status = Station->Leave.Active ? STATUS_DEVICE_BUSY :
+                 MessageId == WDI_TASK_DISCONNECT ? DisconnectCommand(Station, Input, Bytes) :
+                 MessageId == WDI_TASK_DOT11_RESET ? ResetCommand(Station, Input, Bytes) :
+                                                     RadioCommand(Station, Input, Bytes);
+        if (Status == STATUS_SUCCESS)
+            Station->Leave = Task;
         break;
     case WDI_ABORT_TASK:
         Status = AbortCommand(Station, Input, Bytes);
@@ -1067,24 +1349,33 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
     case WDI_SET_SAE_AUTH_PARAMS:
         Status = SaeCommand(Station, Input, Bytes);
         break;
-    case WDI_SET_PRIVACY_EXEMPTION_LIST:
     case WDI_SET_RECEIVE_PACKET_FILTER:
+        Status = SetFilter(Station, Input, Bytes);
+        break;
     case WDI_SET_MULTICAST_LIST:
-    case WDI_SET_FLUSH_BSS_ENTRY:
-    case WDI_SET_OPERATION_MODE:
+        Status = SetMulticast(Station, Input, Bytes);
+        break;
     case WDI_SET_CONNECTION_QUALITY:
-        // WiFiCx performs the upper filtering. The station data path
-        // admits only the associated BSSID and the controlled port.
+        Status = SetConnectionQuality(Station, Input, Bytes);
+        break;
+    case WDI_SET_PRIVACY_EXEMPTION_LIST:
+        // Receive admits EAPOL and nothing else unprotected on a secured link.
+    case WDI_SET_FLUSH_BSS_ENTRY:
+        // The station keeps no BSS list.
+    case WDI_SET_OPERATION_MODE:
+        // The port is a station only.
         break;
     case WDI_GET_STATISTICS:
         GetStatistics(Station, Request, &Task, Buffer, OutBytes);
         return;
+    case WDI_GET_AUTO_POWER_SAVE:
+        GetAutoPowerSave(Station, Request, &Task, Buffer, OutBytes);
+        return;
     case WDI_SET_ADAPTER_CONFIGURATION: {
         WDI_SET_FIRMWARE_CONFIGURATION_PARAMETERS Params = {0};
         Status = ParseWdiSetAdapterConfigurationToIhv(Bytes, Input, &TlvContext, &Params);
-        if (Status == STATUS_SUCCESS && Params.Optional.MacAddress_IsPresent &&
-            !MacMatches(&Params.MacAddress, Station->Address))
-            Status = STATUS_NOT_SUPPORTED;
+        if (Status == STATUS_SUCCESS && Params.Optional.MacAddress_IsPresent)
+            Status = SetAddress(Station, &Params.MacAddress);
         CleanupParsedWdiSetAdapterConfigurationToIhv(&Params);
         break;
     }
@@ -1094,69 +1385,28 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
     }
 
     CompleteCommand(Station, Request, &Task, Buffer, OutBytes, Status, STATION_HEADER_BYTES);
-    if (RadioChanged)
-        RadioStatus(Station);
-    if (ImmediateTask && Status == STATUS_SUCCESS)
+    if (ImmediateTask)
         CompleteTask(Station, &Task, STATUS_SUCCESS);
+    StationAdvance(Station);
 }
 
-void StationTick(STATION *Station, uint64_t NowUs)
+void StationTick(STATION *Station)
 {
-    Station->NowUs = NowUs;
-    if (!Station->Running)
+    if (!Station->Running || Station->Faulted)
         return;
-    if (Station->BssBatchBytes && NowUs >= Station->ScanFlushUs)
+    const uint64_t Now = NowUs(Station);
+    if (Station->BssBatchBytes && Now >= Station->ScanFlushUs)
         FlushBss(Station);
-    if (Station->Radio.Active) {
-        MTK_WLAN_STATUS Status = MtkWlanSetRadio(Station->Core, false);
-        if (Status == MtkWlanPending)
-            return;
-        if (Status == MtkWlanOk) {
-            SetRadioState(Station, false);
-            RadioStatus(Station);
-        }
-        CompleteTask(Station, &Station->Radio, (uint32_t)StatusOf(Status));
+    if (Station->Connect.Active && Now >= Station->ConnectDeadlineUs)
+        EndLink(Station, 3, STATUS_IO_TIMEOUT);
+    if (Station->SaeDueUs && Now >= Station->SaeDueUs) {
+        /* Resends are the driver's (WPA3-SAE authentication): the same commit
+         * again, or a confirm the OS makes anew. */
+        Station->SaeDueUs = 0;
+        if (Station->SaeTransaction == 1)
+            Station->SaePending = Station->SaeSends < SAE_SENDS;
+        else
+            SaeReport(Station, WDI_SAE_INDICATION_TYPE_CONFIRM_REQUEST_RESEND_REQUEST, NULL, 0);
     }
-    if (Station->Scan.Active && Station->ScanAgain) {
-        MTK_WLAN_STATUS Status = MtkWlanScan(Station->Core, &Station->ScanRequest);
-        if (Status == MtkWlanPending)
-            Station->ScanAgain = false;
-        else if (Status != MtkWlanBusy)
-            CompleteTask(Station, &Station->Scan, (uint32_t)StatusOf(Status));
-    }
-    if (!Station->Connect.Active)
-        return;
-    if (NowUs >= Station->ConnectDeadlineUs) {
-        Station->CancelConnect = true;
-        (void)MtkWlanDisconnect(Station->Core, 3);
-        CompleteTask(Station, &Station->Connect, STATUS_IO_TIMEOUT);
-        return;
-    }
-    if (Station->TryNextCandidate) {
-        MTK_WLAN_STATUS Status = TryCandidates(Station);
-        if (Status == MtkWlanPending)
-            Station->TryNextCandidate = false;
-        else if (Status != MtkWlanBusy && Status != MtkWlanNotReady) {
-            Station->TryNextCandidate = false;
-            CompleteTask(Station, &Station->Connect, (uint32_t)StatusOf(Status));
-        }
-    }
-    if (Station->RequestSae) {
-        Station->RequestSae = false;
-        SaeReport(Station, WDI_SAE_INDICATION_TYPE_COMMIT_REQUEST_PARAMS_NEEDED, NULL, 0);
-    }
-    if (Station->SaePending) {
-        MTK_WLAN_STATUS Status = MtkWlanSendAuthentication(Station->Core, MTK_WLAN_AUTH_SAE,
-            Station->SaeTransaction, Station->SaeStatusCode, Station->SaeBody, Station->SaeBytes);
-        if (Status != MtkWlanNotReady && Status != MtkWlanBusy) {
-            Station->SaePending = false;
-            if (Status == MtkWlanOk)
-                ++Station->Diag->SaeSent;
-            else {
-                Station->CancelConnect = true;
-                (void)MtkWlanDisconnect(Station->Core, 3);
-                CompleteTask(Station, &Station->Connect, (uint32_t)StatusOf(Status));
-            }
-        }
-    }
+    StationAdvance(Station);
 }

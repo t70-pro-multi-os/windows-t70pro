@@ -9,34 +9,40 @@
  * CONN aperture, consys EMI window and WLAN interrupt through that lease.
  * WCN0 is reported in PowerRelations so it stays in D0 until WLN0 left it.
  *
- * Start (Front.c): PrepareHardware opens WCN0 and the interface and creates
- * the DMA region; D0 entry acquires the lease, reads WIFI_RAM_CODE for the
- * lease's A-die from the driver directory, starts the core and applies the
- * MAC address; D0EntryPostInterruptsEnabled reports the WiFiCx capabilities
- * once (they come from the running firmware); WiFiCx then creates the
- * station adapter through WlanCreateAdapter.
+ * Start (Front.c): PrepareHardware opens WCN0 and the interface and maps
+ * LK's Wi-Fi reservation for WFDMA; D0 entry acquires the lease, reads
+ * WIFI_RAM_CODE for the lease's A-die from the driver directory, starts the
+ * core and applies the MAC address; D0EntryPostInterruptsEnabled reports
+ * the WiFiCx capabilities once (they come from the running firmware); WiFiCx
+ * then creates the station adapter through WlanCreateAdapter.
  *
  * Diagnostic records (PASSIVE only), under the device's "Device Parameters"
  * key (HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\HANA67B0\<instance>):
- *   MtkWlanAttempt  REG_DWORD 0x100 | MTK_WLAN_FRONT_STAGE while a start stage
- *                   runs; written and flushed before each stage, deleted when
- *                   the attempt returns. A surviving marker is recorded as
- *                   an interrupted attempt before the next start proceeds.
  *   MtkWlanStage    REG_DWORD stage where the last start ended (Started = 0)
  *   MtkWlanStatus   REG_DWORD its NTSTATUS
  *   MtkWlanDetail   REG_DWORD stage detail (Started: A-die; Interface: the
- *                   query status; CoreInit: MTK_WLAN_STATUS; CoreStart:
- *                   core-provided source detail)
+ *                   query status; Dma: WLAN_RESERVED_RESULT; CoreInit:
+ *                   MTK_WLAN_STATUS; CoreStart: core-provided detail)
  *   MtkWlanDiag     REG_BINARY counters, layout in Diag.h
  *   MtkWlanFwdlDiag REG_BINARY failed FWDL snapshot, versioned layout in Diag.h
  *   MtkWlanAddress  REG_BINARY 6 bytes, the locally administered address used
  *                   when the firmware reports none
  */
 #include "Device.h"
+#include "ReservedMemory.h"
 #define T70_TRACE_DRIVER "MtkWlan"
 #include "../Tools/T70DriverTrace.h"
 
 #define WLAN_FIRMWARE_MAX_BYTES (4U * 1024U * 1024U)
+
+/* Boot handoff page: magic, then address and size of the device tree LK
+ * passed on. UEFI keeps the page, the tree and every /reserved-memory child
+ * out of the OS memory map (t70proPkg MemoryMapLib). */
+#define WLAN_HANDOFF 0x43f7f000LL
+#define WLAN_HANDOFF_MAGIC 0x0000000148303754ULL
+#define WLAN_TREE_FIRST 0x47c80000ULL
+#define WLAN_TREE_END 0x48080000ULL
+#define WLAN_TREE_MAX_BYTES 0x200000ULL
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD WlanAddDevice;
@@ -47,6 +53,7 @@ EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED WlanD0EntryPostInterruptsEnabled
 EVT_WDF_DEVICE_D0_EXIT WlanD0Exit;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL WlanSurpriseRemoval;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP WlanDeviceCleanup;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP WlanAdapterCleanup;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS WlanQueryRelations;
 EVT_WDF_IO_TARGET_QUERY_REMOVE WlanProviderQueryRemove;
 EVT_WDF_IO_TARGET_REMOVE_COMPLETE WlanProviderRemoved;
@@ -61,14 +68,10 @@ MTK_CONN_WLAN_REVOKE WlanConnRevoke;
 MTK_CONN_WLAN_INTERRUPT WlanConnInterrupt;
 
 /* WDI and windot11 values the OS-independent layer uses without the WDK. */
-C_ASSERT(STATION_EXEMPT_NONE == DOT11_EXEMPT_NO_EXEMPTION);
-C_ASSERT(STATION_EXEMPT_ALWAYS == DOT11_EXEMPT_ALWAYS);
-C_ASSERT(STATION_EXEMPT_NO_PAIRWISE_KEY == DOT11_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE);
 C_ASSERT(STATION_HEADER_BYTES == sizeof(WDI_MESSAGE_HEADER));
 C_ASSERT(FRONT_STATUS_PENDING == STATUS_PENDING);
 C_ASSERT(FRONT_STATUS_DEVICE_NOT_READY == STATUS_DEVICE_NOT_READY);
 C_ASSERT(FRONT_STATUS_DEVICE_BUSY == STATUS_DEVICE_BUSY);
-C_ASSERT(FRONT_STATUS_REQUEST_ABORTED == STATUS_REQUEST_ABORTED);
 C_ASSERT(FRONT_STATUS_INVALID_DEVICE_STATE == STATUS_INVALID_DEVICE_STATE);
 C_ASSERT(FRONT_STATUS_INVALID_IMAGE_FORMAT == STATUS_INVALID_IMAGE_FORMAT);
 C_ASSERT(FRONT_STATUS_IO_DEVICE_ERROR == STATUS_IO_DEVICE_ERROR);
@@ -76,7 +79,6 @@ C_ASSERT(FRONT_STATUS_DEVICE_REMOVED == STATUS_DEVICE_REMOVED);
 C_ASSERT(FRONT_STATUS_IO_TIMEOUT == STATUS_IO_TIMEOUT);
 C_ASSERT(FRONT_STATUS_NOT_SUPPORTED == STATUS_NOT_SUPPORTED);
 C_ASSERT(FRONT_STATUS_INSUFFICIENT_RESOURCES == STATUS_INSUFFICIENT_RESOURCES);
-C_ASSERT(MtkWlanFrontStageCount <= 0x100);
 
 static NTSTATUS ExactStatus(NTSTATUS Status)
 {
@@ -147,7 +149,6 @@ static BOOLEAN OutboxPut(WLAN_DEVICE *Wlan, const OUTBOX_RECORD *Record, const V
     return Stored;
 }
 
-/* Delivers records in order. One drainer at a time keeps M3 before M4. */
 static VOID SetLinkState(NETADAPTER Adapter, BOOLEAN Up, uint32_t Kbps)
 {
     NET_ADAPTER_LINK_STATE State;
@@ -161,6 +162,7 @@ static VOID SetLinkState(NETADAPTER Adapter, BOOLEAN Up, uint32_t Kbps)
     NetAdapterSetLinkState(Adapter, &State);
 }
 
+/* Delivers records in order. One drainer at a time keeps M3 before M4. */
 static VOID OutboxDrain(WLAN_DEVICE *Wlan)
 {
     KIRQL Irql;
@@ -181,6 +183,10 @@ static VOID OutboxDrain(WLAN_DEVICE *Wlan)
         }
         OUTBOX_RECORD *Record = (OUTBOX_RECORD *)(Wlan->Outbox + Wlan->OutHead);
         OUTBOX_RECORD Copy = *Record;
+        NETADAPTER Adapter = Copy.Kind == OutboxLink ? Wlan->Adapter : NULL;
+        if (Adapter) {
+            WdfObjectReference(Adapter);
+        }
         KeReleaseSpinLock(&Wlan->OutboxLock, Irql);
         if (Copy.Kind == OutboxComplete) {
             if (Copy.Needed) {
@@ -197,8 +203,9 @@ static VOID OutboxDrain(WLAN_DEVICE *Wlan)
                 WifiDeviceReceiveIndication(Wlan->Device, Copy.MessageId, Memory);
                 WdfObjectDelete(Memory);
             }
-        } else if (Copy.Kind == OutboxLink && Wlan->Adapter) {
-            SetLinkState(Wlan->Adapter, Copy.Status == STATUS_SUCCESS, Copy.Written);
+        } else if (Adapter) {
+            SetLinkState(Adapter, Copy.Status == STATUS_SUCCESS, Copy.Written);
+            WdfObjectDereference(Adapter);
         }
         KeAcquireSpinLock(&Wlan->OutboxLock, &Irql);
         Wlan->OutHead = (Wlan->OutHead + Copy.Size) % WLAN_OUTBOX_BYTES;
@@ -246,62 +253,6 @@ static NTSTATUS WlanRecordKey(WLAN_DEVICE *Wlan, ULONG Access, HANDLE *Key)
     }
     return IoOpenDeviceRegistryKey(WdfDeviceWdmGetPhysicalDevice(Wlan->Device), PLUGPLAY_REGKEY_DEVICE,
                                    Access, Key);
-}
-
-static const WCHAR WlanAttemptName[] = L"MtkWlanAttempt";
-
-static bool OsMarkerRead(void *Context, uint32_t *Value)
-{
-    union {
-        KEY_VALUE_PARTIAL_INFORMATION Info;
-        UCHAR Bytes[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
-    } Data;
-    UNICODE_STRING Name;
-    HANDLE Key;
-    ULONG Length = 0;
-    *Value = 0;
-    if (!NT_SUCCESS(WlanRecordKey(Context, KEY_QUERY_VALUE, &Key))) {
-        return false;
-    }
-    RtlInitUnicodeString(&Name, WlanAttemptName);
-    NTSTATUS Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, &Data, sizeof(Data), &Length);
-    ZwClose(Key);
-    if (Status == STATUS_OBJECT_NAME_NOT_FOUND) {
-        return false;
-    }
-    *Value = NT_SUCCESS(Status) && Data.Info.Type == REG_DWORD && Data.Info.DataLength == sizeof(ULONG) ?
-             *(const ULONG *)Data.Info.Data : FRONT_MARKER_MALFORMED;
-    return true;
-}
-
-static void OsMarkerWrite(void *Context, uint32_t Value)
-{
-    UNICODE_STRING Name;
-    HANDLE Key;
-    ULONG Data = Value;
-    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL, "MtkWlan: start guard step 0x%08lx\n", Data);
-    if (!NT_SUCCESS(WlanRecordKey(Context, KEY_SET_VALUE, &Key))) {
-        return;
-    }
-    RtlInitUnicodeString(&Name, WlanAttemptName);
-    if (NT_SUCCESS(ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Data, sizeof(Data)))) {
-        (void)ZwFlushKey(Key);
-    }
-    ZwClose(Key);
-}
-
-static void OsMarkerDelete(void *Context)
-{
-    UNICODE_STRING Name;
-    HANDLE Key;
-    if (!NT_SUCCESS(WlanRecordKey(Context, KEY_SET_VALUE, &Key))) {
-        return;
-    }
-    RtlInitUnicodeString(&Name, WlanAttemptName);
-    if (NT_SUCCESS(ZwDeleteValueKey(Key, &Name))) {
-        (void)ZwFlushKey(Key);
-    }
-    ZwClose(Key);
 }
 
 static void OsRecordStart(void *Context, uint32_t Stage, int32_t Status, uint32_t Detail)
@@ -409,9 +360,7 @@ static void OsAddressStore(void *Context, const uint8_t Address[MTK_WLAN_ETH_ALE
         return;
     }
     RtlInitUnicodeString(&Name, L"MtkWlanAddress");
-    if (NT_SUCCESS(ZwSetValueKey(Key, &Name, 0, REG_BINARY, (PVOID)Address, MTK_WLAN_ETH_ALEN))) {
-        (void)ZwFlushKey(Key);
-    }
+    (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, (PVOID)Address, MTK_WLAN_ETH_ALEN);
     ZwClose(Key);
 }
 
@@ -465,6 +414,18 @@ VOID WlanProviderRemoved(WDFIOTARGET Target)
     }
 }
 
+/* The provider WlanQueryRelations reports. */
+static PDEVICE_OBJECT WlanSetProvider(WLAN_DEVICE *Wlan, PDEVICE_OBJECT Provider)
+{
+    KIRQL Irql;
+    KeAcquireSpinLock(&Wlan->ProviderLock, &Irql);
+    PDEVICE_OBJECT Previous = Wlan->Provider;
+    Wlan->Provider = Provider;
+    KeReleaseSpinLock(&Wlan->ProviderLock, Irql);
+    IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(Wlan->Device), PowerRelations);
+    return Previous;
+}
+
 static int32_t OsOpenProvider(void *Context)
 {
     WLAN_DEVICE *Wlan = Context;
@@ -505,9 +466,8 @@ static int32_t OsOpenProvider(void *Context)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     ObReferenceObject(Pdo);
-    Wlan->Provider = Pdo;
     // _DEP orders the start; PowerRelations keeps WCN0 in D0 while WLN0 is.
-    IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(Wlan->Device), PowerRelations);
+    (void)WlanSetProvider(Wlan, Pdo);
     return STATUS_SUCCESS;
 }
 
@@ -538,47 +498,77 @@ static int32_t OsQueryInterface(void *Context)
     return STATUS_SUCCESS;
 }
 
-static int32_t OsCreateDma(void *Context, uint32_t Bytes, MTK_WLAN_DMA_REGION *Region)
+static WLAN_RESERVED_RESULT WlanReservation(ULONG Need, uint64_t *Base, uint64_t *Size)
 {
-    WLAN_DEVICE *Wlan = Context;
-    if (Wlan->DmaAdapter || !Bytes || (Bytes & (PAGE_SIZE - 1))) {
-        return STATUS_INVALID_DEVICE_STATE;
+    PHYSICAL_ADDRESS Address = {.QuadPart = WLAN_HANDOFF};
+    const volatile ULONGLONG *Handoff = MmMapIoSpaceEx(Address, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    if (!Handoff) {
+        return WlanReservedMapping;
     }
-    // Use a WDM DMA allocation so PnP does not recycle the common buffer
-    // after an unverified WFDMA stop. WLN0 declares _CCA=0.
-    DEVICE_DESCRIPTION Description = {0};
-    Description.Version = DEVICE_DESCRIPTION_VERSION3;
-    Description.Master = TRUE;
-    Description.ScatterGather = TRUE;
-    Description.DmaAddressWidth = 32;
-    Description.MaximumLength = Bytes;
-    ULONG MapRegisters = 0;
-    PDMA_ADAPTER Adapter = IoGetDmaAdapter(WdfDeviceWdmGetPhysicalDevice(Wlan->Device),
-                                         &Description, &MapRegisters);
-    if (!Adapter) {
-        return STATUS_NOT_SUPPORTED;
+    const ULONGLONG Magic = Handoff[0], Tree = Handoff[1], Bytes = Handoff[2];
+    MmUnmapIoSpace((PVOID)Handoff, PAGE_SIZE);
+    if (Magic != WLAN_HANDOFF_MAGIC || (Tree & 7U) || Tree < WLAN_TREE_FIRST || Tree >= WLAN_TREE_END ||
+        !Bytes || Bytes > WLAN_TREE_MAX_BYTES || Bytes > WLAN_TREE_END - Tree) {
+        return WlanReservedHandoff;
     }
-    PHYSICAL_ADDRESS Address = {0};
-    const DMA_OPERATIONS *Ops = Adapter->DmaOperations;
-    PVOID Buffer = Ops->AllocateCommonBuffer(Adapter, Bytes, &Address, FALSE);
-    if (!Buffer) {
-        Ops->PutDmaAdapter(Adapter);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    const ULONG Words = (ULONG)((Bytes + 3U) / sizeof(ULONG));
+    Address.QuadPart = (LONGLONG)Tree;
+    const volatile ULONG *Source = MmMapIoSpaceEx(Address, Words * sizeof(ULONG), PAGE_READONLY | PAGE_NOCACHE);
+    ULONG *Copy = ExAllocatePool2(POOL_FLAG_PAGED, Words * sizeof(ULONG), WLAN_POOL_TAG);
+    WLAN_RESERVED_RESULT Result = WlanReservedMapping;
+    if (Source && Copy) {
+        for (ULONG Index = 0; Index < Words; ++Index) {
+            Copy[Index] = Source[Index];
+        }
+        Result = WlanReservedFind((const uint8_t *)Copy, (uint32_t)Bytes, Need, Base, Size);
     }
+    if (Copy) {
+        ExFreePoolWithTag(Copy, WLAN_POOL_TAG);
+    }
+    if (Source) {
+        MmUnmapIoSpace((PVOID)Source, Words * sizeof(ULONG));
+    }
+    return Result;
+}
 
-    uint64_t Bus = (uint64_t)Address.QuadPart;
-    if (((uintptr_t)Buffer & (PAGE_SIZE - 1)) || (Bus & (PAGE_SIZE - 1)) ||
-        Bus >= UINT64_C(0x100000000) || Bytes > UINT64_C(0x100000000) - Bus) {
-        Ops->FreeCommonBuffer(Adapter, Bytes, Address, Buffer, FALSE);
-        Ops->PutDmaAdapter(Adapter);
+static BOOLEAN WlanOsOwns(uint64_t Base, uint64_t Size)
+{
+    PPHYSICAL_MEMORY_RANGE Ranges = MmGetPhysicalMemoryRanges();
+    BOOLEAN Owned = !Ranges;
+    for (ULONG Index = 0; Ranges && Ranges[Index].NumberOfBytes.QuadPart; ++Index) {
+        const uint64_t First = (uint64_t)Ranges[Index].BaseAddress.QuadPart;
+        Owned |= First < Base + Size && Base < First + (uint64_t)Ranges[Index].NumberOfBytes.QuadPart;
+    }
+    if (Ranges) {
+        ExFreePool(Ranges);
+    }
+    return Owned;
+}
+
+/* The EMI MPU opens only LK's Wi-Fi reservation to WFDMA (ReservedMemory.h). */
+static int32_t OsCreateDma(void *Context, uint32_t Bytes, MTK_WLAN_DMA_REGION *Region, uint32_t *Detail)
+{
+    UNREFERENCED_PARAMETER(Context);
+    uint64_t Base = 0, Size = 0;
+    volatile ULONG *Words = NULL;
+    WLAN_RESERVED_RESULT Result = WlanReservation(Bytes, &Base, &Size);
+    if (Result == WlanReservedOk && WlanOsOwns(Base, Size)) {
+        Result = WlanReservedOsMemory;
+    }
+    if (Result == WlanReservedOk) {
+        PHYSICAL_ADDRESS Address = {.QuadPart = (LONGLONG)Base};
+        // Normal non-cacheable, as dma_alloc_coherent: WFDMA is not coherent.
+        Words = MmMapIoSpaceEx(Address, Bytes, PAGE_READWRITE | PAGE_WRITECOMBINE);
+        Result = Words ? WlanReservedOk : WlanReservedMapping;
+    }
+    *Detail = (uint32_t)Result;
+    if (!Words) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    volatile ULONG *Words = Buffer;
     for (ULONG Index = 0; Index < Bytes / sizeof(*Words); ++Index) {
         Words[Index] = 0;
     }
-    Wlan->DmaAdapter = Adapter;
-    *Region = (MTK_WLAN_DMA_REGION){Buffer, Bus, Bytes};
+    *Region = (MTK_WLAN_DMA_REGION){(volatile uint8_t *)Words, Base, Bytes};
     return STATUS_SUCCESS;
 }
 
@@ -611,7 +601,8 @@ static int32_t OsAcquire(void *Context, uint32_t *Adie)
          Lease.EmiOffset != MTK_CONN_WLAN_EMI_FIRST ||
          Lease.EmiBytes != MTK_CONN_WLAN_EMI_END - MTK_CONN_WLAN_EMI_FIRST)) {
         if (Token) {
-            Wlan->LeaseReleaseStatus = Wlan->Conn.Release(Wlan->Conn.Header.Context, Token, TRUE);
+            Wlan->LeaseReleaseStatus = Wlan->Conn.Release(Wlan->Conn.Header.Context, Token,
+                                                            MTK_CONN_WLAN_RELEASE_DMA_STOPPED);
         }
         Status = STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -621,11 +612,9 @@ static int32_t OsAcquire(void *Context, uint32_t *Adie)
     Wlan->Token = Token;
     Wlan->Lease = Lease;
     Wlan->Window = Lease.Window;
-#if MTK_WLAN_FRONT_PLATFORM_EMI
     // The core routes Wi-Fi RAM regions only inside the lease's EMI window.
     Wlan->Platform.EmiOffset = Lease.EmiOffset;
     Wlan->Platform.EmiBytes = Lease.EmiBytes;
-#endif
     *Adie = Lease.Adie;
     return STATUS_SUCCESS;
 }
@@ -636,10 +625,8 @@ static void OsReleaseLease(void *Context, bool Quiesced, bool FirmwareReset)
     ULONGLONG Token = Wlan->Token;
     Wlan->Window = NULL;
     Wlan->Token = 0;
-#if MTK_WLAN_FRONT_PLATFORM_EMI
     Wlan->Platform.EmiOffset = 0;
     Wlan->Platform.EmiBytes = 0;
-#endif
     if (Token && Wlan->ConnHeld) {
         UCHAR Flags = 0;
         if (Quiesced) {
@@ -776,7 +763,14 @@ static void PlatformBarrier(void *Context)
 static void PlatformStallUs(void *Context, uint32_t Microseconds)
 {
     UNREFERENCED_PARAMETER(Context);
-    KeStallExecutionProcessor(Microseconds);
+    // KeStallExecutionProcessor is for less than 50 us. The core waits longer
+    // only in its start and stop, at PASSIVE_LEVEL and without a spin lock.
+    if (Microseconds < 50U) {
+        KeStallExecutionProcessor(Microseconds);
+    } else {
+        LARGE_INTEGER Interval = {.QuadPart = -10LL * Microseconds};
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &Interval);
+    }
 }
 
 static uint64_t PlatformNowUs(void *Context)
@@ -807,13 +801,7 @@ static MTK_WLAN_STATUS PlatformSetInterrupt(void *Context, bool Enable)
     if (!Wlan->Token || !Wlan->ConnHeld) {
         return Enable ? MtkWlanNotReady : MtkWlanOk;
     }
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        return ConnStatus(Wlan->Conn.SetInterrupt(Wlan->Conn.Header.Context, Wlan->Token, Enable ? TRUE : FALSE));
-    }
-    // The lease interface is PASSIVE only: switch from the work item.
-    InterlockedOr(&Wlan->Work, Enable ? WLAN_WORK_INTERRUPT_ON : WLAN_WORK_INTERRUPT_OFF);
-    WdfWorkItemEnqueue(Wlan->Worker);
-    return MtkWlanOk;
+    return ConnStatus(Wlan->Conn.SetInterrupt(Wlan->Conn.Header.Context, Wlan->Token, Enable ? TRUE : FALSE));
 }
 
 /* ---- Station OS callbacks (under CoreLock) ------------------------------ */
@@ -850,6 +838,11 @@ static bool StaReceive(void *Context, const uint8_t *Frame, uint32_t Bytes)
     return WlanQueueReceive(Context, Frame, Bytes) != FALSE;
 }
 
+static bool StaReceiveFull(void *Context)
+{
+    return WlanReceiveFull(Context) != FALSE;
+}
+
 static void StaTransmitReady(void *Context)
 {
     ((WLAN_DEVICE *)Context)->TxKick = TRUE;
@@ -872,7 +865,7 @@ static void StaRecord(void *Context)
 static void StaFault(void *Context)
 {
     WLAN_DEVICE *Wlan = Context;
-    InterlockedOr(&Wlan->Work, WLAN_WORK_FAULT | WLAN_WORK_RECORD);
+    InterlockedOr(&Wlan->Work, WLAN_WORK_FAILED | WLAN_WORK_RECORD);
     WdfWorkItemEnqueue(Wlan->Worker);
 }
 
@@ -884,11 +877,11 @@ NTSTATUS NTAPI WlanConnRevoke(PVOID ClientContext, BOOLEAN RegistersAccessible)
     // WCN0 is about to stop CONN: the core and data path stop here, before
     // returning, and Window is never used again for this lease.
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
-    NTSTATUS Status = Wlan->Front.DmaQuiesced ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+    NTSTATUS Status = STATUS_SUCCESS;
     if (Wlan->Front.Leased) {
         Status = FrontRevoke(&Wlan->Front, RegistersAccessible != FALSE);
         Wlan->Window = NULL;
-        InterlockedOr(&Wlan->Work, WLAN_WORK_REVOKED | WLAN_WORK_RECORD);
+        InterlockedOr(&Wlan->Work, WLAN_WORK_FAILED | WLAN_WORK_RECORD);
         WdfWorkItemEnqueue(Wlan->Worker);
     }
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
@@ -926,7 +919,7 @@ VOID WlanTick(WDFTIMER Timer)
 {
     WLAN_DEVICE *Wlan = WlanContext(WdfTimerGetParentObject(Timer));
     WlanLockCore(Wlan);
-    FrontTick(&Wlan->Front, KeQueryInterruptTime() / 10U);
+    FrontTick(&Wlan->Front);
     WlanUnlockCoreAndFlush(Wlan);
 }
 
@@ -941,25 +934,14 @@ VOID WlanWork(WDFWORKITEM Item)
 {
     WLAN_DEVICE *Wlan = WlanContext(WdfWorkItemGetParentObject(Item));
     LONG Work = InterlockedExchange(&Wlan->Work, 0);
-    if (Work & (WLAN_WORK_INTERRUPT_ON | WLAN_WORK_INTERRUPT_OFF)) {
+    if (Work & WLAN_WORK_FAILED) {
         KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
-        if (Wlan->Token && Wlan->ConnHeld) {
-            BOOLEAN Enable = (Work & WLAN_WORK_INTERRUPT_OFF) == 0;
-            (void)Wlan->Conn.SetInterrupt(Wlan->Conn.Header.Context, Wlan->Token, Enable);
+        const bool Failed = FrontFailed(&Wlan->Front);
+        KeReleaseMutex(&Wlan->LifeLock, FALSE);
+        if (Failed) {
+            // KMDF gives up when a device fails more than five times a minute.
+            WdfDeviceSetFailed(Wlan->Device, WdfDeviceFailedAttemptRestart);
         }
-        KeReleaseMutex(&Wlan->LifeLock, FALSE);
-    }
-    if (Work & WLAN_WORK_FAULT) {
-        KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
-        FrontStopFaulted(&Wlan->Front);
-        ULONG Faults = Wlan->Front.Diag.Faults;
-        KeReleaseMutex(&Wlan->LifeLock, FALSE);
-        // A PnP restart brings up a fresh lease and core; give up after
-        // repeated faults in one boot.
-        WdfDeviceSetFailed(Wlan->Device, Faults > 3 ? WdfDeviceFailedNoRestart : WdfDeviceFailedAttemptRestart);
-    }
-    if (Work & WLAN_WORK_REVOKED) {
-        WdfDeviceSetFailed(Wlan->Device, WdfDeviceFailedAttemptRestart);
     }
     if (Work & WLAN_WORK_RECORD) {
         WlanWriteDiag(Wlan);
@@ -970,29 +952,25 @@ VOID WlanWork(WDFWORKITEM Item)
 
 typedef struct {
     WDI_CHANNEL_MAPPING_ENTRY Channels[2][MTK_WLAN_MAX_CHANNELS];
-    WDI_PHY_TYPE Phys[2][3];
-    UINT32 Widths[2][3];
+    WDI_PHY_TYPE Phys[2][2];
+    UINT32 Width;
     WIFI_BAND_INFO Bands[2];
-    WIFI_PHY_INFO PhyInfo[5];
+    WIFI_PHY_INFO PhyInfo[3];
     DOT11_AUTH_CIPHER_PAIR Unicast[6], Multicast[6], Management[2];
+    RSNA_AKM_SUITE Akms[2];
 } WLAN_CAPS_STORAGE;
 
 static VOID WlanRates(WIFI_PHY_INFO *Info, WDI_PHY_TYPE Type)
 {
     // 500 kb/s units: DSSS/CCK, then OFDM.
-    static const UINT16 Cck[] = {2, 4, 11, 22};
-    static const UINT16 Ofdm[] = {12, 18, 24, 36, 48, 72, 96, 108};
+    static const UINT16 Rates[] = {2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108};
+    const ULONG First = Type == WDI_PHY_TYPE_OFDM ? 4 : 0;
+    const ULONG End = Type == WDI_PHY_TYPE_HRDSSS ? 4 : RTL_NUMBER_OF(Rates);
     Info->PhyType = Type;
-    Info->NumberDataRateEntries = 0;
-    if (Type == WDI_PHY_TYPE_HRDSSS || Type == WDI_PHY_TYPE_ERP) {
-        for (ULONG Index = 0; Index < RTL_NUMBER_OF(Cck); ++Index) {
-            Info->DataRateList[Info->NumberDataRateEntries++].DataRateValue = Cck[Index];
-        }
-    }
-    if (Type != WDI_PHY_TYPE_HRDSSS) {
-        for (ULONG Index = 0; Index < RTL_NUMBER_OF(Ofdm); ++Index) {
-            Info->DataRateList[Info->NumberDataRateEntries++].DataRateValue = Ofdm[Index];
-        }
+    Info->NumberDataRateEntries = End - First;
+    for (ULONG Index = First; Index < End; ++Index) {
+        Info->DataRateList[Index - First] =
+            (WDI_DATA_RATE_ENTRY){WDI_DATA_RATE_RX_RATE | WDI_DATA_RATE_TX_RATE, Rates[Index]};
     }
 }
 
@@ -1044,12 +1022,12 @@ static NTSTATUS WlanSetCapabilities(WLAN_DEVICE *Wlan)
         WIFI_STATION_CAPABILITIES_INIT(&Station);
         Station.ScanSSIDListSize = Caps->MaxScanSsids ? min(Caps->MaxScanSsids, MTK_WLAN_MAX_SCAN_SSIDS) : 1;
         Station.DesiredSSIDListSize = 1;
-        Station.PrivacyExemptionListSize = STATION_MAX_EXEMPTIONS;
+        Station.PrivacyExemptionListSize = 8;
         Station.KeyMappingTableSize = 2;
         Station.DefaultKeyTableSize = 4;
         Station.WEPKeyValueMaxLength = 0;
         Station.MaxNumPerSTA = 4;
-        Station.SupportedQOSFlags = Caps->Ht ? 1 : 0;   // DOT11_QOS_PROTOCOL_FLAG_WMM
+        Station.SupportedQOSFlags = 0;                  // the core joins without WMM
         Station.MFPCapable = Caps->ManagementFrameProtection ? 1 : 0;
         Station.AutoPowerSaveMode = TRUE;
         Station.NumSupportedUnicastAlgorithms = Unicast;
@@ -1058,6 +1036,11 @@ static NTSTATUS WlanSetCapabilities(WLAN_DEVICE *Wlan)
         Station.MulticastDataAlgorithmsList = S->Multicast;
         Station.NumSupportedMulticastMgmtAlgorithms = Management;
         Station.MulticastMgmtAlgorithmsList = Management ? S->Management : NULL;
+        S->Akms[Station.NumAkmsSupported++] = rsna_akm_psk;
+        if (Device.SAEAuthenticationSupported) {
+            S->Akms[Station.NumAkmsSupported++] = rsna_akm_sae_pmk256;
+        }
+        Station.AkmsList = S->Akms;
         Status = WifiDeviceSetStationCapabilities(Wlan->Device, &Station);
     }
 
@@ -1068,7 +1051,7 @@ static NTSTATUS WlanSetCapabilities(WLAN_DEVICE *Wlan)
                 continue;
             }
             WIFI_BAND_INFO *Info = &S->Bands[BandCount];
-            ULONG Channels = 0, Phys = 0, Widths = 0;
+            ULONG Channels = 0, Phys = 0;
             for (ULONG Index = 0; Index < Caps->ChannelCount; ++Index) {
                 const MTK_WLAN_CHANNEL *Channel = &Caps->Channels[Index];
                 if (Channel->Band != Band) {
@@ -1085,27 +1068,16 @@ static NTSTATUS WlanSetCapabilities(WLAN_DEVICE *Wlan)
             } else {
                 S->Phys[Band][Phys++] = WDI_PHY_TYPE_OFDM;
             }
-            if (Caps->Ht) {
-                S->Phys[Band][Phys++] = WDI_PHY_TYPE_HT;
-            }
-            if (Caps->Vht && Band == MtkWlanBand5G && Phys < 3) {
-                S->Phys[Band][Phys++] = WDI_PHY_TYPE_VHT;
-            }
-            S->Widths[Band][Widths++] = 20;
-            if (Caps->Ht) {
-                S->Widths[Band][Widths++] = 40;
-            }
-            if (Caps->Vht && Band == MtkWlanBand5G) {
-                S->Widths[Band][Widths++] = 80;
-            }
+            // The station core negotiates no HT or VHT.
+            S->Width = 20;
             Info->BandID = Band == MtkWlanBand2G ? WDI_BAND_ID_2400 : WDI_BAND_ID_5000;
             Info->BandState = TRUE;
             Info->NumValidPhyTypes = Phys;
             Info->ValidPhyTypeList = S->Phys[Band];
             Info->NumValidChannelTypes = Channels;
             Info->ValidChannelTypes = S->Channels[Band];
-            Info->NumChannelWidths = Widths;
-            Info->ChannelWidthList = S->Widths[Band];
+            Info->NumChannelWidths = 1;
+            Info->ChannelWidthList = &S->Width;
             ++BandCount;
         }
         WIFI_BAND_CAPABILITIES Bands;
@@ -1115,16 +1087,11 @@ static NTSTATUS WlanSetCapabilities(WLAN_DEVICE *Wlan)
         Status = BandCount ? WifiDeviceSetBandCapabilities(Wlan->Device, &Bands) : STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if (Status == STATUS_SUCCESS) {
-        static const WDI_PHY_TYPE Types[] = {WDI_PHY_TYPE_HRDSSS, WDI_PHY_TYPE_ERP, WDI_PHY_TYPE_OFDM,
-                                             WDI_PHY_TYPE_HT, WDI_PHY_TYPE_VHT};
+        static const WDI_PHY_TYPE Types[] = {WDI_PHY_TYPE_HRDSSS, WDI_PHY_TYPE_ERP, WDI_PHY_TYPE_OFDM};
         for (ULONG Index = 0; Index < RTL_NUMBER_OF(Types); ++Index) {
-            if ((Types[Index] == WDI_PHY_TYPE_HT && !Caps->Ht) || (Types[Index] == WDI_PHY_TYPE_VHT && !Caps->Vht) ||
-                (Types[Index] == WDI_PHY_TYPE_OFDM && !(Caps->Bands & (1U << MtkWlanBand5G))) ||
-                (Types[Index] <= WDI_PHY_TYPE_ERP && Types[Index] != WDI_PHY_TYPE_OFDM &&
-                 !(Caps->Bands & (1U << MtkWlanBand2G)))) {
-                continue;
+            if (Caps->Bands & (1U << (Types[Index] == WDI_PHY_TYPE_OFDM ? MtkWlanBand5G : MtkWlanBand2G))) {
+                WlanRates(&S->PhyInfo[PhyCount++], Types[Index]);
             }
-            WlanRates(&S->PhyInfo[PhyCount++], Types[Index]);
         }
         WIFI_PHY_CAPABILITIES Phy;
         WIFI_PHY_CAPABILITIES_INIT(&Phy);
@@ -1162,6 +1129,7 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     RtlZeroMemory(&Wlan->FwdlDiag, sizeof(Wlan->FwdlDiag));
     WlanUnlockCore(Wlan);
     Wlan->LeaseReleaseStatus = STATUS_PENDING;
+    InterlockedExchange(&Wlan->PendingStatus, 0);       // of the last lease
     NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontD0Entry(&Wlan->Front);
     DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_TRACE_LEVEL,
                "MtkWlan: D0 core-stage=%lu status=0x%08lx detail=0x%08lx\n",
@@ -1214,7 +1182,9 @@ NTSTATUS WlanD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     WlanRecordLifecycle(Wlan, L"MtkWlanD0ExitLeaseReleaseStatus", "D0 exit WCN0 lease", Release);
     KeFlushQueuedDpcs();
     WlanWriteDiag(Wlan);
-    return (NTSTATUS)T70_TRACE_RESULT(Status);
+    // A failure here would take the device away for good, but the stop needs
+    // nothing more: CONN resets the chip before it leases WLAN again.
+    return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
 VOID WlanSurpriseRemoval(WDFDEVICE Device)
@@ -1233,18 +1203,12 @@ NTSTATUS WlanReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
     NTSTATUS Status = FrontRelease(&Wlan->Front);
     WDFIOTARGET Target = Wlan->Target;
-    PDEVICE_OBJECT Provider = Wlan->Provider;
     Wlan->Target = NULL;
-    Wlan->Provider = NULL;
+    PDEVICE_OBJECT Provider = WlanSetProvider(Wlan, NULL);
     WlanDropInterface(Wlan);
-    if (Wlan->DmaAdapter && Wlan->Front.DmaQuiesced) {
-        PDMA_ADAPTER Adapter = Wlan->DmaAdapter;
-        MTK_WLAN_DMA_REGION *Dma = &Wlan->Front.Dma;
-        PHYSICAL_ADDRESS Address;
-        Address.QuadPart = (LONGLONG)Dma->Bus;
-        Adapter->DmaOperations->FreeCommonBuffer(Adapter, Dma->Bytes, Address, (PVOID)Dma->Va, FALSE);
-        Adapter->DmaOperations->PutDmaAdapter(Adapter);
-        Wlan->DmaAdapter = NULL;
+    MTK_WLAN_DMA_REGION *Dma = &Wlan->Front.Dma;
+    if (Dma->Va) {
+        MmUnmapIoSpace((PVOID)Dma->Va, Dma->Bytes);
         RtlZeroMemory(Dma, sizeof(*Dma));
     }
     if (Wlan->Firmware) {
@@ -1252,7 +1216,6 @@ NTSTATUS WlanReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
         Wlan->Firmware = NULL;
     }
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
-    IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(Device), PowerRelations);
     if (Target) {
         WdfIoTargetClose(Target);
         WdfObjectDelete(Target);
@@ -1266,40 +1229,43 @@ NTSTATUS WlanReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 NTSTATUS WlanQueryRelations(WDFDEVICE Device, PIRP Irp)
 {
     if (IoGetCurrentIrpStackLocation(Irp)->Parameters.QueryDeviceRelations.Type == PowerRelations) {
+        // Without LifeLock: D0 entry holds it while it waits for the lease,
+        // and PnP may have to finish this query before CONN can grant one.
         WLAN_DEVICE *Wlan = WlanContext(Device);
-        KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
+        KIRQL Irql;
+        KeAcquireSpinLock(&Wlan->ProviderLock, &Irql);
         PDEVICE_OBJECT Provider = Wlan->Removed ? NULL : Wlan->Provider;
+        if (Provider) {
+            ObReferenceObject(Provider);
+        }
+        KeReleaseSpinLock(&Wlan->ProviderLock, Irql);
         PDEVICE_RELATIONS Old = (PDEVICE_RELATIONS)Irp->IoStatus.Information;
-        ULONG OldCount = Old ? Old->Count : 0;
-        BOOLEAN Present = FALSE;
-        for (ULONG Index = 0; Provider && Index < OldCount; ++Index) {
-            Present |= Old->Objects[Index] == Provider;
+        const ULONG Count = Old ? Old->Count : 0;
+        BOOLEAN Missing = Provider != NULL;
+        for (ULONG Index = 0; Index < Count; ++Index) {
+            Missing = Missing && Old->Objects[Index] != Provider;
         }
         NTSTATUS Status = STATUS_SUCCESS;
-        if ((Provider && !Present) || !Old) {
-            ULONG Count = OldCount + (Provider && !Present ? 1U : 0U);
+        if (Missing) {
             PDEVICE_RELATIONS Next = ExAllocatePool2(POOL_FLAG_PAGED,
-                FIELD_OFFSET(DEVICE_RELATIONS, Objects) + (SIZE_T)(Count ? Count : 1U) * sizeof(PDEVICE_OBJECT),
-                WLAN_POOL_TAG);
-            if (!Next) {
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-            } else {
-                Next->Count = Count;
-                if (OldCount) {
-                    RtlCopyMemory(Next->Objects, Old->Objects, OldCount * sizeof(PDEVICE_OBJECT));
-                }
-                if (Count > OldCount) {
-                    ObReferenceObject(Provider);
-                    Next->Objects[OldCount] = Provider;
-                }
+                FIELD_OFFSET(DEVICE_RELATIONS, Objects) + (Count + 1ULL) * sizeof(PDEVICE_OBJECT), WLAN_POOL_TAG);
+            if (Next) {
                 if (Old) {
+                    RtlCopyMemory(Next->Objects, Old->Objects, Count * sizeof(PDEVICE_OBJECT));
                     ExFreePool(Old);
                 }
+                Next->Count = Count + 1;
+                Next->Objects[Count] = Provider;        // with its reference
+                Provider = NULL;
                 Irp->IoStatus.Information = (ULONG_PTR)Next;
                 Irp->IoStatus.Status = STATUS_SUCCESS;
+            } else {
+                Status = STATUS_INSUFFICIENT_RESOURCES;
             }
         }
-        KeReleaseMutex(&Wlan->LifeLock, FALSE);
+        if (Provider) {
+            ObDereferenceObject(Provider);
+        }
         if (!NT_SUCCESS(Status)) {
             Irp->IoStatus.Status = Status;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -1334,6 +1300,22 @@ NTSTATUS WlanCreateWifiDirectDevice(WDFDEVICE Device, WIFIDIRECT_DEVICE_INIT *In
     return STATUS_SUCCESS;
 }
 
+/* WiFiCx deletes the adapter when the device stops and creates another one
+ * when the same device starts again. */
+VOID WlanAdapterCleanup(WDFOBJECT Object)
+{
+    WLAN_DEVICE *Wlan = WlanAdapterContext(Object)->Wlan;
+    KIRQL Irql;
+    if (!Wlan) {            // NetAdapterCreate failed
+        return;
+    }
+    KeAcquireSpinLock(&Wlan->OutboxLock, &Irql);
+    if (Wlan->Adapter == Object) {
+        Wlan->Adapter = NULL;
+    }
+    KeReleaseSpinLock(&Wlan->OutboxLock, Irql);
+}
+
 NTSTATUS WlanCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *Init)
 {
     WLAN_DEVICE *Wlan = WlanContext(Device);
@@ -1345,6 +1327,7 @@ NTSTATUS WlanCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *Init)
     NetAdapterInitSetDatapathCallbacks(Init, &Datapath);
     WDF_OBJECT_ATTRIBUTES Attributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, WLAN_ADAPTER);
+    Attributes.EvtCleanupCallback = WlanAdapterCleanup;
     NETADAPTER Adapter;
     NTSTATUS Status = NetAdapterCreate(Init, &Attributes, &Adapter);
     if (!NT_SUCCESS(Status)) {
@@ -1365,9 +1348,9 @@ NTSTATUS WlanCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *Init)
     NetAdapterSetPermanentLinkLayerAddress(Adapter, &Address);
     NetAdapterSetCurrentLinkLayerAddress(Adapter, &Address);
 
-    // 1x1 VHT80 MCS9 (433.3 Mb/s) is the fastest link the radio can make.
+    // 802.11a/g is the fastest link the station core negotiates.
     NET_ADAPTER_LINK_LAYER_CAPABILITIES LinkLayer;
-    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&LinkLayer, 433300000ULL, 433300000ULL);
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&LinkLayer, 54000000ULL, 54000000ULL);
     NetAdapterSetLinkLayerCapabilities(Adapter, &LinkLayer);
     NetAdapterSetLinkLayerMtuSize(Adapter, 1500);
     NET_ADAPTER_TX_CAPABILITIES Tx;
@@ -1381,7 +1364,10 @@ NTSTATUS WlanCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *Init)
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
+    KIRQL Irql;
+    KeAcquireSpinLock(&Wlan->OutboxLock, &Irql);
     Wlan->Adapter = Adapter;
+    KeReleaseSpinLock(&Wlan->OutboxLock, Irql);
     Wlan->PortId = WifiAdapterGetPortId(Adapter);
     WlanLockCore(Wlan);
     StationSetPort(&Wlan->Front.Station, (uint16_t)Wlan->PortId);
@@ -1437,6 +1423,7 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WLAN_DEVICE *Wlan = WlanContext(Device);
     Wlan->Device = Device;
     KeInitializeSpinLock(&Wlan->OutboxLock);
+    KeInitializeSpinLock(&Wlan->ProviderLock);
     KeInitializeDpc(&Wlan->ServiceDpc, WlanServiceDpc, Wlan);
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
     Attributes.ParentObject = Device;
@@ -1476,21 +1463,25 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         .StallUs = PlatformStallUs, .NowUs = PlatformNowUs, .EmiWrite = PlatformEmiWrite,
         .SetInterrupt = PlatformSetInterrupt, .FwdlFailureDiag = PlatformFwdlFailureDiag};
     Wlan->FrontOs = (FRONT_OS){
-        .Context = Wlan, .MarkerRead = OsMarkerRead, .MarkerWrite = OsMarkerWrite,
-        .MarkerDelete = OsMarkerDelete, .RecordStart = OsRecordStart, .OpenProvider = OsOpenProvider,
+        .Context = Wlan, .RecordStart = OsRecordStart, .OpenProvider = OsOpenProvider,
         .QueryInterface = OsQueryInterface, .CreateDma = OsCreateDma, .Acquire = OsAcquire,
         .ReleaseLease = OsReleaseLease, .LoadFirmware = OsLoadFirmware, .AddressLoad = OsAddressLoad,
         .AddressStore = OsAddressStore, .Random = OsRandom, .LockCore = OsLockCore, .UnlockCore = OsUnlockCore};
     Wlan->StationOs = (STATION_OS){
-        .Context = Wlan, .Complete = StaComplete, .Indicate = StaIndicate, .Receive = StaReceive,
-        .TransmitReady = StaTransmitReady, .Link = StaLink, .Record = StaRecord, .Fault = StaFault};
+        .Context = Wlan, .NowUs = PlatformNowUs, .Complete = StaComplete, .Indicate = StaIndicate, .Receive = StaReceive,
+        .ReceiveFull = StaReceiveFull, .TransmitReady = StaTransmitReady, .Link = StaLink, .Record = StaRecord,
+        .Fault = StaFault};
     FrontInit(&Wlan->Front, &Wlan->FrontOs, Wlan->Core, &Wlan->Platform, &Wlan->StationOs);
 
     // No S0 idle: without wake-on-WLAN an idle D3 would drop the association.
     WIFI_DEVICE_CONFIG Config;
     WIFI_DEVICE_CONFIG_INIT(&Config, WDI_VERSION_LATEST, WlanSendCommand, WlanCreateAdapter,
                             WlanCreateWifiDirectDevice);
-    return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(WifiDeviceInitialize(Device, &Config)));
+    Status = WifiDeviceInitialize(Device, &Config);
+    if (Status == STATUS_SUCCESS) {
+        StationSetWdiVersion(WifiDeviceGetOsWdiVersion(Device));
+    }
+    return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Object, PUNICODE_STRING Path)

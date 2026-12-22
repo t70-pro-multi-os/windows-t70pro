@@ -16,12 +16,6 @@
 #include "DataFrame.h"
 #include "Front.h"
 
-/* build.py defines this to 1 when MTK_WLAN_PLATFORM carries the lease EMI
- * window (EmiOffset, EmiBytes). */
-#ifndef MTK_WLAN_FRONT_PLATFORM_EMI
-#define MTK_WLAN_FRONT_PLATFORM_EMI 0
-#endif
-
 #define WLAN_POOL_TAG 'nlWM'
 #define WLAN_RX_SLOTS 32U
 #define WLAN_OUTBOX_BYTES 0x10000U
@@ -32,10 +26,7 @@
 
 /* Deferred passive work. */
 #define WLAN_WORK_RECORD 0x1L
-#define WLAN_WORK_FAULT 0x2L
-#define WLAN_WORK_REVOKED 0x4L
-#define WLAN_WORK_INTERRUPT_ON 0x8L
-#define WLAN_WORK_INTERRUPT_OFF 0x10L
+#define WLAN_WORK_FAILED 0x2L       /* core fault or revoked lease */
 
 typedef struct {
     USHORT Bytes;
@@ -55,6 +46,7 @@ typedef struct {
 
     // WCN0 and its lease.
     WDFIOTARGET Target;
+    KSPIN_LOCK ProviderLock;
     PDEVICE_OBJECT Provider;
     MTK_CONN_WLAN_INTERFACE Conn;
     BOOLEAN ConnHeld;
@@ -64,7 +56,6 @@ typedef struct {
     volatile UCHAR *Window;         // lease aperture while the core may use it
     BOOLEAN Removed;                // surprise removal or provider loss
 
-    PDMA_ADAPTER DmaAdapter;
     PUCHAR Firmware;
     SIZE_T FirmwareBytes;
     ULONG FirmwareAdie;
@@ -77,7 +68,6 @@ typedef struct {
     WDFTIMER RecordTimer;
     WDFWORKITEM Worker;
     volatile LONG Work;
-    BOOLEAN WantInterrupt;
 
     // Completions and indications queued under CoreLock, delivered after it.
     KSPIN_LOCK OutboxLock;
@@ -86,13 +76,14 @@ typedef struct {
     DECLSPEC_ALIGN(8) UCHAR Outbox[WLAN_OUTBOX_BYTES];
 
     // Station adapter and queues.
-    NETADAPTER Adapter;
+    NETADAPTER Adapter;             // under OutboxLock
     ULONG PortId;
     BOOLEAN CapabilitiesSet;
     NETPACKETQUEUE TxQueue, RxQueue;
     volatile LONG TxNotify, RxNotify;
     BOOLEAN TxKick, RxKick;         // under CoreLock
     ULONG RxHead, RxCount;          // under CoreLock
+    BOOLEAN RxHeld;                 // the core waits for a free slot; under CoreLock
     WLAN_RX_SLOT Rx[WLAN_RX_SLOTS];
 } WLAN_DEVICE;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_DEVICE, WlanContext)
@@ -112,9 +103,8 @@ VOID WlanUnlockCoreAndFlush(WLAN_DEVICE *Wlan);
 /* Datapath.c */
 EVT_NET_ADAPTER_CREATE_TXQUEUE WlanCreateTxQueue;
 EVT_NET_ADAPTER_CREATE_RXQUEUE WlanCreateRxQueue;
-/* STATION_OS.Receive, under CoreLock. */
+/* STATION_OS.Receive and ReceiveFull, under CoreLock. */
 BOOLEAN WlanQueueReceive(WLAN_DEVICE *Wlan, const UCHAR *Frame, ULONG Bytes);
-/* After CoreLock is dropped: notify queues whose kick flag was set. */
-VOID WlanKickQueues(WLAN_DEVICE *Wlan, BOOLEAN Tx, BOOLEAN Rx);
+BOOLEAN WlanReceiveFull(WLAN_DEVICE *Wlan);
 
 #endif

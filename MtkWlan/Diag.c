@@ -31,7 +31,7 @@ uint32_t MtkWlanDiagSerialize(const MTK_WLAN_DIAG *Diag, uint64_t NowUs, uint8_t
     PUT(Disconnects); PUT(LastStatusCode); PUT(LastReasonCode); PUT(LastConnectStatus);
     PUT(LastFailedPhase); PUT(SaeSent); PUT(SaeReceived); PUT(Interrupts); PUT(Services);
     PUT(TxPackets); PUT(RxPackets); PUT(TxDrops); PUT(RxDrops); PUT(TxErrors); PUT(RadioOn);
-    PUT(PowerMode); PUT(Connected); PUT(DState); PUT(DStatus); PUT(KeysSet); PUT(KeyFailures);
+    PUT(Reserved); PUT(Connected); PUT(DState); PUT(DStatus); PUT(KeysSet); PUT(KeyFailures);
     PUT(Commands);
     Put(Out, offsetof(MTK_WLAN_DIAG, WrittenUs), NowUs, 8);
     return sizeof(MTK_WLAN_DIAG);

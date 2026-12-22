@@ -1,8 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Front.h"
 
-#define ATTEMPT_MARK 0x100U
-
 static void Zero(void *Data, size_t Bytes)
 {
     volatile uint8_t *P = Data;
@@ -43,38 +41,6 @@ static int32_t CoreStatus(MTK_WLAN_STATUS Status)
     default:
         return FRONT_STATUS_IO_DEVICE_ERROR;
     }
-}
-
-/* ---- Start attempt marker (same convention as MtkBtif) ------------------ */
-
-static void Mark(FRONT *Front, uint32_t Stage)
-{
-    Front->Stage = Stage;
-    if (Front->Attempt) {
-        Front->Os->MarkerWrite(Front->Os->Context, ATTEMPT_MARK | Stage);
-    }
-}
-
-static void AttemptOpen(FRONT *Front, uint32_t Stage)
-{
-    Front->Attempt = true;
-    Mark(Front, Stage);
-}
-
-/* Record how the attempt ended, then delete its marker. A failure records
- * the stage it failed in; Done records a completed start. */
-static void AttemptClose(FRONT *Front, int32_t Status, uint32_t Detail, bool Done)
-{
-    if (!Front->Attempt) {
-        return;
-    }
-    if (Status != FRONT_STATUS_SUCCESS) {
-        Front->Os->RecordStart(Front->Os->Context, Front->Stage, Status, Detail);
-    } else if (Done) {
-        Front->Os->RecordStart(Front->Os->Context, MtkWlanFrontStarted, Status, Detail);
-    }
-    Front->Attempt = false;
-    Front->Os->MarkerDelete(Front->Os->Context);
 }
 
 /* ---- Addresses ---------------------------------------------------------- */
@@ -122,7 +88,6 @@ static void ChooseAddress(FRONT *Front)
 void FrontAdapterAddress(FRONT *Front, uint8_t Address[MTK_WLAN_ETH_ALEN])
 {
     ChooseAddress(Front);
-    Front->AddressFixed = true;
     Copy(Address, Front->Address, MTK_WLAN_ETH_ALEN);
 }
 
@@ -149,17 +114,11 @@ bool FrontRunning(const FRONT *Front)
 int32_t FrontPrepare(FRONT *Front)
 {
     const FRONT_OS *Os = Front->Os;
-    uint32_t Previous = 0, Detail = 0;
-    if (Os->MarkerRead(Os->Context, &Previous) && Previous != 0) {
-        /* Preserve the previous attempt for diagnostics and start a new
-         * attempt. A marker can survive an ordinary reset or power loss. */
-        Os->RecordStart(Os->Context, MtkWlanFrontInterrupted, FRONT_STATUS_REQUEST_ABORTED, Previous);
-    }
-    AttemptOpen(Front, MtkWlanFrontProvider);
-    int32_t Status = Front->Prepared || !Front->DmaQuiesced ?
-        FRONT_STATUS_INVALID_DEVICE_STATE : Os->OpenProvider(Os->Context);
+    uint32_t Detail = 0;
+    Front->Stage = MtkWlanFrontProvider;
+    int32_t Status = Front->Prepared ? FRONT_STATUS_INVALID_DEVICE_STATE : Os->OpenProvider(Os->Context);
     if (Status == FRONT_STATUS_SUCCESS) {
-        Mark(Front, MtkWlanFrontInterface);
+        Front->Stage = MtkWlanFrontInterface;
         Status = Os->QueryInterface(Os->Context);
         Front->Diag.InterfaceStatus = (uint32_t)Status;
         if (Status != FRONT_STATUS_SUCCESS) {
@@ -170,16 +129,13 @@ int32_t FrontPrepare(FRONT *Front)
         }
     }
     if (Status == FRONT_STATUS_SUCCESS) {
-        Mark(Front, MtkWlanFrontDma);
-        Detail = MtkWlanCoreDmaBytes();
-        Status = Os->CreateDma(Os->Context, Detail, &Front->Dma);
-        if (Status == FRONT_STATUS_SUCCESS && (!Front->Dma.Va || Front->Dma.Bytes < Detail ||
-                                               Front->Dma.Bus + Front->Dma.Bytes > 0x100000000ULL)) {
-            Status = FRONT_STATUS_INSUFFICIENT_RESOURCES;
-        }
+        Front->Stage = MtkWlanFrontDma;
+        Status = Os->CreateDma(Os->Context, MtkWlanCoreDmaBytes(), &Front->Dma, &Detail);
     }
     Front->Prepared = Status == FRONT_STATUS_SUCCESS;
-    AttemptClose(Front, Status, Detail, false);
+    if (!Front->Prepared) {
+        Os->RecordStart(Os->Context, Front->Stage, Status, Detail);
+    }
     return Status;
 }
 
@@ -197,20 +153,23 @@ static int32_t StopCore(FRONT *Front, bool RegistersAccessible)
     }
     MTK_WLAN_STATUS Status = MtkWlanCoreStop(Front->Core);
     Front->DmaQuiesced = MtkWlanCoreDmaQuiesced(Front->Core);
+    Front->ResetRequested |= MtkWlanCoreResetRequested(Front->Core);
     if (Front->DmaQuiesced) {
         Front->CoreInitialized = false;
     }
     return CoreStatus(Status);
 }
 
-static void EndLease(FRONT *Front, bool FirmwareReset)
+/* Stock resets the chip after a failed start, run or stop. CONN does it
+ * before the next WLAN lease, also when the DMA stop was not verified, so
+ * nothing of a lease outlives it here. */
+static void EndLease(FRONT *Front)
 {
     if (Front->Leased) {
-        Front->Os->ReleaseLease(Front->Os->Context, Front->DmaQuiesced, FirmwareReset);
-        Front->Leased = false;
-        Front->CoreInitialized = false;
-        Front->Revoked = false;
+        Front->Os->ReleaseLease(Front->Os->Context, Front->DmaQuiesced, Front->ResetRequested);
     }
+    Front->Leased = Front->CoreInitialized = Front->Revoked = Front->ResetRequested = false;
+    Front->DmaQuiesced = true;
 }
 
 int32_t FrontD0Entry(FRONT *Front)
@@ -222,15 +181,14 @@ int32_t FrontD0Entry(FRONT *Front)
     Front->StartCleanupStatus = FRONT_STATUS_PENDING; /* no start unwind ran */
     Front->CoreDetail = 0;
     Front->Diag.CoreStage = MtkWlanStageNone;
-    AttemptOpen(Front, MtkWlanFrontLease);
-    int32_t Status = !Front->Prepared || Front->Leased || Front->Running || !Front->DmaQuiesced ?
+    Front->Stage = MtkWlanFrontLease;
+    int32_t Status = !Front->Prepared || Front->Leased || Front->Running ?
         FRONT_STATUS_INVALID_DEVICE_STATE : Os->Acquire(Os->Context, &Adie);
     Front->Diag.LeaseStatus = (uint32_t)Status;
     if (Status == FRONT_STATUS_SUCCESS) {
         Front->Leased = true;
-        Front->Revoked = false;
-        Front->Adie = Front->Diag.Adie = Adie;
-        Mark(Front, MtkWlanFrontFirmware);
+        Front->Diag.Adie = Adie;
+        Front->Stage = MtkWlanFrontFirmware;
         Detail = Adie;
         Status = Adie == 0x6631U || Adie == 0x6635U ?
             Os->LoadFirmware(Os->Context, Adie, &Image, &ImageBytes) : FRONT_STATUS_DEVICE_NOT_READY;
@@ -240,7 +198,7 @@ int32_t FrontD0Entry(FRONT *Front)
     }
     if (Status == FRONT_STATUS_SUCCESS) {
         /* The aperture comes from this lease: start from a fresh core. */
-        Mark(Front, MtkWlanFrontCoreInit);
+        Front->Stage = MtkWlanFrontCoreInit;
         Detail = 0;
         Zero(Front->Core, MtkWlanCoreBytes());
         MTK_WLAN_STATUS Core = MtkWlanCoreInit(Front->Core, Front->Platform,
@@ -250,7 +208,7 @@ int32_t FrontD0Entry(FRONT *Front)
         Front->CoreInitialized = Status == FRONT_STATUS_SUCCESS;
     }
     if (Status == FRONT_STATUS_SUCCESS) {
-        Mark(Front, MtkWlanFrontCoreStart);
+        Front->Stage = MtkWlanFrontCoreStart;
         uint32_t Stage = MtkWlanStageNone, CoreDetail = 0;
         MTK_WLAN_CAPABILITIES Caps;
         Zero(&Caps, sizeof(Caps));
@@ -272,7 +230,7 @@ int32_t FrontD0Entry(FRONT *Front)
         }
     }
     if (Status == FRONT_STATUS_SUCCESS) {
-        Mark(Front, MtkWlanFrontAddress);
+        Front->Stage = MtkWlanFrontAddress;
         ChooseAddress(Front);
         Os->LockCore(Os->Context);
         Front->Running = true;
@@ -290,30 +248,22 @@ int32_t FrontD0Entry(FRONT *Front)
         Front->Diag.Starts++;
         Front->Diag.DState = 1;
         Front->Diag.DStatus = 0;
-        AttemptClose(Front, Status, Adie, true);
+        Os->RecordStart(Os->Context, MtkWlanFrontStarted, Status, Adie);
         return Status;
     }
     Front->Diag.StartFailures++;
     Front->Diag.DState = 1;
     Front->Diag.DStatus = (uint32_t)Status;
-    /* wlanAdapterStart requests chip reset on driver-own and FWDL failure.
-     * CONN performs it before the next WLAN lease once all clients stop. */
-    const uint32_t Stage = Front->Diag.CoreStage;
-    const bool FirmwareReset = !Front->Revoked && Status != FRONT_STATUS_DEVICE_REMOVED &&
-        (Stage == MtkWlanStageDriverOwn || Stage == MtkWlanStageDmaInit ||
-         (Stage >= MtkWlanStageFirmwareDownload && Stage <= MtkWlanStageFirmwareReady));
     Front->StartCleanupStatus = StopCore(Front, !Front->Revoked);
-    EndLease(Front, FirmwareReset);
-    AttemptClose(Front, Status, Detail, false);
+    EndLease(Front);
+    Os->RecordStart(Os->Context, Front->Stage, Status, Detail);
     return Status;
 }
 
 int32_t FrontD0Exit(FRONT *Front, uint32_t TargetState)
 {
-    AttemptClose(Front, FRONT_STATUS_REQUEST_ABORTED, TargetState, false);
     int32_t Status = StopCore(Front, !Front->Revoked);
-    EndLease(Front, false);
-    Front->Faulted = false;
+    EndLease(Front);
     Front->Diag.DState = (uint8_t)TargetState;
     Front->Diag.DStatus = (uint32_t)Status;
     return Status;
@@ -333,17 +283,22 @@ int32_t FrontRevoke(FRONT *Front, bool RegistersAccessible)
     return Front->DmaQuiesced ? FRONT_STATUS_SUCCESS : Status;
 }
 
-void FrontStopFaulted(FRONT *Front)
+bool FrontFailed(FRONT *Front)
 {
-    Front->Faulted = true;
-    (void)StopCore(Front, !Front->Revoked);
+    if (!Front->Leased) {               /* D0 exit came first */
+        return false;
+    }
+    const bool Faulted = StationFaulted(&Front->Station);
+    if (Faulted) {
+        (void)StopCore(Front, !Front->Revoked);
+    }
+    return Faulted || Front->Revoked;
 }
 
 int32_t FrontRelease(FRONT *Front)
 {
-    AttemptClose(Front, FRONT_STATUS_REQUEST_ABORTED, 0, false);
     int32_t Status = StopCore(Front, !Front->Revoked);
-    EndLease(Front, false);
+    EndLease(Front);
     Front->Prepared = false;
     return Status;
 }
@@ -353,13 +308,14 @@ void FrontService(FRONT *Front, uint32_t InterruptStatus)
     if (FrontRunning(Front)) {
         Front->Diag.Services++;
         (void)MtkWlanCoreService(Front->Core, InterruptStatus);
+        StationAdvance(&Front->Station);
     }
 }
 
-void FrontTick(FRONT *Front, uint64_t NowUs)
+void FrontTick(FRONT *Front)
 {
     if (FrontRunning(Front)) {
         MtkWlanCoreTick(Front->Core);
-        StationTick(&Front->Station, NowUs);
+        StationTick(&Front->Station);
     }
 }

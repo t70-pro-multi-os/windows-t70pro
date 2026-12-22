@@ -20,20 +20,15 @@
 /* WDI_MESSAGE_HEADER: PortId, Reserved, Status, TransactionId, IhvSpecificId. */
 #define STATION_HEADER_BYTES 16U
 #define STATION_MAX_CANDIDATES 8U
-#define STATION_MAX_IES 768U
+#define STATION_BSS_ASSOC_IES 256U
 #define STATION_MAX_BSS_FRAME 2304U
 #define STATION_MAX_SAE_BODY 1024U
 #define STATION_BSS_BATCH_BYTES 12288U
-#define STATION_MAX_EXEMPTIONS 8U
 #define STATION_MAX_INDICATION (STATION_HEADER_BYTES + STATION_BSS_BATCH_BYTES + 3072U)
-
-/* DOT11_EXEMPT_* (windot11.h), the NetAdapter Wi-Fi exemption action. */
-#define STATION_EXEMPT_NONE 0U
-#define STATION_EXEMPT_ALWAYS 1U
-#define STATION_EXEMPT_NO_PAIRWISE_KEY 2U
 
 typedef struct {
     void *Context;
+    uint64_t (*NowUs)(void *Context);
     /* M3 for Request. Bytes is what was written to the request buffer;
      * BytesNeeded is nonzero only with NDIS_STATUS_BUFFER_OVERFLOW. */
     void (*Complete)(void *Context, void *Request, int32_t Status, uint32_t Bytes, uint32_t BytesNeeded);
@@ -41,6 +36,8 @@ typedef struct {
     void (*Indicate)(void *Context, uint16_t MessageId, const uint8_t *Message, uint32_t Bytes);
     /* 802.11 data frame for the RX ring; false when the glue had no room. */
     bool (*Receive)(void *Context, const uint8_t *Frame, uint32_t Bytes);
+    /* It has none for the next frame: service the core again when it has. */
+    bool (*ReceiveFull)(void *Context);
     /* TX slots were freed after a refused transmit. */
     void (*TransmitReady)(void *Context);
     void (*Link)(void *Context, bool Up, uint32_t TxRateKbps);
@@ -53,11 +50,7 @@ typedef struct {
 typedef enum {
     StationLinkIdle = 0,
     StationLinkJoining,         /* MtkWlanConnect issued, waiting for the core */
-    StationLinkSaeCommit,       /* SAE: waiting for the OS commit, or the AP's commit */
-    StationLinkSaeConfirm,      /* SAE: waiting for the OS confirm, or the AP's confirm */
-    StationLinkAssociating,     /* SAE done, MtkWlanAssociate issued */
-    StationLinkConnected,
-    StationLinkDisconnecting
+    StationLinkConnected
 } STATION_LINK;
 
 typedef struct {
@@ -72,18 +65,14 @@ typedef struct {
 typedef struct {
     uint8_t Bssid[MTK_WLAN_ETH_ALEN];
     MTK_WLAN_CHANNEL Channel;
+    int8_t RssiDbm;
     uint16_t BeaconInterval, Capability;
-    uint16_t IeBytes;
-    uint8_t Ies[STATION_MAX_IES];
+    uint16_t IeBytes, AssocIeBytes;
+    uint8_t Ies[MTK_WLAN_MAX_IES];
+    uint8_t AssocIes[STATION_BSS_ASSOC_IES];    /* association request IEs for this BSS only */
     bool HavePmkid;
     uint8_t Pmkid[16];
 } STATION_CANDIDATE;
-
-typedef struct {
-    uint16_t Ethertype;
-    uint16_t Direction;         /* WDI exemption packet type: 1 receive, 2 send, 3 both */
-    uint16_t Action;            /* DOT11_EXEMPT_* */
-} STATION_EXEMPTION;
 
 typedef struct {
     const STATION_OS *Os;
@@ -92,29 +81,29 @@ typedef struct {
     uint16_t PortId;                /* WiFiCx port of the station adapter */
     MTK_WLAN_EVENTS Events;
     MTK_WLAN_CAPABILITIES Caps;
-    uint8_t Address[MTK_WLAN_ETH_ALEN];
     bool Running;
     bool Faulted;
 
     /* Settings that outlive a core start. */
     bool RadioOn;                   /* software radio state wanted by the OS */
-    MTK_WLAN_POWER_MODE PowerMode;
-    bool AutoPowerSave;
-    char Country[2];
-    bool CountrySet;
+    bool AddressSet;                /* the OS chose Address */
+    uint32_t ConnectionQuality;     /* WDI_CONNECTION_QUALITY_HINT */
+    uint8_t Address[MTK_WLAN_ETH_ALEN];
+    uint32_t Filter;                /* MTK_WLAN_FILTER_* */
+    uint32_t MulticastCount;        /* may exceed the list below */
+    uint8_t Multicast[MTK_WLAN_MAX_MULTICAST][MTK_WLAN_ETH_ALEN];
 
-    /* Tasks. */
-    STATION_TASK Scan, Connect, Disconnect, Reset, Radio;
-    uint64_t NowUs;
+    /* Tasks. Leave is a disconnect, dot11 reset or radio state change, which
+     * completes after the link ended. */
+    STATION_TASK Scan, Connect, Leave;
     uint64_t ScanFlushUs;           /* BSS batch flush time */
     uint64_t ConnectDeadlineUs;
     MTK_WLAN_SCAN_REQUEST ScanRequest;
     uint8_t ScanIes[600];
     uint8_t ScanRepeats;
-    bool ScanAgain;
+    bool ScanDue;
     bool CancelConnect;
     bool TryNextCandidate;
-    bool RequestSae;
     bool PmkidAttempt;
     bool HavePreviousBssid;
     uint32_t BssBatchCount;
@@ -131,32 +120,36 @@ typedef struct {
     uint32_t PairwiseCipher, GroupCipher, GroupManagementCipher, Akm;
     bool Mfp;
     uint16_t AssocIeBytes;
-    uint8_t AssocIes[STATION_MAX_IES];
+    uint8_t AssocIes[MTK_WLAN_MAX_ASSOC_IES];
     uint8_t Bssid[MTK_WLAN_ETH_ALEN];       /* attempt or association */
     uint8_t PreviousBssid[MTK_WLAN_ETH_ALEN];
     MTK_WLAN_CHANNEL Channel;
+    uint16_t BeaconInterval;
     bool Secured;                   /* cipher in use: unprotected data is dropped */
     bool PortOpen;
     bool PairwiseKey;
-    int8_t RssiDbm;
+    uint8_t LinkQuality;            /* last indicated */
     uint32_t TxRateKbps;
 
-    /* SAE frames waiting for the join to finish. */
-    bool SaePending;
+    /* SAE: the OS makes the frames, the station sends and resends them. */
+    bool Sae;                       /* this join runs the exchange */
+    bool SaePending;                /* waits for the channel or a TX slot */
+    uint8_t SaeSends;
+    uint64_t SaeDueUs;              /* resend time, 0 when no answer is due */
     uint16_t SaeTransaction, SaeStatusCode, SaeBytes;
     uint8_t SaeBody[STATION_MAX_SAE_BODY];
 
-    STATION_EXEMPTION Exemptions[STATION_MAX_EXEMPTIONS];
-    uint32_t ExemptionCount;
-
     bool TxBlocked;
+    uint64_t StartUs, GroupSent, GroupReceived;
     uint8_t Frame[2400];            /* data frame conversion */
     uint8_t Message[STATION_MAX_INDICATION];
 } STATION;
 
+/* The TLV version of the OS (WifiDeviceGetOsWdiVersion). */
+void StationSetWdiVersion(uint32_t Version);
 void StationInit(STATION *Station, const STATION_OS *Os, MTK_WLAN_DIAG *Diag);
 const MTK_WLAN_EVENTS *StationEvents(STATION *Station);
-/* The core started; applies radio, power and country, link down. */
+/* The core started, link down; applies the settings that outlive a start. */
 void StationStarted(STATION *Station, MTK_WLAN_CORE *Core, const MTK_WLAN_CAPABILITIES *Caps,
                     const uint8_t Address[MTK_WLAN_ETH_ALEN]);
 /* The core is about to stop (D0 exit, revoke, fault): fail every task with
@@ -170,7 +163,10 @@ void StationSetPort(STATION *Station, uint16_t PortId);
  * of reply. Completes it through STATION_OS.Complete exactly once. */
 void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t *Buffer,
                     uint32_t InBytes, uint32_t OutBytes);
-void StationTick(STATION *Station, uint64_t NowUs);
+/* After each core service: starts what waited for the core. */
+void StationAdvance(STATION *Station);
+/* After each core tick. */
+void StationTick(STATION *Station);
 
 /* 802.11 data frame from the TX ring. MtkWlanOk: consumed (sent or
  * dropped); MtkWlanBusy: retry after TransmitReady. */

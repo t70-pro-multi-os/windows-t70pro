@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host tests of the MtkWlan station core against an emulated CONN/WFDMA and
-firmware, and an ARM64 kernel-mode compile of every core source with the WDK.
-No device, packaging or installation."""
+firmware and of the front end above it, and an ARM64 kernel-mode compile of
+every core source with the WDK. No device, packaging or installation."""
 import argparse
 import json
 import os
@@ -27,22 +27,28 @@ def run(*command):
     subprocess.run([str(arg) for arg in command], check=True)
 
 
+def host_test(work, name, sources, *arguments, compiler=os.environ.get("CC", "cc"), flags=()):
+    binary = work / name
+    run(compiler, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+        "-I", HERE, "-I", HERE / "Core", "-I", TESTS, *flags, *sources, "-o", binary)
+    run(binary, *arguments)
+
+
 def host_tests(work, images, firmware_only):
-    binary = work / "wlan-core-test"
-    run(os.environ.get("CC", "cc"), "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-        "-Wno-unused-parameter", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-        "-I", HERE, "-I", HERE / "Core", "-I", TESTS,
-        *(firmware_sources() if firmware_only else CORE), TESTS / "ConnModel.c", TESTS / "ModelRom.c",
-        *([TESTS / "FirmwareDownloadTest.c"] if firmware_only else [TESTS / "ModelRam.c", TESTS / "WlanCoreTest.c"]),
-        "-o", binary)
-    run(binary, *images)
-    if not firmware_only:
-        recovery = work / "wlan-front-recovery-test"
-        run(os.environ.get("CC", "cc"), "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-ffunction-sections",
-            "-fdata-sections", "-Wl,--gc-sections", HERE / "Front.c",
-            TESTS / "FrontRecoveryTest.c", "-o", recovery)
-        run(recovery)
+    model = [TESTS / "ConnModel.c", TESTS / "ModelRom.c"]
+    if firmware_only:
+        host_test(work, "firmware", [*firmware_sources(), *model, TESTS / "FirmwareDownloadTest.c"], *images)
+        return
+    host_test(work, "core", [*CORE, *model, TESTS / "ModelRam.c", TESTS / "WlanCoreTest.c"], *images)
+    host_test(work, "front", [HERE / "Front.c", TESTS / "FrontRecoveryTest.c"])
+    host_test(work, "reserved", [HERE / "ReservedMemory.c", TESTS / "ReservedMemoryTest.c"])
+    # The WDK's own WDI structures; Tests/Wdk supplies the types below them.
+    wdk = [WDK / f"Include/{VERSION}/km/wlan/2.0", WDK / f"Include/{VERSION}/km",
+           WDK / f"Include/{VERSION}/shared", SDK / f"Include/{VERSION}/shared"]
+    host_test(work, "station", [HERE / "Station.c", HERE / "DataFrame.c", TESTS / "StationTest.c"], compiler="clang",
+              flags=["-fms-extensions", "-DWIFICX_TEMPORARY_REMOVED_FOR_USERMODE", "-I", TESTS / "Wdk",
+                     *[part for folder in wdk for part in ("-isystem", folder)]])
 
 
 def firmware_sources():

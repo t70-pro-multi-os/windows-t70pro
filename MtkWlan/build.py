@@ -27,8 +27,8 @@ NETCX = "2.5"
 WIFICX = "1.2"
 DEFAULT_FIRMWARE = ROOT.parent / "analysis/stock-binaries/vendor_a_firmware"
 FIRMWARE = ("WIFI_RAM_CODE_soc2_2_1d_1.bin", "WIFI_RAM_CODE_soc2_2_1e_1.bin")
-FRONT = ["Driver.c", "Datapath.c", "Front.c", "Station.c", "WdiTlv.c", "WdiAlloc.cpp", "DataFrame.c", "Diag.c"]
-STUB_CORE = PORT / "Tests/Frontend/StubCore.c"
+FRONT = ["Driver.c", "Datapath.c", "Front.c", "Station.c", "WdiAlloc.cpp", "DataFrame.c", "Diag.c",
+         "ReservedMemory.c"]
 INF = PORT / "MtkWlan.inf"
 
 
@@ -38,15 +38,7 @@ def run(*command):
 
 def core_sources():
     """The station core, by glob, so the build follows the core's file set."""
-    found = sorted(PORT.glob("Wlan*.c")) + sorted((PORT / "Core").glob("*.c"))
-    return found
-
-
-def platform_has_emi_window():
-    """True when MTK_WLAN_PLATFORM carries the lease EMI window fields."""
-    header = (PORT / "WlanCore.h").read_text()
-    match = re.search(r"typedef struct \{(.*?)\} MTK_WLAN_PLATFORM;", header, re.S)
-    return bool(match and re.search(r"\bEmiOffset;", match.group(1)) and re.search(r"\bEmiBytes;", match.group(1)))
+    return sorted((PORT / "Core").glob("*.c"))
 
 
 def check_inf():
@@ -57,7 +49,7 @@ def check_inf():
     install = inf["Install.NT"]
     expected = {
         "Class": inf["Version"]["Class"] == "Net",
-        "DriverVer": inf["Version"]["DriverVer"] == "12/21/2026,0.1.0.11",
+        "DriverVer": inf["Version"]["DriverVer"] == "12/22/2026,0.1.0.12",
         "PnpLockdown": inf["Version"]["PnpLockdown"] == "1",
         "Models": inf["Models.NTarm64.10.0...26100"]["%Description%"] == r"Install,ACPI\HANA67B0",
         "SourceDisksFiles": set(inf["SourceDisksFiles"]) == files,
@@ -82,7 +74,7 @@ def verify_driver(image, link_map):
     info = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", str(image)], text=True)
     required = ("IMAGE_FILE_MACHINE_ARM64", "IMAGE_SUBSYSTEM_NATIVE",
                 "IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER", "WdfVersionBind", "WdfVersionBindClass",
-                "IoGetDriverDirectory", "ZwReadFile", "ZwFlushKey", "KeStallExecutionProcessor")
+                "IoGetDriverDirectory", "ZwReadFile", "KeStallExecutionProcessor")
     missing = [field for field in required if field not in info]
     if missing:
         raise ValueError(f"Unexpected ARM64 KMDF driver imports or PE flags: {missing}")
@@ -131,13 +123,7 @@ def main():
         if not (args.firmware_dir / name).is_file():
             parser.error(f"stock firmware missing: {args.firmware_dir / name}")
     inf_checks = check_inf()
-    emi_window = platform_has_emi_window()
     cores = core_sources()
-    stub = not cores
-    if stub:
-        # Build proof only: the station core is not in the tree yet. The stub
-        # answers every core call with MtkWlanNotReady.
-        cores = [STUB_CORE]
     includes = [KM_INCLUDE, WDK / f"Include/{VERSION}/shared", SDK / f"Include/{VERSION}/shared",
                 SDK / f"Include/{VERSION}/ucrt", SDK / f"Include/{VERSION}/um",
                 next((TOOLCHAIN / "msvc-crt-headers").rglob("excpt.h")).parent, KMDF_INCLUDE,
@@ -179,7 +165,6 @@ def main():
                  "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33",
                  "/DNET_VERSION_MAJOR=2", "/DNET_VERSION_MINOR=5",
                  "/DWIFI_VERSION_MAJOR=1", "/DWIFI_VERSION_MINOR=2",
-                 f"/DMTK_WLAN_FRONT_PLATFORM_EMI={1 if emi_window else 0}",
                  "/clang:-Wno-invalid-token-paste", "/clang:-Wno-nonportable-include-path",
                  "/clang:-Wno-ignored-attributes", "/clang:-Werror=incompatible-pointer-types",
                  "/clang:-ivfsoverlay", "/clang:" + str(overlay), "/I" + str(PORT),
@@ -219,9 +204,7 @@ def main():
             "hardware_id": r"ACPI\HANA67B0",
             "status": "ARM64 KMDF WiFiCx station driver linked, unsigned",
             "frameworks": {"KMDF": "1.33", "NetAdapterCx": NETCX, "WiFiCx": WIFICX},
-            "station_core": "stub (build proof only, no station core in the tree)" if stub else
-                            [str(path.relative_to(ROOT)) for path in cores],
-            "platform_emi_window": emi_window,
+            "station_core": [str(path.relative_to(ROOT)) for path in cores],
             "inf_checks": inf_checks,
             "files": {path.name: {"bytes": path.stat().st_size,
                                   "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -234,7 +217,7 @@ def main():
         }
         (package / "verification.json").write_text(json.dumps(report, indent=2) + "\n")
         shutil.copytree(package, out)
-    print(f"MtkWlan ARM64 WiFiCx driver linked{' with the stub core' if stub else ''}: {out}")
+    print(f"MtkWlan ARM64 WiFiCx driver linked: {out}")
 
 
 if __name__ == "__main__":
