@@ -7,7 +7,6 @@
 static NTSTATUS TestLinks(const GUID *,PDEVICE_OBJECT,ULONG,PWSTR *);
 static void TestFree(PVOID);
 static void TestUnicode(PUNICODE_STRING,PCWSTR);
-static NTSTATUS TestDelay(KPROCESSOR_MODE,BOOLEAN,PLARGE_INTEGER);
 static NTSTATUS TestRegisterNotify(IO_NOTIFICATION_EVENT_CATEGORY,ULONG,PVOID,PDRIVER_OBJECT,
     PDRIVER_NOTIFICATION_CALLBACK_ROUTINE,PVOID,PVOID *);
 static NTSTATUS TestUnregisterNotify(PVOID);
@@ -33,11 +32,9 @@ static NTSTATUS TestCloseKey(HANDLE);
 #undef IoGetDeviceInterfaces
 #undef ExFreePool
 #undef RtlInitUnicodeString
-#undef KeDelayExecutionThread
 #define IoGetDeviceInterfaces TestLinks
 #define ExFreePool TestFree
 #define RtlInitUnicodeString TestUnicode
-#define KeDelayExecutionThread TestDelay
 #undef KeGetCurrentIrql
 #define KeGetCurrentIrql() (PASSIVE_LEVEL)
 static ULONG MockT70Debug(ULONG Component, ULONG Level, PCSTR Format, ...) {
@@ -55,6 +52,7 @@ static ULONG MockT70Debug(ULONG Component, ULONG Level, PCSTR Format, ...) {
 #define RAW ((WDFCMRESLIST)0x15)
 #define TRANS ((WDFCMRESLIST)0x16)
 #define LOCK ((WDFWAITLOCK)0x20)
+#define PROVIDER_LOCK ((WDFWAITLOCK)0x23)
 #define TIMER ((WDFTIMER)0x21)
 #define IRQ ((WDFINTERRUPT)0x22)
 #define GATE ((WDFIOTARGET)0x25)
@@ -80,23 +78,28 @@ WDF_STRUCT_INFO WdfStructures;
 __declspec(dllexport) volatile ULONG MtkPmicWakeAssertionCount;
 
 static unsigned Failure,TargetCalls,OpenCalls,CloseCalls,Deletes,References,ReadCalls,ServiceCalls;
-static unsigned AcquireCalls,ReleaseCalls,DelayCalls,KeyCalls,HoldCalls,UnholdCalls,NotifyCalls;
+static unsigned AcquireCalls,ReleaseCalls,KeyCalls,HoldCalls,UnholdCalls,NotifyCalls;
 static unsigned TimerStarts,TimerStops,RouteBusy,ReleaseBusy,NotifyBusy,TranslatedCount;
-static unsigned DeviceFailureCalls;
-static ULONG DeviceFailureAction;
-static MALI_RESULT RouteResult=MaliOk;
+static MALI_RESULT RouteResult=MaliOk,ServiceResult=MaliOk;
 static uint32_t Root,LatchedAlarm,NextAlarm;
+static BOOLEAN RouteHeld;
+/* PNTF of RtcWake.asl: its memory (NGEN) outlives a firmware restart. */
+static uint32_t AmlGeneration;
+static unsigned AmlAlarms,RouteStarts;
+static BOOLEAN OldTable=TRUE;
 static uint32_t LastNotification,LastMarked;
 static unsigned MarkCalls,MarkBusy;
 static MALI_RESULT MarkResult=MaliOk;
 static uint16_t Keys;
-static BOOLEAN Locked,TimerQueued,LineAsserted,MultipleGate,NoKey,KeyBusy,MaskHeld;
+static BOOLEAN Locked,ProvidersLocked,TimerQueued,LineAsserted,MultipleGate,NoKey,KeyBusy,MaskHeld;
 static unsigned GateNotReady;
 static BOOLEAN MalformedNotify;
 static MALI_RESULT ReadResult;
 static BOOLEAN BatterySupported,BatteryAvailable,BatteryEnabled,BatteryIrq;
 static unsigned BatteryReadies,BatteryCloses,BatterySignals,BatteryAcks,BatteryAckBusy;
-static BOOLEAN BatteryFollowUp;
+static BOOLEAN BatteryFollowUp,BatteryLeft,LeaveAtQuery,LeaveAtAttach;
+static PMIC_PROVIDER ProviderContext[3];
+static unsigned QueryCloses;
 static uint32_t BatteryGeneration;
 static PDRIVER_NOTIFICATION_CALLBACK_ROUTINE BatteryPnp;
 static PVOID BatteryPnpContext;
@@ -196,13 +199,6 @@ static void TestUnicode(PUNICODE_STRING Link,PCWSTR Buffer)
   Link->Buffer=(PWSTR)Buffer;
 }
 
-static NTSTATUS TestDelay(KPROCESSOR_MODE Mode,BOOLEAN Alertable,PLARGE_INTEGER Delay)
-{
-  CHECK(Mode==KernelMode && !Alertable && Delay->QuadPart==WDF_REL_TIMEOUT_IN_MS(5));
-  ++DelayCalls;
-  return STATUS_SUCCESS;
-}
-
 MALI_RESULT MtkSpmRtcReadPmicEvents(MTK_RTC_PMIC_EVENTS *Events)
 {
   ++ReadCalls;
@@ -228,6 +224,7 @@ MALI_RESULT MtkSpmRtcAcquireEventRoute(MTK_RTC_PMIC_EVENTS *Events)
   ++AcquireCalls;
   if (RouteResult!=MaliOk) return RouteResult;
   if (RouteBusy) { --RouteBusy; return MaliBusy; }
+  RouteHeld=TRUE;
   *Events=(MTK_RTC_PMIC_EVENTS){.Generation=ROUTE};
   return MaliOk;
 }
@@ -237,6 +234,7 @@ MALI_RESULT MtkSpmRtcReleaseEventRoute(uint32_t Token,MTK_RTC_PMIC_EVENTS *Event
   CHECK(Token==ROUTE && !Locked && !Device.Online && !TimerQueued);
   ++ReleaseCalls;
   if (ReleaseBusy) { --ReleaseBusy; return MaliBusy; }
+  RouteHeld=FALSE;
   *Events=(MTK_RTC_PMIC_EVENTS){.Generation=ROUTE};
   return MaliOk;
 }
@@ -245,6 +243,8 @@ MALI_RESULT MtkSpmRtcServicePmicAlarm(uint32_t Token,MTK_RTC_PMIC_EVENTS *Events
 {
   CHECK(Token==ROUTE && Locked && MaskHeld);
   ++ServiceCalls;
+  if (ServiceResult!=MaliOk) return ServiceResult;
+  if (!RouteHeld) return MaliInvalid;
   uint32_t Flags=0;
   if (NextAlarm) {
     LatchedAlarm=NextAlarm;
@@ -323,7 +323,7 @@ MALI_RESULT MtkSpmBatteryTripAcknowledge(uint32_t Token,uint32_t Generation)
 
 static NTSTATUS NTAPI EnableBattery(PVOID Context,BOOLEAN Ready)
 {
-  CHECK(Context==(PVOID)BAT && !Locked && BatteryEnabled!=Ready);
+  CHECK(Context==(PVOID)BAT && !Locked && ProvidersLocked && !BatteryLeft && (Ready || BatteryEnabled));
   BatteryEnabled=Ready;
   if (Ready) ++BatteryReadies;
   else ++BatteryCloses;
@@ -332,20 +332,24 @@ static NTSTATUS NTAPI EnableBattery(PVOID Context,BOOLEAN Ready)
 
 static NTSTATUS NTAPI SignalBattery(PVOID Context,ULONG Causes)
 {
-  CHECK(Context==(PVOID)BAT && !Locked && BatteryEnabled && Causes==(BatteryGeneration==78?MTK_BATTERY_TRIP_HIGH:MTK_BATTERY_TRIP_LOW));
+  CHECK(Context==(PVOID)BAT && !Locked && ProvidersLocked && !BatteryLeft && BatteryEnabled && Causes==(BatteryGeneration==78?MTK_BATTERY_TRIP_HIGH:MTK_BATTERY_TRIP_LOW));
   ++BatterySignals;
   return STATUS_SUCCESS;
 }
 
 static void DropReference(PVOID Context)
 {
-  CHECK((Context==(PVOID)GATE || Context==(PVOID)KEYS || Context==(PVOID)BAT) && References && !Locked);
+  CHECK((Context==(PVOID)GATE || Context==(PVOID)KEYS || Context==(PVOID)BAT) && References && !Locked && !ProvidersLocked);
   --References;
 }
 
 static PVOID Context(PWDF_DRIVER_GLOBALS G,WDFOBJECT Object,PCWDF_OBJECT_CONTEXT_TYPE_INFO Type)
 {
   UNREFERENCED_PARAMETER(G);
+  if (Type->ContextSize==sizeof(PMIC_PROVIDER)) {
+    CHECK(Object==(WDFOBJECT)GATE || Object==(WDFOBJECT)KEYS || Object==(WDFOBJECT)BAT);
+    return &ProviderContext[Object==(WDFOBJECT)GATE?0:Object==(WDFOBJECT)KEYS?1:2];
+  }
   CHECK(Object==(WDFOBJECT)DEV && Type->ContextSize==sizeof(Device));
   return &Device;
 }
@@ -386,23 +390,29 @@ static NTSTATUS CreateLock(PWDF_DRIVER_GLOBALS G,PWDF_OBJECT_ATTRIBUTES Attr,WDF
 {
   UNREFERENCED_PARAMETER(G);
   CHECK(Attr->ParentObject==(WDFOBJECT)DEV);
-  *Out=LOCK;
+  *Out=Device.InterruptLock?PROVIDER_LOCK:LOCK;
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS TakeLock(PWDF_DRIVER_GLOBALS G,WDFWAITLOCK Handle,LONGLONG *Timeout)
 {
   UNREFERENCED_PARAMETER(G);
-  CHECK(Handle==LOCK && !Timeout && !Locked);
-  Locked=TRUE;
+  /* The provider lock comes first. */
+  CHECK((Handle==LOCK || (Handle==PROVIDER_LOCK && !ProvidersLocked)) && !Timeout && !Locked);
+  *(Handle==LOCK?&Locked:&ProvidersLocked)=TRUE;
   return STATUS_SUCCESS;
 }
 
 static VOID DropLock(PWDF_DRIVER_GLOBALS G,WDFWAITLOCK Handle)
 {
   UNREFERENCED_PARAMETER(G);
-  CHECK(Handle==LOCK && Locked);
-  Locked=FALSE;
+  CHECK(Handle==LOCK?Locked:Handle==PROVIDER_LOCK && ProvidersLocked && !Locked);
+  *(Handle==LOCK?&Locked:&ProvidersLocked)=FALSE;
+  if (LeaveAtAttach && !ProvidersLocked && Device.BatteryTarget) {
+    LeaveAtAttach=FALSE;
+    CHECK(ProviderQueryRemove(BAT)==STATUS_SUCCESS);
+    BatteryLeft=TRUE;
+  }
 }
 
 static NTSTATUS CreateTimer(PWDF_DRIVER_GLOBALS G,PWDF_TIMER_CONFIG Config,
@@ -492,8 +502,9 @@ static NTSTATUS CreateTarget(PWDF_DRIVER_GLOBALS G,WDFDEVICE WdfDevice,
     PWDF_OBJECT_ATTRIBUTES Attr,WDFIOTARGET *Out)
 {
   UNREFERENCED_PARAMETER(G);
-  CHECK(WdfDevice==DEV && !Attr && TargetCalls<=2);
+  CHECK(WdfDevice==DEV && Attr->ContextTypeInfo->ContextSize==sizeof(PMIC_PROVIDER));
   *Out=TargetCalls==0?GATE:(TargetCalls==1?KEYS:BAT);
+  ProviderContext[TargetCalls<2?TargetCalls:2]=(PMIC_PROVIDER){0};
   ++TargetCalls;
   return STATUS_SUCCESS;
 }
@@ -505,6 +516,9 @@ static NTSTATUS OpenTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T,PWDF_IO_TARGET_OP
   CHECK((T==GATE && Params->TargetDeviceName.Buffer[0]==L'G') ||
         (T==KEYS && Params->TargetDeviceName.Buffer[0]==L'K') ||
         (T==BAT && Params->TargetDeviceName.Buffer[0]==L'B'));
+  CHECK(Params->EvtIoTargetQueryRemove==ProviderQueryRemove && !Locked && !ProvidersLocked &&
+        Params->EvtIoTargetRemoveCanceled==ProviderRemoveCanceled &&
+        Params->EvtIoTargetRemoveComplete==ProviderRemoveComplete);
   ++OpenCalls;
   return STATUS_SUCCESS;
 }
@@ -535,13 +549,33 @@ static NTSTATUS QueryTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T,const GUID *Quer
     Interface->DrainCapturedPowerKey=DrainKey;
   }
   ++References;
+  if (LeaveAtQuery && T==BAT) {
+    LeaveAtQuery=FALSE;
+    CHECK(ProviderQueryRemove(BAT)==STATUS_SUCCESS);
+    BatteryLeft=TRUE;
+  }
   return STATUS_SUCCESS;
+}
+
+static WDFDEVICE TargetDevice(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(T==GATE || T==KEYS || T==BAT);
+  return DEV;
+}
+
+static void CloseForQueryRemove(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T)
+{
+  UNREFERENCED_PARAMETER(G);
+  CHECK(T==BAT && !Locked && !ProvidersLocked);
+  ++QueryCloses;
 }
 
 static void CloseTarget(PWDF_DRIVER_GLOBALS G,WDFIOTARGET T)
 {
   UNREFERENCED_PARAMETER(G);
-  CHECK(T==GATE || T==KEYS || T==BAT);
+  /* The close waits for the target's callbacks, which take the locks. */
+  CHECK((T==GATE || T==KEYS || T==BAT) && !Locked && !ProvidersLocked);
   ++CloseCalls;
 }
 
@@ -564,33 +598,36 @@ static NTSTATUS Notify(PWDF_DRIVER_GLOBALS G,WDFIOTARGET Target,WDFREQUEST Reque
     PWDF_REQUEST_SEND_OPTIONS Options,PULONG_PTR Returned)
 {
   UNREFERENCED_PARAMETER(G);
-  CHECK(Target==PDO && !Request && Code==IOCTL_ACPI_EVAL_METHOD && !Locked && Device.Notifying);
+  CHECK(Target==PDO && !Request && Code==IOCTL_ACPI_EVAL_METHOD && !Locked);
   CHECK(Input->Type==WdfMemoryDescriptorTypeBuffer && Output->Type==WdfMemoryDescriptorTypeBuffer);
   ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER *In=Input->u.BufferType.Buffer;
   PACPI_EVAL_OUTPUT_BUFFER Out=Output->u.BufferType.Buffer;
   CHECK(In->Signature==ACPI_EVAL_INPUT_BUFFER_SIMPLE_INTEGER_SIGNATURE);
   CHECK(In->MethodName[0]=='P' && In->MethodName[1]=='N' && In->MethodName[2]=='T' && In->MethodName[3]=='F');
-  CHECK(In->IntegerArgument==LatchedAlarm && Input->u.BufferType.Length==sizeof(*In));
+  CHECK(Input->u.BufferType.Length==sizeof(*In));
   CHECK(Options->Timeout==WDF_REL_TIMEOUT_IN_MS(200) && (Options->Flags&WDF_REQUEST_SEND_OPTION_TIMEOUT));
-  ++NotifyCalls;
-  if (NotifyBusy) { --NotifyBusy; return STATUS_IO_TIMEOUT; }
-  LastNotification=In->IntegerArgument;
+  if (!In->IntegerArgument) {
+    CHECK(RouteHeld);
+    ++RouteStarts;
+    if (!OldTable) AmlGeneration=0;
+  } else {
+    CHECK(Device.Notifying && In->IntegerArgument==LatchedAlarm);
+    ++NotifyCalls;
+    if (NotifyBusy) { --NotifyBusy; return STATUS_IO_TIMEOUT; }
+    LastNotification=In->IntegerArgument;
+    if (LastNotification>AmlGeneration) {
+      AmlGeneration=LastNotification;
+      ++AmlAlarms;
+    }
+  }
   Out->Signature=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
   Out->Length=sizeof(*Out);
   Out->Count=1;
   Out->Argument[0].Type=ACPI_METHOD_ARGUMENT_INTEGER;
   Out->Argument[0].DataLength=MalformedNotify?5:sizeof(ULONG);
-  Out->Argument[0].Argument=0;
+  Out->Argument[0].Argument=!In->IntegerArgument && OldTable?0xFFFFFFFFU:0;
   *Returned=Out->Length;
   return STATUS_SUCCESS;
-}
-
-static VOID FailDevice(PWDF_DRIVER_GLOBALS Globals,WDFDEVICE Handle,ULONG Action)
-{
-  UNREFERENCED_PARAMETER(Globals);
-  CHECK(Handle==DEV && Action==WdfDeviceFailedNoRestart && !Locked);
-  ++DeviceFailureCalls;
-  DeviceFailureAction=Action;
 }
 
 static void SetupFunctions(void)
@@ -600,7 +637,6 @@ static void SetupFunctions(void)
   Functions[WdfDeviceInitSetPowerPolicyEventCallbacksTableIndex]=(WDFFUNC)RegisterPolicy;
   Functions[WdfDeviceCreateTableIndex]=(WDFFUNC)CreateDevice;
   Functions[WdfDeviceAssignS0IdleSettingsTableIndex]=(WDFFUNC)IdleSettings;
-  Functions[WdfDeviceSetFailedTableIndex]=(WDFFUNC)FailDevice;
   Functions[WdfWaitLockCreateTableIndex]=(WDFFUNC)CreateLock;
   Functions[WdfWaitLockAcquireTableIndex]=(WDFFUNC)TakeLock;
   Functions[WdfWaitLockReleaseTableIndex]=(WDFFUNC)DropLock;
@@ -616,6 +652,8 @@ static void SetupFunctions(void)
   Functions[WdfIoTargetOpenTableIndex]=(WDFFUNC)OpenTarget;
   Functions[WdfIoTargetQueryForInterfaceTableIndex]=(WDFFUNC)QueryTarget;
   Functions[WdfIoTargetCloseTableIndex]=(WDFFUNC)CloseTarget;
+  Functions[WdfIoTargetCloseForQueryRemoveTableIndex]=(WDFFUNC)CloseForQueryRemove;
+  Functions[WdfIoTargetGetDeviceTableIndex]=(WDFFUNC)TargetDevice;
   Functions[WdfObjectDeleteTableIndex]=(WDFFUNC)DeleteObject;
   Functions[WdfDeviceGetIoTargetTableIndex]=(WDFFUNC)LocalTarget;
   Functions[WdfDeviceGetDriverTableIndex]=(WDFFUNC)TestDeviceDriver;
@@ -705,6 +743,123 @@ static void CheckAlarmWakeAttribution(void)
   }
 }
 
+/* MSDN "Using Driver-Defined Interfaces": the interface goes with its device
+ * and comes back when the removal is canceled. */
+static void CheckProviderRemoval(void)
+{
+  DEVICE_INTERFACE_CHANGE_NOTIFICATION Arrival={0};
+  unsigned Closes=CloseCalls,Removed=Deletes,Ready=BatteryReadies;
+
+  CHECK(ProviderQueryRemove(GATE)==STATUS_UNSUCCESSFUL && ProviderQueryRemove(KEYS)==STATUS_UNSUCCESSFUL);
+  ProviderRemoveCanceled(GATE);
+  ProviderRemoveCanceled(KEYS);
+  CHECK(References==3 && CloseCalls==Closes && !QueryCloses && !TimerQueued);
+
+  /* BAT0 leaves with a trip waiting for it: the trip stays, nothing is
+     called or polled, and the device can idle. */
+  Root=PMIC_BM_PENDING;
+  BatteryIrq=TRUE;
+  BatterySignals=BatteryAcks=0;
+  CHECK(RunIsr() && TimerQueued);
+  CHECK(ProviderQueryRemove(BAT)==STATUS_SUCCESS && References==2 && QueryCloses==1);
+  BatteryLeft=TRUE;
+  RunTimer();
+  CHECK(!TimerQueued && !BatterySignals && BatteryGeneration==77 &&
+        WakeObserved(WakeDiagBatteryProvider,(ULONG)STATUS_DEVICE_REMOVED));
+  CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_SUCCESS);
+  BatteryLeft=FALSE;
+  ProviderRemoveCanceled(BAT);
+  CHECK(TimerQueued);
+  RunTimer();
+  CHECK(References==3 && BatteryReadies==Ready+1 && BatterySignals==1 && BatteryAcks==1 &&
+        CloseCalls==Closes+1 && Deletes==Removed+1 && WakeObserved(WakeDiagBatteryProvider,STATUS_SUCCESS));
+  RunTimer();
+  CHECK(!TimerQueued);
+
+  /* Removed for good, then started again. */
+  CHECK(ProviderQueryRemove(BAT)==STATUS_SUCCESS);
+  BatteryLeft=TRUE;
+  BatteryEnabled=FALSE;
+  ProviderRemoveComplete(BAT);
+  CHECK(References==2 && !TimerQueued && CloseCalls==Closes+2);
+  BatteryLeft=FALSE;
+  CHECK(BatteryPnp(&Arrival,BatteryPnpContext)==STATUS_SUCCESS);
+  RunTimer();
+  CHECK(BatteryEnabled && References==3 && BatteryReadies==Ready+2 && Deletes==Removed+2 && !TimerQueued);
+
+  /* Removed without a query, then again while the interface is fetched and
+     before BAT0 is told that its reader is ready. */
+  BatteryLeft=TRUE;
+  BatteryEnabled=FALSE;
+  ProviderRemoveComplete(BAT);
+  CHECK(References==2);
+  for (unsigned I=0;I<2;I++) {
+    BatteryLeft=FALSE;
+    LeaveAtQuery=I==0;
+    LeaveAtAttach=I==1;
+    CHECK(BatteryPnp(&Arrival,BatteryPnpContext)==STATUS_SUCCESS);
+    RunTimer();
+    CHECK(BatteryLeft && !BatteryEnabled && References==2 && BatteryReadies==Ready+2 && !TimerQueued &&
+          !LeaveAtQuery && !LeaveAtAttach && WakeObserved(WakeDiagBatteryProvider,(ULONG)STATUS_DEVICE_REMOVED));
+  }
+  BatteryLeft=FALSE;
+  ProviderRemoveCanceled(BAT);
+  RunTimer();
+  CHECK(BatteryEnabled && References==3 && BatteryReadies==Ready+3 && !TimerQueued);
+}
+
+/* S4 and Fast Startup keep the driver's memory. The firmware starts again
+ * without a route and gives its first alarm and trip the same numbers. */
+static void CheckFirmwareRestart(void)
+{
+  unsigned Acquires=AcquireCalls,Notifies=NotifyCalls,Alarms=AmlAlarms,Starts=RouteStarts;
+
+  OldTable=FALSE;
+  for (unsigned Boot=0;Boot<2;Boot++) {
+    Root=PMIC_SCK_PENDING|PMIC_BM_PENDING;
+    NextAlarm=1;
+    BatteryIrq=TRUE;
+    BatterySignals=BatteryAcks=0;
+    BatteryAckBusy=1;
+    CHECK(RunIsr() && Device.PendingAlarm==1);
+    RunTimer();
+    CHECK(NotifyCalls==Notifies+Boot+1 && LastNotification==1 && Device.NotifiedAlarm==1 &&
+          BatterySignals==1 && Device.TripNotified && WakeObserved(WakeDiagWakeRtc,MaliOk));
+    /* The first round shows the trap: number 1 is below the last one. */
+    CHECK(AmlGeneration>=1 && AmlAlarms==Alarms+Boot);
+
+    CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    /* Raised with the worker stopped: the next firmware start knows nothing of it. */
+    NextAlarm=2;
+    CHECK(RunIsr() && Device.PendingAlarm==2);
+    Locked=TRUE; CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS); Locked=FALSE;
+    RouteHeld=FALSE;
+    LatchedAlarm=BatteryGeneration=0;
+    CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    Locked=TRUE; CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS); Locked=FALSE;
+    CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    RunTimer();
+    CHECK(AcquireCalls==Acquires+Boot+1 && RouteHeld && Device.RouteToken==ROUTE && !MaskHeld && !TimerQueued);
+    CHECK(RouteStarts==Starts+Boot+1 && !AmlGeneration);
+  }
+}
+
+/* The power key's device fails: its key is held at the gate, not lost. */
+static void CheckKeyLoss(void)
+{
+  unsigned Before=KeyCalls;
+  ProviderRemoveComplete(KEYS);
+  CHECK(References==2 && !Device.Key.DrainCapturedPowerKey);
+  Root=PMIC_PSC_PENDING;
+  Keys=5;
+  CHECK(RunIsr() && KeyCalls==Before && MaskHeld && TimerQueued);
+  RunTimer();
+  CHECK(KeyCalls==Before && MaskHeld && WakeObserved(WakeDiagKeyDrain,(ULONG)STATUS_DEVICE_REMOVED) &&
+        WakeObserved(WakeDiagKeyProvider,(ULONG)STATUS_DEVICE_REMOVED));
+  Root=0;
+  Keys=0;
+}
+
 int TestMain(void)
 {
   SetupFunctions();
@@ -712,6 +867,7 @@ int TestMain(void)
   Raw.ShareDisposition=CmResourceShareDeviceExclusive;
   Translated.ShareDisposition=CmResourceShareDriverExclusive;
   CHECK(PmicWakeAdd(DRIVER,INIT)==STATUS_SUCCESS && Pnp.EvtDevicePrepareHardware &&
+        Device.InterruptLock==LOCK && Device.ProviderLock==PROVIDER_LOCK &&
         Policy.EvtDeviceArmWakeFromS0==PmicWakeArm && !Policy.EvtDeviceArmWakeFromSx &&
         Policy.EvtDeviceWakeFromS0Triggered==PmicWakeS0Triggered &&
         Policy.EvtDeviceDisarmWakeFromS0==PmicWakeDisarm);
@@ -725,10 +881,10 @@ int TestMain(void)
   Translated.Flags=CM_RESOURCE_INTERRUPT_WAKE_HINT;
 
   ReadResult=MaliUnsupported;
-  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_NOT_SUPPORTED && !TargetCalls);
+  CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_DEVICE_FEATURE_NOT_SUPPORTED && !TargetCalls);
   CHECK(WakeObserved(WakeDiagPrepareRtc,MaliUnsupported) &&
-        WakeObserved(WakeDiagPrepareResult,(ULONG)STATUS_NOT_SUPPORTED));
-  ReadResult=MaliOk;
+        WakeObserved(WakeDiagPrepareResult,(ULONG)STATUS_DEVICE_FEATURE_NOT_SUPPORTED));
+  ReadResult=MaliFault;
   MultipleGate=TRUE;
   CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_DEVICE_CONFIGURATION_ERROR && !TargetCalls);
   MultipleGate=FALSE;
@@ -738,8 +894,10 @@ int TestMain(void)
   TargetCalls=0;
   NoKey=FALSE;
   CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_SUCCESS && TargetCalls==2 && Device.Interrupt==IRQ);
-  /* GpioClx refuses the gate while the line is not connected: nothing to hold. */
-  GateNotReady=1;
+  CHECK(WakeObserved(WakeDiagPrepareRtc,MaliFault) && WakeObserved(WakeDiagPrepareResult,STATUS_SUCCESS));
+  /* The gate is refused and the PMIC cannot be read: nothing was serviced. */
+  ReadResult=MaliOffline;
+  GateNotReady=2;
   CHECK(!RunIsr() && !ServiceCalls && !GateNotReady && !MaskHeld && !Device.GateToken);
 
   RouteBusy=1;
@@ -755,9 +913,11 @@ int TestMain(void)
   Locked=FALSE;
   CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_DEVICE_BUSY);
   CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+  ReadResult=MaliOk;
   RunTimer();
-  CHECK(AcquireCalls==2 && DelayCalls==1 && Device.RouteToken==ROUTE &&
-        !Device.GateToken && !MaskHeld);
+  CHECK(AcquireCalls==1 && !Device.RouteToken && Device.GateToken && TimerQueued);
+  RunTimer();
+  CHECK(AcquireCalls==2 && Device.RouteToken==ROUTE && !Device.GateToken && !MaskHeld);
   CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_SUCCESS && !MaskHeld && !TimerQueued &&
         HoldCalls==1 && UnholdCalls==1 && !NotifyCalls);
 
@@ -813,13 +973,15 @@ int TestMain(void)
     KeyBusy=FALSE;
     LineAsserted=FALSE;
   }
-  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2);
+  /* The end of a system sleep in which the firmware kept running: it hands
+     out the same route and the alarm it has retained. */
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2 && !Device.RouteToken);
   Locked=TRUE;
   CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS);
   Locked=FALSE;
   CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
   RunTimer();
-  CHECK(Device.NotifiedAlarm==44 && NotifyCalls==5 && !TimerQueued);
+  CHECK(AcquireCalls==3 && Device.RouteToken==ROUTE && Device.NotifiedAlarm==44 && NotifyCalls==5 && !TimerQueued);
 
   /* A wake-capable interrupt stays connected during S0 idle. WDF restores
      D0 before invoking the wake ISR, and runs D0Ready afterwards. */
@@ -829,22 +991,26 @@ int TestMain(void)
   Before=TimerStarts;
   NextAlarm=45;
   Root=PMIC_SCK_PENDING;
-  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && AcquireCalls==2);
+  CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS && Device.RouteToken==ROUTE);
   CHECK(RunIsr() && TimerStarts==Before && Device.PendingAlarm==45 && !MarkCalls);
   Policy.EvtDeviceWakeFromS0Triggered(DEV);
   CHECK(!MarkCalls && Device.WakeMarkPending==45 && NotifyCalls==5);
   Policy.EvtDeviceDisarmWakeFromS0(DEV);
   CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
   RunTimer();
-  CHECK(Device.NotifiedAlarm==45 && NotifyCalls==6 && !TimerQueued && MarkCalls==1 && LastMarked==45);
+  CHECK(Device.NotifiedAlarm==45 && NotifyCalls==6 && !TimerQueued && MarkCalls==1 && LastMarked==45 &&
+        AcquireCalls==3);
 
   CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   Locked=TRUE;
   CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS);
   Locked=FALSE;
+  /* The firmware keeps a lease that could not be released for the next
+     acquire, so the device does not fail for it. */
   ReleaseBusy=1;
-  CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS && ReleaseCalls==2 &&
-        DelayCalls==2 && !Device.RouteToken && !Device.Interrupt && !References);
+  CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS && ReleaseCalls==1 &&
+        !Device.RouteToken && !Device.Interrupt && !References);
+  CHECK(WakeObserved(WakeDiagRouteRelease,MaliBusy) && WakeObserved(WakeDiagReleaseResult,STATUS_SUCCESS));
   CHECK(OpenCalls==3 && CloseCalls==3 && Deletes==3 && TimerStops==4 && !Locked);
 
   TargetCalls=0;
@@ -884,60 +1050,108 @@ int TestMain(void)
   RunTimer();
   CHECK(BatterySignals==2 && BatteryAcks==3 && !TimerQueued);
 
+  CheckProviderRemoval();
   CheckAlarmWakeAttribution();
+  CheckFirmwareRestart();
+  CheckKeyLoss();
 
   CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   Locked=TRUE;
   CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS);
   Locked=FALSE;
+  MaskHeld=FALSE; /* the disconnect revokes the lease */
   CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS &&
         !BatteryEnabled && BatteryCloses==1 && !References && !BatteryPnp);
 
   /* The boot-start PRM interface may not exist during PrepareHardware or
-     the first D0 entry. The device still starts with GPIO188 quarantined,
+     the first D0 entry. The device still starts, holds a raised GPIO188,
      retries from the passive worker and resumes delivery when PRM appears. */
   Root=PMIC_PSC_PENDING; LatchedAlarm=NextAlarm=0; Keys=5;
   BatterySupported=FALSE; BatteryAvailable=FALSE; TargetCalls=0;
   ReadResult=MaliOffline; RouteResult=MaliOffline;
   CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_SUCCESS);
-  ReadResult=MaliOk;
-  unsigned BeforeAcquire=AcquireCalls,BeforeFailed=DeviceFailureCalls,BeforeDeferredKeys=KeyCalls;
+  unsigned BeforeAcquire=AcquireCalls,BeforeDeferredKeys=KeyCalls;
   CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS &&
         Device.Online && !Device.RouteToken && AcquireCalls==BeforeAcquire);
-  unsigned BeforeGateDelay=DelayCalls;
-  GateNotReady=1;
   Locked=TRUE;
-  CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && Device.Connected &&
-        Device.GateToken && MaskHeld);
+  CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && Device.Connected && !MaskHeld);
   Locked=FALSE;
-  CHECK(DelayCalls==BeforeGateDelay+1);
+  CHECK(RunIsr() && Device.GateToken && MaskHeld);
   CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS &&
         TimerQueued);
   RunTimer();
   CHECK(AcquireCalls==BeforeAcquire+1 && !Device.RouteToken && Device.GateToken &&
-        MaskHeld && TimerQueued && DeviceFailureCalls==BeforeFailed &&
+        MaskHeld && TimerQueued &&
         Root==PMIC_PSC_PENDING && Keys==5 && KeyCalls==BeforeDeferredKeys);
-  RouteResult=MaliOk;
+  RouteResult=ReadResult=MaliOk;
   RunTimer();
   CHECK(Device.RouteToken==ROUTE && !Device.GateToken && !MaskHeld && !TimerQueued &&
-        DeviceFailureCalls==BeforeFailed && Root==0 && Keys==0 && KeyCalls==BeforeDeferredKeys+1);
+        Root==0 && Keys==0 && KeyCalls==BeforeDeferredKeys+1);
   CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   Locked=TRUE; CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS); Locked=FALSE;
   MaskHeld=FALSE; /* GpioClx revokes the gate lease on disable. */
   CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS && !Device.RouteToken &&
         !Device.Interrupt && !References);
 
-  /* A handler that remains unsupported after the deferred probe is terminal. */
+  /* Set q on the tablet: the firmware answered the route with a fault. The
+     RTC is one child of the PMIC line, so the power key and the battery keep
+     their interrupt and their wake, and the route is asked again later. */
+  static const MALI_RESULT Refused[]={MaliFault,MaliUnsupported,MaliInvalid};
+  for (unsigned I=0;I<RTL_NUMBER_OF(Refused);I++) {
+    unsigned BeforeService=ServiceCalls,BeforeKeys=KeyCalls,BeforeAcquire=AcquireCalls;
+    TargetCalls=0; RouteResult=Refused[I]; BatterySupported=BatteryAvailable=TRUE;
+    BatteryGeneration=0; BatterySignals=BatteryAcks=0;
+    CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_SUCCESS);
+    CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+    Locked=TRUE; CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS); Locked=FALSE;
+    CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+    RunTimer();
+    CHECK(WakeObserved(WakeDiagRouteAcquire,Refused[I]) && WakeObserved(WakeDiagDispatch,MaliOk) &&
+          AcquireCalls==BeforeAcquire+1 && !Device.RouteToken && !MaskHeld && !TimerQueued && BatteryEnabled);
+    CHECK(Policy.EvtDeviceArmWakeFromS0(DEV)==STATUS_SUCCESS && !Device.AlarmWakeArmed);
+    CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    Root=PMIC_PSC_PENDING|PMIC_BM_PENDING; Keys=5; BatteryIrq=TRUE;
+    CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    CHECK(RunIsr() && KeyCalls==BeforeKeys+1 && !Root && !MaskHeld && ServiceCalls==BeforeService);
+    Policy.EvtDeviceWakeFromS0Triggered(DEV);
+    Policy.EvtDeviceDisarmWakeFromS0(DEV);
+    CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3)==STATUS_SUCCESS);
+    RunTimer();
+    CHECK(BatterySignals==1 && BatteryAcks==1 && AcquireCalls==BeforeAcquire+2);
+    RunTimer();
+    CHECK(!TimerQueued && !BatteryGeneration);
+
+    /* An RTC cause that nobody may clear is held, and the key is still read. */
+    Root=PMIC_SCK_PENDING|PMIC_PSC_PENDING; Keys=5;
+    CHECK(RunIsr() && KeyCalls==BeforeKeys+2 && !Keys && MaskHeld && TimerQueued);
+    RouteResult=MaliOk; NextAlarm=60+I;
+    RunTimer();
+    CHECK(Device.RouteToken==ROUTE && !MaskHeld && Device.NotifiedAlarm==60+I && !Root);
+    LatchedAlarm=0;
+
+    /* The same holds for a refused service with the route in hand. */
+    ServiceResult=Refused[I];
+    Root=PMIC_SCK_PENDING|PMIC_PSC_PENDING; Keys=5; NextAlarm=70+I;
+    CHECK(RunIsr() && KeyCalls==BeforeKeys+3 && !Keys && MaskHeld && TimerQueued);
+    RunTimer();
+    CHECK(WakeObserved(WakeDiagWakeRtc,Refused[I]) && WakeObserved(WakeDiagDispatch,MaliBusy) &&
+          WakeObserved(WakeDiagDispatchSummary,PMIC_SCK_PENDING) && MaskHeld && TimerQueued);
+    ServiceResult=MaliOk;
+    RunTimer();
+    CHECK(!MaskHeld && !Root && Device.NotifiedAlarm==70+I && !TimerQueued);
+    LatchedAlarm=0;
+    CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
+    Locked=TRUE; CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS); Locked=FALSE;
+    CHECK(Pnp.EvtDeviceReleaseHardware(DEV,TRANS)==STATUS_SUCCESS && !Device.RouteToken && !References);
+  }
+  BatterySupported=BatteryAvailable=FALSE;
+
+  /* A line still raised at the end is left to GpioClx. */
   TargetCalls=0; ReadResult=MaliOffline; RouteResult=MaliOffline;
   CHECK(Pnp.EvtDevicePrepareHardware(DEV,RAW,TRANS)==STATUS_SUCCESS);
-  ReadResult=MaliOk;
   CHECK(Pnp.EvtDeviceD0Entry(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
-  Locked=TRUE; CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS && MaskHeld); Locked=FALSE;
-  CHECK(Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
-  RouteResult=MaliUnsupported; RunTimer();
-  CHECK(WakeObserved(WakeDiagRouteAcquire,MaliUnsupported));
-  CHECK(DeviceFailureCalls==BeforeFailed+1 && DeviceFailureAction==WdfDeviceFailedNoRestart &&
-        !Device.Online && !Device.WorkerEnabled && !TimerQueued && MaskHeld);
+  Locked=TRUE; CHECK(Interrupt.EvtInterruptEnable(IRQ,DEV)==STATUS_SUCCESS); Locked=FALSE;
+  CHECK(RunIsr() && MaskHeld);
   CHECK(Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEV,WdfPowerDeviceD3Final)==STATUS_SUCCESS);
   Locked=TRUE; CHECK(Interrupt.EvtInterruptDisable(IRQ,DEV)==STATUS_SUCCESS); Locked=FALSE;
   MaskHeld=FALSE;

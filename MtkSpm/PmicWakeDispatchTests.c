@@ -74,9 +74,9 @@ int main(void)
 
     Reset();
     Rtc.Summary = PMIC_PSC_PENDING;
-    Rtc.KeyStatus = 2;  // PSC sibling, outside the power-key owner's mask.
-    CHECK(MtkSpmDispatchPmicWake(&Ops, 0, &Report) == MaliBusy);
-    CHECK(!KeyCalls && !ReadCalls && GateCalls == 1 && Report.Quarantined);
+    Rtc.KeyStatus = 0x40;  // A PSC source without a handler: its group is still acknowledged.
+    CHECK(MtkSpmDispatchPmicWake(&Ops, 0, &Report) == MaliOk);
+    CHECK(KeyCalls == 1 && ReadCalls == 1 && !GateCalls && !Report.Quarantined);
 
     Reset();
     Rtc.Summary = PMIC_PSC_PENDING;
@@ -96,14 +96,38 @@ int main(void)
     CHECK(Report.RemainingSummary == PMIC_SCK_PENDING && Report.SummaryKnown);
 
     Reset();
-    RtcResult = MaliOffline;
+    RtcResult = ReadResult = MaliOffline;
     GateResult = MaliFault;
     CHECK(MtkSpmDispatchPmicWake(&Ops, 0, &Report) == MaliFault);
     CHECK(GateCalls == 1 && !Report.Quarantined && !Report.SummaryKnown);
     CHECK(MtkSpmDispatchPmicWake(&Ops, 1, &Report) == MaliOffline);
-    CHECK(GateCalls == 1 && Report.Quarantined);
+    CHECK(GateCalls == 1 && Report.Quarantined && Report.RtcResult == MaliOffline);
+
+    // Without a route, or with a refused service, the power key still goes on.
+    for (unsigned Route = 0; Route < 2; ++Route) {
+        const MTK_PMIC_WAKE_OPERATIONS Keyed = { &Context, Route ? Ops.RouteToken : 0, ServiceKeys, Gate };
+        Reset();
+        RtcResult = MaliFault;
+        Readback.Summary = PMIC_PSC_PENDING;
+        Readback.KeyStatus = 5;
+        KeysResult = MaliBusy;
+        CHECK(MtkSpmDispatchPmicWake(&Keyed, 0, &Report) == MaliBusy);
+        CHECK(RtcCalls == Route && ReadCalls == 1 && KeyCalls == 1 && Report.Quarantined);
+        CHECK(Report.RtcResult == (Route ? MaliFault : MaliUnsupported));
+        Readback.Summary = Readback.KeyStatus = 0;
+        CHECK(MtkSpmDispatchPmicWake(&Keyed, 1, &Report) == MaliOk);
+        CHECK(!Report.Quarantined && Report.SummaryKnown && KeyCalls == 1);
+        // The RTC cause nobody cleared keeps the line held.
+        Readback.Summary = PMIC_SCK_PENDING;
+        CHECK(MtkSpmDispatchPmicWake(&Keyed, 0, &Report) == MaliBusy);
+        CHECK(Report.Quarantined && Report.RemainingSummary == PMIC_SCK_PENDING);
+    }
 
     CHECK(MtkSpmDispatchPmicWake(NULL, 0, &Report) == MaliInvalid);
+    {
+        const MTK_PMIC_WAKE_OPERATIONS Untagged = { &Context, 1, ServiceKeys, Gate };
+        CHECK(MtkSpmDispatchPmicWake(&Untagged, 0, &Report) == MaliInvalid);
+    }
     CHECK(MtkSpmDispatchPmicWake(&Ops, 2, &Report) == MaliInvalid);
     printf("Windows PMIC wake dispatch: %u checks passed (RTC/key separation, failed-source quarantine and recovery)\n",Checks);
     return 0;

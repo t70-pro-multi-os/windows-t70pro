@@ -2,8 +2,6 @@
 #include "PmicWakeDispatch.h"
 #include <stddef.h>
 
-#define PMIC_POWER_KEY_EDGES 0x0005U
-
 MALI_RESULT MtkSpmDispatchPmicWake(const MTK_PMIC_WAKE_OPERATIONS *Operations,
                                   uint8_t Quarantined, MTK_PMIC_WAKE_REPORT *Report)
 {
@@ -11,15 +9,20 @@ MALI_RESULT MtkSpmDispatchPmicWake(const MTK_PMIC_WAKE_OPERATIONS *Operations,
     MALI_RESULT Status;
 
     if (Operations == NULL || Report == NULL || Operations->ServicePowerKeys == NULL ||
-        Operations->SetQuarantine == NULL || !(Operations->RouteToken & MTK_RTC_ROUTE_TOKEN) ||
-        Quarantined > 1)
+        Operations->SetQuarantine == NULL ||
+        (Operations->RouteToken && !(Operations->RouteToken & MTK_RTC_ROUTE_TOKEN)) || Quarantined > 1)
         return MaliInvalid;
 
-    *Report = (MTK_PMIC_WAKE_REPORT){ .Quarantined = Quarantined };
-    Status = MtkSpmRtcServicePmicAlarm(Operations->RouteToken, &Events);
+    Status = Operations->RouteToken ? MtkSpmRtcServicePmicAlarm(Operations->RouteToken, &Events) :
+             MaliUnsupported;
+    *Report = (MTK_PMIC_WAKE_REPORT){ .RtcResult = Status, .Quarantined = Quarantined };
+    /* mt6358-irq.c runs the handler of every pending group. A failed RTC
+       handler leaves its own status set and does not stop the power key. */
+    if (Status != MaliOk)
+        Status = MtkSpmRtcReadPmicEvents(&Events);
     if (Status == MaliOk) {
         Report->AlarmGeneration = Events.Generation;
-        if ((Events.Summary & PMIC_PSC_PENDING) && (Events.KeyStatus & PMIC_POWER_KEY_EDGES)) {
+        if (Events.Summary & PMIC_PSC_PENDING) {
             Status = Operations->ServicePowerKeys(Operations->Context);
             if (Status == MaliOk)
                 Status = MtkSpmRtcReadPmicEvents(&Events);
