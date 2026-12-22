@@ -15,19 +15,18 @@
 #define EVENT_BYTES HM_EVENT_BYTES /* finger report + pen block */
 #define HM_FRAME_QUEUE_DEPTH 4
 #define HM_PEN_QUEUE_DEPTH 8
-#define HM_FAILURE_LIMIT 3
 #define HM_RESUME_BOARD_READY 1UL
 #define HM_RESUME_SEQUENCE_MASK 0x00ffffffUL
 #define HM_FW_STYLUS_ENABLE 0x1000059cU
 #define HM_FW_STYLUS_FORMAT 0x100005fcU
-#define HM_PEN_RETRY_INTERVAL_100NS 10000000ULL
-#define HM_PEN_RETRY_BUDGET_100NS 200000ULL
+#define HM_FW_RELOAD 0x100006c0U
+/* i2c-mt65xx.c: adap.timeout = 2 * HZ. */
+#define HM_SPB_TIMEOUT WDF_REL_TIMEOUT_IN_SEC(2)
 
 typedef enum {
   HmPenModeUnverified,
   HmPenModeTouchOnly,
-  HmPenModeFormat2,
-  HmPenModeRetry
+  HmPenModeFormat2
 } HM_PEN_MODE;
 
 DRIVER_INITIALIZE DriverEntry;
@@ -37,6 +36,7 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE HmRelease;
 EVT_WDF_DEVICE_D0_ENTRY HmD0Entry;
 EVT_WDF_DEVICE_D0_EXIT HmD0Exit;
 EVT_WDF_WORKITEM HmReadWork;
+EVT_WDF_WORKITEM HmDiagWork;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP HmCleanup;
 EVT_WDF_INTERRUPT_ISR HmInterruptIsr;
 EVT_WDF_INTERRUPT_ENABLE HmInterruptEnable;
@@ -54,7 +54,7 @@ EVT_VHF_ASYNC_OPERATION HmGetFeature;
  *   0x30 FramesOk               0x34 FramesEmpty          0x38 FramesChecksum
  *   0x3c FramesUnsupported      0x40 FramesInvalid        0x44 BusFailures
  *   0x48 VhfReadyCallbacks      0x4c ReportsSubmitted     0x50 SubmitFailures
- *   0x54 LastSubmitStatus       0x58 InterruptFaulted     0x5c InterruptDisabled
+ *   0x54 LastSubmitStatus       0x58 ControllerResets     0x5c (0)
  *   0x60 PenTails               0x64 PenTailsZero         0x68 PenTailsChecksum
  *   0x6c PenPresent             0x70 PenTipDown           0x74 PenIdFrames
  *   0x78 PenIdMatches           0x7c PenIdMismatches      0x80 PenReportsSubmitted
@@ -66,8 +66,8 @@ EVT_VHF_ASYNC_OPERATION HmGetFeature;
  * 0xffffffff when the entry stopped before HmEnter. The Frames and BusFailures
  * counters classify the finger reports of the reads done by the ISR;
  * FramesWholeChecksum counts the accepted ones whose own 56-byte sum fails
- * and which pass only the 68-byte sum. InterruptFaulted and InterruptDisabled
- * are the current state flags. The Pen counters classify the pen blocks of
+ * and which pass only the 68-byte sum. ControllerResets counts the system
+ * resets sent to the IC (HmResetController). The Pen counters classify the pen blocks of
  * the same reads (decoded, all zero, failed 68-byte sum) and the decoded
  * ones (pen in range, tip down, ID frame). PenIdMatches and PenIdMismatches
  * count completed pen ID checks, PenReportsSubmitted the accepted report 3
@@ -75,9 +75,8 @@ EVT_VHF_ASYNC_OPERATION HmGetFeature;
  * is 0x100 plus the battery byte of the last in-range sample without the ID
  * flag, 0 if none yet. PenInRange is the pen state last reported to the host.
  * LastTail holds the raw bytes of the last pen block that was not all zero.
- * The record is written only at PASSIVE_LEVEL: at the end of every D0 entry,
- * at D0 exit, at interrupt enable, from the passive ISR when IsrCalls reaches
- * a power of two, and from the read work item when ReportsSubmitted reaches a
+ * HmDiagWork writes the record after every D0 entry, D0 exit and interrupt
+ * enable and when IsrCalls, ReportsSubmitted or PenReportsSubmitted reaches a
  * power of two. The VHF ready callback only counts. */
 #define HM_DIAG_VERSION 2UL
 #define HM_D0_STEP_RESOURCES 1L      /* SPB target, interrupt or bus settings missing */
@@ -94,7 +93,7 @@ typedef struct {
   ULONG IsrCalls,FramesOk,FramesEmpty,FramesChecksum,FramesUnsupported,FramesInvalid,BusFailures;
   ULONG VhfReadyCallbacks,ReportsSubmitted,SubmitFailures;
   LONG LastSubmitStatus;
-  ULONG InterruptFaulted,InterruptDisabled;
+  ULONG ControllerResets,Reserved;
   ULONG PenTails,PenTailsZero,PenTailsChecksum,PenPresent,PenTipDown,PenIdFrames;
   ULONG PenIdMatches,PenIdMismatches,PenReportsSubmitted,PenDropped,PenLastBattery;
   ULONG FramesWholeChecksum,PenInRange;
@@ -109,6 +108,7 @@ typedef struct {
   volatile LONG InterruptEnables,EnableDrainFrames,D0SnapshotFrames;
   volatile LONG IsrCalls,FramesOk,FramesEmpty,FramesChecksum,FramesUnsupported,FramesInvalid,BusFailures;
   volatile LONG VhfReadyCallbacks,ReportsSubmitted,SubmitFailures,LastSubmitStatus;
+  volatile LONG ControllerResets;
   volatile LONG PenTails,PenTailsZero,PenTailsChecksum,PenPresent,PenTipDown,PenIdFrames;
   volatile LONG PenReportsSubmitted,PenDropped,PenLastBattery,FramesWholeChecksum;
   UCHAR LastTail[HM_PEN_BYTES];
@@ -118,18 +118,19 @@ typedef struct {
   WDFDEVICE Device;
   WDFIOTARGET Spb;
   WDFINTERRUPT Interrupt;
-  WDFWORKITEM Work;
+  WDFWORKITEM Work,DiagWork;
   VHFHANDLE Vhf;
   ULONG ConnectionIdLow,ConnectionIdHigh,Speed;
   HM_ORIENTATION Orientation;
   HM_PEN_MODE PenMode;
-  ULONGLONG PenModeRetryAfter;
   USHORT Address;
   BOOLEAN InitialEntryCompleted;
   ULONG D0Sequence;
-  volatile LONG Active,ReadyValidated,InterruptFaulted,InterruptDisabled,WorkQueued,VhfReady;
-  volatile LONG FailureCount,PacketErrorCount,FailureEpoch,ReleasePending,HasPendingFrame;
-  volatile LONG PenLeavePending,HasPendingPen,PenErrorCount;
+  ULONG ZeroEvents;
+  volatile LONG Active,ReadyValidated,WorkQueued,VhfReady;
+  volatile LONG ReleaseEpoch,ReleasePending,HasPendingFrame;
+  volatile LONG PenLeavePending,HasPendingPen;
+  volatile LONG DiagState; /* 0 idle, 1 writing, 2 write requested */
   KSPIN_LOCK FrameLock;
   HM_FRAME Frames[HM_FRAME_QUEUE_DEPTH]; UCHAR FrameHead,FrameCount;
   HM_FRAME PendingFrame;
@@ -153,10 +154,15 @@ static BOOLEAN HmPowerOfTwo(LONG Value) {
   return Value>0 && !(Value&(Value-1));
 }
 
-/* Skips the write above PASSIVE_LEVEL; callers may be anywhere. */
+/* A hive flush "blocks modifications to all keys by all processes" in the hive
+ * until it completes (MSDN, RegFlushKey): the touch interrupt and the power
+ * callbacks only request the write. */
 static VOID HmDiagWrite(DEVICE_CONTEXT *D) {
+  if (InterlockedExchange(&D->DiagState,2)==0) WdfWorkItemEnqueue(D->DiagWork);
+}
+
+static VOID HmDiagStore(DEVICE_CONTEXT *D) {
   HM_DIAG_RECORD R; const HM_DIAG *G=&D->Diag;
-  if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return;
   R.Version=HM_DIAG_VERSION; R.Size=sizeof(R);
   R.Writes=(ULONG)InterlockedIncrement(&D->Diag.Writes);
   R.D0Entries=(ULONG)G->D0Entries; R.D0Exits=(ULONG)G->D0Exits;
@@ -171,8 +177,7 @@ static VOID HmDiagWrite(DEVICE_CONTEXT *D) {
   R.BusFailures=(ULONG)G->BusFailures; R.VhfReadyCallbacks=(ULONG)G->VhfReadyCallbacks;
   R.ReportsSubmitted=(ULONG)G->ReportsSubmitted; R.SubmitFailures=(ULONG)G->SubmitFailures;
   R.LastSubmitStatus=G->LastSubmitStatus;
-  R.InterruptFaulted=(ULONG)InterlockedCompareExchange(&D->InterruptFaulted,0,0);
-  R.InterruptDisabled=(ULONG)InterlockedCompareExchange(&D->InterruptDisabled,0,0);
+  R.ControllerResets=(ULONG)G->ControllerResets; R.Reserved=0;
   R.PenTails=(ULONG)G->PenTails; R.PenTailsZero=(ULONG)G->PenTailsZero;
   R.PenTailsChecksum=(ULONG)G->PenTailsChecksum; R.PenPresent=(ULONG)G->PenPresent;
   R.PenTipDown=(ULONG)G->PenTipDown; R.PenIdFrames=(ULONG)G->PenIdFrames;
@@ -182,6 +187,14 @@ static VOID HmDiagWrite(DEVICE_CONTEXT *D) {
   R.PenInRange=D->PenState.InRange;
   RtlCopyMemory(R.LastTail,G->LastTail,sizeof(R.LastTail));
   (VOID)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,L"HimaxTouch",L"HmDiag",REG_BINARY,&R,sizeof(R));
+}
+
+void HmDiagWork(WDFWORKITEM Work) {
+  DEVICE_CONTEXT *D=DeviceContext(WdfWorkItemGetParentObject(Work));
+  do {
+    InterlockedExchange(&D->DiagState,1);
+    HmDiagStore(D);
+  } while (InterlockedCompareExchange(&D->DiagState,0,1)!=1);
 }
 
 static VOID HmDiagCountFrame(DEVICE_CONTEXT *D,HM_STATUS S) {
@@ -222,33 +235,28 @@ static void HmQueueWork(DEVICE_CONTEXT *D) {
     WdfWorkItemEnqueue(D->Work);
 }
 
-static void HmClearFrames(DEVICE_CONTEXT *D);
+/* FrameLock held: drop the queued frames and have the work item lift every
+ * contact before it reports a later frame. */
+static void HmReleaseLocked(DEVICE_CONTEXT *D) {
+  LONG Epoch=InterlockedIncrement(&D->ReleaseEpoch);
+  if (!Epoch) Epoch=InterlockedIncrement(&D->ReleaseEpoch);
+  D->FrameHead=0; D->FrameCount=0;
+  InterlockedExchange(&D->HasPendingFrame,0);
+  InterlockedExchange(&D->ReleasePending,Epoch);
+}
 
-static void HmRecordFailure(DEVICE_CONTEXT *D) {
-  if (InterlockedIncrement(&D->FailureCount)>=HM_FAILURE_LIMIT) {
-    KIRQL OldIrql; LONG Epoch;
-    InterlockedExchange(&D->InterruptFaulted,1);
-    KeAcquireSpinLock(&D->FrameLock,&OldIrql);
-    Epoch=InterlockedIncrement(&D->FailureEpoch);
-    if (!Epoch) Epoch=InterlockedIncrement(&D->FailureEpoch);
-    InterlockedExchange(&D->ReleasePending,Epoch);
-    InterlockedExchange(&D->HasPendingFrame,0);
-    D->FrameHead=0; D->FrameCount=0;
-    KeReleaseSpinLock(&D->FrameLock,OldIrql);
-  }
+static void HmRequestRelease(DEVICE_CONTEXT *D) {
+  KIRQL OldIrql;
+  KeAcquireSpinLock(&D->FrameLock,&OldIrql);
+  HmReleaseLocked(D);
+  KeReleaseSpinLock(&D->FrameLock,OldIrql);
 }
 
 static void HmQueueFrame(DEVICE_CONTEXT *D,const HM_FRAME *Frame) {
   KIRQL OldIrql; UCHAR Tail;
   KeAcquireSpinLock(&D->FrameLock,&OldIrql);
-  if (D->FrameCount==HM_FRAME_QUEUE_DEPTH) {
-    /* Resynchronize after dropping history: emit all-up before this latest frame. */
-    LONG Epoch=InterlockedIncrement(&D->FailureEpoch);
-    if (!Epoch) Epoch=InterlockedIncrement(&D->FailureEpoch);
-    D->FrameHead=0; D->FrameCount=0;
-    InterlockedExchange(&D->HasPendingFrame,0);
-    InterlockedExchange(&D->ReleasePending,Epoch);
-  }
+  /* The dropped history may hold a lift, so all contacts lift before this frame. */
+  if (D->FrameCount==HM_FRAME_QUEUE_DEPTH) HmReleaseLocked(D);
   Tail=(UCHAR)((D->FrameHead+D->FrameCount)%HM_FRAME_QUEUE_DEPTH);
   D->Frames[Tail]=*Frame; D->FrameCount++;
   KeReleaseSpinLock(&D->FrameLock,OldIrql);
@@ -262,13 +270,6 @@ static BOOLEAN HmDequeueFrame(DEVICE_CONTEXT *D,HM_FRAME *Frame) {
     D->FrameHead=(UCHAR)((D->FrameHead+1)%HM_FRAME_QUEUE_DEPTH); D->FrameCount--; Found=TRUE;
   }
   KeReleaseSpinLock(&D->FrameLock,OldIrql); return Found;
-}
-
-static void HmClearFrames(DEVICE_CONTEXT *D) {
-  KIRQL OldIrql;
-  KeAcquireSpinLock(&D->FrameLock,&OldIrql);
-  D->FrameHead=0; D->FrameCount=0;
-  KeReleaseSpinLock(&D->FrameLock,OldIrql);
 }
 
 /* FrameLock held. Prefer an older move followed by the same button state.
@@ -333,14 +334,11 @@ static void HmClearPen(DEVICE_CONTEXT *D,BOOLEAN Leave) {
   InterlockedExchange(&D->PenLeavePending,Leave?1:0);
 }
 
-/* One pen block of a successful bus read. An all-zero block means no pen.
- * A block failing the 68-byte sum carries nothing, but repeated failures
- * take the pen out of range so a lost pen cannot stay in range (Windows
- * ignores touch near an in-range pen). */
+/* One pen block of a successful bus read. An all-zero block means no pen. A
+ * block failing the 68-byte sum is dropped with its event, as in stock. */
 static void HmHandlePen(DEVICE_CONTEXT *D,HM_STATUS PenStatus,const HM_PEN *Pen) {
   BOOLEAN Queued=FALSE;
   if (PenStatus==HmOk) {
-    InterlockedExchange(&D->PenErrorCount,0);
     InterlockedIncrement(&D->Diag.PenTails);
     if (Pen->Present) {
       InterlockedIncrement(&D->Diag.PenPresent);
@@ -350,26 +348,34 @@ static void HmHandlePen(DEVICE_CONTEXT *D,HM_STATUS PenStatus,const HM_PEN *Pen)
     }
     Queued=HmQueuePen(D,Pen);
   } else if (PenStatus==HmEmpty) {
-    InterlockedExchange(&D->PenErrorCount,0);
     InterlockedIncrement(&D->Diag.PenTailsZero);
     Queued=HmQueuePen(D,NULL);
   } else if (PenStatus==HmChecksum) {
     InterlockedIncrement(&D->Diag.PenTailsChecksum);
-    if (InterlockedIncrement(&D->PenErrorCount)>=HM_FAILURE_LIMIT) {
-      InterlockedExchange(&D->PenErrorCount,0); Queued=HmQueuePen(D,NULL);
-    }
   }
   if (Queued) HmQueueWork(D);
 }
 
-static LONG HmRequestRelease(DEVICE_CONTEXT *D) {
-  KIRQL OldIrql; LONG Epoch;
-  KeAcquireSpinLock(&D->FrameLock,&OldIrql);
-  Epoch=InterlockedIncrement(&D->FailureEpoch);
-  if (!Epoch) Epoch=InterlockedIncrement(&D->FailureEpoch);
-  InterlockedExchange(&D->ReleasePending,Epoch);
-  KeReleaseSpinLock(&D->FrameLock,OldIrql);
-  return Epoch;
+/* himax_mcu_excp_hw_reset: the T70 module resets the IC with
+ * hx83132_system_reset (himax_mcu_ic_reset mode 0) and lifts every contact. */
+static HM_STATUS HmResetController(DEVICE_CONTEXT *D) {
+  HM_STATUS Status=HmSystemReset(&D->HimaxIo);
+  InterlockedIncrement(&D->Diag.ControllerResets);
+  HmRequestRelease(D);
+  (VOID)HmQueuePen(D,NULL);
+  return Status;
+}
+
+/* himax_mcu_excp_event_chk on an event that failed the checksum or was all
+ * zero: a finger report of only 0xeb, 0xec or 0xed, or the seventh all-zero
+ * report in a row, tells that the IC needs a reset. */
+static BOOLEAN HmEventException(DEVICE_CONTEXT *D,const UCHAR *Raw) {
+  ULONG I;
+  for (I=1;I<HM_REPORT_BYTES && Raw[I]==Raw[0];I++) {}
+  if (I==HM_REPORT_BYTES && !Raw[0] && D->ZeroEvents<6) { D->ZeroEvents++; return FALSE; }
+  D->ZeroEvents=0;
+  return I==HM_REPORT_BYTES &&
+         (!Raw[0] || Raw[0]==0xeb || Raw[0]==0xec || Raw[0]==0xed);
 }
 
 static VOID CopyAcpiIntegerBytes(PVOID Destination,const __unaligned UCHAR *Source,ULONG Bytes) {
@@ -435,9 +441,6 @@ static NTSTATUS HmResumeReady(DEVICE_CONTEXT *D) {
   if (Returned<sizeof(ACPI_EVAL_OUTPUT_BUFFER) || Returned>sizeof(Storage) ||
       Out->Signature!=ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE || Out->Count!=1 ||
       Out->Length>Returned || Out->Length<sizeof(ACPI_EVAL_OUTPUT_BUFFER) ||
-      Out->Argument[0].Type!=ACPI_METHOD_ARGUMENT_INTEGER ||
-      Out->Length<FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+Out->Argument[0].DataLength ||
-      Returned<FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+Out->Argument[0].DataLength ||
       Out->Length<FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+Out->Argument[0].DataLength ||
       Returned<FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER,Argument[0].Data)+Out->Argument[0].DataLength ||
       !HmFirmwareInteger32(&Out->Argument[0],&Value))
@@ -556,9 +559,10 @@ NTSTATUS HmRelease(WDFDEVICE Device,WDFCMRESLIST Resources) {
   HmCloseSpb(D); D->Address=0; D->Speed=0; return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
-static HM_STATUS HmSpbTransferTimed(DEVICE_CONTEXT *D,const unsigned char *WriteData,
-                                    unsigned WriteLength,unsigned char *ReadData,
-                                    unsigned ReadLength,LONGLONG Timeout) {
+static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
+                               unsigned WriteLength,unsigned char *ReadData,
+                               unsigned ReadLength) {
+  DEVICE_CONTEXT *D=Context;
   SPB_TRANSFER_LIST_AND_ENTRIES(2) List={0};
   WDF_MEMORY_DESCRIPTOR Input; WDF_REQUEST_SEND_OPTIONS Options;
   ULONG_PTR Bytes=0; ULONG Count=ReadLength?2:1; NTSTATUS S;
@@ -573,19 +577,12 @@ static HM_STATUS HmSpbTransferTimed(DEVICE_CONTEXT *D,const unsigned char *Write
     SpbTransferDirectionFromDevice,0,ReadData,ReadLength);
   WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&Input,&List,sizeof(List));
   WDF_REQUEST_SEND_OPTIONS_INIT(&Options,WDF_REQUEST_SEND_OPTION_TIMEOUT);
-  WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options,Timeout);
+  WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&Options,HM_SPB_TIMEOUT);
   S=WdfIoTargetSendIoctlSynchronously(D->Spb,NULL,IOCTL_SPB_EXECUTE_SEQUENCE,
                                        &Input,NULL,&Options,&Bytes);
   if (!NT_SUCCESS(S) || Bytes!=(ULONG_PTR)(WriteLength+ReadLength))
     return HmIoError;
   return HmOk;
-}
-
-static HM_STATUS HmSpbTransfer(void *Context,const unsigned char *WriteData,
-                               unsigned WriteLength,unsigned char *ReadData,
-                               unsigned ReadLength) {
-  return HmSpbTransferTimed(Context,WriteData,WriteLength,ReadData,ReadLength,
-                            WDF_REL_TIMEOUT_IN_MS(50));
 }
 
 static void HmTransportDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs) {
@@ -594,8 +591,9 @@ static void HmTransportDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs
   (VOID)KeDelayExecutionThread(KernelMode,FALSE,&Interval);
 }
 
-/* The stock himax_mcu_tp_info_check reads these live fields separately
- * from the AP's DT selector. */
+/* himax_mcu_tp_info_check reads these live fields once, at probe. A failed
+ * read leaves the mode unverified: events keep their full length and pass the
+ * full checksum, without pen reports. */
 static HM_PEN_MODE HmReadPenMode(const HM_IO *Io) {
   UCHAR Value[4];
   HM_STATUS Status=HmRegisterRead(Io,HM_FW_STYLUS_ENABLE,Value,sizeof(Value));
@@ -604,64 +602,17 @@ static HM_PEN_MODE HmReadPenMode(const HM_IO *Io) {
     Status=HmRegisterRead(Io,HM_FW_STYLUS_FORMAT,Value,sizeof(Value));
     if (Status==HmOk && Value[2]==1 && Value[3]==HM_PEN_RATIO) return HmPenModeFormat2;
   }
-  return (Status==HmIoError || Status==HmTimeout)?HmPenModeRetry:HmPenModeUnverified;
-}
-
-static void HmProbePenMode(DEVICE_CONTEXT *D,const HM_IO *Io) {
-  D->PenMode=HmReadPenMode(Io);
-  if (D->PenMode==HmPenModeRetry) {
-    ULONGLONG Qpc;
-    D->PenModeRetryAfter=KeQueryInterruptTimePrecise(&Qpc)+HM_PEN_RETRY_INTERVAL_100NS;
-  }
-}
-
-typedef struct {
-  DEVICE_CONTEXT *Device;
-  ULONGLONG Deadline;
-} HM_PEN_PROBE;
-
-static HM_STATUS HmPenProbeTransfer(void *Context,const unsigned char *WriteData,
-                                    unsigned WriteLength,unsigned char *ReadData,
-                                    unsigned ReadLength) {
-  HM_PEN_PROBE *Probe=(HM_PEN_PROBE *)Context;
-  ULONGLONG Qpc,Now=KeQueryInterruptTimePrecise(&Qpc);
-  HM_STATUS Status;
-  if (Now>=Probe->Deadline) return HmTimeout;
-  Status=HmSpbTransferTimed(Probe->Device,WriteData,WriteLength,ReadData,ReadLength,
-                            -(LONGLONG)(Probe->Deadline-Now));
-  if (Status!=HmOk) Probe->Deadline=0;
-  return Status;
-}
-
-static void HmPenProbeDelay(void *Context,unsigned MinimumUs,unsigned MaximumUs) {
-  UNREFERENCED_PARAMETER(Context);
-  UNREFERENCED_PARAMETER(MinimumUs);
-  UNREFERENCED_PARAMETER(MaximumUs);
-}
-
-/* A probe performed in an interrupt shares a short request-time budget.
- * Its adapter stops physical transfers on the first error. The next
- * event after the retry interval can start a new probe. */
-static void HmRetryPenMode(DEVICE_CONTEXT *D) {
-  ULONGLONG Qpc,Now=KeQueryInterruptTimePrecise(&Qpc);
-  if (Now>=D->PenModeRetryAfter) {
-    HM_PEN_PROBE Probe={D,Now+HM_PEN_RETRY_BUDGET_100NS};
-    const HM_IO Io={&Probe,HmPenProbeTransfer,HmPenProbeDelay};
-    HmProbePenMode(D,&Io);
-  }
+  return HmPenModeUnverified;
 }
 
 /* The finger status is returned separately from the pen status. Firmware
  * with stylus disabled uses the short report. A full frame always uses
  * the checksum over touch_info_size, including the stylus block. */
-static HM_STATUS HmReadEvent(DEVICE_CONTEXT *D,HM_FRAME *Frame,HM_PEN *Pen,HM_STATUS *PenStatus) {
-  UCHAR Raw[EVENT_BYTES]; ULONG I,Sum=0,Length;
+static HM_STATUS HmReadEvent(DEVICE_CONTEXT *D,UCHAR Raw[EVENT_BYTES],HM_FRAME *Frame,
+                             HM_PEN *Pen,HM_STATUS *PenStatus) {
+  ULONG I,Sum=0,Length=D->PenMode==HmPenModeTouchOnly?HM_REPORT_BYTES:EVENT_BYTES;
   HM_STATUS S;
 
-  /* D0 takes its snapshot before interrupts are enabled. The passive
-   * interrupt callbacks serialize subsequent register and event reads. */
-  if (D->PenMode==HmPenModeRetry) HmRetryPenMode(D);
-  Length=D->PenMode==HmPenModeTouchOnly?HM_REPORT_BYTES:EVENT_BYTES;
   S=HmBusRead(&D->HimaxIo,HM_EVENT_COMMAND,Raw,Length);
   *PenStatus=HmIoError;
   if (S!=HmOk) return S;
@@ -681,36 +632,20 @@ static HM_STATUS HmReadEvent(DEVICE_CONTEXT *D,HM_FRAME *Frame,HM_PEN *Pen,HM_ST
 
 BOOLEAN HmInterruptIsr(WDFINTERRUPT Interrupt,ULONG MessageId) {
   DEVICE_CONTEXT *D=DeviceContext(WdfInterruptGetDevice(Interrupt));
-  HM_FRAME Frame={0}; HM_PEN Pen={0}; HM_STATUS S,PenStatus; LONG Calls;
+  HM_FRAME Frame={0}; HM_PEN Pen={0}; HM_STATUS S,PenStatus; LONG Calls; UCHAR Raw[EVENT_BYTES];
   UNREFERENCED_PARAMETER(MessageId);
   Calls=InterlockedIncrement(&D->Diag.IsrCalls);
   if (!HmIsActive(D) || !D->Spb) goto Done;
-  S=HmReadEvent(D,&Frame,&Pen,&PenStatus);
+  S=HmReadEvent(D,Raw,&Frame,&Pen,&PenStatus);
   HmDiagCountFrame(D,S);
   HmHandlePen(D,PenStatus,&Pen);
-  if (S==HmOk) {
-    InterlockedExchange(&D->FailureCount,0);
-    InterlockedExchange(&D->PacketErrorCount,0);
-    HmQueueFrame(D,&Frame);
-    HmQueueWork(D);
-  } else if (S==HmEmpty || S==HmChecksum || S==HmUnsupported || S==HmInvalid) {
-    /* I2C bus succeeded: idle/all-zero, ESD, palm, or checksum packets are
-       non-fatal on HX83132. Release stuck contacts after repeated bad packets
-       without permanently disabling the touch IRQ. */
-    InterlockedExchange(&D->FailureCount,0);
-    if (InterlockedIncrement(&D->PacketErrorCount)>=HM_FAILURE_LIMIT) {
-      InterlockedExchange(&D->PacketErrorCount,0);
-      if (S!=HmEmpty || D->HidState.ActiveMask) {
-        (VOID)HmRequestRelease(D);
-        HmQueueWork(D);
-      }
-    }
-  } else {
-    HmRecordFailure(D);
-    HmQueueWork(D);
-  }
+  /* himax_ts_work: a failed read or a bad event is dropped and the interrupt
+   * stays enabled; only an exception event resets the IC. */
+  if (S==HmChecksum || S==HmEmpty) {
+    if (HmEventException(D,Raw)) { (VOID)HmResetController(D); HmQueueWork(D); }
+  } else if (S!=HmIoError) D->ZeroEvents=0;
+  if (S==HmOk) { HmQueueFrame(D,&Frame); HmQueueWork(D); }
 Done:
-  /* PassiveHandling: this ISR runs at PASSIVE_LEVEL. */
   if (HmPowerOfTwo(Calls)) HmDiagWrite(D);
   return TRUE;
 }
@@ -718,21 +653,21 @@ Done:
 NTSTATUS HmInterruptEnable(WDFINTERRUPT Interrupt,WDFDEVICE Device) {
   DEVICE_CONTEXT *D=DeviceContext(Device);
   HM_FRAME Frame={0}; HM_PEN Pen={0}; HM_STATUS PenStatus; NTSTATUS S=STATUS_SUCCESS;
+  UCHAR Raw[EVENT_BYTES];
   UNREFERENCED_PARAMETER(Interrupt);
   InterlockedIncrement(&D->Diag.InterruptEnables);
-  if (!HmIsActive(D) || InterlockedCompareExchange(&D->InterruptFaulted,0,0)) {
+  if (!HmIsActive(D)) {
     S=STATUS_DEVICE_NOT_READY;
   /* Drain any frame latched before GpioClx unmasked falling-edge GPIO9 so an
      already-low IRQ line cannot deadlock edge-triggered EINT9. */
   } else if (D->Spb) {
-    if (HmReadEvent(D,&Frame,&Pen,&PenStatus)==HmOk) {
+    if (HmReadEvent(D,Raw,&Frame,&Pen,&PenStatus)==HmOk) {
       InterlockedIncrement(&D->Diag.EnableDrainFrames);
       HmQueueFrame(D,&Frame);
       HmQueueWork(D);
     }
     HmHandlePen(D,PenStatus,&Pen);
   }
-  /* The enable callback of a passive interrupt runs at PASSIVE_LEVEL. */
   HmDiagWrite(D);
   return S;
 }
@@ -742,9 +677,8 @@ NTSTATUS HmInterruptDisable(WDFINTERRUPT Interrupt,WDFDEVICE Device) {
 }
 
 static BOOLEAN HmReportEpochCurrent(DEVICE_CONTEXT *D,LONG Epoch) {
-  return !InterlockedCompareExchange(&D->InterruptFaulted,0,0) &&
-         !InterlockedCompareExchange(&D->ReleasePending,0,0) &&
-         InterlockedCompareExchange(&D->FailureEpoch,0,0)==Epoch;
+  return !InterlockedCompareExchange(&D->ReleasePending,0,0) &&
+         InterlockedCompareExchange(&D->ReleaseEpoch,0,0)==Epoch;
 }
 
 static NTSTATUS HmSubmitReport(DEVICE_CONTEXT *D,const HM_HID_REPORT *Candidate,
@@ -779,8 +713,7 @@ static NTSTATUS HmSubmitReport(DEVICE_CONTEXT *D,const HM_HID_REPORT *Candidate,
   return S;
 }
 
-/* Pen report 3. Pen and finger reports share the one-report VHF token; a
- * pen that leaves range is reported even after an interrupt fault. */
+/* Pen report 3. Pen and finger reports share the one-report VHF token. */
 static NTSTATUS HmSubmitPenReport(DEVICE_CONTEXT *D,const HM_HID_PEN_REPORT *Candidate,
                                   const HM_PEN_STATE *Next) {
   NTSTATUS S;
@@ -800,7 +733,7 @@ static NTSTATUS HmSubmitPenReport(DEVICE_CONTEXT *D,const HM_HID_PEN_REPORT *Can
   return S;
 }
 
-/* Work item (PASSIVE_LEVEL): record the 1st, 2nd, 4th, ... accepted report. */
+/* Record the 1st, 2nd, 4th, ... accepted report. */
 static VOID HmDiagSubmitted(DEVICE_CONTEXT *D) {
   if (HmPowerOfTwo(InterlockedCompareExchange(&D->Diag.ReportsSubmitted,0,0))) HmDiagWrite(D);
 }
@@ -813,16 +746,10 @@ void HmReadWork(WDFWORKITEM Work) {
   HM_FRAME Frame={0},Empty={0}; HM_PEN Pen;
   HM_HID_REPORT Candidate; HM_HID_STATE NextState; NTSTATUS S; LONG Epoch;
   HM_HID_PEN_REPORT PenCandidate; HM_PEN_STATE PenNext;
-  BOOLEAN HasReadyWork,NeedsDisable,GotFrame,GotPen;
+  BOOLEAN GotFrame,GotPen;
   if (!HmIsActive(D)) goto Done;
   for (;;) {
     if (!HmIsActive(D)) break;
-    if (InterlockedCompareExchange(&D->InterruptFaulted,0,0)) {
-      if (D->Interrupt && InterlockedCompareExchange(&D->InterruptDisabled,1,0)==0)
-        (VOID)WdfInterruptDisable(D->Interrupt);
-      InterlockedExchange(&D->HasPendingFrame,0); HmClearFrames(D);
-      HmClearPen(D,D->PenState.InRange!=0);
-    }
     if (InterlockedCompareExchange(&D->ReleasePending,0,0) &&
         InterlockedCompareExchange(&D->VhfReady,0,0)) {
       if (!HmBuildHidReport(&Empty,D->Orientation,&D->HidState,&Candidate,&NextState)) break;
@@ -837,8 +764,8 @@ void HmReadWork(WDFWORKITEM Work) {
       if (S==STATUS_SUCCESS) HmDiagSubmitted(D);
       continue;
     }
-    /* Pen out of range after a fault or power transition. Samples read
-     * before the request are void. */
+    /* Pen out of range after a power transition. Samples read before the
+     * request are void. */
     if (InterlockedCompareExchange(&D->PenLeavePending,0,0) &&
         InterlockedCompareExchange(&D->VhfReady,0,0)) {
       InterlockedExchange(&D->HasPendingPen,0);
@@ -854,11 +781,11 @@ void HmReadWork(WDFWORKITEM Work) {
       if (!InterlockedCompareExchange(&D->VhfReady,0,0)) break;
       Frame=D->PendingFrame;
       if (!HmBuildHidReport(&Frame,D->Orientation,&D->HidState,&Candidate,&NextState)) {
-        InterlockedExchange(&D->HasPendingFrame,0); HmRecordFailure(D); continue;
+        InterlockedExchange(&D->HasPendingFrame,0); continue;
       }
       /* An all-up frame with nothing down changes nothing; see above. */
       if (!Candidate.ContactCount) { InterlockedExchange(&D->HasPendingFrame,0); continue; }
-      Epoch=InterlockedCompareExchange(&D->FailureEpoch,0,0);
+      Epoch=InterlockedCompareExchange(&D->ReleaseEpoch,0,0);
       S=HmSubmitReport(D,&Candidate,&NextState,FALSE,Epoch);
       if (!NT_SUCCESS(S)) break;
       if (S==STATUS_SUCCESS) HmDiagSubmitted(D);
@@ -884,21 +811,15 @@ void HmReadWork(WDFWORKITEM Work) {
   }
 Done:
   InterlockedExchange(&D->WorkQueued,0);
-  if (HmIsActive(D)) {
-    NeedsDisable=InterlockedCompareExchange(&D->InterruptFaulted,0,0) &&
-                 D->Interrupt &&
-                 !InterlockedCompareExchange(&D->InterruptDisabled,0,0);
-    HasReadyWork=InterlockedCompareExchange(&D->VhfReady,0,0) &&
-                 (HmQueueHasFrames(D) ||
-                  InterlockedCompareExchange(&D->ReleasePending,0,0) ||
-                  InterlockedCompareExchange(&D->HasPendingFrame,0,0) ||
-                  InterlockedCompareExchange(&D->PenLeavePending,0,0) ||
-                  InterlockedCompareExchange(&D->HasPendingPen,0,0));
-    if (NeedsDisable || HasReadyWork) HmQueueWork(D);
-  }
+  if (HmIsActive(D) && InterlockedCompareExchange(&D->VhfReady,0,0) &&
+      (HmQueueHasFrames(D) ||
+       InterlockedCompareExchange(&D->ReleasePending,0,0) ||
+       InterlockedCompareExchange(&D->HasPendingFrame,0,0) ||
+       InterlockedCompareExchange(&D->PenLeavePending,0,0) ||
+       InterlockedCompareExchange(&D->HasPendingPen,0,0))) HmQueueWork(D);
 }
 
-/* Records how this D0 entry ended and writes the record (PASSIVE_LEVEL). */
+/* Records how this D0 entry ended. */
 static NTSTATUS HmD0EntryDone(DEVICE_CONTEXT *D,LONG Step,NTSTATUS StepStatus,NTSTATUS Result) {
   InterlockedExchange(&D->Diag.D0Step,Step);
   InterlockedExchange(&D->Diag.D0StepStatus,StepStatus);
@@ -906,19 +827,40 @@ static NTSTATUS HmD0EntryDone(DEVICE_CONTEXT *D,LONG Step,NTSTATUS StepStatus,NT
   return Result;
 }
 
-static HM_STATUS HmEnterRecorded(DEVICE_CONTEXT *D,HM_ENTRY_REASON Reason) {
-  HM_STATUS Status=HmEnter(&D->HimaxIo,Reason);
-  /* SenseOn can acknowledge writes even while the firmware stays idle. */
-  if (Status==HmOk && Reason==HmEntryInitialHandoff)
-    Status=HmEnter(&D->HimaxIo,HmEntryRetainedResume);
+/* Checks the chip ID, starts sensing on the first entry and reads the firmware
+ * state. An IC that is not running is restarted as in himax_mcu_power_on_init:
+ * reload flag cleared, hx83132_sense_on(0) (interface on, stop request cleared,
+ * 10 ms, system reset), then up to 30 polls for the 0x72c0 of the reloaded
+ * firmware; stock goes on without it too. The recorded status keeps the
+ * HmStateError that led to the restart. */
+static HM_STATUS HmStart(DEVICE_CONTEXT *D,BOOLEAN Initial) {
+  static const UCHAR Clear[4]={0,0,0,0};
+  UCHAR Flag[4]; ULONG I; HM_STATUS Status=HmOk;
+  if (Initial) Status=HmEnter(&D->HimaxIo,HmEntryInitialHandoff);
+  if (Status==HmOk) Status=HmEnter(&D->HimaxIo,HmEntryRetainedResume);
   InterlockedExchange(&D->Diag.LastEnterStatus,(LONG)Status);
+  if (Status!=HmStateError) return Status;
+  Status=HmRegisterWrite(&D->HimaxIo,HM_FW_RELOAD,Clear,sizeof(Clear));
+  if (Status!=HmOk) return Status;
+  Status=HmInterfaceOn(&D->HimaxIo);
+  if (Status!=HmOk && Status!=HmTimeout) return Status;
+  Status=HmRegisterWrite(&D->HimaxIo,0x9000005cU,Clear,sizeof(Clear));
+  if (Status!=HmOk) return Status;
+  HmTransportDelay(D,10000,10001);
+  Status=HmResetController(D);
+  for (I=0;Status==HmOk && I<30;I++) {
+    if (HmRegisterRead(&D->HimaxIo,HM_FW_RELOAD,Flag,sizeof(Flag))==HmOk &&
+        Flag[0]==0xc0 && Flag[1]==0x72 && !Flag[2] && !Flag[3]) break;
+    HmTransportDelay(D,10000,11000);
+  }
   return Status;
 }
 
 NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     T70_TRACE_POWER(Previous);
-  DEVICE_CONTEXT *D=DeviceContext(Device); KIRQL OldIrql; NTSTATUS S;
+  DEVICE_CONTEXT *D=DeviceContext(Device); NTSTATUS S;
   HM_STATUS HimaxStatus,PenStatus; HM_FRAME Frame={0}; HM_PEN Pen={0};
+  UCHAR Raw[EVENT_BYTES];
   UNREFERENCED_PARAMETER(Previous);
   InterlockedIncrement(&D->Diag.D0Entries);
   InterlockedExchange(&D->Diag.LastEnterStatus,-1);
@@ -926,47 +868,25 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
     return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_RESOURCES,STATUS_DEVICE_NOT_READY,STATUS_DEVICE_NOT_READY));
   if (HmIsActive(D))
     return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_ACTIVE,STATUS_INVALID_DEVICE_STATE,STATUS_INVALID_DEVICE_STATE));
-  D->PenMode=HmPenModeUnverified;
   if (!D->InitialEntryCompleted) {
     /* HMXR is sampled for every failed initial attempt; it is never reused as
      * evidence after a successful D0 entry. */
     S=HmFirmwareReady(D);
     if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY));
-    HimaxStatus=HmEnterRecorded(D,HmEntryInitialHandoff);
   } else {
-    /* Check the pads, then verify the chip ID and running firmware over SPB.
-     * The KMDF interrupt remains disabled until D0 entry succeeds. */
     S=HmResumeReady(D);
     if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_RESUME_READY,S,STATUS_DEVICE_NOT_READY));
-    HimaxStatus=HmEnterRecorded(D,HmEntryRetainedResume);
-    if (HimaxStatus!=HmOk) {
-      /* Retry the stock no-reset SenseOn path. Its successful writes
-       * do not attest that the firmware resumed. Verify the running
-       * state again before enabling the snapshot or IRQ. */
-      S=HmFirmwareReady(D);
-      if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_FIRMWARE_READY,S,STATUS_DEVICE_NOT_READY));
-      HimaxStatus=HmEnterRecorded(D,HmEntryInitialHandoff);
-    }
   }
+  HimaxStatus=HmStart(D,!D->InitialEntryCompleted);
   if (HimaxStatus!=HmOk) {
     S=HimaxStatus==HmInvalid?STATUS_DEVICE_CONFIGURATION_ERROR:STATUS_DEVICE_NOT_READY;
     return (NTSTATUS)T70_TRACE_RESULT(HmD0EntryDone(D,HM_D0_STEP_ENTER,S,S));
   }
-  HmProbePenMode(D,&D->HimaxIo);
-  KeAcquireSpinLock(&D->FrameLock,&OldIrql);
-  D->FrameHead=0; D->FrameCount=0;
-  KeReleaseSpinLock(&D->FrameLock,OldIrql);
-  InterlockedExchange(&D->HasPendingFrame,0);
-  InterlockedExchange(&D->FailureCount,0);
-  InterlockedExchange(&D->PacketErrorCount,0);
-  InterlockedExchange(&D->InterruptFaulted,0); InterlockedExchange(&D->InterruptDisabled,0);
-  if (D->HidState.ActiveMask) (VOID)HmRequestRelease(D);
-  else InterlockedExchange(&D->ReleasePending,0);
-  InterlockedExchange(&D->PenErrorCount,0);
-  HmClearPen(D,D->PenState.InRange!=0);
+  if (D->PenMode==HmPenModeUnverified) D->PenMode=HmReadPenMode(&D->HimaxIo);
+  D->ZeroEvents=0;
   // The GPIO controller can clear an edge that arrived while interrupts were masked.
   // A failed idle snapshot is not an interrupt fault.
-  if (HmReadEvent(D,&Frame,&Pen,&PenStatus)==HmOk) {
+  if (HmReadEvent(D,Raw,&Frame,&Pen,&PenStatus)==HmOk) {
     InterlockedIncrement(&D->Diag.D0SnapshotFrames); HmQueueFrame(D,&Frame);
   }
   HmHandlePen(D,PenStatus,&Pen);
@@ -978,18 +898,14 @@ NTSTATUS HmD0Entry(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Previous) {
 
 NTSTATUS HmD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
     T70_TRACE_POWER(Target);
-  DEVICE_CONTEXT *D=DeviceContext(Device); KIRQL OldIrql; NTSTATUS S;
+  DEVICE_CONTEXT *D=DeviceContext(Device); NTSTATUS S;
   HM_FRAME Empty={0}; HM_HID_REPORT Candidate; HM_HID_STATE NextState; LONG Epoch;
   HM_HID_PEN_REPORT PenCandidate; HM_PEN_STATE PenNext;
   UNREFERENCED_PARAMETER(Target);
   InterlockedIncrement(&D->Diag.D0Exits);
   InterlockedExchange(&D->Active,0); InterlockedExchange(&D->ReadyValidated,0);
   WdfWorkItemFlush(D->Work);
-  KeAcquireSpinLock(&D->FrameLock,&OldIrql); D->FrameHead=0; D->FrameCount=0;
-  KeReleaseSpinLock(&D->FrameLock,OldIrql);
-  InterlockedExchange(&D->HasPendingFrame,0);
-  if (D->HidState.ActiveMask) (VOID)HmRequestRelease(D);
-  else InterlockedExchange(&D->ReleasePending,0);
+  HmRequestRelease(D);
   if (D->HidState.ActiveMask && InterlockedCompareExchange(&D->VhfReady,0,0) &&
       HmBuildHidReport(&Empty,D->Orientation,&D->HidState,&Candidate,&NextState)) {
     Epoch=InterlockedCompareExchange(&D->ReleasePending,0,0);
@@ -1006,7 +922,6 @@ NTSTATUS HmD0Exit(WDFDEVICE Device,WDF_POWER_DEVICE_STATE Target) {
   return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
 
-/* May run at DISPATCH_LEVEL: count only, never write the record here. */
 void HmVhfReady(PVOID Context) {
   DEVICE_CONTEXT *D=Context;
   InterlockedIncrement(&D->Diag.VhfReadyCallbacks);
@@ -1069,6 +984,9 @@ NTSTATUS HmDeviceAdd(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_WORKITEM_CONFIG_INIT(&WorkConfig,HmReadWork);
   WDF_OBJECT_ATTRIBUTES_INIT(&A); A.ParentObject=Device;
   S=WdfWorkItemCreate(&WorkConfig,&A,&D->Work); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
+  WDF_WORKITEM_CONFIG_INIT(&WorkConfig,HmDiagWork);
+  WDF_OBJECT_ATTRIBUTES_INIT(&A); A.ParentObject=Device;
+  S=WdfWorkItemCreate(&WorkConfig,&A,&D->DiagWork); if (!NT_SUCCESS(S)) return (NTSTATUS)T70_TRACE_RESULT(S);
   {
     const UCHAR *Descriptor; USHORT DescriptorLength;
     D->Orientation=HmReadOrientation(D);

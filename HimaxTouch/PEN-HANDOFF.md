@@ -47,26 +47,20 @@ written to the controller for the pen.
 
 ## Windows implementation
 
-Windows reads the live stylus-enable, format and ratio fields after the
-firmware reaches its running state. The stock enabled format 2 at ratio
-10 uses the full 68-byte event. Confirmed touch-only firmware uses the
-short touch report. After a transport error the driver checks the format
-again during event reads in the same D0 session, at least one second
-apart. Each event-time probe shares a 20 ms SPB request budget and stops
-sending transfers after the first error. Until the probe succeeds, the
-driver keeps reading the full frame for touch.
-An unsupported format from a successful register read is checked again
-at the next D0 entry. The driver verifies the running state after SenseOn
-at startup and after a failed retained-state check on resume.
+Windows reads the live stylus-enable, format and ratio fields once, when
+the firmware runs at the first D0 entry, as himax_mcu_tp_info_check does at
+probe. The stock enabled format 2 at ratio 10 uses the full 68-byte event.
+Confirmed touch-only firmware uses the short touch report. After a failed
+read or an unsupported format the driver reads the full event for touch,
+sends no pen reports and reads the fields again at the next D0 entry.
 
 The driver decodes the pen block as stock himax_parse_report_points format 2 (HmDecodeEvent in HimaxCore): big-endian
 X, Y and pressure, signed X/Y tilt in degrees, a flag byte (bit0 hover,
 bit1 barrel, bit2 second button, bit3 ID frame, bits 4–7 ID part), then the
 battery byte or two ID bytes. The four ID parts form a 56-bit ID checked
 with the stock wgp_pen_id_crc hash. The stock checksum covers all 68 bytes
-when the stylus flag is set, so the pen block is accepted only under that
-sum; the finger report is accepted under its own 56-byte sum or the 68-byte
-sum. Coordinates past (max+1)*10-1 mean no pen, as in stock; an all-zero pen
+when the stylus flag is set, so an event that fails it is dropped, fingers
+and pen. Coordinates past (max+1)*10-1 mean no pen, as in stock; an all-zero pen
 block is also taken as no pen.
 
 The VHF device adds a Digitizers Pen application collection with input
@@ -77,8 +71,8 @@ with the null state, Tip Pressure 0–4095, X/Y Tilt in 0.01 degree over
 and Invert are absent because stock never reports them; the battery byte has
 no known scale and is kept in HmDiag only. Pen and touch arbitration is left
 to Windows; the driver does not suppress fingers while the pen is in range.
-The pen leaves range after an interrupt fault, at D0 exit and after three
-pen blocks that fail the sum, so a lost pen cannot keep touch rejected.
+The pen leaves range when the controller is reset and at D0 exit, so a lost
+pen cannot keep touch rejected.
 
 ## Open on hardware
 
