@@ -105,6 +105,9 @@ typedef struct {
      * window rejects any image that routes a region to EMI. */
     uint32_t EmiOffset;
     uint32_t EmiBytes;
+    /* Optional validated per-device WIFI_CFG_PARAM_STRUCT from the stock
+     * NVRAM record. Keep it immutable and valid for the core lifetime. */
+    const uint8_t *Nvram;
 } MTK_WLAN_PLATFORM;
 
 /* One device-visible region of MtkWlanCoreDmaBytes() bytes, below 4 GiB,
@@ -127,6 +130,7 @@ typedef struct {
 #define MTK_WLAN_MAX_IES 2268U
 #define MTK_WLAN_MAX_ASSOC_IES 1024U
 #define MTK_WLAN_MAX_MULTICAST 32U          /* MAX_NUM_GROUP_ADDR */
+#define MTK_WLAN_NVRAM_BYTES 2048U           /* WIFI_CFG_PARAM_STRUCT */
 /* Receive filter: PARAM_PACKET_FILTER_*, the values of NDIS_PACKET_TYPE_*. */
 #define MTK_WLAN_FILTER_DIRECTED 0x1U
 #define MTK_WLAN_FILTER_MULTICAST 0x2U

@@ -149,9 +149,11 @@ typedef struct {
     OBSERVED Seen;
 } FIXTURE;
 
-static void Open(FIXTURE *F, const uint8_t *Image, size_t Bytes)
+static void OpenWithNvram(FIXTURE *F, const uint8_t *Image, size_t Bytes, const uint8_t *Nvram)
 {
     const uint32_t DmaBytes = MtkWlanCoreDmaBytes(), EmiOffset = 0x2f0000U;
+    /* mt6789.dts /soc/wifi emi-size = 0x600000. */
+    assert(DmaBytes == 0x7f000U && DmaBytes <= 0x600000U);
     memset(F, 0, sizeof(*F));
     F->Model = calloc(1, sizeof(*F->Model));
     F->Core = calloc(1, MtkWlanCoreBytes());
@@ -165,10 +167,16 @@ static void Open(FIXTURE *F, const uint8_t *Image, size_t Bytes)
     ModelFirmwareInit(F->Model);
     MTK_WLAN_PLATFORM Platform;
     ModelPlatform(F->Model, &Platform);
+    Platform.Nvram = Nvram;
     MTK_WLAN_DMA_REGION Region = {F->Dma, F->Model->DmaBus, DmaBytes};
     MTK_WLAN_EVENTS Events = {&F->Seen, Bss, Scan, Sae, Joined, Left, Receive, ReceiveFull,
                               Transmitted, Quality, Fault};
     assert(MtkWlanCoreInit(F->Core, &Platform, &Events, &Region) == MtkWlanOk);
+}
+
+static void Open(FIXTURE *F, const uint8_t *Image, size_t Bytes)
+{
+    OpenWithNvram(F, Image, Bytes, NULL);
 }
 
 static void Close(FIXTURE *F)
@@ -212,6 +220,7 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     assert(Stage == MtkWlanStageRunning && !memcmp(Caps.PermanentAddress, Model->Mac, 6));
     /* wlanAdapterStart and wlanOnPreNetRegister, in stock order. */
     static const uint8_t StartCommands[] = {0x8a, 0x02, 0x0f, 0x0f, 0x28, 0x0a, 0xc1};
+    assert(Model->NvramCommands == 0 && Model->NvramBytes == 0);
     assert(Model->Commands == sizeof(StartCommands) && !MtkWlanCoreResetRequested(Core));
     for (unsigned Index = 0; Index < sizeof(StartCommands); ++Index)
         assert(Model->CommandLog[Index] == StartCommands[Index]);
@@ -905,6 +914,28 @@ static void ExerciseInterruptProtocol(const uint8_t *Image, size_t Bytes, uint32
     Close(&F);
 }
 
+static void ExerciseNvram(const uint8_t *Image, size_t Bytes, uint32_t Adie)
+{
+    uint8_t Nvram[MTK_WLAN_NVRAM_BYTES];
+    for (uint32_t Index = 0; Index < sizeof(Nvram); ++Index)
+        Nvram[Index] = (uint8_t)(Index * 29U + 11U);
+    FIXTURE F;
+    OpenWithNvram(&F, Image, Bytes, Nvram);
+    MTK_WLAN_CORE *Core = F.Core;
+    CONN_MODEL *Model = F.Model;
+    MTK_WLAN_CAPABILITIES Caps;
+    uint32_t Stage = UINT32_MAX, Detail = UINT32_MAX;
+    assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanOk);
+    static const uint8_t StartCommands[] = {0x8a, 0x02, 0x0f, 0x0f, 0x48, 0x28, 0x0a, 0xc1};
+    assert(Model->Commands == sizeof(StartCommands) && Model->NvramCommands == 1 &&
+           Model->NvramBytes == MTK_WLAN_NVRAM_BYTES &&
+           !memcmp(Model->Nvram, Nvram, sizeof(Nvram)));
+    for (unsigned Index = 0; Index < sizeof(StartCommands); ++Index)
+        assert(Model->CommandLog[Index] == StartCommands[Index]);
+    assert(MtkWlanCoreStop(Core) == MtkWlanOk && MtkWlanCoreDmaQuiesced(Core));
+    Close(&F);
+}
+
 static void ExerciseFwdlFailureDiag(const uint8_t *Image, size_t Bytes, uint32_t Adie)
 {
     FIXTURE F;
@@ -961,6 +992,7 @@ int main(int Argc, char **Argv)
         assert(Image && fread(Image, 1, (size_t)Bytes, File) == (size_t)Bytes);
         fclose(File);
         Exercise(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
+        ExerciseNvram(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseLink(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseLateDescriptor(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseFwdlFailureDiag(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
@@ -969,6 +1001,7 @@ int main(int Argc, char **Argv)
     }
     puts("MtkWlan station: both firmware images, start commands, scan and its timeout, radio off, join retries, WPA2/EAPOL, WPA3 SAE forwarding/PMF, key cleanup, and TX passed");
     puts("MtkWlan link: 5 GHz and ERP parameters, power mode, held data, duplicates, replays, fragments, EAPOL protection, refused joins, SA Query, beacon loss, deauthentication status, command timeouts and late descriptors passed");
+    puts("MtkWlan NVRAM: optional CID 0x48 in stock order, exact synthetic payload, no command when input is absent, and 0x7f000 DMA layout within 6 MiB passed");
     puts("MtkWlan GSIV 441: owner ISR masks WPDMA_INT_MSK, service re-arms, SER fault and stop stay masked passed");
     return 0;
 }

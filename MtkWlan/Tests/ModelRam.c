@@ -314,6 +314,12 @@ void ModelRamCommand(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes)
     case 0x0f:
         CheckDomain(Model, Body, Bytes - CommandHeader);
         break;
+    case 0x48:
+        assert(Bytes == CommandHeader + MTK_WLAN_NVRAM_BYTES);
+        ++Model->NvramCommands;
+        Model->NvramBytes = Bytes - CommandHeader;
+        memcpy(Model->Nvram, Body, MTK_WLAN_NVRAM_BYTES);
+        break;
     case 0xc1:
         assert(Bytes == CommandHeader + 200 && ModelGet32(Body) <= 32 && !Body[4]);
         Model->MulticastCount = ModelGet32(Body);

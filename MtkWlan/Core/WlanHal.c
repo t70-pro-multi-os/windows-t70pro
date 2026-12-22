@@ -104,7 +104,7 @@ uint32_t WlanLayout(MTK_WLAN_CORE *Core)
                             WLAN_REG_TX_EXT(0), true},
         [WlanRingTxFwdl] = {WLAN_FWDL_COUNT, WLAN_FWDL_BYTES, WLAN_REG_TX_RING(WLAN_HW_TX_FWDL),
                             WLAN_REG_TX_EXT(7), true},
-        [WlanRingTxCmd] = {WLAN_CMD_COUNT, WLAN_CMD_BYTES, WLAN_REG_TX_RING(WLAN_HW_TX_CMD),
+        [WlanRingTxCmd] = {WLAN_CMD_COUNT, WLAN_CMD_RING_BYTES, WLAN_REG_TX_RING(WLAN_HW_TX_CMD),
                            WLAN_REG_TX_EXT(6), true},
         [WlanRingRxData] = {WLAN_RX_DATA_COUNT, WLAN_RX_BYTES, WLAN_REG_RX_RING(WLAN_HW_RX_DATA),
                             WLAN_REG_RX_EXT(0), false},

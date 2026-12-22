@@ -42,6 +42,7 @@ typedef struct {
 #define WLAN_CMD_POWER_SAVE_MODE        0x05U
 #define WLAN_CMD_SET_RX_FILTER          0x0aU
 #define WLAN_CMD_SET_DOMAIN_INFO        0x0fU
+#define WLAN_CMD_SET_NVRAM_SETTINGS     0x48U
 #define WLAN_CMD_SET_DBDC_PARMS         0x28U
 #define WLAN_CMD_GET_LINK_QUALITY       0x81U
 #define WLAN_CMD_GET_NIC_CAPABILITY_V2  0x8aU

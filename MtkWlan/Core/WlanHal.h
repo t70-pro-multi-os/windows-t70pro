@@ -93,6 +93,9 @@
 #define WLAN_TOKENS                 64U
 #define WLAN_TOKEN_BYTES            2048U
 #define WLAN_CMD_COUNT              16U
+/* 64-byte WIFI_CMD header + the 2048-byte stock NVRAM settings payload.
+ * 64-byte slot alignment leaves the existing data-command limit unchanged. */
+#define WLAN_CMD_RING_BYTES         2112U
 #define WLAN_CMD_BYTES              2048U
 #define WLAN_FWDL_COUNT             8U
 #define WLAN_FWDL_BYTES             2176U

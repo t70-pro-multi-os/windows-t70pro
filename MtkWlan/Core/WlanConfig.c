@@ -153,6 +153,17 @@ MTK_WLAN_STATUS WlanDefaultConfiguration(MTK_WLAN_CORE *Core)
         Status = DomainInfo(Core, false, &Detail);
     if (Status != MtkWlanOk)
         return Status;
+    /* wlanLoadManufactureData sends the validated WIFI_CFG_PARAM_STRUCT
+     * after domain information and before the remaining adapter setup. The
+     * caller has already read and checked this tablet's NVRAM record. */
+    if (Core->Platform.Nvram) {
+        uint8_t *Nvram = WlanCommandPayload(Core, MTK_WLAN_NVRAM_BYTES);
+        memcpy(Nvram, Core->Platform.Nvram, MTK_WLAN_NVRAM_BYTES);
+        Status = WlanCommandPost(Core, WLAN_CMD_SET_NVRAM_SETTINGS, true,
+                                 MTK_WLAN_NVRAM_BYTES, &Detail);
+        if (Status != MtkWlanOk)
+            return Status;
+    }
     /* cnmUpdateDbdcSetting with DBDC disabled (1x1, ucDbdc 0). */
     uint8_t *Dbdc = WlanCommandPayload(Core, DBDC_BYTES);
     Dbdc[4] = 1;                        /* ucCmdVer */

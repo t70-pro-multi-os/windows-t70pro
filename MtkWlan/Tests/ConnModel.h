@@ -84,6 +84,8 @@ typedef struct {
     /* RAM firmware */
     uint8_t Mac[6];
     uint32_t Commands, CommandLog[MODEL_LOG];
+    uint32_t NvramCommands, NvramBytes;
+    uint8_t Nvram[MTK_WLAN_NVRAM_BYTES];
     uint8_t LastSeq;
     uint32_t DropCid;               /* never answer this command (0: none) */
     uint32_t UnknownCid;            /* answer it with event 0xfe */

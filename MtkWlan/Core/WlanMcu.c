@@ -13,6 +13,9 @@
 #include "WlanInternal.h"
 
 #define CMD_HEADER_BYTES        64U
+_Static_assert(CMD_HEADER_BYTES + MTK_WLAN_NVRAM_BYTES == WLAN_CMD_RING_BYTES, "NVRAM command ring size");
+_Static_assert((WLAN_CMD_RING_BYTES & 63U) == 0, "NVRAM command DMA alignment");
+_Static_assert(WLAN_CMD_RING_BYTES <= WLAN_STAGE_BYTES, "NVRAM command staging capacity");
 #define CMD_PQ_ID               0x8000U
 #define CMD_PACKET_TYPE         0xa0U
 #define CMD_PKT_FT              0x2U
@@ -47,7 +50,7 @@ MTK_WLAN_STATUS WlanCommandSend(MTK_WLAN_CORE *Core, uint8_t Cid, bool Set, uint
     uint8_t *Frame = Core->TxStage;
     const uint32_t Total = CMD_HEADER_BYTES + Bytes;
     WLAN_PENDING_CMD *Slot = NULL;
-    if (Total > WLAN_CMD_BYTES)
+    if (Total > WLAN_CMD_RING_BYTES)
         return MtkWlanInvalid;
     if (!Core->DmaRunning || !Core->FirmwareRunning)
         return MtkWlanNotReady;
