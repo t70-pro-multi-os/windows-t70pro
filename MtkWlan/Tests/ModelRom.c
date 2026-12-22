@@ -67,7 +67,7 @@ static void InitEvent(CONN_MODEL *Model, uint8_t Seq, uint8_t Status, uint8_t Ci
     ModelPut16(Frame + 2, 0xe000);
     ModelPut16(Frame + 20, 12);
     ModelPut16(Frame + 22, 0xe000);
-    Frame[24] = Model->BadInitEvent ? 0x02 : 0x01;   /* INIT_EVENT_ID_CMD_RESULT */
+    Frame[24] = 0x01;                   /* INIT_EVENT_ID_CMD_RESULT */
     Frame[25] = Model->BadInitSeq ? (uint8_t)(Seq + 1) : Seq;
     Frame[28] = Model->InitStatusError ? 1 : Status;
     Frame[29] = Cid;
@@ -153,7 +153,6 @@ static void WifiStart(CONN_MODEL *Model, const uint8_t *Payload, uint32_t Bytes,
             continue;
         Ok = (Region->Features & 0x80) ? EmiMatches(Model, Region) : Region->Done;
     }
-    Model->StartOverride = Bytes >= 8 ? ModelGet32(Payload) : 0;
     Model->StartAddress = Bytes >= 8 ? ModelGet32(Payload + 4) : 0;
     if (!Ok) {
         Violation(Model, "WIFI_START before a complete download", Model->StartAddress);
@@ -177,6 +176,8 @@ static void RomTx(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes)
     }
     const uint16_t Total = ModelGet16(Frame);
     const uint8_t Cid = Frame[36], Seq = Frame[39];
+    if (!Seq)
+        Violation(Model, "sequence number of the unsolicited events", Cid);
     if (Total < 64 || Total > Bytes || ((Total + 3U) & ~3U) != Bytes)
         Violation(Model, "init byte count", Total);
     if (ModelGet16(Frame + 32) != Total - 32)
@@ -187,7 +188,6 @@ static void RomTx(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes)
         Violation(Model, "init queue or packet format", ModelGet16(Frame + 2));
     const uint8_t *Payload = Frame + 64;
     const uint32_t PayloadBytes = Total >= 64 ? Total - 64U : 0;
-    Model->LastInitSeq = Seq;
     switch (Cid) {
     case 0:
         Scatter(Model, Payload, PayloadBytes);
@@ -231,16 +231,4 @@ void ModelFirmwareTx(CONN_MODEL *Model, uint32_t Ring, const uint8_t *Frame, uin
         return;
     }
     Violation(Model, "TX on an unused ring", Ring);
-}
-
-void ModelRomRestart(CONN_MODEL *Model)
-{
-    Model->Fw = ModelRom;
-    Model->Regs[SYNC0] &= ~0x6U;
-    Model->CurrentRegion = UINT32_MAX;
-    Model->InRegion = false;
-    for (uint32_t Index = 0; Index < Model->RegionCount; ++Index) {
-        Model->Regions[Index].Done = false;
-        Model->Regions[Index].Received = 0;
-    }
 }

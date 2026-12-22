@@ -6,14 +6,17 @@
 #include <string.h>
 
 typedef struct {
-    unsigned Bss, Scans, Joins, Left, Rx, Tx, Faults, Sae;
+    unsigned Bss, Scans, Joins, Left, Rx, Tx, Faults, Sae, Quality;
+    unsigned RxLimit;                       /* room for this many, 0: always */
     bool PmkidSeen, ExpectPmkid;
     uint8_t Ies[256];
     MTK_WLAN_BSS_REPORT Ap;
     MTK_WLAN_STATUS ScanStatus, JoinStatus;
     MTK_WLAN_PHASE JoinPhase;
-    uint16_t Reason, Aid;
-    uint32_t TxCookie;
+    uint16_t Reason, Aid, Code;
+    uint8_t LeaveFrame;                     /* frame control of what ended the link, 0 without one */
+    uint32_t TxCookie, RxBytes, RxFlags;
+    uint8_t RxFrame[600];
 } OBSERVED;
 
 static void Bss(void *Context, const MTK_WLAN_BSS_REPORT *Report)
@@ -47,6 +50,10 @@ static void Joined(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
     Seen->JoinStatus = Result->Status;
     Seen->JoinPhase = Result->FailedPhase;
     Seen->Aid = Result->AssociationId;
+    Seen->Code = Result->StatusCode;
+    if (Result->StatusCode)                 /* the peer's refusal */
+        assert(Result->ResponseBytes >= 30 && Result->ResponseFrame[0] ==
+               (Result->FailedPhase == MtkWlanPhaseAuthentication ? 0xb0 : Seen->ExpectPmkid ? 0x30 : 0x10));
     if (Result->Status == MtkWlanOk) {
         assert(Result->RequestBytes >= 28 && Result->RequestFrame[0] == (Seen->ExpectPmkid ? 0x20 : 0));
         assert(Result->ResponseBytes >= 30 && Result->ResponseFrame[0] == (Seen->ExpectPmkid ? 0x30 : 0x10));
@@ -67,9 +74,11 @@ static void Joined(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
     ++Seen->Joins;
 }
 
-static void Left(void *Context, uint16_t Reason, bool Local)
+static void Left(void *Context, uint16_t Reason, bool Local, const uint8_t *Frame, uint16_t Bytes)
 {
     OBSERVED *Seen = Context;
+    assert(Frame ? !Local && Bytes >= 26 && Frame[24] == (uint8_t)Reason : !Bytes);
+    Seen->LeaveFrame = Frame ? Frame[0] : 0;
     Seen->Reason = Reason;
     ++Seen->Left;
 }
@@ -77,9 +86,17 @@ static void Left(void *Context, uint16_t Reason, bool Local)
 static void Receive(void *Context, const uint8_t *Frame, uint32_t Bytes, uint32_t Flags)
 {
     OBSERVED *Seen = Context;
-    assert(Bytes == 18 && Frame[12] == 0x88 && Frame[13] == 0x8e);
-    assert(Flags == (MTK_WLAN_RX_EAPOL | MTK_WLAN_RX_UNPROTECTED));
+    assert(Bytes >= 14 && Bytes <= sizeof(Seen->RxFrame));
+    memcpy(Seen->RxFrame, Frame, Bytes);
+    Seen->RxBytes = Bytes;
+    Seen->RxFlags = Flags;
     ++Seen->Rx;
+}
+
+static bool ReceiveFull(void *Context)
+{
+    const OBSERVED *Seen = Context;
+    return Seen->RxLimit && Seen->Rx == Seen->RxLimit;
 }
 
 static void Transmitted(void *Context, uint32_t Cookie, MTK_WLAN_STATUS Status)
@@ -90,7 +107,11 @@ static void Transmitted(void *Context, uint32_t Cookie, MTK_WLAN_STATUS Status)
     ++Seen->Tx;
 }
 
-static void Quality(void *Context, int8_t Rssi, uint32_t Rate) {}
+static void Quality(void *Context, int8_t Rssi, uint32_t Rate)
+{
+    assert(Rssi == -61 && Rate == 54000);
+    ++((OBSERVED *)Context)->Quality;
+}
 
 static void Fault(void *Context, MTK_WLAN_STATUS Status, uint32_t Stage, uint32_t Detail)
 {
@@ -121,30 +142,85 @@ static void Service(CONN_MODEL *Model, MTK_WLAN_CORE *Core)
     }
 }
 
+typedef struct {
+    CONN_MODEL *Model;
+    MTK_WLAN_CORE *Core;
+    uint8_t *Dma, *Emi;
+    OBSERVED Seen;
+} FIXTURE;
+
+static void Open(FIXTURE *F, const uint8_t *Image, size_t Bytes)
+{
+    const uint32_t DmaBytes = MtkWlanCoreDmaBytes(), EmiOffset = 0x2f0000U;
+    memset(F, 0, sizeof(*F));
+    F->Model = calloc(1, sizeof(*F->Model));
+    F->Core = calloc(1, MtkWlanCoreBytes());
+    F->Dma = aligned_alloc(4096, (DmaBytes + 4095U) & ~4095U);
+    F->Emi = calloc(1, 0x400000 - EmiOffset);
+    assert(F->Model && F->Core && F->Dma && F->Emi);
+    memset(F->Dma, 0, DmaBytes);
+    ModelInit(F->Model, F->Dma, 0x80000000U, DmaBytes, F->Emi, EmiOffset, 0x400000 - EmiOffset);
+    F->Model->Image = Image;
+    F->Model->ImageBytes = Bytes;
+    ModelFirmwareInit(F->Model);
+    MTK_WLAN_PLATFORM Platform;
+    ModelPlatform(F->Model, &Platform);
+    MTK_WLAN_DMA_REGION Region = {F->Dma, F->Model->DmaBus, DmaBytes};
+    MTK_WLAN_EVENTS Events = {&F->Seen, Bss, Scan, Sae, Joined, Left, Receive, ReceiveFull,
+                              Transmitted, Quality, Fault};
+    assert(MtkWlanCoreInit(F->Core, &Platform, &Events, &Region) == MtkWlanOk);
+}
+
+static void Close(FIXTURE *F)
+{
+    free(F->Dma);
+    free(F->Emi);
+    free(F->Core);
+    free(F->Model);
+}
+
+/* Nothing but time passes, in steps of the front end's 100 ms tick. */
+static void Idle(CONN_MODEL *Model, MTK_WLAN_CORE *Core, unsigned Ticks)
+{
+    while (Ticks--) {
+        ModelAdvance(Model, 100000);
+        Service(Model, Core);
+    }
+}
+
+/* What the AP sends: data from the distribution system. */
+#define FC_DATA 0x0208U
+#define FC_MORE 0x0400U
+#define FC_RETRY 0x0800U
+#define FC_PROTECTED 0x4000U
+#define FLAG_MISMATCH 0x0004U
+#define FLAG_FRAGMENT 0x0800U
+static const MODEL_RX_INFO Open802 = {.Control = FC_DATA, .Sequence = 0x10};
+static const uint8_t Eapol[] = {0x88, 0x8e, 2, 0, 0, 0};
+
 static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
 {
-    CONN_MODEL *Model = calloc(1, sizeof(*Model));
-    MTK_WLAN_CORE *Core = calloc(1, MtkWlanCoreBytes());
-    const uint32_t DmaBytes = MtkWlanCoreDmaBytes(), EmiOffset = 0x2f0000U;
-    uint8_t *Dma = aligned_alloc(4096, (DmaBytes + 4095U) & ~4095U);
-    uint8_t *Emi = calloc(1, 0x400000 - EmiOffset);
-    assert(Model && Core && Dma && Emi);
-    memset(Dma, 0, DmaBytes);
-    ModelInit(Model, Dma, 0x80000000U, DmaBytes, Emi, EmiOffset, 0x400000 - EmiOffset);
-    Model->Image = Image;
-    Model->ImageBytes = Bytes;
-    ModelFirmwareInit(Model);
-    MTK_WLAN_PLATFORM Platform;
-    ModelPlatform(Model, &Platform);
-    MTK_WLAN_DMA_REGION Region = {Dma, Model->DmaBus, DmaBytes};
-    OBSERVED Seen = {0};
-    MTK_WLAN_EVENTS Events = {&Seen, Bss, Scan, Sae, Joined, Left, Receive, Transmitted, Quality, Fault};
-    assert(MtkWlanCoreInit(Core, &Platform, &Events, &Region) == MtkWlanOk);
+    FIXTURE F;
+    Open(&F, Image, Bytes);
+    CONN_MODEL *Model = F.Model;
+    MTK_WLAN_CORE *Core = F.Core;
+#define Seen F.Seen
     MTK_WLAN_CAPABILITIES Caps;
     uint32_t Stage = UINT32_MAX, Detail = UINT32_MAX;
     assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanOk);
     assert(Detail != UINT32_MAX);
     assert(Stage == MtkWlanStageRunning && !memcmp(Caps.PermanentAddress, Model->Mac, 6));
+    /* wlanAdapterStart and wlanOnPreNetRegister, in stock order. */
+    static const uint8_t StartCommands[] = {0x8a, 0x02, 0x0f, 0x0f, 0x28, 0x0a, 0xc1};
+    assert(Model->Commands == sizeof(StartCommands) && !MtkWlanCoreResetRequested(Core));
+    for (unsigned Index = 0; Index < sizeof(StartCommands); ++Index)
+        assert(Model->CommandLog[Index] == StartCommands[Index]);
+    assert(Model->RxFilter == (MTK_WLAN_FILTER_ALL_MULTICAST | MTK_WLAN_FILTER_BROADCAST));
+    assert(MtkWlanSetReceiveFilter(Core, 0x2bU) == MtkWlanOk && Model->RxFilter == 0xbU);
+    static const uint8_t Groups[33][6] = {{1, 0, 0x5e, 0, 0, 1}};
+    assert(MtkWlanSetMulticastList(Core, Groups[0], 32) == MtkWlanOk && Model->MulticastCount == 32);
+    assert(MtkWlanSetMulticastList(Core, Groups[0], 33) == MtkWlanInvalid);
+    assert(MtkWlanSetMulticastList(Core, NULL, 0) == MtkWlanOk && !Model->MulticastCount);
     assert(MtkWlanSetAddress(Core, Model->Mac) == MtkWlanOk);
 
     MTK_WLAN_SCAN_REQUEST Search = {.ChannelCount = 1, .Channels = {{MtkWlanBand2G, 6}}};
@@ -155,25 +231,44 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     ModelQueueEvent(Model, 0x0d, 0, &Old, 1);
     Service(Model, Core);
     assert(!Seen.Scans);
-    // A WiFiCx radio-off task must stay pending until this scan abort drains;
-    // BSS teardown is part of the second, synchronous radio-off pass.
-    assert(MtkWlanSetRadio(Core, false) == MtkWlanPending);
-    assert(MtkWlanScanAbort(Core) == MtkWlanPending && Model->BssActive);
     assert(MtkWlanScan(Core, &Search) == MtkWlanBusy);
-    Service(Model, Core);
-    assert(Seen.Scans == 1 && Seen.ScanStatus == MtkWlanRemoved && Model->ScanCancels == 1);
-    assert(MtkWlanScanAbort(Core) == MtkWlanOk && Model->BssActive);
+    /* scnFsmMsgAbort finishes the request at once; the SCAN_DONE that still
+     * arrives has an old sequence number. Radio off needs no second pass. */
     assert(MtkWlanSetRadio(Core, false) == MtkWlanOk && !Model->BssActive);
+    assert(Seen.Scans == 1 && Seen.ScanStatus == MtkWlanRemoved && Model->ScanCancels == 1);
+    Service(Model, Core);
+    assert(Seen.Scans == 1 && MtkWlanScanAbort(Core) == MtkWlanOk && Model->ScanCancels == 1);
     assert(MtkWlanScan(Core, &Search) == MtkWlanNotReady);
     assert(MtkWlanSetRadio(Core, true) == MtkWlanOk);
     Search.Channels[0].Number = 15;
     assert(MtkWlanScan(Core, &Search) == MtkWlanInvalid);
     Search.Channels[0].Number = 6;
-    Model->ScanHold = false;
-    Model->ApRsn = true;
+    /* A scan the firmware never finishes ends after the stock 15 s. */
     assert(MtkWlanScan(Core, &Search) == MtkWlanPending);
+    Idle(Model, Core, 130);
+    assert(Seen.Scans == 1);
+    Idle(Model, Core, 15);
+    assert(Seen.Scans == 2 && Seen.ScanStatus == MtkWlanTimeout && Model->ScanCancels == 2);
+    /* All channels, passively: beacons only, the 33rd channel onwards goes
+     * into the extension list. */
+    Model->ScanHold = false;
+    MTK_WLAN_SCAN_REQUEST Listen = {.Passive = true};
+    memset(Listen.Bssid, 0xff, sizeof(Listen.Bssid));
+    assert(MtkWlanScan(Core, &Listen) == MtkWlanPending);
     Service(Model, Core);
-    assert(Seen.Scans == 2 && Seen.ScanStatus == MtkWlanOk && Seen.Bss == 1 && Seen.Ap.ProbeResponse);
+    static const uint8_t Any[6];
+    assert(Seen.Scans == 3 && Seen.Bss == 1 && !Seen.Ap.ProbeResponse && !memcmp(Model->ScanBssid, Any, 6));
+    assert(Model->PassiveScans == 1 && Model->ScanChannels == Caps.ChannelCount && Caps.ChannelCount == 38);
+    /* The firmware learns a new address when the BSS is activated again,
+     * and an idle station (AIS_STATE_IDLE) keeps none active. */
+    Model->Mac[5] ^= 1;
+    assert(!Model->BssActive && MtkWlanSetAddress(Core, Model->Mac) == MtkWlanOk);
+    Model->ApRsn = true;
+    memcpy(Search.Bssid, Model->ApBssid, 6);
+    assert(MtkWlanScan(Core, &Search) == MtkWlanPending && Model->BssActive);
+    Service(Model, Core);
+    assert(Seen.Scans == 4 && Seen.ScanStatus == MtkWlanOk && Seen.Bss == 2 && Seen.Ap.ProbeResponse);
+    assert(!Model->BssActive && !memcmp(Model->ScanBssid, Model->ApBssid, 6));
     assert(Seen.Ap.Channel.Number == 6 && !memcmp(Seen.Ap.Bssid, Model->ApBssid, 6));
 
     MTK_WLAN_CONNECT_REQUEST Connect = {
@@ -188,12 +283,27 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     Service(Model, Core);
     assert(Seen.Joins == 1 && Seen.JoinStatus != MtkWlanOk &&
            Seen.JoinPhase == MtkWlanPhaseAuthentication && !Model->AssocFrames);
+    assert(Model->ChannelAborts == 1 && Model->StaRecRemoves == 1 && !Model->BssActive);
+
+    /* A silent AP gets the frame twice, 512 TU apart (saa_fsm). */
+    Model->ApSilent = true;
+    assert(MtkWlanConnect(Core, &Connect) == MtkWlanPending);
+    Idle(Model, Core, 4);
+    assert(Model->AuthFrames == 2 && Seen.Joins == 1);
+    Idle(Model, Core, 4);
+    assert(Model->AuthFrames == 3 && Seen.Joins == 1);
+    Idle(Model, Core, 4);
+    assert(Model->AuthFrames == 3 && Seen.Joins == 2 && Seen.JoinStatus == MtkWlanTimeout &&
+           Seen.JoinPhase == MtkWlanPhaseAuthentication && Model->ChannelAborts == 2);
+    Model->ApSilent = false;
 
     Model->AuthStatus = 0;
     assert(MtkWlanConnect(Core, &Connect) == MtkWlanPending);
     Service(Model, Core);
-    assert(Seen.Joins == 2 && Seen.JoinStatus == MtkWlanOk && Seen.Aid == 2);
-    assert(Model->AuthFrames == 2 && Model->AssocFrames == 1 && Model->StaRecState == 3);
+    assert(Seen.Joins == 3 && Seen.JoinStatus == MtkWlanOk && Seen.Aid == 2);
+    assert(Model->AuthFrames == 4 && Model->AssocFrames == 1 && Model->StaRecState == 2 && Model->BssConnected);
+    /* The channel is held for the key handshake, and no scan leaves it. */
+    assert(Model->ChannelAborts == 2 && MtkWlanScan(Core, &Search) == MtkWlanBusy);
     assert(MtkWlanSetPortOpen(Core, true) == MtkWlanNotReady);
 
     uint8_t Data[60] = {0}, Handshake[] = {2, 0, 0, 0};
@@ -205,9 +315,10 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     Data[13] = 0x8e;
     memcpy(Data + 14, Handshake, sizeof(Handshake));
     assert(MtkWlanTransmit(Core, Data, 18, MTK_WLAN_TX_EXEMPT, 31) == MtkWlanOk);
-    ModelQueueEapol(Model, Handshake, sizeof(Handshake));
+    ModelQueueData(Model, Eapol, sizeof(Eapol), &Open802);
     Service(Model, Core);
-    assert(Seen.Rx == 1 && Seen.Tx == 1 && Seen.TxCookie == 31 && !Model->LastDataProtected);
+    assert(Seen.Rx == 1 && Seen.RxBytes == 18 && Seen.RxFlags == (MTK_WLAN_RX_EAPOL | MTK_WLAN_RX_UNPROTECTED));
+    assert(Seen.Tx == 1 && Seen.TxCookie == 31 && !Model->LastDataProtected);
 
     MTK_WLAN_KEY Ptk = {.Type = MtkWlanKeyPairwise, .Cipher = MTK_WLAN_CIPHER_CCMP, .KeyBytes = 16};
     memcpy(Ptk.Peer, Model->ApBssid, 6);
@@ -217,7 +328,22 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
                          .Cipher = MTK_WLAN_CIPHER_CCMP, .KeyBytes = 16};
     memset(Gtk.Key, 0x72, Gtk.KeyBytes);
     assert(MtkWlanSetKey(Core, &Gtk) == MtkWlanOk && Model->KeyCommands == 2);
-    assert(MtkWlanSetPortOpen(Core, true) == MtkWlanOk);
+    assert(Model->Keys[5] && Model->Keys[4]);
+    /* A rekey takes another key ID and with it another WTBL entry. */
+    Gtk.Index = 2;
+    assert(MtkWlanSetKey(Core, &Gtk) == MtkWlanOk && Model->Keys[4] && Model->Keys[6]);
+    /* Power save starts with the first beacon behind the authorized port. */
+    ModelQueueBeacon(Model, Model->ApBssid, "wlan-model", 6, true, false);
+    Service(Model, Core);
+    assert(!Model->PmConnected && !Model->PowerCommands);
+    assert(MtkWlanSetPortOpen(Core, true) == MtkWlanOk && Model->ChannelAborts == 3);
+    ModelQueueBeacon(Model, Model->ApBssid, "wlan-model", 6, true, false);
+    ModelQueueBeacon(Model, Model->ApBssid, "wlan-model", 6, true, false);
+    Service(Model, Core);
+    assert(Model->PmConnected == 1 && Model->DtimPeriod == 2 && Model->PowerMode == 2);
+    /* Link quality once per second. */
+    Idle(Model, Core, 25);
+    assert(Model->LinkQueries >= 2 && Model->LinkQueries <= 4 && Seen.Quality == Model->LinkQueries);
     Data[12] = 8;
     Data[13] = 0;
     Model->HoldTxReports = true;
@@ -227,10 +353,10 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     ModelReleaseTokens(Model);
     Service(Model, Core);
     assert(Seen.Tx == 2 && Seen.TxCookie == 32);
-    ModelPeerDeauth(Model, 8);
+    ModelPeerLeave(Model, 0xc0, 8, &Open802);
     Service(Model, Core);
     assert(Seen.Left == 1 && Seen.Reason == 8 && !MtkWlanTransmitSlots(Core));
-    assert(!Model->Keys[3]);
+    assert(!Model->Keys[4] && !Model->Keys[6] && Model->PmAborts == 1 && !Model->BssConnected);
 
     // Windows generates the SAE commit/confirm values. This fixture checks
     // that the driver forwards both transactions and waits for host success.
@@ -241,7 +367,7 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     Connect.GroupManagementCipher = MTK_WLAN_CIPHER_BIP_CMAC;
     assert(MtkWlanConnect(Core, &Connect) == MtkWlanPending);
     Service(Model, Core);
-    assert(Seen.Joins == 2 && !Seen.Sae && Model->AuthFrames == 2);
+    assert(Seen.Joins == 3 && !Seen.Sae && Model->AuthFrames == 4);
     const uint8_t Commit[] = {19, 0, 0x31, 0x32, 0x33};
     const uint8_t Confirm[] = {1, 0, 0x41, 0x42, 0x43};
     assert(MtkWlanSendAuthentication(Core, MTK_WLAN_AUTH_SAE, 1, 0, Commit, sizeof(Commit)) == MtkWlanOk);
@@ -253,19 +379,16 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     assert(Seen.Sae == 2 && Model->LastAuth[26] == 2 && Model->AssocFrames == 1);
     assert(MtkWlanAssociate(Core) == MtkWlanPending);
     Service(Model, Core);
-    assert(Seen.Joins == 3 && Seen.JoinStatus == MtkWlanOk && Model->AssocFrames == 2);
+    assert(Seen.Joins == 4 && Seen.JoinStatus == MtkWlanOk && Model->AssocFrames == 2);
     MTK_WLAN_KEY Igtk = {.Type = MtkWlanKeyIgtk, .Index = 4,
                          .Cipher = MTK_WLAN_CIPHER_BIP_CMAC, .KeyBytes = 16};
     memset(Igtk.Key, 0x55, Igtk.KeyBytes);
     assert(MtkWlanSetKey(Core, &Ptk) == MtkWlanOk && MtkWlanSetKey(Core, &Igtk) == MtkWlanOk);
-    assert(Model->Keys[0] && Model->Keys[1] && MtkWlanSetPortOpen(Core, true) == MtkWlanOk);
-    ModelPeerDeauth(Model, 6);
+    assert(Model->Keys[0] && Model->Keys[5] && MtkWlanSetPortOpen(Core, true) == MtkWlanOk);
+    assert(MtkWlanDisconnect(Core, 3) == MtkWlanPending && Seen.Left == 1 && Model->BssConnected);
     Service(Model, Core);
-    assert(Seen.Left == 1 && MtkWlanTransmitSlots(Core));
-    assert(MtkWlanDisconnect(Core, 3) == MtkWlanOk);
-    Service(Model, Core);
-    assert(Seen.Left == 2 && Seen.Reason == 3 && Model->DeauthFrames == 1);
-    assert(!Model->Keys[0] && !Model->Keys[1]);
+    assert(Seen.Left == 2 && Seen.Reason == 3 && Model->DeauthFrames == 1 && Model->LastDeauthProtected);
+    assert(!Model->BssConnected && Model->StaRecState == 0 && !Model->Keys[0] && !Model->BssActive);
 
     /* A cached SAE PMKID uses Open authentication and carries the identifier
      * in RSN, while retaining the SAE AKM and protected-management policy. */
@@ -275,19 +398,456 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     memset(Connect.Pmkid, 0x5a, sizeof(Connect.Pmkid));
     assert(MtkWlanConnect(Core, &Connect) == MtkWlanPending);
     Service(Model, Core);
-    assert(Seen.Joins == 4 && Seen.JoinStatus == MtkWlanOk && Seen.PmkidSeen);
+    assert(Seen.Joins == 5 && Seen.JoinStatus == MtkWlanOk && Seen.PmkidSeen);
     assert(Model->LastAuth[24] == 0 && Model->LastAuth[25] == 0);
-    assert(MtkWlanDisconnect(Core, 3) == MtkWlanOk);
+    /* Radio off ends the link first and is called again after that. */
+    assert(MtkWlanSetRadio(Core, false) == MtkWlanPending && Seen.Left == 2);
     Service(Model, Core);
+    assert(Seen.Left == 3 && !Model->LastDeauthProtected && !Model->BssActive);
+    assert(MtkWlanSetRadio(Core, false) == MtkWlanOk);
 
     assert(MtkWlanCoreStop(Core) == MtkWlanOk && MtkWlanCoreDmaQuiesced(Core));
     assert(!Model->InterruptEnabled && !Model->DownloadErrors && !Model->OwnViolations &&
            !Model->RangeViolations && !Model->IgnoredCommands && !Seen.Faults);
-    assert(Model->IsrClaims && !Model->DisabledArmed && !INT_MSK(Model));
-    free(Dma);
-    free(Emi);
-    free(Core);
-    free(Model);
+    assert(Model->IsrClaims && !Model->DisabledArmed && !INT_MSK(Model) && !MtkWlanCoreResetRequested(Core));
+    Close(&F);
+#undef Seen
+}
+
+static MTK_WLAN_STATUS StartCore(FIXTURE *F, uint32_t Adie, uint32_t *Stage)
+{
+    MTK_WLAN_CAPABILITIES Caps;
+    uint32_t Detail;
+    return MtkWlanCoreStart(F->Core, Adie, F->Model->Image, F->Model->ImageBytes, &Caps, Stage, &Detail);
+}
+
+/* Scans and joins the AP; Protect asks for management frame protection. */
+static void Join(FIXTURE *F, bool Protect)
+{
+    OBSERVED *Seen = &F->Seen;
+    MTK_WLAN_SCAN_REQUEST Search = {0};
+    memset(Search.Bssid, 0xff, sizeof(Search.Bssid));
+    F->Model->ApRsn = true;
+    assert(MtkWlanScan(F->Core, &Search) == MtkWlanPending);
+    Service(F->Model, F->Core);
+    MTK_WLAN_CONNECT_REQUEST Connect = {
+        .Channel = Seen->Ap.Channel, .Ssid = {10, "wlan-model"}, .BeaconInterval = Seen->Ap.BeaconInterval,
+        .Capability = Seen->Ap.Capability, .BssIes = Seen->Ies, .BssIeBytes = Seen->Ap.IeBytes,
+        .RssiDbm = Seen->Ap.RssiDbm,
+        .GroupCipher = MTK_WLAN_CIPHER_CCMP, .PairwiseCipher = MTK_WLAN_CIPHER_CCMP, .Akm = MTK_WLAN_AKM_PSK,
+        .ManagementFrameProtection = Protect,
+    };
+    memcpy(Connect.Bssid, F->Model->ApBssid, 6);
+    assert(MtkWlanConnect(F->Core, &Connect) == MtkWlanPending);
+    Service(F->Model, F->Core);
+}
+
+static void SetGroupKey(FIXTURE *F, uint8_t Index)
+{
+    const MTK_WLAN_KEY Key = {.Type = MtkWlanKeyGroup, .Index = Index, .Cipher = MTK_WLAN_CIPHER_CCMP, .KeyBytes = 16};
+    assert(MtkWlanSetKey(F->Core, &Key) == MtkWlanOk);
+}
+
+static void Secure(FIXTURE *F)
+{
+    MTK_WLAN_KEY Key = {.Type = MtkWlanKeyPairwise, .Cipher = MTK_WLAN_CIPHER_CCMP, .KeyBytes = 16};
+    memcpy(Key.Peer, F->Model->ApBssid, 6);
+    assert(F->Seen.JoinStatus == MtkWlanOk && MtkWlanSetKey(F->Core, &Key) == MtkWlanOk);
+    SetGroupKey(F, 1);
+    assert(MtkWlanSetPortOpen(F->Core, true) == MtkWlanOk);
+}
+
+static void Beacon(FIXTURE *F)
+{
+    ModelQueueBeacon(F->Model, F->Model->ApBssid, "wlan-model", F->Model->ApChannel, true, false);
+    Service(F->Model, F->Core);
+}
+
+/* The number of frames the front end got for one from the AP. */
+static unsigned Arrives(FIXTURE *F, const uint8_t *Payload, uint32_t Bytes, MODEL_RX_INFO Info)
+{
+    const unsigned Before = F->Seen.Rx;
+    ModelQueueData(F->Model, Payload, Bytes, &Info);
+    Service(F->Model, F->Core);
+    return F->Seen.Rx - Before;
+}
+
+/* The payload in an 802.3 frame to the AP, flagged like StationTransmit does. */
+static MTK_WLAN_STATUS Send(FIXTURE *F, const uint8_t *Payload, uint32_t Bytes)
+{
+    uint8_t Frame[64];
+    memcpy(Frame, F->Model->ApBssid, 6);
+    memcpy(Frame + 6, F->Model->Mac, 6);
+    memcpy(Frame + 12, Payload, Bytes);
+    return MtkWlanTransmit(F->Core, Frame, 12 + Bytes, Payload[0] == 0x88 ? MTK_WLAN_TX_EXEMPT : 0, 40);
+}
+
+static unsigned Leaves(FIXTURE *F, uint8_t Type, MODEL_RX_INFO Info)
+{
+    const unsigned Before = F->Seen.Left;
+    ModelPeerLeave(F->Model, Type, 6, &Info);
+    Service(F->Model, F->Core);
+    assert(F->Seen.Left == Before || (F->Seen.Reason == 6 && F->Seen.LeaveFrame == Type));
+    return F->Seen.Left - Before;
+}
+
+static const uint8_t Ip[] = {8, 0, 1, 2, 3, 4};
+/* EAPOL-Key with the key type bit: pairwise. */
+static const uint8_t Handshake[] = {0x88, 0x8e, 2, 3, 0, 3, 2, 0, 0x08};
+
+/* qmUpdateStaRec, qmDequeueTxPacketsFromPerStaQueues: data waits for the
+ * firmware's word on the pairwise key and for the radio on the channel, a
+ * handshake frame for the channel only. */
+static void CheckHold(FIXTURE *F)
+{
+    ModelAbsence(F->Model, true, 0);
+    Service(F->Model, F->Core);
+    assert(Send(F, Handshake, sizeof(Handshake)) == MtkWlanBusy && !MtkWlanTransmitSlots(F->Core));
+    ModelAbsence(F->Model, false, 0);
+    Service(F->Model, F->Core);
+    assert(MtkWlanTransmitSlots(F->Core) && Send(F, Handshake, sizeof(Handshake)) == MtkWlanOk);
+    F->Model->HoldKeyDone = true;
+    Secure(F);
+    Service(F->Model, F->Core);
+    assert(Send(F, Ip, sizeof(Ip)) == MtkWlanBusy && !MtkWlanTransmitSlots(F->Core));
+    assert(Send(F, Handshake, sizeof(Handshake)) == MtkWlanOk);
+    assert(Send(F, Ip, sizeof(Ip)) == MtkWlanBusy);
+    F->Model->HoldKeyDone = false;
+    ModelKeyDone(F->Model);
+    Service(F->Model, F->Core);
+    const uint32_t Slots = MtkWlanTransmitSlots(F->Core);
+    assert(Slots > 2 && Send(F, Ip, sizeof(Ip)) == MtkWlanOk);
+    ModelAbsence(F->Model, true, 2);
+    Service(F->Model, F->Core);
+    assert(MtkWlanTransmitSlots(F->Core) == 2);
+    assert(Send(F, Ip, sizeof(Ip)) == MtkWlanOk && Send(F, Handshake, sizeof(Handshake)) == MtkWlanOk);
+    Service(F->Model, F->Core);
+    assert(!MtkWlanTransmitSlots(F->Core) && Send(F, Ip, sizeof(Ip)) == MtkWlanBusy);
+    ModelAbsence(F->Model, false, 0);
+    Service(F->Model, F->Core);
+    assert(MtkWlanTransmitSlots(F->Core) == Slots && Send(F, Ip, sizeof(Ip)) == MtkWlanOk);
+    Service(F->Model, F->Core);
+}
+
+/* nic_rxd_v1_sanity_check, nicRxIsDuplicateFrame, nicRxDefragMPDU,
+ * qmHandleRxReplay and secCheckRxEapolPacketEncryption. */
+static void CheckReceive(FIXTURE *F)
+{
+    static const uint8_t More[] = {5, 6, 7}, Last[] = {8};
+    static const uint8_t Whole[] = {8, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+    MODEL_RX_INFO Data = {.Control = FC_DATA | FC_PROTECTED, .Sequence = 0x20, .Security = 4, .Number = 9};
+    assert(Arrives(F, Ip, sizeof(Ip), Data) == 1 && F->Seen.RxBytes == 18 && !F->Seen.RxFlags);
+    Data.Control |= FC_RETRY;
+    assert(!Arrives(F, Ip, sizeof(Ip), Data));
+    Data.Sequence = 0x30;
+    assert(Arrives(F, Ip, sizeof(Ip), Data) == 1 && !Arrives(F, Ip, sizeof(Ip), Data));
+    Data.Control &= ~FC_RETRY;
+
+    /* In the clear once the keys are there: EAPOL only. */
+    Data.Sequence = 0x40;
+    Data.Flags = FLAG_MISMATCH;
+    assert(!Arrives(F, Ip, sizeof(Ip), Data) && Arrives(F, Eapol, sizeof(Eapol), Data) == 1);
+    assert(!Arrives(F, Ip, sizeof(Ip), Open802) && Arrives(F, Eapol, sizeof(Eapol), Open802) == 1);
+    static const uint16_t Refused[] = {0x0001, 0x0002, 0x0010, 0x0200, 0x1000, 0x2000};
+    for (unsigned Index = 0; Index < sizeof(Refused) / sizeof(Refused[0]); ++Index) {
+        Data.Flags = Refused[Index];
+        assert(!Arrives(F, Ip, sizeof(Ip), Data));
+    }
+
+    /* The AP renews the pairwise key under the old one, and so does the
+     * station (fgIsEapEncrypt). */
+    assert(Send(F, Handshake, sizeof(Handshake)) == MtkWlanOk && !F->Model->LastDataProtected);
+    Data.Flags = 0;
+    assert(Arrives(F, Eapol, sizeof(Eapol), Data) == 1);
+    assert(Send(F, Handshake, sizeof(Handshake)) == MtkWlanOk && F->Model->LastDataProtected);
+
+    /* Three fragments; then one with a packet number missing, one that
+     * comes too late, and a group fragment. */
+    for (unsigned Case = 0; Case < 4; ++Case) {
+        Data = (MODEL_RX_INFO){.Control = FC_DATA | FC_PROTECTED | FC_MORE, .Sequence = (uint16_t)(0x50 + 16 * Case),
+                               .Flags = FLAG_FRAGMENT, .Security = 4, .Number = 100, .Group = Case == 3};
+        assert(!Arrives(F, Ip, sizeof(Ip), Data));
+        if (Case == 3)
+            break;
+        ++Data.Sequence;
+        Data.Number += Case == 1 ? 2 : 1;
+        assert(!Arrives(F, More, sizeof(More), Data));
+        if (Case == 2)
+            ModelAdvance(F->Model, UINT64_C(4096) * 1024);
+        ++Data.Sequence;
+        ++Data.Number;
+        Data.Control &= ~FC_MORE;
+        assert(Arrives(F, Last, sizeof(Last), Data) == (Case == 0));
+        if (Case == 0)
+            assert(F->Seen.RxBytes == 12 + sizeof(Whole) && !memcmp(F->Seen.RxFrame + 12, Whole, sizeof(Whole)));
+    }
+
+    /* Group frames: the packet number of each key only grows. */
+    Data = (MODEL_RX_INFO){.Control = FC_DATA | FC_PROTECTED, .Security = 4, .KeyId = 1, .Number = 0x100000005, .Group = true};
+    assert(Arrives(F, Ip, sizeof(Ip), Data) == 1 && !Arrives(F, Ip, sizeof(Ip), Data));
+    Data.Number = 6;
+    assert(!Arrives(F, Ip, sizeof(Ip), Data));
+    Data.KeyId = 2;
+    assert(Arrives(F, Ip, sizeof(Ip), Data) == 1);
+    SetGroupKey(F, 1);
+    Data.KeyId = 1;
+    assert(Arrives(F, Ip, sizeof(Ip), Data) == 1);
+}
+
+/* halRxReceiveRFBs: what finds no room stays in the ring, and a scan ends
+ * only after the beacon that waits there. Events have a ring of their own. */
+static void CheckRoom(FIXTURE *F)
+{
+    OBSERVED *Seen = &F->Seen;
+    MODEL_RX_INFO Data = {.Control = FC_DATA | FC_PROTECTED, .Sequence = 0x400, .Security = 4, .Number = 1};
+    MTK_WLAN_SCAN_REQUEST Search = {.ChannelCount = 1, .Channels = {{MtkWlanBand2G, 6}}};
+    memset(Search.Bssid, 0xff, sizeof(Search.Bssid));
+    const unsigned Rx = Seen->Rx, Bss = Seen->Bss, Scans = Seen->Scans, Quality = Seen->Quality;
+    Seen->RxLimit = Rx + 32;
+    for (unsigned Index = 0; Index < 60; ++Index, Data.Sequence += 16)
+        ModelQueueData(F->Model, Ip, sizeof(Ip), &Data);
+    Idle(F->Model, F->Core, 30);
+    assert(Seen->Rx == Rx + 32 && Seen->Quality > Quality);
+    assert(MtkWlanScan(F->Core, &Search) == MtkWlanPending);
+    Service(F->Model, F->Core);
+    assert(Seen->Rx == Rx + 32 && Seen->Bss == Bss && Seen->Scans == Scans);
+    Seen->RxLimit = 0;
+    assert(MtkWlanCoreService(F->Core, 0) == MtkWlanOk);
+    assert(Seen->Rx == Rx + 60 && Seen->Bss == Bss + 1 && Seen->Scans == Scans + 1);
+}
+
+static void ExerciseLink(const uint8_t *Image, size_t Bytes, uint32_t Adie)
+{
+    FIXTURE F;
+    uint32_t Stage = 0;
+    /* The firmware does not know a command: event 0xfe. */
+    Open(&F, Image, Bytes);
+    F.Model->UnknownCid = 0x8a;
+    assert(StartCore(&F, Adie, &Stage) == MtkWlanUnsupported && Stage == MtkWlanStageCapability);
+    Close(&F);
+    Open(&F, Image, Bytes);
+    CONN_MODEL *Model = F.Model;
+    MTK_WLAN_CORE *Core = F.Core;
+#define Seen F.Seen
+    Model->OwnStuck = true;
+    const uint64_t Before = Model->NowUs;
+    assert(StartCore(&F, Adie, &Stage) == MtkWlanTimeout && Stage == MtkWlanStageDriverOwn);
+    assert(MtkWlanCoreResetRequested(Core) && Model->NowUs - Before >= 2000000);
+    Model->OwnStuck = false;
+    assert(StartCore(&F, Adie, &Stage) == MtkWlanOk);
+
+    /* 5 GHz: OFDM PHY and short slots whatever the capability says. */
+    Model->ApChannel = 36;
+    Model->ApCapability = 0x0001;
+    Join(&F, false);
+    assert(Seen.JoinStatus == MtkWlanOk && Model->Rlm[1] == 2 && Model->Rlm[2] == 36 && Model->Rlm[14] == 1);
+    assert(Model->BssPhy == 3 && Model->BssPhySet == 8 && Model->StaPhySet == 8 && !Model->Rlm[4] && !Model->Rlm[13]);
+    assert(Leaves(&F, 0xa0, Open802) == 1);
+
+    /* 2.4 GHz: protection and Barker preamble while old stations are near;
+     * a beacon that changes this reaches the firmware once. */
+    Model->ApChannel = 6;
+    Model->ApCapability = 0x0421;
+    Model->ApErp = 0x06;
+    Join(&F, false);
+    assert(Model->BssPhy == 1 && Model->BssPhySet == 3 && Model->StaPhySet == 3);
+    assert(Model->Rlm[1] == 1 && Model->Rlm[4] == 1 && !Model->Rlm[13] && Model->Rlm[14] == 1);
+    /* The wanted power mode waits for the first beacon after the port. */
+    assert(MtkWlanSetPowerMode(Core, MtkWlanPowerActive) == MtkWlanOk);
+    CheckHold(&F);
+    assert(!Model->PowerCommands);
+    Beacon(&F);
+    assert(Model->PowerCommands == 1 && Model->PowerMode == 0 && !Model->RlmCommands);
+    assert(MtkWlanSetPowerMode(Core, MtkWlanPowerSaveFast) == MtkWlanOk && Model->PowerMode == 2);
+    Model->ApErp = 0;
+    Beacon(&F);
+    assert(Model->RlmCommands == 1 && !Model->Rlm[4] && Model->Rlm[13] == 1 && Model->Rlm[14] == 1);
+    Model->ApCapability = 0x0021;
+    Beacon(&F);
+    Beacon(&F);
+    assert(Model->RlmCommands == 2 && Model->Rlm[13] == 1 && !Model->Rlm[14]);
+
+    CheckReceive(&F);
+    CheckRoom(&F);
+
+    /* Unanswered commands fail alone; three in a row mean a dead chip. */
+    Model->DropCid = 0x81;
+    Idle(Model, Core, 12);
+    Model->DropCid = 0;
+    const unsigned Answers = Seen.Quality;
+    Idle(Model, Core, 30);
+    assert(!Seen.Faults && Seen.Quality > Answers);
+
+    /* nicRxProcessMgmtPacket: an ICV error is the only bad flag. */
+    assert(!Leaves(&F, 0xc0, (MODEL_RX_INFO){.Flags = 0x0010}));
+    assert(Leaves(&F, 0xc0, (MODEL_RX_INFO){.Flags = 0x0208, .Group = true}) == 1);
+
+    /* saaFsmStaState2HandleRxDeauth: while the association request is out,
+     * only reason 2 counts, afterwards every one. */
+    unsigned Joins = Seen.Joins;
+    Model->AssocStatus = UINT16_MAX;            /* no response */
+    Join(&F, false);
+    assert(!Leaves(&F, 0xc0, Open802) && Seen.Joins == Joins);
+    ModelPeerLeave(Model, 0xc0, 2, &Open802);
+    Service(Model, Core);
+    assert(Seen.Joins == Joins + 1 && Seen.JoinStatus == MtkWlanDeviceError && Seen.JoinPhase == MtkWlanPhaseAssociation);
+    Model->AssocStatus = 30;
+    Join(&F, false);
+    assert(Seen.Joins == Joins + 2 && Seen.JoinStatus != MtkWlanOk && Seen.Code == 30);
+    Model->AssocStatus = 0;
+    Model->DropCid = 0x13;                      /* no EVENT_ID_ACTIVATE_STA_REC */
+    Join(&F, false);
+    assert(Seen.Joins == Joins + 2 && !Leaves(&F, 0xa0, Open802) && Seen.Joins == Joins + 3);
+    Join(&F, false);
+    Idle(Model, Core, 17);
+    assert(Seen.Joins == Joins + 3);
+    Idle(Model, Core, 3);
+    assert(Seen.Joins == Joins + 4 && Seen.JoinStatus == MtkWlanTimeout && !Seen.Faults);
+    Model->DropCid = 0;
+
+    /* Protected management frames: an unprotected deauthentication starts an
+     * SA Query (rsnStartSaQuery), a group one without its MIC is nothing. */
+    Join(&F, true);
+    Secure(&F);
+    const MODEL_RX_INFO Secured = {.Control = FC_PROTECTED};
+    assert(!Leaves(&F, 0xc0, Open802) && Model->SaQueries == 1);
+    Idle(Model, Core, 40);
+    assert(Model->SaQueries == 1 && MtkWlanTransmitSlots(Core));
+    assert(!Leaves(&F, 0xa0, (MODEL_RX_INFO){.Flags = FLAG_MISMATCH, .Group = true}) && Model->SaQueries == 1);
+    ModelPeerSaQuery(Model, 0, 0x1234, &Open802);
+    Service(Model, Core);
+    assert(!Model->SaResponses);
+    ModelPeerSaQuery(Model, 0, 0x1234, &Secured);
+    Service(Model, Core);
+    assert(Model->SaResponses == 1 && Model->LastSaId == 0x1234);
+    /* An answer in the clear is none. */
+    Model->ApDeaf = true;
+    const unsigned Left = Seen.Left;
+    assert(!Leaves(&F, 0xc0, Open802) && Model->SaQueries == 2);
+    ModelPeerSaQuery(Model, 1, Model->LastSaId, &Open802);
+    Idle(Model, Core, 27);
+    assert(Seen.Left == Left);
+    Idle(Model, Core, 7);
+    assert(Seen.Left == Left + 1 && Seen.Reason == 6 && !Seen.LeaveFrame && Model->SaQueries == 7);
+    Model->ApDeaf = false;
+    Join(&F, true);
+    Secure(&F);
+    assert(Leaves(&F, 0xc0, Secured) == 1);
+
+    /* nicBeaconTimeoutFilterPolicy: lost beacons alone do not count while
+     * data arrived in the last 2 s, more than -76 dBm strong or whatever the
+     * firmware asks for. */
+    static const struct { int8_t Rssi; uint8_t Threshold; unsigned Ticks; bool Lost; } Losses[] = {
+        {-75, 0, 17, false}, {-76, 0, 0, true}, {-60, 100, 0, true}, {-61, 97, 0, false}, {-60, 0, 20, true},
+    };
+    for (unsigned Case = 0; Case < sizeof(Losses) / sizeof(Losses[0]); ++Case) {
+        Join(&F, false);
+        const unsigned Gone = Seen.Left;
+        assert(Arrives(&F, Eapol, sizeof(Eapol),
+                       (MODEL_RX_INFO){.Control = FC_DATA, .Sequence = 0x10, .Rssi = Losses[Case].Rssi}) == 1);
+        Idle(Model, Core, Losses[Case].Ticks);
+        ModelBeaconLoss(Model, Losses[Case].Threshold);
+        Service(Model, Core);
+        assert(Seen.Left == Gone + Losses[Case].Lost && Model->BssConnected == !Losses[Case].Lost);
+        assert(!Losses[Case].Lost || (Seen.Reason == 4 && !Seen.LeaveFrame));
+        assert(Losses[Case].Lost || Leaves(&F, 0xc0, Open802) == 1);
+    }
+
+    /* halProcessToken: the firmware keeps the token of a frame until its MSDU
+     * report, the link it was sent on or not. */
+    const unsigned Reported = Seen.Tx;
+    Model->HoldTxReports = true;
+    for (unsigned Link = 0; Link < 2; ++Link) {
+        Join(&F, false);
+        Secure(&F);
+        Service(Model, Core);
+        assert(Send(&F, Ip, sizeof(Ip)) == MtkWlanOk);
+        Service(Model, Core);
+        assert(Link || Leaves(&F, 0xc0, Open802) == 1);
+    }
+    assert(Seen.Tx == Reported && Model->HeldCount == 2 && Model->HeldTokens[0] != Model->HeldTokens[1]);
+    Model->HoldTxReports = false;
+    ModelReleaseTokens(Model);
+    Service(Model, Core);
+    assert(Seen.Tx == Reported + 2 && Leaves(&F, 0xc0, Open802) == 1);
+
+    /* AIS_STATE_DISCONNECTING: the frame waits for the channel. */
+    Join(&F, false);
+    ModelAbsence(Model, true, 4);
+    Service(Model, Core);
+    const unsigned Sent = Model->DeauthFrames, Stayed = Seen.Left;
+    assert(MtkWlanDisconnect(Core, 3) == MtkWlanPending);
+    Idle(Model, Core, 5);
+    assert(Model->DeauthFrames == Sent && Seen.Left == Stayed);
+    ModelAbsence(Model, false, 0);
+    Service(Model, Core);
+    assert(Model->DeauthFrames == Sent + 1 && Seen.Left == Stayed + 1);
+    /* 100 ms for the TX status, 1 s during a scan. */
+    for (unsigned Scanning = 0; Scanning < 2; ++Scanning) {
+        Join(&F, false);
+        Secure(&F);
+        Model->HoldTxStatus = Model->ScanHold = true;
+        MTK_WLAN_SCAN_REQUEST Search = {0};
+        assert(!Scanning || MtkWlanScan(Core, &Search) == MtkWlanPending);
+        const unsigned Gone = Seen.Left;
+        assert(MtkWlanDisconnect(Core, 3) == MtkWlanPending && MtkWlanDisconnect(Core, 3) == MtkWlanPending);
+        Service(Model, Core);
+        assert(Seen.Left == Gone && !MtkWlanTransmitSlots(Core) && MtkWlanScan(Core, &Search) == MtkWlanBusy);
+        Idle(Model, Core, Scanning ? 8 : 1);
+        assert(Seen.Left == Gone + !Scanning);
+        Idle(Model, Core, 2);
+        assert(Seen.Left == Gone + 1 && Seen.Reason == 3 && !Seen.LeaveFrame);
+        assert(MtkWlanScanAbort(Core) == MtkWlanOk);
+        Model->HoldTxStatus = Model->ScanHold = false;
+    }
+
+    Join(&F, false);
+    Secure(&F);
+    Model->DropCid = 0x81;
+    for (unsigned Tick = 0; Tick < 60 && !Seen.Faults; ++Tick) {
+        ModelAdvance(Model, 100000);
+        MtkWlanCoreTick(Core);
+    }
+    assert(Seen.Faults == 1 && MtkWlanCoreResetRequested(Core));
+    assert(MtkWlanCoreStop(Core) == MtkWlanOk && !Model->OwnViolations && !Model->RangeViolations);
+    assert(Model->ScatterPackets + Model->Commands > 256);      /* the sequence number wrapped */
+    Close(&F);
+#undef Seen
+}
+
+/* kalWaitRxDmaDone: the DONE bit may follow the ring index late. What the
+ * service does not wait for is left to the tick, as no interrupt follows,
+ * and after three seconds the chip is reset (RST_WFDMA_RX_TIMEOUT). */
+static void ExerciseLateDescriptor(const uint8_t *Image, size_t Bytes, uint32_t Adie)
+{
+    static const uint32_t Lags[] = {30, 5000, UINT32_MAX};
+    const MTK_WLAN_SCAN_REQUEST Search = {0};
+    FIXTURE F;
+    uint32_t Stage = 0;
+    Open(&F, Image, Bytes);
+    assert(StartCore(&F, Adie, &Stage) == MtkWlanOk);
+    for (unsigned Case = 0; Case < 3; ++Case) {
+        F.Seen.Bss = F.Seen.Scans = 0;
+        F.Model->DoneLagUs = Lags[Case];                        /* the beacon's */
+        assert(MtkWlanScan(F.Core, &Search) == MtkWlanPending);
+        assert(MtkWlanCoreService(F.Core, ModelTakeInterrupt(F.Model)) == MtkWlanOk);
+        assert(F.Seen.Bss == !Case && F.Seen.Scans == !Case && (!Case || !ModelLineAsserted(F.Model)));
+        ModelAdvance(F.Model, 100000);
+        MtkWlanCoreTick(F.Core);
+        assert(F.Seen.Bss == (Case < 2) && F.Seen.Scans == (Case < 2));
+    }
+    for (unsigned Tick = 0; Tick < 40 && !F.Seen.Faults; ++Tick) {
+        assert(Tick < 30);
+        ModelAdvance(F.Model, 100000);
+        MtkWlanCoreTick(F.Core);
+        assert(!F.Seen.Faults || Tick > 26);
+    }
+    assert(F.Seen.Faults == 1 && MtkWlanCoreResetRequested(F.Core));
+    /* The stop ends the scan and sends nothing but the power-off. */
+    const uint32_t Commands = F.Model->Commands;
+    assert(MtkWlanCoreStop(F.Core) == MtkWlanOk && F.Seen.Scans == 1);
+    assert(F.Model->Commands == Commands + 1 && F.Model->NicPowerOff == 1);
+    Close(&F);
 }
 
 /* GSIV 441 protocol with MtkConn: its ISR masks WPDMA_INT_MSK and acks
@@ -296,23 +856,10 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
  * before it asks the owner to disconnect. */
 static void ExerciseInterruptProtocol(const uint8_t *Image, size_t Bytes, uint32_t Adie)
 {
-    CONN_MODEL *Model = calloc(1, sizeof(*Model));
-    MTK_WLAN_CORE *Core = calloc(1, MtkWlanCoreBytes());
-    const uint32_t DmaBytes = MtkWlanCoreDmaBytes(), EmiOffset = 0x2f0000U;
-    uint8_t *Dma = aligned_alloc(4096, (DmaBytes + 4095U) & ~4095U);
-    uint8_t *Emi = calloc(1, 0x400000 - EmiOffset);
-    assert(Model && Core && Dma && Emi);
-    memset(Dma, 0, DmaBytes);
-    ModelInit(Model, Dma, 0x80000000U, DmaBytes, Emi, EmiOffset, 0x400000 - EmiOffset);
-    Model->Image = Image;
-    Model->ImageBytes = Bytes;
-    ModelFirmwareInit(Model);
-    MTK_WLAN_PLATFORM Platform;
-    ModelPlatform(Model, &Platform);
-    MTK_WLAN_DMA_REGION Region = {Dma, Model->DmaBus, DmaBytes};
-    OBSERVED Seen = {0};
-    MTK_WLAN_EVENTS Events = {&Seen, Bss, Scan, Sae, Joined, Left, Receive, Transmitted, Quality, Fault};
-    assert(MtkWlanCoreInit(Core, &Platform, &Events, &Region) == MtkWlanOk);
+    FIXTURE F;
+    Open(&F, Image, Bytes);
+    CONN_MODEL *Model = F.Model;
+    MTK_WLAN_CORE *Core = F.Core;
 
     // Not started: a service touches nothing and arms nothing.
     assert(MtkWlanCoreService(Core, 1) == MtkWlanNotReady && !INT_MSK(Model));
@@ -344,7 +891,7 @@ static void ExerciseInterruptProtocol(const uint8_t *Image, size_t Bytes, uint32
     Status = ModelTakeInterrupt(Model);
     assert((Status & (1U << 29)) && !INT_MSK(Model) && !ModelLineAsserted(Model));
     assert(!ModelTakeInterrupt(Model) && Model->IsrClaims == 2);
-    assert(MtkWlanCoreService(Core, Status) == MtkWlanDeviceError && Seen.Faults == 1);
+    assert(MtkWlanCoreService(Core, Status) == MtkWlanDeviceError && F.Seen.Faults == 1);
     // The core cleared the source but stays masked while faulted.
     assert(!Model->SoftwareStatus && !INT_MSK(Model) && !ModelLineAsserted(Model));
     assert(MtkWlanCoreService(Core, Status) == MtkWlanDeviceError && !INT_MSK(Model));
@@ -353,33 +900,18 @@ static void ExerciseInterruptProtocol(const uint8_t *Image, size_t Bytes, uint32
     INT_MSK(Model) = ARMED;
     assert(MtkWlanCoreStop(Core) == MtkWlanOk && MtkWlanCoreDmaQuiesced(Core));
     assert(!Model->InterruptEnabled && !Model->DisabledArmed && !INT_MSK(Model));
-    assert(!Model->OwnViolations && !Model->RangeViolations && Seen.Faults == 1);
-    free(Dma);
-    free(Emi);
-    free(Core);
-    free(Model);
+    assert(!Model->OwnViolations && !Model->RangeViolations && F.Seen.Faults == 1);
+    assert(MtkWlanCoreResetRequested(Core));
+    Close(&F);
 }
 
 static void ExerciseFwdlFailureDiag(const uint8_t *Image, size_t Bytes, uint32_t Adie)
 {
-    CONN_MODEL *Model = calloc(1, sizeof(*Model));
-    MTK_WLAN_CORE *Core = calloc(1, MtkWlanCoreBytes());
-    const uint32_t DmaBytes = MtkWlanCoreDmaBytes(), EmiOffset = 0x2f0000U;
-    uint8_t *Dma = aligned_alloc(4096, (DmaBytes + 4095U) & ~4095U);
-    uint8_t *Emi = calloc(1, 0x400000 - EmiOffset);
-    assert(Model && Core && Dma && Emi);
-    memset(Dma, 0, DmaBytes);
-    ModelInit(Model, Dma, 0x80000000U, DmaBytes, Emi, EmiOffset, 0x400000 - EmiOffset);
-    Model->Image = Image;
-    Model->ImageBytes = Bytes;
+    FIXTURE F;
+    Open(&F, Image, Bytes);
+    CONN_MODEL *Model = F.Model;
+    MTK_WLAN_CORE *Core = F.Core;
     Model->DropInitEvent = true;
-    ModelFirmwareInit(Model);
-    MTK_WLAN_PLATFORM Platform;
-    ModelPlatform(Model, &Platform);
-    MTK_WLAN_DMA_REGION Region = {Dma, Model->DmaBus, DmaBytes};
-    OBSERVED Seen = {0};
-    MTK_WLAN_EVENTS Events = {&Seen, Bss, Scan, Sae, Joined, Left, Receive, Transmitted, Quality, Fault};
-    assert(MtkWlanCoreInit(Core, &Platform, &Events, &Region) == MtkWlanOk);
 
     MTK_WLAN_CAPABILITIES Caps;
     uint32_t Stage = UINT32_MAX, Detail = UINT32_MAX;
@@ -399,18 +931,22 @@ static void ExerciseFwdlFailureDiag(const uint8_t *Image, size_t Bytes, uint32_t
     /* The snapshot retained the active DMA state across CoreStart's unwind. */
     assert(Diag->DmaRunning == 1U);
 
-    /* A new start must never pulse HIF reset if AXI sleep protection
-     * cannot become ready, including during failed-start cleanup. */
+    /* The engine that reports busy forever is stopped by the resets, and a
+     * failed download has the chip reset (GL_DEFAULT_RESET_TRIGGER). */
+    assert(MtkWlanCoreResetRequested(Core) && MtkWlanCoreDmaQuiesced(Core));
+    Model->DmaStuckBusy = true;
+    assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanTimeout);
+    assert(Stage == MtkWlanStageFirmwareDownload && MtkWlanCoreDmaQuiesced(Core));
+
+    /* Without AXI sleep protection stock pulses the HIF reset, too, and then
+     * resets the chip: the rings are never programmed. */
     const unsigned HifResets = Model->HifResetWrites;
     assert(HifResets != 0);
     Model->SleepProtectStuck = true;
     assert(MtkWlanCoreStart(Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanDeviceError);
-    assert(Stage == MtkWlanStageDmaInit && Model->HifResetWrites == HifResets);
-    assert(MtkWlanCoreDmaQuiesced(Core));
-    free(Emi);
-    free(Dma);
-    free(Core);
-    free(Model);
+    assert(Stage == MtkWlanStageDmaInit && Model->HifResetWrites > HifResets);
+    assert(MtkWlanCoreResetRequested(Core) && MtkWlanCoreDmaQuiesced(Core));
+    Close(&F);
 }
 
 int main(int Argc, char **Argv)
@@ -425,11 +961,14 @@ int main(int Argc, char **Argv)
         assert(Image && fread(Image, 1, (size_t)Bytes, File) == (size_t)Bytes);
         fclose(File);
         Exercise(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
+        ExerciseLink(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
+        ExerciseLateDescriptor(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseFwdlFailureDiag(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseInterruptProtocol(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         free(Image);
     }
-    puts("MtkWlan station: both firmware images, radio-off scan drain, scan, WPA2/EAPOL, WPA3 SAE forwarding/PMF, key cleanup, and TX passed");
+    puts("MtkWlan station: both firmware images, start commands, scan and its timeout, radio off, join retries, WPA2/EAPOL, WPA3 SAE forwarding/PMF, key cleanup, and TX passed");
+    puts("MtkWlan link: 5 GHz and ERP parameters, power mode, held data, duplicates, replays, fragments, EAPOL protection, refused joins, SA Query, beacon loss, deauthentication status, command timeouts and late descriptors passed");
     puts("MtkWlan GSIV 441: owner ISR masks WPDMA_INT_MSK, service re-arms, SER fault and stop stay masked passed");
     return 0;
 }

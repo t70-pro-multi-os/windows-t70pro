@@ -14,14 +14,17 @@
  */
 #include "WlanInternal.h"
 
-#define DRIVER_OWN_TIMEOUT_US   2048000U   /* LP_OWN_BACK_TOTAL_DELAY_MS */
+#define DRIVER_OWN_TIMEOUT_US   2000000U   /* LP_OWN_BACK_TOTAL_DELAY_MS */
 #define DRIVER_OWN_POLL_US      1000U
-#define DMA_IDLE_ROUNDS         100U       /* asicPdmaConfig: halWpdmaWaitIdle(100, 1000) */
+#define DMA_IDLE_US             100000U    /* asicWpdmaWaitIdle(100, 1000) */
 #define DMA_IDLE_POLL_US        1000U
-#define SLP_PROT_ROUNDS         20000U     /* halEnableSlpProt */
+#define SLP_PROT_ROUNDS         20000U     /* asicEnableSlpProt */
 #define SLP_PROT_ENABLE         0x1U
 #define SLP_PROT_READY          (1U << 16)
 #define DUMMY_MAGIC             0x13U      /* PDMA_DUMMY_MAGIC_NUM */
+#define RX_DONE_POLL_US         10U        /* DMA_DONE_WAITING_TIME */
+#define RX_DONE_POLLS           4U         /* what a DPC may stall */
+#define RX_DONE_LIMIT_US        3000000U   /* HIF_RX_DMA_DONE_MAX_FAIL_CNT times one second */
 
 uint32_t WlanRead(MTK_WLAN_CORE *Core, uint32_t Offset)
 {
@@ -94,15 +97,15 @@ uint32_t WlanLayout(MTK_WLAN_CORE *Core)
         uint32_t Count, BufBytes, Register, Extension;
         bool Tx;
     } Shapes[WlanRingCount] = {
-        /* Extension registers are the ones the stock driver programs: it
-         * indexes BASE_PTR_EXT by its software ring number (data 0, cmd 3,
-         * fwdl 4; rx 0, 1). The region lies below 4 GiB, so they are 0. */
+        /* Stock indexes BASE_PTR_EXT by its software ring number
+         * (include/nic/hal.h: data 0, cmd 6, fwdl 7; rx 0, 1). The region
+         * lies below 4 GiB, so they are 0. */
         [WlanRingTxData] = {WLAN_TX_DATA_COUNT, 0, WLAN_REG_TX_RING(WLAN_HW_TX_DATA0),
                             WLAN_REG_TX_EXT(0), true},
         [WlanRingTxFwdl] = {WLAN_FWDL_COUNT, WLAN_FWDL_BYTES, WLAN_REG_TX_RING(WLAN_HW_TX_FWDL),
-                            WLAN_REG_TX_EXT(4), true},
+                            WLAN_REG_TX_EXT(7), true},
         [WlanRingTxCmd] = {WLAN_CMD_COUNT, WLAN_CMD_BYTES, WLAN_REG_TX_RING(WLAN_HW_TX_CMD),
-                           WLAN_REG_TX_EXT(3), true},
+                           WLAN_REG_TX_EXT(6), true},
         [WlanRingRxData] = {WLAN_RX_DATA_COUNT, WLAN_RX_BYTES, WLAN_REG_RX_RING(WLAN_HW_RX_DATA),
                             WLAN_REG_RX_EXT(0), false},
         [WlanRingRxEvent] = {WLAN_RX_EVENT_COUNT, WLAN_RX_BYTES, WLAN_REG_RX_RING(WLAN_HW_RX_EVENT),
@@ -153,8 +156,9 @@ bool WlanIsDriverOwn(MTK_WLAN_CORE *Core)
 MTK_WLAN_STATUS WlanDriverOwn(MTK_WLAN_CORE *Core)
 {
     /* halSetDriverOwn on AXI: write CLR_OWN, then poll the own bit. */
+    const uint64_t Deadline = WlanNow(Core) + DRIVER_OWN_TIMEOUT_US;
     WlanWrite(Core, WLAN_REG_LPCTL, WLAN_LPCTL_CLR_OWN);
-    for (uint32_t Waited = 0;; Waited += DRIVER_OWN_POLL_US) {
+    for (;;) {
         const uint32_t Value = WlanRead(Core, WLAN_REG_LPCTL);
         if (Value == UINT32_MAX)
             return MtkWlanDeviceError;
@@ -162,7 +166,7 @@ MTK_WLAN_STATUS WlanDriverOwn(MTK_WLAN_CORE *Core)
             Core->DriverOwn = true;
             return MtkWlanOk;
         }
-        if (Waited >= DRIVER_OWN_TIMEOUT_US)
+        if (WlanNow(Core) >= Deadline)
             return MtkWlanTimeout;
         WlanStall(Core, DRIVER_OWN_POLL_US);
     }
@@ -206,51 +210,39 @@ static uint32_t InterruptBits(void)
            WLAN_INT_MCU2HOST_SW;
 }
 
-static bool WaitDmaIdle(MTK_WLAN_CORE *Core, bool Stall)
+static void WaitDmaIdle(MTK_WLAN_CORE *Core)
 {
-    for (uint32_t Round = 0;; ++Round) {
-        const uint32_t Value = WlanRead(Core, WLAN_REG_GLO_CFG);
-        const uint32_t Active = WLAN_GLO_TX_DMA_EN | WLAN_GLO_RX_DMA_EN |
-                                WLAN_GLO_TX_DMA_BUSY | WLAN_GLO_RX_DMA_BUSY;
-        if (Value != UINT32_MAX && Value != 0xdeadfeedU && (Value & Active) == 0)
-            return true;
-        if (Round >= DMA_IDLE_ROUNDS || !Stall)
-            return false;
+    const uint64_t Deadline = WlanNow(Core) + DMA_IDLE_US;
+    while ((WlanRead(Core, WLAN_REG_GLO_CFG) & (WLAN_GLO_TX_DMA_BUSY | WLAN_GLO_RX_DMA_BUSY)) &&
+           WlanNow(Core) < Deadline)
         WlanStall(Core, DMA_IDLE_POLL_US);
-    }
 }
 
+/* asicEnableSlpProt, halDefaultHifRst, asicDisableSlpProt: stock pulses the
+ * reset without READY, too, and then has the chip reset. */
 static bool HifReset(MTK_WLAN_CORE *Core)
 {
-    /* halEnableSlpProt, halDefaultHifRst, halDisableSlpProt. */
     uint32_t Protect = WlanRead(Core, WLAN_REG_SLP_PROT);
     if (Protect == UINT32_MAX)
         return false;
     WlanWrite(Core, WLAN_REG_SLP_PROT, Protect | SLP_PROT_ENABLE);
     for (uint32_t Round = 0; Round < SLP_PROT_ROUNDS; ++Round) {
         Protect = WlanRead(Core, WLAN_REG_SLP_PROT);
-        if (Protect == UINT32_MAX)
-            return false;
-        if (Protect & SLP_PROT_READY) {
-            WlanWrite(Core, WLAN_REG_HIF_RST, 0x20);
-            WlanWrite(Core, WLAN_REG_HIF_RST, 0x30);
-            Protect = WlanRead(Core, WLAN_REG_SLP_PROT);
-            if (Protect == UINT32_MAX)
-                return false;
-            WlanWrite(Core, WLAN_REG_SLP_PROT, Protect & ~SLP_PROT_ENABLE);
-            return true;
-        }
+        if (Protect & SLP_PROT_READY)
+            break;
         WlanStall(Core, 1);
     }
-    /* halEnableSlpProt requests a chip reset on timeout. The lease release
-     * carries that recovery request. Do not pulse HIF reset without READY. */
-    WlanWrite(Core, WLAN_REG_SLP_PROT, Protect & ~SLP_PROT_ENABLE);
-    return false;
+    if (Protect == UINT32_MAX)
+        return false;
+    WlanWrite(Core, WLAN_REG_HIF_RST, 0x20);
+    WlanWrite(Core, WLAN_REG_HIF_RST, 0x30);
+    WlanWrite(Core, WLAN_REG_SLP_PROT, WlanRead(Core, WLAN_REG_SLP_PROT) & ~SLP_PROT_ENABLE);
+    return (Protect & SLP_PROT_READY) != 0;
 }
 
-/* asicPdmaConfig(FALSE, ResetHif). Stall false: no waiting (revoke path
- * from a dead CONN still masks and disables). */
-bool WlanDmaDisable(MTK_WLAN_CORE *Core, bool ResetHif, bool Stall)
+/* asicPdmaConfig(FALSE, TRUE): stock goes on when the idle poll fails; the
+ * index and HIF resets are what stops a stuck engine. */
+bool WlanDmaDisable(MTK_WLAN_CORE *Core)
 {
     WlanWrite(Core, WLAN_REG_INT_MSK, WlanRead(Core, WLAN_REG_INT_MSK) & ~(InterruptBits() |
               WLAN_INT_COHERENT_DLY | (0xffffU << 4)));
@@ -259,11 +251,14 @@ bool WlanDmaDisable(MTK_WLAN_CORE *Core, bool ResetHif, bool Stall)
     WlanWrite(Core, WLAN_REG_PAUSE_TX_Q, 0);
     WlanWrite(Core, WLAN_REG_MCU2HOST_SW_ENA, WLAN_SW_INT_ERROR_MASK);
     WlanWrite(Core, WLAN_REG_APSRC_ACK, WlanRead(Core, WLAN_REG_APSRC_ACK) | (1U << 4));
-    if (!WaitDmaIdle(Core, Stall))
-        return false;
-    Core->DmaRunning = false;
+    WaitDmaIdle(Core);
     WlanWrite(Core, WLAN_REG_RST_PTR, UINT32_MAX);
-    return !ResetHif || !Stall || HifReset(Core);
+    if (!HifReset(Core)) {
+        Core->ResetRequested = true;
+        return false;
+    }
+    Core->DmaRunning = false;
+    return true;
 }
 
 static void InitTxRing(MTK_WLAN_CORE *Core, WLAN_RING *Ring)
@@ -271,7 +266,7 @@ static void InitTxRing(MTK_WLAN_CORE *Core, WLAN_RING *Ring)
     for (uint32_t Slot = 0; Slot < Ring->Count; ++Slot) {
         const uint32_t Desc = Ring->DescOffset + Slot * WLAN_DESC_BYTES;
         WlanDmaPut32(Core, Desc, 0);
-        WlanDmaPut32(Core, Desc + 4, WLAN_DESC_DMA_DONE);
+        WlanDmaPut32(Core, Desc + 4, 0);
         WlanDmaPut32(Core, Desc + 8, 0);
         WlanDmaPut32(Core, Desc + 12, 0);
     }
@@ -300,10 +295,11 @@ static void InitRxRing(MTK_WLAN_CORE *Core, WLAN_RING *Ring)
         ArmRxSlot(Core, Ring, Slot);
     Ring->Cpu = Ring->Count - 1;
     Ring->Retire = 0;
+    Ring->LateUs = 0;
     WlanBarrier(Core);
     WlanWrite(Core, Ring->Register + WLAN_RING_BASE, (uint32_t)WlanBus(Core, Ring->DescOffset));
-    WlanWrite(Core, Ring->Register + WLAN_RING_CIDX, Ring->Cpu);
     WlanWrite(Core, Ring->Register + WLAN_RING_CNT, Ring->Count);
+    WlanWrite(Core, Ring->Register + WLAN_RING_CIDX, Ring->Cpu);
     WlanWrite(Core, Ring->Extension, (uint32_t)(WlanBus(Core, Ring->DescOffset) >> 32) & 0xfU);
 }
 
@@ -312,7 +308,7 @@ MTK_WLAN_STATUS WlanDmaInit(MTK_WLAN_CORE *Core)
 {
     WlanWrite(Core, WLAN_REG_HIF_ON_IRQ_ENA, 0x1);   /* asicCapInit */
     DmaShdlInit(Core);
-    if (!WlanDmaDisable(Core, true, true))
+    if (!WlanDmaDisable(Core))
         return MtkWlanDeviceError;
     for (unsigned Id = 0; Id < WlanRingCount; ++Id) {
         if (Core->Rings[Id].Tx)
@@ -436,9 +432,11 @@ MTK_WLAN_STATUS WlanTxPostCopy(MTK_WLAN_CORE *Core, WLAN_RING *Ring, const uint8
 /* ---- RX rings ----------------------------------------------------------- */
 
 /* Takes the next completed RX descriptor. Returns MtkWlanOk with *Bytes and
- * *Buffer set, MtkWlanPending when nothing (or a stale index) is ready,
- * MtkWlanDeviceError for an out-of-range hardware index. Segmented or
- * oversized packets are dropped (kalDevPortRead), returning *Bytes = 0. */
+ * *Buffer set, MtkWlanPending when nothing is ready, MtkWlanDeviceError for an
+ * out-of-range hardware index. The DONE bit may follow the index late
+ * (kalWaitRxDmaDone): then the tick looks again, until stock gives up, too
+ * (RST_WFDMA_RX_TIMEOUT). Segmented or oversized packets are dropped
+ * (kalDevPortRead), returning *Bytes = 0. */
 MTK_WLAN_STATUS WlanRxTake(MTK_WLAN_CORE *Core, WLAN_RING *Ring, uint32_t *Buffer, uint32_t *Bytes)
 {
     const uint32_t Didx = WlanRead(Core, Ring->Register + WLAN_RING_DIDX);
@@ -449,9 +447,19 @@ MTK_WLAN_STATUS WlanRxTake(MTK_WLAN_CORE *Core, WLAN_RING *Ring, uint32_t *Buffe
         return MtkWlanPending;
     WlanBarrier(Core);
     const uint32_t Desc = Ring->DescOffset + Slot * WLAN_DESC_BYTES;
-    const uint32_t Control = WlanDmaGet32(Core, Desc + 4);
-    if ((Control & WLAN_DESC_DMA_DONE) == 0)
-        return MtkWlanPending;
+    uint32_t Control = WlanDmaGet32(Core, Desc + 4);
+    for (unsigned Poll = 0; !(Control & WLAN_DESC_DMA_DONE) && Poll < RX_DONE_POLLS; ++Poll) {
+        WlanStall(Core, RX_DONE_POLL_US);
+        Control = WlanDmaGet32(Core, Desc + 4);
+    }
+    if (!(Control & WLAN_DESC_DMA_DONE)) {
+        const uint64_t Now = WlanNow(Core);
+        if (!Ring->LateUs)
+            Ring->LateUs = Now;
+        return Now - Ring->LateUs < RX_DONE_LIMIT_US ? MtkWlanPending : MtkWlanDeviceError;
+    }
+    Ring->LateUs = 0;
+    WlanBarrier(Core);          /* the packet is read only after DMA_DONE */
     const uint32_t Length = (Control >> WLAN_DESC_LEN0_SHIFT) & WLAN_DESC_LEN_MASK;
     *Buffer = Ring->BufOffset + Slot * Ring->BufBytes;
     *Bytes = 0;

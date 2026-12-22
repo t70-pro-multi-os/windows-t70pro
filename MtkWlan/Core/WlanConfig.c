@@ -1,34 +1,27 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * NIC capability V2, the default configuration of the stock start sequence
- * (wlanAdapterStart: wlanQueryNicCapabilityV2, wlanUpdateBasicConfig;
- * wlanOnPreNetRegister: cnmInitDbdcSetting), and the adapter-wide set
- * commands: address, radio, power save profile, country.
- *
- * Source-derived: CMD/EVENT numbers and the DBDC and DOMAIN_INFO_V2 payloads
- * come from the reconstructed mindone_wsys_cmd.h of the reference tree;
- * WIFI_CMD, CMD_BASIC_CONFIG, CMD_PS_PROFILE, CMD_SET_DOMAIN_INFO and the
- * capability TLV structures are original MediaTek definitions.
+ * (wlanAdapterStart: wlanQueryNicCapabilityV2, wlanUpdateBasicConfig,
+ * wlanLoadManufactureData: rlmDomainSendCmd; wlanOnPreNetRegister:
+ * cnmInitDbdcSetting), and the adapter-wide set commands: address, radio,
+ * power save profile, receive filter. The command layouts are the structures
+ * of gen4m include/wsys_cmd_handler_fw.h and include/nic_cmd_event.h.
  */
 #include "WlanInternal.h"
 
-#define TAG_SINGLE_SKU          3U
-#define TAG_HW_VERSION          5U
 #define TAG_SW_VERSION          6U
 #define TAG_MAC_ADDR            7U
 #define TAG_PHY_CAP             8U
 #define BASIC_CONFIG_BYTES      12U
 #define DBDC_BYTES              36U
 #define PS_PROFILE_BYTES        4U
+#define DOMAIN_BYTES            56U
+#define RX_FILTER_BYTES         68U
+#define MULTICAST_BYTES         200U
 
 static const uint8_t Channels2G[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
 static const uint8_t Channels5G[] = {36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120,
                                      124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
-
-static bool Dfs(uint8_t Channel)
-{
-    return Channel >= 52 && Channel <= 144;
-}
 
 /* nicCmdEventQueryNicCapabilityV2: u16 element count, 2 reserved bytes,
  * then {u32 tag, u32 length, body} elements without padding. */
@@ -64,15 +57,9 @@ static MTK_WLAN_STATUS ParseCapability(MTK_WLAN_CORE *Core, const uint8_t *Body,
         case TAG_PHY_CAP:
             if (Length >= 12) {
                 Phy = true;
-                Caps->Ht = Value[0] != 0;
-                Caps->Vht = Value[1] != 0;
                 Caps->Bands = (uint8_t)((1U << MtkWlanBand2G) | (Value[2] ? (1U << MtkWlanBand5G) : 0));
                 Caps->SpatialStreams = Value[4] ? Value[4] : 1;
-                Core->RxLdpc = Value[7] != 0;
             }
-            break;
-        case TAG_SINGLE_SKU:
-            Core->SingleSku = true;
             break;
         default:
             break;
@@ -81,7 +68,6 @@ static MTK_WLAN_STATUS ParseCapability(MTK_WLAN_CORE *Core, const uint8_t *Body,
     }
     if (!Phy) {
         /* No PHY tag: what the 1x1 chip is built for. */
-        Caps->Ht = true;
         Caps->Bands = (1U << MtkWlanBand2G) | (1U << MtkWlanBand5G);
         Caps->SpatialStreams = 1;
     }
@@ -112,12 +98,47 @@ MTK_WLAN_STATUS WlanConfigResponse(MTK_WLAN_CORE *Core, uint8_t Cid, uint8_t Eid
 
 /* wlanQueryNicCapabilityV2: a query without payload, answered by
  * EVENT_ID_NIC_CAPABILITY_V2. Failure aborts the start, as in stock. */
-MTK_WLAN_STATUS WlanQueryCapability(MTK_WLAN_CORE *Core, MTK_WLAN_CAPABILITIES *Caps)
+MTK_WLAN_STATUS WlanQueryCapability(MTK_WLAN_CORE *Core)
 {
     uint32_t Detail = 0;
-    (void)Caps;
     (void)WlanCommandPayload(Core, 0);
     return WlanCommandWait(Core, WLAN_CMD_GET_NIC_CAPABILITY_V2, false, 0, &Detail);
+}
+
+/* rlmDomainSendCmd without single SKU support (the firmware announces none):
+ * the default tables of rlm_domain.c, first the channels to scan passively,
+ * whose command leaves the DFS flag out, then the supported ones. Regulatory
+ * class, band, channel span, first channel, channel count, DFS. */
+static MTK_WLAN_STATUS DomainInfo(MTK_WLAN_CORE *Core, bool Passive, uint32_t *Detail)
+{
+    static const uint8_t Bands[2][6][6] = {
+        {{81, 1, 1, 1, 13}, {115, 2, 4, 36, 4}, {118, 2, 4, 52, 4, 1},
+         {121, 2, 4, 100, 12, 1}, {125, 2, 4, 149, 8}},
+        {{81, 1, 1, 1}, {82, 1, 1, 14}, {115, 2, 4, 36}, {118, 2, 4, 52, 4},
+         {121, 2, 4, 100, 12}, {125, 2, 4, 149}},
+    };
+    uint8_t *Payload = WlanCommandPayload(Core, DOMAIN_BYTES);
+    Payload[2] = Passive;
+    for (unsigned Index = 0; Index < 6; ++Index)
+        memcpy(Payload + 4 + 8 * Index, Bands[Passive][Index], sizeof(Bands[Passive][Index]));
+    Payload[52] = 1;                    /* uc2G4Bandwidth: CONFIG_BW_20M */
+    return WlanCommandPost(Core, WLAN_CMD_SET_DOMAIN_INFO, true, DOMAIN_BYTES, Detail);
+}
+
+static uint32_t FilterPayload(MTK_WLAN_CORE *Core, uint32_t Filter)
+{
+    WlanPut32(WlanCommandPayload(Core, RX_FILTER_BYTES), Filter);
+    return RX_FILTER_BYTES;
+}
+
+static uint32_t MulticastPayload(MTK_WLAN_CORE *Core, const uint8_t *Addresses, uint32_t Count)
+{
+    uint8_t *Payload = WlanCommandPayload(Core, MULTICAST_BYTES);
+    WlanPut32(Payload, Count);
+    Payload[4] = WLAN_BSS_INDEX;
+    if (Count)
+        memcpy(Payload + 8, Addresses, Count * MTK_WLAN_ETH_ALEN);
+    return MULTICAST_BYTES;
 }
 
 MTK_WLAN_STATUS WlanDefaultConfiguration(MTK_WLAN_CORE *Core)
@@ -126,6 +147,10 @@ MTK_WLAN_STATUS WlanDefaultConfiguration(MTK_WLAN_CORE *Core)
     /* wlanUpdateBasicConfig: 802.3 host interface, no checksum offload. */
     (void)WlanCommandPayload(Core, BASIC_CONFIG_BYTES);
     MTK_WLAN_STATUS Status = WlanCommandPost(Core, WLAN_CMD_BASIC_CONFIG, true, BASIC_CONFIG_BYTES, &Detail);
+    if (Status == MtkWlanOk)
+        Status = DomainInfo(Core, true, &Detail);
+    if (Status == MtkWlanOk)
+        Status = DomainInfo(Core, false, &Detail);
     if (Status != MtkWlanOk)
         return Status;
     /* cnmUpdateDbdcSetting with DBDC disabled (1x1, ucDbdc 0). */
@@ -133,12 +158,16 @@ MTK_WLAN_STATUS WlanDefaultConfiguration(MTK_WLAN_CORE *Core)
     Dbdc[4] = 1;                        /* ucCmdVer */
     WlanPut16(Dbdc + 6, DBDC_BYTES);    /* u2CmdLen */
     Status = WlanCommandPost(Core, WLAN_CMD_SET_DBDC_PARMS, true, DBDC_BYTES, &Detail);
-    if (Status != MtkWlanOk)
-        return Status;
+    /* wlanSetMulticastListWorkQueue: without a filter the firmware passes no
+     * group frames. */
+    if (Status == MtkWlanOk)
+        Status = WlanCommandPost(Core, WLAN_CMD_SET_RX_FILTER, true,
+                                 FilterPayload(Core, MTK_WLAN_FILTER_ALL_MULTICAST | MTK_WLAN_FILTER_BROADCAST),
+                                 &Detail);
+    if (Status == MtkWlanOk)
+        Status = WlanCommandPost(Core, WLAN_CMD_MAC_MCAST_ADDR, true, MulticastPayload(Core, NULL, 0), &Detail);
     memcpy(Core->Address, Core->Caps.PermanentAddress, MTK_WLAN_ETH_ALEN);
-    Core->Country[0] = '0';
-    Core->Country[1] = '0';
-    return MtkWlanOk;
+    return Status;
 }
 
 static MTK_WLAN_STATUS Ready(const MTK_WLAN_CORE *Core)
@@ -157,108 +186,72 @@ MTK_WLAN_STATUS MtkWlanSetAddress(MTK_WLAN_CORE *Core, const uint8_t Address[MTK
         return Status;
     if (!Address || (Address[0] & 1))
         return MtkWlanInvalid;
+    if (memcmp(Core->Address, Address, MTK_WLAN_ETH_ALEN) == 0)
+        return MtkWlanOk;
     if (Core->Link != WlanLinkIdle || Core->Scanning)
         return MtkWlanBusy;
-    memcpy(Core->Address, Address, MTK_WLAN_ETH_ALEN);
-    /* The firmware learns the own address only from BSS_ACTIVATE_CTRL. */
-    return Core->BssActive ? WlanActivateBss(Core, true) : MtkWlanOk;
+    /* The firmware takes the own address when it activates the BSS, which the
+     * next scan or join does, and refuses to activate an active one. */
+    Status = WlanIdle(Core);
+    if (Status == MtkWlanOk)
+        memcpy(Core->Address, Address, MTK_WLAN_ETH_ALEN);
+    return Status;
+}
+
+/* nicConfigPowerSaveProfile. A BSS without TIM leaves no time to sleep. */
+MTK_WLAN_STATUS WlanSendPowerMode(MTK_WLAN_CORE *Core)
+{
+    static const uint8_t Profile[] = {0 /* CAM */, 2 /* Fast_PSP */, 1 /* MAX_PSP */};
+    uint8_t *Payload = WlanCommandPayload(Core, PS_PROFILE_BYTES);
+    Payload[0] = WLAN_BSS_INDEX;
+    Payload[1] = Profile[Core->Dtim ? Core->PowerMode : MtkWlanPowerActive];
+    return WlanCommandSend(Core, WLAN_CMD_POWER_SAVE_MODE, true, PS_PROFILE_BYTES, WlanWaitNone, NULL);
 }
 
 MTK_WLAN_STATUS MtkWlanSetPowerMode(MTK_WLAN_CORE *Core, MTK_WLAN_POWER_MODE Mode)
 {
-    static const uint8_t Profile[] = {0 /* CAM */, 2 /* Fast_PSP */, 1 /* MAX_PSP */};
     MTK_WLAN_STATUS Status = Ready(Core);
     if (Status != MtkWlanOk)
         return Status;
     if ((unsigned)Mode > MtkWlanPowerSaveMax)
         return MtkWlanInvalid;
-    uint8_t *Payload = WlanCommandPayload(Core, PS_PROFILE_BYTES);
-    Payload[0] = WLAN_BSS_INDEX;
-    Payload[1] = Profile[Mode];
-    Status = WlanCommandSend(Core, WLAN_CMD_POWER_SAVE_MODE, true, PS_PROFILE_BYTES, WlanWaitNone, 0, NULL);
-    if (Status == MtkWlanOk)
-        Core->PowerMode = Mode;
-    return Status;
+    Core->PowerMode = Mode;
+    /* Otherwise the first beacon of the next connection sends it. */
+    return Core->Link == WlanLinkConnected && !Core->PowerSyncPending ? WlanSendPowerMode(Core) : MtkWlanOk;
 }
 
 /* There is no radio-off firmware command on the stock Linux path
  * (NIC_POWER_CTRL powers the whole function down). Radio off ends the scan
- * and the link, deactivates the BSS and refuses scan/connect until on. */
+ * and the link, which leaves the BSS inactive, and refuses scan/connect. */
 MTK_WLAN_STATUS MtkWlanSetRadio(MTK_WLAN_CORE *Core, bool On)
 {
     MTK_WLAN_STATUS Status = Ready(Core);
     if (Status != MtkWlanOk)
         return Status;
-    if (On) {
-        Core->RadioOn = true;
+    Core->RadioOn = On;
+    if (On)
         return MtkWlanOk;
-    }
-    if (Core->Scanning) {
-        // Keep the BSS available while the firmware drain is pending.
-        Status = MtkWlanScanAbort(Core);
-        if (Status != MtkWlanOk)
-            return Status;
-    }
-    if (Core->Link != WlanLinkIdle) {
-        Status = MtkWlanDisconnect(Core, 3);
-        if (Status != MtkWlanOk)
-            return Status;
-    }
-    if (Core->Faulted)
-        return MtkWlanDeviceError;
-    if (Core->BssActive) {
-        Status = WlanActivateBss(Core, false);
-        if (Status != MtkWlanOk)
-            return Status;
-    }
-    Core->RadioOn = false;
-    return MtkWlanOk;
+    (void)MtkWlanScanAbort(Core);
+    Status = MtkWlanDisconnect(Core, 3);
+    return Status == MtkWlanOk ? Ready(Core) : Status;
 }
 
-/* rlmDomainSendDomainInfoCmd: V2 (channel list) when the firmware reported
- * the single-SKU capability, the legacy sub-band form otherwise. */
-MTK_WLAN_STATUS MtkWlanSetCountry(MTK_WLAN_CORE *Core, const char Code[2])
+MTK_WLAN_STATUS MtkWlanSetReceiveFilter(MTK_WLAN_CORE *Core, uint32_t Filter)
 {
     MTK_WLAN_STATUS Status = Ready(Core);
     if (Status != MtkWlanOk)
         return Status;
-    if (!Code || Code[0] < '0' || Code[0] > 'Z' || Code[1] < '0' || Code[1] > 'Z')
+    const uint32_t Bytes = FilterPayload(Core, Filter & MTK_WLAN_FILTER_SUPPORTED);
+    return WlanCommandSend(Core, WLAN_CMD_SET_RX_FILTER, true, Bytes, WlanWaitNone, NULL);
+}
+
+MTK_WLAN_STATUS MtkWlanSetMulticastList(MTK_WLAN_CORE *Core, const uint8_t *Addresses, uint32_t Count)
+{
+    MTK_WLAN_STATUS Status = Ready(Core);
+    if (Status != MtkWlanOk)
+        return Status;
+    if (Count > MTK_WLAN_MAX_MULTICAST || (Count && !Addresses))
         return MtkWlanInvalid;
-    const bool FiveG = (Core->Caps.Bands & (1U << MtkWlanBand5G)) != 0;
-    uint32_t Bytes;
-    if (Core->SingleSku) {
-        const uint32_t Count = sizeof(Channels2G) + (FiveG ? sizeof(Channels5G) : 0);
-        Bytes = 12 + 8 * Count;
-        uint8_t *Payload = WlanCommandPayload(Core, Bytes);
-        Payload[0] = (uint8_t)Code[0];
-        Payload[1] = (uint8_t)Code[1];
-        Payload[6] = 2;                 /* uc6GBandwidth: CONFIG_BW_20_40_80M */
-        Payload[8] = sizeof(Channels2G);
-        Payload[9] = FiveG ? sizeof(Channels5G) : 0;
-        uint8_t *Entry = Payload + 12;
-        for (unsigned Index = 0; Index < sizeof(Channels2G); ++Index, Entry += 8)
-            WlanPut16(Entry, Channels2G[Index]);
-        for (unsigned Index = 0; FiveG && Index < sizeof(Channels5G); ++Index, Entry += 8) {
-            WlanPut16(Entry, Channels5G[Index]);
-            /* Linux channel flags: NO_IR | RADAR on DFS channels. */
-            WlanPut32(Entry + 4, Dfs(Channels5G[Index]) ? 0x0aU : 0);
-        }
-    } else {
-        static const uint8_t SubBands[][5] = {
-            /* class, band, span, first, count */
-            {81, 1, 5, 1, 13}, {115, 2, 20, 36, 4}, {118, 2, 20, 52, 4},
-            {121, 2, 20, 100, 12}, {125, 2, 20, 149, 5},
-        };
-        Bytes = 56;
-        uint8_t *Payload = WlanCommandPayload(Core, Bytes);
-        WlanPut16(Payload, (uint16_t)(((uint8_t)Code[0] << 8) | (uint8_t)Code[1]));
-        for (unsigned Index = 0; Index < (FiveG ? 5U : 1U); ++Index)
-            memcpy(Payload + 4 + 8 * Index, SubBands[Index], 5);
-    }
-    Status = WlanCommandSend(Core, WLAN_CMD_SET_DOMAIN_INFO, true, Bytes, WlanWaitNone, 0, NULL);
-    if (Status == MtkWlanOk) {
-        Core->Country[0] = Code[0];
-        Core->Country[1] = Code[1];
-    }
-    return Status;
+    const uint32_t Bytes = MulticastPayload(Core, Addresses, Count);
+    return WlanCommandSend(Core, WLAN_CMD_MAC_MCAST_ADDR, true, Bytes, WlanWaitNone, NULL);
 }

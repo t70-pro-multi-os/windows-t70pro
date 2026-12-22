@@ -122,11 +122,14 @@ static void FillRx(CONN_MODEL *Model)
             abort();
         }
         DmaWrite(Model, Buffer, Rx->Data, Rx->Bytes < Room ? Rx->Bytes : Room);
-        uint32_t Control = Rx->Control ? Rx->Control :
-                           ((Rx->Bytes & 0x3fff) << 16) | (1U << 30) | (1U << 31);
-        if (Model->StaleRx)
-            Control &= ~(1U << 31);
-        *Word(Model, Desc + 4) = Control;
+        const uint32_t Control = Rx->Control ? Rx->Control :
+                                 ((Rx->Bytes & 0x3fff) << 16) | (1U << 30) | (1U << 31);
+        *Word(Model, Desc + 4) = Model->DoneLagUs ? Control & ~(1U << 31) : Control;
+        if (Model->DoneLagUs) {
+            Model->DoneDesc = Desc + 4;
+            Model->DoneDueUs = Model->NowUs + Model->DoneLagUs;
+            Model->DoneLagUs = 0;
+        }
         Model->RxDidx[Rx->Ring] = (Model->RxDidx[Rx->Ring] + 1) % Count;
         Model->Regs[(Base + 12) / 4] = Model->RxDidx[Rx->Ring];
         Model->InterruptPending |= 1U << Rx->Ring;
@@ -141,18 +144,14 @@ static uint32_t Read32(void *Context, uint32_t Offset)
     CheckRange(Model, Offset);
     if (Offset >= 0x100000)
         return UINT32_MAX;
-    if (Offset == 0x7000) {
-        if (!Model->FwOwn)
-            return 0;
-        if (Model->OwnDelayReads == UINT32_MAX - 1) {
-            /* driver own was requested */
-        }
-        return 1;
-    }
+    if (Offset == 0x7000)
+        return Model->FwOwn;
     if (Offset == 0x4200)
         return IntStatus(Model);
     if (Offset == 0x41f0)
         return Model->SoftwareStatus;
+    if (Offset == 0x4208)
+        return Reg(Model, Offset) | (Model->DmaStuckBusy ? 0xaU : 0);
     if (Offset == 0x4154) {
         const uint32_t Protect = Reg(Model, Offset) & ~(1U << 16);
         return (Protect & 1U) && !Model->SleepProtectStuck ? Protect | (1U << 16) : Protect;
@@ -167,16 +166,10 @@ static void Write32(void *Context, uint32_t Offset, uint32_t Value)
     if (Offset >= 0x100000)
         return;
     if (Offset == 0x7000) {
-        if (Value & 2) {
-            if (!Model->OwnStuck) {
-                if (Model->OwnDelayReads)
-                    --Model->OwnDelayReads;
-                else
-                    Model->FwOwn = false;
-            }
-        } else if (Value & 1) {
+        if (Value & 2)
+            Model->FwOwn = Model->FwOwn && Model->OwnStuck;
+        else if (Value & 1)
             Model->FwOwn = true;
-        }
         return;
     }
     if (Offset == 0x4200) {
@@ -189,9 +182,12 @@ static void Write32(void *Context, uint32_t Offset, uint32_t Value)
     }
     Model->Regs[Offset / 4] = Value;
     if (Offset == 0x4100) {
-        assert(!Model->SleepProtectStuck && (Reg(Model, 0x4154) & 1U));
+        assert(Reg(Model, 0x4154) & 1U);
         ++Model->HifResetWrites;
     }
+    /* BASE_PTR_EXT of the software TX rings data 0, cmd 6 and fwdl 7. */
+    if (Offset >= 0x4500 && Offset < 0x4580)
+        assert((Offset == 0x4500 || Offset == 0x4518 || Offset == 0x451c) && Value == 0);
     if (Offset == 0x420c) {
         for (unsigned Ring = 0; Ring < 16; ++Ring) {
             Model->TxDidx[Ring] = 0;
@@ -212,25 +208,22 @@ static void Write32(void *Context, uint32_t Offset, uint32_t Value)
 
 static void Barrier(void *Context)
 {
-    ++((CONN_MODEL *)Context)->Barriers;
+    (void)Context;
 }
 
 void ModelAdvance(CONN_MODEL *Model, uint64_t Microseconds)
 {
     Model->NowUs += Microseconds;
-    /* A driver-own request completes over time when delayed. */
+    if (Model->DoneDesc && Model->NowUs >= Model->DoneDueUs) {
+        *Word(Model, Model->DoneDesc) |= 1U << 31;
+        Model->DoneDesc = 0;
+    }
     FillRx(Model);
 }
 
 static void StallUs(void *Context, uint32_t Microseconds)
 {
-    CONN_MODEL *Model = Context;
-    Model->StalledUs += Microseconds;
-    if (Model->FwOwn && Model->OwnDelayReads && !Model->OwnStuck) {
-        if (--Model->OwnDelayReads == 0)
-            Model->FwOwn = false;
-    }
-    ModelAdvance(Model, Microseconds);
+    ModelAdvance(Context, Microseconds);
 }
 
 static uint64_t NowUs(void *Context)

@@ -12,42 +12,58 @@ void ModelRamData(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes, uint6
 void ModelRamReset(CONN_MODEL *Model) { (void)Model; }
 
 typedef struct {
-    uint32_t Status;
-    unsigned RingResetWrites;
+    uint32_t Status, Protect;
+    bool Ready;
+    uint64_t Now;
+    unsigned RingResets, HifResets;
 } DMA_STOP_FIXTURE;
 
 static uint32_t StopRead(void *Context, uint32_t Offset)
 {
     DMA_STOP_FIXTURE *Fixture = Context;
-    return Offset == WLAN_REG_GLO_CFG ? Fixture->Status : 0;
+    return Offset == WLAN_REG_GLO_CFG ? Fixture->Status :
+           Offset == WLAN_REG_SLP_PROT ? Fixture->Protect | (Fixture->Ready ? 1U << 16 : 0) : 0;
 }
 
 static void StopWrite(void *Context, uint32_t Offset, uint32_t Value)
 {
     DMA_STOP_FIXTURE *Fixture = Context;
     if (Offset == WLAN_REG_RST_PTR) {
-        assert(Value == UINT32_MAX);
-        ++Fixture->RingResetWrites;
+        assert(Value == UINT32_MAX && !Fixture->HifResets);
+        ++Fixture->RingResets;
+    } else if (Offset == WLAN_REG_SLP_PROT) {
+        Fixture->Protect = Value & 1U;
+    } else if (Offset == WLAN_REG_HIF_RST) {
+        assert(Fixture->Protect && Value == (Fixture->HifResets ? 0x30U : 0x20U));
+        ++Fixture->HifResets;
     }
 }
 
-static void CheckDmaStop(void)
+static void StopStall(void *Context, uint32_t Microseconds)
 {
-    DMA_STOP_FIXTURE Fixture = {0};
+    ((DMA_STOP_FIXTURE *)Context)->Now += Microseconds;
+}
+
+static uint64_t StopNow(void *Context)
+{
+    return ((DMA_STOP_FIXTURE *)Context)->Now;
+}
+
+/* asicPdmaConfig(FALSE) goes on after a failed idle poll: the index and HIF
+ * resets stop a stuck engine. Without AXI sleep protection the reset proves
+ * nothing and stock has the chip reset. */
+static void CheckDmaStop(bool Busy, bool Ready)
+{
+    DMA_STOP_FIXTURE Fixture = {.Status = Busy ? WLAN_GLO_TX_DMA_BUSY | WLAN_GLO_RX_DMA_BUSY : 0, .Ready = Ready};
     MTK_WLAN_CORE Core = {
-        .Platform = {.Context = &Fixture, .Read32 = StopRead, .Write32 = StopWrite},
+        .Platform = {.Context = &Fixture, .Read32 = StopRead, .Write32 = StopWrite, .StallUs = StopStall,
+                     .NowUs = StopNow},
         .DmaRunning = true,
     };
-    const uint32_t Unsafe[] = {WLAN_GLO_TX_DMA_EN, WLAN_GLO_RX_DMA_EN, WLAN_GLO_RX_DMA_BUSY,
-                                0xdeadfeedU, UINT32_MAX};
-    for (size_t Index = 0; Index < sizeof(Unsafe) / sizeof(Unsafe[0]); ++Index) {
-        Fixture.Status = Unsafe[Index];
-        assert(!WlanDmaDisable(&Core, false, false));
-        assert(Core.DmaRunning && Fixture.RingResetWrites == 0);
-    }
-    Fixture.Status = 0;
-    assert(WlanDmaDisable(&Core, false, false));
-    assert(!Core.DmaRunning && Fixture.RingResetWrites == 1);
+    assert(WlanDmaDisable(&Core) == Ready);
+    assert(Core.DmaRunning == !Ready && Core.ResetRequested == !Ready);
+    assert(Fixture.RingResets == 1 && Fixture.HifResets == 2 && !Fixture.Protect);
+    assert(Fixture.Now >= (Busy ? 100000U : 0) && Fixture.Now <= 130000U);
 }
 
 static void Exercise(const uint8_t *Image, size_t Bytes, unsigned Variant, unsigned Fault)
@@ -91,7 +107,7 @@ static void Exercise(const uint8_t *Image, size_t Bytes, unsigned Variant, unsig
     } else {
         assert(Status == MtkWlanTimeout && Stage == MtkWlanStageFirmwareReady && !Model->Boots);
     }
-    assert(WlanDmaDisable(&Core, true, true));
+    assert(WlanDmaDisable(&Core) && !Core.ResetRequested);
     WlanFirmwareOwn(&Core);
     assert(Model->FwOwn);
     free(Emi);
@@ -102,7 +118,8 @@ static void Exercise(const uint8_t *Image, size_t Bytes, unsigned Variant, unsig
 int main(int argc, char **argv)
 {
     assert(argc == 3);
-    CheckDmaStop();
+    for (unsigned Case = 0; Case < 4; ++Case)
+        CheckDmaStop((Case & 1) != 0, (Case & 2) != 0);
     for (int Index = 1; Index <= 2; ++Index) {
         FILE *File = fopen(argv[Index], "rb");
         assert(File && fseek(File, 0, SEEK_END) == 0);
@@ -115,6 +132,6 @@ int main(int argc, char **argv)
             Exercise(Image, (size_t)Size, (unsigned)(Index - 1), Fault);
         free(Image);
     }
-    puts("SOC2_1X1 ROM download: both stock images, three WPDMA regions, two EMI regions, WIFI_START, failure paths and verified DMA stop passed");
+    puts("SOC2_1X1 ROM download: both stock images, three WPDMA regions, two EMI regions, WIFI_START, failure paths and the DMA stop passed");
     return 0;
 }

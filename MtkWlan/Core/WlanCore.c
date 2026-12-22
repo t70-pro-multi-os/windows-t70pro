@@ -80,7 +80,7 @@ MTK_WLAN_STATUS MtkWlanCoreInit(MTK_WLAN_CORE *Core, const MTK_WLAN_PLATFORM *Pl
         return MtkWlanInvalid;
     if (!Events->BssReport || !Events->ScanComplete || !Events->AuthenticationReceived ||
         !Events->AssociationComplete || !Events->Disconnected || !Events->Receive ||
-        !Events->TransmitComplete || !Events->LinkQuality || !Events->Fault)
+        !Events->ReceiveFull || !Events->TransmitComplete || !Events->LinkQuality || !Events->Fault)
         return MtkWlanInvalid;
     /* Descriptors carry 32-bit base registers (extension 0) and the rings
      * are 4 KiB aligned inside the region. */
@@ -92,7 +92,7 @@ MTK_WLAN_STATUS MtkWlanCoreInit(MTK_WLAN_CORE *Core, const MTK_WLAN_PLATFORM *Pl
     Core->Events = *Events;
     Core->Dma = *Dma;
     (void)WlanLayout(Core);
-    Core->PowerMode = MtkWlanPowerActive;
+    Core->PowerMode = MtkWlanPowerSaveFast;     /* stock's normal mode */
     Core->Initialized = true;
     return MtkWlanOk;
 }
@@ -103,20 +103,6 @@ static void Fail(uint32_t *Stage, uint32_t Value)
         *Stage = Value;
 }
 
-/* Firmware already running (a previous driver instance, or a Stop that
- * could not power it off): stock wlanDownloadFW turns it off with
- * wlanPowerOffWifi and re-initialises the HIF before the download. */
-static MTK_WLAN_STATUS PowerOffRunning(MTK_WLAN_CORE *Core)
-{
-    uint32_t Detail = 0;
-    MTK_WLAN_STATUS Status = WlanPowerOffFirmware(Core, &Detail);
-    if (Status != MtkWlanOk)
-        return Status;
-    Status = WlanDriverOwn(Core);
-    if (Status != MtkWlanOk)
-        return Status;
-    return WlanDmaInit(Core);
-}
 
 MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
                                  const uint8_t *RamImage, size_t RamBytes,
@@ -146,29 +132,30 @@ MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
         Fail(Stage, MtkWlanStageFirmwarePlan);
         return Status;
     }
-    Core->Adie = Adie;
     Core->Touched = true;
     Core->InStart = true;
+    Core->ResetRequested = false;
 
     At = MtkWlanStageDriverOwn;
+    /* wlanAdapterStart resets the chip when the driver own or the firmware
+     * download fails. */
     Status = WlanDriverOwn(Core);
     if (Status == MtkWlanOk) {
         At = MtkWlanStageDmaInit;
         Status = WlanDmaInit(Core);
+    } else {
+        Core->ResetRequested = true;
     }
-    if (Status == MtkWlanOk && WlanFirmwareReady(Core)) {
-        At = MtkWlanStageFirmwareDownload;
-        Core->FirmwareRunning = true;
-        Status = PowerOffRunning(Core);
-    }
-    if (Status == MtkWlanOk)
+    if (Status == MtkWlanOk) {
         Status = WlanFirmwareDownload(Core, RamImage, &Plan, &At, &Detail);
+        Core->ResetRequested |= Status != MtkWlanOk;
+    }
     if (Status == MtkWlanOk) {
         Core->FirmwareRunning = true;
         At = MtkWlanStageCapability;
         memset(&Core->Caps, 0, sizeof(Core->Caps));
         memcpy(Core->Caps.FirmwareBuild, Plan.Build, sizeof(Plan.Build));
-        Status = WlanQueryCapability(Core, &Core->Caps);
+        Status = WlanQueryCapability(Core);
     }
     if (Status == MtkWlanOk) {
         At = MtkWlanStageConfiguration;
@@ -209,6 +196,11 @@ bool MtkWlanCoreDmaQuiesced(const MTK_WLAN_CORE *Core)
     return Core && Core->Initialized && !Core->DmaRunning;
 }
 
+bool MtkWlanCoreResetRequested(const MTK_WLAN_CORE *Core)
+{
+    return Core && Core->ResetRequested;
+}
+
 MTK_WLAN_STATUS MtkWlanCoreStop(MTK_WLAN_CORE *Core)
 {
     uint32_t Detail = 0;
@@ -236,7 +228,9 @@ MTK_WLAN_STATUS MtkWlanCoreStop(MTK_WLAN_CORE *Core)
          * firmware gets the own back (halSetFWOwn). */
         if (Core->FirmwareRunning && Core->DmaRunning && WlanFirmwareReady(Core))
             Result = WlanPowerOffFirmware(Core, &Detail);
-        if (!WlanDmaDisable(Core, true, true) && Result == MtkWlanOk)
+        if (Result != MtkWlanOk)
+            Core->ResetRequested = true;
+        if (!WlanDmaDisable(Core) && Result == MtkWlanOk)
             Result = MtkWlanDeviceError;
         if (!Core->DmaRunning)
             WlanFirmwareOwn(Core);
@@ -256,6 +250,7 @@ void WlanFault(MTK_WLAN_CORE *Core, MTK_WLAN_STATUS Status, uint32_t Stage, uint
     if (Core->Faulted)
         return;
     Core->Faulted = true;
+    Core->ResetRequested = true;
     Core->Events.Fault(Core->Events.Context, Status, Stage, Detail);
 }
 
@@ -296,8 +291,16 @@ void MtkWlanCoreTick(MTK_WLAN_CORE *Core)
 {
     if (!Core || !Core->Started || Core->Faulted)
         return;
+    /* No interrupt follows a DONE bit that came late. */
+    const WLAN_RING *Late = &Core->Rings[Core->Rings[WlanRingRxEvent].LateUs ? WlanRingRxEvent : WlanRingRxData];
+    if (Late->LateUs) {
+        const MTK_WLAN_STATUS Status = WlanServiceRings(Core);
+        if (Status != MtkWlanOk)
+            WlanFault(Core, Status, MtkWlanStageRunning, Late->Register);
+    }
     const uint64_t Now = WlanNow(Core);
-    WlanCommandTick(Core, Now);
+    if (!Core->Faulted)
+        WlanCommandTick(Core, Now);
     if (!Core->Faulted)
         WlanMlmeTick(Core, Now);
 }

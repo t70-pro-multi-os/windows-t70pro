@@ -153,11 +153,12 @@ static void InitHeader(uint8_t *Frame, uint32_t Total, uint8_t Cid, uint8_t Seq)
 static MTK_WLAN_STATUS PostInit(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t Bytes)
 {
     WLAN_RING *Ring = &Core->Rings[WlanRingTxFwdl];
-    for (uint32_t Waited = 0;; Waited += POLL_US) {
+    const uint64_t Deadline = WlanNow(Core) + TX_WAIT_US;
+    for (;;) {
         const MTK_WLAN_STATUS Status = WlanTxPostCopy(Core, Ring, Frame, Bytes);
         if (Status != MtkWlanBusy)
             return Status;
-        if (Waited >= TX_WAIT_US)
+        if (WlanNow(Core) >= Deadline)
             return MtkWlanTimeout;
         WlanStall(Core, POLL_US);
     }
@@ -168,7 +169,8 @@ static MTK_WLAN_STATUS PostInit(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint3
 static MTK_WLAN_STATUS WaitInitResult(MTK_WLAN_CORE *Core, uint8_t Seq, uint32_t *Detail)
 {
     WLAN_RING *Ring = &Core->Rings[WlanRingRxEvent];
-    for (uint32_t Waited = 0;; Waited += POLL_US) {
+    const uint64_t Deadline = WlanNow(Core) + INIT_RESPONSE_US;
+    for (;;) {
         uint32_t Buffer = 0, Bytes = 0;
         MTK_WLAN_STATUS Status = WlanRxTake(Core, Ring, &Buffer, &Bytes);
         if (Status == MtkWlanDeviceError)
@@ -182,7 +184,7 @@ static MTK_WLAN_STATUS WaitInitResult(MTK_WLAN_CORE *Core, uint8_t Seq, uint32_t
             // Reclaim and account for truncated or segmented descriptors. They
             // cannot satisfy the wait or extend its deadline.
             if (!Bytes) {
-                if (Waited >= INIT_RESPONSE_US) {
+                if (WlanNow(Core) >= Deadline) {
                     *Detail = Seq;
                     return MtkWlanTimeout;
                 }
@@ -198,7 +200,7 @@ static MTK_WLAN_STATUS WaitInitResult(MTK_WLAN_CORE *Core, uint8_t Seq, uint32_t
                 return MtkWlanFirmwareError;
             return MtkWlanOk;
         }
-        if (Waited >= INIT_RESPONSE_US) {
+        if (WlanNow(Core) >= Deadline) {
             *Detail = Seq;
             return MtkWlanTimeout;
         }
@@ -281,7 +283,8 @@ MTK_WLAN_STATUS WlanFirmwareDownload(MTK_WLAN_CORE *Core, const uint8_t *Image,
 /* wlanCheckWifiFunc: SW_SYNC0 ready bits set (On) or cleared (!On). */
 MTK_WLAN_STATUS WlanWaitReady(MTK_WLAN_CORE *Core, bool On, uint32_t *Detail)
 {
-    for (uint32_t Waited = 0;; Waited += POLL_US * 5) {
+    const uint64_t Deadline = WlanNow(Core) + READY_TIMEOUT_US;
+    for (;;) {
         const uint32_t Value = WlanRead(Core, WLAN_REG_SW_SYNC0);
         *Detail = Value;
         if (Value == UINT32_MAX)
@@ -289,7 +292,7 @@ MTK_WLAN_STATUS WlanWaitReady(MTK_WLAN_CORE *Core, bool On, uint32_t *Detail)
         if (On ? (Value & WLAN_SW_SYNC0_READY) == WLAN_SW_SYNC0_READY :
                  (Value & WLAN_SW_SYNC0_READY) != WLAN_SW_SYNC0_READY)
             return MtkWlanOk;
-        if (Waited >= READY_TIMEOUT_US)
+        if (WlanNow(Core) >= Deadline)
             return MtkWlanTimeout;
         WlanStall(Core, POLL_US * 5);
     }

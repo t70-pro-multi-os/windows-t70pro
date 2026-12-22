@@ -34,12 +34,10 @@ typedef struct {
     /* Hardware */
     uint32_t Regs[MODEL_REGS];
     bool FwOwn;
-    uint32_t OwnDelayReads;         /* LPCTL reads before driver own shows */
-    bool OwnStuck;
+    bool OwnStuck;                  /* the firmware never gives driver own */
     uint32_t OwnViolations;         /* WFDMA access while firmware own */
     uint32_t RangeViolations;       /* access outside the WLAN bus2chip ranges */
     uint32_t TxDidx[16], RxDidx[2];
-    bool StaleRx;                   /* advance DIDX without DMA done */
     uint32_t InterruptPending;
     /* MCU2HOST_SW_INT_STA (0x41f0, write-1-to-clear). While it has a bit
      * MCU2HOST_SW_INT_ENA allows, WPDMA_INT_STA bit 29 reads set. */
@@ -52,8 +50,6 @@ typedef struct {
     bool DisabledArmed;             /* SetInterrupt(false) with WPDMA_INT_MSK set */
     bool RevokeSetInterrupt;        /* SetInterrupt and EmiWrite fail */
     uint64_t NowUs;
-    uint64_t StalledUs;
-    uint32_t Barriers;
 
     /* Shared memory */
     volatile uint8_t *DmaVa;
@@ -76,41 +72,52 @@ typedef struct {
     uint32_t RegionCount, CurrentRegion;
     bool InRegion;
     uint32_t ScatterPackets, ScatterBytes, DownloadErrors;
-    uint32_t StartAddress, StartOverride, ExpectEntry, Boots;
+    uint32_t StartAddress, ExpectEntry, Boots;
     uint32_t IgnoredInit, IgnoredCommands;
-    uint8_t LastInitSeq;
-    bool NeverReady, BadInitEvent, BadInitSeq, DropInitEvent, InitStatusError;
+    bool NeverReady, BadInitSeq, DropInitEvent, InitStatusError;
     bool SleepProtectStuck;
+    bool DmaStuckBusy;              /* WPDMA_GLO_CFG keeps both busy bits */
+    uint64_t DoneLagUs;             /* the DONE bit of the next RX frame follows the index late */
+    uint64_t DoneDesc, DoneDueUs;
     unsigned HifResetWrites;
-    bool ReadyAfterPowerOff;
 
     /* RAM firmware */
     uint8_t Mac[6];
     uint32_t Commands, CommandLog[MODEL_LOG];
     uint8_t LastSeq;
-    bool DropCommands;              /* never answer */
-    bool WrongSeq;                  /* answer with another sequence number */
-    bool CapabilityNoMac;
-    uint32_t DropCid;               /* drop only this CID (0: none) */
+    uint32_t DropCid;               /* never answer this command (0: none) */
+    uint32_t UnknownCid;            /* answer it with event 0xfe */
     uint8_t LastScanSeq;
     bool ScanHold;                  /* do not finish the scan */
     uint32_t ScanRequests, ScanCancels;
-    uint32_t BssActive, StaRecState, StaRecWlanIdx, StaRecRemoves;
+    uint32_t BssActive, StaRecState, StaRecRemoves;
+    bool Associated, BssConnected;  /* the AP accepted; SET_BSS_INFO said so */
+    uint8_t Rlm[22];                /* CMD_SET_BSS_RLM_PARAM as last sent */
+    uint8_t BssPhy, BssPhySet, StaPhySet;
+    uint32_t RlmCommands;
+    uint32_t DomainCommands, RxFilter, MulticastCount;
+    uint32_t PmConnected, PmAborts, DtimPeriod, LinkQueries;
+    uint32_t PassiveScans, ScanChannels;
+    uint8_t ScanBssid[6];
     bool ChannelHold;
     uint32_t ChannelRequests, ChannelAborts;
-    uint32_t Keys[8], KeyCommands, KeyRemoves;
-    uint32_t PowerMode, PowerCommands, RadioCommands, NicPowerOff;
-    uint32_t CountryCommands;
-    char Country[3];
+    uint32_t Keys[8], KeyCommands;
+    bool HoldKeyDone;               /* no EVENT_ID_ADD_PKEY_DONE */
+    uint32_t PowerMode, PowerCommands, NicPowerOff;
 
     /* Air side */
     uint8_t ApBssid[6];
     uint8_t ApChannel;
+    uint16_t ApCapability;
+    uint8_t ApErp;                  /* ERP element of the beacons */
     bool ApRsn;
     uint16_t AuthStatus, AssocStatus;
-    bool ApSilent;
-    uint32_t AuthFrames, AssocFrames, DeauthFrames, DataFrames, EapolFrames, MgmtFrames;
-    uint16_t LastDeauthReason;
+    bool ApSilent, ApDeaf;          /* no answer at all, none to SA Queries */
+    bool HoldTxStatus;              /* no EVENT_ID_TX_DONE */
+    uint32_t AuthFrames, AssocFrames, DeauthFrames;
+    uint32_t SaQueries, SaResponses;
+    uint16_t LastDeauthReason, LastSaId;
+    bool LastDeauthProtected;
     uint8_t LastAuth[512];
     uint32_t LastAuthBytes;
     uint8_t LastData[2048];
@@ -138,15 +145,30 @@ void ModelAdvance(CONN_MODEL *Model, uint64_t Microseconds);
 
 /* Firmware-generated traffic. */
 void ModelQueueEvent(CONN_MODEL *Model, uint8_t Eid, uint8_t Seq, const void *Body, uint32_t Bytes);
-void ModelQueueFrame(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes, uint8_t Channel,
-                     int8_t Rssi);
 void ModelQueueRaw(CONN_MODEL *Model, uint32_t Ring, const uint8_t *Data, uint32_t Bytes,
                    uint32_t Control);
 void ModelQueueBeacon(CONN_MODEL *Model, const uint8_t Bssid[6], const char *Ssid, uint8_t Channel,
                       bool Rsn, bool Probe);
 void ModelReleaseTokens(CONN_MODEL *Model);
-void ModelBeaconLoss(CONN_MODEL *Model);
-void ModelPeerDeauth(CONN_MODEL *Model, uint16_t Reason);
-void ModelQueueEapol(CONN_MODEL *Model, const uint8_t *Payload, uint32_t Bytes);
+/* ucLinkDtThreshold, 0: none. */
+void ModelBeaconLoss(CONN_MODEL *Model, uint8_t Threshold);
+void ModelKeyDone(CONN_MODEL *Model);
+void ModelAbsence(CONN_MODEL *Model, bool Absent, uint8_t FreeQuota);
+
+/* What the AP puts around a frame and the hardware says about it. */
+typedef struct {
+    uint16_t Control, Sequence;     /* 802.11 frame and sequence control */
+    uint16_t Flags;                 /* RXD status flags */
+    bool Group;
+    uint8_t Security, KeyId;
+    uint64_t Number;                /* packet number, 0: no RX status group 1 */
+    int8_t Rssi;                    /* 0: no RX status group 3 */
+} MODEL_RX_INFO;
+/* Type 0xa0 or 0xc0. */
+void ModelPeerLeave(CONN_MODEL *Model, uint8_t Type, uint16_t Reason, const MODEL_RX_INFO *Info);
+void ModelPeerSaQuery(CONN_MODEL *Model, uint8_t Action, uint16_t Id, const MODEL_RX_INFO *Info);
+/* 802.3 payload after the addresses. All but a later fragment (Sequence & 15)
+ * arrive header translated. */
+void ModelQueueData(CONN_MODEL *Model, const uint8_t *Payload, uint32_t Bytes, const MODEL_RX_INFO *Info);
 
 #endif

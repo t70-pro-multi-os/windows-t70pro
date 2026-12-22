@@ -1,4 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Station management: BSS and STA records, channel privilege, authentication,
+ * association, keys. The command layouts are the structures of gen4m
+ * include/wsys_cmd_handler_fw.h; the values follow nicUpdateBssEx and
+ * nicActivateNetworkEx (nic/nic.c), cnmStaSendUpdateCmd (mgmt/cnm_mem.c),
+ * cnmChMngrRequestPrivilege (mgmt/cnm.c), saa_fsm.c, ais_fsm.c, rsn.c,
+ * rlm.c and wlanoidSetAddKey / wlanSetRemoveKeyImpl (common/wlan_oid.c).
+ */
 #include "WlanInternal.h"
 
 #define CMD_ADD_REMOVE_KEY 0x07U
@@ -8,23 +16,63 @@
 #define CMD_REMOVE_STA 0x14U
 #define CMD_PM_CONNECTED 0x16U
 #define CMD_PM_ABORT 0x17U
+#define CMD_SET_BSS_RLM 0x19U
 #define CMD_CHANNEL 0x1cU
-#define EVENT_LINK_QUALITY 0x02U
 #define EVENT_ACTIVATE_STA 0x0cU
+#define EVENT_TX_DONE 0x0fU
 #define EVENT_CHANNEL 0x10U
+#define EVENT_ABSENCE_PRESENCE 0x11U
 #define EVENT_BEACON_TIMEOUT 0x13U
+#define EVENT_ADD_PKEY_DONE 0x24U
 
 #define BSS_BYTES 120U
+#define BSS_RLM 68U                     /* CMD_SET_BSS_RLM_PARAM in it */
+#define BSS_RLM_BYTES 22U
 #define STA_BYTES 172U
 #define KEY_BYTES 64U
 #define STA_INDEX 0U
-#define UNICAST_WTBL 1U
-#define BROADCAST_WTBL 0U
-#define GROUP_WTBL_FIRST 2U
-#define JOIN_INTERVAL_MS 5000U
-#define RESPONSE_US UINT64_C(850000)
-#define CHANNEL_US UINT64_C(2000000)
-#define AUTH_RETRIES 2U
+#define STA_INDEX_NOT_FOUND 0xfeU       /* STA_REC_INDEX_NOT_FOUND */
+#define BAND_AUTO 4U                    /* ENUM_BAND_AUTO */
+/* WTBL entries as privacy.c assigns them: 0 belongs to BIP, 4 is the first
+ * one and goes to the BSS, 5 to the AP, 6 to a second group key. */
+#define BIP_WTBL 0U
+#define BIP_KEY_ID 3U                   /* CFG_WIFI_IGTK_GTK_SEPARATE */
+#define BROADCAST_WTBL 4U
+#define UNICAST_WTBL 5U
+#define GROUP_WTBL_FIRST 6U
+/* cnmStaRecChangeState: STA_STATE_1 and STA_STATE_3 (mac.h). */
+#define STA_STATE_1 0U
+#define STA_STATE_3 2U
+#define RTS_POLICY_LEGACY 3U
+#define JOIN_INTERVAL_MS 4000U          /* AIS_JOIN_CH_REQUEST_INTERVAL */
+#define JOIN_MARGIN_MS 10U              /* AIS_JOIN_CH_GRANT_THRESHOLD */
+#define SEND_LIMIT 2U                   /* TX_AUTH_ASSOCI_RETRY_LIMIT */
+#define QUALITY_PERIOD_US UINT64_C(1000000) /* CFG_LQ_MONITOR_FREQUENCY */
+#define RESPONSE_US (512U * UINT64_C(1024)) /* DOT11_AUTHENTICATION/ASSOCIATION_RESPONSE_TIMEOUT_TU */
+#define EXTERNAL_AUTH_US (1500U * UINT64_C(1024)) /* EXTERNAL_AUTHENTICATION_TIMEOUT_TU */
+/* AIS_STATE_DISCONNECTING: a scan can keep the station off the channel. */
+#define DEAUTH_US UINT64_C(100000)
+#define DEAUTH_AWAY_US UINT64_C(1000000)
+/* A beacon timeout does not count while data arrives and both signals are
+ * above these RCPI values (RCPI_FOR_DONT_ROAM, RCPI_FOR_DONT_BTO). */
+#define BEACON_FILTER_US UINT64_C(2000000)  /* CFG_BEACON_TIMEOUT_FILTER_DURATION_DEFAULT_VALUE */
+#define BEACON_FILTER_RCPI 60U
+#define DATA_FILTER_RCPI 68U
+#define SA_QUERY_US (501U * UINT64_C(1024))     /* SA_QUERY_TIMEOUT */
+#define SA_QUERY_CATEGORY 8U
+#define SA_QUERY_REQUEST 0U
+#define SA_QUERY_RESPONSE 1U
+#define REASON_PREV_AUTH_INVALID 2U
+/* RATE_SET_HR_DSSS, RATE_SET_OFDM and ENUM_PHY_TYPE_INDEX bits. */
+#define RATES_CCK 0x000fU
+#define RATES_OFDM 0x3fc0U
+#define PHY_HR_DSSS 0x01U
+#define PHY_ERP 0x02U
+#define PHY_OFDM 0x08U
+/* MTK_WLAN_CORE.Erp */
+#define ERP_PROTECT 0x1U
+#define ERP_SHORT_PREAMBLE 0x2U
+#define ERP_SHORT_SLOT 0x4U
 
 static bool SameAddress(const uint8_t *A, const uint8_t *B)
 {
@@ -35,6 +83,11 @@ static bool AddressValid(const uint8_t *Address)
 {
     static const uint8_t Zero[6];
     return !(Address[0] & 1) && !SameAddress(Address, Zero);
+}
+
+static uint8_t Rcpi(int8_t Rssi)
+{
+    return (uint8_t)(Rssi < -110 ? 0 : 2 * (Rssi + 110));
 }
 
 static bool IesValid(const uint8_t *Ies, uint16_t Bytes)
@@ -63,7 +116,7 @@ static uint8_t Cipher(uint32_t Value)
 
 static MTK_WLAN_STATUS Command(MTK_WLAN_CORE *Core, uint8_t Id, uint32_t Bytes)
 {
-    return WlanCommandSend(Core, Id, true, Bytes, WlanWaitNone, 0, NULL);
+    return WlanCommandSend(Core, Id, true, Bytes, WlanWaitNone, NULL);
 }
 
 MTK_WLAN_STATUS WlanActivateBss(MTK_WLAN_CORE *Core, bool Active)
@@ -72,12 +125,19 @@ MTK_WLAN_STATUS WlanActivateBss(MTK_WLAN_CORE *Core, bool Active)
     Payload[0] = WLAN_BSS_INDEX;
     Payload[1] = Active ? 1 : 0;
     Payload[3] = Core->OwnMacIdx;
-    memcpy(Payload + 4, Core->Address, MTK_WLAN_ETH_ALEN);
+    if (Active)
+        memcpy(Payload + 4, Core->Address, MTK_WLAN_ETH_ALEN);
     Payload[10] = BROADCAST_WTBL;
     MTK_WLAN_STATUS Status = Command(Core, CMD_BSS_ACTIVATE, 12);
     if (Status == MtkWlanOk)
         Core->BssActive = Active;
     return Status;
+}
+
+/* AIS_STATE_IDLE: without a scan, a join or a link the BSS is inactive. */
+MTK_WLAN_STATUS WlanIdle(MTK_WLAN_CORE *Core)
+{
+    return Core->BssActive && !Core->Scanning && Core->Link == WlanLinkIdle ? WlanActivateBss(Core, false) : MtkWlanOk;
 }
 
 static MTK_WLAN_STATUS ChannelPrivilege(MTK_WLAN_CORE *Core, bool Release)
@@ -86,15 +146,23 @@ static MTK_WLAN_STATUS ChannelPrivilege(MTK_WLAN_CORE *Core, bool Release)
     Payload[0] = WLAN_BSS_INDEX;
     Payload[1] = Core->TokenId;
     Payload[2] = Release ? 1 : 0;
-    Payload[3] = Core->Channel.Number;
-    Payload[5] = (uint8_t)(1U + Core->Channel.Band);
-    Payload[10] = 4; // ENUM_BAND_AUTO
-    if (!Release)
+    Payload[10] = BAND_AUTO;
+    if (!Release) {
+        Payload[3] = Core->Channel.Number;
+        Payload[5] = (uint8_t)(1U + Core->Channel.Band);
+        Payload[7] = Core->Channel.Number;  /* center channel at 20 MHz */
         WlanPut32(Payload + 12, JOIN_INTERVAL_MS);
+    }
     MTK_WLAN_STATUS Status = Command(Core, CMD_CHANNEL, 24);
     if (Status == MtkWlanOk)
         Core->ChannelRequested = !Release;
     return Status;
+}
+
+static MTK_WLAN_STATUS ReleaseChannel(MTK_WLAN_CORE *Core)
+{
+    Core->JoinDeadlineUs = 0;
+    return Core->ChannelRequested ? ChannelPrivilege(Core, true) : MtkWlanOk;
 }
 
 static void ReadRates(MTK_WLAN_CORE *Core)
@@ -128,14 +196,51 @@ static void ReadRates(MTK_WLAN_CORE *Core)
     Core->BasicRate = WlanLowestRate(Ies, Core->Connect.BssIeBytes, Core->Channel.Band);
 }
 
-static uint8_t NonHtPhy(const MTK_WLAN_CORE *Core)
+/* scanAddToBssDesc, "PHY type setting". */
+static uint8_t PhySet(const MTK_WLAN_CORE *Core)
 {
-    return Core->Channel.Band == MtkWlanBand5G ? 2U : (Core->OperationalRates & 0x3fc0U) ? 1U : 0U;
+    if (Core->Channel.Band != MtkWlanBand2G)
+        return PHY_OFDM;
+    return (uint8_t)(((Core->OperationalRates & RATES_OFDM) ? PHY_ERP : 0) |
+                     (!(Core->BasicRates & RATES_OFDM) && (Core->OperationalRates & RATES_CCK) ? PHY_HR_DSSS : 0));
+}
+
+/* rlmRecBcnInfoForClient, rlmRecIeInfoForClient: the slot time follows each
+ * beacon, protection and Barker preamble its ERP element. */
+static uint8_t ReadErp(const MTK_WLAN_CORE *Core, uint16_t Capability, const uint8_t *Ies, uint32_t Bytes)
+{
+    const bool Band2G = Core->Channel.Band == MtkWlanBand2G;
+    unsigned Erp = (Core->Erp & ERP_PROTECT) | ((Core->Connect.Capability & 0x0020U) ? ERP_SHORT_PREAMBLE : 0) |
+                   ((Capability & 0x0400U) || !Band2G ? ERP_SHORT_SLOT : 0);
+    for (uint32_t Offset = 0; Offset + 2 <= Bytes && Offset + 2 + Ies[Offset + 1] <= Bytes;
+         Offset += 2U + Ies[Offset + 1])
+        if (Ies[Offset] == 42 && Ies[Offset + 1] == 1 && Band2G) {
+            const uint8_t Info = Ies[Offset + 2];
+            Erp = (Erp & ~((Info & 4U) ? ERP_PROTECT | ERP_SHORT_PREAMBLE : ERP_PROTECT)) |
+                  ((Info & 2U) ? ERP_PROTECT : 0);
+        }
+    return (uint8_t)Erp;
+}
+
+/* rlmFillSyncCmdParam at 20 MHz and one stream. */
+static void PutRlm(const MTK_WLAN_CORE *Core, uint8_t *Rlm)
+{
+    Rlm[0] = WLAN_BSS_INDEX;
+    Rlm[1] = (uint8_t)(1U + Core->Channel.Band);
+    Rlm[2] = Core->Channel.Number;
+    Rlm[4] = (Core->Erp & ERP_PROTECT) != 0;
+    Rlm[13] = (Core->Erp & ERP_SHORT_PREAMBLE) != 0;
+    Rlm[14] = (Core->Erp & ERP_SHORT_SLOT) != 0;
+    Rlm[16] = Core->Channel.Number;         /* center channel */
+    WlanPut16(Rlm + 18, Core->BasicRates);
+    Rlm[20] = 1;                            /* TX and RX streams */
+    Rlm[21] = 1;
 }
 
 static MTK_WLAN_STATUS UpdateBss(MTK_WLAN_CORE *Core, bool Connected)
 {
     const MTK_WLAN_CONNECT_REQUEST *Join = &Core->Connect;
+    const uint8_t Phy = PhySet(Core);
     uint8_t *Payload = WlanCommandPayload(Core, BSS_BYTES);
     Payload[0] = WLAN_BSS_INDEX;
     Payload[1] = Connected ? 0 : 1;
@@ -144,27 +249,25 @@ static MTK_WLAN_STATUS UpdateBss(MTK_WLAN_CORE *Core, bool Connected)
     memcpy(Payload + 36, Core->Bssid, MTK_WLAN_ETH_ALEN);
     WlanPut16(Payload + 44, Core->OperationalRates);
     WlanPut16(Payload + 46, Core->BasicRates);
-    Payload[48] = Connected ? STA_INDEX : 0xffU;
+    Payload[48] = Connected ? STA_INDEX : STA_INDEX_NOT_FOUND;
     WlanPut16(Payload + 50, Core->BasicRate);
-    Payload[52] = NonHtPhy(Core);
+    /* bssCreateStaRecFromBssDesc: PHY_TYPE_ERP_INDEX, _OFDM_INDEX, _HR_DSSS_INDEX. */
+    Payload[52] = (Phy & PHY_ERP) ? 1 : (Phy & PHY_OFDM) ? 3 : 0;
+    /* AUTH_MODE_WPA3_SAE, AUTH_MODE_WPA2_PSK; ENUM_ENCRYPTION3_ENABLED. */
     Payload[53] = Join->Akm == MTK_WLAN_AKM_SAE ? 11 : Join->PairwiseCipher ? 7 : 0;
-    Payload[54] = Join->PairwiseCipher ? (Core->PairwiseKey ? 6 : 7) : 1;
-    Payload[55] = (uint8_t)(1U << NonHtPhy(Core));
+    Payload[54] = Join->PairwiseCipher ? 6 : 1;
+    Payload[55] = Phy;
     Payload[58] = BROADCAST_WTBL;
-    Payload[68] = WLAN_BSS_INDEX;
-    Payload[69] = (uint8_t)(1U + Core->Channel.Band);
-    Payload[70] = Core->Channel.Number;
-    Payload[81] = (Join->Capability & 0x0020U) != 0;
-    Payload[82] = (Join->Capability & 0x0400U) != 0;
-    Payload[88] = 1;
-    Payload[89] = 1;
-    Payload[92] = 4;
-    Payload[95] = 1;
+    PutRlm(Core, Payload + BSS_RLM);
+    Payload[90] = BAND_AUTO;
+    Payload[93] = 1;                        /* ucNss */
     return Command(Core, CMD_SET_BSS, BSS_BYTES);
 }
 
-static MTK_WLAN_STATUS UpdateStation(MTK_WLAN_CORE *Core, unsigned State, bool Confirm)
+static MTK_WLAN_STATUS UpdateStation(MTK_WLAN_CORE *Core, uint8_t State)
 {
+    /* cnmStaRecChangeState asks for the answer only in STA_STATE_3. */
+    const bool Confirm = State == STA_STATE_3;
     uint8_t *Payload = WlanCommandPayload(Core, STA_BYTES);
     Payload[0] = STA_INDEX;
     Payload[1] = 0x41; // STA_TYPE_LEGACY_AP
@@ -172,32 +275,35 @@ static MTK_WLAN_STATUS UpdateStation(MTK_WLAN_CORE *Core, unsigned State, bool C
     WlanPut16(Payload + 8, Core->Aid);
     WlanPut16(Payload + 10, Core->Connect.ListenInterval ? Core->Connect.ListenInterval : 10);
     Payload[12] = WLAN_BSS_INDEX;
-    Payload[13] = (uint8_t)(1U << NonHtPhy(Core));
+    Payload[13] = PhySet(Core);
     WlanPut16(Payload + 14, Core->OperationalRates);
     WlanPut16(Payload + 16, Core->BasicRates);
-    Payload[20] = (uint8_t)State;
-    Payload[50] = (uint8_t)(Core->LastRssi < -110 ? 0 : 2 * (Core->LastRssi + 110));
+    Payload[20] = State;
+    Payload[50] = Rcpi(Core->LastRssi);
     Payload[51] = Confirm ? 1 : 0;
     Payload[54] = Core->WlanIdx;
-    Payload[55] = 0xffU;
+    Payload[55] = 0xffU;                    /* WTBL_RESERVED_ENTRY */
+    Payload[68] = RTS_POLICY_LEGACY;
     WlanPut16(Payload + 74, Core->BasicRate);
     MTK_WLAN_STATUS Status = WlanCommandSend(Core, CMD_UPDATE_STA, true, STA_BYTES,
-                                             Confirm ? WlanWaitJoin : WlanWaitNone, 0, NULL);
+                                             Confirm ? WlanWaitJoin : WlanWaitNone, NULL);
     if (Status == MtkWlanOk)
         Core->StaInstalled = true;
     return Status;
 }
 
-static void RemoveStation(MTK_WLAN_CORE *Core)
+static MTK_WLAN_STATUS RemoveStation(MTK_WLAN_CORE *Core)
 {
+    MTK_WLAN_STATUS Status = MtkWlanOk;
     if (Core->StaInstalled) {
         uint8_t *Payload = WlanCommandPayload(Core, 4);
-        Payload[0] = 1; // STA_REC_CMD_ACTION_REMOVE_STA
+        Payload[0] = 0;                     /* STA_REC_CMD_ACTION_STA */
         Payload[1] = STA_INDEX;
         Payload[2] = WLAN_BSS_INDEX;
-        (void)Command(Core, CMD_REMOVE_STA, 4);
+        Status = Command(Core, CMD_REMOVE_STA, 4);
         Core->StaInstalled = false;
     }
+    return Status;
 }
 
 static void FrameHeader(const MTK_WLAN_CORE *Core, uint8_t Type, uint8_t *Frame)
@@ -281,11 +387,12 @@ static void FinishJoin(MTK_WLAN_CORE *Core, MTK_WLAN_STATUS Status,
     Core->PortOpen = Status == MtkWlanOk && !Core->Connect.PairwiseCipher;
     Core->WaitingSta = false;
     Core->LinkDeadlineUs = 0;
-    if (Core->ChannelRequested)
-        (void)ChannelPrivilege(Core, true);
+    Core->PowerSyncPending = Status == MtkWlanOk;
+    if (Status != MtkWlanOk || Core->PortOpen)
+        (void)ReleaseChannel(Core);
     if (Status != MtkWlanOk) {
-        RemoveStation(Core);
-        Core->PortOpen = false;
+        (void)RemoveStation(Core);
+        (void)WlanIdle(Core);
         Core->Aid = 0;
     }
     Core->Events.AssociationComplete(Core->Events.Context, &Result);
@@ -302,7 +409,30 @@ static MTK_WLAN_STATUS Authentication(MTK_WLAN_CORE *Core, uint16_t Algorithm,
     WlanPut16(Frame + 28, Code);
     if (Bytes)
         memcpy(Frame + 30, Body, Bytes);
-    return WlanTxManagement(Core, Frame, 30U + Bytes, false);
+    /* authSendAuthFrame; wpa_supplicant's SAE frames come without RTS. */
+    return WlanTxManagement(Core, Frame, 30U + Bytes,
+                            WLAN_TX_FORCE | (Algorithm == MTK_WLAN_AUTH_OPEN ? WLAN_TX_RTS : 0));
+}
+
+static MTK_WLAN_STATUS OpenAuthentication(MTK_WLAN_CORE *Core)
+{
+    MTK_WLAN_STATUS Status = Authentication(Core, MTK_WLAN_AUTH_OPEN, 1, 0, NULL, 0);
+    if (Status == MtkWlanOk) {
+        ++Core->Sends;
+        Core->LinkDeadlineUs = WlanNow(Core) + RESPONSE_US;
+    }
+    return Status;
+}
+
+static MTK_WLAN_STATUS SendAssociation(MTK_WLAN_CORE *Core)
+{
+    MTK_WLAN_STATUS Status = WlanTxManagement(Core, Core->AssocRequest, Core->AssocRequestBytes,
+                                              WLAN_TX_RTS | WLAN_TX_FORCE);
+    if (Status == MtkWlanOk) {
+        ++Core->Sends;
+        Core->LinkDeadlineUs = WlanNow(Core) + RESPONSE_US;
+    }
+    return Status;
 }
 
 MTK_WLAN_STATUS MtkWlanConnect(MTK_WLAN_CORE *Core, const MTK_WLAN_CONNECT_REQUEST *Join)
@@ -339,30 +469,39 @@ MTK_WLAN_STATUS MtkWlanConnect(MTK_WLAN_CORE *Core, const MTK_WLAN_CONNECT_REQUE
     memcpy(Core->Bssid, Join->Bssid, MTK_WLAN_ETH_ALEN);
     Core->Channel = Join->Channel;
     Core->Aid = 0;
+    Core->QualityDueUs = 0;
     Core->AssocRequestBytes = 0;
     Core->AssocResponseBytes = 0;
-    Core->AuthRetries = 0;
+    Core->Sends = 0;
     Core->WlanIdx = UNICAST_WTBL;
     Core->ExternalAuth = Join->AuthAlgorithm == MTK_WLAN_AUTH_SAE;
-    Core->PairwiseKey = Core->PortOpen = false;
-    Core->GroupKeys = 0;
-    Core->LastRssi = -75;
+    Core->PairwiseKey = Core->PortOpen = Core->PowerSyncPending = Core->EapolProtected = false;
+    Core->TxKeyReady = Core->KeyWait = Core->Absent = false;
+    Core->Igtk = 0;
+    memset(Core->GroupWtbl, 0, sizeof(Core->GroupWtbl));
+    Core->RxSequence = 0xffff;              /* cnmStaRecAlloc: au2CachedSeqCtrl */
+    Core->FragmentBytes = 0;
+    Core->SaQueries = Core->Dtim = Core->Erp = 0;
+    Core->LastRssi = Core->BeaconRssi = Join->RssiDbm;
+    Core->LastRxUs = 0;
     ReadRates(Core);
+    Core->Erp = ReadErp(Core, Join->Capability, Core->Connect.BssIes, Join->BssIeBytes);
+    /* Stock sends SET_BSS_INFO only once the BSS accepted the association. */
     MTK_WLAN_STATUS Status = Core->BssActive ? MtkWlanOk : WlanActivateBss(Core, true);
     if (Status == MtkWlanOk)
-        Status = UpdateBss(Core, false);
-    if (Status == MtkWlanOk)
-        Status = UpdateStation(Core, 1, false);
+        Status = UpdateStation(Core, STA_STATE_1);
     if (Status == MtkWlanOk) {
         ++Core->TokenId;
         Status = ChannelPrivilege(Core, false);
     }
     if (Status != MtkWlanOk) {
-        RemoveStation(Core);
+        (void)RemoveStation(Core);
+        (void)WlanIdle(Core);
         return Status;
     }
+    /* The firmware grants the channel in its own time (no stock timeout);
+     * the join timer starts with the grant. */
     Core->Link = WlanLinkJoining;
-    Core->LinkDeadlineUs = WlanNow(Core) + CHANNEL_US;
     return MtkWlanPending;
 }
 
@@ -406,16 +545,13 @@ MTK_WLAN_STATUS MtkWlanAssociate(MTK_WLAN_CORE *Core)
         }
         Offset = (uint16_t)(Offset + Next);
     }
-    MTK_WLAN_STATUS Status = UpdateStation(Core, 2, false);
-    if (Status == MtkWlanOk)
-        Status = WlanTxManagement(Core, Frame, Bytes, false);
-    if (Status == MtkWlanOk) {
-        Core->AssocRequestBytes = Bytes;
-        Core->Link = WlanLinkAssociating;
-        Core->LinkDeadlineUs = WlanNow(Core) + RESPONSE_US;
-        return MtkWlanPending;
-    }
-    return Status;
+    Core->AssocRequestBytes = Bytes;
+    Core->Sends = 0;
+    MTK_WLAN_STATUS Status = SendAssociation(Core);
+    if (Status != MtkWlanOk)
+        return Status;
+    Core->Link = WlanLinkAssociating;
+    return MtkWlanPending;
 }
 
 MTK_WLAN_STATUS MtkWlanSendAuthentication(MTK_WLAN_CORE *Core, uint16_t Algorithm,
@@ -430,33 +566,60 @@ MTK_WLAN_STATUS MtkWlanSendAuthentication(MTK_WLAN_CORE *Core, uint16_t Algorith
     return Authentication(Core, Algorithm, Transaction, StatusCode, Body, Bytes);
 }
 
-static void LinkLost(MTK_WLAN_CORE *Core, uint16_t Reason, bool Local)
+/* Stock order (aisFsmDisconnect): PM abort, SET_BSS_INFO disconnected, STA
+ * record; cfg80211 then removes the group keys and the IGTK. The pairwise key
+ * goes with the STA record (wlanSetRemoveKeyImpl sends nothing without one). */
+static void LinkLost(MTK_WLAN_CORE *Core, uint16_t Reason, bool Local, const uint8_t *Frame, uint32_t Bytes)
 {
-    Core->PortOpen = false;
-    MTK_WLAN_STATUS Status = MtkWlanOk;
-    if (Core->PairwiseKey)
-        Status = MtkWlanDeleteKey(Core, MtkWlanKeyPairwise, 0, Core->Bssid);
-    for (uint8_t Index = 0; Index < 6; ++Index) {
-        if (!(Core->GroupKeys & (1U << Index)))
-            continue;
-        MTK_WLAN_STATUS Removed = MtkWlanDeleteKey(Core, Index < 4 ? MtkWlanKeyGroup : MtkWlanKeyIgtk,
-                                                   Index, NULL);
-        if (Status == MtkWlanOk)
-            Status = Removed;
+    Core->PowerSyncPending = false;
+    Core->SaQueries = 0;
+    (void)WlanCommandPayload(Core, 4);      /* ucBssIndex 0 */
+    uint32_t Step = CMD_PM_ABORT;
+    MTK_WLAN_STATUS Status = Command(Core, CMD_PM_ABORT, 4);
+    if (Status == MtkWlanOk) {
+        Step = CMD_CHANNEL;
+        Status = ReleaseChannel(Core);
     }
-    if (Status != MtkWlanOk && Core->Started && !Core->Faulted)
-        WlanFault(Core, Status, MtkWlanStageRunning, CMD_ADD_REMOVE_KEY);
+    if (Status == MtkWlanOk) {
+        Step = CMD_SET_BSS;
+        Status = UpdateBss(Core, false);
+    }
+    if (Status == MtkWlanOk) {
+        Step = CMD_REMOVE_STA;
+        Status = RemoveStation(Core);
+    }
+    for (uint8_t Index = 0; Status == MtkWlanOk && Index < MTK_WLAN_GROUP_KEYS; ++Index) {
+        Step = CMD_ADD_REMOVE_KEY;
+        if (Core->GroupWtbl[Index])
+            Status = MtkWlanDeleteKey(Core, MtkWlanKeyGroup, Index, NULL);
+    }
+    if (Status == MtkWlanOk && Core->Igtk)
+        Status = MtkWlanDeleteKey(Core, MtkWlanKeyIgtk, Core->Igtk, NULL);
     Core->Link = WlanLinkIdle;
+    if (Status == MtkWlanOk) {
+        Step = CMD_BSS_ACTIVATE;
+        Status = WlanIdle(Core);
+    }
     Core->PortOpen = Core->PairwiseKey = false;
-    Core->GroupKeys = 0;
     Core->Aid = 0;
     Core->LinkDeadlineUs = 0;
-    (void)WlanCommandPayload(Core, 4);
-    (void)Command(Core, CMD_PM_ABORT, 4);
-    RemoveStation(Core);
-    (void)UpdateBss(Core, false);
-    WlanDataStop(Core);
-    Core->Events.Disconnected(Core->Events.Context, Reason, Local);
+    Core->Events.Disconnected(Core->Events.Context, Reason, Local, Frame, (uint16_t)Bytes);
+    if (Status != MtkWlanOk)
+        WlanFault(Core, Status, MtkWlanStageRunning, Step);
+}
+
+/* Management frames to and from the AP are protected. */
+static bool MfpLink(const MTK_WLAN_CORE *Core)
+{
+    return Core->PairwiseKey && Core->Connect.ManagementFrameProtection;
+}
+
+static void SendDeauthentication(MTK_WLAN_CORE *Core)
+{
+    uint8_t *Frame = Core->ManagementFrame;
+    FrameHeader(Core, 0xc0, Frame);
+    WlanPut16(Frame + 24, Core->LeaveReason ? Core->LeaveReason : 3);
+    (void)WlanTxManagement(Core, Frame, 26, WLAN_TX_RTS | WLAN_TX_STATUS | (MfpLink(Core) ? WLAN_TX_PROTECT : 0));
 }
 
 MTK_WLAN_STATUS MtkWlanDisconnect(MTK_WLAN_CORE *Core, uint16_t ReasonCode)
@@ -465,26 +628,44 @@ MTK_WLAN_STATUS MtkWlanDisconnect(MTK_WLAN_CORE *Core, uint16_t ReasonCode)
         return MtkWlanInvalid;
     if (Core->Link == WlanLinkIdle)
         return MtkWlanOk;
+    if (Core->Link == WlanLinkDisconnecting)
+        return MtkWlanPending;
     if (Core->Link != WlanLinkConnected) {
         FinishJoin(Core, MtkWlanRemoved, MtkWlanPhaseNone, 0, NULL, 0);
         return MtkWlanOk;
     }
-    uint8_t *Frame = Core->ManagementFrame;
-    FrameHeader(Core, 0xc0, Frame);
-    WlanPut16(Frame + 24, ReasonCode ? ReasonCode : 3);
-    (void)WlanTxManagement(Core, Frame, 26, Core->PairwiseKey && Core->Connect.ManagementFrameProtection);
-    LinkLost(Core, ReasonCode, true);
-    return MtkWlanOk;
+    /* AIS_STATE_DISCONNECTING: the link ends with the TX status of the
+     * deauthentication, or with the timer, sent or not. */
+    Core->LeaveReason = ReasonCode;
+    Core->Link = WlanLinkDisconnecting;
+    Core->LinkDeadlineUs = WlanNow(Core) + (Core->Scanning || Core->Absent ? DEAUTH_AWAY_US : DEAUTH_US);
+    Core->LeaveHeld = Core->Absent;         /* qmGetFrameAction queues the frame then */
+    if (!Core->LeaveHeld)
+        SendDeauthentication(Core);
+    return MtkWlanPending;
+}
+
+/* secPrivacySeekForBcEntry: the first group key takes the BSS entry over,
+ * another key ID gets the next free one. */
+static uint8_t FreeGroupWtbl(const MTK_WLAN_CORE *Core)
+{
+    for (uint8_t Entry = BROADCAST_WTBL;; Entry = Entry == BROADCAST_WTBL ? GROUP_WTBL_FIRST : (uint8_t)(Entry + 1)) {
+        bool Used = false;
+        for (unsigned Index = 0; Index < MTK_WLAN_GROUP_KEYS; ++Index)
+            Used |= Core->GroupWtbl[Index] == Entry;
+        if (!Used)
+            return Entry;
+    }
 }
 
 static MTK_WLAN_STATUS KeyCommand(MTK_WLAN_CORE *Core, const MTK_WLAN_KEY *Key, bool Add)
 {
     if (!Core || !Key || (unsigned)Key->Type > MtkWlanKeyIgtk ||
         (Key->Type == MtkWlanKeyPairwise && Key->Index != 0) ||
-        (Key->Type == MtkWlanKeyGroup && Key->Index > 3) ||
+        (Key->Type == MtkWlanKeyGroup && Key->Index >= MTK_WLAN_GROUP_KEYS) ||
         (Key->Type == MtkWlanKeyIgtk && (Key->Index < 4 || Key->Index > 5)))
         return MtkWlanInvalid;
-    if (Core->Link != WlanLinkConnected)
+    if (Core->Link < WlanLinkConnected)
         return MtkWlanNotReady;
     if (Key->Type == MtkWlanKeyPairwise && !SameAddress(Key->Peer, Core->Bssid))
         return MtkWlanInvalid;
@@ -495,35 +676,44 @@ static MTK_WLAN_STATUS KeyCommand(MTK_WLAN_CORE *Core, const MTK_WLAN_KEY *Key, 
         (Key->Type == MtkWlanKeyIgtk && !Core->Connect.ManagementFrameProtection))
         return MtkWlanUnsupported;
 
+    const bool Pairwise = Key->Type == MtkWlanKeyPairwise;
+    uint8_t Entry = Pairwise ? Core->WlanIdx : BIP_WTBL;
+    if (Key->Type == MtkWlanKeyGroup)
+        Entry = Core->GroupWtbl[Key->Index] || !Add ? Core->GroupWtbl[Key->Index] : FreeGroupWtbl(Core);
+    /* wlanSetRemoveKeyImpl sends nothing for a key that is not installed. */
+    if (!Add && (Key->Type == MtkWlanKeyIgtk ? Key->Index != Core->Igtk : Entry == BIP_WTBL))
+        return MtkWlanOk;
+
+    /* The key RSC stays zero: stock never fills aucKeyRsc. */
     uint8_t *Payload = WlanCommandPayload(Core, KEY_BYTES);
     Payload[0] = Add ? 1 : 0;
-    Payload[1] = Key->Type == MtkWlanKeyPairwise && Add;
-    Payload[2] = Key->Type == MtkWlanKeyPairwise;
-    memcpy(Payload + 4, Core->Bssid, MTK_WLAN_ETH_ALEN);
+    Payload[1] = Pairwise && Add;
+    Payload[2] = Pairwise;
+    if (Add || Pairwise)
+        memcpy(Payload + 4, Core->Bssid, MTK_WLAN_ETH_ALEN);
     Payload[10] = WLAN_BSS_INDEX;
-    Payload[11] = Algorithm;
-    Payload[12] = Key->Type == MtkWlanKeyIgtk ? 3 : Key->Index;
-    Payload[13] = Add ? Key->KeyBytes : 0;
-    Payload[14] = Key->Type == MtkWlanKeyPairwise ? Core->WlanIdx :
-                  Key->Type == MtkWlanKeyIgtk ? BROADCAST_WTBL : (uint8_t)(GROUP_WTBL_FIRST + Key->Index);
-    Payload[15] = Core->Connect.ManagementFrameProtection;
+    Payload[12] = Key->Type == MtkWlanKeyIgtk ? BIP_KEY_ID : Key->Index;
+    Payload[14] = Entry;
     if (Add) {
+        Payload[11] = Algorithm;
+        Payload[13] = Key->KeyBytes;
+        Payload[15] = Pairwise && Core->Connect.ManagementFrameProtection;
         memcpy(Payload + 16, Key->Key, Key->KeyBytes);
-        WlanPut32(Payload + 48, (uint32_t)Key->ReceiveSequence);
-        WlanPut32(Payload + 52, (uint32_t)(Key->ReceiveSequence >> 32));
     }
     MTK_WLAN_STATUS Status = Command(Core, CMD_ADD_REMOVE_KEY, KEY_BYTES);
     volatile uint8_t *Material = Payload + 16;
     for (unsigned Index = 0; Index < 32; ++Index)
         Material[Index] = 0;
     if (Status == MtkWlanOk) {
-        if (Key->Type == MtkWlanKeyPairwise) {
+        if (Pairwise) {
             Core->PairwiseKey = Add;
             if (!Add)
-                Core->PortOpen = false;
+                Core->PortOpen = Core->TxKeyReady = false;
+        } else if (Key->Type == MtkWlanKeyGroup) {
+            Core->GroupWtbl[Key->Index] = Add ? Entry : 0;
+            Core->GroupPn[Key->Index] = 0;
         } else {
-            uint8_t Bit = (uint8_t)(1U << Key->Index);
-            Core->GroupKeys = Add ? (uint8_t)(Core->GroupKeys | Bit) : (uint8_t)(Core->GroupKeys & ~Bit);
+            Core->Igtk = Add ? Key->Index : 0;
         }
     }
     return Status;
@@ -550,7 +740,8 @@ MTK_WLAN_STATUS MtkWlanSetPortOpen(MTK_WLAN_CORE *Core, bool Open)
     if (Open && (Core->Link != WlanLinkConnected || (Core->Connect.PairwiseCipher && !Core->PairwiseKey)))
         return MtkWlanNotReady;
     Core->PortOpen = Open;
-    return MtkWlanOk;
+    /* The join, key handshake included, is what the channel was held for. */
+    return Open ? ReleaseChannel(Core) : MtkWlanOk;
 }
 
 static void ChannelGrant(MTK_WLAN_CORE *Core, const uint8_t *Body, uint32_t Bytes)
@@ -562,50 +753,140 @@ static void ChannelGrant(MTK_WLAN_CORE *Core, const uint8_t *Body, uint32_t Byte
         FinishJoin(Core, MtkWlanDeviceError, MtkWlanPhaseJoin, 0, NULL, 0);
         return;
     }
+    /* aisFsmRunEventChGrant: the join timer covers the granted interval. */
+    const uint32_t Milliseconds = WlanGet32(Body + 12);
+    const uint64_t Now = WlanNow(Core);
     Core->Link = WlanLinkAuthenticating;
-    uint32_t Milliseconds = WlanGet32(Body + 12);
-    if (Milliseconds > JOIN_INTERVAL_MS)
-        Milliseconds = JOIN_INTERVAL_MS;
-    Core->LinkDeadlineUs = WlanNow(Core) + (uint64_t)Milliseconds * 1000U;
-    if (!Core->ExternalAuth) {
-        MTK_WLAN_STATUS Status = Authentication(Core, MTK_WLAN_AUTH_OPEN, 1, 0, NULL, 0);
+    Core->JoinDeadlineUs = Now + (Milliseconds > JOIN_MARGIN_MS ? Milliseconds - JOIN_MARGIN_MS : 0) *
+                           UINT64_C(1000);
+    if (Core->ExternalAuth) {
+        Core->LinkDeadlineUs = Now + EXTERNAL_AUTH_US;
+    } else {
+        MTK_WLAN_STATUS Status = OpenAuthentication(Core);
         if (Status != MtkWlanOk)
             FinishJoin(Core, Status, MtkWlanPhaseAuthentication, 0, NULL, 0);
-        else
-            Core->LinkDeadlineUs = WlanNow(Core) + RESPONSE_US;
     }
 }
 
-static void StationActivated(MTK_WLAN_CORE *Core, const uint8_t *Body, uint32_t Bytes)
+/* scanProcessBeaconAndProbeResp: the first beacon of the BSS after the port
+ * was authorized carries the DTIM period, and only then may the firmware
+ * start power save. */
+static void SyncPowerSave(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t Bytes)
 {
-    if (Bytes < 8 || !Core->WaitingSta || Body[6] != STA_INDEX || Body[7] != WLAN_BSS_INDEX ||
-        !SameAddress(Body, Core->Bssid))
+    if (!Core->PowerSyncPending || !Core->PortOpen)
+        return;
+    Core->Dtim = 0;
+    for (uint32_t Offset = 36; Offset + 2 <= Bytes && Offset + 2 + Frame[Offset + 1] <= Bytes;
+         Offset += 2U + Frame[Offset + 1])
+        if (Frame[Offset] == 5 && Frame[Offset + 1] >= 4)
+            Core->Dtim = Frame[Offset + 3];
+    if (WlanSendPowerMode(Core) != MtkWlanOk)
         return;
     uint8_t *Payload = WlanCommandPayload(Core, 12);
+    Payload[0] = WLAN_BSS_INDEX;
+    Payload[1] = Core->Dtim;
     WlanPut16(Payload + 2, Core->Aid);
     WlanPut16(Payload + 4, Core->Connect.BeaconInterval);
-    MTK_WLAN_STATUS Status = Command(Core, CMD_PM_CONNECTED, 12);
-    FinishJoin(Core, Status, Status == MtkWlanOk ? MtkWlanPhaseNone : MtkWlanPhaseAssociation, 0,
-               Core->AssocResponse, Core->AssocResponseBytes);
+    /* A full command ring leaves it to the next beacon. */
+    Core->PowerSyncPending = Command(Core, CMD_PM_CONNECTED, 12) != MtkWlanOk;
 }
 
-bool WlanMlmeEvent(MTK_WLAN_CORE *Core, uint8_t Eid, uint8_t Seq,
-                    const uint8_t *Body, uint32_t Bytes)
+/* rlmProcessBcn: tell the firmware what the BSS changed. */
+static void SyncErp(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t Bytes)
 {
-    (void)Seq;
+    const uint8_t Old = Core->Erp;
+    Core->Erp = ReadErp(Core, WlanGet16(Frame + 34), Frame + 36, Bytes - 36);
+    if (Core->Erp == Old)
+        return;
+    PutRlm(Core, WlanCommandPayload(Core, BSS_RLM_BYTES));
+    if (Command(Core, CMD_SET_BSS_RLM, BSS_RLM_BYTES) != MtkWlanOk)
+        Core->Erp = Old;                    /* the next beacon tries again */
+}
+
+static MTK_WLAN_STATUS SendSaQuery(MTK_WLAN_CORE *Core, uint8_t Action, uint16_t Id)
+{
+    uint8_t *Frame = Core->ManagementFrame;
+    FrameHeader(Core, 0xd0, Frame);
+    Frame[24] = SA_QUERY_CATEGORY;
+    Frame[25] = Action;
+    WlanPut16(Frame + 26, Id);
+    return WlanTxManagement(Core, Frame, 28, WLAN_TX_PROTECT);
+}
+
+/* rsnStartSaQueryTimer: the AP that sent an unprotected deauthentication
+ * gets a request every SA_QUERY_TIMEOUT. The link ends when it answered none
+ * of them for SA_QUERY_RETRY_TIMEOUT. */
+static void SaQuery(MTK_WLAN_CORE *Core, uint64_t Now)
+{
+    if (Core->SaQueries == WLAN_SA_QUERIES) {
+        LinkLost(Core, Core->SaQueryReason, false, NULL, 0);
+        return;
+    }
+    const uint16_t Id = (uint16_t)(Now >> 10);  /* another one each time */
+    Core->SaQueryIds[Core->SaQueries++] = Id;
+    Core->SaQueryDueUs = Now + SA_QUERY_US;
+    (void)SendSaQuery(Core, SA_QUERY_REQUEST, Id);
+}
+
+/* wlanoidQueryRssi: EVENT_LINK_QUALITY, one {rssi, quality, u16 TX speed in
+ * 500 kb/s, busy, ready} entry per BSS (nicUpdateLinkQuality). */
+static void QueryQuality(MTK_WLAN_CORE *Core, uint64_t Now)
+{
+    if (!Core->PortOpen || Now < Core->QualityDueUs)
+        return;
+    Core->QualityDueUs = Now + QUALITY_PERIOD_US;
+    (void)WlanCommandPayload(Core, 0);
+    (void)WlanCommandSend(Core, WLAN_CMD_GET_LINK_QUALITY, false, 0, WlanWaitLinkQuality, NULL);
+}
+
+static void QualityDone(MTK_WLAN_CORE *Core, uint8_t Eid, const uint8_t *Body, uint32_t Bytes)
+{
+    const uint8_t *Entry = Body + 8U * WLAN_BSS_INDEX;
+    if (Eid == WLAN_EVENT_LINK_QUALITY && Bytes >= 8U * (WLAN_BSS_INDEX + 1U) && Entry[5] &&
+        Core->Link == WlanLinkConnected) {
+        Core->BeaconRssi = (int8_t)Entry[0];
+        Core->Events.LinkQuality(Core->Events.Context, Core->BeaconRssi, WlanGet16(Entry + 2) * 500U);
+    }
+}
+
+/* nicBeaconTimeoutFilterPolicy, aisBeaconTimeoutFilterPolicy */
+static bool StillReceiving(MTK_WLAN_CORE *Core, uint8_t Threshold)
+{
+    return Core->LastRxUs && WlanNow(Core) - Core->LastRxUs < BEACON_FILTER_US &&
+           Rcpi(Core->BeaconRssi) > BEACON_FILTER_RCPI &&
+           Rcpi(Core->LastRssi) > (Threshold ? Threshold : DATA_FILTER_RCPI);
+}
+
+bool WlanMlmeEvent(MTK_WLAN_CORE *Core, uint8_t Eid, const uint8_t *Body, uint32_t Bytes)
+{
     if (WlanScanEvent(Core, Eid, Body, Bytes))
         return true;
     switch (Eid) {
+    case EVENT_TX_DONE:
+        if (Bytes && Body[0] == WLAN_PACKET_ID && Core->Link == WlanLinkDisconnecting)
+            LinkLost(Core, Core->LeaveReason, true, NULL, 0);
+        return true;
     case EVENT_CHANNEL:
         ChannelGrant(Core, Body, Bytes);
         return true;
-    case EVENT_BEACON_TIMEOUT:
-        if (Bytes && Body[0] == WLAN_BSS_INDEX && Core->Link == WlanLinkConnected)
-            LinkLost(Core, 4, false);
+    case EVENT_ABSENCE_PRESENCE:
+        if (Bytes < 3 || Body[0] != WLAN_BSS_INDEX)
+            return true;
+        Core->Absent = Body[1] != 0;
+        Core->FreeQuota = Body[2];
+        if (!Core->Absent && Core->LeaveHeld && Core->Link == WlanLinkDisconnecting) {
+            Core->LeaveHeld = false;
+            SendDeauthentication(Core);
+        }
         return true;
-    case EVENT_LINK_QUALITY:
-        if (Bytes && Core->Link == WlanLinkConnected && Core->Events.LinkQuality)
-            Core->Events.LinkQuality(Core->Events.Context, (int8_t)Body[0], 0);
+    case EVENT_BEACON_TIMEOUT:
+        if (Bytes >= 3 && Body[0] == WLAN_BSS_INDEX && Core->Link == WlanLinkConnected &&
+            !StillReceiving(Core, Body[2]))
+            LinkLost(Core, 4, false, NULL, 0);
+        return true;
+    case EVENT_ADD_PKEY_DONE:
+        if (Bytes >= 8 && Body[0] == WLAN_BSS_INDEX && Core->PairwiseKey && SameAddress(Body + 2, Core->Bssid))
+            Core->TxKeyReady = true;
         return true;
     default:
         return false;
@@ -615,27 +896,40 @@ bool WlanMlmeEvent(MTK_WLAN_CORE *Core, uint8_t Eid, uint8_t Seq,
 void WlanMlmeCommandDone(MTK_WLAN_CORE *Core, const WLAN_PENDING_CMD *Done,
                          MTK_WLAN_STATUS Status, uint8_t Eid, const uint8_t *Body, uint32_t Bytes)
 {
+    if (Done->Wait == WlanWaitLinkQuality) {
+        if (Status == MtkWlanOk)
+            QualityDone(Core, Eid, Body, Bytes);
+        return;
+    }
     if (Done->Wait != WlanWaitJoin || !Core->WaitingSta)
         return;
     if (Status == MtkWlanOk && Eid == EVENT_ACTIVATE_STA && Bytes >= 8 &&
         Body[6] == STA_INDEX && Body[7] == WLAN_BSS_INDEX && SameAddress(Body, Core->Bssid))
-        StationActivated(Core, Body, Bytes);
+        FinishJoin(Core, MtkWlanOk, MtkWlanPhaseNone, 0, Core->AssocResponse, Core->AssocResponseBytes);
     else
         FinishJoin(Core, Status == MtkWlanOk ? MtkWlanFirmwareError : Status,
                    MtkWlanPhaseAssociation, 0, Core->AssocResponse, Core->AssocResponseBytes);
 }
 
 void WlanMlmeRxManagement(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t Bytes,
-                           const MTK_WLAN_CHANNEL *Channel, int8_t Rssi)
+                           const MTK_WLAN_CHANNEL *Channel, int8_t Rssi, bool Mismatch)
 {
     if (Bytes < 24 || (Frame[0] & 0x0fU) != 0)
         return;
-    uint8_t Subtype = Frame[0] & 0xf0U;
+    const uint8_t Subtype = Frame[0] & 0xf0U;
+    const bool Leave = (Subtype == 0xa0 || Subtype == 0xc0) && Bytes >= 26, Group = (Frame[4] & 1U) != 0;
+    /* IS_INCORRECT_SEC_RX_FRAME */
+    const bool Insecure = Mismatch || (!Group && !(Frame[1] & 0x40U));
     if (Subtype == 0x80 || Subtype == 0x50) {
         WlanScanReport(Core, Frame, Bytes, Channel, Rssi);
+        if (Subtype == 0x80 && Bytes >= 36 && Core->Link == WlanLinkConnected &&
+            SameAddress(Frame + 16, Core->Bssid)) {
+            SyncPowerSave(Core, Frame, Bytes);
+            SyncErp(Core, Frame, Bytes);
+        }
         return;
     }
-    if (Core->Link == WlanLinkIdle || !SameAddress(Frame + 4, Core->Address) ||
+    if (Core->Link == WlanLinkIdle || !(SameAddress(Frame + 4, Core->Address) || (Leave && Group)) ||
         !SameAddress(Frame + 10, Core->Bssid) || !SameAddress(Frame + 16, Core->Bssid) ||
         Channel->Band != Core->Channel.Band || Channel->Number != Core->Channel.Number)
         return;
@@ -650,7 +944,8 @@ void WlanMlmeRxManagement(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t By
         } else if (Algorithm == MTK_WLAN_AUTH_OPEN && Transaction == 2) {
             MTK_WLAN_STATUS Status = Code ? MtkWlanDeviceError : MtkWlanAssociate(Core);
             if (Status != MtkWlanPending)
-                FinishJoin(Core, Status, MtkWlanPhaseAuthentication, Code, NULL, 0);
+                FinishJoin(Core, Status, MtkWlanPhaseAuthentication, Code, Code ? Frame : NULL,
+                           Code ? (uint16_t)Bytes : 0);
         }
     } else if (Subtype == (Core->Connect.HavePmkid ? 0x30 : 0x10) &&
                Bytes >= 30 && Core->Link == WlanLinkAssociating && !Core->WaitingSta) {
@@ -666,43 +961,77 @@ void WlanMlmeRxManagement(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t By
         Core->LastRssi = Rssi;
         MTK_WLAN_STATUS Status = UpdateBss(Core, true);
         if (Status == MtkWlanOk)
-            Status = UpdateStation(Core, 3, true);
+            Status = UpdateStation(Core, STA_STATE_3);
         if (Status != MtkWlanOk) {
             FinishJoin(Core, Status, MtkWlanPhaseAssociation, 0, Frame, (uint16_t)Bytes);
             return;
         }
+        /* EVENT_ID_ACTIVATE_STA_REC answers; WlanCommandTick bounds the wait. */
         Core->WaitingSta = true;
-        Core->LinkDeadlineUs = WlanNow(Core) + RESPONSE_US;
-    } else if ((Subtype == 0xa0 || Subtype == 0xc0) && Bytes >= 26 && Core->Link == WlanLinkConnected) {
-        if (!Core->PairwiseKey || !Core->Connect.ManagementFrameProtection || (Frame[1] & 0x40U))
-            LinkLost(Core, WlanGet16(Frame + 24), false);
+        Core->LinkDeadlineUs = 0;
+    } else if (Leave && Core->Link == WlanLinkAssociating) {
+        /* saaFsmStaState2HandleRxDeauth; after the association response the
+         * station is in STA_STATE_3 and every reason counts. */
+        if (Core->WaitingSta || (Subtype == 0xc0 && WlanGet16(Frame + 24) == REASON_PREV_AUTH_INVALID))
+            FinishJoin(Core, MtkWlanDeviceError, MtkWlanPhaseAssociation, 0, NULL, 0);
+    } else if (Leave && Core->Link == WlanLinkConnected) {
+        /* saaChkDeauthfrmParamHandler */
+        if (!MfpLink(Core) || !Insecure) {
+            LinkLost(Core, WlanGet16(Frame + 24), false, Frame, Bytes);
+        } else if (!Group && !Core->SaQueries) {
+            Core->SaQueryReason = WlanGet16(Frame + 24);
+            SaQuery(Core, WlanNow(Core));
+        }
+    } else if (Subtype == 0xd0 && Bytes >= 28 && Frame[24] == SA_QUERY_CATEGORY &&
+               Core->Link == WlanLinkConnected && MfpLink(Core) && !Insecure) {
+        /* rsnSaQueryAction */
+        const uint16_t Id = WlanGet16(Frame + 26);
+        if (Frame[25] == SA_QUERY_REQUEST)
+            (void)SendSaQuery(Core, SA_QUERY_RESPONSE, Id);
+        for (unsigned Index = 0; Frame[25] == SA_QUERY_RESPONSE && Index < Core->SaQueries; ++Index)
+            if (Core->SaQueryIds[Index] == Id)
+                Core->SaQueries = 0;
     }
 }
 
 void WlanMlmeTick(MTK_WLAN_CORE *Core, uint64_t Now)
 {
     WlanScanTick(Core, Now);
-    if (!Core->LinkDeadlineUs || Now < Core->LinkDeadlineUs)
+    const bool JoinOver = Core->JoinDeadlineUs && Now >= Core->JoinDeadlineUs;
+    if (Core->Link == WlanLinkConnected) {
+        /* aisFsmRunEventJoinTimeout: the channel request ends with the grant. */
+        if (JoinOver)
+            (void)ReleaseChannel(Core);
+        if (Core->SaQueries && Now >= Core->SaQueryDueUs)
+            SaQuery(Core, Now);
+        QueryQuality(Core, Now);
         return;
-    if (Core->Link == WlanLinkAuthenticating && !Core->ExternalAuth && Core->AuthRetries < AUTH_RETRIES) {
-        ++Core->AuthRetries;
-        if (Authentication(Core, MTK_WLAN_AUTH_OPEN, 1, 0, NULL, 0) == MtkWlanOk) {
-            Core->LinkDeadlineUs = Now + RESPONSE_US;
-            return;
-        }
     }
-    MTK_WLAN_PHASE Phase = Core->Link == WlanLinkJoining ? MtkWlanPhaseJoin :
-        Core->Link == WlanLinkAuthenticating ? MtkWlanPhaseAuthentication : MtkWlanPhaseAssociation;
-    FinishJoin(Core, MtkWlanTimeout, Phase, 0, Core->AssocResponse, Core->AssocResponseBytes);
+    if (Core->Link == WlanLinkDisconnecting) {
+        if (Now >= Core->LinkDeadlineUs)
+            LinkLost(Core, Core->LeaveReason, true, NULL, 0);
+        return;
+    }
+    if (!JoinOver && (!Core->LinkDeadlineUs || Now < Core->LinkDeadlineUs))
+        return;
+    if (!JoinOver && Core->Sends < SEND_LIMIT) {
+        if (Core->Link == WlanLinkAuthenticating && !Core->ExternalAuth && OpenAuthentication(Core) == MtkWlanOk)
+            return;
+        if (Core->Link == WlanLinkAssociating && SendAssociation(Core) == MtkWlanOk)
+            return;
+    }
+    FinishJoin(Core, MtkWlanTimeout, Core->Link == WlanLinkAuthenticating ? MtkWlanPhaseAuthentication :
+               MtkWlanPhaseAssociation, 0, Core->AssocResponse, Core->AssocResponseBytes);
 }
 
 void WlanMlmeStop(MTK_WLAN_CORE *Core)
 {
+    Core->BssActive = false;                /* it goes with the firmware */
     WlanScanStop(Core);
     if (Core->Link != WlanLinkIdle) {
-        if (Core->Link == WlanLinkConnected) {
+        if (Core->Link >= WlanLinkConnected) {
             Core->Link = WlanLinkIdle;
-            Core->Events.Disconnected(Core->Events.Context, 3, true);
+            Core->Events.Disconnected(Core->Events.Context, 3, true, NULL, 0);
         } else {
             Core->Link = WlanLinkIdle;
             MTK_WLAN_ASSOC_RESULT Result = {.Status = MtkWlanRemoved};
@@ -710,8 +1039,9 @@ void WlanMlmeStop(MTK_WLAN_CORE *Core)
             Core->Events.AssociationComplete(Core->Events.Context, &Result);
         }
     }
-    Core->WaitingSta = Core->StaInstalled = Core->ChannelRequested = Core->BssActive = false;
-    Core->PairwiseKey = Core->PortOpen = false;
-    Core->LinkDeadlineUs = 0;
-    Core->GroupKeys = 0;
+    Core->WaitingSta = Core->StaInstalled = Core->ChannelRequested = false;
+    Core->PairwiseKey = Core->PortOpen = Core->PowerSyncPending = false;
+    Core->SaQueries = 0;
+    Core->LinkDeadlineUs = Core->JoinDeadlineUs = 0;
+    memset(Core->GroupWtbl, 0, sizeof(Core->GroupWtbl));
 }

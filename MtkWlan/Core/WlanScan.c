@@ -1,4 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Host scans: struct CMD_SCAN_REQ_V2 (include/wsys_cmd_handler_fw.h) filled
+ * like scnSendScanReqV2 (mgmt/scan_fsm.c) from an aisSendScanReq request
+ * (mgmt/ais_fsm.c). Dwell times, probe count and timeout stay 0: the
+ * firmware's defaults, as in stock. It also keeps to the domain tables and
+ * does not probe on the channels of the passive one.
+ */
 #include "WlanInternal.h"
 
 #define SCAN_REQ_V2 0x03U
@@ -6,12 +13,23 @@
 #define SCAN_DONE 0x0dU
 #define SCAN_BYTES 1240U
 #define SCAN_BASE_CHANNELS 32U
-#define SCAN_SPECIFIED 4U
-#define SCAN_WILDCARD 1U
-#define SCAN_SPECIFIED_ONLY 8U
+#define SCAN_CHANNEL_SPECIFIED 4U
+#define SCAN_REQ_SSID_WILDCARD 1U
+#define SCAN_REQ_SSID_SPECIFIED 4U          /* probes for the wildcard, too */
 #define SCAN_DBDC_DISABLED 2U
-#define SCAN_TIMEOUT_MS 6000U
-#define SCAN_CANCEL_TIMEOUT_US 500000U
+#define SCAN_NORMAL 1U
+#define SCAN_DONE_TIMEOUT_US UINT64_C(15000000) /* AIS_SCN_DONE_TIMEOUT_SEC */
+/* Offsets in the command. */
+#define SCAN_SSIDS 8U
+#define SCAN_CHANNEL_TYPE 158U
+#define SCAN_CHANNEL_COUNT 159U
+#define SCAN_CHANNELS 160U
+#define SCAN_IE_BYTES 224U
+#define SCAN_IES 226U
+#define SCAN_EXT_CHANNEL_COUNT 826U
+#define SCAN_EXT_CHANNELS 830U
+#define SCAN_BSSID 1112U
+#define SCAN_SOURCE_MASK 1212U
 
 static bool ScanFrameIesValid(const uint8_t *Bytes, uint32_t Length)
 {
@@ -35,22 +53,14 @@ bool WlanChannelSupported(const MTK_WLAN_CORE *Core, MTK_WLAN_CHANNEL Channel)
     return false;
 }
 
-static bool ScanNeedsPassive(MTK_WLAN_CHANNEL Channel)
-{
-    // Leave active probing to the firmware on channels where it permits IR.
-    return (Channel.Band == MtkWlanBand5G && Channel.Number >= 52 && Channel.Number <= 144) ||
-           (Channel.Band == MtkWlanBand2G && Channel.Number >= 12);
-}
-
 static void ScanComplete(MTK_WLAN_CORE *Core, MTK_WLAN_STATUS Status)
 {
     if (!Core->Scanning)
         return;
     Core->Scanning = false;
-    Core->ScanAborting = false;
-    Core->ScanTimedOut = false;
     Core->ScanDonePending = false;
     Core->ScanDeadlineUs = 0;
+    (void)WlanIdle(Core);
     Core->Events.ScanComplete(Core->Events.Context, Status);
 }
 
@@ -65,94 +75,91 @@ MTK_WLAN_STATUS MtkWlanScan(MTK_WLAN_CORE *Core, const MTK_WLAN_SCAN_REQUEST *Re
         return MtkWlanNotReady;
     if (Core->Faulted)
         return MtkWlanDeviceError;
-    if (Core->Scanning || (Core->Link != WlanLinkIdle && Core->Link != WlanLinkConnected))
+    /* aisFsmRunEventScanRequest: not while a join holds the channel. */
+    if (Core->Scanning || Core->ChannelRequested ||
+        (Core->Link != WlanLinkIdle && Core->Link != WlanLinkConnected))
         return MtkWlanBusy;
     for (uint8_t Index = 0; Index < Request->SsidCount; ++Index)
         if (Request->Ssids[Index].Length > MTK_WLAN_MAX_SSID)
             return MtkWlanInvalid;
 
-    const uint16_t Count = Request->ChannelCount ? Request->ChannelCount : Core->Caps.ChannelCount;
-    const MTK_WLAN_CHANNEL *Channels = Request->ChannelCount ? Request->Channels : Core->Caps.Channels;
-    bool Passive = Request->Passive;
-    for (uint16_t Index = 0; Index < Count; ++Index) {
-        if (!WlanChannelSupported(Core, Channels[Index]))
-            return MtkWlanInvalid;
-        Passive |= ScanNeedsPassive(Channels[Index]);
-    }
-    if (!Count)
-        return MtkWlanNotReady;
-    MTK_WLAN_STATUS Status = WlanActivateBss(Core, true);
+    /* The firmware refuses to activate an active BSS. */
+    MTK_WLAN_STATUS Status = Core->BssActive ? MtkWlanOk : WlanActivateBss(Core, true);
     if (Status != MtkWlanOk)
         return Status;
 
-    /* scnSendScanReqV2 on the tablet sends a 1240-byte structure. The
-     * common channel and IE offsets match CMD_SCAN_REQ_V2; the late
-     * fields have the extra stock 6 GHz slots. */
+    const uint16_t Count = Request->ChannelCount ? Request->ChannelCount : Core->Caps.ChannelCount;
+    const MTK_WLAN_CHANNEL *Channels = Request->ChannelCount ? Request->Channels : Core->Caps.Channels;
     uint8_t *Payload = WlanCommandPayload(Core, SCAN_BYTES);
+    uint8_t Listed = 0, Named = 0;
+    for (uint16_t Index = 0; Index < Count; ++Index) {
+        /* The host's list is a recommendation. */
+        if (!WlanChannelSupported(Core, Channels[Index]))
+            continue;
+        uint8_t *Channel = Payload + (Listed < SCAN_BASE_CHANNELS ? SCAN_CHANNELS + Listed * 2U :
+                                      SCAN_EXT_CHANNELS + (Listed - SCAN_BASE_CHANNELS) * 2U);
+        Channel[0] = (uint8_t)(1U + Channels[Index].Band);
+        Channel[1] = Channels[Index].Number;
+        ++Listed;
+    }
+    if (!Listed) {
+        (void)WlanIdle(Core);
+        return MtkWlanInvalid;
+    }
+    for (uint8_t Index = 0; Index < Request->SsidCount; ++Index) {
+        if (!Request->Ssids[Index].Length)
+            continue;
+        uint8_t *Ssid = Payload + SCAN_SSIDS + 36U * Named++;
+        WlanPut32(Ssid, Request->Ssids[Index].Length);
+        memcpy(Ssid + 4, Request->Ssids[Index].Bytes, Request->Ssids[Index].Length);
+    }
+    const bool Passive = Request->Passive && !Named;
     const uint8_t Sequence = (uint8_t)(Core->ScanSeq + 1);
     Payload[0] = Sequence;
     Payload[1] = WLAN_BSS_INDEX;
     Payload[2] = Passive ? 0 : 1;
-    Payload[3] = Request->SsidCount ? SCAN_SPECIFIED_ONLY : SCAN_WILDCARD;
-    Payload[4] = Request->SsidCount;
-    Payload[5] = Passive ? 0 : 2;
+    Payload[3] = Named ? SCAN_REQ_SSID_SPECIFIED : Passive ? 0 : SCAN_REQ_SSID_WILDCARD;
+    Payload[4] = Named;
     Payload[6] = SCAN_DBDC_DISABLED;
-    Payload[7] = 1;
-    for (uint8_t Index = 0; Index < Request->SsidCount; ++Index) {
-        uint8_t *Ssid = Payload + 8 + 36U * Index;
-        WlanPut32(Ssid, Request->Ssids[Index].Length);
-        memcpy(Ssid + 4, Request->Ssids[Index].Bytes, Request->Ssids[Index].Length);
-        if (!Request->Ssids[Index].Length)
-            Payload[3] = SCAN_WILDCARD | SCAN_SPECIFIED_ONLY;
-    }
-    const uint16_t Dwell = Request->DwellMs && Request->DwellMs <= 100 ?
-                           Request->DwellMs : (Passive ? 60U : 35U);
-    WlanPut16(Payload + 0x9a, Dwell);
-    WlanPut16(Payload + 0x9c, SCAN_TIMEOUT_MS);
-    WlanPut16(Payload + 0x33c, Dwell);
-    Payload[0x9e] = SCAN_SPECIFIED;
-    Payload[0x9f] = (uint8_t)(Count > SCAN_BASE_CHANNELS ? SCAN_BASE_CHANNELS : Count);
-    Payload[0x33a] = (uint8_t)(Count - Payload[0x9f]);
-    for (uint16_t Index = 0; Index < Count; ++Index) {
-        uint8_t *Channel = Index < SCAN_BASE_CHANNELS ? Payload + 0xa0 + Index * 2U :
-                           Payload + 0x340 + (Index - SCAN_BASE_CHANNELS) * 2U;
-        Channel[0] = (uint8_t)(1U + Channels[Index].Band);
-        Channel[1] = Channels[Index].Number;
-    }
+    Payload[7] = 1;                         /* command version */
+    Payload[SCAN_CHANNEL_TYPE] = SCAN_CHANNEL_SPECIFIED;
+    Payload[SCAN_CHANNEL_COUNT] = Listed > SCAN_BASE_CHANNELS ? SCAN_BASE_CHANNELS : Listed;
+    Payload[SCAN_EXT_CHANNEL_COUNT] = (uint8_t)(Listed - Payload[SCAN_CHANNEL_COUNT]);
     if (Request->ExtraIeBytes) {
-        WlanPut16(Payload + 0xe0, Request->ExtraIeBytes);
-        memcpy(Payload + 0xe2, Request->ExtraIes, Request->ExtraIeBytes);
+        WlanPut16(Payload + SCAN_IE_BYTES, Request->ExtraIeBytes);
+        memcpy(Payload + SCAN_IES, Request->ExtraIes, Request->ExtraIeBytes);
     }
-    memcpy(Payload + 0x458, Request->Bssid, MTK_WLAN_ETH_ALEN);
-    Status = WlanCommandSend(Core, SCAN_REQ_V2, true, SCAN_BYTES, WlanWaitNone, 0, NULL);
-    if (Status == MtkWlanOk) {
-        Core->ScanSeq = Sequence;
-        Core->Scanning = true;
-        Core->ScanAborting = false;
-        Core->ScanTimedOut = false;
-        Core->ScanDeadlineUs = WlanNow(Core) + SCAN_TIMEOUT_MS * UINT64_C(1000);
-        return MtkWlanPending;
+    if (!(Request->Bssid[0] & 1U))          /* for any BSSID the field stays zero */
+        memcpy(Payload + SCAN_BSSID, Request->Bssid, MTK_WLAN_ETH_ALEN);
+    Payload[SCAN_SOURCE_MASK] = SCAN_NORMAL;
+    Status = WlanCommandSend(Core, SCAN_REQ_V2, true, SCAN_BYTES, WlanWaitNone, NULL);
+    if (Status != MtkWlanOk) {
+        (void)WlanIdle(Core);
+        return Status;
     }
-    return Status;
+    Core->ScanSeq = Sequence;
+    Core->Scanning = true;
+    Core->ScanDeadlineUs = WlanNow(Core) + SCAN_DONE_TIMEOUT_US;
+    return MtkWlanPending;
+}
+
+/* scnFsmMsgAbort: tell the firmware and finish the request at once; a late
+ * SCAN_DONE carries an old sequence number. */
+static void CancelScan(MTK_WLAN_CORE *Core, MTK_WLAN_STATUS Result)
+{
+    uint8_t *Payload = WlanCommandPayload(Core, 4);
+    Payload[0] = Core->ScanSeq;
+    (void)WlanCommandSend(Core, SCAN_CANCEL, true, 4, WlanWaitNone, NULL);
+    ScanComplete(Core, Result);
 }
 
 MTK_WLAN_STATUS MtkWlanScanAbort(MTK_WLAN_CORE *Core)
 {
     if (!Core)
         return MtkWlanInvalid;
-    if (!Core->Scanning)
-        return MtkWlanOk;
-    if (Core->ScanAborting)
-        return MtkWlanPending;
-    uint8_t *Payload = WlanCommandPayload(Core, 4);
-    Payload[0] = Core->ScanSeq;
-    MTK_WLAN_STATUS Status = WlanCommandSend(Core, SCAN_CANCEL, true, 4, WlanWaitNone, 0, NULL);
-    if (Status == MtkWlanOk) {
-        Core->ScanAborting = true;
-        Core->ScanDeadlineUs = WlanNow(Core) + SCAN_CANCEL_TIMEOUT_US;
-        return MtkWlanPending;
-    }
-    return Status;
+    if (Core->Scanning)
+        CancelScan(Core, MtkWlanRemoved);
+    return MtkWlanOk;
 }
 
 bool WlanScanEvent(MTK_WLAN_CORE *Core, uint8_t Eid, const uint8_t *Body, uint32_t Bytes)
@@ -167,20 +174,14 @@ bool WlanScanEvent(MTK_WLAN_CORE *Core, uint8_t Eid, const uint8_t *Body, uint32
 void WlanScanDrain(MTK_WLAN_CORE *Core)
 {
     // Beacons on the data ring can precede the completion on the event ring.
-    if (Core->ScanDonePending)
-        ScanComplete(Core, Core->ScanTimedOut ? MtkWlanTimeout :
-                            Core->ScanAborting ? MtkWlanRemoved : MtkWlanOk);
+    if (Core->ScanDonePending && !Core->Rings[WlanRingRxData].LateUs && !Core->RxHeld)
+        ScanComplete(Core, MtkWlanOk);
 }
 
 void WlanScanTick(MTK_WLAN_CORE *Core, uint64_t Now)
 {
-    if (Core->Scanning && Now >= Core->ScanDeadlineUs) {
-        if (!Core->ScanAborting && MtkWlanScanAbort(Core) == MtkWlanPending) {
-            Core->ScanTimedOut = true;
-            return;
-        }
-        ScanComplete(Core, Core->ScanAborting && !Core->ScanTimedOut ? MtkWlanRemoved : MtkWlanTimeout);
-    }
+    if (Core->Scanning && Now >= Core->ScanDeadlineUs)
+        CancelScan(Core, MtkWlanTimeout);
 }
 
 void WlanScanStop(MTK_WLAN_CORE *Core)
@@ -192,7 +193,7 @@ void WlanScanReport(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t Bytes,
                     const MTK_WLAN_CHANNEL *Channel, int8_t Rssi)
 {
     const uint32_t FixedBytes = 36U;
-    if (!Core->Scanning || Core->ScanAborting || Bytes < FixedBytes || Bytes > UINT16_MAX ||
+    if (!Core->Scanning || Bytes < FixedBytes || Bytes > UINT16_MAX ||
         !WlanChannelSupported(Core, *Channel) || !ScanFrameIesValid(Frame + FixedBytes, Bytes - FixedBytes) ||
         (Frame[16] & 1))
         return;

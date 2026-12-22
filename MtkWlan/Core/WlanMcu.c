@@ -7,8 +7,8 @@
  * Events (nicRxProcessEventPacket): [RXD 20][WIFI_EVENT 12][payload] on
  * either RX ring. Events in the stock static table are dispatched by EID;
  * every other event completes the pending command with the same sequence
- * number. EVENT_ID_INIT_EVENT_CMD_RESULT (0xfd) on that path means the
- * firmware rejected the command as unknown.
+ * number. 0xfd (EVENT_ID_INIT_EVENT_CMD_RESULT) and 0xfe on that path mean
+ * that the firmware does not know the command.
  */
 #include "WlanInternal.h"
 
@@ -42,7 +42,7 @@ static WLAN_PENDING_CMD *FindPending(MTK_WLAN_CORE *Core, uint8_t Seq)
  * the completion the response event feeds (WlanWaitNone: no response is
  * expected, stock fgNeedResp FALSE). */
 MTK_WLAN_STATUS WlanCommandSend(MTK_WLAN_CORE *Core, uint8_t Cid, bool Set, uint32_t Bytes,
-                                WLAN_WAIT Wait, uint32_t Tag, uint8_t *SeqOut)
+                                WLAN_WAIT Wait, uint8_t *SeqOut)
 {
     uint8_t *Frame = Core->TxStage;
     const uint32_t Total = CMD_HEADER_BYTES + Bytes;
@@ -71,10 +71,11 @@ MTK_WLAN_STATUS WlanCommandSend(MTK_WLAN_CORE *Core, uint8_t Cid, bool Set, uint
     Frame[39] = Seq;
     Frame[42] = CMD_S2D_H2N_H2C;
     MTK_WLAN_STATUS Status;
-    for (uint32_t Waited = 0;; Waited += POLL_US) {
+    const uint64_t Deadline = WlanNow(Core) + CMD_POST_WAIT_US;
+    for (;;) {
         Status = WlanTxPostCopy(Core, &Core->Rings[WlanRingTxCmd], Frame, Total);
         /* Start and Stop may wait for ring space; nobody else may. */
-        if (Status != MtkWlanBusy || !Core->InStart || Waited >= CMD_POST_WAIT_US)
+        if (Status != MtkWlanBusy || !Core->InStart || WlanNow(Core) >= Deadline)
             break;
         WlanStall(Core, POLL_US);
     }
@@ -89,8 +90,7 @@ MTK_WLAN_STATUS WlanCommandSend(MTK_WLAN_CORE *Core, uint8_t Cid, bool Set, uint
         Slot->Seq = Seq;
         Slot->Cid = Cid;
         Slot->Wait = (uint8_t)Wait;
-        Slot->Tag = Tag;
-        Slot->DeadlineUs = WlanNow(Core) + WLAN_CMD_TIMEOUT_US;
+        Slot->DeadlineUs = WlanNow(Core) + WLAN_OID_TIMEOUT_US;
     }
     if (SeqOut)
         *SeqOut = Seq;
@@ -127,15 +127,16 @@ void WlanEventPacket(MTK_WLAN_CORE *Core, const uint8_t *Packet, uint32_t Bytes)
     const uint8_t *Body = Packet + EVENT_OFFSET + EVENT_HEADER_BYTES;
     const uint32_t BodyBytes = Bytes - EVENT_OFFSET - EVENT_HEADER_BYTES;
     ++Core->Stats.RxEvents;
-    if (WlanMlmeEvent(Core, Eid, Seq, Body, BodyBytes))
+    Core->Unanswered = 0;
+    if (WlanMlmeEvent(Core, Eid, Body, BodyBytes))
         return;
     WLAN_PENDING_CMD *Slot = FindPending(Core, Seq);
     if (!Slot) {
         ++Core->Stats.RxUnknownSeq;
         return;
     }
-    Complete(Core, Slot, Eid == WLAN_EVENT_INIT_CMD_RESULT ? MtkWlanUnsupported : MtkWlanOk,
-             Eid, Body, BodyBytes);
+    const bool Unknown = Eid == WLAN_EVENT_INIT_CMD_RESULT || Eid == WLAN_EVENT_UNKNOWN_CMD;
+    Complete(Core, Slot, Unknown ? MtkWlanUnsupported : MtkWlanOk, Eid, Body, BodyBytes);
 }
 
 /* Drops every pending command without completing it (Stop). */
@@ -144,8 +145,11 @@ void WlanCommandFlush(MTK_WLAN_CORE *Core)
     for (unsigned Index = 0; Index < WLAN_PENDING; ++Index)
         Core->Pending[Index].Busy = false;
     Core->PollDone = false;
+    Core->Unanswered = 0;
 }
 
+/* wlanReleasePendingOid: only the late command fails. The chip is dead when
+ * WLAN_OID_NO_ACK_THRESHOLD of them pass without any event in between. */
 void WlanCommandTick(MTK_WLAN_CORE *Core, uint64_t Now)
 {
     for (unsigned Index = 0; Index < WLAN_PENDING && !Core->Faulted; ++Index) {
@@ -154,9 +158,10 @@ void WlanCommandTick(MTK_WLAN_CORE *Core, uint64_t Now)
             continue;
         const uint8_t Cid = Slot->Cid;
         ++Core->Stats.CmdTimeouts;
+        ++Core->Unanswered;
         Complete(Core, Slot, MtkWlanTimeout, 0, NULL, 0);
-        /* A command the firmware never answers means it stopped. */
-        WlanFault(Core, MtkWlanTimeout, MtkWlanStageRunning, Cid);
+        if (Core->Unanswered >= WLAN_NO_ACK_LIMIT)
+            WlanFault(Core, MtkWlanTimeout, MtkWlanStageRunning, Cid);
     }
 }
 
@@ -168,12 +173,13 @@ MTK_WLAN_STATUS WlanCommandWait(MTK_WLAN_CORE *Core, uint8_t Cid, bool Set, uint
 {
     uint8_t Seq = 0;
     Core->PollDone = false;
-    MTK_WLAN_STATUS Status = WlanCommandSend(Core, Cid, Set, Bytes, WlanWaitConfig, 0, &Seq);
+    MTK_WLAN_STATUS Status = WlanCommandSend(Core, Cid, Set, Bytes, WlanWaitConfig, &Seq);
     if (Status != MtkWlanOk) {
         *Detail = Cid;
         return Status;
     }
-    for (uint32_t Waited = 0;; Waited += POLL_US) {
+    const uint64_t Deadline = WlanNow(Core) + WLAN_CMD_TIMEOUT_US;
+    for (;;) {
         Status = WlanServiceRings(Core);
         if (Status != MtkWlanOk) {
             *Detail = Cid;
@@ -184,7 +190,7 @@ MTK_WLAN_STATUS WlanCommandWait(MTK_WLAN_CORE *Core, uint8_t Cid, bool Set, uint
             *Detail = Cid;
             return (MTK_WLAN_STATUS)Core->PollStatus;
         }
-        if (Waited >= WLAN_CMD_TIMEOUT_US) {
+        if (WlanNow(Core) >= Deadline) {
             WLAN_PENDING_CMD *Slot = FindPending(Core, Seq);
             if (Slot)
                 Slot->Busy = false;
@@ -201,13 +207,14 @@ MTK_WLAN_STATUS WlanCommandPost(MTK_WLAN_CORE *Core, uint8_t Cid, bool Set, uint
                                 uint32_t *Detail)
 {
     *Detail = Cid;
-    MTK_WLAN_STATUS Status = WlanCommandSend(Core, Cid, Set, Bytes, WlanWaitNone, 0, NULL);
+    MTK_WLAN_STATUS Status = WlanCommandSend(Core, Cid, Set, Bytes, WlanWaitNone, NULL);
     WLAN_RING *Ring = &Core->Rings[WlanRingTxCmd];
-    for (uint32_t Waited = 0; Status == MtkWlanOk; Waited += POLL_US) {
+    const uint64_t Deadline = WlanNow(Core) + CMD_POST_WAIT_US;
+    while (Status == MtkWlanOk) {
         Status = WlanTxReclaim(Core, Ring);
         if (Status != MtkWlanOk || Ring->Retire == Ring->Cpu)
             break;
-        if (Waited >= CMD_POST_WAIT_US)
+        if (WlanNow(Core) >= Deadline)
             return MtkWlanTimeout;
         WlanStall(Core, POLL_US);
     }

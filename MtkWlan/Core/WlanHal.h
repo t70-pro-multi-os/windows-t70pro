@@ -12,7 +12,6 @@
 /* CONN_HIF_ON (chip 0x000e0000 -> bus 0x7000), stock connac_reg.h. */
 #define WLAN_REG_LPCTL              0x7000U   /* CONN_HIF_ON_LPCTL */
 #define WLAN_REG_HIF_ON_IRQ_ENA     0x7008U   /* CONN_HIF_ON_IRQ_ENA */
-#define WLAN_REG_HIF_ON_DBGCR01     0x7104U
 #define WLAN_LPCTL_SET_OWN          0x1U      /* PCIE_LPCR_HOST_SET_OWN */
 #define WLAN_LPCTL_CLR_OWN          0x2U      /* PCIE_LPCR_HOST_CLR_OWN */
 
@@ -119,6 +118,7 @@ typedef struct {
     uint32_t Retire;        /* TX: oldest slot not yet consumed */
     uint32_t Register;      /* ring CSR block */
     uint32_t Extension;     /* BASE_PTR_EXT register the stock driver writes */
+    uint64_t LateUs;        /* RX: since when the DONE bit of the next slot lags, 0: it does not */
     bool Tx;
 } WLAN_RING;
 
