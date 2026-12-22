@@ -23,6 +23,7 @@
  *   MtkWlanDetail   REG_DWORD stage detail (Started: A-die; Interface: the
  *                   query status; Dma: WLAN_RESERVED_RESULT; CoreInit:
  *                   MTK_WLAN_STATUS; CoreStart: core-provided detail)
+ *   MtkWlanNvramStatus REG_DWORD last read of the device calibration record
  *   MtkWlanDiag     REG_BINARY counters, layout in Diag.h
  *   MtkWlanFwdlDiag REG_BINARY failed FWDL snapshot, versioned layout in Diag.h
  *   MtkWlanAddress  REG_BINARY 6 bytes, the locally administered address used
@@ -30,6 +31,7 @@
  */
 #include "Device.h"
 #include "ReservedMemory.h"
+#include "../MtkNvData/MtkNvData.h"
 #define T70_TRACE_DRIVER "MtkWlan"
 #include "../Tools/T70DriverTrace.h"
 
@@ -1129,6 +1131,17 @@ NTSTATUS WlanPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Tr
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
     NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontPrepare(&Wlan->Front);
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
+    if (Status == STATUS_SUCCESS) {
+        /* KMDF serializes PrepareHardware before D0 entry. Read this unit's
+         * record before taking a radio lease, outside the core and lifetime
+         * locks. Never wait for disk arrival in a PnP callback. gen4m
+         * wlanLoadManufactureData sends settings only with NVRAM present. */
+        MTK_NV_RECORD Record;
+        NTSTATUS NvStatus = MtkNvReadRecord(NULL, "APCFG/APRDEB/WIFI", Wlan->Nvram,
+                                            sizeof(Wlan->Nvram), NULL, 0, &Record);
+        Wlan->Platform.Nvram = NvStatus == STATUS_SUCCESS ? Wlan->Nvram : NULL;
+        WlanRecordLifecycle(Wlan, L"MtkWlanNvramStatus", "read calibration", NvStatus);
+    }
     WlanWriteDiag(Wlan);
     // KMDF calls ReleaseHardware after a failed PrepareHardware.
     return (NTSTATUS)T70_TRACE_RESULT(ExactStatus(Status));
@@ -1217,6 +1230,8 @@ NTSTATUS WlanReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     WLAN_DEVICE *Wlan = WlanContext(Device);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
     NTSTATUS Status = FrontRelease(&Wlan->Front);
+    Wlan->Platform.Nvram = NULL;
+    RtlSecureZeroMemory(Wlan->Nvram, sizeof(Wlan->Nvram));
     WDFIOTARGET Target = Wlan->Target;
     Wlan->Target = NULL;
     PDEVICE_OBJECT Provider = WlanSetProvider(Wlan, NULL);

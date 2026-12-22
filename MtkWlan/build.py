@@ -49,7 +49,7 @@ def check_inf():
     install = inf["Install.NT"]
     expected = {
         "Class": inf["Version"]["Class"] == "Net",
-        "DriverVer": inf["Version"]["DriverVer"] == "12/23/2026,0.1.0.13",
+        "DriverVer": inf["Version"]["DriverVer"] == "12/23/2026,0.1.0.14",
         "PnpLockdown": inf["Version"]["PnpLockdown"] == "1",
         "Models": inf["Models.NTarm64.10.0...26100"]["%Description%"] == r"Install,ACPI\HANA67B0",
         "SourceDisksFiles": set(inf["SourceDisksFiles"]) == files,
@@ -137,14 +137,15 @@ def main():
     for path in [*includes, *libraries]:
         if not path.exists():
             parser.error(f"existing WDK component missing: {path}")
-    front_sources = [PORT / name for name in FRONT]
+    nv_data = WINDOWS / "MtkNvData"
+    front_sources = [PORT / name for name in FRONT] + [nv_data / "MtkNvData.c", nv_data / "MtkExt4.c"]
     missing = [file.name for file in front_sources if not file.is_file()]
     if missing and not args.check_objects:
         parser.error("station source incomplete: " + ", ".join(missing))
     sources = [file for file in front_sources if file.is_file()] + cores
     inputs = [*sources, INF, Path(__file__).resolve(), PORT / "WlanCore.h", PORT / "ConnWlanInterface.h",
               WINDOWS / "MtkConn/WlanInterface.h",
-              *sorted(PORT.glob("*.h")), *libraries]
+              *sorted(PORT.glob("*.h")), *sorted(nv_data.glob("*.h")), *libraries]
     hashes = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
               for path in dict.fromkeys(inputs)}
     with tempfile.TemporaryDirectory(prefix="woa-wlan-") as temporary:

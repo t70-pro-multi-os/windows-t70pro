@@ -59,6 +59,7 @@ typedef struct {
     PUCHAR Firmware;
     SIZE_T FirmwareBytes;
     ULONG FirmwareAdie;
+    UCHAR Nvram[MTK_WLAN_NVRAM_BYTES];
 
     // WCN0 interrupt callback -> service DPC.
     volatile LONG PendingStatus;
