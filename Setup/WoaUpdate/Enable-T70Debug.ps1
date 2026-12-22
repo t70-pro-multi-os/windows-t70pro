@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Configure the Global Logger for the next boot.
-# Registry values are saved once so Disable-T70Debug.ps1 can restore them.
+# The registry values are saved first so Disable-T70Debug.ps1 can restore them.
 #requires -Version 5.1
 #requires -RunAsAdministrator
 [CmdletBinding()]
@@ -14,6 +14,9 @@ $GlobalNames = @('Start', 'EnableKernelFlags', 'FileName', 'LogFileMode', 'MaxFi
 $FilterNames = @('IHVDRIVER', 'IHVNETWORK', 'IHVVIDEO', 'IHVAUDIO', 'IHVSTREAMING', 'IHVBUS')
 $StateDirectory = Join-Path $env:ProgramData 'T70Pro\DebugTrace'
 $BackupFile = Join-Path $StateDirectory 'RegistryBefore.json'
+# Start from the original values: the kernel flags, file and buffers of an
+# earlier -Watchdog run do not stay in a plain trace.
+if (Test-Path -LiteralPath $BackupFile) { & (Join-Path $PSScriptRoot 'Disable-T70Debug.ps1') }
 New-Item -ItemType Directory -Path $StateDirectory -Force | Out-Null
 
 function Get-KeySnapshot([string]$Path, [string[]]$Names) {
@@ -37,13 +40,11 @@ function Get-KeySnapshot([string]$Path, [string[]]$Names) {
     return [pscustomobject]@{ Path = $Path; KeyExisted = $Existed; Values = $Values }
 }
 
-if (-not (Test-Path -LiteralPath $BackupFile)) {
-    $Snapshot = [pscustomobject]@{ Keys = @(
-        (Get-KeySnapshot $GlobalPath $GlobalNames),
-        (Get-KeySnapshot $FilterPath $FilterNames)
-    ) }
-    $Snapshot | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $BackupFile -Encoding UTF8
-}
+$Snapshot = [pscustomobject]@{ Keys = @(
+    (Get-KeySnapshot $GlobalPath $GlobalNames),
+    (Get-KeySnapshot $FilterPath $FilterNames)
+) }
+$Snapshot | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $BackupFile -Encoding UTF8
 
 $LogDirectory = Join-Path $env:SystemRoot 'System32\LogFiles\WMI'
 New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
