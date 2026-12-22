@@ -10,10 +10,12 @@ their stock SHA-256:
     libmnl.so        /vendor/lib64/mt6789/libmnl.so
     MNL_Config.xml   /vendor/etc/MNL_Config.xml
 
-Give them in one of three ways:
+Give them in one of four ways:
 
     --files LIBMNL CONFIG       the two files
     --vendor-tree DIR           an extracted vendor_a partition root
+    --vendor-image IMG          the stock vendor_a erofs image, read with
+                                dump.erofs (erofs-utils)
     --firmware-archive RAR      the stock firmware archive; Firmware/super.img
                                 is extracted into --work (a new, empty
                                 directory that is removed afterwards), read
@@ -246,13 +248,23 @@ def vendor_from_super(super_path, vendor_path):
 def erofs_file(image, path):
     result = subprocess.run(['dump.erofs', '--cat', '--path=/' + path, str(image)],
                             capture_output=True, timeout=300)
-    return result.stdout if result.returncode == 0 else None
+    return result.stdout or None  # dump.erofs exits 0 for a missing path
+
+
+def from_vendor_image(image, expected):
+    need(shutil.which('dump.erofs'), 'dump.erofs is required to read a vendor image')
+    need(image.is_file(), 'no vendor image ' + str(image))
+    files = {}
+    for name, candidates in VENDOR_PATHS.items():
+        data = next((d for d in (erofs_file(image, c) for c in candidates) if d is not None), None)
+        need(data is not None, VENDOR_PARTITION + ' has no ' + ' or '.join(candidates))
+        files[name] = check_stock(name, data, expected)
+    return files
 
 
 def from_archive(archive, work, expected):
     need(not work.exists() and work.parent.is_dir(), '--work must be a new directory in an existing parent')
-    for tool in ('bsdtar', 'dump.erofs'):
-        need(shutil.which(tool), tool + ' is required for --firmware-archive')
+    need(shutil.which('bsdtar'), 'bsdtar is required for --firmware-archive')
     listing = subprocess.run(['bsdtar', '-tf', str(archive)], capture_output=True, text=True, timeout=600)
     need(listing.returncode == 0, 'cannot list the archive')
     need(listing.stdout.splitlines().count(ARCHIVE_SUPER) == 1, 'archive has no single ' + ARCHIVE_SUPER)
@@ -266,12 +278,7 @@ def from_archive(archive, work, expected):
         vendor = work / (VENDOR_PARTITION + '.img')
         vendor_from_super(super_path, vendor)
         super_path.unlink()
-        files = {}
-        for name, candidates in VENDOR_PATHS.items():
-            data = next((d for d in (erofs_file(vendor, c) for c in candidates) if d is not None), None)
-            need(data is not None, VENDOR_PARTITION + ' has no ' + ' or '.join(candidates))
-            files[name] = check_stock(name, data, expected)
-        return files
+        return from_vendor_image(vendor, expected)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -288,7 +295,7 @@ def output_allowed(repo, resolved):
 
 
 def stage(report_path, inf_path, output, stock, expected=STOCK_SHA256):
-    """stock: ('files', libmnl, config) | ('vendor', dir) | ('archive', rar, work)."""
+    """stock: ('files', libmnl, config) | ('vendor', dir) | ('image', img) | ('archive', rar, work)."""
     root = Path(__file__).resolve().parent
     repo = next((p for p in root.parents if (p / '.git').exists()), root)
     output = output.absolute()
@@ -314,6 +321,8 @@ def stage(report_path, inf_path, output, stock, expected=STOCK_SHA256):
         files = from_files(stock[1], stock[2], expected)
     elif kind == 'vendor':
         files = from_vendor_tree(stock[1], expected)
+    elif kind == 'image':
+        files = from_vendor_image(stock[1], expected)
     else:
         files = from_archive(stock[1], stock[2], expected)
     package = {'MtkGnss.dll': driver, LIBMNL: files[LIBMNL], CONFIG: files[CONFIG], 'MtkGnss.inf': inf}
@@ -323,6 +332,7 @@ def stage(report_path, inf_path, output, stock, expected=STOCK_SHA256):
         'build_report_sha256': sha(report_bytes),
         'source_inf': str(inf_path.resolve()), 'driver_ver': driver_ver, 'umdf_library_version': UMDF,
         'stock_source': {'files': 'two files', 'vendor': 'extracted vendor tree',
+                         'image': VENDOR_PARTITION + ' image',
                          'archive': 'firmware archive ' + ARCHIVE_SUPER + ' ' + VENDOR_PARTITION}[kind],
         'stock_device_paths': {LIBMNL: '/vendor/lib64/mt6789/libmnl.so', CONFIG: '/vendor/etc/MNL_Config.xml'},
         'catalog_expected_but_not_generated': 'MtkGnss.cat',
@@ -350,13 +360,14 @@ def main():
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument('--files', type=Path, nargs=2, metavar=('LIBMNL', 'CONFIG'))
     source.add_argument('--vendor-tree', type=Path)
+    source.add_argument('--vendor-image', type=Path)
     source.add_argument('--firmware-archive', type=Path)
     p.add_argument('--work', type=Path, help='new directory for --firmware-archive extraction')
     a = p.parse_args()
     if a.firmware_archive and not a.work:
         p.error('--firmware-archive needs --work')
     stock = (('files', *a.files) if a.files else ('vendor', a.vendor_tree) if a.vendor_tree
-             else ('archive', a.firmware_archive, a.work))
+             else ('image', a.vendor_image) if a.vendor_image else ('archive', a.firmware_archive, a.work))
     try:
         result = stage(a.report, a.inf, a.output, stock)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, struct.error,

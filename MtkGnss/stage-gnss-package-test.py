@@ -231,6 +231,22 @@ class StagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'checksum'):
             m.vendor_from_super(path, self.base / 'other.img')
 
+    @unittest.skipUnless(all(shutil.which(t) for t in ARCHIVE_TOOLS[1:3]), 'needs erofs-utils')
+    def test_vendor_image(self):
+        tree = self.base / 'tree'
+        (tree / 'lib64/mt6789').mkdir(parents=True)
+        (tree / 'lib64/mt6789/libmnl.so').write_bytes(LIB)
+        image = self.base / 'vendor.img'
+        subprocess.run(['mkfs.erofs', str(image), str(tree)], check=True, capture_output=True)
+        self.fails('vendor_a has no etc/MNL_Config.xml', ('image', image))
+        (tree / 'etc').mkdir()
+        (tree / 'etc/MNL_Config.xml').write_bytes(CFG)
+        image.unlink()
+        self.fails('no vendor image', ('image', image))
+        subprocess.run(['mkfs.erofs', str(image), str(tree)], check=True, capture_output=True)
+        self.assertEqual(self.stage(('image', image))['stock_source'], 'vendor_a image')
+        self.assertEqual((self.output / 'libmnl.so').read_bytes(), LIB)
+
     @unittest.skipUnless(all(shutil.which(t) for t in ARCHIVE_TOOLS), 'needs ' + ', '.join(ARCHIVE_TOOLS))
     def test_firmware_archive(self):
         tree = self.base / 'tree'
