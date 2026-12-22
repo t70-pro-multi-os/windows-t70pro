@@ -14,125 +14,6 @@ static void PutLe32(uint8_t *Bytes, uint32_t Value)
     Bytes[3] = (uint8_t)(Value >> 24);
 }
 
-static void TestDataPit(void)
-{
-    uint8_t Bytes[16];
-    MTK_DPMAIF_DATA_PIT Pit;
-    uint32_t W0 = (1U << 1) | (1U << 2) | (0x123U << 3) | (0x4567U << 16);
-    uint32_t W3 = 0xa5U | (5U << 8) | (0x12U << 11) | (1U << 16) |
-                  (2U << 17) | (0x1bU << 19) | (0x2aU << 24) | (3U << 30);
-    PutLe32(Bytes, W0); PutLe32(Bytes + 4, 0x89abcdefU);
-    PutLe32(Bytes + 8, 0x00000012U); PutLe32(Bytes + 12, W3);
-    memset(&Pit, 0xa5, sizeof(Pit));
-    CHECK(MtkDpmaifDecodeDataPit(Bytes, sizeof(Bytes), &Pit) == MtkDpmaifSuccess);
-    CHECK(Pit.PacketType == 0U && Pit.Continuation == 1U && Pit.BufferType == 1U);
-    CHECK(Pit.BufferId == 0x123U && Pit.CombinedBufferId == 0xa123U &&
-          Pit.DataLength == 0x4567U);
-    CHECK(Pit.DataAddress == UINT64_C(0x1289abcdef));
-    CHECK(Pit.PitSequence == 0xa5U && Pit.HighBufferId == 5U && Pit.Reserved2 == 0x12U);
-    CHECK(Pit.Ignore == 1U && Pit.BufferInfo == 2U && Pit.HeaderOffset == 0x1bU);
-    CHECK(Pit.UlqDone == 0x2aU && Pit.DlqDone == 3U);
-
-    MTK_DPMAIF_DATA_PIT Before = Pit;
-    W0 |= 1U;
-    PutLe32(Bytes, W0);
-    CHECK(MtkDpmaifDecodeDataPit(Bytes, sizeof(Bytes), &Pit) == MtkDpmaifWrongType);
-    CHECK(memcmp(&Pit, &Before, sizeof(Pit)) == 0);
-    CHECK(MtkDpmaifDecodeDataPit(Bytes, sizeof(Bytes) - 1U, &Pit) == MtkDpmaifBufferSize);
-    CHECK(memcmp(&Pit, &Before, sizeof(Pit)) == 0);
-    CHECK(MtkDpmaifDecodeDataPit(NULL, sizeof(Bytes), &Pit) == MtkDpmaifInvalidParameter);
-    CHECK(MtkDpmaifDecodeDataPit(Bytes, sizeof(Bytes), NULL) == MtkDpmaifInvalidParameter);
-}
-
-static void TestMessagePit(void)
-{
-    uint8_t Bytes[16];
-    MTK_DPMAIF_MESSAGE_PIT Pit;
-    uint32_t W0 = 1U | (1U << 1) | (2U << 2) | (1U << 4) | (5U << 5) |
-                  (0xaU << 8) | (0xbU << 12) | (0x77U << 16) |
-                  (6U << 24) | (9U << 27) | (1U << 31);
-    uint32_t W1 = 0x5a3cU | (0x12U << 16) | (5U << 21) | (6U << 24) | (0x1bU << 27);
-    uint32_t W2 = 5U | (0x1234U << 3) | (2U << 16) | (0x2aU << 18) | (0x5cU << 24);
-    uint32_t W3 = 0x96U | (3U << 8) | (0x13U << 11) | (1U << 16) |
-                  (5U << 17) | (2U << 20) | (1U << 22) | (1U << 23) |
-                  (0x2dU << 24) | (2U << 30);
-    PutLe32(Bytes, W0); PutLe32(Bytes + 4, W1); PutLe32(Bytes + 8, W2); PutLe32(Bytes + 12, W3);
-    CHECK(MtkDpmaifDecodeMessagePit(Bytes, sizeof(Bytes), &Pit) == MtkDpmaifSuccess);
-    CHECK(Pit.PacketType == 1U && Pit.Continuation == 1U && Pit.Checksum == 2U &&
-          Pit.Error == 1U && Pit.SourceQueue == 5U && Pit.HardwareChecksumIndex == 0xaU);
-    CHECK(Pit.Reserved0 == 0xbU && Pit.ChannelId == 0x77U && Pit.NetworkType == 6U &&
-          Pit.Reserved1 == 9U && Pit.DataPath == 1U);
-    CHECK(Pit.CountLow == 0x5a3cU && Pit.Flow == 0x12U && Pit.Reserved2 == 5U &&
-          Pit.Command == 6U && Pit.HighPriorityIndex == 0x1bU);
-    CHECK(Pit.Reserved3 == 5U && Pit.VirtualBufferId == 0x1234U && Pit.Protocol == 2U &&
-          Pit.Reserved4 == 0x2aU && Pit.Hash == 0x5cU);
-    CHECK(Pit.PitSequence == 0x96U && Pit.HighBufferId == 3U && Pit.Reserved5 == 0x13U &&
-          Pit.Ignore == 1U && Pit.Reserved6 == 5U && Pit.MulticastRoute == 2U &&
-          Pit.Reserved7 == 1U && Pit.IpChecksum == 1U && Pit.UlqDone == 0x2dU &&
-          Pit.DlqDone == 2U);
-
-    MTK_DPMAIF_MESSAGE_PIT Before = Pit;
-    PutLe32(Bytes, W0 & ~1U);
-    CHECK(MtkDpmaifDecodeMessagePit(Bytes, sizeof(Bytes), &Pit) == MtkDpmaifWrongType);
-    CHECK(memcmp(&Pit, &Before, sizeof(Pit)) == 0);
-    CHECK(MtkDpmaifDecodeMessagePit(Bytes, 15U, &Pit) == MtkDpmaifBufferSize);
-    CHECK(memcmp(&Pit, &Before, sizeof(Pit)) == 0);
-}
-
-static void TestRxWalk(void)
-{
-    uint8_t Message[16], Data[16];
-    MTK_DPMAIF_RX_STATE State = {0};
-    MTK_DPMAIF_RX_EVENT Event = {0};
-    uint32_t MessageWord = 1U | (3U << 2) | (24U << 16) | (1U << 31);
-
-    CHECK(MtkDpmaifRxWalkInit(&State) == MtkDpmaifSuccess);
-    PutLe32(Message, MessageWord); PutLe32(Message + 4, 0); PutLe32(Message + 8, 0);
-    PutLe32(Message + 12, 0);
-    CHECK(MtkDpmaifRxWalkStep(&State, Message, sizeof(Message), &Event) == MtkDpmaifSuccess);
-    CHECK(Event.Kind == MtkDpmaifRxMessage && Event.HaveMessage &&
-          Event.ChannelId == 24U && Event.Checksum == 3U && Event.DataPath == 1U);
-
-    PutLe32(Data, (1U << 1) | (2U << 3) | (512U << 16));
-    PutLe32(Data + 4, 0x1000U); PutLe32(Data + 8, 0U); PutLe32(Data + 12, 0U);
-    CHECK(MtkDpmaifRxWalkStep(&State, Data, sizeof(Data), &Event) == MtkDpmaifSuccess);
-    CHECK(Event.Kind == MtkDpmaifRxData && Event.HaveMessage &&
-          Event.ChannelId == 24U && !Event.PacketComplete &&
-          Event.PacketSegments == 1U && Event.PacketBytes == 512U);
-
-    PutLe32(Data, (7U << 3) | (128U << 16));
-    PutLe32(Data + 4, 0x2000U);
-    CHECK(MtkDpmaifRxWalkStep(&State, Data, sizeof(Data), &Event) == MtkDpmaifSuccess);
-    CHECK(Event.PacketComplete && Event.PacketSegments == 2U &&
-          Event.PacketBytes == 640U && Event.ChannelId == 24U);
-    CHECK(!State.PacketSegments && !State.PacketBytes && !State.HaveMessage);
-
-    State.PacketSegments = 1U; State.PacketBytes = 10U;
-    MTK_DPMAIF_RX_STATE BeforeState = State;
-    MTK_DPMAIF_RX_EVENT BeforeEvent = Event;
-    CHECK(MtkDpmaifRxWalkStep(&State, Message, sizeof(Message), &Event) ==
-          MtkDpmaifSequenceError);
-    CHECK(memcmp(&State, &BeforeState, sizeof(State)) == 0 &&
-          memcmp(&Event, &BeforeEvent, sizeof(Event)) == 0);
-    CHECK(MtkDpmaifRxWalkStep(&State, Data, 15U, &Event) == MtkDpmaifBufferSize);
-    CHECK(memcmp(&State, &BeforeState, sizeof(State)) == 0 &&
-          memcmp(&Event, &BeforeEvent, sizeof(Event)) == 0);
-    CHECK(MtkDpmaifRxWalkInit(NULL) == MtkDpmaifInvalidParameter);
-
-    State.PacketSegments = 2U; State.PacketBytes = UINT32_MAX - 127U;
-    BeforeState = State; BeforeEvent = Event;
-    CHECK(MtkDpmaifRxWalkStep(&State, Data, sizeof(Data), &Event) ==
-          MtkDpmaifSequenceError);
-    CHECK(memcmp(&State, &BeforeState, sizeof(State)) == 0 &&
-          memcmp(&Event, &BeforeEvent, sizeof(Event)) == 0);
-    State.PacketSegments = UINT32_MAX; State.PacketBytes = 0;
-    BeforeState = State; BeforeEvent = Event;
-    CHECK(MtkDpmaifRxWalkStep(&State, Data, sizeof(Data), &Event) ==
-          MtkDpmaifSequenceError);
-    CHECK(memcmp(&State, &BeforeState, sizeof(State)) == 0 &&
-          memcmp(&Event, &BeforeEvent, sizeof(Event)) == 0);
-}
-
 static void TestBatAndTx(void)
 {
     uint8_t BatBytes[8], TxDataBytes[8], TxMessageBytes[8];
@@ -271,7 +152,6 @@ static void TestV1Pit(void)
     CHECK(Pit.Kind == MtkDpmaifRxData && Pit.Continuation == 0U && Pit.Entry.Data.BufferType == 1U);
     CHECK(Pit.Entry.Data.BufferId == 0x3ffU && Pit.Entry.Data.CombinedBufferId == 0x3ffU &&
           Pit.Entry.Data.DataLength == 198U && Pit.Entry.Data.DataAddress == UINT64_C(0xa12345678));
-    CHECK(Pit.Entry.Data.HighBufferId == 0U && Pit.Entry.Data.PitSequence == 0U);
     CHECK(MtkDpmaifV1DecodePit(Bytes, 11U, &Pit) == MtkDpmaifBufferSize);
     CHECK(MtkDpmaifV1DecodePit(Bytes, sizeof(Bytes), &Pit) == MtkDpmaifBufferSize);
     CHECK(MtkDpmaifV1DecodePit(NULL, 12U, &Pit) == MtkDpmaifInvalidParameter);
@@ -289,15 +169,12 @@ static void TestV1Pit(void)
 
 int main(void)
 {
-    TestDataPit();
-    TestMessagePit();
     TestBatAndTx();
-    TestRxWalk();
     TestV1Pit();
     if (Failure) {
         printf("DpmaifDescriptorTest failed at line %u after %u checks\n", Failure, Checks);
         return 1;
     }
-    printf("DPMAIF v1/v3 descriptors and PIT packet walk: %u field and failure checks passed\n", Checks);
+    printf("DPMAIF v1 descriptors: %u field and failure checks passed\n", Checks);
     return 0;
 }

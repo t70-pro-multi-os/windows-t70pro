@@ -11,12 +11,10 @@ typedef enum {
     MtkDpmaifInvalidParameter,
     MtkDpmaifBufferSize,
     MtkDpmaifWrongType,
-    MtkDpmaifSequenceError,
     MtkDpmaifNoData
 } MTK_DPMAIF_STATUS;
 
 #define MTK_DPMAIF_DATA_PIT_BYTES 16U
-#define MTK_DPMAIF_MESSAGE_PIT_BYTES 16U
 #define MTK_DPMAIF_BAT_BYTES 8U
 #define MTK_DPMAIF_TX_DATA_BYTES 8U
 #define MTK_DPMAIF_TX_MESSAGE_BYTES 8U
@@ -26,21 +24,7 @@ typedef struct {
     uint8_t PacketType, Continuation, BufferType;
     uint16_t BufferId, CombinedBufferId, DataLength;
     uint64_t DataAddress;
-    uint8_t PitSequence, HighBufferId, Reserved2, Ignore, BufferInfo;
-    uint8_t HeaderOffset, UlqDone, DlqDone;
 } MTK_DPMAIF_DATA_PIT;
-
-typedef struct {
-    uint8_t PacketType, Continuation, Checksum, Error, SourceQueue;
-    uint8_t HardwareChecksumIndex, Reserved0, ChannelId, NetworkType;
-    uint8_t Reserved1, DataPath;
-    uint16_t CountLow;
-    uint8_t Flow, Reserved2, Command, HighPriorityIndex, Reserved3;
-    uint16_t VirtualBufferId;
-    uint8_t Protocol, Reserved4, Hash, PitSequence, HighBufferId, Reserved5;
-    uint8_t Ignore, Reserved6, MulticastRoute, Reserved7, IpChecksum;
-    uint8_t UlqDone, DlqDone;
-} MTK_DPMAIF_MESSAGE_PIT;
 
 typedef struct {
     uint64_t BufferAddress;
@@ -70,8 +54,7 @@ typedef struct {
     MTK_DPMAIF_RX_KIND Kind;
     uint8_t Continuation;
     union {
-        /* Fields unique to v3 are zero. BufferId and CombinedBufferId
-         * carry the same v1 BAT index for the common BAT lookup. */
+        /* BufferId and CombinedBufferId carry the same BAT index. */
         MTK_DPMAIF_DATA_PIT Data;
         struct {
             uint8_t Checksum, Error, ChannelId, NetworkType, Flow, Command;
@@ -90,25 +73,9 @@ MTK_DPMAIF_STATUS MtkDpmaifV1PeekPit(
     const volatile uint32_t *Table, size_t TableBytes, uint32_t Consumer,
     uint32_t Producer, MTK_DPMAIF_V1_PIT *Pit);
 
-typedef struct {
-    uint8_t HaveMessage, ChannelId, Checksum, DataPath;
-    uint32_t PacketSegments, PacketBytes;
-} MTK_DPMAIF_RX_STATE;
-
-typedef struct {
-    uint8_t Kind, HaveMessage, ChannelId, Checksum, DataPath, PacketComplete;
-    uint32_t PacketSegments, PacketBytes;
-    MTK_DPMAIF_DATA_PIT Data;
-    MTK_DPMAIF_MESSAGE_PIT Message;
-} MTK_DPMAIF_RX_EVENT;
-
-/* Decode and encode the exact little-endian PIT/BAT/DRB fields from
- * ccci_hif_dpmaif_v3.h. Reserved fields are preserved by decode. Descriptor
- * encode validates required zero fields and commits output only on success. */
-MTK_DPMAIF_STATUS MtkDpmaifDecodeDataPit(const uint8_t *Entry, size_t Bytes,
-                                         MTK_DPMAIF_DATA_PIT *Pit);
-MTK_DPMAIF_STATUS MtkDpmaifDecodeMessagePit(const uint8_t *Entry, size_t Bytes,
-                                            MTK_DPMAIF_MESSAGE_PIT *Pit);
+/* Little-endian BAT and DRB fields. Reserved fields are preserved by decode.
+ * Descriptor encode validates required zero fields and commits output only on
+ * success. */
 MTK_DPMAIF_STATUS MtkDpmaifDecodeBat(const uint8_t *Entry, size_t Bytes,
                                      MTK_DPMAIF_BAT *Bat);
 MTK_DPMAIF_STATUS MtkDpmaifEncodeBat(const MTK_DPMAIF_BAT *Bat,
@@ -121,9 +88,5 @@ MTK_DPMAIF_STATUS MtkDpmaifEncodeTxData(const MTK_DPMAIF_TX_DATA *Descriptor,
                                         uint8_t *Entry, size_t Bytes);
 MTK_DPMAIF_STATUS MtkDpmaifEncodeTxMessage(const MTK_DPMAIF_TX_MESSAGE *Descriptor,
                                            uint8_t *Entry, size_t Bytes);
-MTK_DPMAIF_STATUS MtkDpmaifRxWalkInit(MTK_DPMAIF_RX_STATE *State);
-MTK_DPMAIF_STATUS MtkDpmaifRxWalkStep(MTK_DPMAIF_RX_STATE *State,
-                                      const uint8_t *Entry, size_t Bytes,
-                                      MTK_DPMAIF_RX_EVENT *Event);
 
 #endif

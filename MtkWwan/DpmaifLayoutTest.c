@@ -66,7 +66,7 @@ TestStockLayout(void)
         Layout.Queues.FragmentBatAddress==A.FragmentBatAddress);
   for (unsigned I=0U; I<MTK_DPMAIF_HW_TX_QUEUES; ++I)
     CHECK(Layout.Queues.TxDrbAddress[I]==A.TxDrbAddress[I]);
-  CHECK(MtkDpmaifBuildQueueInitPlan(&Layout.Queues,Ops,
+  CHECK(MtkDpmaifV1BuildRxInitPlan(&Layout.Queues,Ops,
       MTK_DPMAIF_HW_MAX_PLAN_OPS,&Count)==MtkDpmaifRingSuccess);
 
   Before=Layout;

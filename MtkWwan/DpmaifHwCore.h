@@ -66,11 +66,6 @@ typedef struct {
 } MTK_DPMAIF_HW_IO;
 
 typedef struct {
-  uint64_t ModemMemoryBase;
-  uint64_t ModemMemoryBytes;
-} MTK_DPMAIF_MODEM_MEMORY;
-
-typedef struct {
   uint64_t PitAddress;
   uint32_t PitEntries;
   uint64_t RequestBatAddress;
@@ -83,16 +78,6 @@ typedef struct {
   uint32_t TxDrbEntries[MTK_DPMAIF_HW_TX_QUEUES];
   uint8_t FragmentEnabled;
 } MTK_DPMAIF_QUEUE_CONFIG;
-
-/* Build only the source-defined RX PIT/BAT and TX DRB queue programming.
- * Clock/power, INFRA protection, SRAM clear/remap, interrupt setup, BAT buffer
- * posting and final HW-init notification are separate prerequisite stages. */
-MTK_DPMAIF_RING_STATUS MtkDpmaifBuildQueueInitPlan(
-  const MTK_DPMAIF_QUEUE_CONFIG *Config,
-  MTK_DPMAIF_HW_OP *Operations,
-  size_t OperationCapacity,
-  size_t *OperationCount
-  );
 
 /* Apply a validated plan through caller-owned MMIO callbacks. The caller must
  * provide a bounded PollStep appropriate for its execution level. */
@@ -109,49 +94,11 @@ MTK_DPMAIF_HW_EXEC_STATUS MtkDpmaifApplyQueueInitPlanDiag(
   MTK_DPMAIF_HW_EXEC_DIAG *Diag
   );
 
-/* Source-locked pre-queue stage. The eight remap registers cover up to
- * 768 MiB in 32 MiB banks; only banks inside the reserved MD_SYS1 range enable. */
-MTK_DPMAIF_RING_STATUS MtkDpmaifBuildCommonInitPlan(
-  const MTK_DPMAIF_MODEM_MEMORY *Memory,
-  MTK_DPMAIF_HW_OP *Operations,
-  size_t OperationCapacity,
-  size_t *OperationCount
-  );
-
-MTK_DPMAIF_RING_STATUS MtkDpmaifBuildInterruptInitPlan(
-  MTK_DPMAIF_HW_OP *Operations,
-  size_t OperationCapacity,
-  size_t *OperationCount
-  );
-
-MTK_DPMAIF_RING_STATUS MtkDpmaifBuildBatStartPlan(
-  const MTK_DPMAIF_QUEUE_CONFIG *Config,
-  MTK_DPMAIF_HW_OP *Operations,
-  size_t OperationCapacity,
-  size_t *OperationCount
-  );
-
-MTK_DPMAIF_RING_STATUS MtkDpmaifBuildInitDonePlan(
-  MTK_DPMAIF_HW_OP *Operations,
-  size_t OperationCapacity,
-  size_t *OperationCount
-  );
-
-/* Concatenate common, interrupt, queue, posted-BAT credit/enable, and final
- * init-done stages in the stock order; output stays unchanged on failure. */
-MTK_DPMAIF_RING_STATUS MtkDpmaifBuildStartupPlan(
-  const MTK_DPMAIF_MODEM_MEMORY *Memory,
-  const MTK_DPMAIF_QUEUE_CONFIG *QueueConfig,
-  MTK_DPMAIF_HW_OP *Operations,
-  size_t OperationCapacity,
-  size_t *OperationCount
-  );
-
 /*
  * DPMAIF v1. The tablet stock DT (mt6789-modem.dtsi) sets
  * mediatek,dpmaif_ver = <1>, so ccci_hif_dpmaif_comm.c binds
  * ccci_hif_dpmaif_v1.c, dpmaif_drv_v1.c and dpmaif_reg_v1.h (MT6297 is
- * undefined there). The v3 plans above do not describe this hardware.
+ * undefined there).
  * v1 operations address the four HANA6797 pages: region 0 is ao_ul
  * (0x10014000; ao_dl is +0x400), region 1 is pd_ul (0x1022d000; pd_dl is
  * +0x100, pd_misc is +0x400), region 2 is pd_md_misc and region 3 pd_sram.
@@ -166,7 +113,7 @@ MTK_DPMAIF_RING_STATUS MtkDpmaifBuildStartupPlan(
 #define MTK_DPMAIF_V1_PKT_BUFFER_BYTES 1664U
 #define MTK_DPMAIF_V1_FRG_BUFFER_BYTES 1920U
 #define MTK_DPMAIF_V1_UL_INTR_ENABLE 0x000fff0fU /* AP_UL_L2INTR_En_Msk */
-#define MTK_DPMAIF_V1_DL_INTR_ENABLE 0x00000043U /* AP_DL_L2INTR_En_Msk */
+#define MTK_DPMAIF_V1_DL_INTR_ENABLE 0x00000041U /* AP_DL_L2INTR_En_Msk: MTU error, queue done */
 #define MTK_DPMAIF_V1_UL_QDONE_MASK 0x0000000fU
 #define MTK_DPMAIF_V1_DL_QDONE_MASK 0x00000001U
 /* An exclusive level line with nothing pending this many times in a row is
