@@ -56,6 +56,9 @@ NTSTATUS MtkAudioExportQuiesce(MTK_AUDIO_EXPORT_OWNER *);
 // until final proxy Drain; group/sink references are released on successful
 // member rundown to avoid a sink→exported-proxy ownership cycle.
 NTSTATUS MtkAudioExportDrainServices(MTK_AUDIO_EXPORT_OWNER *);
+// PASSIVE worker: finish requested member removals even if a closing
+// PortCls sink still holds a public proxy. Does not stop active members.
+void MtkAudioExportFinishRemovals(MTK_AUDIO_EXPORT_OWNER *);
 NTSTATUS MtkAudioExportWrap(MTK_AUDIO_EXPORT_OWNER *,PUNKNOWN Parent,
  PMINIPORTWAVECYCLICSTREAM,PDMACHANNEL,PSERVICEGROUP,
  PMINIPORTWAVECYCLICSTREAM *,PDMACHANNEL *,PSERVICEGROUP *);

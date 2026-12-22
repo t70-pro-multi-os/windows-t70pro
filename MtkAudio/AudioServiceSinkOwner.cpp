@@ -30,13 +30,16 @@ class Sink final:public IServiceSink {
   SharedAddress((uintptr_t)S),GateOffset((uintptr_t)S-(uintptr_t)P),Gated(S!=nullptr){
   P->AddRef();T->AddRef();
  }
+ MTK_AUDIO_SERVICE_GATE *BoundGate() const {
+  const uintptr_t Address=SharedAddress;
+  if(!Gated||Address!=(uintptr_t)Parent+GateOffset||!ValidGateAddress(Address))return nullptr;
+  return reinterpret_cast<MTK_AUDIO_SERVICE_GATE *>(Address);
+ }
  void Forward(){
-  const uintptr_t A=SharedAddress;
+  if(!Gated){if(!SharedAddress)Target->RequestService();return;}
   // Missing or replaced shared state must never select the ungated path.
-  if(A!=(uintptr_t)Parent+GateOffset)return;
-  if(!Gated){if(!A)Target->RequestService();return;}
-  if(!ValidGateAddress(A))return;
-  auto *const Bound=reinterpret_cast<MTK_AUDIO_SERVICE_GATE *>(A);
+  auto *const Bound=BoundGate();
+  if(!Bound)return;
   LONG S=InterlockedCompareExchange(&Bound->State,0,0);
   for(;;){
    if(S<0||(S&(Closed|Paused))||(S&CountMask)==CountMask){
@@ -75,7 +78,10 @@ public:
    LONG Old=InterlockedCompareExchange(&Gate,V+1,V);if(Old==V){Entered=true;break;}V=Old;}
   if(Entered){
    Forward();
-   InterlockedDecrement(&Gate);
+   if(InterlockedDecrement(&Gate)==Closed){
+    auto *const Bound=BoundGate();
+    if(Bound&&Bound->RundownReady)Bound->RundownReady(Bound->RundownContext);
+   }
   }
   Release();
  }

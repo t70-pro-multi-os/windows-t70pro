@@ -30,7 +30,13 @@
  * No hardware stop, IRQ drain, or unrelated registration is covered. */
 // Forwarded/Suppressed: diagnostic counts of original RequestService calls
 // passed to PortCls's sink or dropped while the shared gate was not open.
-struct MTK_AUDIO_SERVICE_GATE {volatile LONG State;volatile LONG Forwarded,Suppressed;};
+struct MTK_AUDIO_SERVICE_GATE {
+ volatile LONG State;
+ volatile LONG Forwarded,Suppressed;
+ // Optional wake of the owner's PASSIVE worker, callable at DISPATCH_LEVEL.
+ void (*RundownReady)(void *);
+ void *RundownContext;
+};
 NTSTATUS MtkAudioServiceGatePause(MTK_AUDIO_SERVICE_GATE *);
 NTSTATUS MtkAudioServiceGateResume(MTK_AUDIO_SERVICE_GATE *);
 NTSTATUS MtkAudioServiceGateSeal(MTK_AUDIO_SERVICE_GATE *);

@@ -422,6 +422,7 @@ public:
  // NewStream. Returns ms until a retry of a failed release, 0 for none.
  ULONG ReclaimService(){
   Acquire(&StreamLock);
+  if(Factory.Stream&&Factory.Published)MtkAudioExportFinishRemovals(&Exports);
   // The worker can wake during BoardOpen or its failure cleanup. Stream
   // starts null and only NewStream can install it under this lock. Check
   // it before reading any flags those startup paths can still be writing.
@@ -450,6 +451,8 @@ public:
   void *P=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(Runtime),Tag);if(!P)return STATUS_INSUFFICIENT_RESOURCES;
   auto O=new(P) Runtime;O->Device=Device;
   KeInitializeSpinLock(&O->RefLock);KeInitializeEvent(&O->Changed,NotificationEvent,FALSE);
+  O->Exports.ServiceGate.RundownContext=O;
+  O->Exports.ServiceGate.RundownReady=[](void *Context){static_cast<Runtime *>(Context)->Wake();};
   KeInitializeMutex(&O->AmpLock,0);KeInitializeMutex(&O->DiagOrder,0);KeInitializeMutex(&O->DiagLock,0);
   KeInitializeMutex(&O->StreamLock,0);KeInitializeMutex(&O->OutputLock,0);
   KeInitializeMutex(&O->JackLock,0);

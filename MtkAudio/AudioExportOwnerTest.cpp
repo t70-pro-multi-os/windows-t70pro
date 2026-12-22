@@ -73,10 +73,14 @@ struct BlockingSink:IServiceSink {REFS
 };
 struct CyclicSink final:IServiceSink {
  volatile LONG Refs=1;PSERVICEGROUP Held;bool *Destroyed;
+ std::atomic<bool> Entered{false},Hold{false};
  CyclicSink(PSERVICEGROUP G,bool *D):Held(G),Destroyed(D){G->AddRef();}
  ULONG AddRef()override{return InterlockedIncrement(&Refs);}
  ULONG Release()override{LONG N=InterlockedDecrement(&Refs);if(!N){auto G=Held;*Destroyed=true;delete this;G->Release();}return (ULONG)N;}
- void RequestService()override{}
+ void RequestService()override{
+  Entered=true;
+  while(Hold)std::this_thread::yield();
+ }
 };
 static void PauseServicesTests(){
  for(unsigned Final=0;Final<3;Final++){
@@ -259,6 +263,40 @@ int main(){
   assert(Gx->AddMember(Cyclic)==0);Cyclic->Release();
   assert(MtkAudioExportDrainServices(&Owner)==0&&Destroyed);
   Sx->Release();Dx->Release();Gx->Release();assert(MtkAudioExportDrain(&Owner)==0&&P.Refs==1);
+ }
+ {
+  // RemoveMember returns while the sink is servicing PortCls. The pin's
+  // last group ref belongs to that sink, so export-count-only reclamation
+  // cannot finish the removal.
+  MTK_AUDIO_EXPORT_OWNER Owner={};
+  std::atomic<unsigned> Wakes{0};
+  Owner.ServiceGate.RundownContext=&Wakes;
+  Owner.ServiceGate.RundownReady=[](void *C){++*static_cast<std::atomic<unsigned> *>(C);};
+  MultiGroup Actual;
+  PMINIPORTWAVECYCLICSTREAM Sx=nullptr;PDMACHANNEL Dx=nullptr;PSERVICEGROUP Gx=nullptr;
+  assert(MtkAudioExportWrap(&Owner,&P,&S,&D,&Actual,&Sx,&Dx,&Gx)==0);
+  bool Destroyed=false;
+  auto Cyclic=new CyclicSink(Gx,&Destroyed);
+  assert(Gx->AddMember(Cyclic)==0);
+  Cyclic->Hold=true;
+  auto CallbackRef=Actual.Retain(0);
+  std::thread Callback([&]{CallbackRef->RequestService();CallbackRef->Release();});
+  while(!Cyclic->Entered)std::this_thread::yield();
+
+  Gx->RemoveMember(Cyclic);
+  assert(Actual.Removes==1&&Wakes==1);
+  Cyclic->Release();
+  Sx->Release();Dx->Release();Gx->Release();
+  MtkAudioExportFinishRemovals(&Owner);
+  assert(!Destroyed&&Owner.Gate==1);
+
+  Cyclic->Hold=false;
+  Callback.join();
+  assert(Wakes==2);
+  MtkAudioExportFinishRemovals(&Owner);
+  assert(Destroyed&&Owner.Gate==0&&Actual.Removes==1);
+  assert(MtkAudioExportRecycle(&Owner)==STATUS_SUCCESS&&MtkAudioExportDrain(&Owner)==STATUS_SUCCESS);
+  assert(P.Refs==1&&S.Refs==1&&D.Refs==1&&Actual.Refs==1);
  }
  {
   // Unknown informational registration ownership is intentionally quarantined.

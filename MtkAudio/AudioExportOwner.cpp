@@ -148,6 +148,10 @@ static void FreeMember(Member *M){
  bool Released=InterlockedCompareExchange(&M->Closed,0,0)==2;
  ExFreePoolWithTag(M,Tag);if(!Released){S->Release();G->Release();}if(D)D->UnpinPrivate();P->Release();
 }
+static void RemoveOrNotify(MTK_AUDIO_EXPORT_OWNER *O,Member *M){
+ if(Remove(M)!=STATUS_SUCCESS&&O->ServiceGate.RundownReady)
+  O->ServiceGate.RundownReady(O->ServiceGate.RundownContext);
+}
 static NTSTATUS Add(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP G,PSERVICESINK S,Channel *ChannelProxy){
  if(!S||!ChannelProxy||KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
  Collection Guard(O);if(!Guard.Entered)return STATUS_DEVICE_NOT_READY;
@@ -168,7 +172,7 @@ static NTSTATUS Add(MTK_AUDIO_EXPORT_OWNER *O,PUNKNOWN P,PSERVICEGROUP G,PSERVIC
  NTSTATUS Status=MtkAudioServiceSinkOpen(&M->Registration,P,G,S,&O->ServiceGate);
  InterlockedCompareExchange(&M->AddDone,1,0);
  if(Status!=STATUS_SUCCESS||InterlockedCompareExchange(&M->RemoveRequested,0,0)){
-  (void)Remove(M);
+  RemoveOrNotify(O,M);
  }
  return Status;
 }
@@ -176,7 +180,7 @@ static void RemoveMatching(MTK_AUDIO_EXPORT_OWNER *O,PSERVICEGROUP G,PSERVICESIN
  if(!S||KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
  Collection Guard(O);if(!Guard.Entered)return;
  for(auto M=Head(O);M;M=M->Next)if(!InterlockedCompareExchange(&M->Closed,0,0)&&M->Group==G&&M->Original==S)
-  (void)Remove(M);
+  RemoveOrNotify(O,M);
 }
 class Group final:public IServiceGroup {
  Life L;PSERVICEGROUP Target;Channel *ChannelProxy;
@@ -242,6 +246,14 @@ static NTSTATUS DrainMembers(MTK_AUDIO_EXPORT_OWNER *O){
  NTSTATUS S;NTSTATUS Result=STATUS_SUCCESS;
  for(auto M=Head(O);M;M=M->Next){S=Remove(M);if(S!=STATUS_SUCCESS)Result=S;}
  return Result;
+}
+void MtkAudioExportFinishRemovals(MTK_AUDIO_EXPORT_OWNER *O){
+ if(!O||KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+ Collection Guard(O);if(!Guard.Entered)return;
+ // A retiring PortCls sink may still own an exported interface. Finish
+ // member rundown independently of the export count to release that ref.
+ for(auto M=Head(O);M;M=M->Next)
+  if(InterlockedCompareExchange(&M->RemoveRequested,0,0))(void)Remove(M);
 }
 NTSTATUS MtkAudioExportDrainServices(MTK_AUDIO_EXPORT_OWNER *O){
  NTSTATUS S=MtkAudioExportQuiesce(O);if(S!=STATUS_SUCCESS)return S;
