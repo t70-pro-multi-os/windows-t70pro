@@ -153,7 +153,8 @@ Write16(void *Context, uint32_t Offset, uint16_t Value)
     Hw->LastTxEndpoint = Endpoint;
     *Csr |= Hw->TxInjectOnWrite;
     Hw->TxInjectOnWrite = 0;
-    *Csr = (uint16_t)((*Csr & Value & 0x00a6) | (Value & 0x2011));
+    /* TXPKTRDY is read/set: only transmission or a flush clears it. */
+    *Csr = (uint16_t)((*Csr & Value & 0x00a6) | (*Csr & 1) | (Value & 0x2011));
     if (Value & 0x0040) Hw->TxToggle[Endpoint] = 0;
     if (Value & 0x0008) {
       ++Hw->TxFlushes[Endpoint];
@@ -401,6 +402,17 @@ TestAbortAndResetPrecedence(void)
   CHECK(MtkMusbFunctionArmStatusIn(&F.Core, Token, 37) == MtkMusbFunctionOk);
   CompleteStatus(&F.Hw);
 
+  CHECK(Service(&F, true) == MtkMusbFunctionEventControlStatus);
+
+  /* A packet that is no SETUP is dropped and stalled; the link stays up. */
+  Receive(&F.Hw, 0, SetAddress, 0);
+  CHECK(Service(&F, true) == 0 && !(F.Hw.Indexed16[0][TxCsr / 2] & 1) && (F.Hw.LastEp0 & 0x60) == 0x60);
+  CHECK(F.Core.Connected && !F.Core.Faulted);
+  F.Hw.Indexed16[0][TxCsr / 2] |= 0x04;
+  Token = Setup(&F, SetAddress);
+  CHECK(MtkMusbFunctionArmStatusIn(&F.Core, Token, 37) == MtkMusbFunctionOk);
+  CompleteStatus(&F.Hw);
+
   /* Reset arrives between common and endpoint reads. Simulate a new SETUP
    * buffered before service finishes, with the old status IRQ coalesced. */
   F.Hw.ResetWhileReadingTx = 0x04;
@@ -465,7 +477,11 @@ TestBulk(void)
   F.Hw.TxInjectOnWrite = 0x20;
   CHECK(MtkMusbFunctionWriteBulkIn(&F.Core, Bus, Bytes, 4) == MtkMusbFunctionOk);
   CHECK(F.Hw.Indexed16[1][TxCsr / 2] & 0x20);
-  CHECK(MtkMusbFunctionService(&F.Core, true, &F.Events) == MtkMusbFunctionProtocolError);
+  /* A late stall handshake is acknowledged; the loaded packet stays. */
+  CHECK(MtkMusbFunctionWriteBulkIn(&F.Core, Bus, Bytes, 4) == MtkMusbFunctionBusy);
+  CHECK(Service(&F, true) == 0 && (F.Hw.Indexed16[1][TxCsr / 2] & 0x23) == 0x03);
+  CompleteIn(&F.Hw, 1);
+  CHECK(Service(&F, true) == MtkMusbFunctionEventBulkIn);
   CHECK(MtkMusbFunctionConfigureBulk(&F.Core, Bus, false) == MtkMusbFunctionOk);
   CHECK(MtkMusbFunctionConfigureBulk(&F.Core, Bus, true) == MtkMusbFunctionOk);
   Receive(&F.Hw, 1, Bytes, 8);
@@ -473,6 +489,11 @@ TestBulk(void)
   CHECK(MtkMusbFunctionReadBulkOut(&F.Core, Bus, Packet, 512, &Length) ==
         MtkMusbFunctionOk && Length == 8);
   CHECK(F.Hw.Indexed16[1][RxCsr / 2] == 0x40);
+  Receive(&F.Hw, 1, Bytes, 8);
+  CHECK(MtkMusbFunctionReadBulkOut(&F.Core, Bus, Packet, 512, &Length) == MtkMusbFunctionBusy);
+  CHECK(Service(&F, true) == MtkMusbFunctionEventBulkOutReady && !(F.Hw.Indexed16[1][RxCsr / 2] & 0x40));
+  CHECK(MtkMusbFunctionReadBulkOut(&F.Core, Bus, Packet, 512, &Length) ==
+        MtkMusbFunctionOk && Length == 8 && !memcmp(Packet, Bytes, 8));
 
   F.Hw.Registers[IntrUsb] = 0x04;
   F.Hw.Words[IntrTx / 2] = 2;
@@ -577,6 +598,10 @@ TestHalt(void)
    * block halt. No staging write may cancel or re-arm that packet. */
   CHECK(MtkMusbFunctionWriteBulkIn(&F.Core, Bus, NULL, 0) == MtkMusbFunctionOk);
   CHECK(MtkMusbFunctionSetHalt(&F.Core, Bus, 0x81, true) == MtkMusbFunctionBusy);
+  /* CLEAR_FEATURE without a halt restarts at DATA0 and keeps the packet. */
+  F.Hw.TxToggle[1] = 1;
+  CHECK(MtkMusbFunctionSetHalt(&F.Core, Bus, 0x81, false) == MtkMusbFunctionOk);
+  CHECK(!F.Hw.TxToggle[1] && F.Core.BulkInPending && (F.Hw.Indexed16[1][TxCsr / 2] & 1));
   CompleteIn(&F.Hw, 1);
   CHECK(MtkMusbFunctionSetHalt(&F.Core, Bus, 0x81, true) == MtkMusbFunctionBusy);
   CHECK(Service(&F, true) == MtkMusbFunctionEventBulkIn && F.Hw.TxToggle[1] == 1);
@@ -609,16 +634,16 @@ TestHalt(void)
 
   Receive(&F.Hw, 1, Data, 8);
   CHECK(MtkMusbFunctionSetHalt(&F.Core, Bus, 0x01, true) == MtkMusbFunctionBusy);
-  CHECK(MtkMusbFunctionSetHalt(&F.Core, Bus, 0x01, false) == MtkMusbFunctionBusy);
   CHECK(F.Hw.ReceiveLength[1] == 8 && F.Hw.RxToggle == 1);
+  CHECK(MtkMusbFunctionSetHalt(&F.Core, Bus, 0x01, false) == MtkMusbFunctionOk);
+  CHECK(F.Hw.ReceiveLength[1] == 8 && !F.Hw.RxToggle);
   CHECK(MtkMusbFunctionReadBulkOut(&F.Core, Bus, Out, sizeof(Out), &Length) == MtkMusbFunctionOk &&
         Length == 8 && !memcmp(Out, Data, 8));
 
   F.Hw.RxInjectOnWrite = 1; /* An OUT packet races SENDSTALL. */
   CHECK(MtkMusbFunctionSetHalt(&F.Core, Bus, 0x01, true) == MtkMusbFunctionOk);
-  CHECK(!(F.Hw.LastRx & 0x80) && F.Hw.ReceiveLength[1] == 3 && !F.Hw.RxToggle);
+  CHECK(!(F.Hw.LastRx & 0x80) && F.Hw.ReceiveLength[1] == 3 && F.Hw.RxToggle);
   CHECK(MtkMusbFunctionReadBulkOut(&F.Core, Bus, Out, sizeof(Out), &Length) == MtkMusbFunctionHalted);
-  F.Hw.RxToggle = 1;
   F.Hw.Indexed16[1][RxCsr / 2] |= 0x40;
   F.Hw.Words[IntrRx / 2] |= 2;
   CompleteIn(&F.Hw, 2);

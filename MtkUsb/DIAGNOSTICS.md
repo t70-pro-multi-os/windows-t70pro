@@ -30,11 +30,13 @@ registry writes are best effort and retain the existing flush rate limit.
 
 ## Worker and USB-C timing
 
-* MaxXferUs and MaxXferEp: the longest single PIO transfer in the
-  10-second window, and its endpoint (engine status << 24, device
-  address << 16, endpoint address << 8, type). PeakMaxXferUs and
-  PeakXferEp: the same since start. A NAKing OUT endpoint busy waits for
-  its whole slice (bulk 4 ms, interrupt two polls at most).
+* MaxXferUs and MaxXferEp: the longest control transfer or single EP1
+  PIO transfer in the 10-second window, and its endpoint (engine status
+  << 24, device address << 16, endpoint address << 8, type).
+  PeakMaxXferUs and PeakXferEp: the same since start. A control transfer
+  counts from its SETUP packet to its end; the worker serves the other
+  endpoints meanwhile. On EP1 a NAKing OUT endpoint busy waits for its
+  whole slice (bulk 4 ms, interrupt two polls at most).
 * LastPipeFault: where the last of PipeFaults was (site << 28: 1 close,
   2 isochronous retire, 3 receive, 4 open, 5 fault with no URB) and the
   endpoint as above.
@@ -52,6 +54,15 @@ registry writes are best effort and retain the existing flush rate limit.
   went on with the last sample instead of waiting (QueryVbusSource with
   MTK_CHARGER_QUERY_NO_WAIT). A plain port report in that time is kept by
   BAT0 and recorded when the poll ends (MTK_CHARGER_INPUT_NO_WAIT).
+* TcOwnerErrors: steps whose charger query failed. They served the port
+  with the last report.
+* TcI2cRetry, TcI2cStatus: HUSB311 transfers sent again (five attempts,
+  100 us apart, as in the stock driver) and the status of the last failed
+  attempt.
+* TcChipFault: how often FAULT_STATUS was cleared << 8, and every bit seen
+  in it.
+* TcPdRecoveryRun: Type-C error recoveries with this partner. Above
+  four the port stays on Type-C current.
 * TcPdHrAt, TcPdHrError, TcPdHrLog0-7: the Hard Reset that began the
   last run of them, sent or received (state << 24, received << 16,
   valid bit 15, Hard Reset count), LastError then, and the message log

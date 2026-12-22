@@ -206,8 +206,9 @@ MtkMusbFunctionAbortEndpoint(MTK_MUSB_FUNCTION *Core, uint64_t BusToken, uint8_t
 
 /* Addresses: bulk IN/OUT and interrupt IN. SENDSTALL is the halt state;
  * EP0 uses StallControl. Setting halt on an active IN packet or buffered
- * OUT data returns Busy. Drain these before retrying. Clearing resets
- * DATA0 and drops any residual OUT packet that raced setting halt. */
+ * OUT data returns Busy. Drain these before retrying. Clearing always
+ * restarts at DATA0; it keeps loaded packets, except an OUT packet that
+ * raced setting halt. */
 MTK_MUSB_FUNCTION_RESULT
 MtkMusbFunctionGetHalt(MTK_MUSB_FUNCTION *Core, uint64_t BusToken,
                        uint8_t EndpointAddress, bool *Halted);

@@ -25,23 +25,25 @@
 #define USB_TC_PIN_SAMPLE       0x01000000U
 #define USB_TC_PIN_MARKER_MASK  0xFF000000U
 
+/* The idle port is polled: no alert interrupt reaches this driver. */
 #define USB_TC_IDLE_PROBE_MS    2000U
 /* A cable can present Ra before the adapter presents Rd. */
 #define USB_TC_RA_POLL_MS       20U
 #define USB_TC_SOURCE_CHECK_MS  250U
-#define USB_TC_DETACH_MS        500U
+/* A source attaches again within tCCDebounce (200 ms) and tVBUSON (275 ms). */
 #define USB_TC_HOLDOFF_MS       500U
+/* Stock TYPEC_TIMER_PDDEBOUNCE: the open CC pin of a source or of a debug
+ * accessory. */
+#define USB_TC_PD_DEBOUNCE_MS   10U
+/* Stock pe_get_startup_state: error_recovery_once > 4. */
+#define USB_TC_PD_RECOVERIES    4U
 #define USB_TC_DISCHARGE_POLL_MS 20U
 #define USB_TC_ADOPTED_DISCHARGE_MS 3000U
-#define USB_TC_STABLE_SOURCE_MS 5000U
-#define USB_TC_BACKOFF_MIN_MS   1000U
-#define USB_TC_BACKOFF_MAX_MS   30000U
-/* An attached audio or debug accessory is checked this often and released
- * once its CC pins have left its termination for the stock CC debounce
- * (TYPEC_TIMER_CCDEBOUNCE, which stock typec_detach_wait_entry uses for
- * both accessory states). */
+/* An attached accessory is checked this often. An audio accessory is released
+ * once its CC pins have left Ra for the stock TYPEC_TIMER_CCDEBOUNCE
+ * (typec_detach_wait_entry). */
 #define USB_TC_ACCESSORY_POLL_MS 50U
-#define USB_TC_ACCESSORY_DEBOUNCE_MS 200U
+#define USB_TC_ACCESSORY_DEBOUNCE_MS 120U
 
 /* Board access. Register and delay operations return 0 on success. */
 typedef struct {
@@ -76,7 +78,7 @@ typedef enum {
   UsbTcMarkEnable,    /* a sink presented Rd: turn the boost on */
   UsbTcMarkSourcing,  /* VBUS is on for a sink */
   UsbTcMarkRelease,   /* boost off, discharge, sink presentation back */
-  UsbTcMarkFault,     /* a step failed: back off and start over */
+  UsbTcMarkFault,     /* a step failed: start over */
   UsbTcMarkStop,      /* UsbTcStop: D0 exit begins, and again once it is done */
   UsbTcMarkAccessory, /* an audio accessory attached: Rp stays, no VBUS */
   UsbTcMarkSink       /* a source's Rp and VBUS: PD as a sink */
@@ -106,7 +108,8 @@ typedef enum {
   UsbTcAtDisable,
   UsbTcAtCleanup,
   UsbTcAtRestore,
-  UsbTcAtBoostLost,
+  UsbTcAtBoostLost,     /* the charger cleared OTG_CONFIG; detail: REG03 << 8 |
+                           POWER_STATUS */
   UsbTcAtPowerUp,       /* detail: power-up step << 8 | register */
   UsbTcAtVconn,         /* turning VCONN off; detail: step << 8 | register */
   UsbTcAtPd,            /* PD error recovery; status: the engine's reason
@@ -135,12 +138,9 @@ typedef struct {
   uint8_t OtgCleaning;  /* release evidence need not show an attached sink */
   uint8_t Stopping;     /* release and do not start another probe */
   uint8_t Phase;        /* step inside UsbTcReleasing */
-  uint8_t SourceFailed; /* a sink stayed but VBUS failed or never came */
   uint8_t PoweringUp;   /* MtkHusb311TypecPowerUp is running: its writes pass */
   uint8_t NeedPowerUp;  /* run it before the next probe */
   uint8_t VconnLive;    /* counted in VconnOns, not yet in VconnOffs */
-  uint8_t VconnFaultsSeen; /* Husb.VconnFaults already answered with a backoff */
-  uint8_t RxRetried;    /* one RECEIVE_DETECT read retry per probe */
   uint8_t RaWaited;     /* this probe has seen Ra alone */
   uint8_t AccessoryVbus; /* the attached audio accessory supplies VBUS */
   uint8_t PdCapable;    /* Io has the PD transmit path and the clock */
@@ -148,8 +148,10 @@ typedef struct {
   uint8_t PdRecover;    /* the engine asked for a Type-C error recovery */
   uint8_t UrsData;      /* URS can use the direct Type-C route while sinking */
   uint8_t EarlySink;    /* charge as a sink while source power is unavailable */
-  uint32_t RxRetries;
-  uint32_t RxRecovered; /* successful transfers, independent of the value read */
+  uint8_t VbusBefore;   /* VBUS may be from before this attach: SilentSource */
+  uint8_t CcLost;       /* the partner's CC pin read open once */
+  uint8_t RxDeadZone;   /* BMC dead zone: 0 unknown, 1 for a default Rp, 2 on */
+  uint8_t PdRecoveryRun; /* error recoveries since the last detach */
   uint32_t RaWaits;     /* probes, not samples */
   uint32_t RaTimeouts;
   uint32_t RaAttaches;  /* VBUS came up after seeing Ra alone in this probe */
@@ -161,12 +163,10 @@ typedef struct {
   uint32_t SinkInputs;  /* inputs PD set as a sink */
   uint32_t SinkMv, SinkMa; /* the last: 0 mV leaves the Type-C current */
   USB_PD Pd;
-  uint32_t LostMs;
+  uint32_t LostMs;      /* an audio accessory left this long ago */
   uint32_t AudioLostAt; /* first detached audio sample in the current debounce */
   uint8_t AudioDebouncing;
   uint32_t WaitMs;
-  uint32_t StableMs;
-  uint32_t BackoffMs;
   uint32_t Attaches;
   uint32_t Detaches;
   uint32_t Faults;
@@ -206,7 +206,7 @@ uint32_t UsbTcPartner(const USB_TC *Tc);
  * callback can issue a request back to BAT0. */
 int32_t UsbTcEvidence(void *Context, MTK_CHARGER_TCPC_EVIDENCE *Evidence);
 int32_t UsbTcConfirm(void *Context, uint8_t Cc, uint8_t Role);
-void UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input);
+int UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input);
 
 /* The accessory the port serves now. An accessory is None again as soon as
  * its release begins; a stopped machine reports MTK_TYPEC_ACCESSORY_STOPPED. */

@@ -253,13 +253,9 @@ SendHardReset(USB_PD *Pd)
   }
 }
 
-/* RECEIVE_DETECT for the roles now: stock PD_RX_CAP_PE_READY_DFP takes
- * SOP' too while this port powers the cable. */
 static void
-UpdateRx(USB_PD *Pd, int Force)
+SetRx(USB_PD *Pd, uint8_t Rx, int Force)
 {
-  uint8_t Rx = (Pd->VconnOn && (Pd->DataRole == USB_PD_ROLE_DFP)) ? USB_PD_RX_SOP_CABLE : USB_PD_RX_SOP;
-
   if (!Force && (Rx == Pd->RxNow)) {
     return;
   }
@@ -269,6 +265,15 @@ UpdateRx(USB_PD *Pd, int Force)
     return;
   }
   Pd->RxNow = Rx;
+}
+
+/* RECEIVE_DETECT for the roles now: stock PD_RX_CAP_PE_READY_DFP takes
+ * SOP' too while this port powers the cable. */
+static void
+UpdateRx(USB_PD *Pd, int Force)
+{
+  SetRx(Pd, (Pd->VconnOn && (Pd->DataRole == USB_PD_ROLE_DFP)) ? USB_PD_RX_SOP_CABLE : USB_PD_RX_SOP,
+        Force);
 }
 
 static int
@@ -294,6 +299,16 @@ static int
 VbusIs(USB_PD *Pd, int Level)
 {
   return Pd->Io.Vbus(Pd->Io.Context) == Level;
+}
+
+/* vSafe0V, or VBUS merely no longer valid at the stock PD_TIMER_VSAFE0V_TOUT. */
+static int
+VbusSafe0V(USB_PD *Pd, uint32_t Timeout)
+{
+  int Level = Pd->Io.Vbus(Pd->Io.Context);
+
+  return (Level == USB_PD_VBUS_SAFE0V) ||
+         ((Level != USB_PD_VBUS_PRESENT) && Due(Pd, Timeout));
 }
 
 /* Alerts: a received Hard Reset, the transmit result, one received
@@ -444,6 +459,12 @@ SourcePdo(const USB_PD *Pd)
     Pdo &= ~(1U << 25); /* dual-role data */
   }
   return Pdo;
+}
+
+static uint32_t
+SenderResponse(const USB_PD *Pd)
+{
+  return USB_PD_T_SENDER_RESPONSE + (Pd->Revision >= 2U ? USB_PD_T_PD30_RESPONSE : 0U);
 }
 
 static void
@@ -681,7 +702,7 @@ int
 UsbPdRequestRoleSwap(USB_PD *Pd, USB_PD_SWAP_KIND Kind, uint8_t Role, uint32_t NowMs)
 {
   if (!Pd->Contract.Valid || !UsbPdActive(Pd) || !CanRoleSwap(Pd, Kind, Role) ||
-      Pd->SwapResult == UsbPdSwapPending || Pd->Reply != UsbPdReplyNone || UsbPdHoldsVbus(Pd) ||
+      Pd->SwapResult == UsbPdSwapPending || Pd->Reply > UsbPdReplyMessage || UsbPdHoldsVbus(Pd) ||
       (Pd->Revision >= 2U && Source(Pd) && !Pd->Io.SetSinkTx)) return 0;
 
   Pd->SwapQueueDeadline = NowMs + USB_PD_T_ROLE_SWAP_QUEUE;
@@ -981,18 +1002,21 @@ CompletePowerSwap(USB_PD *Pd)
   Enter(Pd, Source(Pd) ? UsbPdSrcStartup : UsbPdSnkStartup);
 }
 
-/* An Accept sent from Ready got its GoodCRC (or did not). */
+/* A reply sent from Ready got its GoodCRC, or failed or was discarded: a Soft
+ * Reset (stock pd_process_tx_failed_discard), and a Hard Reset for the Accept
+ * of a Soft_Reset (PE_STATE_RECV_SOFT_RESET). */
 static void
 FinishReply(USB_PD *Pd)
 {
   uint8_t Reply = Pd->Reply;
 
   Pd->Reply = UsbPdReplyNone;
-  if (Pd->TxResult == 3U) {
-    return;  /* discarded by a message from the partner */
-  }
   if (Pd->TxResult != 1U) {
-    StartSoftReset(Pd, UsbPdErrTxFailed);
+    if (Reply == UsbPdReplySoftReset) {
+      StartHardReset(Pd);
+    } else {
+      StartSoftReset(Pd, UsbPdErrTxFailed);
+    }
     return;
   }
   switch (Reply) {
@@ -1043,7 +1067,16 @@ ReadyStep(USB_PD *Pd)
     }
   }
   if (Pd->RxValid) {
+    /* Stock stays in Ready whatever became of a structured VDM answer
+     * (pd_process_evt_vdm.c pd_process_hw_msg) or of Country_Codes
+     * (PE_STATE_WAIT_TX_SUCCESS_OR_FAILED). */
+    int Wait = !(IsData(Pd, DataVendor) && (Pd->Rx[0] & VDM_STRUCTURED)) &&
+               !IsControl(Pd, CtrlGetCountryCodes);
+
     ReadyMessage(Pd);
+    if (Wait && Pd->TxPending && (Pd->Reply == UsbPdReplyNone)) {
+      Pd->Reply = UsbPdReplyMessage;
+    }
     return;
   }
   if (Pd->TxPending) {
@@ -1093,14 +1126,12 @@ SendRoleSwapStep(USB_PD *Pd)
   }
   if (Pd->TxPending) return;
   if (Pd->TxResult != 1U) {
-    /* If the partner transmitted first, Ready processes its message. */
-    FailRoleSwap(Pd);
-    EnterReady(Pd);
+    StartSoftReset(Pd, UsbPdErrTxFailed);
     return;
   }
   if (!Pd->Step) {
     Pd->Step = 1U;
-    Pd->Deadline = Pd->Now + USB_PD_T_SENDER_RESPONSE;
+    Pd->Deadline = Pd->Now + SenderResponse(Pd);
   }
   if (IsControl(Pd, CtrlAccept)) {
     Pd->RxValid = 0U;
@@ -1375,7 +1406,7 @@ SourceStep(USB_PD *Pd)
     case UsbPdSrcWaitRequest:
       if (!Pd->Entered) {
         Pd->Entered = 1U;
-        Pd->Deadline = Pd->Now + USB_PD_T_SENDER_RESPONSE;
+        Pd->Deadline = Pd->Now + SenderResponse(Pd);
       }
       if (Pd->Step == 1U) {
         /* Accept or Reject on its way. */
@@ -1383,7 +1414,7 @@ SourceStep(USB_PD *Pd)
           return;
         }
         if (Pd->TxResult != 1U) {
-          StartHardReset(Pd);
+          StartSoftReset(Pd, UsbPdErrTxFailed);
           return;
         }
         if (Pd->Request != 0U) {
@@ -1441,7 +1472,7 @@ SourceStep(USB_PD *Pd)
         return;
       }
       if (Pd->TxResult != 1U) {
-        StartHardReset(Pd);
+        StartSoftReset(Pd, UsbPdErrTxFailed);
         return;
       }
       SetContract(Pd, SourcePdo(Pd), Pd->Request, Pd->RequestMv, Pd->RequestMa);
@@ -1451,7 +1482,9 @@ SourceStep(USB_PD *Pd)
       ReadyStep(Pd);
       return;
     case UsbPdSrcDisabled:
-      /* Only a Hard Reset leaves this state. */
+      /* Only a Hard Reset leaves this state, and nothing else is received
+       * (stock PD_RX_CAP_PE_DISABLE). */
+      SetRx(Pd, USB_PD_RX_HARD_RESET, 0);
       Pd->RxValid = 0U;
       return;
     case UsbPdSrcHardReset:
@@ -1492,7 +1525,7 @@ SourceStep(USB_PD *Pd)
         Pd->Deadline = Pd->Now + USB_PD_T_SAFE0V;
       }
       if (Pd->Step == 0U) {
-        if (!VbusIs(Pd, USB_PD_VBUS_SAFE0V)) {
+        if (!VbusSafe0V(Pd, Pd->Deadline)) {
           if (Due(Pd, Pd->Deadline)) {
             Note(Pd, UsbPdErrTimeout, 0x50U);
             ErrorRecovery(Pd);
@@ -1555,13 +1588,18 @@ SinkStep(USB_PD *Pd)
         }
         Pd->RxValid = 0U;
         Pd->HardResetCount = 0U;
+        Pd->SilentSource = 0U;
         Enter(Pd, UsbPdSnkSelectCap);
         return;
       }
       Pd->RxValid = 0U;  /* nothing else before the capabilities */
       if (Due(Pd, Pd->Deadline)) {
         Note(Pd, UsbPdErrTimeout, 0U);
-        StartHardReset(Pd);
+        if (Pd->SilentSource && (Pd->HardResetCount == 0U)) {
+          ErrorRecovery(Pd);
+        } else {
+          StartHardReset(Pd);
+        }
       }
       return;
     case UsbPdSnkSelectCap:
@@ -1599,7 +1637,7 @@ SinkStep(USB_PD *Pd)
           return;
         }
         Pd->Step = 2U;
-        Pd->Deadline = Pd->Now + USB_PD_T_SENDER_RESPONSE;
+        Pd->Deadline = Pd->Now + SenderResponse(Pd);
       }
       if (IsControl(Pd, CtrlAccept)) {
         Pd->RxValid = 0U;
@@ -1667,17 +1705,19 @@ SinkStep(USB_PD *Pd)
       ReadyStep(Pd);
       return;
     case UsbPdSnkDisabled:
-      /* Type-C current only; a Hard Reset starts over. */
+      /* Type-C current only until the source is unplugged: stock
+       * pd_report_typec_only_charger turns reception off. */
       if (!Pd->Entered) {
         Pd->Entered = 1U;
         SinkInput(Pd, 0U, 0U);
       }
+      SetRx(Pd, 0U, 0);
       Pd->RxValid = 0U;
       return;
     case UsbPdSnkToDefault:
       /* Stock pe_snk_transition_to_default with SNK_HRESET_KEEP_DRAW: the
-       * default 500 mA, UFP, VCONN off, then VBUS through vSafe0V and back
-       * (or the timers when the source keeps it). */
+       * default 500 mA, UFP, VCONN off, then VBUS through vSafe0V and back;
+       * a source that does not cycle it gets the next Hard Reset. */
       Pd->RxValid = 0U;
       if (!Pd->Entered) {
         Pd->Entered = 1U;
@@ -1696,17 +1736,19 @@ SinkStep(USB_PD *Pd)
         }
         Pd->Deadline = Pd->Now + USB_PD_T_HARD_RESET_SAFE0V;
       }
-      if (Pd->Step == 0U) {
-        if (!VbusIs(Pd, USB_PD_VBUS_SAFE0V) && !Due(Pd, Pd->Deadline)) {
-          return;
-        }
+      /* CONFIG_USB_PD_RETRY_HRESET: a source that keeps VBUS on or does not
+       * bring it back gets the next Hard Reset (pd_process_timer_msg). */
+      if ((Pd->Step == 0U) &&
+          VbusSafe0V(Pd, Pd->Deadline - USB_PD_T_HARD_RESET_SAFE0V + USB_PD_T_SAFE0V)) {
         Pd->Step = 1U;
         Pd->Deadline = Pd->Now + USB_PD_T_HARD_RESET_SAFE5V;
       }
-      if (!VbusIs(Pd, USB_PD_VBUS_PRESENT) && !Due(Pd, Pd->Deadline)) {
-        return;
+      if ((Pd->Step == 1U) && VbusIs(Pd, USB_PD_VBUS_PRESENT)) {
+        Enter(Pd, UsbPdSnkStartup);
+      } else if (Due(Pd, Pd->Deadline)) {
+        Note(Pd, UsbPdErrTimeout, 3U + Pd->Step);
+        StartHardReset(Pd);
       }
-      Enter(Pd, UsbPdSnkStartup);
       return;
     default:
       return;
@@ -1737,7 +1779,7 @@ SwapStep(USB_PD *Pd)
         Pd->Deadline = Pd->Now + USB_PD_T_SAFE0V;
       }
       if (Pd->Step == 1U) {
-        if (!VbusIs(Pd, USB_PD_VBUS_SAFE0V)) {
+        if (!VbusSafe0V(Pd, Pd->Deadline)) {
           if (Due(Pd, Pd->Deadline)) {
             Note(Pd, UsbPdErrTimeout, CtrlPrSwap);
             ErrorRecovery(Pd);
@@ -1942,7 +1984,7 @@ SoftResetStep(USB_PD *Pd)
       return;
     }
     Pd->Step = 2U;
-    Pd->Deadline = Pd->Now + USB_PD_T_SENDER_RESPONSE;
+    Pd->Deadline = Pd->Now + SenderResponse(Pd);
   }
   if (IsControl(Pd, CtrlAccept)) {
     Pd->RxValid = 0U;
@@ -1993,6 +2035,7 @@ UsbPdStart(USB_PD *Pd, uint8_t PowerRole, uint8_t VconnOn, uint32_t Caps, uint32
   Pd->SinkTx = 0U;
   Pd->RxNow = 0U;
   Pd->CapMismatch = 0U;
+  Pd->SilentSource = 0U;
   Pd->SourceCount = 0U;
   Pd->Request = Pd->RequestMv = Pd->RequestMa = 0U;
   Pd->Contract.Valid = 0U;
@@ -2126,10 +2169,12 @@ UsbPdStep(USB_PD *Pd, uint32_t NowMs)
       Enter(Pd, UsbPdSnkToDefault);
     }
   } else if (IsControl(Pd, CtrlSoftReset) && TakesSoftReset(Pd->State)) {
-    /* Soft_Reset from the partner: Ready accepts it. */
+    /* Soft_Reset from the partner: Ready accepts it, and whatever reply was
+     * on its way is void. */
     FailRoleSwap(Pd);
     EnterReady(Pd);
     Pd->Entered = 1U;
+    Pd->Reply = UsbPdReplyNone;
   }
   if (Pd->SwapResult == UsbPdSwapPending && Pd->State != UsbPdSendRoleSwap &&
       !UsbPdPowerSwapInProgress(Pd) && Due(Pd, Pd->SwapQueueDeadline)) {

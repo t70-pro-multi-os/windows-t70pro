@@ -51,6 +51,7 @@ typedef struct {
   int FailRxData, OverflowDuringRead;
   int FailSetRoles;
   int Silent;             /* no transmit result at all */
+  int DiscardNext;        /* the source starts a message first */
   /* Port */
   uint8_t RxDetect, PowerRole, DataRole, Presented;
   int Boost, Vconn, VconnCalls, PartnerVbus, ErrorRecoveries, SinkTxOk;
@@ -67,12 +68,12 @@ typedef struct {
   int VconnSwapOn;
   uint8_t NextId, CableId;
   int LastOurId;
-  uint32_t Rdo, Caps[7];
+  uint32_t Rdo, Caps[7], PsRdyDelay;
   unsigned CapsCount;
   unsigned Sent;          /* messages from the port */
   MSG Last, Log[64];
   unsigned Logged;
-  unsigned CapsSeen, Accepts, PsRdys, Rejects, HardResets, Discovers, SvidsAsked, CableAsked;
+  unsigned CapsSeen, Accepts, PsRdys, Rejects, HardResets, SoftResets, Discovers, SvidsAsked, CableAsked;
   unsigned EnterModes, Bist;
 } SIM;
 
@@ -142,7 +143,9 @@ Deliver(void)
     if ((int32_t)(S.Now - S.Queue[I].At) < 0) {
       continue;
     }
-    if (S.Queue[I].Frame == 5U) {
+    if ((S.RxDetect & (1U << S.Queue[I].Frame)) == 0U) {
+      /* RECEIVE_DETECT is off for this frame: no GoodCRC, no alert. */
+    } else if (S.Queue[I].Frame == 5U) {
       S.Alert |= ALERT_HRST;
       S.RxDetect = 0U;  /* the TCPC clears RECEIVE_DETECT */
       S.LastOurId = -1;
@@ -213,7 +216,11 @@ PartnerReceives(const MSG *M)
       case 13:
         S.LastOurId = 0;
         S.NextId = 0U;
+        S.SoftResets++;
         Queue(2U, 3U, 0U, 0);
+        if (S.Kind == PartnerCharger && S.CapsCount) {
+          Queue(20U, 1U, (uint8_t)S.CapsCount, S.Caps);
+        }
         return;
       default:
         return;
@@ -240,7 +247,7 @@ PartnerReceives(const MSG *M)
         Queue(3U, 12U, 0U, 0);
       } else {
         Queue(3U, 3U, 0U, 0);
-        Queue(40U, 6U, 0U, 0);
+        Queue(S.PsRdyDelay ? S.PsRdyDelay : 40U, 6U, 0U, 0);
       }
       return;
     case 3:
@@ -365,6 +372,11 @@ WriteTcpc(void *Context, uint8_t Register, uint8_t Length, const uint8_t *Bytes)
     S.CableAsked++;
   }
   if (S.Silent) {
+    return 0;
+  }
+  if (S.DiscardNext) {
+    S.DiscardNext = 0;
+    S.Alert |= ALERT_TX_DISC;
     return 0;
   }
   if (S.RxFull || (Type == 0U && !S.Ack) || (Type == 1U && !S.CableAck)) {
@@ -601,7 +613,7 @@ TestNonPdSink(void)
   Run(USB_PD_CAPS_COUNT * (USB_PD_T_SOURCE_CAP + 10U) + 500U);
   CHECK(Pd.State == UsbPdSrcDisabled);
   CHECK(Pd.CapsSent == USB_PD_CAPS_COUNT + 1U && Pd.HardResetsSent == 0U);
-  CHECK(S.CableAsked == 0U && S.RxDetect == USB_PD_RX_SOP);
+  CHECK(S.CableAsked == 0U && S.RxDetect == USB_PD_RX_HARD_RESET);
   CHECK(S.Boost == 1 && S.ErrorRecoveries == 0 && !Pd.Contract.Valid);
   CHECK(Run(200U) == USB_PD_POLL_IDLE_MS);
   /* A message in Disabled is not answered. */
@@ -797,7 +809,7 @@ TestChargerSink(void)
   StartSink();
   Run(8000U);
   CHECK(Pd.State == UsbPdSnkDisabled && Pd.HardResetsSent == USB_PD_HARD_RESET_COUNT + 1U);
-  CHECK(S.InputMv == 0U && S.InputMa == 0U && S.ErrorRecoveries == 0);
+  CHECK(S.InputMv == 0U && S.InputMa == 0U && S.ErrorRecoveries == 0 && S.RxDetect == 0U);
   /* Later Hard Resets of the run keep the first one's cause. */
   CHECK(Pd.HardResetAt == (((uint32_t)UsbPdSnkWaitCaps << 24) | 0x8001U));
   CHECK(Pd.HardResetError == (((uint32_t)UsbPdSnkWaitCaps << 24) | ((uint32_t)UsbPdErrTimeout << 16)));
@@ -828,6 +840,86 @@ TestChargerSink(void)
   ChargerCaps(1U);
   RunUntil(SnkReady, 600U);
   CHECK(!(S.Rdo & (1U << 26)) && (S.Rdo & 0x3FFU) == ((S.Rdo >> 10) & 0x3FFU) && S.InputMa == 1000U);
+}
+
+static int SinkHardReset(void) { return S.HardResets != 0U; }
+static int SinkThirdReset(void) { return S.HardResets == 3U; }
+
+/* The sink timers of the stock tcpc_class.ko (tcpc_timer_desc) and what
+ * pd_process_evt_snk.c does when they run out. */
+static void
+TestSinkTimers(void)
+{
+  uint32_t First, Took;
+
+  /* SINK_WAIT_CAP 772 ms: a charger that offers late is not reset. */
+  Reset(PartnerCharger, 2U, 0);
+  S.CapsCount = 1U;
+  S.Caps[0] = 0x0801912CU;
+  StartSink();
+  ChargerCaps(740U);
+  Took = RunUntil(SnkReady, 900U);
+  CHECK(Took >= 740U && !S.HardResets);
+  /* PS_TRANSITION 870 ms, from Accept to PS_RDY. */
+  S.PsRdyDelay = 840U;
+  ChargerCaps(1U);
+  RunToContract(2U, 950U);
+  CHECK(!S.HardResets && Pd.Contract.Valid);
+  S.PsRdyDelay = 1200U;
+  ChargerCaps(1U);
+  Took = RunUntil(SinkHardReset, 1000U);
+  CHECK(Took >= 870U && Took < 900U);
+
+  /* No capabilities: the first Hard Reset comes after 772 ms. A charger that
+   * keeps VBUS on gets the next one after HARD_RESET_SAFE0V (685 ms), three
+   * in all, and then Type-C power (CONFIG_USB_PD_RETRY_HRESET). */
+  Reset(PartnerCharger, 2U, 0);
+  S.Ack = 0;
+  StartSink();
+  Took = RunUntil(SinkHardReset, 900U);
+  CHECK(Took >= 772U && Took < 800U);
+  First = S.Now;
+  Run(2U * (USB_PD_T_HARD_RESET_SAFE0V + USB_PD_T_PS_HARD_RESET) + 40U);
+  CHECK(S.HardResets == USB_PD_HARD_RESET_COUNT + 1U && S.Now - First < 1500U);
+  Run(800U);
+  CHECK(Pd.State == UsbPdSnkDisabled && S.HardResets == USB_PD_HARD_RESET_COUNT + 1U);
+  CHECK(!S.ErrorRecoveries && !UsbPdHoldsVbus(&Pd) && S.RxDetect == 0U);
+
+  /* VBUS went away for the Hard Reset and never came back: 1275 ms. */
+  Reset(PartnerCharger, 2U, 0);
+  StartSink();
+  RunUntil(SinkHardReset, 900U);
+  Run(1200U);
+  CHECK(S.HardResets == 1U && Pd.State == UsbPdSnkToDefault);
+  Run(200U);
+  CHECK(S.HardResets == 2U);
+  /* It does come back and still offers nothing: Type-C power, and reception
+   * off (stock pd_report_typec_only_charger). */
+  S.PartnerVbus = 1;
+  RunUntil(SinkThirdReset, 1500U);
+  Run(100U);
+  S.PartnerVbus = 1;
+  Run(100U);
+  CHECK(Pd.State == UsbPdSnkWaitCaps && S.RxDetect == USB_PD_RX_SOP);
+  Run(800U);
+  CHECK(Pd.State == UsbPdSnkDisabled && S.HardResets == 3U && S.RxDetect == 0U);
+
+  /* A source the driver found on VBUS has spent its capabilities: attach
+   * again instead of the first Hard Reset. */
+  Reset(PartnerCharger, 2U, 0);
+  StartSink();
+  Pd.SilentSource = 1U;
+  Run(790U);
+  CHECK(S.ErrorRecoveries == 1 && !S.HardResets && Pd.State == UsbPdErrorRecovery);
+  /* One that does offer is an ordinary source from there on. */
+  Reset(PartnerCharger, 2U, 0);
+  S.CapsCount = 1U;
+  S.Caps[0] = 0x0801912CU;
+  StartSink();
+  Pd.SilentSource = 1U;
+  ChargerCaps(100U);
+  RunUntil(SnkReady, 400U);
+  CHECK(!Pd.SilentSource && !S.ErrorRecoveries);
 }
 
 static void
@@ -1246,6 +1338,110 @@ TestLocalPowerSwap(void)
   CHECK(Pd.SwapResult == UsbPdSwapFailed && !S.Boost);
 }
 
+static void
+StepTo(USB_PD_STATE State)
+{
+  while (Pd.State != State) {
+    Deliver();
+    S.Now += UsbPdStep(&Pd, S.Now);
+    CHECK(S.Now < 100000U);
+  }
+}
+
+/* A message that fails or is discarded (stock pd_process_tx_failed_discard):
+ * a Soft Reset, a Hard Reset for the Accept of a Soft_Reset, and nothing for
+ * the answer to a structured VDM. VBUS stays on for a Soft Reset. */
+static void
+TestDiscards(void)
+{
+  unsigned I;
+
+  /* The Request of a sink in a contract: discarded by the TCPC, by a repeat
+   * of the capabilities (our GoodCRC was lost), by another message. */
+  for (I = 0U; I < 3U; ++I) {
+    StartDataSink(2U);
+    ChargerCaps(1U);
+    if (I == 0U) S.DiscardNext = 1;
+    else S.Silent = 1;
+    StepTo(UsbPdSnkSelectCap);
+    S.Silent = 0;
+    if (I == 1U) {
+      S.NextId = (uint8_t)((S.NextId - 1U) & 7U);
+      ChargerCaps(1U);
+    } else if (I == 2U) {
+      Queue(1U, 8U, 0U, 0);
+    }
+    RunToContract(2U, 300U);
+    CHECK(S.SoftResets == 1U && Pd.SoftResets == 1U && !S.HardResets && Pd.TxDiscarded == 1U);
+    Run(300U);
+    CHECK(Pd.State == UsbPdSnkReady && Pd.Contracts == 2U && S.SoftResets == 1U && !S.HardResets);
+  }
+
+  /* As a source: an answer from Ready, the Accept of a Request, PS_RDY. */
+  for (I = 0U; I < 3U; ++I) {
+    StartPowerSource();
+    Queue(1U, 8U, 0U, 0);
+    if (I == 0U) {
+      S.DiscardNext = 1;
+      Run(20U);
+      CHECK(S.SoftResets == 1U && !S.DiscardNext);
+    } else {
+      Run(20U);
+      Queue(1U, 7U, 0U, 0);
+      StepTo(I == 1U ? UsbPdSrcWaitRequest : UsbPdSrcTransition);
+      S.DiscardNext = 1;
+    }
+    RunToContract(2U, 400U);
+    CHECK(S.SoftResets == 1U && !S.HardResets && S.Boost && S.VbusOffAt == 0U && !S.DiscardNext);
+  }
+
+  /* A swap request: the swap fails and the contract is made again. */
+  StartDataSink(2U);
+  S.SinkTxOk = 1;
+  S.DiscardNext = 1;
+  CHECK(UsbPdRequestRoleSwap(&Pd, UsbPdDataRoleSwap, USB_PD_ROLE_DFP, S.Now));
+  RunToContract(2U, 300U);
+  CHECK(Pd.SwapResult == UsbPdSwapFailed && Pd.DataRole == USB_PD_ROLE_UFP &&
+        S.SoftResets == 1U && !S.HardResets);
+
+  /* The Accept of a Soft_Reset. */
+  StartPowerSource();
+  S.NextId = 0U;
+  S.LastOurId = -1;
+  S.DiscardNext = 1;
+  Queue(1U, 13U, 0U, 0);
+  Run(20U);
+  CHECK(S.HardResets == 1U && !S.SoftResets && !S.DiscardNext);
+  RunUntil(SrcReady, 3000U);
+
+  /* The answer to Discover Identity. */
+  StartPowerSource();
+  {
+    uint32_t Vdm = 0xFF008001U | (1U << 13);
+
+    S.DiscardNext = 1;
+    Queue(1U, 15U, 1U, &Vdm);
+    Run(100U);
+    CHECK(!S.DiscardNext && Pd.State == UsbPdSrcReady && !S.SoftResets && !S.HardResets &&
+          Pd.Contract.Valid && Pd.TxDiscarded == 1U);
+  }
+
+  /* The partner's Soft_Reset voids an answer that still waits: it gets its
+   * Accept and no Soft_Reset from this port. */
+  StartPowerSource();
+  S.Silent = 1;
+  Queue(1U, 8U, 0U, 0);
+  Run(12U);
+  CHECK(Pd.Reply == UsbPdReplyMessage && Pd.TxPending);
+  S.Silent = 0;
+  S.NextId = 0U;
+  S.LastOurId = -1;
+  I = S.Accepts;
+  Queue(0U, 13U, 0U, 0);
+  RunToContract(2U, 400U);
+  CHECK(S.Accepts == I + 2U && !S.SoftResets && !S.HardResets && Pd.SoftResets == 1U);
+}
+
 /* PD 3.0 requests answered from the stock data; PD 2.0 gets Reject. */
 static void
 TestPd3Requests(void)
@@ -1370,9 +1566,11 @@ main(void)
   TestSourceHardReset();
   TestDetachMidNegotiation();
   TestChargerSink();
+  TestSinkTimers();
   TestSwapsAndResets();
   TestLocalDataSwap();
   TestLocalPowerSwap();
+  TestDiscards();
   TestPd3Requests();
   TestIoErrors();
   printf("USB PD engine: %u checks passed (alternate mode adapter, sinks without PD, "

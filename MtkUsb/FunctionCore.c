@@ -375,9 +375,10 @@ ReadSetup(MTK_MUSB_FUNCTION *Core, MTK_MUSB_FUNCTION_EVENTS *Events)
     if (!Count && (Events->Flags & MtkMusbFunctionEventControlAborted))
       return Write16(Core, RegTxCsr, Csr0ServiceRx | Csr0SentStall) ?
              MtkMusbFunctionOk : IoError(Core);
-    if (!Write16(Core, RegTxCsr, Csr0ServiceRx | Csr0SendStall | Csr0SentStall))
-      return IoError(Core);
-    return MtkMusbFunctionProtocolError;
+    /* Not a SETUP: stock reports it and goes on (musb_g_ep0_irq). A protocol
+     * stall lasts until the next SETUP (USB 2.0 8.5.3.4). */
+    return Write16(Core, RegTxCsr, Csr0ServiceRx | Csr0SendStall | Csr0SentStall) ?
+           MtkMusbFunctionOk : IoError(Core);
   }
   if (!ReadFifo(Core, RegFifo0, Events->Setup, Count) || Core->SetupToken == UINT64_MAX)
     return IoError(Core);
@@ -492,7 +493,10 @@ ServiceIn(MTK_MUSB_FUNCTION *Core, uint8_t Ep, bool *Pending, uint32_t Event,
       return IoError(Core);
     return MtkMusbFunctionOk;
   }
-  if (Csr & (TxSentStall | TxIncomplete)) return MtkMusbFunctionProtocolError;
+  if (Csr & TxIncomplete) return MtkMusbFunctionProtocolError;
+  /* A handshake that raced clearing the halt (stock musb_g_tx). */
+  if ((Csr & TxSentStall) &&
+      !Write16(Core, RegTxCsr, TxMode | (TxWzc & ~TxSentStall))) return IoError(Core);
   if (!(Csr & (TxReady | TxNotEmpty))) {
     /* A host IN while unarmed NAKs. Retire only UNDERRUN, preserving
      * other WZC bits and leaving the toggle alone. */
@@ -518,8 +522,8 @@ ServiceBulkOut(MTK_MUSB_FUNCTION *Core, MTK_MUSB_FUNCTION_EVENTS *Events)
       return IoError(Core);
     return MtkMusbFunctionOk;
   }
-  if (Csr & (RxSentStall | RxOverrun | RxDataError | RxIncomplete))
-    return MtkMusbFunctionProtocolError;
+  if (Csr & (RxOverrun | RxDataError | RxIncomplete)) return MtkMusbFunctionProtocolError;
+  if ((Csr & RxSentStall) && !Write16(Core, RegRxCsr, RxWzc & ~RxSentStall)) return IoError(Core);
   if (Csr & RxReady) Events->Flags |= MtkMusbFunctionEventBulkOutReady;
   return MtkMusbFunctionOk;
 }
@@ -830,8 +834,8 @@ WriteInPacket(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address,
   Pending = Interrupt ? &Core->InterruptInPending : &Core->BulkInPending;
   if (Length > MaxPacket) return MtkMusbFunctionInvalid;
   if (Csr & TxSendStall) return MtkMusbFunctionHalted;
-  if (Csr & (TxSentStall | TxIncomplete)) return MtkMusbFunctionProtocolError;
-  if (*Pending || (Csr & (TxReady | TxNotEmpty))) return MtkMusbFunctionBusy;
+  if (Csr & TxIncomplete) return MtkMusbFunctionProtocolError;
+  if (*Pending || (Csr & (TxReady | TxNotEmpty | TxSentStall))) return MtkMusbFunctionBusy;
   if (!WriteFifo(Core, Interrupt ? RegFifo2 : RegFifo1, Data, Length) ||
       !Write16(Core, RegTxCsr, TxMode | TxReady | (TxWzc & ~TxUnderrun))) return IoError(Core);
   *Pending = true;
@@ -856,9 +860,8 @@ MtkMusbFunctionReadBulkOut(MTK_MUSB_FUNCTION *Core, uint64_t Token,
   Result = EndpointAccess(Core, Token, MTK_MUSB_FUNCTION_BULK_OUT, false, &Csr);
   if (Result != MtkMusbFunctionOk) return Result;
   if (Csr & RxSendStall) return MtkMusbFunctionHalted;
-  if (Csr & (RxSentStall | RxOverrun | RxDataError | RxIncomplete))
-    return MtkMusbFunctionProtocolError;
-  if (!(Csr & RxReady)) return MtkMusbFunctionBusy;
+  if (Csr & (RxOverrun | RxDataError | RxIncomplete)) return MtkMusbFunctionProtocolError;
+  if (!(Csr & RxReady) || (Csr & RxSentStall)) return MtkMusbFunctionBusy;
   if (!ReadCsr(Core, RegRxCount, &Count)) return IoError(Core);
   if (Count > Core->BulkPacket) return MtkMusbFunctionProtocolError;
   if (Capacity < Count) {
@@ -922,20 +925,22 @@ MtkMusbFunctionSetHalt(MTK_MUSB_FUNCTION *Core, uint64_t Token, uint8_t Address,
   if (In) {
     bool Pending = Address == MTK_MUSB_FUNCTION_INTERRUPT_IN ?
                    Core->InterruptInPending : Core->BulkInPending;
-    if (Pending || (Csr & (TxReady | TxNotEmpty))) return MtkMusbFunctionBusy;
+    if (Halted && (Pending || (Csr & (TxReady | TxNotEmpty)))) return MtkMusbFunctionBusy;
     Offset = RegTxCsr;
     Command = TxMode | (Halted ? TxSendStall | TxWzc :
                                   TxClearToggle | (TxWzc & ~TxSentStall));
   } else {
     /* A packet that raced SENDSTALL can remain buffered while halted.
      * Discard it on clear; a live, unhalted packet belongs to its reader. */
-    if (!WasHalted && (Csr & (RxReady | RxFull))) return MtkMusbFunctionBusy;
+    if (Halted && (Csr & (RxReady | RxFull))) return MtkMusbFunctionBusy;
     Offset = RegRxCsr;
     Command = Halted ? RxSendStall | RxWzc :
-                       RxClearToggle | RxFlush | (RxWzc & ~RxSentStall);
+                       RxClearToggle | (WasHalted ? RxFlush : 0) | (RxWzc & ~RxSentStall);
   }
 
-  /* SENDSTALL is persistent; SENTSTALL is WZC. Only clear resets DATA0.
+  /* A host clears a halt that is not set to restart at DATA0, with packets
+   * still loaded: stock service_zero_data_request always grants it.
+   * SENDSTALL is persistent; SENTSTALL is WZC. Only clear resets DATA0.
    * Pulse the command once and verify the persistent bit independently. */
   if (!Write16(Core, Offset, Command) || !ReadCsr(Core, Offset, &Csr) ||
       ((Csr & Stall) != 0) != Halted) return IoError(Core);

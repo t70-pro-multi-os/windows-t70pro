@@ -19,19 +19,17 @@
 #define TC_STEP_MS    MTK_HUSB311_TYPEC_SAMPLE_PERIOD_MS
 /* Input level of GPIO48 (byte 0) and GPIO86 (byte 1) in a USB0.MOTP sample. */
 #define TC_PIN_LEVELS 0x0101U
-/* Vendor alert events that only report a CC or power-state change: wake-up
- * from auto idle (bit 0) and Ra detach (bit 5). The stock driver clears them
- * from its alert handler; nothing here has one, so they are cleared by
- * polling before the core reads the alerts, and the core clears them too
- * (MTK_HUSB311_TYPEC_OPTION_CC_EVENTS). Other vendor bits stay refused. */
-#define TC_VENDOR_EVENTS MTK_HUSB311_TYPEC_VENDOR_CC_EVENTS
-#define TC_HUSB_OPTIONS (MTK_HUSB311_TYPEC_OPTION_VCONN | MTK_HUSB311_TYPEC_OPTION_CC_EVENTS | \
+#define TC_HUSB_OPTIONS (MTK_HUSB311_TYPEC_OPTION_VCONN | MTK_HUSB311_TYPEC_OPTION_RUNTIME | \
                          MTK_HUSB311_TYPEC_OPTION_ACCESSORY)
 /* The TCPCI message registers the PD engine writes. */
 #define TC_REG_ALERT       MTK_HUSB311_TYPEC_REG_ALERT
 #define TC_REG_TRANSMIT    0x50U
 #define TC_REG_TX_BUFFER   0x51U
 #define TC_PD_ALERTS       MTK_HUSB311_TYPEC_ALERT_PD_MASK
+#define TC_PD_RX_ALERTS    ((uint16_t)(TC_PD_ALERTS & ~MTK_HUSB311_TYPEC_ALERT_TX_RESULT_MASK))
+/* The BMC receiver dead zone (stock HUSB311_REG_BMCIO_RXDZSEL and _RXDZEN). */
+#define TC_REG_RXDZ_SEL    0x93U
+#define TC_REG_RXDZ_EN     0xAFU
 
 typedef struct {
   uint8_t TcpcControl;
@@ -224,30 +222,17 @@ UsbTcGetAccessory(const USB_TC *Tc, USB_TC_ACCESSORY *Accessory)
 }
 
 static uint32_t
-TcBackoff(USB_TC *Tc)
-{
-  if (Tc->BackoffMs < USB_TC_BACKOFF_MIN_MS) {
-    Tc->BackoffMs = USB_TC_BACKOFF_MIN_MS;
-  } else if (Tc->BackoffMs > USB_TC_BACKOFF_MAX_MS / 2U) {
-    Tc->BackoffMs = USB_TC_BACKOFF_MAX_MS;
-  } else {
-    Tc->BackoffMs *= 2U;
-  }
-  return Tc->BackoffMs;
-}
-
-static uint32_t
 TcFault(USB_TC *Tc)
 {
   TcMark(Tc, UsbTcMarkFault);
   Tc->Faults++;
   Tc->NeedPowerUp = 1U;
   Tc->State = UsbTcFaulted;
-  return TcBackoff(Tc);
+  return USB_TC_IDLE_PROBE_MS;
 }
 
-/* HUSB311 core callbacks. Same register access as the firmware adapter:
- * no PD transmit, reset, discharge or command register is reachable. */
+/* HUSB311 core callbacks. As in the firmware adapter no PD transmit, reset or
+ * command register is reachable; here faults can be cleared as well. */
 static MTK_HUSB311_TYPEC_STATUS
 TcHusbRead(void *Context, MTK_HUSB311_U8 Register, MTK_HUSB311_U8 Length,
            MTK_HUSB311_U8 *Bytes)
@@ -255,29 +240,14 @@ TcHusbRead(void *Context, MTK_HUSB311_U8 Register, MTK_HUSB311_U8 Length,
   USB_TC *Tc = (USB_TC *)Context;
 
   if ((Tc == 0) || (Bytes == 0) || (Length == 0U)) return MtkHusb311TypecInvalid;
-  if (!TcReadTcpc(Tc, Register, Length, Bytes)) return MtkHusb311TypecSuccess;
-
-  /* Only retry the read-only RX check while waiting for Rd. The SPB
-   * adapter closes a failed target, so the next read opens it afresh.
-   * The core still checks the returned byte and all source guards. */
-  if ((Register != TC_REG_RX) || (Length != 1U) || Tc->Stopping || Tc->RxRetried ||
-      (Tc->State != UsbTcProbing) || (Tc->Husb.State != MtkHusb311TypecStatePreparing) ||
-      !Tc->Husb.ProbeWaitingForAttach || (Tc->Husb.Diagnostic.Step != 12U)) {
-    return MtkHusb311TypecIoError;
-  }
-  Tc->RxRetried = 1U;
-  if (Tc->Io.DelayMs(Tc->Io.Context, TC_STEP_MS)) return MtkHusb311TypecIoError;
-  Tc->RxRetries++;
-  if (TcReadTcpc(Tc, Register, Length, Bytes)) return MtkHusb311TypecIoError;
-  Tc->RxRecovered++;
-  return MtkHusb311TypecSuccess;
+  return TcReadTcpc(Tc, Register, Length, Bytes) ? MtkHusb311TypecIoError : MtkHusb311TypecSuccess;
 }
 
 /* The stock start-up writes of MtkHusb311TypecPowerUp, admitted only while it
  * runs: the run values, the event bytes written back as read (write one to
- * clear), VCONN and BIST off. The firmware adapter admits the same set
- * (MusbHandoffDxe PowerUpTcpcWrite). Returns 1 for a read/modify/write, 0 for
- * a plain write, -1 for anything else. */
+ * clear), VCONN, BIST and PD reception off. The firmware adapter admits the
+ * same set but the last (MusbHandoffDxe PowerUpTcpcWrite). Returns 1 for a
+ * read/modify/write, 0 for a plain write, -1 for anything else. */
 static int
 TcPowerUpWrite(uint8_t Register, uint8_t Mask, uint8_t Value)
 {
@@ -292,6 +262,8 @@ TcPowerUpWrite(uint8_t Register, uint8_t Mask, uint8_t Value)
       return (Mask == 0xFFU && Value == MTK_HUSB311_TYPEC_VCONN_CLIMIT_RUN) ? 0 : -1;
     case MTK_HUSB311_TYPEC_REG_COMMAND:
       return (Mask == 0xFFU && Value == MTK_HUSB311_TYPEC_CMD_ENABLE_VBUS_DETECT) ? 0 : -1;
+    case TC_REG_RX:
+      return (Mask == 0xFFU && Value == 0U) ? 0 : -1;
     case MTK_HUSB311_TYPEC_REG_FAULT_STATUS:
     case MTK_HUSB311_TYPEC_REG_ALERT:
     case MTK_HUSB311_TYPEC_REG_ALERT_HIGH:
@@ -324,26 +296,27 @@ TcHusbUpdate(void *Context, MTK_HUSB311_U8 Register, MTK_HUSB311_U8 Mask,
       MtkHusb311TypecIoError : MtkHusb311TypecSuccess;
   }
   if ((Register == MTK_HUSB311_TYPEC_REG_VENDOR_ALERT) ||
+      (Register == MTK_HUSB311_TYPEC_REG_ALERT_HIGH) ||
       (Register == MTK_HUSB311_TYPEC_REG_FAULT_STATUS)) {
-    /* A literal write-one-to-clear of the requested event bits only: VBUS_80
-     * and the CC events, or the VCONN over-current fault once VCONN is off. */
+    /* A literal write-one-to-clear of the bits just read. */
     if ((Mask == 0U) || (Value != Mask) ||
-        ((Register == MTK_HUSB311_TYPEC_REG_VENDOR_ALERT) &&
-         ((Value & (uint8_t)~(MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK | TC_VENDOR_EVENTS)) != 0U)) ||
-        ((Register == MTK_HUSB311_TYPEC_REG_FAULT_STATUS) &&
-         (Value != MTK_HUSB311_TYPEC_FAULT_VCONN_OC_MASK))) {
+        ((Register == MTK_HUSB311_TYPEC_REG_ALERT_HIGH) &&
+         (Value != (MTK_HUSB311_TYPEC_ALERT_FAULT_MASK >> 8)))) {
       return MtkHusb311TypecInvalid;
     }
     return Tc->Io.WriteTcpc(Tc->Io.Context, Register, Value) ?
       MtkHusb311TypecIoError : MtkHusb311TypecSuccess;
   }
   /* Masked updates: role, header and RX detection; for a VCONN source the
-   * plug orientation, VCONN, and auto idle between the two stock values. */
+   * plug orientation, VCONN, and auto idle between the two stock values; the
+   * discharge off after a VCONN over-voltage. */
   if ((Mask == 0U) || ((Value & (uint8_t)~Mask) != 0U) ||
       ((Register != TC_REG_ROLE) && (Register != TC_REG_HEADER) &&
        (Register != TC_REG_RX) &&
        ((Register != TC_REG_TCPC) || (Mask != MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK)) &&
        ((Register != TC_REG_POWER_CONTROL) || (Mask != MTK_HUSB311_TYPEC_POWER_VCONN_MASK)) &&
+       ((Register != MTK_HUSB311_TYPEC_REG_BMC_CTRL) ||
+        (Mask != MTK_HUSB311_TYPEC_BMC_DISCHARGE_MASK) || (Value != 0U)) &&
        ((Register != MTK_HUSB311_TYPEC_REG_IDLE_CTRL) ||
         (Mask != MTK_HUSB311_TYPEC_IDLE_AUTO_MASK)))) {
     return MtkHusb311TypecInvalid;
@@ -442,14 +415,15 @@ TcCanSuspendSink(const USB_TC *Tc)
   return Tc->Supply && (Tc->Supply->Sink.Features & MTK_CHARGER_SINK_POLICY_SUSPEND);
 }
 
-/* An unreadable or changing TCPC cannot authorize a high current. The
- * charger still measures VBUS. The hub owns D+/D- even while CC is idle. */
-void
+/* A changing TCPC cannot authorize a high current; the charger still measures
+ * VBUS. Nonzero: the TCPC could not be read, so there is no new offer to
+ * report. The hub owns D+/D- even while CC is idle. */
+int
 UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input)
 {
   TC_PORT P, Q;
   uint8_t Id[4], Cc1, Cc2;
-  int PdSink = Tc->PdOn && Tc->Husb.Sink;
+  int PdSink = Tc->PdOn && Tc->Husb.Sink, Contract;
   *Input = (MTK_CHARGER_INPUT){0};
   Input->Size = sizeof(*Input);
   Input->Flags = MTK_CHARGER_INPUT_DATA_ACTIVE;
@@ -457,59 +431,61 @@ UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input)
       ((Tc->PdOn && (Tc->Pd.State == UsbPdPrsSnkWaitOff || Tc->Pd.State == UsbPdPrsSnkOn)) ||
        (Tc->State == UsbTcReleasing && Tc->Phase == 3U))) {
     Input->Flags |= MTK_CHARGER_INPUT_SUSPEND_SINK;
-    return;
+    return 0;
   }
   if (Tc->PdOn && UsbPdHoldsVbus(&Tc->Pd)) {
     Input->Flags |= MTK_CHARGER_INPUT_HARD_RESET;
     if (!PdSink) {
       Input->Flags |= MTK_CHARGER_INPUT_SOURCING;
-      return;
+      return 0;
     }
   }
   if (Tc->Supply->Sample.State != MtkChargerVbusOff) {
     Input->Flags |= MTK_CHARGER_INPUT_SOURCING;
-    return;
+    return 0;
   }
   Input->Kind = MtkChargerInputVbusOnly;
   Input->VoltageMv = 5000;
-  if (TcReadTcpc(Tc, MTK_HUSB311_TYPEC_REG_VENDOR_ID, 4U, Id) ||
-      Id[0] != 0x99 || Id[1] != 0x2e || Id[2] != 0x11 || Id[3] != 0x03 ||
-      TcReadPort(Tc, &P) || TcReadPort(Tc, &Q) || !TcPortReady(&P) ||
-      P.Power != Q.Power || P.Vendor != Q.Vendor || P.Cc != Q.Cc ||
-      P.Role != Q.Role || P.TcpcControl != Q.TcpcControl || P.PowerControl != Q.PowerControl) return;
+  Contract = PdSink && Tc->Pd.Contract.Valid && Tc->Pd.Contract.PowerRole == USB_PD_ROLE_SINK &&
+             !(Input->Flags & MTK_CHARGER_INPUT_HARD_RESET);
+  if (TcReadTcpc(Tc, MTK_HUSB311_TYPEC_REG_VENDOR_ID, 4U, Id) || TcReadPort(Tc, &P)) return 1;
+  if (Id[0] != 0x99 || Id[1] != 0x2e || Id[2] != 0x11 || Id[3] != 0x03 || !TcPortReady(&P)) return 0;
+  /* Under a contract a PD 3.0 source flips Rp between SinkTxOk (3.0 A) and
+   * SinkTxNG (1.5 A) around each of its message sequences: collision
+   * avoidance, not a changed offer. */
+  if (!Contract) {
+    if (TcReadPort(Tc, &Q)) return 1;
+    if (P.Power != Q.Power || P.Vendor != Q.Vendor || P.Cc != Q.Cc || P.Role != Q.Role ||
+        P.TcpcControl != Q.TcpcControl || P.PowerControl != Q.PowerControl) return 0;
+  }
   if (!TcVbus(&P)) {
     if (TcSafe0V(&P)) {
       Input->Kind = MtkChargerInputNone;
       Input->VoltageMv = 0;
     }
-    return;
+    return 0;
   }
   if ((P.Vendor & MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) ||
       (P.Cc & (MTK_MUSB_PLATFORM_HUSB311_CC_RESERVED_MASK |
                MTK_MUSB_PLATFORM_HUSB311_CC_LOOKING_FOR_CONNECTION)) ||
-      !(P.Cc & MTK_MUSB_PLATFORM_HUSB311_CC_CONNECT_RESULT)) return;
+      !(P.Cc & MTK_MUSB_PLATFORM_HUSB311_CC_CONNECT_RESULT)) return 0;
   Cc1 = P.Cc & 3U;
   Cc2 = (P.Cc >> 2) & 3U;
-  if ((!Cc1) == (!Cc2)) return;
   if (PdSink) {
     if (P.Role != Tc->Husb.ExpectedRoleControl ||
         ((P.TcpcControl ^ Tc->Husb.ExpectedTcpcControl) & MTK_HUSB311_TYPEC_TCPC_ORIENT_MASK) ||
-        ((P.PowerControl ^ Tc->Husb.ExpectedPowerControl) & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) ||
-        Tc->Husb.AttachedCcPin != (Cc1 ? MTK_HUSB311_TYPEC_CC_PIN_1 : MTK_HUSB311_TYPEC_CC_PIN_2)) return;
-  } else if ((P.PowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) ||
-             (P.Role & (MTK_MUSB_PLATFORM_HUSB311_ROLE_RESERVED_MASK | 0x0fU)) != TC_SINK_ROLE) {
-    return;
+        ((P.PowerControl ^ Tc->Husb.ExpectedPowerControl) & MTK_HUSB311_TYPEC_POWER_VCONN_MASK)) return 0;
+    Input->Rp = Tc->Husb.AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_1 ? Cc1 : Cc2;
+  } else if ((!Cc1) != (!Cc2) && !(P.PowerControl & MTK_HUSB311_TYPEC_POWER_VCONN_MASK) &&
+             (P.Role & (MTK_MUSB_PLATFORM_HUSB311_ROLE_RESERVED_MASK | 0x0fU)) == TC_SINK_ROLE) {
+    Input->Rp = Cc1 ? Cc1 : Cc2;
   }
+  if (Input->Rp == MtkChargerRpNone) return 0;
   Input->Kind = MtkChargerInputTypec;
-  Input->Rp = Cc1 ? Cc1 : Cc2;
   Input->CurrentMa = Input->Rp == MtkChargerRp3000 ? 3000 :
                      Input->Rp == MtkChargerRp1500 ? 1500 : 500;
-  if (PdSink && Tc->Pd.Contract.Valid && Tc->Pd.Contract.PowerRole == USB_PD_ROLE_SINK &&
-      !(Input->Flags & MTK_CHARGER_INPUT_HARD_RESET)) {
+  if (Contract) {
     Input->Kind = MtkChargerInputPdFixed;
-    /* Under a contract a PD 3.0 source flips Rp between SinkTxOk (3.0 A)
-     * and SinkTxNG (1.5 A) around each of its message sequences. That is
-     * collision avoidance, not a current, and it must not make a report. */
     Input->Rp = MtkChargerRpNone;
     Input->VoltageMv = Tc->SinkMv;
     Input->CurrentMa = Tc->SinkMa;
@@ -517,6 +493,7 @@ UsbTcInput(USB_TC *Tc, MTK_CHARGER_INPUT *Input)
     if (Tc->Pd.State == UsbPdSnkSelectCap || Tc->Pd.State == UsbPdSnkTransition)
       Input->Flags |= MTK_CHARGER_INPUT_REQUESTING;
   }
+  return 0;
 }
 
 /* SC8989x OTG core callbacks, as the firmware adapter provides them. */
@@ -633,6 +610,20 @@ TcNow(USB_TC *Tc)
   return Tc->Io.NowMs(Tc->Io.Context);
 }
 
+/* Stock husb311_init_cc_params (CONFIG_USB_PD_SNK_DFT_NO_GOOD_CRC): with the
+ * default Rp of a source the receiver runs without its dead zone, otherwise
+ * this port misses messages and their GoodCRC. */
+static void
+TcRxDeadZone(USB_TC *Tc, int DefaultRp)
+{
+  uint8_t Mode = DefaultRp ? 1U : 2U;
+
+  if (Tc->RxDeadZone == Mode) return;
+  Tc->RxDeadZone =
+    (Tc->Io.WriteTcpc(Tc->Io.Context, TC_REG_RXDZ_EN, DefaultRp ? 0U : 1U) ||
+     Tc->Io.WriteTcpc(Tc->Io.Context, TC_REG_RXDZ_SEL, DefaultRp ? 0x81U : 0x80U)) ? 0U : Mode;
+}
+
 /* PD engine callbacks (USB_PD_IO). The engine reads the alert and receive
  * registers and writes only the PD alert bits, the transmit buffer and
  * TRANSMIT; everything else goes through the HUSB311 core under the token. */
@@ -665,10 +656,34 @@ TcPdWrite(void *Context, uint8_t Register, uint8_t Length, const uint8_t *Bytes)
 }
 
 static int
+TcClearPdAlerts(USB_TC *Tc, uint16_t Mask)
+{
+  uint8_t Alert[2];
+  uint16_t Bits;
+
+  if (TcReadTcpc(Tc, TC_REG_ALERT, 2U, Alert)) return 1;
+  Bits = (uint16_t)(((uint16_t)Alert[0] | ((uint16_t)Alert[1] << 8)) & Mask);
+  Alert[0] = (uint8_t)Bits;
+  Alert[1] = (uint8_t)(Bits >> 8);
+  return Bits != 0U && TcPdWrite(Tc, TC_REG_ALERT, 2U, Alert);
+}
+
+/* Reception off gives the transmit results back to the core, whose checks
+ * then refuse message bits: those of a message that still came in go last. */
+static int
+TcPdRxOff(USB_TC *Tc)
+{
+  (void)TcClearPdAlerts(Tc, TC_PD_ALERTS);
+  return MtkHusb311TypecSetPdRx(&Tc->Husb, Tc->Token, 0U) != MtkHusb311TypecSuccess ||
+         TcClearPdAlerts(Tc, TC_PD_RX_ALERTS);
+}
+
+static int
 TcPdSetRx(void *Context, uint8_t Rx)
 {
   USB_TC *Tc = (USB_TC *)Context;
 
+  if (Rx == 0U) return TcPdRxOff(Tc);
   return MtkHusb311TypecSetPdRx(&Tc->Husb, Tc->Token, Rx) != MtkHusb311TypecSuccess;
 }
 
@@ -729,20 +744,13 @@ static int
 TcPdSourceVbus(void *Context, int On)
 {
   USB_TC *Tc = (USB_TC *)Context;
-  MTK_SC8989X_OTG_STATUS Status;
 
   if (!Tc->Supply || (On && Tc->EarlySink)) return 1;
   /* The role transition must complete before a request for source power. */
   if (Tc->Husb.Sink != 0U) return On ? 1 : 0;
   if (On && Tc->Pd.State == UsbPdPrsSnkOn && !TcSourceValid(Tc))
     return USB_PD_PORT_PENDING;
-  Status = On ? TcVbusOn(Tc) : TcVbusOff(Tc);
-  if (Status != MtkSc8989xOtgSuccess) {
-    TcNote(Tc, On ? UsbTcAtEnable : UsbTcAtDisable, (uint32_t)Status,
-           ((uint32_t)Tc->Otg.OwnedMask << 8) | Tc->Otg.RestoredMask);
-    return 1;
-  }
-  return 0;
+  return (On ? TcVbusOn(Tc) : TcVbusOff(Tc)) != MtkSc8989xOtgSuccess;
 }
 
 /* VCONN off and on again for a Hard Reset or a VCONN_Swap, on the Ra pin
@@ -779,8 +787,10 @@ TcPdPresent(void *Context, uint8_t PowerRole)
     if (Tc->EarlySink || !TcCanSuspendSink(Tc) || !Tc->Supply->SinkSuspended ||
         Tc->Pd.DataRole != USB_PD_ROLE_DFP)
       return 1;
+    TcRxDeadZone(Tc, 0);
     Status = MtkHusb311TypecPresentSource(&Tc->Husb, Tc->Token);
   } else {
+    TcRxDeadZone(Tc, 1); /* husb311_set_cc(Rd) during PR_Swap */
     Status = MtkHusb311TypecPresentSink(&Tc->Husb, Tc->Token);
   }
   if (Status != MtkHusb311TypecSuccess) {
@@ -856,6 +866,9 @@ TcPdStart(USB_TC *Tc, uint8_t PowerRole)
   uint8_t Vconn = 0U;
 
   if (!Tc->PdCapable || !Tc->Supply || Tc->Adopted) return;
+  /* CONFIG_USB_PD_ERROR_RECOVERY_ONCE: Type-C power alone for a partner that
+   * keeps failing, until it is unplugged. */
+  if (Tc->PdRecoveryRun > USB_TC_PD_RECOVERIES) return;
   if (TcPdSinkReady(Tc)) {
     const MTK_CHARGER_SINK_POLICY *Policy = &Tc->Supply->Sink;
     USB_PD_SINK_LIMITS Limits = { Policy->MinVoltageMv, Policy->MaxVoltageMv,
@@ -880,39 +893,36 @@ TcPdStart(USB_TC *Tc, uint8_t PowerRole)
              TcNow(Tc));
 }
 
-/* Stop the engine before the release: its alert bits cleared, then
- * reception off, which gives the transmit results back to the core. */
+/* Stop the engine before the release. */
 void
 UsbTcStopPd(USB_TC *Tc)
 {
-  uint8_t Alert[2];
-  uint16_t Bits;
-
   if (!Tc->PdOn) return;
   UsbPdStop(&Tc->Pd);
-  if ((Tc->Husb.State == MtkHusb311TypecStateOwned) &&
-      !TcReadTcpc(Tc, TC_REG_ALERT, 2U, Alert)) {
-    Bits = (uint16_t)(((uint16_t)Alert[0] | ((uint16_t)Alert[1] << 8)) & TC_PD_ALERTS);
-    Alert[0] = (uint8_t)Bits;
-    Alert[1] = (uint8_t)(Bits >> 8);
-    if (Bits != 0U) (void)TcPdWrite(Tc, TC_REG_ALERT, 2U, Alert);
-  }
+  if (Tc->Husb.State == MtkHusb311TypecStateOwned) (void)TcPdRxOff(Tc);
   Tc->PdOn = 0U;
   Tc->PdRecover = 0U;
-  if (Tc->Husb.State == MtkHusb311TypecStateOwned) {
-    (void)MtkHusb311TypecSetPdRx(&Tc->Husb, Tc->Token, 0U);
-  }
 }
 
 /* The VBUS source boundary. Everything that switches connector VBUS goes
- * through these two: today the SC8989x OTG boost (GPIO48, GPIO86 and the
- * charger's OTG_CONFIG), sequenced and verified by the shared OTG core. */
+ * through these two, which record a failure: today the SC8989x OTG boost
+ * (GPIO48, GPIO86 and the charger's OTG_CONFIG), sequenced and verified by
+ * the shared OTG core. */
+static MTK_SC8989X_OTG_STATUS
+TcVbusDone(USB_TC *Tc, USB_TC_WHERE Where, MTK_SC8989X_OTG_STATUS Status)
+{
+  if (Status != MtkSc8989xOtgSuccess) {
+    TcNote(Tc, Where, (uint32_t)Status,
+           ((uint32_t)Tc->Otg.OwnedMask << 8) | Tc->Otg.RestoredMask);
+  }
+  return Status;
+}
+
 static MTK_SC8989X_OTG_STATUS
 TcVbusOn(USB_TC *Tc)
 {
-  if (Tc->Supply)
-    return Tc->Supply->Set(Tc->Io.Context, 1) ? MtkSc8989xOtgNotReady : MtkSc8989xOtgSuccess;
-  return MtkSc8989xOtgEnableCold(&Tc->Otg);
+  return TcVbusDone(Tc, UsbTcAtEnable, !Tc->Supply ? MtkSc8989xOtgEnableCold(&Tc->Otg) :
+    Tc->Supply->Set(Tc->Io.Context, 1) ? MtkSc8989xOtgNotReady : MtkSc8989xOtgSuccess);
 }
 
 static MTK_SC8989X_OTG_STATUS
@@ -920,16 +930,16 @@ TcVbusOff(USB_TC *Tc)
 {
   MTK_SC8989X_OTG_STATUS Status = MtkSc8989xOtgSuccess;
 
-  if (Tc->Supply)
-    return Tc->Supply->Set(Tc->Io.Context, 0) ? MtkSc8989xOtgNotReady : MtkSc8989xOtgSuccess;
   Tc->OtgCleaning = 1U;
-  if (MtkSc8989xOtgIsQuarantined(&Tc->Otg)) {
+  if (Tc->Supply) {
+    if (Tc->Supply->Set(Tc->Io.Context, 0)) Status = MtkSc8989xOtgNotReady;
+  } else if (MtkSc8989xOtgIsQuarantined(&Tc->Otg)) {
     Status = MtkSc8989xOtgRetryCleanup(&Tc->Otg);
   } else if (MtkSc8989xOtgIsOutputEnabled(&Tc->Otg)) {
     Status = MtkSc8989xOtgDisable(&Tc->Otg);
   }
   Tc->OtgCleaning = 0U;
-  return Status;
+  return TcVbusDone(Tc, UsbTcAtDisable, Status);
 }
 
 /* VCONN off right after VBUS (mainline tcpm_reset_port order). A failure
@@ -938,7 +948,6 @@ static int
 TcVconnOff(USB_TC *Tc, int KeepOrientation)
 {
   MTK_HUSB311_TYPEC_STATUS Status;
-  uint8_t Faults = Tc->Husb.VconnFaults;
 
   if ((Tc->Husb.State != MtkHusb311TypecStateOwned) ||
       ((Tc->Husb.OwnedFields & MTK_HUSB311_TYPEC_TOKEN_FIELD_VCONN) == 0U)) {
@@ -951,14 +960,6 @@ TcVconnOff(USB_TC *Tc, int KeepOrientation)
     Tc->VconnOffs++;
   }
   if (Status != MtkHusb311TypecSuccess) TcNoteHusb(Tc, UsbTcAtVconn, Status);
-  /* The adapter overloaded VCONN: back off like a boost overload. */
-  if (Tc->Husb.VconnFaults != Faults) {
-    Tc->VconnFaultsSeen = Tc->Husb.VconnFaults;
-    TcNote(Tc, UsbTcAtVconn, MtkHusb311TypecNotReady,
-           (19U << 8) | MTK_HUSB311_TYPEC_REG_FAULT_STATUS);
-    Tc->LastValue = MTK_HUSB311_TYPEC_FAULT_VCONN_OC_MASK;
-    Tc->SourceFailed = 1U;
-  }
   return Status != MtkHusb311TypecSuccess;
 }
 
@@ -975,6 +976,7 @@ TcPowerUp(USB_TC *Tc)
 
   TcMark(Tc, UsbTcMarkPowerUp);
   Tc->PowerUps++;
+  Tc->RxDeadZone = 0U;
   Tc->PoweringUp = 1U;
   Status = MtkHusb311TypecPowerUp(&Tc->Husb);
   Tc->PoweringUp = 0U;
@@ -992,38 +994,29 @@ TcPowerUp(USB_TC *Tc)
   return 1;
 }
 
-/* Latched bits the probe would refuse (MtkHusb311TypecBeginSourceProbe reads
- * the same registers): fault status, alerts outside CC/power status and the
- * transmit result, vendor alerts other than VBUS_80. Nonzero when the TCPC
- * needs a power-up first, or when the registers cannot be read. */
+/* Alerts the probe would refuse: whatever is not a CC, power, fault or transmit
+ * result bit. Nonzero when the TCPC needs a power-up first, or when the
+ * register cannot be read. */
 static int
 TcLatched(USB_TC *Tc)
 {
-  uint8_t Alert[2], Fault, Vendor;
-  uint16_t Value;
+  uint8_t Alert[2];
 
-  if (TcReadTcpc(Tc, MTK_HUSB311_TYPEC_REG_ALERT, 2U, Alert) ||
-      TcRead8(Tc, MTK_HUSB311_TYPEC_REG_FAULT_STATUS, &Fault) ||
-      TcRead8(Tc, MTK_HUSB311_TYPEC_REG_VENDOR_ALERT, &Vendor)) {
-    return 1;
-  }
-  Value = (uint16_t)(Alert[0] | ((uint16_t)Alert[1] << 8));
-  return ((Value & (uint16_t)~(MTK_HUSB311_TYPEC_ALERT_ALLOWED_MASK |
-                               MTK_HUSB311_TYPEC_ALERT_TX_RESULT_MASK)) != 0U) ||
-         (Fault != 0U) ||
-         ((Vendor & (uint8_t)~MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) != 0U);
+  return TcReadTcpc(Tc, MTK_HUSB311_TYPEC_REG_ALERT, 2U, Alert) ||
+         ((((uint16_t)Alert[0] | ((uint16_t)Alert[1] << 8)) &
+           (uint16_t)~(MTK_HUSB311_TYPEC_ALERT_ALLOWED_MASK | MTK_HUSB311_TYPEC_ALERT_FAULT_MASK |
+                       MTK_HUSB311_TYPEC_ALERT_TX_RESULT_MASK)) != 0U);
 }
 
-/* Write back the latched TC_VENDOR_EVENTS bits (write one to clear). */
-static int
-TcClearEvents(USB_TC *Tc)
+/* An attach or probe refused by the TCPC/power control, fault or alert checks:
+ * a power-up clears what it can before the next one. */
+static void
+TcRefused(USB_TC *Tc, MTK_HUSB311_TYPEC_STATUS Status)
 {
-  uint8_t Vendor;
-
-  if (TcRead8(Tc, MTK_HUSB311_TYPEC_REG_VENDOR_ALERT, &Vendor)) return 1;
-  Vendor &= TC_VENDOR_EVENTS;
-  return (Vendor != 0U) &&
-         Tc->Io.WriteTcpc(Tc->Io.Context, MTK_HUSB311_TYPEC_REG_VENDOR_ALERT, Vendor);
+  if ((Status == MtkHusb311TypecNotReady) &&
+      (Tc->Husb.ProbeAbort.Step >= 4U) && (Tc->Husb.ProbeAbort.Step <= 6U)) {
+    Tc->NeedPowerUp = 1U;
+  }
 }
 
 static uint32_t
@@ -1054,24 +1047,9 @@ TcProbeDone(USB_TC *Tc, MTK_HUSB311_TYPEC_STATUS Status)
   Tc->State = UsbTcIdle;
   if (Status == MtkHusb311TypecTimeout) {
     if (Tc->RaWaited) Tc->RaTimeouts++;
-    /* No stable Rd: a sink that could not be powered is gone. */
-    Tc->SourceFailed = 0U;
-    Tc->BackoffMs = 0U;
   } else {
     TcNoteHusb(Tc, UsbTcAtProbe, Status);
-    /* Refused by the guards, the TCPC/power control, fault or alert checks:
-     * a power-up clears what it can before the next probe. */
-    if ((Status == MtkHusb311TypecNotReady) &&
-        (Tc->Husb.ProbeAbort.Step >= 4U) && (Tc->Husb.ProbeAbort.Step <= 6U)) {
-      Tc->NeedPowerUp = 1U;
-    }
-  }
-  /* The partner overloaded VCONN during the probe: back off like a boost
-   * overload instead of applying VCONN every probe period. */
-  if (Tc->Husb.VconnFaults != Tc->VconnFaultsSeen) {
-    Tc->VconnFaultsSeen = Tc->Husb.VconnFaults;
-    Tc->SourceFailed = 1U;
-    return TcBackoff(Tc);
+    TcRefused(Tc, Status);
   }
   return USB_TC_IDLE_PROBE_MS;
 }
@@ -1112,18 +1090,18 @@ TcInit(USB_TC *Tc)
   }
   if (TcReadTcpc(Tc, MTK_HUSB311_TYPEC_REG_VENDOR_ID, 4U, Id)) {
     TcNote(Tc, UsbTcAtIdentity, MtkHusb311TypecIoError, 0U);
-    return TcBackoff(Tc);
+    return USB_TC_IDLE_PROBE_MS;
   }
   for (Index = 0U; Index < 4U; ++Index) {
     if (Id[Index] != HusbId[Index]) {
       TcNote(Tc, UsbTcAtIdentity, MtkHusb311TypecNotReady,
              ((uint32_t)Id[1] << 8) | Id[0]);
-      return TcBackoff(Tc);
+      return USB_TC_IDLE_PROBE_MS;
     }
   }
   if (TcReadPins(Tc, &Pins)) {
     TcNote(Tc, UsbTcAtPins, MtkSc8989xOtgIoError, 0U);
-    return TcBackoff(Tc);
+    return USB_TC_IDLE_PROBE_MS;
   }
   /* A source an earlier stage left running belongs to this driver now. */
   TcMark(Tc, UsbTcMarkAdopt);
@@ -1132,7 +1110,7 @@ TcInit(USB_TC *Tc)
   Tc->OtgCleaning = 0U;
   if (Status != MtkSc8989xOtgSuccess) {
     TcNote(Tc, UsbTcAtAdopt, (uint32_t)Status, Pins);
-    return TcBackoff(Tc);
+    return USB_TC_IDLE_PROBE_MS;
   }
   Tc->Token = 0U;
   Tc->Adopted = 0U;
@@ -1143,7 +1121,7 @@ TcInit(USB_TC *Tc)
       Tc->Adopted = 1U;
       return TcEnterReleasing(Tc, 0U);
     }
-    return TcBackoff(Tc);
+    return USB_TC_IDLE_PROBE_MS;
   }
   if (TcBoostHeld(Tc)) {
     Tc->Adopted = 1U;
@@ -1156,8 +1134,7 @@ TcInit(USB_TC *Tc)
       /* Keep powering the sink found at boot until it leaves. */
       TcMark(Tc, UsbTcMarkSourcing);
       Tc->AdoptedCc = Port.Cc;
-      Tc->LostMs = 0U;
-      Tc->StableMs = 0U;
+      Tc->CcLost = 0U;
       Tc->Attaches++;
       Tc->State = UsbTcSourcing;
       return USB_TC_SOURCE_CHECK_MS;
@@ -1194,21 +1171,25 @@ TcSinkStart(USB_TC *Tc, uint8_t Early)
 {
   MTK_HUSB311_TYPEC_STATUS Status;
 
-  (void)TcClearEvents(Tc);
   Status = MtkHusb311TypecAcquireSink(&Tc->Husb, &Tc->Token);
   if (Status != MtkHusb311TypecSuccess) {
     TcNoteHusb(Tc, UsbTcAtSink, Status);
-    return (Tc->Husb.State != MtkHusb311TypecStateIdle) ? TcFault(Tc) : TcBackoff(Tc);
+    if (Tc->Husb.State != MtkHusb311TypecStateIdle) return TcFault(Tc);
+    TcRefused(Tc, Status);
+    return USB_TC_IDLE_PROBE_MS;
   }
   Tc->Sinks++;
   TcMark(Tc, UsbTcMarkSink);
   Tc->EarlySink = Early;
   Tc->State = UsbTcSinking;
-  Tc->LostMs = 0U;
-  Tc->StableMs = 0U;
   Tc->SinkRp = 0U;
   Tc->SinkMv = Tc->SinkMa = 0U;
+  Tc->CcLost = 0U;
+  TcRxDeadZone(Tc, (Tc->Husb.AttachedCcPin == MTK_HUSB311_TYPEC_CC_PIN_2 ?
+                    (Tc->Husb.ProbeCcStatus >> 2) & 3U : Tc->Husb.ProbeCcStatus & 3U) == 1U);
   TcPdStart(Tc, USB_PD_ROLE_SINK);
+  Tc->Pd.SilentSource = Tc->VbusBefore;
+  Tc->VbusBefore = 0U;
   return 0U;
 }
 
@@ -1231,9 +1212,11 @@ UsbTcTryEarlySink(USB_TC *Tc)
   if (Sample->Size != sizeof(*Sample) || Sample->Status != 0 ||
       Sample->State != MtkChargerVbusOff || Sample->Gpio86 != 2U ||
       (Sample->ScReg03 & MTK_SC8989X_OTG_REG03_BOOST_MASK) ||
-      TcReadPort(Tc, &Port) || !TcPortReady(&Port) ||
-      (Port.Vendor & MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) ||
-      !TcSourceRp(Tc, &Port)) {
+      TcReadPort(Tc, &Port) || !TcPortReady(&Port)) {
+    return USB_TC_IDLE_PROBE_MS;
+  }
+  if (!TcVbus(&Port)) Tc->VbusBefore = 0U;
+  if ((Port.Vendor & MTK_HUSB311_TYPEC_ALERT_VBUS_80_MASK) || !TcSourceRp(Tc, &Port)) {
     return USB_TC_IDLE_PROBE_MS;
   }
 
@@ -1245,18 +1228,18 @@ TcIdle(USB_TC *Tc)
 {
   TC_PORT Port;
   uint8_t Reg03;
-  uint32_t Pins, Delay;
-  int Fresh = 0, External;
+  uint32_t Pins;
+  int External;
 
   if (Tc->Stopping) return USB_TC_IDLE_PROBE_MS;
   if (TcReadPort(Tc, &Port) ||
       TcReadCharger(Tc, MTK_SC8989X_OTG_REG_BOOST_CONTROL, &Reg03)) {
     TcNote(Tc, UsbTcAtPort, MtkHusb311TypecIoError, 0U);
-    return TcBackoff(Tc);
+    return USB_TC_IDLE_PROBE_MS;
   }
   if (TcReadPins(Tc, &Pins)) {
     TcNote(Tc, UsbTcAtPins, MtkSc8989xOtgIoError, 0U);
-    return TcBackoff(Tc);
+    return USB_TC_IDLE_PROBE_MS;
   }
   /* A charger register reset sets OTG_CONFIG again, and nothing else drives
    * the boost pins. Take over and release such a field before probing. */
@@ -1266,58 +1249,47 @@ TcIdle(USB_TC *Tc)
     return 0U;
   }
   /* A TCPC without its front end or VBUS detection cannot see a partner, and
-   * one with latched events refuses the probe: start it the stock way first.
+   * one with latched alerts refuses the probe: start it the stock way first.
    * Charging keeps the sink presentation, which the power-up does not touch. */
-  if (!Tc->NeedPowerUp && TcPortReady(&Port) && !TcVbus(&Port) && TcSafe0V(&Port) &&
-      TcClearEvents(Tc)) {
-    TcNote(Tc, UsbTcAtPort, MtkHusb311TypecIoError, MTK_HUSB311_TYPEC_REG_VENDOR_ALERT);
-    return TcBackoff(Tc);
-  }
   if (Tc->NeedPowerUp || !TcPortReady(&Port) ||
       (!TcVbus(&Port) && TcSafe0V(&Port) && TcLatched(Tc))) {
     if (TcPowerUp(Tc)) {
       /* A core left busy or quarantined is cleaned up by the fault path. */
-      return (Tc->Husb.State != MtkHusb311TypecStateIdle) ? TcFault(Tc) : TcBackoff(Tc);
+      return (Tc->Husb.State != MtkHusb311TypecStateIdle) ? TcFault(Tc) : USB_TC_IDLE_PROBE_MS;
     }
     if (TcReadPort(Tc, &Port)) {
       TcNote(Tc, UsbTcAtPort, MtkHusb311TypecIoError, 0U);
-      return TcBackoff(Tc);
+      return USB_TC_IDLE_PROBE_MS;
     }
-    Fresh = 1;
   }
   /* A charger or a TCPC that is not ready keeps the sink presentation; VBUS
    * without any Rp gets the probe that only finds an audio accessory. */
   if (!TcPortReady(&Port)) return USB_TC_IDLE_PROBE_MS;
   if (TcSourceRp(Tc, &Port)) return TcSinkStart(Tc, 0U);
+  if (!TcVbus(&Port)) Tc->VbusBefore = 0U;
   External = TcExternalVbusWithoutRp(&Port);
   if (!External && (TcVbus(&Port) || !TcSafe0V(&Port))) return USB_TC_IDLE_PROBE_MS;
+  /* Type-C AttachWait.SNK: a source shows Rp and turns VBUS on once it has
+   * seen this Rd for its CC debounce. A probe would take the Rd away. */
+  if (!External && ((Port.Role & (uint8_t)~MTK_HUSB311_TYPEC_ROLE_RP_LEVEL_MASK) == TC_SINK_ROLE) &&
+      ((Port.Cc & 0x0FU) != 0U)) return USB_TC_SOURCE_CHECK_MS;
   Tc->Probes++;
-  Tc->RxRetried = 0U;
   Tc->RaWaited = 0U;
   TcMark(Tc, UsbTcMarkProbe);
-  if (External) (void)TcClearEvents(Tc);
-  Delay = TcProbeDone(Tc, External ? MtkHusb311TypecBeginAccessoryProbe(&Tc->Husb) :
-                                     MtkHusb311TypecBeginSourceProbe(&Tc->Husb));
-  /* Refused again by something the power-up could not clear: back off
-   * instead of starting the chip every two seconds. */
-  if (Fresh && Tc->NeedPowerUp && (Tc->State == UsbTcIdle)) return TcBackoff(Tc);
-  return Delay;
+  return TcProbeDone(Tc, External ? MtkHusb311TypecBeginAccessoryProbe(&Tc->Husb) :
+                                    MtkHusb311TypecBeginSourceProbe(&Tc->Husb));
 }
 
 static uint32_t
 TcProbing(USB_TC *Tc)
 {
   MTK_HUSB311_TYPEC_STATUS Status;
-  MTK_SC8989X_OTG_STATUS Otg;
 
   if (Tc->Stopping) {
     Tc->Token = 0U;
     Tc->Adopted = 0U;
     return TcEnterReleasing(Tc, 2U);
   }
-  /* An event bit latched by the presentation change must not end the probe;
-   * a failed clear leaves the core to refuse it. */
-  (void)TcClearEvents(Tc);
   Status = MtkHusb311TypecPollSourceProbe(&Tc->Husb, &Tc->Token);
   if (Status != MtkHusb311TypecSuccess) return TcProbeDone(Tc, Status);
   if (Tc->Husb.Partner == MTK_HUSB311_TYPEC_PARTNER_AUDIO) {
@@ -1340,24 +1312,16 @@ TcProbing(USB_TC *Tc)
   if (Tc->Husb.Partner == MTK_HUSB311_TYPEC_PARTNER_DEBUG) {
     /* Stock typec_debug_acc_attached_entry sources VBUS like for a sink. */
     Tc->Accessories++;
-    Tc->LostMs = 0U;
   }
   if (Tc->Husb.Partner == MTK_HUSB311_TYPEC_PARTNER_VCONN_SINK) {
     Tc->VconnOns++;
     Tc->VconnLive = 1U;
   }
+  TcRxDeadZone(Tc, 0);
   TcMark(Tc, UsbTcMarkEnable);
-  Otg = TcVbusOn(Tc);
-  if (Otg != MtkSc8989xOtgSuccess) {
-    TcNote(Tc, UsbTcAtEnable, (uint32_t)Otg,
-           ((uint32_t)Tc->Otg.OwnedMask << 8) | Tc->Otg.RestoredMask);
-    Tc->Adopted = 0U;
-    Tc->SourceFailed = 1U;
-    return TcEnterReleasing(Tc, 0U);
-  }
   Tc->Adopted = 0U;
-  Tc->LostMs = 0U;
-  Tc->StableMs = 0U;
+  if (TcVbusOn(Tc) != MtkSc8989xOtgSuccess) return TcEnterReleasing(Tc, 0U);
+  Tc->CcLost = 0U;
   Tc->Attaches++;
   if (Tc->RaWaited) Tc->RaAttaches++;
   Tc->State = UsbTcSourcing;
@@ -1373,13 +1337,33 @@ TcDebugAccessory(const USB_TC *Tc)
   return !Tc->Adopted && (Tc->Husb.Partner == MTK_HUSB311_TYPEC_PARTNER_DEBUG);
 }
 
+static void
+TcNoteRecovery(USB_TC *Tc)
+{
+  Tc->PdRecoveries++;
+  if (Tc->PdRecoveryRun <= USB_TC_PD_RECOVERIES) Tc->PdRecoveryRun++;
+  TcNote(Tc, UsbTcAtPd, (Tc->Pd.LastError >> 16) & 0xFFU,
+         ((Tc->Pd.LastError >> 24) << 8) | (Tc->Pd.LastError & 0xFFU));
+}
+
+/* The partner is gone: the next one gets PD again. */
+static uint32_t
+TcDetached(USB_TC *Tc, uint8_t Phase)
+{
+  Tc->PdRecoveryRun = 0U;
+  Tc->CcLost = 0U;
+  Tc->Detaches++;
+  return TcEnterReleasing(Tc, Phase);
+}
+
 static uint32_t
 TcSourcing(USB_TC *Tc)
 {
+  MTK_HUSB311_TYPEC_STATUS Status = MtkHusb311TypecSuccess;
   TC_PORT Port = {0};
   uint8_t Reg03 = 0U;
-  int Attached = 0, Powered = 0;
-  uint32_t Now = 0U, PdDelay = 0U;
+  int Attached;
+  uint32_t Now = 0U, PdDelay = 0U, Period;
 
   if (Tc->Stopping) return TcEnterReleasing(Tc, 0U);
   if (Tc->PdOn) {
@@ -1387,20 +1371,15 @@ TcSourcing(USB_TC *Tc)
     Now = TcNow(Tc);
     PdDelay = UsbPdStep(&Tc->Pd, Now);
     if (Tc->PdRecover) {
-      /* Stock error recovery: let go of the port and attach again, after a
-       * backoff in case the partner keeps failing. */
-      Tc->PdRecoveries++;
-      TcNote(Tc, UsbTcAtPd, (Tc->Pd.LastError >> 16) & 0xFFU,
-             ((Tc->Pd.LastError >> 24) << 8) | (Tc->Pd.LastError & 0xFFU));
-      Tc->SourceFailed = 1U;
+      /* Stock error recovery: let go of the port and attach again. */
+      TcNoteRecovery(Tc);
       return TcEnterReleasing(Tc, 0U);
     }
     if (Tc->Husb.Sink != 0U) {
       /* PR_Swap: the partner is the source now and the lease a sink's. */
       Tc->State = UsbTcSinking;
       Tc->Sinks++;
-      Tc->LostMs = 0U;
-      Tc->StableMs = 0U;
+      Tc->CcLost = 0U;
       TcMark(Tc, UsbTcMarkSink);
       return PdDelay;
     }
@@ -1409,69 +1388,59 @@ TcSourcing(USB_TC *Tc)
     }
     Tc->CheckAt = Now + USB_TC_SOURCE_CHECK_MS;
   }
-  if (!Tc->Adopted) (void)TcClearEvents(Tc);
   if (TcReadPort(Tc, &Port) ||
       TcReadCharger(Tc, MTK_SC8989X_OTG_REG_BOOST_CONTROL, &Reg03)) {
-    TcNote(Tc, UsbTcAtPort, MtkHusb311TypecIoError, 0U);
-  } else {
-    Attached = Tc->Adopted ?
-      ((Port.Role == TC_SOURCE_ROLE) && (Port.Cc == Tc->AdoptedCc)) :
-      TcSourceValid(Tc);
-    Powered = ((Reg03 & MTK_SC8989X_OTG_REG03_BOOST_MASK) != 0U) && TcVbus(&Port);
-    /* A PD Hard Reset or a swap takes VBUS away for a bounded while. */
-    if (Tc->PdOn && UsbPdHoldsVbus(&Tc->Pd)) Powered = 1;
-  }
-  if (TcDebugAccessory(Tc)) {
-    /* Stock leaves typec_debugaccessory once the CC pins stop both showing
-     * Rd for the CC debounce (typec_detach_wait_entry, default case). */
-    if (!Attached) {
-      if (Tc->LostMs < USB_TC_ACCESSORY_DEBOUNCE_MS) {
-        Tc->LostMs += USB_TC_ACCESSORY_POLL_MS;
-        return USB_TC_ACCESSORY_POLL_MS;
-      }
-      Tc->SourceFailed = 0U;
-      Tc->Detaches++;
-      return TcEnterReleasing(Tc, 0U);
+    Status = MtkHusb311TypecIoError;
+    TcNote(Tc, UsbTcAtPort, Status, 0U);
+  } else if (!Tc->Adopted) {
+    Status = MtkHusb311TypecValidateSource(&Tc->Husb, Tc->Token);
+    /* A conflict is the partner leaving. */
+    if ((Status != MtkHusb311TypecSuccess) && (Status != MtkHusb311TypecConflict)) {
+      TcNoteHusb(Tc, UsbTcAtPort, Status);
     }
-    /* Still attached: a lost boost goes through the sink check below. */
   }
-  if (Attached && Powered) {
-    uint32_t Period = TcDebugAccessory(Tc) ? USB_TC_ACCESSORY_POLL_MS : USB_TC_SOURCE_CHECK_MS;
-
-    if (Tc->PdOn && (PdDelay < Period)) Period = PdDelay;
-
-    Tc->LostMs = 0U;
-    if (Tc->StableMs < USB_TC_STABLE_SOURCE_MS) {
-      Tc->StableMs += TcDebugAccessory(Tc) ? USB_TC_ACCESSORY_POLL_MS : USB_TC_SOURCE_CHECK_MS;
-      if (Tc->StableMs >= USB_TC_STABLE_SOURCE_MS) {
-        Tc->SourceFailed = 0U;
-        Tc->BackoffMs = 0U;
-      }
-    }
-    return Period;
+  Period = TcDebugAccessory(Tc) ? USB_TC_ACCESSORY_POLL_MS : USB_TC_SOURCE_CHECK_MS;
+  /* A failed read says nothing about the partner (stock tcpci_alert returns). */
+  if (Status == MtkHusb311TypecIoError) return (Tc->PdOn && (PdDelay < Period)) ? PdDelay : Period;
+  Attached = Tc->Adopted ?
+    ((Port.Role == TC_SOURCE_ROLE) && (Port.Cc == Tc->AdoptedCc)) :
+    (Status == MtkHusb311TypecSuccess);
+  if (!Attached) {
+    /* Stock typec_detach_wait_entry: SRCDISCONNECT (1 ms) for a sink,
+     * PDDEBOUNCE for a debug accessory. */
+    if (Tc->CcLost) return TcDetached(Tc, 0U);
+    Tc->CcLost = 1U;
+    Period = TcDebugAccessory(Tc) ? USB_TC_PD_DEBOUNCE_MS : TC_STEP_MS;
+    if (Tc->PdOn) Tc->CheckAt = Now + Period;
+    return (Tc->PdOn && (PdDelay < Period)) ? PdDelay : Period;
   }
-  Tc->LostMs += USB_TC_SOURCE_CHECK_MS;
-  if (Tc->LostMs < USB_TC_DETACH_MS) {
-    return (Tc->PdOn && (PdDelay < USB_TC_SOURCE_CHECK_MS)) ? PdDelay : USB_TC_SOURCE_CHECK_MS;
-  }
-  /* A sink that stays while VBUS is gone tripped the boost: back off. */
-  Tc->SourceFailed = (uint8_t)(Attached && !Powered);
-  if (Tc->SourceFailed) {
+  Tc->CcLost = 0U;
+  /* An overload makes the boost hiccup until it is gone, with OTG_CONFIG set
+   * (SC89890H 10.11.2.2). A VBUS over-voltage and the thermal shutdown clear
+   * the bit, and the host sets it again (10.11.2.3, 10.11.3.2) once VBUS has
+   * discharged. A PD Hard Reset or a swap keeps the boost off for a while. */
+  if (((Reg03 & MTK_SC8989X_OTG_REG03_BOOST_MASK) == 0U) &&
+      !(Tc->PdOn && UsbPdHoldsVbus(&Tc->Pd))) {
     TcNote(Tc, UsbTcAtBoostLost, 0U, ((uint32_t)Reg03 << 8) | Port.Power);
+    if (Tc->Adopted) return TcDetached(Tc, 0U);
+    if (TcSafe0V(&Port)) {
+      if (!Tc->Supply) (void)TcVbusOff(Tc);  /* its core still holds the boost */
+      (void)TcVbusOn(Tc);
+    }
   }
-  Tc->Detaches++;
-  return TcEnterReleasing(Tc, 0U);
+  return (Tc->PdOn && (PdDelay < Period)) ? PdDelay : Period;
 }
 
-/* A sink stays while the source's Rp and VBUS do, or while PD moves VBUS
- * (a Hard Reset); it detaches once both have been gone for the detach time.
- * The release gives back what the lease took and never opens the role. */
+/* A sink stays while the source's Rp and VBUS do, or while PD moves VBUS (a
+ * Hard Reset, a swap). As in stock, lost VBUS detaches at once
+ * (typec_attached_snk_vbus_absent) and an open CC pin after PDDEBOUNCE. The
+ * release gives back what the lease took and never opens the role. */
 static uint32_t
 TcSinking(USB_TC *Tc)
 {
   MTK_HUSB311_TYPEC_STATUS Status;
   TC_PORT Port;
-  uint32_t Now, PdDelay = USB_TC_SOURCE_CHECK_MS;
+  uint32_t Now = 0U, PdDelay = USB_TC_SOURCE_CHECK_MS;
   uint8_t Level = 0U;
   int Holds;
 
@@ -1489,10 +1458,7 @@ TcSinking(USB_TC *Tc)
     PdDelay = UsbPdStep(&Tc->Pd, Now);
     if (PdDelay > USB_TC_SOURCE_CHECK_MS) PdDelay = USB_TC_SOURCE_CHECK_MS;
     if (Tc->PdRecover) {
-      Tc->PdRecoveries++;
-      TcNote(Tc, UsbTcAtPd, (Tc->Pd.LastError >> 16) & 0xFFU,
-             ((Tc->Pd.LastError >> 24) << 8) | (Tc->Pd.LastError & 0xFFU));
-      Tc->SourceFailed = 1U;
+      TcNoteRecovery(Tc);
       if (!Tc->Husb.Sink) return TcEnterReleasing(Tc, 0U);
       UsbTcStopPd(Tc);
       (void)TcVconnOff(Tc, 1);
@@ -1507,8 +1473,7 @@ TcSinking(USB_TC *Tc)
     }
     if (!Tc->Husb.Sink && Tc->Supply->Sample.State == MtkChargerVbusOn) {
       Tc->State = UsbTcSourcing;
-      Tc->StableMs = 0U;
-      Tc->LostMs = 0U;
+      Tc->CcLost = 0U;
       Tc->Attaches++;
       TcMark(Tc, UsbTcMarkSourcing);
       return PdDelay;
@@ -1519,21 +1484,25 @@ TcSinking(USB_TC *Tc)
     }
     Tc->CheckAt = Now + USB_TC_SOURCE_CHECK_MS;
   }
-  Holds = Tc->PdOn && UsbPdHoldsVbus(&Tc->Pd);
-  (void)TcClearEvents(Tc);
   Status = MtkHusb311TypecValidateSink(&Tc->Husb, Tc->Token, &Level);
+  if ((Status == MtkHusb311TypecSuccess) && TcReadPort(Tc, &Port)) Status = MtkHusb311TypecIoError;
   if (Status != MtkHusb311TypecSuccess) {
     TcNoteHusb(Tc, UsbTcAtSink, Status);
-    Tc->SourceFailed = 1U;
+    /* A failed read says nothing about the source (stock tcpci_alert
+     * returns): the contract goes on. */
+    if (Status == MtkHusb311TypecIoError) return PdDelay;
+    /* The TCPC no longer holds what the lease wrote. The source has seen no
+     * detach. */
+    Tc->VbusBefore = 1U;
     return TcEnterReleasing(Tc, 2U);
   }
   Tc->SinkRp = Level;
-  if (TcReadPort(Tc, &Port)) {
-    TcNote(Tc, UsbTcAtPort, MtkHusb311TypecIoError, 0U);
-    return PdDelay;
-  }
+  if (Level != 0U) TcRxDeadZone(Tc, Level == 1U);
+  /* A source keeps its Rp through a Hard Reset; a PR_Swap changes both. */
+  Holds = Tc->PdOn && UsbPdHoldsVbus(&Tc->Pd) &&
+          ((Level != 0U) || UsbPdPowerSwapInProgress(&Tc->Pd));
   if (Holds || (TcVbus(&Port) && (Level != 0U))) {
-    Tc->LostMs = 0U;
+    Tc->CcLost = 0U;
     /* Source readiness can arrive after the initial PD contract. Reopen the
      * normal policy at a stable sink check without dropping that contract. */
     if (Tc->EarlySink && !Holds && Tc->Io.SourcePowerReady &&
@@ -1543,20 +1512,14 @@ TcSinking(USB_TC *Tc)
         Tc->Pd.Caps = TcPdCaps(Tc, Tc->Pd.PowerRole, Tc->Pd.DataRole);
       }
     }
-    if (Tc->StableMs < USB_TC_STABLE_SOURCE_MS) {
-      Tc->StableMs += USB_TC_SOURCE_CHECK_MS;
-      if (Tc->StableMs >= USB_TC_STABLE_SOURCE_MS) {
-        Tc->SourceFailed = 0U;
-        Tc->BackoffMs = 0U;
-      }
-    }
     return PdDelay;
   }
-  Tc->LostMs += USB_TC_SOURCE_CHECK_MS;
-  if (Tc->LostMs < USB_TC_DETACH_MS) return PdDelay;
-  Tc->SourceFailed = 0U;
-  Tc->Detaches++;
-  return TcEnterReleasing(Tc, 2U);
+  if (TcVbus(&Port) && !Tc->CcLost) {
+    Tc->CcLost = 1U;
+    if (Tc->PdOn) Tc->CheckAt = Now + USB_TC_PD_DEBOUNCE_MS;
+    return PdDelay < USB_TC_PD_DEBOUNCE_MS ? PdDelay : USB_TC_PD_DEBOUNCE_MS;
+  }
+  return TcDetached(Tc, 2U);
 }
 
 /* An audio accessory stays while both CC pins show Ra (stock
@@ -1566,20 +1529,20 @@ TcSinking(USB_TC *Tc)
 static uint32_t
 TcAccessoryStep(USB_TC *Tc)
 {
+  MTK_HUSB311_TYPEC_STATUS Status;
   TC_PORT Port;
-  int Attached = 0;
 
   /* Nothing of ours to switch off or discharge: straight to the cleanup,
    * which VBUS the accessory supplies does not hold up. */
   if (Tc->Stopping) return TcEnterReleasing(Tc, 2U);
-  (void)TcClearEvents(Tc);
   if (TcReadPort(Tc, &Port)) {
     TcNote(Tc, UsbTcAtPort, MtkHusb311TypecIoError, 0U);
-  } else {
-    Attached = TcSourceValid(Tc);
-    Tc->AccessoryVbus = (uint8_t)(TcVbus(&Port) ? 1U : 0U);
+    return USB_TC_ACCESSORY_POLL_MS;
   }
-  if (Attached) {
+  Tc->AccessoryVbus = (uint8_t)(TcVbus(&Port) ? 1U : 0U);
+  Status = MtkHusb311TypecValidateSource(&Tc->Husb, Tc->Token);
+  if (Status == MtkHusb311TypecIoError) return USB_TC_ACCESSORY_POLL_MS;
+  if (Status == MtkHusb311TypecSuccess) {
     Tc->LostMs = 0U;
     Tc->AudioDebouncing = 0U;
     return USB_TC_ACCESSORY_POLL_MS;
@@ -1672,7 +1635,7 @@ TcReleased(USB_TC *Tc)
   Tc->Token = 0U;
   Tc->Phase = 0U;
   Tc->State = UsbTcIdle;
-  return Tc->SourceFailed ? TcBackoff(Tc) : USB_TC_HOLDOFF_MS;
+  return USB_TC_HOLDOFF_MS;
 }
 
 /* Boost off first, then wait for VBUS to discharge, then give the CC pins
@@ -1680,7 +1643,6 @@ TcReleased(USB_TC *Tc)
 static uint32_t
 TcReleasing(USB_TC *Tc)
 {
-  MTK_SC8989X_OTG_STATUS Otg = MtkSc8989xOtgSuccess;
   MTK_HUSB311_TYPEC_STATUS Status;
   TC_PORT Port;
 
@@ -1690,12 +1652,7 @@ TcReleasing(USB_TC *Tc)
     Tc->Phase = 2U;
   }
   if (Tc->Phase == 0U) {
-    Otg = TcVbusOff(Tc);
-    if (Otg != MtkSc8989xOtgSuccess) {
-      TcNote(Tc, UsbTcAtDisable, (uint32_t)Otg,
-             ((uint32_t)Tc->Otg.OwnedMask << 8) | Tc->Otg.RestoredMask);
-      return TcFault(Tc);
-    }
+    if (TcVbusOff(Tc) != MtkSc8989xOtgSuccess) return TcFault(Tc);
     (void)TcVconnOff(Tc, 0);
     Tc->Phase = 1U;
     Tc->WaitMs = 0U;
@@ -1718,13 +1675,12 @@ TcReleasing(USB_TC *Tc)
   if (Tc->Adopted) {
     if (TcRestoreSink(Tc)) {
       TcNote(Tc, UsbTcAtRestore, MtkHusb311TypecIoError, 0U);
-      return TcBackoff(Tc);
+      return USB_TC_IDLE_PROBE_MS;
     }
     return TcReleased(Tc);
   }
   if (Tc->Husb.State == MtkHusb311TypecStateIdle) return TcReleased(Tc);
   (void)TcVconnOff(Tc, 0);
-  (void)TcClearEvents(Tc);
   Status = MtkHusb311TypecStepCleanup(&Tc->Husb, Tc->Token);
   if (Status == MtkHusb311TypecPending) return TC_STEP_MS;
   if (Tc->Husb.State == MtkHusb311TypecStateIdle) {
@@ -1805,6 +1761,9 @@ UsbTcStart(USB_TC *Tc)
    * it without VBUS detection or with events latched: start it before the
    * next probe. */
   Tc->NeedPowerUp = 1U;
+  Tc->RxDeadZone = 0U;
+  /* A source already on VBUS has not seen this attach begin. */
+  Tc->VbusBefore = 1U;
   if (Tc->State == UsbTcStopped) {
     Tc->LastMark = UsbTcMarkNone;
     TcMark(Tc, UsbTcMarkStart);

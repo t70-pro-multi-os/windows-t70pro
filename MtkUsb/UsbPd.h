@@ -31,29 +31,29 @@
 #define USB_PD_STOCK_MFR_PID      0x0311U
 #define USB_PD_STOCK_BATTERY_DESIGN_CAP 0x0BB8U
 
-/* Stock tcpci_timer.c values in milliseconds; where stock gives a range
- * the middle is used. */
-#define USB_PD_T_SENDER_RESPONSE   27U
-#define USB_PD_T_SOURCE_CAP        150U
-#define USB_PD_T_PS_TRANSITION     500U
-#define USB_PD_T_SINK_WAIT_CAP     465U
-#define USB_PD_T_PS_HARD_RESET     30U
-#define USB_PD_T_PS_SOURCE_OFF     835U
-#define USB_PD_T_PS_SOURCE_ON      435U
-#define USB_PD_T_SRC_TRANSITION    30U
-#define USB_PD_T_SRC_RECOVER       830U
+/* tcpc_timer_desc of the stock T70 tcpc_class.ko, in milliseconds. */
+#define USB_PD_T_SENDER_RESPONSE   24U
+#define USB_PD_T_PD30_RESPONSE     3U   /* tcpc_enable_timer adds it for PD 3.0 */
+#define USB_PD_T_SOURCE_CAP        120U
+#define USB_PD_T_PS_TRANSITION     870U
+#define USB_PD_T_SINK_WAIT_CAP     772U
+#define USB_PD_T_PS_HARD_RESET     27U
+#define USB_PD_T_PS_SOURCE_OFF     784U
+#define USB_PD_T_PS_SOURCE_ON      408U
+#define USB_PD_T_SRC_TRANSITION    27U
+#define USB_PD_T_SRC_RECOVER       700U /* VSAFE0V_DELAY 40, then SRC_RECOVER 660 */
 #define USB_PD_T_VCONN_ON          100U /* old VCONN source waits for PS_RDY */
 #define USB_PD_T_VCONN_STABLE      50U
-#define USB_PD_T_VDM_RESPONSE      27U
-#define USB_PD_T_DISCOVER_ID       45U
-#define USB_PD_T_NO_RESPONSE       5000U
+#define USB_PD_T_VDM_RESPONSE      24U
+#define USB_PD_T_DISCOVER_ID       42U
+#define USB_PD_T_NO_RESPONSE       4700U
 #define USB_PD_T_SOURCE_START      20U
 #define USB_PD_T_SINK_REQUEST      100U
-#define USB_PD_T_SINK_TX           18U
-#define USB_PD_T_SAFE0V            650U
+#define USB_PD_T_SINK_TX           20U
+#define USB_PD_T_SAFE0V            600U
 #define USB_PD_T_HARD_RESET_SAFE0V 685U
 #define USB_PD_T_HARD_RESET_SAFE5V 1275U
-#define USB_PD_T_DFP_FLOW_DELAY    30U
+#define USB_PD_T_DFP_FLOW_DELAY    50U
 #define USB_PD_T_ROLE_SWAP_QUEUE  500U /* local budget while waiting for a free AMS */
 #define USB_PD_T_TX_RESULT         15U  /* a TCPC that never reports a result */
 #define USB_PD_POLL_BUSY_MS        2U
@@ -68,9 +68,10 @@
 #define USB_PD30_RETRY_COUNT       2U
 
 /* RECEIVE_DETECT: SOP and Hard Reset, plus SOP' while this port is the
- * VCONN source (MTK_HUSB311_TYPEC_RX_PD_SOP and _SOP_CABLE). */
+ * VCONN source, and Hard Reset alone (MTK_HUSB311_TYPEC_RX_PD_*). */
 #define USB_PD_RX_SOP        0x21U
 #define USB_PD_RX_SOP_CABLE  0x23U
+#define USB_PD_RX_HARD_RESET 0x20U
 
 typedef enum {
   UsbPdOff = 0,            /* not running: detached, stopped, or Type-C only */
@@ -177,9 +178,10 @@ typedef struct {
   uint32_t MilliVolts, MilliAmps;
 } USB_PD_CONTRACT;
 
-/* Replies from Ready whose action waits for their GoodCRC. */
-enum { UsbPdReplyNone = 0, UsbPdReplyDrSwap, UsbPdReplyPrSwap, UsbPdReplyVconnSwap,
-       UsbPdReplySoftReset };
+/* Replies from Ready that wait for their GoodCRC. Nothing follows Message; the
+ * port's roles change after the last two. */
+enum { UsbPdReplyNone = 0, UsbPdReplyMessage, UsbPdReplyVconnSwap, UsbPdReplySoftReset,
+       UsbPdReplyDrSwap, UsbPdReplyPrSwap };
 
 typedef enum {
   UsbPdDataRoleSwap = 1,
@@ -215,6 +217,12 @@ typedef struct {
   uint8_t RxNow;            /* RECEIVE_DETECT last set */
   uint8_t VconnDefault;     /* VCONN goes back on after a Hard Reset */
   uint8_t CapMismatch;      /* stock cap_miss_match */
+  /* Set after UsbPdStart for the attach found when the driver started. The
+   * boot loader answers no PD, so this source has spent its nCapsCount
+   * capabilities, and the T70's charger answers a Hard Reset with one 5 V
+   * PDO of five. Attaching again (Type-C error recovery) replaces the first
+   * Hard Reset, once, and brings them all back. */
+  uint8_t SilentSource;
   uint32_t Deadline, NoResponseAt, TxSentAt, DiscoverAt, RetryAt, SinkTxAt;
   uint32_t Now, SwapQueueDeadline, PowerSwapDeadline;
   /* The message received this step, if any. */
