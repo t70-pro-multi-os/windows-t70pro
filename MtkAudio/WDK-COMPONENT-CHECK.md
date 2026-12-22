@@ -1,5 +1,11 @@
 # Official-header component compile and link audit
 
+As of MtkAudio 0.3.3.17, render `NewStream` returns the exact service group
+created by `PcNewServiceGroup` and used for IRQ notification. PortCls owns the
+membership and dispatch of that group. The service-group and sink proxies
+described in the earlier audit entries were removed. See
+[Service Sink and Service Group Objects](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/service-sink-and-service-group-objects).
+
 2026-11-18, source baseline `098862d`, Linux ARM64 builder, clang-cl/lld 21.1.8,
 Microsoft NuGet WDK/SDK 10.0.28000.2526, headers 10.0.28000.0, KMDF 1.35.
 This is **not a completed Windows audio driver** or a successful driver link.

@@ -498,8 +498,7 @@ struct FixtureDma:IDmaChannel {TESTREFS
  void *SystemAddress()override{return nullptr;}ULONG AllocatedBufferSize()override{return 0;}void SetBufferSize(ULONG)override{}
  void CopyTo(void*,void*,ULONG)override{assert(false);}
 };
-struct FixtureGroup:IServiceGroup {TESTREFS};
-static FixtureStream FixtureS;static FixtureDma FixtureD;static FixtureGroup FixtureG;
+static FixtureStream FixtureS;static FixtureDma FixtureD;
 // Stream release fixture: objects the factory would publish, used across the
 // test and worker threads.
 #define ATOMREFS std::atomic<ULONG> Refs{1};ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
@@ -532,7 +531,8 @@ static NTSTATUS FakeProviderCreate(void *X,IPortWaveCyclic *,PKSDATAFORMAT,PMINI
  InterlockedIncrement(&F->Creates);F->FormatSize=104;
  NTSTATUS R=STATUS_SUCCESS;
  if(F->Stream&&(!F->Published||MtkWaveCyclicFactoryReclaim(F)!=STATUS_SUCCESS))R=STATUS_DEVICE_NOT_READY;
- if(R==STATUS_SUCCESS)R=F->Contract.Publish(F->Contract.Context,&RelS,&RelD,&RelG,S,D,G);
+ if(R==STATUS_SUCCESS)R=F->Contract.Publish(F->Contract.Context,&RelS,&RelD,S,D);
+ if(R==STATUS_SUCCESS){RelG.AddRef();*G=&RelG;}
  if(R==STATUS_SUCCESS){F->Stream=(MtkWaveCyclicStream *)(void *)RelPlaceholder;F->Published=true;F->Rate=48000;F->Channels=2;}
  else InterlockedIncrement(&F->CreateFailures);
  InterlockedExchange(&F->LastCreateStatus,R);F->Contract.Created(F->Contract.Context,R);
@@ -557,7 +557,7 @@ NTSTATUS MtkWaveCyclicFactoryReclaim(MTK_WAVECYCLIC_FACTORY *F){
  else InterlockedIncrement(&F->ReleaseFailures);
  InterlockedExchange(&F->LastReleaseStatus,S);K.Released(K.Context,At,S);return S;
 }
-static PMINIPORTWAVECYCLICSTREAM PublicS;static PDMACHANNEL PublicD;static PSERVICEGROUP PublicG;
+static PMINIPORTWAVECYCLICSTREAM PublicS;static PDMACHANNEL PublicD;
 static std::atomic<bool> CpuCloseBlocked{false};
 static std::atomic<unsigned> CpuCloseCalls{0};
 NTSTATUS MtkWaveCyclicFactoryClose(MTK_WAVECYCLIC_FACTORY *F){
@@ -689,7 +689,7 @@ NTSTATUS MtkWaveCyclicBoardOpen(MTK_WAVECYCLIC_BOARD *O,PDEVICE_OBJECT D,PDEVICE
   return S;
  }
  if(PublishFixture){
-  C(LastFactory->Contract.Publish(LastFactory->Contract.Context,&FixtureS,&FixtureD,&FixtureG,&PublicS,&PublicD,&PublicG)==0);
+  C(LastFactory->Contract.Publish(LastFactory->Contract.Context,&FixtureS,&FixtureD,&PublicS,&PublicD)==0);
   LastFactory->Published=true;LastFactory->Closing=true;
   // Deliberately fake the post-STOP/pre-COM-close boundary; never physical I/O.
   O->Irq.Initialized=true;O->Irq.Closed=true;O->Port.PublicationClosed=true;
@@ -1188,18 +1188,18 @@ int main(){
   for(unsigned Cycle=0;Cycle<60;Cycle++){
    const unsigned Kind=Cycle%4;
    auto Creates=F->Creates;auto X=Open(STATUS_SUCCESS);C(F->Creates==Creates+1&&!F->CreateFailures);
-   RelSink Sink;C(X.G->AddMember(&Sink)==STATUS_SUCCESS&&RelG.Member.load());
+   RelSink Sink;C(X.G==&RelG&&X.G->AddMember(&Sink)==STATUS_SUCCESS&&RelG.Member.load()==&Sink);
    Run();
    KSSTATE At=KSSTATE_RUN;
    if(Kind==0){Step(KSSTATE_RUN,KSSTATE_PAUSE,true);Step(KSSTATE_PAUSE,KSSTATE_ACQUIRE,false);Step(KSSTATE_ACQUIRE,KSSTATE_STOP,true);At=KSSTATE_STOP;}
    if(Kind==2){Step(KSSTATE_RUN,KSSTATE_PAUSE,true);At=KSSTATE_PAUSE;}
    if(Kind==3){Step(KSSTATE_RUN,KSSTATE_PAUSE,true);Step(KSSTATE_PAUSE,KSSTATE_ACQUIRE,false);At=KSSTATE_ACQUIRE;}
    ReclaimAt=At;
-   if(!(Cycle&1))X.G->RemoveMember(&Sink);
+   X.G->RemoveMember(&Sink);X.G->Release();
    auto Reclaimed=Reclaims.load();auto Observes=AmpObserves.load();auto Downs=AmpDowns;
-   X.S->Release();X.D->Release();Settle();
-   C(Reclaims==Reclaimed&&F->Published&&RenderCount()==N); // the pin still holds the group
-   X.G->Release(); // the last exported object: the worker thread reclaims
+   X.S->Release();Settle();
+   C(Reclaims==Reclaimed&&F->Published&&RenderCount()==N); // the pin still holds its DMA channel
+   X.D->Release(); // the last exported object wakes the reclaim thread
    Await(++N);auto D=RenderLast();
    C(D.Reason==MtkRenderDiagRelease&&D.StreamReleases==++Released&&(D.ReleaseState&0xffu)==(uint32_t)At&&!(D.ReleaseState>>8));
    C(!(D.Flags&(MTK_RENDER_DIAG_RUNNING|MTK_RENDER_DIAG_SPEAKER_ON))&&D.MsSinceRun==MTK_RENDER_DIAG_NO_TIME&&D.State==(uint32_t)At);
@@ -1398,7 +1398,7 @@ int main(){
  auto Task=HostThreads.back();HostThreads.clear();std::atomic<bool> Exited{false};
  std::thread Retired([&]{Task->Routine(Task->Context);Exited=true;});
  C(!Exited);CpuCloseBlocked=true;auto CallsBefore=CpuCloseCalls.load();
- Irql=DISPATCH_LEVEL;PublicS->Release();PublicD->Release();PublicG->Release();Irql=0;
+ Irql=DISPATCH_LEVEL;PublicS->Release();PublicD->Release();Irql=0;
  while(CpuCloseCalls==CallsBefore)std::this_thread::yield();
  // NOT_READY must sleep, rather than quarantine or self-signal a retry loop.
  OwnerRef->AddRef();OwnerRef->Release();
@@ -1413,7 +1413,7 @@ int main(){
  CpuCloseBlocked=false;
  // Export refs may have drained, but Parent refs still protect the Runtime.
  C(!Exited);Irql=DISPATCH_LEVEL;OwnerRef->Release();Irql=0;
- Retired.join();C(Exited&&!PdoRefs&&R.Refs==1&&FixtureS.Refs==1&&FixtureD.Refs==1&&FixtureG.Refs==1);
+ Retired.join();C(Exited&&!PdoRefs&&R.Refs==1&&FixtureS.Refs==1&&FixtureD.Refs==1);
  ThreadPins--;delete Task;DispatchStatus=0;CloseStatus=0;Device.DeviceExtension=Extension;
  // Quarantine deliberately retains lifetime indefinitely. Isolate its fixture
  // in a child so the parent test never pretends to release unproved hardware.

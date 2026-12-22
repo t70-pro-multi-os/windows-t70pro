@@ -45,7 +45,7 @@ struct MTK_WAVECYCLIC_BOARD {
  * Source ON/status are checked disabled before connection, never enabled here.
  * Stream provider must not start/publish during initialization. DetachStreams
  * proves DMA/hardware/client references stopped before mapping can be unmapped;
- * DrainService covers PortCls notification/exported group work, not just ISR.
+ * DrainService closes and drains calls into miniport state after IRQ notification submission has stopped.
  * ReleaseDomain runs after unmap and must not require this mapping. Failures
  * retain remaining ownership for explicit Close. Success is port+masked IRQ
  * initialization only, not RUN admission, publication, or audible playback.

@@ -28,8 +28,8 @@ struct Channel:IDmaChannel{
 };
 struct Port:IPortWaveCyclic{
  // Refs: export proxies release their parent (this port) on PortCls threads.
- std::atomic<ULONG> Refs{1};ULONG Notifications=0;NTSTATUS Status=0;bool Null=false;Channel C;
- void Notify(PSERVICEGROUP G)override{assert(G);++Notifications;}
+ std::atomic<ULONG> Refs{1};ULONG Notifications=0;PSERVICEGROUP NotifiedGroup=nullptr;NTSTATUS Status=0;bool Null=false;Channel C;
+ void Notify(PSERVICEGROUP G)override{assert(G);NotifiedGroup=G;++Notifications;}
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
  NTSTATUS Init(void *,void *,PUNKNOWN,PUNKNOWN,PRESOURCELIST)override{return STATUS_NOT_SUPPORTED;}
  NTSTATUS NewMasterDmaChannel(IDmaChannel **Out,PUNKNOWN U,PRESOURCELIST R,ULONG N,BOOLEAN A,BOOLEAN B,DMA_WIDTH,DMA_SPEED)override{
@@ -70,9 +70,9 @@ struct Group:IServiceGroup {ULONG Refs=1;PSERVICESINK Member=nullptr;
 NTSTATUS PcNewServiceGroup(PSERVICEGROUP *,PUNKNOWN){abort();}
 static NTSTATUS DrainStatus;static unsigned Drains;
 static MTK_AUDIO_EXPORT_OWNER *Exports;
-static NTSTATUS Publish(void *P,PMINIPORTWAVECYCLICSTREAM S,PDMACHANNEL D,PSERVICEGROUP G,
- PMINIPORTWAVECYCLICSTREAM *OS,PDMACHANNEL *OD,PSERVICEGROUP *OG){
- return MtkAudioExportWrap(Exports,(Port *)P,S,D,G,OS,OD,OG);
+static NTSTATUS Publish(void *P,PMINIPORTWAVECYCLICSTREAM S,PDMACHANNEL D,
+ PMINIPORTWAVECYCLICSTREAM *OS,PDMACHANNEL *OD){
+ return MtkAudioExportWrap(Exports,(Port *)P,S,D,OS,OD);
 }
 static NTSTATUS Drain(void *){++Drains;return DrainStatus?DrainStatus:Exports?MtkAudioExportDrain(Exports):0;}
 // Diagnostics: the SetState observer (with Describe from inside it) and the
@@ -157,7 +157,7 @@ static void FactoryTests(){
     auto Different=Negotiated;((unsigned char *)&Different.WaveFormatExt)[4]^=1;
     assert(S->SetFormat(&Different.DataFormat)==STATUS_NOT_SUPPORTED);
    }
-   if(Exports)assert(S!=F.Stream&&D!=F.Buffer.Channel&&G!=&Group&&Exports->Gate==3);
+   if(Exports)assert(S!=F.Stream&&D!=F.Buffer.Channel&&G==&Group&&Exports->Gate==2);
    else assert(S==F.Stream&&D==F.Buffer.Channel&&G==&Group);
    ULONG Size=0;auto Interval=S->SetNotificationFreq(10,&Size);
    ULONG Expected=(ULONG)((((uint64_t)Rate*10+999)/1000*Frame+15)&~15ull);
@@ -301,12 +301,10 @@ static MTK_WAVECYCLIC_SERVICE *CheckedService;
 static Port *CheckedPort;
 static unsigned ReadyCalls,PrepareCalls,StopCalls;
 static MTK_AUDIO_EXPORT_OWNER *CheckedExports;
-static NTSTATUS PauseCallbacks(void *){return MtkAudioExportPauseServices(CheckedExports);}
-static NTSTATUS ResumeCallbacks(void *){return MtkAudioExportResumeServices(CheckedExports);}
 struct CallbackSink:IServiceSink {
- ULONG Refs=1,Calls=0;std::atomic<bool> Hold{false},Entered{false};
+ ULONG Refs=1;
  ULONG AddRef()override{return ++Refs;}ULONG Release()override{return --Refs;}
- void RequestService()override{++Calls;Entered=true;while(Hold.load())std::this_thread::yield();}
+ void RequestService()override{}
 };
 static NTSTATUS CheckPaused(){
  unsigned N=CheckedPort->Notifications;assert(MtkWaveCyclicServiceNotifyConfirmed(CheckedService));
@@ -323,7 +321,7 @@ static void ServiceFactoryTests(){
   MTK_WAVECYCLIC_BOARD B={};B.Parent=&P;B.Resources=(PRESOURCELIST)&B;B.Lease=B.Started=true;
   B.Irq.Owner.Interrupt=(PKINTERRUPT)&B;B.Irq.Owner.Service.Port=&P;B.Irq.Owner.Service.Group=&G;
   CheckedService=&B.Irq.Owner.Service;CheckedPort=&P;
-  MTK_WAVECYCLIC_FACTORY F={};F.Board=&B;F.Contract={&P,Confirm,Remove,CheckedPrepare,CheckedReady,CheckedStop,Drain,Publish,PauseCallbacks,ResumeCallbacks};
+  MTK_WAVECYCLIC_FACTORY F={};F.Board=&B;F.Contract={&P,Confirm,Remove,CheckedPrepare,CheckedReady,CheckedStop,Drain,Publish};
   MtkWaveCyclicMiniport *M=nullptr;auto Provider=MtkWaveCyclicFactoryProvider(&F);
   assert(MtkWaveCyclicMiniport::Create(&P,Provider,&M)==0&&M->Init(nullptr,B.Resources,&P)==0);
   alignas(8) unsigned char W[104]={};auto Put16=[&](unsigned A,unsigned V){W[A]=(unsigned char)V;W[A+1]=(unsigned char)(V>>8);};
@@ -333,7 +331,7 @@ static void ServiceFactoryTests(){
   Put16(64,1);Put16(66,2);Put32(68,48000);Put32(72,192000);Put16(76,4);Put16(78,16);
   PMINIPORTWAVECYCLICSTREAM S=nullptr;PDMACHANNEL D=nullptr;PSERVICEGROUP GroupOut=nullptr;
   assert(M->NewStream(&S,nullptr,(POOL_TYPE)0,0,FALSE,(PKSDATAFORMAT)W,&D,&GroupOut)==0);
-  assert(GroupOut->AddMember(&Sink)==0&&G.Member);auto Late=G.Member;Late->AddRef();
+  assert(GroupOut==&G&&GroupOut->AddMember(&Sink)==0&&G.Member==&Sink);
   if(Case==1)PrepareStatus=STATUS_IO_TIMEOUT;
   if(Case==2)B.Irq.Owner.Service.Gate=1; // model an admitted ISR Notify not yet returned
   NTSTATUS A=S->SetState(KSSTATE_ACQUIRE);
@@ -351,18 +349,17 @@ static void ServiceFactoryTests(){
     assert(F.Stream&&F.Buffer.Channel&&!P.C.Free); // no rollback/free disguised as success
    }else{
     assert(Run==0);unsigned N=P.Notifications;assert(MtkWaveCyclicServiceNotifyConfirmed(CheckedService)&&P.Notifications==N+1);
+    assert(P.NotifiedGroup==GroupOut);
     Registers[0x5c/4]=0x123400+192;Registers[0x58/4]=0;
     if(Case==7)StoppedStatus=STATUS_IO_TIMEOUT;
-    if(Case==8)B.Irq.Owner.Service.Gate=1;
-    std::thread Active;
-    if(Case>=9){Sink.Entered=false;Sink.Hold=true;Active=std::thread([&]{Late->RequestService();});while(!Sink.Entered.load())std::this_thread::yield();}
+    if(Case>=8)B.Irq.Owner.Service.Gate=1;
     NTSTATUS Pause=S->SetState(KSSTATE_PAUSE);
     if(Case>=9){
      assert(Pause==STATUS_DEVICE_NOT_READY&&StopCalls==0);auto AfterStop=Calls;
      ULONG Position=0xfeed;assert(S->GetPosition(&Position)==STATUS_DEVICE_NOT_READY&&Position==0xfeed);
      assert(S->SetState(KSSTATE_RUN)==STATUS_DEVICE_NOT_READY&&S->SetState(KSSTATE_ACQUIRE)==STATUS_DEVICE_NOT_READY);
      assert(S->SetState(KSSTATE_PAUSE)==STATUS_DEVICE_NOT_READY&&Calls==AfterStop);
-     Sink.Hold=false;Active.join();
+     InterlockedDecrement(&B.Irq.Owner.Service.Gate);
      if(Case==10){
       D->SetBufferSize(1920);
       assert(S->SetState(KSSTATE_PAUSE)==STATUS_DEVICE_DATA_ERROR&&Calls==AfterStop&&StopCalls==0);
@@ -384,16 +381,11 @@ static void ServiceFactoryTests(){
     else{assert(Pause==0&&StopCalls==1);CheckPaused();assert(S->SetState(KSSTATE_RUN)==0&&ReadyCalls==2);}
    }
   }
-  // Actual export member proxy suppresses originals during settled pause and
-  // failed RUN. Early service-Pause failures never claimed callback rundown.
-  ULONG BeforeSink=Sink.Calls;Late->RequestService();
-  if(Case==0||Case==2||Case==8)assert(Sink.Calls==BeforeSink+1);
-  else assert(Sink.Calls==BeforeSink);
   // Complete injected active Notify; production Pause itself does not fake it.
   if(Case==2||Case==8)InterlockedDecrement(&B.Irq.Owner.Service.Gate);
   if(Case!=0)CheckPaused();
   Fail=0;ExecuteStatus=ConfirmStatus=PrepareStatus=StoppedStatus=0;
-  assert(MtkAudioExportDrainServices(&E)==0);Late->RequestService();Late->Release();assert(Sink.Refs==1);
+  GroupOut->RemoveMember(&Sink);assert(Sink.Refs==1&&MtkAudioExportQuiesce(&E)==0);
   S->Release();D->Release();GroupOut->Release();
   assert(B.BeforeIrqClose(B.StreamOwner)==0);B.Irq.Owner.Interrupt=nullptr;
   assert(MtkWaveCyclicFactoryClose(&F)==0&&M->Close(Confirm,&P)==0&&M->Release()==0);
@@ -401,11 +393,8 @@ static void ServiceFactoryTests(){
  }
  puts("Factory service pause/resume: 12 actual service/stream failure and ordering cases");
 }
-// Stream release: once PortCls has released every exported object of a
-// stream (pin closed), Reclaim stops DL1 through the stream's own Close from
-// whatever state it was left in, pauses the IRQ service and the export
-// callbacks, frees the stream, its channel and buffer and the member nodes,
-// and reopens admission. Real stream, factory, miniport and export owner.
+// Closing the pin releases the stream and DMA channel. The factory then
+// stops DL1 and reclaims the buffer from whatever state the pin left it in.
 static std::vector<std::pair<KSSTATE,NTSTATUS>> ReleaseCalls;static unsigned Removes;
 static NTSTATUS Recycle(void *C){assert(C==CheckedPort);return MtkAudioExportRecycle(CheckedExports);}
 static void ReleasedHook(void *C,KSSTATE At,NTSTATUS S){assert(C==CheckedPort&&Irql==PASSIVE_LEVEL);ReleaseCalls.push_back({At,S});}
@@ -419,7 +408,7 @@ static void ReclaimTests(){
  B.Irq.Owner.Interrupt=(PKINTERRUPT)&B;B.Irq.Owner.Service.Port=&P;B.Irq.Owner.Service.Group=&G;
  CheckedService=&B.Irq.Owner.Service;CheckedPort=&P;
  MTK_WAVECYCLIC_FACTORY F={};F.Board=&B;
- F.Contract={&P,Confirm,CountedRemove,CheckedPrepare,CheckedReady,CheckedStop,Drain,Publish,PauseCallbacks,ResumeCallbacks};
+ F.Contract={&P,Confirm,CountedRemove,CheckedPrepare,CheckedReady,CheckedStop,Drain,Publish};
  F.Contract.Observe=Observed;F.Contract.Created=CreatedHook;F.Contract.RecycleExports=Recycle;F.Contract.Released=ReleasedHook;
  ObservedFactory=&F;ObservedContext=&P;Observations.clear();Creations.clear();ReleaseCalls.clear();
  MtkWaveCyclicMiniport *M=nullptr;auto Provider=MtkWaveCyclicFactoryProvider(&F);
@@ -434,7 +423,7 @@ static void ReclaimTests(){
   void Drop(){if(S)S->Release();if(D)D->Release();if(G)G->Release();S=nullptr;D=nullptr;G=nullptr;}};
  auto Open=[&](NTSTATUS Expected){
   Pin X;NTSTATUS St=M->NewStream(&X.S,nullptr,(POOL_TYPE)0,0,FALSE,(PKSDATAFORMAT)W,&X.D,&X.G);
-  assert(St==Expected);assert(Expected==0?(X.S&&X.D&&X.G&&F.Stream&&F.Published):(!X.S&&!X.D&&!X.G));return X;
+  assert(St==Expected);assert(Expected==0?(X.S&&X.D&&X.G==&G&&F.Stream&&F.Published):(!X.S&&!X.D&&!X.G));return X;
  };
  auto ToRun=[&](Pin &X){
   assert(X.S->SetState(KSSTATE_ACQUIRE)==0&&X.S->SetState(KSSTATE_PAUSE)==0&&X.S->SetState(KSSTATE_RUN)==0);
@@ -442,13 +431,12 @@ static void ReclaimTests(){
   assert(MtkWaveCyclicServiceNotifyConfirmed(CheckedService)&&P.Notifications==N+1); // live IRQ path
   Registers[0x5c/4]=0x123400+192;Registers[0x58/4]=0;
  };
- // The released stream is gone: hardware stopped, service and callbacks
- // paused, every reference returned, admission open again.
+ // Closing the pin stops hardware and IRQ notifications and frees the buffer.
  auto Gone=[&](unsigned From,unsigned Frees,unsigned Releases){
   assert(!F.Stream&&!F.Published&&!F.Buffer.Channel&&!F.Rate&&!F.Channels&&!F.Closing);
   assert(F.Releases==(LONG)Releases&&F.LastReleaseStatus==0&&F.CleanupStatus==0);
   assert(Wrote(From,0x3a8)&&!(Registers[0x3a0/4]&1)); // stock STOP: IRQ off, status cleared
-  assert(P.C.Free==Frees&&!P.C.Refs&&P.Refs==PortRefs&&G.Refs==1&&!G.Member&&!E.Members&&!E.Gate); // channel returned to the port // channel returned to the port
+  assert(P.C.Free==Frees&&!P.C.Refs&&P.Refs==PortRefs&&G.Refs==1&&!G.Member&&!E.Gate);
   unsigned N=P.Notifications;assert(MtkWaveCyclicServiceNotifyConfirmed(CheckedService)&&P.Notifications==N);
  };
  unsigned Frees=0,Releases=0,Created=0;
@@ -463,10 +451,9 @@ static void ReclaimTests(){
   if(Kind==0){assert(X.S->SetState(KSSTATE_PAUSE)==0&&X.S->SetState(KSSTATE_ACQUIRE)==0&&X.S->SetState(KSSTATE_STOP)==0);At=KSSTATE_STOP;}
   if(Kind==2){assert(X.S->SetState(KSSTATE_PAUSE)==0);At=KSSTATE_PAUSE;}
   if(Kind==3){assert(X.S->SetState(KSSTATE_ACQUIRE)==0);At=KSSTATE_ACQUIRE;}
-  // PortCls removes its member itself on even cycles, not on odd ones.
-  if(!(Cycle&1))X.G->RemoveMember(&Sink);
-  // A pin still holding any one object keeps its stream: no hardware access.
-  X.S->Release();X.D->Release();X.S=nullptr;X.D=nullptr;
+  X.G->RemoveMember(&Sink);X.G->Release();X.G=nullptr;
+  // An outstanding DMA reference keeps the buffer live after stream release.
+  X.S->Release();X.S=nullptr;
   const unsigned Before=Calls;const size_t Seen=ReleaseCalls.size();
   assert(MtkWaveCyclicFactoryReclaim(&F)==STATUS_DEVICE_BUSY&&F.Stream&&F.Published&&Calls==Before&&ReleaseCalls.size()==Seen);
   X.Drop();Frees++;Releases++;const unsigned Stops=Removes;
@@ -500,19 +487,20 @@ static void ReclaimTests(){
   assert(F.Releases==(LONG)Releases&&P.C.Free==Frees);
   Next.Drop();Frees++;Releases++;Calls=0;assert(MtkWaveCyclicFactoryReclaim(&F)==0);Gone(0,Frees,Releases);
  }
- // A sink callback still returning: Recycle cannot close that member yet,
- // so nothing is stopped; it completes on the retry.
+ // The service group belongs to PortCls. Its reference can outlive the
+ // stream while a caller's stream reference still protects the buffer.
  {
-  Calls=0;auto A=Open(STATUS_SUCCESS);CallbackSink Sink;assert(A.G->AddMember(&Sink)==0);auto Late=G.Member;Late->AddRef();
-  ToRun(A);Sink.Entered=false;Sink.Hold=true;std::thread Active([&]{Late->RequestService();});
-  while(!Sink.Entered.load())std::this_thread::yield();
-  A.Drop();const unsigned Stops=Removes;const size_t Seen=ReleaseCalls.size();
-  assert(MtkWaveCyclicFactoryReclaim(&F)==STATUS_DEVICE_NOT_READY&&Removes==Stops&&ReleaseCalls.size()==Seen&&F.Stream);
+  Calls=0;auto A=Open(STATUS_SUCCESS);ToRun(A);
+  auto ServiceStream=A.S;ServiceStream->AddRef();
+  auto ServiceGroup=A.G;A.G=nullptr;
+  A.Drop();
+  const unsigned Stops=Removes;const size_t Seen=ReleaseCalls.size();
+  assert(MtkWaveCyclicFactoryReclaim(&F)==STATUS_DEVICE_BUSY&&Removes==Stops&&ReleaseCalls.size()==Seen&&F.Stream);
   assert(Open(STATUS_DEVICE_NOT_READY).S==nullptr&&F.CreateFailures==2);
-  Sink.Hold=false;Active.join();
+  ServiceStream->Release();
   Frees++;Releases++;assert(MtkWaveCyclicFactoryReclaim(&F)==0&&Removes==Stops+1);
-  Late->RequestService();Late->Release();assert(Sink.Refs==1); // a late group-held reference is a no-op
-  Gone(0,Frees,Releases); // the group-held reference pinned the parent until now
+  assert(ServiceGroup==&G&&G.Refs==2);
+  ServiceGroup->Release();Gone(0,Frees,Releases);
  }
  // A failed stop (IRQ executor refused) keeps the stream and is retried; an
  // ISR Notify still returning after the stop keeps it too, without a second

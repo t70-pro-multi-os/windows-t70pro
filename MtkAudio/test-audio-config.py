@@ -75,7 +75,7 @@ assert not any('aw882xx_acf.bin' in line for line in active)
 assert [line.strip() for line in inf.splitlines() if line.startswith(';optional-acf ')] == [
     ';optional-acf aw882xx_acf.bin=1', ';optional-acf aw882xx_acf.bin']
 driver_ver = [line.split('=', 1)[1].strip() for line in inf.splitlines() if line.startswith('DriverVer=')]
-assert driver_ver == ['12/22/2026,0.3.3.16']
+assert driver_ver == ['12/22/2026,0.3.3.17']
 assert [line for line in active if 'acpi\\' in line] == [r'%description%=install,acpi\hana67ad']
 # Core PortCls/KS registration belongs to the model's actual DDInstall.
 install = inf.split('[Install.NT]', 1)[1].split('[', 1)[0]
@@ -109,7 +109,6 @@ assert sum((root/source).read_text().count('PcRegisterSubdevice(') for source in
 with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
     for name, sources in (
         ('MtkTopologyMiniportTest', ('AnalogJack', 'MtkTopologyMiniport', 'MtkTopologyMiniportTest')),
-        ('AudioServiceSinkOwnerTest', ('AudioServiceSinkOwner', 'AudioServiceSinkOwnerTest')),
         ('AudioEndpointTest', ('AnalogJack', 'MtkTopologyMiniport', 'AudioEndpoint', 'AudioEndpointTest'))):
         exe = Path(tmp)/name
         compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
@@ -229,7 +228,7 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'),
                     *[str(root/(name+'.cpp')) for name in ('WaveCyclicBuffer',
-                      'WaveCyclicStream','WaveCyclicFactory','WaveCyclicService','WaveCyclicMiniport','AudioServiceSinkOwner','AudioExportOwner','WaveCyclicStreamTest')], *config_objects, *start_objects,
+                      'WaveCyclicStream','WaveCyclicFactory','WaveCyclicService','WaveCyclicMiniport','AudioExportOwner','WaveCyclicStreamTest')], *config_objects, *start_objects,
                     '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     exe = Path(tmp) / 'WaveRtFormatTest'
@@ -244,7 +243,7 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
     compile_test(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'),
-                    str(root/'AudioServiceSinkOwner.cpp'),str(root/'AudioExportOwner.cpp'),str(root/'AudioExportOwnerTest.cpp'),
+                    str(root/'AudioExportOwner.cpp'),str(root/'AudioExportOwnerTest.cpp'),
                     '-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 
@@ -277,7 +276,7 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'),
                     *[str(root/(name+'.cpp')) for name in ('AudioDomainOwner',
-                      'AudioServiceSinkOwner','AudioExportOwner','AnalogJack','AudioCyclicStart','AudioDriverTest')],
+                      'AudioExportOwner','AnalogJack','AudioCyclicStart','AudioDriverTest')],
                     str(render_diag), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
@@ -585,7 +584,7 @@ with tempfile.TemporaryDirectory(prefix='woa-audio-config-') as tmp:
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                     '-I'+str(root/'Tests/include'),
                     *[str(root/(name+'.cpp')) for name in ('AudioDomainOwner',
-                      'AudioServiceSinkOwner', 'AudioExportOwner', 'AudioCyclicStart',
+                      'AudioExportOwner', 'AudioCyclicStart',
                       'WaveCyclicService', 'WaveCyclicBuffer', 'CaptureMiniport', 'AnalogJack', 'MicTopology',
                       'AudioCapture', 'FmTopology', 'FmCapture', 'AfeDl1Interrupt', 'AudioDuplexTest')],
                     str(render_diag), *fm_objects, *capture_objects, '-o', str(exe)], check=True)

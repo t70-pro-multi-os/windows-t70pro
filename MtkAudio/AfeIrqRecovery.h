@@ -22,11 +22,10 @@ struct MTK_AFE_IRQ_RECOVERY {
  * before any work is queued. OS queued-work device reference alone is not enough. Connect copies validated IRQ/I/O into owner.
  * ISR masks then schedules once. DPC queues PASSIVE work, which masks/disconnects
  * under internal mutex, retaining all references. No automatic restart/reset.
- * Close disconnects under mutex, drops mutex, drains DPC/work, then drains actual
- * PortCls service users through caller callback before releasing. Never called
- * from this object's worker/ISR/drain callback. No indefinite hardware polling.
+ * Close disconnects under mutex, drops the mutex, and drains DPC/work.
+ * DrainService checks miniport-call rundown before Close releases the IRQ's
+ * PortCls group reference. Call Close outside the worker, ISR and callbacks.
  * Queued work can delay Close; callers must not hold locks needed by callbacks.
- * DrainService must cover all exported group users/PortCls work, not this worker.
  * Mask failure keeps everything for explicit retry. Original fault is preserved.
  * After successful Close caller must still exclude all API callers before free.
  */

@@ -137,7 +137,8 @@ typedef struct {
 typedef struct {
   uint32_t Magic,Version,Size,Sequence,Reason,Flags,MsSinceRun,MsSinceBoot;
   uint32_t StreamCreates,StreamCreateFailures,LastCreateStatus,SetState[4],SetStateFailures,Runs;
-  uint32_t IsrCalls,IsrDl1,IsrUnclaimed,NotifySubmitted,NotifySuppressed,ServiceForwarded,ServiceSuppressed;
+  uint32_t IsrCalls,IsrDl1,IsrUnclaimed,NotifySubmitted,NotifySuppressed;
+  uint32_t ReservedService[2];  /* former sink proxy counters, retain record offsets */
   uint32_t PositionCalls,PositionFailures,LastPosition,CopyCalls,CopyBytes,SilenceCalls,SilenceBytes,IrqLastError;
   uint32_t Rate,Channels,Bits,FormatSize,AllocatedBytes,RingBytes,PeriodBytes,PeriodFrames;
   uint32_t DmaBase,NotificationMs,State,LastTransition,LastTransitionStatus;

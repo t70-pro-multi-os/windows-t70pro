@@ -9,13 +9,8 @@ struct MTK_WAVECYCLIC_STREAM_CONTRACT {
  NTSTATUS (*DrainExports)(void *);
  // Optional real export owner: borrowed internal interfaces -> independently
  // retained public interfaces. Failure leaves no live output references.
- NTSTATUS (*Publish)(void *,PMINIPORTWAVECYCLICSTREAM,PDMACHANNEL,PSERVICEGROUP,
-  PMINIPORTWAVECYCLICSTREAM *,PDMACHANNEL *,PSERVICEGROUP *)=nullptr;
- // Optional for legacy/test providers; production supplies actual shared sink
- // admission. These do not cancel queued DPCs. Resume requires valid buffers
- // for any late callback, and neither callback proves hardware pause position.
- NTSTATUS (*PauseCallbacks)(void *)=nullptr;
- NTSTATUS (*ResumeCallbacks)(void *)=nullptr;
+ NTSTATUS (*Publish)(void *,PMINIPORTWAVECYCLICSTREAM,PDMACHANNEL,
+  PMINIPORTWAVECYCLICSTREAM *,PDMACHANNEL *)=nullptr;
  // Optional diagnostics, neither can change a result: a SetState observer
  // bound to every created stream (MtkWaveCyclicStream::BindObserver), and a
  // PASSIVE notification at the end of every NewStream with its status.
@@ -66,12 +61,10 @@ struct MTK_WAVECYCLIC_FACTORY {
  * CPU/service rundown complete BEFORE IRQ teardown. It does not wait for export
  * references or free the channel/Port. The integrating owner MUST call final
  * Close from its post-IRQ DetachStreams path before unmapping/releasing storage.
- * Owner must retain this storage through all exported COM references. DrainExports is
- * real PortCls/client rundown, not a refcount guess. Failure keeps ownership and
- * blocks another stream; retry Close explicitly. One stream at a time: NewStream
- * is refused while the published stream's consumer still holds any exported
- * object, and first reclaims a published stream it no longer holds.
- * The SAME IRQ-owned service group is returned, never a detached synthetic one.
+ * DrainExports checks that device-facing calls and the exported stream and DMA
+ * channel references have drained. Failed Close retains ownership and blocks
+ * another stream. NewStream reclaims the previous stream after those references
+ * drain. It returns a separate COM reference to the IRQ-owned service group.
  * Create failures publish no outputs, including cleanup failures; retained
  * unpublished stream is reachable here until Close succeeds. Successfully
  * cleaned unpublished creation failures keep the initialized factory usable for
@@ -87,7 +80,7 @@ NTSTATUS MtkWaveCyclicFactoryClose(MTK_WAVECYCLIC_FACTORY *);
  * the published stream's consumer has released every exported object (PortCls
  * closed the pin), in whatever state it left the stream: ends the publication
  * (RecycleExports), executes the stream's Close (stock DL1 STOP and provider
- * Remove, as at device stop), closes notification submission and callbacks,
+ * Remove, as at device stop), closes IRQ notification submission,
  * then releases the stream and its DMA channel/buffer so the next NewStream
  * can create a new one. Success when nothing is published; STATUS_DEVICE_BUSY,
  * with no change, while the consumer still holds an object; NOT_READY after

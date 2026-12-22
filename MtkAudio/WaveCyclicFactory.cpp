@@ -42,28 +42,22 @@ static NTSTATUS Access(void *C){auto F=(MTK_WAVECYCLIC_FACTORY *)C;return F->Con
 static NTSTATUS Prepare(void *C){
  auto F=(MTK_WAVECYCLIC_FACTORY *)C;
  NTSTATUS S=MtkWaveCyclicServicePause(&F->Board->Irq.Owner.Service);
- if(S==STATUS_SUCCESS&&F->Contract.PauseCallbacks)S=Exact(F->Contract.PauseCallbacks(F->Contract.Context));
  return S==STATUS_SUCCESS?Exact(F->Contract.Prepare(F->Contract.Context)):S;
 }
 static NTSTATUS Stopped(void *C){
  auto F=(MTK_WAVECYCLIC_FACTORY *)C;
- // Stream has already executed stock STOP. Pause closes only submission;
- // downstream queued callbacks/position policy remain the provider's job.
+ // DL1 has stopped. Finalize the pause after in-flight Notify calls return.
  NTSTATUS S=MtkWaveCyclicServicePause(&F->Board->Irq.Owner.Service);
- if(S==STATUS_SUCCESS&&F->Contract.PauseCallbacks)S=Exact(F->Contract.PauseCallbacks(F->Contract.Context));
  return S==STATUS_SUCCESS?Exact(F->Contract.Stopped(F->Contract.Context)):S;
 }
 static NTSTATUS Ready(void *C){
  auto F=(MTK_WAVECYCLIC_FACTORY *)C;
  NTSTATUS S=Exact(F->Contract.Ready(F->Contract.Context));
- if(S==STATUS_SUCCESS&&F->Contract.ResumeCallbacks)S=Exact(F->Contract.ResumeCallbacks(F->Contract.Context));
  return S==STATUS_SUCCESS?MtkWaveCyclicServiceResume(&F->Board->Irq.Owner.Service):S;
 }
 static NTSTATUS AbortRun(void *C){
  auto F=(MTK_WAVECYCLIC_FACTORY *)C;
- NTSTATUS S=MtkWaveCyclicServicePause(&F->Board->Irq.Owner.Service);
- NTSTATUS Callbacks=F->Contract.PauseCallbacks?Exact(F->Contract.PauseCallbacks(F->Contract.Context)):STATUS_SUCCESS;
- return S==STATUS_SUCCESS?Callbacks:S;
+ return MtkWaveCyclicServicePause(&F->Board->Irq.Owner.Service);
 }
 static NTSTATUS Remove(void *C){
  auto F=(MTK_WAVECYCLIC_FACTORY *)C;auto B=F->Board;
@@ -89,7 +83,6 @@ NTSTATUS MtkWaveCyclicFactoryReclaim(MTK_WAVECYCLIC_FACTORY *F){
  if(K.Released)K.Released(K.Context,At,STATUS_PENDING);
  S=F->Stream->Close();
  if(S==STATUS_SUCCESS)S=MtkWaveCyclicServicePause(&F->Board->Irq.Owner.Service);
- if(S==STATUS_SUCCESS&&K.PauseCallbacks)S=Exact(K.PauseCallbacks(K.Context));
  if(S==STATUS_SUCCESS){
   F->Published=false;
   auto P=F->Stream;F->Stream=nullptr;P->Release();
@@ -144,16 +137,18 @@ static NTSTATUS CreateStream(MTK_WAVECYCLIC_FACTORY *F,IPortWaveCyclic *P,PKSDAT
   ULONG Size=0;if(!F->Stream->SetNotificationFreq(10,&Size)||!Size){S=STATUS_DEVICE_NOT_READY;goto Failed;}
  }
  if(F->Contract.Publish){
-  PMINIPORTWAVECYCLICSTREAM PublicS=nullptr;PDMACHANNEL PublicD=nullptr;PSERVICEGROUP PublicG=nullptr;
-  S=Exact(F->Contract.Publish(F->Contract.Context,F->Stream,F->Buffer.Channel,
-    B->Irq.Owner.Service.Group,&PublicS,&PublicD,&PublicG));
-  if(S==STATUS_SUCCESS&&(!PublicS||!PublicD||!PublicG))S=STATUS_DEVICE_NOT_READY;
-  if(S!=STATUS_SUCCESS){if(PublicS)PublicS->Release();if(PublicD)PublicD->Release();if(PublicG)PublicG->Release();goto Failed;}
-  *Out=PublicS;*D=PublicD;*G=PublicG;
+  PMINIPORTWAVECYCLICSTREAM PublicS=nullptr;PDMACHANNEL PublicD=nullptr;
+  S=Exact(F->Contract.Publish(F->Contract.Context,F->Stream,F->Buffer.Channel,&PublicS,&PublicD));
+  if(S==STATUS_SUCCESS&&(!PublicS||!PublicD))S=STATUS_DEVICE_NOT_READY;
+  if(S!=STATUS_SUCCESS){if(PublicS)PublicS->Release();if(PublicD)PublicD->Release();goto Failed;}
+  *Out=PublicS;*D=PublicD;
  }else{
-  F->Stream->AddRef();F->Buffer.Channel->AddRef();B->Irq.Owner.Service.Group->AddRef();
-  *Out=F->Stream;*D=F->Buffer.Channel;*G=B->Irq.Owner.Service.Group;
+  F->Stream->AddRef();F->Buffer.Channel->AddRef();
+  *Out=F->Stream;*D=F->Buffer.Channel;
  }
+ // NewStream and the IRQ's Notify use the same PortCls service group.
+ B->Irq.Owner.Service.Group->AddRef();
+ *G=B->Irq.Owner.Service.Group;
  F->Published=true;return STATUS_SUCCESS;
 Failed:
  // A failed, unpublished NewStream is not device removal. Keep the initialized

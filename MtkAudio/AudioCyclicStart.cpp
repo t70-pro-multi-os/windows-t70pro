@@ -274,7 +274,6 @@ public:
   // Counters the ISR, DPC and stream methods update outside StreamLock.
   D.IsrCalls=Peek(H.Calls);D.IsrDl1=Peek(H.Dl1);D.IsrUnclaimed=Peek(H.Unclaimed);D.IrqLastError=Peek(H.LastError);
   auto &V=Board.Irq.Owner.Service;D.NotifySubmitted=Peek(V.Submitted);D.NotifySuppressed=Peek(V.Suppressed);
-  D.ServiceForwarded=Peek(Exports.ServiceGate.Forwarded);D.ServiceSuppressed=Peek(Exports.ServiceGate.Suppressed);
   auto &K=Factory.StreamCounters;
   D.PositionCalls=Peek(K.PositionCalls);D.PositionFailures=Peek(K.PositionFailures);D.LastPosition=Peek(K.LastPosition);
   D.CopyCalls=Peek(Exports.CopyCalls);D.CopyBytes=Peek(Exports.CopyBytes);
@@ -422,7 +421,6 @@ public:
  // NewStream. Returns ms until a retry of a failed release, 0 for none.
  ULONG ReclaimService(){
   Acquire(&StreamLock);
-  if(Factory.Stream&&Factory.Published)MtkAudioExportFinishRemovals(&Exports);
   // The worker can wake during BoardOpen or its failure cleanup. Stream
   // starts null and only NewStream can install it under this lock. Check
   // it before reading any flags those startup paths can still be writing.
@@ -432,7 +430,7 @@ public:
   NTSTATUS S=Due?MtkWaveCyclicFactoryReclaim(&Factory):STATUS_SUCCESS;
   Drop(&StreamLock);
   if(S==STATUS_SUCCESS||S==STATUS_DEVICE_BUSY){ReclaimTries=0;return 0;}
-  // A sink callback or notification still returning, or a failed stop.
+  // An IRQ notification still returning, or a failed stop.
   return ++ReclaimTries<50?10:1000;
  }
  // Miniport provider: the factory's, with NewStream under StreamLock.
@@ -451,8 +449,6 @@ public:
   void *P=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(Runtime),Tag);if(!P)return STATUS_INSUFFICIENT_RESOURCES;
   auto O=new(P) Runtime;O->Device=Device;
   KeInitializeSpinLock(&O->RefLock);KeInitializeEvent(&O->Changed,NotificationEvent,FALSE);
-  O->Exports.ServiceGate.RundownContext=O;
-  O->Exports.ServiceGate.RundownReady=[](void *Context){static_cast<Runtime *>(Context)->Wake();};
   KeInitializeMutex(&O->AmpLock,0);KeInitializeMutex(&O->DiagOrder,0);KeInitializeMutex(&O->DiagLock,0);
   KeInitializeMutex(&O->StreamLock,0);KeInitializeMutex(&O->OutputLock,0);
   KeInitializeMutex(&O->JackLock,0);
@@ -605,9 +601,7 @@ public:
  }
  static NTSTATUS Claim(void *C){auto O=(Runtime *)C;return MtkAudioDomainAcquire(&O->Domain,O->Device,O->Pdo);}
  static NTSTATUS Unclaim(void *C){return MtkAudioDomainRelease(&((Runtime *)C)->Domain);}
- static NTSTATUS PauseService(void *C){return MtkAudioExportPauseServices(&((Runtime *)C)->Exports);}
- static NTSTATUS ResumeService(void *C){return MtkAudioExportResumeServices(&((Runtime *)C)->Exports);}
- static NTSTATUS DrainService(void *C){return MtkAudioExportDrainServices(&((Runtime *)C)->Exports);}
+ static NTSTATUS DrainService(void *C){return MtkAudioExportQuiesce(&((Runtime *)C)->Exports);}
  static NTSTATUS Drain(void *C){return MtkAudioExportDrain(&((Runtime *)C)->Exports);}
  static NTSTATUS Recycle(void *C){return MtkAudioExportRecycle(&((Runtime *)C)->Exports);}
  static NTSTATUS Detach(void *C){
@@ -615,9 +609,9 @@ public:
   NTSTATUS S=MtkWaveCyclicFactoryClose(&O->Factory);
   return S==STATUS_SUCCESS?Drain(C):S;
  }
- static NTSTATUS Publish(void *C,PMINIPORTWAVECYCLICSTREAM S,PDMACHANNEL D,PSERVICEGROUP G,
-   PMINIPORTWAVECYCLICSTREAM *OS,PDMACHANNEL *OD,PSERVICEGROUP *OG){
-  auto O=(Runtime *)C;return MtkAudioExportWrap(&O->Exports,O,S,D,G,OS,OD,OG);
+ static NTSTATUS Publish(void *C,PMINIPORTWAVECYCLICSTREAM S,PDMACHANNEL D,
+   PMINIPORTWAVECYCLICSTREAM *OS,PDMACHANNEL *OD){
+  auto O=(Runtime *)C;return MtkAudioExportWrap(&O->Exports,O,S,D,OS,OD);
  }
  // Board AccessReady: runs after the software domain claim, before ANY AFE
  // mapping. Validates the two I2C connections (no I/O), proves the stock
@@ -1187,7 +1181,7 @@ NTSTATUS MtkAudioCyclicStart(MTK_AUDIO_CYCLIC_DEVICE *Slot,PDEVICE_OBJECT D,PIRP
  O->Diag.StartsSinceLoad=(uint32_t)InterlockedIncrement(&StartsSinceLoad);
  O->Factory.Contract={O,Runtime::StreamAccess,Runtime::StreamRemove,
    Runtime::StreamPrepare,Runtime::StreamReady,Runtime::StreamStopped,
-   Runtime::Drain,Runtime::Publish,Runtime::PauseService,Runtime::ResumeService};
+   Runtime::Drain,Runtime::Publish};
  O->Factory.Contract.Observe=Runtime::DiagObserve;O->Factory.Contract.Created=Runtime::DiagCreated;
  O->Factory.Contract.RecycleExports=Runtime::Recycle;O->Factory.Contract.Released=Runtime::DiagReleased;
  O->Inner=MtkWaveCyclicFactoryProvider(&O->Factory);
@@ -1324,8 +1318,7 @@ NTSTATUS Runtime::Retire(MTK_AUDIO_CYCLIC_DEVICE *Slot,void **Token){
   (!B.Irq.Initialized||B.Irq.Closed)&&!B.Irq.Owner.Interrupt&&!B.Irq.Work&&!B.Irq.Owner.ConnectionUnknown&&
   !O->Endpoint.Connected&&!O->Endpoint.Registered&&!B.Port.Registered&&
   O->Endpoint.Closing&&B.Port.PublicationClosed&&
-  MtkAudioExportQuiesce(&O->Exports)==STATUS_SUCCESS&&
-  MtkAudioExportDrainServices(&O->Exports)==STATUS_SUCCESS;
+  MtkAudioExportQuiesce(&O->Exports)==STATUS_SUCCESS;
  // Finish device-resource teardown before the final REMOVE is forwarded. The
  // pre-created thread's OS reference remains; no new device reference is taken.
  if(Eligible){
