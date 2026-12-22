@@ -1283,14 +1283,20 @@ static NTSTATUS UsbTestWaitEvent(PVOID Object,KWAIT_REASON Reason,KPROCESSOR_MOD
   CHECK(Event->Header.SignalState==1);
   return Event->Header.SignalState?STATUS_SUCCESS:STATUS_TIMEOUT;
 }
+static BOOLEAN UsbTestSameName(PCWSTR A,PCWSTR B);
+static BOOLEAN UsbTestDiagKeyMissing;
+static ULONG UsbTestKeyCreates;
 static NTSTATUS UsbTestCreateRegistryKey(ULONG Root,PWSTR Path) {
-  UNREFERENCED_PARAMETER(Root);UNREFERENCED_PARAMETER(Path);return STATUS_SUCCESS;
+  CHECK(Root==RTL_REGISTRY_SERVICES && Path && UsbTestIrql==PASSIVE_LEVEL);
+  ++UsbTestKeyCreates;
+  if(Path && UsbTestSameName(Path,L"MtkUsb\\Parameters\\Diag"))
+    UsbTestDiagKeyMissing=FALSE;
+  return STATUS_SUCCESS;
 }
 /* Values visible to readers of the diagnostic key. */
 typedef struct { WCHAR Name[32]; ULONG Value; } USB_TEST_VALUE;
 static USB_TEST_VALUE UsbTestDiag[160];
 static ULONG UsbTestDiagCount;
-static BOOLEAN UsbTestDiagKeyMissing;
 static ULONG UsbTestKeyOpens,UsbTestKeyCloses;
 #define USB_TEST_DIAG_KEY ((HANDLE)(ULONG_PTR)0xd1a6)
 /* Markers already published when the next step starts. */
@@ -1311,7 +1317,7 @@ static ULONG UsbTestStageValue(PCWSTR Name) {
 }
 static VOID UsbTestRegistryReset(VOID) {
   UsbTestDiagCount=0;UsbTestDiagKeyMissing=TRUE;
-  UsbTestKeyOpens=UsbTestKeyCloses=0;
+  UsbTestKeyOpens=UsbTestKeyCloses=UsbTestKeyCreates=0;
 }
 static NTSTATUS UsbTestOpenKey(PHANDLE Key,ACCESS_MASK Access,POBJECT_ATTRIBUTES Attributes) {
   static const WCHAR Path[]=L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\MtkUsb\\Parameters\\Diag";
@@ -1356,7 +1362,7 @@ static NTSTATUS UsbTestWriteRegistryValue(ULONG Root,PCWSTR Path,PCWSTR Name,ULO
   ULONG I;
   UNREFERENCED_PARAMETER(Root);UNREFERENCED_PARAMETER(Path);
   if(Type!=REG_DWORD||Bytes!=sizeof(ULONG)||!Name) return STATUS_SUCCESS;
-  UsbTestDiagKeyMissing=FALSE; // RtlCreateRegistryKey made it first.
+  if(UsbTestDiagKeyMissing) return STATUS_OBJECT_PATH_NOT_FOUND;
   for(I=0;I<UsbTestDiagCount && !UsbTestSameName(UsbTestDiag[I].Name,Name);I++) {}
   if(I==UsbTestDiagCount) {
     ULONG N=0;
@@ -8338,6 +8344,7 @@ static VOID UsbTestDiagRecords(VOID) {
     CHECK(UsbTestDiagValue(L"Stage",&Value) && Value==D->StageValue);
   }
   CHECK(UsbTestWorkEnqueues==Enqueues);
+  CHECK(UsbTestKeyCreates==2); // Parameters and Diag once, even across restarts.
 
   // Interrupt counters are still throttled.
   UsbTestClock+=USB_ISR_DIAG_GAP_US;

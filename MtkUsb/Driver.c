@@ -5255,8 +5255,12 @@ static void UsbDiag(PCWSTR Name,ULONG Value) {
   static const WCHAR Parameters[]=L"MtkUsb\\Parameters",Diag[]=L"MtkUsb\\Parameters\\Diag";
 #endif
   if(KeGetCurrentIrql()!=PASSIVE_LEVEL) return;
-  (void)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES,(PWSTR)Parameters);
-  (void)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES,(PWSTR)Diag);
+  /* RtlWriteRegistryValue handles an existing path directly. Only build the
+   * intermediate keys on a missing path, including after a driver reinstall. */
+  NTSTATUS Status=RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,Diag,Name,REG_DWORD,&Value,sizeof(Value));
+  if(Status!=STATUS_OBJECT_PATH_NOT_FOUND && Status!=STATUS_OBJECT_NAME_NOT_FOUND) return;
+  if(!NT_SUCCESS(RtlCreateRegistryKey(RTL_REGISTRY_SERVICES,(PWSTR)Parameters)) ||
+     !NT_SUCCESS(RtlCreateRegistryKey(RTL_REGISTRY_SERVICES,(PWSTR)Diag))) return;
   (void)RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,Diag,Name,REG_DWORD,&Value,sizeof(Value));
 }
 static HANDLE UsbDiagOpen(ACCESS_MASK Access) {
