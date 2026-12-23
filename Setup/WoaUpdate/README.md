@@ -72,8 +72,10 @@ events on the same timeline as the driver prints.
 After the failed start or the delay, run `Collect-T70Debug.cmd` as
 administrator before restarting. It stops and flushes the kernel trace, copies
 the ETL, converts it to XML, and exports the driver records from the registry,
-the System, Kernel-PnP, WLAN and WWAN event logs, the PnP watchdog events, a
-list of existing dumps and the SetupAPI log to `C:\T70Debug\<timestamp>`. From
+the System and Application logs, the PnP watchdog events, a list of existing
+dumps and the SetupAPI log. `SignInAndWireless.txt` puts recent sign-in,
+profile, boot and Wi-Fi events in UTC order with numeric status and timing
+fields. The collector saves these files to `C:\T70Debug\<timestamp>`. From
 Ubuntu Touch, the same files are available under the Windows volume's
 `T70Debug` folder after Windows has shut down.
 

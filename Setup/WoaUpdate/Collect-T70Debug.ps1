@@ -92,6 +92,46 @@ foreach ($Channel in $Channels) {
         Write-Warning "Could not export $Channel."
     }
 }
+# Keep only timing and result fields. Full profile and Wi-Fi events can
+# identify an account, an access point, or a network.
+function Get-SignInTimeline {
+    $EventLogs = @(
+        'Microsoft-Windows-Winlogon/Operational',
+        'Microsoft-Windows-User Profile Service/Operational',
+        'Microsoft-Windows-Diagnostics-Performance/Operational',
+        'Microsoft-Windows-WLAN-AutoConfig/Operational'
+    )
+    $Numbers = @('Event', 'Status', 'ErrorCode', 'Result', 'ReasonCode', 'Duration',
+                 'TimeTaken', 'BootTime', 'BootPostBootTime', 'BootUserProfileProcessingTime',
+                 'MainPathBootTime', 'BootDriverInitTime', 'BootDevicesInitTime')
+    foreach ($Log in $EventLogs) {
+        try {
+            $Entries = Get-WinEvent -LogName $Log -MaxEvents 500 -ErrorAction Stop
+        } catch {
+            Write-Warning "No readable events for $Log."
+            continue
+        }
+        foreach ($Entry in $Entries) {
+            try {
+                [xml]$Xml = $Entry.ToXml()
+                $Fields = foreach ($Item in $Xml.Event.EventData.Data) {
+                    $Value = [string]$Item.'#text'
+                    if ($Item.Name -in $Numbers -and $Value -match '^(?:0x[0-9a-f]+|-?[0-9]+)$') {
+                        '{0}={1}' -f $Item.Name, $Value
+                    } elseif ($Log -eq 'Microsoft-Windows-Winlogon/Operational' -and
+                              $Item.Name -eq 'SubscriberName' -and $Value -eq 'Profiles') {
+                        'SubscriberName=Profiles'
+                    }
+                }
+                '{0:O} {1} id={2} {3}' -f $Entry.TimeCreated.ToUniversalTime(), $Log, $Entry.Id, ($Fields -join ' ')
+            } catch {
+                Write-Warning "An event in $Log could not be decoded."
+            }
+        }
+    }
+}
+Get-SignInTimeline | Sort-Object | Set-Content -LiteralPath (Join-Path $OutputDirectory 'SignInAndWireless.txt') -Encoding UTF8
+
 $SetupApi = Join-Path $env:SystemRoot 'inf\setupapi.dev.log'
 if (Test-Path -LiteralPath $SetupApi) {
     Copy-Item -LiteralPath $SetupApi -Destination (Join-Path $OutputDirectory 'setupapi.dev.log')
