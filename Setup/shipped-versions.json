@@ -311,6 +311,9 @@
   },
   "12/23/2026,0.1.0.20": {
    "MtkWlan.sys": "ba304aa186e0df698c9de0eecf9adf3c54a90b24159591eaa4a879a9ec1b8763"
+  },
+  "12/23/2026,0.1.0.21": {
+   "MtkWlan.sys": "e85aa5c818b5236ebf127e1b3a66b84b036262cf6d9070d917df2682615d6872"
   }
  },
  "MtkWwan": {
