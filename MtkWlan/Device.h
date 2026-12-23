@@ -30,6 +30,7 @@
 #define WLAN_WORK_RECORD 0x1L
 #define WLAN_WORK_FAILED 0x2L       /* independent fault or unsafe revoke */
 #define WLAN_WORK_RECOVER 0x4L      /* verified stop for a CONN reset */
+#define WLAN_WORK_RUNNING 0x8L      /* EvtWorkItem is consuming a batch */
 
 typedef struct {
     USHORT Bytes;
@@ -52,6 +53,7 @@ typedef struct {
     KSPIN_LOCK ProviderLock;
     PDEVICE_OBJECT Provider;
     MTK_CONN_WLAN_INTERFACE Conn;
+    MTK_CONN_WLAN_RECOVERY_INTERFACE Recovery; /* optional on earlier WCN0 builds */
     BOOLEAN ConnHeld;
     ULONGLONG Token;
     NTSTATUS LeaseReleaseStatus;

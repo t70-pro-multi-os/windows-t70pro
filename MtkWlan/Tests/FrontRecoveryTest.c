@@ -21,7 +21,7 @@ static struct {
     MTK_WLAN_STATUS Init, Start, Stop, Address;
     bool DmaStuck, StopResets, Faulted;
     unsigned Records, Leases, Releases, CoreStops, StationStarts, StationStops;
-    unsigned Services, Advances, CoreTicks, Ticks;
+    unsigned Services, Advances, CoreTicks, Ticks, Recoveries, Cancellations;
     uint32_t Stage, Detail;
     int32_t Status;
     bool Quiesced, Reset, Locked;
@@ -111,12 +111,20 @@ static int32_t CreateDma(void *Context, uint32_t Bytes, MTK_WLAN_DMA_REGION *Reg
     *Detail = M.DmaDetail;
     return M.Dma;
 }
-static int32_t Acquire(void *Context, uint32_t *Adie)
+static int32_t Acquire(void *Context, uint32_t *Adie, bool Recovery)
 {
     (void)Context;
+    CHECK(!M.Locked && !Front.Leased);
+    if (Recovery) ++M.Recoveries;
     *Adie = 0x6631;
     M.Leases += M.Acquire == FRONT_STATUS_SUCCESS;
     return M.Acquire;
+}
+static void CancelReady(void *Context)
+{
+    (void)Context;
+    CHECK(Front.Revoked && !Front.Leased && !M.Locked);
+    ++M.Cancellations;
 }
 static void Release(void *Context, bool Quiesced, bool Reset)
 {
@@ -139,7 +147,7 @@ static void Unlock(void *Context) { (void)Context; CHECK(M.Locked); M.Locked = f
 
 static const FRONT_OS Os = {
     .RecordStart = Record, .OpenProvider = Open, .QueryInterface = Query, .CreateDma = CreateDma, .Acquire = Acquire,
-    .ReleaseLease = Release, .LoadFirmware = Load, .AddressLoad = AddressLoad, .AddressStore = AddressStore,
+    .CancelReady = CancelReady, .ReleaseLease = Release, .LoadFirmware = Load, .AddressLoad = AddressLoad, .AddressStore = AddressStore,
     .Random = Random, .LockCore = Lock, .UnlockCore = Unlock,
 };
 
@@ -296,6 +304,40 @@ static void RecoverRevoked(void)
     CHECK(FrontRelease(&Front) == FRONT_STATUS_SUCCESS);
 }
 
+static void RecoverAfterWmt(void)
+{
+    Prepared();
+    Started();
+    CHECK(FrontRevoke(&Front, true) == FRONT_STATUS_SUCCESS);
+    M.Acquire = FRONT_STATUS_PENDING;
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_PENDING);
+    CHECK(!Front.Leased && Front.Revoked && !FrontRunning(&Front));
+    CHECK(M.Leases == 1 && M.Releases == 1 && M.Recoveries == 1 && M.Records == 1);
+    CHECK(Front.Diag.StartFailures == 0 && !FrontFailed(&Front));
+    /* WMT went away again before the queued notification ran. */
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_PENDING);
+    CHECK(M.Releases == 1 && !M.Cancellations && M.StationStarts == 1);
+    M.Acquire = FRONT_STATUS_SUCCESS;
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_SUCCESS && FrontRunning(&Front));
+    CHECK(M.Leases == 2 && M.Releases == 1 && M.Recoveries == 3 && M.Records == 2);
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_INVALID_DEVICE_STATE && FrontRunning(&Front));
+    CHECK(FrontD0Entry(&Front) == FRONT_STATUS_INVALID_DEVICE_STATE && FrontRunning(&Front));
+
+    CHECK(FrontRevoke(&Front, true) == FRONT_STATUS_SUCCESS);
+    M.Acquire = FRONT_STATUS_PENDING;
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_PENDING);
+    CHECK(FrontD0Exit(&Front, 4) == FRONT_STATUS_SUCCESS && M.Cancellations == 1);
+    CHECK(!Front.Revoked && !Front.Leased && M.Releases == 2);
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_INVALID_DEVICE_STATE);
+    M.Acquire = FRONT_STATUS_SUCCESS;
+    Started();
+    CHECK(FrontRevoke(&Front, true) == FRONT_STATUS_SUCCESS);
+    M.Acquire = FRONT_STATUS_PENDING;
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_PENDING);
+    CHECK(FrontRelease(&Front) == FRONT_STATUS_SUCCESS && M.Cancellations == 2);
+    CHECK(M.Leases == 3 && M.Releases == 3 && !Front.Revoked && !Front.Prepared);
+}
+
 int main(void)
 {
     Prepare();
@@ -305,6 +347,7 @@ int main(void)
     Fault();
     Revoke();
     RecoverRevoked();
+    RecoverAfterWmt();
     puts("Front end start, stop, reset and revoke sequences passed");
     return 0;
 }

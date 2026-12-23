@@ -58,7 +58,9 @@ typedef struct {
     int32_t (*OpenProvider)(void *Context);
     int32_t (*QueryInterface)(void *Context);
     int32_t (*CreateDma)(void *Context, uint32_t Bytes, MTK_WLAN_DMA_REGION *Region, uint32_t *Detail);
-    int32_t (*Acquire)(void *Context, uint32_t *Adie);
+    /* Recovery may arm a one-shot callback and return PENDING without a lease. */
+    int32_t (*Acquire)(void *Context, uint32_t *Adie, bool Recovery);
+    void (*CancelReady)(void *Context);
     void (*ReleaseLease)(void *Context, bool Quiesced, bool FirmwareReset);
     /* Image stays valid until FrontRelease. */
     int32_t (*LoadFirmware)(void *Context, uint32_t Adie, const uint8_t **Image, size_t *Bytes);
@@ -85,7 +87,7 @@ typedef struct {
     bool AddressValid;
     bool Prepared;
     bool Leased;
-    bool Revoked;                   /* WCN0 revoked the lease; Release only consumes it */
+    bool Revoked;                   /* stopped by WCN0; without a lease, waiting for WMT */
     bool CoreInitialized;
     bool DmaQuiesced;
     bool ResetRequested;            /* stock would reset the chip (GL_DEFAULT_RESET_TRIGGER) */
@@ -107,7 +109,8 @@ int32_t FrontD0Exit(FRONT *Front, uint32_t TargetState);
 /* WCN0 revoke callback, PASSIVE. When registers are inaccessible, gate
  * software and report any DMA whose stop could not be verified. */
 int32_t FrontRevoke(FRONT *Front, bool RegistersAccessible);
-/* Recover a verified revoke in D0, with a new lease and a fresh firmware start. */
+/* Recover a verified revoke in D0. PENDING defers the new firmware start
+ * until CONN signals WMT readiness. D0 exit cancels the outstanding callback. */
 int32_t FrontRecoverRevoked(FRONT *Front);
 /* Passive follow-up of a Fault event or a revoke: stops a faulted core and
  * keeps the lease. True when only a device restart brings a new one. */

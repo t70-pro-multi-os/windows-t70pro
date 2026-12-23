@@ -67,6 +67,7 @@ EVT_WDF_TIMER WlanRecordTimer;
 EVT_WDF_WORKITEM WlanWork;
 KDEFERRED_ROUTINE WlanServiceDpc;
 MTK_CONN_WLAN_REVOKE WlanConnRevoke;
+static MTK_CONN_WLAN_READY WlanRecoveryReady;
 MTK_CONN_WLAN_INTERRUPT WlanConnInterrupt;
 
 /* WDI and windot11 values the OS-independent layer uses without the WDK. */
@@ -419,6 +420,10 @@ NTSTATUS WlanProviderQueryRemove(WDFIOTARGET Target)
 
 static VOID WlanDropInterface(WLAN_DEVICE *Wlan)
 {
+    if (Wlan->Recovery.Header.InterfaceDereference) {
+        Wlan->Recovery.Header.InterfaceDereference(Wlan->Recovery.Header.Context);
+        RtlZeroMemory(&Wlan->Recovery, sizeof(Wlan->Recovery));
+    }
     if (Wlan->ConnHeld && Wlan->Conn.Header.InterfaceDereference) {
         Wlan->Conn.Header.InterfaceDereference(Wlan->Conn.Header.Context);
     }
@@ -526,6 +531,27 @@ static int32_t OsQueryInterface(void *Context)
     }
     Wlan->Conn = Conn;
     Wlan->ConnHeld = TRUE;
+
+    /* Older suppliers still provide normal D0 startup. A reset on those
+     * versions uses the framework's device restart instead of a blocking
+     * Acquire on a system worker. */
+    MTK_CONN_WLAN_RECOVERY_INTERFACE Recovery = {0};
+    Status = WdfIoTargetQueryForInterface(Wlan->Target, &GUID_MTK_CONN_WLAN_RECOVERY_INTERFACE,
+                                          &Recovery.Header, sizeof(Recovery),
+                                          MTK_CONN_WLAN_RECOVERY_VERSION, NULL);
+    if (Status == STATUS_NOT_SUPPORTED)
+        return STATUS_SUCCESS;
+    if (Status != STATUS_SUCCESS)
+        return ExactStatus(Status);
+    if (Recovery.Header.Size != sizeof(Recovery) ||
+        Recovery.Header.Version != MTK_CONN_WLAN_RECOVERY_VERSION ||
+        !Recovery.Header.Context || !Recovery.Header.InterfaceReference ||
+        !Recovery.Header.InterfaceDereference || !Recovery.AcquireWhenReady || !Recovery.CancelReady) {
+        if (Recovery.Header.InterfaceDereference)
+            Recovery.Header.InterfaceDereference(Recovery.Header.Context);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Wlan->Recovery = Recovery;
     return STATUS_SUCCESS;
 }
 
@@ -613,7 +639,30 @@ static VOID NTAPI WlanLeaseDereference(PVOID Context)
     WdfObjectDereference(((WLAN_DEVICE *)Context)->Device);
 }
 
-static int32_t OsAcquire(void *Context, uint32_t *Adie)
+/* KMDF permits successive EvtWorkItem callbacks to overlap. Signal only
+ * on idle -> pending. A running callback schedules the next batch on exit. */
+static VOID WlanQueueWork(WLAN_DEVICE *Wlan, LONG Actions)
+{
+    if (InterlockedOr(&Wlan->Work, Actions) == 0)
+        WdfWorkItemEnqueue(Wlan->Worker);
+}
+
+/* CONN owns the notification until it calls this routine or CancelReady
+ * returns. Only queue work here. The supplier may still hold its lock. */
+static VOID NTAPI WlanRecoveryReady(PVOID Context)
+{
+    WLAN_DEVICE *Wlan = Context;
+    if (InterlockedCompareExchange(&Wlan->D0Active, 0, 0))
+        WlanQueueWork(Wlan, WLAN_WORK_RECOVER | WLAN_WORK_RECORD);
+}
+
+static void OsCancelReady(void *Context)
+{
+    WLAN_DEVICE *Wlan = Context;
+    Wlan->Recovery.CancelReady(Wlan->Recovery.Header.Context, Wlan);
+}
+
+static int32_t OsAcquire(void *Context, uint32_t *Adie, bool Recovery)
 {
     WLAN_DEVICE *Wlan = Context;
     MTK_CONN_WLAN_LEASE Lease;
@@ -626,7 +675,15 @@ static int32_t OsAcquire(void *Context, uint32_t *Adie)
     const MTK_CONN_WLAN_CLIENT Client = {
         Wlan, WlanLeaseReference, WlanLeaseDereference, WlanConnRevoke, WlanConnInterrupt
     };
-    NTSTATUS Status = Wlan->Conn.Acquire(Wlan->Conn.Header.Context, &Client, &Token, &Lease);
+    NTSTATUS Status;
+    if (Recovery) {
+        Status = Wlan->Recovery.AcquireWhenReady(Wlan->Recovery.Header.Context, &Client,
+                                                 WlanRecoveryReady, &Token, &Lease);
+        if (Status == STATUS_PENDING)
+            return STATUS_PENDING;
+    } else {
+        Status = Wlan->Conn.Acquire(Wlan->Conn.Header.Context, &Client, &Token, &Lease);
+    }
     if (Status == STATUS_SUCCESS &&
         (!Token || Lease.Size != sizeof(Lease) || !Lease.Window || Lease.WindowBytes < 0x100000U ||
          Lease.EmiOffset != MTK_CONN_WLAN_EMI_FIRST ||
@@ -759,7 +816,15 @@ static void OsLockCore(void *Context)
 
 static void OsUnlockCore(void *Context)
 {
-    WlanUnlockCoreAndFlush(Context);
+    WLAN_DEVICE *Wlan = Context;
+    if (!Wlan->Front.Running) {
+        /* The adapter survives a CONN reset. Frames from the old association
+         * must not be returned by the next RxAdvance on that adapter. */
+        Wlan->Front.Diag.RxDrops += Wlan->RxCount;
+        Wlan->RxHead = Wlan->RxCount = 0;
+        Wlan->RxHeld = Wlan->RxKick = FALSE;
+    }
+    WlanUnlockCoreAndFlush(Wlan);
 }
 
 /* ---- Platform for the core --------------------------------------------- */
@@ -888,16 +953,12 @@ static void StaLink(void *Context, bool Up, uint32_t Kbps)
 
 static void StaRecord(void *Context)
 {
-    WLAN_DEVICE *Wlan = Context;
-    InterlockedOr(&Wlan->Work, WLAN_WORK_RECORD);
-    WdfWorkItemEnqueue(Wlan->Worker);
+    WlanQueueWork(Context, WLAN_WORK_RECORD);
 }
 
 static void StaFault(void *Context)
 {
-    WLAN_DEVICE *Wlan = Context;
-    InterlockedOr(&Wlan->Work, WLAN_WORK_FAILED | WLAN_WORK_RECORD);
-    WdfWorkItemEnqueue(Wlan->Worker);
+    WlanQueueWork(Context, WLAN_WORK_FAILED | WLAN_WORK_RECORD);
 }
 
 /* ---- Lease callbacks, interrupt service, timers, work ------------------ */
@@ -912,10 +973,9 @@ NTSTATUS NTAPI WlanConnRevoke(PVOID ClientContext, BOOLEAN RegistersAccessible)
     if (Wlan->Front.Leased) {
         Status = FrontRevoke(&Wlan->Front, RegistersAccessible != FALSE);
         Wlan->Window = NULL;
-        const LONG Recovery = RegistersAccessible && Status == STATUS_SUCCESS ?
-            WLAN_WORK_RECOVER : WLAN_WORK_FAILED;
-        InterlockedOr(&Wlan->Work, Recovery | WLAN_WORK_RECORD);
-        WdfWorkItemEnqueue(Wlan->Worker);
+        const LONG Recovery = RegistersAccessible && Status == STATUS_SUCCESS &&
+                              Wlan->Recovery.AcquireWhenReady ? WLAN_WORK_RECOVER : WLAN_WORK_FAILED;
+        WlanQueueWork(Wlan, Recovery | WLAN_WORK_RECORD);
     }
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
     return Status;
@@ -959,8 +1019,7 @@ VOID WlanTick(WDFTIMER Timer)
 VOID WlanRecordTimer(WDFTIMER Timer)
 {
     WLAN_DEVICE *Wlan = WlanContext(WdfTimerGetParentObject(Timer));
-    InterlockedOr(&Wlan->Work, WLAN_WORK_RECORD);
-    WdfWorkItemEnqueue(Wlan->Worker);
+    WlanQueueWork(Wlan, WLAN_WORK_RECORD);
 }
 
 /* LifeLock held, before the first call using a newly acquired lease. */
@@ -976,18 +1035,18 @@ static VOID WlanPrepareCoreStart(WLAN_DEVICE *Wlan)
 VOID WlanWork(WDFWORKITEM Item)
 {
     WLAN_DEVICE *Wlan = WlanContext(WdfWorkItemGetParentObject(Item));
-    const LONG Work = InterlockedExchange(&Wlan->Work, 0);
+    const LONG Work = InterlockedExchange(&Wlan->Work, WLAN_WORK_RUNNING);
     if (Work & (WLAN_WORK_FAILED | WLAN_WORK_RECOVER)) {
         bool Failed = false;
         NTSTATUS Recovery = STATUS_PENDING;
         KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
         if (!Wlan->Removed && InterlockedCompareExchange(&Wlan->D0Active, 0, 0)) {
-            if ((Work & WLAN_WORK_RECOVER) && Wlan->Front.Leased && Wlan->Front.Revoked &&
-                Wlan->Front.DmaQuiesced) {
+            if ((Work & WLAN_WORK_RECOVER) && Wlan->Front.Revoked && Wlan->Front.DmaQuiesced &&
+                Wlan->Recovery.AcquireWhenReady) {
                 WlanPrepareCoreStart(Wlan);
                 Recovery = FrontRecoverRevoked(&Wlan->Front);
-                Failed = Recovery != STATUS_SUCCESS;
-                if (!Failed)
+                Failed = Recovery != STATUS_SUCCESS && Recovery != STATUS_PENDING;
+                if (Recovery == STATUS_SUCCESS)
                     KeInsertQueueDpc(&Wlan->ServiceDpc, NULL, NULL);
             } else if (Work & WLAN_WORK_FAILED) {
                 Failed = FrontFailed(&Wlan->Front);
@@ -1001,9 +1060,10 @@ VOID WlanWork(WDFWORKITEM Item)
             WdfDeviceSetFailed(Wlan->Device, WdfDeviceFailedAttemptRestart);
         }
     }
-    if (Work & WLAN_WORK_RECORD) {
+    if (Work & WLAN_WORK_RECORD)
         WlanWriteDiag(Wlan);
-    }
+    if (InterlockedCompareExchange(&Wlan->Work, 0, WLAN_WORK_RUNNING) != WLAN_WORK_RUNNING)
+        WdfWorkItemEnqueue(Wlan->Worker);
 }
 
 /* ---- WiFiCx capabilities ----------------------------------------------- */
@@ -1568,7 +1628,8 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Wlan->FrontOs = (FRONT_OS){
         .Context = Wlan, .RecordStart = OsRecordStart, .OpenProvider = OsOpenProvider,
         .QueryInterface = OsQueryInterface, .CreateDma = OsCreateDma, .Acquire = OsAcquire,
-        .ReleaseLease = OsReleaseLease, .LoadFirmware = OsLoadFirmware, .AddressLoad = OsAddressLoad,
+        .CancelReady = OsCancelReady, .ReleaseLease = OsReleaseLease,
+        .LoadFirmware = OsLoadFirmware, .AddressLoad = OsAddressLoad,
         .AddressStore = OsAddressStore, .Random = OsRandom, .LockCore = OsLockCore, .UnlockCore = OsUnlockCore};
     Wlan->StationOs = (STATION_OS){
         .Context = Wlan, .NowUs = PlatformNowUs, .Complete = StaComplete, .Indicate = StaIndicate, .Receive = StaReceive,

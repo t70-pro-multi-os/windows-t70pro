@@ -167,12 +167,14 @@ static void EndLease(FRONT *Front)
 {
     if (Front->Leased) {
         Front->Os->ReleaseLease(Front->Os->Context, Front->DmaQuiesced, Front->ResetRequested);
+    } else if (Front->Revoked) {
+        Front->Os->CancelReady(Front->Os->Context);
     }
     Front->Leased = Front->CoreInitialized = Front->Revoked = Front->ResetRequested = false;
     Front->DmaQuiesced = true;
 }
 
-int32_t FrontD0Entry(FRONT *Front)
+static int32_t Start(FRONT *Front, bool Recovery)
 {
     const FRONT_OS *Os = Front->Os;
     uint32_t Detail = 0, Adie = 0;
@@ -182,9 +184,13 @@ int32_t FrontD0Entry(FRONT *Front)
     Front->CoreDetail = 0;
     Front->Diag.CoreStage = MtkWlanStageNone;
     Front->Stage = MtkWlanFrontLease;
-    int32_t Status = !Front->Prepared || Front->Leased || Front->Running ?
-        FRONT_STATUS_INVALID_DEVICE_STATE : Os->Acquire(Os->Context, &Adie);
+    int32_t Status = Os->Acquire(Os->Context, &Adie, Recovery);
     Front->Diag.LeaseStatus = (uint32_t)Status;
+    Front->Revoked = Recovery && Status == FRONT_STATUS_PENDING;
+    if (Front->Revoked) {
+        /* No DMA resources are live. A ready notification resumes this start. */
+        return Status;
+    }
     if (Status == FRONT_STATUS_SUCCESS) {
         Front->Leased = true;
         Front->Diag.Adie = Adie;
@@ -260,6 +266,13 @@ int32_t FrontD0Entry(FRONT *Front)
     return Status;
 }
 
+int32_t FrontD0Entry(FRONT *Front)
+{
+    if (!Front->Prepared || Front->Leased || Front->Running || Front->Revoked)
+        return FRONT_STATUS_INVALID_DEVICE_STATE;
+    return Start(Front, false);
+}
+
 int32_t FrontD0Exit(FRONT *Front, uint32_t TargetState)
 {
     int32_t Status = StopCore(Front, !Front->Revoked);
@@ -285,13 +298,14 @@ int32_t FrontRevoke(FRONT *Front, bool RegistersAccessible)
 
 int32_t FrontRecoverRevoked(FRONT *Front)
 {
-    if (!Front->Prepared || !Front->Leased || !Front->Revoked || !Front->DmaQuiesced)
+    if (!Front->Prepared || !Front->Revoked || !Front->DmaQuiesced || Front->Running)
         return FRONT_STATUS_INVALID_DEVICE_STATE;
 
-    /* CONN will grant a new lease only after its reset and WMT initialization.
-     * The previous DMA owner was stopped by FrontRevoke before reusing its ring. */
-    EndLease(Front);
-    return FrontD0Entry(Front);
+    /* Consume the old lease once. If another reset wins the race with a
+     * ready notification, Acquire can arm a new notification without waiting. */
+    if (Front->Leased)
+        EndLease(Front);
+    return Start(Front, true);
 }
 
 bool FrontFailed(FRONT *Front)
