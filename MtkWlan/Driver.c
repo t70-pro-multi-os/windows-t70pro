@@ -659,7 +659,10 @@ static VOID NTAPI WlanRecoveryReady(PVOID Context)
 static void OsCancelReady(void *Context)
 {
     WLAN_DEVICE *Wlan = Context;
-    Wlan->Recovery.CancelReady(Wlan->Recovery.Header.Context, Wlan);
+    /* An older supplier has no recovery interface: its resets go through
+     * the framework's device restart, so there is nothing to cancel. */
+    if (Wlan->Recovery.CancelReady)
+        Wlan->Recovery.CancelReady(Wlan->Recovery.Header.Context, Wlan);
 }
 
 static int32_t OsAcquire(void *Context, uint32_t *Adie, bool Recovery)
