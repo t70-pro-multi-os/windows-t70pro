@@ -675,7 +675,9 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
             HaveFrame = CandidateFromContext(Candidate, &Entry->DeviceSpecificContext, &Station->Ssid);
             UsedScan = HaveFrame;
         }
-        if (!HaveFrame && !ProbePresent && !BeaconPresent) {
+        /* An unusable optional frame leaves the same information gap as
+         * a missing one. Check the local observation of this BSS. */
+        if (!HaveFrame) {
             HaveFrame = CandidateFromCache(Station, Candidate, Candidate->Bssid, Candidate->Channel, &Station->Ssid);
             UsedScan = HaveFrame;
         }

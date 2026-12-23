@@ -548,7 +548,7 @@ static void ReportConnectBss(WDI_AUTH_ALGORITHM Algorithm, uint8_t BssidTail)
     Station.Events.BssReport(&Station, &Report);
 }
 
-static void OptionalConnectBssFrames(WDI_AUTH_ALGORITHM Algorithm)
+static void OptionalConnectBssFrames(WDI_AUTH_ALGORITHM Algorithm, bool Truncated)
 {
     WDI_SCAN_PARAMETERS Scan = {0};
     Scan.ScanModeParameters.ScanRepeatCount = 1;
@@ -562,7 +562,13 @@ static void OptionalConnectBssFrames(WDI_AUTH_ALGORITHM Algorithm)
 
     Network(Algorithm, 1);
     Bss[0].Optional.BeaconFrame_IsPresent = 0;
-    Bss[0].BeaconFrame = (WDI_BYTE_BLOB){0};
+    if (Truncated) {
+        /* WiFiCx returned a beacon TLV whose body cannot be decoded. */
+        Bss[0].Optional.BeaconFrame_IsPresent = 1;
+        Bss[0].BeaconFrame.ElementCount = 11;
+    } else {
+        Bss[0].BeaconFrame = (WDI_BYTE_BLOB){0};
+    }
     Command(WDI_TASK_CONNECT, &Connect);
     EXPECT(Algorithm == WDI_AUTH_ALGO_WPA3_SAE ? "m3 connect:a0:sae sae:a0:0 " : "m3 connect:a0 ");
     CHECK(Join.Channel.Band == MtkWlanBand2G && Join.Channel.Number == 6 &&
@@ -1096,8 +1102,9 @@ static void Stops(void)
 int main(void)
 {
     Scans();
-    OptionalConnectBssFrames(WDI_AUTH_ALGO_RSNA_PSK);
-    OptionalConnectBssFrames(WDI_AUTH_ALGO_WPA3_SAE);
+    OptionalConnectBssFrames(WDI_AUTH_ALGO_RSNA_PSK, false);
+    OptionalConnectBssFrames(WDI_AUTH_ALGO_WPA3_SAE, false);
+    OptionalConnectBssFrames(WDI_AUTH_ALGO_RSNA_PSK, true);
     CachedBssRestrictions();
     ConnectAfterScanCacheEviction(WDI_AUTH_ALGO_80211_OPEN);
     ConnectAfterScanCacheEviction(WDI_AUTH_ALGO_RSNA_PSK);
