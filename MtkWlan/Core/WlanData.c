@@ -572,7 +572,11 @@ bool WlanRxBaQueue(MTK_WLAN_CORE *Core, uint8_t Tid, uint16_t Sequence,
         ++Core->Stats.RxDropped;
         return true;
     }
-    while (Distance >= Ba->Window) {
+    if (Distance >= Ba->Window)
+        Ba->GapDeadlineUs = 0;
+    /* Advance through buffered MPDUs only. A large sequence jump can skip
+     * the empty part of the window directly (gen4m's fall-ahead handling). */
+    while (Distance >= Ba->Window && Ba->Count) {
         WLAN_RX_BA_SLOT *Head = RxBaSlot(Ba, Ba->Start);
         if (Head->Valid && Head->Sequence == Ba->Start) {
             if (Core->Events.ReceiveFull(Core->Events.Context)) {
@@ -587,13 +591,12 @@ bool WlanRxBaQueue(MTK_WLAN_CORE *Core, uint8_t Tid, uint16_t Sequence,
         Ba->Start = (uint16_t)((Ba->Start + 1U) & 0x0fffU);
         --Distance;
     }
+    if (Distance >= Ba->Window)
+        Ba->Start = (uint16_t)((Sequence + 1U - Ba->Window) & 0x0fffU);
 
     WLAN_RX_BA_SLOT *Slot = RxBaSlot(Ba, Sequence);
     if (Slot->Valid) {
-        if (Slot->Sequence == Sequence)
-            ++Core->Stats.RxDropped;
-        else
-            ++Core->Stats.RxDropped;
+        ++Core->Stats.RxDropped;
         return true;
     }
     Slot->Sequence = Sequence;
