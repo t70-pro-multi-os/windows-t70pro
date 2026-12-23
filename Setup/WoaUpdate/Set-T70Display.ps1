@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Basic', 'Restore')]
+    [ValidateSet('Basic', 'Restore', 'Copy', 'RestoreCopy')]
     [string]$Mode
 )
 
@@ -51,6 +51,119 @@ function Get-T70DisplayDevice([string]$InstanceId, [string]$Service, [guid]$Clas
         InstanceId = $InstanceId
         ProblemCode = [int]$Device.ConfigManagerErrorCode
     }
+}
+
+
+# Use the same hardware key as maliwddm's MwSetting (PLUGPLAY_REGKEY_DEVICE).
+# SetupDiOpenDevRegKey opens an existing key for this exact instance.
+function Open-T70DisplayKey {
+    if (-not ('T70DisplayKey' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+public static class T70DisplayKey {
+    [StructLayout(LayoutKind.Sequential)]
+    struct DeviceInfo { public int Size; public Guid ClassGuid; public int DevInst; public IntPtr Reserved; }
+
+    [DllImport("setupapi.dll", SetLastError=true)]
+    static extern IntPtr SetupDiCreateDeviceInfoList(IntPtr cls, IntPtr parent);
+    [DllImport("setupapi.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool SetupDiOpenDeviceInfo(IntPtr list, string id, IntPtr parent, int flags, ref DeviceInfo info);
+    [DllImport("setupapi.dll", SetLastError=true)]
+    static extern IntPtr SetupDiOpenDevRegKey(IntPtr list, ref DeviceInfo info, int scope, int profile, int kind, int access);
+    [DllImport("setupapi.dll")]
+    static extern bool SetupDiDestroyDeviceInfoList(IntPtr list);
+
+    public static RegistryKey Open(string id) {
+        IntPtr invalid = new IntPtr(-1);
+        IntPtr list = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+        if (list == invalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            DeviceInfo info = new DeviceInfo();
+            info.Size = Marshal.SizeOf(typeof(DeviceInfo));
+            if (!SetupDiOpenDeviceInfo(list, id, IntPtr.Zero, 0, ref info))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            // DICS_FLAG_GLOBAL, DIREG_DEV, KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_ENUMERATE_SUB_KEYS.
+            IntPtr h = SetupDiOpenDevRegKey(list, ref info, 1, 0, 1, 0x0b);
+            if (h == invalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            SafeRegistryHandle key = new SafeRegistryHandle(h, true);
+            try { return RegistryKey.FromHandle(key); }
+            catch { key.Dispose(); throw; }
+        } finally { SetupDiDestroyDeviceInfoList(list); }
+    }
+}
+'@
+    }
+    return [T70DisplayKey]::Open($GpuInstanceId)
+}
+
+# One change only. Preserve absence separately from an explicit ScanOut=1.
+# Save before changing anything so an interrupted operation can be resumed.
+function Set-T70ScanOut($Key, [bool]$Restore) {
+    $Backup = 'T70ProPreviousScanOutV1'
+    $Saved = $Key.GetValue($Backup)
+    $Current = $Key.GetValue('ScanOut')
+    if ($null -ne $Current -and ($Current -isnot [int] -or $Current -notin @(0, 1, 2))) {
+        throw 'Unknown ScanOut setting. No change made.'
+    }
+    if ($null -ne $Saved -and ($Saved -isnot [int] -or $Saved -notin @(-1, 1, 2))) {
+        throw 'Unknown saved display setting. No change made.'
+    }
+    $Previous = if ($null -eq $Current) { -1 } else { $Current }
+    if ($Restore) {
+        if ($null -eq $Saved) { throw 'This helper has no previous setting to restore.' }
+        if ($Previous -ne 0 -and $Previous -ne $Saved) {
+            throw 'The setting was changed separately. No change made.'
+        }
+        if ($Previous -eq 0) {
+            if ($Saved -eq -1) { $Key.DeleteValue('ScanOut') }
+            else { $Key.SetValue('ScanOut', $Saved, 'DWord') }
+        }
+        if ($Key.GetValue('ScanOut', -1) -ne $Saved) { throw 'Could not verify restore. The backup was kept.' }
+        $Key.DeleteValue($Backup)
+        $Key.Flush()
+        Write-Output 'Previous scan-out setting restored. Restart the computer.'
+        return
+    }
+    if ($Previous -eq 0) {
+        Write-Output 'Copy mode is already selected. No change made.'
+        return
+    }
+    if ($null -eq $Saved) {
+        $Key.SetValue($Backup, $Previous, 'DWord')
+        $Key.Flush()
+        if ($Key.GetValue($Backup) -ne $Previous) { throw 'Could not verify the saved setting.' }
+    } elseif ($Saved -ne $Previous) {
+        throw 'The setting was changed separately. No change made.'
+    }
+    $Key.SetValue('ScanOut', 0, 'DWord')
+    $Key.Flush()
+    if ($Key.GetValue('ScanOut') -ne 0) { throw 'Could not verify copy mode. The backup was kept.' }
+    Write-Output 'Mali framebuffer copy selected. Restart the computer. Restore-T70ScanOut.cmd undoes this change.'
+}
+
+if ($Mode -in @('Copy', 'RestoreCopy')) {
+    $Gpu = Get-T70DisplayDevice $GpuInstanceId 'maliwddm' $GpuClassGuid
+    if ($Mode -eq 'Copy' -and $Gpu.ProblemCode -ne 0) {
+        throw "Mali device problem code $($Gpu.ProblemCode). No change made."
+    }
+    $Key = Open-T70DisplayKey
+    try {
+        if ($Mode -eq 'Copy') {
+            $Trace = $Key.OpenSubKey('maliwddm')
+            if ($null -eq $Trace) { throw 'No Mali start record on this device. No change made.' }
+            try {
+                $Start = $Trace.GetValue('ScanOutAtStart')
+                if ($Start -isnot [int]) { throw 'No recorded scan-out mode. No change made.' }
+                Write-Output ("Last recorded scan-out mode {0} (0 means copy)." -f ($Start -band 255))
+            } finally { $Trace.Dispose() }
+        }
+        Set-T70ScanOut $Key ($Mode -eq 'RestoreCopy')
+    } finally { $Key.Dispose() }
+    exit 0
 }
 
 if ($Mode -eq 'Basic') {

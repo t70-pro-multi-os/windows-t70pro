@@ -20,6 +20,20 @@ skips that for an unattended run. The exit code is 0 only on success.
 `Logs\install-<time>.log` in the same folder keeps all of this and ends with a
 line that names the set and the result.
 
+## Mali framebuffer copy trial
+
+For full-screen flicker with maliwddm running on the T70 Pro, run
+`Use-T70Copy.cmd` as administrator and restart. It selects the driver's
+`ScanOut=0` mode, leaving the GPU enabled. Mode 0 copies frames into the
+firmware framebuffer and keeps the panel's source address fixed. Copying
+can cost performance or show tearing. Run the command again after restart
+to check the last mode recorded by the driver. 0 means copy.
+
+Run `Restore-T70ScanOut.cmd` as administrator and restart to restore the
+previous value, including the default when no value existed. Neither
+command stages a driver or changes the boot image. The installer does
+not run these commands.
+
 ## Microsoft Basic Display fallback
 
 Run `Use-BasicDisplay.cmd` as administrator to disable only the Mali display

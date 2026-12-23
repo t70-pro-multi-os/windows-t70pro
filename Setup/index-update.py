@@ -13,7 +13,8 @@ TEMPLATE = ("Install.cmd", "Confirm-Graphics.cmd", "README.md", "Remove-Old.ps1"
             "Enable-T70Debug.cmd", "Enable-T70Debug.ps1", "Enable-T70Watchdog.cmd",
             "Collect-T70Debug.cmd", "Collect-T70Debug.ps1",
             "Disable-T70Debug.cmd", "Disable-T70Debug.ps1",
-            "Use-BasicDisplay.cmd", "Restore-T70Gpu.cmd", "Set-T70Display.ps1")
+            "Use-BasicDisplay.cmd", "Restore-T70Gpu.cmd", "Set-T70Display.ps1",
+            "Use-T70Copy.cmd", "Restore-T70ScanOut.cmd")
 
 
 BINDINGS = {
