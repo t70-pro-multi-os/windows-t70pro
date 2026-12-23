@@ -64,6 +64,7 @@ static ULONG ScoStickyBits;
 static BOOLEAN InfraWriteIgnored;
 static KINTERRUPT WlanInterruptObject;
 static MTK_CONN_WLAN_INTERFACE WlanInterface;
+static MTK_CONN_WLAN_RECOVERY_INTERFACE WlanRecovery;
 static MTK_CONN_SCO_INTERFACE ScoInterface;
 static MTK_CONN_SCO_PCM_INTERFACE ScoPcmInterface;
 static MTK_CONN_SCO_PCM_INTERFACE_V2 ScoPcmV2;
@@ -489,6 +490,13 @@ NTSTATUS WdfDeviceAddQueryInterface(WDFDEVICE Device, WDF_QUERY_INTERFACE_CONFIG
         assert(BtifInterface.Acquire && Query->Interface->Size == sizeof(WlanInterface) &&
                Query->Interface->Version == MTK_CONN_WLAN_INTERFACE_VERSION);
         memcpy(&WlanInterface, Query->Interface, sizeof(WlanInterface));
+        return STATUS_SUCCESS;
+    }
+    if (!memcmp(Query->InterfaceType, &GUID_MTK_CONN_WLAN_RECOVERY_INTERFACE, sizeof(GUID))) {
+        assert(Query->Interface->Size == sizeof(WlanRecovery) &&
+               Query->Interface->Version == MTK_CONN_WLAN_RECOVERY_VERSION);
+        memcpy(&WlanRecovery, Query->Interface, sizeof(WlanRecovery));
+        assert(WlanRecovery.AcquireWhenReady && WlanRecovery.CancelReady);
         return STATUS_SUCCESS;
     }
     if (!memcmp(Query->InterfaceType, &GUID_MTK_CONN_SCO_INTERFACE_V1, sizeof(GUID))) {
@@ -1656,21 +1664,24 @@ static void TestBtifLifetime(void)
     Release(STATUS_SUCCESS);
 }
 
-static unsigned WlanRefs, WlanCallbacks, WlanRevokes;
+static unsigned WlanRefs, WlanCallbacks, WlanRevokes, WlanReadyCalls, OtherRefs;
+static BOOLEAN RearmInRevoke;
+static VOID AwaitWlanReady(VOID);
 static ULONG WlanStatus;
 static BOOLEAN WlanAccessible, ReleaseInRevoke;
 static ULONGLONG WlanTestToken;
 
 static VOID WlanTestReference(PVOID Context)
 {
-    assert(Context == &WlanRefs && !Lock && !RaisedIrql);
-    ++WlanRefs;
+    assert((Context == &WlanRefs || Context == &OtherRefs) && !Lock && !RaisedIrql);
+    ++*(unsigned *)Context;
 }
 
 static VOID WlanTestDereference(PVOID Context)
 {
-    assert(Context == &WlanRefs && WlanRefs && !Lock && !RaisedIrql);
-    --WlanRefs;
+    assert((Context == &WlanRefs || Context == &OtherRefs) && !Lock && !RaisedIrql);
+    assert(*(unsigned *)Context);
+    --*(unsigned *)Context;
 }
 
 static NTSTATUS WlanTestRevoke(PVOID Context, BOOLEAN RegistersAccessible)
@@ -1685,6 +1696,11 @@ static NTSTATUS WlanTestRevoke(PVOID Context, BOOLEAN RegistersAccessible)
         assert(WlanInterface.Release(WlanInterface.Header.Context, WlanTestToken, TRUE) == STATUS_SUCCESS);
         assert(WlanRefs == 1);
     }
+    if (RearmInRevoke) {
+        /* A queued work item can run before the supplier drops WlanStopLock. */
+        AwaitWlanReady();
+        assert(WlanRefs == 2);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1698,6 +1714,22 @@ static VOID WlanTestInterrupt(PVOID Context, ULONG Status)
 static const MTK_CONN_WLAN_CLIENT TestClient = {
     &WlanRefs, WlanTestReference, WlanTestDereference, WlanTestRevoke, WlanTestInterrupt
 };
+
+static VOID NTAPI WlanTestReady(PVOID Context)
+{
+    assert(Context == &WlanRefs && WlanRefs && !RaisedIrql);
+    ++WlanReadyCalls;
+}
+
+static VOID AwaitWlanReady(VOID)
+{
+    const unsigned Waits = WmtWaits;
+    ULONGLONG Token = 1;
+    MTK_CONN_WLAN_LEASE Lease = {.Size = sizeof(Lease)};
+    assert(WlanRecovery.AcquireWhenReady(WlanRecovery.Header.Context, &TestClient,
+        WlanTestReady, &Token, &Lease) == STATUS_PENDING);
+    assert(!Token && !Lease.Window && WmtWaits == Waits);
+}
 
 static ULONGLONG TestAcquireWlan(VOID)
 {
@@ -1904,6 +1936,59 @@ static VOID TestWlanInterrupt(VOID)
     Lease.Size = sizeof(Lease);
     assert(WlanInterface.Acquire(Context, &TestClient, &Rejected, &Lease) == STATUS_DEVICE_REMOVED &&
            WmtWaits == RemovedWaits && !WlanRefs);
+    assert(Exit() == STATUS_SUCCESS);
+    Release(STATUS_DEVICE_BUSY);
+}
+
+static VOID TestWlanRecovery(VOID)
+{
+    PVOID Context = WlanRecovery.Header.Context;
+    const unsigned Waits = WmtWaits;
+    MTK_CONN_WLAN_LEASE Lease = {.Size = sizeof(Lease)};
+    ULONGLONG Token = 0;
+    assert(Prepare() == STATUS_SUCCESS && Enter() == STATUS_SUCCESS);
+    AwaitWlanReady();
+    AwaitWlanReady();
+    assert(WlanRefs == 1 && !WlanReadyCalls);
+    MTK_CONN_WLAN_CLIENT Other = TestClient;
+    Other.Context = &OtherRefs;
+    assert(WlanRecovery.AcquireWhenReady(Context, &Other, WlanTestReady,
+                                         &Token, &Lease) == STATUS_DEVICE_BUSY);
+    WlanRecovery.CancelReady(Context, Other.Context);
+    assert(WlanRefs == 1 && !OtherRefs && !Token);
+    WlanRecovery.CancelReady(Context, TestClient.Context);
+    WlanRecovery.CancelReady(Context, TestClient.Context);
+    assert(!WlanRefs);
+    WmtDone();
+    assert(!WlanReadyCalls);
+
+    /* Revoke, then request the next lease before CONN finishes the reset. */
+    Token = TestAcquireWlan();
+    EndBt(FALSE);
+    ReleaseInRevoke = RearmInRevoke = TRUE;
+    WmtDone();
+    ReleaseInRevoke = RearmInRevoke = FALSE;
+    assert(WlanReadyCalls == 1 && !WlanRefs && !DeviceState[0].WlanToken);
+
+    /* A second reset races the queued notification and must rearm it. */
+    EndBt(FALSE);
+    AwaitWlanReady();
+    assert(WlanRefs == 1);
+    WmtDone();
+    assert(WlanReadyCalls == 2 && !WlanRefs);
+    Lease.Size = sizeof(Lease);
+    assert(WlanRecovery.AcquireWhenReady(Context, &TestClient, WlanTestReady,
+                                         &Token, &Lease) == STATUS_SUCCESS);
+    assert(Token && Token != WlanTestToken && Lease.Window == (PUCHAR)Aperture && WlanRefs == 1);
+    assert(WlanInterface.Release(Context, Token, MTK_CONN_WLAN_RELEASE_DMA_STOPPED) == STATUS_SUCCESS);
+    EndBt(FALSE);
+    AwaitWlanReady();
+    PowerCallbacks.EvtDeviceSurpriseRemoval(&DeviceState[0]);
+    assert(!WlanRefs && WlanReadyCalls == 2 && WmtWaits == Waits);
+    Lease.Size = sizeof(Lease);
+    assert(WlanRecovery.AcquireWhenReady(Context, &TestClient, WlanTestReady,
+                                         &Token, &Lease) == STATUS_DEVICE_REMOVED);
+    assert(!Token && !Lease.Window && !WlanRefs && WmtWaits == Waits);
     assert(Exit() == STATUS_SUCCESS);
     Release(STATUS_DEVICE_BUSY);
 }
@@ -2615,6 +2700,7 @@ int main(void)
     Release(STATUS_SUCCESS);
     FailEmiHandoff = FALSE;
     TestWlanInterrupt();
+    TestWlanRecovery();
     /* A refused PRM call reaches KMDF as the exact startup error after
      * partial resources are released. A later D0 attempt can still start. */
     assert(Prepare() == STATUS_SUCCESS);

@@ -57,6 +57,14 @@ typedef struct {
 } CONN_DRIVER;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONN_DRIVER, ConnDriver)
 
+/* The pending WLAN client owns no MMIO or DMA lease. Driver->Lock
+ * protects this one outstanding WMT notification and the lease grant. */
+typedef struct {
+    PVOID Context;
+    PINTERFACE_DEREFERENCE Dereference;
+    MTK_CONN_WLAN_READY *Ready;
+} WLAN_WAITER;
+
 typedef struct {
     WDFIOTARGET Targets[ConnProviderCount];
     PDEVICE_OBJECT Providers[ConnProviderCount];
@@ -111,6 +119,7 @@ typedef struct {
     // Always-on INFRACFG_AO+0xF00 (BTCVSD IRQ mask), mapped for the ISR only.
     PULONG ScoIrqMask;
     WDFWAITLOCK WlanStopLock;
+    WLAN_WAITER WlanWaiter;
     CM_PARTIAL_RESOURCE_DESCRIPTOR WlanIrqResource;
     PKINTERRUPT WlanInterrupt;
     KDPC WlanDpc;
@@ -501,6 +510,7 @@ static NTSTATUS NTAPI BtifWmtReady(PVOID InterfaceContext, ULONGLONG Token,
                                   MTK_CONN_BTIF_RESET *Reset, PVOID ResetContext)
 {
     if (!Token || !Reset || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+    WLAN_WAITER Waiter = {0};
     WDFDEVICE Device = InterfaceContext;
     CONN_DRIVER *Driver = DriverFor(Device);
     CONN_DEVICE *Context = ConnDevice(Device);
@@ -517,6 +527,13 @@ static NTSTATUS NTAPI BtifWmtReady(PVOID InterfaceContext, ULONGLONG Token,
         Context->BtifReset = Reset;
         Context->BtifResetContext = ResetContext;
         KeSetEvent(&Context->WmtReady, IO_NO_INCREMENT, FALSE);
+        /* Ready only enqueues client work. Serializing it with CancelReady
+         * prevents a callback from starting after device teardown. */
+        Waiter = Context->WlanWaiter;
+        if (Waiter.Ready) {
+            RtlZeroMemory(&Context->WlanWaiter, sizeof(Context->WlanWaiter));
+            Waiter.Ready(Waiter.Context);
+        }
         if (Context->WlanStaged && !(Context->ReadyRadioMask & CONN_RADIO_WLAN)) {
             Context->ReadyRadioMask |= CONN_RADIO_WLAN;
             // A publication in flight sees the wider mask and repeats.
@@ -527,6 +544,7 @@ static NTSTATUS NTAPI BtifWmtReady(PVOID InterfaceContext, ULONGLONG Token,
         }
     }
     WdfWaitLockRelease(Driver->Lock);
+    if (Waiter.Dereference) Waiter.Dereference(Waiter.Context);
     return Status;
 }
 
@@ -766,32 +784,61 @@ static NTSTATUS CheckWlanLease(WDFDEVICE Device, CONN_DRIVER *Driver, CONN_DEVIC
         STATUS_DEVICE_NOT_READY : STATUS_SUCCESS;
 }
 
-static NTSTATUS NTAPI WlanAcquire(PVOID InterfaceContext, const MTK_CONN_WLAN_CLIENT *Client,
-    PULONGLONG Token, MTK_CONN_WLAN_LEASE *Lease)
+static VOID NTAPI WlanCancelReady(PVOID InterfaceContext, PVOID ClientContext)
 {
-    if (!Token || !Lease || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_PARAMETER;
+    WDFDEVICE Device = InterfaceContext;
+    CONN_DEVICE *Context = ConnDevice(Device);
+    CONN_DRIVER *Driver = DriverFor(Device);
+    WLAN_WAITER Waiter = {0};
+    WdfWaitLockAcquire(Driver->Lock, NULL);
+    if (!ClientContext || Context->WlanWaiter.Context == ClientContext) {
+        Waiter = Context->WlanWaiter;
+        RtlZeroMemory(&Context->WlanWaiter, sizeof(Context->WlanWaiter));
     }
+    WdfWaitLockRelease(Driver->Lock);
+    if (Waiter.Dereference) Waiter.Dereference(Waiter.Context);
+}
+
+/* Only legacy D0 startup waits for WMT. A revoked WLAN lease is recovered on
+ * a worker: either grant it now or arm a single notification under the same
+ * lock that publishes WmtReady. No lost wakeup between the test and the arm. */
+static NTSTATUS AcquireWlanLease(WDFDEVICE Device, const MTK_CONN_WLAN_CLIENT *Client,
+    MTK_CONN_WLAN_READY *Ready, PULONGLONG Token, MTK_CONN_WLAN_LEASE *Lease)
+{
+    if (!Token || !Lease || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
     *Token = 0;
     ULONG Size = Lease->Size;
     RtlZeroMemory(Lease, sizeof(*Lease));
     if (Size != sizeof(*Lease) || !Client || !Client->Context || !Client->Reference ||
-        !Client->Dereference || !Client->Revoke || !Client->Interrupt) {
+        !Client->Dereference || !Client->Revoke || !Client->Interrupt)
         return STATUS_INVALID_PARAMETER;
-    }
 
-    WDFDEVICE Device = InterfaceContext;
     CONN_DEVICE *Context = ConnDevice(Device);
     CONN_DRIVER *Driver = DriverFor(Device);
     Client->Reference(Client->Context);
-    // Stock powers on and runs the WMT software init before any function-on
-    // (wmt_core.c:1322-1341). The BTIF client does that here.
-    LARGE_INTEGER Timeout = { .QuadPart = -10000LL * CONN_WMT_WAIT_MS };
-    (void)KeWaitForSingleObject(&Context->WmtReady, Executive, KernelMode, FALSE, &Timeout);
+    if (!Ready) {
+        // Stock wmt_core.c:1322-1341 initializes WMT before function-on.
+        LARGE_INTEGER Timeout = { .QuadPart = -10000LL * CONN_WMT_WAIT_MS };
+        (void)KeWaitForSingleObject(&Context->WmtReady, Executive, KernelMode, FALSE, &Timeout);
+    }
     WdfWaitLockAcquire(Driver->Lock, NULL);
     NTSTATUS Status = BtifAvailable(Device, Driver, Context);
     CONN_LEASE_REASON Reason = ConnLeaseNotReady;
-    if (Status != STATUS_SUCCESS) {
+    WLAN_WAITER *Waiter = &Context->WlanWaiter;
+    BOOLEAN Registered = FALSE;
+    if (Waiter->Ready && (Waiter->Context != Client->Context ||
+                          Waiter->Ready != Ready || Waiter->Dereference != Client->Dereference)) {
+        Reason = ConnLeaseAlreadyHeld;
+        Status = STATUS_DEVICE_BUSY;
+    } else if (Ready && !ConnGone(Context) && Driver->Owner == Device &&
+               (Context->ResetPending || !Context->Ready || !KeReadStateEvent(&Context->WmtReady))) {
+        if (!Waiter->Ready) {
+            *Waiter = (WLAN_WAITER){Client->Context, Client->Dereference, Ready};
+            Registered = TRUE;
+        }
+        Status = STATUS_PENDING;
+    } else if (Status != STATUS_SUCCESS) {
         Reason = ConnLeaseAvailabilityReason(Device, Driver, Context);
     } else if (!KeReadStateEvent(&Context->WmtReady)) {
         Reason = ConnLeaseWmtNotReady;
@@ -825,14 +872,28 @@ static NTSTATUS NTAPI WlanAcquire(PVOID InterfaceContext, const MTK_CONN_WLAN_CL
                 0x100000U, MTK_CONN_WLAN_EMI_FIRST, MTK_CONN_WLAN_EMI_END - MTK_CONN_WLAN_EMI_FIRST};
         }
     }
-    ULONGLONG Counter;
-    ULONG Uptime = Status == STATUS_SUCCESS ? 0 : (ULONG)(KeQueryInterruptTimePrecise(&Counter) / 10000U);
     WdfWaitLockRelease(Driver->Lock);
-    if (Status != STATUS_SUCCESS) {
-        ConnRecordLeaseFailure(Device, TRUE, Reason, Status, Uptime);
+    if (Status != STATUS_SUCCESS && !Registered)
         Client->Dereference(Client->Context);
+    if (Status != STATUS_SUCCESS && Status != STATUS_PENDING) {
+        ULONGLONG Counter;
+        ULONG Uptime = (ULONG)(KeQueryInterruptTimePrecise(&Counter) / 10000U);
+        ConnRecordLeaseFailure(Device, TRUE, Reason, Status, Uptime);
     }
     return Status;
+}
+
+static NTSTATUS NTAPI WlanAcquire(PVOID InterfaceContext, const MTK_CONN_WLAN_CLIENT *Client,
+    PULONGLONG Token, MTK_CONN_WLAN_LEASE *Lease)
+{
+    return AcquireWlanLease(InterfaceContext, Client, NULL, Token, Lease);
+}
+
+static NTSTATUS NTAPI WlanAcquireWhenReady(PVOID InterfaceContext, const MTK_CONN_WLAN_CLIENT *Client,
+    MTK_CONN_WLAN_READY *Ready, PULONGLONG Token, MTK_CONN_WLAN_LEASE *Lease)
+{
+    if (!Ready) return STATUS_INVALID_PARAMETER;
+    return AcquireWlanLease(InterfaceContext, Client, Ready, Token, Lease);
 }
 
 static NTSTATUS NTAPI WlanEmiWrite(PVOID InterfaceContext, ULONGLONG Token, ULONG Offset,
@@ -1029,6 +1090,7 @@ VOID ConnProviderRemoved(WDFIOTARGET Target)
     WdfWaitLockRelease(Driver->Lock);
 
     if (Active) {
+        WlanCancelReady(Device, NULL);
         RevokeWlanClient(Device, FALSE);
     }
     WdfIoTargetClose(Target);
@@ -2189,6 +2251,7 @@ NTSTATUS ConnD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     // ConnD0EntryPostInterruptsEnabled never ran.
     ConnFinish(Device, STATUS_REQUEST_ABORTED, (ULONG)Target);
     RevokeWlanClient(Device, TRUE);
+    WlanCancelReady(Device, NULL);
     ConnSetWakeInterruptReady(Context, FALSE);
     // KMDF has disconnected GSIV 442 by now. CONN may go down below, or lose
     // power in a sleep state, before the next start sets this again.
@@ -2226,6 +2289,7 @@ VOID ConnSurpriseRemoval(WDFDEVICE Device)
     ConnRadioDetach(Context);
     WdfWaitLockRelease(Driver->Lock);
     ConnCancelPrm(Device);
+    WlanCancelReady(Device, NULL);
     RevokeWlanClient(Device, FALSE);
 }
 
@@ -2262,6 +2326,7 @@ NTSTATUS ConnReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     Context->ScoIrqMask = NULL;
     NTSTATUS Status = MtkConnReleaseHardware(&Driver->Hardware);
     WdfWaitLockRelease(Driver->Lock);
+    WlanCancelReady(Device, NULL);
     KeFlushQueuedDpcs();
     if (ScoIrqMask) {
         MmUnmapIoSpace(ScoIrqMask, sizeof(ULONG));
@@ -2419,6 +2484,16 @@ NTSTATUS ConnAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
             WlanAcquire, WlanEmiWrite, WlanSetInterrupt, WlanRelease
         };
         WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Wlan.Header, &GUID_MTK_CONN_WLAN_INTERFACE_V2, NULL);
+        Status = WdfDeviceAddQueryInterface(Device, &Query);
+    }
+    if (Status == STATUS_SUCCESS) {
+        MTK_CONN_WLAN_RECOVERY_INTERFACE Recovery = {
+            {sizeof(Recovery), MTK_CONN_WLAN_RECOVERY_VERSION, Device,
+             BtifInterfaceReference, BtifInterfaceDereference},
+            WlanAcquireWhenReady, WlanCancelReady
+        };
+        WDF_QUERY_INTERFACE_CONFIG_INIT(&Query, &Recovery.Header,
+                                        &GUID_MTK_CONN_WLAN_RECOVERY_INTERFACE, NULL);
         Status = WdfDeviceAddQueryInterface(Device, &Query);
     }
     if (Status == STATUS_SUCCESS) {

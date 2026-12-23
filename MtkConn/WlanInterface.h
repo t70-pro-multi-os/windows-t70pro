@@ -12,6 +12,18 @@ static const GUID GUID_MTK_CONN_WLAN_INTERFACE_V2 =
  * version 2 client never re-arms, so both sides refuse a mismatch. */
 #define MTK_CONN_WLAN_INTERFACE_VERSION 3U
 
+/* Optional recovery notification for clients of the v3 WLAN interface.
+ * AcquireWhenReady never waits: STATUS_PENDING means the provider owns one
+ * client reference and will call Ready once WMT and reset state allow retry.
+ * Ready only queues client work and must not call back into this interface.
+ * CancelReady waits for an in-flight notification, then guarantees no later
+ * notification for this client context. */
+static const GUID GUID_MTK_CONN_WLAN_RECOVERY_INTERFACE =
+    {0x5e8f142d,0x2a71,0x4b91,{0xa4,0x66,0x54,0x37,0x0f,0x28,0x6c,0x19}};
+#define MTK_CONN_WLAN_RECOVERY_VERSION 1U
+
+typedef VOID (NTAPI MTK_CONN_WLAN_READY)(PVOID ClientContext);
+
 /* Runtime firmware gets the stock Wi-Fi share, above CONN ROM staging. */
 #define MTK_CONN_WLAN_EMI_FIRST 0x2f0000U
 #define MTK_CONN_WLAN_EMI_END   0x400000U
@@ -77,5 +89,13 @@ typedef struct {
     NTSTATUS (NTAPI *SetInterrupt)(PVOID Context, ULONGLONG Token, BOOLEAN Enable);
     NTSTATUS (NTAPI *Release)(PVOID Context, ULONGLONG Token, UCHAR Flags);
 } MTK_CONN_WLAN_INTERFACE;
+
+typedef struct {
+    INTERFACE Header;
+    NTSTATUS (NTAPI *AcquireWhenReady)(PVOID Context, const MTK_CONN_WLAN_CLIENT *Client,
+                                        MTK_CONN_WLAN_READY *Ready,
+                                        PULONGLONG Token, MTK_CONN_WLAN_LEASE *Lease);
+    VOID (NTAPI *CancelReady)(PVOID Context, PVOID ClientContext);
+} MTK_CONN_WLAN_RECOVERY_INTERFACE;
 
 #endif
