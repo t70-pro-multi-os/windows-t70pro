@@ -639,6 +639,37 @@ static void ConnectAfterScanCacheEviction(WDI_AUTH_ALGORITHM Algorithm)
            "result:a0:0:assoc6 link:1:0 connect-complete ");
 }
 
+static void ConnectBssidPolicy(WDI_AUTH_ALGORITHM Algorithm)
+{
+    Fresh();
+    Network(Algorithm, 2);
+    WDI_MAC_ADDRESS Allowed = {0}, Disallowed = {0};
+    memcpy(Allowed.Address, Bss[0].BSSID.Address, sizeof(Allowed.Address));
+    memcpy(Disallowed.Address, Bss[0].BSSID.Address, sizeof(Disallowed.Address));
+    WDI_CONNECT_PARAMETERS_CONTAINER *JoinParameters = &Connect.ConnectParameters;
+    JoinParameters->Optional.AllowedBSSIDs_IsPresent = 1;
+    JoinParameters->AllowedBSSIDs.ElementCount = 1;
+    JoinParameters->AllowedBSSIDs.pElements = &Allowed;
+    JoinParameters->Optional.DisallowedBSSIDs_IsPresent = 1;
+    JoinParameters->DisallowedBSSIDs.ElementCount = 1;
+    JoinParameters->DisallowedBSSIDs.pElements = &Disallowed;
+
+    // The only specifically allowed BSSID is also disallowed.
+    Command(WDI_TASK_CONNECT, &Connect);
+    EXPECT("m3:c00000bb ");
+    CHECK(!Diag.Connects && Station.ConnectRecordCandidates == 0);
+
+    // A broadcast allowance preserves host candidate selection and the deny list.
+    memset(Allowed.Address, 0xff, sizeof(Allowed.Address));
+    Command(WDI_TASK_CONNECT, &Connect);
+    EXPECT("m3 connect:a1 ");
+    CHECK(Diag.Connects == 1 && Station.ConnectRecordCandidates == 1);
+    JoinEnds(MtkWlanOk, MtkWlanPhaseNone);
+    EXPECT(Algorithm == WDI_AUTH_ALGO_80211_OPEN ?
+           "result:a1:0:open:assoc6 link:1:0 connect-complete " :
+           "result:a1:0:assoc6 link:1:0 connect-complete ");
+}
+
 static void MissingConnectBssFrame(void)
 {
     Fresh();
@@ -992,6 +1023,8 @@ int main(void)
     CachedBssRestrictions();
     ConnectAfterScanCacheEviction(WDI_AUTH_ALGO_80211_OPEN);
     ConnectAfterScanCacheEviction(WDI_AUTH_ALGO_RSNA_PSK);
+    ConnectBssidPolicy(WDI_AUTH_ALGO_80211_OPEN);
+    ConnectBssidPolicy(WDI_AUTH_ALGO_RSNA_PSK);
     MissingConnectBssFrame();
     OpenNetwork();
     Wpa2();

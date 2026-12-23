@@ -598,11 +598,15 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
     Station->AssocIeBytes = (uint16_t)CommonIeBytes;
     if (Station->AssocIeBytes)
         memcpy(Station->AssocIes, Join->AssociationRequestVendorIE.pElements, Station->AssocIeBytes);
+    /* WDI_TLV_CONNECT_PARAMETERS uses a broadcast allowance for any BSSID
+     * in the host's candidate list. The disallowed list still applies. */
+    const bool RestrictBssids = Join->Optional.AllowedBSSIDs_IsPresent &&
+                               Join->AllowedBSSIDs.ElementCount &&
+                               !MacInList(&Join->AllowedBSSIDs, Broadcast);
     for (uint32_t Index = 0; Index < Input->PreferredBSSEntryList.ElementCount &&
                            Station->CandidateCount < STATION_MAX_CANDIDATES; ++Index) {
         const WDI_CONNECT_BSS_ENTRY_CONTAINER *Entry = &Input->PreferredBSSEntryList.pElements[Index];
-        if ((Join->Optional.AllowedBSSIDs_IsPresent && Join->AllowedBSSIDs.ElementCount &&
-             !MacInList(&Join->AllowedBSSIDs, &Entry->BSSID)) ||
+        if ((RestrictBssids && !MacInList(&Join->AllowedBSSIDs, &Entry->BSSID)) ||
             (Join->Optional.DisallowedBSSIDs_IsPresent && MacInList(&Join->DisallowedBSSIDs, &Entry->BSSID)))
             continue;
         STATION_CANDIDATE *Candidate = &Station->Candidates[Station->CandidateCount];
