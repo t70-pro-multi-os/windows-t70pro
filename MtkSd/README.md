@@ -336,10 +336,13 @@ MSDC1; only an MSDC1 that does not come out of that reset fails them with
 
 ### Bus speed modes
 
-The slot takes the card at the voltage firmware left it at and never sends
-CMD11: no broker call lowers VMC. A card at 3.3 V runs at 48 MHz in High
-Speed. One that firmware has switched to 1.8 V answers ACMD41 without S18A and
-offers SDR104 and SDR50, and SDPORT selects the faster one.
+The slot keeps the signaling voltage set by firmware. It never sends
+CMD11. The ACMD41 S18A bit answers an S18R request. Linux 6.12 checks
+group 1 support in CMD6 status to identify an existing 1.8 V signal
+(`drivers/mmc/core/sd.c`, `mmc_sd_card_using_v18`). The slot reads that
+bitmap from byte 13 and the selected function from byte 16 after a switch.
+The fastest supported mode at 3.3 V is High Speed. At 1.8 V a card can
+also offer SDR104 and SDR50.
 
 Both are used only with tuned delays (`msdc_tune_together`): CMD19 at each of
 the 64 command and data delays on the rising clock edge, on the falling edge
@@ -357,9 +360,12 @@ Windows puts the card in D3 after 30 s without I/O and in standby. SDPORT
 identifies it again on the way back: SetVoltage(Off), then SdResetHw,
 SdResetHost(All), SetVoltage(3.3), SetClock(400), CMD0 to CMD6. Around
 hibernation it makes no call on the way down, and firmware runs the card in
-between. The slot therefore opens its clocks in SdResetHw and keeps nothing
-from before CMD0: address, width, mode and delays, nor the signalling voltage,
-which the ACMD41 answer tells.
+between. The slot opens its clocks in SdResetHw and clears the card's mode
+state at CMD0. On D0, SDPORT can reuse its saved speed mask. If the card
+declines a stale UHS request at 3.3 V, the slot asks for High Speed.
+During its own power-cycle recovery the slot reads a fresh CMD6 status
+before choosing a function. If the card advertises no usable modes and
+refuses the switch, the slot caps the clock at 25 MHz and ends tuning.
 
 For D2, SDPORT calls SaveContext and expects the card as it was. The slot then
 only stops the card clock and sets width, clock and delays up again, without

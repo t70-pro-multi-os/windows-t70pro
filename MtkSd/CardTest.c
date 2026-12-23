@@ -35,6 +35,8 @@ static struct {
     UCHAR State;            /* CURRENT_STATE */
     UCHAR Mode;             /* function of CMD6 group 1 */
     UCHAR Modes;            /* bit n: function n, those from 2 on at 1.8 V only */
+    BOOLEAN S18RSeen;
+    BOOLEAN S18AAccepted;
     USHORT Rca, LastRca;
     ULONG Serial;
     ULONG Polls;            /* ACMD41 answered before it is ready */
@@ -305,8 +307,12 @@ SimAnswer(ULONG Index, ULONG Argument, ULONG *Answer)
             }
             Sim.State = SimReady;
             Answer[0] |= 0xc0000000U;
-            if ((Argument & SD_OCR_S18A) != 0 && !Sim.V18 && Sim.Modes > 3U) {
-                Answer[0] |= SD_OCR_S18A;
+            if ((Argument & 0x01000000U) != 0) {
+                Sim.S18RSeen = TRUE;
+                if (!Sim.V18 && Sim.Modes > 3U) {
+                    Answer[0] |= 0x01000000U;
+                    Sim.S18AAccepted = TRUE;
+                }
             }
             return TRUE;
         case 42:
@@ -441,11 +447,12 @@ SimCommand(ULONG Raw)
 static struct {
     SDPORT_CAPABILITIES Caps;
     ULONG Rca, Ocr;
-    ULONG Support;          /* CMD6 mode 0, group 1 (slot+0xcc); read at the first start only */
+    ULONG Support;          /* CMD6 mode 0 group 1 support (slot+0xcc), cached by SDPORT */
     ULONG MaxKhz;           /* slot+0xe0 */
     ULONGLONG Due;
     BOOLEAN Expired;        /* its timer ended the last phase */
     BOOLEAN Hold;           /* the slot's DPC comes 10 ms before the timer */
+    BOOLEAN RefreshModesOnD0;
 } Port;
 static union {
     SCATTER_GATHER_LIST List;
@@ -641,8 +648,11 @@ PortIdentify(void)
         Port.Ocr = Answer[0] & 0xff8000U;
     }
     do {
+        const ULONG OcrArgument = 0x50000000U | Port.Ocr |
+                                  (Port.Caps.Supported.SignalingVoltage18V ? 0x01000000U : 0U);
+
         Now += 100000U;
-        if (!PortApp(41, 0x51000000U | Port.Ocr, SdResponseTypeR3, 0, Answer)) {
+        if (!PortApp(41, OcrArgument, SdResponseTypeR3, 0, Answer)) {
             return FALSE;
         }
     } while ((Answer[0] & SD_OCR_READY) == 0);
@@ -662,6 +672,19 @@ PortSelect(void)
 
 /* SdhostInitializeSlot 0xb020: the first start, which ends with the power off. */
 static BOOLEAN
+PortReadModes(void)
+{
+    if (!PortSend(6, SdCommandClassStandard, 0x00ffffffU, SdResponseTypeR1, 64, NULL)) {
+        return FALSE;
+    }
+    Port.Support = ReadBuffer[1 + 13] | ((ULONG)ReadBuffer[1 + 12] << 8);
+    Port.MaxKhz = Port.Caps.Supported.SDR104 && (Port.Support & 8U) != 0 ? 208000U :
+                  Port.Caps.Supported.SDR50 && (Port.Support & 4U) != 0 ? 100000U : 50000U;
+    return TRUE;
+}
+
+/* SdhostInitializeSlot 0xb020: the first start, which ends with the power off. */
+static BOOLEAN
 PortFirstStart(void)
 {
     BOOLEAN Tune;
@@ -672,15 +695,9 @@ PortFirstStart(void)
         !PortBus(SdSetClock, 400) || !PortIdentify() ||
         !PortSend(10, SdCommandClassStandard, Port.Rca, SdResponseTypeR2, 0, NULL) ||
         !PortSend(9, SdCommandClassStandard, Port.Rca, SdResponseTypeR2, 0, NULL) || !PortSelect() ||
-        !PortSend(6, SdCommandClassStandard, 0x00ffffffU, SdResponseTypeR1, 64, NULL)) {
+        !PortApp(51, 0, SdResponseTypeR1, 8, NULL) || !PortReadModes() || !PortSpeed(&Tune)) {
         return FALSE;
     }
-    Port.Support = ReadBuffer[1 + 13] | ((ULONG)ReadBuffer[1 + 12] << 8);
-    if (!PortApp(51, 0, SdResponseTypeR1, 8, NULL) || !PortSpeed(&Tune)) {
-        return FALSE;
-    }
-    Port.MaxKhz = Port.Caps.Supported.SDR104 && (Port.Support & 8U) != 0 ? 208000U :
-                  Port.Caps.Supported.SDR50 && (Port.Support & 4U) != 0 ? 100000U : 50000U;
     return PortBus(SdSetSignalingVoltage, SdSignalingVoltage33) && PortBus(SdSetVoltage, SdBusVoltageOff);
 }
 
@@ -696,7 +713,9 @@ PortPowerOn(void)
            PortBus(SdSetClock, 400) && PortIdentify() && PortSelect() &&
            PortApp(6, 2, SdResponseTypeR1, 0, NULL) && PortApp(42, 0, SdResponseTypeR1, 0, NULL) &&
            PortBus(SdSetBusWidth, SdBusWidth4Bit) && PortApp(51, 0, SdResponseTypeR1, 8, NULL) &&
-           PortSpeed(&Tune) && PortBus(SdSetClock, Port.MaxKhz) && (!Tune || PortBus(SdExecuteTuning, 0));
+           (!Port.RefreshModesOnD0 || PortReadModes()) && PortSpeed(&Tune) &&
+           PortBus(SdSetClock, Port.MaxKhz) &&
+           (!Tune || PortBus(SdExecuteTuning, 0));
 }
 
 /* SdhostPdoPowerDown 0x8ea0: D3. */
@@ -860,7 +879,7 @@ CardStarts(void)
 {
     /* Firmware as it is today: 3.3 V, so High Speed at 48 MHz as before. */
     SimInsert(0x0f);
-    CHECK(SimStart(FALSE) && Port.Support == 3U && Slot->Card33V);
+    CHECK(SimStart(FALSE) && Port.Support == 3U && !Sim.S18RSeen && !Sim.S18AAccepted);
     SimDisk(48000000U, SdModeHigh);
     PortPowerDown();
     CHECK(PortPowerOn());
@@ -871,7 +890,7 @@ CardStarts(void)
      * is still sending when MSDC1 reports the damaged answer to a CMD19. */
     SimInsert(0x0f);
     Fault.DataUs = 100;
-    CHECK(SimStart(TRUE) && Port.Support == 0xfU && !Slot->Card33V);
+    CHECK(SimStart(TRUE) && Port.Support == 0xfU && !Sim.S18RSeen && !Sim.S18AAccepted);
     CHECK(Slot->Tuned && !Slot->TunedFalling && Slot->TunedDelay == 16U && Slot->TunePass[0] == SIM_BITS(8, 24));
     Fault.DataUs = 0;
     SimDisk(192000000U, SdModeSdr104);
@@ -891,10 +910,42 @@ CardStarts(void)
     SimDisk(48000000U, SdModeHigh);
     Api.GetSlotCapabilities(Slot, &Port.Caps);
 
+    /* S18A answers S18R; it does not measure current bus voltage. Exercise
+     * the product's no-S18R path and an accepted test-only request while no
+     * CMD11 has run, so CMD6 still reports High Speed at the 3.3 V bus. */
+    SimInsert(0x0f);
+    Port.Caps.Supported.SignalingVoltage18V = TRUE;
+    CHECK(SimStart(FALSE) && Sim.S18RSeen && Sim.S18AAccepted && Port.Support == 3U &&
+          Slot->CardMode == SdModeHigh && SimHz() == 48000000U);
+    Api.GetSlotCapabilities(Slot, &Port.Caps);
+
+    /* Without S18R, a 3.3 V power-cycle must refresh CMD6, reject a stale
+     * SDR104 request, and restore High Speed rather than leave the card slow. */
+    SimInsert(0x0f);
+    CHECK(SimStart(FALSE) && Port.Support == 3U && !Sim.S18RSeen);
+    {
+        const ULONG Revivals = Slot->IoRecord.Revivals;
+
+        SimPowerLost();
+        CHECK(SimIo(FALSE, 0, 8, 1) != STATUS_SUCCESS && Slot->IoRecord.Revivals == Revivals + 1U);
+        CHECK(Slot->CardMode == SdModeHigh && Sim.Mode == SdModeHigh && SimHz() == 48000000U);
+    }
+
+    /* When the selected function is stale and CMD6 now reports no supported
+     * group 1 functions, a refused fallback must return at 25 MHz, not loop. */
+    SimInsert(0x0f);
+    CHECK(SimStart(TRUE) && Slot->CardMode == SdModeSdr104);
+    Sim.Modes = 0;
+    CHECK(PortReadModes() && Slot->CardMode == SdModeSdr104 && Slot->CardModeSupport == 0);
+    CHECK(PortBus(SdExecuteTuning, 0));
+    CHECK(Slot->CardMode == SdModeSdr104);
+    CHECK(Sim.Mode == SdModeSdr104);
+    CHECK(SimHz() == 24000000U);
+
     /* A card without UHS-I, and one that stops at SDR50, for which sdport calls
      * no SdExecuteTuning. */
     SimInsert(0x03);
-    CHECK(SimStart(FALSE) && !Slot->Card33V);
+    CHECK(SimStart(FALSE) && !Sim.S18RSeen && !Sim.S18AAccepted);
     SimDisk(48000000U, SdModeHigh);
     SimInsert(0x07);
     CHECK(SimStart(TRUE) && Slot->IoRecord.Tunings == 1U);
@@ -1221,15 +1272,19 @@ CardRevival(void)
 static void
 CardSleep(void)
 {
-    for (ULONG Case = 0; Case < 4; ++Case) {
-        const BOOLEAN Before18 = (Case & 1U) != 0, After18 = (Case & 2U) != 0;
+    for (ULONG Case = 0; Case < 8; ++Case) {
+        const ULONG Matrix = Case & 3U;
+        const BOOLEAN Before18 = (Matrix & 1U) != 0, After18 = (Matrix & 2U) != 0;
+        const BOOLEAN FreshStatus = (Case & 4U) != 0;
+        const BOOLEAN Uhs = After18 && (Before18 || FreshStatus);
 
         SimInsert(0x0f);
         CHECK(SimStart(Before18));
         SimFirmware(After18);
+        Port.RefreshModesOnD0 = FreshStatus;
         Timer = Queued = FALSE;
         CHECK(PortPowerOn());
-        SimDisk(Before18 && After18 ? 192000000U : 48000000U, Before18 && After18 ? SdModeSdr104 : SdModeHigh);
+        SimDisk(Uhs ? 192000000U : 48000000U, Uhs ? SdModeSdr104 : SdModeHigh);
 
         /* SdhostPdoPowerDownD2 0x9000 and SdhostPdoPowerUpD2 0x9240. */
         const UCHAR Mode = Slot->CardMode;
@@ -1246,6 +1301,7 @@ CardSleep(void)
         Irql = PASSIVE_LEVEL;
         SimDisk(Hz, Mode);
     }
+    Port.RefreshModesOnD0 = FALSE;
 }
 
 /* The dump copy writes hiberfil.sys and the crash dump: every block has to be on

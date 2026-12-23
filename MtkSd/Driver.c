@@ -169,7 +169,6 @@ enum {
 #define SD_NORMAL_SPEED_HZ 25000000U
 #define SD_SWITCH_ACCESS_MODE 0x80fffff0U /* CMD6 mode 1, group 1 (sd_ops.c:339-352) */
 #define SD_OCR_READY 0x80000000U
-#define SD_OCR_S18A 0x01000000U           /* a card at 3.3 V that could switch */
 #define SD_BLOCK_BYTES 64U                /* a CMD19 or CMD6 answer */
 /* 40 CMD19 are to take less than 150 ms (mmc_ops.c:703-707). */
 #define SD_TUNE_TIMEOUT_100NS 37500ULL
@@ -410,9 +409,9 @@ typedef struct {
     ULONG OcrArgument;
     /* Recovery notes of one DPC pass, written once Lock is released. */
     SD_PASS_NOTES PassNotes;
-    UCHAR CardMode;             /* SdMode* the card runs in */
-    UCHAR ModeLimit;            /* the fastest one still used */
-    BOOLEAN Card33V;            /* it offered the 1.8 V switch (S18A), so it still signals at 3.3 V */
+    UCHAR CardMode;             /* selected CMD6 group 1 function */
+    UCHAR CardModeSupport;      /* CMD6 status group 1 support at the current signaling voltage */
+    UCHAR ModeLimit;            /* the fastest mode that has worked at this voltage */
     BOOLEAN Tuned;              /* TunedDelay and TunedFalling suit the card and mode */
     BOOLEAN TunedFalling;
     UCHAR TunedDelay;
@@ -1109,7 +1108,14 @@ ReleaseDma(MTK_SD_SLOT *Slot)
 static UCHAR
 FastestMode(const MTK_SD_SLOT *Slot)
 {
-    return Slot->Card33V ? SdModeHigh : Slot->ModeLimit;
+    const UCHAR Limit = min(Slot->ModeLimit, SdModeSdr104);
+
+    for (UCHAR Mode = Limit; Mode > SdModeNormal; --Mode) {
+        if ((Slot->CardModeSupport & (1U << Mode)) != 0) {
+            return Mode;
+        }
+    }
+    return SdModeNormal;
 }
 
 /* The card clock, no faster than the card's mode allows, with the sampling
@@ -1746,6 +1752,7 @@ ForgetCard(MTK_SD_SLOT *Slot)
     Slot->RcaValid = FALSE;
     Slot->CardDoubt = FALSE;
     Slot->CardMode = SdModeNormal;
+    Slot->CardModeSupport = 0;
     Slot->Tuned = FALSE;
     Slot->StepDown = FALSE;
     (void)MtkSdSetBusWidth(&Slot->Host, 1);
@@ -1762,6 +1769,19 @@ NoteCardMode(MTK_SD_SLOT *Slot, UCHAR Function)
     }
 }
 
+/* CMD6 status: group 1 support in byte 13, selected function in byte 16.
+ * Like Linux mmc_sd_card_using_v18(), the support bits describe the modes the
+ * card exposes at its current signaling voltage. S18A only answers an S18R
+ * request and does not report the voltage currently on the bus. */
+static void
+NoteCardStatus(MTK_SD_SLOT *Slot, const UCHAR *Status, BOOLEAN Switched)
+{
+    Slot->CardModeSupport = Status[13] & 0x0fU;
+    if (Switched) {
+        NoteCardMode(Slot, Status[16]);
+    }
+}
+
 /* Under Lock, when a command a request waited for has finished: keep its
  * response for GetResponse, and what ReviveCard needs to know of the card.
  * CMD3 (R6) gives the card a new RCA, CMD7 with an RCA selects it, and
@@ -1774,7 +1794,6 @@ FinishRequestCommand(MTK_SD_SLOT *Slot, const SDPORT_COMMAND *Command, NTSTATUS 
     RtlCopyMemory(Slot->Response, Slot->Command.ResponseWords, sizeof(Slot->Response));
     if (Command->Class == SdCommandClassApp) {
         if (Command->Index == 41 && (Slot->Response[0] & SD_OCR_READY) != 0) {
-            Slot->Card33V = (Slot->Response[0] & SD_OCR_S18A) != 0;
             Slot->OcrArgument = Command->Argument;
         }
         return;
@@ -2525,8 +2544,8 @@ ServiceSlot(MTK_SD_SLOT *Slot, NTSTATUS *Result)
                     Command->BlockCount = 0;
                 } else {
                     if (Command->Class != SdCommandClassApp && Command->Index == 6 &&
-                        (Command->Argument & 0x80000000U) != 0 && Slot->DataBytes == SD_BLOCK_BYTES) {
-                        NoteCardMode(Slot, Slot->Bounce[16]);
+                        Slot->DataBytes == SD_BLOCK_BYTES) {
+                        NoteCardStatus(Slot, Slot->Bounce, (Command->Argument & 0x80000000U) != 0);
                     }
                     Status = CopyReadBlock(Slot, Command);
                 }
@@ -3257,7 +3276,7 @@ SwitchCard(MTK_SD_SLOT *Slot, UCHAR Mode)
 {
     for (ULONG Try = 0; Try <= SD_COMMAND_RETRIES; ++Try) {
         if (RunBlockRead(Slot, 6, SD_SWITCH_ACCESS_MODE | Mode, SD_SWITCH_TIMEOUT_100NS) == MtkSdDmaComplete) {
-            NoteCardMode(Slot, Slot->Block[16]);
+            NoteCardStatus(Slot, Slot->Block, TRUE);
             return TRUE;
         }
     }
@@ -3283,12 +3302,19 @@ TuneCard(MTK_SD_SLOT *Slot)
             }
             Slot->ModeLimit = Slot->CardMode - 1U;
         }
-        if (!SetCardClock(Slot, SD_HIGH_SPEED_HZ) || !CardInTran(Slot) || !SwitchCard(Slot, FastestMode(Slot))) {
+        const UCHAR Fastest = FastestMode(Slot);
+
+        if (!SetCardClock(Slot, SD_HIGH_SPEED_HZ) || !CardInTran(Slot) || !SwitchCard(Slot, Fastest)) {
             return FALSE;
         }
-        if (Slot->CardMode > FastestMode(Slot)) {
+        if (Slot->CardMode > Fastest) {
+            // A card that refuses every group 1 function has no safe mode above normal speed.
+            if (Fastest == SdModeNormal) {
+                Slot->ModeLimit = SdModeNormal;
+                return SetCardClock(Slot, Slot->PendingClockHz);
+            }
             // Refused. It answers at 48 MHz; that has to do when High Speed is refused too.
-            if (FastestMode(Slot) == SdModeHigh) {
+            if (Fastest == SdModeHigh) {
                 Slot->CardMode = SdModeHigh;
             }
             Slot->ModeLimit = SdModeHigh;
@@ -3402,7 +3428,6 @@ IdentifyCard(MTK_SD_SLOT *Slot, ULONG Width)
         }
         SdPortWait(SD_OCR_POLL_US);
     }
-    Slot->Card33V = (Slot->Command.ResponseWords[0] & SD_OCR_S18A) != 0;
     if (!RunCommand(Slot, 2, 0, MtkSdResponseLong) ||
         RtlCompareMemory(Slot->Command.ResponseWords, Slot->Cid, sizeof(Slot->Cid)) != sizeof(Slot->Cid)) {
         return 2; // another card: not the disk Windows mounted
@@ -3418,6 +3443,14 @@ IdentifyCard(MTK_SD_SLOT *Slot, ULONG Width)
                        !RunCommand(Slot, 6, 2, MtkSdResponseShort) || !MtkSdSetBusWidth(&Slot->Host, 4))) {
         return 55;
     }
+    /* SDPORT may reuse a CMD6 support bitmap from its first start after
+     * recovery. Read the card's current-voltage status ourselves before
+     * selecting a mode; a refused function leaves the actual selection in
+     * byte 16 and is handled by the existing High Speed fallback. */
+    if (RunBlockRead(Slot, 6, 0x00ffffffU, SD_SWITCH_TIMEOUT_100NS) != MtkSdDmaComplete) {
+        return 6;
+    }
+    NoteCardStatus(Slot, Slot->Block, FALSE);
     return SwitchCard(Slot, FastestMode(Slot)) && TuneCard(Slot) ? 0 : 6;
 }
 
