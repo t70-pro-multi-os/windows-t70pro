@@ -46,6 +46,7 @@ typedef struct {
     BOOLEAN Masked;    /* the quiet path or a stop masked both channel IERs */
     BOOLEAN Faulted;
     unsigned TxRepeats; /* flush_irq_counter of hal_tx_dma_irq_handler */
+    unsigned TxReadPointer; /* RPT at the last TX interrupt */
 } MTK_BTIF_DMA;
 
 typedef struct {

@@ -2384,6 +2384,31 @@ static void TestDmaTx(void)
     CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 1 && Halted());
     Release();
     CHECK(S.EnablerDeletes == 1);
+
+    /* TX may move again just before the repeat limit. Progress through the
+     * DMA read pointer must give the next frame its own flush budget. */
+    StartRunning();
+    ULONG FirstWritten = 0, NextWritten = 0;
+    S.FlushStuck = 1;
+    WriteCommand(REQUEST(406), &FirstWritten);
+    CHECK(FirstWritten == 3 && VffUsed(1) == 2);
+    for (unsigned Repeat = 1; Repeat < 512; ++Repeat)
+        CHECK(Asserted(1) && Isr(1) && Owner.Dma.TxRepeats == Repeat);
+    WriteCommand(REQUEST(407), &NextWritten);
+    CHECK(!NextWritten && !S.DataFrames);
+    S.FlushStuck = 0;
+    S.FlushClearUs = 1;
+    AdvanceTxFlush(1);
+    CHECK(S.DataFrames == 1 && !VffUsed(1));
+    S.FlushClearUs = 30;
+    ChipAck();
+    CHECK(Asserted(2) && Isr(2) && NextWritten == 3 && VffUsed(1) == 2);
+    CHECK(Asserted(1) && Isr(1) && Owner.Dma.TxRepeats == 1 && (REG(1, R_INT_EN) & 1));
+    Settle();
+    CHECK(S.DataFrames == 2 && !VffUsed(1));
+    AckLink();
+    CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 1 && Halted());
+    Release();
 }
 
 static void TestDmaChannels(void)

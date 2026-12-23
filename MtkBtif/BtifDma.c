@@ -202,6 +202,7 @@ NTSTATUS MtkBtifDmaStart(MTK_BTIF_DMA *Dma)
     /* SetupChannel resets each channel, also one a failed stop left running. */
     Dma->Masked = Dma->Running = Dma->Faulted = FALSE;
     Dma->TxRepeats = 0;
+    Dma->TxReadPointer = 0;
     /* Ownership precedes the first channel write, even an ambiguous one. */
     Dma->Live = TRUE;
     /* _btif_init: _btif_controller_tx_setup before _btif_controller_rx_setup. */
@@ -242,7 +243,7 @@ static NTSTATUS TxPoll(MTK_BTIF_DMA *Dma)
 /* hal_tx_dma_irq_handler (btif_dma_plat.c:756). */
 static NTSTATUS TxInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
 {
-    unsigned Flag, Enable, Length, Valid, Left;
+    unsigned Flag, Enable, Length, Valid, Left, Read;
     NTSTATUS Status;
     if (!Rd(Dma, REGION_TX, DMA_INT_FLAG, &Flag) || !Rd(Dma, REGION_TX, DMA_INT_EN, &Enable))
         return STATUS_IO_DEVICE_ERROR;
@@ -250,8 +251,15 @@ static NTSTATUS TxInterrupt(MTK_BTIF_DMA *Dma, BOOLEAN *Claimed)
     if (!(Enable & TX_DMA_INTEN_BIT)) return STATUS_SUCCESS;
     if (!Rd(Dma, REGION_TX, DMA_VFF_LEN, &Length) ||
         !Rd(Dma, REGION_TX, DMA_VFF_VALID_SIZE, &Valid) ||
-        !Rd(Dma, REGION_TX, DMA_VFF_LEFT_SIZE, &Left))
+        !Rd(Dma, REGION_TX, DMA_VFF_LEFT_SIZE, &Left) ||
+        !Rd(Dma, REGION_TX, DMA_VFF_RPT, &Read))
         return STATUS_IO_DEVICE_ERROR;
+    /* Back-to-back frames can drain without an interrupt observing an empty
+     * FIFO. RPT, including its wrap bit, shows that the DMA made progress. */
+    if (Read != Dma->TxReadPointer) {
+        Dma->TxReadPointer = Read;
+        Dma->TxRepeats = 0;
+    }
     if (Valid > 0 && Valid < 8) {
         if ((Status = TxFlush(Dma)) != STATUS_SUCCESS) return Status;
     } else if (Length == Left) {
