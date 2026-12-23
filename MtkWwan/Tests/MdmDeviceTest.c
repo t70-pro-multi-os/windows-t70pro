@@ -598,7 +598,6 @@ MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_
 UNUSED(bool, MdmControlSendAt, (MDM_CONTROL *C, const uint8_t *Data, size_t Length), false)
 UNUSED(void, MdmDataSetInterface, (MDM_DATA *Data, ULONG Session, ULONG Interface), )
 UNUSED(void, MdmDataSetSession, (MDM_DATA *Data, ULONG Session, BOOLEAN Connected), )
-UNUSED(ULONG, MdmDataReceive, (MDM_DATA *Data, ULONG Session, uint8_t *Packet, ULONG Capacity), 0)
 UNUSED(MBIM_CORE_RESULT, MbimCoreSubmitFragment, (MBIM_CORE *Core, const void *Data, size_t Length, uint64_t Now), 0)
 UNUSED(MBIM_CORE_RESULT, MbimCoreFetchResponse, (MBIM_CORE *Core, void *Buffer, size_t Capacity, size_t *Length,
                                                  bool *More), 0)
@@ -690,6 +689,68 @@ static int TxPackets(void)
     Part->Capacity = 10;
     Part->Offset = 11;
     CHECK(!T70CopyTxPacket(Ip, Fragments, &Queue.VirtualAddress, Queue.TxFrame, sizeof(Queue.TxFrame)));
+    TestQueueContext = NULL;
+    return Broken;
+}
+
+static const UCHAR *RxData;
+static ULONG RxBytes;
+ULONG MdmDataReceive(MDM_DATA *Data, ULONG Session, uint8_t *Packet, ULONG Capacity)
+{
+    MUST(Data == &Model.Data && Session == 1);
+    if (!RxData || RxBytes > Capacity)
+        return 0;
+    RtlCopyMemory(Packet, RxData, RxBytes);
+    RxData = NULL;
+    return RxBytes;
+}
+
+/* The framework parses headers itself for raw IPv4 and IPv6. The layout
+ * passed by the real RX callback must leave layer 3 and layer 4 unspecified. */
+static int RxPackets(void)
+{
+    enum { Count = 2 };
+    static union { NET_RING Ring; UCHAR Storage[sizeof(NET_RING) + Count * sizeof(NET_PACKET)]; } P;
+    static union { NET_RING Ring; UCHAR Storage[sizeof(NET_RING) + Count * sizeof(NET_FRAGMENT)]; } F;
+    static MDM_QUEUE Queue;
+    static const UCHAR Ipv4[28] = {0x45, 0, 0, 28, [8] = 64, [9] = 17, [25] = 8};
+    static const UCHAR Ipv6[40] = {0x60, [6] = 59, [7] = 64};
+    const struct {const UCHAR *Data; ULONG Bytes;} Ip[] = {{Ipv4, sizeof(Ipv4)}, {Ipv6, sizeof(Ipv6)}};
+    MDM_ADAPTER Adapter = {&Model, 1};
+    NET_RING_COLLECTION Rings = {0};
+    NET_RING *Packets = Rings.Rings[NetRingTypePacket] = &P.Ring;
+    NET_RING *Fragments = Rings.Rings[NetRingTypeFragment] = &F.Ring;
+    Packets->ElementStride = sizeof(NET_PACKET);
+    Fragments->ElementStride = sizeof(NET_FRAGMENT);
+    Packets->NumberOfElements = Fragments->NumberOfElements = Count;
+    Packets->ElementIndexMask = Fragments->ElementIndexMask = Count - 1;
+    UCHAR Buffer[64] = {0};
+    NET_FRAGMENT_VIRTUAL_ADDRESS Va[Count] = {0};
+    Queue.Adapter = &Adapter;
+    Queue.Rings = &Rings;
+    Queue.VirtualAddress.Enabled = TRUE;
+    Queue.VirtualAddress.Reserved[0] = Va;
+    Queue.VirtualAddress.Reserved[1] = (PVOID)(ULONG_PTR)sizeof(Va[0]);
+    TestQueueContext = &Queue;
+    for (ULONG Index = 0; Index < RTL_NUMBER_OF(Ip); ++Index) {
+        Packets->BeginIndex = Fragments->BeginIndex = Index;
+        Packets->EndIndex = Fragments->EndIndex = NetRingIncrementIndex(Packets, Index);
+        Va[Index].VirtualAddress = Buffer;
+        NET_FRAGMENT *Fragment = NetRingGetFragmentAtIndex(Fragments, Index);
+        Fragment->Capacity = sizeof(Buffer);
+        Fragment->Offset = 3;
+        NET_PACKET *Packet = NetRingGetPacketAtIndex(Packets, Index);
+        RtlFillMemory(Packet, sizeof(*Packet), 0xff);
+        RxData = Ip[Index].Data;
+        RxBytes = Ip[Index].Bytes;
+        RxAdvance(TEST_PACKET_QUEUE);
+        CHECK(!RxData && Packets->BeginIndex == Packets->EndIndex && Fragments->BeginIndex == Fragments->EndIndex);
+        CHECK(!Packet->Ignore && Packet->FragmentIndex == Index && Packet->FragmentCount == 1);
+        CHECK(!Fragment->Offset && Fragment->ValidLength == RxBytes && !memcmp(Buffer, Ip[Index].Data, RxBytes));
+        CHECK(Packet->Layout.Layer2Type == NetPacketLayer2TypeNull && !Packet->Layout.Layer2HeaderLength);
+        CHECK(Packet->Layout.Layer3Type == NetPacketLayer3TypeUnspecified && !Packet->Layout.Layer3HeaderLength);
+        CHECK(Packet->Layout.Layer4Type == NetPacketLayer4TypeUnspecified && !Packet->Layout.Layer4HeaderLength);
+    }
     TestQueueContext = NULL;
     return Broken;
 }
@@ -898,6 +959,7 @@ int TestMain(void)
     Bind();
     RUN(Load());
     RUN(TxPackets());
+    RUN(RxPackets());
     RUN(Normal());
     RUN(DeferredDiagnostics());
     RUN(EarlyStop());

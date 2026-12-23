@@ -544,15 +544,10 @@ static VOID RxAdvance(NETPACKETQUEUE Object)
         RtlZeroMemory(Packet, sizeof(*Packet));
         Packet->FragmentIndex = Fragments->BeginIndex;
         Packet->FragmentCount = 1;
+        /* For raw IP with no header offloads, NetAdapterCx detects the IP
+         * version from a Null L2 layout. Its L3 parser expects an unspecified
+         * type and zero header length when it determines the layout. */
         Packet->Layout.Layer2Type = NetPacketLayer2TypeNull;
-        const UCHAR *Ip = Va->VirtualAddress;
-        if (Ip[0] >> 4 == 4) {
-            Packet->Layout.Layer3Type = NetPacketLayer3TypeIPv4UnspecifiedOptions;
-            Packet->Layout.Layer3HeaderLength = (UINT16)((Ip[0] & 15U) * 4);
-        } else {
-            Packet->Layout.Layer3Type = NetPacketLayer3TypeIPv6UnspecifiedExtensions;
-            Packet->Layout.Layer3HeaderLength = 40;
-        }
         Fragments->BeginIndex = NetRingIncrementIndex(Fragments, Fragments->BeginIndex);
         Packets->BeginIndex = NetRingIncrementIndex(Packets, Packets->BeginIndex);
     }
