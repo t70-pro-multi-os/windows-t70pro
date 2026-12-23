@@ -146,6 +146,8 @@ MTK_MD_POWER_STATUS MtkMdPowerOff(const MTK_MD_POWER_OPS *Ops, MTK_MD_POWER_TRAC
   Status = MtcmosOff(Ops, Trace);
   Failed = Trace->FailedStep;
   Begin(Trace, MtkMdStepFlightModeOn);
+  /* Best effort, as md_cd_power_off: at shutdown a refused request has
+   * nothing to retry, and the step that did fail is the one reported. */
   (void)Smc(Ops, Trace, MTK_MD_SMC_FLIGHT_MODE_SET, 1, 0, Out);
   if (Failed) Trace->FailedStep = Failed;
   /* md_cd_topclkgen_off is bypassed: power-flow-config 0x22 has TOP_CLK_GEN_ON. */
