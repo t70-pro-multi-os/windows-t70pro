@@ -305,12 +305,27 @@ static void FlushBss(STATION *Station)
     Station->ScanFlushUs = 0;
 }
 
+static bool BssSecurityMatches(const STATION *Station, const STATION_CANDIDATE *Candidate);
+
 static void BssReport(void *Context, const MTK_WLAN_BSS_REPORT *Report)
 {
     STATION *Station = Context;
-    if (!Station->Scan.Active || !Report->Frame ||
+    if ((!Station->Scan.Active && !Station->ConnectScanActive) || !Report->Frame ||
         Report->FrameBytes < 36 || Report->FrameBytes > STATION_MAX_BSS_FRAME)
         return;
+    const WDI_BYTE_BLOB Body = FrameBody(Report->Frame, Report->FrameBytes);
+    if (Station->ConnectScanActive) {
+        STATION_CANDIDATE *Bss = &Station->Candidates[Station->CandidateIndex];
+        if (MacMatches(Bss->Bssid, Report->Bssid) && Bss->Channel.Band == Report->Channel.Band &&
+            Bss->Channel.Number == Report->Channel.Number) {
+            Bss->HaveBssData = CandidateFromFrame(Bss, &Body) &&
+                               BssSsidMatches(Bss->Ies, Bss->IeBytes, &Station->Ssid) &&
+                               BssSecurityMatches(Station, Bss);
+            if (Bss->HaveBssData)
+                Bss->RssiDbm = Report->RssiDbm;
+        }
+        return;
+    }
     CacheBss(Station, Report);
     WDI_BSS_ENTRY_CONTAINER Entry = {0};
     MacCopy(&Entry.BSSID, Report->Bssid);
@@ -318,7 +333,6 @@ static void BssReport(void *Context, const MTK_WLAN_BSS_REPORT *Report)
     Entry.ChannelInfo.BandId = BandId(Report->Channel);
     Entry.SignalInfo.RSSI = Report->RssiDbm;
     Entry.SignalInfo.LinkQuality = Quality(Report->RssiDbm);
-    const WDI_BYTE_BLOB Body = FrameBody(Report->Frame, Report->FrameBytes);
     if (Report->ProbeResponse) {
         Entry.Optional.ProbeResponseFrame_IsPresent = 1;
         Entry.ProbeResponseFrame = Body;
@@ -363,6 +377,13 @@ static void BssReport(void *Context, const MTK_WLAN_BSS_REPORT *Report)
 static void ScanDone(void *Context, MTK_WLAN_STATUS Status)
 {
     STATION *Station = Context;
+    if (Station->ConnectScanActive) {
+        Station->ConnectScanActive = false;
+        if (Status != MtkWlanOk)
+            Station->Candidates[Station->CandidateIndex].HaveBssData = false;
+        Station->TryNextCandidate = true;
+        return;
+    }
     FlushBss(Station);
     if (!Station->Scan.Active)
         return;
@@ -614,6 +635,8 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
         if (!ChannelFromWdi(Entry->ChannelInfo.BandId, Entry->ChannelInfo.ChannelNumber, &Candidate->Channel))
             continue;
         MacCopy(Candidate->Bssid, (const uint8_t *)&Entry->BSSID);
+        if (!BssidValid(Candidate->Bssid))
+            continue;
         Candidate->RssiDbm = (int8_t)Entry->SignalInfo.RSSI;
         const bool ProbePresent = Entry->Optional.ProbeResponseFrame_IsPresent &&
                                   Entry->ProbeResponseFrame.ElementCount != 0;
@@ -631,12 +654,11 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
             HaveFrame = CandidateFromCache(Station, Candidate, Candidate->Bssid, Candidate->Channel, &Station->Ssid);
             UsedScan = HaveFrame;
         }
-        if (!HaveFrame) {
-            ++Station->ConnectRecordMissingBssData;
-            continue;
-        }
         if (UsedScan && !BssSecurityMatches(Station, Candidate))
             continue;
+        if (!HaveFrame)
+            ++Station->ConnectRecordMissingBssData;
+        Candidate->HaveBssData = HaveFrame;
         const uint32_t AssocIeBytes = Entry->Optional.AssociationRequestVendorIE_IsPresent ?
                                       Entry->AssociationRequestVendorIE.ElementCount : 0;
         if (AssocIeBytes > sizeof(Candidate->AssocIes) ||
@@ -807,7 +829,26 @@ static void Association(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
 static MTK_WLAN_STATUS TryCandidates(STATION *Station)
 {
     while (Station->CandidateIndex < Station->CandidateCount) {
-        const STATION_CANDIDATE *Bss = &Station->Candidates[Station->CandidateIndex++];
+        STATION_CANDIDATE *Bss = &Station->Candidates[Station->CandidateIndex];
+        MTK_WLAN_STATUS Status = MtkWlanTimeout;
+        if (!Bss->HaveBssData && !Bss->ScanTried) {
+            /* Beacon and probe response TLVs are optional in WiFiCx.
+             * Listen on the channel of this host-selected AP for its beacon. */
+            MTK_WLAN_SCAN_REQUEST *Scan = &Station->ScanRequest;
+            *Scan = (MTK_WLAN_SCAN_REQUEST){.Passive = true, .ChannelCount = 1};
+            Scan->Channels[0] = Bss->Channel;
+            MacCopy(Scan->Bssid, Bss->Bssid);
+            Status = MtkWlanScan(Station->Core, Scan);
+            if (Status == MtkWlanPending) {
+                Bss->ScanTried = true;
+                Station->ConnectScanActive = true;
+                ConnectRecord(Station, StationConnectStageDiscovery, STATUS_PENDING, Station->CandidateCount);
+                return Status;
+            }
+            if (Status == MtkWlanBusy || Status == MtkWlanNotReady)
+                return Status;
+        }
+        ++Station->CandidateIndex;
         ConnectRecord(Station, StationConnectStageJoining, STATUS_PENDING, Station->CandidateCount);
         const bool Sae = Station->AuthAlgorithm == MTK_WLAN_AUTH_SAE && !Bss->HavePmkid;
         memcpy(Station->AssocIes + Station->AssocIeBytes, Bss->AssocIes, Bss->AssocIeBytes);
@@ -831,7 +872,8 @@ static MTK_WLAN_STATUS TryCandidates(STATION *Station)
         MacCopy(Station->Bssid, Bss->Bssid);
         Station->Channel = Bss->Channel;
         Station->BeaconInterval = Bss->BeaconInterval;
-        const MTK_WLAN_STATUS Status = MtkWlanConnect(Station->Core, &Request);
+        if (Bss->HaveBssData)
+            Status = MtkWlanConnect(Station->Core, &Request);
         if (Status == MtkWlanBusy || Status == MtkWlanNotReady) {
             --Station->CandidateIndex;
             return Status;
@@ -1055,6 +1097,7 @@ void StationStopped(STATION *Station)
     CompleteTask(Station, &Station->Leave, STATUS_REQUEST_ABORTED);
     Station->Core = NULL;
     Station->Link = StationLinkIdle;
+    Station->ConnectScanActive = false;
     Station->TryNextCandidate = Station->ScanDue = Station->CancelConnect = false;
     Station->Sae = Station->SaePending = Station->PmkidAttempt = Station->HavePreviousBssid = false;
     Station->SaeDueUs = 0;
@@ -1129,6 +1172,10 @@ static void EndLink(STATION *Station, uint16_t Reason, uint32_t Status)
 {
     Station->CancelConnect = true;
     Station->TryNextCandidate = false;
+    if (Station->ConnectScanActive) {
+        Station->ConnectScanActive = false;
+        (void)MtkWlanScanAbort(Station->Core);
+    }
     (void)MtkWlanDisconnect(Station->Core, Reason);
     Station->Sae = Station->SaePending = false;
     Station->SaeDueUs = 0;
@@ -1702,11 +1749,8 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
     if (ImmediateTask)
         CompleteTask(Station, &Task, STATUS_SUCCESS);
     StationAdvance(Station);
-    if (ConnectRequest) {
-        Station->ConnectRecordStatus = (uint32_t)Status;
-        Station->ConnectRecordCandidates = Station->CandidateCount;
+    if (ConnectRequest)
         Station->Os->Record(Station->Os->Context);
-    }
 }
 
 void StationTick(STATION *Station)

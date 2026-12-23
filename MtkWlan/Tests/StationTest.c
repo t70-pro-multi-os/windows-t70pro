@@ -28,6 +28,7 @@ static const void *Input;           /* what the next parse returns */
 static MTK_WLAN_STATUS ConnectStatus, SendStatus, TransmitStatus;
 static enum { Idle, Joining, Up, Leaving } Link;
 static bool Scanning, Full;
+static MTK_WLAN_SCAN_REQUEST LastScan;
 static uint8_t CoreAddress[6];
 static uint16_t LeaveReason;
 static uint32_t Completed;          /* bytes of the last M3 */
@@ -187,6 +188,7 @@ MTK_WLAN_STATUS MtkWlanScan(MTK_WLAN_CORE *This, const MTK_WLAN_SCAN_REQUEST *Re
     if (Link == Joining || Link == Leaving)
         return MtkWlanBusy;
     Scanning = true;
+    LastScan = *Request;
     Say("scan:%u:%u%s ", Request->SsidCount, Request->ChannelCount, Request->Passive ? ":passive" : "");
     return MtkWlanPending;
 }
@@ -557,7 +559,7 @@ static void OptionalConnectBssFrames(WDI_AUTH_ALGORITHM Algorithm)
           Join.Akm == (Algorithm == WDI_AUTH_ALGO_WPA3_SAE ? MTK_WLAN_AKM_SAE : MTK_WLAN_AKM_PSK) &&
           Join.ManagementFrameProtection == (Algorithm == WDI_AUTH_ALGO_WPA3_SAE));
     CHECK(Station.ConnectRecordValid && Station.ConnectRecordStage == StationConnectStageJoining &&
-          Station.ConnectRecordStatus == STATUS_SUCCESS && Station.ConnectRecordCandidates == 1);
+          Station.ConnectRecordStatus == STATUS_PENDING && Station.ConnectRecordCandidates == 1);
     JoinEnds(MtkWlanOk, MtkWlanPhaseNone);
     EXPECT("result:a0:0:assoc6 link:1:0 connect-complete ");
     CHECK(Station.ConnectRecordStage == StationConnectStageAssociation &&
@@ -581,9 +583,13 @@ static void CachedBssRestrictions(void)
     Bss[0].BeaconFrame = (WDI_BYTE_BLOB){0};
     Bss[0].BSSID.Address[5] = 0xa1;
     Command(WDI_TASK_CONNECT, &Connect);
-    EXPECT("m3:c00000bb ");
-    CHECK(Station.ConnectRecordStage == StationConnectStageNoCandidate &&
-          Station.ConnectRecordCandidates == 0 && Diag.Connects == 0);
+    EXPECT("m3 scan:0:1:passive ");
+    ReportConnectBss(WDI_AUTH_ALGO_RSNA_PSK, 0xa0);
+    ScanEnds(MtkWlanOk);
+    StationAdvance(&Station);
+    EXPECT("result:a1:2 connect-complete:c0000185 ");
+    CHECK(Station.ConnectRecordStage == StationConnectStageAssociation &&
+          Station.ConnectRecordStatus == (uint32_t)STATUS_IO_TIMEOUT);
 
     Network(WDI_AUTH_ALGO_RSNA_PSK, 1);
     Bss[0].Optional.BeaconFrame_IsPresent = 0;
@@ -591,9 +597,13 @@ static void CachedBssRestrictions(void)
     Ssid[0] = 'N';
     Ssid[1] = 'O';
     Command(WDI_TASK_CONNECT, &Connect);
-    EXPECT("m3:c00000bb ");
-    CHECK(Station.ConnectRecordStage == StationConnectStageNoCandidate &&
-          Station.ConnectRecordCandidates == 0 && Diag.Connects == 0);
+    EXPECT("m3 scan:0:1:passive ");
+    ReportConnectBss(WDI_AUTH_ALGO_RSNA_PSK, 0xa0);
+    ScanEnds(MtkWlanOk);
+    StationAdvance(&Station);
+    EXPECT("result:a0:2 connect-complete:c0000185 ");
+    CHECK(Station.ConnectRecordStage == StationConnectStageAssociation &&
+          Station.ConnectRecordStatus == (uint32_t)STATUS_IO_TIMEOUT);
     Ssid[0] = 'A';
     Ssid[1] = 'P';
 }
@@ -623,9 +633,14 @@ static void ConnectAfterScanCacheEviction(WDI_AUTH_ALGORITHM Algorithm)
     // A context supplied for a different channel must not stand in for the observation.
     Bss[0].ChannelInfo.ChannelNumber = 1;
     Command(WDI_TASK_CONNECT, &Connect);
-    EXPECT("m3:c00000bb ");
-    CHECK(Station.ConnectRecordStage == StationConnectStageNoCandidate && Diag.Connects == 0);
+    EXPECT("m3 scan:0:1:passive ");
+    CHECK(Station.ConnectRecordStage == StationConnectStageDiscovery && Diag.Connects == 0);
     CHECK(Station.ConnectRecordHostBss == 1 && Station.ConnectRecordMissingBssData == 1);
+    CHECK(LastScan.Channels[0].Number == 1);
+    ReportConnectBss(Algorithm, 0xa0);
+    ScanEnds(MtkWlanOk);
+    StationAdvance(&Station);
+    EXPECT("result:a0:2 connect-complete:c0000185 ");
 
     Bss[0].ChannelInfo.ChannelNumber = 6;
     Command(WDI_TASK_CONNECT, &Connect);
@@ -670,17 +685,47 @@ static void ConnectBssidPolicy(WDI_AUTH_ALGORITHM Algorithm)
            "result:a1:0:assoc6 link:1:0 connect-complete ");
 }
 
-static void MissingConnectBssFrame(void)
+static void MissingConnectBssFrame(WDI_AUTH_ALGORITHM Algorithm)
+{
+    Fresh();
+    Network(Algorithm, 1);
+    Bss[0].Optional.BeaconFrame_IsPresent = 0;
+    Bss[0].BeaconFrame = (WDI_BYTE_BLOB){0};
+    Command(WDI_TASK_CONNECT, &Connect);
+    EXPECT("m3 scan:0:1:passive ");
+    CHECK(Scanning && Station.Connect.Active && !Diag.Connects &&
+          !memcmp(LastScan.Bssid, Bss[0].BSSID.Address, sizeof(LastScan.Bssid)) &&
+          LastScan.Channels[0].Band == MtkWlanBand2G && LastScan.Channels[0].Number == 6);
+
+    ReportConnectBss(Algorithm, 0xa1);
+    EXPECT("");
+    ReportConnectBss(Algorithm, 0xa0);
+    ScanEnds(MtkWlanOk);
+    StationAdvance(&Station);
+    EXPECT("connect:a0 ");
+    CHECK(Join.BeaconInterval == 100 && Join.Capability == (Algorithm == WDI_AUTH_ALGO_80211_OPEN ? 1 : 0x11));
+    JoinEnds(MtkWlanOk, MtkWlanPhaseNone);
+    EXPECT(Algorithm == WDI_AUTH_ALGO_80211_OPEN ?
+           "result:a0:0:open:assoc6 link:1:0 connect-complete " :
+           "result:a0:0:assoc6 link:1:0 connect-complete ");
+}
+
+static void AbortConnectDiscovery(void)
 {
     Fresh();
     Network(WDI_AUTH_ALGO_80211_OPEN, 1);
     Bss[0].Optional.BeaconFrame_IsPresent = 0;
     Bss[0].BeaconFrame = (WDI_BYTE_BLOB){0};
     Command(WDI_TASK_CONNECT, &Connect);
-    EXPECT("m3:c00000bb ");
-    CHECK(Station.ConnectRecordValid && Station.ConnectRecordStage == StationConnectStageNoCandidate &&
-          Station.ConnectRecordStatus == (uint32_t)NDIS_STATUS_NOT_SUPPORTED && Station.ConnectRecordCandidates == 0 &&
-          Diag.Connects == 0);
+    EXPECT("m3 scan:0:1:passive ");
+    WDI_TASK_ABORT_PARAMETERS Abort = {{WDI_TASK_CONNECT, Transaction, PORT}};
+    Command(WDI_ABORT_TASK, &Abort);
+    EXPECT("connect-complete:c0000240 m3 ");
+    CHECK(!Scanning && !Station.ConnectScanActive && !Station.Connect.Active);
+    ReportConnectBss(WDI_AUTH_ALGO_80211_OPEN, 0xa0);
+    StationAdvance(&Station);
+    EXPECT("");
+    CHECK(!Diag.Connects && Link == Idle);
 }
 
 static void OpenNetwork(void)
@@ -1025,7 +1070,9 @@ int main(void)
     ConnectAfterScanCacheEviction(WDI_AUTH_ALGO_RSNA_PSK);
     ConnectBssidPolicy(WDI_AUTH_ALGO_80211_OPEN);
     ConnectBssidPolicy(WDI_AUTH_ALGO_RSNA_PSK);
-    MissingConnectBssFrame();
+    MissingConnectBssFrame(WDI_AUTH_ALGO_80211_OPEN);
+    MissingConnectBssFrame(WDI_AUTH_ALGO_RSNA_PSK);
+    AbortConnectDiscovery();
     OpenNetwork();
     Wpa2();
     Wpa3();

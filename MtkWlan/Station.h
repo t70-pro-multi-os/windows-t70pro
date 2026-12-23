@@ -71,6 +71,8 @@ typedef struct {
     uint16_t IeBytes, AssocIeBytes;
     uint8_t Ies[MTK_WLAN_MAX_IES];
     uint8_t AssocIes[STATION_BSS_ASSOC_IES];    /* association request IEs for this BSS only */
+    bool HaveBssData;
+    bool ScanTried;
     bool HavePmkid;
     uint8_t Pmkid[16];
 } STATION_CANDIDATE;
@@ -91,7 +93,8 @@ typedef enum {
     StationConnectStageCandidateList = 3,
     StationConnectStageNoCandidate = 4,
     StationConnectStageJoining = 5,
-    StationConnectStageAssociation = 6
+    StationConnectStageAssociation = 6,
+    StationConnectStageDiscovery = 7
 } STATION_CONNECT_STAGE;
 
 typedef struct {
@@ -122,6 +125,7 @@ typedef struct {
     uint8_t ScanIes[600];
     uint8_t ScanRepeats;
     bool ScanDue;
+    bool ConnectScanActive;
     bool CancelConnect;
     bool TryNextCandidate;
     bool PmkidAttempt;
