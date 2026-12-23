@@ -53,6 +53,9 @@
   },
   "12/23/2026,1.0.9.12": {
    "MtkBtif.sys": "69b395b28d457679ea3d99f44a5d5272c568af47a61f5d298473ca6bbe7bb542"
+  },
+  "12/23/2026,1.0.9.13": {
+   "MtkBtif.sys": "1ebac51409a69b9ae6df7f8ee88dca8a0e6ad87e46709f5b7020e90c518f31a3"
   }
  },
  "MtkButtons": {
@@ -305,6 +308,9 @@
   },
   "12/23/2026,0.1.0.19": {
    "MtkWlan.sys": "49097b035c53c66745dff9e4954d135c68d94ab0aee262ec5c14e46ede87ff9c"
+  },
+  "12/23/2026,0.1.0.20": {
+   "MtkWlan.sys": "ba304aa186e0df698c9de0eecf9adf3c54a90b24159591eaa4a879a9ec1b8763"
   }
  },
  "MtkWwan": {
