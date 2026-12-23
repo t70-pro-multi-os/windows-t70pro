@@ -96,6 +96,8 @@ foreach ($Channel in $Channels) {
 # identify an account, an access point, or a network.
 function Get-SignInTimeline {
     $EventLogs = @(
+        'System',
+        'Microsoft-Windows-Kernel-Boot/Operational',
         'Microsoft-Windows-Winlogon/Operational',
         'Microsoft-Windows-User Profile Service/Operational',
         'Microsoft-Windows-Diagnostics-Performance/Operational',
@@ -103,10 +105,21 @@ function Get-SignInTimeline {
     )
     $Numbers = @('Event', 'Status', 'ErrorCode', 'Result', 'ReasonCode', 'Duration',
                  'TimeTaken', 'BootTime', 'BootPostBootTime', 'BootUserProfileProcessingTime',
-                 'MainPathBootTime', 'BootDriverInitTime', 'BootDevicesInitTime')
+                 'MainPathBootTime', 'BootDriverInitTime', 'BootDevicesInitTime',
+                 'BootExplorerInitTime', 'UserLogonWaitDuration', 'BootType', 'BootId',
+                 'FailureStatus', 'FailurePoint', 'BootAppStatus', 'LastBootId', 'BugcheckCode',
+                 'SleepInProgress', 'Checkpoint', 'CheckpointStatus', 'TargetState', 'EffectiveState',
+                 'SleepDurationInUs', 'SystemSleepTransitionsToOn', 'PowerButtonTimestamp',
+                 'WHEABootErrorCount', 'UpdateStatusEnum')
     foreach ($Log in $EventLogs) {
         try {
-            $Entries = Get-WinEvent -LogName $Log -MaxEvents 500 -ErrorAction Stop
+            if ($Log -eq 'System') {
+                $Filter = @{ LogName = 'System'
+                             ProviderName = @('Microsoft-Windows-Kernel-Boot', 'Microsoft-Windows-Kernel-Power') }
+                $Entries = Get-WinEvent -FilterHashtable $Filter -MaxEvents 500 -ErrorAction Stop
+            } else {
+                $Entries = Get-WinEvent -LogName $Log -MaxEvents 500 -ErrorAction Stop
+            }
         } catch {
             Write-Warning "No readable events for $Log."
             continue
@@ -118,12 +131,16 @@ function Get-SignInTimeline {
                     $Value = [string]$Item.'#text'
                     if ($Item.Name -in $Numbers -and $Value -match '^(?:0x[0-9a-f]+|-?[0-9]+)$') {
                         '{0}={1}' -f $Item.Name, $Value
+                    } elseif ($Log -eq 'System' -and $Item.Name -eq 'ConnectedStandbyInProgress' -and
+                              $Value -match '^(?:true|false|0|1)$') {
+                        "ConnectedStandbyInProgress=$Value"
                     } elseif ($Log -eq 'Microsoft-Windows-Winlogon/Operational' -and
                               $Item.Name -eq 'SubscriberName' -and $Value -eq 'Profiles') {
                         'SubscriberName=Profiles'
                     }
                 }
-                '{0:O} {1} id={2} {3}' -f $Entry.TimeCreated.ToUniversalTime(), $Log, $Entry.Id, ($Fields -join ' ')
+                $Source = if ($Log -eq 'System') { $Entry.ProviderName } else { $Log }
+                '{0:O} {1} id={2} {3}' -f $Entry.TimeCreated.ToUniversalTime(), $Source, $Entry.Id, ($Fields -join ' ')
             } catch {
                 Write-Warning "An event in $Log could not be decoded."
             }
@@ -131,6 +148,18 @@ function Get-SignInTimeline {
     }
 }
 Get-SignInTimeline | Sort-Object | Set-Content -LiteralPath (Join-Path $OutputDirectory 'SignInAndWireless.txt') -Encoding UTF8
+
+# /a reports availability. Only a recorded power transition shows what ran.
+try {
+    $SleepStates = & (Join-Path $env:SystemRoot 'System32\powercfg.exe') /a
+    if ($LASTEXITCODE -eq 0) {
+        $SleepStates | Set-Content -LiteralPath (Join-Path $OutputDirectory 'PowerStates.txt') -Encoding UTF8
+    } else {
+        Write-Warning "powercfg /a returned $LASTEXITCODE."
+    }
+} catch {
+    Write-Warning 'Could not collect the available sleep states.'
+}
 
 $SetupApi = Join-Path $env:SystemRoot 'inf\setupapi.dev.log'
 if (Test-Path -LiteralPath $SetupApi) {
@@ -247,6 +276,8 @@ Set-Content -LiteralPath (Join-Path $OutputDirectory 'README.txt') -Encoding UTF
     'T70 driver debug trace collected by Collect-T70Debug.ps1.',
     'The ETL files contain the original events. T70Pro-Debug.xml is a decoded copy when available.',
     'The watchdog capture retains the ETL for DPC, ISR, scheduler, registry and disk I/O analysis.',
+    'PowerStates.txt reports available sleep states. System.evtx records the actual transitions.',
+    'SignInAndWireless.txt lists UTC boot, sign-in and wireless events with selected timing and result fields.',
     'CrashInventory.txt lists existing crash dump timestamps, minidumps and LiveKernelReports alike.',
     'SetCheck.txt compares each package of the set with the driver of its devices (Install.cmd /check).',
     'ResetRecord.txt has the reset reason and status the firmware recorded for the boot before this one.',

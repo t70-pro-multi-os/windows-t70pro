@@ -433,6 +433,57 @@ class InstallTextTests(unittest.TestCase):
         self.assertIn("'Application'", channels)
         self.assertNotRegex(channels, 'WLAN|WWAN')       # they name networks and the subscriber
 
+    def test_collector_reports_sleep_states_without_changing_power_policy(self):
+        text = (SET / 'Collect-T70Debug.ps1').read_text()
+        commands = [line.strip() for line in text.splitlines() if 'powercfg.exe' in line.lower()]
+        self.assertEqual(commands, [r"$SleepStates = & (Join-Path $env:SystemRoot 'System32\powercfg.exe') /a"])
+        self.assertIn("Join-Path $OutputDirectory 'PowerStates.txt'", text)
+        timeline = text[text.index('function Get-SignInTimeline'):text.index('Get-SignInTimeline |')]
+        self.assertIn("'Microsoft-Windows-Kernel-Boot/Operational'", timeline)
+        for field in ('TargetState', 'EffectiveState', 'SleepInProgress', 'FailureStatus', 'BootAppStatus'):
+            self.assertIn(f"'{field}'", timeline)
+        self.assertIn("'Microsoft-Windows-Kernel-Power'", timeline)
+        self.assertIn("'UserLogonWaitDuration'", timeline)
+        self.assertIn("'BootExplorerInitTime'", timeline)
+        self.assertIn('$Item.Name -in $Numbers -and $Value -match', timeline)
+
+    @unittest.skipUnless(PWSH, 'needs PowerShell 7 (pwsh)')
+    def test_boot_timeline_keeps_power_evidence_and_drops_identity(self):
+        with TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'power.ps1'
+            script.write_text(r'''
+param($Collector)
+$ErrorActionPreference = 'Stop'
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Collector, [ref]$null, [ref]$errors)
+if ($errors) { throw $errors[0] }
+. ([scriptblock]::Create($ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-SignInTimeline' }, $true).Extent.Text))
+function Get-WinEvent($LogName, $FilterHashtable, $MaxEvents, $ErrorAction) {
+    if ($FilterHashtable) {
+        if ($FilterHashtable.LogName -ne 'System' -or $FilterHashtable.ProviderName -notcontains 'Microsoft-Windows-Kernel-Power') { throw 'filter' }
+        $provider = 'Microsoft-Windows-Kernel-Power'
+        $data = '<Data Name="SleepInProgress">5</Data><Data Name="Checkpoint">16</Data><Data Name="BugcheckCode">0</Data><Data Name="ConnectedStandbyInProgress">false</Data>'
+    } elseif ($LogName -eq 'Microsoft-Windows-Kernel-Boot/Operational') {
+        $provider = $LogName
+        $data = '<Data Name="FailureStatus">0xc0000411</Data><Data Name="FailureName">hidden</Data>'
+    } elseif ($LogName -eq 'Microsoft-Windows-WLAN-AutoConfig/Operational') {
+        $provider = $LogName
+        $data = '<Data Name="SSID">12345</Data><Data Name="Status">hidden</Data><Data Name="ReasonCode">71</Data>'
+    } else { return }
+    $entry = [pscustomobject]@{TimeCreated=[datetime]'2026-12-24T00:00:00Z'; ProviderName=$provider; Id=41; Body=$data}
+    $entry | Add-Member -MemberType ScriptMethod -Name ToXml -Value { '<Event><EventData>' + $this.Body + '</EventData></Event>' }
+    $entry
+}
+Get-SignInTimeline
+''')
+            result = subprocess.run([PWSH, '-NoProfile', '-File', script, SET / 'Collect-T70Debug.ps1'],
+                                    capture_output=True, text=True, check=True,
+                                    env=dict(os.environ, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT='1', NO_COLOR='1'))
+        self.assertIn('Microsoft-Windows-Kernel-Power id=41 SleepInProgress=5 Checkpoint=16 BugcheckCode=0 ConnectedStandbyInProgress=false', result.stdout)
+        self.assertIn('FailureStatus=0xc0000411', result.stdout)
+        self.assertIn('ReasonCode=71', result.stdout)
+        self.assertNotRegex(result.stdout, 'hidden|12345|SSID')
+
     @unittest.skipUnless(PWSH, 'needs PowerShell 7 (pwsh)')
     def test_reset_record_is_read_as_the_stock_stages_write_it(self):
         with TemporaryDirectory() as tmp:
