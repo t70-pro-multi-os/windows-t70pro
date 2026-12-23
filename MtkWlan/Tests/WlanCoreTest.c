@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "ModelFirmware.h"
+#include "../Core/WlanInternal.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,9 @@ typedef struct {
     uint16_t Reason, Aid, Code;
     uint8_t LeaveFrame;                     /* frame control of what ended the link, 0 without one */
     uint32_t TxCookie, RxBytes, RxFlags;
+    MTK_WLAN_PHY Phy;
+    uint8_t ChannelWidth;
+    bool Qos, RequestHt, RequestVht, RequestWmm;
     uint8_t RxFrame[600];
 } OBSERVED;
 
@@ -51,6 +55,9 @@ static void Joined(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
     Seen->JoinPhase = Result->FailedPhase;
     Seen->Aid = Result->AssociationId;
     Seen->Code = Result->StatusCode;
+    Seen->Phy = Result->Phy;
+    Seen->ChannelWidth = Result->ChannelWidth;
+    Seen->Qos = Result->Qos;
     if (Result->StatusCode)                 /* the peer's refusal */
         assert(Result->ResponseBytes >= 30 && Result->ResponseFrame[0] ==
                (Result->FailedPhase == MtkWlanPhaseAuthentication ? 0xb0 : Seen->ExpectPmkid ? 0x30 : 0x10));
@@ -63,6 +70,9 @@ static void Joined(void *Context, const MTK_WLAN_ASSOC_RESULT *Result)
             const uint8_t *Ie = Result->RequestFrame + Offset;
             uint16_t Next = (uint16_t)(2U + Ie[1]);
             if (Next > Result->RequestBytes - Offset) break;
+            Seen->RequestHt |= Ie[0] == 45;
+            Seen->RequestVht |= Ie[0] == 191;
+            Seen->RequestWmm |= Ie[0] == 221 && Ie[1] >= 7 && Ie[5] == 2;
             if (Ie[0] == 48 && Ie[1] == 42 && Ie[22] == 1 && Ie[23] == 0) {
                 uint8_t Expected[16];
                 memset(Expected, 0x5a, sizeof(Expected));
@@ -146,6 +156,7 @@ typedef struct {
     CONN_MODEL *Model;
     MTK_WLAN_CORE *Core;
     uint8_t *Dma, *Emi;
+    MTK_WLAN_CAPABILITIES Caps;
     OBSERVED Seen;
 } FIXTURE;
 
@@ -425,9 +436,8 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
 
 static MTK_WLAN_STATUS StartCore(FIXTURE *F, uint32_t Adie, uint32_t *Stage)
 {
-    MTK_WLAN_CAPABILITIES Caps;
     uint32_t Detail;
-    return MtkWlanCoreStart(F->Core, Adie, F->Model->Image, F->Model->ImageBytes, &Caps, Stage, &Detail);
+    return MtkWlanCoreStart(F->Core, Adie, F->Model->Image, F->Model->ImageBytes, &F->Caps, Stage, &Detail);
 }
 
 /* Scans and joins the AP; Protect asks for management frame protection. */
@@ -470,6 +480,98 @@ static void Beacon(FIXTURE *F)
 {
     ModelQueueBeacon(F->Model, F->Model->ApBssid, "wlan-model", F->Model->ApChannel, true, false);
     Service(F->Model, F->Core);
+}
+
+/* CAP_PHY_CAP and AP IEs independently gate legacy, HT and VHT negotiation. */
+static void ExercisePhyMode(const uint8_t *Image, size_t Bytes, uint32_t Adie,
+                            bool HwHt, bool HwVht, uint8_t Channel, uint8_t ApWidth,
+                            bool ApHt, bool ApVht, bool ApWmm,
+                            MTK_WLAN_PHY ExpectedPhy, uint8_t ExpectedWidth)
+{
+    FIXTURE F;
+    uint32_t Stage = 0;
+    Open(&F, Image, Bytes);
+    CONN_MODEL *Model = F.Model;
+    Model->HwHt = HwHt;
+    Model->HwVht = HwVht;
+    Model->MaxWidth = HwVht ? 2 : HwHt ? 1 : 0;
+    assert(StartCore(&F, Adie, &Stage) == MtkWlanOk && Stage == MtkWlanStageRunning);
+    const uint8_t Width = HwVht ? 80 : HwHt ? 40 : 20;
+    assert(F.Caps.Ht == HwHt && F.Caps.Vht == HwVht && F.Caps.MaxChannelWidth == Width);
+    Model->ApChannel = Channel;
+    Model->ApWidth = ApWidth;
+    Model->ApHt = ApHt;
+    Model->ApVht = ApVht;
+    Model->ApWmm = ApWmm;
+    Join(&F, false);
+    assert(F.Seen.JoinStatus == MtkWlanOk && F.Seen.Phy == ExpectedPhy &&
+           F.Seen.ChannelWidth == ExpectedWidth && F.Seen.Qos == ApWmm);
+    assert(F.Seen.RequestHt == (ExpectedPhy >= MtkWlanPhyHt));
+    assert(F.Seen.RequestVht == (ExpectedPhy == MtkWlanPhyVht));
+    assert(F.Seen.RequestWmm == ApWmm);
+    if (ApHt && ExpectedPhy >= MtkWlanPhyHt) {
+        assert(Model->StaMcs == 0xff && Model->StaAmpdu == 3);
+        assert(Model->Rlm[15] == (ExpectedWidth == 80));
+    }
+    if (ApWmm) {
+        const uint16_t VoiceEdca[] = {3, 7, 47, 2};
+        assert(Model->WmmCommands == 1 && Model->BssQos == 1 && Model->StaQos == 1);
+        assert(!memcmp(Model->Edca[3], VoiceEdca, sizeof(VoiceEdca)));
+    } else {
+        assert(!Model->WmmCommands && !Model->BssQos && !Model->StaQos);
+    }
+    if (ApWmm && ExpectedPhy == MtkWlanPhyVht && ExpectedWidth == 80) {
+        static const uint8_t Eapol[] = {0x88,0x8e,2,0,0,0};
+        Secure(&F);
+        const unsigned PowerCommands = Model->PowerCommands;
+        assert(MtkWlanSetPowerMode(F.Core, MtkWlanPowerSaveFast) == MtkWlanOk);
+        assert(MtkWlanCurrentPowerMode(F.Core) == MtkWlanPowerActive &&
+               Model->PowerMode == 0 && Model->PowerCommands == PowerCommands);
+        Beacon(&F);
+        assert(Model->PmConnected == 1 && Model->DtimPeriod == 2 && Model->PowerMode == 2 &&
+               MtkWlanCurrentPowerMode(F.Core) == MtkWlanPowerSaveFast);
+        uint8_t Packet[60] = {0};
+        Packet[12] = 0x08; Packet[13] = 0x00;
+        assert(MtkWlanTransmit(F.Core, Packet, sizeof(Packet), 6U << MTK_WLAN_TID_SHIFT, 70) == MtkWlanOk);
+        Service(Model, F.Core);
+        assert(Model->LastDataTid == 6 && Model->LastDataQueue == 3);
+
+        MODEL_RX_INFO Rx = {.Control = 0x4288, .Sequence = 0x50, .Qos = true,
+                            .Tid = 6, .Security = 4, .Number = 1, .Rssi = -50};
+        ModelQueueData(Model, Eapol, sizeof(Eapol), &Rx);
+        Service(Model, F.Core);
+        assert(F.Seen.RxFlags & MTK_WLAN_RX_EAPOL);
+        Rx.Sequence = 0x60; Rx.Number = 2;
+        const uint8_t Ip[60] = {[12] = 8};
+        ModelQueueData(Model, Ip, sizeof(Ip), &Rx);
+        Service(Model, F.Core);
+        assert((F.Seen.RxFlags & MTK_WLAN_RX_QOS) &&
+               ((F.Seen.RxFlags & MTK_WLAN_TID_MASK) >> MTK_WLAN_TID_SHIFT) == 6);
+        const uint32_t QosFlags = MTK_WLAN_RX_QOS | (6U << MTK_WLAN_TID_SHIFT);
+        const uint64_t Now = WlanNow(F.Core);
+        const unsigned Received = F.Seen.Rx;
+        WlanRxBaAdd(F.Core, 6, 100, 64);
+        assert(WlanRxBaQueue(F.Core, 6, 102, Ip, sizeof(Ip), QosFlags, false, -50, Now));
+        assert(F.Seen.Rx == Received);
+        assert(WlanRxBaQueue(F.Core, 6, 100, Ip, sizeof(Ip), QosFlags, false, -50, Now));
+        assert(F.Seen.Rx == Received + 1);
+        assert(WlanRxBaQueue(F.Core, 6, 101, Ip, sizeof(Ip), QosFlags, false, -50, Now));
+        assert(F.Seen.Rx == Received + 3 && F.Core->RxBa[6].Start == 103);
+        assert(WlanRxBaQueue(F.Core, 6, 102, Ip, sizeof(Ip), QosFlags, false, -50, Now));
+        assert(F.Seen.Rx == Received + 3);
+
+        WlanRxBaAdd(F.Core, 6, 100, 64);
+        assert(WlanRxBaQueue(F.Core, 6, 1900, Ip, sizeof(Ip), QosFlags, false, -50, Now));
+        assert(F.Core->RxBa[6].Start == 1837 && F.Core->RxBa[6].Count == 1);
+        WlanRxBaDrain(F.Core, Now + WLAN_RX_BA_MISS_TIMEOUT_US);
+        assert(F.Seen.Rx == Received + 4 && F.Core->RxBa[6].Start == 1901);
+        WlanRxBaDelete(F.Core, 6);
+        assert(!F.Core->RxBa[6].Active);
+        assert(MtkWlanSetPowerMode(F.Core, MtkWlanPowerActive) == MtkWlanOk &&
+               Model->PowerMode == 0 && MtkWlanCurrentPowerMode(F.Core) == MtkWlanPowerActive);
+    }
+    assert(MtkWlanCoreStop(F.Core) == MtkWlanOk);
+    Close(&F);
 }
 
 /* The number of frames the front end got for one from the AP. */
@@ -666,8 +768,9 @@ static void ExerciseLink(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     CheckHold(&F);
     assert(!Model->PowerCommands);
     Beacon(&F);
-    assert(Model->PowerCommands == 1 && Model->PowerMode == 0 && !Model->RlmCommands);
+    assert(Model->PmConnected == 1 && !Model->PowerCommands && Model->PowerMode == 0 && !Model->RlmCommands);
     assert(MtkWlanSetPowerMode(Core, MtkWlanPowerSaveFast) == MtkWlanOk && Model->PowerMode == 2);
+    assert(MtkWlanSetPowerMode(Core, MtkWlanPowerSaveFast) == MtkWlanOk && Model->PowerCommands == 1);
     Model->ApErp = 0;
     Beacon(&F);
     assert(Model->RlmCommands == 1 && !Model->Rlm[4] && Model->Rlm[13] == 1 && Model->Rlm[14] == 1);
@@ -997,10 +1100,20 @@ int main(int Argc, char **Argv)
         ExerciseLateDescriptor(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseFwdlFailureDiag(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseInterruptProtocol(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
+        const uint32_t Adie = Index == 1 ? 0x6631 : 0x6635;
+        ExercisePhyMode(Image, (size_t)Bytes, Adie, false, false, 1, 20,
+                        false, false, false, MtkWlanPhyErp, 20);
+        ExercisePhyMode(Image, (size_t)Bytes, Adie, true, true, 6, 40,
+                        true, false, true, MtkWlanPhyHt, 20);
+        ExercisePhyMode(Image, (size_t)Bytes, Adie, true, false, 36, 40,
+                        true, false, true, MtkWlanPhyHt, 40);
+        ExercisePhyMode(Image, (size_t)Bytes, Adie, true, true, 36, 80,
+                        true, true, true, MtkWlanPhyVht, 80);
         free(Image);
     }
     puts("MtkWlan station: both firmware images, start commands, scan and its timeout, radio off, join retries, WPA2/EAPOL, WPA3 SAE forwarding/PMF, key cleanup, and TX passed");
     puts("MtkWlan link: 5 GHz and ERP parameters, power mode, held data, duplicates, replays, fragments, EAPOL protection, refused joins, SA Query, beacon loss, deauthentication status, command timeouts and late descriptors passed");
+    puts("MtkWlan Wi-Fi 5: legacy fallback, HT20/40, VHT80, WMM, block ack, large sequence gaps, and DTIM gating passed");
     puts("MtkWlan NVRAM: optional CID 0x48 in stock order, exact synthetic payload, no command when input is absent, and 0x7f000 DMA layout within 6 MiB passed");
     puts("MtkWlan GSIV 441: owner ISR masks WPDMA_INT_MSK, service re-arms, SER fault and stop stay masked passed");
     return 0;

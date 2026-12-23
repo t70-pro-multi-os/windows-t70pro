@@ -296,6 +296,8 @@ void ModelInit(CONN_MODEL *Model, volatile uint8_t *DmaVa, uint64_t DmaBus, uint
     Model->EmiBytes = EmiBytes;
     Model->Fw = ModelRom;
     Model->NowUs = 1000000;
+    Model->MaxWidth = 2;          /* CAP_PHY_MAX_BW80 on this G100 WLAN */
+    Model->HwHt = Model->HwVht = true;
     ModelFirmwareInit(Model);
 }
 

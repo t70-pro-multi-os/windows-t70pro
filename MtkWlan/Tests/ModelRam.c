@@ -12,6 +12,7 @@ void ModelRamReset(CONN_MODEL *Model)
     memcpy(Model->Mac, Mac, sizeof(Mac));
     memcpy(Model->ApBssid, Bssid, sizeof(Bssid));
     Model->ApChannel = 6;
+    Model->ApWidth = 20;
     Model->ApCapability = 0x421;
 }
 
@@ -61,10 +62,50 @@ static uint8_t *Rates(uint8_t *Out, uint8_t Channel)
     return Out + 10;
 }
 
+static uint8_t *AppendPhyIes(const CONN_MODEL *Model, uint8_t *Ie, uint8_t Channel)
+{
+    if (Model->ApHt) {
+        *Ie++ = 45; *Ie++ = 26;
+        memset(Ie, 0, 26);
+        ModelPut16(Ie, 0x0002U);      /* HT channel width 20/40 */
+        Ie[2] = 3;                    /* AMPDU parameters */
+        Ie[3] = 0xff;                 /* MCS 0-7 on the first stream */
+        Ie += 26;
+        *Ie++ = 61; *Ie++ = 22;
+        memset(Ie, 0, 22);
+        Ie[0] = Channel;
+        Ie[1] = Model->ApWidth >= 40 ? 5 : 0; /* secondary above when width permitted */
+        ModelPut16(Ie + 2, 0);
+        Ie += 22;
+    }
+    if (Model->ApVht) {
+        *Ie++ = 191; *Ie++ = 12;
+        memset(Ie, 0, 12);
+        ModelPut16(Ie + 4, 0xfffcU);
+        ModelPut16(Ie + 8, 0xfffcU);
+        Ie += 12;
+        *Ie++ = 192; *Ie++ = 5;
+        Ie[0] = Model->ApWidth >= 80 ? 1 : 0;
+        Ie[1] = Model->ApWidth >= 80 ? 42 : Channel;
+        ModelPut16(Ie + 3, 0xfffcU);
+        Ie += 5;
+    }
+    if (Model->ApWmm) {
+        static const uint8_t Wmm[] = {
+            221,24,0x00,0x50,0xf2,2,1,1,0x80,0,
+            0x03,0x64,0,0, 0x27,0xa4,0,0,
+            0x42,0x43,94,0, 0x62,0x32,47,0
+        };
+        memcpy(Ie, Wmm, sizeof(Wmm));
+        Ie += sizeof(Wmm);
+    }
+    return Ie;
+}
+
 void ModelQueueBeacon(CONN_MODEL *Model, const uint8_t Bssid[6], const char *Ssid, uint8_t Channel,
                       bool Rsn, bool Probe)
 {
-    uint8_t Frame[128] = {0}, *Ie = Frame + 36;
+    uint8_t Frame[256] = {0}, *Ie = Frame + 36;
     size_t SsidBytes = strlen(Ssid);
     assert(SsidBytes <= 32);
     ApFrame(Model, Frame, Probe ? 0x50 : 0x80);
@@ -98,6 +139,7 @@ void ModelQueueBeacon(CONN_MODEL *Model, const uint8_t Bssid[6], const char *Ssi
         memcpy(Ie, RsnIe, sizeof(RsnIe));
         Ie += sizeof(RsnIe);
     }
+    Ie = AppendPhyIes(Model, Ie, Channel);
     QueueManagement(Model, Frame, (uint32_t)(Ie - Frame), Channel, -58, 0);
 }
 
@@ -108,7 +150,11 @@ static void Capabilities(CONN_MODEL *Model, uint8_t Seq)
     ModelPut16(Body, 2);
     ModelPut32(Body + 4, 8);
     ModelPut32(Body + 8, 12);
-    Body[12] = Body[13] = Body[14] = Body[16] = 1;
+    Body[12] = Model->HwHt;
+    Body[13] = Model->HwVht;
+    Body[14] = 1;                       /* 5 GHz */
+    Body[15] = Model->MaxWidth;        /* CAP_PHY_MAX_BW80 */
+    Body[16] = 1;                       /* one spatial stream */
     ModelPut32(Body + 24, 7);
     ModelPut32(Body + 28, 6);
     memcpy(Body + 32, Model->Mac, 6);
@@ -152,7 +198,12 @@ static void CheckDomain(CONN_MODEL *Model, const uint8_t *Body, uint32_t Bytes)
          121, 2, 4, 100, 12, 1, 0, 0, 125, 2, 4, 149, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0},
     };
     assert(Model->DomainCommands < 2 && Bytes == sizeof(Expected[0]));
-    assert(!memcmp(Body, Expected[Model->DomainCommands++], Bytes));
+    uint8_t Actual[sizeof(Expected[0])];
+    memcpy(Actual, Expected[Model->DomainCommands], sizeof(Actual));
+    Actual[53] = !Model->HwHt || Model->MaxWidth == 0 ? 1 :
+                 Model->HwVht && Model->MaxWidth == 2 ? 2 : 0;
+    assert(!memcmp(Body, Actual, Bytes));
+    ++Model->DomainCommands;
 }
 
 /* CMD_802_11_KEY: the WTBL entry follows privacy.c; cfg80211 names no peer
@@ -219,6 +270,9 @@ static void TransmitManagement(CONN_MODEL *Model, const uint8_t *Txd, uint32_t B
     }
     case 0x00:
     case 0x20:
+        assert(Bytes <= sizeof(Model->LastAssoc));
+        memcpy(Model->LastAssoc, Frame, Bytes);
+        Model->LastAssocBytes = Bytes;
         ++Model->AssocFrames;
         if (!Model->ApSilent && Model->AssocStatus != UINT16_MAX) {
             ApFrame(Model, Response, Frame[0] == 0x20 ? 0x30 : 0x10);
@@ -226,8 +280,9 @@ static void TransmitManagement(CONN_MODEL *Model, const uint8_t *Txd, uint32_t B
             ModelPut16(Response + 26, Model->AssocStatus);
             ModelPut16(Response + 28, 0xc002);
             Model->Associated = !Model->AssocStatus;
-            QueueManagement(Model, Response, (uint32_t)(Rates(Response + 30, Model->ApChannel) - Response),
-                            Model->ApChannel, -59, 0);
+            uint8_t *Ie = Rates(Response + 30, Model->ApChannel);
+            Ie = AppendPhyIes(Model, Ie, Model->ApChannel);
+            QueueManagement(Model, Response, (uint32_t)(Ie - Response), Model->ApChannel, -59, 0);
         }
         break;
     case 0xc0:
@@ -337,6 +392,7 @@ void ModelRamCommand(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes)
         assert(!memcmp(Body + 36, Model->ApBssid, 6) && Body[70] == Model->ApChannel);
         Model->BssPhy = Body[52];
         Model->BssPhySet = Body[55];
+        Model->BssQos = Body[42];
         memcpy(Model->Rlm, Body + 68, sizeof(Model->Rlm));
         Model->BssConnected = !Body[1];
         Model->Associated = Model->BssConnected;
@@ -349,6 +405,9 @@ void ModelRamCommand(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes)
         assert(Body[20] == 0 || Model->BssConnected);
         Model->StaRecState = Body[20];
         Model->StaPhySet = Body[13];
+        Model->StaQos = Body[18];
+        Model->StaMcs = Body[21];
+        Model->StaAmpdu = Body[48];
         if (Body[51]) {
             uint8_t StaEvent[8] = {0};
             memcpy(StaEvent, Body + 2, 6);
@@ -369,6 +428,17 @@ void ModelRamCommand(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes)
         memcpy(Model->Rlm, Body, sizeof(Model->Rlm));
         ++Model->RlmCommands;
         break;
+    case 0x1d: {
+        assert(Bytes == CommandHeader + 44 && Body[40] == 0 && Body[41] <= 1 && !Body[42] && !Body[43]);
+        ++Model->WmmCommands;
+        Model->BssQos = Body[41];
+        for (unsigned Ac = 0; Ac < 4; ++Ac) {
+            const uint8_t *Params = Body + 10 * Ac;
+            for (unsigned Field = 0; Field < 4; ++Field)
+                Model->Edca[Ac][Field] = ModelGet16(Params + 2 * Field);
+        }
+        break;
+    }
     case 0x1b:
         ++Model->ScanCancels;
         ModelQueueEvent(Model, 0x0d, Seq, Body, 1);
@@ -380,6 +450,7 @@ void ModelRamCommand(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes)
             if (!Model->ChannelHold) {
                 uint8_t Grant[16] = {0};
                 memcpy(Grant, Body, 6);
+                memcpy(Grant + 6, Body + 6, 2);
                 memcpy(Grant + 12, Body + 12, 4);
                 ModelQueueEvent(Model, 0x10, Seq, Grant, sizeof(Grant));
             }
@@ -437,6 +508,8 @@ void ModelRamData(CONN_MODEL *Model, const uint8_t *Frame, uint32_t Bytes, uint6
     ModelDmaRead(Model, Address, Model->LastData, Size);
     Model->LastDataBytes = Size;
     Model->LastDataProtected = (Frame[12] & 2U) != 0;
+    Model->LastDataQueue = Frame[3] >> 2;
+    Model->LastDataTid = (Frame[6] >> 5) & 7U;
     if (!Model->HoldTxReports) {
         ReportToken(Model, Token);
         return;
@@ -495,7 +568,7 @@ void ModelQueueData(CONN_MODEL *Model, const uint8_t *Payload, uint32_t Bytes, c
     assert(Bytes <= 256);
     Packet[4] = (uint8_t)(Info->KeyId << 6 | (Info->Group ? 6 : 2));
     Packet[6] = Later ? 24 : 0x80 | 14;
-    Packet[9] = (uint8_t)(Info->Security << 4);
+    Packet[9] = (uint8_t)((Info->Security << 4) | (Info->Qos ? Info->Tid & 15U : 0));
     ModelPut16(Packet + 10, Info->Flags);
     if (!Later) {                       /* RX status group 4 */
         ModelPut16(At, Info->Control);

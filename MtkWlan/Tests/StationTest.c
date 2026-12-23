@@ -29,6 +29,7 @@ static MTK_WLAN_STATUS ConnectStatus, SendStatus, TransmitStatus;
 static enum { Idle, Joining, Up, Leaving } Link;
 static bool Scanning, Full;
 static MTK_WLAN_SCAN_REQUEST LastScan;
+static uint8_t WmmPriority, LastWmmPriority;
 static uint8_t CoreAddress[6];
 static uint16_t LeaveReason;
 static uint32_t Completed;          /* bytes of the last M3 */
@@ -160,7 +161,19 @@ MTK_WLAN_STATUS MtkWlanSetRadio(MTK_WLAN_CORE *This, bool On)
     Say("core-radio:%d ", On);
     return MtkWlanOk;
 }
-MTK_WLAN_STATUS MtkWlanSetPowerMode(MTK_WLAN_CORE *This, MTK_WLAN_POWER_MODE Mode) { (void)This; Say("power:%d ", Mode); return MtkWlanOk; }
+static MTK_WLAN_POWER_MODE AppliedPowerMode;
+MTK_WLAN_STATUS MtkWlanSetPowerMode(MTK_WLAN_CORE *This, MTK_WLAN_POWER_MODE Mode)
+{
+    (void)This;
+    AppliedPowerMode = Mode;
+    Say("power:%d ", Mode);
+    return MtkWlanOk;
+}
+MTK_WLAN_POWER_MODE MtkWlanCurrentPowerMode(const MTK_WLAN_CORE *This)
+{
+    (void)This;
+    return AppliedPowerMode;
+}
 MTK_WLAN_STATUS MtkWlanSetAddress(MTK_WLAN_CORE *This, const uint8_t *Address)
 {
     (void)This;
@@ -277,9 +290,11 @@ MTK_WLAN_STATUS MtkWlanDeleteKey(MTK_WLAN_CORE *This, MTK_WLAN_KEY_TYPE Type, ui
     return MtkWlanOk;
 }
 MTK_WLAN_STATUS MtkWlanSetPortOpen(MTK_WLAN_CORE *This, bool Open) { (void)This; Say("port:%d ", Open); return MtkWlanOk; }
-MTK_WLAN_STATUS MtkWlanTransmit(MTK_WLAN_CORE *This, const uint8_t *Frame, uint32_t Bytes, uint32_t Flags, uint32_t Cookie)
+MTK_WLAN_STATUS MtkWlanTransmit(MTK_WLAN_CORE *This, const uint8_t *Frame, uint32_t Bytes,
+                                uint32_t Flags, uint32_t Cookie)
 {
     (void)This, (void)Frame, (void)Bytes, (void)Cookie;
+    LastWmmPriority = (uint8_t)((Flags & MTK_WLAN_TID_MASK) >> MTK_WLAN_TID_SHIFT);
     Say("tx%s ", Flags & MTK_WLAN_TX_EXEMPT ? ":exempt" : "");
     return TransmitStatus;
 }
@@ -436,7 +451,7 @@ static void Network(WDI_AUTH_ALGORITHM Algorithm, unsigned Count)
 static void Data(uint16_t EtherType, uint8_t Exemption, const char *Text)
 {
     uint8_t Frame[60] = {0x08, 0x01, [24] = 0xaa, 0xaa, 3, 0, 0, 0, (uint8_t)(EtherType >> 8), (uint8_t)EtherType};
-    CHECK(StationTransmit(&Station, Frame, sizeof(Frame), Exemption, 1) == TransmitStatus);
+    CHECK(StationTransmit(&Station, Frame, sizeof(Frame), Exemption, WmmPriority, 1) == TransmitStatus);
     EXPECT(Text);
 }
 
@@ -741,7 +756,10 @@ static void OpenNetwork(void)
     CHECK(Join.RssiDbm == -50 && Join.AssocIeBytes == 8 && !memcmp(JoinIes, CommonIe, 4) && !memcmp(JoinIes + 4, BssIe, 4));
     JoinEnds(MtkWlanOk, MtkWlanPhaseNone);
     EXPECT("result:a1:0:open:assoc6 link:1:0 connect-complete ");
+    WmmPriority = 6;
     Data(0x800, 0, "tx ");
+    CHECK(LastWmmPriority == 6);
+    WmmPriority = 0;
     Received(0x800, MTK_WLAN_RX_UNPROTECTED, "rx:78 ");
     CHECK(!Station.Events.ReceiveFull(&Station) && (Full = true, Station.Events.ReceiveFull(&Station)));
     Full = false;
@@ -810,7 +828,10 @@ static void Wpa2(void)
     JoinEnds(MtkWlanOk, MtkWlanPhaseNone);
     EXPECT("m3 connect:a0 result:a0:0:assoc6 link:1:0 connect-complete ");
     Data(0x800, 0, "");                             /* the port is closed */
+    WmmPriority = 6;
     Data(0x888e, DOT11_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE, "tx:exempt ");
+    CHECK(LastWmmPriority == 0);
+    WmmPriority = 0;
     Received(0x888e, MTK_WLAN_RX_EAPOL | MTK_WLAN_RX_UNPROTECTED, "rx:78 ");
     Received(0x800, 0, "");
     WDI_SET_ADD_CIPHER_KEYS_CONTAINER Entry = {.CipherKeyTypeInfo = {.CipherAlgorithm = WDI_CIPHER_ALGO_CCMP,

@@ -85,6 +85,8 @@ typedef struct {
     uint8_t Mac[6];
     uint32_t Commands, CommandLog[MODEL_LOG];
     uint32_t NvramCommands, NvramBytes;
+    bool HwHt, HwVht;
+    uint8_t MaxWidth;
     uint8_t Nvram[MTK_WLAN_NVRAM_BYTES];
     uint8_t LastSeq;
     uint32_t DropCid;               /* never answer this command (0: none) */
@@ -98,6 +100,8 @@ typedef struct {
     uint8_t BssPhy, BssPhySet, StaPhySet;
     uint32_t RlmCommands;
     uint32_t DomainCommands, RxFilter, MulticastCount;
+    uint32_t WmmCommands, BssQos, StaQos, StaMcs, StaAmpdu;
+    uint16_t Edca[4][4]; /* CWmin, CWmax, TXOP and AIFSN */
     uint32_t PmConnected, PmAborts, DtimPeriod, LinkQueries;
     uint32_t PassiveScans, ScanChannels;
     uint8_t ScanBssid[6];
@@ -109,14 +113,16 @@ typedef struct {
 
     /* Air side */
     uint8_t ApBssid[6];
-    uint8_t ApChannel;
+    uint8_t ApChannel, ApWidth;
     uint16_t ApCapability;
     uint8_t ApErp;                  /* ERP element of the beacons */
-    bool ApRsn;
+    bool ApRsn, ApHt, ApVht, ApWmm;
     uint16_t AuthStatus, AssocStatus;
     bool ApSilent, ApDeaf;          /* no answer at all, none to SA Queries */
     bool HoldTxStatus;              /* no EVENT_ID_TX_DONE */
     uint32_t AuthFrames, AssocFrames, DeauthFrames;
+    uint8_t LastAssoc[512];
+    uint32_t LastAssocBytes;
     uint32_t SaQueries, SaResponses;
     uint16_t LastDeauthReason, LastSaId;
     bool LastDeauthProtected;
@@ -125,6 +131,7 @@ typedef struct {
     uint8_t LastData[2048];
     uint32_t LastDataBytes;
     bool LastDataProtected;
+    uint8_t LastDataTid, LastDataQueue;
     bool HoldTxReports;             /* do not return MSDU tokens */
     uint32_t HeldTokens[64], HeldCount;
 
@@ -161,8 +168,8 @@ void ModelAbsence(CONN_MODEL *Model, bool Absent, uint8_t FreeQuota);
 typedef struct {
     uint16_t Control, Sequence;     /* 802.11 frame and sequence control */
     uint16_t Flags;                 /* RXD status flags */
-    bool Group;
-    uint8_t Security, KeyId;
+    bool Group, Qos;
+    uint8_t Security, KeyId, Tid;
     uint64_t Number;                /* packet number, 0: no RX status group 1 */
     int8_t Rssi;                    /* 0: no RX status group 3 */
 } MODEL_RX_INFO;
