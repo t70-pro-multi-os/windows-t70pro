@@ -2,7 +2,19 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+typedef const char *PCSTR;
+typedef KEVENT *PKEVENT;
+
+static size_t RtlCompareMemory(const void *Left, const void *Right, size_t Bytes)
+{
+    const unsigned char *A = Left, *B = Right;
+    size_t Matched = 0;
+    while (Matched < Bytes && A[Matched] == B[Matched]) ++Matched;
+    return Matched;
+}
 #include "../Driver.c"
+
 
 #define CHECK(X) do { ++Checks; if (!(X)) { fprintf(stderr, "%d: %s\n", __LINE__, #X); abort(); } } while (0)
 #define DEVICE ((WDFDEVICE)(uintptr_t)1)
@@ -93,6 +105,7 @@ static MTK_STP_FULL_LINK TestPeer;
 static BOOLEAN TestFull;
 static struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR R[6]; } Lists[2];
 static TEST_REQUEST_BUFFERS RequestBuffers[64];
+static const UCHAR FactoryAddressFixture[MTK_BT_ADDRESS_BYTES] = {0x02, 0x70, 0x33, 0x44, 0x55, 0x66};
 static TEST_CHILD Children[2], *Creating, *Radio;
 /* By MTK_BTIF_LINE_*: the APDMA lines, resources 4 and 5. */
 static const WDFINTERRUPT Irqs[3] = {NULL, IRQ_TX, IRQ_RX};
@@ -141,7 +154,8 @@ static struct {
     PVOID ResetContext;
     BOOLEAN VendorCommandStatus;
     MTK_BT_VENDOR_DIAG VendorDiag;
-    BOOLEAN BdStored;
+    BOOLEAN BdStored, FactoryNvram;
+    unsigned FactoryReads;
     UCHAR BdAddress[MTK_BT_ADDRESS_BYTES];
 } S;
 static WDF_PNPPOWER_EVENT_CALLBACKS Callbacks, ChildCallbacks;
@@ -776,6 +790,18 @@ PVOID ExAllocatePool2(ULONGLONG Flags, SIZE_T Bytes, ULONG Tag)
     return calloc(1, Bytes);
 }
 VOID ExFreePool(PVOID Memory) { CHECK(Memory); free(Memory); }
+
+NTSTATUS MtkNvReadRecord(PDRIVER_OBJECT Driver, PCSTR Path, PVOID Buffer, ULONG Bytes, PKEVENT Cancel,
+                         ULONG Seconds, MTK_NV_RECORD *Record)
+{
+    CHECK(!Driver && !Cancel && !Seconds && !S.Lock && !S.Token);
+    CHECK(!strcmp(Path, "APCFG/APRDEB/BT_Addr") && Bytes == MTK_BT_NVRAM_RECORD_BYTES);
+    ++S.FactoryReads;
+    memset(Record, 0, sizeof(*Record));
+    if (!S.FactoryNvram) return STATUS_OBJECT_NAME_NOT_FOUND;
+    memcpy(Buffer, FactoryAddressFixture, sizeof(FactoryAddressFixture));
+    return STATUS_SUCCESS;
+}
 VOID ObReferenceObject(PDEVICE_OBJECT Object) { CHECK(Object == PROVIDER); ++S.PdoRef; }
 VOID ObDereferenceObject(PDEVICE_OBJECT Object) { CHECK(Object == PROVIDER && S.PdoRef); --S.PdoRef; }
 
@@ -2676,6 +2702,24 @@ static void TestVendorStart(void)
     }
 }
 
+static void TestFactoryAddress(void)
+{
+    Fresh();
+    S.FactoryNvram = TRUE;
+    S.BdAddress[0] = 0x22;
+    S.BdStored = TRUE;
+    CHECK(Prepare() == STATUS_SUCCESS && S.FactoryReads == 1);
+    CHECK(Start() == STATUS_SUCCESS && Owner.VendorReady && !S.RandomCalls);
+    CHECK(S.VendorDiag.AddressSource == MtkBtAddressFactory &&
+          !memcmp(S.BdAddress, FactoryAddressFixture, sizeof(FactoryAddressFixture)));
+    Settle();
+    CHECK(Stop() == STATUS_SUCCESS);
+    CHECK(Start() == STATUS_SUCCESS && Owner.VendorReady && S.FactoryReads == 1);
+    Settle();
+    CHECK(Stop() == STATUS_SUCCESS);
+    Release();
+}
+
 static void TestQuietPeer(void)
 {
     ULONG Written = 0;
@@ -3547,6 +3591,7 @@ int main(void)
     TestDmaRepeats();
     TestQuietPeer();
     TestVendorStart();
+    TestFactoryAddress();
     TestThermal();
     TestSharedRadio();
     TestFullQueue();

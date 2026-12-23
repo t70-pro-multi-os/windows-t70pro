@@ -13,6 +13,7 @@
 #include "BtifDma.h"
 #include "Thermal.h"
 #include "../MtkConn/BtifInterface.h"
+#include "../MtkNvData/MtkNvData.h"
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD BtifDeviceAdd;
@@ -59,6 +60,7 @@ typedef struct {
     MTK_BT_VENDOR_INIT Vendor;
     ULONG VendorAttempts;
     UCHAR VendorAddressSource;
+    UCHAR FactoryAddress[MTK_BT_ADDRESS_BYTES];
     BOOLEAN VendorReady;  // Bluetooth is open to BTHX
     ULONGLONG Token, ModeSession;
     PVOID Mapping[3];
@@ -666,14 +668,35 @@ static NTSTATUS BtifPrepareHardware(WDFDEVICE Device, BTIF_OWNER *Owner, WDFCMRE
     return ExactStatus(Status);
 }
 
+/* Set_Local_BD_Addr uses the opening six bytes of ap_nvram_btradio_struct.
+ * Load this unit's identity once before any radio power lease. */
+static VOID BtifReadFactoryAddress(BTIF_OWNER *Owner)
+{
+    RtlZeroMemory(Owner->FactoryAddress, sizeof(Owner->FactoryAddress));
+    UCHAR *Data = ExAllocatePool2(POOL_FLAG_PAGED, MTK_BT_NVRAM_RECORD_BYTES, 'aB70');
+    if (!Data) return;
+    MTK_NV_RECORD Record;
+    NTSTATUS Status = MtkNvReadRecord(NULL, "APCFG/APRDEB/BT_Addr", Data,
+                                      MTK_BT_NVRAM_RECORD_BYTES, NULL, 0, &Record);
+    const BOOLEAN Usable = Status == STATUS_SUCCESS && MtkBtAddressValid(Data);
+    if (Usable)
+        RtlCopyMemory(Owner->FactoryAddress, Data, sizeof(Owner->FactoryAddress));
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+        "MtkBtif: factory address record status 0x%08lx usable %u\n", (ULONG)Status, (unsigned)Usable);
+    RtlSecureZeroMemory(Data, MTK_BT_NVRAM_RECORD_BYTES);
+    ExFreePool(Data);
+}
+
 NTSTATUS BtifPrepare(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
 {
     T70_TRACE_ENTRY();
     ULONG Detail;
     BtifRecordInterrupted(Device);
     BtifMark(Device, MtkBtifStageResources);
-    NTSTATUS Status = BtifPrepareHardware(Device, BtifContext(Device), Raw, Translated, &Detail);
-    if (Status != STATUS_SUCCESS) BtifFinish(Device, Status, Detail);
+    BTIF_OWNER *Owner = BtifContext(Device);
+    NTSTATUS Status = BtifPrepareHardware(Device, Owner, Raw, Translated, &Detail);
+    if (Status == STATUS_SUCCESS) BtifReadFactoryAddress(Owner);
+    else BtifFinish(Device, Status, Detail);
     return (NTSTATUS)T70_TRACE_RESULT(Status);
 }
 
@@ -1207,25 +1230,40 @@ static NTSTATUS NTAPI BtifServiceFifo(PVOID Context)
     return Status;
 }
 
-/* Store the Windows controller address once per ACPI instance so bonds survive
- * a reboot. Vendor defaults use the same placeholder on every board. */
+/* Prefer the tablet's factory identity. The registry preserves it, or
+ * a generated fallback, across starts without a usable stock record. */
 static NTSTATUS BtifLoadAddress(WDFDEVICE Device, UCHAR Address[MTK_BT_ADDRESS_BYTES], UCHAR *Source)
 {
     union {
         KEY_VALUE_PARTIAL_INFORMATION Info;
         UCHAR Bytes[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + MTK_BT_ADDRESS_BYTES];
     } Value;
+    const UCHAR *Factory = BtifContext(Device)->FactoryAddress;
+    const BOOLEAN HasFactory = MtkBtAddressValid(Factory);
     HANDLE Key;
     NTSTATUS Status = BtifRecordKey(WdfDeviceWdmGetPhysicalDevice(Device),
                                     KEY_QUERY_VALUE | KEY_SET_VALUE, &Key);
-    if (Status != STATUS_SUCCESS) return ExactStatus(Status);
+    if (Status != STATUS_SUCCESS) {
+        if (!HasFactory) return ExactStatus(Status);
+        RtlCopyMemory(Address, Factory, MTK_BT_ADDRESS_BYTES);
+        *Source = MtkBtAddressFactory;
+        return STATUS_SUCCESS;
+    }
     UNICODE_STRING Name;
     ULONG Returned = 0;
     RtlInitUnicodeString(&Name, L"BdAddr");
     Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, &Value, sizeof(Value), &Returned);
-    if (Status == STATUS_SUCCESS && Returned >= FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + MTK_BT_ADDRESS_BYTES &&
-        Value.Info.Type == REG_BINARY &&
-        Value.Info.DataLength == MTK_BT_ADDRESS_BYTES && MtkBtAddressValid(Value.Info.Data)) {
+    const BOOLEAN Stored = Status == STATUS_SUCCESS &&
+        Returned >= FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + MTK_BT_ADDRESS_BYTES &&
+        Value.Info.Type == REG_BINARY && Value.Info.DataLength == MTK_BT_ADDRESS_BYTES &&
+        MtkBtAddressValid(Value.Info.Data);
+    if (HasFactory) {
+        RtlCopyMemory(Address, Factory, MTK_BT_ADDRESS_BYTES);
+        *Source = MtkBtAddressFactory;
+        if (!Stored || RtlCompareMemory(Factory, Value.Info.Data, MTK_BT_ADDRESS_BYTES) != MTK_BT_ADDRESS_BYTES)
+            (void)ZwSetValueKey(Key, &Name, 0, REG_BINARY, Address, MTK_BT_ADDRESS_BYTES);
+        Status = STATUS_SUCCESS;
+    } else if (Stored) {
         RtlCopyMemory(Address, Value.Info.Data, MTK_BT_ADDRESS_BYTES);
         *Source = MtkBtAddressStored;
     } else if (Status == STATUS_SUCCESS || Status == STATUS_OBJECT_NAME_NOT_FOUND ||

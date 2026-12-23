@@ -202,7 +202,7 @@ control and a transmit failure after a partial FIFO transfer.
 
 The owner obtains the probed A-die from WCN0 under its active BTIF token. After every WMT function-on it runs the six stock HCI initialization commands before accepting BTHX traffic, as the stock HAL does at each open. It selects the radio parameters for MT6631 or MT6635.
 
-The six-byte `BdAddr` value under the BTI0 device key holds the Windows controller identity in most-significant-byte-first order. A missing or invalid value is replaced with a locally generated unicast address before the first controller command. `MtkBtifVendorDiag` records the detected A-die, address source and number of completed commands. Pairing and headset audio need device verification.
+The driver reads this tablet's controller identity from `nvdata:/APCFG/APRDEB/BT_Addr` during PrepareHardware without waiting for disk arrival. The six-byte `BdAddr` value under BTI0 persists that identity in most-significant-byte-first order. An unavailable stock record falls back to the stored address or a generated unicast address. `MtkBtifVendorDiag` records the detected A-die, address source and number of completed commands. Pairing and headset audio need device verification.
 
 ## Shared CONN power domain
 

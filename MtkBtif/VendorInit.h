@@ -36,6 +36,7 @@
 #define MTK_BT_ADIE_MT6631 0x6631U
 #define MTK_BT_ADIE_MT6635 0x6635U
 #define MTK_BT_ADDRESS_BYTES 6U
+#define MTK_BT_NVRAM_RECORD_BYTES 0x17f8U
 /* process_cmd_rsp: pthread_cond_timedwait on CLOCK_MONOTONIC + 5 s. */
 #define MTK_BT_VENDOR_TIMEOUT_MS 5000U
 /* Opcode, parameter length and the 255-byte Set_Radio_Total parameters. */
@@ -69,7 +70,8 @@ typedef enum {
     MtkBtAddressStored,     // a valid REG_BINARY BdAddr from the device key
     MtkBtAddressGenerated,  // no value was stored; a new address was saved
     MtkBtAddressReplaced,   // an invalid stored value was replaced and saved
-    MtkBtAddressUnsaved     // generated, but the device key could not be written
+    MtkBtAddressUnsaved,    // generated, but the device key could not be written
+    MtkBtAddressFactory     // this unit's verified BT_Addr record
 } MTK_BT_ADDRESS_SOURCE;
 
 #define MTK_BT_VENDOR_FLAG_RADIO_OMITTED 0x01U  // the A-die was not reported

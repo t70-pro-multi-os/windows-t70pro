@@ -128,6 +128,8 @@ def main():
               here/'MtkBtif.inf', here/'check-wdk.py', here.parent/'MtkConn/BtifInterface.h',
               here.parent/'kmdf_bind.py', Path(__file__).resolve(), *libraries, *cores]
     inputs += [silicon/'Include/Library'/f'{source.stem}.h' for source in cores]
+    nvdata = here.parent/'MtkNvData'
+    inputs += [nvdata/name for name in ('MtkNvData.c', 'MtkNvData.h', 'MtkExt4.c', 'MtkExt4.h')]
     hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     with tempfile.TemporaryDirectory(prefix='woa-btif-link-') as tmp:
         stage = Path(tmp)
@@ -135,13 +137,17 @@ def main():
         hci_obj = stage/'HciTransport.obj'
         dma_obj = stage/'BtifDma.obj'
         vendor_obj = stage/'VendorInit.obj'
+        nvdata_obj = stage/'MtkNvData.obj'
+        ext4_obj = stage/'MtkExt4.obj'
         commands = [
             [sys.executable, str(here/'check-wdk.py'), '--object', str(obj)],
             [sys.executable, str(here/'check-wdk.py'), '--hci-object', str(hci_obj)],
             [sys.executable, str(here/'check-wdk.py'), '--dma-object', str(dma_obj)],
             [sys.executable, str(here/'check-wdk.py'), '--vendor-object', str(vendor_obj)],
+            [sys.executable, str(here/'check-wdk.py'), '--nvdata-object', str(nvdata_obj)],
+            [sys.executable, str(here/'check-wdk.py'), '--ext4-object', str(ext4_obj)],
         ]
-        objects = [obj, hci_obj, dma_obj, vendor_obj]
+        objects = [obj, hci_obj, dma_obj, vendor_obj, nvdata_obj, ext4_obj]
         for source in cores:
             core_object = stage/f'{source.stem}.obj'
             commands.append(['clang', '--target=arm64-pc-windows-msvc', '-O2', '-ffreestanding',

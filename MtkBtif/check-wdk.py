@@ -13,6 +13,8 @@ target = parser.add_mutually_exclusive_group()
 target.add_argument("--object", type=Path, help="retain the compiled BTIF owner object")
 target.add_argument("--hci-object", type=Path, help="compile the HCI packet adapter")
 target.add_argument("--vendor-object", type=Path, help="compile controller initialization")
+target.add_argument("--nvdata-object", type=Path, help="compile the stock NVRAM reader")
+target.add_argument("--ext4-object", type=Path, help="compile the read-only ext4 core")
 target.add_argument("--dma-object", type=Path, help="compile the BTIF APDMA channel code")
 target.add_argument("--hci-test-object", type=Path, help="compile the HCI test fixture")
 args = parser.parse_args()
@@ -45,14 +47,15 @@ with tempfile.TemporaryDirectory(prefix="woa-btif-wdk-") as tmp:
     command += ["/imsvc" + str(p) for p in includes]
     source, obj = here / "Driver.c", args.object or Path(tmp) / "BtifOwner.obj"
     command += ["/I" + str(here.parents[1] / "Silicon/MediaTek/MediaTekPkg/Include")]
-    if args.hci_object or args.hci_test_object or args.dma_object or args.vendor_object:
+    if args.hci_object or args.hci_test_object or args.dma_object or args.vendor_object or args.nvdata_object or args.ext4_object:
         mode = [(args.hci_object, "HciTransport.c"), (args.hci_test_object, "Tests/HciTransportTest.c"),
-                (args.dma_object, "BtifDma.c"), (args.vendor_object, "VendorInit.c")]
+                (args.dma_object, "BtifDma.c"), (args.vendor_object, "VendorInit.c"),
+                (args.nvdata_object, "../MtkNvData/MtkNvData.c"), (args.ext4_object, "../MtkNvData/MtkExt4.c")]
         obj, name = next((path, name) for path, name in mode if path is not None)
         source = here / name
         if args.hci_test_object:
             command += ["/GS-"]
-    if source in (here / "Driver.c", here / "BtifDma.c", here / "VendorInit.c"):
+    if source.name in ("Driver.c", "BtifDma.c", "VendorInit.c", "MtkNvData.c", "MtkExt4.c"):
         command += ["/W4", "/WX", "/DNTDDI_VERSION=0x0A000010"]
     command += ["/Tc" + str(source), "/Fo" + str(obj.resolve())]
     subprocess.run(command, check=True)
