@@ -30,7 +30,8 @@ $Machine = [Microsoft.Win32.Registry]::LocalMachine
 $Control = 'SYSTEM\CurrentControlSet'
 $WlanNames = @('MtkWlanStage','MtkWlanStatus','MtkWlanNvramStatus','MtkWlanConnectStage',
     'MtkWlanConnectTaskStatus','MtkWlanConnectCandidateCount','MtkWlanConnectHostBssCount',
-    'MtkWlanConnectMissingBssDataCount','MtkWlanD0EntryStatus','MtkWlanD0ExitStatus')
+    'MtkWlanConnectMissingBssDataCount','MtkWlanD0EntryStatus','MtkWlanD0ExitStatus',
+    'MtkWlanLeaseRecoveryStatus')
 $BtNames = @('MtkBtifStage','MtkBtifStatus','MtkBtifFaults','MtkBtifFaultStage',
     'MtkBtifFaultStatus','MtkBtifFaultDetail')
 foreach ($Id in @('HANA67B0','HANA6795','HANA6796')) {

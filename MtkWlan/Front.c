@@ -283,6 +283,17 @@ int32_t FrontRevoke(FRONT *Front, bool RegistersAccessible)
     return Front->DmaQuiesced ? FRONT_STATUS_SUCCESS : Status;
 }
 
+int32_t FrontRecoverRevoked(FRONT *Front)
+{
+    if (!Front->Prepared || !Front->Leased || !Front->Revoked || !Front->DmaQuiesced)
+        return FRONT_STATUS_INVALID_DEVICE_STATE;
+
+    /* CONN will grant a new lease only after its reset and WMT initialization.
+     * The previous DMA owner was stopped by FrontRevoke before reusing its ring. */
+    EndLease(Front);
+    return FrontD0Entry(Front);
+}
+
 bool FrontFailed(FRONT *Front)
 {
     if (!Front->Leased) {               /* D0 exit came first */

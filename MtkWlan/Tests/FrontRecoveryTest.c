@@ -269,6 +269,33 @@ static void Revoke(void)
     CHECK(M.Releases == 2 && !M.Quiesced && FrontRelease(&Front) == FRONT_STATUS_SUCCESS);
 }
 
+static void RecoverRevoked(void)
+{
+    Prepared();
+    Started();
+    CHECK(FrontRevoke(&Front, true) == FRONT_STATUS_SUCCESS);
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_SUCCESS && FrontRunning(&Front));
+    CHECK(M.Leases == 2 && M.Releases == 1 && M.CoreStops == 1 && M.StationStarts == 2);
+    CHECK(M.Quiesced && !Front.Revoked && Front.Diag.Revokes == 1);
+    CHECK(FrontD0Exit(&Front, 4) == FRONT_STATUS_SUCCESS && M.Releases == 2);
+
+    Started();
+    CHECK(FrontRevoke(&Front, false) == FRONT_STATUS_DEVICE_NOT_READY);
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_INVALID_DEVICE_STATE);
+    CHECK(M.Leases == 3 && M.Releases == 2 && !FrontRunning(&Front));
+    (void)FrontD0Exit(&Front, 4);
+    CHECK(M.Releases == 3 && !M.Quiesced);
+    CHECK(FrontRelease(&Front) == FRONT_STATUS_SUCCESS);
+
+    Prepared();
+    Started();
+    CHECK(FrontRevoke(&Front, true) == FRONT_STATUS_SUCCESS);
+    M.Acquire = FRONT_STATUS_DEVICE_NOT_READY;
+    CHECK(FrontRecoverRevoked(&Front) == FRONT_STATUS_DEVICE_NOT_READY);
+    CHECK(!Front.Leased && !FrontRunning(&Front) && M.Releases == 1 && M.StationStarts == 1);
+    CHECK(FrontRelease(&Front) == FRONT_STATUS_SUCCESS);
+}
+
 int main(void)
 {
     Prepare();
@@ -277,6 +304,7 @@ int main(void)
     StuckDma();
     Fault();
     Revoke();
+    RecoverRevoked();
     puts("Front end start, stop, reset and revoke sequences passed");
     return 0;
 }

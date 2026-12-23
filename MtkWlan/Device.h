@@ -28,7 +28,8 @@
 
 /* Deferred passive work. */
 #define WLAN_WORK_RECORD 0x1L
-#define WLAN_WORK_FAILED 0x2L       /* core fault or revoked lease */
+#define WLAN_WORK_FAILED 0x2L       /* independent fault or unsafe revoke */
+#define WLAN_WORK_RECOVER 0x4L      /* verified stop for a CONN reset */
 
 typedef struct {
     USHORT Bytes;
@@ -71,6 +72,7 @@ typedef struct {
     WDFTIMER RecordTimer;
     WDFWORKITEM Worker;
     volatile LONG Work;
+    volatile LONG D0Active;       // set after start, cleared before entering a power transition
 
     // Completions and indications queued under CoreLock, delivered after it.
     KSPIN_LOCK OutboxLock;

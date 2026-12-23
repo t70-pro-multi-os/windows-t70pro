@@ -912,7 +912,9 @@ NTSTATUS NTAPI WlanConnRevoke(PVOID ClientContext, BOOLEAN RegistersAccessible)
     if (Wlan->Front.Leased) {
         Status = FrontRevoke(&Wlan->Front, RegistersAccessible != FALSE);
         Wlan->Window = NULL;
-        InterlockedOr(&Wlan->Work, WLAN_WORK_FAILED | WLAN_WORK_RECORD);
+        const LONG Recovery = RegistersAccessible && Status == STATUS_SUCCESS ?
+            WLAN_WORK_RECOVER : WLAN_WORK_FAILED;
+        InterlockedOr(&Wlan->Work, Recovery | WLAN_WORK_RECORD);
         WdfWorkItemEnqueue(Wlan->Worker);
     }
     KeReleaseMutex(&Wlan->LifeLock, FALSE);
@@ -961,16 +963,41 @@ VOID WlanRecordTimer(WDFTIMER Timer)
     WdfWorkItemEnqueue(Wlan->Worker);
 }
 
+/* LifeLock held, before the first call using a newly acquired lease. */
+static VOID WlanPrepareCoreStart(WLAN_DEVICE *Wlan)
+{
+    WlanLockCore(Wlan);
+    RtlZeroMemory(&Wlan->FwdlDiag, sizeof(Wlan->FwdlDiag));
+    WlanUnlockCore(Wlan);
+    Wlan->LeaseReleaseStatus = STATUS_PENDING;
+    InterlockedExchange(&Wlan->PendingStatus, 0);
+}
+
 VOID WlanWork(WDFWORKITEM Item)
 {
     WLAN_DEVICE *Wlan = WlanContext(WdfWorkItemGetParentObject(Item));
-    LONG Work = InterlockedExchange(&Wlan->Work, 0);
-    if (Work & WLAN_WORK_FAILED) {
+    const LONG Work = InterlockedExchange(&Wlan->Work, 0);
+    if (Work & (WLAN_WORK_FAILED | WLAN_WORK_RECOVER)) {
+        bool Failed = false;
+        NTSTATUS Recovery = STATUS_PENDING;
         KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
-        const bool Failed = FrontFailed(&Wlan->Front);
+        if (!Wlan->Removed && InterlockedCompareExchange(&Wlan->D0Active, 0, 0)) {
+            if ((Work & WLAN_WORK_RECOVER) && Wlan->Front.Leased && Wlan->Front.Revoked &&
+                Wlan->Front.DmaQuiesced) {
+                WlanPrepareCoreStart(Wlan);
+                Recovery = FrontRecoverRevoked(&Wlan->Front);
+                Failed = Recovery != STATUS_SUCCESS;
+                if (!Failed)
+                    KeInsertQueueDpc(&Wlan->ServiceDpc, NULL, NULL);
+            } else if (Work & WLAN_WORK_FAILED) {
+                Failed = FrontFailed(&Wlan->Front);
+            }
+        }
         KeReleaseMutex(&Wlan->LifeLock, FALSE);
-        if (Failed) {
-            // KMDF gives up when a device fails more than five times a minute.
+        if (Recovery != STATUS_PENDING)
+            WlanRecordLifecycle(Wlan, L"MtkWlanLeaseRecoveryStatus", "recover revoked lease", Recovery);
+        if (Failed && InterlockedCompareExchange(&Wlan->D0Active, 0, 0)) {
+            // Escalate an unsafe revoke or failed local recovery to KMDF.
             WdfDeviceSetFailed(Wlan->Device, WdfDeviceFailedAttemptRestart);
         }
     }
@@ -1196,12 +1223,9 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
     UNREFERENCED_PARAMETER(Previous);
     WLAN_DEVICE *Wlan = WlanContext(Device);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
-    WlanLockCore(Wlan);
-    RtlZeroMemory(&Wlan->FwdlDiag, sizeof(Wlan->FwdlDiag));
-    WlanUnlockCore(Wlan);
-    Wlan->LeaseReleaseStatus = STATUS_PENDING;
-    InterlockedExchange(&Wlan->PendingStatus, 0);       // of the last lease
+    WlanPrepareCoreStart(Wlan);
     NTSTATUS Status = Wlan->Removed ? STATUS_DEVICE_REMOVED : FrontD0Entry(&Wlan->Front);
+    InterlockedExchange(&Wlan->D0Active, Status == STATUS_SUCCESS);
     DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_TRACE_LEVEL,
                "MtkWlan: D0 core-stage=%lu status=0x%08lx detail=0x%08lx\n",
                Wlan->Front.Diag.CoreStage, (ULONG)Status, Wlan->Front.CoreDetail);
@@ -1242,6 +1266,7 @@ NTSTATUS WlanD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 {
     T70_TRACE_POWER(Target);
     WLAN_DEVICE *Wlan = WlanContext(Device);
+    InterlockedExchange(&Wlan->D0Active, 0);
     WdfTimerStop(Wlan->Tick, TRUE);
     WdfTimerStop(Wlan->RecordTimer, TRUE);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
@@ -1261,6 +1286,7 @@ NTSTATUS WlanD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
 VOID WlanSurpriseRemoval(WDFDEVICE Device)
 {
     WLAN_DEVICE *Wlan = WlanContext(Device);
+    InterlockedExchange(&Wlan->D0Active, 0);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
     Wlan->Removed = TRUE;
     KeReleaseMutex(&Wlan->LifeLock, FALSE);

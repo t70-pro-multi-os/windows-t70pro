@@ -9,7 +9,8 @@
  * entry points; host tests supply fakes.
  *
  * Locking: the glue holds a passive "life cycle" lock around FrontPrepare,
- * FrontD0Entry, FrontD0Exit, FrontRevoke, FrontFailed and FrontRelease. Every
+ * FrontD0Entry, FrontD0Exit, FrontRevoke, FrontRecoverRevoked, FrontFailed
+ * and FrontRelease. Every
  * call into the core outside MtkWlanCoreStart/Stop is made with
  * FRONT_OS.LockCore held (a spin lock, possibly at DISPATCH); Running, read
  * and written only under that lock, gates them, so Start and Stop run with no
@@ -106,6 +107,8 @@ int32_t FrontD0Exit(FRONT *Front, uint32_t TargetState);
 /* WCN0 revoke callback, PASSIVE. When registers are inaccessible, gate
  * software and report any DMA whose stop could not be verified. */
 int32_t FrontRevoke(FRONT *Front, bool RegistersAccessible);
+/* Recover a verified revoke in D0, with a new lease and a fresh firmware start. */
+int32_t FrontRecoverRevoked(FRONT *Front);
 /* Passive follow-up of a Fault event or a revoke: stops a faulted core and
  * keeps the lease. True when only a device restart brings a new one. */
 bool FrontFailed(FRONT *Front);
