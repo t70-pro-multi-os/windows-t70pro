@@ -56,6 +56,9 @@
   },
   "12/23/2026,1.0.9.13": {
    "MtkBtif.sys": "1ebac51409a69b9ae6df7f8ee88dca8a0e6ad87e46709f5b7020e90c518f31a3"
+  },
+  "12/23/2026,1.0.9.14": {
+   "MtkBtif.sys": "506126c203a50b483b3ca47f2fb424b7f8a70def99474252d52f7394db4a323d"
   }
  },
  "MtkButtons": {
