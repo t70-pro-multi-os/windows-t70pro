@@ -22,6 +22,8 @@
 #define LINE(Slot) ((WDFINTERRUPT)(ULONG_PTR)(16 + (Slot)))
 
 static MDM_DEVICE Model;
+#define TEST_PACKET_QUEUE ((NETPACKETQUEUE)(ULONG_PTR)10)
+static PVOID TestQueueContext;
 static uint64_t Clock;
 static int Broken; /* the line of the first MUST that failed */
 static char Order[32];
@@ -277,6 +279,8 @@ static NTSTATUS DeviceCreate(PVOID G, PWDFDEVICE_INIT *Init, PWDF_OBJECT_ATTRIBU
 static PVOID FASTCALL ContextOf(PVOID G, WDFOBJECT Handle)
 {
     (void)G;
+    if (Handle == (WDFOBJECT)TEST_PACKET_QUEUE)
+        return TestQueueContext;
     return Handle == DEVICE ? (PVOID)&Model : (PVOID)&Irq[(ULONG_PTR)Handle - 16].Context;
 }
 static NTSTATUS QueryRadio(PVOID G, WDFKEY Key, PCUNICODE_STRING Name, PULONG Value)
@@ -594,7 +598,6 @@ MTK_CCIF_HIF_STATUS MtkCcifThermalUpdate(MTK_CCIF_HIF *Hif, const MTK_CCCI_CCIF_
 UNUSED(bool, MdmControlSendAt, (MDM_CONTROL *C, const uint8_t *Data, size_t Length), false)
 UNUSED(void, MdmDataSetInterface, (MDM_DATA *Data, ULONG Session, ULONG Interface), )
 UNUSED(void, MdmDataSetSession, (MDM_DATA *Data, ULONG Session, BOOLEAN Connected), )
-UNUSED(BOOLEAN, MdmDataSend, (MDM_DATA *Data, ULONG Session, const uint8_t *Packet, ULONG Bytes), FALSE)
 UNUSED(ULONG, MdmDataReceive, (MDM_DATA *Data, ULONG Session, uint8_t *Packet, ULONG Capacity), 0)
 UNUSED(MBIM_CORE_RESULT, MbimCoreSubmitFragment, (MBIM_CORE *Core, const void *Data, size_t Length, uint64_t Now), 0)
 UNUSED(MBIM_CORE_RESULT, MbimCoreFetchResponse, (MBIM_CORE *Core, void *Buffer, size_t Capacity, size_t *Length,
@@ -604,6 +607,92 @@ UNUSED(uint32_t, MtkMdSmemDescribe, (const MTK_MD_SMEM_LAYOUT *Layout, uint8_t *
 #pragma clang diagnostic pop
 
 /* ---- Scenarios ---------------------------------------------------------- */
+
+static BOOLEAN TxRoom;
+static unsigned Sent;
+BOOLEAN MdmDataSend(MDM_DATA *Data, ULONG Session, const uint8_t *Packet, ULONG Bytes)
+{
+    MUST(Data == &Model.Data && Session == 1 && Bytes == 20);
+    MUST(Packet[0] == 0x45 && Packet[9] == 17 && Packet[19] == 0xab);
+    if (!TxRoom)
+        return FALSE;
+    ++Sent;
+    return TRUE;
+}
+
+/* Use the WDK ring accessors and the production TxAdvance callback. For a
+ * packet marked Ignore, the fragment fields are not supplied by NetAdapterCx.
+ * A stale value must never return fragments belonging to the next packet. */
+static int TxPackets(void)
+{
+    enum { Count = 4 };
+    static union { NET_RING Ring; UCHAR Storage[sizeof(NET_RING) + Count * sizeof(NET_PACKET)]; } P;
+    static union { NET_RING Ring; UCHAR Storage[sizeof(NET_RING) + Count * sizeof(NET_FRAGMENT)]; } F;
+    static MDM_QUEUE Queue;
+    MDM_ADAPTER Adapter = {&Model, 1};
+    NET_RING_COLLECTION Rings = {0};
+    NET_RING *Packets = Rings.Rings[NetRingTypePacket] = &P.Ring;
+    NET_RING *Fragments = Rings.Rings[NetRingTypeFragment] = &F.Ring;
+    Packets->ElementStride = sizeof(NET_PACKET);
+    Fragments->ElementStride = sizeof(NET_FRAGMENT);
+    Packets->NumberOfElements = Fragments->NumberOfElements = Count;
+    Packets->ElementIndexMask = Fragments->ElementIndexMask = Count - 1;
+    Packets->BeginIndex = Packets->NextIndex = 3;
+    Packets->EndIndex = 1;
+    Fragments->BeginIndex = Fragments->NextIndex = 3;
+    Fragments->EndIndex = 1;
+    NET_PACKET *Ignored = NetRingGetPacketAtIndex(Packets, 3);
+    Ignored->Ignore = 1;
+    Ignored->FragmentIndex = 0;
+    Ignored->FragmentCount = 1;
+    NET_PACKET *Ip = NetRingGetPacketAtIndex(Packets, 0);
+    Ip->FragmentIndex = 3;
+    Ip->FragmentCount = 2;
+    uint8_t First[12] = {0, 0, 0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17};
+    uint8_t Second[10] = {0};
+    Second[9] = 0xab;
+    NET_FRAGMENT_VIRTUAL_ADDRESS Va[Count] = {0};
+    Va[3].VirtualAddress = First;
+    Va[0].VirtualAddress = Second;
+    NET_FRAGMENT *Part = NetRingGetFragmentAtIndex(Fragments, 3);
+    Part->Offset = 2;
+    Part->Capacity = sizeof(First);
+    Part->ValidLength = 10;
+    Part = NetRingGetFragmentAtIndex(Fragments, 0);
+    Part->Capacity = Part->ValidLength = sizeof(Second);
+    Queue.Adapter = &Adapter;
+    Queue.Rings = &Rings;
+    Queue.VirtualAddress.Enabled = TRUE;
+    Queue.VirtualAddress.Reserved[0] = Va;
+    Queue.VirtualAddress.Reserved[1] = (PVOID)(ULONG_PTR)sizeof(Va[0]);
+    TestQueueContext = &Queue;
+    TxRoom = FALSE;
+    TxAdvance(TEST_PACKET_QUEUE);
+    CHECK(!Sent && Packets->BeginIndex == 0 && Packets->NextIndex == 0);
+    CHECK(Fragments->BeginIndex == 3 && Fragments->NextIndex == 3);
+    TxRoom = TRUE;
+    TxAdvance(TEST_PACKET_QUEUE);
+    CHECK(Sent == 1 && Packets->NextIndex == 1 && Packets->BeginIndex == 1);
+    CHECK(Fragments->BeginIndex == 1 && Fragments->NextIndex == 1);
+    Ignored = NetRingGetPacketAtIndex(Packets, 1);
+    Ignored->Ignore = 1;
+    Ignored->FragmentIndex = 2;
+    Ignored->FragmentCount = 1;
+    Packets->EndIndex = 2;
+    TxAdvance(TEST_PACKET_QUEUE);
+    CHECK(Sent == 1 && Packets->NextIndex == 2 && Packets->BeginIndex == 2);
+    CHECK(Fragments->BeginIndex == 1 && Fragments->NextIndex == 1);
+    /* Bounds checks apply to both Wi-Fi MPDUs and cellular datagrams. */
+    CHECK(!T70CopyTxPacket(Ignored, Fragments, NULL, NULL, 0));
+    CHECK(!T70CopyTxPacket(Ip, Fragments, &Queue.VirtualAddress, Queue.TxFrame, 19));
+    Part->Capacity = 9;
+    CHECK(!T70CopyTxPacket(Ip, Fragments, &Queue.VirtualAddress, Queue.TxFrame, sizeof(Queue.TxFrame)));
+    Part->Capacity = 10;
+    Part->Offset = 11;
+    CHECK(!T70CopyTxPacket(Ip, Fragments, &Queue.VirtualAddress, Queue.TxFrame, sizeof(Queue.TxFrame)));
+    TestQueueContext = NULL;
+    return Broken;
+}
 
 static NTSTATUS Enter(void) { return Pnp.EvtDeviceD0EntryPostInterruptsEnabled(DEVICE, WdfPowerDeviceD3); }
 static NTSTATUS Exit(void) { return Pnp.EvtDeviceD0ExitPreInterruptsDisabled(DEVICE, WdfPowerDeviceD3); }
@@ -808,6 +897,7 @@ int TestMain(void)
     OnWait = OnReady = OnException = Nothing;
     Bind();
     RUN(Load());
+    RUN(TxPackets());
     RUN(Normal());
     RUN(DeferredDiagnostics());
     RUN(EarlyStop());

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <ntifs.h>
 #include "MdmDeviceContext.h"
+#include "../Tools/T70NetTx.h"
 #define T70_TRACE_DRIVER "MtkMdm"
 #include "../Tools/T70DriverTrace.h"
 
@@ -514,29 +515,10 @@ static VOID TxAdvance(NETPACKETQUEUE Object)
     NET_RING *Fragments = NetRingCollectionGetFragmentRing(Q->Rings);
     while (Packets->NextIndex != Packets->EndIndex) {
         const NET_PACKET *Packet = NetRingGetPacketAtIndex(Packets, Packets->NextIndex);
-        if (!Packet->Ignore) {
-            ULONG Bytes = 0;
-            UINT32 Index = Packet->FragmentIndex;
-            for (UINT16 N = 0; N < Packet->FragmentCount; ++N) {
-                const NET_FRAGMENT *F = NetRingGetFragmentAtIndex(Fragments, Index);
-                const NET_FRAGMENT_VIRTUAL_ADDRESS *Va = NetExtensionGetFragmentVirtualAddress(&Q->VirtualAddress, Index);
-                if (!Va->VirtualAddress || F->Offset > F->Capacity || F->ValidLength > F->Capacity - F->Offset ||
-                    F->ValidLength > sizeof(Q->TxFrame) - Bytes) {
-                    Bytes = 0;
-                    break;
-                }
-                RtlCopyMemory(Q->TxFrame + Bytes, (const UCHAR *)Va->VirtualAddress + F->Offset, F->ValidLength);
-                Bytes += F->ValidLength;
-                Index = NetRingIncrementIndex(Fragments, Index);
-            }
-            if (Bytes && !MdmDataSend(&Q->Adapter->Device->Data, Q->Adapter->Session, Q->TxFrame, Bytes))
-                break;
-        }
-        if (Packet->FragmentCount) {
-            UINT32 End = NetRingAdvanceIndex(Fragments, Packet->FragmentIndex, Packet->FragmentCount);
-            Fragments->NextIndex = Fragments->BeginIndex = End;
-        }
-        Packets->NextIndex = Packets->BeginIndex = NetRingIncrementIndex(Packets, Packets->NextIndex);
+        ULONG Bytes = T70CopyTxPacket(Packet, Fragments, &Q->VirtualAddress, Q->TxFrame, sizeof(Q->TxFrame));
+        if (Bytes && !MdmDataSend(&Q->Adapter->Device->Data, Q->Adapter->Session, Q->TxFrame, Bytes))
+            break;
+        T70ReturnTxPacket(Packets, Fragments, Packet);
     }
 }
 

@@ -12,6 +12,7 @@
  * the core leaves them in its ring.
  */
 #include "Device.h"
+#include "../Tools/T70NetTx.h"
 
 typedef struct {
     WLAN_DEVICE *Wlan;
@@ -38,37 +39,6 @@ EVT_PACKET_QUEUE_CANCEL WlanRxCancel;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP WlanTxCleanup;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP WlanRxCleanup;
 
-/* Gathers one packet's fragments; 0 when it does not fit one MPDU. */
-static ULONG WlanGather(WLAN_TXQ *Queue, NET_RING *Fragments, NET_PACKET const *Packet)
-{
-    ULONG Total = 0;
-    UINT32 Index = Packet->FragmentIndex;
-    for (UINT16 Count = 0; Count < Packet->FragmentCount; ++Count) {
-        NET_FRAGMENT const *Fragment = NetRingGetFragmentAtIndex(Fragments, Index);
-        NET_FRAGMENT_VIRTUAL_ADDRESS const *Va = NetExtensionGetFragmentVirtualAddress(&Queue->Va, Index);
-        ULONG Length = (ULONG)Fragment->ValidLength;
-        if (!Va->VirtualAddress || Length > sizeof(Queue->Frame) - Total) {
-            return 0;
-        }
-        RtlCopyMemory(Queue->Frame + Total, (PUCHAR)Va->VirtualAddress + Fragment->Offset, Length);
-        Total += Length;
-        Index = NetRingIncrementIndex(Fragments, Index);
-    }
-    return Total;
-}
-
-static VOID WlanReturnTxPacket(NET_RING *Packets, NET_RING *Fragments)
-{
-    NET_PACKET const *Packet = NetRingGetPacketAtIndex(Packets, Packets->NextIndex);
-    if (Packet->FragmentCount) {
-        UINT32 End = NetRingAdvanceIndex(Fragments, Packet->FragmentIndex, Packet->FragmentCount);
-        Fragments->NextIndex = End;
-        Fragments->BeginIndex = End;
-    }
-    Packets->NextIndex = NetRingIncrementIndex(Packets, Packets->NextIndex);
-    Packets->BeginIndex = Packets->NextIndex;
-}
-
 VOID WlanTxAdvance(NETPACKETQUEUE TxQueue)
 {
     WLAN_TXQ *Queue = WlanTxContext(TxQueue);
@@ -78,7 +48,7 @@ VOID WlanTxAdvance(NETPACKETQUEUE TxQueue)
     while (Packets->NextIndex != Packets->EndIndex) {
         NET_PACKET const *Packet = NetRingGetPacketAtIndex(Packets, Packets->NextIndex);
         if (!Packet->Ignore) {
-            ULONG Bytes = WlanGather(Queue, Fragments, Packet);
+            ULONG Bytes = T70CopyTxPacket(Packet, Fragments, &Queue->Va, Queue->Frame, sizeof(Queue->Frame));
             UCHAR Action = WifiExtensionGetExemptionAction(&Queue->Exemption, Packets->NextIndex)->ExemptionAction;
             WlanLockCore(Wlan);
             MTK_WLAN_STATUS Status = MtkWlanOk;
@@ -93,7 +63,7 @@ VOID WlanTxAdvance(NETPACKETQUEUE TxQueue)
                 break;
             }
         }
-        WlanReturnTxPacket(Packets, Fragments);
+        T70ReturnTxPacket(Packets, Fragments, Packet);
     }
 }
 

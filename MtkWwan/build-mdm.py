@@ -88,7 +88,7 @@ def main():
         parser.error("unexpected driver binding in MtkMdm.inf")
     sources = [PORT / f"{name}.c" for name in SOURCES]
     inputs = [*sources, *sorted(PORT.glob("*.h")), WINDOWS / "MtkSpm/MdPowerInterface.h",
-              WINDOWS / "MtkSpm/PmicInterface.h", WINDOWS / "Tools/T70DriverTrace.h",
+              WINDOWS / "MtkSpm/PmicInterface.h", WINDOWS / "Tools/T70DriverTrace.h", WINDOWS / "Tools/T70NetTx.h",
               *[PORT / f"Tests/{name}.c" for name in ("MdmDataIoTest", "MdSmemFailureTest", "MdmControlTest",
                                                        "MdmDeviceTest")],
               *[PLATFORM / "Library" / f"Mtk{name}.h" for name in
