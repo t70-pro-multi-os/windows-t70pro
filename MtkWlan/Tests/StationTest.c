@@ -876,12 +876,24 @@ static void Answer(uint16_t Number, const char *Text)
     EXPECT(Text);
 }
 
-static void Wpa3(void)
+static void Wpa3(bool MissingBeacon)
 {
     Fresh();
     Network(WDI_AUTH_ALGO_WPA3_SAE, 1);
+    if (MissingBeacon) {
+        Bss[0].Optional.BeaconFrame_IsPresent = 0;
+        Bss[0].BeaconFrame = (WDI_BYTE_BLOB){0};
+    }
     Command(WDI_TASK_CONNECT, &Connect);
-    EXPECT("m3 connect:a0:sae sae:a0:0 ");
+    if (MissingBeacon) {
+        EXPECT("m3 scan:0:1:passive ");
+        ReportConnectBss(WDI_AUTH_ALGO_WPA3_SAE, 0xa0);
+        ScanEnds(MtkWlanOk);
+        StationAdvance(&Station);
+        EXPECT("connect:a0:sae sae:a0:0 ");
+    } else {
+        EXPECT("m3 connect:a0:sae sae:a0:0 ");
+    }
     CHECK(Join.ManagementFrameProtection && Join.Akm == MTK_WLAN_AKM_SAE);
     SendStatus = MtkWlanNotReady;                   /* no channel yet */
     Sae(WDI_SAE_REQUEST_TYPE_COMMIT_PARAMS, 0xa0, "m3 ");
@@ -1075,7 +1087,8 @@ int main(void)
     AbortConnectDiscovery();
     OpenNetwork();
     Wpa2();
-    Wpa3();
+    Wpa3(false);
+    Wpa3(true);
     Wpa3Failures();
     Settings();
     Stops();
