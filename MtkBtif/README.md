@@ -128,10 +128,12 @@ ACPI parent INF. The BTHX child has the Microsoft compatible ID and answers the
 version and capability queries itself. HCI reads and writes wait in its manual
 queues. None of its queues is power managed, and the default queue is sequential,
 which keeps the packets in order. A read completes when a packet of its type has
-arrived. A write completes when STP took its frame, as `__bt_write` does
+arrived. A write completes when STP takes its frame and TX service succeeds.
+A DMA error during that service reaches the BTHX write before the session
+recovers. STP takes a frame before its peer ACKs, as `__bt_write` does
 (`stp_chrdev_bt.c:432`). STP holds one frame at a time, so the next write waits
-for the ACK. A lost session completes neither: BthMini cancels its requests when
-the child leaves D0 or its bus.
+for the ACK. BthMini cancels queued requests when the child leaves D0 or its
+bus after losing the session.
 
 The link is shared with WMT, WLAN control, FM and GPS, so it never waits for a
 reader. As in stock, each frame is acknowledged, 16 KiB of packets wait for the

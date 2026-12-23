@@ -2825,6 +2825,19 @@ static void TestHciRequests(void)
     CHECK(!Owner.Hci.Events.Count);
     Release();
     CHECK(S.EnablerDeletes == 1);
+
+    // Acceptance by STP is insufficient when posting the frame to APDMA fails.
+    StartRunning();
+    REG(1, R_INT_EN) = MAXULONG; // the TX window is unreadable during send
+    Written = 0;
+    WriteCommand(REQUEST(305), &Written);
+    CHECK(!S.DataFrames && Owner.Faulted && Owner.FaultStatus == STATUS_IO_DEVICE_ERROR);
+    CHECK(S.Completions == 1 && S.CompletionStatuses[0] == STATUS_IO_DEVICE_ERROR &&
+          !S.CompletionInfo[0] && !Written);
+    REG(1, R_INT_EN) = 0;
+    Recovers(STATUS_IO_DEVICE_ERROR);
+    CHECK(Stop() == STATUS_SUCCESS && Halted());
+    Release();
 }
 
 /* The stack's completion routine takes the packet and sends the read again. The

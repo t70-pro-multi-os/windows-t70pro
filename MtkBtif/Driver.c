@@ -101,7 +101,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(BTIF_CHILD, BtifChildContext)
 
 static BOOLEAN BtifServiceLoop(BTIF_OWNER *Owner, ULONG Line);
 static VOID BtifCompleteReads(BTIF_OWNER *Owner, UCHAR Type);
-static VOID BtifCompleteWrite(WDFREQUEST Request, ULONG Written);
+static VOID BtifCompleteWrite(WDFREQUEST Request, NTSTATUS Status, ULONG Written);
 static ULONG BtifQuietLocked(BTIF_OWNER *Owner, ULONGLONG Token);
 
 static const ULONGLONG BtifBase[3] = {0x1100c000, 0x10217b00, 0x10217b80};
@@ -1768,7 +1768,7 @@ static BOOLEAN BtifServiceLoop(BTIF_OWNER *Owner, ULONG Line)
         }
         const BOOLEAN Events = Owner->Hci.Events.Count != 0, Acl = Owner->Hci.Acl.Count != 0;
         WdfWaitLockRelease(Owner->Lock);
-        if (Io.Write) BtifCompleteWrite(Io.Write, Io.Written);
+        if (Io.Write) BtifCompleteWrite(Io.Write, Status, Io.Written);
         if (Status != STATUS_SUCCESS) return Claimed;
         if (Events) BtifCompleteReads(Owner, HciPacketEvent);
         if (Acl) BtifCompleteReads(Owner, HciPacketAclData);
@@ -1852,12 +1852,16 @@ static VOID BtifCompleteReads(BTIF_OWNER *Owner, UCHAR Type)
     WdfWaitLockRelease(Owner->Lock);
 }
 
-static VOID BtifCompleteWrite(WDFREQUEST Request, ULONG Written)
+static VOID BtifCompleteWrite(WDFREQUEST Request, NTSTATUS Status, ULONG Written)
 {
+    // STP has queued the frame, but posting it to APDMA can still fail.
+    if (Status != STATUS_SUCCESS) {
+        WdfRequestCompleteWithInformation(Request, Status, 0);
+        return;
+    }
     PULONG Output;
     size_t Bytes;
-    NTSTATUS Status = Written ? WdfRequestRetrieveOutputBuffer(Request, sizeof(*Output), (PVOID *)&Output, &Bytes) :
-                                STATUS_DEVICE_NOT_CONNECTED;
+    Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*Output), (PVOID *)&Output, &Bytes);
     if (NT_SUCCESS(Status)) *Output = Written;
     WdfRequestCompleteWithInformation(Request, Status, NT_SUCCESS(Status) ? sizeof(*Output) : 0);
 }
