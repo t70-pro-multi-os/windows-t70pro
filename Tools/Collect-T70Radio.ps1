@@ -33,7 +33,7 @@ $WlanNames = @('MtkWlanStage','MtkWlanStatus','MtkWlanNvramStatus','MtkWlanConne
     'MtkWlanConnectMissingBssDataCount','MtkWlanD0EntryStatus','MtkWlanD0ExitStatus',
     'MtkWlanLeaseRecoveryStatus')
 $BtNames = @('MtkBtifStage','MtkBtifStatus','MtkBtifFaults','MtkBtifFaultStage',
-    'MtkBtifFaultStatus','MtkBtifFaultDetail')
+    'MtkBtifFaultStatus','MtkBtifFaultDetail','MtkBtifFaultTxIrqRepeats')
 foreach ($Id in @('HANA67B0','HANA6795','HANA6796')) {
     $Device = $Machine.OpenSubKey("$Control\Enum\ACPI\$Id\0")
     if (-not $Device) { Record "$Id missing in device registry"; continue }

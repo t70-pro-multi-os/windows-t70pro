@@ -166,7 +166,7 @@ static WDF_DRIVER_CONFIG DriverConfig;
 typedef struct { ULONG Stage, Status, Detail; } START_RECORD;
 typedef struct {
     START_RECORD Start, Durable, Fault;
-    ULONG Interrupted, Faults;
+    ULONG Interrupted, Faults, FaultTxIrqRepeats;
     BOOLEAN WmtDiagPresent;
     MTK_BTIF_WMT_DIAG WmtDiag;
     ULONG AssertBytes;
@@ -1603,6 +1603,7 @@ static ULONG *RecordValue(const UNICODE_STRING *Name)
         {L"MtkBtifDetail", &Reg.Start.Detail}, {L"MtkBtifInterrupted", &Reg.Interrupted},
         {L"MtkBtifFaults", &Reg.Faults}, {L"MtkBtifFaultStage", &Reg.Fault.Stage},
         {L"MtkBtifFaultStatus", &Reg.Fault.Status}, {L"MtkBtifFaultDetail", &Reg.Fault.Detail},
+        {L"MtkBtifFaultTxIrqRepeats", &Reg.FaultTxIrqRepeats},
     };
     for (unsigned Index = 0; Index < RTL_NUMBER_OF(Values); ++Index)
         if (NameIs(Name, Values[Index].Name)) return Values[Index].Value;
@@ -2355,6 +2356,18 @@ static void TestFaults(void)
     CHECK(S.EnablerDeletes == 1);
 }
 
+typedef struct {
+    MTK_BTIF_DMA *Dma;
+    MTK_BTIF_CORE *Core;
+    ULONG Transmitted;
+} TEST_DMA_SEND;
+
+static NTSTATUS TestDmaSend(PVOID Context)
+{
+    TEST_DMA_SEND *Send = Context;
+    return MtkBtifDmaSend(Send->Dma, Send->Core, &Send->Transmitted);
+}
+
 static void TestDmaTx(void)
 {
     ULONG Written = 0;
@@ -2433,6 +2446,40 @@ static void TestDmaTx(void)
     Settle();
     CHECK(S.DataFrames == 2 && !VffUsed(1));
     AckLink();
+    CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 1 && Halted());
+    Release();
+
+    // A short WPT is published with no RPT advance until the first TX IRQ.
+    // A fresh, successful publication must restore one bounded flush budget.
+    StartRunning();
+    static const UCHAR Tail[] = {0xa0, 0xa1, 0xa2, 0xa3, 0xa4};
+    const ULONG OldWpt = REG(1, R_WPT), OldRpt = REG(1, R_RPT), OldBytes = S.TxDmaBytes;
+    memcpy(Owner.Fifo.Tx, Tail, sizeof(Tail));
+    Owner.Fifo.Head = 0;
+    Owner.Fifo.Tail = sizeof(Tail);
+    Owner.Fifo.Count = sizeof(Tail);
+    Owner.Dma.TxRepeats = 512;
+    Owner.Dma.TxReadPointer = OldRpt;
+    S.FlushStuck = 1;
+    TEST_DMA_SEND Send = {&Owner.Dma, &Owner.Fifo, 0};
+    WdfWaitLockAcquire(Owner.Lock, NULL);
+    NTSTATUS Sent = Owner.Conn.Access(Owner.Conn.Header.Context, Owner.Token, TestDmaSend, &Send);
+    WdfWaitLockRelease(Owner.Lock);
+    CHECK(Sent == STATUS_SUCCESS && Send.Transmitted == sizeof(Tail) && Owner.Fifo.Count == 0);
+    CHECK(REG(1, R_WPT) == Advance(OldWpt, (unsigned)sizeof(Tail)) &&
+          REG(1, R_RPT) == OldRpt && VffUsed(1) == sizeof(Tail));
+    CHECK(Asserted(1) && Isr(1));
+    CHECK(Owner.Dma.TxRepeats == 1 && (REG(1, R_INT_EN) & 1));
+
+    // Once BTIF accepts bytes, the tail drains and the empty-VFF IRQ masks.
+    S.Silent = 1;
+    S.FlushStuck = 0;
+    S.FlushClearUs = 1;
+    AdvanceTxFlush(1);
+    CHECK(!VffUsed(1) && REG(1, R_RPT) == REG(1, R_WPT) &&
+          S.TxDmaBytes == OldBytes + sizeof(Tail));
+    CHECK(Asserted(1) && Isr(1) && !(REG(1, R_INT_EN) & 1) && Owner.Dma.TxRepeats == 0);
+    S.Silent = 0;
     CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 1 && Halted());
     Release();
 }

@@ -327,9 +327,11 @@ static VOID BtifRecordFault(WDFDEVICE Device, ULONG Stage, NTSTATUS Status, ULON
     if (!Owner->FaultRecorded) {
         BTIF_SAMPLE Sample = { .Owner = Owner, .Status = Status };
         WdfWaitLockAcquire(Owner->Lock, NULL);
+        const ULONG TxIrqRepeats = Owner->Dma.TxRepeats;
         if (Owner->Token && !Owner->Removed)
             (void)Owner->Conn.Access(Owner->Conn.Header.Context, Owner->Token, BtifSampleDma, &Sample);
         WdfWaitLockRelease(Owner->Lock);
+        BtifRecordDword(Key, L"MtkBtifFaultTxIrqRepeats", TxIrqRepeats);
         BtifRecordDword(Key, L"MtkBtifFaultStage", Stage);
         BtifRecordDword(Key, L"MtkBtifFaultStatus", (ULONG)Status);
         BtifRecordDword(Key, L"MtkBtifFaultDetail", Detail);

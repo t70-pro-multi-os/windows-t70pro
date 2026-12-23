@@ -469,9 +469,14 @@ static NTSTATUS Send(MTK_BTIF_DMA *Dma, MTK_BTIF_CORE *Core, PULONG Transmitted)
             Count = 0;
         } else {
             /* "make sure tx dma enabled", then publish WPT. */
-            if ((Status = Modify(Dma, REGION_TX, DMA_EN, 0, DMA_EN_BIT)) != STATUS_SUCCESS ||
-                (Status = Wr(Dma, REGION_TX, DMA_VFF_WPT, Write | Wrap)) != STATUS_SUCCESS)
+            if ((Status = Modify(Dma, REGION_TX, DMA_EN, 0, DMA_EN_BIT)) != STATUS_SUCCESS)
                 return Status;
+            if ((Status = Wr(Dma, REGION_TX, DMA_VFF_WPT, Write | Wrap)) != STATUS_SUCCESS)
+                return Status;
+            // A newly published WPT can make progress after a prior partial
+            // tail exhausted the stock 512-IRQ flush guard. Start another
+            // bounded window only once hardware accepted this publication.
+            if (Dma->TxRepeats == MAX_CONTINUOUS_TIMES) Dma->TxRepeats = 0;
             if (!Rd(Dma, REGION_TX, DMA_VFF_VALID_SIZE, &Valid)) return STATUS_IO_DEVICE_ERROR;
             if (Valid > 0 && Valid < 8 && (Status = TxFlush(Dma)) != STATUS_SUCCESS) return Status;
             for (unsigned Index = 0; Index < Count; ++Index) {
