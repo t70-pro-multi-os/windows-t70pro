@@ -58,6 +58,7 @@ typedef struct {
     BOOLEAN Reported;          // Windows has the three values above
     BOOLEAN Requested;
     ULONG Desired, Maximum;    // the last PEP_NOTIFY_PPM_PERF_SET
+    ULONG ProgrammedOpp;       // the last OPP written in this D0 session
     volatile LONG Mhz;         // the OPP in force, for PEP_NOTIFY_PPM_FEEDBACK_READ
 } CPU_DVFS_DOMAIN;
 
@@ -251,8 +252,11 @@ static NTSTATUS CpuWriteValue(HANDLE Key, PCWSTR Name, ULONG Type, const VOID *D
 // Stock mtk_cpufreq_hw_target_index: an OPP index, or kHz with frequency scaling.
 static VOID CpuDvfsApplyLocked(CPU_DVFS_DOMAIN *Dvfs) {
     uint32_t Index = MtkCpuPpmSelect(&Dvfs->Table, Dvfs->Desired, Dvfs->Maximum);
+    // Requests from processors sharing this PEP domain use one selector.
+    if (Index == Dvfs->ProgrammedOpp) return;
     WRITE_REGISTER_ULONG(Dvfs->Registers + CPU_PERFORMANCE / sizeof(ULONG),
         CpuDvfsByFrequency ? Dvfs->Table.FrequencyKhz[Index] : Index);
+    Dvfs->ProgrammedOpp = Index;
     WriteNoFence(&Dvfs->Mhz, (LONG)(Dvfs->Table.FrequencyKhz[Index] / 1000));
 }
 
@@ -284,6 +288,7 @@ static NTSTATUS CpuDvfsStart(ULONG Domain, PULONG Registers, ULONG Mask, PULONG 
     KeAcquireSpinLock(&CpuPpmLock, &OldIrql);
     CpuDvfsSetTable(Dvfs, &Table);
     Dvfs->Registers = Registers;
+    Dvfs->ProgrammedOpp = MTK_CPU_PPM_MAX_OPPS;
     // mtk_cpufreq_hw_get: up to 31 is an index, more is kHz.
     Value = READ_REGISTER_ULONG(Registers + CPU_PERFORMANCE / sizeof(ULONG));
     if (Value < Count) Value = Khz[Value];

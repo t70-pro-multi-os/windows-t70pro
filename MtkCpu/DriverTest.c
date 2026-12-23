@@ -307,16 +307,18 @@ static VOID TestDvfs(VOID) {
     CHECK(CpuD0Entry(TEST_DEVICE, WdfPowerDeviceD3Final) == STATUS_SUCCESS && !Writes);
     for (ULONG Uid = 0; Uid < CPU_PPM_PROCESSOR_COUNT; ++Uid) CHECK(InboxStart(Processors[Uid], &Perf[Uid]));
     CheckDomains(Perf);
-    CHECK(Set(6, 2200, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 0 && Speed(7) == 2200);
-    CHECK(Set(7, 1701, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 0);
+    CHECK(Set(6, 2200, 2200) && Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0 && Speed(7) == 2200);
+    CHECK(Set(7, 1701, 2200) && Writes == 1 && Registers[1][CPU_PERFORMANCE / 4] == 0);
     CHECK(Set(7, 1700, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 1 && Speed(6) == 1700);
-    CHECK(Set(7, 726, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 1);
+    CHECK(Set(7, 726, 2200) && Writes == 2 && Registers[1][CPU_PERFORMANCE / 4] == 1);
     CHECK(Set(7, 725, 2200) && Registers[1][CPU_PERFORMANCE / 4] == 2);
     // A thermal limit between two OPPs takes the slower one.
     CHECK(Set(6, 2199, 2199) && Registers[1][CPU_PERFORMANCE / 4] == 1);
     CHECK(Set(6, 1699, 1699) && Registers[1][CPU_PERFORMANCE / 4] == 2);
     CHECK(Set(6, 1, 1) && Registers[1][CPU_PERFORMANCE / 4] == 2);
     CHECK(Registers[0][CPU_PERFORMANCE / 4] == 1 && Set(3, 748, 748) && Registers[0][CPU_PERFORMANCE / 4] == 0);
+    ULONG DomainWrites = Writes;
+    CHECK(Set(5, 748, 748) && Writes == DomainWrites && Speed(3) == 2000 && Speed(6) == 725);
 
     // The table and the request survive a power cycle of the controller.
     CHECK(CpuD0Exit(TEST_DEVICE, WdfPowerDeviceD3) == STATUS_SUCCESS);
