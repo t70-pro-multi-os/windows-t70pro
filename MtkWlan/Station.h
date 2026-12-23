@@ -137,6 +137,8 @@ typedef struct {
     uint32_t ConnectRecordStage;
     uint32_t ConnectRecordStatus;
     uint32_t ConnectRecordCandidates;
+    uint32_t ConnectRecordHostBss;
+    uint32_t ConnectRecordMissingBssData;
     STATION_LINK Link;
     STATION_CANDIDATE Candidates[STATION_MAX_CANDIDATES];
     uint32_t CandidateCount, CandidateIndex;

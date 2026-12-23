@@ -93,8 +93,27 @@ PARSE(SetAdapterConfigurationToIhv, WDI_SET_FIRMWARE_CONFIGURATION_PARAMETERS)
     }
 void FreeGenerated(UINT8 *Buffer) { free(Buffer); }
 
-GENERATE(IndicationBssEntryListFromIhv, WDI_INDICATION_BSS_ENTRY_LIST_PARAMETERS, "bss:%d ",
-         In->DeviceDescriptor.pElements->SignalInfo.RSSI)
+static uint8_t ScanContext[STATION_MAX_BSS_FRAME];
+static uint32_t ScanContextBytes;
+static bool CaptureScanContext;
+
+NDIS_STATUS GenerateWdiIndicationBssEntryListFromIhv(
+    const WDI_INDICATION_BSS_ENTRY_LIST_PARAMETERS *In, ULONG Header, PCTLV_CONTEXT Context,
+    ULONG *Bytes, UINT8 **Out)
+{
+    CHECK(Context->PeerVersion == 0x1234);
+    const WDI_BSS_ENTRY_CONTAINER *Entry = In->DeviceDescriptor.pElements;
+    if (CaptureScanContext && Entry->BSSID.Address[5] == 0xa0 && Entry->Optional.DeviceSpecificContext_IsPresent) {
+        ScanContextBytes = Entry->DeviceSpecificContext.ElementCount;
+        CHECK(ScanContextBytes && ScanContextBytes <= sizeof(ScanContext));
+        memcpy(ScanContext, Entry->DeviceSpecificContext.pElements, ScanContextBytes);
+    }
+    Say("bss:%d ", Entry->SignalInfo.RSSI);
+    *Bytes = Header + 8;
+    *Out = calloc(1, *Bytes);
+    CHECK(*Out);
+    return NDIS_STATUS_SUCCESS;
+}
 /* BSS, status, then what the peer sent. */
 static const char *Result(const WDI_ASSOCIATION_RESULT_CONTAINER *Entry)
 {
@@ -491,7 +510,7 @@ static void Scans(void)
     EXPECT("link:0:0 disassociated:a0:7 scan:0:0 ");
 }
 
-static void ReportConnectBss(WDI_AUTH_ALGORITHM Algorithm)
+static void ReportConnectBss(WDI_AUTH_ALGORITHM Algorithm, uint8_t BssidTail)
 {
     const uint8_t *Body = Algorithm == WDI_AUTH_ALGO_80211_OPEN ? BeaconOpen :
                           Algorithm == WDI_AUTH_ALGO_WPA3_SAE ? BeaconWpa3 : BeaconWpa2;
@@ -500,7 +519,7 @@ static void ReportConnectBss(WDI_AUTH_ALGORITHM Algorithm)
                                sizeof(BeaconWpa3) : sizeof(BeaconWpa2);
     uint8_t Frame[24 + sizeof(BeaconWpa2)] = {0};
     Frame[0] = 0x80;
-    Frame[10] = Frame[16] = 0xa0;
+    Frame[15] = Frame[21] = BssidTail;
     memcpy(Frame + 24, Body, BodyBytes);
     MTK_WLAN_BSS_REPORT Report = {
         .Channel = {MtkWlanBand2G, 6}, .RssiDbm = -48, .BeaconInterval = 100,
@@ -508,7 +527,7 @@ static void ReportConnectBss(WDI_AUTH_ALGORITHM Algorithm)
         .Ies = Body + 12, .IeBytes = (uint16_t)(BodyBytes - 12U),
         .Frame = Frame, .FrameBytes = (uint16_t)(24U + BodyBytes)
     };
-    Report.Bssid[5] = 0xa0;
+    Report.Bssid[5] = BssidTail;
     Station.Events.BssReport(&Station, &Report);
 }
 
@@ -520,7 +539,7 @@ static void OptionalConnectBssFrames(WDI_AUTH_ALGORITHM Algorithm)
     Network(Algorithm, 1);
     Command(WDI_TASK_SCAN, &Scan);
     EXPECT("m3 scan:0:0 ");
-    ReportConnectBss(Algorithm);
+    ReportConnectBss(Algorithm, 0xa0);
     ScanEnds(MtkWlanOk);
     Log[0] = 0;
 
@@ -553,7 +572,7 @@ static void CachedBssRestrictions(void)
     Network(WDI_AUTH_ALGO_RSNA_PSK, 1);
     Command(WDI_TASK_SCAN, &Scan);
     EXPECT("m3 scan:0:0 ");
-    ReportConnectBss(WDI_AUTH_ALGO_RSNA_PSK);
+    ReportConnectBss(WDI_AUTH_ALGO_RSNA_PSK, 0xa0);
     ScanEnds(MtkWlanOk);
     Log[0] = 0;
 
@@ -577,6 +596,47 @@ static void CachedBssRestrictions(void)
           Station.ConnectRecordCandidates == 0 && Diag.Connects == 0);
     Ssid[0] = 'A';
     Ssid[1] = 'P';
+}
+
+static void ConnectAfterScanCacheEviction(WDI_AUTH_ALGORITHM Algorithm)
+{
+    WDI_SCAN_PARAMETERS Scan = {0};
+    Scan.ScanModeParameters.ScanRepeatCount = 1;
+    Fresh();
+    Command(WDI_TASK_SCAN, &Scan);
+    EXPECT("m3 scan:0:0 ");
+    ScanContextBytes = 0;
+    CaptureScanContext = true;
+    ReportConnectBss(Algorithm, 0xa0);
+    for (uint8_t Index = 1; Index <= STATION_BSS_CACHE_ENTRIES; ++Index)
+        ReportConnectBss(Algorithm, Index);
+    CaptureScanContext = false;
+    ScanEnds(MtkWlanOk);
+    Log[0] = 0;
+
+    Network(Algorithm, 1);
+    Bss[0].Optional.BeaconFrame_IsPresent = 0;
+    Bss[0].BeaconFrame = (WDI_BYTE_BLOB){0};
+    Bss[0].Optional.DeviceSpecificContext_IsPresent = ScanContextBytes != 0;
+    Bss[0].DeviceSpecificContext = (WDI_BYTE_BLOB){.ElementCount = ScanContextBytes, .pElements = ScanContext};
+
+    // A context supplied for a different channel must not stand in for the observation.
+    Bss[0].ChannelInfo.ChannelNumber = 1;
+    Command(WDI_TASK_CONNECT, &Connect);
+    EXPECT("m3:c00000bb ");
+    CHECK(Station.ConnectRecordStage == StationConnectStageNoCandidate && Diag.Connects == 0);
+    CHECK(Station.ConnectRecordHostBss == 1 && Station.ConnectRecordMissingBssData == 1);
+
+    Bss[0].ChannelInfo.ChannelNumber = 6;
+    Command(WDI_TASK_CONNECT, &Connect);
+    EXPECT("m3 connect:a0 ");
+    CHECK(Join.Channel.Number == 6 && Join.BeaconInterval == 100 &&
+          Join.Capability == (Algorithm == WDI_AUTH_ALGO_80211_OPEN ? 1 : 0x11));
+    CHECK(Station.ConnectRecordHostBss == 1 && Station.ConnectRecordMissingBssData == 0);
+    JoinEnds(MtkWlanOk, MtkWlanPhaseNone);
+    EXPECT(Algorithm == WDI_AUTH_ALGO_80211_OPEN ?
+           "result:a0:0:open:assoc6 link:1:0 connect-complete " :
+           "result:a0:0:assoc6 link:1:0 connect-complete ");
 }
 
 static void MissingConnectBssFrame(void)
@@ -930,6 +990,8 @@ int main(void)
     OptionalConnectBssFrames(WDI_AUTH_ALGO_RSNA_PSK);
     OptionalConnectBssFrames(WDI_AUTH_ALGO_WPA3_SAE);
     CachedBssRestrictions();
+    ConnectAfterScanCacheEviction(WDI_AUTH_ALGO_80211_OPEN);
+    ConnectAfterScanCacheEviction(WDI_AUTH_ALGO_RSNA_PSK);
     MissingConnectBssFrame();
     OpenNetwork();
     Wpa2();

@@ -17,6 +17,11 @@
 #define LISTEN_INTERVAL 10U
 #define ASSOC_REJECTED_TEMPORARILY 30U              /* status code */
 
+/* Our WDI_TLV_BSS_ENTRY_DEVICE_CONTEXT is a version, band, channel and
+ * BSSID followed by the observed beacon or probe-response body. */
+#define BSS_CONTEXT_VERSION 1U
+#define BSS_CONTEXT_PREFIX_BYTES (3U + MTK_WLAN_ETH_ALEN)
+
 static TLV_CONTEXT TlvContext;
 static const uint8_t Broadcast[6] = {255, 255, 255, 255, 255, 255};
 
@@ -170,6 +175,23 @@ static bool CandidateFromCache(STATION *Station, STATION_CANDIDATE *Candidate,
     return false;
 }
 
+static bool CandidateFromContext(STATION_CANDIDATE *Candidate, const WDI_BYTE_BLOB *Context,
+                                 const MTK_WLAN_SSID *Ssid)
+{
+    const uint8_t *Bytes = Context->pElements;
+    if (!Bytes || Context->ElementCount < BSS_CONTEXT_PREFIX_BYTES ||
+        Bytes[0] != BSS_CONTEXT_VERSION || Bytes[1] != Candidate->Channel.Band ||
+        Bytes[2] != Candidate->Channel.Number || !MacMatches(Bytes + 3, Candidate->Bssid))
+        return false;
+
+    const WDI_BYTE_BLOB Body = {
+        .ElementCount = Context->ElementCount - BSS_CONTEXT_PREFIX_BYTES,
+        .pElements = Context->pElements + BSS_CONTEXT_PREFIX_BYTES
+    };
+    return CandidateFromFrame(Candidate, &Body) &&
+           BssSsidMatches(Candidate->Ies, Candidate->IeBytes, Ssid);
+}
+
 /* WDI takes frames without the 802.11 header. */
 static WDI_BYTE_BLOB FrameBody(const uint8_t *Frame, uint32_t Bytes)
 {
@@ -286,7 +308,8 @@ static void FlushBss(STATION *Station)
 static void BssReport(void *Context, const MTK_WLAN_BSS_REPORT *Report)
 {
     STATION *Station = Context;
-    if (!Station->Scan.Active || Report->FrameBytes < 36 || Report->FrameBytes > STATION_MAX_BSS_FRAME)
+    if (!Station->Scan.Active || !Report->Frame ||
+        Report->FrameBytes < 36 || Report->FrameBytes > STATION_MAX_BSS_FRAME)
         return;
     CacheBss(Station, Report);
     WDI_BSS_ENTRY_CONTAINER Entry = {0};
@@ -295,13 +318,28 @@ static void BssReport(void *Context, const MTK_WLAN_BSS_REPORT *Report)
     Entry.ChannelInfo.BandId = BandId(Report->Channel);
     Entry.SignalInfo.RSSI = Report->RssiDbm;
     Entry.SignalInfo.LinkQuality = Quality(Report->RssiDbm);
+    const WDI_BYTE_BLOB Body = FrameBody(Report->Frame, Report->FrameBytes);
     if (Report->ProbeResponse) {
         Entry.Optional.ProbeResponseFrame_IsPresent = 1;
-        Entry.ProbeResponseFrame = FrameBody(Report->Frame, Report->FrameBytes);
+        Entry.ProbeResponseFrame = Body;
     } else {
         Entry.Optional.BeaconFrame_IsPresent = 1;
-        Entry.BeaconFrame = FrameBody(Report->Frame, Report->FrameBytes);
+        Entry.BeaconFrame = Body;
     }
+
+    /* WiFiCx attaches the context to its BSS cache entry and returns it at
+     * connect. The TLV generator copies it before Message is used to indicate
+     * a batch, so it does not depend on our local scan cache retaining the AP. */
+    uint8_t *ContextBytes = Station->Message;
+    ContextBytes[0] = BSS_CONTEXT_VERSION;
+    ContextBytes[1] = Report->Channel.Band;
+    ContextBytes[2] = Report->Channel.Number;
+    MacCopy(ContextBytes + 3, Report->Bssid);
+    memcpy(ContextBytes + BSS_CONTEXT_PREFIX_BYTES, Body.pElements, Body.ElementCount);
+    Entry.Optional.DeviceSpecificContext_IsPresent = 1;
+    Entry.DeviceSpecificContext.pElements = ContextBytes;
+    Entry.DeviceSpecificContext.ElementCount = BSS_CONTEXT_PREFIX_BYTES + Body.ElementCount;
+
     WDI_INDICATION_BSS_ENTRY_LIST_PARAMETERS Message = {0};
     Message.Optional.DeviceDescriptor_IsPresent = 1;
     Message.DeviceDescriptor.ElementCount = 1;
@@ -451,6 +489,10 @@ static void ConnectRecord(STATION *Station, uint32_t Stage, int32_t Status, uint
     Station->ConnectRecordStage = Stage;
     Station->ConnectRecordStatus = (uint32_t)Status;
     Station->ConnectRecordCandidates = Candidates;
+    if (Stage == StationConnectStageRequest) {
+        Station->ConnectRecordHostBss = 0;
+        Station->ConnectRecordMissingBssData = 0;
+    }
 }
 
 static uint16_t IeGet16(const uint8_t *Bytes)
@@ -534,6 +576,7 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
 {
     const WDI_CONNECT_PARAMETERS_CONTAINER *Join = &Input->ConnectParameters;
     Station->CandidateCount = Station->CandidateIndex = 0;
+    Station->ConnectRecordHostBss = Input->PreferredBSSEntryList.ElementCount;
     const uint32_t CommonIeBytes = Join->Optional.AssociationRequestVendorIE_IsPresent ?
                                    Join->AssociationRequestVendorIE.ElementCount : 0;
     if (!Join->SSIDList.ElementCount || !Join->SSIDList.pElements || !SelectAuthentication(Station, Join) ||
@@ -572,15 +615,23 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
                                   Entry->ProbeResponseFrame.ElementCount != 0;
         const bool BeaconPresent = Entry->Optional.BeaconFrame_IsPresent &&
                                    Entry->BeaconFrame.ElementCount != 0;
-        bool UsedCache = false;
         bool HaveFrame = ProbePresent && CandidateFromFrame(Candidate, &Entry->ProbeResponseFrame);
         if (!HaveFrame && BeaconPresent)
             HaveFrame = CandidateFromFrame(Candidate, &Entry->BeaconFrame);
+        bool UsedScan = false;
+        if (!HaveFrame && Entry->Optional.DeviceSpecificContext_IsPresent) {
+            HaveFrame = CandidateFromContext(Candidate, &Entry->DeviceSpecificContext, &Station->Ssid);
+            UsedScan = HaveFrame;
+        }
         if (!HaveFrame && !ProbePresent && !BeaconPresent) {
             HaveFrame = CandidateFromCache(Station, Candidate, Candidate->Bssid, Candidate->Channel, &Station->Ssid);
-            UsedCache = HaveFrame;
+            UsedScan = HaveFrame;
         }
-        if (!HaveFrame || (UsedCache && !BssSecurityMatches(Station, Candidate)))
+        if (!HaveFrame) {
+            ++Station->ConnectRecordMissingBssData;
+            continue;
+        }
+        if (UsedScan && !BssSecurityMatches(Station, Candidate))
             continue;
         const uint32_t AssocIeBytes = Entry->Optional.AssociationRequestVendorIE_IsPresent ?
                                       Entry->AssociationRequestVendorIE.ElementCount : 0;
@@ -1615,10 +1666,12 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
     case WDI_SET_CONNECTION_QUALITY:
         Status = SetConnectionQuality(Station, Input, Bytes);
         break;
+    case WDI_SET_FLUSH_BSS_ENTRY:
+        memset(Station->BssCache, 0, sizeof(Station->BssCache));
+        Station->BssCacheNext = 0;
+        break;
     case WDI_SET_PRIVACY_EXEMPTION_LIST:
         // Receive admits EAPOL and nothing else unprotected on a secured link.
-    case WDI_SET_FLUSH_BSS_ENTRY:
-        // The station keeps no BSS list.
     case WDI_SET_OPERATION_MODE:
         // The port is a station only.
         break;

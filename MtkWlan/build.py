@@ -49,7 +49,7 @@ def check_inf():
     install = inf["Install.NT"]
     expected = {
         "Class": inf["Version"]["Class"] == "Net",
-        "DriverVer": inf["Version"]["DriverVer"] == "12/23/2026,0.1.0.15",
+        "DriverVer": inf["Version"]["DriverVer"] == "12/23/2026,0.1.0.16",
         "PnpLockdown": inf["Version"]["PnpLockdown"] == "1",
         "Models": inf["Models.NTarm64.10.0...26100"]["%Description%"] == r"Install,ACPI\HANA67B0",
         "SourceDisksFiles": set(inf["SourceDisksFiles"]) == files,
