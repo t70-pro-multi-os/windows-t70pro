@@ -50,6 +50,9 @@
   },
   "12/22/2026,1.0.9.9": {
    "MtkBtif.sys": "294bb77604c03bd704f57e2f6c2f9abbce996a8ad63bab58a113ad70cf6f30e1"
+  },
+  "12/23/2026,1.0.9.12": {
+   "MtkBtif.sys": "69b395b28d457679ea3d99f44a5d5272c568af47a61f5d298473ca6bbe7bb542"
   }
  },
  "MtkButtons": {
@@ -98,6 +101,9 @@
   "12/17/2026,0.1.5.5": {},
   "12/22/2026,0.1.5.6": {
    "MtkCpu.sys": "25497de3bd5b569250b54e75ce7531082d7b7e1e206bfea7e88d25cc15a10b21"
+  },
+  "12/23/2026,0.1.5.7": {
+   "MtkCpu.sys": "98f29c3dd1d9d328736cd351c29cdd36749b14fc565fddc17c1864acc4287c36"
   }
  },
  "MtkFm": {
@@ -154,6 +160,9 @@
   },
   "12/23/2026,0.1.5.27": {
    "MtkMdm.sys": "f7a65d6fec8c725113e9cfaaf328f301a2677b9fd9d7db3bcc52f9756cd7675b"
+  },
+  "12/23/2026,0.1.5.29": {
+   "MtkMdm.sys": "f1e29a811b32309e0beda3696e222937cca542d6b8316e949cfbccc071145067"
   }
  },
  "MtkPmicWake": {
@@ -293,6 +302,9 @@
   },
   "12/23/2026,0.1.0.14": {
    "MtkWlan.sys": "c484d5d05595de4e944301ee6b83660d7e84ba51b9b7977c0876077a3be3f2d6"
+  },
+  "12/23/2026,0.1.0.19": {
+   "MtkWlan.sys": "49097b035c53c66745dff9e4954d135c68d94ab0aee262ec5c14e46ede87ff9c"
   }
  },
  "MtkWwan": {
