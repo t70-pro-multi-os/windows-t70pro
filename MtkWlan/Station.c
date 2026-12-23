@@ -593,6 +593,22 @@ static bool BssSecurityMatches(const STATION *Station, const STATION_CANDIDATE *
     return false;
 }
 
+static uint8_t AllowedPhys(const WDI_PHY_TYPE_LIST_CONTAINER *List)
+{
+    uint8_t Phys = 0;
+    for (uint32_t Index = 0; Index < List->ElementCount; ++Index) {
+        switch (List->pElements[Index]) {
+        case WDI_PHY_TYPE_HRDSSS: Phys |= MtkWlanPhyDsss; break;
+        case WDI_PHY_TYPE_ERP: Phys |= MtkWlanPhyErp; break;
+        case WDI_PHY_TYPE_OFDM: Phys |= MtkWlanPhyOfdm; break;
+        case WDI_PHY_TYPE_HT: Phys |= MtkWlanPhyHt; break;
+        case WDI_PHY_TYPE_VHT: Phys |= MtkWlanPhyVht; break;
+        default: break;
+        }
+    }
+    return Phys;
+}
+
 static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *Input)
 {
     const WDI_CONNECT_PARAMETERS_CONTAINER *Join = &Input->ConnectParameters;
@@ -612,6 +628,15 @@ static bool CandidateList(STATION *Station, const WDI_TASK_CONNECT_PARAMETERS *I
         (Input->PreferredBSSEntryList.ElementCount && !Input->PreferredBSSEntryList.pElements)) {
         ConnectRecord(Station, StationConnectStageRequestRejected, NDIS_STATUS_INVALID_DATA, 0);
         return false;
+    }
+    Station->AllowedPhys = 0;
+    if (Join->Optional.ActivePhyTypeList_IsPresent && Join->ActivePhyTypeList.ElementCount) {
+        if (Join->ActivePhyTypeList.pElements)
+            Station->AllowedPhys = AllowedPhys(&Join->ActivePhyTypeList);
+        if (!Station->AllowedPhys) {
+            ConnectRecord(Station, StationConnectStageRequestRejected, NDIS_STATUS_NOT_SUPPORTED, 0);
+            return false;
+        }
     }
     const WDI_SSID *Ssid = &Join->SSIDList.pElements[0];
     Station->Ssid.Length = (uint8_t)Ssid->ElementCount;
@@ -742,6 +767,13 @@ static void AssociationReport(STATION *Station, const MTK_WLAN_ASSOC_RESULT *Res
 {
     WDI_ASSOCIATION_RESULT_CONTAINER Entry = {0};
     WDI_PHY_TYPE Phy = Station->Channel.Band == MtkWlanBand5G ? WDI_PHY_TYPE_OFDM : WDI_PHY_TYPE_ERP;
+    switch (Result->Phy) {
+    case MtkWlanPhyDsss: Phy = WDI_PHY_TYPE_HRDSSS; break;
+    case MtkWlanPhyHt: Phy = WDI_PHY_TYPE_HT; break;
+    case MtkWlanPhyVht: Phy = WDI_PHY_TYPE_VHT; break;
+    default: break;
+    }
+    Entry.AssociationResultParameters.WMMQoSEnabled = Result->Qos;
     Entry.ActivePhyTypeList.ElementCount = 1;
     Entry.ActivePhyTypeList.pElements = &Phy;
     MacCopy(&Entry.BSSID, Result->Bssid);
@@ -854,6 +886,7 @@ static MTK_WLAN_STATUS TryCandidates(STATION *Station)
         memcpy(Station->AssocIes + Station->AssocIeBytes, Bss->AssocIes, Bss->AssocIeBytes);
         MTK_WLAN_CONNECT_REQUEST Request = {
             .Channel = Bss->Channel, .Ssid = Station->Ssid, .RssiDbm = Bss->RssiDbm,
+            .AllowedPhys = Station->AllowedPhys,
             .BeaconInterval = Bss->BeaconInterval, .Capability = Bss->Capability,
             .BssIes = Bss->Ies, .BssIeBytes = Bss->IeBytes,
             .AuthAlgorithm = Sae ? MTK_WLAN_AUTH_SAE : MTK_WLAN_AUTH_OPEN,
@@ -991,7 +1024,9 @@ static void Receive(void *Context, const uint8_t *Frame, uint32_t Bytes, uint32_
         ++Station->Diag->RxDrops;
         return;
     }
-    uint32_t Size = DataFrameTo80211(Frame, Bytes, Station->Bssid, Station->Frame, sizeof(Station->Frame));
+    const uint8_t Tid = (Flags & MTK_WLAN_RX_QOS) ?
+        (uint8_t)((Flags & MTK_WLAN_TID_MASK) >> MTK_WLAN_TID_SHIFT) : DATA_FRAME_NO_TID;
+    uint32_t Size = DataFrameTo80211(Frame, Bytes, Station->Bssid, Tid, Station->Frame, sizeof(Station->Frame));
     if (!Size || !Station->Os->Receive(Station->Os->Context, Station->Frame, Size)) {
         ++Station->Diag->RxDrops;
         return;
@@ -1119,7 +1154,7 @@ void StationSetPort(STATION *Station, uint16_t PortId)
 }
 
 MTK_WLAN_STATUS StationTransmit(STATION *Station, const uint8_t *Frame, uint32_t Bytes,
-                                uint8_t ExemptionAction, uint32_t Cookie)
+                                uint8_t ExemptionAction, uint8_t WmmInfo, uint32_t Cookie)
 {
     if (!Station->Running || Station->Link != StationLinkConnected)
         return MtkWlanOk;
@@ -1131,8 +1166,10 @@ MTK_WLAN_STATUS StationTransmit(STATION *Station, const uint8_t *Frame, uint32_t
         ++Station->Diag->TxDrops;
         return MtkWlanOk;
     }
+    const uint8_t Tid = EtherType == DATA_FRAME_ETHERTYPE_EAPOL || WmmInfo > 7 ? 0 : WmmInfo;
     MTK_WLAN_STATUS Status = MtkWlanTransmit(Station->Core, Station->Frame, Converted,
-                                             Exempt ? MTK_WLAN_TX_EXEMPT : 0, Cookie);
+                                             (Exempt ? MTK_WLAN_TX_EXEMPT : 0) |
+                                             ((uint32_t)Tid << MTK_WLAN_TID_SHIFT), Cookie);
     if (Status == MtkWlanBusy) {
         Station->TxBlocked = true;
         return Status;
@@ -1579,7 +1616,8 @@ static void GetAutoPowerSave(STATION *Station, void *Request, const STATION_TASK
     WDI_GET_AUTO_POWER_SAVE_RESULTS Results = {0};
     WDI_GET_AUTO_POWER_SAVE_CONTAINER *Save = &Results.AutoPowerSaveParameters;
     Save->EnableAutoPSM = PowerMode(Station) != MtkWlanPowerActive;
-    Save->PowerMode = Save->EnableAutoPSM ? WDI_POWER_SAVE_LEVEL_FAST_PSP : WDI_POWER_SAVE_LEVEL_NO_POWER_SAVE;
+    Save->PowerMode = MtkWlanCurrentPowerMode(Station->Core) == MtkWlanPowerSaveFast ?
+                      WDI_POWER_SAVE_LEVEL_FAST_PSP : WDI_POWER_SAVE_LEVEL_NO_POWER_SAVE;
     Save->BeaconInterval = (uint16_t)(Station->BeaconInterval * 1024U / 1000U);
     Save->ListenInterval = LISTEN_INTERVAL;
     Save->ListenIntervalInDx = 255;                 /* no last low power state */

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
- * NetAdapter data path of the station port: one TX and one RX queue of
- * native 802.11 data frames.
+ * NetAdapter data path of the station port: up to eight WMM TID TX queues,
+ * one broadcast/multicast TX queue, and one RX queue of native 802.11 frames.
  *
  * TX: MtkWlanTransmit copies the frame into a core buffer, so a packet is
  * returned to the OS as soon as the core accepted (or the station dropped)
@@ -19,6 +19,8 @@ typedef struct {
     NET_RING_COLLECTION const *Rings;
     NET_EXTENSION Va;
     NET_EXTENSION Exemption;
+    UCHAR WmmInfo;
+    UCHAR Slot;
     UCHAR Frame[DATA_FRAME_MAX_TX_80211];
 } WLAN_TXQ;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_TXQ, WlanTxContext)
@@ -31,6 +33,7 @@ typedef struct {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WLAN_RXQ, WlanRxContext)
 
 EVT_PACKET_QUEUE_ADVANCE WlanTxAdvance;
+EVT_PACKET_QUEUE_START WlanTxStart;
 EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED WlanTxSetNotification;
 EVT_PACKET_QUEUE_CANCEL WlanTxCancel;
 EVT_PACKET_QUEUE_ADVANCE WlanRxAdvance;
@@ -45,19 +48,22 @@ VOID WlanTxAdvance(NETPACKETQUEUE TxQueue)
     WLAN_DEVICE *Wlan = Queue->Wlan;
     NET_RING *Packets = NetRingCollectionGetPacketRing(Queue->Rings);
     NET_RING *Fragments = NetRingCollectionGetFragmentRing(Queue->Rings);
+    BOOLEAN CoreTouched = FALSE;
     while (Packets->NextIndex != Packets->EndIndex) {
         NET_PACKET const *Packet = NetRingGetPacketAtIndex(Packets, Packets->NextIndex);
         if (!Packet->Ignore) {
             ULONG Bytes = T70CopyTxPacket(Packet, Fragments, &Queue->Va, Queue->Frame, sizeof(Queue->Frame));
             UCHAR Action = WifiExtensionGetExemptionAction(&Queue->Exemption, Packets->NextIndex)->ExemptionAction;
             WlanLockCore(Wlan);
+            CoreTouched = TRUE;
             MTK_WLAN_STATUS Status = MtkWlanOk;
             if (Bytes) {
-                Status = StationTransmit(&Wlan->Front.Station, Queue->Frame, Bytes, Action, Packets->NextIndex);
+                Status = StationTransmit(&Wlan->Front.Station, Queue->Frame, Bytes, Action,
+                                         Queue->WmmInfo, Packets->NextIndex);
             } else {
                 Wlan->Front.Diag.TxDrops++;
             }
-            WlanUnlockCoreAndFlush(Wlan);
+            WlanUnlockCore(Wlan);
             if (Status == MtkWlanBusy) {
                 // Keep this packet; TransmitReady resumes.
                 break;
@@ -65,22 +71,34 @@ VOID WlanTxAdvance(NETPACKETQUEUE TxQueue)
         }
         T70ReturnTxPacket(Packets, Fragments, Packet);
     }
+    // Flush once per touched batch, outside the per-packet critical section.
+    if (CoreTouched) {
+        WlanLockCore(Wlan);
+        WlanUnlockCoreAndFlush(Wlan);
+    }
 }
 
 VOID WlanTxSetNotification(NETPACKETQUEUE TxQueue, BOOLEAN Enabled)
 {
-    WLAN_DEVICE *Wlan = WlanTxContext(TxQueue)->Wlan;
-    InterlockedExchange(&Wlan->TxNotify, Enabled ? 1 : 0);
-    if (Enabled) {
-        // A slot freed before the queue armed must not be lost.
-        WlanLockCore(Wlan);
-        BOOLEAN Ready = !Wlan->Front.Station.TxBlocked || !FrontRunning(&Wlan->Front) ||
-                        MtkWlanTransmitSlots(Wlan->Front.Core) != 0;
-        WlanUnlockCore(Wlan);
-        if (Ready) {
-            NetTxQueueNotifyMoreCompletedPacketsAvailable(TxQueue);
-        }
-    }
+    WLAN_TXQ *Queue = WlanTxContext(TxQueue);
+    WLAN_DEVICE *Wlan = Queue->Wlan;
+    WlanLockCore(Wlan);
+    if (Queue->Slot < WLAN_TX_DEMUX_QUEUES && Wlan->TxQueues[Queue->Slot] == TxQueue)
+        Wlan->TxQueueNotify[Queue->Slot] = Enabled;
+    // A core slot freed before the queue armed must not be lost.
+    BOOLEAN Ready = !Wlan->Front.Station.TxBlocked || !FrontRunning(&Wlan->Front) ||
+                    MtkWlanTransmitSlots(Wlan->Front.Core) != 0;
+    WlanUnlockCore(Wlan);
+    if (Enabled && Ready)
+        NetTxQueueNotifyMoreCompletedPacketsAvailable(TxQueue);
+}
+
+VOID WlanTxStart(NETPACKETQUEUE TxQueue)
+{
+    WLAN_TXQ *Queue = WlanTxContext(TxQueue);
+    const UINT8 WmmInfo = WifiTxQueueGetDemuxWmmInfo(TxQueue);
+    /* WMM INFO is a 3-bit user priority. The extra B/M queue uses BE. */
+    Queue->WmmInfo = WmmInfo < WLAN_WMM_TX_QUEUES ? WmmInfo : 0;
 }
 
 VOID WlanTxCancel(NETPACKETQUEUE TxQueue)
@@ -97,10 +115,12 @@ VOID WlanTxCancel(NETPACKETQUEUE TxQueue)
 
 VOID WlanTxCleanup(WDFOBJECT Object)
 {
-    WLAN_DEVICE *Wlan = WlanTxContext(Object)->Wlan;
+    WLAN_TXQ *Queue = WlanTxContext(Object);
+    WLAN_DEVICE *Wlan = Queue->Wlan;
     WlanLockCore(Wlan);
-    if (Wlan->TxQueue == (NETPACKETQUEUE)Object) {
-        Wlan->TxQueue = NULL;
+    if (Queue->Slot < WLAN_TX_DEMUX_QUEUES && Wlan->TxQueues[Queue->Slot] == (NETPACKETQUEUE)Object) {
+        Wlan->TxQueues[Queue->Slot] = NULL;
+        Wlan->TxQueueNotify[Queue->Slot] = FALSE;
     }
     WlanUnlockCore(Wlan);
 }
@@ -113,6 +133,7 @@ NTSTATUS WlanCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *Init)
     Attributes.EvtCleanupCallback = WlanTxCleanup;
     NET_PACKET_QUEUE_CONFIG Config;
     NET_PACKET_QUEUE_CONFIG_INIT(&Config, WlanTxAdvance, WlanTxSetNotification, WlanTxCancel);
+    Config.EvtStart = WlanTxStart;
     NETPACKETQUEUE TxQueue;
     NTSTATUS Status = NetTxQueueCreate(Init, &Attributes, &Config, &TxQueue);
     if (!NT_SUCCESS(Status)) {
@@ -121,6 +142,7 @@ NTSTATUS WlanCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *Init)
     WLAN_TXQ *Queue = WlanTxContext(TxQueue);
     Queue->Wlan = Wlan;
     Queue->Rings = NetTxQueueGetRingCollection(TxQueue);
+    Queue->Slot = 0xffU;
     NET_EXTENSION_QUERY Query;
     NET_EXTENSION_QUERY_INIT(&Query, NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
                              NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1, NetExtensionTypeFragment);
@@ -133,9 +155,17 @@ NTSTATUS WlanCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *Init)
         return STATUS_UNSUCCESSFUL;
     }
     WlanLockCore(Wlan);
-    Wlan->TxQueue = TxQueue;
+    for (UCHAR Slot = 0; Slot < WLAN_TX_DEMUX_QUEUES; ++Slot) {
+        if (!Wlan->TxQueues[Slot]) {
+            Queue->Slot = Slot;
+            Wlan->TxQueues[Slot] = TxQueue;
+            Wlan->TxQueueNotify[Slot] = FALSE;
+            break;
+        }
+    }
+    const BOOLEAN Registered = Queue->Slot < WLAN_TX_DEMUX_QUEUES;
     WlanUnlockCore(Wlan);
-    return STATUS_SUCCESS;
+    return Registered ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
 BOOLEAN WlanQueueReceive(WLAN_DEVICE *Wlan, const UCHAR *Frame, ULONG Bytes)

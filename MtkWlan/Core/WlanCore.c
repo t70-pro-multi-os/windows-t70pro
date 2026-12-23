@@ -91,6 +91,9 @@ MTK_WLAN_STATUS MtkWlanCoreInit(MTK_WLAN_CORE *Core, const MTK_WLAN_PLATFORM *Pl
     Core->Platform = *Platform;
     Core->Events = *Events;
     Core->Dma = *Dma;
+    /* halInitMsduTokenInfo, represented by a bounded free-index stack. */
+    for (uint8_t Index = 0; Index < WLAN_TOKENS; ++Index)
+        Core->TokenStack[Index] = Index;
     (void)WlanLayout(Core);
     Core->PowerMode = MtkWlanPowerSaveFast;     /* stock's normal mode */
     Core->Initialized = true;
@@ -152,6 +155,9 @@ MTK_WLAN_STATUS MtkWlanCoreStart(MTK_WLAN_CORE *Core, uint32_t Adie,
     }
     if (Status == MtkWlanOk) {
         Core->FirmwareRunning = true;
+        // cnmBssInit starts each new BSS in CAM. A prior firmware session
+        // may have left our cached applied mode in power save.
+        Core->AppliedPowerMode = MtkWlanPowerActive;
         At = MtkWlanStageCapability;
         memset(&Core->Caps, 0, sizeof(Core->Caps));
         memcpy(Core->Caps.FirmwareBuild, Plan.Build, sizeof(Plan.Build));
@@ -301,6 +307,8 @@ void MtkWlanCoreTick(MTK_WLAN_CORE *Core)
     const uint64_t Now = WlanNow(Core);
     if (!Core->Faulted)
         WlanCommandTick(Core, Now);
+    if (!Core->Faulted)
+        WlanRxBaDrain(Core, Now);
     if (!Core->Faulted)
         WlanMlmeTick(Core, Now);
 }

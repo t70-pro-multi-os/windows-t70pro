@@ -50,7 +50,8 @@ uint32_t DataFrameTo8023(const uint8_t *Frame, uint32_t Bytes, uint8_t *Out, uin
         return 0;
     }
     bool ToDs = (Fc1 & FC1_TO_DS) != 0, FromDs = (Fc1 & FC1_FROM_DS) != 0;
-    uint32_t Header = DATA_FRAME_80211_HEADER + (ToDs && FromDs ? DATA_FRAME_ALEN : 0U);
+    const uint32_t BaseHeader = DATA_FRAME_80211_HEADER + (ToDs && FromDs ? DATA_FRAME_ALEN : 0U);
+    uint32_t Header = BaseHeader;
     if (Fc0 & FC0_SUBTYPE_QOS) {
         Header += 2U;
         if (Fc1 & FC1_ORDER) {
@@ -60,6 +61,9 @@ uint32_t DataFrameTo8023(const uint8_t *Frame, uint32_t Bytes, uint8_t *Out, uin
     if (Bytes <= Header) {
         return 0;
     }
+    /* WiFiCx passes individual MSDUs; hardware A-MSDU remains disabled. */
+    if ((Fc0 & FC0_SUBTYPE_QOS) && (Frame[BaseHeader] & 0x88U))
+        return 0;
     const uint8_t *A1 = Frame + 4, *A2 = Frame + 10, *A3 = Frame + 16, *A4 = Frame + 24;
     const uint8_t *Da = ToDs ? A3 : A1;
     const uint8_t *Sa = FromDs ? (ToDs ? A4 : A3) : A2;
@@ -102,7 +106,7 @@ uint32_t DataFrameTo8023(const uint8_t *Frame, uint32_t Bytes, uint8_t *Out, uin
 }
 
 uint32_t DataFrameTo80211(const uint8_t *Frame, uint32_t Bytes, const uint8_t Bssid[DATA_FRAME_ALEN],
-                          uint8_t *Out, uint32_t Capacity)
+                          uint8_t Tid, uint8_t *Out, uint32_t Capacity)
 {
     if (!Frame || !Bssid || !Out || Bytes < DATA_FRAME_ETH_HEADER || Bytes > DATA_FRAME_MAX_ETH) {
         return 0;
@@ -117,18 +121,24 @@ uint32_t DataFrameTo80211(const uint8_t *Frame, uint32_t Bytes, const uint8_t Bs
         /* Trailing pad after an 802.3 length is not part of the MSDU. */
         PayloadBytes = Type;
     }
-    uint32_t Total = DATA_FRAME_80211_HEADER + (Llc ? 0U : DATA_FRAME_SNAP_BYTES) + PayloadBytes;
+    const bool Qos = Tid <= 7U;
+    const uint32_t Header = DATA_FRAME_80211_HEADER + (Qos ? 2U : 0U);
+    uint32_t Total = Header + (Llc ? 0U : DATA_FRAME_SNAP_BYTES) + PayloadBytes;
     if (Total > Capacity) {
         return 0;
     }
-    Out[0] = FC0_TYPE_DATA;
+    Out[0] = FC0_TYPE_DATA | (Qos ? FC0_SUBTYPE_QOS : 0U);
     Out[1] = FC1_FROM_DS;
     Out[2] = Out[3] = 0;
     Copy(Out + 4, Frame, DATA_FRAME_ALEN);
     Copy(Out + 10, Bssid, DATA_FRAME_ALEN);
     Copy(Out + 16, Frame + 6, DATA_FRAME_ALEN);
     Out[22] = Out[23] = 0;
-    uint32_t At = DATA_FRAME_80211_HEADER;
+    if (Qos) {
+        Out[24] = Tid;
+        Out[25] = 0;
+    }
+    uint32_t At = Header;
     if (!Llc) {
         Copy(Out + At, Type == 0x8137U || Type == 0x80f3U ? BridgeTunnel : Rfc1042, 6);
         Out[At + 6] = (uint8_t)(Type >> 8);

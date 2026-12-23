@@ -17,8 +17,9 @@
 #define DATA_FRAME_80211_HEADER 24U
 #define DATA_FRAME_SNAP_BYTES 8U
 #define DATA_FRAME_MAX_ETH 1514U
-/* 24-byte header, LLC/SNAP and a 1500-byte payload. */
-#define DATA_FRAME_MAX_RX_80211 (DATA_FRAME_80211_HEADER + DATA_FRAME_SNAP_BYTES + 1500U)
+/* Data or QoS data header, LLC/SNAP and a 1500-byte payload. */
+#define DATA_FRAME_MAX_RX_80211 (DATA_FRAME_80211_HEADER + 2U + DATA_FRAME_SNAP_BYTES + 1500U)
+#define DATA_FRAME_NO_TID 0xffU
 /* Largest data MPDU the OS may hand down: four addresses, QoS and HT control. */
 #define DATA_FRAME_MAX_TX_80211 (36U + DATA_FRAME_SNAP_BYTES + 2304U)
 #define DATA_FRAME_ETHERTYPE_EAPOL 0x888eU
@@ -40,7 +41,7 @@ uint32_t DataFrameTo8023(const uint8_t *Frame, uint32_t Bytes, uint8_t *Out, uin
  * the 802.11 length or 0 when the input is truncated or does not fit.
  */
 uint32_t DataFrameTo80211(const uint8_t *Frame, uint32_t Bytes, const uint8_t Bssid[DATA_FRAME_ALEN],
-                          uint8_t *Out, uint32_t Capacity);
+                          uint8_t Tid, uint8_t *Out, uint32_t Capacity);
 
 /* Ethertype of an 802.3 frame, 0 when shorter than the header. */
 uint16_t DataFrameEthertype(const uint8_t *Frame, uint32_t Bytes);

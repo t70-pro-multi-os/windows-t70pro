@@ -18,6 +18,9 @@
 #define DOMAIN_BYTES            56U
 #define RX_FILTER_BYTES         68U
 #define MULTICAST_BYTES         200U
+#define CONFIG_BW_20_40M         0U
+#define CONFIG_BW_20M            1U
+#define CONFIG_BW_20_40_80M      2U
 
 static const uint8_t Channels2G[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
 static const uint8_t Channels5G[] = {36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120,
@@ -33,6 +36,7 @@ static MTK_WLAN_STATUS ParseCapability(MTK_WLAN_CORE *Core, const uint8_t *Body,
     const uint32_t Count = WlanGet16(Body);
     uint32_t Offset = 4;
     bool Phy = false;
+    Caps->MaxChannelWidth = 20;
     for (uint32_t Index = 0; Index < Count; ++Index) {
         if (Bytes - Offset < 8)
             return MtkWlanFirmwareError;
@@ -58,7 +62,16 @@ static MTK_WLAN_STATUS ParseCapability(MTK_WLAN_CORE *Core, const uint8_t *Body,
             if (Length >= 12) {
                 Phy = true;
                 Caps->Bands = (uint8_t)((1U << MtkWlanBand2G) | (Value[2] ? (1U << MtkWlanBand5G) : 0));
-                Caps->SpatialStreams = Value[4] ? Value[4] : 1;
+                /* CAP_PHY_CAP. This station drives one spatial stream. */
+                Caps->SpatialStreams = 1;
+                Caps->Ht = Value[0] == 1;
+                Caps->Vht = Caps->Ht && Value[1] == 1 && Value[2] == 1;
+                if (Value[3] <= 5 && Caps->Ht) {
+                    if (Caps->Vht && Value[3] >= 2)
+                        Caps->MaxChannelWidth = 80;
+                    else if (Value[3] >= 1)
+                        Caps->MaxChannelWidth = 40;
+                }
             }
             break;
         default:
@@ -121,7 +134,9 @@ static MTK_WLAN_STATUS DomainInfo(MTK_WLAN_CORE *Core, bool Passive, uint32_t *D
     Payload[2] = Passive;
     for (unsigned Index = 0; Index < 6; ++Index)
         memcpy(Payload + 4 + 8 * Index, Bands[Passive][Index], sizeof(Bands[Passive][Index]));
-    Payload[52] = 1;                    /* uc2G4Bandwidth: CONFIG_BW_20M */
+    Payload[52] = CONFIG_BW_20M;       /* 2.4 GHz stays at 20 MHz until OBSS coexistence is implemented */
+    Payload[53] = Core->Caps.MaxChannelWidth >= 80 ? CONFIG_BW_20_40_80M :
+                  Core->Caps.MaxChannelWidth >= 40 ? CONFIG_BW_20_40M : CONFIG_BW_20M;
     return WlanCommandPost(Core, WLAN_CMD_SET_DOMAIN_INFO, true, DOMAIN_BYTES, Detail);
 }
 
@@ -213,10 +228,24 @@ MTK_WLAN_STATUS MtkWlanSetAddress(MTK_WLAN_CORE *Core, const uint8_t Address[MTK
 MTK_WLAN_STATUS WlanSendPowerMode(MTK_WLAN_CORE *Core)
 {
     static const uint8_t Profile[] = {0 /* CAM */, 2 /* Fast_PSP */, 1 /* MAX_PSP */};
+    const MTK_WLAN_POWER_MODE Mode = Core->Link == WlanLinkConnected && Core->PortOpen &&
+                                   Core->PowerBssNotified && Core->Dtim ?
+                                   Core->PowerMode : MtkWlanPowerActive;
+    if (Mode == Core->AppliedPowerMode)
+        return MtkWlanOk;
     uint8_t *Payload = WlanCommandPayload(Core, PS_PROFILE_BYTES);
     Payload[0] = WLAN_BSS_INDEX;
-    Payload[1] = Profile[Core->Dtim ? Core->PowerMode : MtkWlanPowerActive];
-    return WlanCommandSend(Core, WLAN_CMD_POWER_SAVE_MODE, true, PS_PROFILE_BYTES, WlanWaitNone, NULL);
+    Payload[1] = Profile[Mode];
+    const MTK_WLAN_STATUS Status = WlanCommandSend(Core, WLAN_CMD_POWER_SAVE_MODE, true,
+                                                 PS_PROFILE_BYTES, WlanWaitNone, NULL);
+    if (Status == MtkWlanOk)
+        Core->AppliedPowerMode = Mode;
+    return Status;
+}
+
+MTK_WLAN_POWER_MODE MtkWlanCurrentPowerMode(const MTK_WLAN_CORE *Core)
+{
+    return Core && Core->Started ? Core->AppliedPowerMode : MtkWlanPowerActive;
 }
 
 MTK_WLAN_STATUS MtkWlanSetPowerMode(MTK_WLAN_CORE *Core, MTK_WLAN_POWER_MODE Mode)
@@ -228,7 +257,7 @@ MTK_WLAN_STATUS MtkWlanSetPowerMode(MTK_WLAN_CORE *Core, MTK_WLAN_POWER_MODE Mod
         return MtkWlanInvalid;
     Core->PowerMode = Mode;
     /* Otherwise the first beacon of the next connection sends it. */
-    return Core->Link == WlanLinkConnected && !Core->PowerSyncPending ? WlanSendPowerMode(Core) : MtkWlanOk;
+    return WlanSendPowerMode(Core);
 }
 
 /* There is no radio-off firmware command on the stock Linux path

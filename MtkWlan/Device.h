@@ -18,6 +18,8 @@
 
 #define WLAN_POOL_TAG 'nlWM'
 #define WLAN_RX_SLOTS 32U
+#define WLAN_WMM_TX_QUEUES 8U
+#define WLAN_TX_DEMUX_QUEUES (WLAN_WMM_TX_QUEUES + 1U) /* WMM TIDs plus B/M */
 #define WLAN_OUTBOX_BYTES 0x10000U
 /* Room kept for M3 completions so a full ring never loses one. */
 #define WLAN_OUTBOX_RESERVE 0x800U
@@ -80,8 +82,9 @@ typedef struct {
     NETADAPTER Adapter;             // under OutboxLock
     ULONG PortId;
     BOOLEAN CapabilitiesSet;
-    NETPACKETQUEUE TxQueue, RxQueue;
-    volatile LONG TxNotify, RxNotify;
+    NETPACKETQUEUE TxQueues[WLAN_TX_DEMUX_QUEUES], RxQueue;
+    BOOLEAN TxQueueNotify[WLAN_TX_DEMUX_QUEUES];
+    volatile LONG RxNotify;
     BOOLEAN TxKick, RxKick;         // under CoreLock
     ULONG RxHead, RxCount;          // under CoreLock
     BOOLEAN RxHeld;                 // the core waits for a free slot; under CoreLock

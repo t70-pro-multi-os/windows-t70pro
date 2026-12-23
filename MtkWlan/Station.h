@@ -148,6 +148,7 @@ typedef struct {
     uint32_t CandidateCount, CandidateIndex;
     MTK_WLAN_SSID Ssid;
     uint16_t AuthAlgorithm;         /* MTK_WLAN_AUTH_* */
+    uint8_t AllowedPhys;
     uint32_t WdiAuth, WdiUnicastCipher, WdiMulticastCipher;
     uint32_t PairwiseCipher, GroupCipher, GroupManagementCipher, Akm;
     bool Mfp;
@@ -203,6 +204,6 @@ void StationTick(STATION *Station);
 /* 802.11 data frame from the TX ring. MtkWlanOk: consumed (sent or
  * dropped); MtkWlanBusy: retry after TransmitReady. */
 MTK_WLAN_STATUS StationTransmit(STATION *Station, const uint8_t *Frame, uint32_t Bytes,
-                                uint8_t ExemptionAction, uint32_t Cookie);
+                                uint8_t ExemptionAction, uint8_t WmmInfo, uint32_t Cookie);
 
 #endif

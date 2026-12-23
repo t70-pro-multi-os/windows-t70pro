@@ -53,6 +53,9 @@ typedef struct {
 #define WLAN_EVENT_UNKNOWN_CMD          0xfeU
 #define WLAN_SCAN_IE_BYTES              600U
 #define WLAN_BSS_INDEX                  0U
+#define WLAN_RX_BA_TIDS                  8U
+#define WLAN_RX_BA_WINDOW_MAX            64U
+#define WLAN_RX_BA_MISS_TIMEOUT_US       (200U * UINT64_C(1000))
 
 typedef enum {
     WlanWaitNone = 0,
@@ -97,6 +100,36 @@ typedef struct {
     uint32_t CmdTimeouts;
 } WLAN_STATS;
 
+typedef struct {
+    MTK_WLAN_PHY Type;
+    uint8_t Width, Secondary, Center;      /* MHz, channel offset, center channel */
+    bool Qos;
+    uint8_t Edca[4][4];                    /* WMM AC parameters indexed by ACI */
+    uint8_t HtMcs, HtAmpdu, HtOp1;
+    uint16_t HtCap, HtOp2, HtOp3;
+    uint32_t VhtCap;
+    uint16_t VhtRxMcs, VhtTxMcs;
+} WLAN_ASSOC_PHY;
+
+/* Eight independent TID agreements, each bounded to the legacy 64-frame
+ * block-ack window. The slot holds one complete validated 802.3 MSDU. */
+typedef struct {
+    bool Valid;
+    uint16_t Sequence, Bytes;
+    uint32_t Flags;
+    int8_t RssiDbm;
+    bool EapolProtected;
+    uint8_t Frame[MTK_WLAN_MAX_ETH_FRAME];
+} WLAN_RX_BA_SLOT;
+
+typedef struct {
+    bool Active, Closing;
+    uint8_t Count;
+    uint16_t Start, Window;
+    uint64_t GapDeadlineUs;
+    WLAN_RX_BA_SLOT Slots[WLAN_RX_BA_WINDOW_MAX];
+} WLAN_RX_BA;
+
 struct MTK_WLAN_CORE {
     MTK_WLAN_PLATFORM Platform;
     MTK_WLAN_EVENTS Events;
@@ -128,6 +161,7 @@ struct MTK_WLAN_CORE {
     uint8_t Address[MTK_WLAN_ETH_ALEN];
     bool RadioOn;
     MTK_WLAN_POWER_MODE PowerMode;  /* wanted by the front end */
+    MTK_WLAN_POWER_MODE AppliedPowerMode; /* most recent profile sent to firmware */
 
     /* Scan */
     bool Scanning, ScanDonePending;
@@ -159,7 +193,8 @@ struct MTK_WLAN_CORE {
     uint64_t JoinDeadlineUs;    /* end of the granted channel time */
     uint64_t QualityDueUs;
     uint8_t Sends;              /* of the pending authentication/association frame */
-    bool PowerSyncPending;      /* the firmware does not know the DTIM period yet */
+    bool PowerSyncPending;      /* first-beacon power setup still pending */
+    bool PowerBssNotified;      /* NIC_PM_CONNECTED sent with the DTIM period */
     uint8_t Dtim;               /* 0: the BSS sends no TIM */
     uint8_t Erp;                /* WLAN_ERP bits the firmware works with */
     uint16_t LeaveReason;
@@ -168,6 +203,7 @@ struct MTK_WLAN_CORE {
     uint16_t SaQueryIds[WLAN_SA_QUERIES], SaQueryReason;
     uint64_t SaQueryDueUs;
     MTK_WLAN_CONNECT_REQUEST Connect;
+    WLAN_ASSOC_PHY Phy;
     uint8_t ConnectBssIes[MTK_WLAN_MAX_IES];
     uint8_t ConnectAssocIes[MTK_WLAN_MAX_ASSOC_IES];
     uint8_t AssocRequest[1536];
@@ -178,17 +214,19 @@ struct MTK_WLAN_CORE {
     uint8_t ManagementFrame[1200];
     uint8_t AssocResponse[2304];
     uint16_t TxSeq;         /* 802.11 sequence for host-built management frames */
-    uint16_t RxSequence;    /* sequence control of the last unicast data frame */
+    uint16_t RxSequence[9]; /* QoS TIDs 0-7 and the non-QoS sequence space */
+    WLAN_RX_BA RxBa[WLAN_RX_BA_TIDS];
     bool EapolProtected;    /* the AP sent its last EAPOL frame encrypted */
     uint64_t GroupPn[MTK_WLAN_GROUP_KEYS];  /* lowest acceptable packet number */
     uint32_t FragmentBytes; /* held in Fragment, 0: none */
     uint16_t FragmentSequence;
-    uint8_t FragmentSecurity;
+    uint8_t FragmentSecurity, FragmentTid;
     uint64_t FragmentPn, FragmentDeadlineUs;
     uint8_t Fragment[MTK_WLAN_MAX_ETH_FRAME];
 
     /* Data path */
     WLAN_TOKEN Tokens[WLAN_TOKENS];
+    uint8_t TokenStack[WLAN_TOKENS]; /* free indices; TokensBusy is the top/busy count */
     uint32_t TokensBusy;
 
     /* Polled RX slot taken by WlanRxTake */
@@ -271,6 +309,11 @@ MTK_WLAN_STATUS WlanWaitReady(MTK_WLAN_CORE *Core, bool On, uint32_t *Detail);
 bool WlanFirmwareReady(MTK_WLAN_CORE *Core);
 
 /* WlanConfig.c */
+bool WlanSelectAssociationPhy(MTK_WLAN_CORE *Core, const uint8_t *Ies, uint16_t Bytes, bool Response);
+unsigned WlanWriteAssociationPhy(const MTK_WLAN_CORE *Core, uint8_t *Out);
+bool WlanOwnsAssociationIe(const uint8_t *Ie);
+MTK_WLAN_STATUS WlanUpdateEdca(MTK_WLAN_CORE *Core);
+
 MTK_WLAN_STATUS WlanQueryCapability(MTK_WLAN_CORE *Core);
 MTK_WLAN_STATUS WlanDefaultConfiguration(MTK_WLAN_CORE *Core);
 MTK_WLAN_STATUS WlanConfigResponse(MTK_WLAN_CORE *Core, uint8_t Cid, uint8_t Eid,
@@ -294,6 +337,13 @@ void WlanCommandTick(MTK_WLAN_CORE *Core, uint64_t Now);
 void WlanFault(MTK_WLAN_CORE *Core, MTK_WLAN_STATUS Status, uint32_t Stage, uint32_t Detail);
 MTK_WLAN_STATUS WlanServiceRings(MTK_WLAN_CORE *Core);
 void WlanDataStop(MTK_WLAN_CORE *Core);
+void WlanRxBaReset(MTK_WLAN_CORE *Core);
+void WlanRxBaAdd(MTK_WLAN_CORE *Core, uint8_t Tid, uint16_t StartSequence, uint16_t WindowSize);
+void WlanRxBaDelete(MTK_WLAN_CORE *Core, uint8_t Tid);
+bool WlanRxBaQueue(MTK_WLAN_CORE *Core, uint8_t Tid, uint16_t Sequence,
+                   const uint8_t *Frame, uint16_t Bytes, uint32_t Flags,
+                   bool EapolProtected, int8_t RssiDbm, uint64_t NowUs);
+void WlanRxBaDrain(MTK_WLAN_CORE *Core, uint64_t NowUs);
 uint16_t WlanLowestRate(const uint8_t *Ies, uint16_t Bytes, uint8_t Band);
 #define WLAN_TX_PROTECT 1U
 #define WLAN_TX_RTS     2U  /* nicTxSetForceRts */

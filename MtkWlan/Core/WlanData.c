@@ -21,7 +21,9 @@
 #define TXD_BYTES               32U
 #define TXD_HEADROOM            64U       /* TXD + CONNAC append */
 #define TXD_ETHER_OFFSET        8U        /* (12 + 4-byte PSE header) / 2 */
-#define TXD_Q_AC1               (1U << 2) /* best effort: TC1 -> MAC queue AC1 */
+#define TXD_QUEUE_SHIFT         2U        /* TX_DESC_QUEUE_INDEX_OFFSET */
+#define TXD_TID_SHIFT           5U        /* TX_DESC_TID_OFFSET */
+#define NON_QOS_SEQUENCE        8U
 #define TXD_PORT_MCU            0x80U
 #define TXD_LONG                0x80U
 #define TXD_HF_802_11           (2U << 5)
@@ -167,6 +169,20 @@ static bool EapolUnprotected(const uint8_t *Frame, uint32_t Bytes)
     return (Frame[20] & 0x08) != 0;         /* key type: pairwise */
 }
 
+/* aucTid2ACI and aucACI2TxQIdx from gen4m que_mgt.c. */
+static const uint8_t TidToAc[] = {0, 1, 1, 0, 2, 2, 3, 3};
+static const uint8_t AcToQueue[] = {1, 0, 2, 3};
+
+static uint8_t AdmittedTid(const MTK_WLAN_CORE *Core, uint8_t Tid)
+{
+    /* The station does not create admitted traffic streams. Use the next
+     * lower access category without admission control. */
+    static const uint8_t LowerTid[] = {1, NON_QOS_SEQUENCE, 0, 4};
+    while (Tid < NON_QOS_SEQUENCE && (Core->Phy.Edca[TidToAc[Tid]][0] & 0x10U))
+        Tid = LowerTid[TidToAc[Tid]];
+    return Tid;
+}
+
 MTK_WLAN_STATUS MtkWlanTransmit(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint32_t Bytes,
                                 uint32_t Flags, uint32_t Cookie)
 {
@@ -179,6 +195,10 @@ MTK_WLAN_STATUS MtkWlanTransmit(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint3
         return MtkWlanNotReady;
     const uint16_t EtherType = (uint16_t)((Frame[12] << 8) | Frame[13]);
     const bool Eapol = EtherType == ETHERTYPE_EAPOL;
+    const uint8_t Tid = Core->Phy.Qos && !Eapol ?
+        AdmittedTid(Core, (uint8_t)((Flags & MTK_WLAN_TID_MASK) >> MTK_WLAN_TID_SHIFT)) : 0;
+    if (Tid == NON_QOS_SEQUENCE)
+        return MtkWlanUnsupported;
     if (!Core->PortOpen && !(Flags & MTK_WLAN_TX_EXEMPT))
         return MtkWlanNotReady;
     /* Protection: keys installed, unless this is an exempt or a handshake
@@ -199,20 +219,25 @@ MTK_WLAN_STATUS MtkWlanTransmit(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint3
             return Status;
         }
     }
-    uint32_t Token = 0;
-    while (Token < WLAN_TOKENS && Core->Tokens[Token].Busy)
-        ++Token;
-    if (Token == WLAN_TOKENS || WlanTxFree(Ring) == 0)
+    if (Core->TokensBusy >= WLAN_TOKENS || WlanTxFree(Ring) == 0)
         return MtkWlanBusy;
+    /* Token remains on the free-index stack until the descriptor post below
+     * succeeds. Returned reports can then push any index back out of order. */
+    const uint32_t Token = Core->TokenStack[WLAN_TOKENS - 1U - Core->TokensBusy];
+    if (Token >= WLAN_TOKENS || Core->Tokens[Token].Busy) {
+        WlanFault(Core, MtkWlanDeviceError, MtkWlanStageRunning, Token);
+        return MtkWlanDeviceError;
+    }
 
     const uint32_t Buffer = TokenOffset(Core, Token);
     const uint64_t PayloadBus = WlanBus(Core, Buffer + TXD_HEADROOM);
     memset(Head, 0, sizeof(Head));
     WlanPut16(Head, (uint16_t)(TXD_BYTES + Bytes));
     Head[2] = TXD_ETHER_OFFSET;
-    Head[3] = TXD_Q_AC1;
+    Head[3] = (uint8_t)(AcToQueue[TidToAc[Tid]] << TXD_QUEUE_SHIFT);
     Head[4] = Core->WlanIdx;
     Head[5] = (uint8_t)(TXD_LONG | (EtherType >= 0x600 ? TXD_ETHERNET_II : 0));
+    Head[6] = (uint8_t)(Tid << TXD_TID_SHIFT);
     Head[7] = (uint8_t)(Core->OwnMacIdx << 2);
     if (Eapol) {
         /* 1X frames: lowest fixed rate, no aggregation (nicTxFillMsduInfo). */
@@ -239,11 +264,13 @@ MTK_WLAN_STATUS MtkWlanTransmit(MTK_WLAN_CORE *Core, const uint8_t *Frame, uint3
 
 static void CompleteToken(MTK_WLAN_CORE *Core, uint32_t Token, MTK_WLAN_STATUS Status)
 {
-    if (Token >= WLAN_TOKENS || !Core->Tokens[Token].Busy) {
+    if (Token >= WLAN_TOKENS || !Core->Tokens[Token].Busy || !Core->TokensBusy ||
+        Core->TokensBusy > WLAN_TOKENS) {
         ++Core->Stats.RxDropped;
         return;
     }
     Core->Tokens[Token].Busy = false;
+    Core->TokenStack[WLAN_TOKENS - Core->TokensBusy] = (uint8_t)Token;
     --Core->TokensBusy;
     Core->Events.TransmitComplete(Core->Events.Context, Core->Tokens[Token].Cookie, Status);
 }
@@ -285,6 +312,7 @@ static void MsduReport(MTK_WLAN_CORE *Core, const uint8_t *Packet, uint32_t Byte
  * a lost link stay with the firmware until it reports them. */
 void WlanDataStop(MTK_WLAN_CORE *Core)
 {
+    WlanRxBaReset(Core);
     for (uint32_t Token = 0; Token < WLAN_TOKENS; ++Token)
         if (Core->Tokens[Token].Busy)
             CompleteToken(Core, Token, MtkWlanRemoved);
@@ -347,11 +375,11 @@ static void Channel(const uint8_t *Packet, MTK_WLAN_CHANNEL *Channel)
     Channel->Band = Number <= 14 ? MtkWlanBand2G : MtkWlanBand5G;
 }
 
-/* nicRxIsDuplicateFrame: without WMM all unicast data shares one entry. */
-static bool Duplicate(MTK_WLAN_CORE *Core, uint16_t Control, uint16_t Sequence)
+/* nicRxIsDuplicateFrame: a retry matches within its sequence space. */
+static bool Duplicate(MTK_WLAN_CORE *Core, uint16_t Control, uint16_t Sequence, uint8_t Tid)
 {
-    const bool Same = (Control & FC_RETRY) && Sequence == Core->RxSequence;
-    Core->RxSequence = Sequence;
+    const bool Same = (Control & FC_RETRY) && Sequence == Core->RxSequence[Tid];
+    Core->RxSequence[Tid] = Sequence;
     return Same;
 }
 
@@ -360,7 +388,7 @@ static bool Duplicate(MTK_WLAN_CORE *Core, uint16_t Control, uint16_t Sequence)
  * translated (mainline mt7615/mac.c, mt7615_mac_fill_rx); of the others the
  * payload is appended. True when Fragment holds the whole MSDU. */
 static bool Reassemble(MTK_WLAN_CORE *Core, const uint8_t *Packet, const RX_STATUS *Rx,
-                       uint32_t Bytes, uint16_t Control, uint16_t Sequence)
+                       uint32_t Bytes, uint16_t Control, uint16_t Sequence, uint8_t Tid)
 {
     const bool First = (Sequence & 0xfU) == 0;
     const uint32_t Held = First ? 0 : Core->FragmentBytes;
@@ -370,7 +398,7 @@ static bool Reassemble(MTK_WLAN_CORE *Core, const uint8_t *Packet, const RX_STAT
     Core->FragmentBytes = 0;
     if (First ? !(Packet[6] & RX_H_TRAN) :
         !Held || Sequence != Core->FragmentSequence || Security != Core->FragmentSecurity ||
-        Number != Core->FragmentPn || Now >= Core->FragmentDeadlineUs)
+        Tid != Core->FragmentTid || Number != Core->FragmentPn || Now >= Core->FragmentDeadlineUs)
         return false;
     if (Skip > Bytes || Bytes - Skip > sizeof(Core->Fragment) - Held)
         return false;
@@ -378,6 +406,7 @@ static bool Reassemble(MTK_WLAN_CORE *Core, const uint8_t *Packet, const RX_STAT
     Core->FragmentBytes = Held + Bytes - Skip;
     Core->FragmentSequence = (uint16_t)(Sequence + 1);
     Core->FragmentSecurity = Security;
+    Core->FragmentTid = Tid;
     Core->FragmentPn = Rx->Number ? Number + 1 : 0;
     if (First)
         Core->FragmentDeadlineUs = Now + RECEIVE_LIFETIME_US;
@@ -391,6 +420,192 @@ static bool Replayed(MTK_WLAN_CORE *Core, uint8_t Key, uint64_t Number)
         return true;
     Core->GroupPn[Key] = Number + 1;
     return false;
+}
+
+static WLAN_RX_BA_SLOT *RxBaSlot(WLAN_RX_BA *Ba, uint16_t Sequence)
+{
+    return &Ba->Slots[Sequence & (WLAN_RX_BA_WINDOW_MAX - 1U)];
+}
+
+/* Called with the core serialized. Packet bytes are inaccessible after each
+ * validity bit is cleared, so a teardown never wipes hundreds of KiB under
+ * the core lock. Reused slots are fully overwritten before becoming valid. */
+static void RxBaClear(WLAN_RX_BA *Ba)
+{
+    Ba->Active = Ba->Closing = false;
+    Ba->Count = 0;
+    Ba->Start = Ba->Window = 0;
+    Ba->GapDeadlineUs = 0;
+    for (unsigned Index = 0; Index < WLAN_RX_BA_WINDOW_MAX; ++Index)
+        Ba->Slots[Index].Valid = false;
+}
+
+static void RxBaDeliver(MTK_WLAN_CORE *Core, uint8_t Tid, WLAN_RX_BA_SLOT *Slot)
+{
+    const bool Eapol = (Slot->Flags & MTK_WLAN_RX_EAPOL) != 0;
+    if (Core->Link != WlanLinkConnected ||
+        (!Eapol && (!Core->PortOpen ||
+                    (Core->PairwiseKey && (Slot->Flags & MTK_WLAN_RX_UNPROTECTED))))) {
+        ++Core->Stats.RxDropped;
+        return;
+    }
+    if (Slot->Flags & MTK_WLAN_RX_EAPOL)
+        Core->EapolProtected = Slot->EapolProtected;
+    Core->RxSequence[Tid] = (uint16_t)(Slot->Sequence << 4);
+    ++Core->Stats.RxFrames;
+    Core->LastRssi = Slot->RssiDbm;
+    Core->LastRxUs = WlanNow(Core);
+    Core->Events.Receive(Core->Events.Context, Slot->Frame, Slot->Bytes, Slot->Flags);
+}
+
+static unsigned RxBaNext(const WLAN_RX_BA *Ba)
+{
+    if (!Ba->Count)
+        return WLAN_RX_BA_WINDOW_MAX;
+    unsigned Next = WLAN_RX_BA_WINDOW_MAX;
+    for (unsigned Index = 0; Index < Ba->Window; ++Index) {
+        const uint16_t Sequence = (uint16_t)((Ba->Start + Index) & 0x0fffU);
+        const WLAN_RX_BA_SLOT *Slot = &Ba->Slots[Sequence & (WLAN_RX_BA_WINDOW_MAX - 1U)];
+        if (Slot->Valid && Slot->Sequence == Sequence) {
+            Next = Index;
+            break;
+        }
+    }
+    return Next;
+}
+
+/* Drain consecutive MPDUs in receive order. A missing sequence starts the
+ * stock 200 ms reorder timer. DELBA and timer expiry move to the next held
+ * sequence and release from there. A full upper RX ring keeps the slot owned. */
+static void RxBaDrainTid(MTK_WLAN_CORE *Core, uint8_t Tid, uint64_t NowUs)
+{
+    WLAN_RX_BA *Ba = &Core->RxBa[Tid];
+    if (!Ba->Active)
+        return;
+    for (;;) {
+        WLAN_RX_BA_SLOT *Slot = RxBaSlot(Ba, Ba->Start);
+        if (Slot->Valid && Slot->Sequence == Ba->Start) {
+            if (Core->Events.ReceiveFull(Core->Events.Context)) {
+                Core->RxHeld = true;
+                return;
+            }
+            RxBaDeliver(Core, Tid, Slot);
+            Slot->Valid = false;
+            --Ba->Count;
+            Ba->Start = (uint16_t)((Ba->Start + 1U) & 0x0fffU);
+            Ba->GapDeadlineUs = 0;
+            continue;
+        }
+
+        const unsigned Next = RxBaNext(Ba);
+        if (Next == WLAN_RX_BA_WINDOW_MAX) {
+            Ba->GapDeadlineUs = 0;
+            if (Ba->Closing)
+                RxBaClear(Ba);
+            return;
+        }
+        if (Ba->Closing || (Ba->GapDeadlineUs && NowUs >= Ba->GapDeadlineUs)) {
+            Ba->Start = (uint16_t)((Ba->Start + Next) & 0x0fffU);
+            Ba->GapDeadlineUs = 0;
+            continue;
+        }
+        if (!Ba->GapDeadlineUs)
+            Ba->GapDeadlineUs = NowUs + WLAN_RX_BA_MISS_TIMEOUT_US;
+        return;
+    }
+}
+
+void WlanRxBaReset(MTK_WLAN_CORE *Core)
+{
+    if (!Core)
+        return;
+    for (unsigned Tid = 0; Tid < WLAN_RX_BA_TIDS; ++Tid)
+        RxBaClear(&Core->RxBa[Tid]);
+}
+
+void WlanRxBaAdd(MTK_WLAN_CORE *Core, uint8_t Tid, uint16_t StartSequence, uint16_t WindowSize)
+{
+    if (!Core || Tid >= WLAN_RX_BA_TIDS)
+        return;
+    WLAN_RX_BA *Ba = &Core->RxBa[Tid];
+    RxBaClear(Ba);
+    Ba->Window = WindowSize ? (WindowSize > WLAN_RX_BA_WINDOW_MAX ? WLAN_RX_BA_WINDOW_MAX : WindowSize) :
+                              WLAN_RX_BA_WINDOW_MAX;
+    Ba->Start = StartSequence & 0x0fffU;
+    Ba->Active = true;
+    Core->RxSequence[Tid] = 0xffffU;
+}
+
+void WlanRxBaDelete(MTK_WLAN_CORE *Core, uint8_t Tid)
+{
+    if (!Core || Tid >= WLAN_RX_BA_TIDS || !Core->RxBa[Tid].Active)
+        return;
+    Core->RxBa[Tid].Closing = true;
+    Core->RxBa[Tid].GapDeadlineUs = 0;
+    RxBaDrainTid(Core, Tid, WlanNow(Core));
+}
+
+void WlanRxBaDrain(MTK_WLAN_CORE *Core, uint64_t NowUs)
+{
+    if (!Core)
+        return;
+    for (uint8_t Tid = 0; Tid < WLAN_RX_BA_TIDS; ++Tid)
+        RxBaDrainTid(Core, Tid, NowUs);
+}
+
+bool WlanRxBaQueue(MTK_WLAN_CORE *Core, uint8_t Tid, uint16_t Sequence,
+                   const uint8_t *Frame, uint16_t Bytes, uint32_t Flags,
+                   bool EapolProtected, int8_t RssiDbm, uint64_t NowUs)
+{
+    if (!Core || Tid >= WLAN_RX_BA_TIDS || !Core->RxBa[Tid].Active || Core->RxBa[Tid].Closing)
+        return false;
+    WLAN_RX_BA *Ba = &Core->RxBa[Tid];
+    Sequence &= 0x0fffU;
+    if (!Frame || !Bytes || Bytes > MTK_WLAN_MAX_ETH_FRAME) {
+        ++Core->Stats.RxDropped;
+        return true;
+    }
+
+    unsigned Distance = (Sequence - Ba->Start) & 0x0fffU;
+    if (Distance >= 0x0800U) {
+        /* The sequence is behind the receive window, including a duplicate. */
+        ++Core->Stats.RxDropped;
+        return true;
+    }
+    while (Distance >= Ba->Window) {
+        WLAN_RX_BA_SLOT *Head = RxBaSlot(Ba, Ba->Start);
+        if (Head->Valid && Head->Sequence == Ba->Start) {
+            if (Core->Events.ReceiveFull(Core->Events.Context)) {
+                Core->RxHeld = true;
+                ++Core->Stats.RxDropped;
+                return true;
+            }
+            RxBaDeliver(Core, Tid, Head);
+            Head->Valid = false;
+            --Ba->Count;
+        }
+        Ba->Start = (uint16_t)((Ba->Start + 1U) & 0x0fffU);
+        --Distance;
+    }
+
+    WLAN_RX_BA_SLOT *Slot = RxBaSlot(Ba, Sequence);
+    if (Slot->Valid) {
+        if (Slot->Sequence == Sequence)
+            ++Core->Stats.RxDropped;
+        else
+            ++Core->Stats.RxDropped;
+        return true;
+    }
+    Slot->Sequence = Sequence;
+    Slot->Bytes = Bytes;
+    Slot->Flags = Flags;
+    Slot->EapolProtected = EapolProtected;
+    Slot->RssiDbm = RssiDbm;
+    memcpy(Slot->Frame, Frame, Bytes);
+    Slot->Valid = true;
+    ++Ba->Count;
+    RxBaDrainTid(Core, Tid, NowUs);
+    return true;
 }
 
 /* False for a dropped frame. */
@@ -410,15 +625,26 @@ static bool DataFrame(MTK_WLAN_CORE *Core, uint8_t *Packet, uint32_t Bytes)
         return false;
     uint8_t *Frame = Packet + Rx.Offset;
     uint32_t FrameBytes = Bytes - Rx.Offset;
-    uint16_t Control = 0, Sequence = 0;
+    const uint16_t Control = !Translated ? WlanGet16(Frame) :
+                             Rx.Header ? WlanGet16(Rx.Header) : 0;
+    const uint8_t RxTid = Packet[9] & 15U;
+    const uint8_t Tid = (Control & 0x0080U) && RxTid < 8 ? RxTid : NON_QOS_SEQUENCE;
+    const bool BaActive = Tid < WLAN_RX_BA_TIDS && Core->RxBa[Tid].Active && !Group;
+    if (BaActive && (Flags & RX_FLAG_FRAG)) {
+        /* Fragmentation and block acknowledgement share no TX/RX reorder
+         * sequence policy in 802.11n. Never deliver a fragment around BA. */
+        ++Core->Stats.RxDropped;
+        return true;
+    }
+    const bool UseReorder = BaActive && !Core->RxBa[Tid].Closing;
+    uint16_t Sequence = 0;
     if (!Group) {
-        Control = WlanGet16(Translated ? Rx.Header : Frame);
         Sequence = WlanGet16(Translated ? Rx.Header + 8 : Frame + 22);
-        if (Duplicate(Core, Control, Sequence))
+        if (!UseReorder && Duplicate(Core, Control, Sequence, Tid))
             return false;
     }
     if (Flags & RX_FLAG_FRAG) {
-        if (!Reassemble(Core, Packet, &Rx, Bytes, Control, Sequence))
+        if (!Reassemble(Core, Packet, &Rx, Bytes, Control, Sequence, Tid))
             return Core->FragmentBytes != 0;
         Frame = Core->Fragment;
         FrameBytes = Core->FragmentBytes;
@@ -427,17 +653,29 @@ static bool DataFrame(MTK_WLAN_CORE *Core, uint8_t *Packet, uint32_t Bytes)
         return false;
     }
     uint32_t Indicate = Unprotected ? MTK_WLAN_RX_UNPROTECTED : 0;
+    if (Tid < NON_QOS_SEQUENCE)
+        Indicate |= MTK_WLAN_RX_QOS | ((uint32_t)Tid << MTK_WLAN_TID_SHIFT);
     if (((Frame[12] << 8) | Frame[13]) == ETHERTYPE_EAPOL) {
         Indicate |= MTK_WLAN_RX_EAPOL;
-        Core->EapolProtected = (Control & FC_PROTECTED) != 0;   /* secCheckRxEapolPacketEncryption */
     } else if (!Core->PortOpen || (Core->PairwiseKey && Unprotected)) {
         /* Nothing but EAPOL before the port opens, and no unprotected data
          * after the key install (CFG_WIFI_SW_CIPHER_MISMATCH). */
         return false;
     }
+    const bool EapolProtected = (Control & FC_PROTECTED) != 0;
+    if (UseReorder) {
+        if (FrameBytes > MTK_WLAN_MAX_ETH_FRAME) {
+            ++Core->Stats.RxDropped;
+            return true;
+        }
+        return WlanRxBaQueue(Core, Tid, Sequence >> 4, Frame, (uint16_t)FrameBytes, Indicate,
+                             EapolProtected, Rx.Rssi, WlanNow(Core));
+    }
     if (Group && Security == RX_SECURITY_CCMP && Rx.Number &&
         Replayed(Core, Packet[4] >> 6, PacketNumber(Rx.Number)))
         return false;
+    if (Indicate & MTK_WLAN_RX_EAPOL)
+        Core->EapolProtected = EapolProtected;   /* secCheckRxEapolPacketEncryption */
     ++Core->Stats.RxFrames;
     Core->LastRssi = Rx.Rssi;
     Core->LastRxUs = WlanNow(Core);
@@ -525,7 +763,11 @@ MTK_WLAN_STATUS WlanServiceRings(MTK_WLAN_CORE *Core)
     static const unsigned TxRings[] = {WlanRingTxCmd, WlanRingTxData, WlanRingTxFwdl};
     MTK_WLAN_STATUS Status = DrainRx(Core, &Core->Rings[WlanRingRxEvent], WLAN_RX_EVENT_COUNT * 2);
     if (Status == MtkWlanOk && !Core->Faulted)
+        WlanRxBaDrain(Core, WlanNow(Core));
+    if (Status == MtkWlanOk && !Core->Faulted)
         Status = DrainRx(Core, &Core->Rings[WlanRingRxData], WLAN_RX_DATA_COUNT);
+    if (Status == MtkWlanOk && !Core->Faulted)
+        WlanRxBaDrain(Core, WlanNow(Core));
     if (Status == MtkWlanOk && !Core->Faulted)
         WlanScanDrain(Core);
     for (unsigned Index = 0; Status == MtkWlanOk && Index < sizeof(TxRings) / sizeof(TxRings[0]); ++Index)

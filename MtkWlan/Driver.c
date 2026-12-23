@@ -220,22 +220,28 @@ static VOID OutboxDrain(WLAN_DEVICE *Wlan)
 
 VOID WlanUnlockCoreAndFlush(WLAN_DEVICE *Wlan)
 {
-    NETPACKETQUEUE TxQueue = Wlan->TxKick ? Wlan->TxQueue : NULL;
+    NETPACKETQUEUE TxQueues[WLAN_TX_DEMUX_QUEUES] = {0};
     NETPACKETQUEUE RxQueue = Wlan->RxKick ? Wlan->RxQueue : NULL;
-    Wlan->TxKick = Wlan->RxKick = FALSE;
-    if (TxQueue) {
-        WdfObjectReference(TxQueue);
+    if (Wlan->TxKick) {
+        for (ULONG Index = 0; Index < RTL_NUMBER_OF(TxQueues); ++Index) {
+            if (Wlan->TxQueueNotify[Index] && Wlan->TxQueues[Index]) {
+                TxQueues[Index] = Wlan->TxQueues[Index];
+                WdfObjectReference(TxQueues[Index]);
+            }
+        }
     }
+    Wlan->TxKick = FALSE;
+    Wlan->RxKick = FALSE;
     if (RxQueue) {
         WdfObjectReference(RxQueue);
     }
     WdfSpinLockRelease(Wlan->CoreLock);
     OutboxDrain(Wlan);
-    if (TxQueue) {
-        if (InterlockedCompareExchange(&Wlan->TxNotify, 0, 0)) {
-            NetTxQueueNotifyMoreCompletedPacketsAvailable(TxQueue);
+    for (ULONG Index = 0; Index < RTL_NUMBER_OF(TxQueues); ++Index) {
+        if (TxQueues[Index]) {
+            NetTxQueueNotifyMoreCompletedPacketsAvailable(TxQueues[Index]);
+            WdfObjectDereference(TxQueues[Index]);
         }
-        WdfObjectDereference(TxQueue);
     }
     if (RxQueue) {
         if (InterlockedCompareExchange(&Wlan->RxNotify, 0, 0)) {
@@ -977,21 +983,35 @@ VOID WlanWork(WDFWORKITEM Item)
 
 typedef struct {
     WDI_CHANNEL_MAPPING_ENTRY Channels[2][MTK_WLAN_MAX_CHANNELS];
-    WDI_PHY_TYPE Phys[2][2];
-    UINT32 Width;
+    WDI_PHY_TYPE Phys[2][3];
+    UINT32 Widths[2][3];
     WIFI_BAND_INFO Bands[2];
-    WIFI_PHY_INFO PhyInfo[3];
+    WIFI_PHY_INFO PhyInfo[5];
     DOT11_AUTH_CIPHER_PAIR Unicast[6], Multicast[6], Management[2];
     RSNA_AKM_SUITE Akms[2];
 } WLAN_CAPS_STORAGE;
 
-static VOID WlanRates(WIFI_PHY_INFO *Info, WDI_PHY_TYPE Type)
+static VOID WlanRates(WIFI_PHY_INFO *Info, WDI_PHY_TYPE Type, UCHAR MaxWidth)
 {
+    Info->PhyType = Type;
+    if (Type == WDI_PHY_TYPE_HT || Type == WDI_PHY_TYPE_VHT) {
+        // One stream, MCS 0-7, long guard interval, 500 kb/s units.
+        static const UINT16 Rates[][8] = {
+            {13, 26, 39, 52, 78, 104, 117, 130},
+            {27, 54, 81, 108, 162, 216, 243, 270},
+            {58, 117, 175, 234, 351, 468, 526, 585}
+        };
+        const ULONG Widths = MaxWidth >= 80 && Type == WDI_PHY_TYPE_VHT ? 3 : MaxWidth >= 40 ? 2 : 1;
+        for (ULONG Width = 0; Width < Widths; ++Width)
+            for (ULONG Mcs = 0; Mcs < RTL_NUMBER_OF(Rates[0]); ++Mcs)
+                Info->DataRateList[Info->NumberDataRateEntries++] =
+                    (WDI_DATA_RATE_ENTRY){WDI_DATA_RATE_RX_RATE | WDI_DATA_RATE_TX_RATE, Rates[Width][Mcs]};
+        return;
+    }
     // 500 kb/s units: DSSS/CCK, then OFDM.
     static const UINT16 Rates[] = {2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108};
     const ULONG First = Type == WDI_PHY_TYPE_OFDM ? 4 : 0;
     const ULONG End = Type == WDI_PHY_TYPE_HRDSSS ? 4 : RTL_NUMBER_OF(Rates);
-    Info->PhyType = Type;
     Info->NumberDataRateEntries = End - First;
     for (ULONG Index = First; Index < End; ++Index) {
         Info->DataRateList[Index - First] =
@@ -1052,7 +1072,7 @@ static NTSTATUS WlanSetCapabilities(WLAN_DEVICE *Wlan)
         Station.DefaultKeyTableSize = 4;
         Station.WEPKeyValueMaxLength = 0;
         Station.MaxNumPerSTA = 4;
-        Station.SupportedQOSFlags = 0;                  // the core joins without WMM
+        Station.SupportedQOSFlags = DOT11_QOS_PROTOCOL_FLAG_WMM;
         Station.MFPCapable = Caps->ManagementFrameProtection ? 1 : 0;
         Station.AutoPowerSaveMode = TRUE;
         Station.NumSupportedUnicastAlgorithms = Unicast;
@@ -1093,16 +1113,24 @@ static NTSTATUS WlanSetCapabilities(WLAN_DEVICE *Wlan)
             } else {
                 S->Phys[Band][Phys++] = WDI_PHY_TYPE_OFDM;
             }
-            // The station core negotiates no HT or VHT.
-            S->Width = 20;
+            if (Caps->Ht)
+                S->Phys[Band][Phys++] = WDI_PHY_TYPE_HT;
+            if (Band == MtkWlanBand5G && Caps->Vht)
+                S->Phys[Band][Phys++] = WDI_PHY_TYPE_VHT;
+            ULONG Widths = 0;
+            S->Widths[Band][Widths++] = 20;
+            if (Band == MtkWlanBand5G && Caps->Ht && Caps->MaxChannelWidth >= 40)
+                S->Widths[Band][Widths++] = 40;
+            if (Band == MtkWlanBand5G && Caps->Vht && Caps->MaxChannelWidth >= 80)
+                S->Widths[Band][Widths++] = 80;
             Info->BandID = Band == MtkWlanBand2G ? WDI_BAND_ID_2400 : WDI_BAND_ID_5000;
             Info->BandState = TRUE;
             Info->NumValidPhyTypes = Phys;
             Info->ValidPhyTypeList = S->Phys[Band];
             Info->NumValidChannelTypes = Channels;
             Info->ValidChannelTypes = S->Channels[Band];
-            Info->NumChannelWidths = 1;
-            Info->ChannelWidthList = &S->Width;
+            Info->NumChannelWidths = Widths;
+            Info->ChannelWidthList = S->Widths[Band];
             ++BandCount;
         }
         WIFI_BAND_CAPABILITIES Bands;
@@ -1112,12 +1140,19 @@ static NTSTATUS WlanSetCapabilities(WLAN_DEVICE *Wlan)
         Status = BandCount ? WifiDeviceSetBandCapabilities(Wlan->Device, &Bands) : STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if (Status == STATUS_SUCCESS) {
-        static const WDI_PHY_TYPE Types[] = {WDI_PHY_TYPE_HRDSSS, WDI_PHY_TYPE_ERP, WDI_PHY_TYPE_OFDM};
-        for (ULONG Index = 0; Index < RTL_NUMBER_OF(Types); ++Index) {
-            if (Caps->Bands & (1U << (Types[Index] == WDI_PHY_TYPE_OFDM ? MtkWlanBand5G : MtkWlanBand2G))) {
-                WlanRates(&S->PhyInfo[PhyCount++], Types[Index]);
-            }
+        if (Caps->Bands & (1U << MtkWlanBand2G)) {
+            WlanRates(&S->PhyInfo[PhyCount++], WDI_PHY_TYPE_HRDSSS, 20);
+            WlanRates(&S->PhyInfo[PhyCount++], WDI_PHY_TYPE_ERP, 20);
         }
+        if (Caps->Bands & (1U << MtkWlanBand5G))
+            WlanRates(&S->PhyInfo[PhyCount++], WDI_PHY_TYPE_OFDM, 20);
+
+        // HT and VHT are PHY-wide entries shared by both bands. WDI_PHY_CAPABILITIES
+        // has five entries here: DSSS, ERP, OFDM, HT and VHT.
+        if (Caps->Ht)
+            WlanRates(&S->PhyInfo[PhyCount++], WDI_PHY_TYPE_HT, Caps->MaxChannelWidth);
+        if (Caps->Vht)
+            WlanRates(&S->PhyInfo[PhyCount++], WDI_PHY_TYPE_VHT, Caps->MaxChannelWidth);
         WIFI_PHY_CAPABILITIES Phy;
         WIFI_PHY_CAPABILITIES_INIT(&Phy);
         Phy.NumPhyTypes = PhyCount;
@@ -1363,6 +1398,9 @@ NTSTATUS WlanCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *Init)
     NET_ADAPTER_DATAPATH_CALLBACKS Datapath;
     NET_ADAPTER_DATAPATH_CALLBACKS_INIT(&Datapath, WlanCreateTxQueue, WlanCreateRxQueue);
     NetAdapterInitSetDatapathCallbacks(Init, &Datapath);
+    WIFI_ADAPTER_TX_DEMUX WmmDemux;
+    WIFI_ADAPTER_TX_WMMINFO_DEMUX_INIT(&WmmDemux);
+    WifiAdapterInitAddTxDemux(Init, &WmmDemux);
     WDF_OBJECT_ATTRIBUTES Attributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, WLAN_ADAPTER);
     Attributes.EvtCleanupCallback = WlanAdapterCleanup;
@@ -1386,13 +1424,13 @@ NTSTATUS WlanCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *Init)
     NetAdapterSetPermanentLinkLayerAddress(Adapter, &Address);
     NetAdapterSetCurrentLinkLayerAddress(Adapter, &Address);
 
-    // 802.11a/g is the fastest link the station core negotiates.
+    // One stream at VHT80 MCS7 with a long guard interval.
     NET_ADAPTER_LINK_LAYER_CAPABILITIES LinkLayer;
-    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&LinkLayer, 54000000ULL, 54000000ULL);
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&LinkLayer, 292500000ULL, 292500000ULL);
     NetAdapterSetLinkLayerCapabilities(Adapter, &LinkLayer);
     NetAdapterSetLinkLayerMtuSize(Adapter, 1500);
     NET_ADAPTER_TX_CAPABILITIES Tx;
-    NET_ADAPTER_TX_CAPABILITIES_INIT(&Tx, 1);
+    NET_ADAPTER_TX_CAPABILITIES_INIT(&Tx, WLAN_TX_DEMUX_QUEUES);
     NET_ADAPTER_RX_CAPABILITIES Rx;
     NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&Rx, 2048, 1);
     NetAdapterSetDataPathCapabilities(Adapter, &Tx, &Rx);
@@ -1480,6 +1518,7 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         TimerAttributes.ExecutionLevel = WdfExecutionLevelDispatch;
         WDF_TIMER_CONFIG Timer;
         WDF_TIMER_CONFIG_INIT_PERIODIC(&Timer, WlanRecordTimer, WLAN_RECORD_MS);
+        Timer.TolerableDelay = TolerableDelayUnlimited;
         Timer.AutomaticSerialization = FALSE;
         Status = WdfTimerCreate(&Timer, &TimerAttributes, &Wlan->RecordTimer);
     }

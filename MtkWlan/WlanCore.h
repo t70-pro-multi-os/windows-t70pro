@@ -154,6 +154,8 @@ typedef struct {
     uint8_t Bands;              /* bit (1 << MTK_WLAN_BAND) */
     uint8_t SpatialStreams;
     bool Sae, ManagementFrameProtection, Gcmp;
+    bool Ht, Vht;
+    uint8_t MaxChannelWidth;       /* MHz from CAP_PHY_CAP, capped at 80 */
     uint8_t MaxScanSsids;
     uint16_t MaxScanIeBytes;
     uint16_t ChannelCount;
@@ -202,10 +204,19 @@ typedef struct {
 #define MTK_WLAN_AKM_PSK MTK_WLAN_SUITE(2)
 #define MTK_WLAN_AKM_SAE MTK_WLAN_SUITE(8)
 
+typedef enum {
+    MtkWlanPhyDsss = 1U << 0,
+    MtkWlanPhyErp  = 1U << 1,
+    MtkWlanPhyOfdm = 1U << 2,
+    MtkWlanPhyHt   = 1U << 3,
+    MtkWlanPhyVht  = 1U << 4
+} MTK_WLAN_PHY;
+
 typedef struct {
     uint8_t Bssid[MTK_WLAN_ETH_ALEN];
     MTK_WLAN_CHANNEL Channel;
     MTK_WLAN_SSID Ssid;
+    uint8_t AllowedPhys;                  /* MTK_WLAN_PHY bits, zero for any */
     int8_t RssiDbm;
     uint16_t BeaconInterval, Capability;
     const uint8_t *BssIes;                  /* IEs of the selected beacon/probe response */
@@ -233,6 +244,9 @@ typedef struct {
     MTK_WLAN_PHASE FailedPhase;
     uint16_t StatusCode;                    /* 802.11 status from the peer, if any */
     uint16_t AssociationId;
+    MTK_WLAN_PHY Phy;
+    uint8_t ChannelWidth;                  /* MHz */
+    bool Qos;
     uint8_t Bssid[MTK_WLAN_ETH_ALEN];
     const uint8_t *RequestFrame;            /* association request as sent */
     uint16_t RequestBytes;
@@ -260,6 +274,10 @@ typedef enum {
 /* Receive flags. */
 #define MTK_WLAN_RX_EAPOL 0x1U          /* ethertype 0x888e */
 #define MTK_WLAN_RX_UNPROTECTED 0x2U    /* arrived without encryption */
+#define MTK_WLAN_RX_QOS 0x4U            /* received QoS data */
+/* TID bits in TX and RX flags. */
+#define MTK_WLAN_TID_SHIFT 4U
+#define MTK_WLAN_TID_MASK (7U << MTK_WLAN_TID_SHIFT)
 /* Transmit flags. */
 #define MTK_WLAN_TX_EXEMPT 0x1U         /* send before keys (EAPOL), unencrypted */
 
@@ -340,6 +358,7 @@ MTK_WLAN_STATUS MtkWlanSetAddress(MTK_WLAN_CORE *Core, const uint8_t Address[MTK
 MTK_WLAN_STATUS MtkWlanSetRadio(MTK_WLAN_CORE *Core, bool On);
 /* For this and later connections. */
 MTK_WLAN_STATUS MtkWlanSetPowerMode(MTK_WLAN_CORE *Core, MTK_WLAN_POWER_MODE Mode);
+MTK_WLAN_POWER_MODE MtkWlanCurrentPowerMode(const MTK_WLAN_CORE *Core);
 MTK_WLAN_STATUS MtkWlanSetReceiveFilter(MTK_WLAN_CORE *Core, uint32_t Filter);
 MTK_WLAN_STATUS MtkWlanSetMulticastList(MTK_WLAN_CORE *Core, const uint8_t *Addresses, uint32_t Count);
 
