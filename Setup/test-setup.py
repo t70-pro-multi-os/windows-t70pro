@@ -172,7 +172,7 @@ remove = (HERE / 'WoaUpdate' / 'Remove-Old.ps1').read_text()
 stage = (HERE / 'WoaUpdate' / 'Stage-Set.ps1').read_text(encoding='utf-8-sig')
 assert '!' not in update and 'EnableDelayedExpansion' not in update
 assert 'set "HERE=%~dp0"' in update and 'DisableDelayedExpansion' in update
-assert update.count('-File "%HERE%Stage-Set.ps1"') == 1
+assert update.count('-File "%HERE%Start-T70Admin.ps1" -Tool Stage-Set') == 1
 assert 'set "RC=%errorlevel%"' in update and 'exit /b %RC%' in update
 repair_start = stage.index('function Repair-RadioBindings')
 repair_end = stage.index('function Load-SetApi', repair_start)
@@ -185,7 +185,8 @@ for text in (update, stage_only, remove):
 # does so for present Code 28 devices using Windows driver ranking.
 assert '"/repair-radios" set "T70INSTALLMODE=-RepairRadios"' in update
 # An unattended run waits for no key.
-assert [l for l in update.splitlines() if 'pause' in l] == ['if /i not "%~1"=="/quiet" if /i not "%~2"=="/quiet" pause']
+assert 'pause' not in update and '-WaitForKey' in update
+assert all(f'if /i "%~{n}"=="/quiet" set "T70WAIT="' in update for n in (1, 2))
 assert stage.count('Repair-RadioBindings $infs $flat $sys') == 1
 before('certutil.exe', 'Repair-RadioBindings $infs $flat $sys', stage)
 assert "if ($RepairRadios) {\n            Repair-RadioBindings" in stage
@@ -228,7 +229,7 @@ watch = stage[stage.index('function Stop-WatchdogTrace'):stage.index('function S
 assert "OpenSubKey('SYSTEM\\CurrentControlSet\\Control\\WMI\\GlobalLogger')" in watch
 before("-notlike '*\\T70Pro-Watchdog.etl'", "'Disable-T70Debug.ps1'", watch)
 assert 'Disable-T70Debug.cmd로 끌 수 있습니다' in watch and 'SetValue(' not in watch
-assert '-File "%~dp0Enable-T70Debug.ps1"\n' in (HERE / 'WoaUpdate/Enable-T70Debug.cmd').read_text()
+assert '-File "%~dp0Start-T70Admin.ps1" -Tool Enable-T70Debug -WaitForKey\n' in (HERE / 'WoaUpdate/Enable-T70Debug.cmd').read_text()
 # Enabling starts from the saved original values, so no mode leaves flags behind.
 enable = (HERE / 'WoaUpdate/Enable-T70Debug.ps1').read_text()
 before("'Disable-T70Debug.ps1')", '$Snapshot = [pscustomobject]', enable)
@@ -263,7 +264,7 @@ assert 'Mt6789GuardOverride' not in trial and stage.count('SetValue(') == 2
 assert trial.count('SetValue(') == dumps.count('SetValue(') == 1
 assert stage.count('Set-GpuTrial @{}') == 1 and 'Set-GpuTrial @{}' in stage[stage.index('function Confirm-Graphics'):]
 assert '"/confirm-graphics" set "T70INSTALLMODE=-ConfirmGraphics"' in update
-assert (HERE / 'WoaUpdate/Confirm-Graphics.cmd').read_text().endswith('\ncall "%~dp0Install.cmd" /confirm-graphics\n')
+assert (HERE / 'WoaUpdate/Confirm-Graphics.cmd').read_text().endswith('\n"%~dp0Install.cmd" /confirm-graphics\n')
 
 # The opt-in display fallback targets only the recorded GPU instance and its
 # undo is limited to a disable made by the helper.

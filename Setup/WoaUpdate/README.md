@@ -1,8 +1,11 @@
 # WoaUpdate
 
-Run `Install.cmd` as administrator from the single `C:\WoaUpdate` folder.
+Double-click `Install.cmd` in `C:\WoaUpdate`. Windows asks for administrator approval when needed.
+Graphics confirmation, diagnostics, display restore and driver removal use
+the same prompt. Cancel to stop before any changes. An elevated console
+runs the commands directly. `Stage-Set.ps1 -VerifyOnly` runs without elevation.
 
-It first prints the name of the set from `Set.txt`, the folder it runs from and
+The installer first prints the name of the set from `Set.txt`, the folder it runs from and
 one line per package with the version in the set and the newest version of the
 same INF in the driver store, then how many packages are new, newer, the same
 or older. Windows selects the most recent `DriverVer` date, then the highest
@@ -13,9 +16,10 @@ is newer or not installed yet, the run stops before it changes anything.
 Otherwise it goes on and names the drivers that stay as they are;
 `/repair-radios` always goes on. To go back to an older set on purpose, first
 remove the newer packages with `pnputil /delete-driver oemNN.inf /uninstall`;
-the table shows the `oemNN.inf` names. There is no question to answer in any
-case. At the end the window waits for a key; `/quiet` as the last argument
-skips that for an unattended run. The exit code is 0 only on success.
+the table shows the `oemNN.inf` names. The window waits for a key at the
+end. Use `/quiet` as the last argument to skip that pause. UAC still
+applies. Run unattended jobs from an elevated process. The exit code
+is 0 on success and 1223 when you cancel the Windows prompt.
 
 `Logs\install-<time>.log` in the same folder keeps all of this and ends with a
 line that names the set and the result.
@@ -23,24 +27,24 @@ line that names the set and the result.
 ## Mali framebuffer copy trial
 
 For full-screen flicker with maliwddm running on the T70 Pro, run
-`Use-T70Copy.cmd` as administrator and restart. It selects the driver's
+`Use-T70Copy.cmd` and restart. It selects the driver's
 `ScanOut=0` mode, leaving the GPU enabled. Mode 0 copies frames into the
 firmware framebuffer and keeps the panel's source address fixed. Copying
 can cost performance or show tearing. Run the command again after restart
 to check the last mode recorded by the driver. 0 means copy.
 
-Run `Restore-T70ScanOut.cmd` as administrator and restart to restore the
+Run `Restore-T70ScanOut.cmd` and restart to restore the
 previous value, including the default when no value existed. Neither
 command stages a driver or changes the boot image. The installer does
 not run these commands.
 
 ## Microsoft Basic Display fallback
 
-Run `Use-BasicDisplay.cmd` as administrator to disable only the Mali display
+Run `Use-BasicDisplay.cmd` to disable only the Mali display
 device, `ACPI\HANA678E\0`. Windows can then use its Microsoft Basic Display
 driver with the UEFI framebuffer. Restart Windows after the command.
 
-Run `Restore-T70Gpu.cmd` as administrator to undo this helper's disable and
+Run `Restore-T70Gpu.cmd` to undo this helper's disable and
 restore the installed Mali driver. Restart Windows after restoring it. The
 restore command only enables the exact device when this helper recorded that
 it disabled it. If Windows reports that the restore needs a restart, restart
@@ -60,7 +64,7 @@ support the reversible device operation.
 Installing a set does not turn on boot tracing. If it is already on, the
 installer says so.
 
-`Enable-T70Debug.cmd`, run as administrator, records `DbgPrint` and
+`Enable-T70Debug.cmd` records `DbgPrint` and
 `DbgPrintEx` output from the IHV driver categories in an ETW file from the next
 boot, including trace-level messages. The default file is a 16 MB circular log
 with at most two boot files; existing GlobalLogger file settings are preserved.
@@ -69,8 +73,7 @@ For watchdog delays, run `Enable-T70Watchdog.cmd` instead. It keeps two 128 MB
 circular ETLs with DPC, ISR, scheduler, image load, registry and disk I/O
 events on the same timeline as the driver prints.
 
-After the failed start or the delay, run `Collect-T70Debug.cmd` as
-administrator before restarting. It stops and flushes the kernel trace, copies
+After the failed start or the delay, run `Collect-T70Debug.cmd` before restarting. It stops and flushes the kernel trace, copies
 the ETL, converts it to XML, and exports the driver records from the registry,
 the System and Application logs, the PnP watchdog events, a list of existing
 dumps and the SetupAPI log. `SignInAndWireless.txt` puts recent sign-in,
@@ -133,7 +136,7 @@ old count. maliwddm counts its starts there and refuses the third, and Windows
 draws on its basic display driver again. The same version keeps its count.
 
 1. Run `Install.cmd` and choose Restart, not Shut down.
-2. If the picture is good, run `Confirm-Graphics.cmd` as administrator on that
+2. If the picture is good, run `Confirm-Graphics.cmd` on that
    desktop. Nothing ends the trial by itself: without this the driver stops at
    its third start, however well it ran.
 3. If the panel stays dark for a few minutes, hold the power button for 10

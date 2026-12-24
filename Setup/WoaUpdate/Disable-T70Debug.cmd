@@ -2,8 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-"%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0Disable-T70Debug.ps1"
+"%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0Start-T70Admin.ps1" -Tool Disable-T70Debug -WaitForKey
 set "RC=%errorlevel%"
 if not "%RC%"=="0" echo Debug trace restore failed with exit code %RC%.
-pause
 exit /b %RC%

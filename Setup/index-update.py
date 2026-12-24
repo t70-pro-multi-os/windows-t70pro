@@ -9,7 +9,7 @@ import shutil
 
 
 # The launcher, its helpers and the opt-in debug tools of every update folder.
-TEMPLATE = ("Install.cmd", "Confirm-Graphics.cmd", "README.md", "Remove-Old.ps1", "Stage-Set.ps1",
+TEMPLATE = ("Start-T70Admin.ps1", "Install.cmd", "Confirm-Graphics.cmd", "README.md", "Remove-Old.ps1", "Stage-Set.ps1",
             "Enable-T70Debug.cmd", "Enable-T70Debug.ps1", "Enable-T70Watchdog.cmd",
             "Collect-T70Debug.cmd", "Collect-T70Debug.ps1",
             "Disable-T70Debug.cmd", "Disable-T70Debug.ps1",

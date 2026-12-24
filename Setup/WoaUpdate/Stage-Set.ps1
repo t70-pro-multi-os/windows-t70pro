@@ -1,8 +1,12 @@
 ﻿# SPDX-License-Identifier: BSD-2-Clause-Patent
-# Run from Install.cmd in an elevated, native Windows PowerShell session.
+# Install.cmd selects native Windows PowerShell. Verification alone needs no UAC.
 [CmdletBinding()]
 param([switch]$VerifyOnly, [switch]$RepairRadios, [switch]$ConfirmGraphics, [switch]$Check, [string]$Report)
 $ErrorActionPreference = 'Stop'
+if (-not $VerifyOnly) {
+    $elevation = & (Join-Path $PSScriptRoot 'Start-T70Admin.ps1') -Tool Stage-Set -IfNeeded @PSBoundParameters
+    if ($null -ne $elevation) { exit $elevation }
+}
 $script:log = $null
 $setName = '확인 안 됨'
 $flat = $null
@@ -627,10 +631,6 @@ public static class T70DriverSet
 try {
     if (@($VerifyOnly, $RepairRadios, $ConfirmGraphics, $Check | Where-Object { $_ }).Count -gt 1) { throw '실행 모드는 하나만 고를 수 있습니다.' }
     if (-not $VerifyOnly) {
-        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            throw '관리자 권한으로 실행해 주세요.'
-        }
         $build = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber).CurrentBuildNumber
         if ([int]$build -lt 16299 -or -not [Environment]::Is64BitProcess) {
             throw '재시작 설치를 지원하는 64비트 윈도우에서 실행해 주세요.'

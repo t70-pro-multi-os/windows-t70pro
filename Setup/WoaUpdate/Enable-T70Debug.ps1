@@ -2,10 +2,11 @@
 # Configure the Global Logger for the next boot.
 # The registry values are saved first so Disable-T70Debug.ps1 can restore them.
 #requires -Version 5.1
-#requires -RunAsAdministrator
 [CmdletBinding()]
 param([switch]$Watchdog)
 $ErrorActionPreference = 'Stop'
+$elevation = & (Join-Path $PSScriptRoot 'Start-T70Admin.ps1') -Tool Enable-T70Debug -IfNeeded @PSBoundParameters
+if ($null -ne $elevation) { exit $elevation }
 
 $GlobalPath = 'SYSTEM\CurrentControlSet\Control\WMI\GlobalLogger'
 $FilterPath = 'SYSTEM\CurrentControlSet\Control\Session Manager\Debug Print Filter'

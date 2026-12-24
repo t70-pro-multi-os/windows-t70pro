@@ -7,6 +7,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$elevation = & (Join-Path $PSScriptRoot 'Start-T70Admin.ps1') -Tool Set-T70Display -IfNeeded @PSBoundParameters
+if ($null -ne $elevation) { exit $elevation }
 $GpuInstanceId = 'ACPI\HANA678E\0'
 $GpuClassGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'
 $BasicInstanceId = 'ROOT\BasicDisplay\0000'
@@ -14,12 +16,6 @@ $BasicClassGuid = '{4d36e97d-e325-11ce-bfc1-08002be10318}'
 $MarkerDirectory = Join-Path $env:ProgramData 'T70Pro'
 $MarkerPath = Join-Path $MarkerDirectory 'BasicDisplay-HANA678E.txt'
 $PnpUtil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
-
-$Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$Principal = New-Object Security.Principal.WindowsPrincipal($Identity)
-if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Run this command as administrator.'
-}
 
 $Build = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber).CurrentBuildNumber
 if ([int]$Build -lt 19041) {

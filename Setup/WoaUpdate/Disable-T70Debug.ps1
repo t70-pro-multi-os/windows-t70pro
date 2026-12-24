@@ -4,8 +4,11 @@
 # values; then only Start is cleared, which keeps the session from starting
 # (MSDN "Configuring and Starting the Global Logger Session").
 #requires -Version 5.1
-#requires -RunAsAdministrator
+[CmdletBinding()]
+param()
 $ErrorActionPreference = 'Stop'
+$elevation = & (Join-Path $PSScriptRoot 'Start-T70Admin.ps1') -Tool Disable-T70Debug -IfNeeded @PSBoundParameters
+if ($null -ne $elevation) { exit $elevation }
 $BackupFile = Join-Path $env:ProgramData 'T70Pro\DebugTrace\RegistryBefore.json'
 cmd.exe /d /c 'logman stop "NT Kernel Logger" -ets >nul 2>&1'
 $Root = [Microsoft.Win32.Registry]::LocalMachine

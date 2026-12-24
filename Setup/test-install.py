@@ -84,8 +84,6 @@ foreach ($path in $state.registry.Keys) {
 }
 $global:Calls = @()
 $global:Answers = $state
-$FakePrincipal = [PSCustomObject]@{ Admin = [bool]$state.admin }
-$FakePrincipal | Add-Member ScriptMethod IsInRole { param($Role) $this.Admin }
 function Get-ItemProperty { [PSCustomObject]@{ CurrentBuildNumber = '26100' } }
 function Get-WindowsDriver([switch]$Online) {
     $global:Calls += 'list the driver store'
@@ -154,12 +152,11 @@ DriverVer = {version}
 def powershell(script):
     """A script of the set with HKLM and the administrator test replaced by the stand-ins."""
     text = (SET / script).read_text(encoding='utf-8-sig').replace('\r\n', '\n')
-    text = text.replace('[Microsoft.Win32.Registry]::LocalMachine', '$Registry').replace('#requires -RunAsAdministrator\n', '')
+    text = text.replace('[Microsoft.Win32.Registry]::LocalMachine', '$Registry')
     if script == 'Stage-Set.ps1':
-        principal = 'New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())'
         main = 'try {\n    if (@($VerifyOnly,'
-        assert text.count(principal) == 1 and text.count(main) == 1
-        text = text.replace(principal, '$FakePrincipal').replace(main, STAND_INS + main)
+        assert text.count(main) == 1
+        text = text.replace(main, STAND_INS + main)
     return text
 
 
@@ -180,6 +177,9 @@ class InstallTests(unittest.TestCase):
             stub.chmod(0o755)
         for name in ('Stage-Set.ps1', 'Disable-T70Debug.ps1', 'Enable-T70Debug.ps1'):
             (self.set / name).write_text(powershell(name))
+        # Stub the privilege boundary only. test-admin.py exercises the broker.
+        (self.set / 'Start-T70Admin.ps1').write_text(
+            "if (-not $global:Answers.admin) { return 740 }\n")
         (self.base / 'runner.ps1').write_text(RUNNER)
         (self.set / 'Set.txt').write_text('Set: t70-test\n')
         for name in ('Remove-Old.ps1', 'Remove.txt', 'Certs/T70Pro-Setup-Test-CA.cer', 'Certs/T70Pro-Setup-Test-Publisher.cer'):
@@ -415,11 +415,15 @@ class InstallTextTests(unittest.TestCase):
         lines = (SET / 'Install.cmd').read_bytes().decode('ascii').split('\r\n')
         self.assertIn('if /i "%~1"=="/check" set "T70INSTALLMODE=-Check"', lines)
         # Nothing waits for a key with /quiet, and the exit code is PowerShell's.
-        self.assertEqual([l for l in lines if 'pause' in l], ['if /i not "%~1"=="/quiet" if /i not "%~2"=="/quiet" pause'])
+        self.assertFalse(any('pause' in l.lower() for l in lines))
+        self.assertIn('set "T70WAIT=-WaitForKey"', lines)
+        for i in (1, 2):
+            self.assertIn(f'if /i "%~{i}"=="/quiet" set "T70WAIT="', lines)
+        self.assertTrue(any('-Tool Stage-Set %T70INSTALLMODE% %T70WAIT%' in l for l in lines))
         # A check that finds an old driver says so itself; the advice on the boot image is for a failed install.
-        self.assertIn('if not "%RC%"=="0" if not "%T70INSTALLMODE%"=="-Check" echo FAILED. Do not flash a new boot image.', lines)
+        self.assertIn('if not "%RC%"=="0" if not "%RC%"=="1223" if not "%T70INSTALLMODE%"=="-Check" echo FAILED. Do not flash a new boot image.', lines)
         self.assertEqual([l for l in lines if 'choice' in l.lower() or 'set /p' in l.lower()], [])
-        self.assertIn(' -NonInteractive ', next(l for l in lines if 'Stage-Set.ps1' in l))
+        self.assertIn(' -NonInteractive ', next(l for l in lines if 'Start-T70Admin.ps1' in l))
         self.assertEqual(lines[-2:], ['exit /b %RC%', ''])
 
     def test_collector_ends_the_watchdog_trace_and_writes_the_check(self):

@@ -5,6 +5,8 @@ param([Parameter(Mandatory)][string]$ListFile, [Parameter(Mandatory)][string]$Lo
 # package is not deleted, so that Install.cmd reports the failure; a listed
 # name that is not in the store is already gone.
 $ErrorActionPreference = 'Stop'
+$elevation = & (Join-Path $PSScriptRoot 'Start-T70Admin.ps1') -Tool Remove-Old -IfNeeded @PSBoundParameters
+if ($null -ne $elevation) { exit $elevation }
 $failed = $false
 try {
     $names = @(Get-Content -LiteralPath $ListFile |

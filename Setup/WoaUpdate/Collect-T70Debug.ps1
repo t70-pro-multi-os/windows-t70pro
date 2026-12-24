@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Stop and collect the Global Logger trace, the Windows logs and the driver records.
 #requires -Version 5.1
-#requires -RunAsAdministrator
+[CmdletBinding()]
+param()
 $ErrorActionPreference = 'Stop'
+$elevation = & (Join-Path $PSScriptRoot 'Start-T70Admin.ps1') -Tool Collect-T70Debug -IfNeeded @PSBoundParameters
+if ($null -ne $elevation) { exit $elevation }
 
 $OutputRoot = Join-Path $env:SystemDrive 'T70Debug'
 $OutputDirectory = Join-Path $OutputRoot (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
