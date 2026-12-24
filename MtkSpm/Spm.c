@@ -547,9 +547,84 @@ static VOID NTAPI SpmMfgDereference(PVOID Context) {
     SpmUnlock(S,STATUS_SUCCESS);
     Life.Dereference(Life.Context);
 }
-NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *S,MTK_MFG_POWER_INTERFACE *Out) {
+/* MFGPLL's FHCTL registers (hopper 6) in APMIXEDSYS, and the shared block.
+   Offsets per MT6789-POWER.md, "What SPM0 has to add". The slope registers
+   in +0xE00..+0xE14 are left as the firmware configured them: the stock
+   slope 0x6003c97 belongs to two of those slots, this file cannot tell
+   them apart, and a slope write to the wrong one would corrupt an
+   unrelated APMIXEDSYS register. */
+#define SPM_FHCTL_HP_EN        0xE00u
+#define SPM_FHCTL_MFG_CFG      0xEB4u
+#define SPM_FHCTL_MFG_DDS      0xEBCu
+#define SPM_FHCTL_MFG_DVFS     0xEC0u
+#define SPM_FHCTL_MFG_MON      0xEC4u
+#define SPM_MFGPLL_CON0        0x268u
+#define SPM_MFGPLL_CON1        0x26cu
+#define SPM_MFGPLL_CON3        0x274u
+#define SPM_FHCTL_DDS_MASK     0x3fffffu
+#define SPM_FHCTL_TGL_ORG      0x80000000u
+#define SPM_FHCTL_DVFS_TRI     0x80000000u
+#define SPM_FHCTL_PCWCHG       0x80000000u
+#define SPM_FHCTL_SFSTRX_EN    0x00000004u
+#define SPM_FHCTL_FHCTLX_EN    0x00000001u
+#define SPM_MFG_HOPPER_MFGPLL  6u
+
+/* clk-fhctl-ap.c ap_hopping_v1: DDS synced to CON1's PCW, the DVFS stopper
+   and hopping control enabled in CFG, the hopper taken in HP_EN, the new
+   PCW with the DVFS trigger, MON polled until it reads it (1 ms), CON1
+   written back, the hopper released. No relock, no mux or post-divider
+   change. Runs between Enter and Leave on the entering thread, under the
+   provider mutex the Enter is holding. */
+static NTSTATUS NTAPI SpmMfgPllHop(PVOID Context,ULONGLONG Token,ULONG Pcw) {
+    MTK_SPM_PROVIDER *S=Context;
+    NTSTATUS Result=SpmLock(S);
+    if(Result!=STATUS_SUCCESS)return Result;
+    if(!SpmMfgEntered(S,Token) || Pcw>SPM_FHCTL_DDS_MASK ||
+       !S->Mappings[MtkMfgPowerApmixed])
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    volatile ULONG *Apmixed=(volatile ULONG *)((UCHAR *)S->Mappings[MtkMfgPowerApmixed]);
+    ULONG Con0=READ_REGISTER_ULONG(Apmixed+SPM_MFGPLL_CON0/4);
+    ULONG Con3=READ_REGISTER_ULONG(Apmixed+SPM_MFGPLL_CON3/4);
+    /* Powered, enabled and not isolated: an out-of-contract hop is refused
+       before anything moves. */
+    if(!(Con0&1u) || !(Con3&1u) || (Con3&2u))
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    ULONG64 VcoKhz=(26000ULL*Pcw)>>14;
+    if(VcoKhz<1500000ull || VcoKhz>3800000ull)
+        return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    volatile ULONG *Cfg=Apmixed+SPM_FHCTL_MFG_CFG/4;
+    /* 1. sync CON1's PCW into the FHCTL DDS. */
+    WRITE_REGISTER_ULONG(Apmixed+SPM_FHCTL_MFG_DDS/4,
+        (READ_REGISTER_ULONG(Apmixed+SPM_MFGPLL_CON1/4)&SPM_FHCTL_DDS_MASK)|SPM_FHCTL_TGL_ORG);
+    /* 2. enable the DVFS stopper and hopping control on this hopper. */
+    WRITE_REGISTER_ULONG(Cfg,READ_REGISTER_ULONG(Cfg)|SPM_FHCTL_SFSTRX_EN|SPM_FHCTL_FHCTLX_EN);
+    /* 3. switch MFGPLL to hopping control. */
+    volatile ULONG *HpEn=Apmixed+SPM_FHCTL_HP_EN/4;
+    WRITE_REGISTER_ULONG(HpEn,READ_REGISTER_ULONG(HpEn)|(1u<<SPM_MFG_HOPPER_MFGPLL));
+    /* 4. the target PCW with the DVFS trigger. */
+    WRITE_REGISTER_ULONG(Apmixed+SPM_FHCTL_MFG_DVFS/4,Pcw|SPM_FHCTL_DVFS_TRI);
+    /* 4.1 the DDS monitor reads the target within 1 ms. */
+    ULONG Mon=0;
+    BOOLEAN Reached=FALSE;
+    for(ULONG Us=0;Us<1000;Us+=10) {
+        Mon=READ_REGISTER_ULONG(Apmixed+SPM_FHCTL_MFG_MON/4);
+        if((Mon&SPM_FHCTL_DDS_MASK)==Pcw){Reached=TRUE;break;}
+        KeStallExecutionProcessor(10);
+    }
+    NTSTATUS Status=Reached?STATUS_SUCCESS:STATUS_IO_TIMEOUT;
+    /* 5. CON1 carries the PCW the hardware landed on. */
+    ULONG Con1=READ_REGISTER_ULONG(Apmixed+SPM_MFGPLL_CON1/4);
+    Con1=(Con1&~SPM_FHCTL_DDS_MASK)|(Mon&SPM_FHCTL_DDS_MASK)|SPM_FHCTL_PCWCHG;
+    WRITE_REGISTER_ULONG(Apmixed+SPM_MFGPLL_CON1/4,Con1);
+    /* 6. back to APMIXEDSYS control. */
+    WRITE_REGISTER_ULONG(HpEn,READ_REGISTER_ULONG(HpEn)&~(1u<<SPM_MFG_HOPPER_MFGPLL));
+    return SpmUnlock(S,Status);
+}
+
+NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *S,MTK_MFG_POWER_INTERFACE *Out,ULONG Size,BOOLEAN WithHop) {
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
-    if(!SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+    if(Size<sizeof(*Out) || (WithHop && Size<sizeof(MTK_MFG_POWER_INTERFACE_V2)) ||
+       !SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
         return SpmUnlock(S,STATUS_INVALID_PARAMETER);
     Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
     if(S->Quarantined || S->ReferenceFault || S->MfgQuarantined)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
@@ -561,6 +636,12 @@ NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *S,MTK_MFG_POWER_INTERFACE *Out) {
     };
     SpmMfgHold(S);
     *Out=Interface;
+    if(WithHop && Size>=sizeof(MTK_MFG_POWER_INTERFACE_V2)) {
+        MTK_MFG_POWER_INTERFACE_V2 *V2=(MTK_MFG_POWER_INTERFACE_V2 *)Out;
+        V2->V1.Header.Size=sizeof(*V2);
+        V2->V1.Header.Version=MTK_MFG_POWER_INTERFACE_VERSION_2;
+        V2->MfgPllHop=SpmMfgPllHop;
+    }
     return SpmUnlock(S,STATUS_SUCCESS);
 }
 

@@ -2099,6 +2099,45 @@ static void MdLease(void) {
     RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
 }
 
+static void MfgHop(void) {
+    ResetAll();
+    CHECK(MtkSpmHostAddDevice(&Driver,&Pdo)==STATUS_SUCCESS);
+    MTK_MFG_POWER_INTERFACE_V2 Mfg={0};
+    CHECK(Query(&GUID_MTK_MFG_POWER_INTERFACE_V2,2,sizeof(Mfg),(PINTERFACE)&Mfg)==STATUS_DEVICE_NOT_READY);
+    CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(Query(&GUID_MTK_MFG_POWER_INTERFACE_V2,2,sizeof(Mfg),(PINTERFACE)&Mfg)==STATUS_SUCCESS &&
+        Mfg.V1.Header.Size==sizeof(Mfg) && Mfg.V1.Header.Version==2 && Mfg.MfgPllHop!=NULL);
+    /* The version 1 query of the same lease is unaffected. */
+    MTK_MFG_POWER_INTERFACE Old={0};
+    CHECK(Query(&GUID_MTK_MFG_POWER_INTERFACE_V1,1,sizeof(Old),(PINTERFACE)&Old)==STATUS_SUCCESS &&
+        Old.Header.Version==1 && Old.Header.Size==sizeof(Old));
+    void *Context=Mfg.V1.Header.Context;
+    ULONGLONG Token=0;
+    CHECK(Mfg.V1.Acquire(Context,&Token)==STATUS_SUCCESS && Token && DeviceRefs==3);
+    CHECK(Mfg.V1.Enter(Context,Token)==STATUS_SUCCESS);
+    Regs[3][SPM_MFGPLL_CON0/4]=1;
+    Regs[3][SPM_MFGPLL_CON3/4]=1;
+    const ULONG Base=0x180000u,Target=0x1f4000u;
+    Regs[3][SPM_MFGPLL_CON1/4]=(3u<<24)|Base;
+    Regs[3][SPM_FHCTL_MFG_MON/4]=Target;
+    const ULONG Writes0=HardwareWrites;
+    CHECK(Mfg.MfgPllHop(Context,Token,Target)==STATUS_SUCCESS);
+    CHECK(Regs[3][SPM_FHCTL_MFG_DDS/4]==((Base&SPM_FHCTL_DDS_MASK)|SPM_FHCTL_TGL_ORG));
+    CHECK((Regs[3][SPM_FHCTL_MFG_CFG/4]&(SPM_FHCTL_SFSTRX_EN|SPM_FHCTL_FHCTLX_EN))==
+        (SPM_FHCTL_SFSTRX_EN|SPM_FHCTL_FHCTLX_EN));
+    CHECK((Regs[3][SPM_FHCTL_HP_EN/4]&(1u<<SPM_MFG_HOPPER_MFGPLL))==0);
+    CHECK(Regs[3][SPM_FHCTL_MFG_DVFS/4]==(Target|SPM_FHCTL_DVFS_TRI));
+    CHECK(Regs[3][SPM_MFGPLL_CON1/4]==(((3u<<24)&~SPM_FHCTL_DDS_MASK)|(Target&SPM_FHCTL_DDS_MASK)|SPM_FHCTL_PCWCHG));
+    CHECK(HardwareWrites==Writes0+6);
+    CHECK(Mfg.MfgPllHop(Context,Token,0x10)==STATUS_INVALID_PARAMETER && HardwareWrites==Writes0+6);
+    Mfg.V1.Leave(Context,Token,FALSE);
+    CHECK(Mfg.V1.Release(Context,Token)==STATUS_SUCCESS && DeviceRefs==2);
+    Mfg.V1.Header.InterfaceDereference(Context);
+    Old.Header.InterfaceDereference(Old.Header.Context);
+    CHECK(Pnp(IRP_MN_REMOVE_DEVICE,TRUE,STATUS_SUCCESS)==STATUS_SUCCESS && WorkQueued);
+    RunWork();CHECK(Deleted && !MapMask && !DeviceRefs && Freed==5);
+}
+
 int TestMain(void) {
     PmicInterfaceLifecycle();if(Failure)return (int)Failure;
     RetainedPrmKeepsProvider();if(Failure)return (int)Failure;
@@ -2111,6 +2150,7 @@ int TestMain(void) {
     ConnDirectPath();if(Failure)return (int)Failure;
     ConnLifecycle();if(Failure)return (int)Failure;
     MfgLease();if(Failure)return (int)Failure;
+    MfgHop();if(Failure)return (int)Failure;
     CamLease();if(Failure)return (int)Failure;
     VcodecLease();
     VcodecClockInterface();
