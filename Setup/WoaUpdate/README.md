@@ -53,6 +53,11 @@ stage. It leaves the radio state and the network configuration unchanged.
 The driver asks Windows to restart the device if HS1 or HS2 times out.
 No device restart is requested for an explicit stop or a configuration failure.
 
+For screen-off LTE, compare two `Collect-T70Cellular.cmd` reports from the
+same boot. `RadioHeld=1` means MtkMdm holds a D0 reference for the radio.
+An increased `D0Entries` count means the device re-entered D0. A full
+hibernate (S4) still powers off the modem and requires a fresh connection.
+
 ## Checking CPU use
 
 Double-click `Collect-T70Cpu.cmd` and switch to the application within five

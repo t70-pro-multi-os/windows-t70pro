@@ -5,6 +5,8 @@
 $ErrorActionPreference = 'Stop'
 
 $script:T70MdmFields = [ordered]@{
+    D0Entries='MtkMdmD0Entries'; LastDx='MtkMdmLastDx'; LastPowerAction='MtkMdmLastPowerAction'
+    RadioHeld='MtkMdmRadioHeld'; RadioHoldStatus='MtkMdmRadioHoldStatus'
     FsRequestCount='MtkMdmFsRequestCount'; FsRejectedCount='MtkMdmFsRejectedCount'
     Stage='MtkMdmStage'; Status='MtkMdmStatus'; Substep='MtkMdmSubstep'
     PrmStatus='MtkMdmPrmStatus'; PrmCompleted='MtkMdmPrmCompleted'
@@ -56,14 +58,15 @@ function ConvertFrom-T70MdmDiagValues([System.Collections.IDictionary]$Values) {
         $lines.Add(('MtkMdm startup stage={0}({1}) substep={2} status={3}' -f
             $stageName,$stageCode,$substepText,$statusText))
     }
-    $fields = @('FsRequestCount','FsRejectedCount','PrmStatus','PrmCompleted','AcquireStatus','BootResult',
+    $fields = @('D0Entries','LastDx','LastPowerAction','RadioHeld','RadioHoldStatus',
+        'FsRequestCount','FsRejectedCount','PrmStatus','PrmCompleted','AcquireStatus','BootResult',
         'RuntimeBuildStatus','RuntimeStatus','BootState','BootDetail','BootRailsStatus',
         'PowerStep','PowerStatus','Hs1Bytes','Hs1TimeMs','WaitTimeMs')
     $parts = New-Object 'System.Collections.Generic.List[string]'
     foreach ($name in $fields) {
         if (-not $Values.Contains($name)) { continue }
         [uint32]$value = $Values[$name]
-        if ($name -match '^(PrmStatus|AcquireStatus|BootResult|RuntimeBuildStatus|RuntimeStatus|BootRailsStatus|PowerStatus)$') {
+        if ($name -match '^(RadioHoldStatus|PrmStatus|AcquireStatus|BootResult|RuntimeBuildStatus|RuntimeStatus|BootRailsStatus|PowerStatus)$') {
             $parts.Add(('{0}=0x{1:X8}' -f $name,$value))
         } else {
             $parts.Add(('{0}={1}' -f $name,$value))

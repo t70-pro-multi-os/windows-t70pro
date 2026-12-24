@@ -37,6 +37,11 @@ $key=[pscustomobject]@{}
 $key | Add-Member ScriptMethod GetValue {
     param($name,$fallback,$options)
     switch ($name) {
+        'MtkMdmD0Entries' {return 2}
+        'MtkMdmLastDx' {return 4}
+        'MtkMdmLastPowerAction' {return 3}
+        'MtkMdmRadioHeld' {return 1}
+        'MtkMdmRadioHoldStatus' {return 259}
         'MtkMdmStage' {return 10}
         'MtkMdmStatus' {return [int]0xC0000483}
         'MtkMdmBootResult' {return 6}
@@ -47,3 +52,7 @@ $key | Add-Member ScriptMethod GetValue {
 }
 $hs2 = (ConvertFrom-T70MdmDiagValues (Read-T70MdmDiag $key)) -join ' '
 if ($hs2 -notlike '*BootWaitHs2(10)*0xC0000483*FsRequestCount=104*WaitTimeMs=30523*') {throw 'HS2 timeout decode.'}
+
+if ($hs2 -notlike '*D0Entries=2 LastDx=4 LastPowerAction=3 RadioHeld=1 RadioHoldStatus=0x00000103*') {
+    throw 'S0 reference or prior hibernate status lost.'
+}
