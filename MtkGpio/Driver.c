@@ -115,6 +115,8 @@ typedef struct {
   MG_INTERFACE_CONTEXT *Interfaces;
   ULONGLONG LnaToken[2],ConnPinsToken,HeadsetToken;
   ULONGLONG PmicGateToken; /* Bank 5 lock, or exclusive controller rundown. */
+  PVOID DisplayPowerNotify;
+  volatile LONG DisplayOff;
   /* GpioClx writes the first output level before ConnectIoPins. Keep it
    * per physical pin until connect (0 absent, 1 low, 2 high). */
   CHAR InitialOutput[MG_PINS];
@@ -650,20 +652,52 @@ VOID MgDiagTimer(WDFTIMER Timer) {
     InterlockedExchange(&D->Diag.Run,1);
   }
 }
+static VOID MgDiagArm(MG_DEVICE *D);
+static VOID MgDiagDisarm(MG_DEVICE *D,BOOLEAN Wait);
+
+#ifndef RtlWriteRegistryValue
+/* GUID_CONSOLE_DISPLAY_STATE: pause the 2 s diagnostic timer while the
+ * display is off (Modern Standby) so GPO0 causes zero background wakeups. */
+static const GUID MgGuidConsoleDisplayState =
+  {0x6fe69556,0x704a,0x47a0,{0x8f,0x24,0xc2,0x8d,0x93,0x6f,0xda,0x47}};
+
+static NTSTATUS MgDisplayPowerCallback(LPCGUID SettingGuid,PVOID Value,ULONG ValueLength,PVOID Context) {
+  MG_DEVICE *D=Context;
+  if (!D || !SettingGuid || !Value || ValueLength<sizeof(ULONG) ||
+      !RtlEqualMemory(SettingGuid,&MgGuidConsoleDisplayState,sizeof(GUID)))
+    return STATUS_SUCCESS;
+  if (*(const ULONG *)Value==0) {
+    InterlockedExchange(&D->DisplayOff,1);
+    MgDiagDisarm(D,FALSE);
+  } else {
+    InterlockedExchange(&D->DisplayOff,0);
+    if (D->Core.Active && !D->Core.Suspended &&
+        !InterlockedCompareExchange(&D->PowerTransition,0,0))
+      MgDiagArm(D);
+  }
+  return STATUS_SUCCESS;
+}
+#endif
+
 /* PASSIVE_LEVEL, never from the timer callback. */
 static VOID MgDiagPrepare(MG_DEVICE *D,WDFDEVICE Device) {
   WDF_TIMER_CONFIG Config; WDF_OBJECT_ATTRIBUTES A; WDFTIMER Timer;
   if (D->Diag.Timer) return;
   WDF_TIMER_CONFIG_INIT(&Config,MgDiagTimer);
   Config.AutomaticSerialization=FALSE;
+  Config.TolerableDelay=TolerableDelayUnlimited;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,MG_DIAG_TIMER_CONTEXT);
   A.ParentObject=Device; A.ExecutionLevel=WdfExecutionLevelPassive;
   D->Diag.TimerStatus=WdfTimerCreate(&Config,&A,&Timer);
   if (!NT_SUCCESS(D->Diag.TimerStatus)) return;
   MgGetDiagTimerContext(Timer)->Controller=D;
   D->Diag.Timer=Timer;
+#ifndef RtlWriteRegistryValue
+  (VOID)PoRegisterPowerSettingCallback(NULL,&MgGuidConsoleDisplayState,MgDisplayPowerCallback,D,&D->DisplayPowerNotify);
+#endif
 }
 static VOID MgDiagArm(MG_DEVICE *D) {
+  if (!D->Diag.Timer || InterlockedCompareExchange(&D->DisplayOff,0,0)) return;
   InterlockedExchange(&D->Diag.Ticks,0);
   if (!InterlockedCompareExchange(&D->Diag.Run,1,0))
     (VOID)WdfTimerStart(D->Diag.Timer,WDF_REL_TIMEOUT_IN_SEC(MG_DIAG_PERIOD));
@@ -771,6 +805,12 @@ NTSTATUS MgRelease(WDFDEVICE Device,PVOID Context) {
   MG_DEVICE *D=Context; MG_INTERFACE_CONTEXT *Q; unsigned I,Drop=0; KIRQL Irql;
   UNREFERENCED_PARAMETER(Device);
   if (!D || !D->Interfaces) return STATUS_INVALID_PARAMETER;
+#ifndef RtlWriteRegistryValue
+  if (D->DisplayPowerNotify) {
+    (VOID)PoUnregisterPowerSettingCallback(D->DisplayPowerNotify);
+    D->DisplayPowerNotify=NULL;
+  }
+#endif
   MgDiagDisarm(D,TRUE);
   Q=D->Interfaces; MgAcquireInterfaceLock(Q);
   MgAcquireConfigurationLock(D); BeginTransition(D);
