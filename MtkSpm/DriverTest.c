@@ -240,7 +240,13 @@ static NTSTATUS MockDelay(KPROCESSOR_MODE Mode,BOOLEAN Alert,PLARGE_INTEGER Time
     MockTime+=10000;
     return STATUS_SUCCESS;
 }
+static ULONG HopWaitUs;
 static void MockStall(ULONG Microseconds) {
+    if(Microseconds==10 && Store && Store->Spm.Mutex.OwnerThread==MockThreadNow() &&
+       (Regs[3][SPM_FHCTL_HP_EN/4]&(1u<<SPM_MFG_HOPPER_MFGPLL))) {
+        HopWaitUs+=Microseconds;
+        return;
+    }
     CHECK(Microseconds==1 && Store && Store->Spm.Mutex.OwnerThread==MockThreadNow());
     ++DvfsStalls;
     if(DvfsSettles && --DvfsSettles==0) {
@@ -2105,6 +2111,9 @@ static void MfgHop(void) {
     MTK_MFG_POWER_INTERFACE_V2 Mfg={0};
     CHECK(Query(&GUID_MTK_MFG_POWER_INTERFACE_V2,2,sizeof(Mfg),(PINTERFACE)&Mfg)==STATUS_DEVICE_NOT_READY);
     CHECK(Pnp(IRP_MN_START_DEVICE,FALSE,STATUS_SUCCESS)==STATUS_SUCCESS);
+    CHECK(Query(&GUID_MTK_MFG_POWER_INTERFACE_V2,1,sizeof(Mfg),(PINTERFACE)&Mfg)==STATUS_NOT_SUPPORTED);
+    CHECK(Query(&GUID_MTK_MFG_POWER_INTERFACE_V1,2,sizeof(Mfg),(PINTERFACE)&Mfg)==STATUS_NOT_SUPPORTED);
+    CHECK(Query(&GUID_MTK_MFG_POWER_INTERFACE_V2,2,sizeof(Mfg)-1,(PINTERFACE)&Mfg)==STATUS_BUFFER_TOO_SMALL);
     CHECK(Query(&GUID_MTK_MFG_POWER_INTERFACE_V2,2,sizeof(Mfg),(PINTERFACE)&Mfg)==STATUS_SUCCESS &&
         Mfg.V1.Header.Size==sizeof(Mfg) && Mfg.V1.Header.Version==2 && Mfg.MfgPllHop!=NULL);
     /* The version 1 query of the same lease is unaffected. */
@@ -2121,15 +2130,33 @@ static void MfgHop(void) {
     Regs[3][SPM_MFGPLL_CON1/4]=(3u<<24)|Base;
     Regs[3][SPM_FHCTL_MFG_MON/4]=Target;
     const ULONG Writes0=HardwareWrites;
+    const ULONG MfgBit=1u<<SPM_MFG_HOPPER_MFGPLL;
+    Regs[3][SPM_FHCTL_CLK_CON/4]=0;
+    CHECK(Mfg.MfgPllHop(Context,Token,Target)==STATUS_DEVICE_NOT_READY && HardwareWrites==Writes0);
+    Regs[3][SPM_FHCTL_CLK_CON/4]=Regs[3][SPM_FHCTL_RST_CON/4]=MfgBit;
+    Regs[3][SPM_FHCTL_HP_EN/4]=MfgBit;
+    CHECK(Mfg.MfgPllHop(Context,Token,Target)==STATUS_DEVICE_BUSY && HardwareWrites==Writes0);
+    Regs[3][SPM_FHCTL_HP_EN/4]=2;
     CHECK(Mfg.MfgPllHop(Context,Token,Target)==STATUS_SUCCESS);
+    CHECK(Regs[3][0xE10/4]==0x06003c97u && Regs[3][0xE14/4]==0x06003c97u);
+    CHECK(Regs[3][SPM_FHCTL_HP_EN/4]==2);
     CHECK(Regs[3][SPM_FHCTL_MFG_DDS/4]==((Base&SPM_FHCTL_DDS_MASK)|SPM_FHCTL_TGL_ORG));
     CHECK((Regs[3][SPM_FHCTL_MFG_CFG/4]&(SPM_FHCTL_SFSTRX_EN|SPM_FHCTL_FHCTLX_EN))==
         (SPM_FHCTL_SFSTRX_EN|SPM_FHCTL_FHCTLX_EN));
     CHECK((Regs[3][SPM_FHCTL_HP_EN/4]&(1u<<SPM_MFG_HOPPER_MFGPLL))==0);
     CHECK(Regs[3][SPM_FHCTL_MFG_DVFS/4]==(Target|SPM_FHCTL_DVFS_TRI));
     CHECK(Regs[3][SPM_MFGPLL_CON1/4]==(((3u<<24)&~SPM_FHCTL_DDS_MASK)|(Target&SPM_FHCTL_DDS_MASK)|SPM_FHCTL_PCWCHG));
-    CHECK(HardwareWrites==Writes0+6);
-    CHECK(Mfg.MfgPllHop(Context,Token,0x10)==STATUS_INVALID_PARAMETER && HardwareWrites==Writes0+6);
+    CHECK(HardwareWrites==Writes0+8);
+    CHECK(Mfg.MfgPllHop(Context,Token,0x10)==STATUS_INVALID_PARAMETER && HardwareWrites==Writes0+8);
+    ULONG Good=Regs[3][SPM_MFGPLL_CON1/4];
+    HopWaitUs=0;
+    Regs[3][SPM_FHCTL_MFG_MON/4]=0;
+    CHECK(Mfg.MfgPllHop(Context,Token,Base)==STATUS_IO_TIMEOUT && HopWaitUs==1000);
+    CHECK(Regs[3][SPM_MFGPLL_CON1/4]==Good && Regs[3][SPM_FHCTL_HP_EN/4]==2);
+    Regs[3][SPM_FHCTL_MFG_MON/4]=(Base+Target)/2;
+    CHECK(Mfg.MfgPllHop(Context,Token,Base)==STATUS_IO_TIMEOUT && HopWaitUs==2000);
+    CHECK((Regs[3][SPM_MFGPLL_CON1/4]&SPM_FHCTL_DDS_MASK)==(Base+Target)/2 &&
+          Regs[3][SPM_FHCTL_HP_EN/4]==2);
     Mfg.V1.Leave(Context,Token,FALSE);
     CHECK(Mfg.V1.Release(Context,Token)==STATUS_SUCCESS && DeviceRefs==2);
     Mfg.V1.Header.InterfaceDereference(Context);

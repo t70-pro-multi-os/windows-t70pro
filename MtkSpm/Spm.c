@@ -547,13 +547,15 @@ static VOID NTAPI SpmMfgDereference(PVOID Context) {
     SpmUnlock(S,STATUS_SUCCESS);
     Life.Dereference(Life.Context);
 }
-/* MFGPLL's FHCTL registers (hopper 6) in APMIXEDSYS, and the shared block.
-   Offsets per MT6789-POWER.md, "What SPM0 has to add". The slope registers
-   in +0xE00..+0xE14 are left as the firmware configured them: the stock
-   slope 0x6003c97 belongs to two of those slots, this file cannot tell
-   them apart, and a slope write to the wrong one would corrupt an
-   unrelated APMIXEDSYS register. */
+/* mt6789.dts selects mediatek,mt6853-fhctl at 0x1000ce00, MFGPLL
+   hopper 6. clk-fhctl-pll.c OFFSET_6853_TOP maps both shared slopes.
+   DATA_6853_TOP supplies the same slope pair for every PLL in the block. */
 #define SPM_FHCTL_HP_EN        0xE00u
+#define SPM_FHCTL_CLK_CON      0xE08u
+#define SPM_FHCTL_RST_CON      0xE0Cu
+#define SPM_FHCTL_SLOPE0       0xE10u
+#define SPM_FHCTL_SLOPE1       0xE14u
+#define SPM_FHCTL_SLOPE_VALUE  0x06003c97u
 #define SPM_FHCTL_MFG_CFG      0xEB4u
 #define SPM_FHCTL_MFG_DDS      0xEBCu
 #define SPM_FHCTL_MFG_DVFS     0xEC0u
@@ -592,39 +594,50 @@ static NTSTATUS NTAPI SpmMfgPllHop(PVOID Context,ULONGLONG Token,ULONG Pcw) {
     ULONG64 VcoKhz=(26000ULL*Pcw)>>14;
     if(VcoKhz<1500000ull || VcoKhz>3800000ull)
         return SpmUnlock(S,STATUS_INVALID_PARAMETER);
+    const ULONG MfgBit=1u<<SPM_MFG_HOPPER_MFGPLL;
+    volatile ULONG *HpEn=Apmixed+SPM_FHCTL_HP_EN/4;
     volatile ULONG *Cfg=Apmixed+SPM_FHCTL_MFG_CFG/4;
+    /* Linux initializes CLK_CON and releases RST_CON before the first hop.
+       These registers are shared with MCUPM. Never reset a live controller. */
+    if(!(READ_REGISTER_ULONG(Apmixed+SPM_FHCTL_CLK_CON/4)&MfgBit) ||
+       !(READ_REGISTER_ULONG(Apmixed+SPM_FHCTL_RST_CON/4)&MfgBit))
+        return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
+    if(READ_REGISTER_ULONG(HpEn)&MfgBit)return SpmUnlock(S,STATUS_DEVICE_BUSY);
     /* 1. sync CON1's PCW into the FHCTL DDS. */
     WRITE_REGISTER_ULONG(Apmixed+SPM_FHCTL_MFG_DDS/4,
         (READ_REGISTER_ULONG(Apmixed+SPM_MFGPLL_CON1/4)&SPM_FHCTL_DDS_MASK)|SPM_FHCTL_TGL_ORG);
     /* 2. enable the DVFS stopper and hopping control on this hopper. */
     WRITE_REGISTER_ULONG(Cfg,READ_REGISTER_ULONG(Cfg)|SPM_FHCTL_SFSTRX_EN|SPM_FHCTL_FHCTLX_EN);
+    /* __hopping_hw_flow_v1 programs both slopes before handing over. */
+    WRITE_REGISTER_ULONG(Apmixed+SPM_FHCTL_SLOPE0/4,SPM_FHCTL_SLOPE_VALUE);
+    WRITE_REGISTER_ULONG(Apmixed+SPM_FHCTL_SLOPE1/4,SPM_FHCTL_SLOPE_VALUE);
     /* 3. switch MFGPLL to hopping control. */
-    volatile ULONG *HpEn=Apmixed+SPM_FHCTL_HP_EN/4;
-    WRITE_REGISTER_ULONG(HpEn,READ_REGISTER_ULONG(HpEn)|(1u<<SPM_MFG_HOPPER_MFGPLL));
+    WRITE_REGISTER_ULONG(HpEn,READ_REGISTER_ULONG(HpEn)|MfgBit);
     /* 4. the target PCW with the DVFS trigger. */
     WRITE_REGISTER_ULONG(Apmixed+SPM_FHCTL_MFG_DVFS/4,Pcw|SPM_FHCTL_DVFS_TRI);
     /* 4.1 the DDS monitor reads the target within 1 ms. */
-    ULONG Mon=0;
-    BOOLEAN Reached=FALSE;
-    for(ULONG Us=0;Us<1000;Us+=10) {
-        Mon=READ_REGISTER_ULONG(Apmixed+SPM_FHCTL_MFG_MON/4);
-        if((Mon&SPM_FHCTL_DDS_MASK)==Pcw){Reached=TRUE;break;}
+    ULONG Mon;
+    for(ULONG Us=0;;Us+=10) {
+        Mon=READ_REGISTER_ULONG(Apmixed+SPM_FHCTL_MFG_MON/4)&SPM_FHCTL_DDS_MASK;
+        if(Mon==Pcw || Us>=1000)break;
         KeStallExecutionProcessor(10);
     }
-    NTSTATUS Status=Reached?STATUS_SUCCESS:STATUS_IO_TIMEOUT;
-    /* 5. CON1 carries the PCW the hardware landed on. */
+    NTSTATUS Status=Mon==Pcw?STATUS_SUCCESS:STATUS_IO_TIMEOUT;
+    /* 5. Copy back the attained rate only within the requested transition.
+       A stuck or unreadable monitor must never program a zero or overshoot. */
     ULONG Con1=READ_REGISTER_ULONG(Apmixed+SPM_MFGPLL_CON1/4);
-    Con1=(Con1&~SPM_FHCTL_DDS_MASK)|(Mon&SPM_FHCTL_DDS_MASK)|SPM_FHCTL_PCWCHG;
-    WRITE_REGISTER_ULONG(Apmixed+SPM_MFGPLL_CON1/4,Con1);
+    ULONG Previous=Con1&SPM_FHCTL_DDS_MASK;
+    if((Previous<=Mon && Mon<=Pcw) || (Pcw<=Mon && Mon<=Previous))
+        WRITE_REGISTER_ULONG(Apmixed+SPM_MFGPLL_CON1/4,(Con1&~SPM_FHCTL_DDS_MASK)|Mon|SPM_FHCTL_PCWCHG);
     /* 6. back to APMIXEDSYS control. */
-    WRITE_REGISTER_ULONG(HpEn,READ_REGISTER_ULONG(HpEn)&~(1u<<SPM_MFG_HOPPER_MFGPLL));
+    WRITE_REGISTER_ULONG(HpEn,READ_REGISTER_ULONG(HpEn)&~MfgBit);
     return SpmUnlock(S,Status);
 }
 
 NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *S,MTK_MFG_POWER_INTERFACE *Out,ULONG Size,BOOLEAN WithHop) {
     NTSTATUS Result=SpmLock(S);if(Result!=STATUS_SUCCESS)return Result;
-    if(Size<sizeof(*Out) || (WithHop && Size<sizeof(MTK_MFG_POWER_INTERFACE_V2)) ||
-       !SpmRange(Out,sizeof(*Out)) || SpmOverlap(S,sizeof(*S),Out,sizeof(*Out)))
+    const ULONG Needed=WithHop?sizeof(MTK_MFG_POWER_INTERFACE_V2):sizeof(*Out);
+    if(Size<Needed || !SpmRange(Out,Needed) || SpmOverlap(S,sizeof(*S),Out,Needed))
         return SpmUnlock(S,STATUS_INVALID_PARAMETER);
     Result=SpmReady(S);if(Result!=STATUS_SUCCESS)return SpmUnlock(S,Result);
     if(S->Quarantined || S->ReferenceFault || S->MfgQuarantined)return SpmUnlock(S,STATUS_DEVICE_NOT_READY);
@@ -636,7 +649,7 @@ NTSTATUS MtkSpmGetMfgPower(MTK_SPM_PROVIDER *S,MTK_MFG_POWER_INTERFACE *Out,ULON
     };
     SpmMfgHold(S);
     *Out=Interface;
-    if(WithHop && Size>=sizeof(MTK_MFG_POWER_INTERFACE_V2)) {
+    if(WithHop) {
         MTK_MFG_POWER_INTERFACE_V2 *V2=(MTK_MFG_POWER_INTERFACE_V2 *)Out;
         V2->V1.Header.Size=sizeof(*V2);
         V2->V1.Header.Version=MTK_MFG_POWER_INTERFACE_VERSION_2;

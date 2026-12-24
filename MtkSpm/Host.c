@@ -232,9 +232,9 @@ static NTSTATUS ShQueryPower(MTK_SPM_HOST *H,PIO_STACK_LOCATION Stack,SH_LEASE L
         return MtkSpmGetCamPower(&H->Spm,(MTK_CAM_POWER_INTERFACE *)Stack->Parameters.QueryInterface.Interface);
     }
     if(Lease==ShMfgLease) {
-        const BOOLEAN V2=Stack->Parameters.QueryInterface.Version==MTK_MFG_POWER_INTERFACE_VERSION_2 &&
-            Stack->Parameters.QueryInterface.Size>=sizeof(MTK_MFG_POWER_INTERFACE_V2);
-        if(Stack->Parameters.QueryInterface.Version!=MTK_MFG_POWER_INTERFACE_VERSION && !V2)
+        const BOOLEAN V2=RtlEqualMemory(Stack->Parameters.QueryInterface.InterfaceType,
+            &GUID_MTK_MFG_POWER_INTERFACE_V2,sizeof(GUID));
+        if(Stack->Parameters.QueryInterface.Version!=(V2?MTK_MFG_POWER_INTERFACE_VERSION_2:MTK_MFG_POWER_INTERFACE_VERSION))
             return STATUS_NOT_SUPPORTED;
         if(Stack->Parameters.QueryInterface.Size<(V2?sizeof(MTK_MFG_POWER_INTERFACE_V2):sizeof(MTK_MFG_POWER_INTERFACE)))
             return STATUS_BUFFER_TOO_SMALL;
