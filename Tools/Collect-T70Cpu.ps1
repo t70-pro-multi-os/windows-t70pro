@@ -48,17 +48,23 @@ public static class T70CpuView {
         if (ids.Length!=1) return null;
         using (var handle=CreateFileW(ids[0],0x80000000,3,IntPtr.Zero,3,0,IntPtr.Zero)) {
             if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
-            byte[] data=new byte[72];
+            byte[] data=new byte[168];
             if (!DeviceIoControl(handle,0x226280,IntPtr.Zero,0,data,(uint)data.Length,out used,IntPtr.Zero) || used!=data.Length) return null;
             return data;
         }
     }
     public static string[] FormatController(byte[] data) {
-        if (data==null || data.Length!=72 || BitConverter.ToUInt32(data,0)!=1 || BitConverter.ToUInt32(data,4)>3)
+        if (data==null || data.Length!=168 || BitConverter.ToUInt32(data,0)!=2 || BitConverter.ToUInt32(data,4)>3)
             return new string[] { "CPFM live sample unavailable" };
-        string[] text=new string[2];
+        string[] text=new string[4];
+        uint[] min=new uint[8], wanted=new uint[8], cap=new uint[8];
+        for (int uid=0;uid<8;uid++) {
+            min[uid]=BitConverter.ToUInt32(data,72+12*uid);
+            wanted[uid]=BitConverter.ToUInt32(data,76+12*uid);
+            cap[uid]=BitConverter.ToUInt32(data,80+12*uid);
+        }
         for (int i=0;i<2;i++) {
-            int p=8+i*32;
+            int p=8+i*32, first=i==0?0:6, last=i==0?6:8;
             uint[] values=new uint[8];
             Buffer.BlockCopy(data,p,values,0,32);
             bool live=(BitConverter.ToUInt32(data,4)&(1U<<i))!=0;
@@ -66,6 +72,10 @@ public static class T70CpuView {
             string actual=(live && values[5]!=0) ? values[5].ToString() : "?";
             text[i]=String.Format("CPFM domain={0} LP={1} requests={2} min={3} desired={4} max={5} targetKHz={6} selectedKHz={7} highest={8} lowest={9}",
                                  i,i==0 ? "0-5" : "6-7",values[0],values[1],values[2],values[3],target,actual,values[6],values[7]);
+            string windows="CPFM windows domain="+i;
+            for (int uid=first;uid<last;uid++)
+                windows+=String.Format(" cpu{0}={1}/{2}/{3}",uid,min[uid],wanted[uid],cap[uid]);
+            text[i+2]=windows;
         }
         return text;
     }
