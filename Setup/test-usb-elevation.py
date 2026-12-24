@@ -116,12 +116,12 @@ function Invoke-FakeFile([System.Collections.IDictionary]$BoundParameters, [bool
     if ([bool]$capture.Yes -ne $ExpectYes) { throw "Unexpected Yes state: $($capture.Yes)" }
 }
 
-$parameters = [ordered]@{ Iso='relative ISO folder/Windows 11.iso'; Disk=7 }
-Invoke-FakeFile $parameters $false
-$parameters.Yes = $true
-Invoke-FakeFile $parameters $true
-$parameters.Yes = $false
-Invoke-FakeFile $parameters $false
+function Test-UsbParameters([string]$Iso, [int]$Disk, [switch]$Yes) {
+    Invoke-FakeFile $PSBoundParameters ([bool]$Yes)
+}
+Test-UsbParameters -Iso 'relative ISO folder/Windows 11.iso' -Disk 7
+Test-UsbParameters -Iso 'relative ISO folder/Windows 11.iso' -Disk 7 -Yes
+Test-UsbParameters -Iso 'relative ISO folder/Windows 11.iso' -Disk 7 -Yes:$false
 Write-Output 'UAC native -File argument, quote checks, one-request guard, working-directory and exit-code tests passed.'
 """
 

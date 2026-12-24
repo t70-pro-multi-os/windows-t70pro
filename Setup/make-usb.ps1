@@ -50,17 +50,17 @@ function New-ElevatedUsbArguments([string]$ScriptPath,
     $arguments.Add((Quote-WindowsArgument $ScriptPath))
     $arguments.Add('-Relaunched')
 
-    if ($BoundParameters.Contains('Iso')) {
+    if (($BoundParameters.Keys -contains 'Iso')) {
         $isoPath = (Resolve-Path -LiteralPath ([string]$BoundParameters['Iso']) -ErrorAction Stop).ProviderPath
         $arguments.Add('-Iso')
         $arguments.Add((Quote-WindowsArgument $isoPath))
     }
-    if ($BoundParameters.Contains('Disk')) {
+    if (($BoundParameters.Keys -contains 'Disk')) {
         $arguments.Add('-Disk')
         $arguments.Add(([int]$BoundParameters['Disk']).ToString(
             [Globalization.CultureInfo]::InvariantCulture))
     }
-    if ($BoundParameters.Contains('Yes') -and [bool]$BoundParameters['Yes']) {
+    if (($BoundParameters.Keys -contains 'Yes') -and [bool]$BoundParameters['Yes']) {
         $arguments.Add('-Yes')
     }
     return $arguments.ToArray()
