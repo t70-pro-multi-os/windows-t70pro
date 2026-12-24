@@ -414,6 +414,10 @@ NTSTATUS PmicWakePrepare(WDFDEVICE Device,WDFCMRESLIST Raw,WDFCMRESLIST Translat
   WDF_INTERRUPT_CONFIG_INIT(&Config,PmicWakeIsr,NULL);
   Config.PassiveHandling=TRUE;
   Config.CanWakeDevice=TRUE;
+  /* On ARM64 KMDF defaults ReportInactiveOnPowerDown to WdfTrue, masking via
+     CLIENT_MaskInterrupts instead of CLIENT_DisableInterrupt on S4 D3. Keep
+     WdfFalse so GpioClx always revokes any held PMIC gate lease on S4 D3. */
+  Config.ReportInactiveOnPowerDown=WdfFalse;
   Config.WaitLock=D->InterruptLock;
   Config.AutomaticSerialization=FALSE;
   Config.InterruptRaw=RawIrq;
