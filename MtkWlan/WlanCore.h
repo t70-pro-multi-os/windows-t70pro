@@ -348,8 +348,11 @@ bool MtkWlanCoreResetRequested(const MTK_WLAN_CORE *Core);
  * also cleared WPDMA_INT_MSK. Clears MCU2HOST_SW_INT_STA, services the rings
  * and, while started and not faulted, re-arms WPDMA_INT_MSK. */
 MTK_WLAN_STATUS MtkWlanCoreService(MTK_WLAN_CORE *Core, uint32_t InterruptStatus);
-/* Call about every 100 ms while started: command, scan and join timeouts. */
+/* Call when the next time-based core action is due. */
 void MtkWlanCoreTick(MTK_WLAN_CORE *Core);
+/* Absolute microsecond deadline for the next required core tick; zero means
+ * interrupts or OS requests are the only work currently pending. */
+uint64_t MtkWlanCoreNextTickDueUs(MTK_WLAN_CORE *Core);
 
 /* Needs an idle link and no scan. */
 MTK_WLAN_STATUS MtkWlanSetAddress(MTK_WLAN_CORE *Core, const uint8_t Address[MTK_WLAN_ETH_ALEN]);

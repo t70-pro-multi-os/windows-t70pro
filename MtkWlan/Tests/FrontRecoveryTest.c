@@ -74,6 +74,7 @@ MTK_WLAN_STATUS MtkWlanCoreService(MTK_WLAN_CORE *This, uint32_t Status)
     return MtkWlanOk;
 }
 void MtkWlanCoreTick(MTK_WLAN_CORE *This) { (void)This; CHECK(M.CoreTicks++ == M.Ticks); }
+uint64_t MtkWlanCoreNextTickDueUs(MTK_WLAN_CORE *This) { (void)This; return 0; }
 
 MTK_WLAN_STATUS MtkWlanSetAddress(MTK_WLAN_CORE *This, const uint8_t Address[MTK_WLAN_ETH_ALEN])
 {
@@ -94,6 +95,7 @@ void StationStarted(STATION *Station, MTK_WLAN_CORE *This, const MTK_WLAN_CAPABI
 void StationStopped(STATION *Station) { (void)Station; CHECK(M.Locked); ++M.StationStops; }
 bool StationFaulted(const STATION *Station) { (void)Station; return M.Faulted; }
 void StationTick(STATION *Station) { (void)Station; ++M.Ticks; }
+uint64_t StationNextTickDueUs(const STATION *Station) { (void)Station; return 0; }
 void StationAdvance(STATION *Station) { (void)Station; ++M.Advances; }
 
 static void Record(void *Context, uint32_t Stage, int32_t Status, uint32_t Detail)

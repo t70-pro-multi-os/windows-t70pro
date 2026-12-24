@@ -219,6 +219,34 @@ static VOID OutboxDrain(WLAN_DEVICE *Wlan)
     KeReleaseSpinLock(&Wlan->OutboxLock, Irql);
 }
 
+/* CoreLock is held. Re-arm only when the absolute due time changed, so a
+ * packet interrupt does not restart an otherwise stable idle-quality timer. */
+static VOID WlanScheduleTickLocked(WLAN_DEVICE *Wlan)
+{
+    if (!Wlan->Tick || Wlan->TickStopping)
+        return;
+    const uint64_t Due = InterlockedCompareExchange(&Wlan->D0Active, 0, 0) && !Wlan->Removed ?
+                         FrontNextTickDueUs(&Wlan->Front) : 0;
+    if (!Due) {
+        if (Wlan->TickArmed)
+            WdfTimerStop(Wlan->Tick, FALSE);
+        Wlan->TickArmed = FALSE;
+        Wlan->TickDueUs = 0;
+        return;
+    }
+    /* An already-armed earlier tick can satisfy a later deadline too. This
+     * keeps recurring retry hints from restarting the timer on every packet. */
+    if (Wlan->TickArmed && Wlan->TickDueUs <= Due)
+        return;
+    const uint64_t Now = KeQueryInterruptTime() / 10U;
+    uint64_t DelayMs = Due <= Now ? 1U : (Due - Now + 999U) / 1000U;
+    if (DelayMs > MAXULONG)
+        DelayMs = MAXULONG;
+    Wlan->TickDueUs = Due;
+    Wlan->TickArmed = TRUE;
+    WdfTimerStart(Wlan->Tick, WDF_REL_TIMEOUT_IN_MS((ULONG)DelayMs));
+}
+
 VOID WlanUnlockCoreAndFlush(WLAN_DEVICE *Wlan)
 {
     NETPACKETQUEUE TxQueues[WLAN_TX_DEMUX_QUEUES] = {0};
@@ -236,6 +264,7 @@ VOID WlanUnlockCoreAndFlush(WLAN_DEVICE *Wlan)
     if (RxQueue) {
         WdfObjectReference(RxQueue);
     }
+    WlanScheduleTickLocked(Wlan);
     WdfSpinLockRelease(Wlan->CoreLock);
     OutboxDrain(Wlan);
     for (ULONG Index = 0; Index < RTL_NUMBER_OF(TxQueues); ++Index) {
@@ -1015,6 +1044,23 @@ VOID WlanTick(WDFTIMER Timer)
 {
     WLAN_DEVICE *Wlan = WlanContext(WdfTimerGetParentObject(Timer));
     WlanLockCore(Wlan);
+    if (!InterlockedCompareExchange(&Wlan->D0Active, 0, 0) || Wlan->TickStopping) {
+        Wlan->TickArmed = FALSE;
+        Wlan->TickDueUs = 0;
+        WlanUnlockCoreAndFlush(Wlan);
+        return;
+    }
+    const uint64_t Now = KeQueryInterruptTime() / 10U;
+    if (Wlan->TickArmed && Wlan->TickDueUs > Now) {
+        /* If WDF fires early, clear the cached arm so the same absolute
+         * deadline is queued again on unlock. */
+        Wlan->TickArmed = FALSE;
+        Wlan->TickDueUs = 0;
+        WlanUnlockCoreAndFlush(Wlan);
+        return;
+    }
+    Wlan->TickArmed = FALSE;
+    Wlan->TickDueUs = 0;
     FrontTick(&Wlan->Front);
     WlanUnlockCoreAndFlush(Wlan);
 }
@@ -1301,7 +1347,13 @@ NTSTATUS WlanD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous)
         WlanRecordLifecycle(Wlan, L"MtkWlanStartLeaseReleaseStatus", "start unwind: WCN0 lease", Release);
     }
     if (Status == STATUS_SUCCESS) {
-        WdfTimerStart(Wlan->Tick, WDF_REL_TIMEOUT_IN_MS(WLAN_TICK_MS));
+        // The one-shot tick is armed only when a timeout or report is due.
+        WlanLockCore(Wlan);
+        Wlan->TickStopping = FALSE;
+        Wlan->TickArmed = FALSE;
+        Wlan->TickDueUs = 0;
+        WlanScheduleTickLocked(Wlan);
+        WlanUnlockCore(Wlan);
         WdfTimerStart(Wlan->RecordTimer, WDF_REL_TIMEOUT_IN_MS(WLAN_RECORD_MS));
         // Serve WFDMA status that arrived during the start.
         KeInsertQueueDpc(&Wlan->ServiceDpc, NULL, NULL);
@@ -1330,6 +1382,11 @@ NTSTATUS WlanD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target)
     T70_TRACE_POWER(Target);
     WLAN_DEVICE *Wlan = WlanContext(Device);
     InterlockedExchange(&Wlan->D0Active, 0);
+    WlanLockCore(Wlan);
+    Wlan->TickStopping = TRUE;
+    Wlan->TickArmed = FALSE;
+    Wlan->TickDueUs = 0;
+    WlanUnlockCore(Wlan);
     WdfTimerStop(Wlan->Tick, TRUE);
     WdfTimerStop(Wlan->RecordTimer, TRUE);
     KeWaitForSingleObject(&Wlan->LifeLock, Executive, KernelMode, FALSE, NULL);
@@ -1596,7 +1653,8 @@ NTSTATUS WlanAddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Status = WdfSpinLockCreate(&Attributes, &Wlan->CoreLock);
     if (Status == STATUS_SUCCESS) {
         WDF_TIMER_CONFIG Timer;
-        WDF_TIMER_CONFIG_INIT_PERIODIC(&Timer, WlanTick, WLAN_TICK_MS);
+        WDF_TIMER_CONFIG_INIT(&Timer, WlanTick);
+        Timer.AutomaticSerialization = FALSE;
         Status = WdfTimerCreate(&Timer, &Attributes, &Wlan->Tick);
     }
     if (Status == STATUS_SUCCESS) {

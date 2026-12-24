@@ -126,6 +126,8 @@ void FrontAdapterAddress(FRONT *Front, uint8_t Address[MTK_WLAN_ETH_ALEN]);
 /* Under LockCore. */
 void FrontService(FRONT *Front, uint32_t InterruptStatus);
 void FrontTick(FRONT *Front);
+/* Caller holds the core lock. Zero means only interrupts/OS requests can progress. */
+uint64_t FrontNextTickDueUs(FRONT *Front);
 bool FrontRunning(const FRONT *Front);
 
 /* A locally administered, unicast address from Random bytes. */

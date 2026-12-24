@@ -23,7 +23,6 @@
 #define WLAN_OUTBOX_BYTES 0x10000U
 /* Room kept for M3 completions so a full ring never loses one. */
 #define WLAN_OUTBOX_RESERVE 0x800U
-#define WLAN_TICK_MS 100U
 #define WLAN_RECORD_MS 30000U
 
 /* Deferred passive work. */
@@ -71,6 +70,8 @@ typedef struct {
     volatile LONG Interrupts;
     KDPC ServiceDpc;
     WDFTIMER Tick;
+    BOOLEAN TickArmed, TickStopping;
+    ULONGLONG TickDueUs;
     WDFTIMER RecordTimer;
     WDFWORKITEM Worker;
     volatile LONG Work;

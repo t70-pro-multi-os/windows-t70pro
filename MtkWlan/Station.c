@@ -1081,10 +1081,11 @@ const MTK_WLAN_EVENTS *StationEvents(STATION *Station)
     return &Station->Events;
 }
 
-/* The other hints ask for latency, throughput or no power save. */
+/* Gen4M's MAX_PSP is its lowest connected idle profile. Every other
+ * WiFiCx quality hint explicitly asks for a latency/throughput or no-PS mode. */
 static MTK_WLAN_POWER_MODE PowerMode(const STATION *Station)
 {
-    return Station->ConnectionQuality == WDI_CONNECTION_QUALITY_AUTO_POWER_SAVE ? MtkWlanPowerSaveFast :
+    return Station->ConnectionQuality == WDI_CONNECTION_QUALITY_AUTO_POWER_SAVE ? MtkWlanPowerSaveMax :
                                                                                   MtkWlanPowerActive;
 }
 
@@ -1618,8 +1619,17 @@ static void GetAutoPowerSave(STATION *Station, void *Request, const STATION_TASK
     WDI_GET_AUTO_POWER_SAVE_RESULTS Results = {0};
     WDI_GET_AUTO_POWER_SAVE_CONTAINER *Save = &Results.AutoPowerSaveParameters;
     Save->EnableAutoPSM = PowerMode(Station) != MtkWlanPowerActive;
-    Save->PowerMode = MtkWlanCurrentPowerMode(Station->Core) == MtkWlanPowerSaveFast ?
-                      WDI_POWER_SAVE_LEVEL_FAST_PSP : WDI_POWER_SAVE_LEVEL_NO_POWER_SAVE;
+    switch (MtkWlanCurrentPowerMode(Station->Core)) {
+    case MtkWlanPowerSaveFast:
+        Save->PowerMode = WDI_POWER_SAVE_LEVEL_FAST_PSP;
+        break;
+    case MtkWlanPowerSaveMax:
+        Save->PowerMode = WDI_POWER_SAVE_LEVEL_MAX_PSP;
+        break;
+    default:
+        Save->PowerMode = WDI_POWER_SAVE_LEVEL_NO_POWER_SAVE;
+        break;
+    }
     Save->BeaconInterval = (uint16_t)(Station->BeaconInterval * 1024U / 1000U);
     Save->ListenInterval = LISTEN_INTERVAL;
     Save->ListenIntervalInDx = 255;                 /* no last low power state */
@@ -1791,6 +1801,31 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
     StationAdvance(Station);
     if (ConnectRequest)
         Station->Os->Record(Station->Os->Context);
+}
+
+uint64_t StationNextTickDueUs(const STATION *Station)
+{
+    if (!Station || !Station->Running || Station->Faulted)
+        return 0;
+    const uint64_t Now = NowUs(Station);
+    uint64_t Next = 0;
+    if (Station->BssBatchBytes && Station->ScanFlushUs &&
+        (!Next || Station->ScanFlushUs < Next))
+        Next = Station->ScanFlushUs;
+    if (Station->Connect.Active && Station->ConnectDeadlineUs &&
+        (!Next || Station->ConnectDeadlineUs < Next))
+        Next = Station->ConnectDeadlineUs;
+    if (Station->SaeDueUs && (!Next || Station->SaeDueUs < Next))
+        Next = Station->SaeDueUs;
+    /* These requests can be waiting for a command or TX slot that has not
+     * generated a completion yet. Retain the stock retry cadence only while
+     * that active work is pending. */
+    if (Station->ScanDue || Station->TryNextCandidate || Station->CancelConnect || Station->SaePending) {
+        const uint64_t Retry = Now + UINT64_C(100000);
+        if (!Next || Retry < Next)
+            Next = Retry;
+    }
+    return Next;
 }
 
 void StationTick(STATION *Station)

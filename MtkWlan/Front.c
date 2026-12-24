@@ -344,3 +344,16 @@ void FrontTick(FRONT *Front)
         StationTick(&Front->Station);
     }
 }
+
+uint64_t FrontNextTickDueUs(FRONT *Front)
+{
+    if (!FrontRunning(Front))
+        return 0;
+    const uint64_t Core = MtkWlanCoreNextTickDueUs(Front->Core);
+    const uint64_t Station = StationNextTickDueUs(&Front->Station);
+    if (!Core)
+        return Station;
+    if (!Station)
+        return Core;
+    return Core < Station ? Core : Station;
+}

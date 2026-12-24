@@ -293,6 +293,47 @@ MTK_WLAN_STATUS MtkWlanCoreService(MTK_WLAN_CORE *Core, uint32_t InterruptStatus
     return MtkWlanOk;
 }
 
+static void IncludeTickDeadline(uint64_t *Next, uint64_t Candidate)
+{
+    if (Candidate && (!*Next || Candidate < *Next))
+        *Next = Candidate;
+}
+
+/* Do not wake the host on a fixed 100 ms cadence when the connected station
+ * has no work. All retained timeouts are explicit here. WFDMA completions
+ * remain interrupt-driven. A ring whose DONE bit arrived without an IRQ is
+ * rechecked within one normal tick period. */
+uint64_t MtkWlanCoreNextTickDueUs(MTK_WLAN_CORE *Core)
+{
+    if (!Core || !Core->Started || Core->Faulted)
+        return 0;
+
+    const uint64_t Now = WlanNow(Core);
+    uint64_t Next = 0;
+    for (unsigned Index = 0; Index < WLAN_PENDING; ++Index) {
+        const WLAN_PENDING_CMD *Slot = &Core->Pending[Index];
+        if (Slot->Busy)
+            IncludeTickDeadline(&Next, Slot->DeadlineUs ? Slot->DeadlineUs : Now);
+    }
+    if (Core->Scanning)
+        IncludeTickDeadline(&Next, Core->ScanDeadlineUs ? Core->ScanDeadlineUs : Now);
+    IncludeTickDeadline(&Next, Core->JoinDeadlineUs);
+    IncludeTickDeadline(&Next, Core->LinkDeadlineUs);
+    if (Core->SaQueries)
+        IncludeTickDeadline(&Next, Core->SaQueryDueUs ? Core->SaQueryDueUs : Now);
+    if (Core->Link == WlanLinkConnected && Core->PortOpen)
+        IncludeTickDeadline(&Next, Core->QualityDueUs ? Core->QualityDueUs : Now);
+    for (unsigned Tid = 0; Tid < WLAN_RX_BA_TIDS; ++Tid) {
+        const WLAN_RX_BA *Ba = &Core->RxBa[Tid];
+        if (Ba->Active)
+            IncludeTickDeadline(&Next, Ba->GapDeadlineUs);
+    }
+    if (Core->Rings[WlanRingRxEvent].LateUs || Core->Rings[WlanRingRxData].LateUs)
+        IncludeTickDeadline(&Next, Now + UINT64_C(100000));
+
+    return Next;
+}
+
 void MtkWlanCoreTick(MTK_WLAN_CORE *Core)
 {
     if (!Core || !Core->Started || Core->Faulted)

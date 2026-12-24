@@ -361,6 +361,16 @@ static void Exercise(const uint8_t *Image, size_t Bytes, uint32_t Adie)
     ModelQueueBeacon(Model, Model->ApBssid, "wlan-model", 6, true, false);
     Service(Model, Core);
     assert(Model->PmConnected == 1 && Model->DtimPeriod == 2 && Model->PowerMode == 2);
+    /* MAX_PSP is the supported low-idle profile and keeps the DTIM-gated
+     * association active. The driver must not invent a profile ID. */
+    unsigned PowerCommands = Model->PowerCommands;
+    assert(MtkWlanSetPowerMode(Core, MtkWlanPowerSaveMax) == MtkWlanOk &&
+           MtkWlanCurrentPowerMode(Core) == MtkWlanPowerSaveMax && Model->PowerMode == 1 &&
+           Model->PowerCommands == PowerCommands + 1);
+    assert(MtkWlanSetPowerMode(Core, MtkWlanPowerSaveMax) == MtkWlanOk &&
+           Model->PowerCommands == PowerCommands + 1);
+    assert(MtkWlanSetPowerMode(Core, MtkWlanPowerSaveFast) == MtkWlanOk &&
+           MtkWlanCurrentPowerMode(Core) == MtkWlanPowerSaveFast && Model->PowerMode == 2);
     /* Link quality once per second. */
     Idle(Model, Core, 25);
     assert(Model->LinkQueries >= 2 && Model->LinkQueries <= 4 && Seen.Quality == Model->LinkQueries);
@@ -1083,6 +1093,58 @@ static void ExerciseFwdlFailureDiag(const uint8_t *Image, size_t Bytes, uint32_t
     Close(&F);
 }
 
+static void ExerciseNextTickSchedule(const uint8_t *Image, size_t Bytes, uint32_t Adie)
+{
+    FIXTURE F;
+    Open(&F, Image, Bytes);
+    MTK_WLAN_CAPABILITIES Caps;
+    uint32_t Stage = 0, Detail = 0;
+    assert(MtkWlanCoreStart(F.Core, Adie, Image, Bytes, &Caps, &Stage, &Detail) == MtkWlanOk);
+    MTK_WLAN_CORE *Core = F.Core;
+    CONN_MODEL *Model = F.Model;
+    const uint64_t Now = Model->NowUs;
+    assert(MtkWlanCoreNextTickDueUs(Core) == 0U);
+
+    Core->Pending[0].Busy = true;
+    Core->Pending[0].DeadlineUs = Now + UINT64_C(1234567);
+    assert(MtkWlanCoreNextTickDueUs(Core) == Now + UINT64_C(1234567));
+    Core->Pending[0].Busy = false;
+
+    Core->Scanning = true;
+    Core->ScanDeadlineUs = Now + UINT64_C(1500000);
+    assert(MtkWlanCoreNextTickDueUs(Core) == Now + UINT64_C(1500000));
+    Core->Scanning = false;
+    Core->ScanDeadlineUs = 0;
+
+    Core->Link = WlanLinkConnected;
+    Core->PortOpen = true;
+    Core->QualityDueUs = Now + UINT64_C(999999);
+    assert(MtkWlanCoreNextTickDueUs(Core) == Now + UINT64_C(999999));
+    Core->QualityDueUs = 0;
+    assert(MtkWlanCoreNextTickDueUs(Core) == Now);
+
+    Core->PortOpen = false;
+    Core->Link = WlanLinkIdle;
+    Core->SaQueries = 1U;
+    Core->SaQueryDueUs = Now + UINT64_C(512345);
+    assert(MtkWlanCoreNextTickDueUs(Core) == Now + UINT64_C(512345));
+    Core->SaQueries = 0U;
+    Core->SaQueryDueUs = 0;
+
+    Core->RxBa[0].Active = true;
+    Core->RxBa[0].GapDeadlineUs = Now + UINT64_C(199999);
+    assert(MtkWlanCoreNextTickDueUs(Core) == Now + UINT64_C(199999));
+    Core->RxBa[0].Active = false;
+    Core->RxBa[0].GapDeadlineUs = 0;
+
+    Core->Rings[WlanRingRxData].LateUs = 1U;
+    assert(MtkWlanCoreNextTickDueUs(Core) == Now + UINT64_C(100000));
+    Core->Rings[WlanRingRxData].LateUs = 0U;
+    assert(MtkWlanCoreNextTickDueUs(Core) == 0U);
+    assert(MtkWlanCoreStop(Core) == MtkWlanOk);
+    Close(&F);
+}
+
 int main(int Argc, char **Argv)
 {
     assert(Argc == 3);
@@ -1100,6 +1162,7 @@ int main(int Argc, char **Argv)
         ExerciseLateDescriptor(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseFwdlFailureDiag(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         ExerciseInterruptProtocol(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
+        ExerciseNextTickSchedule(Image, (size_t)Bytes, Index == 1 ? 0x6631 : 0x6635);
         const uint32_t Adie = Index == 1 ? 0x6631 : 0x6635;
         ExercisePhyMode(Image, (size_t)Bytes, Adie, false, false, 1, 20,
                         false, false, false, MtkWlanPhyErp, 20);

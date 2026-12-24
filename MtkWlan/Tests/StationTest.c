@@ -378,7 +378,7 @@ static void Fresh(void)
     StationInit(&Station, &Os, &Diag);
     StationSetPort(&Station, PORT);
     Start();
-    EXPECT("core-radio:1 power:1 filter:c list:0:0 ");
+    EXPECT("core-radio:1 power:2 filter:c list:0:0 ");
 }
 
 /* ---- Connect parameters -------------------------------------------------- */
@@ -778,13 +778,24 @@ static void OpenNetwork(void)
     Station.Events.LinkQuality(&Station, -53, 54000);
     EXPECT("quality:94:54000 ");
     Command(WDI_GET_AUTO_POWER_SAVE, NULL);
-    EXPECT("save:1:8:102ms:1+0:1+0 m3 ");
+    EXPECT("save:1:16:102ms:1+0:1+0 m3 ");
     WDI_SET_CONNECTION_QUALITY_PARAMETERS Hint = {.Quality = WDI_CONNECTION_QUALITY_LOW_LATENCY};
     Command(WDI_SET_CONNECTION_QUALITY, &Hint);
     Station.Events.LinkQuality(&Station, -54, 54000);
     EXPECT("power:0 m3 quality:92:54000 ");
     Command(WDI_GET_AUTO_POWER_SAVE, NULL);
     EXPECT("save:0:0:102ms:1+0:1+0 m3 ");
+    Hint.Quality = WDI_CONNECTION_QUALITY_HIGH_THROUGHPUT;
+    Command(WDI_SET_CONNECTION_QUALITY, &Hint);
+    EXPECT("power:0 m3 ");
+    Hint.Quality = WDI_CONNECTION_QUALITY_AUTO_POWER_SAVE;
+    Command(WDI_SET_CONNECTION_QUALITY, &Hint);
+    EXPECT("power:2 m3 ");
+    Command(WDI_GET_AUTO_POWER_SAVE, NULL);
+    EXPECT("save:1:16:102ms:1+0:1+0 m3 ");
+    Hint.Quality = WDI_CONNECTION_QUALITY_NO_POWER_SAVE;
+    Command(WDI_SET_CONNECTION_QUALITY, &Hint);
+    EXPECT("power:0 m3 ");
 
     /* The queue waits until the core takes frames again, for whatever reason. */
     TransmitStatus = MtkWlanBusy;
@@ -1099,8 +1110,36 @@ static void Stops(void)
     CHECK(Completed == sizeof(Small) && Small[0] == PORT && Small[4] == 5 && Small[7] == 0x80);
 }
 
+static void TickSchedule(void)
+{
+    Fresh();
+    CHECK(StationNextTickDueUs(&Station) == 0U);
+    Station.BssBatchBytes = 1U;
+    Station.ScanFlushUs = Now + UINT64_C(500000);
+    CHECK(StationNextTickDueUs(&Station) == Now + UINT64_C(500000));
+    Station.Connect.Active = true;
+    Station.ConnectDeadlineUs = Now + UINT64_C(10000000);
+    Station.SaeDueUs = Now + UINT64_C(512345);
+    CHECK(StationNextTickDueUs(&Station) == Now + UINT64_C(500000));
+    Station.BssBatchBytes = 0;
+    Station.ScanFlushUs = 0;
+    CHECK(StationNextTickDueUs(&Station) == Now + UINT64_C(512345));
+    Station.ScanDue = true;
+    CHECK(StationNextTickDueUs(&Station) == Now + UINT64_C(100000));
+    Station.ScanDue = false;
+    Station.SaeDueUs = 0;
+    CHECK(StationNextTickDueUs(&Station) == Now + UINT64_C(10000000));
+    Station.BssBatchBytes = 0;
+    Station.ScanFlushUs = 0;
+    Station.Connect.Active = false;
+    Station.ConnectDeadlineUs = 0;
+    CHECK(StationNextTickDueUs(&Station) == 0U);
+    StationStopped(&Station);
+}
+
 int main(void)
 {
+    TickSchedule();
     Scans();
     OptionalConnectBssFrames(WDI_AUTH_ALGO_RSNA_PSK, false);
     OptionalConnectBssFrames(WDI_AUTH_ALGO_WPA3_SAE, false);

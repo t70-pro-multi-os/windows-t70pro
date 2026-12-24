@@ -200,6 +200,8 @@ void StationCommand(STATION *Station, void *Request, uint16_t MessageId, uint8_t
 void StationAdvance(STATION *Station);
 /* After each core tick. */
 void StationTick(STATION *Station);
+/* Absolute microsecond deadline for the next station timeout/retry; zero means idle. */
+uint64_t StationNextTickDueUs(const STATION *Station);
 
 /* 802.11 data frame from the TX ring. MtkWlanOk: consumed (sent or
  * dropped); MtkWlanBusy: retry after TransmitReady. */
