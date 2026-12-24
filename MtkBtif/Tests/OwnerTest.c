@@ -126,7 +126,8 @@ static struct {
     unsigned ResetStuck, HardStuck, StopStuck, StopIgnored, FlushStuck, FlushClearUs, ArmRxEnable, TxHold;
     unsigned StallUs, HoldStallUs, MaxHoldStallUs, TxDmaBytes, Flushes;
     unsigned WmtTailPending, WmtTailDrained;
-    BOOLEAN DeferWmtTxBurst;
+    BOOLEAN DeferWmtTxBurst, RadioWakeDuringAccess;
+    unsigned TimerStops;
     unsigned LogOn, LogCount;
     TEST_WRITE Log[2048];
     size_t BufferLength;
@@ -835,6 +836,11 @@ static NTSTATUS AccessConn(PVOID Context, ULONGLONG Token, MTK_CONN_BTIF_ACCESS 
         return STATUS_DEVICE_REMOVED;
     }
     S.Guard = 1;
+    if (S.RadioWakeDuringAccess) {
+        S.RadioWakeDuringAccess = FALSE;
+        CHECK(S.RadioWake != NULL);
+        S.RadioWake(S.RadioWakeContext);
+    }
     NTSTATUS Status = Op(Arg);
     CHECK(!S.BarrierPending);
     S.Guard = 0;
@@ -1093,6 +1099,19 @@ static void RunFlush(void)
     BtifFlushKey(KEY);
 }
 
+VOID KeInitializeSpinLock(KSPIN_LOCK *Lock) { *Lock = 0; }
+VOID KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql)
+{
+    CHECK(*Lock == 0);
+    *OldIrql = 0;
+    *Lock = 1;
+}
+VOID KeReleaseSpinLock(KSPIN_LOCK *Lock, KIRQL OldIrql)
+{
+    CHECK(*Lock == 1 && OldIrql == 0);
+    *Lock = 0;
+}
+
 VOID KeInitializeEvent(KEVENT *Event, int Type, BOOLEAN State)
 {
     CHECK(Event == &Owner.Work ? Type == SynchronizationEvent : Event == &Owner.Settled && Type == NotificationEvent);
@@ -1153,7 +1172,10 @@ BOOLEAN WdfTimerStart(WDFTIMER Timer, LONGLONG Due)
 
 BOOLEAN WdfTimerStop(WDFTIMER Timer, BOOLEAN Wait)
 {
-    CHECK(Timer == TIMER && Wait && !S.Lock);
+    CHECK(Timer == TIMER);
+    CHECK(Wait ? (!S.Lock && Owner.RetryTimerLock == 0) :
+                 (S.Lock && Owner.RetryTimerLock == 1));
+    ++S.TimerStops;
     BOOLEAN Pending = TimerDue != 0;
     TimerDue = 0;
     return Pending;
@@ -2777,9 +2799,7 @@ static void TestQuietPeer(void)
     FireAckTimer();
     CHECK(S.DataFrames == Frames + 1 && TimerDue && !Owner.Faulted);
     AckLink();
-    // The timer of the last try is still due: nothing is sent again.
-    FireAckTimer();
-    CHECK(!TimerDue && S.DataFrames == Frames + 1 && !Owner.Faulted);
+    CHECK(!TimerDue && !Owner.RetryTimerArmed && S.DataFrames == Frames + 1 && !Owner.Faulted);
     CHECK(Stop() == STATUS_SUCCESS && S.Quiesced == 1);
     Release();
 
@@ -2794,6 +2814,37 @@ static void TestQuietPeer(void)
     const unsigned Access = S.Access;
     BtifRetryTimeout(TIMER);
     CHECK(S.Access == Access && !TimerDue);
+}
+
+static void TestSharedWakeTimer(void)
+{
+    Fresh();
+    S.VendorAdie = 0x6635U;
+    S.RadioCaps = (1U << MTK_CONN_RADIO_FM) | (1U << MTK_CONN_RADIO_GPS);
+    CHECK(Prepare() == STATUS_SUCCESS && Start() == STATUS_SUCCESS && S.Channels.Online);
+    Settle();
+    CHECK(S.RadioWake);
+    if (!S.RadioWake) return;
+    CHECK(!TimerDue && !Owner.RetryTimerArmed && !Owner.SharedWakePending);
+    unsigned Stops = S.TimerStops;
+    CHECK(!BtifServiceLoop(&Owner, MTK_BTIF_LINE_NONE));
+    CHECK(!BtifServiceLoop(&Owner, MTK_BTIF_LINE_NONE));
+    CHECK(S.TimerStops == Stops && !TimerDue); /* no repeated idle cancellation */
+
+    S.RadioWake(S.RadioWakeContext);
+    CHECK(TimerDue == S.NowMs + 1U && Owner.RetryTimerArmed && Owner.SharedWakePending);
+    // A service pass may beat the deferred one-shot timer. It drains this wake
+    // and cancels that stale callback without losing a wake arriving mid-pass.
+    CHECK(!BtifServiceLoop(&Owner, MTK_BTIF_LINE_NONE));
+    CHECK(!TimerDue && !Owner.RetryTimerArmed && !Owner.SharedWakePending && S.TimerStops == Stops + 1U);
+    S.RadioWakeDuringAccess = TRUE;
+    CHECK(!BtifServiceLoop(&Owner, MTK_BTIF_LINE_NONE));
+    CHECK(TimerDue == S.NowMs + 1U && Owner.RetryTimerArmed && Owner.SharedWakePending);
+    FireAckTimer();
+    CHECK(!TimerDue && !Owner.RetryTimerArmed && !Owner.SharedWakePending && !Owner.Faulted);
+    CHECK(S.TimerStops == Stops + 2U);
+    CHECK(Stop() == STATUS_SUCCESS && !Owner.RetryTimerArmed);
+    Release();
 }
 
 static void TestDmaRepeats(void)
@@ -3637,6 +3688,7 @@ int main(void)
     TestDmaChannels();
     TestDmaRepeats();
     TestQuietPeer();
+    TestSharedWakeTimer();
     TestVendorStart();
     TestFactoryAddress();
     TestThermal();

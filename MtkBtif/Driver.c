@@ -45,6 +45,8 @@ typedef struct {
     BOOLEAN WorkerExit;
     KEVENT Settled;         // the bring-up of this D0 entry has ended
     WDFTIMER RetryTimer;
+    KSPIN_LOCK RetryTimerLock;
+    BOOLEAN RetryTimerArmed, RetryTimerStopping, SharedWakePending;
     WDFIOTARGET Target;
     PDEVICE_OBJECT Provider;
     MTK_CONN_BTIF_INTERFACE Conn;
@@ -834,7 +836,16 @@ static VOID BtifPollDelay(void)
 
 static VOID NTAPI BtifWakeSharedRadio(PVOID Context)
 {
-    (void)WdfTimerStart((WDFTIMER)Context, WDF_REL_TIMEOUT_IN_MS(1));
+    WDFTIMER Timer = (WDFTIMER)Context;
+    BTIF_OWNER *Owner = BtifContext((WDFDEVICE)WdfTimerGetParentObject(Timer));
+    KIRQL Irql;
+    KeAcquireSpinLock(&Owner->RetryTimerLock, &Irql);
+    if (!Owner->RetryTimerStopping) {
+        Owner->SharedWakePending = TRUE;
+        (void)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(1));
+        Owner->RetryTimerArmed = TRUE;
+    }
+    KeReleaseSpinLock(&Owner->RetryTimerLock, Irql);
 }
 
 /* Lock held. The reply to a command that is still out will find no owner. */
@@ -914,8 +925,22 @@ static VOID BtifArmRetry(BTIF_OWNER *Owner, BOOLEAN Retry)
         ULONGLONG Limit = Owner->SharedControl.SinceMs + MTK_WMT_FULL_CONTROL_TIMEOUT_MS;
         if (Limit < Next) Next = Limit;
     }
-    if (Next != (ULONGLONG)-1)
-        (void)WdfTimerStart(Owner->RetryTimer, WDF_REL_TIMEOUT_IN_MS(Next > Now ? Next - Now : 1U));
+    KIRQL Irql;
+    KeAcquireSpinLock(&Owner->RetryTimerLock, &Irql);
+    if (!Owner->RetryTimerStopping) {
+        if (Owner->SharedWakePending && (Next == (ULONGLONG)-1 || Next > Now + 1U))
+            Next = Now + 1U;
+        if (Next != (ULONGLONG)-1) {
+            (void)WdfTimerStart(Owner->RetryTimer, WDF_REL_TIMEOUT_IN_MS(Next > Now ? Next - Now : 1U));
+            Owner->RetryTimerArmed = TRUE;
+        } else if (Owner->RetryTimerArmed) {
+            // Cancel a stale one-shot after its last protocol deadline cleared.
+            // Keep the WCN0 callback synchronized and never wait under Owner->Lock.
+            Owner->RetryTimerArmed = FALSE;
+            (void)WdfTimerStop(Owner->RetryTimer, FALSE);
+        }
+    }
+    KeReleaseSpinLock(&Owner->RetryTimerLock, Irql);
 }
 
 // WMT mode handshake state: stage, failure, reply bytes.
@@ -1619,6 +1644,12 @@ NTSTATUS BtifD0EntryPostInterruptsEnabled(WDFDEVICE Device, WDF_POWER_DEVICE_STA
     Owner->Stopped = FALSE;
     KeClearEvent(&Owner->Settled);
     WdfWaitLockRelease(Owner->Lock);
+    KIRQL TimerIrql;
+    KeAcquireSpinLock(&Owner->RetryTimerLock, &TimerIrql);
+    Owner->RetryTimerStopping = FALSE;
+    Owner->RetryTimerArmed = FALSE;
+    Owner->SharedWakePending = FALSE;
+    KeReleaseSpinLock(&Owner->RetryTimerLock, TimerIrql);
     (void)KeSetEvent(&Owner->Work, IO_NO_INCREMENT, FALSE);
     return (NTSTATUS)T70_TRACE_RESULT(STATUS_SUCCESS);
 }
@@ -1685,7 +1716,14 @@ NTSTATUS BtifD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     Owner->RadioReady = FALSE;
     BtifEndLease(Owner, Clean);
     WdfWaitLockRelease(Owner->Lock);
-    // Online is clear, so nothing rearms the timer. Wait outside its lock.
+    // Online is clear and the WCN0 callback was unbound. Close the timer gate
+    // before waiting so neither an in-flight callback nor new wake can rearm it.
+    KIRQL TimerIrql;
+    KeAcquireSpinLock(&Owner->RetryTimerLock, &TimerIrql);
+    Owner->RetryTimerStopping = TRUE;
+    Owner->RetryTimerArmed = FALSE;
+    Owner->SharedWakePending = FALSE;
+    KeReleaseSpinLock(&Owner->RetryTimerLock, TimerIrql);
     (void)WdfTimerStop(Owner->RetryTimer, TRUE);
     WdfWaitLockRelease(Owner->StartLock);
     // A session lost here is reset by the next Acquire.
@@ -1789,6 +1827,12 @@ static BOOLEAN BtifServiceLoop(BTIF_OWNER *Owner, ULONG Line)
             WdfWaitLockRelease(Owner->Lock);
             return Claimed;
         }
+        // Consume only after acquiring the service lock and immediately before
+        // the FIFO pass. A concurrent WCN0 DPC leaves the new wake latched.
+        KIRQL TimerIrql;
+        KeAcquireSpinLock(&Owner->RetryTimerLock, &TimerIrql);
+        Owner->SharedWakePending = FALSE;
+        KeReleaseSpinLock(&Owner->RetryTimerLock, TimerIrql);
         MTK_CONN_BTIF_INTERFACE *Conn = &Owner->Conn;
         NTSTATUS Status = Conn->Access(Conn->Header.Context, Owner->Token, BtifServiceFifo, &Io);
         if (Io.Claimed) Claimed = TRUE;
@@ -2188,6 +2232,7 @@ NTSTATUS BtifDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     }
     BTIF_OWNER *Owner = BtifContext(Device);
     Owner->Stopped = TRUE;
+    KeInitializeSpinLock(&Owner->RetryTimerLock);
     KeInitializeEvent(&Owner->Work, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Owner->Settled, NotificationEvent, FALSE);
     WDF_OBJECT_ATTRIBUTES_INIT(&Attributes);
